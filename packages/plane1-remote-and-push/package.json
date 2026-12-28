@@ -1,0 +1,27 @@
+{
+  "name": "@opcorbit/plane1-remote-and-push",
+  "version": "0.1.0",
+  "license": "Apache-2.0",
+  "private": true,
+  "type": "module",
+  "description": "OpcOrbit Plane 1 isolated package: Tailscale lightweight cross-machine Runner protocol (R3-04) & iOS 30s commute remote control + push wake gateway (R2-04)",
+  "engines": {
+    "node": ">=24.0.0 <25.0.0",
+    "pnpm": "10.33.3"
+  },
+  "exports": {
+    ".": "./src/index.ts",
+    "./runner": "./src/runner/index.ts",
+    "./mobile": "./src/mobile/index.ts"
+  },
+  "scripts": {
+    "typecheck": "PATH=\"./node_modules/.bin:../../node_modules/.bin:$PATH\" tsc -p tsconfig.json --noEmit",
+    "test": "PATH=\"./node_modules/.bin:../../node_modules/.bin:$PATH\" vitest run --config vitest.config.ts"
+  },
+  "dependencies": {},
+  "devDependencies": {
+    "@types/node": "24.19.5",
+    "typescript": "5.9.3",
+    "vitest": "4.1.12"
+  }
+}
