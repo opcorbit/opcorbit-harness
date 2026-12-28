@@ -1,23 +1,37 @@
 /**
  * F07 Hard Requirement — Offline Approval Guard (`offlineGuard`)
  *
- * Acceptance rules (F07 + P1-4):
- * - When offline, network unreachable, or backend version sync is `stale_offline`,
- *   ALL approval, release, and submit actions MUST be hard-disabled.
+ * Acceptance rules (F07 + R0-03a + P1-4):
+ * - When offline, network unreachable, app in background/inactive, switching accounts,
+ *   or backend version sync is `stale_offline` / `rehydrate_required`, ALL approval,
+ *   release, and review submission actions MUST be hard-disabled.
  * - ZERO fake local receipts or optimistic local `approved` state transitions are permitted.
- * - After reconnect, actions remain blocked until an authoritative HTTP 200/201 server
- *   re-read confirms current `version` and `controlEpoch`.
+ * - After reconnect, foreground resume, or login/account switch, actions remain hard-locked
+ *   until an authoritative server re-read confirms BOTH session/epoch truth AND the target
+ *   approval object's latest version, SHA-256 digest (`renderedSha256`), permissions
+ *   (`allowedActions`), `policyEpoch`, and `controlEpoch`.
+ * - Session-only `workRev + 1` MUST NEVER unlock approval actions!
  */
 export const OFFLINE_APPROVAL_BANNER_TEXT =
   '离线状态禁止审批，恢复网络后按服务端当前版本重读' as const;
 
 export const RECONNECT_RESYNC_BANNER_TEXT =
-  '网络已恢复，正在按服务端当前版本与控制纪元重读，重读完成前继续锁定审批操作' as const;
+  '网络已恢复，正在按服务端当前版本、摘要、权限与控制纪元重读，重读完成前继续锁定审批操作' as const;
+
+export const TARGET_REHYDRATE_REQUIRED_BANNER_TEXT =
+  '尚未完成目标草稿版本、哈希、权限与控制纪元的服务端重读，审批闸口保持硬锁定' as const;
+
+export const LIFECYCLE_LOCKED_BANNER_TEXT =
+  '应用切入后台或尚未完成前台重读鉴权，审批闸口保持硬锁定' as const;
 
 export const F07_OFFLINE_APPROVAL_REJECTED_TEXT =
   'F07 离线禁止审批（无服务端权威回执，拒绝本地假通过）' as const;
 
-export type GuardedActionKind = 'approve' | 'release' | 'submit';
+export type GuardedActionKind =
+  | 'approve'
+  | 'release'
+  | 'submit'
+  | 'submit_review';
 
 export type NetworkPhase =
   | 'online_verified'
@@ -29,6 +43,40 @@ export type VersionSyncState =
   | 'stale_offline'
   | 'rehydrate_required';
 
+export type VerifiedTargetKind =
+  | 'deliverable_draft'
+  | 'opportunity'
+  | 'release'
+  | 'work_item';
+
+const SHA256_HEX_RE = /^[a-f0-9]{64}$/;
+
+export interface VerifiedTargetSnapshot {
+  targetId: string;
+  targetKind: VerifiedTargetKind;
+  projectId: string;
+  version: number;
+  /** Mandatory 64-char lowercase hex SHA-256 for deliverable_draft targets */
+  renderedSha256: string | null;
+  policyEpoch: number;
+  controlEpoch: number;
+  allowedActions: string[];
+  status: string;
+  verifiedAt: string;
+  syncGeneration: number;
+}
+
+export interface TargetRehydrateRequirement {
+  targetId: string;
+  targetKind?: VerifiedTargetKind;
+  projectId?: string;
+  expectedVersion?: number;
+  expectedRenderedSha256?: string | null;
+  expectedPolicyEpoch?: number;
+  expectedControlEpoch?: number;
+  requiredAction?: string;
+}
+
 export interface OfflineGuardState {
   isConnected: boolean;
   isInternetReachable: boolean;
@@ -36,9 +84,20 @@ export interface OfflineGuardState {
   phase: NetworkPhase;
   versionSyncState: VersionSyncState;
   requiresServerRehydrate: boolean;
+  /** True only after authoritative GET /api/v1/session verified actor/epochs */
+  sessionEpochVerified: boolean;
+  /** True only after authoritative target draft/opportunity version, hash, permissions & epochs were re-read */
+  targetSnapshotVerified: boolean;
+  /** True while app is inactive/background or waiting for foreground auth re-read */
+  appLifecycleLocked: boolean;
+  /** Monotonic barrier incremented on offline, background, account switch, and revocation */
+  syncGeneration: number;
   lastServerVersion: number;
+  lastPolicyEpoch: number;
   lastControlEpoch: number;
   lastSyncedAt: string | null;
+  /** Authoritative target snapshots re-read from server, keyed by targetId */
+  verifiedTargets: Record<string, VerifiedTargetSnapshot>;
 }
 
 export interface ActionGateDecision {
@@ -47,28 +106,84 @@ export interface ActionGateDecision {
   reasonCode:
     | 'ALLOWED'
     | 'OFFLINE_HARD_BLOCKED'
+    | 'LIFECYCLE_BACKGROUND_LOCKED'
     | 'STALE_OFFLINE_VERSION_LOCKED'
-    | 'RECONNECT_REHYDRATE_REQUIRED';
+    | 'RECONNECT_REHYDRATE_REQUIRED'
+    | 'TARGET_REHYDRATE_REQUIRED'
+    | 'TARGET_DIGEST_OR_VERSION_MISMATCH'
+    | 'TARGET_PERMISSION_DENIED';
   bannerMessage: string | null;
   fakeLocalReceiptForbidden: true;
+}
+
+export function isValidSha256Hex(value: unknown): value is string {
+  return typeof value === 'string' && SHA256_HEX_RE.test(value);
+}
+
+function isValidTargetSnapshot(
+  snap: VerifiedTargetSnapshot,
+  expectedSyncGeneration: number,
+): boolean {
+  if (!snap.targetId || snap.targetId.trim().length < 3) return false;
+  if (!snap.projectId || snap.projectId.trim().length < 3) return false;
+  if (!Number.isInteger(snap.version) || snap.version < 1) return false;
+  if (!Number.isInteger(snap.policyEpoch) || snap.policyEpoch < 0) return false;
+  if (!Number.isInteger(snap.controlEpoch) || snap.controlEpoch < 0) {
+    return false;
+  }
+  if (!Array.isArray(snap.allowedActions)) return false;
+  if (snap.syncGeneration !== expectedSyncGeneration) return false;
+  if (
+    snap.targetKind === 'deliverable_draft' &&
+    !isValidSha256Hex(snap.renderedSha256)
+  ) {
+    return false;
+  }
+  return true;
 }
 
 export function createInitialOfflineGuardState(
   initialVersion = 1,
   initialControlEpoch = 1,
-  versionSyncState: VersionSyncState = 'authoritative',
+  versionSyncState: VersionSyncState = 'stale_offline',
+  initialTargets: VerifiedTargetSnapshot[] = [],
+  initialPolicyEpoch = 1,
 ): OfflineGuardState {
-  const authoritative = versionSyncState === 'authoritative';
+  const syncGeneration = 1;
+  const verifiedTargets: Record<string, VerifiedTargetSnapshot> = {};
+  for (const snap of initialTargets) {
+    const normalized: VerifiedTargetSnapshot = {
+      ...snap,
+      syncGeneration,
+    };
+    if (isValidTargetSnapshot(normalized, syncGeneration)) {
+      verifiedTargets[normalized.targetId] = normalized;
+    }
+  }
+  const hasVerifiedTargets = Object.keys(verifiedTargets).length > 0;
+  const authoritative =
+    versionSyncState === 'authoritative' && hasVerifiedTargets;
+
   return {
     isConnected: true,
     isInternetReachable: true,
     simulatedOffline: false,
     phase: authoritative ? 'online_verified' : 'reconnecting_resync_required',
-    versionSyncState,
+    versionSyncState: authoritative
+      ? 'authoritative'
+      : versionSyncState === 'stale_offline'
+        ? 'stale_offline'
+        : 'rehydrate_required',
     requiresServerRehydrate: !authoritative,
+    sessionEpochVerified: authoritative,
+    targetSnapshotVerified: authoritative,
+    appLifecycleLocked: false,
+    syncGeneration,
     lastServerVersion: initialVersion,
+    lastPolicyEpoch: initialPolicyEpoch,
     lastControlEpoch: initialControlEpoch,
     lastSyncedAt: authoritative ? new Date().toISOString() : null,
+    verifiedTargets,
   };
 }
 
@@ -80,7 +195,8 @@ export function isEffectivelyOffline(state: OfflineGuardState): boolean {
 
 /**
  * Explicitly marks local version cache as `stale_offline` when backend refresh
- * or receipt verification fails, keeping all approval actions hard-locked.
+ * or receipt verification fails, wiping target snapshots and keeping ALL
+ * approval actions hard-locked.
  */
 export function markVersionSyncStaleOffline(
   prev: OfflineGuardState,
@@ -92,12 +208,118 @@ export function markVersionSyncStaleOffline(
       : 'reconnecting_resync_required',
     versionSyncState: 'stale_offline',
     requiresServerRehydrate: true,
+    sessionEpochVerified: false,
+    targetSnapshotVerified: false,
+    syncGeneration: prev.syncGeneration + 1,
+    verifiedTargets: {},
+  };
+}
+
+/**
+ * Locks approvals immediately when switching accounts or signing in/out so
+ * in-flight re-reads from the prior session can NEVER unlock the new session.
+ */
+export function markAccountSwitchLocked(
+  prev: OfflineGuardState,
+): OfflineGuardState {
+  return {
+    ...prev,
+    phase: isEffectivelyOffline(prev)
+      ? 'offline'
+      : 'reconnecting_resync_required',
+    versionSyncState: isEffectivelyOffline(prev)
+      ? 'stale_offline'
+      : 'rehydrate_required',
+    requiresServerRehydrate: true,
+    sessionEpochVerified: false,
+    targetSnapshotVerified: false,
+    syncGeneration: prev.syncGeneration + 1,
+    verifiedTargets: {},
+  };
+}
+
+/**
+ * Locks approvals on background/inactive transitions and keeps them locked on
+ * foreground return until full target re-read completes.
+ */
+export function markLifecycleTransitionLocked(
+  prev: OfflineGuardState,
+  backgroundOrInactive: boolean,
+): OfflineGuardState {
+  if (backgroundOrInactive) {
+    return {
+      ...prev,
+      appLifecycleLocked: true,
+      phase: isEffectivelyOffline(prev)
+        ? 'offline'
+        : 'reconnecting_resync_required',
+      versionSyncState: isEffectivelyOffline(prev)
+        ? 'stale_offline'
+        : 'rehydrate_required',
+      requiresServerRehydrate: true,
+      sessionEpochVerified: false,
+      targetSnapshotVerified: false,
+      syncGeneration: prev.syncGeneration + 1,
+      verifiedTargets: {},
+    };
+  }
+  // Returning to active foreground: lift lifecycle flag only, keep rehydrate lock until server re-read!
+  return {
+    ...prev,
+    appLifecycleLocked: false,
+    phase: isEffectivelyOffline(prev)
+      ? 'offline'
+      : 'reconnecting_resync_required',
+    versionSyncState: isEffectivelyOffline(prev)
+      ? 'stale_offline'
+      : 'rehydrate_required',
+    requiresServerRehydrate: true,
+    sessionEpochVerified: false,
+    targetSnapshotVerified: false,
+    verifiedTargets: {},
+  };
+}
+
+/**
+ * Records session/epoch verification ONLY (e.g. GET /api/v1/session).
+ * F07 HARD INVARIANT: Session `workRev` / `controlEpoch` alone NEVER unlocks
+ * approvals — `targetSnapshotVerified` stays `false` and `requiresServerRehydrate`
+ * stays `true` until target drafts/opportunities, hashes, permissions, and epochs
+ * are re-read from the server.
+ */
+export function recordSessionEpochOnly(
+  prev: OfflineGuardState,
+  sessionTruth: {
+    policyEpoch: number;
+    controlEpoch: number;
+    expectedSyncGeneration?: number;
+  },
+): OfflineGuardState {
+  if (
+    isEffectivelyOffline(prev) ||
+    prev.appLifecycleLocked ||
+    (sessionTruth.expectedSyncGeneration !== undefined &&
+      sessionTruth.expectedSyncGeneration !== prev.syncGeneration)
+  ) {
+    return prev;
+  }
+  return {
+    ...prev,
+    phase: 'reconnecting_resync_required',
+    versionSyncState: 'rehydrate_required',
+    requiresServerRehydrate: true,
+    sessionEpochVerified: true,
+    targetSnapshotVerified: false,
+    lastPolicyEpoch: sessionTruth.policyEpoch,
+    lastControlEpoch: sessionTruth.controlEpoch,
+    verifiedTargets: {},
   };
 }
 
 /**
  * Transitions the guard when OS connectivity or F07 offline simulation changes.
- * Going offline immediately marks `versionSyncState = 'stale_offline'` and
+ * Going offline immediately wipes verified target snapshots, marks
+ * `versionSyncState = 'stale_offline'`, bumps `syncGeneration`, and sets
  * `requiresServerRehydrate = true`.
  * Coming back online transitions into `reconnecting_resync_required` rather than
  * blindly re-enabling approvals on stale versions.
@@ -125,13 +347,21 @@ export function applyConnectivityChange(
       phase: 'offline',
       versionSyncState: 'stale_offline',
       requiresServerRehydrate: true,
+      sessionEpochVerified: false,
+      targetSnapshotVerified: false,
+      syncGeneration: prev.syncGeneration + 1,
+      verifiedTargets: {},
     };
   }
 
   const wasOfflineOrStale =
     prev.phase !== 'online_verified' ||
     prev.requiresServerRehydrate ||
-    prev.versionSyncState !== 'authoritative';
+    prev.versionSyncState !== 'authoritative' ||
+    !prev.targetSnapshotVerified ||
+    !prev.sessionEpochVerified ||
+    Object.keys(prev.verifiedTargets).length === 0;
+
   return {
     ...prev,
     isConnected,
@@ -144,16 +374,33 @@ export function applyConnectivityChange(
       ? 'rehydrate_required'
       : 'authoritative',
     requiresServerRehydrate: wasOfflineOrStale,
+    sessionEpochVerified: wasOfflineOrStale ? false : prev.sessionEpochVerified,
+    targetSnapshotVerified: wasOfflineOrStale
+      ? false
+      : prev.targetSnapshotVerified,
+    verifiedTargets: wasOfflineOrStale ? {} : prev.verifiedTargets,
   };
 }
 
 /**
  * Unlocks approval/release/submit actions ONLY after an authoritative server truth
- * re-read confirms current `version` and `controlEpoch` while online.
+ * re-read confirms BOTH current session epochs AND the target approval objects'
+ * latest versions, SHA-256 digests, permissions, and epochs while online and in
+ * the same `syncGeneration`.
+ *
+ * Calling this without valid `verifiedTargets` (e.g. session-only `workRev+1`)
+ * strictly keeps approvals HARD-LOCKED.
  */
 export function completeServerRehydrate(
   prev: OfflineGuardState,
-  serverTruth: { version: number; controlEpoch: number; syncedAt?: string },
+  serverTruth: {
+    version: number;
+    controlEpoch: number;
+    policyEpoch?: number;
+    syncedAt?: string;
+    expectedSyncGeneration?: number;
+    verifiedTargets?: VerifiedTargetSnapshot[];
+  },
 ): OfflineGuardState {
   if (isEffectivelyOffline(prev)) {
     return {
@@ -161,25 +408,83 @@ export function completeServerRehydrate(
       phase: 'offline',
       versionSyncState: 'stale_offline',
       requiresServerRehydrate: true,
+      sessionEpochVerified: false,
+      targetSnapshotVerified: false,
+      verifiedTargets: {},
     };
   }
+
+  if (prev.appLifecycleLocked) {
+    return {
+      ...prev,
+      phase: 'reconnecting_resync_required',
+      versionSyncState: 'rehydrate_required',
+      requiresServerRehydrate: true,
+      sessionEpochVerified: false,
+      targetSnapshotVerified: false,
+      verifiedTargets: {},
+    };
+  }
+
+  // Reject stale/interleaved rehydrate results from an earlier generation
+  if (
+    serverTruth.expectedSyncGeneration !== undefined &&
+    serverTruth.expectedSyncGeneration !== prev.syncGeneration
+  ) {
+    return prev;
+  }
+
+  const incomingTargets = serverTruth.verifiedTargets ?? [];
+  const nextTargets: Record<string, VerifiedTargetSnapshot> = {};
+  for (const snap of incomingTargets) {
+    const bound: VerifiedTargetSnapshot = {
+      ...snap,
+      syncGeneration: prev.syncGeneration,
+    };
+    if (isValidTargetSnapshot(bound, prev.syncGeneration)) {
+      nextTargets[bound.targetId] = bound;
+    }
+  }
+
+  // R0-03a Hard Invariant: NEVER unlock without verified target snapshots!
+  if (Object.keys(nextTargets).length === 0) {
+    return {
+      ...prev,
+      phase: 'reconnecting_resync_required',
+      versionSyncState: 'rehydrate_required',
+      requiresServerRehydrate: true,
+      sessionEpochVerified: true,
+      targetSnapshotVerified: false,
+      lastPolicyEpoch: serverTruth.policyEpoch ?? prev.lastPolicyEpoch,
+      lastControlEpoch: serverTruth.controlEpoch,
+      verifiedTargets: {},
+    };
+  }
+
   return {
     ...prev,
     phase: 'online_verified',
     versionSyncState: 'authoritative',
     requiresServerRehydrate: false,
+    sessionEpochVerified: true,
+    targetSnapshotVerified: true,
     lastServerVersion: serverTruth.version,
+    lastPolicyEpoch: serverTruth.policyEpoch ?? prev.lastPolicyEpoch,
     lastControlEpoch: serverTruth.controlEpoch,
     lastSyncedAt: serverTruth.syncedAt ?? new Date().toISOString(),
+    verifiedTargets: nextTargets,
   };
 }
 
 /**
  * Pure F07 gate evaluator for all approval, release, and submit controls.
+ * Optionally enforces exact target-object version, SHA-256 digest, epoch, and
+ * permission parity against the server-rehydrated `verifiedTargets` map.
  */
 export function evaluateOfflineGuard(
   state: OfflineGuardState,
   _actionKind: GuardedActionKind,
+  targetRequirement?: TargetRehydrateRequirement,
 ): ActionGateDecision {
   if (isEffectivelyOffline(state) || state.phase === 'offline') {
     return {
@@ -187,6 +492,15 @@ export function evaluateOfflineGuard(
       disabled: true,
       reasonCode: 'OFFLINE_HARD_BLOCKED',
       bannerMessage: OFFLINE_APPROVAL_BANNER_TEXT,
+      fakeLocalReceiptForbidden: true,
+    };
+  }
+  if (state.appLifecycleLocked) {
+    return {
+      allowed: false,
+      disabled: true,
+      reasonCode: 'LIFECYCLE_BACKGROUND_LOCKED',
+      bannerMessage: LIFECYCLE_LOCKED_BANNER_TEXT,
       fakeLocalReceiptForbidden: true,
     };
   }
@@ -212,6 +526,116 @@ export function evaluateOfflineGuard(
       fakeLocalReceiptForbidden: true,
     };
   }
+  if (
+    !state.sessionEpochVerified ||
+    !state.targetSnapshotVerified ||
+    Object.keys(state.verifiedTargets).length === 0
+  ) {
+    return {
+      allowed: false,
+      disabled: true,
+      reasonCode: 'TARGET_REHYDRATE_REQUIRED',
+      bannerMessage: TARGET_REHYDRATE_REQUIRED_BANNER_TEXT,
+      fakeLocalReceiptForbidden: true,
+    };
+  }
+
+  if (targetRequirement) {
+    const snap = state.verifiedTargets[targetRequirement.targetId];
+    if (!snap || snap.syncGeneration !== state.syncGeneration) {
+      return {
+        allowed: false,
+        disabled: true,
+        reasonCode: 'TARGET_REHYDRATE_REQUIRED',
+        bannerMessage: TARGET_REHYDRATE_REQUIRED_BANNER_TEXT,
+        fakeLocalReceiptForbidden: true,
+      };
+    }
+    if (snap.status === 'invalidated') {
+      return {
+        allowed: false,
+        disabled: true,
+        reasonCode: 'TARGET_DIGEST_OR_VERSION_MISMATCH',
+        bannerMessage: '目标审批对象已在服务端失效，必须按最新版本重新查证',
+        fakeLocalReceiptForbidden: true,
+      };
+    }
+    if (
+      targetRequirement.projectId &&
+      snap.projectId !== targetRequirement.projectId
+    ) {
+      return {
+        allowed: false,
+        disabled: true,
+        reasonCode: 'TARGET_DIGEST_OR_VERSION_MISMATCH',
+        bannerMessage: '目标审批对象所属项目与服务端重读不一致，已阻断审批',
+        fakeLocalReceiptForbidden: true,
+      };
+    }
+    if (
+      targetRequirement.expectedVersion !== undefined &&
+      snap.version !== targetRequirement.expectedVersion
+    ) {
+      return {
+        allowed: false,
+        disabled: true,
+        reasonCode: 'TARGET_DIGEST_OR_VERSION_MISMATCH',
+        bannerMessage: `目标对象版本已变更（本地 v${targetRequirement.expectedVersion} ≠ 服务端 v${snap.version}），请重新核对后审批`,
+        fakeLocalReceiptForbidden: true,
+      };
+    }
+    if (
+      targetRequirement.targetKind === 'deliverable_draft' &&
+      (!isValidSha256Hex(snap.renderedSha256) ||
+        (targetRequirement.expectedRenderedSha256 &&
+          snap.renderedSha256 !== targetRequirement.expectedRenderedSha256))
+    ) {
+      return {
+        allowed: false,
+        disabled: true,
+        reasonCode: 'TARGET_DIGEST_OR_VERSION_MISMATCH',
+        bannerMessage: '目标草稿内容摘要（SHA-256）与服务端重读不一致，已阻断审批',
+        fakeLocalReceiptForbidden: true,
+      };
+    }
+    if (
+      targetRequirement.expectedControlEpoch !== undefined &&
+      snap.controlEpoch !== targetRequirement.expectedControlEpoch
+    ) {
+      return {
+        allowed: false,
+        disabled: true,
+        reasonCode: 'TARGET_DIGEST_OR_VERSION_MISMATCH',
+        bannerMessage: `目标对象控制纪元不一致（本地 E${targetRequirement.expectedControlEpoch} ≠ 服务端 E${snap.controlEpoch}），已阻断审批`,
+        fakeLocalReceiptForbidden: true,
+      };
+    }
+    if (
+      targetRequirement.expectedPolicyEpoch !== undefined &&
+      snap.policyEpoch !== targetRequirement.expectedPolicyEpoch
+    ) {
+      return {
+        allowed: false,
+        disabled: true,
+        reasonCode: 'TARGET_DIGEST_OR_VERSION_MISMATCH',
+        bannerMessage: `目标对象策略纪元不一致（本地 P${targetRequirement.expectedPolicyEpoch} ≠ 服务端 P${snap.policyEpoch}），已阻断审批`,
+        fakeLocalReceiptForbidden: true,
+      };
+    }
+    if (
+      targetRequirement.requiredAction &&
+      !snap.allowedActions.includes(targetRequirement.requiredAction)
+    ) {
+      return {
+        allowed: false,
+        disabled: true,
+        reasonCode: 'TARGET_PERMISSION_DENIED',
+        bannerMessage: `服务端权限重读未授予动作 ${targetRequirement.requiredAction}，审批已锁定`,
+        fakeLocalReceiptForbidden: true,
+      };
+    }
+  }
+
   return {
     allowed: true,
     disabled: false,
@@ -223,12 +647,13 @@ export function evaluateOfflineGuard(
 
 /**
  * Guarded action executor: guarantees zero fake local receipts are ever returned
- * when offline or waiting for post-reconnect server version re-read.
+ * when offline or waiting for post-reconnect server target re-read.
  */
 export async function executeGuardedAction<TResult>(
   state: OfflineGuardState,
   actionKind: GuardedActionKind,
   executor: () => Promise<TResult>,
+  targetRequirement?: TargetRehydrateRequirement,
 ): Promise<
   | {
       executed: true;
@@ -243,7 +668,7 @@ export async function executeGuardedAction<TResult>(
       localReceiptGenerated: false;
     }
 > {
-  const decision = evaluateOfflineGuard(state, actionKind);
+  const decision = evaluateOfflineGuard(state, actionKind, targetRequirement);
   if (!decision.allowed) {
     return {
       executed: false,

@@ -2,8 +2,10 @@ import React from 'react';
 import { StyleSheet, Text, View } from 'react-native';
 import {
   F07_OFFLINE_APPROVAL_REJECTED_TEXT,
+  LIFECYCLE_LOCKED_BANNER_TEXT,
   OFFLINE_APPROVAL_BANNER_TEXT,
   RECONNECT_RESYNC_BANNER_TEXT,
+  TARGET_REHYDRATE_REQUIRED_BANNER_TEXT,
   isEffectivelyOffline,
 } from '../runtime/offline-guard';
 import { useMobileApp } from '../runtime/state';
@@ -28,14 +30,26 @@ export function OfflineGuardBanner({
   } = useMobileApp();
 
   const offline = isEffectivelyOffline(offlineGuard);
-  const staleOffline = !offline && offlineGuard.versionSyncState === 'stale_offline';
+  const lifecycleLocked = !offline && offlineGuard.appLifecycleLocked;
+  const staleOffline =
+    !offline &&
+    !lifecycleLocked &&
+    offlineGuard.versionSyncState === 'stale_offline';
   const needsRehydrate =
     !offline &&
+    !lifecycleLocked &&
     !staleOffline &&
     (offlineGuard.requiresServerRehydrate ||
-      offlineGuard.phase === 'reconnecting_resync_required');
+      offlineGuard.phase === 'reconnecting_resync_required' ||
+      !offlineGuard.targetSnapshotVerified);
 
-  if (!offline && !staleOffline && !needsRehydrate && !showControls) {
+  if (
+    !offline &&
+    !lifecycleLocked &&
+    !staleOffline &&
+    !needsRehydrate &&
+    !showControls
+  ) {
     return null;
   }
 
@@ -85,7 +99,7 @@ export function OfflineGuardBanner({
           styles.message,
           {
             color:
-              offline || staleOffline
+              offline || staleOffline || lifecycleLocked
                 ? palette.bad
                 : needsRehydrate
                   ? palette.warn
@@ -95,11 +109,16 @@ export function OfflineGuardBanner({
       >
         {offline
           ? OFFLINE_APPROVAL_BANNER_TEXT
-          : staleOffline
-            ? F07_OFFLINE_APPROVAL_REJECTED_TEXT
-            : needsRehydrate
-              ? RECONNECT_RESYNC_BANNER_TEXT
-              : '当前已校核服务端权威版本，审批、放行与提交均附带 If-Match 与幂等键，零本地虚假回执。'}
+          : lifecycleLocked
+            ? LIFECYCLE_LOCKED_BANNER_TEXT
+            : staleOffline
+              ? F07_OFFLINE_APPROVAL_REJECTED_TEXT
+              : needsRehydrate
+                ? offlineGuard.sessionEpochVerified &&
+                  !offlineGuard.targetSnapshotVerified
+                  ? TARGET_REHYDRATE_REQUIRED_BANNER_TEXT
+                  : RECONNECT_RESYNC_BANNER_TEXT
+                : '当前已校核服务端目标版本、渲染摘要与控制纪元，审批、放行与提交均附带 If-Match 与幂等键，零本地虚假回执。'}
       </Text>
 
       {(offline || staleOffline) && (

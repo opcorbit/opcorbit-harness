@@ -1,31 +1,55 @@
 import {
-  ServerVersionTruthSchema,
-  opcorbitMobileFetch,
-  type ServerVersionTruth,
+  rehydrateMobileVersionTruth,
+  type ServerInboxSyncItem,
 } from './api';
 import {
-  completeServerRehydrate,
   isEffectivelyOffline,
+  markLifecycleTransitionLocked,
   markVersionSyncStaleOffline,
   type OfflineGuardState,
+  type VerifiedTargetSnapshot,
 } from './offline-guard';
 import type { ScopedCacheStore } from './scoped-cache';
 
 export type AppLifecycleStatus = 'active' | 'background' | 'inactive' | 'unknown';
 
 export interface ResumeRehydrateResult {
-  action: 'refreshed' | 'revoked_cleared' | 'deferred_offline' | 'noop';
+  action:
+    | 'background_locked'
+    | 'refreshed'
+    | 'revoked_cleared'
+    | 'deferred_offline'
+    | 'noop';
   nextGuardState: OfflineGuardState;
-  serverTruth?: ServerVersionTruth;
+  verifiedTargets?: VerifiedTargetSnapshot[];
+  serverInboxItems?: ServerInboxSyncItem[];
+  sessionPolicyEpoch?: number;
   revocationReason?: string;
 }
 
 /**
- * F07 Background -> Foreground Lifecycle Resume Controller:
- * - Detects background/inactive -> active transitions
- * - Immediately re-fetches authoritative `version` & `controlEpoch`
- * - Clears all tenant/opportunity views & scoped cache on revocation (`401` or `revoked: true`)
- * - Keeps approvals locked if device resumed while still offline
+ * Pure C01 / US-045 Privacy Curtain visibility predicate:
+ * Renders an opaque privacy veil whenever the app is `inactive` or `background`,
+ * OR while returning to foreground prior to authoritative auth/epoch verification.
+ */
+export function shouldShowPrivacyCurtain(params: {
+  appState: AppLifecycleStatus;
+  foregroundAuthPending: boolean;
+}): boolean {
+  if (params.appState === 'inactive' || params.appState === 'background') {
+    return true;
+  }
+  return params.foregroundAuthPending;
+}
+
+/**
+ * F07 + C01 Background <-> Foreground Lifecycle Controller:
+ * - Immediately locks approvals & wipes verified target snapshots when moving to `inactive`/`background`
+ * - On `background`/`inactive` -> `active` resume, performs FULL authoritative re-read
+ *   (session + target drafts/opportunities + SHA-256 digests + permissions + epochs)
+ *   via `rehydrateMobileVersionTruth` (NEVER unlocks on session `workRev+1` alone!)
+ * - Clears all tenant/opportunity views & scoped cache on revocation (`401` or `CONTROL_EPOCH_STALE`)
+ * - Keeps approvals hard-locked if device resumed while offline or target re-read fails
  */
 export async function handleForegroundResume(params: {
   prevAppState: AppLifecycleStatus;
@@ -34,9 +58,23 @@ export async function handleForegroundResume(params: {
   cacheStore: ScopedCacheStore;
   baseUrl: string;
   sessionToken?: string | null;
+  targetDraftIds?: string[];
+  targetOpportunityIds?: string[];
+  expectedSyncGeneration?: number;
+  signal?: AbortSignal;
   fetchImpl?: typeof fetch;
-  fallbackTruthProvider?: () => Promise<ServerVersionTruth>;
 }): Promise<ResumeRehydrateResult> {
+  // Entering inactive or background: immediately lock approvals and invalidate target snapshots
+  if (
+    params.nextAppState === 'background' ||
+    params.nextAppState === 'inactive'
+  ) {
+    return {
+      action: 'background_locked',
+      nextGuardState: markLifecycleTransitionLocked(params.guardState, true),
+    };
+  }
+
   const resumedFromBackground =
     (params.prevAppState === 'background' ||
       params.prevAppState === 'inactive') &&
@@ -49,93 +87,52 @@ export async function handleForegroundResume(params: {
     };
   }
 
-  if (isEffectivelyOffline(params.guardState)) {
-    return {
-      action: 'deferred_offline',
-      nextGuardState: markVersionSyncStaleOffline(params.guardState),
-    };
-  }
-
-  const res = await opcorbitMobileFetch(
-    '/api/v1/session/epoch',
-    ServerVersionTruthSchema,
-    {
-      baseUrl: params.baseUrl,
-      sessionToken: params.sessionToken,
-      cacheStore: params.cacheStore,
-      fetchImpl: params.fetchImpl,
-    },
+  // Lift background flag while keeping rehydrate hard-lock active until target re-read finishes
+  const foregroundLocked = markLifecycleTransitionLocked(
+    params.guardState,
+    false,
   );
 
-  if (res.ok) {
-    if (res.data.revoked) {
-      params.cacheStore.clearAllOnRevocation('control_epoch_revoked_on_resume');
-      return {
-        action: 'revoked_cleared',
-        nextGuardState: {
-          ...params.guardState,
-          requiresServerRehydrate: true,
-        },
-        serverTruth: res.data,
-        revocationReason: 'control_epoch_revoked_on_resume',
-      };
-    }
-
-    const nextGuardState = completeServerRehydrate(params.guardState, {
-      version: res.data.version,
-      controlEpoch: res.data.controlEpoch,
-      syncedAt: res.data.syncedAt,
-    });
+  if (isEffectivelyOffline(foregroundLocked)) {
     return {
-      action: 'refreshed',
-      nextGuardState,
-      serverTruth: res.data,
+      action: 'deferred_offline',
+      nextGuardState: markVersionSyncStaleOffline(foregroundLocked),
     };
   }
 
-  // Revocation or epoch staleness from server -> clear screen immediately
-  if (
-    res.status === 401 ||
-    res.error.clearClientCache ||
-    res.error.code === 'UNAUTHENTICATED_CLEAR_SCREEN' ||
-    res.error.code === 'CONTROL_EPOCH_STALE'
-  ) {
-    params.cacheStore.clearAllOnRevocation(res.error.code);
+  const rehydrated = await rehydrateMobileVersionTruth({
+    baseUrl: params.baseUrl,
+    guardState: foregroundLocked,
+    sessionToken: params.sessionToken ?? null,
+    targetDraftIds: params.targetDraftIds,
+    targetOpportunityIds: params.targetOpportunityIds,
+    expectedSyncGeneration:
+      params.expectedSyncGeneration ?? foregroundLocked.syncGeneration,
+    signal: params.signal,
+    cacheStore: params.cacheStore,
+    fetchImpl: params.fetchImpl,
+  });
+
+  if (rehydrated.revoked) {
     return {
       action: 'revoked_cleared',
-      nextGuardState: {
-        ...params.guardState,
-        requiresServerRehydrate: true,
-      },
-      revocationReason: res.error.code,
+      nextGuardState: rehydrated.nextGuardState,
+      revocationReason: 'UNAUTHENTICATED_CLEAR_SCREEN',
     };
   }
 
-  // Optional synthetic demo fallback only when explicitly provided (never fabricates revocation clearance)
-  if (params.fallbackTruthProvider) {
-    const truth = await params.fallbackTruthProvider();
-    if (truth.revoked) {
-      params.cacheStore.clearAllOnRevocation('fallback_revoked');
-      return {
-        action: 'revoked_cleared',
-        nextGuardState: {
-          ...params.guardState,
-          requiresServerRehydrate: true,
-        },
-        serverTruth: truth,
-        revocationReason: 'fallback_revoked',
-      };
-    }
+  if (rehydrated.ok) {
     return {
       action: 'refreshed',
-      nextGuardState: completeServerRehydrate(params.guardState, truth),
-      serverTruth: truth,
+      nextGuardState: rehydrated.nextGuardState,
+      verifiedTargets: rehydrated.verifiedTargets,
+      serverInboxItems: rehydrated.serverInboxItems,
+      sessionPolicyEpoch: rehydrated.sessionPolicyEpoch,
     };
   }
 
-  // Fail-closed (P1-4): mark versionSyncState='stale_offline' and keep approvals hard-locked
   return {
     action: 'deferred_offline',
-    nextGuardState: markVersionSyncStaleOffline(params.guardState),
+    nextGuardState: rehydrated.nextGuardState,
   };
 }

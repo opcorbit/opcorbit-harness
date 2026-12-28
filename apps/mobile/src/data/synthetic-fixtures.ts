@@ -75,17 +75,53 @@ export interface WorkNodeRecord {
     | 'invalidated';
 }
 
+export type InboxActionKind =
+  | 'mark_read'
+  | 'submit_review'
+  | 'approve'
+  | 'release';
+
+export interface ThreeFieldReleaseDraft {
+  serviceName: string;
+  requiredInputs: string[];
+  deliverableScope: string;
+}
+
 export interface InboxApprovalItem {
   id: string;
+  /** Distinct server inbox record ID for POST /api/v1/inbox/:inboxId/read */
+  inboxId: string;
+  tenantId: string;
+  projectId: string;
   opportunityId: string;
+  /** Distinct server deliverable draft ID (^drf_) for POST /api/v1/deliverables/:draftId/approve */
+  targetDraftId?: string;
+  /** Distinct server release ID (^rel_) when linked to a 03->04 release */
+  targetReleaseId?: string;
+  /** Distinct server work item ID (^wi_) for dual-device review decisions */
+  targetWorkItemId?: string;
+  targetResourceType?: 'deliverable_draft' | 'release' | 'work_item';
+  /** 64-char lowercase hex SHA-256 digest bound to target deliverable draft version */
+  expectedRenderedSha256?: string;
+  /** Approved 3-field release payload required by POST /api/v1/releases */
+  releaseFields?: ThreeFieldReleaseDraft;
+  /** Approver actorId bound to stage 1 confirmation (G06 SME SoD) */
+  approverActorId?: string;
+  /** Reviewer actorId bound to stage 2 confirmation (G06 SME SoD) */
+  reviewerActorId?: string;
   title: string;
   summary: string;
-  actionKind: 'approve' | 'release' | 'submit';
+  actionKind: InboxActionKind;
   version: number;
+  /** Target deliverable draft version for If-Match when distinct from inbox sourceVersion */
+  draftVersion?: number;
   policyEpoch: number;
   controlEpoch: number;
+  isRead: boolean;
   status: 'pending' | 'approved' | 'invalidated';
   requiresBuyerSignoff?: boolean;
+  /** Server-persisted decision/release receipt ID once legitimately signed */
+  approvalReceiptId?: string | null;
   updatedAt: string;
 }
 
@@ -307,55 +343,107 @@ export const SYNTHETIC_WORK_NODES: WorkNodeRecord[] = [
 export const SYNTHETIC_INBOX_ITEMS: InboxApprovalItem[] = [
   {
     id: 'appr_alpha_v3_001',
+    inboxId: 'inb_alpha_reviewer_001',
+    tenantId: 'tenant_synth_001',
+    projectId: 'proj_synth_pilot_a',
     opportunityId: 'opp_alpha_001',
-    title: '确认 03 商机查证报告（SYNTH-ALPHA）',
+    targetDraftId: 'drf_alpha_visible_001',
+    targetReleaseId: 'rel_alpha_visible_001',
+    targetResourceType: 'deliverable_draft',
+    expectedRenderedSha256:
+      'cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc',
+    approverActorId: 'approver_a',
+    reviewerActorId: 'reviewer_b',
+    title: '核准 04 品牌单页草稿（SYNTH-ALPHA · drf_alpha_visible_001）',
     summary:
-      '基于证据版本 v3 核认报价冲突（188,000 vs 246,000 元）与买单人缺证清单；不含对外签约承诺。',
+      '基于证据版本 v3 与渲染摘要核准内部交付件（POST /api/v1/deliverables/:draftId/approve）；仅限内部签收，严禁外发。',
     actionKind: 'approve',
     version: 3,
+    draftVersion: 3,
     policyEpoch: 2,
     controlEpoch: 4,
+    isRead: false,
     status: 'pending',
+    approvalReceiptId: null,
     updatedAt: '2026-12-27 23:15',
   },
   {
     id: 'rel_alpha_03_04_002',
+    inboxId: 'inb_alpha_approver_001',
+    tenantId: 'tenant_synth_001',
+    projectId: 'proj_synth_pilot_a',
     opportunityId: 'opp_alpha_001',
+    targetReleaseId: 'rel_alpha_visible_001',
+    targetResourceType: 'release',
+    releaseFields: {
+      serviceName: '合成电商运营核对服务',
+      requiredInputs: ['脱敏台账摘要', '核对清单模板'],
+      deliverableScope: '内部品牌单页草稿（不含报价与客户隐私）',
+    },
+    approverActorId: 'approver_a',
+    reviewerActorId: 'reviewer_b',
     title: '03→04 阶段放行申请（SYNTH-ALPHA）',
     summary:
-      '需先补齐买单人签字证据后方可正式放行；离线状态下按钮强制锁定，禁止生成本地虚假回执。',
+      '需先补齐买单人签字证据并完成两段顺序确认后走 POST /api/v1/releases；离线或未重读目标时强制锁定。',
     actionKind: 'release',
     version: 3,
     policyEpoch: 2,
     controlEpoch: 4,
+    isRead: false,
     status: 'pending',
     requiresBuyerSignoff: true,
+    approvalReceiptId: null,
     updatedAt: '2026-12-27 23:20',
   },
   {
     id: 'sub_alpha_rev_003',
+    inboxId: 'inb_alpha_approver_001',
+    tenantId: 'tenant_synth_001',
+    projectId: 'proj_synth_pilot_a',
     opportunityId: 'opp_alpha_001',
-    title: '提交脱敏核对清单至复核人乙',
+    targetDraftId: 'drf_alpha_visible_001',
+    targetReleaseId: 'rel_alpha_visible_001',
+    targetResourceType: 'deliverable_draft',
+    expectedRenderedSha256:
+      'cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc',
+    approverActorId: 'approver_a',
+    reviewerActorId: 'reviewer_b',
+    title: '提交双端受控复核决议至复核人乙',
     summary:
-      '仅包含脱敏台账摘要，附带 If-Match="v3" 与幂等键，受 G05 最小权限投影约束。',
-    actionKind: 'submit',
+      '走 POST /api/v1/devices/decisions（绝不复用 /inbox/:id/read），携带 projectId、摘要与纪元约束。',
+    actionKind: 'submit_review',
     version: 3,
+    draftVersion: 3,
     policyEpoch: 2,
     controlEpoch: 4,
+    isRead: false,
     status: 'pending',
+    approvalReceiptId: null,
     updatedAt: '2026-12-27 23:25',
   },
   {
     id: 'inv_alpha_v1_000',
+    inboxId: 'inb_alpha_invalidated_000',
+    tenantId: 'tenant_synth_001',
+    projectId: 'proj_synth_pilot_a',
     opportunityId: 'opp_alpha_001',
+    targetDraftId: 'drf_alpha_visible_v1_old',
+    targetResourceType: 'deliverable_draft',
+    expectedRenderedSha256:
+      'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+    approverActorId: 'approver_a',
+    reviewerActorId: 'reviewer_b',
     title: '旧版 v1 批准已自动失效（换证触发）',
     summary:
       '因合成报价草案 V2 更新至 v3，原基于 v1 的批准已由服务端失效，旧批准不得继续复用。',
     actionKind: 'approve',
     version: 1,
+    draftVersion: 1,
     policyEpoch: 1,
     controlEpoch: 3,
+    isRead: true,
     status: 'invalidated',
+    approvalReceiptId: null,
     updatedAt: '2026-12-27 21:04',
   },
 ];

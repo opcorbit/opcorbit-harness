@@ -5,9 +5,13 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useMobileApp } from '../../src/runtime/state';
 
 export default function TabsLayout() {
-  const { palette } = useMobileApp();
+  const { palette, pendingInboxBadgeCount, revokedNotice } = useMobileApp();
   const insets = useSafeAreaInsets();
   const bottomPad = Math.max(insets.bottom, 8);
+  const inboxBadge =
+    !revokedNotice && pendingInboxBadgeCount > 0
+      ? pendingInboxBadgeCount
+      : undefined;
 
   return (
     <Tabs
@@ -85,6 +89,7 @@ export default function TabsLayout() {
         name="inbox"
         options={{
           title: '收件箱',
+          tabBarBadge: inboxBadge,
           tabBarIcon: ({ color, size }) => (
             <Ionicons
               name="mail-unread-outline"
