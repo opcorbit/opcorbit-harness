@@ -12,6 +12,7 @@ import {
   pgAssertDeliverableDraftMutableForReturn,
   pgAssertDualDeviceDecisionMutable,
   pgAssertOpportunityEvidenceVersion,
+  pgCascadeInvalidateDualDeviceResources,
   pgEnsureBaseEntities,
   pgFetchCoreStateWatermark,
   pgFinalizeCommandIdempotency,
@@ -20,6 +21,7 @@ import {
   pgInsertOpportunityEvidence,
   pgLoadCoreSnapshotRepeatableRead,
   pgLockReleaseForUpdate,
+  pgMarkCommandIdempotencyFailed,
   pgReleaseCommandIdempotencyInFlight,
   pgReserveCommandIdempotencyInFlight,
   pgUpsertArtifact,
@@ -68,6 +70,7 @@ import {
 import {
   getDeviceTrustService,
   type DeviceTrustPolicyService,
+  type LateStaleResultRecord,
   type SubmitDualDeviceDecisionResult,
   type VersionedDecisionResource,
 } from '@/policy/device-trust';
@@ -92,7 +95,7 @@ interface HydrationRecord {
   vault: ArtifactVaultService;
   deviceService: DeviceTrustPolicyService;
   lastWatermark: string | null;
-  promise: Promise<void>;
+  inFlightRefresh: Promise<void> | null;
 }
 
 const hydratedByRuntime = new WeakMap<RuntimeState, HydrationRecord>();
@@ -359,10 +362,19 @@ export interface CorePersistenceTx {
     tenantId: string;
     opportunityId?: string | null;
     expectedControlEpoch: number;
+    expectedExactOpportunityEpoch?: number | null;
     draftId?: string | null;
     releaseId?: string | null;
     dualDeviceResourceType?: string | null;
     dualDeviceResourceId?: string | null;
+    replayedApprovalSigned?: boolean;
+  }): Promise<void>;
+  cascadeInvalidateDualDeviceResources(params: {
+    tenantId: string;
+    releaseIds: readonly string[];
+    draftIds: readonly string[];
+    controlEpoch: number;
+    updatedAt: string;
   }): Promise<void>;
   lockReleaseForUpdate(
     releaseId: string,
@@ -459,9 +471,10 @@ export interface CorePersistenceTx {
     resourceType: VersionedDecisionResource['resourceType'];
     resourceId: string;
     expectedVersion: number;
-    lateStaleResults: VersionedDecisionResource['lateStaleResults'];
+    newRecord: LateStaleResultRecord;
+    initialResource?: VersionedDecisionResource;
     updatedAt: string;
-  }): Promise<void>;
+  }): Promise<LateStaleResultRecord[]>;
 }
 
 function buildCorePersistenceTx(
@@ -491,6 +504,8 @@ function buildCorePersistenceTx(
       }),
     assertApprovalReplayStillValid: (params) =>
       pgAssertApprovalReplayStillValid(client, params),
+    cascadeInvalidateDualDeviceResources: (params) =>
+      pgCascadeInvalidateDualDeviceResources(client, params),
     lockReleaseForUpdate: (releaseId) =>
       pgLockReleaseForUpdate(client, releaseId),
     assertDeliverableDraftMutableForApproval: (draftId, expectedVersion) =>
@@ -696,6 +711,31 @@ export async function releasePgIdempotencyInFlight(
   }
 }
 
+export async function markPgIdempotencyFailed(
+  runtime: RuntimeState,
+  params: {
+    tenantId: string;
+    actorId: string;
+    scope: string;
+    idempotencyKey: string;
+    paramsHash: string;
+    expectedVersion?: number;
+    outcomeStatus?: 'failed' | 'outcome_unknown';
+    statusCode: number;
+    body: Record<string, unknown>;
+    runId?: string | null;
+    auditEventId?: string | null;
+  },
+): Promise<void> {
+  const pool = resolveCorePersistencePool(runtime);
+  if (!pool) return;
+  try {
+    await pgMarkCommandIdempotencyFailed(pool, params);
+  } catch {
+    // best-effort cleanup when PG itself is temporarily down
+  }
+}
+
 /**
  * P0-B + Codex P1-01: Executes ALL durability mutations for a command inside ONE
  * single PostgreSQL 18 `BEGIN ... COMMIT` transaction on a single `PoolClient`.
@@ -763,234 +803,270 @@ export async function ensureCoreStateHydratedFromPg(
   const deviceService = getDeviceTrustService();
   const tenantId = runtime.tenant.tenantId;
 
-  const existing = hydratedByRuntime.get(runtime);
+  let record = hydratedByRuntime.get(runtime);
   if (
-    !options?.force &&
-    existing &&
-    existing.releaseStore === releaseStore &&
-    existing.deliverableStore === deliverableStore &&
-    existing.vault === vault &&
-    existing.deviceService === deviceService
+    !record ||
+    record.releaseStore !== releaseStore ||
+    record.deliverableStore !== deliverableStore ||
+    record.vault !== vault ||
+    record.deviceService !== deviceService
   ) {
-    await existing.promise;
-    let liveWatermark: string;
-    try {
-      liveWatermark = await pgFetchCoreStateWatermark(pool, tenantId);
-    } catch (err) {
-      throw wrapPgError('watermark', err);
-    }
-    if (liveWatermark === existing.lastWatermark) {
-      return true;
-    }
+    record = {
+      releaseStore,
+      deliverableStore,
+      vault,
+      deviceService,
+      lastWatermark: null,
+      inFlightRefresh: null,
+    };
+    hydratedByRuntime.set(runtime, record);
   }
 
-  const record: HydrationRecord = {
-    releaseStore,
-    deliverableStore,
-    vault,
-    deviceService,
-    lastWatermark: null,
-    promise: Promise.resolve(),
-  };
-
-  const runHydration = (async () => {
-    try {
-      await ensureBaseRows(pool, runtime);
-      // Consensus P1-A (Codex B1 + Grok P1-1): Capture publishGeneration BEFORE loading the
-      // REPEATABLE READ snapshot (which atomically samples `snapshot.watermark` on the SAME client!).
-      const genBefore = getPublishGeneration(runtime);
-      const snapshot = await pgLoadCoreSnapshotRepeatableRead(pool, tenantId);
-
-      // If a local PG COMMIT happened while this hydration snapshot was in flight,
-      // DO NOT overwrite newer committed in-memory state with the stale snapshot!
-      // Keep `lastWatermark = null` so the next read cleanly reloads the post-commit snapshot.
-      if (getPublishGeneration(runtime) !== genBefore) {
-        record.lastWatermark = null;
-        return;
-      }
-
-      for (const ce of snapshot.controlEpochs) {
-        runtime.hydrateControlEpochFromPersisted(
-          ce.tenantId,
-          ce.opportunityId,
-          ce.epochValue,
-        );
-        // Codex P1-03: ONLY sync tenant wildcard controlEpoch onto DeviceTrustPolicyService!
-        if (ce.opportunityId === null) {
-          deviceService.syncTenantControlEpoch(ce.tenantId, ce.epochValue);
+  // Attempt 4 Point 5 (Codex R4 B1 + Grok R4 P1-3 + P2-1):
+  // Single-flight serialized hydration loop per runtime!
+  // - Never allows two overlapping refreshes to run concurrently or apply out of order.
+  // - Entire apply block is strictly synchronous (zero awaits) and checks publishGeneration
+  //   at entry before overwriting memory or updating lastWatermark.
+  let remainingForce = Boolean(options?.force);
+  for (;;) {
+    if (record.inFlightRefresh !== null) {
+      await record.inFlightRefresh;
+      if (!remainingForce) {
+        // After waiting for the in-flight refresh, verify freshness against live PG watermark
+        if (record.lastWatermark !== null) {
+          let liveWatermark: string;
+          try {
+            liveWatermark = await pgFetchCoreStateWatermark(pool, tenantId);
+          } catch (err) {
+            throw wrapPgError('watermark', err);
+          }
+          if (
+            liveWatermark === record.lastWatermark &&
+            record.inFlightRefresh === null
+          ) {
+            return true;
+          }
+          if (record.inFlightRefresh !== null) continue;
+        } else {
+          // A concurrent local COMMIT invalidated lastWatermark while the refresh ran;
+          // loop once more to either verify or perform a clean post-commit refresh.
+          continue;
         }
       }
+    }
 
-      for (const row of snapshot.sessions) {
-        runtime.hydrateSessionFromPersisted(
-          row.session,
-          row.explicitAuthorizedExecutionMode,
-        );
+    if (!remainingForce && record.lastWatermark !== null) {
+      let liveWatermark: string;
+      try {
+        liveWatermark = await pgFetchCoreStateWatermark(pool, tenantId);
+      } catch (err) {
+        throw wrapPgError('watermark', err);
       }
-
-      // Grok P0-3: Restore persisted device_trust_sessions across cold restarts
-      if (snapshot.deviceTrustSessions.length > 0) {
-        deviceService.hydrateDevicesFromPersisted(snapshot.deviceTrustSessions);
+      if (
+        liveWatermark === record.lastWatermark &&
+        record.inFlightRefresh === null
+      ) {
+        return true;
       }
+      if (record.inFlightRefresh !== null) continue;
+    }
 
-      for (const opp of snapshot.opportunities) {
-        runtime.hydrateOpportunityFromPersisted(opp);
-      }
+    const activeRecord = record;
+    remainingForce = false;
+    let refreshPromise: Promise<void> | null = null;
+    refreshPromise = (async () => {
+      try {
+        await ensureBaseRows(pool, runtime);
+        const genBefore = getPublishGeneration(runtime);
+        const snapshot = await pgLoadCoreSnapshotRepeatableRead(pool, tenantId);
 
-      if (snapshot.opportunityEvidence.length > 0) {
-        runtime.hydrateOpportunityEvidenceFromPersisted(
-          snapshot.opportunityEvidence,
-        );
-      }
+        // STRICTLY SYNCHRONOUS APPLY BLOCK (ZERO awaits!)
+        // If a local PG COMMIT happened while this snapshot was in flight,
+        // DO NOT overwrite newer committed in-memory state!
+        if (getPublishGeneration(runtime) !== genBefore) {
+          activeRecord.lastWatermark = null;
+          return;
+        }
 
-      releaseStore.hydrateFromPersisted({
-        opportunities: snapshot.opportunities,
-        releases: snapshot.releases.map((r) => ({
-          record: r.record,
-          version: r.version,
-          visibleToOperator: r.visibleToOperator,
-          stage03Checklist: r.stage03Checklist,
-          sodMode: r.sodMode,
-          sodAuditTrail: r.sodAuditTrail,
-          revocationReason: r.revocationReason,
-          controlEpoch: r.controlEpoch,
-          serverReceiptId: r.serverReceiptId,
-        })),
-      });
-
-      vault.hydrateFromPersisted(
-        snapshot.artifacts.map((a) => ({
-          record: a.record,
-          bytes: a.bytes,
-          visibleToOperator: a.visibleToOperator,
-          originalReleaseEpoch: a.originalReleaseEpoch,
-          controlEpoch: a.controlEpoch,
-          sessionId: a.sessionId,
-          supersededByArtifactId: a.supersededByArtifactId,
-          revokedAt: a.revokedAt,
-          revocationReason: a.revocationReason,
-        })),
-        snapshot.artifactReceipts.map((rcpt) => ({
-          serverReleaseReceiptId: rcpt.serverReleaseReceiptId,
-          artifactId: rcpt.artifactId,
-          releaseId: rcpt.releaseId,
-          tenantId: rcpt.tenantId,
-          projectId: rcpt.projectId,
-          requestedByActorId: rcpt.requestedByActorId,
-          serverReleasedSha256: rcpt.serverReleasedSha256,
-          byteLength: rcpt.byteLength,
-          originalReleaseEpoch: rcpt.originalReleaseEpoch,
-          sessionId: rcpt.sessionId,
-          serverReceiptOnlyDoesNotProveLocalSave: true,
-          issuedAt: rcpt.issuedAt,
-        })),
-      );
-
-      deliverableStore.hydrateFromPersisted(
-        snapshot.drafts.map((d) => ({
-          record: d.record,
-          markdown: d.markdown,
-          visibleToOperator: d.visibleToOperator,
-          priorDraftId: d.priorDraftId,
-          revisionIntent: d.revisionIntent,
-          requiredChanges: d.requiredChanges,
-          approvalDecision: d.approvalDecision,
-          stage03HistoryInherited: false,
-        })),
-        snapshot.approvalReceipts,
-      );
-
-      if (snapshot.inboxItems.length > 0) {
-        runtime.hydrateInboxFromPersisted(
-          snapshot.inboxItems.map((i) => ({
-            inboxId: i.inboxId,
-            tenantId: i.tenantId,
-            projectId: i.projectId,
-            recipientActorId: i.recipientActorId,
-            sourceResourceType: i.sourceResourceType,
-            sourceResourceId: i.sourceResourceId,
-            sourceVersion: i.sourceVersion,
-            category: i.category,
-            title: i.title,
-            summary: i.summary,
-            isRead: i.isRead,
-            closed: i.closed,
-            approvalSigned: false,
-            revokedAt: i.revokedAt,
-            createdAt: i.createdAt,
-          })),
-        );
-      }
-
-      if (snapshot.conversations.length > 0) {
-        runtime.conversations.hydrateThreadsFromPersisted(
-          snapshot.conversations.map((c) => c.thread),
-        );
-        const coordinator = getModelSwitchCoordinator(runtime.conversations);
-        const engine = getMultiTurnEngine(runtime.conversations);
-        for (const c of snapshot.conversations) {
-          coordinator.hydrateConversationStateFromPersisted({
-            conversationId: c.thread.conversationId,
-            executionMode: c.thread.executionMode,
-            modelId: c.thread.selectedModelId,
-            byosClient: c.thread.byosClient,
-            switchHistory: c.switchHistory,
-            leafReceipts: c.leafReceipts,
-          });
-          engine.hydrateFromThread(c.thread);
-          if (c.preservedSnapshots && c.preservedSnapshots.length > 0) {
-            engine.hydratePreservedSnapshots(
-              c.thread.conversationId,
-              c.preservedSnapshots,
-            );
+        for (const ce of snapshot.controlEpochs) {
+          runtime.hydrateControlEpochFromPersisted(
+            ce.tenantId,
+            ce.opportunityId,
+            ce.epochValue,
+          );
+          if (ce.opportunityId === null) {
+            deviceService.syncTenantControlEpoch(ce.tenantId, ce.epochValue);
           }
         }
-      }
 
-      if (snapshot.idempotencyRows.length > 0) {
-        runtime.hydrateIdempotencyFromPersisted(
-          snapshot.idempotencyRows.filter(
-            (r): r is typeof r & {
-              outcomeStatus: 'completed' | 'failed' | 'outcome_unknown';
-            } => r.outcomeStatus !== 'in_flight',
-          ),
-        );
-      }
-
-      if (snapshot.decisionResources.length > 0) {
-        const replayByKey = new Map<
-          string,
-          Record<
-            string,
-            { paramsHash: string; result: SubmitDualDeviceDecisionResult }
-          >
-        >();
-        for (const bundle of snapshot.decisionResources) {
-          const key = `${bundle.resource.tenantId}::${bundle.resource.resourceType}::${bundle.resource.resourceId}`;
-          replayByKey.set(key, bundle.opReplayCache);
+        for (const row of snapshot.sessions) {
+          runtime.hydrateSessionFromPersisted(
+            row.session,
+            row.explicitAuthorizedExecutionMode,
+          );
         }
-        deviceService.hydrateResourcesFromPersisted(
-          snapshot.decisionResources.map((b) => b.resource),
-          replayByKey,
+
+        if (snapshot.deviceTrustSessions.length > 0) {
+          deviceService.hydrateDevicesFromPersisted(snapshot.deviceTrustSessions);
+        }
+
+        for (const opp of snapshot.opportunities) {
+          runtime.hydrateOpportunityFromPersisted(opp);
+        }
+
+        if (snapshot.opportunityEvidence.length > 0) {
+          runtime.hydrateOpportunityEvidenceFromPersisted(
+            snapshot.opportunityEvidence,
+          );
+        }
+
+        releaseStore.hydrateFromPersisted({
+          opportunities: snapshot.opportunities,
+          releases: snapshot.releases.map((r) => ({
+            record: r.record,
+            version: r.version,
+            visibleToOperator: r.visibleToOperator,
+            stage03Checklist: r.stage03Checklist,
+            sodMode: r.sodMode,
+            sodAuditTrail: r.sodAuditTrail,
+            revocationReason: r.revocationReason,
+            controlEpoch: r.controlEpoch,
+            serverReceiptId: r.serverReceiptId,
+          })),
+        });
+
+        vault.hydrateFromPersisted(
+          snapshot.artifacts.map((a) => ({
+            record: a.record,
+            bytes: a.bytes,
+            visibleToOperator: a.visibleToOperator,
+            originalReleaseEpoch: a.originalReleaseEpoch,
+            controlEpoch: a.controlEpoch,
+            sessionId: a.sessionId,
+            supersededByArtifactId: a.supersededByArtifactId,
+            revokedAt: a.revokedAt,
+            revocationReason: a.revocationReason,
+          })),
+          snapshot.artifactReceipts.map((rcpt) => ({
+            serverReleaseReceiptId: rcpt.serverReleaseReceiptId,
+            artifactId: rcpt.artifactId,
+            releaseId: rcpt.releaseId,
+            tenantId: rcpt.tenantId,
+            projectId: rcpt.projectId,
+            requestedByActorId: rcpt.requestedByActorId,
+            serverReleasedSha256: rcpt.serverReleasedSha256,
+            byteLength: rcpt.byteLength,
+            originalReleaseEpoch: rcpt.originalReleaseEpoch,
+            sessionId: rcpt.sessionId,
+            serverReceiptOnlyDoesNotProveLocalSave: true,
+            issuedAt: rcpt.issuedAt,
+          })),
         );
+
+        deliverableStore.hydrateFromPersisted(
+          snapshot.drafts.map((d) => ({
+            record: d.record,
+            markdown: d.markdown,
+            visibleToOperator: d.visibleToOperator,
+            priorDraftId: d.priorDraftId,
+            revisionIntent: d.revisionIntent,
+            requiredChanges: d.requiredChanges,
+            approvalDecision: d.approvalDecision,
+            stage03HistoryInherited: false,
+          })),
+          snapshot.approvalReceipts,
+        );
+
+        if (snapshot.inboxItems.length > 0) {
+          runtime.hydrateInboxFromPersisted(
+            snapshot.inboxItems.map((i) => ({
+              inboxId: i.inboxId,
+              tenantId: i.tenantId,
+              projectId: i.projectId,
+              recipientActorId: i.recipientActorId,
+              sourceResourceType: i.sourceResourceType,
+              sourceResourceId: i.sourceResourceId,
+              sourceVersion: i.sourceVersion,
+              category: i.category,
+              title: i.title,
+              summary: i.summary,
+              isRead: i.isRead,
+              closed: i.closed,
+              approvalSigned: false,
+              revokedAt: i.revokedAt,
+              createdAt: i.createdAt,
+            })),
+          );
+        }
+
+        if (snapshot.conversations.length > 0) {
+          runtime.conversations.hydrateThreadsFromPersisted(
+            snapshot.conversations.map((c) => c.thread),
+          );
+          const coordinator = getModelSwitchCoordinator(runtime.conversations);
+          const engine = getMultiTurnEngine(runtime.conversations);
+          for (const c of snapshot.conversations) {
+            coordinator.hydrateConversationStateFromPersisted({
+              conversationId: c.thread.conversationId,
+              executionMode: c.thread.executionMode,
+              modelId: c.thread.selectedModelId,
+              byosClient: c.thread.byosClient,
+              switchHistory: c.switchHistory,
+              leafReceipts: c.leafReceipts,
+            });
+            engine.hydrateFromThread(c.thread);
+            if (c.preservedSnapshots && c.preservedSnapshots.length > 0) {
+              engine.hydratePreservedSnapshots(
+                c.thread.conversationId,
+                c.preservedSnapshots,
+              );
+            }
+          }
+        }
+
+        if (snapshot.idempotencyRows.length > 0) {
+          runtime.hydrateIdempotencyFromPersisted(
+            snapshot.idempotencyRows.filter(
+              (r): r is typeof r & {
+                outcomeStatus: 'completed' | 'failed' | 'outcome_unknown';
+              } => r.outcomeStatus !== 'in_flight',
+            ),
+          );
+        }
+
+        if (snapshot.decisionResources.length > 0) {
+          const replayByKey = new Map<
+            string,
+            Record<
+              string,
+              { paramsHash: string; result: SubmitDualDeviceDecisionResult }
+            >
+          >();
+          for (const bundle of snapshot.decisionResources) {
+            const key = `${bundle.resource.tenantId}::${bundle.resource.resourceType}::${bundle.resource.resourceId}`;
+            replayByKey.set(key, bundle.opReplayCache);
+          }
+          deviceService.hydrateResourcesFromPersisted(
+            snapshot.decisionResources.map((b) => b.resource),
+            replayByKey,
+          );
+        }
+
+        activeRecord.lastWatermark = snapshot.watermark;
+      } catch (err) {
+        activeRecord.lastWatermark = null;
+        throw wrapPgError('hydrate', err);
+      } finally {
+        if (activeRecord.inFlightRefresh === refreshPromise) {
+          activeRecord.inFlightRefresh = null;
+        }
       }
+    })();
 
-      // Consensus P1-A (Codex B1 + Grok P1-1): Assign ONLY the exact watermark sampled INSIDE
-      // the REPEATABLE READ transaction (never a post-commit live query!) and only if no local
-      // write committed concurrently.
-      record.lastWatermark =
-        getPublishGeneration(runtime) === genBefore ? snapshot.watermark : null;
-    } catch (err) {
-      hydratedByRuntime.delete(runtime);
-      throw wrapPgError('hydrate', err);
-    }
-  })();
-
-  record.promise = runHydration;
-  hydratedByRuntime.set(runtime, record);
-
-  await runHydration;
-  return true;
+    activeRecord.inFlightRefresh = refreshPromise;
+    await refreshPromise;
+    return true;
+  }
 }
 
 export async function persistSessionToPg(

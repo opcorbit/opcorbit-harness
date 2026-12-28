@@ -198,6 +198,8 @@ export interface SubmitDualDeviceDecisionInput {
   expectedControlEpoch?: number;
   /** Initial controlEpoch when bootstrapping a brand-new resource (opportunity partition or tenant wildcard). */
   initialControlEpoch?: number;
+  /** Attempt 4 Point 4 (Codex R4 N3): Authoritative effective partition controlEpoch aligned with route guard. */
+  currentPartitionEpoch?: number;
   reason?: string;
   reassignToExecutorId?: string;
   now?: string;
@@ -1161,6 +1163,36 @@ export class DeviceTrustPolicyService {
         };
       }
       if (existingReplay.result.committed) {
+        // Attempt 4 Point 1 (Codex R4 A1): NEVER replay stale committed approval from opReplayCache
+        // if live resource was subsequently cancelled, revoked, invalidated, or returned!
+        const cachedWasApproval =
+          existingReplay.result.decision.action === 'approve';
+        const terminalBlocked =
+          res.status === 'invalidated_by_evidence' ||
+          res.status === 'revoked_invalidated' ||
+          res.status === 'cancelled' ||
+          res.status === 'returned_for_revision';
+        const approvalSuperseded =
+          cachedWasApproval &&
+          (res.status !== 'approved' ||
+            Boolean(res.activeDecision?.priorApprovalInvalidated));
+        const epochStale =
+          input.expectedControlEpoch !== undefined &&
+          res.controlEpoch > input.expectedControlEpoch;
+        if (terminalBlocked || approvalSuperseded || epochStale) {
+          return {
+            committed: false,
+            replayed: false,
+            httpStatus: 409,
+            code: 'CONTROL_EPOCH_STALE',
+            message: `目标 ${input.resourceId} 当前状态为 ${res.status}（controlEpoch=${res.controlEpoch}），禁止从 opReplayCache 重放旧审批结果`,
+            conflict: null,
+            latestResource: res,
+            latestDecision: res.activeDecision,
+            diffSummary: '目标已撤回/作废/取消，禁止重放旧批准回执。',
+            silentOverwritePrevented: true,
+          };
+        }
         return {
           ...structuredClone(existingReplay.result),
           replayed: true,
@@ -1191,12 +1223,18 @@ export class DeviceTrustPolicyService {
     }
 
     // 4. Epoch & Revocation CAS check
+    // Attempt 4 Point 4 (Codex R4 N3): Align domain check with route's effective partition epoch
+    // so an unaffected opportunity is NEVER trapped in a dual-409 deadlock!
+    const effectiveResourceControlEpoch = Math.max(
+      resource.controlEpoch,
+      input.currentPartitionEpoch ?? resource.controlEpoch,
+    );
     const expectedPolicyStale =
       input.expectedPolicyEpoch !== undefined &&
       input.expectedPolicyEpoch !== resource.policyEpoch;
     const expectedControlStale =
       input.expectedControlEpoch !== undefined &&
-      input.expectedControlEpoch !== resource.controlEpoch;
+      input.expectedControlEpoch !== effectiveResourceControlEpoch;
 
     // Special F08 rule: `revoke` is tighten-only and can supersede an already-approved
     // version if the caller targets the latest version OR explicitly revokes an active approval!
@@ -1437,8 +1475,11 @@ export class DeviceTrustPolicyService {
   }
 
   /**
-   * Attempt 3 P0-A3: Stage evidence revision on a private cloned resource WITHOUT
-   * mutating live `resources` or `tenantControlEpochs` until PG18 COMMIT succeeds!
+   * Attempt 3 P0-A3 + Attempt 4 Point 4 (Codex R4 N3):
+   * Stage evidence revision on a private cloned resource WITHOUT mutating live
+   * `resources` or `tenantControlEpochs` until PG18 COMMIT succeeds!
+   * When scoped to a specific `opportunityId`, bumps ONLY that opportunity partition's
+   * epoch (never polluting `tenantControlEpochs` or unrelated opportunities!).
    */
   stageInvalidateResourceOnEvidenceRevision(params: {
     tenantId: string;
@@ -1446,10 +1487,12 @@ export class DeviceTrustPolicyService {
     resourceId: string;
     actorId: string;
     reason?: string;
+    currentPartitionEpoch?: number;
     now?: string;
   }): {
     previousVersion: number;
     nextControlEpoch: number;
+    targetOpportunityId: string | null;
     stagedResource: VersionedDecisionResource;
   } {
     const key = this.resourceKey(
@@ -1470,10 +1513,16 @@ export class DeviceTrustPolicyService {
     const ts = nowIso(params.now);
     const previousVersion = staged.version;
     const priorWasApproved = staged.status === 'approved';
-    const nextControlEpoch = Math.max(
-      this.getControlEpoch(staged.tenantId) + 1,
-      staged.controlEpoch + 1,
-    );
+    const targetOpportunityId =
+      staged.opportunityId && staged.opportunityId !== '*'
+        ? staged.opportunityId
+        : null;
+    const baseEpoch =
+      params.currentPartitionEpoch ??
+      (targetOpportunityId
+        ? staged.controlEpoch
+        : Math.max(this.getControlEpoch(staged.tenantId), staged.controlEpoch));
+    const nextControlEpoch = Math.max(baseEpoch, staged.controlEpoch) + 1;
     staged.evidenceVersion += 1;
     staged.policyEpoch += 1;
     staged.controlEpoch = nextControlEpoch;
@@ -1506,18 +1555,48 @@ export class DeviceTrustPolicyService {
     return {
       previousVersion,
       nextControlEpoch,
+      targetOpportunityId,
       stagedResource: staged,
     };
   }
 
   publishEvidenceRevision(staged: {
     nextControlEpoch: number;
+    targetOpportunityId?: string | null;
     stagedResource: VersionedDecisionResource;
   }): void {
     const res = staged.stagedResource;
     const key = this.resourceKey(res.tenantId, res.resourceType, res.resourceId);
     this.resources.set(key, structuredClone(res));
-    this.syncTenantControlEpoch(res.tenantId, staged.nextControlEpoch);
+    // Attempt 4 Point 4 (Codex R4 N3): Only bump tenant-wide epoch when NOT scoped to a single opportunity!
+    if (!staged.targetOpportunityId) {
+      this.syncTenantControlEpoch(res.tenantId, staged.nextControlEpoch);
+    }
+  }
+
+  /**
+   * Attempt 4 Point 1 (Codex R4 A1): Cascade-invalidate matching live dual-device
+   * resources after PG18 COMMIT of release revocation / draft invalidation.
+   */
+  cascadeInvalidateResources(params: {
+    tenantId: string;
+    releaseIds: readonly string[];
+    draftIds: readonly string[];
+    controlEpoch: number;
+    updatedAt: string;
+  }): void {
+    const relSet = new Set(params.releaseIds);
+    const drfSet = new Set(params.draftIds);
+    for (const res of this.resources.values()) {
+      if (res.tenantId !== params.tenantId) continue;
+      const matches =
+        (res.resourceType === 'release' && relSet.has(res.resourceId)) ||
+        (res.resourceType === 'deliverable_draft' && drfSet.has(res.resourceId));
+      if (!matches) continue;
+      res.status = 'invalidated_by_evidence';
+      res.controlEpoch = Math.max(res.controlEpoch, params.controlEpoch);
+      res.updatedAt = params.updatedAt;
+    }
   }
 
   /**

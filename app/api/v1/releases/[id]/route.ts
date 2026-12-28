@@ -19,6 +19,7 @@ import {
 import { getArtifactVault, type StoredArtifactEntry } from '@/artifacts';
 import { getReleaseStore } from '@/domain/releases';
 import { getDeliverableStore, type ManagedDeliverableDraft } from '@/domain/marketing';
+import { getDeviceTrustService } from '@/policy';
 
 export const dynamic = 'force-dynamic';
 
@@ -304,6 +305,13 @@ export async function DELETE(
           stagedArtifactEntry: item.artifact,
         });
       }
+      await tx.cascadeInvalidateDualDeviceResources({
+        tenantId: actor.tenantId,
+        releaseIds: [id],
+        draftIds: stagedDrafts.map((d) => d.draft.record.draftId),
+        controlEpoch: bumpedEpoch,
+        updatedAt: staged.now,
+      });
       await tx.appendControlEpoch({
         tenantId: actor.tenantId,
         opportunityId: oppId,
@@ -352,6 +360,13 @@ export async function DELETE(
       if (art.releaseId === id) art.approvalStatus = 'invalidated';
     }
   }
+  getDeviceTrustService().cascadeInvalidateResources({
+    tenantId: actor.tenantId,
+    releaseIds: [id],
+    draftIds: stagedDrafts.map((d) => d.draft.record.draftId),
+    controlEpoch: bumpedEpoch,
+    updatedAt: staged.now,
+  });
   runtime.controlPlane.bumpControlEpoch(actor.tenantId, oppId);
   runtime.recordIdempotency(idemRec);
   return response;

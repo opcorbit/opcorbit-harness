@@ -18,6 +18,7 @@ import type {
 } from '@/domain/conversations/model-switch';
 import type { ConversationVersionSnapshot } from '@/domain/conversations/multiturn';
 import type {
+  LateStaleResultRecord,
   SubmitDualDeviceDecisionResult,
   VersionedDecisionResource,
 } from '@/policy/device-trust';
@@ -2514,9 +2515,76 @@ export async function pgReleaseCommandIdempotencyInFlight(
 }
 
 /**
- * Attempt 3 P0-A1: Re-validates live PG18 control_epochs and target resource status
+ * Attempt 4 Point 6 (Grok R4 P1-1): Transitions an `in_flight` command_idempotency row
+ * to terminal `failed` (or `outcome_unknown`) when an external execution fails persist (503),
+ * preventing an immortal `in_flight` row across cold restarts!
+ */
+export async function pgMarkCommandIdempotencyFailed(
+  pool: PgQueryable,
+  params: {
+    tenantId: string;
+    actorId: string;
+    scope: string;
+    idempotencyKey: string;
+    paramsHash: string;
+    expectedVersion?: number;
+    outcomeStatus?: 'failed' | 'outcome_unknown';
+    statusCode: number;
+    body: Record<string, unknown>;
+    runId?: string | null;
+    auditEventId?: string | null;
+  },
+): Promise<void> {
+  await ensureSchemaIfPool(pool);
+  const versionVal = params.expectedVersion ?? 1;
+  const run = async (q: PgQueryable) => {
+    await q.query(
+      `UPDATE command_idempotency SET
+         response_status = $5,
+         response_snapshot = $6::jsonb,
+         outcome_status = $7,
+         run_id = $8,
+         audit_event_id = $9
+       WHERE tenant_id = $1
+         AND actor_id = $2
+         AND scope = $3
+         AND idempotency_key = $4
+         AND params_hash = $10
+         AND if_match_version = $11
+         AND outcome_status = 'in_flight'`,
+      [
+        params.tenantId,
+        params.actorId,
+        params.scope,
+        params.idempotencyKey,
+        params.statusCode,
+        JSON.stringify(params.body),
+        params.outcomeStatus ?? 'failed',
+        params.runId ?? null,
+        params.auditEventId ?? null,
+        params.paramsHash,
+        versionVal,
+      ],
+    );
+  };
+  if (isPgPool(pool)) {
+    const client = await pool.connect();
+    try {
+      await run(client);
+    } finally {
+      client.release();
+    }
+  } else {
+    await run(pool);
+  }
+}
+
+/**
+ * Attempt 3 P0-A1 + Attempt 4 Point 1 (Codex R4 A1):
+ * Re-validates live PG18 control_epochs (including exact opportunity partition!),
+ * underlying deliverable_draft / release rows, and dual_device_decision_resources status
  * BEFORE replaying any cached/PG `approvalSigned=true` idempotency record.
- * Blocks post-revocation / post-invalidation stale replay with HTTP 409/410.
+ * Blocks post-revocation / post-invalidation / post-cancel stale replay with HTTP 409.
  */
 export async function pgAssertApprovalReplayStillValid(
   client: PgQueryable,
@@ -2524,45 +2592,47 @@ export async function pgAssertApprovalReplayStillValid(
     tenantId: string;
     opportunityId?: string | null;
     expectedControlEpoch: number;
+    expectedExactOpportunityEpoch?: number | null;
     draftId?: string | null;
     releaseId?: string | null;
     dualDeviceResourceType?: string | null;
     dualDeviceResourceId?: string | null;
+    replayedApprovalSigned?: boolean;
   },
 ): Promise<void> {
-  const epochRes = await client.query<{ max_epoch: string | null }>(
-    `SELECT MAX(epoch_value)::text AS max_epoch
-       FROM control_epochs
-      WHERE tenant_id = $1
-        AND (opportunity_id IS NULL OR ($2::text IS NOT NULL AND opportunity_id = $2))`,
-    [params.tenantId, params.opportunityId ?? null],
-  );
-  const maxRawEpoch = epochRes.rows[0]?.max_epoch;
-  if (maxRawEpoch !== null && maxRawEpoch !== undefined) {
-    const livePublicEpoch = internalBucketToPublicEpoch(Number(maxRawEpoch));
-    if (livePublicEpoch > params.expectedControlEpoch) {
-      throw new DurableVersionConflictError(
-        409,
-        'CONTROL_EPOCH_STALE',
-        `Control epoch advanced to ${livePublicEpoch} (expected ${params.expectedControlEpoch}); replaying stale approvalSigned=true response is forbidden`,
-      );
-    }
-  }
+  let resolvedOppId = params.opportunityId ?? null;
+  const effectiveDraftId =
+    params.draftId ??
+    (params.dualDeviceResourceType === 'deliverable_draft'
+      ? (params.dualDeviceResourceId ?? null)
+      : null);
+  const effectiveReleaseId =
+    params.releaseId ??
+    (params.dualDeviceResourceType === 'release'
+      ? (params.dualDeviceResourceId ?? null)
+      : null);
 
-  if (params.draftId) {
-    const draftRes = await client.query<{ status: string; release_id: string }>(
-      `SELECT status, release_id FROM deliverable_drafts WHERE id = $1`,
-      [params.draftId],
+  if (effectiveDraftId) {
+    const draftRes = await client.query<{
+      status: string;
+      release_id: string;
+      opportunity_id: string | null;
+    }>(
+      `SELECT status, release_id, opportunity_id FROM deliverable_drafts WHERE id = $1`,
+      [effectiveDraftId],
     );
     const row = draftRes.rows[0];
+    if (row?.opportunity_id && !resolvedOppId) {
+      resolvedOppId = row.opportunity_id;
+    }
     if (row && row.status === 'invalidated') {
       throw new DurableVersionConflictError(
         409,
         'CONFLICT_PARAMS_OR_INVALIDATED',
-        `Deliverable draft ${params.draftId} is invalidated; replaying stale approvalSigned=true response is forbidden`,
+        `Deliverable draft ${effectiveDraftId} is invalidated; replaying stale approvalSigned=true response is forbidden`,
       );
     }
-    if (row?.release_id && !params.releaseId) {
+    if (row?.release_id && !effectiveReleaseId) {
       const relRes = await client.query<{ status: string }>(
         `SELECT status FROM releases WHERE id = $1`,
         [row.release_id],
@@ -2578,24 +2648,35 @@ export async function pgAssertApprovalReplayStillValid(
     }
   }
 
-  if (params.releaseId) {
-    const relRes = await client.query<{ status: string }>(
-      `SELECT status FROM releases WHERE id = $1`,
-      [params.releaseId],
-    );
-    const relStatus = relRes.rows[0]?.status;
+  if (effectiveReleaseId) {
+    const relRes = await client.query<{
+      status: string;
+      opportunity_id: string | null;
+    }>(`SELECT status, opportunity_id FROM releases WHERE id = $1`, [
+      effectiveReleaseId,
+    ]);
+    const relRow = relRes.rows[0];
+    if (relRow?.opportunity_id && !resolvedOppId) {
+      resolvedOppId = relRow.opportunity_id;
+    }
+    const relStatus = relRow?.status;
     if (relStatus === 'invalidated' || relStatus === 'revoked') {
       throw new DurableVersionConflictError(
         409,
         'CONFLICT_PARAMS_OR_INVALIDATED',
-        `Release ${params.releaseId} is ${relStatus}; replaying stale approvalSigned=true response is forbidden`,
+        `Release ${effectiveReleaseId} is ${relStatus}; replaying stale approvalSigned=true response is forbidden`,
       );
     }
   }
 
   if (params.dualDeviceResourceType && params.dualDeviceResourceId) {
-    const decRes = await client.query<{ status: string; control_epoch: number }>(
-      `SELECT status, control_epoch
+    const decRes = await client.query<{
+      status: string;
+      control_epoch: number;
+      opportunity_id: string | null;
+      active_decision: { priorApprovalInvalidated?: boolean } | null;
+    }>(
+      `SELECT status, control_epoch, opportunity_id, active_decision
          FROM dual_device_decision_resources
         WHERE tenant_id = $1 AND resource_type = $2 AND resource_id = $3`,
       [
@@ -2605,18 +2686,74 @@ export async function pgAssertApprovalReplayStillValid(
       ],
     );
     const row = decRes.rows[0];
-    if (
-      row &&
-      (row.status === 'invalidated_by_evidence' ||
+    if (row?.opportunity_id && !resolvedOppId) {
+      resolvedOppId = row.opportunity_id;
+    }
+    if (row) {
+      const terminalBlockedStatus =
+        row.status === 'invalidated_by_evidence' ||
         row.status === 'revoked_invalidated' ||
         row.status === 'revoked' ||
-        Number(row.control_epoch) > params.expectedControlEpoch)
-    ) {
+        row.status === 'cancelled' ||
+        row.status === 'returned_for_revision';
+      const approvalSuperseded =
+        Boolean(params.replayedApprovalSigned) &&
+        (row.status !== 'approved' ||
+          Boolean(row.active_decision?.priorApprovalInvalidated));
+      if (
+        terminalBlockedStatus ||
+        approvalSuperseded ||
+        Number(row.control_epoch) > params.expectedControlEpoch
+      ) {
+        throw new DurableVersionConflictError(
+          409,
+          'CONTROL_EPOCH_STALE',
+          `Dual-device resource ${params.dualDeviceResourceId} is ${row.status} at controlEpoch ${row.control_epoch}; replaying stale approval is forbidden`,
+        );
+      }
+    }
+  }
+
+  const epochRes = await client.query<{ max_epoch: string | null }>(
+    `SELECT MAX(epoch_value)::text AS max_epoch
+       FROM control_epochs
+      WHERE tenant_id = $1
+        AND (opportunity_id IS NULL OR ($2::text IS NOT NULL AND opportunity_id = $2))`,
+    [params.tenantId, resolvedOppId],
+  );
+  const maxRawEpoch = epochRes.rows[0]?.max_epoch;
+  if (maxRawEpoch !== null && maxRawEpoch !== undefined) {
+    const livePublicEpoch = internalBucketToPublicEpoch(Number(maxRawEpoch));
+    if (livePublicEpoch > params.expectedControlEpoch) {
       throw new DurableVersionConflictError(
         409,
         'CONTROL_EPOCH_STALE',
-        `Dual-device resource ${params.dualDeviceResourceId} is ${row.status} at controlEpoch ${row.control_epoch}; replaying stale approval is forbidden`,
+        `Control epoch advanced to ${livePublicEpoch} (expected ${params.expectedControlEpoch}); replaying stale approvalSigned=true response is forbidden`,
       );
+    }
+  }
+
+  if (
+    resolvedOppId &&
+    typeof params.expectedExactOpportunityEpoch === 'number' &&
+    params.expectedExactOpportunityEpoch >= 1
+  ) {
+    const exactOppRes = await client.query<{ max_epoch: string | null }>(
+      `SELECT MAX(epoch_value)::text AS max_epoch
+         FROM control_epochs
+        WHERE tenant_id = $1 AND opportunity_id = $2`,
+      [params.tenantId, resolvedOppId],
+    );
+    const exactRaw = exactOppRes.rows[0]?.max_epoch;
+    if (exactRaw !== null && exactRaw !== undefined) {
+      const liveExactPublic = internalBucketToPublicEpoch(Number(exactRaw));
+      if (liveExactPublic > params.expectedExactOpportunityEpoch) {
+        throw new DurableVersionConflictError(
+          409,
+          'CONTROL_EPOCH_STALE',
+          `Opportunity ${resolvedOppId} exact partition epoch advanced to ${liveExactPublic} (expected ${params.expectedExactOpportunityEpoch}); replaying stale approval is forbidden`,
+        );
+      }
     }
   }
 }
@@ -2882,7 +3019,15 @@ export async function pgUpsertDualDeviceDecisionResource(
          active_decision = $13::jsonb,
          decision_log = $14::jsonb,
          conflicts = $15::jsonb,
-         late_stale_results = $16::jsonb,
+         late_stale_results = COALESCE(
+           (SELECT jsonb_agg(el) FROM (
+              SELECT DISTINCT ON (e->>'staleResultId') e AS el
+                FROM jsonb_array_elements(
+                  COALESCE(dual_device_decision_resources.late_stale_results, '[]'::jsonb) || COALESCE($16::jsonb, '[]'::jsonb)
+                ) AS e
+            ) merged_late),
+           '[]'::jsonb
+         ),
          op_replay_cache = dual_device_decision_resources.op_replay_cache || $17::jsonb,
          updated_at = $18
        WHERE tenant_id = $1
@@ -2947,7 +3092,15 @@ export async function pgUpsertDualDeviceDecisionResource(
        active_decision = EXCLUDED.active_decision,
        decision_log = EXCLUDED.decision_log,
        conflicts = EXCLUDED.conflicts,
-       late_stale_results = EXCLUDED.late_stale_results,
+       late_stale_results = COALESCE(
+         (SELECT jsonb_agg(el) FROM (
+            SELECT DISTINCT ON (e->>'staleResultId') e AS el
+              FROM jsonb_array_elements(
+                COALESCE(dual_device_decision_resources.late_stale_results, '[]'::jsonb) || COALESCE(EXCLUDED.late_stale_results, '[]'::jsonb)
+              ) AS e
+          ) merged_late),
+         '[]'::jsonb
+       ),
        op_replay_cache = dual_device_decision_resources.op_replay_cache || EXCLUDED.op_replay_cache,
        updated_at = EXCLUDED.updated_at
      WHERE dual_device_decision_resources.version < EXCLUDED.version`,
@@ -2982,9 +3135,47 @@ export async function pgUpsertDualDeviceDecisionResource(
 }
 
 /**
- * Attempt 3 P0-A3 / B6: Appends a late stale result audit record onto an existing
- * `dual_device_decision_resources` row WITHOUT bumping business version and
- * strictly asserting `version = $expectedVersion` + `rowCount === 1`.
+ * Attempt 4 Point 1 (Codex R4 A1): Cascade-invalidates matching `dual_device_decision_resources`
+ * rows inside the same PG transaction when releases/drafts are revoked or invalidated.
+ */
+export async function pgCascadeInvalidateDualDeviceResources(
+  pool: PgQueryable,
+  params: {
+    tenantId: string;
+    releaseIds: readonly string[];
+    draftIds: readonly string[];
+    controlEpoch: number;
+    updatedAt: string;
+  },
+): Promise<void> {
+  if (params.releaseIds.length === 0 && params.draftIds.length === 0) return;
+  await ensureSchemaIfPool(pool);
+  await pool.query(
+    `UPDATE dual_device_decision_resources
+        SET status = 'invalidated_by_evidence',
+            control_epoch = GREATEST(control_epoch, $4),
+            updated_at = $5
+      WHERE tenant_id = $1
+        AND (
+          (resource_type = 'release' AND resource_id = ANY($2::text[]))
+          OR (resource_type = 'deliverable_draft' AND resource_id = ANY($3::text[]))
+        )`,
+    [
+      params.tenantId,
+      [...params.releaseIds],
+      [...params.draftIds],
+      params.controlEpoch,
+      params.updatedAt,
+    ],
+  );
+}
+
+/**
+ * Attempt 3 P0-A3 / B6 + Attempt 4 Point 3 (Codex R4 N2 + Grok R4 P2-2):
+ * Locks the target `dual_device_decision_resources` row `FOR UPDATE` (creating
+ * an unpersisted default seed row atomically if absent) and atomically appends
+ * the single `newRecord` (deduplicated by `staleResultId`) onto the DB-locked
+ * `late_stale_results` array — zero lost records under concurrent `late_result` writes!
  */
 export async function pgAppendDualDeviceLateStaleResult(
   pool: PgQueryable,
@@ -2993,25 +3184,106 @@ export async function pgAppendDualDeviceLateStaleResult(
     resourceType: VersionedDecisionResource['resourceType'];
     resourceId: string;
     expectedVersion: number;
-    lateStaleResults: VersionedDecisionResource['lateStaleResults'];
+    newRecord: LateStaleResultRecord;
+    initialResource?: VersionedDecisionResource;
     updatedAt: string;
   },
-): Promise<void> {
+): Promise<LateStaleResultRecord[]> {
   await ensureSchemaIfPool(pool);
-  const res = await pool.query(
+  let locked = await pool.query<{ version: number }>(
+    `SELECT version
+       FROM dual_device_decision_resources
+      WHERE tenant_id = $1 AND resource_type = $2 AND resource_id = $3
+      FOR UPDATE`,
+    [params.tenantId, params.resourceType, params.resourceId],
+  );
+
+  if (locked.rows.length === 0 && params.initialResource) {
+    const seed = params.initialResource;
+    const insRes = await pool.query<{
+      late_stale_results: LateStaleResultRecord[];
+    }>(
+      `INSERT INTO dual_device_decision_resources (
+         tenant_id, resource_type, resource_id, project_id, opportunity_id,
+         version, evidence_version, policy_epoch, control_epoch, status,
+         effective_executor_id, dispatch_count, active_decision,
+         decision_log, conflicts, late_stale_results, op_replay_cache, updated_at
+       )
+       VALUES (
+         $1, $2, $3, $4, $5,
+         $6, $7, $8, $9, $10,
+         $11, $12, $13::jsonb,
+         $14::jsonb, $15::jsonb, $16::jsonb, '{}'::jsonb, $17
+       )
+       ON CONFLICT (tenant_id, resource_type, resource_id) DO NOTHING
+       RETURNING late_stale_results`,
+      [
+        seed.tenantId,
+        seed.resourceType,
+        seed.resourceId,
+        seed.projectId,
+        seed.opportunityId,
+        seed.version,
+        seed.evidenceVersion,
+        seed.policyEpoch,
+        seed.controlEpoch,
+        seed.status,
+        seed.effectiveExecutorId,
+        seed.dispatchCount,
+        seed.activeDecision ? JSON.stringify(seed.activeDecision) : null,
+        JSON.stringify(seed.decisionLog),
+        JSON.stringify(seed.conflicts),
+        JSON.stringify(seed.lateStaleResults),
+        params.updatedAt,
+      ],
+    );
+    if (insRes.rowCount === 1) {
+      return insRes.rows[0]!.late_stale_results ?? [];
+    }
+    // Concurrent insert won — re-lock the winning row and merge!
+    locked = await pool.query<{ version: number }>(
+      `SELECT version
+         FROM dual_device_decision_resources
+        WHERE tenant_id = $1 AND resource_type = $2 AND resource_id = $3
+        FOR UPDATE`,
+      [params.tenantId, params.resourceType, params.resourceId],
+    );
+  }
+
+  if (
+    locked.rows.length === 0 ||
+    Number(locked.rows[0]!.version) !== params.expectedVersion
+  ) {
+    throw new DurableVersionConflictError(
+      412,
+      'PRECONDITION_VERSION_MISMATCH',
+      `Failed to append late stale result for ${params.resourceId}: durable PG18 row missing or version != v${params.expectedVersion}`,
+    );
+  }
+
+  const res = await pool.query<{ late_stale_results: LateStaleResultRecord[] }>(
     `UPDATE dual_device_decision_resources
-        SET late_stale_results = $5::jsonb,
-            updated_at = $6
+        SET late_stale_results = CASE
+              WHEN EXISTS (
+                SELECT 1
+                  FROM jsonb_array_elements(COALESCE(dual_device_decision_resources.late_stale_results, '[]'::jsonb)) AS el
+                 WHERE el->>'staleResultId' = $5
+              ) THEN COALESCE(dual_device_decision_resources.late_stale_results, '[]'::jsonb)
+              ELSE COALESCE(dual_device_decision_resources.late_stale_results, '[]'::jsonb) || jsonb_build_array($6::jsonb)
+            END,
+            updated_at = $7
       WHERE tenant_id = $1
         AND resource_type = $2
         AND resource_id = $3
-        AND version = $4`,
+        AND version = $4
+      RETURNING late_stale_results`,
     [
       params.tenantId,
       params.resourceType,
       params.resourceId,
       params.expectedVersion,
-      JSON.stringify(params.lateStaleResults),
+      params.newRecord.staleResultId,
+      JSON.stringify(params.newRecord),
       params.updatedAt,
     ],
   );
@@ -3022,6 +3294,7 @@ export async function pgAppendDualDeviceLateStaleResult(
       `Failed to append late stale result for ${params.resourceId}: durable PG18 row missing or version != v${params.expectedVersion}`,
     );
   }
+  return res.rows[0]!.late_stale_results ?? [];
 }
 
 export async function pgUpsertDeviceTrustSession(

@@ -405,6 +405,9 @@ export async function POST(
       const sessionAuthorizedMode =
         runtime.getExplicitSessionAuthorizedExecutionMode(session.sessionId);
 
+      // Attempt 4 Point 7 (Codex R4 B5 + Grok R4 P2-3): Stage coordinator switch WITHOUT mutating
+      // live `coordinator.switchHistory` BEFORE `preSelectExecutionModeAsync` awaits `INSERT INTO audit_events`
+      // or BEFORE PG18 COMMIT!
       const switched = coordinator.switchModel({
         tenantId: actor.tenantId,
         actorId: actor.actorId,
@@ -428,6 +431,7 @@ export async function POST(
         controlEpoch,
         expectedPolicyEpoch: parsed.data.expectedPolicyEpoch,
         expectedControlEpoch: parsed.data.expectedControlEpoch,
+        stageOnly: true,
       });
 
       const synced = await runtime.conversations.preSelectExecutionModeAsync({
@@ -445,8 +449,6 @@ export async function POST(
       });
 
       if (!runtime.canAccessConversation(actor.actorId, synced.thread)) {
-        coordinator.restoreConversationSnapshot(id, coordinatorSnapshot);
-        engine.restoreSessionSnapshot(id, engineSnapshot);
         releaseInFlight();
         return uniformNotFoundResponse(requestId);
       }
@@ -473,19 +475,17 @@ export async function POST(
           costStatus: parsed.data.recordLeafReceipt.costStatus,
           policyEpoch,
           controlEpoch,
+          stageOnly: true,
         });
       }
 
-      const stagedSwitchHistory = coordinator.getSwitchHistory(id);
-      const stagedLeafReceipts = coordinator.getLeafReceipts(id);
-      const stagedUsageByModel = coordinator.summarizeUsageByModel(id);
+      const stagedSwitchHistory = switched.switchHistory;
+      const stagedLeafReceipts = recordedLeafReceipt
+        ? [...coordinator.getLeafReceipts(id), recordedLeafReceipt]
+        : coordinator.getLeafReceipts(id);
+      const stagedUsageByModel =
+        coordinator.summarizeUsageFromReceipts(stagedLeafReceipts);
       const stagedPreservedSnapshots = engine.getPreservedSnapshots(id);
-      const stagedCoordinatorSnapshot =
-        coordinator.captureConversationSnapshot(id);
-
-      // Consensus P1-B (Codex B5 + Grok P1-2): Restore live coordinator snapshot BEFORE
-      // awaiting PG18 COMMIT so concurrent GET sees ONLY committed v1 state!
-      coordinator.restoreConversationSnapshot(id, coordinatorSnapshot);
 
       const response = apiSuccessResponse({
         status: 200,
@@ -575,7 +575,11 @@ export async function POST(
 
       // Publish committed thread + coordinator state into live memory ONLY AFTER PG18 COMMIT!
       runtime.conversations.publishThread(synced.thread);
-      coordinator.restoreConversationSnapshot(id, stagedCoordinatorSnapshot);
+      coordinator.publishStagedSwitch(id, {
+        activeSelection: switched.activeSelection,
+        switchEvent: switched.switchEvent,
+        leafReceipt: recordedLeafReceipt,
+      });
       runtime.recordIdempotency(idemRec);
       return response;
     } catch (err) {

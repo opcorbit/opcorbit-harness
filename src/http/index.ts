@@ -51,6 +51,7 @@ export {
   bumpCorePublishGeneration,
   ensureCoreStateHydratedFromPg,
   mapCorePersistenceErrorToResponse,
+  markPgIdempotencyFailed,
   persistApprovalReceiptToPg,
   persistArtifactReceiptToPg,
   persistArtifactToPg,

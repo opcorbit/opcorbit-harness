@@ -6,7 +6,7 @@ import {
   getDeviceTrustService,
 } from '@/policy';
 import { getDeliverableStore } from '@/domain/marketing';
-import { constantTimeSha256Equals } from '@/domain/releases';
+import { constantTimeSha256Equals, getReleaseStore } from '@/domain/releases';
 import {
   apiErrorResponse,
   apiSuccessResponse,
@@ -259,12 +259,29 @@ export async function POST(request: Request) {
     };
 
     try {
+      const liveEvRes = deviceService.getResource(
+        actor.tenantId,
+        evData.resourceType,
+        evData.resourceId,
+      );
+      const evOppId =
+        liveEvRes?.opportunityId && liveEvRes.opportunityId !== '*'
+          ? liveEvRes.opportunityId
+          : null;
+      const currentPartitionEpoch = evOppId
+        ? (runtime.controlPlane.getExactPartitionEpoch?.(
+            actor.tenantId,
+            evOppId,
+          ) ?? runtime.controlPlane.getControlEpoch(actor.tenantId, evOppId))
+        : runtime.controlPlane.getControlEpoch(actor.tenantId, null);
+
       const staged = deviceService.stageInvalidateResourceOnEvidenceRevision({
         tenantId: actor.tenantId,
-        resourceType: parsed.data.resourceType,
-        resourceId: parsed.data.resourceId,
+        resourceType: evData.resourceType,
+        resourceId: evData.resourceId,
         actorId: actor.actorId,
-        reason: parsed.data.reason,
+        reason: evData.reason,
+        currentPartitionEpoch,
       });
 
       const response = apiSuccessResponse({
@@ -319,7 +336,8 @@ export async function POST(request: Request) {
           pgReplayStatus = pgRes.record.status;
           return;
         }
-        await tx.assertDualDeviceDecisionMutable(
+        // Attempt 4 Point 2 (Codex R4 N1): Handle unpersisted default seed (existingRow === null) cleanly!
+        const existingRow = await tx.assertDualDeviceDecisionMutable(
           actor.tenantId,
           staged.stagedResource.resourceType,
           staged.stagedResource.resourceId,
@@ -332,11 +350,15 @@ export async function POST(request: Request) {
             staged.stagedResource.resourceType,
             staged.stagedResource.resourceId,
           ),
-          { expectedPreviousVersion: staged.previousVersion },
+          {
+            isInitialCreate: existingRow === null,
+            expectedPreviousVersion: existingRow?.version,
+          },
         );
+        // Attempt 4 Point 4 (Codex R4 N3): Scope epoch bump to target opportunity partition (NEVER global wildcard when opportunity-scoped!)
         await tx.appendControlEpoch({
           tenantId: actor.tenantId,
-          opportunityId: null,
+          opportunityId: staged.targetOpportunityId,
           epochValue: staged.nextControlEpoch,
           actorId: actor.actorId,
           reason: evData.reason ?? 'evidence_revision',
@@ -361,7 +383,7 @@ export async function POST(request: Request) {
       deviceService.publishEvidenceRevision(staged);
       runtime.hydrateControlEpochFromPersisted(
         actor.tenantId,
-        null,
+        staged.targetOpportunityId,
         staged.nextControlEpoch,
       );
       runtime.recordIdempotency(idemRec);
@@ -502,6 +524,7 @@ export async function POST(request: Request) {
 
       let pgReplayBody: Record<string, unknown> | null = null;
       let pgReplayStatus = 200;
+      let mergedLateResults = staged.stagedResource.lateStaleResults;
       await withCorePersistenceTransaction(runtime, async (tx) => {
         const pgRes = await tx.reserveIdempotencyInFlight({
           tenantId: actor.tenantId,
@@ -518,14 +541,23 @@ export async function POST(request: Request) {
           pgReplayStatus = pgRes.record.status;
           return;
         }
-        await tx.appendDualDeviceLateStaleResult({
+        // Attempt 4 Point 3 (Codex R4 N2 + Grok R4 P2-2): Atomic DB append under FOR UPDATE lock!
+        mergedLateResults = await tx.appendDualDeviceLateStaleResult({
           tenantId: actor.tenantId,
           resourceType: staged.stagedResource.resourceType,
           resourceId: staged.stagedResource.resourceId,
           expectedVersion: staged.stagedResource.version,
-          lateStaleResults: staged.stagedResource.lateStaleResults,
+          newRecord: staged.record,
+          initialResource: staged.stagedResource,
           updatedAt: staged.stagedResource.updatedAt,
         });
+        staged.stagedResource.lateStaleResults = mergedLateResults;
+        const mergedData = clonedBody.data as
+          | { resource?: { lateStaleResults?: unknown } }
+          | undefined;
+        if (mergedData?.resource) {
+          mergedData.resource.lateStaleResults = mergedLateResults;
+        }
         await tx.finalizeIdempotency(idemRec);
       });
 
@@ -542,10 +574,27 @@ export async function POST(request: Request) {
         });
       }
 
-      // Publish into live memory ONLY AFTER PG18 COMMIT succeeded!
+      // Publish DB-merged late_stale_results into live memory ONLY AFTER PG18 COMMIT succeeded!
+      staged.stagedResource.lateStaleResults = mergedLateResults;
       deviceService.publishLateStaleResult(staged);
       runtime.recordIdempotency(idemRec);
-      return response;
+      return apiSuccessResponse({
+        requestId,
+        operationId,
+        etagVersion: staged.stagedResource.version,
+        meta: buildDefaultMeta({
+          workRev: staged.stagedResource.version,
+          policyEpoch: staged.stagedResource.policyEpoch,
+          controlEpoch: staged.stagedResource.controlEpoch,
+          allowedActions: ['inspect_late_result'],
+        }),
+        data: {
+          quarantined: staged.quarantined,
+          overwroteActiveDecision: staged.overwroteActiveDecision,
+          record: staged.record,
+          resource: staged.stagedResource,
+        },
+      });
     } catch (err) {
       releaseLateInFlight();
       const mapped = mapCorePersistenceErrorToResponse(
@@ -668,18 +717,44 @@ export async function POST(request: Request) {
     reassignToExecutorId: parsed.data.reassignToExecutorId ?? null,
   });
 
-  // P0-C + Codex P0-04: Strictly mandatory expectedControlEpoch BEFORE any write or replay!
-  const effectiveExpectedControlEpoch = parsed.data.expectedControlEpoch;
+  // P0-C + Codex P0-04 + Attempt 4 Point 1 & Point 4:
+  // Resolve authoritative opportunityId from payload, live dual-device resource, draft, or release!
+  const existingDecisionRes = deviceService.getResource(
+    actor.tenantId,
+    decData.resourceType,
+    decData.resourceId,
+  );
+  const liveUnderlyingDraft =
+    decData.resourceType === 'deliverable_draft'
+      ? getDeliverableStore().drafts.get(decData.resourceId)
+      : undefined;
+  const liveUnderlyingRelease =
+    decData.resourceType === 'release'
+      ? getReleaseStore().releases.get(decData.resourceId)
+      : liveUnderlyingDraft
+        ? getReleaseStore().releases.get(liveUnderlyingDraft.record.releaseId)
+        : undefined;
+  const resolvedOppId =
+    decData.opportunityId ??
+    liveUnderlyingDraft?.record.opportunityId ??
+    liveUnderlyingRelease?.record.opportunityId ??
+    (existingDecisionRes?.opportunityId &&
+    existingDecisionRes.opportunityId !== '*'
+      ? existingDecisionRes.opportunityId
+      : null);
+
+  // Strictly mandatory expectedControlEpoch BEFORE any write or replay!
+  const effectiveExpectedControlEpoch = decData.expectedControlEpoch;
   try {
     runtime.assertMutationAllowedSync(
       actor.tenantId,
       null,
       effectiveExpectedControlEpoch,
     );
-    if (parsed.data.opportunityId) {
+    if (resolvedOppId) {
       runtime.assertMutationAllowedSync(
         actor.tenantId,
-        parsed.data.opportunityId,
+        resolvedOppId,
         effectiveExpectedControlEpoch,
       );
     }
@@ -695,6 +770,23 @@ export async function POST(request: Request) {
       });
     }
     throw err;
+  }
+
+  // Attempt 4 Point 1 (Codex R4 A1): Block BOTH fresh approvals AND replays if underlying
+  // deliverable_draft or release is invalidated/revoked!
+  if (
+    liveUnderlyingDraft?.record.status === 'invalidated' ||
+    liveUnderlyingRelease?.record.status === 'invalidated' ||
+    liveUnderlyingRelease?.record.status === 'revoked'
+  ) {
+    return apiErrorResponse({
+      status: 409,
+      code: 'CONFLICT_PARAMS_OR_INVALIDATED',
+      message: `底层交付件或放行凭证已失效/撤回，禁止核准或重放旧审批回执（resourceId=${decData.resourceId}）`,
+      requestId,
+      operationId,
+      clearClientCache: true,
+    });
   }
 
   const reserved = runtime.reserveIdempotencyInFlight({
@@ -725,26 +817,67 @@ export async function POST(request: Request) {
     });
   }
   if (reserved.kind === 'replay') {
-    // Attempt 3 P0-A1: Block replaying stale approvalSigned=true after invalidation/revocation!
+    // Attempt 3 P0-A1 + Attempt 4 Point 1 (Codex R4 A1):
+    // Block replaying stale approvalSigned=true after invalidation/revocation/cancel OR exact opp partition advance!
     const liveRes = deviceService.getResource(
       actor.tenantId,
-      parsed.data.resourceType,
-      parsed.data.resourceId,
+      decData.resourceType,
+      decData.resourceId,
     );
+    const replayDataObj = reserved.record.body?.data as
+      | { approvalSigned?: boolean; opportunityExactControlEpoch?: number }
+      | undefined;
+    const replayWasApproval = Boolean(replayDataObj?.approvalSigned);
+    const replayOppExactEpoch =
+      typeof replayDataObj?.opportunityExactControlEpoch === 'number'
+        ? replayDataObj.opportunityExactControlEpoch
+        : null;
+    const liveOppExactEpoch = resolvedOppId
+      ? (runtime.controlPlane.getExactPartitionEpoch?.(
+          actor.tenantId,
+          resolvedOppId,
+        ) ?? null)
+      : null;
+
     if (
-      liveRes &&
-      (liveRes.status === 'invalidated_by_evidence' ||
-        liveRes.status === 'revoked_invalidated' ||
-        liveRes.controlEpoch > effectiveExpectedControlEpoch)
+      replayOppExactEpoch !== null &&
+      liveOppExactEpoch !== null &&
+      liveOppExactEpoch > replayOppExactEpoch
     ) {
       return apiErrorResponse({
         status: 409,
         code: 'CONTROL_EPOCH_STALE',
-        message: `双端决议目标 ${parsed.data.resourceId} 当前已失效或撤回（status=${liveRes.status}, controlEpoch=${liveRes.controlEpoch}），禁止重放旧审批回执`,
+        message: `商机 ${resolvedOppId} 控制纪元已推进（${replayOppExactEpoch} -> ${liveOppExactEpoch}），禁止重放旧审批回执`,
         requestId,
         operationId,
         clearClientCache: true,
       });
+    }
+
+    if (liveRes) {
+      const terminalBlocked =
+        liveRes.status === 'invalidated_by_evidence' ||
+        liveRes.status === 'revoked_invalidated' ||
+        liveRes.status === 'cancelled' ||
+        liveRes.status === 'returned_for_revision';
+      const approvalSuperseded =
+        replayWasApproval &&
+        (liveRes.status !== 'approved' ||
+          Boolean(liveRes.activeDecision?.priorApprovalInvalidated));
+      if (
+        terminalBlocked ||
+        approvalSuperseded ||
+        liveRes.controlEpoch > effectiveExpectedControlEpoch
+      ) {
+        return apiErrorResponse({
+          status: 409,
+          code: 'CONTROL_EPOCH_STALE',
+          message: `双端决议目标 ${decData.resourceId} 当前状态为 ${liveRes.status}（controlEpoch=${liveRes.controlEpoch}），禁止重放旧审批回执`,
+          requestId,
+          operationId,
+          clearClientCache: true,
+        });
+      }
     }
     const replayBody = structuredClone(reserved.record.body) as Record<
       string,
@@ -796,27 +929,34 @@ export async function POST(request: Request) {
   // live DeviceTrustPolicyService is NEVER mutated until PG18 COMMIT succeeds!
   const partitionControlEpoch = runtime.controlPlane.getControlEpoch(
     actor.tenantId,
-    parsed.data.opportunityId ?? null,
+    resolvedOppId,
   );
+  const opportunityExactControlEpoch = resolvedOppId
+    ? (runtime.controlPlane.getExactPartitionEpoch?.(
+        actor.tenantId,
+        resolvedOppId,
+      ) ?? null)
+    : null;
   const staged = deviceService.stageSubmitDualDeviceDecision({
-    resourceType: parsed.data.resourceType,
-    resourceId: parsed.data.resourceId,
+    resourceType: decData.resourceType,
+    resourceId: decData.resourceId,
     tenantId: actor.tenantId,
-    projectId: parsed.data.projectId,
-    opportunityId: parsed.data.opportunityId,
-    action: parsed.data.action,
+    projectId: decData.projectId,
+    opportunityId: resolvedOppId ?? undefined,
+    action: decData.action,
     actorId: actor.actorId,
-    deviceId: parsed.data.deviceId,
+    deviceId: decData.deviceId,
     deviceTrustId,
     deviceToken,
     operationId,
     idempotencyKey: idempotencyKey ?? undefined,
     expectedIfMatchVersion: expectedVersion,
-    expectedPolicyEpoch: parsed.data.expectedPolicyEpoch,
+    expectedPolicyEpoch: decData.expectedPolicyEpoch,
     expectedControlEpoch: effectiveExpectedControlEpoch,
     initialControlEpoch: partitionControlEpoch,
-    reason: parsed.data.reason,
-    reassignToExecutorId: parsed.data.reassignToExecutorId,
+    currentPartitionEpoch: partitionControlEpoch,
+    reason: decData.reason,
+    reassignToExecutorId: decData.reassignToExecutorId,
   });
   const result = staged.result;
 
@@ -883,6 +1023,9 @@ export async function POST(request: Request) {
       replayed: result.replayed,
       priorApprovalInvalidated: result.priorApprovalInvalidated,
       approvalSigned,
+      ...(opportunityExactControlEpoch !== null
+        ? { opportunityExactControlEpoch }
+        : {}),
       decision: result.decision,
       resource: result.resource,
       serverReceipt,
@@ -925,12 +1068,20 @@ export async function POST(request: Request) {
           createdAt: result.decision.committedAt,
         });
         if (pgRes.kind === 'replay') {
+          const pgReplayData = pgRes.record.body?.data as
+            | { approvalSigned?: boolean; opportunityExactControlEpoch?: number }
+            | undefined;
           await tx.assertApprovalReplayStillValid({
             tenantId: actor.tenantId,
-            opportunityId: decData.opportunityId ?? null,
+            opportunityId: resolvedOppId,
             expectedControlEpoch: effectiveExpectedControlEpoch,
+            expectedExactOpportunityEpoch:
+              typeof pgReplayData?.opportunityExactControlEpoch === 'number'
+                ? pgReplayData.opportunityExactControlEpoch
+                : null,
             dualDeviceResourceType: decData.resourceType,
             dualDeviceResourceId: decData.resourceId,
+            replayedApprovalSigned: Boolean(pgReplayData?.approvalSigned),
           });
           pgReplayRecord = structuredClone(pgRes.record.body);
           pgReplayStatus = pgRes.record.status;

@@ -405,9 +405,11 @@ export async function POST(
         boundRevocationCheckSync: boundGuard.checkSync,
         abortSignal: request.signal,
         requireBoundRevocationCheck: true,
+        stageOnly: true,
       });
 
       const postReopenThread =
+        reopened.stagedThread ??
         runtime.conversations.getConversation(actor.tenantId, actor.actorId, id) ??
         lockedThread;
       const activeSelection = coordinator.getReadOnlyActiveSelectionForThread({
@@ -419,7 +421,7 @@ export async function POST(
 
       const latestThread =
         parsed.data.mode === 'rerun_turn_with_model'
-          ? runtime.conversations.getConversation(actor.tenantId, actor.actorId, id)!
+          ? (reopened.stagedThread ?? postReopenThread)
           : (
               await runtime.conversations.preSelectExecutionModeAsync({
                 tenantId: actor.tenantId,
@@ -444,18 +446,20 @@ export async function POST(
         return uniformNotFoundResponse(requestId);
       }
 
-      // Consensus P1-B (Codex B5 + Grok P1-2): Capture staged snapshots & restore live
-      // memory to pre-commit vN BEFORE awaiting PG18 COMMIT so concurrent GET never reads uncommitted state!
-      const stagedSwitchHistory = coordinator.getSwitchHistory(id);
-      const stagedLeafReceipts = coordinator.getLeafReceipts(id);
-      const stagedUsageByModel = coordinator.summarizeUsageByModel(id);
-      const stagedPreservedSnapshots = engine.getPreservedSnapshots(id);
-      const stagedCoordinatorSnapshot =
-        coordinator.captureConversationSnapshot(id);
-      const stagedEngineSnapshot = engine.captureSessionSnapshot(id);
+      // Consensus P1-B (Codex B5 + Grok P1-2) + Attempt 4 Point 7:
+      // Compute staged arrays without leaving any live mutation exposed during PG18 COMMIT!
+      const stagedSwitchHistory = reopened.stagedSwitch
+        ? [...coordinator.getSwitchHistory(id), reopened.stagedSwitch.switchEvent]
+        : coordinator.getSwitchHistory(id);
+      const stagedLeafReceipts = reopened.stagedSwitch?.leafReceipt
+        ? [...coordinator.getLeafReceipts(id), reopened.stagedSwitch.leafReceipt]
+        : coordinator.getLeafReceipts(id);
+      const stagedUsageByModel =
+        coordinator.summarizeUsageFromReceipts(stagedLeafReceipts);
+      const stagedPreservedSnapshots = reopened.session.preservedSnapshots;
+      const stagedEngineSnapshot = structuredClone(reopened.session);
 
-      runtime.conversations.restoreFullThreadSnapshot(id, fullThreadSnapshot);
-      coordinator.restoreConversationSnapshot(id, coordinatorSnapshot);
+      // For non-rerun modes that still updated engine in-place, restore pre-commit engine snapshot before PG TX
       engine.restoreSessionSnapshot(id, engineSnapshot);
 
       const response = apiSuccessResponse({
@@ -547,7 +551,9 @@ export async function POST(
 
       // Publish committed thread + coordinator + engine state ONLY AFTER PG18 COMMIT!
       runtime.conversations.publishThread(latestThread);
-      coordinator.restoreConversationSnapshot(id, stagedCoordinatorSnapshot);
+      if (reopened.stagedSwitch) {
+        coordinator.publishStagedSwitch(id, reopened.stagedSwitch);
+      }
       engine.restoreSessionSnapshot(id, stagedEngineSnapshot);
       runtime.recordIdempotency(idemRec);
       return response;

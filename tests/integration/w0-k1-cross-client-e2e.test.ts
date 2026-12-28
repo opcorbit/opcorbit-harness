@@ -3279,7 +3279,7 @@ describe.skipIf(!HAS_PG_TEST)(
           deviceId: `iphone_r2_persist_${randomUUID().slice(0, 6)}`,
           deviceKind: 'mobile_rn',
           deviceLabel: 'R2 Persistent iPhone',
-          originUrl: 'https://workspace.opcorbit.internal',
+          originUrl: 'https://workspace.example.test',
           operationId: `op_r2_enroll_${randomUUID().slice(0, 6)}`,
         }),
       });
@@ -4463,7 +4463,7 @@ describe.skipIf(!HAS_PG_TEST)(
             deviceId: `iphone_b1_verify_${randomUUID().slice(0, 6)}`,
             deviceKind: 'mobile_rn',
             deviceLabel: 'B1 Cold-Start Verify iPhone',
-            originUrl: 'https://workspace.opcorbit.internal',
+            originUrl: 'https://workspace.example.test',
             operationId: `op_b1_enroll_${randomUUID().slice(0, 6)}`,
           }),
         },
@@ -4701,6 +4701,1057 @@ describe.skipIf(!HAS_PG_TEST)(
       expect(b5FinalJson.data.conversation.selectedModelId).toBe(
         'enterprise-claude-sonnet',
       );
+    }, 45_000);
+
+    it('K1-7 (Attempt 4 Precision Closure): proves Point 1 (A1) devices/decisions replay live draft/release/work_item validity & exact opp epoch, Point 2 (N1) empty-table wi_alpha_001 evidence_revision, Point 3 (N2) concurrent late_result atomic merge, Point 4 (N3) opp-scoped evidence_revision epoch without cross-opp deadlock, Point 5 (B1+P1-3) serialized single-flight hydration & auditEvents preservation, Point 6 (Grok P1-1) BYOS SSE staged auditEvents & non-immortal failed idempotency on 503, and Point 7 (B5+P1-2) switch-model audit-pause staging & reopen rerun_turn_with_model staging', async () => {
+      await coldRestartServer();
+      const approverLogin = await loginRealSession('approver_a');
+      const reviewerLogin = await loginRealSession('reviewer_b');
+      const approverFetch = createRealBackendFetch(approverLogin.cookieHeader);
+      const reviewerFetch = createRealBackendFetch(reviewerLogin.cookieHeader);
+
+      // -----------------------------------------------------------------------
+      // Point 1 (Codex R4 A1):
+      // 1a) Wildcard epoch > opp_alpha_001 exact epoch -> approve draft via /devices/decisions
+      //     -> cascade /releases/:id/revoke (invalidates draft & bumps opp exact epoch while max stays same!)
+      //     -> replay /devices/decisions MUST reject 409 (BOTH in-memory AND PG completed replay)!
+      // -----------------------------------------------------------------------
+      const snap1 = await fetchDeliverablesServerSnapshot({
+        fetchImpl: approverFetch,
+      });
+      expect(snap1.ok).toBe(true);
+      if (!snap1.ok) throw new Error(snap1.message);
+      let oppAlpha = snap1.data.opportunities.find(
+        (o) => o.opportunityId === 'opp_alpha_001',
+      )!;
+      if (!oppAlpha.buyerVerified) {
+        const supp = await submitSupplementBuyerEvidence({
+          opportunity: oppAlpha,
+          fetchImpl: approverFetch,
+        });
+        expect(supp.ok).toBe(true);
+        const reSnap = await fetchDeliverablesServerSnapshot({
+          fetchImpl: approverFetch,
+        });
+        expect(reSnap.ok).toBe(true);
+        if (!reSnap.ok) throw new Error(reSnap.message);
+        oppAlpha = reSnap.data.opportunities.find(
+          (o) => o.opportunityId === 'opp_alpha_001',
+        )!;
+      }
+
+      const issuedA1 = await submitIssueReleaseAndGenerateDraft({
+        opportunity: oppAlpha,
+        currentActor: snap1.data.actor,
+        reviewerActorId: 'reviewer_b',
+        expectedControlEpoch: oppAlpha.controlEpoch ?? 1,
+        fields: {
+          serviceName: 'A4 Point 1 Draft Replay Guard',
+          requiredInputs: ['脱敏摘要'],
+          deliverableScope: '内部校验单页',
+        },
+        checklist: {
+          serviceNameApproved: true,
+          requiredInputsApproved: true,
+          deliverableScopeApproved: true,
+          expiresAtReviewed: true,
+        },
+        singlePersonMode: false,
+        singlePersonOptInAt: null,
+        stage1ConfirmedAt: '2026-12-28T21:00:00.000Z',
+        stage2ConfirmedAt: '2026-12-28T21:00:10.000Z',
+        fetchImpl: approverFetch,
+      });
+      expect(issuedA1.ok).toBe(true);
+      if (!issuedA1.ok) throw new Error(issuedA1.message);
+      const draftP1 = issuedA1.data.draft;
+      const releaseP1 = issuedA1.data.release;
+
+      // Raise tenant wildcard epoch ABOVE opp_alpha_001 exact epoch (so bumping opp exact by +1 keeps effective max unchanged!)
+      const oppExactBefore =
+        getRuntimeState().controlPlane.getExactPartitionEpoch!(
+          'tenant_synth_001',
+          'opp_alpha_001',
+        );
+      const targetWildcard = oppExactBefore + 2;
+      await withCorePersistenceTransaction(getRuntimeState(), async (tx) => {
+        await tx.appendControlEpoch({
+          tenantId: 'tenant_synth_001',
+          opportunityId: null,
+          epochValue: targetWildcard,
+          actorId: 'approver_a',
+          reason: 'a4_p1_wildcard_above_opp',
+        });
+      });
+      getRuntimeState().hydrateControlEpochFromPersisted(
+        'tenant_synth_001',
+        null,
+        targetWildcard,
+      );
+      getDeviceTrustService().syncTenantControlEpoch(
+        'tenant_synth_001',
+        targetWildcard,
+      );
+
+      const decDraftKey = `idem_a4_p1_draft_${randomUUID().slice(0, 6)}`;
+      const decDraftBody = JSON.stringify({
+        kind: 'decision',
+        resourceType: 'deliverable_draft',
+        resourceId: draftP1.draftId,
+        projectId: draftP1.projectId,
+        opportunityId: draftP1.opportunityId,
+        action: 'approve',
+        deviceId: 'iphone_a4_p1',
+        expectedIfMatchVersion: 1,
+        expectedControlEpoch: targetWildcard,
+        expectedRenderedSha256: draftP1.renderedSha256,
+      });
+      const decDraftApproveRes = await reviewerFetch(
+        `${SERVER_ORIGIN}/api/v1/devices/decisions`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'if-match': '"v1"',
+            'idempotency-key': decDraftKey,
+          },
+          body: decDraftBody,
+        },
+      );
+      expect(decDraftApproveRes.status).toBe(200);
+      const decDraftApproveJson = (await decDraftApproveRes.json()) as {
+        data: { approvalSigned: boolean };
+      };
+      expect(decDraftApproveJson.data.approvalSigned).toBe(true);
+
+      // Legitimate replay while STILL approved & unrevoked MUST succeed 200!
+      const legitReplay = await reviewerFetch(
+        `${SERVER_ORIGIN}/api/v1/devices/decisions`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'if-match': '"v1"',
+            'idempotency-key': decDraftKey,
+          },
+          body: decDraftBody,
+        },
+      );
+      expect(legitReplay.status).toBe(200);
+      expect(legitReplay.headers.get('x-idempotency-replayed')).toBe('true');
+
+      // Cascade revoke release: invalidates draft & release AND bumps opp_alpha_001 exact epoch (max stays targetWildcard!)
+      const revokeP1 = await approverFetch(
+        `${SERVER_ORIGIN}/api/v1/releases/${releaseP1.releaseId}/revoke`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'if-match': `"v${releaseP1.version}"`,
+            'idempotency-key': `idem_a4_p1_revoke_${randomUUID().slice(0, 6)}`,
+          },
+          body: JSON.stringify({
+            reason: 'a4_p1_cascade_revoke',
+            cascadeOpportunityEvidenceRevision: true,
+          }),
+        },
+      );
+      expect(revokeP1.status).toBe(200);
+
+      // Replay in-memory MUST be rejected 409/410 (NEVER 200 approvalSigned=true!)
+      const staleDecReplayMem = await reviewerFetch(
+        `${SERVER_ORIGIN}/api/v1/devices/decisions`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'if-match': '"v1"',
+            'idempotency-key': decDraftKey,
+          },
+          body: decDraftBody,
+        },
+      );
+      expect([409, 410]).toContain(staleDecReplayMem.status);
+
+      // Clear in-memory idempotency cache -> force PG `completed` replay path -> MUST ALSO reject 409/410!
+      const rtP1 = getRuntimeState() as unknown as {
+        idempotencyByKey: Map<string, unknown>;
+        idempotencyByOperation: Map<string, unknown>;
+      };
+      rtP1.idempotencyByKey.clear();
+      rtP1.idempotencyByOperation.clear();
+      const staleDecReplayPg = await reviewerFetch(
+        `${SERVER_ORIGIN}/api/v1/devices/decisions`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'if-match': '"v1"',
+            'idempotency-key': decDraftKey,
+          },
+          body: decDraftBody,
+        },
+      );
+      expect([409, 410]).toContain(staleDecReplayPg.status);
+
+      // 1b) work_item approve (v1) -> cancel (v2) -> replay original approve key MUST reject 409/410!
+      const wiCancelId = `wi_a4_p1_cancel_${randomUUID().slice(0, 6)}`;
+      const wiAppKey = `idem_a4_p1_wi_app_${randomUUID().slice(0, 6)}`;
+      const wiAppBody = JSON.stringify({
+        kind: 'decision',
+        resourceType: 'work_item',
+        resourceId: wiCancelId,
+        projectId: 'proj_synth_pilot_a',
+        action: 'approve',
+        deviceId: 'mac_a4_p1',
+        expectedIfMatchVersion: 1,
+        expectedControlEpoch: targetWildcard,
+      });
+      const wiAppRes = await approverFetch(
+        `${SERVER_ORIGIN}/api/v1/devices/decisions`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'if-match': '"v1"',
+            'idempotency-key': wiAppKey,
+          },
+          body: wiAppBody,
+        },
+      );
+      expect(wiAppRes.status).toBe(200);
+
+      const wiCancelRes = await approverFetch(
+        `${SERVER_ORIGIN}/api/v1/devices/decisions`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'if-match': '"v2"',
+            'idempotency-key': `idem_a4_p1_wi_cancel_${randomUUID().slice(0, 6)}`,
+          },
+          body: JSON.stringify({
+            kind: 'decision',
+            resourceType: 'work_item',
+            resourceId: wiCancelId,
+            projectId: 'proj_synth_pilot_a',
+            action: 'cancel',
+            deviceId: 'mac_a4_p1',
+            expectedIfMatchVersion: 2,
+            expectedControlEpoch: targetWildcard,
+            reason: 'cancelled after v1 approval',
+          }),
+        },
+      );
+      expect(wiCancelRes.status).toBe(200);
+
+      // Replay v1 approve in-memory -> MUST reject 409!
+      const wiStaleMem = await approverFetch(
+        `${SERVER_ORIGIN}/api/v1/devices/decisions`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'if-match': '"v1"',
+            'idempotency-key': wiAppKey,
+          },
+          body: wiAppBody,
+        },
+      );
+      expect([409, 410]).toContain(wiStaleMem.status);
+
+      // Replay v1 approve via PG path -> MUST ALSO reject 409!
+      rtP1.idempotencyByKey.clear();
+      rtP1.idempotencyByOperation.clear();
+      const wiStalePg = await approverFetch(
+        `${SERVER_ORIGIN}/api/v1/devices/decisions`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'if-match': '"v1"',
+            'idempotency-key': wiAppKey,
+          },
+          body: wiAppBody,
+        },
+      );
+      expect([409, 410]).toContain(wiStalePg.status);
+
+      // -----------------------------------------------------------------------
+      // Point 2 (Codex R4 N1): Empty-table default seed `wi_alpha_001` (v2)
+      // evidence_revision MUST succeed 200 (v3, NOT 412!) & replay 200 (v3)!
+      // -----------------------------------------------------------------------
+      await activePool!.query(
+        `DELETE FROM dual_device_decision_resources WHERE resource_id = 'wi_alpha_001'`,
+      );
+      await coldRestartServer();
+      const approverLoginP2 = await loginRealSession('approver_a');
+      const approverFetchP2 = createRealBackendFetch(
+        approverLoginP2.cookieHeader,
+      );
+
+      const n1Key = `idem_a4_n1_seed_${randomUUID().slice(0, 6)}`;
+      const n1Body = JSON.stringify({
+        kind: 'evidence_revision',
+        resourceType: 'work_item',
+        resourceId: 'wi_alpha_001',
+        projectId: 'proj_synth_pilot_a',
+        reason: 'n1 first persist on default seed',
+      });
+      const n1Res1 = await approverFetchP2(
+        `${SERVER_ORIGIN}/api/v1/devices/decisions`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'idempotency-key': n1Key,
+          },
+          body: n1Body,
+        },
+      );
+      expect(n1Res1.status).toBe(200);
+      const n1Json1 = (await n1Res1.json()) as {
+        data: { resource: { version: number; status: string } };
+      };
+      expect(n1Json1.data.resource.version).toBe(3);
+      expect(n1Json1.data.resource.status).toBe('invalidated_by_evidence');
+
+      const n1Replay = await approverFetchP2(
+        `${SERVER_ORIGIN}/api/v1/devices/decisions`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'idempotency-key': n1Key,
+          },
+          body: n1Body,
+        },
+      );
+      expect(n1Replay.status).toBe(200);
+      expect(n1Replay.headers.get('x-idempotency-replayed')).toBe('true');
+
+      // -----------------------------------------------------------------------
+      // Point 3 (Codex R4 N2 + Grok R4 P2-2): Two concurrent `late_result`
+      // requests (`one` and `two`) on the same resource both return 200 AND
+      // PG18 `late_stale_results` contains BOTH `one` AND `two`!
+      // -----------------------------------------------------------------------
+      const [lateOneRes, lateTwoRes] = await Promise.all([
+        approverFetchP2(`${SERVER_ORIGIN}/api/v1/devices/decisions`, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'idempotency-key': `idem_a4_n2_one_${randomUUID().slice(0, 6)}`,
+          },
+          body: JSON.stringify({
+            kind: 'late_result',
+            resourceType: 'work_item',
+            resourceId: 'wi_alpha_001',
+            projectId: 'proj_synth_pilot_a',
+            sourceDeviceId: 'iphone_n2_one',
+            sourceExecutorId: 'exec_n2_one',
+            reportedForVersion: 1,
+            payloadSummary: 'N2_CONCURRENT_LATE_ONE',
+          }),
+        }),
+        approverFetchP2(`${SERVER_ORIGIN}/api/v1/devices/decisions`, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'idempotency-key': `idem_a4_n2_two_${randomUUID().slice(0, 6)}`,
+          },
+          body: JSON.stringify({
+            kind: 'late_result',
+            resourceType: 'work_item',
+            resourceId: 'wi_alpha_001',
+            projectId: 'proj_synth_pilot_a',
+            sourceDeviceId: 'iphone_n2_two',
+            sourceExecutorId: 'exec_n2_two',
+            reportedForVersion: 1,
+            payloadSummary: 'N2_CONCURRENT_LATE_TWO',
+          }),
+        }),
+      ]);
+      expect(lateOneRes.status).toBe(200);
+      expect(lateTwoRes.status).toBe(200);
+
+      const n2DbRow = await activePool!.query<{
+        late_stale_results: Array<{ payloadSummary: string }>;
+      }>(
+        `SELECT late_stale_results FROM dual_device_decision_resources WHERE resource_id = 'wi_alpha_001'`,
+      );
+      expect(n2DbRow.rows).toHaveLength(1);
+      const summaries = n2DbRow.rows[0]!.late_stale_results.map(
+        (r) => r.payloadSummary,
+      );
+      expect(summaries).toContain('N2_CONCURRENT_LATE_ONE');
+      expect(summaries).toContain('N2_CONCURRENT_LATE_TWO');
+
+      // -----------------------------------------------------------------------
+      // Point 4 (Codex R4 N3): Opportunity-scoped `evidence_revision` on Opp A
+      // MUST NOT bump tenant wildcard or deadlock Opportunity B!
+      // -----------------------------------------------------------------------
+      const oppAId = `opp_n3_a_${randomUUID().slice(0, 6)}`;
+      const oppBId = `opp_n3_b_${randomUUID().slice(0, 6)}`;
+      const relAId = `rel_n3_a_${randomUUID().slice(0, 6)}`;
+      const relBId = `rel_n3_b_${randomUUID().slice(0, 6)}`;
+      const baseEpochN3 = getRuntimeState().controlPlane.getControlEpoch(
+        'tenant_synth_001',
+        null,
+      );
+
+      const appRelA = await approverFetchP2(
+        `${SERVER_ORIGIN}/api/v1/devices/decisions`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'if-match': '"v1"',
+            'idempotency-key': `idem_n3_app_a_${randomUUID().slice(0, 6)}`,
+          },
+          body: JSON.stringify({
+            kind: 'decision',
+            resourceType: 'release',
+            resourceId: relAId,
+            projectId: 'proj_synth_pilot_a',
+            opportunityId: oppAId,
+            action: 'approve',
+            deviceId: 'mac_n3',
+            expectedIfMatchVersion: 1,
+            expectedControlEpoch: baseEpochN3,
+          }),
+        },
+      );
+      expect(appRelA.status).toBe(200);
+
+      const appRelB = await approverFetchP2(
+        `${SERVER_ORIGIN}/api/v1/devices/decisions`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'if-match': '"v1"',
+            'idempotency-key': `idem_n3_app_b_${randomUUID().slice(0, 6)}`,
+          },
+          body: JSON.stringify({
+            kind: 'decision',
+            resourceType: 'release',
+            resourceId: relBId,
+            projectId: 'proj_synth_pilot_a',
+            opportunityId: oppBId,
+            action: 'approve',
+            deviceId: 'mac_n3',
+            expectedIfMatchVersion: 1,
+            expectedControlEpoch: baseEpochN3,
+          }),
+        },
+      );
+      expect(appRelB.status).toBe(200);
+
+      // Revise evidence ONLY on Opp A -> MUST NOT affect tenant wildcard or Opp B!
+      const evRevA = await approverFetchP2(
+        `${SERVER_ORIGIN}/api/v1/devices/decisions`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'idempotency-key': `idem_n3_evrev_a_${randomUUID().slice(0, 6)}`,
+          },
+          body: JSON.stringify({
+            kind: 'evidence_revision',
+            resourceType: 'release',
+            resourceId: relAId,
+            projectId: 'proj_synth_pilot_a',
+            reason: 'opp_a_only_revision',
+          }),
+        },
+      );
+      expect(evRevA.status).toBe(200);
+      expect(
+        getRuntimeState().controlPlane.getControlEpoch('tenant_synth_001', null),
+      ).toBe(baseEpochN3);
+
+      // Now return_for_revision on Opp B with baseEpochN3 MUST succeed 200 (zero dual-409 deadlock!)
+      const retRelB = await approverFetchP2(
+        `${SERVER_ORIGIN}/api/v1/devices/decisions`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'if-match': '"v2"',
+            'idempotency-key': `idem_n3_ret_b_${randomUUID().slice(0, 6)}`,
+          },
+          body: JSON.stringify({
+            kind: 'decision',
+            resourceType: 'release',
+            resourceId: relBId,
+            projectId: 'proj_synth_pilot_a',
+            opportunityId: oppBId,
+            action: 'return_for_revision',
+            deviceId: 'mac_n3',
+            expectedIfMatchVersion: 2,
+            expectedControlEpoch: baseEpochN3,
+            reason: 'opp B stays completely unaffected',
+          }),
+        },
+      );
+      expect(retRelB.status).toBe(200);
+
+      // -----------------------------------------------------------------------
+      // Point 5 (Codex R4 B1 + Grok R4 P1-3 + P2-1):
+      // 5a) Two overlapping hydration refreshes during external v1 -> v2 commit
+      //     serialize cleanly and NEVER leave memory pinned on stale v1!
+      // 5b) POST /messages (explainExistingOnly=true) -> immediate GET /messages
+      //     PRESERVES auditEvents containing `explain_existing_zero_call` (non-empty!)
+      // -----------------------------------------------------------------------
+      const oppVerStartRes = await activePool!.query<{ evidence_version: number }>(
+        `SELECT evidence_version FROM opportunities WHERE id = 'opp_alpha_001'`,
+      );
+      const startAlphaVer = Number(oppVerStartRes.rows[0]!.evidence_version);
+      let releaseFirstRefresh!: () => void;
+      let notifyFirstRefreshInSnap!: () => void;
+      const firstRefreshInSnapP = new Promise<void>((r) => {
+        notifyFirstRefreshInSnap = r;
+      });
+      const firstRefreshGateP = new Promise<void>((r) => {
+        releaseFirstRefresh = r;
+      });
+      const origConnectB1 = activePool!.connect.bind(activePool!);
+      let pauseFirstSnap = true;
+      activePool!.connect = (async () => {
+        const client = await origConnectB1();
+        const origQuery = client.query.bind(client);
+        let inRr = false;
+        client.query = ((...args: unknown[]) => {
+          const sql = typeof args[0] === 'string' ? args[0] : '';
+          if (sql.includes('REPEATABLE READ READ ONLY')) inRr = true;
+          if (pauseFirstSnap && inRr && sql.trim() === 'COMMIT') {
+            pauseFirstSnap = false;
+            notifyFirstRefreshInSnap();
+            return firstRefreshGateP.then(() =>
+              (origQuery as (...a: unknown[]) => unknown)(...args),
+            );
+          }
+          return (origQuery as (...a: unknown[]) => unknown)(...args);
+        }) as typeof client.query;
+        return client;
+      }) as typeof origConnectB1;
+
+      const refresh1P = ensureCoreStateHydratedFromPg(getRuntimeState(), {
+        force: true,
+      });
+      await firstRefreshInSnapP;
+      activePool!.connect = origConnectB1;
+
+      // External Process B commits startAlphaVer + 1 while refresh1 holds stale snapshot
+      const extClient = await origConnectB1();
+      try {
+        await extClient.query(
+          `UPDATE opportunities SET evidence_version = $1, updated_at = NOW() WHERE id = 'opp_alpha_001'`,
+          [startAlphaVer + 1],
+        );
+      } finally {
+        extClient.release();
+      }
+
+      // Overlap refresh2 while refresh1 is still in flight!
+      const refresh2P = ensureCoreStateHydratedFromPg(getRuntimeState());
+      releaseFirstRefresh();
+      await Promise.all([refresh1P, refresh2P]);
+
+      // Memory MUST hold startAlphaVer + 1 (NEVER pinned stale startAlphaVer!)
+      const oppAfterOverlap = await approverFetchP2(
+        `${SERVER_ORIGIN}/api/v1/opportunities/opp_alpha_001`,
+        { method: 'GET' },
+      );
+      expect(oppAfterOverlap.status).toBe(200);
+      const oppAfterOverlapJson = (await oppAfterOverlap.json()) as {
+        data: { opportunity: { evidenceVersion: number } };
+      };
+      expect(oppAfterOverlapJson.data.opportunity.evidenceVersion).toBe(
+        startAlphaVer + 1,
+      );
+
+      // 5b) Create conversation + POST /messages (explainExistingOnly=true) -> immediate GET /messages preserves auditEvents!
+      const convP5Res = await approverFetchP2(
+        `${SERVER_ORIGIN}/api/v1/conversations`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'idempotency-key': `idem_a4_p5_conv_${randomUUID().slice(0, 6)}`,
+          },
+          body: JSON.stringify({
+            projectId: 'proj_synth_pilot_a',
+            opportunityId: 'opp_alpha_001',
+            title: 'A4 Point 5 Audit Preservation',
+            executionMode: 'byok',
+            selectedModelId: 'enterprise-claude-sonnet',
+          }),
+        },
+      );
+      expect(convP5Res.status).toBe(201);
+      const convP5Id = (
+        (await convP5Res.json()) as {
+          data: { conversation: { conversationId: string } };
+        }
+      ).data.conversation.conversationId;
+
+      const msgP5Res = await approverFetchP2(
+        `${SERVER_ORIGIN}/api/v1/conversations/${convP5Id}/messages`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'if-match': '"v1"',
+            'idempotency-key': `idem_a4_p5_msg_${randomUUID().slice(0, 6)}`,
+          },
+          body: JSON.stringify({
+            content: 'Explain existing authorization record',
+            explainExistingOnly: true,
+          }),
+        },
+      );
+      expect(msgP5Res.status).toBe(201);
+
+      const getP5AfterMsg = await approverFetchP2(
+        `${SERVER_ORIGIN}/api/v1/conversations/${convP5Id}/messages`,
+        { method: 'GET' },
+      );
+      expect(getP5AfterMsg.status).toBe(200);
+      const getP5Json = (await getP5AfterMsg.json()) as {
+        data: {
+          conversation: { auditEvents: Array<{ action: string }> };
+        };
+      };
+      expect(getP5Json.data.conversation.auditEvents.length).toBeGreaterThan(0);
+      expect(
+        getP5Json.data.conversation.auditEvents.some(
+          (e) => e.action === 'explain_existing_zero_call',
+        ),
+      ).toBe(true);
+
+      // -----------------------------------------------------------------------
+      // Point 6 (Grok R4 P1-1): Default BYOS SSE (`explainExistingOnly` false)
+      // with paused UPDATE & forced 503 -> ZERO leaked `turn_attempted` in
+      // live auditEvents, AND PG command_idempotency transitions out of `in_flight` -> `failed`!
+      // -----------------------------------------------------------------------
+      const ownerLogin = await loginRealSession(
+        'approver_a',
+        'byos_internal_self_use',
+        'mac_web',
+      );
+      const ownerFetch = createRealBackendFetch(ownerLogin.cookieHeader);
+      getRuntimeState().conversations.configureExecution({
+        byos: {
+          strictStructuredOutput: false,
+          transport: async () => ({
+            exitCode: 0,
+            stdout: 'A4 BYOS staged response',
+            stderr: '',
+            durationMs: 4,
+            reportedModelId: 'gpt-5.3-codex',
+          }),
+        },
+      });
+
+      const byosConvRes = await ownerFetch(
+        `${SERVER_ORIGIN}/api/v1/conversations`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'idempotency-key': `idem_a4_p6_conv_${randomUUID().slice(0, 6)}`,
+          },
+          body: JSON.stringify({
+            projectId: 'proj_synth_pilot_a',
+            opportunityId: 'opp_alpha_001',
+            title: 'A4 Point 6 BYOS SSE Staged Audit Proof',
+            executionMode: 'byos_internal_self_use',
+            byosClient: 'codex',
+            selectedModelId: 'gpt-5.3-codex',
+          }),
+        },
+      );
+      expect(byosConvRes.status).toBe(201);
+      const byosConvId = (
+        (await byosConvRes.json()) as {
+          data: { conversation: { conversationId: string } };
+        }
+      ).data.conversation.conversationId;
+
+      let releaseByosPause!: () => void;
+      let notifyByosReached!: () => void;
+      let byosReached = false;
+      const byosReachedP = new Promise<void>((r) => {
+        notifyByosReached = () => {
+          byosReached = true;
+          r();
+        };
+      });
+      const byosGateP = new Promise<void>((r) => {
+        releaseByosPause = r;
+      });
+      const origConnectByos = activePool!.connect.bind(activePool!);
+      let pauseByosOnce = true;
+      activePool!.connect = ((...connectArgs: unknown[]) => {
+        if (typeof connectArgs[0] === 'function') {
+          return (origConnectByos as (...a: unknown[]) => unknown)(...connectArgs);
+        }
+        return (async () => {
+          const client = await origConnectByos();
+          const origQuery = client.query.bind(client);
+          client.query = ((...args: unknown[]) => {
+            const sql = typeof args[0] === 'string' ? args[0] : '';
+            if (pauseByosOnce && sql.includes('UPDATE conversations SET')) {
+              pauseByosOnce = false;
+              notifyByosReached();
+              return byosGateP.then(() => {
+                throw new Error('injected_byos_sse_persist_503');
+              });
+            }
+            return (origQuery as (...a: unknown[]) => unknown)(...args);
+          }) as typeof client.query;
+          return client;
+        })();
+      }) as typeof origConnectByos;
+
+      const byosSseKey = `idem_a4_p6_byos_503_${randomUUID().slice(0, 6)}`;
+      const byosSseRes = await ownerFetch(
+        `${SERVER_ORIGIN}/api/v1/conversations/${byosConvId}/messages`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            accept: 'text/event-stream',
+            'if-match': '"v1"',
+            'idempotency-key': byosSseKey,
+          },
+          body: JSON.stringify({
+            content: 'Default BYOS turn that fails PG persist 503',
+            explainExistingOnly: false,
+          }),
+        },
+      );
+      expect(byosSseRes.status).toBe(200);
+      const byosTextP = byosSseRes.text();
+      await Promise.race([byosReachedP, byosTextP]);
+      if (!byosReached) {
+        activePool!.connect = origConnectByos;
+        throw new Error(`Point 6 BYOS never reached UPDATE conversations: ${await byosTextP}`);
+      }
+
+      // During paused UPDATE, live GET /messages MUST have ZERO `turn_attempted` in auditEvents!
+      const byosGetDuring = await ownerFetch(
+        `${SERVER_ORIGIN}/api/v1/conversations/${byosConvId}/messages`,
+        { method: 'GET' },
+      );
+      const byosDuringJson = (await byosGetDuring.json()) as {
+        data: {
+          conversation: {
+            version: number;
+            auditEvents: Array<{ action: string }>;
+          };
+        };
+      };
+      expect(byosDuringJson.data.conversation.version).toBe(1);
+      expect(
+        byosDuringJson.data.conversation.auditEvents.some(
+          (e) => e.action === 'turn_attempted',
+        ),
+      ).toBe(false);
+
+      releaseByosPause();
+      const byosText = await byosTextP;
+      activePool!.connect = origConnectByos;
+      expect(byosText).toContain('event: error');
+      expect(byosText).not.toContain('event: done');
+
+      // Post-503 GET /messages MUST STILL have ZERO leaked `turn_attempted`!
+      const byosGetAfter = await ownerFetch(
+        `${SERVER_ORIGIN}/api/v1/conversations/${byosConvId}/messages`,
+        { method: 'GET' },
+      );
+      const byosAfterJson = (await byosGetAfter.json()) as {
+        data: {
+          conversation: {
+            version: number;
+            auditEvents: Array<{ action: string }>;
+          };
+        };
+      };
+      expect(byosAfterJson.data.conversation.version).toBe(1);
+      expect(
+        byosAfterJson.data.conversation.auditEvents.some(
+          (e) => e.action === 'turn_attempted',
+        ),
+      ).toBe(false);
+
+      // PG command_idempotency MUST have transitioned out of `in_flight` -> `failed`!
+      const p6IdemRow = await activePool!.query<{ outcome_status: string }>(
+        `SELECT outcome_status FROM command_idempotency WHERE idempotency_key = $1`,
+        [byosSseKey],
+      );
+      expect(p6IdemRow.rows).toHaveLength(1);
+      expect(p6IdemRow.rows[0]!.outcome_status).toBe('failed');
+
+      // Replaying the same key after clearing memory MUST return 409 IDEMPOTENCY_PREVIOUSLY_FAILED (never stuck IDEMPOTENCY_IN_FLIGHT)!
+      const rtP6 = getRuntimeState() as unknown as {
+        idempotencyByKey: Map<string, unknown>;
+        idempotencyByOperation: Map<string, unknown>;
+      };
+      rtP6.idempotencyByKey.clear();
+      rtP6.idempotencyByOperation.clear();
+      const byosReplayAfter503 = await ownerFetch(
+        `${SERVER_ORIGIN}/api/v1/conversations/${byosConvId}/messages`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            accept: 'text/event-stream',
+            'if-match': '"v1"',
+            'idempotency-key': byosSseKey,
+          },
+          body: JSON.stringify({
+            content: 'Default BYOS turn that fails PG persist 503',
+            explainExistingOnly: false,
+          }),
+        },
+      );
+      expect(byosReplayAfter503.status).toBe(409);
+      const byosReplayText = await byosReplayAfter503.text();
+      expect(byosReplayText).toContain('IDEMPOTENCY_PREVIOUSLY_FAILED');
+      expect(byosReplayText).not.toContain('IDEMPOTENCY_IN_FLIGHT');
+
+      // -----------------------------------------------------------------------
+      // Point 7 (Codex R4 B5 + Grok R4 P1-2 + P2-3):
+      // 7a) Pause switch-model on `onAuditEvent` (mode_preselected) -> concurrent
+      //     GET /switch-model STILL sees switchHistory.length === 0 -> reject 503 -> remains 0!
+      // 7b) Reopen `mode: 'rerun_turn_with_model'` paused on UPDATE conversations ->
+      //     concurrent GET /messages STILL sees old model & version -> force 503 -> stays old!
+      // -----------------------------------------------------------------------
+      const swAuditConvRes = await approverFetchP2(
+        `${SERVER_ORIGIN}/api/v1/conversations`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'idempotency-key': `idem_a4_p7a_conv_${randomUUID().slice(0, 6)}`,
+          },
+          body: JSON.stringify({
+            projectId: 'proj_synth_pilot_a',
+            opportunityId: 'opp_alpha_001',
+            title: 'A4 Point 7a Audit-Pause Switch Proof',
+            executionMode: 'byok',
+            selectedModelId: 'enterprise-claude-sonnet',
+          }),
+        },
+      );
+      expect(swAuditConvRes.status).toBe(201);
+      const swAuditConvId = (
+        (await swAuditConvRes.json()) as {
+          data: { conversation: { conversationId: string } };
+        }
+      ).data.conversation.conversationId;
+
+      let releaseAuditPause!: () => void;
+      let notifyAuditReached!: () => void;
+      let auditReached = false;
+      const auditReachedP = new Promise<void>((r) => {
+        notifyAuditReached = () => {
+          auditReached = true;
+          r();
+        };
+      });
+      const auditGateP = new Promise<void>((r) => {
+        releaseAuditPause = r;
+      });
+      let failModePreselectAuditOnce = true;
+      getRuntimeState().conversations.configureExecution({
+        onAuditEvent: async (ev) => {
+          if (failModePreselectAuditOnce && ev.action === 'mode_preselected') {
+            failModePreselectAuditOnce = false;
+            notifyAuditReached();
+            await auditGateP;
+            throw new Error('injected_audit_insert_503');
+          }
+        },
+      });
+
+      const swAuditPromise = approverFetchP2(
+        `${SERVER_ORIGIN}/api/v1/conversations/${swAuditConvId}/switch-model`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'if-match': '"v1"',
+            'idempotency-key': `idem_a4_p7a_sw_${randomUUID().slice(0, 6)}`,
+            'x-operation-id': `op_a4_p7a_sw_${randomUUID().slice(0, 6)}`,
+          },
+          body: JSON.stringify({
+            targetModelId: 'enterprise-gpt-4.1',
+            executionMode: 'byok',
+            reauthConfirmed: true,
+          }),
+        },
+      );
+      await Promise.race([auditReachedP, swAuditPromise]);
+      if (!auditReached) {
+        const res = await swAuditPromise;
+        throw new Error(`Point 7a switch-model never reached mode_preselected audit: status=${res.status} body=${await res.text()}`);
+      }
+
+      // Concurrent GET /switch-model during paused audit MUST STILL see switchHistory.length === 0!
+      const swAuditGetDuring = await approverFetchP2(
+        `${SERVER_ORIGIN}/api/v1/conversations/${swAuditConvId}/switch-model`,
+        { method: 'GET' },
+      );
+      expect(swAuditGetDuring.status).toBe(200);
+      const swAuditDuringJson = (await swAuditGetDuring.json()) as {
+        data: { switchHistory: unknown[] };
+      };
+      expect(swAuditDuringJson.data.switchHistory).toHaveLength(0);
+
+      releaseAuditPause();
+      const swAuditFailRes = await swAuditPromise;
+      expect(swAuditFailRes.status).toBe(503);
+
+      const swAuditGetAfter = await approverFetchP2(
+        `${SERVER_ORIGIN}/api/v1/conversations/${swAuditConvId}/switch-model`,
+        { method: 'GET' },
+      );
+      const swAuditAfterJson = (await swAuditGetAfter.json()) as {
+        data: { switchHistory: unknown[] };
+      };
+      expect(swAuditAfterJson.data.switchHistory).toHaveLength(0);
+
+      // 7b) Reopen `rerun_turn_with_model` paused on UPDATE conversations ->
+      //     concurrent GET /messages STILL sees old model & version -> force 503 -> stays old!
+      getRuntimeState().conversations.configureExecution({
+        onAuditEvent: undefined,
+        byos: {
+          strictStructuredOutput: false,
+          transport: async () => ({
+            exitCode: 0,
+            stdout: 'A4 rerun staged output',
+            stderr: '',
+            durationMs: 4,
+            reportedModelId: 'gpt-5.3-codex',
+          }),
+        },
+      });
+      // Seed turn 1 on swAuditConvId (using explainExistingOnly=true -> v1 -> v2 with 1 turn!)
+      const turn1Res = await ownerFetch(
+        `${SERVER_ORIGIN}/api/v1/conversations/${byosConvId}/messages`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'if-match': '"v1"',
+            'idempotency-key': `idem_a4_p7b_turn1_${randomUUID().slice(0, 6)}`,
+          },
+          body: JSON.stringify({
+            content: 'Initial turn before rerun_turn_with_model',
+            explainExistingOnly: true,
+          }),
+        },
+      );
+      expect(turn1Res.status).toBe(201);
+      const turn1Json = (await turn1Res.json()) as {
+        data: {
+          userMessage: { messageId: string };
+          receipt?: { turnId?: string };
+        };
+      };
+      const targetTurnIdP7b =
+        turn1Json.data.receipt?.turnId ??
+        `turn_msg_${turn1Json.data.userMessage.messageId}`;
+
+      // Now run reopen mode='rerun_turn_with_model' targeting targetTurnIdP7b!
+      let releaseRerunPause!: () => void;
+      let notifyRerunReached!: () => void;
+      let rerunReached = false;
+      const rerunReachedP = new Promise<void>((r) => {
+        notifyRerunReached = () => {
+          rerunReached = true;
+          r();
+        };
+      });
+      const rerunGateP = new Promise<void>((r) => {
+        releaseRerunPause = r;
+      });
+      const origConnectRerun = activePool!.connect.bind(activePool!);
+      let pauseRerunOnce = true;
+      activePool!.connect = ((...connectArgs: unknown[]) => {
+        if (typeof connectArgs[0] === 'function') {
+          return (origConnectRerun as (...a: unknown[]) => unknown)(...connectArgs);
+        }
+        return (async () => {
+          const client = await origConnectRerun();
+          const origQuery = client.query.bind(client);
+          client.query = ((...args: unknown[]) => {
+            const sql = typeof args[0] === 'string' ? args[0] : '';
+            if (pauseRerunOnce && sql.includes('UPDATE conversations SET')) {
+              pauseRerunOnce = false;
+              notifyRerunReached();
+              return rerunGateP.then(() => {
+                throw new Error('injected_rerun_503');
+              });
+            }
+            return (origQuery as (...a: unknown[]) => unknown)(...args);
+          }) as typeof client.query;
+          return client;
+        })();
+      }) as typeof origConnectRerun;
+
+      const rerunPromise = ownerFetch(
+        `${SERVER_ORIGIN}/api/v1/conversations/${byosConvId}/reopen`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'if-match': '"v2"',
+            'idempotency-key': `idem_a4_p7b_rerun_${randomUUID().slice(0, 6)}`,
+            'x-operation-id': `op_a4_p7b_rerun_${randomUUID().slice(0, 6)}`,
+          },
+          body: JSON.stringify({
+            mode: 'rerun_turn_with_model',
+            reason: 'a4_p7b_staged_rerun_proof',
+            targetTurnId: targetTurnIdP7b,
+            targetModelId: 'gpt-5.3-codex',
+            targetExecutionMode: 'byos_internal_self_use',
+            targetByosClient: 'codex',
+            reauthConfirmed: true,
+          }),
+        },
+      );
+      await Promise.race([rerunReachedP, rerunPromise]);
+      expect(rerunReached).toBe(true);
+
+      // Concurrent GET /messages while rerun UPDATE is paused MUST STILL see v2 (old version, 2 messages)!
+      const getDuringRerun = await ownerFetch(
+        `${SERVER_ORIGIN}/api/v1/conversations/${byosConvId}/messages`,
+        { method: 'GET' },
+      );
+      const duringRerunJson = (await getDuringRerun.json()) as {
+        data: { conversation: { version: number }; messages: unknown[] };
+      };
+      expect(duringRerunJson.data.conversation.version).toBe(2);
+      expect(duringRerunJson.data.messages).toHaveLength(2);
+
+      releaseRerunPause();
+      const rerunFailRes = await rerunPromise;
+      activePool!.connect = origConnectRerun;
+      expect(rerunFailRes.status).toBe(503);
+
+      const getAfterRerun = await ownerFetch(
+        `${SERVER_ORIGIN}/api/v1/conversations/${byosConvId}/messages`,
+        { method: 'GET' },
+      );
+      const afterRerunJson = (await getAfterRerun.json()) as {
+        data: { conversation: { version: number }; messages: unknown[] };
+      };
+      expect(afterRerunJson.data.conversation.version).toBe(2);
+      expect(afterRerunJson.data.messages).toHaveLength(2);
     }, 45_000);
   },
 );

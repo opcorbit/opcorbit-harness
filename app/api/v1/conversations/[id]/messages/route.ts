@@ -17,6 +17,7 @@ import {
   extractOperationId,
   getRuntimeState,
   mapCorePersistenceErrorToResponse,
+  markPgIdempotencyFailed,
   parseIfMatchVersion,
   releasePgIdempotencyInFlight,
   requireAuthContext,
@@ -1042,6 +1043,7 @@ export async function POST(
               abortSignal: request.signal,
               boundRevocationCheckSync: boundGuard.checkSync,
               requireBoundRevocationCheck: true,
+              stageOnly: true,
             });
       } catch (prepErr) {
         if (prePgReserve.enabled) {
@@ -1166,13 +1168,34 @@ export async function POST(
 
                 // P0-1 / P1-9: If cancelled or revoked during handoff, NEVER commit or emit done
                 if (streamClosed || streamAbortController.signal.aborted) {
-                  if (prePgReserve.enabled && !externalExecutionStarted) {
-                    await releasePgIdempotencyInFlight(runtime, {
-                      tenantId: actor.tenantId,
-                      scope,
-                      idempotencyKey,
-                      operationId,
-                    });
+                  if (prePgReserve.enabled) {
+                    if (!externalExecutionStarted) {
+                      await releasePgIdempotencyInFlight(runtime, {
+                        tenantId: actor.tenantId,
+                        scope,
+                        idempotencyKey,
+                        operationId,
+                      });
+                    } else {
+                      await markPgIdempotencyFailed(runtime, {
+                        tenantId: actor.tenantId,
+                        actorId: actor.actorId,
+                        scope,
+                        idempotencyKey,
+                        paramsHash,
+                        expectedVersion: ifMatch.version,
+                        outcomeStatus: 'outcome_unknown',
+                        statusCode: 409,
+                        body: {
+                          ok: false,
+                          code: 'IDEMPOTENCY_OUTCOME_UNKNOWN',
+                          runId: turn.receipt.runId,
+                          auditEventId: turn.auditEvent.auditEventId,
+                        },
+                        runId: turn.receipt.runId,
+                        auditEventId: turn.auditEvent.auditEventId,
+                      });
+                    }
                   }
                   recordDurableFailureOutcome(
                     new ConversationDomainError(
@@ -1240,13 +1263,46 @@ export async function POST(
                 safeClose();
               })
               .catch(async (err) => {
-                if (prePgReserve.enabled && !externalExecutionStarted) {
-                  await releasePgIdempotencyInFlight(runtime, {
-                    tenantId: actor.tenantId,
-                    scope,
-                    idempotencyKey,
-                    operationId,
-                  });
+                const domainErr =
+                  err instanceof ConversationDomainError ? err : null;
+                const errCode = domainErr?.code ?? '';
+                const isUnknown =
+                  errCode === 'BYOS_EXECUTION_TIMEOUT' ||
+                  errCode === 'TURN_ABORTED' ||
+                  domainErr?.terminalStatus === 'timed_out' ||
+                  domainErr?.terminalStatus === 'aborted';
+                if (prePgReserve.enabled) {
+                  if (!externalExecutionStarted) {
+                    await releasePgIdempotencyInFlight(runtime, {
+                      tenantId: actor.tenantId,
+                      scope,
+                      idempotencyKey,
+                      operationId,
+                    });
+                  } else {
+                    // Attempt 4 Point 6 (Grok R4 P1-1): Transition PG command_idempotency
+                    // cleanly out of `in_flight` -> `failed`/`outcome_unknown` on persist 503!
+                    await markPgIdempotencyFailed(runtime, {
+                      tenantId: actor.tenantId,
+                      actorId: actor.actorId,
+                      scope,
+                      idempotencyKey,
+                      paramsHash,
+                      expectedVersion: ifMatch.version,
+                      outcomeStatus: isUnknown ? 'outcome_unknown' : 'failed',
+                      statusCode: isUnknown ? 504 : 503,
+                      body: {
+                        ok: false,
+                        code: isUnknown
+                          ? 'IDEMPOTENCY_OUTCOME_UNKNOWN'
+                          : 'IDEMPOTENCY_PREVIOUSLY_FAILED',
+                        runId: domainErr?.runId ?? null,
+                        auditEventId: domainErr?.auditEventId ?? null,
+                      },
+                      runId: domainErr?.runId ?? null,
+                      auditEventId: domainErr?.auditEventId ?? null,
+                    });
+                  }
                 }
                 if (externalExecutionStarted) {
                   recordDurableFailureOutcome(err);
@@ -1257,9 +1313,6 @@ export async function POST(
                   safeClose();
                   return;
                 }
-                const domainErr =
-                  err instanceof ConversationDomainError ? err : null;
-                const errCode = domainErr?.code ?? '';
                 const isRevoked = errCode === 'CONTROL_EPOCH_REVOKED';
                 const isAborted = errCode === 'TURN_ABORTED';
 
@@ -1404,13 +1457,44 @@ export async function POST(
           stageOnly: true,
         });
       } catch (execErr) {
-        if (prePgReserve.enabled && !externalExecutionStarted) {
-          await releasePgIdempotencyInFlight(runtime, {
-            tenantId: actor.tenantId,
-            scope,
-            idempotencyKey,
-            operationId,
-          });
+        if (prePgReserve.enabled) {
+          if (!externalExecutionStarted) {
+            await releasePgIdempotencyInFlight(runtime, {
+              tenantId: actor.tenantId,
+              scope,
+              idempotencyKey,
+              operationId,
+            });
+          } else {
+            const domainErr =
+              execErr instanceof ConversationDomainError ? execErr : null;
+            const errCode = domainErr?.code ?? '';
+            const isUnknown =
+              errCode === 'BYOS_EXECUTION_TIMEOUT' ||
+              errCode === 'TURN_ABORTED' ||
+              domainErr?.terminalStatus === 'timed_out' ||
+              domainErr?.terminalStatus === 'aborted';
+            await markPgIdempotencyFailed(runtime, {
+              tenantId: actor.tenantId,
+              actorId: actor.actorId,
+              scope,
+              idempotencyKey,
+              paramsHash,
+              expectedVersion: ifMatch.version,
+              outcomeStatus: isUnknown ? 'outcome_unknown' : 'failed',
+              statusCode: domainErr?.status ?? (isUnknown ? 504 : 503),
+              body: {
+                ok: false,
+                code: isUnknown
+                  ? 'IDEMPOTENCY_OUTCOME_UNKNOWN'
+                  : 'IDEMPOTENCY_PREVIOUSLY_FAILED',
+                runId: domainErr?.runId ?? null,
+                auditEventId: domainErr?.auditEventId ?? null,
+              },
+              runId: domainErr?.runId ?? null,
+              auditEventId: domainErr?.auditEventId ?? null,
+            });
+          }
         }
         throw execErr;
       }
@@ -1474,13 +1558,34 @@ export async function POST(
           await tx.finalizeIdempotency(idemRec);
         });
       } catch (pgErr) {
-        if (prePgReserve.enabled && !externalExecutionStarted) {
-          await releasePgIdempotencyInFlight(runtime, {
-            tenantId: actor.tenantId,
-            scope,
-            idempotencyKey,
-            operationId,
-          });
+        if (prePgReserve.enabled) {
+          if (!externalExecutionStarted) {
+            await releasePgIdempotencyInFlight(runtime, {
+              tenantId: actor.tenantId,
+              scope,
+              idempotencyKey,
+              operationId,
+            });
+          } else {
+            await markPgIdempotencyFailed(runtime, {
+              tenantId: actor.tenantId,
+              actorId: actor.actorId,
+              scope,
+              idempotencyKey,
+              paramsHash,
+              expectedVersion: ifMatch.version,
+              outcomeStatus: 'failed',
+              statusCode: 503,
+              body: {
+                ok: false,
+                code: 'IDEMPOTENCY_PREVIOUSLY_FAILED',
+                runId: turn.receipt.runId,
+                auditEventId: turn.auditEvent.auditEventId,
+              },
+              runId: turn.receipt.runId,
+              auditEventId: turn.auditEvent.auditEventId,
+            });
+          }
         }
         const mapped = mapCorePersistenceErrorToResponse(
           pgErr,
