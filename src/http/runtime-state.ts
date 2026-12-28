@@ -189,6 +189,7 @@ export interface SupplementEvidenceInput {
   excerpt: string;
   observedDate?: string;
   expired?: boolean;
+  verifiesBuyerRole?: boolean;
   now?: string;
 }
 
@@ -652,14 +653,19 @@ export class RuntimeState {
     this.conversations.configureExecution({
       checkRevocationSync: () => {
         try {
-          this.assertMutationAllowedSync(this.tenant.tenantId, null);
+          const currentTenantEpoch = this.controlPlane.getControlEpoch(
+            this.tenant.tenantId,
+            null,
+          );
+          this.assertMutationAllowedSync(
+            this.tenant.tenantId,
+            null,
+            currentTenantEpoch,
+          );
           return {
             revoked: false,
             heartbeatExpired: false,
-            currentControlEpoch: this.controlPlane.getControlEpoch(
-              this.tenant.tenantId,
-              null,
-            ),
+            currentControlEpoch: currentTenantEpoch,
           };
         } catch (err) {
           const message =
@@ -1757,6 +1763,10 @@ export class RuntimeState {
       title: opp.title,
       evidenceVersion: opp.evidenceVersion,
       policyEpoch: opp.policyEpoch,
+      controlEpoch: this.controlPlane.getControlEpoch(
+        opp.tenantId,
+        opp.opportunityId,
+      ),
       buyerVerified: opp.buyerVerified,
       sourceReadOnly: opp.sourceReadOnly,
       evidence: structuredClone(visibleEvidence),
@@ -1889,7 +1899,11 @@ export class RuntimeState {
     const opp = this.getAuthorizedOpportunity(input.actor, input.opportunityId);
     if (!opp) return null;
 
-    this.assertMutationAllowedSync(opp.tenantId, opp.opportunityId);
+    this.assertMutationAllowedSync(
+      opp.tenantId,
+      opp.opportunityId,
+      this.controlPlane.getControlEpoch(opp.tenantId, opp.opportunityId),
+    );
 
     const now = input.now ?? new Date().toISOString();
     const previousVersion = opp.evidenceVersion;
@@ -1908,6 +1922,21 @@ export class RuntimeState {
     };
 
     opp.evidence.push(newEvidence);
+
+    const inferredBuyerVerification =
+      input.verifiesBuyerRole === true ||
+      (input.verifiesBuyerRole !== false &&
+        !newEvidence.expired &&
+        /买单人/.test(`${input.sourceTitle} ${input.excerpt}`) &&
+        /(确认|签字|核认)/.test(`${input.sourceTitle} ${input.excerpt}`));
+
+    if (inferredBuyerVerification) {
+      opp.buyerVerified = true;
+      opp.missingEvidence = opp.missingEvidence.filter(
+        (m) => !m.blocksStage04Release,
+      );
+    }
+
     const invResult = this.executeInvalidation(
       input.actor,
       opp,
@@ -1983,9 +2012,14 @@ export class RuntimeState {
     this.assertMutationAllowedSync(
       opp.tenantId,
       null,
-      params.expectedControlEpoch,
+      params.expectedControlEpoch ??
+        this.controlPlane.getControlEpoch(opp.tenantId, null),
     );
-    this.assertMutationAllowedSync(opp.tenantId, opp.opportunityId);
+    this.assertMutationAllowedSync(
+      opp.tenantId,
+      opp.opportunityId,
+      this.controlPlane.getControlEpoch(opp.tenantId, opp.opportunityId),
+    );
 
     const triggerReason = params.triggerReason ?? 'evidence_revised';
     const authorizedOpportunityIds = this.listAuthorizedOpportunities(
@@ -2267,8 +2301,17 @@ export class RuntimeState {
     return structuredClone(managed);
   }
 
-  saveWorkGraph(managed: ManagedWorkGraph, eventType: 'work.changed' | 'node.changed' = 'work.changed'): void {
-    this.assertMutationAllowedSync(managed.graph.tenantId, null);
+  saveWorkGraph(
+    managed: ManagedWorkGraph,
+    eventType: 'work.changed' | 'node.changed' = 'work.changed',
+    expectedControlEpoch?: number,
+  ): void {
+    this.assertMutationAllowedSync(
+      managed.graph.tenantId,
+      null,
+      expectedControlEpoch ??
+        this.controlPlane.getControlEpoch(managed.graph.tenantId, null),
+    );
     this.workGraphs.set(managed.graph.workItemId, structuredClone(managed));
 
     this.sseBus.publish(
@@ -2589,6 +2632,137 @@ export class RuntimeState {
       internalSelfUseNotice:
         mode === 'byos_internal_self_use' ? INTERNAL_SELF_USE_NOTICE : null,
     };
+  }
+
+  hydrateSessionFromPersisted(
+    session: Session,
+    explicitAuthorizedMode: ExecutionMode | null,
+  ): void {
+    this.sessions.set(session.sessionId, structuredClone(session));
+    if (session.revokedAt !== null) {
+      this.controlPlane.markSessionRevoked(session.sessionId);
+    }
+    if (explicitAuthorizedMode) {
+      this.explicitAuthorizedModeBySession.set(
+        session.sessionId,
+        explicitAuthorizedMode,
+      );
+    }
+  }
+
+  hydrateInboxFromPersisted(items: readonly RuntimeInboxItem[]): void {
+    for (const item of items) {
+      this.inboxItems.set(item.inboxId, {
+        ...structuredClone(item),
+        approvalSigned: false,
+      });
+    }
+  }
+
+  hydrateIdempotencyFromPersisted(
+    records: readonly StoredIdempotencyRecord[],
+  ): void {
+    for (const rec of records) {
+      this.recordIdempotency(rec);
+    }
+  }
+
+  hydrateControlEpochFromPersisted(
+    tenantId: string,
+    opportunityId: string | null,
+    epochValue: number,
+  ): void {
+    let current = this.controlPlane.getControlEpoch(tenantId, opportunityId);
+    let guard = 0;
+    while (current < epochValue && guard < 1000) {
+      guard += 1;
+      this.controlPlane.bumpControlEpoch(tenantId, opportunityId);
+      const after = this.controlPlane.getControlEpoch(tenantId, opportunityId);
+      if (after <= current) break;
+      current = after;
+    }
+  }
+
+  hydrateOpportunityFromPersisted(params: {
+    opportunityId: string;
+    evidenceVersion: number;
+    policyEpoch: number;
+    buyerVerified: boolean;
+    updatedAt: string;
+  }): void {
+    const opp = this.opportunities.get(params.opportunityId);
+    if (!opp) return;
+    opp.evidenceVersion = params.evidenceVersion;
+    opp.policyEpoch = params.policyEpoch;
+    opp.buyerVerified = params.buyerVerified;
+    opp.updatedAt = params.updatedAt;
+    if (params.buyerVerified) {
+      opp.missingEvidence = opp.missingEvidence.filter(
+        (m) => !m.blocksStage04Release,
+      );
+    }
+  }
+
+  hydrateOpportunityEvidenceFromPersisted(
+    rows: ReadonlyArray<{
+      evidenceId: string;
+      opportunityId: string;
+      evidenceVersion: number;
+      sourceTitle: string;
+      excerpt: string;
+      digest: string;
+      observedDate: string;
+      expired: boolean;
+      isHiddenDependent: boolean;
+    }>,
+  ): void {
+    for (const row of rows) {
+      const opp = this.opportunities.get(row.opportunityId);
+      if (!opp) continue;
+      if (opp.evidence.some((e) => e.evidenceId === row.evidenceId)) {
+        continue;
+      }
+      opp.evidence.push({
+        evidenceId: row.evidenceId,
+        sourceTitle: row.sourceTitle,
+        evidenceVersion: row.evidenceVersion,
+        excerpt: row.excerpt,
+        digest: row.digest,
+        observedDate: row.observedDate,
+        expired: row.expired,
+        isHiddenDependent: row.isHiddenDependent,
+      });
+    }
+  }
+
+  captureSessionSnapshot(sessionId: string): {
+    session: Session | null;
+    explicitMode: ExecutionMode | null;
+  } {
+    const existing = this.sessions.get(sessionId);
+    return {
+      session: existing ? structuredClone(existing) : null,
+      explicitMode: this.explicitAuthorizedModeBySession.get(sessionId) ?? null,
+    };
+  }
+
+  restoreSessionSnapshot(
+    sessionId: string,
+    snapshot: {
+      session: Session | null;
+      explicitMode: ExecutionMode | null;
+    },
+  ): void {
+    if (snapshot.session) {
+      this.sessions.set(sessionId, structuredClone(snapshot.session));
+    } else {
+      this.sessions.delete(sessionId);
+    }
+    if (snapshot.explicitMode) {
+      this.explicitAuthorizedModeBySession.set(sessionId, snapshot.explicitMode);
+    } else {
+      this.explicitAuthorizedModeBySession.delete(sessionId);
+    }
   }
 }
 

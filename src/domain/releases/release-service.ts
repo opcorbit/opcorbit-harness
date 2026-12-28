@@ -57,6 +57,8 @@ export interface ManagedReleaseRecord {
     confirmationSeparationMs: number;
   };
   revocationReason: string | null;
+  controlEpoch?: number;
+  serverReceiptId?: string | null;
 }
 
 export interface PendingExportJob {
@@ -155,6 +157,7 @@ export interface IssueDigestBoundReleaseInput {
   stage2Confirmation: ConfirmationStepRecord;
   ttlHours?: number;
   visibleToOperator?: boolean;
+  controlEpoch?: number;
   now?: string;
 }
 
@@ -757,6 +760,8 @@ export class ReleaseStore {
       sodMode: sodResult.mode,
       sodAuditTrail: sodResult.auditTrail,
       revocationReason: null,
+      controlEpoch: input.controlEpoch ?? opp.controlEpoch,
+      serverReceiptId: `rel_rcpt_${randomUUID().replace(/-/g, '').slice(0, 14)}`,
     };
 
     this.releases.set(releaseId, managed);
@@ -1378,6 +1383,55 @@ export class ReleaseStore {
 
   getUniformNotFound(requestId: string): UniformNotFoundError {
     return createUniformNotFoundError(requestId);
+  }
+
+  hydrateFromPersisted(params: {
+    opportunities?: ReadonlyArray<{
+      opportunityId: string;
+      evidenceVersion: number;
+      policyEpoch: number;
+      buyerVerified: boolean;
+      updatedAt: string;
+    }>;
+    releases?: readonly ManagedReleaseRecord[];
+  }): void {
+    if (params.opportunities) {
+      for (const pOpp of params.opportunities) {
+        const existing = this.opportunities.get(pOpp.opportunityId);
+        if (existing) {
+          existing.evidenceVersion = pOpp.evidenceVersion;
+          existing.policyEpoch = pOpp.policyEpoch;
+          existing.buyerVerified = pOpp.buyerVerified;
+          existing.updatedAt = pOpp.updatedAt;
+          if (pOpp.buyerVerified) {
+            existing.missingEvidence = existing.missingEvidence.filter(
+              (m) => !m.blocksStage04Release,
+            );
+          }
+        }
+      }
+    }
+    if (params.releases) {
+      for (const rel of params.releases) {
+        this.releases.set(rel.record.releaseId, structuredClone(rel));
+      }
+    }
+  }
+
+  captureReleaseSnapshot(releaseId: string): ManagedReleaseRecord | null {
+    const existing = this.releases.get(releaseId);
+    return existing ? structuredClone(existing) : null;
+  }
+
+  restoreReleaseSnapshot(
+    releaseId: string,
+    snapshot: ManagedReleaseRecord | null,
+  ): void {
+    if (snapshot) {
+      this.releases.set(releaseId, structuredClone(snapshot));
+    } else {
+      this.releases.delete(releaseId);
+    }
   }
 }
 

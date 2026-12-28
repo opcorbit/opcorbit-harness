@@ -194,7 +194,28 @@ describe('W2-S3 · REST Routes (switch-model & reopen) + Commercial Quiet v4 UI'
     );
     expect(conflictRes.status).toBe(409);
 
-    // Crossing mode BYOK -> BYOS WITHOUT reauthConfirmed=true returns 409
+    // P1-5: Disabled BYOS channel `agy` MUST be blocked with 403 even for approver/owner!
+    const deniedAgy = await postSwitchModel(
+      new Request(`http://localhost/api/v1/conversations/${convId}/switch-model`, {
+        method: 'POST',
+        headers: {
+          ...ACTOR_HEADERS,
+          'if-match': '"v2"',
+          'idempotency-key': 'idem_cross_byos_agy_blocked',
+        },
+        body: JSON.stringify({
+          operationId: 'op_cross_byos_agy_blocked',
+          targetModelId: 'gemini-4-neon',
+          executionMode: 'byos_internal_self_use',
+          byosClient: 'agy',
+          reauthConfirmed: true,
+        }),
+      }),
+      { params: Promise.resolve({ id: convId }) },
+    );
+    expect(deniedAgy.status).toBe(403);
+
+    // Crossing mode BYOK -> BYOS (codex) WITHOUT reauthConfirmed=true returns 409
     const deniedCross = await postSwitchModel(
       new Request(`http://localhost/api/v1/conversations/${convId}/switch-model`, {
         method: 'POST',
@@ -205,9 +226,9 @@ describe('W2-S3 · REST Routes (switch-model & reopen) + Commercial Quiet v4 UI'
         },
         body: JSON.stringify({
           operationId: 'op_cross_byos_denied',
-          targetModelId: 'gemini-4-neon',
+          targetModelId: 'gpt-5.3-codex',
           executionMode: 'byos_internal_self_use',
-          byosClient: 'agy',
+          byosClient: 'codex',
           reauthConfirmed: false,
         }),
       }),
@@ -215,7 +236,7 @@ describe('W2-S3 · REST Routes (switch-model & reopen) + Commercial Quiet v4 UI'
     );
     expect(deniedCross.status).toBe(409);
 
-    // Crossing mode BYOK -> BYOS WITH reauthConfirmed=true succeeds and attaches verbatim BYOS notice
+    // Crossing mode BYOK -> BYOS (codex) WITH reauthConfirmed=true succeeds and attaches verbatim BYOS notice
     const allowedCross = await postSwitchModel(
       new Request(`http://localhost/api/v1/conversations/${convId}/switch-model`, {
         method: 'POST',
@@ -226,9 +247,9 @@ describe('W2-S3 · REST Routes (switch-model & reopen) + Commercial Quiet v4 UI'
         },
         body: JSON.stringify({
           operationId: 'op_cross_byos_ok',
-          targetModelId: 'gemini-4-neon',
+          targetModelId: 'gpt-5.3-codex',
           executionMode: 'byos_internal_self_use',
-          byosClient: 'agy',
+          byosClient: 'codex',
           reauthConfirmed: true,
         }),
       }),

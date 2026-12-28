@@ -15,7 +15,9 @@ import {
   extractIdempotencyKey,
   extractOperationId,
   getRuntimeState,
+  mapCorePersistenceErrorToResponse,
   parseIfMatchVersion,
+  persistControlEpochToPg,
   requireAuthContext,
   uniformNotFoundResponse,
   idempotencyKeyRequiredResponse,
@@ -406,7 +408,27 @@ export async function PATCH(
           ifMatchPolicyEpoch,
         });
         updatedBot = result.instance;
-        runtime.controlPlane.bumpControlEpoch(actor.tenantId, null);
+        const bumpedEpoch = runtime.controlPlane.bumpControlEpoch(
+          actor.tenantId,
+          null,
+        );
+        try {
+          await persistControlEpochToPg(runtime, {
+            tenantId: actor.tenantId,
+            opportunityId: null,
+            epochValue: bumpedEpoch,
+            actorId: actor.actorId,
+            reason: payload.reason ?? `bot_deactivated:${id}`,
+          });
+        } catch (pgErr) {
+          const mapped = mapCorePersistenceErrorToResponse(
+            pgErr,
+            requestId,
+            operationId,
+          );
+          if (mapped) return mapped;
+          throw pgErr;
+        }
         responseData = {
           bot: updatedBot,
           revokedGrantIds: result.revokedGrantIds,

@@ -2,7 +2,9 @@ import {
   apiSuccessResponse,
   buildDefaultMeta,
   createRequestId,
+  ensureCoreStateHydratedFromPg,
   getRuntimeState,
+  mapCorePersistenceErrorToResponse,
   requireAuthContext,
   uniformNotFoundResponse,
 } from '@/http';
@@ -15,6 +17,13 @@ export async function GET(
 ) {
   const requestId = createRequestId(request);
   const runtime = getRuntimeState();
+  try {
+    await ensureCoreStateHydratedFromPg(runtime);
+  } catch (err) {
+    const mapped = mapCorePersistenceErrorToResponse(err, requestId);
+    if (mapped) return mapped;
+    throw err;
+  }
   const auth = requireAuthContext(request, requestId, runtime);
   if (!auth.ok) return auth.response;
 

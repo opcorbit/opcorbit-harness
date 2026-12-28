@@ -1,0 +1,680 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { App } from '../App';
+import {
+  F04_DEFAULT_FILENAME,
+  INTERNAL_SELF_USE_NOTICE,
+} from '../data/syntheticFixtures';
+import {
+  fetchDesktopServerArtifactForExport,
+  reopenAndVerifyBoundArtifact,
+} from './apiClient';
+import {
+  clearPreviewArtifactVaultForTest,
+  computeSha256Hex,
+  saveVerifiedArtifact,
+  tamperPreviewArtifactBytesForTest,
+} from './tauriBridge';
+import {
+  applyThemePreferenceToDocument,
+  computeWcagContrastRatio,
+  cycleThemePreference,
+  detectSystemDarkMode,
+  resolveEffectiveTheme,
+  shouldUseReloginModalForFocus,
+  subscribeSystemColorScheme,
+} from './themeMode';
+
+const LIB_DIR = path.dirname(fileURLToPath(import.meta.url));
+const STYLES_DIR = path.resolve(LIB_DIR, '../styles');
+
+const ORIGIN = 'http://127.0.0.1:3000';
+const SESSION_TOKEN = 'sess_f04_verified.hmac_sig_abcdef123456';
+const ARTIFACT_ID = 'art_alpha_visible_001';
+const RELEASE_ID = 'rel_alpha_visible_001';
+const RECEIPT_ID = 'rcpt_f04_server_9001';
+const APPROVED_ARTIFACT_BODY = [
+  '# 合成电商运营核对服务（内部审阅单页）',
+  '',
+  '> 仅内部审阅使用 · 禁止对外发送客户',
+  '',
+  '## 交付范围边界',
+  '内部品牌单页草稿（不含报价与客户隐私）',
+  '',
+  '## 内部校验水印',
+  '放行编号：rel_alpha_visible_001 | 版本：v1 | 仅限内部签收',
+].join('\n');
+
+interface MockArtifactServerState {
+  policyEpoch: number;
+  controlEpoch: number;
+  opportunityControlEpoch: number;
+  revoked: boolean;
+  releaseExpired: boolean;
+  serverUnreachable: boolean;
+  unauthorized: boolean;
+}
+
+function createServerArtifactFetch(
+  state: MockArtifactServerState,
+  artifactSha256: string,
+): typeof fetch {
+  const byteLength = new TextEncoder().encode(APPROVED_ARTIFACT_BODY).byteLength;
+  return vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+    if (state.serverUnreachable) {
+      throw new TypeError('fetch failed: ECONNREFUSED');
+    }
+    const url = typeof input === 'string' ? input : input.toString();
+    const headers = (init?.headers ?? {}) as Record<string, string>;
+
+    if (state.unauthorized || headers.Authorization !== `Bearer ${SESSION_TOKEN}`) {
+      return new Response(
+        JSON.stringify({
+          ok: false,
+          status: 401,
+          code: 'UNAUTHORIZED',
+          message: 'Bearer session revoked or missing',
+          clearClientCache: true,
+        }),
+        { status: 401, headers: { 'Content-Type': 'application/json' } },
+      );
+    }
+
+    // GET /api/v1/artifacts/<id>?mode=download or mode=preview
+    if (url.includes(`/api/v1/artifacts/${ARTIFACT_ID}?mode=`)) {
+      if (state.revoked) {
+        return new Response(
+          JSON.stringify({
+            ok: false,
+            status: 410,
+            code: 'ARTIFACT_REVOKED_OR_SUPERSEDED',
+            message: '该交付件因证据换版或放行撤销已失效，系统内禁止再次取回旧内容',
+            clearClientCache: false,
+          }),
+          { status: 410, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (state.releaseExpired) {
+        return new Response(
+          JSON.stringify({
+            ok: false,
+            status: 410,
+            code: 'RELEASE_INVALID_OR_EXPIRED',
+            message: '关联放行许可已过有效期，禁止继续访问或下载',
+            clearClientCache: false,
+          }),
+          { status: 410, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          meta: {
+            workRev: 1,
+            policyEpoch: state.policyEpoch,
+            controlEpoch: Math.max(state.controlEpoch, state.opportunityControlEpoch),
+          },
+          data: {
+            artifact: {
+              artifactId: ARTIFACT_ID,
+              tenantId: 'tenant_synth_001',
+              projectId: 'proj_synth_pilot_a',
+              opportunityId: 'opp_alpha_001',
+              releaseId: RELEASE_ID,
+              artifactKind: 'brand_onepager_04',
+              version: 1,
+              sha256Digest: artifactSha256,
+              byteLength,
+              storageZone: 'isolated_immutable_vault',
+              evidenceVersion: 1,
+              policyEpoch: state.policyEpoch,
+              approvalStatus: 'approved_internal_only',
+              externalDistributionForbidden: true,
+              createdAt: '2026-12-28T00:00:00.000Z',
+            },
+            contentUtf8: APPROVED_ARTIFACT_BODY,
+            receipt: {
+              serverReleaseReceiptId: RECEIPT_ID,
+              artifactId: ARTIFACT_ID,
+              releaseId: RELEASE_ID,
+              serverReleasedSha256: artifactSha256,
+              byteLength,
+              serverReceiptOnlyDoesNotProveLocalSave: true,
+              issuedAt: '2026-12-28T00:05:00.000Z',
+            },
+            authCheck: {
+              artifactId: ARTIFACT_ID,
+              releaseId: RELEASE_ID,
+              currentPolicyEpoch: state.policyEpoch,
+              artifactPolicyEpoch: state.policyEpoch,
+            },
+            localSaveProofRequired: true,
+          },
+        }),
+        {
+          status: 200,
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Content-SHA256': artifactSha256,
+            'X-Server-Release-Receipt': RECEIPT_ID,
+          },
+        },
+      );
+    }
+
+    // POST /api/v1/artifacts/<id>/verify-reopen
+    if (
+      url.endsWith(`/api/v1/artifacts/${ARTIFACT_ID}/verify-reopen`) &&
+      init?.method === 'POST'
+    ) {
+      expect(headers['Idempotency-Key']).toBeTruthy();
+      expect(headers['x-opcorbit-actor']).toBeUndefined();
+
+      if (state.revoked) {
+        return new Response(
+          JSON.stringify({
+            ok: false,
+            status: 410,
+            code: 'ARTIFACT_REVOKED_OR_SUPERSEDED',
+            message: '交付件已失效或已被替代，禁止继续核验旧版下载回执',
+            clearClientCache: false,
+          }),
+          { status: 410, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+
+      const body = JSON.parse(String(init.body ?? '{}')) as {
+        releaseId: string;
+        serverReleaseReceiptId: string;
+        reopenedContentUtf8: string;
+      };
+      const reopenedLocalSha256 = await computeSha256Hex(body.reopenedContentUtf8);
+      const verified = reopenedLocalSha256 === artifactSha256;
+
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          meta: {
+            policyEpoch: state.policyEpoch,
+            controlEpoch: state.controlEpoch,
+          },
+          data: {
+            verification: {
+              artifactId: ARTIFACT_ID,
+              releaseId: body.releaseId,
+              serverReleaseReceiptId: body.serverReleaseReceiptId,
+              serverReleasedSha256: artifactSha256,
+              reopenedLocalSha256,
+              reopenedByteLength: new TextEncoder().encode(body.reopenedContentUtf8).byteLength,
+              serverReceiptOnlyDoesNotProveLocalSave: true,
+              verified,
+              verifiedAt: '2026-12-28T00:06:00.000Z',
+            },
+          },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }
+
+    return new Response(JSON.stringify({ ok: false, message: 'Unhandled route' }), {
+      status: 404,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  }) as unknown as typeof fetch;
+}
+
+describe('R0-04a: Desktop F04 true epoch & immutable artifact dual verification', () => {
+  beforeEach(() => {
+    clearPreviewArtifactVaultForTest();
+  });
+
+  it('1) passes reopen verification when disk bytes are untampered and server artifact/epoch remain active', async () => {
+    const sha = await computeSha256Hex(APPROVED_ARTIFACT_BODY);
+    const serverState: MockArtifactServerState = {
+      policyEpoch: 1,
+      controlEpoch: 1,
+      opportunityControlEpoch: 1,
+      revoked: false,
+      releaseExpired: false,
+      serverUnreachable: false,
+      unauthorized: false,
+    };
+    const fetchMock = createServerArtifactFetch(serverState, sha);
+
+    const exported = await fetchDesktopServerArtifactForExport({
+      serverUrl: ORIGIN,
+      sessionToken: SESSION_TOKEN,
+      sessionOrigin: ORIGIN,
+      artifactId: ARTIFACT_ID,
+      fetchImpl: fetchMock,
+    });
+    expect(exported.ok).toBe(true);
+    if (!exported.ok) throw new Error(exported.message);
+    expect(exported.exported.originalReleaseEpoch).toBe(1);
+
+    const saved = await saveVerifiedArtifact({
+      filename: F04_DEFAULT_FILENAME,
+      content: exported.exported.contentUtf8,
+      expectedSha256: exported.exported.sha256Digest,
+      artifactId: exported.exported.artifactId,
+      releaseId: exported.exported.releaseId,
+      originalReleaseEpoch: exported.exported.originalReleaseEpoch,
+      serverReleaseReceiptId: exported.exported.serverReleaseReceiptId,
+      boundOrigin: exported.exported.boundOrigin,
+    });
+    expect(saved.original_release_epoch).toBe(1);
+    expect(saved.sha256).toBe(sha);
+
+    const reopened = await reopenAndVerifyBoundArtifact({
+      filename: F04_DEFAULT_FILENAME,
+      currentReleaseEpoch: 1,
+      expectedArtifactId: ARTIFACT_ID,
+      serverUrl: ORIGIN,
+      sessionToken: SESSION_TOKEN,
+      sessionOrigin: ORIGIN,
+      fetchImpl: fetchMock,
+    });
+    expect(reopened.ok).toBe(true);
+    if (!reopened.ok) throw new Error(reopened.message);
+    expect(reopened.localReceipt.content).toBe(APPROVED_ARTIFACT_BODY);
+    expect(reopened.localReceipt.sha256).toBe(sha);
+    expect(reopened.localReceipt.original_release_epoch).toBe(1);
+    expect(reopened.serverVerification.verified).toBe(true);
+    expect(reopened.serverVerification.authoritativeServerEpoch).toBe(1);
+  });
+
+  it('2) 100% rejects SAME-BYTES artifact when original epoch is revoked by C01 (controlEpoch bump, opportunity-partition bump, or HTTP 410)', async () => {
+    const sha = await computeSha256Hex(APPROVED_ARTIFACT_BODY);
+    const serverState: MockArtifactServerState = {
+      policyEpoch: 1,
+      controlEpoch: 1,
+      opportunityControlEpoch: 1,
+      revoked: false,
+      releaseExpired: false,
+      serverUnreachable: false,
+      unauthorized: false,
+    };
+    const fetchMock = createServerArtifactFetch(serverState, sha);
+
+    const exported = await fetchDesktopServerArtifactForExport({
+      serverUrl: ORIGIN,
+      sessionToken: SESSION_TOKEN,
+      sessionOrigin: ORIGIN,
+      artifactId: ARTIFACT_ID,
+      fetchImpl: fetchMock,
+    });
+    expect(exported.ok).toBe(true);
+    if (!exported.ok) throw new Error(exported.message);
+
+    await saveVerifiedArtifact({
+      filename: F04_DEFAULT_FILENAME,
+      content: exported.exported.contentUtf8,
+      expectedSha256: exported.exported.sha256Digest,
+      artifactId: exported.exported.artifactId,
+      releaseId: exported.exported.releaseId,
+      originalReleaseEpoch: exported.exported.originalReleaseEpoch,
+      serverReleaseReceiptId: exported.exported.serverReleaseReceiptId,
+      boundOrigin: exported.exported.boundOrigin,
+    });
+
+    // Case 2a: Tenant-wide C01 revoke bumps server controlEpoch 1 -> 2 while client local epoch is STILL 1 & bytes are IDENTICAL!
+    serverState.controlEpoch = 2;
+    const c01TenantRejected = await reopenAndVerifyBoundArtifact({
+      filename: F04_DEFAULT_FILENAME,
+      currentReleaseEpoch: 1,
+      expectedArtifactId: ARTIFACT_ID,
+      serverUrl: ORIGIN,
+      sessionToken: SESSION_TOKEN,
+      sessionOrigin: ORIGIN,
+      fetchImpl: fetchMock,
+    });
+    expect(c01TenantRejected.ok).toBe(false);
+    if (!c01TenantRejected.ok) {
+      expect(c01TenantRejected.code).toBe('STALE_DRAFT_REJECTED');
+      expect(c01TenantRejected.authoritativeServerEpoch).toBe(2);
+      expect('localReceipt' in c01TenantRejected).toBe(false);
+    }
+
+    // Case 2b: Opportunity-specific C01 partition revoke (wildcard still 1, opp partition bumped to 2) -> caught via preview check!
+    serverState.controlEpoch = 1;
+    serverState.opportunityControlEpoch = 2;
+    const c01OppRejected = await reopenAndVerifyBoundArtifact({
+      filename: F04_DEFAULT_FILENAME,
+      currentReleaseEpoch: 1,
+      expectedArtifactId: ARTIFACT_ID,
+      serverUrl: ORIGIN,
+      sessionToken: SESSION_TOKEN,
+      sessionOrigin: ORIGIN,
+      fetchImpl: fetchMock,
+    });
+    expect(c01OppRejected.ok).toBe(false);
+    if (!c01OppRejected.ok) {
+      expect(c01OppRejected.code).toBe('STALE_DRAFT_REJECTED');
+      expect(c01OppRejected.authoritativeServerEpoch).toBe(2);
+    }
+
+    // Case 2c: Server release/artifact explicitly revoked (HTTP 410 ARTIFACT_REVOKED_OR_SUPERSEDED) -> 100% REJECTED!
+    serverState.opportunityControlEpoch = 1;
+    serverState.revoked = true;
+    const revoked410 = await reopenAndVerifyBoundArtifact({
+      filename: F04_DEFAULT_FILENAME,
+      currentReleaseEpoch: 1,
+      expectedArtifactId: ARTIFACT_ID,
+      serverUrl: ORIGIN,
+      sessionToken: SESSION_TOKEN,
+      sessionOrigin: ORIGIN,
+      fetchImpl: fetchMock,
+    });
+    expect(revoked410.ok).toBe(false);
+    if (!revoked410.ok) {
+      expect(revoked410.status).toBe(410);
+      expect(revoked410.code).toBe('ARTIFACT_REVOKED_OR_SUPERSEDED');
+    }
+
+    // Case 2d: Local UI currentReleaseEpoch already bumped to 2 -> Rust/local gate rejects BEFORE even calling server!
+    serverState.revoked = false;
+    const localEpochRejected = await reopenAndVerifyBoundArtifact({
+      filename: F04_DEFAULT_FILENAME,
+      currentReleaseEpoch: 2,
+      expectedArtifactId: ARTIFACT_ID,
+      serverUrl: ORIGIN,
+      sessionToken: SESSION_TOKEN,
+      sessionOrigin: ORIGIN,
+      fetchImpl: fetchMock,
+    });
+    expect(localEpochRejected.ok).toBe(false);
+    if (!localEpochRejected.ok) {
+      expect(localEpochRejected.code).toBe('STALE_DRAFT_REJECTED');
+    }
+  });
+
+  it('3) 100% rejects artifact when tampered by exactly 1 byte on disk (DIGEST_MISMATCH)', async () => {
+    const sha = await computeSha256Hex(APPROVED_ARTIFACT_BODY);
+    const serverState: MockArtifactServerState = {
+      policyEpoch: 1,
+      controlEpoch: 1,
+      opportunityControlEpoch: 1,
+      revoked: false,
+      releaseExpired: false,
+      serverUnreachable: false,
+      unauthorized: false,
+    };
+    const fetchMock = createServerArtifactFetch(serverState, sha);
+
+    await saveVerifiedArtifact({
+      filename: F04_DEFAULT_FILENAME,
+      content: APPROVED_ARTIFACT_BODY,
+      expectedSha256: sha,
+      artifactId: ARTIFACT_ID,
+      releaseId: RELEASE_ID,
+      originalReleaseEpoch: 1,
+      serverReleaseReceiptId: RECEIPT_ID,
+      boundOrigin: ORIGIN,
+    });
+
+    // Mutate exactly 1 byte (same byte length).
+    const tampered = new TextEncoder().encode(APPROVED_ARTIFACT_BODY);
+    tampered[0] = tampered[0]! ^ 0x01;
+    tamperPreviewArtifactBytesForTest(F04_DEFAULT_FILENAME, tampered);
+
+    const result = await reopenAndVerifyBoundArtifact({
+      filename: F04_DEFAULT_FILENAME,
+      currentReleaseEpoch: 1,
+      expectedArtifactId: ARTIFACT_ID,
+      serverUrl: ORIGIN,
+      sessionToken: SESSION_TOKEN,
+      sessionOrigin: ORIGIN,
+      fetchImpl: fetchMock,
+    });
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.code).toBe('DIGEST_MISMATCH');
+      expect('localReceipt' in result).toBe(false);
+    }
+  });
+
+  it('4) fails closed 100% when server is unreachable, unauthenticated, or local binding forges a future epoch', async () => {
+    const sha = await computeSha256Hex(APPROVED_ARTIFACT_BODY);
+    const serverState: MockArtifactServerState = {
+      policyEpoch: 1,
+      controlEpoch: 1,
+      opportunityControlEpoch: 1,
+      revoked: false,
+      releaseExpired: false,
+      serverUnreachable: true,
+      unauthorized: false,
+    };
+    const fetchMock = createServerArtifactFetch(serverState, sha);
+
+    await saveVerifiedArtifact({
+      filename: F04_DEFAULT_FILENAME,
+      content: APPROVED_ARTIFACT_BODY,
+      expectedSha256: sha,
+      artifactId: ARTIFACT_ID,
+      releaseId: RELEASE_ID,
+      originalReleaseEpoch: 1,
+      serverReleaseReceiptId: RECEIPT_ID,
+      boundOrigin: ORIGIN,
+    });
+
+    // Server unreachable -> fail-closed!
+    const offline = await reopenAndVerifyBoundArtifact({
+      filename: F04_DEFAULT_FILENAME,
+      currentReleaseEpoch: 1,
+      expectedArtifactId: ARTIFACT_ID,
+      serverUrl: ORIGIN,
+      sessionToken: SESSION_TOKEN,
+      sessionOrigin: ORIGIN,
+      fetchImpl: fetchMock,
+    });
+    expect(offline.ok).toBe(false);
+    if (!offline.ok) {
+      expect(offline.code).toBe('SERVER_UNREACHABLE_FAIL_CLOSED');
+    }
+
+    // Missing auth token -> fail-closed!
+    serverState.serverUnreachable = false;
+    const noAuth = await reopenAndVerifyBoundArtifact({
+      filename: F04_DEFAULT_FILENAME,
+      currentReleaseEpoch: 1,
+      expectedArtifactId: ARTIFACT_ID,
+      serverUrl: ORIGIN,
+      sessionToken: null,
+      sessionOrigin: null,
+      fetchImpl: fetchMock,
+    });
+    expect(noAuth.ok).toBe(false);
+    if (!noAuth.ok) {
+      expect(noAuth.code).toBe('SERVER_AUTH_REQUIRED');
+    }
+
+    // Forged future local epoch (99 > server epoch 1) -> fail-closed BINDING_MISMATCH!
+    await saveVerifiedArtifact({
+      filename: F04_DEFAULT_FILENAME,
+      content: APPROVED_ARTIFACT_BODY,
+      expectedSha256: sha,
+      artifactId: ARTIFACT_ID,
+      releaseId: RELEASE_ID,
+      originalReleaseEpoch: 99,
+      serverReleaseReceiptId: RECEIPT_ID,
+      boundOrigin: ORIGIN,
+    });
+    const forgedFuture = await reopenAndVerifyBoundArtifact({
+      filename: F04_DEFAULT_FILENAME,
+      currentReleaseEpoch: 1,
+      expectedArtifactId: ARTIFACT_ID,
+      serverUrl: ORIGIN,
+      sessionToken: SESSION_TOKEN,
+      sessionOrigin: ORIGIN,
+      fetchImpl: fetchMock,
+    });
+    expect(forgedFuture.ok).toBe(false);
+    if (!forgedFuture.ok) {
+      expect(forgedFuture.code).toBe('BINDING_MISMATCH');
+    }
+  });
+});
+
+describe('R0-04b & Item 102 C5/C6: Persistent BYOS top bar, narrow-window re-login, and system dark mode', () => {
+  it('renders BYOS 54-char verbatim banner inside independent outer top container outside scroll area with >= 4.5:1 contrast', () => {
+    const html = renderToStaticMarkup(createElement(App));
+
+    // Verbatim 54-char notice is present inside the independent outer top bar.
+    expect(html).toContain(INTERNAL_SELF_USE_NOTICE);
+    const outerFrameIdx = html.indexOf('data-testid="desktop-app-frame"');
+    const topBarIdx = html.indexOf('data-testid="byos-persistent-top-bar"');
+    const noticeIdx = html.indexOf('data-testid="byos-verbatim-notice"');
+    const shellIdx = html.indexOf('class="orbit-shell"');
+    const scrollIdx = html.indexOf('data-testid="desktop-stage-scroll"');
+
+    expect(outerFrameIdx).toBeGreaterThan(-1);
+    expect(topBarIdx).toBeGreaterThan(outerFrameIdx);
+    expect(noticeIdx).toBeGreaterThan(topBarIdx);
+    expect(shellIdx).toBeGreaterThan(noticeIdx);
+    expect(scrollIdx).toBeGreaterThan(shellIdx);
+
+    // Layout CSS guarantees non-scrolling outer frame and independent inner scrolling.
+    const globalsCss = fs.readFileSync(path.join(STYLES_DIR, 'globals.css'), 'utf8');
+    expect(globalsCss).toMatch(/\.desktop-app-frame\s*\{[^}]*height:\s*100vh[^}]*overflow:\s*hidden/s);
+    expect(globalsCss).toMatch(/\.top-governance-bar\s*\{[^}]*flex:\s*none[^}]*flex-shrink:\s*0/s);
+    expect(globalsCss).toMatch(/\.stage-scroll\s*\{[^}]*flex:\s*1[^}]*overflow-y:\s*auto/s);
+
+    // WCAG AA >= 4.5:1 contrast check on both light & dark tokens from tokens.css
+    const tokensCss = fs.readFileSync(path.join(STYLES_DIR, 'tokens.css'), 'utf8');
+    const extractBlock = (pattern: RegExp): string => {
+      const m = tokensCss.match(pattern);
+      expect(m).not.toBeNull();
+      return m![0];
+    };
+    const readVar = (block: string, name: string): string => {
+      const m = block.match(new RegExp(`--${name}:\\s*(#[0-9a-fA-F]{6})`));
+      expect(m).not.toBeNull();
+      return m![1]!;
+    };
+
+    const lightBlock = extractBlock(/:root,\s*:root\[data-theme='light'\]\s*\{[^}]*\}/s);
+    const darkMediaBlock = extractBlock(/@media\s*\(prefers-color-scheme:\s*dark\)\s*\{[\s\S]*?:root:not\(\[data-theme='light'\]\)\s*\{[^}]*\}/s);
+    const darkExplicitBlock = extractBlock(/:root\[data-theme='dark'\]\s*\{[^}]*\}/s);
+
+    const lightWarnRatio = computeWcagContrastRatio(
+      readVar(lightBlock, 'warn'),
+      readVar(lightBlock, 'warnBg'),
+    );
+    const lightGoodRatio = computeWcagContrastRatio(
+      readVar(lightBlock, 'good'),
+      readVar(lightBlock, 'goodBg'),
+    );
+    const darkMediaWarnRatio = computeWcagContrastRatio(
+      readVar(darkMediaBlock, 'warn'),
+      readVar(darkMediaBlock, 'warnBg'),
+    );
+    const darkExplicitWarnRatio = computeWcagContrastRatio(
+      readVar(darkExplicitBlock, 'warn'),
+      readVar(darkExplicitBlock, 'warnBg'),
+    );
+    const darkExplicitGoodRatio = computeWcagContrastRatio(
+      readVar(darkExplicitBlock, 'good'),
+      readVar(darkExplicitBlock, 'goodBg'),
+    );
+
+    expect(lightWarnRatio).toBeGreaterThanOrEqual(4.5);
+    expect(lightGoodRatio).toBeGreaterThanOrEqual(4.5);
+    expect(darkMediaWarnRatio).toBeGreaterThanOrEqual(4.5);
+    expect(darkExplicitWarnRatio).toBeGreaterThanOrEqual(4.5);
+    expect(darkExplicitGoodRatio).toBeGreaterThanOrEqual(4.5);
+  });
+
+  it('provides always-visible re-login entries outside hidden <=1120px tree and routes narrow-window focus to Re-Login Modal (Item 102 C5)', () => {
+    const html = renderToStaticMarkup(createElement(App));
+
+    // Always-visible masthead, rail, and strip triggers live OUTSIDE <aside class="tree">
+    expect(html).toContain('data-testid="masthead-auth-trigger"');
+    expect(html).toContain('data-testid="rail-auth-trigger"');
+    expect(html).toContain('data-testid="strip-relogin-trigger"');
+
+    const treeStart = html.indexOf('<aside class="tree"');
+    const treeEnd = html.indexOf('</aside>', treeStart);
+    const treeSlice = html.slice(treeStart, treeEnd);
+    expect(treeSlice).not.toContain('data-testid="masthead-auth-trigger"');
+    expect(treeSlice).not.toContain('data-testid="rail-auth-trigger"');
+    expect(treeSlice).not.toContain('data-testid="strip-relogin-trigger"');
+
+    // Narrow windows <= 1120px and focus mode route re-login focus to modal instead of hidden .tree input
+    expect(
+      shouldUseReloginModalForFocus({ viewportWidth: 1120, focusMode: false, sidebarInputVisible: false }),
+    ).toBe(true);
+    expect(
+      shouldUseReloginModalForFocus({ viewportWidth: 1024, focusMode: false, sidebarInputVisible: false }),
+    ).toBe(true);
+    expect(
+      shouldUseReloginModalForFocus({ viewportWidth: 980, focusMode: false, sidebarInputVisible: false }),
+    ).toBe(true);
+    expect(
+      shouldUseReloginModalForFocus({ viewportWidth: 1440, focusMode: true, sidebarInputVisible: false }),
+    ).toBe(true);
+    expect(
+      shouldUseReloginModalForFocus({ viewportWidth: 1380, focusMode: false, sidebarInputVisible: true }),
+    ).toBe(false);
+  });
+
+  it('follows system prefers-color-scheme reactively in tokens.css & themeMode helpers (Item 102 C6)', () => {
+    const tokensCss = fs.readFileSync(path.join(STYLES_DIR, 'tokens.css'), 'utf8');
+    const globalsCss = fs.readFileSync(path.join(STYLES_DIR, 'globals.css'), 'utf8');
+    expect(tokensCss).toContain('@media (prefers-color-scheme: dark)');
+    expect(tokensCss).toContain(":root:not([data-theme='light'])");
+    expect(globalsCss).toContain("@media (prefers-color-scheme: dark)");
+
+    let listeners: Array<(e: { matches: boolean }) => void> = [];
+    let darkActive = true;
+    const fakeMatchMedia = () => ({
+      get matches() {
+        return darkActive;
+      },
+      addEventListener: (_: 'change', fn: (e: { matches: boolean }) => void) => {
+        listeners.push(fn);
+      },
+      removeEventListener: (_: 'change', fn: (e: { matches: boolean }) => void) => {
+        listeners = listeners.filter((item) => item !== fn);
+      },
+    });
+
+    expect(detectSystemDarkMode(fakeMatchMedia)).toBe(true);
+    expect(resolveEffectiveTheme('system', true)).toBe('dark');
+    expect(resolveEffectiveTheme('system', false)).toBe('light');
+    expect(resolveEffectiveTheme('light', true)).toBe('light');
+    expect(resolveEffectiveTheme('dark', false)).toBe('dark');
+
+    const attrs = new Map<string, string>();
+    const fakeRoot = {
+      setAttribute: (k: string, v: string) => attrs.set(k, v),
+      removeAttribute: (k: string) => attrs.delete(k),
+    };
+
+    // Following system dark removes explicit data-theme so @media (prefers-color-scheme: dark) wins natively
+    applyThemePreferenceToDocument(fakeRoot, 'system', 'dark');
+    expect(attrs.has('data-theme')).toBe(false);
+    expect(attrs.get('data-theme-mode')).toBe('system');
+    expect(attrs.get('data-resolved-theme')).toBe('dark');
+
+    // Manual override sets explicit data-theme
+    const nextPref = cycleThemePreference('system', 'dark');
+    expect(nextPref).toBe('light');
+    applyThemePreferenceToDocument(fakeRoot, nextPref, 'light');
+    expect(attrs.get('data-theme')).toBe('light');
+
+    // Live OS color-scheme change notifications propagate cleanly
+    const observed: boolean[] = [];
+    const unsubscribe = subscribeSystemColorScheme((v) => observed.push(v), fakeMatchMedia);
+    darkActive = false;
+    listeners.forEach((fn) => fn({ matches: false }));
+    darkActive = true;
+    listeners.forEach((fn) => fn({ matches: true }));
+    expect(observed).toEqual([false, true]);
+    unsubscribe();
+    expect(listeners.length).toBe(0);
+  });
+});

@@ -10,8 +10,7 @@ import {
   View,
 } from 'react-native';
 import { useLocalSearchParams, useRouter } from 'expo-router';
-import { SafeAreaView } from 'react-native-safe-area-context';
-import { ByosBanner } from '../../src/components/ByosBanner';
+import { ApprovalConfirmModal } from '../../src/components/ApprovalConfirmModal';
 import { OfflineGuardBanner } from '../../src/components/OfflineGuardBanner';
 import {
   ActionButton,
@@ -20,6 +19,7 @@ import {
   DetailRow,
   RevokedScreenGuard,
 } from '../../src/components/UiPrimitives';
+import type { InboxApprovalItem } from '../../src/data/synthetic-fixtures';
 import { isEffectivelyOffline } from '../../src/runtime/offline-guard';
 import { useMobileApp } from '../../src/runtime/state';
 import {
@@ -42,18 +42,23 @@ export default function TodayScreen() {
     offlineGuard,
     setSimulatedOffline,
     getActionGate,
+    getInboxItemActionGate,
     visibleOpportunities,
     inboxItems,
+    pendingInboxBadgeCount,
     runGuardedInboxAction,
     triggerRevocationClearScreen,
     checkOptionalPermission,
+    drafts,
+    updateDraft,
     lastLifecycleEvent,
     lastActionFeedback,
     clearActionFeedback,
     revokedNotice,
   } = useMobileApp();
 
-  const [quickMemo, setQuickMemo] = useState('');
+  const [confirmingItem, setConfirmingItem] =
+    useState<InboxApprovalItem | null>(null);
 
   // Support deterministic deep-link activation for F07 QA verification (e.g. ?offline=1)
   useEffect(() => {
@@ -65,23 +70,32 @@ export default function TodayScreen() {
   }, [params.offline, setSimulatedOffline]);
 
   const offline = isEffectivelyOffline(offlineGuard);
-  const approveGate = getActionGate('approve');
-  const releaseGate = getActionGate('release');
-  const submitGate = getActionGate('submit');
+  const approveItem =
+    inboxItems.find((i) => i.id === 'appr_alpha_v3_001') ?? null;
+  const releaseItem =
+    inboxItems.find((i) => i.id === 'rel_alpha_03_04_002') ?? null;
+  const reviewItem =
+    inboxItems.find((i) => i.id === 'sub_alpha_rev_003') ?? null;
 
-  const pendingApprovals = inboxItems.filter((i) => i.status === 'pending');
+  const approveGate = approveItem
+    ? getInboxItemActionGate(approveItem)
+    : getActionGate('approve');
+  const releaseGate = releaseItem
+    ? getInboxItemActionGate(releaseItem)
+    : getActionGate('release');
+  const submitGate = reviewItem
+    ? getInboxItemActionGate(reviewItem)
+    : getActionGate('submit_review');
+
   const primaryOpportunity = visibleOpportunities[0] ?? null;
 
   return (
-    <SafeAreaView
-      edges={['top']}
-      style={[styles.safe, { backgroundColor: palette.chrome }]}
-    >
+    <View style={[styles.safe, { backgroundColor: palette.chrome }]}>
       <KeyboardAvoidingView
         style={styles.flex}
         behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
       >
-        {/* Top Masthead */}
+        {/* Top Masthead (BYOS 54-char verbatim banner is pinned globally above Stack in _layout.tsx) */}
         <View
           style={[
             styles.masthead,
@@ -96,7 +110,9 @@ export default function TodayScreen() {
               <Badge label="Quiet v4" tone="info" />
             </View>
             <Text style={[styles.brandSub, { color: palette.mut }]}>
-              {tenantName} · {projectName}
+              {revokedNotice || !tenantName
+                ? '会话已清屏 · 待重新认证'
+                : `${tenantName} · ${projectName}`}
             </Text>
           </View>
           <Pressable
@@ -109,7 +125,7 @@ export default function TodayScreen() {
             ]}
           >
             <Text style={[styles.actorPillText, { color: palette.fg }]}>
-              {activeActor.displayName}
+              {revokedNotice ? '重新登录' : activeActor.displayName}
             </Text>
           </Pressable>
         </View>
@@ -119,16 +135,13 @@ export default function TodayScreen() {
           contentContainerStyle={styles.scrollContent}
           keyboardShouldPersistTaps="handled"
         >
-          {/* Persistent BYOS Verbatim Banner */}
-          <ByosBanner compact={offline} />
-
           {/* F07 Offline Approval Guard Banner & Toggle */}
           <OfflineGuardBanner showControls />
 
           {/* Revocation Screen-Clear Guard */}
           <RevokedScreenGuard onReverify={() => router.push('/login')} />
 
-          {lastActionFeedback && (
+          {lastActionFeedback && !revokedNotice && (
             <View
               style={[
                 styles.feedbackBar,
@@ -141,7 +154,12 @@ export default function TodayScreen() {
               <Text style={[styles.feedbackText, { color: palette.info }]}>
                 {lastActionFeedback}
               </Text>
-              <Pressable onPress={clearActionFeedback} hitSlop={8}>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="关闭提示"
+                onPress={clearActionFeedback}
+                style={styles.feedbackCloseBtn}
+              >
                 <Text style={[styles.feedbackClose, { color: palette.key }]}>
                   知道了
                 </Text>
@@ -155,17 +173,17 @@ export default function TodayScreen() {
               {offline && (
                 <Card
                   title="受控审批与放行闸口（F07）"
-                  subtitle="断网或未完成重读时硬禁用，零本地虚假回执"
+                  subtitle="断网或未完成目标重读时硬禁用，零本地虚假回执"
                   right={<Badge label="已硬锁定" tone="bad" />}
                 >
                   <Text style={[styles.bodyText, { color: palette.sub }]}>
-                    待确认：确认 03 商机查证报告（If-Match=&quot;v
+                    待确认：核准 04 品牌单页草稿（If-Match=&quot;v
                     {offlineGuard.lastServerVersion}&quot;）。
                   </Text>
 
                   <TextInput
-                    value={quickMemo}
-                    onChangeText={setQuickMemo}
+                    value={drafts.todayQuickMemo}
+                    onChangeText={(text) => updateDraft('todayQuickMemo', text)}
                     placeholder="离线状态禁止提交审批备注（软键盘安全区避让）"
                     placeholderTextColor={palette.mut}
                     editable={false}
@@ -181,29 +199,29 @@ export default function TodayScreen() {
 
                   <View style={styles.actionStack}>
                     <ActionButton
-                      label="审批通过（离线已硬锁定）"
+                      label="核准草稿（离线已硬锁定）"
                       variant="primary"
-                      disabled={approveGate.disabled}
+                      disabled={approveGate.disabled || !approveItem}
                       onPress={() => {
-                        void runGuardedInboxAction('appr_alpha_v3_001');
+                        if (approveItem) setConfirmingItem(approveItem);
                       }}
                     />
                     <View style={styles.twoColRow}>
                       <ActionButton
                         label="03→04 放行（已锁定）"
                         variant="secondary"
-                        disabled={releaseGate.disabled}
+                        disabled={releaseGate.disabled || !releaseItem}
                         onPress={() => {
-                          void runGuardedInboxAction('rel_alpha_03_04_002');
+                          if (releaseItem) setConfirmingItem(releaseItem);
                         }}
                         style={{ flex: 1 }}
                       />
                       <ActionButton
                         label="提交复核（已锁定）"
                         variant="secondary"
-                        disabled={submitGate.disabled}
+                        disabled={submitGate.disabled || !reviewItem}
                         onPress={() => {
-                          void runGuardedInboxAction('sub_alpha_rev_003');
+                          if (reviewItem) setConfirmingItem(reviewItem);
                         }}
                         style={{ flex: 1 }}
                       />
@@ -230,7 +248,7 @@ export default function TodayScreen() {
                       TABULAR_NUMS,
                     ]}
                   >
-                    {pendingApprovals.length}
+                    {pendingInboxBadgeCount}
                   </Text>
                 </View>
                 <View
@@ -329,7 +347,7 @@ export default function TodayScreen() {
               {!offline && (
                 <Card
                   title="受控审批与放行闸口（F07）"
-                  subtitle="断网或未完成重读时硬禁用，零本地虚假回执"
+                  subtitle="断网或未完成目标版本/哈希/权限/纪元重读时硬禁用，零本地虚假回执"
                   right={
                     <Badge
                       label={approveGate.disabled ? '已硬锁定' : '已校核可用'}
@@ -338,13 +356,13 @@ export default function TodayScreen() {
                   }
                 >
                   <Text style={[styles.bodyText, { color: palette.sub }]}>
-                    待确认：确认 03 商机查证报告（If-Match=&quot;v
+                    待确认：核准 04 品牌单页草稿（If-Match=&quot;v
                     {offlineGuard.lastServerVersion}&quot;）。
                   </Text>
 
                   <TextInput
-                    value={quickMemo}
-                    onChangeText={setQuickMemo}
+                    value={drafts.todayQuickMemo}
+                    onChangeText={(text) => updateDraft('todayQuickMemo', text)}
                     placeholder="输入审批备注（软键盘自动避让，不遮挡操作栏）"
                     placeholderTextColor={palette.mut}
                     editable={!submitGate.disabled}
@@ -362,13 +380,13 @@ export default function TodayScreen() {
                     <ActionButton
                       label={
                         approveGate.disabled
-                          ? '审批通过（离线已硬锁定）'
-                          : '审批通过（v3）'
+                          ? '核准草稿（待重读/已锁定）'
+                          : '核准草稿（两段确认）'
                       }
                       variant="primary"
-                      disabled={approveGate.disabled}
+                      disabled={approveGate.disabled || !approveItem}
                       onPress={() => {
-                        void runGuardedInboxAction('appr_alpha_v3_001');
+                        if (approveItem) setConfirmingItem(approveItem);
                       }}
                     />
                     <View style={styles.twoColRow}>
@@ -379,9 +397,9 @@ export default function TodayScreen() {
                             : '03→04 放行'
                         }
                         variant="secondary"
-                        disabled={releaseGate.disabled}
+                        disabled={releaseGate.disabled || !releaseItem}
                         onPress={() => {
-                          void runGuardedInboxAction('rel_alpha_03_04_002');
+                          if (releaseItem) setConfirmingItem(releaseItem);
                         }}
                         style={{ flex: 1 }}
                       />
@@ -389,12 +407,12 @@ export default function TodayScreen() {
                         label={
                           submitGate.disabled
                             ? '提交复核（已锁定）'
-                            : '提交复核清单'
+                            : '提交复核决议'
                         }
                         variant="secondary"
-                        disabled={submitGate.disabled}
+                        disabled={submitGate.disabled || !reviewItem}
                         onPress={() => {
-                          void runGuardedInboxAction('sub_alpha_rev_003');
+                          if (reviewItem) setConfirmingItem(reviewItem);
                         }}
                         style={{ flex: 1 }}
                       />
@@ -413,6 +431,15 @@ export default function TodayScreen() {
                 <DetailRow
                   label="版本同步状态"
                   value={offlineGuard.versionSyncState}
+                  mono
+                />
+                <DetailRow
+                  label="目标快照校验"
+                  value={
+                    offlineGuard.targetSnapshotVerified
+                      ? `已校核 (${Object.keys(offlineGuard.verifiedTargets).length} 项)`
+                      : '未重读（硬锁定）'
+                  }
                   mono
                 />
                 <DetailRow
@@ -445,7 +472,18 @@ export default function TodayScreen() {
           )}
         </ScrollView>
       </KeyboardAvoidingView>
-    </SafeAreaView>
+
+      <ApprovalConfirmModal
+        item={confirmingItem}
+        onCancel={() => setConfirmingItem(null)}
+        onConfirm={async (confirmation) => {
+          if (!confirmingItem) return;
+          const targetId = confirmingItem.id;
+          setConfirmingItem(null);
+          await runGuardedInboxAction(targetId, { confirmation });
+        }}
+      />
+    </View>
   );
 }
 
@@ -464,15 +502,17 @@ const styles = StyleSheet.create({
   brandBlock: { flex: 1, gap: 2 },
   brandTitleRow: { flexDirection: 'row', alignItems: 'center', gap: 8 },
   brandTitle: { fontSize: 17, fontWeight: '700' },
-  brandSub: { fontSize: 12 },
+  brandSub: { fontSize: 13 },
   actorPill: {
-    minHeight: 36,
+    minHeight: MIN_TAP_TARGET,
+    minWidth: MIN_TAP_TARGET,
     borderRadius: RADIUS.pill,
     borderWidth: 1,
-    paddingHorizontal: 12,
+    paddingHorizontal: 14,
     justifyContent: 'center',
+    alignItems: 'center',
   },
-  actorPillText: { fontSize: 12, fontWeight: '600' },
+  actorPillText: { fontSize: 14, fontWeight: '600' },
   scrollContent: {
     padding: SPACING.lg,
     paddingBottom: 28,
@@ -487,8 +527,15 @@ const styles = StyleSheet.create({
     marginBottom: SPACING.md,
     gap: SPACING.sm,
   },
-  feedbackText: { flex: 1, fontSize: 12, lineHeight: 17, fontWeight: '500' },
-  feedbackClose: { fontSize: 12, fontWeight: '700' },
+  feedbackText: { flex: 1, fontSize: 14, lineHeight: 20, fontWeight: '500' },
+  feedbackCloseBtn: {
+    minHeight: MIN_TAP_TARGET,
+    minWidth: MIN_TAP_TARGET,
+    justifyContent: 'center',
+    alignItems: 'center',
+    paddingHorizontal: 8,
+  },
+  feedbackClose: { fontSize: 14, fontWeight: '700' },
   kpiGrid: {
     flexDirection: 'row',
     gap: SPACING.sm,
@@ -503,16 +550,16 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     gap: 4,
   },
-  kpiLabel: { fontSize: 11 },
+  kpiLabel: { fontSize: 12 },
   kpiValue: { fontSize: 18, fontWeight: '700' },
-  bodyText: { fontSize: 13, lineHeight: 20 },
+  bodyText: { fontSize: 16, lineHeight: 24 },
   input: {
     minHeight: MIN_TAP_TARGET,
     borderWidth: 1,
     borderRadius: RADIUS.md,
     paddingHorizontal: 12,
     paddingVertical: 10,
-    fontSize: 13,
+    fontSize: 16,
     marginTop: SPACING.md,
   },
   actionStack: {

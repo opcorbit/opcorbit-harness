@@ -15,13 +15,38 @@ import {
   createInitialOfflineGuardState,
   evaluateOfflineGuard,
   executeGuardedAction,
+  type VerifiedTargetSnapshot,
 } from '../runtime/offline-guard';
 import { requestOptionalPermissionSafely } from '../runtime/permissions';
 import { ScopedCacheStore } from '../runtime/scoped-cache';
 
+const SAMPLE_SHA256 =
+  'cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc';
+
+function makeVerifiedDraftTarget(
+  overrides: Partial<VerifiedTargetSnapshot> = {},
+): VerifiedTargetSnapshot {
+  return {
+    targetId: 'drf_alpha_visible_001',
+    targetKind: 'deliverable_draft',
+    projectId: 'proj_synth_pilot_a',
+    version: 5,
+    renderedSha256: SAMPLE_SHA256,
+    policyEpoch: 2,
+    controlEpoch: 6,
+    allowedActions: ['return_for_revision', 'approve_internal_only'],
+    status: 'draft_pending_review',
+    verifiedAt: '2026-12-27T16:00:00.000Z',
+    syncGeneration: 1,
+    ...overrides,
+  };
+}
+
 describe('F07 Mobile Guardrails — Offline Approval Block, Revocation Wipe & Resume Reload', () => {
   it('hard-blocks ALL approve, release, and submit actions when offline with exact banner text and ZERO fake local receipts', async () => {
-    const initial = createInitialOfflineGuardState(3, 4);
+    const initial = createInitialOfflineGuardState(3, 4, 'authoritative', [
+      makeVerifiedDraftTarget({ version: 3, controlEpoch: 4 }),
+    ]);
     const offlineState = applyConnectivityChange(initial, {
       isConnected: false,
       isInternetReachable: false,
@@ -29,6 +54,7 @@ describe('F07 Mobile Guardrails — Offline Approval Block, Revocation Wipe & Re
 
     expect(offlineState.phase).toBe('offline');
     expect(offlineState.requiresServerRehydrate).toBe(true);
+    expect(offlineState.targetSnapshotVerified).toBe(false);
 
     for (const actionKind of ['approve', 'release', 'submit'] as const) {
       const decision = evaluateOfflineGuard(offlineState, actionKind);
@@ -50,8 +76,10 @@ describe('F07 Mobile Guardrails — Offline Approval Block, Revocation Wipe & Re
     }
   });
 
-  it('keeps approvals locked after reconnect until authoritative server version and controlEpoch are re-read', async () => {
-    const initial = createInitialOfflineGuardState(3, 4);
+  it('keeps approvals locked after reconnect until authoritative target version, hash, permissions and controlEpoch are re-read', async () => {
+    const initial = createInitialOfflineGuardState(3, 4, 'authoritative', [
+      makeVerifiedDraftTarget({ version: 3, controlEpoch: 4 }),
+    ]);
     const offline = applyConnectivityChange(initial, {
       simulatedOffline: true,
     });
@@ -68,41 +96,124 @@ describe('F07 Mobile Guardrails — Offline Approval Block, Revocation Wipe & Re
     expect(staleDecision.reasonCode).toBe('RECONNECT_REHYDRATE_REQUIRED');
     expect(staleDecision.bannerMessage).toBe(RECONNECT_RESYNC_BANNER_TEXT);
 
-    const synced = completeServerRehydrate(reconnectedButStale, {
+    // Session-only rehydrate without verifiedTargets MUST stay hard-locked!
+    const sessionOnlyStillLocked = completeServerRehydrate(reconnectedButStale, {
       version: 5,
       controlEpoch: 6,
       syncedAt: '2026-12-27T16:00:00.000Z',
     });
+    expect(sessionOnlyStillLocked.phase).toBe('reconnecting_resync_required');
+    expect(sessionOnlyStillLocked.requiresServerRehydrate).toBe(true);
+    expect(evaluateOfflineGuard(sessionOnlyStillLocked, 'approve').disabled).toBe(
+      true,
+    );
+
+    // Full target rehydrate unlocks cleanly
+    const synced = completeServerRehydrate(reconnectedButStale, {
+      version: 5,
+      policyEpoch: 2,
+      controlEpoch: 6,
+      syncedAt: '2026-12-27T16:00:00.000Z',
+      verifiedTargets: [makeVerifiedDraftTarget()],
+    });
     expect(synced.phase).toBe('online_verified');
     expect(synced.requiresServerRehydrate).toBe(false);
+    expect(synced.targetSnapshotVerified).toBe(true);
     expect(synced.lastServerVersion).toBe(5);
     expect(synced.lastControlEpoch).toBe(6);
 
-    const unlocked = evaluateOfflineGuard(synced, 'approve');
+    const unlocked = evaluateOfflineGuard(synced, 'approve', {
+      targetId: 'drf_alpha_visible_001',
+      targetKind: 'deliverable_draft',
+      projectId: 'proj_synth_pilot_a',
+      expectedVersion: 5,
+      expectedRenderedSha256: SAMPLE_SHA256,
+      expectedPolicyEpoch: 2,
+      expectedControlEpoch: 6,
+      requiredAction: 'approve_internal_only',
+    });
     expect(unlocked.allowed).toBe(true);
     expect(unlocked.disabled).toBe(false);
   });
 
-  it('re-fetches authoritative version & controlEpoch on background -> foreground resume', async () => {
+  it('re-fetches authoritative session, target draft hash, permissions & controlEpoch on background -> foreground resume', async () => {
     const cache = new ScopedCacheStore();
     cache.set(
       { tenantId: 'tenant_synth_001', opportunityId: 'opp_alpha_001' },
       'summary',
       { version: 3 },
     );
-    const guard = createInitialOfflineGuardState(3, 4);
+    const guard = createInitialOfflineGuardState(3, 4, 'authoritative', [
+      makeVerifiedDraftTarget({ version: 3, controlEpoch: 4 }),
+    ]);
 
-    const fetchMock = vi.fn(async () => {
-      return new Response(
-        JSON.stringify({
-          version: 7,
-          policyEpoch: 3,
-          controlEpoch: 9,
-          revoked: false,
-          syncedAt: '2026-12-27T16:05:00.000Z',
-        }),
-        { status: 200, headers: { 'Content-Type': 'application/json' } },
-      );
+    const fetchMock = vi.fn(async (input: string | URL | Request) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.endsWith('/api/v1/session')) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            meta: { workRev: 7, policyEpoch: 3, controlEpoch: 9 },
+            data: {
+              actor: {
+                actorId: 'reviewer_b',
+                tenantId: 'tenant_synth_001',
+                allowedProjectIds: ['proj_synth_pilot_a'],
+              },
+              session: { policyEpoch: 3, controlEpoch: 9 },
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.endsWith('/api/v1/deliverables/drf_alpha_visible_001')) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            meta: {
+              workRev: 7,
+              policyEpoch: 3,
+              controlEpoch: 9,
+              allowedActions: ['return_for_revision', 'approve_internal_only'],
+            },
+            data: {
+              deliverable: {
+                record: {
+                  draftId: 'drf_alpha_visible_001',
+                  projectId: 'proj_synth_pilot_a',
+                  opportunityId: 'opp_alpha_001',
+                  version: 7,
+                  status: 'draft_pending_review',
+                  renderedSha256: SAMPLE_SHA256,
+                  policyEpoch: 3,
+                },
+              },
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.endsWith('/api/v1/deliverables')) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            meta: { policyEpoch: 3, controlEpoch: 9 },
+            data: { deliverables: [] },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.endsWith('/api/v1/inbox')) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            meta: { policyEpoch: 3, controlEpoch: 9 },
+            data: { items: [] },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response(JSON.stringify({ ok: false }), { status: 404 });
     }) as unknown as typeof fetch;
 
     const resumed = await handleForegroundResume({
@@ -111,14 +222,17 @@ describe('F07 Mobile Guardrails — Offline Approval Block, Revocation Wipe & Re
       guardState: guard,
       cacheStore: cache,
       baseUrl: DEFAULT_BACKEND_URL,
+      sessionToken: 'sess_resume_001.hmac_sig',
+      targetDraftIds: ['drf_alpha_visible_001'],
       fetchImpl: fetchMock,
     });
 
     expect(resumed.action).toBe('refreshed');
     expect(resumed.nextGuardState.lastServerVersion).toBe(7);
     expect(resumed.nextGuardState.lastControlEpoch).toBe(9);
+    expect(resumed.nextGuardState.targetSnapshotVerified).toBe(true);
     expect(cache.size).toBe(1);
-    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock).toHaveBeenCalledTimes(4);
   });
 
   it('immediately clears tenant/opportunity cache on revocation during background resume or 401 response', async () => {
@@ -156,9 +270,13 @@ describe('F07 Mobile Guardrails — Offline Approval Block, Revocation Wipe & Re
     const resumed = await handleForegroundResume({
       prevAppState: 'background',
       nextAppState: 'active',
-      guardState: createInitialOfflineGuardState(3, 4),
+      guardState: createInitialOfflineGuardState(3, 4, 'authoritative', [
+        makeVerifiedDraftTarget({ version: 3, controlEpoch: 4 }),
+      ]),
       cacheStore: cache,
       baseUrl: DEFAULT_BACKEND_URL,
+      sessionToken: 'sess_revoked_001.hmac_sig',
+      targetDraftIds: ['drf_alpha_visible_001'],
       fetchImpl: fetch401,
     });
 
@@ -170,14 +288,19 @@ describe('F07 Mobile Guardrails — Offline Approval Block, Revocation Wipe & Re
 
   it('enforces If-Match, Idempotency-Key, X-Operation-Id, uniform 404, and offline pre-flight block in mobile API client', async () => {
     const cache = new ScopedCacheStore();
-    const offlineState = applyConnectivityChange(
-      createInitialOfflineGuardState(3, 4),
-      { simulatedOffline: true },
+    const verifiedOnlineState = createInitialOfflineGuardState(
+      3,
+      4,
+      'authoritative',
+      [makeVerifiedDraftTarget({ version: 3, controlEpoch: 4 })],
     );
+    const offlineState = applyConnectivityChange(verifiedOnlineState, {
+      simulatedOffline: true,
+    });
 
     const neverCalledFetch = vi.fn() as unknown as typeof fetch;
     const blocked = await opcorbitMobileFetch(
-      '/api/v1/opportunities/opp_alpha_001/approve',
+      '/api/v1/deliverables/drf_alpha_visible_001/approve',
       z.object({ ok: z.literal(true) }),
       {
         method: 'POST',
@@ -215,7 +338,7 @@ describe('F07 Mobile Guardrails — Offline Approval Block, Revocation Wipe & Re
         idempotencyKey: 'idem_mobile_001',
         operationId: 'op_mobile_001',
         guardedAction: 'submit',
-        offlineGuardState: createInitialOfflineGuardState(3, 4),
+        offlineGuardState: verifiedOnlineState,
         cacheStore: cache,
         fetchImpl: fetch404,
       },

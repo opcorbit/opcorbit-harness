@@ -4,7 +4,10 @@ import {
   apiSuccessResponse,
   buildDefaultMeta,
   createRequestId,
+  ensureCoreStateHydratedFromPg,
   getRuntimeState,
+  mapCorePersistenceErrorToResponse,
+  persistArtifactReceiptToPg,
   requireAuthContext,
 } from '@/http';
 import { getArtifactVault, type FetchArtifactAction } from '@/artifacts';
@@ -25,6 +28,13 @@ export async function GET(
 ) {
   const requestId = createRequestId(request);
   const runtime = getRuntimeState();
+  try {
+    await ensureCoreStateHydratedFromPg(runtime);
+  } catch (err) {
+    const mapped = mapCorePersistenceErrorToResponse(err, requestId);
+    if (mapped) return mapped;
+    throw err;
+  }
   const auth = requireAuthContext(request, requestId, runtime);
   if (!auth.ok) return auth.response;
 
@@ -50,16 +60,27 @@ export async function GET(
   getDeliverableStore();
   const vault = getArtifactVault();
   const { id } = await context.params;
-  const { actor } = auth.context;
+  const { actor, session } = auth.context;
   const modeParam = url.searchParams.get('mode');
   const action: FetchArtifactAction =
     modeParam === 'preview' ? 'preview' : 'download';
+
+  const entrySnapshot = vault.getEntrySnapshot(id);
+  const currentControlEpoch = runtime.controlPlane.getControlEpoch(
+    actor.tenantId,
+    entrySnapshot?.record.opportunityId ?? null,
+  );
 
   const result = vault.authorizeAndFetchArtifact({
     actor,
     artifactId: id,
     action,
     requestId,
+    currentControlEpoch,
+    callerSessionId: session?.sessionId ?? null,
+    isSessionRevoked: (sid) =>
+      runtime.controlPlane.isSessionRevoked(sid) ||
+      runtime.getActiveSession(sid) === null,
   });
 
   if (!result.ok) {
@@ -82,7 +103,7 @@ export async function GET(
           message: result.message,
           requestId,
           operationId: null,
-          clearClientCache: false,
+          clearClientCache: result.code === 'CONTROL_EPOCH_REVOKED',
         },
         {
           status: 410,
@@ -104,6 +125,8 @@ export async function GET(
     });
   }
 
+  await persistArtifactReceiptToPg(runtime, result.receipt);
+
   return apiSuccessResponse({
     requestId,
     etagVersion: result.record.version,
@@ -113,11 +136,11 @@ export async function GET(
     },
     meta: buildDefaultMeta({
       workRev: result.record.evidenceVersion,
-      policyEpoch: result.record.policyEpoch,
-      controlEpoch: runtime.controlPlane.getControlEpoch(
-        actor.tenantId,
-        result.record.opportunityId,
+      policyEpoch: Math.max(
+        runtime.getTenantPolicyEpoch(actor.tenantId),
+        result.record.policyEpoch,
       ),
+      controlEpoch: currentControlEpoch,
       allowedActions: ['verify_reopen'],
       blockingReasons: ['external_distribution_forbidden'],
     }),

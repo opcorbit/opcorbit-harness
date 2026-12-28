@@ -70,6 +70,7 @@ export const inboxItems = pgTable(
     tenantId: text('tenant_id')
       .notNull()
       .references(() => tenants.id, { onDelete: 'restrict' }),
+    projectId: text('project_id').notNull().default('proj_synth_pilot_a'),
     recipientUserId: text('recipient_user_id')
       .notNull()
       .references(() => users.id, { onDelete: 'restrict' }),
@@ -78,7 +79,11 @@ export const inboxItems = pgTable(
     sourceVersion: integer('source_version').notNull(),
     category: text('category').notNull(),
     title: text('title').notNull(),
+    summary: text('summary').notNull().default(''),
     isRead: boolean('is_read').notNull().default(false),
+    closed: boolean('closed').notNull().default(false),
+    approvalSigned: boolean('approval_signed').notNull().default(false),
+    readAt: timestamp('read_at', { withTimezone: true }),
     revokedAt: timestamp('revoked_at', { withTimezone: true }),
     createdAt: timestamp('created_at', { withTimezone: true })
       .notNull()
@@ -97,5 +102,6 @@ export const inboxItems = pgTable(
       table.sourceResourceId,
       table.sourceVersion,
     ),
+    check('inbox_items_read_never_signs_chk', sql`${table.approvalSigned} = false`),
   ],
 );

@@ -535,11 +535,11 @@ export function createIntegratedRuntimeAdapters(options?: {
     ): void {
       const { view, handle } = resolveActiveView();
       const partitionKey = `${tenantId}:${opportunityId ?? '*'}`;
-      // Translate public controlEpoch (>= 1, where 1 == bucket 0) to SharedArrayBuffer bucket epoch
+      // Translate public controlEpoch (>= 1, where 1 == bucket 0) to SharedArrayBuffer bucket epoch.
+      // P0-C fail-closed: NEVER copy the current bumped partition epoch when expectedEpoch is omitted;
+      // missing expectedEpoch binds strictly to initial bucket 0 (public epoch 1) so any C01 revocation rejects.
       const effectiveExpectedBucket =
-        expectedEpoch !== undefined
-          ? Math.max(0, expectedEpoch - 1)
-          : readPartitionEpochSync(view, partitionKey);
+        expectedEpoch !== undefined ? Math.max(0, expectedEpoch - 1) : 0;
 
       if (handle) {
         // Real out-of-loop control plane is attached: ALWAYS enforce full health +

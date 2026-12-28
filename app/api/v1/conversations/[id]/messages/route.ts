@@ -5,16 +5,21 @@ import {
   ExecutionModeSchema,
 } from '@contracts/identity';
 import { ConversationDomainError } from '@/domain/conversations';
+import { evaluateByosChannelPolicy } from '@/delegation/common/protocol';
 import {
   apiErrorResponse,
   apiSuccessResponse,
   buildDefaultMeta,
   computeCanonicalParamsHash,
   createRequestId,
+  ensureCoreStateHydratedFromPg,
   extractIdempotencyKey,
   extractOperationId,
   getRuntimeState,
+  mapCorePersistenceErrorToResponse,
   parseIfMatchVersion,
+  persistConversationToPg,
+  persistIdempotencyToPg,
   requireAuthContext,
   uniformNotFoundResponse,
 } from '@/http';
@@ -274,6 +279,13 @@ export async function GET(
 ) {
   const requestId = createRequestId(request);
   const runtime = getRuntimeState();
+  try {
+    await ensureCoreStateHydratedFromPg(runtime);
+  } catch (err) {
+    const mapped = mapCorePersistenceErrorToResponse(err, requestId);
+    if (mapped) return mapped;
+    throw err;
+  }
   const auth = requireAuthContext(request, requestId, runtime);
   if (!auth.ok) return auth.response;
 
@@ -313,6 +325,13 @@ export async function POST(
 ) {
   const requestId = createRequestId(request);
   const runtime = getRuntimeState();
+  try {
+    await ensureCoreStateHydratedFromPg(runtime);
+  } catch (err) {
+    const mapped = mapCorePersistenceErrorToResponse(err, requestId);
+    if (mapped) return mapped;
+    throw err;
+  }
   const auth = requireAuthContext(request, requestId, runtime);
   if (!auth.ok) return auth.response;
 
@@ -619,6 +638,36 @@ export async function POST(
 
   try {
     if (parsed.data.action === 'preselect_mode') {
+      // R0-05b: Enforce actor role & BYOS channel policy on preselect_mode too
+      if (actor.role === 'auditor_readonly') {
+        releaseInFlight();
+        return apiErrorResponse({
+          status: 403,
+          code: 'FORBIDDEN_ACTION',
+          message: 'FORBIDDEN_ROLE_CHANNEL_ESCALATION: Read-only auditor cannot preselect channels',
+          requestId,
+          operationId,
+        });
+      }
+      if (parsed.data.executionMode === 'byos_internal_self_use') {
+        const targetClient = parsed.data.byosClient ?? thread.byosClient ?? 'codex';
+        const policyDecision = evaluateByosChannelPolicy({
+          client: targetClient,
+          action: 'preselect',
+          actorRole: actor.role,
+        });
+        if (!policyDecision.allowed) {
+          releaseInFlight();
+          return apiErrorResponse({
+            status: 403,
+            code: 'FORBIDDEN_ACTION',
+            message: `${policyDecision.code}: ${policyDecision.message}`,
+            requestId,
+            operationId,
+          });
+        }
+      }
+
       const preselectGuard = runtime.createBoundConversationGuard({
         actorId: actor.actorId,
         sessionId: session.sessionId,
@@ -655,6 +704,8 @@ export async function POST(
         return uniformNotFoundResponse(requestId);
       }
 
+      await persistConversationToPg(runtime, result.thread);
+
       const response = apiSuccessResponse({
         requestId,
         operationId,
@@ -676,7 +727,7 @@ export async function POST(
       });
 
       const cloned = (await response.clone().json()) as Record<string, unknown>;
-      runtime.recordIdempotency({
+      const idemRec = {
         tenantId: actor.tenantId,
         actorId: actor.actorId,
         scope,
@@ -684,12 +735,14 @@ export async function POST(
         operationId,
         paramsHash,
         expectedVersion: ifMatch.version,
-        outcomeStatus: 'completed',
+        outcomeStatus: 'completed' as const,
         status: 200,
         body: cloned,
         etagVersion: result.thread.version,
         createdAt: new Date().toISOString(),
-      });
+      };
+      runtime.recordIdempotency(idemRec);
+      await persistIdempotencyToPg(runtime, idemRec);
 
       return response;
     }
@@ -909,7 +962,7 @@ export async function POST(
                   });
                 },
               })
-              .then((turn) => {
+              .then(async (turn) => {
                 // P0-1 / P1-9: If cancelled or revoked during handoff, NEVER emit done
                 if (streamClosed || streamAbortController.signal.aborted) {
                   recordDurableFailureOutcome(
@@ -927,6 +980,7 @@ export async function POST(
                   safeClose();
                   return;
                 }
+                await persistConversationToPg(runtime, turn.thread);
                 const envelope = {
                   ok: true as const,
                   requestId,
@@ -945,7 +999,7 @@ export async function POST(
                     auditEvent: turn.auditEvent,
                   },
                 };
-                runtime.recordIdempotency({
+                const idemRec = {
                   tenantId: actor.tenantId,
                   actorId: actor.actorId,
                   scope,
@@ -953,14 +1007,16 @@ export async function POST(
                   operationId,
                   paramsHash,
                   expectedVersion: ifMatch.version,
-                  outcomeStatus: 'completed',
+                  outcomeStatus: 'completed' as const,
                   runId: turn.receipt.runId,
                   auditEventId: turn.auditEvent.auditEventId,
                   status: 201,
                   body: envelope as unknown as Record<string, unknown>,
                   etagVersion: turn.thread.version,
                   createdAt: new Date().toISOString(),
-                });
+                };
+                runtime.recordIdempotency(idemRec);
+                await persistIdempotencyToPg(runtime, idemRec);
                 writeEvent('done', envelope);
                 safeClose();
               })
@@ -1061,6 +1117,8 @@ export async function POST(
       return uniformNotFoundResponse(requestId);
     }
 
+    await persistConversationToPg(runtime, turn.thread);
+
     const response = apiSuccessResponse({
       status: 201,
       requestId,
@@ -1082,7 +1140,7 @@ export async function POST(
     });
 
     const cloned = (await response.clone().json()) as Record<string, unknown>;
-    runtime.recordIdempotency({
+    const idemRec = {
       tenantId: actor.tenantId,
       actorId: actor.actorId,
       scope,
@@ -1090,14 +1148,16 @@ export async function POST(
       operationId,
       paramsHash,
       expectedVersion: ifMatch.version,
-      outcomeStatus: 'completed',
+      outcomeStatus: 'completed' as const,
       runId: turn.receipt.runId,
       auditEventId: turn.auditEvent.auditEventId,
       status: 201,
       body: cloned,
       etagVersion: turn.thread.version,
       createdAt: new Date().toISOString(),
-    });
+    };
+    runtime.recordIdempotency(idemRec);
+    await persistIdempotencyToPg(runtime, idemRec);
 
     return response;
   } catch (err) {

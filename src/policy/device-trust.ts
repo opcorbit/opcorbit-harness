@@ -688,6 +688,116 @@ export class DeviceTrustPolicyService {
     return res ? structuredClone(res) : null;
   }
 
+  hydrateResourcesFromPersisted(
+    resources: readonly VersionedDecisionResource[],
+    replayCachesByKey?: ReadonlyMap<
+      string,
+      Record<
+        string,
+        { paramsHash: string; result: SubmitDualDeviceDecisionResult }
+      >
+    >,
+  ): void {
+    for (const res of resources) {
+      const key = this.resourceKey(
+        res.tenantId,
+        res.resourceType,
+        res.resourceId,
+      );
+      this.resources.set(key, structuredClone(res));
+      const existingEpoch = this.getControlEpoch(res.tenantId);
+      if (res.controlEpoch > existingEpoch) {
+        this.tenantControlEpochs.set(res.tenantId, res.controlEpoch);
+      }
+      const replayMap = replayCachesByKey?.get(key);
+      if (replayMap) {
+        for (const [scopeKey, entry] of Object.entries(replayMap)) {
+          this.opReplayCache.set(scopeKey, structuredClone(entry));
+        }
+      }
+    }
+  }
+
+  exportReplayCacheForResource(
+    tenantId: string,
+    resourceType: DualDeviceReviewConflict['resourceType'],
+    resourceId: string,
+  ): Record<
+    string,
+    { paramsHash: string; result: SubmitDualDeviceDecisionResult }
+  > {
+    const prefix = `${tenantId}::${resourceType}::${resourceId}::`;
+    const out: Record<
+      string,
+      { paramsHash: string; result: SubmitDualDeviceDecisionResult }
+    > = {};
+    for (const [scopeKey, entry] of this.opReplayCache.entries()) {
+      if (scopeKey.startsWith(prefix)) {
+        out[scopeKey] = structuredClone(entry);
+      }
+    }
+    return out;
+  }
+
+  captureResourceSnapshot(
+    tenantId: string,
+    resourceType: DualDeviceReviewConflict['resourceType'],
+    resourceId: string,
+  ): {
+    resource: VersionedDecisionResource | null;
+    replayCache: Record<
+      string,
+      { paramsHash: string; result: SubmitDualDeviceDecisionResult }
+    >;
+  } {
+    const key = this.resourceKey(tenantId, resourceType, resourceId);
+    const existing = this.resources.get(key);
+    return {
+      resource: existing ? structuredClone(existing) : null,
+      replayCache: this.exportReplayCacheForResource(
+        tenantId,
+        resourceType,
+        resourceId,
+      ),
+    };
+  }
+
+  restoreResourceSnapshot(
+    tenantId: string,
+    resourceType: DualDeviceReviewConflict['resourceType'],
+    resourceId: string,
+    snapshot: {
+      resource: VersionedDecisionResource | null;
+      replayCache: Record<
+        string,
+        { paramsHash: string; result: SubmitDualDeviceDecisionResult }
+      >;
+    },
+  ): void {
+    const key = this.resourceKey(tenantId, resourceType, resourceId);
+    if (snapshot.resource) {
+      this.resources.set(key, structuredClone(snapshot.resource));
+    } else {
+      this.resources.delete(key);
+    }
+    const prefix = `${tenantId}::${resourceType}::${resourceId}::`;
+    for (const scopeKey of Array.from(this.opReplayCache.keys())) {
+      if (scopeKey.startsWith(prefix)) {
+        this.opReplayCache.delete(scopeKey);
+      }
+    }
+    for (const [scopeKey, entry] of Object.entries(snapshot.replayCache)) {
+      this.opReplayCache.set(scopeKey, structuredClone(entry));
+    }
+  }
+
+  syncTenantControlEpoch(tenantId: string, epoch: number): void {
+    const current = this.getControlEpoch(tenantId);
+    if (epoch > current) {
+      this.tenantControlEpochs.set(tenantId, epoch);
+    }
+  }
+
   /**
    * F08 / US-044 / US-102: Atomic compare-and-swap serialization for dual-device decisions.
    * - Verifies F06 device trust if `deviceTrustId` is provided (unbound -> 401 clear-screen).

@@ -17,12 +17,15 @@ import {
   buildDefaultMeta,
   computeCanonicalParamsHash,
   createRequestId,
+  ensureCoreStateHydratedFromPg,
   extractIdempotencyKey,
   extractOperationId,
   getRuntimeState,
+  mapCorePersistenceErrorToResponse,
   parseIfMatchVersion,
   requireAuthContext,
   uniformNotFoundResponse,
+  withCorePersistenceTransaction,
 } from '@/http';
 import {
   idempotencyKeyRequiredResponse,
@@ -43,6 +46,8 @@ const ReopenBodySchema = z.object({
   targetExecutionMode: ExecutionModeSchema.optional(),
   targetByosClient: ByosClientKindSchema.optional(),
   reauthConfirmed: z.boolean().default(false),
+  expectedPolicyEpoch: z.number().int().positive().optional(),
+  expectedControlEpoch: z.number().int().positive().optional(),
   includePreviousAnswerInRerun: z.boolean().default(false),
   currentSourceMaterialVersion: z.number().int().positive().optional(),
   containsSideEffectReplay: z.boolean().default(false),
@@ -58,6 +63,13 @@ export async function POST(
 ) {
   const requestId = createRequestId(request);
   const runtime = getRuntimeState();
+  try {
+    await ensureCoreStateHydratedFromPg(runtime);
+  } catch (err) {
+    const mapped = mapCorePersistenceErrorToResponse(err, requestId);
+    if (mapped) return mapped;
+    throw err;
+  }
   const auth = requireAuthContext(request, requestId, runtime);
   if (!auth.ok) return auth.response;
 
@@ -311,6 +323,17 @@ export async function POST(
   const coordinator = getModelSwitchCoordinator(runtime.conversations);
   engine.hydrateFromThread(thread);
 
+  const coordinatorSnapshot = coordinator.captureConversationSnapshot(id);
+  const engineSnapshot = engine.captureSessionSnapshot(id);
+  const threadSnapshot = {
+    executionMode: thread.executionMode,
+    byosClient: thread.byosClient,
+    selectedModelId: thread.selectedModelId,
+    modePolicy: structuredClone(thread.modePolicy),
+    version: thread.version,
+    updatedAt: thread.updatedAt,
+  };
+
   const policyEpoch = runtime.getTenantPolicyEpoch(actor.tenantId);
   const controlEpoch = runtime.controlPlane.getControlEpoch(
     actor.tenantId,
@@ -326,10 +349,34 @@ export async function POST(
   const externalExecutionEligible = parsed.data.mode === 'rerun_turn_with_model';
 
   try {
-    // P0-A + P0-B + P0-4: Async reopen/rerun unified with bound revocation/access guard, real reauthConfirmed & AbortSignal!
+    // R0-05b: Upfront role & bound revocation check before any rerun or thread mutation
+    if (actor.role === 'auditor_readonly') {
+      throw new ModelSwitchError(
+        'FORBIDDEN_ROLE_CHANNEL_ESCALATION',
+        'Read-only auditor role is forbidden from reopening or rerunning conversations',
+        { actorRole: actor.role },
+        403,
+      );
+    }
+
+    const preGuard = boundGuard.checkSync();
+    if (preGuard.revoked || preGuard.heartbeatExpired) {
+      throw new ConversationDomainError(
+        'CONTROL_EPOCH_REVOKED',
+        preGuard.reason ?? 'Conversation reopen blocked by control-plane revocation',
+        409,
+      );
+    }
+
+    const sessionAuthorizedMode =
+      runtime.getExplicitSessionAuthorizedExecutionMode(session.sessionId);
+
+    // P0-A + P0-B + P0-4 + R0-05b: Async reopen/rerun unified with bound revocation/access guard,
+    // actor role, session channel lock, epoch checks, real reauthConfirmed & AbortSignal!
     const reopened = await engine.reopenPreservingVersionAsync({
       tenantId: actor.tenantId,
       actorId: actor.actorId,
+      actorRole: actor.role,
       conversationId: id,
       operationId,
       mode: parsed.data.mode,
@@ -340,6 +387,11 @@ export async function POST(
       targetExecutionMode: parsed.data.targetExecutionMode,
       targetByosClient: parsed.data.targetByosClient,
       reauthConfirmed: parsed.data.reauthConfirmed,
+      sessionAuthorizedMode,
+      expectedPolicyEpoch: parsed.data.expectedPolicyEpoch,
+      expectedControlEpoch: parsed.data.expectedControlEpoch,
+      currentPolicyEpoch: policyEpoch,
+      currentControlEpoch: controlEpoch,
       includePreviousAnswerInRerun: parsed.data.includePreviousAnswerInRerun,
       currentSourceMaterialVersion: parsed.data.currentSourceMaterialVersion,
       containsSideEffectReplay: parsed.data.containsSideEffectReplay,
@@ -383,6 +435,9 @@ export async function POST(
           ).thread;
 
     if (!runtime.canAccessConversation(actor.actorId, latestThread)) {
+      runtime.conversations.restoreThreadSelectionSnapshot(id, threadSnapshot);
+      coordinator.restoreConversationSnapshot(id, coordinatorSnapshot);
+      engine.restoreSessionSnapshot(id, engineSnapshot);
       releaseInFlight();
       return uniformNotFoundResponse(requestId);
     }
@@ -416,7 +471,7 @@ export async function POST(
     });
 
     const clonedBody = (await response.clone().json()) as Record<string, unknown>;
-    runtime.recordIdempotency({
+    const idemRec = {
       tenantId: actor.tenantId,
       actorId: actor.actorId,
       scope,
@@ -424,15 +479,36 @@ export async function POST(
       operationId,
       paramsHash,
       expectedVersion: ifMatch.version,
-      outcomeStatus: 'completed',
+      outcomeStatus: 'completed' as const,
       status: 200,
       body: clonedBody,
       etagVersion: latestThread.version,
       createdAt: new Date().toISOString(),
+    };
+
+    // P1-5: Persist conversation (including preservedSnapshots) + idempotency in ONE atomic PG18 transaction
+    await withCorePersistenceTransaction(runtime, async (tx) => {
+      await tx.upsertConversation(latestThread);
+      await tx.upsertIdempotency(idemRec);
     });
 
+    runtime.recordIdempotency(idemRec);
     return response;
   } catch (err) {
+    // P1-5: Roll back thread, coordinator, AND multi-turn engine state atomically on ANY error!
+    runtime.conversations.restoreThreadSelectionSnapshot(id, threadSnapshot);
+    coordinator.restoreConversationSnapshot(id, coordinatorSnapshot);
+    engine.restoreSessionSnapshot(id, engineSnapshot);
+
+    const mappedCore = mapCorePersistenceErrorToResponse(
+      err,
+      requestId,
+      operationId,
+    );
+    if (mappedCore) {
+      releaseInFlight();
+      return mappedCore;
+    }
     const domainErr = err instanceof ConversationDomainError ? err : null;
     const errObj =
       err && typeof err === 'object' ? (err as Record<string, unknown>) : null;
@@ -460,6 +536,26 @@ export async function POST(
         !runtime.canAccessConversation(actor.actorId, thread))
     ) {
       return uniformNotFoundResponse(requestId);
+    }
+    if (
+      errStatus === 403 ||
+      errCode === 'FORBIDDEN_ROLE_CHANNEL_ESCALATION' ||
+      errCode === 'BYOS_CLIENT_ESCALATION_FORBIDDEN' ||
+      errCode === 'BYOS_CHANNEL_ESCALATION_FORBIDDEN' ||
+      errCode === 'BYOS_CHANNEL_EXECUTION_FORBIDDEN' ||
+      errCode === 'SESSION_CHANNEL_ESCALATION_FORBIDDEN' ||
+      errCode === 'EPOCH_AUTHORIZATION_FORBIDDEN' ||
+      errCode === 'MODEL_NOT_AUTHORIZED' ||
+      errCode === 'MISSING_REQUIRED_MATERIALS'
+    ) {
+      return apiErrorResponse({
+        status: 403,
+        code: 'FORBIDDEN_ACTION',
+        message: `${errCode || 'FORBIDDEN_CHANNEL_ESCALATION'}: Unauthorized model rerun or channel escalation blocked fail-closed`,
+        requestId,
+        operationId,
+        headers: extraHeaders,
+      });
     }
     if (errCode === 'CONTROL_EPOCH_REVOKED') {
       return apiErrorResponse({

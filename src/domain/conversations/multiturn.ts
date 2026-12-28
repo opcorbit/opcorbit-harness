@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import {
   ExecutionModeSchema,
   INTERNAL_SELF_USE_NOTICE,
+  type Actor,
   type ExecutionMode,
 } from '@contracts/identity';
 import type { SyncRevocationChecker } from '@/ai/provider-api/ticket-egress';
@@ -354,6 +355,7 @@ export interface ExecuteTurnResult {
 export interface ReopenSessionInput {
   tenantId: string;
   actorId: string;
+  actorRole?: Actor['role'];
   conversationId: string;
   operationId: string;
   mode: 'reopen_thread' | 'rerun_turn_with_model' | 'resume_from_human_pause';
@@ -365,6 +367,11 @@ export interface ReopenSessionInput {
   targetExecutionMode?: ExecutionMode;
   targetByosClient?: ByosClientKind;
   reauthConfirmed?: boolean;
+  sessionAuthorizedMode?: ExecutionMode | null;
+  expectedPolicyEpoch?: number;
+  expectedControlEpoch?: number;
+  currentPolicyEpoch?: number;
+  currentControlEpoch?: number;
   includePreviousAnswerInRerun?: boolean;
   currentSourceMaterialVersion?: number;
   containsSideEffectReplay?: boolean;
@@ -444,6 +451,36 @@ export class MultiTurnConversationEngine {
    * Always merges newly persisted turns from `thread.messages` so `reopen` reads
    * real persisted turns from unified ConversationService storage.
    */
+  getPreservedSnapshots(conversationId: string): ConversationVersionSnapshot[] {
+    const session = this.sessions.get(conversationId);
+    return session ? structuredClone(session.preservedSnapshots) : [];
+  }
+
+  hydratePreservedSnapshots(
+    conversationId: string,
+    snapshots: readonly ConversationVersionSnapshot[],
+  ): void {
+    const session = this.sessions.get(conversationId);
+    if (!session || snapshots.length === 0) return;
+    session.preservedSnapshots = structuredClone([...snapshots]);
+  }
+
+  captureSessionSnapshot(conversationId: string): MultiTurnSession | null {
+    const session = this.sessions.get(conversationId);
+    return session ? structuredClone(session) : null;
+  }
+
+  restoreSessionSnapshot(
+    conversationId: string,
+    snapshot: MultiTurnSession | null,
+  ): void {
+    if (snapshot) {
+      this.sessions.set(conversationId, structuredClone(snapshot));
+    } else {
+      this.sessions.delete(conversationId);
+    }
+  }
+
   hydrateFromThread(thread: ConversationThread): MultiTurnSession {
     this.modelSwitch.initializeConversationSelection({
       conversationId: thread.conversationId,
@@ -600,9 +637,9 @@ export class MultiTurnConversationEngine {
     const defaultModel =
       input.modelId ??
       (executionMode === 'byos_internal_self_use'
-        ? input.byosClient === 'codex'
-          ? 'gpt-5.3-codex'
-          : 'gemini-4-neon'
+        ? input.byosClient === 'agy'
+          ? 'gemini-4-neon'
+          : 'gpt-5.3-codex'
         : executionMode === 'byok'
           ? 'enterprise-claude-sonnet'
           : 'qwen3-32b-n1x-int4');
@@ -1386,18 +1423,27 @@ export class MultiTurnConversationEngine {
         turn.versions.find((v) => v.versionId === turn.activeVersionId) ??
         turn.versions.at(-1)!;
 
-      // Switch model with full re-auth & zero-silent-fallback enforcement
+      // Switch model with full re-auth, role, session, epoch & zero-silent-fallback enforcement
       const switched = this.modelSwitch.switchModel({
         tenantId: input.tenantId,
         actorId: input.actorId,
+        actorRole: input.actorRole,
         conversationId: input.conversationId,
         operationId: `${input.operationId}_switch`,
         targetModelId: input.targetModelId,
         targetExecutionMode: input.targetExecutionMode,
         targetByosClient: input.targetByosClient,
         reauthConfirmed: input.reauthConfirmed,
-        policyEpoch: session.policyEpoch,
-        controlEpoch: session.controlEpoch,
+        isRerunExecution: !(
+          typeof input.simulatedReply === 'string' &&
+          input.simulatedReply.length > 0 &&
+          process.env.NODE_ENV === 'test'
+        ),
+        sessionAuthorizedMode: input.sessionAuthorizedMode,
+        policyEpoch: input.currentPolicyEpoch ?? session.policyEpoch,
+        controlEpoch: input.currentControlEpoch ?? session.controlEpoch,
+        expectedPolicyEpoch: input.expectedPolicyEpoch,
+        expectedControlEpoch: input.expectedControlEpoch,
         now,
       });
 
@@ -1437,7 +1483,7 @@ export class MultiTurnConversationEngine {
           executionMode: sel.executionMode,
           byosClient: sel.byosClient ?? undefined,
           selectedModelId: sel.modelId,
-          reauthConfirmed: true,
+          reauthConfirmed: Boolean(input.reauthConfirmed),
           now,
         });
         const rerunPrompt = includePreviousAnswer
@@ -1638,25 +1684,39 @@ export class MultiTurnConversationEngine {
       );
     }
 
-    // P0-B: Capture coordinator snapshot so any failure rolls back cleanly, sync from
-    // authoritative live thread, and NEVER hardcode `reauthConfirmed: true`!
+    // P0-B + R0-05b: Capture coordinator AND thread selection snapshots so ANY failure
+    // (403 channel escalation, 409 reauth, 503 upstream failure) rolls back 100% atomically!
     const coordSnapshot = this.modelSwitch.captureConversationSnapshot(
       input.conversationId,
     );
+    const threadSelectionSnapshot = {
+      executionMode: persistedBeforeSwitch.executionMode,
+      byosClient: persistedBeforeSwitch.byosClient,
+      selectedModelId: persistedBeforeSwitch.selectedModelId,
+      modePolicy: structuredClone(persistedBeforeSwitch.modePolicy),
+      version: persistedBeforeSwitch.version,
+      updatedAt: persistedBeforeSwitch.updatedAt,
+    };
+
     const switched = this.modelSwitch.switchModel({
       tenantId: input.tenantId,
       actorId: input.actorId,
+      actorRole: input.actorRole,
       conversationId: input.conversationId,
       operationId: `${input.operationId}_switch`,
       targetModelId: input.targetModelId,
       targetExecutionMode: input.targetExecutionMode,
       targetByosClient: input.targetByosClient,
       reauthConfirmed: input.reauthConfirmed,
+      isRerunExecution: true,
+      sessionAuthorizedMode: input.sessionAuthorizedMode,
       currentExecutionMode: persistedBeforeSwitch.executionMode,
       currentModelId: persistedBeforeSwitch.selectedModelId,
       currentByosClient: persistedBeforeSwitch.byosClient,
-      policyEpoch: session.policyEpoch,
-      controlEpoch: session.controlEpoch,
+      policyEpoch: input.currentPolicyEpoch ?? session.policyEpoch,
+      controlEpoch: input.currentControlEpoch ?? session.controlEpoch,
+      expectedPolicyEpoch: input.expectedPolicyEpoch,
+      expectedControlEpoch: input.expectedControlEpoch,
       now,
     });
 
@@ -1686,6 +1746,10 @@ export class MultiTurnConversationEngine {
         input.conversationId,
         coordSnapshot,
       );
+      this.conversationService.restoreThreadSelectionSnapshot(
+        input.conversationId,
+        threadSelectionSnapshot,
+      );
       throw preErr;
     }
 
@@ -1694,19 +1758,32 @@ export class MultiTurnConversationEngine {
       : turn.userPrompt;
 
     // Delegate through real async executeTurn with bound revocation guard & AbortSignal (P0-4)!
-    const delegated = await this.conversationService.executeTurn({
-      tenantId: session.tenantId,
-      actorId: session.actorId,
-      conversationId: session.conversationId,
-      content: rerunPrompt,
-      operationId: input.operationId,
-      policyEpoch: session.policyEpoch,
-      controlEpoch: session.controlEpoch,
-      abortSignal: input.abortSignal,
-      boundRevocationCheckSync: input.boundRevocationCheckSync,
-      requireBoundRevocationCheck: input.requireBoundRevocationCheck,
-      now,
-    });
+    let delegated: Awaited<ReturnType<ConversationService['executeTurn']>>;
+    try {
+      delegated = await this.conversationService.executeTurn({
+        tenantId: session.tenantId,
+        actorId: session.actorId,
+        conversationId: session.conversationId,
+        content: rerunPrompt,
+        operationId: input.operationId,
+        policyEpoch: session.policyEpoch,
+        controlEpoch: session.controlEpoch,
+        abortSignal: input.abortSignal,
+        boundRevocationCheckSync: input.boundRevocationCheckSync,
+        requireBoundRevocationCheck: input.requireBoundRevocationCheck,
+        now,
+      });
+    } catch (execErr) {
+      this.modelSwitch.restoreConversationSnapshot(
+        input.conversationId,
+        coordSnapshot,
+      );
+      this.conversationService.restoreThreadSelectionSnapshot(
+        input.conversationId,
+        threadSelectionSnapshot,
+      );
+      throw execErr;
+    }
 
     const content = delegated.assistantMessage.content;
     const nextVerNum = turn.versions.length + 1;

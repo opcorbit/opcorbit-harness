@@ -5,13 +5,17 @@ import {
   buildDefaultMeta,
   computeCanonicalParamsHash,
   createRequestId,
+  ensureCoreStateHydratedFromPg,
   extractIdempotencyKey,
   extractOperationId,
   getRuntimeState,
+  mapCorePersistenceErrorToResponse,
   parseIfMatchVersion,
   requireAuthContext,
+  withCorePersistenceTransaction,
   idempotencyKeyRequiredResponse,
 } from '@/http';
+import { getArtifactVault } from '@/artifacts';
 import { getReleaseStore } from '@/domain/releases';
 import { getDeliverableStore } from '@/domain/marketing';
 
@@ -28,6 +32,13 @@ export async function GET(
 ) {
   const requestId = createRequestId(request);
   const runtime = getRuntimeState();
+  try {
+    await ensureCoreStateHydratedFromPg(runtime);
+  } catch (err) {
+    const mapped = mapCorePersistenceErrorToResponse(err, requestId);
+    if (mapped) return mapped;
+    throw err;
+  }
   const auth = requireAuthContext(request, requestId, runtime);
   if (!auth.ok) return auth.response;
 
@@ -77,6 +88,13 @@ export async function DELETE(
 ) {
   const requestId = createRequestId(request);
   const runtime = getRuntimeState();
+  try {
+    await ensureCoreStateHydratedFromPg(runtime);
+  } catch (err) {
+    const mapped = mapCorePersistenceErrorToResponse(err, requestId);
+    if (mapped) return mapped;
+    throw err;
+  }
   const auth = requireAuthContext(request, requestId, runtime);
   if (!auth.ok) return auth.response;
 
@@ -166,6 +184,13 @@ export async function DELETE(
     });
   }
 
+  const bumpedEpoch = runtime.controlPlane.bumpControlEpoch(
+    actor.tenantId,
+    revoked.result.opportunity.opportunityId,
+  );
+  const deliverableStore = getDeliverableStore();
+  const vault = getArtifactVault();
+
   const response = apiSuccessResponse({
     requestId,
     operationId,
@@ -173,7 +198,7 @@ export async function DELETE(
     meta: buildDefaultMeta({
       workRev: revoked.result.opportunity.evidenceVersion,
       policyEpoch: revoked.result.opportunity.policyEpoch,
-      controlEpoch: revoked.result.opportunity.controlEpoch,
+      controlEpoch: bumpedEpoch,
       allowedActions: ['reverify_opportunity_03'],
       blockingReasons: ['release_revoked'],
     }),
@@ -184,21 +209,48 @@ export async function DELETE(
     },
   });
 
-  if (idempotencyKey) {
-    const clonedBody = (await response.clone().json()) as Record<string, unknown>;
-    runtime.recordIdempotency({
-      tenantId: actor.tenantId,
-      actorId: actor.actorId,
-      scope,
-      idempotencyKey,
-      operationId,
-      paramsHash,
-      status: 200,
-      body: clonedBody,
-      etagVersion: revoked.result.release.version,
-      createdAt: new Date().toISOString(),
+  const clonedBody = (await response.clone().json()) as Record<string, unknown>;
+  const idemRec = {
+    tenantId: actor.tenantId,
+    actorId: actor.actorId,
+    scope,
+    idempotencyKey,
+    operationId,
+    paramsHash,
+    outcomeStatus: 'completed' as const,
+    status: 200,
+    body: clonedBody,
+    etagVersion: revoked.result.release.version,
+    createdAt: new Date().toISOString(),
+  };
+
+  try {
+    await withCorePersistenceTransaction(runtime, async (tx) => {
+      await tx.appendControlEpoch({
+        tenantId: actor.tenantId,
+        opportunityId: revoked.result.opportunity.opportunityId,
+        epochValue: bumpedEpoch,
+        actorId: actor.actorId,
+        reason: 'release_revoked',
+      });
+      await tx.upsertOpportunity(revoked.result.opportunity);
+      await tx.upsertRelease(revoked.result.release);
+      for (const draftId of revoked.result.invalidatedDraftIds) {
+        const draft = deliverableStore.drafts.get(draftId);
+        if (draft) await tx.upsertDeliverableDraft(draft);
+      }
+      for (const artId of revoked.result.invalidatedArtifactIds) {
+        const entry = vault.getEntrySnapshot(artId);
+        if (entry) await tx.upsertArtifact(entry);
+      }
+      await tx.upsertIdempotency(idemRec);
     });
+  } catch (err) {
+    const mapped = mapCorePersistenceErrorToResponse(err, requestId, operationId);
+    if (mapped) return mapped;
+    throw err;
   }
 
+  runtime.recordIdempotency(idemRec);
   return response;
 }

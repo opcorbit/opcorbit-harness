@@ -4,10 +4,12 @@ import {
   ExecutionAuditMetadataSchema,
   ExecutionModeSchema,
   INTERNAL_SELF_USE_NOTICE,
+  type Actor,
   type ExecutionAuditMetadata,
   type ExecutionMode,
   type ExecutionModePolicy,
 } from '@contracts/identity';
+import { evaluateByosChannelPolicy } from '@/delegation/common/protocol';
 import {
   ConversationDomainError,
   ConversationService,
@@ -135,6 +137,7 @@ export interface ModelUsageRollup {
 export interface SwitchModelInput {
   tenantId: string;
   actorId: string;
+  actorRole?: Actor['role'];
   conversationId: string;
   operationId: string;
   targetModelId: string;
@@ -142,6 +145,10 @@ export interface SwitchModelInput {
   targetByosClient?: ByosClientKind;
   targetConnectionId?: string;
   reauthConfirmed?: boolean;
+  /** True when switchModel is invoked as part of a replay/rerun execution (strictly blocks disabled channels like agy with 403). */
+  isRerunExecution?: boolean;
+  /** Optional explicit session-bound executionMode lock (blocks unauthorized channel switch with 403). */
+  sessionAuthorizedMode?: ExecutionMode | null;
   requireTools?: boolean;
   requireAttachments?: boolean;
   requiredMaterialIds?: string[];
@@ -153,6 +160,8 @@ export interface SwitchModelInput {
   currentProviderId?: string;
   policyEpoch?: number;
   controlEpoch?: number;
+  expectedPolicyEpoch?: number;
+  expectedControlEpoch?: number;
   now?: string;
 }
 
@@ -212,8 +221,9 @@ export class ModelSwitchError extends ConversationDomainError {
     code: string,
     message: string,
     details?: Record<string, unknown>,
+    status = 422,
   ) {
-    super(code, message);
+    super(code, message, status);
     this.name = 'ModelSwitchError';
     this.details = details;
   }
@@ -614,6 +624,28 @@ export class ModelSwitchCoordinator {
     }
   }
 
+  hydrateConversationStateFromPersisted(params: {
+    conversationId: string;
+    executionMode: ExecutionMode;
+    modelId: string;
+    byosClient?: ByosClientKind | null;
+    switchHistory: readonly ModelSwitchEvent[];
+    leafReceipts: readonly LeafTurnUsageReceipt[];
+  }): void {
+    const view = this.getReadOnlyActiveSelectionForThread({
+      conversationId: params.conversationId,
+      executionMode: params.executionMode,
+      modelId: params.modelId,
+      byosClient: params.byosClient,
+    });
+    view.preSelectionChangeCount = params.switchHistory.length;
+    this.stateByConversation.set(params.conversationId, {
+      activeSelection: view,
+      switchHistory: structuredClone([...params.switchHistory]),
+      leafReceipts: structuredClone([...params.leafReceipts]),
+    });
+  }
+
   initializeConversationSelection(params: {
     conversationId: string;
     executionMode: ExecutionMode;
@@ -704,12 +736,55 @@ export class ModelSwitchCoordinator {
       );
     }
 
+    // Server-side role gate: read-only auditors can NEVER switch models or rerun turns
+    if (input.actorRole === 'auditor_readonly') {
+      throw new ModelSwitchError(
+        'FORBIDDEN_ROLE_CHANNEL_ESCALATION',
+        'Read-only auditor role is forbidden from switching models or triggering model reruns',
+        { actorRole: input.actorRole },
+        403,
+      );
+    }
+
+    // Server-side epoch authorization check: reject stale/downgraded control or policy epoch claims
+    if (
+      input.expectedControlEpoch !== undefined &&
+      input.controlEpoch !== undefined &&
+      input.controlEpoch > input.expectedControlEpoch
+    ) {
+      throw new ModelSwitchError(
+        'EPOCH_AUTHORIZATION_FORBIDDEN',
+        `Stale controlEpoch (${input.expectedControlEpoch} < current ${input.controlEpoch}); model switch / rerun rejected fail-closed`,
+        {
+          expectedControlEpoch: input.expectedControlEpoch,
+          currentControlEpoch: input.controlEpoch,
+        },
+        403,
+      );
+    }
+    if (
+      input.expectedPolicyEpoch !== undefined &&
+      input.policyEpoch !== undefined &&
+      input.policyEpoch > input.expectedPolicyEpoch
+    ) {
+      throw new ModelSwitchError(
+        'EPOCH_AUTHORIZATION_FORBIDDEN',
+        `Stale policyEpoch (${input.expectedPolicyEpoch} < current ${input.policyEpoch}); model switch / rerun rejected fail-closed`,
+        {
+          expectedPolicyEpoch: input.expectedPolicyEpoch,
+          currentPolicyEpoch: input.policyEpoch,
+        },
+        403,
+      );
+    }
+
     const targetEntry = this.getModel(input.targetModelId, input.tenantId);
     if (!targetEntry) {
       throw new ModelSwitchError(
         'MODEL_NOT_AUTHORIZED',
         `Model "${input.targetModelId}" is not registered or not authorized for tenant "${input.tenantId}" (silent fallback forbidden)`,
         { requestedModelId: input.targetModelId, silentFallbackForbidden: true },
+        403,
       );
     }
 
@@ -726,6 +801,55 @@ export class ModelSwitchCoordinator {
           modelMode: targetEntry.executionMode,
           silentFallbackForbidden: true,
         },
+        403,
+      );
+    }
+
+    // Anti-escalation guard: forbid smuggling targetByosClient onto non-BYOS modes
+    // OR overriding a model's bound BYOS client (e.g. gpt-5.3-codex + byosClient='agy').
+    if (input.targetByosClient !== undefined) {
+      if (nextMode !== 'byos_internal_self_use') {
+        throw new ModelSwitchError(
+          'BYOS_CLIENT_ESCALATION_FORBIDDEN',
+          `Cannot specify byosClient="${input.targetByosClient}" when target executionMode is "${nextMode}"`,
+          {
+            requestedByosClient: input.targetByosClient,
+            targetExecutionMode: nextMode,
+          },
+          403,
+        );
+      }
+      if (
+        targetEntry.byosClient &&
+        input.targetByosClient !== targetEntry.byosClient
+      ) {
+        throw new ModelSwitchError(
+          'BYOS_CLIENT_ESCALATION_FORBIDDEN',
+          `BYOS client mismatch: model "${targetEntry.modelId}" is bound to "${targetEntry.byosClient}", refusing override to "${input.targetByosClient}"`,
+          {
+            modelId: targetEntry.modelId,
+            boundByosClient: targetEntry.byosClient,
+            requestedByosClient: input.targetByosClient,
+          },
+          403,
+        );
+      }
+    }
+
+    // Session-bound channel authorization check: if session explicitly locked a mode via /api/v1/session,
+    // reject attempts to switch/rerun into another channel without matching session authorization.
+    if (
+      input.sessionAuthorizedMode &&
+      nextMode !== input.sessionAuthorizedMode
+    ) {
+      throw new ModelSwitchError(
+        'SESSION_CHANNEL_ESCALATION_FORBIDDEN',
+        `Session is explicitly authorized for "${input.sessionAuthorizedMode}" only; switching/rerunning into "${nextMode}" is forbidden`,
+        {
+          sessionAuthorizedMode: input.sessionAuthorizedMode,
+          requestedExecutionMode: nextMode,
+        },
+        403,
       );
     }
 
@@ -740,6 +864,7 @@ export class ModelSwitchCoordinator {
           requestedConnectionId: input.targetConnectionId,
           actualConnectionId: targetEntry.connectionId,
         },
+        403,
       );
     }
 
@@ -752,6 +877,7 @@ export class ModelSwitchCoordinator {
           availabilityStatus: targetEntry.availabilityStatus,
           silentFallbackForbidden: true,
         },
+        503,
       );
     }
 
@@ -760,6 +886,7 @@ export class ModelSwitchCoordinator {
         'MODEL_UNAVAILABLE',
         `Model "${targetEntry.modelId}" does not support required tools; silent fallback is forbidden`,
         { availabilityStatus: 'missing_capability' },
+        503,
       );
     }
 
@@ -771,6 +898,7 @@ export class ModelSwitchCoordinator {
         'MODEL_UNAVAILABLE',
         `Model "${targetEntry.modelId}" does not support required attachments; silent fallback is forbidden`,
         { availabilityStatus: 'missing_capability' },
+        503,
       );
     }
 
@@ -787,6 +915,7 @@ export class ModelSwitchCoordinator {
           'MISSING_REQUIRED_MATERIALS',
           `Target model "${targetEntry.modelId}" lacks access to required materials: ${missingMaterialGaps.join(', ')}`,
           { missingMaterialGaps },
+          403,
         );
       }
     }
@@ -803,15 +932,38 @@ export class ModelSwitchCoordinator {
           toExecutionMode: nextMode,
           explicitReauthRequired: true,
         },
+        409,
       );
     }
 
     const byosClient =
       nextMode === 'byos_internal_self_use'
         ? ByosClientKindSchema.parse(
-            input.targetByosClient ?? targetEntry.byosClient ?? 'agy',
+            targetEntry.byosClient ?? input.targetByosClient ?? 'codex',
           )
         : null;
+
+    // Enforce BYOS channel policy (blocks unauthorized roles on agy preselect AND blocks
+    // ALL rerun/execution escalations into policy-disabled agy with HTTP 403 fail-closed!).
+    if (nextMode === 'byos_internal_self_use' && byosClient) {
+      const policyDecision = evaluateByosChannelPolicy({
+        client: byosClient,
+        action: input.isRerunExecution ? 'execute_rerun' : 'preselect',
+        actorRole: input.actorRole,
+      });
+      if (!policyDecision.allowed) {
+        throw new ModelSwitchError(
+          policyDecision.code,
+          policyDecision.message,
+          {
+            byosClient,
+            actorRole: input.actorRole ?? null,
+            action: input.isRerunExecution ? 'execute_rerun' : 'preselect',
+          },
+          403,
+        );
+      }
+    }
     const modePolicy = buildExecutionModePolicy(nextMode, byosClient ?? undefined);
     const sameConnection = prev.connectionId === targetEntry.connectionId;
 
@@ -897,7 +1049,7 @@ export class ModelSwitchCoordinator {
     const byosClient =
       mode === 'byos_internal_self_use'
         ? ByosClientKindSchema.parse(
-            input.byosClient ?? catalogEntry?.byosClient ?? 'agy',
+            input.byosClient ?? catalogEntry?.byosClient ?? 'codex',
           )
         : null;
     const modePolicy = buildExecutionModePolicy(mode, byosClient ?? undefined);
@@ -1029,7 +1181,7 @@ export class ModelSwitchCoordinator {
     const mode = ExecutionModeSchema.parse(params.executionMode);
     const byosClient =
       mode === 'byos_internal_self_use'
-        ? ByosClientKindSchema.parse(params.byosClient ?? 'agy')
+        ? ByosClientKindSchema.parse(params.byosClient ?? 'codex')
         : undefined;
 
     return {
@@ -1052,7 +1204,7 @@ export class ModelSwitchCoordinator {
       providerId:
         params.providerId ??
         (mode === 'byos_internal_self_use'
-          ? `byos_${byosClient ?? 'agy'}`
+          ? `byos_${byosClient ?? 'codex'}`
           : mode === 'byok'
             ? 'byok_enterprise'
             : 'n1x_vllm_local'),

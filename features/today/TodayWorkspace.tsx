@@ -427,6 +427,7 @@ export function TodayWorkspace({
 
           <InternalSelfUseBanner
             executionMode={executionMode}
+            stickyTop
             onSelectMode={(next) => {
               if (next === executionMode) {
                 setPendingMode(null);

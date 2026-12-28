@@ -2,9 +2,8 @@
 
 import { useState, type FormEvent } from 'react';
 import { useRouter } from 'next/navigation';
-import { INTERNAL_SELF_USE_NOTICE } from '@contracts/identity';
 import { loadSyntheticFixtures } from '@fixtures/v1/opportunities';
-import { Badge, Button, Card } from '@/ui/harness';
+import { Badge, Button, Card, InternalSelfUseBanner } from '@/ui/harness';
 
 const SYNTHETIC_ACTORS = loadSyntheticFixtures().actors;
 const ALLOW_SYNTHETIC_QUICK_FILL = process.env.NODE_ENV !== 'production';
@@ -80,30 +79,34 @@ export default function LoginPage() {
   };
 
   return (
-    <main
+    <div
       style={{
         minHeight: '100dvh',
-        display: 'grid',
-        placeItems: 'center',
-        padding: 20,
+        display: 'flex',
+        flexDirection: 'column',
         background: 'var(--chrome)',
       }}
     >
-      <div style={{ width: '100%', maxWidth: 460 }}>
-        <div className="h" style={{ marginBottom: 16 }}>
-          <img src="/mark.svg" alt="OpcOrbit" className="logo" />
-          <span className="brand">OpcOrbit Harness</span>
-          <Badge tone="info">独立身份认证</Badge>
-        </div>
-
-        <Card title="独立身份登录（US-001）" subtitle="最小权限交集 · 签名 HttpOnly 会话">
-          <p style={{ fontSize: 13, marginBottom: 14 }}>
-            每次会话均须经服务端凭证核验并签发 HMAC HttpOnly Cookie；登录过期或设备解绑时强制先清屏再重验。
-          </p>
-
-          <div className="notice warn" style={{ marginBottom: 16 }}>
-            <span>{INTERNAL_SELF_USE_NOTICE}</span>
+      <InternalSelfUseBanner executionMode="byos_internal_self_use" stickyTop />
+      <main
+        style={{
+          flex: 1,
+          display: 'grid',
+          placeItems: 'center',
+          padding: 20,
+        }}
+      >
+        <div style={{ width: '100%', maxWidth: 460 }}>
+          <div className="h" style={{ marginBottom: 16 }}>
+            <img src="/mark.svg" alt="OpcOrbit" className="logo" />
+            <span className="brand">OpcOrbit Harness</span>
+            <Badge tone="info">独立身份认证</Badge>
           </div>
+
+          <Card title="独立身份登录（US-001）" subtitle="最小权限交集 · 签名 HttpOnly 会话">
+            <p style={{ fontSize: 13, marginBottom: 14 }}>
+              每次会话均须经服务端凭证核验并签发 HMAC HttpOnly Cookie；登录过期或设备解绑时强制先清屏再重验。
+            </p>
 
           {errorMessage && (
             <div
@@ -207,7 +210,8 @@ export default function LoginPage() {
             </div>
           )}
         </Card>
-      </div>
-    </main>
+        </div>
+      </main>
+    </div>
   );
 }

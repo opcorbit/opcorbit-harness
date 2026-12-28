@@ -46,6 +46,27 @@ export {
   type SupplementEvidenceResult,
 } from './runtime-state';
 export {
+  CorePersistenceUnavailableError,
+  DurableVersionConflictError,
+  ensureCoreStateHydratedFromPg,
+  mapCorePersistenceErrorToResponse,
+  persistApprovalReceiptToPg,
+  persistArtifactReceiptToPg,
+  persistArtifactToPg,
+  persistControlEpochToPg,
+  persistConversationToPg,
+  persistDeliverableDraftToPg,
+  persistDualDeviceDecisionResourceToPg,
+  persistIdempotencyToPg,
+  persistInboxItemToPg,
+  persistOpportunityToPg,
+  persistReleaseToPg,
+  persistSessionToPg,
+  resolveCorePersistencePool,
+  withCorePersistenceTransaction,
+  type CorePersistenceTx,
+} from './core-persistence';
+export {
   SseBus,
   formatSseFrame,
   formatSseResyncDirective,
