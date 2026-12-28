@@ -35,20 +35,24 @@ export function InternalSelfUseBanner({
         className={`self-use-banner${isSelfUse ? '' : ' formal'}`}
         role="status"
         aria-live="polite"
+        data-testid="internal-self-use-banner"
         data-execution-mode={executionMode}
       >
-        <div className="h wrap" style={{ gap: 8 }}>
+        <div className="self-use-banner-copy">
           <span className={`chip ${isSelfUse ? 'tone-warn' : 'tone-good'}`}>
             {MODE_LABELS[executionMode]}
           </span>
-          <span style={{ fontWeight: isSelfUse ? 540 : 500 }}>
+          <span
+            className="self-use-verbatim-text"
+            data-testid={isSelfUse ? 'byos-verbatim-notice' : 'formal-channel-notice'}
+          >
             {isSelfUse
               ? INTERNAL_SELF_USE_NOTICE
               : '正式受控通道已启用：原始供应商采集（G02）与逐次撤权闸口（C01）保持完整激活；切换通道须显式再授权并新建运行。'}
           </span>
         </div>
 
-        <label className="h" style={{ gap: 6, fontSize: 12 }}>
+        <label className="h" style={{ gap: 6, fontSize: 12, flex: 'none' }}>
           <span>运行路径</span>
           <select
             aria-label="运行路径选择"
@@ -67,11 +71,10 @@ export function InternalSelfUseBanner({
 
       {pendingMode !== null && (
         <div
-          className="notice warn"
+          className="notice warn self-use-reauth-dialog"
           role="alertdialog"
           aria-label="运行路径切换显式再授权确认"
           data-testid="execution-mode-reauth-dialog"
-          style={{ margin: '10px 24px 0' }}
         >
           <ShieldAlert size={16} aria-hidden="true" style={{ flex: 'none', marginTop: 2 }} />
           <div className="grow">
