@@ -4,7 +4,6 @@ import { Sha256HexSchema } from '@contracts/identity';
 import { ArtifactIdSchema, ReleaseIdSchema } from '@contracts/releases';
 import { ControlRevocationError } from '@/control-plane/epoch-memory';
 import {
-  CorePersistenceUnavailableError,
   apiErrorResponse,
   apiSuccessResponse,
   buildDefaultMeta,
@@ -15,11 +14,10 @@ import {
   extractOperationId,
   getRuntimeState,
   idempotencyKeyRequiredResponse,
-  persistArtifactReceiptToPg,
-  persistArtifactToPg,
-  persistIdempotencyToPg,
+  mapCorePersistenceErrorToResponse,
   requireAuthContext,
   uniformNotFoundResponse,
+  withCorePersistenceTransaction,
 } from '@/http';
 import { getArtifactVault } from '@/artifacts';
 import { getDeliverableStore } from '@/domain/marketing';
@@ -52,7 +50,13 @@ const RegisterArtifactBodySchema = z
 export async function GET(request: Request) {
   const requestId = createRequestId(request);
   const runtime = getRuntimeState();
-  await ensureCoreStateHydratedFromPg(runtime);
+  try {
+    await ensureCoreStateHydratedFromPg(runtime);
+  } catch (err) {
+    const mapped = mapCorePersistenceErrorToResponse(err, requestId);
+    if (mapped) return mapped;
+    throw err;
+  }
   const auth = requireAuthContext(request, requestId, runtime);
   if (!auth.ok) return auth.response;
 
@@ -84,7 +88,13 @@ export async function GET(request: Request) {
 export async function POST(request: Request) {
   const requestId = createRequestId(request);
   const runtime = getRuntimeState();
-  await ensureCoreStateHydratedFromPg(runtime);
+  try {
+    await ensureCoreStateHydratedFromPg(runtime);
+  } catch (err) {
+    const mapped = mapCorePersistenceErrorToResponse(err, requestId);
+    if (mapped) return mapped;
+    throw err;
+  }
   const auth = requireAuthContext(request, requestId, runtime);
   if (!auth.ok) return auth.response;
 
@@ -193,9 +203,16 @@ export async function POST(request: Request) {
   }
 
   // C01 fail-closed revocation check BEFORE registering F04 artifact
+  const expectedControlEpoch =
+    auth.context.session?.controlEpoch ??
+    runtime.controlPlane.getControlEpoch(actor.tenantId, body.opportunityId);
   try {
-    runtime.assertMutationAllowedSync(actor.tenantId, null);
-    runtime.assertMutationAllowedSync(actor.tenantId, body.opportunityId);
+    runtime.assertMutationAllowedSync(actor.tenantId, null, expectedControlEpoch);
+    runtime.assertMutationAllowedSync(
+      actor.tenantId,
+      body.opportunityId,
+      expectedControlEpoch,
+    );
   } catch (err) {
     if (err instanceof ControlRevocationError) {
       return apiErrorResponse({
@@ -246,22 +263,6 @@ export async function POST(request: Request) {
     });
   }
 
-  try {
-    await persistArtifactToPg(runtime, registered.entry);
-    await persistArtifactReceiptToPg(runtime, registered.receipt);
-  } catch (err) {
-    if (err instanceof CorePersistenceUnavailableError) {
-      return apiErrorResponse({
-        status: 503,
-        code: 'CHANNEL_UNAVAILABLE_NO_FALLBACK',
-        message: err.message,
-        requestId,
-        operationId,
-      });
-    }
-    throw err;
-  }
-
   const response = apiSuccessResponse({
     status: 201,
     requestId,
@@ -302,8 +303,24 @@ export async function POST(request: Request) {
     etagVersion: registered.entry.record.version,
     createdAt: registered.entry.record.createdAt,
   };
-  runtime.recordIdempotency(idemRec);
-  await persistIdempotencyToPg(runtime, idemRec);
 
+  try {
+    await withCorePersistenceTransaction(runtime, async (tx) => {
+      await tx.upsertArtifact(registered.entry);
+      await tx.insertArtifactReceipt(registered.receipt);
+      await tx.upsertIdempotency(idemRec);
+    });
+  } catch (err) {
+    vault.restoreEntrySnapshot(
+      registered.entry.record.artifactId,
+      null,
+      registered.receipt.serverReleaseReceiptId,
+    );
+    const mapped = mapCorePersistenceErrorToResponse(err, requestId, operationId);
+    if (mapped) return mapped;
+    throw err;
+  }
+
+  runtime.recordIdempotency(idemRec);
   return response;
 }

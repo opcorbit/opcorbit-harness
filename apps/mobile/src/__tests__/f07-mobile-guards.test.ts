@@ -193,6 +193,16 @@ describe('F07 Mobile Guardrails — Offline Approval Block, Revocation Wipe & Re
           { status: 200, headers: { 'Content-Type': 'application/json' } },
         );
       }
+      if (url.endsWith('/api/v1/deliverables')) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            meta: { policyEpoch: 3, controlEpoch: 9 },
+            data: { deliverables: [] },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
       if (url.endsWith('/api/v1/inbox')) {
         return new Response(
           JSON.stringify({
@@ -222,7 +232,7 @@ describe('F07 Mobile Guardrails — Offline Approval Block, Revocation Wipe & Re
     expect(resumed.nextGuardState.lastControlEpoch).toBe(9);
     expect(resumed.nextGuardState.targetSnapshotVerified).toBe(true);
     expect(cache.size).toBe(1);
-    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(fetchMock).toHaveBeenCalledTimes(4);
   });
 
   it('immediately clears tenant/opportunity cache on revocation during background resume or 401 response', async () => {

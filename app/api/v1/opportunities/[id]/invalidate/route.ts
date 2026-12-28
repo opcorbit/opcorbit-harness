@@ -11,14 +11,11 @@ import {
   extractIdempotencyKey,
   extractOperationId,
   getRuntimeState,
+  mapCorePersistenceErrorToResponse,
   parseIfMatchVersion,
-  persistArtifactToPg,
-  persistDeliverableDraftToPg,
-  persistIdempotencyToPg,
-  persistOpportunityToPg,
-  persistReleaseToPg,
   requireAuthContext,
   uniformNotFoundResponse,
+  withCorePersistenceTransaction,
 } from '@/http';
 import { getArtifactVault } from '@/artifacts';
 import { getDeliverableStore } from '@/domain/marketing';
@@ -46,7 +43,13 @@ export async function POST(
 ) {
   const requestId = createRequestId(request);
   const runtime = getRuntimeState();
-  await ensureCoreStateHydratedFromPg(runtime);
+  try {
+    await ensureCoreStateHydratedFromPg(runtime);
+  } catch (err) {
+    const mapped = mapCorePersistenceErrorToResponse(err, requestId);
+    if (mapped) return mapped;
+    throw err;
+  }
   const auth = requireAuthContext(request, requestId, runtime);
   if (!auth.ok) return auth.response;
 
@@ -196,26 +199,13 @@ export async function POST(
       vault.invalidateByOpportunity(id, triggerReason, nowIso);
     }
 
-    await persistOpportunityToPg(runtime, result.opportunity);
-    for (const rel of releaseStore.releases.values()) {
-      if (rel.record.opportunityId === id) {
-        await persistReleaseToPg(runtime, rel);
-      }
-    }
-    for (const draft of deliverableStore.drafts.values()) {
-      if (draft.record.opportunityId === id) {
-        await persistDeliverableDraftToPg(runtime, draft);
-      }
-    }
-    for (const artId of result.backendInvalidation.allInvalidatedArtifactIds) {
-      const entry = vault.getEntrySnapshot(artId);
-      if (entry) await persistArtifactToPg(runtime, entry);
-    }
-
     const controlEpoch = runtime.controlPlane.getControlEpoch(
       actor.tenantId,
       opp.opportunityId,
     );
+    if (relOpp) {
+      relOpp.controlEpoch = controlEpoch;
+    }
 
     // G05 Dual-Answer Frontend Response: strictly returns ONLY FrontendAuthorizedProjection
     const response = apiSuccessResponse({
@@ -250,11 +240,43 @@ export async function POST(
       etagVersion: result.opportunity.evidenceVersion,
       createdAt: new Date().toISOString(),
     };
-    runtime.recordIdempotency(idemRec);
-    await persistIdempotencyToPg(runtime, idemRec);
 
+    // P0-B + P0-E: Persist bumped control_epochs + opportunity + releases/drafts/artifacts + idempotency in ONE transaction!
+    await withCorePersistenceTransaction(runtime, async (tx) => {
+      await tx.appendControlEpoch({
+        tenantId: actor.tenantId,
+        opportunityId: opp.opportunityId,
+        epochValue: controlEpoch,
+        actorId: actor.actorId,
+        reason: triggerReason,
+      });
+      await tx.upsertOpportunity(result.opportunity);
+      for (const rel of releaseStore.releases.values()) {
+        if (rel.record.opportunityId === id) {
+          await tx.upsertRelease(rel);
+        }
+      }
+      for (const draft of deliverableStore.drafts.values()) {
+        if (draft.record.opportunityId === id) {
+          await tx.upsertDeliverableDraft(draft);
+        }
+      }
+      for (const artId of result.backendInvalidation.allInvalidatedArtifactIds) {
+        const entry = vault.getEntrySnapshot(artId);
+        if (entry) await tx.upsertArtifact(entry);
+      }
+      await tx.upsertIdempotency(idemRec);
+    });
+
+    runtime.recordIdempotency(idemRec);
     return response;
   } catch (err) {
+    const mappedCore = mapCorePersistenceErrorToResponse(
+      err,
+      requestId,
+      operationId,
+    );
+    if (mappedCore) return mappedCore;
     const errObj =
       err && typeof err === 'object' ? (err as Record<string, unknown>) : null;
     const errName = typeof errObj?.name === 'string' ? errObj.name : '';

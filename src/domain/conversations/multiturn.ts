@@ -451,6 +451,36 @@ export class MultiTurnConversationEngine {
    * Always merges newly persisted turns from `thread.messages` so `reopen` reads
    * real persisted turns from unified ConversationService storage.
    */
+  getPreservedSnapshots(conversationId: string): ConversationVersionSnapshot[] {
+    const session = this.sessions.get(conversationId);
+    return session ? structuredClone(session.preservedSnapshots) : [];
+  }
+
+  hydratePreservedSnapshots(
+    conversationId: string,
+    snapshots: readonly ConversationVersionSnapshot[],
+  ): void {
+    const session = this.sessions.get(conversationId);
+    if (!session || snapshots.length === 0) return;
+    session.preservedSnapshots = structuredClone([...snapshots]);
+  }
+
+  captureSessionSnapshot(conversationId: string): MultiTurnSession | null {
+    const session = this.sessions.get(conversationId);
+    return session ? structuredClone(session) : null;
+  }
+
+  restoreSessionSnapshot(
+    conversationId: string,
+    snapshot: MultiTurnSession | null,
+  ): void {
+    if (snapshot) {
+      this.sessions.set(conversationId, structuredClone(snapshot));
+    } else {
+      this.sessions.delete(conversationId);
+    }
+  }
+
   hydrateFromThread(thread: ConversationThread): MultiTurnSession {
     this.modelSwitch.initializeConversationSelection({
       conversationId: thread.conversationId,

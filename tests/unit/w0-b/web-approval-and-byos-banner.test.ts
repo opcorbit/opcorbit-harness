@@ -68,12 +68,23 @@ function contrastRatio(fgHex: string, bgHex: string): number {
   return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
 }
 
-function makeApprovedServerPayload(draft: DeliverableDraftView, decisionId = 'dec_srv_99887766') {
+function makeApprovedServerPayload(
+  draft: DeliverableDraftView,
+  decisionId = 'dec_srv_99887766',
+  receiptId = 'appr_rcpt_srv_99887766',
+) {
   return {
     ok: true,
     requestId: 'req_srv_approval_01',
     operationId: 'op_srv_approval_01',
     data: {
+      approvalSigned: true,
+      serverReceipt: {
+        receiptId,
+        approvalDecisionId: decisionId,
+        controlEpoch: 1,
+        issuedAt: '2026-12-28T10:05:00.000Z',
+      },
       deliverable: {
         record: {
           draftId: draft.draftId,
@@ -97,6 +108,7 @@ function makeApprovedServerPayload(draft: DeliverableDraftView, decisionId = 'de
         requiredChanges: [],
         approvalDecision: {
           decisionId,
+          receiptId,
           reviewerActorId: 'reviewer_b',
           approverActorId: 'approver_a',
           sodMode: 'two_person',
@@ -189,7 +201,11 @@ describe('W0-B Anti-Fake-Green Web Approval (R0-01) & Persistent BYOS Banner (R0
     const stage2 = completeApprovalStage2(draft, stage1, Date.parse('2026-12-28T10:01:05.000Z'))!;
 
     const calls: Array<{ url: string; method: string; headers: HeadersInit | undefined; body: unknown }> = [];
-    const serverPayload = makeApprovedServerPayload(draft, 'dec_pg_real_001');
+    const serverPayload = makeApprovedServerPayload(
+      draft,
+      'dec_pg_real_001',
+      'appr_rcpt_pg_real_001',
+    );
 
     const mockFetch: typeof fetch = async (input, init) => {
       const url = String(input);
@@ -218,6 +234,7 @@ describe('W0-B Anti-Fake-Green Web Approval (R0-01) & Persistent BYOS Banner (R0
       releaseApproverActorId: 'approver_a',
       singlePersonMode: false,
       singlePersonOptInAt: null,
+      expectedControlEpoch: 3,
       stage1,
       stage2,
       fetchImpl: mockFetch,
@@ -225,7 +242,9 @@ describe('W0-B Anti-Fake-Green Web Approval (R0-01) & Persistent BYOS Banner (R0
 
     expect(res.ok).toBe(true);
     if (!res.ok) return;
-    expect(res.data.receiptId).toBe('dec_pg_real_001');
+    expect(res.data.receiptId).toBe('appr_rcpt_pg_real_001');
+    expect(res.data.draft.approvalDecision?.decisionId).toBe('dec_pg_real_001');
+    expect(res.data.draft.approvalDecision?.receiptId).toBe('appr_rcpt_pg_real_001');
     expect(res.data.reverifiedFromServer).toBe(true);
     expect(res.data.draft.status).toBe('approved_internal_only');
 
@@ -238,6 +257,7 @@ describe('W0-B Anti-Fake-Green Web Approval (R0-01) & Persistent BYOS Banner (R0
     expect(postBody['expectedRenderedSha256']).toBe(draft.renderedSha256);
     expect(postBody['ifMatchVersion']).toBe(draft.version);
     expect(postBody['policyEpoch']).toBe(draft.policyEpoch);
+    expect(postBody['expectedControlEpoch']).toBe(3);
     expect(calls[1]!.method).toBe('GET');
     expect(calls[1]!.url).toBe(`/api/v1/deliverables/${draft.draftId}`);
   });
@@ -371,6 +391,42 @@ describe('W0-B Anti-Fake-Green Web Approval (R0-01) & Persistent BYOS Banner (R0
     if (!validatedMissing.ok) {
       expect(validatedMissing.kind).toBe('missing_receipt');
       expect(validatedMissing.code).toBe('MISSING_SERVER_APPROVAL_RECEIPT');
+    }
+
+    // 7b. P1-1: HTTP 200 with decisionId ONLY (missing serverReceipt.receiptId) MUST fail closed (never impersonate decisionId)
+    const decisionOnlyPayload = makeApprovedServerPayload(draft);
+    delete (decisionOnlyPayload.data as Record<string, unknown>).serverReceipt;
+    delete (
+      decisionOnlyPayload.data.deliverable.approvalDecision as Record<
+        string,
+        unknown
+      >
+    ).receiptId;
+    const validatedDecisionOnly = validateApprovalResponsePayload({
+      payload: decisionOnlyPayload,
+      expectedDraftId: draft.draftId,
+      expectedVersion: draft.version,
+      expectedRenderedSha256: draft.renderedSha256,
+    });
+    expect(validatedDecisionOnly.ok).toBe(false);
+    if (!validatedDecisionOnly.ok) {
+      expect(validatedDecisionOnly.kind).toBe('missing_receipt');
+      expect(validatedDecisionOnly.code).toBe('MISSING_SERVER_APPROVAL_RECEIPT');
+    }
+
+    // 7c. P1-1: HTTP 200 with approvalSigned !== true MUST fail closed
+    const unsignedPayload = makeApprovedServerPayload(draft);
+    unsignedPayload.data.approvalSigned = false;
+    const validatedUnsigned = validateApprovalResponsePayload({
+      payload: unsignedPayload,
+      expectedDraftId: draft.draftId,
+      expectedVersion: draft.version,
+      expectedRenderedSha256: draft.renderedSha256,
+    });
+    expect(validatedUnsigned.ok).toBe(false);
+    if (!validatedUnsigned.ok) {
+      expect(validatedUnsigned.kind).toBe('missing_receipt');
+      expect(validatedUnsigned.code).toBe('MISSING_SERVER_APPROVAL_RECEIPT');
     }
 
     // 8. HTTP 200 on write, but post-write GET re-read shows draft still pending (not persisted!)

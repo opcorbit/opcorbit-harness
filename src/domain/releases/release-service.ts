@@ -1417,6 +1417,22 @@ export class ReleaseStore {
       }
     }
   }
+
+  captureReleaseSnapshot(releaseId: string): ManagedReleaseRecord | null {
+    const existing = this.releases.get(releaseId);
+    return existing ? structuredClone(existing) : null;
+  }
+
+  restoreReleaseSnapshot(
+    releaseId: string,
+    snapshot: ManagedReleaseRecord | null,
+  ): void {
+    if (snapshot) {
+      this.releases.set(releaseId, structuredClone(snapshot));
+    } else {
+      this.releases.delete(releaseId);
+    }
+  }
 }
 
 declare global {

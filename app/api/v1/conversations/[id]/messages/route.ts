@@ -16,6 +16,7 @@ import {
   extractIdempotencyKey,
   extractOperationId,
   getRuntimeState,
+  mapCorePersistenceErrorToResponse,
   parseIfMatchVersion,
   persistConversationToPg,
   persistIdempotencyToPg,
@@ -278,7 +279,13 @@ export async function GET(
 ) {
   const requestId = createRequestId(request);
   const runtime = getRuntimeState();
-  await ensureCoreStateHydratedFromPg(runtime);
+  try {
+    await ensureCoreStateHydratedFromPg(runtime);
+  } catch (err) {
+    const mapped = mapCorePersistenceErrorToResponse(err, requestId);
+    if (mapped) return mapped;
+    throw err;
+  }
   const auth = requireAuthContext(request, requestId, runtime);
   if (!auth.ok) return auth.response;
 
@@ -318,7 +325,13 @@ export async function POST(
 ) {
   const requestId = createRequestId(request);
   const runtime = getRuntimeState();
-  await ensureCoreStateHydratedFromPg(runtime);
+  try {
+    await ensureCoreStateHydratedFromPg(runtime);
+  } catch (err) {
+    const mapped = mapCorePersistenceErrorToResponse(err, requestId);
+    if (mapped) return mapped;
+    throw err;
+  }
   const auth = requireAuthContext(request, requestId, runtime);
   if (!auth.ok) return auth.response;
 

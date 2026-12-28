@@ -524,6 +524,25 @@ export class ArtifactVaultService {
     };
   }
 
+  restoreEntrySnapshot(
+    artifactId: string,
+    snapshot: StoredArtifactEntry | null,
+    receiptIdToDelete?: string | null,
+  ): void {
+    if (snapshot) {
+      this.entries.set(artifactId, {
+        ...snapshot,
+        record: structuredClone(snapshot.record),
+        bytes: new Uint8Array(snapshot.bytes),
+      });
+    } else {
+      this.entries.delete(artifactId);
+    }
+    if (receiptIdToDelete) {
+      this.receipts.delete(receiptIdToDelete);
+    }
+  }
+
   hydrateFromPersisted(
     entries: readonly StoredArtifactEntry[],
     receipts: readonly DownloadReceiptRecord[],

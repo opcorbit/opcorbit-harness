@@ -2242,8 +2242,13 @@ export async function fetchDesktopServerArtifactForExport(params: {
   const originalPolicyEpoch = readPositiveInt(art?.policyEpoch);
   const metaPolicyEpoch = readPositiveInt(meta?.policyEpoch);
   const originalControlEpoch = readPositiveInt(meta?.controlEpoch);
+  const receiptOriginalReleaseEpoch = readPositiveInt(
+    receipt?.originalReleaseEpoch,
+  );
   const explicitReleaseEpoch =
-    readPositiveInt(art?.releaseEpoch) ?? readPositiveInt(meta?.releaseEpoch);
+    receiptOriginalReleaseEpoch ??
+    readPositiveInt(art?.releaseEpoch) ??
+    readPositiveInt(meta?.releaseEpoch);
 
   if (
     !returnedArtifactId ||
@@ -2296,12 +2301,11 @@ export async function fetchDesktopServerArtifactForExport(params: {
     };
   }
 
-  const originalReleaseEpoch = Math.max(
-    explicitReleaseEpoch ?? 0,
-    originalControlEpoch,
-    originalPolicyEpoch,
-    metaPolicyEpoch ?? 0,
-  );
+  // P1-3: Preserve authoritative `receipt.originalReleaseEpoch` (or `meta.controlEpoch`),
+  // NEVER inflate it with `meta.policyEpoch`!
+  const originalReleaseEpoch =
+    explicitReleaseEpoch ?? originalControlEpoch;
+  void metaPolicyEpoch;
 
   return {
     ok: true,
@@ -2567,7 +2571,6 @@ export async function verifyDesktopArtifactReopenWithServer(params: {
   }
 
   const verifyAuthoritativeEpoch = Math.max(
-    verifyPolicyEpoch,
     verifyControlEpoch,
     verifyExplicitReleaseEpoch ?? 0,
   );
@@ -2683,7 +2686,6 @@ export async function verifyDesktopArtifactReopenWithServer(params: {
 
   const finalAuthoritativeEpoch = Math.max(
     verifyAuthoritativeEpoch,
-    pPolicyEpoch,
     pControlEpoch,
     pExplicitReleaseEpoch ?? 0,
   );

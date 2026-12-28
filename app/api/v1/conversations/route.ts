@@ -15,6 +15,7 @@ import {
   extractIdempotencyKey,
   extractOperationId,
   getRuntimeState,
+  mapCorePersistenceErrorToResponse,
   persistConversationToPg,
   persistIdempotencyToPg,
   requireAuthContext,
@@ -38,7 +39,13 @@ const CreateConversationBodySchema = z.object({
 export async function GET(request: Request) {
   const requestId = createRequestId(request);
   const runtime = getRuntimeState();
-  await ensureCoreStateHydratedFromPg(runtime);
+  try {
+    await ensureCoreStateHydratedFromPg(runtime);
+  } catch (err) {
+    const mapped = mapCorePersistenceErrorToResponse(err, requestId);
+    if (mapped) return mapped;
+    throw err;
+  }
   const auth = requireAuthContext(request, requestId, runtime);
   if (!auth.ok) return auth.response;
 
@@ -69,7 +76,13 @@ export async function GET(request: Request) {
 export async function POST(request: Request) {
   const requestId = createRequestId(request);
   const runtime = getRuntimeState();
-  await ensureCoreStateHydratedFromPg(runtime);
+  try {
+    await ensureCoreStateHydratedFromPg(runtime);
+  } catch (err) {
+    const mapped = mapCorePersistenceErrorToResponse(err, requestId);
+    if (mapped) return mapped;
+    throw err;
+  }
   const auth = requireAuthContext(request, requestId, runtime);
   if (!auth.ok) return auth.response;
 

@@ -786,6 +786,7 @@ export function DeliverablesWorkspace({
         draft: activeDraft,
         currentActorId: actorId,
         releaseApproverActorId,
+        expectedControlEpoch: currentOpp.controlEpoch ?? controlEpoch,
         singlePersonMode,
         singlePersonOptInAt,
         stage1: approveStage1,
@@ -1018,10 +1019,10 @@ export function DeliverablesWorkspace({
 
   const effectiveReceiptId =
     activeDraft?.status === 'approved_internal_only'
-      ? activeDraft.approvalDecision?.decisionId ??
-        (approvalSuccessReceipt?.draftId === activeDraft.draftId
-          ? approvalSuccessReceipt.receiptId
-          : null)
+      ? (activeDraft.approvalDecision?.receiptId ??
+          (approvalSuccessReceipt?.draftId === activeDraft.draftId
+            ? approvalSuccessReceipt.receiptId
+            : null))
       : null;
 
   return (
@@ -1582,31 +1583,32 @@ export function DeliverablesWorkspace({
                         </small>
                       </div>
 
-                      {/* Persisted Server Approval Receipt Card (ONLY when server confirmed approved_internal_only with real receiptId) */}
-                      {activeDraft.status === 'approved_internal_only' &&
-                        effectiveReceiptId && (
-                          <div
-                            className={styles.receiptCard}
-                            role="status"
-                            data-testid="approval-success-banner"
+                      {/* Persisted Server Approval Receipt Card (ONLY when server confirmed approved_internal_only with real serverReceipt.receiptId) */}
+                      {activeDraft.status === 'approved_internal_only' && (
+                        <div
+                          className={styles.receiptCard}
+                          role="status"
+                          data-testid="approval-success-banner"
+                        >
+                          <strong>
+                            {effectiveReceiptId
+                              ? `已落库批准（v${activeDraft.version} · 仅限内部签收，零客户消息发出）`
+                              : `状态已标记内部批准但回执未核实（v${activeDraft.version}）`}
+                          </strong>
+                          <code
+                            className={styles.digestCode}
+                            data-testid="approval-server-receipt-id"
                           >
-                            <strong>
-                              已落库批准（v{activeDraft.version} · 仅限内部签收，零客户消息发出）
-                            </strong>
-                            <code
-                              className={styles.digestCode}
-                              data-testid="approval-server-receipt-id"
-                            >
-                              服务端审批回执号：{effectiveReceiptId}
-                            </code>
-                            <small>
-                              核准摘要：{activeDraft.renderedSha256} · 核准时间：
-                              {activeDraft.approvalDecision?.approvedAt ??
-                                approvalSuccessReceipt?.approvedAt ??
-                                activeDraft.updatedAt}
-                            </small>
-                          </div>
-                        )}
+                            服务端审批回执号：{effectiveReceiptId ?? '回执未核实'}
+                          </code>
+                          <small>
+                            核准摘要：{activeDraft.renderedSha256} · 核准时间：
+                            {activeDraft.approvalDecision?.approvedAt ??
+                              approvalSuccessReceipt?.approvedAt ??
+                              activeDraft.updatedAt}
+                          </small>
+                        </div>
+                      )}
 
                       {/* Strict Two-Stage Approval Confirmation Gate (non-skippable) */}
                       {activeDraft.status === 'draft_pending_review' && (

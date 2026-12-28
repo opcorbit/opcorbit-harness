@@ -24,7 +24,9 @@ import {
   extractIdempotencyKey,
   extractOperationId,
   getRuntimeState,
+  mapCorePersistenceErrorToResponse,
   parseIfMatchVersion,
+  persistControlEpochToPg,
   requireAuthContext,
   uniformNotFoundResponse,
 } from '@/http';
@@ -326,7 +328,27 @@ export async function PATCH(
       case 'tighten':
       case 'revoke': {
         updated = tightenWorkGraphToPlanOnly(managed, parsed.data.reason);
-        runtime.controlPlane.bumpControlEpoch(actor.tenantId, null);
+        const bumpedEpoch = runtime.controlPlane.bumpControlEpoch(
+          actor.tenantId,
+          null,
+        );
+        try {
+          await persistControlEpochToPg(runtime, {
+            tenantId: actor.tenantId,
+            opportunityId: null,
+            epochValue: bumpedEpoch,
+            actorId: actor.actorId,
+            reason: parsed.data.reason ?? `work_item_${parsed.data.action}:${id}`,
+          });
+        } catch (pgErr) {
+          const mapped = mapCorePersistenceErrorToResponse(
+            pgErr,
+            requestId,
+            operationId,
+          );
+          if (mapped) return mapped;
+          throw pgErr;
+        }
         runtime.conversations.supersedeHandoffsForWorkItem(
           actor.tenantId,
           id,

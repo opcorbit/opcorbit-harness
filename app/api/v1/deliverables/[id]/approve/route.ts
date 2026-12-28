@@ -3,7 +3,6 @@ import { z } from 'zod';
 import { Sha256HexSchema } from '@contracts/identity';
 import { ControlRevocationError } from '@/control-plane/epoch-memory';
 import {
-  CorePersistenceUnavailableError,
   apiErrorResponse,
   apiSuccessResponse,
   buildDefaultMeta,
@@ -13,15 +12,16 @@ import {
   extractIdempotencyKey,
   extractOperationId,
   getRuntimeState,
+  idempotencyKeyRequiredResponse,
+  mapCorePersistenceErrorToResponse,
   parseIfMatchVersion,
-  persistApprovalReceiptToPg,
-  persistDeliverableDraftToPg,
-  persistIdempotencyToPg,
   requireAuthContext,
   uniformNotFoundResponse,
-  idempotencyKeyRequiredResponse,
+  withCorePersistenceTransaction,
 } from '@/http';
+import { getArtifactVault } from '@/artifacts';
 import { getDeliverableStore } from '@/domain/marketing';
+import { getReleaseStore } from '@/domain/releases';
 
 export const dynamic = 'force-dynamic';
 
@@ -56,13 +56,21 @@ export async function POST(
 ) {
   const requestId = createRequestId(request);
   const runtime = getRuntimeState();
-  await ensureCoreStateHydratedFromPg(runtime);
+  try {
+    await ensureCoreStateHydratedFromPg(runtime);
+  } catch (err) {
+    const mapped = mapCorePersistenceErrorToResponse(err, requestId);
+    if (mapped) return mapped;
+    throw err;
+  }
   const auth = requireAuthContext(request, requestId, runtime);
   if (!auth.ok) return auth.response;
 
   const store = getDeliverableStore();
+  const vault = getArtifactVault();
+  const releaseStore = getReleaseStore();
   const { id } = await context.params;
-  const { actor } = auth.context;
+  const { actor, session } = auth.context;
 
   const lookup = store.lookupDraftConstantWork(actor, id, requestId);
   if (!lookup.foundAndAuthorized) {
@@ -119,44 +127,6 @@ export async function POST(
   if (!idempotencyKey) {
     return idempotencyKeyRequiredResponse(requestId);
   }
-  const scope = `deliverables:${id}:approve`;
-  const paramsHash = computeCanonicalParamsHash({
-    draftId: id,
-    projectId: body.projectId,
-    expectedRenderedSha256: body.expectedRenderedSha256,
-    requestSinglePersonSelfReview: body.requestSinglePersonSelfReview ?? false,
-    stage1ConfirmationId: body.stage1Confirmation.confirmationId,
-    stage2ConfirmationId: body.stage2Confirmation.confirmationId,
-  });
-
-  const idem = runtime.checkIdempotency({
-    tenantId: actor.tenantId,
-    actorId: actor.actorId,
-    scope,
-    idempotencyKey,
-    operationId,
-    paramsHash,
-  });
-
-  if (idem.kind === 'conflict') {
-    return apiErrorResponse({
-      status: 409,
-      code: 'CONFLICT_PARAMS_OR_INVALIDATED',
-      message: idem.reason,
-      requestId,
-      operationId,
-    });
-  }
-
-  if (idem.kind === 'replay') {
-    return NextResponse.json(idem.record.body, {
-      status: idem.record.status,
-      headers: {
-        'Cache-Control': 'no-store',
-        'X-Idempotency-Replayed': 'true',
-      },
-    });
-  }
 
   const ifMatchHeader = request.headers.get('if-match');
   let ifMatchVersion = body.ifMatchVersion;
@@ -178,17 +148,95 @@ export async function POST(
     return apiErrorResponse({
       status: 412,
       code: 'PRECONDITION_VERSION_MISMATCH',
-      message: 'If-Match header or ifMatchVersion is required to approve deliverable version',
+      message:
+        'If-Match header or ifMatchVersion is required to approve deliverable version',
       requestId,
       operationId,
     });
   }
 
-  // C01 fail-closed revocation check BEFORE committing approval
+  const scope = `deliverables:${id}:approve`;
+  const paramsHash = computeCanonicalParamsHash({
+    draftId: id,
+    projectId: body.projectId,
+    expectedRenderedSha256: body.expectedRenderedSha256,
+    requestSinglePersonSelfReview: body.requestSinglePersonSelfReview ?? false,
+    stage1ConfirmationId: body.stage1Confirmation.confirmationId,
+    stage2ConfirmationId: body.stage2Confirmation.confirmationId,
+  });
+
+  // P0-B: Atomically reserve idempotency in-flight BEFORE any business mutation
+  const reserved = runtime.reserveIdempotencyInFlight({
+    tenantId: actor.tenantId,
+    actorId: actor.actorId,
+    scope,
+    idempotencyKey,
+    operationId,
+    paramsHash,
+    expectedVersion: ifMatchVersion,
+  });
+
+  if (reserved.kind === 'version_mismatch') {
+    return apiErrorResponse({
+      status: 412,
+      code: 'PRECONDITION_VERSION_MISMATCH',
+      message: reserved.reason,
+      requestId,
+      operationId,
+    });
+  }
+
+  if (reserved.kind === 'conflict') {
+    return apiErrorResponse({
+      status: 409,
+      code: 'CONFLICT_PARAMS_OR_INVALIDATED',
+      message: reserved.reason,
+      requestId,
+      operationId,
+    });
+  }
+
+  if (reserved.kind === 'replay') {
+    return NextResponse.json(reserved.record.body, {
+      status: reserved.record.status,
+      headers: {
+        'Cache-Control': 'no-store',
+        'X-Idempotency-Replayed': 'true',
+      },
+    });
+  }
+
+  const releaseInFlight = () => {
+    runtime.releaseIdempotencyInFlight({
+      tenantId: actor.tenantId,
+      actorId: actor.actorId,
+      scope,
+      idempotencyKey,
+      operationId,
+    });
+  };
+
+  // P0-C: Strict C01 revocation & controlEpoch binding (NEVER default to current live epoch!)
   const targetDraft = lookup.value;
-  const effectiveExpectedPolicyEpoch = body.expectedPolicyEpoch ?? body.policyEpoch;
+  const linkedArtifactSnap = targetDraft.record.artifactId
+    ? vault.getEntrySnapshot(targetDraft.record.artifactId)
+    : null;
+  const linkedRelease = releaseStore.releases.get(targetDraft.record.releaseId);
+  const draftOriginEpoch =
+    linkedArtifactSnap?.originalReleaseEpoch ??
+    linkedRelease?.controlEpoch ??
+    1;
+  const boundFallbackControlEpoch =
+    session?.controlEpoch !== undefined
+      ? Math.min(draftOriginEpoch, session.controlEpoch)
+      : draftOriginEpoch;
+  const effectiveExpectedPolicyEpoch =
+    body.expectedPolicyEpoch ?? body.policyEpoch;
   const effectiveExpectedControlEpoch =
-    body.expectedControlEpoch ?? body.controlEpoch;
+    body.expectedControlEpoch ??
+    body.controlEpoch ??
+    boundFallbackControlEpoch;
+
   const currentControlEpoch = runtime.controlPlane.getControlEpoch(
     actor.tenantId,
     targetDraft.record.opportunityId,
@@ -205,6 +253,7 @@ export async function POST(
       effectiveExpectedControlEpoch,
     );
   } catch (err) {
+    releaseInFlight();
     if (err instanceof ControlRevocationError) {
       return apiErrorResponse({
         status: 409,
@@ -217,6 +266,12 @@ export async function POST(
     }
     throw err;
   }
+
+  // Snapshot in-memory state BEFORE mutation so PG failure rolls back with ZERO memory pollution (P0-B)
+  const prevDraftSnapshot = store.captureDraftSnapshot(id);
+  const prevArtifactSnapshot = targetDraft.record.artifactId
+    ? vault.getEntrySnapshot(targetDraft.record.artifactId)
+    : null;
 
   const result = store.acceptDeliverableVersion({
     actor,
@@ -237,6 +292,7 @@ export async function POST(
   });
 
   if (!result.ok) {
+    releaseInFlight();
     if (result.status === 404) {
       return uniformNotFoundResponse(requestId);
     }
@@ -255,22 +311,10 @@ export async function POST(
     });
   }
 
-  // Persist approved deliverable + linked artifact status + immutable approval receipt to PG18!
-  try {
-    await persistDeliverableDraftToPg(runtime, result.draft);
-    await persistApprovalReceiptToPg(runtime, result.approvalReceipt);
-  } catch (err) {
-    if (err instanceof CorePersistenceUnavailableError) {
-      return apiErrorResponse({
-        status: 503,
-        code: 'CHANNEL_UNAVAILABLE_NO_FALLBACK',
-        message: err.message,
-        requestId,
-        operationId,
-      });
-    }
-    throw err;
-  }
+  const serverReceipt = {
+    ...result.approvalReceipt,
+    receiptId: result.approvalReceipt.receiptId,
+  };
 
   const response = apiSuccessResponse({
     requestId,
@@ -287,33 +331,57 @@ export async function POST(
       deliverable: result.draft,
       approvalSigned: true,
       approvalReceipt: result.approvalReceipt,
-      serverReceipt: {
-        ...result.approvalReceipt,
-        receiptId: result.approvalReceipt.receiptId,
-      },
+      serverReceipt,
       externalMessagesSent: 0,
     },
   });
 
-  if (idempotencyKey) {
-    const clonedBody = (await response.clone().json()) as Record<string, unknown>;
-    const idemRec = {
-      tenantId: actor.tenantId,
-      actorId: actor.actorId,
-      scope,
-      idempotencyKey,
-      operationId,
-      paramsHash,
-      expectedVersion: ifMatchVersion,
-      outcomeStatus: 'completed' as const,
-      status: 200,
-      body: clonedBody,
-      etagVersion: result.draft.record.version,
-      createdAt: result.approvalReceipt.recordedAt,
-    };
-    runtime.recordIdempotency(idemRec);
-    await persistIdempotencyToPg(runtime, idemRec);
+  const clonedBody = (await response.clone().json()) as Record<string, unknown>;
+  const idemRec = {
+    tenantId: actor.tenantId,
+    actorId: actor.actorId,
+    scope,
+    idempotencyKey,
+    operationId,
+    paramsHash,
+    expectedVersion: ifMatchVersion,
+    outcomeStatus: 'completed' as const,
+    status: 200,
+    body: clonedBody,
+    etagVersion: result.draft.record.version,
+    createdAt: result.approvalReceipt.recordedAt,
+  };
+
+  // P0-B + P0-D: Single atomic PostgreSQL 18 transaction (FOR UPDATE version/status check +
+  // deliverable_drafts + artifacts + approval_receipts + command_idempotency).
+  // Roll back ALL in-memory mutations if transaction fails or conflicts!
+  try {
+    await withCorePersistenceTransaction(runtime, async (tx) => {
+      await tx.assertDeliverableDraftMutableForApproval(id, ifMatchVersion);
+      await tx.upsertDeliverableDraft(result.draft, {
+        enforceMonotonicUpdate: true,
+      });
+      await tx.insertApprovalReceipt(result.approvalReceipt);
+      await tx.upsertIdempotency(idemRec);
+    });
+  } catch (err) {
+    store.restoreDraftSnapshot(
+      id,
+      prevDraftSnapshot,
+      result.approvalReceipt.receiptId,
+    );
+    if (targetDraft.record.artifactId) {
+      vault.restoreEntrySnapshot(
+        targetDraft.record.artifactId,
+        prevArtifactSnapshot,
+      );
+    }
+    releaseInFlight();
+    const mapped = mapCorePersistenceErrorToResponse(err, requestId, operationId);
+    if (mapped) return mapped;
+    throw err;
   }
 
+  runtime.recordIdempotency(idemRec);
   return response;
 }

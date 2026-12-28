@@ -12,7 +12,13 @@ import type {
   LeafTurnUsageReceipt,
   ModelSwitchEvent,
 } from '@/domain/conversations/model-switch';
-import type { VersionedDecisionResource } from '@/policy/device-trust';
+import type { ConversationVersionSnapshot } from '@/domain/conversations/multiturn';
+import type {
+  SubmitDualDeviceDecisionResult,
+  VersionedDecisionResource,
+} from '@/policy/device-trust';
+
+export type PgQueryable = Pool | PoolClient;
 
 export class CorePersistenceUnavailableError extends Error {
   readonly code = 'PG_CORE_PERSISTENCE_UNAVAILABLE' as const;
@@ -21,6 +27,26 @@ export class CorePersistenceUnavailableError extends Error {
   constructor(message: string, options?: { cause?: unknown }) {
     super(message, options);
     this.name = 'CorePersistenceUnavailableError';
+  }
+}
+
+export class DurableVersionConflictError extends Error {
+  readonly code:
+    | 'CONFLICT_PARAMS_OR_INVALIDATED'
+    | 'PRECONDITION_VERSION_MISMATCH';
+  readonly status: 409 | 412;
+
+  constructor(
+    status: 409 | 412,
+    code:
+      | 'CONFLICT_PARAMS_OR_INVALIDATED'
+      | 'PRECONDITION_VERSION_MISMATCH',
+    message: string,
+  ) {
+    super(message);
+    this.name = 'DurableVersionConflictError';
+    this.status = status;
+    this.code = code;
   }
 }
 
@@ -150,6 +176,30 @@ export interface PersistedConversationBundle {
   thread: ConversationThread;
   switchHistory: ModelSwitchEvent[];
   leafReceipts: LeafTurnUsageReceipt[];
+  preservedSnapshots?: ConversationVersionSnapshot[];
+}
+
+export interface PersistedOpportunityEvidenceRow {
+  evidenceId: string;
+  tenantId: string;
+  opportunityId: string;
+  evidenceVersion: number;
+  sourceTitle: string;
+  evidenceKind: string;
+  excerpt: string;
+  digest: string;
+  observedDate: string;
+  expired: boolean;
+  isHiddenDependent: boolean;
+  createdAt: string;
+}
+
+export interface PersistedDualDeviceDecisionResourceBundle {
+  resource: VersionedDecisionResource;
+  opReplayCache: Record<
+    string,
+    { paramsHash: string; result: SubmitDualDeviceDecisionResult }
+  >;
 }
 
 export interface PersistedControlEpochRow {
@@ -179,7 +229,7 @@ export interface PersistedIdempotencyRow {
   operationId: string | null;
   paramsHash: string;
   expectedVersion?: number;
-  outcomeStatus: 'completed' | 'failed' | 'outcome_unknown';
+  outcomeStatus: 'in_flight' | 'completed' | 'failed' | 'outcome_unknown';
   runId: string | null;
   auditEventId: string | null;
   status: number;
@@ -193,6 +243,22 @@ const schemaReadyByPool = new WeakMap<Pool, Promise<void>>();
 const W0_A_IDEMPOTENT_DDL = `
 ALTER TABLE sessions
   ADD COLUMN IF NOT EXISTS explicit_authorized_execution_mode TEXT;
+
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint
+    WHERE conname = 'sessions_explicit_auth_mode_chk'
+      AND conrelid = 'sessions'::regclass
+  ) THEN
+    ALTER TABLE sessions
+      ADD CONSTRAINT sessions_explicit_auth_mode_chk
+      CHECK (
+        explicit_authorized_execution_mode IS NULL
+        OR explicit_authorized_execution_mode IN ('byok', 'n1x_vllm', 'byos_internal_self_use')
+      );
+  END IF;
+END $$;
 
 CREATE TABLE IF NOT EXISTS conversations (
   id TEXT PRIMARY KEY,
@@ -214,7 +280,12 @@ CREATE TABLE IF NOT EXISTS conversations (
   leaf_receipts JSONB NOT NULL DEFAULT '[]'::jsonb,
   preserved_snapshots JSONB NOT NULL DEFAULT '[]'::jsonb,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  CONSTRAINT conversations_exec_mode_chk
+    CHECK (execution_mode IN ('byok', 'n1x_vllm', 'byos_internal_self_use')),
+  CONSTRAINT conversations_byos_client_chk
+    CHECK (byos_client IS NULL OR byos_client IN ('agy', 'codex')),
+  CONSTRAINT conversations_version_positive_chk CHECK (version >= 1)
 );
 
 CREATE INDEX IF NOT EXISTS conversations_tenant_actor_idx
@@ -226,6 +297,19 @@ ALTER TABLE inbox_items
   ADD COLUMN IF NOT EXISTS closed BOOLEAN NOT NULL DEFAULT FALSE,
   ADD COLUMN IF NOT EXISTS approval_signed BOOLEAN NOT NULL DEFAULT FALSE,
   ADD COLUMN IF NOT EXISTS read_at TIMESTAMPTZ;
+
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint
+    WHERE conname = 'inbox_items_read_never_signs_chk'
+      AND conrelid = 'inbox_items'::regclass
+  ) THEN
+    ALTER TABLE inbox_items
+      ADD CONSTRAINT inbox_items_read_never_signs_chk
+      CHECK (approval_signed = FALSE);
+  END IF;
+END $$;
 
 ALTER TABLE releases
   ADD COLUMN IF NOT EXISTS version INTEGER NOT NULL DEFAULT 1,
@@ -266,7 +350,11 @@ CREATE TABLE IF NOT EXISTS approval_receipts (
   control_epoch BIGINT NOT NULL,
   operation_id TEXT,
   idempotency_key TEXT,
-  recorded_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  recorded_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  CONSTRAINT approval_receipts_resource_type_chk
+    CHECK (resource_type IN ('deliverable_draft', 'release')),
+  CONSTRAINT approval_receipts_sod_mode_chk
+    CHECK (sod_mode IN ('two_person', 'single_person_self_review'))
 );
 
 CREATE INDEX IF NOT EXISTS approval_receipts_tenant_resource_idx
@@ -321,9 +409,25 @@ CREATE TABLE IF NOT EXISTS dual_device_decision_resources (
   decision_log JSONB NOT NULL DEFAULT '[]'::jsonb,
   conflicts JSONB NOT NULL DEFAULT '[]'::jsonb,
   late_stale_results JSONB NOT NULL DEFAULT '[]'::jsonb,
+  op_replay_cache JSONB NOT NULL DEFAULT '{}'::jsonb,
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  PRIMARY KEY (tenant_id, resource_type, resource_id)
+  PRIMARY KEY (tenant_id, resource_type, resource_id),
+  CONSTRAINT dual_device_decision_resource_type_chk
+    CHECK (resource_type IN ('release', 'deliverable_draft', 'work_item')),
+  CONSTRAINT dual_device_decision_status_chk
+    CHECK (status IN (
+      'pending_review',
+      'approved',
+      'returned_for_revision',
+      'revoked_invalidated',
+      'cancelled',
+      'reassigned',
+      'invalidated_by_evidence'
+    ))
 );
+
+ALTER TABLE dual_device_decision_resources
+  ADD COLUMN IF NOT EXISTS op_replay_cache JSONB NOT NULL DEFAULT '{}'::jsonb;
 
 CREATE INDEX IF NOT EXISTS dual_device_decision_resources_tenant_project_idx
   ON dual_device_decision_resources (tenant_id, project_id, updated_at DESC);
@@ -347,6 +451,16 @@ export async function ensureCorePersistenceSchema(pool: Pool): Promise<void> {
   })();
   schemaReadyByPool.set(pool, initPromise);
   return initPromise;
+}
+
+function isPgPool(queryable: PgQueryable): queryable is Pool {
+  return typeof (queryable as { release?: unknown }).release !== 'function';
+}
+
+async function ensureSchemaIfPool(queryable: PgQueryable): Promise<void> {
+  if (isPgPool(queryable)) {
+    await ensureCorePersistenceSchema(queryable);
+  }
 }
 
 export async function pgEnsureBaseEntities(
@@ -417,10 +531,10 @@ export async function pgEnsureBaseEntities(
 }
 
 export async function pgUpsertOpportunityState(
-  pool: Pool,
+  pool: PgQueryable,
   opp: PersistedOpportunityRow,
 ): Promise<void> {
-  await ensureCorePersistenceSchema(pool);
+  await ensureSchemaIfPool(pool);
   await pool.query(
     `INSERT INTO opportunities (
        id, tenant_id, project_id, code_name, title,
@@ -429,9 +543,10 @@ export async function pgUpsertOpportunityState(
      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, TRUE, $9)
      ON CONFLICT (id) DO UPDATE SET
        evidence_version = EXCLUDED.evidence_version,
-       policy_epoch = EXCLUDED.policy_epoch,
-       buyer_verified = EXCLUDED.buyer_verified,
-       updated_at = EXCLUDED.updated_at`,
+       policy_epoch = GREATEST(opportunities.policy_epoch, EXCLUDED.policy_epoch),
+       buyer_verified = opportunities.buyer_verified OR EXCLUDED.buyer_verified,
+       updated_at = EXCLUDED.updated_at
+     WHERE opportunities.evidence_version <= EXCLUDED.evidence_version`,
     [
       opp.opportunityId,
       opp.tenantId,
@@ -446,11 +561,119 @@ export async function pgUpsertOpportunityState(
   );
 }
 
+export async function pgAssertOpportunityEvidenceVersion(
+  queryable: PgQueryable,
+  opportunityId: string,
+  expectedEvidenceVersion: number,
+): Promise<{ evidenceVersion: number; buyerVerified: boolean } | null> {
+  await ensureSchemaIfPool(queryable);
+  const res = await queryable.query<{
+    evidence_version: number;
+    buyer_verified: boolean;
+  }>(
+    `SELECT evidence_version, buyer_verified
+     FROM opportunities
+     WHERE id = $1
+     FOR UPDATE`,
+    [opportunityId],
+  );
+  const row = res.rows[0];
+  if (!row) return null;
+  const durableVersion = Number(row.evidence_version);
+  if (durableVersion !== expectedEvidenceVersion) {
+    throw new DurableVersionConflictError(
+      412,
+      'PRECONDITION_VERSION_MISMATCH',
+      `Durable PG18 opportunity ${opportunityId} evidence_version mismatch: expected v${expectedEvidenceVersion}, durable v${durableVersion}`,
+    );
+  }
+  return {
+    evidenceVersion: durableVersion,
+    buyerVerified: Boolean(row.buyer_verified),
+  };
+}
+
+export async function pgInsertOpportunityEvidence(
+  queryable: PgQueryable,
+  ev: PersistedOpportunityEvidenceRow,
+): Promise<void> {
+  await ensureSchemaIfPool(queryable);
+  await queryable.query(
+    `INSERT INTO opportunity_evidence (
+       id, tenant_id, opportunity_id, evidence_version,
+       source_title, evidence_kind, excerpt, sha256_digest,
+       observed_date, is_expired, is_hidden_dependent, created_at
+     )
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+     ON CONFLICT (id) DO NOTHING`,
+    [
+      ev.evidenceId,
+      ev.tenantId,
+      ev.opportunityId,
+      ev.evidenceVersion,
+      ev.sourceTitle,
+      ev.evidenceKind,
+      ev.excerpt,
+      ev.digest,
+      ev.observedDate,
+      ev.expired,
+      ev.isHiddenDependent,
+      ev.createdAt,
+    ],
+  );
+}
+
+export async function pgLoadOpportunityEvidence(
+  queryable: PgQueryable,
+  tenantId: string,
+): Promise<PersistedOpportunityEvidenceRow[]> {
+  await ensureSchemaIfPool(queryable);
+  const res = await queryable.query<{
+    id: string;
+    tenant_id: string;
+    opportunity_id: string;
+    evidence_version: number;
+    source_title: string;
+    evidence_kind: string;
+    excerpt: string;
+    sha256_digest: string;
+    observed_date: string;
+    is_expired: boolean;
+    is_hidden_dependent: boolean;
+    created_at: Date | string;
+  }>(
+    `SELECT id, tenant_id, opportunity_id, evidence_version,
+            source_title, evidence_kind, excerpt, sha256_digest,
+            observed_date, is_expired, is_hidden_dependent, created_at
+     FROM opportunity_evidence
+     WHERE tenant_id = $1
+     ORDER BY created_at ASC, id ASC`,
+    [tenantId],
+  );
+  return res.rows.map((r) => ({
+    evidenceId: r.id,
+    tenantId: r.tenant_id,
+    opportunityId: r.opportunity_id,
+    evidenceVersion: Number(r.evidence_version),
+    sourceTitle: r.source_title,
+    evidenceKind: r.evidence_kind,
+    excerpt: r.excerpt,
+    digest: r.sha256_digest,
+    observedDate: r.observed_date,
+    expired: Boolean(r.is_expired),
+    isHiddenDependent: Boolean(r.is_hidden_dependent),
+    createdAt:
+      r.created_at instanceof Date
+        ? r.created_at.toISOString()
+        : new Date(r.created_at).toISOString(),
+  }));
+}
+
 export async function pgLoadOpportunityStates(
-  pool: Pool,
+  pool: PgQueryable,
   tenantId: string,
 ): Promise<PersistedOpportunityRow[]> {
-  await ensureCorePersistenceSchema(pool);
+  await ensureSchemaIfPool(pool);
   const res = await pool.query<{
     id: string;
     tenant_id: string;
@@ -485,11 +708,11 @@ export async function pgLoadOpportunityStates(
 }
 
 export async function pgUpsertSession(
-  pool: Pool,
+  pool: PgQueryable,
   session: Session,
   explicitAuthorizedExecutionMode: ExecutionMode | null = null,
 ): Promise<void> {
-  await ensureCorePersistenceSchema(pool);
+  await ensureSchemaIfPool(pool);
   await pool.query(
     `INSERT INTO sessions (
        id, tenant_id, user_id, device_id, device_type,
@@ -498,11 +721,11 @@ export async function pgUpsertSession(
      )
      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
      ON CONFLICT (id) DO UPDATE SET
-       policy_epoch = EXCLUDED.policy_epoch,
-       control_epoch = EXCLUDED.control_epoch,
+       policy_epoch = GREATEST(sessions.policy_epoch, EXCLUDED.policy_epoch),
+       control_epoch = GREATEST(sessions.control_epoch, EXCLUDED.control_epoch),
        execution_mode = EXCLUDED.execution_mode,
        explicit_authorized_execution_mode = EXCLUDED.explicit_authorized_execution_mode,
-       revoked_at = EXCLUDED.revoked_at`,
+       revoked_at = COALESCE(sessions.revoked_at, EXCLUDED.revoked_at)`,
     [
       session.sessionId,
       session.tenantId,
@@ -521,10 +744,10 @@ export async function pgUpsertSession(
 }
 
 export async function pgLoadSessions(
-  pool: Pool,
+  pool: PgQueryable,
   tenantId: string,
 ): Promise<PersistedSessionRow[]> {
-  await ensureCorePersistenceSchema(pool);
+  await ensureSchemaIfPool(pool);
   const res = await pool.query<{
     id: string;
     tenant_id: string;
@@ -575,7 +798,7 @@ export async function pgLoadSessions(
 }
 
 export async function pgAppendControlEpoch(
-  pool: Pool,
+  pool: PgQueryable,
   params: {
     tenantId: string;
     opportunityId: string | null;
@@ -584,7 +807,7 @@ export async function pgAppendControlEpoch(
     reason: string;
   },
 ): Promise<void> {
-  await ensureCorePersistenceSchema(pool);
+  await ensureSchemaIfPool(pool);
   const partitionKey = `${params.tenantId}:${params.opportunityId ?? '*'}`;
   const commandId = `cmd_epoch_${randomUUID().replace(/-/g, '').slice(0, 16)}`;
   const t0Ns = String(process.hrtime.bigint());
@@ -609,10 +832,10 @@ export async function pgAppendControlEpoch(
 }
 
 export async function pgLoadLatestControlEpochs(
-  pool: Pool,
+  pool: PgQueryable,
   tenantId: string,
 ): Promise<PersistedControlEpochRow[]> {
-  await ensureCorePersistenceSchema(pool);
+  await ensureSchemaIfPool(pool);
   const res = await pool.query<{
     tenant_id: string;
     opportunity_id: string | null;
@@ -634,10 +857,10 @@ export async function pgLoadLatestControlEpochs(
 }
 
 export async function pgUpsertInboxItem(
-  pool: Pool,
+  pool: PgQueryable,
   item: PersistedInboxRow,
 ): Promise<void> {
-  await ensureCorePersistenceSchema(pool);
+  await ensureSchemaIfPool(pool);
   await pool.query(
     `INSERT INTO inbox_items (
        id, tenant_id, project_id, recipient_user_id,
@@ -673,10 +896,10 @@ export async function pgUpsertInboxItem(
 }
 
 export async function pgLoadInboxItems(
-  pool: Pool,
+  pool: PgQueryable,
   tenantId: string,
 ): Promise<PersistedInboxRow[]> {
-  await ensureCorePersistenceSchema(pool);
+  await ensureSchemaIfPool(pool);
   const res = await pool.query<{
     id: string;
     tenant_id: string;
@@ -735,10 +958,10 @@ export async function pgLoadInboxItems(
 }
 
 export async function pgUpsertRelease(
-  pool: Pool,
+  pool: PgQueryable,
   rel: PersistedReleaseRow,
 ): Promise<void> {
-  await ensureCorePersistenceSchema(pool);
+  await ensureSchemaIfPool(pool);
   const rec = rel.record;
   const sod = rec.smeSeparationOfDuties;
   await pool.query(
@@ -768,10 +991,12 @@ export async function pgUpsertRelease(
        status = EXCLUDED.status,
        version = EXCLUDED.version,
        visible_to_operator = EXCLUDED.visible_to_operator,
-       revocation_reason = EXCLUDED.revocation_reason,
-       control_epoch = EXCLUDED.control_epoch,
-       server_receipt_id = COALESCE(EXCLUDED.server_receipt_id, releases.server_receipt_id),
-       invalidated_at = EXCLUDED.invalidated_at`,
+       revocation_reason = COALESCE(EXCLUDED.revocation_reason, releases.revocation_reason),
+       control_epoch = GREATEST(releases.control_epoch, EXCLUDED.control_epoch),
+       server_receipt_id = COALESCE(releases.server_receipt_id, EXCLUDED.server_receipt_id),
+       invalidated_at = COALESCE(releases.invalidated_at, EXCLUDED.invalidated_at)
+     WHERE releases.version <= EXCLUDED.version
+       AND NOT (releases.status IN ('revoked', 'invalidated', 'expired') AND EXCLUDED.status = 'active')`,
     [
       rec.releaseId,
       rec.tenantId,
@@ -809,10 +1034,10 @@ export async function pgUpsertRelease(
 }
 
 export async function pgLoadReleases(
-  pool: Pool,
+  pool: PgQueryable,
   tenantId: string,
 ): Promise<PersistedReleaseRow[]> {
-  await ensureCorePersistenceSchema(pool);
+  await ensureSchemaIfPool(pool);
   const res = await pool.query<{
     id: string;
     tenant_id: string;
@@ -923,10 +1148,10 @@ export async function pgLoadReleases(
 }
 
 export async function pgUpsertArtifact(
-  pool: Pool,
+  pool: PgQueryable,
   entry: PersistedArtifactRow,
 ): Promise<void> {
-  await ensureCorePersistenceSchema(pool);
+  await ensureSchemaIfPool(pool);
   const rec = entry.record;
   const contentBase64 = Buffer.from(entry.bytes).toString('base64');
   await pool.query(
@@ -946,9 +1171,22 @@ export async function pgUpsertArtifact(
      )
      ON CONFLICT (id) DO UPDATE SET
        approval_status = EXCLUDED.approval_status,
-       superseded_by_artifact_id = EXCLUDED.superseded_by_artifact_id,
+       content_base64 = CASE
+         WHEN artifacts.approval_status = 'draft_pending_review' AND artifacts.content_base64 IS NULL
+           THEN EXCLUDED.content_base64
+         ELSE artifacts.content_base64
+       END,
+       original_release_epoch = CASE
+         WHEN artifacts.approval_status = 'draft_pending_review' AND EXCLUDED.approval_status = 'approved_internal_only'
+           THEN GREATEST(artifacts.original_release_epoch, EXCLUDED.original_release_epoch)
+         ELSE artifacts.original_release_epoch
+       END,
+       control_epoch = GREATEST(artifacts.control_epoch, EXCLUDED.control_epoch),
+       superseded_by_artifact_id = COALESCE(artifacts.superseded_by_artifact_id, EXCLUDED.superseded_by_artifact_id),
        revoked_at = COALESCE(artifacts.revoked_at, EXCLUDED.revoked_at),
-       revocation_reason = COALESCE(artifacts.revocation_reason, EXCLUDED.revocation_reason)`,
+       revocation_reason = COALESCE(artifacts.revocation_reason, EXCLUDED.revocation_reason)
+     WHERE (artifacts.approval_status <> 'invalidated' OR EXCLUDED.approval_status = 'invalidated')
+       AND NOT (artifacts.approval_status = 'approved_internal_only' AND EXCLUDED.approval_status = 'draft_pending_review')`,
     [
       rec.artifactId,
       rec.tenantId,
@@ -977,10 +1215,10 @@ export async function pgUpsertArtifact(
 }
 
 export async function pgLoadArtifacts(
-  pool: Pool,
+  pool: PgQueryable,
   tenantId: string,
 ): Promise<PersistedArtifactRow[]> {
-  await ensureCorePersistenceSchema(pool);
+  await ensureSchemaIfPool(pool);
   const res = await pool.query<{
     id: string;
     tenant_id: string;
@@ -1047,10 +1285,10 @@ export async function pgLoadArtifacts(
 }
 
 export async function pgInsertArtifactDownloadReceipt(
-  pool: Pool,
+  pool: PgQueryable,
   receipt: PersistedArtifactReceiptRow,
 ): Promise<void> {
-  await ensureCorePersistenceSchema(pool);
+  await ensureSchemaIfPool(pool);
   await pool.query(
     `INSERT INTO artifact_download_receipts (
        server_release_receipt_id, artifact_id, release_id,
@@ -1077,10 +1315,10 @@ export async function pgInsertArtifactDownloadReceipt(
 }
 
 export async function pgLoadArtifactDownloadReceipts(
-  pool: Pool,
+  pool: PgQueryable,
   tenantId: string,
 ): Promise<PersistedArtifactReceiptRow[]> {
-  await ensureCorePersistenceSchema(pool);
+  await ensureSchemaIfPool(pool);
   const res = await pool.query<{
     server_release_receipt_id: string;
     artifact_id: string;
@@ -1115,13 +1353,62 @@ export async function pgLoadArtifactDownloadReceipts(
   }));
 }
 
+export async function pgAssertDeliverableDraftMutableForApproval(
+  queryable: PgQueryable,
+  draftId: string,
+  expectedVersion: number,
+): Promise<{ version: number; status: string; approvalReceiptId: string | null } | null> {
+  await ensureSchemaIfPool(queryable);
+  const res = await queryable.query<{
+    version: number;
+    status: string;
+    approval_receipt_id: string | null;
+  }>(
+    `SELECT version, status, approval_receipt_id
+     FROM deliverable_drafts
+     WHERE id = $1
+     FOR UPDATE`,
+    [draftId],
+  );
+  const row = res.rows[0];
+  if (!row) return null;
+  const durableVersion = Number(row.version);
+  if (row.status === 'approved_internal_only') {
+    throw new DurableVersionConflictError(
+      409,
+      'CONFLICT_PARAMS_OR_INVALIDATED',
+      `DRAFT_ALREADY_APPROVED: Deliverable ${draftId} is already approved in PostgreSQL 18 (receipt=${row.approval_receipt_id ?? 'recorded'})`,
+    );
+  }
+  if (row.status === 'invalidated') {
+    throw new DurableVersionConflictError(
+      409,
+      'CONFLICT_PARAMS_OR_INVALIDATED',
+      `DRAFT_INVALIDATED: Deliverable ${draftId} is already invalidated in PostgreSQL 18`,
+    );
+  }
+  if (durableVersion !== expectedVersion) {
+    throw new DurableVersionConflictError(
+      412,
+      'PRECONDITION_VERSION_MISMATCH',
+      `Deliverable ${draftId} version mismatch in PostgreSQL 18: expected v${expectedVersion}, durable v${durableVersion}`,
+    );
+  }
+  return {
+    version: durableVersion,
+    status: row.status,
+    approvalReceiptId: row.approval_receipt_id,
+  };
+}
+
 export async function pgUpsertDeliverableDraft(
-  pool: Pool,
+  pool: PgQueryable,
   draft: PersistedDeliverableDraftRow,
+  options?: { enforceMonotonicUpdate?: boolean },
 ): Promise<void> {
-  await ensureCorePersistenceSchema(pool);
+  await ensureSchemaIfPool(pool);
   const rec = draft.record;
-  await pool.query(
+  const res = await pool.query(
     `INSERT INTO deliverable_drafts (
        id, tenant_id, project_id, opportunity_id, release_id, artifact_id,
        version, status, title, sections, rendered_sha256,
@@ -1141,15 +1428,32 @@ export async function pgUpsertDeliverableDraft(
        $25, $26
      )
      ON CONFLICT (id) DO UPDATE SET
+       artifact_id = COALESCE(deliverable_drafts.artifact_id, EXCLUDED.artifact_id),
+       version = EXCLUDED.version,
        status = EXCLUDED.status,
+       title = EXCLUDED.title,
+       sections = EXCLUDED.sections,
+       rendered_sha256 = EXCLUDED.rendered_sha256,
+       evidence_version = EXCLUDED.evidence_version,
+       policy_epoch = GREATEST(deliverable_drafts.policy_epoch, EXCLUDED.policy_epoch),
        return_reason = EXCLUDED.return_reason,
        reviewer_user_id = EXCLUDED.reviewer_user_id,
+       markdown = EXCLUDED.markdown,
        required_changes = EXCLUDED.required_changes,
-       approval_decision = EXCLUDED.approval_decision,
-       approval_receipt_id = EXCLUDED.approval_receipt_id,
-       approved_control_epoch = EXCLUDED.approved_control_epoch,
-       approved_at = EXCLUDED.approved_at,
-       updated_at = EXCLUDED.updated_at`,
+       approval_decision = CASE
+         WHEN EXCLUDED.status = 'returned_for_revision' THEN NULL
+         ELSE COALESCE(EXCLUDED.approval_decision, deliverable_drafts.approval_decision)
+       END,
+       approval_receipt_id = CASE
+         WHEN EXCLUDED.status = 'returned_for_revision' THEN NULL
+         ELSE COALESCE(EXCLUDED.approval_receipt_id, deliverable_drafts.approval_receipt_id)
+       END,
+       approved_control_epoch = COALESCE(EXCLUDED.approved_control_epoch, deliverable_drafts.approved_control_epoch),
+       approved_at = COALESCE(EXCLUDED.approved_at, deliverable_drafts.approved_at),
+       updated_at = EXCLUDED.updated_at
+     WHERE deliverable_drafts.version <= EXCLUDED.version
+       AND NOT (deliverable_drafts.status = 'approved_internal_only' AND EXCLUDED.status IN ('draft_rendering', 'draft_pending_review'))
+       AND NOT (deliverable_drafts.status = 'invalidated' AND EXCLUDED.status <> 'invalidated')`,
     [
       rec.draftId,
       rec.tenantId,
@@ -1179,13 +1483,20 @@ export async function pgUpsertDeliverableDraft(
       rec.updatedAt,
     ],
   );
+  if (options?.enforceMonotonicUpdate && res.rowCount === 0) {
+    throw new DurableVersionConflictError(
+      409,
+      'CONFLICT_PARAMS_OR_INVALIDATED',
+      `Stale deliverable write rejected for ${rec.draftId}: durable PG18 state is newer or already finalized`,
+    );
+  }
 }
 
 export async function pgLoadDeliverableDrafts(
-  pool: Pool,
+  pool: PgQueryable,
   tenantId: string,
 ): Promise<PersistedDeliverableDraftRow[]> {
-  await ensureCorePersistenceSchema(pool);
+  await ensureSchemaIfPool(pool);
   const res = await pool.query<{
     id: string;
     tenant_id: string;
@@ -1258,10 +1569,10 @@ export async function pgLoadDeliverableDrafts(
 }
 
 export async function pgInsertApprovalReceipt(
-  pool: Pool,
+  pool: PgQueryable,
   receipt: PersistedApprovalReceiptRow,
 ): Promise<void> {
-  await ensureCorePersistenceSchema(pool);
+  await ensureSchemaIfPool(pool);
   await pool.query(
     `INSERT INTO approval_receipts (
        receipt_id, tenant_id, project_id, opportunity_id,
@@ -1302,10 +1613,10 @@ export async function pgInsertApprovalReceipt(
 }
 
 export async function pgLoadApprovalReceipts(
-  pool: Pool,
+  pool: PgQueryable,
   tenantId: string,
 ): Promise<PersistedApprovalReceiptRow[]> {
-  await ensureCorePersistenceSchema(pool);
+  await ensureSchemaIfPool(pool);
   const res = await pool.query<{
     receipt_id: string;
     tenant_id: string;
@@ -1354,106 +1665,129 @@ export async function pgLoadApprovalReceipts(
   }));
 }
 
-export async function pgUpsertConversation(
-  pool: Pool,
+async function upsertConversationOnClient(
+  client: PoolClient,
   bundle: PersistedConversationBundle,
 ): Promise<void> {
+  const t = bundle.thread;
+  const snapshots = bundle.preservedSnapshots ?? [];
+  const res = await client.query(
+    `INSERT INTO conversations (
+       id, tenant_id, project_id, opportunity_id, actor_id, bot_id,
+       title, execution_mode, byos_client, selected_model_id, mode_policy,
+       model_call_count, version, policy_epoch, control_epoch,
+       switch_history, leaf_receipts, preserved_snapshots, created_at, updated_at
+     )
+     VALUES (
+       $1, $2, $3, $4, $5, $6,
+       $7, $8, $9, $10, $11::jsonb,
+       $12, $13, $14, $15,
+       $16::jsonb, $17::jsonb, $18::jsonb, $19, $20
+     )
+     ON CONFLICT (id) DO UPDATE SET
+       execution_mode = EXCLUDED.execution_mode,
+       byos_client = EXCLUDED.byos_client,
+       selected_model_id = EXCLUDED.selected_model_id,
+       mode_policy = EXCLUDED.mode_policy,
+       model_call_count = GREATEST(conversations.model_call_count, EXCLUDED.model_call_count),
+       version = EXCLUDED.version,
+       policy_epoch = GREATEST(conversations.policy_epoch, EXCLUDED.policy_epoch),
+       control_epoch = GREATEST(conversations.control_epoch, EXCLUDED.control_epoch),
+       switch_history = EXCLUDED.switch_history,
+       leaf_receipts = EXCLUDED.leaf_receipts,
+       preserved_snapshots = CASE
+         WHEN jsonb_array_length(EXCLUDED.preserved_snapshots) >= jsonb_array_length(conversations.preserved_snapshots)
+           THEN EXCLUDED.preserved_snapshots
+         ELSE conversations.preserved_snapshots
+       END,
+       updated_at = EXCLUDED.updated_at
+     WHERE conversations.version <= EXCLUDED.version`,
+    [
+      t.conversationId,
+      t.tenantId,
+      t.projectId,
+      t.opportunityId,
+      t.actorId,
+      t.botId,
+      t.title,
+      t.executionMode,
+      t.byosClient,
+      t.selectedModelId,
+      JSON.stringify(t.modePolicy),
+      t.modelCallCount,
+      t.version,
+      t.policyEpoch,
+      t.controlEpoch,
+      JSON.stringify(bundle.switchHistory),
+      JSON.stringify(bundle.leafReceipts),
+      JSON.stringify(snapshots),
+      t.createdAt,
+      t.updatedAt,
+    ],
+  );
+  if (res.rowCount === 0) {
+    throw new DurableVersionConflictError(
+      412,
+      'PRECONDITION_VERSION_MISMATCH',
+      `Stale conversation write rejected for ${t.conversationId}: durable PG18 version exceeds v${t.version}`,
+    );
+  }
+
+  for (let i = 0; i < t.messages.length; i += 1) {
+    const msg = t.messages[i]!;
+    const dbRole = msg.role === 'system' ? 'system_notice' : msg.role;
+    const contentSha256 = createHash('sha256')
+      .update(msg.content, 'utf8')
+      .digest('hex');
+    await client.query(
+      `INSERT INTO conversation_messages (
+         id, tenant_id, project_id, thread_id, opportunity_id,
+         author_user_id, role, turn_index, execution_mode,
+         content_text, content_sha256, policy_epoch, control_epoch,
+         metadata, created_at
+       )
+       VALUES (
+         $1, $2, $3, $4, $5,
+         $6, $7, $8, $9,
+         $10, $11, $12, $13,
+         $14::jsonb, $15
+       )
+       ON CONFLICT (tenant_id, thread_id, turn_index) DO NOTHING`,
+      [
+        msg.messageId,
+        t.tenantId,
+        t.projectId,
+        t.conversationId,
+        t.opportunityId,
+        t.actorId,
+        dbRole,
+        i + 1,
+        msg.receipt?.executionMode ?? t.executionMode,
+        msg.content,
+        contentSha256,
+        msg.receipt?.policyEpoch ?? t.policyEpoch,
+        msg.receipt?.controlEpoch ?? t.controlEpoch,
+        JSON.stringify({ receipt: msg.receipt ?? null }),
+        msg.createdAt,
+      ],
+    );
+  }
+}
+
+export async function pgUpsertConversation(
+  queryable: PgQueryable,
+  bundle: PersistedConversationBundle,
+): Promise<void> {
+  if (!isPgPool(queryable)) {
+    await upsertConversationOnClient(queryable, bundle);
+    return;
+  }
+  const pool = queryable;
   await ensureCorePersistenceSchema(pool);
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
-    const t = bundle.thread;
-    await client.query(
-      `INSERT INTO conversations (
-         id, tenant_id, project_id, opportunity_id, actor_id, bot_id,
-         title, execution_mode, byos_client, selected_model_id, mode_policy,
-         model_call_count, version, policy_epoch, control_epoch,
-         switch_history, leaf_receipts, created_at, updated_at
-       )
-       VALUES (
-         $1, $2, $3, $4, $5, $6,
-         $7, $8, $9, $10, $11::jsonb,
-         $12, $13, $14, $15,
-         $16::jsonb, $17::jsonb, $18, $19
-       )
-       ON CONFLICT (id) DO UPDATE SET
-         execution_mode = EXCLUDED.execution_mode,
-         byos_client = EXCLUDED.byos_client,
-         selected_model_id = EXCLUDED.selected_model_id,
-         mode_policy = EXCLUDED.mode_policy,
-         model_call_count = EXCLUDED.model_call_count,
-         version = EXCLUDED.version,
-         policy_epoch = EXCLUDED.policy_epoch,
-         control_epoch = EXCLUDED.control_epoch,
-         switch_history = EXCLUDED.switch_history,
-         leaf_receipts = EXCLUDED.leaf_receipts,
-         updated_at = EXCLUDED.updated_at`,
-      [
-        t.conversationId,
-        t.tenantId,
-        t.projectId,
-        t.opportunityId,
-        t.actorId,
-        t.botId,
-        t.title,
-        t.executionMode,
-        t.byosClient,
-        t.selectedModelId,
-        JSON.stringify(t.modePolicy),
-        t.modelCallCount,
-        t.version,
-        t.policyEpoch,
-        t.controlEpoch,
-        JSON.stringify(bundle.switchHistory),
-        JSON.stringify(bundle.leafReceipts),
-        t.createdAt,
-        t.updatedAt,
-      ],
-    );
-
-    for (let i = 0; i < t.messages.length; i += 1) {
-      const msg = t.messages[i]!;
-      const dbRole = msg.role === 'system' ? 'system_notice' : msg.role;
-      const contentSha256 = createHash('sha256')
-        .update(msg.content, 'utf8')
-        .digest('hex');
-      await client.query(
-        `INSERT INTO conversation_messages (
-           id, tenant_id, project_id, thread_id, opportunity_id,
-           author_user_id, role, turn_index, execution_mode,
-           content_text, content_sha256, policy_epoch, control_epoch,
-           metadata, created_at
-         )
-         VALUES (
-           $1, $2, $3, $4, $5,
-           $6, $7, $8, $9,
-           $10, $11, $12, $13,
-           $14::jsonb, $15
-         )
-         ON CONFLICT (tenant_id, thread_id, turn_index) DO UPDATE SET
-           content_text = EXCLUDED.content_text,
-           content_sha256 = EXCLUDED.content_sha256,
-           metadata = EXCLUDED.metadata`,
-        [
-          msg.messageId,
-          t.tenantId,
-          t.projectId,
-          t.conversationId,
-          t.opportunityId,
-          t.actorId,
-          dbRole,
-          i + 1,
-          msg.receipt?.executionMode ?? t.executionMode,
-          msg.content,
-          contentSha256,
-          msg.receipt?.policyEpoch ?? t.policyEpoch,
-          msg.receipt?.controlEpoch ?? t.controlEpoch,
-          JSON.stringify({ receipt: msg.receipt ?? null }),
-          msg.createdAt,
-        ],
-      );
-    }
-
+    await upsertConversationOnClient(client, bundle);
     await client.query('COMMIT');
   } catch (err) {
     try {
@@ -1468,10 +1802,10 @@ export async function pgUpsertConversation(
 }
 
 export async function pgLoadConversations(
-  pool: Pool,
+  pool: PgQueryable,
   tenantId: string,
 ): Promise<PersistedConversationBundle[]> {
-  await ensureCorePersistenceSchema(pool);
+  await ensureSchemaIfPool(pool);
   const convRes = await pool.query<{
     id: string;
     tenant_id: string;
@@ -1490,6 +1824,7 @@ export async function pgLoadConversations(
     control_epoch: string | number;
     switch_history: ModelSwitchEvent[] | null;
     leaf_receipts: LeafTurnUsageReceipt[] | null;
+    preserved_snapshots: ConversationVersionSnapshot[] | null;
     created_at: Date | string;
     updated_at: Date | string;
   }>(
@@ -1558,14 +1893,17 @@ export async function pgLoadConversations(
     },
     switchHistory: Array.isArray(r.switch_history) ? r.switch_history : [],
     leafReceipts: Array.isArray(r.leaf_receipts) ? r.leaf_receipts : [],
+    preservedSnapshots: Array.isArray(r.preserved_snapshots)
+      ? r.preserved_snapshots
+      : [],
   }));
 }
 
 export async function pgUpsertCommandIdempotency(
-  pool: Pool,
+  pool: PgQueryable,
   record: PersistedIdempotencyRow,
 ): Promise<void> {
-  await ensureCorePersistenceSchema(pool);
+  await ensureSchemaIfPool(pool);
   const rowId = `idem_${randomUUID().replace(/-/g, '').slice(0, 16)}`;
   const opId =
     record.operationId ??
@@ -1592,7 +1930,10 @@ export async function pgUpsertCommandIdempotency(
        outcome_status = EXCLUDED.outcome_status,
        run_id = EXCLUDED.run_id,
        audit_event_id = EXCLUDED.audit_event_id,
-       etag_version = EXCLUDED.etag_version`,
+       etag_version = EXCLUDED.etag_version
+     WHERE command_idempotency.params_hash = EXCLUDED.params_hash
+       AND command_idempotency.if_match_version = EXCLUDED.if_match_version
+       AND command_idempotency.outcome_status = 'in_flight'`,
     [
       rowId,
       record.tenantId,
@@ -1615,10 +1956,10 @@ export async function pgUpsertCommandIdempotency(
 }
 
 export async function pgLoadCommandIdempotency(
-  pool: Pool,
+  pool: PgQueryable,
   tenantId: string,
 ): Promise<PersistedIdempotencyRow[]> {
-  await ensureCorePersistenceSchema(pool);
+  await ensureSchemaIfPool(pool);
   const res = await pool.query<{
     tenant_id: string;
     actor_id: string;
@@ -1629,7 +1970,7 @@ export async function pgLoadCommandIdempotency(
     if_match_version: number;
     response_status: number;
     response_snapshot: Record<string, unknown>;
-    outcome_status: 'completed' | 'failed' | 'outcome_unknown';
+    outcome_status: 'in_flight' | 'completed' | 'failed' | 'outcome_unknown';
     run_id: string | null;
     audit_event_id: string | null;
     etag_version: number | null;
@@ -1639,7 +1980,8 @@ export async function pgLoadCommandIdempotency(
             params_hash, if_match_version, response_status, response_snapshot,
             outcome_status, run_id, audit_event_id, etag_version, created_at
      FROM command_idempotency
-     WHERE tenant_id = $1`,
+     WHERE tenant_id = $1
+       AND outcome_status <> 'in_flight'`,
     [tenantId],
   );
   return res.rows.map((r) => ({
@@ -1666,31 +2008,63 @@ export async function pgLoadCommandIdempotency(
   }));
 }
 
+export async function pgAssertDualDeviceDecisionMutable(
+  queryable: PgQueryable,
+  tenantId: string,
+  resourceType: VersionedDecisionResource['resourceType'],
+  resourceId: string,
+  expectedVersion: number,
+): Promise<{ version: number; status: string } | null> {
+  await ensureSchemaIfPool(queryable);
+  const res = await queryable.query<{ version: number; status: string }>(
+    `SELECT version, status
+     FROM dual_device_decision_resources
+     WHERE tenant_id = $1 AND resource_type = $2 AND resource_id = $3
+     FOR UPDATE`,
+    [tenantId, resourceType, resourceId],
+  );
+  const row = res.rows[0];
+  if (!row) return null;
+  const durableVersion = Number(row.version);
+  if (durableVersion !== expectedVersion) {
+    throw new DurableVersionConflictError(
+      412,
+      'PRECONDITION_VERSION_MISMATCH',
+      `Durable PG18 dual-device resource ${resourceId} version mismatch: expected v${expectedVersion}, durable v${durableVersion}`,
+    );
+  }
+  return { version: durableVersion, status: row.status };
+}
+
 export async function pgUpsertDualDeviceDecisionResource(
-  pool: Pool,
+  pool: PgQueryable,
   resource: VersionedDecisionResource,
+  opReplayCache: Record<
+    string,
+    { paramsHash: string; result: SubmitDualDeviceDecisionResult }
+  > = {},
 ): Promise<void> {
-  await ensureCorePersistenceSchema(pool);
-  await pool.query(
+  await ensureSchemaIfPool(pool);
+  const res = await pool.query(
     `INSERT INTO dual_device_decision_resources (
        tenant_id, resource_type, resource_id, project_id, opportunity_id,
        version, evidence_version, policy_epoch, control_epoch, status,
        effective_executor_id, dispatch_count, active_decision,
-       decision_log, conflicts, late_stale_results, updated_at
+       decision_log, conflicts, late_stale_results, op_replay_cache, updated_at
      )
      VALUES (
        $1, $2, $3, $4, $5,
        $6, $7, $8, $9, $10,
        $11, $12, $13::jsonb,
-       $14::jsonb, $15::jsonb, $16::jsonb, $17
+       $14::jsonb, $15::jsonb, $16::jsonb, $17::jsonb, $18
      )
      ON CONFLICT (tenant_id, resource_type, resource_id) DO UPDATE SET
        project_id = EXCLUDED.project_id,
        opportunity_id = EXCLUDED.opportunity_id,
        version = EXCLUDED.version,
        evidence_version = EXCLUDED.evidence_version,
-       policy_epoch = EXCLUDED.policy_epoch,
-       control_epoch = EXCLUDED.control_epoch,
+       policy_epoch = GREATEST(dual_device_decision_resources.policy_epoch, EXCLUDED.policy_epoch),
+       control_epoch = GREATEST(dual_device_decision_resources.control_epoch, EXCLUDED.control_epoch),
        status = EXCLUDED.status,
        effective_executor_id = EXCLUDED.effective_executor_id,
        dispatch_count = EXCLUDED.dispatch_count,
@@ -1698,7 +2072,9 @@ export async function pgUpsertDualDeviceDecisionResource(
        decision_log = EXCLUDED.decision_log,
        conflicts = EXCLUDED.conflicts,
        late_stale_results = EXCLUDED.late_stale_results,
-       updated_at = EXCLUDED.updated_at`,
+       op_replay_cache = dual_device_decision_resources.op_replay_cache || EXCLUDED.op_replay_cache,
+       updated_at = EXCLUDED.updated_at
+     WHERE dual_device_decision_resources.version <= EXCLUDED.version`,
     [
       resource.tenantId,
       resource.resourceType,
@@ -1716,16 +2092,24 @@ export async function pgUpsertDualDeviceDecisionResource(
       JSON.stringify(resource.decisionLog),
       JSON.stringify(resource.conflicts),
       JSON.stringify(resource.lateStaleResults),
+      JSON.stringify(opReplayCache),
       resource.updatedAt,
     ],
   );
+  if (res.rowCount === 0) {
+    throw new DurableVersionConflictError(
+      412,
+      'PRECONDITION_VERSION_MISMATCH',
+      `Stale dual-device decision write rejected for ${resource.resourceId}: durable PG18 version exceeds v${resource.version}`,
+    );
+  }
 }
 
 export async function pgLoadDualDeviceDecisionResources(
-  pool: Pool,
+  pool: PgQueryable,
   tenantId: string,
-): Promise<VersionedDecisionResource[]> {
-  await ensureCorePersistenceSchema(pool);
+): Promise<PersistedDualDeviceDecisionResourceBundle[]> {
+  await ensureSchemaIfPool(pool);
   const res = await pool.query<{
     tenant_id: string;
     resource_type: VersionedDecisionResource['resourceType'];
@@ -1743,39 +2127,121 @@ export async function pgLoadDualDeviceDecisionResources(
     decision_log: VersionedDecisionResource['decisionLog'] | null;
     conflicts: VersionedDecisionResource['conflicts'] | null;
     late_stale_results: VersionedDecisionResource['lateStaleResults'] | null;
+    op_replay_cache: Record<
+      string,
+      { paramsHash: string; result: SubmitDualDeviceDecisionResult }
+    > | null;
     updated_at: Date | string;
   }>(
     `SELECT tenant_id, resource_type, resource_id, project_id, opportunity_id,
             version, evidence_version, policy_epoch, control_epoch, status,
             effective_executor_id, dispatch_count, active_decision,
-            decision_log, conflicts, late_stale_results, updated_at
+            decision_log, conflicts, late_stale_results, op_replay_cache, updated_at
      FROM dual_device_decision_resources
      WHERE tenant_id = $1`,
     [tenantId],
   );
   return res.rows.map((r) => ({
-    tenantId: r.tenant_id,
-    resourceType: r.resource_type,
-    resourceId: r.resource_id,
-    projectId: r.project_id,
-    opportunityId: r.opportunity_id,
-    version: Number(r.version),
-    evidenceVersion: Number(r.evidence_version),
-    policyEpoch: Number(r.policy_epoch),
-    controlEpoch: Number(r.control_epoch),
-    status: r.status,
-    effectiveExecutorId: r.effective_executor_id ?? null,
-    dispatchCount: Number(r.dispatch_count),
-    maxConcurrentDispatches: 1,
-    activeDecision: r.active_decision ?? null,
-    decisionLog: Array.isArray(r.decision_log) ? r.decision_log : [],
-    conflicts: Array.isArray(r.conflicts) ? r.conflicts : [],
-    lateStaleResults: Array.isArray(r.late_stale_results)
-      ? r.late_stale_results
-      : [],
-    updatedAt:
-      r.updated_at instanceof Date
-        ? r.updated_at.toISOString()
-        : new Date(r.updated_at).toISOString(),
+    resource: {
+      tenantId: r.tenant_id,
+      resourceType: r.resource_type,
+      resourceId: r.resource_id,
+      projectId: r.project_id,
+      opportunityId: r.opportunity_id,
+      version: Number(r.version),
+      evidenceVersion: Number(r.evidence_version),
+      policyEpoch: Number(r.policy_epoch),
+      controlEpoch: Number(r.control_epoch),
+      status: r.status,
+      effectiveExecutorId: r.effective_executor_id ?? null,
+      dispatchCount: Number(r.dispatch_count),
+      maxConcurrentDispatches: 1,
+      activeDecision: r.active_decision ?? null,
+      decisionLog: Array.isArray(r.decision_log) ? r.decision_log : [],
+      conflicts: Array.isArray(r.conflicts) ? r.conflicts : [],
+      lateStaleResults: Array.isArray(r.late_stale_results)
+        ? r.late_stale_results
+        : [],
+      updatedAt:
+        r.updated_at instanceof Date
+          ? r.updated_at.toISOString()
+          : new Date(r.updated_at).toISOString(),
+    },
+    opReplayCache:
+      r.op_replay_cache && typeof r.op_replay_cache === 'object'
+        ? r.op_replay_cache
+        : {},
   }));
+}
+
+export interface PersistedCoreSnapshot {
+  controlEpochs: PersistedControlEpochRow[];
+  sessions: PersistedSessionRow[];
+  opportunities: PersistedOpportunityRow[];
+  opportunityEvidence: PersistedOpportunityEvidenceRow[];
+  inboxItems: PersistedInboxRow[];
+  releases: PersistedReleaseRow[];
+  artifacts: PersistedArtifactRow[];
+  artifactReceipts: PersistedArtifactReceiptRow[];
+  drafts: PersistedDeliverableDraftRow[];
+  approvalReceipts: PersistedApprovalReceiptRow[];
+  conversations: PersistedConversationBundle[];
+  idempotencyRows: PersistedIdempotencyRow[];
+  decisionResources: PersistedDualDeviceDecisionResourceBundle[];
+}
+
+/**
+ * P0-D: Single REPEATABLE READ snapshot across ALL core tables so cold-start
+ * hydration never observes torn cross-table state.
+ */
+export async function pgLoadCoreSnapshotRepeatableRead(
+  pool: Pool,
+  tenantId: string,
+): Promise<PersistedCoreSnapshot> {
+  await ensureCorePersistenceSchema(pool);
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY');
+    const controlEpochs = await pgLoadLatestControlEpochs(client, tenantId);
+    const sessions = await pgLoadSessions(client, tenantId);
+    const opportunities = await pgLoadOpportunityStates(client, tenantId);
+    const opportunityEvidence = await pgLoadOpportunityEvidence(client, tenantId);
+    const inboxItems = await pgLoadInboxItems(client, tenantId);
+    const releases = await pgLoadReleases(client, tenantId);
+    const artifacts = await pgLoadArtifacts(client, tenantId);
+    const artifactReceipts = await pgLoadArtifactDownloadReceipts(client, tenantId);
+    const drafts = await pgLoadDeliverableDrafts(client, tenantId);
+    const approvalReceipts = await pgLoadApprovalReceipts(client, tenantId);
+    const conversations = await pgLoadConversations(client, tenantId);
+    const idempotencyRows = await pgLoadCommandIdempotency(client, tenantId);
+    const decisionResources = await pgLoadDualDeviceDecisionResources(
+      client,
+      tenantId,
+    );
+    await client.query('COMMIT');
+    return {
+      controlEpochs,
+      sessions,
+      opportunities,
+      opportunityEvidence,
+      inboxItems,
+      releases,
+      artifacts,
+      artifactReceipts,
+      drafts,
+      approvalReceipts,
+      conversations,
+      idempotencyRows,
+      decisionResources,
+    };
+  } catch (err) {
+    try {
+      await client.query('ROLLBACK');
+    } catch {
+      // ignore rollback error
+    }
+    throw err;
+  } finally {
+    client.release();
+  }
 }

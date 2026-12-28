@@ -11,6 +11,7 @@ import {
   extractIdempotencyKey,
   extractOperationId,
   getRuntimeState,
+  mapCorePersistenceErrorToResponse,
   persistIdempotencyToPg,
   requireAuthContext,
   idempotencyKeyRequiredResponse,
@@ -36,7 +37,13 @@ export async function POST(
 ) {
   const requestId = createRequestId(request);
   const runtime = getRuntimeState();
-  await ensureCoreStateHydratedFromPg(runtime);
+  try {
+    await ensureCoreStateHydratedFromPg(runtime);
+  } catch (err) {
+    const mapped = mapCorePersistenceErrorToResponse(err, requestId);
+    if (mapped) return mapped;
+    throw err;
+  }
   const auth = requireAuthContext(request, requestId, runtime);
   if (!auth.ok) return auth.response;
 
@@ -103,22 +110,14 @@ export async function POST(
     });
   }
 
-  if (idem.kind === 'replay') {
-    return NextResponse.json(idem.record.body, {
-      status: idem.record.status,
-      headers: {
-        'Cache-Control': 'no-store',
-        'X-Idempotency-Replayed': 'true',
-      },
-    });
-  }
-
   const reopenedBytes: Uint8Array =
     body.reopenedContentBase64 !== undefined
       ? new Uint8Array(Buffer.from(body.reopenedContentBase64, 'base64'))
       : new TextEncoder().encode(body.reopenedContentUtf8 ?? '');
 
   // Query authoritative server controlEpoch & session revocation state (NEVER trust client epoch!)
+  // P1-3: Always execute live C01/revocation/release/digest verification BEFORE allowing any
+  // Idempotency-Key replay so a revoked artifact can NEVER replay a stale `verified: true`!
   const entrySnapshot = vault.getEntrySnapshot(id);
   const currentControlEpoch = runtime.controlPlane.getControlEpoch(
     actor.tenantId,
@@ -204,6 +203,16 @@ export async function POST(
       },
       { status: 409, headers: { 'Cache-Control': 'no-store' } },
     );
+  }
+
+  if (idem.kind === 'replay') {
+    return NextResponse.json(idem.record.body, {
+      status: idem.record.status,
+      headers: {
+        'Cache-Control': 'no-store',
+        'X-Idempotency-Replayed': 'true',
+      },
+    });
   }
 
   const response = apiSuccessResponse({

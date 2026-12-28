@@ -21,11 +21,11 @@ import {
   extractIdempotencyKey,
   extractOperationId,
   getRuntimeState,
+  mapCorePersistenceErrorToResponse,
   parseIfMatchVersion,
-  persistConversationToPg,
-  persistIdempotencyToPg,
   requireAuthContext,
   uniformNotFoundResponse,
+  withCorePersistenceTransaction,
 } from '@/http';
 import {
   idempotencyKeyRequiredResponse,
@@ -63,7 +63,13 @@ export async function POST(
 ) {
   const requestId = createRequestId(request);
   const runtime = getRuntimeState();
-  await ensureCoreStateHydratedFromPg(runtime);
+  try {
+    await ensureCoreStateHydratedFromPg(runtime);
+  } catch (err) {
+    const mapped = mapCorePersistenceErrorToResponse(err, requestId);
+    if (mapped) return mapped;
+    throw err;
+  }
   const auth = requireAuthContext(request, requestId, runtime);
   if (!auth.ok) return auth.response;
 
@@ -317,6 +323,17 @@ export async function POST(
   const coordinator = getModelSwitchCoordinator(runtime.conversations);
   engine.hydrateFromThread(thread);
 
+  const coordinatorSnapshot = coordinator.captureConversationSnapshot(id);
+  const engineSnapshot = engine.captureSessionSnapshot(id);
+  const threadSnapshot = {
+    executionMode: thread.executionMode,
+    byosClient: thread.byosClient,
+    selectedModelId: thread.selectedModelId,
+    modePolicy: structuredClone(thread.modePolicy),
+    version: thread.version,
+    updatedAt: thread.updatedAt,
+  };
+
   const policyEpoch = runtime.getTenantPolicyEpoch(actor.tenantId);
   const controlEpoch = runtime.controlPlane.getControlEpoch(
     actor.tenantId,
@@ -418,11 +435,12 @@ export async function POST(
           ).thread;
 
     if (!runtime.canAccessConversation(actor.actorId, latestThread)) {
+      runtime.conversations.restoreThreadSelectionSnapshot(id, threadSnapshot);
+      coordinator.restoreConversationSnapshot(id, coordinatorSnapshot);
+      engine.restoreSessionSnapshot(id, engineSnapshot);
       releaseInFlight();
       return uniformNotFoundResponse(requestId);
     }
-
-    await persistConversationToPg(runtime, latestThread);
 
     const response = apiSuccessResponse({
       status: 200,
@@ -467,11 +485,30 @@ export async function POST(
       etagVersion: latestThread.version,
       createdAt: new Date().toISOString(),
     };
-    runtime.recordIdempotency(idemRec);
-    await persistIdempotencyToPg(runtime, idemRec);
 
+    // P1-5: Persist conversation (including preservedSnapshots) + idempotency in ONE atomic PG18 transaction
+    await withCorePersistenceTransaction(runtime, async (tx) => {
+      await tx.upsertConversation(latestThread);
+      await tx.upsertIdempotency(idemRec);
+    });
+
+    runtime.recordIdempotency(idemRec);
     return response;
   } catch (err) {
+    // P1-5: Roll back thread, coordinator, AND multi-turn engine state atomically on ANY error!
+    runtime.conversations.restoreThreadSelectionSnapshot(id, threadSnapshot);
+    coordinator.restoreConversationSnapshot(id, coordinatorSnapshot);
+    engine.restoreSessionSnapshot(id, engineSnapshot);
+
+    const mappedCore = mapCorePersistenceErrorToResponse(
+      err,
+      requestId,
+      operationId,
+    );
+    if (mappedCore) {
+      releaseInFlight();
+      return mappedCore;
+    }
     const domainErr = err instanceof ConversationDomainError ? err : null;
     const errObj =
       err && typeof err === 'object' ? (err as Record<string, unknown>) : null;

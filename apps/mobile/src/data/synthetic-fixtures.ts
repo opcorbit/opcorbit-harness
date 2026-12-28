@@ -113,6 +113,8 @@ export interface InboxApprovalItem {
   summary: string;
   actionKind: InboxActionKind;
   version: number;
+  /** Independent server inbox notification sourceVersion for POST /api/v1/inbox/:inboxId/read If-Match (never overwritten by draftVersion!) */
+  inboxSourceVersion?: number;
   /** Target deliverable draft version for If-Match when distinct from inbox sourceVersion */
   draftVersion?: number;
   policyEpoch: number;

@@ -981,9 +981,10 @@ describe('Role U + Y-R0 — Hardened /api/v1 Auth, C01 Control Plane, G05 404, M
     );
     expect((await listHandoffs.json()).data.count).toBe(1);
 
-    // Inbox read-does-not-close guard ("已读不代签")
+    // Re-authenticate after tighten C01 control-epoch bump before testing inbox read-does-not-close guard ("已读不代签")
+    const freshApproverCookie = (await loginSignedCookie('approver_a')).cookiePair;
     const inboxRes = await getInbox(
-      makeRequest('/api/v1/inbox', { cookie: approverCookie }),
+      makeRequest('/api/v1/inbox', { cookie: freshApproverCookie }),
     );
     const inboxJson = await inboxRes.json();
     expect(inboxJson.data.items).toHaveLength(1);
@@ -992,7 +993,7 @@ describe('Role U + Y-R0 — Hardened /api/v1 Auth, C01 Control Plane, G05 404, M
     const readRes = await postInboxRead(
       makeRequest(`/api/v1/inbox/${inboxId}/read`, {
         method: 'POST',
-        cookie: approverCookie,
+        cookie: freshApproverCookie,
         headers: {
           'if-match': '"v1"',
           'idempotency-key': 'idem_inbox_read_01',

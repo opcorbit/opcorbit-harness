@@ -7,6 +7,7 @@ export interface DeliverableOpportunityView {
   title: string;
   evidenceVersion: number;
   policyEpoch: number;
+  controlEpoch?: number;
   buyerVerified: boolean;
   missingBlockingDescription: string | null;
   defaultServiceName: string;
@@ -42,6 +43,7 @@ export interface ServerSessionActorView {
 
 export interface ServerApprovalDecisionView {
   decisionId: string;
+  receiptId: string | null;
   reviewerActorId: string;
   approverActorId: string;
   sodMode: 'two_person' | 'single_person_self_review';

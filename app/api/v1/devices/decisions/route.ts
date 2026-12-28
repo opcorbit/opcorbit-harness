@@ -8,19 +8,20 @@ import {
 import { getDeliverableStore } from '@/domain/marketing';
 import { constantTimeSha256Equals } from '@/domain/releases';
 import {
-  CorePersistenceUnavailableError,
   apiErrorResponse,
   apiSuccessResponse,
   buildDefaultMeta,
+  computeCanonicalParamsHash,
   createRequestId,
   ensureCoreStateHydratedFromPg,
   extractIdempotencyKey,
   extractOperationId,
   getRuntimeState,
+  mapCorePersistenceErrorToResponse,
   parseIfMatchVersion,
-  persistDualDeviceDecisionResourceToPg,
   requireAuthContext,
   uniformNotFoundResponse,
+  withCorePersistenceTransaction,
 } from '@/http';
 
 export const dynamic = 'force-dynamic';
@@ -84,7 +85,13 @@ const DecisionPostBodySchema = z.discriminatedUnion('kind', [
 export async function GET(request: Request) {
   const requestId = createRequestId(request);
   const runtime = getRuntimeState();
-  await ensureCoreStateHydratedFromPg(runtime);
+  try {
+    await ensureCoreStateHydratedFromPg(runtime);
+  } catch (err) {
+    const mapped = mapCorePersistenceErrorToResponse(err, requestId);
+    if (mapped) return mapped;
+    throw err;
+  }
   const auth = requireAuthContext(request, requestId, runtime);
   if (!auth.ok) return auth.response;
 
@@ -152,11 +159,17 @@ export async function GET(request: Request) {
 export async function POST(request: Request) {
   const requestId = createRequestId(request);
   const runtime = getRuntimeState();
-  await ensureCoreStateHydratedFromPg(runtime);
+  try {
+    await ensureCoreStateHydratedFromPg(runtime);
+  } catch (err) {
+    const mapped = mapCorePersistenceErrorToResponse(err, requestId);
+    if (mapped) return mapped;
+    throw err;
+  }
   const auth = requireAuthContext(request, requestId, runtime);
   if (!auth.ok) return auth.response;
 
-  const { actor } = auth.context;
+  const { actor, session } = auth.context;
   const deviceService = getDeviceTrustService();
 
   let rawBody: unknown;
@@ -176,7 +189,8 @@ export async function POST(request: Request) {
     return apiErrorResponse({
       status: 422,
       code: 'UNPROCESSABLE_MISSING_EVIDENCE_OR_GRAPH',
-      message: parsed.error.issues[0]?.message ?? 'Invalid dual-device decision payload',
+      message:
+        parsed.error.issues[0]?.message ?? 'Invalid dual-device decision payload',
       requestId,
     });
   }
@@ -186,6 +200,11 @@ export async function POST(request: Request) {
   }
 
   if (parsed.data.kind === 'evidence_revision') {
+    const prevSnap = deviceService.captureResourceSnapshot(
+      actor.tenantId,
+      parsed.data.resourceType,
+      parsed.data.resourceId,
+    );
     try {
       const updated = deviceService.invalidateResourceOnEvidenceRevision({
         tenantId: actor.tenantId,
@@ -194,7 +213,16 @@ export async function POST(request: Request) {
         actorId: actor.actorId,
         reason: parsed.data.reason,
       });
-      await persistDualDeviceDecisionResourceToPg(runtime, updated);
+      await withCorePersistenceTransaction(runtime, async (tx) => {
+        await tx.upsertDualDeviceDecisionResource(
+          updated,
+          deviceService.exportReplayCacheForResource(
+            actor.tenantId,
+            updated.resourceType,
+            updated.resourceId,
+          ),
+        );
+      });
       return apiSuccessResponse({
         requestId,
         etagVersion: updated.version,
@@ -209,6 +237,14 @@ export async function POST(request: Request) {
         },
       });
     } catch (err) {
+      deviceService.restoreResourceSnapshot(
+        actor.tenantId,
+        parsed.data.resourceType,
+        parsed.data.resourceId,
+        prevSnap,
+      );
+      const mapped = mapCorePersistenceErrorToResponse(err, requestId);
+      if (mapped) return mapped;
       if (err instanceof DeviceTrustPolicyError && err.httpStatus === 404) {
         return uniformNotFoundResponse(requestId);
       }
@@ -223,6 +259,11 @@ export async function POST(request: Request) {
   }
 
   if (parsed.data.kind === 'late_result') {
+    const prevSnap = deviceService.captureResourceSnapshot(
+      actor.tenantId,
+      parsed.data.resourceType,
+      parsed.data.resourceId,
+    );
     try {
       const quarantined = deviceService.recordLateStaleResult({
         tenantId: actor.tenantId,
@@ -233,7 +274,16 @@ export async function POST(request: Request) {
         reportedForVersion: parsed.data.reportedForVersion,
         payloadSummary: parsed.data.payloadSummary,
       });
-      await persistDualDeviceDecisionResourceToPg(runtime, quarantined.resource);
+      await withCorePersistenceTransaction(runtime, async (tx) => {
+        await tx.upsertDualDeviceDecisionResource(
+          quarantined.resource,
+          deviceService.exportReplayCacheForResource(
+            actor.tenantId,
+            quarantined.resource.resourceType,
+            quarantined.resource.resourceId,
+          ),
+        );
+      });
       return apiSuccessResponse({
         requestId,
         etagVersion: quarantined.resource.version,
@@ -246,6 +296,14 @@ export async function POST(request: Request) {
         data: quarantined,
       });
     } catch (err) {
+      deviceService.restoreResourceSnapshot(
+        actor.tenantId,
+        parsed.data.resourceType,
+        parsed.data.resourceId,
+        prevSnap,
+      );
+      const mapped = mapCorePersistenceErrorToResponse(err, requestId);
+      if (mapped) return mapped;
       if (err instanceof DeviceTrustPolicyError && err.httpStatus === 404) {
         return uniformNotFoundResponse(requestId);
       }
@@ -285,7 +343,8 @@ export async function POST(request: Request) {
     return apiErrorResponse({
       status: 412,
       code: 'PRECONDITION_VERSION_MISMATCH',
-      message: 'If-Match version header or expectedIfMatchVersion is required for F08 decisions',
+      message:
+        'If-Match version header or expectedIfMatchVersion is required for F08 decisions',
       requestId,
       operationId,
     });
@@ -340,21 +399,111 @@ export async function POST(request: Request) {
     }
   }
 
-  // C01 fail-closed revocation check before committing decision
+  // P0-B + P1-4: Check & reserve command idempotency in-flight when Idempotency-Key is supplied
+  const scope = `devices:decisions:${parsed.data.resourceType}:${parsed.data.resourceId}`;
+  const paramsHash = computeCanonicalParamsHash({
+    resourceType: parsed.data.resourceType,
+    resourceId: parsed.data.resourceId,
+    action: parsed.data.action,
+    deviceId: parsed.data.deviceId,
+    expectedVersion,
+    expectedRenderedSha256: parsed.data.expectedRenderedSha256 ?? null,
+    reason: parsed.data.reason ?? null,
+    reassignToExecutorId: parsed.data.reassignToExecutorId ?? null,
+  });
+
+  if (idempotencyKey) {
+    const reserved = runtime.reserveIdempotencyInFlight({
+      tenantId: actor.tenantId,
+      actorId: actor.actorId,
+      scope,
+      idempotencyKey,
+      operationId,
+      paramsHash,
+      expectedVersion,
+    });
+    if (reserved.kind === 'version_mismatch') {
+      return apiErrorResponse({
+        status: 412,
+        code: 'PRECONDITION_VERSION_MISMATCH',
+        message: reserved.reason,
+        requestId,
+        operationId,
+      });
+    }
+    if (reserved.kind === 'conflict') {
+      return apiErrorResponse({
+        status: 409,
+        code: 'CONFLICT_PARAMS_OR_INVALIDATED',
+        message: reserved.reason,
+        requestId,
+        operationId,
+      });
+    }
+    if (reserved.kind === 'replay') {
+      const replayBody = structuredClone(reserved.record.body) as Record<
+        string,
+        unknown
+      >;
+      if (
+        replayBody.data &&
+        typeof replayBody.data === 'object' &&
+        !Array.isArray(replayBody.data)
+      ) {
+        (replayBody.data as Record<string, unknown>).replayed = true;
+      }
+      return new Response(JSON.stringify(replayBody), {
+        status: reserved.record.status,
+        headers: {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Cache-Control': 'no-store',
+          'X-Idempotency-Replayed': 'true',
+          'x-request-id': requestId,
+        },
+      });
+    }
+  }
+
+  const releaseInFlight = () => {
+    if (idempotencyKey) {
+      runtime.releaseIdempotencyInFlight({
+        tenantId: actor.tenantId,
+        actorId: actor.actorId,
+        scope,
+        idempotencyKey,
+        operationId,
+      });
+    }
+  };
+
+  // P0-C: Strict C01 fail-closed epoch binding (NEVER fall back to live currentControlEpoch!)
+  const existingResource = deviceService.getResource(
+    actor.tenantId,
+    parsed.data.resourceType,
+    parsed.data.resourceId,
+  );
+  const boundFallbackControlEpoch =
+    existingResource && session?.controlEpoch !== undefined
+      ? Math.min(existingResource.controlEpoch, session.controlEpoch)
+      : (existingResource?.controlEpoch ?? session?.controlEpoch ?? 1);
+  const effectiveExpectedControlEpoch =
+    parsed.data.expectedControlEpoch ?? boundFallbackControlEpoch;
+
   try {
     runtime.assertMutationAllowedSync(
       actor.tenantId,
       null,
-      parsed.data.expectedControlEpoch,
+      effectiveExpectedControlEpoch,
     );
     if (parsed.data.opportunityId) {
       runtime.assertMutationAllowedSync(
         actor.tenantId,
         parsed.data.opportunityId,
-        parsed.data.expectedControlEpoch,
+        effectiveExpectedControlEpoch,
       );
     }
   } catch (err) {
+    releaseInFlight();
     if (err instanceof ControlRevocationError) {
       return apiErrorResponse({
         status: 409,
@@ -384,6 +533,12 @@ export async function POST(request: Request) {
     parsed.data.deviceToken ??
     request.headers.get('x-opcorbit-device-token')?.trim();
 
+  const prevSnap = deviceService.captureResourceSnapshot(
+    actor.tenantId,
+    parsed.data.resourceType,
+    parsed.data.resourceId,
+  );
+
   const result = deviceService.submitDualDeviceDecision({
     resourceType: parsed.data.resourceType,
     resourceId: parsed.data.resourceId,
@@ -399,12 +554,13 @@ export async function POST(request: Request) {
     idempotencyKey,
     expectedIfMatchVersion: expectedVersion,
     expectedPolicyEpoch: parsed.data.expectedPolicyEpoch,
-    expectedControlEpoch: parsed.data.expectedControlEpoch,
+    expectedControlEpoch: effectiveExpectedControlEpoch,
     reason: parsed.data.reason,
     reassignToExecutorId: parsed.data.reassignToExecutorId,
   });
 
   if (!result.committed) {
+    releaseInFlight();
     if (result.httpStatus === 401) {
       return apiErrorResponse({
         status: 401,
@@ -428,26 +584,11 @@ export async function POST(request: Request) {
     });
   }
 
-  try {
-    await persistDualDeviceDecisionResourceToPg(runtime, result.resource);
-  } catch (err) {
-    if (err instanceof CorePersistenceUnavailableError) {
-      return apiErrorResponse({
-        status: 503,
-        code: 'CHANNEL_UNAVAILABLE_NO_FALLBACK',
-        message: err.message,
-        requestId,
-        operationId,
-      });
-    }
-    throw err;
-  }
-
   const approvalSigned =
     result.decision.action === 'approve' &&
     result.resource.status === 'approved';
   const serverReceipt = {
-    receiptId: result.decision.decisionId,
+    receiptId: `dec_rcpt_${result.decision.decisionId}`,
     decisionId: result.decision.decisionId,
     tenantId: result.resource.tenantId,
     projectId: result.resource.projectId,
@@ -466,7 +607,7 @@ export async function POST(request: Request) {
     recordedAt: result.decision.committedAt,
   };
 
-  return apiSuccessResponse({
+  const response = apiSuccessResponse({
     requestId,
     operationId,
     etagVersion: result.resource.version,
@@ -487,4 +628,70 @@ export async function POST(request: Request) {
     },
     headers: result.replayed ? { 'X-Idempotency-Replayed': 'true' } : undefined,
   });
+
+  // P0-B + P1-4: Skip DB overwrite on replay; otherwise persist resource + opReplayCache + command_idempotency atomically!
+  if (!result.replayed) {
+    const clonedBody = (await response.clone().json()) as Record<string, unknown>;
+    const idemRec = idempotencyKey
+      ? {
+          tenantId: actor.tenantId,
+          actorId: actor.actorId,
+          scope,
+          idempotencyKey,
+          operationId,
+          paramsHash,
+          expectedVersion,
+          outcomeStatus: 'completed' as const,
+          status: 200,
+          body: clonedBody,
+          etagVersion: result.resource.version,
+          createdAt: result.decision.committedAt,
+        }
+      : null;
+
+    try {
+      await withCorePersistenceTransaction(runtime, async (tx) => {
+        await tx.assertDualDeviceDecisionMutable(
+          actor.tenantId,
+          result.resource.resourceType,
+          result.resource.resourceId,
+          expectedVersion,
+        );
+        await tx.upsertDualDeviceDecisionResource(
+          result.resource,
+          deviceService.exportReplayCacheForResource(
+            actor.tenantId,
+            result.resource.resourceType,
+            result.resource.resourceId,
+          ),
+        );
+        if (idemRec) {
+          await tx.upsertIdempotency(idemRec);
+        }
+      });
+    } catch (err) {
+      deviceService.restoreResourceSnapshot(
+        actor.tenantId,
+        parsed.data.resourceType,
+        parsed.data.resourceId,
+        prevSnap,
+      );
+      releaseInFlight();
+      const mapped = mapCorePersistenceErrorToResponse(
+        err,
+        requestId,
+        operationId,
+      );
+      if (mapped) return mapped;
+      throw err;
+    }
+
+    if (idemRec) {
+      runtime.recordIdempotency(idemRec);
+    }
+  } else {
+    releaseInFlight();
+  }
+
+  return response;
 }

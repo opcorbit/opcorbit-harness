@@ -345,6 +345,7 @@ export async function requestServerJson(
 
 const ServerApprovalDecisionSchema = z.object({
   decisionId: z.string().min(6).max(128),
+  receiptId: z.string().min(6).max(128).optional(),
   reviewerActorId: z.string().min(3).max(64),
   approverActorId: z.string().min(3).max(64),
   sodMode: z.enum(['two_person', 'single_person_self_review']),
@@ -466,6 +467,7 @@ const OpportunitiesGetEnvelopeSchema = z.object({
         title: z.string(),
         evidenceVersion: z.number().int().positive(),
         policyEpoch: z.number().int().nonnegative(),
+        controlEpoch: z.number().int().positive().optional(),
         buyerVerified: z.boolean(),
         missingEvidence: z
           .array(
@@ -506,14 +508,13 @@ const ApproveSuccessEnvelopeSchema = z.object({
   ok: z.literal(true),
   requestId: z.string().optional(),
   data: z.object({
+    approvalSigned: z.literal(true),
     deliverable: ServerManagedDraftSchema,
     externalMessagesSent: z.literal(0).optional(),
-    serverReceipt: z
-      .object({
-        receiptId: z.string().min(6),
-        signature: z.string().min(6).optional(),
-      })
-      .optional(),
+    serverReceipt: z.object({
+      receiptId: z.string().min(6),
+      signature: z.string().min(6).optional(),
+    }),
   }),
 });
 
@@ -591,6 +592,7 @@ export function mapServerDraftToView(
     raw.approvalDecision
       ? {
           decisionId: raw.approvalDecision.decisionId,
+          receiptId: raw.approvalDecision.receiptId?.trim() || null,
           reviewerActorId: raw.approvalDecision.reviewerActorId,
           approverActorId: raw.approvalDecision.approverActorId,
           sodMode: raw.approvalDecision.sodMode,
@@ -730,8 +732,22 @@ export function validateApprovalResponsePayload(params: {
     };
   }
 
-  const receiptId =
-    serverReceipt?.receiptId?.trim() || decision.decisionId.trim();
+  const receiptId = serverReceipt.receiptId.trim();
+  if (
+    receiptId.length < 6 ||
+    (decision.receiptId && decision.receiptId.trim() !== receiptId)
+  ) {
+    return {
+      ok: false,
+      kind: 'missing_receipt',
+      status: 200,
+      code: 'MISSING_SERVER_APPROVAL_RECEIPT',
+      message:
+        '服务端响应缺少一致的 serverReceipt.receiptId，拒绝用 decisionId 冒充持久化回执。',
+      requestId: parsed.data.requestId ?? null,
+      clearClientCache: false,
+    };
+  }
 
   return {
     ok: true,
@@ -813,6 +829,11 @@ export async function fetchDeliverablesServerSnapshot(opts?: {
         title: opp.title,
         evidenceVersion: opp.evidenceVersion,
         policyEpoch: opp.policyEpoch,
+        controlEpoch:
+          opp.controlEpoch ??
+          parsedSession.data.data.session?.controlEpoch ??
+          parsedSession.data.meta?.controlEpoch ??
+          1,
         buyerVerified: opp.buyerVerified,
         missingBlockingDescription: blocking?.description ?? null,
         defaultServiceName:
@@ -858,6 +879,7 @@ export async function submitDeliverableApproval(params: {
   draft: DeliverableDraftView;
   currentActorId: string;
   releaseApproverActorId: string;
+  expectedControlEpoch?: number;
   singlePersonMode: boolean;
   singlePersonOptInAt: string | null;
   stage1: ApprovalStageConfirmation | null;
@@ -914,7 +936,11 @@ export async function submitDeliverableApproval(params: {
         operationId,
         projectId: params.draft.projectId,
         opportunityId: params.draft.opportunityId,
+        expectedPolicyEpoch: params.draft.policyEpoch,
         policyEpoch: params.draft.policyEpoch,
+        ...(params.expectedControlEpoch !== undefined
+          ? { expectedControlEpoch: params.expectedControlEpoch }
+          : {}),
         evidenceVersion: params.draft.evidenceVersion,
         expectedRenderedSha256: params.draft.renderedSha256,
         ifMatchVersion: params.draft.version,
@@ -994,12 +1020,15 @@ export async function submitDeliverableApproval(params: {
   }
 
   const rereadDraft = parsedReread.data.data.deliverable;
+  const rereadReceiptId = rereadDraft.approvalDecision?.receiptId?.trim() || null;
   if (
     rereadDraft.record.status !== 'approved_internal_only' ||
     rereadDraft.record.version !== params.draft.version ||
     rereadDraft.record.renderedSha256 !== params.draft.renderedSha256 ||
     !rereadDraft.approvalDecision ||
-    rereadDraft.approvalDecision.decisionId.trim().length < 6
+    rereadDraft.approvalDecision.decisionId.trim().length < 6 ||
+    !rereadReceiptId ||
+    rereadReceiptId !== validatedWrite.receiptId
   ) {
     return {
       ok: false,
@@ -1007,7 +1036,7 @@ export async function submitDeliverableApproval(params: {
       status: rereadRes.status,
       code: 'POST_APPROVAL_STATE_NOT_PERSISTED',
       message:
-        '服务端重读结果未确认已批准落库状态或缺少审批回执号，已保持未批状态。',
+        '服务端重读结果未确认已批准落库状态或 serverReceipt.receiptId 不一致，已保持未批状态。',
       requestId: parsedReread.data.requestId ?? validatedWrite.requestId,
       clearClientCache: false,
     };
@@ -1272,6 +1301,7 @@ export async function submitIssueReleaseAndGenerateDraft(params: {
       checklist: params.checklist,
       purpose: 'release_issue_03_to_04',
       expectedEvidenceVersion: params.opportunity.evidenceVersion,
+      expectedControlEpoch: params.opportunity.controlEpoch ?? 1,
       reviewerActorId: params.singlePersonMode
         ? params.currentActor.actorId
         : params.reviewerActorId,

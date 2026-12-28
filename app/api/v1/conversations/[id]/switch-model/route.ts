@@ -20,11 +20,11 @@ import {
   extractIdempotencyKey,
   extractOperationId,
   getRuntimeState,
+  mapCorePersistenceErrorToResponse,
   parseIfMatchVersion,
-  persistConversationToPg,
-  persistIdempotencyToPg,
   requireAuthContext,
   uniformNotFoundResponse,
+  withCorePersistenceTransaction,
 } from '@/http';
 import {
   idempotencyKeyRequiredResponse,
@@ -73,7 +73,13 @@ export async function GET(
 ) {
   const requestId = createRequestId(request);
   const runtime = getRuntimeState();
-  await ensureCoreStateHydratedFromPg(runtime);
+  try {
+    await ensureCoreStateHydratedFromPg(runtime);
+  } catch (err) {
+    const mapped = mapCorePersistenceErrorToResponse(err, requestId);
+    if (mapped) return mapped;
+    throw err;
+  }
   const auth = requireAuthContext(request, requestId, runtime);
   if (!auth.ok) return auth.response;
 
@@ -124,7 +130,13 @@ export async function POST(
 ) {
   const requestId = createRequestId(request);
   const runtime = getRuntimeState();
-  await ensureCoreStateHydratedFromPg(runtime);
+  try {
+    await ensureCoreStateHydratedFromPg(runtime);
+  } catch (err) {
+    const mapped = mapCorePersistenceErrorToResponse(err, requestId);
+    if (mapped) return mapped;
+    throw err;
+  }
   const auth = requireAuthContext(request, requestId, runtime);
   if (!auth.ok) return auth.response;
 
@@ -212,6 +224,7 @@ export async function POST(
     byosClient: parsed.data.byosClient ?? null,
     connectionId: parsed.data.connectionId ?? null,
     reauthConfirmed: parsed.data.reauthConfirmed,
+    isRerunExecution: parsed.data.isRerunExecution,
     recordLeafReceipt: parsed.data.recordLeafReceipt ?? null,
   });
 
@@ -343,8 +356,17 @@ export async function POST(
     thread,
   });
 
-  // P0-B + D06: Snapshot coordinator state so ANY failure (409/422/503/revocation) rolls back atomically!
+  // P0-B + D06 + P1-5: Snapshot BOTH coordinator AND thread state so ANY failure (403/409/422/503)
+  // rolls back BOTH in-memory structures atomically!
   const coordinatorSnapshot = coordinator.captureConversationSnapshot(id);
+  const threadSnapshot = {
+    executionMode: thread.executionMode,
+    byosClient: thread.byosClient,
+    selectedModelId: thread.selectedModelId,
+    modePolicy: structuredClone(thread.modePolicy),
+    version: thread.version,
+    updatedAt: thread.updatedAt,
+  };
 
   try {
     // R0-05b: Upfront bound revocation & session/access gate before ANY coordinator mutation
@@ -410,6 +432,7 @@ export async function POST(
     });
 
     if (!runtime.canAccessConversation(actor.actorId, synced.thread)) {
+      runtime.conversations.restoreThreadSelectionSnapshot(id, threadSnapshot);
       coordinator.restoreConversationSnapshot(id, coordinatorSnapshot);
       releaseInFlight();
       return uniformNotFoundResponse(requestId);
@@ -439,8 +462,6 @@ export async function POST(
         controlEpoch,
       });
     }
-
-    await persistConversationToPg(runtime, synced.thread);
 
     const response = apiSuccessResponse({
       status: 200,
@@ -484,14 +505,27 @@ export async function POST(
       etagVersion: synced.thread.version,
       createdAt: new Date().toISOString(),
     };
-    runtime.recordIdempotency(idemRec);
-    await persistIdempotencyToPg(runtime, idemRec);
 
+    // P1-5: Persist conversation + idempotency in ONE single PostgreSQL 18 transaction
+    await withCorePersistenceTransaction(runtime, async (tx) => {
+      await tx.upsertConversation(synced.thread);
+      await tx.upsertIdempotency(idemRec);
+    });
+
+    runtime.recordIdempotency(idemRec);
     return response;
   } catch (err) {
-    // P0-B + D06: Always roll back coordinator state so thread & coordinator stay 100% atomic!
+    // P0-B + D06 + P1-5: Always roll back BOTH thread AND coordinator state atomically!
+    runtime.conversations.restoreThreadSelectionSnapshot(id, threadSnapshot);
     coordinator.restoreConversationSnapshot(id, coordinatorSnapshot);
     releaseInFlight();
+
+    const mappedCore = mapCorePersistenceErrorToResponse(
+      err,
+      requestId,
+      operationId,
+    );
+    if (mappedCore) return mappedCore;
 
     const domainErr = err instanceof ConversationDomainError ? err : null;
     const switchErr = err instanceof ModelSwitchError ? err : null;

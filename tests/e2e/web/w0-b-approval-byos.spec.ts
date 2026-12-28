@@ -196,6 +196,29 @@ test.describe('W0-B Regression: Real Server Approval Persistence (R0-01) & Stick
       expect(approveReqBody['ifMatchVersion']).toBe(
         createdJson.data.deliverable.record.version,
       );
+      expect(typeof approveReqBody['expectedControlEpoch']).toBe('number');
+      expect(Number(approveReqBody['expectedControlEpoch'])).toBeGreaterThanOrEqual(
+        1,
+      );
+
+      const approvePostJson = (await approvePostRes.json()) as {
+        data: {
+          approvalSigned?: boolean;
+          serverReceipt?: { receiptId?: string };
+          deliverable?: {
+            approvalDecision?: { decisionId?: string; receiptId?: string };
+          };
+        };
+      };
+      expect(approvePostJson.data.approvalSigned).toBe(true);
+      const expectedReceiptId = approvePostJson.data.serverReceipt?.receiptId;
+      expect(expectedReceiptId).toBeTruthy();
+      expect(expectedReceiptId).not.toBe(
+        approvePostJson.data.deliverable?.approvalDecision?.decisionId,
+      );
+      expect(approvePostJson.data.deliverable?.approvalDecision?.receiptId).toBe(
+        expectedReceiptId,
+      );
 
       const rereadRes = await rereadGetPromise;
       expect(rereadRes.status()).toBe(200);
@@ -205,12 +228,9 @@ test.describe('W0-B Regression: Real Server Approval Persistence (R0-01) & Stick
         'approved_internal_only',
       );
       await expect(page.getByTestId('approval-success-banner')).toBeVisible();
-      const receiptText = await page
-        .getByTestId('approval-server-receipt-id')
-        .innerText();
-      const receiptMatch = receiptText.match(/dec_[a-z0-9_-]+/i);
-      expect(receiptMatch).not.toBeNull();
-      const serverDecisionId = receiptMatch![0];
+      await expect(page.getByTestId('approval-server-receipt-id')).toContainText(
+        expectedReceiptId!,
+      );
 
       const shotApprovedPath = path.join(tmpDir, '02-approved-persisted.png');
       await page.screenshot({ path: shotApprovedPath, fullPage: false });
@@ -218,7 +238,7 @@ test.describe('W0-B Regression: Real Server Approval Persistence (R0-01) & Stick
         sha256File(shotPendingPath),
       );
 
-      // Full page reload MUST preserve approved status and exact server receipt from backend
+      // Full page reload MUST preserve approved status and exact server receiptId from backend
       await page.reload({ waitUntil: 'networkidle' });
       await expect(page.getByText('服务端实时落库')).toBeVisible();
       await expect(page.getByTestId('active-draft-card')).toHaveAttribute(
@@ -231,7 +251,7 @@ test.describe('W0-B Regression: Real Server Approval Persistence (R0-01) & Stick
       );
       await expect(page.getByTestId('approval-success-banner')).toBeVisible();
       await expect(page.getByTestId('approval-server-receipt-id')).toContainText(
-        serverDecisionId,
+        expectedReceiptId!,
       );
 
       // Real server download receipt + real server reopen verification

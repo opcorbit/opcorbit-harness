@@ -13,7 +13,9 @@ ALTER TABLE sessions
 DO $$
 BEGIN
   IF NOT EXISTS (
-    SELECT 1 FROM pg_constraint WHERE conname = 'sessions_explicit_auth_mode_chk'
+    SELECT 1 FROM pg_constraint
+    WHERE conname = 'sessions_explicit_auth_mode_chk'
+      AND conrelid = 'sessions'::regclass
   ) THEN
     ALTER TABLE sessions
       ADD CONSTRAINT sessions_explicit_auth_mode_chk
@@ -67,7 +69,9 @@ ALTER TABLE inbox_items
 DO $$
 BEGIN
   IF NOT EXISTS (
-    SELECT 1 FROM pg_constraint WHERE conname = 'inbox_items_read_never_signs_chk'
+    SELECT 1 FROM pg_constraint
+    WHERE conname = 'inbox_items_read_never_signs_chk'
+      AND conrelid = 'inbox_items'::regclass
   ) THEN
     ALTER TABLE inbox_items
       ADD CONSTRAINT inbox_items_read_never_signs_chk
@@ -180,6 +184,7 @@ CREATE TABLE IF NOT EXISTS dual_device_decision_resources (
   decision_log JSONB NOT NULL DEFAULT '[]'::jsonb,
   conflicts JSONB NOT NULL DEFAULT '[]'::jsonb,
   late_stale_results JSONB NOT NULL DEFAULT '[]'::jsonb,
+  op_replay_cache JSONB NOT NULL DEFAULT '{}'::jsonb,
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   PRIMARY KEY (tenant_id, resource_type, resource_id),
   CONSTRAINT dual_device_decision_resource_type_chk

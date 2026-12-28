@@ -47,7 +47,9 @@ export {
 } from './runtime-state';
 export {
   CorePersistenceUnavailableError,
+  DurableVersionConflictError,
   ensureCoreStateHydratedFromPg,
+  mapCorePersistenceErrorToResponse,
   persistApprovalReceiptToPg,
   persistArtifactReceiptToPg,
   persistArtifactToPg,
@@ -61,6 +63,8 @@ export {
   persistReleaseToPg,
   persistSessionToPg,
   resolveCorePersistencePool,
+  withCorePersistenceTransaction,
+  type CorePersistenceTx,
 } from './core-persistence';
 export {
   SseBus,

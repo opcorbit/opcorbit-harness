@@ -1,7 +1,6 @@
 import { NextResponse } from 'next/server';
 import { ControlRevocationError } from '@/control-plane/epoch-memory';
 import {
-  CorePersistenceUnavailableError,
   apiErrorResponse,
   apiSuccessResponse,
   buildDefaultMeta,
@@ -11,11 +10,11 @@ import {
   extractIdempotencyKey,
   extractOperationId,
   getRuntimeState,
+  mapCorePersistenceErrorToResponse,
   parseIfMatchVersion,
-  persistIdempotencyToPg,
-  persistInboxItemToPg,
   requireAuthContext,
   uniformNotFoundResponse,
+  withCorePersistenceTransaction,
 } from '@/http';
 import {
   idempotencyKeyRequiredResponse,
@@ -30,7 +29,13 @@ export async function POST(
 ) {
   const requestId = createRequestId(request);
   const runtime = getRuntimeState();
-  await ensureCoreStateHydratedFromPg(runtime);
+  try {
+    await ensureCoreStateHydratedFromPg(runtime);
+  } catch (err) {
+    const mapped = mapCorePersistenceErrorToResponse(err, requestId);
+    if (mapped) return mapped;
+    throw err;
+  }
   const auth = requireAuthContext(request, requestId, runtime);
   if (!auth.ok) return auth.response;
 
@@ -53,40 +58,7 @@ export async function POST(
     action: 'mark_read',
   });
 
-  if (idempotencyKey) {
-    const idem = runtime.checkIdempotency({
-      tenantId: actor.tenantId,
-      actorId: actor.actorId,
-      scope,
-      idempotencyKey,
-      operationId,
-      paramsHash,
-    });
-    if (idem.kind === 'conflict') {
-      return apiErrorResponse({
-        status: 409,
-        code: 'CONFLICT_PARAMS_OR_INVALIDATED',
-        message: idem.reason,
-        requestId,
-        operationId,
-      });
-    }
-    if (idem.kind === 'replay') {
-      return NextResponse.json(idem.record.body, {
-        status: idem.record.status,
-        headers: {
-          'Cache-Control': 'no-store',
-          'X-Idempotency-Replayed': 'true',
-          'x-request-id': requestId,
-          ...(idem.record.etagVersion !== undefined
-            ? { ETag: `"v${idem.record.etagVersion}"` }
-            : {}),
-        },
-      });
-    }
-  }
-
-  // P1-7: Unconditional mandatory If-Match (412)
+  // P1-3 + P1-7: Validate mandatory If-Match AND C01 revocation BEFORE allowing idempotency replay!
   const ifMatch = parseIfMatchVersion(request.headers.get('if-match'));
   if (ifMatch.state === 'missing') {
     return preconditionRequiredResponse(
@@ -114,9 +86,13 @@ export async function POST(
     );
   }
 
-  // C01 fail-closed check before mutating read state
+  // C01 fail-closed check BEFORE replay or mutating read state
   try {
-    runtime.assertMutationAllowedSync(actor.tenantId, null);
+    runtime.assertMutationAllowedSync(
+      actor.tenantId,
+      null,
+      auth.context.session?.controlEpoch,
+    );
   } catch (err) {
     if (err instanceof ControlRevocationError) {
       return apiErrorResponse({
@@ -131,27 +107,43 @@ export async function POST(
     throw err;
   }
 
+  const idem = runtime.checkIdempotency({
+    tenantId: actor.tenantId,
+    actorId: actor.actorId,
+    scope,
+    idempotencyKey,
+    operationId,
+    paramsHash,
+  });
+  if (idem.kind === 'conflict') {
+    return apiErrorResponse({
+      status: 409,
+      code: 'CONFLICT_PARAMS_OR_INVALIDATED',
+      message: idem.reason,
+      requestId,
+      operationId,
+    });
+  }
+  if (idem.kind === 'replay') {
+    return NextResponse.json(idem.record.body, {
+      status: idem.record.status,
+      headers: {
+        'Cache-Control': 'no-store',
+        'X-Idempotency-Replayed': 'true',
+        'x-request-id': requestId,
+        ...(idem.record.etagVersion !== undefined
+          ? { ETag: `"v${idem.record.etagVersion}"` }
+          : {}),
+      },
+    });
+  }
+
   const updated = runtime.markInboxRead(actor, id);
   if (!updated) {
     return uniformNotFoundResponse(requestId);
   }
 
   const readAt = new Date().toISOString();
-  try {
-    await persistInboxItemToPg(runtime, updated, readAt);
-  } catch (err) {
-    if (err instanceof CorePersistenceUnavailableError) {
-      return apiErrorResponse({
-        status: 503,
-        code: 'CHANNEL_UNAVAILABLE_NO_FALLBACK',
-        message: err.message,
-        requestId,
-        operationId,
-      });
-    }
-    throw err;
-  }
-
   const response = apiSuccessResponse({
     requestId,
     operationId,
@@ -190,8 +182,18 @@ export async function POST(
     etagVersion: updated.sourceVersion,
     createdAt: readAt,
   };
-  runtime.recordIdempotency(idemRec);
-  await persistIdempotencyToPg(runtime, idemRec);
 
+  try {
+    await withCorePersistenceTransaction(runtime, async (tx) => {
+      await tx.upsertInboxItem(updated, readAt);
+      await tx.upsertIdempotency(idemRec);
+    });
+  } catch (err) {
+    const mapped = mapCorePersistenceErrorToResponse(err, requestId, operationId);
+    if (mapped) return mapped;
+    throw err;
+  }
+
+  runtime.recordIdempotency(idemRec);
   return response;
 }

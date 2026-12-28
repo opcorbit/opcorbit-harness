@@ -3619,8 +3619,12 @@ describe('PR #2 · Orca-Style Local BYOS CLI, Controlled Egress, Hardened Seatbe
         delete process.env.DATABASE_URL_TEST;
         let servingTransportCalls = 0;
 
-        // Case 1: Missing DATABASE_URL & appPool -> create fails 503 with 0 audit header
-        const rtNoUrl = resetRuntimeState({ pgHooks: { requirePgL0FastPath: true } });
+        // Case 1: Missing DATABASE_URL & appPool -> BOTH /session and /conversations fail closed 503 (P0-A)
+        delete process.env.OPCORBIT_SERVING_MODE;
+        const rtNoUrl = resetRuntimeState();
+        const servingCookie = await loginCookie('approver_a');
+        process.env.OPCORBIT_SERVING_MODE = '1';
+        rtNoUrl.pgHooks.requirePgL0FastPath = true;
         rtNoUrl.conversations.configureExecution({
           byos: {
             allowLocalCli: true,
@@ -3631,7 +3635,16 @@ describe('PR #2 · Orca-Style Local BYOS CLI, Controlled Egress, Hardened Seatbe
             },
           },
         });
-        const servingCookie = await loginCookie('approver_a');
+        const noUrlLogin = await postSession(
+          makeReq('/api/v1/session', {
+            method: 'POST',
+            body: {
+              actorId: 'approver_a',
+              passcode: getSyntheticActorTestPasscode('approver_a'),
+            },
+          }),
+        );
+        expect(noUrlLogin.status).toBe(503);
         const noUrlCreate = await postConversations(
           makeReq('/api/v1/conversations', {
             method: 'POST',
@@ -3650,9 +3663,12 @@ describe('PR #2 · Orca-Style Local BYOS CLI, Controlled Egress, Hardened Seatbe
         expect(servingTransportCalls).toBe(0);
 
         // Case 2: Disabled fast-path pool with serving mode -> fails 503 on preselect & turn (0 transport!)
-        const rtNoPool = resetRuntimeState({
-          pgHooks: { requirePgL0FastPath: true, disablePgFastPath: true },
-        });
+        delete process.env.OPCORBIT_SERVING_MODE;
+        const rtNoPool = resetRuntimeState();
+        const cookieNoPool = await loginCookie('approver_a');
+        process.env.OPCORBIT_SERVING_MODE = '1';
+        rtNoPool.pgHooks.requirePgL0FastPath = true;
+        rtNoPool.pgHooks.disablePgFastPath = true;
         const seededThread = rtNoPool.conversations.createConversation({
           tenantId: 'tenant_synth_001',
           projectId: 'proj_synth_pilot_a',
@@ -3671,7 +3687,6 @@ describe('PR #2 · Orca-Style Local BYOS CLI, Controlled Egress, Hardened Seatbe
             },
           },
         });
-        const cookieNoPool = await loginCookie('approver_a');
         const noPoolMsg = await postMessages(
           makeReq(`/api/v1/conversations/${seededThread.conversationId}/messages`, {
             method: 'POST',
@@ -4160,8 +4175,23 @@ describe('PR #2 · Orca-Style Local BYOS CLI, Controlled Egress, Hardened Seatbe
         delete process.env.DATABASE_URL_TEST;
 
         let prodCalls = 0;
+        // Mint a valid session cookie BEFORE switching to production serving mode without PG,
+        // then verify BOTH /session login AND /conversations fail closed with HTTP 503 (P0-A)!
+        (process.env as Record<string, string | undefined>).NODE_ENV = 'test';
+        delete process.env.NEXT_RUNTIME;
         const prodRt = resetRuntimeState();
         prodRt.setActorPasscode('approver_a', 'prod-ephemeral-pass-r5');
+        const preProdLogin = await postSession(
+          makeReq('/api/v1/session', {
+            method: 'POST',
+            body: { actorId: 'approver_a', passcode: 'prod-ephemeral-pass-r5' },
+          }),
+        );
+        expect(preProdLogin.status).toBe(201);
+        const cookie = (preProdLogin.headers.get('set-cookie') ?? '').split(';')[0]!;
+
+        (process.env as Record<string, string | undefined>).NODE_ENV = 'production';
+        process.env.NEXT_RUNTIME = 'nodejs';
         prodRt.conversations.configureExecution({
           byos: {
             allowLocalCli: true,
@@ -4178,8 +4208,7 @@ describe('PR #2 · Orca-Style Local BYOS CLI, Controlled Egress, Hardened Seatbe
             body: { actorId: 'approver_a', passcode: 'prod-ephemeral-pass-r5' },
           }),
         );
-        expect(prodLogin.status).toBe(201);
-        const cookie = (prodLogin.headers.get('set-cookie') ?? '').split(';')[0]!;
+        expect(prodLogin.status).toBe(503);
         const prodCreate = await postConversations(
           makeReq('/api/v1/conversations', {
             method: 'POST',
@@ -4194,9 +4223,10 @@ describe('PR #2 · Orca-Style Local BYOS CLI, Controlled Egress, Hardened Seatbe
           }),
         );
         expect(prodCreate.status).toBe(503);
-        expect(prodCreate.headers.get('x-opcorbit-error-reason')).toBe(
+        expect([
           'AUDIT_PERSISTENCE_UNAVAILABLE',
-        );
+          'PG_CORE_PERSISTENCE_UNAVAILABLE',
+        ]).toContain(prodCreate.headers.get('x-opcorbit-error-reason'));
         expect(prodCalls).toBe(0);
       } finally {
         for (const [k, v] of Object.entries(savedEnv)) {
@@ -5664,6 +5694,7 @@ describe('PR #2 · Orca-Style Local BYOS CLI, Controlled Egress, Hardened Seatbe
           'businessCommitted',
           'missingKey',
         ];
+        const r7RunId = `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
         for (const modeCfg of modes) {
           for (const variant of variants) {
             activeVariant = null;
@@ -5671,7 +5702,7 @@ describe('PR #2 · Orca-Style Local BYOS CLI, Controlled Egress, Hardened Seatbe
               opportunityId: 'opp_alpha_001',
               executionMode: modeCfg.executionMode,
               byosClient: modeCfg.byosClient,
-              title: `R7 PG18 ${modeCfg.executionMode} ${variant}`,
+              title: `R7 PG18 ${r7RunId} ${modeCfg.executionMode} ${variant}`,
             });
             activeVariant = variant;
             const resPg = await postMessages(
@@ -5680,8 +5711,8 @@ describe('PR #2 · Orca-Style Local BYOS CLI, Controlled Egress, Hardened Seatbe
                 cookie: pgCookie,
                 headers: {
                   'if-match': '"v1"',
-                  'idempotency-key': `idem-r7-pg-${modeCfg.executionMode}-${variant}`,
-                  'x-operation-id': `op-r7-pg-${modeCfg.executionMode}-${variant}`,
+                  'idempotency-key': `idem-r7-pg-${r7RunId}-${modeCfg.executionMode}-${variant}`,
+                  'x-operation-id': `op-r7-pg-${r7RunId}-${modeCfg.executionMode}-${variant}`,
                 },
                 body: { content: `PG18 ${modeCfg.executionMode} ${variant}` },
               }),

@@ -18,6 +18,7 @@ import {
   type ExecutionMode,
   type MobileAuthStatus,
   type MobileSignInResult,
+  type ServerDeliverableDiscoveryItem,
   type ServerInboxSyncItem,
 } from './api';
 import {
@@ -381,19 +382,30 @@ export class MobileSessionController {
     items: InboxApprovalItem[],
     verifiedTargets: VerifiedTargetSnapshot[],
     serverInboxItems?: ServerInboxSyncItem[],
+    discoveredDeliverables?: ServerDeliverableDiscoveryItem[],
   ): InboxApprovalItem[] {
     const byTargetId = new Map(verifiedTargets.map((t) => [t.targetId, t]));
     const byInboxId = new Map(
       (serverInboxItems ?? []).map((i) => [i.inboxId, i]),
     );
+    const seenInboxIds = new Set<string>();
+    const seenDraftIds = new Set<string>();
 
-    return items.map((item) => {
+    const merged: InboxApprovalItem[] = [];
+    for (const item of items) {
       const targetId =
         item.actionKind === 'release'
           ? item.opportunityId
           : (item.targetDraftId ?? item.opportunityId);
       const snap = byTargetId.get(targetId);
       const srvInbox = byInboxId.get(item.inboxId);
+
+      // P1-2: Remove items closed on the server
+      if (srvInbox?.closed) {
+        seenInboxIds.add(item.inboxId);
+        if (item.targetDraftId) seenDraftIds.add(item.targetDraftId);
+        continue;
+      }
 
       let updated = item;
       if (snap) {
@@ -421,14 +433,98 @@ export class MobileSessionController {
         };
       }
       if (srvInbox) {
-        // Server inbox read receipt NEVER approves; only syncs isRead flag!
+        // P1-2: Keep inboxSourceVersion strictly decoupled from draftVersion/version!
+        // Server inbox read receipt NEVER approves; only syncs isRead & inboxSourceVersion!
         updated = {
           ...updated,
           isRead: srvInbox.isRead,
+          inboxSourceVersion: srvInbox.sourceVersion,
         };
       }
-      return updated;
-    });
+      seenInboxIds.add(updated.inboxId);
+      if (updated.targetDraftId) seenDraftIds.add(updated.targetDraftId);
+      merged.push(updated);
+    }
+
+    // P1-2: Discover brand-new open inbox items from GET /api/v1/inbox
+    for (const srv of serverInboxItems ?? []) {
+      if (srv.closed || seenInboxIds.has(srv.inboxId)) continue;
+      seenInboxIds.add(srv.inboxId);
+      const isDraftSource = srv.sourceResourceId.startsWith('drf_');
+      const snap = byTargetId.get(srv.sourceResourceId);
+      merged.push({
+        id: srv.inboxId,
+        inboxId: srv.inboxId,
+        tenantId: srv.tenantId ?? this.snapshot.activeActor.tenantId,
+        projectId: srv.projectId,
+        opportunityId: srv.sourceResourceId.startsWith('opp_')
+          ? srv.sourceResourceId
+          : 'opp_alpha_001',
+        ...(isDraftSource
+          ? {
+              targetDraftId: srv.sourceResourceId,
+              targetResourceType: 'deliverable_draft' as const,
+              draftVersion: snap?.version ?? srv.sourceVersion,
+              expectedRenderedSha256: snap?.renderedSha256 ?? undefined,
+            }
+          : srv.sourceResourceId.startsWith('wi_')
+            ? {
+                targetWorkItemId: srv.sourceResourceId,
+                targetResourceType: 'work_item' as const,
+              }
+            : {}),
+        title: srv.title ?? `服务端通知 ${srv.inboxId}`,
+        summary: srv.summary ?? '来自服务端收件箱实时同步',
+        actionKind: isDraftSource ? 'approve' : 'mark_read',
+        version: snap?.version ?? srv.sourceVersion,
+        inboxSourceVersion: srv.sourceVersion,
+        policyEpoch: snap?.policyEpoch ?? this.snapshot.sessionPolicyEpoch,
+        controlEpoch:
+          snap?.controlEpoch ?? this.snapshot.offlineGuard.lastControlEpoch,
+        isRead: srv.isRead,
+        status:
+          snap?.status === 'approved_internal_only'
+            ? 'approved'
+            : snap?.status === 'invalidated'
+              ? 'invalidated'
+              : 'pending',
+        requiresBuyerSignoff: false,
+        updatedAt: srv.createdAt ?? new Date().toISOString(),
+      });
+      if (isDraftSource) seenDraftIds.add(srv.sourceResourceId);
+    }
+
+    // P1-2: Discover brand-new pending deliverable drafts (e.g. created on Web) from GET /api/v1/deliverables
+    for (const drf of discoveredDeliverables ?? []) {
+      if (seenDraftIds.has(drf.draftId)) continue;
+      if (drf.status !== 'draft_pending_review') continue;
+      seenDraftIds.add(drf.draftId);
+      merged.push({
+        id: `inbox_${drf.draftId}`,
+        inboxId: `inb_${drf.draftId}`,
+        tenantId: drf.tenantId,
+        projectId: drf.projectId,
+        opportunityId: drf.opportunityId,
+        targetDraftId: drf.draftId,
+        targetReleaseId: drf.releaseId,
+        targetResourceType: 'deliverable_draft',
+        expectedRenderedSha256: drf.renderedSha256,
+        title: drf.title,
+        summary: `服务端新生成待审交付件草稿 ${drf.draftId} (v${drf.version})`,
+        actionKind: 'approve',
+        version: drf.version,
+        draftVersion: drf.version,
+        inboxSourceVersion: 1,
+        policyEpoch: drf.policyEpoch,
+        controlEpoch: drf.controlEpoch,
+        isRead: false,
+        status: 'pending',
+        requiresBuyerSignoff: false,
+        updatedAt: drf.updatedAt ?? new Date().toISOString(),
+      });
+    }
+
+    return merged;
   }
 
   /**
@@ -496,6 +592,7 @@ export class MobileSessionController {
             this.snapshot.inboxItems,
             result.verifiedTargets,
             result.serverInboxItems,
+            result.discoveredDeliverables,
           )
         : this.snapshot.inboxItems;
 

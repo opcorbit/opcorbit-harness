@@ -14,6 +14,7 @@ import {
   ensureCoreStateHydratedFromPg,
   extractIdempotencyKey,
   getRuntimeState,
+  mapCorePersistenceErrorToResponse,
   parseIfMatchVersion,
   persistSessionToPg,
   requireAuthContext,
@@ -52,7 +53,13 @@ const SwitchExecutionModeBodySchema = z.object({
 export async function GET(request: Request) {
   const requestId = createRequestId(request);
   const runtime = getRuntimeState();
-  await ensureCoreStateHydratedFromPg(runtime);
+  try {
+    await ensureCoreStateHydratedFromPg(runtime);
+  } catch (err) {
+    const mapped = mapCorePersistenceErrorToResponse(err, requestId);
+    if (mapped) return mapped;
+    throw err;
+  }
   const auth = requireAuthContext(request, requestId, runtime);
   if (!auth.ok) return auth.response;
 
@@ -85,7 +92,13 @@ export async function GET(request: Request) {
 export async function POST(request: Request) {
   const requestId = createRequestId(request);
   const runtime = getRuntimeState();
-  await ensureCoreStateHydratedFromPg(runtime);
+  try {
+    await ensureCoreStateHydratedFromPg(runtime);
+  } catch (err) {
+    const mapped = mapCorePersistenceErrorToResponse(err, requestId);
+    if (mapped) return mapped;
+    throw err;
+  }
   const secureCookie = isHttpsRequest(request);
 
   let rawBody: unknown;
@@ -160,6 +173,7 @@ export async function POST(request: Request) {
       });
     }
 
+    const prevSessionSnap = runtime.captureSessionSnapshot(session.sessionId);
     try {
       const switched = runtime.switchSessionExecutionMode({
         sessionId: session.sessionId,
@@ -177,11 +191,18 @@ export async function POST(request: Request) {
         });
       }
 
-      await persistSessionToPg(
-        runtime,
-        switched.session,
-        switched.executionMode,
-      );
+      try {
+        await persistSessionToPg(
+          runtime,
+          switched.session,
+          switched.executionMode,
+        );
+      } catch (pgErr) {
+        runtime.restoreSessionSnapshot(session.sessionId, prevSessionSnap);
+        const mapped = mapCorePersistenceErrorToResponse(pgErr, requestId);
+        if (mapped) return mapped;
+        throw pgErr;
+      }
 
       const sessionToken = signSessionBearerToken(
         {
@@ -319,7 +340,17 @@ export async function POST(request: Request) {
     });
   }
 
-  await persistSessionToPg(runtime, session, null);
+  try {
+    await persistSessionToPg(runtime, session, null);
+  } catch (pgErr) {
+    runtime.restoreSessionSnapshot(session.sessionId, {
+      session: null,
+      explicitMode: null,
+    });
+    const mapped = mapCorePersistenceErrorToResponse(pgErr, requestId);
+    if (mapped) return mapped;
+    throw pgErr;
+  }
 
   const sessionToken = signSessionBearerToken(
     {
@@ -376,7 +407,13 @@ export async function POST(request: Request) {
 export async function DELETE(request: Request) {
   const requestId = createRequestId(request);
   const runtime = getRuntimeState();
-  await ensureCoreStateHydratedFromPg(runtime);
+  try {
+    await ensureCoreStateHydratedFromPg(runtime);
+  } catch (err) {
+    const mapped = mapCorePersistenceErrorToResponse(err, requestId);
+    if (mapped) return mapped;
+    throw err;
+  }
   const auth = requireAuthContext(request, requestId, runtime);
   if (!auth.ok) return auth.response;
 
@@ -401,13 +438,25 @@ export async function DELETE(request: Request) {
       requestId,
     });
   }
+  const prevSnap = session
+    ? runtime.captureSessionSnapshot(session.sessionId)
+    : null;
   const revoked = session ? runtime.revokeSession(session.sessionId) : null;
   if (revoked) {
-    await persistSessionToPg(
-      runtime,
-      revoked,
-      runtime.getExplicitSessionAuthorizedExecutionMode(revoked.sessionId),
-    );
+    try {
+      await persistSessionToPg(
+        runtime,
+        revoked,
+        runtime.getExplicitSessionAuthorizedExecutionMode(revoked.sessionId),
+      );
+    } catch (pgErr) {
+      if (prevSnap) {
+        runtime.restoreSessionSnapshot(revoked.sessionId, prevSnap);
+      }
+      const mapped = mapCorePersistenceErrorToResponse(pgErr, requestId);
+      if (mapped) return mapped;
+      throw pgErr;
+    }
   }
   if (revoked?.sessionId) {
     // P0-2: Notify out-of-loop control plane of session logout immediately

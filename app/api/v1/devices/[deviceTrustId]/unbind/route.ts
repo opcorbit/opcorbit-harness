@@ -12,13 +12,16 @@ import {
   buildDefaultMeta,
   computeCanonicalParamsHash,
   createRequestId,
+  ensureCoreStateHydratedFromPg,
   extractIdempotencyKey,
   extractOperationId,
   getRuntimeState,
+  mapCorePersistenceErrorToResponse,
   parseIfMatchVersion,
   requireAuthContext,
   uniformNotFoundResponse,
   idempotencyKeyRequiredResponse,
+  withCorePersistenceTransaction,
 } from '@/http';
 
 export const dynamic = 'force-dynamic';
@@ -35,6 +38,13 @@ export async function POST(
 ) {
   const requestId = createRequestId(request);
   const runtime = getRuntimeState();
+  try {
+    await ensureCoreStateHydratedFromPg(runtime);
+  } catch (err) {
+    const mapped = mapCorePersistenceErrorToResponse(err, requestId);
+    if (mapped) return mapped;
+    throw err;
+  }
   const auth = requireAuthContext(request, requestId, runtime);
   if (!auth.ok) return auth.response;
 
@@ -195,6 +205,7 @@ export async function POST(
   }
 
   try {
+    const prevSessionSnap = runtime.captureSessionSnapshot(existing.sessionId);
     const unbound = deviceService.unbindDevice({
       deviceTrustId,
       tenantId: actor.tenantId,
@@ -204,15 +215,24 @@ export async function POST(
       reason: parsed.data.reason,
     });
 
-    // Propagate immediate revocation into runtime session + out-of-loop control plane + split proxy
-    runtime.revokeSession(unbound.session.sessionId, undefined, {
-      tenantId: actor.tenantId,
-      actorId: actor.actorId,
-    });
+    // Propagate immediate revocation into runtime session + out-of-loop control plane + PG18 (P0-E)
+    const revokedSession = runtime.revokeSession(
+      unbound.session.sessionId,
+      undefined,
+      {
+        tenantId: actor.tenantId,
+        actorId: actor.actorId,
+      },
+    );
     await notifyControlPlaneSessionLogout(unbound.session.sessionId);
     const syncedControlEpoch = Math.max(
       runtime.controlPlane.bumpControlEpoch(actor.tenantId, null),
       unbound.newControlEpoch,
+    );
+    runtime.hydrateControlEpochFromPersisted(
+      actor.tenantId,
+      null,
+      syncedControlEpoch,
     );
 
     const response = apiSuccessResponse({
@@ -238,21 +258,54 @@ export async function POST(
       unbound.session.sessionId,
     );
 
-    if (idempotencyKey) {
-      const cloned = (await response.clone().json()) as Record<string, unknown>;
-      runtime.recordIdempotency({
-        tenantId: actor.tenantId,
-        actorId: actor.actorId,
-        scope,
-        idempotencyKey,
-        operationId,
-        paramsHash,
-        status: 200,
-        body: cloned,
-        createdAt: new Date().toISOString(),
+    const cloned = (await response.clone().json()) as Record<string, unknown>;
+    const idemRec = {
+      tenantId: actor.tenantId,
+      actorId: actor.actorId,
+      scope,
+      idempotencyKey,
+      operationId,
+      paramsHash,
+      expectedVersion:
+        existing.controlEpochAtRevoke ?? existing.controlEpochAtBind,
+      outcomeStatus: 'completed' as const,
+      status: 200,
+      body: cloned,
+      etagVersion: syncedControlEpoch,
+      createdAt: new Date().toISOString(),
+    };
+
+    try {
+      await withCorePersistenceTransaction(runtime, async (tx) => {
+        if (revokedSession) {
+          await tx.upsertSession(
+            revokedSession,
+            runtime.getExplicitSessionAuthorizedExecutionMode(
+              revokedSession.sessionId,
+            ),
+          );
+        }
+        await tx.appendControlEpoch({
+          tenantId: actor.tenantId,
+          opportunityId: null,
+          epochValue: syncedControlEpoch,
+          actorId: actor.actorId,
+          reason: parsed.data.reason,
+        });
+        await tx.upsertIdempotency(idemRec);
       });
+    } catch (pgErr) {
+      runtime.restoreSessionSnapshot(existing.sessionId, prevSessionSnap);
+      const mapped = mapCorePersistenceErrorToResponse(
+        pgErr,
+        requestId,
+        operationId,
+      );
+      if (mapped) return mapped;
+      throw pgErr;
     }
 
+    runtime.recordIdempotency(idemRec);
     return response;
   } catch (err) {
     if (err instanceof DeviceTrustPolicyError) {

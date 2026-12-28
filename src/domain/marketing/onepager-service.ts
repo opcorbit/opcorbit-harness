@@ -1194,15 +1194,19 @@ export class DeliverableStore {
     }
 
     const effectiveControlEpoch = input.currentControlEpoch ?? 1;
+    // P0-C fail-closed: never skip controlEpoch validation when expectedControlEpoch is omitted;
+    // bind omitted expectedControlEpoch to initial epoch 1 so any C01 bump blocks approval.
+    const boundExpectedControlEpoch = input.expectedControlEpoch ?? 1;
     if (
-      input.expectedControlEpoch !== undefined &&
-      input.expectedControlEpoch !== effectiveControlEpoch
+      effectiveControlEpoch > boundExpectedControlEpoch ||
+      (input.expectedControlEpoch !== undefined &&
+        input.expectedControlEpoch !== effectiveControlEpoch)
     ) {
       return {
         ok: false,
         status: 409,
         code: 'CONTROL_EPOCH_REVOKED',
-        message: `控制纪元已变化或已撤权（当前 ${effectiveControlEpoch}，提交为 ${input.expectedControlEpoch}）`,
+        message: `控制纪元已变化或已撤权（当前 ${effectiveControlEpoch}，提交为 ${boundExpectedControlEpoch}）`,
       };
     }
 
@@ -1389,6 +1393,26 @@ export class DeliverableStore {
       current.record,
       previous.record.returnReason,
     );
+  }
+
+  captureDraftSnapshot(draftId: string): ManagedDeliverableDraft | null {
+    const existing = this.drafts.get(draftId);
+    return existing ? structuredClone(existing) : null;
+  }
+
+  restoreDraftSnapshot(
+    draftId: string,
+    snapshot: ManagedDeliverableDraft | null,
+    receiptIdToDelete?: string | null,
+  ): void {
+    if (snapshot) {
+      this.drafts.set(draftId, structuredClone(snapshot));
+    } else {
+      this.drafts.delete(draftId);
+    }
+    if (receiptIdToDelete) {
+      this.approvalReceipts.delete(receiptIdToDelete);
+    }
   }
 
   invalidateByOpportunity(

@@ -6,13 +6,12 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { createAppPool } from '@db/pools';
 import {
   getRuntimeState,
-  persistControlEpochToPg,
   resetRuntimeState,
 } from '@/http';
 import { getSyntheticActorTestPasscode } from '@/http/runtime-state';
 import { resetArtifactVault } from '@/artifacts';
 import { resetReleaseStore } from '@/domain/releases';
-import { resetDeliverableStore } from '@/domain/marketing';
+import { getDeliverableStore, resetDeliverableStore } from '@/domain/marketing';
 import { resetDeviceTrustService } from '@/policy';
 import {
   beginApprovalStage1,
@@ -28,6 +27,7 @@ import {
   executeGuardedInboxAction,
   executeInboxReadAction,
 } from '../../apps/mobile/src/runtime/inbox-actions';
+import { MobileSessionController } from '../../apps/mobile/src/runtime/session-controller';
 import {
   completeServerRehydrate,
   createInitialOfflineGuardState,
@@ -58,6 +58,11 @@ import { GET as getDeliverableById } from '../../app/api/v1/deliverables/[id]/ro
 import { POST as postApproveDeliverable } from '../../app/api/v1/deliverables/[id]/approve/route';
 import { GET as getInbox } from '../../app/api/v1/inbox/route';
 import { POST as postInboxRead } from '../../app/api/v1/inbox/[id]/read/route';
+import {
+  GET as getDevices,
+  POST as postDevices,
+} from '../../app/api/v1/devices/route';
+import { POST as postDeviceUnbind } from '../../app/api/v1/devices/[deviceTrustId]/unbind/route';
 import {
   GET as getDeviceDecisions,
   POST as postDeviceDecisions,
@@ -328,6 +333,16 @@ function createRealBackendFetch(defaultCookieHeader?: string): typeof fetch {
         params: Promise.resolve({ id: decodeURIComponent(m[1]!) }),
       });
     }
+    if (pathname === '/api/v1/devices') {
+      if (method === 'GET') return getDevices(request);
+      if (method === 'POST') return postDevices(request);
+    }
+    m = /^\/api\/v1\/devices\/([^/]+)\/unbind$/.exec(pathname);
+    if (m && method === 'POST') {
+      return postDeviceUnbind(request, {
+        params: Promise.resolve({ deviceTrustId: decodeURIComponent(m[1]!) }),
+      });
+    }
     if (pathname === '/api/v1/devices/decisions') {
       if (method === 'GET') return getDeviceDecisions(request);
       if (method === 'POST') return postDeviceDecisions(request);
@@ -418,7 +433,14 @@ async function loginRealSession(
   };
 }
 
+const REQUIRE_PG_K1 = process.env.K1_REQUIRE_PG === '1';
 const HAS_PG_TEST = Boolean(resolveTestDatabaseUrl());
+
+if (REQUIRE_PG_K1 && !HAS_PG_TEST) {
+  throw new Error(
+    'K1_REQUIRE_PG=1 is set but DATABASE_URL_TEST / DATABASE_URL is missing; refusing silent skip!',
+  );
+}
 
 describe.skipIf(!HAS_PG_TEST)(
   'Wave 0 Integration · K1 Anti-Fake-Green Cross-Client E2E Gate (Real PG18 + Real HTTP Routes)',
@@ -451,7 +473,13 @@ describe.skipIf(!HAS_PG_TEST)(
     beforeAll(async () => {
       dbHandle = await provisionIsolatedPg18Schema();
       expect(dbHandle).not.toBeNull();
-      await coldRestartServer();
+      const pool = await coldRestartServer();
+      const verRes = await pool.query<{ server_version_num: string }>(
+        'SHOW server_version_num',
+      );
+      expect(Number(verRes.rows[0]?.server_version_num ?? '0')).toBeGreaterThanOrEqual(
+        180000,
+      );
     });
 
     afterAll(async () => {
@@ -465,7 +493,7 @@ describe.skipIf(!HAS_PG_TEST)(
       }
     });
 
-    it('Seam 4: Web submitSupplementBuyerEvidence syncs buyerVerified=true across RuntimeState, ReleaseStore & PG18 across cold restart', async () => {
+    it('Seam 4 + P1-6: Web submitSupplementBuyerEvidence syncs buyerVerified=true AND persists opportunity_evidence excerpt across cold restart', async () => {
       await coldRestartServer();
       const approverAuth = await loginRealSession('approver_a', 'byok', 'mac_web');
       const approverFetch = createRealBackendFetch(approverAuth.cookieHeader);
@@ -481,6 +509,16 @@ describe.skipIf(!HAS_PG_TEST)(
       expect(oppAlpha.buyerVerified).toBe(false);
       expect(oppAlpha.evidenceVersion).toBe(1);
 
+      const beforeOppRes = await approverFetch(
+        `${SERVER_ORIGIN}/api/v1/opportunities/opp_alpha_001`,
+        { method: 'GET' },
+      );
+      expect(beforeOppRes.status).toBe(200);
+      const beforeOppJson = (await beforeOppRes.json()) as {
+        data: { opportunity: { evidence: Array<{ evidenceId: string; excerpt: string }> } };
+      };
+      const beforeEvidenceCount = beforeOppJson.data.opportunity.evidence.length;
+
       const evRes = await submitSupplementBuyerEvidence({
         opportunity: oppAlpha,
         fetchImpl: approverFetch,
@@ -488,7 +526,7 @@ describe.skipIf(!HAS_PG_TEST)(
       expect(evRes.ok).toBe(true);
 
       // Cold restart ALL server singletons and re-read from PG18
-      await coldRestartServer();
+      const poolAfter = await coldRestartServer();
       const refreshedSnap = await fetchDeliverablesServerSnapshot({
         fetchImpl: approverFetch,
       });
@@ -500,6 +538,38 @@ describe.skipIf(!HAS_PG_TEST)(
       expect(refreshedAlpha.buyerVerified).toBe(true);
       expect(refreshedAlpha.evidenceVersion).toBe(2);
       expect(refreshedAlpha.missingBlockingDescription).toBeNull();
+
+      // P1-6: Verify GET /api/v1/opportunities/opp_alpha_001 AND PG18 opportunity_evidence restore the exact supplemented body!
+      const afterOppRes = await approverFetch(
+        `${SERVER_ORIGIN}/api/v1/opportunities/opp_alpha_001`,
+        { method: 'GET' },
+      );
+      expect(afterOppRes.status).toBe(200);
+      const afterOppJson = (await afterOppRes.json()) as {
+        data: {
+          opportunity: {
+            evidence: Array<{
+              evidenceId: string;
+              evidenceVersion: number;
+              sourceTitle: string;
+              excerpt: string;
+            }>;
+          };
+        };
+      };
+      expect(afterOppJson.data.opportunity.evidence.length).toBe(
+        beforeEvidenceCount + 1,
+      );
+      const addedEv = afterOppJson.data.opportunity.evidence.find(
+        (e) => e.evidenceVersion === 2 && e.excerpt.includes('买单人'),
+      );
+      expect(addedEv).toBeDefined();
+
+      const pgEvRows = await poolAfter.query<{ id: string; excerpt: string }>(
+        `SELECT id, excerpt FROM opportunity_evidence WHERE opportunity_id = $1`,
+        ['opp_alpha_001'],
+      );
+      expect(pgEvRows.rows.some((r) => r.id === addedEv!.evidenceId)).toBe(true);
     });
 
     it('K1-1 (40/40): Web 20 + iOS Mobile 20 real PG18 approvals (plus /read negative control) -> cold restart -> re-read 40/40 with 100% status, receiptId & SHA-256 parity', async () => {
@@ -596,6 +666,7 @@ describe.skipIf(!HAS_PG_TEST)(
           releaseApproverActorId: 'approver_a',
           singlePersonMode: false,
           singlePersonOptInAt: null,
+          expectedControlEpoch: oppAlpha.controlEpoch,
           stage1: s1,
           stage2: s2,
           fetchImpl: reviewerWebFetch,
@@ -604,8 +675,11 @@ describe.skipIf(!HAS_PG_TEST)(
         if (!approved.ok) throw new Error(approved.message);
         expect(approved.data.reverifiedFromServer).toBe(true);
         expect(approved.data.draft.status).toBe('approved_internal_only');
-        expect(approved.data.receiptId.length).toBeGreaterThanOrEqual(6);
+        expect(approved.data.receiptId).toMatch(/^appr_rcpt_/);
         expect(approved.data.draft.approvalDecision?.decisionId).toBeTruthy();
+        expect(approved.data.draft.approvalDecision?.receiptId).toBe(
+          approved.data.receiptId,
+        );
 
         webRecords.push({
           index: i,
@@ -684,6 +758,7 @@ describe.skipIf(!HAS_PG_TEST)(
         index: number;
         kind: 'approve' | 'release' | 'submit_review';
         resourceId: string;
+        decisionId: string | null;
         receiptId: string;
         expectedSha256: string | null;
       }
@@ -718,6 +793,10 @@ describe.skipIf(!HAS_PG_TEST)(
         if (!issued.ok) throw new Error(issued.message);
         const draft = issued.data.draft;
 
+        const mobileCtrlEpoch = Math.max(
+          reviewerMobile.controlEpoch,
+          oppAlpha.controlEpoch ?? 1,
+        );
         const mobileItem: InboxApprovalItem = {
           id: `mob_appr_${i}`,
           inboxId: `inb_mob_appr_${i}`,
@@ -731,7 +810,7 @@ describe.skipIf(!HAS_PG_TEST)(
           expectedRenderedSha256: draft.renderedSha256,
           version: draft.version,
           policyEpoch: draft.policyEpoch,
-          controlEpoch: reviewerMobile.controlEpoch,
+          controlEpoch: mobileCtrlEpoch,
           actionKind: 'approve',
           status: 'pending',
           isRead: false,
@@ -743,7 +822,7 @@ describe.skipIf(!HAS_PG_TEST)(
         const hydratedGuard = completeServerRehydrate(baseGuard, {
           version: draft.version,
           policyEpoch: draft.policyEpoch,
-          controlEpoch: reviewerMobile.controlEpoch,
+          controlEpoch: mobileCtrlEpoch,
           verifiedTargets: [
             {
               targetId: draft.draftId,
@@ -752,7 +831,7 @@ describe.skipIf(!HAS_PG_TEST)(
               version: draft.version,
               renderedSha256: draft.renderedSha256,
               policyEpoch: draft.policyEpoch,
-              controlEpoch: reviewerMobile.controlEpoch,
+              controlEpoch: mobileCtrlEpoch,
               allowedActions: ['approve_internal_only'],
               status: draft.status,
               verifiedAt: new Date().toISOString(),
@@ -794,12 +873,15 @@ describe.skipIf(!HAS_PG_TEST)(
         expect(outcome.routePath).toBe(
           `/api/v1/deliverables/${draft.draftId}/approve`,
         );
-        expect(outcome.receiptId).toBeTruthy();
+        expect(outcome.receiptId).toMatch(/^appr_rcpt_/);
+        expect(outcome.decisionId).toMatch(/^dec_/);
+        expect(outcome.receiptId).not.toBe(outcome.decisionId);
 
         mobileRecords.push({
           index: i,
           kind: 'approve',
           resourceId: draft.draftId,
+          decisionId: outcome.decisionId ?? null,
           receiptId: outcome.receiptId!,
           expectedSha256: draft.renderedSha256,
         });
@@ -807,6 +889,10 @@ describe.skipIf(!HAS_PG_TEST)(
 
       // B2: 5 Mobile 03->04 stage releases -> POST /api/v1/releases
       for (let i = 1; i <= 5; i += 1) {
+        const relCtrlEpoch = Math.max(
+          approverMobile.controlEpoch,
+          oppAlpha.controlEpoch ?? 1,
+        );
         const mobileItem: InboxApprovalItem = {
           id: `mob_rel_${i}`,
           inboxId: `inb_mob_rel_${i}`,
@@ -816,7 +902,7 @@ describe.skipIf(!HAS_PG_TEST)(
           opportunityId: oppAlpha.opportunityId,
           version: oppAlpha.evidenceVersion,
           policyEpoch: oppAlpha.policyEpoch,
-          controlEpoch: approverMobile.controlEpoch,
+          controlEpoch: relCtrlEpoch,
           actionKind: 'release',
           status: 'pending',
           isRead: false,
@@ -834,7 +920,7 @@ describe.skipIf(!HAS_PG_TEST)(
         const hydratedGuard = completeServerRehydrate(baseGuard, {
           version: oppAlpha.evidenceVersion,
           policyEpoch: oppAlpha.policyEpoch,
-          controlEpoch: approverMobile.controlEpoch,
+          controlEpoch: relCtrlEpoch,
           verifiedTargets: [
             {
               targetId: oppAlpha.opportunityId,
@@ -843,7 +929,7 @@ describe.skipIf(!HAS_PG_TEST)(
               version: oppAlpha.evidenceVersion,
               renderedSha256: null,
               policyEpoch: oppAlpha.policyEpoch,
-              controlEpoch: approverMobile.controlEpoch,
+              controlEpoch: relCtrlEpoch,
               allowedActions: ['issue_release_03_to_04'],
               status: 'active',
               verifiedAt: new Date().toISOString(),
@@ -883,12 +969,14 @@ describe.skipIf(!HAS_PG_TEST)(
         expect(outcome.ok).toBe(true);
         expect(outcome.approved).toBe(true);
         expect(outcome.routePath).toBe('/api/v1/releases');
-        expect(outcome.receiptId).toMatch(/^rel_/);
+        expect(outcome.receiptId).toMatch(/^rel_rcpt_/);
+        expect(outcome.resourceId).toMatch(/^rel_/);
 
         mobileRecords.push({
           index: 10 + i,
           kind: 'release',
-          resourceId: outcome.receiptId!,
+          resourceId: outcome.resourceId!,
+          decisionId: null,
           receiptId: outcome.receiptId!,
           expectedSha256: null,
         });
@@ -897,6 +985,10 @@ describe.skipIf(!HAS_PG_TEST)(
       // B3: 5 Mobile dual-device review decisions -> POST /api/v1/devices/decisions
       for (let i = 1; i <= 5; i += 1) {
         const workItemId = `wi_k1_mobile_${i}`;
+        const decCtrlEpoch = Math.max(
+          approverMobile.controlEpoch,
+          oppAlpha.controlEpoch ?? 1,
+        );
         const mobileItem: InboxApprovalItem = {
           id: `mob_dec_${i}`,
           inboxId: `inb_mob_dec_${i}`,
@@ -908,7 +1000,7 @@ describe.skipIf(!HAS_PG_TEST)(
           targetResourceType: 'work_item',
           version: 1,
           policyEpoch: 1,
-          controlEpoch: approverMobile.controlEpoch,
+          controlEpoch: decCtrlEpoch,
           actionKind: 'submit_review',
           status: 'pending',
           isRead: false,
@@ -920,7 +1012,7 @@ describe.skipIf(!HAS_PG_TEST)(
         const hydratedGuard = completeServerRehydrate(baseGuard, {
           version: 1,
           policyEpoch: 1,
-          controlEpoch: approverMobile.controlEpoch,
+          controlEpoch: decCtrlEpoch,
           verifiedTargets: [
             {
               targetId: workItemId,
@@ -929,7 +1021,7 @@ describe.skipIf(!HAS_PG_TEST)(
               version: 1,
               renderedSha256: null,
               policyEpoch: 1,
-              controlEpoch: approverMobile.controlEpoch,
+              controlEpoch: decCtrlEpoch,
               allowedActions: ['submit_decision'],
               status: 'pending_review',
               verifiedAt: new Date().toISOString(),
@@ -970,12 +1062,15 @@ describe.skipIf(!HAS_PG_TEST)(
         expect(outcome.ok).toBe(true);
         expect(outcome.approved).toBe(true);
         expect(outcome.routePath).toBe('/api/v1/devices/decisions');
-        expect(outcome.receiptId).toMatch(/^dec_/);
+        expect(outcome.receiptId).toMatch(/^dec_rcpt_/);
+        expect(outcome.decisionId).toMatch(/^dec_/);
+        expect(outcome.receiptId).not.toBe(outcome.decisionId);
 
         mobileRecords.push({
           index: 15 + i,
           kind: 'submit_review',
           resourceId: workItemId,
+          decisionId: outcome.decisionId ?? null,
           receiptId: outcome.receiptId!,
           expectedSha256: null,
         });
@@ -1061,7 +1156,7 @@ describe.skipIf(!HAS_PG_TEST)(
             data: {
               deliverable: {
                 record: { status: string; renderedSha256: string };
-                approvalDecision: { decisionId: string } | null;
+                approvalDecision: { decisionId: string; receiptId?: string } | null;
               };
             };
           };
@@ -1070,6 +1165,9 @@ describe.skipIf(!HAS_PG_TEST)(
             rec.expectedSha256,
           );
           expect(body.data.deliverable.approvalDecision?.decisionId).toBe(
+            rec.decisionId,
+          );
+          expect(body.data.deliverable.approvalDecision?.receiptId).toBe(
             rec.receiptId,
           );
         } else if (rec.kind === 'release') {
@@ -1096,36 +1194,98 @@ describe.skipIf(!HAS_PG_TEST)(
           };
           expect(body.data.resource.status).toBe('approved');
           expect(body.data.resource.activeDecision?.decisionId).toBe(
-            rec.receiptId,
+            rec.decisionId,
           );
         }
       }
 
-      // Direct PG18 SQL row-count proof (zero mock!)
-      const [draftCount, receiptCount, decisionCount, inboxReadRow] =
+      // P1-7: Exact 1-to-1 PG18 SQL verification for EVERY ONE of the 40 receiptIds & records (zero loose >=30 checks!)
+      const expectedApprovalReceiptIds = [
+        ...webRecords.map((r) => r.receiptId),
+        ...mobileRecords
+          .filter((r) => r.kind === 'approve' || r.kind === 'release')
+          .map((r) => r.receiptId),
+      ];
+      expect(expectedApprovalReceiptIds).toHaveLength(35);
+
+      const expectedDraftIds = [
+        ...webRecords.map((r) => r.draftId),
+        ...mobileRecords
+          .filter((r) => r.kind === 'approve')
+          .map((r) => r.resourceId),
+      ];
+      expect(expectedDraftIds).toHaveLength(30);
+
+      const expectedDecisionWorkItemIds = mobileRecords
+        .filter((r) => r.kind === 'submit_review')
+        .map((r) => r.resourceId);
+      expect(expectedDecisionWorkItemIds).toHaveLength(5);
+
+      const [pgReceipts, pgDrafts, pgDecisions, inboxReadRow] =
         await Promise.all([
-          poolAfterRestart.query<{ cnt: string }>(
-            `SELECT COUNT(*)::text AS cnt FROM deliverable_drafts WHERE status = 'approved_internal_only'`,
+          poolAfterRestart.query<{ receipt_id: string }>(
+            `SELECT receipt_id FROM approval_receipts WHERE receipt_id = ANY($1::text[])`,
+            [expectedApprovalReceiptIds],
           ),
-          poolAfterRestart.query<{ cnt: string }>(
-            `SELECT COUNT(*)::text AS cnt FROM approval_receipts`,
+          poolAfterRestart.query<{
+            id: string;
+            status: string;
+            rendered_sha256: string;
+            approval_receipt_id: string | null;
+          }>(
+            `SELECT id, status, rendered_sha256, approval_receipt_id FROM deliverable_drafts WHERE id = ANY($1::text[])`,
+            [expectedDraftIds],
           ),
-          poolAfterRestart.query<{ cnt: string }>(
-            `SELECT COUNT(*)::text AS cnt FROM dual_device_decision_resources WHERE status = 'approved'`,
+          poolAfterRestart.query<{
+            resource_id: string;
+            status: string;
+            active_decision: { decisionId?: string } | null;
+          }>(
+            `SELECT resource_id, status, active_decision FROM dual_device_decision_resources WHERE resource_id = ANY($1::text[])`,
+            [expectedDecisionWorkItemIds],
           ),
           poolAfterRestart.query<{ is_read: boolean; approval_signed: boolean }>(
             `SELECT is_read, approval_signed FROM inbox_items WHERE id = $1`,
             [serverInboxItem.inboxId],
           ),
         ]);
-      expect(Number(draftCount.rows[0]!.cnt)).toBeGreaterThanOrEqual(30);
-      expect(Number(receiptCount.rows[0]!.cnt)).toBeGreaterThanOrEqual(65);
-      expect(Number(decisionCount.rows[0]!.cnt)).toBeGreaterThanOrEqual(5);
+
+      const foundReceiptIdSet = new Set(pgReceipts.rows.map((r) => r.receipt_id));
+      expect(foundReceiptIdSet.size).toBe(35);
+      for (const expectedId of expectedApprovalReceiptIds) {
+        expect(foundReceiptIdSet.has(expectedId)).toBe(true);
+      }
+
+      const pgDraftById = new Map(pgDrafts.rows.map((r) => [r.id, r]));
+      expect(pgDraftById.size).toBe(30);
+      for (const rec of webRecords) {
+        const row = pgDraftById.get(rec.draftId);
+        expect(row?.status).toBe('approved_internal_only');
+        expect(row?.rendered_sha256).toBe(rec.renderedSha256);
+        expect(row?.approval_receipt_id).toBe(rec.receiptId);
+      }
+      for (const rec of mobileRecords.filter((r) => r.kind === 'approve')) {
+        const row = pgDraftById.get(rec.resourceId);
+        expect(row?.status).toBe('approved_internal_only');
+        expect(row?.rendered_sha256).toBe(rec.expectedSha256);
+        expect(row?.approval_receipt_id).toBe(rec.receiptId);
+      }
+
+      const pgDecisionById = new Map(
+        pgDecisions.rows.map((r) => [r.resource_id, r]),
+      );
+      expect(pgDecisionById.size).toBe(5);
+      for (const rec of mobileRecords.filter((r) => r.kind === 'submit_review')) {
+        const row = pgDecisionById.get(rec.resourceId);
+        expect(row?.status).toBe('approved');
+        expect(row?.active_decision?.decisionId).toBe(rec.decisionId);
+      }
+
       expect(inboxReadRow.rows[0]!.is_read).toBe(true);
       expect(inboxReadRow.rows[0]!.approval_signed).toBe(false);
     });
 
-    it('K1-2 (Desktop F04): real Desktop client export + reopen passes unmodified, rejects 1-byte tamper (409), and rejects unmodified bytes after C01 revocation on BOTH verify-reopen & mode=preview (410)', async () => {
+    it('K1-2 (Desktop F04 Preview Vault Cross-Client Integration vs Rust cargo test Native Disk Binding): real Desktop apiClient export + reopen passes unmodified, rejects 1-byte tamper (409), and rejects unmodified bytes after real C01 invalidation on BOTH verify-reopen & mode=preview (410)', async () => {
       await coldRestartServer();
       const { apiClient, tauriBridge } = await loadDesktopModules();
       tauriBridge.clearPreviewArtifactVaultForTest();
@@ -1206,6 +1366,7 @@ describe.skipIf(!HAS_PG_TEST)(
         releaseApproverActorId: 'approver_a',
         singlePersonMode: false,
         singlePersonOptInAt: null,
+        expectedControlEpoch: oppAlpha.controlEpoch,
         stage1: s1,
         stage2: s2,
         fetchImpl: reviewerFetch,
@@ -1303,19 +1464,22 @@ describe.skipIf(!HAS_PG_TEST)(
       // Restore exact original bytes locally before C01 revocation test
       tauriBridge.tamperPreviewArtifactBytesForTest(filename, originalBytes);
 
-      // Step 4: C01 revocation bumps controlEpoch + persists to PG18 -> cold restart
-      const runtimeBeforeRevoke = getRuntimeState();
-      const bumpedEpoch = runtimeBeforeRevoke.controlPlane.bumpControlEpoch(
-        'tenant_synth_001',
-        oppAlpha.opportunityId,
+      // Step 4: P0-E — Drive REAL production POST /api/v1/opportunities/:id/invalidate (ZERO test shortcuts!) -> cold restart
+      const invRes = await approverFetch(
+        `${SERVER_ORIGIN}/api/v1/opportunities/${oppAlpha.opportunityId}/invalidate`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'if-match': `"v${oppAlpha.evidenceVersion}"`,
+            'idempotency-key': `idem_f04_real_inv_${randomUUID().slice(0, 8)}`,
+          },
+          body: JSON.stringify({
+            triggerReason: 'evidence_revised',
+          }),
+        },
       );
-      await persistControlEpochToPg(runtimeBeforeRevoke, {
-        tenantId: 'tenant_synth_001',
-        opportunityId: oppAlpha.opportunityId,
-        epochValue: bumpedEpoch,
-        actorId: 'approver_a',
-        reason: 'k1_c01_revocation_test',
-      });
+      expect(invRes.status).toBe(200);
 
       await coldRestartServer();
 
@@ -1529,6 +1693,529 @@ describe.skipIf(!HAS_PG_TEST)(
         );
         expect(getConvJson.data.conversation.version).toBe(expectedVer);
       }
+    });
+
+    it('K1-4 (P0-B, P0-C, P0-D, P1-2, P1-4): atomic 503 rollback with zero memory pollution, multi-process stale-cache rollback guard, C01 expectedControlEpoch fail-closed, Mobile discovery + /read sourceVersion, and devices/decisions cross-restart idempotency', async () => {
+      await coldRestartServer();
+      const approverAuth = await loginRealSession('approver_a', 'byok', 'mac_web');
+      const reviewerAuth = await loginRealSession('reviewer_b', 'byok', 'mac_web');
+      const approverFetch = createRealBackendFetch(approverAuth.cookieHeader);
+      const reviewerFetch = createRealBackendFetch(reviewerAuth.cookieHeader);
+      const realHttpFetch = createRealBackendFetch();
+
+      // Ensure buyerVerified=true
+      let snap = await fetchDeliverablesServerSnapshot({ fetchImpl: approverFetch });
+      expect(snap.ok).toBe(true);
+      if (!snap.ok) return;
+      let oppAlpha = snap.data.opportunities.find(
+        (o) => o.opportunityId === 'opp_alpha_001',
+      )!;
+      if (!oppAlpha.buyerVerified) {
+        const ev = await submitSupplementBuyerEvidence({
+          opportunity: oppAlpha,
+          fetchImpl: approverFetch,
+        });
+        expect(ev.ok).toBe(true);
+        snap = await fetchDeliverablesServerSnapshot({ fetchImpl: approverFetch });
+        expect(snap.ok).toBe(true);
+        if (!snap.ok) return;
+        oppAlpha = snap.data.opportunities.find(
+          (o) => o.opportunityId === 'opp_alpha_001',
+        )!;
+      }
+
+      // Issue a fresh release & draft for P0-B atomic rollback + P1-2 Mobile discovery
+      const issued = await submitIssueReleaseAndGenerateDraft({
+        opportunity: oppAlpha,
+        currentActor: snap.data.actor,
+        reviewerActorId: 'reviewer_b',
+        fields: {
+          serviceName: 'P0-B/P0-D/P1-2 综合验证交付件',
+          requiredInputs: ['脱敏台账摘要'],
+          deliverableScope: '内部原子事务与跨端发现验收',
+        },
+        checklist: {
+          serviceNameApproved: true,
+          requiredInputsApproved: true,
+          deliverableScopeApproved: true,
+          expiresAtReviewed: true,
+        },
+        singlePersonMode: false,
+        singlePersonOptInAt: null,
+        stage1ConfirmedAt: '2026-12-28T18:00:00.000Z',
+        stage2ConfirmedAt: '2026-12-28T18:00:10.000Z',
+        fetchImpl: approverFetch,
+      });
+      expect(issued.ok).toBe(true);
+      if (!issued.ok) throw new Error(issued.message);
+      const draftP0B = issued.data.draft;
+
+      // -----------------------------------------------------------------------
+      // 1) P1-2: MobileSessionController signs in against REAL backend, discovers
+      //    brand-new Web-created draft `draftP0B.draftId`, AND calls /read with
+      //    decoupled inboxSourceVersion cleanly!
+      // -----------------------------------------------------------------------
+      const mobileController = new MobileSessionController({
+        cacheStore: new ScopedCacheStore(),
+      });
+      const signRes = await mobileController.signInWithCredentials({
+        baseUrl: SERVER_ORIGIN,
+        actorId: 'reviewer_b',
+        passcode: getSyntheticActorTestPasscode('reviewer_b'),
+        fetchImpl: realHttpFetch,
+      });
+      expect(signRes.ok).toBe(true);
+      const mobSnap = mobileController.getSnapshot();
+      expect(
+        mobSnap.inboxItems.some((item) => item.targetDraftId === draftP0B.draftId),
+      ).toBe(true);
+      expect(mobSnap.pendingInboxBadgeCount).toBeGreaterThan(0);
+
+      // Verify /read works with decoupled inboxSourceVersion even for server inbox item
+      const readableItem = mobSnap.inboxItems.find(
+        (i) => i.inboxId && i.inboxId.startsWith('inb_'),
+      );
+      if (readableItem) {
+        const readRes = await mobileController.markInboxItemRead({
+          itemId: readableItem.id,
+          baseUrl: SERVER_ORIGIN,
+          fetchImpl: realHttpFetch,
+        });
+        expect(readRes.ok).toBe(true);
+        expect(readRes.approved).toBe(false);
+      }
+      mobileController.dispose();
+
+      // -----------------------------------------------------------------------
+      // 2) P0-B: Simulate PG18 commit failure during POST /deliverables/:id/approve
+      //    -> MUST return 503 with ZERO in-memory pollution; retry after recovery succeeds 200!
+      // -----------------------------------------------------------------------
+      const livePool = activePool!;
+      const origConnect = livePool.connect.bind(livePool);
+      let failApprovalReceiptOnce = true;
+      livePool.connect = (async () => {
+        const client = await origConnect();
+        const origQuery = client.query.bind(client);
+        client.query = ((...args: unknown[]) => {
+          const sql = typeof args[0] === 'string' ? args[0] : '';
+          if (
+            failApprovalReceiptOnce &&
+            sql.includes('INSERT INTO approval_receipts')
+          ) {
+            failApprovalReceiptOnce = false;
+            return Promise.reject(
+              new Error('injected_pg_commit_failure_for_p0b'),
+            );
+          }
+          return (origQuery as (...a: unknown[]) => unknown)(...args);
+        }) as typeof client.query;
+        return client;
+      }) as typeof livePool.connect;
+
+      const s1 = beginApprovalStage1(
+        draftP0B,
+        Date.parse('2026-12-28T18:01:00.000Z'),
+      )!;
+      const s2 = completeApprovalStage2(
+        draftP0B,
+        s1,
+        Date.parse('2026-12-28T18:01:15.000Z'),
+      )!;
+
+      const failedApproveRes = await reviewerFetch(
+        `${SERVER_ORIGIN}/api/v1/deliverables/${draftP0B.draftId}/approve`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'if-match': `"v${draftP0B.version}"`,
+            'idempotency-key': `idem_p0b_fail_once_${randomUUID().slice(0, 6)}`,
+          },
+          body: JSON.stringify({
+            projectId: draftP0B.projectId,
+            expectedRenderedSha256: draftP0B.renderedSha256,
+            expectedControlEpoch: oppAlpha.controlEpoch,
+            stage1Confirmation: {
+              confirmationId: s1.confirmationId,
+              actorId: 'approver_a',
+              stage: 1,
+              actionSummary: 'P0-B stage 1',
+              confirmedAt: s1.confirmedAt,
+            },
+            stage2Confirmation: {
+              confirmationId: s2.confirmationId,
+              actorId: 'reviewer_b',
+              stage: 2,
+              actionSummary: 'P0-B stage 2',
+              confirmedAt: s2.confirmedAt,
+            },
+          }),
+        },
+      );
+      livePool.connect = origConnect;
+      expect(failedApproveRes.status).toBe(503);
+
+      // In-memory store MUST still be `draft_pending_review` (ZERO split-brain pollution!)
+      expect(
+        getDeliverableStore().drafts.get(draftP0B.draftId)?.record.status,
+      ).toBe('draft_pending_review');
+
+      // Retry after PG recovers -> MUST succeed 200 (NOT 409 already approved!)
+      const retryApproveRes = await submitDeliverableApproval({
+        draft: draftP0B,
+        currentActorId: 'reviewer_b',
+        releaseApproverActorId: 'approver_a',
+        singlePersonMode: false,
+        singlePersonOptInAt: null,
+        expectedControlEpoch: oppAlpha.controlEpoch,
+        stage1: s1,
+        stage2: s2,
+        fetchImpl: reviewerFetch,
+      });
+      expect(retryApproveRes.ok).toBe(true);
+      if (!retryApproveRes.ok) throw new Error(retryApproveRes.message);
+      const winningReceiptId = retryApproveRes.data.receiptId;
+
+      // -----------------------------------------------------------------------
+      // 3) P0-D: Multi-process stale-cache rollback negative test!
+      //    Create draftP0D, capture stale in-memory state (Process B), approve via
+      //    Process A -> PG18 has approved_internal_only + receipt A -> swap stale
+      //    Process B state back in memory and try to approve again -> MUST return 409!
+      // -----------------------------------------------------------------------
+      const draftP0DRes = await submitGenerateDraftFromRelease({
+        release: issued.data.release,
+        requestedByActorId: 'reviewer_b',
+        fetchImpl: reviewerFetch,
+      });
+      expect(draftP0DRes.ok).toBe(true);
+      if (!draftP0DRes.ok) throw new Error(draftP0DRes.message);
+      const draftP0D = draftP0DRes.data;
+
+      // Snapshot Process B's stale pending state BEFORE Process A approves
+      const staleProcessBSnapshot = getDeliverableStore().captureDraftSnapshot(
+        draftP0D.draftId,
+      )!;
+      expect(staleProcessBSnapshot.record.status).toBe('draft_pending_review');
+
+      // Process A approves draftP0D -> committed to PG18!
+      const s1D = beginApprovalStage1(
+        draftP0D,
+        Date.parse('2026-12-28T18:02:00.000Z'),
+      )!;
+      const s2D = completeApprovalStage2(
+        draftP0D,
+        s1D,
+        Date.parse('2026-12-28T18:02:15.000Z'),
+      )!;
+      const procAApprove = await submitDeliverableApproval({
+        draft: draftP0D,
+        currentActorId: 'reviewer_b',
+        releaseApproverActorId: 'approver_a',
+        singlePersonMode: false,
+        singlePersonOptInAt: null,
+        expectedControlEpoch: oppAlpha.controlEpoch,
+        stage1: s1D,
+        stage2: s2D,
+        fetchImpl: reviewerFetch,
+      });
+      expect(procAApprove.ok).toBe(true);
+      if (!procAApprove.ok) throw new Error(procAApprove.message);
+      const procAReceiptId = procAApprove.data.receiptId;
+
+      // Now simulate stale Process B (holding pre-approval draft_pending_review in memory) attempting to approve!
+      getDeliverableStore().restoreDraftSnapshot(
+        draftP0D.draftId,
+        staleProcessBSnapshot,
+      );
+      const procBStaleRes = await reviewerFetch(
+        `${SERVER_ORIGIN}/api/v1/deliverables/${draftP0D.draftId}/approve`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'if-match': `"v${draftP0D.version}"`,
+            'idempotency-key': `idem_p0d_stale_proc_b_${randomUUID().slice(0, 6)}`,
+          },
+          body: JSON.stringify({
+            projectId: draftP0D.projectId,
+            expectedRenderedSha256: draftP0D.renderedSha256,
+            expectedControlEpoch: oppAlpha.controlEpoch,
+            stage1Confirmation: {
+              confirmationId: 'conf_proc_b_s1',
+              actorId: 'approver_a',
+              stage: 1,
+              actionSummary: 'Process B stale stage 1',
+              confirmedAt: s1D.confirmedAt,
+            },
+            stage2Confirmation: {
+              confirmationId: 'conf_proc_b_s2',
+              actorId: 'reviewer_b',
+              stage: 2,
+              actionSummary: 'Process B stale stage 2',
+              confirmedAt: s2D.confirmedAt,
+            },
+          }),
+        },
+      );
+      expect(procBStaleRes.status).toBe(409);
+
+      // Verify PG18 STILL holds ONLY Process A's single receipt and approved_internal_only!
+      const pgP0DRows = await activePool!.query<{
+        status: string;
+        approval_receipt_id: string;
+      }>(
+        `SELECT status, approval_receipt_id FROM deliverable_drafts WHERE id = $1`,
+        [draftP0D.draftId],
+      );
+      expect(pgP0DRows.rows[0]?.status).toBe('approved_internal_only');
+      expect(pgP0DRows.rows[0]?.approval_receipt_id).toBe(procAReceiptId);
+      const pgP0DReceipts = await activePool!.query<{ receipt_id: string }>(
+        `SELECT receipt_id FROM approval_receipts WHERE resource_id = $1`,
+        [draftP0D.draftId],
+      );
+      expect(pgP0DReceipts.rows).toHaveLength(1);
+      expect(pgP0DReceipts.rows[0]?.receipt_id).toBe(procAReceiptId);
+      expect(winningReceiptId).toBeTruthy();
+
+      // -----------------------------------------------------------------------
+      // 4) P1-4: POST /api/v1/devices/decisions cross-restart idempotency replay!
+      // -----------------------------------------------------------------------
+      const p14IdemKey = `idem_p14_dec_replay_${randomUUID().slice(0, 8)}`;
+      const p14OpId = `op_p14_dec_replay_${randomUUID().slice(0, 8)}`;
+      const p14WorkItemId = `wi_p14_replay_${randomUUID().slice(0, 6)}`;
+      const p14Body = {
+        kind: 'decision',
+        operationId: p14OpId,
+        projectId: oppAlpha.projectId,
+        resourceType: 'work_item',
+        resourceId: p14WorkItemId,
+        action: 'approve',
+        deviceId: 'iphone_16_pro_p14',
+        expectedIfMatchVersion: 1,
+        expectedPolicyEpoch: 1,
+        expectedControlEpoch: Math.max(
+          approverAuth.controlEpoch,
+          oppAlpha.controlEpoch ?? 1,
+        ),
+        stage1Confirmation: {
+          confirmationId: 'conf_p14_s1',
+          actorId: 'approver_a',
+          stage: 1,
+          actionSummary: 'P1-4 stage 1',
+          confirmedAt: '2026-12-28T18:05:00.000Z',
+        },
+        stage2Confirmation: {
+          confirmationId: 'conf_p14_s2',
+          actorId: 'approver_a',
+          stage: 2,
+          actionSummary: 'P1-4 stage 2',
+          confirmedAt: '2026-12-28T18:05:10.000Z',
+        },
+      };
+
+      const dec1Res = await approverFetch(
+        `${SERVER_ORIGIN}/api/v1/devices/decisions`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'if-match': '"v1"',
+            'idempotency-key': p14IdemKey,
+            'x-operation-id': p14OpId,
+          },
+          body: JSON.stringify(p14Body),
+        },
+      );
+      expect(dec1Res.status).toBe(200);
+      const dec1Json = (await dec1Res.json()) as {
+        data: {
+          decision: { decisionId: string };
+          resource: { version: number };
+          serverReceipt: { receiptId: string };
+        };
+      };
+      const firstDecisionId = dec1Json.data.decision.decisionId;
+      const firstDecisionVersion = dec1Json.data.resource.version;
+
+      // Cold restart server and replay exact same Idempotency-Key -> MUST return 200 replayed=true & same version!
+      await coldRestartServer();
+      const dec2Res = await approverFetch(
+        `${SERVER_ORIGIN}/api/v1/devices/decisions`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'if-match': '"v1"',
+            'idempotency-key': p14IdemKey,
+            'x-operation-id': p14OpId,
+          },
+          body: JSON.stringify(p14Body),
+        },
+      );
+      expect(dec2Res.status).toBe(200);
+      const dec2Json = (await dec2Res.json()) as {
+        data: {
+          replayed?: boolean;
+          decision: { decisionId: string };
+          resource: { version: number };
+        };
+      };
+      expect(
+        dec2Res.headers.get('x-idempotency-replayed') === 'true' ||
+          dec2Json.data.replayed === true,
+      ).toBe(true);
+      expect(dec2Json.data.decision.decisionId).toBe(firstDecisionId);
+      expect(dec2Json.data.resource.version).toBe(firstDecisionVersion);
+
+      // -----------------------------------------------------------------------
+      // 5) P0-C + P0-E: Real POST /api/v1/devices/:id/unbind bumps tenant C01 epoch
+      //    -> BOTH Web approval with stale expectedControlEpoch AND direct approve /
+      //    devices/decisions with OMITTED expectedControlEpoch MUST fail closed 409!
+      // -----------------------------------------------------------------------
+      const draftP0CRes = await submitGenerateDraftFromRelease({
+        release: issued.data.release,
+        requestedByActorId: 'reviewer_b',
+        fetchImpl: reviewerFetch,
+      });
+      expect(draftP0CRes.ok).toBe(true);
+      if (!draftP0CRes.ok) throw new Error(draftP0CRes.message);
+      const draftP0C = draftP0CRes.data;
+      const staleControlEpoch = reviewerAuth.controlEpoch;
+
+      // Trigger real tenant-wide C01 epoch bump via POST /api/v1/devices/:id/unbind
+      const throwawayAuth = await loginRealSession('approver_a', 'byok', 'iphone_safari');
+      const enrollRes = await approverFetch(`${SERVER_ORIGIN}/api/v1/devices`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'idempotency-key': `idem_p0c_enroll_${randomUUID().slice(0, 6)}`,
+        },
+        body: JSON.stringify({
+          deviceId: 'dev_p0c_unbind_target',
+          deviceKind: 'iphone_safari',
+          deviceLabel: 'C01 测试解绑设备',
+          originUrl: SERVER_ORIGIN,
+          sessionId: throwawayAuth.sessionId,
+          independentIdentityVerified: true,
+        }),
+      });
+      expect(enrollRes.status).toBe(201);
+      const enrollJson = (await enrollRes.json()) as {
+        data: { device: { deviceTrustId: string; controlEpochAtBind: number } };
+      };
+      const unbindRes = await approverFetch(
+        `${SERVER_ORIGIN}/api/v1/devices/${enrollJson.data.device.deviceTrustId}/unbind`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'if-match': `"v${enrollJson.data.device.controlEpochAtBind}"`,
+            'idempotency-key': `idem_p0c_unbind_${randomUUID().slice(0, 6)}`,
+          },
+          body: JSON.stringify({ reason: 'p0c_c01_tenant_epoch_bump' }),
+        },
+      );
+      expect(unbindRes.status).toBe(200);
+
+      // Cold restart so bumped epoch is verified from PG18!
+      await coldRestartServer();
+
+      // 5a) Web approval carrying stale expectedControlEpoch -> MUST fail closed 409!
+      const s1C = beginApprovalStage1(
+        draftP0C,
+        Date.parse('2026-12-28T18:06:00.000Z'),
+      )!;
+      const s2C = completeApprovalStage2(
+        draftP0C,
+        s1C,
+        Date.parse('2026-12-28T18:06:10.000Z'),
+      )!;
+      const webStaleEpochRes = await submitDeliverableApproval({
+        draft: draftP0C,
+        currentActorId: 'reviewer_b',
+        releaseApproverActorId: 'approver_a',
+        singlePersonMode: false,
+        singlePersonOptInAt: null,
+        expectedControlEpoch: staleControlEpoch,
+        stage1: s1C,
+        stage2: s2C,
+        fetchImpl: reviewerFetch,
+      });
+      expect(webStaleEpochRes.ok).toBe(false);
+      if (!webStaleEpochRes.ok) {
+        expect(webStaleEpochRes.status).toBe(409);
+      }
+
+      // 5b) Direct POST /deliverables/:id/approve with OMITTED expectedControlEpoch -> MUST fail closed 409!
+      const omittedEpochApproveRes = await reviewerFetch(
+        `${SERVER_ORIGIN}/api/v1/deliverables/${draftP0C.draftId}/approve`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'if-match': `"v${draftP0C.version}"`,
+            'idempotency-key': `idem_p0c_omit_appr_${randomUUID().slice(0, 6)}`,
+          },
+          body: JSON.stringify({
+            projectId: draftP0C.projectId,
+            expectedRenderedSha256: draftP0C.renderedSha256,
+            stage1Confirmation: {
+              confirmationId: s1C.confirmationId,
+              actorId: 'approver_a',
+              stage: 1,
+              actionSummary: 'P0-C omit epoch s1',
+              confirmedAt: s1C.confirmedAt,
+            },
+            stage2Confirmation: {
+              confirmationId: s2C.confirmationId,
+              actorId: 'reviewer_b',
+              stage: 2,
+              actionSummary: 'P0-C omit epoch s2',
+              confirmedAt: s2C.confirmedAt,
+            },
+          }),
+        },
+      );
+      expect(omittedEpochApproveRes.status).toBe(409);
+
+      // 5c) Direct POST /devices/decisions with OMITTED expectedControlEpoch -> MUST fail closed 409!
+      const omittedEpochDecRes = await approverFetch(
+        `${SERVER_ORIGIN}/api/v1/devices/decisions`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'if-match': '"v1"',
+            'idempotency-key': `idem_p0c_omit_dec_${randomUUID().slice(0, 6)}`,
+            'x-operation-id': `op_p0c_omit_dec_${randomUUID().slice(0, 6)}`,
+          },
+          body: JSON.stringify({
+            kind: 'decision',
+            projectId: oppAlpha.projectId,
+            resourceType: 'work_item',
+            resourceId: `wi_p0c_omit_${randomUUID().slice(0, 6)}`,
+            action: 'approve',
+            deviceId: 'iphone_16_pro_p0c',
+            expectedIfMatchVersion: 1,
+            expectedPolicyEpoch: 1,
+            stage1Confirmation: {
+              confirmationId: 'conf_p0c_dec_s1',
+              actorId: 'approver_a',
+              stage: 1,
+              actionSummary: 'P0-C omit epoch s1',
+              confirmedAt: '2026-12-28T18:07:00.000Z',
+            },
+            stage2Confirmation: {
+              confirmationId: 'conf_p0c_dec_s2',
+              actorId: 'approver_a',
+              stage: 2,
+              actionSummary: 'P0-C omit epoch s2',
+              confirmedAt: '2026-12-28T18:07:10.000Z',
+            },
+          }),
+        },
+      );
+      expect(omittedEpochDecRes.status).toBe(409);
     });
   },
 );

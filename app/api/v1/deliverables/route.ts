@@ -9,12 +9,13 @@ import {
   extractIdempotencyKey,
   extractOperationId,
   getRuntimeState,
-  persistDeliverableDraftToPg,
-  persistIdempotencyToPg,
+  mapCorePersistenceErrorToResponse,
   requireAuthContext,
   uniformNotFoundResponse,
   idempotencyKeyRequiredResponse,
+  withCorePersistenceTransaction,
 } from '@/http';
+import { getArtifactVault } from '@/artifacts';
 import { getDeliverableStore } from '@/domain/marketing';
 
 export const dynamic = 'force-dynamic';
@@ -22,7 +23,13 @@ export const dynamic = 'force-dynamic';
 export async function GET(request: Request) {
   const requestId = createRequestId(request);
   const runtime = getRuntimeState();
-  await ensureCoreStateHydratedFromPg(runtime);
+  try {
+    await ensureCoreStateHydratedFromPg(runtime);
+  } catch (err) {
+    const mapped = mapCorePersistenceErrorToResponse(err, requestId);
+    if (mapped) return mapped;
+    throw err;
+  }
   const auth = requireAuthContext(request, requestId, runtime);
   if (!auth.ok) return auth.response;
 
@@ -47,7 +54,13 @@ export async function GET(request: Request) {
 export async function POST(request: Request) {
   const requestId = createRequestId(request);
   const runtime = getRuntimeState();
-  await ensureCoreStateHydratedFromPg(runtime);
+  try {
+    await ensureCoreStateHydratedFromPg(runtime);
+  } catch (err) {
+    const mapped = mapCorePersistenceErrorToResponse(err, requestId);
+    if (mapped) return mapped;
+    throw err;
+  }
   const auth = requireAuthContext(request, requestId, runtime);
   if (!auth.ok) return auth.response;
 
@@ -94,7 +107,7 @@ export async function POST(request: Request) {
   const scope = `deliverables:post:${String(rawBody['releaseId'] ?? 'unknown')}`;
   const paramsHash = computeCanonicalParamsHash(rawBody);
 
-  const idem = runtime.checkIdempotency({
+  const reserved = runtime.reserveIdempotencyInFlight({
     tenantId: actor.tenantId,
     actorId: actor.actorId,
     scope,
@@ -103,25 +116,38 @@ export async function POST(request: Request) {
     paramsHash,
   });
 
-  if (idem.kind === 'conflict') {
+  if (reserved.kind === 'conflict' || reserved.kind === 'version_mismatch') {
     return apiErrorResponse({
-      status: 409,
-      code: 'CONFLICT_PARAMS_OR_INVALIDATED',
-      message: idem.reason,
+      status: reserved.kind === 'version_mismatch' ? 412 : 409,
+      code:
+        reserved.kind === 'version_mismatch'
+          ? 'PRECONDITION_VERSION_MISMATCH'
+          : 'CONFLICT_PARAMS_OR_INVALIDATED',
+      message: reserved.reason,
       requestId,
       operationId,
     });
   }
 
-  if (idem.kind === 'replay') {
-    return NextResponse.json(idem.record.body, {
-      status: idem.record.status,
+  if (reserved.kind === 'replay') {
+    return NextResponse.json(reserved.record.body, {
+      status: reserved.record.status,
       headers: {
         'Cache-Control': 'no-store',
         'X-Idempotency-Replayed': 'true',
       },
     });
   }
+
+  const releaseInFlight = () => {
+    runtime.releaseIdempotencyInFlight({
+      tenantId: actor.tenantId,
+      actorId: actor.actorId,
+      scope,
+      idempotencyKey,
+      operationId,
+    });
+  };
 
   const { operationId: _opId, ...renderFields } = rawBody;
   const oppIdForEpoch =
@@ -145,6 +171,7 @@ export async function POST(request: Request) {
   });
 
   if (!result.ok) {
+    releaseInFlight();
     if (result.status === 404) {
       return uniformNotFoundResponse(requestId);
     }
@@ -161,8 +188,6 @@ export async function POST(request: Request) {
       operationId,
     });
   }
-
-  await persistDeliverableDraftToPg(runtime, result.draft);
 
   const response = apiSuccessResponse({
     status: 201,
@@ -184,24 +209,40 @@ export async function POST(request: Request) {
     },
   });
 
-  if (idempotencyKey) {
-    const clonedBody = (await response.clone().json()) as Record<string, unknown>;
-    const idemRec = {
-      tenantId: actor.tenantId,
-      actorId: actor.actorId,
-      scope,
-      idempotencyKey,
-      operationId,
-      paramsHash,
-      outcomeStatus: 'completed' as const,
-      status: 201,
-      body: clonedBody,
-      etagVersion: result.draft.record.version,
-      createdAt: new Date().toISOString(),
-    };
-    runtime.recordIdempotency(idemRec);
-    await persistIdempotencyToPg(runtime, idemRec);
+  const clonedBody = (await response.clone().json()) as Record<string, unknown>;
+  const idemRec = {
+    tenantId: actor.tenantId,
+    actorId: actor.actorId,
+    scope,
+    idempotencyKey,
+    operationId,
+    paramsHash,
+    outcomeStatus: 'completed' as const,
+    status: 201,
+    body: clonedBody,
+    etagVersion: result.draft.record.version,
+    createdAt: new Date().toISOString(),
+  };
+
+  try {
+    await withCorePersistenceTransaction(runtime, async (tx) => {
+      await tx.upsertDeliverableDraft(result.draft);
+      await tx.upsertIdempotency(idemRec);
+    });
+  } catch (err) {
+    store.restoreDraftSnapshot(result.draft.record.draftId, null);
+    if (result.draft.record.artifactId) {
+      getArtifactVault().restoreEntrySnapshot(
+        result.draft.record.artifactId,
+        null,
+      );
+    }
+    releaseInFlight();
+    const mapped = mapCorePersistenceErrorToResponse(err, requestId, operationId);
+    if (mapped) return mapped;
+    throw err;
   }
 
+  runtime.recordIdempotency(idemRec);
   return response;
 }

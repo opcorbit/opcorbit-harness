@@ -75,7 +75,7 @@ export const DEFAULT_BYOS_CHANNEL_POLICIES: Readonly<
   agy: {
     client: 'agy',
     executionEnabled: false,
-    preselectAllowed: true,
+    preselectAllowed: false,
     allowedPreselectRoles: new Set<Actor['role']>([
       'sme_owner',
       'opportunity_approver',

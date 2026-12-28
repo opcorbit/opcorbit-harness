@@ -296,6 +296,9 @@ describe('Wave 4 Native Mobile Hardening — P1-3 Real Bearer Login & P1-4 Zero 
             status: 200,
             data: {
               approvalSigned: true,
+              serverReceipt: {
+                receiptId: 'appr_rcpt_srv_200_001',
+              },
               deliverable: {
                 record: {
                   draftId: 'drf_alpha_visible_001',
@@ -306,6 +309,7 @@ describe('Wave 4 Native Mobile Hardening — P1-3 Real Bearer Login & P1-4 Zero 
                 },
                 approvalDecision: {
                   decisionId: 'dec_srv_200_001',
+                  receiptId: 'appr_rcpt_srv_200_001',
                   approvedVersion: 3,
                   approvedRenderedSha256: SAMPLE_SHA256,
                   approvedAt: '2026-12-28T03:00:06.000Z',
@@ -344,7 +348,8 @@ describe('Wave 4 Native Mobile Hardening — P1-3 Real Bearer Login & P1-4 Zero 
 
     expect(outcome.ok).toBe(true);
     expect(outcome.approved).toBe(true);
-    expect(outcome.receiptId).toBe('dec_srv_200_001');
+    expect(outcome.receiptId).toBe('appr_rcpt_srv_200_001');
+    expect(outcome.decisionId).toBe('dec_srv_200_001');
     expect(outcome.status).toBe(200);
     expect(
       outcome.items.find((i) => i.id === 'appr_alpha_v3_001')?.status,

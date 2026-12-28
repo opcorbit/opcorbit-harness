@@ -4,7 +4,6 @@ import { AuthorizationPurposeSchema } from '@contracts/authorization';
 import { ThreeFieldReleasePayloadSchema } from '@contracts/releases';
 import { ControlRevocationError } from '@/control-plane/epoch-memory';
 import {
-  CorePersistenceUnavailableError,
   apiErrorResponse,
   apiSuccessResponse,
   buildDefaultMeta,
@@ -14,12 +13,11 @@ import {
   extractIdempotencyKey,
   extractOperationId,
   getRuntimeState,
+  mapCorePersistenceErrorToResponse,
   parseIfMatchVersion,
-  persistApprovalReceiptToPg,
-  persistIdempotencyToPg,
-  persistReleaseToPg,
   requireAuthContext,
   uniformNotFoundResponse,
+  withCorePersistenceTransaction,
 } from '@/http';
 import {
   idempotencyKeyRequiredResponse,
@@ -69,7 +67,13 @@ const IssueReleaseBodySchema = z.object({
 export async function GET(request: Request) {
   const requestId = createRequestId(request);
   const runtime = getRuntimeState();
-  await ensureCoreStateHydratedFromPg(runtime);
+  try {
+    await ensureCoreStateHydratedFromPg(runtime);
+  } catch (err) {
+    const mapped = mapCorePersistenceErrorToResponse(err, requestId);
+    if (mapped) return mapped;
+    throw err;
+  }
   const auth = requireAuthContext(request, requestId, runtime);
   if (!auth.ok) return auth.response;
 
@@ -96,13 +100,19 @@ export async function GET(request: Request) {
 export async function POST(request: Request) {
   const requestId = createRequestId(request);
   const runtime = getRuntimeState();
-  await ensureCoreStateHydratedFromPg(runtime);
+  try {
+    await ensureCoreStateHydratedFromPg(runtime);
+  } catch (err) {
+    const mapped = mapCorePersistenceErrorToResponse(err, requestId);
+    if (mapped) return mapped;
+    throw err;
+  }
   const auth = requireAuthContext(request, requestId, runtime);
   if (!auth.ok) return auth.response;
 
   getDeliverableStore();
   const releaseStore = getReleaseStore();
-  const { actor } = auth.context;
+  const { actor, session } = auth.context;
 
   let rawBody: unknown;
   try {
@@ -193,8 +203,6 @@ export async function POST(request: Request) {
     });
   }
 
-  // Check opportunity evidenceVersion freshness BEFORE Idempotency-Key check
-  // so stale If-Match always returns 412 cleanly.
   const targetOpp = releaseStore.opportunities.get(body.opportunityId);
   if (
     targetOpp &&
@@ -211,7 +219,7 @@ export async function POST(request: Request) {
     });
   }
 
-  // P1-7: Unconditional mandatory Idempotency-Key (400; zero synthetic-op-fallback fallback)
+  // P1-7: Unconditional mandatory Idempotency-Key (400)
   if (!idempotencyKey) {
     return idempotencyKeyRequiredResponse(
       requestId,
@@ -220,8 +228,60 @@ export async function POST(request: Request) {
     );
   }
 
-  // C01 fail-closed revocation check before issuing release
-  const expectedControlEpoch = body.expectedControlEpoch ?? body.controlEpoch;
+  // P0-B: Atomically reserve idempotency in-flight BEFORE any mutation
+  const reserved = runtime.reserveIdempotencyInFlight({
+    tenantId: actor.tenantId,
+    actorId: actor.actorId,
+    scope,
+    idempotencyKey,
+    operationId,
+    paramsHash,
+    expectedVersion: parsedIfMatch.version,
+  });
+  if (reserved.kind === 'version_mismatch') {
+    return apiErrorResponse({
+      status: 412,
+      code: 'PRECONDITION_VERSION_MISMATCH',
+      message: reserved.reason,
+      requestId,
+      operationId,
+    });
+  }
+  if (reserved.kind === 'conflict') {
+    return apiErrorResponse({
+      status: 409,
+      code: 'CONFLICT_PARAMS_OR_INVALIDATED',
+      message: reserved.reason,
+      requestId,
+      operationId,
+    });
+  }
+  if (reserved.kind === 'replay') {
+    return NextResponse.json(reserved.record.body, {
+      status: reserved.record.status,
+      headers: {
+        'Cache-Control': 'no-store',
+        'X-Idempotency-Replayed': 'true',
+        'x-request-id': requestId,
+      },
+    });
+  }
+
+  const releaseInFlight = () => {
+    runtime.releaseIdempotencyInFlight({
+      tenantId: actor.tenantId,
+      actorId: actor.actorId,
+      scope,
+      idempotencyKey,
+      operationId,
+    });
+  };
+
+  // P0-C: Strict C01 fail-closed epoch check (NEVER default to currentControlEpoch!)
+  const boundFallbackEpoch =
+    session?.controlEpoch ?? targetOpp?.controlEpoch ?? 1;
+  const expectedControlEpoch =
+    body.expectedControlEpoch ?? body.controlEpoch ?? boundFallbackEpoch;
   const currentControlEpoch = runtime.controlPlane.getControlEpoch(
     actor.tenantId,
     body.opportunityId,
@@ -238,6 +298,7 @@ export async function POST(request: Request) {
       expectedControlEpoch,
     );
   } catch (err) {
+    releaseInFlight();
     if (err instanceof ControlRevocationError) {
       return apiErrorResponse({
         status: 409,
@@ -275,6 +336,7 @@ export async function POST(request: Request) {
   });
 
   if (!issued.ok) {
+    releaseInFlight();
     if (issued.status === 404) {
       return uniformNotFoundResponse(requestId);
     }
@@ -294,7 +356,9 @@ export async function POST(request: Request) {
   }
 
   const serverReceipt = {
-    receiptId: issued.release.serverReceiptId ?? `rel_rcpt_${issued.release.record.releaseId}`,
+    receiptId:
+      issued.release.serverReceiptId ??
+      `rel_rcpt_${issued.release.record.releaseId}`,
     tenantId: issued.release.record.tenantId,
     projectId: issued.release.record.projectId,
     opportunityId: issued.release.record.opportunityId,
@@ -313,22 +377,6 @@ export async function POST(request: Request) {
     idempotencyKey,
     recordedAt: issued.release.record.issuedAt,
   };
-
-  try {
-    await persistReleaseToPg(runtime, issued.release);
-    await persistApprovalReceiptToPg(runtime, serverReceipt);
-  } catch (err) {
-    if (err instanceof CorePersistenceUnavailableError) {
-      return apiErrorResponse({
-        status: 503,
-        code: 'CHANNEL_UNAVAILABLE_NO_FALLBACK',
-        message: err.message,
-        requestId,
-        operationId,
-      });
-    }
-    throw err;
-  }
 
   const response = apiSuccessResponse({
     status: 201,
@@ -363,8 +411,27 @@ export async function POST(request: Request) {
     etagVersion: issued.release.version,
     createdAt: issued.release.record.issuedAt,
   };
-  runtime.recordIdempotency(idemRec);
-  await persistIdempotencyToPg(runtime, idemRec);
 
+  // P0-B: Single atomic PostgreSQL 18 transaction (opportunity version check +
+  // release + approval_receipt + idempotency); roll back in-memory release on error!
+  try {
+    await withCorePersistenceTransaction(runtime, async (tx) => {
+      await tx.assertOpportunityEvidenceVersion(
+        body.opportunityId,
+        expectedEvidenceVersion,
+      );
+      await tx.upsertRelease(issued.release);
+      await tx.insertApprovalReceipt(serverReceipt);
+      await tx.upsertIdempotency(idemRec);
+    });
+  } catch (err) {
+    releaseStore.restoreReleaseSnapshot(issued.release.record.releaseId, null);
+    releaseInFlight();
+    const mapped = mapCorePersistenceErrorToResponse(err, requestId, operationId);
+    if (mapped) return mapped;
+    throw err;
+  }
+
+  runtime.recordIdempotency(idemRec);
   return response;
 }

@@ -78,6 +78,8 @@ export interface GuardedInboxActionOutcome {
   message: string;
   operationId: string | null;
   receiptId: string | null;
+  decisionId?: string | null;
+  resourceId?: string | null;
   routePath: string | null;
   items: InboxApprovalItem[];
   nextGuardState: OfflineGuardState;
@@ -87,6 +89,8 @@ export interface GuardedInboxActionOutcome {
 export interface ReceiptValidationResult {
   valid: boolean;
   receiptId: string | null;
+  decisionId?: string | null;
+  resourceId?: string | null;
   reason: string;
 }
 
@@ -335,6 +339,23 @@ export function validateServerApprovalReceipt(params: {
     };
   }
 
+  const serverReceiptObj =
+    asRecord(data.serverReceipt) ?? asRecord(data.approvalReceipt);
+  const serverReceiptId =
+    typeof serverReceiptObj?.receiptId === 'string' &&
+    serverReceiptObj.receiptId.trim().length >= 6
+      ? serverReceiptObj.receiptId.trim()
+      : null;
+
+  if (!serverReceiptId) {
+    return {
+      valid: false,
+      receiptId: null,
+      reason:
+        '服务端响应缺少持久化 serverReceipt.receiptId，严禁用 decisionId 或 resourceId 冒充回执。',
+    };
+  }
+
   if (params.actionKind === 'approve') {
     const deliverable = asRecord(data.deliverable);
     const record = asRecord(deliverable?.record);
@@ -351,6 +372,17 @@ export function validateServerApprovalReceipt(params: {
         receiptId: null,
         reason:
           '服务端响应缺少持久化交付件核准回执（deliverable.approvalDecision.decisionId），拒绝标记已批准。',
+      };
+    }
+    if (
+      typeof decision.receiptId === 'string' &&
+      decision.receiptId.trim() !== serverReceiptId
+    ) {
+      return {
+        valid: false,
+        receiptId: null,
+        reason:
+          '服务端 deliverable.approvalDecision.receiptId 与 serverReceipt.receiptId 不一致，拒绝标记已批准。',
       };
     }
     if (record.status !== 'approved_internal_only') {
@@ -410,7 +442,12 @@ export function validateServerApprovalReceipt(params: {
     }
     return {
       valid: true,
-      receiptId: decisionId,
+      receiptId: serverReceiptId,
+      decisionId,
+      resourceId:
+        typeof record.draftId === 'string'
+          ? record.draftId
+          : (params.expectedDraftId ?? null),
       reason: 'verified_deliverable_approval',
     };
   }
@@ -460,7 +497,9 @@ export function validateServerApprovalReceipt(params: {
     }
     return {
       valid: true,
-      receiptId: releaseId,
+      receiptId: serverReceiptId,
+      decisionId: null,
+      resourceId: releaseId,
       reason: 'verified_stage04_release',
     };
   }
@@ -502,7 +541,10 @@ export function validateServerApprovalReceipt(params: {
   }
   return {
     valid: true,
-    receiptId: decisionId,
+    receiptId: serverReceiptId,
+    decisionId,
+    resourceId:
+      typeof resource.resourceId === 'string' ? resource.resourceId : null,
     reason: 'verified_dual_device_decision',
   };
 }
@@ -571,12 +613,14 @@ export async function executeInboxReadAction(
 
   const opId = createOperationId('op_read');
   const idempotencyKey = `idem_${opId}`;
+  // P1-2: Strictly use independent inboxSourceVersion (never target draftVersion!)
+  const inboxSourceVersion = target.inboxSourceVersion ?? target.version;
 
   const res = await opcorbitMobileFetch(route.path, RawServerResponseSchema, {
     baseUrl: params.baseUrl,
     method: 'POST',
     sessionToken: token,
-    ifMatchVersion: target.version,
+    ifMatchVersion: inboxSourceVersion,
     idempotencyKey,
     operationId: opId,
     signal: params.signal,
@@ -587,7 +631,7 @@ export async function executeInboxReadAction(
       inboxId: target.inboxId,
       projectId: target.projectId,
       opportunityId: target.opportunityId,
-      sourceVersion: target.version,
+      sourceVersion: inboxSourceVersion,
       policyEpoch: target.policyEpoch,
       controlEpoch: target.controlEpoch,
     },
@@ -873,7 +917,9 @@ export async function executeGuardedInboxAction(
       draftId: target.targetDraftId,
       expectedRenderedSha256: target.expectedRenderedSha256,
       ifMatchVersion: targetVersion,
+      expectedPolicyEpoch: target.policyEpoch,
       policyEpoch: target.policyEpoch,
+      expectedControlEpoch: target.controlEpoch,
       controlEpoch: target.controlEpoch,
       smeSinglePersonModeEnabled:
         confCheck.value.smeSinglePersonModeEnabled ?? false,
@@ -942,7 +988,9 @@ export async function executeGuardedInboxAction(
       checklist,
       purpose: 'release_issue_03_to_04',
       expectedEvidenceVersion: targetVersion,
+      expectedPolicyEpoch: target.policyEpoch,
       policyEpoch: target.policyEpoch,
+      expectedControlEpoch: target.controlEpoch,
       controlEpoch: target.controlEpoch,
       reviewerActorId,
       smeSinglePersonModeEnabled:
@@ -1079,6 +1127,8 @@ export async function executeGuardedInboxAction(
     status: res.status,
     operationId: opId,
     receiptId: receiptCheck.receiptId,
+    decisionId: receiptCheck.decisionId ?? null,
+    resourceId: receiptCheck.resourceId ?? null,
     routePath: route.path,
     items: nextItems,
     nextGuardState: params.guardState,

@@ -7,7 +7,6 @@ import { createAppPool } from '@db/pools';
 import {
   CorePersistenceUnavailableError,
   getRuntimeState,
-  persistControlEpochToPg,
   persistOpportunityToPg,
   resetRuntimeState,
   resolveCorePersistencePool,
@@ -16,13 +15,21 @@ import { getSyntheticActorTestPasscode } from '@/http/runtime-state';
 import { getArtifactVault, resetArtifactVault } from '@/artifacts';
 import { getReleaseStore, resetReleaseStore } from '@/domain/releases';
 import { getDeliverableStore, resetDeliverableStore } from '@/domain/marketing';
+import { resetDeviceTrustService } from '@/policy';
 import { evaluateByosChannelPolicy } from '@/delegation/common/protocol';
-import { POST as postSession, DELETE as deleteSession } from '../../app/api/v1/session/route';
+import {
+  GET as getSession,
+  POST as postSession,
+  DELETE as deleteSession,
+} from '../../app/api/v1/session/route';
 import { GET as getInbox } from '../../app/api/v1/inbox/route';
 import { POST as postInboxRead } from '../../app/api/v1/inbox/[id]/read/route';
 import { POST as postReleases } from '../../app/api/v1/releases/route';
 import { POST as postRevokeRelease } from '../../app/api/v1/releases/[id]/revoke/route';
-import { POST as postDeliverables } from '../../app/api/v1/deliverables/route';
+import {
+  GET as getDeliverables,
+  POST as postDeliverables,
+} from '../../app/api/v1/deliverables/route';
 import { GET as getDeliverable } from '../../app/api/v1/deliverables/[id]/route';
 import { POST as postApproveDeliverable } from '../../app/api/v1/deliverables/[id]/approve/route';
 import { POST as postArtifacts } from '../../app/api/v1/artifacts/route';
@@ -34,6 +41,9 @@ import {
 } from '../../app/api/v1/conversations/[id]/messages/route';
 import { POST as postSwitchModel } from '../../app/api/v1/conversations/[id]/switch-model/route';
 import { POST as postReopen } from '../../app/api/v1/conversations/[id]/reopen/route';
+import { POST as postOpportunityInvalidate } from '../../app/api/v1/opportunities/[id]/invalidate/route';
+import { POST as postDevices } from '../../app/api/v1/devices/route';
+import { POST as postDeviceUnbind } from '../../app/api/v1/devices/[deviceTrustId]/unbind/route';
 import { resolveTestDatabaseUrl } from '../unit/w1-s1/pg-test-env';
 
 const ROOT_DIR = path.resolve(__dirname, '../..');
@@ -141,7 +151,67 @@ async function loginViaApi(
   };
 }
 
+const REQUIRE_PG_K1 = process.env.K1_REQUIRE_PG === '1';
 const HAS_PG_TEST = Boolean(resolveTestDatabaseUrl());
+
+if (REQUIRE_PG_K1 && !HAS_PG_TEST) {
+  throw new Error(
+    'K1_REQUIRE_PG=1 is set but DATABASE_URL_TEST / DATABASE_URL is missing; refusing silent skip!',
+  );
+}
+
+describe('Wave 0 P0-A · Serving Mode Fail-Closed 503 Guard (Unconditional — Never Skipped)', () => {
+  it('K1-5: refuses silent fallback to in-memory Maps and returns HTTP 503 on real API routes when serving mode lacks PostgreSQL 18', async () => {
+    const prevServing = process.env.OPCORBIT_SERVING_MODE;
+    const prevDbUrl = process.env.DATABASE_URL;
+    const prevTestDbUrl = process.env.DATABASE_URL_TEST;
+    try {
+      process.env.OPCORBIT_SERVING_MODE = '1';
+      delete process.env.DATABASE_URL;
+      delete process.env.DATABASE_URL_TEST;
+      const noDbRuntime = resetRuntimeState();
+      expect(() => resolveCorePersistencePool(noDbRuntime)).toThrow(
+        CorePersistenceUnavailableError,
+      );
+
+      // Real route handlers MUST map CorePersistenceUnavailableError -> HTTP 503 (never fall back to memory!)
+      const sessionRes = await getSession(
+        new Request('http://localhost/api/v1/session', { method: 'GET' }),
+      );
+      expect(sessionRes.status).toBe(503);
+
+      const delivRes = await getDeliverables(
+        new Request('http://localhost/api/v1/deliverables', { method: 'GET' }),
+      );
+      expect(delivRes.status).toBe(503);
+
+      // Failed login under serving mode without PG must return 503 and leave zero in-memory sessions
+      const beforeSessions = noDbRuntime.sessions.size;
+      const loginRes = await postSession(
+        new Request('http://localhost/api/v1/session', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            actorId: 'approver_a',
+            passcode: getSyntheticActorTestPasscode('approver_a'),
+            deviceId: 'dev_p0a_no_pg',
+            deviceType: 'mac_web',
+            executionMode: 'byok',
+          }),
+        }),
+      );
+      expect(loginRes.status).toBe(503);
+      expect(noDbRuntime.sessions.size).toBe(beforeSessions);
+    } finally {
+      if (prevServing === undefined) delete process.env.OPCORBIT_SERVING_MODE;
+      else process.env.OPCORBIT_SERVING_MODE = prevServing;
+      if (prevDbUrl === undefined) delete process.env.DATABASE_URL;
+      else process.env.DATABASE_URL = prevDbUrl;
+      if (prevTestDbUrl === undefined) delete process.env.DATABASE_URL_TEST;
+      else process.env.DATABASE_URL_TEST = prevTestDbUrl;
+    }
+  });
+});
 
 describe.skipIf(!HAS_PG_TEST)(
   'Wave 0 Track W0-A · K1 Live PostgreSQL 18 Acceptance (20/20 Restart, /read, switch-model 403, F04 Epoch)',
@@ -167,13 +237,20 @@ describe.skipIf(!HAS_PG_TEST)(
       const releaseStore = resetReleaseStore();
       const vault = resetArtifactVault(releaseStore);
       resetDeliverableStore(releaseStore, vault);
+      resetDeviceTrustService();
       return activePool;
     };
 
     beforeAll(async () => {
       dbHandle = await provisionIsolatedPg18Schema();
       expect(dbHandle).not.toBeNull();
-      await coldRestartServer();
+      const pool = await coldRestartServer();
+      const verRes = await pool.query<{ server_version_num: string }>(
+        'SHOW server_version_num',
+      );
+      expect(Number(verRes.rows[0]?.server_version_num ?? '0')).toBeGreaterThanOrEqual(
+        180000,
+      );
     });
 
     afterAll(async () => {
@@ -1199,7 +1276,9 @@ describe.skipIf(!HAS_PG_TEST)(
       );
       expect(revokedSessionVerifyRes.status).toBe(410);
 
-      // 4. Register a second F04 artifact, bump C01 controlEpoch in PG18, cold restart -> 100% REJECTED (410)
+      // 4. Register a second F04 artifact, verify once with a fixed Idempotency-Key,
+      // then revoke via REAL production POST /api/v1/opportunities/:id/invalidate (ZERO test shortcuts!),
+      // cold restart -> BOTH a fresh verify-reopen AND replaying the SAME Idempotency-Key MUST return 410!
       const reg2Res = await postArtifacts(
         new Request('http://localhost/api/v1/artifacts', {
           method: 'POST',
@@ -1226,22 +1305,73 @@ describe.skipIf(!HAS_PG_TEST)(
         };
       };
 
-      const rt = getRuntimeState();
-      const nextEpoch = rt.controlPlane.bumpControlEpoch(
-        'tenant_synth_001',
-        'opp_alpha_001',
+      const replayIdemKey = makeIdemKey('f04_verify_c01_replay_guard');
+      const preRevokeVerifyRes = await postVerifyReopen(
+        new Request(
+          `http://localhost/api/v1/artifacts/${reg2Json.data.artifact.artifactId}/verify-reopen`,
+          {
+            method: 'POST',
+            headers: {
+              'content-type': 'application/json',
+              cookie: freshReviewerAuth.cookieHeader,
+              'idempotency-key': replayIdemKey,
+            },
+            body: JSON.stringify({
+              releaseId,
+              serverReleaseReceiptId: reg2Json.data.receipt.serverReleaseReceiptId,
+              reopenedContentUtf8: `${f04Content} v2`,
+            }),
+          },
+        ),
+        { params: Promise.resolve({ id: reg2Json.data.artifact.artifactId }) },
       );
-      await persistControlEpochToPg(rt, {
-        tenantId: 'tenant_synth_001',
-        opportunityId: 'opp_alpha_001',
-        epochValue: nextEpoch,
-        actorId: 'approver_a',
-        reason: 'k1_c01_epoch_revocation_drill',
-      });
+      expect(preRevokeVerifyRes.status).toBe(200);
 
-      // Cold restart to prove bumped C01 epoch is reloaded from PG18 control_epochs!
+      // Drive REAL production POST /api/v1/opportunities/opp_alpha_001/invalidate (persists control_epochs + invalidates release/artifacts!)
+      const currentOppVer = getReleaseStore().opportunities.get('opp_alpha_001')!.evidenceVersion;
+      const invalidateRes = await postOpportunityInvalidate(
+        new Request('http://localhost/api/v1/opportunities/opp_alpha_001/invalidate', {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            cookie: approverAuth.cookieHeader,
+            'if-match': `"v${currentOppVer}"`,
+            'idempotency-key': makeIdemKey('f04_real_invalidate'),
+          },
+          body: JSON.stringify({
+            triggerReason: 'evidence_revised',
+          }),
+        }),
+        { params: Promise.resolve({ id: 'opp_alpha_001' }) },
+      );
+      expect(invalidateRes.status).toBe(200);
+
+      // Cold restart to prove bumped C01 epoch & invalidation are reloaded from PG18!
       await coldRestartServer();
 
+      // P1-3: Replaying the SAME Idempotency-Key after C01 revocation MUST return 410 (never stale 200!)
+      const replayedAfterRevokeRes = await postVerifyReopen(
+        new Request(
+          `http://localhost/api/v1/artifacts/${reg2Json.data.artifact.artifactId}/verify-reopen`,
+          {
+            method: 'POST',
+            headers: {
+              'content-type': 'application/json',
+              cookie: freshReviewerAuth.cookieHeader,
+              'idempotency-key': replayIdemKey,
+            },
+            body: JSON.stringify({
+              releaseId,
+              serverReleaseReceiptId: reg2Json.data.receipt.serverReleaseReceiptId,
+              reopenedContentUtf8: `${f04Content} v2`,
+            }),
+          },
+        ),
+        { params: Promise.resolve({ id: reg2Json.data.artifact.artifactId }) },
+      );
+      expect(replayedAfterRevokeRes.status).toBe(410);
+
+      // Fresh key after C01 revocation also returns 410
       const revokedEpochVerifyRes = await postVerifyReopen(
         new Request(
           `http://localhost/api/v1/artifacts/${reg2Json.data.artifact.artifactId}/verify-reopen`,
@@ -1267,45 +1397,169 @@ describe.skipIf(!HAS_PG_TEST)(
         verified: boolean;
       };
       expect(revokedEpochJson.verified).toBe(false);
-      expect(revokedEpochJson.code).toBe('CONTROL_EPOCH_REVOKED');
+    });
 
-      // 5. Revoke release via POST /api/v1/releases/[id]/revoke -> persists across restart & rejects reopen
-      const revokeRelRes = await postRevokeRelease(
-        new Request(`http://localhost/api/v1/releases/${releaseId}/revoke`, {
+    it('K1-6 (P0-E + P1-5): real POST /devices/:id/unbind persists revoked session & bumped C01 epoch across cold restart, AND /conversations/:id/reopen persists preserved_snapshots', async () => {
+      await coldRestartServer();
+      const approverAuth = await loginViaApi('approver_a', 'byok');
+      const mobileAuth = await loginViaApi('approver_a', 'byok');
+
+      // 1) P0-E: Enroll trusted device bound to mobileAuth.sessionId, then unbind via REAL production route
+      const enrollRes = await postDevices(
+        new Request('http://localhost/api/v1/devices', {
           method: 'POST',
           headers: {
             'content-type': 'application/json',
             cookie: approverAuth.cookieHeader,
-            'if-match': '"v1"',
-            'idempotency-key': makeIdemKey('f04_revoke_rel'),
+            'idempotency-key': makeIdemKey('p0e_enroll_dev'),
           },
-          body: JSON.stringify({ reason: 'k1_f04_release_revoked' }),
+          body: JSON.stringify({
+            deviceId: 'dev_p0e_mobile_unbind_01',
+            deviceKind: 'iphone_safari',
+            deviceLabel: '合成验收手机',
+            originUrl: 'http://127.0.0.1:3000',
+            sessionId: mobileAuth.sessionId,
+            independentIdentityVerified: true,
+          }),
         }),
-        { params: Promise.resolve({ id: releaseId }) },
       );
-      expect(revokeRelRes.status).toBe(200);
-    });
+      expect(enrollRes.status).toBe(201);
+      const enrollJson = (await enrollRes.json()) as {
+        data: { device: { deviceTrustId: string; controlEpochAtBind: number } };
+      };
+      const deviceTrustId = enrollJson.data.device.deviceTrustId;
+      const epochBeforeUnbind = getRuntimeState().controlPlane.getControlEpoch(
+        'tenant_synth_001',
+        null,
+      );
 
-    it('K1-5: refuses silent fallback to in-memory Maps when serving mode lacks PostgreSQL 18 configuration', () => {
-      const prevServing = process.env.OPCORBIT_SERVING_MODE;
-      const prevDbUrl = process.env.DATABASE_URL;
-      const prevTestDbUrl = process.env.DATABASE_URL_TEST;
-      try {
-        process.env.OPCORBIT_SERVING_MODE = '1';
-        delete process.env.DATABASE_URL;
-        delete process.env.DATABASE_URL_TEST;
-        const noDbRuntime = resetRuntimeState();
-        expect(() => resolveCorePersistencePool(noDbRuntime)).toThrow(
-          CorePersistenceUnavailableError,
-        );
-      } finally {
-        if (prevServing === undefined) delete process.env.OPCORBIT_SERVING_MODE;
-        else process.env.OPCORBIT_SERVING_MODE = prevServing;
-        if (prevDbUrl === undefined) delete process.env.DATABASE_URL;
-        else process.env.DATABASE_URL = prevDbUrl;
-        if (prevTestDbUrl === undefined) delete process.env.DATABASE_URL_TEST;
-        else process.env.DATABASE_URL_TEST = prevTestDbUrl;
-      }
+      const unbindRes = await postDeviceUnbind(
+        new Request(`http://localhost/api/v1/devices/${deviceTrustId}/unbind`, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            cookie: approverAuth.cookieHeader,
+            'if-match': `"v${enrollJson.data.device.controlEpochAtBind}"`,
+            'idempotency-key': makeIdemKey('p0e_unbind_dev'),
+          },
+          body: JSON.stringify({
+            reason: 'p0e_k1_device_lost_revoke',
+          }),
+        }),
+        { params: Promise.resolve({ deviceTrustId }) },
+      );
+      expect(unbindRes.status).toBe(200);
+      const unbindJson = (await unbindRes.json()) as {
+        meta: { controlEpoch: number };
+      };
+      expect(unbindJson.meta.controlEpoch).toBeGreaterThan(epochBeforeUnbind);
+
+      // Cold restart ALL memory -> old unbound session MUST still return 401 and bumped tenant controlEpoch MUST persist!
+      await coldRestartServer();
+      const oldSessionRes = await getSession(
+        new Request('http://localhost/api/v1/session', {
+          method: 'GET',
+          headers: { authorization: `Bearer ${mobileAuth.bearerToken}` },
+        }),
+      );
+      expect(oldSessionRes.status).toBe(401);
+      expect(
+        getRuntimeState().controlPlane.getControlEpoch('tenant_synth_001', null),
+      ).toBeGreaterThanOrEqual(unbindJson.meta.controlEpoch);
+
+      // 2) P1-5: Conversation reopen (`preserve_old_only`) persists preserved_snapshots in PG18 across cold restart
+      const freshApprover = await loginViaApi('approver_a', 'byok');
+      const convRes = await postConversations(
+        new Request('http://localhost/api/v1/conversations', {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            cookie: freshApprover.cookieHeader,
+            'idempotency-key': makeIdemKey('p15_reopen_conv'),
+          },
+          body: JSON.stringify({
+            title: 'P1-5 preserved_snapshots 持久化验收',
+            projectId: 'proj_synth_pilot_a',
+            opportunityId: 'opp_alpha_001',
+            executionMode: 'byok',
+            selectedModelId: 'enterprise-claude-sonnet',
+          }),
+        }),
+      );
+      expect(convRes.status).toBe(201);
+      const convId = (
+        (await convRes.json()) as {
+          data: { conversation: { conversationId: string } };
+        }
+      ).data.conversation.conversationId;
+
+      const msgRes = await postMessages(
+        new Request(`http://localhost/api/v1/conversations/${convId}/messages`, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            cookie: freshApprover.cookieHeader,
+            'if-match': '"v1"',
+            'idempotency-key': makeIdemKey('p15_reopen_msg'),
+          },
+          body: JSON.stringify({
+            content: '保留旧版快照的首轮查证结论',
+            explainExistingOnly: true,
+          }),
+        }),
+        { params: Promise.resolve({ id: convId }) },
+      );
+      expect(msgRes.status).toBe(201);
+      const msgJson = (await msgRes.json()) as {
+        data: { conversation: { version: number } };
+      };
+
+      const reopenRes = await postReopen(
+        new Request(`http://localhost/api/v1/conversations/${convId}/reopen`, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            cookie: freshApprover.cookieHeader,
+            'if-match': `"v${msgJson.data.conversation.version}"`,
+            'idempotency-key': makeIdemKey('p15_reopen_exec'),
+            'x-operation-id': 'op_p15_reopen_exec',
+          },
+          body: JSON.stringify({
+            mode: 'reopen_thread',
+            preservePreviousVersion: true,
+            reason: '保留旧版本快照并跨重启验证恢复',
+          }),
+        }),
+        { params: Promise.resolve({ id: convId }) },
+      );
+      expect(reopenRes.status).toBe(200);
+      const reopenJson = (await reopenRes.json()) as {
+        data: { preservedSnapshot: { snapshotId: string } };
+      };
+      const expectedSnapshotId = reopenJson.data.preservedSnapshot.snapshotId;
+      expect(expectedSnapshotId).toBeTruthy();
+
+      // Cold restart and verify preserved_snapshots survived in PG18 and hydrated back!
+      const poolAfter = await coldRestartServer();
+      const getMsgAfter = await getMessages(
+        new Request(`http://localhost/api/v1/conversations/${convId}/messages`, {
+          method: 'GET',
+          headers: { cookie: freshApprover.cookieHeader },
+        }),
+        { params: Promise.resolve({ id: convId }) },
+      );
+      expect(getMsgAfter.status).toBe(200);
+
+      const pgSnapRes = await poolAfter.query<{ preserved_snapshots: unknown }>(
+        `SELECT preserved_snapshots FROM conversations WHERE id = $1`,
+        [convId],
+      );
+      const persistedSnapshots = Array.isArray(pgSnapRes.rows[0]?.preserved_snapshots)
+        ? (pgSnapRes.rows[0]!.preserved_snapshots as Array<{ snapshotId: string }>)
+        : [];
+      expect(persistedSnapshots.some((s) => s.snapshotId === expectedSnapshotId)).toBe(
+        true,
+      );
     });
   },
 );

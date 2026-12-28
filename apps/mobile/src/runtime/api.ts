@@ -782,12 +782,22 @@ const InboxListResponseSchema = z.object({
     items: z.array(
       z.object({
         inboxId: z.string().min(1),
+        tenantId: z.string().min(1).optional(),
         projectId: z.string().min(1),
+        sourceResourceType: z
+          .enum(['opportunity', 'work_item', 'handoff'])
+          .optional(),
         sourceResourceId: z.string().min(1),
         sourceVersion: z.number().int().positive(),
+        category: z
+          .enum(['approval_required', 'evidence_invalidated', 'handoff_reply'])
+          .optional(),
+        title: z.string().optional(),
+        summary: z.string().optional(),
         isRead: z.boolean(),
         closed: z.boolean(),
         approvalSigned: z.boolean(),
+        createdAt: z.string().optional(),
       }),
     ),
     authorizedTotalCount: z.number().int().nonnegative().optional(),
@@ -798,12 +808,33 @@ const InboxListResponseSchema = z.object({
 
 export interface ServerInboxSyncItem {
   inboxId: string;
+  tenantId?: string;
   projectId: string;
+  sourceResourceType?: 'opportunity' | 'work_item' | 'handoff';
   sourceResourceId: string;
   sourceVersion: number;
+  category?: 'approval_required' | 'evidence_invalidated' | 'handoff_reply';
+  title?: string;
+  summary?: string;
   isRead: boolean;
   closed: boolean;
   approvalSigned: boolean;
+  createdAt?: string;
+}
+
+export interface ServerDeliverableDiscoveryItem {
+  draftId: string;
+  tenantId: string;
+  projectId: string;
+  opportunityId: string;
+  releaseId: string;
+  version: number;
+  status: string;
+  title: string;
+  renderedSha256: string;
+  policyEpoch: number;
+  controlEpoch: number;
+  updatedAt?: string;
 }
 
 export interface MobileRehydrateResult {
@@ -813,6 +844,7 @@ export interface MobileRehydrateResult {
   sessionPolicyEpoch?: number;
   verifiedTargets: VerifiedTargetSnapshot[];
   serverInboxItems?: ServerInboxSyncItem[];
+  discoveredDeliverables?: ServerDeliverableDiscoveryItem[];
   allowedProjectIds?: string[];
   lifecycleMessage: string;
   feedbackMessage: string;
@@ -939,6 +971,8 @@ export async function rehydrateMobileVersionTruth(params: {
   });
 
   const verifiedTargets: VerifiedTargetSnapshot[] = [];
+  const discoveredDeliverables: ServerDeliverableDiscoveryItem[] = [];
+  const seenTargetIds = new Set<string>();
   const nowIso = new Date().toISOString();
   const isProjectAuthorized = (projectId: string): boolean => {
     if (!allowedProjectIds) return true;
@@ -1003,6 +1037,11 @@ export async function rehydrateMobileVersionTruth(params: {
         };
       }
 
+      const effectiveCtrlEpoch = Math.max(
+        sessionControlEpoch,
+        draftRes.data.meta.controlEpoch,
+      );
+      seenTargetIds.add(rec.draftId);
       verifiedTargets.push({
         targetId: rec.draftId,
         targetKind: 'deliverable_draft',
@@ -1010,48 +1049,67 @@ export async function rehydrateMobileVersionTruth(params: {
         version: rec.version,
         renderedSha256: rec.renderedSha256,
         policyEpoch: rec.policyEpoch,
-        controlEpoch: Math.max(
-          sessionControlEpoch,
-          draftRes.data.meta.controlEpoch,
-        ),
+        controlEpoch: effectiveCtrlEpoch,
         allowedActions: draftRes.data.meta.allowedActions,
         status: rec.status,
         verifiedAt: nowIso,
         syncGeneration,
       });
+      discoveredDeliverables.push({
+        draftId: rec.draftId,
+        tenantId: rec.tenantId ?? 'tenant_synth_001',
+        projectId: rec.projectId,
+        opportunityId: rec.opportunityId,
+        releaseId: rec.releaseId ?? '',
+        version: rec.version,
+        status: rec.status,
+        title: `交付件草稿 ${rec.draftId} (v${rec.version})`,
+        renderedSha256: rec.renderedSha256,
+        policyEpoch: rec.policyEpoch,
+        controlEpoch: effectiveCtrlEpoch,
+        updatedAt: nowIso,
+      });
     }
-  } else {
-    const listRes = await opcorbitMobileFetch(
-      '/api/v1/deliverables',
-      DeliverablesListResponseSchema,
-      {
-        baseUrl: params.baseUrl,
-        sessionToken: token,
-        signal: params.signal,
-        cacheStore: cache,
-        fetchImpl: params.fetchImpl,
-      },
-    );
-    if (isRevocationFetchFailure(listRes)) {
-      return {
-        ok: false,
-        revoked: true,
-        nextGuardState: markVersionSyncStaleOffline(sessionLockedGuard),
-        sessionPolicyEpoch,
-        verifiedTargets: [],
-        lifecycleMessage: '重读交付件列表时检测到撤权，已清屏并锁定审批',
-        feedbackMessage: '服务端认证或控制纪元已撤销，请重新登录。',
-      };
-    }
-    if (listRes.ok) {
-      for (const item of listRes.data.data.deliverables) {
-        const rec = item.record;
-        if (
-          !isProjectAuthorized(rec.projectId) ||
-          !isValidSha256Hex(rec.renderedSha256)
-        ) {
-          continue;
-        }
+  }
+
+  // P1-2: Discover any brand-new deliverable drafts (e.g. newly created from Web) via GET /api/v1/deliverables
+  const listRes = await opcorbitMobileFetch(
+    '/api/v1/deliverables',
+    DeliverablesListResponseSchema,
+    {
+      baseUrl: params.baseUrl,
+      sessionToken: token,
+      signal: params.signal,
+      cacheStore: cache,
+      fetchImpl: params.fetchImpl,
+    },
+  );
+  if (isRevocationFetchFailure(listRes)) {
+    return {
+      ok: false,
+      revoked: true,
+      nextGuardState: markVersionSyncStaleOffline(sessionLockedGuard),
+      sessionPolicyEpoch,
+      verifiedTargets: [],
+      lifecycleMessage: '重读交付件列表时检测到撤权，已清屏并锁定审批',
+      feedbackMessage: '服务端认证或控制纪元已撤销，请重新登录。',
+    };
+  }
+  if (listRes.ok) {
+    for (const item of listRes.data.data.deliverables) {
+      const rec = item.record;
+      if (
+        !isProjectAuthorized(rec.projectId) ||
+        !isValidSha256Hex(rec.renderedSha256)
+      ) {
+        continue;
+      }
+      const effectiveCtrlEpoch = Math.max(
+        sessionControlEpoch,
+        listRes.data.meta.controlEpoch,
+      );
+      if (!seenTargetIds.has(rec.draftId)) {
+        seenTargetIds.add(rec.draftId);
         const derivedActions =
           rec.status === 'draft_pending_review'
             ? ['return_for_revision', 'approve_internal_only']
@@ -1067,14 +1125,25 @@ export async function rehydrateMobileVersionTruth(params: {
           version: rec.version,
           renderedSha256: rec.renderedSha256,
           policyEpoch: rec.policyEpoch,
-          controlEpoch: Math.max(
-            sessionControlEpoch,
-            listRes.data.meta.controlEpoch,
-          ),
+          controlEpoch: effectiveCtrlEpoch,
           allowedActions: derivedActions,
           status: rec.status,
           verifiedAt: nowIso,
           syncGeneration,
+        });
+        discoveredDeliverables.push({
+          draftId: rec.draftId,
+          tenantId: rec.tenantId ?? 'tenant_synth_001',
+          projectId: rec.projectId,
+          opportunityId: rec.opportunityId,
+          releaseId: rec.releaseId ?? '',
+          version: rec.version,
+          status: rec.status,
+          title: `交付件草稿 ${rec.draftId} (v${rec.version})`,
+          renderedSha256: rec.renderedSha256,
+          policyEpoch: rec.policyEpoch,
+          controlEpoch: effectiveCtrlEpoch,
+          updatedAt: nowIso,
         });
       }
     }
@@ -1286,6 +1355,7 @@ export async function rehydrateMobileVersionTruth(params: {
     sessionPolicyEpoch,
     verifiedTargets,
     serverInboxItems,
+    discoveredDeliverables,
     allowedProjectIds,
     lifecycleMessage: `已完成目标重读（${verifiedTargets.length} 项 · v${synced.lastServerVersion} · policyEpoch=${synced.lastPolicyEpoch} · controlEpoch=${synced.lastControlEpoch}）`,
     feedbackMessage: `已从服务端重读目标版本 v${synced.lastServerVersion}、摘要与权限，审批闸口已解锁。`,

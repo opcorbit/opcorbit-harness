@@ -407,6 +407,9 @@ describe('W0-C Anti-False-Green Regression Suite (R0-02 + R0-03a F07 + R0-03b C0
               requestId: 'req_appr_pos_001',
               data: {
                 approvalSigned: true,
+                serverReceipt: {
+                  receiptId: 'appr_rcpt_persisted_9001',
+                },
                 deliverable: {
                   record: {
                     draftId: 'drf_alpha_visible_001',
@@ -418,6 +421,7 @@ describe('W0-C Anti-False-Green Regression Suite (R0-02 + R0-03a F07 + R0-03b C0
                   },
                   approvalDecision: {
                     decisionId: 'dec_persisted_9001',
+                    receiptId: 'appr_rcpt_persisted_9001',
                     reviewerActorId: 'reviewer_b',
                     approverActorId: 'approver_a',
                     approvedVersion: 3,
@@ -474,13 +478,15 @@ describe('W0-C Anti-False-Green Regression Suite (R0-02 + R0-03a F07 + R0-03b C0
 
       expect(outcome.ok).toBe(true);
       expect(outcome.approved).toBe(true);
-      expect(outcome.receiptId).toBe('dec_persisted_9001');
+      expect(outcome.receiptId).toBe('appr_rcpt_persisted_9001');
+      expect(outcome.decisionId).toBe('dec_persisted_9001');
+      expect(outcome.resourceId).toBe('drf_alpha_visible_001');
       expect(outcome.routePath).toBe(
         '/api/v1/deliverables/drf_alpha_visible_001/approve',
       );
       const updated = outcome.items.find((i) => i.id === 'appr_alpha_v3_001');
       expect(updated?.status).toBe('approved');
-      expect(updated?.approvalReceiptId).toBe('dec_persisted_9001');
+      expect(updated?.approvalReceiptId).toBe('appr_rcpt_persisted_9001');
     });
 
     it('POSITIVE-2 (release & submit_review): routes to POST /api/v1/releases and POST /api/v1/devices/decisions with full required fields', async () => {
@@ -506,6 +512,9 @@ describe('W0-C Anti-False-Green Regression Suite (R0-02 + R0-03a F07 + R0-03b C0
               status: 201,
               data: {
                 approvalSigned: true,
+                serverReceipt: {
+                  receiptId: 'rel_rcpt_issued_9002',
+                },
                 release: {
                   version: 1,
                   record: {
@@ -547,7 +556,8 @@ describe('W0-C Anti-False-Green Regression Suite (R0-02 + R0-03a F07 + R0-03b C0
       });
       expect(relOutcome.ok).toBe(true);
       expect(relOutcome.approved).toBe(true);
-      expect(relOutcome.receiptId).toBe('rel_alpha_issued_9002');
+      expect(relOutcome.receiptId).toBe('rel_rcpt_issued_9002');
+      expect(relOutcome.resourceId).toBe('rel_alpha_issued_9002');
 
       // submit_review -> POST /api/v1/devices/decisions
       let decisionUrl = '';
@@ -566,6 +576,9 @@ describe('W0-C Anti-False-Green Regression Suite (R0-02 + R0-03a F07 + R0-03b C0
               data: {
                 approvalSigned: true,
                 committed: true,
+                serverReceipt: {
+                  receiptId: 'dec_rcpt_dual_dev_9003',
+                },
                 decision: { decisionId: 'dec_dual_dev_9003', action: 'approve' },
                 resource: {
                   resourceId: 'drf_alpha_visible_001',
@@ -602,7 +615,267 @@ describe('W0-C Anti-False-Green Regression Suite (R0-02 + R0-03a F07 + R0-03b C0
       expect(decisionBody.expectedControlEpoch).toBe(4);
       expect(revOutcome.ok).toBe(true);
       expect(revOutcome.approved).toBe(true);
-      expect(revOutcome.receiptId).toBe('dec_dual_dev_9003');
+      expect(revOutcome.receiptId).toBe('dec_rcpt_dual_dev_9003');
+      expect(revOutcome.decisionId).toBe('dec_dual_dev_9003');
+      expect(revOutcome.resourceId).toBe('drf_alpha_visible_001');
+    });
+
+    it('P1-1 + P1-2: rejects missing serverReceipt.receiptId, keeps inboxSourceVersion decoupled from draftVersion on /read, and discovers brand-new drafts via session-controller', async () => {
+      const cache = new ScopedCacheStore();
+      // 1) Missing serverReceipt.receiptId MUST fail closed even if decisionId is present
+      const missingServerReceiptFetch = vi.fn(async () =>
+        new Response(
+          JSON.stringify({
+            ok: true,
+            status: 200,
+            data: {
+              approvalSigned: true,
+              deliverable: {
+                record: {
+                  draftId: 'drf_alpha_visible_001',
+                  projectId: 'proj_synth_pilot_a',
+                  version: 3,
+                  status: 'approved_internal_only',
+                  renderedSha256: SHA_V3,
+                },
+                approvalDecision: {
+                  decisionId: 'dec_only_no_receipt',
+                  approvedVersion: 3,
+                  approvedRenderedSha256: SHA_V3,
+                },
+              },
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+      ) as unknown as typeof fetch;
+
+      const missingRes = await executeGuardedInboxAction({
+        itemId: 'appr_alpha_v3_001',
+        items: SYNTHETIC_INBOX_ITEMS,
+        guardState: makeVerifiedGuard(),
+        authStatus: 'AUTHENTICATED',
+        sessionToken: 'sess_ios_p11.hmac',
+        baseUrl: LOCAL_BACKEND_URL,
+        actorId: 'reviewer_b',
+        confirmation: makeConfirmation(),
+        cacheStore: cache,
+        fetchImpl: missingServerReceiptFetch,
+      });
+      expect(missingRes.ok).toBe(false);
+      expect(missingRes.approved).toBe(false);
+      expect(missingRes.receiptId).toBeNull();
+      expect(missingRes.message).toContain('serverReceipt.receiptId');
+
+      // 2) Session controller discovers a brand-new Web draft, removes closed inbox items,
+      // and keeps inboxSourceVersion=1 decoupled from draft version=4 so POST /read sends If-Match: "v1"!
+      const controller = new MobileSessionController({ cacheStore: new ScopedCacheStore() });
+      const SHA_NEW_DRAFT = 'f'.repeat(64);
+      let capturedReadIfMatch = '';
+      const discoveryFetch = vi.fn(
+        async (input: string | URL | Request, init?: RequestInit) => {
+          const url = typeof input === 'string' ? input : input.toString();
+          if (url.endsWith('/api/v1/session') && init?.method === 'POST') {
+            return new Response(
+              JSON.stringify({
+                ok: true,
+                status: 201,
+                meta: { policyEpoch: 2, controlEpoch: 4 },
+                data: {
+                  sessionToken: 'sess_disc.hmac',
+                  actor: {
+                    actorId: 'reviewer_b',
+                    tenantId: 'tenant_synth_001',
+                    displayName: '合成复核人乙',
+                    role: 'deliverable_reviewer',
+                    allowedProjectIds: ['proj_synth_pilot_a'],
+                  },
+                  session: {
+                    sessionId: 'sess_disc',
+                    policyEpoch: 2,
+                    controlEpoch: 4,
+                  },
+                },
+              }),
+              { status: 201, headers: { 'Content-Type': 'application/json' } },
+            );
+          }
+          if (url.endsWith('/api/v1/session')) {
+            return new Response(
+              JSON.stringify({
+                ok: true,
+                meta: { workRev: 4, policyEpoch: 2, controlEpoch: 4 },
+                data: {
+                  actor: {
+                    actorId: 'reviewer_b',
+                    tenantId: 'tenant_synth_001',
+                    allowedProjectIds: ['proj_synth_pilot_a'],
+                  },
+                  session: { policyEpoch: 2, controlEpoch: 4 },
+                },
+              }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } },
+            );
+          }
+          if (url.endsWith('/api/v1/deliverables/drf_alpha_visible_001')) {
+            return new Response(
+              JSON.stringify({
+                ok: true,
+                meta: {
+                  workRev: 4,
+                  policyEpoch: 2,
+                  controlEpoch: 4,
+                  allowedActions: ['return_for_revision', 'approve_internal_only'],
+                },
+                data: {
+                  deliverable: {
+                    record: {
+                      draftId: 'drf_alpha_visible_001',
+                      projectId: 'proj_synth_pilot_a',
+                      opportunityId: 'opp_alpha_001',
+                      version: 4,
+                      status: 'draft_pending_review',
+                      renderedSha256: SHA_V3,
+                      policyEpoch: 2,
+                    },
+                  },
+                },
+              }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } },
+            );
+          }
+          if (url.endsWith('/api/v1/deliverables')) {
+            return new Response(
+              JSON.stringify({
+                ok: true,
+                meta: { policyEpoch: 2, controlEpoch: 4 },
+                data: {
+                  deliverables: [
+                    {
+                      record: {
+                        draftId: 'drf_web_created_new_009',
+                        projectId: 'proj_synth_pilot_a',
+                        opportunityId: 'opp_alpha_001',
+                        releaseId: 'rel_alpha_visible_001',
+                        version: 1,
+                        status: 'draft_pending_review',
+                        renderedSha256: SHA_NEW_DRAFT,
+                        policyEpoch: 2,
+                      },
+                    },
+                  ],
+                },
+              }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } },
+            );
+          }
+          if (url.endsWith('/api/v1/opportunities/opp_alpha_001')) {
+            return new Response(
+              JSON.stringify({
+                ok: true,
+                meta: { workRev: 2, policyEpoch: 2, controlEpoch: 4, allowedActions: ['view_opportunity'] },
+                data: {
+                  opportunity: {
+                    opportunityId: 'opp_alpha_001',
+                    projectId: 'proj_synth_pilot_a',
+                    evidenceVersion: 2,
+                    policyEpoch: 2,
+                    controlEpoch: 4,
+                    buyerVerified: true,
+                  },
+                },
+              }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } },
+            );
+          }
+          if (url.endsWith('/api/v1/inbox')) {
+            return new Response(
+              JSON.stringify({
+                ok: true,
+                meta: { policyEpoch: 2, controlEpoch: 4 },
+                data: {
+                  items: [
+                    {
+                      inboxId: 'inb_alpha_reviewer_001',
+                      projectId: 'proj_synth_pilot_a',
+                      sourceResourceId: 'drf_alpha_visible_001',
+                      sourceVersion: 1,
+                      isRead: false,
+                      closed: false,
+                      approvalSigned: false,
+                    },
+                    {
+                      inboxId: 'inb_alpha_approver_001',
+                      projectId: 'proj_synth_pilot_a',
+                      sourceResourceId: 'drf_alpha_visible_001',
+                      sourceVersion: 1,
+                      isRead: true,
+                      closed: true,
+                      approvalSigned: false,
+                    },
+                  ],
+                },
+              }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } },
+            );
+          }
+          if (url.includes('/api/v1/inbox/inb_alpha_reviewer_001/read')) {
+            const hdrs = (init?.headers ?? {}) as Record<string, string>;
+            capturedReadIfMatch = hdrs['If-Match'] ?? '';
+            return new Response(
+              JSON.stringify({
+                ok: true,
+                status: 200,
+                data: {
+                  readDoesNotClose: true,
+                  closed: false,
+                  approvalSigned: false,
+                  item: {
+                    inboxId: 'inb_alpha_reviewer_001',
+                    isRead: true,
+                    closed: false,
+                    approvalSigned: false,
+                  },
+                },
+              }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } },
+            );
+          }
+          return new Response(JSON.stringify({ ok: false }), { status: 404 });
+        },
+      ) as unknown as typeof fetch;
+
+      const signRes = await controller.signInWithCredentials({
+        baseUrl: LOCAL_BACKEND_URL,
+        actorId: 'reviewer_b',
+        passcode: 'synth-pass-reviewer_b-v2',
+        fetchImpl: discoveryFetch,
+      });
+      expect(signRes.ok).toBe(true);
+      const snap = controller.getSnapshot();
+      // Closed item `sub_alpha_rev_003` (`inb_alpha_review_003`) removed!
+      expect(snap.inboxItems.some((i) => i.id === 'sub_alpha_rev_003')).toBe(false);
+      // Newly created Web draft discovered and added to inbox!
+      const discovered = snap.inboxItems.find(
+        (i) => i.targetDraftId === 'drf_web_created_new_009',
+      );
+      expect(discovered).toBeTruthy();
+      expect(discovered?.expectedRenderedSha256).toBe(SHA_NEW_DRAFT);
+      // Primary item has target version=4 but decoupled inboxSourceVersion=1!
+      const primary = snap.inboxItems.find((i) => i.id === 'appr_alpha_v3_001');
+      expect(primary?.version).toBe(4);
+      expect(primary?.inboxSourceVersion).toBe(1);
+
+      // Calling POST /read sends If-Match: "v1" (inboxSourceVersion), NOT "v4" (draftVersion)!
+      const readRes = await controller.markInboxItemRead({
+        itemId: 'appr_alpha_v3_001',
+        baseUrl: LOCAL_BACKEND_URL,
+        fetchImpl: discoveryFetch,
+      });
+      expect(readRes.ok).toBe(true);
+      expect(capturedReadIfMatch).toBe('"v1"');
+
+      controller.dispose();
     });
   });
 
