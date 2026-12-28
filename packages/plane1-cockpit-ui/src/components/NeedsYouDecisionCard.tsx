@@ -24,6 +24,7 @@ import type {
 
 export interface NeedsYouDecisionCardProps {
   decision: NeedsYouDecisionItem;
+  onMarkDecisionRead?: (decisionId: string) => void | Promise<void>;
   onSubmitDecision: (
     payload: DecisionSubmitPayload,
   ) => Promise<DecisionSubmitResult>;
@@ -47,11 +48,14 @@ const RISK_LABELS = {
 
 export function NeedsYouDecisionCard({
   decision,
+  onMarkDecisionRead,
   onSubmitDecision,
   onSessionRevoked,
   compact = false,
 }: NeedsYouDecisionCardProps) {
   const highRisk = isHighRiskDecision(decision.riskLevel);
+  const [markingRead, setMarkingRead] = useState(false);
+  const [localRead, setLocalRead] = useState<boolean>(Boolean(decision.isRead));
 
   const [selectedIds, setSelectedIds] = useState<string[]>(
     () => decision.selectedOptionIds ?? [],
@@ -79,7 +83,14 @@ export function NeedsYouDecisionCard({
     setLocalReceipt(null);
     setLocalError(null);
     setLocalRevokedReason(null);
+    setLocalRead(Boolean(decision.isRead));
   }, [decision.id]);
+
+  useEffect(() => {
+    if (decision.isRead) {
+      setLocalRead(true);
+    }
+  }, [decision.isRead]);
 
   useEffect(() => {
     if (decision.state === 'revoked') {
@@ -392,19 +403,41 @@ export function NeedsYouDecisionCard({
       {!isApproved && !isRevoked && (
         <div>
           {stage1ConfirmedAt === null ? (
-            <div className="p1-between">
+            <div className="p1-between" style={{ gap: 8, flexWrap: 'wrap' }}>
               <span className="p1-muted">
                 当前状态为「{STATE_LABELS[visualState]}」，须经两段确认并收到服务端落库回执后才会变绿生效。
               </span>
-              <button
-                type="button"
-                className="p1-btn p1-btn-primary"
-                disabled={controlsDisabled || selectedIds.length === 0}
-                onClick={handleEnterStage2}
-                data-testid={`decision-stage1-btn-${decision.id}`}
-              >
-                {isPending ? '服务端核验中…' : '进入二次确认'}
-              </button>
+              <div className="p1-row">
+                {onMarkDecisionRead && (
+                  <button
+                    type="button"
+                    className="p1-btn"
+                    disabled={markingRead || localRead || isPending}
+                    onClick={() => {
+                      setMarkingRead(true);
+                      void Promise.resolve(onMarkDecisionRead(decision.id))
+                        .then(() => {
+                          setLocalRead(true);
+                        })
+                        .finally(() => {
+                          setMarkingRead(false);
+                        });
+                    }}
+                    data-testid={`decision-mark-read-btn-${decision.id}`}
+                  >
+                    {localRead ? '已标为已读（未批准）' : markingRead ? '标记中…' : '标为已读'}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="p1-btn p1-btn-primary"
+                  disabled={controlsDisabled || selectedIds.length === 0}
+                  onClick={handleEnterStage2}
+                  data-testid={`decision-stage1-btn-${decision.id}`}
+                >
+                  {isPending ? '服务端核验中…' : '进入二次确认'}
+                </button>
+              </div>
             </div>
           ) : (
             <div

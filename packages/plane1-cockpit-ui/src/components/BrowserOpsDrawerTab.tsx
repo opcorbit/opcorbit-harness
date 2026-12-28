@@ -9,6 +9,7 @@ export interface BrowserOpsDrawerTabProps {
     actionId: string,
     approved: boolean,
   ) => void | Promise<void>;
+  onCaptureScreenshot?: () => void | Promise<void>;
 }
 
 const STATUS_LABELS: Record<BrowserOpsState['status'], string> = {
@@ -21,6 +22,7 @@ const STATUS_LABELS: Record<BrowserOpsState['status'], string> = {
 export function BrowserOpsDrawerTab({
   browserOps,
   onConfirmIrreversible,
+  onCaptureScreenshot,
 }: BrowserOpsDrawerTabProps) {
   if (!browserOps) {
     return (
@@ -156,11 +158,26 @@ export function BrowserOpsDrawerTab({
           }}
         >
           <span style={{ fontWeight: 600 }}>实拍画面</span>
-          {browserOps.screenshotCapturedAt && (
-            <span className="p1-muted p1-mono">
-              {browserOps.screenshotCapturedAt}
-            </span>
-          )}
+          <div className="p1-row">
+            {browserOps.screenshotCapturedAt && (
+              <span className="p1-muted p1-mono">
+                {browserOps.screenshotCapturedAt}
+              </span>
+            )}
+            {onCaptureScreenshot && (
+              <button
+                type="button"
+                className="p1-btn"
+                style={{ padding: '2px 7px', fontSize: 11 }}
+                onClick={() => {
+                  void onCaptureScreenshot();
+                }}
+                data-testid="browser-ops-capture-btn"
+              >
+                实拍截图
+              </button>
+            )}
+          </div>
         </div>
         {browserOps.screenshotUrl ? (
           <img

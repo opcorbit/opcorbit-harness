@@ -24,6 +24,7 @@ import { NeedsYouDecisionCard } from './NeedsYouDecisionCard';
 export interface MessageStreamViewProps {
   messages: readonly CockpitMessage[];
   decisionsById?: ReadonlyMap<string, NeedsYouDecisionItem>;
+  onMarkDecisionRead?: (decisionId: string) => void | Promise<void>;
   onSubmitDecision?: (
     payload: DecisionSubmitPayload,
   ) => Promise<DecisionSubmitResult>;
@@ -231,6 +232,7 @@ function ToolCallItem({
 export function MessageStreamView({
   messages,
   decisionsById,
+  onMarkDecisionRead,
   onSubmitDecision,
   onSessionRevoked,
   onCopyText,
@@ -353,6 +355,7 @@ export function MessageStreamView({
             {linkedDecision && onSubmitDecision && (
               <NeedsYouDecisionCard
                 decision={linkedDecision}
+                onMarkDecisionRead={onMarkDecisionRead}
                 onSubmitDecision={onSubmitDecision}
                 onSessionRevoked={onSessionRevoked}
               />

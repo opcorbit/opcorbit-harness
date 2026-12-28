@@ -41,9 +41,11 @@ export interface RightContextDrawerProps {
     actionId: string,
     approved: boolean,
   ) => void | Promise<void>;
+  onBrowserCaptureScreenshot?: () => void | Promise<void>;
   bots: readonly PersistentBotItem[];
   decisions: readonly NeedsYouDecisionItem[];
   pendingNeedsYouCount: number;
+  onMarkDecisionRead?: (decisionId: string) => void | Promise<void>;
   onSubmitDecision: (
     payload: DecisionSubmitPayload,
   ) => Promise<DecisionSubmitResult>;
@@ -66,9 +68,11 @@ export function RightContextDrawer({
   xtermAdapter,
   browserOps,
   onBrowserConfirmIrreversible,
+  onBrowserCaptureScreenshot,
   bots,
   decisions,
   pendingNeedsYouCount,
+  onMarkDecisionRead,
   onSubmitDecision,
   onSessionRevoked,
 }: RightContextDrawerProps) {
@@ -178,12 +182,14 @@ export function RightContextDrawer({
           <BrowserOpsDrawerTab
             browserOps={browserOps}
             onConfirmIrreversible={onBrowserConfirmIrreversible}
+            onCaptureScreenshot={onBrowserCaptureScreenshot}
           />
         )}
         {activeTab === 'needs_you' && (
           <GlobalNeedsYouQueueTab
             bots={bots}
             decisions={decisions}
+            onMarkDecisionRead={onMarkDecisionRead}
             onSubmitDecision={onSubmitDecision}
             onSessionRevoked={onSessionRevoked}
           />

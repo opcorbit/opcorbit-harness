@@ -14,6 +14,7 @@ import { NeedsYouDecisionCard } from './NeedsYouDecisionCard';
 export interface GlobalNeedsYouQueueTabProps {
   bots: readonly PersistentBotItem[];
   decisions: readonly NeedsYouDecisionItem[];
+  onMarkDecisionRead?: (decisionId: string) => void | Promise<void>;
   onSubmitDecision: (
     payload: DecisionSubmitPayload,
   ) => Promise<DecisionSubmitResult>;
@@ -23,6 +24,7 @@ export interface GlobalNeedsYouQueueTabProps {
 export function GlobalNeedsYouQueueTab({
   bots,
   decisions,
+  onMarkDecisionRead,
   onSubmitDecision,
   onSessionRevoked,
 }: GlobalNeedsYouQueueTabProps) {
@@ -121,6 +123,7 @@ export function GlobalNeedsYouQueueTab({
               key={item.id}
               decision={item}
               compact
+              onMarkDecisionRead={onMarkDecisionRead}
               onSubmitDecision={onSubmitDecision}
               onSessionRevoked={onSessionRevoked}
             />

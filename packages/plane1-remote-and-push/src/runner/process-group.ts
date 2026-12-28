@@ -34,22 +34,34 @@ export function detectRunnerContainmentLevel(): RunnerContainmentLevel {
 }
 
 /**
- * Policy gate allowing callers to reject receipts whose containment level is weaker
+ * Policy gate allowing callers to reject nodes or receipts whose containment level is weaker
  * than required (e.g. requiring `kernel_cgroup_v2` for untrusted multi-tenant workloads).
  */
 export function meetsContainmentPolicy(
-  proof: Pick<RunnerOrphanProof, 'verifiedZeroOrphans' | 'sentinelPipeClosed' | 'containmentLevel'>,
+  actualOrProof:
+    | RunnerContainmentLevel
+    | Pick<
+        RunnerOrphanProof,
+        'verifiedZeroOrphans' | 'sentinelPipeClosed' | 'containmentLevel'
+      >,
   requiredLevel: RunnerContainmentLevel,
 ): boolean {
-  if (!proof.verifiedZeroOrphans || !proof.sentinelPipeClosed) {
+  const actualLevel =
+    typeof actualOrProof === 'string'
+      ? actualOrProof
+      : actualOrProof.containmentLevel;
+  if (
+    typeof actualOrProof !== 'string' &&
+    (!actualOrProof.verifiedZeroOrphans || !actualOrProof.sentinelPipeClosed)
+  ) {
     return false;
   }
   if (requiredLevel === 'kernel_cgroup_v2') {
-    return proof.containmentLevel === 'kernel_cgroup_v2';
+    return actualLevel === 'kernel_cgroup_v2';
   }
   return (
-    proof.containmentLevel === 'kernel_cgroup_v2' ||
-    proof.containmentLevel === 'posix_pgid_fd_fence'
+    actualLevel === 'kernel_cgroup_v2' ||
+    actualLevel === 'posix_pgid_fd_fence'
   );
 }
 

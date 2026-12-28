@@ -1,0 +1,615 @@
+/**
+ * Copyright 2026 OpcOrbit Contributors
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Browser-safe `HttpCockpitAdapter` implementing `@opcorbit/plane1-cockpit-ui`'s
+ * `CockpitAdapter` directly against `Plane1RuntimeServer` via real `fetch` + SSE.
+ * Zero optimistic green, zero local receipt minting, zero synthetic fallbacks.
+ */
+
+import type {
+  CockpitAdapter,
+  CockpitMessage,
+  ComposerSubmitPayload,
+  DecisionSubmitPayload,
+  DecisionSubmitResult,
+  DiffLineAnnotation,
+  EngineSelection,
+  ExecutionMode,
+  SingleActiveOwnership,
+} from '../../plane1-cockpit-ui/src/index';
+import {
+  PLANE1_SESSION_TOKEN_HEADER,
+  type Plane1BotsResponse,
+  type Plane1BrowserPreviewResponse,
+  type Plane1CockpitClientState,
+  type Plane1CockpitStateListener,
+  type Plane1DecisionsResponse,
+  type Plane1DiffResponse,
+  type Plane1MessagesResponse,
+  type Plane1QuotaResponse,
+  type Plane1RuntimeHealthResponse,
+  type Plane1TurnSsePayload,
+  type Plane1WorktreesResponse,
+} from './types.ts';
+
+export interface HttpCockpitAdapterOptions {
+  readonly baseUrl: string;
+  readonly sessionToken: string;
+  readonly initialExecutionMode?: ExecutionMode;
+  readonly initialBotId?: string | null;
+  readonly initialWorktreeId?: string | null;
+  readonly browserSessionId?: string;
+  readonly defaultBrowserTargetUrl?: string | null;
+  readonly fetchImpl?: typeof fetch;
+}
+
+const DEFAULT_SINGLE_ACTIVE: SingleActiveOwnership = {
+  active: false,
+  ownerBotId: null,
+  ownerBotName: null,
+  runId: null,
+};
+
+const DEFAULT_ENGINE_SELECTION: EngineSelection = {
+  engine: 'agy',
+  model: 'gemini-4-neon',
+  effort: 'xhigh',
+};
+
+export class HttpCockpitAdapter implements CockpitAdapter {
+  private readonly baseUrl: string;
+  private readonly sessionToken: string;
+  private readonly browserSessionId: string;
+  private readonly defaultBrowserTargetUrl: string | null;
+  private readonly fetchImpl: typeof fetch;
+  private readonly listeners = new Set<Plane1CockpitStateListener>();
+  private state: Plane1CockpitClientState;
+  private activeStreamAbortController: AbortController | null = null;
+
+  constructor(options: HttpCockpitAdapterOptions) {
+    this.baseUrl = options.baseUrl.replace(/\/+$/, '');
+    this.sessionToken = options.sessionToken;
+    this.browserSessionId = options.browserSessionId ?? 'cockpit-browser-main';
+    this.defaultBrowserTargetUrl = options.defaultBrowserTargetUrl ?? null;
+    this.fetchImpl = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
+    this.state = {
+      executionMode: options.initialExecutionMode ?? 'byos_internal_self_use',
+      bots: [],
+      activeBotId: options.initialBotId ?? null,
+      worktrees: [],
+      activeWorktreeId: options.initialWorktreeId ?? null,
+      sessions: [],
+      quotas: [],
+      singleActiveOwnership: DEFAULT_SINGLE_ACTIVE,
+      engines: [],
+      engineSelection: DEFAULT_ENGINE_SELECTION,
+      messages: [],
+      decisions: [],
+      diffFiles: [],
+      diffAnnotations: [],
+      browserOps: null,
+      isTurnRunning: false,
+      activeRunId: null,
+      lastRevocationReason: null,
+      errorMessage: null,
+    };
+  }
+
+  getState(): Plane1CockpitClientState {
+    return this.state;
+  }
+
+  subscribe(listener: Plane1CockpitStateListener): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  private setState(partial: Partial<Plane1CockpitClientState>): void {
+    this.state = {
+      ...this.state,
+      ...partial,
+    };
+    for (const listener of this.listeners) {
+      listener(this.state);
+    }
+  }
+
+  private buildHeaders(write: boolean): Record<string, string> {
+    const headers: Record<string, string> = {
+      Accept: 'application/json',
+    };
+    if (write) {
+      headers['Content-Type'] = 'application/json';
+      headers[PLANE1_SESSION_TOKEN_HEADER] = this.sessionToken;
+    }
+    return headers;
+  }
+
+  private async fetchJson<T>(
+    pathWithQuery: string,
+    init?: {
+      readonly method?: 'GET' | 'POST';
+      readonly body?: unknown;
+    },
+  ): Promise<{ status: number; ok: boolean; data: T }> {
+    const method = init?.method ?? 'GET';
+    const response = await this.fetchImpl(`${this.baseUrl}${pathWithQuery}`, {
+      method,
+      headers: this.buildHeaders(method !== 'GET'),
+      body: method !== 'GET' ? JSON.stringify(init?.body ?? {}) : undefined,
+      credentials: 'same-origin',
+    });
+    const data = (await response.json()) as T;
+    return { status: response.status, ok: response.ok, data };
+  }
+
+  /**
+   * Hydrates the entire cockpit state directly from live Plane 1 server endpoints.
+   */
+  async hydrateAll(): Promise<Plane1CockpitClientState> {
+    const [healthRes, botsRes, quotaRes, worktreesRes, decisionsRes, previewRes] =
+      await Promise.all([
+        this.fetchJson<Plane1RuntimeHealthResponse>('/api/plane1/health'),
+        this.fetchJson<Plane1BotsResponse>('/api/plane1/bots'),
+        this.fetchJson<Plane1QuotaResponse>('/api/plane1/quota'),
+        this.fetchJson<Plane1WorktreesResponse>('/api/plane1/worktrees'),
+        this.fetchJson<Plane1DecisionsResponse>('/api/plane1/decisions'),
+        this.fetchJson<Plane1BrowserPreviewResponse>(
+          `/api/plane1/browser-ops/${encodeURIComponent(this.browserSessionId)}/preview`,
+        ),
+      ]);
+
+    const nextBotId =
+      this.state.activeBotId ?? botsRes.data.bots[0]?.id ?? null;
+    const nextWorktreeId =
+      this.state.activeWorktreeId ?? worktreesRes.data.worktrees[0]?.id ?? null;
+
+    const [messagesRes, diffRes] = await Promise.all([
+      nextBotId
+        ? this.fetchJson<Plane1MessagesResponse>(
+            `/api/plane1/messages?botId=${encodeURIComponent(nextBotId)}`,
+          )
+        : Promise.resolve({
+            status: 200,
+            ok: true,
+            data: {
+              ok: true as const,
+              botId: null,
+              messages: [],
+              sessions: [],
+            },
+          }),
+      nextWorktreeId
+        ? this.fetchJson<Plane1DiffResponse>(
+            `/api/plane1/diff?worktreeId=${encodeURIComponent(nextWorktreeId)}`,
+          )
+        : Promise.resolve({
+            status: 200,
+            ok: true,
+            data: {
+              ok: true as const,
+              worktreeId: '',
+              files: [],
+              annotations: [],
+            },
+          }),
+    ]);
+
+    this.setState({
+      executionMode: healthRes.data.executionMode,
+      bots: botsRes.data.bots,
+      activeBotId: nextBotId,
+      engines: botsRes.data.engines,
+      engineSelection:
+        this.state.engines.length === 0
+          ? botsRes.data.defaultEngineSelection
+          : this.state.engineSelection,
+      quotas: quotaRes.data.buckets,
+      singleActiveOwnership: quotaRes.data.singleActiveOwnership,
+      worktrees: worktreesRes.data.worktrees,
+      activeWorktreeId: nextWorktreeId,
+      decisions: decisionsRes.data.decisions,
+      messages: messagesRes.data.messages,
+      sessions: messagesRes.data.sessions,
+      diffFiles: diffRes.data.files,
+      diffAnnotations: diffRes.data.annotations,
+      browserOps: previewRes.data.browserOps,
+      errorMessage: null,
+    });
+
+    return this.state;
+  }
+
+  async refreshQuota(): Promise<void> {
+    const res = await this.fetchJson<Plane1QuotaResponse>(
+      '/api/plane1/quota?refresh=1',
+    );
+    if (res.ok) {
+      this.setState({
+        quotas: res.data.buckets,
+        singleActiveOwnership: res.data.singleActiveOwnership,
+      });
+    }
+  }
+
+  async refreshDecisions(): Promise<void> {
+    const [decisionsRes, botsRes] = await Promise.all([
+      this.fetchJson<Plane1DecisionsResponse>('/api/plane1/decisions'),
+      this.fetchJson<Plane1BotsResponse>('/api/plane1/bots'),
+    ]);
+    if (decisionsRes.ok) {
+      this.setState({
+        decisions: decisionsRes.data.decisions,
+        bots: botsRes.ok ? botsRes.data.bots : this.state.bots,
+      });
+    }
+  }
+
+  async refreshDiff(worktreeId?: string | null): Promise<void> {
+    const targetId = worktreeId ?? this.state.activeWorktreeId;
+    if (!targetId) return;
+    const diffRes = await this.fetchJson<Plane1DiffResponse>(
+      `/api/plane1/diff?worktreeId=${encodeURIComponent(targetId)}`,
+    );
+    if (diffRes.ok) {
+      this.setState({
+        diffFiles: diffRes.data.files,
+        diffAnnotations: diffRes.data.annotations,
+      });
+    }
+  }
+
+  async refreshBrowserPreview(): Promise<void> {
+    const res = await this.fetchJson<Plane1BrowserPreviewResponse>(
+      `/api/plane1/browser-ops/${encodeURIComponent(this.browserSessionId)}/preview`,
+    );
+    if (res.ok) {
+      this.setState({
+        browserOps: res.data.browserOps,
+      });
+    }
+  }
+
+  // --- CockpitAdapter Implementation ---
+
+  onSelectBot = async (botId: string): Promise<void> => {
+    this.setState({ activeBotId: botId });
+    const [messagesRes, decisionsRes] = await Promise.all([
+      this.fetchJson<Plane1MessagesResponse>(
+        `/api/plane1/messages?botId=${encodeURIComponent(botId)}`,
+      ),
+      this.fetchJson<Plane1DecisionsResponse>('/api/plane1/decisions'),
+    ]);
+    this.setState({
+      activeBotId: botId,
+      messages: messagesRes.ok ? messagesRes.data.messages : this.state.messages,
+      sessions: messagesRes.ok ? messagesRes.data.sessions : this.state.sessions,
+      decisions: decisionsRes.ok ? decisionsRes.data.decisions : this.state.decisions,
+    });
+  };
+
+  onSelectWorktree = async (worktreeId: string): Promise<void> => {
+    this.setState({ activeWorktreeId: worktreeId });
+    await this.refreshDiff(worktreeId);
+  };
+
+  onCreateWorktreeSession = async (repoId?: string): Promise<void> => {
+    const res = await this.fetchJson<{
+      ok: boolean;
+      worktree?: { id: string };
+      message?: string;
+    }>('/api/plane1/worktrees', {
+      method: 'POST',
+      body: { repoId },
+    });
+    if (!res.ok) {
+      this.setState({ errorMessage: res.data.message ?? '创建 Worktree 失败' });
+      return;
+    }
+    const wtRes = await this.fetchJson<Plane1WorktreesResponse>(
+      '/api/plane1/worktrees',
+    );
+    const createdId = res.data.worktree?.id ?? this.state.activeWorktreeId;
+    this.setState({
+      worktrees: wtRes.ok ? wtRes.data.worktrees : this.state.worktrees,
+      activeWorktreeId: createdId,
+    });
+    if (createdId) {
+      await this.refreshDiff(createdId);
+    }
+  };
+
+  onWorktreeAction = async (
+    action: 'diff' | 'terminal' | 'archive',
+    worktreeId: string,
+  ): Promise<void> => {
+    if (action === 'diff') {
+      await this.onSelectWorktree(worktreeId);
+    }
+  };
+
+  onSwitchEngineSelection = (selection: EngineSelection): void => {
+    this.setState({ engineSelection: selection });
+  };
+
+  onRequestExecutionModeChange = async (
+    nextMode: ExecutionMode,
+  ): Promise<void> => {
+    const res = await this.fetchJson<{ ok: boolean; executionMode?: ExecutionMode }>(
+      '/api/plane1/execution-mode',
+      {
+        method: 'POST',
+        body: { executionMode: nextMode },
+      },
+    );
+    if (res.ok && res.data.executionMode) {
+      this.setState({ executionMode: res.data.executionMode });
+    }
+  };
+
+  onSendMessage = async (payload: ComposerSubmitPayload): Promise<void> => {
+    const botId = this.state.activeBotId ?? this.state.bots[0]?.id;
+    if (!botId) return;
+
+    const nowIso = new Date().toISOString();
+    const pendingUserMsg: CockpitMessage = {
+      id: `client_u_${Date.now()}`,
+      role: 'user',
+      senderName: '操作员',
+      timestamp: nowIso,
+      content: payload.text,
+    };
+    const streamingMsgId = `client_stream_${Date.now()}`;
+    const streamingAssistantMsg: CockpitMessage = {
+      id: streamingMsgId,
+      role: 'assistant',
+      senderName:
+        this.state.bots.find((b) => b.id === botId)?.name ?? botId,
+      timestamp: nowIso,
+      content: '',
+      streaming: true,
+    };
+
+    const streamController = new AbortController();
+    this.activeStreamAbortController = streamController;
+    this.setState({
+      isTurnRunning: true,
+      messages: [...this.state.messages, pendingUserMsg, streamingAssistantMsg],
+      errorMessage: null,
+    });
+
+    try {
+      const response = await this.fetchImpl(`${this.baseUrl}/api/plane1/turns`, {
+        method: 'POST',
+        headers: {
+          ...this.buildHeaders(true),
+          Accept: 'text/event-stream',
+        },
+        body: JSON.stringify({
+          botId,
+          worktreeId: this.state.activeWorktreeId,
+          driverId: this.state.engineSelection.engine,
+          model: this.state.engineSelection.model,
+          effort: this.state.engineSelection.effort,
+          prompt: payload.text,
+          mentions: payload.mentions,
+        }),
+        credentials: 'same-origin',
+        signal: streamController.signal,
+      });
+
+      if (!response.ok || !response.body) {
+        let errText = `HTTP ${response.status}`;
+        try {
+          const errJson = (await response.json()) as { message?: string };
+          if (errJson.message) errText = errJson.message;
+        } catch {
+          // ignore
+        }
+        this.setState({
+          isTurnRunning: false,
+          activeRunId: null,
+          errorMessage: errText,
+          messages: this.state.messages.filter((m) => m.id !== streamingMsgId),
+        });
+        return;
+      }
+
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      let accumText = '';
+
+      const processFrame = (rawFrame: string) => {
+        let eventName = 'message';
+        const dataLines: string[] = [];
+        for (const line of rawFrame.split(/\r?\n/)) {
+          if (line.startsWith('event:')) {
+            eventName = line.slice(6).trim();
+          } else if (line.startsWith('data:')) {
+            dataLines.push(line.slice(5).trimStart());
+          }
+        }
+        if (dataLines.length === 0) return;
+        const parsed = JSON.parse(dataLines.join('\n')) as Record<string, unknown>;
+
+        if (eventName === 'turn_started' && typeof parsed.runId === 'string') {
+          this.setState({ activeRunId: parsed.runId });
+        } else if (eventName === 'byos') {
+          const sse = parsed as unknown as Plane1TurnSsePayload;
+          if (sse.event.type === 'text_delta') {
+            accumText += sse.event.delta;
+            this.setState({
+              messages: this.state.messages.map((m) =>
+                m.id === streamingMsgId ? { ...m, content: accumText } : m,
+              ),
+            });
+          } else if (sse.event.type === 'error') {
+            this.setState({ errorMessage: sse.event.message });
+          }
+        } else if (eventName === 'turn_error' && typeof parsed.message === 'string') {
+          this.setState({ errorMessage: parsed.message });
+        }
+      };
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        let sep = buffer.indexOf('\n\n');
+        while (sep !== -1) {
+          const frame = buffer.slice(0, sep);
+          buffer = buffer.slice(sep + 2);
+          processFrame(frame);
+          sep = buffer.indexOf('\n\n');
+        }
+      }
+      if (buffer.trim().length > 0) {
+        processFrame(buffer.trim());
+      }
+    } catch (err) {
+      if (!(err instanceof DOMException && err.name === 'AbortError')) {
+        this.setState({
+          errorMessage: err instanceof Error ? err.message : String(err),
+        });
+      }
+    } finally {
+      this.activeStreamAbortController = null;
+      this.setState({
+        isTurnRunning: false,
+        activeRunId: null,
+        messages: this.state.messages.map((m) =>
+          m.id === streamingMsgId ? { ...m, streaming: false } : m,
+        ),
+      });
+      await Promise.all([
+        this.onSelectBot(botId).catch(() => {}),
+        this.refreshQuota().catch(() => {}),
+      ]);
+    }
+  };
+
+  onAbortActiveTurn = async (): Promise<void> => {
+    const runId = this.state.activeRunId;
+    if (runId) {
+      await this.fetchJson(`/api/plane1/turns/${encodeURIComponent(runId)}/abort`, {
+        method: 'POST',
+        body: { reason: 'double_esc_abort' },
+      }).catch(() => {});
+    }
+    this.activeStreamAbortController?.abort('double_esc_abort');
+    this.setState({
+      isTurnRunning: false,
+      activeRunId: null,
+    });
+  };
+
+  onMarkDecisionRead = async (decisionId: string): Promise<void> => {
+    const res = await this.fetchJson<{ ok: boolean }>(
+      `/api/plane1/decisions/${encodeURIComponent(decisionId)}/read`,
+      {
+        method: 'POST',
+        body: {},
+      },
+    );
+    if (res.ok) {
+      await this.refreshDecisions();
+    }
+  };
+
+  onSubmitDecision = async (
+    payload: DecisionSubmitPayload,
+  ): Promise<DecisionSubmitResult> => {
+    const res = await this.fetchJson<DecisionSubmitResult>(
+      `/api/plane1/decisions/${encodeURIComponent(payload.decisionId)}/submit`,
+      {
+        method: 'POST',
+        body: {
+          selectedOptionIds: payload.selectedOptionIds,
+          rationale: payload.rationale,
+          confirmedStage1At: payload.confirmedStage1At,
+          confirmedStage2At: payload.confirmedStage2At,
+        },
+      },
+    );
+
+    // Strictly reload authoritative persisted decisions from server regardless of outcome
+    await this.refreshDecisions().catch(() => {});
+
+    if (!res.ok) {
+      if (res.data && typeof res.data === 'object' && 'ok' in res.data) {
+        return {
+          ...res.data,
+          httpStatus: res.status,
+        } as DecisionSubmitResult;
+      }
+      return {
+        ok: false,
+        httpStatus: res.status,
+        message: `服务端拒绝审批提交（HTTP ${res.status}）`,
+      };
+    }
+
+    return res.data;
+  };
+
+  onSessionRevoked = (reason: string): void => {
+    this.setState({ lastRevocationReason: reason });
+  };
+
+  onSendDiffAnnotations = async (
+    annotations: DiffLineAnnotation[],
+  ): Promise<void> => {
+    const worktreeId = this.state.activeWorktreeId;
+    if (!worktreeId || annotations.length === 0) return;
+
+    await this.fetchJson('/api/plane1/diff/comments', {
+      method: 'POST',
+      body: {
+        worktreeId,
+        dispatchToWorker: true,
+        comments: annotations.map((a) => ({
+          filePath: a.filePath,
+          side: a.side,
+          lineNumber: a.lineNumber,
+          body: a.comment,
+        })),
+      },
+    });
+    await this.refreshDiff(worktreeId);
+  };
+
+  onBrowserCaptureScreenshot = async (): Promise<void> => {
+    const url =
+      this.state.browserOps?.currentUrl ?? this.defaultBrowserTargetUrl;
+    await this.fetchJson('/api/plane1/browser-ops/screenshot_viewport', {
+      method: 'POST',
+      body: {
+        sessionId: this.browserSessionId,
+        url: url ?? undefined,
+      },
+    });
+    await this.refreshBrowserPreview();
+  };
+
+  onBrowserConfirmIrreversible = async (
+    _actionId: string,
+    approved: boolean,
+  ): Promise<void> => {
+    if (approved) {
+      await this.fetchJson(
+        '/api/plane1/browser-ops/issue_confirmation_receipt',
+        {
+          method: 'POST',
+          body: {
+            sessionId: this.browserSessionId,
+          },
+        },
+      );
+    }
+    await this.refreshBrowserPreview();
+  };
+}

@@ -144,6 +144,7 @@ export interface NeedsYouDecisionItem {
   mode: 'single' | 'multi';
   riskLevel: DecisionRiskLevel;
   state: DecisionApprovalState;
+  isRead?: boolean;
   options: DecisionOption[];
   selectedOptionIds?: string[];
   note?: string;
@@ -381,6 +382,7 @@ export interface CockpitAdapter {
   ) => void | Promise<void>;
   onSendMessage: (payload: ComposerSubmitPayload) => void | Promise<void>;
   onAbortActiveTurn: () => void | Promise<void>;
+  onMarkDecisionRead?: (decisionId: string) => void | Promise<void>;
   onSubmitDecision: (
     payload: DecisionSubmitPayload,
   ) => Promise<DecisionSubmitResult>;
@@ -394,5 +396,6 @@ export interface CockpitAdapter {
     actionId: string,
     approved: boolean,
   ) => void | Promise<void>;
+  onBrowserCaptureScreenshot?: () => void | Promise<void>;
   onCopyText?: (text: string) => void | Promise<void>;
 }

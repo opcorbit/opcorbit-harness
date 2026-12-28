@@ -621,6 +621,7 @@ export function Plane1CockpitShell({
             <MessageStreamView
               messages={messages}
               decisionsById={decisionsById}
+              onMarkDecisionRead={adapter.onMarkDecisionRead}
               onSubmitDecision={adapter.onSubmitDecision}
               onSessionRevoked={adapter.onSessionRevoked}
               onCopyText={adapter.onCopyText}
@@ -636,6 +637,7 @@ export function Plane1CockpitShell({
                   <NeedsYouDecisionCard
                     key={decision.id}
                     decision={decision}
+                    onMarkDecisionRead={adapter.onMarkDecisionRead}
                     onSubmitDecision={adapter.onSubmitDecision}
                     onSessionRevoked={adapter.onSessionRevoked}
                   />
@@ -675,9 +677,11 @@ export function Plane1CockpitShell({
             xtermAdapter={integrations?.terminal}
             browserOps={browserOps}
             onBrowserConfirmIrreversible={adapter.onBrowserConfirmIrreversible}
+            onBrowserCaptureScreenshot={adapter.onBrowserCaptureScreenshot}
             bots={bots}
             decisions={decisions}
             pendingNeedsYouCount={totalPendingNeedsYouCount}
+            onMarkDecisionRead={adapter.onMarkDecisionRead}
             onSubmitDecision={adapter.onSubmitDecision}
             onSessionRevoked={adapter.onSessionRevoked}
           />

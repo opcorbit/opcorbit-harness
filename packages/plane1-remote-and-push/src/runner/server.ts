@@ -20,6 +20,7 @@ import {
   createSentinelPipe,
   detectRunnerContainmentLevel,
   discoverLiveRunnerProcesses,
+  meetsContainmentPolicy,
   terminateProcessGroup,
   verifyProcessGroupOrphans,
   type SentinelPipeHandle,
@@ -27,6 +28,7 @@ import {
 import {
   ERR_RUNNER_COMMAND_FORBIDDEN,
   ERR_RUNNER_CONSERVATIVE_RECOVERY_NO_AUTO_REDISPATCH,
+  ERR_RUNNER_CONTAINMENT_POLICY_VIOLATION,
   ERR_RUNNER_DISPATCH_NOT_FOUND,
   ERR_RUNNER_PAYLOAD_INVALID,
   ERR_RUNNER_PLANE_ISOLATION_FORBIDDEN,
@@ -505,6 +507,7 @@ export class RemoteRunnerServer {
       role: this.role,
       plane: this.plane,
       platform: this.platform,
+      containmentLevel: detectRunnerContainmentLevel(),
       minControlEpoch: this.minControlEpoch,
       activeDispatchCount: activeIds.length,
       activeDispatchIds: activeIds,
@@ -554,6 +557,32 @@ export class RemoteRunnerServer {
         message: `Runner node "${this.nodeId}" (role="${this.role}", plane="${this.plane}") forbids self-use worker dispatch (requestedPlane="${requestedPlane}").`,
       });
       return;
+    }
+
+    if (body.requiredContainmentLevel !== undefined) {
+      if (
+        body.requiredContainmentLevel !== 'kernel_cgroup_v2' &&
+        body.requiredContainmentLevel !== 'posix_pgid_fd_fence'
+      ) {
+        this.sendJson(res, 400, {
+          ok: false,
+          code: ERR_RUNNER_PAYLOAD_INVALID,
+          message: `Invalid requiredContainmentLevel: ${String(body.requiredContainmentLevel)}`,
+        });
+        return;
+      }
+      const actualContainmentLevel = detectRunnerContainmentLevel();
+      if (!meetsContainmentPolicy(actualContainmentLevel, body.requiredContainmentLevel)) {
+        this.sendJson(res, 403, {
+          ok: false,
+          code: ERR_RUNNER_CONTAINMENT_POLICY_VIOLATION,
+          nodeId: this.nodeId,
+          actualContainmentLevel,
+          requiredContainmentLevel: body.requiredContainmentLevel,
+          message: `Containment policy fail-closed: node "${this.nodeId}" provides "${actualContainmentLevel}", which does not satisfy required "${body.requiredContainmentLevel}".`,
+        });
+        return;
+      }
     }
 
     if (

@@ -20,6 +20,8 @@ export const ERR_RUNNER_COMMAND_FORBIDDEN =
 export const ERR_RUNNER_DISPATCH_NOT_FOUND =
   'ERR_RUNNER_DISPATCH_NOT_FOUND' as const;
 export const ERR_RUNNER_PAYLOAD_INVALID = 'ERR_RUNNER_PAYLOAD_INVALID' as const;
+export const ERR_RUNNER_CONTAINMENT_POLICY_VIOLATION =
+  'ERR_RUNNER_CONTAINMENT_POLICY_VIOLATION' as const;
 export const ERR_RUNNER_HTTP_ERROR = 'ERR_RUNNER_HTTP_ERROR' as const;
 
 export type RunnerAuthErrorCode =
@@ -147,6 +149,35 @@ export class RunnerNodeUnavailableError extends RunnerError {
   }
 }
 
+export class RunnerContainmentPolicyError extends RunnerError {
+  readonly nodeId: string;
+  readonly actualContainmentLevel: RunnerContainmentLevel;
+  readonly requiredContainmentLevel: RunnerContainmentLevel;
+
+  constructor(params: {
+    nodeId: string;
+    actualContainmentLevel: RunnerContainmentLevel;
+    requiredContainmentLevel: RunnerContainmentLevel;
+    message?: string;
+  }) {
+    super(
+      ERR_RUNNER_CONTAINMENT_POLICY_VIOLATION,
+      params.message ??
+        `Containment policy fail-closed: node "${params.nodeId}" provides "${params.actualContainmentLevel}", which does not satisfy required "${params.requiredContainmentLevel}".`,
+      403,
+      {
+        nodeId: params.nodeId,
+        actualContainmentLevel: params.actualContainmentLevel,
+        requiredContainmentLevel: params.requiredContainmentLevel,
+      },
+    );
+    this.name = 'RunnerContainmentPolicyError';
+    this.nodeId = params.nodeId;
+    this.actualContainmentLevel = params.actualContainmentLevel;
+    this.requiredContainmentLevel = params.requiredContainmentLevel;
+  }
+}
+
 export interface RunnerNodeRegistration {
   nodeId: string;
   label?: string;
@@ -154,6 +185,7 @@ export interface RunnerNodeRegistration {
   plane: RunnerPlane;
   platform: RunnerPlatform;
   endpointUrl: string;
+  containmentLevel?: RunnerContainmentLevel;
   maxConcurrentRuns?: number;
   capabilities?: readonly string[];
   metadata?: Readonly<Record<string, string>>;
@@ -166,6 +198,7 @@ export interface RunnerHealthResponse {
   role: RunnerNodeRole;
   plane: RunnerPlane;
   platform: RunnerPlatform;
+  containmentLevel?: RunnerContainmentLevel;
   minControlEpoch: number;
   activeDispatchCount: number;
   activeDispatchIds: string[];
@@ -191,6 +224,7 @@ export interface RunnerDispatchRequest {
   controlEpoch: number;
   timeoutMs?: number;
   gracePeriodMs?: number;
+  requiredContainmentLevel?: RunnerContainmentLevel;
 }
 
 export interface RunnerDispatchResponse {

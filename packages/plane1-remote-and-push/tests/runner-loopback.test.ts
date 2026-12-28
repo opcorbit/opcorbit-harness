@@ -10,6 +10,7 @@ import {
   ERR_RUNNER_AUTH_TIMESTAMP_SKEW,
   ERR_RUNNER_COMMAND_FORBIDDEN,
   ERR_RUNNER_CONSERVATIVE_RECOVERY_NO_AUTO_REDISPATCH,
+  ERR_RUNNER_CONTAINMENT_POLICY_VIOLATION,
   ERR_RUNNER_INVALID_PGID,
   ERR_RUNNER_PLANE_ISOLATION_FORBIDDEN,
   ERR_RUNNER_STALE_CONTROL_EPOCH,
@@ -19,6 +20,7 @@ import {
   RemoteRunnerCoordinator,
   RemoteRunnerServer,
   RunnerConservativeRecoveryError,
+  RunnerContainmentPolicyError,
   RunnerError,
   RunnerPlaneIsolationError,
   assertValidProcessGroupId,
@@ -1153,5 +1155,55 @@ describe('R3-04 RemoteRunnerServer & RemoteRunnerCoordinator (real loopback + re
     expect(eval2.lostNodeIds).toEqual(['mac-node-a']);
     expect(coordinator.getNode('mac-node-a')?.status).toBe('lost');
     expect(coordinator.getTrackedDispatch('disp_hb_001')?.status).toBe('lost');
+  });
+
+  it('fails closed BEFORE network dispatch when requiredContainmentLevel=kernel_cgroup_v2 targets a posix_pgid_fd_fence node', async () => {
+    const fetchSpy = vi.fn(globalThis.fetch);
+    const coordinator = new RemoteRunnerCoordinator({
+      sharedSecret: TEST_HMAC_MATERIAL,
+      fetchImpl: fetchSpy as unknown as typeof fetch,
+    });
+    coordinator.registerNode({
+      nodeId: 'mac-posix-node',
+      role: 'plane1_mac_runner',
+      plane: 'plane1',
+      platform: 'darwin',
+      containmentLevel: 'posix_pgid_fd_fence',
+      endpointUrl: 'http://127.0.0.1:19999',
+    });
+
+    expect(
+      meetsContainmentPolicy('posix_pgid_fd_fence', 'kernel_cgroup_v2'),
+    ).toBe(false);
+    expect(
+      meetsContainmentPolicy('posix_pgid_fd_fence', 'posix_pgid_fd_fence'),
+    ).toBe(true);
+    expect(
+      meetsContainmentPolicy('kernel_cgroup_v2', 'kernel_cgroup_v2'),
+    ).toBe(true);
+
+    await expect(
+      coordinator.dispatch('mac-posix-node', {
+        dispatchId: 'disp_containment_reject_001',
+        plane: 'plane1',
+        command: process.execPath,
+        args: ['-e', 'process.exit(0)'],
+        controlEpoch: 1,
+        requiredContainmentLevel: 'kernel_cgroup_v2',
+      }),
+    ).rejects.toSatisfy(
+      (err: unknown) =>
+        err instanceof RunnerContainmentPolicyError &&
+        err.code === ERR_RUNNER_CONTAINMENT_POLICY_VIOLATION &&
+        err.statusCode === 403 &&
+        err.actualContainmentLevel === 'posix_pgid_fd_fence' &&
+        err.requiredContainmentLevel === 'kernel_cgroup_v2',
+    );
+
+    // Must fail-closed BEFORE any network call or dispatch tracking entry
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(
+      coordinator.getTrackedDispatch('disp_containment_reject_001'),
+    ).toBeUndefined();
   });
 });

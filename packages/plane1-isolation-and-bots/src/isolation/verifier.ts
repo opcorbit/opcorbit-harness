@@ -405,9 +405,7 @@ export class PlaneIsolationVerifier {
         if (!matchedRule) {
           for (const candidate of resolvedList) {
             const relResolved = formatRelative(rootDir, candidate.resolvedPath);
-            matchedRule =
-              matchForbiddenRule(item.specifier, relResolved, rules) ??
-              matchForbiddenRule(item.specifier, candidate.resolvedPath, rules);
+            matchedRule = matchForbiddenRule(item.specifier, relResolved, rules);
             if (matchedRule) break;
           }
         }

@@ -1,16 +1,23 @@
 import { signRunnerRequest } from './hmac';
 import {
+  detectRunnerContainmentLevel,
+  meetsContainmentPolicy,
+} from './process-group';
+import {
+  ERR_RUNNER_CONTAINMENT_POLICY_VIOLATION,
   ERR_RUNNER_HTTP_ERROR,
   ERR_RUNNER_NODE_NOT_FOUND,
   ERR_RUNNER_PLANE_ISOLATION_FORBIDDEN,
   RunnerAuthError,
   RunnerConservativeRecoveryError,
+  RunnerContainmentPolicyError,
   RunnerError,
   RunnerNodeUnavailableError,
   RunnerPlaneIsolationError,
   type RunnerAbortReceipt,
   type RunnerAbortRequest,
   type RunnerAuthErrorCode,
+  type RunnerContainmentLevel,
   type RunnerDispatchRequest,
   type RunnerDispatchResponse,
   type RunnerEvent,
@@ -202,6 +209,31 @@ export class RemoteRunnerCoordinator {
     }
   }
 
+  /**
+   * Hard containment-policy check (fail-closed BEFORE any network dispatch).
+   * Rejects requests requiring `kernel_cgroup_v2` against nodes that only provide
+   * `posix_pgid_fd_fence` (or whose containment level is unset / weaker).
+   */
+  assertContainmentPolicyAllowed(
+    node: RunnerNodeState,
+    requiredContainmentLevel?: RunnerContainmentLevel,
+  ): void {
+    if (!requiredContainmentLevel) {
+      return;
+    }
+    const actual: RunnerContainmentLevel =
+      node.lastHealth?.containmentLevel ??
+      node.containmentLevel ??
+      detectRunnerContainmentLevel();
+    if (!meetsContainmentPolicy(actual, requiredContainmentLevel)) {
+      throw new RunnerContainmentPolicyError({
+        nodeId: node.nodeId,
+        actualContainmentLevel: actual,
+        requiredContainmentLevel,
+      });
+    }
+  }
+
   private requireNode(nodeId: string): RunnerNodeState {
     const node = this.nodes.get(nodeId);
     if (!node) {
@@ -324,6 +356,22 @@ export class RemoteRunnerCoordinator {
         nodeId: node.nodeId,
         nodeRole: node.role,
         nodePlane: node.plane,
+        message,
+      });
+    }
+    if (res.status === 403 && code === ERR_RUNNER_CONTAINMENT_POLICY_VIOLATION) {
+      const actual =
+        payload?.actualContainmentLevel === 'kernel_cgroup_v2'
+          ? 'kernel_cgroup_v2'
+          : 'posix_pgid_fd_fence';
+      const required =
+        payload?.requiredContainmentLevel === 'kernel_cgroup_v2'
+          ? 'kernel_cgroup_v2'
+          : 'posix_pgid_fd_fence';
+      return new RunnerContainmentPolicyError({
+        nodeId: node.nodeId,
+        actualContainmentLevel: actual,
+        requiredContainmentLevel: required,
         message,
       });
     }
@@ -472,6 +520,9 @@ export class RemoteRunnerCoordinator {
 
     // 1. Code-level hard plane isolation lock (executed BEFORE any network call!)
     this.assertPlane1DispatchAllowed(node, request.plane ?? 'plane1');
+
+    // 1b. Fail-closed containment policy gate (executed BEFORE any network call!)
+    this.assertContainmentPolicyAllowed(node, request.requiredContainmentLevel);
 
     // 2. Conservative recovery lock: forbid re-dispatching an in-flight / unverifiable / lost dispatchId
     const existing = this.dispatches.get(request.dispatchId);
