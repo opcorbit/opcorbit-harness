@@ -112,7 +112,7 @@ export async function POST(request: Request) {
 
   getDeliverableStore();
   const releaseStore = getReleaseStore();
-  const { actor, session } = auth.context;
+  const { actor } = auth.context;
 
   let rawBody: unknown;
   try {
@@ -139,51 +139,9 @@ export async function POST(request: Request) {
   const body = parsed.data;
   const operationId = extractOperationId(request, body.operationId);
   const idempotencyKey = extractIdempotencyKey(request);
-  const scope = `releases:post:${body.opportunityId}`;
-  const paramsHash = computeCanonicalParamsHash({
-    projectId: body.projectId,
-    opportunityId: body.opportunityId,
-    fields: body.fields,
-    checklist: body.checklist,
-    reviewerActorId: body.reviewerActorId,
-    requestSinglePersonSelfReview: body.requestSinglePersonSelfReview ?? false,
-    stage1ConfirmationId: body.stage1Confirmation.confirmationId,
-    stage2ConfirmationId: body.stage2Confirmation.confirmationId,
-  });
 
-  if (idempotencyKey) {
-    const idem = runtime.checkIdempotency({
-      tenantId: actor.tenantId,
-      actorId: actor.actorId,
-      scope,
-      idempotencyKey,
-      operationId,
-      paramsHash,
-    });
-
-    if (idem.kind === 'conflict') {
-      return apiErrorResponse({
-        status: 409,
-        code: 'CONFLICT_PARAMS_OR_INVALIDATED',
-        message: idem.reason,
-        requestId,
-        operationId,
-      });
-    }
-
-    if (idem.kind === 'replay') {
-      return NextResponse.json(idem.record.body, {
-        status: idem.record.status,
-        headers: {
-          'Cache-Control': 'no-store',
-          'X-Idempotency-Replayed': 'true',
-          'x-request-id': requestId,
-        },
-      });
-    }
-  }
-
-  // P1-7: Unconditional mandatory If-Match (412)
+  // Codex P0-04: Validate mandatory If-Match, Idempotency-Key, AND expectedControlEpoch
+  // STRICTLY BEFORE any early idempotency replay or business mutation!
   const ifMatchHeader = request.headers.get('if-match');
   const parsedIfMatch = parseIfMatchVersion(ifMatchHeader);
   if (parsedIfMatch.state === 'missing') {
@@ -203,23 +161,6 @@ export async function POST(request: Request) {
     });
   }
 
-  const targetOpp = releaseStore.opportunities.get(body.opportunityId);
-  if (
-    targetOpp &&
-    targetOpp.tenantId === actor.tenantId &&
-    actor.allowedProjectIds.includes(targetOpp.projectId) &&
-    parsedIfMatch.version !== targetOpp.evidenceVersion
-  ) {
-    return apiErrorResponse({
-      status: 412,
-      code: 'PRECONDITION_VERSION_MISMATCH',
-      message: `If-Match version mismatch: expected "v${targetOpp.evidenceVersion}"`,
-      requestId,
-      operationId,
-    });
-  }
-
-  // P1-7: Unconditional mandatory Idempotency-Key (400)
   if (!idempotencyKey) {
     return idempotencyKeyRequiredResponse(
       requestId,
@@ -227,6 +168,35 @@ export async function POST(request: Request) {
       operationId,
     );
   }
+
+  const expectedControlEpoch = body.expectedControlEpoch ?? body.controlEpoch;
+  if (
+    expectedControlEpoch === undefined ||
+    !Number.isInteger(expectedControlEpoch) ||
+    expectedControlEpoch < 1
+  ) {
+    return apiErrorResponse({
+      status: 422,
+      code: 'UNPROCESSABLE_MISSING_EVIDENCE_OR_GRAPH',
+      message:
+        'CONTROL_EPOCH_REQUIRED: expectedControlEpoch is strictly required for release issuance',
+      requestId,
+      operationId,
+    });
+  }
+
+  const scope = `releases:post:${body.opportunityId}`;
+  const paramsHash = computeCanonicalParamsHash({
+    projectId: body.projectId,
+    opportunityId: body.opportunityId,
+    fields: body.fields,
+    checklist: body.checklist,
+    reviewerActorId: body.reviewerActorId,
+    expectedControlEpoch,
+    requestSinglePersonSelfReview: body.requestSinglePersonSelfReview ?? false,
+    stage1ConfirmationId: body.stage1Confirmation.confirmationId,
+    stage2ConfirmationId: body.stage2Confirmation.confirmationId,
+  });
 
   // P0-B: Atomically reserve idempotency in-flight BEFORE any mutation
   const reserved = runtime.reserveIdempotencyInFlight({
@@ -277,11 +247,23 @@ export async function POST(request: Request) {
     });
   };
 
-  // P0-C: Strict C01 fail-closed epoch check (NEVER default to currentControlEpoch!)
-  const boundFallbackEpoch =
-    session?.controlEpoch ?? targetOpp?.controlEpoch ?? 1;
-  const expectedControlEpoch =
-    body.expectedControlEpoch ?? body.controlEpoch ?? boundFallbackEpoch;
+  const targetOpp = releaseStore.opportunities.get(body.opportunityId);
+  if (
+    targetOpp &&
+    targetOpp.tenantId === actor.tenantId &&
+    actor.allowedProjectIds.includes(targetOpp.projectId) &&
+    parsedIfMatch.version !== targetOpp.evidenceVersion
+  ) {
+    releaseInFlight();
+    return apiErrorResponse({
+      status: 412,
+      code: 'PRECONDITION_VERSION_MISMATCH',
+      message: `If-Match version mismatch: expected "v${targetOpp.evidenceVersion}"`,
+      requestId,
+      operationId,
+    });
+  }
+
   const currentControlEpoch = runtime.controlPlane.getControlEpoch(
     actor.tenantId,
     body.opportunityId,
@@ -314,6 +296,7 @@ export async function POST(request: Request) {
 
   const expectedEvidenceVersion = parsedIfMatch.version;
 
+  // Commit-Before-Publish: stage release WITHOUT writing to live releaseStore until PG18 COMMIT!
   const issued = releaseStore.issueDigestBoundRelease({
     actor,
     tenantId: actor.tenantId,
@@ -333,6 +316,7 @@ export async function POST(request: Request) {
     ttlHours: body.ttlHours,
     visibleToOperator: body.visibleToOperator,
     controlEpoch: currentControlEpoch,
+    stageOnly: true,
   });
 
   if (!issued.ok) {
@@ -412,26 +396,62 @@ export async function POST(request: Request) {
     createdAt: issued.release.record.issuedAt,
   };
 
-  // P0-B: Single atomic PostgreSQL 18 transaction (opportunity version check +
-  // release + approval_receipt + idempotency); roll back in-memory release on error!
+  // Codex P0-01 + P0-02: Single atomic PG18 TX reserving command_idempotency FIRST
+  // so concurrent cross-process requests with the same Idempotency-Key serialize cleanly!
+  let pgReplayedRecord: { status: number; body: Record<string, unknown> } | null =
+    null;
   try {
     await withCorePersistenceTransaction(runtime, async (tx) => {
+      const pgRes = await tx.reserveIdempotencyInFlight({
+        tenantId: actor.tenantId,
+        actorId: actor.actorId,
+        scope,
+        idempotencyKey,
+        operationId,
+        paramsHash,
+        expectedVersion: expectedEvidenceVersion,
+      });
+      if (pgRes.kind === 'replay') {
+        pgReplayedRecord = {
+          status: pgRes.record.status,
+          body: pgRes.record.body,
+        };
+        return;
+      }
       await tx.assertOpportunityEvidenceVersion(
         body.opportunityId,
         expectedEvidenceVersion,
       );
       await tx.upsertRelease(issued.release);
-      await tx.insertApprovalReceipt(serverReceipt);
-      await tx.upsertIdempotency(idemRec);
+      await tx.insertApprovalReceipt(serverReceipt, {
+        skipParentReleaseUpsert: true,
+      });
+      await tx.finalizeIdempotency(idemRec);
     });
   } catch (err) {
-    releaseStore.restoreReleaseSnapshot(issued.release.record.releaseId, null);
     releaseInFlight();
     const mapped = mapCorePersistenceErrorToResponse(err, requestId, operationId);
     if (mapped) return mapped;
     throw err;
   }
 
+  if (pgReplayedRecord) {
+    releaseInFlight();
+    const replay = pgReplayedRecord as {
+      status: number;
+      body: Record<string, unknown>;
+    };
+    return NextResponse.json(replay.body, {
+      status: replay.status,
+      headers: {
+        'Cache-Control': 'no-store',
+        'X-Idempotency-Replayed': 'true',
+        'x-request-id': requestId,
+      },
+    });
+  }
+
+  releaseStore.publishIssuedRelease(issued.release);
   runtime.recordIdempotency(idemRec);
   return response;
 }

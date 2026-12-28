@@ -6,17 +6,24 @@ import {
   ensureCorePersistenceSchema,
   pgAppendControlEpoch,
   pgAssertDeliverableDraftMutableForApproval,
+  pgAssertDeliverableDraftMutableForRedraft,
+  pgAssertDeliverableDraftMutableForReturn,
   pgAssertDualDeviceDecisionMutable,
   pgAssertOpportunityEvidenceVersion,
   pgEnsureBaseEntities,
+  pgFetchCoreStateWatermark,
+  pgFinalizeCommandIdempotency,
   pgInsertApprovalReceipt,
   pgInsertArtifactDownloadReceipt,
   pgInsertOpportunityEvidence,
   pgLoadCoreSnapshotRepeatableRead,
+  pgLockReleaseForUpdate,
+  pgReserveCommandIdempotencyInFlight,
   pgUpsertArtifact,
   pgUpsertCommandIdempotency,
   pgUpsertConversation,
   pgUpsertDeliverableDraft,
+  pgUpsertDeviceTrustSession,
   pgUpsertDualDeviceDecisionResource,
   pgUpsertInboxItem,
   pgUpsertOpportunityState,
@@ -26,10 +33,12 @@ import {
   type PersistedArtifactReceiptRow,
   type PersistedArtifactRow,
   type PersistedDeliverableDraftRow,
+  type PersistedDeviceTrustSessionRow,
   type PersistedInboxRow,
   type PersistedOpportunityEvidenceRow,
   type PersistedReleaseRow,
   type PgQueryable,
+  type PgReserveIdempotencyResult,
 } from '@/storage/core-state-pg';
 import {
   getArtifactVault,
@@ -79,6 +88,7 @@ interface HydrationRecord {
   deliverableStore: DeliverableStore;
   vault: ArtifactVaultService;
   deviceService: DeviceTrustPolicyService;
+  lastWatermark: string | null;
   promise: Promise<void>;
 }
 
@@ -164,6 +174,17 @@ function wrapPgError(op: string, err: unknown): Error {
     err instanceof DurableVersionConflictError
   ) {
     return err;
+  }
+  const pgCode =
+    err && typeof err === 'object' && 'code' in err
+      ? String((err as { code?: unknown }).code ?? '')
+      : '';
+  if (pgCode === '23505') {
+    return new DurableVersionConflictError(
+      409,
+      'CONFLICT_PARAMS_OR_INVALIDATED',
+      `PostgreSQL 18 unique constraint conflict during ${op}: ${err instanceof Error ? err.message : String(err)}`,
+    );
   }
   return new CorePersistenceUnavailableError(
     `PG_CORE_PERSISTENCE_UNAVAILABLE: PostgreSQL 18 ${op} failed (${err instanceof Error ? err.message : String(err)}); refusing silent in-memory fallback`,
@@ -287,10 +308,32 @@ async function ensureReleaseParentPersisted(
 
 export interface CorePersistenceTx {
   readonly client: PoolClient;
+  reserveIdempotencyInFlight(params: {
+    tenantId: string;
+    actorId: string;
+    scope: string;
+    idempotencyKey: string;
+    operationId: string | null;
+    paramsHash: string;
+    expectedVersion?: number;
+    createdAt?: string;
+  }): Promise<PgReserveIdempotencyResult>;
+  finalizeIdempotency(record: StoredIdempotencyRecord): Promise<void>;
+  lockReleaseForUpdate(
+    releaseId: string,
+  ): Promise<{ status: string; version: number } | null>;
   assertDeliverableDraftMutableForApproval(
     draftId: string,
     expectedVersion: number,
   ): Promise<{ version: number; status: string; approvalReceiptId: string | null } | null>;
+  assertDeliverableDraftMutableForReturn(
+    draftId: string,
+    expectedVersion: number,
+  ): Promise<{ version: number; status: string } | null>;
+  assertDeliverableDraftMutableForRedraft(
+    draftId: string,
+    expectedVersion: number,
+  ): Promise<{ version: number; status: string } | null>;
   assertOpportunityEvidenceVersion(
     opportunityId: string,
     expectedEvidenceVersion: number,
@@ -305,6 +348,7 @@ export interface CorePersistenceTx {
     session: Session,
     explicitAuthorizedMode?: ExecutionMode | null,
   ): Promise<void>;
+  upsertDeviceTrustSession(row: PersistedDeviceTrustSessionRow): Promise<void>;
   appendControlEpoch(params: {
     tenantId: string;
     opportunityId: string | null;
@@ -312,28 +356,50 @@ export interface CorePersistenceTx {
     actorId: string;
     reason: string;
   }): Promise<void>;
-  upsertOpportunity(opp: {
-    opportunityId: string;
-    tenantId: string;
-    projectId: string;
-    codeName: string;
-    title: string;
-    evidenceVersion: number;
-    policyEpoch: number;
-    buyerVerified: boolean;
-    updatedAt: string;
-  }): Promise<void>;
+  upsertOpportunity(
+    opp: {
+      opportunityId: string;
+      tenantId: string;
+      projectId: string;
+      codeName: string;
+      title: string;
+      evidenceVersion: number;
+      policyEpoch: number;
+      buyerVerified: boolean;
+      updatedAt: string;
+    },
+    options?: { expectedEvidenceVersion?: number },
+  ): Promise<void>;
   insertOpportunityEvidence(ev: PersistedOpportunityEvidenceRow): Promise<void>;
   upsertInboxItem(item: RuntimeInboxItem, readAt?: string | null): Promise<void>;
   upsertRelease(managed: ManagedReleaseRecord): Promise<void>;
-  upsertArtifact(entry: StoredArtifactEntry): Promise<void>;
+  upsertArtifact(
+    entry: StoredArtifactEntry,
+    options?: { skipParentReleaseUpsert?: boolean },
+  ): Promise<void>;
   insertArtifactReceipt(receipt: DownloadReceiptRecord): Promise<void>;
   upsertDeliverableDraft(
     draft: ManagedDeliverableDraft,
-    options?: { enforceMonotonicUpdate?: boolean },
+    options?: {
+      enforceMonotonicUpdate?: boolean;
+      stagedArtifactEntry?: StoredArtifactEntry | null;
+      skipParentReleaseUpsert?: boolean;
+    },
   ): Promise<void>;
-  insertApprovalReceipt(receipt: ServerApprovalReceipt): Promise<void>;
-  upsertConversation(thread: ConversationThread): Promise<void>;
+  insertApprovalReceipt(
+    receipt: ServerApprovalReceipt,
+    options?: { skipParentReleaseUpsert?: boolean },
+  ): Promise<void>;
+  upsertConversation(
+    thread: ConversationThread,
+    options?: {
+      expectedPreviousVersion?: number;
+      isCreate?: boolean;
+      switchHistory?: ReturnType<ReturnType<typeof getModelSwitchCoordinator>['getSwitchHistory']>;
+      leafReceipts?: ReturnType<ReturnType<typeof getModelSwitchCoordinator>['getLeafReceipts']>;
+      preservedSnapshots?: ReturnType<ReturnType<typeof getMultiTurnEngine>['getPreservedSnapshots']>;
+    },
+  ): Promise<void>;
   upsertIdempotency(record: StoredIdempotencyRecord): Promise<void>;
   upsertDualDeviceDecisionResource(
     resource: VersionedDecisionResource,
@@ -341,6 +407,7 @@ export interface CorePersistenceTx {
       string,
       { paramsHash: string; result: SubmitDualDeviceDecisionResult }
     >,
+    options?: { expectedPreviousVersion?: number; isInitialCreate?: boolean },
   ): Promise<void>;
 }
 
@@ -350,8 +417,33 @@ function buildCorePersistenceTx(
 ): CorePersistenceTx {
   return {
     client,
+    reserveIdempotencyInFlight: (params) =>
+      pgReserveCommandIdempotencyInFlight(client, params),
+    finalizeIdempotency: (record) =>
+      pgFinalizeCommandIdempotency(client, {
+        tenantId: record.tenantId,
+        actorId: record.actorId,
+        scope: record.scope,
+        idempotencyKey: record.idempotencyKey,
+        operationId: record.operationId,
+        paramsHash: record.paramsHash,
+        expectedVersion: record.expectedVersion,
+        outcomeStatus: record.outcomeStatus ?? 'completed',
+        runId: record.runId ?? null,
+        auditEventId: record.auditEventId ?? null,
+        status: record.status,
+        body: record.body,
+        etagVersion: record.etagVersion,
+        createdAt: record.createdAt,
+      }),
+    lockReleaseForUpdate: (releaseId) =>
+      pgLockReleaseForUpdate(client, releaseId),
     assertDeliverableDraftMutableForApproval: (draftId, expectedVersion) =>
       pgAssertDeliverableDraftMutableForApproval(client, draftId, expectedVersion),
+    assertDeliverableDraftMutableForReturn: (draftId, expectedVersion) =>
+      pgAssertDeliverableDraftMutableForReturn(client, draftId, expectedVersion),
+    assertDeliverableDraftMutableForRedraft: (draftId, expectedVersion) =>
+      pgAssertDeliverableDraftMutableForRedraft(client, draftId, expectedVersion),
     assertOpportunityEvidenceVersion: (opportunityId, expectedEvidenceVersion) =>
       pgAssertOpportunityEvidenceVersion(
         client,
@@ -373,15 +465,19 @@ function buildCorePersistenceTx(
       ),
     upsertSession: (session, explicitAuthorizedMode = null) =>
       pgUpsertSession(client, session, explicitAuthorizedMode),
+    upsertDeviceTrustSession: (row) => pgUpsertDeviceTrustSession(client, row),
     appendControlEpoch: (params) => pgAppendControlEpoch(client, params),
-    upsertOpportunity: (opp) => pgUpsertOpportunityState(client, opp),
+    upsertOpportunity: (opp, options) =>
+      pgUpsertOpportunityState(client, opp, options),
     insertOpportunityEvidence: (ev) => pgInsertOpportunityEvidence(client, ev),
     upsertInboxItem: (item, readAt = null) =>
       pgUpsertInboxItem(client, { ...item, approvalSigned: false, readAt }),
     upsertRelease: (managed) =>
       pgUpsertRelease(client, toPersistedReleaseRow(managed)),
-    upsertArtifact: async (entry) => {
-      await ensureReleaseParentPersisted(client, entry.record.releaseId);
+    upsertArtifact: async (entry, options) => {
+      if (!options?.skipParentReleaseUpsert) {
+        await ensureReleaseParentPersisted(client, entry.record.releaseId);
+      }
       await pgUpsertArtifact(client, toPersistedArtifactRow(entry));
     },
     insertArtifactReceipt: async (receipt) => {
@@ -406,29 +502,50 @@ function buildCorePersistenceTx(
       await pgInsertArtifactDownloadReceipt(client, row);
     },
     upsertDeliverableDraft: async (draft, options) => {
-      await ensureReleaseParentPersisted(client, draft.record.releaseId);
-      if (draft.record.artifactId) {
-        const entry = getArtifactVault().getEntrySnapshot(draft.record.artifactId);
-        if (entry) {
-          await pgUpsertArtifact(client, toPersistedArtifactRow(entry));
-        }
+      // Canonical lock order (Grok P1-9): release parent BEFORE draft & artifact!
+      // Insert/upsert artifact BEFORE deliverable_drafts to satisfy FK deliverable_drafts.artifact_id -> artifacts(id).
+      if (!options?.skipParentReleaseUpsert) {
+        await ensureReleaseParentPersisted(client, draft.record.releaseId);
+      }
+      const artEntry =
+        options?.stagedArtifactEntry ??
+        (draft.record.artifactId
+          ? getArtifactVault().getEntrySnapshot(draft.record.artifactId)
+          : null);
+      if (artEntry) {
+        await pgUpsertArtifact(client, toPersistedArtifactRow(artEntry));
       }
       await pgUpsertDeliverableDraft(client, toPersistedDraftRow(draft), options);
     },
-    insertApprovalReceipt: async (receipt) => {
-      await ensureReleaseParentPersisted(client, receipt.releaseId);
+    insertApprovalReceipt: async (receipt, options) => {
+      if (!options?.skipParentReleaseUpsert) {
+        await ensureReleaseParentPersisted(client, receipt.releaseId);
+      }
       const row: PersistedApprovalReceiptRow = { ...receipt };
       await pgInsertApprovalReceipt(client, row);
     },
-    upsertConversation: async (thread) => {
+    upsertConversation: async (thread, options) => {
       const coordinator = getModelSwitchCoordinator(runtime.conversations);
       const engine = getMultiTurnEngine(runtime.conversations);
-      await pgUpsertConversation(client, {
-        thread,
-        switchHistory: coordinator.getSwitchHistory(thread.conversationId),
-        leafReceipts: coordinator.getLeafReceipts(thread.conversationId),
-        preservedSnapshots: engine.getPreservedSnapshots(thread.conversationId),
-      });
+      await pgUpsertConversation(
+        client,
+        {
+          thread,
+          switchHistory:
+            options?.switchHistory ??
+            coordinator.getSwitchHistory(thread.conversationId),
+          leafReceipts:
+            options?.leafReceipts ??
+            coordinator.getLeafReceipts(thread.conversationId),
+          preservedSnapshots:
+            options?.preservedSnapshots ??
+            engine.getPreservedSnapshots(thread.conversationId),
+        },
+        {
+          expectedPreviousVersion: options?.expectedPreviousVersion,
+          isCreate: options?.isCreate,
+        },
+      );
     },
     upsertIdempotency: (record) =>
       pgUpsertCommandIdempotency(client, {
@@ -447,15 +564,24 @@ function buildCorePersistenceTx(
         etagVersion: record.etagVersion,
         createdAt: record.createdAt,
       }),
-    upsertDualDeviceDecisionResource: (resource, opReplayCache = {}) =>
-      pgUpsertDualDeviceDecisionResource(client, resource, opReplayCache),
+    upsertDualDeviceDecisionResource: (
+      resource,
+      opReplayCache = {},
+      options,
+    ) =>
+      pgUpsertDualDeviceDecisionResource(
+        client,
+        resource,
+        opReplayCache,
+        options,
+      ),
   };
 }
 
 /**
- * P0-B: Executes ALL durability mutations for a command inside ONE single
- * PostgreSQL 18 `BEGIN ... COMMIT` transaction on a single `PoolClient`.
- * - Returns `false` ONLY in non-serving in-memory unit tests without PG.
+ * P0-B + Codex P1-01: Executes ALL durability mutations for a command inside ONE
+ * single PostgreSQL 18 `BEGIN ... COMMIT` transaction on a single `PoolClient`.
+ * - `pool.connect()` is strictly inside `try/catch` so connection failures map to 503.
  * - Rolls back atomically and throws `CorePersistenceUnavailableError` (503)
  *   or `DurableVersionConflictError` (409/412) on any failure.
  */
@@ -465,31 +591,44 @@ export async function withCorePersistenceTransaction(
 ): Promise<boolean> {
   const pool = resolveCorePersistencePool(runtime);
   if (!pool) return false;
-  await ensureCorePersistenceSchema(pool);
-  const client = await pool.connect();
+  let client: PoolClient | null = null;
   try {
+    await ensureCorePersistenceSchema(pool);
+    client = await pool.connect();
     await client.query('BEGIN');
     await ensureBaseRows(client, runtime);
     const tx = buildCorePersistenceTx(client, runtime);
     await fn(tx);
     await client.query('COMMIT');
+    // Refresh cached watermark on this runtime so our own commit stays in sync
+    const rec = hydratedByRuntime.get(runtime);
+    if (rec) {
+      rec.lastWatermark = await pgFetchCoreStateWatermark(
+        pool,
+        runtime.tenant.tenantId,
+      ).catch(() => null);
+    }
     return true;
   } catch (err) {
-    try {
-      await client.query('ROLLBACK');
-    } catch {
-      // ignore rollback error
+    if (client) {
+      try {
+        await client.query('ROLLBACK');
+      } catch {
+        // ignore rollback error
+      }
     }
     throw wrapPgError('transaction', err);
   } finally {
-    client.release();
+    client?.release();
   }
 }
 
 /**
  * Hydrates ALL core server state from PostgreSQL 18 using a SINGLE
  * `REPEATABLE READ` consistent snapshot across all tables (P0-D).
- * P0-A: `allowUnconfiguredInServingMode` defaults strictly to `false`.
+ * - P0-A: `allowUnconfiguredInServingMode` defaults strictly to `false`.
+ * - Codex P1-01: On post-warmup calls, checks PG18 watermark liveness FIRST so
+ *   PG-down immediately fails closed 503 and cross-process commits refresh immediately.
  */
 export async function ensureCoreStateHydratedFromPg(
   runtime: RuntimeState = getRuntimeState(),
@@ -507,6 +646,7 @@ export async function ensureCoreStateHydratedFromPg(
   const releaseStore = getReleaseStore();
   const vault = getArtifactVault();
   const deviceService = getDeviceTrustService();
+  const tenantId = runtime.tenant.tenantId;
 
   const existing = hydratedByRuntime.get(runtime);
   if (
@@ -518,13 +658,29 @@ export async function ensureCoreStateHydratedFromPg(
     existing.deviceService === deviceService
   ) {
     await existing.promise;
-    return true;
+    let liveWatermark: string;
+    try {
+      liveWatermark = await pgFetchCoreStateWatermark(pool, tenantId);
+    } catch (err) {
+      throw wrapPgError('watermark', err);
+    }
+    if (liveWatermark === existing.lastWatermark) {
+      return true;
+    }
   }
+
+  const record: HydrationRecord = {
+    releaseStore,
+    deliverableStore,
+    vault,
+    deviceService,
+    lastWatermark: null,
+    promise: Promise.resolve(),
+  };
 
   const runHydration = (async () => {
     try {
       await ensureBaseRows(pool, runtime);
-      const tenantId = runtime.tenant.tenantId;
       const snapshot = await pgLoadCoreSnapshotRepeatableRead(pool, tenantId);
 
       for (const ce of snapshot.controlEpochs) {
@@ -533,7 +689,10 @@ export async function ensureCoreStateHydratedFromPg(
           ce.opportunityId,
           ce.epochValue,
         );
-        deviceService.syncTenantControlEpoch(ce.tenantId, ce.epochValue);
+        // Codex P1-03: ONLY sync tenant wildcard controlEpoch onto DeviceTrustPolicyService!
+        if (ce.opportunityId === null) {
+          deviceService.syncTenantControlEpoch(ce.tenantId, ce.epochValue);
+        }
       }
 
       for (const row of snapshot.sessions) {
@@ -541,6 +700,11 @@ export async function ensureCoreStateHydratedFromPg(
           row.session,
           row.explicitAuthorizedExecutionMode,
         );
+      }
+
+      // Grok P0-3: Restore persisted device_trust_sessions across cold restarts
+      if (snapshot.deviceTrustSessions.length > 0) {
+        deviceService.hydrateDevicesFromPersisted(snapshot.deviceTrustSessions);
       }
 
       for (const opp of snapshot.opportunities) {
@@ -684,19 +848,16 @@ export async function ensureCoreStateHydratedFromPg(
           replayByKey,
         );
       }
+
+      record.lastWatermark = await pgFetchCoreStateWatermark(pool, tenantId);
     } catch (err) {
       hydratedByRuntime.delete(runtime);
       throw wrapPgError('hydrate', err);
     }
   })();
 
-  hydratedByRuntime.set(runtime, {
-    releaseStore,
-    deliverableStore,
-    vault,
-    deviceService,
-    promise: runHydration,
-  });
+  record.promise = runHydration;
+  hydratedByRuntime.set(runtime, record);
 
   await runHydration;
   return true;

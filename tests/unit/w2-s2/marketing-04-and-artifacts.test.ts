@@ -290,6 +290,7 @@ describe('Role D4 & Role F: Stage 04 One-Pager Isolation (#11), Revision Loop, I
       actor: approverA,
       draftId: v2.record.draftId,
       ifMatchVersion: 2,
+      expectedControlEpoch: 1,
       expectedRenderedSha256: v2.record.renderedSha256,
       stage1Confirmation: {
         confirmationId: 'conf_sa_1',
@@ -317,6 +318,7 @@ describe('Role D4 & Role F: Stage 04 One-Pager Isolation (#11), Revision Loop, I
       actor: reviewerB,
       draftId: v2.record.draftId,
       ifMatchVersion: 2,
+      expectedControlEpoch: 1,
       expectedRenderedSha256: v1.record.renderedSha256,
       stage1Confirmation: {
         confirmationId: 'conf_sd_1',
@@ -345,6 +347,7 @@ describe('Role D4 & Role F: Stage 04 One-Pager Isolation (#11), Revision Loop, I
       actor: reviewerB,
       draftId: v2.record.draftId,
       ifMatchVersion: 2,
+      expectedControlEpoch: 1,
       expectedRenderedSha256: v2.record.renderedSha256,
       stage1Confirmation: {
         confirmationId: 'conf_v2_app_1',

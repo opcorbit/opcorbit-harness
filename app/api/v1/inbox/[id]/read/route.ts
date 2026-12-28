@@ -138,8 +138,10 @@ export async function POST(
     });
   }
 
-  const updated = runtime.markInboxRead(actor, id);
-  if (!updated) {
+  // Codex P1-10 + Grok P0-2: Commit-Before-Publish!
+  // Stage read mutation WITHOUT modifying live runtime inbox item until PG18 COMMIT succeeds.
+  const staged = runtime.stageMarkInboxRead(actor, id);
+  if (!staged) {
     return uniformNotFoundResponse(requestId);
   }
 
@@ -147,9 +149,9 @@ export async function POST(
   const response = apiSuccessResponse({
     requestId,
     operationId,
-    etagVersion: updated.sourceVersion,
+    etagVersion: staged.sourceVersion,
     meta: buildDefaultMeta({
-      workRev: updated.sourceVersion,
+      workRev: staged.sourceVersion,
       policyEpoch: runtime.getTenantPolicyEpoch(actor.tenantId),
       controlEpoch: runtime.controlPlane.getControlEpoch(actor.tenantId, null),
       allowedActions: ['open_source_resource'],
@@ -157,7 +159,7 @@ export async function POST(
     }),
     data: {
       item: {
-        ...updated,
+        ...staged,
         approvalSigned: false,
       },
       readDoesNotClose: true,
@@ -179,14 +181,33 @@ export async function POST(
     outcomeStatus: 'completed' as const,
     status: 200,
     body: cloned,
-    etagVersion: updated.sourceVersion,
+    etagVersion: staged.sourceVersion,
     createdAt: readAt,
   };
 
+  let pgReplayBody: Record<string, unknown> | null = null;
+  let pgReplayStatus = 200;
+  let pgReplayEtag: number | undefined;
   try {
     await withCorePersistenceTransaction(runtime, async (tx) => {
-      await tx.upsertInboxItem(updated, readAt);
-      await tx.upsertIdempotency(idemRec);
+      const pgRes = await tx.reserveIdempotencyInFlight({
+        tenantId: actor.tenantId,
+        actorId: actor.actorId,
+        scope,
+        idempotencyKey,
+        operationId,
+        paramsHash,
+        expectedVersion: ifMatch.version,
+        createdAt: readAt,
+      });
+      if (pgRes.kind === 'replay') {
+        pgReplayBody = pgRes.record.body;
+        pgReplayStatus = pgRes.record.status;
+        pgReplayEtag = pgRes.record.etagVersion;
+        return;
+      }
+      await tx.upsertInboxItem(staged, readAt);
+      await tx.finalizeIdempotency(idemRec);
     });
   } catch (err) {
     const mapped = mapCorePersistenceErrorToResponse(err, requestId, operationId);
@@ -194,6 +215,20 @@ export async function POST(
     throw err;
   }
 
+  if (pgReplayBody !== null) {
+    return NextResponse.json(pgReplayBody, {
+      status: pgReplayStatus,
+      headers: {
+        'Cache-Control': 'no-store',
+        'X-Idempotency-Replayed': 'true',
+        'x-request-id': requestId,
+        ...(pgReplayEtag !== undefined ? { ETag: `"v${pgReplayEtag}"` } : {}),
+      },
+    });
+  }
+
+  // Publish into live memory ONLY AFTER PG18 COMMIT succeeded!
+  runtime.publishInboxItem(staged);
   runtime.recordIdempotency(idemRec);
   return response;
 }

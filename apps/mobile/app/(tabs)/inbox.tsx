@@ -78,29 +78,41 @@ export default function InboxScreen() {
             const gate = getInboxItemActionGate(item);
             const isInvalidated = item.status === 'invalidated';
             const isApproved = item.status === 'approved';
-            const disabled = gate.disabled || isInvalidated || isApproved;
+            const hasVerifiedReceipt = Boolean(
+              item.approvalReceiptId &&
+                item.approvalReceiptId.trim().length >= 6,
+            );
+            const isVerifiedApproved = isApproved && hasVerifiedReceipt;
+            const isUnverifiedApproved = isApproved && !hasVerifiedReceipt;
+            const hasRealServerInboxId = Boolean(
+              item.inboxId && item.inboxId.trim().length >= 3,
+            );
+            const disabled =
+              gate.disabled || isInvalidated || isVerifiedApproved;
             const targetVersion =
               item.actionKind === 'release'
                 ? item.version
                 : (item.draftVersion ?? item.version);
 
-            const actionLabel = isApproved
+            const actionLabel = isVerifiedApproved
               ? '已完成服务端签认'
-              : isInvalidated
-                ? '旧版本已失效（不可执行）'
-                : gate.disabled
-                  ? `${
-                      item.actionKind === 'approve'
-                        ? '正式核准'
-                        : item.actionKind === 'release'
-                          ? '03→04 放行'
-                          : '提交复核'
-                    }（已锁定）`
-                  : item.actionKind === 'approve'
-                    ? '两段确认并正式核准'
-                    : item.actionKind === 'release'
-                      ? '两段确认并 03→04 放行'
-                      : '两段确认并提交复核';
+              : isUnverifiedApproved
+                ? '回执未核实（待复核）'
+                : isInvalidated
+                  ? '旧版本已失效（不可执行）'
+                  : gate.disabled
+                    ? `${
+                        item.actionKind === 'approve'
+                          ? '正式核准'
+                          : item.actionKind === 'release'
+                            ? '03→04 放行'
+                            : '提交复核'
+                      }（已锁定）`
+                    : item.actionKind === 'approve'
+                      ? '两段确认并正式核准'
+                      : item.actionKind === 'release'
+                        ? '两段确认并 03→04 放行'
+                        : '两段确认并提交复核';
 
             return (
               <Card
@@ -115,14 +127,20 @@ export default function InboxScreen() {
                     />
                     <Badge
                       label={
-                        isApproved
+                        isVerifiedApproved
                           ? '已批准'
-                          : isInvalidated
-                            ? '已失效'
-                            : '待处理'
+                          : isUnverifiedApproved
+                            ? '回执未核实'
+                            : isInvalidated
+                              ? '已失效'
+                              : '待处理'
                       }
                       tone={
-                        isApproved ? 'good' : isInvalidated ? 'bad' : 'warn'
+                        isVerifiedApproved
+                          ? 'good'
+                          : isInvalidated
+                            ? 'bad'
+                            : 'warn'
                       }
                     />
                   </View>
@@ -137,6 +155,20 @@ export default function InboxScreen() {
                   项目：{item.projectId} · 商机：{item.opportunityId} · 目标：
                   {item.targetDraftId ?? item.opportunityId}
                 </Text>
+                {isVerifiedApproved && item.approvalReceiptId && (
+                  <Text
+                    style={[styles.meta, { color: palette.good }, TABULAR_NUMS]}
+                  >
+                    服务端回执：{item.approvalReceiptId}
+                  </Text>
+                )}
+                {isUnverifiedApproved && (
+                  <Text
+                    style={[styles.meta, { color: palette.warn }, TABULAR_NUMS]}
+                  >
+                    服务端审批回执缺失，请重新拉取核实后再确认已批准状态。
+                  </Text>
+                )}
                 {item.expectedRenderedSha256 && (
                   <Text
                     style={[styles.meta, { color: palette.mut }, TABULAR_NUMS]}
@@ -146,7 +178,7 @@ export default function InboxScreen() {
                 )}
 
                 <View style={styles.actionStack}>
-                  {!item.isRead && !isInvalidated && (
+                  {!item.isRead && !isInvalidated && hasRealServerInboxId && (
                     <ActionButton
                       label="标记已读（仅 /read，不改写审批态）"
                       variant="secondary"

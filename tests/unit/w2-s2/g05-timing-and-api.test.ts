@@ -226,6 +226,7 @@ describe('G05 Uniform 404 + Timing Side-Channel Defense, REST API Loop & Commerc
     const releasePayload = {
       projectId: 'proj_synth_pilot_a',
       opportunityId: 'opp_alpha_001',
+      expectedControlEpoch: 1,
       fields,
       checklist: {
         serviceNameApproved: true,
@@ -254,7 +255,10 @@ describe('G05 Uniform 404 + Timing Side-Channel Defense, REST API Loop & Commerc
     const staleRelRes = await releasesCollectionRoute.POST(
       new Request('http://localhost/api/v1/releases', {
         method: 'POST',
-        headers: makeHeaders('approver_a', { 'if-match': '"v1"' }),
+        headers: makeHeaders('approver_a', {
+          'if-match': '"v1"',
+          'idempotency-key': 'idem-rel-stale-001',
+        }),
         body: JSON.stringify(releasePayload),
       }),
     );
@@ -299,6 +303,7 @@ describe('G05 Uniform 404 + Timing Side-Channel Defense, REST API Loop & Commerc
       new Request('http://localhost/api/v1/releases', {
         method: 'POST',
         headers: makeHeaders('approver_a', {
+          'if-match': '"v2"',
           'idempotency-key': 'idem-rel-001',
         }),
         body: JSON.stringify({
@@ -398,6 +403,7 @@ describe('G05 Uniform 404 + Timing Side-Channel Defense, REST API Loop & Commerc
         }),
         body: JSON.stringify({
           projectId: 'proj_synth_pilot_a',
+          expectedControlEpoch: 1,
           expectedRenderedSha256: v2Sha,
           stage1Confirmation: {
             confirmationId: 'conf_http_app_1',

@@ -18,10 +18,9 @@ import {
   getRuntimeState,
   mapCorePersistenceErrorToResponse,
   parseIfMatchVersion,
-  persistConversationToPg,
-  persistIdempotencyToPg,
   requireAuthContext,
   uniformNotFoundResponse,
+  withCorePersistenceTransaction,
 } from '@/http';
 import {
   idempotencyKeyRequiredResponse,
@@ -638,6 +637,7 @@ export async function POST(
 
   try {
     if (parsed.data.action === 'preselect_mode') {
+      const preselectData = parsed.data;
       // R0-05b: Enforce actor role & BYOS channel policy on preselect_mode too
       if (actor.role === 'auditor_readonly') {
         releaseInFlight();
@@ -649,8 +649,8 @@ export async function POST(
           operationId,
         });
       }
-      if (parsed.data.executionMode === 'byos_internal_self_use') {
-        const targetClient = parsed.data.byosClient ?? thread.byosClient ?? 'codex';
+      if (preselectData.executionMode === 'byos_internal_self_use') {
+        const targetClient = preselectData.byosClient ?? thread.byosClient ?? 'codex';
         const policyDecision = evaluateByosChannelPolicy({
           client: targetClient,
           action: 'preselect',
@@ -668,83 +668,174 @@ export async function POST(
         }
       }
 
-      const preselectGuard = runtime.createBoundConversationGuard({
-        actorId: actor.actorId,
-        sessionId: session.sessionId,
-        thread,
-      });
-
-      // P0-A + P0-B + D06: Atomic locked async preselect (persists audit BEFORE mutating thread,
-      // re-verifies revocation/access/abort AFTER await, and enforces explicit reauthConfirmed!)
-      const result = await runtime.conversations.preSelectExecutionModeAsync({
-        tenantId: actor.tenantId,
-        actorId: actor.actorId,
-        conversationId: id,
-        executionMode: parsed.data.executionMode,
-        byosClient: parsed.data.byosClient,
-        selectedModelId: parsed.data.selectedModelId,
-        reauthConfirmed: parsed.data.reauthConfirmed,
-        expectedVersion: ifMatch.version,
-        operationId,
-        sessionId: session.sessionId,
-        boundRevocationCheckSync: preselectGuard.checkSync,
-        abortSignal: request.signal,
-      });
-
-      if (parsed.data.reauthConfirmed === true) {
-        runtime.setExplicitSessionAuthorizedExecutionMode(
-          session.sessionId,
-          result.thread.executionMode,
-        );
-      }
-
-      // P0-A: Final access check before returning thread payload!
-      if (!runtime.canAccessConversation(actor.actorId, result.thread)) {
+      // Fail fast with 409 if a turn is currently executing on this thread (avoid queueing behind BYOS turn!)
+      if (runtime.conversations.isConversationInFlight(id)) {
         releaseInFlight();
-        return uniformNotFoundResponse(requestId);
+        return apiErrorResponse({
+          status: 409,
+          code: 'CONFLICT_PARAMS_OR_INVALIDATED',
+          message:
+            'Conversation state conflict (CONVERSATION_IN_FLIGHT_CONFLICT)',
+          requestId,
+          operationId,
+          executionOutcome: 'not_executed',
+          headers: {
+            'x-opcorbit-error-reason': 'CONVERSATION_IN_FLIGHT_CONFLICT',
+          },
+        });
       }
 
-      await persistConversationToPg(runtime, result.thread);
+      // Grok P1-2 + Codex P1-07: Hold per-conversation mutex across domain mutation + single PG18 TX!
+      return await runtime.withConversationLock(id, async () => {
+        const currentThread = runtime.conversations.getConversation(
+          actor.tenantId,
+          actor.actorId,
+          id,
+        );
+        if (!currentThread || !runtime.canAccessConversation(actor.actorId, currentThread)) {
+          releaseInFlight();
+          return uniformNotFoundResponse(requestId);
+        }
+        if (ifMatch.version !== currentThread.version) {
+          releaseInFlight();
+          return apiErrorResponse({
+            status: 412,
+            code: 'PRECONDITION_VERSION_MISMATCH',
+            message: `If-Match version mismatch: expected "v${currentThread.version}"`,
+            requestId,
+            operationId,
+          });
+        }
 
-      const response = apiSuccessResponse({
-        requestId,
-        operationId,
-        etagVersion: result.thread.version,
-        meta: buildDefaultMeta({
-          workRev: result.thread.version,
-          policyEpoch: result.thread.policyEpoch,
-          controlEpoch: result.thread.controlEpoch,
-          allowedActions: ['preselect_mode', 'send_message'],
-        }),
-        data: {
-          conversation: result.thread,
-          preSelectZeroCall: result.preSelectZeroCall,
-          modelCallsExecuted: result.modelCallsExecuted,
-          switchedMode: result.switchedMode,
-          modePolicy: result.modePolicy,
-          auditEvent: result.auditEvent,
-        },
+        const fullSnapshot = runtime.conversations.captureFullThreadSnapshot(id);
+        const preselectGuard = runtime.createBoundConversationGuard({
+          actorId: actor.actorId,
+          sessionId: session.sessionId,
+          thread: currentThread,
+        });
+
+        try {
+          const result = await runtime.conversations.preSelectExecutionModeAsync({
+            tenantId: actor.tenantId,
+            actorId: actor.actorId,
+            conversationId: id,
+            executionMode: preselectData.executionMode,
+            byosClient: preselectData.byosClient,
+            selectedModelId: preselectData.selectedModelId,
+            reauthConfirmed: preselectData.reauthConfirmed,
+            expectedVersion: ifMatch.version,
+            operationId,
+            sessionId: session.sessionId,
+            boundRevocationCheckSync: preselectGuard.checkSync,
+            abortSignal: request.signal,
+          });
+
+          if (!runtime.canAccessConversation(actor.actorId, result.thread)) {
+            runtime.conversations.restoreFullThreadSnapshot(id, fullSnapshot);
+            releaseInFlight();
+            return uniformNotFoundResponse(requestId);
+          }
+
+          const response = apiSuccessResponse({
+            requestId,
+            operationId,
+            etagVersion: result.thread.version,
+            meta: buildDefaultMeta({
+              workRev: result.thread.version,
+              policyEpoch: result.thread.policyEpoch,
+              controlEpoch: result.thread.controlEpoch,
+              allowedActions: ['preselect_mode', 'send_message'],
+            }),
+            data: {
+              conversation: result.thread,
+              preSelectZeroCall: result.preSelectZeroCall,
+              modelCallsExecuted: result.modelCallsExecuted,
+              switchedMode: result.switchedMode,
+              modePolicy: result.modePolicy,
+              auditEvent: result.auditEvent,
+            },
+          });
+
+          const cloned = (await response.clone().json()) as Record<string, unknown>;
+          const idemRec = {
+            tenantId: actor.tenantId,
+            actorId: actor.actorId,
+            scope,
+            idempotencyKey,
+            operationId,
+            paramsHash,
+            expectedVersion: ifMatch.version,
+            outcomeStatus: 'completed' as const,
+            status: 200,
+            body: cloned,
+            etagVersion: result.thread.version,
+            createdAt: new Date().toISOString(),
+          };
+
+          let pgReplayBody: Record<string, unknown> | null = null;
+          let pgReplayStatus = 200;
+          let pgReplayEtag: number | undefined;
+          await withCorePersistenceTransaction(runtime, async (tx) => {
+            const pgRes = await tx.reserveIdempotencyInFlight({
+              tenantId: actor.tenantId,
+              actorId: actor.actorId,
+              scope,
+              idempotencyKey,
+              operationId,
+              paramsHash,
+              expectedVersion: ifMatch.version,
+              createdAt: idemRec.createdAt,
+            });
+            if (pgRes.kind === 'replay') {
+              pgReplayBody = pgRes.record.body;
+              pgReplayStatus = pgRes.record.status;
+              pgReplayEtag = pgRes.record.etagVersion;
+              return;
+            }
+            await tx.upsertConversation(result.thread, {
+              expectedPreviousVersion: ifMatch.version,
+            });
+            await tx.finalizeIdempotency(idemRec);
+          });
+
+          if (pgReplayBody !== null) {
+            runtime.conversations.restoreFullThreadSnapshot(id, fullSnapshot);
+            releaseInFlight();
+            return NextResponse.json(pgReplayBody, {
+              status: pgReplayStatus,
+              headers: {
+                'Cache-Control': 'no-store',
+                'X-Idempotency-Replayed': 'true',
+                'x-request-id': requestId,
+                ...(pgReplayEtag !== undefined
+                  ? { ETag: `"v${pgReplayEtag}"` }
+                  : {}),
+              },
+            });
+          }
+
+          if (preselectData.reauthConfirmed === true) {
+            runtime.setExplicitSessionAuthorizedExecutionMode(
+              session.sessionId,
+              result.thread.executionMode,
+            );
+          }
+          runtime.recordIdempotency(idemRec);
+          return response;
+        } catch (err) {
+          runtime.conversations.restoreFullThreadSnapshot(id, fullSnapshot);
+          const mapped = mapCorePersistenceErrorToResponse(
+            err,
+            requestId,
+            operationId,
+          );
+          if (mapped) {
+            releaseInFlight();
+            return mapped;
+          }
+          throw err;
+        }
       });
-
-      const cloned = (await response.clone().json()) as Record<string, unknown>;
-      const idemRec = {
-        tenantId: actor.tenantId,
-        actorId: actor.actorId,
-        scope,
-        idempotencyKey,
-        operationId,
-        paramsHash,
-        expectedVersion: ifMatch.version,
-        outcomeStatus: 'completed' as const,
-        status: 200,
-        body: cloned,
-        etagVersion: result.thread.version,
-        createdAt: new Date().toISOString(),
-      };
-      runtime.recordIdempotency(idemRec);
-      await persistIdempotencyToPg(runtime, idemRec);
-
-      return response;
     }
 
     const sendPayload = parsed.data;
@@ -980,7 +1071,6 @@ export async function POST(
                   safeClose();
                   return;
                 }
-                await persistConversationToPg(runtime, turn.thread);
                 const envelope = {
                   ok: true as const,
                   requestId,
@@ -1015,8 +1105,27 @@ export async function POST(
                   etagVersion: turn.thread.version,
                   createdAt: new Date().toISOString(),
                 };
+                // Grok P1-2: Single PG18 transaction for conversation + messages + idempotency!
+                await withCorePersistenceTransaction(runtime, async (tx) => {
+                  const pgRes = await tx.reserveIdempotencyInFlight({
+                    tenantId: actor.tenantId,
+                    actorId: actor.actorId,
+                    scope,
+                    idempotencyKey,
+                    operationId,
+                    paramsHash,
+                    expectedVersion: ifMatch.version,
+                    createdAt: idemRec.createdAt,
+                  });
+                  if (pgRes.kind === 'replay') {
+                    return;
+                  }
+                  await tx.upsertConversation(turn.thread, {
+                    expectedPreviousVersion: ifMatch.version,
+                  });
+                  await tx.finalizeIdempotency(idemRec);
+                });
                 runtime.recordIdempotency(idemRec);
-                await persistIdempotencyToPg(runtime, idemRec);
                 writeEvent('done', envelope);
                 safeClose();
               })
@@ -1089,77 +1198,137 @@ export async function POST(
       });
     }
 
-    // Standard JSON POST path
-    externalExecutionStarted = !sendPayload.explainExistingOnly;
-    const turn = await runtime.conversations.executeTurn({
-      tenantId: actor.tenantId,
-      actorId: actor.actorId,
-      conversationId: id,
-      content: sendPayload.content,
-      explainExistingOnly: sendPayload.explainExistingOnly,
-      expectedVersion: ifMatch.version,
-      expectedProjectId: sendPayload.expectedProjectId,
-      expectedOpportunityId: sendPayload.expectedOpportunityId,
-      expectedExecutionMode: sendPayload.expectedExecutionMode,
-      expectedByosClient: sendPayload.expectedByosClient,
-      expectedSelectedModelId: sendPayload.expectedSelectedModelId,
-      policyEpoch,
-      controlEpoch,
-      operationId,
-      sessionId: session.sessionId,
-      abortSignal: request.signal,
-      boundRevocationCheckSync: boundGuard.checkSync,
-      requireBoundRevocationCheck: true,
-    });
-
-    if (!runtime.canAccessConversation(actor.actorId, turn.thread)) {
-      releaseInFlight();
-      return uniformNotFoundResponse(requestId);
-    }
-
-    await persistConversationToPg(runtime, turn.thread);
-
-    const response = apiSuccessResponse({
-      status: 201,
-      requestId,
-      operationId,
-      etagVersion: turn.thread.version,
-      meta: buildDefaultMeta({
-        workRev: turn.thread.version,
+    // Standard JSON POST path — Grok P1-2 + Codex P1-07:
+    // Hold per-conversation mutex across executeTurn + single PG18 TX (conversation + messages + idempotency)!
+    return await runtime.withConversationLock(id, async () => {
+      const fullSnapshot = runtime.conversations.captureFullThreadSnapshot(id);
+      externalExecutionStarted = !sendPayload.explainExistingOnly;
+      const turn = await runtime.conversations.executeTurn({
+        tenantId: actor.tenantId,
+        actorId: actor.actorId,
+        conversationId: id,
+        content: sendPayload.content,
+        explainExistingOnly: sendPayload.explainExistingOnly,
+        expectedVersion: ifMatch.version,
+        expectedProjectId: sendPayload.expectedProjectId,
+        expectedOpportunityId: sendPayload.expectedOpportunityId,
+        expectedExecutionMode: sendPayload.expectedExecutionMode,
+        expectedByosClient: sendPayload.expectedByosClient,
+        expectedSelectedModelId: sendPayload.expectedSelectedModelId,
         policyEpoch,
         controlEpoch,
-        allowedActions: ['preselect_mode', 'send_message'],
-      }),
-      data: {
-        conversation: turn.thread,
-        userMessage: turn.userMessage,
-        assistantMessage: turn.assistantMessage,
-        receipt: turn.receipt,
-        auditEvent: turn.auditEvent,
-      },
+        operationId,
+        sessionId: session.sessionId,
+        abortSignal: request.signal,
+        boundRevocationCheckSync: boundGuard.checkSync,
+        requireBoundRevocationCheck: true,
+      });
+
+      if (!runtime.canAccessConversation(actor.actorId, turn.thread)) {
+        runtime.conversations.restoreFullThreadSnapshot(id, fullSnapshot);
+        releaseInFlight();
+        return uniformNotFoundResponse(requestId);
+      }
+
+      const response = apiSuccessResponse({
+        status: 201,
+        requestId,
+        operationId,
+        etagVersion: turn.thread.version,
+        meta: buildDefaultMeta({
+          workRev: turn.thread.version,
+          policyEpoch,
+          controlEpoch,
+          allowedActions: ['preselect_mode', 'send_message'],
+        }),
+        data: {
+          conversation: turn.thread,
+          userMessage: turn.userMessage,
+          assistantMessage: turn.assistantMessage,
+          receipt: turn.receipt,
+          auditEvent: turn.auditEvent,
+        },
+      });
+
+      const cloned = (await response.clone().json()) as Record<string, unknown>;
+      const idemRec = {
+        tenantId: actor.tenantId,
+        actorId: actor.actorId,
+        scope,
+        idempotencyKey,
+        operationId,
+        paramsHash,
+        expectedVersion: ifMatch.version,
+        outcomeStatus: 'completed' as const,
+        runId: turn.receipt.runId,
+        auditEventId: turn.auditEvent.auditEventId,
+        status: 201,
+        body: cloned,
+        etagVersion: turn.thread.version,
+        createdAt: new Date().toISOString(),
+      };
+
+      let pgReplayBody: Record<string, unknown> | null = null;
+      let pgReplayStatus = 201;
+      let pgReplayEtag: number | undefined;
+      try {
+        await withCorePersistenceTransaction(runtime, async (tx) => {
+          const pgRes = await tx.reserveIdempotencyInFlight({
+            tenantId: actor.tenantId,
+            actorId: actor.actorId,
+            scope,
+            idempotencyKey,
+            operationId,
+            paramsHash,
+            expectedVersion: ifMatch.version,
+            createdAt: idemRec.createdAt,
+          });
+          if (pgRes.kind === 'replay') {
+            pgReplayBody = pgRes.record.body;
+            pgReplayStatus = pgRes.record.status;
+            pgReplayEtag = pgRes.record.etagVersion;
+            return;
+          }
+          await tx.upsertConversation(turn.thread, {
+            expectedPreviousVersion: ifMatch.version,
+          });
+          await tx.finalizeIdempotency(idemRec);
+        });
+      } catch (pgErr) {
+        runtime.conversations.restoreFullThreadSnapshot(id, fullSnapshot);
+        const mapped = mapCorePersistenceErrorToResponse(
+          pgErr,
+          requestId,
+          operationId,
+        );
+        if (mapped) {
+          if (externalExecutionStarted) {
+            recordDurableFailureOutcome(pgErr);
+          } else {
+            releaseInFlight();
+          }
+          return mapped;
+        }
+        throw pgErr;
+      }
+
+      if (pgReplayBody !== null) {
+        runtime.conversations.restoreFullThreadSnapshot(id, fullSnapshot);
+        releaseInFlight();
+        return NextResponse.json(pgReplayBody, {
+          status: pgReplayStatus,
+          headers: {
+            'Cache-Control': 'no-store',
+            'X-Idempotency-Replayed': 'true',
+            'x-request-id': requestId,
+            ...(pgReplayEtag !== undefined ? { ETag: `"v${pgReplayEtag}"` } : {}),
+          },
+        });
+      }
+
+      runtime.recordIdempotency(idemRec);
+      return response;
     });
-
-    const cloned = (await response.clone().json()) as Record<string, unknown>;
-    const idemRec = {
-      tenantId: actor.tenantId,
-      actorId: actor.actorId,
-      scope,
-      idempotencyKey,
-      operationId,
-      paramsHash,
-      expectedVersion: ifMatch.version,
-      outcomeStatus: 'completed' as const,
-      runId: turn.receipt.runId,
-      auditEventId: turn.auditEvent.auditEventId,
-      status: 201,
-      body: cloned,
-      etagVersion: turn.thread.version,
-      createdAt: new Date().toISOString(),
-    };
-    runtime.recordIdempotency(idemRec);
-    await persistIdempotencyToPg(runtime, idemRec);
-
-    return response;
   } catch (err) {
     if (externalExecutionStarted) {
       recordDurableFailureOutcome(err);

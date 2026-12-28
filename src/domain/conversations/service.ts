@@ -1103,6 +1103,39 @@ export class ConversationService {
     }
   }
 
+  removeThreadIfUncommitted(conversationId: string): void {
+    this.threads.delete(conversationId);
+  }
+
+  captureFullThreadSnapshot(conversationId: string): ConversationThread | null {
+    const thread = this.threads.get(conversationId);
+    return thread ? structuredClone(thread) : null;
+  }
+
+  restoreFullThreadSnapshot(
+    conversationId: string,
+    snapshot: ConversationThread | null,
+  ): void {
+    if (!snapshot) return;
+    const current = this.threads.get(conversationId);
+    if (!current) {
+      this.threads.set(conversationId, structuredClone(snapshot));
+      return;
+    }
+    // Preserve any real external execution audit events while restoring all uncommitted state
+    const existingAuditIds = new Set(
+      snapshot.auditEvents.map((e) => e.auditEventId),
+    );
+    const extraAudits = current.auditEvents.filter(
+      (e) => !existingAuditIds.has(e.auditEventId),
+    );
+    const restored = structuredClone(snapshot);
+    if (extraAudits.length > 0) {
+      restored.auditEvents.push(...structuredClone(extraAudits));
+    }
+    this.threads.set(conversationId, restored);
+  }
+
   restoreThreadSelectionSnapshot(
     conversationId: string,
     snapshot: {

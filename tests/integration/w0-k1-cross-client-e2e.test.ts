@@ -5,14 +5,25 @@ import type { Pool } from 'pg';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { createAppPool } from '@db/pools';
 import {
+  ensureCoreStateHydratedFromPg,
   getRuntimeState,
   resetRuntimeState,
+  withCorePersistenceTransaction,
 } from '@/http';
 import { getSyntheticActorTestPasscode } from '@/http/runtime-state';
+import {
+  DurableVersionConflictError,
+  ensureCorePersistenceSchema,
+  pgLoadLatestControlEpochs,
+} from '@/storage';
+import {
+  internalBucketToPublicEpoch,
+  publicEpochToInternalBucket,
+} from '@/control-plane/epoch-memory';
 import { resetArtifactVault } from '@/artifacts';
 import { resetReleaseStore } from '@/domain/releases';
 import { getDeliverableStore, resetDeliverableStore } from '@/domain/marketing';
-import { resetDeviceTrustService } from '@/policy';
+import { getDeviceTrustService, resetDeviceTrustService } from '@/policy';
 import {
   beginApprovalStage1,
   completeApprovalStage2,
@@ -56,6 +67,8 @@ import {
 } from '../../app/api/v1/deliverables/route';
 import { GET as getDeliverableById } from '../../app/api/v1/deliverables/[id]/route';
 import { POST as postApproveDeliverable } from '../../app/api/v1/deliverables/[id]/approve/route';
+import { POST as postReturnDeliverable } from '../../app/api/v1/deliverables/[id]/return/route';
+import { POST as postRedraftDeliverable } from '../../app/api/v1/deliverables/[id]/redraft/route';
 import { GET as getInbox } from '../../app/api/v1/inbox/route';
 import { POST as postInboxRead } from '../../app/api/v1/inbox/[id]/read/route';
 import {
@@ -76,8 +89,12 @@ import { POST as postVerifyReopen } from '../../app/api/v1/artifacts/[id]/verify
 import { POST as postConversations } from '../../app/api/v1/conversations/route';
 import {
   GET as getConversationMessages,
+  POST as postConversationMessages,
 } from '../../app/api/v1/conversations/[id]/messages/route';
 import { POST as postSwitchModel } from '../../app/api/v1/conversations/[id]/switch-model/route';
+import { POST as postReopenConversation } from '../../app/api/v1/conversations/[id]/reopen/route';
+import { GET as getAgentById } from '../../app/api/v1/agents/[id]/route';
+import { GET as getWorkItemById } from '../../app/api/v1/work-items/[id]/route';
 import { resolveTestDatabaseUrl } from '../unit/w1-s1/pg-test-env';
 
 vi.mock('@tauri-apps/api/core', () => ({
@@ -324,6 +341,18 @@ function createRealBackendFetch(defaultCookieHeader?: string): typeof fetch {
         params: Promise.resolve({ id: decodeURIComponent(m[1]!) }),
       });
     }
+    m = /^\/api\/v1\/deliverables\/([^/]+)\/return$/.exec(pathname);
+    if (m && method === 'POST') {
+      return postReturnDeliverable(request, {
+        params: Promise.resolve({ id: decodeURIComponent(m[1]!) }),
+      });
+    }
+    m = /^\/api\/v1\/deliverables\/([^/]+)\/redraft$/.exec(pathname);
+    if (m && method === 'POST') {
+      return postRedraftDeliverable(request, {
+        params: Promise.resolve({ id: decodeURIComponent(m[1]!) }),
+      });
+    }
     if (pathname === '/api/v1/inbox' && method === 'GET') {
       return getInbox(request);
     }
@@ -372,9 +401,32 @@ function createRealBackendFetch(defaultCookieHeader?: string): typeof fetch {
         params: Promise.resolve({ id: decodeURIComponent(m[1]!) }),
       });
     }
+    if (m && method === 'POST') {
+      return postConversationMessages(request, {
+        params: Promise.resolve({ id: decodeURIComponent(m[1]!) }),
+      });
+    }
     m = /^\/api\/v1\/conversations\/([^/]+)\/switch-model$/.exec(pathname);
     if (m && method === 'POST') {
       return postSwitchModel(request, {
+        params: Promise.resolve({ id: decodeURIComponent(m[1]!) }),
+      });
+    }
+    m = /^\/api\/v1\/conversations\/([^/]+)\/reopen$/.exec(pathname);
+    if (m && method === 'POST') {
+      return postReopenConversation(request, {
+        params: Promise.resolve({ id: decodeURIComponent(m[1]!) }),
+      });
+    }
+    m = /^\/api\/v1\/agents\/([^/]+)$/.exec(pathname);
+    if (m && method === 'GET') {
+      return getAgentById(request, {
+        params: Promise.resolve({ id: decodeURIComponent(m[1]!) }),
+      });
+    }
+    m = /^\/api\/v1\/work-items\/([^/]+)$/.exec(pathname);
+    if (m && method === 'GET') {
+      return getWorkItemById(request, {
         params: Promise.resolve({ id: decodeURIComponent(m[1]!) }),
       });
     }
@@ -588,7 +640,7 @@ describe.skipIf(!HAS_PG_TEST)(
         fetchImpl: approverWebFetch,
       });
       expect(snap.ok).toBe(true);
-      if (!snap.ok) return;
+      if (!snap.ok) throw new Error(snap.message);
       let oppAlpha = snap.data.opportunities.find(
         (o) => o.opportunityId === 'opp_alpha_001',
       )!;
@@ -602,7 +654,7 @@ describe.skipIf(!HAS_PG_TEST)(
           fetchImpl: approverWebFetch,
         });
         expect(snap2.ok).toBe(true);
-        if (!snap2.ok) return;
+        if (!snap2.ok) throw new Error(snap2.message);
         oppAlpha = snap2.data.opportunities.find(
           (o) => o.opportunityId === 'opp_alpha_001',
         )!;
@@ -666,7 +718,7 @@ describe.skipIf(!HAS_PG_TEST)(
           releaseApproverActorId: 'approver_a',
           singlePersonMode: false,
           singlePersonOptInAt: null,
-          expectedControlEpoch: oppAlpha.controlEpoch,
+          expectedControlEpoch: oppAlpha.controlEpoch ?? snap.data.controlEpoch,
           stage1: s1,
           stage2: s2,
           fetchImpl: reviewerWebFetch,
@@ -1199,7 +1251,9 @@ describe.skipIf(!HAS_PG_TEST)(
         }
       }
 
-      // P1-7: Exact 1-to-1 PG18 SQL verification for EVERY ONE of the 40 receiptIds & records (zero loose >=30 checks!)
+      // P1-7 + Codex P1-09: Exact 1-to-1 per-resource PG18 SQL verification for EVERY ONE of the 40 receiptIds & records
+      // (strictly checking (receipt_id, resource_type, resource_id, version, expected_rendered_sha256) + releases.server_receipt_id
+      //  + command_idempotency dec_rcpt_* for all 5 device decisions — swapped receipts CANNOT pass!)
       const expectedApprovalReceiptIds = [
         ...webRecords.map((r) => r.receiptId),
         ...mobileRecords
@@ -1216,33 +1270,73 @@ describe.skipIf(!HAS_PG_TEST)(
       ];
       expect(expectedDraftIds).toHaveLength(30);
 
+      const expectedReleaseIds = mobileRecords
+        .filter((r) => r.kind === 'release')
+        .map((r) => r.resourceId);
+      expect(expectedReleaseIds).toHaveLength(5);
+
       const expectedDecisionWorkItemIds = mobileRecords
         .filter((r) => r.kind === 'submit_review')
         .map((r) => r.resourceId);
       expect(expectedDecisionWorkItemIds).toHaveLength(5);
 
-      const [pgReceipts, pgDrafts, pgDecisions, inboxReadRow] =
+      const [pgReceipts, pgDrafts, pgReleases, pgDecisions, pgDecisionIdem, inboxReadRow] =
         await Promise.all([
-          poolAfterRestart.query<{ receipt_id: string }>(
-            `SELECT receipt_id FROM approval_receipts WHERE receipt_id = ANY($1::text[])`,
+          poolAfterRestart.query<{
+            receipt_id: string;
+            resource_type: string;
+            resource_id: string;
+            version: number;
+            expected_rendered_sha256: string;
+          }>(
+            `SELECT receipt_id, resource_type, resource_id, version, expected_rendered_sha256
+             FROM approval_receipts
+             WHERE receipt_id = ANY($1::text[])`,
             [expectedApprovalReceiptIds],
           ),
           poolAfterRestart.query<{
             id: string;
             status: string;
+            version: number;
             rendered_sha256: string;
             approval_receipt_id: string | null;
           }>(
-            `SELECT id, status, rendered_sha256, approval_receipt_id FROM deliverable_drafts WHERE id = ANY($1::text[])`,
+            `SELECT id, status, version, rendered_sha256, approval_receipt_id
+             FROM deliverable_drafts
+             WHERE id = ANY($1::text[])`,
             [expectedDraftIds],
+          ),
+          poolAfterRestart.query<{
+            id: string;
+            status: string;
+            server_receipt_id: string | null;
+          }>(
+            `SELECT id, status, server_receipt_id
+             FROM releases
+             WHERE id = ANY($1::text[])`,
+            [expectedReleaseIds],
           ),
           poolAfterRestart.query<{
             resource_id: string;
             status: string;
             active_decision: { decisionId?: string } | null;
           }>(
-            `SELECT resource_id, status, active_decision FROM dual_device_decision_resources WHERE resource_id = ANY($1::text[])`,
+            `SELECT resource_id, status, active_decision
+             FROM dual_device_decision_resources
+             WHERE resource_id = ANY($1::text[])`,
             [expectedDecisionWorkItemIds],
+          ),
+          poolAfterRestart.query<{
+            scope: string;
+            response_snapshot: {
+              data?: {
+                serverReceipt?: { receiptId?: string; resourceId?: string; decisionId?: string };
+              };
+            };
+          }>(
+            `SELECT scope, response_snapshot
+             FROM command_idempotency
+             WHERE scope LIKE 'devices:decisions:work_item:%'`,
           ),
           poolAfterRestart.query<{ is_read: boolean; approval_signed: boolean }>(
             `SELECT is_read, approval_signed FROM inbox_items WHERE id = $1`,
@@ -1250,10 +1344,33 @@ describe.skipIf(!HAS_PG_TEST)(
           ),
         ]);
 
-      const foundReceiptIdSet = new Set(pgReceipts.rows.map((r) => r.receipt_id));
-      expect(foundReceiptIdSet.size).toBe(35);
-      for (const expectedId of expectedApprovalReceiptIds) {
-        expect(foundReceiptIdSet.has(expectedId)).toBe(true);
+      const pgReceiptById = new Map(pgReceipts.rows.map((r) => [r.receipt_id, r]));
+      expect(pgReceiptById.size).toBe(35);
+      for (const rec of webRecords) {
+        const rRow = pgReceiptById.get(rec.receiptId);
+        expect(rRow).toBeDefined();
+        expect(rRow!.resource_type).toBe('deliverable_draft');
+        expect(rRow!.resource_id).toBe(rec.draftId);
+        expect(rRow!.version).toBe(rec.version);
+        expect(rRow!.expected_rendered_sha256).toBe(rec.renderedSha256);
+      }
+      for (const rec of mobileRecords.filter((r) => r.kind === 'approve')) {
+        const rRow = pgReceiptById.get(rec.receiptId);
+        expect(rRow).toBeDefined();
+        expect(rRow!.resource_type).toBe('deliverable_draft');
+        expect(rRow!.resource_id).toBe(rec.resourceId);
+        expect(rRow!.expected_rendered_sha256).toBe(rec.expectedSha256);
+      }
+      const pgReleaseById = new Map(pgReleases.rows.map((r) => [r.id, r]));
+      expect(pgReleaseById.size).toBe(5);
+      for (const rec of mobileRecords.filter((r) => r.kind === 'release')) {
+        const rRow = pgReceiptById.get(rec.receiptId);
+        expect(rRow).toBeDefined();
+        expect(rRow!.resource_type).toBe('release');
+        expect(rRow!.resource_id).toBe(rec.resourceId);
+        const relRow = pgReleaseById.get(rec.resourceId);
+        expect(relRow?.status).toBe('active');
+        expect(relRow?.server_receipt_id).toBe(rec.receiptId);
       }
 
       const pgDraftById = new Map(pgDrafts.rows.map((r) => [r.id, r]));
@@ -1275,10 +1392,20 @@ describe.skipIf(!HAS_PG_TEST)(
         pgDecisions.rows.map((r) => [r.resource_id, r]),
       );
       expect(pgDecisionById.size).toBe(5);
+      const pgDecReceiptByScope = new Map(
+        pgDecisionIdem.rows.map((r) => [r.scope, r.response_snapshot.data?.serverReceipt]),
+      );
       for (const rec of mobileRecords.filter((r) => r.kind === 'submit_review')) {
         const row = pgDecisionById.get(rec.resourceId);
         expect(row?.status).toBe('approved');
         expect(row?.active_decision?.decisionId).toBe(rec.decisionId);
+        const storedReceipt = pgDecReceiptByScope.get(
+          `devices:decisions:work_item:${rec.resourceId}`,
+        );
+        expect(storedReceipt?.receiptId).toBe(rec.receiptId);
+        expect(storedReceipt?.receiptId).toMatch(/^dec_rcpt_/);
+        expect(storedReceipt?.resourceId).toBe(rec.resourceId);
+        expect(storedReceipt?.decisionId).toBe(rec.decisionId);
       }
 
       expect(inboxReadRow.rows[0]!.is_read).toBe(true);
@@ -1309,7 +1436,7 @@ describe.skipIf(!HAS_PG_TEST)(
         fetchImpl: approverFetch,
       });
       expect(snap.ok).toBe(true);
-      if (!snap.ok) return;
+      if (!snap.ok) throw new Error(snap.message);
       let oppAlpha = snap.data.opportunities.find(
         (o) => o.opportunityId === 'opp_alpha_001',
       )!;
@@ -1323,7 +1450,7 @@ describe.skipIf(!HAS_PG_TEST)(
           fetchImpl: approverFetch,
         });
         expect(snap2.ok).toBe(true);
-        if (!snap2.ok) return;
+        if (!snap2.ok) throw new Error(snap2.message);
         oppAlpha = snap2.data.opportunities.find(
           (o) => o.opportunityId === 'opp_alpha_001',
         )!;
@@ -1366,7 +1493,7 @@ describe.skipIf(!HAS_PG_TEST)(
         releaseApproverActorId: 'approver_a',
         singlePersonMode: false,
         singlePersonOptInAt: null,
-        expectedControlEpoch: oppAlpha.controlEpoch,
+        expectedControlEpoch: oppAlpha.controlEpoch ?? snap.data.controlEpoch,
         stage1: s1,
         stage2: s2,
         fetchImpl: reviewerFetch,
@@ -1706,7 +1833,7 @@ describe.skipIf(!HAS_PG_TEST)(
       // Ensure buyerVerified=true
       let snap = await fetchDeliverablesServerSnapshot({ fetchImpl: approverFetch });
       expect(snap.ok).toBe(true);
-      if (!snap.ok) return;
+      if (!snap.ok) throw new Error(snap.message);
       let oppAlpha = snap.data.opportunities.find(
         (o) => o.opportunityId === 'opp_alpha_001',
       )!;
@@ -1718,7 +1845,7 @@ describe.skipIf(!HAS_PG_TEST)(
         expect(ev.ok).toBe(true);
         snap = await fetchDeliverablesServerSnapshot({ fetchImpl: approverFetch });
         expect(snap.ok).toBe(true);
-        if (!snap.ok) return;
+        if (!snap.ok) throw new Error(snap.message);
         oppAlpha = snap.data.opportunities.find(
           (o) => o.opportunityId === 'opp_alpha_001',
         )!;
@@ -1867,7 +1994,7 @@ describe.skipIf(!HAS_PG_TEST)(
         releaseApproverActorId: 'approver_a',
         singlePersonMode: false,
         singlePersonOptInAt: null,
-        expectedControlEpoch: oppAlpha.controlEpoch,
+        expectedControlEpoch: oppAlpha.controlEpoch ?? snap.data.controlEpoch,
         stage1: s1,
         stage2: s2,
         fetchImpl: reviewerFetch,
@@ -1913,7 +2040,7 @@ describe.skipIf(!HAS_PG_TEST)(
         releaseApproverActorId: 'approver_a',
         singlePersonMode: false,
         singlePersonOptInAt: null,
-        expectedControlEpoch: oppAlpha.controlEpoch,
+        expectedControlEpoch: oppAlpha.controlEpoch ?? snap.data.controlEpoch,
         stage1: s1D,
         stage2: s2D,
         fetchImpl: reviewerFetch,
@@ -1993,10 +2120,7 @@ describe.skipIf(!HAS_PG_TEST)(
         deviceId: 'iphone_16_pro_p14',
         expectedIfMatchVersion: 1,
         expectedPolicyEpoch: 1,
-        expectedControlEpoch: Math.max(
-          approverAuth.controlEpoch,
-          oppAlpha.controlEpoch ?? 1,
-        ),
+        expectedControlEpoch: approverAuth.controlEpoch,
         stage1Confirmation: {
           confirmationId: 'conf_p14_s1',
           actorId: 'approver_a',
@@ -2146,7 +2270,7 @@ describe.skipIf(!HAS_PG_TEST)(
         expect(webStaleEpochRes.status).toBe(409);
       }
 
-      // 5b) Direct POST /deliverables/:id/approve with OMITTED expectedControlEpoch -> MUST fail closed 409!
+      // 5b) Direct POST /deliverables/:id/approve with OMITTED expectedControlEpoch -> MUST fail closed 422 (Codex P0-04)!
       const omittedEpochApproveRes = await reviewerFetch(
         `${SERVER_ORIGIN}/api/v1/deliverables/${draftP0C.draftId}/approve`,
         {
@@ -2176,9 +2300,9 @@ describe.skipIf(!HAS_PG_TEST)(
           }),
         },
       );
-      expect(omittedEpochApproveRes.status).toBe(409);
+      expect(omittedEpochApproveRes.status).toBe(422);
 
-      // 5c) Direct POST /devices/decisions with OMITTED expectedControlEpoch -> MUST fail closed 409!
+      // 5c) Direct POST /devices/decisions with OMITTED expectedControlEpoch -> MUST fail closed 422 (Codex P0-04)!
       const omittedEpochDecRes = await approverFetch(
         `${SERVER_ORIGIN}/api/v1/devices/decisions`,
         {
@@ -2215,7 +2339,1214 @@ describe.skipIf(!HAS_PG_TEST)(
           }),
         },
       );
-      expect(omittedEpochDecRes.status).toBe(409);
+      expect(omittedEpochDecRes.status).toBe(422);
     });
+
+    it('K1-5 (Attempt 2/2 R2 Union): proves all 10 mandatory real-PG18 concurrency, commit-before-publish, monotonic state machine, single-TX L0, epoch-unit parity, device-trust persistence, PG-down 503, real inbox discovery & upgrade migration parity invariants', async () => {
+      await coldRestartServer();
+      const approverAuth = await loginRealSession('approver_a', 'byok', 'mac_web');
+      const reviewerAuth = await loginRealSession('reviewer_b', 'byok', 'mac_web');
+      const approverFetch = createRealBackendFetch(approverAuth.cookieHeader);
+      const reviewerFetch = createRealBackendFetch(reviewerAuth.cookieHeader);
+      const realHttpFetch = createRealBackendFetch();
+
+      // Ensure buyerVerified=true on opp_alpha_001
+      let snap = await fetchDeliverablesServerSnapshot({ fetchImpl: approverFetch });
+      expect(snap.ok).toBe(true);
+      if (!snap.ok) throw new Error(snap.message);
+      let oppAlpha = snap.data.opportunities.find(
+        (o) => o.opportunityId === 'opp_alpha_001',
+      )!;
+      if (!oppAlpha.buyerVerified) {
+        const ev = await submitSupplementBuyerEvidence({
+          opportunity: oppAlpha,
+          fetchImpl: approverFetch,
+        });
+        expect(ev.ok).toBe(true);
+        snap = await fetchDeliverablesServerSnapshot({ fetchImpl: approverFetch });
+        expect(snap.ok).toBe(true);
+        if (!snap.ok) throw new Error(snap.message);
+        oppAlpha = snap.data.opportunities.find(
+          (o) => o.opportunityId === 'opp_alpha_001',
+        )!;
+      }
+      const baseEpoch = oppAlpha.controlEpoch ?? 1;
+
+      // -----------------------------------------------------------------------
+      // Proof 4 (Codex P0-04): Missing expectedControlEpoch MUST fail closed (422)
+      // even at initial epoch BEFORE any write or early idempotency replay on ALL 3 routes!
+      // -----------------------------------------------------------------------
+      const omitRelRes = await approverFetch(`${SERVER_ORIGIN}/api/v1/releases`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'if-match': `"v${oppAlpha.evidenceVersion}"`,
+          'idempotency-key': `idem_r2_omit_rel_${randomUUID().slice(0, 6)}`,
+        },
+        body: JSON.stringify({
+          projectId: oppAlpha.projectId,
+          opportunityId: oppAlpha.opportunityId,
+          fields: {
+            serviceName: 'R2 Omit Epoch Release',
+            requiredInputs: ['脱敏台账'],
+            deliverableScope: '内部单页',
+          },
+          checklist: {
+            serviceNameApproved: true,
+            requiredInputsApproved: true,
+            deliverableScopeApproved: true,
+            expiresAtReviewed: true,
+          },
+          reviewerActorId: 'reviewer_b',
+          stage1Confirmation: {
+            confirmationId: 'conf_r2_omit_s1',
+            actorId: 'approver_a',
+            stage: 1,
+            actionSummary: 's1',
+            confirmedAt: '2026-12-28T19:00:00.000Z',
+          },
+          stage2Confirmation: {
+            confirmationId: 'conf_r2_omit_s2',
+            actorId: 'reviewer_b',
+            stage: 2,
+            actionSummary: 's2',
+            confirmedAt: '2026-12-28T19:00:10.000Z',
+          },
+        }),
+      });
+      expect(omitRelRes.status).toBe(422);
+
+      // -----------------------------------------------------------------------
+      // Proof 1 (Codex P0-01): True concurrent POST /api/v1/releases race with SAME
+      // Idempotency-Key + different operationId -> ONLY 1 release & 1 receipt in PG18,
+      // AND 0-row pgFinalizeCommandIdempotency throws DurableVersionConflictError & ROLLBACK!
+      // -----------------------------------------------------------------------
+      const raceIdemKey = `idem_r2_rel_race_${randomUUID().slice(0, 8)}`;
+      const raceServiceName = `R2 Race Release ${randomUUID().slice(0, 6)}`;
+      const makeRaceRelPayload = (opId: string) =>
+        JSON.stringify({
+          operationId: opId,
+          projectId: oppAlpha.projectId,
+          opportunityId: oppAlpha.opportunityId,
+          expectedControlEpoch: baseEpoch,
+          fields: {
+            serviceName: raceServiceName,
+            requiredInputs: ['脱敏台账'],
+            deliverableScope: '内部并发幂等验证单页',
+          },
+          checklist: {
+            serviceNameApproved: true,
+            requiredInputsApproved: true,
+            deliverableScopeApproved: true,
+            expiresAtReviewed: true,
+          },
+          reviewerActorId: 'reviewer_b',
+          stage1Confirmation: {
+            confirmationId: 'conf_r2_race_s1',
+            actorId: 'approver_a',
+            stage: 1,
+            actionSummary: 'race s1',
+            confirmedAt: '2026-12-28T19:01:00.000Z',
+          },
+          stage2Confirmation: {
+            confirmationId: 'conf_r2_race_s2',
+            actorId: 'reviewer_b',
+            stage: 2,
+            actionSummary: 'race s2',
+            confirmedAt: '2026-12-28T19:01:10.000Z',
+          },
+        });
+      const [raceResA, raceResB] = await Promise.all([
+        approverFetch(`${SERVER_ORIGIN}/api/v1/releases`, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'if-match': `"v${oppAlpha.evidenceVersion}"`,
+            'idempotency-key': raceIdemKey,
+            'x-operation-id': `op_race_a_${randomUUID().slice(0, 6)}`,
+          },
+          body: makeRaceRelPayload(`op_race_a_${randomUUID().slice(0, 6)}`),
+        }),
+        approverFetch(`${SERVER_ORIGIN}/api/v1/releases`, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'if-match': `"v${oppAlpha.evidenceVersion}"`,
+            'idempotency-key': raceIdemKey,
+            'x-operation-id': `op_race_b_${randomUUID().slice(0, 6)}`,
+          },
+          body: makeRaceRelPayload(`op_race_b_${randomUUID().slice(0, 6)}`),
+        }),
+      ]);
+      const raceStatuses = [raceResA.status, raceResB.status].sort();
+      expect(raceStatuses[0]).toBe(201);
+      expect([201, 409]).toContain(raceStatuses[1]);
+
+      const racePgRows = await activePool!.query<{ id: string }>(
+        `SELECT id FROM releases WHERE service_name = $1`,
+        [raceServiceName],
+      );
+      expect(racePgRows.rows).toHaveLength(1);
+
+      // Verify 0-row finalizeIdempotency throws DurableVersionConflictError and rolls back TX!
+      let finalizeThrew = false;
+      try {
+        await withCorePersistenceTransaction(getRuntimeState(), async (tx) => {
+          await tx.finalizeIdempotency({
+            tenantId: 'tenant_synth_001',
+            actorId: 'approver_a',
+            scope: 'r2:zero-row-finalize-test',
+            idempotencyKey: `idem_never_reserved_${randomUUID().slice(0, 8)}`,
+            operationId: 'op_never_reserved_1',
+            paramsHash: 'a'.repeat(64),
+            outcomeStatus: 'completed',
+            status: 200,
+            body: { ok: true },
+            createdAt: new Date().toISOString(),
+          });
+        });
+      } catch (err) {
+        finalizeThrew = err instanceof DurableVersionConflictError;
+      }
+      expect(finalizeThrew).toBe(true);
+
+      // -----------------------------------------------------------------------
+      // Proof 2 (Codex P0-02): Paused INSERT INTO approval_receipts -> concurrent
+      // GET /api/v1/deliverables/:id MUST STILL see draft_pending_review with NO receipt!
+      // Then fail INSERT (503) -> draft STILL draft_pending_review!
+      // -----------------------------------------------------------------------
+      const issuedForR2 = await submitIssueReleaseAndGenerateDraft({
+        opportunity: oppAlpha,
+        currentActor: snap.data.actor,
+        reviewerActorId: 'reviewer_b',
+        expectedControlEpoch: baseEpoch,
+        fields: {
+          serviceName: 'R2 Paused-COMMIT & Monotonic Proof',
+          requiredInputs: ['脱敏台账'],
+          deliverableScope: '内部提交前不可见验收单页',
+        },
+        checklist: {
+          serviceNameApproved: true,
+          requiredInputsApproved: true,
+          deliverableScopeApproved: true,
+          expiresAtReviewed: true,
+        },
+        singlePersonMode: false,
+        singlePersonOptInAt: null,
+        stage1ConfirmedAt: '2026-12-28T19:02:00.000Z',
+        stage2ConfirmedAt: '2026-12-28T19:02:10.000Z',
+        fetchImpl: approverFetch,
+      });
+      expect(issuedForR2.ok).toBe(true);
+      if (!issuedForR2.ok) throw new Error(issuedForR2.message);
+      const draftPause = issuedForR2.data.draft;
+
+      let releasePausedInsert!: () => void;
+      let notifyInsertReached!: () => void;
+      const insertReachedPromise = new Promise<void>((resolve) => {
+        notifyInsertReached = resolve;
+      });
+      const pausedInsertGate = new Promise<void>((resolve) => {
+        releasePausedInsert = resolve;
+      });
+      const livePool = activePool!;
+      const origConnectPause = livePool.connect.bind(livePool);
+      let pauseOnce = true;
+      livePool.connect = (async () => {
+        const client = await origConnectPause();
+        const origQuery = client.query.bind(client);
+        client.query = ((...args: unknown[]) => {
+          const sql = typeof args[0] === 'string' ? args[0] : '';
+          if (pauseOnce && sql.includes('INSERT INTO approval_receipts')) {
+            pauseOnce = false;
+            notifyInsertReached();
+            return pausedInsertGate.then(() => {
+              throw new Error('injected_503_after_paused_concurrent_get');
+            });
+          }
+          return (origQuery as (...a: unknown[]) => unknown)(...args);
+        }) as typeof client.query;
+        return client;
+      }) as typeof livePool.connect;
+
+      const s1Pause = beginApprovalStage1(
+        draftPause,
+        Date.parse('2026-12-28T19:03:00.000Z'),
+      )!;
+      const s2Pause = completeApprovalStage2(
+        draftPause,
+        s1Pause,
+        Date.parse('2026-12-28T19:03:10.000Z'),
+      )!;
+
+      const inFlightApprovePromise = reviewerFetch(
+        `${SERVER_ORIGIN}/api/v1/deliverables/${draftPause.draftId}/approve`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'if-match': `"v${draftPause.version}"`,
+            'idempotency-key': `idem_r2_pause_${randomUUID().slice(0, 6)}`,
+          },
+          body: JSON.stringify({
+            projectId: draftPause.projectId,
+            expectedRenderedSha256: draftPause.renderedSha256,
+            expectedControlEpoch: baseEpoch,
+            stage1Confirmation: {
+              confirmationId: s1Pause.confirmationId,
+              actorId: 'approver_a',
+              stage: 1,
+              actionSummary: 'pause s1',
+              confirmedAt: s1Pause.confirmedAt,
+            },
+            stage2Confirmation: {
+              confirmationId: s2Pause.confirmationId,
+              actorId: 'reviewer_b',
+              stage: 2,
+              actionSummary: 'pause s2',
+              confirmedAt: s2Pause.confirmedAt,
+            },
+          }),
+        },
+      );
+
+      await insertReachedPromise;
+      // Concurrent GET WHILE INSERT INTO approval_receipts is paused MUST NOT see approved state or receipt!
+      const concurrentGetRes = await reviewerFetch(
+        `${SERVER_ORIGIN}/api/v1/deliverables/${draftPause.draftId}`,
+        { method: 'GET' },
+      );
+      expect(concurrentGetRes.status).toBe(200);
+      const concurrentGetJson = (await concurrentGetRes.json()) as {
+        data: {
+          deliverable: {
+            record: { status: string };
+            approvalDecision: unknown;
+          };
+        };
+      };
+      expect(concurrentGetJson.data.deliverable.record.status).toBe(
+        'draft_pending_review',
+      );
+      expect(concurrentGetJson.data.deliverable.approvalDecision).toBeNull();
+
+      releasePausedInsert();
+      const failedPauseRes = await inFlightApprovePromise;
+      livePool.connect = origConnectPause;
+      expect(failedPauseRes.status).toBe(503);
+      expect(
+        getDeliverableStore().drafts.get(draftPause.draftId)?.record.status,
+      ).toBe('draft_pending_review');
+
+      // Now approve draftPause cleanly so we can test Proof 3 (stale /return blocked!)
+      const approvePauseOk = await submitDeliverableApproval({
+        draft: draftPause,
+        currentActorId: 'reviewer_b',
+        releaseApproverActorId: 'approver_a',
+        expectedControlEpoch: baseEpoch,
+        singlePersonMode: false,
+        singlePersonOptInAt: null,
+        stage1: s1Pause,
+        stage2: s2Pause,
+        fetchImpl: reviewerFetch,
+      });
+      expect(approvePauseOk.ok).toBe(true);
+      if (!approvePauseOk.ok) throw new Error(approvePauseOk.message);
+      const intactReceiptId = approvePauseOk.data.receiptId;
+
+      // -----------------------------------------------------------------------
+      // Proof 3 (Codex P0-03 + Grok P0-1 + Grok P1-11):
+      // 3a) Stale POST /return on already-approved draft MUST return 409 & keep receipt intact in PG18!
+      // 3b) Pending draft returned via POST /return -> same-version POST /approve MUST return 409 (requires redraft)!
+      // -----------------------------------------------------------------------
+      const staleReturnRes = await reviewerFetch(
+        `${SERVER_ORIGIN}/api/v1/deliverables/${draftPause.draftId}/return`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'if-match': `"v${draftPause.version}"`,
+            'idempotency-key': `idem_r2_stale_ret_${randomUUID().slice(0, 6)}`,
+          },
+          body: JSON.stringify({
+            releaseId: draftPause.releaseId,
+            returnReason: 'stale return attempt on approved draft',
+            requiredChanges: ['should be blocked'],
+          }),
+        },
+      );
+      expect(staleReturnRes.status).toBe(409);
+      const pgAfterStaleRet = await activePool!.query<{
+        status: string;
+        approval_receipt_id: string | null;
+      }>(
+        `SELECT status, approval_receipt_id FROM deliverable_drafts WHERE id = $1`,
+        [draftPause.draftId],
+      );
+      expect(pgAfterStaleRet.rows[0]?.status).toBe('approved_internal_only');
+      expect(pgAfterStaleRet.rows[0]?.approval_receipt_id).toBe(intactReceiptId);
+
+      // 3b) Create draftD2 -> return it -> same-version approve MUST be rejected 409!
+      const draftD2Res = await submitGenerateDraftFromRelease({
+        release: issuedForR2.data.release,
+        requestedByActorId: 'reviewer_b',
+        fetchImpl: reviewerFetch,
+      });
+      if (!draftD2Res.ok) throw new Error(`draftD2Res failed: ${draftD2Res.status} ${draftD2Res.code} ${draftD2Res.message}`);
+      expect(draftD2Res.ok).toBe(true);
+      const draftD2 = draftD2Res.data;
+
+      const returnD2Res = await reviewerFetch(
+        `${SERVER_ORIGIN}/api/v1/deliverables/${draftD2.draftId}/return`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'if-match': `"v${draftD2.version}"`,
+            'idempotency-key': `idem_r2_ret_d2_${randomUUID().slice(0, 6)}`,
+          },
+          body: JSON.stringify({
+            releaseId: draftD2.releaseId,
+            returnReason: '需要修订后再审',
+            requiredChanges: ['补齐范围说明'],
+          }),
+        },
+      );
+      expect(returnD2Res.status).toBe(200);
+
+      const reapproveReturnedRes = await reviewerFetch(
+        `${SERVER_ORIGIN}/api/v1/deliverables/${draftD2.draftId}/approve`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'if-match': `"v${draftD2.version}"`,
+            'idempotency-key': `idem_r2_reappr_ret_${randomUUID().slice(0, 6)}`,
+          },
+          body: JSON.stringify({
+            projectId: draftD2.projectId,
+            expectedRenderedSha256: draftD2.renderedSha256,
+            expectedControlEpoch: baseEpoch,
+            stage1Confirmation: {
+              confirmationId: 'conf_ret_reappr_s1',
+              actorId: 'approver_a',
+              stage: 1,
+              actionSummary: 'attempt approve returned s1',
+              confirmedAt: '2026-12-28T19:04:00.000Z',
+            },
+            stage2Confirmation: {
+              confirmationId: 'conf_ret_reappr_s2',
+              actorId: 'reviewer_b',
+              stage: 2,
+              actionSummary: 'attempt approve returned s2',
+              confirmedAt: '2026-12-28T19:04:10.000Z',
+            },
+          }),
+        },
+      );
+      expect(reapproveReturnedRes.status).toBe(409);
+
+      // -----------------------------------------------------------------------
+      // Proof 9 (Codex P1-05 + P1-06 + Grok P1-8): Web creates a brand-new draft ->
+      // Mobile fresh login discovers it with REAL server inboxId (NOT fabricated `inb_${draftId}`)
+      // + exact opportunity partition controlEpoch -> POST /inbox/:id/read returns 200 (NOT 404!) ->
+      // Web approves -> fresh Mobile controller re-login preserves exact approvalReceiptId!
+      // -----------------------------------------------------------------------
+      const webNewDraftRes = await submitGenerateDraftFromRelease({
+        release: issuedForR2.data.release,
+        requestedByActorId: 'reviewer_b',
+        fetchImpl: reviewerFetch,
+      });
+      expect(webNewDraftRes.ok).toBe(true);
+      if (!webNewDraftRes.ok) throw new Error(webNewDraftRes.message);
+      const webNewDraft = webNewDraftRes.data;
+
+      const mobCtrl1 = new MobileSessionController({
+        cacheStore: new ScopedCacheStore(),
+      });
+      const mobSign1 = await mobCtrl1.signInWithCredentials({
+        baseUrl: SERVER_ORIGIN,
+        actorId: 'reviewer_b',
+        passcode: getSyntheticActorTestPasscode('reviewer_b'),
+        fetchImpl: realHttpFetch,
+      });
+      expect(mobSign1.ok).toBe(true);
+      const discoveredItem = mobCtrl1
+        .getSnapshot()
+        .inboxItems.find((i) => i.targetDraftId === webNewDraft.draftId);
+      expect(discoveredItem).toBeDefined();
+      expect(discoveredItem!.inboxId).toMatch(/^inb_drf_/);
+      expect(discoveredItem!.inboxId).not.toBe(`inb_${webNewDraft.draftId}`);
+      expect(discoveredItem!.controlEpoch).toBe(baseEpoch);
+
+      const readNewDraftRes = await mobCtrl1.markInboxItemRead({
+        itemId: discoveredItem!.id,
+        baseUrl: SERVER_ORIGIN,
+        fetchImpl: realHttpFetch,
+      });
+      expect(readNewDraftRes.ok).toBe(true);
+      expect(readNewDraftRes.status).toBe(200);
+      expect(readNewDraftRes.approved).toBe(false);
+      mobCtrl1.dispose();
+
+      // Web approves webNewDraft -> fresh Mobile re-login preserves exact approvalReceiptId!
+      const s1WebNew = beginApprovalStage1(
+        webNewDraft,
+        Date.parse('2026-12-28T19:05:00.000Z'),
+      )!;
+      const s2WebNew = completeApprovalStage2(
+        webNewDraft,
+        s1WebNew,
+        Date.parse('2026-12-28T19:05:10.000Z'),
+      )!;
+      const webNewApproved = await submitDeliverableApproval({
+        draft: webNewDraft,
+        currentActorId: 'reviewer_b',
+        releaseApproverActorId: 'approver_a',
+        expectedControlEpoch: baseEpoch,
+        singlePersonMode: false,
+        singlePersonOptInAt: null,
+        stage1: s1WebNew,
+        stage2: s2WebNew,
+        fetchImpl: reviewerFetch,
+      });
+      expect(webNewApproved.ok).toBe(true);
+      if (!webNewApproved.ok) throw new Error(webNewApproved.message);
+
+      const mobCtrl2 = new MobileSessionController({
+        cacheStore: new ScopedCacheStore(),
+      });
+      const mobSign2 = await mobCtrl2.signInWithCredentials({
+        baseUrl: SERVER_ORIGIN,
+        actorId: 'reviewer_b',
+        passcode: getSyntheticActorTestPasscode('reviewer_b'),
+        fetchImpl: realHttpFetch,
+      });
+      expect(mobSign2.ok).toBe(true);
+      const reloggedItem = mobCtrl2
+        .getSnapshot()
+        .inboxItems.find((i) => i.targetDraftId === webNewDraft.draftId);
+      expect(reloggedItem?.status).toBe('approved');
+      expect(reloggedItem?.approvalReceiptId).toBe(webNewApproved.data.receiptId);
+      mobCtrl2.dispose();
+
+      // -----------------------------------------------------------------------
+      // Proof 8 (Codex P1-04): Concurrent first-write POST /devices/decisions on a
+      // brand-new work item -> strictly 1 winner (200) and 1 loser (409/412)!
+      // -----------------------------------------------------------------------
+      const raceWorkItemId = `wi_r2_first_write_${randomUUID().slice(0, 8)}`;
+      const makeFirstWriteDecision = (suffix: string) =>
+        approverFetch(`${SERVER_ORIGIN}/api/v1/devices/decisions`, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'if-match': '"v1"',
+            'idempotency-key': `idem_r2_fw_${suffix}_${randomUUID().slice(0, 6)}`,
+            'x-operation-id': `op_r2_fw_${suffix}_${randomUUID().slice(0, 6)}`,
+          },
+          body: JSON.stringify({
+            kind: 'decision',
+            projectId: oppAlpha.projectId,
+            resourceType: 'work_item',
+            resourceId: raceWorkItemId,
+            action: 'approve',
+            deviceId: `ios_fw_${suffix}`,
+            expectedIfMatchVersion: 1,
+            expectedPolicyEpoch: 1,
+            expectedControlEpoch: approverAuth.controlEpoch,
+            stage1Confirmation: {
+              confirmationId: `conf_fw_${suffix}_s1`,
+              actorId: 'approver_a',
+              stage: 1,
+              actionSummary: `fw ${suffix} s1`,
+              confirmedAt: '2026-12-28T19:06:00.000Z',
+            },
+            stage2Confirmation: {
+              confirmationId: `conf_fw_${suffix}_s2`,
+              actorId: 'approver_a',
+              stage: 2,
+              actionSummary: `fw ${suffix} s2`,
+              confirmedAt: '2026-12-28T19:06:10.000Z',
+            },
+          }),
+        });
+      const [fwA, fwB] = await Promise.all([
+        makeFirstWriteDecision('a'),
+        makeFirstWriteDecision('b'),
+      ]);
+      const fwStatuses = [fwA.status, fwB.status].sort();
+      expect(fwStatuses[0]).toBe(200);
+      expect([409, 412]).toContain(fwStatuses[1]);
+
+      // -----------------------------------------------------------------------
+      // Proof 5 (Codex P0-05 + Codex P1-03 + Grok P2-3):
+      // 5a) Force failure on INSERT INTO control_epochs inside POST /opportunities/:id/invalidate
+      //     -> L0 opportunity/release/artifact updates MUST ALSO ROLL BACK (single TX)!
+      // 5b) Real invalidate bumps opp_alpha_001 from E -> E+1; cold restart reloads exact E+1
+      //     (NOT E+2!) AND opp_beta_002 + tenant wildcard epoch stay strictly isolated at 1!
+      // -----------------------------------------------------------------------
+      const oppBeforeInv = await activePool!.query<{ evidence_version: number }>(
+        `SELECT evidence_version FROM opportunities WHERE id = 'opp_alpha_001'`,
+      );
+      const evBeforeInv = oppBeforeInv.rows[0]!.evidence_version;
+      const betaEpochBeforeInv = getRuntimeState().controlPlane.getControlEpoch(
+        'tenant_synth_001',
+        'opp_beta_002',
+      );
+      const tenantEpochBeforeInv = getRuntimeState().controlPlane.getControlEpoch(
+        'tenant_synth_001',
+        null,
+      );
+
+      const origConnectInv = livePool.connect.bind(livePool);
+      let failControlEpochOnce = true;
+      livePool.connect = (async () => {
+        const client = await origConnectInv();
+        const origQuery = client.query.bind(client);
+        client.query = ((...args: unknown[]) => {
+          const sql = typeof args[0] === 'string' ? args[0] : '';
+          if (failControlEpochOnce && sql.includes('INSERT INTO control_epochs')) {
+            failControlEpochOnce = false;
+            return Promise.reject(
+              new Error('injected_control_epochs_failure_for_p05'),
+            );
+          }
+          return (origQuery as (...a: unknown[]) => unknown)(...args);
+        }) as typeof client.query;
+        return client;
+      }) as typeof livePool.connect;
+
+      const failedInvRes = await approverFetch(
+        `${SERVER_ORIGIN}/api/v1/opportunities/opp_alpha_001/invalidate`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'if-match': `"v${evBeforeInv}"`,
+            'idempotency-key': `idem_r2_inv_fail_${randomUUID().slice(0, 6)}`,
+          },
+          body: JSON.stringify({ triggerReason: 'evidence_revised' }),
+        },
+      );
+      livePool.connect = origConnectInv;
+      expect(failedInvRes.status).toBe(503);
+
+      // L0 opportunity row MUST have rolled back cleanly in PG18!
+      const oppAfterFailedInv = await activePool!.query<{
+        evidence_version: number;
+      }>(`SELECT evidence_version FROM opportunities WHERE id = 'opp_alpha_001'`);
+      expect(oppAfterFailedInv.rows[0]!.evidence_version).toBe(evBeforeInv);
+
+      // Now run real invalidate cleanly -> opp_alpha_001 bumps by exactly +1!
+      const realInvRes = await approverFetch(
+        `${SERVER_ORIGIN}/api/v1/opportunities/opp_alpha_001/invalidate`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'if-match': `"v${evBeforeInv}"`,
+            'idempotency-key': `idem_r2_inv_ok_${randomUUID().slice(0, 6)}`,
+          },
+          body: JSON.stringify({ triggerReason: 'evidence_revised' }),
+        },
+      );
+      expect(realInvRes.status).toBe(200);
+      const realInvJson = (await realInvRes.json()) as {
+        meta: { controlEpoch: number };
+      };
+      const expectedAlphaEpochAfterInv = baseEpoch + 1;
+      expect(realInvJson.meta.controlEpoch).toBe(expectedAlphaEpochAfterInv);
+
+      // Verify control-plane epoch unit conversion parity (public <-> internal bucket)
+      expect(
+        internalBucketToPublicEpoch(
+          publicEpochToInternalBucket(expectedAlphaEpochAfterInv),
+        ),
+      ).toBe(expectedAlphaEpochAfterInv);
+
+      // Cold restart: opp_alpha_001 MUST reload at exact expectedAlphaEpochAfterInv (NOT +1 jump!),
+      // while opp_beta_002 AND tenant wildcard MUST remain strictly isolated at 1!
+      const poolAfterInvRestart = await coldRestartServer();
+      const loadedEpochs = await pgLoadLatestControlEpochs(
+        poolAfterInvRestart,
+        'tenant_synth_001',
+      );
+      const alphaEpochRow = loadedEpochs.find(
+        (r) => r.opportunityId === 'opp_alpha_001',
+      );
+      expect(alphaEpochRow?.epochValue).toBe(expectedAlphaEpochAfterInv);
+
+      const rtAfterInv = getRuntimeState();
+      await ensureCoreStateHydratedFromPg(rtAfterInv);
+      expect(
+        rtAfterInv.controlPlane.getControlEpoch(
+          'tenant_synth_001',
+          'opp_alpha_001',
+        ),
+      ).toBe(expectedAlphaEpochAfterInv);
+      expect(
+        rtAfterInv.controlPlane.getControlEpoch(
+          'tenant_synth_001',
+          'opp_beta_002',
+        ),
+      ).toBe(betaEpochBeforeInv);
+      expect(
+        rtAfterInv.controlPlane.getControlEpoch('tenant_synth_001', null),
+      ).toBe(tenantEpochBeforeInv);
+      expect(getDeviceTrustService().getControlEpoch('tenant_synth_001')).toBe(
+        tenantEpochBeforeInv,
+      );
+
+      // -----------------------------------------------------------------------
+      // Proof 6 (Grok P0-2 + Codex P1-02 + P1-07 + P1-10): 503 Zero-Leak Proofs
+      // for evidence, inbox/:id/read, unbind, and switch-model mutex blocking reopen!
+      // -----------------------------------------------------------------------
+      const approverAuth2 = await loginRealSession('approver_a', 'byok', 'mac_web');
+      const approverFetch2 = createRealBackendFetch(approverAuth2.cookieHeader);
+
+      // 6a) evidence 503 leaves evidenceVersion/evidenceCount/controlEpoch untouched -> retry succeeds!
+      const evSnapBefore = await approverFetch2(
+        `${SERVER_ORIGIN}/api/v1/opportunities/opp_alpha_001`,
+        { method: 'GET' },
+      );
+      const oppPreEv = (
+        (await evSnapBefore.json()) as {
+          data: {
+            opportunity: {
+              evidenceVersion: number;
+              evidence: unknown[];
+              controlEpoch: number;
+            };
+          };
+        }
+      ).data.opportunity;
+
+      const origConnectEv = activePool!.connect.bind(activePool!);
+      let failEvOnce = true;
+      activePool!.connect = (async () => {
+        const client = await origConnectEv();
+        const origQuery = client.query.bind(client);
+        client.query = ((...args: unknown[]) => {
+          const sql = typeof args[0] === 'string' ? args[0] : '';
+          if (failEvOnce && sql.includes('INSERT INTO opportunity_evidence')) {
+            failEvOnce = false;
+            return Promise.reject(new Error('injected_evidence_503'));
+          }
+          return (origQuery as (...a: unknown[]) => unknown)(...args);
+        }) as typeof client.query;
+        return client;
+      }) as typeof origConnectEv;
+
+      const evFailRes = await approverFetch2(
+        `${SERVER_ORIGIN}/api/v1/opportunities/opp_alpha_001/evidence`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'if-match': `"v${oppPreEv.evidenceVersion}"`,
+            'idempotency-key': `idem_r2_ev_fail_${randomUUID().slice(0, 6)}`,
+          },
+          body: JSON.stringify({
+            sourceTitle: 'R2 503 Zero-Leak Evidence',
+            excerpt: '买单人预算签字核认（应回滚）',
+            verifiesBuyerRole: true,
+          }),
+        },
+      );
+      activePool!.connect = origConnectEv;
+      expect(evFailRes.status).toBe(503);
+
+      // Original If-Match retry MUST succeed 201!
+      const evRetryOk = await approverFetch2(
+        `${SERVER_ORIGIN}/api/v1/opportunities/opp_alpha_001/evidence`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'if-match': `"v${oppPreEv.evidenceVersion}"`,
+            'idempotency-key': `idem_r2_ev_ok_${randomUUID().slice(0, 6)}`,
+          },
+          body: JSON.stringify({
+            sourceTitle: 'R2 503 Zero-Leak Evidence Retry',
+            excerpt: '买单人预算签字核认（重试成功）',
+            verifiesBuyerRole: true,
+          }),
+        },
+      );
+      expect(evRetryOk.status).toBe(201);
+
+      // 6b) inbox/:id/read 503 leaves isRead === false!
+      const inboxListPre = await approverFetch2(`${SERVER_ORIGIN}/api/v1/inbox`, {
+        method: 'GET',
+      });
+      const unreadItem = (
+        (await inboxListPre.json()) as {
+          data: {
+            items: Array<{ inboxId: string; isRead: boolean; sourceVersion: number }>;
+          };
+        }
+      ).data.items.find((x) => !x.isRead);
+      expect(unreadItem).toBeDefined();
+
+      const origConnectRead = activePool!.connect.bind(activePool!);
+      let failReadOnce = true;
+      activePool!.connect = (async () => {
+        const client = await origConnectRead();
+        const origQuery = client.query.bind(client);
+        client.query = ((...args: unknown[]) => {
+          const sql = typeof args[0] === 'string' ? args[0] : '';
+          if (failReadOnce && sql.includes('INSERT INTO inbox_items')) {
+            failReadOnce = false;
+            return Promise.reject(new Error('injected_inbox_read_503'));
+          }
+          return (origQuery as (...a: unknown[]) => unknown)(...args);
+        }) as typeof client.query;
+        return client;
+      }) as typeof origConnectRead;
+
+      const readFailRes = await approverFetch2(
+        `${SERVER_ORIGIN}/api/v1/inbox/${unreadItem!.inboxId}/read`,
+        {
+          method: 'POST',
+          headers: {
+            'if-match': `"v${unreadItem!.sourceVersion}"`,
+            'idempotency-key': `idem_r2_read_503_${randomUUID().slice(0, 6)}`,
+          },
+        },
+      );
+      activePool!.connect = origConnectRead;
+      expect(readFailRes.status).toBe(503);
+
+      const inboxListPost = await approverFetch2(`${SERVER_ORIGIN}/api/v1/inbox`, {
+        method: 'GET',
+      });
+      const sameItemAfter = (
+        (await inboxListPost.json()) as {
+          data: { items: Array<{ inboxId: string; isRead: boolean }> };
+        }
+      ).data.items.find((x) => x.inboxId === unreadItem!.inboxId);
+      expect(sameItemAfter?.isRead).toBe(false);
+
+      // 6c) Conversation switch-model paused before PG COMMIT blocks concurrent reopen under mutex,
+      //     and late 503 rollback cleanly restores v1 without clobbering any newer committed state!
+      const createConvRes = await approverFetch2(
+        `${SERVER_ORIGIN}/api/v1/conversations`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'idempotency-key': `idem_r2_conv_mutex_${randomUUID().slice(0, 6)}`,
+          },
+          body: JSON.stringify({
+            projectId: 'proj_synth_pilot_a',
+            opportunityId: 'opp_alpha_001',
+            title: 'R2 Mutex Switch-vs-Reopen Proof',
+            executionMode: 'byok',
+            selectedModelId: 'enterprise-claude-sonnet',
+          }),
+        },
+      );
+      expect(createConvRes.status).toBe(201);
+      const convId = (
+        (await createConvRes.json()) as {
+          data: { conversation: { conversationId: string } };
+        }
+      ).data.conversation.conversationId;
+
+      let releaseSwitchPause!: () => void;
+      let notifySwitchReached!: () => void;
+      const switchReachedP = new Promise<void>((r) => {
+        notifySwitchReached = r;
+      });
+      const switchGateP = new Promise<void>((r) => {
+        releaseSwitchPause = r;
+      });
+      const origConnectConv = activePool!.connect.bind(activePool!);
+      let pauseConvOnce = true;
+      activePool!.connect = (async () => {
+        const client = await origConnectConv();
+        const origQuery = client.query.bind(client);
+        client.query = ((...args: unknown[]) => {
+          const sql = typeof args[0] === 'string' ? args[0] : '';
+          if (pauseConvOnce && sql.includes('UPDATE conversations SET')) {
+            pauseConvOnce = false;
+            notifySwitchReached();
+            return switchGateP.then(() => {
+              throw new Error('injected_switch_model_503');
+            });
+          }
+          return (origQuery as (...a: unknown[]) => unknown)(...args);
+        }) as typeof client.query;
+        return client;
+      }) as typeof origConnectConv;
+
+      const switchPromise = approverFetch2(
+        `${SERVER_ORIGIN}/api/v1/conversations/${convId}/switch-model`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'if-match': '"v1"',
+            'idempotency-key': `idem_r2_sw_503_${randomUUID().slice(0, 6)}`,
+            'x-operation-id': `op_r2_sw_503_${randomUUID().slice(0, 6)}`,
+          },
+          body: JSON.stringify({
+            targetModelId: 'enterprise-gpt-4.1',
+            executionMode: 'byok',
+            reauthConfirmed: true,
+          }),
+        },
+      );
+      await Promise.race([switchReachedP, switchPromise]);
+
+      // Launch concurrent reopen while switch-model holds the per-conversation mutex!
+      const reopenPromise = approverFetch2(
+        `${SERVER_ORIGIN}/api/v1/conversations/${convId}/reopen`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'if-match': '"v1"',
+            'idempotency-key': `idem_r2_reopen_after_${randomUUID().slice(0, 6)}`,
+            'x-operation-id': `op_r2_reopen_after_${randomUUID().slice(0, 6)}`,
+          },
+          body: JSON.stringify({
+            mode: 'reopen_thread',
+            reason: 'queued cleanly behind mutex until switch-model settles',
+            reauthConfirmed: true,
+          }),
+        },
+      );
+
+      releaseSwitchPause();
+      const [switchRes, reopenRes] = await Promise.all([
+        switchPromise,
+        reopenPromise,
+      ]);
+      activePool!.connect = origConnectConv;
+      expect(switchRes.status).toBe(503);
+      // Because switch-model rolled back cleanly BEFORE releasing the mutex, reopen sees clean v1 -> commits v2!
+      expect(reopenRes.status).toBe(200);
+      const convAfterMutex = await approverFetch2(
+        `${SERVER_ORIGIN}/api/v1/conversations/${convId}/messages`,
+        { method: 'GET' },
+      );
+      expect(convAfterMutex.status).toBe(200);
+      const convAfterJson = (await convAfterMutex.json()) as {
+        data: { conversation: { version: number; selectedModelId: string } };
+      };
+      expect(convAfterJson.data.conversation.version).toBe(2);
+      expect(convAfterJson.data.conversation.selectedModelId).toBe(
+        'enterprise-claude-sonnet',
+      );
+
+      // -----------------------------------------------------------------------
+      // Proof 7 (Grok P0-3 + Codex P1-01):
+      // 7a) Enroll device -> 503 unbind zero-leak -> real unbind -> cold restart ->
+      //     GET /api/v1/devices STILL returns the device as unbound_revoked with unboundAt!
+      // 7b) Post-warmup PG pool connect refusal makes GET /deliverables, /agents/:id,
+      //     /work-items/:id, /devices, /artifacts/:id, POST /artifacts/:id/verify-reopen ALL return 503!
+      // -----------------------------------------------------------------------
+      const enrollRes = await approverFetch2(`${SERVER_ORIGIN}/api/v1/devices`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'idempotency-key': `idem_r2_enroll_${randomUUID().slice(0, 6)}`,
+        },
+        body: JSON.stringify({
+          deviceId: `iphone_r2_persist_${randomUUID().slice(0, 6)}`,
+          deviceKind: 'mobile_rn',
+          deviceLabel: 'R2 Persistent iPhone',
+          originUrl: 'https://workspace.opcorbit.internal',
+          operationId: `op_r2_enroll_${randomUUID().slice(0, 6)}`,
+        }),
+      });
+      expect(enrollRes.status).toBe(201);
+      const enrolledDev = (
+        (await enrollRes.json()) as {
+          data: { device: { deviceTrustId: string; controlEpochAtBind: number } };
+        }
+      ).data.device;
+
+      // 6d) unbind 503 leaves device trusted & epoch unchanged -> retry succeeds!
+      const origConnectUnbind = activePool!.connect.bind(activePool!);
+      let failUnbindOnce = true;
+      activePool!.connect = (async () => {
+        const client = await origConnectUnbind();
+        const origQuery = client.query.bind(client);
+        client.query = ((...args: unknown[]) => {
+          const sql = typeof args[0] === 'string' ? args[0] : '';
+          if (
+            failUnbindOnce &&
+            sql.includes('INSERT INTO device_trust_sessions')
+          ) {
+            failUnbindOnce = false;
+            return Promise.reject(new Error('injected_unbind_503'));
+          }
+          return (origQuery as (...a: unknown[]) => unknown)(...args);
+        }) as typeof client.query;
+        return client;
+      }) as typeof origConnectUnbind;
+
+      const unbindFailRes = await approverFetch2(
+        `${SERVER_ORIGIN}/api/v1/devices/${enrolledDev.deviceTrustId}/unbind`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'if-match': `"v${enrolledDev.controlEpochAtBind}"`,
+            'idempotency-key': `idem_r2_unbind_503_${randomUUID().slice(0, 6)}`,
+          },
+          body: JSON.stringify({ reason: 'r2_unbind_503_zero_leak' }),
+        },
+      );
+      activePool!.connect = origConnectUnbind;
+      expect(unbindFailRes.status).toBe(503);
+      expect(
+        getDeviceTrustService().getDeviceSession(enrolledDev.deviceTrustId)
+          ?.trustStatus,
+      ).toBe('trusted');
+
+      // Retry unbind cleanly -> 200!
+      const unbindOkRes = await approverFetch2(
+        `${SERVER_ORIGIN}/api/v1/devices/${enrolledDev.deviceTrustId}/unbind`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'if-match': `"v${enrolledDev.controlEpochAtBind}"`,
+            'idempotency-key': `idem_r2_unbind_ok_${randomUUID().slice(0, 6)}`,
+          },
+          body: JSON.stringify({ reason: 'r2_device_trust_persist_proof' }),
+        },
+      );
+      expect(unbindOkRes.status).toBe(200);
+
+      // Cold restart -> GET /api/v1/devices MUST STILL return enrolledDev as unbound_revoked with unboundAt!
+      await coldRestartServer();
+      const approverAfterDevRestart = await loginRealSession(
+        'approver_a',
+        'byok',
+        'mac_web',
+      );
+      const approverFetchAfterDevRestart = createRealBackendFetch(
+        approverAfterDevRestart.cookieHeader,
+      );
+      const listDevicesAfterRes = await approverFetchAfterDevRestart(
+        `${SERVER_ORIGIN}/api/v1/devices`,
+        { method: 'GET' },
+      );
+      expect(listDevicesAfterRes.status).toBe(200);
+      const listedDevices = (
+        (await listDevicesAfterRes.json()) as {
+          data: {
+            devices: Array<{
+              deviceTrustId: string;
+              trustStatus: string;
+              unboundAt: string | null;
+            }>;
+          };
+        }
+      ).data.devices;
+      const persistedDev = listedDevices.find(
+        (d) => d.deviceTrustId === enrolledDev.deviceTrustId,
+      );
+      expect(persistedDev).toBeDefined();
+      expect(persistedDev!.trustStatus).toBe('unbound_revoked');
+      expect(persistedDev!.unboundAt).toBeTruthy();
+
+      // 7b) Post-warmup PG pool connect/query refusal -> ALL routes MUST return HTTP 503 (never stale 200 or 500)!
+      const poolNow = activePool!;
+      const origQueryDown = poolNow.query.bind(poolNow);
+      const origConnectDown = poolNow.connect.bind(poolNow);
+      const refusePg = () =>
+        Promise.reject(
+          Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:5432'), {
+            code: 'ECONNREFUSED',
+          }),
+        );
+      poolNow.query = refusePg as typeof poolNow.query;
+      poolNow.connect = refusePg as typeof poolNow.connect;
+      try {
+        const [
+          deliv503,
+          agent503,
+          wi503,
+          dev503,
+          art503,
+          verify503,
+        ] = await Promise.all([
+          approverFetchAfterDevRestart(`${SERVER_ORIGIN}/api/v1/deliverables`, {
+            method: 'GET',
+          }),
+          approverFetchAfterDevRestart(
+            `${SERVER_ORIGIN}/api/v1/agents/bot_main_assistant`,
+            { method: 'GET' },
+          ),
+          approverFetchAfterDevRestart(
+            `${SERVER_ORIGIN}/api/v1/work-items/wi_alpha_001`,
+            { method: 'GET' },
+          ),
+          approverFetchAfterDevRestart(`${SERVER_ORIGIN}/api/v1/devices`, {
+            method: 'GET',
+          }),
+          approverFetchAfterDevRestart(
+            `${SERVER_ORIGIN}/api/v1/artifacts/art_nonexistent_pg_down`,
+            { method: 'GET' },
+          ),
+          approverFetchAfterDevRestart(
+            `${SERVER_ORIGIN}/api/v1/artifacts/art_nonexistent_pg_down/verify-reopen`,
+            {
+              method: 'POST',
+              headers: {
+                'content-type': 'application/json',
+                'idempotency-key': 'idem_r2_pg_down_verify',
+              },
+              body: JSON.stringify({
+                releaseId: 'rel_pg_down_001',
+                reopenedContentUtf8: 'hello',
+              }),
+            },
+          ),
+        ]);
+        expect(deliv503.status).toBe(503);
+        expect(agent503.status).toBe(503);
+        expect(wi503.status).toBe(503);
+        expect(dev503.status).toBe(503);
+        expect(art503.status).toBe(503);
+        expect(verify503.status).toBe(503);
+      } finally {
+        poolNow.query = origQueryDown;
+        poolNow.connect = origConnectDown;
+      }
+
+      // -----------------------------------------------------------------------
+      // Proof 10 (Codex P2-01): Upgrade Migration Parity Test!
+      // Legacy pre-CHECK tables (missing new columns & CHECK constraints) upgraded
+      // via 0003_w0_a_core_persistence.sql + ensureCorePersistenceSchema MUST match
+      // fresh DB constraint names, unique index, and columns 100%!
+      // -----------------------------------------------------------------------
+      const legacySchema = `w0_k1_legacy_${randomUUID().replace(/-/g, '').slice(0, 10)}`;
+      const baseDbUrl = resolveTestDatabaseUrl()!;
+      const adminPool = createAppPool({ DATABASE_URL: baseDbUrl }, { max: 2 });
+      const legacyPool = createAppPool(
+        { DATABASE_URL: baseDbUrl },
+        { max: 2, options: `-c search_path=${legacySchema}` },
+      );
+      try {
+        await adminPool.query(`CREATE SCHEMA ${legacySchema}`);
+        const mig0000 = fs.readFileSync(
+          path.join(ROOT_DIR, 'db/migrations/0000_f0_init.sql'),
+          'utf8',
+        );
+        const mig0001 = fs.readFileSync(
+          path.join(ROOT_DIR, 'db/migrations/0001_w2_mainnet_102.sql'),
+          'utf8',
+        );
+        const mig0003 = fs.readFileSync(
+          path.join(ROOT_DIR, 'db/migrations/0003_w0_a_core_persistence.sql'),
+          'utf8',
+        );
+        await legacyPool.query(mig0000);
+        await legacyPool.query(mig0001);
+        // Simulate legacy pre-R2 tables (missing op_replay_cache, preserved_snapshots, CHECK constraints)
+        await legacyPool.query(`
+          CREATE TABLE IF NOT EXISTS approval_receipts (
+            receipt_id TEXT PRIMARY KEY,
+            tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE RESTRICT,
+            project_id TEXT NOT NULL,
+            opportunity_id TEXT NOT NULL REFERENCES opportunities(id) ON DELETE RESTRICT,
+            resource_type TEXT NOT NULL,
+            resource_id TEXT NOT NULL,
+            release_id TEXT NOT NULL REFERENCES releases(id) ON DELETE RESTRICT,
+            version INTEGER NOT NULL,
+            expected_rendered_sha256 TEXT NOT NULL,
+            approver_actor_id TEXT NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+            reviewer_actor_id TEXT NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+            sod_mode TEXT NOT NULL,
+            self_review_marker BOOLEAN NOT NULL DEFAULT FALSE,
+            policy_epoch BIGINT NOT NULL,
+            control_epoch BIGINT NOT NULL,
+            operation_id TEXT,
+            idempotency_key TEXT,
+            recorded_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+          );
+          CREATE TABLE IF NOT EXISTS dual_device_decision_resources (
+            tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE RESTRICT,
+            resource_type TEXT NOT NULL,
+            resource_id TEXT NOT NULL,
+            project_id TEXT NOT NULL,
+            opportunity_id TEXT NOT NULL,
+            version INTEGER NOT NULL DEFAULT 1,
+            evidence_version INTEGER NOT NULL DEFAULT 1,
+            policy_epoch BIGINT NOT NULL DEFAULT 1,
+            control_epoch BIGINT NOT NULL DEFAULT 1,
+            status TEXT NOT NULL DEFAULT 'pending_review',
+            effective_executor_id TEXT,
+            dispatch_count INTEGER NOT NULL DEFAULT 0,
+            max_concurrent_dispatches INTEGER NOT NULL DEFAULT 1,
+            active_decision JSONB,
+            decision_log JSONB NOT NULL DEFAULT '[]'::jsonb,
+            conflicts JSONB NOT NULL DEFAULT '[]'::jsonb,
+            late_stale_results JSONB NOT NULL DEFAULT '[]'::jsonb,
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            PRIMARY KEY (tenant_id, resource_type, resource_id)
+          );
+        `);
+
+        // Upgrade via 0003 migration + runtime ensureCorePersistenceSchema
+        await legacyPool.query(mig0003);
+        await ensureCorePersistenceSchema(legacyPool);
+
+        const expectedConstraints = [
+          'sessions_explicit_auth_mode_chk',
+          'conversations_exec_mode_chk',
+          'conversations_byos_client_chk',
+          'conversations_version_positive_chk',
+          'inbox_items_read_never_signs_chk',
+          'approval_receipts_resource_type_chk',
+          'approval_receipts_sod_mode_chk',
+          'dual_device_decision_resource_type_chk',
+          'dual_device_decision_status_chk',
+        ];
+        const conRes = await legacyPool.query<{ conname: string }>(
+          `SELECT c.conname
+           FROM pg_constraint c
+           JOIN pg_class t ON t.oid = c.conrelid
+           JOIN pg_namespace n ON n.oid = t.relnamespace
+           WHERE n.nspname = $1 AND c.conname = ANY($2::text[])`,
+          [legacySchema, expectedConstraints],
+        );
+        expect(conRes.rows.map((r) => r.conname).sort()).toEqual(
+          [...expectedConstraints].sort(),
+        );
+
+        const colRes = await legacyPool.query<{
+          table_name: string;
+          column_name: string;
+        }>(
+          `SELECT table_name, column_name
+           FROM information_schema.columns
+           WHERE table_schema = $1
+             AND (
+               (table_name = 'dual_device_decision_resources' AND column_name = 'op_replay_cache')
+               OR (table_name = 'conversations' AND column_name = 'preserved_snapshots')
+               OR (table_name = 'device_trust_sessions' AND column_name = 'token_digest_sha256')
+             )`,
+          [legacySchema],
+        );
+        expect(colRes.rows).toHaveLength(3);
+
+        const idxRes = await legacyPool.query<{ indexname: string }>(
+          `SELECT indexname FROM pg_indexes WHERE schemaname = $1 AND indexname = 'uq_approval_receipts_resource_version'`,
+          [legacySchema],
+        );
+        expect(idxRes.rows).toHaveLength(1);
+      } finally {
+        await legacyPool.end();
+        await adminPool.query(`DROP SCHEMA IF EXISTS ${legacySchema} CASCADE`);
+        await adminPool.end();
+      }
+    }, 30_000);
   },
 );

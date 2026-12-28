@@ -148,7 +148,8 @@ describe('W0-C Anti-False-Green Regression Suite (R0-02 + R0-03a F07 + R0-03b C0
       expect(isInboxReadPath('/api/v1/inbox/inb_alpha_reviewer_001/read')).toBe(
         true,
       );
-      expect(capturedHeaders['If-Match']).toBe('"v3"');
+      // Grok P1-8: Uses independent inboxSourceVersion ("v1"), never target draftVersion ("v3")
+      expect(capturedHeaders['If-Match']).toBe('"v1"');
       expect(capturedHeaders['Idempotency-Key']).toBeTruthy();
 
       expect(outcome.ok).toBe(true);
@@ -517,6 +518,7 @@ describe('W0-C Anti-False-Green Regression Suite (R0-02 + R0-03a F07 + R0-03b C0
                 },
                 release: {
                   version: 1,
+                  serverReceiptId: 'rel_rcpt_issued_9002',
                   record: {
                     releaseId: 'rel_alpha_issued_9002',
                     projectId: 'proj_synth_pilot_a',
@@ -1679,6 +1681,134 @@ describe('W0-C Anti-False-Green Regression Suite (R0-02 + R0-03a F07 + R0-03b C0
       expect(inboxSrc).not.toContain('<ByosBanner');
       expect(inboxSrc).toContain('pendingInboxBadgeCount');
       expect(inboxSrc).toContain('markInboxItemRead');
+      expect(inboxSrc).toContain('回执未核实');
+    });
+
+    it('Codex P1-05 + P2-02: rejects mismatched release.serverReceiptId, legacy approvalReceipt alias, and reuses Idempotency-Key across unknown transport retries', async () => {
+      const cache = new ScopedCacheStore();
+      const verifiedReleaseItems = SYNTHETIC_INBOX_ITEMS.map((item) =>
+        item.id === 'rel_alpha_03_04_002'
+          ? { ...item, requiresBuyerSignoff: false }
+          : item,
+      );
+
+      // 1. Mismatched release.serverReceiptId MUST fail closed!
+      const mismatchRes = await executeGuardedInboxAction({
+        itemId: 'rel_alpha_03_04_002',
+        items: verifiedReleaseItems,
+        guardState: makeVerifiedGuard(),
+        authStatus: 'AUTHENTICATED',
+        sessionToken: 'sess_ios_mismatch.hmac',
+        baseUrl: LOCAL_BACKEND_URL,
+        actorId: 'approver_a',
+        confirmation: makeConfirmation(),
+        cacheStore: cache,
+        fetchImpl: async () =>
+          new Response(
+            JSON.stringify({
+              ok: true,
+              status: 201,
+              data: {
+                approvalSigned: true,
+                serverReceipt: { receiptId: 'rel_rcpt_server_1' },
+                release: {
+                  version: 1,
+                  serverReceiptId: 'rel_rcpt_different_2',
+                  record: {
+                    releaseId: 'rel_alpha_mismatch_1',
+                    projectId: 'proj_synth_pilot_a',
+                    opportunityId: 'opp_alpha_001',
+                    status: 'active',
+                  },
+                },
+              },
+            }),
+            { status: 201, headers: { 'Content-Type': 'application/json' } },
+          ),
+      });
+      expect(mismatchRes.ok).toBe(false);
+      expect(mismatchRes.approved).toBe(false);
+
+      // 2. Unknown transport outcome retry MUST reuse the exact same Idempotency-Key & X-Operation-Id!
+      const seenKeys: Array<{ idem: string | null; opId: string | null }> = [];
+      let callCount = 0;
+      const conf = makeConfirmation();
+      const retryFetch = vi.fn(
+        async (_input: string | URL | Request, init?: RequestInit) => {
+          const hdrs = new Headers(init?.headers);
+          seenKeys.push({
+            idem: hdrs.get('Idempotency-Key'),
+            opId: hdrs.get('X-Operation-Id'),
+          });
+          callCount += 1;
+          if (callCount === 1) {
+            return new Response(
+              JSON.stringify({ ok: false, code: 'INTERNAL_TIMEOUT' }),
+              { status: 504, headers: { 'Content-Type': 'application/json' } },
+            );
+          }
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              status: 200,
+              data: {
+                approvalSigned: true,
+                serverReceipt: { receiptId: 'appr_rcpt_retry_ok_1' },
+                deliverable: {
+                  record: {
+                    draftId: 'drf_alpha_visible_001',
+                    projectId: 'proj_synth_pilot_a',
+                    status: 'approved_internal_only',
+                    renderedSha256:
+                      'cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc',
+                  },
+                  approvalDecision: {
+                    decisionId: 'dec_retry_ok_1',
+                    receiptId: 'appr_rcpt_retry_ok_1',
+                    approvedVersion: 3,
+                    approvedRenderedSha256:
+                      'cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc',
+                  },
+                },
+              },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        },
+      ) as unknown as typeof fetch;
+
+      const first = await executeGuardedInboxAction({
+        itemId: 'appr_alpha_v3_001',
+        items: SYNTHETIC_INBOX_ITEMS,
+        guardState: makeVerifiedGuard(),
+        authStatus: 'AUTHENTICATED',
+        sessionToken: 'sess_ios_retry.hmac',
+        baseUrl: LOCAL_BACKEND_URL,
+        actorId: 'reviewer_b',
+        confirmation: conf,
+        cacheStore: cache,
+        fetchImpl: retryFetch,
+      });
+      expect(first.ok).toBe(false);
+
+      const second = await executeGuardedInboxAction({
+        itemId: 'appr_alpha_v3_001',
+        items: SYNTHETIC_INBOX_ITEMS,
+        guardState: makeVerifiedGuard(),
+        authStatus: 'AUTHENTICATED',
+        sessionToken: 'sess_ios_retry.hmac',
+        baseUrl: LOCAL_BACKEND_URL,
+        actorId: 'reviewer_b',
+        confirmation: conf,
+        cacheStore: cache,
+        fetchImpl: retryFetch,
+      });
+      expect(second.ok).toBe(true);
+      expect(second.approved).toBe(true);
+      expect(seenKeys).toHaveLength(2);
+      expect(seenKeys[0]!.idem).toBeTruthy();
+      expect(seenKeys[1]!.idem).toBe(seenKeys[0]!.idem);
+      expect(seenKeys[1]!.opId).toBe(seenKeys[0]!.opId);
     });
   });
 });

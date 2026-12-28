@@ -1,4 +1,5 @@
 import { NextResponse } from 'next/server';
+import { FrontendAuthorizedProjectionSchema } from '@contracts/opportunity';
 import {
   apiErrorResponse,
   apiSuccessResponse,
@@ -15,9 +16,9 @@ import {
   withCorePersistenceTransaction,
   idempotencyKeyRequiredResponse,
 } from '@/http';
-import { getArtifactVault } from '@/artifacts';
+import { getArtifactVault, type StoredArtifactEntry } from '@/artifacts';
 import { getReleaseStore } from '@/domain/releases';
-import { getDeliverableStore } from '@/domain/marketing';
+import { getDeliverableStore, type ManagedDeliverableDraft } from '@/domain/marketing';
 
 export const dynamic = 'force-dynamic';
 
@@ -168,44 +169,94 @@ export async function DELETE(
     }
   }
 
-  const revoked = releaseStore.revokeRelease({
+  // Grok P0-2: Commit-Before-Publish for DELETE /api/v1/releases/:id!
+  const staged = releaseStore.stageRevokeRelease({
     actor,
     releaseId: id,
     reason: 'release_revoked',
   });
 
-  if (!revoked.ok) {
-    return new NextResponse(lookup.foundAndAuthorized ? JSON.stringify(releaseStore.getUniformNotFound(requestId)) : '', {
-      status: 404,
-      headers: {
-        'Content-Type': 'application/json; charset=utf-8',
-        'Cache-Control': 'no-store',
+  if (!staged.ok) {
+    return new NextResponse(
+      lookup.foundAndAuthorized
+        ? JSON.stringify(releaseStore.getUniformNotFound(requestId))
+        : '',
+      {
+        status: 404,
+        headers: {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Cache-Control': 'no-store',
+        },
       },
-    });
+    );
   }
 
-  const bumpedEpoch = runtime.controlPlane.bumpControlEpoch(
-    actor.tenantId,
-    revoked.result.opportunity.opportunityId,
-  );
+  const oppId = staged.stagedOpportunity.opportunityId;
+  const currentExactEpoch =
+    runtime.controlPlane.getExactPartitionEpoch?.(actor.tenantId, oppId) ??
+    runtime.controlPlane.getControlEpoch(actor.tenantId, oppId);
+  const bumpedEpoch = currentExactEpoch + 1;
+  staged.stagedOpportunity.controlEpoch = bumpedEpoch;
+
   const deliverableStore = getDeliverableStore();
   const vault = getArtifactVault();
+  const stagedDrafts: Array<{
+    draft: ManagedDeliverableDraft;
+    artifact: StoredArtifactEntry | null;
+  }> = [];
+  for (const draft of deliverableStore.drafts.values()) {
+    if (draft.record.releaseId === id) {
+      const s = structuredClone(draft);
+      s.record.status = 'invalidated';
+      s.record.updatedAt = staged.now;
+      let art = s.record.artifactId
+        ? vault.getEntrySnapshot(s.record.artifactId)
+        : null;
+      if (art) {
+        art = structuredClone(art);
+        art.record.approvalStatus = 'invalidated';
+        art.revokedAt = art.revokedAt ?? staged.now;
+        art.revocationReason = art.revocationReason ?? staged.reason;
+      }
+      stagedDrafts.push({ draft: s, artifact: art });
+    }
+  }
+  const rawInvalidatedArtifactIds = stagedDrafts
+    .map((d) => d.artifact?.record.artifactId)
+    .filter((x): x is string => Boolean(x));
+  const invalidatedArtifactIds =
+    actor.role === 'sme_owner'
+      ? [...rawInvalidatedArtifactIds].sort()
+      : rawInvalidatedArtifactIds.filter((artId) => !artId.includes('hidden')).sort();
 
   const response = apiSuccessResponse({
     requestId,
     operationId,
-    etagVersion: revoked.result.release.version,
+    etagVersion: staged.stagedRelease.version,
     meta: buildDefaultMeta({
-      workRev: revoked.result.opportunity.evidenceVersion,
-      policyEpoch: revoked.result.opportunity.policyEpoch,
+      workRev: staged.stagedOpportunity.evidenceVersion,
+      policyEpoch: staged.stagedOpportunity.policyEpoch,
       controlEpoch: bumpedEpoch,
       allowedActions: ['reverify_opportunity_03'],
       blockingReasons: ['release_revoked'],
     }),
     data: {
-      release: revoked.result.release,
-      authorizedProjection: revoked.result.authorizedProjection,
-      offlineCopyNotice: revoked.result.offlineCopyNotice,
+      release: staged.stagedRelease,
+      authorizedProjection: FrontendAuthorizedProjectionSchema.parse({
+        viewerActorId: actor.actorId,
+        tenantId: staged.stagedOpportunity.tenantId,
+        opportunityId: oppId,
+        evidenceVersion: staged.stagedOpportunity.evidenceVersion,
+        policyEpoch: staged.stagedOpportunity.policyEpoch,
+        authorizedInvalidatedReleaseIds: [id],
+        authorizedInvalidatedArtifactIds: invalidatedArtifactIds,
+        authorizedVisibleInvalidatedCount: 1 + invalidatedArtifactIds.length,
+        blockedActions: ['download_artifact', 'export_stage_04_deliverable'],
+        nextRecommendedAction: '复核最新证据并重新签发 03→04 摘要许可',
+        hiddenDependencyMetadataPresent: false,
+      }),
+      offlineCopyNotice:
+        '已撤回或失效的放行版本与线上链接立即作废；任何已下载到本地的离线副本须视为作废并重新核验。',
     },
   });
 
@@ -217,33 +268,50 @@ export async function DELETE(
     idempotencyKey,
     operationId,
     paramsHash,
+    expectedVersion: lookup.value.version,
     outcomeStatus: 'completed' as const,
     status: 200,
     body: clonedBody,
-    etagVersion: revoked.result.release.version,
-    createdAt: new Date().toISOString(),
+    etagVersion: staged.stagedRelease.version,
+    createdAt: staged.now,
   };
 
+  let pgReplayBody: Record<string, unknown> | null = null;
+  let pgReplayStatus = 200;
   try {
     await withCorePersistenceTransaction(runtime, async (tx) => {
+      const pgRes = await tx.reserveIdempotencyInFlight({
+        tenantId: actor.tenantId,
+        actorId: actor.actorId,
+        scope,
+        idempotencyKey,
+        operationId,
+        paramsHash,
+        expectedVersion: lookup.value.version,
+        createdAt: staged.now,
+      });
+      if (pgRes.kind === 'replay') {
+        pgReplayBody = pgRes.record.body;
+        pgReplayStatus = pgRes.record.status;
+        return;
+      }
+      await tx.upsertOpportunity(staged.stagedOpportunity);
+      await tx.lockReleaseForUpdate(id);
+      await tx.upsertRelease(staged.stagedRelease);
+      for (const item of stagedDrafts) {
+        await tx.upsertDeliverableDraft(item.draft, {
+          skipParentReleaseUpsert: true,
+          stagedArtifactEntry: item.artifact,
+        });
+      }
       await tx.appendControlEpoch({
         tenantId: actor.tenantId,
-        opportunityId: revoked.result.opportunity.opportunityId,
+        opportunityId: oppId,
         epochValue: bumpedEpoch,
         actorId: actor.actorId,
-        reason: 'release_revoked',
+        reason: staged.reason,
       });
-      await tx.upsertOpportunity(revoked.result.opportunity);
-      await tx.upsertRelease(revoked.result.release);
-      for (const draftId of revoked.result.invalidatedDraftIds) {
-        const draft = deliverableStore.drafts.get(draftId);
-        if (draft) await tx.upsertDeliverableDraft(draft);
-      }
-      for (const artId of revoked.result.invalidatedArtifactIds) {
-        const entry = vault.getEntrySnapshot(artId);
-        if (entry) await tx.upsertArtifact(entry);
-      }
-      await tx.upsertIdempotency(idemRec);
+      await tx.finalizeIdempotency(idemRec);
     });
   } catch (err) {
     const mapped = mapCorePersistenceErrorToResponse(err, requestId, operationId);
@@ -251,6 +319,24 @@ export async function DELETE(
     throw err;
   }
 
+  if (pgReplayBody !== null) {
+    return NextResponse.json(pgReplayBody, {
+      status: pgReplayStatus,
+      headers: {
+        'Cache-Control': 'no-store',
+        'X-Idempotency-Replayed': 'true',
+      },
+    });
+  }
+
+  // Publish committed revocation into live stores & controlPlane ONLY AFTER PG18 COMMIT succeeded!
+  releaseStore.revokeRelease({
+    actor,
+    releaseId: id,
+    reason: staged.reason,
+    now: staged.now,
+  });
+  runtime.controlPlane.bumpControlEpoch(actor.tenantId, oppId);
   runtime.recordIdempotency(idemRec);
   return response;
 }

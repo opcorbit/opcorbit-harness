@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
-import { Pool, type PoolConfig } from 'pg';
+import { Pool, type PoolClient, type PoolConfig } from 'pg';
 import {
   registerActivePgCommitInControlPlane,
   unregisterActivePgCommitInControlPlane,
@@ -77,7 +77,7 @@ export interface RuntimeInboxItem {
   tenantId: string;
   projectId: string;
   recipientActorId: string;
-  sourceResourceType: 'opportunity' | 'work_item' | 'handoff';
+  sourceResourceType: 'opportunity' | 'work_item' | 'handoff' | 'deliverable_draft';
   sourceResourceId: string;
   sourceVersion: number;
   category: 'approval_required' | 'evidence_invalidated' | 'handoff_reply';
@@ -357,6 +357,8 @@ export class RuntimeState {
   >();
   /** P0-1: Tracks sessions that explicitly re-authorized a channel switch via POST /api/v1/session. */
   private readonly explicitAuthorizedModeBySession = new Map<string, ExecutionMode>();
+  /** Codex P1-07 + Grok P1-2: Per-conversation async mutex held across domain step + PG18 COMMIT. */
+  private readonly conversationLocks = new Map<string, Promise<void>>();
   /** P1-1 + P1-2: Dedicated bounded 2-slot cancel pools (never share 12-slot appPool). */
   private readonly mainCancelPools = new Map<string, Pool>();
   /** P2-1: Retryable pending terminal audit queue when revocation/abort audit persistence fails. */
@@ -1956,6 +1958,119 @@ export class RuntimeState {
     };
   }
 
+  /**
+   * Grok P0-2 + Codex P1-02: Commit-Before-Publish staging for POST /opportunities/:id/evidence.
+   * Computes next opportunity version, buyerVerified, evidence row, and next controlEpoch
+   * WITHOUT mutating live memory or bumping controlPlane until PG18 COMMIT succeeds.
+   */
+  stageSupplementEvidence(input: SupplementEvidenceInput): {
+    stagedOpportunity: RuntimeOpportunity;
+    evidence: FixtureEvidenceItem;
+    previousEvidenceVersion: number;
+    nextControlEpoch: number;
+    now: string;
+  } | null {
+    const opp = this.getAuthorizedOpportunity(input.actor, input.opportunityId);
+    if (!opp) return null;
+
+    this.assertMutationAllowedSync(
+      opp.tenantId,
+      opp.opportunityId,
+      this.controlPlane.getControlEpoch(opp.tenantId, opp.opportunityId),
+    );
+
+    const now = input.now ?? new Date().toISOString();
+    const previousVersion = opp.evidenceVersion;
+    const nextVersion = previousVersion + 1;
+    const evidenceId = `ev_${opp.opportunityId.replace(/^opp_/, '')}_v${nextVersion}_${randomUUID().replace(/-/g, '').slice(0, 6)}`;
+
+    const newEvidence: FixtureEvidenceItem = {
+      evidenceId,
+      sourceTitle: input.sourceTitle,
+      evidenceVersion: nextVersion,
+      excerpt: input.excerpt,
+      digest: sha256Hex(
+        `${opp.opportunityId}:${nextVersion}:${input.sourceTitle}:${input.excerpt}`,
+      ),
+      observedDate: input.observedDate ?? now.slice(0, 10),
+      expired: input.expired ?? false,
+      isHiddenDependent: false,
+    };
+
+    const stagedOpp = structuredClone(opp);
+    stagedOpp.evidence.push(newEvidence);
+
+    const inferredBuyerVerification =
+      input.verifiesBuyerRole === true ||
+      (input.verifiesBuyerRole !== false &&
+        !newEvidence.expired &&
+        /买单人/.test(`${input.sourceTitle} ${input.excerpt}`) &&
+        /(确认|签字|核认)/.test(`${input.sourceTitle} ${input.excerpt}`));
+
+    if (inferredBuyerVerification) {
+      stagedOpp.buyerVerified = true;
+      stagedOpp.missingEvidence = stagedOpp.missingEvidence.filter(
+        (m) => !m.blocksStage04Release,
+      );
+    }
+
+    stagedOpp.evidenceVersion = nextVersion;
+    stagedOpp.policyEpoch += 1;
+    stagedOpp.updatedAt = now;
+
+    const currentExactEpoch =
+      this.controlPlane.getExactPartitionEpoch?.(
+        opp.tenantId,
+        opp.opportunityId,
+      ) ?? this.controlPlane.getControlEpoch(opp.tenantId, opp.opportunityId);
+    const nextControlEpoch = currentExactEpoch + 1;
+
+    return {
+      stagedOpportunity: stagedOpp,
+      evidence: newEvidence,
+      previousEvidenceVersion: previousVersion,
+      nextControlEpoch,
+      now,
+    };
+  }
+
+  publishSupplementedEvidence(params: {
+    actor: Actor;
+    opportunityId: string;
+    evidence: FixtureEvidenceItem;
+    buyerVerified: boolean;
+    previousEvidenceVersion: number;
+    nextEvidenceVersion: number;
+    now: string;
+  }): SupplementEvidenceResult | null {
+    const opp = this.opportunities.get(params.opportunityId);
+    if (!opp) return null;
+    if (!opp.evidence.some((e) => e.evidenceId === params.evidence.evidenceId)) {
+      opp.evidence.push(structuredClone(params.evidence));
+    }
+    if (params.buyerVerified) {
+      opp.buyerVerified = true;
+      opp.missingEvidence = opp.missingEvidence.filter(
+        (m) => !m.blocksStage04Release,
+      );
+    }
+    const invResult = this.executeInvalidation(
+      params.actor,
+      opp,
+      'evidence_revised',
+      params.previousEvidenceVersion,
+      params.nextEvidenceVersion,
+      params.now,
+    );
+    void this.pgHooks.onEvidenceAppended?.(opp.opportunityId, params.evidence);
+    return {
+      opportunity: opp,
+      evidence: params.evidence,
+      backendInvalidation: invResult.backendInvalidation,
+      authorizedProjection: invResult.authorizedProjection,
+    };
+  }
+
   invalidateOpportunity(params: {
     actor: Actor;
     opportunityId: string;
@@ -2004,6 +2119,10 @@ export class RuntimeState {
     executionMode?: ExecutionMode;
     expectedControlEpoch?: number;
     now?: string;
+    /** Codex P0-05: Reuse caller's active PG transaction client for single-TX atomicity. */
+    existingClient?: PoolClient;
+    /** Grok P0-2: Stage result without mutating live memory or bumping controlPlane until COMMIT. */
+    stageOnly?: boolean;
   }): Promise<InvalidateOpportunityResult | null> {
     const opp = this.getAuthorizedOpportunity(params.actor, params.opportunityId);
     if (!opp) return null;
@@ -2025,10 +2144,11 @@ export class RuntimeState {
     const authorizedOpportunityIds = this.listAuthorizedOpportunities(
       params.actor,
     ).map((o) => o.opportunityId);
-    const controlEpochBefore = this.controlPlane.getControlEpoch(
-      opp.tenantId,
-      opp.opportunityId,
-    );
+    const controlEpochBefore =
+      this.controlPlane.getExactPartitionEpoch?.(
+        opp.tenantId,
+        opp.opportunityId,
+      ) ?? this.controlPlane.getControlEpoch(opp.tenantId, opp.opportunityId);
 
     const pgAttempt = await executePgL0InvalidationForActor({
       pgHooks: this.pgHooks,
@@ -2039,8 +2159,9 @@ export class RuntimeState {
       triggerReason,
       ifMatchEvidenceVersion: params.ifMatchEvidenceVersion,
       executionMode: params.executionMode ?? this.tenant.defaultExecutionMode,
-      controlEpoch: controlEpochBefore,
+      controlEpoch: controlEpochBefore + 1,
       requestId: params.requestId,
+      existingClient: params.existingClient,
     });
 
     if (
@@ -2054,63 +2175,27 @@ export class RuntimeState {
         return null;
       }
 
-      const now = backend.committedAt;
-      opp.evidenceVersion = backend.newEvidenceVersion;
-      opp.policyEpoch = backend.newPolicyEpoch;
-      opp.updatedAt = now;
-
-      const invRelSet = new Set(backend.allInvalidatedReleaseIds);
-      const invArtSet = new Set(backend.allInvalidatedArtifactIds);
-      for (const rel of opp.releases) {
-        if (invRelSet.has(rel.releaseId) || rel.status === 'active') {
-          rel.status = 'invalidated';
-        }
-      }
-      for (const art of opp.artifacts) {
-        if (invArtSet.has(art.artifactId) || art.approvalStatus !== 'invalidated') {
-          art.approvalStatus = 'invalidated';
-        }
+      if (params.stageOnly) {
+        const stagedOpp = structuredClone(opp);
+        stagedOpp.evidenceVersion = backend.newEvidenceVersion;
+        stagedOpp.policyEpoch = backend.newPolicyEpoch;
+        stagedOpp.updatedAt = backend.committedAt;
+        return {
+          opportunity: stagedOpp,
+          backendInvalidation: backend,
+          authorizedProjection: projectionResult.projection,
+          l0ExecutionSource: 'pg18_l0_sql_fast_path',
+          l0Metrics: pgAttempt.output.l0Metrics,
+        };
       }
 
-      const controlEpoch = this.controlPlane.bumpControlEpoch(
-        opp.tenantId,
-        opp.opportunityId,
-      );
-      opp.invalidationHistory.push(backend);
-      void this.pgHooks.onInvalidationCommitted?.(backend);
-
-      this.sseBus.publish(
-        {
-          tenantId: opp.tenantId,
-          projectId: opp.projectId,
-          eventType: 'approval.invalidated',
-          resourceId: opp.opportunityId,
-          resourceVersion: opp.evidenceVersion,
-          policyEpoch: opp.policyEpoch,
-          controlEpoch,
-          emittedAt: now,
-          dedupeKey: `inv:${opp.opportunityId}:v${opp.evidenceVersion}:pe${opp.policyEpoch}`,
-          projectForActor: (subActor) => {
-            if (!this.canAccessOpportunity(subActor, opp)) {
-              return { authorized: false, authorizedVisibleCount: 0 };
-            }
-            const proj = this.projectInvalidationForActor(subActor, opp);
-            return {
-              authorized: true,
-              authorizedVisibleCount: proj.authorizedVisibleInvalidatedCount,
-            };
-          },
-        },
-        this.getAllActors(),
-      );
-
-      return {
-        opportunity: opp,
-        backendInvalidation: backend,
+      return this.publishInvalidatedOpportunity({
+        opportunityId: opp.opportunityId,
+        backend,
         authorizedProjection: projectionResult.projection,
         l0ExecutionSource: 'pg18_l0_sql_fast_path',
         l0Metrics: pgAttempt.output.l0Metrics,
-      };
+      });
     }
 
     // P1-8 Defense-in-depth: forbid silent in-memory fallback when PG is configured or in production
@@ -2129,6 +2214,55 @@ export class RuntimeState {
     const now = params.now ?? new Date().toISOString();
     const previousVersion = opp.evidenceVersion;
     const nextVersion = previousVersion + 1;
+    if (params.stageOnly) {
+      const stagedOpp = structuredClone(opp);
+      stagedOpp.evidenceVersion = nextVersion;
+      stagedOpp.policyEpoch += 1;
+      stagedOpp.updatedAt = now;
+      const allInvalidatedReleaseIds = stagedOpp.releases
+        .filter((r) => r.status === 'active' || r.status === 'invalidated')
+        .map((r) => r.releaseId)
+        .sort();
+      const allInvalidatedArtifactIds = stagedOpp.artifacts
+        .map((a) => a.artifactId)
+        .sort();
+      const allInvalidatedApprovalIds = allInvalidatedReleaseIds.map(
+        (id) => `appr_${id}`,
+      );
+      const unaffectedOpportunityIds = Array.from(this.opportunities.values())
+        .filter(
+          (other) =>
+            other.tenantId === opp.tenantId &&
+            other.opportunityId !== opp.opportunityId,
+        )
+        .map((other) => other.opportunityId)
+        .sort();
+      const backend = BackendFullInvalidationRecordSchema.parse({
+        invalidationId: `inv_${randomUUID().replace(/-/g, '').slice(0, 12)}`,
+        tenantId: opp.tenantId,
+        opportunityId: opp.opportunityId,
+        triggerReason,
+        previousEvidenceVersion: previousVersion,
+        newEvidenceVersion: nextVersion,
+        newPolicyEpoch: stagedOpp.policyEpoch,
+        allInvalidatedReleaseIds,
+        allInvalidatedArtifactIds,
+        allInvalidatedApprovalIds,
+        unaffectedOpportunityIds,
+        committedAt: now,
+      });
+      return {
+        opportunity: stagedOpp,
+        backendInvalidation: backend,
+        authorizedProjection: this.projectInvalidationForActor(
+          params.actor,
+          stagedOpp,
+        ),
+        l0ExecutionSource: 'in_memory_deterministic',
+        l0Metrics: null,
+      };
+    }
+
     return {
       ...this.executeInvalidation(
         params.actor,
@@ -2140,6 +2274,75 @@ export class RuntimeState {
       ),
       l0ExecutionSource: 'in_memory_deterministic',
       l0Metrics: null,
+    };
+  }
+
+  publishInvalidatedOpportunity(params: {
+    opportunityId: string;
+    backend: BackendFullInvalidationRecord;
+    authorizedProjection: FrontendAuthorizedProjection;
+    l0ExecutionSource: 'pg18_l0_sql_fast_path' | 'in_memory_deterministic';
+    l0Metrics: L0FastPathResult | null;
+  }): InvalidateOpportunityResult | null {
+    const opp = this.opportunities.get(params.opportunityId);
+    if (!opp) return null;
+
+    const now = params.backend.committedAt;
+    opp.evidenceVersion = params.backend.newEvidenceVersion;
+    opp.policyEpoch = params.backend.newPolicyEpoch;
+    opp.updatedAt = now;
+
+    const invRelSet = new Set(params.backend.allInvalidatedReleaseIds);
+    const invArtSet = new Set(params.backend.allInvalidatedArtifactIds);
+    for (const rel of opp.releases) {
+      if (invRelSet.has(rel.releaseId) || rel.status === 'active') {
+        rel.status = 'invalidated';
+      }
+    }
+    for (const art of opp.artifacts) {
+      if (invArtSet.has(art.artifactId) || art.approvalStatus !== 'invalidated') {
+        art.approvalStatus = 'invalidated';
+      }
+    }
+
+    const controlEpoch = this.controlPlane.bumpControlEpoch(
+      opp.tenantId,
+      opp.opportunityId,
+    );
+    opp.invalidationHistory.push(params.backend);
+    void this.pgHooks.onInvalidationCommitted?.(params.backend);
+
+    this.sseBus.publish(
+      {
+        tenantId: opp.tenantId,
+        projectId: opp.projectId,
+        eventType: 'approval.invalidated',
+        resourceId: opp.opportunityId,
+        resourceVersion: opp.evidenceVersion,
+        policyEpoch: opp.policyEpoch,
+        controlEpoch,
+        emittedAt: now,
+        dedupeKey: `inv:${opp.opportunityId}:v${opp.evidenceVersion}:pe${opp.policyEpoch}`,
+        projectForActor: (subActor) => {
+          if (!this.canAccessOpportunity(subActor, opp)) {
+            return { authorized: false, authorizedVisibleCount: 0 };
+          }
+          const proj = this.projectInvalidationForActor(subActor, opp);
+          return {
+            authorized: true,
+            authorizedVisibleCount: proj.authorizedVisibleInvalidatedCount,
+          };
+        },
+      },
+      this.getAllActors(),
+    );
+
+    return {
+      opportunity: opp,
+      backendInvalidation: params.backend,
+      authorizedProjection: params.authorizedProjection,
+      l0ExecutionSource: params.l0ExecutionSource,
+      l0Metrics: params.l0Metrics,
     };
   }
 
@@ -2381,6 +2584,61 @@ export class RuntimeState {
     item.closed = false;
     item.approvalSigned = false;
     return structuredClone(item);
+  }
+
+  /**
+   * Commit-Before-Publish (Codex P1-10): Computes read state without mutating
+   * live `inboxItems` until PG18 COMMIT succeeds.
+   */
+  stageMarkInboxRead(actor: Actor, inboxId: string): RuntimeInboxItem | null {
+    const item = this.inboxItems.get(inboxId);
+    if (
+      !item ||
+      item.tenantId !== actor.tenantId ||
+      item.recipientActorId !== actor.actorId ||
+      item.revokedAt !== null ||
+      !this.policy.canAccessProject(actor, item.projectId)
+    ) {
+      return null;
+    }
+    const staged = structuredClone(item);
+    staged.isRead = true;
+    staged.closed = false;
+    staged.approvalSigned = false;
+    return staged;
+  }
+
+  publishInboxItem(item: RuntimeInboxItem): void {
+    this.inboxItems.set(item.inboxId, {
+      ...structuredClone(item),
+      approvalSigned: false,
+    });
+  }
+
+  /**
+   * Codex P1-07 + Grok P1-2: Per-conversation async mutex held across domain step + PG18 COMMIT
+   * so concurrent switch-model / reopen / messages never interleave or clobber a newer version.
+   */
+  async withConversationLock<T>(
+    conversationId: string,
+    fn: () => Promise<T>,
+  ): Promise<T> {
+    const prev = this.conversationLocks.get(conversationId) ?? Promise.resolve();
+    let release!: () => void;
+    const next = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const chained = prev.then(() => next);
+    this.conversationLocks.set(conversationId, chained);
+    await prev;
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (this.conversationLocks.get(conversationId) === chained) {
+        this.conversationLocks.delete(conversationId);
+      }
+    }
   }
 
   checkIdempotency(params: {
@@ -2672,12 +2930,19 @@ export class RuntimeState {
     opportunityId: string | null,
     epochValue: number,
   ): void {
-    let current = this.controlPlane.getControlEpoch(tenantId, opportunityId);
+    // Grok P2-3 + Codex P1-03: Compare strictly against the EXACT partition bucket
+    // (NEVER max(wildcard, partition)!) so hydrating an opportunity row is never masked
+    // by a higher tenant wildcard epoch.
+    const readExact = () =>
+      this.controlPlane.getExactPartitionEpoch?.(tenantId, opportunityId) ??
+      this.controlPlane.getPartitionControlEpoch?.(tenantId, opportunityId) ??
+      this.controlPlane.getControlEpoch(tenantId, opportunityId);
+    let current = readExact();
     let guard = 0;
     while (current < epochValue && guard < 1000) {
       guard += 1;
       this.controlPlane.bumpControlEpoch(tenantId, opportunityId);
-      const after = this.controlPlane.getControlEpoch(tenantId, opportunityId);
+      const after = readExact();
       if (after <= current) break;
       current = after;
     }

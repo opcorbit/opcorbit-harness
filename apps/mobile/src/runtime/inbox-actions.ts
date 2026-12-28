@@ -25,6 +25,33 @@ const DRAFT_ID_RE = /^drf_[a-z0-9_-]+$/;
 const RELEASE_ID_RE = /^rel_[a-z0-9_-]+$/;
 const INBOX_READ_PATH_RE = /\/inbox\/[^/]+\/read(?:\?.*)?$/i;
 
+// Codex P2-02 + Grok P2-4: Unknown-outcome idempotency key reuse cache for Mobile actions
+const pendingMobileActionKeys = new Map<
+  string,
+  { opId: string; idempotencyKey: string }
+>();
+
+export function clearPendingMobileIdempotencyKeys(): void {
+  pendingMobileActionKeys.clear();
+}
+
+function acquireMobileActionKey(
+  cacheKey: string,
+  prefix: string,
+): { opId: string; idempotencyKey: string } {
+  const existing = pendingMobileActionKeys.get(cacheKey);
+  if (existing) return existing;
+  const opId = createOperationId(prefix);
+  const fresh = { opId, idempotencyKey: `idem_${opId}` };
+  pendingMobileActionKeys.set(cacheKey, fresh);
+  return fresh;
+}
+
+function isUnknownMobileOutcome(status: number, ok: boolean): boolean {
+  if (ok) return false;
+  return status === 0 || status >= 500;
+}
+
 export interface ConfirmationStepPayload {
   confirmationId: string;
   actorId: string;
@@ -339,8 +366,8 @@ export function validateServerApprovalReceipt(params: {
     };
   }
 
-  const serverReceiptObj =
-    asRecord(data.serverReceipt) ?? asRecord(data.approvalReceipt);
+  // Codex P1-05: Strictly require canonical `data.serverReceipt.receiptId` (no legacy `approvalReceipt` alias!)
+  const serverReceiptObj = asRecord(data.serverReceipt);
   const serverReceiptId =
     typeof serverReceiptObj?.receiptId === 'string' &&
     serverReceiptObj.receiptId.trim().length >= 6
@@ -352,7 +379,7 @@ export function validateServerApprovalReceipt(params: {
       valid: false,
       receiptId: null,
       reason:
-        '服务端响应缺少持久化 serverReceipt.receiptId，严禁用 decisionId 或 resourceId 冒充回执。',
+        '服务端响应缺少持久化 serverReceipt.receiptId，严禁用 legacy 字段、decisionId 或 resourceId 冒充回执。',
     };
   }
 
@@ -375,14 +402,14 @@ export function validateServerApprovalReceipt(params: {
       };
     }
     if (
-      typeof decision.receiptId === 'string' &&
+      typeof decision.receiptId !== 'string' ||
       decision.receiptId.trim() !== serverReceiptId
     ) {
       return {
         valid: false,
         receiptId: null,
         reason:
-          '服务端 deliverable.approvalDecision.receiptId 与 serverReceipt.receiptId 不一致，拒绝标记已批准。',
+          '服务端 deliverable.approvalDecision.receiptId 缺失或与 serverReceipt.receiptId 不一致，拒绝标记已批准。',
       };
     }
     if (record.status !== 'approved_internal_only') {
@@ -468,6 +495,22 @@ export function validateServerApprovalReceipt(params: {
           '服务端响应缺少持久化 03→04 放行许可回执（release.record.releaseId），拒绝标记已放行。',
       };
     }
+    const releaseServerReceiptId =
+      typeof release?.serverReceiptId === 'string'
+        ? release.serverReceiptId.trim()
+        : null;
+    if (
+      !/^rel_rcpt_/.test(serverReceiptId) ||
+      !releaseServerReceiptId ||
+      releaseServerReceiptId !== serverReceiptId
+    ) {
+      return {
+        valid: false,
+        receiptId: null,
+        reason:
+          '服务端放行许可 release.serverReceiptId 缺失或与 serverReceipt.receiptId 不一致，拒绝标记已放行。',
+      };
+    }
     if (record.status !== 'active') {
       return {
         valid: false,
@@ -519,6 +562,14 @@ export function validateServerApprovalReceipt(params: {
       receiptId: null,
       reason:
         '服务端双端决议回执缺失（committed !== true 或缺少 decision.decisionId），拒绝标记已批准。',
+    };
+  }
+  if (!/^dec_rcpt_/.test(serverReceiptId)) {
+    return {
+      valid: false,
+      receiptId: null,
+      reason:
+        '服务端双端决议 serverReceipt.receiptId 格式非法（须匹配 dec_rcpt_*），拒绝标记已批准。',
     };
   }
   if (resource.status !== 'approved') {
@@ -611,10 +662,14 @@ export async function executeInboxReadAction(
     };
   }
 
-  const opId = createOperationId('op_read');
-  const idempotencyKey = `idem_${opId}`;
   // P1-2: Strictly use independent inboxSourceVersion (never target draftVersion!)
   const inboxSourceVersion = target.inboxSourceVersion ?? target.version;
+  // Codex P2-02 + Grok P2-4: Reuse exact (opId, idempotencyKey) across unknown-outcome retries
+  const readRetryKey = `mark_read:${target.inboxId}:v${inboxSourceVersion}:${target.controlEpoch}`;
+  const { opId, idempotencyKey } = acquireMobileActionKey(
+    readRetryKey,
+    'op_read',
+  );
 
   const res = await opcorbitMobileFetch(route.path, RawServerResponseSchema, {
     baseUrl: params.baseUrl,
@@ -638,6 +693,9 @@ export async function executeInboxReadAction(
   });
 
   if (!res.ok || res.status !== 200) {
+    if (!isUnknownMobileOutcome(res.status, res.ok)) {
+      pendingMobileActionKeys.delete(readRetryKey);
+    }
     const isRevoked =
       !res.ok &&
       (res.status === 401 ||
@@ -662,6 +720,8 @@ export async function executeInboxReadAction(
       revoked: isRevoked,
     };
   }
+
+  pendingMobileActionKeys.delete(readRetryKey);
 
   // Strictly mark ONLY isRead=true; NEVER alter item.status or return approved=true!
   const nextItems = params.items.map((item) =>
@@ -905,8 +965,16 @@ export async function executeGuardedInboxAction(
     effectiveAction === 'release'
       ? target.version
       : (target.draftVersion ?? target.version);
-  const opId = createOperationId('op_appr');
-  const idempotencyKey = `idem_${opId}`;
+  // Codex P2-02 + Grok P2-4: Reuse exact (opId, idempotencyKey) across unknown-outcome retries
+  const actionTargetId =
+    effectiveAction === 'release'
+      ? target.opportunityId
+      : (target.targetDraftId ?? target.targetWorkItemId ?? target.id);
+  const actionRetryKey = `${effectiveAction}:${actionTargetId}:v${targetVersion}:e${target.controlEpoch}:${target.expectedRenderedSha256 ?? ''}:${confCheck.value.stage1Confirmation.confirmationId}:${confCheck.value.stage2Confirmation.confirmationId}`;
+  const { opId, idempotencyKey } = acquireMobileActionKey(
+    actionRetryKey,
+    'op_appr',
+  );
 
   let requestBody: Record<string, unknown>;
   if (effectiveAction === 'approve') {
@@ -1043,6 +1111,9 @@ export async function executeGuardedInboxAction(
 
   // Strict HTTP status check
   if (!res.ok || (res.status !== 200 && res.status !== 201)) {
+    if (!isUnknownMobileOutcome(res.status, res.ok)) {
+      pendingMobileActionKeys.delete(actionRetryKey);
+    }
     const isOfflineOrServerUnavailable =
       !res.ok &&
       (res.status === 503 ||
@@ -1081,6 +1152,8 @@ export async function executeGuardedInboxAction(
       revoked: isRevoked,
     };
   }
+
+  pendingMobileActionKeys.delete(actionRetryKey);
 
   // R0-02 Hard Receipt Gate: reject ANY response with approvalSigned !== true or missing persisted receipt!
   const receiptCheck = validateServerApprovalReceipt({

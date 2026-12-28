@@ -56,7 +56,7 @@ const DecisionPostBodySchema = z.discriminatedUnion('kind', [
     operationId: z.string().min(6).max(128).optional(),
     expectedIfMatchVersion: z.number().int().positive().optional(),
     expectedPolicyEpoch: z.number().int().positive().optional(),
-    expectedControlEpoch: z.number().int().positive().optional(),
+    expectedControlEpoch: z.number().int().positive(),
     expectedRenderedSha256: Sha256HexSchema.optional(),
     stage1Confirmation: ConfirmationStepSchema.optional(),
     stage2Confirmation: ConfirmationStepSchema.optional(),
@@ -399,7 +399,9 @@ export async function POST(request: Request) {
     }
   }
 
-  // P0-B + P1-4: Check & reserve command idempotency in-flight when Idempotency-Key is supplied
+  // P0-B + P1-4 + Codex P0-01: Always guard decisions with command_idempotency in PG18
+  // (derive deterministic `op:${operationId}` key when Idempotency-Key header is omitted).
+  const effectiveIdempotencyKey = idempotencyKey ?? `op:${operationId}`;
   const scope = `devices:decisions:${parsed.data.resourceType}:${parsed.data.resourceId}`;
   const paramsHash = computeCanonicalParamsHash({
     resourceType: parsed.data.resourceType,
@@ -412,83 +414,8 @@ export async function POST(request: Request) {
     reassignToExecutorId: parsed.data.reassignToExecutorId ?? null,
   });
 
-  if (idempotencyKey) {
-    const reserved = runtime.reserveIdempotencyInFlight({
-      tenantId: actor.tenantId,
-      actorId: actor.actorId,
-      scope,
-      idempotencyKey,
-      operationId,
-      paramsHash,
-      expectedVersion,
-    });
-    if (reserved.kind === 'version_mismatch') {
-      return apiErrorResponse({
-        status: 412,
-        code: 'PRECONDITION_VERSION_MISMATCH',
-        message: reserved.reason,
-        requestId,
-        operationId,
-      });
-    }
-    if (reserved.kind === 'conflict') {
-      return apiErrorResponse({
-        status: 409,
-        code: 'CONFLICT_PARAMS_OR_INVALIDATED',
-        message: reserved.reason,
-        requestId,
-        operationId,
-      });
-    }
-    if (reserved.kind === 'replay') {
-      const replayBody = structuredClone(reserved.record.body) as Record<
-        string,
-        unknown
-      >;
-      if (
-        replayBody.data &&
-        typeof replayBody.data === 'object' &&
-        !Array.isArray(replayBody.data)
-      ) {
-        (replayBody.data as Record<string, unknown>).replayed = true;
-      }
-      return new Response(JSON.stringify(replayBody), {
-        status: reserved.record.status,
-        headers: {
-          'Content-Type': 'application/json; charset=utf-8',
-          'Cache-Control': 'no-store',
-          'X-Idempotency-Replayed': 'true',
-          'x-request-id': requestId,
-        },
-      });
-    }
-  }
-
-  const releaseInFlight = () => {
-    if (idempotencyKey) {
-      runtime.releaseIdempotencyInFlight({
-        tenantId: actor.tenantId,
-        actorId: actor.actorId,
-        scope,
-        idempotencyKey,
-        operationId,
-      });
-    }
-  };
-
-  // P0-C: Strict C01 fail-closed epoch binding (NEVER fall back to live currentControlEpoch!)
-  const existingResource = deviceService.getResource(
-    actor.tenantId,
-    parsed.data.resourceType,
-    parsed.data.resourceId,
-  );
-  const boundFallbackControlEpoch =
-    existingResource && session?.controlEpoch !== undefined
-      ? Math.min(existingResource.controlEpoch, session.controlEpoch)
-      : (existingResource?.controlEpoch ?? session?.controlEpoch ?? 1);
-  const effectiveExpectedControlEpoch =
-    parsed.data.expectedControlEpoch ?? boundFallbackControlEpoch;
-
+  // P0-C + Codex P0-04: Strictly mandatory expectedControlEpoch BEFORE any write or replay!
+  const effectiveExpectedControlEpoch = parsed.data.expectedControlEpoch;
   try {
     runtime.assertMutationAllowedSync(
       actor.tenantId,
@@ -503,7 +430,6 @@ export async function POST(request: Request) {
       );
     }
   } catch (err) {
-    releaseInFlight();
     if (err instanceof ControlRevocationError) {
       return apiErrorResponse({
         status: 409,
@@ -517,14 +443,72 @@ export async function POST(request: Request) {
     throw err;
   }
 
-  const currentRuntimeControlEpoch = runtime.controlPlane.getControlEpoch(
+  const reserved = runtime.reserveIdempotencyInFlight({
+    tenantId: actor.tenantId,
+    actorId: actor.actorId,
+    scope,
+    idempotencyKey: effectiveIdempotencyKey,
+    operationId,
+    paramsHash,
+    expectedVersion,
+  });
+  if (reserved.kind === 'version_mismatch') {
+    return apiErrorResponse({
+      status: 412,
+      code: 'PRECONDITION_VERSION_MISMATCH',
+      message: reserved.reason,
+      requestId,
+      operationId,
+    });
+  }
+  if (reserved.kind === 'conflict') {
+    return apiErrorResponse({
+      status: 409,
+      code: 'CONFLICT_PARAMS_OR_INVALIDATED',
+      message: reserved.reason,
+      requestId,
+      operationId,
+    });
+  }
+  if (reserved.kind === 'replay') {
+    const replayBody = structuredClone(reserved.record.body) as Record<
+      string,
+      unknown
+    >;
+    if (
+      replayBody.data &&
+      typeof replayBody.data === 'object' &&
+      !Array.isArray(replayBody.data)
+    ) {
+      (replayBody.data as Record<string, unknown>).replayed = true;
+    }
+    return new Response(JSON.stringify(replayBody), {
+      status: reserved.record.status,
+      headers: {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Cache-Control': 'no-store',
+        'X-Idempotency-Replayed': 'true',
+        'x-request-id': requestId,
+      },
+    });
+  }
+
+  const releaseInFlight = () => {
+    runtime.releaseIdempotencyInFlight({
+      tenantId: actor.tenantId,
+      actorId: actor.actorId,
+      scope,
+      idempotencyKey: effectiveIdempotencyKey,
+      operationId,
+    });
+  };
+
+  // Codex P1-03: Sync ONLY tenant-wildcard epoch (never pollute tenant epoch with an opportunity partition epoch!)
+  const tenantWildcardEpoch = runtime.controlPlane.getControlEpoch(
     actor.tenantId,
-    parsed.data.opportunityId ?? null,
+    null,
   );
-  deviceService.syncTenantControlEpoch(
-    actor.tenantId,
-    currentRuntimeControlEpoch,
-  );
+  deviceService.syncTenantControlEpoch(actor.tenantId, tenantWildcardEpoch);
 
   const deviceTrustId =
     parsed.data.deviceTrustId ??
@@ -533,13 +517,13 @@ export async function POST(request: Request) {
     parsed.data.deviceToken ??
     request.headers.get('x-opcorbit-device-token')?.trim();
 
-  const prevSnap = deviceService.captureResourceSnapshot(
+  // Commit-Before-Publish (Codex P0-02 + Grok P0-2): stage on isolated shadow copy;
+  // live DeviceTrustPolicyService is NEVER mutated until PG18 COMMIT succeeds!
+  const partitionControlEpoch = runtime.controlPlane.getControlEpoch(
     actor.tenantId,
-    parsed.data.resourceType,
-    parsed.data.resourceId,
+    parsed.data.opportunityId ?? null,
   );
-
-  const result = deviceService.submitDualDeviceDecision({
+  const staged = deviceService.stageSubmitDualDeviceDecision({
     resourceType: parsed.data.resourceType,
     resourceId: parsed.data.resourceId,
     tenantId: actor.tenantId,
@@ -551,13 +535,15 @@ export async function POST(request: Request) {
     deviceTrustId,
     deviceToken,
     operationId,
-    idempotencyKey,
+    idempotencyKey: idempotencyKey ?? undefined,
     expectedIfMatchVersion: expectedVersion,
     expectedPolicyEpoch: parsed.data.expectedPolicyEpoch,
     expectedControlEpoch: effectiveExpectedControlEpoch,
+    initialControlEpoch: partitionControlEpoch,
     reason: parsed.data.reason,
     reassignToExecutorId: parsed.data.reassignToExecutorId,
   });
+  const result = staged.result;
 
   if (!result.committed) {
     releaseInFlight();
@@ -629,53 +615,84 @@ export async function POST(request: Request) {
     headers: result.replayed ? { 'X-Idempotency-Replayed': 'true' } : undefined,
   });
 
-  // P0-B + P1-4: Skip DB overwrite on replay; otherwise persist resource + opReplayCache + command_idempotency atomically!
+  // Codex P0-01 + P0-02 + P1-04: Reserve command_idempotency FIRST in PG18 TX,
+  // enforce strict initial-create / expectedPreviousVersion fencing, and finalize idempotency
+  // atomically BEFORE publishing into live memory!
   if (!result.replayed) {
     const clonedBody = (await response.clone().json()) as Record<string, unknown>;
-    const idemRec = idempotencyKey
-      ? {
+    const idemRec = {
+      tenantId: actor.tenantId,
+      actorId: actor.actorId,
+      scope,
+      idempotencyKey: effectiveIdempotencyKey,
+      operationId,
+      paramsHash,
+      expectedVersion,
+      outcomeStatus: 'completed' as const,
+      status: 200,
+      body: clonedBody,
+      etagVersion: result.resource.version,
+      createdAt: result.decision.committedAt,
+    };
+
+    try {
+      let pgReplayRecord: Record<string, unknown> | null = null;
+      let pgReplayStatus = 200;
+      await withCorePersistenceTransaction(runtime, async (tx) => {
+        const pgRes = await tx.reserveIdempotencyInFlight({
           tenantId: actor.tenantId,
           actorId: actor.actorId,
           scope,
-          idempotencyKey,
+          idempotencyKey: effectiveIdempotencyKey,
           operationId,
           paramsHash,
           expectedVersion,
-          outcomeStatus: 'completed' as const,
-          status: 200,
-          body: clonedBody,
-          etagVersion: result.resource.version,
           createdAt: result.decision.committedAt,
+        });
+        if (pgRes.kind === 'replay') {
+          pgReplayRecord = structuredClone(pgRes.record.body);
+          pgReplayStatus = pgRes.record.status;
+          return;
         }
-      : null;
 
-    try {
-      await withCorePersistenceTransaction(runtime, async (tx) => {
-        await tx.assertDualDeviceDecisionMutable(
+        const existingRow = await tx.assertDualDeviceDecisionMutable(
           actor.tenantId,
           result.resource.resourceType,
           result.resource.resourceId,
           expectedVersion,
         );
         await tx.upsertDualDeviceDecisionResource(
-          result.resource,
-          deviceService.exportReplayCacheForResource(
-            actor.tenantId,
-            result.resource.resourceType,
-            result.resource.resourceId,
-          ),
+          staged.nextResource ?? result.resource,
+          staged.nextReplayCache,
+          {
+            isInitialCreate: existingRow === null,
+            expectedPreviousVersion: existingRow?.version,
+          },
         );
-        if (idemRec) {
-          await tx.upsertIdempotency(idemRec);
-        }
+        await tx.finalizeIdempotency(idemRec);
       });
+
+      if (pgReplayRecord !== null) {
+        releaseInFlight();
+        const replayObj = pgReplayRecord as Record<string, unknown>;
+        if (
+          replayObj.data &&
+          typeof replayObj.data === 'object' &&
+          !Array.isArray(replayObj.data)
+        ) {
+          (replayObj.data as Record<string, unknown>).replayed = true;
+        }
+        return new Response(JSON.stringify(replayObj), {
+          status: pgReplayStatus,
+          headers: {
+            'Content-Type': 'application/json; charset=utf-8',
+            'Cache-Control': 'no-store',
+            'X-Idempotency-Replayed': 'true',
+            'x-request-id': requestId,
+          },
+        });
+      }
     } catch (err) {
-      deviceService.restoreResourceSnapshot(
-        actor.tenantId,
-        parsed.data.resourceType,
-        parsed.data.resourceId,
-        prevSnap,
-      );
       releaseInFlight();
       const mapped = mapCorePersistenceErrorToResponse(
         err,
@@ -686,9 +703,14 @@ export async function POST(request: Request) {
       throw err;
     }
 
-    if (idemRec) {
-      runtime.recordIdempotency(idemRec);
-    }
+    // Publish committed state into live memory ONLY AFTER PG18 COMMIT succeeded
+    deviceService.publishDualDeviceDecision(
+      actor.tenantId,
+      parsed.data.resourceType,
+      parsed.data.resourceId,
+      staged,
+    );
+    runtime.recordIdempotency(idemRec);
   } else {
     releaseInFlight();
   }

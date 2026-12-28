@@ -11,11 +11,14 @@ import {
   buildDefaultMeta,
   computeCanonicalParamsHash,
   createRequestId,
+  ensureCoreStateHydratedFromPg,
   extractIdempotencyKey,
   extractOperationId,
   getRuntimeState,
+  mapCorePersistenceErrorToResponse,
   requireAuthContext,
   idempotencyKeyRequiredResponse,
+  withCorePersistenceTransaction,
 } from '@/http';
 
 export const dynamic = 'force-dynamic';
@@ -33,6 +36,13 @@ const EnrollDeviceBodySchema = z.object({
 export async function GET(request: Request) {
   const requestId = createRequestId(request);
   const runtime = getRuntimeState();
+  try {
+    await ensureCoreStateHydratedFromPg(runtime);
+  } catch (err) {
+    const mapped = mapCorePersistenceErrorToResponse(err, requestId);
+    if (mapped) return mapped;
+    throw err;
+  }
   const auth = requireAuthContext(request, requestId, runtime);
   if (!auth.ok) return auth.response;
 
@@ -86,6 +96,13 @@ export async function GET(request: Request) {
 export async function POST(request: Request) {
   const requestId = createRequestId(request);
   const runtime = getRuntimeState();
+  try {
+    await ensureCoreStateHydratedFromPg(runtime);
+  } catch (err) {
+    const mapped = mapCorePersistenceErrorToResponse(err, requestId);
+    if (mapped) return mapped;
+    throw err;
+  }
   const auth = requireAuthContext(request, requestId, runtime);
   if (!auth.ok) return auth.response;
 
@@ -194,7 +211,8 @@ export async function POST(request: Request) {
         `sess_dev_${Date.now()}`;
     }
 
-    const enrolled = deviceService.enrollDevice({
+    // Grok P0-3 + Codex P0-02: Stage enrollment without mutating live devicesById until PG18 COMMIT!
+    const staged = deviceService.stageEnrollDevice({
       tenantId: actor.tenantId,
       actorId: actor.actorId,
       sessionId: boundSessionId,
@@ -213,34 +231,102 @@ export async function POST(request: Request) {
       status: 201,
       requestId,
       operationId,
-      etagVersion: enrolled.session.controlEpochAtBind,
+      etagVersion: staged.session.controlEpochAtBind,
       meta: buildDefaultMeta({
         policyEpoch: runtime.getTenantPolicyEpoch(actor.tenantId),
-        controlEpoch: enrolled.session.controlEpochAtBind,
+        controlEpoch: staged.session.controlEpochAtBind,
         allowedActions: ['verify_device_access', 'unbind_trusted_device'],
       }),
       data: {
-        device: enrolled.session,
-        deviceToken: enrolled.deviceToken,
-        tokenDigestSha256: enrolled.tokenDigestSha256,
+        device: staged.session,
+        deviceToken: staged.deviceToken,
+        tokenDigestSha256: staged.tokenDigestSha256,
       },
     });
 
-    if (idempotencyKey) {
-      const cloned = (await response.clone().json()) as Record<string, unknown>;
-      runtime.recordIdempotency({
-        tenantId: actor.tenantId,
-        actorId: actor.actorId,
-        scope,
-        idempotencyKey,
+    const cloned = (await response.clone().json()) as Record<string, unknown>;
+    const idemRec = {
+      tenantId: actor.tenantId,
+      actorId: actor.actorId,
+      scope,
+      idempotencyKey,
+      operationId,
+      paramsHash,
+      outcomeStatus: 'completed' as const,
+      status: 201,
+      body: cloned,
+      etagVersion: staged.session.controlEpochAtBind,
+      createdAt: staged.session.boundAt,
+    };
+
+    let pgReplayBody: Record<string, unknown> | null = null;
+    let pgReplayStatus = 201;
+    try {
+      await withCorePersistenceTransaction(runtime, async (tx) => {
+        const pgRes = await tx.reserveIdempotencyInFlight({
+          tenantId: actor.tenantId,
+          actorId: actor.actorId,
+          scope,
+          idempotencyKey,
+          operationId,
+          paramsHash,
+          createdAt: staged.session.boundAt,
+        });
+        if (pgRes.kind === 'replay') {
+          pgReplayBody = pgRes.record.body;
+          pgReplayStatus = pgRes.record.status;
+          return;
+        }
+        const boundSessObj = runtime.getActiveSession(boundSessionId)?.session;
+        if (boundSessObj) {
+          await tx.upsertSession(
+            boundSessObj,
+            runtime.getExplicitSessionAuthorizedExecutionMode(
+              boundSessObj.sessionId,
+            ),
+          );
+        }
+        await tx.upsertDeviceTrustSession({
+          deviceTrustId: staged.session.deviceTrustId,
+          tenantId: staged.session.tenantId,
+          actorId: staged.session.actorId,
+          sessionId: staged.session.sessionId,
+          deviceId: staged.session.deviceId,
+          deviceKind: staged.session.deviceKind,
+          deviceLabel: staged.session.deviceLabel,
+          originUrl: staged.session.originUrl,
+          trustStatus: staged.session.trustStatus,
+          controlEpochAtBind: staged.session.controlEpochAtBind,
+          controlEpochAtRevoke: staged.session.controlEpochAtRevoke,
+          boundAt: staged.session.boundAt,
+          unboundAt: staged.session.unboundAt,
+          tokenDigestSha256: staged.tokenDigestSha256,
+        });
+        await tx.finalizeIdempotency(idemRec);
+      });
+    } catch (pgErr) {
+      const mapped = mapCorePersistenceErrorToResponse(
+        pgErr,
+        requestId,
         operationId,
-        paramsHash,
-        status: 201,
-        body: cloned,
-        createdAt: new Date().toISOString(),
+      );
+      if (mapped) return mapped;
+      throw pgErr;
+    }
+
+    if (pgReplayBody !== null) {
+      return NextResponse.json(pgReplayBody, {
+        status: pgReplayStatus,
+        headers: {
+          'Cache-Control': 'no-store',
+          'X-Idempotency-Replayed': 'true',
+        },
       });
     }
 
+    // Publish committed device enrollment into live memory ONLY AFTER PG18 COMMIT succeeded
+    deviceService.publishEnrolledDevice(staged);
+    runtime.recordIdempotency(idemRec);
     return response;
   } catch (err) {
     if (err instanceof DeviceTrustPolicyError) {

@@ -62,6 +62,11 @@ export interface VerifiedTargetSnapshot {
   controlEpoch: number;
   allowedActions: string[];
   status: string;
+  /** Authoritative server approval receipt ID preserved across GET re-read & re-login (Codex P1-05) */
+  approvalReceiptId?: string | null;
+  /** Real server inboxId/sourceVersion when backed by an actual server inbox_items row (Codex P1-06) */
+  inboxId?: string | null;
+  inboxSourceVersion?: number | null;
   verifiedAt: string;
   syncGeneration: number;
 }

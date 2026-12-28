@@ -430,6 +430,13 @@ export class MobileSessionController {
               : snap.status === 'approved_internal_only'
                 ? 'approved'
                 : updated.status,
+          // Codex P1-05: Preserve verified server approvalReceiptId across GET re-read & re-login!
+          approvalReceiptId:
+            snap.status === 'approved_internal_only'
+              ? (snap.approvalReceiptId ?? updated.approvalReceiptId ?? null)
+              : snap.status === 'invalidated'
+                ? null
+                : updated.approvalReceiptId,
         };
       }
       if (srvInbox) {
@@ -446,26 +453,43 @@ export class MobileSessionController {
       merged.push(updated);
     }
 
-    // P1-2: Discover brand-new open inbox items from GET /api/v1/inbox
+    const discoveredByDraftId = new Map<string, ServerDeliverableDiscoveryItem>();
+    for (const drf of discoveredDeliverables ?? []) {
+      discoveredByDraftId.set(drf.draftId, drf);
+    }
+    const openInboxBySourceId = new Map<string, ServerInboxSyncItem>();
+    for (const srv of serverInboxItems ?? []) {
+      if (!srv.closed && !openInboxBySourceId.has(srv.sourceResourceId)) {
+        openInboxBySourceId.set(srv.sourceResourceId, srv);
+      }
+    }
+
+    // P1-2 + Codex P1-06: Discover brand-new open inbox items from GET /api/v1/inbox
     for (const srv of serverInboxItems ?? []) {
       if (srv.closed || seenInboxIds.has(srv.inboxId)) continue;
+      const isDraftSource =
+        srv.sourceResourceType === 'deliverable_draft' ||
+        srv.sourceResourceId.startsWith('drf_');
+      if (isDraftSource && seenDraftIds.has(srv.sourceResourceId)) continue;
       seenInboxIds.add(srv.inboxId);
-      const isDraftSource = srv.sourceResourceId.startsWith('drf_');
       const snap = byTargetId.get(srv.sourceResourceId);
+      const disc = discoveredByDraftId.get(srv.sourceResourceId);
       merged.push({
         id: srv.inboxId,
         inboxId: srv.inboxId,
         tenantId: srv.tenantId ?? this.snapshot.activeActor.tenantId,
         projectId: srv.projectId,
-        opportunityId: srv.sourceResourceId.startsWith('opp_')
+        opportunityId: disc?.opportunityId ?? (srv.sourceResourceId.startsWith('opp_')
           ? srv.sourceResourceId
-          : 'opp_alpha_001',
+          : 'opp_alpha_001'),
         ...(isDraftSource
           ? {
               targetDraftId: srv.sourceResourceId,
+              targetReleaseId: disc?.releaseId || undefined,
               targetResourceType: 'deliverable_draft' as const,
-              draftVersion: snap?.version ?? srv.sourceVersion,
-              expectedRenderedSha256: snap?.renderedSha256 ?? undefined,
+              draftVersion: disc?.version ?? snap?.version ?? srv.sourceVersion,
+              expectedRenderedSha256:
+                disc?.renderedSha256 ?? snap?.renderedSha256 ?? undefined,
             }
           : srv.sourceResourceId.startsWith('wi_')
             ? {
@@ -473,35 +497,50 @@ export class MobileSessionController {
                 targetResourceType: 'work_item' as const,
               }
             : {}),
-        title: srv.title ?? `服务端通知 ${srv.inboxId}`,
+        title: srv.title ?? disc?.title ?? `服务端通知 ${srv.inboxId}`,
         summary: srv.summary ?? '来自服务端收件箱实时同步',
         actionKind: isDraftSource ? 'approve' : 'mark_read',
-        version: snap?.version ?? srv.sourceVersion,
+        version: disc?.version ?? snap?.version ?? srv.sourceVersion,
         inboxSourceVersion: srv.sourceVersion,
-        policyEpoch: snap?.policyEpoch ?? this.snapshot.sessionPolicyEpoch,
+        policyEpoch:
+          disc?.policyEpoch ?? snap?.policyEpoch ?? this.snapshot.sessionPolicyEpoch,
         controlEpoch:
-          snap?.controlEpoch ?? this.snapshot.offlineGuard.lastControlEpoch,
+          disc?.controlEpoch ??
+          snap?.controlEpoch ??
+          this.snapshot.offlineGuard.lastControlEpoch,
         isRead: srv.isRead,
         status:
-          snap?.status === 'approved_internal_only'
+          (disc?.status ?? snap?.status) === 'approved_internal_only'
             ? 'approved'
-            : snap?.status === 'invalidated'
+            : (disc?.status ?? snap?.status) === 'invalidated'
               ? 'invalidated'
               : 'pending',
+        approvalReceiptId:
+          disc?.approvalReceiptId ?? snap?.approvalReceiptId ?? null,
         requiresBuyerSignoff: false,
-        updatedAt: srv.createdAt ?? new Date().toISOString(),
+        updatedAt: srv.createdAt ?? disc?.updatedAt ?? new Date().toISOString(),
       });
       if (isDraftSource) seenDraftIds.add(srv.sourceResourceId);
     }
 
-    // P1-2: Discover brand-new pending deliverable drafts (e.g. created on Web) from GET /api/v1/deliverables
+    // P1-2 + Codex P1-05 + Codex P1-06: Discover brand-new deliverable drafts (e.g. created/approved on Web)
+    // NEVER fabricate `inb_${draftId}` — attach ONLY real server inboxId/inboxSourceVersion!
     for (const drf of discoveredDeliverables ?? []) {
       if (seenDraftIds.has(drf.draftId)) continue;
-      if (drf.status !== 'draft_pending_review') continue;
+      if (
+        drf.status !== 'draft_pending_review' &&
+        drf.status !== 'approved_internal_only'
+      ) {
+        continue;
+      }
       seenDraftIds.add(drf.draftId);
+      const matchedInbox = openInboxBySourceId.get(drf.draftId);
+      const realInboxId = matchedInbox?.inboxId ?? drf.inboxId ?? '';
+      const realInboxSourceVersion =
+        matchedInbox?.sourceVersion ?? drf.inboxSourceVersion ?? undefined;
       merged.push({
-        id: `inbox_${drf.draftId}`,
-        inboxId: `inb_${drf.draftId}`,
+        id: realInboxId || `draft_${drf.draftId}`,
+        inboxId: realInboxId,
         tenantId: drf.tenantId,
         projectId: drf.projectId,
         opportunityId: drf.opportunityId,
@@ -510,15 +549,22 @@ export class MobileSessionController {
         targetResourceType: 'deliverable_draft',
         expectedRenderedSha256: drf.renderedSha256,
         title: drf.title,
-        summary: `服务端新生成待审交付件草稿 ${drf.draftId} (v${drf.version})`,
+        summary:
+          drf.status === 'approved_internal_only'
+            ? `服务端已批准交付件 ${drf.draftId} (v${drf.version})`
+            : `服务端新生成待审交付件草稿 ${drf.draftId} (v${drf.version})`,
         actionKind: 'approve',
         version: drf.version,
         draftVersion: drf.version,
-        inboxSourceVersion: 1,
+        ...(realInboxSourceVersion !== undefined
+          ? { inboxSourceVersion: realInboxSourceVersion }
+          : {}),
         policyEpoch: drf.policyEpoch,
         controlEpoch: drf.controlEpoch,
-        isRead: false,
-        status: 'pending',
+        isRead: matchedInbox?.isRead ?? false,
+        status:
+          drf.status === 'approved_internal_only' ? 'approved' : 'pending',
+        approvalReceiptId: drf.approvalReceiptId ?? null,
         requiresBuyerSignoff: false,
         updatedAt: drf.updatedAt ?? new Date().toISOString(),
       });
@@ -901,6 +947,7 @@ export class MobileSessionController {
           this.snapshot.inboxItems,
           result.verifiedTargets ?? [],
           result.serverInboxItems,
+          result.discoveredDeliverables,
         );
         this.emit({
           ...this.snapshot,

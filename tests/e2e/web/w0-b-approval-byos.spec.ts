@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { expect, test, type Page } from '@playwright/test';
+import { Pool } from 'pg';
 import { INTERNAL_SELF_USE_NOTICE } from '@contracts/identity';
 import { authenticateSessionCookie } from './auth-helper';
 
@@ -232,6 +233,39 @@ test.describe('W0-B Regression: Real Server Approval Persistence (R0-01) & Stick
         expectedReceiptId!,
       );
 
+      // Grok P1-10: When running against live PostgreSQL 18, verify the exact displayed receiptId
+      // is durably persisted in PG18 `approval_receipts` and `deliverable_drafts`!
+      const pgUrl = process.env.DATABASE_URL ?? process.env.DATABASE_URL_TEST;
+      if (pgUrl) {
+        const pgPool = new Pool({ connectionString: pgUrl, max: 1 });
+        try {
+          const rcptRes = await pgPool.query<{
+            receipt_id: string;
+            resource_type: string;
+            resource_id: string;
+          }>(
+            `SELECT receipt_id, resource_type, resource_id FROM approval_receipts WHERE receipt_id = $1`,
+            [expectedReceiptId!],
+          );
+          expect(rcptRes.rows).toHaveLength(1);
+          expect(rcptRes.rows[0]!.resource_type).toBe('deliverable_draft');
+          expect(rcptRes.rows[0]!.resource_id).toBe(createdDraftId);
+
+          const drfRes = await pgPool.query<{
+            status: string;
+            approval_receipt_id: string | null;
+          }>(
+            `SELECT status, approval_receipt_id FROM deliverable_drafts WHERE id = $1`,
+            [createdDraftId],
+          );
+          expect(drfRes.rows).toHaveLength(1);
+          expect(drfRes.rows[0]!.status).toBe('approved_internal_only');
+          expect(drfRes.rows[0]!.approval_receipt_id).toBe(expectedReceiptId!);
+        } finally {
+          await pgPool.end();
+        }
+      }
+
       const shotApprovedPath = path.join(tmpDir, '02-approved-persisted.png');
       await page.screenshot({ path: shotApprovedPath, fullPage: false });
       expect(sha256File(shotApprovedPath)).not.toBe(
@@ -253,6 +287,37 @@ test.describe('W0-B Regression: Real Server Approval Persistence (R0-01) & Stick
       await expect(page.getByTestId('approval-server-receipt-id')).toContainText(
         expectedReceiptId!,
       );
+
+      // Grok P1-10: Re-verify after full reload that PG18 still holds the exact receiptId
+      if (pgUrl) {
+        const pgPool = new Pool({ connectionString: pgUrl, max: 1 });
+        try {
+          const rcptRes = await pgPool.query<{
+            receipt_id: string;
+            resource_type: string;
+            resource_id: string;
+          }>(
+            `SELECT receipt_id, resource_type, resource_id FROM approval_receipts WHERE receipt_id = $1`,
+            [expectedReceiptId!],
+          );
+          expect(rcptRes.rows).toHaveLength(1);
+          expect(rcptRes.rows[0]!.resource_type).toBe('deliverable_draft');
+          expect(rcptRes.rows[0]!.resource_id).toBe(createdDraftId);
+
+          const drfRes = await pgPool.query<{
+            status: string;
+            approval_receipt_id: string | null;
+          }>(
+            `SELECT status, approval_receipt_id FROM deliverable_drafts WHERE id = $1`,
+            [createdDraftId],
+          );
+          expect(drfRes.rows).toHaveLength(1);
+          expect(drfRes.rows[0]!.status).toBe('approved_internal_only');
+          expect(drfRes.rows[0]!.approval_receipt_id).toBe(expectedReceiptId!);
+        } finally {
+          await pgPool.end();
+        }
+      }
 
       // Real server download receipt + real server reopen verification
       const dlPromise = page.waitForResponse(

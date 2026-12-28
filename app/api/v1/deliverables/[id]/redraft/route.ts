@@ -17,7 +17,6 @@ import {
   idempotencyKeyRequiredResponse,
   withCorePersistenceTransaction,
 } from '@/http';
-import { getArtifactVault } from '@/artifacts';
 import {
   getDeliverableStore,
   type AuthorizedRevisionIntent,
@@ -186,17 +185,12 @@ export async function POST(
     ...restExtras
   } = body;
 
-  const vault = getArtifactVault();
-  const prevArtifactId = lookup.value.record.artifactId;
-  const prevArtifactSnap = prevArtifactId
-    ? vault.getEntrySnapshot(prevArtifactId)
-    : null;
-
   const currentControlEpoch = runtime.controlPlane.getControlEpoch(
     actor.tenantId,
     lookup.value.record.opportunityId,
   );
 
+  // Commit-Before-Publish: Stage redraft WITHOUT mutating live maps or vault!
   const result = store.redraftDeliverableVersion({
     ...restExtras,
     actor,
@@ -206,6 +200,7 @@ export async function POST(
     revisionNote,
     requiresNewBusinessFacts,
     controlEpoch: currentControlEpoch,
+    stageOnly: true,
   });
 
   if (!result.ok) {
@@ -262,29 +257,63 @@ export async function POST(
     createdAt: new Date().toISOString(),
   };
 
+  let pgReplayedRecord: { status: number; body: Record<string, unknown> } | null =
+    null;
   try {
     await withCorePersistenceTransaction(runtime, async (tx) => {
-      if (prevArtifactId) {
-        const prevEntry = vault.getEntrySnapshot(prevArtifactId);
-        if (prevEntry) await tx.upsertArtifact(prevEntry);
+      const pgRes = await tx.reserveIdempotencyInFlight({
+        tenantId: actor.tenantId,
+        actorId: actor.actorId,
+        scope,
+        idempotencyKey,
+        operationId,
+        paramsHash,
+        expectedVersion: ifMatchVersion,
+      });
+      if (pgRes.kind === 'replay') {
+        pgReplayedRecord = {
+          status: pgRes.record.status,
+          body: pgRes.record.body,
+        };
+        return;
       }
-      await tx.upsertDeliverableDraft(result.draft);
-      await tx.upsertIdempotency(idemRec);
+      await tx.lockReleaseForUpdate(result.draft.record.releaseId);
+      await tx.assertDeliverableDraftMutableForRedraft(id, ifMatchVersion);
+      await tx.upsertDeliverableDraft(result.draft, {
+        stagedArtifactEntry: result.stagedArtifactEntry,
+      });
+      if (result.stagedSupersededArtifactEntry) {
+        await tx.upsertArtifact(result.stagedSupersededArtifactEntry);
+      }
+      await tx.finalizeIdempotency(idemRec);
     });
   } catch (err) {
-    store.restoreDraftSnapshot(result.draft.record.draftId, null);
-    if (result.draft.record.artifactId) {
-      vault.restoreEntrySnapshot(result.draft.record.artifactId, null);
-    }
-    if (prevArtifactId) {
-      vault.restoreEntrySnapshot(prevArtifactId, prevArtifactSnap);
-    }
     releaseInFlight();
     const mapped = mapCorePersistenceErrorToResponse(err, requestId, operationId);
     if (mapped) return mapped;
     throw err;
   }
 
+  if (pgReplayedRecord) {
+    releaseInFlight();
+    const replay = pgReplayedRecord as {
+      status: number;
+      body: Record<string, unknown>;
+    };
+    return NextResponse.json(replay.body, {
+      status: replay.status,
+      headers: {
+        'Cache-Control': 'no-store',
+        'X-Idempotency-Replayed': 'true',
+      },
+    });
+  }
+
+  store.publishRedraftedDraft(
+    result.draft,
+    result.stagedArtifactEntry,
+    result.stagedSupersededArtifactEntry,
+  );
   runtime.recordIdempotency(idemRec);
   return response;
 }
