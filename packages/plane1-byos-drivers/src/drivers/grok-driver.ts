@@ -1,0 +1,1136 @@
+import { ByosDriverError } from '../errors';
+import { NdjsonLineFramer } from '../ndjson-framer';
+import {
+  AsyncEventQueue,
+  DefaultProcessGroupController,
+  assertNoNulBytes,
+  assertSessionFenceActive,
+  probeBinaryVersion,
+  scrubDriverEnvironment,
+  spawnManagedSubprocess,
+} from '../process-runner';
+import {
+  DEFAULT_CLI_VERSION_SPECS,
+  parseCliVersionOutput,
+  satisfiesVersionRange,
+} from '../semver-pin';
+import {
+  INTERNAL_SELF_USE_NOTICE,
+  type AbortTurnResult,
+  type ByosDriver,
+  type ByosResumeTurnRequest,
+  type ByosStreamEvent,
+  type ByosTurnRequest,
+  type ByosUsageSummary,
+  type CliVersionSpec,
+  type DriverCapabilities,
+  type DriverHealthCheckResult,
+  type GrokModelRejectionRecord,
+  type ProbeCapabilitiesOptions,
+  type ProcessGroupController,
+  type ReasoningEffort,
+} from '../types';
+
+export const GROK_DEFAULT_MODEL = 'grok-4.7' as const;
+
+/**
+ * Default hard whitelist: ONLY `grok-4.7` is permitted out-of-the-box.
+ */
+export const GROK_DEFAULT_ALLOWED_MODELS = Object.freeze(['grok-4.7'] as const);
+
+/**
+ * Code-level ceiling of xAI native models that an operator may ever opt into.
+ * Third-party vendor models (`claude-*`, `gpt-*`, `gemini-*`, `composer-*`, `default`, etc.)
+ * can NEVER be placed into this constant table or accepted at runtime.
+ */
+export const GROK_XAI_NATIVE_MODEL_CATALOG = Object.freeze([
+  'grok-4.7',
+  'grok-4.6',
+  'grok-4.5',
+] as const);
+
+const XAI_NATIVE_CATALOG_SET = new Set<string>(GROK_XAI_NATIVE_MODEL_CATALOG);
+
+const THIRD_PARTY_VENDOR_PATTERN =
+  /^(?:claude|gpt|gemini|o1|o3|o4|composer|muse|anthropic|openai|google|bedrock|azure|deepseek|qwen|llama)/i;
+
+const GROK_SESSION_ID_REGEX = /^[A-Za-z0-9][A-Za-z0-9._:-]{3,127}$/;
+
+const FORBIDDEN_EXTRA_FLAG_PREFIXES = [
+  '--model',
+  '-m',
+  '--bedrock',
+  '--agent',
+  '--agents',
+  '--output-format',
+  '--resume',
+  '-r',
+] as const;
+
+function isForbiddenExtraArg(rawArg: string): boolean {
+  const arg = rawArg.trim();
+  if (!arg) return false;
+  const lower = arg.toLowerCase();
+
+  for (const prefix of FORBIDDEN_EXTRA_FLAG_PREFIXES) {
+    if (lower === prefix || lower.startsWith(`${prefix}=`)) {
+      return true;
+    }
+  }
+
+  // Catch attached short flag forms like `-mclaude-opus-5-6` or combined short flags `-pm` / `-mp`
+  if (/^-[A-Za-z0-9]*m/i.test(arg) && !arg.startsWith('--')) {
+    return true;
+  }
+  if (/^-[A-Za-z0-9]*r/i.test(arg) && !arg.startsWith('--')) {
+    return true;
+  }
+
+  return false;
+}
+
+export function validateGrokAllowlistConfiguration(
+  allowedModels: readonly string[],
+): readonly string[] {
+  if (!Array.isArray(allowedModels) || allowedModels.length === 0) {
+    throw new ByosDriverError(
+      'ERR_GROK_ALLOWLIST_VIOLATION',
+      'Grok driver allowedModels must be a non-empty subset of xAI native models',
+      { driverId: 'grok', httpStatus: 403 },
+    );
+  }
+
+  const normalized: string[] = [];
+  for (const raw of allowedModels) {
+    const model = raw.trim();
+    if (!XAI_NATIVE_CATALOG_SET.has(model)) {
+      throw new ByosDriverError(
+        'ERR_GROK_ALLOWLIST_VIOLATION',
+        `Refusing to register non-xAI or unauthorized model "${model}" in Grok hard whitelist (xAI ceiling: ${GROK_XAI_NATIVE_MODEL_CATALOG.join(', ')})`,
+        {
+          driverId: 'grok',
+          httpStatus: 403,
+          details: {
+            rejectedModel: model,
+            xaiNativeCatalog: [...GROK_XAI_NATIVE_MODEL_CATALOG],
+          },
+        },
+      );
+    }
+    if (!normalized.includes(model)) {
+      normalized.push(model);
+    }
+  }
+
+  return Object.freeze(normalized);
+}
+
+export function assertGrokModelAndArgsAllowed(params: {
+  readonly requestedModel?: string;
+  readonly allowedModels: readonly string[];
+  readonly extraArgs?: readonly string[];
+  readonly runId: string;
+  readonly sessionId?: string;
+  readonly onRejected?: (record: GrokModelRejectionRecord) => void;
+}): { readonly model: string; readonly validatedExtraArgs: readonly string[] } {
+  const effectiveModel =
+    params.requestedModel === undefined
+      ? GROK_DEFAULT_MODEL
+      : params.requestedModel.trim();
+
+  assertNoNulBytes(effectiveModel, 'grok model', 'grok');
+
+  const activeSet = new Set(params.allowedModels);
+  if (!effectiveModel || !activeSet.has(effectiveModel)) {
+    const isThirdParty = THIRD_PARTY_VENDOR_PATTERN.test(effectiveModel);
+    const record: GrokModelRejectionRecord = {
+      event: 'grok_model_rejected',
+      code: 'ERR_GROK_MODEL_FORBIDDEN',
+      rejectionKind: isThirdParty
+        ? 'third_party_model_blocked'
+        : 'model_not_in_whitelist',
+      requestedModel: effectiveModel || '<empty>',
+      allowedModels: [...params.allowedModels],
+      runId: params.runId,
+      sessionId: params.sessionId,
+      timestamp: new Date().toISOString(),
+      reason: isThirdParty
+        ? `Third-party paid model "${effectiveModel}" is hard-blocked on grok CLI to prevent external billing`
+        : `Model "${effectiveModel || '<empty>'}" is not in Grok xAI whitelist [${params.allowedModels.join(', ')}]`,
+    };
+    params.onRejected?.(record);
+    throw new ByosDriverError('ERR_GROK_MODEL_FORBIDDEN', record.reason, {
+      driverId: 'grok',
+      httpStatus: 403,
+      details: { rejectionRecord: record },
+    });
+  }
+
+  const validatedExtraArgs: string[] = [];
+  if (params.extraArgs) {
+    for (const rawArg of params.extraArgs) {
+      assertNoNulBytes(rawArg, 'grok extraArg', 'grok');
+      if (isForbiddenExtraArg(rawArg)) {
+        const record: GrokModelRejectionRecord = {
+          event: 'grok_model_rejected',
+          code: 'ERR_GROK_MODEL_FORBIDDEN',
+          rejectionKind: 'extra_args_model_injection',
+          requestedModel: effectiveModel,
+          rejectedArg: rawArg,
+          allowedModels: [...params.allowedModels],
+          runId: params.runId,
+          sessionId: params.sessionId,
+          timestamp: new Date().toISOString(),
+          reason: `Forbidden extraArgs flag "${rawArg}" blocked before spawn (prevents --model/-m or channel override bypass)`,
+        };
+        params.onRejected?.(record);
+        throw new ByosDriverError('ERR_GROK_MODEL_FORBIDDEN', record.reason, {
+          driverId: 'grok',
+          httpStatus: 403,
+          details: { rejectionRecord: record },
+        });
+      }
+      validatedExtraArgs.push(rawArg);
+    }
+  }
+
+  return { model: effectiveModel, validatedExtraArgs };
+}
+
+export function buildGrokExecArgs(params: {
+  readonly model: string;
+  readonly sessionId?: string;
+  readonly effort?: ReasoningEffort;
+  readonly cwd?: string;
+  readonly includePartialMessages?: boolean;
+  readonly disableSubagents?: boolean;
+  readonly sandboxProfile?: string;
+  readonly extraArgs?: readonly string[];
+}): string[] {
+  const args: string[] = ['-p', '--output-format', 'stream-json'];
+
+  if (params.sessionId !== undefined) {
+    assertNoNulBytes(params.sessionId, 'grok sessionId', 'grok');
+    const trimmedSession = params.sessionId.trim();
+    if (!GROK_SESSION_ID_REGEX.test(trimmedSession)) {
+      throw new ByosDriverError(
+        'ERR_GROK_SESSION_ID_INVALID',
+        `Invalid grok resume sessionId "${trimmedSession}"`,
+        { driverId: 'grok', httpStatus: 422 },
+      );
+    }
+    args.push('-r', trimmedSession);
+  }
+
+  args.push('--model', params.model);
+
+  if (params.effort) {
+    args.push('--reasoning-effort', params.effort);
+  }
+  if (params.cwd) {
+    assertNoNulBytes(params.cwd, 'grok cwd', 'grok');
+    args.push('--cwd', params.cwd);
+  }
+  if (params.includePartialMessages !== false) {
+    args.push('--include-partial-messages');
+  }
+  if (params.disableSubagents !== false) {
+    args.push('--no-subagents');
+  }
+  if (params.sandboxProfile) {
+    assertNoNulBytes(params.sandboxProfile, 'grok sandboxProfile', 'grok');
+    args.push('--sandbox', params.sandboxProfile);
+  }
+  if (params.extraArgs && params.extraArgs.length > 0) {
+    args.push(...params.extraArgs);
+  }
+
+  return args;
+}
+
+export interface GrokDriverOptions {
+  readonly binaryPath?: string;
+  readonly allowedModels?: readonly string[];
+  readonly defaultTimeoutMs?: number;
+  readonly maxLineBytes?: number;
+  readonly versionSpec?: CliVersionSpec;
+  readonly processGroupController?: ProcessGroupController;
+  readonly onModelRejected?: (record: GrokModelRejectionRecord) => void;
+  readonly maxRejectionLogs?: number;
+}
+
+interface ParsedGrokFrame {
+  readonly kind:
+    | 'system_init'
+    | 'text_delta'
+    | 'reasoning_delta'
+    | 'assistant_message'
+    | 'tool_call'
+    | 'tool_result'
+    | 'result'
+    | 'error';
+  readonly sessionId?: string;
+  readonly reportedModelId?: string;
+  readonly delta?: string;
+  readonly finalText?: string;
+  readonly callId?: string;
+  readonly toolName?: string;
+  readonly input?: unknown;
+  readonly output?: unknown;
+  readonly isError?: boolean;
+  readonly usage?: ByosUsageSummary;
+  readonly errorMessage?: string;
+}
+
+function readGrokUsage(raw: unknown): ByosUsageSummary | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const obj = raw as Record<string, unknown>;
+  const inputTokens =
+    typeof obj.input_tokens === 'number'
+      ? obj.input_tokens
+      : typeof obj.prompt_tokens === 'number'
+        ? obj.prompt_tokens
+        : null;
+  const outputTokens =
+    typeof obj.output_tokens === 'number'
+      ? obj.output_tokens
+      : typeof obj.completion_tokens === 'number'
+        ? obj.completion_tokens
+        : null;
+  const cachedInputTokens =
+    typeof obj.cache_read_input_tokens === 'number'
+      ? obj.cache_read_input_tokens
+      : typeof obj.cached_input_tokens === 'number'
+        ? obj.cached_input_tokens
+        : null;
+  if (inputTokens === null && outputTokens === null) return undefined;
+  return {
+    inputTokens,
+    outputTokens,
+    cachedInputTokens,
+    totalTokens:
+      inputTokens !== null && outputTokens !== null
+        ? inputTokens + outputTokens
+        : null,
+  };
+}
+
+export function parseGrokStreamJsonFrame(line: string): ParsedGrokFrame {
+  let raw: unknown;
+  try {
+    raw = JSON.parse(line);
+  } catch (err) {
+    throw new ByosDriverError(
+      'ERR_PROTOCOL_MALFORMED_JSON',
+      `Malformed NDJSON line from grok stream-json: ${line.slice(0, 120)}`,
+      { driverId: 'grok', httpStatus: 502, cause: err },
+    );
+  }
+
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new ByosDriverError(
+      'ERR_PROTOCOL_UNKNOWN_EVENT',
+      'Expected JSON object frame from grok stream-json',
+      { driverId: 'grok', httpStatus: 502 },
+    );
+  }
+
+  const obj = raw as Record<string, unknown>;
+  const protocolVersion = obj.protocol_version ?? obj.schema_version;
+  if (typeof protocolVersion === 'number' && protocolVersion > 1) {
+    throw new ByosDriverError(
+      'ERR_PROTOCOL_VERSION_DRIFT',
+      `Unsupported grok stream-json protocol_version=${protocolVersion} (expected <= 1)`,
+      {
+        driverId: 'grok',
+        httpStatus: 502,
+        details: { protocolVersion },
+      },
+    );
+  }
+
+  const type = typeof obj.type === 'string' ? obj.type : '';
+  if (!type) {
+    throw new ByosDriverError(
+      'ERR_PROTOCOL_UNKNOWN_EVENT',
+      'Missing "type" field in grok stream-json frame',
+      { driverId: 'grok', httpStatus: 502 },
+    );
+  }
+
+  const sessionId =
+    typeof obj.session_id === 'string'
+      ? obj.session_id
+      : typeof obj.sessionId === 'string'
+        ? obj.sessionId
+        : undefined;
+
+  if (type === 'system') {
+    return {
+      kind: 'system_init',
+      sessionId,
+      reportedModelId: typeof obj.model === 'string' ? obj.model : undefined,
+    };
+  }
+
+  if (type === 'text_delta') {
+    return {
+      kind: 'text_delta',
+      sessionId,
+      delta: typeof obj.delta === 'string' ? obj.delta : '',
+    };
+  }
+
+  if (type === 'thinking_delta' || type === 'reasoning_delta') {
+    return {
+      kind: 'reasoning_delta',
+      sessionId,
+      delta: typeof obj.delta === 'string' ? obj.delta : '',
+    };
+  }
+
+  if (type === 'stream_event') {
+    const inner =
+      obj.event && typeof obj.event === 'object'
+        ? (obj.event as Record<string, unknown>)
+        : null;
+    const deltaObj =
+      inner?.delta && typeof inner.delta === 'object'
+        ? (inner.delta as Record<string, unknown>)
+        : null;
+    const deltaType = typeof deltaObj?.type === 'string' ? deltaObj.type : '';
+    if (deltaType === 'text_delta' && typeof deltaObj?.text === 'string') {
+      return {
+        kind: 'text_delta',
+        sessionId,
+        delta: deltaObj.text,
+      };
+    }
+    if (
+      (deltaType === 'thinking_delta' || deltaType === 'reasoning_delta') &&
+      typeof deltaObj?.thinking === 'string'
+    ) {
+      return {
+        kind: 'reasoning_delta',
+        sessionId,
+        delta: deltaObj.thinking,
+      };
+    }
+    return {
+      kind: 'text_delta',
+      sessionId,
+      delta: '',
+    };
+  }
+
+  if (type === 'assistant') {
+    const message =
+      obj.message && typeof obj.message === 'object'
+        ? (obj.message as Record<string, unknown>)
+        : null;
+    let text = '';
+    if (Array.isArray(message?.content)) {
+      for (const block of message.content) {
+        if (
+          block &&
+          typeof block === 'object' &&
+          (block as Record<string, unknown>).type === 'text' &&
+          typeof (block as Record<string, unknown>).text === 'string'
+        ) {
+          text += String((block as Record<string, unknown>).text);
+        }
+      }
+    } else if (typeof obj.text === 'string') {
+      text = obj.text;
+    }
+    return {
+      kind: 'assistant_message',
+      sessionId,
+      reportedModelId: typeof obj.model === 'string' ? obj.model : undefined,
+      finalText: text,
+    };
+  }
+
+  if (type === 'tool_call') {
+    const subtype = typeof obj.subtype === 'string' ? obj.subtype : 'started';
+    const callId =
+      typeof obj.call_id === 'string'
+        ? obj.call_id
+        : typeof obj.id === 'string'
+          ? obj.id
+          : `grok_call_${Date.now()}`;
+    const toolObj =
+      obj.tool_call && typeof obj.tool_call === 'object'
+        ? (obj.tool_call as Record<string, unknown>)
+        : obj;
+    const toolName =
+      typeof toolObj.name === 'string'
+        ? toolObj.name
+        : typeof obj.tool_name === 'string'
+          ? obj.tool_name
+          : 'grok_tool';
+    if (subtype === 'completed') {
+      return {
+        kind: 'tool_result',
+        sessionId,
+        callId,
+        toolName,
+        output: toolObj.result ?? toolObj.output,
+        isError: Boolean(toolObj.is_error ?? obj.is_error),
+      };
+    }
+    return {
+      kind: 'tool_call',
+      sessionId,
+      callId,
+      toolName,
+      input: toolObj.arguments ?? toolObj.input,
+    };
+  }
+
+  if (type === 'tool_result') {
+    return {
+      kind: 'tool_result',
+      sessionId,
+      callId:
+        typeof obj.call_id === 'string'
+          ? obj.call_id
+          : `grok_call_${Date.now()}`,
+      toolName:
+        typeof obj.tool_name === 'string' ? obj.tool_name : undefined,
+      output: obj.output ?? obj.result,
+      isError: Boolean(obj.is_error),
+    };
+  }
+
+  if (type === 'result') {
+    const isError =
+      obj.is_error === true ||
+      (typeof obj.subtype === 'string' &&
+        obj.subtype.toLowerCase() === 'error');
+    if (isError) {
+      return {
+        kind: 'error',
+        sessionId,
+        errorMessage:
+          typeof obj.error === 'string'
+            ? obj.error
+            : typeof obj.result === 'string'
+              ? obj.result
+              : 'grok stream-json returned terminal error result',
+      };
+    }
+    return {
+      kind: 'result',
+      sessionId,
+      reportedModelId: typeof obj.model === 'string' ? obj.model : undefined,
+      finalText: typeof obj.result === 'string' ? obj.result : undefined,
+      usage: readGrokUsage(obj.usage),
+    };
+  }
+
+  if (type === 'error') {
+    const errObj =
+      obj.error && typeof obj.error === 'object'
+        ? (obj.error as Record<string, unknown>)
+        : null;
+    return {
+      kind: 'error',
+      sessionId,
+      errorMessage:
+        typeof errObj?.message === 'string'
+          ? errObj.message
+          : typeof obj.message === 'string'
+            ? obj.message
+            : 'grok stream-json emitted error event',
+    };
+  }
+
+  throw new ByosDriverError(
+    'ERR_PROTOCOL_UNKNOWN_EVENT',
+    `Unsupported grok stream-json event type "${type}"`,
+    { driverId: 'grok', httpStatus: 502, details: { type } },
+  );
+}
+
+/**
+ * R1-03: Grok Strict Whitelist BYOS Driver.
+ *
+ * Code-level anti-cash-billing lock:
+ * - Default allowlist permits ONLY `grok-4.7`.
+ * - Any third-party model (`claude-*`, `gpt-*`, `gemini-*`, unknown ID) or
+ *   `extraArgs` `--model`/`-m` override attempt is blocked BEFORE spawn with
+ *   `ERR_GROK_MODEL_FORBIDDEN` and recorded in structured rejection logs.
+ */
+export class GrokByosDriver implements ByosDriver {
+  readonly driverId = 'grok' as const;
+  readonly versionSpec: CliVersionSpec;
+  readonly allowedModels: readonly string[];
+
+  private readonly binaryPath: string;
+  private readonly defaultTimeoutMs: number;
+  private readonly maxLineBytes?: number;
+  private readonly processGroupController: ProcessGroupController;
+  private readonly onModelRejected?: (record: GrokModelRejectionRecord) => void;
+  private readonly maxRejectionLogs: number;
+  private readonly rejectionLogs: GrokModelRejectionRecord[] = [];
+  private readonly activeAbortHandlers = new Map<
+    string,
+    (reason: string) => Promise<void>
+  >();
+
+  constructor(options?: GrokDriverOptions) {
+    this.binaryPath = options?.binaryPath ?? 'grok';
+    this.allowedModels = validateGrokAllowlistConfiguration(
+      options?.allowedModels ?? GROK_DEFAULT_ALLOWED_MODELS,
+    );
+    this.defaultTimeoutMs = options?.defaultTimeoutMs ?? 120_000;
+    this.maxLineBytes = options?.maxLineBytes;
+    this.versionSpec = options?.versionSpec ?? DEFAULT_CLI_VERSION_SPECS.grok;
+    this.processGroupController =
+      options?.processGroupController ?? new DefaultProcessGroupController();
+    this.onModelRejected = options?.onModelRejected;
+    this.maxRejectionLogs = options?.maxRejectionLogs ?? 200;
+  }
+
+  getRejectionLogs(): readonly GrokModelRejectionRecord[] {
+    return [...this.rejectionLogs];
+  }
+
+  private recordRejection(record: GrokModelRejectionRecord): void {
+    this.rejectionLogs.push(record);
+    if (this.rejectionLogs.length > this.maxRejectionLogs) {
+      this.rejectionLogs.shift();
+    }
+    this.onModelRejected?.(record);
+  }
+
+  async probeCapabilities(
+    options?: ProbeCapabilitiesOptions,
+  ): Promise<DriverCapabilities> {
+    const probedAt = new Date().toISOString();
+    const probe = await probeBinaryVersion({
+      driverId: 'grok',
+      binaryPath: this.binaryPath,
+      args: ['--version'],
+      timeoutMs: options?.timeoutMs ?? 5_000,
+      sourceEnv: options?.sourceEnv,
+    });
+
+    const versionRaw = probe.available
+      ? (probe.stdout.trim() || probe.stderr.trim() || null)
+      : null;
+    const parsedVersion = versionRaw
+      ? parseCliVersionOutput('grok', versionRaw)
+      : null;
+    const versionSupported = parsedVersion
+      ? satisfiesVersionRange(parsedVersion, this.versionSpec.supportedVersionRange)
+      : false;
+
+    return {
+      driverId: 'grok',
+      binaryPath: this.binaryPath,
+      available: probe.available,
+      versionRaw,
+      parsedVersion,
+      versionSupported,
+      supportedVersionRange: this.versionSpec.supportedVersionRange,
+      pinnedBaseline: this.versionSpec.pinnedBaseline,
+      protocols: this.versionSpec.supportedProtocols,
+      supportsResume: true,
+      supportedModels: [...this.allowedModels],
+      errorCode: !probe.available
+        ? 'ERR_CLI_BINARY_UNAVAILABLE'
+        : !versionSupported
+          ? 'ERR_CLI_VERSION_UNSUPPORTED'
+          : null,
+      errorMessage: !probe.available
+        ? probe.errorMessage ?? 'grok CLI binary unavailable'
+        : !versionSupported
+          ? `grok version "${versionRaw ?? 'unknown'}" outside pinned range ${this.versionSpec.supportedVersionRange}`
+          : null,
+      probedAt,
+    };
+  }
+
+  async healthCheck(
+    options?: ProbeCapabilitiesOptions,
+  ): Promise<DriverHealthCheckResult> {
+    const cap = await this.probeCapabilities(options);
+    const healthy = cap.available && cap.versionSupported;
+    return {
+      driverId: 'grok',
+      healthy,
+      circuitState: 'closed',
+      versionSupported: cap.versionSupported,
+      versionRaw: cap.versionRaw,
+      activeRunCount: this.activeAbortHandlers.size,
+      errorCode: cap.errorCode ?? null,
+      message: healthy
+        ? `grok CLI ${cap.versionRaw} ready (whitelist: ${this.allowedModels.join(', ')})`
+        : cap.errorMessage ?? 'grok CLI unhealthy',
+      checkedAt: cap.probedAt,
+    };
+  }
+
+  async abortTurn(
+    runId: string,
+    reason = 'caller_requested_abort',
+  ): Promise<AbortTurnResult> {
+    const handler = this.activeAbortHandlers.get(runId);
+    if (!handler) {
+      return {
+        driverId: 'grok',
+        runId,
+        aborted: false,
+        reason: 'run_not_active',
+        abortedAt: new Date().toISOString(),
+      };
+    }
+    await handler(reason);
+    return {
+      driverId: 'grok',
+      runId,
+      aborted: true,
+      reason,
+      abortedAt: new Date().toISOString(),
+    };
+  }
+
+  runTurn(request: ByosTurnRequest): AsyncIterable<ByosStreamEvent> {
+    return this.executeTurnInternal(request, undefined);
+  }
+
+  resumeTurn(request: ByosResumeTurnRequest): AsyncIterable<ByosStreamEvent> {
+    return this.executeTurnInternal(request, request.sessionId);
+  }
+
+  private async *executeTurnInternal(
+    request: ByosTurnRequest,
+    resumeSessionId: string | undefined,
+  ): AsyncGenerator<ByosStreamEvent> {
+    assertNoNulBytes(request.prompt, 'grok prompt', 'grok');
+    assertSessionFenceActive('grok', request.sessionFence);
+
+    // R1-03 Code-Level Hard Whitelist Check BEFORE spawn!
+    const { model, validatedExtraArgs } = assertGrokModelAndArgsAllowed({
+      requestedModel: request.model,
+      allowedModels: this.allowedModels,
+      extraArgs: request.grok?.extraArgs,
+      runId: request.runId,
+      sessionId: resumeSessionId,
+      onRejected: (rec) => this.recordRejection(rec),
+    });
+
+    const cwd = request.cwd ?? process.cwd();
+    const args = buildGrokExecArgs({
+      model,
+      sessionId: resumeSessionId,
+      effort: request.grok?.effort,
+      cwd,
+      includePartialMessages: request.grok?.includePartialMessages,
+      disableSubagents: request.grok?.disableSubagents,
+      sandboxProfile: request.grok?.sandboxProfile,
+      extraArgs: validatedExtraArgs,
+    });
+
+    const timeoutMs = request.timeoutMs ?? this.defaultTimeoutMs;
+    const { env } = scrubDriverEnvironment(request.sourceEnv ?? process.env);
+    const controller =
+      request.processGroupController ?? this.processGroupController;
+
+    let sequence = 0;
+    const nextSeq = () => {
+      sequence += 1;
+      return sequence;
+    };
+
+    let settled = false;
+    let terminalReceived = false;
+    let sessionStartedEmitted = false;
+    let activeSessionId: string | null = resumeSessionId ?? null;
+    let reportedModelId: string | null = null;
+    let streamedText = '';
+    let finalResponseText: string | null = null;
+    let latestUsage: ByosUsageSummary = {
+      inputTokens: null,
+      outputTokens: null,
+      cachedInputTokens: null,
+      totalTokens: null,
+    };
+
+    let terminateFn: ((reason: string) => Promise<void>) | null = null;
+    const queue = new AsyncEventQueue<ByosStreamEvent>(async () => {
+      if (!settled && terminateFn) {
+        await terminateFn('consumer_closed');
+      }
+    });
+
+    const failOnce = (err: ByosDriverError) => {
+      if (settled) return;
+      settled = true;
+      queue.push({
+        type: 'error',
+        driverId: 'grok',
+        runId: request.runId,
+        sequence: nextSeq(),
+        timestamp: new Date().toISOString(),
+        sessionId: activeSessionId,
+        protocol: 'stream-json',
+        code: err.code,
+        message: err.message,
+        recoverable: false,
+      });
+      queue.fail(err);
+    };
+
+    const proc = spawnManagedSubprocess({
+      driverId: 'grok',
+      runId: request.runId,
+      binaryPath: this.binaryPath,
+      args,
+      cwd,
+      env,
+      sessionId: resumeSessionId,
+      timeoutMs,
+      abortSignal: request.abortSignal,
+      sessionFence: request.sessionFence,
+      processGroupController: controller,
+      onFatalInterrupt: (err) => {
+        failOnce(err);
+      },
+    });
+    terminateFn = proc.terminate;
+
+    this.activeAbortHandlers.set(request.runId, async (reason: string) => {
+      const err = new ByosDriverError(
+        'ERR_PROCESS_ABORTED',
+        `grok turn "${request.runId}" aborted (${reason})`,
+        { driverId: 'grok', httpStatus: 409, details: { reason } },
+      );
+      failOnce(err);
+      await proc.terminate(reason);
+    });
+
+    const verifyUpstreamReportedModel = (candidate: string | undefined) => {
+      if (!candidate) return;
+      const trimmed = candidate.trim();
+      if (!this.allowedModels.includes(trimmed)) {
+        const record: GrokModelRejectionRecord = {
+          event: 'grok_model_rejected',
+          code: 'ERR_GROK_MODEL_FORBIDDEN',
+          rejectionKind: 'upstream_reported_forbidden_model',
+          requestedModel: trimmed,
+          allowedModels: [...this.allowedModels],
+          runId: request.runId,
+          sessionId: activeSessionId ?? undefined,
+          timestamp: new Date().toISOString(),
+          reason: `Upstream grok CLI reported unauthorized model "${trimmed}" outside whitelist [${this.allowedModels.join(', ')}]`,
+        };
+        this.recordRejection(record);
+        const err = new ByosDriverError('ERR_GROK_MODEL_FORBIDDEN', record.reason, {
+          driverId: 'grok',
+          httpStatus: 403,
+          details: { rejectionRecord: record },
+        });
+        failOnce(err);
+        void proc.terminate('upstream_forbidden_model');
+      }
+    };
+
+    const emitSessionStartedIfNeeded = () => {
+      if (sessionStartedEmitted) return;
+      sessionStartedEmitted = true;
+      queue.push({
+        type: 'session_started',
+        driverId: 'grok',
+        runId: request.runId,
+        sequence: nextSeq(),
+        timestamp: new Date().toISOString(),
+        sessionId: activeSessionId,
+        protocol: 'stream-json',
+        modelId: model,
+        reportedModelId,
+        executionMode: 'byos_internal_self_use',
+        internalSelfUseNotice: INTERNAL_SELF_USE_NOTICE,
+      });
+    };
+
+    const framer = new NdjsonLineFramer({
+      driverId: 'grok',
+      maxLineBytes: this.maxLineBytes,
+    });
+    let stderrText = '';
+
+    const handleLine = (line: string) => {
+      if (settled) return;
+      const frame = parseGrokStreamJsonFrame(line);
+
+      if (frame.sessionId) {
+        activeSessionId = frame.sessionId;
+      }
+      if (frame.reportedModelId) {
+        verifyUpstreamReportedModel(frame.reportedModelId);
+        if (settled) return;
+        reportedModelId = frame.reportedModelId;
+      }
+
+      if (frame.kind === 'system_init') {
+        emitSessionStartedIfNeeded();
+        return;
+      }
+
+      emitSessionStartedIfNeeded();
+
+      if (terminalReceived) {
+        const err = new ByosDriverError(
+          'ERR_PROTOCOL_CONTRADICTORY_TERMINAL',
+          'grok stream-json emitted an unexpected frame after terminal result',
+          { driverId: 'grok', httpStatus: 502 },
+        );
+        failOnce(err);
+        void proc.terminate('contradictory_terminal');
+        return;
+      }
+
+      switch (frame.kind) {
+        case 'text_delta': {
+          if (frame.delta) {
+            streamedText += frame.delta;
+            queue.push({
+              type: 'text_delta',
+              driverId: 'grok',
+              runId: request.runId,
+              sequence: nextSeq(),
+              timestamp: new Date().toISOString(),
+              sessionId: activeSessionId,
+              protocol: 'stream-json',
+              delta: frame.delta,
+            });
+          }
+          break;
+        }
+        case 'reasoning_delta': {
+          if (frame.delta) {
+            queue.push({
+              type: 'reasoning_delta',
+              driverId: 'grok',
+              runId: request.runId,
+              sequence: nextSeq(),
+              timestamp: new Date().toISOString(),
+              sessionId: activeSessionId,
+              protocol: 'stream-json',
+              delta: frame.delta,
+            });
+          }
+          break;
+        }
+        case 'assistant_message': {
+          const text = frame.finalText ?? '';
+          if (text) {
+            finalResponseText = text;
+            if (streamedText.length === 0) {
+              queue.push({
+                type: 'text_delta',
+                driverId: 'grok',
+                runId: request.runId,
+                sequence: nextSeq(),
+                timestamp: new Date().toISOString(),
+                sessionId: activeSessionId,
+                protocol: 'stream-json',
+                delta: text,
+              });
+            }
+          }
+          break;
+        }
+        case 'tool_call': {
+          queue.push({
+            type: 'tool_call',
+            driverId: 'grok',
+            runId: request.runId,
+            sequence: nextSeq(),
+            timestamp: new Date().toISOString(),
+            sessionId: activeSessionId,
+            protocol: 'stream-json',
+            callId: frame.callId ?? `grok_call_${nextSeq()}`,
+            toolName: frame.toolName ?? 'grok_tool',
+            input: frame.input,
+            status: 'started',
+          });
+          break;
+        }
+        case 'tool_result': {
+          queue.push({
+            type: 'tool_result',
+            driverId: 'grok',
+            runId: request.runId,
+            sequence: nextSeq(),
+            timestamp: new Date().toISOString(),
+            sessionId: activeSessionId,
+            protocol: 'stream-json',
+            callId: frame.callId ?? `grok_call_${nextSeq()}`,
+            toolName: frame.toolName,
+            output: frame.output,
+            isError: Boolean(frame.isError),
+          });
+          break;
+        }
+        case 'result': {
+          terminalReceived = true;
+          if (frame.usage) {
+            latestUsage = frame.usage;
+            queue.push({
+              type: 'usage',
+              driverId: 'grok',
+              runId: request.runId,
+              sequence: nextSeq(),
+              timestamp: new Date().toISOString(),
+              sessionId: activeSessionId,
+              protocol: 'stream-json',
+              usage: frame.usage,
+            });
+          }
+          if (frame.finalText !== undefined) {
+            finalResponseText = frame.finalText;
+          }
+          break;
+        }
+        case 'error': {
+          terminalReceived = true;
+          const err = new ByosDriverError(
+            'ERR_PROCESS_NON_ZERO_EXIT',
+            frame.errorMessage ?? 'grok emitted terminal error frame',
+            { driverId: 'grok', httpStatus: 502 },
+          );
+          failOnce(err);
+          void proc.terminate('terminal_error');
+          break;
+        }
+      }
+    };
+
+    proc.child.stdout?.on('data', (chunk: Buffer) => {
+      if (settled) return;
+      try {
+        assertSessionFenceActive('grok', request.sessionFence);
+        for (const line of framer.push(chunk)) {
+          handleLine(line);
+          if (settled) break;
+        }
+      } catch (err) {
+        const mapped =
+          err instanceof ByosDriverError
+            ? err
+            : new ByosDriverError(
+                'ERR_PROTOCOL_MALFORMED_JSON',
+                err instanceof Error ? err.message : String(err),
+                { driverId: 'grok', httpStatus: 502, cause: err },
+              );
+        failOnce(mapped);
+        void proc.terminate('protocol_error');
+      }
+    });
+
+    proc.child.stderr?.on('data', (chunk: Buffer) => {
+      if (stderrText.length < 32 * 1024) {
+        stderrText += chunk.toString('utf8');
+      }
+    });
+
+    proc.child.once('error', (err) => {
+      proc.cleanup();
+      this.activeAbortHandlers.delete(request.runId);
+      failOnce(
+        new ByosDriverError(
+          'ERR_PROCESS_SPAWN_FAILED',
+          `grok subprocess error: ${err.message}`,
+          { driverId: 'grok', httpStatus: 503, cause: err },
+        ),
+      );
+    });
+
+    proc.child.once('close', (code) => {
+      proc.cleanup();
+      this.activeAbortHandlers.delete(request.runId);
+      if (settled) return;
+
+      try {
+        for (const line of framer.flush()) {
+          handleLine(line);
+          if (settled) return;
+        }
+      } catch (err) {
+        const mapped =
+          err instanceof ByosDriverError
+            ? err
+            : new ByosDriverError(
+                'ERR_PROTOCOL_MALFORMED_JSON',
+                err instanceof Error ? err.message : String(err),
+                { driverId: 'grok', httpStatus: 502, cause: err },
+              );
+        failOnce(mapped);
+        return;
+      }
+
+      const exitCode = code ?? -1;
+      if (exitCode !== 0) {
+        failOnce(
+          new ByosDriverError(
+            'ERR_PROCESS_NON_ZERO_EXIT',
+            `grok exited with non-zero code ${exitCode}${stderrText.trim() ? `: ${stderrText.trim().slice(0, 200)}` : ''}`,
+            { driverId: 'grok', httpStatus: 502, details: { exitCode } },
+          ),
+        );
+        return;
+      }
+
+      if (!terminalReceived) {
+        failOnce(
+          new ByosDriverError(
+            'ERR_PROTOCOL_INCOMPLETE_STREAM',
+            'grok stream-json closed without emitting a terminal result frame',
+            { driverId: 'grok', httpStatus: 502 },
+          ),
+        );
+        return;
+      }
+
+      settled = true;
+      queue.push({
+        type: 'turn_completed',
+        driverId: 'grok',
+        runId: request.runId,
+        sequence: nextSeq(),
+        timestamp: new Date().toISOString(),
+        sessionId: activeSessionId,
+        protocol: 'stream-json',
+        finalText: finalResponseText ?? streamedText,
+        exitCode: 0,
+        durationMs: Date.now() - proc.startedAtMs,
+        modelId: model,
+        reportedModelId,
+        usage: latestUsage,
+        executionMode: 'byos_internal_self_use',
+        internalSelfUseNotice: INTERNAL_SELF_USE_NOTICE,
+      });
+      queue.end();
+    });
+
+    if (proc.child.stdin) {
+      proc.child.stdin.on('error', () => {
+        // Handled cleanly via close/error lifecycle
+      });
+      proc.child.stdin.write(request.prompt);
+      proc.child.stdin.end();
+    }
+
+    try {
+      for await (const event of queue) {
+        yield event;
+      }
+    } finally {
+      this.activeAbortHandlers.delete(request.runId);
+    }
+  }
+}
