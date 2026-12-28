@@ -1,28 +1,33 @@
 import { NextResponse } from 'next/server';
 import { z } from 'zod';
+import { Sha256HexSchema } from '@contracts/identity';
 import {
   apiErrorResponse,
   apiSuccessResponse,
   buildDefaultMeta,
   computeCanonicalParamsHash,
   createRequestId,
+  ensureCoreStateHydratedFromPg,
   extractIdempotencyKey,
   extractOperationId,
   getRuntimeState,
+  persistIdempotencyToPg,
   requireAuthContext,
   idempotencyKeyRequiredResponse,
 } from '@/http';
 import { getArtifactVault } from '@/artifacts';
 import { getDeliverableStore } from '@/domain/marketing';
+import { constantTimeSha256Equals } from '@/domain/releases';
 
 export const dynamic = 'force-dynamic';
 
 const VerifyReopenBodySchema = z.object({
   operationId: z.string().min(6).max(128).optional(),
   releaseId: z.string().min(6).max(128),
-  serverReleaseReceiptId: z.string().min(6).max(128),
+  serverReleaseReceiptId: z.string().min(6).max(128).optional(),
   reopenedContentUtf8: z.string().optional(),
   reopenedContentBase64: z.string().optional(),
+  reopenedSha256: Sha256HexSchema.optional(),
 });
 
 export async function POST(
@@ -31,13 +36,14 @@ export async function POST(
 ) {
   const requestId = createRequestId(request);
   const runtime = getRuntimeState();
+  await ensureCoreStateHydratedFromPg(runtime);
   const auth = requireAuthContext(request, requestId, runtime);
   if (!auth.ok) return auth.response;
 
   getDeliverableStore();
   const vault = getArtifactVault();
   const { id } = await context.params;
-  const { actor } = auth.context;
+  const { actor, session } = auth.context;
 
   let rawBody: unknown;
   try {
@@ -72,9 +78,10 @@ export async function POST(
   const paramsHash = computeCanonicalParamsHash({
     artifactId: id,
     releaseId: body.releaseId,
-    serverReleaseReceiptId: body.serverReleaseReceiptId,
+    serverReleaseReceiptId: body.serverReleaseReceiptId ?? null,
     reopenedContentUtf8: body.reopenedContentUtf8 ?? null,
     reopenedContentBase64: body.reopenedContentBase64 ?? null,
+    reopenedSha256: body.reopenedSha256 ?? null,
   });
 
   const idem = runtime.checkIdempotency({
@@ -111,6 +118,13 @@ export async function POST(
       ? new Uint8Array(Buffer.from(body.reopenedContentBase64, 'base64'))
       : new TextEncoder().encode(body.reopenedContentUtf8 ?? '');
 
+  // Query authoritative server controlEpoch & session revocation state (NEVER trust client epoch!)
+  const entrySnapshot = vault.getEntrySnapshot(id);
+  const currentControlEpoch = runtime.controlPlane.getControlEpoch(
+    actor.tenantId,
+    entrySnapshot?.record.opportunityId ?? null,
+  );
+
   const result = vault.verifyReopenedBytes(
     {
       actor,
@@ -118,6 +132,11 @@ export async function POST(
       releaseId: body.releaseId,
       serverReleaseReceiptId: body.serverReleaseReceiptId,
       reopenedBytes,
+      currentControlEpoch,
+      callerSessionId: session?.sessionId ?? null,
+      isSessionRevoked: (sid) =>
+        runtime.controlPlane.isSessionRevoked(sid) ||
+        runtime.getActiveSession(sid) === null,
     },
     requestId,
   );
@@ -139,9 +158,10 @@ export async function POST(
           status: 410,
           code: result.code,
           message: result.message,
+          verified: false,
           requestId,
           operationId,
-          clearClientCache: false,
+          clearClientCache: result.code === 'CONTROL_EPOCH_REVOKED',
         },
         { status: 410, headers: { 'Cache-Control': 'no-store' } },
       );
@@ -158,35 +178,66 @@ export async function POST(
     });
   }
 
+  // Fail-closed on byte tamper or client-reported SHA-256 mismatch (NEVER return 200 on tampered bytes!)
+  const clientHashMismatch =
+    body.reopenedSha256 !== undefined &&
+    !constantTimeSha256Equals(
+      body.reopenedSha256,
+      result.verification.reopenedLocalSha256,
+    );
+
+  if (!result.verification.verified || clientHashMismatch) {
+    return NextResponse.json(
+      {
+        ok: false,
+        status: 409,
+        code: 'DIGEST_MISMATCH',
+        message:
+          '重开文件字节 SHA-256 与服务端持久化不可变工件摘要不匹配，已拒绝核验',
+        verified: false,
+        requestId,
+        operationId,
+        clearClientCache: false,
+        data: {
+          verification: result.verification,
+        },
+      },
+      { status: 409, headers: { 'Cache-Control': 'no-store' } },
+    );
+  }
+
   const response = apiSuccessResponse({
     requestId,
     operationId,
     meta: buildDefaultMeta({
       policyEpoch: runtime.getTenantPolicyEpoch(actor.tenantId),
-      controlEpoch: runtime.controlPlane.getControlEpoch(actor.tenantId, null),
+      controlEpoch: currentControlEpoch,
       allowedActions: [],
-      blockingReasons: result.verification.verified
-        ? ['external_distribution_forbidden']
-        : ['reopened_file_digest_mismatch'],
+      blockingReasons: ['external_distribution_forbidden'],
     }),
     data: {
       verification: result.verification,
+      originalReleaseEpoch: result.verification.originalReleaseEpoch ?? 1,
+      currentControlEpoch,
     },
   });
 
   if (idempotencyKey) {
     const clonedBody = (await response.clone().json()) as Record<string, unknown>;
-    runtime.recordIdempotency({
+    const idemRec = {
       tenantId: actor.tenantId,
       actorId: actor.actorId,
       scope,
       idempotencyKey,
       operationId,
       paramsHash,
+      outcomeStatus: 'completed' as const,
       status: 200,
       body: clonedBody,
-      createdAt: new Date().toISOString(),
-    });
+      createdAt: result.verification.verifiedAt,
+    };
+    runtime.recordIdempotency(idemRec);
+    await persistIdempotencyToPg(runtime, idemRec);
   }
 
   return response;

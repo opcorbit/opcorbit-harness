@@ -1,18 +1,58 @@
+import { NextResponse } from 'next/server';
+import { z } from 'zod';
+import { Sha256HexSchema } from '@contracts/identity';
+import { ArtifactIdSchema, ReleaseIdSchema } from '@contracts/releases';
+import { ControlRevocationError } from '@/control-plane/epoch-memory';
 import {
+  CorePersistenceUnavailableError,
+  apiErrorResponse,
   apiSuccessResponse,
   buildDefaultMeta,
+  computeCanonicalParamsHash,
   createRequestId,
+  ensureCoreStateHydratedFromPg,
+  extractIdempotencyKey,
+  extractOperationId,
   getRuntimeState,
+  idempotencyKeyRequiredResponse,
+  persistArtifactReceiptToPg,
+  persistArtifactToPg,
+  persistIdempotencyToPg,
   requireAuthContext,
+  uniformNotFoundResponse,
 } from '@/http';
 import { getArtifactVault } from '@/artifacts';
 import { getDeliverableStore } from '@/domain/marketing';
+import { constantTimeSha256Equals, sha256Bytes } from '@/domain/releases';
 
 export const dynamic = 'force-dynamic';
+
+const RegisterArtifactBodySchema = z
+  .object({
+    operationId: z.string().min(6).max(128).optional(),
+    artifactId: ArtifactIdSchema.optional(),
+    projectId: z.string().min(3).max(64),
+    opportunityId: z.string().min(3).max(64),
+    releaseId: ReleaseIdSchema,
+    artifactKind: z
+      .enum(['brand_onepager_04', 'evidence_export', 'audit_pack'])
+      .default('brand_onepager_04'),
+    contentUtf8: z.string().optional(),
+    contentBase64: z.string().optional(),
+    expectedSha256: Sha256HexSchema.optional(),
+    visibleToOperator: z.boolean().optional(),
+  })
+  .refine(
+    (v) =>
+      (typeof v.contentUtf8 === 'string' && v.contentUtf8.length > 0) ||
+      (typeof v.contentBase64 === 'string' && v.contentBase64.length > 0),
+    { message: 'Either non-empty contentUtf8 or contentBase64 is required' },
+  );
 
 export async function GET(request: Request) {
   const requestId = createRequestId(request);
   const runtime = getRuntimeState();
+  await ensureCoreStateHydratedFromPg(runtime);
   const auth = requireAuthContext(request, requestId, runtime);
   if (!auth.ok) return auth.response;
 
@@ -34,4 +74,236 @@ export async function GET(request: Request) {
       authorizedVisibleCount: artifacts.length,
     },
   });
+}
+
+/**
+ * F04 Immutable Artifact Registration Endpoint:
+ * Persists immutable `artifactId`, server-authoritative `originalReleaseEpoch`,
+ * `contentSha256`, `sessionId`, and revocation association in PostgreSQL 18.
+ */
+export async function POST(request: Request) {
+  const requestId = createRequestId(request);
+  const runtime = getRuntimeState();
+  await ensureCoreStateHydratedFromPg(runtime);
+  const auth = requireAuthContext(request, requestId, runtime);
+  if (!auth.ok) return auth.response;
+
+  getDeliverableStore();
+  const vault = getArtifactVault();
+  const { actor, session } = auth.context;
+
+  let rawBody: unknown;
+  try {
+    rawBody = await request.json();
+  } catch {
+    return apiErrorResponse({
+      status: 422,
+      code: 'UNPROCESSABLE_MISSING_EVIDENCE_OR_GRAPH',
+      message: 'Invalid JSON request body',
+      requestId,
+    });
+  }
+
+  const parsed = RegisterArtifactBodySchema.safeParse(rawBody);
+  if (!parsed.success) {
+    return apiErrorResponse({
+      status: 422,
+      code: 'UNPROCESSABLE_MISSING_EVIDENCE_OR_GRAPH',
+      message:
+        parsed.error.issues[0]?.message ?? 'Invalid artifact registration payload',
+      requestId,
+    });
+  }
+
+  const body = parsed.data;
+  const operationId = extractOperationId(request, body.operationId);
+  const idempotencyKey = extractIdempotencyKey(request);
+  if (!idempotencyKey) {
+    return idempotencyKeyRequiredResponse(
+      requestId,
+      'Idempotency-Key header is required for F04 artifact registration',
+      operationId,
+    );
+  }
+
+  const contentBytes: Uint8Array =
+    body.contentBase64 !== undefined
+      ? new Uint8Array(Buffer.from(body.contentBase64, 'base64'))
+      : new TextEncoder().encode(body.contentUtf8 ?? '');
+
+  if (contentBytes.byteLength === 0) {
+    return apiErrorResponse({
+      status: 422,
+      code: 'UNPROCESSABLE_MISSING_EVIDENCE_OR_GRAPH',
+      message: 'Artifact bytes cannot be empty',
+      requestId,
+      operationId,
+    });
+  }
+
+  const computedSha256 = sha256Bytes(contentBytes);
+  if (
+    body.expectedSha256 &&
+    !constantTimeSha256Equals(computedSha256, body.expectedSha256)
+  ) {
+    return apiErrorResponse({
+      status: 422,
+      code: 'UNPROCESSABLE_MISSING_EVIDENCE_OR_GRAPH',
+      message: 'DIGEST_MISMATCH: Provided expectedSha256 does not match uploaded bytes',
+      requestId,
+      operationId,
+    });
+  }
+
+  const scope = `artifacts:post:${body.releaseId}`;
+  const paramsHash = computeCanonicalParamsHash({
+    artifactId: body.artifactId ?? null,
+    projectId: body.projectId,
+    opportunityId: body.opportunityId,
+    releaseId: body.releaseId,
+    artifactKind: body.artifactKind,
+    computedSha256,
+  });
+
+  const idem = runtime.checkIdempotency({
+    tenantId: actor.tenantId,
+    actorId: actor.actorId,
+    scope,
+    idempotencyKey,
+    operationId,
+    paramsHash,
+  });
+  if (idem.kind === 'conflict') {
+    return apiErrorResponse({
+      status: 409,
+      code: 'CONFLICT_PARAMS_OR_INVALIDATED',
+      message: idem.reason,
+      requestId,
+      operationId,
+    });
+  }
+  if (idem.kind === 'replay') {
+    return NextResponse.json(idem.record.body, {
+      status: idem.record.status,
+      headers: {
+        'Cache-Control': 'no-store',
+        'X-Idempotency-Replayed': 'true',
+      },
+    });
+  }
+
+  // C01 fail-closed revocation check BEFORE registering F04 artifact
+  try {
+    runtime.assertMutationAllowedSync(actor.tenantId, null);
+    runtime.assertMutationAllowedSync(actor.tenantId, body.opportunityId);
+  } catch (err) {
+    if (err instanceof ControlRevocationError) {
+      return apiErrorResponse({
+        status: 409,
+        code: 'CONTROL_EPOCH_STALE',
+        message: err.message,
+        requestId,
+        operationId,
+        clearClientCache: true,
+      });
+    }
+    throw err;
+  }
+
+  const originalReleaseEpoch = runtime.controlPlane.getControlEpoch(
+    actor.tenantId,
+    body.opportunityId,
+  );
+
+  const registered = vault.registerF04Artifact({
+    actor,
+    artifactId: body.artifactId,
+    projectId: body.projectId,
+    opportunityId: body.opportunityId,
+    releaseId: body.releaseId,
+    artifactKind: body.artifactKind,
+    content: contentBytes,
+    originalReleaseEpoch,
+    sessionId: session?.sessionId ?? null,
+    visibleToOperator: body.visibleToOperator,
+  });
+
+  if (!registered.ok) {
+    if (registered.status === 404) {
+      return uniformNotFoundResponse(requestId);
+    }
+    const codeMap = {
+      403: 'FORBIDDEN_ACTION',
+      409: 'CONFLICT_PARAMS_OR_INVALIDATED',
+      422: 'UNPROCESSABLE_MISSING_EVIDENCE_OR_GRAPH',
+    } as const;
+    return apiErrorResponse({
+      status: registered.status,
+      code: codeMap[registered.status],
+      message: `${registered.code}: ${registered.message}`,
+      requestId,
+      operationId,
+    });
+  }
+
+  try {
+    await persistArtifactToPg(runtime, registered.entry);
+    await persistArtifactReceiptToPg(runtime, registered.receipt);
+  } catch (err) {
+    if (err instanceof CorePersistenceUnavailableError) {
+      return apiErrorResponse({
+        status: 503,
+        code: 'CHANNEL_UNAVAILABLE_NO_FALLBACK',
+        message: err.message,
+        requestId,
+        operationId,
+      });
+    }
+    throw err;
+  }
+
+  const response = apiSuccessResponse({
+    status: 201,
+    requestId,
+    operationId,
+    etagVersion: registered.entry.record.version,
+    headers: {
+      'X-Content-SHA256': registered.entry.record.sha256Digest,
+      'X-Server-Release-Receipt': registered.receipt.serverReleaseReceiptId,
+    },
+    meta: buildDefaultMeta({
+      workRev: registered.entry.record.evidenceVersion,
+      policyEpoch: registered.entry.record.policyEpoch,
+      controlEpoch: originalReleaseEpoch,
+      allowedActions: ['verify_reopen', 'download_artifact'],
+      blockingReasons: ['external_distribution_forbidden'],
+    }),
+    data: {
+      artifact: registered.entry.record,
+      originalReleaseEpoch: registered.entry.originalReleaseEpoch,
+      contentSha256: registered.entry.record.sha256Digest,
+      revokedAt: registered.entry.revokedAt,
+      sessionId: registered.entry.sessionId,
+      receipt: registered.receipt,
+    },
+  });
+
+  const clonedBody = (await response.clone().json()) as Record<string, unknown>;
+  const idemRec = {
+    tenantId: actor.tenantId,
+    actorId: actor.actorId,
+    scope,
+    idempotencyKey,
+    operationId,
+    paramsHash,
+    outcomeStatus: 'completed' as const,
+    status: 201,
+    body: clonedBody,
+    etagVersion: registered.entry.record.version,
+    createdAt: registered.entry.record.createdAt,
+  };
+  runtime.recordIdempotency(idemRec);
+  await persistIdempotencyToPg(runtime, idemRec);
+
+  return response;
 }

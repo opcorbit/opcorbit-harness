@@ -6,13 +6,21 @@ import {
   buildDefaultMeta,
   computeCanonicalParamsHash,
   createRequestId,
+  ensureCoreStateHydratedFromPg,
   extractIdempotencyKey,
   extractOperationId,
   getRuntimeState,
   parseIfMatchVersion,
+  persistArtifactToPg,
+  persistControlEpochToPg,
+  persistDeliverableDraftToPg,
+  persistIdempotencyToPg,
+  persistOpportunityToPg,
+  persistReleaseToPg,
   requireAuthContext,
   idempotencyKeyRequiredResponse,
 } from '@/http';
+import { getArtifactVault } from '@/artifacts';
 import { getReleaseStore } from '@/domain/releases';
 import { getDeliverableStore } from '@/domain/marketing';
 
@@ -32,6 +40,7 @@ export async function POST(
 ) {
   const requestId = createRequestId(request);
   const runtime = getRuntimeState();
+  await ensureCoreStateHydratedFromPg(runtime);
   const auth = requireAuthContext(request, requestId, runtime);
   if (!auth.ok) return auth.response;
 
@@ -156,6 +165,34 @@ export async function POST(
       );
     }
 
+    const bumpedEpoch = runtime.controlPlane.bumpControlEpoch(
+      actor.tenantId,
+      cascaded.opportunity.opportunityId,
+    );
+    await persistControlEpochToPg(runtime, {
+      tenantId: actor.tenantId,
+      opportunityId: cascaded.opportunity.opportunityId,
+      epochValue: bumpedEpoch,
+      actorId: actor.actorId,
+      reason: body.reason ?? 'evidence_revised',
+    });
+    await persistOpportunityToPg(runtime, cascaded.opportunity);
+    for (const rel of releaseStore.releases.values()) {
+      if (rel.record.opportunityId === cascaded.opportunity.opportunityId) {
+        await persistReleaseToPg(runtime, rel);
+      }
+    }
+    const deliverableStore = getDeliverableStore();
+    for (const draftId of cascaded.invalidatedDraftIds) {
+      const draft = deliverableStore.drafts.get(draftId);
+      if (draft) await persistDeliverableDraftToPg(runtime, draft);
+    }
+    const vault = getArtifactVault();
+    for (const artId of cascaded.backendInvalidation.allInvalidatedArtifactIds) {
+      const entry = vault.getEntrySnapshot(artId);
+      if (entry) await persistArtifactToPg(runtime, entry);
+    }
+
     const response = apiSuccessResponse({
       requestId,
       operationId,
@@ -163,7 +200,7 @@ export async function POST(
       meta: buildDefaultMeta({
         workRev: cascaded.opportunity.evidenceVersion,
         policyEpoch: cascaded.opportunity.policyEpoch,
-        controlEpoch: cascaded.opportunity.controlEpoch,
+        controlEpoch: bumpedEpoch,
         allowedActions: ['reverify_opportunity_03'],
         blockingReasons: ['dependent_releases_invalidated'],
       }),
@@ -175,18 +212,21 @@ export async function POST(
 
     if (idempotencyKey) {
       const clonedBody = (await response.clone().json()) as Record<string, unknown>;
-      runtime.recordIdempotency({
+      const idemRec = {
         tenantId: actor.tenantId,
         actorId: actor.actorId,
         scope,
         idempotencyKey,
         operationId,
         paramsHash,
+        outcomeStatus: 'completed' as const,
         status: 200,
         body: clonedBody,
         etagVersion: cascaded.opportunity.evidenceVersion,
         createdAt: new Date().toISOString(),
-      });
+      };
+      runtime.recordIdempotency(idemRec);
+      await persistIdempotencyToPg(runtime, idemRec);
     }
     return response;
   }
@@ -210,6 +250,30 @@ export async function POST(
     );
   }
 
+  const bumpedEpoch = runtime.controlPlane.bumpControlEpoch(
+    actor.tenantId,
+    revoked.result.opportunity.opportunityId,
+  );
+  await persistControlEpochToPg(runtime, {
+    tenantId: actor.tenantId,
+    opportunityId: revoked.result.opportunity.opportunityId,
+    epochValue: bumpedEpoch,
+    actorId: actor.actorId,
+    reason: body.reason ?? 'release_revoked',
+  });
+  await persistOpportunityToPg(runtime, revoked.result.opportunity);
+  await persistReleaseToPg(runtime, revoked.result.release);
+  const deliverableStore = getDeliverableStore();
+  for (const draftId of revoked.result.invalidatedDraftIds) {
+    const draft = deliverableStore.drafts.get(draftId);
+    if (draft) await persistDeliverableDraftToPg(runtime, draft);
+  }
+  const vault = getArtifactVault();
+  for (const artId of revoked.result.invalidatedArtifactIds) {
+    const entry = vault.getEntrySnapshot(artId);
+    if (entry) await persistArtifactToPg(runtime, entry);
+  }
+
   const response = apiSuccessResponse({
     requestId,
     operationId,
@@ -217,7 +281,7 @@ export async function POST(
     meta: buildDefaultMeta({
       workRev: revoked.result.opportunity.evidenceVersion,
       policyEpoch: revoked.result.opportunity.policyEpoch,
-      controlEpoch: revoked.result.opportunity.controlEpoch,
+      controlEpoch: bumpedEpoch,
       allowedActions: ['reverify_opportunity_03'],
       blockingReasons: ['release_revoked'],
     }),
@@ -230,18 +294,21 @@ export async function POST(
 
   if (idempotencyKey) {
     const clonedBody = (await response.clone().json()) as Record<string, unknown>;
-    runtime.recordIdempotency({
+    const idemRec = {
       tenantId: actor.tenantId,
       actorId: actor.actorId,
       scope,
       idempotencyKey,
       operationId,
       paramsHash,
+      outcomeStatus: 'completed' as const,
       status: 200,
       body: clonedBody,
       etagVersion: revoked.result.release.version,
       createdAt: new Date().toISOString(),
-    });
+    };
+    runtime.recordIdempotency(idemRec);
+    await persistIdempotencyToPg(runtime, idemRec);
   }
 
   return response;

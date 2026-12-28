@@ -1,16 +1,22 @@
 import { NextResponse } from 'next/server';
 import { z } from 'zod';
 import { Sha256HexSchema } from '@contracts/identity';
+import { ControlRevocationError } from '@/control-plane/epoch-memory';
 import {
+  CorePersistenceUnavailableError,
   apiErrorResponse,
   apiSuccessResponse,
   buildDefaultMeta,
   computeCanonicalParamsHash,
   createRequestId,
+  ensureCoreStateHydratedFromPg,
   extractIdempotencyKey,
   extractOperationId,
   getRuntimeState,
   parseIfMatchVersion,
+  persistApprovalReceiptToPg,
+  persistDeliverableDraftToPg,
+  persistIdempotencyToPg,
   requireAuthContext,
   uniformNotFoundResponse,
   idempotencyKeyRequiredResponse,
@@ -29,8 +35,11 @@ const ConfirmationStepSchema = z.object({
 
 const ApproveBodySchema = z.object({
   operationId: z.string().min(6).max(128).optional(),
+  projectId: z.string().min(3).max(64),
   expectedRenderedSha256: Sha256HexSchema,
   ifMatchVersion: z.number().int().positive().optional(),
+  expectedPolicyEpoch: z.number().int().positive().optional(),
+  expectedControlEpoch: z.number().int().positive().optional(),
   smeSinglePersonModeEnabled: z.boolean().optional(),
   requestSinglePersonSelfReview: z.boolean().optional(),
   singlePersonModeOptInAt: z.iso.datetime().nullable().optional(),
@@ -45,6 +54,7 @@ export async function POST(
 ) {
   const requestId = createRequestId(request);
   const runtime = getRuntimeState();
+  await ensureCoreStateHydratedFromPg(runtime);
   const auth = requireAuthContext(request, requestId, runtime);
   if (!auth.ok) return auth.response;
 
@@ -110,6 +120,7 @@ export async function POST(
   const scope = `deliverables:${id}:approve`;
   const paramsHash = computeCanonicalParamsHash({
     draftId: id,
+    projectId: body.projectId,
     expectedRenderedSha256: body.expectedRenderedSha256,
     requestSinglePersonSelfReview: body.requestSinglePersonSelfReview ?? false,
     stage1ConfirmationId: body.stage1Confirmation.confirmationId,
@@ -171,11 +182,48 @@ export async function POST(
     });
   }
 
+  // C01 fail-closed revocation check BEFORE committing approval
+  const targetDraft = lookup.value;
+  const currentControlEpoch = runtime.controlPlane.getControlEpoch(
+    actor.tenantId,
+    targetDraft.record.opportunityId,
+  );
+  try {
+    runtime.assertMutationAllowedSync(
+      actor.tenantId,
+      null,
+      body.expectedControlEpoch,
+    );
+    runtime.assertMutationAllowedSync(
+      actor.tenantId,
+      targetDraft.record.opportunityId,
+      body.expectedControlEpoch,
+    );
+  } catch (err) {
+    if (err instanceof ControlRevocationError) {
+      return apiErrorResponse({
+        status: 409,
+        code: 'CONTROL_EPOCH_STALE',
+        message: err.message,
+        requestId,
+        operationId,
+        clearClientCache: true,
+      });
+    }
+    throw err;
+  }
+
   const result = store.acceptDeliverableVersion({
     actor,
     draftId: id,
+    projectId: body.projectId,
     ifMatchVersion,
     expectedRenderedSha256: body.expectedRenderedSha256,
+    expectedPolicyEpoch: body.expectedPolicyEpoch,
+    expectedControlEpoch: body.expectedControlEpoch,
+    currentControlEpoch,
+    operationId,
+    idempotencyKey,
     smeSinglePersonModeEnabled: body.smeSinglePersonModeEnabled,
     requestSinglePersonSelfReview: body.requestSinglePersonSelfReview,
     singlePersonModeOptInAt: body.singlePersonModeOptInAt,
@@ -202,6 +250,23 @@ export async function POST(
     });
   }
 
+  // Persist approved deliverable + linked artifact status + immutable approval receipt to PG18!
+  try {
+    await persistDeliverableDraftToPg(runtime, result.draft);
+    await persistApprovalReceiptToPg(runtime, result.approvalReceipt);
+  } catch (err) {
+    if (err instanceof CorePersistenceUnavailableError) {
+      return apiErrorResponse({
+        status: 503,
+        code: 'CHANNEL_UNAVAILABLE_NO_FALLBACK',
+        message: err.message,
+        requestId,
+        operationId,
+      });
+    }
+    throw err;
+  }
+
   const response = apiSuccessResponse({
     requestId,
     operationId,
@@ -209,33 +274,36 @@ export async function POST(
     meta: buildDefaultMeta({
       workRev: result.draft.record.evidenceVersion,
       policyEpoch: result.draft.record.policyEpoch,
-      controlEpoch: runtime.controlPlane.getControlEpoch(
-        actor.tenantId,
-        result.draft.record.opportunityId,
-      ),
+      controlEpoch: currentControlEpoch,
       allowedActions: ['download_artifact', 'verify_reopen'],
       blockingReasons: ['external_distribution_forbidden'],
     }),
     data: {
       deliverable: result.draft,
+      approvalSigned: true,
+      approvalReceipt: result.approvalReceipt,
       externalMessagesSent: 0,
     },
   });
 
   if (idempotencyKey) {
     const clonedBody = (await response.clone().json()) as Record<string, unknown>;
-    runtime.recordIdempotency({
+    const idemRec = {
       tenantId: actor.tenantId,
       actorId: actor.actorId,
       scope,
       idempotencyKey,
       operationId,
       paramsHash,
+      expectedVersion: ifMatchVersion,
+      outcomeStatus: 'completed' as const,
       status: 200,
       body: clonedBody,
       etagVersion: result.draft.record.version,
-      createdAt: new Date().toISOString(),
-    });
+      createdAt: result.approvalReceipt.recordedAt,
+    };
+    runtime.recordIdempotency(idemRec);
+    await persistIdempotencyToPg(runtime, idemRec);
   }
 
   return response;

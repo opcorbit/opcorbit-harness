@@ -11,9 +11,12 @@ import {
   buildDefaultMeta,
   computeCanonicalParamsHash,
   createRequestId,
+  ensureCoreStateHydratedFromPg,
   extractIdempotencyKey,
   extractOperationId,
   getRuntimeState,
+  persistConversationToPg,
+  persistIdempotencyToPg,
   requireAuthContext,
   uniformNotFoundResponse,
 } from '@/http';
@@ -35,6 +38,7 @@ const CreateConversationBodySchema = z.object({
 export async function GET(request: Request) {
   const requestId = createRequestId(request);
   const runtime = getRuntimeState();
+  await ensureCoreStateHydratedFromPg(runtime);
   const auth = requireAuthContext(request, requestId, runtime);
   if (!auth.ok) return auth.response;
 
@@ -65,6 +69,7 @@ export async function GET(request: Request) {
 export async function POST(request: Request) {
   const requestId = createRequestId(request);
   const runtime = getRuntimeState();
+  await ensureCoreStateHydratedFromPg(runtime);
   const auth = requireAuthContext(request, requestId, runtime);
   if (!auth.ok) return auth.response;
 
@@ -239,6 +244,8 @@ export async function POST(request: Request) {
       return uniformNotFoundResponse(requestId);
     }
 
+    await persistConversationToPg(runtime, created.thread);
+
     const response = apiSuccessResponse({
       status: 201,
       requestId,
@@ -259,19 +266,21 @@ export async function POST(request: Request) {
     });
 
     const clonedBody = (await response.clone().json()) as Record<string, unknown>;
-    runtime.recordIdempotency({
+    const idemRec = {
       tenantId: actor.tenantId,
       actorId: actor.actorId,
       scope,
       idempotencyKey,
       operationId,
       paramsHash,
-      outcomeStatus: 'completed',
+      outcomeStatus: 'completed' as const,
       status: 201,
       body: clonedBody,
       etagVersion: created.thread.version,
       createdAt: new Date().toISOString(),
-    });
+    };
+    runtime.recordIdempotency(idemRec);
+    await persistIdempotencyToPg(runtime, idemRec);
 
     return response;
   } catch (err) {

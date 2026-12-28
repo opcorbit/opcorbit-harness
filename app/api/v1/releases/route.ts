@@ -2,16 +2,22 @@ import { NextResponse } from 'next/server';
 import { z } from 'zod';
 import { AuthorizationPurposeSchema } from '@contracts/authorization';
 import { ThreeFieldReleasePayloadSchema } from '@contracts/releases';
+import { ControlRevocationError } from '@/control-plane/epoch-memory';
 import {
+  CorePersistenceUnavailableError,
   apiErrorResponse,
   apiSuccessResponse,
   buildDefaultMeta,
   computeCanonicalParamsHash,
   createRequestId,
+  ensureCoreStateHydratedFromPg,
   extractIdempotencyKey,
   extractOperationId,
   getRuntimeState,
   parseIfMatchVersion,
+  persistApprovalReceiptToPg,
+  persistIdempotencyToPg,
+  persistReleaseToPg,
   requireAuthContext,
   uniformNotFoundResponse,
 } from '@/http';
@@ -46,6 +52,7 @@ const IssueReleaseBodySchema = z.object({
   }),
   purpose: AuthorizationPurposeSchema.optional(),
   expectedEvidenceVersion: z.number().int().positive().optional(),
+  expectedControlEpoch: z.number().int().positive().optional(),
   reviewerActorId: z.string().min(3).max(64),
   smeSinglePersonModeEnabled: z.boolean().optional(),
   requestSinglePersonSelfReview: z.boolean().optional(),
@@ -59,6 +66,7 @@ const IssueReleaseBodySchema = z.object({
 export async function GET(request: Request) {
   const requestId = createRequestId(request);
   const runtime = getRuntimeState();
+  await ensureCoreStateHydratedFromPg(runtime);
   const auth = requireAuthContext(request, requestId, runtime);
   if (!auth.ok) return auth.response;
 
@@ -85,6 +93,7 @@ export async function GET(request: Request) {
 export async function POST(request: Request) {
   const requestId = createRequestId(request);
   const runtime = getRuntimeState();
+  await ensureCoreStateHydratedFromPg(runtime);
   const auth = requireAuthContext(request, requestId, runtime);
   if (!auth.ok) return auth.response;
 
@@ -208,6 +217,36 @@ export async function POST(request: Request) {
     );
   }
 
+  // C01 fail-closed revocation check before issuing release
+  const currentControlEpoch = runtime.controlPlane.getControlEpoch(
+    actor.tenantId,
+    body.opportunityId,
+  );
+  try {
+    runtime.assertMutationAllowedSync(
+      actor.tenantId,
+      null,
+      body.expectedControlEpoch,
+    );
+    runtime.assertMutationAllowedSync(
+      actor.tenantId,
+      body.opportunityId,
+      body.expectedControlEpoch,
+    );
+  } catch (err) {
+    if (err instanceof ControlRevocationError) {
+      return apiErrorResponse({
+        status: 409,
+        code: 'CONTROL_EPOCH_STALE',
+        message: err.message,
+        requestId,
+        operationId,
+        clearClientCache: true,
+      });
+    }
+    throw err;
+  }
+
   const expectedEvidenceVersion = parsedIfMatch.version;
 
   const issued = releaseStore.issueDigestBoundRelease({
@@ -228,6 +267,7 @@ export async function POST(request: Request) {
     stage2Confirmation: body.stage2Confirmation,
     ttlHours: body.ttlHours,
     visibleToOperator: body.visibleToOperator,
+    controlEpoch: currentControlEpoch,
   });
 
   if (!issued.ok) {
@@ -249,6 +289,43 @@ export async function POST(request: Request) {
     });
   }
 
+  const serverReceipt = {
+    receiptId: issued.release.serverReceiptId ?? `rel_rcpt_${issued.release.record.releaseId}`,
+    tenantId: issued.release.record.tenantId,
+    projectId: issued.release.record.projectId,
+    opportunityId: issued.release.record.opportunityId,
+    resourceType: 'release' as const,
+    resourceId: issued.release.record.releaseId,
+    releaseId: issued.release.record.releaseId,
+    version: issued.release.version,
+    expectedRenderedSha256: issued.release.record.threeFieldValueDigest,
+    approverActorId: issued.release.record.approverId,
+    reviewerActorId: issued.release.record.smeSeparationOfDuties.reviewerActorId,
+    sodMode: issued.release.sodMode,
+    selfReviewMarker: issued.release.sodAuditTrail.selfReviewMarker,
+    policyEpoch: issued.release.record.policyEpoch,
+    controlEpoch: currentControlEpoch,
+    operationId,
+    idempotencyKey,
+    recordedAt: issued.release.record.issuedAt,
+  };
+
+  try {
+    await persistReleaseToPg(runtime, issued.release);
+    await persistApprovalReceiptToPg(runtime, serverReceipt);
+  } catch (err) {
+    if (err instanceof CorePersistenceUnavailableError) {
+      return apiErrorResponse({
+        status: 503,
+        code: 'CHANNEL_UNAVAILABLE_NO_FALLBACK',
+        message: err.message,
+        requestId,
+        operationId,
+      });
+    }
+    throw err;
+  }
+
   const response = apiSuccessResponse({
     status: 201,
     requestId,
@@ -257,30 +334,32 @@ export async function POST(request: Request) {
     meta: buildDefaultMeta({
       workRev: issued.release.record.evidenceVersion,
       policyEpoch: issued.release.record.policyEpoch,
-      controlEpoch: runtime.controlPlane.getControlEpoch(
-        actor.tenantId,
-        issued.release.record.opportunityId,
-      ),
+      controlEpoch: currentControlEpoch,
       allowedActions: ['generate_brand_onepager_04', 'revoke_release'],
     }),
     data: {
       release: issued.release,
+      serverReceipt,
     },
   });
 
   const clonedBody = (await response.clone().json()) as Record<string, unknown>;
-  runtime.recordIdempotency({
+  const idemRec = {
     tenantId: actor.tenantId,
     actorId: actor.actorId,
     scope,
     idempotencyKey,
     operationId,
     paramsHash,
+    expectedVersion: expectedEvidenceVersion,
+    outcomeStatus: 'completed' as const,
     status: 201,
     body: clonedBody,
     etagVersion: issued.release.version,
-    createdAt: new Date().toISOString(),
-  });
+    createdAt: issued.release.record.issuedAt,
+  };
+  runtime.recordIdempotency(idemRec);
+  await persistIdempotencyToPg(runtime, idemRec);
 
   return response;
 }

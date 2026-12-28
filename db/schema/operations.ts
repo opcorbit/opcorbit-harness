@@ -49,6 +49,18 @@ export const deliverableDrafts = pgTable(
     reviewerUserId: text('reviewer_user_id').references(() => users.id, {
       onDelete: 'restrict',
     }),
+    markdown: text('markdown').notNull().default(''),
+    visibleToOperator: boolean('visible_to_operator').notNull().default(true),
+    priorDraftId: text('prior_draft_id'),
+    revisionIntent: text('revision_intent'),
+    requiredChanges: jsonb('required_changes')
+      .$type<string[]>()
+      .notNull()
+      .default(sql`'[]'::jsonb`),
+    approvalDecision: jsonb('approval_decision').$type<Record<string, unknown> | null>(),
+    approvalReceiptId: text('approval_receipt_id'),
+    approvedControlEpoch: bigint('approved_control_epoch', { mode: 'number' }),
+    approvedAt: timestamp('approved_at', { withTimezone: true }),
     createdAt: timestamp('created_at', { withTimezone: true })
       .notNull()
       .defaultNow(),
@@ -368,6 +380,163 @@ export const evalRuns = pgTable(
     check(
       'eval_runs_pass_split_chk',
       sql`${table.firstTryPassCount} <= ${table.firstDeliveryPassCount} AND ${table.firstDeliveryPassCount} <= ${table.totalTasks}`,
+    ),
+  ],
+);
+
+export const conversations = pgTable(
+  'conversations',
+  {
+    id: text('id').primaryKey(),
+    tenantId: text('tenant_id')
+      .notNull()
+      .references(() => tenants.id, { onDelete: 'restrict' }),
+    projectId: text('project_id').notNull(),
+    opportunityId: text('opportunity_id').references(() => opportunities.id, {
+      onDelete: 'restrict',
+    }),
+    actorId: text('actor_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'restrict' }),
+    botId: text('bot_id').notNull(),
+    title: text('title').notNull(),
+    executionMode: text('execution_mode')
+      .notNull()
+      .default('byos_internal_self_use'),
+    byosClient: text('byos_client'),
+    selectedModelId: text('selected_model_id').notNull(),
+    modePolicy: jsonb('mode_policy')
+      .$type<Record<string, unknown>>()
+      .notNull()
+      .default(sql`'{}'::jsonb`),
+    modelCallCount: integer('model_call_count').notNull().default(0),
+    version: integer('version').notNull().default(1),
+    policyEpoch: bigint('policy_epoch', { mode: 'number' })
+      .notNull()
+      .default(1),
+    controlEpoch: bigint('control_epoch', { mode: 'number' })
+      .notNull()
+      .default(1),
+    switchHistory: jsonb('switch_history')
+      .$type<Array<Record<string, unknown>>>()
+      .notNull()
+      .default(sql`'[]'::jsonb`),
+    leafReceipts: jsonb('leaf_receipts')
+      .$type<Array<Record<string, unknown>>>()
+      .notNull()
+      .default(sql`'[]'::jsonb`),
+    preservedSnapshots: jsonb('preserved_snapshots')
+      .$type<Array<Record<string, unknown>>>()
+      .notNull()
+      .default(sql`'[]'::jsonb`),
+    createdAt: timestamp('created_at', { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    index('conversations_tenant_actor_idx').on(
+      table.tenantId,
+      table.actorId,
+      table.projectId,
+    ),
+    check(
+      'conversations_exec_mode_chk',
+      sql`${table.executionMode} IN ('byok', 'n1x_vllm', 'byos_internal_self_use')`,
+    ),
+    check(
+      'conversations_byos_client_chk',
+      sql`${table.byosClient} IS NULL OR ${table.byosClient} IN ('agy', 'codex')`,
+    ),
+    check('conversations_version_positive_chk', sql`${table.version} >= 1`),
+  ],
+);
+
+export const approvalReceipts = pgTable(
+  'approval_receipts',
+  {
+    receiptId: text('receipt_id').primaryKey(),
+    tenantId: text('tenant_id')
+      .notNull()
+      .references(() => tenants.id, { onDelete: 'restrict' }),
+    projectId: text('project_id').notNull(),
+    opportunityId: text('opportunity_id')
+      .notNull()
+      .references(() => opportunities.id, { onDelete: 'restrict' }),
+    resourceType: text('resource_type').notNull(),
+    resourceId: text('resource_id').notNull(),
+    releaseId: text('release_id')
+      .notNull()
+      .references(() => releases.id, { onDelete: 'restrict' }),
+    version: integer('version').notNull(),
+    expectedRenderedSha256: text('expected_rendered_sha256').notNull(),
+    approverActorId: text('approver_actor_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'restrict' }),
+    reviewerActorId: text('reviewer_actor_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'restrict' }),
+    sodMode: text('sod_mode').notNull(),
+    selfReviewMarker: boolean('self_review_marker').notNull().default(false),
+    policyEpoch: bigint('policy_epoch', { mode: 'number' }).notNull(),
+    controlEpoch: bigint('control_epoch', { mode: 'number' }).notNull(),
+    operationId: text('operation_id'),
+    idempotencyKey: text('idempotency_key'),
+    recordedAt: timestamp('recorded_at', { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    index('approval_receipts_tenant_resource_idx').on(
+      table.tenantId,
+      table.resourceType,
+      table.resourceId,
+    ),
+    check(
+      'approval_receipts_resource_type_chk',
+      sql`${table.resourceType} IN ('deliverable_draft', 'release')`,
+    ),
+    check(
+      'approval_receipts_sod_mode_chk',
+      sql`${table.sodMode} IN ('two_person', 'single_person_self_review')`,
+    ),
+  ],
+);
+
+export const artifactDownloadReceipts = pgTable(
+  'artifact_download_receipts',
+  {
+    serverReleaseReceiptId: text('server_release_receipt_id').primaryKey(),
+    artifactId: text('artifact_id')
+      .notNull()
+      .references(() => artifacts.id, { onDelete: 'restrict' }),
+    releaseId: text('release_id')
+      .notNull()
+      .references(() => releases.id, { onDelete: 'restrict' }),
+    tenantId: text('tenant_id')
+      .notNull()
+      .references(() => tenants.id, { onDelete: 'restrict' }),
+    projectId: text('project_id').notNull(),
+    requestedByActorId: text('requested_by_actor_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'restrict' }),
+    serverReleasedSha256: text('server_released_sha256').notNull(),
+    byteLength: integer('byte_length').notNull(),
+    originalReleaseEpoch: bigint('original_release_epoch', { mode: 'number' })
+      .notNull()
+      .default(1),
+    sessionId: text('session_id'),
+    issuedAt: timestamp('issued_at', { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    index('artifact_download_receipts_artifact_idx').on(
+      table.tenantId,
+      table.artifactId,
+      table.requestedByActorId,
     ),
   ],
 );

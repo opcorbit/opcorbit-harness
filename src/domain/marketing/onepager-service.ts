@@ -84,6 +84,27 @@ export type AuthorizedRevisionIntent =
   | 'format_checklist_clarity'
   | 'tighten_wording_within_release';
 
+export interface ServerApprovalReceipt {
+  receiptId: string;
+  tenantId: string;
+  projectId: string;
+  opportunityId: string;
+  resourceType: 'deliverable_draft' | 'release';
+  resourceId: string;
+  releaseId: string;
+  version: number;
+  expectedRenderedSha256: string;
+  approverActorId: string;
+  reviewerActorId: string;
+  sodMode: 'two_person' | 'single_person_self_review';
+  selfReviewMarker: boolean;
+  policyEpoch: number;
+  controlEpoch: number;
+  operationId: string | null;
+  idempotencyKey: string | null;
+  recordedAt: string;
+}
+
 export interface ManagedDeliverableDraft {
   record: DeliverableDraftRecord;
   markdown: string;
@@ -93,12 +114,14 @@ export interface ManagedDeliverableDraft {
   requiredChanges: string[];
   approvalDecision: {
     decisionId: string;
+    receiptId?: string;
     reviewerActorId: string;
     approverActorId: string;
     sodMode: 'two_person' | 'single_person_self_review';
     selfReviewMarker: boolean;
     approvedVersion: number;
     approvedRenderedSha256: string;
+    controlEpoch?: number;
     approvedAt: string;
   } | null;
   stage03HistoryInherited: false;
@@ -135,6 +158,8 @@ export type MarketingErrorCode =
   | 'STAGE03_HISTORY_INHERITANCE_FORBIDDEN'
   | 'FORGED_OR_INVALID_RELEASE'
   | 'DIGEST_MISMATCH'
+  | 'PROJECT_SCOPE_MISMATCH'
+  | 'CONTROL_EPOCH_REVOKED'
   | 'STALE_POLICY_EPOCH'
   | 'STALE_EVIDENCE_VERSION'
   | 'SOURCE_UNREADABLE_FROZEN'
@@ -221,8 +246,14 @@ export type RedraftDeliverableResult =
 export interface AcceptDeliverableVersionInput {
   actor: Actor;
   draftId: string;
+  projectId?: string;
   ifMatchVersion: number;
   expectedRenderedSha256: string;
+  expectedPolicyEpoch?: number;
+  expectedControlEpoch?: number;
+  currentControlEpoch?: number;
+  operationId?: string | null;
+  idempotencyKey?: string | null;
   smeSinglePersonModeEnabled?: boolean;
   requestSinglePersonSelfReview?: boolean;
   singlePersonModeOptInAt?: string | null;
@@ -235,6 +266,7 @@ export type AcceptDeliverableVersionResult =
   | {
       ok: true;
       draft: ManagedDeliverableDraft;
+      approvalReceipt: ServerApprovalReceipt;
     }
   | {
       ok: false;
@@ -496,6 +528,7 @@ export class DeliverableStore {
   private readonly releaseStore: ReleaseStore;
   private readonly vault: ArtifactVaultService;
   readonly drafts = new Map<string, ManagedDeliverableDraft>();
+  readonly approvalReceipts = new Map<string, ServerApprovalReceipt>();
   private readonly dummyDraft = buildDummyDraft();
 
   constructor(
@@ -1116,6 +1149,43 @@ export class DeliverableStore {
       };
     }
 
+    if (
+      input.projectId !== undefined &&
+      input.projectId !== draft.record.projectId
+    ) {
+      return {
+        ok: false,
+        status: 403,
+        code: 'PROJECT_SCOPE_MISMATCH',
+        message: `projectId (${input.projectId}) 与目标交付件归属项目不匹配，禁止越界核准`,
+      };
+    }
+
+    if (
+      input.expectedPolicyEpoch !== undefined &&
+      input.expectedPolicyEpoch !== draft.record.policyEpoch
+    ) {
+      return {
+        ok: false,
+        status: 412,
+        code: 'STALE_POLICY_EPOCH',
+        message: `策略纪元不匹配（当前 ${draft.record.policyEpoch}，提交为 ${input.expectedPolicyEpoch}）`,
+      };
+    }
+
+    const effectiveControlEpoch = input.currentControlEpoch ?? 1;
+    if (
+      input.expectedControlEpoch !== undefined &&
+      input.expectedControlEpoch !== effectiveControlEpoch
+    ) {
+      return {
+        ok: false,
+        status: 409,
+        code: 'CONTROL_EPOCH_REVOKED',
+        message: `控制纪元已变化或已撤权（当前 ${effectiveControlEpoch}，提交为 ${input.expectedControlEpoch}）`,
+      };
+    }
+
     if (draft.record.status === 'invalidated') {
       return {
         ok: false,
@@ -1219,19 +1289,46 @@ export class DeliverableStore {
       };
     }
 
+    const decisionId = `dec_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
+    const receiptId = `appr_rcpt_${randomUUID().replace(/-/g, '').slice(0, 14)}`;
+
     draft.record.status = 'approved_internal_only';
     draft.record.reviewerActorId = input.actor.actorId;
     draft.record.updatedAt = now;
     draft.approvalDecision = {
-      decisionId: `dec_${randomUUID().replace(/-/g, '').slice(0, 12)}`,
+      decisionId,
+      receiptId,
       reviewerActorId: input.actor.actorId,
       approverActorId: managedRel.record.approverId,
       sodMode: sod.mode,
       selfReviewMarker: sod.auditTrail.selfReviewMarker,
       approvedVersion: draft.record.version,
       approvedRenderedSha256: draft.record.renderedSha256,
+      controlEpoch: effectiveControlEpoch,
       approvedAt: now,
     };
+
+    const approvalReceipt: ServerApprovalReceipt = {
+      receiptId,
+      tenantId: draft.record.tenantId,
+      projectId: draft.record.projectId,
+      opportunityId: draft.record.opportunityId,
+      resourceType: 'deliverable_draft',
+      resourceId: draft.record.draftId,
+      releaseId: draft.record.releaseId,
+      version: draft.record.version,
+      expectedRenderedSha256: draft.record.renderedSha256,
+      approverActorId: managedRel.record.approverId,
+      reviewerActorId: input.actor.actorId,
+      sodMode: sod.mode,
+      selfReviewMarker: sod.auditTrail.selfReviewMarker,
+      policyEpoch: draft.record.policyEpoch,
+      controlEpoch: effectiveControlEpoch,
+      operationId: input.operationId ?? null,
+      idempotencyKey: input.idempotencyKey ?? null,
+      recordedAt: now,
+    };
+    this.approvalReceipts.set(receiptId, approvalReceipt);
 
     if (draft.record.artifactId) {
       this.vault.updateArtifactApprovalStatus({
@@ -1243,6 +1340,7 @@ export class DeliverableStore {
     return {
       ok: true,
       draft: structuredClone(draft),
+      approvalReceipt: structuredClone(approvalReceipt),
     };
   }
 
@@ -1305,6 +1403,18 @@ export class DeliverableStore {
       }
     }
     return ids.sort();
+  }
+
+  hydrateFromPersisted(
+    drafts: readonly ManagedDeliverableDraft[],
+    receipts: readonly ServerApprovalReceipt[] = [],
+  ): void {
+    for (const draft of drafts) {
+      this.drafts.set(draft.record.draftId, structuredClone(draft));
+    }
+    for (const receipt of receipts) {
+      this.approvalReceipts.set(receipt.receiptId, structuredClone(receipt));
+    }
   }
 }
 
