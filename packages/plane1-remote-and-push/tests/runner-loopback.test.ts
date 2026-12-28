@@ -24,6 +24,7 @@ import {
   assertValidProcessGroupId,
   isPidAlive,
   isProcessGroupSignallable,
+  meetsContainmentPolicy,
   signalProcessGroup,
   signRunnerRequest,
   terminateProcessGroup,
@@ -710,12 +711,17 @@ describe('R3-04 RemoteRunnerServer & RemoteRunnerCoordinator (real loopback + re
       discoverOverride: async () => ({
         scanComplete: true,
         pgidSignallable: false,
+        sentinelPipeClosed: false,
         liveEntries: [{ pid: 99_991, ppid: 1, pgid: 99_991, stat: 'S' }],
         survivingPids: [99_991],
       }),
     });
 
     expect(unkillableResult.orphanProof.verifiedZeroOrphans).toBe(false);
+    expect(unkillableResult.orphanProof.sentinelPipeClosed).toBe(false);
+    expect(unkillableResult.orphanProof.containmentLevel).toBe(
+      'posix_pgid_fd_fence',
+    );
     expect(unkillableResult.orphanProof.survivingPids).toEqual([99_991]);
     expect(unkillableResult.orphanProof.survivingOrphanCount).toBe(1);
 
@@ -724,11 +730,218 @@ describe('R3-04 RemoteRunnerServer & RemoteRunnerCoordinator (real loopback + re
       discoverOverride: async () => ({
         scanComplete: false,
         pgidSignallable: false,
+        sentinelPipeClosed: true,
         liveEntries: [],
         survivingPids: [],
       }),
     });
     expect(incompleteScanProof.verifiedZeroOrphans).toBe(false);
+
+    // Case 3: sentinel pipe NOT at EOF MUST force verifiedZeroOrphans=false even when ps returns 0 PIDs!
+    const openSentinelProof = await verifyProcessGroupOrphans(42_000, {
+      discoverOverride: async () => ({
+        scanComplete: true,
+        pgidSignallable: false,
+        sentinelPipeClosed: false,
+        liveEntries: [],
+        survivingPids: [],
+      }),
+    });
+    expect(openSentinelProof.sentinelPipeClosed).toBe(false);
+    expect(openSentinelProof.verifiedZeroOrphans).toBe(false);
+    expect(meetsContainmentPolicy(openSentinelProof, 'posix_pgid_fd_fence')).toBe(
+      false,
+    );
+  });
+
+  it('[P0-3 Scenario A] hunts down <20ms fast-exit parent + detached/env-scrubbed grandchild via inherited sentinel FD 3', async () => {
+    const { url } = await startTestServer({
+      nodeId: 'mac-node-a',
+      sharedSecret: TEST_HMAC_MATERIAL,
+      role: 'plane1_mac_runner',
+      plane: 'plane1',
+      platform: 'darwin',
+      host: '127.0.0.1',
+      port: 0,
+    });
+
+    const coordinator = new RemoteRunnerCoordinator({
+      sharedSecret: TEST_HMAC_MATERIAL,
+    });
+    coordinator.registerNode({
+      nodeId: 'mac-node-a',
+      role: 'plane1_mac_runner',
+      plane: 'plane1',
+      platform: 'darwin',
+      endpointUrl: url,
+    });
+
+    // Subcase A1: Node parent spawns detached:true grandchild with env:{} (OPCORBIT_RUNNER_FENCE deleted!)
+    // keeping inherited sentinel fd 3 open, and parent exits immediately (<20ms) reparenting grandchild to PID 1!
+    const fastNodeEscapeScript = `
+      const { spawn } = require('node:child_process');
+      const escaped = spawn(process.execPath, [
+        '-e',
+        "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000);"
+      ], { detached: true, stdio: ['ignore', 'ignore', 'ignore', 3], env: {} });
+      escaped.unref();
+      process.stdout.write('FAST_NODE:' + escaped.pid + '\\n');
+      process.exit(0);
+    `;
+
+    await coordinator.dispatch('mac-node-a', {
+      dispatchId: 'disp_p03_fast_node_fd3',
+      plane: 'plane1',
+      command: process.execPath,
+      args: ['-e', fastNodeEscapeScript],
+      controlEpoch: 2,
+      gracePeriodMs: 250,
+    });
+
+    let escapedNodePid = 0;
+    const nodeEvents: RunnerEvent[] = [];
+    for await (const ev of coordinator.streamEvents(
+      'mac-node-a',
+      'disp_p03_fast_node_fd3',
+    )) {
+      nodeEvents.push(ev);
+      if (ev.type === 'stdout') {
+        const m = /FAST_NODE:(\d+)/.exec(ev.chunk);
+        if (m?.[1]) escapedNodePid = Number(m[1]);
+      }
+    }
+
+    expect(escapedNodePid).toBeGreaterThan(1);
+    const nodeAbort = await coordinator.abort(
+      'mac-node-a',
+      'disp_p03_fast_node_fd3',
+      { reason: 'p0_3_scenario_a_node', gracePeriodMs: 250 },
+    );
+
+    expect(nodeAbort.containmentLevel).toBe('posix_pgid_fd_fence');
+    expect(nodeAbort.sentinelPipeClosed).toBe(true);
+    expect(nodeAbort.verifiedZeroOrphans).toBe(true);
+    expect(nodeAbort.survivingOrphanCount).toBe(0);
+    expect(isPidAlive(escapedNodePid)).toBe(false);
+
+    // Subcase A2: /bin/sh spawns env -i backgrounded grandchild (implicitly inheriting sentinel fd 3) and exits immediately!
+    const shCmd = `env -i "${process.execPath}" -e "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000);" </dev/null >/dev/null 2>&1 & echo "FAST_SH:$!"; exit 0`;
+    await coordinator.dispatch('mac-node-a', {
+      dispatchId: 'disp_p03_fast_sh_fd3',
+      plane: 'plane1',
+      command: '/bin/sh',
+      args: ['-c', shCmd],
+      controlEpoch: 2,
+      gracePeriodMs: 250,
+    });
+
+    let escapedShPid = 0;
+    for await (const ev of coordinator.streamEvents(
+      'mac-node-a',
+      'disp_p03_fast_sh_fd3',
+    )) {
+      if (ev.type === 'stdout') {
+        const m = /FAST_SH:(\d+)/.exec(ev.chunk);
+        if (m?.[1]) escapedShPid = Number(m[1]);
+      }
+    }
+
+    expect(escapedShPid).toBeGreaterThan(1);
+    const shAbort = await coordinator.abort(
+      'mac-node-a',
+      'disp_p03_fast_sh_fd3',
+      { reason: 'p0_3_scenario_a_sh', gracePeriodMs: 250 },
+    );
+
+    expect(shAbort.containmentLevel).toBe('posix_pgid_fd_fence');
+    expect(shAbort.sentinelPipeClosed).toBe(true);
+    expect(shAbort.verifiedZeroOrphans).toBe(true);
+    expect(shAbort.survivingOrphanCount).toBe(0);
+    expect(isPidAlive(escapedShPid)).toBe(false);
+  });
+
+  it('[P0-3 Scenario B] reports explicit posix_pgid_fd_fence containmentLevel (never lies kernel_cgroup_v2) on full FD-close + env-wipe extreme escape', async () => {
+    const { url } = await startTestServer({
+      nodeId: 'mac-node-a',
+      sharedSecret: TEST_HMAC_MATERIAL,
+      role: 'plane1_mac_runner',
+      plane: 'plane1',
+      platform: 'darwin',
+      host: '127.0.0.1',
+      port: 0,
+    });
+
+    const coordinator = new RemoteRunnerCoordinator({
+      sharedSecret: TEST_HMAC_MATERIAL,
+    });
+    coordinator.registerNode({
+      nodeId: 'mac-node-a',
+      role: 'plane1_mac_runner',
+      plane: 'plane1',
+      platform: 'darwin',
+      endpointUrl: url,
+    });
+
+    // Extreme adversarial escape: closes ALL FDs (stdio: 'ignore' closes fd 3 via POSIX_SPAWN_CLOEXEC_DEFAULT),
+    // wipes entire environment (env: {}), detaches into new session/pgid, and exits parent immediately.
+    const extremeEscapeScript = `
+      const { spawn } = require('node:child_process');
+      const g = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000);'], {
+        detached: true,
+        stdio: 'ignore',
+        env: {},
+      });
+      g.unref();
+      process.stdout.write('EXTREME:' + g.pid + '\\n');
+      process.exit(0);
+    `;
+
+    let extremePid = 0;
+    try {
+      await coordinator.dispatch('mac-node-a', {
+        dispatchId: 'disp_p03_scenario_b_extreme',
+        plane: 'plane1',
+        command: process.execPath,
+        args: ['-e', extremeEscapeScript],
+        controlEpoch: 2,
+        gracePeriodMs: 200,
+      });
+
+      for await (const ev of coordinator.streamEvents(
+        'mac-node-a',
+        'disp_p03_scenario_b_extreme',
+      )) {
+        if (ev.type === 'stdout') {
+          const m = /EXTREME:(\d+)/.exec(ev.chunk);
+          if (m?.[1]) extremePid = Number(m[1]);
+        }
+      }
+
+      const receipt = await coordinator.abort(
+        'mac-node-a',
+        'disp_p03_scenario_b_extreme',
+        { reason: 'p0_3_scenario_b', gracePeriodMs: 200 },
+      );
+
+      // Must honestly report user-space POSIX containment — NEVER fabricate kernel_cgroup_v2!
+      expect(receipt.containmentLevel).toBe('posix_pgid_fd_fence');
+      expect(receipt.containmentLevel).not.toBe('kernel_cgroup_v2');
+      // Callers requiring kernel-level unescapeable containment deterministically reject/escalate!
+      expect(meetsContainmentPolicy(receipt, 'kernel_cgroup_v2')).toBe(false);
+    } finally {
+      // Ensure zero stray process remains on test host regardless of <2ms t=0 poll race
+      if (extremePid > 1 && isPidAlive(extremePid)) {
+        try {
+          process.kill(-extremePid, 'SIGKILL');
+        } catch {
+          try {
+            process.kill(extremePid, 'SIGKILL');
+          } catch {
+            // Already exited
+          }
+        }
+      }
+    }
   });
 
   it('[P1-4] enforces strict canonical realpath allowedCommands and 100% rejects spoofed /tmp/.../node basename binaries', async () => {

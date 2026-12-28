@@ -1,7 +1,10 @@
-import { execFile, type ChildProcess } from 'node:child_process';
-import { readdir, readFile } from 'node:fs/promises';
+import { execFile, execFileSync, type ChildProcess } from 'node:child_process';
+import fs from 'node:fs';
+import { readdir, readFile, readlink } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 import { promisify } from 'node:util';
-import type { RunnerOrphanProof } from './types';
+import type { RunnerContainmentLevel, RunnerOrphanProof } from './types';
 
 const execFileAsync = promisify(execFile);
 
@@ -22,6 +25,35 @@ function sleep(ms: number): Promise<void> {
 }
 
 /**
+ * Reports the honest OS containment boundary enforced by this user-space runner.
+ * User-space POSIX process-group + inherited sentinel FD + env fence NEVER claims
+ * `kernel_cgroup_v2` containment.
+ */
+export function detectRunnerContainmentLevel(): RunnerContainmentLevel {
+  return 'posix_pgid_fd_fence';
+}
+
+/**
+ * Policy gate allowing callers to reject receipts whose containment level is weaker
+ * than required (e.g. requiring `kernel_cgroup_v2` for untrusted multi-tenant workloads).
+ */
+export function meetsContainmentPolicy(
+  proof: Pick<RunnerOrphanProof, 'verifiedZeroOrphans' | 'sentinelPipeClosed' | 'containmentLevel'>,
+  requiredLevel: RunnerContainmentLevel,
+): boolean {
+  if (!proof.verifiedZeroOrphans || !proof.sentinelPipeClosed) {
+    return false;
+  }
+  if (requiredLevel === 'kernel_cgroup_v2') {
+    return proof.containmentLevel === 'kernel_cgroup_v2';
+  }
+  return (
+    proof.containmentLevel === 'kernel_cgroup_v2' ||
+    proof.containmentLevel === 'posix_pgid_fd_fence'
+  );
+}
+
+/**
  * Hard safety invariant (P1-5):
  * Strictly requires `Number.isInteger(pgid) && pgid > 1` before ANY `process.kill(-pgid, ...)`
  * call to make accidental `kill(-1)` system-wide signal broadcasts impossible.
@@ -36,6 +68,198 @@ export function assertValidProcessGroupId(pgid: number): void {
 
 function isSafeTargetPid(pid: number): boolean {
   return Number.isInteger(pid) && pid > 1 && pid !== process.pid;
+}
+
+export interface SentinelPipeView {
+  readonly fifoPath: string;
+  isEof(): boolean;
+}
+
+export interface SentinelPipeHandle extends SentinelPipeView {
+  readonly tempDir: string;
+  readonly readFd: number;
+  readonly childWriteFd: number;
+  closeParentWriteCopy(): void;
+  dispose(): void;
+}
+
+/**
+ * Creates a per-dispatch POSIX sentinel FIFO whose write-end fd is inherited by the worker
+ * (as stdio fd 3) and closed immediately in the server after `spawn()`.
+ *
+ * Even if a grandchild calls `setsid()`, double-forks to PID 1, and wipes its entire environment,
+ * the kernel holds `readFd` open (non-EOF / `EAGAIN`) as long as ANY descendant retains fd 3,
+ * and `findSentinelPipeHolderPids` can locate every holding PID via `lsof` / `/proc/<pid>/fd`.
+ */
+export function createSentinelPipe(): SentinelPipeHandle | null {
+  if (process.platform === 'win32') {
+    return null;
+  }
+
+  const tempDir = fs.realpathSync(
+    fs.mkdtempSync(path.join(os.tmpdir(), 'opcorbit-sentinel-')),
+  );
+  const fifoPath = path.join(tempDir, 'sentinel.fifo');
+
+  let readFd = -1;
+  let childWriteFd = -1;
+  try {
+    execFileSync('mkfifo', ['-m', '0600', fifoPath], { timeout: 2_000 });
+    readFd = fs.openSync(
+      fifoPath,
+      fs.constants.O_RDONLY | fs.constants.O_NONBLOCK,
+    );
+    childWriteFd = fs.openSync(
+      fifoPath,
+      fs.constants.O_WRONLY | fs.constants.O_NONBLOCK,
+    );
+  } catch (err) {
+    if (childWriteFd >= 0) {
+      try {
+        fs.closeSync(childWriteFd);
+      } catch {
+        // Ignore cleanup failure
+      }
+    }
+    if (readFd >= 0) {
+      try {
+        fs.closeSync(readFd);
+      } catch {
+        // Ignore cleanup failure
+      }
+    }
+    fs.rmSync(tempDir, { recursive: true, force: true });
+    throw err;
+  }
+
+  let parentWriteClosed = false;
+  let eofObserved = false;
+  let disposed = false;
+  const drainBuf = Buffer.allocUnsafe(256);
+
+  return {
+    fifoPath,
+    tempDir,
+    readFd,
+    childWriteFd,
+    closeParentWriteCopy() {
+      if (parentWriteClosed) return;
+      parentWriteClosed = true;
+      try {
+        fs.closeSync(childWriteFd);
+      } catch {
+        // Already closed
+      }
+    },
+    isEof() {
+      if (eofObserved) return true;
+      if (!parentWriteClosed) return false;
+      if (disposed) return eofObserved;
+
+      for (let i = 0; i < 8; i += 1) {
+        try {
+          const bytesRead = fs.readSync(readFd, drainBuf, 0, drainBuf.length, null);
+          if (bytesRead === 0) {
+            eofObserved = true;
+            return true;
+          }
+        } catch (err) {
+          const code = (err as NodeJS.ErrnoException).code;
+          if (code === 'EAGAIN' || code === 'EWOULDBLOCK') {
+            return false;
+          }
+          // Any unexpected fd error does NOT fabricate EOF unless already observed
+          return eofObserved;
+        }
+      }
+      return false;
+    },
+    dispose() {
+      if (disposed) return;
+      this.closeParentWriteCopy();
+      disposed = true;
+      try {
+        fs.closeSync(readFd);
+      } catch {
+        // Ignore
+      }
+      fs.rmSync(tempDir, { recursive: true, force: true });
+    },
+  };
+}
+
+/**
+ * Discovers all live PIDs currently holding `fifoPath` open (excluding this server PID).
+ * Uses `/proc/<pid>/fd/*` on Linux and `lsof -n -P -u <uid> -F pn` on macOS/BSD.
+ */
+export async function findSentinelPipeHolderPids(
+  fifoPath: string,
+): Promise<{ ok: boolean; pids: number[] }> {
+  const targetPath = fifoPath.trim();
+  if (!targetPath || process.platform === 'win32') {
+    return { ok: true, pids: [] };
+  }
+
+  if (process.platform === 'linux') {
+    try {
+      const procEntries = await readdir('/proc');
+      const holders = new Set<number>();
+      for (const name of procEntries) {
+        if (!/^\d+$/.test(name)) continue;
+        const pid = Number(name);
+        if (!isSafeTargetPid(pid)) continue;
+        try {
+          const fdNames = await readdir(`/proc/${pid}/fd`);
+          for (const fdName of fdNames) {
+            try {
+              const linked = await readlink(`/proc/${pid}/fd/${fdName}`);
+              if (linked === targetPath) {
+                holders.add(pid);
+                break;
+              }
+            } catch {
+              // fd closed mid-scan
+            }
+          }
+        } catch {
+          // Process exited or owned by another user
+        }
+      }
+      return { ok: true, pids: Array.from(holders).sort((a, b) => a - b) };
+    } catch {
+      // Fall through to lsof
+    }
+  }
+
+  try {
+    const uid = typeof process.getuid === 'function' ? process.getuid() : null;
+    const args =
+      uid !== null
+        ? ['-n', '-P', '-u', String(uid), '-F', 'pn']
+        : ['-n', '-P', '-F', 'pn'];
+    const { stdout } = await execFileAsync('lsof', args, {
+      timeout: 2_500,
+      maxBuffer: 16 * 1024 * 1024,
+    });
+    const holders = new Set<number>();
+    let currentPid = 0;
+    for (const line of stdout.split('\n')) {
+      if (line.startsWith('p')) {
+        currentPid = Number(line.slice(1));
+      } else if (line.startsWith('n')) {
+        const fdName = line.slice(1);
+        if (
+          isSafeTargetPid(currentPid) &&
+          (fdName === targetPath || fdName.endsWith(targetPath))
+        ) {
+          holders.add(currentPid);
+        }
+      }
+    }
+    return { ok: true, pids: Array.from(holders).sort((a, b) => a - b) };
+  } catch {
+    return { ok: false, pids: [] };
+  }
 }
 
 /**
@@ -117,11 +341,7 @@ function parsePsRows(stdout: string, withCommand: boolean): ProcessTableEntry[] 
       const rowPgid = Number(match[3]);
       const stat = match[4];
       const commandAndEnv = match[5] ?? '';
-      if (
-        Number.isInteger(pid) &&
-        pid > 1 &&
-        !stat.startsWith('Z')
-      ) {
+      if (Number.isInteger(pid) && pid > 1 && !stat.startsWith('Z')) {
         entries.push({ pid, ppid, pgid: rowPgid, stat, commandAndEnv });
       }
     } else {
@@ -131,11 +351,7 @@ function parsePsRows(stdout: string, withCommand: boolean): ProcessTableEntry[] 
       const ppid = Number(parts[1]);
       const rowPgid = Number(parts[2]);
       const stat = parts[3] ?? '';
-      if (
-        Number.isInteger(pid) &&
-        pid > 1 &&
-        !stat.startsWith('Z')
-      ) {
+      if (Number.isInteger(pid) && pid > 1 && !stat.startsWith('Z')) {
         entries.push({ pid, ppid, pgid: rowPgid, stat });
       }
     }
@@ -266,7 +482,6 @@ export async function findFencedProcessPids(
     const allRows = parsePsRows(stdout, true);
     const matched = allRows.filter((row) => {
       if (!isSafeTargetPid(row.pid)) return false;
-      // Exclude transient `ps` probe children owned directly by this server process
       if (
         row.ppid === process.pid &&
         /^(?:\/bin\/)?ps\b/.test(row.commandAndEnv ?? '')
@@ -285,11 +500,13 @@ export interface DescendantDiscoveryOptions {
   fenceToken?: string;
   trackedPids?: ReadonlySet<number>;
   rootPid?: number;
+  sentinelPipe?: SentinelPipeView | null;
 }
 
 export interface DiscoveredProcessGroupState {
   scanComplete: boolean;
   pgidSignallable: boolean;
+  sentinelPipeClosed: boolean;
   liveEntries: ProcessTableEntry[];
   survivingPids: number[];
 }
@@ -299,7 +516,8 @@ export interface DiscoveredProcessGroupState {
  * 1. Original POSIX process group (`row.pgid === pgid`)
  * 2. Recursive PPID descendant tree rooted at `rootPid` / `pgid` / `trackedPids`
  * 3. Escaped `setsid` / `detached: true` grandchildren matching `OPCORBIT_RUNNER_FENCE`
- * 4. Previously tracked descendant PIDs still alive in the OS process table
+ * 4. Kernel-inherited sentinel FIFO holders discovered via `lsof` / `/proc/<pid>/fd` whenever sentinel pipe is not EOF
+ * 5. Previously tracked descendant PIDs still alive in the OS process table
  */
 export async function discoverLiveRunnerProcesses(
   pgid: number,
@@ -307,25 +525,33 @@ export async function discoverLiveRunnerProcesses(
 ): Promise<DiscoveredProcessGroupState> {
   assertValidProcessGroupId(pgid);
   const pgidSignallable = isProcessGroupSignallable(pgid);
+  const sentinelPipeClosed = options?.sentinelPipe
+    ? options.sentinelPipe.isEof()
+    : true;
 
   if (process.platform === 'win32') {
     const pids = isPidAlive(pgid) ? [pgid] : [];
     return {
       scanComplete: true,
       pgidSignallable,
+      sentinelPipeClosed,
       liveEntries: pids.map((pid) => ({ pid, ppid: 0, pgid: pid, stat: 'R' })),
       survivingPids: pids,
     };
   }
 
-  const [tableResult, fenceResult] = await Promise.all([
+  const [tableResult, fenceResult, sentinelHoldersResult] = await Promise.all([
     readProcessTable(),
     options?.fenceToken
       ? findFencedProcessPids(options.fenceToken)
       : Promise.resolve({ ok: true, entries: [] as ProcessTableEntry[] }),
+    options?.sentinelPipe && !sentinelPipeClosed
+      ? findSentinelPipeHolderPids(options.sentinelPipe.fifoPath)
+      : Promise.resolve({ ok: true, pids: [] as number[] }),
   ]);
 
-  const scanComplete = tableResult.ok && fenceResult.ok;
+  const scanComplete =
+    tableResult.ok && fenceResult.ok && sentinelHoldersResult.ok;
   const byPid = new Map<number, ProcessTableEntry>();
   const childrenByPpid = new Map<number, ProcessTableEntry[]>();
 
@@ -368,7 +594,6 @@ export async function discoverLiveRunnerProcesses(
     if (byPid.has(rootPid)) {
       enqueueSeed(rootPid);
     } else {
-      // Even if rootPid already exited, walk any direct children still carrying ppid=rootPid
       queue.push(rootPid);
     }
   }
@@ -379,7 +604,6 @@ export async function discoverLiveRunnerProcesses(
       if (byPid.has(trackedPid)) {
         enqueueSeed(trackedPid);
       } else if (isPidAlive(trackedPid)) {
-        // Still addressable by OS (e.g., EPERM or transient ps miss): NEVER hide it!
         enqueueSeed(trackedPid, {
           pid: trackedPid,
           ppid: 1,
@@ -395,7 +619,20 @@ export async function discoverLiveRunnerProcesses(
     enqueueSeed(fenced.pid, byPid.get(fenced.pid) ?? fenced);
   }
 
-  // BFS through PPID tree to collect all recursive descendants (including grandchildren of escaped children)
+  // Seed 4: Escaped env-scrubbed/reparented processes holding the inherited sentinel FIFO fd
+  for (const holderPid of sentinelHoldersResult.pids) {
+    enqueueSeed(
+      holderPid,
+      byPid.get(holderPid) ?? {
+        pid: holderPid,
+        ppid: 1,
+        pgid: holderPid,
+        stat: 'R',
+      },
+    );
+  }
+
+  // BFS through PPID tree to collect all recursive descendants
   const visitedPpidRoots = new Set<number>();
   while (queue.length > 0) {
     const parentPid = queue.shift()!;
@@ -420,9 +657,15 @@ export async function discoverLiveRunnerProcesses(
     survivingPids.push(pgid);
   }
 
+  // Re-check sentinel EOF after scans so a process that died during scan doesn't cause stale false-open
+  const finalSentinelClosed = options?.sentinelPipe
+    ? options.sentinelPipe.isEof()
+    : true;
+
   return {
     scanComplete,
     pgidSignallable,
+    sentinelPipeClosed: finalSentinelClosed,
     liveEntries,
     survivingPids,
   };
@@ -430,7 +673,7 @@ export async function discoverLiveRunnerProcesses(
 
 /**
  * Lists all live (non-zombie) PIDs currently belonging to POSIX process group `pgid`
- * (and optionally escaped fenced/tracked descendants).
+ * (and optionally escaped fenced/sentinel/tracked descendants).
  */
 export async function listLiveProcessGroupPids(
   pgid: number,
@@ -461,10 +704,12 @@ export async function verifyProcessGroupOrphans(
         ? [pgid]
         : [];
 
-  // Honest zero-orphan proof (P0-3): NEVER claim verifiedZeroOrphans=true if any survivor exists
-  // OR if process/fence scanning could not complete cleanly!
+  // Honest anti-false-green proof (P0-3):
+  // NEVER claim verifiedZeroOrphans=true if sentinelPipeClosed is false,
+  // if any survivor PID remains, if original pgid is still signallable, or if scanning failed!
   const verifiedZeroOrphans =
     discovered.scanComplete &&
+    discovered.sentinelPipeClosed &&
     effectivePids.length === 0 &&
     !discovered.pgidSignallable;
 
@@ -473,6 +718,8 @@ export async function verifyProcessGroupOrphans(
     survivingPids: effectivePids,
     survivingOrphanCount: effectivePids.length,
     verifiedZeroOrphans,
+    sentinelPipeClosed: discovered.sentinelPipeClosed,
+    containmentLevel: detectRunnerContainmentLevel(),
     checkedAt: new Date().toISOString(),
   };
 }
@@ -483,6 +730,7 @@ export interface TerminateProcessGroupParams {
   isChildClosed: () => boolean;
   fenceToken?: string;
   trackedPids?: Set<number>;
+  sentinelPipe?: SentinelPipeView | null;
   gracePeriodMs?: number;
   hardDeadlineMs?: number;
   /**
@@ -503,8 +751,8 @@ export interface TerminateProcessGroupResult {
 
 /**
  * Terminates an entire detached process group PLUS any `setsid`/detached escaped descendants
- * (tracked by PPID tree and `OPCORBIT_RUNNER_FENCE`) via SIGTERM -> SIGKILL within <5s,
- * returning an honest OS-verified orphan proof.
+ * (tracked by PPID tree, `OPCORBIT_RUNNER_FENCE`, and inherited sentinel FIFO `lsof`)
+ * via SIGTERM -> SIGKILL within <5s, returning an honest OS-verified orphan proof.
  */
 export async function terminateProcessGroup(
   params: TerminateProcessGroupParams,
@@ -526,6 +774,7 @@ export async function terminateProcessGroup(
     fenceToken: params.fenceToken,
     trackedPids,
     rootPid: params.pgid,
+    sentinelPipe: params.sentinelPipe,
   };
   const discover = async () => {
     const state = params.discoverOverride
@@ -579,8 +828,6 @@ export async function terminateProcessGroup(
       if (!isSafeTargetPid(entry.pid)) continue;
       killPid(entry.pid, signal);
 
-      // If an escaped detached child became leader of its own process group (`entry.pgid === entry.pid`),
-      // signal that escaped group too so its own children die atomically (never signaling server's own pgid).
       if (
         !params.signalPidImpl &&
         entry.pgid === entry.pid &&
@@ -602,12 +849,13 @@ export async function terminateProcessGroup(
   const isFullyClean = (discovered: DiscoveredProcessGroupState): boolean =>
     params.isChildClosed() &&
     discovered.scanComplete &&
+    discovered.sentinelPipeClosed &&
     !discovered.pgidSignallable &&
     discovered.survivingPids.length === 0;
 
   const signalsSent: Array<'SIGTERM' | 'SIGKILL'> = [];
 
-  // Snapshot full process tree & fenced descendants BEFORE sending SIGTERM (before leader exits & reparents!)
+  // Snapshot full process tree, fenced descendants & sentinel FIFO holders BEFORE SIGTERM
   let currentState = await discover();
   if (isFullyClean(currentState)) {
     const orphanProof = await verifyProcessGroupOrphans(params.pgid, {
@@ -621,7 +869,7 @@ export async function terminateProcessGroup(
     };
   }
 
-  // Phase 1: SIGTERM original process group + all tracked/fenced escaped descendants
+  // Phase 1: SIGTERM original process group + all tracked/fenced/sentinel-holding descendants
   signalsSent.push('SIGTERM');
   signalAllTargets('SIGTERM', currentState);
 

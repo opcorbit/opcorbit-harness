@@ -17,9 +17,12 @@ import {
 } from './hmac';
 import {
   RUNNER_FENCE_ENV_KEY,
+  createSentinelPipe,
+  detectRunnerContainmentLevel,
   discoverLiveRunnerProcesses,
   terminateProcessGroup,
   verifyProcessGroupOrphans,
+  type SentinelPipeHandle,
 } from './process-group';
 import {
   ERR_RUNNER_COMMAND_FORBIDDEN,
@@ -115,8 +118,11 @@ interface ManagedRun {
   pid: number;
   pgid: number;
   fenceToken: string;
+  sentinelPipe: SentinelPipeHandle | null;
   trackedDescendantPids: Set<number>;
   descendantPollTimer: ReturnType<typeof setInterval> | null;
+  descendantPollInFlight: boolean;
+  naturalExitPromise: Promise<void> | null;
   startedAtMs: number;
   startedAtIso: string;
   gracePeriodMs: number;
@@ -327,6 +333,19 @@ export class RemoteRunnerServer {
         }),
       ),
     );
+
+    // Ensure all periodic timers & sentinel FIFO temp resources are fully disposed
+    for (const run of this.runs.values()) {
+      if (run.descendantPollTimer) {
+        clearInterval(run.descendantPollTimer);
+        run.descendantPollTimer = null;
+      }
+      if (run.timeoutTimer) {
+        clearTimeout(run.timeoutTimer);
+        run.timeoutTimer = null;
+      }
+      run.sentinelPipe?.dispose();
+    }
 
     if (this.server) {
       const srv = this.server;
@@ -624,15 +643,33 @@ export class RemoteRunnerServer {
 
     const fenceToken = `${body.dispatchId}:${randomBytes(12).toString('hex')}`;
     const childEnv = buildSanitizedChildEnv(fenceToken, body.env);
+    const sentinelPipe = createSentinelPipe();
 
-    // Spawn inside its own POSIX process group (`detached: true`) with shell disabled (no shell injection).
-    const child = spawn(authorizedCommand, args, {
-      detached: true,
-      shell: false,
-      stdio: ['ignore', 'pipe', 'pipe'],
-      cwd: typeof body.cwd === 'string' && body.cwd.length > 0 ? body.cwd : undefined,
-      env: childEnv,
-    });
+    // Spawn inside its own POSIX process group (`detached: true`) with shell disabled (no shell injection),
+    // passing the sentinel FIFO write-end on fd 3 so descendants inherit it across setsid/env-scrub/reparenting.
+    let child: ChildProcess;
+    try {
+      child = spawn(authorizedCommand, args, {
+        detached: true,
+        shell: false,
+        stdio: sentinelPipe
+          ? ['ignore', 'pipe', 'pipe', sentinelPipe.childWriteFd]
+          : ['ignore', 'pipe', 'pipe'],
+        cwd: typeof body.cwd === 'string' && body.cwd.length > 0 ? body.cwd : undefined,
+        env: childEnv,
+      });
+    } catch (err) {
+      sentinelPipe?.dispose();
+      this.sendJson(res, 422, {
+        ok: false,
+        code: ERR_RUNNER_PAYLOAD_INVALID,
+        message: `Failed to spawn worker process: ${err instanceof Error ? err.message : String(err)}`,
+      });
+      return;
+    } finally {
+      // Close server-side write copy IMMEDIATELY so EOF fires iff zero descendants hold fd 3!
+      sentinelPipe?.closeParentWriteCopy();
+    }
 
     const spawnPid = await new Promise<number>((resolve, reject) => {
       if (typeof child.pid === 'number' && child.pid > 0) {
@@ -655,6 +692,7 @@ export class RemoteRunnerServer {
         child.once('error', reject);
       }
     }).catch((err: unknown) => {
+      sentinelPipe?.dispose();
       this.sendJson(res, 422, {
         ok: false,
         code: ERR_RUNNER_PAYLOAD_INVALID,
@@ -683,8 +721,11 @@ export class RemoteRunnerServer {
       pid: spawnPid,
       pgid: spawnPid,
       fenceToken,
+      sentinelPipe,
       trackedDescendantPids: new Set([spawnPid]),
       descendantPollTimer: null,
+      descendantPollInFlight: false,
+      naturalExitPromise: null,
       startedAtMs,
       startedAtIso,
       gracePeriodMs,
@@ -704,25 +745,33 @@ export class RemoteRunnerServer {
       closedPromise,
     };
 
-    // Continuously record descendant PIDs (including detached/setsid escapes) while run is active
+    // Eliminate the 150ms blind window (P0-3): sample immediately at t=0 and every 25ms,
+    // keeping polling alive until final cleanup/abort finishes (NOT stopped on leader close!).
+    // During leader-alive phase skip expensive lsof (leader itself holds fd 3) so t=0/25ms PPID
+    // snapshots run at maximum speed; once leader closes or during abort, full sentinel lsof runs!
     const pollDescendants = async () => {
-      if (run.finished) return;
+      if (run.finished || run.descendantPollInFlight) return;
+      run.descendantPollInFlight = true;
       try {
         const state = await discoverLiveRunnerProcesses(run.pgid, {
           fenceToken: run.fenceToken,
           trackedPids: run.trackedDescendantPids,
           rootPid: run.pid,
+          sentinelPipe: run.childClosed ? run.sentinelPipe : null,
         });
         for (const pid of state.survivingPids) {
           run.trackedDescendantPids.add(pid);
         }
       } catch {
         // Non-fatal periodic discovery error; abort performs full re-scan
+      } finally {
+        run.descendantPollInFlight = false;
       }
     };
+    void pollDescendants();
     run.descendantPollTimer = setInterval(() => {
       void pollDescendants();
-    }, 150);
+    }, 25);
     run.descendantPollTimer.unref?.();
 
     this.runs.set(run.dispatchId, run);
@@ -776,16 +825,11 @@ export class RemoteRunnerServer {
         clearTimeout(run.timeoutTimer);
         run.timeoutTimer = null;
       }
-      if (run.descendantPollTimer) {
-        clearInterval(run.descendantPollTimer);
-        run.descendantPollTimer = null;
-      }
       run.resolveClosed();
 
-      // If an abort is actively running, let abortRunInternal finalize the exited event
-      // AFTER the entire process group is verified dead with 0 orphans!
+      // Do NOT stop descendantPollTimer here; keep tracking until final sweep/abort completes!
       if (!run.abortPromise && !run.finished) {
-        void this.finalizeNaturalExit(run);
+        run.naturalExitPromise = this.finalizeNaturalExit(run);
       }
     });
 
@@ -808,28 +852,40 @@ export class RemoteRunnerServer {
 
   private async finalizeNaturalExit(run: ManagedRun): Promise<void> {
     if (run.finished) return;
-    if (run.descendantPollTimer) {
-      clearInterval(run.descendantPollTimer);
-      run.descendantPollTimer = null;
-    }
-    // Check for any orphaned or detached/setsid escaped grandchildren left behind after leader exited
+    // Check for any orphaned, fenced, or sentinel-pipe-holding escaped grandchildren left behind
     const orphanOpts = {
       fenceToken: run.fenceToken,
       trackedPids: run.trackedDescendantPids,
       rootPid: run.pid,
+      sentinelPipe: run.sentinelPipe,
     };
     let orphanProof = await verifyProcessGroupOrphans(run.pgid, orphanOpts);
-    if (!orphanProof.verifiedZeroOrphans) {
+    if (!orphanProof.verifiedZeroOrphans && !run.abortPromise) {
       const cleanup = await terminateProcessGroup({
         child: run.child,
         pgid: run.pgid,
         isChildClosed: () => run.childClosed,
         fenceToken: run.fenceToken,
         trackedPids: run.trackedDescendantPids,
+        sentinelPipe: run.sentinelPipe,
         gracePeriodMs: Math.min(run.gracePeriodMs, 300),
       });
       orphanProof = cleanup.orphanProof;
     }
+
+    if (run.abortPromise) {
+      // Abort took ownership of finalizing this run
+      return;
+    }
+
+    if (run.descendantPollTimer) {
+      clearInterval(run.descendantPollTimer);
+      run.descendantPollTimer = null;
+    }
+    if (orphanProof.sentinelPipeClosed) {
+      run.sentinelPipe?.dispose();
+    }
+
     run.lastOrphanProof = orphanProof;
     run.finished = true;
 
@@ -1049,6 +1105,9 @@ export class RemoteRunnerServer {
       (sum, item) => sum + item.survivingOrphanCount,
       0,
     );
+    const allSentinelPipesClosed = abortedDispatches.every(
+      (item) => item.sentinelPipeClosed,
+    );
 
     return {
       ok: true,
@@ -1058,7 +1117,10 @@ export class RemoteRunnerServer {
       totalSurvivingOrphans,
       verifiedZeroOrphans:
         totalSurvivingOrphans === 0 &&
+        allSentinelPipesClosed &&
         abortedDispatches.every((item) => item.verifiedZeroOrphans),
+      allSentinelPipesClosed,
+      containmentLevel: detectRunnerContainmentLevel(),
       revokedAt: new Date(this.now()).toISOString(),
     };
   }
@@ -1076,15 +1138,16 @@ export class RemoteRunnerServer {
         clearTimeout(run.timeoutTimer);
         run.timeoutTimer = null;
       }
-      if (run.descendantPollTimer) {
-        clearInterval(run.descendantPollTimer);
-        run.descendantPollTimer = null;
+
+      if (run.naturalExitPromise) {
+        await run.naturalExitPromise.catch(() => {});
       }
 
       const orphanOpts = {
         fenceToken: run.fenceToken,
         trackedPids: run.trackedDescendantPids,
         rootPid: run.pid,
+        sentinelPipe: run.sentinelPipe,
       };
 
       if (run.finished) {
@@ -1098,12 +1161,20 @@ export class RemoteRunnerServer {
             isChildClosed: () => run.childClosed,
             fenceToken: run.fenceToken,
             trackedPids: run.trackedDescendantPids,
+            sentinelPipe: run.sentinelPipe,
             gracePeriodMs: params.gracePeriodMs,
             hardDeadlineMs: 4_500,
           });
           orphanProof = cleanup.orphanProof;
           signalsSent = cleanup.signalsSent;
           killDurationMs = cleanup.killDurationMs;
+        }
+        if (run.descendantPollTimer) {
+          clearInterval(run.descendantPollTimer);
+          run.descendantPollTimer = null;
+        }
+        if (orphanProof.sentinelPipeClosed) {
+          run.sentinelPipe?.dispose();
         }
         return {
           ok: true,
@@ -1116,6 +1187,8 @@ export class RemoteRunnerServer {
           survivingPids: orphanProof.survivingPids,
           survivingOrphanCount: orphanProof.survivingOrphanCount,
           verifiedZeroOrphans: orphanProof.verifiedZeroOrphans,
+          sentinelPipeClosed: orphanProof.sentinelPipeClosed,
+          containmentLevel: orphanProof.containmentLevel,
           controlEpoch: params.controlEpoch,
           abortedAt: new Date(this.now()).toISOString(),
         };
@@ -1136,6 +1209,7 @@ export class RemoteRunnerServer {
         isChildClosed: () => run.childClosed,
         fenceToken: run.fenceToken,
         trackedPids: run.trackedDescendantPids,
+        sentinelPipe: run.sentinelPipe,
         gracePeriodMs: params.gracePeriodMs,
         hardDeadlineMs: 4_500,
       });
@@ -1149,6 +1223,15 @@ export class RemoteRunnerServer {
             t.unref?.();
           }),
         ]);
+      }
+
+      // Stop periodic descendant polling ONLY after final abort sweep completes!
+      if (run.descendantPollTimer) {
+        clearInterval(run.descendantPollTimer);
+        run.descendantPollTimer = null;
+      }
+      if (killResult.orphanProof.sentinelPipeClosed) {
+        run.sentinelPipe?.dispose();
       }
 
       run.lastOrphanProof = killResult.orphanProof;
@@ -1177,6 +1260,8 @@ export class RemoteRunnerServer {
         survivingPids: killResult.orphanProof.survivingPids,
         survivingOrphanCount: killResult.orphanProof.survivingOrphanCount,
         verifiedZeroOrphans: killResult.orphanProof.verifiedZeroOrphans,
+        sentinelPipeClosed: killResult.orphanProof.sentinelPipeClosed,
+        containmentLevel: killResult.orphanProof.containmentLevel,
         controlEpoch: params.controlEpoch,
         abortedAt: new Date(this.now()).toISOString(),
       };

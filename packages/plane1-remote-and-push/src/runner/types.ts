@@ -208,11 +208,17 @@ export interface RunnerDispatchResponse {
   abortPath: string;
 }
 
+export type RunnerContainmentLevel =
+  | 'kernel_cgroup_v2'
+  | 'posix_pgid_fd_fence';
+
 export interface RunnerOrphanProof {
   pgid: number;
   survivingPids: number[];
   survivingOrphanCount: number;
   verifiedZeroOrphans: boolean;
+  sentinelPipeClosed: boolean;
+  containmentLevel: RunnerContainmentLevel;
   checkedAt: string;
 }
 
@@ -277,6 +283,8 @@ export interface RunnerAbortReceipt {
   survivingPids: number[];
   survivingOrphanCount: number;
   verifiedZeroOrphans: boolean;
+  sentinelPipeClosed: boolean;
+  containmentLevel: RunnerContainmentLevel;
   controlEpoch: number;
   abortedAt: string;
 }
@@ -294,6 +302,8 @@ export interface RunnerRevokeReceipt {
   abortedDispatches: RunnerAbortReceipt[];
   totalSurvivingOrphans: number;
   verifiedZeroOrphans: boolean;
+  allSentinelPipesClosed: boolean;
+  containmentLevel: RunnerContainmentLevel;
   revokedAt: string;
 }
 
