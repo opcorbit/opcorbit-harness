@@ -18,6 +18,8 @@ pub const ALLOWED_COMMANDS: &[&str] = &[
     "inspect_capabilities",
 ];
 pub const ALLOWED_EXTENSIONS: &[&str] = &["md", "txt", "json", "html", "csv"];
+pub const BINDINGS_SUBDIR: &str = ".f04-bindings";
+pub const BINDING_SCHEMA_VERSION: u32 = 1;
 pub const DECLARED_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; connect-src 'self' http://127.0.0.1:3000 http://127.0.0.1:3195 http://localhost:3000 http://localhost:3195 https:; object-src 'none'; media-src 'none'; frame-src 'none'; child-src 'none'; worker-src 'none'; manifest-src 'self'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -35,11 +37,30 @@ impl SecurityError {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArtifactBindingMetadata {
+    pub schema_version: u32,
+    pub filename: String,
+    pub artifact_id: String,
+    pub release_id: String,
+    pub original_release_epoch: u64,
+    pub server_release_receipt_id: String,
+    pub sha256: String,
+    pub byte_length: usize,
+    pub bound_origin: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SavedArtifactReceipt {
     pub filename: String,
     pub absolute_path: String,
     pub sandbox_dir: String,
+    pub binding_path: String,
+    pub artifact_id: String,
+    pub release_id: String,
+    pub original_release_epoch: u64,
+    pub server_release_receipt_id: String,
+    pub bound_origin: Option<String>,
     pub sha256: String,
     pub byte_length: usize,
     pub byte_exact_write_verified: bool,
@@ -49,13 +70,17 @@ pub struct SavedArtifactReceipt {
 pub struct VerifiedReopenReceipt {
     pub filename: String,
     pub absolute_path: String,
+    pub artifact_id: String,
+    pub release_id: String,
+    pub original_release_epoch: u64,
+    pub current_release_epoch: u64,
+    pub server_release_receipt_id: String,
+    pub bound_origin: Option<String>,
     pub content: String,
     pub sha256: String,
     pub expected_sha256: String,
     pub byte_length: usize,
     pub byte_exact_match: bool,
-    pub artifact_epoch: u64,
-    pub current_release_epoch: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -102,6 +127,88 @@ pub fn validate_sha256_hex(digest: &str) -> Result<String, SecurityError> {
         ));
     }
     Ok(normalized.to_string())
+}
+
+pub fn validate_artifact_id(artifact_id: &str) -> Result<String, SecurityError> {
+    let trimmed = artifact_id.trim();
+    if trimmed.len() < 6
+        || trimmed.len() > 128
+        || !trimmed.starts_with("art_")
+        || !trimmed
+            .bytes()
+            .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-'))
+    {
+        return Err(SecurityError::new(
+            "INVALID_ARTIFACT_ID",
+            "artifact_id must match ^art_[a-z0-9_-]+$ (6..=128 chars)",
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+pub fn validate_release_id(release_id: &str) -> Result<String, SecurityError> {
+    let trimmed = release_id.trim();
+    if trimmed.len() < 6
+        || trimmed.len() > 128
+        || !trimmed.starts_with("rel_")
+        || !trimmed
+            .bytes()
+            .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-'))
+    {
+        return Err(SecurityError::new(
+            "INVALID_RELEASE_ID",
+            "release_id must match ^rel_[a-z0-9_-]+$ (6..=128 chars)",
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+pub fn validate_server_receipt_id(receipt_id: &str) -> Result<String, SecurityError> {
+    let trimmed = receipt_id.trim();
+    if trimmed.len() < 6
+        || trimmed.len() > 128
+        || !trimmed
+            .bytes()
+            .all(|b| matches!(b, b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' | b'-'))
+    {
+        return Err(SecurityError::new(
+            "INVALID_RECEIPT_ID",
+            "server_release_receipt_id must be 6..=128 safe ASCII characters",
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+pub fn validate_epoch(epoch: u64, field_name: &str) -> Result<u64, SecurityError> {
+    if epoch == 0 {
+        return Err(SecurityError::new(
+            "INVALID_EPOCH",
+            format!("{} must be a positive integer (>= 1)", field_name),
+        ));
+    }
+    Ok(epoch)
+}
+
+pub fn validate_bound_origin(bound_origin: Option<&str>) -> Result<Option<String>, SecurityError> {
+    let Some(raw) = bound_origin else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.len() > 256
+        || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+        || !(trimmed.starts_with("http://127.0.0.1")
+            || trimmed.starts_with("http://localhost")
+            || trimmed.starts_with("https://"))
+    {
+        return Err(SecurityError::new(
+            "INVALID_BOUND_ORIGIN",
+            "bound_origin must be an allowed loopback HTTP or HTTPS origin",
+        ));
+    }
+    Ok(Some(trimmed.to_string()))
 }
 
 pub fn validate_window_label(label: &str) -> Result<(), SecurityError> {
@@ -314,15 +421,223 @@ fn ensure_target_safe(canonical_dir: &Path, safe_name: &str) -> Result<PathBuf, 
     Ok(target)
 }
 
+fn ensure_safe_bindings_dir(canonical_exports_dir: &Path) -> Result<PathBuf, SecurityError> {
+    let bindings_dir = canonical_exports_dir.join(BINDINGS_SUBDIR);
+    if let Ok(meta) = fs::symlink_metadata(&bindings_dir) {
+        if meta.file_type().is_symlink() {
+            return Err(SecurityError::new(
+                "SYMLINK_REJECTED",
+                "Bindings metadata directory cannot be a symlink",
+            ));
+        }
+        if !meta.file_type().is_dir() {
+            return Err(SecurityError::new(
+                "PATH_TRAVERSAL_REJECTED",
+                "Bindings metadata path is not a regular directory",
+            ));
+        }
+    } else {
+        fs::create_dir_all(&bindings_dir).map_err(|err| {
+            SecurityError::new(
+                "IO_ERROR",
+                format!("Failed to create bindings metadata directory: {}", err),
+            )
+        })?;
+    }
+
+    let meta = fs::symlink_metadata(&bindings_dir).map_err(|err| {
+        SecurityError::new(
+            "IO_ERROR",
+            format!("Failed to stat bindings metadata directory: {}", err),
+        )
+    })?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return Err(SecurityError::new(
+            "SYMLINK_REJECTED",
+            "Bindings metadata directory failed symlink/directory verification",
+        ));
+    }
+
+    let canonical_bindings = fs::canonicalize(&bindings_dir).map_err(|err| {
+        SecurityError::new(
+            "IO_ERROR",
+            format!("Failed to canonicalize bindings directory: {}", err),
+        )
+    })?;
+    if canonical_bindings.parent() != Some(canonical_exports_dir) {
+        return Err(SecurityError::new(
+            "PATH_TRAVERSAL_REJECTED",
+            "Bindings directory escaped sandbox exports directory",
+        ));
+    }
+    Ok(canonical_bindings)
+}
+
+fn binding_filename(safe_name: &str) -> String {
+    format!("{}.binding.json", safe_name)
+}
+
+fn read_verified_binding_in_dir(
+    canonical_exports_dir: &Path,
+    safe_name: &str,
+) -> Result<ArtifactBindingMetadata, SecurityError> {
+    let bindings_dir = canonical_exports_dir.join(BINDINGS_SUBDIR);
+    let meta = match fs::symlink_metadata(&bindings_dir) {
+        Ok(m) => m,
+        Err(_) => {
+            return Err(SecurityError::new(
+                "BINDING_METADATA_MISSING",
+                format!(
+                    "Immutable artifact binding metadata missing for '{}'; refuse to trust unbound disk payload",
+                    safe_name
+                ),
+            ));
+        }
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return Err(SecurityError::new(
+            "SYMLINK_REJECTED",
+            "Bindings metadata directory is a symlink or invalid type",
+        ));
+    }
+    let canonical_bindings = fs::canonicalize(&bindings_dir).map_err(|err| {
+        SecurityError::new(
+            "IO_ERROR",
+            format!("Failed to canonicalize bindings directory: {}", err),
+        )
+    })?;
+    if canonical_bindings.parent() != Some(canonical_exports_dir) {
+        return Err(SecurityError::new(
+            "PATH_TRAVERSAL_REJECTED",
+            "Bindings directory escaped sandbox exports directory",
+        ));
+    }
+
+    let bname = binding_filename(safe_name);
+    let binding_target = ensure_target_safe(&canonical_bindings, &bname)?;
+    if !binding_target.exists() {
+        return Err(SecurityError::new(
+            "BINDING_METADATA_MISSING",
+            format!(
+                "Immutable artifact binding metadata missing for '{}'; refuse to trust unbound disk payload",
+                safe_name
+            ),
+        ));
+    }
+
+    let mut open_opts = OpenOptions::new();
+    open_opts.read(true);
+    #[cfg(target_os = "macos")]
+    open_opts.custom_flags(MACOS_O_NOFOLLOW);
+
+    let mut file = open_opts.open(&binding_target).map_err(|err| {
+        if err.raw_os_error() == Some(62) {
+            SecurityError::new(
+                "SYMLINK_REJECTED",
+                format!("Kernel O_NOFOLLOW rejected symlink binding file '{}'", bname),
+            )
+        } else {
+            SecurityError::new(
+                "IO_ERROR",
+                format!("Failed to read binding metadata: {}", err),
+            )
+        }
+    })?;
+
+    let mut raw = Vec::new();
+    file.read_to_end(&mut raw).map_err(|err| {
+        SecurityError::new(
+            "IO_ERROR",
+            format!("Failed to read binding metadata bytes: {}", err),
+        )
+    })?;
+
+    let parsed: ArtifactBindingMetadata = serde_json::from_slice(&raw).map_err(|err| {
+        SecurityError::new(
+            "BINDING_METADATA_CORRUPTED",
+            format!("Failed to parse immutable artifact binding metadata: {}", err),
+        )
+    })?;
+
+    if parsed.schema_version != BINDING_SCHEMA_VERSION || parsed.filename != safe_name {
+        return Err(SecurityError::new(
+            "BINDING_METADATA_CORRUPTED",
+            "Persisted artifact binding schema version or filename mismatch",
+        ));
+    }
+    validate_artifact_id(&parsed.artifact_id).map_err(|_| {
+        SecurityError::new(
+            "BINDING_METADATA_CORRUPTED",
+            "Persisted binding contains invalid artifact_id",
+        )
+    })?;
+    validate_release_id(&parsed.release_id).map_err(|_| {
+        SecurityError::new(
+            "BINDING_METADATA_CORRUPTED",
+            "Persisted binding contains invalid release_id",
+        )
+    })?;
+    validate_server_receipt_id(&parsed.server_release_receipt_id).map_err(|_| {
+        SecurityError::new(
+            "BINDING_METADATA_CORRUPTED",
+            "Persisted binding contains invalid server_release_receipt_id",
+        )
+    })?;
+    validate_epoch(parsed.original_release_epoch, "original_release_epoch").map_err(|_| {
+        SecurityError::new(
+            "BINDING_METADATA_CORRUPTED",
+            "Persisted binding contains invalid original_release_epoch",
+        )
+    })?;
+    validate_sha256_hex(&parsed.sha256).map_err(|_| {
+        SecurityError::new(
+            "BINDING_METADATA_CORRUPTED",
+            "Persisted binding contains invalid sha256 digest",
+        )
+    })?;
+    if parsed.byte_length == 0 {
+        return Err(SecurityError::new(
+            "BINDING_METADATA_CORRUPTED",
+            "Persisted binding byte_length must be positive",
+        ));
+    }
+    validate_bound_origin(parsed.bound_origin.as_deref()).map_err(|_| {
+        SecurityError::new(
+            "BINDING_METADATA_CORRUPTED",
+            "Persisted binding contains invalid bound_origin",
+        )
+    })?;
+
+    Ok(parsed)
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn save_verified_artifact_in_dir(
     exports_dir: &Path,
     filename: &str,
     content: &str,
     expected_sha256: &str,
+    artifact_id: &str,
+    release_id: &str,
+    original_release_epoch: u64,
+    server_release_receipt_id: &str,
+    bound_origin: Option<&str>,
 ) -> Result<SavedArtifactReceipt, SecurityError> {
     let safe_name = validate_safe_filename(filename)?;
     let expected = validate_sha256_hex(expected_sha256)?;
+    let valid_artifact_id = validate_artifact_id(artifact_id)?;
+    let valid_release_id = validate_release_id(release_id)?;
+    let valid_original_epoch = validate_epoch(original_release_epoch, "original_release_epoch")?;
+    let valid_receipt_id = validate_server_receipt_id(server_release_receipt_id)?;
+    let valid_origin = validate_bound_origin(bound_origin)?;
+
     let bytes = content.as_bytes();
+    if bytes.is_empty() {
+        return Err(SecurityError::new(
+            "EMPTY_ARTIFACT",
+            "Artifact payload cannot be empty",
+        ));
+    }
     let actual_sha256 = compute_sha256_hex(bytes);
 
     if actual_sha256 != expected {
@@ -337,6 +652,9 @@ pub fn save_verified_artifact_in_dir(
 
     let canonical_dir = ensure_safe_exports_dir(exports_dir)?;
     let target = ensure_target_safe(&canonical_dir, &safe_name)?;
+    let canonical_bindings = ensure_safe_bindings_dir(&canonical_dir)?;
+    let bname = binding_filename(&safe_name);
+    let binding_target = ensure_target_safe(&canonical_bindings, &bname)?;
 
     let mut open_opts = OpenOptions::new();
     open_opts.write(true).create(true).truncate(true);
@@ -380,38 +698,138 @@ pub fn save_verified_artifact_in_dir(
         ));
     }
 
+    let binding = ArtifactBindingMetadata {
+        schema_version: BINDING_SCHEMA_VERSION,
+        filename: safe_name.clone(),
+        artifact_id: valid_artifact_id.clone(),
+        release_id: valid_release_id.clone(),
+        original_release_epoch: valid_original_epoch,
+        server_release_receipt_id: valid_receipt_id.clone(),
+        sha256: persisted_sha256.clone(),
+        byte_length: persisted.len(),
+        bound_origin: valid_origin.clone(),
+    };
+    let binding_bytes = serde_json::to_vec_pretty(&binding).map_err(|err| {
+        SecurityError::new(
+            "IO_ERROR",
+            format!("Failed to serialize artifact binding metadata: {}", err),
+        )
+    })?;
+
+    let mut binding_open = OpenOptions::new();
+    binding_open.write(true).create(true).truncate(true);
+    #[cfg(target_os = "macos")]
+    binding_open.custom_flags(MACOS_O_NOFOLLOW);
+
+    let mut binding_file = binding_open.open(&binding_target).map_err(|err| {
+        if err.raw_os_error() == Some(62) {
+            SecurityError::new(
+                "SYMLINK_REJECTED",
+                format!("Kernel O_NOFOLLOW rejected symlink binding target '{}'", bname),
+            )
+        } else {
+            SecurityError::new(
+                "IO_ERROR",
+                format!("Failed to open binding metadata for write: {}", err),
+            )
+        }
+    })?;
+    binding_file.write_all(&binding_bytes).map_err(|err| {
+        SecurityError::new("IO_ERROR", format!("Failed to write binding metadata: {}", err))
+    })?;
+    binding_file.sync_all().map_err(|err| {
+        SecurityError::new("IO_ERROR", format!("Failed to sync binding metadata: {}", err))
+    })?;
+
+    // Verify persisted binding can be read back identically.
+    let readback_binding = read_verified_binding_in_dir(&canonical_dir, &safe_name)?;
+    if readback_binding != binding {
+        return Err(SecurityError::new(
+            "BINDING_METADATA_CORRUPTED",
+            "Post-write binding readback did not match written immutable metadata",
+        ));
+    }
+
     Ok(SavedArtifactReceipt {
         filename: safe_name,
         absolute_path: target.to_string_lossy().to_string(),
         sandbox_dir: canonical_dir.to_string_lossy().to_string(),
+        binding_path: binding_target.to_string_lossy().to_string(),
+        artifact_id: valid_artifact_id,
+        release_id: valid_release_id,
+        original_release_epoch: valid_original_epoch,
+        server_release_receipt_id: valid_receipt_id,
+        bound_origin: valid_origin,
         sha256: persisted_sha256,
         byte_length: persisted.len(),
         byte_exact_write_verified: true,
     })
 }
 
+/// F04 fail-closed reopen verifier:
+/// Reads persisted immutable binding metadata (`artifact_id`, `original_release_epoch`, `sha256`)
+/// from `.f04-bindings/<filename>.binding.json` instead of trusting caller-synthesized epochs.
 pub fn reopen_and_verify_artifact_in_dir(
     exports_dir: &Path,
     filename: &str,
-    expected_sha256: &str,
     current_release_epoch: u64,
-    artifact_epoch: u64,
+    expected_artifact_id: Option<&str>,
+    expected_sha256: Option<&str>,
 ) -> Result<VerifiedReopenReceipt, SecurityError> {
-    // F04 hard gate: reject stale or revoked drafts BEFORE touching disk payload.
-    if artifact_epoch < current_release_epoch {
+    let safe_name = validate_safe_filename(filename)?;
+    let valid_current_epoch = validate_epoch(current_release_epoch, "current_release_epoch")?;
+    let expected_id = match expected_artifact_id {
+        Some(id) => Some(validate_artifact_id(id)?),
+        None => None,
+    };
+    let expected_digest_override = match expected_sha256 {
+        Some(d) => Some(validate_sha256_hex(d)?),
+        None => None,
+    };
+
+    let canonical_dir = ensure_safe_exports_dir(exports_dir)?;
+    let target = ensure_target_safe(&canonical_dir, &safe_name)?;
+
+    // Read persisted immutable binding metadata BEFORE trusting or reading payload bytes.
+    let binding = match read_verified_binding_in_dir(&canonical_dir, &safe_name) {
+        Ok(b) => b,
+        Err(err) => {
+            if err.code == "BINDING_METADATA_MISSING" && !target.exists() {
+                return Err(SecurityError::new(
+                    "ARTIFACT_NOT_FOUND",
+                    format!(
+                        "Artifact '{}' does not exist in sandbox exports directory",
+                        safe_name
+                    ),
+                ));
+            }
+            return Err(err);
+        }
+    };
+
+    if let Some(ref exp_id) = expected_id {
+        if binding.artifact_id != *exp_id {
+            return Err(SecurityError::new(
+                "BINDING_MISMATCH",
+                format!(
+                    "Persisted artifact_id '{}' does not match expected '{}'",
+                    binding.artifact_id, exp_id
+                ),
+            ));
+        }
+    }
+
+    // F04 hard gate: compare persisted original_release_epoch against authoritative current_release_epoch
+    // BEFORE reading or returning disk payload (eliminates self-comparing synthetic epoch bypass).
+    if binding.original_release_epoch < valid_current_epoch {
         return Err(SecurityError::new(
             "STALE_DRAFT_REJECTED",
             format!(
-                "Stale or revoked draft rejected: artifact_epoch ({}) < current_release_epoch ({}). Re-issue or verify against the latest release before opening.",
-                artifact_epoch, current_release_epoch
+                "Stale or revoked artifact rejected: persisted original_release_epoch ({}) < current_release_epoch ({}) for artifact '{}'. Re-verify against the latest active release before opening.",
+                binding.original_release_epoch, valid_current_epoch, binding.artifact_id
             ),
         ));
     }
-
-    let safe_name = validate_safe_filename(filename)?;
-    let expected = validate_sha256_hex(expected_sha256)?;
-    let canonical_dir = ensure_safe_exports_dir(exports_dir)?;
-    let target = ensure_target_safe(&canonical_dir, &safe_name)?;
 
     if !target.exists() {
         return Err(SecurityError::new(
@@ -451,14 +869,26 @@ pub fn reopen_and_verify_artifact_in_dir(
     })?;
 
     let actual_sha256 = compute_sha256_hex(&raw_bytes);
-    if actual_sha256 != expected {
+    if actual_sha256 != binding.sha256 || raw_bytes.len() != binding.byte_length {
         return Err(SecurityError::new(
             "DIGEST_MISMATCH",
             format!(
-                "Reopened file failed byte-for-byte SHA-256 verification: expected {}, disk has {}",
-                expected, actual_sha256
+                "Reopened file failed byte-for-byte SHA-256 verification against persisted binding: bound {}, disk has {}",
+                binding.sha256, actual_sha256
             ),
         ));
+    }
+
+    if let Some(ref exp_sha) = expected_digest_override {
+        if actual_sha256 != *exp_sha {
+            return Err(SecurityError::new(
+                "DIGEST_MISMATCH",
+                format!(
+                    "Reopened file failed SHA-256 verification against expected digest: expected {}, disk has {}",
+                    exp_sha, actual_sha256
+                ),
+            ));
+        }
     }
 
     let content = String::from_utf8(raw_bytes.clone()).map_err(|err| {
@@ -471,13 +901,17 @@ pub fn reopen_and_verify_artifact_in_dir(
     Ok(VerifiedReopenReceipt {
         filename: safe_name,
         absolute_path: target.to_string_lossy().to_string(),
+        artifact_id: binding.artifact_id,
+        release_id: binding.release_id,
+        original_release_epoch: binding.original_release_epoch,
+        current_release_epoch: valid_current_epoch,
+        server_release_receipt_id: binding.server_release_receipt_id,
+        bound_origin: binding.bound_origin,
         content,
         sha256: actual_sha256,
-        expected_sha256: expected,
+        expected_sha256: binding.sha256,
         byte_length: raw_bytes.len(),
         byte_exact_match: true,
-        artifact_epoch,
-        current_release_epoch,
     })
 }
 
@@ -541,8 +975,13 @@ mod tests {
     use std::fs;
     use tempfile::TempDir;
 
+    const TEST_ARTIFACT_ID: &str = "art_alpha_visible_001";
+    const TEST_RELEASE_ID: &str = "rel_alpha_visible_001";
+    const TEST_RECEIPT_ID: &str = "rcpt_test_0001";
+    const TEST_ORIGIN: &str = "http://127.0.0.1:3000";
+
     #[test]
-    fn test_save_and_reopen_byte_exact_sha256_match_with_chinese_utf8() {
+    fn test_save_and_reopen_byte_exact_sha256_match_with_persisted_binding() {
         let dir = TempDir::new().expect("tempdir");
         let exports = dir.path().join("exports");
         let content = "# 合成商机 A 品牌单页\n\n内部复核结论：无未核实报价与吞吐承诺。\n";
@@ -553,25 +992,39 @@ mod tests {
             "brand-onepager-opp-alpha-v2.md",
             content,
             &expected,
+            TEST_ARTIFACT_ID,
+            TEST_RELEASE_ID,
+            2,
+            TEST_RECEIPT_ID,
+            Some(TEST_ORIGIN),
         )
         .expect("save should succeed");
         assert_eq!(saved.sha256, expected);
-        assert_eq!(saved.byte_length, content.as_bytes().len());
+        assert_eq!(saved.byte_length, content.len());
+        assert_eq!(saved.artifact_id, TEST_ARTIFACT_ID);
+        assert_eq!(saved.release_id, TEST_RELEASE_ID);
+        assert_eq!(saved.original_release_epoch, 2);
+        assert_eq!(saved.server_release_receipt_id, TEST_RECEIPT_ID);
+        assert_eq!(saved.bound_origin.as_deref(), Some(TEST_ORIGIN));
         assert!(saved.byte_exact_write_verified);
+        assert!(Path::new(&saved.binding_path).exists());
 
         let reopened = reopen_and_verify_artifact_in_dir(
             &exports,
             "brand-onepager-opp-alpha-v2.md",
-            &expected,
             2,
-            2,
+            Some(TEST_ARTIFACT_ID),
+            Some(&expected),
         )
         .expect("reopen should succeed");
         assert!(reopened.byte_exact_match);
         assert_eq!(reopened.sha256, expected);
         assert_eq!(reopened.content, content);
-        assert_eq!(reopened.artifact_epoch, 2);
+        assert_eq!(reopened.artifact_id, TEST_ARTIFACT_ID);
+        assert_eq!(reopened.release_id, TEST_RELEASE_ID);
+        assert_eq!(reopened.original_release_epoch, 2);
         assert_eq!(reopened.current_release_epoch, 2);
+        assert_eq!(reopened.server_release_receipt_id, TEST_RECEIPT_ID);
     }
 
     #[test]
@@ -588,14 +1041,25 @@ mod tests {
             "sub/nested.md",
             ".env",
             ".hidden.md",
+            ".f04-bindings/evil.md",
             "a..b.md",
             "bad\0name.md",
             "C:secret.md",
         ];
 
         for bad in traversal_cases {
-            let err = save_verified_artifact_in_dir(&exports, bad, content, &sha)
-                .expect_err(&format!("expected path traversal rejection for '{}'", bad));
+            let err = save_verified_artifact_in_dir(
+                &exports,
+                bad,
+                content,
+                &sha,
+                TEST_ARTIFACT_ID,
+                TEST_RELEASE_ID,
+                1,
+                TEST_RECEIPT_ID,
+                Some(TEST_ORIGIN),
+            )
+            .expect_err(&format!("expected path traversal rejection for '{}'", bad));
             assert_eq!(
                 err.code, "PATH_TRAVERSAL_REJECTED",
                 "unexpected error for '{}': {:?}",
@@ -603,14 +1067,24 @@ mod tests {
             );
         }
 
-        let invalid_ext = save_verified_artifact_in_dir(&exports, "run.sh", content, &sha)
-            .expect_err("shell script extension must be rejected");
+        let invalid_ext = save_verified_artifact_in_dir(
+            &exports,
+            "run.sh",
+            content,
+            &sha,
+            TEST_ARTIFACT_ID,
+            TEST_RELEASE_ID,
+            1,
+            TEST_RECEIPT_ID,
+            Some(TEST_ORIGIN),
+        )
+        .expect_err("shell script extension must be rejected");
         assert_eq!(invalid_ext.code, "INVALID_FILENAME");
     }
 
     #[cfg(unix)]
     #[test]
-    fn test_symlink_target_rejected_on_save_and_reopen() {
+    fn test_symlink_target_and_binding_rejected_on_save_and_reopen() {
         use std::os::unix::fs::symlink;
 
         let dir = TempDir::new().expect("tempdir");
@@ -626,8 +1100,18 @@ mod tests {
         let content = "overwrite attempt";
         let sha = compute_sha256_hex(content.as_bytes());
 
-        let save_err = save_verified_artifact_in_dir(&exports, "sneaky.md", content, &sha)
-            .expect_err("symlink save must be rejected");
+        let save_err = save_verified_artifact_in_dir(
+            &exports,
+            "sneaky.md",
+            content,
+            &sha,
+            TEST_ARTIFACT_ID,
+            TEST_RELEASE_ID,
+            1,
+            TEST_RECEIPT_ID,
+            Some(TEST_ORIGIN),
+        )
+        .expect_err("symlink save must be rejected");
         assert_eq!(save_err.code, "SYMLINK_REJECTED");
         assert_eq!(
             fs::read_to_string(&outside_file).expect("outside unchanged"),
@@ -635,44 +1119,196 @@ mod tests {
         );
 
         let outside_sha = compute_sha256_hex(b"SECRET_OUTSIDE_SANDBOX");
-        let reopen_err =
-            reopen_and_verify_artifact_in_dir(&exports, "sneaky.md", &outside_sha, 1, 1)
-                .expect_err("symlink reopen must be rejected");
+        let reopen_err = reopen_and_verify_artifact_in_dir(
+            &exports,
+            "sneaky.md",
+            1,
+            Some(TEST_ARTIFACT_ID),
+            Some(&outside_sha),
+        )
+        .expect_err("symlink reopen must be rejected");
         assert_eq!(reopen_err.code, "SYMLINK_REJECTED");
+
+        // Also test symlinked binding sidecar file rejection.
+        let valid_content = "legit content";
+        let valid_sha = compute_sha256_hex(valid_content.as_bytes());
+        let saved = save_verified_artifact_in_dir(
+            &exports,
+            "legit.md",
+            valid_content,
+            &valid_sha,
+            TEST_ARTIFACT_ID,
+            TEST_RELEASE_ID,
+            1,
+            TEST_RECEIPT_ID,
+            Some(TEST_ORIGIN),
+        )
+        .expect("legit save succeeds");
+        fs::remove_file(&saved.binding_path).expect("remove original binding");
+        symlink(&outside_file, &saved.binding_path).expect("symlink binding");
+        let binding_symlink_err =
+            reopen_and_verify_artifact_in_dir(&exports, "legit.md", 1, None, None)
+                .expect_err("symlinked binding must be rejected");
+        assert_eq!(binding_symlink_err.code, "SYMLINK_REJECTED");
     }
 
     #[test]
-    fn test_stale_draft_rejected_when_artifact_epoch_older_than_release_epoch() {
+    fn test_same_bytes_revoked_original_epoch_rejected_using_persisted_binding() {
         let dir = TempDir::new().expect("tempdir");
         let exports = dir.path().join("exports");
-        let content = "draft v1 content";
+        let content = "immutable approved bytes saved at epoch 1";
         let sha = compute_sha256_hex(content.as_bytes());
 
-        save_verified_artifact_in_dir(&exports, "draft-v1.md", content, &sha)
-            .expect("initial save succeeds");
+        // Saved while authoritative release epoch was 1.
+        save_verified_artifact_in_dir(
+            &exports,
+            "draft-v1.md",
+            content,
+            &sha,
+            TEST_ARTIFACT_ID,
+            TEST_RELEASE_ID,
+            1,
+            TEST_RECEIPT_ID,
+            Some(TEST_ORIGIN),
+        )
+        .expect("initial save succeeds");
 
-        let err = reopen_and_verify_artifact_in_dir(&exports, "draft-v1.md", &sha, 2, 1)
-            .expect_err("stale draft must be rejected");
+        // After C01 revocation advances authoritative epoch to 2, disk bytes are identical
+        // and caller cannot pass a forged artifact_epoch — Rust reads persisted original_release_epoch=1.
+        let err = reopen_and_verify_artifact_in_dir(
+            &exports,
+            "draft-v1.md",
+            2,
+            Some(TEST_ARTIFACT_ID),
+            Some(&sha),
+        )
+        .expect_err("same bytes with revoked original_release_epoch must be rejected");
         assert_eq!(err.code, "STALE_DRAFT_REJECTED");
-        assert!(err.message.contains("artifact_epoch (1) < current_release_epoch (2)"));
+        assert!(err
+            .message
+            .contains("persisted original_release_epoch (1) < current_release_epoch (2)"));
     }
 
     #[test]
-    fn test_tampered_file_on_disk_rejected_on_reopen() {
+    fn test_one_byte_tampered_file_on_disk_rejected_on_reopen() {
         let dir = TempDir::new().expect("tempdir");
         let exports = dir.path().join("exports");
         let content = "approved content v2";
         let sha = compute_sha256_hex(content.as_bytes());
 
-        let saved = save_verified_artifact_in_dir(&exports, "approved-v2.md", content, &sha)
-            .expect("save succeeds");
+        let saved = save_verified_artifact_in_dir(
+            &exports,
+            "approved-v2.md",
+            content,
+            &sha,
+            TEST_ARTIFACT_ID,
+            TEST_RELEASE_ID,
+            2,
+            TEST_RECEIPT_ID,
+            Some(TEST_ORIGIN),
+        )
+        .expect("save succeeds");
 
-        // Simulate out-of-band disk tampering.
-        fs::write(&saved.absolute_path, "tampered content v2!").expect("tamper disk file");
+        // Flip exactly 1 byte on disk (same length, 1 byte modified).
+        let mut tampered = content.as_bytes().to_vec();
+        tampered[0] = b'A'; // 'a' -> 'A' (1-byte tamper)
+        fs::write(&saved.absolute_path, &tampered).expect("tamper 1 byte on disk");
 
-        let err = reopen_and_verify_artifact_in_dir(&exports, "approved-v2.md", &sha, 2, 2)
-            .expect_err("tampered file must fail SHA-256 check");
+        let err = reopen_and_verify_artifact_in_dir(&exports, "approved-v2.md", 2, None, None)
+            .expect_err("1-byte tampered file must fail SHA-256 check against persisted binding");
         assert_eq!(err.code, "DIGEST_MISMATCH");
+    }
+
+    #[test]
+    fn test_missing_or_corrupted_binding_metadata_fails_closed() {
+        let dir = TempDir::new().expect("tempdir");
+        let exports = dir.path().join("exports");
+        fs::create_dir_all(&exports).expect("create exports");
+
+        // Unbound file dropped directly into sandbox directory must fail closed.
+        fs::write(exports.join("unbound.md"), "untracked payload").expect("write unbound");
+        let missing_err =
+            reopen_and_verify_artifact_in_dir(&exports, "unbound.md", 1, None, None)
+                .expect_err("unbound file must fail closed");
+        assert_eq!(missing_err.code, "BINDING_METADATA_MISSING");
+
+        // Corrupted binding JSON must fail closed.
+        let content = "bound payload";
+        let sha = compute_sha256_hex(content.as_bytes());
+        let saved = save_verified_artifact_in_dir(
+            &exports,
+            "corrupt.md",
+            content,
+            &sha,
+            TEST_ARTIFACT_ID,
+            TEST_RELEASE_ID,
+            1,
+            TEST_RECEIPT_ID,
+            Some(TEST_ORIGIN),
+        )
+        .expect("save succeeds");
+        fs::write(&saved.binding_path, "{broken-json").expect("corrupt binding");
+        let corrupt_err =
+            reopen_and_verify_artifact_in_dir(&exports, "corrupt.md", 1, None, None)
+                .expect_err("corrupted binding must fail closed");
+        assert_eq!(corrupt_err.code, "BINDING_METADATA_CORRUPTED");
+    }
+
+    #[test]
+    fn test_invalid_provenance_ids_and_zero_epoch_rejected() {
+        let dir = TempDir::new().expect("tempdir");
+        let exports = dir.path().join("exports");
+        let content = "payload";
+        let sha = compute_sha256_hex(content.as_bytes());
+
+        assert_eq!(
+            save_verified_artifact_in_dir(
+                &exports,
+                "bad-id.md",
+                content,
+                &sha,
+                "invalid_id",
+                TEST_RELEASE_ID,
+                1,
+                TEST_RECEIPT_ID,
+                None,
+            )
+            .unwrap_err()
+            .code,
+            "INVALID_ARTIFACT_ID"
+        );
+        assert_eq!(
+            save_verified_artifact_in_dir(
+                &exports,
+                "bad-rel.md",
+                content,
+                &sha,
+                TEST_ARTIFACT_ID,
+                "bad_rel",
+                1,
+                TEST_RECEIPT_ID,
+                None,
+            )
+            .unwrap_err()
+            .code,
+            "INVALID_RELEASE_ID"
+        );
+        assert_eq!(
+            save_verified_artifact_in_dir(
+                &exports,
+                "zero-epoch.md",
+                content,
+                &sha,
+                TEST_ARTIFACT_ID,
+                TEST_RELEASE_ID,
+                0,
+                TEST_RECEIPT_ID,
+                None,
+            )
+            .unwrap_err()
+            .code,
+            "INVALID_EPOCH"
+        );
     }
 
     #[test]

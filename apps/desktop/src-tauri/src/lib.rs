@@ -32,16 +32,32 @@ fn verify_caller_context(window: &WebviewWindow) -> Result<(String, String), Sec
 }
 
 #[tauri::command(rename_all = "snake_case")]
+#[allow(clippy::too_many_arguments)]
 fn save_verified_artifact(
     app: AppHandle,
     window: WebviewWindow,
     filename: String,
     content: String,
     expected_sha256: String,
+    artifact_id: String,
+    release_id: String,
+    original_release_epoch: u64,
+    server_release_receipt_id: String,
+    bound_origin: Option<String>,
 ) -> Result<SavedArtifactReceipt, SecurityError> {
     verify_caller_context(&window)?;
     let exports_dir = resolve_exports_dir(&app)?;
-    save_verified_artifact_in_dir(&exports_dir, &filename, &content, &expected_sha256)
+    save_verified_artifact_in_dir(
+        &exports_dir,
+        &filename,
+        &content,
+        &expected_sha256,
+        &artifact_id,
+        &release_id,
+        original_release_epoch,
+        &server_release_receipt_id,
+        bound_origin.as_deref(),
+    )
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -49,18 +65,18 @@ fn reopen_and_verify_artifact(
     app: AppHandle,
     window: WebviewWindow,
     filename: String,
-    expected_sha256: String,
     current_release_epoch: u64,
-    artifact_epoch: u64,
+    expected_artifact_id: Option<String>,
+    expected_sha256: Option<String>,
 ) -> Result<VerifiedReopenReceipt, SecurityError> {
     verify_caller_context(&window)?;
     let exports_dir = resolve_exports_dir(&app)?;
     reopen_and_verify_artifact_in_dir(
         &exports_dir,
         &filename,
-        &expected_sha256,
         current_release_epoch,
-        artifact_epoch,
+        expected_artifact_id.as_deref(),
+        expected_sha256.as_deref(),
     )
 }
 

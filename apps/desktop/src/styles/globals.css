@@ -8,6 +8,7 @@ body,
 #root {
   height: 100%;
   margin: 0;
+  overflow: hidden;
 }
 
 body {
@@ -128,6 +129,13 @@ textarea:focus-visible {
 :root[data-theme='dark'] .logo {
   filter: invert(1);
   mix-blend-mode: screen;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme='light']) .logo {
+    filter: invert(1);
+    mix-blend-mode: screen;
+  }
 }
 
 .btn {
@@ -323,16 +331,39 @@ code {
   margin: 11px 0;
 }
 
-/* 4-Pane V6 Desktop Workbench Shell */
+/* Outer Desktop App Frame: keeps BYOS governance top bar outside all scroll containers */
+.desktop-app-frame {
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+  height: 100dvh;
+  width: 100%;
+  overflow: hidden;
+  background: var(--bg);
+}
+
+/* R0-04b: Non-collapsible, non-scrolling persistent top governance bar */
+.top-governance-bar {
+  flex: none;
+  flex-shrink: 0;
+  width: 100%;
+  z-index: 20;
+  position: relative;
+  overflow: visible;
+}
+
+/* 4-Pane V6 Desktop Workbench Shell (strictly inside viewport below top-governance-bar) */
 .orbit-shell {
   --ins: clamp(300px, 24vw, 360px);
-  --left: 272px;
-  min-height: 100vh;
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  display: flex;
+  overflow: hidden;
   background: var(--bg);
 }
 
 .orbit-shell.focus-mode {
-  --left: 0px;
   --ins: 0px;
 }
 
@@ -343,9 +374,9 @@ code {
 }
 
 .rail {
-  position: fixed;
-  inset: 0 auto 0 0;
+  flex: none;
   width: 64px;
+  height: 100%;
   background: var(--rail);
   border-right: 1px solid var(--line);
   padding: 14px 6px;
@@ -378,10 +409,19 @@ code {
   font-weight: 560;
 }
 
+.rail-auth-footer {
+  margin-top: auto;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+  width: 100%;
+  display: flex;
+  justify-content: center;
+}
+
 .tree {
-  position: fixed;
-  inset: 0 auto 0 64px;
+  flex: none;
   width: 208px;
+  height: 100%;
   background: var(--chrome);
   border-right: 1px solid var(--line);
   padding: 0 11px 16px;
@@ -429,13 +469,17 @@ code {
 }
 
 .stage {
-  margin: 0 var(--ins) 0 var(--left);
-  min-height: 100vh;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  height: 100%;
   display: flex;
   flex-direction: column;
+  overflow: hidden;
 }
 
 .mast {
+  flex: none;
   min-height: 54px;
   display: flex;
   align-items: center;
@@ -443,8 +487,6 @@ code {
   border-bottom: 1px solid var(--line);
   background: var(--bg);
   gap: 10px;
-  position: sticky;
-  top: 0;
   z-index: 4;
   font-size: 13px;
 }
@@ -454,7 +496,7 @@ code {
   border-bottom: 1px solid var(--warnLine);
   color: var(--warn);
   padding: 9px 20px;
-  font-size: 12px;
+  font-size: 12.5px;
   line-height: 1.5;
   display: flex;
   align-items: center;
@@ -463,13 +505,40 @@ code {
   flex-wrap: wrap;
 }
 
+.self-use-banner-copy {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1 1 420px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.self-use-verbatim-text {
+  color: inherit;
+  font-weight: 560;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
 .self-use-banner.formal {
   background: var(--goodBg);
   border-bottom-color: var(--goodLine);
   color: var(--good);
 }
 
+.self-use-reauth-dialog {
+  margin: 0;
+  border-radius: 0;
+  border-left: none;
+  border-right: none;
+  border-top: none;
+  padding: 10px 20px;
+}
+
 .offline-strip {
+  flex: none;
   background: var(--infoBg);
   border-bottom: 1px solid color-mix(in srgb, var(--info) 20%, transparent);
   color: var(--info);
@@ -479,14 +548,24 @@ code {
   align-items: center;
   justify-content: space-between;
   gap: 10px;
+  flex-wrap: wrap;
+}
+
+.stage-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  display: flex;
+  flex-direction: column;
 }
 
 .body {
-  padding: 18px 24px 20px;
+  padding: 18px 24px 24px;
   max-width: 920px;
   width: 100%;
   margin: 0 auto;
-  flex: 1;
+  flex: 1 0 auto;
 }
 
 .rowbox {
@@ -500,11 +579,9 @@ code {
 }
 
 .side {
-  position: fixed;
-  right: 0;
-  top: 0;
-  bottom: 0;
+  flex: none;
   width: var(--ins);
+  height: 100%;
   background: var(--panel);
   border-left: 1px solid var(--line);
   overflow-y: auto;
@@ -512,6 +589,8 @@ code {
 }
 
 .side .mast {
+  position: sticky;
+  top: 0;
   background: var(--panel);
   padding: 0 16px;
   font-size: 13.5px;
@@ -538,16 +617,14 @@ code {
 }
 
 .dock {
+  flex: none;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
   padding: 11px 24px;
   border-top: 1px solid var(--line);
-  position: sticky;
-  bottom: 0;
   background: var(--bg);
-  margin-top: auto;
   z-index: 4;
 }
 
@@ -635,13 +712,26 @@ code {
 
 @media (max-width: 1120px) {
   .orbit-shell {
-    --left: 64px;
-    --ins: 280px;
+    --ins: 260px;
   }
   .tree {
     display: none;
   }
   .grid-2 {
     grid-template-columns: 1fr;
+  }
+  .self-use-banner {
+    padding: 8px 14px;
+    gap: 8px;
+  }
+  .mast {
+    padding: 8px 14px;
+  }
+  .body {
+    padding: 16px 16px 24px;
+  }
+  .dock {
+    padding: 10px 14px;
+    flex-wrap: wrap;
   }
 }

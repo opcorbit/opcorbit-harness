@@ -4,6 +4,12 @@ export interface SavedArtifactReceipt {
   filename: string;
   absolute_path: string;
   sandbox_dir: string;
+  binding_path: string;
+  artifact_id: string;
+  release_id: string;
+  original_release_epoch: number;
+  server_release_receipt_id: string;
+  bound_origin: string | null;
   sha256: string;
   byte_length: number;
   byte_exact_write_verified: boolean;
@@ -12,13 +18,35 @@ export interface SavedArtifactReceipt {
 export interface VerifiedReopenReceipt {
   filename: string;
   absolute_path: string;
+  artifact_id: string;
+  release_id: string;
+  original_release_epoch: number;
+  current_release_epoch: number;
+  server_release_receipt_id: string;
+  bound_origin: string | null;
   content: string;
   sha256: string;
   expected_sha256: string;
   byte_length: number;
   byte_exact_match: boolean;
-  artifact_epoch: number;
-  current_release_epoch: number;
+}
+
+export interface SaveVerifiedArtifactInput {
+  filename: string;
+  content: string;
+  expectedSha256: string;
+  artifactId: string;
+  releaseId: string;
+  originalReleaseEpoch: number;
+  serverReleaseReceiptId: string;
+  boundOrigin?: string | null;
+}
+
+export interface ReopenLocalArtifactInput {
+  filename: string;
+  currentReleaseEpoch: number;
+  expectedArtifactId?: string | null;
+  expectedSha256?: string | null;
 }
 
 export interface BlockedCapabilityItem {
@@ -110,12 +138,17 @@ export function validateBackendUrl(
   }
 }
 
-export async function computeSha256Hex(content: string): Promise<string> {
-  const bytes = new TextEncoder().encode(content);
-  const hashBuffer = await globalThis.crypto.subtle.digest('SHA-256', bytes);
+export async function computeSha256HexBytes(bytes: Uint8Array): Promise<string> {
+  const copy = new Uint8Array(bytes.byteLength);
+  copy.set(bytes);
+  const hashBuffer = await globalThis.crypto.subtle.digest('SHA-256', copy.buffer);
   return Array.from(new Uint8Array(hashBuffer))
     .map((b) => b.toString(16).padStart(2, '0'))
     .join('');
+}
+
+export async function computeSha256Hex(content: string): Promise<string> {
+  return computeSha256HexBytes(new TextEncoder().encode(content));
 }
 
 export function normalizeSecurityError(err: unknown): SecurityCommandError {
@@ -201,97 +234,280 @@ export async function probeBackendHealth(
   }
 }
 
+interface PreviewArtifactBinding {
+  filename: string;
+  artifact_id: string;
+  release_id: string;
+  original_release_epoch: number;
+  server_release_receipt_id: string;
+  bound_origin: string | null;
+  sha256: string;
+  byte_length: number;
+}
+
 // Ephemeral in-memory fallback ONLY when opened in a pure browser Vite preview without Tauri host.
-const previewMemoryVault = new Map<string, string>();
+// Mirrors Rust .f04-bindings persistence strictly so preview mode cannot synthesize/self-compare epochs.
+const previewMemoryVault = new Map<string, Uint8Array>();
+const previewBindingVault = new Map<string, PreviewArtifactBinding>();
 
-export async function saveVerifiedArtifact(
-  filename: string,
-  content: string,
-  expectedSha256: string,
-): Promise<SavedArtifactReceipt> {
-  if (isTauriRuntime()) {
-    return invoke<SavedArtifactReceipt>('save_verified_artifact', {
-      filename,
-      content,
-      expected_sha256: expectedSha256,
-    });
+const ALLOWED_PREVIEW_EXTENSIONS = new Set(['md', 'txt', 'json', 'html', 'csv']);
+
+function assertPreviewSafeFilename(filename: string): void {
+  if (!filename || filename.length > 128) {
+    throw {
+      code: 'INVALID_FILENAME',
+      message: 'Filename must be 1..=128 characters',
+    } satisfies SecurityCommandError;
   }
-
-  if (filename.includes('..') || filename.includes('/') || filename.includes('\\') || filename.startsWith('.')) {
+  if (
+    filename.includes('\0') ||
+    filename.includes('..') ||
+    filename.includes('/') ||
+    filename.includes('\\') ||
+    filename.includes(':') ||
+    filename.startsWith('.')
+  ) {
     throw {
       code: 'PATH_TRAVERSAL_REJECTED',
       message: `Path traversal rejected in preview guard: '${filename}'`,
     } satisfies SecurityCommandError;
   }
-  const actual = await computeSha256Hex(content);
-  if (actual !== expectedSha256) {
+  if (!/^[A-Za-z0-9._-]+$/.test(filename)) {
     throw {
-      code: 'DIGEST_MISMATCH',
-      message: `Pre-save SHA-256 mismatch: expected ${expectedSha256}, got ${actual}`,
+      code: 'INVALID_FILENAME',
+      message: "Filename may only contain ASCII letters, digits, '.', '_', and '-'",
     } satisfies SecurityCommandError;
   }
-  previewMemoryVault.set(filename, content);
-  return {
-    filename,
-    absolute_path: `/preview-sandbox/exports/${filename}`,
-    sandbox_dir: '/preview-sandbox/exports',
+  const dotIdx = filename.lastIndexOf('.');
+  const ext = dotIdx >= 0 ? filename.slice(dotIdx + 1).toLowerCase() : '';
+  if (!ALLOWED_PREVIEW_EXTENSIONS.has(ext)) {
+    throw {
+      code: 'INVALID_FILENAME',
+      message: `Unsupported deliverable extension '.${ext}'`,
+    } satisfies SecurityCommandError;
+  }
+}
+
+function assertPreviewProvenance(input: {
+  artifactId: string;
+  releaseId: string;
+  originalReleaseEpoch: number;
+  serverReleaseReceiptId: string;
+  expectedSha256: string;
+}): void {
+  if (!/^art_[a-z0-9_-]{2,124}$/.test(input.artifactId.trim())) {
+    throw {
+      code: 'INVALID_ARTIFACT_ID',
+      message: 'artifact_id must match ^art_[a-z0-9_-]+$ (6..=128 chars)',
+    } satisfies SecurityCommandError;
+  }
+  if (!/^rel_[a-z0-9_-]{2,124}$/.test(input.releaseId.trim())) {
+    throw {
+      code: 'INVALID_RELEASE_ID',
+      message: 'release_id must match ^rel_[a-z0-9_-]+$ (6..=128 chars)',
+    } satisfies SecurityCommandError;
+  }
+  if (!Number.isInteger(input.originalReleaseEpoch) || input.originalReleaseEpoch < 1) {
+    throw {
+      code: 'INVALID_EPOCH',
+      message: 'original_release_epoch must be a positive integer (>= 1)',
+    } satisfies SecurityCommandError;
+  }
+  if (!/^[A-Za-z0-9_-]{6,128}$/.test(input.serverReleaseReceiptId.trim())) {
+    throw {
+      code: 'INVALID_RECEIPT_ID',
+      message: 'server_release_receipt_id must be 6..=128 safe ASCII characters',
+    } satisfies SecurityCommandError;
+  }
+  if (!/^[0-9a-f]{64}$/.test(input.expectedSha256.trim())) {
+    throw {
+      code: 'INVALID_DIGEST_FORMAT',
+      message: 'expected_sha256 must be a lowercase 64-char SHA-256 hex digest',
+    } satisfies SecurityCommandError;
+  }
+}
+
+export function clearPreviewArtifactVaultForTest(): void {
+  previewMemoryVault.clear();
+  previewBindingVault.clear();
+}
+
+export function tamperPreviewArtifactBytesForTest(
+  filename: string,
+  mutatedBytes: Uint8Array,
+): void {
+  previewMemoryVault.set(filename, new Uint8Array(mutatedBytes));
+}
+
+export function dropPreviewArtifactBindingForTest(filename: string): void {
+  previewBindingVault.delete(filename);
+}
+
+export async function saveVerifiedArtifact(
+  input: SaveVerifiedArtifactInput,
+): Promise<SavedArtifactReceipt> {
+  if (isTauriRuntime()) {
+    return invoke<SavedArtifactReceipt>('save_verified_artifact', {
+      filename: input.filename,
+      content: input.content,
+      expected_sha256: input.expectedSha256,
+      artifact_id: input.artifactId,
+      release_id: input.releaseId,
+      original_release_epoch: input.originalReleaseEpoch,
+      server_release_receipt_id: input.serverReleaseReceiptId,
+      bound_origin: input.boundOrigin ?? null,
+    });
+  }
+
+  assertPreviewSafeFilename(input.filename);
+  assertPreviewProvenance(input);
+
+  const rawBytes = new TextEncoder().encode(input.content);
+  if (rawBytes.byteLength === 0) {
+    throw {
+      code: 'EMPTY_ARTIFACT',
+      message: 'Artifact payload cannot be empty',
+    } satisfies SecurityCommandError;
+  }
+  const actual = await computeSha256HexBytes(rawBytes);
+  if (actual !== input.expectedSha256.trim()) {
+    throw {
+      code: 'DIGEST_MISMATCH',
+      message: `Pre-save SHA-256 mismatch: expected ${input.expectedSha256}, got ${actual}`,
+    } satisfies SecurityCommandError;
+  }
+  const normalizedOrigin = input.boundOrigin?.trim() || null;
+  if (normalizedOrigin) {
+    const check = validateBackendUrl(normalizedOrigin);
+    if (!check.ok) {
+      throw {
+        code: 'INVALID_BOUND_ORIGIN',
+        message: check.reason,
+      } satisfies SecurityCommandError;
+    }
+  }
+
+  const binding: PreviewArtifactBinding = {
+    filename: input.filename,
+    artifact_id: input.artifactId.trim(),
+    release_id: input.releaseId.trim(),
+    original_release_epoch: input.originalReleaseEpoch,
+    server_release_receipt_id: input.serverReleaseReceiptId.trim(),
+    bound_origin: normalizedOrigin,
     sha256: actual,
-    byte_length: new TextEncoder().encode(content).byteLength,
+    byte_length: rawBytes.byteLength,
+  };
+  previewMemoryVault.set(input.filename, rawBytes);
+  previewBindingVault.set(input.filename, binding);
+
+  return {
+    filename: input.filename,
+    absolute_path: `/preview-sandbox/exports/${input.filename}`,
+    sandbox_dir: '/preview-sandbox/exports',
+    binding_path: `/preview-sandbox/exports/.f04-bindings/${input.filename}.binding.json`,
+    artifact_id: binding.artifact_id,
+    release_id: binding.release_id,
+    original_release_epoch: binding.original_release_epoch,
+    server_release_receipt_id: binding.server_release_receipt_id,
+    bound_origin: binding.bound_origin,
+    sha256: actual,
+    byte_length: rawBytes.byteLength,
     byte_exact_write_verified: true,
   };
 }
 
+/**
+ * Local disk/sandbox reopen verifier:
+ * Reads persisted immutable binding (`artifact_id`, `original_release_epoch`, `sha256`)
+ * instead of accepting a caller-synthesized `artifactEpoch`.
+ * Callers MUST pair this with independent server verification before opening/displaying content.
+ */
 export async function reopenAndVerifyArtifact(
-  filename: string,
-  expectedSha256: string,
-  currentReleaseEpoch: number,
-  artifactEpoch: number,
+  input: ReopenLocalArtifactInput,
 ): Promise<VerifiedReopenReceipt> {
   if (isTauriRuntime()) {
     return invoke<VerifiedReopenReceipt>('reopen_and_verify_artifact', {
-      filename,
-      expected_sha256: expectedSha256,
-      current_release_epoch: currentReleaseEpoch,
-      artifact_epoch: artifactEpoch,
+      filename: input.filename,
+      current_release_epoch: input.currentReleaseEpoch,
+      expected_artifact_id: input.expectedArtifactId ?? null,
+      expected_sha256: input.expectedSha256 ?? null,
     });
   }
 
-  if (artifactEpoch < currentReleaseEpoch) {
+  assertPreviewSafeFilename(input.filename);
+  if (!Number.isInteger(input.currentReleaseEpoch) || input.currentReleaseEpoch < 1) {
+    throw {
+      code: 'INVALID_EPOCH',
+      message: 'current_release_epoch must be a positive integer (>= 1)',
+    } satisfies SecurityCommandError;
+  }
+
+  const stored = previewMemoryVault.get(input.filename);
+  const binding = previewBindingVault.get(input.filename);
+  if (!binding) {
+    if (stored === undefined) {
+      throw {
+        code: 'ARTIFACT_NOT_FOUND',
+        message: `Artifact '${input.filename}' not found in preview vault`,
+      } satisfies SecurityCommandError;
+    }
+    throw {
+      code: 'BINDING_METADATA_MISSING',
+      message: `Immutable artifact binding metadata missing for '${input.filename}'`,
+    } satisfies SecurityCommandError;
+  }
+
+  if (input.expectedArtifactId && binding.artifact_id !== input.expectedArtifactId.trim()) {
+    throw {
+      code: 'BINDING_MISMATCH',
+      message: `Persisted artifact_id '${binding.artifact_id}' does not match expected '${input.expectedArtifactId}'`,
+    } satisfies SecurityCommandError;
+  }
+
+  if (binding.original_release_epoch < input.currentReleaseEpoch) {
     throw {
       code: 'STALE_DRAFT_REJECTED',
-      message: `Stale or revoked draft rejected: artifact_epoch (${artifactEpoch}) < current_release_epoch (${currentReleaseEpoch})`,
+      message: `Stale or revoked artifact rejected: persisted original_release_epoch (${binding.original_release_epoch}) < current_release_epoch (${input.currentReleaseEpoch}) for artifact '${binding.artifact_id}'`,
     } satisfies SecurityCommandError;
   }
-  if (filename.includes('..') || filename.includes('/') || filename.includes('\\') || filename.startsWith('.')) {
-    throw {
-      code: 'PATH_TRAVERSAL_REJECTED',
-      message: `Path traversal rejected: '${filename}'`,
-    } satisfies SecurityCommandError;
-  }
-  const stored = previewMemoryVault.get(filename);
+
   if (stored === undefined) {
     throw {
       code: 'ARTIFACT_NOT_FOUND',
-      message: `Artifact '${filename}' not found in preview vault`,
+      message: `Artifact '${input.filename}' not found in preview vault`,
     } satisfies SecurityCommandError;
   }
-  const actual = await computeSha256Hex(stored);
-  if (actual !== expectedSha256) {
+
+  const actual = await computeSha256HexBytes(stored);
+  if (actual !== binding.sha256 || stored.byteLength !== binding.byte_length) {
     throw {
       code: 'DIGEST_MISMATCH',
-      message: `Expected ${expectedSha256}, got ${actual}`,
+      message: `Reopened file failed byte-for-byte SHA-256 verification against persisted binding: bound ${binding.sha256}, disk has ${actual}`,
     } satisfies SecurityCommandError;
   }
+
+  if (input.expectedSha256 && actual !== input.expectedSha256.trim()) {
+    throw {
+      code: 'DIGEST_MISMATCH',
+      message: `Expected ${input.expectedSha256}, got ${actual}`,
+    } satisfies SecurityCommandError;
+  }
+
+  const content = new TextDecoder('utf-8', { fatal: true }).decode(stored);
   return {
-    filename,
-    absolute_path: `/preview-sandbox/exports/${filename}`,
-    content: stored,
+    filename: input.filename,
+    absolute_path: `/preview-sandbox/exports/${input.filename}`,
+    artifact_id: binding.artifact_id,
+    release_id: binding.release_id,
+    original_release_epoch: binding.original_release_epoch,
+    current_release_epoch: input.currentReleaseEpoch,
+    server_release_receipt_id: binding.server_release_receipt_id,
+    bound_origin: binding.bound_origin,
+    content,
     sha256: actual,
-    expected_sha256: expectedSha256,
-    byte_length: new TextEncoder().encode(stored).byteLength,
+    expected_sha256: binding.sha256,
+    byte_length: stored.byteLength,
     byte_exact_match: true,
-    artifact_epoch: artifactEpoch,
-    current_release_epoch: currentReleaseEpoch,
   };
 }
 
