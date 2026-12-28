@@ -1,0 +1,439 @@
+import {
+  DriverCircuitBreaker,
+  assertExplicitFallbackNotice,
+  classifyContractFailure,
+  type DriverCircuitBreakerOptions,
+} from './circuit-breaker';
+import {
+  AgyByosDriver,
+  type AgyDriverOptions,
+} from './drivers/agy-driver';
+import {
+  CodexByosDriver,
+  type CodexDriverOptions,
+} from './drivers/codex-driver';
+import {
+  GrokByosDriver,
+  type GrokDriverOptions,
+} from './drivers/grok-driver';
+import { ByosDriverError, isByosDriverError } from './errors';
+import { DefaultProcessGroupController } from './process-runner';
+import type {
+  AbortTurnResult,
+  BucketConcurrencyLock,
+  ByosDriver,
+  ByosDriverId,
+  ByosResumeTurnRequest,
+  ByosStreamEvent,
+  ByosTurnRequest,
+  CircuitBreakerFallbackDecision,
+  DriverCapabilities,
+  DriverCircuitSnapshot,
+  DriverHealthCheckResult,
+  ProbeCapabilitiesOptions,
+  ProcessGroupController,
+  SessionFence,
+} from './types';
+
+export interface ByosDriverRegistryOptions {
+  readonly circuitBreaker?: DriverCircuitBreaker;
+  readonly circuitBreakerOptions?: DriverCircuitBreakerOptions;
+  readonly processGroupController?: ProcessGroupController;
+  readonly defaultSessionFence?: SessionFence;
+  readonly bucketLock?: BucketConcurrencyLock;
+}
+
+export type RegistryTurnOutcome =
+  | {
+      readonly outcome: 'completed';
+      readonly driverId: ByosDriverId;
+      readonly events: readonly ByosStreamEvent[];
+      readonly terminalEvent: Extract<ByosStreamEvent, { type: 'turn_completed' }>;
+      readonly fallbackTriggered: false;
+    }
+  | {
+      readonly outcome: 'circuit_open_fallback_required';
+      readonly driverId: ByosDriverId;
+      readonly events: readonly ByosStreamEvent[];
+      readonly error: ByosDriverError;
+      readonly fallbackTriggered: true;
+      readonly fallbackDecision: CircuitBreakerFallbackDecision;
+      readonly fallbackReason: string;
+      readonly explicitDowngradeNotice: string;
+    }
+  | {
+      readonly outcome: 'failed';
+      readonly driverId: ByosDriverId;
+      readonly events: readonly ByosStreamEvent[];
+      readonly error: ByosDriverError;
+      readonly fallbackTriggered: false;
+    };
+
+/**
+ * Unified Registry managing Plane 1 BYOS Drivers (`agy`, `codex`, `grok`),
+ * wiring `DriverCircuitBreaker`, `SessionFence`, `ProcessGroupController`,
+ * and `BucketConcurrencyLock` without silent downgrade.
+ */
+export class ByosDriverRegistry {
+  private readonly drivers = new Map<ByosDriverId, ByosDriver>();
+  private readonly circuitBreaker: DriverCircuitBreaker;
+  private readonly processGroupController: ProcessGroupController;
+  private readonly defaultSessionFence?: SessionFence;
+  private readonly bucketLock?: BucketConcurrencyLock;
+
+  constructor(options?: ByosDriverRegistryOptions) {
+    this.circuitBreaker =
+      options?.circuitBreaker ??
+      new DriverCircuitBreaker(options?.circuitBreakerOptions);
+    this.processGroupController =
+      options?.processGroupController ?? new DefaultProcessGroupController();
+    this.defaultSessionFence = options?.defaultSessionFence;
+    this.bucketLock = options?.bucketLock;
+  }
+
+  register(driver: ByosDriver): this {
+    this.drivers.set(driver.driverId, driver);
+    return this;
+  }
+
+  has(driverId: ByosDriverId): boolean {
+    return this.drivers.has(driverId);
+  }
+
+  get(driverId: ByosDriverId): ByosDriver {
+    const driver = this.drivers.get(driverId);
+    if (!driver) {
+      throw new ByosDriverError(
+        'ERR_DRIVER_NOT_REGISTERED',
+        `BYOS driver "${driverId}" is not registered in ByosDriverRegistry`,
+        { driverId, httpStatus: 404 },
+      );
+    }
+    return driver;
+  }
+
+  list(): readonly ByosDriverId[] {
+    return Array.from(this.drivers.keys());
+  }
+
+  getCircuitBreaker(): DriverCircuitBreaker {
+    return this.circuitBreaker;
+  }
+
+  getCircuitState(driverId: ByosDriverId): DriverCircuitSnapshot {
+    return this.circuitBreaker.getSnapshot(driverId);
+  }
+
+  async probeCapabilities(
+    driverId: ByosDriverId,
+    options?: ProbeCapabilitiesOptions,
+  ): Promise<DriverCapabilities> {
+    return this.get(driverId).probeCapabilities(options);
+  }
+
+  async probeAllCapabilities(
+    options?: ProbeCapabilitiesOptions,
+  ): Promise<Partial<Record<ByosDriverId, DriverCapabilities>>> {
+    const results: Partial<Record<ByosDriverId, DriverCapabilities>> = {};
+    const entries = Array.from(this.drivers.entries());
+    await Promise.all(
+      entries.map(async ([id, driver]) => {
+        results[id] = await driver.probeCapabilities(options);
+      }),
+    );
+    return results;
+  }
+
+  async healthCheck(
+    driverId: ByosDriverId,
+    options?: ProbeCapabilitiesOptions,
+  ): Promise<DriverHealthCheckResult> {
+    const driver = this.get(driverId);
+    const raw = await driver.healthCheck(options);
+    if (raw.versionRaw && !raw.versionSupported) {
+      this.circuitBreaker.recordFailure(driverId, {
+        failureKind: 'unsupported_cli_version',
+        errorCode: 'ERR_CLI_VERSION_UNSUPPORTED',
+        detail: `detected=${raw.versionRaw}`,
+      });
+    }
+    const circuit = this.circuitBreaker.getSnapshot(driverId);
+    const healthy = raw.healthy && circuit.state !== 'open';
+    return {
+      ...raw,
+      healthy,
+      circuitState: circuit.state,
+      errorCode:
+        circuit.state === 'open'
+          ? 'ERR_CIRCUIT_BREAKER_OPEN'
+          : raw.errorCode,
+      message:
+        circuit.state === 'open' && circuit.lastFallbackDecision
+          ? circuit.lastFallbackDecision.explicitDowngradeNotice
+          : raw.message,
+    };
+  }
+
+  async healthCheckAll(
+    options?: ProbeCapabilitiesOptions,
+  ): Promise<Partial<Record<ByosDriverId, DriverHealthCheckResult>>> {
+    const results: Partial<Record<ByosDriverId, DriverHealthCheckResult>> = {};
+    const entries = Array.from(this.drivers.entries());
+    await Promise.all(
+      entries.map(async ([id]) => {
+        results[id] = await this.healthCheck(id, options);
+      }),
+    );
+    return results;
+  }
+
+  runTurn(
+    driverId: ByosDriverId,
+    request: ByosTurnRequest,
+  ): AsyncIterable<ByosStreamEvent> {
+    return this.executeWithCircuitBreaker(driverId, request, undefined);
+  }
+
+  resumeTurn(
+    driverId: ByosDriverId,
+    request: ByosResumeTurnRequest,
+  ): AsyncIterable<ByosStreamEvent> {
+    return this.executeWithCircuitBreaker(driverId, request, request.sessionId);
+  }
+
+  /**
+   * Executes a turn and collects events into a discriminated outcome that surfaces
+   * explicit `fallbackReason` and `explicitDowngradeNotice` whenever the circuit
+   * breaker opens (never silently downgrading to another driver or model).
+   */
+  async runTurnWithFallbackDecision(
+    driverId: ByosDriverId,
+    request: ByosTurnRequest,
+  ): Promise<RegistryTurnOutcome> {
+    return this.collectOutcome(driverId, this.runTurn(driverId, request));
+  }
+
+  async resumeTurnWithFallbackDecision(
+    driverId: ByosDriverId,
+    request: ByosResumeTurnRequest,
+  ): Promise<RegistryTurnOutcome> {
+    return this.collectOutcome(driverId, this.resumeTurn(driverId, request));
+  }
+
+  async abortTurn(
+    driverId: ByosDriverId,
+    runId: string,
+    reason?: string,
+  ): Promise<AbortTurnResult> {
+    return this.get(driverId).abortTurn(runId, reason);
+  }
+
+  async abortAll(reason = 'registry_abort_all'): Promise<void> {
+    if (this.processGroupController.terminateAll) {
+      await this.processGroupController.terminateAll(reason);
+    }
+  }
+
+  private async collectOutcome(
+    driverId: ByosDriverId,
+    stream: AsyncIterable<ByosStreamEvent>,
+  ): Promise<RegistryTurnOutcome> {
+    const events: ByosStreamEvent[] = [];
+    let terminalEvent:
+      | Extract<ByosStreamEvent, { type: 'turn_completed' }>
+      | undefined;
+
+    try {
+      for await (const event of stream) {
+        events.push(event);
+        if (event.type === 'turn_completed') {
+          terminalEvent = event;
+        }
+      }
+      if (!terminalEvent) {
+        const incompleteErr = new ByosDriverError(
+          'ERR_PROTOCOL_INCOMPLETE_STREAM',
+          `Driver "${driverId}" ended stream without turn_completed`,
+          { driverId, httpStatus: 502 },
+        );
+        return {
+          outcome: 'failed',
+          driverId,
+          events,
+          error: incompleteErr,
+          fallbackTriggered: false,
+        };
+      }
+      return {
+        outcome: 'completed',
+        driverId,
+        events,
+        terminalEvent,
+        fallbackTriggered: false,
+      };
+    } catch (err) {
+      const driverErr = isByosDriverError(err)
+        ? err
+        : new ByosDriverError(
+            'ERR_PROCESS_NON_ZERO_EXIT',
+            err instanceof Error ? err.message : String(err),
+            { driverId, httpStatus: 502, cause: err },
+          );
+      if (driverErr.fallbackDecision) {
+        assertExplicitFallbackNotice(driverErr.fallbackDecision);
+        return {
+          outcome: 'circuit_open_fallback_required',
+          driverId,
+          events,
+          error: driverErr,
+          fallbackTriggered: true,
+          fallbackDecision: driverErr.fallbackDecision,
+          fallbackReason: driverErr.fallbackDecision.fallbackReason,
+          explicitDowngradeNotice:
+            driverErr.fallbackDecision.explicitDowngradeNotice,
+        };
+      }
+      return {
+        outcome: 'failed',
+        driverId,
+        events,
+        error: driverErr,
+        fallbackTriggered: false,
+      };
+    }
+  }
+
+  private async *executeWithCircuitBreaker(
+    driverId: ByosDriverId,
+    request: ByosTurnRequest,
+    resumeSessionId: string | undefined,
+  ): AsyncGenerator<ByosStreamEvent> {
+    const driver = this.get(driverId);
+
+    const gate = this.circuitBreaker.canExecute(driverId);
+    if (!gate.allowed) {
+      assertExplicitFallbackNotice(gate.decision);
+      throw new ByosDriverError(
+        'ERR_CIRCUIT_BREAKER_OPEN',
+        gate.decision.explicitDowngradeNotice,
+        {
+          driverId,
+          httpStatus: 503,
+          fallbackDecision: gate.decision,
+          details: {
+            fallbackReason: gate.decision.fallbackReason,
+            explicitDowngradeNotice: gate.decision.explicitDowngradeNotice,
+            fallbackTarget: gate.decision.fallbackTarget,
+            silentDowngradeForbidden: true,
+          },
+        },
+      );
+    }
+
+    const enrichedRequest: ByosTurnRequest = {
+      ...request,
+      processGroupController:
+        request.processGroupController ?? this.processGroupController,
+      sessionFence: request.sessionFence ?? this.defaultSessionFence,
+      bucketLock: request.bucketLock ?? this.bucketLock,
+    };
+
+    const stream =
+      resumeSessionId !== undefined
+        ? driver.resumeTurn({
+            ...enrichedRequest,
+            sessionId: resumeSessionId,
+          })
+        : driver.runTurn(enrichedRequest);
+
+    let completedCleanly = false;
+    try {
+      for await (const event of stream) {
+        if (event.type === 'turn_completed') {
+          completedCleanly = true;
+        }
+        yield event;
+      }
+      if (completedCleanly) {
+        this.circuitBreaker.recordSuccess(driverId);
+      }
+    } catch (err) {
+      const classified = classifyContractFailure(err);
+      if (
+        classified.isContractFailure &&
+        classified.failureKind &&
+        classified.errorCode
+      ) {
+        const record = this.circuitBreaker.recordFailure(driverId, {
+          failureKind: classified.failureKind,
+          errorCode: classified.errorCode,
+          detail: err instanceof Error ? err.message : String(err),
+        });
+        if (record.tripped && record.fallbackDecision) {
+          assertExplicitFallbackNotice(record.fallbackDecision);
+          throw new ByosDriverError(
+            classified.errorCode,
+            err instanceof Error ? err.message : String(err),
+            {
+              driverId,
+              httpStatus: isByosDriverError(err) ? err.httpStatus : 503,
+              fallbackDecision: record.fallbackDecision,
+              details: {
+                ...(isByosDriverError(err) ? err.details : {}),
+                circuitTripped: true,
+                fallbackReason: record.fallbackDecision.fallbackReason,
+                explicitDowngradeNotice:
+                  record.fallbackDecision.explicitDowngradeNotice,
+                fallbackTarget: record.fallbackDecision.fallbackTarget,
+                silentDowngradeForbidden: true,
+              },
+              cause: err,
+            },
+          );
+        }
+      }
+      throw err;
+    }
+  }
+}
+
+export interface CreateDefaultRegistryOptions extends ByosDriverRegistryOptions {
+  readonly agy?: AgyDriverOptions;
+  readonly codex?: CodexDriverOptions;
+  readonly grok?: GrokDriverOptions;
+}
+
+export function createDefaultByosDriverRegistry(
+  options?: CreateDefaultRegistryOptions,
+): ByosDriverRegistry {
+  const processGroupController =
+    options?.processGroupController ?? new DefaultProcessGroupController();
+
+  const registry = new ByosDriverRegistry({
+    ...options,
+    processGroupController,
+  });
+
+  registry
+    .register(
+      new AgyByosDriver({
+        processGroupController,
+        bucketLock: options?.bucketLock,
+        ...options?.agy,
+      }),
+    )
+    .register(
+      new CodexByosDriver({
+        processGroupController,
+        ...options?.codex,
+      }),
+    )
+    .register(
+      new GrokByosDriver({
+        processGroupController,
+        ...options?.grok,
+      }),
+    );
+
+  return registry;
+}
