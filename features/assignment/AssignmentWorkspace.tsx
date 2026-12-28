@@ -1509,6 +1509,7 @@ export function AssignmentWorkspace({
 
           <InternalSelfUseBanner
             executionMode={draft.executionMode}
+            stickyTop
             onSelectMode={(nextMode) => {
               if (revoked || sending || nextMode === draft.executionMode) {
                 setPendingModeSwitch(null);

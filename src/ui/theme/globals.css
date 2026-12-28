@@ -3,6 +3,10 @@
   box-sizing: border-box;
 }
 
+html {
+  scroll-padding-top: 112px;
+}
+
 body {
   margin: 0;
   background: var(--bg);
@@ -388,9 +392,8 @@ code {
   border-bottom: 1px solid var(--line);
   background: var(--bg);
   gap: 12px;
-  position: sticky;
-  top: 0;
-  z-index: 4;
+  position: relative;
+  z-index: 3;
   font-size: 13px;
 }
 
@@ -404,8 +407,29 @@ code {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  gap: 8px 12px;
   flex-wrap: wrap;
+  overflow: visible;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  max-height: none;
+}
+
+.stage > .self-use-banner,
+.self-use-banner[data-sticky-top='true'] {
+  position: sticky;
+  top: 0;
+  z-index: 5;
+  width: 100%;
+  flex: none;
+  box-shadow: 0 1px 0 var(--warnLine);
+}
+
+.self-use-banner-notice {
+  color: var(--warn);
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .body {
@@ -454,6 +478,9 @@ code {
   padding: 0 20px;
   font-size: 14px;
   font-weight: 570;
+  position: sticky;
+  top: 0;
+  z-index: 4;
 }
 
 .pad {
@@ -548,6 +575,9 @@ code {
 }
 
 @media (max-width: 650px) {
+  html {
+    scroll-padding-top: 140px;
+  }
   .orbit-shell {
     --left: 0px;
   }

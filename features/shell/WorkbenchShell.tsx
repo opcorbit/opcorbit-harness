@@ -355,6 +355,7 @@ export function WorkbenchShell({
           {/* Mandatory Top Runtime-Mode Indicator & BYOS Internal Self-Use Banner */}
           <InternalSelfUseBanner
             executionMode={executionMode}
+            stickyTop
             onSelectMode={(nextMode) => {
               setReauthError(null);
               if (nextMode === executionMode) {
