@@ -31,6 +31,8 @@ export interface VerifiedInboundEvent {
   readonly source: InboundSource;
   readonly eventKind: VerifiedEventKind;
   readonly deliveryId: string;
+  /** Cryptographic fingerprint strictly bound to HMAC-verified content (never unsigned headers). */
+  readonly signedFingerprint: string;
   readonly idempotencyKey: string;
   readonly eventTimestampMs: number;
   readonly eventTimestampIso: string;
@@ -73,6 +75,9 @@ export interface InboundDedupClaimResult {
 
 export interface InboundDedupStore {
   tryClaim(record: InboundDedupRecord): Promise<InboundDedupClaimResult>;
+  tryClaimAll?(
+    records: readonly InboundDedupRecord[],
+  ): Promise<InboundDedupClaimResult>;
   pruneExpired?(nowMs: number): Promise<number>;
 }
 
@@ -86,6 +91,23 @@ export class InMemoryInboundDedupStore implements InboundDedupStore {
       return { claimed: false, existing };
     }
     this.records.set(key, record);
+    return { claimed: true };
+  }
+
+  async tryClaimAll(
+    records: readonly InboundDedupRecord[],
+  ): Promise<InboundDedupClaimResult> {
+    for (const record of records) {
+      const key = `${record.source}:${record.deliveryId}`;
+      const existing = this.records.get(key);
+      if (existing && existing.expiresAtMs > record.receivedAtMs) {
+        return { claimed: false, existing };
+      }
+    }
+    for (const record of records) {
+      const key = `${record.source}:${record.deliveryId}`;
+      this.records.set(key, record);
+    }
     return { claimed: true };
   }
 
@@ -148,6 +170,61 @@ export class PostgresInboundDedupStore implements InboundDedupStore {
       return { claimed: true };
     }
     return { claimed: false };
+  }
+
+  async tryClaimAll(
+    records: readonly InboundDedupRecord[],
+  ): Promise<InboundDedupClaimResult> {
+    if (records.length === 0) {
+      return { claimed: true };
+    }
+    if (records.length === 1) {
+      return this.tryClaim(records[0]!);
+    }
+    const sources = records.map((r) => r.source);
+    const deliveryIds = records.map((r) => r.deliveryId);
+    const eventKinds = records.map((r) => r.eventKind);
+    const requestTimestamps = records.map((r) =>
+      new Date(r.requestTimestampMs).toISOString(),
+    );
+    const bodyHashes = records.map((r) => r.bodySha256);
+    const receivedAts = records.map((r) =>
+      new Date(r.receivedAtMs).toISOString(),
+    );
+    const expiresAts = records.map((r) => new Date(r.expiresAtMs).toISOString());
+
+    const res = await this.db.query<{ delivery_id: string }>(
+      `WITH incoming(source, delivery_id, event_kind, request_timestamp, body_sha256, received_at, expires_at) AS (
+         SELECT * FROM UNNEST($1::text[], $2::text[], $3::text[], $4::timestamptz[], $5::text[], $6::timestamptz[], $7::timestamptz[])
+       ),
+       conflict_check AS (
+         SELECT 1 FROM plane1.inbound_dedup d
+         JOIN incoming i ON d.source = i.source AND d.delivery_id = i.delivery_id
+         WHERE d.expires_at > i.received_at
+         LIMIT 1
+       ),
+       inserted AS (
+         INSERT INTO plane1.inbound_dedup (
+           source, delivery_id, plane, event_kind, request_timestamp, body_sha256, received_at, expires_at
+         )
+         SELECT source, delivery_id, 'plane1', event_kind, request_timestamp, body_sha256, received_at, expires_at
+         FROM incoming
+         WHERE NOT EXISTS (SELECT 1 FROM conflict_check)
+         ON CONFLICT (source, delivery_id) DO NOTHING
+         RETURNING delivery_id
+       )
+       SELECT delivery_id FROM inserted`,
+      [
+        sources,
+        deliveryIds,
+        eventKinds,
+        requestTimestamps,
+        bodyHashes,
+        receivedAts,
+        expiresAts,
+      ],
+    );
+    return { claimed: res.rows.length === records.length };
   }
 
   async pruneExpired(nowMs: number): Promise<number> {
@@ -951,17 +1028,35 @@ export class SignedInboundGateway {
       return;
     }
 
-    // 6. Atomic deliveryId replay deduplication
-    const dedupResult = await this.dedupStore.tryClaim({
-      source: 'github',
-      deliveryId: deliveryHeader.value,
-      plane: PLANE1,
-      eventKind: normalized.eventKind,
-      requestTimestampMs: eventTimestampMs,
-      bodySha256,
-      receivedAtMs: nowMs,
-      expiresAtMs: nowMs + this.dedupTtlMs,
-    });
+    // 6. Atomic HMAC-bound replay deduplication.
+    //    Security invariant (P0-1): GitHub X-Hub-Signature-256 covers ONLY rawBody,
+    //    NOT X-GitHub-Delivery. Claiming the HMAC-covered bodySha256 key alongside
+    //    the delivery header ensures tampering X-GitHub-Delivery on a replayed
+    //    signed body ALWAYS returns 409 Conflict and never re-dispatches.
+    const signedFingerprint = `github:${normalized.eventKind}:${bodySha256}`;
+    const dedupRecords: InboundDedupRecord[] = [
+      {
+        source: 'github',
+        deliveryId: `signed:${bodySha256}`,
+        plane: PLANE1,
+        eventKind: normalized.eventKind,
+        requestTimestampMs: eventTimestampMs,
+        bodySha256,
+        receivedAtMs: nowMs,
+        expiresAtMs: nowMs + this.dedupTtlMs,
+      },
+      {
+        source: 'github',
+        deliveryId: `delivery:${deliveryHeader.value}`,
+        plane: PLANE1,
+        eventKind: normalized.eventKind,
+        requestTimestampMs: eventTimestampMs,
+        bodySha256,
+        receivedAtMs: nowMs,
+        expiresAtMs: nowMs + this.dedupTtlMs,
+      },
+    ];
+    const dedupResult = await this.claimDedupRecords(dedupRecords);
     if (!dedupResult.claimed) {
       this.reject(res, {
         route,
@@ -980,7 +1075,8 @@ export class SignedInboundGateway {
       source: 'github',
       eventKind: normalized.eventKind,
       deliveryId: deliveryHeader.value,
-      idempotencyKey: `${PLANE1}:github:${normalized.eventKind}:${deliveryHeader.value}`,
+      signedFingerprint,
+      idempotencyKey: `${PLANE1}:${signedFingerprint}`,
       eventTimestampMs,
       eventTimestampIso: new Date(eventTimestampMs).toISOString(),
       receivedAtMs: nowMs,
@@ -1188,14 +1284,31 @@ export class SignedInboundGateway {
       return;
     }
 
-    const resolvedDeliveryId =
-      headerDeliveryId ??
-      (typeof parsedPayload.event_id === 'string'
+    // Signed body event_id/delivery_id ALWAYS takes precedence over unsigned
+    // x-event-id / x-delivery-id headers (P0-1).
+    const signedBodyEventId =
+      typeof parsedPayload.event_id === 'string' &&
+      parsedPayload.event_id.trim().length > 0
         ? parsedPayload.event_id.trim()
-        : typeof parsedPayload.delivery_id === 'string'
+        : typeof parsedPayload.delivery_id === 'string' &&
+            parsedPayload.delivery_id.trim().length > 0
           ? parsedPayload.delivery_id.trim()
-          : null);
+          : null;
 
+    if (signedBodyEventId !== null && !SAFE_ID_REGEX.test(signedBodyEventId)) {
+      this.reject(res, {
+        route,
+        source: 'alert_webhook',
+        deliveryId: signedBodyEventId,
+        remoteAddress,
+        statusCode: 401,
+        reason: 'missing_or_invalid_event_id',
+        bodySha256,
+      });
+      return;
+    }
+
+    const resolvedDeliveryId = signedBodyEventId ?? headerDeliveryId;
     if (!resolvedDeliveryId || !SAFE_ID_REGEX.test(resolvedDeliveryId)) {
       this.reject(res, {
         route,
@@ -1224,17 +1337,52 @@ export class SignedInboundGateway {
       return;
     }
 
-    // Atomic eventId/deliveryId replay dedup
-    const dedupResult = await this.dedupStore.tryClaim({
-      source: 'alert_webhook',
-      deliveryId: resolvedDeliveryId,
-      plane: PLANE1,
-      eventKind: 'alert.triggered',
-      requestTimestampMs: eventTimestampMs,
-      bodySha256,
-      receivedAtMs: nowMs,
-      expiresAtMs: nowMs + this.dedupTtlMs,
-    });
+    // Atomic HMAC-bound replay dedup (P0-1):
+    // Always bind to HMAC-protected `${timestampRaw}.${bodySha256}` AND signed
+    // body.event_id (when present), so tampering unsigned x-event-id headers
+    // can NEVER bypass 409 deduplication or forge a fresh idempotencyKey.
+    const signedContentDigest = sha256Hex(`${tsHeader.value}.${bodySha256}`);
+    const signedFingerprint = signedBodyEventId
+      ? `alert:event:${signedBodyEventId}`
+      : `alert:signed:${signedContentDigest}`;
+
+    const dedupRecords: InboundDedupRecord[] = [
+      {
+        source: 'alert_webhook',
+        deliveryId: `signed:${signedContentDigest}`,
+        plane: PLANE1,
+        eventKind: 'alert.triggered',
+        requestTimestampMs: eventTimestampMs,
+        bodySha256,
+        receivedAtMs: nowMs,
+        expiresAtMs: nowMs + this.dedupTtlMs,
+      },
+    ];
+    if (signedBodyEventId) {
+      dedupRecords.push({
+        source: 'alert_webhook',
+        deliveryId: `event:${signedBodyEventId}`,
+        plane: PLANE1,
+        eventKind: 'alert.triggered',
+        requestTimestampMs: eventTimestampMs,
+        bodySha256,
+        receivedAtMs: nowMs,
+        expiresAtMs: nowMs + this.dedupTtlMs,
+      });
+    } else if (headerDeliveryId) {
+      dedupRecords.push({
+        source: 'alert_webhook',
+        deliveryId: `header:${headerDeliveryId}`,
+        plane: PLANE1,
+        eventKind: 'alert.triggered',
+        requestTimestampMs: eventTimestampMs,
+        bodySha256,
+        receivedAtMs: nowMs,
+        expiresAtMs: nowMs + this.dedupTtlMs,
+      });
+    }
+
+    const dedupResult = await this.claimDedupRecords(dedupRecords);
     if (!dedupResult.claimed) {
       this.reject(res, {
         route,
@@ -1253,7 +1401,8 @@ export class SignedInboundGateway {
       source: 'alert_webhook',
       eventKind: 'alert.triggered',
       deliveryId: resolvedDeliveryId,
-      idempotencyKey: `${PLANE1}:alert:${resolvedDeliveryId}`,
+      signedFingerprint,
+      idempotencyKey: `${PLANE1}:${signedFingerprint}`,
       eventTimestampMs,
       eventTimestampIso: new Date(eventTimestampMs).toISOString(),
       receivedAtMs: nowMs,
@@ -1344,6 +1493,21 @@ export class SignedInboundGateway {
         }
         return { ok: false, reason: 'missing_alert_credentials' };
     }
+  }
+
+  private async claimDedupRecords(
+    records: readonly InboundDedupRecord[],
+  ): Promise<InboundDedupClaimResult> {
+    if (this.dedupStore.tryClaimAll) {
+      return this.dedupStore.tryClaimAll(records);
+    }
+    for (const record of records) {
+      const res = await this.dedupStore.tryClaim(record);
+      if (!res.claimed) {
+        return res;
+      }
+    }
+    return { claimed: true };
   }
 
   private async dispatchVerifiedEvent(

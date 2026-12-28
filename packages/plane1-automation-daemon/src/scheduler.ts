@@ -1,9 +1,9 @@
 import http, { type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import {
   assertValidTimeZone,
-  enumerateCronSlots,
   getNextCronSlot,
   parseCronExpression,
+  summarizeCronWindow,
   type ParsedCronExpression,
 } from './cron.js';
 import {
@@ -573,18 +573,19 @@ export class AutomationSchedulerDaemon {
     }
 
     const afterMs = job.lastScheduledSlotMs ?? job.registeredAtMs - 1;
-    const dueSlots = enumerateCronSlots(
+    const summary = summarizeCronWindow(
       job.parsedCron,
       job.timezone,
       afterMs,
       nowMs,
     );
-    if (dueSlots.length === 0) {
+    if (summary.latestSlotMs === null) {
       return null;
     }
 
-    const latestSlotMs = dueSlots[dueSlots.length - 1]!;
-    const earlierSlots = dueSlots.slice(0, -1);
+    const latestSlotMs = summary.latestSlotMs;
+    const earlierCount = summary.earlierCount;
+    const earlierSampleSlots = summary.earlierSampleSlots;
     job.lastScheduledSlotMs = latestSlotMs;
 
     const ageMs = nowMs - latestSlotMs;
@@ -593,39 +594,44 @@ export class AutomationSchedulerDaemon {
     if (job.misfirePolicy === 'skip') {
       if (!isLatestOnTime) {
         this.recordAudit('slot_skipped_misfire', job.jobId, {
-          skippedCount: dueSlots.length,
+          skippedCount: earlierCount + 1,
           latestSlotIso: new Date(latestSlotMs).toISOString(),
           ageMs,
         });
         return null;
       }
-      if (earlierSlots.length > 0) {
+      if (earlierCount > 0) {
         this.recordAudit('slot_skipped_misfire', job.jobId, {
-          skippedCount: earlierSlots.length,
-          skippedSlotIsos: earlierSlots.map((ms) => new Date(ms).toISOString()),
+          skippedCount: earlierCount,
+          skippedSlotIsos: earlierSampleSlots.map((ms) =>
+            new Date(ms).toISOString(),
+          ),
         });
       }
-      return this.prepareInvocation(job, latestSlotMs, nowMs, 'cron', []);
+      return this.prepareInvocation(job, latestSlotMs, nowMs, 'cron', 0, []);
     }
 
-    // coalesce_once: execute at most ONE run (the latest missed/due slot) to prevent catch-up storms.
-    if (earlierSlots.length > 0) {
+    // coalesce_once: execute at most ONE run (the exact latest slot <= nowMs) to prevent catch-up storms.
+    if (earlierCount > 0) {
       this.recordAudit('misfire_coalesced', job.jobId, {
-        coalescedCount: earlierSlots.length,
-        coalescedSlotIsos: earlierSlots.map((ms) => new Date(ms).toISOString()),
+        coalescedCount: earlierCount,
+        coalescedSlotIsos: earlierSampleSlots.map((ms) =>
+          new Date(ms).toISOString(),
+        ),
         executedSlotIso: new Date(latestSlotMs).toISOString(),
       });
     }
 
     const triggerSource: 'cron' | 'wake_catchup' =
-      isLatestOnTime && earlierSlots.length === 0 ? 'cron' : 'wake_catchup';
+      isLatestOnTime && earlierCount === 0 ? 'cron' : 'wake_catchup';
 
     return this.prepareInvocation(
       job,
       latestSlotMs,
       nowMs,
       triggerSource,
-      earlierSlots,
+      earlierCount,
+      earlierSampleSlots,
     );
   }
 
@@ -657,7 +663,7 @@ export class AutomationSchedulerDaemon {
       ? 'one_shot'
       : 'wake_catchup';
 
-    return this.prepareInvocation(job, job.runAtMs, nowMs, triggerSource, []);
+    return this.prepareInvocation(job, job.runAtMs, nowMs, triggerSource, 0, []);
   }
 
   private prepareInvocation(
@@ -665,7 +671,8 @@ export class AutomationSchedulerDaemon {
     scheduledSlotMs: number,
     firedAtMs: number,
     triggerSource: 'cron' | 'one_shot' | 'wake_catchup',
-    coalescedSlots: readonly number[],
+    coalescedCount: number,
+    coalescedSampleSlots: readonly number[],
   ): ScheduledJobInvocation | null {
     const idempotencyKey = buildScheduledIdempotencyKey(
       job.scheduleKind,
@@ -692,8 +699,10 @@ export class AutomationSchedulerDaemon {
       firedAtIso: new Date(firedAtMs).toISOString(),
       idempotencyKey,
       triggerSource,
-      coalescedCount: coalescedSlots.length,
-      coalescedSlotIsos: coalescedSlots.map((ms) => new Date(ms).toISOString()),
+      coalescedCount,
+      coalescedSlotIsos: coalescedSampleSlots.map((ms) =>
+        new Date(ms).toISOString(),
+      ),
     };
   }
 

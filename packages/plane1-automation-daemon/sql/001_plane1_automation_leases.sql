@@ -67,9 +67,11 @@ CREATE TABLE IF NOT EXISTS plane1.automation_leases (
   plane TEXT NOT NULL DEFAULT 'plane1',
   owner_plane TEXT NOT NULL DEFAULT 'legacy_orca',
   holder_id TEXT,
+  active_run_id TEXT,
   fencing_token BIGINT NOT NULL DEFAULT 0,
   lease_acquired_at TIMESTAMPTZ,
   lease_expires_at TIMESTAMPTZ,
+  last_heartbeat_at TIMESTAMPTZ,
   last_idempotency_key TEXT,
   cutover_approval_receipt TEXT,
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
@@ -172,6 +174,7 @@ CREATE TABLE IF NOT EXISTS plane1.automation_runs (
         'running',
         'succeeded',
         'failed',
+        'failed_expired',
         'skipped_legacy_owner',
         'rejected_duplicate',
         'rejected_lease_conflict',
@@ -194,7 +197,7 @@ CREATE INDEX IF NOT EXISTS plane1_automation_runs_idempotency_idx
   ON plane1.automation_runs (idempotency_key, status);
 
 -- 4. plane1.inbound_dedup
--- Replay-protection ledger for signed GitHub deliveries and alert webhook event IDs.
+-- Replay-protection ledger for HMAC-bound GitHub & alert webhook fingerprints and delivery IDs.
 CREATE TABLE IF NOT EXISTS plane1.inbound_dedup (
   source TEXT NOT NULL,
   delivery_id TEXT NOT NULL,
@@ -218,8 +221,29 @@ CREATE TABLE IF NOT EXISTS plane1.inbound_dedup (
 CREATE INDEX IF NOT EXISTS plane1_inbound_dedup_expires_idx
   ON plane1.inbound_dedup (expires_at);
 
--- 5. plane1.cutover_audit_log (strictly append-only)
--- Records every ownership transition, unauthorized cutover block, and cross-plane rejection.
+-- 5. plane1.cutover_consumed_receipts
+-- Single-use cryptographic cutover approval receipt ledger preventing replay of
+-- previously consumed HMAC-SHA256 signed receipts.
+CREATE TABLE IF NOT EXISTS plane1.cutover_consumed_receipts (
+  receipt_digest TEXT PRIMARY KEY,
+  receipt_id TEXT NOT NULL UNIQUE,
+  nonce TEXT NOT NULL UNIQUE,
+  job_id TEXT NOT NULL REFERENCES plane1.automation_jobs(job_id) ON DELETE RESTRICT,
+  plane TEXT NOT NULL DEFAULT 'plane1',
+  approved_by TEXT NOT NULL,
+  issued_at TIMESTAMPTZ NOT NULL,
+  expires_at TIMESTAMPTZ NOT NULL,
+  consumed_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  CONSTRAINT plane1_consumed_receipts_plane_chk
+    CHECK (plane = 'plane1'),
+  CONSTRAINT plane1_consumed_receipts_digest_chk
+    CHECK (receipt_digest ~ '^[0-9a-f]{64}$'),
+  CONSTRAINT plane1_consumed_receipts_window_chk
+    CHECK (expires_at > issued_at)
+);
+
+-- 6. plane1.cutover_audit_log (strictly append-only)
+-- Records every ownership transition, unauthorized cutover block, receipt digest, and cross-plane rejection.
 CREATE TABLE IF NOT EXISTS plane1.cutover_audit_log (
   seq BIGSERIAL PRIMARY KEY,
   plane TEXT NOT NULL DEFAULT 'plane1',
@@ -229,6 +253,7 @@ CREATE TABLE IF NOT EXISTS plane1.cutover_audit_log (
   to_owner_plane TEXT,
   fencing_token BIGINT NOT NULL DEFAULT 0,
   approval_receipt TEXT,
+  receipt_digest TEXT,
   actor TEXT NOT NULL,
   reason TEXT NOT NULL,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
@@ -240,6 +265,8 @@ CREATE TABLE IF NOT EXISTS plane1.cutover_audit_log (
         'job_registered',
         'cutover_to_ooh_plane1',
         'cutover_denied_missing_receipt',
+        'cutover_denied_invalid_receipt',
+        'cutover_denied_replayed_receipt',
         'rollback_to_legacy_orca',
         'cross_plane_ack_rejected'
       )

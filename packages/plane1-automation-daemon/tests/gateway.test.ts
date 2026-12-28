@@ -386,4 +386,150 @@ describe('R3-02 SignedInboundGateway (Real Local node:http on 127.0.0.1:0)', () 
     expect(serializedAudits).not.toContain(ALERT_TEST_HMAC_SECRET);
     expect(serializedAudits).not.toContain(ALERT_TEST_BEARER_TOKEN);
   });
+
+  it('[P0-1] blocks unsigned header tampering replays (mutated X-GitHub-Delivery and mutated x-event-id) with 409 and binds idempotencyKey to HMAC-protected content', async () => {
+    const nowMs = Date.parse('2026-12-28T13:00:00.000Z');
+    const clock = new VirtualClock(nowMs);
+    const verified: VerifiedInboundEvent[] = [];
+
+    const gateway = new SignedInboundGateway({
+      host: '127.0.0.1',
+      port: 0,
+      clock,
+      githubWebhookSecret: GITHUB_TEST_SECRET,
+      alertWebhookHmacSecret: ALERT_TEST_HMAC_SECRET,
+      alertAuthMode: 'hmac',
+      onVerifiedEvent: (event) => {
+        verified.push(event);
+      },
+    });
+    gateways.push(gateway);
+    const addr = await gateway.start();
+
+    // 1. GitHub PR-merged replay with tampered unsigned X-GitHub-Delivery header
+    const ghBody = JSON.stringify({
+      action: 'closed',
+      number: 77,
+      repository: { full_name: 'opcorbit/example-repo' },
+      pull_request: {
+        number: 77,
+        merged: true,
+        merge_commit_sha: '1122334455667788',
+        merged_at: new Date(nowMs - 1_000).toISOString(),
+      },
+    });
+    const ghSig = signGitHubPayload(GITHUB_TEST_SECRET, ghBody);
+
+    const ghFirst = await fetch(`${addr.baseUrl}/webhooks/github`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-github-event': 'pull_request',
+        'x-github-delivery': 'gh-original-delivery-001',
+        'x-hub-signature-256': ghSig,
+      },
+      body: ghBody,
+    });
+    expect(ghFirst.status).toBe(202);
+
+    // Tamper unsigned X-GitHub-Delivery while replaying identical signed body -> MUST be 409!
+    const ghTamperedHeaderReplay = await fetch(`${addr.baseUrl}/webhooks/github`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-github-event': 'pull_request',
+        'x-github-delivery': 'gh-forged-delivery-999',
+        'x-hub-signature-256': ghSig,
+      },
+      body: ghBody,
+    });
+    expect(ghTamperedHeaderReplay.status).toBe(409);
+
+    // 2. Alerts HMAC replay with tampered unsigned x-event-id (body contains event_id)
+    const tsSec = String(Math.floor(nowMs / 1000));
+    const alertWithBodyId = JSON.stringify({
+      provider: 'flashduty',
+      event_id: 'fd-signed-body-id-001',
+      severity: 'critical',
+      title: 'Signed body event id test',
+    });
+    const alertSig1 = signAlertPayload(
+      ALERT_TEST_HMAC_SECRET,
+      tsSec,
+      alertWithBodyId,
+    );
+
+    const alertFirst = await fetch(`${addr.baseUrl}/webhooks/alerts`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-alert-timestamp': tsSec,
+        'x-alert-signature': alertSig1,
+        'x-event-id': 'unsigned-hdr-001',
+      },
+      body: alertWithBodyId,
+    });
+    expect(alertFirst.status).toBe(202);
+
+    // Tamper unsigned x-event-id while replaying identical HMAC-signed alert -> MUST be 409!
+    const alertTamperedReplay = await fetch(`${addr.baseUrl}/webhooks/alerts`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-alert-timestamp': tsSec,
+        'x-alert-signature': alertSig1,
+        'x-event-id': 'unsigned-hdr-tampered-999',
+      },
+      body: alertWithBodyId,
+    });
+    expect(alertTamperedReplay.status).toBe(409);
+
+    // 3. Alerts HMAC replay WITHOUT body.event_id when unsigned x-event-id is mutated -> MUST STILL be 409!
+    const alertHeaderOnlyBody = JSON.stringify({
+      provider: 'flashduty',
+      severity: 'warning',
+      title: 'No body event_id alert',
+    });
+    const alertSig2 = signAlertPayload(
+      ALERT_TEST_HMAC_SECRET,
+      tsSec,
+      alertHeaderOnlyBody,
+    );
+
+    const alertHeaderOnlyFirst = await fetch(`${addr.baseUrl}/webhooks/alerts`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-alert-timestamp': tsSec,
+        'x-alert-signature': alertSig2,
+        'x-event-id': 'hdr-only-001',
+      },
+      body: alertHeaderOnlyBody,
+    });
+    expect(alertHeaderOnlyFirst.status).toBe(202);
+
+    const alertHeaderOnlyTampered = await fetch(`${addr.baseUrl}/webhooks/alerts`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-alert-timestamp': tsSec,
+        'x-alert-signature': alertSig2,
+        'x-event-id': 'hdr-only-forged-999',
+      },
+      body: alertHeaderOnlyBody,
+    });
+    expect(alertHeaderOnlyTampered.status).toBe(409);
+
+    // Verify strictly 3 legitimate deliveries fired (1 GitHub + 2 distinct Alerts) and 0 replays
+    expect(verified).toHaveLength(3);
+    // Downstream idempotency keys are bound to HMAC-protected content, NOT unsigned headers
+    expect(verified[0]!.idempotencyKey).toBe(
+      `${PLANE1}:github:github.pr_merged:${verified[0]!.bodySha256}`,
+    );
+    expect(verified[1]!.idempotencyKey).toBe(
+      `${PLANE1}:alert:event:fd-signed-body-id-001`,
+    );
+    expect(verified[1]!.deliveryId).toBe('fd-signed-body-id-001');
+    expect(verified[2]!.idempotencyKey).not.toContain('hdr-only-001');
+  });
 });

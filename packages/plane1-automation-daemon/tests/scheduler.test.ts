@@ -6,6 +6,7 @@ import {
   TemplateSanitizationError,
   VirtualClock,
   enumerateCronSlots,
+  findLatestCronSlot,
   generateCloudflareTunnelTemplate,
   generateLaunchdPlist,
   generateTailscaleFunnelTemplate,
@@ -471,5 +472,72 @@ describe('R3-01 AutomationSchedulerDaemon & Cron Engine', () => {
     await daemon.stop();
     expect(process.listenerCount('SIGTERM')).toBe(sigtermBefore);
     expect(process.listenerCount('SIGINT')).toBe(sigintBefore);
+  });
+
+  it('[P1-2] resolves exact latest slot after 4-month sleep (2026-01-01 -> 2026-04-15) on per-minute cron without 100k truncation', async () => {
+    const startMs = Date.parse('2026-01-01T00:00:00+08:00');
+    const wakeMs = Date.parse('2026-04-15T12:34:00+08:00');
+    const clock = new VirtualClock(startMs);
+    const invocations: ScheduledJobInvocation[] = [];
+
+    const daemon = new AutomationSchedulerDaemon({
+      clock,
+      defaultGraceWindowMs: MINUTE_MS,
+      onDispatch: (inv) => {
+        invocations.push(inv);
+      },
+    });
+
+    daemon.registerJob({
+      jobId: 'every-minute-heartbeat',
+      plane: PLANE1,
+      schedule: {
+        kind: 'cron',
+        expression: '* * * * *',
+        timezone: 'Asia/Shanghai',
+      },
+      misfirePolicy: 'coalesce_once',
+    });
+
+    // Initial tick at 2026-01-01 00:00 Asia/Shanghai fires slot 0
+    await daemon.tick();
+    expect(invocations).toHaveLength(1);
+    expect(
+      getZonedDateTimeParts(invocations[0]!.scheduledSlotMs, 'Asia/Shanghai')
+        .wallClockKey,
+    ).toBe('2026-01-01T00:00');
+
+    // Simulate continuous ~3.5 month sleep (>150,000 minute slots, far past 100,000 cap)
+    clock.simulateSleep(wakeMs - startMs);
+    await daemon.notifyWake();
+
+    // Anti-storm coalesce_once fires strictly ONCE at the true latest slot <= wakeMs
+    expect(invocations).toHaveLength(2);
+    const catchup = invocations[1]!;
+    expect(catchup.triggerSource).toBe('wake_catchup');
+    expect(catchup.scheduledSlotMs).toBe(wakeMs);
+    expect(
+      getZonedDateTimeParts(catchup.scheduledSlotMs, 'Asia/Shanghai').wallClockKey,
+    ).toBe('2026-04-15T12:34');
+
+    // Total elapsed minutes strictly in (2026-01-01 00:00, 2026-04-15 12:34] = 150,514
+    // => 1 executed latest slot + 150,513 coalesced earlier slots
+    const expectedTotalSlots = Math.round((wakeMs - startMs) / MINUTE_MS);
+    expect(expectedTotalSlots).toBe(150_514);
+    expect(catchup.coalescedCount).toBe(expectedTotalSlots - 1);
+
+    // Persisted cursor advanced to true latest slot (2026-04-15T12:34+08:00)
+    const snapshot = daemon.exportState();
+    expect(snapshot.jobs[0]!.lastScheduledSlotMs).toBe(wakeMs);
+
+    // Verify findLatestCronSlot directly across DST spring-forward in America/New_York too
+    const parsedMinute = parseCronExpression('* * * * *');
+    const nyLatest = findLatestCronSlot(
+      parsedMinute,
+      'America/New_York',
+      Date.parse('2026-01-01T05:00:00Z'),
+      Date.parse('2026-04-15T16:34:45Z'),
+    );
+    expect(nyLatest).toBe(Date.parse('2026-04-15T16:34:00Z'));
   });
 });

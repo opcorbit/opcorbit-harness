@@ -18,6 +18,7 @@ import { PLANE1, type RunTriggerSource } from './types.js';
 export interface Plane1AutomationRuntimeOptions {
   readonly holderId: string;
   readonly leaseCoordinator: SingleActiveLeaseCoordinator;
+  readonly leaseTtlMs?: number;
   readonly schedulerOptions: Omit<SchedulerDaemonOptions, 'onDispatch'>;
   readonly gatewayOptions?: Omit<SignedInboundGatewayOptions, 'onVerifiedEvent'>;
   readonly onExecuteScheduled: (
@@ -59,6 +60,9 @@ export class Plane1AutomationRuntime {
           idempotencyKey: invocation.idempotencyKey,
           holderId: this.holderId,
           triggerSource: invocation.triggerSource,
+          ...(options.leaseTtlMs !== undefined
+            ? { leaseTtlMs: options.leaseTtlMs }
+            : {}),
           scheduledSlotIso: invocation.scheduledSlotIso,
           metadata: {
             coalescedCount: invocation.coalescedCount,
@@ -87,8 +91,12 @@ export class Plane1AutomationRuntime {
             idempotencyKey: event.idempotencyKey,
             holderId: this.holderId,
             triggerSource,
+            ...(options.leaseTtlMs !== undefined
+              ? { leaseTtlMs: options.leaseTtlMs }
+              : {}),
             metadata: {
               deliveryId: event.deliveryId,
+              signedFingerprint: event.signedFingerprint,
               eventKind: event.eventKind,
               bodySha256: event.bodySha256,
             },
@@ -99,11 +107,14 @@ export class Plane1AutomationRuntime {
             },
           });
           options.onLeaseOutcome?.(jobId, outcome);
-          if (outcome.executed || outcome.outcome === 'skipped_legacy_owner') {
+          if (
+            (outcome.executed && outcome.outcome === 'succeeded') ||
+            outcome.outcome === 'skipped_legacy_owner'
+          ) {
             await this.leaseCoordinator.acknowledgeEvent({
               plane: PLANE1,
               jobId,
-              eventId: event.deliveryId,
+              eventId: event.idempotencyKey,
               actor: this.holderId,
             });
           }

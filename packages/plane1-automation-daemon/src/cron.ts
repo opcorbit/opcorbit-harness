@@ -466,6 +466,224 @@ export function enumerateCronSlots(
   return results;
 }
 
+export interface CronWindowSummary {
+  /** Exact latest matching slot strictly within `(afterMs, upToMs]`, or `null` if none. */
+  readonly latestSlotMs: number | null;
+  /** Exact number of matching slots strictly before `latestSlotMs` within `(afterMs, latestSlotMs)`. */
+  readonly earlierCount: number;
+  /** Bounded preview of earlier missed slot timestamps (for audit telemetry without memory blowup). */
+  readonly earlierSampleSlots: readonly number[];
+}
+
+function dayMatchesCron(
+  parsed: ParsedCronExpression,
+  parts: ZonedDateTimeParts,
+): boolean {
+  const domMatch = parsed.daysOfMonth.has(parts.day);
+  const dowMatch = parsed.daysOfWeek.has(parts.dayOfWeek);
+  return !parsed.dayOfMonthWildcard && !parsed.dayOfWeekWildcard
+    ? domMatch || dowMatch
+    : domMatch && dowMatch;
+}
+
+/**
+ * Finds the exact latest matching UTC minute strictly within `(afterMs, upToMs]`
+ * by searching backward from `upToMs`. Never truncates regardless of sleep duration
+ * (e.g. per-minute cron sleeping across multiple months resolves in O(1)).
+ */
+export function findLatestCronSlot(
+  parsed: ParsedCronExpression,
+  timeZone: string,
+  afterMs: number,
+  upToMs: number,
+): number | null {
+  assertValidTimeZone(timeZone);
+  if (upToMs <= afterMs) {
+    return null;
+  }
+
+  const startMinuteMs = (Math.floor(afterMs / MINUTE_MS) + 1) * MINUTE_MS;
+  const endMinuteMs = Math.floor(upToMs / MINUTE_MS) * MINUTE_MS;
+  if (startMinuteMs > endMinuteMs) {
+    return null;
+  }
+
+  const isFixedOffset = Object.prototype.hasOwnProperty.call(
+    FIXED_OFFSET_MS_BY_TZ,
+    timeZone,
+  );
+
+  let cursorMs = endMinuteMs;
+  while (cursorMs >= startMinuteMs) {
+    const parts = getZonedDateTimeParts(cursorMs, timeZone);
+
+    if (!parsed.months.has(parts.month) || !dayMatchesCron(parsed, parts)) {
+      if (isFixedOffset) {
+        const elapsedMinutesInDay = parts.hour * 60 + parts.minute + 1;
+        cursorMs -= elapsedMinutesInDay * MINUTE_MS;
+        continue;
+      }
+      cursorMs -= MINUTE_MS;
+      continue;
+    }
+
+    if (!parsed.hours.has(parts.hour)) {
+      if (isFixedOffset) {
+        cursorMs -= (parts.minute + 1) * MINUTE_MS;
+        continue;
+      }
+      cursorMs -= MINUTE_MS;
+      continue;
+    }
+
+    if (parsed.minutes.has(parts.minute)) {
+      // For DST fall-back repeated wall-clock minutes, prefer the first UTC
+      // occurrence within the window so backward and forward evaluation agree.
+      if (!isFixedOffset) {
+        const oneHourEarlierMs = cursorMs - 60 * MINUTE_MS;
+        if (
+          oneHourEarlierMs >= startMinuteMs &&
+          getZonedDateTimeParts(oneHourEarlierMs, timeZone).wallClockKey ===
+            parts.wallClockKey
+        ) {
+          return oneHourEarlierMs;
+        }
+      }
+      return cursorMs;
+    }
+
+    cursorMs -= MINUTE_MS;
+  }
+
+  return null;
+}
+
+/**
+ * Counts exact cron matches within `[startMinuteMs, endMinuteMs]` in O(days)
+ * for fixed-offset timezones (e.g. Asia/Shanghai, UTC) without materializing
+ * every slot in memory, plus exact deduplicated counting for DST zones.
+ */
+function countCronSlotsExact(
+  parsed: ParsedCronExpression,
+  timeZone: string,
+  startMinuteMs: number,
+  endMinuteMs: number,
+  maxSampleSlots: number,
+): { count: number; sampleSlots: number[] } {
+  if (startMinuteMs > endMinuteMs) {
+    return { count: 0, sampleSlots: [] };
+  }
+
+  const isFixedOffset = Object.prototype.hasOwnProperty.call(
+    FIXED_OFFSET_MS_BY_TZ,
+    timeZone,
+  );
+  const sampleSlots: number[] = [];
+
+  if (isFixedOffset) {
+    const fixedOffsetMs = FIXED_OFFSET_MS_BY_TZ[timeZone]!;
+    const slotsPerMatchingDay = parsed.hours.size * parsed.minutes.size;
+    let count = 0;
+    let cursorMs = startMinuteMs;
+
+    while (cursorMs <= endMinuteMs) {
+      const parts = getZonedDateTimeParts(cursorMs, timeZone);
+      const localDayStartUtcMs =
+        Math.floor((cursorMs + fixedOffsetMs) / (24 * 60 * MINUTE_MS)) *
+          (24 * 60 * MINUTE_MS) -
+        fixedOffsetMs;
+      const localDayEndUtcMs = localDayStartUtcMs + 24 * 60 * MINUTE_MS - MINUTE_MS;
+
+      if (!parsed.months.has(parts.month) || !dayMatchesCron(parsed, parts)) {
+        cursorMs = localDayEndUtcMs + MINUTE_MS;
+        continue;
+      }
+
+      // Fast-path full matching calendar days once sample buffer is satisfied
+      if (
+        cursorMs === localDayStartUtcMs &&
+        localDayEndUtcMs <= endMinuteMs &&
+        sampleSlots.length >= maxSampleSlots
+      ) {
+        count += slotsPerMatchingDay;
+        cursorMs = localDayEndUtcMs + MINUTE_MS;
+        continue;
+      }
+
+      if (!parsed.hours.has(parts.hour)) {
+        cursorMs += (60 - parts.minute) * MINUTE_MS;
+        continue;
+      }
+
+      if (parsed.minutes.has(parts.minute)) {
+        count += 1;
+        if (sampleSlots.length < maxSampleSlots) {
+          sampleSlots.push(cursorMs);
+        }
+      }
+      cursorMs += MINUTE_MS;
+    }
+
+    return { count, sampleSlots };
+  }
+
+  const seenWallClockKeys = new Set<string>();
+  let count = 0;
+  for (let cursorMs = startMinuteMs; cursorMs <= endMinuteMs; cursorMs += MINUTE_MS) {
+    const parts = getZonedDateTimeParts(cursorMs, timeZone);
+    if (!matchesCronParts(parsed, parts)) {
+      continue;
+    }
+    if (seenWallClockKeys.has(parts.wallClockKey)) {
+      continue;
+    }
+    seenWallClockKeys.add(parts.wallClockKey);
+    count += 1;
+    if (sampleSlots.length < maxSampleSlots) {
+      sampleSlots.push(cursorMs);
+    }
+  }
+  return { count, sampleSlots };
+}
+
+/**
+ * Summarizes all due cron slots strictly within `(afterMs, upToMs]` without
+ * any 100,000-slot truncation limit. Guarantees exact `latestSlotMs <= upToMs`
+ * even after multi-month sleeps on per-minute schedules.
+ */
+export function summarizeCronWindow(
+  parsed: ParsedCronExpression,
+  timeZone: string,
+  afterMs: number,
+  upToMs: number,
+  maxSampleSlots = 50,
+): CronWindowSummary {
+  const latestSlotMs = findLatestCronSlot(parsed, timeZone, afterMs, upToMs);
+  if (latestSlotMs === null) {
+    return {
+      latestSlotMs: null,
+      earlierCount: 0,
+      earlierSampleSlots: [],
+    };
+  }
+
+  const startMinuteMs = (Math.floor(afterMs / MINUTE_MS) + 1) * MINUTE_MS;
+  const earlierEndMs = latestSlotMs - MINUTE_MS;
+  const { count, sampleSlots } = countCronSlotsExact(
+    parsed,
+    timeZone,
+    startMinuteMs,
+    earlierEndMs,
+    maxSampleSlots,
+  );
+
+  return {
+    latestSlotMs,
+    earlierCount: count,
+    earlierSampleSlots: sampleSlots,
+  };
+}
+
 /**
  * Finds the next matching UTC timestamp strictly after `afterMs`.
  */

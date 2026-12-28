@@ -4,11 +4,13 @@ import {
   Plane1AutomationRuntime,
   SingleActiveLeaseCoordinator,
   VirtualClock,
+  createSignedCutoverReceipt,
   signGitHubPayload,
   type AcquireAndRunResult,
 } from '../src/index.js';
 
 const WEBHOOK_SECRET = 'integration-test-github-secret-placeholder';
+const CUTOVER_SIGNING_KEY = 'integration-test-cutover-signing-key-placeholder';
 const runtimes: Plane1AutomationRuntime[] = [];
 
 afterEach(async () => {
@@ -19,10 +21,13 @@ afterEach(async () => {
 });
 
 describe('Plane1AutomationRuntime End-to-End (R3-01 + R3-02 + R3-03)', () => {
-  it('enforces one-by-one cutover across scheduled crons and real signed HTTP webhooks with zero double execution and zero cross-plane ACK', async () => {
+  it('enforces one-by-one signed cutover across scheduled crons and real signed HTTP webhooks with HMAC-bound dedup and zero cross-plane ACK', async () => {
     const startMs = Date.parse('2026-12-28T08:29:00+08:00');
     const clock = new VirtualClock(startMs);
-    const coordinator = new SingleActiveLeaseCoordinator({ clock });
+    const coordinator = new SingleActiveLeaseCoordinator({
+      clock,
+      cutoverReceiptSigningSecret: CUTOVER_SIGNING_KEY,
+    });
 
     await coordinator.registerJob({
       plane: PLANE1,
@@ -47,29 +52,26 @@ describe('Plane1AutomationRuntime End-to-End (R3-01 + R3-02 + R3-03)', () => {
       scheduleKind: 'webhook',
     });
 
-    // Cut over ONLY job-alpha-daily and webhook:github.pr_merged; leave job-beta-legacy on legacy_orca
+    // Cut over ONLY job-alpha-daily and webhook:github.pr_merged with HMAC-signed receipts;
+    // leave job-beta-legacy on legacy_orca
     await coordinator.cutoverJobToPlane1({
       plane: PLANE1,
       jobId: 'job-alpha-daily',
-      cutoverApprovalReceipt: {
-        receiptId: 'rcpt-alpha-001',
+      cutoverApprovalReceipt: createSignedCutoverReceipt(CUTOVER_SIGNING_KEY, {
         jobId: 'job-alpha-daily',
         approvedBy: 'maintainer-ops',
-        approvedAt: '2026-12-28T00:00:00.000Z',
-        approvalToken: 'test-cutover-ok',
-      },
+        nowMs: startMs,
+      }),
       reason: 'progressive cutover slot 1',
     });
     await coordinator.cutoverJobToPlane1({
       plane: PLANE1,
       jobId: 'webhook:github.pr_merged',
-      cutoverApprovalReceipt: {
-        receiptId: 'rcpt-webhook-001',
+      cutoverApprovalReceipt: createSignedCutoverReceipt(CUTOVER_SIGNING_KEY, {
         jobId: 'webhook:github.pr_merged',
         approvedBy: 'maintainer-ops',
-        approvedAt: '2026-12-28T00:00:00.000Z',
-        approvalToken: 'test-cutover-ok',
-      },
+        nowMs: startMs,
+      }),
       reason: 'progressive cutover webhook handler',
     });
 
@@ -94,7 +96,7 @@ describe('Plane1AutomationRuntime End-to-End (R3-01 + R3-02 + R3-03)', () => {
         executedScheduled.push(inv.jobId);
       },
       onExecuteWebhook: (evt) => {
-        executedWebhooks.push(evt.deliveryId);
+        executedWebhooks.push(evt.idempotencyKey);
       },
       onLeaseOutcome: (jobId, outcome) => {
         leaseOutcomes.push({ jobId, outcome });
@@ -153,7 +155,7 @@ describe('Plane1AutomationRuntime End-to-End (R3-01 + R3-02 + R3-03)', () => {
     });
     expect(res1.status).toBe(202);
 
-    // Replay same deliveryId -> 409 Conflict, zero double execution
+    // Replay same deliveryId -> 409 Conflict
     const res2 = await fetch(`${addr.baseUrl}/webhooks/github`, {
       method: 'POST',
       headers: {
@@ -165,6 +167,19 @@ describe('Plane1AutomationRuntime End-to-End (R3-01 + R3-02 + R3-03)', () => {
       body,
     });
     expect(res2.status).toBe(409);
+
+    // [P0-1] Replay exact same signed body with TAMPERED unsigned X-GitHub-Delivery -> 409 Conflict, 0 double execution!
+    const res2TamperedDelivery = await fetch(`${addr.baseUrl}/webhooks/github`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-github-event': 'pull_request',
+        'x-github-delivery': 'int-pr-7-forged-delivery',
+        'x-hub-signature-256': sig,
+      },
+      body,
+    });
+    expect(res2TamperedDelivery.status).toBe(409);
 
     // Plane 2 cross-plane event -> 403 Forbidden, zero execution & zero cross-plane ACK
     const crossPlaneBody = JSON.stringify({
@@ -189,6 +204,7 @@ describe('Plane1AutomationRuntime End-to-End (R3-01 + R3-02 + R3-03)', () => {
     });
     expect(res3.status).toBe(403);
 
-    expect(executedWebhooks).toEqual(['int-pr-7']);
+    expect(executedWebhooks).toHaveLength(1);
+    expect(executedWebhooks[0]).toMatch(/^plane1:github:github\.pr_merged:[0-9a-f]{64}$/);
   });
 });

@@ -16,6 +16,7 @@ export type RunStatus =
   | 'running'
   | 'succeeded'
   | 'failed'
+  | 'failed_expired'
   | 'skipped_legacy_owner'
   | 'rejected_duplicate'
   | 'rejected_lease_conflict'
@@ -42,6 +43,21 @@ export class CutoverApprovalRequiredError extends Error {
     super(`Cutover to ooh_plane1 denied for job "${jobId}": ${detail}`);
     this.name = 'CutoverApprovalRequiredError';
     this.jobId = jobId;
+  }
+}
+
+export class FencingTokenLostError extends Error {
+  readonly code = 'FENCING_TOKEN_LOST' as const;
+  readonly jobId: string;
+  readonly fencingToken: number;
+
+  constructor(jobId: string, fencingToken: number, detail: string) {
+    super(
+      `Fencing token ${fencingToken} is no longer valid for job "${jobId}": ${detail}`,
+    );
+    this.name = 'FencingTokenLostError';
+    this.jobId = jobId;
+    this.fencingToken = fencingToken;
   }
 }
 
