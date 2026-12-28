@@ -1,0 +1,762 @@
+/**
+ * Copyright 2026 OpcOrbit Contributors
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+import crypto from 'node:crypto';
+import {
+  type ActionRiskLevel,
+  type BrowserOpsPolicyConfig,
+  type ElementSemantics,
+  type HumanConfirmationReceipt,
+  HumanConfirmationReceiptSchema,
+  REDACTED_VALUE,
+} from './types.ts';
+
+const ALLOWED_PROTOCOLS = new Set(['http:', 'https:']);
+
+const ALWAYS_BLOCKED_METADATA_HOSTS = new Set([
+  'metadata.google.internal',
+  'metadata.goog',
+  'instance-data',
+  'metadata.azure.internal',
+  'metadata.tencentyun.com',
+]);
+
+const IRREVERSIBLE_ZH_KEYWORDS = [
+  '提交',
+  '付款',
+  '支付',
+  '确认下单',
+  '下单',
+  '删除',
+  '发布',
+  '转账',
+  '结账',
+  '结算',
+  '确认购买',
+  '立即购买',
+  '注销',
+  '撤回',
+  '授权',
+];
+
+const IRREVERSIBLE_EN_KEYWORDS = [
+  'submit',
+  'pay',
+  'payment',
+  'checkout',
+  'purchase',
+  'buy now',
+  'place order',
+  'delete',
+  'remove',
+  'publish',
+  'confirm',
+  'transfer',
+  'authorize',
+  'revoke',
+];
+
+const SENSITIVE_FIELD_PATTERN =
+  /password|passwd|pwd|passcode|secret|token|api[_-]?key|cvv|cvc|otp|pin|密码|口令|验证码/i;
+
+export interface UrlPolicyDecision {
+  allowed: boolean;
+  normalizedUrl: string | null;
+  hostname: string | null;
+  isLocalhost: boolean;
+  reason: string;
+}
+
+export interface ActionGuardEvaluation {
+  decision: 'allow' | 'needs_human_confirmation' | 'invalid_receipt';
+  reason: string;
+  matchedSignals: string[];
+  confirmedByReceiptId: string | null;
+}
+
+export interface ReceiptSignablePayload {
+  receiptId: string;
+  sessionId: string;
+  action: 'openUrl' | 'click' | 'fill' | 'type';
+  targetUrl: string;
+  selector?: string;
+  approvedBy: string;
+  issuedAt: string;
+  expiresAt: string;
+}
+
+export interface CaptchaPageProbeInput {
+  url: string;
+  title: string;
+  bodyTextSnippet: string;
+  iframeSrcs: string[];
+  matchedDomSelectors: string[];
+}
+
+export interface CaptchaDetectionResult {
+  detected: boolean;
+  indicators: string[];
+}
+
+export function normalizeUrlForConfirmation(rawUrl: string): string {
+  try {
+    const parsed = new URL(rawUrl);
+    return `${parsed.protocol}//${parsed.host}${parsed.pathname}`;
+  } catch {
+    return rawUrl.trim();
+  }
+}
+
+function buildReceiptSigningString(payload: ReceiptSignablePayload): string {
+  return [
+    payload.receiptId,
+    payload.sessionId,
+    payload.action,
+    normalizeUrlForConfirmation(payload.targetUrl),
+    payload.selector ?? '',
+    payload.approvedBy,
+    payload.issuedAt,
+    payload.expiresAt,
+  ].join('\n');
+}
+
+export function issueHumanConfirmationReceipt(
+  secret: string,
+  payload: Omit<ReceiptSignablePayload, 'receiptId' | 'issuedAt' | 'expiresAt'> & {
+    receiptId?: string;
+    issuedAt?: string;
+    expiresAt?: string;
+    ttlMs?: number;
+  },
+): HumanConfirmationReceipt {
+  if (!secret || secret.length < 16) {
+    throw new Error('confirmationSecret must be at least 16 characters long');
+  }
+  const now = Date.now();
+  const ttlMs = payload.ttlMs ?? 5 * 60 * 1000;
+  const fullPayload: ReceiptSignablePayload = {
+    receiptId: payload.receiptId ?? `rcpt_${crypto.randomUUID().replace(/-/g, '')}`,
+    sessionId: payload.sessionId,
+    action: payload.action,
+    targetUrl: normalizeUrlForConfirmation(payload.targetUrl),
+    selector: payload.selector,
+    approvedBy: payload.approvedBy,
+    issuedAt: payload.issuedAt ?? new Date(now).toISOString(),
+    expiresAt: payload.expiresAt ?? new Date(now + ttlMs).toISOString(),
+  };
+  const signature = crypto
+    .createHmac('sha256', secret)
+    .update(buildReceiptSigningString(fullPayload))
+    .digest('hex');
+
+  return {
+    ...fullPayload,
+    signature,
+  };
+}
+
+function parseIpv4Octets(hostname: string): [number, number, number, number] | null {
+  const parts = hostname.split('.');
+  if (parts.length !== 4) {
+    return null;
+  }
+  const nums: number[] = [];
+  for (const part of parts) {
+    if (!/^\d{1,3}$/.test(part)) {
+      return null;
+    }
+    const n = Number(part);
+    if (!Number.isInteger(n) || n < 0 || n > 255) {
+      return null;
+    }
+    nums.push(n);
+  }
+  return [nums[0]!, nums[1]!, nums[2]!, nums[3]!];
+}
+
+function extractMappedIpv4FromIpv6(hostname: string): [number, number, number, number] | null {
+  const lower = hostname.toLowerCase();
+  if (!lower.startsWith('::ffff:')) {
+    return null;
+  }
+  const rest = lower.slice('::ffff:'.length);
+  const dotted = parseIpv4Octets(rest);
+  if (dotted) {
+    return dotted;
+  }
+  const hexGroups = rest.split(':');
+  if (hexGroups.length === 2 && /^[0-9a-f]{1,4}$/.test(hexGroups[0]!) && /^[0-9a-f]{1,4}$/.test(hexGroups[1]!)) {
+    const hi = Number.parseInt(hexGroups[0]!, 16);
+    const lo = Number.parseInt(hexGroups[1]!, 16);
+    return [(hi >> 8) & 0xff, hi & 0xff, (lo >> 8) & 0xff, lo & 0xff];
+  }
+  return null;
+}
+
+function isLinkLocalOrCloudMetadataIpv4(octets: [number, number, number, number]): boolean {
+  const [a, b, c, d] = octets;
+  if (a === 169 && b === 254) {
+    return true;
+  }
+  if (a === 100 && b === 100 && c === 100 && d === 200) {
+    return true;
+  }
+  return false;
+}
+
+function isPrivateOrRestrictedIpv4(octets: [number, number, number, number]): boolean {
+  const [a, b] = octets;
+  if (a === 0) return true;
+  if (a === 10) return true;
+  if (a === 127) return true;
+  if (a === 169 && b === 254) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true;
+  if (a >= 224) return true;
+  return false;
+}
+
+function isLocalhostHostname(hostname: string): boolean {
+  return hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '::1';
+}
+
+function escapeRegExp(literal: string): string {
+  return literal.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+export class BrowserActionGuard {
+  private readonly allowLocalhost: boolean;
+  private readonly allowedDomains: string[];
+  private readonly allowedPrivateIps: Set<string>;
+  private readonly confirmationSecret: string;
+  private readonly extraKeywords: string[];
+  private readonly consumedReceiptIds = new Set<string>();
+
+  constructor(config: BrowserOpsPolicyConfig = {}) {
+    this.allowLocalhost = config.allowLocalhost ?? true;
+    this.allowedDomains = (config.allowedDomains ?? []).map((d) => d.trim().toLowerCase()).filter(Boolean);
+    this.allowedPrivateIps = new Set(
+      (config.allowedPrivateIps ?? []).map((ip) => ip.trim().toLowerCase()).filter(Boolean),
+    );
+    this.confirmationSecret =
+      config.confirmationSecret ?? crypto.randomBytes(32).toString('hex');
+    this.extraKeywords = (config.extraIrreversibleKeywords ?? []).map((k) => k.trim()).filter(Boolean);
+  }
+
+  getConfirmationSecret(): string {
+    return this.confirmationSecret;
+  }
+
+  validateUrl(rawUrl: string): UrlPolicyDecision {
+    const trimmed = rawUrl.trim();
+    if (!trimmed) {
+      return {
+        allowed: false,
+        normalizedUrl: null,
+        hostname: null,
+        isLocalhost: false,
+        reason: 'URL must not be empty',
+      };
+    }
+
+    let parsed: URL;
+    try {
+      parsed = new URL(trimmed);
+    } catch {
+      return {
+        allowed: false,
+        normalizedUrl: null,
+        hostname: null,
+        isLocalhost: false,
+        reason: `Malformed URL: ${trimmed}`,
+      };
+    }
+
+    const protocol = parsed.protocol.toLowerCase();
+    if (!ALLOWED_PROTOCOLS.has(protocol)) {
+      return {
+        allowed: false,
+        normalizedUrl: parsed.toString(),
+        hostname: null,
+        isLocalhost: false,
+        reason: `Protocol "${protocol}" is forbidden by browser URL policy`,
+      };
+    }
+
+    const rawHost = parsed.hostname.toLowerCase();
+    const hostname = rawHost.startsWith('[') && rawHost.endsWith(']')
+      ? rawHost.slice(1, -1).replace(/\.$/, '')
+      : rawHost.replace(/\.$/, '');
+
+    if (!hostname) {
+      return {
+        allowed: false,
+        normalizedUrl: parsed.toString(),
+        hostname: null,
+        isLocalhost: false,
+        reason: 'URL hostname is empty',
+      };
+    }
+
+    if (ALWAYS_BLOCKED_METADATA_HOSTS.has(hostname)) {
+      return {
+        allowed: false,
+        normalizedUrl: parsed.toString(),
+        hostname,
+        isLocalhost: false,
+        reason: `Cloud metadata host "${hostname}" is unconditionally blocked`,
+      };
+    }
+
+    const ipv4 = parseIpv4Octets(hostname) ?? extractMappedIpv4FromIpv6(hostname);
+    if (ipv4) {
+      if (isLinkLocalOrCloudMetadataIpv4(ipv4)) {
+        return {
+          allowed: false,
+          normalizedUrl: parsed.toString(),
+          hostname,
+          isLocalhost: false,
+          reason: `Link-local / cloud metadata address "${hostname}" is unconditionally blocked`,
+        };
+      }
+
+      if (hostname === '127.0.0.1') {
+        if (this.allowLocalhost) {
+          return {
+            allowed: true,
+            normalizedUrl: parsed.toString(),
+            hostname,
+            isLocalhost: true,
+            reason: 'Allowed localhost loopback endpoint',
+          };
+        }
+        return {
+          allowed: false,
+          normalizedUrl: parsed.toString(),
+          hostname,
+          isLocalhost: true,
+          reason: 'Localhost access is disabled by policy',
+        };
+      }
+
+      if (isPrivateOrRestrictedIpv4(ipv4)) {
+        if (this.allowedPrivateIps.has(hostname)) {
+          return {
+            allowed: true,
+            normalizedUrl: parsed.toString(),
+            hostname,
+            isLocalhost: false,
+            reason: 'Explicitly allowlisted private IP address',
+          };
+        }
+        return {
+          allowed: false,
+          normalizedUrl: parsed.toString(),
+          hostname,
+          isLocalhost: false,
+          reason: `Private or restricted IP range "${hostname}" is blocked by default`,
+        };
+      }
+
+      if (this.matchesAllowedDomain(hostname)) {
+        return {
+          allowed: true,
+          normalizedUrl: parsed.toString(),
+          hostname,
+          isLocalhost: false,
+          reason: 'Explicitly allowlisted public IP address',
+        };
+      }
+
+      return {
+        allowed: false,
+        normalizedUrl: parsed.toString(),
+        hostname,
+        isLocalhost: false,
+        reason: `Host "${hostname}" is not in allowedDomains`,
+      };
+    }
+
+    // IPv6 checks
+    if (hostname.includes(':')) {
+      if (hostname === '::1') {
+        if (this.allowLocalhost) {
+          return {
+            allowed: true,
+            normalizedUrl: parsed.toString(),
+            hostname,
+            isLocalhost: true,
+            reason: 'Allowed IPv6 loopback endpoint',
+          };
+        }
+        return {
+          allowed: false,
+          normalizedUrl: parsed.toString(),
+          hostname,
+          isLocalhost: true,
+          reason: 'Localhost access is disabled by policy',
+        };
+      }
+
+      const lowerV6 = hostname.toLowerCase();
+      if (
+        lowerV6 === '::' ||
+        lowerV6.startsWith('fe8') ||
+        lowerV6.startsWith('fe9') ||
+        lowerV6.startsWith('fea') ||
+        lowerV6.startsWith('feb') ||
+        lowerV6.startsWith('fc') ||
+        lowerV6.startsWith('fd')
+      ) {
+        return {
+          allowed: false,
+          normalizedUrl: parsed.toString(),
+          hostname,
+          isLocalhost: false,
+          reason: `Private or link-local IPv6 address "${hostname}" is blocked`,
+        };
+      }
+    }
+
+    if (hostname === 'localhost') {
+      if (this.allowLocalhost) {
+        return {
+          allowed: true,
+          normalizedUrl: parsed.toString(),
+          hostname,
+          isLocalhost: true,
+          reason: 'Allowed localhost endpoint',
+        };
+      }
+      return {
+        allowed: false,
+        normalizedUrl: parsed.toString(),
+        hostname,
+        isLocalhost: true,
+        reason: 'Localhost access is disabled by policy',
+      };
+    }
+
+    if (this.matchesAllowedDomain(hostname)) {
+      return {
+        allowed: true,
+        normalizedUrl: parsed.toString(),
+        hostname,
+        isLocalhost: false,
+        reason: `Host "${hostname}" matched allowedDomains`,
+      };
+    }
+
+    return {
+      allowed: false,
+      normalizedUrl: parsed.toString(),
+      hostname,
+      isLocalhost: false,
+      reason: `External domain "${hostname}" is not in allowedDomains`,
+    };
+  }
+
+  private matchesAllowedDomain(hostname: string): boolean {
+    for (const rule of this.allowedDomains) {
+      if (rule.startsWith('.')) {
+        const bare = rule.slice(1);
+        if (hostname === bare || hostname.endsWith(rule)) {
+          return true;
+        }
+      } else if (hostname === rule) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  isExternalDomainUrl(rawUrl: string): boolean {
+    try {
+      const parsed = new URL(rawUrl);
+      const rawHost = parsed.hostname.toLowerCase();
+      const hostname = rawHost.startsWith('[') && rawHost.endsWith(']')
+        ? rawHost.slice(1, -1).replace(/\.$/, '')
+        : rawHost.replace(/\.$/, '');
+      return !isLocalhostHostname(hostname);
+    } catch {
+      return true;
+    }
+  }
+
+  detectIrreversibleSignals(params: {
+    targetUrl: string;
+    selector: string;
+    element: ElementSemantics;
+    requireHumanConfirm?: boolean;
+    risk?: ActionRiskLevel;
+  }): string[] {
+    const signals: string[] = [];
+
+    if (params.requireHumanConfirm) {
+      signals.push('explicit:requireHumanConfirm');
+    }
+    if (params.risk === 'irreversible') {
+      signals.push('explicit:risk=irreversible');
+    }
+
+    const isExternal = this.isExternalDomainUrl(params.targetUrl);
+    if (!isExternal) {
+      return signals;
+    }
+
+    const tag = params.element.tagName.toLowerCase();
+    const elType = params.element.type?.toLowerCase() ?? null;
+    if (tag === 'button' && (elType === 'submit' || (elType === null && params.element.inForm))) {
+      signals.push('external_domain:form_submit_button');
+    } else if (tag === 'input' && elType === 'submit') {
+      signals.push('external_domain:input_submit');
+    } else if (/type\s*=\s*['"]?submit['"]?/i.test(params.selector)) {
+      signals.push('external_domain:selector_submit');
+    }
+
+    const semanticCorpus = [
+      params.element.accessibleName,
+      params.element.textSnippet,
+      params.selector,
+    ]
+      .filter(Boolean)
+      .join(' ');
+
+    for (const zh of IRREVERSIBLE_ZH_KEYWORDS) {
+      if (semanticCorpus.includes(zh)) {
+        signals.push(`external_domain:keyword:${zh}`);
+      }
+    }
+
+    for (const en of IRREVERSIBLE_EN_KEYWORDS) {
+      const pattern = new RegExp(`\\b${escapeRegExp(en)}\\b`, 'i');
+      if (pattern.test(semanticCorpus)) {
+        signals.push(`external_domain:keyword:${en}`);
+      }
+    }
+
+    for (const extra of this.extraKeywords) {
+      if (semanticCorpus.toLowerCase().includes(extra.toLowerCase())) {
+        signals.push(`external_domain:extra_keyword:${extra}`);
+      }
+    }
+
+    return signals;
+  }
+
+  evaluateAction(params: {
+    sessionId: string;
+    action: 'openUrl' | 'click' | 'fill' | 'type';
+    targetUrl: string;
+    selector: string;
+    element: ElementSemantics;
+    requireHumanConfirm?: boolean;
+    risk?: ActionRiskLevel;
+    humanConfirmationReceipt?: HumanConfirmationReceipt;
+  }): ActionGuardEvaluation {
+    const signals = this.detectIrreversibleSignals({
+      targetUrl: params.targetUrl,
+      selector: params.selector,
+      element: params.element,
+      requireHumanConfirm: params.requireHumanConfirm,
+      risk: params.risk,
+    });
+
+    if (signals.length === 0) {
+      return {
+        decision: 'allow',
+        reason: 'Action permitted without human confirmation',
+        matchedSignals: [],
+        confirmedByReceiptId: null,
+      };
+    }
+
+    if (!params.humanConfirmationReceipt) {
+      return {
+        decision: 'needs_human_confirmation',
+        reason: `Irreversible or externally consequential action requires server-signed humanConfirmationReceipt (${signals.join(', ')})`,
+        matchedSignals: signals,
+        confirmedByReceiptId: null,
+      };
+    }
+
+    const verification = this.verifyAndConsumeReceipt(params.humanConfirmationReceipt, {
+      sessionId: params.sessionId,
+      action: params.action,
+      targetUrl: params.targetUrl,
+      selector: params.selector,
+    });
+
+    if (!verification.valid) {
+      return {
+        decision: 'invalid_receipt',
+        reason: verification.reason,
+        matchedSignals: signals,
+        confirmedByReceiptId: null,
+      };
+    }
+
+    return {
+      decision: 'allow',
+      reason: 'Action authorized by valid humanConfirmationReceipt',
+      matchedSignals: signals,
+      confirmedByReceiptId: params.humanConfirmationReceipt.receiptId,
+    };
+  }
+
+  verifyAndConsumeReceipt(
+    receipt: HumanConfirmationReceipt,
+    expected: {
+      sessionId: string;
+      action: 'openUrl' | 'click' | 'fill' | 'type';
+      targetUrl: string;
+      selector?: string;
+    },
+  ): { valid: boolean; reason: string } {
+    const parsed = HumanConfirmationReceiptSchema.safeParse(receipt);
+    if (!parsed.success) {
+      return { valid: false, reason: 'humanConfirmationReceipt failed schema validation' };
+    }
+
+    if (this.consumedReceiptIds.has(receipt.receiptId)) {
+      return { valid: false, reason: 'humanConfirmationReceipt has already been consumed' };
+    }
+
+    if (receipt.sessionId !== expected.sessionId) {
+      return { valid: false, reason: 'humanConfirmationReceipt sessionId mismatch' };
+    }
+
+    if (receipt.action !== expected.action) {
+      return { valid: false, reason: 'humanConfirmationReceipt action mismatch' };
+    }
+
+    const expectedUrl = normalizeUrlForConfirmation(expected.targetUrl);
+    const receiptUrl = normalizeUrlForConfirmation(receipt.targetUrl);
+    if (receiptUrl !== expectedUrl) {
+      return { valid: false, reason: 'humanConfirmationReceipt targetUrl mismatch' };
+    }
+
+    if ((receipt.selector ?? '') !== (expected.selector ?? '')) {
+      return { valid: false, reason: 'humanConfirmationReceipt selector mismatch' };
+    }
+
+    const nowMs = Date.now();
+    const issuedMs = Date.parse(receipt.issuedAt);
+    const expiresMs = Date.parse(receipt.expiresAt);
+    if (!Number.isFinite(issuedMs) || !Number.isFinite(expiresMs) || expiresMs <= issuedMs) {
+      return { valid: false, reason: 'humanConfirmationReceipt timestamp window is invalid' };
+    }
+    if (nowMs > expiresMs) {
+      return { valid: false, reason: 'humanConfirmationReceipt is expired' };
+    }
+
+    const expectedSignature = crypto
+      .createHmac('sha256', this.confirmationSecret)
+      .update(
+        buildReceiptSigningString({
+          receiptId: receipt.receiptId,
+          sessionId: receipt.sessionId,
+          action: receipt.action,
+          targetUrl: receipt.targetUrl,
+          selector: receipt.selector,
+          approvedBy: receipt.approvedBy,
+          issuedAt: receipt.issuedAt,
+          expiresAt: receipt.expiresAt,
+        }),
+      )
+      .digest('hex');
+
+    const actualBuf = Buffer.from(receipt.signature, 'hex');
+    const expectedBuf = Buffer.from(expectedSignature, 'hex');
+    if (actualBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(actualBuf, expectedBuf)) {
+      return { valid: false, reason: 'humanConfirmationReceipt HMAC signature verification failed' };
+    }
+
+    this.consumedReceiptIds.add(receipt.receiptId);
+    return { valid: true, reason: 'ok' };
+  }
+
+  isSensitiveInput(params: {
+    selector: string;
+    element?: Partial<ElementSemantics>;
+    explicitSensitive?: boolean;
+  }): boolean {
+    if (params.explicitSensitive) {
+      return true;
+    }
+    if (params.element?.isSensitiveInput) {
+      return true;
+    }
+    if (params.element?.type?.toLowerCase() === 'password') {
+      return true;
+    }
+    if (SENSITIVE_FIELD_PATTERN.test(params.selector)) {
+      return true;
+    }
+    if (params.element?.accessibleName && SENSITIVE_FIELD_PATTERN.test(params.element.accessibleName)) {
+      return true;
+    }
+    return false;
+  }
+
+  redactValue(value: string, isSensitive: boolean): { value: string; redacted: boolean } {
+    if (isSensitive) {
+      return { value: REDACTED_VALUE, redacted: true };
+    }
+    return { value, redacted: false };
+  }
+
+  scrubSensitiveText(text: string, secretValues: string[]): string {
+    let out = text;
+    for (const secret of secretValues) {
+      if (secret && secret.length >= 2) {
+        out = out.split(secret).join(REDACTED_VALUE);
+      }
+    }
+    return out;
+  }
+
+  detectCaptcha(probe: CaptchaPageProbeInput): CaptchaDetectionResult {
+    const indicators: string[] = [];
+
+    for (const domSel of probe.matchedDomSelectors) {
+      indicators.push(`dom:${domSel}`);
+    }
+
+    for (const src of probe.iframeSrcs) {
+      const lower = src.toLowerCase();
+      if (
+        lower.includes('recaptcha') ||
+        lower.includes('hcaptcha') ||
+        lower.includes('challenges.cloudflare.com') ||
+        lower.includes('turnstile') ||
+        lower.includes('geetest') ||
+        lower.includes('tcaptcha') ||
+        lower.includes('captcha')
+      ) {
+        indicators.push(`iframe:${src.slice(0, 120)}`);
+      }
+    }
+
+    const textCorpus = `${probe.title}\n${probe.bodyTextSnippet}`;
+    const textPatterns: Array<[string, RegExp]> = [
+      ['text:verify_human_en', /verify you are human|i am not a robot|human verification|security check.*captcha/i],
+      ['text:cloudflare_challenge', /just a moment\.\.\.|checking your browser before accessing/i],
+      ['text:captcha_zh', /请完成安全验证|人机验证|点击进行验证|滑动拼图完成验证|拖动滑块完成拼图|安全校验/],
+    ];
+
+    for (const [label, pattern] of textPatterns) {
+      if (pattern.test(textCorpus)) {
+        indicators.push(label);
+      }
+    }
+
+    return {
+      detected: indicators.length > 0,
+      indicators,
+    };
+  }
+}
