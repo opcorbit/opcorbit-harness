@@ -1,0 +1,102 @@
+# Orca 与三套 Harness｜架构证据
+
+SME AI Enablement　·　内部查阅 2026-12-26　·　[返回评审稿](ORCA-HARNESS-ARCHITECTURE.review.md)　·　[交叉评审证据](CROSS-MODEL-REVIEW.evidence.md)
+
+> **TL;DR**　Orca 把“谁在做、谁在等我、怎样接手”做到了工作项和派发尝试这一级。选它做企业宿主，仍要自行负责业务身份、文件授权、批准版本和外部回执。三套本地工程中，x-harness 的界面最接近首例，blood-harness 的审批消费和恢复规则最值得复用。
+
+**读法**　【机】只读本机文件或仓库元数据。【源】逐项查看锁定版本源码，说明存在相应路径。【文】上游说明或仓内约定。【判】对 SME 的设计推论。没有运行产品、连服务器、安装插件或检查登录态。除安装标识外，不推断这台电脑的个人权限设置。所有 GitHub 代码链接固定到查阅提交，查阅日同上。行号用于定位，行内说明为归纳。
+
+## A　版本链和许可
+
+| 对象 | 所见证据 | 可得结论与限制 |
+|---|---|---|
+| 安装件【机】 | [Info.plist](file:///Applications/Orca.app/Contents/Info.plist) 的短版本和 [orca-local-build.json](file:///Applications/Orca.app/Contents/Resources/orca-local-build.json) 均为 `1.4.323`。后者记 `com.stablyai.orca`、darwin arm64、state schema 1、daemon protocol 75、commit `8f6c561291f59acc336456e4b70f95e710eba835`。另见 [orcad 模板](file:///Applications/Orca.app/Contents/Resources/orcad-template/) | 识别为 StablyAI/orca。模板存在仅说明随包提供。未启动后台进程，未读取业务数据库 |
+| 上游【源】 | [构建元数据指向的提交](https://github.com/stablyai/orca/commit/8f6c561291f59acc336456e4b70f95e710eba835) 时刻 2026-12-25 16:33 UTC，其 [package.json](https://github.com/stablyai/orca/blob/8f6c561291f59acc336456e4b70f95e710eba835/package.json#L1-L12) 版本字段为 `1.4.214`。[正式发布](https://github.com/stablyai/orca/releases/tag/v1.4.323) 于同日 17:04 UTC，[标签提交](https://github.com/stablyai/orca/commit/d0ea8932dcc60124d16507afa9c7b3b31a541d27) 的 [package.json](https://github.com/stablyai/orca/blob/d0ea8932dcc60124d16507afa9c7b3b31a541d27/package.json#L1-L8) 是 `1.4.323` | 两个提交不同。下文按安装元数据指针查源码。另按标签复读 Bot 安全文档、Host API、面板请求策略、decision gate 存储四份文件，返回正文逐份一致。没有证明整包、签名或全部行为等同 |
+| 核心许可【源】 | [MIT 原文](https://github.com/stablyai/orca/blob/8f6c561291f59acc336456e4b70f95e710eba835/LICENSE)，2026 Lovecast Inc. | 包含修改、分发、再许可及销售等授权，副本或实质部分保留版权和许可声明，附免责条件。分发前另核依赖、资源、名称标识、发布签名、云服务及模型服务条款。未据此认定托管服务可自建或个人订阅可转供 |
+| 插件【源】 | [独立官方仓](https://github.com/stablyai/orca-plugins/blob/c26f418a1cafc2ffe3e20bbd3be16ead8a568f2c/README.md#L1-L19) `c26f418a1cafc2ffe3e20bbd3be16ead8a568f2c`。catalog v2 记录发布提交与文件哈希，插件分别给许可 | 使用时还要核具体包、被打包的第三方内容及锁定版本。本次没有核准任何包进入客户环境 |
+
+## B　从员工看到的界面追到运行时
+
+### B1　工作空间、Agent、Bot 与接手
+
+| 观察对象 | 官方说明与代码 | 对首例的意义【判】 |
+|---|---|---|
+| 项目 → Workspace → 标签与分屏 | 【文】[工作树](https://github.com/stablyai/orca/blob/8f6c561291f59acc336456e4b70f95e710eba835/docs/site/content/docs/model/worktrees.mdx)与[多仓任务目录](https://github.com/stablyai/orca/blob/8f6c561291f59acc336456e4b70f95e710eba835/docs/site/content/docs/model/multi-repo-projects.mdx#L6-L24)可组织 Git 仓和普通文件夹，选定的仓创建协调工作树。[Agent 看板](https://github.com/stablyai/orca/blob/8f6c561291f59acc336456e4b70f95e710eba835/docs/site/content/docs/model/agents-sessions.mdx#L15-L64)可按项目和状态筛选，会话标明忙、等人或完成 | 项目只显示有权的客户、资料和交付件。工作树有助于代码并行，无法充当客户或字段权限边界。员工用“待我复核”定位工作，无需懂 Git |
+| Agent 与会话 | 【文】[Chat UI](https://github.com/stablyai/orca/blob/8f6c561291f59acc336456e4b70f95e710eba835/docs/site/content/docs/agents/native-chat.mdx#L8-L44)区分结构化对话、终端和既有转录视图。切换偏好不会转换旧会话。【源】[Codex 启动选项](https://github.com/stablyai/orca/blob/8f6c561291f59acc336456e4b70f95e710eba835/src/main/codex/structured/launch/codex-bot-launch-options.ts#L1-L21)区分新线程、恢复和只读维护，[Claude 选项](https://github.com/stablyai/orca/blob/8f6c561291f59acc336456e4b70f95e710eba835/src/main/claude/structured/launch/claude-bot-session-options.ts#L1-L42)关联 Agent SDK 和工具配置。[Antigravity](https://github.com/stablyai/orca/blob/8f6c561291f59acc336456e4b70f95e710eba835/docs/site/content/docs/agents/antigravity.mdx#L6-L15)依赖主机上的 `agy` | 模型、客户端、会话和业务操作分开标识。切换模型不扩大数据使用范围。三种代理都能选，仍需另证是否互相读过意见 |
+| 长期 Bot 与一次 Worker | 【文】[Bot 配置与委派](https://github.com/stablyai/orca/blob/8f6c561291f59acc336456e4b70f95e710eba835/docs/site/content/docs/bots/index.mdx#L13-L60)包含目的、目录、记忆、技能、主对话和自动化。可将编码交给独立工作树中的 Worker。【源】[Bot 控制器](https://github.com/stablyai/orca/blob/8f6c561291f59acc336456e4b70f95e710eba835/src/main/bots/bot-controller.ts#L62-L100)处理记录变更通知，[委派关联](https://github.com/stablyai/orca/blob/8f6c561291f59acc336456e4b70f95e710eba835/src/main/bots/work/bot-work-store.ts#L1-L14)在 SQLite 留关联，实际进展另从编排层读取 | Bot 适合长期协作。客户资料保留在项目范围，按任务生成最小输入。换人交接任务和依据，禁止继承个人账号与跨项目记忆 |
+| Home、Items、群组 | 【文】[Home 与改派](https://github.com/stablyai/orca/blob/8f6c561291f59acc336456e4b70f95e710eba835/docs/site/content/docs/bots/index.mdx#L62-L92)把阻塞点放到 Needs you，可从卡片答复、同主机改派并保留链接和评论。独立聊天各保上下文但共享 Bot 记忆。群组可跨配对主机。【源】[Items 的状态演进](https://github.com/stablyai/orca/blob/8f6c561291f59acc336456e4b70f95e710eba835/src/main/bots/items/bot-items-schema.ts#L109-L147)含 planned、working、waiting、needs_you、done、canceled | 拆开“等补证、等处理人、等核准、已完成”。“已读”和“已通过”分别记录。责任人变化先验权，旧授权不能转移 |
+
+### B2　一次派发的真实结构
+
+**桌面和服务端**　【源】[依赖表](https://github.com/stablyai/orca/blob/8f6c561291f59acc336456e4b70f95e710eba835/package.json#L235-L405)含 Electron、React、Zustand、xterm、node-pty 和 MCP SDK。[渲染端工作区提醒状态](https://github.com/stablyai/orca/blob/8f6c561291f59acc336456e4b70f95e710eba835/src/renderer/src/store/slices/workspace-attention/workspace-attention-slice.ts#L1-L38)管理本地注意项。[IPC 订阅](https://github.com/stablyai/orca/blob/8f6c561291f59acc336456e4b70f95e710eba835/src/main/ipc/runtime-environments/subscriptions/shared-runtime-client-events.ts#L16-L56)协调窗口和主机事件流。[orcad 入口](https://github.com/stablyai/orca/blob/8f6c561291f59acc336456e4b70f95e710eba835/src/main/orcad/host-runtime/orcad-entry.ts#L14-L33)准备宿主适配并启动后端核心。[Bot RPC 集合](https://github.com/stablyai/orca/blob/8f6c561291f59acc336456e4b70f95e710eba835/src/main/runtime/rpc/methods/bot-rpc-methods.ts)与[客户端事件方法](https://github.com/stablyai/orca/blob/8f6c561291f59acc336456e4b70f95e710eba835/src/main/runtime/rpc/methods/client-events/client-events.ts#L63-L118)提供调用和订阅。这些是组件边界，具体主机和模式的路径会有差异。
+
+| 步骤 | 已核机制 | 需要区别的状态 |
+|---|---|---|
+| 1　记待办 | 【源】[BotItemsStore](https://github.com/stablyai/orca/blob/8f6c561291f59acc336456e4b70f95e710eba835/src/main/bots/items/bot-items-store.ts#L1-L45)将每项当前状态、追加事件和待投递邮件放在同一笔本地事务中。[结构](https://github.com/stablyai/orca/blob/8f6c561291f59acc336456e4b70f95e710eba835/src/main/bots/items/bot-items-schema.ts#L31-L80)区分项、链接、事件 | 一条 Item 能表示人的待办。不能由此推出每个待办已启动 Worker |
+| 2　分配工作 | 【文】[编排契约](https://github.com/stablyai/orca/blob/8f6c561291f59acc336456e4b70f95e710eba835/docs/site/content/docs/cli/orchestration.mdx#L30-L58)以 Run 作为持久命名空间和协调收件箱。Task 有依赖与状态，Dispatch 表示一次尝试，活动派发才拥有完成权。可按 Worker 指定 Agent、模型选项与工作空间 | 复用 taskId，重试新建 dispatchId。旧尝试迟到的成功消息无权覆盖新尝试 |
+| 3　等待、消息与决策 | 【文】[收信语义](https://github.com/stablyai/orca/blob/8f6c561291f59acc336456e4b70f95e710eba835/docs/site/content/docs/cli/orchestration.mdx#L146-L169)区分消费和预览。[问题及门禁](https://github.com/stablyai/orca/blob/8f6c561291f59acc336456e4b70f95e710eba835/docs/site/content/docs/cli/orchestration.mdx#L181-L196)区分 Worker 发问和协调人阻塞任务。【源】[门禁存储](https://github.com/stablyai/orca/blob/8f6c561291f59acc336456e4b70f95e710eba835/src/main/runtime/orchestration/db/decision-gates/decision-gate-store.ts#L119-L170)只领取 pending，首个答案有效，同答重放无操作，异答冲突，超时另记 | 邮件被处理、任务获准继续、业务批准是三个独立事实。客户报价还须核准文件内容和用途 |
+| 4　记状态与回执 | 【源】[编排数据库](https://github.com/stablyai/orca/blob/8f6c561291f59acc336456e4b70f95e710eba835/src/main/runtime/orchestration/db/orchestration-db.ts#L1-L50)使用 SQLite。[核心表](https://github.com/stablyai/orca/blob/8f6c561291f59acc336456e4b70f95e710eba835/src/main/runtime/orchestration/db/schema/create-core-tables-sql.ts#L5-L178)含 runs、messages、deliveries、mutation_receipts、worker_dispatches。[任务图](https://github.com/stablyai/orca/blob/8f6c561291f59acc336456e4b70f95e710eba835/src/main/runtime/orchestration/db/schema/create-graph-tables-sql.ts#L152-L260)有 tasks、dispatch_contexts、decision_gates。[重复请求检查](https://github.com/stablyai/orca/blob/8f6c561291f59acc336456e4b70f95e710eba835/src/main/runtime/orchestration/db/mutation-receipts/mutation-receipt-store.ts#L69-L127)以调用人指纹和请求号查找，并核方法及输入摘要 | 这是指定的编排操作回执。企业端还需对接收对象、外部效应与上游回单独立去重和对账 |
+| 5　通知界面 | 【源】[Bot 变更发布](https://github.com/stablyai/orca/blob/8f6c561291f59acc336456e4b70f95e710eba835/src/main/bots/bot-view-change-publication.ts#L29-L42)通知侧栏变动。订阅包括编排、注意和 Bot 事件，部分状态在[注册监听后补快照](https://github.com/stablyai/orca/blob/8f6c561291f59acc336456e4b70f95e710eba835/src/main/runtime/rpc/methods/client-events/client-events.ts#L176-L204) | 事件提醒客户端重读。未见这几处保证任意断线后的全部历史重放，不把弹窗作为凭证 |
+
+### B3　审批、自动化与恢复
+
+- **三种权限要分清。**【文】[Bot 安全说明](https://github.com/stablyai/orca/blob/8f6c561291f59acc336456e4b70f95e710eba835/docs/site/content/docs/bots/security.mdx#L34-L84)区分谁能提问、Agent 工具许可及对模型的行为指令。文档记录默认聊天为 Full access，可选项因 Agent 而异。请求者可答批准，事件触发与直接提问名单另算。已打开会话的权限延续见同页，另有[特定 Home 和群组权限同步代码](https://github.com/stablyai/orca/blob/8f6c561291f59acc336456e4b70f95e710eba835/src/main/bots/workspaces/bot-home-permission-sync.ts#L1-L30)，不能推定每个入口立即同步撤权。实际账号配置未查。企业内部放行应由业务服务判定，禁止从 Bot 回答推导签批。
+- **触发和补跑。**【文＋源】[排程、主机与 precheck](https://github.com/stablyai/orca/blob/8f6c561291f59acc336456e4b70f95e710eba835/docs/site/content/docs/cli/automations.mdx#L26-L93)可选执行位置、前置检查及漏跑宽限。[重启补跑决策](https://github.com/stablyai/orca/blob/8f6c561291f59acc336456e4b70f95e710eba835/src/main/automations/dispatch/automation-restart-catch-up.ts#L9-L84)考虑已持有记录、到期与宽限。[特定启动失败后的 Rerun](https://github.com/stablyai/orca/blob/8f6c561291f59acc336456e4b70f95e710eba835/docs/site/content/docs/cli/automations.mdx#L150-L162)保留原时点及时区，Run now 新开一次。对业务操作，保留触发时间还需另保服务版本、业务日和幂等键。
+- **三种恢复。**【文】[桌面恢复](https://github.com/stablyai/orca/blob/8f6c561291f59acc336456e4b70f95e710eba835/docs/site/content/docs/model/session-restore.mdx#L15-L39)分布局、回滚屏幕内容和后台进程。后台守护进程持有伪终端，应用重开可重连，整机掉电会结束进程。[Worker 生命周期](https://github.com/stablyai/orca/blob/8f6c561291f59acc336456e4b70f95e710eba835/docs/site/content/docs/cli/orchestration.mdx#L215-L222)区分任务已结算、会话休眠和进程已销毁。【源】[终端丢失核对](https://github.com/stablyai/orca/blob/8f6c561291f59acc336456e4b70f95e710eba835/src/main/runtime/orchestration/db/worker-dispatch/worker-terminal-recovery.ts#L16-L89)处理含启动和停止未知的记录。恢复到原屏幕不能证明一份报价已送达，业务上必须另核回执。
+
+### B4　扩展路径按权限从小到大评估
+
+| 入口或复用对象 | 版本、接口与限制【文＋源】 | 适合与退出条件【判】 |
+|---|---|---|
+| 普通链接 | 无插件依赖。若需要嵌入按钮，[Host API 1.10](https://github.com/stablyai/orca/blob/8f6c561291f59acc336456e4b70f95e710eba835/docs/reference/plugin-host-api.md#L5-L37) 的 [shell.openExternal](https://github.com/stablyai/orca/blob/8f6c561291f59acc336456e4b70f95e710eba835/docs/reference/plugin-host-api.md#L162-L170)仅在桌面面板或编辑器通过用户点击等操作打开外部地址，未获准主机可能要求确认 | 首选现有企业入口或固定受控地址。地址不带访问令牌、客户名、文件或价格，到站重新登录并授权。未验证移动端同等支持 |
+| 现成插件 | [Word Document Viewer 清单](https://github.com/stablyai/orca-plugins/blob/c26f418a1cafc2ffe3e20bbd3be16ead8a568f2c/plugins/docx/orca-plugin.json) v2.0.1，[使用说明](https://github.com/stablyai/orca-plugins/blob/c26f418a1cafc2ffe3e20bbd3be16ead8a568f2c/plugins/docx/README.md#L1-L30)，[MIT](https://github.com/stablyai/orca-plugins/blob/c26f418a1cafc2ffe3e20bbd3be16ead8a568f2c/plugins/docx/LICENSE)。[Spreadsheet 清单](https://github.com/stablyai/orca-plugins/blob/c26f418a1cafc2ffe3e20bbd3be16ead8a568f2c/plugins/spreadsheet/orca-plugin.json) v2.0.3，[说明](https://github.com/stablyai/orca-plugins/blob/c26f418a1cafc2ffe3e20bbd3be16ead8a568f2c/plugins/spreadsheet/README.md#L1-L32)，[MIT](https://github.com/stablyai/orca-plugins/blob/c26f418a1cafc2ffe3e20bbd3be16ead8a568f2c/plugins/spreadsheet/LICENSE)。均声明 sandboxed-ui、最低 Orca 1.4.248。前者只读预览 DOCX，后者可改部分格式并通过宿主保存。另查 [HTTP 插件](https://github.com/stablyai/orca-plugins/blob/c26f418a1cafc2ffe3e20bbd3be16ead8a568f2c/plugins/http/README.md)主要是语法高亮，[MIT](https://github.com/stablyai/orca-plugins/blob/c26f418a1cafc2ffe3e20bbd3be16ead8a568f2c/plugins/http/LICENSE) | 前两者可作为内部已授权文件的查看或编辑参照。空 capabilities 仍会接收所开文件的数据。未验证复杂公式、隐藏内容、版式和往返保存，不能用查看器证明计算正确或脱敏完成。未在所查官方目录找到现成 SME 签批包，未穷尽社区 |
+| 自定义受限面板 | [Manifest v2](https://github.com/stablyai/orca/blob/8f6c561291f59acc336456e4b70f95e710eba835/docs/reference/plugin-manifest.md#L7-L22)有数据、声明式、隔离 UI、信任 Worker 四层。[网络设计](https://github.com/stablyai/orca/blob/8f6c561291f59acc336456e4b70f95e710eba835/docs/reference/plugin-isolated-frames.md#L21-L35)与[请求策略](https://github.com/stablyai/orca/blob/8f6c561291f59acc336456e4b70f95e710eba835/src/main/plugins/panels/guest-isolation/plugin-frame-request-policy.ts#L5-L31)限制隔离框架直接发请求。[事件订阅](https://github.com/stablyai/orca/blob/8f6c561291f59acc336456e4b70f95e710eba835/src/main/plugins/panels/plugin-panel-bridge.ts#L74-L119)检查授权。插件整体仍标 [Alpha](https://github.com/stablyai/orca/blob/8f6c561291f59acc336456e4b70f95e710eba835/docs/reference/plugin-host-api.md#L437-L443)，清单和目录有稳定契约 | 面板不能自己 fetch 内网 API 或直接嵌入企业站。先验证“点击去办理”。将来若要显示任务计数，须另有不越权的数据供给与撤权机制，当前不承诺实时面板 |
+| Skills、MCP 和 Worker | [MCP 按主机配置](https://github.com/stablyai/orca/blob/8f6c561291f59acc336456e4b70f95e710eba835/docs/site/content/docs/agents/mcp-servers.mdx#L8-L24)，[清单可声明服务](https://github.com/stablyai/orca/blob/8f6c561291f59acc336456e4b70f95e710eba835/docs/reference/plugin-manifest.md#L236-L255)。[Worker 权限告知](https://github.com/stablyai/orca/blob/8f6c561291f59acc336456e4b70f95e710eba835/docs/site/content/docs/plugins/overview.mdx#L51-L64)明确 Node 代码获得主机级访问。[Host 方法表](https://github.com/stablyai/orca/blob/8f6c561291f59acc336456e4b70f95e710eba835/docs/reference/plugin-host-api.md#L30-L55)对启动 Agent、发终端输入等另有能力检查 | Skill 可描述流程，MCP 可给代理提供经授权的只读工具。两者均不能代替企业鉴权。首例无需这些路径。仅为显示计数就要授予信任 Worker、共享主机凭据或整盘访问时直接放弃 |
+
+### B5　远端、本地与云要分四条链
+
+1. **执行位置。** [远端说明](https://github.com/stablyai/orca/blob/8f6c561291f59acc336456e4b70f95e710eba835/docs/site/content/docs/remote-servers.mdx#L8-L47)说明服务器持有项目、工作树、会话和所选代理账户。桌面可连接配对主机，也可用 [headless 运行模式](https://github.com/stablyai/orca/blob/8f6c561291f59acc336456e4b70f95e710eba835/docs/site/content/docs/remote-servers.mdx#L135-L183)。[客户端断线](https://github.com/stablyai/orca/blob/8f6c561291f59acc336456e4b70f95e710eba835/docs/site/content/docs/remote-servers.mdx#L109-L132)期间服务器可继续执行。原 Mac 断电后能够继续工作的前提是任务本来就在健康的远端宿主，未见自动搬迁本机任务的证据。
+2. **控制位置。** [移动端配对与撤权](https://github.com/stablyai/orca/blob/8f6c561291f59acc336456e4b70f95e710eba835/docs/site/content/docs/mobile.mdx#L54-L80)可用直连或 Relay。配对授权能读文件、输入终端并控制代理，须从主机撤销。它适合可信个人设备控制，客户员工只需要有范围的业务操作。
+3. **资料流向。** [Bot 数据与执行身份](https://github.com/stablyai/orca/blob/8f6c561291f59acc336456e4b70f95e710eba835/docs/site/content/docs/bots/security.mdx#L13-L30)写明目录、记忆和会话保留位置，模型处理会向对应提供方传送内容。Slack、GitHub、Linear、Webhook 通过 Orca Cloud，Google 有直连路径。另见 [Cloud 客户端](https://github.com/stablyai/orca/blob/8f6c561291f59acc336456e4b70f95e710eba835/src/main/connector-cloud/bots-cloud-client.ts#L1-L22)。[遥测开关](https://github.com/stablyai/orca/blob/8f6c561291f59acc336456e4b70f95e710eba835/docs/site/content/docs/telemetry.mdx#L10-L17)与[账号、推送、Relay、分享、云沙箱](https://github.com/stablyai/orca/blob/8f6c561291f59acc336456e4b70f95e710eba835/docs/site/content/docs/telemetry.mdx#L51-L61)分开。私有化验收须覆盖全部网络路径。
+4. **成本归属。** [官方计量说明](https://github.com/stablyai/orca/blob/8f6c561291f59acc336456e4b70f95e710eba835/docs/site/content/docs/bots/index.mdx#L15-L20)把代理工作计到所在机器上登录的计划。桌面开源不保证外部模型、托管功能及网络资源免费。未核客户许可、报价或传输合规。严格内网方案不依赖任何上述外部链路。
+
+## C　本地资产复核
+
+【机】以下为 2026-12-26 工作目录，只读取配置结构、文档与源代码。已读项目规则和相关仓内协作约束。三工程根目录未见单独 HANDOFF，参照各自 README、规则、发布说明及代码。没有构建、运行测试或据旧报告填“已通过”。
+
+| 目录 | 本地基线与差异 | 授权和复用判断 |
+|---|---|---|
+| [x-harness](../x-harness/README.md) | HEAD `0827e598b3bfdfb53fc078a6005b25eb0629bca2`，提交日期 12-06。Git 短状态 23 行已跟踪修改、17 行未跟踪项，含目录。下文读工作树 | [包标为 private](../x-harness/package.json#L1-L6)，未见根 LICENSE。[工程约束](../x-harness/AGENTS.md)和[底座清单](../x-harness/llms.txt)指向单进程 Web、HTTP、SSE、MCP 与共享组件。复用前隔离未提交改动，确认交付权利 |
+| [blood-harness](../blood-harness/README.zh-CN.md) | HEAD `28c5d151279035a3fe6b159ea5220c88b05d9511`，12-26。短状态空。[发布说明](../blood-harness/releases/v0.2.0-m2.md)与[现行约束](../blood-harness/AGENTS.md)分列交付和规划 | 未见根 LICENSE。先复用语义和验证例。引入另一套运行时、跨语言桥或交付源码须单独论证 |
+| [50x-harness](../50x-harness/README.md) | HEAD `a766f562caae505725eb9a19c093cb94eb5bd6f0`，12-24。短状态空 | [Cargo 工作区声明 MIT](../50x-harness/Cargo.toml#L1-L16)。未见根许可正文。借测量方法，依赖和分发权利另核 |
+
+### C1　x-harness 能直接借鉴到哪一层
+
+| 检查项 | 静态可证 | 首例要补的证据 |
+|---|---|---|
+| 找任务、看结果 | [工作台](../x-harness/features/harness-ui/HarnessAppShell.tsx#L153-L224)按当前场景找运行、提案、交付件及待审数。[工作区读取](../x-harness/app/api/v1/harness/workspace/route.ts#L27-L69)从服务端会话取得账号，按场景返回多种集合。[视图过滤](../x-harness/src/harness/view-filters.ts#L12-L70)按角色和场景处理提案及交付物 | 同一场景下两个客户、多份并行稿与转交人须独立。需证明任务列表、详情、计数、搜索、订阅及下载均按同一项目和对象授权 |
+| 状态与恢复 | [Store](../x-harness/src/harness/store.ts#L46-L58)以 ScenarioId 索引运行和检查点，[回溯](../x-harness/src/harness/runtime.ts#L82-L137)按场景取栈。[进程内持有](../x-harness/src/harness/store.ts#L423-L441)，开启时[写临时 JSON 再改名](../x-harness/src/harness/persistence.ts#L39-L72)，[读取异常返回 fallback](../x-harness/src/harness/persistence.ts#L128-L139) | README 提到 PostgreSQL，不能推定这条路径已经有事务型任务账本。需任务实例 ID、并发校验、持久回执和恢复冻结。持久层不可读时禁止回演示状态继续办事 |
+| 资料可见性 | [工作区列文档](../x-harness/app/api/v1/harness/workspace/route.ts#L29-L36)调用无参 listDocs。[知识接口](../x-harness/src/harness/knowledge-port.ts#L12-L39)和[本地实现](../x-harness/src/harness/knowledge-port.ts#L138-L172)所查路径按类型或整表列取。另有[下载时场景授权和审计](../x-harness/app/api/v1/harness/artifacts/%5BproposalId%5D/route.ts#L18-L50) | 现有路径不足以证明逐文档、字段和派生成果的原系统权限一致性。需拿不同人、不同项目和撤权前后对照 |
+| 审批与执行 | [HTTP 路由](../x-harness/app/api/v1/harness/proposals/route.ts#L42-L78)要求幂等键，从服务端会话取审核人。[原提案](../x-harness/src/harness/proposal-engine.ts#L158-L186)含参数摘要、工具、角色、时限等。[审批](../x-harness/src/harness/proposal-engine.ts#L246-L292)限制角色并检查同账号自批。[批准分支](../x-harness/src/harness/proposal-engine.ts#L355-L389)可合并 adjustedArgs 后调用工具，再产生交付件 | 此流程适合审工具提议。报价需要先看成品后批定稿。所查段落不能证明变更后的最终字节、渠道和收件对象已获签认。将调整视为新提议，重新生成和确认 |
+| 能力装配 | [功能注册表](../x-harness/features/registry.ts#L1-L11)与 [MCP 工具筛选](../x-harness/mcp/create-server.ts#L25-L61)可复用。[场景类型](../x-harness/src/harness/types.ts#L294-L332)与[目录](../x-harness/src/harness/scenarios/catalog.ts#L13)仍是预定义代码 | 工具注册是扩展点。先验证加第二份业务定义能否共用任务和权限，避免先做动态代码市场 |
+| 输出和模型 | [报价例](../x-harness/src/harness/scenarios/engines.ts#L137-L154)含制造业固定数。[品牌包](../x-harness/src/harness/brand-pack.ts#L6-L35)管应用呈现。[交付件类型](../x-harness/src/harness/types.ts#L420-L436)含 Markdown 和提案关联。[模型端口](../x-harness/src/harness/llm-port.ts#L249-L261)有确定性备选，[规划](../x-harness/src/harness/llm-port.ts#L305-L342)及[回答](../x-harness/src/harness/llm-port.ts#L407-L439)可回退 | 首例改用获准的服务卡、公式和独立[品牌母版](../creator/my-creator/templates/editorial-visual/README.md)。可编辑源件、渲染件、导出和附件分开核验。记录真实执行模式，回退不计模型成功 |
+
+**工作树定位。** 关键文件 SHA-256 前 16 位用于辨别后续漂移。`HarnessAppShell.tsx` 为 `2c9cf9bf6ef3b59b`，`types.ts` 为 `2ed223acda6a2c43`，`store.ts` 为 `b6ebd2c8f555ea99`，`persistence.ts` 为 `d4ab6cfb548330d6`，`proposal-engine.ts` 为 `31e76224d16ea8a6`，`knowledge-port.ts` 为 `cd000c5693135902`，`llm-port.ts` 为 `a06e5d552d535fd5`。未保存原文副本。
+
+### C2　两套可借来检验设计的工程
+
+**blood-harness 的高价值资产是审批和恢复契约。** [绑定字段](../blood-harness/pkg/protocol/lib.blood#L305-L340)涉及租户、运行、步骤、代次与幂等键。[SQLite WAL](../blood-harness/pkg/core/ledger.blood#L248-L262)和[事务准入](../blood-harness/pkg/core/policy.blood#L374-L466)把代次、审批期限、绑定及待批记录放在执行前校验。[拒绝与留痕](../blood-harness/pkg/core/control_ops.blood#L106-L155)、[结果未知](../blood-harness/pkg/core/ledger.blood#L911)及[外部证据核对](../blood-harness/pkg/core/recovery.blood#L153-L210)适合转化为验收题。宿主还须提供可信的身份和回执，见[边界说明](../blood-harness/README.zh-CN.md#L27)及[规划中的外部身份边界](../blood-harness/AGENTS.md#L19-L25)。本地事务无法证明跨 ERP 原子提交。其[评审器](../blood-harness/pkg/harness/review.blood#L777-L869)明确并行独立、彼此隔离，不能替代有回应的交叉评审。
+
+**50x-harness 适合定位耗时。** [撤权代次与策略](../50x-harness/crates/hx-core/src/lib.rs#L15-L105)、[写入屏障](../50x-harness/crates/hx-egress/src/lib.rs#L83-L140)可作对照，所查幂等状态保存在 HashMap，不能推定重启后持久。[分段指标](../50x-harness/bench-50x/src/metrics.rs#L1-L89)把沙箱、模型、工具与人分开。[smoke 示例](../50x-harness/bench-50x/src/main.rs#L235-L270)使用设定的 30 秒系统对照和 50/50 示例。它既未测本企业实际工作，也不能支撑“快 50 倍”。业务口径把人工、失败和返工加回。
+
+## D　结论的有效范围
+
+- 已核到的最高层级是本机安装标识、源码构造、文档声明与历史评审文件的一致性。未核任何新运行、真实授权、收款、生产部署、可用性指标或客户许可。
+- 若 Orca 新版增加带范围的企业授权、受控网络桥和可审计的业务回执，或 x-harness 的底座已经更换，应按同一批题重评，不沿用本页结论。实施前复查工作树、插件契约和上游依赖。
+- 本页只给出归因所需的最小材料。[主稿](ORCA-HARNESS-ARCHITECTURE.review.md)列明估算与否决条件，[交叉评审附录](CROSS-MODEL-REVIEW.evidence.md)单独核三家调用与证据。
+
+## E　飞书入口与私有化交付
+
+**飞书能接到哪一步。**【文】[Orca 的飞书与 Lark 连接器](https://github.com/stablyai/orca/blob/8f6c561291f59acc336456e4b70f95e710eba835/docs/site/content/docs/bots/connectors.mdx#L76-L80)支持私聊、群内提及，并可按人或群设置谁能向 Bot 提问。[Bot 权限说明](https://github.com/stablyai/orca/blob/8f6c561291f59acc336456e4b70f95e710eba835/docs/site/content/docs/bots/security.mdx#L69-L75)明确，获准者发出的请求沿用 Bot 所有者的访问权限。【判】首例保留企业原入口。若另获授权评估飞书，先限于无敏感内容的提醒或受控跳转。进入 Harness 后重新识别经办人，按项目、文件版本和用途授权。能向 Bot 提问不代表能看底价、签批或发件。建议用同群两人权限不同、撤权后重开旧链接两项验收。未连接飞书，实际数据路径待核。
+
+**自托管的范围。**【文】[Orca Cloud 部署说明](https://github.com/stablyai/orca/blob/8f6c561291f59acc336456e4b70f95e710eba835/cloud/README.md#L67-L72)公开了 Relay（中继）运行时与通信约定。上游将生产与预发布环境配置、运维手册和发布流程保留在私有仓库。【判】自托管执行主机和复现官方托管服务是两项不同的工作。维护 Orca 分支时不能假定已获得整套云服务。若客户需要自营中继，应单独估算部署、升级、撤权和值守成本。严格内网用例应能在关闭外部通道后独立完成。

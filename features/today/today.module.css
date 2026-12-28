@@ -1,0 +1,219 @@
+.priorityStrip {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+  margin-bottom: 18px;
+}
+
+.priorityCard {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 14px 16px;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  background: var(--bg);
+  color: var(--fg);
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 120ms ease, background-color 120ms ease;
+  min-width: 0;
+}
+
+.priorityCard:hover {
+  background: var(--hover);
+  border-color: var(--stroke);
+}
+
+.priorityCardActive {
+  border-color: var(--primary);
+  background: var(--current);
+}
+
+.priorityCard:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.priorityNumber {
+  font-size: 24px;
+  font-weight: 650;
+  line-height: 1.2;
+  letter-spacing: -0.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.searchGrid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 210px 170px;
+  gap: 10px;
+  align-items: center;
+}
+
+.inputControl,
+.selectControl {
+  width: 100%;
+  min-width: 0;
+  min-height: 40px;
+  padding: 8px 12px;
+  border-radius: 9px;
+  border: 1px solid var(--stroke);
+  background: var(--bg);
+  color: var(--fg);
+  font-size: 13px;
+  font-family: inherit;
+}
+
+.inputControl:disabled,
+.selectControl:disabled {
+  background: var(--box);
+  color: var(--mut);
+  cursor: not-allowed;
+}
+
+.recentRow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.recentChip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--panel);
+  color: var(--sub);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.recentChip:hover {
+  background: var(--hover);
+  color: var(--fg);
+}
+
+.decisionRow {
+  border-bottom: 1px solid var(--line);
+  padding: 15px 8px;
+  border-radius: 10px;
+  transition: background-color 120ms ease;
+}
+
+.decisionRow:last-child {
+  border-bottom: none;
+}
+
+.decisionRowFocused {
+  background: var(--hover);
+  outline: 2px solid var(--key);
+  outline-offset: -2px;
+}
+
+.decisionHeader {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.decisionMeta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+  font-size: 12px;
+  color: var(--mut);
+}
+
+.decisionActions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.briefTabs {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+
+.briefList {
+  display: grid;
+  gap: 10px;
+}
+
+.briefItem {
+  padding: 11px 13px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--panel);
+}
+
+.briefItemHeader {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 4px;
+}
+
+.revokedStateCard {
+  padding: 20px 18px;
+  border-radius: 12px;
+  border: 1px solid var(--badLine);
+  background: var(--badBg);
+  color: var(--bad);
+  display: grid;
+  gap: 10px;
+}
+
+.breakWord {
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.desktopOnlyLabel {
+  display: inline;
+}
+
+@media (max-width: 900px) {
+  .searchGrid {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  }
+  .searchGrid > :first-child {
+    grid-column: 1 / -1;
+  }
+}
+
+@media (max-width: 650px) {
+  .desktopOnlyLabel {
+    display: none;
+  }
+  .priorityStrip {
+    grid-template-columns: 1fr;
+    gap: 8px;
+  }
+  .searchGrid {
+    grid-template-columns: 1fr;
+  }
+  .inputControl,
+  .selectControl {
+    min-height: 44px;
+    font-size: 14px;
+  }
+  .decisionActions .btn,
+  .decisionActions a {
+    min-height: 44px;
+    flex: 1 1 auto;
+  }
+}

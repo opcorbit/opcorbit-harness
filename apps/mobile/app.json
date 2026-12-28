@@ -1,0 +1,38 @@
+{
+  "expo": {
+    "name": "OpcOrbit",
+    "slug": "opcorbit-mobile",
+    "version": "0.1.0",
+    "orientation": "portrait",
+    "scheme": "opcorbit",
+    "userInterfaceStyle": "automatic",
+    "newArchEnabled": true,
+    "ios": {
+      "supportsTablet": true,
+      "bundleIdentifier": "com.opcorbit.harness.mobile",
+      "infoPlist": {
+        "NSAppTransportSecurity": {
+          "NSAllowsLocalNetworking": true
+        }
+      }
+    },
+    "android": {
+      "package": "com.opcorbit.harness.mobile"
+    },
+    "web": {
+      "bundler": "metro",
+      "output": "single"
+    },
+    "plugins": [
+      "expo-router"
+    ],
+    "experiments": {
+      "typedRoutes": true
+    },
+    "extra": {
+      "defaultBackendUrl": "http://127.0.0.1:3000",
+      "localBackendUrl": "http://127.0.0.1:3000",
+      "lanHost": "127.0.0.1"
+    }
+  }
+}

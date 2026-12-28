@@ -1,0 +1,150 @@
+import { NextResponse } from 'next/server';
+import {
+  apiErrorResponse,
+  apiSuccessResponse,
+  buildDefaultMeta,
+  computeCanonicalParamsHash,
+  createRequestId,
+  extractIdempotencyKey,
+  extractOperationId,
+  getRuntimeState,
+  parseIfMatchVersion,
+  requireAuthContext,
+  uniformNotFoundResponse,
+} from '@/http';
+import {
+  idempotencyKeyRequiredResponse,
+  preconditionRequiredResponse,
+} from '@/http/errors';
+
+export const dynamic = 'force-dynamic';
+
+export async function POST(
+  request: Request,
+  context: { params: Promise<{ id: string }> },
+) {
+  const requestId = createRequestId(request);
+  const runtime = getRuntimeState();
+  const auth = requireAuthContext(request, requestId, runtime);
+  if (!auth.ok) return auth.response;
+
+  const { id } = await context.params;
+  const { actor } = auth.context;
+
+  // Check existence & authorization FIRST (G05 uniform 404 for unauthorized/revoked/nonexistent)
+  const existing = runtime
+    .listAuthorizedInbox(actor)
+    .find((item) => item.inboxId === id);
+  if (!existing) {
+    return uniformNotFoundResponse(requestId);
+  }
+
+  const operationId = extractOperationId(request);
+  const idempotencyKey = extractIdempotencyKey(request);
+  const scope = `inbox:${id}:read:post`;
+  const paramsHash = computeCanonicalParamsHash({
+    inboxId: id,
+    action: 'mark_read',
+  });
+
+  if (idempotencyKey) {
+    const idem = runtime.checkIdempotency({
+      tenantId: actor.tenantId,
+      actorId: actor.actorId,
+      scope,
+      idempotencyKey,
+      operationId,
+      paramsHash,
+    });
+    if (idem.kind === 'conflict') {
+      return apiErrorResponse({
+        status: 409,
+        code: 'CONFLICT_PARAMS_OR_INVALIDATED',
+        message: idem.reason,
+        requestId,
+        operationId,
+      });
+    }
+    if (idem.kind === 'replay') {
+      return NextResponse.json(idem.record.body, {
+        status: idem.record.status,
+        headers: {
+          'Cache-Control': 'no-store',
+          'X-Idempotency-Replayed': 'true',
+          'x-request-id': requestId,
+          ...(idem.record.etagVersion !== undefined
+            ? { ETag: `"v${idem.record.etagVersion}"` }
+            : {}),
+        },
+      });
+    }
+  }
+
+  // P1-7: Unconditional mandatory If-Match (412)
+  const ifMatch = parseIfMatchVersion(request.headers.get('if-match'));
+  if (ifMatch.state === 'missing') {
+    return preconditionRequiredResponse(
+      requestId,
+      `If-Match header is required (expected "v${existing.sourceVersion}")`,
+      operationId,
+    );
+  }
+  if (ifMatch.state !== 'valid' || ifMatch.version !== existing.sourceVersion) {
+    return apiErrorResponse({
+      status: 412,
+      code: 'PRECONDITION_VERSION_MISMATCH',
+      message: `If-Match version mismatch: expected "v${existing.sourceVersion}"`,
+      requestId,
+      operationId,
+    });
+  }
+
+  // P1-7: Unconditional mandatory Idempotency-Key (400)
+  if (!idempotencyKey) {
+    return idempotencyKeyRequiredResponse(
+      requestId,
+      'Idempotency-Key header is required for inbox read mutations',
+      operationId,
+    );
+  }
+
+  const updated = runtime.markInboxRead(actor, id);
+  if (!updated) {
+    return uniformNotFoundResponse(requestId);
+  }
+
+  const response = apiSuccessResponse({
+    requestId,
+    operationId,
+    etagVersion: updated.sourceVersion,
+    meta: buildDefaultMeta({
+      workRev: updated.sourceVersion,
+      policyEpoch: runtime.getTenantPolicyEpoch(actor.tenantId),
+      controlEpoch: runtime.controlPlane.getControlEpoch(actor.tenantId, null),
+      allowedActions: ['open_source_resource'],
+      blockingReasons: ['read_does_not_close_or_sign_approval'],
+    }),
+    data: {
+      item: updated,
+      readDoesNotClose: true,
+      closed: updated.closed,
+      approvalSigned: updated.approvalSigned,
+    },
+  });
+
+  const cloned = (await response.clone().json()) as Record<string, unknown>;
+  runtime.recordIdempotency({
+    tenantId: actor.tenantId,
+    actorId: actor.actorId,
+    scope,
+    idempotencyKey,
+    operationId,
+    paramsHash,
+    status: 200,
+    body: cloned,
+    etagVersion: updated.sourceVersion,
+    createdAt: new Date().toISOString(),
+  });
+
+  return response;
+}

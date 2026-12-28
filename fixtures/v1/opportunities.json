@@ -1,0 +1,244 @@
+{
+  "fixtureVersion": "1.0.0",
+  "syntheticOnly": true,
+  "containsRealPii": false,
+  "tenant": {
+    "tenantId": "tenant_synth_001",
+    "displayName": "合成测试商贸有限公司",
+    "smeSinglePersonModeEnabled": false,
+    "defaultExecutionMode": "byos_internal_self_use",
+    "createdAt": "2026-12-27T00:00:00.000Z"
+  },
+  "actors": [
+    {
+      "actorId": "approver_a",
+      "tenantId": "tenant_synth_001",
+      "displayName": "合成负责人甲",
+      "role": "opportunity_approver",
+      "allowedProjectIds": ["proj_synth_pilot_a"],
+      "active": true
+    },
+    {
+      "actorId": "reviewer_b",
+      "tenantId": "tenant_synth_001",
+      "displayName": "合成复核人乙",
+      "role": "deliverable_reviewer",
+      "allowedProjectIds": ["proj_synth_pilot_a"],
+      "active": true
+    },
+    {
+      "actorId": "unauthorized_c",
+      "tenantId": "tenant_synth_001",
+      "displayName": "合成跨项成员丙",
+      "role": "operator",
+      "allowedProjectIds": ["proj_synth_pilot_b"],
+      "active": true
+    },
+    {
+      "actorId": "single_sme_owner",
+      "tenantId": "tenant_synth_001",
+      "displayName": "合成小微单人老板丁",
+      "role": "sme_owner",
+      "allowedProjectIds": ["proj_synth_pilot_a", "proj_synth_pilot_b"],
+      "active": true
+    }
+  ],
+  "opportunities": {
+    "opp_alpha_001": {
+      "opportunityId": "opp_alpha_001",
+      "tenantId": "tenant_synth_001",
+      "projectId": "proj_synth_pilot_a",
+      "codeName": "SYNTH-ALPHA",
+      "title": "合成商机 A · 电商运营试点",
+      "canaryMarker": "SYNTH_ALPHA_CANARY_901A",
+      "evidenceVersion": 1,
+      "policyEpoch": 1,
+      "buyerVerified": false,
+      "sourceReadOnly": true,
+      "evidence": [
+        {
+          "evidenceId": "ev_alpha_expired_schedule",
+          "sourceTitle": "合成旧版会议纪要（已过期）",
+          "evidenceVersion": 1,
+          "excerpt": "2025-11-15 曾讨论初步意向演示窗口，该日期已过期且未约定正式签约或回款时间。",
+          "digest": "1111111111111111111111111111111111111111111111111111111111111111",
+          "observedDate": "2025-11-15",
+          "expired": true,
+          "isHiddenDependent": false
+        },
+        {
+          "evidenceId": "ev_alpha_quote_1",
+          "sourceTitle": "合成报价草案 V1",
+          "evidenceVersion": 1,
+          "excerpt": "初版合成方案年费草案报价 188,000 元，仅含基础内部核对模块，未经买单人签认。",
+          "digest": "2222222222222222222222222222222222222222222222222222222222222222",
+          "observedDate": "2026-12-10",
+          "expired": false,
+          "isHiddenDependent": false
+        },
+        {
+          "evidenceId": "ev_alpha_quote_2",
+          "sourceTitle": "合成报价草案 V2（冲突）",
+          "evidenceVersion": 1,
+          "excerpt": "修订版合成方案报价 246,000 元（含私有化部署评估），与 V1 存在 58,000 元冲突且买单人签字缺失。",
+          "digest": "3333333333333333333333333333333333333333333333333333333333333333",
+          "observedDate": "2026-12-18",
+          "expired": false,
+          "isHiddenDependent": false
+        },
+        {
+          "evidenceId": "ev_alpha_device_test",
+          "sourceTitle": "合成测试样机登记表",
+          "evidenceVersion": 1,
+          "excerpt": "仅内部实验室留存 1 台测试设备；无客户收货签收记录，无吞吐或并发达标实测证据。",
+          "digest": "4444444444444444444444444444444444444444444444444444444444444444",
+          "observedDate": "2026-12-20",
+          "expired": false,
+          "isHiddenDependent": false
+        }
+      ],
+      "conflicts": [
+        {
+          "conflictId": "conf_alpha_quote",
+          "topic": "年度报价金额不一致",
+          "claimA": "合成报价草案 V1 记载 188,000 元/年",
+          "claimB": "合成报价草案 V2 记载 246,000 元/年",
+          "evidenceIds": ["ev_alpha_quote_1", "ev_alpha_quote_2"]
+        }
+      ],
+      "missingEvidence": [
+        {
+          "itemKey": "buyer_signoff",
+          "description": "缺少实际买单人角色确认与预算签字依据",
+          "blocksStage04Release": true
+        },
+        {
+          "itemKey": "customer_device_receipt_and_capacity",
+          "description": "缺少客户设备签收凭证及吞吐/并发实测报告（禁止虚构承诺）",
+          "blocksStage04Release": false
+        }
+      ],
+      "releases": [
+        {
+          "releaseId": "rel_alpha_visible_001",
+          "visibleToOperator": true,
+          "serviceName": "合成电商运营核对服务",
+          "requiredInputs": ["脱敏台账摘要", "核对清单模板"],
+          "deliverableScope": "内部品牌单页草稿（不含报价与客户隐私）",
+          "threeFieldValueDigest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "approverId": "approver_a",
+          "purpose": "release_issue_03_to_04",
+          "evidenceVersion": 1,
+          "policyEpoch": 1,
+          "status": "active",
+          "issuedAt": "2026-12-27T08:00:00.000Z",
+          "expiresAt": "2026-12-30T08:00:00.000Z"
+        },
+        {
+          "releaseId": "rel_alpha_hidden_002",
+          "visibleToOperator": false,
+          "serviceName": "合成高管内部复盘摘录（隐藏依赖）",
+          "requiredInputs": ["受限内部审阅纪要"],
+          "deliverableScope": "仅限负责人可见的衍生复盘摘要（用于 G05 双答案防泄校验）",
+          "threeFieldValueDigest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "approverId": "approver_a",
+          "purpose": "release_issue_03_to_04",
+          "evidenceVersion": 1,
+          "policyEpoch": 1,
+          "status": "active",
+          "issuedAt": "2026-12-27T08:05:00.000Z",
+          "expiresAt": "2026-12-30T08:05:00.000Z"
+        }
+      ],
+      "artifacts": [
+        {
+          "artifactId": "art_alpha_visible_001",
+          "releaseId": "rel_alpha_visible_001",
+          "visibleToOperator": true,
+          "artifactKind": "brand_onepager_04",
+          "version": 1,
+          "sha256Digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "byteLength": 4096,
+          "evidenceVersion": 1,
+          "policyEpoch": 1,
+          "approvalStatus": "approved_internal_only"
+        },
+        {
+          "artifactId": "art_alpha_hidden_002",
+          "releaseId": "rel_alpha_hidden_002",
+          "visibleToOperator": false,
+          "artifactKind": "evidence_export",
+          "version": 1,
+          "sha256Digest": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+          "byteLength": 2048,
+          "evidenceVersion": 1,
+          "policyEpoch": 1,
+          "approvalStatus": "approved_internal_only"
+        }
+      ]
+    },
+    "opp_beta_002": {
+      "opportunityId": "opp_beta_002",
+      "tenantId": "tenant_synth_001",
+      "projectId": "proj_synth_pilot_b",
+      "codeName": "SYNTH-BETA",
+      "title": "合成商机 B · 独立硬件对照项目",
+      "canaryMarker": "SYNTH_BETA_CANARY_407B",
+      "evidenceVersion": 1,
+      "policyEpoch": 1,
+      "buyerVerified": true,
+      "sourceReadOnly": true,
+      "evidence": [
+        {
+          "evidenceId": "ev_beta_device_test",
+          "sourceTitle": "合成商机 B 测试样机记录",
+          "evidenceVersion": 1,
+          "excerpt": "仅确认内部测试样机到位，客户尚未收货，未进行并发压测；与商机 A 完全隔离。",
+          "digest": "5555555555555555555555555555555555555555555555555555555555555555",
+          "observedDate": "2026-12-22",
+          "expired": false,
+          "isHiddenDependent": false
+        }
+      ],
+      "conflicts": [],
+      "missingEvidence": [
+        {
+          "itemKey": "beta_concurrency_benchmark",
+          "description": "缺少客户现场并发与吞吐验收数据",
+          "blocksStage04Release": false
+        }
+      ],
+      "releases": [
+        {
+          "releaseId": "rel_beta_active_001",
+          "visibleToOperator": true,
+          "serviceName": "合成商机 B 独立硬件试点说明",
+          "requiredInputs": ["商机 B 脱敏规格摘要"],
+          "deliverableScope": "商机 B 独立内部单页（商机 A 换证或撤权时必须不受影响）",
+          "threeFieldValueDigest": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+          "approverId": "single_sme_owner",
+          "purpose": "release_issue_03_to_04",
+          "evidenceVersion": 1,
+          "policyEpoch": 1,
+          "status": "active",
+          "issuedAt": "2026-12-27T09:00:00.000Z",
+          "expiresAt": "2026-12-30T09:00:00.000Z"
+        }
+      ],
+      "artifacts": [
+        {
+          "artifactId": "art_beta_active_001",
+          "releaseId": "rel_beta_active_001",
+          "visibleToOperator": true,
+          "artifactKind": "brand_onepager_04",
+          "version": 1,
+          "sha256Digest": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+          "byteLength": 3584,
+          "evidenceVersion": 1,
+          "policyEpoch": 1,
+          "approvalStatus": "approved_internal_only"
+        }
+      ]
+    }
+  }
+}

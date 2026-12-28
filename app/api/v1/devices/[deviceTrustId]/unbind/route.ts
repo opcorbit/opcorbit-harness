@@ -1,0 +1,281 @@
+import { NextResponse } from 'next/server';
+import { z } from 'zod';
+import {
+  DeviceTrustPolicyError,
+  getDeviceTrustService,
+} from '@/policy';
+import { notifyControlPlaneSessionLogout } from '@/control-plane/controller';
+import { INTERNAL_REVOKED_SESSION_HEADER } from '@/http/reverse-proxy';
+import {
+  apiErrorResponse,
+  apiSuccessResponse,
+  buildDefaultMeta,
+  computeCanonicalParamsHash,
+  createRequestId,
+  extractIdempotencyKey,
+  extractOperationId,
+  getRuntimeState,
+  parseIfMatchVersion,
+  requireAuthContext,
+  uniformNotFoundResponse,
+  idempotencyKeyRequiredResponse,
+} from '@/http';
+
+export const dynamic = 'force-dynamic';
+
+const UnbindDeviceBodySchema = z.object({
+  operationId: z.string().min(6).max(128).optional(),
+  reason: z.string().min(1).max(200).default('device_unbound_or_lost'),
+  revokedFromDeviceId: z.string().min(3).max(128).optional(),
+});
+
+export async function POST(
+  request: Request,
+  context: { params: Promise<{ deviceTrustId: string }> },
+) {
+  const requestId = createRequestId(request);
+  const runtime = getRuntimeState();
+  const auth = requireAuthContext(request, requestId, runtime);
+  if (!auth.ok) return auth.response;
+
+  const { deviceTrustId } = await context.params;
+  const { actor } = auth.context;
+  const deviceService = getDeviceTrustService();
+
+  // If caller itself presents a device trust header, ensure caller device is still trusted!
+  const callerDeviceTrustId = request.headers
+    .get('x-opcorbit-device-trust-id')
+    ?.trim();
+  if (callerDeviceTrustId) {
+    const callerToken =
+      request.headers.get('x-opcorbit-device-token')?.trim() ?? '';
+    const callerCheck = deviceService.verifyDeviceAccess({
+      deviceTrustId: callerDeviceTrustId,
+      deviceToken: callerToken,
+      tenantId: actor.tenantId,
+      actorId: actor.actorId,
+      vector: 'api_request',
+    });
+    if (!callerCheck.allowed) {
+      return apiErrorResponse({
+        status: 401,
+        code: 'UNAUTHENTICATED_CLEAR_SCREEN',
+        message: callerCheck.reason,
+        requestId,
+        clearClientCache: true,
+      });
+    }
+  }
+
+  let rawBody: unknown = {};
+  try {
+    const text = await request.text();
+    if (text.trim().length > 0) {
+      rawBody = JSON.parse(text);
+    }
+  } catch {
+    return apiErrorResponse({
+      status: 422,
+      code: 'UNPROCESSABLE_MISSING_EVIDENCE_OR_GRAPH',
+      message: 'Invalid JSON request body',
+      requestId,
+    });
+  }
+
+  const parsed = UnbindDeviceBodySchema.safeParse(rawBody);
+  if (!parsed.success) {
+    return apiErrorResponse({
+      status: 422,
+      code: 'UNPROCESSABLE_MISSING_EVIDENCE_OR_GRAPH',
+      message: parsed.error.issues[0]?.message ?? 'Invalid device unbind payload',
+      requestId,
+    });
+  }
+
+  const operationId = extractOperationId(request, parsed.data.operationId);
+  const idempotencyKey = extractIdempotencyKey(request);
+  if (!idempotencyKey) {
+    return idempotencyKeyRequiredResponse(requestId);
+  }
+  const scope = `devices:${deviceTrustId}:unbind`;
+  const paramsHash = computeCanonicalParamsHash({
+    deviceTrustId,
+    payload: parsed.data,
+  });
+
+  const idem = runtime.checkIdempotency({
+    tenantId: actor.tenantId,
+    actorId: actor.actorId,
+    scope,
+    idempotencyKey,
+    operationId,
+    paramsHash,
+  });
+  if (idem.kind === 'conflict') {
+    return apiErrorResponse({
+      status: 409,
+      code: 'CONFLICT_PARAMS_OR_INVALIDATED',
+      message: idem.reason,
+      requestId,
+      operationId,
+    });
+  }
+  if (idem.kind === 'replay') {
+    return NextResponse.json(idem.record.body, {
+      status: idem.record.status,
+      headers: {
+        'Cache-Control': 'no-store',
+        'X-Idempotency-Replayed': 'true',
+      },
+    });
+  }
+
+  const existing = deviceService.getDeviceSession(deviceTrustId);
+  if (!existing || existing.tenantId !== actor.tenantId) {
+    return uniformNotFoundResponse(requestId);
+  }
+  if (existing.actorId !== actor.actorId) {
+    return NextResponse.json(
+      {
+        ok: false,
+        status: 403,
+        code: 'FORBIDDEN_DEVICE_UNBIND',
+        message: 'Cannot unbind a trusted device owned by another user.',
+        requestId,
+        operationId,
+      },
+      {
+        status: 403,
+        headers: {
+          'x-request-id': requestId,
+          'cache-control': 'no-store',
+        },
+      },
+    );
+  }
+  const linkedSession = runtime.getActiveSession(existing.sessionId);
+  if (
+    linkedSession &&
+    (linkedSession.session.tenantId !== actor.tenantId ||
+      linkedSession.session.actorId !== actor.actorId)
+  ) {
+    return NextResponse.json(
+      {
+        ok: false,
+        status: 403,
+        code: 'FORBIDDEN_DEVICE_UNBIND',
+        message: 'Device linked session does not belong to the authenticated caller.',
+        requestId,
+        operationId,
+      },
+      {
+        status: 403,
+        headers: {
+          'x-request-id': requestId,
+          'cache-control': 'no-store',
+        },
+      },
+    );
+  }
+
+  const ifMatchHeader = request.headers.get('if-match');
+  if (ifMatchHeader !== null) {
+    const ifMatch = parseIfMatchVersion(ifMatchHeader);
+    const expectedEpoch =
+      existing.controlEpochAtRevoke ?? existing.controlEpochAtBind;
+    if (ifMatch.state !== 'valid' || ifMatch.version !== expectedEpoch) {
+      return apiErrorResponse({
+        status: 412,
+        code: 'PRECONDITION_VERSION_MISMATCH',
+        message: `If-Match epoch mismatch: expected "v${expectedEpoch}"`,
+        requestId,
+        operationId,
+      });
+    }
+  }
+
+  try {
+    const unbound = deviceService.unbindDevice({
+      deviceTrustId,
+      tenantId: actor.tenantId,
+      revokedByActorId: actor.actorId,
+      revokedByRole: actor.role,
+      revokedFromDeviceId: parsed.data.revokedFromDeviceId ?? null,
+      reason: parsed.data.reason,
+    });
+
+    // Propagate immediate revocation into runtime session + out-of-loop control plane + split proxy
+    runtime.revokeSession(unbound.session.sessionId, undefined, {
+      tenantId: actor.tenantId,
+      actorId: actor.actorId,
+    });
+    await notifyControlPlaneSessionLogout(unbound.session.sessionId);
+    const syncedControlEpoch = Math.max(
+      runtime.controlPlane.bumpControlEpoch(actor.tenantId, null),
+      unbound.newControlEpoch,
+    );
+
+    const response = apiSuccessResponse({
+      requestId,
+      operationId,
+      etagVersion: syncedControlEpoch,
+      meta: buildDefaultMeta({
+        policyEpoch: runtime.getTenantPolicyEpoch(actor.tenantId),
+        controlEpoch: syncedControlEpoch,
+        allowedActions: ['list_trusted_devices'],
+      }),
+      data: {
+        device: unbound.session,
+        audit: unbound.audit,
+        screenClearSignal: unbound.screenClearSignal,
+        clientCacheCleared: unbound.clientCacheCleared,
+        otherTrustedDeviceIds: unbound.otherTrustedDeviceIds,
+      },
+    });
+    // Internal signal intercepted & stripped by split reverse proxy for O(1) revokedSessionIds
+    response.headers.set(
+      INTERNAL_REVOKED_SESSION_HEADER,
+      unbound.session.sessionId,
+    );
+
+    if (idempotencyKey) {
+      const cloned = (await response.clone().json()) as Record<string, unknown>;
+      runtime.recordIdempotency({
+        tenantId: actor.tenantId,
+        actorId: actor.actorId,
+        scope,
+        idempotencyKey,
+        operationId,
+        paramsHash,
+        status: 200,
+        body: cloned,
+        createdAt: new Date().toISOString(),
+      });
+    }
+
+    return response;
+  } catch (err) {
+    if (err instanceof DeviceTrustPolicyError) {
+      if (err.httpStatus === 404) {
+        return uniformNotFoundResponse(requestId);
+      }
+      return apiErrorResponse({
+        status: err.httpStatus,
+        code:
+          err.httpStatus === 403
+            ? 'FORBIDDEN_ACTION'
+            : 'CONFLICT_PARAMS_OR_INVALIDATED',
+        message: err.message,
+        requestId,
+        operationId,
+      });
+    }
+    return apiErrorResponse({
+      status: 422,
+      code: 'UNPROCESSABLE_MISSING_EVIDENCE_OR_GRAPH',
+      message: err instanceof Error ? err.message : 'Failed to unbind device',
+      requestId,
+      operationId,
+    });
+  }
+}

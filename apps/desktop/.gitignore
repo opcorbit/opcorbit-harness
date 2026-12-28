@@ -1,0 +1,11 @@
+# Dependencies & frontend build
+node_modules/
+dist/
+
+# Tauri Rust build artifacts & generated schemas
+src-tauri/target/
+src-tauri/gen/
+
+# Logs & OS noise
+*.log
+.DS_Store

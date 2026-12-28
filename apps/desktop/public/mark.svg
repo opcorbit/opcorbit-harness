@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="180" height="180" viewBox="0 0 180 180" role="img" aria-label="OpcOrbit">
+  <rect x="8" y="8" width="164" height="164" rx="40" fill="#1C254A"/>
+  <circle cx="90" cy="90" r="52" fill="none" stroke="#A6B6FF" stroke-width="11"/>
+  <ellipse cx="90" cy="90" rx="68" ry="28" transform="rotate(-28 90 90)" fill="none" stroke="#71B9B7" stroke-width="8"/>
+  <circle cx="90" cy="90" r="16" fill="#FFFFFF"/>
+  <circle cx="143" cy="61" r="9" fill="#FFFFFF"/>
+</svg>

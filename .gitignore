@@ -1,0 +1,38 @@
+# Secrets & local overrides (NEVER commit)
+.env
+.env.*
+!.env.example
+!.env.sample
+.envrc
+*.pem
+*.key
+*.p12
+*.pfx
+CLAUDE.local.md
+.claude/settings.local.json
+
+# Dependencies & builds
+node_modules/
+.pnpm-store/
+dist/
+build/
+out/
+.next/
+next-env.d.ts
+.turbo/
+.cache/
+coverage/
+*.tsbuildinfo
+
+# Local databases, logs & OS noise
+*.sqlite
+*.sqlite-*
+*.db
+*.log
+.DS_Store
+Thumbs.db
+
+# Playwright / Mac Tauri / iOS Simulator UI&UX screenshots & galleries (NEVER commit)
+tests/e2e/screenshots/
+test-results/
+playwright-report/

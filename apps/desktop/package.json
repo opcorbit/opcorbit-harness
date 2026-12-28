@@ -1,0 +1,40 @@
+{
+  "name": "@opcorbit/desktop",
+  "version": "0.1.0",
+  "license": "Apache-2.0",
+  "private": true,
+  "type": "module",
+  "description": "OpcOrbit Native Mac Desktop Client (Tauri 2 + Vite + React 19, V6 Quiet v4, F04/F05)",
+  "packageManager": "pnpm@10.33.3",
+  "engines": {
+    "node": ">=24.0.0 <25.0.0",
+    "pnpm": "10.33.3"
+  },
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview --host 127.0.0.1 --port 1420",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "gen:icons": "node scripts/gen-icons.mjs",
+    "tauri": "tauri",
+    "tauri:dev": "node scripts/gen-icons.mjs && tauri dev",
+    "tauri:build": "node scripts/gen-icons.mjs && tauri build --bundles app"
+  },
+  "dependencies": {
+    "@tauri-apps/api": "2.13.0",
+    "lucide-react": "1.96.0",
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "2.13.1",
+    "@types/node": "24.19.5",
+    "@types/react": "19.3.4",
+    "@types/react-dom": "19.3.0",
+    "@vitejs/plugin-react": "5.2.0",
+    "typescript": "5.9.3",
+    "vite": "6.3.5",
+    "vitest": "4.1.12"
+  }
+}

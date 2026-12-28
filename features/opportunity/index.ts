@@ -1,0 +1,35 @@
+export {
+  OpportunityIndexView,
+  type OpportunityIndexViewProps,
+} from './OpportunityIndexView';
+export {
+  OpportunityDetailView,
+  type OpportunityDetailViewProps,
+} from './OpportunityDetailView';
+export {
+  AUTHORIZED_SYNTHETIC_OPPORTUNITY_IDS,
+  EvidenceSupplementResponseSchema,
+  OpportunityApiDetailResponseSchema,
+  SOURCE_READONLY_STATEMENT,
+  applyEvidenceSupplement,
+  buildOpportunityDetailModel,
+  buildUniformNotFoundError,
+  evaluateThreeFieldChecklist,
+  listAuthorizedOpportunitySummaries,
+  resolveOpportunityById,
+  runL0ImpactCheck,
+  type AuthorizedOpportunityId,
+  type EvidenceFactItem,
+  type EvidenceSupplementInput,
+  type EvidenceSupplementOutcome,
+  type L0ImpactCheckProjection,
+  type OpportunityConflictView,
+  type OpportunityDetailModel,
+  type OpportunityLookupResult,
+  type OpportunityMissingView,
+  type OpportunitySummaryCard,
+  type ReleaseChecklistReadiness,
+  type ThreeFieldChecklistItem,
+  type VisibleArtifactView,
+  type VisibleReleaseView,
+} from './model';

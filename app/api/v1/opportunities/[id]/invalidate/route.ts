@@ -1,0 +1,264 @@
+import { NextResponse } from 'next/server';
+import { z } from 'zod';
+import { ControlRevocationError } from '@/control-plane/epoch-memory';
+import {
+  apiErrorResponse,
+  apiSuccessResponse,
+  buildDefaultMeta,
+  computeCanonicalParamsHash,
+  createRequestId,
+  extractIdempotencyKey,
+  extractOperationId,
+  getRuntimeState,
+  parseIfMatchVersion,
+  requireAuthContext,
+  uniformNotFoundResponse,
+} from '@/http';
+import {
+  idempotencyKeyRequiredResponse,
+  preconditionRequiredResponse,
+} from '@/http/errors';
+import { VersionConflictError } from '@/storage/db';
+
+export const dynamic = 'force-dynamic';
+
+const InvalidateBodySchema = z
+  .object({
+    operationId: z.string().min(6).max(128).optional(),
+    triggerReason: z
+      .enum(['evidence_revised', 'release_revoked', 'policy_epoch_bumped'])
+      .optional(),
+  })
+  .optional();
+
+export async function POST(
+  request: Request,
+  context: { params: Promise<{ id: string }> },
+) {
+  const requestId = createRequestId(request);
+  const runtime = getRuntimeState();
+  const auth = requireAuthContext(request, requestId, runtime);
+  if (!auth.ok) return auth.response;
+
+  const { id } = await context.params;
+  const { actor, session } = auth.context;
+  const opp = runtime.getAuthorizedOpportunity(actor, id);
+
+  if (!opp) {
+    return uniformNotFoundResponse(requestId);
+  }
+
+  let rawBody: unknown = undefined;
+  const text = await request.text();
+  if (text.trim().length > 0) {
+    try {
+      rawBody = JSON.parse(text);
+    } catch {
+      return apiErrorResponse({
+        status: 422,
+        code: 'UNPROCESSABLE_MISSING_EVIDENCE_OR_GRAPH',
+        message: 'Invalid JSON request body',
+        requestId,
+      });
+    }
+  }
+
+  const parsed = InvalidateBodySchema.safeParse(rawBody);
+  if (!parsed.success) {
+    return apiErrorResponse({
+      status: 422,
+      code: 'UNPROCESSABLE_MISSING_EVIDENCE_OR_GRAPH',
+      message: parsed.error.issues[0]?.message ?? 'Invalid invalidation payload',
+      requestId,
+    });
+  }
+
+  const operationId = extractOperationId(request, parsed.data?.operationId);
+  const idempotencyKey = extractIdempotencyKey(request);
+
+  // P1-7: Mandatory Idempotency-Key on ALL mutation requests
+  if (!idempotencyKey) {
+    return idempotencyKeyRequiredResponse(
+      requestId,
+      'Idempotency-Key header is required for opportunity invalidation',
+      operationId,
+    );
+  }
+
+  const triggerReason = parsed.data?.triggerReason ?? 'evidence_revised';
+  const scope = `opportunity:${id}:invalidate:post`;
+  const paramsHash = computeCanonicalParamsHash({
+    opportunityId: id,
+    triggerReason,
+  });
+
+  const idem = runtime.checkIdempotency({
+    tenantId: actor.tenantId,
+    actorId: actor.actorId,
+    scope,
+    idempotencyKey,
+    operationId,
+    paramsHash,
+  });
+
+  if (idem.kind === 'conflict') {
+    return apiErrorResponse({
+      status: 409,
+      code: 'CONFLICT_PARAMS_OR_INVALIDATED',
+      message: idem.reason,
+      requestId,
+      operationId,
+    });
+  }
+
+  if (idem.kind === 'replay') {
+    return NextResponse.json(idem.record.body, {
+      status: idem.record.status,
+      headers: {
+        'Cache-Control': 'no-store',
+        'X-Idempotency-Replayed': 'true',
+        'x-request-id': requestId,
+        ...(idem.record.etagVersion !== undefined
+          ? { ETag: `"v${idem.record.etagVersion}"` }
+          : {}),
+      },
+    });
+  }
+
+  // P1-7: Mandatory If-Match on ALL mutation requests
+  const ifMatch = parseIfMatchVersion(request.headers.get('if-match'));
+  if (ifMatch.state === 'missing') {
+    return preconditionRequiredResponse(
+      requestId,
+      `If-Match header is required (expected "v${opp.evidenceVersion}")`,
+      operationId,
+    );
+  }
+  if (ifMatch.state !== 'valid' || ifMatch.version !== opp.evidenceVersion) {
+    return apiErrorResponse({
+      status: 412,
+      code: 'PRECONDITION_VERSION_MISMATCH',
+      message: `If-Match version mismatch: expected "v${opp.evidenceVersion}"`,
+      requestId,
+      operationId,
+    });
+  }
+
+  try {
+    const result = await runtime.invalidateOpportunityWithL0FastPath({
+      actor,
+      opportunityId: id,
+      requestId,
+      triggerReason,
+      ifMatchEvidenceVersion: ifMatch.version,
+      executionMode: session?.executionMode,
+      expectedControlEpoch: session?.controlEpoch,
+    });
+
+    if (!result) {
+      return uniformNotFoundResponse(requestId);
+    }
+
+    const controlEpoch = runtime.controlPlane.getControlEpoch(
+      actor.tenantId,
+      opp.opportunityId,
+    );
+
+    // G05 Dual-Answer Frontend Response: strictly returns ONLY FrontendAuthorizedProjection
+    const response = apiSuccessResponse({
+      requestId,
+      operationId,
+      etagVersion: result.opportunity.evidenceVersion,
+      meta: buildDefaultMeta({
+        workRev: result.opportunity.evidenceVersion,
+        policyEpoch: result.opportunity.policyEpoch,
+        controlEpoch,
+        allowedActions: ['reapprove_release_03_to_04'],
+        blockingReasons: ['dependent_releases_invalidated'],
+      }),
+      data: {
+        authorizedProjection: result.authorizedProjection,
+        l0ExecutionSource: result.l0ExecutionSource ?? 'in_memory_deterministic',
+      },
+    });
+
+    const clonedBody = (await response.clone().json()) as Record<string, unknown>;
+    runtime.recordIdempotency({
+      tenantId: actor.tenantId,
+      actorId: actor.actorId,
+      scope,
+      idempotencyKey,
+      operationId,
+      paramsHash,
+      status: 200,
+      body: clonedBody,
+      etagVersion: result.opportunity.evidenceVersion,
+      createdAt: new Date().toISOString(),
+    });
+
+    return response;
+  } catch (err) {
+    const errObj =
+      err && typeof err === 'object' ? (err as Record<string, unknown>) : null;
+    const errName = typeof errObj?.name === 'string' ? errObj.name : '';
+    const errCode = typeof errObj?.code === 'string' ? errObj.code : '';
+    const errMessage =
+      typeof errObj?.message === 'string'
+        ? errObj.message
+        : err instanceof Error
+          ? err.message
+          : 'Opportunity invalidation failed';
+
+    if (
+      err instanceof ControlRevocationError ||
+      errName === 'ControlRevocationError' ||
+      errCode === 'CONTROL_EPOCH_REVOKED'
+    ) {
+      return apiErrorResponse({
+        status: 409,
+        code: 'CONTROL_EPOCH_STALE',
+        message: errMessage,
+        requestId,
+        operationId,
+      });
+    }
+    if (
+      err instanceof VersionConflictError ||
+      errName === 'VersionConflictError' ||
+      errCode === 'PRECONDITION_VERSION_MISMATCH'
+    ) {
+      return apiErrorResponse({
+        status: 412,
+        code: 'PRECONDITION_VERSION_MISMATCH',
+        message: errMessage,
+        requestId,
+        operationId,
+      });
+    }
+    // P1-2: Duck-typed PgL0FastPathUnavailableError -> structured HTTP 503 JSON (zero 500 empty body)
+    if (
+      errCode === 'PG_L0_FAST_PATH_UNAVAILABLE' ||
+      errName === 'PgL0FastPathUnavailableError' ||
+      errMessage.includes('PG_L0_FAST_PATH_UNAVAILABLE')
+    ) {
+      return NextResponse.json(
+        {
+          ok: false,
+          status: 503,
+          code: 'PG_L0_FAST_PATH_UNAVAILABLE',
+          message: errMessage,
+          requestId,
+          operationId,
+        },
+        {
+          status: 503,
+          headers: {
+            'x-request-id': requestId,
+            'cache-control': 'no-store',
+          },
+        },
+      );
+    }
+    throw err;
+  }
+}

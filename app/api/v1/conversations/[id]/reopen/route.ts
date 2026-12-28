@@ -1,0 +1,554 @@
+import { NextResponse } from 'next/server';
+import { z } from 'zod';
+import {
+  ByosClientKindSchema,
+  ExecutionModeSchema,
+} from '@contracts/identity';
+import {
+  ConversationDomainError,
+  ModelSwitchError,
+  MultiTurnError,
+  getModelSwitchCoordinator,
+  getMultiTurnEngine,
+} from '@/domain/conversations';
+import {
+  apiErrorResponse,
+  apiSuccessResponse,
+  buildDefaultMeta,
+  computeCanonicalParamsHash,
+  createRequestId,
+  extractIdempotencyKey,
+  extractOperationId,
+  getRuntimeState,
+  parseIfMatchVersion,
+  requireAuthContext,
+  uniformNotFoundResponse,
+} from '@/http';
+import {
+  idempotencyKeyRequiredResponse,
+  preconditionRequiredResponse,
+} from '@/http/errors';
+
+export const dynamic = 'force-dynamic';
+
+const ReopenBodySchema = z.object({
+  operationId: z.string().min(6).max(128).optional(),
+  mode: z
+    .enum(['reopen_thread', 'rerun_turn_with_model', 'resume_from_human_pause'])
+    .default('reopen_thread'),
+  reason: z.string().min(2).max(400),
+  preservePreviousVersion: z.literal(true).default(true),
+  targetTurnId: z.string().min(3).max(128).optional(),
+  targetModelId: z.string().min(2).max(120).optional(),
+  targetExecutionMode: ExecutionModeSchema.optional(),
+  targetByosClient: ByosClientKindSchema.optional(),
+  reauthConfirmed: z.boolean().default(false),
+  includePreviousAnswerInRerun: z.boolean().default(false),
+  currentSourceMaterialVersion: z.number().int().positive().optional(),
+  containsSideEffectReplay: z.boolean().default(false),
+  questionId: z.string().min(3).max(128).optional(),
+  selectedOptionId: z.string().min(1).max(128).nullable().optional(),
+  answerText: z.string().max(4000).nullable().optional(),
+  deviceLabel: z.string().min(2).max(64).optional(),
+});
+
+export async function POST(
+  request: Request,
+  context: { params: Promise<{ id: string }> },
+) {
+  const requestId = createRequestId(request);
+  const runtime = getRuntimeState();
+  const auth = requireAuthContext(request, requestId, runtime);
+  if (!auth.ok) return auth.response;
+
+  const { id } = await context.params;
+  const { actor, session } = auth.context;
+
+  // P0-4: Read JSON body FIRST, then enforce fresh session + project/opportunity authorization!
+  let rawBody: unknown;
+  try {
+    rawBody = await request.json();
+  } catch {
+    return apiErrorResponse({
+      status: 422,
+      code: 'UNPROCESSABLE_MISSING_EVIDENCE_OR_GRAPH',
+      message: 'Invalid JSON request body',
+      requestId,
+    });
+  }
+
+  const parsed = ReopenBodySchema.safeParse(rawBody);
+  if (!parsed.success) {
+    return apiErrorResponse({
+      status: 422,
+      code: 'UNPROCESSABLE_MISSING_EVIDENCE_OR_GRAPH',
+      message: 'Invalid reopen payload',
+      requestId,
+    });
+  }
+
+  if (!session || !runtime.getActiveSession(session.sessionId)) {
+    return apiErrorResponse({
+      status: 401,
+      code: 'UNAUTHENTICATED_CLEAR_SCREEN',
+      message: 'Session is revoked or expired',
+      requestId,
+      clearClientCache: true,
+    });
+  }
+
+  const thread = runtime.conversations.getConversation(
+    actor.tenantId,
+    actor.actorId,
+    id,
+  );
+  if (!thread || !runtime.canAccessConversation(actor.actorId, thread)) {
+    return uniformNotFoundResponse(requestId);
+  }
+
+  const operationId = extractOperationId(request, parsed.data.operationId);
+  if (!operationId) {
+    return apiErrorResponse({
+      status: 422,
+      code: 'UNPROCESSABLE_MISSING_EVIDENCE_OR_GRAPH',
+      message: 'operationId is required (via body.operationId or x-operation-id header)',
+      requestId,
+    });
+  }
+
+  const idempotencyKey = extractIdempotencyKey(request);
+
+  // D04: Validate mandatory strong If-Match format BEFORE idempotency replay!
+  const ifMatch = parseIfMatchVersion(request.headers.get('if-match'));
+  if (ifMatch.state === 'missing') {
+    return preconditionRequiredResponse(
+      requestId,
+      `If-Match header is required (expected "v${thread.version}")`,
+      operationId,
+    );
+  }
+  if (ifMatch.state === 'invalid') {
+    return apiErrorResponse({
+      status: 412,
+      code: 'PRECONDITION_VERSION_MISMATCH',
+      message: 'Malformed If-Match version header',
+      requestId,
+      operationId,
+    });
+  }
+
+  const scope = `conversation:${id}:reopen:post`;
+  const paramsHash = computeCanonicalParamsHash({
+    conversationId: id,
+    mode: parsed.data.mode,
+    reason: parsed.data.reason,
+    targetTurnId: parsed.data.targetTurnId ?? null,
+    targetModelId: parsed.data.targetModelId ?? null,
+    targetExecutionMode: parsed.data.targetExecutionMode ?? null,
+    targetByosClient: parsed.data.targetByosClient ?? null,
+    reauthConfirmed: parsed.data.reauthConfirmed,
+    includePreviousAnswerInRerun: parsed.data.includePreviousAnswerInRerun,
+    containsSideEffectReplay: parsed.data.containsSideEffectReplay,
+    questionId: parsed.data.questionId ?? null,
+    selectedOptionId: parsed.data.selectedOptionId ?? null,
+    answerText: parsed.data.answerText ?? null,
+  });
+
+  if (idempotencyKey) {
+    const existingIdem = runtime.checkIdempotency({
+      tenantId: actor.tenantId,
+      actorId: actor.actorId,
+      scope,
+      idempotencyKey,
+      operationId,
+      paramsHash,
+      expectedVersion: ifMatch.version,
+    });
+    if (existingIdem.kind === 'version_mismatch') {
+      return apiErrorResponse({
+        status: 412,
+        code: 'PRECONDITION_VERSION_MISMATCH',
+        message: existingIdem.reason,
+        requestId,
+        operationId,
+      });
+    }
+    if (existingIdem.kind === 'conflict') {
+      const corrHeaders: Record<string, string> = {};
+      if (existingIdem.record?.runId) {
+        corrHeaders['x-opcorbit-run-id'] = existingIdem.record.runId;
+      }
+      if (existingIdem.record?.auditEventId) {
+        corrHeaders['x-opcorbit-audit-event-id'] = existingIdem.record.auditEventId;
+      }
+      return apiErrorResponse({
+        status: 409,
+        code: 'CONFLICT_PARAMS_OR_INVALIDATED',
+        message: existingIdem.reason,
+        requestId,
+        operationId,
+        headers: corrHeaders,
+      });
+    }
+    if (existingIdem.kind === 'replay') {
+      return NextResponse.json(existingIdem.record.body, {
+        status: existingIdem.record.status,
+        headers: {
+          'Cache-Control': 'no-store',
+          'X-Idempotency-Replayed': 'true',
+          'x-request-id': requestId,
+          ...(existingIdem.record.etagVersion !== undefined
+            ? { ETag: `"v${existingIdem.record.etagVersion}"` }
+            : {}),
+        },
+      });
+    }
+  }
+
+  if (ifMatch.version !== thread.version) {
+    return apiErrorResponse({
+      status: 412,
+      code: 'PRECONDITION_VERSION_MISMATCH',
+      message: `If-Match version mismatch: expected "v${thread.version}"`,
+      requestId,
+      operationId,
+    });
+  }
+
+  if (!idempotencyKey) {
+    return idempotencyKeyRequiredResponse(
+      requestId,
+      'Idempotency-Key header is required for conversation reopen mutations',
+      operationId,
+    );
+  }
+
+  // D04: Atomically reserve idempotency key + operationId BEFORE side effects!
+  const reserved = runtime.reserveIdempotencyInFlight({
+    tenantId: actor.tenantId,
+    actorId: actor.actorId,
+    scope,
+    idempotencyKey,
+    operationId,
+    paramsHash,
+    expectedVersion: ifMatch.version,
+  });
+  if (reserved.kind === 'version_mismatch') {
+    return apiErrorResponse({
+      status: 412,
+      code: 'PRECONDITION_VERSION_MISMATCH',
+      message: reserved.reason,
+      requestId,
+      operationId,
+    });
+  }
+  if (reserved.kind === 'conflict') {
+    return apiErrorResponse({
+      status: 409,
+      code: 'CONFLICT_PARAMS_OR_INVALIDATED',
+      message: reserved.reason,
+      requestId,
+      operationId,
+    });
+  }
+  if (reserved.kind === 'replay') {
+    return NextResponse.json(reserved.record.body, {
+      status: reserved.record.status,
+      headers: {
+        'Cache-Control': 'no-store',
+        'X-Idempotency-Replayed': 'true',
+        'x-request-id': requestId,
+        ...(reserved.record.etagVersion !== undefined
+          ? { ETag: `"v${reserved.record.etagVersion}"` }
+          : {}),
+      },
+    });
+  }
+
+  const releaseInFlight = () => {
+    runtime.releaseIdempotencyInFlight({
+      tenantId: actor.tenantId,
+      actorId: actor.actorId,
+      scope,
+      idempotencyKey,
+      operationId,
+    });
+  };
+
+  const recordDurableFailureOutcome = (err: unknown) => {
+    const domainErr = err instanceof ConversationDomainError ? err : null;
+    const errCode = domainErr?.code ?? '';
+    const isUnknown =
+      errCode === 'BYOS_EXECUTION_TIMEOUT' ||
+      errCode === 'TURN_ABORTED' ||
+      domainErr?.terminalStatus === 'timed_out' ||
+      domainErr?.terminalStatus === 'aborted';
+    runtime.recordIdempotency({
+      tenantId: actor.tenantId,
+      actorId: actor.actorId,
+      scope,
+      idempotencyKey,
+      operationId,
+      paramsHash,
+      expectedVersion: ifMatch.version,
+      outcomeStatus: isUnknown ? 'outcome_unknown' : 'failed',
+      runId: domainErr?.runId ?? null,
+      auditEventId: domainErr?.auditEventId ?? null,
+      status: isUnknown ? 504 : 503,
+      body: {
+        ok: false,
+        code: isUnknown
+          ? 'IDEMPOTENCY_OUTCOME_UNKNOWN'
+          : 'IDEMPOTENCY_PREVIOUSLY_FAILED',
+        runId: domainErr?.runId ?? null,
+        auditEventId: domainErr?.auditEventId ?? null,
+      },
+      createdAt: new Date().toISOString(),
+    });
+  };
+
+  const engine = getMultiTurnEngine(runtime.conversations);
+  const coordinator = getModelSwitchCoordinator(runtime.conversations);
+  engine.hydrateFromThread(thread);
+
+  const policyEpoch = runtime.getTenantPolicyEpoch(actor.tenantId);
+  const controlEpoch = runtime.controlPlane.getControlEpoch(
+    actor.tenantId,
+    thread.opportunityId,
+  );
+
+  const boundGuard = runtime.createBoundConversationGuard({
+    actorId: actor.actorId,
+    sessionId: session.sessionId,
+    thread,
+  });
+
+  const externalExecutionEligible = parsed.data.mode === 'rerun_turn_with_model';
+
+  try {
+    // P0-A + P0-B + P0-4: Async reopen/rerun unified with bound revocation/access guard, real reauthConfirmed & AbortSignal!
+    const reopened = await engine.reopenPreservingVersionAsync({
+      tenantId: actor.tenantId,
+      actorId: actor.actorId,
+      conversationId: id,
+      operationId,
+      mode: parsed.data.mode,
+      reason: parsed.data.reason,
+      preservePreviousVersion: true,
+      targetTurnId: parsed.data.targetTurnId,
+      targetModelId: parsed.data.targetModelId,
+      targetExecutionMode: parsed.data.targetExecutionMode,
+      targetByosClient: parsed.data.targetByosClient,
+      reauthConfirmed: parsed.data.reauthConfirmed,
+      includePreviousAnswerInRerun: parsed.data.includePreviousAnswerInRerun,
+      currentSourceMaterialVersion: parsed.data.currentSourceMaterialVersion,
+      containsSideEffectReplay: parsed.data.containsSideEffectReplay,
+      questionId: parsed.data.questionId,
+      selectedOptionId: parsed.data.selectedOptionId,
+      answerText: parsed.data.answerText,
+      deviceLabel: parsed.data.deviceLabel,
+      boundRevocationCheckSync: boundGuard.checkSync,
+      abortSignal: request.signal,
+      requireBoundRevocationCheck: true,
+    });
+
+    const postReopenThread =
+      runtime.conversations.getConversation(actor.tenantId, actor.actorId, id) ??
+      thread;
+    const activeSelection = coordinator.getReadOnlyActiveSelectionForThread({
+      conversationId: postReopenThread.conversationId,
+      executionMode: postReopenThread.executionMode,
+      modelId: postReopenThread.selectedModelId,
+      byosClient: postReopenThread.byosClient,
+    });
+
+    // P0-A + P0-B + D06: For non-rerun modes, advance ConversationService via locked async preSelect
+    // (persists audit BEFORE mutating version, re-checks revocation/access AFTER await, and honors reauthConfirmed!)
+    const latestThread =
+      parsed.data.mode === 'rerun_turn_with_model'
+        ? runtime.conversations.getConversation(actor.tenantId, actor.actorId, id)!
+        : (
+            await runtime.conversations.preSelectExecutionModeAsync({
+              tenantId: actor.tenantId,
+              actorId: actor.actorId,
+              conversationId: id,
+              executionMode: activeSelection.executionMode,
+              byosClient: activeSelection.byosClient ?? undefined,
+              selectedModelId: activeSelection.modelId,
+              reauthConfirmed: parsed.data.reauthConfirmed,
+              expectedVersion: ifMatch.version,
+              boundRevocationCheckSync: boundGuard.checkSync,
+              abortSignal: request.signal,
+            })
+          ).thread;
+
+    if (!runtime.canAccessConversation(actor.actorId, latestThread)) {
+      releaseInFlight();
+      return uniformNotFoundResponse(requestId);
+    }
+
+    const response = apiSuccessResponse({
+      status: 200,
+      requestId,
+      operationId,
+      etagVersion: latestThread.version,
+      meta: buildDefaultMeta({
+        workRev: latestThread.version,
+        policyEpoch,
+        controlEpoch,
+        allowedActions: ['send_message', 'switch_model', 'reopen_conversation'],
+      }),
+      data: {
+        conversation: latestThread,
+        session: reopened.session,
+        preservedOldVersion: reopened.preservedOldVersion,
+        preservedSnapshot: reopened.preservedSnapshot,
+        previousVersionNumber: reopened.previousVersionNumber,
+        newVersionNumber: latestThread.version,
+        rerunTurnVersion: reopened.rerunTurnVersion,
+        leafReceipt: reopened.leafReceipt,
+        leafReceipts: coordinator.getLeafReceipts(id),
+        usageByModel: coordinator.summarizeUsageByModel(id),
+        sourceMaterialChangedWarning: reopened.sourceMaterialChangedWarning,
+        resumedQuestion: reopened.resumedQuestion,
+        modelCallsExecuted: reopened.modelCallsExecuted,
+      },
+    });
+
+    const clonedBody = (await response.clone().json()) as Record<string, unknown>;
+    runtime.recordIdempotency({
+      tenantId: actor.tenantId,
+      actorId: actor.actorId,
+      scope,
+      idempotencyKey,
+      operationId,
+      paramsHash,
+      expectedVersion: ifMatch.version,
+      outcomeStatus: 'completed',
+      status: 200,
+      body: clonedBody,
+      etagVersion: latestThread.version,
+      createdAt: new Date().toISOString(),
+    });
+
+    return response;
+  } catch (err) {
+    const domainErr = err instanceof ConversationDomainError ? err : null;
+    const errObj =
+      err && typeof err === 'object' ? (err as Record<string, unknown>) : null;
+    const errCode =
+      domainErr?.code ?? (typeof errObj?.code === 'string' ? errObj.code : '');
+    const errStatus =
+      domainErr?.status ??
+      (typeof errObj?.status === 'number' ? errObj.status : undefined);
+    const runId = domainErr?.runId ?? null;
+    const auditEventId = domainErr?.auditEventId ?? null;
+
+    if (externalExecutionEligible && (runId || errCode === 'BYOS_EXECUTION_TIMEOUT' || errCode === 'TURN_ABORTED')) {
+      recordDurableFailureOutcome(err);
+    } else {
+      releaseInFlight();
+    }
+
+    const extraHeaders: Record<string, string> = {};
+    if (runId) extraHeaders['x-opcorbit-run-id'] = runId;
+    if (auditEventId) extraHeaders['x-opcorbit-audit-event-id'] = auditEventId;
+
+    if (
+      errCode === 'CONVERSATION_NOT_FOUND' ||
+      (errCode === 'CONTROL_EPOCH_REVOKED' &&
+        !runtime.canAccessConversation(actor.actorId, thread))
+    ) {
+      return uniformNotFoundResponse(requestId);
+    }
+    if (errCode === 'CONTROL_EPOCH_REVOKED') {
+      return apiErrorResponse({
+        status: 409,
+        code: 'CONTROL_EPOCH_STALE',
+        message: 'Conversation reopen terminated by control-plane revocation',
+        requestId,
+        operationId,
+        clearClientCache: true,
+        headers: extraHeaders,
+      });
+    }
+    if (errCode === 'TURN_ABORTED') {
+      return apiErrorResponse({
+        status: 409,
+        code: 'CONFLICT_PARAMS_OR_INVALIDATED',
+        message: 'Conversation reopen aborted by client request',
+        requestId,
+        operationId,
+        headers: extraHeaders,
+      });
+    }
+    if (errCode === 'PRECONDITION_VERSION_MISMATCH') {
+      return apiErrorResponse({
+        status: 412,
+        code: 'PRECONDITION_VERSION_MISMATCH',
+        message: 'Conversation version mismatch; reload latest state and retry',
+        requestId,
+        operationId,
+        headers: extraHeaders,
+      });
+    }
+    if (
+      errCode === 'EXPLICIT_REAUTH_REQUIRED' ||
+      errCode === 'CONVERSATION_IN_FLIGHT_CONFLICT' ||
+      errCode === 'CONVERSATION_VERSION_CONFLICT' ||
+      errCode === 'REPLAY_SIDE_EFFECT_FORBIDDEN' ||
+      errCode === 'QUESTION_ALREADY_RESOLVED_OR_SUPERSEDED'
+    ) {
+      return apiErrorResponse({
+        status: 409,
+        code: 'CONFLICT_PARAMS_OR_INVALIDATED',
+        message: `Conversation reopen conflict (${errCode})`,
+        requestId,
+        operationId,
+        headers: extraHeaders,
+      });
+    }
+    if (
+      errStatus === 503 ||
+      errStatus === 504 ||
+      errCode === 'UPSTREAM_NOT_CONFIGURED_FAIL_CLOSED' ||
+      errCode === 'AGY_STRICT_SANDBOX_DISABLED' ||
+      errCode === 'LOOPBACK_BIND_PROOF_REQUIRED' ||
+      errCode === 'AUDIT_PERSISTENCE_FAILED' ||
+      errCode === 'AUDIT_PERSISTENCE_UNAVAILABLE' ||
+      errCode === 'BYOS_EXECUTION_FAILED' ||
+      errCode === 'BYOS_EXECUTION_TIMEOUT' ||
+      errCode === 'BYOS_OUTPUT_LIMIT_EXCEEDED' ||
+      errCode === 'BYOS_INVALID_STRUCTURED_RESPONSE' ||
+      errCode === 'MODEL_UNAVAILABLE' ||
+      errCode === 'SILENT_FALLBACK_FORBIDDEN'
+    ) {
+      return apiErrorResponse({
+        status: 503,
+        code: 'CHANNEL_UNAVAILABLE_NO_FALLBACK',
+        message:
+          errCode === 'AGY_STRICT_SANDBOX_DISABLED'
+            ? 'AGY_STRICT_SANDBOX_DISABLED: Zero-relaxation policy retains only codex strict sandbox; agy execution is disabled'
+            : errCode === 'BYOS_EXECUTION_TIMEOUT'
+              ? 'Conversation reopen execution timed out with unknown remote outcome'
+              : errCode === 'AUDIT_PERSISTENCE_FAILED' ||
+                  errCode === 'AUDIT_PERSISTENCE_UNAVAILABLE'
+                ? 'Required execution audit persistence unavailable or failed'
+                : 'Execution channel unavailable or failed (no silent fallback)',
+        requestId,
+        operationId,
+        headers: extraHeaders,
+      });
+    }
+
+    // D07: Strictly sanitized fallback — NEVER leak raw err.message, internal paths, or stdout/stderr!
+    return apiErrorResponse({
+      status: 422,
+      code: 'UNPROCESSABLE_MISSING_EVIDENCE_OR_GRAPH',
+      message: 'Conversation reopen failed (sanitized)',
+      requestId,
+      operationId,
+      headers: extraHeaders,
+    });
+  }
+}

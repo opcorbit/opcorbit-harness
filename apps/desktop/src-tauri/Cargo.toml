@@ -1,0 +1,31 @@
+[package]
+name = "opcorbit-desktop"
+version = "0.1.0"
+description = "OpcOrbit Harness Native Mac Desktop Client (F04/F05 Minimal Capability Host)"
+authors = ["OpcOrbit Team"]
+edition = "2021"
+rust-version = "1.93"
+
+[lib]
+name = "opcorbit_desktop_lib"
+crate-type = ["rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+hex = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tauri = { version = "2", features = [] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+opt-level = "s"
+strip = "none"
+
+[profile.release.build-override]
+strip = "none"

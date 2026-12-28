@@ -1,0 +1,325 @@
+import { NextResponse } from 'next/server';
+import { z } from 'zod';
+import {
+  ByosClientKindSchema,
+  ExecutionModeSchema,
+} from '@contracts/identity';
+import { ConversationDomainError } from '@/domain/conversations';
+import {
+  apiErrorResponse,
+  apiSuccessResponse,
+  buildDefaultMeta,
+  computeCanonicalParamsHash,
+  createRequestId,
+  extractIdempotencyKey,
+  extractOperationId,
+  getRuntimeState,
+  requireAuthContext,
+  uniformNotFoundResponse,
+} from '@/http';
+import { idempotencyKeyRequiredResponse } from '@/http/errors';
+
+export const dynamic = 'force-dynamic';
+
+const CreateConversationBodySchema = z.object({
+  operationId: z.string().min(6).max(128).optional(),
+  projectId: z.string().min(3).max(64).optional(),
+  opportunityId: z.string().min(3).max(64).nullable().optional(),
+  botId: z.string().min(2).max(64).default('bot_main_assistant'),
+  title: z.string().min(1).max(160).default('主助手工作对话'),
+  executionMode: ExecutionModeSchema.optional(),
+  byosClient: ByosClientKindSchema.optional(),
+  selectedModelId: z.string().min(2).max(120).optional(),
+});
+
+export async function GET(request: Request) {
+  const requestId = createRequestId(request);
+  const runtime = getRuntimeState();
+  const auth = requireAuthContext(request, requestId, runtime);
+  if (!auth.ok) return auth.response;
+
+  const { actor } = auth.context;
+  const url = new URL(request.url);
+  const botId = url.searchParams.get('botId')?.trim() || undefined;
+
+  // P0-4: Filter conversation list strictly by fresh project & opportunity authorization,
+  // and compute `count` strictly from the authorized visible list!
+  const conversations = runtime.conversations
+    .listConversations(actor.tenantId, actor.actorId, botId)
+    .filter((conv) => runtime.canAccessConversation(actor.actorId, conv));
+
+  return apiSuccessResponse({
+    requestId,
+    meta: buildDefaultMeta({
+      policyEpoch: runtime.getTenantPolicyEpoch(actor.tenantId),
+      controlEpoch: runtime.controlPlane.getControlEpoch(actor.tenantId, null),
+      allowedActions: ['create_conversation', 'preselect_mode'],
+    }),
+    data: {
+      conversations,
+      count: conversations.length,
+    },
+  });
+}
+
+export async function POST(request: Request) {
+  const requestId = createRequestId(request);
+  const runtime = getRuntimeState();
+  const auth = requireAuthContext(request, requestId, runtime);
+  if (!auth.ok) return auth.response;
+
+  const { actor: initialActor, session } = auth.context;
+
+  // P0-A: Parse JSON body FIRST, then re-verify fresh session, actor, project, and opportunity access!
+  let rawBody: unknown;
+  try {
+    rawBody = await request.json();
+  } catch {
+    return apiErrorResponse({
+      status: 422,
+      code: 'UNPROCESSABLE_MISSING_EVIDENCE_OR_GRAPH',
+      message: 'Invalid JSON request body',
+      requestId,
+    });
+  }
+
+  const parsed = CreateConversationBodySchema.safeParse(rawBody);
+  if (!parsed.success) {
+    return apiErrorResponse({
+      status: 422,
+      code: 'UNPROCESSABLE_MISSING_EVIDENCE_OR_GRAPH',
+      message: 'Invalid conversation creation payload',
+      requestId,
+    });
+  }
+
+  const activeSession = session
+    ? runtime.getActiveSession(session.sessionId)
+    : null;
+  if (!activeSession || activeSession.actor.actorId !== initialActor.actorId) {
+    return apiErrorResponse({
+      status: 401,
+      code: 'UNAUTHENTICATED_CLEAR_SCREEN',
+      message: 'Session is revoked or expired',
+      requestId,
+      clearClientCache: true,
+    });
+  }
+  const actor = activeSession.actor;
+
+  // P2-7: When opportunityId is provided and projectId is omitted, derive projectId from the
+  // authorized opportunity; if BOTH are provided and conflict, reject BEFORE creating!
+  let derivedOpportunityProjectId: string | null = null;
+  if (parsed.data.opportunityId) {
+    const opp = runtime.getAuthorizedOpportunity(actor, parsed.data.opportunityId);
+    if (!opp) {
+      return uniformNotFoundResponse(requestId);
+    }
+    derivedOpportunityProjectId = opp.projectId;
+  }
+
+  const projectId =
+    parsed.data.projectId ??
+    derivedOpportunityProjectId ??
+    actor.allowedProjectIds[0];
+  if (!projectId || !runtime.policy.canAccessProject(actor, projectId)) {
+    return uniformNotFoundResponse(requestId);
+  }
+  if (
+    derivedOpportunityProjectId &&
+    derivedOpportunityProjectId !== projectId
+  ) {
+    return uniformNotFoundResponse(requestId);
+  }
+
+  const operationId = extractOperationId(request, parsed.data.operationId);
+  const idempotencyKey = extractIdempotencyKey(request);
+
+  // P1-7 + D04: Mandatory Idempotency-Key on POST /api/v1/conversations
+  if (!idempotencyKey) {
+    return idempotencyKeyRequiredResponse(
+      requestId,
+      'Idempotency-Key header is required to create a conversation',
+      operationId,
+    );
+  }
+
+  const scope = `conversations:post:${projectId}`;
+  const paramsHash = computeCanonicalParamsHash({
+    projectId,
+    opportunityId: parsed.data.opportunityId ?? null,
+    botId: parsed.data.botId,
+    title: parsed.data.title,
+    executionMode: parsed.data.executionMode ?? runtime.tenant.defaultExecutionMode,
+    byosClient: parsed.data.byosClient ?? null,
+    selectedModelId: parsed.data.selectedModelId ?? null,
+  });
+
+  // D04: Atomic in-flight reservation BEFORE any side effect (prevents concurrent duplicate create)!
+  const reserved = runtime.reserveIdempotencyInFlight({
+    tenantId: actor.tenantId,
+    actorId: actor.actorId,
+    scope,
+    idempotencyKey,
+    operationId,
+    paramsHash,
+  });
+
+  if (reserved.kind === 'conflict') {
+    return apiErrorResponse({
+      status: 409,
+      code: 'CONFLICT_PARAMS_OR_INVALIDATED',
+      message: reserved.reason,
+      requestId,
+      operationId,
+    });
+  }
+
+  if (reserved.kind === 'replay') {
+    return NextResponse.json(reserved.record.body, {
+      status: reserved.record.status,
+      headers: {
+        'Cache-Control': 'no-store',
+        'X-Idempotency-Replayed': 'true',
+        'x-request-id': requestId,
+        ...(reserved.record.etagVersion !== undefined
+          ? { ETag: `"v${reserved.record.etagVersion}"` }
+          : {}),
+      },
+    });
+  }
+
+  const releaseInFlight = () => {
+    runtime.releaseIdempotencyInFlight({
+      tenantId: actor.tenantId,
+      actorId: actor.actorId,
+      scope,
+      idempotencyKey,
+      operationId,
+    });
+  };
+
+  const policyEpoch = runtime.getTenantPolicyEpoch(actor.tenantId);
+  const controlEpoch = runtime.controlPlane.getControlEpoch(
+    actor.tenantId,
+    parsed.data.opportunityId ?? null,
+  );
+  const boundGuard = runtime.createBoundConversationGuard({
+    actorId: actor.actorId,
+    sessionId: activeSession.session.sessionId,
+    thread: {
+      tenantId: actor.tenantId,
+      projectId,
+      opportunityId: parsed.data.opportunityId ?? null,
+    },
+  });
+
+  try {
+    // P0-A + D06: Persists audit BEFORE inserting into memory and re-checks access/revocation/abort AFTER await!
+    const created = await runtime.conversations.createConversationAsync({
+      tenantId: actor.tenantId,
+      projectId,
+      opportunityId: parsed.data.opportunityId ?? null,
+      actorId: actor.actorId,
+      botId: parsed.data.botId,
+      title: parsed.data.title,
+      executionMode: parsed.data.executionMode ?? runtime.tenant.defaultExecutionMode,
+      byosClient: parsed.data.byosClient,
+      selectedModelId: parsed.data.selectedModelId,
+      policyEpoch,
+      controlEpoch,
+      operationId,
+      sessionId: activeSession.session.sessionId,
+      abortSignal: request.signal,
+      boundRevocationCheckSync: boundGuard.checkSync,
+    });
+
+    if (!runtime.canAccessConversation(actor.actorId, created.thread)) {
+      releaseInFlight();
+      return uniformNotFoundResponse(requestId);
+    }
+
+    const response = apiSuccessResponse({
+      status: 201,
+      requestId,
+      operationId,
+      etagVersion: created.thread.version,
+      meta: buildDefaultMeta({
+        workRev: created.thread.version,
+        policyEpoch,
+        controlEpoch,
+        allowedActions: ['preselect_mode', 'send_message'],
+      }),
+      data: {
+        conversation: created.thread,
+        preSelectZeroCall: created.preSelectZeroCall,
+        modelCallsExecuted: created.modelCallsExecuted,
+        modePolicy: created.thread.modePolicy,
+      },
+    });
+
+    const clonedBody = (await response.clone().json()) as Record<string, unknown>;
+    runtime.recordIdempotency({
+      tenantId: actor.tenantId,
+      actorId: actor.actorId,
+      scope,
+      idempotencyKey,
+      operationId,
+      paramsHash,
+      outcomeStatus: 'completed',
+      status: 201,
+      body: clonedBody,
+      etagVersion: created.thread.version,
+      createdAt: new Date().toISOString(),
+    });
+
+    return response;
+  } catch (err) {
+    releaseInFlight();
+    const domainErr = err instanceof ConversationDomainError ? err : null;
+    if (domainErr?.code === 'CONTROL_EPOCH_REVOKED') {
+      // Distinguish access revocation (404) vs control-plane epoch revocation (409)
+      if (
+        !runtime.canAccessConversation(actor.actorId, {
+          tenantId: actor.tenantId,
+          projectId,
+          opportunityId: parsed.data.opportunityId ?? null,
+        })
+      ) {
+        return uniformNotFoundResponse(requestId);
+      }
+      return apiErrorResponse({
+        status: 409,
+        code: 'CONTROL_EPOCH_STALE',
+        message: 'Conversation creation terminated by control-plane revocation',
+        requestId,
+        operationId,
+        clearClientCache: true,
+      });
+    }
+    if (domainErr?.code === 'TURN_ABORTED') {
+      return apiErrorResponse({
+        status: 409,
+        code: 'CONFLICT_PARAMS_OR_INVALIDATED',
+        message: 'Conversation creation aborted by client request',
+        requestId,
+        operationId,
+      });
+    }
+    const reasonCode =
+      domainErr?.code === 'AUDIT_PERSISTENCE_UNAVAILABLE'
+        ? 'AUDIT_PERSISTENCE_UNAVAILABLE'
+        : 'AUDIT_PERSISTENCE_FAILED';
+    return apiErrorResponse({
+      status: 503,
+      code: 'CHANNEL_UNAVAILABLE_NO_FALLBACK',
+      message:
+        reasonCode === 'AUDIT_PERSISTENCE_UNAVAILABLE'
+          ? 'Required durable audit persistence unavailable in serving mode'
+          : 'Conversation lifecycle audit persistence failed',
+      requestId,
+      operationId,
+      headers: { 'x-opcorbit-error-reason': reasonCode },
+    });
+  }
+}

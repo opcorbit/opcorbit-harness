@@ -1,0 +1,3 @@
+# Local gitignored config files to copy into freshly created Orca / Git worktrees
+.env.local
+CLAUDE.local.md
