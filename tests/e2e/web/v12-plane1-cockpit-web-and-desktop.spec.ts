@@ -22,11 +22,47 @@
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import http from 'node:http';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
 import { test, expect } from '@playwright/test';
+
+function rawHttpProbe(options: {
+  port: number;
+  method: 'GET' | 'POST';
+  path: string;
+  headers: Record<string, string>;
+  body?: string;
+}): Promise<{ statusCode: number; body: string }> {
+  return new Promise((resolve, reject) => {
+    const req = http.request(
+      {
+        host: '127.0.0.1',
+        port: options.port,
+        method: options.method,
+        path: options.path,
+        headers: options.headers,
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (c) =>
+          chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)),
+        );
+        res.on('end', () => {
+          resolve({
+            statusCode: res.statusCode ?? 0,
+            body: Buffer.concat(chunks).toString('utf8'),
+          });
+        });
+      },
+    );
+    req.on('error', reject);
+    if (options.body) req.write(options.body);
+    req.end();
+  });
+}
 
 const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 const BYOS_INTERNAL_SELF_USE_NOTICE =
@@ -313,7 +349,58 @@ test.describe('Wave 1+2 Real Browser E2E — Web /cockpit & Desktop Production B
         waitForHttpReady(desktopUrl),
       ]);
 
-      // === PART 1: Web `/cockpit` Real Chromium Verification ===
+      // === PART 1: Web `/cockpit` Real Chromium Verification & P0-1 Negative Controls ===
+      // P0-1 Negative Control A: DNS rebinding Host: evil.example + matching Origin -> 403 (GET & POST)
+      const dnsRebindGet = await rawHttpProbe({
+        port: nextPort,
+        method: 'GET',
+        path: '/api/plane1/health',
+        headers: {
+          Host: `evil.example:${nextPort}`,
+          Origin: `http://evil.example:${nextPort}`,
+        },
+      });
+      expect(dnsRebindGet.statusCode).toBe(403);
+
+      const dnsRebindPost = await rawHttpProbe({
+        port: nextPort,
+        method: 'POST',
+        path: '/api/plane1/turns',
+        headers: {
+          Host: `evil.example:${nextPort}`,
+          Origin: `http://evil.example:${nextPort}`,
+          'Content-Type': 'application/json',
+          'Content-Length': '2',
+        },
+        body: '{}',
+      });
+      expect(dnsRebindPost.statusCode).toBe(403);
+
+      // P0-1 Negative Control B: LAN IP Host: 192.168.1.50 -> 403
+      const lanIpGet = await rawHttpProbe({
+        port: nextPort,
+        method: 'GET',
+        path: '/api/plane1/messages',
+        headers: {
+          Host: `192.168.1.50:${nextPort}`,
+        },
+      });
+      expect(lanIpGet.statusCode).toBe(403);
+
+      // P0-1 Negative Control C: Write request without Origin -> 403
+      const missingOriginPost = await rawHttpProbe({
+        port: nextPort,
+        method: 'POST',
+        path: '/api/plane1/turns',
+        headers: {
+          Host: `127.0.0.1:${nextPort}`,
+          'Content-Type': 'application/json',
+          'Content-Length': '2',
+        },
+        body: '{}',
+      });
+      expect(missingOriginPost.statusCode).toBe(403);
+
       const rawWebHtml = await (await fetch(webUrl)).text();
       expect(rawWebHtml).not.toContain(sessionToken);
       expect(rawWebHtml).not.toContain(humanConfirmToken);
@@ -562,6 +649,76 @@ test.describe('Wave 1+2 Real Browser E2E — Web /cockpit & Desktop Production B
       console.log(
         `[V12-E2E-PNG-PROOFS] web=(${webProof1.sha256.slice(0, 12)}/${webProof1.byteLength}B vs ${webProof2.sha256.slice(0, 12)}/${webProof2.byteLength}B) desktop=(${deskProof1.sha256.slice(0, 12)}/${deskProof1.byteLength}B vs ${deskProof2.sha256.slice(0, 12)}/${deskProof2.byteLength}B)`,
       );
+
+      // === PART 3: P1-2 Commercial Build Profile & Default Opt-Out Hard 404 Proof ===
+      const commercialPort = await allocateFreePort();
+      const defaultOffPort = await allocateFreePort();
+      let commercialProc: ChildProcess | null = null;
+      let defaultOffProc: ChildProcess | null = null;
+      try {
+        commercialProc = spawn(
+          nextBin,
+          ['start', '-H', '127.0.0.1', '-p', String(commercialPort)],
+          {
+            cwd: REPO_ROOT,
+            env: {
+              ...process.env,
+              NODE_ENV: 'production',
+              OPCORBIT_BUILD_PROFILE: 'commercial',
+              // Even if opt-in is mistakenly set, commercial profile MUST still return 404!
+              OPCORBIT_ENABLE_PLANE1_WEB_COCKPIT: '1',
+              PLANE1_RUNTIME_URL: runtime.url,
+              PLANE1_SESSION_TOKEN: sessionToken,
+            },
+            stdio: 'pipe',
+          },
+        );
+        const defaultEnv: NodeJS.ProcessEnv = {
+          ...process.env,
+          NODE_ENV: 'production',
+        };
+        delete defaultEnv.OPCORBIT_ENABLE_PLANE1_WEB_COCKPIT;
+        delete defaultEnv.OPCORBIT_BUILD_PROFILE;
+        defaultOffProc = spawn(
+          nextBin,
+          ['start', '-H', '127.0.0.1', '-p', String(defaultOffPort)],
+          {
+            cwd: REPO_ROOT,
+            env: defaultEnv,
+            stdio: 'pipe',
+          },
+        );
+
+        await Promise.all([
+          waitForHttpReady(`http://127.0.0.1:${commercialPort}/api/v1/health`),
+          waitForHttpReady(`http://127.0.0.1:${defaultOffPort}/api/v1/health`),
+        ]);
+
+        const commCockpit = await fetch(
+          `http://127.0.0.1:${commercialPort}/cockpit`,
+        );
+        expect(commCockpit.status).toBe(404);
+        const commCockpitHtml = await commCockpit.text();
+        expect(commCockpitHtml).not.toContain('plane1-cockpit-shell');
+
+        const commApi = await fetch(
+          `http://127.0.0.1:${commercialPort}/api/plane1/health`,
+        );
+        expect(commApi.status).toBe(404);
+
+        const defaultCockpit = await fetch(
+          `http://127.0.0.1:${defaultOffPort}/cockpit`,
+        );
+        expect(defaultCockpit.status).toBe(404);
+
+        const defaultApi = await fetch(
+          `http://127.0.0.1:${defaultOffPort}/api/plane1/health`,
+        );
+        expect(defaultApi.status).toBe(404);
+      } finally {
+        await stopChild(commercialProc);
+        await stopChild(defaultOffProc);
+      }
     } finally {
       await stopChild(nextProc);
       await stopChild(desktopProc);

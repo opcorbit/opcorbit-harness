@@ -1,5 +1,6 @@
 use crate::security::SecurityError;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
@@ -18,7 +19,11 @@ pub const PLANE1_ALLOWED_ORIGINS: &[&str] = &[
     "http://localhost:*",
 ];
 
+pub const HUMAN_CONFIRM_TICKET_PREFIX: &str = "p1tkt.v1.";
+pub const HUMAN_CONFIRM_TICKET_TTL_MS: u64 = 60_000;
+
 const STARTUP_TIMEOUT_SECS: u64 = 15;
+const SHUTDOWN_GRACE_MS: u64 = 1_500;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Plane1BootstrapPayload {
@@ -31,12 +36,28 @@ pub struct Plane1BootstrapPayload {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HumanConfirmTokenReceipt {
+pub struct HumanConfirmTicketReceipt {
     pub approved: bool,
     pub action: String,
     pub action_id: String,
-    pub human_confirm_token: String,
+    pub target: String,
+    pub human_confirm_ticket: String,
     pub issued_at_ms: u64,
+    pub expires_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct HumanConfirmTicketPayloadJson<'a> {
+    v: u8,
+    action: &'a str,
+    #[serde(rename = "actionId")]
+    action_id: &'a str,
+    target: &'a str,
+    nonce: &'a str,
+    #[serde(rename = "issuedAtMs")]
+    issued_at_ms: u64,
+    #[serde(rename = "expiresAtMs")]
+    expires_at_ms: u64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -51,7 +72,9 @@ struct ReadySignal {
 struct ActiveRuntime {
     api_base_url: String,
     session_token: String,
-    human_confirm_token: String,
+    /// Shared out-of-band HMAC-SHA256 signing secret ONLY held by Rust & Plane1RuntimeServer.
+    /// Strictly NEVER exposed to the WebView renderer!
+    human_confirm_hmac_secret: String,
     execution_mode: String,
     child: Option<Child>,
     runtime_pid: Option<u32>,
@@ -86,7 +109,6 @@ impl Plane1RuntimeManager {
                         return Ok(build_bootstrap_payload(active));
                     }
                     Ok(Some(_)) | Err(_) => {
-                        // Child exited unexpectedly; clean up and respawn.
                         kill_and_wait_child(child);
                         *guard = None;
                     }
@@ -113,24 +135,24 @@ impl Plane1RuntimeManager {
                     "External Plane 1 session token is too short",
                 ));
             }
-            let human_confirm_token =
-                std::env::var("OPCORBIT_PLANE1_EXTERNAL_HUMAN_CONFIRM_TOKEN")
+            let human_confirm_hmac_secret =
+                std::env::var("OPCORBIT_PLANE1_EXTERNAL_HUMAN_CONFIRM_HMAC_SECRET")
                     .ok()
                     .map(|s| s.trim().to_string())
-                    .filter(|s| s.len() >= 12)
-                    .unwrap_or_else(|| generate_csprng_token("p1hcfm").unwrap_or_default());
+                    .filter(|s| s.len() >= 16)
+                    .unwrap_or_else(|| generate_csprng_secret("p1hcsec", 32).unwrap_or_default());
 
-            if human_confirm_token.is_empty() || human_confirm_token == session_token {
+            if human_confirm_hmac_secret.is_empty() || human_confirm_hmac_secret == session_token {
                 return Err(SecurityError::new(
-                    "INVALID_HUMAN_CONFIRM_TOKEN",
-                    "humanConfirmToken must be non-empty and strictly distinct from sessionToken",
+                    "INVALID_HUMAN_CONFIRM_SECRET",
+                    "human_confirm_hmac_secret must be non-empty and strictly distinct from sessionToken",
                 ));
             }
 
             let active = ActiveRuntime {
                 api_base_url: trimmed_url,
                 session_token,
-                human_confirm_token,
+                human_confirm_hmac_secret,
                 execution_mode: "byos_internal_self_use".to_string(),
                 child: None,
                 runtime_pid: None,
@@ -146,16 +168,41 @@ impl Plane1RuntimeManager {
         Ok(payload)
     }
 
-    pub fn confirm_human_action(
+    /// Triggers an OS-level native blocking confirmation dialog outside WebView JS and,
+    /// ONLY if the human operator clicks confirm, mints a single-use 60s HMAC-SHA256
+    /// ticket bound to exact `(action, action_id, target, nonce, expiresAtMs)`.
+    pub fn confirm_human_action_native(
         &self,
         action: &str,
         action_id: &str,
         summary: &str,
-        operator_confirmed: bool,
-    ) -> Result<HumanConfirmTokenReceipt, SecurityError> {
+        target: &str,
+    ) -> Result<HumanConfirmTicketReceipt, SecurityError> {
+        self.confirm_human_action_with_prompt(
+            action,
+            action_id,
+            summary,
+            target,
+            prompt_native_os_confirmation,
+        )
+    }
+
+    pub(crate) fn confirm_human_action_with_prompt<F>(
+        &self,
+        action: &str,
+        action_id: &str,
+        summary: &str,
+        target: &str,
+        prompt_fn: F,
+    ) -> Result<HumanConfirmTicketReceipt, SecurityError>
+    where
+        F: FnOnce(&str, &str, &str, &str) -> Result<bool, SecurityError>,
+    {
         let normalized_action = validate_confirm_action(action)?;
         let normalized_id = action_id.trim();
         let normalized_summary = summary.trim();
+        let normalized_target = target.trim();
+
         if normalized_id.is_empty() || normalized_id.len() > 128 {
             return Err(SecurityError::new(
                 "INVALID_ACTION_ID",
@@ -168,34 +215,63 @@ impl Plane1RuntimeManager {
                 "summary must be 1..=512 non-empty characters",
             ));
         }
-        if !operator_confirmed {
+        if normalized_target.is_empty() || normalized_target.len() > 512 {
             return Err(SecurityError::new(
-                "HUMAN_CONFIRMATION_DECLINED",
-                "Operator declined or did not explicitly confirm high-risk action",
+                "INVALID_CONFIRM_TARGET",
+                "target must be 1..=512 non-empty characters",
             ));
         }
 
-        let guard = self.state.lock().map_err(|_| {
-            SecurityError::new("RUNTIME_LOCK_POISONED", "Plane 1 runtime state lock poisoned")
-        })?;
-        let active = guard.as_ref().ok_or_else(|| {
-            SecurityError::new(
-                "RUNTIME_NOT_STARTED",
-                "Plane 1 runtime server must be bootstrapped before human confirmation",
-            )
-        })?;
+        // Verify runtime is active & snapshot the out-of-band HMAC secret BEFORE blocking on OS dialog
+        // (do NOT hold Mutex across the blocking native OS confirmation dialog).
+        let signing_secret = {
+            let guard = self.state.lock().map_err(|_| {
+                SecurityError::new("RUNTIME_LOCK_POISONED", "Plane 1 runtime state lock poisoned")
+            })?;
+            let active = guard.as_ref().ok_or_else(|| {
+                SecurityError::new(
+                    "RUNTIME_NOT_STARTED",
+                    "Plane 1 runtime server must be bootstrapped before human confirmation",
+                )
+            })?;
+            active.human_confirm_hmac_secret.clone()
+        };
+
+        let approved_by_os_dialog = prompt_fn(
+            normalized_action,
+            normalized_id,
+            normalized_summary,
+            normalized_target,
+        )?;
+        if !approved_by_os_dialog {
+            return Err(SecurityError::new(
+                "HUMAN_CONFIRMATION_DECLINED",
+                "Operator cancelled or did not confirm the native OS confirmation dialog",
+            ));
+        }
 
         let issued_at_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
+        let nonce = generate_csprng_hex(16)?;
+        let (ticket, expires_at_ms) = sign_action_confirm_ticket(
+            &signing_secret,
+            normalized_action,
+            normalized_id,
+            normalized_target,
+            issued_at_ms,
+            &nonce,
+        )?;
 
-        Ok(HumanConfirmTokenReceipt {
+        Ok(HumanConfirmTicketReceipt {
             approved: true,
             action: normalized_action.to_string(),
             action_id: normalized_id.to_string(),
-            human_confirm_token: active.human_confirm_token.clone(),
+            target: normalized_target.to_string(),
+            human_confirm_ticket: ticket,
             issued_at_ms,
+            expires_at_ms,
         })
     }
 
@@ -276,8 +352,8 @@ pub fn validate_loopback_runtime_url(raw: &str) -> Result<String, SecurityError>
     Ok(trimmed.to_string())
 }
 
-pub fn generate_csprng_token(prefix: &str) -> Result<String, SecurityError> {
-    let mut bytes = [0u8; 24];
+pub fn generate_csprng_hex(byte_len: usize) -> Result<String, SecurityError> {
+    let mut bytes = vec![0u8; byte_len];
     let mut urandom = File::open("/dev/urandom").map_err(|err| {
         SecurityError::new(
             "CSPRNG_UNAVAILABLE",
@@ -290,7 +366,227 @@ pub fn generate_csprng_token(prefix: &str) -> Result<String, SecurityError> {
             format!("Unable to read CSPRNG bytes: {}", err),
         )
     })?;
-    Ok(format!("{}_{}", prefix, hex::encode(bytes)))
+    Ok(hex::encode(bytes))
+}
+
+pub fn generate_csprng_secret(prefix: &str, byte_len: usize) -> Result<String, SecurityError> {
+    Ok(format!("{}_{}", prefix, generate_csprng_hex(byte_len)?))
+}
+
+/// RFC 2104 HMAC-SHA256 using existing `sha2::Sha256` (zero external crypto crates).
+pub fn hmac_sha256_hex(key: &[u8], msg: &[u8]) -> String {
+    const BLOCK_SIZE: usize = 64;
+    let mut key_block = [0u8; BLOCK_SIZE];
+    if key.len() > BLOCK_SIZE {
+        let mut hasher = Sha256::new();
+        hasher.update(key);
+        let digest = hasher.finalize();
+        key_block[..32].copy_from_slice(&digest);
+    } else {
+        key_block[..key.len()].copy_from_slice(key);
+    }
+
+    let mut ipad = [0x36u8; BLOCK_SIZE];
+    let mut opad = [0x5cu8; BLOCK_SIZE];
+    for i in 0..BLOCK_SIZE {
+        ipad[i] ^= key_block[i];
+        opad[i] ^= key_block[i];
+    }
+
+    let mut inner = Sha256::new();
+    inner.update(ipad);
+    inner.update(msg);
+    let inner_digest = inner.finalize();
+
+    let mut outer = Sha256::new();
+    outer.update(opad);
+    outer.update(inner_digest);
+    hex::encode(outer.finalize())
+}
+
+/// RFC 4648 URL-safe Base64 encoding without padding (`=`).
+pub fn base64url_encode_no_pad(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    let mut i = 0;
+    while i < input.len() {
+        let b0 = input[i];
+        let b1 = if i + 1 < input.len() { input[i + 1] } else { 0 };
+        let b2 = if i + 2 < input.len() { input[i + 2] } else { 0 };
+
+        out.push(TABLE[(b0 >> 2) as usize] as char);
+        out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+        if i + 1 < input.len() {
+            out.push(TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
+        }
+        if i + 2 < input.len() {
+            out.push(TABLE[(b2 & 0x3f) as usize] as char);
+        }
+        i += 3;
+    }
+    out
+}
+
+pub fn sign_action_confirm_ticket(
+    secret: &str,
+    action: &str,
+    action_id: &str,
+    target: &str,
+    issued_at_ms: u64,
+    nonce: &str,
+) -> Result<(String, u64), SecurityError> {
+    let expires_at_ms = issued_at_ms.saturating_add(HUMAN_CONFIRM_TICKET_TTL_MS);
+    let payload = HumanConfirmTicketPayloadJson {
+        v: 1,
+        action,
+        action_id,
+        target,
+        nonce,
+        issued_at_ms,
+        expires_at_ms,
+    };
+    let payload_json = serde_json::to_vec(&payload).map_err(|err| {
+        SecurityError::new(
+            "TICKET_SERIALIZE_ERROR",
+            format!("Failed to serialize confirm ticket payload: {}", err),
+        )
+    })?;
+    let payload_b64 = base64url_encode_no_pad(&payload_json);
+    let signing_input = format!("{}{}", HUMAN_CONFIRM_TICKET_PREFIX, payload_b64);
+    let sig_hex = hmac_sha256_hex(secret.as_bytes(), signing_input.as_bytes());
+    Ok((format!("{}.{}", signing_input, sig_hex), expires_at_ms))
+}
+
+#[cfg(target_os = "macos")]
+fn prompt_native_os_confirmation(
+    action: &str,
+    action_id: &str,
+    summary: &str,
+    target: &str,
+) -> Result<bool, SecurityError> {
+    use std::ffi::c_void;
+    use std::ptr;
+
+    type CFAllocatorRef = *const c_void;
+    type CFStringRef = *const c_void;
+    type CFURLRef = *const c_void;
+    type CFOptionFlags = usize;
+    type CFTimeInterval = f64;
+    type CFIndex = isize;
+    type CFStringEncoding = u32;
+
+    const K_CF_STRING_ENCODING_UTF8: CFStringEncoding = 0x0800_0100;
+    const K_CF_USER_NOTIFICATION_CAUTION_ALERT_LEVEL: CFOptionFlags = 2;
+    const K_CF_USER_NOTIFICATION_ALTERNATE_RESPONSE: CFOptionFlags = 1;
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        fn CFStringCreateWithBytes(
+            alloc: CFAllocatorRef,
+            bytes: *const u8,
+            num_bytes: CFIndex,
+            encoding: CFStringEncoding,
+            is_external_representation: u8,
+        ) -> CFStringRef;
+        fn CFRelease(cf: *const c_void);
+        fn CFUserNotificationDisplayAlert(
+            timeout: CFTimeInterval,
+            flags: CFOptionFlags,
+            icon_url: CFURLRef,
+            sound_url: CFURLRef,
+            localization_url: CFURLRef,
+            alert_header: CFStringRef,
+            alert_message: CFStringRef,
+            default_button_title: CFStringRef,
+            alternate_button_title: CFStringRef,
+            other_button_title: CFStringRef,
+            response_flags: *mut CFOptionFlags,
+        ) -> i32;
+    }
+
+    struct CfStringGuard(CFStringRef);
+    impl CfStringGuard {
+        fn from_str(s: &str) -> Result<Self, SecurityError> {
+            let ptr = unsafe {
+                CFStringCreateWithBytes(
+                    ptr::null(),
+                    s.as_ptr(),
+                    s.len() as CFIndex,
+                    K_CF_STRING_ENCODING_UTF8,
+                    0,
+                )
+            };
+            if ptr.is_null() {
+                return Err(SecurityError::new(
+                    "OS_CONFIRM_DIALOG_FAILED",
+                    "Failed to allocate CoreFoundation UTF-8 string for native dialog",
+                ));
+            }
+            Ok(Self(ptr))
+        }
+    }
+    impl Drop for CfStringGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    CFRelease(self.0);
+                }
+            }
+        }
+    }
+
+    let header = CfStringGuard::from_str("OpcOrbit 高危不可逆操作 · OS 原生人工确认")?;
+    let body_text = format!(
+        "操作类型：{}\n操作编号：{}\n目标对象：{}\n操作说明：{}\n\n仅在您亲自核实后点击右侧确认按钮，系统将签发 60 秒单次有效且严格绑定该 action_id 的 HMAC 票据。",
+        action, action_id, target, summary
+    );
+    let message = CfStringGuard::from_str(&body_text)?;
+    // Default button (Return key) is Cancel so accidental keystrokes fail closed!
+    let default_btn = CfStringGuard::from_str("取消（默认拒绝）")?;
+    let alternate_btn = CfStringGuard::from_str("确认授权此次单次操作")?;
+
+    let mut response_flags: CFOptionFlags = 0;
+    let status = unsafe {
+        CFUserNotificationDisplayAlert(
+            60.0,
+            K_CF_USER_NOTIFICATION_CAUTION_ALERT_LEVEL,
+            ptr::null(),
+            ptr::null(),
+            ptr::null(),
+            header.0,
+            message.0,
+            default_btn.0,
+            alternate_btn.0,
+            ptr::null(),
+            &mut response_flags,
+        )
+    };
+
+    if status != 0 {
+        return Err(SecurityError::new(
+            "OS_CONFIRM_DIALOG_FAILED",
+            format!(
+                "macOS CFUserNotificationDisplayAlert failed with status {}",
+                status
+            ),
+        ));
+    }
+
+    // Lower 2 bits encode the button clicked (0=Default/Cancel, 1=Alternate/Confirm, 3=Timeout/Cancel).
+    Ok((response_flags & 0x3) == K_CF_USER_NOTIFICATION_ALTERNATE_RESPONSE)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn prompt_native_os_confirmation(
+    _action: &str,
+    _action_id: &str,
+    _summary: &str,
+    _target: &str,
+) -> Result<bool, SecurityError> {
+    Err(SecurityError::new(
+        "OS_CONFIRM_DIALOG_UNSUPPORTED",
+        "Native OS confirmation dialog is only supported on macOS in this build",
+    ))
 }
 
 fn parse_ready_signal_line(line: &str) -> Option<ReadySignal> {
@@ -395,8 +691,9 @@ fn spawn_managed_plane1_server(data_dir: &Path) -> Result<ActiveRuntime, Securit
 
     let (repo_root, tsx_cli, launcher_script) = locate_workspace_and_launcher()?;
     let node_bin = locate_node_binary();
-    let session_token = generate_csprng_token("p1tok")?;
-    let human_confirm_token = generate_csprng_token("p1hcfm")?;
+    let session_token = generate_csprng_secret("p1tok", 24)?;
+    let human_confirm_hmac_secret = generate_csprng_secret("p1hcsec", 32)?;
+    let parent_pid = std::process::id().to_string();
 
     let mut cmd = Command::new(&node_bin);
     cmd.arg(&tsx_cli)
@@ -409,7 +706,9 @@ fn spawn_managed_plane1_server(data_dir: &Path) -> Result<ActiveRuntime, Securit
         .env("PLANE1_DATA_DIR", data_dir)
         .env("PLANE1_REPO_ROOT", &repo_root)
         .env("PLANE1_SESSION_TOKEN", &session_token)
-        .env("PLANE1_HUMAN_CONFIRM_TOKEN", &human_confirm_token)
+        .env("PLANE1_HUMAN_CONFIRM_HMAC_SECRET", &human_confirm_hmac_secret)
+        .env("PLANE1_REQUIRE_SIGNED_HUMAN_TICKET", "1")
+        .env("OPCORBIT_PARENT_PID", &parent_pid)
         .env("PLANE1_ALLOWED_ORIGINS", PLANE1_ALLOWED_ORIGINS.join(","))
         .env("PLANE1_SERVE_HOST_APP", "1")
         .env("PLANE1_BOOTSTRAP_JSON_STDOUT", "1");
@@ -487,7 +786,7 @@ fn spawn_managed_plane1_server(data_dir: &Path) -> Result<ActiveRuntime, Securit
     Ok(ActiveRuntime {
         api_base_url: validated_url,
         session_token,
-        human_confirm_token,
+        human_confirm_hmac_secret,
         execution_mode: "byos_internal_self_use".to_string(),
         child: Some(child),
         runtime_pid,
@@ -498,7 +797,7 @@ pub fn kill_and_wait_child(child: &mut Child) {
     let pid = child.id();
     #[cfg(unix)]
     {
-        // Terminate entire child process group (-pid) cleanly first, then SIGKILL fallback.
+        // Terminate entire child process group (-pid) cleanly first (1500ms grace), then SIGKILL fallback.
         let pgid_arg = format!("-{}", pid);
         let _ = Command::new("/bin/kill")
             .args(["-TERM", &pgid_arg])
@@ -506,7 +805,7 @@ pub fn kill_and_wait_child(child: &mut Child) {
             .stderr(Stdio::null())
             .status();
 
-        let deadline = Instant::now() + Duration::from_millis(600);
+        let deadline = Instant::now() + Duration::from_millis(SHUTDOWN_GRACE_MS);
         while Instant::now() < deadline {
             if matches!(child.try_wait(), Ok(Some(_))) {
                 return;
@@ -530,22 +829,35 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_csprng_tokens_are_distinct_and_high_entropy() {
-        let s1 = generate_csprng_token("p1tok").expect("session token");
-        let h1 = generate_csprng_token("p1hcfm").expect("human confirm token");
+    fn test_hmac_sha256_matches_rfc4231_test_vector_2_and_base64url() {
+        // RFC 4231 Test Case 2: key = "Jefe", data = "what do ya want for nothing?"
+        let mac = hmac_sha256_hex(b"Jefe", b"what do ya want for nothing?");
+        assert_eq!(
+            mac,
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        );
+        assert_eq!(base64url_encode_no_pad(b"foobar"), "Zm9vYmFy");
+        assert_eq!(base64url_encode_no_pad(b"\xfb\xff\xfe"), "-__-");
+    }
+
+    #[test]
+    fn test_csprng_secrets_are_distinct_and_high_entropy() {
+        let s1 = generate_csprng_secret("p1tok", 24).expect("session token");
+        let h1 = generate_csprng_secret("p1hcsec", 32).expect("hmac secret");
         assert!(s1.starts_with("p1tok_"));
-        assert!(h1.starts_with("p1hcfm_"));
+        assert!(h1.starts_with("p1hcsec_"));
         assert_eq!(s1.len(), "p1tok_".len() + 48);
-        assert_eq!(h1.len(), "p1hcfm_".len() + 48);
+        assert_eq!(h1.len(), "p1hcsec_".len() + 64);
         assert_ne!(s1, h1);
     }
 
     #[test]
-    fn test_bootstrap_payload_never_exposes_human_confirm_token() {
+    fn test_bootstrap_payload_never_exposes_hmac_secret() {
         let active = ActiveRuntime {
             api_base_url: "http://127.0.0.1:49152".to_string(),
             session_token: "p1tok_session_secret_value_0000000000000000000000".to_string(),
-            human_confirm_token: "p1hcfm_human_only_secret_value_00000000000000000".to_string(),
+            human_confirm_hmac_secret:
+                "p1hcsec_never_expose_to_webview_00000000000000000000000000000000".to_string(),
             execution_mode: "byos_internal_self_use".to_string(),
             child: None,
             runtime_pid: Some(4242),
@@ -554,50 +866,87 @@ mod tests {
         let serialized = serde_json::to_string(&payload).expect("serialize bootstrap");
         assert!(serialized.contains(&active.session_token));
         assert!(
-            !serialized.contains(&active.human_confirm_token),
-            "human_confirm_token MUST NEVER appear in get_plane1_bootstrap payload"
+            !serialized.contains(&active.human_confirm_hmac_secret),
+            "human_confirm_hmac_secret MUST NEVER appear in get_plane1_bootstrap payload"
         );
-        assert!(!serialized.contains("human_confirm_token"));
-        assert!(payload
-            .allowed_origins
-            .contains(&"tauri://localhost".to_string()));
-        assert!(payload
-            .allowed_origins
-            .contains(&"http://127.0.0.1:*".to_string()));
+        assert!(!serialized.contains("human_confirm"));
     }
 
     #[test]
-    fn test_confirm_human_action_requires_explicit_operator_approval_and_valid_kind() {
+    fn test_confirm_human_action_rejects_cancel_and_mints_distinct_action_bound_hmac_tickets() {
         let mgr = Plane1RuntimeManager::new();
+        let test_secret = "p1hcsec_unit_test_hmac_secret_11112222333344445555666677778888";
         {
             let mut guard = mgr.state.lock().expect("lock");
             *guard = Some(ActiveRuntime {
                 api_base_url: "http://127.0.0.1:49153".to_string(),
                 session_token: "p1tok_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
-                human_confirm_token:
-                    "p1hcfm_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string(),
+                human_confirm_hmac_secret: test_secret.to_string(),
                 execution_mode: "byos_internal_self_use".to_string(),
                 child: None,
                 runtime_pid: None,
             });
         }
 
+        // 1. Operator cancels native OS dialog -> rejected with HUMAN_CONFIRMATION_DECLINED
         let declined = mgr
-            .confirm_human_action("browser_irreversible", "act_1", "Delete staging", false)
-            .expect_err("must reject unconfirmed");
+            .confirm_human_action_with_prompt(
+                "browser_irreversible",
+                "act_cancel_1",
+                "Delete staging",
+                "http://127.0.0.1:49153/admin",
+                |_a, _id, _s, _t| Ok(false),
+            )
+            .expect_err("must reject cancelled OS dialog");
         assert_eq!(declined.code, "HUMAN_CONFIRMATION_DECLINED");
 
+        // 2. Invalid action rejected before prompt runs
         let invalid_kind = mgr
-            .confirm_human_action("arbitrary_shell", "act_2", "Bad action", true)
+            .confirm_human_action_with_prompt(
+                "arbitrary_shell",
+                "act_bad_2",
+                "Bad action",
+                "http://127.0.0.1:49153",
+                |_a, _id, _s, _t| panic!("prompt must not run for invalid action"),
+            )
             .expect_err("must reject unknown action");
         assert_eq!(invalid_kind.code, "INVALID_CONFIRM_ACTION");
 
-        let ok = mgr
-            .confirm_human_action("browser_irreversible", "act_3", "Confirm click", true)
-            .expect("explicit confirm succeeds");
-        assert!(ok.approved);
-        assert_eq!(ok.action, "browser_irreversible");
-        assert!(ok.human_confirm_token.starts_with("p1hcfm_"));
+        // 3. Operator approves two different action_ids -> strictly distinct signed tickets, 60s TTL, never exposing raw secret
+        let r1 = mgr
+            .confirm_human_action_with_prompt(
+                "browser_irreversible",
+                "act_one",
+                "Confirm click #1",
+                "http://127.0.0.1:49153/page1",
+                |_a, _id, _s, _t| Ok(true),
+            )
+            .expect("approved #1");
+        let r2 = mgr
+            .confirm_human_action_with_prompt(
+                "browser_irreversible",
+                "act_two",
+                "Confirm click #2",
+                "http://127.0.0.1:49153/page2",
+                |_a, _id, _s, _t| Ok(true),
+            )
+            .expect("approved #2");
+
+        assert!(r1.approved && r2.approved);
+        assert!(r1.human_confirm_ticket.starts_with(HUMAN_CONFIRM_TICKET_PREFIX));
+        assert!(r2.human_confirm_ticket.starts_with(HUMAN_CONFIRM_TICKET_PREFIX));
+        assert_ne!(r1.human_confirm_ticket, r2.human_confirm_ticket);
+        assert!(!r1.human_confirm_ticket.contains(test_secret));
+        assert_eq!(r1.expires_at_ms - r1.issued_at_ms, HUMAN_CONFIRM_TICKET_TTL_MS);
+        assert_eq!(r1.action_id, "act_one");
+        assert_eq!(r2.action_id, "act_two");
+
+        // Verify signature integrity on ticket #1
+        let parts: Vec<&str> = r1.human_confirm_ticket.split('.').collect();
+        assert_eq!(parts.len(), 4); // p1tkt . v1 . <b64> . <sig>
+        let signing_input = format!("{}.{}.{}", parts[0], parts[1], parts[2]);
+        let expected_sig = hmac_sha256_hex(test_secret.as_bytes(), signing_input.as_bytes());
+        assert_eq!(parts[3], expected_sig);
     }
 
     #[test]
@@ -623,7 +972,10 @@ mod tests {
         assert_eq!(parsed.port, 52345);
         assert_eq!(parsed.pid, Some(999));
         assert!(parse_ready_signal_line("not json").is_none());
-        assert!(parse_ready_signal_line(r#"{"ready":false,"host":"127.0.0.1","port":1,"url":"http://127.0.0.1:1"}"#).is_none());
+        assert!(parse_ready_signal_line(
+            r#"{"ready":false,"host":"127.0.0.1","port":1,"url":"http://127.0.0.1:1"}"#
+        )
+        .is_none());
     }
 
     #[cfg(unix)]
@@ -640,7 +992,6 @@ mod tests {
 
         kill_and_wait_child(&mut child);
 
-        // Verify process is dead (`kill -0` returns non-zero)
         let alive = Command::new("/bin/kill")
             .args(["-0", &pid.to_string()])
             .stdout(Stdio::null())

@@ -712,11 +712,16 @@ export class HttpCockpitAdapter implements CockpitAdapter {
     approved: boolean,
   ): Promise<void> => {
     if (approved) {
+      const target =
+        this.state.browserOps?.pendingIrreversibleAction?.targetUrl ??
+        this.state.browserOps?.currentUrl ??
+        this.browserSessionId;
       const confirmToken = this.requestHumanConfirmToken
         ? await this.requestHumanConfirmToken({
             action: 'browser_irreversible',
             actionId,
             sessionId: this.browserSessionId,
+            target,
             summary:
               this.state.browserOps?.pendingIrreversibleAction?.actionSummary ??
               '不可逆受控浏览器动作',
@@ -738,6 +743,7 @@ export class HttpCockpitAdapter implements CockpitAdapter {
           },
           body: {
             sessionId: this.browserSessionId,
+            actionId,
             humanConfirmed: true,
           },
         },

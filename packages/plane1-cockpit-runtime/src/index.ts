@@ -40,6 +40,17 @@ export {
 } from './decision-persistence.ts';
 
 export {
+  FileBackedConsumedTicketStore,
+  HUMAN_CONFIRM_TICKET_PREFIX,
+  MAX_HUMAN_CONFIRM_TICKET_TTL_MS,
+  signHumanConfirmTicket,
+  verifyAndConsumeHumanConfirmTicket,
+  type HumanConfirmActionKind,
+  type HumanConfirmTicketPayload,
+  type VerifyConfirmTicketResult,
+} from './confirm-ticket.ts';
+
+export {
   Plane1RuntimeServer,
   type Plane1RuntimeServerAddress,
   type Plane1RuntimeServerOptions,

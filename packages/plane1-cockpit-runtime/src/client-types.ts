@@ -137,6 +137,7 @@ export interface Plane1HumanConfirmContext {
   readonly action: 'browser_irreversible' | 'pr_merge';
   readonly actionId: string;
   readonly sessionId: string;
+  readonly target?: string;
   readonly summary?: string;
 }
 

@@ -20,6 +20,12 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  FileBackedConsumedTicketStore,
+  HUMAN_CONFIRM_TICKET_PREFIX,
+  verifyAndConsumeHumanConfirmTicket,
+  type HumanConfirmActionKind,
+} from './confirm-ticket.ts';
+import {
   AgyByosDriver,
   ByosDriverError,
   ByosDriverRegistry,
@@ -262,6 +268,16 @@ export interface Plane1RuntimeServerOptions {
   readonly sessionToken?: string;
   /** Independent human-confirmation credential required for Browser Ops confirmation receipts & PR merge. */
   readonly humanConfirmToken?: string;
+  /** Out-of-band HMAC-SHA256 secret shared with native Tauri Rust backend for signing single-use 60s action-bound confirm tickets. */
+  readonly humanConfirmHmacSecret?: string;
+  /** When true (set unconditionally by Tauri Desktop), ONLY signed single-use short-TTL action-bound HMAC tickets are accepted (static tokens forbidden). */
+  readonly requireSignedHumanTicket?: boolean;
+  /** Optional parent host PID for 2s liveness watchdog (auto-aborts all managed child groups & exits when host is SIGKILLed). */
+  readonly parentPid?: number;
+  /** Watchdog polling interval in ms (defaults to 2000ms). */
+  readonly parentWatchdogIntervalMs?: number;
+  /** Optional callback invoked after parent-death cleanup completes (e.g. process.exit(0) in standalone CLI). */
+  readonly onParentDead?: () => void;
   /** Optional custom atomic persist writer for FileBackedDecisionStore (used in disk-failure tests). */
   readonly decisionPersistWriter?: AtomicPersistWriter;
   /** HMAC signing secret for ChannelAuthToken & browser confirmation receipts. */
@@ -393,7 +409,10 @@ export class Plane1RuntimeServer {
   readonly ownsTempDataDir: boolean;
   readonly sessionToken: string;
   readonly humanConfirmToken: string;
+  readonly humanConfirmHmacSecret: string;
+  readonly requireSignedHumanTicket: boolean;
   readonly signingSecret: string;
+  readonly consumedConfirmTicketStore: FileBackedConsumedTicketStore;
   readonly tenantId: string;
   readonly defaultActorId: string;
 
@@ -423,6 +442,11 @@ export class Plane1RuntimeServer {
   private executionMode: ExecutionMode;
   private server: Server | null = null;
   private boundAddress: Plane1RuntimeServerAddress | null = null;
+  private readonly parentPid: number | null;
+  private readonly parentWatchdogIntervalMs: number;
+  private readonly onParentDead: (() => void) | null;
+  private parentWatchdogTimer: ReturnType<typeof setInterval> | null = null;
+  private parentShutdownTriggered = false;
   private readonly startedAtMs = Date.now();
   private readonly serveHostApp: boolean;
   private readonly extraAllowedOrigins: Set<string>;
@@ -469,8 +493,23 @@ export class Plane1RuntimeServer {
     this.humanConfirmToken =
       options.humanConfirmToken ??
       `p1hcfm_${crypto.randomBytes(24).toString('hex')}`;
+    this.humanConfirmHmacSecret =
+      options.humanConfirmHmacSecret ??
+      `p1hcsec_${crypto.randomBytes(32).toString('hex')}`;
+    this.requireSignedHumanTicket = options.requireSignedHumanTicket ?? false;
     this.signingSecret =
       options.signingSecret ?? `p1sig_${crypto.randomBytes(32).toString('hex')}`;
+    this.parentPid =
+      typeof options.parentPid === 'number' &&
+      Number.isInteger(options.parentPid) &&
+      options.parentPid > 1
+        ? options.parentPid
+        : null;
+    this.parentWatchdogIntervalMs = Math.max(
+      100,
+      Math.floor(options.parentWatchdogIntervalMs ?? 2_000),
+    );
+    this.onParentDead = options.onParentDead ?? null;
     this.tenantId = options.tenantId ?? 'tenant_plane1_local';
     this.defaultActorId = options.defaultActorId ?? 'operator_local';
     this.serveHostApp = options.serveHostApp ?? true;
@@ -497,6 +536,9 @@ export class Plane1RuntimeServer {
       );
       this.ownsTempDataDir = true;
     }
+    this.consumedConfirmTicketStore = new FileBackedConsumedTicketStore(
+      path.join(this.dataDir, 'consumed-confirm-tickets.json'),
+    );
 
     // 1. Runtime Guard: QuotaVelocityGuard + SerialBucketMutex + SessionFenceRegistry
     this.serialMutex = new SerialBucketMutex();
@@ -802,10 +844,53 @@ export class Plane1RuntimeServer {
       port: addr.port,
       url: `http://${this.host}:${addr.port}`,
     };
+    this.startParentWatchdog();
     return this.boundAddress;
   }
 
+  private startParentWatchdog(): void {
+    if (!this.parentPid || this.parentWatchdogTimer) {
+      return;
+    }
+    const targetParentPid = this.parentPid;
+    const initialPpid = process.ppid;
+    const isParentAlive = (): boolean => {
+      // If our original direct parent died and OS reparented us to PID 1, parent is dead.
+      if (initialPpid === targetParentPid && process.ppid !== targetParentPid) {
+        return false;
+      }
+      try {
+        process.kill(targetParentPid, 0);
+        return true;
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code;
+        return code === 'EPERM';
+      }
+    };
+
+    const timer = setInterval(() => {
+      if (this.parentShutdownTriggered) return;
+      if (!isParentAlive()) {
+        this.parentShutdownTriggered = true;
+        this.stopParentWatchdog();
+        void this.stop().finally(() => {
+          this.onParentDead?.();
+        });
+      }
+    }, this.parentWatchdogIntervalMs);
+    timer.unref();
+    this.parentWatchdogTimer = timer;
+  }
+
+  private stopParentWatchdog(): void {
+    if (this.parentWatchdogTimer) {
+      clearInterval(this.parentWatchdogTimer);
+      this.parentWatchdogTimer = null;
+    }
+  }
+
   async stop(): Promise<void> {
+    this.stopParentWatchdog();
     // Abort any active turns & terminate managed child process groups
     for (const active of this.activeRunAbortControllers.values()) {
       active.controller.abort('server_shutdown');
@@ -1142,35 +1227,92 @@ export class Plane1RuntimeServer {
   /**
    * Verifies independent human confirmation credential (distinct from `sessionToken`)
    * for privileged irreversible actions (Browser Ops confirmation receipt & PR merge).
-   * When both header and body tokens are provided, BOTH must be identical and match
-   * `this.humanConfirmToken` (prevents header from masking an unverified/mismatched body token).
+   * - Enforces exact header/body consistency whenever both are provided.
+   * - For `p1tkt.v1.` signed HMAC-SHA256 tickets: verifies HMAC signature, <=60s TTL,
+   *   exact `expectedAction`, exact `expectedActionId`, and atomically consumes `nonce`
+   *   in `FileBackedConsumedTicketStore` (single-use anti-replay across restarts).
+   * - When `requireSignedHumanTicket` is true (Tauri Desktop), static tokens are 100% forbidden.
    */
-  private verifyHumanConfirmToken(
+  private verifyHumanConfirmCredential(
     req: IncomingMessage,
-    bodyToken?: unknown,
-  ): boolean {
+    params: {
+      readonly bodyToken?: unknown;
+      readonly expectedAction: HumanConfirmActionKind;
+      readonly expectedActionId: string;
+    },
+  ): { ok: true } | { ok: false; code: string; message: string } {
     const rawHeader = req.headers[PLANE1_HUMAN_CONFIRM_TOKEN_HEADER];
     if (Array.isArray(rawHeader)) {
-      return false;
+      return {
+        ok: false,
+        code: 'ERR_HUMAN_CONFIRM_TOKEN_REQUIRED',
+        message: 'Duplicate x-opcorbit-human-confirm-token headers rejected.',
+      };
     }
     const headerToken =
       typeof rawHeader === 'string' && rawHeader.trim().length > 0
         ? rawHeader.trim()
         : null;
     const parsedBodyToken =
-      typeof bodyToken === 'string' && bodyToken.trim().length > 0
-        ? bodyToken.trim()
+      typeof params.bodyToken === 'string' && params.bodyToken.trim().length > 0
+        ? params.bodyToken.trim()
         : null;
 
     if (headerToken !== null && parsedBodyToken !== null) {
       if (!constantTimeStringEqual(headerToken, parsedBodyToken)) {
-        return false;
+        return {
+          ok: false,
+          code: 'ERR_HUMAN_CONFIRM_TOKEN_MISMATCH',
+          message:
+            'Header and body human confirmation credentials do not match.',
+        };
       }
     }
 
     const candidate = headerToken ?? parsedBodyToken;
-    if (!candidate) return false;
-    return constantTimeStringEqual(candidate, this.humanConfirmToken);
+    if (!candidate) {
+      return {
+        ok: false,
+        code: 'ERR_HUMAN_CONFIRM_TOKEN_REQUIRED',
+        message: 'Missing independent human confirmation credential.',
+      };
+    }
+
+    if (candidate.startsWith(HUMAN_CONFIRM_TICKET_PREFIX)) {
+      const ticketResult = verifyAndConsumeHumanConfirmTicket({
+        ticket: candidate,
+        secret: this.humanConfirmHmacSecret,
+        expectedAction: params.expectedAction,
+        expectedActionId: params.expectedActionId,
+        consumedStore: this.consumedConfirmTicketStore,
+      });
+      if (!ticketResult.ok) {
+        return {
+          ok: false,
+          code: ticketResult.code,
+          message: ticketResult.message,
+        };
+      }
+      return { ok: true };
+    }
+
+    if (this.requireSignedHumanTicket) {
+      return {
+        ok: false,
+        code: 'ERR_SIGNED_HUMAN_TICKET_REQUIRED',
+        message:
+          'Static human confirmation tokens are forbidden; a single-use short-TTL action-bound p1tkt.v1 HMAC ticket from OS native confirmation is required.',
+      };
+    }
+
+    if (!constantTimeStringEqual(candidate, this.humanConfirmToken)) {
+      return {
+        ok: false,
+        code: 'ERR_HUMAN_CONFIRM_TOKEN_REQUIRED',
+        message: 'Invalid human confirmation credential.',
+      };
+    }
+    return { ok: true };
   }
 
   private setCommonSecurityHeaders(
@@ -2423,6 +2565,7 @@ export class Plane1RuntimeServer {
     const body = await this.readJsonBody<{
       action?: 'create' | 'status' | 'merge';
       worktreeId?: string;
+      actionId?: string;
       title?: string;
       body?: string;
       baseBranch?: string;
@@ -2448,22 +2591,38 @@ export class Plane1RuntimeServer {
 
     try {
       if (action === 'merge') {
-        // P1-4: NEVER synthesize a fallback hcfm token on the server!
-        // Require explicit humanConfirmed=true AND an externally provided, verified human confirmation token.
+        // P1-4 + P1-1: NEVER synthesize a fallback token on the server!
+        // Require explicit humanConfirmed=true AND a verified external credential (or single-use action-bound HMAC ticket).
         const rawExternalToken =
           typeof body.humanConfirmationToken === 'string'
             ? body.humanConfirmationToken.trim()
             : '';
-        if (
-          body.humanConfirmed !== true ||
-          rawExternalToken.length === 0 ||
-          !this.verifyHumanConfirmToken(req, rawExternalToken)
-        ) {
+        const expectedActionId =
+          typeof body.actionId === 'string' && body.actionId.trim().length > 0
+            ? body.actionId.trim()
+            : String(body.prRef ?? '').trim();
+        const verifyRes =
+          body.humanConfirmed === true && rawExternalToken.length > 0
+            ? this.verifyHumanConfirmCredential(req, {
+                bodyToken: rawExternalToken,
+                expectedAction: 'pr_merge',
+                expectedActionId,
+              })
+            : {
+                ok: false as const,
+                code: 'ERR_HUMAN_CONFIRMATION_REQUIRED',
+                message:
+                  'PR merge requires explicit humanConfirmed=true and a valid external humanConfirmationToken (auto-merge and server-synthesized tokens are forbidden).',
+              };
+        if (!verifyRes.ok) {
           this.sendJson(res, 403, {
             ok: false,
-            code: 'ERR_HUMAN_CONFIRMATION_REQUIRED',
-            message:
-              'PR merge requires explicit humanConfirmed=true and a valid external humanConfirmationToken (auto-merge and server-synthesized tokens are forbidden).',
+            code:
+              verifyRes.code === 'ERR_HUMAN_CONFIRM_TOKEN_REQUIRED' ||
+              verifyRes.code === 'ERR_HUMAN_CONFIRM_TOKEN_MISMATCH'
+                ? 'ERR_HUMAN_CONFIRMATION_REQUIRED'
+                : verifyRes.code,
+            message: verifyRes.message,
           });
           return;
         }
@@ -2564,21 +2723,49 @@ export class Plane1RuntimeServer {
 
     try {
       if (action === 'issue_confirmation_receipt') {
-        // P0-1: Independent human confirmation credential strictly required to mint browser receipts
+        const pendingRecord = this.pendingBrowserConfirmations.get(sessionId);
+        const bodyActionId =
+          typeof body.actionId === 'string' && body.actionId.trim().length > 0
+            ? body.actionId.trim()
+            : null;
         if (
-          body.humanConfirmed !== true ||
-          !this.verifyHumanConfirmToken(req, body.humanConfirmToken)
+          pendingRecord &&
+          bodyActionId &&
+          bodyActionId !== pendingRecord.pending.traceId
         ) {
           this.sendJson(res, 403, {
             ok: false,
-            code: 'ERR_HUMAN_CONFIRM_TOKEN_REQUIRED',
-            message:
-              'Issuing an irreversible browser confirmation receipt requires humanConfirmed=true and a valid independent x-opcorbit-human-confirm-token.',
+            code: 'ERR_HUMAN_CONFIRM_TICKET_ACTION_ID_MISMATCH',
+            message: `Requested actionId "${bodyActionId}" does not match pending browser confirmation "${pendingRecord.pending.traceId}".`,
+          });
+          return;
+        }
+        const expectedActionId =
+          pendingRecord?.pending.traceId ?? bodyActionId ?? sessionId;
+
+        // P0-1 + P1-1: Independent human confirmation credential or single-use 60s action-bound HMAC ticket required
+        const verifyRes =
+          body.humanConfirmed === true
+            ? this.verifyHumanConfirmCredential(req, {
+                bodyToken: body.humanConfirmToken,
+                expectedAction: 'browser_irreversible',
+                expectedActionId,
+              })
+            : {
+                ok: false as const,
+                code: 'ERR_HUMAN_CONFIRM_TOKEN_REQUIRED',
+                message:
+                  'Issuing an irreversible browser confirmation receipt requires humanConfirmed=true and a valid independent x-opcorbit-human-confirm-token.',
+              };
+        if (!verifyRes.ok) {
+          this.sendJson(res, 403, {
+            ok: false,
+            code: verifyRes.code,
+            message: verifyRes.message,
           });
           return;
         }
 
-        const pendingRecord = this.pendingBrowserConfirmations.get(sessionId);
         const targetUrl =
           typeof body.targetUrl === 'string'
             ? body.targetUrl

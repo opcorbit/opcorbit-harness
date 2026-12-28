@@ -1,12 +1,48 @@
+import { headers } from 'next/headers';
 import { notFound } from 'next/navigation';
 import type { Plane1HostBootstrapConfig } from '@opcorbit/plane1-cockpit-runtime/client-types';
 import { CockpitClientHost } from './CockpitClientHost';
 
 export const dynamic = 'force-dynamic';
 
-export default function CockpitPage() {
-  // Physical commercial build guard: Plane 1 self-use cockpit is 404 in commercial builds.
-  if (process.env.OPCORBIT_BUILD_PROFILE === 'commercial') {
+const LOOPBACK_HOST_PATTERNS: readonly RegExp[] = [
+  /^127\.0\.0\.1(?::(\d{1,5}))?$/,
+  /^localhost(?::(\d{1,5}))?$/i,
+  /^\[::1\](?::(\d{1,5}))?$/,
+];
+
+function isExactLoopbackHost(raw: string | null): boolean {
+  if (!raw) return false;
+  const trimmed = raw.trim().toLowerCase();
+  if (trimmed.length === 0 || /\s|,/.test(trimmed)) return false;
+  for (const pat of LOOPBACK_HOST_PATTERNS) {
+    const m = pat.exec(trimmed);
+    if (m) {
+      if (m[1] === undefined) return true;
+      const port = Number(m[1]);
+      return Number.isInteger(port) && port >= 1 && port <= 65535;
+    }
+  }
+  return false;
+}
+
+export default async function CockpitPage() {
+  // P0-1 & P1-2 Hard Gate: disabled in commercial builds AND whenever opt-in flag is not '1'
+  if (
+    process.env.OPCORBIT_BUILD_PROFILE === 'commercial' ||
+    process.env.OPCORBIT_ENABLE_PLANE1_WEB_COCKPIT !== '1'
+  ) {
+    notFound();
+  }
+
+  // Anti-DNS-rebinding & anti-LAN guard on SSR cockpit page
+  const reqHeaders = await headers();
+  const host = reqHeaders.get('host');
+  const forwardedHost = reqHeaders.get('x-forwarded-host');
+  if (!isExactLoopbackHost(host)) {
+    notFound();
+  }
+  if (forwardedHost && !isExactLoopbackHost(forwardedHost)) {
     notFound();
   }
 

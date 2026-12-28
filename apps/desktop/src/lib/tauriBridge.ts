@@ -90,19 +90,21 @@ export interface HumanConfirmActionInput {
   action: 'browser_irreversible' | 'pr_merge';
   actionId: string;
   summary: string;
-  operatorConfirmed: boolean;
+  target: string;
 }
 
-export interface HumanConfirmTokenReceipt {
+export interface HumanConfirmTicketReceipt {
   approved: boolean;
   action: string;
   action_id: string;
-  human_confirm_token: string;
+  target: string;
+  human_confirm_ticket: string;
   issued_at_ms: number;
+  expires_at_ms: number;
 }
 
 export const CONVERGED_DESKTOP_CSP =
-  "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' blob:; font-src 'self'; connect-src 'self' http://127.0.0.1:* http://localhost:* https:; object-src 'none'; media-src 'none'; frame-src 'none'; child-src 'none'; worker-src 'none'; manifest-src 'self'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'" as const;
+  "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' blob:; font-src 'self'; connect-src 'self' http://127.0.0.1:* http://localhost:*; object-src 'none'; media-src 'none'; frame-src 'none'; child-src 'none'; worker-src 'none'; manifest-src 'self'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'" as const;
 
 export const ALLOWED_BACKEND_PRESETS = [
   { label: '本机 127.0.0.1:3000', url: 'http://127.0.0.1:3000' },
@@ -594,6 +596,7 @@ interface DesktopPreviewWindowBridges {
       action: 'browser_irreversible' | 'pr_merge';
       actionId: string;
       summary: string;
+      target: string;
     }) => Promise<string | null> | string | null;
   };
 }
@@ -645,25 +648,21 @@ export async function getPlane1Bootstrap(): Promise<Plane1BootstrapPayload> {
 }
 
 /**
- * Independent high-risk human confirmation bridge (strictly separated from `getPlane1Bootstrap`).
- * Releases `human_confirm_token` ONLY when `operatorConfirmed === true`.
+ * Independent high-risk human confirmation bridge (P1-1: strictly separated from
+ * `getPlane1Bootstrap` and zero renderer boolean trust).
+ * In Tauri runtime, invokes native Rust `confirm_human_action` which displays a blocking
+ * macOS OS confirmation dialog outside WebView JS and returns a single-use 60s HMAC ticket
+ * bound to exact `(action, actionId, target)`.
  */
 export async function confirmHumanAction(
   input: HumanConfirmActionInput,
-): Promise<HumanConfirmTokenReceipt> {
-  if (!input.operatorConfirmed) {
-    throw {
-      code: 'HUMAN_CONFIRMATION_DECLINED',
-      message: '操作员未明确确认，已拒绝签发高危人工确认凭据。',
-    } satisfies SecurityCommandError;
-  }
-
+): Promise<HumanConfirmTicketReceipt> {
   if (isTauriRuntime()) {
-    return invoke<HumanConfirmTokenReceipt>('confirm_human_action', {
+    return invoke<HumanConfirmTicketReceipt>('confirm_human_action', {
       action: input.action,
       action_id: input.actionId,
       summary: input.summary,
-      operator_confirmed: input.operatorConfirmed,
+      target: input.target,
     });
   }
 
@@ -671,18 +670,22 @@ export async function confirmHumanAction(
     const w = window as unknown as DesktopPreviewWindowBridges;
     const bridge = w.__OPCORBIT_PLANE1_HUMAN_CONFIRM_BRIDGE__;
     if (bridge?.requestHumanConfirmToken) {
-      const token = await bridge.requestHumanConfirmToken({
+      const ticket = await bridge.requestHumanConfirmToken({
         action: input.action,
         actionId: input.actionId,
         summary: input.summary,
+        target: input.target,
       });
-      if (token && token.trim().length > 0) {
+      if (ticket && ticket.trim().length > 0) {
+        const now = Date.now();
         return {
           approved: true,
           action: input.action,
           action_id: input.actionId,
-          human_confirm_token: token.trim(),
-          issued_at_ms: Date.now(),
+          target: input.target,
+          human_confirm_ticket: ticket.trim(),
+          issued_at_ms: now,
+          expires_at_ms: now + 60_000,
         };
       }
     }
@@ -690,6 +693,6 @@ export async function confirmHumanAction(
 
   throw {
     code: 'HUMAN_CONFIRM_BRIDGE_UNAVAILABLE',
-    message: '未配置独立高危人工确认桥接，拒绝签发人工确认凭据。',
+    message: '未配置原生或独立高危人工确认桥接，拒绝签发单次人工确认票据。',
   } satisfies SecurityCommandError;
 }

@@ -19,6 +19,7 @@ import {
   PLANE1_HUMAN_CONFIRM_TOKEN_HEADER,
   PLANE1_SESSION_TOKEN_HEADER,
   Plane1RuntimeServer,
+  signHumanConfirmTicket,
   type Plane1AutomationJobsResponse,
   type Plane1BotsResponse,
   type Plane1DecisionsResponse,
@@ -1506,5 +1507,252 @@ describe('Plane1RuntimeServer — Live HTTP/SSE wiring & Red-Team P0/P1 Hardenin
     await adapter.onBrowserConfirmIrreversible('act_01', true);
     expect(confirmCalls).toBe(1);
     expect(adapter.getState().errorMessage).toContain('未获得独立人工确认凭据');
+  });
+
+  it('[P1-1 & P2] enforces single-use 60s action-bound HMAC tickets (blocks static token, replay across restart, cross-actionId reuse, expired, tampered) and parent PID watchdog', async () => {
+    const dataDir = createTempDir('p1-hmac-ticket-');
+    const sharedSecret = 'p1hcsec_test_out_of_band_secret_00112233445566778899aabbccddeeff';
+
+    const server1 = new Plane1RuntimeServer({
+      dataDir,
+      quotaCliRunner: deterministicQuotaCliRunner,
+      humanConfirmHmacSecret: sharedSecret,
+      requireSignedHumanTicket: true,
+      serveHostApp: true,
+    });
+    activeServers.push(server1);
+    const addr1 = await server1.start();
+
+    // Open local target & trigger NEEDS_HUMAN_CONFIRMATION to create pending action with real traceId
+    const targetUrl = `${addr1.url}/__local-browser-target?tag=hmac-ticket-test`;
+    const openRes = await fetch(`${addr1.url}/api/plane1/browser-ops/open_url`, {
+      method: 'POST',
+      headers: authHeaders(server1, { 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ sessionId: 'sess-ticket', url: targetUrl }),
+    });
+    expect(openRes.status).toBe(200);
+
+    const blockedRes = await fetch(`${addr1.url}/api/plane1/browser-ops/click`, {
+      method: 'POST',
+      headers: authHeaders(server1, { 'Content-Type': 'application/json' }),
+      body: JSON.stringify({
+        sessionId: 'sess-ticket',
+        selector: '#delete-prod-btn',
+        requireHumanConfirm: true,
+      }),
+    });
+    expect(blockedRes.status).toBe(409);
+    const blockedJson = (await blockedRes.json()) as { traceId: string };
+    const realActionId = blockedJson.traceId;
+    expect(realActionId.length).toBeGreaterThan(4);
+
+    // 1. Static humanConfirmToken MUST be rejected with 403 when requireSignedHumanTicket=true
+    const staticRejected = await fetch(
+      `${addr1.url}/api/plane1/browser-ops/issue_confirmation_receipt`,
+      {
+        method: 'POST',
+        headers: authHeaders(server1, {
+          'Content-Type': 'application/json',
+          [PLANE1_HUMAN_CONFIRM_TOKEN_HEADER]: server1.humanConfirmToken,
+        }),
+        body: JSON.stringify({
+          sessionId: 'sess-ticket',
+          actionId: realActionId,
+          humanConfirmed: true,
+        }),
+      },
+    );
+    expect(staticRejected.status).toBe(403);
+    expect(((await staticRejected.json()) as { code: string }).code).toBe(
+      'ERR_SIGNED_HUMAN_TICKET_REQUIRED',
+    );
+
+    // 2. Ticket signed for a DIFFERENT actionId -> 403 ERR_HUMAN_CONFIRM_TICKET_ACTION_ID_MISMATCH
+    const wrongActionTicket = signHumanConfirmTicket(sharedSecret, {
+      action: 'browser_irreversible',
+      actionId: 'different_action_id_999',
+      target: targetUrl,
+    });
+    const wrongActionRes = await fetch(
+      `${addr1.url}/api/plane1/browser-ops/issue_confirmation_receipt`,
+      {
+        method: 'POST',
+        headers: authHeaders(server1, {
+          'Content-Type': 'application/json',
+          [PLANE1_HUMAN_CONFIRM_TOKEN_HEADER]: wrongActionTicket,
+        }),
+        body: JSON.stringify({
+          sessionId: 'sess-ticket',
+          actionId: realActionId,
+          humanConfirmed: true,
+        }),
+      },
+    );
+    expect(wrongActionRes.status).toBe(403);
+    expect(((await wrongActionRes.json()) as { code: string }).code).toBe(
+      'ERR_HUMAN_CONFIRM_TICKET_ACTION_ID_MISMATCH',
+    );
+
+    // 3. Expired ticket (>60s old) -> 403 ERR_HUMAN_CONFIRM_TICKET_EXPIRED
+    const expiredTicket = signHumanConfirmTicket(sharedSecret, {
+      action: 'browser_irreversible',
+      actionId: realActionId,
+      target: targetUrl,
+      nowMs: Date.now() - 120_000,
+      ttlMs: 60_000,
+    });
+    const expiredRes = await fetch(
+      `${addr1.url}/api/plane1/browser-ops/issue_confirmation_receipt`,
+      {
+        method: 'POST',
+        headers: authHeaders(server1, {
+          'Content-Type': 'application/json',
+          [PLANE1_HUMAN_CONFIRM_TOKEN_HEADER]: expiredTicket,
+        }),
+        body: JSON.stringify({
+          sessionId: 'sess-ticket',
+          actionId: realActionId,
+          humanConfirmed: true,
+        }),
+      },
+    );
+    expect(expiredRes.status).toBe(403);
+    expect(((await expiredRes.json()) as { code: string }).code).toBe(
+      'ERR_HUMAN_CONFIRM_TICKET_EXPIRED',
+    );
+
+    // 4. Tampered signature -> 403 ERR_HUMAN_CONFIRM_TICKET_SIGNATURE
+    const validTicket = signHumanConfirmTicket(sharedSecret, {
+      action: 'browser_irreversible',
+      actionId: realActionId,
+      target: targetUrl,
+    });
+    const tamperedTicket = validTicket.slice(0, -1) + (validTicket.endsWith('0') ? '1' : '0');
+    const tamperedRes = await fetch(
+      `${addr1.url}/api/plane1/browser-ops/issue_confirmation_receipt`,
+      {
+        method: 'POST',
+        headers: authHeaders(server1, {
+          'Content-Type': 'application/json',
+          [PLANE1_HUMAN_CONFIRM_TOKEN_HEADER]: tamperedTicket,
+        }),
+        body: JSON.stringify({
+          sessionId: 'sess-ticket',
+          actionId: realActionId,
+          humanConfirmed: true,
+        }),
+      },
+    );
+    expect(tamperedRes.status).toBe(403);
+    expect(((await tamperedRes.json()) as { code: string }).code).toBe(
+      'ERR_HUMAN_CONFIRM_TICKET_SIGNATURE',
+    );
+
+    // 5. Valid single-use ticket succeeds ONCE (200)
+    const okRes = await fetch(
+      `${addr1.url}/api/plane1/browser-ops/issue_confirmation_receipt`,
+      {
+        method: 'POST',
+        headers: authHeaders(server1, {
+          'Content-Type': 'application/json',
+          [PLANE1_HUMAN_CONFIRM_TOKEN_HEADER]: validTicket,
+        }),
+        body: JSON.stringify({
+          sessionId: 'sess-ticket',
+          actionId: realActionId,
+          humanConfirmed: true,
+        }),
+      },
+    );
+    expect(okRes.status).toBe(200);
+
+    // 6. Replaying the exact same ticket -> 403 ERR_HUMAN_CONFIRM_TICKET_REPLAYED
+    const replayRes = await fetch(
+      `${addr1.url}/api/plane1/browser-ops/issue_confirmation_receipt`,
+      {
+        method: 'POST',
+        headers: authHeaders(server1, {
+          'Content-Type': 'application/json',
+          [PLANE1_HUMAN_CONFIRM_TOKEN_HEADER]: validTicket,
+        }),
+        body: JSON.stringify({
+          sessionId: 'sess-ticket',
+          actionId: realActionId,
+          targetUrl,
+          action: 'click',
+          selector: '#delete-prod-btn',
+          humanConfirmed: true,
+        }),
+      },
+    );
+    expect(replayRes.status).toBe(403);
+    expect(((await replayRes.json()) as { code: string }).code).toBe(
+      'ERR_HUMAN_CONFIRM_TICKET_REPLAYED',
+    );
+
+    // 7. Consumed ticket nonce persists across server restart -> STILL 403!
+    await server1.stop();
+    const server2 = new Plane1RuntimeServer({
+      dataDir,
+      quotaCliRunner: deterministicQuotaCliRunner,
+      humanConfirmHmacSecret: sharedSecret,
+      requireSignedHumanTicket: true,
+      serveHostApp: false,
+    });
+    activeServers.push(server2);
+    const addr2 = await server2.start();
+    const replayAfterRestart = await fetch(
+      `${addr2.url}/api/plane1/browser-ops/issue_confirmation_receipt`,
+      {
+        method: 'POST',
+        headers: authHeaders(server2, {
+          'Content-Type': 'application/json',
+          [PLANE1_HUMAN_CONFIRM_TOKEN_HEADER]: validTicket,
+        }),
+        body: JSON.stringify({
+          sessionId: 'sess-ticket',
+          actionId: realActionId,
+          targetUrl,
+          action: 'click',
+          selector: '#delete-prod-btn',
+          humanConfirmed: true,
+        }),
+      },
+    );
+    expect(replayAfterRestart.status).toBe(403);
+    expect(((await replayAfterRestart.json()) as { code: string }).code).toBe(
+      'ERR_HUMAN_CONFIRM_TICKET_REPLAYED',
+    );
+    await server2.stop();
+
+    // 8. P2 Parent PID watchdog: when host PID dies (SIGKILL), server stops & invokes onParentDead cleanly
+    const { spawn } = await import('node:child_process');
+    const dummyParent = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {
+      stdio: 'ignore',
+    });
+    const parentPid = dummyParent.pid!;
+    let watchdogFired = false;
+    const watchedServer = new Plane1RuntimeServer({
+      dataDir: createTempDir('p1-watchdog-'),
+      quotaCliRunner: deterministicQuotaCliRunner,
+      parentPid,
+      parentWatchdogIntervalMs: 120,
+      onParentDead: () => {
+        watchdogFired = true;
+      },
+      serveHostApp: false,
+    });
+    activeServers.push(watchedServer);
+    await watchedServer.start();
+
+    dummyParent.kill('SIGKILL');
+    await new Promise<void>((resolve) => dummyParent.once('exit', () => resolve()));
+
+    const deadline = Date.now() + 3_000;
+    while (!watchdogFired && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 40));
+    }
+    expect(watchdogFired).toBe(true);
+    expect(watchedServer.getAddress()).toBeNull();
   });
 });

@@ -1,13 +1,14 @@
 pub mod plane1_runtime;
 pub mod security;
 
-use plane1_runtime::{HumanConfirmTokenReceipt, Plane1BootstrapPayload, Plane1RuntimeManager};
+use plane1_runtime::{HumanConfirmTicketReceipt, Plane1BootstrapPayload, Plane1RuntimeManager};
 use security::{
     inspect_capabilities_manifest, reopen_and_verify_artifact_in_dir,
     save_verified_artifact_in_dir, validate_origin_url, validate_window_label,
     CapabilityAuditReport, SavedArtifactReceipt, SecurityError, VerifiedReopenReceipt,
 };
 use std::path::PathBuf;
+use std::sync::Arc;
 use tauri::{AppHandle, Manager, RunEvent, State, WebviewWindow};
 
 fn resolve_exports_dir(app: &AppHandle) -> Result<PathBuf, SecurityError> {
@@ -102,38 +103,59 @@ fn inspect_capabilities(
     inspect_capabilities_manifest(&exports_dir, &label, &origin, cfg!(debug_assertions))
 }
 
-/// Out-of-band bootstrap IPC: spawns/attaches local `127.0.0.1:0` `Plane1RuntimeServer`
-/// and returns `api_base_url` + `session_token` ONLY (strictly excludes `human_confirm_token`).
+/// Async out-of-band bootstrap IPC (never blocks the macOS main UI thread):
+/// spawns/attaches local `127.0.0.1:0` `Plane1RuntimeServer` and returns `api_base_url`
+/// + `session_token` ONLY (strictly excludes `human_confirm_hmac_secret`).
 #[tauri::command(rename_all = "snake_case")]
-fn get_plane1_bootstrap(
+async fn get_plane1_bootstrap(
     app: AppHandle,
     window: WebviewWindow,
-    runtime: State<'_, Plane1RuntimeManager>,
+    runtime: State<'_, Arc<Plane1RuntimeManager>>,
 ) -> Result<Plane1BootstrapPayload, SecurityError> {
     verify_caller_context(&window)?;
     let data_dir = resolve_plane1_data_dir(&app)?;
-    runtime.ensure_started(&data_dir)
+    let mgr = Arc::clone(runtime.inner());
+    tauri::async_runtime::spawn_blocking(move || mgr.ensure_started(&data_dir))
+        .await
+        .map_err(|err| {
+            SecurityError::new(
+                "RUNTIME_TASK_JOIN_ERROR",
+                format!("Failed to join Plane 1 bootstrap worker task: {}", err),
+            )
+        })?
 }
 
-/// Independent high-risk human confirmation IPC (strictly separate from `get_plane1_bootstrap`).
-/// Releases `human_confirm_token` ONLY after explicit operator confirmation for allowed actions.
+/// Independent high-risk human confirmation IPC (P1-1):
+/// Zero renderer boolean trust (`operator_confirmed` removed). Triggers a blocking OS-native
+/// macOS confirmation dialog off the WebView and mints a single-use 60s HMAC-SHA256 ticket
+/// bound to exact `(action, action_id, target)` ONLY if the human operator clicks confirm.
 #[tauri::command(rename_all = "snake_case")]
-fn confirm_human_action(
+async fn confirm_human_action(
     window: WebviewWindow,
-    runtime: State<'_, Plane1RuntimeManager>,
+    runtime: State<'_, Arc<Plane1RuntimeManager>>,
     action: String,
     action_id: String,
     summary: String,
-    operator_confirmed: bool,
-) -> Result<HumanConfirmTokenReceipt, SecurityError> {
+    target: String,
+) -> Result<HumanConfirmTicketReceipt, SecurityError> {
     verify_caller_context(&window)?;
-    runtime.confirm_human_action(&action, &action_id, &summary, operator_confirmed)
+    let mgr = Arc::clone(runtime.inner());
+    tauri::async_runtime::spawn_blocking(move || {
+        mgr.confirm_human_action_native(&action, &action_id, &summary, &target)
+    })
+    .await
+    .map_err(|err| {
+        SecurityError::new(
+            "CONFIRM_TASK_JOIN_ERROR",
+            format!("Failed to join native confirmation dialog task: {}", err),
+        )
+    })?
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let app = tauri::Builder::default()
-        .manage(Plane1RuntimeManager::new())
+        .manage(Arc::new(Plane1RuntimeManager::new()))
         .setup(|app| {
             // Optional static view selection for deterministic F04/F05/cockpit local verification.
             if let Ok(view) = std::env::var("OPCORBIT_START_VIEW") {
@@ -165,7 +187,7 @@ pub fn run() {
 
     app.run(|app_handle, event| {
         if matches!(event, RunEvent::Exit | RunEvent::ExitRequested { .. }) {
-            let runtime = app_handle.state::<Plane1RuntimeManager>();
+            let runtime = app_handle.state::<Arc<Plane1RuntimeManager>>();
             runtime.shutdown();
         }
     });

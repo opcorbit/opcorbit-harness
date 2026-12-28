@@ -22,7 +22,7 @@ pub const ALLOWED_COMMANDS: &[&str] = &[
 pub const ALLOWED_EXTENSIONS: &[&str] = &["md", "txt", "json", "html", "csv"];
 pub const BINDINGS_SUBDIR: &str = ".f04-bindings";
 pub const BINDING_SCHEMA_VERSION: u32 = 1;
-pub const DECLARED_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' blob:; font-src 'self'; connect-src 'self' http://127.0.0.1:* http://localhost:* https:; object-src 'none'; media-src 'none'; frame-src 'none'; child-src 'none'; worker-src 'none'; manifest-src 'self'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'";
+pub const DECLARED_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' blob:; font-src 'self'; connect-src 'self' http://127.0.0.1:* http://localhost:*; object-src 'none'; media-src 'none'; frame-src 'none'; child-src 'none'; worker-src 'none'; manifest-src 'self'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SecurityError {
@@ -1424,14 +1424,17 @@ mod tests {
             .map(str::trim)
             .find(|d| d.starts_with("connect-src "))
             .expect("explicit connect-src required");
+        assert!(
+            !connect_src.contains("https:"),
+            "connect-src must stay loopback-only without broad https: exfiltration channel"
+        );
         for token in connect_src.split_whitespace().skip(1) {
             let allowed = token == "'self'"
                 || token == "http://127.0.0.1:*"
-                || token == "http://localhost:*"
-                || token == "https:";
+                || token == "http://localhost:*";
             assert!(
                 allowed,
-                "connect-src must only permit explicit loopback or HTTPS origins, found: {}",
+                "connect-src must only permit strict loopback origins, found: {}",
                 token
             );
         }

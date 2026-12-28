@@ -57,11 +57,6 @@ import { InternalSelfUseBanner } from './components/InternalSelfUseBanner';
 
 type GovernanceDrawerKind = 'none' | 'f04' | 'f05';
 
-interface PendingHumanConfirmDialogState {
-  readonly context: Plane1HumanConfirmContext;
-  readonly resolve: (token: string | null) => void;
-}
-
 function parseInitialDrawer(): {
   drawer: GovernanceDrawerKind;
   autoRunF04: boolean;
@@ -97,12 +92,6 @@ export function App() {
     string | null
   >(null);
   const [plane1RetryNonce, setPlane1RetryNonce] = useState<number>(0);
-  const [pendingHumanConfirm, setPendingHumanConfirm] =
-    useState<PendingHumanConfirmDialogState | null>(null);
-  const [humanConfirmBusy, setHumanConfirmBusy] = useState<boolean>(false);
-  const [humanConfirmError, setHumanConfirmError] = useState<string | null>(
-    null,
-  );
 
   // Wave 0 Governance, BYOS Mode, Theme & F04/F05/C01 Session Guards
   const [executionMode, setExecutionMode] = useState<ExecutionMode>(
@@ -580,48 +569,28 @@ export function App() {
     }
   };
 
-  // Independent high-risk human confirmation gate (P2-3: strictly separate from sessionToken!)
+  // P1-1: Independent high-risk human confirmation delegated strictly to native OS dialog IPC
+  // (zero renderer boolean trust; returns single-use 60s action-bound HMAC-SHA256 ticket).
   const requestHumanConfirmToken = useCallback(
-    (context: Plane1HumanConfirmContext): Promise<string | null> => {
-      return new Promise<string | null>((resolve) => {
-        setHumanConfirmError(null);
-        setPendingHumanConfirm({ context, resolve });
-      });
+    async (context: Plane1HumanConfirmContext): Promise<string | null> => {
+      try {
+        const receipt = await confirmHumanAction({
+          action: context.action,
+          actionId: context.actionId,
+          summary: context.summary ?? context.actionId,
+          target: context.target ?? context.sessionId,
+        });
+        return receipt.approved ? receipt.human_confirm_ticket : null;
+      } catch (err) {
+        const normalized = normalizeSecurityError(err);
+        setAuthBanner(
+          `高危人工确认未通过（${normalized.code}）：${normalized.message}`,
+        );
+        return null;
+      }
     },
     [],
   );
-
-  const handleApproveHumanConfirmModal = async () => {
-    if (!pendingHumanConfirm) return;
-    setHumanConfirmBusy(true);
-    setHumanConfirmError(null);
-    try {
-      const receipt = await confirmHumanAction({
-        action: pendingHumanConfirm.context.action,
-        actionId: pendingHumanConfirm.context.actionId,
-        summary:
-          pendingHumanConfirm.context.summary ??
-          pendingHumanConfirm.context.actionId,
-        operatorConfirmed: true,
-      });
-      const done = pendingHumanConfirm.resolve;
-      setPendingHumanConfirm(null);
-      done(receipt.human_confirm_token);
-    } catch (err) {
-      const normalized = normalizeSecurityError(err);
-      setHumanConfirmError(`${normalized.code}: ${normalized.message}`);
-    } finally {
-      setHumanConfirmBusy(false);
-    }
-  };
-
-  const handleCancelHumanConfirmModal = () => {
-    if (!pendingHumanConfirm) return;
-    const done = pendingHumanConfirm.resolve;
-    setPendingHumanConfirm(null);
-    setHumanConfirmError(null);
-    done(null);
-  };
 
   const bootstrapConfig = useMemo<Plane1HostBootstrapConfig | null>(() => {
     if (!plane1Bootstrap) return null;
@@ -1079,59 +1048,6 @@ export function App() {
                 </button>
               </div>
             </form>
-          </div>
-        </div>
-      )}
-
-      {/* Independent High-Risk Human Confirmation Dialog (P2-3: isolated from sessionToken) */}
-      {pendingHumanConfirm && (
-        <div
-          className="desktop-overlay-backdrop"
-          role="alertdialog"
-          aria-modal="true"
-          aria-label="高危不可逆操作独立人工确认"
-          data-testid="desktop-human-confirm-modal"
-        >
-          <div className="desktop-modal-card">
-            <div className="desktop-overlay-header">
-              <strong>高危不可逆操作 · 独立人工确认（Tauri IPC 隔离凭据）</strong>
-            </div>
-            <div className="stack" style={{ padding: 16 }}>
-              <p>
-                操作类型：<code>{pendingHumanConfirm.context.action}</code> · 编号：
-                <code>{pendingHumanConfirm.context.actionId}</code>
-              </p>
-              <div className="notice warn">
-                <ShieldAlert size={16} aria-hidden="true" />
-                <span>
-                  {pendingHumanConfirm.context.summary ??
-                    '即将签发一次性人工确认凭据，此凭据与普通会话令牌完全隔离。'}
-                </span>
-              </div>
-              {humanConfirmError && (
-                <div className="notice bad">{humanConfirmError}</div>
-              )}
-              <div className="h" style={{ justifyContent: 'flex-end', gap: 8 }}>
-                <button
-                  type="button"
-                  className="btn"
-                  disabled={humanConfirmBusy}
-                  onClick={handleCancelHumanConfirmModal}
-                  data-testid="desktop-human-confirm-cancel-btn"
-                >
-                  拒绝并取消
-                </button>
-                <button
-                  type="button"
-                  className="btn danger"
-                  disabled={humanConfirmBusy}
-                  onClick={() => void handleApproveHumanConfirmModal()}
-                  data-testid="desktop-human-confirm-approve-btn"
-                >
-                  {humanConfirmBusy ? '正在签发…' : '人工明确确认并授权本次操作'}
-                </button>
-              </div>
-            </div>
           </div>
         </div>
       )}

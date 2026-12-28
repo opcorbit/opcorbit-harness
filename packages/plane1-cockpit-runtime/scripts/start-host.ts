@@ -46,12 +46,30 @@ async function main(): Promise<void> {
     gitAllowedBaseDirs.push(path.resolve(dataDir));
   }
 
+  const rawParentPid = process.env.OPCORBIT_PARENT_PID;
+  const parsedParentPid =
+    rawParentPid && /^\d+$/.test(rawParentPid.trim())
+      ? Number(rawParentPid.trim())
+      : undefined;
+  const parentPid =
+    parsedParentPid && Number.isInteger(parsedParentPid) && parsedParentPid > 1
+      ? parsedParentPid
+      : undefined;
+
   const server = new Plane1RuntimeServer({
     host: '127.0.0.1',
     port,
     dataDir,
     sessionToken: process.env.PLANE1_SESSION_TOKEN || undefined,
     humanConfirmToken: process.env.PLANE1_HUMAN_CONFIRM_TOKEN || undefined,
+    humanConfirmHmacSecret:
+      process.env.PLANE1_HUMAN_CONFIRM_HMAC_SECRET || undefined,
+    requireSignedHumanTicket:
+      process.env.PLANE1_REQUIRE_SIGNED_HUMAN_TICKET === '1',
+    parentPid,
+    onParentDead: () => {
+      process.exit(0);
+    },
     allowedOrigins,
     gitAllowedBaseDirs:
       gitAllowedBaseDirs.length > 0 ? gitAllowedBaseDirs : undefined,
