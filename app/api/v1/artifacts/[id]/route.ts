@@ -4,7 +4,9 @@ import {
   apiSuccessResponse,
   buildDefaultMeta,
   createRequestId,
+  ensureCoreStateHydratedFromPg,
   getRuntimeState,
+  persistArtifactReceiptToPg,
   requireAuthContext,
 } from '@/http';
 import { getArtifactVault, type FetchArtifactAction } from '@/artifacts';
@@ -25,6 +27,7 @@ export async function GET(
 ) {
   const requestId = createRequestId(request);
   const runtime = getRuntimeState();
+  await ensureCoreStateHydratedFromPg(runtime);
   const auth = requireAuthContext(request, requestId, runtime);
   if (!auth.ok) return auth.response;
 
@@ -103,6 +106,8 @@ export async function GET(
       requestId,
     });
   }
+
+  await persistArtifactReceiptToPg(runtime, result.receipt);
 
   return apiSuccessResponse({
     requestId,

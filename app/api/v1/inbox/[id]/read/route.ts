@@ -1,14 +1,19 @@
 import { NextResponse } from 'next/server';
+import { ControlRevocationError } from '@/control-plane/epoch-memory';
 import {
+  CorePersistenceUnavailableError,
   apiErrorResponse,
   apiSuccessResponse,
   buildDefaultMeta,
   computeCanonicalParamsHash,
   createRequestId,
+  ensureCoreStateHydratedFromPg,
   extractIdempotencyKey,
   extractOperationId,
   getRuntimeState,
   parseIfMatchVersion,
+  persistIdempotencyToPg,
+  persistInboxItemToPg,
   requireAuthContext,
   uniformNotFoundResponse,
 } from '@/http';
@@ -25,6 +30,7 @@ export async function POST(
 ) {
   const requestId = createRequestId(request);
   const runtime = getRuntimeState();
+  await ensureCoreStateHydratedFromPg(runtime);
   const auth = requireAuthContext(request, requestId, runtime);
   if (!auth.ok) return auth.response;
 
@@ -108,9 +114,42 @@ export async function POST(
     );
   }
 
+  // C01 fail-closed check before mutating read state
+  try {
+    runtime.assertMutationAllowedSync(actor.tenantId, null);
+  } catch (err) {
+    if (err instanceof ControlRevocationError) {
+      return apiErrorResponse({
+        status: 409,
+        code: 'CONTROL_EPOCH_STALE',
+        message: err.message,
+        requestId,
+        operationId,
+        clearClientCache: true,
+      });
+    }
+    throw err;
+  }
+
   const updated = runtime.markInboxRead(actor, id);
   if (!updated) {
     return uniformNotFoundResponse(requestId);
+  }
+
+  const readAt = new Date().toISOString();
+  try {
+    await persistInboxItemToPg(runtime, updated, readAt);
+  } catch (err) {
+    if (err instanceof CorePersistenceUnavailableError) {
+      return apiErrorResponse({
+        status: 503,
+        code: 'CHANNEL_UNAVAILABLE_NO_FALLBACK',
+        message: err.message,
+        requestId,
+        operationId,
+      });
+    }
+    throw err;
   }
 
   const response = apiSuccessResponse({
@@ -125,26 +164,34 @@ export async function POST(
       blockingReasons: ['read_does_not_close_or_sign_approval'],
     }),
     data: {
-      item: updated,
+      item: {
+        ...updated,
+        approvalSigned: false,
+      },
       readDoesNotClose: true,
-      closed: updated.closed,
-      approvalSigned: updated.approvalSigned,
+      closed: false,
+      approvalSigned: false,
+      persistedAt: readAt,
     },
   });
 
   const cloned = (await response.clone().json()) as Record<string, unknown>;
-  runtime.recordIdempotency({
+  const idemRec = {
     tenantId: actor.tenantId,
     actorId: actor.actorId,
     scope,
     idempotencyKey,
     operationId,
     paramsHash,
+    expectedVersion: ifMatch.version,
+    outcomeStatus: 'completed' as const,
     status: 200,
     body: cloned,
     etagVersion: updated.sourceVersion,
-    createdAt: new Date().toISOString(),
-  });
+    createdAt: readAt,
+  };
+  runtime.recordIdempotency(idemRec);
+  await persistIdempotencyToPg(runtime, idemRec);
 
   return response;
 }

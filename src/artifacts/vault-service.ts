@@ -24,6 +24,10 @@ export interface StoredArtifactEntry {
   record: ArtifactRecord;
   bytes: Uint8Array;
   visibleToOperator: boolean;
+  /** Server-persisted release/control epoch at artifact registration/save time (F04). */
+  originalReleaseEpoch: number;
+  controlEpoch: number;
+  sessionId: string | null;
   supersededByArtifactId: string | null;
   revokedAt: string | null;
   revocationReason: string | null;
@@ -38,6 +42,8 @@ export interface DownloadReceiptRecord {
   requestedByActorId: string;
   serverReleasedSha256: string;
   byteLength: number;
+  originalReleaseEpoch: number;
+  sessionId: string | null;
   serverReceiptOnlyDoesNotProveLocalSave: true;
   issuedAt: string;
 }
@@ -49,10 +55,13 @@ export interface StoreImmutableArtifactInput {
   opportunityId: string;
   releaseId: string;
   artifactKind: ArtifactRecord['artifactKind'];
-  version: number;
+  version?: number;
   content: string | Uint8Array;
   evidenceVersion: number;
   policyEpoch: number;
+  originalReleaseEpoch?: number;
+  controlEpoch?: number;
+  sessionId?: string | null;
   approvalStatus: ArtifactRecord['approvalStatus'];
   visibleToOperator?: boolean;
   createdAt?: string;
@@ -97,15 +106,26 @@ export interface VerifyReopenedBytesInput {
   actor: Actor;
   artifactId: string;
   releaseId: string;
-  serverReleaseReceiptId: string;
+  serverReleaseReceiptId?: string;
   reopenedBytes: Uint8Array | string;
+  /**
+   * Authoritative current server C01 control/release epoch (NEVER copied from client!).
+   * Verified strictly against server-persisted `entry.originalReleaseEpoch`.
+   */
+  currentControlEpoch?: number;
+  /** Optional server-side check for whether the artifact's originating session or caller session was revoked. */
+  isSessionRevoked?: (sessionId: string) => boolean;
+  callerSessionId?: string | null;
   verifiedAt?: string;
 }
 
 export type VerifyReopenedBytesResult =
   | {
       ok: true;
-      verification: LocalFileReopenVerification;
+      verification: LocalFileReopenVerification & {
+        originalReleaseEpoch?: number;
+        currentControlEpoch?: number;
+      };
     }
   | {
       ok: false;
@@ -120,6 +140,7 @@ export type VerifyReopenedBytesResult =
       code:
         | 'RECEIPT_NOT_FOUND_OR_MISMATCH'
         | 'ARTIFACT_REVOKED_OR_SUPERSEDED'
+        | 'CONTROL_EPOCH_REVOKED'
         | 'EPOCH_OR_VERSION_STALE'
         | 'EMPTY_REOPENED_FILE'
         | 'SOURCE_UNREADABLE_FROZEN';
@@ -148,6 +169,9 @@ function buildDummyArtifactEntry(): StoredArtifactEntry {
     },
     bytes,
     visibleToOperator: false,
+    originalReleaseEpoch: 1,
+    controlEpoch: 1,
+    sessionId: null,
     supersededByArtifactId: null,
     revokedAt: null,
     revocationReason: null,
@@ -233,6 +257,9 @@ export class ArtifactVaultService {
           record,
           bytes,
           visibleToOperator: art.visibleToOperator,
+          originalReleaseEpoch: 1,
+          controlEpoch: 1,
+          sessionId: null,
           supersededByArtifactId: null,
           revokedAt: null,
           revocationReason: null,
@@ -268,9 +295,20 @@ export class ArtifactVaultService {
    * Overwriting an existing artifactId is strictly forbidden.
    */
   storeImmutableArtifact(input: StoreImmutableArtifactInput): StoreArtifactResult {
+    let resolvedVersion = input.version;
+    if (resolvedVersion === undefined) {
+      let maxVersion = 0;
+      for (const existing of this.entries.values()) {
+        if (existing.record.releaseId === input.releaseId) {
+          maxVersion = Math.max(maxVersion, existing.record.version);
+        }
+      }
+      resolvedVersion = maxVersion + 1;
+    }
+
     const artifactId =
       input.artifactId ??
-      `art_${input.opportunityId.replace(/^opp_/, '')}_v${input.version}_${randomUUID().replace(/-/g, '').slice(0, 8)}`;
+      `art_${input.opportunityId.replace(/^opp_/, '')}_v${resolvedVersion}_${randomUUID().replace(/-/g, '').slice(0, 8)}`;
 
     if (this.entries.has(artifactId)) {
       return {
@@ -301,7 +339,7 @@ export class ArtifactVaultService {
       opportunityId: input.opportunityId,
       releaseId: input.releaseId,
       artifactKind: input.artifactKind,
-      version: input.version,
+      version: resolvedVersion,
       sha256Digest,
       byteLength: rawBytes.byteLength,
       storageZone: 'isolated_immutable_vault',
@@ -321,10 +359,16 @@ export class ArtifactVaultService {
       };
     }
 
+    const originalReleaseEpoch = input.originalReleaseEpoch ?? input.controlEpoch ?? 1;
+    const controlEpoch = input.controlEpoch ?? originalReleaseEpoch;
+
     this.entries.set(artifactId, {
       record: parsed.data,
       bytes: new Uint8Array(rawBytes),
       visibleToOperator: input.visibleToOperator ?? true,
+      originalReleaseEpoch,
+      controlEpoch,
+      sessionId: input.sessionId ?? null,
       supersededByArtifactId: null,
       revokedAt: null,
       revocationReason: null,
@@ -334,6 +378,172 @@ export class ArtifactVaultService {
       ok: true,
       record: structuredClone(parsed.data),
     };
+  }
+
+  /**
+   * Registers an F04 immutable artifact with server-persisted `originalReleaseEpoch`,
+   * immutable bytes/SHA-256, and an initial server release receipt.
+   */
+  registerF04Artifact(params: {
+    actor: Actor;
+    artifactId?: string;
+    projectId: string;
+    opportunityId: string;
+    releaseId: string;
+    artifactKind?: ArtifactRecord['artifactKind'];
+    content: string | Uint8Array;
+    originalReleaseEpoch: number;
+    sessionId?: string | null;
+    visibleToOperator?: boolean;
+    now?: string;
+  }):
+    | {
+        ok: true;
+        entry: StoredArtifactEntry;
+        receipt: DownloadReceiptRecord;
+      }
+    | {
+        ok: false;
+        status: 403 | 404 | 409 | 422;
+        code: string;
+        message: string;
+      } {
+    const opp = this.releaseStore.opportunities.get(params.opportunityId);
+    if (
+      !opp ||
+      opp.tenantId !== params.actor.tenantId ||
+      opp.projectId !== params.projectId ||
+      !this.releaseStore.canActorAccessOpportunity(params.actor, opp)
+    ) {
+      return {
+        ok: false,
+        status: 404,
+        code: 'RESOURCE_NOT_FOUND',
+        message: 'Resource not found',
+      };
+    }
+
+    const managedRel = this.releaseStore.releases.get(params.releaseId);
+    if (
+      !managedRel ||
+      managedRel.record.tenantId !== params.actor.tenantId ||
+      managedRel.record.projectId !== params.projectId ||
+      managedRel.record.opportunityId !== params.opportunityId
+    ) {
+      return {
+        ok: false,
+        status: 404,
+        code: 'RESOURCE_NOT_FOUND',
+        message: 'Resource not found',
+      };
+    }
+
+    if (managedRel.record.status !== 'active') {
+      return {
+        ok: false,
+        status: 409,
+        code: 'RELEASE_INVALID_OR_EXPIRED',
+        message: `关联放行许可 ${params.releaseId} 已失效或已撤销，禁止登记不可变工件`,
+      };
+    }
+
+    const now = params.now ?? new Date().toISOString();
+    if (Date.parse(now) >= Date.parse(managedRel.record.expiresAt)) {
+      return {
+        ok: false,
+        status: 409,
+        code: 'RELEASE_INVALID_OR_EXPIRED',
+        message: `关联放行许可 ${params.releaseId} 已过期`,
+      };
+    }
+
+    const stored = this.storeImmutableArtifact({
+      artifactId: params.artifactId,
+      tenantId: params.actor.tenantId,
+      projectId: params.projectId,
+      opportunityId: params.opportunityId,
+      releaseId: params.releaseId,
+      artifactKind: params.artifactKind ?? 'brand_onepager_04',
+      content: params.content,
+      evidenceVersion: opp.evidenceVersion,
+      policyEpoch: opp.policyEpoch,
+      originalReleaseEpoch: params.originalReleaseEpoch,
+      controlEpoch: params.originalReleaseEpoch,
+      sessionId: params.sessionId ?? null,
+      approvalStatus: 'approved_internal_only',
+      visibleToOperator: params.visibleToOperator ?? true,
+      createdAt: now,
+    });
+
+    if (!stored.ok) {
+      return {
+        ok: false,
+        status: stored.code === 'ARTIFACT_IMMUTABLE' ? 409 : 422,
+        code: stored.code,
+        message: stored.message,
+      };
+    }
+
+    const entry = this.entries.get(stored.record.artifactId)!;
+    const serverReleaseReceiptId = `rcpt_${randomUUID().replace(/-/g, '').slice(0, 14)}`;
+    const receipt: DownloadReceiptRecord = {
+      serverReleaseReceiptId,
+      artifactId: stored.record.artifactId,
+      releaseId: params.releaseId,
+      tenantId: params.actor.tenantId,
+      projectId: params.projectId,
+      requestedByActorId: params.actor.actorId,
+      serverReleasedSha256: stored.record.sha256Digest,
+      byteLength: stored.record.byteLength,
+      originalReleaseEpoch: params.originalReleaseEpoch,
+      sessionId: params.sessionId ?? null,
+      serverReceiptOnlyDoesNotProveLocalSave: true,
+      issuedAt: now,
+    };
+    this.receipts.set(serverReleaseReceiptId, receipt);
+
+    return {
+      ok: true,
+      entry: {
+        ...entry,
+        record: structuredClone(entry.record),
+        bytes: new Uint8Array(entry.bytes),
+      },
+      receipt: structuredClone(receipt),
+    };
+  }
+
+  getEntrySnapshot(artifactId: string): StoredArtifactEntry | null {
+    const entry = this.entries.get(artifactId);
+    if (!entry) return null;
+    return {
+      ...entry,
+      record: structuredClone(entry.record),
+      bytes: new Uint8Array(entry.bytes),
+    };
+  }
+
+  hydrateFromPersisted(
+    entries: readonly StoredArtifactEntry[],
+    receipts: readonly DownloadReceiptRecord[],
+  ): void {
+    for (const entry of entries) {
+      const existing = this.entries.get(entry.record.artifactId);
+      const effectiveBytes =
+        entry.bytes.byteLength > 0
+          ? new Uint8Array(entry.bytes)
+          : existing
+            ? new Uint8Array(existing.bytes)
+            : new Uint8Array(0);
+      this.entries.set(entry.record.artifactId, {
+        ...entry,
+        record: structuredClone(entry.record),
+        bytes: effectiveBytes,
+      });
+    }
+    for (const receipt of receipts) {
+      this.receipts.set(receipt.serverReleaseReceiptId, structuredClone(receipt));
+    }
   }
 
   /**
@@ -521,6 +731,8 @@ export class ArtifactVaultService {
       requestedByActorId: params.actor.actorId,
       serverReleasedSha256: actualDigest,
       byteLength: entry.bytes.byteLength,
+      originalReleaseEpoch: entry.originalReleaseEpoch,
+      sessionId: entry.sessionId,
       serverReceiptOnlyDoesNotProveLocalSave: true,
       issuedAt: now,
     };
@@ -605,18 +817,108 @@ export class ArtifactVaultService {
       };
     }
 
-    const receipt = this.receipts.get(input.serverReleaseReceiptId);
+    // F04 Real Backing Release Verification (must still be active and non-expired)
+    const managedRelease = this.releaseStore.releases.get(rec.releaseId);
+    if (!managedRelease || managedRelease.record.status !== 'active') {
+      return {
+        ok: false,
+        status: 410,
+        code: 'ARTIFACT_REVOKED_OR_SUPERSEDED',
+        message: `关联放行许可 ${rec.releaseId} 已失效或已撤销，禁止重开核验`,
+      };
+    }
+    if (Date.parse(now) >= Date.parse(managedRelease.record.expiresAt)) {
+      return {
+        ok: false,
+        status: 410,
+        code: 'ARTIFACT_REVOKED_OR_SUPERSEDED',
+        message: `关联放行许可 ${rec.releaseId} 已过有效期，禁止重开核验`,
+      };
+    }
+
+    // F04 Real C01 Epoch & Session Revocation Check (NEVER self-compare currentReleaseEpoch!)
     if (
-      !receipt ||
-      receipt.artifactId !== input.artifactId ||
-      receipt.releaseId !== input.releaseId ||
-      receipt.requestedByActorId !== input.actor.actorId
+      input.currentControlEpoch !== undefined &&
+      input.currentControlEpoch > entry.originalReleaseEpoch
     ) {
+      return {
+        ok: false,
+        status: 410,
+        code: 'CONTROL_EPOCH_REVOKED',
+        message: `C01 撤权纪元已推进（当前纪元 ${input.currentControlEpoch} > 工件原始发行纪元 ${entry.originalReleaseEpoch}），旧工件禁止重开通过`,
+      };
+    }
+
+    if (input.isSessionRevoked) {
+      if (entry.sessionId && input.isSessionRevoked(entry.sessionId)) {
+        return {
+          ok: false,
+          status: 410,
+          code: 'CONTROL_EPOCH_REVOKED',
+          message: `工件关联签发会话 ${entry.sessionId} 已撤权，禁止重开通过`,
+        };
+      }
+      if (
+        input.callerSessionId &&
+        input.isSessionRevoked(input.callerSessionId)
+      ) {
+        return {
+          ok: false,
+          status: 410,
+          code: 'CONTROL_EPOCH_REVOKED',
+          message: '当前会话已撤权，禁止重开通过',
+        };
+      }
+    }
+
+    let expectedSha256 = rec.sha256Digest;
+    let resolvedReceiptId = input.serverReleaseReceiptId ?? `rcpt_vault_${rec.artifactId}`;
+    if (input.serverReleaseReceiptId) {
+      const receipt = this.receipts.get(input.serverReleaseReceiptId);
+      if (
+        !receipt ||
+        receipt.artifactId !== input.artifactId ||
+        receipt.releaseId !== input.releaseId ||
+        receipt.requestedByActorId !== input.actor.actorId
+      ) {
+        return {
+          ok: false,
+          status: 422,
+          code: 'RECEIPT_NOT_FOUND_OR_MISMATCH',
+          message: '未找到匹配的服务端放行回执，无法核验重开文件',
+        };
+      }
+      if (
+        input.currentControlEpoch !== undefined &&
+        input.currentControlEpoch > receipt.originalReleaseEpoch
+      ) {
+        return {
+          ok: false,
+          status: 410,
+          code: 'CONTROL_EPOCH_REVOKED',
+          message: `回执原始发行纪元 (${receipt.originalReleaseEpoch}) 已落后于当前 C01 撤权纪元 (${input.currentControlEpoch})`,
+        };
+      }
+      if (
+        receipt.sessionId &&
+        input.isSessionRevoked &&
+        input.isSessionRevoked(receipt.sessionId)
+      ) {
+        return {
+          ok: false,
+          status: 410,
+          code: 'CONTROL_EPOCH_REVOKED',
+          message: `回执关联会话 ${receipt.sessionId} 已撤权`,
+        };
+      }
+      expectedSha256 = receipt.serverReleasedSha256;
+      resolvedReceiptId = receipt.serverReleaseReceiptId;
+    } else if (rec.releaseId !== input.releaseId) {
       return {
         ok: false,
         status: 422,
         code: 'RECEIPT_NOT_FOUND_OR_MISMATCH',
-        message: '未找到匹配的服务端放行回执，无法核验重开文件',
+        message: '提交的 releaseId 与服务端持久化不可变工件记录不匹配',
       };
     }
 
@@ -635,16 +937,15 @@ export class ArtifactVaultService {
     }
 
     const reopenedLocalSha256 = sha256Bytes(bytes);
-    const verified = constantTimeSha256Equals(
-      reopenedLocalSha256,
-      receipt.serverReleasedSha256,
-    );
+    const verified =
+      constantTimeSha256Equals(reopenedLocalSha256, expectedSha256) &&
+      constantTimeSha256Equals(reopenedLocalSha256, rec.sha256Digest);
 
     const verification = LocalFileReopenVerificationSchema.parse({
       artifactId: rec.artifactId,
       releaseId: rec.releaseId,
-      serverReleaseReceiptId: receipt.serverReleaseReceiptId,
-      serverReleasedSha256: receipt.serverReleasedSha256,
+      serverReleaseReceiptId: resolvedReceiptId,
+      serverReleasedSha256: expectedSha256,
       reopenedLocalSha256,
       reopenedByteLength: bytes.byteLength,
       serverReceiptOnlyDoesNotProveLocalSave: true,
@@ -654,7 +955,11 @@ export class ArtifactVaultService {
 
     return {
       ok: true,
-      verification,
+      verification: {
+        ...verification,
+        originalReleaseEpoch: entry.originalReleaseEpoch,
+        currentControlEpoch: input.currentControlEpoch ?? entry.controlEpoch,
+      },
     };
   }
 

@@ -11,9 +11,11 @@ import {
   apiSuccessResponse,
   buildDefaultMeta,
   createRequestId,
+  ensureCoreStateHydratedFromPg,
   extractIdempotencyKey,
   getRuntimeState,
   parseIfMatchVersion,
+  persistSessionToPg,
   requireAuthContext,
 } from '@/http';
 import { idempotencyKeyRequiredResponse } from '@/http/errors';
@@ -50,6 +52,7 @@ const SwitchExecutionModeBodySchema = z.object({
 export async function GET(request: Request) {
   const requestId = createRequestId(request);
   const runtime = getRuntimeState();
+  await ensureCoreStateHydratedFromPg(runtime);
   const auth = requireAuthContext(request, requestId, runtime);
   if (!auth.ok) return auth.response;
 
@@ -82,6 +85,7 @@ export async function GET(request: Request) {
 export async function POST(request: Request) {
   const requestId = createRequestId(request);
   const runtime = getRuntimeState();
+  await ensureCoreStateHydratedFromPg(runtime);
   const secureCookie = isHttpsRequest(request);
 
   let rawBody: unknown;
@@ -172,6 +176,12 @@ export async function POST(request: Request) {
           clearClientCache: true,
         });
       }
+
+      await persistSessionToPg(
+        runtime,
+        switched.session,
+        switched.executionMode,
+      );
 
       const sessionToken = signSessionBearerToken(
         {
@@ -309,6 +319,8 @@ export async function POST(request: Request) {
     });
   }
 
+  await persistSessionToPg(runtime, session, null);
+
   const sessionToken = signSessionBearerToken(
     {
       sessionId: session.sessionId,
@@ -364,6 +376,7 @@ export async function POST(request: Request) {
 export async function DELETE(request: Request) {
   const requestId = createRequestId(request);
   const runtime = getRuntimeState();
+  await ensureCoreStateHydratedFromPg(runtime);
   const auth = requireAuthContext(request, requestId, runtime);
   if (!auth.ok) return auth.response;
 
@@ -389,6 +402,13 @@ export async function DELETE(request: Request) {
     });
   }
   const revoked = session ? runtime.revokeSession(session.sessionId) : null;
+  if (revoked) {
+    await persistSessionToPg(
+      runtime,
+      revoked,
+      runtime.getExplicitSessionAuthorizedExecutionMode(revoked.sessionId),
+    );
+  }
   if (revoked?.sessionId) {
     // P0-2: Notify out-of-loop control plane of session logout immediately
     await notifyControlPlaneSessionLogout(revoked.sessionId);

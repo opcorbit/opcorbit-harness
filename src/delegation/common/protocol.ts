@@ -7,6 +7,7 @@ import {
   ExecutionAuditMetadataSchema,
   ExecutionModePolicySchema,
   INTERNAL_SELF_USE_NOTICE,
+  type Actor,
   type ExecutionAuditMetadata,
   type ExecutionMode,
 } from '@contracts/identity';
@@ -23,6 +24,185 @@ import {
 } from './egress-proxy';
 
 export type ByosClientKind = 'agy' | 'codex';
+
+export type ByosChannelAction = 'preselect' | 'execute_turn' | 'execute_rerun';
+
+/**
+ * Wave 0 -> Wave 1 (R1-01) BYOS Channel Policy Abstraction.
+ *
+ * Isolates per-client execution policy, role authorization, and Wave 1 unlock
+ * requirements cleanly from transport execution so:
+ * - Wave 0 enforces strict zero-relaxation (`agy` execution/rerun fail-closed,
+ *   while server-side identity/role/session/epoch checks block all unauthorized
+ *   channel escalations with HTTP 403).
+ * - Wave 1 (R1-01) can safely unlock `agy` execution by supplying a verified
+ *   sandbox profile + binary identity without weakening any auth/epoch gate.
+ */
+export interface ByosChannelPolicyRule {
+  readonly client: ByosClientKind;
+  readonly executionEnabled: boolean;
+  readonly preselectAllowed: boolean;
+  readonly allowedPreselectRoles: ReadonlySet<Actor['role']>;
+  readonly allowedExecutionRoles: ReadonlySet<Actor['role']>;
+  readonly disabledCode: string | null;
+  readonly disabledReason: string | null;
+  readonly wave1UnlockRequirements: readonly string[];
+}
+
+export const DEFAULT_BYOS_CHANNEL_POLICIES: Readonly<
+  Record<ByosClientKind, ByosChannelPolicyRule>
+> = {
+  codex: {
+    client: 'codex',
+    executionEnabled: true,
+    preselectAllowed: true,
+    allowedPreselectRoles: new Set<Actor['role']>([
+      'sme_owner',
+      'opportunity_approver',
+      'deliverable_reviewer',
+      'operator',
+    ]),
+    allowedExecutionRoles: new Set<Actor['role']>([
+      'sme_owner',
+      'opportunity_approver',
+      'deliverable_reviewer',
+      'operator',
+    ]),
+    disabledCode: null,
+    disabledReason: null,
+    wave1UnlockRequirements: [],
+  },
+  agy: {
+    client: 'agy',
+    executionEnabled: false,
+    preselectAllowed: true,
+    allowedPreselectRoles: new Set<Actor['role']>([
+      'sme_owner',
+      'opportunity_approver',
+    ]),
+    allowedExecutionRoles: new Set<Actor['role']>([
+      'sme_owner',
+      'opportunity_approver',
+    ]),
+    disabledCode: 'AGY_STRICT_SANDBOX_DISABLED',
+    disabledReason:
+      'AGY_STRICT_SANDBOX_DISABLED: Local agy CLI is disabled under zero-relaxation policy (codex strict sandbox only)',
+    wave1UnlockRequirements: [
+      'verified_keychain_free_loopback_free_sandbox_profile',
+      'pinned_binary_identity_verification',
+      'bound_c01_revocation_checker',
+      'server_side_role_and_session_channel_entitlement',
+    ],
+  },
+};
+
+export interface ByosChannelPolicyEvaluationInput {
+  client: ByosClientKind;
+  action: ByosChannelAction;
+  actorRole?: Actor['role'];
+  policyRegistry?: Readonly<Record<ByosClientKind, ByosChannelPolicyRule>>;
+}
+
+export type ByosChannelPolicyDecision =
+  | {
+      allowed: true;
+      rule: ByosChannelPolicyRule;
+    }
+  | {
+      allowed: false;
+      httpStatus: 403 | 503;
+      code:
+        | 'FORBIDDEN_ROLE_CHANNEL_ESCALATION'
+        | 'BYOS_CHANNEL_ESCALATION_FORBIDDEN'
+        | 'BYOS_CHANNEL_EXECUTION_FORBIDDEN'
+        | 'AGY_STRICT_SANDBOX_DISABLED';
+      message: string;
+      rule: ByosChannelPolicyRule;
+    };
+
+export function evaluateByosChannelPolicy(
+  input: ByosChannelPolicyEvaluationInput,
+): ByosChannelPolicyDecision {
+  const registry = input.policyRegistry ?? DEFAULT_BYOS_CHANNEL_POLICIES;
+  const rule = registry[input.client];
+
+  if (input.actorRole === 'auditor_readonly') {
+    return {
+      allowed: false,
+      httpStatus: 403,
+      code: 'FORBIDDEN_ROLE_CHANNEL_ESCALATION',
+      message: 'Read-only auditor role is forbidden from switching or executing BYOS channels',
+      rule,
+    };
+  }
+
+  if (input.action === 'preselect') {
+    if (!rule.preselectAllowed) {
+      return {
+        allowed: false,
+        httpStatus: 403,
+        code: 'BYOS_CHANNEL_ESCALATION_FORBIDDEN',
+        message: `Pre-selecting BYOS client "${input.client}" is forbidden by channel policy`,
+        rule,
+      };
+    }
+    if (input.actorRole && !rule.allowedPreselectRoles.has(input.actorRole)) {
+      return {
+        allowed: false,
+        httpStatus: 403,
+        code: 'BYOS_CHANNEL_ESCALATION_FORBIDDEN',
+        message: `Role "${input.actorRole}" is not authorized to select restricted BYOS client "${input.client}"`,
+        rule,
+      };
+    }
+    return { allowed: true, rule };
+  }
+
+  // Execution or rerun path
+  if (input.actorRole && !rule.allowedExecutionRoles.has(input.actorRole)) {
+    return {
+      allowed: false,
+      httpStatus: 403,
+      code: 'BYOS_CHANNEL_ESCALATION_FORBIDDEN',
+      message: `Role "${input.actorRole}" is not authorized to execute on BYOS client "${input.client}"`,
+      rule,
+    };
+  }
+
+  if (!rule.executionEnabled) {
+    return {
+      allowed: false,
+      httpStatus: input.action === 'execute_rerun' ? 403 : 503,
+      code:
+        input.action === 'execute_rerun'
+          ? 'BYOS_CHANNEL_EXECUTION_FORBIDDEN'
+          : 'AGY_STRICT_SANDBOX_DISABLED',
+      message:
+        rule.disabledReason ??
+        `BYOS client "${input.client}" execution is disabled by channel policy`,
+      rule,
+    };
+  }
+
+  return { allowed: true, rule };
+}
+
+export function assertByosChannelExecutionAllowed(params: {
+  client: ByosClientKind;
+  actorRole?: Actor['role'];
+  action?: 'execute_turn' | 'execute_rerun';
+  policyRegistry?: Readonly<Record<ByosClientKind, ByosChannelPolicyRule>>;
+}): void {
+  const decision = evaluateByosChannelPolicy({
+    client: params.client,
+    action: params.action ?? 'execute_turn',
+    actorRole: params.actorRole,
+    policyRegistry: params.policyRegistry,
+  });
+  if (!decision.allowed) {
+    throw new ByosPolicyViolationError(decision.message);
+  }
+}
 
 export type DelegationDeploymentProfile =
   | 'byos_internal_self_use'
@@ -770,12 +950,12 @@ export async function executeRealByosCliTransport(
     assertNoNulBytes(req.args[i]!, `args[${i}]`);
   }
 
-  // Zero-Relaxation Mandate (e2022): `agy` execution is strictly disabled under zero-relaxation policy!
-  if (req.client === 'agy') {
-    throw new ByosPolicyViolationError(
-      'AGY_STRICT_SANDBOX_DISABLED: Local agy CLI is disabled under zero-relaxation policy (codex strict sandbox only)',
-    );
-  }
+  // Policy-driven BYOS channel execution gate (replaces ad-hoc hardcoded client check;
+  // preserves AGY_STRICT_SANDBOX_DISABLED under Wave 0 while providing a clean R1-01 unlock point).
+  assertByosChannelExecutionAllowed({
+    client: req.client,
+    action: 'execute_turn',
+  });
 
   // P1-15: Official network runtime REQUIRES an explicit bound revocation checker
   if (req.allowOfficialCliRuntime && !req.checkRevocationSync) {

@@ -46,6 +46,22 @@ export {
   type SupplementEvidenceResult,
 } from './runtime-state';
 export {
+  CorePersistenceUnavailableError,
+  ensureCoreStateHydratedFromPg,
+  persistApprovalReceiptToPg,
+  persistArtifactReceiptToPg,
+  persistArtifactToPg,
+  persistControlEpochToPg,
+  persistConversationToPg,
+  persistDeliverableDraftToPg,
+  persistIdempotencyToPg,
+  persistInboxItemToPg,
+  persistOpportunityToPg,
+  persistReleaseToPg,
+  persistSessionToPg,
+  resolveCorePersistencePool,
+} from './core-persistence';
+export {
   SseBus,
   formatSseFrame,
   formatSseResyncDirective,

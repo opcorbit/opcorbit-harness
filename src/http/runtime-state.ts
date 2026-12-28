@@ -2590,6 +2590,72 @@ export class RuntimeState {
         mode === 'byos_internal_self_use' ? INTERNAL_SELF_USE_NOTICE : null,
     };
   }
+
+  hydrateSessionFromPersisted(
+    session: Session,
+    explicitAuthorizedMode: ExecutionMode | null,
+  ): void {
+    this.sessions.set(session.sessionId, structuredClone(session));
+    if (session.revokedAt !== null) {
+      this.controlPlane.markSessionRevoked(session.sessionId);
+    }
+    if (explicitAuthorizedMode) {
+      this.explicitAuthorizedModeBySession.set(
+        session.sessionId,
+        explicitAuthorizedMode,
+      );
+    }
+  }
+
+  hydrateInboxFromPersisted(items: readonly RuntimeInboxItem[]): void {
+    for (const item of items) {
+      this.inboxItems.set(item.inboxId, {
+        ...structuredClone(item),
+        approvalSigned: false,
+      });
+    }
+  }
+
+  hydrateIdempotencyFromPersisted(
+    records: readonly StoredIdempotencyRecord[],
+  ): void {
+    for (const rec of records) {
+      this.recordIdempotency(rec);
+    }
+  }
+
+  hydrateControlEpochFromPersisted(
+    tenantId: string,
+    opportunityId: string | null,
+    epochValue: number,
+  ): void {
+    let current = this.controlPlane.getControlEpoch(tenantId, opportunityId);
+    while (current < epochValue) {
+      const next = this.controlPlane.bumpControlEpoch(tenantId, opportunityId);
+      if (next <= current) break;
+      current = next;
+    }
+  }
+
+  hydrateOpportunityFromPersisted(params: {
+    opportunityId: string;
+    evidenceVersion: number;
+    policyEpoch: number;
+    buyerVerified: boolean;
+    updatedAt: string;
+  }): void {
+    const opp = this.opportunities.get(params.opportunityId);
+    if (!opp) return;
+    opp.evidenceVersion = params.evidenceVersion;
+    opp.policyEpoch = params.policyEpoch;
+    opp.buyerVerified = params.buyerVerified;
+    opp.updatedAt = params.updatedAt;
+    if (params.buyerVerified) {
+      opp.missingEvidence = opp.missingEvidence.filter(
+        (m) => !m.blocksStage04Release,
+      );
+    }
+  }
 }
 
 declare global {

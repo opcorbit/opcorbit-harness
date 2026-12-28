@@ -17,10 +17,13 @@ import {
   buildDefaultMeta,
   computeCanonicalParamsHash,
   createRequestId,
+  ensureCoreStateHydratedFromPg,
   extractIdempotencyKey,
   extractOperationId,
   getRuntimeState,
   parseIfMatchVersion,
+  persistConversationToPg,
+  persistIdempotencyToPg,
   requireAuthContext,
   uniformNotFoundResponse,
 } from '@/http';
@@ -43,6 +46,8 @@ const ReopenBodySchema = z.object({
   targetExecutionMode: ExecutionModeSchema.optional(),
   targetByosClient: ByosClientKindSchema.optional(),
   reauthConfirmed: z.boolean().default(false),
+  expectedPolicyEpoch: z.number().int().positive().optional(),
+  expectedControlEpoch: z.number().int().positive().optional(),
   includePreviousAnswerInRerun: z.boolean().default(false),
   currentSourceMaterialVersion: z.number().int().positive().optional(),
   containsSideEffectReplay: z.boolean().default(false),
@@ -58,6 +63,7 @@ export async function POST(
 ) {
   const requestId = createRequestId(request);
   const runtime = getRuntimeState();
+  await ensureCoreStateHydratedFromPg(runtime);
   const auth = requireAuthContext(request, requestId, runtime);
   if (!auth.ok) return auth.response;
 
@@ -326,10 +332,34 @@ export async function POST(
   const externalExecutionEligible = parsed.data.mode === 'rerun_turn_with_model';
 
   try {
-    // P0-A + P0-B + P0-4: Async reopen/rerun unified with bound revocation/access guard, real reauthConfirmed & AbortSignal!
+    // R0-05b: Upfront role & bound revocation check before any rerun or thread mutation
+    if (actor.role === 'auditor_readonly') {
+      throw new ModelSwitchError(
+        'FORBIDDEN_ROLE_CHANNEL_ESCALATION',
+        'Read-only auditor role is forbidden from reopening or rerunning conversations',
+        { actorRole: actor.role },
+        403,
+      );
+    }
+
+    const preGuard = boundGuard.checkSync();
+    if (preGuard.revoked || preGuard.heartbeatExpired) {
+      throw new ConversationDomainError(
+        'CONTROL_EPOCH_REVOKED',
+        preGuard.reason ?? 'Conversation reopen blocked by control-plane revocation',
+        409,
+      );
+    }
+
+    const sessionAuthorizedMode =
+      runtime.getExplicitSessionAuthorizedExecutionMode(session.sessionId);
+
+    // P0-A + P0-B + P0-4 + R0-05b: Async reopen/rerun unified with bound revocation/access guard,
+    // actor role, session channel lock, epoch checks, real reauthConfirmed & AbortSignal!
     const reopened = await engine.reopenPreservingVersionAsync({
       tenantId: actor.tenantId,
       actorId: actor.actorId,
+      actorRole: actor.role,
       conversationId: id,
       operationId,
       mode: parsed.data.mode,
@@ -340,6 +370,11 @@ export async function POST(
       targetExecutionMode: parsed.data.targetExecutionMode,
       targetByosClient: parsed.data.targetByosClient,
       reauthConfirmed: parsed.data.reauthConfirmed,
+      sessionAuthorizedMode,
+      expectedPolicyEpoch: parsed.data.expectedPolicyEpoch,
+      expectedControlEpoch: parsed.data.expectedControlEpoch,
+      currentPolicyEpoch: policyEpoch,
+      currentControlEpoch: controlEpoch,
       includePreviousAnswerInRerun: parsed.data.includePreviousAnswerInRerun,
       currentSourceMaterialVersion: parsed.data.currentSourceMaterialVersion,
       containsSideEffectReplay: parsed.data.containsSideEffectReplay,
@@ -387,6 +422,8 @@ export async function POST(
       return uniformNotFoundResponse(requestId);
     }
 
+    await persistConversationToPg(runtime, latestThread);
+
     const response = apiSuccessResponse({
       status: 200,
       requestId,
@@ -416,7 +453,7 @@ export async function POST(
     });
 
     const clonedBody = (await response.clone().json()) as Record<string, unknown>;
-    runtime.recordIdempotency({
+    const idemRec = {
       tenantId: actor.tenantId,
       actorId: actor.actorId,
       scope,
@@ -424,12 +461,14 @@ export async function POST(
       operationId,
       paramsHash,
       expectedVersion: ifMatch.version,
-      outcomeStatus: 'completed',
+      outcomeStatus: 'completed' as const,
       status: 200,
       body: clonedBody,
       etagVersion: latestThread.version,
       createdAt: new Date().toISOString(),
-    });
+    };
+    runtime.recordIdempotency(idemRec);
+    await persistIdempotencyToPg(runtime, idemRec);
 
     return response;
   } catch (err) {
@@ -460,6 +499,26 @@ export async function POST(
         !runtime.canAccessConversation(actor.actorId, thread))
     ) {
       return uniformNotFoundResponse(requestId);
+    }
+    if (
+      errStatus === 403 ||
+      errCode === 'FORBIDDEN_ROLE_CHANNEL_ESCALATION' ||
+      errCode === 'BYOS_CLIENT_ESCALATION_FORBIDDEN' ||
+      errCode === 'BYOS_CHANNEL_ESCALATION_FORBIDDEN' ||
+      errCode === 'BYOS_CHANNEL_EXECUTION_FORBIDDEN' ||
+      errCode === 'SESSION_CHANNEL_ESCALATION_FORBIDDEN' ||
+      errCode === 'EPOCH_AUTHORIZATION_FORBIDDEN' ||
+      errCode === 'MODEL_NOT_AUTHORIZED' ||
+      errCode === 'MISSING_REQUIRED_MATERIALS'
+    ) {
+      return apiErrorResponse({
+        status: 403,
+        code: 'FORBIDDEN_ACTION',
+        message: `${errCode || 'FORBIDDEN_CHANNEL_ESCALATION'}: Unauthorized model rerun or channel escalation blocked fail-closed`,
+        requestId,
+        operationId,
+        headers: extraHeaders,
+      });
     }
     if (errCode === 'CONTROL_EPOCH_REVOKED') {
       return apiErrorResponse({

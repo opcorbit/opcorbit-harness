@@ -80,6 +80,7 @@ export const sessions = pgTable(
     executionMode: text('execution_mode')
       .notNull()
       .default('byos_internal_self_use'),
+    explicitAuthorizedExecutionMode: text('explicit_authorized_execution_mode'),
     issuedAt: timestamp('issued_at', { withTimezone: true })
       .notNull()
       .defaultNow(),

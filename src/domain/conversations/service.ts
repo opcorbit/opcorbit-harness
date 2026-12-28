@@ -1097,6 +1097,33 @@ export class ConversationService {
     return structuredClone(thread);
   }
 
+  hydrateThreadsFromPersisted(threads: readonly ConversationThread[]): void {
+    for (const thread of threads) {
+      this.threads.set(thread.conversationId, structuredClone(thread));
+    }
+  }
+
+  restoreThreadSelectionSnapshot(
+    conversationId: string,
+    snapshot: {
+      executionMode: ExecutionMode;
+      byosClient: ByosClientKind | null;
+      selectedModelId: string;
+      modePolicy: ExecutionModePolicy;
+      version: number;
+      updatedAt: string;
+    },
+  ): void {
+    const thread = this.threads.get(conversationId);
+    if (!thread) return;
+    thread.executionMode = snapshot.executionMode;
+    thread.byosClient = snapshot.byosClient;
+    thread.selectedModelId = snapshot.selectedModelId;
+    thread.modePolicy = structuredClone(snapshot.modePolicy);
+    thread.version = snapshot.version;
+    thread.updatedAt = snapshot.updatedAt;
+  }
+
   /**
    * Pre-selection executes ZERO model calls (`preSelectZeroCall: true`).
    * Mode switching requires explicit re-authorization (`reauthConfirmed: true`)

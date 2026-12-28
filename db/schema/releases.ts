@@ -53,6 +53,22 @@ export const releases = pgTable(
     evidenceVersion: integer('evidence_version').notNull(),
     policyEpoch: bigint('policy_epoch', { mode: 'number' }).notNull(),
     status: text('status').notNull().default('active'),
+    version: integer('version').notNull().default(1),
+    visibleToOperator: boolean('visible_to_operator').notNull().default(true),
+    stage03Checklist: jsonb('stage03_checklist')
+      .$type<Record<string, boolean>>()
+      .notNull()
+      .default(sql`'{}'::jsonb`),
+    sodMode: text('sod_mode').notNull().default('two_person'),
+    sodAuditTrail: jsonb('sod_audit_trail')
+      .$type<Record<string, unknown>>()
+      .notNull()
+      .default(sql`'{}'::jsonb`),
+    revocationReason: text('revocation_reason'),
+    controlEpoch: bigint('control_epoch', { mode: 'number' })
+      .notNull()
+      .default(1),
+    serverReceiptId: text('server_receipt_id'),
     issuedAt: timestamp('issued_at', { withTimezone: true })
       .notNull()
       .defaultNow(),
@@ -102,6 +118,17 @@ export const artifacts = pgTable(
     isHiddenFromOperator: boolean('is_hidden_from_operator')
       .notNull()
       .default(false),
+    contentBase64: text('content_base64'),
+    originalReleaseEpoch: bigint('original_release_epoch', { mode: 'number' })
+      .notNull()
+      .default(1),
+    controlEpoch: bigint('control_epoch', { mode: 'number' })
+      .notNull()
+      .default(1),
+    sessionId: text('session_id'),
+    supersededByArtifactId: text('superseded_by_artifact_id'),
+    revokedAt: timestamp('revoked_at', { withTimezone: true }),
+    revocationReason: text('revocation_reason'),
     createdAt: timestamp('created_at', { withTimezone: true })
       .notNull()
       .defaultNow(),

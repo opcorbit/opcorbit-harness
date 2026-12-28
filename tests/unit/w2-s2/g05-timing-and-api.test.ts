@@ -397,6 +397,7 @@ describe('G05 Uniform 404 + Timing Side-Channel Defense, REST API Loop & Commerc
           'idempotency-key': 'idem-app-v2',
         }),
         body: JSON.stringify({
+          projectId: 'proj_synth_pilot_a',
           expectedRenderedSha256: v2Sha,
           stage1Confirmation: {
             confirmationId: 'conf_http_app_1',
