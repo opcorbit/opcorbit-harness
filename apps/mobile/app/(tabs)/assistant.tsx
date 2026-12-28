@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React from 'react';
 import {
   KeyboardAvoidingView,
   Platform,
@@ -9,8 +9,7 @@ import {
   View,
 } from 'react-native';
 import { useRouter } from 'expo-router';
-import { SafeAreaView } from 'react-native-safe-area-context';
-import { ByosBanner } from '../../src/components/ByosBanner';
+import { ByosModeSelector } from '../../src/components/ByosBanner';
 import { OfflineGuardBanner } from '../../src/components/OfflineGuardBanner';
 import {
   ActionButton,
@@ -30,8 +29,11 @@ export default function AssistantScreen() {
   const router = useRouter();
   const {
     palette,
+    activeActor,
     executionMode,
     assistantMessages,
+    drafts,
+    updateDraft,
     sendAssistantPrompt,
     getActionGate,
     checkOptionalPermission,
@@ -39,21 +41,17 @@ export default function AssistantScreen() {
     revokedNotice,
   } = useMobileApp();
 
-  const [draft, setDraft] = useState('');
   const submitGate = getActionGate('submit');
 
   const handleSend = async () => {
-    const res = await sendAssistantPrompt(draft);
+    const res = await sendAssistantPrompt(drafts.assistantComposer);
     if (res.ok) {
-      setDraft('');
+      updateDraft('assistantComposer', '');
     }
   };
 
   return (
-    <SafeAreaView
-      edges={['top']}
-      style={[styles.safe, { backgroundColor: palette.chrome }]}
-    >
+    <View style={[styles.safe, { backgroundColor: palette.chrome }]}>
       <View
         style={[
           styles.masthead,
@@ -90,8 +88,8 @@ export default function AssistantScreen() {
           contentContainerStyle={styles.scrollContent}
           keyboardShouldPersistTaps="handled"
         >
-          {/* Full BYOS Verbatim Disclaimer + Mode Selector (opens explicit re-auth modal) */}
-          <ByosBanner />
+          {/* Mode selector (>=44pt touch targets; verbatim 54-char BYOS banner stays pinned globally above Stack) */}
+          <ByosModeSelector />
 
           {/* F07 Offline Guard Banner */}
           <OfflineGuardBanner />
@@ -123,7 +121,7 @@ export default function AssistantScreen() {
                           { color: isUser ? palette.key : palette.ai },
                         ]}
                       >
-                        {isUser ? '合成负责人甲' : 'OpcOrbit 主助手'}
+                        {isUser ? activeActor.displayName : 'OpcOrbit 主助手'}
                       </Text>
                       <Text
                         style={[
@@ -191,11 +189,11 @@ export default function AssistantScreen() {
             ]}
           >
             <TextInput
-              value={draft}
-              onChangeText={setDraft}
+              value={drafts.assistantComposer}
+              onChangeText={(text) => updateDraft('assistantComposer', text)}
               placeholder={
                 submitGate.disabled
-                  ? '离线状态禁止提交受控指令…'
+                  ? '离线或未重读状态禁止提交受控指令…'
                   : '输入商机追问、缺证核对或受控限制指令…'
               }
               placeholderTextColor={palette.mut}
@@ -222,7 +220,7 @@ export default function AssistantScreen() {
           </View>
         )}
       </KeyboardAvoidingView>
-    </SafeAreaView>
+    </View>
   );
 }
 
@@ -257,16 +255,16 @@ const styles = StyleSheet.create({
     justifyContent: 'space-between',
     alignItems: 'center',
   },
-  bubbleRole: { fontSize: 12, fontWeight: '700' },
-  bubbleTime: { fontSize: 11 },
-  bubbleText: { fontSize: 13, lineHeight: 20 },
+  bubbleRole: { fontSize: 13, fontWeight: '700' },
+  bubbleTime: { fontSize: 12 },
+  bubbleText: { fontSize: 16, lineHeight: 24 },
   citationRow: {
     flexDirection: 'row',
     flexWrap: 'wrap',
     gap: 6,
     marginTop: 4,
   },
-  permText: { fontSize: 12, lineHeight: 18, marginBottom: SPACING.sm },
+  permText: { fontSize: 14, lineHeight: 20, marginBottom: SPACING.sm },
   permActions: { flexDirection: 'row', gap: SPACING.sm },
   composer: {
     flexDirection: 'row',
@@ -284,7 +282,7 @@ const styles = StyleSheet.create({
     borderRadius: RADIUS.md,
     paddingHorizontal: 12,
     paddingVertical: 10,
-    fontSize: 14,
+    fontSize: 16,
   },
   sendBtn: {
     minWidth: 74,

@@ -1,8 +1,6 @@
 import React from 'react';
 import { ScrollView, StyleSheet, Text, View } from 'react-native';
 import { useRouter } from 'expo-router';
-import { SafeAreaView } from 'react-native-safe-area-context';
-import { ByosBanner } from '../../src/components/ByosBanner';
 import { OfflineGuardBanner } from '../../src/components/OfflineGuardBanner';
 import {
   ActionButton,
@@ -20,10 +18,7 @@ export default function OpportunitiesScreen() {
     useMobileApp();
 
   return (
-    <SafeAreaView
-      edges={['top']}
-      style={[styles.safe, { backgroundColor: palette.chrome }]}
-    >
+    <View style={[styles.safe, { backgroundColor: palette.chrome }]}>
       <View
         style={[
           styles.masthead,
@@ -35,14 +30,18 @@ export default function OpportunitiesScreen() {
             03 商机查证台账
           </Text>
           <Text style={[styles.sub, { color: palette.mut }]}>
-            G05 授权投影可见：{visibleOpportunities.length} 条 · 来源台账只读
+            {revokedNotice
+              ? '会话已撤权清屏 · 待重新验证'
+              : `G05 授权投影可见：${visibleOpportunities.length} 条 · 来源台账只读`}
           </Text>
         </View>
-        <Badge label={activeActor.role} tone="info" />
+        <Badge
+          label={revokedNotice ? '已清屏' : activeActor.role}
+          tone={revokedNotice ? 'neutral' : 'info'}
+        />
       </View>
 
       <ScrollView contentContainerStyle={styles.scrollContent}>
-        <ByosBanner compact />
         <OfflineGuardBanner />
         <RevokedScreenGuard onReverify={() => router.push('/login')} />
 
@@ -107,7 +106,7 @@ export default function OpportunitiesScreen() {
           </Card>
         )}
       </ScrollView>
-    </SafeAreaView>
+    </View>
   );
 }
 

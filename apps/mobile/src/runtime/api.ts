@@ -2,11 +2,16 @@ import { z } from 'zod';
 import {
   F07_OFFLINE_APPROVAL_REJECTED_TEXT,
   OFFLINE_APPROVAL_BANNER_TEXT,
+  TARGET_REHYDRATE_REQUIRED_BANNER_TEXT,
   completeServerRehydrate,
   evaluateOfflineGuard,
+  isValidSha256Hex,
   markVersionSyncStaleOffline,
+  recordSessionEpochOnly,
   type GuardedActionKind,
   type OfflineGuardState,
+  type TargetRehydrateRequirement,
+  type VerifiedTargetSnapshot,
 } from './offline-guard';
 import { defaultScopedCache, type ScopedCacheStore } from './scoped-cache';
 
@@ -124,6 +129,7 @@ export interface MobileFetchOptions<TBody = unknown> {
   operationId?: string;
   guardedAction?: GuardedActionKind;
   offlineGuardState?: OfflineGuardState;
+  targetRequirement?: TargetRehydrateRequirement;
   sessionToken?: string | null;
   signal?: AbortSignal;
   cacheStore?: ScopedCacheStore;
@@ -192,6 +198,7 @@ export async function opcorbitMobileFetch<TData>(
     const decision = evaluateOfflineGuard(
       options.offlineGuardState,
       options.guardedAction,
+      options.targetRequirement,
     );
     if (!decision.allowed) {
       return {
@@ -230,6 +237,24 @@ export async function opcorbitMobileFetch<TData>(
   }
   if (options.operationId) {
     headers['X-Operation-Id'] = options.operationId;
+  }
+
+  if (options.signal?.aborted) {
+    return {
+      ok: false,
+      status: 503,
+      error: {
+        ok: false,
+        status: 503,
+        code: options.guardedAction
+          ? 'OFFLINE_APPROVAL_BLOCKED'
+          : 'CHANNEL_UNAVAILABLE_NO_FALLBACK',
+        message: '请求已因会话切换或撤权中止',
+        requestId: 'mobile_request_aborted',
+        operationId: options.operationId ?? null,
+        clearClientCache: false,
+      },
+    };
   }
 
   const fetchFn = options.fetchImpl ?? globalThis.fetch;
@@ -634,47 +659,201 @@ export async function signOutMobileSession(params: {
   });
 }
 
-const SessionEnvelopeFallbackSchema = z.object({
+const SessionTruthEnvelopeSchema = z.object({
   ok: z.literal(true),
   meta: z.object({
     workRev: z.number().int().nonnegative().optional(),
     policyEpoch: z.number().int().nonnegative(),
     controlEpoch: z.number().int().nonnegative(),
+    allowedActions: z.array(z.string()).optional(),
   }),
   data: z
     .object({
-      session: z
+      actor: z
         .object({
-          policyEpoch: z.number().int().nonnegative().optional(),
+          actorId: z.string().min(1),
+          tenantId: z.string().min(1),
+          displayName: z.string().optional(),
+          role: z.string().optional(),
+          allowedProjectIds: z.array(z.string()).optional(),
+          active: z.boolean().optional(),
         })
         .optional(),
+      session: z
+        .object({
+          sessionId: z.string().optional(),
+          policyEpoch: z.number().int().nonnegative().optional(),
+          controlEpoch: z.number().int().nonnegative().optional(),
+          executionMode: ExecutionModeSchema.optional(),
+        })
+        .optional(),
+      executionMode: ExecutionModeSchema.optional(),
     })
     .optional(),
 });
+
+const DeliverableRecordEnvelopeSchema = z.object({
+  record: z.object({
+    draftId: z.string().min(3),
+    tenantId: z.string().min(1).optional(),
+    projectId: z.string().min(3),
+    opportunityId: z.string().min(3),
+    releaseId: z.string().min(3).optional(),
+    version: z.number().int().positive(),
+    status: z.string().min(1),
+    renderedSha256: z.string().regex(/^[a-f0-9]{64}$/),
+    evidenceVersion: z.number().int().positive().optional(),
+    policyEpoch: z.number().int().nonnegative(),
+    title: z.string().optional(),
+  }),
+});
+
+const DeliverableSingleResponseSchema = z.object({
+  ok: z.literal(true),
+  meta: z.object({
+    workRev: z.number().int().nonnegative().optional(),
+    policyEpoch: z.number().int().nonnegative(),
+    controlEpoch: z.number().int().nonnegative(),
+    allowedActions: z.array(z.string()).default([]),
+  }),
+  data: z.object({
+    deliverable: DeliverableRecordEnvelopeSchema,
+  }),
+});
+
+const DeliverablesListResponseSchema = z.object({
+  ok: z.literal(true),
+  meta: z.object({
+    workRev: z.number().int().nonnegative().optional(),
+    policyEpoch: z.number().int().nonnegative(),
+    controlEpoch: z.number().int().nonnegative(),
+    allowedActions: z.array(z.string()).default([]),
+  }),
+  data: z.object({
+    deliverables: z.array(DeliverableRecordEnvelopeSchema),
+    authorizedVisibleCount: z.number().int().nonnegative().optional(),
+  }),
+});
+
+const OpportunitySummarySchema = z.object({
+  opportunityId: z.string().min(3),
+  tenantId: z.string().min(1).optional(),
+  projectId: z.string().min(3),
+  evidenceVersion: z.number().int().positive(),
+  policyEpoch: z.number().int().nonnegative(),
+  controlEpoch: z.number().int().nonnegative().optional(),
+  buyerVerified: z.boolean().optional(),
+});
+
+const OpportunitySingleResponseSchema = z.object({
+  ok: z.literal(true),
+  meta: z.object({
+    workRev: z.number().int().nonnegative().optional(),
+    policyEpoch: z.number().int().nonnegative(),
+    controlEpoch: z.number().int().nonnegative(),
+    allowedActions: z.array(z.string()).default([]),
+  }),
+  data: z.object({
+    opportunity: OpportunitySummarySchema,
+  }),
+});
+
+const OpportunitiesListResponseSchema = z.object({
+  ok: z.literal(true),
+  meta: z.object({
+    workRev: z.number().int().nonnegative().optional(),
+    policyEpoch: z.number().int().nonnegative(),
+    controlEpoch: z.number().int().nonnegative(),
+    allowedActions: z.array(z.string()).default([]),
+  }),
+  data: z.object({
+    opportunities: z.array(OpportunitySummarySchema),
+    authorizedTotalCount: z.number().int().nonnegative().optional(),
+  }),
+});
+
+const InboxListResponseSchema = z.object({
+  ok: z.literal(true),
+  meta: z.object({
+    policyEpoch: z.number().int().nonnegative(),
+    controlEpoch: z.number().int().nonnegative(),
+  }),
+  data: z.object({
+    items: z.array(
+      z.object({
+        inboxId: z.string().min(1),
+        projectId: z.string().min(1),
+        sourceResourceId: z.string().min(1),
+        sourceVersion: z.number().int().positive(),
+        isRead: z.boolean(),
+        closed: z.boolean(),
+        approvalSigned: z.boolean(),
+      }),
+    ),
+    authorizedTotalCount: z.number().int().nonnegative().optional(),
+    unreadCount: z.number().int().nonnegative().optional(),
+    openCount: z.number().int().nonnegative().optional(),
+  }),
+});
+
+export interface ServerInboxSyncItem {
+  inboxId: string;
+  projectId: string;
+  sourceResourceId: string;
+  sourceVersion: number;
+  isRead: boolean;
+  closed: boolean;
+  approvalSigned: boolean;
+}
 
 export interface MobileRehydrateResult {
   ok: boolean;
   revoked: boolean;
   nextGuardState: OfflineGuardState;
   sessionPolicyEpoch?: number;
+  verifiedTargets: VerifiedTargetSnapshot[];
+  serverInboxItems?: ServerInboxSyncItem[];
+  allowedProjectIds?: string[];
   lifecycleMessage: string;
   feedbackMessage: string;
 }
 
+function isRevocationFetchFailure<T>(res: MobileFetchResult<T>): boolean {
+  if (res.ok) return false;
+  return (
+    res.status === 401 ||
+    res.error.clearClientCache ||
+    res.error.code === 'UNAUTHENTICATED_CLEAR_SCREEN' ||
+    res.error.code === 'CONTROL_EPOCH_STALE'
+  );
+}
+
 /**
- * P1-4: Authoritative server version & controlEpoch re-read.
+ * R0-03a + P1-4: Authoritative server session + target object re-read.
  * - Attaches Authorization: Bearer <sessionToken>
- * - When backend refresh fails, explicitly marks `versionSyncState: 'stale_offline'`
- *   and keeps ALL approval actions hard-locked (NEVER fabricates authoritative version!).
+ * - Step 1: Calls GET /api/v1/session to verify session auth, actor permissions,
+ *   policyEpoch, and controlEpoch. NEVER unlocks approvals on session `workRev+1` alone!
+ * - Step 2: Re-reads target approval objects (GET /api/v1/deliverables/:id or
+ *   GET /api/v1/deliverables, GET /api/v1/opportunities/:id or GET /api/v1/opportunities,
+ *   and GET /api/v1/inbox) to verify latest target version, 64-hex renderedSha256,
+ *   authorized project scope, allowedActions, policyEpoch, and controlEpoch.
+ * - Fails CLOSED whenever any target re-read fails, returns missing/mismatched
+ *   digest/epoch/permission, or yields zero verified targets.
  */
 export async function rehydrateMobileVersionTruth(params: {
   baseUrl?: string;
   guardState: OfflineGuardState;
   sessionToken: string | null;
+  targetDraftIds?: string[];
+  targetOpportunityIds?: string[];
+  expectedSyncGeneration?: number;
+  signal?: AbortSignal;
   cacheStore?: ScopedCacheStore;
   fetchImpl?: typeof fetch;
 }): Promise<MobileRehydrateResult> {
   const cache = params.cacheStore ?? defaultScopedCache;
+  const syncGeneration =
+    params.expectedSyncGeneration ?? params.guardState.syncGeneration;
 
   if (
     params.guardState.simulatedOffline ||
@@ -686,115 +865,429 @@ export async function rehydrateMobileVersionTruth(params: {
       ok: false,
       revoked: false,
       nextGuardState: stale,
-      lifecycleMessage: '离线状态无法重读服务端版本，维持 versionSyncState=stale_offline 硬锁定',
+      verifiedTargets: [],
+      lifecycleMessage:
+        '离线状态无法重读服务端版本，维持 versionSyncState=stale_offline 硬锁定',
       feedbackMessage: F07_OFFLINE_APPROVAL_REJECTED_TEXT,
     };
   }
 
-  const epochRes = await opcorbitMobileFetch(
-    '/api/v1/session/epoch',
-    ServerVersionTruthSchema,
+  const token = params.sessionToken?.trim();
+  if (!token) {
+    const stale = markVersionSyncStaleOffline(params.guardState);
+    return {
+      ok: false,
+      revoked: false,
+      nextGuardState: stale,
+      verifiedTargets: [],
+      lifecycleMessage: '缺少有效服务端 Bearer 令牌，保持审批硬锁定',
+      feedbackMessage: `${F07_OFFLINE_APPROVAL_REJECTED_TEXT}（未登录认证）`,
+    };
+  }
+
+  // Step 1: Authoritative session & epoch check (NEVER unlocks approvals by itself!)
+  const sessionRes = await opcorbitMobileFetch(
+    '/api/v1/session',
+    SessionTruthEnvelopeSchema,
     {
       baseUrl: params.baseUrl,
-      sessionToken: params.sessionToken,
+      sessionToken: token,
+      signal: params.signal,
       cacheStore: cache,
       fetchImpl: params.fetchImpl,
     },
   );
 
-  if (epochRes.ok) {
-    if (epochRes.data.revoked) {
-      cache.clearAllOnRevocation('server_epoch_revoked');
-      return {
-        ok: false,
-        revoked: true,
-        nextGuardState: markVersionSyncStaleOffline(params.guardState),
-        lifecycleMessage: '服务端返回撤权标志，已清空缓存并锁定审批',
-        feedbackMessage: '会话或控制纪元已撤销，请重新登录验证。',
-      };
-    }
-    const synced = completeServerRehydrate(params.guardState, {
-      version: epochRes.data.version,
-      controlEpoch: epochRes.data.controlEpoch,
-      syncedAt: epochRes.data.syncedAt,
-    });
-    return {
-      ok: true,
-      revoked: false,
-      nextGuardState: synced,
-      lifecycleMessage: `已重读服务端权威版本 v${epochRes.data.version} · controlEpoch=${epochRes.data.controlEpoch}`,
-      feedbackMessage: `已按服务端当前版本 v${epochRes.data.version} 重读，审批闸口已恢复可用。`,
-    };
-  }
-
-  if (
-    epochRes.status === 401 ||
-    epochRes.error.clearClientCache ||
-    epochRes.error.code === 'UNAUTHENTICATED_CLEAR_SCREEN' ||
-    epochRes.error.code === 'CONTROL_EPOCH_STALE'
-  ) {
+  if (isRevocationFetchFailure(sessionRes)) {
     return {
       ok: false,
       revoked: true,
       nextGuardState: markVersionSyncStaleOffline(params.guardState),
+      verifiedTargets: [],
       lifecycleMessage: '服务端认证失效或纪元过期，已清屏并锁定审批',
       feedbackMessage: '服务端认证已失效，请重新凭服务端凭证登录。',
     };
   }
 
-  // Fallback to GET /api/v1/session if /api/v1/session/epoch returns 404 on backend
-  if (epochRes.status === 404) {
-    const sessionRes = await opcorbitMobileFetch(
-      '/api/v1/session',
-      SessionEnvelopeFallbackSchema,
+  if (!sessionRes.ok) {
+    const stale = markVersionSyncStaleOffline(params.guardState);
+    return {
+      ok: false,
+      revoked: false,
+      nextGuardState: stale,
+      verifiedTargets: [],
+      lifecycleMessage: `会话纪元重读失败（HTTP ${sessionRes.status}），维持 versionSyncState=stale_offline 硬锁定`,
+      feedbackMessage: `${F07_OFFLINE_APPROVAL_REJECTED_TEXT}（会话重读失败）`,
+    };
+  }
+
+  const sessionPolicyEpoch =
+    typeof sessionRes.data.data?.session?.policyEpoch === 'number'
+      ? sessionRes.data.data.session.policyEpoch
+      : sessionRes.data.meta.policyEpoch;
+  const sessionControlEpoch = Math.max(
+    sessionRes.data.meta.controlEpoch,
+    sessionRes.data.data?.session?.controlEpoch ?? 0,
+  );
+  const allowedProjectIds = sessionRes.data.data?.actor?.allowedProjectIds;
+
+  // Record session epoch ONLY — approvals MUST stay locked until target objects are re-read!
+  const sessionLockedGuard = recordSessionEpochOnly(params.guardState, {
+    policyEpoch: sessionPolicyEpoch,
+    controlEpoch: sessionControlEpoch,
+    expectedSyncGeneration: syncGeneration,
+  });
+
+  const verifiedTargets: VerifiedTargetSnapshot[] = [];
+  const nowIso = new Date().toISOString();
+  const isProjectAuthorized = (projectId: string): boolean => {
+    if (!allowedProjectIds) return true;
+    return allowedProjectIds.includes(projectId);
+  };
+
+  // Step 2a: Re-read target deliverable drafts (version + renderedSha256 + permissions + epochs)
+  const targetDraftIds = (params.targetDraftIds ?? []).filter(
+    (id) => id.trim().length >= 3,
+  );
+  if (targetDraftIds.length > 0) {
+    for (const draftId of targetDraftIds) {
+      const draftRes = await opcorbitMobileFetch(
+        `/api/v1/deliverables/${encodeURIComponent(draftId)}`,
+        DeliverableSingleResponseSchema,
+        {
+          baseUrl: params.baseUrl,
+          sessionToken: token,
+          signal: params.signal,
+          cacheStore: cache,
+          fetchImpl: params.fetchImpl,
+        },
+      );
+      if (isRevocationFetchFailure(draftRes)) {
+        return {
+          ok: false,
+          revoked: true,
+          nextGuardState: markVersionSyncStaleOffline(sessionLockedGuard),
+          sessionPolicyEpoch,
+          verifiedTargets: [],
+          lifecycleMessage: '重读目标草稿时检测到撤权，已清屏并锁定审批',
+          feedbackMessage: '服务端认证或控制纪元已撤销，请重新登录。',
+        };
+      }
+      if (!draftRes.ok) {
+        return {
+          ok: false,
+          revoked: false,
+          nextGuardState: sessionLockedGuard,
+          sessionPolicyEpoch,
+          verifiedTargets: [],
+          allowedProjectIds,
+          lifecycleMessage: `目标草稿 ${draftId} 重读失败（HTTP ${draftRes.status}），禁止仅凭会话 workRev 解锁审批`,
+          feedbackMessage: `${TARGET_REHYDRATE_REQUIRED_BANNER_TEXT}（草稿 ${draftId} HTTP ${draftRes.status}）`,
+        };
+      }
+
+      const rec = draftRes.data.data.deliverable.record;
+      if (
+        !isProjectAuthorized(rec.projectId) ||
+        !isValidSha256Hex(rec.renderedSha256)
+      ) {
+        return {
+          ok: false,
+          revoked: false,
+          nextGuardState: sessionLockedGuard,
+          sessionPolicyEpoch,
+          verifiedTargets: [],
+          allowedProjectIds,
+          lifecycleMessage: `目标草稿 ${draftId} 项目权限或内容哈希校验未通过，保持审批硬锁定`,
+          feedbackMessage: TARGET_REHYDRATE_REQUIRED_BANNER_TEXT,
+        };
+      }
+
+      verifiedTargets.push({
+        targetId: rec.draftId,
+        targetKind: 'deliverable_draft',
+        projectId: rec.projectId,
+        version: rec.version,
+        renderedSha256: rec.renderedSha256,
+        policyEpoch: rec.policyEpoch,
+        controlEpoch: Math.max(
+          sessionControlEpoch,
+          draftRes.data.meta.controlEpoch,
+        ),
+        allowedActions: draftRes.data.meta.allowedActions,
+        status: rec.status,
+        verifiedAt: nowIso,
+        syncGeneration,
+      });
+    }
+  } else {
+    const listRes = await opcorbitMobileFetch(
+      '/api/v1/deliverables',
+      DeliverablesListResponseSchema,
       {
         baseUrl: params.baseUrl,
-        sessionToken: params.sessionToken,
+        sessionToken: token,
+        signal: params.signal,
         cacheStore: cache,
         fetchImpl: params.fetchImpl,
       },
     );
-    if (sessionRes.ok) {
-      const nextVersion = Math.max(
-        params.guardState.lastServerVersion,
-        (sessionRes.data.meta.workRev ?? 0) + 1,
-      );
-      const synced = completeServerRehydrate(params.guardState, {
-        version: nextVersion,
-        controlEpoch: sessionRes.data.meta.controlEpoch,
-        syncedAt: new Date().toISOString(),
-      });
-      const resolvedSessionPolicyEpoch =
-        typeof sessionRes.data.data?.session?.policyEpoch === 'number'
-          ? sessionRes.data.data.session.policyEpoch
-          : sessionRes.data.meta.policyEpoch;
-      return {
-        ok: true,
-        revoked: false,
-        nextGuardState: synced,
-        sessionPolicyEpoch: resolvedSessionPolicyEpoch,
-        lifecycleMessage: `已通过 GET /api/v1/session 重读权威版本 v${synced.lastServerVersion} · controlEpoch=${synced.lastControlEpoch}`,
-        feedbackMessage: `已按服务端当前版本 v${synced.lastServerVersion} 重读，审批闸口已恢复可用。`,
-      };
-    }
-    if (sessionRes.status === 401 || sessionRes.error.clearClientCache) {
+    if (isRevocationFetchFailure(listRes)) {
       return {
         ok: false,
         revoked: true,
-        nextGuardState: markVersionSyncStaleOffline(params.guardState),
-        lifecycleMessage: '服务端认证失效，已清屏并锁定审批',
-        feedbackMessage: '服务端认证已失效，请重新凭服务端凭证登录。',
+        nextGuardState: markVersionSyncStaleOffline(sessionLockedGuard),
+        sessionPolicyEpoch,
+        verifiedTargets: [],
+        lifecycleMessage: '重读交付件列表时检测到撤权，已清屏并锁定审批',
+        feedbackMessage: '服务端认证或控制纪元已撤销，请重新登录。',
       };
+    }
+    if (listRes.ok) {
+      for (const item of listRes.data.data.deliverables) {
+        const rec = item.record;
+        if (
+          !isProjectAuthorized(rec.projectId) ||
+          !isValidSha256Hex(rec.renderedSha256)
+        ) {
+          continue;
+        }
+        const derivedActions =
+          rec.status === 'draft_pending_review'
+            ? ['return_for_revision', 'approve_internal_only']
+            : rec.status === 'returned_for_revision'
+              ? ['redraft_deliverable_version']
+              : rec.status === 'approved_internal_only'
+                ? ['download_artifact', 'verify_reopen']
+                : ['reverify_opportunity_03'];
+        verifiedTargets.push({
+          targetId: rec.draftId,
+          targetKind: 'deliverable_draft',
+          projectId: rec.projectId,
+          version: rec.version,
+          renderedSha256: rec.renderedSha256,
+          policyEpoch: rec.policyEpoch,
+          controlEpoch: Math.max(
+            sessionControlEpoch,
+            listRes.data.meta.controlEpoch,
+          ),
+          allowedActions: derivedActions,
+          status: rec.status,
+          verifiedAt: nowIso,
+          syncGeneration,
+        });
+      }
     }
   }
 
-  // P1-4 Fail-closed: NEVER treat local synthetic cached version as authoritative!
-  const stale = markVersionSyncStaleOffline(params.guardState);
+  // Step 2b: Re-read target opportunities (version + permissions + epochs)
+  const targetOpportunityIds = (params.targetOpportunityIds ?? []).filter(
+    (id) => id.trim().length >= 3,
+  );
+  if (targetOpportunityIds.length > 0) {
+    for (const oppId of targetOpportunityIds) {
+      const oppRes = await opcorbitMobileFetch(
+        `/api/v1/opportunities/${encodeURIComponent(oppId)}`,
+        OpportunitySingleResponseSchema,
+        {
+          baseUrl: params.baseUrl,
+          sessionToken: token,
+          signal: params.signal,
+          cacheStore: cache,
+          fetchImpl: params.fetchImpl,
+        },
+      );
+      if (isRevocationFetchFailure(oppRes)) {
+        return {
+          ok: false,
+          revoked: true,
+          nextGuardState: markVersionSyncStaleOffline(sessionLockedGuard),
+          sessionPolicyEpoch,
+          verifiedTargets: [],
+          lifecycleMessage: '重读商机对象时检测到撤权，已清屏并锁定审批',
+          feedbackMessage: '服务端认证或控制纪元已撤销，请重新登录。',
+        };
+      }
+      if (!oppRes.ok) {
+        return {
+          ok: false,
+          revoked: false,
+          nextGuardState: sessionLockedGuard,
+          sessionPolicyEpoch,
+          verifiedTargets: [],
+          allowedProjectIds,
+          lifecycleMessage: `目标商机 ${oppId} 重读失败（HTTP ${oppRes.status}），保持审批硬锁定`,
+          feedbackMessage: `${TARGET_REHYDRATE_REQUIRED_BANNER_TEXT}（商机 ${oppId} HTTP ${oppRes.status}）`,
+        };
+      }
+      const opp = oppRes.data.data.opportunity;
+      if (!isProjectAuthorized(opp.projectId)) {
+        return {
+          ok: false,
+          revoked: false,
+          nextGuardState: sessionLockedGuard,
+          sessionPolicyEpoch,
+          verifiedTargets: [],
+          allowedProjectIds,
+          lifecycleMessage: `目标商机 ${oppId} 不在当前账号授权项目内，保持审批硬锁定`,
+          feedbackMessage: TARGET_REHYDRATE_REQUIRED_BANNER_TEXT,
+        };
+      }
+      verifiedTargets.push({
+        targetId: opp.opportunityId,
+        targetKind: 'opportunity',
+        projectId: opp.projectId,
+        version: opp.evidenceVersion,
+        renderedSha256: null,
+        policyEpoch: opp.policyEpoch,
+        controlEpoch: Math.max(
+          sessionControlEpoch,
+          oppRes.data.meta.controlEpoch,
+          opp.controlEpoch ?? 0,
+        ),
+        allowedActions: oppRes.data.meta.allowedActions,
+        status: opp.buyerVerified ? 'buyer_verified' : 'pending_buyer_signoff',
+        verifiedAt: nowIso,
+        syncGeneration,
+      });
+    }
+  } else if (verifiedTargets.length === 0) {
+    const oppListRes = await opcorbitMobileFetch(
+      '/api/v1/opportunities',
+      OpportunitiesListResponseSchema,
+      {
+        baseUrl: params.baseUrl,
+        sessionToken: token,
+        signal: params.signal,
+        cacheStore: cache,
+        fetchImpl: params.fetchImpl,
+      },
+    );
+    if (isRevocationFetchFailure(oppListRes)) {
+      return {
+        ok: false,
+        revoked: true,
+        nextGuardState: markVersionSyncStaleOffline(sessionLockedGuard),
+        sessionPolicyEpoch,
+        verifiedTargets: [],
+        lifecycleMessage: '重读商机列表时检测到撤权，已清屏并锁定审批',
+        feedbackMessage: '服务端认证或控制纪元已撤销，请重新登录。',
+      };
+    }
+    if (oppListRes.ok) {
+      for (const opp of oppListRes.data.data.opportunities) {
+        if (!isProjectAuthorized(opp.projectId)) continue;
+        verifiedTargets.push({
+          targetId: opp.opportunityId,
+          targetKind: 'opportunity',
+          projectId: opp.projectId,
+          version: opp.evidenceVersion,
+          renderedSha256: null,
+          policyEpoch: opp.policyEpoch,
+          controlEpoch: Math.max(
+            sessionControlEpoch,
+            oppListRes.data.meta.controlEpoch,
+            opp.controlEpoch ?? 0,
+          ),
+          allowedActions: oppListRes.data.meta.allowedActions,
+          status: opp.buyerVerified ? 'buyer_verified' : 'pending_buyer_signoff',
+          verifiedAt: nowIso,
+          syncGeneration,
+        });
+      }
+    }
+  }
+
+  // Step 2c: Re-read authorized inbox projection (optional, fail-closed on 401)
+  let serverInboxItems: ServerInboxSyncItem[] | undefined;
+  const inboxRes = await opcorbitMobileFetch(
+    '/api/v1/inbox',
+    InboxListResponseSchema,
+    {
+      baseUrl: params.baseUrl,
+      sessionToken: token,
+      signal: params.signal,
+      cacheStore: cache,
+      fetchImpl: params.fetchImpl,
+    },
+  );
+  if (isRevocationFetchFailure(inboxRes)) {
+    return {
+      ok: false,
+      revoked: true,
+      nextGuardState: markVersionSyncStaleOffline(sessionLockedGuard),
+      sessionPolicyEpoch,
+      verifiedTargets: [],
+      lifecycleMessage: '重读收件箱时检测到撤权，已清屏并锁定审批',
+      feedbackMessage: '服务端认证或控制纪元已撤销，请重新登录。',
+    };
+  }
+  if (inboxRes.ok) {
+    serverInboxItems = inboxRes.data.data.items;
+  }
+
+  // R0-03a Fail-Closed Invariant: NEVER unlock without at least one verified target object!
+  if (verifiedTargets.length === 0) {
+    return {
+      ok: false,
+      revoked: false,
+      nextGuardState: sessionLockedGuard,
+      sessionPolicyEpoch,
+      verifiedTargets: [],
+      serverInboxItems,
+      allowedProjectIds,
+      lifecycleMessage:
+        '仅完成会话重读，未获取目标草稿/商机的版本、哈希与权限快照，审批保持硬锁定',
+      feedbackMessage: TARGET_REHYDRATE_REQUIRED_BANNER_TEXT,
+    };
+  }
+
+  const maxTargetVersion = verifiedTargets.reduce(
+    (max, item) => Math.max(max, item.version),
+    1,
+  );
+  const maxControlEpoch = verifiedTargets.reduce(
+    (max, item) => Math.max(max, item.controlEpoch),
+    sessionControlEpoch,
+  );
+  const maxPolicyEpoch = verifiedTargets.reduce(
+    (max, item) => Math.max(max, item.policyEpoch),
+    sessionPolicyEpoch,
+  );
+
+  const synced = completeServerRehydrate(sessionLockedGuard, {
+    version: maxTargetVersion,
+    policyEpoch: maxPolicyEpoch,
+    controlEpoch: maxControlEpoch,
+    syncedAt: nowIso,
+    expectedSyncGeneration: syncGeneration,
+    verifiedTargets,
+  });
+
+  if (synced.requiresServerRehydrate || !synced.targetSnapshotVerified) {
+    return {
+      ok: false,
+      revoked: false,
+      nextGuardState: synced,
+      sessionPolicyEpoch,
+      verifiedTargets: [],
+      serverInboxItems,
+      allowedProjectIds,
+      lifecycleMessage:
+        '重读期间状态已变更（断网/切后台/切账号），丢弃过时结果并保持审批硬锁定',
+      feedbackMessage: TARGET_REHYDRATE_REQUIRED_BANNER_TEXT,
+    };
+  }
+
   return {
-    ok: false,
+    ok: true,
     revoked: false,
-    nextGuardState: stale,
-    lifecycleMessage: `远端版本重读失败（HTTP ${epochRes.status}），已标记 versionSyncState=stale_offline 并保持审批硬锁定`,
-    feedbackMessage: `${F07_OFFLINE_APPROVAL_REJECTED_TEXT}（服务端重读失败，已标记 stale_offline）`,
+    nextGuardState: synced,
+    sessionPolicyEpoch,
+    verifiedTargets,
+    serverInboxItems,
+    allowedProjectIds,
+    lifecycleMessage: `已完成目标重读（${verifiedTargets.length} 项 · v${synced.lastServerVersion} · policyEpoch=${synced.lastPolicyEpoch} · controlEpoch=${synced.lastControlEpoch}）`,
+    feedbackMessage: `已从服务端重读目标版本 v${synced.lastServerVersion}、摘要与权限，审批闸口已解锁。`,
   };
 }
