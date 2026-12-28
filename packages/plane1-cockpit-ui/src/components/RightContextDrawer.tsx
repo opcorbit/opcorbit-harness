@@ -5,6 +5,7 @@ import type { TerminalMountAdapter } from '../adapters';
 import { formatShortcutLabel } from '../shortcuts/shortcutEngine';
 import type {
   BrowserOpsState,
+  DecisionDoubleConfirmChallenge,
   DecisionSubmitPayload,
   DecisionSubmitResult,
   DiffFileItem,
@@ -46,6 +47,9 @@ export interface RightContextDrawerProps {
   decisions: readonly NeedsYouDecisionItem[];
   pendingNeedsYouCount: number;
   onMarkDecisionRead?: (decisionId: string) => void | Promise<void>;
+  onInitiateDecisionConfirm?: (
+    decisionId: string,
+  ) => Promise<DecisionDoubleConfirmChallenge>;
   onSubmitDecision: (
     payload: DecisionSubmitPayload,
   ) => Promise<DecisionSubmitResult>;
@@ -73,6 +77,7 @@ export function RightContextDrawer({
   decisions,
   pendingNeedsYouCount,
   onMarkDecisionRead,
+  onInitiateDecisionConfirm,
   onSubmitDecision,
   onSessionRevoked,
 }: RightContextDrawerProps) {
@@ -190,6 +195,7 @@ export function RightContextDrawer({
             bots={bots}
             decisions={decisions}
             onMarkDecisionRead={onMarkDecisionRead}
+            onInitiateDecisionConfirm={onInitiateDecisionConfirm}
             onSubmitDecision={onSubmitDecision}
             onSessionRevoked={onSessionRevoked}
           />

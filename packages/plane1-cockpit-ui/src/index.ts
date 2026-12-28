@@ -25,6 +25,7 @@ export type {
   ComposerAttachment,
   ComposerSubmitPayload,
   DecisionApprovalState,
+  DecisionDoubleConfirmChallenge,
   DecisionOption,
   DecisionPersistenceReceipt,
   DecisionRiskLevel,

@@ -4,6 +4,7 @@ import { useMemo, useState } from 'react';
 import { Inbox } from 'lucide-react';
 import { resolveDecisionVisualState } from '../adapters/stateGuards';
 import type {
+  DecisionDoubleConfirmChallenge,
   DecisionSubmitPayload,
   DecisionSubmitResult,
   NeedsYouDecisionItem,
@@ -15,6 +16,9 @@ export interface GlobalNeedsYouQueueTabProps {
   bots: readonly PersistentBotItem[];
   decisions: readonly NeedsYouDecisionItem[];
   onMarkDecisionRead?: (decisionId: string) => void | Promise<void>;
+  onInitiateDecisionConfirm?: (
+    decisionId: string,
+  ) => Promise<DecisionDoubleConfirmChallenge>;
   onSubmitDecision: (
     payload: DecisionSubmitPayload,
   ) => Promise<DecisionSubmitResult>;
@@ -25,6 +29,7 @@ export function GlobalNeedsYouQueueTab({
   bots,
   decisions,
   onMarkDecisionRead,
+  onInitiateDecisionConfirm,
   onSubmitDecision,
   onSessionRevoked,
 }: GlobalNeedsYouQueueTabProps) {
@@ -124,6 +129,7 @@ export function GlobalNeedsYouQueueTab({
               decision={item}
               compact
               onMarkDecisionRead={onMarkDecisionRead}
+              onInitiateDecisionConfirm={onInitiateDecisionConfirm}
               onSubmitDecision={onSubmitDecision}
               onSessionRevoked={onSessionRevoked}
             />

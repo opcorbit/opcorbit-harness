@@ -21,7 +21,12 @@ async function main(): Promise<void> {
 
   const addr = await server.start();
   console.log(`[plane1-cockpit-runtime] Listening on ${addr.url}`);
-  console.log(`[plane1-cockpit-runtime] Health: ${addr.url}/api/plane1/health`);
+  console.log(
+    `[plane1-cockpit-runtime] Health (authenticated): ${addr.url}/api/plane1/health`,
+  );
+  console.log(
+    `[plane1-cockpit-runtime] Out-of-band session token issued (never embedded in GET / HTML).`,
+  );
 
   const shutdown = async () => {
     await server.stop();

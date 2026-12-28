@@ -27,6 +27,8 @@ import type { DecisionCard, LoadedBotWorkspace } from '../../plane1-isolation-an
 
 export const PLANE1_SESSION_TOKEN_HEADER = 'x-opcorbit-session-token' as const;
 export const PLANE1_CSRF_HEADER = 'x-opcorbit-csrf' as const;
+export const PLANE1_HUMAN_CONFIRM_TOKEN_HEADER =
+  'x-opcorbit-human-confirm-token' as const;
 
 export interface Plane1RuntimeHealthResponse {
   readonly ok: true;
@@ -149,14 +151,23 @@ export interface Plane1TurnSsePayload {
   readonly event: ByosStreamEvent;
 }
 
+/**
+ * Public non-sensitive bootstrap metadata embedded in `GET /` HTML.
+ * Strictly NEVER contains `sessionToken` or `humanConfirmToken` (passed out-of-band
+ * via Tauri IPC / host bridge / test init script).
+ */
 export interface Plane1HostBootstrapConfig {
   readonly apiBaseUrl: string;
-  readonly sessionToken: string;
   readonly executionMode: ExecutionMode;
   readonly initialBotId: string | null;
   readonly initialWorktreeId: string | null;
   readonly initialBrowserSessionId: string;
   readonly initialBrowserTargetUrl: string | null;
+}
+
+export interface Plane1HostBridge {
+  readonly getSessionToken: () => string;
+  readonly getHumanConfirmToken?: () => string | null;
 }
 
 export interface Plane1CockpitClientState {

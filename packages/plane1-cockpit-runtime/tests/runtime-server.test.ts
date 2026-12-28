@@ -2,19 +2,21 @@
  * Copyright 2026 OpcOrbit Contributors
  * SPDX-License-Identifier: Apache-2.0
  *
- * Real HTTP/SSE Runtime Integration Tests for `Plane1RuntimeServer` uniting all 8
- * Plane 1 packages (zero synthetic receipts, real Git repo, real child processes,
- * real Playwright Browser Ops, real file-backed decision persistence, and fail-closed
- * containment policy enforcement).
+ * Real HTTP/SSE Runtime Integration & Red-Team Security Regression Tests for
+ * `Plane1RuntimeServer` uniting all 8 Plane 1 packages (covering P0-1, P0-2,
+ * P1-1, P1-2, P1-3, P1-4, and P1-5 with zero mocks).
  */
 
 import { execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
+  FileBackedDecisionStore,
+  PLANE1_HUMAN_CONFIRM_TOKEN_HEADER,
   PLANE1_SESSION_TOKEN_HEADER,
   Plane1RuntimeServer,
   type Plane1AutomationJobsResponse,
@@ -38,6 +40,49 @@ function createTempDir(prefix: string): string {
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
   tempDirs.push(dir);
   return dir;
+}
+
+function authHeaders(
+  server: Plane1RuntimeServer,
+  extra: Record<string, string> = {},
+): Record<string, string> {
+  return {
+    [PLANE1_SESSION_TOKEN_HEADER]: server.sessionToken,
+    ...extra,
+  };
+}
+
+function rawHttpRequest(options: {
+  port: number;
+  method?: string;
+  path: string;
+  headers?: Record<string, string>;
+  body?: string;
+}): Promise<{ statusCode: number; body: string }> {
+  return new Promise((resolve, reject) => {
+    const req = http.request(
+      {
+        host: '127.0.0.1',
+        port: options.port,
+        method: options.method ?? 'GET',
+        path: options.path,
+        headers: options.headers,
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
+        res.on('end', () => {
+          resolve({
+            statusCode: res.statusCode ?? 0,
+            body: Buffer.concat(chunks).toString('utf8'),
+          });
+        });
+      },
+    );
+    req.on('error', reject);
+    if (options.body) req.write(options.body);
+    req.end();
+  });
 }
 
 function createFakeAgyBinary(dir: string): string {
@@ -118,7 +163,6 @@ function createRealTempGitRepo(baseDir: string): string {
   );
   execFileSync('git', ['add', '.'], { cwd: repoDir });
   execFileSync('git', ['commit', '-m', 'chore: initial commit'], { cwd: repoDir });
-  // Create real unstaged modification
   fs.writeFileSync(
     path.join(repoDir, 'src', 'guard.ts'),
     'export const THRESHOLD = 90;\nexport function isSafe(v: number) {\n  return v < THRESHOLD && v >= 0;\n}\n',
@@ -182,18 +226,64 @@ afterEach(async () => {
   }
 });
 
-describe('Plane1RuntimeServer — Live HTTP/SSE wiring across all 8 Plane 1 packages', () => {
-  it('enforces CSRF Origin / Sec-Fetch-Site / session-token guards on all write routes', async () => {
+describe('Plane1RuntimeServer — Live HTTP/SSE wiring & Red-Team P0/P1 Hardening', () => {
+  it('[P0-1] never leaks sessionToken in GET /, enforces Host allowlist (anti-DNS-rebinding), and requires sessionToken on ALL GET/POST /api/plane1/* routes', async () => {
     const dataDir = createTempDir('p1-sec-');
     const server = new Plane1RuntimeServer({
       dataDir,
       quotaCliRunner: deterministicQuotaCliRunner,
-      serveHostApp: false,
+      serveHostApp: true,
     });
     activeServers.push(server);
     const addr = await server.start();
 
-    // Missing token -> 401
+    // 1. GET / HTML MUST NOT contain sessionToken or humanConfirmToken
+    const htmlRes = await fetch(`${addr.url}/`);
+    expect(htmlRes.status).toBe(200);
+    const htmlBody = await htmlRes.text();
+    expect(htmlBody).not.toContain(server.sessionToken);
+    expect(htmlBody).not.toContain(server.humanConfirmToken);
+
+    // 2. Forged Host header (DNS rebinding) -> 403 on BOTH GET / and /api/plane1/*
+    const evilHostRoot = await rawHttpRequest({
+      port: addr.port,
+      path: '/',
+      headers: { Host: 'evil.attacker.com' },
+    });
+    expect(evilHostRoot.statusCode).toBe(403);
+    expect(JSON.parse(evilHostRoot.body).code).toBe('ERR_HOST_HEADER_FORBIDDEN');
+
+    const evilHostApi = await rawHttpRequest({
+      port: addr.port,
+      path: '/api/plane1/health',
+      headers: {
+        Host: 'evil.attacker.com',
+        [PLANE1_SESSION_TOKEN_HEADER]: server.sessionToken,
+      },
+    });
+    expect(evilHostApi.statusCode).toBe(403);
+
+    // 3. Unauthenticated GET to ALL /api/plane1/* read routes -> 100% 401
+    for (const getPath of [
+      '/api/plane1/health',
+      '/api/plane1/quota',
+      '/api/plane1/bots',
+      '/api/plane1/messages',
+      '/api/plane1/search?q=test',
+      '/api/plane1/worktrees',
+      '/api/plane1/diff',
+      '/api/plane1/decisions',
+      '/api/plane1/browser-ops/sess1/preview',
+      '/api/plane1/browser-ops/screenshots/scr_nonexistent',
+      '/api/plane1/automation/jobs',
+      '/api/plane1/runner/nodes',
+      '/api/plane1/mobile/commute',
+    ]) {
+      const unauth = await fetch(`${addr.url}${getPath}`);
+      expect(unauth.status, `Expected 401 for unauthenticated GET ${getPath}`).toBe(401);
+    }
+
+    // 4. Write CSRF / Origin / Sec-Fetch-Site checks
     const noTok = await fetch(`${addr.url}/api/plane1/decisions`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -201,43 +291,38 @@ describe('Plane1RuntimeServer — Live HTTP/SSE wiring across all 8 Plane 1 pack
     });
     expect(noTok.status).toBe(401);
 
-    // Wrong Origin -> 403
     const badOrigin = await fetch(`${addr.url}/api/plane1/decisions`, {
       method: 'POST',
-      headers: {
+      headers: authHeaders(server, {
         'Content-Type': 'application/json',
         Origin: 'https://evil.example.com',
-        [PLANE1_SESSION_TOKEN_HEADER]: server.sessionToken,
-      },
+      }),
       body: JSON.stringify({ botId: 'bot_cos', title: 'T', summary: 'S' }),
     });
     expect(badOrigin.status).toBe(403);
 
-    // Cross-site Sec-Fetch-Site -> 403
     const crossSite = await fetch(`${addr.url}/api/plane1/decisions`, {
       method: 'POST',
-      headers: {
+      headers: authHeaders(server, {
         'Content-Type': 'application/json',
         'Sec-Fetch-Site': 'cross-site',
-        [PLANE1_SESSION_TOKEN_HEADER]: server.sessionToken,
-      },
+      }),
       body: JSON.stringify({ botId: 'bot_cos', title: 'T', summary: 'S' }),
     });
     expect(crossSite.status).toBe(403);
 
-    // Valid token + same-origin -> 201
+    // Valid token + same-origin (or tauri://localhost) -> 201
     const okRes = await fetch(`${addr.url}/api/plane1/decisions`, {
       method: 'POST',
-      headers: {
+      headers: authHeaders(server, {
         'Content-Type': 'application/json',
-        Origin: addr.url,
-        [PLANE1_SESSION_TOKEN_HEADER]: server.sessionToken,
-      },
+        Origin: 'tauri://localhost',
+      }),
       body: JSON.stringify({
         id: 'card_sec_01',
         botId: 'bot_cos',
         title: 'Security Check',
-        summary: 'Valid write with token',
+        summary: 'Valid write with token from Tauri Desktop origin',
       }),
     });
     expect(okRes.status).toBe(201);
@@ -254,14 +339,18 @@ describe('Plane1RuntimeServer — Live HTTP/SSE wiring across all 8 Plane 1 pack
     const addr = await server.start();
 
     const health = (await (
-      await fetch(`${addr.url}/api/plane1/health`)
+      await fetch(`${addr.url}/api/plane1/health`, {
+        headers: authHeaders(server),
+      })
     ).json()) as Plane1RuntimeHealthResponse;
     expect(health.ok).toBe(true);
     expect(health.plane).toBe('plane1');
     expect(health.packagesWired.length).toBe(8);
 
     const quota = (await (
-      await fetch(`${addr.url}/api/plane1/quota?refresh=1`)
+      await fetch(`${addr.url}/api/plane1/quota?refresh=1`, {
+        headers: authHeaders(server),
+      })
     ).json()) as Plane1QuotaResponse;
     expect(quota.ok).toBe(true);
     const geminiBucket = quota.buckets.find((b) => b.channel === 'agy_gemini');
@@ -272,19 +361,18 @@ describe('Plane1RuntimeServer — Live HTTP/SSE wiring across all 8 Plane 1 pack
     expect(quota.serialBucket.locked).toBe(false);
 
     const bots = (await (
-      await fetch(`${addr.url}/api/plane1/bots`)
+      await fetch(`${addr.url}/api/plane1/bots`, {
+        headers: authHeaders(server),
+      })
     ).json()) as Plane1BotsResponse;
     expect(bots.ok).toBe(true);
     expect(bots.bots.length).toBe(5);
     expect(bots.workspaces.every((w) => w.warnings.length === 0)).toBe(true);
 
-    // Blind review dossierSha8 verification: mismatched sha8 is rejected, matched passes
+    // Blind review dossierSha8 verification
     const orchRes = await fetch(`${addr.url}/api/plane1/orchestration/dispatch`, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        [PLANE1_SESSION_TOKEN_HEADER]: server.sessionToken,
-      },
+      headers: authHeaders(server, { 'Content-Type': 'application/json' }),
       body: JSON.stringify({
         rootBotId: 'bot_cos',
         repoSlug: 'opcorbit/opcorbit-harness',
@@ -325,7 +413,7 @@ describe('Plane1RuntimeServer — Live HTTP/SSE wiring across all 8 Plane 1 pack
       orchJson.tasks.find((t) => t.title === 'Seat B (Mismatched)')?.status,
     ).toBe('blind_review_rejected');
 
-    // Cross-session search indexes & queries mixed CJK/English content
+    // Cross-session search
     server.searchService.indexMessage({
       id: 'search_msg_1',
       sessionId: 'sess_cos_primary',
@@ -342,14 +430,17 @@ describe('Plane1RuntimeServer — Live HTTP/SSE wiring across all 8 Plane 1 pack
       revocationEvents: [],
     });
     const searchRes = (await (
-      await fetch(`${addr.url}/api/plane1/search?q=${encodeURIComponent('R4-01')}&botId=bot_cos`)
+      await fetch(
+        `${addr.url}/api/plane1/search?q=${encodeURIComponent('R4-01')}&botId=bot_cos`,
+        { headers: authHeaders(server) },
+      )
     ).json()) as { ok: boolean; total: number; hits: Array<{ message: { id: string } }> };
     expect(searchRes.ok).toBe(true);
     expect(searchRes.total).toBe(1);
     expect(searchRes.hits[0]?.message.id).toBe('search_msg_1');
   });
 
-  it('streams real BYOS subprocess turns over SSE, aborts with <5s process-group kill, and releases 3p serial lease', async () => {
+  it('[P1-1 & P1-2] streams real BYOS SSE, enforces 409 runId collision protection, aborts via res.once(close) on mid-stream disconnect (<1s) releasing 3p lock, and supports /abort', async () => {
     const dataDir = createTempDir('p1-byos-');
     const agyBin = createFakeAgyBinary(dataDir);
     const server = new Plane1RuntimeServer({
@@ -366,14 +457,13 @@ describe('Plane1RuntimeServer — Live HTTP/SSE wiring across all 8 Plane 1 pack
     activeServers.push(server);
     const addr = await server.start();
 
-    // 1. Normal 3p serial turn -> streams real text deltas and releases 3p lock in finally
+    // 1. Normal 3p serial turn -> streams real text deltas and releases 3p lock
     const sseRes = await fetch(`${addr.url}/api/plane1/turns`, {
       method: 'POST',
-      headers: {
+      headers: authHeaders(server, {
         'Content-Type': 'application/json',
         Accept: 'text/event-stream',
-        [PLANE1_SESSION_TOKEN_HEADER]: server.sessionToken,
-      },
+      }),
       body: JSON.stringify({
         runId: 'run_3p_ok',
         botId: 'bot_engineer',
@@ -390,15 +480,126 @@ describe('Plane1RuntimeServer — Live HTTP/SSE wiring across all 8 Plane 1 pack
     expect(sseText).toContain('event: turn_done');
     expect(server.serialMutex.getState('3p').locked).toBe(false);
 
-    // 2. Slow turn with child process -> abort via /api/plane1/turns/:runId/abort kills process group cleanly
-    const abortRunId = 'run_slow_abort_01';
+    // 2. [P1-2] Reusing already-used runId -> 409 Conflict
+    const reusedRes = await fetch(`${addr.url}/api/plane1/turns`, {
+      method: 'POST',
+      headers: authHeaders(server, { 'Content-Type': 'application/json' }),
+      body: JSON.stringify({
+        runId: 'run_3p_ok',
+        botId: 'bot_engineer',
+        driverId: 'agy',
+        model: 'claude-opus-5-5',
+        prompt: 'collision attempt',
+      }),
+    });
+    expect(reusedRes.status).toBe(409);
+    expect(((await reusedRes.json()) as { code: string }).code).toBe(
+      'ERR_RUN_ID_CONFLICT',
+    );
+
+    // 3. [P1-1 + P1-2] Real Node http.request mid-stream disconnect on active 3p SSE turn:
+    //    - While active, colliding runId MUST return 409 without touching active 3p lock
+    //    - Destroying client socket MUST trigger res.once('close'), abort subprocess, and release 3p lock in <1s!
+    const liveRunId = 'run_sse_disconnect_01';
+    await new Promise<void>((resolve, reject) => {
+      const reqBody = JSON.stringify({
+        runId: liveRunId,
+        botId: 'bot_engineer',
+        driverId: 'agy',
+        model: 'claude-opus-5-5',
+        effort: 'high',
+        prompt: 'SLOW_ABORT_TEST',
+      });
+      const clientReq = http.request(
+        {
+          host: '127.0.0.1',
+          port: addr.port,
+          method: 'POST',
+          path: '/api/plane1/turns',
+          headers: {
+            Host: `127.0.0.1:${addr.port}`,
+            'Content-Type': 'application/json',
+            Accept: 'text/event-stream',
+            'Content-Length': String(Buffer.byteLength(reqBody)),
+            [PLANE1_SESSION_TOKEN_HEADER]: server.sessionToken,
+          },
+        },
+        (res) => {
+          let received = '';
+          let handled = false;
+          res.setEncoding('utf8');
+          res.on('data', (chunk: string) => {
+            received += chunk;
+            if (!handled && received.includes('holding-child-pid-')) {
+              handled = true;
+              void (async () => {
+                try {
+                  // Confirm 3p lock is held by liveRunId
+                  expect(server.serialMutex.getState('3p').locked).toBe(true);
+                  expect(server.serialMutex.getState('3p').holderId).toBe(liveRunId);
+
+                  // [P1-2] Active runId collision MUST return 409 and NOT release liveRunId's lock
+                  const collideRes = await fetch(`${addr.url}/api/plane1/turns`, {
+                    method: 'POST',
+                    headers: authHeaders(server, { 'Content-Type': 'application/json' }),
+                    body: JSON.stringify({
+                      runId: liveRunId,
+                      botId: 'bot_engineer',
+                      driverId: 'agy',
+                      model: 'claude-opus-5-5',
+                      prompt: 'steal attempt',
+                    }),
+                  });
+                  expect(collideRes.status).toBe(409);
+                  expect(server.serialMutex.getState('3p').locked).toBe(true);
+                  expect(server.serialMutex.getState('3p').holderId).toBe(liveRunId);
+
+                  // [P1-1] Abruptly disconnect client socket -> res.once('close') releases 3p lock in <1s!
+                  const disconnectStart = Date.now();
+                  clientReq.destroy();
+
+                  while (
+                    server.serialMutex.getState('3p').locked &&
+                    Date.now() - disconnectStart < 1_000
+                  ) {
+                    await new Promise((r) => setTimeout(r, 25));
+                  }
+                  expect(server.serialMutex.getState('3p').locked).toBe(false);
+                  expect(Date.now() - disconnectStart).toBeLessThan(1_000);
+
+                  // Wait briefly for process-group kill to settle to 0 active processes
+                  const killWaitStart = Date.now();
+                  while (
+                    server.byosBridge.getActiveProcesses().length > 0 &&
+                    Date.now() - killWaitStart < 3_000
+                  ) {
+                    await new Promise((r) => setTimeout(r, 40));
+                  }
+                  expect(server.byosBridge.getActiveProcesses().length).toBe(0);
+                  resolve();
+                } catch (err) {
+                  reject(err);
+                }
+              })();
+            }
+          });
+        },
+      );
+      clientReq.on('error', () => {
+        // Expected ECONNRESET after clientReq.destroy()
+      });
+      clientReq.write(reqBody);
+      clientReq.end();
+    });
+
+    // 4. Explicit /abort endpoint kills process group in <5s with confirmedZeroOrphans
+    const abortRunId = 'run_slow_abort_02';
     const slowPromise = fetch(`${addr.url}/api/plane1/turns`, {
       method: 'POST',
-      headers: {
+      headers: authHeaders(server, {
         'Content-Type': 'application/json',
         Accept: 'text/event-stream',
-        [PLANE1_SESSION_TOKEN_HEADER]: server.sessionToken,
-      },
+      }),
       body: JSON.stringify({
         runId: abortRunId,
         botId: 'bot_engineer',
@@ -409,7 +610,6 @@ describe('Plane1RuntimeServer — Live HTTP/SSE wiring across all 8 Plane 1 pack
       }),
     });
 
-    // Wait briefly for child subprocess to start & register
     let waited = 0;
     while (server.byosBridge.getActiveProcesses().length === 0 && waited < 4_000) {
       await new Promise((r) => setTimeout(r, 50));
@@ -422,10 +622,7 @@ describe('Plane1RuntimeServer — Live HTTP/SSE wiring across all 8 Plane 1 pack
       `${addr.url}/api/plane1/turns/${abortRunId}/abort`,
       {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          [PLANE1_SESSION_TOKEN_HEADER]: server.sessionToken,
-        },
+        headers: authHeaders(server, { 'Content-Type': 'application/json' }),
         body: JSON.stringify({ reason: 'double_esc_abort' }),
       },
     );
@@ -443,13 +640,12 @@ describe('Plane1RuntimeServer — Live HTTP/SSE wiring across all 8 Plane 1 pack
       expect(abortJson.terminationReport.withinSla).toBe(true);
     }
 
-    // Drain SSE response and confirm 3p mutex released
     const slowRes = await slowPromise;
     await slowRes.text();
     expect(server.serialMutex.getState('3p').locked).toBe(false);
   });
 
-  it('persists Decisions across restart, keeps /read non-green, and rejects revoked cards', async () => {
+  it('[P0-2 & P1-5] blocks single-POST high-risk bypass, enforces real two-stage /initiate-confirm + /submit, requires explicit expectedVersion (400/409), and persists across restart', async () => {
     const dataDir = createTempDir('p1-dec-');
     const server1 = new Plane1RuntimeServer({
       dataDir,
@@ -459,13 +655,9 @@ describe('Plane1RuntimeServer — Live HTTP/SSE wiring across all 8 Plane 1 pack
     activeServers.push(server1);
     const addr1 = await server1.start();
 
-    // Create two cards: one to read + approve, one to revoke
     await fetch(`${addr1.url}/api/plane1/decisions`, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        [PLANE1_SESSION_TOKEN_HEADER]: server1.sessionToken,
-      },
+      headers: authHeaders(server1, { 'Content-Type': 'application/json' }),
       body: JSON.stringify({
         id: 'card_persist_1',
         botId: 'bot_cos',
@@ -476,10 +668,7 @@ describe('Plane1RuntimeServer — Live HTTP/SSE wiring across all 8 Plane 1 pack
     });
     await fetch(`${addr1.url}/api/plane1/decisions`, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        [PLANE1_SESSION_TOKEN_HEADER]: server1.sessionToken,
-      },
+      headers: authHeaders(server1, { 'Content-Type': 'application/json' }),
       body: JSON.stringify({
         id: 'card_revoke_1',
         botId: 'bot_cos',
@@ -489,17 +678,17 @@ describe('Plane1RuntimeServer — Live HTTP/SSE wiring across all 8 Plane 1 pack
     });
 
     // Mark read -> NEVER approves, serverReceiptId is null
-    const readRes = await fetch(`${addr1.url}/api/plane1/decisions/card_persist_1/read`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        [PLANE1_SESSION_TOKEN_HEADER]: server1.sessionToken,
+    const readRes = await fetch(
+      `${addr1.url}/api/plane1/decisions/card_persist_1/read`,
+      {
+        method: 'POST',
+        headers: authHeaders(server1, { 'Content-Type': 'application/json' }),
+        body: JSON.stringify({}),
       },
-      body: JSON.stringify({}),
-    });
+    );
     expect(readRes.status).toBe(200);
     const readJson = (await readRes.json()) as {
-      card: { status: string; isRead: boolean; serverReceiptId: string | null };
+      card: { status: string; isRead: boolean; serverReceiptId: string | null; version: number };
       serverReceiptId: string | null;
     };
     expect(readJson.card.isRead).toBe(true);
@@ -507,21 +696,148 @@ describe('Plane1RuntimeServer — Live HTTP/SSE wiring across all 8 Plane 1 pack
     expect(readJson.card.serverReceiptId).toBeNull();
     expect(readJson.serverReceiptId).toBeNull();
 
-    // Two-stage submit -> approved_persisted with real serverReceiptId
     const t1 = new Date(Date.now() - 100).toISOString();
     const t2 = new Date().toISOString();
-    const submitRes = await fetch(
+
+    // [P1-5] Missing expectedVersion -> 400 ERR_EXPECTED_VERSION_REQUIRED
+    const missingVerRes = await fetch(
       `${addr1.url}/api/plane1/decisions/card_persist_1/submit`,
       {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          [PLANE1_SESSION_TOKEN_HEADER]: server1.sessionToken,
-        },
+        headers: authHeaders(server1, { 'Content-Type': 'application/json' }),
         body: JSON.stringify({
           selectedOptionIds: ['approve'],
           confirmedStage1At: t1,
           confirmedStage2At: t2,
+        }),
+      },
+    );
+    expect(missingVerRes.status).toBe(400);
+    expect(((await missingVerRes.json()) as { code: string }).code).toBe(
+      'ERR_EXPECTED_VERSION_REQUIRED',
+    );
+
+    // [P0-2] Single POST without /initiate-confirm & doubleConfirm on high_irreversible -> 400 DOUBLE_CONFIRM_REQUIRED
+    const singlePostBypass = await fetch(
+      `${addr1.url}/api/plane1/decisions/card_persist_1/submit`,
+      {
+        method: 'POST',
+        headers: authHeaders(server1, { 'Content-Type': 'application/json' }),
+        body: JSON.stringify({
+          selectedOptionIds: ['approve'],
+          expectedVersion: readJson.card.version,
+          confirmedStage1At: t1,
+          confirmedStage2At: t2,
+        }),
+      },
+    );
+    expect(singlePostBypass.status).toBe(400);
+    expect(((await singlePostBypass.json()) as { code: string }).code).toBe(
+      'DOUBLE_CONFIRM_REQUIRED',
+    );
+
+    // [P0-2] Forged challengeToken before initiating -> 403 DOUBLE_CONFIRM_REQUIRED
+    const forgedTokenRes = await fetch(
+      `${addr1.url}/api/plane1/decisions/card_persist_1/submit`,
+      {
+        method: 'POST',
+        headers: authHeaders(server1, { 'Content-Type': 'application/json' }),
+        body: JSON.stringify({
+          selectedOptionIds: ['approve'],
+          expectedVersion: readJson.card.version,
+          confirmedStage1At: t1,
+          confirmedStage2At: t2,
+          doubleConfirm: {
+            firstConfirmToken: 'dcfm_forged_token',
+            secondConfirmPhrase: 'CONFIRM:card_persist_1',
+          },
+        }),
+      },
+    );
+    expect(forgedTokenRes.status).toBe(403);
+
+    // [P0-2] Stage 1: POST /initiate-confirm returns challengeToken + expectedConfirmPhrase (NO approval!)
+    const initRes = await fetch(
+      `${addr1.url}/api/plane1/decisions/card_persist_1/initiate-confirm`,
+      {
+        method: 'POST',
+        headers: authHeaders(server1, { 'Content-Type': 'application/json' }),
+        body: JSON.stringify({}),
+      },
+    );
+    expect(initRes.status).toBe(200);
+    const challenge = (await initRes.json()) as {
+      ok: true;
+      requiresDoubleConfirm: boolean;
+      challengeToken: string;
+      expectedConfirmPhrase: string;
+      firstConfirmedAt: string;
+      version: number;
+    };
+    expect(challenge.requiresDoubleConfirm).toBe(true);
+    expect(challenge.challengeToken).toMatch(/^dcfm_/);
+    expect(challenge.expectedConfirmPhrase).toBe('CONFIRM:card_persist_1');
+    // Verify card is STILL not approved after Stage 1
+    expect(server1.decisionStore.getCard('card_persist_1').status).toBe('read');
+
+    // [P1-5] Stale expectedVersion -> 409 OPTIMISTIC_LOCK_CONFLICT
+    const staleVerRes = await fetch(
+      `${addr1.url}/api/plane1/decisions/card_persist_1/submit`,
+      {
+        method: 'POST',
+        headers: authHeaders(server1, { 'Content-Type': 'application/json' }),
+        body: JSON.stringify({
+          selectedOptionIds: ['approve'],
+          expectedVersion: challenge.version + 99,
+          confirmedStage1At: challenge.firstConfirmedAt,
+          confirmedStage2At: new Date(Date.parse(challenge.firstConfirmedAt) + 50).toISOString(),
+          doubleConfirm: {
+            firstConfirmToken: challenge.challengeToken,
+            secondConfirmPhrase: challenge.expectedConfirmPhrase,
+          },
+        }),
+      },
+    );
+    expect(staleVerRes.status).toBe(409);
+    expect(((await staleVerRes.json()) as { code: string }).code).toBe(
+      'OPTIMISTIC_LOCK_CONFLICT',
+    );
+
+    // [P0-2] Wrong confirmation phrase -> 403
+    const wrongPhraseRes = await fetch(
+      `${addr1.url}/api/plane1/decisions/card_persist_1/submit`,
+      {
+        method: 'POST',
+        headers: authHeaders(server1, { 'Content-Type': 'application/json' }),
+        body: JSON.stringify({
+          selectedOptionIds: ['approve'],
+          expectedVersion: challenge.version,
+          confirmedStage1At: challenge.firstConfirmedAt,
+          confirmedStage2At: new Date(Date.parse(challenge.firstConfirmedAt) + 50).toISOString(),
+          doubleConfirm: {
+            firstConfirmToken: challenge.challengeToken,
+            secondConfirmPhrase: 'WRONG_PHRASE',
+          },
+        }),
+      },
+    );
+    expect(wrongPhraseRes.status).toBe(403);
+
+    // [P0-2] Stage 2 with exact challengeToken + expectedConfirmPhrase + expectedVersion -> 200 approved_persisted
+    const submitRes = await fetch(
+      `${addr1.url}/api/plane1/decisions/card_persist_1/submit`,
+      {
+        method: 'POST',
+        headers: authHeaders(server1, { 'Content-Type': 'application/json' }),
+        body: JSON.stringify({
+          selectedOptionIds: ['approve'],
+          expectedVersion: challenge.version,
+          confirmedStage1At: challenge.firstConfirmedAt,
+          confirmedStage2At: new Date(Date.parse(challenge.firstConfirmedAt) + 50).toISOString(),
+          doubleConfirm: {
+            firstConfirmToken: challenge.challengeToken,
+            secondConfirmPhrase: challenge.expectedConfirmPhrase,
+          },
         }),
       },
     );
@@ -539,10 +855,7 @@ describe('Plane1RuntimeServer — Live HTTP/SSE wiring across all 8 Plane 1 pack
       `${addr1.url}/api/plane1/decisions/card_revoke_1/revoke`,
       {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          [PLANE1_SESSION_TOKEN_HEADER]: server1.sessionToken,
-        },
+        headers: authHeaders(server1, { 'Content-Type': 'application/json' }),
         body: JSON.stringify({ reason: 'C01 epoch revoked' }),
       },
     );
@@ -552,22 +865,19 @@ describe('Plane1RuntimeServer — Live HTTP/SSE wiring across all 8 Plane 1 pack
       `${addr1.url}/api/plane1/decisions/card_revoke_1/submit`,
       {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          [PLANE1_SESSION_TOKEN_HEADER]: server1.sessionToken,
-        },
+        headers: authHeaders(server1, { 'Content-Type': 'application/json' }),
         body: JSON.stringify({
           selectedOptionIds: ['approve'],
+          expectedVersion: 2,
           confirmedStage1At: t1,
           confirmedStage2At: t2,
         }),
       },
     );
     expect(revokedSubmit.status).toBe(401);
-    const revokedJson = (await revokedSubmit.json()) as { revoked: boolean };
-    expect(revokedJson.revoked).toBe(true);
+    expect(((await revokedSubmit.json()) as { revoked: boolean }).revoked).toBe(true);
 
-    // Restart a brand new Plane1RuntimeServer on same dataDir -> persisted receipt & revoked state survive!
+    // Restart brand new server on same dataDir -> persisted receipt & revoked state survive!
     await server1.stop();
     const server2 = new Plane1RuntimeServer({
       dataDir,
@@ -578,7 +888,9 @@ describe('Plane1RuntimeServer — Live HTTP/SSE wiring across all 8 Plane 1 pack
     const addr2 = await server2.start();
 
     const reloaded = (await (
-      await fetch(`${addr2.url}/api/plane1/decisions`)
+      await fetch(`${addr2.url}/api/plane1/decisions`, {
+        headers: authHeaders(server2),
+      })
     ).json()) as Plane1DecisionsResponse;
     const reloadedApproved = reloaded.decisions.find(
       (d) => d.id === 'card_persist_1',
@@ -593,7 +905,65 @@ describe('Plane1RuntimeServer — Live HTTP/SSE wiring across all 8 Plane 1 pack
     expect(reloadedRevoked?.state).toBe('revoked');
   });
 
-  it('wires real Git worktrees/diff/comments/PR-guard, Browser Ops guarded PNG & receipt replay lock, Automation leases, Runner containment policy fail-closed, and Mobile F07 guard', async () => {
+  it('[P1-3] FileBackedDecisionStore strictly enforces Commit-Before-Publish (disk write failure leaves zero in-memory pollution)', () => {
+    const dir = createTempDir('p1-cbp-');
+    const storePath = path.join(dir, 'decisions.json');
+    let failWrites = false;
+
+    const store = new FileBackedDecisionStore(storePath, {
+      persistWriter: (filePath, serialized) => {
+        if (failWrites) {
+          throw new Error('ENOSPC: simulated disk full during atomic commit');
+        }
+        fs.mkdirSync(path.dirname(filePath), { recursive: true });
+        fs.writeFileSync(filePath, serialized, 'utf8');
+      },
+    });
+
+    store.createCard({
+      id: 'card_cbp_01',
+      botId: 'bot_cos',
+      title: 'Commit-Before-Publish Test',
+      summary: 'Must never publish in-memory state when disk write fails',
+      riskLevel: 'standard',
+    });
+    const baselineDiskText = fs.readFileSync(storePath, 'utf8');
+
+    // Inject disk write failure across markRead, submitDecision, and revokeCard
+    failWrites = true;
+
+    expect(() =>
+      store.markRead({ cardId: 'card_cbp_01', actorId: 'op1' }),
+    ).toThrow(/ENOSPC/);
+    expect(store.getCard('card_cbp_01').isRead).toBe(false);
+    expect(store.getCard('card_cbp_01').status).toBe('pending_verify');
+
+    expect(() =>
+      store.submitDecision({
+        cardId: 'card_cbp_01',
+        action: 'approve',
+        actorId: 'op1',
+        expectedVersion: 1,
+        expectedPolicyEpoch: 1,
+      }),
+    ).toThrow(/ENOSPC/);
+    // Zero fake green in memory!
+    expect(store.getCard('card_cbp_01').status).toBe('pending_verify');
+    expect(store.getCard('card_cbp_01').serverReceiptId).toBeNull();
+    expect(store.getCard('card_cbp_01').version).toBe(1);
+
+    expect(() =>
+      store.revokeCard({
+        cardId: 'card_cbp_01',
+        actorId: 'op1',
+        reason: 'simulated failure',
+      }),
+    ).toThrow(/ENOSPC/);
+    expect(store.getCard('card_cbp_01').status).toBe('pending_verify');
+    expect(fs.readFileSync(storePath, 'utf8')).toBe(baselineDiskText);
+  });
+
+  it('[P0-1 & P1-4] wires Git worktrees/diff/PR-merge external-token guard, Browser Ops independent humanConfirmToken + PNG auth + receipt replay lock, Automation leases, Runner containment policy, and Mobile F07 guard', async () => {
     const dataDir = createTempDir('p1-all8-');
     const repoDir = createRealTempGitRepo(dataDir);
     const server = new Plane1RuntimeServer({
@@ -604,7 +974,6 @@ describe('Plane1RuntimeServer — Live HTTP/SSE wiring across all 8 Plane 1 pack
     });
     activeServers.push(server);
 
-    // Register real Git repo + primary worktree
     const repo = await server.repoRegistry.registerRepo({
       tenantId: server.tenantId,
       name: 'sample-repo',
@@ -621,7 +990,6 @@ describe('Plane1RuntimeServer — Live HTTP/SSE wiring across all 8 Plane 1 pack
       isMainWorktree: true,
     });
 
-    // Register an automation job in SingleActiveLeaseCoordinator
     await server.leaseCoordinator.registerJob({
       plane: 'plane1',
       jobId: 'job_daily_check',
@@ -631,7 +999,6 @@ describe('Plane1RuntimeServer — Live HTTP/SSE wiring across all 8 Plane 1 pack
     });
     server.trackAutomationJobId('job_daily_check');
 
-    // Register both a Plane 1 Mac runner (posix_pgid_fd_fence) and a forbidden Plane 2 inference node
     server.runnerCoordinator.registerNode({
       nodeId: 'mac-mini-runner',
       role: 'plane1_mac_runner',
@@ -650,25 +1017,26 @@ describe('Plane1RuntimeServer — Live HTTP/SSE wiring across all 8 Plane 1 pack
 
     const addr = await server.start();
 
-    // 1. Worktrees & Real Diff & Inline Comments & PR auto-merge refusal
+    // 1. Worktrees, Diff, Inline Comments & [P1-4] PR merge external human confirmation token enforcement
     const wts = (await (
-      await fetch(`${addr.url}/api/plane1/worktrees`)
+      await fetch(`${addr.url}/api/plane1/worktrees`, {
+        headers: authHeaders(server),
+      })
     ).json()) as Plane1WorktreesResponse;
     expect(wts.worktrees.length).toBe(1);
     expect(wts.worktrees[0]?.dirtyFilesCount).toBe(1);
 
     const diff = (await (
-      await fetch(`${addr.url}/api/plane1/diff?worktreeId=${mainWt.id}`)
+      await fetch(`${addr.url}/api/plane1/diff?worktreeId=${mainWt.id}`, {
+        headers: authHeaders(server),
+      })
     ).json()) as Plane1DiffResponse;
     expect(diff.files.length).toBe(1);
     expect(diff.files[0]?.filePath).toBe('src/guard.ts');
 
     const commentRes = await fetch(`${addr.url}/api/plane1/diff/comments`, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        [PLANE1_SESSION_TOKEN_HEADER]: server.sessionToken,
-      },
+      headers: authHeaders(server, { 'Content-Type': 'application/json' }),
       body: JSON.stringify({
         worktreeId: mainWt.id,
         filePath: 'src/guard.ts',
@@ -687,30 +1055,41 @@ describe('Plane1RuntimeServer — Live HTTP/SSE wiring across all 8 Plane 1 pack
     expect(commentJson.annotations.length).toBe(1);
     expect(commentJson.workerFixPrompt?.promptMarkdown).toContain('src/guard.ts');
 
-    // PR merge without humanConfirmed -> 403 ERR_AUTO_MERGE_FORBIDDEN
-    const prMergeBlocked = await fetch(`${addr.url}/api/plane1/pr`, {
+    // [P1-4] PR merge with humanConfirmed: true BUT missing external humanConfirmationToken -> 403!
+    const prMergeNoToken = await fetch(`${addr.url}/api/plane1/pr`, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        [PLANE1_SESSION_TOKEN_HEADER]: server.sessionToken,
-      },
+      headers: authHeaders(server, { 'Content-Type': 'application/json' }),
       body: JSON.stringify({
         action: 'merge',
         worktreeId: mainWt.id,
         prRef: 42,
-        humanConfirmed: false,
+        humanConfirmed: true,
       }),
     });
-    expect(prMergeBlocked.status).toBe(403);
+    expect(prMergeNoToken.status).toBe(403);
+    expect(((await prMergeNoToken.json()) as { code: string }).code).toBe(
+      'ERR_HUMAN_CONFIRMATION_REQUIRED',
+    );
 
-    // 2. Real Browser Ops open_url + real PNG screenshot + irreversible click confirmation gate
+    // [P1-4] PR merge with forged token -> 403!
+    const prMergeForgedToken = await fetch(`${addr.url}/api/plane1/pr`, {
+      method: 'POST',
+      headers: authHeaders(server, { 'Content-Type': 'application/json' }),
+      body: JSON.stringify({
+        action: 'merge',
+        worktreeId: mainWt.id,
+        prRef: 42,
+        humanConfirmed: true,
+        humanConfirmationToken: 'hcfm_forged_not_authorized',
+      }),
+    });
+    expect(prMergeForgedToken.status).toBe(403);
+
+    // 2. Real Browser Ops: open_url + authenticated PNG + independent humanConfirmToken for receipt + single-use replay lock
     const targetUrl = `${addr.url}/__local-browser-target?tag=http-test`;
     const openRes = await fetch(`${addr.url}/api/plane1/browser-ops/open_url`, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        [PLANE1_SESSION_TOKEN_HEADER]: server.sessionToken,
-      },
+      headers: authHeaders(server, { 'Content-Type': 'application/json' }),
       body: JSON.stringify({ sessionId: 'sess-http-bops', url: targetUrl }),
     });
     expect(openRes.status).toBe(200);
@@ -719,10 +1098,7 @@ describe('Plane1RuntimeServer — Live HTTP/SSE wiring across all 8 Plane 1 pack
       `${addr.url}/api/plane1/browser-ops/screenshot_viewport`,
       {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          [PLANE1_SESSION_TOKEN_HEADER]: server.sessionToken,
-        },
+        headers: authHeaders(server, { 'Content-Type': 'application/json' }),
         body: JSON.stringify({ sessionId: 'sess-http-bops' }),
       },
     );
@@ -732,7 +1108,15 @@ describe('Plane1RuntimeServer — Live HTTP/SSE wiring across all 8 Plane 1 pack
       screenshotId: string;
       screenshotUrl: string;
     };
-    const pngRes = await fetch(`${addr.url}${shotJson.screenshotUrl}`);
+
+    // [P0-1] Unauthenticated GET to screenshot URL MUST return 401!
+    const unauthPng = await fetch(`${addr.url}${shotJson.screenshotUrl}`);
+    expect(unauthPng.status).toBe(401);
+
+    // Authenticated GET returns real PNG with matching SHA-256
+    const pngRes = await fetch(`${addr.url}${shotJson.screenshotUrl}`, {
+      headers: authHeaders(server),
+    });
     expect(pngRes.status).toBe(200);
     expect(pngRes.headers.get('content-type')).toContain('image/png');
     const pngBytes = Buffer.from(await pngRes.arrayBuffer());
@@ -741,13 +1125,9 @@ describe('Plane1RuntimeServer — Live HTTP/SSE wiring across all 8 Plane 1 pack
       crypto.createHash('sha256').update(pngBytes).digest('hex'),
     );
 
-    // Irreversible button click blocked until human confirmation receipt issued, then single-use replay blocked!
     const blockedClick = await fetch(`${addr.url}/api/plane1/browser-ops/click`, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        [PLANE1_SESSION_TOKEN_HEADER]: server.sessionToken,
-      },
+      headers: authHeaders(server, { 'Content-Type': 'application/json' }),
       body: JSON.stringify({
         sessionId: 'sess-http-bops',
         selector: '#delete-prod-btn',
@@ -755,18 +1135,34 @@ describe('Plane1RuntimeServer — Live HTTP/SSE wiring across all 8 Plane 1 pack
       }),
     });
     expect(blockedClick.status).toBe(409);
-    const blockedJson = (await blockedClick.json()) as { code: string };
-    expect(blockedJson.code).toBe('NEEDS_HUMAN_CONFIRMATION');
+    expect(((await blockedClick.json()) as { code: string }).code).toBe(
+      'NEEDS_HUMAN_CONFIRMATION',
+    );
 
+    // [P0-1] Minting confirmation receipt WITHOUT independent humanConfirmToken -> 403!
+    const unauthReceiptRes = await fetch(
+      `${addr.url}/api/plane1/browser-ops/issue_confirmation_receipt`,
+      {
+        method: 'POST',
+        headers: authHeaders(server, { 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ sessionId: 'sess-http-bops', humanConfirmed: true }),
+      },
+    );
+    expect(unauthReceiptRes.status).toBe(403);
+    expect(((await unauthReceiptRes.json()) as { code: string }).code).toBe(
+      'ERR_HUMAN_CONFIRM_TOKEN_REQUIRED',
+    );
+
+    // With independent humanConfirmToken -> 200 single-use receipt issued
     const receiptRes = await fetch(
       `${addr.url}/api/plane1/browser-ops/issue_confirmation_receipt`,
       {
         method: 'POST',
-        headers: {
+        headers: authHeaders(server, {
           'Content-Type': 'application/json',
-          [PLANE1_SESSION_TOKEN_HEADER]: server.sessionToken,
-        },
-        body: JSON.stringify({ sessionId: 'sess-http-bops' }),
+          [PLANE1_HUMAN_CONFIRM_TOKEN_HEADER]: server.humanConfirmToken,
+        }),
+        body: JSON.stringify({ sessionId: 'sess-http-bops', humanConfirmed: true }),
       },
     );
     expect(receiptRes.status).toBe(200);
@@ -774,10 +1170,7 @@ describe('Plane1RuntimeServer — Live HTTP/SSE wiring across all 8 Plane 1 pack
 
     const confirmedClick = await fetch(`${addr.url}/api/plane1/browser-ops/click`, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        [PLANE1_SESSION_TOKEN_HEADER]: server.sessionToken,
-      },
+      headers: authHeaders(server, { 'Content-Type': 'application/json' }),
       body: JSON.stringify({
         sessionId: 'sess-http-bops',
         selector: '#delete-prod-btn',
@@ -787,13 +1180,10 @@ describe('Plane1RuntimeServer — Live HTTP/SSE wiring across all 8 Plane 1 pack
     });
     expect(confirmedClick.status).toBe(200);
 
-    // Replaying the exact same single-use receipt MUST be rejected by FileBackedConsumedReceiptStore
+    // Replaying consumed receipt -> 409 INVALID_CONFIRMATION_RECEIPT
     const replayClick = await fetch(`${addr.url}/api/plane1/browser-ops/click`, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        [PLANE1_SESSION_TOKEN_HEADER]: server.sessionToken,
-      },
+      headers: authHeaders(server, { 'Content-Type': 'application/json' }),
       body: JSON.stringify({
         sessionId: 'sess-http-bops',
         selector: '#delete-prod-btn',
@@ -802,30 +1192,30 @@ describe('Plane1RuntimeServer — Live HTTP/SSE wiring across all 8 Plane 1 pack
       }),
     });
     expect(replayClick.status).toBe(409);
-    const replayJson = (await replayClick.json()) as { code: string };
-    expect(replayJson.code).toBe('INVALID_CONFIRMATION_RECEIPT');
+    expect(((await replayClick.json()) as { code: string }).code).toBe(
+      'INVALID_CONFIRMATION_RECEIPT',
+    );
 
-    // 3. Automation Jobs read-only view
+    // 3. Automation Jobs, Runner Nodes & Containment Policy Fail-Closed, Mobile F07
     const autoJobs = (await (
-      await fetch(`${addr.url}/api/plane1/automation/jobs`)
+      await fetch(`${addr.url}/api/plane1/automation/jobs`, {
+        headers: authHeaders(server),
+      })
     ).json()) as Plane1AutomationJobsResponse;
     expect(autoJobs.ok).toBe(true);
     expect(autoJobs.jobs.map((j) => j.jobId)).toContain('job_daily_check');
 
-    // 4. Remote Runner Nodes & HTTP /api/plane1/runner/dispatch containment policy + plane2 isolation fail-closed
     const runnerNodes = (await (
-      await fetch(`${addr.url}/api/plane1/runner/nodes`)
+      await fetch(`${addr.url}/api/plane1/runner/nodes`, {
+        headers: authHeaders(server),
+      })
     ).json()) as Plane1RunnerNodesResponse;
     expect(runnerNodes.eligiblePlane1NodeIds).toEqual(['mac-mini-runner']);
     expect(runnerNodes.excludedPlane2NodeIds).toEqual(['n1x-vllm-node']);
 
-    // P1: kernel_cgroup_v2 required against posix_pgid_fd_fence node -> fail-closed 403 BEFORE dispatch!
     const containmentReject = await fetch(`${addr.url}/api/plane1/runner/dispatch`, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        [PLANE1_SESSION_TOKEN_HEADER]: server.sessionToken,
-      },
+      headers: authHeaders(server, { 'Content-Type': 'application/json' }),
       body: JSON.stringify({
         nodeId: 'mac-mini-runner',
         dispatchId: 'disp_http_containment_01',
@@ -844,13 +1234,9 @@ describe('Plane1RuntimeServer — Live HTTP/SSE wiring across all 8 Plane 1 pack
     expect(containmentJson.actualContainmentLevel).toBe('posix_pgid_fd_fence');
     expect(containmentJson.requiredContainmentLevel).toBe('kernel_cgroup_v2');
 
-    // Plane 2 inference node forbidden -> 403 ERR_RUNNER_PLANE_ISOLATION_FORBIDDEN
     const plane2Reject = await fetch(`${addr.url}/api/plane1/runner/dispatch`, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        [PLANE1_SESSION_TOKEN_HEADER]: server.sessionToken,
-      },
+      headers: authHeaders(server, { 'Content-Type': 'application/json' }),
       body: JSON.stringify({
         nodeId: 'n1x-vllm-node',
         dispatchId: 'disp_http_plane2_01',
@@ -859,32 +1245,29 @@ describe('Plane1RuntimeServer — Live HTTP/SSE wiring across all 8 Plane 1 pack
       }),
     });
     expect(plane2Reject.status).toBe(403);
-    const plane2Json = (await plane2Reject.json()) as { code: string };
-    expect(plane2Json.code).toBe('ERR_RUNNER_PLANE_ISOLATION_FORBIDDEN');
+    expect(((await plane2Reject.json()) as { code: string }).code).toBe(
+      'ERR_RUNNER_PLANE_ISOLATION_FORBIDDEN',
+    );
 
-    // 5. Mobile Commute F07/C01 view & offline approval refusal
     const commute = (await (
-      await fetch(`${addr.url}/api/plane1/mobile/commute`)
+      await fetch(`${addr.url}/api/plane1/mobile/commute`, {
+        headers: authHeaders(server),
+      })
     ).json()) as Plane1MobileCommuteResponse;
     expect(commute.ok).toBe(true);
     expect(commute.snapshot.tabs.length).toBe(3);
 
-    // Unauthenticated/offline commute approval is blocked by F07
     const offlineDecision = await fetch(
       `${addr.url}/api/plane1/mobile/commute/decision`,
       {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          [PLANE1_SESSION_TOKEN_HEADER]: server.sessionToken,
-        },
+        headers: authHeaders(server, { 'Content-Type': 'application/json' }),
         body: JSON.stringify({ cardId: 'any_card', decision: 'approve' }),
       },
     );
     expect(offlineDecision.ok).toBe(false);
     const offlineJson = (await offlineDecision.json()) as {
       ok: boolean;
-      blockedByF07: boolean;
       localReceiptGenerated: false;
     };
     expect(offlineJson.ok).toBe(false);

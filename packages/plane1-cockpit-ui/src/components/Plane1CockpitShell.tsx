@@ -622,6 +622,7 @@ export function Plane1CockpitShell({
               messages={messages}
               decisionsById={decisionsById}
               onMarkDecisionRead={adapter.onMarkDecisionRead}
+              onInitiateDecisionConfirm={adapter.onInitiateDecisionConfirm}
               onSubmitDecision={adapter.onSubmitDecision}
               onSessionRevoked={adapter.onSessionRevoked}
               onCopyText={adapter.onCopyText}
@@ -638,6 +639,7 @@ export function Plane1CockpitShell({
                     key={decision.id}
                     decision={decision}
                     onMarkDecisionRead={adapter.onMarkDecisionRead}
+                    onInitiateDecisionConfirm={adapter.onInitiateDecisionConfirm}
                     onSubmitDecision={adapter.onSubmitDecision}
                     onSessionRevoked={adapter.onSessionRevoked}
                   />
@@ -682,6 +684,7 @@ export function Plane1CockpitShell({
             decisions={decisions}
             pendingNeedsYouCount={totalPendingNeedsYouCount}
             onMarkDecisionRead={adapter.onMarkDecisionRead}
+            onInitiateDecisionConfirm={adapter.onInitiateDecisionConfirm}
             onSubmitDecision={adapter.onSubmitDecision}
             onSessionRevoked={adapter.onSessionRevoked}
           />

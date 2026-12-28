@@ -123,9 +123,13 @@ import {
   signChannelAuthToken,
   type GuardedBrowserOpsEngineBundle,
 } from '../../plane1-integration-suite/src/bridges.ts';
-import { FileBackedDecisionStore } from './decision-persistence.ts';
+import {
+  FileBackedDecisionStore,
+  type AtomicPersistWriter,
+} from './decision-persistence.ts';
 import {
   PLANE1_CSRF_HEADER,
+  PLANE1_HUMAN_CONFIRM_TOKEN_HEADER,
   PLANE1_SESSION_TOKEN_HEADER,
   type Plane1AutomationJobsResponse,
   type Plane1BotsResponse,
@@ -156,6 +160,12 @@ const COCKPIT_CSS_PATH = path.resolve(
 const HOST_ENTRY_PATH = path.resolve(__dirname, 'host-entry.tsx');
 
 const DEFAULT_MAX_BODY_BYTES = 1_048_576;
+const RUN_ID_PATTERN = /^[A-Za-z0-9._:-]{3,128}$/;
+
+const DEFAULT_DESKTOP_ORIGINS: readonly string[] = Object.freeze([
+  'tauri://localhost',
+  'http://tauri.localhost',
+]);
 
 const WIRED_PACKAGES: readonly string[] = Object.freeze([
   '@opcorbit/plane1-byos-drivers',
@@ -230,8 +240,12 @@ export interface Plane1RuntimeServerOptions {
   readonly botsRootDir?: string;
   /** Execution mode shown in top BYOS banner and enforced on turn authorization. */
   readonly executionMode?: ExecutionMode;
-  /** Local session token required on all write endpoints. Auto-generated CSPRNG if omitted. */
+  /** Local session token required on ALL `/api/plane1/*` endpoints. Auto-generated CSPRNG if omitted. */
   readonly sessionToken?: string;
+  /** Independent human-confirmation credential required for Browser Ops confirmation receipts & PR merge. */
+  readonly humanConfirmToken?: string;
+  /** Optional custom atomic persist writer for FileBackedDecisionStore (used in disk-failure tests). */
+  readonly decisionPersistWriter?: AtomicPersistWriter;
   /** HMAC signing secret for ChannelAuthToken & browser confirmation receipts. */
   readonly signingSecret?: string;
   /** Additional allowed browser Origin values (e.g. `tauri://localhost`, `http://localhost:3000`). */
@@ -356,6 +370,7 @@ export class Plane1RuntimeServer {
   readonly dataDir: string;
   readonly ownsTempDataDir: boolean;
   readonly sessionToken: string;
+  readonly humanConfirmToken: string;
   readonly signingSecret: string;
   readonly tenantId: string;
   readonly defaultActorId: string;
@@ -392,6 +407,7 @@ export class Plane1RuntimeServer {
   private readonly loadedWorkspaces: LoadedBotWorkspace[];
   private readonly messagesByBotId = new Map<string, CockpitMessage[]>();
   private readonly sessions: SessionSummaryItem[] = [];
+  private readonly usedRunIds = new Set<string>();
   private readonly activeRunAbortControllers = new Map<
     string,
     {
@@ -425,12 +441,18 @@ export class Plane1RuntimeServer {
     this.executionMode = options.executionMode ?? 'byos_internal_self_use';
     this.sessionToken =
       options.sessionToken ?? `p1tok_${crypto.randomBytes(24).toString('hex')}`;
+    this.humanConfirmToken =
+      options.humanConfirmToken ??
+      `p1hcfm_${crypto.randomBytes(24).toString('hex')}`;
     this.signingSecret =
       options.signingSecret ?? `p1sig_${crypto.randomBytes(32).toString('hex')}`;
     this.tenantId = options.tenantId ?? 'tenant_plane1_local';
     this.defaultActorId = options.defaultActorId ?? 'operator_local';
     this.serveHostApp = options.serveHostApp ?? true;
-    this.extraAllowedOrigins = new Set(options.allowedOrigins ?? []);
+    this.extraAllowedOrigins = new Set([
+      ...DEFAULT_DESKTOP_ORIGINS,
+      ...(options.allowedOrigins ?? []),
+    ]);
 
     if (options.dataDir) {
       this.dataDir = path.resolve(options.dataDir);
@@ -574,6 +596,7 @@ export class Plane1RuntimeServer {
       {
         initialPolicyEpoch: options.initialPolicyEpoch ?? 1,
         initialControlEpoch: options.initialControlEpoch ?? 1,
+        persistWriter: options.decisionPersistWriter,
       },
     );
 
@@ -629,14 +652,15 @@ export class Plane1RuntimeServer {
       submitNeedsYouDecision: async (params) => {
         try {
           const card = this.decisionStore.getCard(params.cardId);
-          let doubleConfirm:
-            | { firstConfirmToken: string; secondConfirmPhrase: string }
-            | undefined;
+          // P0-2: NEVER auto-initiate double confirmation on the server!
+          // High-risk irreversible cards require explicit two-stage challenge-response.
           if (params.decision === 'approve' && card.requiresDoubleConfirm) {
-            const challenge = this.decisionStore.initiateDoubleConfirm(card.id);
-            doubleConfirm = {
-              firstConfirmToken: challenge.firstConfirmToken,
-              secondConfirmPhrase: challenge.expectedConfirmPhrase,
+            return {
+              ok: false,
+              httpStatus: 403,
+              errorCode: 'DOUBLE_CONFIRM_REQUIRED',
+              message:
+                'High-risk irreversible decision requires explicit two-stage challenge-response via /initiate-confirm + /submit.',
             };
           }
           const result = this.decisionStore.submitDecision({
@@ -645,7 +669,6 @@ export class Plane1RuntimeServer {
             actorId: params.actorId,
             expectedVersion: params.ifMatchVersion,
             expectedPolicyEpoch: this.decisionStore.getCurrentPolicyEpoch(),
-            doubleConfirm,
           });
           return {
             ok: true,
@@ -848,6 +871,10 @@ export class Plane1RuntimeServer {
       riskLevel: card.riskLevel === 'high_irreversible' ? 'high' : 'low',
       state: uiState,
       isRead: card.isRead,
+      version: card.version,
+      policyEpoch: card.policyEpoch,
+      requiresDoubleConfirm: card.requiresDoubleConfirm,
+      expectedConfirmPhrase: card.expectedConfirmPhrase,
       selectedOptionIds: meta.selectedOptionIds ? [...meta.selectedOptionIds] : undefined,
       note: meta.rationale ?? undefined,
       options: [
@@ -892,10 +919,84 @@ export class Plane1RuntimeServer {
   }
 
   /**
-   * Enforces strict CSRF / Origin / Sec-Fetch-Site + local session token verification
-   * on EVERY write endpoint (`POST`, `PUT`, `PATCH`, `DELETE`).
+   * P0-1 anti-DNS-rebinding check: every HTTP request MUST present an exact loopback
+   * `Host` header matching the server's bound port (`127.0.0.1:<port>`, `localhost:<port>`,
+   * or `[::1]:<port>`). Rejects any forged or mismatched Host with HTTP 403.
    */
-  private verifyWriteSecurity(
+  private verifyHostHeader(
+    req: IncomingMessage,
+    res: ServerResponse,
+  ): boolean {
+    const rawHost = req.headers.host;
+    if (typeof rawHost !== 'string' || rawHost.trim().length === 0) {
+      this.sendJson(res, 403, {
+        ok: false,
+        code: 'ERR_HOST_HEADER_FORBIDDEN',
+        message: 'Missing Host header on loopback Plane 1 runtime server.',
+      });
+      return false;
+    }
+    const port = this.boundAddress?.port ?? this.requestedPort;
+    const normalized = rawHost.trim().toLowerCase();
+    const allowedHosts = new Set([
+      `127.0.0.1:${port}`,
+      `localhost:${port}`,
+      `[::1]:${port}`,
+    ]);
+    if (!allowedHosts.has(normalized)) {
+      this.sendJson(res, 403, {
+        ok: false,
+        code: 'ERR_HOST_HEADER_FORBIDDEN',
+        message: `Host "${rawHost}" is forbidden (anti-DNS-rebinding loopback allowlist enforced).`,
+      });
+      return false;
+    }
+    return true;
+  }
+
+  /**
+   * P0-1 full-route session token verification required on ALL `/api/plane1/*`
+   * endpoints (GET, POST, SSE, diff, screenshots). Constant-time comparison.
+   */
+  private verifySessionToken(
+    req: IncomingMessage,
+    res: ServerResponse,
+  ): boolean {
+    const tokenHeader = req.headers[PLANE1_SESSION_TOKEN_HEADER];
+    const authHeader = req.headers.authorization;
+    const csrfHeader = req.headers[PLANE1_CSRF_HEADER];
+
+    let presentedToken: string | null = null;
+    if (typeof tokenHeader === 'string' && tokenHeader.trim().length > 0) {
+      presentedToken = tokenHeader.trim();
+    } else if (
+      typeof authHeader === 'string' &&
+      authHeader.startsWith('Bearer ')
+    ) {
+      presentedToken = authHeader.slice('Bearer '.length).trim();
+    } else if (typeof csrfHeader === 'string' && csrfHeader.trim().length > 0) {
+      presentedToken = csrfHeader.trim();
+    }
+
+    if (
+      !presentedToken ||
+      !constantTimeStringEqual(presentedToken, this.sessionToken)
+    ) {
+      this.sendJson(res, 401, {
+        ok: false,
+        code: 'ERR_UNAUTHORIZED_SESSION_TOKEN',
+        message: `Missing or invalid ${PLANE1_SESSION_TOKEN_HEADER} for Plane 1 runtime API.`,
+      });
+      return false;
+    }
+
+    return true;
+  }
+
+  /**
+   * Enforces strict CSRF / Origin / Sec-Fetch-Site verification on all write methods.
+   */
+  private verifyWriteOrigin(
     req: IncomingMessage,
     res: ServerResponse,
   ): boolean {
@@ -926,35 +1027,26 @@ export class Plane1RuntimeServer {
       }
     }
 
-    const tokenHeader = req.headers[PLANE1_SESSION_TOKEN_HEADER];
-    const authHeader = req.headers.authorization;
-    const csrfHeader = req.headers[PLANE1_CSRF_HEADER];
-
-    let presentedToken: string | null = null;
-    if (typeof tokenHeader === 'string' && tokenHeader.trim().length > 0) {
-      presentedToken = tokenHeader.trim();
-    } else if (
-      typeof authHeader === 'string' &&
-      authHeader.startsWith('Bearer ')
-    ) {
-      presentedToken = authHeader.slice('Bearer '.length).trim();
-    } else if (typeof csrfHeader === 'string' && csrfHeader.trim().length > 0) {
-      presentedToken = csrfHeader.trim();
-    }
-
-    if (
-      !presentedToken ||
-      !constantTimeStringEqual(presentedToken, this.sessionToken)
-    ) {
-      this.sendJson(res, 401, {
-        ok: false,
-        code: 'ERR_UNAUTHORIZED_SESSION_TOKEN',
-        message: `Missing or invalid ${PLANE1_SESSION_TOKEN_HEADER} for Plane 1 write request.`,
-      });
-      return false;
-    }
-
     return true;
+  }
+
+  /**
+   * Verifies independent human confirmation credential (distinct from `sessionToken`)
+   * for privileged irreversible actions (Browser Ops confirmation receipt & PR merge).
+   */
+  private verifyHumanConfirmToken(
+    req: IncomingMessage,
+    bodyToken?: unknown,
+  ): boolean {
+    const headerToken = req.headers[PLANE1_HUMAN_CONFIRM_TOKEN_HEADER];
+    const candidate =
+      typeof headerToken === 'string' && headerToken.trim().length > 0
+        ? headerToken.trim()
+        : typeof bodyToken === 'string' && bodyToken.trim().length > 0
+          ? bodyToken.trim()
+          : null;
+    if (!candidate) return false;
+    return constantTimeStringEqual(candidate, this.humanConfirmToken);
   }
 
   private setCommonSecurityHeaders(
@@ -975,7 +1067,7 @@ export class Plane1RuntimeServer {
       res.setHeader('Vary', 'Origin');
       res.setHeader(
         'Access-Control-Allow-Headers',
-        `Content-Type, Authorization, ${PLANE1_SESSION_TOKEN_HEADER}, ${PLANE1_CSRF_HEADER}`,
+        `Content-Type, Authorization, ${PLANE1_SESSION_TOKEN_HEADER}, ${PLANE1_CSRF_HEADER}, ${PLANE1_HUMAN_CONFIRM_TOKEN_HEADER}`,
       );
       res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
     }
@@ -1062,6 +1154,11 @@ export class Plane1RuntimeServer {
   ): Promise<void> {
     this.setCommonSecurityHeaders(req, res);
 
+    // P0-1: Strict Host allowlist on EVERY route (anti-DNS-rebinding)
+    if (!this.verifyHostHeader(req, res)) {
+      return;
+    }
+
     const method = (req.method ?? 'GET').toUpperCase();
     const rawUrl = req.url ?? '/';
     const base = this.boundAddress?.url ?? `http://${this.host}`;
@@ -1074,7 +1171,7 @@ export class Plane1RuntimeServer {
       return;
     }
 
-    // Thin Host UI & local target fixture (loopback only)
+    // Thin Host UI & local target fixture (loopback only, ZERO secrets embedded!)
     if (this.serveHostApp && method === 'GET') {
       if (pathname === '/' || pathname === '/index.html') {
         await this.handleServeHostHtml(res);
@@ -1116,14 +1213,28 @@ export class Plane1RuntimeServer {
       }
     }
 
-    // All write endpoints MUST pass CSRF / Origin / Session Token verification
-    if (
+    // P0-1: ALL /api/plane1/* endpoints (GET, POST, SSE, diff, screenshots) require valid sessionToken
+    if (pathname.startsWith('/api/plane1/')) {
+      if (
+        method === 'POST' ||
+        method === 'PUT' ||
+        method === 'PATCH' ||
+        method === 'DELETE'
+      ) {
+        if (!this.verifyWriteOrigin(req, res)) {
+          return;
+        }
+      }
+      if (!this.verifySessionToken(req, res)) {
+        return;
+      }
+    } else if (
       method === 'POST' ||
       method === 'PUT' ||
       method === 'PATCH' ||
       method === 'DELETE'
     ) {
-      if (!this.verifyWriteSecurity(req, res)) {
+      if (!this.verifyWriteOrigin(req, res) || !this.verifySessionToken(req, res)) {
         return;
       }
     }
@@ -1216,7 +1327,7 @@ export class Plane1RuntimeServer {
       return;
     }
 
-    // 6. Decisions (Read / Submit / Revoke + Create)
+    // 6. Decisions (Read / Initiate-Confirm / Submit / Revoke + Create)
     if (method === 'GET' && pathname === '/api/plane1/decisions') {
       this.handleGetDecisions(res);
       return;
@@ -1226,12 +1337,16 @@ export class Plane1RuntimeServer {
       return;
     }
     const decisionActionMatch =
-      /^\/api\/plane1\/decisions\/([^/]+)\/(read|submit|revoke)$/.exec(pathname);
+      /^\/api\/plane1\/decisions\/([^/]+)\/(read|initiate-confirm|submit|revoke)$/.exec(
+        pathname,
+      );
     if (method === 'POST' && decisionActionMatch?.[1] && decisionActionMatch[2]) {
       const id = decodeURIComponent(decisionActionMatch[1]);
       const action = decisionActionMatch[2];
       if (action === 'read') {
         await this.handleMarkDecisionRead(id, req, res);
+      } else if (action === 'initiate-confirm') {
+        await this.handleInitiateDecisionConfirm(id, res);
       } else if (action === 'submit') {
         await this.handleSubmitDecision(id, req, res);
       } else {
@@ -1276,9 +1391,9 @@ export class Plane1RuntimeServer {
   private async handleServeHostHtml(res: ServerResponse): Promise<void> {
     const { worktrees } = await this.listAllTenantWorktrees();
     const activeWorktree = worktrees.find((w) => w.status === 'active') ?? null;
+    // P0-1: STRICTLY NEVER embed sessionToken or humanConfirmToken in GET / HTML!
     const bootstrap: Plane1HostBootstrapConfig = {
       apiBaseUrl: this.boundAddress?.url ?? '',
-      sessionToken: this.sessionToken,
       executionMode: this.executionMode,
       initialBotId: this.loadedWorkspaces[0]?.id ?? null,
       initialWorktreeId: activeWorktree?.id ?? null,
@@ -1626,7 +1741,34 @@ export class Plane1RuntimeServer {
     }
 
     const driverId: ByosDriverId = body.driverId ?? 'agy';
-    const runId = body.runId ?? `run_${crypto.randomBytes(6).toString('hex')}`;
+    // P1-2: Server-authoritative unique runId; reject duplicate/colliding custom runIds with 409
+    let runId: string;
+    if (body.runId !== undefined) {
+      if (typeof body.runId !== 'string' || !RUN_ID_PATTERN.test(body.runId)) {
+        this.sendJson(res, 400, {
+          ok: false,
+          code: 'ERR_TURN_INVALID_RUN_ID',
+          message: 'runId must match /^[A-Za-z0-9._:-]{3,128}$/.',
+        });
+        return;
+      }
+      if (
+        this.activeRunAbortControllers.has(body.runId) ||
+        this.usedRunIds.has(body.runId)
+      ) {
+        this.sendJson(res, 409, {
+          ok: false,
+          code: 'ERR_RUN_ID_CONFLICT',
+          message: `runId "${body.runId}" is already active or previously used.`,
+        });
+        return;
+      }
+      runId = body.runId;
+    } else {
+      runId = `run_${crypto.randomUUID()}`;
+    }
+    this.usedRunIds.add(runId);
+
     const sessionId = body.sessionId ?? `sess_${body.botId}_primary`;
     const providerFamily = resolveProviderFamily(driverId, body.model);
 
@@ -1766,15 +1908,29 @@ export class Plane1RuntimeServer {
     });
 
     let assistantAccum = '';
-    const onClientClose = () => {
+    // P1-1: In Node 22/24, `req.once('close')` fires right after reading request body and does
+    // NOT fire on response stream disconnect. Listen on `res.once('close')` instead!
+    const onResponseClose = () => {
       if (!res.writableEnded) {
         controller.abort('client_disconnected');
+        this.byosBridge.releaseRunLease(runId, 'sse_client_disconnected');
+        const activeProc = this.byosBridge
+          .getActiveProcesses()
+          .find((p) => p.runId === runId);
+        if (activeProc) {
+          void this.byosBridge
+            .revokeAndKillProcessGroup(activeProc, 'manual_kill')
+            .catch(() => {});
+        }
       }
     };
-    req.once('close', onClientClose);
+    res.once('close', onResponseClose);
 
     try {
       for await (const event of guardEval.stream) {
+        if (res.destroyed || res.writableEnded) {
+          break;
+        }
         if (event.type === 'text_delta') {
           assistantAccum += event.delta;
         }
@@ -1824,7 +1980,7 @@ export class Plane1RuntimeServer {
         message: errMessage,
       });
     } finally {
-      req.off('close', onClientClose);
+      res.off('close', onResponseClose);
       this.activeRunAbortControllers.delete(runId);
       this.byosBridge.releaseRunLease(runId, 'http_sse_turn_finally');
       if (!res.writableEnded) {
@@ -2155,11 +2311,22 @@ export class Plane1RuntimeServer {
 
     try {
       if (action === 'merge') {
-        if (body.humanConfirmed !== true) {
+        // P1-4: NEVER synthesize a fallback hcfm token on the server!
+        // Require explicit humanConfirmed=true AND an externally provided, verified human confirmation token.
+        const rawExternalToken =
+          typeof body.humanConfirmationToken === 'string'
+            ? body.humanConfirmationToken.trim()
+            : '';
+        if (
+          body.humanConfirmed !== true ||
+          rawExternalToken.length === 0 ||
+          !this.verifyHumanConfirmToken(req, rawExternalToken)
+        ) {
           this.sendJson(res, 403, {
             ok: false,
-            code: 'ERR_AUTO_MERGE_FORBIDDEN',
-            message: 'Manual human confirmation is strictly required before merging a PR.',
+            code: 'ERR_HUMAN_CONFIRMATION_REQUIRED',
+            message:
+              'PR merge requires explicit humanConfirmed=true and a valid external humanConfirmationToken (auto-merge and server-synthesized tokens are forbidden).',
           });
           return;
         }
@@ -2168,9 +2335,7 @@ export class Plane1RuntimeServer {
           prRef: body.prRef ?? '',
           mergeMethod: 'squash',
           confirmedBy: this.defaultActorId,
-          humanConfirmationToken:
-            body.humanConfirmationToken ??
-            `hcfm_${crypto.randomBytes(8).toString('hex')}`,
+          humanConfirmationToken: rawExternalToken,
         });
         this.sendJson(res, 200, { ok: true, result: merged });
         return;
@@ -2262,6 +2427,20 @@ export class Plane1RuntimeServer {
 
     try {
       if (action === 'issue_confirmation_receipt') {
+        // P0-1: Independent human confirmation credential strictly required to mint browser receipts
+        if (
+          body.humanConfirmed !== true ||
+          !this.verifyHumanConfirmToken(req, body.humanConfirmToken)
+        ) {
+          this.sendJson(res, 403, {
+            ok: false,
+            code: 'ERR_HUMAN_CONFIRM_TOKEN_REQUIRED',
+            message:
+              'Issuing an irreversible browser confirmation receipt requires humanConfirmed=true and a valid independent x-opcorbit-human-confirm-token.',
+          });
+          return;
+        }
+
         const pendingRecord = this.pendingBrowserConfirmations.get(sessionId);
         const targetUrl =
           typeof body.targetUrl === 'string'
@@ -2638,6 +2817,69 @@ export class Plane1RuntimeServer {
     }
   }
 
+  /**
+   * P0-2 Stage 1 of real two-stage human confirmation: issues a server-generated
+   * `challengeToken` and `expectedConfirmPhrase` WITHOUT mutating approval state
+   * or issuing any `serverReceiptId`.
+   */
+  private async handleInitiateDecisionConfirm(
+    cardId: string,
+    res: ServerResponse,
+  ): Promise<void> {
+    try {
+      const card = this.decisionStore.getCard(cardId);
+      if (!card.requiresDoubleConfirm) {
+        this.sendJson(res, 200, {
+          ok: true,
+          cardId: card.id,
+          requiresDoubleConfirm: false,
+          challengeToken: null,
+          expectedConfirmPhrase: null,
+          firstConfirmedAt: new Date().toISOString(),
+          version: card.version,
+          policyEpoch: card.policyEpoch,
+        });
+        return;
+      }
+
+      const challenge = this.decisionStore.initiateDoubleConfirm(card.id);
+      const updatedCard = this.decisionStore.getCard(card.id);
+      this.sendJson(res, 200, {
+        ok: true,
+        cardId: challenge.cardId,
+        requiresDoubleConfirm: true,
+        challengeToken: challenge.firstConfirmToken,
+        expectedConfirmPhrase: challenge.expectedConfirmPhrase,
+        firstConfirmedAt: challenge.firstConfirmedAt,
+        version: updatedCard.version,
+        policyEpoch: updatedCard.policyEpoch,
+      });
+    } catch (err) {
+      if (err instanceof DecisionRevokedError || err instanceof StalePolicyEpochError) {
+        this.sendJson(res, 401, {
+          ok: false,
+          code: err.code,
+          message: err.message,
+          revoked: true,
+        });
+        return;
+      }
+      if (err instanceof DecisionCardError && err.code === 'CARD_ALREADY_DECIDED') {
+        this.sendJson(res, 409, {
+          ok: false,
+          code: err.code,
+          message: err.message,
+        });
+        return;
+      }
+      this.sendJson(res, 404, {
+        ok: false,
+        code: err instanceof DecisionCardError ? err.code : 'ERR_INITIATE_CONFIRM_FAILED',
+        message: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
   private async handleSubmitDecision(
     cardId: string,
     req: IncomingMessage,
@@ -2652,11 +2894,28 @@ export class Plane1RuntimeServer {
       expectedPolicyEpoch?: number;
       confirmedStage1At?: string;
       confirmedStage2At?: string;
+      challengeToken?: string;
+      confirmationPhrase?: string;
       doubleConfirm?: {
         firstConfirmToken: string;
         secondConfirmPhrase: string;
       };
     }>(req);
+
+    // P1-5: Require explicit integer `expectedVersion` for optimistic locking (NEVER default!)
+    if (
+      typeof body.expectedVersion !== 'number' ||
+      !Number.isInteger(body.expectedVersion) ||
+      body.expectedVersion < 1
+    ) {
+      this.sendJson(res, 400, {
+        ok: false,
+        httpStatus: 400,
+        code: 'ERR_EXPECTED_VERSION_REQUIRED',
+        message: 'Explicit integer expectedVersion (>= 1) is required for optimistic locking.',
+      } satisfies DecisionSubmitResult);
+      return;
+    }
 
     try {
       const card = this.decisionStore.getCard(cardId);
@@ -2689,24 +2948,43 @@ export class Plane1RuntimeServer {
         }
       }
 
-      let doubleConfirm = body.doubleConfirm;
-      if (action === 'approve' && card.requiresDoubleConfirm && !doubleConfirm) {
-        // After verifying genuine Stage1 -> Stage2 UI confirmation, execute server-side challenge
-        const challenge = this.decisionStore.initiateDoubleConfirm(card.id);
-        doubleConfirm = {
-          firstConfirmToken: challenge.firstConfirmToken,
-          secondConfirmPhrase: challenge.expectedConfirmPhrase,
-        };
+      // P0-2: NEVER auto-initiate double confirmation inside /submit!
+      // Caller MUST supply challengeToken + confirmationPhrase obtained from /initiate-confirm.
+      const resolvedDoubleConfirm =
+        body.doubleConfirm ??
+        (typeof body.challengeToken === 'string' &&
+        typeof body.confirmationPhrase === 'string'
+          ? {
+              firstConfirmToken: body.challengeToken,
+              secondConfirmPhrase: body.confirmationPhrase,
+            }
+          : undefined);
+
+      if (action === 'approve' && card.requiresDoubleConfirm) {
+        if (
+          !resolvedDoubleConfirm ||
+          !resolvedDoubleConfirm.firstConfirmToken.trim() ||
+          !resolvedDoubleConfirm.secondConfirmPhrase.trim()
+        ) {
+          this.sendJson(res, 400, {
+            ok: false,
+            httpStatus: 400,
+            code: 'DOUBLE_CONFIRM_REQUIRED',
+            message:
+              'High-risk irreversible decision requires challengeToken + confirmationPhrase from POST /api/plane1/decisions/:id/initiate-confirm.',
+          } satisfies DecisionSubmitResult);
+          return;
+        }
       }
 
       const result = this.decisionStore.submitDecision({
         cardId: card.id,
         action,
         actorId: body.actorId ?? this.defaultActorId,
-        expectedVersion: body.expectedVersion ?? card.version,
+        expectedVersion: body.expectedVersion,
         expectedPolicyEpoch:
           body.expectedPolicyEpoch ?? card.policyEpoch,
-        doubleConfirm,
+        doubleConfirm: resolvedDoubleConfirm,
         selectedOptionIds: body.selectedOptionIds,
         rationale: body.rationale ?? null,
         confirmedStage1At: body.confirmedStage1At ?? null,
@@ -2732,7 +3010,17 @@ export class Plane1RuntimeServer {
         this.sendJson(res, 401, failPayload);
         return;
       }
-      if (err instanceof OptimisticLockError || err instanceof DoubleConfirmRequiredError) {
+      if (err instanceof DoubleConfirmRequiredError) {
+        const failPayload: DecisionSubmitResult = {
+          ok: false,
+          httpStatus: 403,
+          code: err.code,
+          message: err.message,
+        };
+        this.sendJson(res, 403, failPayload);
+        return;
+      }
+      if (err instanceof OptimisticLockError) {
         const failPayload: DecisionSubmitResult = {
           ok: false,
           httpStatus: 409,

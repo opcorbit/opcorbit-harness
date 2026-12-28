@@ -5,6 +5,7 @@
 
 export {
   PLANE1_CSRF_HEADER,
+  PLANE1_HUMAN_CONFIRM_TOKEN_HEADER,
   PLANE1_SESSION_TOKEN_HEADER,
   type Plane1AutomationJobsResponse,
   type Plane1BotsResponse,
@@ -15,6 +16,7 @@ export {
   type Plane1DiffResponse,
   type Plane1EngineSwitchEvent,
   type Plane1HostBootstrapConfig,
+  type Plane1HostBridge,
   type Plane1MessagesResponse,
   type Plane1MobileCommuteResponse,
   type Plane1QuotaResponse,
@@ -28,6 +30,9 @@ export {
 
 export {
   FileBackedDecisionStore,
+  type AtomicPersistWriter,
+  type DecisionCardMetadata,
+  type FileBackedDecisionStoreOptions,
   type PersistedDecisionRecord,
 } from './decision-persistence.ts';
 

@@ -4,7 +4,9 @@
  *
  * REAL Headless Chromium Playwright E2E Test (Zero Mocks!):
  * Opens `<Plane1CockpitShell adapter={httpAdapter} />` served by a live `Plane1RuntimeServer`
- * on `127.0.0.1:0` and verifies all 6 anti-fake-green cockpit acceptance criteria end-to-end.
+ * on `127.0.0.1:0` with out-of-band host bridge injection (zero sessionToken in GET / HTML)
+ * and verifies all 6 anti-fake-green cockpit acceptance criteria + real two-stage phrase
+ * double-confirmation end-to-end.
  */
 
 import { execFileSync } from 'node:child_process';
@@ -16,7 +18,11 @@ import { chromium, type Browser } from 'playwright';
 import { afterEach, describe, expect, it } from 'vitest';
 import { BYOS_INTERNAL_SELF_USE_NOTICE } from '../../plane1-cockpit-ui/src/index';
 import type { CliCommandRunner } from '../../plane1-runtime-guard/src/index.ts';
-import { Plane1RuntimeServer, type Plane1DiffResponse } from '../src/index.ts';
+import {
+  PLANE1_SESSION_TOKEN_HEADER,
+  Plane1RuntimeServer,
+  type Plane1DiffResponse,
+} from '../src/index.ts';
 
 const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 
@@ -93,7 +99,6 @@ function createTempGitRepoWithDiff(baseDir: string): string {
   );
   execFileSync('git', ['add', '.'], { cwd: repoDir });
   execFileSync('git', ['commit', '-m', 'chore: initial demo.ts'], { cwd: repoDir });
-  // Real unstaged diff
   fs.writeFileSync(
     path.join(repoDir, 'src', 'demo.ts'),
     [
@@ -181,7 +186,7 @@ afterEach(async () => {
 });
 
 describe('Plane 1 Real Chromium Cockpit E2E (Plane1RuntimeServer + HttpCockpitAdapter + Plane1CockpitShell)', () => {
-  it('passes all 6 anti-fake-green real browser interaction criteria with distinct PNG proofs', async () => {
+  it('passes all 6 anti-fake-green real browser interaction criteria with out-of-band auth, real two-stage confirmation phrase, and distinct PNG proofs', async () => {
     const dataDir = createTempDir('p1-e2e-');
     const screenshotDir = createTempDir('p1-e2e-shots-');
     const repoDir = createTempGitRepoWithDiff(dataDir);
@@ -200,7 +205,6 @@ describe('Plane 1 Real Chromium Cockpit E2E (Plane1RuntimeServer + HttpCockpitAd
     });
     activeServers.push(server);
 
-    // Register real Git repo + worktree
     const repo = await server.repoRegistry.registerRepo({
       tenantId: server.tenantId,
       name: 'cockpit-demo-repo',
@@ -217,12 +221,11 @@ describe('Plane 1 Real Chromium Cockpit E2E (Plane1RuntimeServer + HttpCockpitAd
       isMainWorktree: true,
     });
 
-    // Seed real Needs you decision cards on disk (1 active unread + 1 revoked)
     server.decisionStore.createCard({
       id: 'card_e2e_approve',
       botId: 'bot_cos',
       title: '确认 Plane 1 运行时合流发布',
-      summary: '验证两段确认与服务端持久化回执后放行。',
+      summary: '验证两段确认挑战与服务端持久化回执后放行。',
       riskLevel: 'high_irreversible',
       targetLabel: 'release/plane1-full',
     });
@@ -240,12 +243,38 @@ describe('Plane 1 Real Chromium Cockpit E2E (Plane1RuntimeServer + HttpCockpitAd
     });
 
     const addr = await server.start();
+
+    // [P0-1] Verify GET / HTML contains ZERO sessionToken before opening browser
+    const rawHtml = await (await fetch(addr.url)).text();
+    expect(rawHtml).not.toContain(server.sessionToken);
+
     const browser = await chromium.launch({ headless: true });
     activeBrowsers.push(browser);
 
     const context = await browser.newContext({
       viewport: { width: 1440, height: 900 },
     });
+    // Out-of-band host bridge injection (mirrors Tauri IPC preload; never embedded in GET / HTML)
+    await context.addInitScript(
+      ({ sessionToken, humanConfirmToken }) => {
+        (
+          window as unknown as {
+            __OPCORBIT_PLANE1_HOST_BRIDGE__: {
+              getSessionToken: () => string;
+              getHumanConfirmToken: () => string;
+            };
+          }
+        ).__OPCORBIT_PLANE1_HOST_BRIDGE__ = {
+          getSessionToken: () => sessionToken,
+          getHumanConfirmToken: () => humanConfirmToken,
+        };
+      },
+      {
+        sessionToken: server.sessionToken,
+        humanConfirmToken: server.humanConfirmToken,
+      },
+    );
+
     const page = await context.newPage();
 
     const pageErrors: string[] = [];
@@ -262,7 +291,6 @@ describe('Plane 1 Real Chromium Cockpit E2E (Plane1RuntimeServer + HttpCockpitAd
       await bannerText.waitFor({ state: 'visible', timeout: 15_000 });
       expect(await bannerText.textContent()).toBe(BYOS_INTERNAL_SELF_USE_NOTICE);
 
-      // Verify all 5 bots loaded from disk
       for (const botId of [
         'bot_cos',
         'bot_researcher',
@@ -275,7 +303,6 @@ describe('Plane 1 Real Chromium Cockpit E2E (Plane1RuntimeServer + HttpCockpitAd
           .waitFor({ state: 'visible', timeout: 10_000 });
       }
 
-      // Verify live quota traffic light states
       expect(
         await page.getByTestId('quota-item-agy_gemini').getAttribute('data-level'),
       ).toBe('green');
@@ -289,7 +316,6 @@ describe('Plane 1 Real Chromium Cockpit E2E (Plane1RuntimeServer + HttpCockpitAd
         await page.getByTestId('quota-item-grok').getAttribute('data-level'),
       ).toBe('green');
 
-      // Capture temporary PNG #1 (initial neutral light cockpit state)
       await page.screenshot({ path: shot1Path });
 
       // Criterion ②: Cmd/Ctrl+K opens Command Palette and switches Bot
@@ -310,13 +336,12 @@ describe('Plane 1 Real Chromium Cockpit E2E (Plane1RuntimeServer + HttpCockpitAd
         .getByTestId('decision-card-card_e2e_approve')
         .waitFor({ state: 'visible' });
 
-      // Criterion ③: Needs you card — Mark Read NEVER turns green -> Two-stage submit -> real receipt -> persists on reload; Revoked card locked
+      // Criterion ③: Mark Read NEVER turns green -> Real Two-Stage Server Challenge + Typed Phrase -> real receipt -> persists on reload; Revoked card locked
       const approveBadge = page.getByTestId(
         'decision-state-badge-card_e2e_approve',
       );
       expect(await approveBadge.getAttribute('data-decision-state')).toBe('read');
 
-      // Click "标为已读" -> MUST stay `read`, NEVER green, NO receipt
       const markReadBtn = page.getByTestId(
         'decision-mark-read-btn-card_e2e_approve',
       );
@@ -332,7 +357,7 @@ describe('Plane 1 Real Chromium Cockpit E2E (Plane1RuntimeServer + HttpCockpitAd
         await page.getByTestId('decision-receipt-card_e2e_approve').count(),
       ).toBe(0);
 
-      // High-risk card hides recommendation tag; complete Stage 1 -> Stage 2 submit
+      // Stage 1: select approve + click "进入二次确认" -> triggers real POST /initiate-confirm
       await page
         .locator(
           '[data-testid="decision-card-card_e2e_approve"] input[value="approve"]',
@@ -342,9 +367,24 @@ describe('Plane 1 Real Chromium Cockpit E2E (Plane1RuntimeServer + HttpCockpitAd
       await page
         .getByTestId('decision-stage2-panel-card_e2e_approve')
         .waitFor({ state: 'visible' });
-      await page.getByTestId('decision-stage2-submit-card_e2e_approve').click();
 
-      // Wait for authoritative server receipt & green approved_persisted state
+      // [P0-2] Stage 2 submit button MUST stay disabled until exact server-issued phrase is typed!
+      const stage2SubmitBtn = page.getByTestId(
+        'decision-stage2-submit-card_e2e_approve',
+      );
+      expect(await stage2SubmitBtn.isDisabled()).toBe(true);
+      const expectedPhrase =
+        (await page
+          .getByTestId('decision-expected-phrase-card_e2e_approve')
+          .textContent()) ?? '';
+      expect(expectedPhrase).toBe('CONFIRM:card_e2e_approve');
+
+      await page
+        .getByTestId('decision-confirm-phrase-input-card_e2e_approve')
+        .fill(expectedPhrase);
+      expect(await stage2SubmitBtn.isDisabled()).toBe(false);
+      await stage2SubmitBtn.click();
+
       const receiptEl = page.getByTestId('decision-receipt-card_e2e_approve');
       await receiptEl.waitFor({ state: 'visible', timeout: 10_000 });
       expect(await approveBadge.getAttribute('data-decision-state')).toBe(
@@ -391,14 +431,12 @@ describe('Plane 1 Real Chromium Cockpit E2E (Plane1RuntimeServer + HttpCockpitAd
       const composer = page.getByTestId('composer-textarea');
       await composer.fill('KEEP_RUNNING_FOR_ESC_TEST');
       await page.getByTestId('composer-submit-btn').click();
-      // Wait for real active turn to be running on server
       await page.waitForFunction(() => {
         return Boolean(
           document.querySelector('[data-testid="abort-turn-btn"]'),
         );
       });
 
-      // Open right Diff drawer and verify real Git repo diff file renders
       await page.getByTestId('header-toggle-diff-btn').click();
       await page
         .getByTestId('diff-review-drawer-tab')
@@ -407,7 +445,6 @@ describe('Plane 1 Real Chromium Cockpit E2E (Plane1RuntimeServer + HttpCockpitAd
         await page.getByTestId('diff-review-drawer-tab').textContent(),
       ).toContain('src/demo.ts');
 
-      // Add line-level comment on added line 3 and dispatch back to server
       await page.getByTestId('diff-annotate-btn-new-3').click();
       await page
         .getByTestId('diff-annotation-input')
@@ -418,9 +455,10 @@ describe('Plane 1 Real Chromium Cockpit E2E (Plane1RuntimeServer + HttpCockpitAd
         .getByTestId('diff-annotations-sent-notice')
         .waitFor({ state: 'visible' });
 
-      // Confirm server actually persisted the line comment in DiffReviewEngine
       const diffCheck = (await (
-        await fetch(`${addr.url}/api/plane1/diff?worktreeId=${mainWt.id}`)
+        await fetch(`${addr.url}/api/plane1/diff?worktreeId=${mainWt.id}`, {
+          headers: { [PLANE1_SESSION_TOKEN_HEADER]: server.sessionToken },
+        })
       ).json()) as Plane1DiffResponse;
       expect(
         diffCheck.annotations.some((a) =>
@@ -434,13 +472,12 @@ describe('Plane 1 Real Chromium Cockpit E2E (Plane1RuntimeServer + HttpCockpitAd
       expect(await page.getByTestId('abort-turn-btn').isVisible()).toBe(true);
       expect(server.byosBridge.getActiveProcesses().length).toBe(1);
 
-      // Cleanly abort the active turn via UI abort button
       await page.getByTestId('abort-turn-btn').click();
       await page.waitForFunction(() => {
         return !document.querySelector('[data-testid="abort-turn-btn"]');
       });
 
-      // Criterion ⑤: Open Browser Ops drawer, trigger real local page PNG screenshot, verify <img> loads cleanly
+      // Criterion ⑤: Open Browser Ops drawer, trigger real local page PNG screenshot, verify authenticated <img> renders cleanly
       await page.getByTestId('header-toggle-browser-btn').click();
       await page
         .getByTestId('browser-ops-drawer-tab')
@@ -456,9 +493,8 @@ describe('Plane 1 Real Chromium Cockpit E2E (Plane1RuntimeServer + HttpCockpitAd
         return Boolean(img && img.complete && img.naturalWidth > 0);
       });
       const imgSrc = await imgLocator.getAttribute('src');
-      expect(imgSrc).toContain('/api/plane1/browser-ops/screenshots/');
+      expect(imgSrc).toMatch(/^blob:/);
 
-      // Toggle dark mode + Browser Ops drawer open for Screenshot #2
       await page.getByTestId('theme-toggle-btn').click();
       await page.screenshot({ path: shot2Path });
 
@@ -472,7 +508,6 @@ describe('Plane 1 Real Chromium Cockpit E2E (Plane1RuntimeServer + HttpCockpitAd
 
       expect(pageErrors).toEqual([]);
     } finally {
-      // Clean up temporary screenshots immediately (never committed to repo)
       for (const p of [shot1Path, shot2Path]) {
         if (fs.existsSync(p)) {
           fs.rmSync(p, { force: true });

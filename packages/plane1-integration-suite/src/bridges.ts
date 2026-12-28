@@ -187,6 +187,7 @@ export class GuardedByosRuntimeBridge {
         yield event;
       }
     } finally {
+      this.activeProcesses.delete(runId);
       this.releaseRunLease(runId, 'bridge_stream_finally');
     }
   }
@@ -488,6 +489,7 @@ export class GuardedByosRuntimeBridge {
         yield event;
       }
     } finally {
+      this.activeProcesses.delete(request.runId);
       this.releaseRunLease(request.runId, 'guarded_resume_finally');
     }
   }

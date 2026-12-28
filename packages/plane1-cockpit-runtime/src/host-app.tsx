@@ -22,12 +22,18 @@ import type {
 
 export interface Plane1ThinHostAppProps {
   readonly config: Plane1HostBootstrapConfig;
+  /** Out-of-band session token injected by trusted host (Tauri IPC / Web BFF / test harness). */
+  readonly sessionToken: string;
+  /** Optional out-of-band independent human confirmation credential. */
+  readonly humanConfirmToken?: string | null;
   readonly adapter?: HttpCockpitAdapter;
   readonly initialTheme?: CockpitThemeMode;
 }
 
 export function Plane1ThinHostApp({
   config,
+  sessionToken,
+  humanConfirmToken,
   adapter: externalAdapter,
   initialTheme = 'light',
 }: Plane1ThinHostAppProps) {
@@ -36,7 +42,8 @@ export function Plane1ThinHostApp({
       externalAdapter ??
       new HttpCockpitAdapter({
         baseUrl: config.apiBaseUrl,
-        sessionToken: config.sessionToken,
+        sessionToken,
+        humanConfirmToken,
         initialExecutionMode: config.executionMode,
         initialBotId: config.initialBotId,
         initialWorktreeId: config.initialWorktreeId,

@@ -16,6 +16,7 @@ import {
 } from '../adapters/stateGuards';
 import type {
   DecisionApprovalState,
+  DecisionDoubleConfirmChallenge,
   DecisionPersistenceReceipt,
   DecisionSubmitPayload,
   DecisionSubmitResult,
@@ -25,6 +26,9 @@ import type {
 export interface NeedsYouDecisionCardProps {
   decision: NeedsYouDecisionItem;
   onMarkDecisionRead?: (decisionId: string) => void | Promise<void>;
+  onInitiateDecisionConfirm?: (
+    decisionId: string,
+  ) => Promise<DecisionDoubleConfirmChallenge>;
   onSubmitDecision: (
     payload: DecisionSubmitPayload,
   ) => Promise<DecisionSubmitResult>;
@@ -49,6 +53,7 @@ const RISK_LABELS = {
 export function NeedsYouDecisionCard({
   decision,
   onMarkDecisionRead,
+  onInitiateDecisionConfirm,
   onSubmitDecision,
   onSessionRevoked,
   compact = false,
@@ -56,6 +61,10 @@ export function NeedsYouDecisionCard({
   const highRisk = isHighRiskDecision(decision.riskLevel);
   const [markingRead, setMarkingRead] = useState(false);
   const [localRead, setLocalRead] = useState<boolean>(Boolean(decision.isRead));
+  const [initiatingConfirm, setInitiatingConfirm] = useState(false);
+  const [challenge, setChallenge] =
+    useState<DecisionDoubleConfirmChallenge | null>(null);
+  const [confirmPhraseInput, setConfirmPhraseInput] = useState('');
 
   const [selectedIds, setSelectedIds] = useState<string[]>(
     () => decision.selectedOptionIds ?? [],
@@ -79,6 +88,8 @@ export function NeedsYouDecisionCard({
     setSelectedIds(decision.selectedOptionIds ?? []);
     setRationale(decision.note ?? '');
     setStage1ConfirmedAt(null);
+    setChallenge(null);
+    setConfirmPhraseInput('');
     setLocalState(null);
     setLocalReceipt(null);
     setLocalError(null);
@@ -137,14 +148,56 @@ export function NeedsYouDecisionCard({
     );
   };
 
-  const handleEnterStage2 = () => {
-    if (controlsDisabled || selectedIds.length === 0) return;
+  const handleEnterStage2 = async () => {
+    if (controlsDisabled || selectedIds.length === 0 || initiatingConfirm) return;
     setLocalError(null);
+    setConfirmPhraseInput('');
+
+    const needsServerChallenge =
+      Boolean(onInitiateDecisionConfirm) &&
+      (decision.requiresDoubleConfirm === true || highRisk) &&
+      !selectedIds.includes('reject');
+
+    if (needsServerChallenge && onInitiateDecisionConfirm) {
+      setInitiatingConfirm(true);
+      try {
+        const issued = await onInitiateDecisionConfirm(decision.id);
+        setChallenge(issued);
+        setStage1ConfirmedAt(issued.firstConfirmedAt ?? new Date().toISOString());
+      } catch (err) {
+        setLocalError(
+          err instanceof Error && err.message
+            ? `无法发起服务端二次确认挑战：${err.message}`
+            : '无法发起服务端二次确认挑战。',
+        );
+      } finally {
+        setInitiatingConfirm(false);
+      }
+      return;
+    }
+
+    setChallenge(null);
     setStage1ConfirmedAt(new Date().toISOString());
   };
 
+  const requiresPhraseMatch = Boolean(
+    challenge?.requiresDoubleConfirm &&
+      challenge.challengeToken &&
+      challenge.expectedConfirmPhrase &&
+      !selectedIds.includes('reject'),
+  );
+
   const handleConfirmSubmit = async () => {
     if (controlsDisabled || selectedIds.length === 0 || !stage1ConfirmedAt) {
+      return;
+    }
+    if (
+      requiresPhraseMatch &&
+      confirmPhraseInput.trim() !== challenge?.expectedConfirmPhrase
+    ) {
+      setLocalError(
+        `请准确输入确认短语「${challenge?.expectedConfirmPhrase ?? ''}」后再提交。`,
+      );
       return;
     }
 
@@ -163,6 +216,16 @@ export function NeedsYouDecisionCard({
       rationale: rationale.trim() ? rationale.trim() : undefined,
       confirmedStage1At: stage1ConfirmedAt,
       confirmedStage2At,
+      expectedVersion: challenge?.version ?? decision.version,
+      expectedPolicyEpoch: challenge?.policyEpoch ?? decision.policyEpoch,
+      ...(requiresPhraseMatch && challenge?.challengeToken
+        ? {
+            doubleConfirm: {
+              firstConfirmToken: challenge.challengeToken,
+              secondConfirmPhrase: confirmPhraseInput.trim(),
+            },
+          }
+        : {}),
     };
 
     try {
@@ -431,11 +494,21 @@ export function NeedsYouDecisionCard({
                 <button
                   type="button"
                   className="p1-btn p1-btn-primary"
-                  disabled={controlsDisabled || selectedIds.length === 0}
-                  onClick={handleEnterStage2}
+                  disabled={
+                    controlsDisabled ||
+                    selectedIds.length === 0 ||
+                    initiatingConfirm
+                  }
+                  onClick={() => {
+                    void handleEnterStage2();
+                  }}
                   data-testid={`decision-stage1-btn-${decision.id}`}
                 >
-                  {isPending ? '服务端核验中…' : '进入二次确认'}
+                  {isPending
+                    ? '服务端核验中…'
+                    : initiatingConfirm
+                      ? '获取挑战中…'
+                      : '进入二次确认'}
                 </button>
               </div>
             </div>
@@ -456,12 +529,38 @@ export function NeedsYouDecisionCard({
                 <strong>二次确认：</strong>
                 即将提交选项「{selectedLabels.join(' / ')}」至服务端持久化落库。
               </div>
+              {requiresPhraseMatch && challenge?.expectedConfirmPhrase && (
+                <label style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                  <span style={{ fontSize: 11.5 }}>
+                    高危不可逆操作须手动输入确认短语：
+                    <code
+                      className="p1-mono"
+                      data-testid={`decision-expected-phrase-${decision.id}`}
+                    >
+                      {challenge.expectedConfirmPhrase}
+                    </code>
+                  </span>
+                  <input
+                    type="text"
+                    className="p1-input p1-mono"
+                    placeholder={challenge.expectedConfirmPhrase}
+                    value={confirmPhraseInput}
+                    disabled={isPending}
+                    onChange={(e) => setConfirmPhraseInput(e.target.value)}
+                    data-testid={`decision-confirm-phrase-input-${decision.id}`}
+                  />
+                </label>
+              )}
               <div className="p1-row" style={{ justifyContent: 'flex-end' }}>
                 <button
                   type="button"
                   className="p1-btn"
                   disabled={isPending}
-                  onClick={() => setStage1ConfirmedAt(null)}
+                  onClick={() => {
+                    setStage1ConfirmedAt(null);
+                    setChallenge(null);
+                    setConfirmPhraseInput('');
+                  }}
                 >
                   返回修改
                 </button>
@@ -470,7 +569,12 @@ export function NeedsYouDecisionCard({
                   className={
                     highRisk ? 'p1-btn p1-btn-danger' : 'p1-btn p1-btn-primary'
                   }
-                  disabled={isPending}
+                  disabled={
+                    isPending ||
+                    (requiresPhraseMatch &&
+                      confirmPhraseInput.trim() !==
+                        challenge?.expectedConfirmPhrase)
+                  }
                   onClick={() => {
                     void handleConfirmSubmit();
                   }}

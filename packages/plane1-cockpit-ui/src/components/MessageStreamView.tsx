@@ -13,6 +13,7 @@ import {
 import type { SyntaxHighlighterAdapter } from '../adapters';
 import type {
   CockpitMessage,
+  DecisionDoubleConfirmChallenge,
   DecisionSubmitPayload,
   DecisionSubmitResult,
   NeedsYouDecisionItem,
@@ -25,6 +26,9 @@ export interface MessageStreamViewProps {
   messages: readonly CockpitMessage[];
   decisionsById?: ReadonlyMap<string, NeedsYouDecisionItem>;
   onMarkDecisionRead?: (decisionId: string) => void | Promise<void>;
+  onInitiateDecisionConfirm?: (
+    decisionId: string,
+  ) => Promise<DecisionDoubleConfirmChallenge>;
   onSubmitDecision?: (
     payload: DecisionSubmitPayload,
   ) => Promise<DecisionSubmitResult>;
@@ -233,6 +237,7 @@ export function MessageStreamView({
   messages,
   decisionsById,
   onMarkDecisionRead,
+  onInitiateDecisionConfirm,
   onSubmitDecision,
   onSessionRevoked,
   onCopyText,
@@ -356,6 +361,7 @@ export function MessageStreamView({
               <NeedsYouDecisionCard
                 decision={linkedDecision}
                 onMarkDecisionRead={onMarkDecisionRead}
+                onInitiateDecisionConfirm={onInitiateDecisionConfirm}
                 onSubmitDecision={onSubmitDecision}
                 onSessionRevoked={onSessionRevoked}
               />

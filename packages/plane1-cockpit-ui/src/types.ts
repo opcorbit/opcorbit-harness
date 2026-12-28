@@ -145,6 +145,10 @@ export interface NeedsYouDecisionItem {
   riskLevel: DecisionRiskLevel;
   state: DecisionApprovalState;
   isRead?: boolean;
+  version?: number;
+  policyEpoch?: number;
+  requiresDoubleConfirm?: boolean;
+  expectedConfirmPhrase?: string | null;
   options: DecisionOption[];
   selectedOptionIds?: string[];
   note?: string;
@@ -154,6 +158,16 @@ export interface NeedsYouDecisionItem {
   createdAt: string;
 }
 
+export interface DecisionDoubleConfirmChallenge {
+  cardId: string;
+  requiresDoubleConfirm: boolean;
+  challengeToken: string | null;
+  expectedConfirmPhrase: string | null;
+  firstConfirmedAt: string | null;
+  version: number;
+  policyEpoch: number;
+}
+
 export interface DecisionSubmitPayload {
   decisionId: string;
   botId: string;
@@ -161,6 +175,12 @@ export interface DecisionSubmitPayload {
   rationale?: string;
   confirmedStage1At: string;
   confirmedStage2At: string;
+  expectedVersion?: number;
+  expectedPolicyEpoch?: number;
+  doubleConfirm?: {
+    firstConfirmToken: string;
+    secondConfirmPhrase: string;
+  };
 }
 
 export type DecisionSubmitResult =
@@ -383,6 +403,9 @@ export interface CockpitAdapter {
   onSendMessage: (payload: ComposerSubmitPayload) => void | Promise<void>;
   onAbortActiveTurn: () => void | Promise<void>;
   onMarkDecisionRead?: (decisionId: string) => void | Promise<void>;
+  onInitiateDecisionConfirm?: (
+    decisionId: string,
+  ) => Promise<DecisionDoubleConfirmChallenge>;
   onSubmitDecision: (
     payload: DecisionSubmitPayload,
   ) => Promise<DecisionSubmitResult>;

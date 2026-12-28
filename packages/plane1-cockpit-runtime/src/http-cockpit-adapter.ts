@@ -8,9 +8,11 @@
  */
 
 import type {
+  BrowserOpsState,
   CockpitAdapter,
   CockpitMessage,
   ComposerSubmitPayload,
+  DecisionDoubleConfirmChallenge,
   DecisionSubmitPayload,
   DecisionSubmitResult,
   DiffLineAnnotation,
@@ -19,6 +21,7 @@ import type {
   SingleActiveOwnership,
 } from '../../plane1-cockpit-ui/src/index';
 import {
+  PLANE1_HUMAN_CONFIRM_TOKEN_HEADER,
   PLANE1_SESSION_TOKEN_HEADER,
   type Plane1BotsResponse,
   type Plane1BrowserPreviewResponse,
@@ -36,6 +39,7 @@ import {
 export interface HttpCockpitAdapterOptions {
   readonly baseUrl: string;
   readonly sessionToken: string;
+  readonly humanConfirmToken?: string | null;
   readonly initialExecutionMode?: ExecutionMode;
   readonly initialBotId?: string | null;
   readonly initialWorktreeId?: string | null;
@@ -60,16 +64,19 @@ const DEFAULT_ENGINE_SELECTION: EngineSelection = {
 export class HttpCockpitAdapter implements CockpitAdapter {
   private readonly baseUrl: string;
   private readonly sessionToken: string;
+  private readonly humanConfirmToken: string | null;
   private readonly browserSessionId: string;
   private readonly defaultBrowserTargetUrl: string | null;
   private readonly fetchImpl: typeof fetch;
   private readonly listeners = new Set<Plane1CockpitStateListener>();
   private state: Plane1CockpitClientState;
   private activeStreamAbortController: AbortController | null = null;
+  private lastScreenshotBlobUrl: string | null = null;
 
   constructor(options: HttpCockpitAdapterOptions) {
     this.baseUrl = options.baseUrl.replace(/\/+$/, '');
     this.sessionToken = options.sessionToken;
+    this.humanConfirmToken = options.humanConfirmToken ?? null;
     this.browserSessionId = options.browserSessionId ?? 'cockpit-browser-main';
     this.defaultBrowserTargetUrl = options.defaultBrowserTargetUrl ?? null;
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
@@ -117,15 +124,67 @@ export class HttpCockpitAdapter implements CockpitAdapter {
     }
   }
 
-  private buildHeaders(write: boolean): Record<string, string> {
+  private buildHeaders(
+    write: boolean,
+    extraHeaders?: Record<string, string>,
+  ): Record<string, string> {
     const headers: Record<string, string> = {
       Accept: 'application/json',
+      // P0-1: ALL /api/plane1/* endpoints (GET and POST) require valid sessionToken
+      [PLANE1_SESSION_TOKEN_HEADER]: this.sessionToken,
+      ...(extraHeaders ?? {}),
     };
     if (write) {
       headers['Content-Type'] = 'application/json';
-      headers[PLANE1_SESSION_TOKEN_HEADER] = this.sessionToken;
     }
     return headers;
+  }
+
+  /**
+   * Resolves authenticated `/api/plane1/browser-ops/screenshots/:id` URLs into
+   * browser-renderable `blob:` URLs via authenticated `fetch` so `<img>` never
+   * puts tokens in query strings and unauthenticated `GET` remains strictly 401.
+   */
+  private async resolveAuthenticatedBrowserOps(
+    browserOps: BrowserOpsState,
+  ): Promise<BrowserOpsState> {
+    if (
+      !browserOps.screenshotUrl ||
+      !browserOps.screenshotUrl.startsWith('/api/plane1/browser-ops/screenshots/')
+    ) {
+      return browserOps;
+    }
+    if (typeof URL === 'undefined' || typeof URL.createObjectURL !== 'function') {
+      return browserOps;
+    }
+    try {
+      const response = await this.fetchImpl(
+        `${this.baseUrl}${browserOps.screenshotUrl}`,
+        {
+          method: 'GET',
+          headers: {
+            Accept: 'image/png',
+            [PLANE1_SESSION_TOKEN_HEADER]: this.sessionToken,
+          },
+          credentials: 'same-origin',
+        },
+      );
+      if (!response.ok) {
+        return { ...browserOps, screenshotUrl: null };
+      }
+      const blob = await response.blob();
+      const nextBlobUrl = URL.createObjectURL(blob);
+      if (this.lastScreenshotBlobUrl) {
+        URL.revokeObjectURL(this.lastScreenshotBlobUrl);
+      }
+      this.lastScreenshotBlobUrl = nextBlobUrl;
+      return {
+        ...browserOps,
+        screenshotUrl: nextBlobUrl,
+      };
+    } catch {
+      return { ...browserOps, screenshotUrl: null };
+    }
   }
 
   private async fetchJson<T>(
@@ -133,12 +192,13 @@ export class HttpCockpitAdapter implements CockpitAdapter {
     init?: {
       readonly method?: 'GET' | 'POST';
       readonly body?: unknown;
+      readonly extraHeaders?: Record<string, string>;
     },
   ): Promise<{ status: number; ok: boolean; data: T }> {
     const method = init?.method ?? 'GET';
     const response = await this.fetchImpl(`${this.baseUrl}${pathWithQuery}`, {
       method,
-      headers: this.buildHeaders(method !== 'GET'),
+      headers: this.buildHeaders(method !== 'GET', init?.extraHeaders),
       body: method !== 'GET' ? JSON.stringify(init?.body ?? {}) : undefined,
       credentials: 'same-origin',
     });
@@ -198,6 +258,10 @@ export class HttpCockpitAdapter implements CockpitAdapter {
           }),
     ]);
 
+    const resolvedBrowserOps = await this.resolveAuthenticatedBrowserOps(
+      previewRes.data.browserOps,
+    );
+
     this.setState({
       executionMode: healthRes.data.executionMode,
       bots: botsRes.data.bots,
@@ -216,7 +280,7 @@ export class HttpCockpitAdapter implements CockpitAdapter {
       sessions: messagesRes.data.sessions,
       diffFiles: diffRes.data.files,
       diffAnnotations: diffRes.data.annotations,
-      browserOps: previewRes.data.browserOps,
+      browserOps: resolvedBrowserOps,
       errorMessage: null,
     });
 
@@ -267,8 +331,11 @@ export class HttpCockpitAdapter implements CockpitAdapter {
       `/api/plane1/browser-ops/${encodeURIComponent(this.browserSessionId)}/preview`,
     );
     if (res.ok) {
+      const resolvedBrowserOps = await this.resolveAuthenticatedBrowserOps(
+        res.data.browserOps,
+      );
       this.setState({
-        browserOps: res.data.browserOps,
+        browserOps: resolvedBrowserOps,
       });
     }
   }
@@ -520,9 +587,45 @@ export class HttpCockpitAdapter implements CockpitAdapter {
     }
   };
 
+  onInitiateDecisionConfirm = async (
+    decisionId: string,
+  ): Promise<DecisionDoubleConfirmChallenge> => {
+    const res = await this.fetchJson<
+      DecisionDoubleConfirmChallenge & { ok: boolean; message?: string }
+    >(
+      `/api/plane1/decisions/${encodeURIComponent(decisionId)}/initiate-confirm`,
+      {
+        method: 'POST',
+        body: {},
+      },
+    );
+    if (!res.ok || !res.data.ok) {
+      throw new Error(
+        res.data?.message ??
+          `服务端拒绝发起二次确认挑战（HTTP ${res.status}）`,
+      );
+    }
+    return {
+      cardId: res.data.cardId,
+      requiresDoubleConfirm: res.data.requiresDoubleConfirm,
+      challengeToken: res.data.challengeToken,
+      expectedConfirmPhrase: res.data.expectedConfirmPhrase,
+      firstConfirmedAt: res.data.firstConfirmedAt,
+      version: res.data.version,
+      policyEpoch: res.data.policyEpoch,
+    };
+  };
+
   onSubmitDecision = async (
     payload: DecisionSubmitPayload,
   ): Promise<DecisionSubmitResult> => {
+    const currentItem = this.state.decisions.find(
+      (d) => d.id === payload.decisionId,
+    );
+    const expectedVersion = payload.expectedVersion ?? currentItem?.version;
+    const expectedPolicyEpoch =
+      payload.expectedPolicyEpoch ?? currentItem?.policyEpoch;
+
     const res = await this.fetchJson<DecisionSubmitResult>(
       `/api/plane1/decisions/${encodeURIComponent(payload.decisionId)}/submit`,
       {
@@ -532,6 +635,9 @@ export class HttpCockpitAdapter implements CockpitAdapter {
           rationale: payload.rationale,
           confirmedStage1At: payload.confirmedStage1At,
           confirmedStage2At: payload.confirmedStage2At,
+          expectedVersion,
+          expectedPolicyEpoch,
+          doubleConfirm: payload.doubleConfirm,
         },
       },
     );
@@ -604,8 +710,12 @@ export class HttpCockpitAdapter implements CockpitAdapter {
         '/api/plane1/browser-ops/issue_confirmation_receipt',
         {
           method: 'POST',
+          extraHeaders: this.humanConfirmToken
+            ? { [PLANE1_HUMAN_CONFIRM_TOKEN_HEADER]: this.humanConfirmToken }
+            : undefined,
           body: {
             sessionId: this.browserSessionId,
+            humanConfirmed: true,
           },
         },
       );
