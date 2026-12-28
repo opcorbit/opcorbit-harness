@@ -37,14 +37,16 @@ export class CorePersistenceUnavailableError extends Error {
 export class DurableVersionConflictError extends Error {
   readonly code:
     | 'CONFLICT_PARAMS_OR_INVALIDATED'
-    | 'PRECONDITION_VERSION_MISMATCH';
+    | 'PRECONDITION_VERSION_MISMATCH'
+    | 'CONTROL_EPOCH_STALE';
   readonly status: 409 | 412;
 
   constructor(
     status: 409 | 412,
     code:
       | 'CONFLICT_PARAMS_OR_INVALIDATED'
-      | 'PRECONDITION_VERSION_MISMATCH',
+      | 'PRECONDITION_VERSION_MISMATCH'
+      | 'CONTROL_EPOCH_STALE',
     message: string,
   ) {
     super(message);
@@ -556,14 +558,18 @@ export async function ensureCorePersistenceSchema(pool: Pool): Promise<void> {
     return existing;
   }
   const initPromise = (async () => {
+    let client: PoolClient | null = null;
     try {
-      await pool.query(W0_A_IDEMPOTENT_DDL);
+      client = await pool.connect();
+      await client.query(W0_A_IDEMPOTENT_DDL);
     } catch (err) {
       schemaReadyByPool.delete(pool);
       throw new CorePersistenceUnavailableError(
         `PG_CORE_PERSISTENCE_UNAVAILABLE: Failed to initialize core PG18 schema (${err instanceof Error ? err.message : String(err)})`,
         { cause: err },
       );
+    } finally {
+      client?.release();
     }
   })();
   schemaReadyByPool.set(pool, initPromise);
@@ -2469,6 +2475,152 @@ export async function pgReserveCommandIdempotencyInFlight(
   };
 }
 
+export async function pgReleaseCommandIdempotencyInFlight(
+  pool: PgQueryable,
+  params: {
+    tenantId: string;
+    scope: string;
+    idempotencyKey: string;
+    operationId?: string | null;
+  },
+): Promise<void> {
+  await ensureSchemaIfPool(pool);
+  const run = async (q: PgQueryable) => {
+    await q.query(
+      `DELETE FROM command_idempotency
+        WHERE tenant_id = $1
+          AND scope = $2
+          AND idempotency_key = $3
+          AND outcome_status = 'in_flight'
+          AND ($4::text IS NULL OR operation_id = $4)`,
+      [
+        params.tenantId,
+        params.scope,
+        params.idempotencyKey,
+        params.operationId ?? null,
+      ],
+    );
+  };
+  if (isPgPool(pool)) {
+    const client = await pool.connect();
+    try {
+      await run(client);
+    } finally {
+      client.release();
+    }
+  } else {
+    await run(pool);
+  }
+}
+
+/**
+ * Attempt 3 P0-A1: Re-validates live PG18 control_epochs and target resource status
+ * BEFORE replaying any cached/PG `approvalSigned=true` idempotency record.
+ * Blocks post-revocation / post-invalidation stale replay with HTTP 409/410.
+ */
+export async function pgAssertApprovalReplayStillValid(
+  client: PgQueryable,
+  params: {
+    tenantId: string;
+    opportunityId?: string | null;
+    expectedControlEpoch: number;
+    draftId?: string | null;
+    releaseId?: string | null;
+    dualDeviceResourceType?: string | null;
+    dualDeviceResourceId?: string | null;
+  },
+): Promise<void> {
+  const epochRes = await client.query<{ max_epoch: string | null }>(
+    `SELECT MAX(epoch_value)::text AS max_epoch
+       FROM control_epochs
+      WHERE tenant_id = $1
+        AND (opportunity_id IS NULL OR ($2::text IS NOT NULL AND opportunity_id = $2))`,
+    [params.tenantId, params.opportunityId ?? null],
+  );
+  const maxRawEpoch = epochRes.rows[0]?.max_epoch;
+  if (maxRawEpoch !== null && maxRawEpoch !== undefined) {
+    const livePublicEpoch = internalBucketToPublicEpoch(Number(maxRawEpoch));
+    if (livePublicEpoch > params.expectedControlEpoch) {
+      throw new DurableVersionConflictError(
+        409,
+        'CONTROL_EPOCH_STALE',
+        `Control epoch advanced to ${livePublicEpoch} (expected ${params.expectedControlEpoch}); replaying stale approvalSigned=true response is forbidden`,
+      );
+    }
+  }
+
+  if (params.draftId) {
+    const draftRes = await client.query<{ status: string; release_id: string }>(
+      `SELECT status, release_id FROM deliverable_drafts WHERE id = $1`,
+      [params.draftId],
+    );
+    const row = draftRes.rows[0];
+    if (row && row.status === 'invalidated') {
+      throw new DurableVersionConflictError(
+        409,
+        'CONFLICT_PARAMS_OR_INVALIDATED',
+        `Deliverable draft ${params.draftId} is invalidated; replaying stale approvalSigned=true response is forbidden`,
+      );
+    }
+    if (row?.release_id && !params.releaseId) {
+      const relRes = await client.query<{ status: string }>(
+        `SELECT status FROM releases WHERE id = $1`,
+        [row.release_id],
+      );
+      const relStatus = relRes.rows[0]?.status;
+      if (relStatus === 'invalidated' || relStatus === 'revoked') {
+        throw new DurableVersionConflictError(
+          409,
+          'CONFLICT_PARAMS_OR_INVALIDATED',
+          `Parent release ${row.release_id} is ${relStatus}; replaying stale approvalSigned=true response is forbidden`,
+        );
+      }
+    }
+  }
+
+  if (params.releaseId) {
+    const relRes = await client.query<{ status: string }>(
+      `SELECT status FROM releases WHERE id = $1`,
+      [params.releaseId],
+    );
+    const relStatus = relRes.rows[0]?.status;
+    if (relStatus === 'invalidated' || relStatus === 'revoked') {
+      throw new DurableVersionConflictError(
+        409,
+        'CONFLICT_PARAMS_OR_INVALIDATED',
+        `Release ${params.releaseId} is ${relStatus}; replaying stale approvalSigned=true response is forbidden`,
+      );
+    }
+  }
+
+  if (params.dualDeviceResourceType && params.dualDeviceResourceId) {
+    const decRes = await client.query<{ status: string; control_epoch: number }>(
+      `SELECT status, control_epoch
+         FROM dual_device_decision_resources
+        WHERE tenant_id = $1 AND resource_type = $2 AND resource_id = $3`,
+      [
+        params.tenantId,
+        params.dualDeviceResourceType,
+        params.dualDeviceResourceId,
+      ],
+    );
+    const row = decRes.rows[0];
+    if (
+      row &&
+      (row.status === 'invalidated_by_evidence' ||
+        row.status === 'revoked_invalidated' ||
+        row.status === 'revoked' ||
+        Number(row.control_epoch) > params.expectedControlEpoch)
+    ) {
+      throw new DurableVersionConflictError(
+        409,
+        'CONTROL_EPOCH_STALE',
+        `Dual-device resource ${params.dualDeviceResourceId} is ${row.status} at controlEpoch ${row.control_epoch}; replaying stale approval is forbidden`,
+      );
+    }
+  }
+}
+
 export async function pgFinalizeCommandIdempotency(
   client: PoolClient,
   record: PersistedIdempotencyRow,
@@ -2829,6 +2981,49 @@ export async function pgUpsertDualDeviceDecisionResource(
   }
 }
 
+/**
+ * Attempt 3 P0-A3 / B6: Appends a late stale result audit record onto an existing
+ * `dual_device_decision_resources` row WITHOUT bumping business version and
+ * strictly asserting `version = $expectedVersion` + `rowCount === 1`.
+ */
+export async function pgAppendDualDeviceLateStaleResult(
+  pool: PgQueryable,
+  params: {
+    tenantId: string;
+    resourceType: VersionedDecisionResource['resourceType'];
+    resourceId: string;
+    expectedVersion: number;
+    lateStaleResults: VersionedDecisionResource['lateStaleResults'];
+    updatedAt: string;
+  },
+): Promise<void> {
+  await ensureSchemaIfPool(pool);
+  const res = await pool.query(
+    `UPDATE dual_device_decision_resources
+        SET late_stale_results = $5::jsonb,
+            updated_at = $6
+      WHERE tenant_id = $1
+        AND resource_type = $2
+        AND resource_id = $3
+        AND version = $4`,
+    [
+      params.tenantId,
+      params.resourceType,
+      params.resourceId,
+      params.expectedVersion,
+      JSON.stringify(params.lateStaleResults),
+      params.updatedAt,
+    ],
+  );
+  if (res.rowCount === 0) {
+    throw new DurableVersionConflictError(
+      412,
+      'PRECONDITION_VERSION_MISMATCH',
+      `Failed to append late stale result for ${params.resourceId}: durable PG18 row missing or version != v${params.expectedVersion}`,
+    );
+  }
+}
+
 export async function pgUpsertDeviceTrustSession(
   pool: PgQueryable,
   row: PersistedDeviceTrustSessionRow,
@@ -2997,6 +3192,7 @@ export async function pgLoadDualDeviceDecisionResources(
 }
 
 export interface PersistedCoreSnapshot {
+  watermark: string;
   controlEpochs: PersistedControlEpochRow[];
   sessions: PersistedSessionRow[];
   deviceTrustSessions: PersistedDeviceTrustSessionRow[];
@@ -3014,6 +3210,37 @@ export interface PersistedCoreSnapshot {
 }
 
 /**
+ * Consensus P1-A (Codex B1 + Grok P1-1): Shared watermark query that can run
+ * either standalone (via `pgFetchCoreStateWatermark`) OR inside the SAME
+ * `REPEATABLE READ` snapshot transaction so `snapshot` and `watermark` are
+ * guaranteed 100% transactionally atomic!
+ */
+export async function pgQueryCoreStateWatermark(
+  client: PgQueryable,
+  tenantId: string,
+): Promise<string> {
+  const res = await client.query<{ wm: string }>(
+    `SELECT concat_ws('|',
+       (SELECT COALESCE(MAX(epoch_value), 0) || ':' || COUNT(*) FROM control_epochs WHERE tenant_id = $1),
+       (SELECT COUNT(*) || ':' || COALESCE(MAX(revoked_at)::text, '') FROM sessions WHERE tenant_id = $1),
+       (SELECT COUNT(*) || ':' || COALESCE(MAX(unbound_at)::text, '') FROM device_trust_sessions WHERE tenant_id = $1),
+       (SELECT COALESCE(SUM(evidence_version), 0) || ':' || COALESCE(MAX(updated_at)::text, '') FROM opportunities WHERE tenant_id = $1),
+       (SELECT COUNT(*) FROM opportunity_evidence WHERE tenant_id = $1),
+       (SELECT COUNT(*) || ':' || COUNT(*) FILTER (WHERE is_read) || ':' || COUNT(*) FILTER (WHERE closed) FROM inbox_items WHERE tenant_id = $1),
+       (SELECT COUNT(*) || ':' || COALESCE(SUM(version), 0) || ':' || COALESCE(MAX(invalidated_at)::text, '') FROM releases WHERE tenant_id = $1),
+       (SELECT COUNT(*) || ':' || COALESCE(SUM(version), 0) || ':' || COALESCE(MAX(updated_at)::text, '') || ':' || COALESCE(COUNT(*) FILTER (WHERE status = 'approved_internal_only'), 0) || ':' || COALESCE(COUNT(*) FILTER (WHERE status = 'returned_for_revision'), 0) FROM deliverable_drafts WHERE tenant_id = $1),
+       (SELECT COUNT(*) || ':' || COALESCE(MAX(revoked_at)::text, '') FROM artifacts WHERE tenant_id = $1),
+       (SELECT COUNT(*) FROM approval_receipts WHERE tenant_id = $1),
+       (SELECT COUNT(*) || ':' || COALESCE(SUM(version), 0) || ':' || COALESCE(MAX(updated_at)::text, '') FROM conversations WHERE tenant_id = $1),
+       (SELECT COUNT(*) || ':' || COALESCE(SUM(version), 0) || ':' || COALESCE(MAX(updated_at)::text, '') || ':' || COALESCE(SUM(jsonb_array_length(late_stale_results)), 0) FROM dual_device_decision_resources WHERE tenant_id = $1),
+       (SELECT COUNT(*) FROM command_idempotency WHERE tenant_id = $1 AND outcome_status <> 'in_flight')
+     ) AS wm`,
+    [tenantId],
+  );
+  return res.rows[0]?.wm ?? '';
+}
+
+/**
  * Codex P1-01: Fast single-query PG18 liveness + cross-process change watermark.
  * Immediately fails if PG18 is unreachable and detects commits from any other process.
  */
@@ -3024,33 +3251,17 @@ export async function pgFetchCoreStateWatermark(
   await ensureCorePersistenceSchema(pool);
   const client = await pool.connect();
   try {
-    const res = await client.query<{ wm: string }>(
-      `SELECT concat_ws('|',
-         (SELECT COALESCE(MAX(epoch_value), 0) || ':' || COUNT(*) FROM control_epochs WHERE tenant_id = $1),
-         (SELECT COUNT(*) || ':' || COALESCE(MAX(revoked_at)::text, '') FROM sessions WHERE tenant_id = $1),
-         (SELECT COUNT(*) || ':' || COALESCE(MAX(unbound_at)::text, '') FROM device_trust_sessions WHERE tenant_id = $1),
-         (SELECT COALESCE(SUM(evidence_version), 0) || ':' || COALESCE(MAX(updated_at)::text, '') FROM opportunities WHERE tenant_id = $1),
-         (SELECT COUNT(*) FROM opportunity_evidence WHERE tenant_id = $1),
-         (SELECT COUNT(*) || ':' || COUNT(*) FILTER (WHERE is_read) || ':' || COUNT(*) FILTER (WHERE closed) FROM inbox_items WHERE tenant_id = $1),
-         (SELECT COUNT(*) || ':' || COALESCE(SUM(version), 0) || ':' || COALESCE(MAX(invalidated_at)::text, '') FROM releases WHERE tenant_id = $1),
-         (SELECT COUNT(*) || ':' || COALESCE(SUM(version), 0) || ':' || COALESCE(MAX(updated_at)::text, '') || ':' || COALESCE(COUNT(*) FILTER (WHERE status = 'approved_internal_only'), 0) || ':' || COALESCE(COUNT(*) FILTER (WHERE status = 'returned_for_revision'), 0) FROM deliverable_drafts WHERE tenant_id = $1),
-         (SELECT COUNT(*) || ':' || COALESCE(MAX(revoked_at)::text, '') FROM artifacts WHERE tenant_id = $1),
-         (SELECT COUNT(*) FROM approval_receipts WHERE tenant_id = $1),
-         (SELECT COUNT(*) || ':' || COALESCE(SUM(version), 0) || ':' || COALESCE(MAX(updated_at)::text, '') FROM conversations WHERE tenant_id = $1),
-         (SELECT COUNT(*) || ':' || COALESCE(SUM(version), 0) || ':' || COALESCE(MAX(updated_at)::text, '') FROM dual_device_decision_resources WHERE tenant_id = $1),
-         (SELECT COUNT(*) FROM command_idempotency WHERE tenant_id = $1 AND outcome_status <> 'in_flight')
-       ) AS wm`,
-      [tenantId],
-    );
-    return res.rows[0]?.wm ?? '';
+    return await pgQueryCoreStateWatermark(client, tenantId);
   } finally {
     client.release();
   }
 }
 
 /**
- * P0-D: Single REPEATABLE READ snapshot across ALL core tables so cold-start
- * hydration never observes torn cross-table state.
+ * P0-D + Consensus P1-A (Codex B1 + Grok P1-1):
+ * Single REPEATABLE READ snapshot across ALL core tables + atomic in-snapshot
+ * watermark sampled on the EXACT SAME client BEFORE COMMIT so concurrent
+ * commits from another process can NEVER desync `lastWatermark` from memory!
  */
 export async function pgLoadCoreSnapshotRepeatableRead(
   pool: Pool,
@@ -3060,6 +3271,7 @@ export async function pgLoadCoreSnapshotRepeatableRead(
   const client = await pool.connect();
   try {
     await client.query('BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY');
+    const watermark = await pgQueryCoreStateWatermark(client, tenantId);
     const controlEpochs = await pgLoadLatestControlEpochs(client, tenantId);
     const sessions = await pgLoadSessions(client, tenantId);
     const deviceTrustSessions = await pgLoadDeviceTrustSessions(client, tenantId);
@@ -3079,6 +3291,7 @@ export async function pgLoadCoreSnapshotRepeatableRead(
     );
     await client.query('COMMIT');
     return {
+      watermark,
       controlEpochs,
       sessions,
       deviceTrustSessions,

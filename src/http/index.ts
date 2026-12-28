@@ -48,6 +48,7 @@ export {
 export {
   CorePersistenceUnavailableError,
   DurableVersionConflictError,
+  bumpCorePublishGeneration,
   ensureCoreStateHydratedFromPg,
   mapCorePersistenceErrorToResponse,
   persistApprovalReceiptToPg,
@@ -62,6 +63,8 @@ export {
   persistOpportunityToPg,
   persistReleaseToPg,
   persistSessionToPg,
+  releasePgIdempotencyInFlight,
+  reservePgIdempotencyBeforeExecution,
   resolveCorePersistencePool,
   withCorePersistenceTransaction,
   type CorePersistenceTx,

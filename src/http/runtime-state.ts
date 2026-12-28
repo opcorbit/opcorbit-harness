@@ -137,8 +137,8 @@ export interface RuntimeControlPlaneAdapter {
   ): number;
   assertExactPartitionNotRevokedSync?(
     tenantId: string,
-    opportunityId?: string | null,
-    expectedExactEpoch?: number,
+    opportunityId: string | null | undefined,
+    expectedExactEpoch: number,
     maxHeartbeatAgeMs?: number,
   ): void;
   bumpControlEpoch(tenantId: string, opportunityId?: string | null): number;
@@ -253,11 +253,27 @@ class InProcessControlPlaneAdapter implements RuntimeControlPlaneAdapter {
 
   assertExactPartitionNotRevokedSync(
     tenantId: string,
-    opportunityId?: string | null,
-    expectedExactEpoch?: number,
+    opportunityId: string | null | undefined,
+    expectedExactEpoch: number,
   ): void {
     const observed = this.getExactPartitionEpoch(tenantId, opportunityId);
-    if (expectedExactEpoch !== undefined && observed > expectedExactEpoch) {
+    if (
+      typeof expectedExactEpoch !== 'number' ||
+      !Number.isInteger(expectedExactEpoch) ||
+      expectedExactEpoch < 1
+    ) {
+      throw new ControlRevocationError(
+        'REVOKED',
+        `CONTROL_EPOCH_REQUIRED: expectedExactEpoch is mandatory for partition ${tenantId}:${opportunityId ?? '*'}`,
+        {
+          partitionKey: `${tenantId}:${opportunityId ?? '*'}`,
+          expectedEpoch: 0,
+          observedEpoch: observed,
+          heartbeatAgeMs: Number.POSITIVE_INFINITY,
+        },
+      );
+    }
+    if (observed > expectedExactEpoch) {
       throw new ControlRevocationError(
         'REVOKED',
         `Exact partition ${tenantId}:${opportunityId ?? '*'} revoked (observed=${observed} > expected=${expectedExactEpoch})`,

@@ -75,6 +75,7 @@ import {
   GET as getDevices,
   POST as postDevices,
 } from '../../app/api/v1/devices/route';
+import { POST as postDeviceVerify } from '../../app/api/v1/devices/verify/route';
 import { POST as postDeviceUnbind } from '../../app/api/v1/devices/[deviceTrustId]/unbind/route';
 import {
   GET as getDeviceDecisions,
@@ -86,12 +87,18 @@ import {
 } from '../../app/api/v1/artifacts/route';
 import { GET as getArtifactById } from '../../app/api/v1/artifacts/[id]/route';
 import { POST as postVerifyReopen } from '../../app/api/v1/artifacts/[id]/verify-reopen/route';
-import { POST as postConversations } from '../../app/api/v1/conversations/route';
+import {
+  GET as getConversations,
+  POST as postConversations,
+} from '../../app/api/v1/conversations/route';
 import {
   GET as getConversationMessages,
   POST as postConversationMessages,
 } from '../../app/api/v1/conversations/[id]/messages/route';
-import { POST as postSwitchModel } from '../../app/api/v1/conversations/[id]/switch-model/route';
+import {
+  GET as getSwitchModel,
+  POST as postSwitchModel,
+} from '../../app/api/v1/conversations/[id]/switch-model/route';
 import { POST as postReopenConversation } from '../../app/api/v1/conversations/[id]/reopen/route';
 import { GET as getAgentById } from '../../app/api/v1/agents/[id]/route';
 import { GET as getWorkItemById } from '../../app/api/v1/work-items/[id]/route';
@@ -366,6 +373,9 @@ function createRealBackendFetch(defaultCookieHeader?: string): typeof fetch {
       if (method === 'GET') return getDevices(request);
       if (method === 'POST') return postDevices(request);
     }
+    if (pathname === '/api/v1/devices/verify' && method === 'POST') {
+      return postDeviceVerify(request);
+    }
     m = /^\/api\/v1\/devices\/([^/]+)\/unbind$/.exec(pathname);
     if (m && method === 'POST') {
       return postDeviceUnbind(request, {
@@ -392,8 +402,9 @@ function createRealBackendFetch(defaultCookieHeader?: string): typeof fetch {
         params: Promise.resolve({ id: decodeURIComponent(m[1]!) }),
       });
     }
-    if (pathname === '/api/v1/conversations' && method === 'POST') {
-      return postConversations(request);
+    if (pathname === '/api/v1/conversations') {
+      if (method === 'GET') return getConversations(request);
+      if (method === 'POST') return postConversations(request);
     }
     m = /^\/api\/v1\/conversations\/([^/]+)\/messages$/.exec(pathname);
     if (m && method === 'GET') {
@@ -407,6 +418,11 @@ function createRealBackendFetch(defaultCookieHeader?: string): typeof fetch {
       });
     }
     m = /^\/api\/v1\/conversations\/([^/]+)\/switch-model$/.exec(pathname);
+    if (m && method === 'GET') {
+      return getSwitchModel(request, {
+        params: Promise.resolve({ id: decodeURIComponent(m[1]!) }),
+      });
+    }
     if (m && method === 'POST') {
       return postSwitchModel(request, {
         params: Promise.resolve({ id: decodeURIComponent(m[1]!) }),
@@ -501,8 +517,10 @@ describe.skipIf(!HAS_PG_TEST)(
     let activePool: Pool | null = null;
 
     const coldRestartServer = async (): Promise<Pool> => {
-      if (activePool) {
-        await activePool.end();
+      const prev = activePool;
+      activePool = null;
+      if (prev) {
+        await prev.end();
       }
       activePool = createAppPool(
         { DATABASE_URL: dbHandle!.databaseUrl },
@@ -682,6 +700,7 @@ describe.skipIf(!HAS_PG_TEST)(
           opportunity: oppAlpha,
           currentActor: snap.data.actor,
           reviewerActorId: 'reviewer_b',
+          expectedControlEpoch: oppAlpha.controlEpoch ?? 1,
           fields: {
             serviceName: `K1 Web 实库核准服务 #${i}`,
             requiredInputs: [`Web 脱敏台账 #${i}`, '内部审阅清单'],
@@ -824,6 +843,7 @@ describe.skipIf(!HAS_PG_TEST)(
           opportunity: oppAlpha,
           currentActor: snap.data.actor,
           reviewerActorId: 'reviewer_b',
+          expectedControlEpoch: oppAlpha.controlEpoch ?? 1,
           fields: {
             serviceName: `K1 Mobile 交付件核准 #${i}`,
             requiredInputs: [`iOS 脱敏输入 #${i}`],
@@ -1460,6 +1480,7 @@ describe.skipIf(!HAS_PG_TEST)(
         opportunity: oppAlpha,
         currentActor: snap.data.actor,
         reviewerActorId: 'reviewer_b',
+        expectedControlEpoch: oppAlpha.controlEpoch ?? 1,
         fields: {
           serviceName: 'Desktop F04 真库验证单页',
           requiredInputs: ['脱敏台账摘要', '不可变摘要清单'],
@@ -1856,6 +1877,7 @@ describe.skipIf(!HAS_PG_TEST)(
         opportunity: oppAlpha,
         currentActor: snap.data.actor,
         reviewerActorId: 'reviewer_b',
+        expectedControlEpoch: oppAlpha.controlEpoch ?? 1,
         fields: {
           serviceName: 'P0-B/P0-D/P1-2 综合验证交付件',
           requiredInputs: ['脱敏台账摘要'],
@@ -3548,5 +3570,1137 @@ describe.skipIf(!HAS_PG_TEST)(
         await adminPool.end();
       }
     }, 30_000);
+
+    it('K1-6 (Attempt 3 Surgical Closure): proves P0-A1 post-revocation replay block & strict expectedControlEpoch, P0-A2 SSE pre-exec PG reservation & zero 503 leak, P0-A3 devices/decisions evidence_revision/late_result staging, Consensus P1-A atomic snapshot watermark/generation fence/revoke+verify sync, and Consensus P1-B conversations staged create/switch/reopen', async () => {
+      // Fresh cold boot on active isolated PG18 schema
+      await coldRestartServer();
+      const approverLogin = await loginRealSession('approver_a');
+      const reviewerLogin = await loginRealSession('reviewer_b');
+      const approverFetch = createRealBackendFetch(approverLogin.cookieHeader);
+      const reviewerFetch = createRealBackendFetch(reviewerLogin.cookieHeader);
+
+      // -----------------------------------------------------------------------
+      // Target 1 (P0-A1): Strict expectedControlEpoch (no legacy controlEpoch bypass)
+      // + post-revocation stale replay of approvalSigned=true BLOCKED!
+      // -----------------------------------------------------------------------
+      const snapA1 = await fetchDeliverablesServerSnapshot({
+        fetchImpl: approverFetch,
+      });
+      expect(snapA1.ok).toBe(true);
+      if (!snapA1.ok) throw new Error(snapA1.message);
+      const oppBeta = snapA1.data.opportunities.find(
+        (o) => o.opportunityId === 'opp_alpha_001',
+      )!;
+      expect(oppBeta).toBeDefined();
+
+      // 1a) Legacy alias-only `controlEpoch` (without `expectedControlEpoch`) -> 422 on POST /releases
+      const legacyRelAlias = await approverFetch(`${SERVER_ORIGIN}/api/v1/releases`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'if-match': `"v${oppBeta.evidenceVersion}"`,
+          'idempotency-key': `idem_a1_legacy_rel_${randomUUID().slice(0, 6)}`,
+        },
+        body: JSON.stringify({
+          projectId: oppBeta.projectId,
+          opportunityId: oppBeta.opportunityId,
+          controlEpoch: oppBeta.controlEpoch,
+          fields: {
+            serviceName: 'Legacy Alias Release',
+            requiredInputs: ['脱敏摘要'],
+            deliverableScope: '内部审阅',
+          },
+          checklist: {
+            serviceNameApproved: true,
+            requiredInputsApproved: true,
+            deliverableScopeApproved: true,
+            expiresAtReviewed: true,
+          },
+          reviewerActorId: 'reviewer_b',
+          stage1Confirmation: {
+            confirmationId: 'c_a1_rel_1',
+            actorId: 'approver_a',
+            stage: 1,
+            actionSummary: '阶段1',
+            confirmedAt: '2026-12-28T20:00:00.000Z',
+          },
+          stage2Confirmation: {
+            confirmationId: 'c_a1_rel_2',
+            actorId: 'approver_a',
+            stage: 2,
+            actionSummary: '阶段2',
+            confirmedAt: '2026-12-28T20:00:10.000Z',
+          },
+        }),
+      });
+      expect(legacyRelAlias.status).toBe(422);
+
+      // Issue a valid release + draft on opp_beta_002 (ensure buyerVerified first if needed)
+      let currentOppBeta = oppBeta;
+      if (!currentOppBeta.buyerVerified) {
+        const supp = await submitSupplementBuyerEvidence({
+          opportunity: currentOppBeta,
+          fetchImpl: approverFetch,
+        });
+        expect(supp.ok).toBe(true);
+        const reSnap = await fetchDeliverablesServerSnapshot({
+          fetchImpl: approverFetch,
+        });
+        expect(reSnap.ok).toBe(true);
+        if (!reSnap.ok) throw new Error(reSnap.message);
+        currentOppBeta = reSnap.data.opportunities.find(
+          (o) => o.opportunityId === 'opp_alpha_001',
+        )!;
+      }
+
+      const issuedA1 = await submitIssueReleaseAndGenerateDraft({
+        opportunity: currentOppBeta,
+        currentActor: snapA1.data.actor,
+        reviewerActorId: 'reviewer_b',
+        expectedControlEpoch: currentOppBeta.controlEpoch ?? 1,
+        fields: {
+          serviceName: 'A1 防撤权后重放测试单页',
+          requiredInputs: ['A1 脱敏输入'],
+          deliverableScope: 'A1 内部交付件',
+        },
+        checklist: {
+          serviceNameApproved: true,
+          requiredInputsApproved: true,
+          deliverableScopeApproved: true,
+          expiresAtReviewed: true,
+        },
+        singlePersonMode: false,
+        singlePersonOptInAt: null,
+        stage1ConfirmedAt: '2026-12-28T20:01:00.000Z',
+        stage2ConfirmedAt: '2026-12-28T20:01:10.000Z',
+        fetchImpl: approverFetch,
+      });
+      expect(issuedA1.ok).toBe(true);
+      if (!issuedA1.ok) throw new Error(issuedA1.message);
+      const draftA1 = issuedA1.data.draft;
+      const releaseA1 = issuedA1.data.release;
+
+      // 1b) Legacy alias-only `controlEpoch` (without `expectedControlEpoch`) -> 422 on POST /approve
+      const legacyApproveAlias = await reviewerFetch(
+        `${SERVER_ORIGIN}/api/v1/deliverables/${draftA1.draftId}/approve`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'if-match': `"v${draftA1.version}"`,
+            'idempotency-key': `idem_a1_legacy_app_${randomUUID().slice(0, 6)}`,
+          },
+          body: JSON.stringify({
+            projectId: draftA1.projectId,
+            expectedRenderedSha256: draftA1.renderedSha256,
+            controlEpoch: currentOppBeta.controlEpoch,
+            stage1Confirmation: {
+              confirmationId: 'c_a1_app_1',
+              actorId: 'approver_a',
+              stage: 1,
+              actionSummary: '阶段1',
+              confirmedAt: '2026-12-28T20:02:00.000Z',
+            },
+            stage2Confirmation: {
+              confirmationId: 'c_a1_app_2',
+              actorId: 'reviewer_b',
+              stage: 2,
+              actionSummary: '阶段2',
+              confirmedAt: '2026-12-28T20:02:10.000Z',
+            },
+          }),
+        },
+      );
+      expect(legacyApproveAlias.status).toBe(422);
+
+      // 1c) Approve with valid expectedControlEpoch, then cascade revoke release -> replay MUST fail 409!
+      const approveKeyA1 = `idem_a1_replay_guard_${randomUUID().slice(0, 6)}`;
+      const approveBodyA1 = JSON.stringify({
+        projectId: draftA1.projectId,
+        expectedRenderedSha256: draftA1.renderedSha256,
+        expectedControlEpoch: currentOppBeta.controlEpoch,
+        stage1Confirmation: {
+          confirmationId: 'c_a1_ok_1',
+          actorId: 'approver_a',
+          stage: 1,
+          actionSummary: '阶段1',
+          confirmedAt: '2026-12-28T20:03:00.000Z',
+        },
+        stage2Confirmation: {
+          confirmationId: 'c_a1_ok_2',
+          actorId: 'reviewer_b',
+          stage: 2,
+          actionSummary: '阶段2',
+          confirmedAt: '2026-12-28T20:03:10.000Z',
+        },
+      });
+      const approveOkA1 = await reviewerFetch(
+        `${SERVER_ORIGIN}/api/v1/deliverables/${draftA1.draftId}/approve`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'if-match': `"v${draftA1.version}"`,
+            'idempotency-key': approveKeyA1,
+          },
+          body: approveBodyA1,
+        },
+      );
+      expect(approveOkA1.status).toBe(200);
+
+      // Cascade revoke release (advances opp controlEpoch + invalidates draft + updates RuntimeState opp!)
+      const revokeCascadeA1 = await approverFetch(
+        `${SERVER_ORIGIN}/api/v1/releases/${releaseA1.releaseId}/revoke`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'if-match': `"v${releaseA1.version}"`,
+            'idempotency-key': `idem_a1_revoke_${randomUUID().slice(0, 6)}`,
+          },
+          body: JSON.stringify({
+            reason: 'a1_cascade_revocation',
+            cascadeOpportunityEvidenceRevision: true,
+          }),
+        },
+      );
+      expect(revokeCascadeA1.status).toBe(200);
+
+      // Target 4 (B1 sub-item): Immediately verify GET /opportunities/:id reflects updated evidenceVersion & policyEpoch!
+      const oppAfterCascadeRes = await approverFetch(
+        `${SERVER_ORIGIN}/api/v1/opportunities/${currentOppBeta.opportunityId}`,
+        { method: 'GET' },
+      );
+      expect(oppAfterCascadeRes.status).toBe(200);
+      const oppAfterCascadeJson = (await oppAfterCascadeRes.json()) as {
+        data: { opportunity: { evidenceVersion: number; policyEpoch: number } };
+      };
+      expect(oppAfterCascadeJson.data.opportunity.evidenceVersion).toBe(
+        currentOppBeta.evidenceVersion + 1,
+      );
+      expect(oppAfterCascadeJson.data.opportunity.policyEpoch).toBe(
+        currentOppBeta.policyEpoch + 1,
+      );
+
+      // Replay exact same (Idempotency-Key, payload) in-memory -> MUST reject 409 (NEVER 200 approvalSigned=true!)
+      const staleReplayMem = await reviewerFetch(
+        `${SERVER_ORIGIN}/api/v1/deliverables/${draftA1.draftId}/approve`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'if-match': `"v${draftA1.version}"`,
+            'idempotency-key': approveKeyA1,
+          },
+          body: approveBodyA1,
+        },
+      );
+      expect([409, 410]).toContain(staleReplayMem.status);
+
+      // Cold restart & replay again -> PG replay guard MUST ALSO reject 409/410!
+      await coldRestartServer();
+      const reviewerLoginAfterA1 = await loginRealSession('reviewer_b');
+      const reviewerFetchAfterA1 = createRealBackendFetch(
+        reviewerLoginAfterA1.cookieHeader,
+      );
+      const staleReplayPg = await reviewerFetchAfterA1(
+        `${SERVER_ORIGIN}/api/v1/deliverables/${draftA1.draftId}/approve`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'if-match': `"v${draftA1.version}"`,
+            'idempotency-key': approveKeyA1,
+          },
+          body: approveBodyA1,
+        },
+      );
+      expect([409, 410]).toContain(staleReplayPg.status);
+
+      // -----------------------------------------------------------------------
+      // Target 2 (P0-A2): SSE Streaming Messages — Pre-Exec PG Reservation,
+      // Persisted Winner Replay, and Zero Uncommitted Visibility / Zero 503 Leak
+      // -----------------------------------------------------------------------
+      const approverLoginA2 = await loginRealSession('approver_a');
+      const approverFetchA2 = createRealBackendFetch(
+        approverLoginA2.cookieHeader,
+      );
+
+      const createSseConv = await approverFetchA2(
+        `${SERVER_ORIGIN}/api/v1/conversations`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'idempotency-key': `idem_a2_conv_${randomUUID().slice(0, 6)}`,
+          },
+          body: JSON.stringify({
+            projectId: 'proj_synth_pilot_a',
+            opportunityId: 'opp_alpha_001',
+            title: 'Attempt3 A2 SSE Conversation',
+            executionMode: 'byok',
+            selectedModelId: 'enterprise-claude-sonnet',
+          }),
+        },
+      );
+      expect(createSseConv.status).toBe(201);
+      const sseConvId = (
+        (await createSseConv.json()) as {
+          data: { conversation: { conversationId: string } };
+        }
+      ).data.conversation.conversationId;
+
+      // 2a) Pause UPDATE conversations during SSE explainExistingOnly=true ->
+      //     concurrent GET /messages MUST still see v1 + 0 messages; force 503 -> error(503), no done, GET still v1 + 0!
+      let releaseSsePause!: () => void;
+      let notifySseReached!: () => void;
+      const sseReachedP = new Promise<void>((r) => {
+        notifySseReached = r;
+      });
+      const sseGateP = new Promise<void>((r) => {
+        releaseSsePause = r;
+      });
+      const origConnectSse = activePool!.connect.bind(activePool!);
+      let pauseSseOnce = true;
+      activePool!.connect = (async () => {
+        const client = await origConnectSse();
+        const origQuery = client.query.bind(client);
+        client.query = ((...args: unknown[]) => {
+          const sql = typeof args[0] === 'string' ? args[0] : '';
+          if (pauseSseOnce && sql.includes('UPDATE conversations SET')) {
+            pauseSseOnce = false;
+            notifySseReached();
+            return sseGateP.then(() => {
+              throw new Error('injected_sse_503');
+            });
+          }
+          return (origQuery as (...a: unknown[]) => unknown)(...args);
+        }) as typeof client.query;
+        return client;
+      }) as typeof origConnectSse;
+
+      const sseFailRes = await approverFetchA2(
+        `${SERVER_ORIGIN}/api/v1/conversations/${sseConvId}/messages`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            accept: 'text/event-stream',
+            'if-match': '"v1"',
+            'idempotency-key': `idem_a2_sse_503_${randomUUID().slice(0, 6)}`,
+          },
+          body: JSON.stringify({
+            content: 'A2 SSE 503 zero-leak check',
+            explainExistingOnly: true,
+          }),
+        },
+      );
+      expect(sseFailRes.status).toBe(200);
+      const sseBodyPromise = sseFailRes.text();
+      await sseReachedP;
+
+      // Concurrent GET while UPDATE conversations is paused MUST still see v1 + 0 messages!
+      const getDuringSsePause = await approverFetchA2(
+        `${SERVER_ORIGIN}/api/v1/conversations/${sseConvId}/messages`,
+        { method: 'GET' },
+      );
+      expect(getDuringSsePause.status).toBe(200);
+      const duringPauseJson = (await getDuringSsePause.json()) as {
+        data: { conversation: { version: number }; messages: unknown[] };
+      };
+      expect(duringPauseJson.data.conversation.version).toBe(1);
+      expect(duringPauseJson.data.messages).toHaveLength(0);
+
+      releaseSsePause();
+      const sseText = await sseBodyPromise;
+      activePool!.connect = origConnectSse;
+      expect(sseText).toContain('event: error');
+      expect(sseText).toContain('"status":503');
+      expect(sseText).not.toContain('event: done');
+
+      const getAfterSse503 = await approverFetchA2(
+        `${SERVER_ORIGIN}/api/v1/conversations/${sseConvId}/messages`,
+        { method: 'GET' },
+      );
+      const afterSse503Json = (await getAfterSse503.json()) as {
+        data: { conversation: { version: number }; messages: unknown[] };
+      };
+      expect(afterSse503Json.data.conversation.version).toBe(1);
+      expect(afterSse503Json.data.messages).toHaveLength(0);
+
+      // 2b) Pre-existing PG completed winner -> SSE emits EXACT persisted marker & ZERO UPDATE conversations!
+      const winnerKey = `idem_a2_winner_${randomUUID().slice(0, 6)}`;
+      const winnerBodyContent = 'A2 persisted winner query';
+      // First perform a real SSE request to obtain exact paramsHash or run a real SSE call and replace its response_json in PG
+      const seedWinnerRes = await approverFetchA2(
+        `${SERVER_ORIGIN}/api/v1/conversations/${sseConvId}/messages`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            accept: 'text/event-stream',
+            'if-match': '"v1"',
+            'idempotency-key': winnerKey,
+          },
+          body: JSON.stringify({
+            content: winnerBodyContent,
+            explainExistingOnly: true,
+          }),
+        },
+      );
+      expect(seedWinnerRes.status).toBe(200);
+      const seedWinnerText = await seedWinnerRes.text();
+      expect(seedWinnerText).toContain('event: done');
+
+      // Tag the persisted PG command_idempotency response_json with a distinct marker,
+      // and reset in-memory idempotency cache (via cold restart + direct pre-exec PG check)
+      // so PG pre-exec reservation is the sole source of truth!
+      await activePool!.query(
+        `UPDATE command_idempotency
+            SET response_snapshot = jsonb_set(response_snapshot, '{data,persistedWinnerMarker}', '"ATTEMPT3_PERSISTED_WINNER_MARKER"'::jsonb)
+          WHERE idempotency_key = $1`,
+        [winnerKey],
+      );
+      await coldRestartServer();
+      const approverLoginA2Replay = await loginRealSession('approver_a');
+      const approverFetchA2Replay = createRealBackendFetch(
+        approverLoginA2Replay.cookieHeader,
+      );
+      await ensureCoreStateHydratedFromPg(getRuntimeState());
+      // Clear ONLY the hydrated in-memory idempotency cache entry by resetting runtime's internal map via a fresh pre-exec check:
+      const rtA2 = getRuntimeState() as unknown as {
+        idempotencyByKey: Map<string, unknown>;
+        idempotencyByOperation: Map<string, unknown>;
+      };
+      rtA2.idempotencyByKey.clear();
+      rtA2.idempotencyByOperation.clear();
+
+      let updateConvCountOnWinnerReplay = 0;
+      const origConnectWin = activePool!.connect.bind(activePool!);
+      // Set in-memory thread shadow back to v1 so a non-pre-reserved SSE handler would attempt execution!
+      const liveThreadA2 = getRuntimeState().conversations.captureFullThreadSnapshot(sseConvId)!;
+      const v1Shadow = structuredClone(liveThreadA2);
+      v1Shadow.version = 1;
+      getRuntimeState().conversations.publishThread(v1Shadow);
+      activePool!.connect = (async () => {
+        const client = await origConnectWin();
+        const origQuery = client.query.bind(client);
+        client.query = ((...args: unknown[]) => {
+          const sql = typeof args[0] === 'string' ? args[0] : '';
+          if (sql.includes('UPDATE conversations SET')) {
+            updateConvCountOnWinnerReplay += 1;
+          }
+          return (origQuery as (...a: unknown[]) => unknown)(...args);
+        }) as typeof client.query;
+        return client;
+      }) as typeof origConnectWin;
+
+      const winReplayExact = await approverFetchA2Replay(
+        `${SERVER_ORIGIN}/api/v1/conversations/${sseConvId}/messages`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            accept: 'text/event-stream',
+            'if-match': '"v1"',
+            'idempotency-key': winnerKey,
+          },
+          body: JSON.stringify({
+            content: winnerBodyContent,
+            explainExistingOnly: true,
+          }),
+        },
+      );
+      const winReplayExactText = await winReplayExact.text();
+      activePool!.connect = origConnectWin;
+      expect(winReplayExact.status).toBe(200);
+      expect(updateConvCountOnWinnerReplay).toBe(0);
+      expect(winReplayExactText).toContain('ATTEMPT3_PERSISTED_WINNER_MARKER');
+      // Subsequent replay MUST ALSO return the exact persisted winner (never overwritten by a local loser!)
+      const winReplaySecond = await approverFetchA2Replay(
+        `${SERVER_ORIGIN}/api/v1/conversations/${sseConvId}/messages`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            accept: 'text/event-stream',
+            'if-match': '"v1"',
+            'idempotency-key': winnerKey,
+          },
+          body: JSON.stringify({
+            content: winnerBodyContent,
+            explainExistingOnly: true,
+          }),
+        },
+      );
+      expect([200, 201]).toContain(winReplaySecond.status);
+      expect(winReplaySecond.headers.get('x-idempotency-replayed')).toBe('true');
+      expect(await winReplaySecond.text()).toContain(
+        'ATTEMPT3_PERSISTED_WINNER_MARKER',
+      );
+      // Restore committed v2 thread and refresh fetch handle for remaining assertions
+      getRuntimeState().conversations.publishThread(liveThreadA2);
+      const approverFetchA3 = approverFetchA2Replay;
+
+      // -----------------------------------------------------------------------
+      // Target 3 (P0-A3 + B6): devices/decisions evidence_revision & late_result
+      // PG idempotency + Commit-Before-Publish + zero 503 epoch leak + clean late_result!
+      // -----------------------------------------------------------------------
+      const decResId = `wi_a3_${randomUUID().slice(0, 8)}`;
+      const curTenantEpochA3 = getRuntimeState().controlPlane.getControlEpoch(
+        'tenant_synth_001',
+        null,
+      );
+      const initDecRes = await approverFetchA3(
+        `${SERVER_ORIGIN}/api/v1/devices/decisions`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'if-match': '"v1"',
+            'idempotency-key': `idem_a3_init_${randomUUID().slice(0, 6)}`,
+          },
+          body: JSON.stringify({
+            kind: 'decision',
+            resourceType: 'work_item',
+            resourceId: decResId,
+            projectId: 'proj_synth_pilot_a',
+            action: 'approve',
+            deviceId: 'mac_a3_001',
+            expectedIfMatchVersion: 1,
+            expectedControlEpoch: curTenantEpochA3,
+          }),
+        },
+      );
+      expect(initDecRes.status).toBe(200);
+
+      const epochBeforeEvRev = getDeviceTrustService().getControlEpoch(
+        'tenant_synth_001',
+      );
+      const cpEpochBeforeEvRev = getRuntimeState().controlPlane.getControlEpoch(
+        'tenant_synth_001',
+        null,
+      );
+      expect(epochBeforeEvRev).toBe(cpEpochBeforeEvRev);
+
+      // 3a) Pause evidence_revision PG write -> concurrent GET still sees v2 approved; force 503 -> resource v2 & epoch unchanged!
+      let releaseEvRevPause!: () => void;
+      let notifyEvRevReached!: () => void;
+      const evRevReachedP = new Promise<void>((r) => {
+        notifyEvRevReached = r;
+      });
+      const evRevGateP = new Promise<void>((r) => {
+        releaseEvRevPause = r;
+      });
+      const origConnectEvRev = activePool!.connect.bind(activePool!);
+      let pauseEvRevOnce = true;
+      activePool!.connect = (async () => {
+        const client = await origConnectEvRev();
+        const origQuery = client.query.bind(client);
+        client.query = ((...args: unknown[]) => {
+          const sql = typeof args[0] === 'string' ? args[0] : '';
+          if (
+            pauseEvRevOnce &&
+            sql.includes('UPDATE dual_device_decision_resources SET')
+          ) {
+            pauseEvRevOnce = false;
+            notifyEvRevReached();
+            return evRevGateP.then(() => {
+              throw new Error('injected_evrev_503');
+            });
+          }
+          return (origQuery as (...a: unknown[]) => unknown)(...args);
+        }) as typeof client.query;
+        return client;
+      }) as typeof origConnectEvRev;
+
+      const evRevKey = `idem_a3_evrev_${randomUUID().slice(0, 6)}`;
+      const evRevBody = JSON.stringify({
+        kind: 'evidence_revision',
+        resourceType: 'work_item',
+        resourceId: decResId,
+        projectId: 'proj_synth_pilot_a',
+        reason: 'a3_evrev_zero_leak',
+      });
+      const evRevFailPromise = approverFetchA3(
+        `${SERVER_ORIGIN}/api/v1/devices/decisions`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'idempotency-key': evRevKey,
+          },
+          body: evRevBody,
+        },
+      );
+      await evRevReachedP;
+
+      // Concurrent GET during paused PG write MUST still see v2 approved (not v3 invalidated_by_evidence!)
+      const getDuringEvRev = await approverFetchA3(
+        `${SERVER_ORIGIN}/api/v1/devices/decisions?resourceType=work_item&resourceId=${decResId}`,
+        { method: 'GET' },
+      );
+      expect(getDuringEvRev.status).toBe(200);
+      const getDuringEvRevJson = (await getDuringEvRev.json()) as {
+        data: { resource: { version: number; status: string } };
+      };
+      expect(getDuringEvRevJson.data.resource.version).toBe(2);
+      expect(getDuringEvRevJson.data.resource.status).toBe('approved');
+
+      releaseEvRevPause();
+      const evRevFailRes = await evRevFailPromise;
+      activePool!.connect = origConnectEvRev;
+      expect(evRevFailRes.status).toBe(503);
+      expect(getDeviceTrustService().getControlEpoch('tenant_synth_001')).toBe(
+        epochBeforeEvRev,
+      );
+      expect(
+        getRuntimeState().controlPlane.getControlEpoch('tenant_synth_001', null),
+      ).toBe(cpEpochBeforeEvRev);
+
+      // 3b) Retry with exact same key & payload -> 200 (v3); repeat exact same key & payload -> replays 200 (v3, NEVER v4!)
+      const evRevOk1 = await approverFetchA3(
+        `${SERVER_ORIGIN}/api/v1/devices/decisions`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'idempotency-key': evRevKey,
+          },
+          body: evRevBody,
+        },
+      );
+      expect(evRevOk1.status).toBe(200);
+      const evRevOk1Json = (await evRevOk1.json()) as {
+        data: { resource: { version: number; status: string } };
+      };
+      expect(evRevOk1Json.data.resource.version).toBe(3);
+      expect(evRevOk1Json.data.resource.status).toBe('invalidated_by_evidence');
+
+      const evRevReplay = await approverFetchA3(
+        `${SERVER_ORIGIN}/api/v1/devices/decisions`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'idempotency-key': evRevKey,
+          },
+          body: evRevBody,
+        },
+      );
+      expect(evRevReplay.status).toBe(200);
+      expect(evRevReplay.headers.get('x-idempotency-replayed')).toBe('true');
+      const evRevReplayJson = (await evRevReplay.json()) as {
+        data: { resource: { version: number } };
+      };
+      expect(evRevReplayJson.data.resource.version).toBe(3);
+
+      const evRevIdemRow = await activePool!.query<{ outcome_status: string }>(
+        `SELECT outcome_status FROM command_idempotency WHERE idempotency_key = $1`,
+        [evRevKey],
+      );
+      expect(evRevIdemRow.rows).toHaveLength(1);
+      expect(evRevIdemRow.rows[0]!.outcome_status).toBe('completed');
+
+      // 3c) late_result on v3 resource -> 200 (persisted in PG18 late_stale_results, NOT 412!)
+      const lateRes = await approverFetchA3(
+        `${SERVER_ORIGIN}/api/v1/devices/decisions`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'idempotency-key': `idem_a3_late_${randomUUID().slice(0, 6)}`,
+          },
+          body: JSON.stringify({
+            kind: 'late_result',
+            resourceType: 'work_item',
+            resourceId: decResId,
+            projectId: 'proj_synth_pilot_a',
+            sourceDeviceId: 'iphone_late_01',
+            sourceExecutorId: 'exec_old_01',
+            reportedForVersion: 1,
+            payloadSummary: 'Late stale result from v1 executor',
+          }),
+        },
+      );
+      expect(lateRes.status).toBe(200);
+      const lateDbRow = await activePool!.query<{
+        version: number;
+        late_stale_results: unknown[];
+      }>(
+        `SELECT version, late_stale_results FROM dual_device_decision_resources WHERE resource_id = $1`,
+        [decResId],
+      );
+      expect(lateDbRow.rows).toHaveLength(1);
+      expect(lateDbRow.rows[0]!.version).toBe(3);
+      expect(lateDbRow.rows[0]!.late_stale_results).toHaveLength(1);
+
+      // -----------------------------------------------------------------------
+      // Target 4 (Consensus P1-A / B1 + Grok P1-1):
+      // 4a) Atomic in-snapshot watermark: concurrent Process B commit before
+      //     snapshot COMMIT does NOT pin stale lastWatermark -> next GET reloads vNext!
+      // 4b) Cold-start POST /api/v1/devices/verify finds persisted enrolled device!
+      // -----------------------------------------------------------------------
+      const oppBeforeWm = await activePool!.query<{ evidence_version: number }>(
+        `SELECT evidence_version FROM opportunities WHERE id = 'opp_alpha_001'`,
+      );
+      const origAlphaEvVer = Number(oppBeforeWm.rows[0]!.evidence_version);
+
+      let releaseSnapCommit!: () => void;
+      let notifySnapLoaded!: () => void;
+      const snapLoadedP = new Promise<void>((r) => {
+        notifySnapLoaded = r;
+      });
+      const snapCommitGateP = new Promise<void>((r) => {
+        releaseSnapCommit = r;
+      });
+      const origConnectWm = activePool!.connect.bind(activePool!);
+      let interceptSnapCommit = true;
+      activePool!.connect = (async () => {
+        const client = await origConnectWm();
+        const origQuery = client.query.bind(client);
+        let inRrTx = false;
+        client.query = ((...args: unknown[]) => {
+          const sql = typeof args[0] === 'string' ? args[0] : '';
+          if (sql.includes('REPEATABLE READ READ ONLY')) {
+            inRrTx = true;
+          }
+          if (interceptSnapCommit && inRrTx && sql.trim() === 'COMMIT') {
+            interceptSnapCommit = false;
+            notifySnapLoaded();
+            return snapCommitGateP.then(() =>
+              (origQuery as (...a: unknown[]) => unknown)(...args),
+            );
+          }
+          return (origQuery as (...a: unknown[]) => unknown)(...args);
+        }) as typeof client.query;
+        return client;
+      }) as typeof origConnectWm;
+
+      const forceHydrateP = ensureCoreStateHydratedFromPg(getRuntimeState(), {
+        force: true,
+      });
+      await snapLoadedP;
+
+      // Simulate Process B committing a brand-new evidence_version while Process A's REPEATABLE READ tx is still open!
+      const externalBClient = await origConnectWm();
+      try {
+        await externalBClient.query(
+          `UPDATE opportunities SET evidence_version = $1, updated_at = NOW() WHERE id = 'opp_alpha_001'`,
+          [origAlphaEvVer + 1],
+        );
+      } finally {
+        externalBClient.release();
+      }
+      releaseSnapCommit();
+      await forceHydrateP;
+      activePool!.connect = origConnectWm;
+
+      // Next GET MUST detect watermark mismatch (since Process A's lastWatermark was sampled INSIDE REPEATABLE READ!) and reload origAlphaEvVer + 1!
+      const oppAfterExternalB = await approverFetchA3(
+        `${SERVER_ORIGIN}/api/v1/opportunities/opp_alpha_001`,
+        { method: 'GET' },
+      );
+      expect(oppAfterExternalB.status).toBe(200);
+      const oppAfterExternalBJson = (await oppAfterExternalB.json()) as {
+        data: { opportunity: { evidenceVersion: number } };
+      };
+      expect(oppAfterExternalBJson.data.opportunity.evidenceVersion).toBe(
+        origAlphaEvVer + 1,
+      );
+
+      // 4c) Publish-generation fence: start a forced hydration and pause it mid-flight,
+      //     then commit a local approval while hydration is paused -> late hydration MUST NOT overwrite the approval!
+      const snapFence = await fetchDeliverablesServerSnapshot({
+        fetchImpl: approverFetchA3,
+      });
+      expect(snapFence.ok).toBe(true);
+      if (!snapFence.ok) throw new Error(snapFence.message);
+      const oppFence = snapFence.data.opportunities.find(
+        (o) => o.opportunityId === 'opp_alpha_001',
+      )!;
+      const issuedFence = await submitIssueReleaseAndGenerateDraft({
+        opportunity: oppFence,
+        currentActor: snapFence.data.actor,
+        reviewerActorId: 'reviewer_b',
+        expectedControlEpoch: oppFence.controlEpoch ?? 1,
+        fields: {
+          serviceName: 'B1 Generation Fence Proof',
+          requiredInputs: ['B1 脱敏摘要'],
+          deliverableScope: 'B1 内部校验单页',
+        },
+        checklist: {
+          serviceNameApproved: true,
+          requiredInputsApproved: true,
+          deliverableScopeApproved: true,
+          expiresAtReviewed: true,
+        },
+        singlePersonMode: false,
+        singlePersonOptInAt: null,
+        stage1ConfirmedAt: '2026-12-28T20:10:00.000Z',
+        stage2ConfirmedAt: '2026-12-28T20:10:10.000Z',
+        fetchImpl: approverFetchA3,
+      });
+      expect(issuedFence.ok).toBe(true);
+      if (!issuedFence.ok) throw new Error(issuedFence.message);
+      const fenceDraft = issuedFence.data.draft;
+
+      const reviewerLoginFence = await loginRealSession('reviewer_b');
+      const reviewerFetchFence = createRealBackendFetch(
+        reviewerLoginFence.cookieHeader,
+      );
+
+      let releaseApproveWrite!: () => void;
+      let notifyApproveInTx!: () => void;
+      const approveInTxP = new Promise<void>((r) => {
+        notifyApproveInTx = r;
+      });
+      const approveWriteGateP = new Promise<void>((r) => {
+        releaseApproveWrite = r;
+      });
+
+      let releaseStaleHydrate!: () => void;
+      let notifyStaleHydrateCaptured!: () => void;
+      const staleHydrateCapturedP = new Promise<void>((r) => {
+        notifyStaleHydrateCaptured = r;
+      });
+      const staleHydrateGateP = new Promise<void>((r) => {
+        releaseStaleHydrate = r;
+      });
+
+      const origConnectFence = activePool!.connect.bind(activePool!);
+      let pauseApproveOnce = true;
+      let armFenceSnapPause = false;
+      let pauseFenceSnapOnce = true;
+      activePool!.connect = (async () => {
+        const client = await origConnectFence();
+        const origQuery = client.query.bind(client);
+        let inRr = false;
+        client.query = ((...args: unknown[]) => {
+          const sql = typeof args[0] === 'string' ? args[0] : '';
+          if (pauseApproveOnce && sql.includes('INSERT INTO approval_receipts')) {
+            pauseApproveOnce = false;
+            notifyApproveInTx();
+            return approveWriteGateP.then(() =>
+              (origQuery as (...a: unknown[]) => unknown)(...args),
+            );
+          }
+          if (armFenceSnapPause && sql.includes('REPEATABLE READ READ ONLY')) inRr = true;
+          if (armFenceSnapPause && pauseFenceSnapOnce && inRr && sql.trim() === 'COMMIT') {
+            pauseFenceSnapOnce = false;
+            notifyStaleHydrateCaptured();
+            return staleHydrateGateP.then(() =>
+              (origQuery as (...a: unknown[]) => unknown)(...args),
+            );
+          }
+          return (origQuery as (...a: unknown[]) => unknown)(...args);
+        }) as typeof client.query;
+        return client;
+      }) as typeof origConnectFence;
+
+      // 1) Start approve (passes entry hydration, pauses inside PG TX right before INSERT approval_receipts)
+      const approveFencePromise = reviewerFetchFence(
+        `${SERVER_ORIGIN}/api/v1/deliverables/${fenceDraft.draftId}/approve`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'if-match': `"v${fenceDraft.version}"`,
+            'idempotency-key': `idem_b1_fence_${randomUUID().slice(0, 6)}`,
+          },
+          body: JSON.stringify({
+            projectId: fenceDraft.projectId,
+            expectedRenderedSha256: fenceDraft.renderedSha256,
+            expectedControlEpoch: oppFence.controlEpoch ?? 1,
+            stage1Confirmation: {
+              confirmationId: 'c_b1_fence_1',
+              actorId: 'approver_a',
+              stage: 1,
+              actionSummary: '阶段1',
+              confirmedAt: '2026-12-28T20:11:00.000Z',
+            },
+            stage2Confirmation: {
+              confirmationId: 'c_b1_fence_2',
+              actorId: 'reviewer_b',
+              stage: 2,
+              actionSummary: '阶段2',
+              confirmedAt: '2026-12-28T20:11:10.000Z',
+            },
+          }),
+        },
+      );
+      await approveInTxP;
+      armFenceSnapPause = true;
+
+      // 2) While approve TX is uncommitted, start forced hydration (captures pre-approval draft_pending_review!)
+      const staleHydrateP = ensureCoreStateHydratedFromPg(getRuntimeState(), {
+        force: true,
+      });
+      await staleHydrateCapturedP;
+      activePool!.connect = origConnectFence;
+
+      // 3) Let approve COMMIT & publish approved_internal_only (bumps publishGeneration!)
+      releaseApproveWrite();
+      const approveFenceRes = await approveFencePromise;
+      expect(approveFenceRes.status).toBe(200);
+
+      // 4) Now let the stale pre-approval hydration finish: MUST NOT overwrite approved_internal_only!
+      releaseStaleHydrate();
+      await staleHydrateP;
+      const liveFenceDraft = getDeliverableStore().drafts.get(fenceDraft.draftId);
+      expect(liveFenceDraft?.record.status).toBe('approved_internal_only');
+
+      // 4b) Cold-start POST /api/v1/devices/verify immediately hydrates & verifies persisted device!
+      const enrollVerifyRes = await approverFetchA3(
+        `${SERVER_ORIGIN}/api/v1/devices`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'idempotency-key': `idem_b1_enroll_${randomUUID().slice(0, 6)}`,
+          },
+          body: JSON.stringify({
+            deviceId: `iphone_b1_verify_${randomUUID().slice(0, 6)}`,
+            deviceKind: 'mobile_rn',
+            deviceLabel: 'B1 Cold-Start Verify iPhone',
+            originUrl: 'https://workspace.opcorbit.internal',
+            operationId: `op_b1_enroll_${randomUUID().slice(0, 6)}`,
+          }),
+        },
+      );
+      expect(enrollVerifyRes.status).toBe(201);
+      const enrollVerifyJson = (await enrollVerifyRes.json()) as {
+        data: { device: { deviceTrustId: string }; deviceToken: string };
+      };
+
+      await coldRestartServer();
+      const unauthColdFetch = createRealBackendFetch();
+      const coldVerifyRes = await unauthColdFetch(
+        `${SERVER_ORIGIN}/api/v1/devices/verify`,
+        {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            deviceTrustId: enrollVerifyJson.data.device.deviceTrustId,
+            deviceToken: enrollVerifyJson.data.deviceToken,
+            vector: 'api_request',
+          }),
+        },
+      );
+      expect(coldVerifyRes.status).toBe(200);
+      const coldVerifyJson = (await coldVerifyRes.json()) as {
+        data: { allowed: boolean };
+      };
+      expect(coldVerifyJson.data.allowed).toBe(true);
+
+      // -----------------------------------------------------------------------
+      // Target 5 (Consensus P1-B / B5 + Grok P1-2):
+      // 5a) Pause INSERT INTO conversations -> concurrent GET /conversations does NOT list it;
+      //     force 503 -> remains absent!
+      // 5b) Pause switch-model UPDATE conversations -> concurrent GET still sees v1 + old model;
+      //     concurrent reopen_thread(v1) queues on withConversationLock (NO early 412!);
+      //     fail switch-model 503 -> reopen_thread(v1) commits cleanly v1 -> v2!
+      // -----------------------------------------------------------------------
+      const approverLoginB5 = await loginRealSession('approver_a');
+      const approverFetchB5 = createRealBackendFetch(
+        approverLoginB5.cookieHeader,
+      );
+
+      let releaseInsConvPause!: () => void;
+      let notifyInsConvReached!: () => void;
+      const insConvReachedP = new Promise<void>((r) => {
+        notifyInsConvReached = r;
+      });
+      const insConvGateP = new Promise<void>((r) => {
+        releaseInsConvPause = r;
+      });
+      const origConnectIns = activePool!.connect.bind(activePool!);
+      let pauseInsOnce = true;
+      activePool!.connect = (async () => {
+        const client = await origConnectIns();
+        const origQuery = client.query.bind(client);
+        client.query = ((...args: unknown[]) => {
+          const sql = typeof args[0] === 'string' ? args[0] : '';
+          if (pauseInsOnce && sql.includes('INSERT INTO conversations')) {
+            pauseInsOnce = false;
+            notifyInsConvReached();
+            return insConvGateP.then(() => {
+              throw new Error('injected_create_conv_503');
+            });
+          }
+          return (origQuery as (...a: unknown[]) => unknown)(...args);
+        }) as typeof client.query;
+        return client;
+      }) as typeof origConnectIns;
+
+      const uniqueUncommittedTitle = `B5 Uncommitted Conv ${randomUUID().slice(0, 6)}`;
+      const createPauseP = approverFetchB5(`${SERVER_ORIGIN}/api/v1/conversations`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'idempotency-key': `idem_b5_create_503_${randomUUID().slice(0, 6)}`,
+        },
+        body: JSON.stringify({
+          projectId: 'proj_synth_pilot_a',
+          opportunityId: 'opp_alpha_001',
+          title: uniqueUncommittedTitle,
+          executionMode: 'byok',
+          selectedModelId: 'enterprise-claude-sonnet',
+        }),
+      });
+      await insConvReachedP;
+
+      // Concurrent GET /conversations MUST NOT list the uncommitted thread!
+      const listDuringCreate = await approverFetchB5(
+        `${SERVER_ORIGIN}/api/v1/conversations`,
+        { method: 'GET' },
+      );
+      expect(listDuringCreate.status).toBe(200);
+      const listDuringJson = (await listDuringCreate.json()) as {
+        data: { conversations: Array<{ title: string }> };
+      };
+      expect(
+        listDuringJson.data.conversations.some(
+          (c) => c.title === uniqueUncommittedTitle,
+        ),
+      ).toBe(false);
+
+      releaseInsConvPause();
+      const createFailRes = await createPauseP;
+      activePool!.connect = origConnectIns;
+      expect(createFailRes.status).toBe(503);
+
+      // 5b) Create real conversation -> pause switch-model -> verify GET sees v1 + old model
+      //     AND concurrent reopen_thread(v1) queues on lock (not early 412) -> switch-model 503 -> reopen commits v2!
+      const createB5Res = await approverFetchB5(
+        `${SERVER_ORIGIN}/api/v1/conversations`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'idempotency-key': `idem_b5_create_ok_${randomUUID().slice(0, 6)}`,
+          },
+          body: JSON.stringify({
+            projectId: 'proj_synth_pilot_a',
+            opportunityId: 'opp_alpha_001',
+            title: 'B5 Switch-vs-Reopen Staged Proof',
+            executionMode: 'byok',
+            selectedModelId: 'enterprise-claude-sonnet',
+          }),
+        },
+      );
+      expect(createB5Res.status).toBe(201);
+      const b5ConvId = (
+        (await createB5Res.json()) as {
+          data: { conversation: { conversationId: string } };
+        }
+      ).data.conversation.conversationId;
+
+      let releaseSwB5Pause!: () => void;
+      let notifySwB5Reached!: () => void;
+      const swB5ReachedP = new Promise<void>((r) => {
+        notifySwB5Reached = r;
+      });
+      const swB5GateP = new Promise<void>((r) => {
+        releaseSwB5Pause = r;
+      });
+      const origConnectSwB5 = activePool!.connect.bind(activePool!);
+      let pauseSwB5Once = true;
+      activePool!.connect = (async () => {
+        const client = await origConnectSwB5();
+        const origQuery = client.query.bind(client);
+        client.query = ((...args: unknown[]) => {
+          const sql = typeof args[0] === 'string' ? args[0] : '';
+          if (pauseSwB5Once && sql.includes('UPDATE conversations SET')) {
+            pauseSwB5Once = false;
+            notifySwB5Reached();
+            return swB5GateP.then(() => {
+              throw new Error('injected_sw_b5_503');
+            });
+          }
+          return (origQuery as (...a: unknown[]) => unknown)(...args);
+        }) as typeof client.query;
+        return client;
+      }) as typeof origConnectSwB5;
+
+      const swB5Promise = approverFetchB5(
+        `${SERVER_ORIGIN}/api/v1/conversations/${b5ConvId}/switch-model`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'if-match': '"v1"',
+            'idempotency-key': `idem_b5_sw_${randomUUID().slice(0, 6)}`,
+            'x-operation-id': `op_b5_sw_${randomUUID().slice(0, 6)}`,
+          },
+          body: JSON.stringify({
+            targetModelId: 'enterprise-gpt-4.1',
+            executionMode: 'byok',
+            reauthConfirmed: true,
+          }),
+        },
+      );
+      await swB5ReachedP;
+
+      // Concurrent GET /switch-model while UPDATE conversations is paused MUST STILL see v1 + enterprise-claude-sonnet!
+      const getSwDuringPause = await approverFetchB5(
+        `${SERVER_ORIGIN}/api/v1/conversations/${b5ConvId}/switch-model`,
+        { method: 'GET' },
+      );
+      expect(getSwDuringPause.status).toBe(200);
+      const getSwDuringJson = (await getSwDuringPause.json()) as {
+        meta: { workRev: number };
+        data: { activeSelection: { modelId: string } };
+      };
+      expect(getSwDuringJson.meta.workRev).toBe(1);
+      expect(getSwDuringJson.data.activeSelection.modelId).toBe(
+        'enterprise-claude-sonnet',
+      );
+
+      // Launch concurrent reopen_thread(v1) while switch-model is paused: MUST queue on lock, NOT return early 412!
+      let reopenSettledEarly = false;
+      const reopenB5Promise = approverFetchB5(
+        `${SERVER_ORIGIN}/api/v1/conversations/${b5ConvId}/reopen`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'if-match': '"v1"',
+            'idempotency-key': `idem_b5_reopen_${randomUUID().slice(0, 6)}`,
+            'x-operation-id': `op_b5_reopen_${randomUUID().slice(0, 6)}`,
+          },
+          body: JSON.stringify({
+            mode: 'reopen_thread',
+            reason: 'b5 queued behind switch-model lock',
+            reauthConfirmed: true,
+          }),
+        },
+      ).then((res) => {
+        reopenSettledEarly = true;
+        return res;
+      });
+      await new Promise((r) => setTimeout(r, 40));
+      expect(reopenSettledEarly).toBe(false);
+
+      releaseSwB5Pause();
+      const [swB5Res, reopenB5Res] = await Promise.all([
+        swB5Promise,
+        reopenB5Promise,
+      ]);
+      activePool!.connect = origConnectSwB5;
+      expect(swB5Res.status).toBe(503);
+      expect(reopenB5Res.status).toBe(200);
+      const b5Final = await approverFetchB5(
+        `${SERVER_ORIGIN}/api/v1/conversations/${b5ConvId}/messages`,
+        { method: 'GET' },
+      );
+      const b5FinalJson = (await b5Final.json()) as {
+        data: { conversation: { version: number; selectedModelId: string } };
+      };
+      expect(b5FinalJson.data.conversation.version).toBe(2);
+      expect(b5FinalJson.data.conversation.selectedModelId).toBe(
+        'enterprise-claude-sonnet',
+      );
+    }, 45_000);
   },
 );

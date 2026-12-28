@@ -249,6 +249,8 @@ export interface CreateConversationInput {
   now?: string;
   abortSignal?: AbortSignal;
   boundRevocationCheckSync?: SyncRevocationChecker;
+  /** Attempt 3 Consensus P1-B: Stage thread without inserting into live map before PG COMMIT. */
+  stageOnly?: boolean;
 }
 
 export interface PreSelectModeInput {
@@ -265,6 +267,8 @@ export interface PreSelectModeInput {
   now?: string;
   abortSignal?: AbortSignal;
   boundRevocationCheckSync?: SyncRevocationChecker;
+  /** Attempt 3 Consensus P1-B: Stage mode change without mutating live map before PG COMMIT. */
+  stageOnly?: boolean;
 }
 
 export interface PreSelectModeResult {
@@ -311,6 +315,8 @@ export interface AppendTurnInput {
   prePersistedAttempt?: PrePersistedTurnAttempt;
   onOutputDelta?: (delta: string) => boolean | void;
   onStreamControlReady?: (ctrl: { pause: () => void; resume: () => void }) => void;
+  /** Attempt 3 P0-A2: Stage turn commit without mutating live map before PG COMMIT. */
+  stageOnly?: boolean;
 }
 
 export interface AppendTurnResult {
@@ -1057,12 +1063,22 @@ export class ConversationService {
     assertCreateStillValid();
 
     thread.auditEvents.push(auditEvent);
-    this.threads.set(conversationId, thread);
+    if (!input.stageOnly) {
+      this.threads.set(conversationId, thread);
+    }
     return {
       thread: structuredClone(thread),
       preSelectZeroCall: true,
       modelCallsExecuted: 0,
     };
+  }
+
+  /**
+   * Attempt 3 P0-A2 + Consensus P1-B: Publish a committed staged thread into live memory
+   * ONLY AFTER PostgreSQL 18 COMMIT succeeds.
+   */
+  publishThread(thread: ConversationThread): void {
+    this.threads.set(thread.conversationId, structuredClone(thread));
   }
 
   listConversations(
@@ -1362,16 +1378,17 @@ export class ConversationService {
       });
       assertPreSelectStillValid();
 
-      thread.executionMode = nextMode;
-      thread.byosClient = byosClient;
-      thread.selectedModelId = nextSelectedModelId;
-      thread.modePolicy = modePolicy;
-      thread.version += 1;
-      thread.updatedAt = now;
-      thread.auditEvents.push(auditEvent);
+      const targetThread = input.stageOnly ? structuredClone(thread) : thread;
+      targetThread.executionMode = nextMode;
+      targetThread.byosClient = byosClient;
+      targetThread.selectedModelId = nextSelectedModelId;
+      targetThread.modePolicy = modePolicy;
+      targetThread.version += 1;
+      targetThread.updatedAt = now;
+      targetThread.auditEvents.push(auditEvent);
 
       return {
-        thread: structuredClone(thread),
+        thread: structuredClone(targetThread),
         preSelectZeroCall: true,
         modelCallsExecuted: 0,
         modePolicy,
@@ -1844,6 +1861,7 @@ export class ConversationService {
           now,
           boundRevocationCheckSync: input.boundRevocationCheckSync,
           abortSignal: input.abortSignal,
+          stageOnly: input.stageOnly,
         });
       }
 
@@ -2076,6 +2094,7 @@ export class ConversationService {
           boundRevocationCheckSync: checkRevocationSync,
           abortSignal: input.abortSignal,
           sessionId: input.sessionId ?? null,
+          stageOnly: input.stageOnly,
         });
       } catch (commitErr) {
         if (
@@ -2329,6 +2348,7 @@ export class ConversationService {
           boundRevocationCheckSync: checkRevocationSync,
           abortSignal: input.abortSignal,
           sessionId: input.sessionId ?? null,
+          stageOnly: input.stageOnly,
         });
       } catch (commitErr) {
         if (
@@ -3072,6 +3092,7 @@ export class ConversationService {
           boundRevocationCheckSync: checkRevocationSync,
           abortSignal: input.abortSignal,
           sessionId: input.sessionId ?? null,
+          stageOnly: input.stageOnly,
         });
         terminalAuditRecorded = true;
         return committed;
@@ -3299,6 +3320,7 @@ export class ConversationService {
       boundRevocationCheckSync?: SyncRevocationChecker;
       abortSignal?: AbortSignal;
       sessionId?: string | null;
+      stageOnly?: boolean;
     },
   ): Promise<AppendTurnResult> {
     if (params.abortSignal?.aborted) {
@@ -3373,16 +3395,17 @@ export class ConversationService {
       throw postCommitErr;
     }
 
-    thread.auditEvents.push(auditEvent);
-    thread.policyEpoch = params.policyEpoch;
-    thread.controlEpoch = params.controlEpoch;
-    if (!zeroCall) thread.modelCallCount += 1;
-    thread.messages.push(userMessage, assistantMessage);
-    thread.version += 1;
-    thread.updatedAt = now;
+    const targetThread = params.stageOnly ? structuredClone(thread) : thread;
+    targetThread.auditEvents.push(auditEvent);
+    targetThread.policyEpoch = params.policyEpoch;
+    targetThread.controlEpoch = params.controlEpoch;
+    if (!zeroCall) targetThread.modelCallCount += 1;
+    targetThread.messages.push(userMessage, assistantMessage);
+    targetThread.version += 1;
+    targetThread.updatedAt = now;
 
     return {
-      thread: structuredClone(thread),
+      thread: structuredClone(targetThread),
       userMessage,
       assistantMessage,
       receipt,

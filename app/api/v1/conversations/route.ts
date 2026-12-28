@@ -232,7 +232,8 @@ export async function POST(request: Request) {
   });
 
   try {
-    // P0-A + D06: Persists audit BEFORE inserting into memory and re-checks access/revocation/abort AFTER await!
+    // Consensus P1-B (Codex B5 + Grok P1-2): Stage thread WITHOUT inserting into live `threads`
+    // Map until PG18 COMMIT succeeds (zero uncommitted visibility during paused INSERT or 503)!
     const created = await runtime.conversations.createConversationAsync({
       tenantId: actor.tenantId,
       projectId,
@@ -249,12 +250,10 @@ export async function POST(request: Request) {
       sessionId: activeSession.session.sessionId,
       abortSignal: request.signal,
       boundRevocationCheckSync: boundGuard.checkSync,
+      stageOnly: true,
     });
 
     if (!runtime.canAccessConversation(actor.actorId, created.thread)) {
-      runtime.conversations.removeThreadIfUncommitted(
-        created.thread.conversationId,
-      );
       releaseInFlight();
       return uniformNotFoundResponse(requestId);
     }
@@ -347,6 +346,8 @@ export async function POST(request: Request) {
       });
     }
 
+    // Publish staged thread into live `threads` Map ONLY AFTER PG18 COMMIT succeeded!
+    runtime.conversations.publishThread(created.thread);
     runtime.recordIdempotency(idemRec);
     return response;
   } catch (err) {

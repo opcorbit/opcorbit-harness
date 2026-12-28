@@ -1312,7 +1312,7 @@ export async function submitIssueReleaseAndGenerateDraft(params: {
   opportunity: DeliverableOpportunityView;
   currentActor: ServerSessionActorView;
   reviewerActorId: string;
-  expectedControlEpoch?: number;
+  expectedControlEpoch: number;
   fields: {
     serviceName: string;
     requiredInputs: string[];
@@ -1337,9 +1337,8 @@ export async function submitIssueReleaseAndGenerateDraft(params: {
     serverReceiptId: string;
   }>
 > {
-  // Codex P0-04: Require authoritative positive integer expectedControlEpoch (never default to 1!)
-  const expectedControlEpoch =
-    params.expectedControlEpoch ?? params.opportunity.controlEpoch;
+  // Attempt 3 P0-A1: Strictly require explicit caller-observed expectedControlEpoch (zero silent fallback!)
+  const expectedControlEpoch = params.expectedControlEpoch;
   if (
     typeof expectedControlEpoch !== 'number' ||
     !Number.isInteger(expectedControlEpoch) ||

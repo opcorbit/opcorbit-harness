@@ -478,14 +478,18 @@ export function createIntegratedRuntimeAdapters(options?: {
     },
     assertExactPartitionNotRevokedSync(
       tenantId: string,
-      opportunityId?: string | null,
-      expectedExactEpoch?: number,
+      opportunityId: string | null | undefined,
+      expectedExactEpoch: number,
       maxHeartbeatAgeMs?: number,
     ): void {
       const { view, handle } = resolveActiveView();
       const partitionKey = `${tenantId}:${opportunityId ?? '*'}`;
-      // Codex P0-04 / Grok P1-7: Fail closed if expectedExactEpoch is omitted (NEVER copy live bucket!)
-      if (expectedExactEpoch === undefined) {
+      // Codex P0-04 / Grok P1-7 / Attempt 3 P0-A1: Fail closed if expectedExactEpoch is missing/invalid (NEVER copy live bucket!)
+      if (
+        typeof expectedExactEpoch !== 'number' ||
+        !Number.isInteger(expectedExactEpoch) ||
+        expectedExactEpoch < 1
+      ) {
         const observed = readExactPartitionBucketSync(view, partitionKey);
         throw new ControlRevocationError(
           'REVOKED',

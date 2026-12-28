@@ -5,6 +5,8 @@ import {
   DurableVersionConflictError,
   ensureCorePersistenceSchema,
   pgAppendControlEpoch,
+  pgAppendDualDeviceLateStaleResult,
+  pgAssertApprovalReplayStillValid,
   pgAssertDeliverableDraftMutableForApproval,
   pgAssertDeliverableDraftMutableForRedraft,
   pgAssertDeliverableDraftMutableForReturn,
@@ -18,6 +20,7 @@ import {
   pgInsertOpportunityEvidence,
   pgLoadCoreSnapshotRepeatableRead,
   pgLockReleaseForUpdate,
+  pgReleaseCommandIdempotencyInFlight,
   pgReserveCommandIdempotencyInFlight,
   pgUpsertArtifact,
   pgUpsertCommandIdempotency,
@@ -93,6 +96,22 @@ interface HydrationRecord {
 }
 
 const hydratedByRuntime = new WeakMap<RuntimeState, HydrationRecord>();
+const publishGenerationByRuntime = new WeakMap<RuntimeState, number>();
+const ensuredBaseRowsByPool = new WeakSet<Pool>();
+
+function getPublishGeneration(runtime: RuntimeState): number {
+  return publishGenerationByRuntime.get(runtime) ?? 0;
+}
+
+export function bumpCorePublishGeneration(runtime: RuntimeState): number {
+  const next = getPublishGeneration(runtime) + 1;
+  publishGenerationByRuntime.set(runtime, next);
+  const rec = hydratedByRuntime.get(runtime);
+  if (rec) {
+    rec.lastWatermark = null;
+  }
+  return next;
+}
 
 function isPersistentCoreRequired(runtime: RuntimeState): boolean {
   const isTestRuntime =
@@ -227,8 +246,13 @@ async function ensureBaseRows(
   queryable: PgQueryable,
   runtime: RuntimeState,
 ): Promise<void> {
-  if (typeof (queryable as { release?: unknown }).release !== 'function') {
-    await ensureCorePersistenceSchema(queryable as Pool);
+  const isPool = typeof (queryable as { release?: unknown }).release !== 'function';
+  if (isPool) {
+    const pool = queryable as Pool;
+    if (ensuredBaseRowsByPool.has(pool)) {
+      return;
+    }
+    await ensureCorePersistenceSchema(pool);
   }
   const opps = Array.from(runtime.opportunities.values()).map((o) => ({
     opportunityId: o.opportunityId,
@@ -240,11 +264,23 @@ async function ensureBaseRows(
     policyEpoch: o.policyEpoch,
     buyerVerified: o.buyerVerified,
   }));
-  await pgEnsureBaseEntities(queryable, {
+  const payload = {
     tenant: runtime.tenant,
     actors: runtime.getAllActors(),
     opportunities: opps,
-  });
+  };
+  if (isPool) {
+    const pool = queryable as Pool;
+    const client = await pool.connect();
+    try {
+      await pgEnsureBaseEntities(client, payload);
+      ensuredBaseRowsByPool.add(pool);
+    } finally {
+      client.release();
+    }
+  } else {
+    await pgEnsureBaseEntities(queryable, payload);
+  }
 }
 
 function toPersistedReleaseRow(
@@ -319,6 +355,15 @@ export interface CorePersistenceTx {
     createdAt?: string;
   }): Promise<PgReserveIdempotencyResult>;
   finalizeIdempotency(record: StoredIdempotencyRecord): Promise<void>;
+  assertApprovalReplayStillValid(params: {
+    tenantId: string;
+    opportunityId?: string | null;
+    expectedControlEpoch: number;
+    draftId?: string | null;
+    releaseId?: string | null;
+    dualDeviceResourceType?: string | null;
+    dualDeviceResourceId?: string | null;
+  }): Promise<void>;
   lockReleaseForUpdate(
     releaseId: string,
   ): Promise<{ status: string; version: number } | null>;
@@ -409,6 +454,14 @@ export interface CorePersistenceTx {
     >,
     options?: { expectedPreviousVersion?: number; isInitialCreate?: boolean },
   ): Promise<void>;
+  appendDualDeviceLateStaleResult(params: {
+    tenantId: string;
+    resourceType: VersionedDecisionResource['resourceType'];
+    resourceId: string;
+    expectedVersion: number;
+    lateStaleResults: VersionedDecisionResource['lateStaleResults'];
+    updatedAt: string;
+  }): Promise<void>;
 }
 
 function buildCorePersistenceTx(
@@ -436,6 +489,8 @@ function buildCorePersistenceTx(
         etagVersion: record.etagVersion,
         createdAt: record.createdAt,
       }),
+    assertApprovalReplayStillValid: (params) =>
+      pgAssertApprovalReplayStillValid(client, params),
     lockReleaseForUpdate: (releaseId) =>
       pgLockReleaseForUpdate(client, releaseId),
     assertDeliverableDraftMutableForApproval: (draftId, expectedVersion) =>
@@ -575,7 +630,70 @@ function buildCorePersistenceTx(
         opReplayCache,
         options,
       ),
+    appendDualDeviceLateStaleResult: (params) =>
+      pgAppendDualDeviceLateStaleResult(client, params),
   };
+}
+
+/**
+ * Attempt 3 P0-A2: Reserve PG18 command_idempotency BEFORE executing an external
+ * or streaming conversation turn so duplicate requests immediately replay the
+ * persisted winner without executing a second turn or mutating state!
+ */
+export async function reservePgIdempotencyBeforeExecution(
+  runtime: RuntimeState,
+  params: {
+    tenantId: string;
+    actorId: string;
+    scope: string;
+    idempotencyKey: string;
+    operationId: string | null;
+    paramsHash: string;
+    expectedVersion?: number;
+    createdAt?: string;
+  },
+): Promise<{ enabled: false } | ({ enabled: true } & PgReserveIdempotencyResult)> {
+  const pool = resolveCorePersistencePool(runtime);
+  if (!pool) return { enabled: false };
+  let client: PoolClient | null = null;
+  try {
+    await ensureCorePersistenceSchema(pool);
+    client = await pool.connect();
+    await client.query('BEGIN');
+    await ensureBaseRows(client, runtime);
+    const res = await pgReserveCommandIdempotencyInFlight(client, params);
+    await client.query('COMMIT');
+    return { enabled: true, ...res };
+  } catch (err) {
+    if (client) {
+      try {
+        await client.query('ROLLBACK');
+      } catch {
+        // ignore rollback error
+      }
+    }
+    throw wrapPgError('reserveIdempotency', err);
+  } finally {
+    client?.release();
+  }
+}
+
+export async function releasePgIdempotencyInFlight(
+  runtime: RuntimeState,
+  params: {
+    tenantId: string;
+    scope: string;
+    idempotencyKey: string;
+    operationId?: string | null;
+  },
+): Promise<void> {
+  const pool = resolveCorePersistencePool(runtime);
+  if (!pool) return;
+  try {
+    await pgReleaseCommandIdempotencyInFlight(pool, params);
+  } catch {
+    // best-effort cleanup on abort/503 rollback
+  }
 }
 
 /**
@@ -600,14 +718,11 @@ export async function withCorePersistenceTransaction(
     const tx = buildCorePersistenceTx(client, runtime);
     await fn(tx);
     await client.query('COMMIT');
-    // Refresh cached watermark on this runtime so our own commit stays in sync
-    const rec = hydratedByRuntime.get(runtime);
-    if (rec) {
-      rec.lastWatermark = await pgFetchCoreStateWatermark(
-        pool,
-        runtime.tenant.tenantId,
-      ).catch(() => null);
-    }
+    // Consensus P1-A (Codex B1 + Grok P1-1):
+    // Increment publishGeneration AND invalidate cached watermark (`null`) instead of
+    // pinning live DB watermark — prevents swallowing Process B's concurrent commits AND
+    // blocks any in-flight pre-commit hydration from clobbering this newly committed write!
+    bumpCorePublishGeneration(runtime);
     return true;
   } catch (err) {
     if (client) {
@@ -681,7 +796,18 @@ export async function ensureCoreStateHydratedFromPg(
   const runHydration = (async () => {
     try {
       await ensureBaseRows(pool, runtime);
+      // Consensus P1-A (Codex B1 + Grok P1-1): Capture publishGeneration BEFORE loading the
+      // REPEATABLE READ snapshot (which atomically samples `snapshot.watermark` on the SAME client!).
+      const genBefore = getPublishGeneration(runtime);
       const snapshot = await pgLoadCoreSnapshotRepeatableRead(pool, tenantId);
+
+      // If a local PG COMMIT happened while this hydration snapshot was in flight,
+      // DO NOT overwrite newer committed in-memory state with the stale snapshot!
+      // Keep `lastWatermark = null` so the next read cleanly reloads the post-commit snapshot.
+      if (getPublishGeneration(runtime) !== genBefore) {
+        record.lastWatermark = null;
+        return;
+      }
 
       for (const ce of snapshot.controlEpochs) {
         runtime.hydrateControlEpochFromPersisted(
@@ -849,7 +975,11 @@ export async function ensureCoreStateHydratedFromPg(
         );
       }
 
-      record.lastWatermark = await pgFetchCoreStateWatermark(pool, tenantId);
+      // Consensus P1-A (Codex B1 + Grok P1-1): Assign ONLY the exact watermark sampled INSIDE
+      // the REPEATABLE READ transaction (never a post-commit live query!) and only if no local
+      // write committed concurrently.
+      record.lastWatermark =
+        getPublishGeneration(runtime) === genBefore ? snapshot.watermark : null;
     } catch (err) {
       hydratedByRuntime.delete(runtime);
       throw wrapPgError('hydrate', err);

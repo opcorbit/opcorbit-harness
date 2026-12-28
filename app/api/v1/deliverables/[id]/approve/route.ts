@@ -20,6 +20,7 @@ import {
   withCorePersistenceTransaction,
 } from '@/http';
 import { getDeliverableStore } from '@/domain/marketing';
+import { getReleaseStore } from '@/domain/releases';
 
 export const dynamic = 'force-dynamic';
 
@@ -38,8 +39,7 @@ const ApproveBodySchema = z.object({
   ifMatchVersion: z.number().int().positive().optional(),
   expectedPolicyEpoch: z.number().int().positive().optional(),
   policyEpoch: z.number().int().positive().optional(),
-  expectedControlEpoch: z.number().int().positive().optional(),
-  controlEpoch: z.number().int().positive().optional(),
+  expectedControlEpoch: z.number().int().positive(),
   smeSinglePersonModeEnabled: z.boolean().optional(),
   requestSinglePersonSelfReview: z.boolean().optional(),
   singlePersonModeOptInAt: z.iso.datetime().nullable().optional(),
@@ -151,22 +151,58 @@ export async function POST(
     });
   }
 
-  // Codex P0-04: Strictly require explicit expectedControlEpoch (or Mobile alias controlEpoch)
-  // BEFORE any write or early idempotency replay — fail closed 422 even at initial epoch 1!
-  const effectiveExpectedControlEpoch =
-    body.expectedControlEpoch ?? body.controlEpoch;
+  // Attempt 3 P0-A1: Strictly require explicit `expectedControlEpoch` (zero legacy `controlEpoch` alias bypass!)
+  // AND enforce live C01 / draft-invalidation / release-revocation checks BEFORE ANY in-memory OR PG replay!
+  const effectiveExpectedControlEpoch = body.expectedControlEpoch;
+  const targetDraft = lookup.value;
+  const effectiveExpectedPolicyEpoch =
+    body.expectedPolicyEpoch ?? body.policyEpoch;
+
+  const currentControlEpoch = runtime.controlPlane.getControlEpoch(
+    actor.tenantId,
+    targetDraft.record.opportunityId,
+  );
+  try {
+    runtime.assertMutationAllowedSync(
+      actor.tenantId,
+      null,
+      effectiveExpectedControlEpoch,
+    );
+    runtime.assertMutationAllowedSync(
+      actor.tenantId,
+      targetDraft.record.opportunityId,
+      effectiveExpectedControlEpoch,
+    );
+  } catch (err) {
+    if (err instanceof ControlRevocationError) {
+      return apiErrorResponse({
+        status: 409,
+        code: 'CONTROL_EPOCH_STALE',
+        message: err.message,
+        requestId,
+        operationId,
+        clearClientCache: true,
+      });
+    }
+    throw err;
+  }
+
+  const parentRelease = getReleaseStore().releases.get(
+    targetDraft.record.releaseId,
+  );
   if (
-    effectiveExpectedControlEpoch === undefined ||
-    !Number.isInteger(effectiveExpectedControlEpoch) ||
-    effectiveExpectedControlEpoch < 1
+    targetDraft.record.status === 'invalidated' ||
+    parentRelease?.record.status === 'invalidated' ||
+    parentRelease?.record.status === 'revoked'
   ) {
     return apiErrorResponse({
-      status: 422,
-      code: 'UNPROCESSABLE_MISSING_EVIDENCE_OR_GRAPH',
+      status: 409,
+      code: 'CONFLICT_PARAMS_OR_INVALIDATED',
       message:
-        'CONTROL_EPOCH_REQUIRED: expectedControlEpoch is strictly required to approve a deliverable',
+        '交付件或上游放行凭证已失效/撤回，严禁核准或重放旧审批回执（approvalSigned=true）',
       requestId,
       operationId,
+      clearClientCache: true,
     });
   }
 
@@ -231,40 +267,6 @@ export async function POST(
       operationId,
     });
   };
-
-  const targetDraft = lookup.value;
-  const effectiveExpectedPolicyEpoch =
-    body.expectedPolicyEpoch ?? body.policyEpoch;
-
-  const currentControlEpoch = runtime.controlPlane.getControlEpoch(
-    actor.tenantId,
-    targetDraft.record.opportunityId,
-  );
-  try {
-    runtime.assertMutationAllowedSync(
-      actor.tenantId,
-      null,
-      effectiveExpectedControlEpoch,
-    );
-    runtime.assertMutationAllowedSync(
-      actor.tenantId,
-      targetDraft.record.opportunityId,
-      effectiveExpectedControlEpoch,
-    );
-  } catch (err) {
-    releaseInFlight();
-    if (err instanceof ControlRevocationError) {
-      return apiErrorResponse({
-        status: 409,
-        code: 'CONTROL_EPOCH_STALE',
-        message: err.message,
-        requestId,
-        operationId,
-        clearClientCache: true,
-      });
-    }
-    throw err;
-  }
 
   // Codex P0-02 + Grok P1-1: Commit-Before-Publish! Stage approval WITHOUT mutating live maps!
   const result = store.acceptDeliverableVersion({
@@ -365,6 +367,13 @@ export async function POST(
         expectedVersion: ifMatchVersion,
       });
       if (pgRes.kind === 'replay') {
+        await tx.assertApprovalReplayStillValid({
+          tenantId: actor.tenantId,
+          opportunityId: targetDraft.record.opportunityId,
+          expectedControlEpoch: effectiveExpectedControlEpoch,
+          draftId: id,
+          releaseId: targetDraft.record.releaseId,
+        });
         pgReplayedRecord = {
           status: pgRes.record.status,
           body: pgRes.record.body,

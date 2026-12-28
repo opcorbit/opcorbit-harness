@@ -1437,6 +1437,154 @@ export class DeviceTrustPolicyService {
   }
 
   /**
+   * Attempt 3 P0-A3: Stage evidence revision on a private cloned resource WITHOUT
+   * mutating live `resources` or `tenantControlEpochs` until PG18 COMMIT succeeds!
+   */
+  stageInvalidateResourceOnEvidenceRevision(params: {
+    tenantId: string;
+    resourceType: DualDeviceReviewConflict['resourceType'];
+    resourceId: string;
+    actorId: string;
+    reason?: string;
+    now?: string;
+  }): {
+    previousVersion: number;
+    nextControlEpoch: number;
+    stagedResource: VersionedDecisionResource;
+  } {
+    const key = this.resourceKey(
+      params.tenantId,
+      params.resourceType,
+      params.resourceId,
+    );
+    const live = this.resources.get(key);
+    if (!live) {
+      throw new DeviceTrustPolicyError(
+        'RESOURCE_NOT_FOUND',
+        `Resource not found: ${params.resourceId}`,
+        404,
+      );
+    }
+
+    const staged = structuredClone(live);
+    const ts = nowIso(params.now);
+    const previousVersion = staged.version;
+    const priorWasApproved = staged.status === 'approved';
+    const nextControlEpoch = Math.max(
+      this.getControlEpoch(staged.tenantId) + 1,
+      staged.controlEpoch + 1,
+    );
+    staged.evidenceVersion += 1;
+    staged.policyEpoch += 1;
+    staged.controlEpoch = nextControlEpoch;
+    staged.version = previousVersion + 1;
+    staged.status = 'invalidated_by_evidence';
+    staged.updatedAt = ts;
+
+    const record: CommittedDecisionRecord = {
+      decisionId: makeId('dec'),
+      operationId: makeId('op_evrev'),
+      action: 'revoke',
+      actorId: params.actorId,
+      deviceId: 'server_evidence_guard',
+      deviceTrustId: null,
+      previousVersion,
+      committedVersion: staged.version,
+      policyEpoch: staged.policyEpoch,
+      controlEpoch: staged.controlEpoch,
+      reason:
+        params.reason ??
+        `证据修订至 v${staged.evidenceVersion}，原批准自动失效`,
+      effectiveExecutorId: null,
+      inFlightOldExecutorAuditRequired: false,
+      priorApprovalInvalidated: priorWasApproved,
+      committedAt: ts,
+    };
+
+    staged.activeDecision = record;
+    staged.decisionLog.push(record);
+    return {
+      previousVersion,
+      nextControlEpoch,
+      stagedResource: staged,
+    };
+  }
+
+  publishEvidenceRevision(staged: {
+    nextControlEpoch: number;
+    stagedResource: VersionedDecisionResource;
+  }): void {
+    const res = staged.stagedResource;
+    const key = this.resourceKey(res.tenantId, res.resourceType, res.resourceId);
+    this.resources.set(key, structuredClone(res));
+    this.syncTenantControlEpoch(res.tenantId, staged.nextControlEpoch);
+  }
+
+  /**
+   * Attempt 3 P0-A3: Stage late stale result quarantine on a private cloned resource
+   * WITHOUT mutating live `resources` until PG18 COMMIT succeeds!
+   */
+  stageRecordLateStaleResult(params: {
+    tenantId: string;
+    resourceType: DualDeviceReviewConflict['resourceType'];
+    resourceId: string;
+    sourceDeviceId: string;
+    sourceExecutorId: string;
+    reportedForVersion: number;
+    payloadSummary: string;
+    now?: string;
+  }): {
+    quarantined: true;
+    overwroteActiveDecision: false;
+    record: LateStaleResultRecord;
+    stagedResource: VersionedDecisionResource;
+  } {
+    const key = this.resourceKey(
+      params.tenantId,
+      params.resourceType,
+      params.resourceId,
+    );
+    const live = this.resources.get(key);
+    if (!live) {
+      throw new DeviceTrustPolicyError(
+        'RESOURCE_NOT_FOUND',
+        `Resource not found: ${params.resourceId}`,
+        404,
+      );
+    }
+
+    const staged = structuredClone(live);
+    const ts = nowIso(params.now);
+    const record: LateStaleResultRecord = {
+      staleResultId: makeId('stale'),
+      sourceDeviceId: params.sourceDeviceId,
+      sourceExecutorId: params.sourceExecutorId,
+      reportedForVersion: params.reportedForVersion,
+      currentVersionAtArrival: staged.version,
+      payloadSummary: params.payloadSummary,
+      overwroteActiveDecision: false,
+      receivedAt: ts,
+    };
+    staged.lateStaleResults.push(record);
+    staged.updatedAt = ts;
+
+    return {
+      quarantined: true,
+      overwroteActiveDecision: false,
+      record,
+      stagedResource: staged,
+    };
+  }
+
+  publishLateStaleResult(staged: {
+    stagedResource: VersionedDecisionResource;
+  }): void {
+    const res = staged.stagedResource;
+    const key = this.resourceKey(res.tenantId, res.resourceType, res.resourceId);
+    this.resources.set(key, structuredClone(res));
+  }
+
+  /**
    * US-102: Record a late-arriving stale execution result from an old version.
    * Stored strictly for audit inspection — NEVER overwrites the latest decision!
    */

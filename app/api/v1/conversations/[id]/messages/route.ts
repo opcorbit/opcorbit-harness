@@ -18,7 +18,9 @@ import {
   getRuntimeState,
   mapCorePersistenceErrorToResponse,
   parseIfMatchVersion,
+  releasePgIdempotencyInFlight,
   requireAuthContext,
+  reservePgIdempotencyBeforeExecution,
   uniformNotFoundResponse,
   withCorePersistenceTransaction,
 } from '@/http';
@@ -924,30 +926,134 @@ export async function POST(
     }
 
     if (wantsStream) {
+      // Attempt 3 P0-A2: Reserve PG18 command_idempotency BEFORE executing the SSE turn!
+      // - If PG already has a `completed` winner, NEVER execute a second turn or UPDATE conversations:
+      //   stream the EXACT persisted winner payload/markers and cache that winner!
+      // - If PG returns 409/412/503, fail BEFORE upgrading to HTTP 200 SSE!
+      let prePgReserve: Awaited<
+        ReturnType<typeof reservePgIdempotencyBeforeExecution>
+      >;
+      try {
+        prePgReserve = await reservePgIdempotencyBeforeExecution(runtime, {
+          tenantId: actor.tenantId,
+          actorId: actor.actorId,
+          scope,
+          idempotencyKey,
+          operationId,
+          paramsHash,
+          expectedVersion: ifMatch.version,
+        });
+      } catch (pgErr) {
+        releaseInFlight();
+        const mapped = mapCorePersistenceErrorToResponse(
+          pgErr,
+          requestId,
+          operationId,
+        );
+        if (mapped) return mapped;
+        throw pgErr;
+      }
+
+      if (prePgReserve.enabled && prePgReserve.kind === 'replay') {
+        const persistedWinner = prePgReserve.record;
+        releaseInFlight();
+        // Cache the EXACT persisted winner (never overwrite with a local loser!)
+        runtime.recordIdempotency({
+          tenantId: persistedWinner.tenantId,
+          actorId: persistedWinner.actorId,
+          scope: persistedWinner.scope,
+          idempotencyKey: persistedWinner.idempotencyKey,
+          operationId: persistedWinner.operationId,
+          paramsHash: persistedWinner.paramsHash,
+          expectedVersion: persistedWinner.expectedVersion,
+          outcomeStatus:
+            persistedWinner.outcomeStatus === 'in_flight'
+              ? 'completed'
+              : persistedWinner.outcomeStatus,
+          runId: persistedWinner.runId,
+          auditEventId: persistedWinner.auditEventId,
+          status: persistedWinner.status,
+          body: persistedWinner.body,
+          etagVersion: persistedWinner.etagVersion,
+          createdAt: persistedWinner.createdAt,
+        });
+        const encoder = new TextEncoder();
+        const replayStream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(
+              encoder.encode(
+                `event: start\ndata: ${JSON.stringify({
+                  requestId,
+                  conversationId: id,
+                  executionMode: freshThread.executionMode,
+                  cliProvider:
+                    freshThread.executionMode === 'byos_internal_self_use'
+                      ? freshThread.byosClient
+                      : null,
+                  replayed: true,
+                })}\n\n`,
+              ),
+            );
+            controller.enqueue(
+              encoder.encode(
+                `event: done\ndata: ${JSON.stringify(persistedWinner.body)}\n\n`,
+              ),
+            );
+            controller.close();
+          },
+        });
+        return new Response(replayStream, {
+          status: 200,
+          headers: {
+            'Content-Type': 'text/event-stream; charset=utf-8',
+            'Cache-Control': 'no-store, no-transform',
+            Connection: 'keep-alive',
+            'X-Accel-Buffering': 'no',
+            'X-Idempotency-Replayed': 'true',
+            'x-request-id': requestId,
+          },
+        });
+      }
+
       // P2-2: Persist unique `turn_attempted` under per-conversation lock BEFORE upgrading to HTTP 200 SSE!
       // If PG rejects `attempted`, this throws and returns HTTP 503 JSON instead of HTTP 200 SSE!
-      const prePersistedAttempt = sendPayload.explainExistingOnly
-        ? undefined
-        : await runtime.conversations.prepareStreamAttemptAsync({
+      let prePersistedAttempt:
+        | Awaited<ReturnType<typeof runtime.conversations.prepareStreamAttemptAsync>>
+        | undefined;
+      try {
+        prePersistedAttempt = sendPayload.explainExistingOnly
+          ? undefined
+          : await runtime.conversations.prepareStreamAttemptAsync({
+              tenantId: actor.tenantId,
+              actorId: actor.actorId,
+              conversationId: id,
+              content: sendPayload.content,
+              explainExistingOnly: false,
+              expectedVersion: ifMatch.version,
+              expectedProjectId: sendPayload.expectedProjectId,
+              expectedOpportunityId: sendPayload.expectedOpportunityId,
+              expectedExecutionMode: sendPayload.expectedExecutionMode,
+              expectedByosClient: sendPayload.expectedByosClient,
+              expectedSelectedModelId: sendPayload.expectedSelectedModelId,
+              policyEpoch,
+              controlEpoch,
+              operationId,
+              sessionId: session.sessionId,
+              abortSignal: request.signal,
+              boundRevocationCheckSync: boundGuard.checkSync,
+              requireBoundRevocationCheck: true,
+            });
+      } catch (prepErr) {
+        if (prePgReserve.enabled) {
+          await releasePgIdempotencyInFlight(runtime, {
             tenantId: actor.tenantId,
-            actorId: actor.actorId,
-            conversationId: id,
-            content: sendPayload.content,
-            explainExistingOnly: false,
-            expectedVersion: ifMatch.version,
-            expectedProjectId: sendPayload.expectedProjectId,
-            expectedOpportunityId: sendPayload.expectedOpportunityId,
-            expectedExecutionMode: sendPayload.expectedExecutionMode,
-            expectedByosClient: sendPayload.expectedByosClient,
-            expectedSelectedModelId: sendPayload.expectedSelectedModelId,
-            policyEpoch,
-            controlEpoch,
+            scope,
+            idempotencyKey,
             operationId,
-            sessionId: session.sessionId,
-            abortSignal: request.signal,
-            boundRevocationCheckSync: boundGuard.checkSync,
-            requireBoundRevocationCheck: true,
           });
+        }
+        throw prepErr;
+      }
 
       // P1-9: Per-stream AbortController wired to BOTH request.signal AND ReadableStream.cancel()!
       const streamAbortController = new AbortController();
@@ -1014,48 +1120,60 @@ export async function POST(
                   : null,
             });
 
-            void runtime.conversations
-              .executeTurn({
-                tenantId: actor.tenantId,
-                actorId: actor.actorId,
-                conversationId: id,
-                content: sendPayload.content,
-                explainExistingOnly: sendPayload.explainExistingOnly,
-                expectedVersion: ifMatch.version,
-                expectedProjectId: sendPayload.expectedProjectId,
-                expectedOpportunityId: sendPayload.expectedOpportunityId,
-                expectedExecutionMode: sendPayload.expectedExecutionMode,
-                expectedByosClient: sendPayload.expectedByosClient,
-                expectedSelectedModelId: sendPayload.expectedSelectedModelId,
-                policyEpoch,
-                controlEpoch,
-                operationId,
-                sessionId: session.sessionId,
-                prePersistedAttempt,
-                abortSignal: streamAbortController.signal,
-                boundRevocationCheckSync: boundGuard.checkSync,
-                requireBoundRevocationCheck: true,
-                onStreamControlReady: (ctrl) => {
-                  streamBackpressureCtrl = ctrl;
-                },
-                onOutputDelta: (delta) => {
-                  if (streamClosed || streamAbortController.signal.aborted) {
-                    return false;
-                  }
-                  if (delta.length === 0) return true;
-                  return writeEvent('delta', {
-                    conversationId: id,
-                    delta,
-                    cliProvider:
-                      freshThread.executionMode === 'byos_internal_self_use'
-                        ? freshThread.byosClient
-                        : null,
-                  });
-                },
-              })
-              .then(async (turn) => {
-                // P0-1 / P1-9: If cancelled or revoked during handoff, NEVER emit done
+            // Attempt 3 P0-A2: Execute turn on a STAGED thread (`stageOnly: true`) under
+            // per-conversation lock; NEVER mutate live `threads` before PG18 COMMIT succeeds!
+            void runtime
+              .withConversationLock(id, async () => {
+                const turn = await runtime.conversations.executeTurn({
+                  tenantId: actor.tenantId,
+                  actorId: actor.actorId,
+                  conversationId: id,
+                  content: sendPayload.content,
+                  explainExistingOnly: sendPayload.explainExistingOnly,
+                  expectedVersion: ifMatch.version,
+                  expectedProjectId: sendPayload.expectedProjectId,
+                  expectedOpportunityId: sendPayload.expectedOpportunityId,
+                  expectedExecutionMode: sendPayload.expectedExecutionMode,
+                  expectedByosClient: sendPayload.expectedByosClient,
+                  expectedSelectedModelId: sendPayload.expectedSelectedModelId,
+                  policyEpoch,
+                  controlEpoch,
+                  operationId,
+                  sessionId: session.sessionId,
+                  prePersistedAttempt,
+                  abortSignal: streamAbortController.signal,
+                  boundRevocationCheckSync: boundGuard.checkSync,
+                  requireBoundRevocationCheck: true,
+                  stageOnly: true,
+                  onStreamControlReady: (ctrl) => {
+                    streamBackpressureCtrl = ctrl;
+                  },
+                  onOutputDelta: (delta) => {
+                    if (streamClosed || streamAbortController.signal.aborted) {
+                      return false;
+                    }
+                    if (delta.length === 0) return true;
+                    return writeEvent('delta', {
+                      conversationId: id,
+                      delta,
+                      cliProvider:
+                        freshThread.executionMode === 'byos_internal_self_use'
+                          ? freshThread.byosClient
+                          : null,
+                    });
+                  },
+                });
+
+                // P0-1 / P1-9: If cancelled or revoked during handoff, NEVER commit or emit done
                 if (streamClosed || streamAbortController.signal.aborted) {
+                  if (prePgReserve.enabled && !externalExecutionStarted) {
+                    await releasePgIdempotencyInFlight(runtime, {
+                      tenantId: actor.tenantId,
+                      scope,
+                      idempotencyKey,
+                      operationId,
+                    });
+                  }
                   recordDurableFailureOutcome(
                     new ConversationDomainError(
                       'TURN_ABORTED',
@@ -1071,6 +1189,7 @@ export async function POST(
                   safeClose();
                   return;
                 }
+
                 const envelope = {
                   ok: true as const,
                   requestId,
@@ -1105,31 +1224,30 @@ export async function POST(
                   etagVersion: turn.thread.version,
                   createdAt: new Date().toISOString(),
                 };
-                // Grok P1-2: Single PG18 transaction for conversation + messages + idempotency!
+
+                // Single PG18 COMMIT transaction (conversation + messages + finalize pre-reserved idempotency)
                 await withCorePersistenceTransaction(runtime, async (tx) => {
-                  const pgRes = await tx.reserveIdempotencyInFlight({
-                    tenantId: actor.tenantId,
-                    actorId: actor.actorId,
-                    scope,
-                    idempotencyKey,
-                    operationId,
-                    paramsHash,
-                    expectedVersion: ifMatch.version,
-                    createdAt: idemRec.createdAt,
-                  });
-                  if (pgRes.kind === 'replay') {
-                    return;
-                  }
                   await tx.upsertConversation(turn.thread, {
                     expectedPreviousVersion: ifMatch.version,
                   });
                   await tx.finalizeIdempotency(idemRec);
                 });
+
+                // Publish committed staged thread into live memory ONLY AFTER PG18 COMMIT!
+                runtime.conversations.publishThread(turn.thread);
                 runtime.recordIdempotency(idemRec);
                 writeEvent('done', envelope);
                 safeClose();
               })
-              .catch((err) => {
+              .catch(async (err) => {
+                if (prePgReserve.enabled && !externalExecutionStarted) {
+                  await releasePgIdempotencyInFlight(runtime, {
+                    tenantId: actor.tenantId,
+                    scope,
+                    idempotencyKey,
+                    operationId,
+                  });
+                }
                 if (externalExecutionStarted) {
                   recordDurableFailureOutcome(err);
                 } else {
@@ -1198,34 +1316,114 @@ export async function POST(
       });
     }
 
-    // Standard JSON POST path — Grok P1-2 + Codex P1-07:
-    // Hold per-conversation mutex across executeTurn + single PG18 TX (conversation + messages + idempotency)!
+    // Standard JSON POST path — Attempt 3 P0-A2 + Grok P1-2 + Codex P1-07:
+    // Hold per-conversation mutex -> reserve PG idempotency BEFORE execution ->
+    // execute on staged thread (`stageOnly: true`) -> commit PG18 TX -> publish ONLY AFTER COMMIT!
     return await runtime.withConversationLock(id, async () => {
-      const fullSnapshot = runtime.conversations.captureFullThreadSnapshot(id);
+      let prePgReserve: Awaited<
+        ReturnType<typeof reservePgIdempotencyBeforeExecution>
+      >;
+      try {
+        prePgReserve = await reservePgIdempotencyBeforeExecution(runtime, {
+          tenantId: actor.tenantId,
+          actorId: actor.actorId,
+          scope,
+          idempotencyKey,
+          operationId,
+          paramsHash,
+          expectedVersion: ifMatch.version,
+        });
+      } catch (pgErr) {
+        releaseInFlight();
+        const mapped = mapCorePersistenceErrorToResponse(
+          pgErr,
+          requestId,
+          operationId,
+        );
+        if (mapped) return mapped;
+        throw pgErr;
+      }
+
+      if (prePgReserve.enabled && prePgReserve.kind === 'replay') {
+        const persistedWinner = prePgReserve.record;
+        releaseInFlight();
+        runtime.recordIdempotency({
+          tenantId: persistedWinner.tenantId,
+          actorId: persistedWinner.actorId,
+          scope: persistedWinner.scope,
+          idempotencyKey: persistedWinner.idempotencyKey,
+          operationId: persistedWinner.operationId,
+          paramsHash: persistedWinner.paramsHash,
+          expectedVersion: persistedWinner.expectedVersion,
+          outcomeStatus:
+            persistedWinner.outcomeStatus === 'in_flight'
+              ? 'completed'
+              : persistedWinner.outcomeStatus,
+          runId: persistedWinner.runId,
+          auditEventId: persistedWinner.auditEventId,
+          status: persistedWinner.status,
+          body: persistedWinner.body,
+          etagVersion: persistedWinner.etagVersion,
+          createdAt: persistedWinner.createdAt,
+        });
+        return NextResponse.json(persistedWinner.body, {
+          status: persistedWinner.status,
+          headers: {
+            'Cache-Control': 'no-store',
+            'X-Idempotency-Replayed': 'true',
+            'x-request-id': requestId,
+            ...(persistedWinner.etagVersion !== undefined
+              ? { ETag: `"v${persistedWinner.etagVersion}"` }
+              : {}),
+          },
+        });
+      }
+
       externalExecutionStarted = !sendPayload.explainExistingOnly;
-      const turn = await runtime.conversations.executeTurn({
-        tenantId: actor.tenantId,
-        actorId: actor.actorId,
-        conversationId: id,
-        content: sendPayload.content,
-        explainExistingOnly: sendPayload.explainExistingOnly,
-        expectedVersion: ifMatch.version,
-        expectedProjectId: sendPayload.expectedProjectId,
-        expectedOpportunityId: sendPayload.expectedOpportunityId,
-        expectedExecutionMode: sendPayload.expectedExecutionMode,
-        expectedByosClient: sendPayload.expectedByosClient,
-        expectedSelectedModelId: sendPayload.expectedSelectedModelId,
-        policyEpoch,
-        controlEpoch,
-        operationId,
-        sessionId: session.sessionId,
-        abortSignal: request.signal,
-        boundRevocationCheckSync: boundGuard.checkSync,
-        requireBoundRevocationCheck: true,
-      });
+      let turn: Awaited<ReturnType<typeof runtime.conversations.executeTurn>>;
+      try {
+        turn = await runtime.conversations.executeTurn({
+          tenantId: actor.tenantId,
+          actorId: actor.actorId,
+          conversationId: id,
+          content: sendPayload.content,
+          explainExistingOnly: sendPayload.explainExistingOnly,
+          expectedVersion: ifMatch.version,
+          expectedProjectId: sendPayload.expectedProjectId,
+          expectedOpportunityId: sendPayload.expectedOpportunityId,
+          expectedExecutionMode: sendPayload.expectedExecutionMode,
+          expectedByosClient: sendPayload.expectedByosClient,
+          expectedSelectedModelId: sendPayload.expectedSelectedModelId,
+          policyEpoch,
+          controlEpoch,
+          operationId,
+          sessionId: session.sessionId,
+          abortSignal: request.signal,
+          boundRevocationCheckSync: boundGuard.checkSync,
+          requireBoundRevocationCheck: true,
+          stageOnly: true,
+        });
+      } catch (execErr) {
+        if (prePgReserve.enabled && !externalExecutionStarted) {
+          await releasePgIdempotencyInFlight(runtime, {
+            tenantId: actor.tenantId,
+            scope,
+            idempotencyKey,
+            operationId,
+          });
+        }
+        throw execErr;
+      }
 
       if (!runtime.canAccessConversation(actor.actorId, turn.thread)) {
-        runtime.conversations.restoreFullThreadSnapshot(id, fullSnapshot);
+        if (prePgReserve.enabled && !externalExecutionStarted) {
+          await releasePgIdempotencyInFlight(runtime, {
+            tenantId: actor.tenantId,
+            scope,
+            idempotencyKey,
+            operationId,
+          });
+        }
         releaseInFlight();
         return uniformNotFoundResponse(requestId);
       }
@@ -1268,34 +1466,22 @@ export async function POST(
         createdAt: new Date().toISOString(),
       };
 
-      let pgReplayBody: Record<string, unknown> | null = null;
-      let pgReplayStatus = 201;
-      let pgReplayEtag: number | undefined;
       try {
         await withCorePersistenceTransaction(runtime, async (tx) => {
-          const pgRes = await tx.reserveIdempotencyInFlight({
-            tenantId: actor.tenantId,
-            actorId: actor.actorId,
-            scope,
-            idempotencyKey,
-            operationId,
-            paramsHash,
-            expectedVersion: ifMatch.version,
-            createdAt: idemRec.createdAt,
-          });
-          if (pgRes.kind === 'replay') {
-            pgReplayBody = pgRes.record.body;
-            pgReplayStatus = pgRes.record.status;
-            pgReplayEtag = pgRes.record.etagVersion;
-            return;
-          }
           await tx.upsertConversation(turn.thread, {
             expectedPreviousVersion: ifMatch.version,
           });
           await tx.finalizeIdempotency(idemRec);
         });
       } catch (pgErr) {
-        runtime.conversations.restoreFullThreadSnapshot(id, fullSnapshot);
+        if (prePgReserve.enabled && !externalExecutionStarted) {
+          await releasePgIdempotencyInFlight(runtime, {
+            tenantId: actor.tenantId,
+            scope,
+            idempotencyKey,
+            operationId,
+          });
+        }
         const mapped = mapCorePersistenceErrorToResponse(
           pgErr,
           requestId,
@@ -1312,20 +1498,8 @@ export async function POST(
         throw pgErr;
       }
 
-      if (pgReplayBody !== null) {
-        runtime.conversations.restoreFullThreadSnapshot(id, fullSnapshot);
-        releaseInFlight();
-        return NextResponse.json(pgReplayBody, {
-          status: pgReplayStatus,
-          headers: {
-            'Cache-Control': 'no-store',
-            'X-Idempotency-Replayed': 'true',
-            'x-request-id': requestId,
-            ...(pgReplayEtag !== undefined ? { ETag: `"v${pgReplayEtag}"` } : {}),
-          },
-        });
-      }
-
+      // Publish committed staged thread into live memory ONLY AFTER PG18 COMMIT!
+      runtime.conversations.publishThread(turn.thread);
       runtime.recordIdempotency(idemRec);
       return response;
     });

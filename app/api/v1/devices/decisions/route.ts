@@ -200,50 +200,179 @@ export async function POST(request: Request) {
   }
 
   if (parsed.data.kind === 'evidence_revision') {
-    const prevSnap = deviceService.captureResourceSnapshot(
-      actor.tenantId,
-      parsed.data.resourceType,
-      parsed.data.resourceId,
-    );
+    const evData = parsed.data;
+    // Attempt 3 P0-A3: PG idempotency reservation + Commit-Before-Publish!
+    // NEVER mutate live DeviceTrustPolicyService resources or tenantControlEpoch before PG18 COMMIT!
+    const operationId =
+      extractOperationId(request) ?? `op_evrev_${requestId}`;
+    const idempotencyKey = extractIdempotencyKey(request);
+    const effectiveIdempotencyKey = idempotencyKey ?? `op:${operationId}`;
+    const scope = `devices:decisions:evidence_revision:${evData.resourceType}:${evData.resourceId}`;
+    const paramsHash = computeCanonicalParamsHash({
+      kind: 'evidence_revision',
+      resourceType: evData.resourceType,
+      resourceId: evData.resourceId,
+      projectId: evData.projectId,
+      reason: evData.reason ?? null,
+    });
+
+    const reservedEv = runtime.reserveIdempotencyInFlight({
+      tenantId: actor.tenantId,
+      actorId: actor.actorId,
+      scope,
+      idempotencyKey: effectiveIdempotencyKey,
+      operationId,
+      paramsHash,
+    });
+    if (reservedEv.kind === 'conflict' || reservedEv.kind === 'version_mismatch') {
+      return apiErrorResponse({
+        status: reservedEv.kind === 'version_mismatch' ? 412 : 409,
+        code:
+          reservedEv.kind === 'version_mismatch'
+            ? 'PRECONDITION_VERSION_MISMATCH'
+            : 'CONFLICT_PARAMS_OR_INVALIDATED',
+        message: reservedEv.reason,
+        requestId,
+        operationId,
+      });
+    }
+    if (reservedEv.kind === 'replay') {
+      return new Response(JSON.stringify(reservedEv.record.body), {
+        status: reservedEv.record.status,
+        headers: {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Cache-Control': 'no-store',
+          'X-Idempotency-Replayed': 'true',
+          'x-request-id': requestId,
+        },
+      });
+    }
+
+    const releaseEvInFlight = () => {
+      runtime.releaseIdempotencyInFlight({
+        tenantId: actor.tenantId,
+        actorId: actor.actorId,
+        scope,
+        idempotencyKey: effectiveIdempotencyKey,
+        operationId,
+      });
+    };
+
     try {
-      const updated = deviceService.invalidateResourceOnEvidenceRevision({
+      const staged = deviceService.stageInvalidateResourceOnEvidenceRevision({
         tenantId: actor.tenantId,
         resourceType: parsed.data.resourceType,
         resourceId: parsed.data.resourceId,
         actorId: actor.actorId,
         reason: parsed.data.reason,
       });
-      await withCorePersistenceTransaction(runtime, async (tx) => {
-        await tx.upsertDualDeviceDecisionResource(
-          updated,
-          deviceService.exportReplayCacheForResource(
-            actor.tenantId,
-            updated.resourceType,
-            updated.resourceId,
-          ),
-        );
-      });
-      return apiSuccessResponse({
+
+      const response = apiSuccessResponse({
         requestId,
-        etagVersion: updated.version,
+        operationId,
+        etagVersion: staged.stagedResource.version,
         meta: buildDefaultMeta({
-          workRev: updated.version,
-          policyEpoch: updated.policyEpoch,
-          controlEpoch: updated.controlEpoch,
+          workRev: staged.stagedResource.version,
+          policyEpoch: staged.stagedResource.policyEpoch,
+          controlEpoch: staged.stagedResource.controlEpoch,
           allowedActions: ['review_revised_evidence'],
         }),
         data: {
-          resource: updated,
+          resource: staged.stagedResource,
         },
       });
-    } catch (err) {
-      deviceService.restoreResourceSnapshot(
+
+      const clonedBody = (await response.clone().json()) as Record<
+        string,
+        unknown
+      >;
+      const idemRec = {
+        tenantId: actor.tenantId,
+        actorId: actor.actorId,
+        scope,
+        idempotencyKey: effectiveIdempotencyKey,
+        operationId,
+        paramsHash,
+        expectedVersion: staged.previousVersion,
+        outcomeStatus: 'completed' as const,
+        status: 200,
+        body: clonedBody,
+        etagVersion: staged.stagedResource.version,
+        createdAt: staged.stagedResource.updatedAt,
+      };
+
+      let pgReplayBody: Record<string, unknown> | null = null;
+      let pgReplayStatus = 200;
+      await withCorePersistenceTransaction(runtime, async (tx) => {
+        const pgRes = await tx.reserveIdempotencyInFlight({
+          tenantId: actor.tenantId,
+          actorId: actor.actorId,
+          scope,
+          idempotencyKey: effectiveIdempotencyKey,
+          operationId,
+          paramsHash,
+          expectedVersion: staged.previousVersion,
+          createdAt: staged.stagedResource.updatedAt,
+        });
+        if (pgRes.kind === 'replay') {
+          pgReplayBody = structuredClone(pgRes.record.body);
+          pgReplayStatus = pgRes.record.status;
+          return;
+        }
+        await tx.assertDualDeviceDecisionMutable(
+          actor.tenantId,
+          staged.stagedResource.resourceType,
+          staged.stagedResource.resourceId,
+          staged.previousVersion,
+        );
+        await tx.upsertDualDeviceDecisionResource(
+          staged.stagedResource,
+          deviceService.exportReplayCacheForResource(
+            actor.tenantId,
+            staged.stagedResource.resourceType,
+            staged.stagedResource.resourceId,
+          ),
+          { expectedPreviousVersion: staged.previousVersion },
+        );
+        await tx.appendControlEpoch({
+          tenantId: actor.tenantId,
+          opportunityId: null,
+          epochValue: staged.nextControlEpoch,
+          actorId: actor.actorId,
+          reason: evData.reason ?? 'evidence_revision',
+        });
+        await tx.finalizeIdempotency(idemRec);
+      });
+
+      if (pgReplayBody !== null) {
+        releaseEvInFlight();
+        return new Response(JSON.stringify(pgReplayBody), {
+          status: pgReplayStatus,
+          headers: {
+            'Content-Type': 'application/json; charset=utf-8',
+            'Cache-Control': 'no-store',
+            'X-Idempotency-Replayed': 'true',
+            'x-request-id': requestId,
+          },
+        });
+      }
+
+      // Publish into live memory + controlPlane ONLY AFTER PG18 COMMIT succeeded!
+      deviceService.publishEvidenceRevision(staged);
+      runtime.hydrateControlEpochFromPersisted(
         actor.tenantId,
-        parsed.data.resourceType,
-        parsed.data.resourceId,
-        prevSnap,
+        null,
+        staged.nextControlEpoch,
       );
-      const mapped = mapCorePersistenceErrorToResponse(err, requestId);
+      runtime.recordIdempotency(idemRec);
+      return response;
+    } catch (err) {
+      releaseEvInFlight();
+      const mapped = mapCorePersistenceErrorToResponse(
+        err,
+        requestId,
+        operationId,
+      );
       if (mapped) return mapped;
       if (err instanceof DeviceTrustPolicyError && err.httpStatus === 404) {
         return uniformNotFoundResponse(requestId);
@@ -254,18 +383,77 @@ export async function POST(request: Request) {
         message:
           err instanceof Error ? err.message : 'Failed to revise evidence',
         requestId,
+        operationId,
       });
     }
   }
 
   if (parsed.data.kind === 'late_result') {
-    const prevSnap = deviceService.captureResourceSnapshot(
-      actor.tenantId,
-      parsed.data.resourceType,
-      parsed.data.resourceId,
-    );
+    // Attempt 3 P0-A3 + B6: PG idempotency reservation + Commit-Before-Publish +
+    // dedicated `pgAppendDualDeviceLateStaleResult` preserving business version!
+    const operationId =
+      extractOperationId(request) ?? `op_late_${requestId}`;
+    const idempotencyKey = extractIdempotencyKey(request);
+    const effectiveIdempotencyKey = idempotencyKey ?? `op:${operationId}`;
+    const scope = `devices:decisions:late_result:${parsed.data.resourceType}:${parsed.data.resourceId}`;
+    const paramsHash = computeCanonicalParamsHash({
+      kind: 'late_result',
+      resourceType: parsed.data.resourceType,
+      resourceId: parsed.data.resourceId,
+      projectId: parsed.data.projectId,
+      sourceDeviceId: parsed.data.sourceDeviceId,
+      sourceExecutorId: parsed.data.sourceExecutorId,
+      reportedForVersion: parsed.data.reportedForVersion,
+      payloadSummary: parsed.data.payloadSummary,
+    });
+
+    const reservedLate = runtime.reserveIdempotencyInFlight({
+      tenantId: actor.tenantId,
+      actorId: actor.actorId,
+      scope,
+      idempotencyKey: effectiveIdempotencyKey,
+      operationId,
+      paramsHash,
+    });
+    if (
+      reservedLate.kind === 'conflict' ||
+      reservedLate.kind === 'version_mismatch'
+    ) {
+      return apiErrorResponse({
+        status: reservedLate.kind === 'version_mismatch' ? 412 : 409,
+        code:
+          reservedLate.kind === 'version_mismatch'
+            ? 'PRECONDITION_VERSION_MISMATCH'
+            : 'CONFLICT_PARAMS_OR_INVALIDATED',
+        message: reservedLate.reason,
+        requestId,
+        operationId,
+      });
+    }
+    if (reservedLate.kind === 'replay') {
+      return new Response(JSON.stringify(reservedLate.record.body), {
+        status: reservedLate.record.status,
+        headers: {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Cache-Control': 'no-store',
+          'X-Idempotency-Replayed': 'true',
+          'x-request-id': requestId,
+        },
+      });
+    }
+
+    const releaseLateInFlight = () => {
+      runtime.releaseIdempotencyInFlight({
+        tenantId: actor.tenantId,
+        actorId: actor.actorId,
+        scope,
+        idempotencyKey: effectiveIdempotencyKey,
+        operationId,
+      });
+    };
+
     try {
-      const quarantined = deviceService.recordLateStaleResult({
+      const staged = deviceService.stageRecordLateStaleResult({
         tenantId: actor.tenantId,
         resourceType: parsed.data.resourceType,
         resourceId: parsed.data.resourceId,
@@ -274,35 +462,97 @@ export async function POST(request: Request) {
         reportedForVersion: parsed.data.reportedForVersion,
         payloadSummary: parsed.data.payloadSummary,
       });
-      await withCorePersistenceTransaction(runtime, async (tx) => {
-        await tx.upsertDualDeviceDecisionResource(
-          quarantined.resource,
-          deviceService.exportReplayCacheForResource(
-            actor.tenantId,
-            quarantined.resource.resourceType,
-            quarantined.resource.resourceId,
-          ),
-        );
-      });
-      return apiSuccessResponse({
+
+      const response = apiSuccessResponse({
         requestId,
-        etagVersion: quarantined.resource.version,
+        operationId,
+        etagVersion: staged.stagedResource.version,
         meta: buildDefaultMeta({
-          workRev: quarantined.resource.version,
-          policyEpoch: quarantined.resource.policyEpoch,
-          controlEpoch: quarantined.resource.controlEpoch,
+          workRev: staged.stagedResource.version,
+          policyEpoch: staged.stagedResource.policyEpoch,
+          controlEpoch: staged.stagedResource.controlEpoch,
           allowedActions: ['inspect_late_result'],
         }),
-        data: quarantined,
+        data: {
+          quarantined: staged.quarantined,
+          overwroteActiveDecision: staged.overwroteActiveDecision,
+          record: staged.record,
+          resource: staged.stagedResource,
+        },
       });
+
+      const clonedBody = (await response.clone().json()) as Record<
+        string,
+        unknown
+      >;
+      const idemRec = {
+        tenantId: actor.tenantId,
+        actorId: actor.actorId,
+        scope,
+        idempotencyKey: effectiveIdempotencyKey,
+        operationId,
+        paramsHash,
+        expectedVersion: staged.stagedResource.version,
+        outcomeStatus: 'completed' as const,
+        status: 200,
+        body: clonedBody,
+        etagVersion: staged.stagedResource.version,
+        createdAt: staged.stagedResource.updatedAt,
+      };
+
+      let pgReplayBody: Record<string, unknown> | null = null;
+      let pgReplayStatus = 200;
+      await withCorePersistenceTransaction(runtime, async (tx) => {
+        const pgRes = await tx.reserveIdempotencyInFlight({
+          tenantId: actor.tenantId,
+          actorId: actor.actorId,
+          scope,
+          idempotencyKey: effectiveIdempotencyKey,
+          operationId,
+          paramsHash,
+          expectedVersion: staged.stagedResource.version,
+          createdAt: staged.stagedResource.updatedAt,
+        });
+        if (pgRes.kind === 'replay') {
+          pgReplayBody = structuredClone(pgRes.record.body);
+          pgReplayStatus = pgRes.record.status;
+          return;
+        }
+        await tx.appendDualDeviceLateStaleResult({
+          tenantId: actor.tenantId,
+          resourceType: staged.stagedResource.resourceType,
+          resourceId: staged.stagedResource.resourceId,
+          expectedVersion: staged.stagedResource.version,
+          lateStaleResults: staged.stagedResource.lateStaleResults,
+          updatedAt: staged.stagedResource.updatedAt,
+        });
+        await tx.finalizeIdempotency(idemRec);
+      });
+
+      if (pgReplayBody !== null) {
+        releaseLateInFlight();
+        return new Response(JSON.stringify(pgReplayBody), {
+          status: pgReplayStatus,
+          headers: {
+            'Content-Type': 'application/json; charset=utf-8',
+            'Cache-Control': 'no-store',
+            'X-Idempotency-Replayed': 'true',
+            'x-request-id': requestId,
+          },
+        });
+      }
+
+      // Publish into live memory ONLY AFTER PG18 COMMIT succeeded!
+      deviceService.publishLateStaleResult(staged);
+      runtime.recordIdempotency(idemRec);
+      return response;
     } catch (err) {
-      deviceService.restoreResourceSnapshot(
-        actor.tenantId,
-        parsed.data.resourceType,
-        parsed.data.resourceId,
-        prevSnap,
+      releaseLateInFlight();
+      const mapped = mapCorePersistenceErrorToResponse(
+        err,
+        requestId,
+        operationId,
       );
-      const mapped = mapCorePersistenceErrorToResponse(err, requestId);
       if (mapped) return mapped;
       if (err instanceof DeviceTrustPolicyError && err.httpStatus === 404) {
         return uniformNotFoundResponse(requestId);
@@ -311,15 +561,19 @@ export async function POST(request: Request) {
         status: 422,
         code: 'UNPROCESSABLE_MISSING_EVIDENCE_OR_GRAPH',
         message:
-          err instanceof Error ? err.message : 'Failed to quarantine late result',
+          err instanceof Error
+            ? err.message
+            : 'Failed to quarantine late result',
         requestId,
+        operationId,
       });
     }
   }
 
   // kind === 'decision'
+  const decData = parsed.data;
   const operationId =
-    extractOperationId(request, parsed.data.operationId) ??
+    extractOperationId(request, decData.operationId) ??
     `op_dec_${requestId}`;
   const idempotencyKey = extractIdempotencyKey(request);
 
@@ -471,6 +725,27 @@ export async function POST(request: Request) {
     });
   }
   if (reserved.kind === 'replay') {
+    // Attempt 3 P0-A1: Block replaying stale approvalSigned=true after invalidation/revocation!
+    const liveRes = deviceService.getResource(
+      actor.tenantId,
+      parsed.data.resourceType,
+      parsed.data.resourceId,
+    );
+    if (
+      liveRes &&
+      (liveRes.status === 'invalidated_by_evidence' ||
+        liveRes.status === 'revoked_invalidated' ||
+        liveRes.controlEpoch > effectiveExpectedControlEpoch)
+    ) {
+      return apiErrorResponse({
+        status: 409,
+        code: 'CONTROL_EPOCH_STALE',
+        message: `双端决议目标 ${parsed.data.resourceId} 当前已失效或撤回（status=${liveRes.status}, controlEpoch=${liveRes.controlEpoch}），禁止重放旧审批回执`,
+        requestId,
+        operationId,
+        clearClientCache: true,
+      });
+    }
     const replayBody = structuredClone(reserved.record.body) as Record<
       string,
       unknown
@@ -650,6 +925,13 @@ export async function POST(request: Request) {
           createdAt: result.decision.committedAt,
         });
         if (pgRes.kind === 'replay') {
+          await tx.assertApprovalReplayStillValid({
+            tenantId: actor.tenantId,
+            opportunityId: decData.opportunityId ?? null,
+            expectedControlEpoch: effectiveExpectedControlEpoch,
+            dualDeviceResourceType: decData.resourceType,
+            dualDeviceResourceId: decData.resourceId,
+          });
           pgReplayRecord = structuredClone(pgRes.record.body);
           pgReplayStatus = pgRes.record.status;
           return;

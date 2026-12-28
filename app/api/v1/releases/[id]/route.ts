@@ -336,6 +336,22 @@ export async function DELETE(
     reason: staged.reason,
     now: staged.now,
   });
+  runtime.hydrateOpportunityFromPersisted({
+    opportunityId: oppId,
+    evidenceVersion: staged.stagedOpportunity.evidenceVersion,
+    policyEpoch: staged.stagedOpportunity.policyEpoch,
+    buyerVerified: staged.stagedOpportunity.buyerVerified,
+    updatedAt: staged.now,
+  });
+  const rtOppDel = runtime.opportunities.get(oppId);
+  if (rtOppDel) {
+    for (const rel of rtOppDel.releases) {
+      if (rel.releaseId === id) rel.status = 'revoked';
+    }
+    for (const art of rtOppDel.artifacts) {
+      if (art.releaseId === id) art.approvalStatus = 'invalidated';
+    }
+  }
   runtime.controlPlane.bumpControlEpoch(actor.tenantId, oppId);
   runtime.recordIdempotency(idemRec);
   return response;

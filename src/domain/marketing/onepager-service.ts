@@ -266,7 +266,7 @@ export interface AcceptDeliverableVersionInput {
   ifMatchVersion: number;
   expectedRenderedSha256: string;
   expectedPolicyEpoch?: number;
-  expectedControlEpoch?: number;
+  expectedControlEpoch: number;
   currentControlEpoch?: number;
   operationId?: string | null;
   idempotencyKey?: string | null;

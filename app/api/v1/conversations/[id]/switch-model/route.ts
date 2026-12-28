@@ -228,122 +228,8 @@ export async function POST(
     recordLeafReceipt: parsed.data.recordLeafReceipt ?? null,
   });
 
-  if (idempotencyKey) {
-    const existingIdem = runtime.checkIdempotency({
-      tenantId: actor.tenantId,
-      actorId: actor.actorId,
-      scope,
-      idempotencyKey,
-      operationId,
-      paramsHash,
-      expectedVersion: ifMatch.version,
-    });
-    if (existingIdem.kind === 'version_mismatch') {
-      return apiErrorResponse({
-        status: 412,
-        code: 'PRECONDITION_VERSION_MISMATCH',
-        message: existingIdem.reason,
-        requestId,
-        operationId,
-      });
-    }
-    if (existingIdem.kind === 'conflict') {
-      return apiErrorResponse({
-        status: 409,
-        code: 'CONFLICT_PARAMS_OR_INVALIDATED',
-        message: existingIdem.reason,
-        requestId,
-        operationId,
-      });
-    }
-    if (existingIdem.kind === 'replay') {
-      return NextResponse.json(existingIdem.record.body, {
-        status: existingIdem.record.status,
-        headers: {
-          'Cache-Control': 'no-store',
-          'X-Idempotency-Replayed': 'true',
-          'x-request-id': requestId,
-          ...(existingIdem.record.etagVersion !== undefined
-            ? { ETag: `"v${existingIdem.record.etagVersion}"` }
-            : {}),
-        },
-      });
-    }
-  }
-
-  if (ifMatch.version !== thread.version) {
-    return apiErrorResponse({
-      status: 412,
-      code: 'PRECONDITION_VERSION_MISMATCH',
-      message: `If-Match version mismatch: expected "v${thread.version}"`,
-      requestId,
-      operationId,
-    });
-  }
-
-  if (!idempotencyKey) {
-    return idempotencyKeyRequiredResponse(
-      requestId,
-      'Idempotency-Key header is required for switch-model mutations',
-      operationId,
-    );
-  }
-
-  // D04: Atomically reserve idempotency key + operationId BEFORE side effects!
-  const reserved = runtime.reserveIdempotencyInFlight({
-    tenantId: actor.tenantId,
-    actorId: actor.actorId,
-    scope,
-    idempotencyKey,
-    operationId,
-    paramsHash,
-    expectedVersion: ifMatch.version,
-  });
-  if (reserved.kind === 'version_mismatch') {
-    return apiErrorResponse({
-      status: 412,
-      code: 'PRECONDITION_VERSION_MISMATCH',
-      message: reserved.reason,
-      requestId,
-      operationId,
-    });
-  }
-  if (reserved.kind === 'conflict') {
-    return apiErrorResponse({
-      status: 409,
-      code: 'CONFLICT_PARAMS_OR_INVALIDATED',
-      message: reserved.reason,
-      requestId,
-      operationId,
-    });
-  }
-  if (reserved.kind === 'replay') {
-    return NextResponse.json(reserved.record.body, {
-      status: reserved.record.status,
-      headers: {
-        'Cache-Control': 'no-store',
-        'X-Idempotency-Replayed': 'true',
-        'x-request-id': requestId,
-        ...(reserved.record.etagVersion !== undefined
-          ? { ETag: `"v${reserved.record.etagVersion}"` }
-          : {}),
-      },
-    });
-  }
-
-  const releaseInFlight = () => {
-    runtime.releaseIdempotencyInFlight({
-      tenantId: actor.tenantId,
-      actorId: actor.actorId,
-      scope,
-      idempotencyKey,
-      operationId,
-    });
-  };
-
   // Fail fast with 409 if a turn is currently executing on this thread (avoid queueing behind BYOS turn!)
   if (runtime.conversations.isConversationInFlight(id)) {
-    releaseInFlight();
     return apiErrorResponse({
       status: 409,
       code: 'CONFLICT_PARAMS_OR_INVALIDATED',
@@ -353,21 +239,61 @@ export async function POST(
     });
   }
 
-  // Codex P1-07 + Grok P1-2: Hold per-conversation mutex across the ENTIRE operation
-  // (freshness check -> domain mutation -> single PG18 transaction -> publish/rollback)
-  // so a stalled PG write can NEVER race with a concurrent reopen/message or clobber newer revisions!
+  // Codex P1-07 + Grok P1-2 + Consensus P1-B: Hold per-conversation mutex across the ENTIRE operation
+  // (idempotency replay -> authoritative version check -> domain staging -> single PG18 TX -> publish)
   return await runtime.withConversationLock(id, async () => {
+    if (idempotencyKey) {
+      const existingIdem = runtime.checkIdempotency({
+        tenantId: actor.tenantId,
+        actorId: actor.actorId,
+        scope,
+        idempotencyKey,
+        operationId,
+        paramsHash,
+        expectedVersion: ifMatch.version,
+      });
+      if (existingIdem.kind === 'version_mismatch') {
+        return apiErrorResponse({
+          status: 412,
+          code: 'PRECONDITION_VERSION_MISMATCH',
+          message: existingIdem.reason,
+          requestId,
+          operationId,
+        });
+      }
+      if (existingIdem.kind === 'conflict') {
+        return apiErrorResponse({
+          status: 409,
+          code: 'CONFLICT_PARAMS_OR_INVALIDATED',
+          message: existingIdem.reason,
+          requestId,
+          operationId,
+        });
+      }
+      if (existingIdem.kind === 'replay') {
+        return NextResponse.json(existingIdem.record.body, {
+          status: existingIdem.record.status,
+          headers: {
+            'Cache-Control': 'no-store',
+            'X-Idempotency-Replayed': 'true',
+            'x-request-id': requestId,
+            ...(existingIdem.record.etagVersion !== undefined
+              ? { ETag: `"v${existingIdem.record.etagVersion}"` }
+              : {}),
+          },
+        });
+      }
+    }
+
     const lockedThread = runtime.conversations.getConversation(
       actor.tenantId,
       actor.actorId,
       id,
     );
     if (!lockedThread || !runtime.canAccessConversation(actor.actorId, lockedThread)) {
-      releaseInFlight();
       return uniformNotFoundResponse(requestId);
     }
     if (ifMatch.version !== lockedThread.version) {
-      releaseInFlight();
       return apiErrorResponse({
         status: 412,
         code: 'PRECONDITION_VERSION_MISMATCH',
@@ -376,6 +302,66 @@ export async function POST(
         operationId,
       });
     }
+
+    if (!idempotencyKey) {
+      return idempotencyKeyRequiredResponse(
+        requestId,
+        'Idempotency-Key header is required for switch-model mutations',
+        operationId,
+      );
+    }
+
+    // D04: Atomically reserve idempotency key + operationId BEFORE side effects!
+    const reserved = runtime.reserveIdempotencyInFlight({
+      tenantId: actor.tenantId,
+      actorId: actor.actorId,
+      scope,
+      idempotencyKey,
+      operationId,
+      paramsHash,
+      expectedVersion: ifMatch.version,
+    });
+    if (reserved.kind === 'version_mismatch') {
+      return apiErrorResponse({
+        status: 412,
+        code: 'PRECONDITION_VERSION_MISMATCH',
+        message: reserved.reason,
+        requestId,
+        operationId,
+      });
+    }
+    if (reserved.kind === 'conflict') {
+      return apiErrorResponse({
+        status: 409,
+        code: 'CONFLICT_PARAMS_OR_INVALIDATED',
+        message: reserved.reason,
+        requestId,
+        operationId,
+      });
+    }
+    if (reserved.kind === 'replay') {
+      return NextResponse.json(reserved.record.body, {
+        status: reserved.record.status,
+        headers: {
+          'Cache-Control': 'no-store',
+          'X-Idempotency-Replayed': 'true',
+          'x-request-id': requestId,
+          ...(reserved.record.etagVersion !== undefined
+            ? { ETag: `"v${reserved.record.etagVersion}"` }
+            : {}),
+        },
+      });
+    }
+
+    const releaseInFlight = () => {
+      runtime.releaseIdempotencyInFlight({
+        tenantId: actor.tenantId,
+        actorId: actor.actorId,
+        scope,
+        idempotencyKey,
+        operationId,
+      });
+    };
 
     const coordinator = getModelSwitchCoordinator(runtime.conversations);
     const engine = getMultiTurnEngine(runtime.conversations);
@@ -455,10 +441,10 @@ export async function POST(
         expectedVersion: ifMatch.version,
         boundRevocationCheckSync: boundGuard.checkSync,
         abortSignal: request.signal,
+        stageOnly: true,
       });
 
       if (!runtime.canAccessConversation(actor.actorId, synced.thread)) {
-        runtime.conversations.restoreFullThreadSnapshot(id, fullThreadSnapshot);
         coordinator.restoreConversationSnapshot(id, coordinatorSnapshot);
         engine.restoreSessionSnapshot(id, engineSnapshot);
         releaseInFlight();
@@ -490,6 +476,17 @@ export async function POST(
         });
       }
 
+      const stagedSwitchHistory = coordinator.getSwitchHistory(id);
+      const stagedLeafReceipts = coordinator.getLeafReceipts(id);
+      const stagedUsageByModel = coordinator.summarizeUsageByModel(id);
+      const stagedPreservedSnapshots = engine.getPreservedSnapshots(id);
+      const stagedCoordinatorSnapshot =
+        coordinator.captureConversationSnapshot(id);
+
+      // Consensus P1-B (Codex B5 + Grok P1-2): Restore live coordinator snapshot BEFORE
+      // awaiting PG18 COMMIT so concurrent GET sees ONLY committed v1 state!
+      coordinator.restoreConversationSnapshot(id, coordinatorSnapshot);
+
       const response = apiSuccessResponse({
         status: 200,
         requestId,
@@ -510,10 +507,10 @@ export async function POST(
           preSelectZeroCall: switched.preSelectZeroCall,
           preSelectOutboundCalls: switched.preSelectOutboundCalls,
           modelCallsExecuted: switched.modelCallsExecuted,
-          switchHistory: switched.switchHistory,
+          switchHistory: stagedSwitchHistory,
           recordedLeafReceipt,
-          leafReceipts: coordinator.getLeafReceipts(id),
-          usageByModel: coordinator.summarizeUsageByModel(id),
+          leafReceipts: stagedLeafReceipts,
+          usageByModel: stagedUsageByModel,
         },
       });
 
@@ -556,14 +553,14 @@ export async function POST(
         }
         await tx.upsertConversation(synced.thread, {
           expectedPreviousVersion: ifMatch.version,
+          switchHistory: stagedSwitchHistory,
+          leafReceipts: stagedLeafReceipts,
+          preservedSnapshots: stagedPreservedSnapshots,
         });
         await tx.finalizeIdempotency(idemRec);
       });
 
       if (pgReplayBody !== null) {
-        runtime.conversations.restoreFullThreadSnapshot(id, fullThreadSnapshot);
-        coordinator.restoreConversationSnapshot(id, coordinatorSnapshot);
-        engine.restoreSessionSnapshot(id, engineSnapshot);
         releaseInFlight();
         return NextResponse.json(pgReplayBody, {
           status: pgReplayStatus,
@@ -576,6 +573,9 @@ export async function POST(
         });
       }
 
+      // Publish committed thread + coordinator state into live memory ONLY AFTER PG18 COMMIT!
+      runtime.conversations.publishThread(synced.thread);
+      coordinator.restoreConversationSnapshot(id, stagedCoordinatorSnapshot);
       runtime.recordIdempotency(idemRec);
       return response;
     } catch (err) {

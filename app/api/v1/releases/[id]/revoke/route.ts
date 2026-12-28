@@ -344,6 +344,23 @@ export async function POST(
       triggerReason: 'evidence_revised',
       now: nowIso,
     });
+    // Consensus P1-A (Codex B1): Sync updated opportunity evidenceVersion/policyEpoch into RuntimeState
+    runtime.hydrateOpportunityFromPersisted({
+      opportunityId: oppId,
+      evidenceVersion: stagedOpp.evidenceVersion,
+      policyEpoch: stagedOpp.policyEpoch,
+      buyerVerified: stagedOpp.buyerVerified,
+      updatedAt: nowIso,
+    });
+    const rtOppCascade = runtime.opportunities.get(oppId);
+    if (rtOppCascade) {
+      for (const rel of rtOppCascade.releases) {
+        if (rel.status === 'active') rel.status = 'invalidated';
+      }
+      for (const art of rtOppCascade.artifacts) {
+        art.approvalStatus = 'invalidated';
+      }
+    }
     runtime.controlPlane.bumpControlEpoch(actor.tenantId, oppId);
     runtime.recordIdempotency(idemRec);
     return response;
@@ -511,6 +528,23 @@ export async function POST(
     reason: staged.reason,
     now: staged.now,
   });
+  // Consensus P1-A (Codex B1): Sync updated opportunity projection into RuntimeState
+  runtime.hydrateOpportunityFromPersisted({
+    opportunityId: oppId,
+    evidenceVersion: staged.stagedOpportunity.evidenceVersion,
+    policyEpoch: staged.stagedOpportunity.policyEpoch,
+    buyerVerified: staged.stagedOpportunity.buyerVerified,
+    updatedAt: staged.now,
+  });
+  const rtOppSingle = runtime.opportunities.get(oppId);
+  if (rtOppSingle) {
+    for (const rel of rtOppSingle.releases) {
+      if (rel.releaseId === id) rel.status = 'revoked';
+    }
+    for (const art of rtOppSingle.artifacts) {
+      if (art.releaseId === id) art.approvalStatus = 'invalidated';
+    }
+  }
   runtime.controlPlane.bumpControlEpoch(actor.tenantId, oppId);
   runtime.recordIdempotency(idemRec);
   return response;

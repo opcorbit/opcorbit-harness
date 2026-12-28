@@ -52,8 +52,7 @@ const IssueReleaseBodySchema = z.object({
   expectedEvidenceVersion: z.number().int().positive().optional(),
   expectedPolicyEpoch: z.number().int().positive().optional(),
   policyEpoch: z.number().int().positive().optional(),
-  expectedControlEpoch: z.number().int().positive().optional(),
-  controlEpoch: z.number().int().positive().optional(),
+  expectedControlEpoch: z.number().int().positive(),
   reviewerActorId: z.string().min(3).max(64),
   smeSinglePersonModeEnabled: z.boolean().optional(),
   requestSinglePersonSelfReview: z.boolean().optional(),
@@ -126,29 +125,24 @@ export async function POST(request: Request) {
     });
   }
 
-  const parsed = IssueReleaseBodySchema.safeParse(rawBody);
-  if (!parsed.success) {
-    return apiErrorResponse({
-      status: 422,
-      code: 'UNPROCESSABLE_MISSING_EVIDENCE_OR_GRAPH',
-      message: parsed.error.issues[0]?.message ?? 'Invalid release issuance payload',
-      requestId,
-    });
-  }
-
-  const body = parsed.data;
-  const operationId = extractOperationId(request, body.operationId);
+  const rawOpId =
+    rawBody &&
+    typeof rawBody === 'object' &&
+    typeof (rawBody as { operationId?: unknown }).operationId === 'string'
+      ? (rawBody as { operationId: string }).operationId
+      : undefined;
+  const headerOperationId = extractOperationId(request, rawOpId);
   const idempotencyKey = extractIdempotencyKey(request);
 
-  // Codex P0-04: Validate mandatory If-Match, Idempotency-Key, AND expectedControlEpoch
-  // STRICTLY BEFORE any early idempotency replay or business mutation!
+  // Validate mandatory HTTP precondition headers (`If-Match` -> 412, `Idempotency-Key` -> 400)
+  // BEFORE body schema parsing, then strictly validate `expectedControlEpoch` (-> 422) BEFORE replay/write!
   const ifMatchHeader = request.headers.get('if-match');
   const parsedIfMatch = parseIfMatchVersion(ifMatchHeader);
   if (parsedIfMatch.state === 'missing') {
     return preconditionRequiredResponse(
       requestId,
       'If-Match header is required for release issuance',
-      operationId,
+      headerOperationId,
     );
   }
   if (parsedIfMatch.state !== 'valid') {
@@ -157,7 +151,7 @@ export async function POST(request: Request) {
       code: 'PRECONDITION_VERSION_MISMATCH',
       message: 'Invalid If-Match header format',
       requestId,
-      operationId,
+      operationId: headerOperationId,
     });
   }
 
@@ -165,24 +159,54 @@ export async function POST(request: Request) {
     return idempotencyKeyRequiredResponse(
       requestId,
       'Idempotency-Key header is required for release issuance',
-      operationId,
+      headerOperationId,
     );
   }
 
-  const expectedControlEpoch = body.expectedControlEpoch ?? body.controlEpoch;
-  if (
-    expectedControlEpoch === undefined ||
-    !Number.isInteger(expectedControlEpoch) ||
-    expectedControlEpoch < 1
-  ) {
+  const parsed = IssueReleaseBodySchema.safeParse(rawBody);
+  if (!parsed.success) {
     return apiErrorResponse({
       status: 422,
       code: 'UNPROCESSABLE_MISSING_EVIDENCE_OR_GRAPH',
-      message:
-        'CONTROL_EPOCH_REQUIRED: expectedControlEpoch is strictly required for release issuance',
+      message: parsed.error.issues[0]?.message ?? 'Invalid release issuance payload',
       requestId,
-      operationId,
+      operationId: headerOperationId,
     });
+  }
+
+  const body = parsed.data;
+  const operationId = extractOperationId(request, body.operationId);
+
+  // Attempt 3 P0-A1: Strictly require `expectedControlEpoch` (zero legacy `controlEpoch` alias bypass!)
+  // AND enforce live C01 epoch check BEFORE ANY in-memory OR PG replay!
+  const expectedControlEpoch = body.expectedControlEpoch;
+  const currentControlEpoch = runtime.controlPlane.getControlEpoch(
+    actor.tenantId,
+    body.opportunityId,
+  );
+  try {
+    runtime.assertMutationAllowedSync(
+      actor.tenantId,
+      null,
+      expectedControlEpoch,
+    );
+    runtime.assertMutationAllowedSync(
+      actor.tenantId,
+      body.opportunityId,
+      expectedControlEpoch,
+    );
+  } catch (err) {
+    if (err instanceof ControlRevocationError) {
+      return apiErrorResponse({
+        status: 409,
+        code: 'CONTROL_EPOCH_STALE',
+        message: err.message,
+        requestId,
+        operationId,
+        clearClientCache: true,
+      });
+    }
+    throw err;
   }
 
   const scope = `releases:post:${body.opportunityId}`;
@@ -227,6 +251,27 @@ export async function POST(request: Request) {
     });
   }
   if (reserved.kind === 'replay') {
+    const replayData = reserved.record.body?.data as
+      | { release?: { record?: { releaseId?: string } } }
+      | undefined;
+    const replayedReleaseId = replayData?.release?.record?.releaseId ?? null;
+    const liveRelease = replayedReleaseId
+      ? releaseStore.releases.get(replayedReleaseId)
+      : undefined;
+    if (
+      liveRelease &&
+      (liveRelease.record.status === 'invalidated' ||
+        liveRelease.record.status === 'revoked')
+    ) {
+      return apiErrorResponse({
+        status: 409,
+        code: 'CONFLICT_PARAMS_OR_INVALIDATED',
+        message: `放行凭证 ${replayedReleaseId} 已失效或撤回，禁止重放旧放行回执`,
+        requestId,
+        operationId,
+        clearClientCache: true,
+      });
+    }
     return NextResponse.json(reserved.record.body, {
       status: reserved.record.status,
       headers: {
@@ -262,36 +307,6 @@ export async function POST(request: Request) {
       requestId,
       operationId,
     });
-  }
-
-  const currentControlEpoch = runtime.controlPlane.getControlEpoch(
-    actor.tenantId,
-    body.opportunityId,
-  );
-  try {
-    runtime.assertMutationAllowedSync(
-      actor.tenantId,
-      null,
-      expectedControlEpoch,
-    );
-    runtime.assertMutationAllowedSync(
-      actor.tenantId,
-      body.opportunityId,
-      expectedControlEpoch,
-    );
-  } catch (err) {
-    releaseInFlight();
-    if (err instanceof ControlRevocationError) {
-      return apiErrorResponse({
-        status: 409,
-        code: 'CONTROL_EPOCH_STALE',
-        message: err.message,
-        requestId,
-        operationId,
-        clearClientCache: true,
-      });
-    }
-    throw err;
   }
 
   const expectedEvidenceVersion = parsedIfMatch.version;
@@ -412,6 +427,16 @@ export async function POST(request: Request) {
         expectedVersion: expectedEvidenceVersion,
       });
       if (pgRes.kind === 'replay') {
+        const replayData = pgRes.record.body?.data as
+          | { release?: { record?: { releaseId?: string } } }
+          | undefined;
+        const replayedReleaseId = replayData?.release?.record?.releaseId ?? null;
+        await tx.assertApprovalReplayStillValid({
+          tenantId: actor.tenantId,
+          opportunityId: body.opportunityId,
+          expectedControlEpoch,
+          releaseId: replayedReleaseId,
+        });
         pgReplayedRecord = {
           status: pgRes.record.status,
           body: pgRes.record.body,
