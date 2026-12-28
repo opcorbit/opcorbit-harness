@@ -11,6 +11,11 @@ const testsDir = path.dirname(fileURLToPath(import.meta.url));
 export const FIXTURE_PATHS = Object.freeze({
   agy: path.join(testsDir, 'fixtures', 'mock-agy-cli.mjs'),
   codex: path.join(testsDir, 'fixtures', 'mock-codex-cli.mjs'),
+  codexLegacyResume: path.join(
+    testsDir,
+    'fixtures',
+    'mock-codex-legacy-resume-cli.mjs',
+  ),
   grok: path.join(testsDir, 'fixtures', 'mock-grok-cli.mjs'),
   unsupportedVersion: path.join(
     testsDir,
@@ -19,6 +24,21 @@ export const FIXTURE_PATHS = Object.freeze({
   ),
   spawnSentinel: path.join(testsDir, 'fixtures', 'spawn-sentinel.mjs'),
 });
+
+export function createAuthoritativeAgyAuthOptions(overrides?: {
+  policyEpoch?: number;
+  controlEpoch?: number;
+  expectedSignature?: string;
+}) {
+  const policyEpoch = overrides?.policyEpoch ?? 5;
+  const controlEpoch = overrides?.controlEpoch ?? 3;
+  const expectedSignature = overrides?.expectedSignature ?? 'sig_synth_verified';
+  return {
+    policyEpochProvider: () => ({ policyEpoch, controlEpoch }),
+    tokenSignatureVerifier: (token: { readonly signature?: string }) =>
+      token.signature === expectedSignature,
+  };
+}
 
 export async function collectEvents(
   iterable: AsyncIterable<ByosStreamEvent>,

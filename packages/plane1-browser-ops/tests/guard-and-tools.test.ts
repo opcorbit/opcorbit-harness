@@ -3,13 +3,18 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
   BROWSER_OPS_TOOL_DEFINITIONS,
   BrowserActionGuard,
   BrowserOpsEventEmitter,
+  FileBackedConsumedReceiptStore,
   getBrowserOpsToolDefinitions,
   issueHumanConfirmationReceipt,
+  normalizeUrlForConfirmation,
   REDACTED_VALUE,
   validateBrowserOpsToolArgs,
 } from '../src/index.ts';
@@ -204,5 +209,116 @@ describe('BrowserActionGuard — URL policy, receipts, CAPTCHA & redaction', () 
     expect(chunk).toContain(`id: ${ev.eventId}`);
     expect(chunk).toContain('event: navigation');
     expect(chunk).toContain('data: {');
+  });
+
+  it('P1-4 regression: binds full query URL, removes public getConfirmationSecret, persists consumedReceiptStore across restarts, and blocks DNS rebinding', async () => {
+    const secret = 'test-p1-4-server-confirmation-secret-32b';
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'opcorbit-rcpt-store-'));
+    const receiptFile = path.join(tmpDir, 'consumed-receipts.json');
+
+    try {
+      // 1. Public getConfirmationSecret() MUST NOT be exposed
+      const guardA = new BrowserActionGuard({
+        allowedDomains: ['checkout.opcorbit.test', 'rebind.opcorbit.test'],
+        confirmationSecret: secret,
+        consumedReceiptStore: new FileBackedConsumedReceiptStore(receiptFile),
+        dnsLookup: async (hostname) => {
+          if (hostname === 'rebind.opcorbit.test') {
+            return [
+              { address: '93.184.216.34', family: 4 },
+              { address: '169.254.169.254', family: 4 },
+            ];
+          }
+          if (hostname === 'checkout.opcorbit.test') {
+            return [{ address: '93.184.216.34', family: 4 }];
+          }
+          return [{ address: '127.0.0.1', family: 4 }];
+        },
+      });
+      expect('getConfirmationSecret' in guardA).toBe(false);
+
+      // 2. Full normalized URL preserves query params (prevents cross-query replay)
+      expect(
+        normalizeUrlForConfirmation('https://checkout.opcorbit.test/pay?b=2&a=1#frag'),
+      ).toBe('https://checkout.opcorbit.test/pay?a=1&b=2');
+
+      const element = {
+        tagName: 'button',
+        role: 'button',
+        type: 'submit',
+        accessibleName: 'Pay Now',
+        textSnippet: 'Pay Now',
+        inForm: true,
+        disabled: false,
+        visible: true,
+        isSensitiveInput: false,
+      };
+
+      const receiptForOrder1 = issueHumanConfirmationReceipt(secret, {
+        sessionId: 'sess-q1',
+        action: 'click',
+        targetUrl: 'https://checkout.opcorbit.test/pay?order=1',
+        selector: '#pay-btn',
+        approvedBy: 'operator-1',
+      });
+
+      // Attempting to use ?order=1 receipt on ?order=2 MUST fail closed
+      const wrongQueryEval = guardA.evaluateAction({
+        sessionId: 'sess-q1',
+        action: 'click',
+        targetUrl: 'https://checkout.opcorbit.test/pay?order=2',
+        selector: '#pay-btn',
+        element,
+        humanConfirmationReceipt: receiptForOrder1,
+      });
+      expect(wrongQueryEval.decision).toBe('invalid_receipt');
+      expect(wrongQueryEval.reason).toContain('targetUrl mismatch');
+
+      // Matching query succeeds once and persists into FileBackedConsumedReceiptStore
+      const okEval = guardA.evaluateAction({
+        sessionId: 'sess-q1',
+        action: 'click',
+        targetUrl: 'https://checkout.opcorbit.test/pay?order=1',
+        selector: '#pay-btn',
+        element,
+        humanConfirmationReceipt: receiptForOrder1,
+      });
+      expect(okEval.decision).toBe('allow');
+
+      // Brand-new guard reading the same persisted store MUST reject replay after restart
+      const guardRestarted = new BrowserActionGuard({
+        allowedDomains: ['checkout.opcorbit.test'],
+        confirmationSecret: secret,
+        consumedReceiptStore: new FileBackedConsumedReceiptStore(receiptFile),
+      });
+      const replayAfterRestart = guardRestarted.evaluateAction({
+        sessionId: 'sess-q1',
+        action: 'click',
+        targetUrl: 'https://checkout.opcorbit.test/pay?order=1',
+        selector: '#pay-btn',
+        element,
+        humanConfirmationReceipt: receiptForOrder1,
+      });
+      expect(replayAfterRestart.decision).toBe('invalid_receipt');
+      expect(replayAfterRestart.reason).toContain('already been consumed');
+
+      // 3. DNS rebinding check blocks external domain resolving to metadata/loopback/private IP
+      const okDns = await guardA.validateUrlWithDns('https://checkout.opcorbit.test/pay');
+      expect(okDns.allowed).toBe(true);
+
+      const rebindDns = await guardA.validateUrlWithDns('https://rebind.opcorbit.test/steal');
+      expect(rebindDns.allowed).toBe(false);
+      expect(rebindDns.reason).toContain('DNS rebinding blocked');
+
+      const loopbackGuard = new BrowserActionGuard({
+        allowedDomains: ['loop.opcorbit.test'],
+        dnsLookup: async () => [{ address: '127.0.0.1', family: 4 }],
+      });
+      const loopbackRebind = await loopbackGuard.validateUrlWithDns('https://loop.opcorbit.test/');
+      expect(loopbackRebind.allowed).toBe(false);
+      expect(loopbackRebind.reason).toContain('loopback');
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

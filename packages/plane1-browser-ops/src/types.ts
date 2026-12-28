@@ -86,6 +86,7 @@ export const FillInputSchema = z.object({
   selector: z.string().min(1).max(512),
   value: z.string().max(10000),
   sensitive: z.boolean().optional(),
+  allowMultiline: z.boolean().optional(),
   requireHumanConfirm: z.boolean().optional(),
   risk: ActionRiskLevelSchema.optional(),
   humanConfirmationReceipt: HumanConfirmationReceiptSchema.optional(),
@@ -99,6 +100,7 @@ export const TypeInputSchema = z.object({
   text: z.string().max(10000),
   delayMs: z.number().int().min(0).max(500).optional(),
   sensitive: z.boolean().optional(),
+  allowMultiline: z.boolean().optional(),
   requireHumanConfirm: z.boolean().optional(),
   risk: ActionRiskLevelSchema.optional(),
   humanConfirmationReceipt: HumanConfirmationReceiptSchema.optional(),
@@ -231,7 +233,11 @@ export interface ActionTraceEntry {
 
 export interface PolicyBlockedResult {
   ok: false;
-  code: 'POLICY_URL_BLOCKED' | 'SESSION_NOT_FOUND' | 'INVALID_CONFIRMATION_RECEIPT';
+  code:
+    | 'POLICY_URL_BLOCKED'
+    | 'POLICY_INPUT_BLOCKED'
+    | 'SESSION_NOT_FOUND'
+    | 'INVALID_CONFIRMATION_RECEIPT';
   action: BrowserPrimitiveName;
   sessionId: string;
   reason: string;
@@ -421,6 +427,20 @@ export interface CloseSessionSuccessResult {
 }
 export type CloseSessionResult = CloseSessionSuccessResult;
 
+export interface DnsLookupAddress {
+  readonly address: string;
+  readonly family: number;
+}
+
+export type DnsLookupFn = (
+  hostname: string,
+) => Promise<readonly DnsLookupAddress[]>;
+
+export interface ConsumedReceiptStore {
+  has(receiptId: string): boolean;
+  consume(receiptId: string, consumedAt?: string): void;
+}
+
 export interface BrowserOpsPolicyConfig {
   /** Allow http://localhost:* and http://127.0.0.1:* by default. */
   allowLocalhost?: boolean;
@@ -432,6 +452,10 @@ export interface BrowserOpsPolicyConfig {
   confirmationSecret?: string;
   /** Additional Chinese/English irreversible keywords if desired. */
   extraIrreversibleKeywords?: string[];
+  /** Optional persistent single-use receipt store (defaults to in-memory store). */
+  consumedReceiptStore?: ConsumedReceiptStore;
+  /** Optional injectable DNS lookup function for anti-DNS-rebinding verification. */
+  dnsLookup?: DnsLookupFn;
 }
 
 export interface BrowserOpsEngineOptions {

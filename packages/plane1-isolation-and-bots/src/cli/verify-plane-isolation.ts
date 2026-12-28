@@ -21,6 +21,7 @@ function printUsage(): string {
     '  --scan <dir>           Plane 2 directory to scan recursively (repeatable)',
     '  --entry <file>         Plane 2 entrypoint file for transitive import tracing (repeatable)',
     '  --package-json <file>  Additional package.json to scan (repeatable)',
+    '  --tsconfig <file>      Explicit tsconfig.json path for paths/baseUrl resolution',
     '  --profile <name>       Rule profile: commercial-strict (default) | wave1-packages',
     '  --json                 Emit structured JSON report',
     '  --help                 Show this help text',
@@ -32,6 +33,7 @@ export function runVerifyPlaneIsolationCli(argv: readonly string[]): CliResult {
   const scanDirs: string[] = [];
   const entryPoints: string[] = [];
   const packageJsonPaths: string[] = [];
+  let tsconfigPath: string | undefined;
   let profile: IsolationCliProfile = 'commercial-strict';
   let jsonMode = false;
 
@@ -44,7 +46,14 @@ export function runVerifyPlaneIsolationCli(argv: readonly string[]): CliResult {
       jsonMode = true;
       continue;
     }
-    if (arg === '--root' || arg === '--scan' || arg === '--entry' || arg === '--package-json' || arg === '--profile') {
+    if (
+      arg === '--root' ||
+      arg === '--scan' ||
+      arg === '--entry' ||
+      arg === '--package-json' ||
+      arg === '--tsconfig' ||
+      arg === '--profile'
+    ) {
       const next = argv[i + 1];
       if (!next || next.startsWith('--')) {
         return { exitCode: 2, stdout: '', stderr: `[R4-01] Missing value for ${arg}\n` };
@@ -54,6 +63,7 @@ export function runVerifyPlaneIsolationCli(argv: readonly string[]): CliResult {
       else if (arg === '--scan') scanDirs.push(next);
       else if (arg === '--entry') entryPoints.push(next);
       else if (arg === '--package-json') packageJsonPaths.push(next);
+      else if (arg === '--tsconfig') tsconfigPath = next;
       else if (arg === '--profile') {
         if (next !== 'commercial-strict' && next !== 'wave1-packages') {
           return {
@@ -100,6 +110,15 @@ export function runVerifyPlaneIsolationCli(argv: readonly string[]): CliResult {
     }
   }
 
+  if (tsconfigPath) {
+    const abs = path.isAbsolute(tsconfigPath)
+      ? tsconfigPath
+      : path.resolve(rootDir, tsconfigPath);
+    if (!fs.existsSync(abs)) {
+      return { exitCode: 2, stdout: '', stderr: `[R4-01] tsconfig does not exist: ${abs}\n` };
+    }
+  }
+
   const rules =
     profile === 'wave1-packages'
       ? DEFAULT_FORBIDDEN_RULES.filter((r) => r.id !== 'R4-01-BYOS-DRIVER')
@@ -110,6 +129,7 @@ export function runVerifyPlaneIsolationCli(argv: readonly string[]): CliResult {
     scanDirs,
     entryPoints,
     packageJsonPaths,
+    ...(tsconfigPath ? { tsconfigPath } : {}),
     rules,
     followTransitive: true,
   };

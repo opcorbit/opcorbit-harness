@@ -390,11 +390,30 @@ export function buildCodexExecArgs(params: {
 export function buildCodexResumeArgs(params: {
   readonly sessionId: string;
   readonly sandboxMode: CodexSandboxMode;
+  readonly cwd: string;
   readonly model?: string;
   readonly effort?: ReasoningEffort;
 }): string[] {
   const validSessionId = assertValidCodexSessionId(params.sessionId);
-  const args: string[] = ['exec', 'resume', '--json'];
+  assertNoNulBytes(params.cwd, 'codex resume cwd', 'codex');
+  const trimmedCwd = params.cwd.trim();
+  if (!trimmedCwd) {
+    throw new ByosDriverError(
+      'ERR_CODEX_INVALID_CWD',
+      'Codex resume requires an explicit verified working directory (--cd)',
+      { driverId: 'codex', httpStatus: 422 },
+    );
+  }
+  const args: string[] = [
+    'exec',
+    '--sandbox',
+    params.sandboxMode,
+    '--cd',
+    trimmedCwd,
+    'resume',
+    '--json',
+    '--ignore-user-config',
+  ];
   if (params.sandboxMode === 'read-only') {
     args.push('--skip-git-repo-check');
   }
@@ -709,6 +728,7 @@ export class CodexByosDriver implements ByosDriver {
     string,
     (reason: string) => Promise<void>
   >();
+  private resumeSandboxSupportCache: boolean | null = null;
 
   constructor(options?: CodexDriverOptions) {
     this.binaryPath = options?.binaryPath ?? 'codex';
@@ -841,12 +861,21 @@ export class CodexByosDriver implements ByosDriver {
       worktreeVerifier: this.worktreeVerifier,
     });
 
+    if (resumeSessionId !== undefined) {
+      await this.assertResumeSandboxPinningSupported(
+        sandboxMode,
+        verifiedCwd,
+        request.sourceEnv,
+      );
+    }
+
     const modelId = request.model ?? CODEX_DEFAULT_MODEL;
     const args =
       resumeSessionId !== undefined
         ? buildCodexResumeArgs({
             sessionId: resumeSessionId,
             sandboxMode,
+            cwd: verifiedCwd,
             model: request.model,
             effort: request.codex?.effort,
           })
@@ -1243,5 +1272,53 @@ export class CodexByosDriver implements ByosDriver {
     } finally {
       this.activeAbortHandlers.delete(request.runId);
     }
+  }
+
+  /**
+   * Fail-closed probe confirming the target `codex` binary accepts explicit
+   * `exec --sandbox <mode> --cd <dir> resume --help` so resume never silently
+   * falls back to user global config or unpinned workspace directories.
+   */
+  private async assertResumeSandboxPinningSupported(
+    sandboxMode: CodexSandboxMode,
+    verifiedCwd: string,
+    sourceEnv?: Readonly<Record<string, string | undefined>>,
+  ): Promise<void> {
+    if (this.resumeSandboxSupportCache === true) {
+      return;
+    }
+    const probe = await probeBinaryVersion({
+      driverId: 'codex',
+      binaryPath: this.binaryPath,
+      args: [
+        'exec',
+        '--sandbox',
+        sandboxMode,
+        '--cd',
+        verifiedCwd,
+        'resume',
+        '--help',
+      ],
+      timeoutMs: 5_000,
+      sourceEnv,
+    });
+    if (!probe.available || probe.exitCode !== 0) {
+      this.resumeSandboxSupportCache = false;
+      throw new ByosDriverError(
+        'ERR_CODEX_RESUME_SANDBOX_UNSUPPORTED',
+        `Codex CLI binary "${this.binaryPath}" does not support explicit --sandbox and --cd pinning on exec resume; refusing resume fail-closed`,
+        {
+          driverId: 'codex',
+          httpStatus: 503,
+          details: {
+            binaryPath: this.binaryPath,
+            sandboxMode,
+            exitCode: probe.exitCode,
+            stderr: probe.stderr.slice(0, 200),
+          },
+        },
+      );
+    }
+    this.resumeSandboxSupportCache = true;
   }
 }

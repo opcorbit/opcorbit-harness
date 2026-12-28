@@ -12,6 +12,8 @@ export {
 } from './events.ts';
 export {
   BrowserActionGuard,
+  FileBackedConsumedReceiptStore,
+  InMemoryConsumedReceiptStore,
   issueHumanConfirmationReceipt,
   normalizeUrlForConfirmation,
   type ActionGuardEvaluation,
@@ -61,6 +63,9 @@ export {
   type CloseSessionResult,
   type CloseSessionSuccessResult,
   type ConsoleErrorEntry,
+  type ConsumedReceiptStore,
+  type DnsLookupAddress,
+  type DnsLookupFn,
   type ElementSemantics,
   type FillInput,
   type FillResult,

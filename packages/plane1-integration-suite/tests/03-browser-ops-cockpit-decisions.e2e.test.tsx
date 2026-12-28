@@ -10,6 +10,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   BrowserOpsEngine,
+  FileBackedConsumedReceiptStore,
   issueHumanConfirmationReceipt,
 } from '../../plane1-browser-ops/src/index.ts';
 import {
@@ -122,12 +123,14 @@ describe('Scenario 3 · W1-D × W1-E × W1-F: Real Playwright Browser Ops + Draw
     });
 
     const confirmationSecret = 'opcorbit_integration_test_hmac_secret_v1';
+    const receiptStoreFile = path.join(artifactDir, 'consumed-receipts.json');
     const engine = new BrowserOpsEngine({
       artifactDir,
       headless: true,
       policy: {
         allowLocalhost: true,
         confirmationSecret,
+        consumedReceiptStore: new FileBackedConsumedReceiptStore(receiptStoreFile),
       },
     });
     const sessionId = 'sess_browser_int_01';
@@ -328,7 +331,7 @@ describe('Scenario 3 · W1-D × W1-E × W1-F: Real Playwright Browser Ops + Draw
     expect(waitRes.ok).toBe(true);
     expect(server.getSubmittedCount()).toBe(1);
 
-    // 6. Replaying the same single-use receipt MUST fail closed
+    // 6. Replaying the same single-use receipt MUST fail closed (both in-memory AND across restarted engine via FileBackedConsumedReceiptStore)
     const replayedPay = await engine.click({
       sessionId,
       selector: '#pay-submit-btn',
@@ -343,5 +346,33 @@ describe('Scenario 3 · W1-D × W1-E × W1-F: Real Playwright Browser Ops + Draw
 
     const closed = await engine.closeSession({ sessionId, purgeArtifacts: false });
     expect(closed.ok).toBe(true);
+
+    // Restarted BrowserOpsEngine loading the same persisted receipt store MUST also block replay
+    const restartedEngine = new BrowserOpsEngine({
+      artifactDir,
+      headless: true,
+      policy: {
+        allowLocalhost: true,
+        confirmationSecret,
+        consumedReceiptStore: new FileBackedConsumedReceiptStore(receiptStoreFile),
+      },
+    });
+    cleanupFns.push(async () => {
+      await restartedEngine.closeAllSessions({ purgeArtifacts: true });
+    });
+
+    const reopened = await restartedEngine.openUrl({ sessionId, url: server.url });
+    expect(reopened.ok).toBe(true);
+    const crossRestartReplay = await restartedEngine.click({
+      sessionId,
+      selector: '#pay-submit-btn',
+      requireHumanConfirm: true,
+      humanConfirmationReceipt: receipt,
+    });
+    expect(crossRestartReplay.ok).toBe(false);
+    if (!crossRestartReplay.ok) {
+      expect(crossRestartReplay.code).toBe('INVALID_CONFIRMATION_RECEIPT');
+    }
+    expect(server.getSubmittedCount()).toBe(1);
   });
 });

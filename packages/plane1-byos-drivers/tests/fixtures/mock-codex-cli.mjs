@@ -7,6 +7,20 @@ if (args.includes('--version')) {
   process.exit(0);
 }
 
+if (args.includes('--help')) {
+  const hasSandboxAndCd =
+    args[0] === 'exec' &&
+    args.includes('--sandbox') &&
+    args.includes('--cd') &&
+    args.includes('resume');
+  if (hasSandboxAndCd) {
+    process.stdout.write('Usage: codex exec --sandbox <MODE> --cd <DIR> resume [OPTIONS] [SESSION_ID] [PROMPT]\n');
+    process.exit(0);
+  }
+  process.stdout.write('Usage: codex exec [OPTIONS]\n');
+  process.exit(0);
+}
+
 function getFlagValue(flag) {
   const idx = args.indexOf(flag);
   if (idx >= 0 && idx + 1 < args.length) return args[idx + 1];
@@ -35,8 +49,9 @@ process.stdin.on('data', (chunk) => {
   promptText += chunk;
 });
 process.stdin.on('end', () => {
-  const isResume = args[0] === 'exec' && args[1] === 'resume';
-  const sandboxMode = getFlagValue('--sandbox') ?? (isResume ? 'resumed' : 'read-only');
+  const isResume = args[0] === 'exec' && args.includes('resume');
+  const sandboxMode = getFlagValue('--sandbox') ?? 'missing-sandbox';
+  const pinnedCd = getFlagValue('--cd') ?? process.cwd();
   const model = getFlagValue('--model') ?? 'gpt-6.3-astra';
   const sessionId = isResume
     ? args[args.length - 2] ?? 'codex_resumed_unknown'
@@ -122,7 +137,7 @@ process.stdin.on('end', () => {
     return;
   }
 
-  const finalText = `Codex[${sandboxMode}] session=${sessionId} cwd=${process.cwd()} 校验通过`;
+  const finalText = `Codex[${sandboxMode}] session=${sessionId} cwd=${pinnedCd} 校验通过`;
   const frames = [
     { type: 'thread.started', thread_id: sessionId, model },
     { type: 'turn.started', thread_id: sessionId },

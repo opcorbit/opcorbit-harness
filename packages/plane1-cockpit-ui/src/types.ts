@@ -77,7 +77,12 @@ export interface QuotaBucketItem {
   label: string;
   /** 0..100 usage percentage reported by backend telemetry. */
   usedPercent: number;
-  /** Optional explicit server override; otherwise derived deterministically from usedPercent. */
+  /** Optional velocity excess (+pp above linear window pace); >=15pp triggers red, >=10pp amber. */
+  velocityExcessPp?: number;
+  /**
+   * Optional server/adapter alert escalation; may ONLY escalate severity (green->amber->red)
+   * and can NEVER paint a >=90% / >=+15pp bucket green.
+   */
   status?: TrafficLightLevel;
   /** For agy_3p_serial: reflects whether the strict serial slot is currently busy. */
   serialSlotBusy?: boolean;

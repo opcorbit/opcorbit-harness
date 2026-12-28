@@ -18,6 +18,7 @@ export type ByosDriverErrorCode =
   | 'ERR_CODEX_MAIN_WORKSPACE_WRITE_FORBIDDEN'
   | 'ERR_CODEX_INVALID_CWD'
   | 'ERR_CODEX_SESSION_ID_INVALID'
+  | 'ERR_CODEX_RESUME_SANDBOX_UNSUPPORTED'
   // R1-03 Grok Strict Whitelist Errors
   | 'ERR_GROK_MODEL_FORBIDDEN'
   | 'ERR_GROK_ALLOWLIST_VIOLATION'
@@ -125,6 +126,7 @@ function defaultHttpStatusForCode(code: ByosDriverErrorCode): ByosHttpStatus {
     case 'ERR_CLI_BINARY_UNAVAILABLE':
     case 'ERR_PROCESS_SPAWN_FAILED':
     case 'ERR_CIRCUIT_BREAKER_OPEN':
+    case 'ERR_CODEX_RESUME_SANDBOX_UNSUPPORTED':
       return 503;
   }
 }

@@ -201,6 +201,38 @@ describe('QuotaTrafficLightBar — 3-state alerts & single-active ownership', ()
     expect(screen.getByTestId('quota-item-grok')).toHaveAttribute('data-level', 'green');
     expect(screen.getByTestId('single-active-ownership-tag')).toHaveTextContent('单活归属: 主控 Bot');
   });
+
+  it('P1-5 regression: adapter.status can ONLY escalate alerts and can NEVER paint >=90% or >=+15pp velocity buckets green', () => {
+    render(
+      <QuotaTrafficLightBar
+        quotas={[
+          {
+            channel: 'agy_gemini',
+            label: 'Gemini',
+            usedPercent: 92,
+            status: 'green', // Attempted green override MUST be ignored
+          },
+          {
+            channel: 'codex',
+            label: 'Codex',
+            usedPercent: 40,
+            velocityExcessPp: 18,
+            status: 'green', // Velocity >= +15pp MUST stay red
+          },
+          {
+            channel: 'grok',
+            label: 'Grok',
+            usedPercent: 30,
+            status: 'amber', // Escalation from green -> amber IS permitted
+          },
+        ]}
+      />,
+    );
+
+    expect(screen.getByTestId('quota-item-agy_gemini')).toHaveAttribute('data-level', 'red');
+    expect(screen.getByTestId('quota-item-codex')).toHaveAttribute('data-level', 'red');
+    expect(screen.getByTestId('quota-item-grok')).toHaveAttribute('data-level', 'amber');
+  });
 });
 
 describe('CommandPalette — search filtering & execution', () => {
@@ -523,7 +555,13 @@ describe('Plane1CockpitShell — 3-zone layout, BYOS banner persistence, 4-tab d
     expect(screen.queryByTestId('command-palette')).not.toBeInTheDocument();
     expect(adapter.onAbortActiveTurn).not.toHaveBeenCalled();
 
-    // Double Esc within 600ms aborts running turn
+    // P1-5: Next Esc closes the open right Diff drawer first (must NOT arm or trigger turn abort!)
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(screen.queryByTestId('diff-review-drawer-tab')).not.toBeInTheDocument();
+    expect(adapter.onAbortActiveTurn).not.toHaveBeenCalled();
+
+    // Double Esc within 600ms after drawer & palette are closed aborts running turn
+    clock += 200;
     fireEvent.keyDown(window, { key: 'Escape' });
     expect(adapter.onAbortActiveTurn).not.toHaveBeenCalled();
     clock += 250;

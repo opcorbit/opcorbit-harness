@@ -190,6 +190,12 @@ describe('BrowserOpsEngine — Real Playwright E2E Verification (Zero Mocks)', (
           allowLocalhost: true,
           allowedDomains: ['checkout.opcorbit.test'],
           confirmationSecret,
+          dnsLookup: async (hostname) => {
+            if (hostname === 'checkout.opcorbit.test') {
+              return [{ address: '93.184.216.34', family: 4 }];
+            }
+            return [{ address: '127.0.0.1', family: 4 }];
+          },
         },
       },
       events,
@@ -512,6 +518,64 @@ describe('BrowserOpsEngine — Real Playwright E2E Verification (Zero Mocks)', (
       const closed = await engine.closeSession({ sessionId });
       expect(closed.browserDisconnected).toBe(true);
       expect(engine.getActiveSessionCount()).toBe(0);
+    }
+  });
+
+  it('P1-4 E2E regression: blocks CR/LF Enter-key submit bypass on single-line input and blocks DNS rebinding before navigation', async () => {
+    const sessionId = 'e2e-p1-4-guard';
+    const rebindEngine = new BrowserOpsEngine({
+      artifactDir: tempArtifactDir,
+      headless: true,
+      policy: {
+        allowLocalhost: true,
+        allowedDomains: ['rebind.opcorbit.test'],
+        dnsLookup: async () => [{ address: '10.0.0.8', family: 4 }],
+      },
+    });
+
+    try {
+      // 1. DNS rebinding blocked BEFORE launching navigation
+      const blockedRebind = await rebindEngine.openUrl({
+        sessionId,
+        url: 'http://rebind.opcorbit.test/internal',
+      });
+      expect(blockedRebind.ok).toBe(false);
+      if (!blockedRebind.ok && blockedRebind.code === 'POLICY_URL_BLOCKED') {
+        expect(blockedRebind.reason).toContain('DNS rebinding blocked');
+      } else {
+        throw new Error(`Expected POLICY_URL_BLOCKED, got ${JSON.stringify(blockedRebind)}`);
+      }
+
+      // 2. Single-line <input> rejects \n and \r in type() and fill()
+      const opened = await engine.openUrl({
+        sessionId,
+        url: `${baseUrl}/`,
+        waitUntil: 'domcontentloaded',
+      });
+      expect(opened.ok).toBe(true);
+
+      const typeBlocked = await engine.type({
+        sessionId,
+        selector: '#project-name',
+        text: 'hello\n',
+      });
+      expect(typeBlocked.ok).toBe(false);
+      if (!typeBlocked.ok) {
+        expect(typeBlocked.code).toBe('POLICY_INPUT_BLOCKED');
+      }
+
+      const fillBlocked = await engine.fill({
+        sessionId,
+        selector: '#project-name',
+        value: 'hello\r\nworld',
+      });
+      expect(fillBlocked.ok).toBe(false);
+      if (!fillBlocked.ok) {
+        expect(fillBlocked.code).toBe('POLICY_INPUT_BLOCKED');
+      }
+    } finally {
+      await engine.closeSession({ sessionId });
+      await rebindEngine.closeAllSessions();
     }
   });
 });

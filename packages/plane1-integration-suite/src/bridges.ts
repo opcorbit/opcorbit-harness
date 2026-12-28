@@ -6,6 +6,7 @@
  * Plane 1 packages without introducing circular or Plane 2 dependencies.
  */
 
+import crypto from 'node:crypto';
 import {
   ByosDriverError,
   type BucketConcurrencyLock,
@@ -14,10 +15,13 @@ import {
   type ByosResumeTurnRequest,
   type ByosStreamEvent,
   type ByosTurnRequest,
+  type ChannelAuthToken,
+  type PolicyEpochProvider,
   type ProcessGroupController,
   type ProcessGroupHandle,
   type SessionFence,
   type SessionFenceSnapshot,
+  type TokenSignatureVerifier,
 } from '../../plane1-byos-drivers/src/index';
 import {
   DoubleEscDetector,
@@ -29,6 +33,7 @@ import {
   type DispatchGuardDecision,
   type ProcessGroupTerminationReport,
   type QuotaProviderFamily,
+  type SerialBucketLease,
   type TerminationReason,
 } from '../../plane1-runtime-guard/src/index.ts';
 import type {
@@ -66,12 +71,32 @@ export interface ActiveDriverProcessRecord {
  * `SessionFenceRegistry`, POSIX `terminateProcessGroup`, `DoubleEscDetector`)
  * into `plane1-byos-drivers` (`ByosDriverRegistry`).
  */
+export function signChannelAuthToken(
+  token: Omit<ChannelAuthToken, 'signature'>,
+  secret: string,
+): string {
+  const payload = [
+    token.tokenId,
+    token.tenantId,
+    token.actorId,
+    token.actorRole,
+    token.sessionId,
+    token.allowedProvider,
+    String(token.policyEpoch),
+    String(token.controlEpoch),
+    token.issuedAt,
+    token.expiresAt,
+  ].join('\n');
+  return crypto.createHmac('sha256', secret).update(payload).digest('hex');
+}
+
 export class GuardedByosRuntimeBridge {
   readonly quotaGuard: QuotaVelocityGuard;
   readonly serialMutex: SerialBucketMutex;
   readonly sessionFenceRegistry: SessionFenceRegistry;
 
   private readonly activeProcesses = new Map<string, ActiveDriverProcessRecord>();
+  private readonly activeLeasesByRunId = new Map<string, SerialBucketLease>();
   private readonly inFlightTerminations = new Map<
     string,
     Promise<ProcessGroupTerminationReport>
@@ -82,18 +107,81 @@ export class GuardedByosRuntimeBridge {
   >();
   private readonly terminationReports: ProcessGroupTerminationReport[] = [];
   private policyEpoch = 1;
+  private controlEpoch = 1;
 
   constructor(params: {
     readonly quotaGuard: QuotaVelocityGuard;
     readonly serialMutex?: SerialBucketMutex;
     readonly sessionFenceRegistry?: SessionFenceRegistry;
     readonly initialPolicyEpoch?: number;
+    readonly initialControlEpoch?: number;
   }) {
     this.quotaGuard = params.quotaGuard;
     this.serialMutex = params.serialMutex ?? params.quotaGuard.serialMutex;
     this.sessionFenceRegistry =
       params.sessionFenceRegistry ?? new SessionFenceRegistry();
     this.policyEpoch = params.initialPolicyEpoch ?? 1;
+    this.controlEpoch = params.initialControlEpoch ?? 1;
+  }
+
+  getCurrentEpochs(): { readonly policyEpoch: number; readonly controlEpoch: number } {
+    return {
+      policyEpoch: this.policyEpoch,
+      controlEpoch: this.controlEpoch,
+    };
+  }
+
+  /**
+   * Authoritative `PolicyEpochProvider` injected into `AgyByosDriver` (P0-1).
+   */
+  createPolicyEpochProvider(): PolicyEpochProvider {
+    return () => ({
+      policyEpoch: this.policyEpoch,
+      controlEpoch: this.controlEpoch,
+    });
+  }
+
+  /**
+   * Authoritative HMAC-SHA256 `TokenSignatureVerifier` injected into `AgyByosDriver` (P0-1).
+   */
+  createTokenSignatureVerifier(secret: string): TokenSignatureVerifier {
+    return (token: ChannelAuthToken): boolean => {
+      if (!token.signature || !/^[a-f0-9]{64}$/i.test(token.signature)) {
+        return false;
+      }
+      const expected = signChannelAuthToken(token, secret);
+      const actualBuf = Buffer.from(token.signature, 'hex');
+      const expectedBuf = Buffer.from(expected, 'hex');
+      if (actualBuf.length !== expectedBuf.length) return false;
+      return crypto.timingSafeEqual(actualBuf, expectedBuf);
+    };
+  }
+
+  /**
+   * Deterministically releases any tracked `3p` `SerialBucketLease` for `runId` (idempotent).
+   */
+  releaseRunLease(runId: string, reason = 'bridge_finally_release'): boolean {
+    const lease = this.activeLeasesByRunId.get(runId);
+    if (!lease) return false;
+    this.activeLeasesByRunId.delete(runId);
+    if (!lease.isReleased()) {
+      lease.release(reason);
+      return true;
+    }
+    return false;
+  }
+
+  private async *wrapStreamWithLeaseCleanup(
+    runId: string,
+    stream: AsyncIterable<ByosStreamEvent>,
+  ): AsyncGenerator<ByosStreamEvent> {
+    try {
+      for await (const event of stream) {
+        yield event;
+      }
+    } finally {
+      this.releaseRunLease(runId, 'bridge_stream_finally');
+    }
   }
 
   getTerminationReports(): readonly ProcessGroupTerminationReport[] {
@@ -121,8 +209,9 @@ export class GuardedByosRuntimeBridge {
           signal,
           metadata: { driverId, modelId },
         });
+        this.activeLeasesByRunId.set(runId, lease);
         return () => {
-          lease.release('byos_turn_completed');
+          this.releaseRunLease(runId, 'byos_turn_completed');
         };
       },
     };
@@ -207,6 +296,7 @@ export class GuardedByosRuntimeBridge {
                 return full;
               } finally {
                 this.activeProcesses.delete(params.runId);
+                this.releaseRunLease(params.runId, 'process_group_terminated');
               }
             })();
             this.inFlightTerminations.set(params.runId, task);
@@ -276,13 +366,18 @@ export class GuardedByosRuntimeBridge {
         }
       }
 
-      const rawReport = await terminateProcessGroup(record.pgid, {
-        gracePeriodMs: options?.gracePeriodMs ?? 250,
-        maxTotalSlaMs: MAX_KILL_SLA_MS,
-        reason,
-        verifyPids: options?.verifyPids,
-      });
-      this.activeProcesses.delete(record.runId);
+      let rawReport: ProcessGroupTerminationReport;
+      try {
+        rawReport = await terminateProcessGroup(record.pgid, {
+          gracePeriodMs: options?.gracePeriodMs ?? 250,
+          maxTotalSlaMs: MAX_KILL_SLA_MS,
+          reason,
+          verifyPids: options?.verifyPids,
+        });
+      } finally {
+        this.activeProcesses.delete(record.runId);
+        this.releaseRunLease(record.runId, `terminated:${reason}`);
+      }
 
       const fullReport: ProcessGroupTerminationReport = {
         ...rawReport,
@@ -358,27 +453,35 @@ export class GuardedByosRuntimeBridge {
     return {
       allowed: true,
       decision,
-      stream: params.registry.runTurn(params.driverId, params.request),
+      stream: this.wrapStreamWithLeaseCleanup(
+        params.request.runId,
+        params.registry.runTurn(params.driverId, params.request),
+      ),
     };
   }
 
   /**
    * Guards `resumeTurn` through `SessionFenceRegistry` + `ByosDriverRegistry` so a
-   * permanently fenced session can NEVER respawn a subprocess.
+   * permanently fenced session can NEVER respawn a subprocess, and guarantees 3p
+   * serial lease release in `finally`.
    */
   async *guardedResumeTurn(
     registry: ByosDriverRegistry,
     driverId: ByosDriverId,
     request: ByosResumeTurnRequest,
   ): AsyncGenerator<ByosStreamEvent> {
-    await this.sessionFenceRegistry.assertResumeAllowed(request.sessionId);
-    const fencedRequest: ByosResumeTurnRequest = {
-      ...request,
-      sessionFence:
-        request.sessionFence ?? this.createSessionFenceAdapter(request.sessionId),
-    };
-    for await (const event of registry.resumeTurn(driverId, fencedRequest)) {
-      yield event;
+    try {
+      await this.sessionFenceRegistry.assertResumeAllowed(request.sessionId);
+      const fencedRequest: ByosResumeTurnRequest = {
+        ...request,
+        sessionFence:
+          request.sessionFence ?? this.createSessionFenceAdapter(request.sessionId),
+      };
+      for await (const event of registry.resumeTurn(driverId, fencedRequest)) {
+        yield event;
+      }
+    } finally {
+      this.releaseRunLease(request.runId, 'guarded_resume_finally');
     }
   }
 }

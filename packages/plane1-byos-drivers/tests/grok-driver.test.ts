@@ -29,6 +29,15 @@ describe('R1-03 · GrokByosDriver (Strict Whitelist Anti-Billing Hard Lock)', ()
     ]);
     expect(freshArgs).toContain('--reasoning-effort');
     expect(freshArgs).toContain('xhigh');
+    expect(freshArgs).toContain('--sandbox');
+    expect(freshArgs).toContain('enabled');
+    expect(freshArgs).toContain('--permission-mode');
+    expect(freshArgs).toContain('default');
+
+    // Disabling sandbox must fail closed
+    expect(() =>
+      buildGrokExecArgs({ model: 'grok-4.7', sandboxProfile: 'disabled' }),
+    ).toThrowError(/Disabling grok sandbox/i);
 
     const resumeArgs = buildGrokExecArgs({
       model: 'grok-4.7',
@@ -93,6 +102,18 @@ describe('R1-03 · GrokByosDriver (Strict Whitelist Anti-Billing Hard Lock)', ()
       ['-pm', 'gpt-6.3-astra'],
       ['--bedrock'],
       ['--output-format', 'plain'],
+      ['--cwd', '/tmp/escape'],
+      ['--cwd=/tmp/escape'],
+      ['--sandbox', 'disabled'],
+      ['--sandbox=disabled'],
+      ['--permission-mode', 'bypassPermissions'],
+      ['--permission-mode=dontAsk'],
+      ['--always-approve'],
+      ['--always-approve=true'],
+      ['--auto-approve'],
+      ['--yes'],
+      ['-y'],
+      ['-py'],
     ];
 
     try {

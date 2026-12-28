@@ -15,11 +15,15 @@ export interface UseCockpitShortcutsOptions {
   enabled?: boolean;
   platform?: ShortcutPlatform;
   paletteOpen: boolean;
+  modalOpen?: boolean;
+  drawerOpen?: boolean;
   isTurnRunning: boolean;
   doubleEscWindowMs?: number;
   now?: () => number;
   onToggleCommandPalette: () => void;
   onCloseCommandPalette: () => void;
+  onCloseModal?: () => void;
+  onCloseRightDrawer?: () => void;
   onSwitchBotSlot: (slotIndex: 1 | 2 | 3 | 4 | 5) => void;
   onCreateWorktreeSession: () => void;
   onToggleDiffDrawer: () => void;
@@ -40,11 +44,15 @@ export function useCockpitShortcuts(
     enabled = true,
     platform: explicitPlatform,
     paletteOpen,
+    modalOpen = false,
+    drawerOpen = false,
     isTurnRunning,
     doubleEscWindowMs = DOUBLE_ESC_WINDOW_MS,
     now = () => Date.now(),
     onToggleCommandPalette,
     onCloseCommandPalette,
+    onCloseModal,
+    onCloseRightDrawer,
     onSwitchBotSlot,
     onCreateWorktreeSession,
     onToggleDiffDrawer,
@@ -61,6 +69,8 @@ export function useCockpitShortcuts(
   const handlersRef = useRef({
     onToggleCommandPalette,
     onCloseCommandPalette,
+    onCloseModal,
+    onCloseRightDrawer,
     onSwitchBotSlot,
     onCreateWorktreeSession,
     onToggleDiffDrawer,
@@ -71,6 +81,8 @@ export function useCockpitShortcuts(
   handlersRef.current = {
     onToggleCommandPalette,
     onCloseCommandPalette,
+    onCloseModal,
+    onCloseRightDrawer,
     onSwitchBotSlot,
     onCreateWorktreeSession,
     onToggleDiffDrawer,
@@ -100,6 +112,12 @@ export function useCockpitShortcuts(
           break;
         case 'close_command_palette':
           handlersRef.current.onCloseCommandPalette();
+          break;
+        case 'close_modal':
+          handlersRef.current.onCloseModal?.();
+          break;
+        case 'close_right_drawer':
+          handlersRef.current.onCloseRightDrawer?.();
           break;
         case 'switch_bot':
           handlersRef.current.onSwitchBotSlot(action.slotIndex);
@@ -136,6 +154,8 @@ export function useCockpitShortcuts(
         {
           platform,
           paletteOpen,
+          modalOpen,
+          drawerOpen,
           isTurnRunning,
           doubleEscWindowMs,
         },
@@ -175,7 +195,7 @@ export function useCockpitShortcuts(
         armTimerRef.current = null;
       }
     };
-  }, [enabled, platform, paletteOpen, isTurnRunning, doubleEscWindowMs, now]);
+  }, [enabled, platform, paletteOpen, modalOpen, drawerOpen, isTurnRunning, doubleEscWindowMs, now]);
 
   return {
     platform,

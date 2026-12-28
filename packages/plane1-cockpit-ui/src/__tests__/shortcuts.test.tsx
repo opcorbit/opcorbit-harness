@@ -277,4 +277,40 @@ describe('useCockpitShortcuts — live DOM event verification', () => {
     expect(spies.onAbortActiveTurn).toHaveBeenCalledTimes(1);
     expect(screen.getByTestId('armed-flag')).toHaveTextContent('idle');
   });
+
+  it('P1-5 regression: Esc closes open right drawer / modal first and NEVER triggers accidental double-Esc abort', () => {
+    const escState0 = createDoubleEscState();
+
+    // While drawer is open and a turn is running, pressing Esc closes drawer and leaves escArmed=false
+    const r1 = evaluateShortcutEvent(
+      { key: 'Escape', metaKey: false, ctrlKey: false, altKey: false, shiftKey: false },
+      { platform: 'mac', paletteOpen: false, drawerOpen: true, isTurnRunning: true },
+      escState0,
+      1_000,
+    );
+    expect(r1.action).toEqual({ type: 'close_right_drawer' });
+    expect(r1.escArmed).toBe(false);
+    expect(r1.nextEscState.lastEscAtMs).toBeNull();
+
+    // Immediately pressing Esc again 100ms later (now drawer is closed) only ARMS abort, never aborts on first post-drawer Esc
+    const r2 = evaluateShortcutEvent(
+      { key: 'Escape', metaKey: false, ctrlKey: false, altKey: false, shiftKey: false },
+      { platform: 'mac', paletteOpen: false, drawerOpen: false, isTurnRunning: true },
+      r1.nextEscState,
+      1_100,
+    );
+    expect(r2.action).toBeNull();
+    expect(r2.escArmed).toBe(true);
+
+    // While any modal is open, Esc closes modal instead of aborting even if previously armed
+    const rModal = evaluateShortcutEvent(
+      { key: 'Escape', metaKey: false, ctrlKey: false, altKey: false, shiftKey: false },
+      { platform: 'mac', paletteOpen: false, modalOpen: true, isTurnRunning: true },
+      r2.nextEscState,
+      1_200,
+    );
+    expect(rModal.action).toEqual({ type: 'close_modal' });
+    expect(rModal.escArmed).toBe(false);
+    expect(rModal.nextEscState.lastEscAtMs).toBeNull();
+  });
 });

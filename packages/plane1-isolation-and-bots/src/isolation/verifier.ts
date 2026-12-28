@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import ts from 'typescript';
 import { extractModuleSpecifiers, type ExtractedImportKind } from './ast-scanner.js';
 import {
   DEFAULT_FORBIDDEN_RULES,
@@ -44,6 +45,8 @@ export interface PlaneIsolationOptions {
   packageJsonPaths?: string[];
   /** Optional path alias prefixes (e.g. { '@/': 'src/' }) relative to rootDir */
   pathAliases?: Record<string, string>;
+  /** Optional explicit tsconfig.json path (overrides auto-discovery of rootDir/tsconfig.json) */
+  tsconfigPath?: string;
   /** Custom or overridden forbidden import rules */
   rules?: readonly ForbiddenImportRule[];
   /** Follow relative and aliased imports transitively across files */
@@ -129,31 +132,77 @@ function collectFilesRecursively(
   }
 }
 
-function resolveLocalModule(
-  fromFile: string,
-  specifier: string,
-  rootDir: string,
-  pathAliases: Record<string, string>,
-): { resolvedPath: string | null; existsOnDisk: boolean } {
-  let candidateBase: string | null = null;
+interface TsconfigPathMapping {
+  readonly baseDir: string;
+  readonly baseUrlDir: string | null;
+  readonly paths: ReadonlyArray<{
+    readonly pattern: string;
+    readonly targets: readonly string[];
+  }>;
+}
 
-  if (specifier.startsWith('./') || specifier.startsWith('../') || specifier === '.' || specifier === '..') {
-    candidateBase = path.resolve(path.dirname(fromFile), specifier);
-  } else {
-    for (const [aliasPrefix, targetRel] of Object.entries(pathAliases)) {
-      if (specifier.startsWith(aliasPrefix)) {
-        const rest = specifier.slice(aliasPrefix.length);
-        candidateBase = path.resolve(rootDir, targetRel, rest);
-        break;
-      }
-    }
+function loadTsconfigPathMapping(tsconfigAbsPath: string): TsconfigPathMapping | null {
+  if (!fs.existsSync(tsconfigAbsPath) || !fs.statSync(tsconfigAbsPath).isFile()) {
+    return null;
+  }
+  const readResult = ts.readConfigFile(tsconfigAbsPath, ts.sys.readFile);
+  if (readResult.error || !readResult.config) {
+    return null;
+  }
+  const configDir = path.dirname(tsconfigAbsPath);
+  const parsed = ts.parseJsonConfigFileContent(
+    readResult.config,
+    ts.sys,
+    configDir,
+    undefined,
+    tsconfigAbsPath,
+  );
+  const options = parsed.options;
+  const baseUrlDir = options.baseUrl ? path.resolve(configDir, options.baseUrl) : null;
+  const pathsBase = baseUrlDir ?? configDir;
+  const rawPaths = options.paths ?? {};
+  const entries: Array<{ pattern: string; targets: string[] }> = [];
+
+  for (const [pattern, targetList] of Object.entries(rawPaths)) {
+    if (!Array.isArray(targetList) || targetList.length === 0) continue;
+    entries.push({
+      pattern,
+      targets: targetList.filter((t): t is string => typeof t === 'string'),
+    });
   }
 
-  if (!candidateBase) {
-    return { resolvedPath: null, existsOnDisk: false };
+  if (entries.length === 0 && !baseUrlDir) {
+    return null;
   }
 
-  // Handle TypeScript ESM convention where .ts files are imported with .js extension
+  return {
+    baseDir: pathsBase,
+    baseUrlDir,
+    paths: entries,
+  };
+}
+
+function matchTsconfigPathPattern(pattern: string, specifier: string): string | null {
+  const starIdx = pattern.indexOf('*');
+  if (starIdx === -1) {
+    return pattern === specifier ? '' : null;
+  }
+  const prefix = pattern.slice(0, starIdx);
+  const suffix = pattern.slice(starIdx + 1);
+  if (
+    specifier.startsWith(prefix) &&
+    specifier.endsWith(suffix) &&
+    specifier.length >= prefix.length + suffix.length
+  ) {
+    return specifier.slice(prefix.length, specifier.length - suffix.length);
+  }
+  return null;
+}
+
+function probeCandidateOnDisk(candidateBase: string): {
+  resolvedPath: string;
+  existsOnDisk: boolean;
+} {
   const bases = [candidateBase];
   if (candidateBase.endsWith('.js')) {
     bases.push(candidateBase.slice(0, -3) + '.ts', candidateBase.slice(0, -3) + '.tsx');
@@ -173,6 +222,58 @@ function resolveLocalModule(
   }
 
   return { resolvedPath: candidateBase, existsOnDisk: false };
+}
+
+function resolveLocalModules(
+  fromFile: string,
+  specifier: string,
+  rootDir: string,
+  pathAliases: Record<string, string>,
+  tsconfigMappings: readonly TsconfigPathMapping[],
+): Array<{ resolvedPath: string; existsOnDisk: boolean }> {
+  const candidates: string[] = [];
+
+  if (
+    specifier.startsWith('./') ||
+    specifier.startsWith('../') ||
+    specifier === '.' ||
+    specifier === '..'
+  ) {
+    candidates.push(path.resolve(path.dirname(fromFile), specifier));
+  } else {
+    // 1. Check tsconfig compilerOptions.paths and baseUrl mappings
+    for (const mapping of tsconfigMappings) {
+      for (const entry of mapping.paths) {
+        const matchedStar = matchTsconfigPathPattern(entry.pattern, specifier);
+        if (matchedStar !== null) {
+          for (const target of entry.targets) {
+            const expanded = target.includes('*')
+              ? target.replace('*', matchedStar)
+              : target;
+            candidates.push(path.resolve(mapping.baseDir, expanded));
+          }
+        }
+      }
+      if (mapping.baseUrlDir && !specifier.startsWith('/')) {
+        const baseCandidate = path.resolve(mapping.baseUrlDir, specifier);
+        const probed = probeCandidateOnDisk(baseCandidate);
+        if (probed.existsOnDisk) {
+          candidates.push(baseCandidate);
+        }
+      }
+    }
+
+    // 2. Fallback to explicit pathAliases (e.g. { '@/': 'src/' })
+    for (const [aliasPrefix, targetRel] of Object.entries(pathAliases)) {
+      if (specifier.startsWith(aliasPrefix)) {
+        const rest = specifier.slice(aliasPrefix.length);
+        candidates.push(path.resolve(rootDir, targetRel, rest));
+      }
+    }
+  }
+
+  const deduped = [...new Set(candidates)];
+  return deduped.map((base) => probeCandidateOnDisk(base));
 }
 
 function findLineNumberInJson(rawText: string, needle: string, startFromIndex = 0): { line: number; nextIndex: number } {
@@ -218,6 +319,28 @@ export class PlaneIsolationVerifier {
     const rules = options.rules ?? this.rules;
     const followTransitive = options.followTransitive ?? true;
     const pathAliases = options.pathAliases ?? { '@/': 'src/' };
+
+    // Load tsconfig.json compilerOptions.paths & baseUrl automatically (or explicit override)
+    const tsconfigCandidates = new Set<string>();
+    if (options.tsconfigPath) {
+      const absTs = path.isAbsolute(options.tsconfigPath)
+        ? path.resolve(options.tsconfigPath)
+        : path.resolve(rootDir, options.tsconfigPath);
+      tsconfigCandidates.add(absTs);
+    } else {
+      tsconfigCandidates.add(path.join(rootDir, 'tsconfig.json'));
+      for (const scanDir of options.scanDirs ?? []) {
+        const absDir = path.isAbsolute(scanDir) ? scanDir : path.resolve(rootDir, scanDir);
+        tsconfigCandidates.add(path.join(absDir, 'tsconfig.json'));
+      }
+    }
+    const tsconfigMappings: TsconfigPathMapping[] = [];
+    for (const tsPath of tsconfigCandidates) {
+      const loaded = loadTsconfigPathMapping(tsPath);
+      if (loaded) {
+        tsconfigMappings.push(loaded);
+      }
+    }
 
     const discoveredSources = new Set<string>();
     const discoveredPackageJsons = new Set<string>();
@@ -270,14 +393,24 @@ export class PlaneIsolationVerifier {
 
       for (const item of extracted) {
         checkedSpecifiers += 1;
-        const { resolvedPath, existsOnDisk } = resolveLocalModule(
+        const resolvedList = resolveLocalModules(
           current.file,
           item.specifier,
           rootDir,
           pathAliases,
+          tsconfigMappings,
         );
-        const relResolved = resolvedPath ? formatRelative(rootDir, resolvedPath) : null;
-        const matchedRule = matchForbiddenRule(item.specifier, relResolved ?? resolvedPath, rules);
+
+        let matchedRule = matchForbiddenRule(item.specifier, null, rules);
+        if (!matchedRule) {
+          for (const candidate of resolvedList) {
+            const relResolved = formatRelative(rootDir, candidate.resolvedPath);
+            matchedRule =
+              matchForbiddenRule(item.specifier, relResolved, rules) ??
+              matchForbiddenRule(item.specifier, candidate.resolvedPath, rules);
+            if (matchedRule) break;
+          }
+        }
 
         if (matchedRule) {
           const dedupeKey = `${relFile}:${item.line}:${item.column}:${item.specifier}:${matchedRule.id}`;
@@ -300,18 +433,20 @@ export class PlaneIsolationVerifier {
           continue;
         }
 
-        if (
-          followTransitive &&
-          existsOnDisk &&
-          resolvedPath &&
-          SOURCE_EXTENSIONS.has(path.extname(resolvedPath).toLowerCase()) &&
-          !visited.has(resolvedPath)
-        ) {
-          visited.add(resolvedPath);
-          queue.push({
-            file: resolvedPath,
-            chain: [...current.chain, formatRelative(rootDir, resolvedPath)],
-          });
+        if (followTransitive) {
+          for (const candidate of resolvedList) {
+            if (
+              candidate.existsOnDisk &&
+              SOURCE_EXTENSIONS.has(path.extname(candidate.resolvedPath).toLowerCase()) &&
+              !visited.has(candidate.resolvedPath)
+            ) {
+              visited.add(candidate.resolvedPath);
+              queue.push({
+                file: candidate.resolvedPath,
+                chain: [...current.chain, formatRelative(rootDir, candidate.resolvedPath)],
+              });
+            }
+          }
         }
       }
     }

@@ -12,7 +12,12 @@ import {
   type ProcessGroupController,
   type ProcessGroupHandle,
 } from '../src/index';
-import { FIXTURE_PATHS, collectEvents, createValidAuthContext } from './helpers';
+import {
+  FIXTURE_PATHS,
+  collectEvents,
+  createAuthoritativeAgyAuthOptions,
+  createValidAuthContext,
+} from './helpers';
 
 function commandExistsOnHost(binary: string): boolean {
   try {
@@ -75,7 +80,10 @@ describe('R1-07 · Protocol Contracts, SemVer Pinning, Circuit Breaker & Unified
 
   it('rejects all protocol contract violations on real subprocesses (malformed JSON, unknown event, version drift, post-terminal, incomplete EOF, non-zero exit, timeout)', async () => {
     const registry = createDefaultByosDriverRegistry({
-      agy: { binaryPath: FIXTURE_PATHS.agy },
+      agy: {
+        binaryPath: FIXTURE_PATHS.agy,
+        ...createAuthoritativeAgyAuthOptions(),
+      },
       codex: { binaryPath: FIXTURE_PATHS.codex },
       grok: { binaryPath: FIXTURE_PATHS.grok },
       circuitBreakerOptions: {
@@ -203,7 +211,10 @@ describe('R1-07 · Protocol Contracts, SemVer Pinning, Circuit Breaker & Unified
     });
 
     const registry = createDefaultByosDriverRegistry({
-      agy: { binaryPath: FIXTURE_PATHS.agy },
+      agy: {
+        binaryPath: FIXTURE_PATHS.agy,
+        ...createAuthoritativeAgyAuthOptions(),
+      },
       codex: { binaryPath: FIXTURE_PATHS.codex },
       grok: { binaryPath: FIXTURE_PATHS.grok },
       circuitBreaker: breaker,

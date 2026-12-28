@@ -93,12 +93,18 @@ describe('R1-02 · CodexByosDriver (Dual Mode)', () => {
     const resumeArgs = buildCodexResumeArgs({
       sessionId: 'codex_thread_001',
       sandboxMode: 'workspace-write',
+      cwd: '/tmp/wt-feat',
       model: 'gpt-6.3-astra',
     });
     expect(resumeArgs).toEqual([
       'exec',
+      '--sandbox',
+      'workspace-write',
+      '--cd',
+      '/tmp/wt-feat',
       'resume',
       '--json',
+      '--ignore-user-config',
       '--model',
       'gpt-6.3-astra',
       'codex_thread_001',
@@ -110,6 +116,7 @@ describe('R1-02 · CodexByosDriver (Dual Mode)', () => {
       buildCodexResumeArgs({
         sessionId: '--dangerously-bypass-approvals-and-sandbox',
         sandboxMode: 'read-only',
+        cwd: '/tmp/audit',
       }),
     ).toThrowError(/Invalid Codex resume sessionId/);
   });
@@ -303,8 +310,24 @@ describe('R1-02 · CodexByosDriver (Dual Mode)', () => {
         'codex_thread_001',
       );
       expect(resumedDone?.type === 'turn_completed' && resumedDone.finalText).toContain(
-        'Codex[resumed] session=codex_thread_001',
+        `Codex[workspace-write] session=codex_thread_001 cwd=${fs.realpathSync(repo.featureWorktreeDir)}`,
       );
+
+      // 3b. P1-1 regression: legacy codex binary lacking --sandbox/--cd resume support MUST fail closed
+      const legacyDriver = new CodexByosDriver({
+        binaryPath: FIXTURE_PATHS.codexLegacyResume,
+      });
+      await expect(
+        collectEvents(
+          legacyDriver.resumeTurn({
+            runId: 'codex_legacy_resume_blocked',
+            sessionId: 'codex_thread_001',
+            prompt: 'must fail closed',
+            cwd: repo.featureWorktreeDir,
+            codex: { sandboxMode: 'workspace-write' },
+          }),
+        ),
+      ).rejects.toMatchObject({ code: 'ERR_CODEX_RESUME_SANDBOX_UNSUPPORTED' });
 
       // 4. Explicit abortTurn() kills active hung codex subprocess cleanly
       const hangAssertion = expect(

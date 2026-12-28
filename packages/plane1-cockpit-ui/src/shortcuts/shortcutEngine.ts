@@ -17,6 +17,8 @@ export type CockpitShortcutKey =
 export type CockpitShortcutAction =
   | { type: 'toggle_command_palette' }
   | { type: 'close_command_palette' }
+  | { type: 'close_modal' }
+  | { type: 'close_right_drawer' }
   | { type: 'switch_bot'; slotIndex: 1 | 2 | 3 | 4 | 5 }
   | { type: 'new_worktree' }
   | { type: 'toggle_diff' }
@@ -37,6 +39,8 @@ export interface ShortcutKeyEventLike {
 export interface ShortcutEvalContext {
   platform: ShortcutPlatform;
   paletteOpen: boolean;
+  modalOpen?: boolean;
+  drawerOpen?: boolean;
   isTurnRunning: boolean;
   doubleEscWindowMs?: number;
 }
@@ -141,6 +145,24 @@ export function evaluateShortcutEvent(
     if (context.paletteOpen) {
       return {
         action: { type: 'close_command_palette' },
+        preventDefault: true,
+        nextEscState: { lastEscAtMs: null },
+        escArmed: false,
+      };
+    }
+
+    if (context.modalOpen) {
+      return {
+        action: { type: 'close_modal' },
+        preventDefault: true,
+        nextEscState: { lastEscAtMs: null },
+        escArmed: false,
+      };
+    }
+
+    if (context.drawerOpen) {
+      return {
+        action: { type: 'close_right_drawer' },
         preventDefault: true,
         nextEscState: { lastEscAtMs: null },
         escArmed: false,

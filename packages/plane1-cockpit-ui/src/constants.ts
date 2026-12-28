@@ -19,3 +19,7 @@ export const DOUBLE_ESC_WINDOW_MS = 600 as const;
 /** Default quota warning / critical thresholds (%). */
 export const QUOTA_AMBER_THRESHOLD_PCT = 75 as const;
 export const QUOTA_RED_THRESHOLD_PCT = 90 as const;
+
+/** Default quota velocity excess thresholds (+pp above expected linear window pace). */
+export const QUOTA_VELOCITY_AMBER_PP = 10 as const;
+export const QUOTA_VELOCITY_RED_PP = 15 as const;

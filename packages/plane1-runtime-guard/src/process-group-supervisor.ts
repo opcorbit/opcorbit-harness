@@ -1,5 +1,6 @@
-import { spawn, type ChildProcessByStdio } from 'node:child_process';
+import { execFileSync, spawn, type ChildProcessByStdio } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import fs from 'node:fs';
 import type { Readable, Writable } from 'node:stream';
 import {
   PermissionSingleTrackEnforcer,
@@ -22,6 +23,7 @@ export const MAX_KILL_SLA_MS = 5_000 as const;
 export const DEFAULT_KILL_POLL_INTERVAL_MS = 25 as const;
 export const DEFAULT_STALL_IDLE_TIMEOUT_MS = 25_000 as const;
 export const DEFAULT_DOUBLE_ESC_WINDOW_MS = 600 as const;
+export const OPCORBIT_GUARD_FENCE_ENV_KEY = 'OPCORBIT_GUARD_FENCE' as const;
 
 export type TerminationReason =
   | 'c01_revocation'
@@ -50,10 +52,11 @@ export class ProcessGroupKillSlaError extends Error {
 
 /**
  * Probes whether ANY process in POSIX process group `pgid` is still alive.
+ * Hard-rejects `pgid <= 1` to prevent dangerous broadcast probes (`kill(-1, 0)`).
  * Returns `false` strictly when `process.kill(-pgid, 0)` throws `ESRCH`.
  */
 export function isProcessGroupAlive(pgid: number): boolean {
-  if (!Number.isInteger(pgid) || pgid <= 0) return false;
+  if (!Number.isInteger(pgid) || pgid <= 1) return false;
   try {
     process.kill(-pgid, 0);
     return true;
@@ -71,7 +74,7 @@ export function isProcessGroupAlive(pgid: number): boolean {
  * Probes whether a single PID is still alive (`false` strictly on `ESRCH`).
  */
 export function isPidAlive(pid: number): boolean {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
+  if (!Number.isInteger(pid) || pid <= 1) return false;
   try {
     process.kill(pid, 0);
     return true;
@@ -85,6 +88,11 @@ export function isPidAlive(pid: number): boolean {
 }
 
 function sendProcessGroupSignal(pgid: number, signal: NodeJS.Signals): boolean {
+  if (!Number.isInteger(pgid) || pgid <= 1) {
+    throw new RangeError(
+      `Refusing to signal dangerous pgid <= 1 (prevents kill(-1) broadcast): ${String(pgid)}`,
+    );
+  }
   try {
     process.kill(-pgid, signal);
     return true;
@@ -95,6 +103,123 @@ function sendProcessGroupSignal(pgid: number, signal: NodeJS.Signals): boolean {
     }
     throw err;
   }
+}
+
+function signalEscapedPid(pid: number, signal: NodeJS.Signals): void {
+  if (!Number.isInteger(pid) || pid <= 1 || pid === process.pid) return;
+  // If the escaped descendant called setsid(), it leads its own process group (-pid)
+  try {
+    process.kill(-pid, signal);
+  } catch {
+    // ignore ESRCH / EPERM
+  }
+  try {
+    process.kill(pid, signal);
+  } catch {
+    // ignore ESRCH / EPERM
+  }
+}
+
+/**
+ * Discovers any descendant processes that escaped the original POSIX process group
+ * (e.g. via `setsid()` / `detached: true`) by scanning:
+ * 1. The live PPID tree rooted at `rootPid` (`ps -eo pid=,ppid=`).
+ * 2. Processes carrying our injected `OPCORBIT_GUARD_FENCE=<fenceToken>` env marker
+ *    (`ps eww -axo pid=,command=` on macOS/BSD and `/proc/<pid>/environ` on Linux).
+ */
+export function discoverEscapedProcessPids(
+  rootPid: number,
+  fenceToken?: string,
+): number[] {
+  const discovered = new Set<number>();
+  const selfPid = process.pid;
+
+  // 1. PPID tree scan
+  if (Number.isInteger(rootPid) && rootPid > 1) {
+    try {
+      const out = execFileSync('ps', ['-eo', 'pid=,ppid='], {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+        maxBuffer: 4 * 1024 * 1024,
+      });
+      const childrenByParent = new Map<number, number[]>();
+      for (const line of out.split('\n')) {
+        const trimmed = line.trim();
+        if (!trimmed) continue;
+        const parts = trimmed.split(/\s+/);
+        if (parts.length < 2) continue;
+        const pid = Number.parseInt(parts[0]!, 10);
+        const ppid = Number.parseInt(parts[1]!, 10);
+        if (!Number.isInteger(pid) || !Number.isInteger(ppid) || pid <= 1) continue;
+        let list = childrenByParent.get(ppid);
+        if (!list) {
+          list = [];
+          childrenByParent.set(ppid, list);
+        }
+        list.push(pid);
+      }
+      const queue: number[] = [rootPid];
+      const seen = new Set<number>([rootPid]);
+      while (queue.length > 0) {
+        const cur = queue.shift()!;
+        const kids = childrenByParent.get(cur) ?? [];
+        for (const kid of kids) {
+          if (kid > 1 && kid !== selfPid && !seen.has(kid)) {
+            seen.add(kid);
+            discovered.add(kid);
+            queue.push(kid);
+          }
+        }
+      }
+    } catch {
+      // best-effort on constrained platforms
+    }
+  }
+
+  // 2. Environment fence marker scan (catches setsid + reparented-to-PID-1 escapes)
+  if (fenceToken && fenceToken.trim().length > 0) {
+    const needle = `${OPCORBIT_GUARD_FENCE_ENV_KEY}=${fenceToken}`;
+    if (process.platform === 'linux' && fs.existsSync('/proc')) {
+      try {
+        for (const entry of fs.readdirSync('/proc')) {
+          if (!/^\d+$/.test(entry)) continue;
+          const pid = Number.parseInt(entry, 10);
+          if (pid <= 1 || pid === selfPid) continue;
+          try {
+            const rawEnv = fs.readFileSync(`/proc/${entry}/environ`, 'utf8');
+            if (rawEnv.includes(needle)) {
+              discovered.add(pid);
+            }
+          } catch {
+            // unreadable or exited
+          }
+        }
+      } catch {
+        // ignore
+      }
+    } else {
+      try {
+        const out = execFileSync('ps', ['eww', '-axo', 'pid=,command='], {
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'ignore'],
+          maxBuffer: 16 * 1024 * 1024,
+        });
+        for (const line of out.split('\n')) {
+          if (!line.includes(needle)) continue;
+          const match = /^\s*(\d+)\s+/.exec(line);
+          if (!match || !match[1]) continue;
+          const pid = Number.parseInt(match[1], 10);
+          if (Number.isInteger(pid) && pid > 1 && pid !== selfPid) {
+            discovered.add(pid);
+          }
+        }
+      } catch {
+        // best-effort fallback
+      }
+    }
+  }
+
+  return [...discovered];
 }
 
 function delay(ms: number): Promise<void> {
@@ -113,6 +238,14 @@ export interface TerminateProcessGroupOptions {
    * Optional known descendant PIDs to double-verify `ESRCH` alongside `-pgid`.
    */
   readonly verifyPids?: readonly number[];
+  /**
+   * Optional unique `OPCORBIT_GUARD_FENCE` token to sweep escaped `setsid`/detached descendants.
+   */
+  readonly fenceToken?: string;
+  /**
+   * Optional root PID for PPID-tree discovery alongside `pgid`.
+   */
+  readonly rootPid?: number;
 }
 
 export interface ProcessGroupTerminationReport {
@@ -143,8 +276,10 @@ export async function terminateProcessGroup(
   pgid: number,
   options: TerminateProcessGroupOptions = {},
 ): Promise<ProcessGroupTerminationReport> {
-  if (!Number.isInteger(pgid) || pgid <= 0) {
-    throw new RangeError(`Invalid pgid: ${String(pgid)}`);
+  if (!Number.isInteger(pgid) || pgid <= 1) {
+    throw new RangeError(
+      `Invalid or dangerous pgid (must be integer > 1 to prevent kill(-1) broadcast): ${String(pgid)}`,
+    );
   }
 
   const maxTotalSlaMs = Math.min(
@@ -161,23 +296,49 @@ export async function terminateProcessGroup(
   );
   const reason: TerminationReason = options.reason ?? 'c01_revocation';
   const verifyPids = options.verifyPids ?? [];
+  const fenceToken = options.fenceToken;
+  const rootPid = options.rootPid ?? pgid;
+
+  const trackedPids = new Set<number>(
+    verifyPids.filter((pid) => Number.isInteger(pid) && pid > 1 && pid !== process.pid),
+  );
+  const refreshTrackedEscapedPids = (): void => {
+    if (!fenceToken && trackedPids.size === 0 && !isProcessGroupAlive(pgid)) {
+      return;
+    }
+    const discovered = discoverEscapedProcessPids(rootPid, fenceToken);
+    for (const pid of discovered) {
+      trackedPids.add(pid);
+    }
+  };
+
+  // Discover any setsid/detached children before initial signaling
+  if (fenceToken) {
+    refreshTrackedEscapedPids();
+  }
 
   const startedAt = performance.now();
   const sigtermSentAtMs = Date.now();
   let sigkillSentAtMs: number | null = null;
   let escalatedToSigkill = false;
 
-  const isAnyAlive = (): boolean => {
+  const isAnyAlive = (rescanEscaped = false): boolean => {
+    if (rescanEscaped && fenceToken) {
+      refreshTrackedEscapedPids();
+    }
     if (isProcessGroupAlive(pgid)) return true;
-    for (const pid of verifyPids) {
+    for (const pid of trackedPids) {
       if (isPidAlive(pid)) return true;
     }
     return false;
   };
 
-  // Phase 1: Send SIGTERM to the entire process group (-pgid)
+  // Phase 1: Send SIGTERM to the entire process group (-pgid) and any escaped descendants
   const termDelivered = sendProcessGroupSignal(pgid, 'SIGTERM');
-  if (!termDelivered && !isAnyAlive()) {
+  for (const pid of trackedPids) {
+    signalEscapedPid(pid, 'SIGTERM');
+  }
+  if (!termDelivered && !isAnyAlive(true)) {
     const durationMs = Math.round((performance.now() - startedAt) * 100) / 100;
     return {
       pgid,
@@ -197,21 +358,27 @@ export async function terminateProcessGroup(
   // Phase 2: Poll during grace period
   const graceDeadline = startedAt + gracePeriodMs;
   while (performance.now() < graceDeadline) {
-    if (!isAnyAlive()) {
-      const durationMs = Math.round((performance.now() - startedAt) * 100) / 100;
-      return {
-        pgid,
-        sessionId: null,
-        runId: null,
-        reason,
-        sigtermSentAtMs,
-        sigkillSentAtMs: null,
-        escalatedToSigkill: false,
-        confirmedZeroOrphans: true,
-        durationMs,
-        withinSla: durationMs <= maxTotalSlaMs,
-        fencedRecord: null,
-      };
+    if (!isAnyAlive(false)) {
+      // Double check escaped fence markers before claiming 0 orphans
+      if (!isAnyAlive(true)) {
+        const durationMs = Math.round((performance.now() - startedAt) * 100) / 100;
+        return {
+          pgid,
+          sessionId: null,
+          runId: null,
+          reason,
+          sigtermSentAtMs,
+          sigkillSentAtMs: null,
+          escalatedToSigkill: false,
+          confirmedZeroOrphans: true,
+          durationMs,
+          withinSla: durationMs <= maxTotalSlaMs,
+          fencedRecord: null,
+        };
+      }
+      for (const pid of trackedPids) {
+        signalEscapedPid(pid, 'SIGTERM');
+      }
     }
     const remaining = graceDeadline - performance.now();
     if (remaining > 0) {
@@ -219,17 +386,13 @@ export async function terminateProcessGroup(
     }
   }
 
-  // Phase 3: Escalate to SIGKILL on entire process group (-pgid)
-  if (isAnyAlive()) {
+  // Phase 3: Escalate to SIGKILL on entire process group (-pgid) and all escaped descendants
+  if (isAnyAlive(true)) {
     escalatedToSigkill = true;
     sigkillSentAtMs = Date.now();
     sendProcessGroupSignal(pgid, 'SIGKILL');
-    for (const pid of verifyPids) {
-      try {
-        process.kill(pid, 'SIGKILL');
-      } catch {
-        // ignore ESRCH
-      }
+    for (const pid of trackedPids) {
+      signalEscapedPid(pid, 'SIGKILL');
     }
   }
 
@@ -237,32 +400,31 @@ export async function terminateProcessGroup(
   const hardDeadline = startedAt + maxTotalSlaMs;
   let rekillCount = 0;
   while (performance.now() < hardDeadline) {
-    if (!isAnyAlive()) {
-      const durationMs = Math.round((performance.now() - startedAt) * 100) / 100;
-      return {
-        pgid,
-        sessionId: null,
-        runId: null,
-        reason,
-        sigtermSentAtMs,
-        sigkillSentAtMs,
-        escalatedToSigkill,
-        confirmedZeroOrphans: true,
-        durationMs,
-        withinSla: durationMs <= maxTotalSlaMs,
-        fencedRecord: null,
-      };
+    if (!isAnyAlive(false)) {
+      if (!isAnyAlive(true)) {
+        const durationMs = Math.round((performance.now() - startedAt) * 100) / 100;
+        return {
+          pgid,
+          sessionId: null,
+          runId: null,
+          reason,
+          sigtermSentAtMs,
+          sigkillSentAtMs,
+          escalatedToSigkill,
+          confirmedZeroOrphans: true,
+          durationMs,
+          withinSla: durationMs <= maxTotalSlaMs,
+          fencedRecord: null,
+        };
+      }
     }
-    // Guard against fork-race right before the initial SIGKILL
+    // Guard against fork-race / late setsid right before or after SIGKILL
     rekillCount++;
-    if (rekillCount % 4 === 0) {
+    if (rekillCount % 3 === 0) {
+      if (fenceToken) refreshTrackedEscapedPids();
       sendProcessGroupSignal(pgid, 'SIGKILL');
-      for (const pid of verifyPids) {
-        try {
-          process.kill(pid, 'SIGKILL');
-        } catch {
-          // ignore ESRCH
-        }
+      for (const pid of trackedPids) {
+        signalEscapedPid(pid, 'SIGKILL');
       }
     }
     const remaining = hardDeadline - performance.now();
@@ -272,7 +434,7 @@ export async function terminateProcessGroup(
   }
 
   // Final check at deadline
-  if (!isAnyAlive()) {
+  if (!isAnyAlive(true)) {
     const durationMs = Math.round((performance.now() - startedAt) * 100) / 100;
     return {
       pgid,
@@ -342,6 +504,7 @@ export interface ManagedSubprocessHandle {
   readonly sessionId: string;
   readonly pid: number;
   readonly pgid: number;
+  readonly fenceToken: string;
   readonly policyEpoch: number;
   readonly controlEpoch?: number;
   readonly tenantId?: string;
@@ -448,20 +611,25 @@ export class ProcessGroupSupervisor {
     options: SpawnManagedProcessOptions,
   ): Promise<ManagedSubprocessHandle> {
     const runId = options.runId ?? `run_${randomUUID()}`;
+    const fenceToken = `${runId}:${randomUUID()}`;
 
     // Always block resuming (or re-entering) any permanently fenced sessionId
     await this.sessionFenceRegistry.assertResumeAllowed(options.sessionId);
 
     const args = [...(options.args ?? [])];
+    const spawnEnv: NodeJS.ProcessEnv = {
+      ...(options.env ?? process.env),
+      [OPCORBIT_GUARD_FENCE_ENV_KEY]: fenceToken,
+    };
     const child = spawn(options.command, args, {
       cwd: options.cwd,
-      env: options.env,
+      env: spawnEnv,
       detached: true,
       shell: false,
       stdio: ['pipe', 'pipe', 'pipe'],
     });
 
-    if (!child.pid || child.pid <= 0) {
+    if (!child.pid || child.pid <= 1) {
       options.serialLease?.release('spawn_failed_no_pid');
       throw new Error(`Failed to spawn detached process for command "${options.command}"`);
     }
@@ -575,13 +743,15 @@ export class ProcessGroupSupervisor {
           pgid,
         });
 
-        // 2. Kill the entire POSIX process group (-pgid) with SIGTERM -> SIGKILL + 0-orphan verification
+        // 2. Kill the entire POSIX process group (-pgid) + any setsid/detached fence-tagged descendants
         const rawReport = await terminateProcessGroup(pgid, {
           gracePeriodMs: termOpts?.gracePeriodMs ?? entry.defaultGracePeriodMs,
           maxTotalSlaMs: termOpts?.maxTotalSlaMs ?? entry.defaultMaxTotalSlaMs,
           pollIntervalMs: this.defaultPollIntervalMs,
           reason,
           verifyPids: termOpts?.verifyPids,
+          fenceToken,
+          rootPid: pid,
         });
 
         const report: ProcessGroupTerminationReport = {
@@ -630,6 +800,7 @@ export class ProcessGroupSupervisor {
       sessionId: options.sessionId,
       pid,
       pgid,
+      fenceToken,
       policyEpoch: options.policyEpoch,
       controlEpoch: options.controlEpoch,
       tenantId: options.tenantId,
@@ -691,7 +862,36 @@ export class ProcessGroupSupervisor {
           finalizeExit(code, signal);
         });
       } else {
-        finalizeExit(code, signal);
+        // Natural exit: sweep any residual processes in -pgid or setsid descendants carrying fenceToken
+        const hasResidual =
+          isProcessGroupAlive(pgid) ||
+          discoverEscapedProcessPids(pid, fenceToken).length > 0;
+        if (hasResidual) {
+          void terminateProcessGroup(pgid, {
+            gracePeriodMs: Math.min(200, entry.defaultGracePeriodMs),
+            maxTotalSlaMs: entry.defaultMaxTotalSlaMs,
+            pollIntervalMs: this.defaultPollIntervalMs,
+            reason: 'natural_exit_orphan_sweep',
+            fenceToken,
+            rootPid: pid,
+          })
+            .then((rawReport) => {
+              entry.terminationReport = {
+                ...rawReport,
+                sessionId: options.sessionId,
+                runId,
+                fencedRecord: null,
+              };
+            })
+            .catch(() => {
+              // Best-effort sweep on natural exit; never deadlock exitPromise
+            })
+            .finally(() => {
+              finalizeExit(code, signal);
+            });
+        } else {
+          finalizeExit(code, signal);
+        }
       }
     });
 

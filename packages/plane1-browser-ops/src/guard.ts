@@ -4,9 +4,14 @@
  */
 
 import crypto from 'node:crypto';
+import dns from 'node:dns/promises';
+import fs from 'node:fs';
+import path from 'node:path';
 import {
   type ActionRiskLevel,
   type BrowserOpsPolicyConfig,
+  type ConsumedReceiptStore,
+  type DnsLookupFn,
   type ElementSemantics,
   type HumanConfirmationReceipt,
   HumanConfirmationReceiptSchema,
@@ -103,9 +108,96 @@ export interface CaptchaDetectionResult {
 export function normalizeUrlForConfirmation(rawUrl: string): string {
   try {
     const parsed = new URL(rawUrl);
-    return `${parsed.protocol}//${parsed.host}${parsed.pathname}`;
+    // Preserve full normalized query parameters (canonical sorted order) to prevent cross-query receipt replay
+    const sortedEntries = [...parsed.searchParams.entries()].sort(
+      ([ak, av], [bk, bv]) => ak.localeCompare(bk) || av.localeCompare(bv),
+    );
+    const canonicalQuery =
+      sortedEntries.length > 0
+        ? `?${new URLSearchParams(sortedEntries).toString()}`
+        : '';
+    return `${parsed.protocol}//${parsed.host}${parsed.pathname}${canonicalQuery}`;
   } catch {
     return rawUrl.trim();
+  }
+}
+
+export class InMemoryConsumedReceiptStore implements ConsumedReceiptStore {
+  private readonly consumed = new Map<string, string>();
+
+  has(receiptId: string): boolean {
+    return this.consumed.has(receiptId);
+  }
+
+  consume(receiptId: string, consumedAt: string = new Date().toISOString()): void {
+    if (!this.consumed.has(receiptId)) {
+      this.consumed.set(receiptId, consumedAt);
+    }
+  }
+}
+
+interface PersistedReceiptFile {
+  readonly schemaVersion: 1;
+  readonly consumed: Record<string, string>;
+}
+
+/**
+ * Crash-safe atomic file-backed store for single-use `humanConfirmationReceipt` IDs.
+ * Ensures consumed receipts cannot be replayed across process restarts.
+ */
+export class FileBackedConsumedReceiptStore implements ConsumedReceiptStore {
+  private readonly filePath: string;
+  private readonly cache = new Map<string, string>();
+
+  constructor(filePath: string) {
+    this.filePath = path.resolve(filePath);
+    this.loadSync();
+  }
+
+  private loadSync(): void {
+    if (!fs.existsSync(this.filePath)) return;
+    const raw = fs.readFileSync(this.filePath, 'utf8').trim();
+    if (!raw) return;
+    const parsed = JSON.parse(raw) as PersistedReceiptFile;
+    if (parsed && parsed.consumed && typeof parsed.consumed === 'object') {
+      for (const [id, ts] of Object.entries(parsed.consumed)) {
+        if (typeof id === 'string' && typeof ts === 'string') {
+          this.cache.set(id, ts);
+        }
+      }
+    }
+  }
+
+  private flushAtomicSync(): void {
+    const dir = path.dirname(this.filePath);
+    fs.mkdirSync(dir, { recursive: true });
+    const payload: PersistedReceiptFile = {
+      schemaVersion: 1,
+      consumed: Object.fromEntries(this.cache.entries()),
+    };
+    const serialized = JSON.stringify(payload, null, 2);
+    const tmpPath = path.join(
+      dir,
+      `.${path.basename(this.filePath)}.${process.pid}.${crypto.randomUUID()}.tmp`,
+    );
+    const fd = fs.openSync(tmpPath, 'wx', 0o600);
+    try {
+      fs.writeFileSync(fd, serialized, 'utf8');
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+    fs.renameSync(tmpPath, this.filePath);
+  }
+
+  has(receiptId: string): boolean {
+    return this.cache.has(receiptId);
+  }
+
+  consume(receiptId: string, consumedAt: string = new Date().toISOString()): void {
+    if (this.cache.has(receiptId)) return;
+    this.cache.set(receiptId, consumedAt);
+    this.flushAtomicSync();
   }
 }
 
@@ -227,13 +319,18 @@ function escapeRegExp(literal: string): string {
   return literal.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
+const defaultDnsLookup: DnsLookupFn = async (hostname: string) => {
+  return await dns.lookup(hostname, { all: true });
+};
+
 export class BrowserActionGuard {
   private readonly allowLocalhost: boolean;
   private readonly allowedDomains: string[];
   private readonly allowedPrivateIps: Set<string>;
   private readonly confirmationSecret: string;
   private readonly extraKeywords: string[];
-  private readonly consumedReceiptIds = new Set<string>();
+  private readonly consumedReceiptStore: ConsumedReceiptStore;
+  private readonly dnsLookup: DnsLookupFn;
 
   constructor(config: BrowserOpsPolicyConfig = {}) {
     this.allowLocalhost = config.allowLocalhost ?? true;
@@ -244,10 +341,106 @@ export class BrowserActionGuard {
     this.confirmationSecret =
       config.confirmationSecret ?? crypto.randomBytes(32).toString('hex');
     this.extraKeywords = (config.extraIrreversibleKeywords ?? []).map((k) => k.trim()).filter(Boolean);
+    this.consumedReceiptStore =
+      config.consumedReceiptStore ?? new InMemoryConsumedReceiptStore();
+    this.dnsLookup = config.dnsLookup ?? defaultDnsLookup;
   }
 
-  getConfirmationSecret(): string {
-    return this.confirmationSecret;
+  private evaluateResolvedIpAddress(hostname: string, address: string): string | null {
+    const normalizedIp = address.trim().toLowerCase();
+    const ipv4 = parseIpv4Octets(normalizedIp) ?? extractMappedIpv4FromIpv6(normalizedIp);
+    if (ipv4) {
+      if (isLinkLocalOrCloudMetadataIpv4(ipv4)) {
+        return `DNS rebinding blocked: "${hostname}" resolved to link-local/metadata IP "${address}"`;
+      }
+      if (isPrivateOrRestrictedIpv4(ipv4)) {
+        if (ipv4[0] === 127) {
+          return `DNS rebinding blocked: external domain "${hostname}" resolved to loopback IP "${address}"`;
+        }
+        if (!this.allowedPrivateIps.has(normalizedIp)) {
+          return `DNS rebinding blocked: "${hostname}" resolved to private/restricted IP "${address}"`;
+        }
+      }
+      return null;
+    }
+
+    if (normalizedIp.includes(':')) {
+      if (
+        normalizedIp === '::1' ||
+        normalizedIp === '::' ||
+        normalizedIp.startsWith('fe8') ||
+        normalizedIp.startsWith('fe9') ||
+        normalizedIp.startsWith('fea') ||
+        normalizedIp.startsWith('feb') ||
+        normalizedIp.startsWith('fc') ||
+        normalizedIp.startsWith('fd')
+      ) {
+        return `DNS rebinding blocked: "${hostname}" resolved to loopback/private/link-local IPv6 "${address}"`;
+      }
+    }
+
+    return null;
+  }
+
+  /**
+   * Full URL policy validation including live `dns.lookup(..., { all: true })`
+   * anti-DNS-rebinding verification for non-IP-literal allowlisted domains.
+   */
+  async validateUrlWithDns(rawUrl: string): Promise<UrlPolicyDecision> {
+    const staticDecision = this.validateUrl(rawUrl);
+    if (!staticDecision.allowed || !staticDecision.hostname) {
+      return staticDecision;
+    }
+
+    const hostname = staticDecision.hostname;
+    // Skip DNS lookup for literal localhost / IPv4 / IPv6 addresses already checked statically
+    if (
+      staticDecision.isLocalhost ||
+      parseIpv4Octets(hostname) !== null ||
+      hostname.includes(':')
+    ) {
+      return staticDecision;
+    }
+
+    let records: readonly { address: string; family: number }[];
+    try {
+      records = await this.dnsLookup(hostname);
+    } catch (err) {
+      return {
+        allowed: false,
+        normalizedUrl: staticDecision.normalizedUrl,
+        hostname,
+        isLocalhost: false,
+        reason: `DNS resolution failed for "${hostname}" (fail-closed): ${
+          err instanceof Error ? err.message : String(err)
+        }`,
+      };
+    }
+
+    if (!Array.isArray(records) || records.length === 0) {
+      return {
+        allowed: false,
+        normalizedUrl: staticDecision.normalizedUrl,
+        hostname,
+        isLocalhost: false,
+        reason: `DNS lookup returned zero addresses for "${hostname}" (fail-closed)`,
+      };
+    }
+
+    for (const rec of records) {
+      const violation = this.evaluateResolvedIpAddress(hostname, rec.address);
+      if (violation) {
+        return {
+          allowed: false,
+          normalizedUrl: staticDecision.normalizedUrl,
+          hostname,
+          isLocalhost: false,
+          reason: violation,
+        };
+      }
+    }
+
+    return staticDecision;
   }
 
   validateUrl(rawUrl: string): UrlPolicyDecision {
@@ -621,7 +814,7 @@ export class BrowserActionGuard {
       return { valid: false, reason: 'humanConfirmationReceipt failed schema validation' };
     }
 
-    if (this.consumedReceiptIds.has(receipt.receiptId)) {
+    if (this.consumedReceiptStore.has(receipt.receiptId)) {
       return { valid: false, reason: 'humanConfirmationReceipt has already been consumed' };
     }
 
@@ -675,7 +868,7 @@ export class BrowserActionGuard {
       return { valid: false, reason: 'humanConfirmationReceipt HMAC signature verification failed' };
     }
 
-    this.consumedReceiptIds.add(receipt.receiptId);
+    this.consumedReceiptStore.consume(receipt.receiptId);
     return { valid: true, reason: 'ok' };
   }
 

@@ -65,6 +65,17 @@ const FORBIDDEN_EXTRA_FLAG_PREFIXES = [
   '--output-format',
   '--resume',
   '-r',
+  '--cwd',
+  '--sandbox',
+  '--permission-mode',
+  '--always-approve',
+  '--auto-approve',
+  '--yes',
+  '-y',
+  '--allow',
+  '--allowed-tools',
+  '--allowedtools',
+  '--dangerously-skip-permissions',
 ] as const;
 
 function isForbiddenExtraArg(rawArg: string): boolean {
@@ -78,11 +89,8 @@ function isForbiddenExtraArg(rawArg: string): boolean {
     }
   }
 
-  // Catch attached short flag forms like `-mclaude-opus-5-6` or combined short flags `-pm` / `-mp`
-  if (/^-[A-Za-z0-9]*m/i.test(arg) && !arg.startsWith('--')) {
-    return true;
-  }
-  if (/^-[A-Za-z0-9]*r/i.test(arg) && !arg.startsWith('--')) {
+  // Catch attached short flag forms like `-mclaude-opus-5-6`, `-y`, `-py`, `-mp`
+  if (/^-[A-Za-z0-9]*[mry]/i.test(arg) && !arg.startsWith('--')) {
     return true;
   }
 
@@ -239,8 +247,28 @@ export function buildGrokExecArgs(params: {
   }
   if (params.sandboxProfile) {
     assertNoNulBytes(params.sandboxProfile, 'grok sandboxProfile', 'grok');
-    args.push('--sandbox', params.sandboxProfile);
+    const normalizedSandbox = params.sandboxProfile.trim().toLowerCase();
+    if (
+      !normalizedSandbox ||
+      normalizedSandbox === 'disabled' ||
+      normalizedSandbox === 'none' ||
+      normalizedSandbox === 'off' ||
+      normalizedSandbox === 'false'
+    ) {
+      throw new ByosDriverError(
+        'ERR_CHANNEL_POLICY_DENIED',
+        `Disabling grok sandbox ("${params.sandboxProfile}") is strictly forbidden`,
+        { driverId: 'grok', httpStatus: 403 },
+      );
+    }
+    args.push('--sandbox', params.sandboxProfile.trim());
+  } else {
+    args.push('--sandbox', 'enabled');
   }
+
+  // Always explicitly pin non-auto-approve permission mode so user global always-approve is never inherited
+  args.push('--permission-mode', 'default');
+
   if (params.extraArgs && params.extraArgs.length > 0) {
     args.push(...params.extraArgs);
   }

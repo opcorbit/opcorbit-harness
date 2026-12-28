@@ -3,6 +3,8 @@ import {
   LEFT_SIDEBAR_MIN_WIDTH_PX,
   QUOTA_AMBER_THRESHOLD_PCT,
   QUOTA_RED_THRESHOLD_PCT,
+  QUOTA_VELOCITY_AMBER_PP,
+  QUOTA_VELOCITY_RED_PP,
 } from '../constants';
 import type {
   DecisionApprovalState,
@@ -169,15 +171,51 @@ export function clampLeftSidebarWidth(widthPx: number): number {
   );
 }
 
-/** Evaluates deterministic green / amber / red traffic-light state for a quota bucket. */
-export function evaluateQuotaTrafficLight(
-  bucket: Pick<QuotaBucketItem, 'usedPercent' | 'status'>,
+const TRAFFIC_LIGHT_SEVERITY: Record<TrafficLightLevel, number> = {
+  green: 0,
+  amber: 1,
+  red: 2,
+};
+
+function maxTrafficLight(
+  a: TrafficLightLevel,
+  b: TrafficLightLevel,
 ): TrafficLightLevel {
-  if (bucket.status) return bucket.status;
+  return TRAFFIC_LIGHT_SEVERITY[a] >= TRAFFIC_LIGHT_SEVERITY[b] ? a : b;
+}
+
+/**
+ * Evaluates deterministic green / amber / red traffic-light state for a quota bucket.
+ * Primary criteria are `usedPercent` (>=90% red, >=75% amber) and `velocityExcessPp`
+ * (>=+15pp red, >=+10pp amber). `bucket.status` may ONLY escalate severity and can
+ * NEVER downgrade a red/amber reading to green.
+ */
+export function evaluateQuotaTrafficLight(
+  bucket: Pick<QuotaBucketItem, 'usedPercent' | 'velocityExcessPp' | 'status'>,
+): TrafficLightLevel {
   const pct = Number.isFinite(bucket.usedPercent) ? bucket.usedPercent : 100;
-  if (pct >= QUOTA_RED_THRESHOLD_PCT) return 'red';
-  if (pct >= QUOTA_AMBER_THRESHOLD_PCT) return 'amber';
-  return 'green';
+  let derived: TrafficLightLevel = 'green';
+  if (pct >= QUOTA_RED_THRESHOLD_PCT) {
+    derived = 'red';
+  } else if (pct >= QUOTA_AMBER_THRESHOLD_PCT) {
+    derived = 'amber';
+  }
+
+  if (
+    typeof bucket.velocityExcessPp === 'number' &&
+    Number.isFinite(bucket.velocityExcessPp)
+  ) {
+    if (bucket.velocityExcessPp >= QUOTA_VELOCITY_RED_PP) {
+      derived = maxTrafficLight(derived, 'red');
+    } else if (bucket.velocityExcessPp >= QUOTA_VELOCITY_AMBER_PP) {
+      derived = maxTrafficLight(derived, 'amber');
+    }
+  }
+
+  if (bucket.status) {
+    return maxTrafficLight(derived, bucket.status);
+  }
+  return derived;
 }
 
 /** Pure FIFO queue helpers for QueuedComposer. */

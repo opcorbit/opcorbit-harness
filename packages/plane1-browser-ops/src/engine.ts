@@ -199,7 +199,7 @@ export class BrowserOpsEngine {
         await route.continue();
         return;
       }
-      const decision = this.guard.validateUrl(reqUrl);
+      const decision = await this.guard.validateUrlWithDns(reqUrl);
       if (!decision.allowed) {
         await route.abort('blockedbyclient');
         return;
@@ -643,7 +643,7 @@ export class BrowserOpsEngine {
     const traceId = makeTraceId();
     const startedAt = Date.now();
 
-    const policyDecision = this.guard.validateUrl(input.url);
+    const policyDecision = await this.guard.validateUrlWithDns(input.url);
     if (!policyDecision.allowed) {
       const existing = this.sessions.get(input.sessionId);
       if (existing) {
@@ -692,7 +692,7 @@ export class BrowserOpsEngine {
     });
 
     const finalUrl = session.page.url();
-    const postDecision = this.guard.validateUrl(finalUrl);
+    const postDecision = await this.guard.validateUrlWithDns(finalUrl);
     if (!postDecision.allowed) {
       await session.page.goto('about:blank').catch(() => undefined);
       this.recordTrace(session, {
@@ -995,6 +995,29 @@ export class BrowserOpsEngine {
     const timeout = input.timeoutMs ?? this.defaultTimeoutMs;
     const currentUrl = session.page.url();
     const element = await this.inspectElementSemantics(session.page, input.selector, timeout);
+    const newlineBlock = this.checkNewlineInputPolicy({
+      action: 'fill',
+      sessionId: input.sessionId,
+      targetUrl: currentUrl,
+      selector: input.selector,
+      text: input.value,
+      element,
+      allowMultiline: input.allowMultiline,
+      traceId,
+    });
+    if (newlineBlock) {
+      this.recordTrace(session, {
+        traceId,
+        action: 'fill',
+        status: 'blocked_policy',
+        durationMs: Date.now() - startedAt,
+        url: currentUrl,
+        selector: input.selector,
+        summary: newlineBlock.reason,
+        redacted: false,
+      });
+      return newlineBlock;
+    }
     const isSensitive = this.guard.isSensitiveInput({
       selector: input.selector,
       element,
@@ -1141,6 +1164,29 @@ export class BrowserOpsEngine {
     const delayMs = input.delayMs ?? 0;
     const currentUrl = session.page.url();
     const element = await this.inspectElementSemantics(session.page, input.selector, timeout);
+    const newlineBlock = this.checkNewlineInputPolicy({
+      action: 'type',
+      sessionId: input.sessionId,
+      targetUrl: currentUrl,
+      selector: input.selector,
+      text: input.text,
+      element,
+      allowMultiline: input.allowMultiline,
+      traceId,
+    });
+    if (newlineBlock) {
+      this.recordTrace(session, {
+        traceId,
+        action: 'type',
+        status: 'blocked_policy',
+        durationMs: Date.now() - startedAt,
+        url: currentUrl,
+        selector: input.selector,
+        summary: newlineBlock.reason,
+        redacted: false,
+      });
+      return newlineBlock;
+    }
     const isSensitive = this.guard.isSensitiveInput({
       selector: input.selector,
       element,
@@ -1795,6 +1841,63 @@ export class BrowserOpsEngine {
       artifactsPurged,
       durationMs: Date.now() - startedAt,
       traceId,
+    };
+  }
+
+  /**
+   * Blocks CR/LF (`\r` / `\n`) in `fill()` / `type()` on single-line inputs to prevent
+   * Enter-key silent form submission bypassing the human confirmation gate.
+   * Only permitted on `<textarea>` when `allowMultiline: true` AND not inside an external form.
+   */
+  private checkNewlineInputPolicy(params: {
+    action: 'fill' | 'type';
+    sessionId: string;
+    targetUrl: string;
+    selector: string;
+    text: string;
+    element: ElementSemantics;
+    allowMultiline?: boolean;
+    traceId: string;
+  }): PolicyBlockedResult | null {
+    if (!/[\r\n]/.test(params.text)) {
+      return null;
+    }
+
+    const tag = params.element.tagName.toLowerCase();
+    const isTextarea = tag === 'textarea';
+    const isExternalForm =
+      this.guard.isExternalDomainUrl(params.targetUrl) && params.element.inForm;
+
+    if (isTextarea && params.allowMultiline === true && !isExternalForm) {
+      return null;
+    }
+
+    const reason = !isTextarea
+      ? `Blocked CR/LF newline in ${params.action}("${params.selector}") on single-line <${tag}> element (prevents silent Enter form submission bypass)`
+      : isExternalForm
+        ? `Blocked multiline CR/LF in ${params.action}("${params.selector}") inside an external form`
+        : `Blocked CR/LF newline in ${params.action}("${params.selector}") without explicit allowMultiline=true`;
+
+    this.events.publish({
+      sessionId: params.sessionId,
+      type: 'action_blocked',
+      url: params.targetUrl,
+      payload: {
+        action: params.action,
+        code: 'POLICY_INPUT_BLOCKED',
+        selector: params.selector,
+        reason,
+      },
+    });
+
+    return {
+      ok: false,
+      code: 'POLICY_INPUT_BLOCKED',
+      action: params.action,
+      sessionId: params.sessionId,
+      targetUrl: params.targetUrl,
+      reason,
+      traceId: params.traceId,
     };
   }
 }

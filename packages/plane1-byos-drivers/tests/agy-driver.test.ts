@@ -14,7 +14,12 @@ import {
   type SessionFence,
   type SessionFenceSnapshot,
 } from '../src/index';
-import { FIXTURE_PATHS, collectEvents, createValidAuthContext } from './helpers';
+import {
+  FIXTURE_PATHS,
+  collectEvents,
+  createAuthoritativeAgyAuthOptions,
+  createValidAuthContext,
+} from './helpers';
 
 describe('R1-01 · AgyByosDriver', () => {
   it('constructs exact stream-json and ACP CLI arguments & model bucket metadata', () => {
@@ -75,7 +80,10 @@ describe('R1-01 · AgyByosDriver', () => {
   it('hard-blocks EVERY unauthorized or invalid ChannelPolicyDecision BEFORE spawning subprocess', async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-sentinel-'));
     const markerFile = path.join(tmpDir, 'OPCORBIT_FORBIDDEN_SPAWN_DETECTED.marker');
-    const driver = new AgyByosDriver({ binaryPath: FIXTURE_PATHS.spawnSentinel });
+    const driver = new AgyByosDriver({
+      binaryPath: FIXTURE_PATHS.spawnSentinel,
+      ...createAuthoritativeAgyAuthOptions(),
+    });
     const baseEnv = { ...process.env, TMPDIR: tmpDir };
 
     try {
@@ -233,6 +241,85 @@ describe('R1-01 · AgyByosDriver', () => {
         ),
       ).rejects.toMatchObject({ code: 'ERR_CHANNEL_AUTH_REQUIRED' });
 
+      // 11. P0-1 regression: missing policyEpochProvider or tokenSignatureVerifier on driver -> fail-closed (0 spawn)
+      const driverMissingEpoch = new AgyByosDriver({
+        binaryPath: FIXTURE_PATHS.spawnSentinel,
+        tokenSignatureVerifier: () => true,
+      });
+      await expect(
+        collectEvents(
+          driverMissingEpoch.runTurn({
+            runId: 'run_unauth_missing_epoch_provider',
+            prompt: 'blocked',
+            model: 'gemini-4-neon',
+            sourceEnv: baseEnv,
+            authContext: createValidAuthContext('agy'),
+          }),
+        ),
+      ).rejects.toMatchObject({ code: 'ERR_CHANNEL_AUTH_REQUIRED' });
+
+      const driverMissingVerifier = new AgyByosDriver({
+        binaryPath: FIXTURE_PATHS.spawnSentinel,
+        policyEpochProvider: () => ({ policyEpoch: 5, controlEpoch: 3 }),
+      });
+      await expect(
+        collectEvents(
+          driverMissingVerifier.runTurn({
+            runId: 'run_unauth_missing_sig_verifier',
+            prompt: 'blocked',
+            model: 'gemini-4-neon',
+            sourceEnv: baseEnv,
+            authContext: createValidAuthContext('agy'),
+          }),
+        ),
+      ).rejects.toMatchObject({ code: 'ERR_CHANNEL_AUTH_REQUIRED' });
+
+      // 12. P0-1 regression: forged token signature or caller omitting currentPolicyEpoch cannot bypass authoritative epoch/signature checks
+      const forgedCtx = createValidAuthContext('agy');
+      await expect(
+        collectEvents(
+          driver.runTurn({
+            runId: 'run_unauth_forged_sig',
+            prompt: 'blocked',
+            model: 'gemini-4-neon',
+            sourceEnv: baseEnv,
+            authContext: {
+              ...forgedCtx,
+              authToken: { ...forgedCtx.authToken, signature: 'sig_forged_bad' },
+              currentPolicyEpoch: undefined,
+              currentControlEpoch: undefined,
+              verifyTokenSignature: undefined,
+            },
+          }),
+        ),
+      ).rejects.toMatchObject({ code: 'ERR_CHANNEL_TOKEN_INVALID' });
+
+      const staleOmittedCtx = createValidAuthContext('agy', { policyEpoch: 4 });
+      await expect(
+        collectEvents(
+          driver.runTurn({
+            runId: 'run_unauth_stale_omitted_current',
+            prompt: 'blocked',
+            model: 'gemini-4-neon',
+            sourceEnv: baseEnv,
+            authContext: {
+              ...staleOmittedCtx,
+              currentPolicyEpoch: undefined,
+              currentControlEpoch: undefined,
+            },
+          }),
+        ),
+      ).rejects.toMatchObject({ code: 'ERR_CHANNEL_POLICY_EPOCH_STALE' });
+
+      // 13. strictConstructorAuth rejects missing provider/verifier immediately at construction
+      expect(
+        () =>
+          new AgyByosDriver({
+            binaryPath: FIXTURE_PATHS.spawnSentinel,
+            strictConstructorAuth: true,
+          }),
+      ).toThrowError(/authoritative policyEpochProvider and tokenSignatureVerifier/i);
+
       // Zero-spawn physical proof: sentinel marker MUST NOT exist!
       expect(fs.existsSync(markerFile)).toBe(false);
     } finally {
@@ -241,7 +328,10 @@ describe('R1-01 · AgyByosDriver', () => {
   });
 
   it('streams real subprocess stream-json events with fragmented UTF-8 chunks, resume, and scrubbed env', async () => {
-    const driver = new AgyByosDriver({ binaryPath: FIXTURE_PATHS.agy });
+    const driver = new AgyByosDriver({
+      binaryPath: FIXTURE_PATHS.agy,
+      ...createAuthoritativeAgyAuthOptions(),
+    });
     const authContext = createValidAuthContext('agy');
 
     const events = await collectEvents(
@@ -317,6 +407,7 @@ describe('R1-01 · AgyByosDriver', () => {
     const driver = new AgyByosDriver({
       binaryPath: FIXTURE_PATHS.agy,
       requireBucketLockFor3p: true,
+      ...createAuthoritativeAgyAuthOptions(),
     });
     const authContext = createValidAuthContext('agy');
 
@@ -361,6 +452,7 @@ describe('R1-01 · AgyByosDriver', () => {
     const driver = new AgyByosDriver({
       binaryPath: FIXTURE_PATHS.agy,
       defaultProtocol: 'acp',
+      ...createAuthoritativeAgyAuthOptions(),
     });
     const authContext = createValidAuthContext('agy');
 
@@ -405,7 +497,10 @@ describe('R1-01 · AgyByosDriver', () => {
   });
 
   it('aborts hung subprocess immediately on SessionFence revocation and abortTurn()', async () => {
-    const driver = new AgyByosDriver({ binaryPath: FIXTURE_PATHS.agy });
+    const driver = new AgyByosDriver({
+      binaryPath: FIXTURE_PATHS.agy,
+      ...createAuthoritativeAgyAuthOptions(),
+    });
     const authContext = createValidAuthContext('agy');
 
     let revoked = false;

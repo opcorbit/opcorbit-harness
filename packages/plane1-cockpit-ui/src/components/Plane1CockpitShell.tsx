@@ -184,10 +184,13 @@ export function Plane1CockpitShell({
   const { escAbortArmed } = useCockpitShortcuts({
     platform,
     paletteOpen,
+    drawerOpen: !focusMode && rightDrawer.open,
     isTurnRunning,
     now,
     onToggleCommandPalette: () => setPaletteOpen((prev) => !prev),
     onCloseCommandPalette: () => setPaletteOpen(false),
+    onCloseRightDrawer: () =>
+      setRightDrawer((prev) => ({ ...prev, open: false })),
     onSwitchBotSlot: handleSwitchBotSlot,
     onCreateWorktreeSession: () => {
       void adapter.onCreateWorktreeSession();

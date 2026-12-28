@@ -1,10 +1,13 @@
 import { ByosDriverError } from './errors';
 import type {
+  AuthoritativeEpochSnapshot,
   ByosActorRole,
   ByosChannelAction,
   ByosDriverId,
   ChannelAuthorizationContext,
   ChannelPolicyDecision,
+  PolicyEpochProvider,
+  TokenSignatureVerifier,
   VerifiedChannelAuthorization,
   W0AByosChannelPolicyDecisionLike,
 } from './types';
@@ -30,12 +33,74 @@ function isNonNegativeSafeInteger(value: unknown): value is number {
 export function validateChannelAuthorization(params: {
   readonly requiredProvider: ByosDriverId;
   readonly authContext?: ChannelAuthorizationContext;
+  readonly policyEpochProvider?: PolicyEpochProvider;
+  readonly tokenSignatureVerifier?: TokenSignatureVerifier;
   readonly requestedModel?: string;
   readonly now?: Date;
 }): VerifiedChannelAuthorization {
-  const { requiredProvider, authContext, requestedModel } = params;
+  const {
+    requiredProvider,
+    authContext,
+    policyEpochProvider,
+    tokenSignatureVerifier,
+    requestedModel,
+  } = params;
   const nowDate = params.now ?? new Date();
   const nowMs = nowDate.getTime();
+
+  if (typeof policyEpochProvider !== 'function') {
+    throw new ByosDriverError(
+      'ERR_CHANNEL_AUTH_REQUIRED',
+      `Authoritative policyEpochProvider is mandatory before invoking "${requiredProvider}" (fail-closed)`,
+      {
+        driverId: requiredProvider,
+        httpStatus: 401,
+        details: { requiredProvider, missing: 'policyEpochProvider' },
+      },
+    );
+  }
+
+  if (typeof tokenSignatureVerifier !== 'function') {
+    throw new ByosDriverError(
+      'ERR_CHANNEL_AUTH_REQUIRED',
+      `Authoritative tokenSignatureVerifier is mandatory before invoking "${requiredProvider}" (fail-closed)`,
+      {
+        driverId: requiredProvider,
+        httpStatus: 401,
+        details: { requiredProvider, missing: 'tokenSignatureVerifier' },
+      },
+    );
+  }
+
+  let authoritativeEpochs: AuthoritativeEpochSnapshot;
+  try {
+    authoritativeEpochs = policyEpochProvider();
+  } catch (err) {
+    throw new ByosDriverError(
+      'ERR_CHANNEL_AUTH_REQUIRED',
+      `Authoritative policyEpochProvider threw while validating "${requiredProvider}"`,
+      {
+        driverId: requiredProvider,
+        httpStatus: 401,
+        cause: err,
+      },
+    );
+  }
+
+  if (
+    !authoritativeEpochs ||
+    !isNonNegativeSafeInteger(authoritativeEpochs.policyEpoch) ||
+    !isNonNegativeSafeInteger(authoritativeEpochs.controlEpoch)
+  ) {
+    throw new ByosDriverError(
+      'ERR_CHANNEL_POLICY_EPOCH_STALE',
+      `Authoritative policyEpochProvider returned invalid epochs for "${requiredProvider}"`,
+      {
+        driverId: requiredProvider,
+        httpStatus: 409,
+      },
+    );
+  }
 
   if (!authContext || !authContext.authToken || !authContext.policyDecision) {
     throw new ByosDriverError(
@@ -219,19 +284,22 @@ export function validateChannelAuthorization(params: {
     );
   }
 
-  if (
+  const effectiveCurrentPolicyEpoch =
     authContext.currentPolicyEpoch !== undefined &&
-    authToken.policyEpoch < authContext.currentPolicyEpoch
-  ) {
+    isNonNegativeSafeInteger(authContext.currentPolicyEpoch)
+      ? Math.max(authoritativeEpochs.policyEpoch, authContext.currentPolicyEpoch)
+      : authoritativeEpochs.policyEpoch;
+
+  if (authToken.policyEpoch < effectiveCurrentPolicyEpoch) {
     throw new ByosDriverError(
       'ERR_CHANNEL_POLICY_EPOCH_STALE',
-      `Stale policyEpoch (${authToken.policyEpoch} < current ${authContext.currentPolicyEpoch}) rejected fail-closed`,
+      `Stale policyEpoch (${authToken.policyEpoch} < current ${effectiveCurrentPolicyEpoch}) rejected fail-closed`,
       {
         driverId: requiredProvider,
         httpStatus: 409,
         details: {
           tokenPolicyEpoch: authToken.policyEpoch,
-          currentPolicyEpoch: authContext.currentPolicyEpoch,
+          currentPolicyEpoch: effectiveCurrentPolicyEpoch,
         },
       },
     );
@@ -251,19 +319,22 @@ export function validateChannelAuthorization(params: {
     );
   }
 
-  if (
+  const effectiveCurrentControlEpoch =
     authContext.currentControlEpoch !== undefined &&
-    authToken.controlEpoch < authContext.currentControlEpoch
-  ) {
+    isNonNegativeSafeInteger(authContext.currentControlEpoch)
+      ? Math.max(authoritativeEpochs.controlEpoch, authContext.currentControlEpoch)
+      : authoritativeEpochs.controlEpoch;
+
+  if (authToken.controlEpoch < effectiveCurrentControlEpoch) {
     throw new ByosDriverError(
       'ERR_CHANNEL_POLICY_EPOCH_STALE',
-      `Stale controlEpoch (${authToken.controlEpoch} < current ${authContext.currentControlEpoch}) rejected fail-closed`,
+      `Stale controlEpoch (${authToken.controlEpoch} < current ${effectiveCurrentControlEpoch}) rejected fail-closed`,
       {
         driverId: requiredProvider,
         httpStatus: 409,
         details: {
           tokenControlEpoch: authToken.controlEpoch,
-          currentControlEpoch: authContext.currentControlEpoch,
+          currentControlEpoch: effectiveCurrentControlEpoch,
         },
       },
     );
@@ -289,13 +360,50 @@ export function validateChannelAuthorization(params: {
     );
   }
 
+  if (!authToken.signature?.trim()) {
+    throw new ByosDriverError(
+      'ERR_CHANNEL_TOKEN_INVALID',
+      `ChannelAuthToken "${authToken.tokenId}" is missing a cryptographic signature`,
+      {
+        driverId: requiredProvider,
+        httpStatus: 401,
+      },
+    );
+  }
+
+  let authoritativeSigValid = false;
+  try {
+    authoritativeSigValid = tokenSignatureVerifier(authToken) === true;
+  } catch (err) {
+    throw new ByosDriverError(
+      'ERR_CHANNEL_TOKEN_INVALID',
+      `ChannelAuthToken "${authToken.tokenId}" signature verifier threw an error`,
+      {
+        driverId: requiredProvider,
+        httpStatus: 401,
+        cause: err,
+      },
+    );
+  }
+
+  if (!authoritativeSigValid) {
+    throw new ByosDriverError(
+      'ERR_CHANNEL_TOKEN_INVALID',
+      `ChannelAuthToken "${authToken.tokenId}" failed authoritative cryptographic signature verification`,
+      {
+        driverId: requiredProvider,
+        httpStatus: 401,
+      },
+    );
+  }
+
   if (
     authContext.verifyTokenSignature &&
     !authContext.verifyTokenSignature(authToken)
   ) {
     throw new ByosDriverError(
       'ERR_CHANNEL_TOKEN_INVALID',
-      `ChannelAuthToken "${authToken.tokenId}" failed cryptographic signature verification`,
+      `ChannelAuthToken "${authToken.tokenId}" failed contextual cryptographic signature verification`,
       {
         driverId: requiredProvider,
         httpStatus: 401,

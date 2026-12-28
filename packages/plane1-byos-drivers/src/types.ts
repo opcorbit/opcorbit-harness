@@ -73,13 +73,22 @@ export interface ChannelPolicyDecision {
   readonly wave1UnlockSatisfied?: boolean;
 }
 
+export interface AuthoritativeEpochSnapshot {
+  readonly policyEpoch: number;
+  readonly controlEpoch: number;
+}
+
+export type PolicyEpochProvider = () => AuthoritativeEpochSnapshot;
+
+export type TokenSignatureVerifier = (token: ChannelAuthToken) => boolean;
+
 export interface ChannelAuthorizationContext {
   readonly authToken: ChannelAuthToken;
   readonly policyDecision: ChannelPolicyDecision;
   readonly currentPolicyEpoch?: number;
   readonly currentControlEpoch?: number;
   readonly isRerun?: boolean;
-  readonly verifyTokenSignature?: (token: ChannelAuthToken) => boolean;
+  readonly verifyTokenSignature?: TokenSignatureVerifier;
 }
 
 export interface VerifiedChannelAuthorization {

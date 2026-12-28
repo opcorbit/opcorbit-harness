@@ -12,6 +12,7 @@ import {
   StallReaper,
   isPidAlive,
   isProcessGroupAlive,
+  terminateProcessGroup,
   type StallReapEvent,
 } from '../src/index.ts';
 
@@ -400,5 +401,86 @@ describe('R1-05b Real OS Process-Tree Stress Test (20x C01 Kill + 0 Orphans + Se
     assertPidEsrch(treeB.childPid);
     assertPidEsrch(treeB.grandchildPid);
     expect(supervisor.getActiveRuns()).toHaveLength(0);
+  });
+
+  it('P1-3 regression: rejects pgid<=1, sweeps residual orphans after natural child exit, and hunts/kills setsid-escaped grandchildren via OPCORBIT_GUARD_FENCE', async () => {
+    // 1. Hard-reject pgid <= 1 (prevents kill(-1) broadcast)
+    await expect(terminateProcessGroup(1)).rejects.toThrow(RangeError);
+    await expect(terminateProcessGroup(0)).rejects.toThrow(RangeError);
+    await expect(terminateProcessGroup(-5)).rejects.toThrow(RangeError);
+    expect(isProcessGroupAlive(1)).toBe(false);
+
+    const supervisor = new ProcessGroupSupervisor({
+      defaultGracePeriodMs: 120,
+      defaultPollIntervalMs: 20,
+    });
+
+    // 2. Natural exit of parent while a same-group child stays alive -> auto-swept before exitPromise resolves
+    let naturalChildPid = 0;
+    const naturalScript = `
+      const { spawn } = require('node:child_process');
+      const sleeper = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000); setTimeout(() => process.exit(0), 60000);'], { stdio: 'ignore' });
+      process.stdout.write('CHILD:' + sleeper.pid + '\\n');
+      setTimeout(() => process.exit(0), 60);
+    `;
+    const naturalHandle = await supervisor.spawnManaged({
+      sessionId: 'sess-p1-3-natural-exit',
+      policyEpoch: 2,
+      command: process.execPath,
+      args: ['-e', naturalScript],
+      onStdout: (chunk) => {
+        const m = /CHILD:(\d+)/.exec(chunk);
+        if (m && m[1]) naturalChildPid = Number.parseInt(m[1], 10);
+      },
+    });
+    const naturalExit = await naturalHandle.exitPromise;
+    expect(naturalExit.exitCode).toBe(0);
+    expect(naturalChildPid).toBeGreaterThan(1);
+    expect(naturalExit.terminationReport?.confirmedZeroOrphans).toBe(true);
+    assertPidEsrch(naturalChildPid);
+    assertProcessGroupEsrch(naturalHandle.pgid);
+
+    // 3. setsid / detached=true escaped grandchild (separate pgid, ignores SIGTERM) -> hunted & killed via OPCORBIT_GUARD_FENCE
+    let escapedPid = 0;
+    const escapedScript = `
+      const { spawn } = require('node:child_process');
+      const escaped = spawn(
+        process.execPath,
+        ['-e', 'process.on("SIGTERM", () => {}); setInterval(() => {}, 1000); setTimeout(() => process.exit(0), 60000);'],
+        { detached: true, stdio: 'ignore' }
+      );
+      escaped.unref();
+      process.stdout.write('ESCAPED:' + escaped.pid + '\\n');
+      setInterval(() => {}, 1000);
+    `;
+    const escapedHandle = await supervisor.spawnManaged({
+      sessionId: 'sess-p1-3-setsid-escape',
+      policyEpoch: 3,
+      command: process.execPath,
+      args: ['-e', escapedScript],
+      onStdout: (chunk) => {
+        const m = /ESCAPED:(\d+)/.exec(chunk);
+        if (m && m[1]) escapedPid = Number.parseInt(m[1], 10);
+      },
+    });
+
+    const waitDeadline = Date.now() + 3_000;
+    while (escapedPid === 0 && Date.now() < waitDeadline) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    expect(escapedPid).toBeGreaterThan(1);
+    expect(escapedPid).not.toBe(escapedHandle.pgid);
+    expect(isPidAlive(escapedPid)).toBe(true);
+
+    const killReport = await escapedHandle.terminate({
+      reason: 'c01_revocation',
+      gracePeriodMs: 120,
+    });
+    await escapedHandle.exitPromise;
+
+    expect(killReport.confirmedZeroOrphans).toBe(true);
+    expect(killReport.withinSla).toBe(true);
+    assertPidEsrch(escapedPid);
+    assertProcessGroupEsrch(escapedHandle.pgid);
   });
 });

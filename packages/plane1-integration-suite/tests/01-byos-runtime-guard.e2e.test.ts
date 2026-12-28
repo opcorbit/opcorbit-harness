@@ -27,7 +27,10 @@ import {
   isProcessGroupAlive,
   type ProcessGroupTerminationReport,
 } from '../../plane1-runtime-guard/src/index.ts';
-import { GuardedByosRuntimeBridge } from '../src/bridges.ts';
+import {
+  GuardedByosRuntimeBridge,
+  signChannelAuthToken,
+} from '../src/bridges.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const STUBBORN_TREE_CLI = path.resolve(__dirname, './fixtures/stubborn-tree-cli.mjs');
@@ -48,32 +51,42 @@ function createTempDir(prefix: string): string {
   return dir;
 }
 
-function createValidAgyAuth(sessionId = 'sess_int_01'): ChannelAuthorizationContext {
+const TEST_TOKEN_HMAC_SECRET = 'opcorbit_integration_auth_hmac_secret_v1';
+
+function createValidAgyAuth(
+  sessionId = 'sess_int_01',
+  epochs: { readonly policyEpoch: number; readonly controlEpoch: number } = {
+    policyEpoch: 1,
+    controlEpoch: 1,
+  },
+): ChannelAuthorizationContext {
   const now = Date.now();
+  const unsignedToken = {
+    tokenId: `tok_${sessionId}`,
+    tenantId: 'tenant_int',
+    actorId: 'actor_int',
+    actorRole: 'operator' as const,
+    sessionId,
+    allowedProvider: 'agy' as const,
+    policyEpoch: epochs.policyEpoch,
+    controlEpoch: epochs.controlEpoch,
+    issuedAt: new Date(now - 5_000).toISOString(),
+    expiresAt: new Date(now + 60_000).toISOString(),
+  };
   return {
     authToken: {
-      tokenId: `tok_${sessionId}`,
-      tenantId: 'tenant_int',
-      actorId: 'actor_int',
-      actorRole: 'operator',
-      sessionId,
-      allowedProvider: 'agy',
-      policyEpoch: 1,
-      controlEpoch: 1,
-      issuedAt: new Date(now - 5_000).toISOString(),
-      expiresAt: new Date(now + 60_000).toISOString(),
+      ...unsignedToken,
+      signature: signChannelAuthToken(unsignedToken, TEST_TOKEN_HMAC_SECRET),
     },
     policyDecision: {
       allowed: true,
       allowedProvider: 'agy',
       action: 'execute_turn',
-      policyEpoch: 1,
-      controlEpoch: 1,
+      policyEpoch: epochs.policyEpoch,
+      controlEpoch: epochs.controlEpoch,
       switchModelVerified: true,
       actorRole: 'operator',
     },
-    currentPolicyEpoch: 1,
-    currentControlEpoch: 1,
   };
 }
 
@@ -103,7 +116,16 @@ describe('Scenario 1 · W1-A × W1-B: BYOS Drivers + Quota/Velocity Guard + 3p S
       processGroupController: bridge.createProcessGroupController(),
       bucketLock: bridge.createBucketLockAdapter('reject'),
     })
-      .register(new AgyByosDriver({ binaryPath: SPAWN_SENTINEL_CLI }))
+      .register(
+        new AgyByosDriver({
+          binaryPath: SPAWN_SENTINEL_CLI,
+          policyEpochProvider: bridge.createPolicyEpochProvider(),
+          tokenSignatureVerifier: bridge.createTokenSignatureVerifier(
+            TEST_TOKEN_HMAC_SECRET,
+          ),
+          strictConstructorAuth: true,
+        }),
+      )
       .register(new CodexByosDriver({ binaryPath: MOCK_CODEX_CLI }))
       .register(new GrokByosDriver({ binaryPath: SPAWN_SENTINEL_CLI }));
 
@@ -198,7 +220,16 @@ describe('Scenario 1 · W1-A × W1-B: BYOS Drivers + Quota/Velocity Guard + 3p S
     const registry = new ByosDriverRegistry({
       processGroupController: bridge.createProcessGroupController(),
       bucketLock: bridge.createBucketLockAdapter('reject'),
-    }).register(new AgyByosDriver({ binaryPath: STUBBORN_TREE_CLI }));
+    }).register(
+      new AgyByosDriver({
+        binaryPath: STUBBORN_TREE_CLI,
+        policyEpochProvider: bridge.createPolicyEpochProvider(),
+        tokenSignatureVerifier: bridge.createTokenSignatureVerifier(
+          TEST_TOKEN_HMAC_SECRET,
+        ),
+        strictConstructorAuth: true,
+      }),
+    );
 
     // Launch first 3p turn that runs for 350ms
     const firstTurnPromise = collectAll(
@@ -269,7 +300,17 @@ describe('Scenario 1 · W1-A × W1-B: BYOS Drivers + Quota/Velocity Guard + 3p S
       processGroupController: bridge.createProcessGroupController({
         gracePeriodMs: 200,
       }),
-    }).register(new AgyByosDriver({ binaryPath: STUBBORN_TREE_CLI }));
+      bucketLock: bridge.createBucketLockAdapter('reject'),
+    }).register(
+      new AgyByosDriver({
+        binaryPath: STUBBORN_TREE_CLI,
+        policyEpochProvider: bridge.createPolicyEpochProvider(),
+        tokenSignatureVerifier: bridge.createTokenSignatureVerifier(
+          TEST_TOKEN_HMAC_SECRET,
+        ),
+        strictConstructorAuth: true,
+      }),
+    );
 
     const sessionId = 'sess_stubborn_tree_001';
     const sessionFence = bridge.createSessionFenceAdapter(sessionId);
@@ -359,13 +400,107 @@ describe('Scenario 1 · W1-A × W1-B: BYOS Drivers + Quota/Velocity Guard + 3p S
           sessionId,
           prompt: `MARKER_FILE:${resumeMarkerFile}`,
           model: 'gemini-4-neon',
-          authContext: createValidAgyAuth(sessionId),
+          authContext: createValidAgyAuth(sessionId, bridge.getCurrentEpochs()),
           sessionFence: bridge.createSessionFenceAdapter(sessionId),
         }),
       ),
     ).rejects.toMatchObject({ code: 'ERR_SESSION_FENCE_REVOKED' });
 
     expect(fs.existsSync(resumeMarkerFile)).toBe(false);
+  });
+
+  it('Omission-Slot regression: deterministically releases 3p SerialBucketMutex lease on force-kill/error (zero deadlock) and rejects forged agy token', async () => {
+    const serialMutex = new SerialBucketMutex();
+    const quotaGuard = new QuotaVelocityGuard({ serialMutex });
+    const bridge = new GuardedByosRuntimeBridge({ quotaGuard, serialMutex });
+
+    const registry = new ByosDriverRegistry({
+      processGroupController: bridge.createProcessGroupController({
+        gracePeriodMs: 150,
+      }),
+      bucketLock: bridge.createBucketLockAdapter('reject'),
+    }).register(
+      new AgyByosDriver({
+        binaryPath: STUBBORN_TREE_CLI,
+        policyEpochProvider: bridge.createPolicyEpochProvider(),
+        tokenSignatureVerifier: bridge.createTokenSignatureVerifier(
+          TEST_TOKEN_HMAC_SECRET,
+        ),
+        strictConstructorAuth: true,
+      }),
+    );
+
+    // 1. Forged signature is blocked before acquiring 3p lock or spawning
+    const forgedAuth = createValidAgyAuth('sess_forged', bridge.getCurrentEpochs());
+    await expect(
+      collectAll(
+        registry.runTurn('agy', {
+          runId: 'run_forged_3p',
+          prompt: 'SLEEP_MS:10',
+          model: 'claude-opus-5-5',
+          authContext: {
+            ...forgedAuth,
+            authToken: { ...forgedAuth.authToken, signature: 'f'.repeat(64) },
+          },
+        }),
+      ),
+    ).rejects.toMatchObject({ code: 'ERR_CHANNEL_TOKEN_INVALID' });
+    expect(serialMutex.getState('3p').locked).toBe(false);
+
+    // 2. Force-killed 3p stubborn tree MUST release 3p lease in finally (zero deadlock)
+    const sessionId = 'sess_3p_force_killed';
+    const dispatched = bridge.evaluateQuotaAndDispatch({
+      registry,
+      driverId: 'agy',
+      providerFamily: '3p',
+      request: {
+        runId: 'run_3p_kill_release',
+        prompt: 'SCENARIO:spawn_stubborn_tree',
+        model: 'claude-opus-5-5',
+        authContext: createValidAgyAuth(sessionId, bridge.getCurrentEpochs()),
+        sessionFence: bridge.createSessionFenceAdapter(sessionId),
+      },
+    });
+    expect(dispatched.allowed).toBe(true);
+    if (!dispatched.allowed) throw new Error('expected allowed');
+
+    let killErr: unknown = null;
+    try {
+      for await (const ev of dispatched.stream) {
+        if (ev.type === 'text_delta') {
+          expect(serialMutex.getState('3p').locked).toBe(true);
+          const active = bridge.getActiveProcesses()[0]!;
+          await bridge.revokeAndKillProcessGroup(active, 'c01_revocation', {
+            sessionIdOverride: sessionId,
+            gracePeriodMs: 120,
+          });
+        }
+      }
+    } catch (err) {
+      killErr = err;
+    }
+
+    expect(killErr).toBeTruthy();
+    // 3p lock MUST be released with zero deadlock!
+    expect(serialMutex.getState('3p').locked).toBe(false);
+
+    // Immediate fresh 3p turn MUST acquire and succeed cleanly
+    const freshAfterKill = bridge.evaluateQuotaAndDispatch({
+      registry,
+      driverId: 'agy',
+      providerFamily: '3p',
+      request: {
+        runId: 'run_3p_after_kill_ok',
+        prompt: 'SLEEP_MS:15',
+        model: 'claude-opus-5-5',
+        authContext: createValidAgyAuth('sess_3p_fresh_ok', bridge.getCurrentEpochs()),
+      },
+    });
+    expect(freshAfterKill.allowed).toBe(true);
+    if (!freshAfterKill.allowed) throw new Error('expected allowed');
+    const okEvents = await collectAll(freshAfterKill.stream);
+    expect(okEvents.some((e) => e.type === 'turn_completed')).toBe(true);
+    expect(serialMutex.getState('3p').locked).toBe(false);
   });
 
   it('hard-blocks third-party models on grok (claude-opus-5-6, gpt-6.3-astra, extraArgs injection) with 100% zero spawn', async () => {

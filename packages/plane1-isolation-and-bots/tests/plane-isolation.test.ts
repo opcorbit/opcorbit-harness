@@ -240,4 +240,83 @@ describe('R4-01 Plane 1 vs Plane 2 Compile-Time Physical Isolation Gate', () => 
     expect(cli.exitCode).toBe(2);
     expect(cli.stderr).toContain('does not exist');
   });
+
+  it('P0-2 regression: intercepts createRequire aliases, new Function/eval dynamic loaders, non-literal dynamic import(), and tsconfig paths (@plane1/*)', () => {
+    const root = createTempPlane2Tree();
+
+    // Create tsconfig.json with @plane1/* alias pointing into packages/plane1-*
+    fs.writeFileSync(
+      path.join(root, 'tsconfig.json'),
+      JSON.stringify(
+        {
+          compilerOptions: {
+            baseUrl: '.',
+            paths: {
+              '@plane1/*': ['packages/plane1-*'],
+            },
+          },
+        },
+        null,
+        2,
+      ),
+      'utf8',
+    );
+
+    const bypassFile = path.join(root, 'plane2', 'src', 'api', 'bypass-attempts.ts');
+    fs.writeFileSync(
+      bypassFile,
+      [
+        "import { createRequire as makeReq } from 'node:module';",
+        "import { bootDriver } from '@plane1/byos-drivers/src/index';",
+        'const customReq = makeReq(import.meta.url);',
+        "export const a = customReq('@opcorbit/plane1-runtime-guard');",
+        "export const b = new Function(\"return import('@opcorbit/plane1-browser-ops')\")();",
+        "const dynTarget = '@opcorbit/' + 'plane1-git-worktree';",
+        'export const c = import(dynTarget);',
+        'export const d = bootDriver;',
+      ].join('\n') + '\n',
+      'utf8',
+    );
+
+    const report = new PlaneIsolationVerifier().verify({
+      rootDir: root,
+      scanDirs: ['plane2'],
+    });
+
+    expect(report.passed).toBe(false);
+    expect(report.violations.length).toBeGreaterThanOrEqual(4);
+    expect(report.violations.some((v) => v.specifier === '@plane1/byos-drivers/src/index')).toBe(
+      true,
+    );
+    expect(
+      report.violations.some(
+        (v) => v.kind === 'create_require' && v.specifier === '@opcorbit/plane1-runtime-guard',
+      ),
+    ).toBe(true);
+    expect(
+      report.violations.some(
+        (v) => v.kind === 'eval_or_function' && v.specifier === '@opcorbit/plane1-browser-ops',
+      ),
+    ).toBe(true);
+    expect(
+      report.violations.some(
+        (v) => v.kind === 'dynamic_import' && v.specifier === '@opcorbit/plane1-git-worktree',
+      ),
+    ).toBe(true);
+
+    // Also verify CLI with explicit --tsconfig flag catches all bypasses and exits 1
+    const cli = runVerifyPlaneIsolationCli([
+      '--root',
+      root,
+      '--tsconfig',
+      'tsconfig.json',
+      '--scan',
+      'plane2',
+    ]);
+    expect(cli.exitCode).toBe(1);
+    expect(cli.stderr).toContain('@plane1/byos-drivers/src/index');
+    expect(cli.stderr).toContain('@opcorbit/plane1-runtime-guard');
+    expect(cli.stderr).toContain('@opcorbit/plane1-browser-ops');
+    expect(cli.stderr).toContain('@opcorbit/plane1-git-worktree');
+  });
 });

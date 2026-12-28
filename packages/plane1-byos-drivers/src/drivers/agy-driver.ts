@@ -30,9 +30,11 @@ import {
   type CliVersionSpec,
   type DriverCapabilities,
   type DriverHealthCheckResult,
+  type PolicyEpochProvider,
   type ProbeCapabilitiesOptions,
   type ProcessGroupController,
   type ReasoningEffort,
+  type TokenSignatureVerifier,
 } from '../types';
 
 export const AGY_DEFAULT_MODEL = 'gemini-4-neon' as const;
@@ -210,6 +212,21 @@ export interface AgyDriverOptions {
   readonly processGroupController?: ProcessGroupController;
   readonly bucketLock?: BucketConcurrencyLock;
   readonly requireBucketLockFor3p?: boolean;
+  /**
+   * Authoritative server-side policy/control epoch source. Mandatory for every
+   * `runTurn` / `resumeTurn` execution (fail-closed when absent).
+   */
+  readonly policyEpochProvider?: PolicyEpochProvider;
+  /**
+   * Authoritative cryptographic verifier for `ChannelAuthToken.signature`.
+   * Mandatory for every `runTurn` / `resumeTurn` execution (fail-closed when absent).
+   */
+  readonly tokenSignatureVerifier?: TokenSignatureVerifier;
+  /**
+   * When true, constructor immediately throws `ERR_CHANNEL_AUTH_REQUIRED` if
+   * `policyEpochProvider` or `tokenSignatureVerifier` is omitted.
+   */
+  readonly strictConstructorAuth?: boolean;
 }
 
 interface ParsedAgyStreamFrame {
@@ -468,6 +485,8 @@ export class AgyByosDriver implements ByosDriver {
   private readonly processGroupController: ProcessGroupController;
   private readonly bucketLock?: BucketConcurrencyLock;
   private readonly requireBucketLockFor3p: boolean;
+  private readonly policyEpochProvider?: PolicyEpochProvider;
+  private readonly tokenSignatureVerifier?: TokenSignatureVerifier;
   private readonly activeAbortHandlers = new Map<
     string,
     (reason: string) => Promise<void>
@@ -483,6 +502,20 @@ export class AgyByosDriver implements ByosDriver {
       options?.processGroupController ?? new DefaultProcessGroupController();
     this.bucketLock = options?.bucketLock;
     this.requireBucketLockFor3p = options?.requireBucketLockFor3p ?? false;
+    this.policyEpochProvider = options?.policyEpochProvider;
+    this.tokenSignatureVerifier = options?.tokenSignatureVerifier;
+
+    if (
+      options?.strictConstructorAuth === true &&
+      (typeof this.policyEpochProvider !== 'function' ||
+        typeof this.tokenSignatureVerifier !== 'function')
+    ) {
+      throw new ByosDriverError(
+        'ERR_CHANNEL_AUTH_REQUIRED',
+        'AgyByosDriver requires authoritative policyEpochProvider and tokenSignatureVerifier',
+        { driverId: 'agy', httpStatus: 401 },
+      );
+    }
   }
 
   async probeCapabilities(
@@ -602,6 +635,8 @@ export class AgyByosDriver implements ByosDriver {
     validateChannelAuthorization({
       requiredProvider: 'agy',
       authContext: request.authContext,
+      policyEpochProvider: this.policyEpochProvider,
+      tokenSignatureVerifier: this.tokenSignatureVerifier,
       requestedModel: resolved.modelId,
     });
 
