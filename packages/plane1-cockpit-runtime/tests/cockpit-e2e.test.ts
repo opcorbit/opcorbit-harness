@@ -254,19 +254,30 @@ describe('Plane 1 Real Chromium Cockpit E2E (Plane1RuntimeServer + HttpCockpitAd
     const context = await browser.newContext({
       viewport: { width: 1440, height: 900 },
     });
-    // Out-of-band host bridge injection (mirrors Tauri IPC preload; never embedded in GET / HTML)
+    // Out-of-band host bridge injection (mirrors Tauri IPC preload; never embedded in GET / HTML).
+    // High-risk human confirmation token is strictly separated on its own confirmation bridge.
     await context.addInitScript(
       ({ sessionToken, humanConfirmToken }) => {
         (
           window as unknown as {
             __OPCORBIT_PLANE1_HOST_BRIDGE__: {
               getSessionToken: () => string;
-              getHumanConfirmToken: () => string;
+            };
+            __OPCORBIT_PLANE1_HUMAN_CONFIRM_BRIDGE__: {
+              requestHumanConfirmToken: () => string;
             };
           }
         ).__OPCORBIT_PLANE1_HOST_BRIDGE__ = {
           getSessionToken: () => sessionToken,
-          getHumanConfirmToken: () => humanConfirmToken,
+        };
+        (
+          window as unknown as {
+            __OPCORBIT_PLANE1_HUMAN_CONFIRM_BRIDGE__: {
+              requestHumanConfirmToken: () => string;
+            };
+          }
+        ).__OPCORBIT_PLANE1_HUMAN_CONFIRM_BRIDGE__ = {
+          requestHumanConfirmToken: () => humanConfirmToken,
         };
       },
       {

@@ -108,6 +108,7 @@ export class GuardedByosRuntimeBridge {
     string,
     Promise<ProcessGroupTerminationReport>
   >();
+  private readonly terminatingRunIds = new Set<string>();
   private readonly revokeListenersBySession = new Map<
     string,
     Set<(snapshot: SessionFenceSnapshot) => void>
@@ -166,8 +167,21 @@ export class GuardedByosRuntimeBridge {
 
   /**
    * Deterministically releases any tracked `3p` `SerialBucketLease` for `runId` (idempotent).
+   * While a process-group termination is actively in flight (`terminatingRunIds.has(runId)`),
+   * early caller/stream releases are deferred until termination completes so the `3p` serial
+   * lock can never reopen before child processes are confirmed dead.
    */
-  releaseRunLease(runId: string, reason = 'bridge_finally_release'): boolean {
+  releaseRunLease(
+    runId: string,
+    reason = 'bridge_finally_release',
+    options?: { readonly forceDuringTermination?: boolean },
+  ): boolean {
+    if (
+      !options?.forceDuringTermination &&
+      this.terminatingRunIds.has(runId)
+    ) {
+      return false;
+    }
     const lease = this.activeLeasesByRunId.get(runId);
     if (!lease) return false;
     this.activeLeasesByRunId.delete(runId);
@@ -288,6 +302,7 @@ export class GuardedByosRuntimeBridge {
               await existing;
               return;
             }
+            this.terminatingRunIds.add(params.runId);
             const task = (async (): Promise<ProcessGroupTerminationReport> => {
               try {
                 const raw = await terminateProcessGroup(params.pgid, {
@@ -303,8 +318,11 @@ export class GuardedByosRuntimeBridge {
                 this.terminationReports.push(full);
                 return full;
               } finally {
+                this.terminatingRunIds.delete(params.runId);
                 this.activeProcesses.delete(params.runId);
-                this.releaseRunLease(params.runId, 'process_group_terminated');
+                this.releaseRunLease(params.runId, 'process_group_terminated', {
+                  forceDuringTermination: true,
+                });
               }
             })();
             this.inFlightTerminations.set(params.runId, task);
@@ -352,49 +370,52 @@ export class GuardedByosRuntimeBridge {
       options?.sessionIdOverride ?? record.sessionId ?? `run:${record.runId}`;
     this.policyEpoch += 1;
 
+    this.terminatingRunIds.add(record.runId);
     const task = (async (): Promise<ProcessGroupTerminationReport> => {
-      const fencedRecord = await this.sessionFenceRegistry.fenceSession({
-        sessionId: effectiveSessionId,
-        policyEpoch: this.policyEpoch,
-        reason,
-        runId: record.runId,
-        pgid: record.pgid,
-      });
-
-      const snapshot: SessionFenceSnapshot = {
-        sessionId: effectiveSessionId,
-        fenceEpoch: this.policyEpoch,
-        revoked: true,
-        reason,
-      };
-      const listeners = this.revokeListenersBySession.get(effectiveSessionId);
-      if (listeners) {
-        for (const listener of listeners) {
-          listener(snapshot);
-        }
-      }
-
-      let rawReport: ProcessGroupTerminationReport;
       try {
-        rawReport = await terminateProcessGroup(record.pgid, {
+        const fencedRecord = await this.sessionFenceRegistry.fenceSession({
+          sessionId: effectiveSessionId,
+          policyEpoch: this.policyEpoch,
+          reason,
+          runId: record.runId,
+          pgid: record.pgid,
+        });
+
+        const snapshot: SessionFenceSnapshot = {
+          sessionId: effectiveSessionId,
+          fenceEpoch: this.policyEpoch,
+          revoked: true,
+          reason,
+        };
+        const listeners = this.revokeListenersBySession.get(effectiveSessionId);
+        if (listeners) {
+          for (const listener of listeners) {
+            listener(snapshot);
+          }
+        }
+
+        const rawReport = await terminateProcessGroup(record.pgid, {
           gracePeriodMs: options?.gracePeriodMs ?? 250,
           maxTotalSlaMs: MAX_KILL_SLA_MS,
           reason,
           verifyPids: options?.verifyPids,
         });
-      } finally {
-        this.activeProcesses.delete(record.runId);
-        this.releaseRunLease(record.runId, `terminated:${reason}`);
-      }
 
-      const fullReport: ProcessGroupTerminationReport = {
-        ...rawReport,
-        runId: record.runId,
-        sessionId: effectiveSessionId,
-        fencedRecord,
-      };
-      this.terminationReports.push(fullReport);
-      return fullReport;
+        const fullReport: ProcessGroupTerminationReport = {
+          ...rawReport,
+          runId: record.runId,
+          sessionId: effectiveSessionId,
+          fencedRecord,
+        };
+        this.terminationReports.push(fullReport);
+        return fullReport;
+      } finally {
+        this.terminatingRunIds.delete(record.runId);
+        this.activeProcesses.delete(record.runId);
+        this.releaseRunLease(record.runId, `terminated:${reason}`, {
+          forceDuringTermination: true,
+        });
+      }
     })();
 
     this.inFlightTerminations.set(record.runId, task);

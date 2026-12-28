@@ -3,6 +3,7 @@ import { ScrollView, StyleSheet, Text, View } from 'react-native';
 import { useRouter } from 'expo-router';
 import { OfflineGuardBanner } from '../../src/components/OfflineGuardBanner';
 import {
+  ActionButton,
   Badge,
   Card,
   DetailRow,
@@ -10,8 +11,9 @@ import {
   type BadgeTone,
 } from '../../src/components/UiPrimitives';
 import type { WorkNodeRecord } from '../../src/data/synthetic-fixtures';
+import { MIN_BODY_FONT_PT } from '../../src/runtime/commute-remote-store';
 import { useMobileApp } from '../../src/runtime/state';
-import { RADIUS, SPACING, TABULAR_NUMS } from '../../src/theme/quiet-v4';
+import { MIN_TAP_TARGET, RADIUS, SPACING, TABULAR_NUMS } from '../../src/theme/quiet-v4';
 
 const STATUS_META: Record<
   WorkNodeRecord['status'],
@@ -31,7 +33,14 @@ const STATUS_META: Record<
 
 export default function WorkboardScreen() {
   const router = useRouter();
-  const { palette, workNodes, offlineGuard, revokedNotice } = useMobileApp();
+  const {
+    palette,
+    workNodes,
+    commuteSnapshot,
+    offlineGuard,
+    rehydrateFromServer,
+    revokedNotice,
+  } = useMobileApp();
 
   const totalBudgetCents = workNodes.reduce(
     (sum, node) => sum + node.budgetCapCents,
@@ -46,23 +55,42 @@ export default function WorkboardScreen() {
           { backgroundColor: palette.bg, borderBottomColor: palette.line },
         ]}
       >
-        <View>
+        <View style={{ flex: 1 }}>
           <Text style={[styles.title, { color: palette.fg }]}>
-            工作看板 · S1 单活 DAG
+            跑着的任务 · 后台执行状态
           </Text>
           <Text style={[styles.sub, { color: palette.mut }]}>
-            单层无递归 · 上限 8 节点 · 全局 1 活跃执行槽
+            单活槽位 S1 · 活跃 {commuteSnapshot.runningCount} 项 · 触控 ≥44pt / 正文 ≥16pt
           </Text>
         </View>
-        <Badge label="maxActiveSlots=1" tone="primary" />
+        <Badge
+          label={revokedNotice ? '运行 0' : `活跃 ${commuteSnapshot.runningCount}`}
+          tone={revokedNotice ? 'neutral' : 'primary'}
+        />
       </View>
 
       <ScrollView contentContainerStyle={styles.scrollContent}>
-        <OfflineGuardBanner />
+        <OfflineGuardBanner showControls />
         <RevokedScreenGuard onReverify={() => router.push('/login')} />
 
         {!revokedNotice && (
           <>
+            <View style={styles.quickBar}>
+              <ActionButton
+                label="从服务端重读任务状态"
+                variant="secondary"
+                onPress={() => {
+                  void rehydrateFromServer();
+                }}
+                style={{ flex: 1, minHeight: MIN_TAP_TARGET }}
+              />
+              <ActionButton
+                label="身份 / 撤权"
+                variant="ghost"
+                onPress={() => router.push('/login')}
+                style={{ minHeight: MIN_TAP_TARGET }}
+              />
+            </View>
             <Card
               title="版本与预算总览（SYNTH-ALPHA）"
               subtitle="所有写操作受 If-Match 与租约围栏保护"
@@ -149,6 +177,12 @@ const styles = StyleSheet.create({
   title: { fontSize: 17, fontWeight: '700' },
   sub: { fontSize: 12, marginTop: 2 },
   scrollContent: { padding: SPACING.lg, paddingBottom: 28 },
+  quickBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: SPACING.sm,
+    marginBottom: SPACING.md,
+  },
   nodeCard: {
     borderWidth: 1,
     borderRadius: RADIUS.lg,
@@ -162,12 +196,12 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     gap: 8,
   },
-  nodeIndex: { fontSize: 12, fontWeight: '700' },
-  nodeTitle: { fontSize: 14, fontWeight: '600', lineHeight: 20 },
+  nodeIndex: { fontSize: 13, fontWeight: '700' },
+  nodeTitle: { fontSize: MIN_BODY_FONT_PT, fontWeight: '600', lineHeight: 24 },
   nodeFooter: {
     flexDirection: 'row',
     justifyContent: 'space-between',
     marginTop: 4,
   },
-  nodeMeta: { fontSize: 12 },
+  nodeMeta: { fontSize: 13 },
 });

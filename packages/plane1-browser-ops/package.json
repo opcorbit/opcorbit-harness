@@ -32,6 +32,13 @@
     "typecheck": "PATH=\"./node_modules/.bin:../../node_modules/.bin:$PATH\" tsc -p tsconfig.json --noEmit",
     "test": "PATH=\"./node_modules/.bin:../../node_modules/.bin:$PATH\" vitest run --config vitest.config.ts"
   },
+  "devDependencies": {
+    "@types/node": "24.19.5",
+    "playwright": "1.66.1",
+    "typescript": "5.9.3",
+    "vitest": "4.1.12",
+    "zod": "4.6.7"
+  },
   "peerDependencies": {
     "playwright": "^1.66.0",
     "zod": "^4.6.0"

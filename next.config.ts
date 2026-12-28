@@ -1,8 +1,21 @@
 import type { NextConfig } from 'next';
 
+const isCommercialProfile = process.env.OPCORBIT_BUILD_PROFILE === 'commercial';
+
 const nextConfig: NextConfig = {
   reactStrictMode: true,
   poweredByHeader: false,
+  experimental: {
+    externalDir: true,
+  },
+  ...(isCommercialProfile
+    ? {}
+    : {
+        transpilePackages: [
+          '@opcorbit/plane1-cockpit-ui',
+          '@opcorbit/plane1-cockpit-runtime',
+        ],
+      }),
   async headers() {
     return [
       {

@@ -40,10 +40,10 @@ export default function InboxScreen() {
       >
         <View style={styles.titleBlock}>
           <Text style={[styles.title, { color: palette.fg }]}>
-            收件箱 · 审批与失效通知
+            待拍板 · 30秒通勤遥控
           </Text>
           <Text style={[styles.sub, { color: palette.mut }]}>
-            已读（/read）绝不代签 · 正式审批须经两段确认与服务端回执
+            已读（/read）绝不代签 · 审批须经两段确认与服务端持久化回执
           </Text>
         </View>
         <Badge

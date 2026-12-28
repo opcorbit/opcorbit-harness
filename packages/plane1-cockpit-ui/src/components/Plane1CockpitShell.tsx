@@ -60,6 +60,8 @@ export interface Plane1CockpitShellProps {
   executionMode: ExecutionMode;
   theme?: CockpitThemeMode;
   platform?: ShortcutPlatform;
+  /** Whether to render the built-in top BYOS banner (default true; hosts that render their own outer pinned 54-char bar may pass false). */
+  showTopBanner?: boolean;
   topBannerExtraSlot?: ReactNode;
   focusMode?: boolean;
   defaultFocusMode?: boolean;
@@ -103,6 +105,7 @@ export function Plane1CockpitShell({
   executionMode,
   theme = 'system',
   platform: explicitPlatform,
+  showTopBanner = true,
   topBannerExtraSlot,
   focusMode: controlledFocusMode,
   defaultFocusMode = false,
@@ -366,12 +369,14 @@ export function Plane1CockpitShell({
       data-focus-mode={focusMode ? 'true' : 'false'}
       data-testid="plane1-cockpit-shell"
     >
-      {/* Independent Non-Scrolling Top BYOS Boundary Banner Slot (Always Visible) */}
-      <ByosBoundaryBanner
-        executionMode={executionMode}
-        onRequestModeChange={adapter.onRequestExecutionModeChange}
-        extraSlot={topBannerExtraSlot}
-      />
+      {/* Independent Non-Scrolling Top BYOS Boundary Banner Slot (Always Visible when enabled) */}
+      {showTopBanner && (
+        <ByosBoundaryBanner
+          executionMode={executionMode}
+          onRequestModeChange={adapter.onRequestExecutionModeChange}
+          extraSlot={topBannerExtraSlot}
+        />
+      )}
 
       {/* Three-Zone Workspace */}
       <div className="p1-workspace">

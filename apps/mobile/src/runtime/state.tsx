@@ -50,6 +50,12 @@ import {
   type MobileDraftsState,
   type MobileSessionSnapshot,
 } from './session-controller';
+import {
+  CommuteRemoteStore,
+  type CommuteRemoteSnapshot,
+  type CommuteTabId,
+  type ParsedCommuteDeepLink,
+} from './commute-remote-store';
 import { getQuietV4Palette, type QuietV4Palette } from '../theme/quiet-v4';
 
 export interface MobileAppContextValue {
@@ -119,6 +125,10 @@ export interface MobileAppContextValue {
   lastLifecycleEvent: string;
   lastActionFeedback: string | null;
   clearActionFeedback: () => void;
+  /** R2-04 3-Tab iOS Commute Remote ViewModel snapshot & controls */
+  commuteSnapshot: CommuteRemoteSnapshot;
+  setCommuteActiveTab: (tab: CommuteTabId) => void;
+  applyCommuteDeepLink: (rawUrl: string) => ParsedCommuteDeepLink;
 }
 
 const MobileAppContext = createContext<MobileAppContextValue | null>(null);
@@ -156,19 +166,33 @@ export function MobileAppProvider({ children }: { children: ReactNode }) {
   const [sessionSnap, setSessionSnap] = useState<MobileSessionSnapshot>(() =>
     controller.getSnapshot(),
   );
+  const commuteStoreRef = useRef<CommuteRemoteStore | null>(null);
+  if (!commuteStoreRef.current) {
+    commuteStoreRef.current = new CommuteRemoteStore(controller.getSnapshot());
+  }
+  const commuteStore = commuteStoreRef.current;
+  const [commuteSnapshot, setCommuteSnapshot] =
+    useState<CommuteRemoteSnapshot>(() => commuteStore.getSnapshot());
   const [lastPermissionCheck, setLastPermissionCheck] =
     useState<PermissionCheckResult | null>(null);
 
-  // Keep React state strictly synchronized with atomic session controller
+  // Keep React state & R2-04 CommuteRemoteStore strictly synchronized with atomic session controller
   useEffect(() => {
-    setSessionSnap(controller.getSnapshot());
-    const unsub = controller.subscribe((next) => {
+    const initial = controller.getSnapshot();
+    setSessionSnap(initial);
+    setCommuteSnapshot(commuteStore.syncFromSession(initial));
+    const unsubSession = controller.subscribe((next) => {
       setSessionSnap(next);
+      commuteStore.syncFromSession(next);
+    });
+    const unsubCommute = commuteStore.subscribe(() => {
+      setCommuteSnapshot(commuteStore.getSnapshot());
     });
     return () => {
-      unsub();
+      unsubSession();
+      unsubCommute();
     };
-  }, [controller]);
+  }, [controller, commuteStore]);
 
   // Seed scoped cache for active tenant/opportunity when not revoked
   useEffect(() => {
@@ -468,6 +492,20 @@ export function MobileAppProvider({ children }: { children: ReactNode }) {
     controller.clearActionFeedback();
   }, [controller]);
 
+  const setCommuteActiveTab = useCallback(
+    (tab: CommuteTabId) => {
+      commuteStore.setActiveTab(tab);
+    },
+    [commuteStore],
+  );
+
+  const applyCommuteDeepLink = useCallback(
+    (rawUrl: string): ParsedCommuteDeepLink => {
+      return commuteStore.handleDeepLink(rawUrl);
+    },
+    [commuteStore],
+  );
+
   const value = useMemo<MobileAppContextValue>(
     () => ({
       palette,
@@ -516,6 +554,9 @@ export function MobileAppProvider({ children }: { children: ReactNode }) {
       lastLifecycleEvent: sessionSnap.lastLifecycleEvent,
       lastActionFeedback: sessionSnap.lastActionFeedback,
       clearActionFeedback,
+      commuteSnapshot,
+      setCommuteActiveTab,
+      applyCommuteDeepLink,
     }),
     [
       palette,
@@ -542,6 +583,9 @@ export function MobileAppProvider({ children }: { children: ReactNode }) {
       lastPermissionCheck,
       checkOptionalPermission,
       clearActionFeedback,
+      commuteSnapshot,
+      setCommuteActiveTab,
+      applyCommuteDeepLink,
     ],
   );
 

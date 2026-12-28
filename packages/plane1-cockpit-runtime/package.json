@@ -26,12 +26,28 @@
     "./host": {
       "types": "./src/host-app.tsx",
       "import": "./src/host-app.tsx"
+    },
+    "./client-types": {
+      "types": "./src/client-types.ts",
+      "import": "./src/client-types.ts"
     }
   },
   "scripts": {
     "typecheck": "PATH=\"../../node_modules/.bin:$PATH\" tsc -p tsconfig.json --noEmit",
     "test": "PATH=\"../../node_modules/.bin:$PATH\" vitest run --config vitest.config.ts",
     "dev:host": "PATH=\"../../node_modules/.bin:$PATH\" tsx scripts/start-host.ts"
+  },
+  "devDependencies": {
+    "@types/node": "24.19.5",
+    "@types/react": "19.3.4",
+    "@types/react-dom": "19.3.0",
+    "esbuild": "0.28.2",
+    "lucide-react": "1.96.0",
+    "playwright": "1.66.1",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "typescript": "5.9.3",
+    "vitest": "4.1.12"
   },
   "peerDependencies": {
     "esbuild": ">=0.20.0",

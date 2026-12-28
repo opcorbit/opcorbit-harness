@@ -23,23 +23,29 @@ import type {
 import {
   PLANE1_HUMAN_CONFIRM_TOKEN_HEADER,
   PLANE1_SESSION_TOKEN_HEADER,
-  type Plane1BotsResponse,
   type Plane1BrowserPreviewResponse,
+  type Plane1ClientBotsResponse,
+  type Plane1ClientDecisionsResponse,
+  type Plane1ClientHealthResponse,
+  type Plane1ClientQuotaResponse,
+  type Plane1ClientTurnSsePayload,
   type Plane1CockpitClientState,
   type Plane1CockpitStateListener,
-  type Plane1DecisionsResponse,
   type Plane1DiffResponse,
+  type Plane1HumanConfirmProvider,
   type Plane1MessagesResponse,
-  type Plane1QuotaResponse,
-  type Plane1RuntimeHealthResponse,
-  type Plane1TurnSsePayload,
   type Plane1WorktreesResponse,
-} from './types.ts';
+} from './client-types.ts';
 
 export interface HttpCockpitAdapterOptions {
   readonly baseUrl: string;
   readonly sessionToken: string;
-  readonly humanConfirmToken?: string | null;
+  /**
+   * Independent high-risk human confirmation provider (e.g. Tauri IPC `confirm_human_action`
+   * or dedicated confirmation bridge). Strictly NEVER co-stored as a static string next to
+   * `sessionToken` on the adapter instance.
+   */
+  readonly requestHumanConfirmToken?: Plane1HumanConfirmProvider;
   readonly initialExecutionMode?: ExecutionMode;
   readonly initialBotId?: string | null;
   readonly initialWorktreeId?: string | null;
@@ -64,7 +70,7 @@ const DEFAULT_ENGINE_SELECTION: EngineSelection = {
 export class HttpCockpitAdapter implements CockpitAdapter {
   private readonly baseUrl: string;
   private readonly sessionToken: string;
-  private readonly humanConfirmToken: string | null;
+  private readonly requestHumanConfirmToken: Plane1HumanConfirmProvider | null;
   private readonly browserSessionId: string;
   private readonly defaultBrowserTargetUrl: string | null;
   private readonly fetchImpl: typeof fetch;
@@ -76,7 +82,7 @@ export class HttpCockpitAdapter implements CockpitAdapter {
   constructor(options: HttpCockpitAdapterOptions) {
     this.baseUrl = options.baseUrl.replace(/\/+$/, '');
     this.sessionToken = options.sessionToken;
-    this.humanConfirmToken = options.humanConfirmToken ?? null;
+    this.requestHumanConfirmToken = options.requestHumanConfirmToken ?? null;
     this.browserSessionId = options.browserSessionId ?? 'cockpit-browser-main';
     this.defaultBrowserTargetUrl = options.defaultBrowserTargetUrl ?? null;
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
@@ -212,11 +218,11 @@ export class HttpCockpitAdapter implements CockpitAdapter {
   async hydrateAll(): Promise<Plane1CockpitClientState> {
     const [healthRes, botsRes, quotaRes, worktreesRes, decisionsRes, previewRes] =
       await Promise.all([
-        this.fetchJson<Plane1RuntimeHealthResponse>('/api/plane1/health'),
-        this.fetchJson<Plane1BotsResponse>('/api/plane1/bots'),
-        this.fetchJson<Plane1QuotaResponse>('/api/plane1/quota'),
+        this.fetchJson<Plane1ClientHealthResponse>('/api/plane1/health'),
+        this.fetchJson<Plane1ClientBotsResponse>('/api/plane1/bots'),
+        this.fetchJson<Plane1ClientQuotaResponse>('/api/plane1/quota'),
         this.fetchJson<Plane1WorktreesResponse>('/api/plane1/worktrees'),
-        this.fetchJson<Plane1DecisionsResponse>('/api/plane1/decisions'),
+        this.fetchJson<Plane1ClientDecisionsResponse>('/api/plane1/decisions'),
         this.fetchJson<Plane1BrowserPreviewResponse>(
           `/api/plane1/browser-ops/${encodeURIComponent(this.browserSessionId)}/preview`,
         ),
@@ -288,7 +294,7 @@ export class HttpCockpitAdapter implements CockpitAdapter {
   }
 
   async refreshQuota(): Promise<void> {
-    const res = await this.fetchJson<Plane1QuotaResponse>(
+    const res = await this.fetchJson<Plane1ClientQuotaResponse>(
       '/api/plane1/quota?refresh=1',
     );
     if (res.ok) {
@@ -301,8 +307,8 @@ export class HttpCockpitAdapter implements CockpitAdapter {
 
   async refreshDecisions(): Promise<void> {
     const [decisionsRes, botsRes] = await Promise.all([
-      this.fetchJson<Plane1DecisionsResponse>('/api/plane1/decisions'),
-      this.fetchJson<Plane1BotsResponse>('/api/plane1/bots'),
+      this.fetchJson<Plane1ClientDecisionsResponse>('/api/plane1/decisions'),
+      this.fetchJson<Plane1ClientBotsResponse>('/api/plane1/bots'),
     ]);
     if (decisionsRes.ok) {
       this.setState({
@@ -348,7 +354,7 @@ export class HttpCockpitAdapter implements CockpitAdapter {
       this.fetchJson<Plane1MessagesResponse>(
         `/api/plane1/messages?botId=${encodeURIComponent(botId)}`,
       ),
-      this.fetchJson<Plane1DecisionsResponse>('/api/plane1/decisions'),
+      this.fetchJson<Plane1ClientDecisionsResponse>('/api/plane1/decisions'),
     ]);
     this.setState({
       activeBotId: botId,
@@ -506,15 +512,15 @@ export class HttpCockpitAdapter implements CockpitAdapter {
         if (eventName === 'turn_started' && typeof parsed.runId === 'string') {
           this.setState({ activeRunId: parsed.runId });
         } else if (eventName === 'byos') {
-          const sse = parsed as unknown as Plane1TurnSsePayload;
-          if (sse.event.type === 'text_delta') {
+          const sse = parsed as unknown as Plane1ClientTurnSsePayload;
+          if (sse.event.type === 'text_delta' && typeof sse.event.delta === 'string') {
             accumText += sse.event.delta;
             this.setState({
               messages: this.state.messages.map((m) =>
                 m.id === streamingMsgId ? { ...m, content: accumText } : m,
               ),
             });
-          } else if (sse.event.type === 'error') {
+          } else if (sse.event.type === 'error' && typeof sse.event.message === 'string') {
             this.setState({ errorMessage: sse.event.message });
           }
         } else if (eventName === 'turn_error' && typeof parsed.message === 'string') {
@@ -702,17 +708,34 @@ export class HttpCockpitAdapter implements CockpitAdapter {
   };
 
   onBrowserConfirmIrreversible = async (
-    _actionId: string,
+    actionId: string,
     approved: boolean,
   ): Promise<void> => {
     if (approved) {
+      const confirmToken = this.requestHumanConfirmToken
+        ? await this.requestHumanConfirmToken({
+            action: 'browser_irreversible',
+            actionId,
+            sessionId: this.browserSessionId,
+            summary:
+              this.state.browserOps?.pendingIrreversibleAction?.actionSummary ??
+              '不可逆受控浏览器动作',
+          })
+        : null;
+      if (!confirmToken || confirmToken.trim().length === 0) {
+        this.setState({
+          errorMessage: '未获得独立人工确认凭据，已拒绝签发不可逆浏览器确认回执。',
+        });
+        await this.refreshBrowserPreview();
+        return;
+      }
       await this.fetchJson(
         '/api/plane1/browser-ops/issue_confirmation_receipt',
         {
           method: 'POST',
-          extraHeaders: this.humanConfirmToken
-            ? { [PLANE1_HUMAN_CONFIRM_TOKEN_HEADER]: this.humanConfirmToken }
-            : undefined,
+          extraHeaders: {
+            [PLANE1_HUMAN_CONFIRM_TOKEN_HEADER]: confirmToken.trim(),
+          },
           body: {
             sessionId: this.browserSessionId,
             humanConfirmed: true,

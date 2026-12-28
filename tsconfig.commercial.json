@@ -1,0 +1,40 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "paths": {
+      "@contracts/*": ["./contracts/*"],
+      "@db/*": ["./db/*"],
+      "@fixtures/*": ["./fixtures/*"],
+      "@features/*": ["./features/*"],
+      "@/*": ["./src/*"]
+    }
+  },
+  "include": [
+    "next-env.d.ts",
+    "app/(auth)/**/*.ts",
+    "app/(auth)/**/*.tsx",
+    "app/(workspace)/**/*.ts",
+    "app/(workspace)/**/*.tsx",
+    "app/api/v1/**/*.ts",
+    "app/layout.tsx",
+    "contracts/**/*.ts",
+    "db/**/*.ts",
+    "src/**/*.ts",
+    "src/**/*.tsx",
+    "features/**/*.ts",
+    "features/**/*.tsx",
+    "fixtures/**/*.ts",
+    "eval/**/*.ts"
+  ],
+  "exclude": [
+    "node_modules",
+    ".next",
+    "dist",
+    "out",
+    "app/cockpit",
+    "app/api/plane1",
+    "packages",
+    "apps/desktop",
+    "apps/mobile"
+  ]
+}

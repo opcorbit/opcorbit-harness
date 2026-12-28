@@ -77,8 +77,32 @@ export interface SecurityCommandError {
   message: string;
 }
 
+export interface Plane1BootstrapPayload {
+  api_base_url: string;
+  session_token: string;
+  execution_mode: string;
+  browser_target_url: string;
+  runtime_pid: number | null;
+  allowed_origins: string[];
+}
+
+export interface HumanConfirmActionInput {
+  action: 'browser_irreversible' | 'pr_merge';
+  actionId: string;
+  summary: string;
+  operatorConfirmed: boolean;
+}
+
+export interface HumanConfirmTokenReceipt {
+  approved: boolean;
+  action: string;
+  action_id: string;
+  human_confirm_token: string;
+  issued_at_ms: number;
+}
+
 export const CONVERGED_DESKTOP_CSP =
-  "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; connect-src 'self' http://127.0.0.1:3000 http://127.0.0.1:3195 http://localhost:3000 http://localhost:3195 https:; object-src 'none'; media-src 'none'; frame-src 'none'; child-src 'none'; worker-src 'none'; manifest-src 'self'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'" as const;
+  "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' blob:; font-src 'self'; connect-src 'self' http://127.0.0.1:* http://localhost:* https:; object-src 'none'; media-src 'none'; frame-src 'none'; child-src 'none'; worker-src 'none'; manifest-src 'self'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'" as const;
 
 export const ALLOWED_BACKEND_PRESETS = [
   { label: '本机 127.0.0.1:3000', url: 'http://127.0.0.1:3000' },
@@ -526,6 +550,8 @@ export async function inspectCapabilities(): Promise<CapabilityAuditReport> {
       'save_verified_artifact',
       'reopen_and_verify_artifact',
       'inspect_capabilities',
+      'get_plane1_bootstrap',
+      'confirm_human_action',
     ],
     blocked_capabilities: [
       {
@@ -552,4 +578,118 @@ export async function inspectCapabilities(): Promise<CapabilityAuditReport> {
     arbitrary_shell_blocked: true,
     unrestricted_fs_blocked: true,
   };
+}
+
+interface DesktopPreviewWindowBridges {
+  __OPCORBIT_PLANE1_HOST_BRIDGE__?: {
+    getSessionToken: () => string;
+  };
+  __OPCORBIT_PLANE1_BOOTSTRAP_CONFIG__?: {
+    apiBaseUrl: string;
+    executionMode?: string;
+    browserTargetUrl?: string;
+  };
+  __OPCORBIT_PLANE1_HUMAN_CONFIRM_BRIDGE__?: {
+    requestHumanConfirmToken: (ctx: {
+      action: 'browser_irreversible' | 'pr_merge';
+      actionId: string;
+      summary: string;
+    }) => Promise<string | null> | string | null;
+  };
+}
+
+/**
+ * Fetches out-of-band Plane 1 loopback bootstrap (`api_base_url` + `session_token` ONLY).
+ * Strictly NEVER returns `human_confirm_token` and NEVER reads secrets from URL or static HTML.
+ */
+export async function getPlane1Bootstrap(): Promise<Plane1BootstrapPayload> {
+  if (isTauriRuntime()) {
+    return invoke<Plane1BootstrapPayload>('get_plane1_bootstrap');
+  }
+
+  if (typeof window !== 'undefined') {
+    const w = window as unknown as DesktopPreviewWindowBridges;
+    const cfg = w.__OPCORBIT_PLANE1_BOOTSTRAP_CONFIG__;
+    const token = w.__OPCORBIT_PLANE1_HOST_BRIDGE__?.getSessionToken?.()?.trim() ?? '';
+    if (cfg?.apiBaseUrl && token.length > 0) {
+      const check = validateBackendUrl(cfg.apiBaseUrl);
+      if (!check.ok) {
+        throw {
+          code: 'INVALID_RUNTIME_ORIGIN',
+          message: check.reason,
+        } satisfies SecurityCommandError;
+      }
+      return {
+        api_base_url: check.normalized,
+        session_token: token,
+        execution_mode: cfg.executionMode ?? 'byos_internal_self_use',
+        browser_target_url:
+          cfg.browserTargetUrl ??
+          `${check.normalized}/__local-browser-target?tag=desktop-live`,
+        runtime_pid: null,
+        allowed_origins: [
+          'tauri://localhost',
+          'http://tauri.localhost',
+          'http://127.0.0.1:*',
+          'http://localhost:*',
+        ],
+      };
+    }
+  }
+
+  throw {
+    code: 'PLANE1_RUNTIME_UNAVAILABLE',
+    message:
+      '未检测到 Tauri 托管的本地 Plane 1 运行时或带外主机桥接（拒绝回退至样例数据）。',
+  } satisfies SecurityCommandError;
+}
+
+/**
+ * Independent high-risk human confirmation bridge (strictly separated from `getPlane1Bootstrap`).
+ * Releases `human_confirm_token` ONLY when `operatorConfirmed === true`.
+ */
+export async function confirmHumanAction(
+  input: HumanConfirmActionInput,
+): Promise<HumanConfirmTokenReceipt> {
+  if (!input.operatorConfirmed) {
+    throw {
+      code: 'HUMAN_CONFIRMATION_DECLINED',
+      message: '操作员未明确确认，已拒绝签发高危人工确认凭据。',
+    } satisfies SecurityCommandError;
+  }
+
+  if (isTauriRuntime()) {
+    return invoke<HumanConfirmTokenReceipt>('confirm_human_action', {
+      action: input.action,
+      action_id: input.actionId,
+      summary: input.summary,
+      operator_confirmed: input.operatorConfirmed,
+    });
+  }
+
+  if (typeof window !== 'undefined') {
+    const w = window as unknown as DesktopPreviewWindowBridges;
+    const bridge = w.__OPCORBIT_PLANE1_HUMAN_CONFIRM_BRIDGE__;
+    if (bridge?.requestHumanConfirmToken) {
+      const token = await bridge.requestHumanConfirmToken({
+        action: input.action,
+        actionId: input.actionId,
+        summary: input.summary,
+      });
+      if (token && token.trim().length > 0) {
+        return {
+          approved: true,
+          action: input.action,
+          action_id: input.actionId,
+          human_confirm_token: token.trim(),
+          issued_at_ms: Date.now(),
+        };
+      }
+    }
+  }
+
+  throw {
+    code: 'HUMAN_CONFIRM_BRIDGE_UNAVAILABLE',
+    message: '未配置独立高危人工确认桥接，拒绝签发人工确认凭据。',
+  } satisfies SecurityCommandError;
 }

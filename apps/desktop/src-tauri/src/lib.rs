@@ -1,12 +1,14 @@
+pub mod plane1_runtime;
 pub mod security;
 
+use plane1_runtime::{HumanConfirmTokenReceipt, Plane1BootstrapPayload, Plane1RuntimeManager};
 use security::{
     inspect_capabilities_manifest, reopen_and_verify_artifact_in_dir,
     save_verified_artifact_in_dir, validate_origin_url, validate_window_label,
     CapabilityAuditReport, SavedArtifactReceipt, SecurityError, VerifiedReopenReceipt,
 };
 use std::path::PathBuf;
-use tauri::{AppHandle, Manager, WebviewWindow};
+use tauri::{AppHandle, Manager, RunEvent, State, WebviewWindow};
 
 fn resolve_exports_dir(app: &AppHandle) -> Result<PathBuf, SecurityError> {
     let app_data = app.path().app_data_dir().map_err(|err| {
@@ -16,6 +18,16 @@ fn resolve_exports_dir(app: &AppHandle) -> Result<PathBuf, SecurityError> {
         )
     })?;
     Ok(app_data.join("exports"))
+}
+
+fn resolve_plane1_data_dir(app: &AppHandle) -> Result<PathBuf, SecurityError> {
+    let app_data = app.path().app_data_dir().map_err(|err| {
+        SecurityError::new(
+            "IO_ERROR",
+            format!("Unable to resolve sandbox app_data_dir: {}", err),
+        )
+    })?;
+    Ok(app_data.join("plane1-runtime"))
 }
 
 fn verify_caller_context(window: &WebviewWindow) -> Result<(String, String), SecurityError> {
@@ -90,15 +102,43 @@ fn inspect_capabilities(
     inspect_capabilities_manifest(&exports_dir, &label, &origin, cfg!(debug_assertions))
 }
 
+/// Out-of-band bootstrap IPC: spawns/attaches local `127.0.0.1:0` `Plane1RuntimeServer`
+/// and returns `api_base_url` + `session_token` ONLY (strictly excludes `human_confirm_token`).
+#[tauri::command(rename_all = "snake_case")]
+fn get_plane1_bootstrap(
+    app: AppHandle,
+    window: WebviewWindow,
+    runtime: State<'_, Plane1RuntimeManager>,
+) -> Result<Plane1BootstrapPayload, SecurityError> {
+    verify_caller_context(&window)?;
+    let data_dir = resolve_plane1_data_dir(&app)?;
+    runtime.ensure_started(&data_dir)
+}
+
+/// Independent high-risk human confirmation IPC (strictly separate from `get_plane1_bootstrap`).
+/// Releases `human_confirm_token` ONLY after explicit operator confirmation for allowed actions.
+#[tauri::command(rename_all = "snake_case")]
+fn confirm_human_action(
+    window: WebviewWindow,
+    runtime: State<'_, Plane1RuntimeManager>,
+    action: String,
+    action_id: String,
+    summary: String,
+    operator_confirmed: bool,
+) -> Result<HumanConfirmTokenReceipt, SecurityError> {
+    verify_caller_context(&window)?;
+    runtime.confirm_human_action(&action, &action_id, &summary, operator_confirmed)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
+        .manage(Plane1RuntimeManager::new())
         .setup(|app| {
-            // Optional static view selection for deterministic F04/F05 local verification.
+            // Optional static view selection for deterministic F04/F05/cockpit local verification.
             if let Ok(view) = std::env::var("OPCORBIT_START_VIEW") {
                 let fragment = match view.as_str() {
-                    "today" => Some("today"),
-                    "opportunity" => Some("opportunity"),
+                    "cockpit" => Some("cockpit"),
                     "f04-verify" => Some("f04-verify"),
                     "f05-audit" => Some("f05-audit"),
                     _ => None,
@@ -112,12 +152,21 @@ pub fn run() {
             }
             Ok(())
         })
-        // Strictly minimal F05 command allowlist: NO shell, NO unrestricted fs plugins.
+        // Strictly minimal F05 command allowlist: NO arbitrary shell, NO unrestricted fs plugins.
         .invoke_handler(tauri::generate_handler![
             save_verified_artifact,
             reopen_and_verify_artifact,
-            inspect_capabilities
+            inspect_capabilities,
+            get_plane1_bootstrap,
+            confirm_human_action
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running OpcOrbit Desktop application");
+        .build(tauri::generate_context!())
+        .expect("error while building OpcOrbit Desktop application");
+
+    app.run(|app_handle, event| {
+        if matches!(event, RunEvent::Exit | RunEvent::ExitRequested { .. }) {
+            let runtime = app_handle.state::<Plane1RuntimeManager>();
+            runtime.shutdown();
+        }
+    });
 }

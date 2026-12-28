@@ -3,39 +3,62 @@
  * SPDX-License-Identifier: Apache-2.0
  *
  * Thin, zero-friction React Host App mounting `<Plane1CockpitShell adapter={adapter} />`.
- * Neutral gray/white default with instant light/dark toggle; reusable verbatim in Web (`app/`)
- * and OpcOrbit Desktop (`apps/desktop/`).
+ * Neutral gray/white default with instant light/dark toggle; reusable verbatim in Web (`app/cockpit`)
+ * and OpcOrbit Desktop (`apps/desktop/`). Strictly pure HTTP/SSE client (zero CLI driver imports).
  */
 
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useEffect, useState, type ReactNode } from 'react';
 import {
   Plane1CockpitShell,
   type CockpitThemeMode,
+  type CommandPaletteActionItem,
+  type ExecutionMode,
 } from '../../plane1-cockpit-ui/src/index';
 import { HttpCockpitAdapter } from './http-cockpit-adapter.ts';
 import type {
   Plane1CockpitClientState,
   Plane1HostBootstrapConfig,
-} from './types.ts';
+  Plane1HumanConfirmProvider,
+} from './client-types.ts';
 
 export interface Plane1ThinHostAppProps {
   readonly config: Plane1HostBootstrapConfig;
   /** Out-of-band session token injected by trusted host (Tauri IPC / Web BFF / test harness). */
   readonly sessionToken: string;
-  /** Optional out-of-band independent human confirmation credential. */
-  readonly humanConfirmToken?: string | null;
+  /**
+   * Independent high-risk human confirmation provider (kept strictly separate from `sessionToken`).
+   * In Tauri Desktop this invokes `confirm_human_action` IPC only when an operator confirms an
+   * irreversible action.
+   */
+  readonly requestHumanConfirmToken?: Plane1HumanConfirmProvider;
   readonly adapter?: HttpCockpitAdapter;
   readonly initialTheme?: CockpitThemeMode;
+  /** Optional controlled theme override (e.g. Desktop OS theme synchronization). */
+  readonly theme?: CockpitThemeMode;
+  readonly onThemeChange?: (next: CockpitThemeMode) => void;
+  /** Set false when outer host (e.g. Desktop) already renders the independent pinned 54-char BYOS top bar. */
+  readonly showTopBanner?: boolean;
+  readonly topBannerExtraSlot?: ReactNode;
+  readonly extraPaletteCommands?: readonly CommandPaletteActionItem[];
+  readonly onExecutionModeObserved?: (mode: ExecutionMode) => void;
+  readonly onHydrationError?: (message: string | null) => void;
 }
 
 export function Plane1ThinHostApp({
   config,
   sessionToken,
-  humanConfirmToken,
+  requestHumanConfirmToken,
   adapter: externalAdapter,
   initialTheme = 'light',
+  theme: controlledTheme,
+  onThemeChange,
+  showTopBanner = true,
+  topBannerExtraSlot,
+  extraPaletteCommands,
+  onExecutionModeObserved,
+  onHydrationError,
 }: Plane1ThinHostAppProps) {
   const [adapter] = useState(
     () =>
@@ -43,7 +66,7 @@ export function Plane1ThinHostApp({
       new HttpCockpitAdapter({
         baseUrl: config.apiBaseUrl,
         sessionToken,
-        humanConfirmToken,
+        requestHumanConfirmToken,
         initialExecutionMode: config.executionMode,
         initialBotId: config.initialBotId,
         initialWorktreeId: config.initialWorktreeId,
@@ -54,34 +77,56 @@ export function Plane1ThinHostApp({
   const [state, setState] = useState<Plane1CockpitClientState>(() =>
     adapter.getState(),
   );
-  const [theme, setTheme] = useState<CockpitThemeMode>(initialTheme);
+  const [internalTheme, setInternalTheme] =
+    useState<CockpitThemeMode>(initialTheme);
+
+  const activeTheme = controlledTheme ?? internalTheme;
 
   useEffect(() => {
     const unsubscribe = adapter.subscribe((next) => {
       setState(next);
+      onExecutionModeObserved?.(next.executionMode);
     });
-    void adapter.hydrateAll();
+    void adapter
+      .hydrateAll()
+      .then((hydrated) => {
+        onHydrationError?.(null);
+        onExecutionModeObserved?.(hydrated.executionMode);
+      })
+      .catch((err: unknown) => {
+        const msg =
+          err instanceof Error ? err.message : '无法连接 Plane 1 本地运行时';
+        onHydrationError?.(msg);
+      });
     return unsubscribe;
-  }, [adapter]);
+  }, [adapter, onExecutionModeObserved, onHydrationError]);
 
   const toggleTheme = () => {
-    setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'));
+    const next: CockpitThemeMode = activeTheme === 'dark' ? 'light' : 'dark';
+    if (controlledTheme === undefined) {
+      setInternalTheme(next);
+    }
+    onThemeChange?.(next);
   };
 
   return (
     <Plane1CockpitShell
       adapter={adapter}
       executionMode={state.executionMode}
-      theme={theme}
+      theme={activeTheme}
+      showTopBanner={showTopBanner}
       topBannerExtraSlot={
-        <button
-          type="button"
-          className="p1-btn"
-          onClick={toggleTheme}
-          data-testid="theme-toggle-btn"
-        >
-          {theme === 'dark' ? '浅色' : '暗色'}
-        </button>
+        <>
+          {topBannerExtraSlot}
+          <button
+            type="button"
+            className="p1-btn"
+            onClick={toggleTheme}
+            data-testid="theme-toggle-btn"
+          >
+            {activeTheme === 'dark' ? '浅色' : '暗色'}
+          </button>
+        </>
       }
       bots={state.bots}
       activeBotId={state.activeBotId}
@@ -98,6 +143,7 @@ export function Plane1ThinHostApp({
       diffFiles={state.diffFiles}
       diffAnnotations={state.diffAnnotations}
       browserOps={state.browserOps}
+      extraPaletteCommands={extraPaletteCommands}
     />
   );
 }

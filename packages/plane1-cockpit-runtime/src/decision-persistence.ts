@@ -83,6 +83,12 @@ function defaultAtomicPersistWriter(filePath: string, serialized: string): void 
   }
   fs.closeSync(fd);
   fs.renameSync(tmpPath, filePath);
+  const dirFd = fs.openSync(dir, 'r');
+  try {
+    fs.fsyncSync(dirFd);
+  } finally {
+    fs.closeSync(dirFd);
+  }
 }
 
 interface StoreSnapshot {

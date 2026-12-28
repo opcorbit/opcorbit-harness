@@ -119,14 +119,25 @@ describe('OpcOrbit Desktop F04/F05 bridge & governance guards', () => {
     expect(authorizedHits.some((item) => item.projectId === 'proj_synth_pilot_b')).toBe(false);
   });
 
-  it('enforces converged tight CSP with no wildcard, no unsafe-eval, and loopback/LAN connect-src only (P1-11)', () => {
+  it('enforces converged tight CSP with loopback ephemeral ports only, blob screenshots, no global wildcard, and no unsafe-eval/unsafe-inline (P1-11)', () => {
     expect(CONVERGED_DESKTOP_CSP).toContain("default-src 'self'");
     expect(CONVERGED_DESKTOP_CSP).toContain("script-src 'self'");
+    expect(CONVERGED_DESKTOP_CSP).toContain("img-src 'self' blob:");
     expect(CONVERGED_DESKTOP_CSP).toContain("object-src 'none'");
-    expect(CONVERGED_DESKTOP_CSP).not.toContain('*');
     expect(CONVERGED_DESKTOP_CSP).not.toContain('unsafe-eval');
     expect(CONVERGED_DESKTOP_CSP).not.toContain('unsafe-inline');
     expect(CONVERGED_DESKTOP_CSP).toContain('connect-src');
-    expect(CONVERGED_DESKTOP_CSP).toContain('http://127.0.0.1:3000');
+    expect(CONVERGED_DESKTOP_CSP).toContain('http://127.0.0.1:*');
+    expect(CONVERGED_DESKTOP_CSP).toContain('http://localhost:*');
+    // Strictly forbid any wildcard outside loopback connect-src port tokens
+    for (const directive of CONVERGED_DESKTOP_CSP.split(';').map((d) => d.trim()).filter(Boolean)) {
+      const [name, ...tokens] = directive.split(/\s+/);
+      for (const token of tokens) {
+        if (token.includes('*')) {
+          expect(name).toBe('connect-src');
+          expect(['http://127.0.0.1:*', 'http://localhost:*']).toContain(token);
+        }
+      }
+    }
   });
 });

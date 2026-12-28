@@ -16,11 +16,13 @@ pub const ALLOWED_COMMANDS: &[&str] = &[
     "save_verified_artifact",
     "reopen_and_verify_artifact",
     "inspect_capabilities",
+    "get_plane1_bootstrap",
+    "confirm_human_action",
 ];
 pub const ALLOWED_EXTENSIONS: &[&str] = &["md", "txt", "json", "html", "csv"];
 pub const BINDINGS_SUBDIR: &str = ".f04-bindings";
 pub const BINDING_SCHEMA_VERSION: u32 = 1;
-pub const DECLARED_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; connect-src 'self' http://127.0.0.1:3000 http://127.0.0.1:3195 http://localhost:3000 http://localhost:3195 https:; object-src 'none'; media-src 'none'; frame-src 'none'; child-src 'none'; worker-src 'none'; manifest-src 'self'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'";
+pub const DECLARED_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' blob:; font-src 'self'; connect-src 'self' http://127.0.0.1:* http://localhost:* https:; object-src 'none'; media-src 'none'; frame-src 'none'; child-src 'none'; worker-src 'none'; manifest-src 'self'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SecurityError {
@@ -1393,9 +1395,24 @@ mod tests {
         assert!(csp.contains("default-src 'self'"));
         assert!(csp.contains("object-src 'none'"));
         assert!(csp.contains("frame-ancestors 'none'"));
-        assert!(!csp.contains('*'), "CSP must not contain wildcard '*'");
         assert!(!csp.contains("unsafe-eval"), "CSP must forbid unsafe-eval");
         assert!(!csp.contains("unsafe-inline"), "CSP must forbid unsafe-inline");
+        // Strictly forbid bare '*' or non-loopback wildcards anywhere in CSP
+        for directive in csp.split(';').map(str::trim).filter(|d| !d.is_empty()) {
+            let mut parts = directive.split_whitespace();
+            let name = parts.next().unwrap_or_default();
+            for token in parts {
+                if token.contains('*') {
+                    assert!(
+                        name == "connect-src"
+                            && (token == "http://127.0.0.1:*" || token == "http://localhost:*"),
+                        "CSP wildcard only allowed for loopback ephemeral port in connect-src, found {} -> {}",
+                        name,
+                        token
+                    );
+                }
+            }
+        }
         let private_lan_prefix = ["192", "168", ""].join(".");
         assert!(
             !csp.contains(&private_lan_prefix),
@@ -1409,10 +1426,8 @@ mod tests {
             .expect("explicit connect-src required");
         for token in connect_src.split_whitespace().skip(1) {
             let allowed = token == "'self'"
-                || token == "http://127.0.0.1:3000"
-                || token == "http://127.0.0.1:3195"
-                || token == "http://localhost:3000"
-                || token == "http://localhost:3195"
+                || token == "http://127.0.0.1:*"
+                || token == "http://localhost:*"
                 || token == "https:";
             assert!(
                 allowed,

@@ -1273,4 +1273,238 @@ describe('Plane1RuntimeServer — Live HTTP/SSE wiring & Red-Team P0/P1 Hardenin
     expect(offlineJson.ok).toBe(false);
     expect(offlineJson.localReceiptGenerated).toBe(false);
   });
+
+  it('[Opus P2-1..P2-6] enforces SSE disconnect kill-before-3p-unlock, PR merge header/body token consistency, separated humanConfirm provider, bounded usedRunIds LRU/TTL, dir fsync, and escaped test-page title XSS', async () => {
+    const dataDir = createTempDir('p1-p2-fixes-');
+    const repoDir = createRealTempGitRepo(dataDir);
+    const agyBin = createFakeAgyBinary(dataDir);
+
+    const server = new Plane1RuntimeServer({
+      dataDir,
+      gitAllowedBaseDirs: [dataDir],
+      quotaCliRunner: deterministicQuotaCliRunner,
+      byosDrivers: {
+        agy: { binaryPath: agyBin, defaultProtocol: 'stream-json' },
+      },
+      allowedOrigins: [
+        'tauri://localhost',
+        'http://tauri.localhost',
+        'http://127.0.0.1:*',
+        'http://localhost:*',
+      ],
+      maxUsedRunIds: 2,
+      usedRunIdTtlMs: 60_000,
+      serveHostApp: true,
+    });
+    activeServers.push(server);
+
+    const repo = await server.repoRegistry.registerRepo({
+      tenantId: server.tenantId,
+      name: 'p2-repo',
+      rootPath: repoDir,
+      worktreeBaseDir: path.join(dataDir, 'worktrees'),
+    });
+    const mainWt = await server.gitRepository.createWorktree({
+      tenantId: server.tenantId,
+      repoId: repo.id,
+      worktreePath: repoDir,
+      branchName: 'main',
+      baseRef: 'main',
+      headSha: null,
+      isMainWorktree: true,
+    });
+
+    const addr = await server.start();
+
+    // P2-6: Local browser target page escapes XSS payloads inside BOTH <title> and <code>
+    const xssPayload = '</title><script>alert(1)</script>';
+    const targetRes = await fetch(
+      `${addr.url}/__local-browser-target?tag=${encodeURIComponent(xssPayload)}`,
+    );
+    expect(targetRes.status).toBe(200);
+    const targetHtml = await targetRes.text();
+    expect(targetHtml).not.toContain('</title><script>');
+    expect(targetHtml).toContain('&lt;/title&gt;&lt;script&gt;alert(1)&lt;/script&gt;');
+
+    // P2-2: PR merge rejects mismatched header vs body token (valid header CANNOT mask unverified body token!)
+    const mismatchedMerge = await fetch(`${addr.url}/api/plane1/pr`, {
+      method: 'POST',
+      headers: authHeaders(server, {
+        'Content-Type': 'application/json',
+        [PLANE1_HUMAN_CONFIRM_TOKEN_HEADER]: server.humanConfirmToken,
+      }),
+      body: JSON.stringify({
+        action: 'merge',
+        worktreeId: mainWt.id,
+        prRef: 99,
+        humanConfirmed: true,
+        humanConfirmationToken: 'hcfm_mismatched_body_token',
+      }),
+    });
+    expect(mismatchedMerge.status).toBe(403);
+    expect(((await mismatchedMerge.json()) as { code: string }).code).toBe(
+      'ERR_HUMAN_CONFIRMATION_REQUIRED',
+    );
+
+    // P2-4: Bounded LRU eviction on usedRunIds (maxUsedRunIds=2)
+    for (const id of ['run_lru_001', 'run_lru_002', 'run_lru_003']) {
+      const turnRes = await fetch(`${addr.url}/api/plane1/turns`, {
+        method: 'POST',
+        headers: authHeaders(server, { 'Content-Type': 'application/json' }),
+        body: JSON.stringify({
+          runId: id,
+          botId: 'bot_cos',
+          driverId: 'agy',
+          model: 'gemini-4-neon',
+          prompt: `LRU check ${id}`,
+        }),
+      });
+      expect(turnRes.status).toBe(200);
+      await turnRes.text();
+    }
+    expect(server.getTrackedUsedRunIdCount()).toBe(2);
+
+    // Most recent ID is still rejected as duplicate (409), while oldest evicted ID does not grow memory
+    const dupRecent = await fetch(`${addr.url}/api/plane1/turns`, {
+      method: 'POST',
+      headers: authHeaders(server, { 'Content-Type': 'application/json' }),
+      body: JSON.stringify({
+        runId: 'run_lru_003',
+        botId: 'bot_cos',
+        driverId: 'agy',
+        model: 'gemini-4-neon',
+        prompt: 'duplicate recent',
+      }),
+    });
+    expect(dupRecent.status).toBe(409);
+
+    // P2-1: SSE client disconnect during 3p serial turn MUST wait for kill before releasing 3p lock
+    let activeProcsAtActualRelease: number | null = null;
+    let leaseReleasedAtLeastOnce = false;
+    const origRelease = server.byosBridge.releaseRunLease.bind(server.byosBridge);
+    server.byosBridge.releaseRunLease = (runId, reason, options) => {
+      const actuallyReleased = origRelease(runId, reason, options);
+      if (runId === 'run_3p_sse_race' && actuallyReleased) {
+        leaseReleasedAtLeastOnce = true;
+        activeProcsAtActualRelease = server.byosBridge.getActiveProcesses().length;
+      }
+      return actuallyReleased;
+    };
+
+    const ssePayload = JSON.stringify({
+      runId: 'run_3p_sse_race',
+      botId: 'bot_cos',
+      driverId: 'agy',
+      model: 'claude-opus-5-5',
+      effort: 'high',
+      prompt: 'SLOW_ABORT_TEST 3p serial lock race test',
+    });
+    const sseReq = http.request({
+      host: '127.0.0.1',
+      port: addr.port,
+      method: 'POST',
+      path: '/api/plane1/turns',
+      headers: {
+        ...authHeaders(server, {
+          'Content-Type': 'application/json',
+          'Content-Length': String(Buffer.byteLength(ssePayload)),
+          Accept: 'text/event-stream',
+        }),
+        Origin: 'http://127.0.0.1:1420',
+      },
+    });
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(
+        () => reject(new Error('SSE stream timeout')),
+        10_000,
+      );
+      let settled = false;
+      const done = (err?: Error) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (err) reject(err);
+        else resolve();
+      };
+      sseReq.on('response', (sseRes) => {
+        if (sseRes.statusCode !== 200) {
+          let errBody = '';
+          sseRes.on('data', (c: Buffer) => {
+            errBody += c.toString('utf8');
+          });
+          sseRes.on('end', () => {
+            done(new Error(`Expected 200 SSE, got ${sseRes.statusCode}: ${errBody}`));
+          });
+          return;
+        }
+        sseRes.on('data', (chunk: Buffer) => {
+          if (chunk.toString('utf8').includes('holding-child-pid-')) {
+            sseReq.destroy();
+            done();
+          }
+        });
+      });
+      sseReq.on('error', (err) => {
+        if (!settled) done(err);
+      });
+      sseReq.write(ssePayload);
+      sseReq.end();
+    });
+
+    // Wait for server-side disconnect kill + lease release to complete
+    const waitDeadline = Date.now() + 8_000;
+    while (
+      Date.now() < waitDeadline &&
+      server.serialMutex.getState('3p').locked
+    ) {
+      await new Promise((r) => setTimeout(r, 30));
+    }
+    expect(server.serialMutex.getState('3p').locked).toBe(false);
+    expect(leaseReleasedAtLeastOnce).toBe(true);
+    expect(activeProcsAtActualRelease).toBe(0);
+    expect(
+      server.byosBridge
+        .getTerminationReports()
+        .some((r) => r.runId === 'run_3p_sse_race' && r.confirmedZeroOrphans),
+    ).toBe(true);
+
+    // Wildcard loopback origin accepts http://127.0.0.1:1420 and rejects spoofed host
+    const evilOriginRes = await fetch(`${addr.url}/api/plane1/execution-mode`, {
+      method: 'POST',
+      headers: authHeaders(server, {
+        'Content-Type': 'application/json',
+        Origin: 'http://127.0.0.1.evil.example:1420',
+      }),
+      body: JSON.stringify({ executionMode: 'byok' }),
+    });
+    expect(evilOriginRes.status).toBe(403);
+
+    // P2-5: FileBackedDecisionStore default writer survives atomic write + parent dir fsync cleanly
+    const fsyncStorePath = path.join(dataDir, 'fsync-decisions.json');
+    const fsyncStore = new FileBackedDecisionStore(fsyncStorePath);
+    fsyncStore.createCard({
+      id: 'card_fsync_01',
+      botId: 'bot_cos',
+      title: 'Parent dir fsync check',
+      summary: 'Atomic rename + parent dir fsync verified.',
+    });
+    const reloadedStore = new FileBackedDecisionStore(fsyncStorePath);
+    expect(reloadedStore.hasCard('card_fsync_01')).toBe(true);
+
+    // P2-3: HttpCockpitAdapter uses independent requestHumanConfirmToken provider (never stores humanConfirmToken on instance)
+    const { HttpCockpitAdapter } = await import('../src/http-cockpit-adapter.ts');
+    let confirmCalls = 0;
+    const adapter = new HttpCockpitAdapter({
+      baseUrl: addr.url,
+      sessionToken: server.sessionToken,
+      requestHumanConfirmToken: async () => {
+        confirmCalls += 1;
+        return null;
+      },
+    });
+    expect('humanConfirmToken' in adapter).toBe(false);
+    await adapter.onBrowserConfirmIrreversible('act_01', true);
+    expect(confirmCalls).toBe(1);
+    expect(adapter.getState().errorMessage).toContain('未获得独立人工确认凭据');
+  });
 });

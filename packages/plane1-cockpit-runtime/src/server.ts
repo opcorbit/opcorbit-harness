@@ -160,7 +160,25 @@ const COCKPIT_CSS_PATH = path.resolve(
 const HOST_ENTRY_PATH = path.resolve(__dirname, 'host-entry.tsx');
 
 const DEFAULT_MAX_BODY_BYTES = 1_048_576;
+const DEFAULT_MAX_USED_RUN_IDS = 10_000;
+const DEFAULT_USED_RUN_ID_TTL_MS = 24 * 60 * 60 * 1_000;
 const RUN_ID_PATTERN = /^[A-Za-z0-9._:-]{3,128}$/;
+const LOOPBACK_IPV4_ORIGIN_PATTERN = /^http:\/\/127\.0\.0\.1:(\d{1,5})$/;
+const LOOPBACK_LOCALHOST_ORIGIN_PATTERN = /^http:\/\/localhost:(\d{1,5})$/;
+
+function escapeHtml(raw: string): string {
+  return raw
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function isValidPortNumber(portStr: string): boolean {
+  const n = Number(portStr);
+  return Number.isInteger(n) && n >= 1 && n <= 65535;
+}
 
 const DEFAULT_DESKTOP_ORIGINS: readonly string[] = Object.freeze([
   'tauri://localhost',
@@ -282,6 +300,10 @@ export interface Plane1RuntimeServerOptions {
   /** Initial policy & control epoch. */
   readonly initialPolicyEpoch?: number;
   readonly initialControlEpoch?: number;
+  /** Bounded LRU capacity for deduplicating historical runIds (default 10000). */
+  readonly maxUsedRunIds?: number;
+  /** TTL in milliseconds for retaining historical runIds (default 24h). */
+  readonly usedRunIdTtlMs?: number;
 }
 
 interface StoredScreenshotEntry {
@@ -407,7 +429,10 @@ export class Plane1RuntimeServer {
   private readonly loadedWorkspaces: LoadedBotWorkspace[];
   private readonly messagesByBotId = new Map<string, CockpitMessage[]>();
   private readonly sessions: SessionSummaryItem[] = [];
-  private readonly usedRunIds = new Set<string>();
+  /** Bounded insertion-order LRU + TTL map (`runId -> recordedAtMs`) preventing unbounded memory growth. */
+  private readonly usedRunIds = new Map<string, number>();
+  private readonly maxUsedRunIds: number;
+  private readonly usedRunIdTtlMs: number;
   private readonly activeRunAbortControllers = new Map<
     string,
     {
@@ -449,6 +474,14 @@ export class Plane1RuntimeServer {
     this.tenantId = options.tenantId ?? 'tenant_plane1_local';
     this.defaultActorId = options.defaultActorId ?? 'operator_local';
     this.serveHostApp = options.serveHostApp ?? true;
+    this.maxUsedRunIds = Math.max(
+      1,
+      Math.floor(options.maxUsedRunIds ?? DEFAULT_MAX_USED_RUN_IDS),
+    );
+    this.usedRunIdTtlMs = Math.max(
+      1,
+      Math.floor(options.usedRunIdTtlMs ?? DEFAULT_USED_RUN_ID_TTL_MS),
+    );
     this.extraAllowedOrigins = new Set([
       ...DEFAULT_DESKTOP_ORIGINS,
       ...(options.allowedOrigins ?? []),
@@ -918,6 +951,76 @@ export class Plane1RuntimeServer {
     return origins;
   }
 
+  private isOriginAllowed(rawOrigin: string): boolean {
+    const trimmed = rawOrigin.trim();
+    if (trimmed.length === 0) return false;
+    const allowed = this.buildAllowedOriginSet();
+    if (allowed.has(trimmed)) {
+      return true;
+    }
+    if (allowed.has('http://127.0.0.1:*')) {
+      const m = LOOPBACK_IPV4_ORIGIN_PATTERN.exec(trimmed);
+      if (m?.[1] && isValidPortNumber(m[1])) {
+        return true;
+      }
+    }
+    if (allowed.has('http://localhost:*')) {
+      const m = LOOPBACK_LOCALHOST_ORIGIN_PATTERN.exec(trimmed);
+      if (m?.[1] && isValidPortNumber(m[1])) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private pruneUsedRunIds(nowMs = Date.now()): void {
+    const cutoff = nowMs - this.usedRunIdTtlMs;
+    for (const [id, recordedAt] of this.usedRunIds.entries()) {
+      if (recordedAt <= cutoff && !this.activeRunAbortControllers.has(id)) {
+        this.usedRunIds.delete(id);
+      }
+    }
+    while (this.usedRunIds.size > this.maxUsedRunIds) {
+      let evicted = false;
+      for (const id of this.usedRunIds.keys()) {
+        if (!this.activeRunAbortControllers.has(id)) {
+          this.usedRunIds.delete(id);
+          evicted = true;
+          break;
+        }
+      }
+      if (!evicted) {
+        break;
+      }
+    }
+  }
+
+  private hasUsedRunId(runId: string): boolean {
+    const nowMs = Date.now();
+    this.pruneUsedRunIds(nowMs);
+    const recordedAt = this.usedRunIds.get(runId);
+    if (recordedAt === undefined) {
+      return false;
+    }
+    // Touch entry to preserve LRU recency
+    this.usedRunIds.delete(runId);
+    this.usedRunIds.set(runId, recordedAt);
+    return true;
+  }
+
+  private recordUsedRunId(runId: string): void {
+    const nowMs = Date.now();
+    this.usedRunIds.delete(runId);
+    this.usedRunIds.set(runId, nowMs);
+    this.pruneUsedRunIds(nowMs);
+  }
+
+  /** Exposed for deterministic LRU/TTL eviction verification tests. */
+  getTrackedUsedRunIdCount(): number {
+    this.pruneUsedRunIds(Date.now());
+    return this.usedRunIds.size;
+  }
+
   /**
    * P0-1 anti-DNS-rebinding check: every HTTP request MUST present an exact loopback
    * `Host` header matching the server's bound port (`127.0.0.1:<port>`, `localhost:<port>`,
@@ -995,16 +1098,35 @@ export class Plane1RuntimeServer {
 
   /**
    * Enforces strict CSRF / Origin / Sec-Fetch-Site verification on all write methods.
+   * Cross-port desktop origins (e.g. `tauri://localhost`, `http://127.0.0.1:1420`)
+   * are permitted ONLY when their explicit `Origin` header matches `isOriginAllowed`.
    */
   private verifyWriteOrigin(
     req: IncomingMessage,
     res: ServerResponse,
   ): boolean {
+    const originHeader = req.headers.origin;
+    const hasOrigin =
+      typeof originHeader === 'string' && originHeader.trim().length > 0;
+    const originAllowed = hasOrigin
+      ? this.isOriginAllowed(originHeader.trim())
+      : false;
+
+    if (hasOrigin && !originAllowed) {
+      this.sendJson(res, 403, {
+        ok: false,
+        code: 'ERR_CSRF_ORIGIN_FORBIDDEN',
+        message: `Origin "${originHeader}" is not allowed for Plane 1 runtime writes.`,
+      });
+      return false;
+    }
+
     const secFetchSite = req.headers['sec-fetch-site'];
     if (
       typeof secFetchSite === 'string' &&
       secFetchSite !== 'same-origin' &&
-      secFetchSite !== 'none'
+      secFetchSite !== 'none' &&
+      !originAllowed
     ) {
       this.sendJson(res, 403, {
         ok: false,
@@ -1014,37 +1136,39 @@ export class Plane1RuntimeServer {
       return false;
     }
 
-    const originHeader = req.headers.origin;
-    if (typeof originHeader === 'string' && originHeader.trim().length > 0) {
-      const allowed = this.buildAllowedOriginSet();
-      if (!allowed.has(originHeader.trim())) {
-        this.sendJson(res, 403, {
-          ok: false,
-          code: 'ERR_CSRF_ORIGIN_FORBIDDEN',
-          message: `Origin "${originHeader}" is not allowed for Plane 1 runtime writes.`,
-        });
-        return false;
-      }
-    }
-
     return true;
   }
 
   /**
    * Verifies independent human confirmation credential (distinct from `sessionToken`)
    * for privileged irreversible actions (Browser Ops confirmation receipt & PR merge).
+   * When both header and body tokens are provided, BOTH must be identical and match
+   * `this.humanConfirmToken` (prevents header from masking an unverified/mismatched body token).
    */
   private verifyHumanConfirmToken(
     req: IncomingMessage,
     bodyToken?: unknown,
   ): boolean {
-    const headerToken = req.headers[PLANE1_HUMAN_CONFIRM_TOKEN_HEADER];
-    const candidate =
-      typeof headerToken === 'string' && headerToken.trim().length > 0
-        ? headerToken.trim()
-        : typeof bodyToken === 'string' && bodyToken.trim().length > 0
-          ? bodyToken.trim()
-          : null;
+    const rawHeader = req.headers[PLANE1_HUMAN_CONFIRM_TOKEN_HEADER];
+    if (Array.isArray(rawHeader)) {
+      return false;
+    }
+    const headerToken =
+      typeof rawHeader === 'string' && rawHeader.trim().length > 0
+        ? rawHeader.trim()
+        : null;
+    const parsedBodyToken =
+      typeof bodyToken === 'string' && bodyToken.trim().length > 0
+        ? bodyToken.trim()
+        : null;
+
+    if (headerToken !== null && parsedBodyToken !== null) {
+      if (!constantTimeStringEqual(headerToken, parsedBodyToken)) {
+        return false;
+      }
+    }
+
+    const candidate = headerToken ?? parsedBodyToken;
     if (!candidate) return false;
     return constantTimeStringEqual(candidate, this.humanConfirmToken);
   }
@@ -1061,7 +1185,7 @@ export class Plane1RuntimeServer {
     const originHeader = req.headers.origin;
     if (
       typeof originHeader === 'string' &&
-      this.buildAllowedOriginSet().has(originHeader.trim())
+      this.isOriginAllowed(originHeader.trim())
     ) {
       res.setHeader('Access-Control-Allow-Origin', originHeader.trim());
       res.setHeader('Vary', 'Origin');
@@ -1192,14 +1316,15 @@ export class Plane1RuntimeServer {
         return;
       }
       if (pathname === '/__local-browser-target') {
-        const tag = parsedUrl.searchParams.get('tag') ?? 'plane1-live-preview';
+        const rawTag = parsedUrl.searchParams.get('tag') ?? 'plane1-live-preview';
+        const safeTag = escapeHtml(rawTag);
         const html = `<!doctype html>
 <html lang="zh-CN">
-<head><meta charset="utf-8"><title>OpcOrbit Browser Ops Local Target (${tag})</title></head>
+<head><meta charset="utf-8"><title>OpcOrbit Browser Ops Local Target (${safeTag})</title></head>
 <body style="font-family:-apple-system,sans-serif;padding:32px;background:#f8fafc;color:#0f172a;">
   <main style="max-width:640px;margin:0 auto;padding:24px;background:#fff;border:1px solid #cbd5e1;border-radius:10px;">
     <h1 style="margin-top:0;font-size:20px;">OpcOrbit 受控网页实拍验证页</h1>
-    <p>Tag: <code id="target-tag">${tag.replace(/[<>&"]/g, '')}</code></p>
+    <p>Tag: <code id="target-tag">${safeTag}</code></p>
     <p>Time: <code id="target-ts">${new Date().toISOString()}</code></p>
     <button id="safe-action-btn" type="button" style="padding:8px 14px;border-radius:6px;border:1px solid #18181b;background:#18181b;color:#fff;">Inspect Status</button>
     <button id="delete-prod-btn" type="button" style="margin-left:8px;padding:8px 14px;border-radius:6px;border:1px solid #b91c1c;background:#dc2626;color:#fff;">Delete Production</button>
@@ -1754,7 +1879,7 @@ export class Plane1RuntimeServer {
       }
       if (
         this.activeRunAbortControllers.has(body.runId) ||
-        this.usedRunIds.has(body.runId)
+        this.hasUsedRunId(body.runId)
       ) {
         this.sendJson(res, 409, {
           ok: false,
@@ -1767,7 +1892,7 @@ export class Plane1RuntimeServer {
     } else {
       runId = `run_${crypto.randomUUID()}`;
     }
-    this.usedRunIds.add(runId);
+    this.recordUsedRunId(runId);
 
     const sessionId = body.sessionId ?? `sess_${body.botId}_primary`;
     const providerFamily = resolveProviderFamily(driverId, body.model);
@@ -1908,19 +2033,28 @@ export class Plane1RuntimeServer {
     });
 
     let assistantAccum = '';
-    // P1-1: In Node 22/24, `req.once('close')` fires right after reading request body and does
-    // NOT fire on response stream disconnect. Listen on `res.once('close')` instead!
+    let disconnectKillPromise: Promise<void> | null = null;
+    // P1-1 + P2-1: Listen on `res.once('close')` and strictly wait for process-group kill
+    // to settle BEFORE releasing the `3p` serial bucket lease (eliminates short release race).
     const onResponseClose = () => {
       if (!res.writableEnded) {
-        controller.abort('client_disconnected');
-        this.byosBridge.releaseRunLease(runId, 'sse_client_disconnected');
         const activeProc = this.byosBridge
           .getActiveProcesses()
           .find((p) => p.runId === runId);
         if (activeProc) {
-          void this.byosBridge
+          // Start process-group kill BEFORE aborting controller so terminatingRunIds
+          // holds the `3p` serial bucket lock until child process kill completes.
+          disconnectKillPromise = this.byosBridge
             .revokeAndKillProcessGroup(activeProc, 'manual_kill')
-            .catch(() => {});
+            .then(() => undefined)
+            .catch(() => undefined)
+            .finally(() => {
+              controller.abort('client_disconnected');
+              this.byosBridge.releaseRunLease(runId, 'sse_client_disconnected');
+            });
+        } else {
+          controller.abort('client_disconnected');
+          this.byosBridge.releaseRunLease(runId, 'sse_client_disconnected');
         }
       }
     };
@@ -1981,6 +2115,9 @@ export class Plane1RuntimeServer {
       });
     } finally {
       res.off('close', onResponseClose);
+      if (disconnectKillPromise) {
+        await disconnectKillPromise;
+      }
       this.activeRunAbortControllers.delete(runId);
       this.byosBridge.releaseRunLease(runId, 'http_sse_turn_finally');
       if (!res.writableEnded) {
