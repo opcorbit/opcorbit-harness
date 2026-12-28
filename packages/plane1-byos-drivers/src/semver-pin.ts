@@ -19,7 +19,7 @@ export const DEFAULT_CLI_VERSION_SPECS: Readonly<
   }),
   grok: Object.freeze({
     driverId: 'grok',
-    supportedVersionRange: '>=2.0.0 <3.0.0',
+    supportedVersionRange: '>=1.0.100 <2.0.0 || >=2.0.0 <3.0.0',
     pinnedBaseline: '2.0.25',
     supportedProtocols: Object.freeze(['stream-json'] as const),
   }),

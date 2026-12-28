@@ -1,7 +1,10 @@
 #!/usr/bin/env node
 import fs from 'node:fs';
 import path from 'node:path';
+import { DEFAULT_FORBIDDEN_RULES } from '../isolation/rules.js';
 import { PlaneIsolationVerifier, type PlaneIsolationOptions } from '../isolation/verifier.js';
+
+export type IsolationCliProfile = 'commercial-strict' | 'wave1-packages';
 
 export interface CliResult {
   exitCode: number;
@@ -18,6 +21,7 @@ function printUsage(): string {
     '  --scan <dir>           Plane 2 directory to scan recursively (repeatable)',
     '  --entry <file>         Plane 2 entrypoint file for transitive import tracing (repeatable)',
     '  --package-json <file>  Additional package.json to scan (repeatable)',
+    '  --profile <name>       Rule profile: commercial-strict (default) | wave1-packages',
     '  --json                 Emit structured JSON report',
     '  --help                 Show this help text',
   ].join('\n');
@@ -28,6 +32,7 @@ export function runVerifyPlaneIsolationCli(argv: readonly string[]): CliResult {
   const scanDirs: string[] = [];
   const entryPoints: string[] = [];
   const packageJsonPaths: string[] = [];
+  let profile: IsolationCliProfile = 'commercial-strict';
   let jsonMode = false;
 
   for (let i = 0; i < argv.length; i++) {
@@ -39,7 +44,7 @@ export function runVerifyPlaneIsolationCli(argv: readonly string[]): CliResult {
       jsonMode = true;
       continue;
     }
-    if (arg === '--root' || arg === '--scan' || arg === '--entry' || arg === '--package-json') {
+    if (arg === '--root' || arg === '--scan' || arg === '--entry' || arg === '--package-json' || arg === '--profile') {
       const next = argv[i + 1];
       if (!next || next.startsWith('--')) {
         return { exitCode: 2, stdout: '', stderr: `[R4-01] Missing value for ${arg}\n` };
@@ -49,6 +54,16 @@ export function runVerifyPlaneIsolationCli(argv: readonly string[]): CliResult {
       else if (arg === '--scan') scanDirs.push(next);
       else if (arg === '--entry') entryPoints.push(next);
       else if (arg === '--package-json') packageJsonPaths.push(next);
+      else if (arg === '--profile') {
+        if (next !== 'commercial-strict' && next !== 'wave1-packages') {
+          return {
+            exitCode: 2,
+            stdout: '',
+            stderr: `[R4-01] Unknown profile "${next}" (expected commercial-strict or wave1-packages)\n`,
+          };
+        }
+        profile = next;
+      }
       continue;
     }
     return { exitCode: 2, stdout: '', stderr: `[R4-01] Unknown argument: ${arg}\n` };
@@ -85,11 +100,17 @@ export function runVerifyPlaneIsolationCli(argv: readonly string[]): CliResult {
     }
   }
 
+  const rules =
+    profile === 'wave1-packages'
+      ? DEFAULT_FORBIDDEN_RULES.filter((r) => r.id !== 'R4-01-BYOS-DRIVER')
+      : DEFAULT_FORBIDDEN_RULES;
+
   const options: PlaneIsolationOptions = {
     rootDir,
     scanDirs,
     entryPoints,
     packageJsonPaths,
+    rules,
     followTransitive: true,
   };
 

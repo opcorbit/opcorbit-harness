@@ -265,12 +265,21 @@ export interface QueuedTurnItem extends ComposerSubmitPayload {
 
 export type RightDrawerTab = 'diff' | 'terminal' | 'browser' | 'needs_you';
 
-export interface DiffLine {
-  type: 'context' | 'add' | 'del';
-  oldLineNumber: number | null;
-  newLineNumber: number | null;
-  content: string;
-}
+export type DiffLine =
+  | {
+      type: 'context' | 'add' | 'del';
+      kind?: 'context' | 'add' | 'delete';
+      oldLineNumber: number | null;
+      newLineNumber: number | null;
+      content: string;
+    }
+  | {
+      kind: 'context' | 'add' | 'delete';
+      type?: 'context' | 'add' | 'del';
+      oldLineNumber: number | null;
+      newLineNumber: number | null;
+      content: string;
+    };
 
 export interface DiffHunk {
   header: string;
@@ -279,7 +288,7 @@ export interface DiffHunk {
 
 export interface DiffFileItem {
   filePath: string;
-  status: 'added' | 'modified' | 'deleted' | 'renamed';
+  status: 'added' | 'modified' | 'deleted' | 'renamed' | 'copied' | 'untracked';
   additions: number;
   deletions: number;
   hunks: DiffHunk[];

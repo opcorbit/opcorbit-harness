@@ -18,11 +18,17 @@ interface ActiveLineTarget {
   lineNumber: number;
 }
 
+function normalizeDiffLineType(line: DiffLine): 'context' | 'add' | 'del' {
+  if (line.type) return line.type;
+  return line.kind === 'delete' ? 'del' : line.kind;
+}
+
 function resolveLineTarget(
   filePath: string,
   line: DiffLine,
 ): ActiveLineTarget | null {
-  if (line.type === 'del' && line.oldLineNumber !== null) {
+  const lineType = normalizeDiffLineType(line);
+  if (lineType === 'del' && line.oldLineNumber !== null) {
     return { filePath, side: 'old', lineNumber: line.oldLineNumber };
   }
   if (line.newLineNumber !== null) {
@@ -230,6 +236,7 @@ export function DiffReviewDrawerTab({
               <table className="p1-diff-table">
                 <tbody>
                   {hunk.lines.map((line, lineIdx) => {
+                    const lineType = normalizeDiffLineType(line);
                     const target = resolveLineTarget(
                       effectiveFile.filePath,
                       line,
@@ -252,7 +259,7 @@ export function DiffReviewDrawerTab({
                       <tr
                         key={`${hunkIdx}-${lineIdx}`}
                         className="p1-diff-row"
-                        data-line-type={line.type}
+                        data-line-type={lineType}
                       >
                         <td className="p1-diff-lineno">
                           {line.oldLineNumber ?? ''}
@@ -263,9 +270,9 @@ export function DiffReviewDrawerTab({
                         <td style={{ padding: '1px 6px', width: '100%' }}>
                           <div className="p1-between" style={{ gap: 6 }}>
                             <span style={{ whiteSpace: 'pre-wrap', wordBreak: 'break-all' }}>
-                              {line.type === 'add'
+                              {lineType === 'add'
                                 ? '+'
-                                : line.type === 'del'
+                                : lineType === 'del'
                                   ? '-'
                                   : ' '}
                               {line.content}

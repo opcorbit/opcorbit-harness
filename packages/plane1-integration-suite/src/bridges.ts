@@ -1,0 +1,613 @@
+/**
+ * Copyright 2026 OpcOrbit Contributors
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Cross-package integration bridges connecting the 6 physically isolated Wave 1
+ * Plane 1 packages without introducing circular or Plane 2 dependencies.
+ */
+
+import {
+  ByosDriverError,
+  type BucketConcurrencyLock,
+  type ByosDriverId,
+  type ByosDriverRegistry,
+  type ByosResumeTurnRequest,
+  type ByosStreamEvent,
+  type ByosTurnRequest,
+  type ProcessGroupController,
+  type ProcessGroupHandle,
+  type SessionFence,
+  type SessionFenceSnapshot,
+} from '../../plane1-byos-drivers/src/index';
+import {
+  DoubleEscDetector,
+  MAX_KILL_SLA_MS,
+  QuotaVelocityGuard,
+  SerialBucketMutex,
+  SessionFenceRegistry,
+  terminateProcessGroup,
+  type DispatchGuardDecision,
+  type ProcessGroupTerminationReport,
+  type QuotaProviderFamily,
+  type TerminationReason,
+} from '../../plane1-runtime-guard/src/index.ts';
+import type {
+  NeedsHumanConfirmationResult,
+  PreviewStateSuccessResult,
+} from '../../plane1-browser-ops/src/index.ts';
+import type {
+  BlindReviewComparison,
+  BlindReviewSeat,
+  BlindReviewVerdict,
+  BrowserActionTraceItem,
+  BrowserOpsState,
+  DecisionApprovalState,
+  DecisionRiskLevel,
+  DecisionSubmitResult,
+  NeedsYouDecisionItem,
+} from '../../plane1-cockpit-ui/src/index';
+import type {
+  DecisionCard,
+  OrchestrationRun,
+  OrchestrationTask,
+  SubmitDecisionResult,
+} from '../../plane1-isolation-and-bots/src/index.js';
+
+export interface ActiveDriverProcessRecord {
+  readonly runId: string;
+  readonly driverId: ByosDriverId;
+  readonly pid: number;
+  readonly pgid: number;
+  readonly sessionId?: string;
+}
+
+/**
+ * Bridges `plane1-runtime-guard` (`QuotaVelocityGuard`, `SerialBucketMutex`,
+ * `SessionFenceRegistry`, POSIX `terminateProcessGroup`, `DoubleEscDetector`)
+ * into `plane1-byos-drivers` (`ByosDriverRegistry`).
+ */
+export class GuardedByosRuntimeBridge {
+  readonly quotaGuard: QuotaVelocityGuard;
+  readonly serialMutex: SerialBucketMutex;
+  readonly sessionFenceRegistry: SessionFenceRegistry;
+
+  private readonly activeProcesses = new Map<string, ActiveDriverProcessRecord>();
+  private readonly inFlightTerminations = new Map<
+    string,
+    Promise<ProcessGroupTerminationReport>
+  >();
+  private readonly revokeListenersBySession = new Map<
+    string,
+    Set<(snapshot: SessionFenceSnapshot) => void>
+  >();
+  private readonly terminationReports: ProcessGroupTerminationReport[] = [];
+  private policyEpoch = 1;
+
+  constructor(params: {
+    readonly quotaGuard: QuotaVelocityGuard;
+    readonly serialMutex?: SerialBucketMutex;
+    readonly sessionFenceRegistry?: SessionFenceRegistry;
+    readonly initialPolicyEpoch?: number;
+  }) {
+    this.quotaGuard = params.quotaGuard;
+    this.serialMutex = params.serialMutex ?? params.quotaGuard.serialMutex;
+    this.sessionFenceRegistry =
+      params.sessionFenceRegistry ?? new SessionFenceRegistry();
+    this.policyEpoch = params.initialPolicyEpoch ?? 1;
+  }
+
+  getTerminationReports(): readonly ProcessGroupTerminationReport[] {
+    return [...this.terminationReports];
+  }
+
+  getActiveProcesses(): readonly ActiveDriverProcessRecord[] {
+    return [...this.activeProcesses.values()];
+  }
+
+  /**
+   * Adapts `SerialBucketMutex` (`plane1-runtime-guard`) into `BucketConcurrencyLock`
+   * (`plane1-byos-drivers`) for strict concurrency=1 `3p` models.
+   */
+  createBucketLockAdapter(mode: 'reject' | 'queue' = 'reject'): BucketConcurrencyLock {
+    return {
+      acquire: async ({ bucket, runId, modelId, driverId, signal }) => {
+        if (bucket !== '3p') {
+          return () => {};
+        }
+        const lease = await this.serialMutex.acquire({
+          bucketKey: '3p',
+          holderId: runId,
+          mode,
+          signal,
+          metadata: { driverId, modelId },
+        });
+        return () => {
+          lease.release('byos_turn_completed');
+        };
+      },
+    };
+  }
+
+  /**
+   * Adapts `SessionFenceRegistry` (`plane1-runtime-guard`) into `SessionFence`
+   * (`plane1-byos-drivers`) with synchronous check + immediate revocation push.
+   */
+  createSessionFenceAdapter(sessionId: string): SessionFence {
+    return {
+      fenceId: `fence:${sessionId}`,
+      checkSync: (): SessionFenceSnapshot => {
+        const fenced = this.sessionFenceRegistry.isFencedSync(sessionId);
+        return {
+          sessionId,
+          fenceEpoch: this.policyEpoch,
+          revoked: fenced,
+          reason: fenced ? 'session_fenced_by_runtime_guard' : undefined,
+        };
+      },
+      onRevoke: (listener) => {
+        let listeners = this.revokeListenersBySession.get(sessionId);
+        if (!listeners) {
+          listeners = new Set();
+          this.revokeListenersBySession.set(sessionId, listeners);
+        }
+        listeners.add(listener);
+        return () => {
+          listeners?.delete(listener);
+        };
+      },
+    };
+  }
+
+  /**
+   * Adapts `plane1-runtime-guard`'s POSIX `terminateProcessGroup` (<5s SLA, 0-orphan
+   * verification) into `plane1-byos-drivers`'s `ProcessGroupController`.
+   */
+  createProcessGroupController(options?: {
+    readonly gracePeriodMs?: number;
+    readonly maxTotalSlaMs?: number;
+  }): ProcessGroupController {
+    const gracePeriodMs = options?.gracePeriodMs ?? 250;
+    const maxTotalSlaMs = options?.maxTotalSlaMs ?? MAX_KILL_SLA_MS;
+
+    return {
+      registerProcess: (params): ProcessGroupHandle => {
+        const record: ActiveDriverProcessRecord = {
+          runId: params.runId,
+          driverId: params.driverId,
+          pid: params.pid,
+          pgid: params.pgid,
+          sessionId: params.sessionId,
+        };
+        this.activeProcesses.set(params.runId, record);
+
+        return {
+          pid: params.pid,
+          pgid: params.pgid,
+          driverId: params.driverId,
+          runId: params.runId,
+          terminate: async (_signal, customGraceMs) => {
+            const existing = this.inFlightTerminations.get(params.runId);
+            if (existing) {
+              await existing;
+              return;
+            }
+            const task = (async (): Promise<ProcessGroupTerminationReport> => {
+              try {
+                const raw = await terminateProcessGroup(params.pgid, {
+                  gracePeriodMs: customGraceMs ?? gracePeriodMs,
+                  maxTotalSlaMs,
+                  reason: 'manual_kill',
+                });
+                const full: ProcessGroupTerminationReport = {
+                  ...raw,
+                  runId: params.runId,
+                  sessionId: params.sessionId ?? null,
+                };
+                this.terminationReports.push(full);
+                return full;
+              } finally {
+                this.activeProcesses.delete(params.runId);
+              }
+            })();
+            this.inFlightTerminations.set(params.runId, task);
+            await task;
+          },
+        };
+      },
+      terminateRun: async (runId, reason) => {
+        const rec = this.activeProcesses.get(runId);
+        if (!rec) return;
+        await this.revokeAndKillProcessGroup(rec, reason as TerminationReason);
+      },
+      terminateAll: async (reason) => {
+        const all = [...this.activeProcesses.values()];
+        await Promise.all(
+          all.map((rec) =>
+            this.revokeAndKillProcessGroup(rec, reason as TerminationReason),
+          ),
+        );
+      },
+      getActiveCount: () => this.activeProcesses.size,
+    };
+  }
+
+  /**
+   * Atomically fences `sessionId` in `SessionFenceRegistry`, notifies live driver
+   * `SessionFence` subscribers, and terminates the entire POSIX process tree (`-pgid`)
+   * with 0-orphan verification within `<5s` SLA.
+   */
+  async revokeAndKillProcessGroup(
+    record: ActiveDriverProcessRecord,
+    reason: TerminationReason,
+    options?: {
+      readonly sessionIdOverride?: string;
+      readonly verifyPids?: readonly number[];
+      readonly gracePeriodMs?: number;
+    },
+  ): Promise<ProcessGroupTerminationReport> {
+    const existing = this.inFlightTerminations.get(record.runId);
+    if (existing) {
+      return await existing;
+    }
+
+    const effectiveSessionId =
+      options?.sessionIdOverride ?? record.sessionId ?? `run:${record.runId}`;
+    this.policyEpoch += 1;
+
+    const task = (async (): Promise<ProcessGroupTerminationReport> => {
+      const fencedRecord = await this.sessionFenceRegistry.fenceSession({
+        sessionId: effectiveSessionId,
+        policyEpoch: this.policyEpoch,
+        reason,
+        runId: record.runId,
+        pgid: record.pgid,
+      });
+
+      const snapshot: SessionFenceSnapshot = {
+        sessionId: effectiveSessionId,
+        fenceEpoch: this.policyEpoch,
+        revoked: true,
+        reason,
+      };
+      const listeners = this.revokeListenersBySession.get(effectiveSessionId);
+      if (listeners) {
+        for (const listener of listeners) {
+          listener(snapshot);
+        }
+      }
+
+      const rawReport = await terminateProcessGroup(record.pgid, {
+        gracePeriodMs: options?.gracePeriodMs ?? 250,
+        maxTotalSlaMs: MAX_KILL_SLA_MS,
+        reason,
+        verifyPids: options?.verifyPids,
+      });
+      this.activeProcesses.delete(record.runId);
+
+      const fullReport: ProcessGroupTerminationReport = {
+        ...rawReport,
+        runId: record.runId,
+        sessionId: effectiveSessionId,
+        fencedRecord,
+      };
+      this.terminationReports.push(fullReport);
+      return fullReport;
+    })();
+
+    this.inFlightTerminations.set(record.runId, task);
+    return await task;
+  }
+
+  /**
+   * Creates a `DoubleEscDetector` wired to kill every active driver process group
+   * and permanently fence their sessions.
+   */
+  createDoubleEscAbortDetector(params?: {
+    readonly windowMs?: number;
+    readonly resolveSessionId?: (rec: ActiveDriverProcessRecord) => string | undefined;
+    readonly resolveVerifyPids?: (rec: ActiveDriverProcessRecord) => readonly number[];
+    readonly onKilled?: (reports: readonly ProcessGroupTerminationReport[]) => void;
+  }): DoubleEscDetector {
+    return new DoubleEscDetector({
+      windowMs: params?.windowMs,
+      onDoubleEsc: async () => {
+        const snapshot = [...this.activeProcesses.values()];
+        const reports = await Promise.all(
+          snapshot.map((rec) =>
+            this.revokeAndKillProcessGroup(rec, 'double_esc_abort', {
+              sessionIdOverride: params?.resolveSessionId?.(rec),
+              verifyPids: params?.resolveVerifyPids?.(rec),
+            }),
+          ),
+        );
+        params?.onKilled?.(reports);
+      },
+    });
+  }
+
+  /**
+   * Evaluates `QuotaVelocityGuard` before dispatching a turn into `ByosDriverRegistry`.
+   * Never silently downgrades; returns `blocked_by_quota` with explicit overflow suggestion.
+   */
+  evaluateQuotaAndDispatch(params: {
+    readonly registry: ByosDriverRegistry;
+    readonly driverId: ByosDriverId;
+    readonly providerFamily: QuotaProviderFamily;
+    readonly request: ByosTurnRequest;
+    readonly nowMs?: number;
+  }):
+    | {
+        readonly allowed: false;
+        readonly decision: DispatchGuardDecision;
+      }
+    | {
+        readonly allowed: true;
+        readonly decision: DispatchGuardDecision;
+        readonly stream: AsyncIterable<ByosStreamEvent>;
+      } {
+    const decision = this.quotaGuard.evaluateDispatch({
+      requestId: params.request.runId,
+      providerFamily: params.providerFamily,
+      nowMs: params.nowMs,
+    });
+
+    if (!decision.allowed) {
+      return { allowed: false, decision };
+    }
+
+    return {
+      allowed: true,
+      decision,
+      stream: params.registry.runTurn(params.driverId, params.request),
+    };
+  }
+
+  /**
+   * Guards `resumeTurn` through `SessionFenceRegistry` + `ByosDriverRegistry` so a
+   * permanently fenced session can NEVER respawn a subprocess.
+   */
+  async *guardedResumeTurn(
+    registry: ByosDriverRegistry,
+    driverId: ByosDriverId,
+    request: ByosResumeTurnRequest,
+  ): AsyncGenerator<ByosStreamEvent> {
+    await this.sessionFenceRegistry.assertResumeAllowed(request.sessionId);
+    const fencedRequest: ByosResumeTurnRequest = {
+      ...request,
+      sessionFence:
+        request.sessionFence ?? this.createSessionFenceAdapter(request.sessionId),
+    };
+    for await (const event of registry.resumeTurn(driverId, fencedRequest)) {
+      yield event;
+    }
+  }
+}
+
+/**
+ * Maps `BrowserOpsEngine.previewState()` (`W1-D`) into `BrowserOpsDrawerTab`'s
+ * `BrowserOpsState` (`W1-E`).
+ */
+export function mapPreviewStateToBrowserOpsState(
+  preview: PreviewStateSuccessResult,
+  pendingConfirmation?: NeedsHumanConfirmationResult | null,
+): BrowserOpsState {
+  const statusMap: Record<
+    PreviewStateSuccessResult['status'],
+    BrowserOpsState['status']
+  > = {
+    active: 'active',
+    waiting_human_confirmation: 'awaiting_confirmation',
+    paused_captcha: 'awaiting_confirmation',
+    closed: 'disconnected',
+  };
+
+  const actionTrace: BrowserActionTraceItem[] = preview.recentActions.map(
+    (entry) => ({
+      id: entry.traceId,
+      timestamp: entry.timestamp,
+      kind: entry.action,
+      target: entry.selector ? `${entry.url} (${entry.selector})` : entry.url,
+      status:
+        entry.status === 'succeeded'
+          ? 'ok'
+          : entry.status === 'failed'
+            ? 'failed'
+            : 'blocked',
+      detail: entry.summary,
+    }),
+  );
+
+  const pendingAction = pendingConfirmation
+    ? {
+        actionId: pendingConfirmation.traceId,
+        title: `放行 ${pendingConfirmation.action} (${pendingConfirmation.selector})`,
+        targetUrl: pendingConfirmation.targetUrl,
+        actionSummary: pendingConfirmation.reason,
+        riskNote: `命中不可逆特征：${pendingConfirmation.matchedSignals.join(', ') || 'explicit_requireHumanConfirm'}`,
+      }
+    : preview.pendingHumanConfirmation
+      ? {
+          actionId: preview.traceId,
+          title: `放行 ${preview.pendingHumanConfirmation.selector}`,
+          targetUrl: preview.pendingHumanConfirmation.targetUrl,
+          actionSummary: preview.pendingHumanConfirmation.reason,
+          riskNote: '不可逆外部操作，必须经服务端人工确认落库后放行。',
+        }
+      : null;
+
+  return {
+    currentUrl: preview.url || null,
+    pageTitle: preview.title || null,
+    status: pendingAction ? 'awaiting_confirmation' : statusMap[preview.status],
+    screenshotUrl: preview.latestScreenshot?.inlinePreview.dataUri ?? null,
+    screenshotCapturedAt: preview.latestScreenshot?.capturedAt ?? null,
+    actionTrace,
+    pendingIrreversibleAction: pendingAction,
+  };
+}
+
+/**
+ * Maps a `DecisionCard` (`W1-F`) into `NeedsYouDecisionItem` (`W1-E`).
+ * Strictly preserves the anti-fake-green invariant: only `approved_persisted`
+ * with a non-null `serverReceiptId` yields a verified persistence receipt.
+ */
+export function mapDecisionCardToNeedsYouItem(
+  card: DecisionCard,
+  params: {
+    readonly botName: string;
+    readonly targetLabel?: string;
+  },
+): NeedsYouDecisionItem {
+  const stateMap: Record<DecisionCard['status'], DecisionApprovalState> = {
+    read: 'read',
+    pending_verify: 'pending_verify',
+    approved_persisted: 'approved_persisted',
+    rejected: 'revoked',
+    revoked: 'revoked',
+  };
+
+  const riskLevel: DecisionRiskLevel =
+    card.riskLevel === 'high_irreversible' ? 'critical' : 'medium';
+
+  return {
+    id: card.id,
+    botId: card.botId,
+    botName: params.botName,
+    title: card.title,
+    summary: card.summary,
+    targetLabel: params.targetLabel,
+    mode: 'single',
+    riskLevel,
+    state: stateMap[card.status],
+    options: [
+      {
+        id: 'approve',
+        label: '确认放行并记录服务端审计回执',
+        destructive: card.riskLevel === 'high_irreversible',
+      },
+      {
+        id: 'reject',
+        label: '拒绝执行',
+      },
+    ],
+    receipt:
+      card.status === 'approved_persisted' &&
+      card.serverReceiptId &&
+      card.decidedAt
+        ? {
+            receiptId: card.serverReceiptId,
+            persistedAt: card.decidedAt,
+            serverVerified: true,
+            httpStatus: 200,
+            policyEpoch: card.policyEpoch,
+            controlEpoch: card.controlEpoch,
+            actorId: card.decidedBy ?? undefined,
+          }
+        : null,
+    revokedReason: card.revocationReason,
+    controlEpoch: card.controlEpoch,
+    createdAt: card.createdAt,
+  };
+}
+
+/**
+ * Maps `DecisionCardService.submitDecision()` (`W1-F`) into `DecisionSubmitResult` (`W1-E`).
+ */
+export function mapSubmitDecisionResultToUiResult(
+  result: SubmitDecisionResult,
+): DecisionSubmitResult {
+  if (result.card.status !== 'approved_persisted' || !result.serverReceiptId) {
+    return {
+      ok: false,
+      httpStatus: 409,
+      code: 'DECISION_NOT_APPROVED',
+      message: `Decision settled in status "${result.card.status}" without approval receipt.`,
+    };
+  }
+  return {
+    ok: true,
+    httpStatus: 200,
+    state: 'approved_persisted',
+    receipt: {
+      receiptId: result.serverReceiptId,
+      persistedAt: result.card.decidedAt ?? result.card.updatedAt,
+      serverVerified: true,
+      httpStatus: 200,
+      policyEpoch: result.card.policyEpoch,
+      controlEpoch: result.card.controlEpoch,
+      actorId: result.card.decidedBy ?? undefined,
+    },
+  };
+}
+
+/**
+ * Projects `OrchestrationEngine` (`W1-F`) blind-review run & tasks into
+ * `BlindReviewComparison` (`W1-E`) for `BlindReviewCompareView`.
+ */
+export function projectBlindReviewToCockpitView(params: {
+  readonly run: OrchestrationRun;
+  readonly tasks: readonly OrchestrationTask[];
+  readonly seatMetadata: Readonly<
+    Record<
+      string,
+      {
+        readonly label: string;
+        readonly engineLabel: string;
+        readonly verdict: BlindReviewVerdict;
+        readonly findings: BlindReviewSeat['findings'];
+        readonly latencyMs?: number;
+      }
+    >
+  >;
+  readonly divergencePoints?: readonly string[];
+  readonly conclusion?: string;
+}): BlindReviewComparison {
+  const blindTasks = params.tasks.filter((t) => t.taskKind === 'blind_review');
+  const dossierSha8 = params.run.dossierSha8 ?? '00000000';
+
+  const seats: BlindReviewSeat[] = blindTasks.map((task) => {
+    const meta = params.seatMetadata[task.id] ?? {
+      label: task.title,
+      engineLabel: task.assignedBotId ?? 'unknown-worker',
+      verdict:
+        task.status === 'succeeded'
+          ? 'pass'
+          : task.status === 'blind_review_rejected'
+            ? 'block'
+            : 'abstain',
+      findings: [],
+    };
+    const isRejected = task.status === 'blind_review_rejected';
+    return {
+      seatId: task.id,
+      label: meta.label,
+      engineLabel: meta.engineLabel,
+      verdict: isRejected ? 'block' : meta.verdict,
+      summary: task.resultSummary ?? '无摘要',
+      findings: isRejected && task.redFlagReason
+        ? [{ severity: 'P0', text: task.redFlagReason }, ...meta.findings]
+        : meta.findings,
+      sha8: task.receivedDossierSha8 ?? 'missing',
+      latencyMs: meta.latencyMs,
+    };
+  });
+
+  const autoDivergences = [...(params.divergencePoints ?? [])];
+  for (const task of blindTasks) {
+    if (task.redFlagReason) {
+      autoDivergences.push(`${task.id}: ${task.redFlagReason}`);
+    }
+  }
+
+  return {
+    reviewId: params.run.id,
+    title: params.run.title,
+    dossierSha8,
+    createdAt: params.run.createdAt,
+    seats,
+    divergencePoints: autoDivergences,
+    conclusion: params.conclusion,
+  };
+}
+
+export { ByosDriverError };

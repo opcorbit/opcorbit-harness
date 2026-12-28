@@ -35,6 +35,9 @@ describe('R1-07 · Protocol Contracts, SemVer Pinning, Circuit Breaker & Unified
         'grok 2.0.25 (d45bc0d81417, public 1.0.116) [unified]',
       ).raw,
     ).toBe('2.0.25');
+    expect(
+      assertCliVersionSupported('grok', 'grok 1.0.116 (d45bc0d81417)').raw,
+    ).toBe('1.0.116');
 
     // Out-of-range major upgrades MUST fail closed
     expect(() => assertCliVersionSupported('agy', '2.0.0')).toThrowError(
@@ -43,6 +46,9 @@ describe('R1-07 · Protocol Contracts, SemVer Pinning, Circuit Breaker & Unified
     expect(() =>
       assertCliVersionSupported('codex', 'codex-cli 1.0.0'),
     ).toThrowError(/outside pinned supportedVersionRange/);
+    expect(() => assertCliVersionSupported('grok', 'grok 0.9.9')).toThrowError(
+      /outside pinned supportedVersionRange/,
+    );
     expect(() => assertCliVersionSupported('grok', 'grok 3.0.0')).toThrowError(
       /outside pinned supportedVersionRange/,
     );

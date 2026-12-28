@@ -1,0 +1,21 @@
+{
+  "name": "@opcorbit/plane1-integration-suite",
+  "version": "0.1.0",
+  "license": "Apache-2.0",
+  "private": true,
+  "type": "module",
+  "description": "Cross-package real E2E integration & anti-fake-green verification suite across all 6 OpcOrbit Wave 1 Plane 1 packages",
+  "engines": {
+    "node": ">=24.0.0 <25.0.0"
+  },
+  "exports": {
+    ".": {
+      "types": "./src/bridges.ts",
+      "import": "./src/bridges.ts"
+    }
+  },
+  "scripts": {
+    "typecheck": "PATH=\"../../node_modules/.bin:$PATH\" tsc -p tsconfig.json --noEmit",
+    "test": "PATH=\"../../node_modules/.bin:$PATH\" vitest run --config vitest.config.ts"
+  }
+}
