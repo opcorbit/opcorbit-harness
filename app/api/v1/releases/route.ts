@@ -52,7 +52,10 @@ const IssueReleaseBodySchema = z.object({
   }),
   purpose: AuthorizationPurposeSchema.optional(),
   expectedEvidenceVersion: z.number().int().positive().optional(),
+  expectedPolicyEpoch: z.number().int().positive().optional(),
+  policyEpoch: z.number().int().positive().optional(),
   expectedControlEpoch: z.number().int().positive().optional(),
+  controlEpoch: z.number().int().positive().optional(),
   reviewerActorId: z.string().min(3).max(64),
   smeSinglePersonModeEnabled: z.boolean().optional(),
   requestSinglePersonSelfReview: z.boolean().optional(),
@@ -218,6 +221,7 @@ export async function POST(request: Request) {
   }
 
   // C01 fail-closed revocation check before issuing release
+  const expectedControlEpoch = body.expectedControlEpoch ?? body.controlEpoch;
   const currentControlEpoch = runtime.controlPlane.getControlEpoch(
     actor.tenantId,
     body.opportunityId,
@@ -226,12 +230,12 @@ export async function POST(request: Request) {
     runtime.assertMutationAllowedSync(
       actor.tenantId,
       null,
-      body.expectedControlEpoch,
+      expectedControlEpoch,
     );
     runtime.assertMutationAllowedSync(
       actor.tenantId,
       body.opportunityId,
-      body.expectedControlEpoch,
+      expectedControlEpoch,
     );
   } catch (err) {
     if (err instanceof ControlRevocationError) {
@@ -339,6 +343,7 @@ export async function POST(request: Request) {
     }),
     data: {
       release: issued.release,
+      approvalSigned: true,
       serverReceipt,
     },
   });

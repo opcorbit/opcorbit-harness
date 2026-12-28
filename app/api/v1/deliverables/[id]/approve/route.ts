@@ -39,7 +39,9 @@ const ApproveBodySchema = z.object({
   expectedRenderedSha256: Sha256HexSchema,
   ifMatchVersion: z.number().int().positive().optional(),
   expectedPolicyEpoch: z.number().int().positive().optional(),
+  policyEpoch: z.number().int().positive().optional(),
   expectedControlEpoch: z.number().int().positive().optional(),
+  controlEpoch: z.number().int().positive().optional(),
   smeSinglePersonModeEnabled: z.boolean().optional(),
   requestSinglePersonSelfReview: z.boolean().optional(),
   singlePersonModeOptInAt: z.iso.datetime().nullable().optional(),
@@ -184,6 +186,9 @@ export async function POST(
 
   // C01 fail-closed revocation check BEFORE committing approval
   const targetDraft = lookup.value;
+  const effectiveExpectedPolicyEpoch = body.expectedPolicyEpoch ?? body.policyEpoch;
+  const effectiveExpectedControlEpoch =
+    body.expectedControlEpoch ?? body.controlEpoch;
   const currentControlEpoch = runtime.controlPlane.getControlEpoch(
     actor.tenantId,
     targetDraft.record.opportunityId,
@@ -192,12 +197,12 @@ export async function POST(
     runtime.assertMutationAllowedSync(
       actor.tenantId,
       null,
-      body.expectedControlEpoch,
+      effectiveExpectedControlEpoch,
     );
     runtime.assertMutationAllowedSync(
       actor.tenantId,
       targetDraft.record.opportunityId,
-      body.expectedControlEpoch,
+      effectiveExpectedControlEpoch,
     );
   } catch (err) {
     if (err instanceof ControlRevocationError) {
@@ -219,8 +224,8 @@ export async function POST(
     projectId: body.projectId,
     ifMatchVersion,
     expectedRenderedSha256: body.expectedRenderedSha256,
-    expectedPolicyEpoch: body.expectedPolicyEpoch,
-    expectedControlEpoch: body.expectedControlEpoch,
+    expectedPolicyEpoch: effectiveExpectedPolicyEpoch,
+    expectedControlEpoch: effectiveExpectedControlEpoch,
     currentControlEpoch,
     operationId,
     idempotencyKey,
@@ -282,6 +287,10 @@ export async function POST(
       deliverable: result.draft,
       approvalSigned: true,
       approvalReceipt: result.approvalReceipt,
+      serverReceipt: {
+        ...result.approvalReceipt,
+        receiptId: result.approvalReceipt.receiptId,
+      },
       externalMessagesSent: 0,
     },
   });

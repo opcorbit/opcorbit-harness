@@ -688,6 +688,30 @@ export class DeviceTrustPolicyService {
     return res ? structuredClone(res) : null;
   }
 
+  hydrateResourcesFromPersisted(
+    resources: readonly VersionedDecisionResource[],
+  ): void {
+    for (const res of resources) {
+      const key = this.resourceKey(
+        res.tenantId,
+        res.resourceType,
+        res.resourceId,
+      );
+      this.resources.set(key, structuredClone(res));
+      const existingEpoch = this.getControlEpoch(res.tenantId);
+      if (res.controlEpoch > existingEpoch) {
+        this.tenantControlEpochs.set(res.tenantId, res.controlEpoch);
+      }
+    }
+  }
+
+  syncTenantControlEpoch(tenantId: string, epoch: number): void {
+    const current = this.getControlEpoch(tenantId);
+    if (epoch > current) {
+      this.tenantControlEpochs.set(tenantId, epoch);
+    }
+  }
+
   /**
    * F08 / US-044 / US-102: Atomic compare-and-swap serialization for dual-device decisions.
    * - Verifies F06 device trust if `deviceTrustId` is provided (unbound -> 401 clear-screen).

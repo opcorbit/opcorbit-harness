@@ -13,6 +13,7 @@ import {
   pgLoadCommandIdempotency,
   pgLoadConversations,
   pgLoadDeliverableDrafts,
+  pgLoadDualDeviceDecisionResources,
   pgLoadInboxItems,
   pgLoadLatestControlEpochs,
   pgLoadOpportunityStates,
@@ -22,6 +23,7 @@ import {
   pgUpsertCommandIdempotency,
   pgUpsertConversation,
   pgUpsertDeliverableDraft,
+  pgUpsertDualDeviceDecisionResource,
   pgUpsertInboxItem,
   pgUpsertOpportunityState,
   pgUpsertRelease,
@@ -55,6 +57,11 @@ import {
   type ConversationThread,
 } from '@/domain/conversations';
 import {
+  getDeviceTrustService,
+  type DeviceTrustPolicyService,
+  type VersionedDecisionResource,
+} from '@/policy/device-trust';
+import {
   getOrCreateAppPool,
   isServingRuntimeMode,
   resolveLivePgDatabaseUrl,
@@ -72,6 +79,7 @@ interface HydrationRecord {
   releaseStore: ReleaseStore;
   deliverableStore: DeliverableStore;
   vault: ArtifactVaultService;
+  deviceService: DeviceTrustPolicyService;
   promise: Promise<void>;
 }
 
@@ -191,6 +199,7 @@ export async function ensureCoreStateHydratedFromPg(
   const deliverableStore = getDeliverableStore();
   const releaseStore = getReleaseStore();
   const vault = getArtifactVault();
+  const deviceService = getDeviceTrustService();
 
   const existing = hydratedByRuntime.get(runtime);
   if (
@@ -198,7 +207,8 @@ export async function ensureCoreStateHydratedFromPg(
     existing &&
     existing.releaseStore === releaseStore &&
     existing.deliverableStore === deliverableStore &&
-    existing.vault === vault
+    existing.vault === vault &&
+    existing.deviceService === deviceService
   ) {
     await existing.promise;
     return true;
@@ -221,6 +231,7 @@ export async function ensureCoreStateHydratedFromPg(
         approvalReceipts,
         conversations,
         idempotencyRows,
+        decisionResources,
       ] = await Promise.all([
         pgLoadLatestControlEpochs(pool, tenantId),
         pgLoadSessions(pool, tenantId),
@@ -233,6 +244,7 @@ export async function ensureCoreStateHydratedFromPg(
         pgLoadApprovalReceipts(pool, tenantId),
         pgLoadConversations(pool, tenantId),
         pgLoadCommandIdempotency(pool, tenantId),
+        pgLoadDualDeviceDecisionResources(pool, tenantId),
       ]);
 
       for (const ce of controlEpochs) {
@@ -241,6 +253,7 @@ export async function ensureCoreStateHydratedFromPg(
           ce.opportunityId,
           ce.epochValue,
         );
+        deviceService.syncTenantControlEpoch(ce.tenantId, ce.epochValue);
       }
 
       for (const row of sessions) {
@@ -353,6 +366,10 @@ export async function ensureCoreStateHydratedFromPg(
       if (idempotencyRows.length > 0) {
         runtime.hydrateIdempotencyFromPersisted(idempotencyRows);
       }
+
+      if (decisionResources.length > 0) {
+        deviceService.hydrateResourcesFromPersisted(decisionResources);
+      }
     } catch (err) {
       hydratedByRuntime.delete(runtime);
       throw wrapPgError('hydrate', err);
@@ -363,6 +380,7 @@ export async function ensureCoreStateHydratedFromPg(
     releaseStore,
     deliverableStore,
     vault,
+    deviceService,
     promise: runHydration,
   });
 
@@ -655,5 +673,19 @@ export async function persistIdempotencyToPg(
     });
   } catch (err) {
     throw wrapPgError('persistIdempotency', err);
+  }
+}
+
+export async function persistDualDeviceDecisionResourceToPg(
+  runtime: RuntimeState,
+  resource: VersionedDecisionResource,
+): Promise<void> {
+  const pool = resolveCorePersistencePool(runtime);
+  if (!pool) return;
+  try {
+    await ensureBaseRows(pool, runtime);
+    await pgUpsertDualDeviceDecisionResource(pool, resource);
+  } catch (err) {
+    throw wrapPgError('persistDualDeviceDecisionResource', err);
   }
 }

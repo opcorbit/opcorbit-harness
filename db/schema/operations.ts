@@ -540,3 +540,62 @@ export const artifactDownloadReceipts = pgTable(
     ),
   ],
 );
+
+export const dualDeviceDecisionResources = pgTable(
+  'dual_device_decision_resources',
+  {
+    tenantId: text('tenant_id')
+      .notNull()
+      .references(() => tenants.id, { onDelete: 'restrict' }),
+    resourceType: text('resource_type').notNull(),
+    resourceId: text('resource_id').notNull(),
+    projectId: text('project_id').notNull(),
+    opportunityId: text('opportunity_id').notNull(),
+    version: integer('version').notNull().default(1),
+    evidenceVersion: integer('evidence_version').notNull().default(1),
+    policyEpoch: bigint('policy_epoch', { mode: 'number' })
+      .notNull()
+      .default(1),
+    controlEpoch: bigint('control_epoch', { mode: 'number' })
+      .notNull()
+      .default(1),
+    status: text('status').notNull().default('pending_review'),
+    effectiveExecutorId: text('effective_executor_id'),
+    dispatchCount: integer('dispatch_count').notNull().default(0),
+    activeDecision: jsonb('active_decision').$type<Record<string, unknown> | null>(),
+    decisionLog: jsonb('decision_log')
+      .$type<Array<Record<string, unknown>>>()
+      .notNull()
+      .default(sql`'[]'::jsonb`),
+    conflicts: jsonb('conflicts')
+      .$type<Array<Record<string, unknown>>>()
+      .notNull()
+      .default(sql`'[]'::jsonb`),
+    lateStaleResults: jsonb('late_stale_results')
+      .$type<Array<Record<string, unknown>>>()
+      .notNull()
+      .default(sql`'[]'::jsonb`),
+    updatedAt: timestamp('updated_at', { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    uniqueIndex('dual_device_decision_resources_pk_uidx').on(
+      table.tenantId,
+      table.resourceType,
+      table.resourceId,
+    ),
+    index('dual_device_decision_resources_tenant_project_idx').on(
+      table.tenantId,
+      table.projectId,
+    ),
+    check(
+      'dual_device_decision_resource_type_chk',
+      sql`${table.resourceType} IN ('release', 'deliverable_draft', 'work_item')`,
+    ),
+    check(
+      'dual_device_decision_status_chk',
+      sql`${table.status} IN ('pending_review', 'approved', 'returned_for_revision', 'revoked_invalidated', 'cancelled', 'reassigned', 'invalidated_by_evidence')`,
+    ),
+  ],
+);

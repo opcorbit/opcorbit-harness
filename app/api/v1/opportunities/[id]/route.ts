@@ -2,6 +2,7 @@ import {
   apiSuccessResponse,
   buildDefaultMeta,
   createRequestId,
+  ensureCoreStateHydratedFromPg,
   getRuntimeState,
   requireAuthContext,
   uniformNotFoundResponse,
@@ -15,6 +16,7 @@ export async function GET(
 ) {
   const requestId = createRequestId(request);
   const runtime = getRuntimeState();
+  await ensureCoreStateHydratedFromPg(runtime);
   const auth = requireAuthContext(request, requestId, runtime);
   if (!auth.ok) return auth.response;
 

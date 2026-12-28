@@ -1,19 +1,29 @@
 import { NextResponse } from 'next/server';
 import { z } from 'zod';
 import {
+  CorePersistenceUnavailableError,
   apiErrorResponse,
   apiSuccessResponse,
   buildDefaultMeta,
   computeCanonicalParamsHash,
   createRequestId,
+  ensureCoreStateHydratedFromPg,
   extractIdempotencyKey,
   extractOperationId,
   getRuntimeState,
   parseIfMatchVersion,
+  persistArtifactToPg,
+  persistDeliverableDraftToPg,
+  persistIdempotencyToPg,
+  persistOpportunityToPg,
+  persistReleaseToPg,
   requireAuthContext,
   uniformNotFoundResponse,
   idempotencyKeyRequiredResponse,
 } from '@/http';
+import { getArtifactVault } from '@/artifacts';
+import { getDeliverableStore } from '@/domain/marketing';
+import { getReleaseStore } from '@/domain/releases';
 
 export const dynamic = 'force-dynamic';
 
@@ -23,6 +33,7 @@ const SupplementEvidenceBodySchema = z.object({
   excerpt: z.string().min(1).max(2000),
   observedDate: z.string().min(8).max(32).optional(),
   expired: z.boolean().optional(),
+  verifiesBuyerRole: z.boolean().optional(),
 });
 
 export async function POST(
@@ -31,6 +42,7 @@ export async function POST(
 ) {
   const requestId = createRequestId(request);
   const runtime = getRuntimeState();
+  await ensureCoreStateHydratedFromPg(runtime);
   const auth = requireAuthContext(request, requestId, runtime);
   if (!auth.ok) return auth.response;
 
@@ -131,10 +143,73 @@ export async function POST(
     excerpt: parsed.data.excerpt,
     observedDate: parsed.data.observedDate,
     expired: parsed.data.expired,
+    verifiesBuyerRole: parsed.data.verifiesBuyerRole,
   });
 
   if (!result) {
     return uniformNotFoundResponse(requestId);
+  }
+
+  // Synchronize updated opportunity (evidenceVersion, policyEpoch, buyerVerified) & dependent invalidations to ReleaseStore / DeliverableStore / Vault
+  const deliverableStore = getDeliverableStore();
+  const releaseStore = getReleaseStore();
+  const vault = getArtifactVault();
+  const nowIso = result.opportunity.updatedAt;
+  const relOpp = releaseStore.opportunities.get(id);
+  if (relOpp) {
+    relOpp.evidenceVersion = result.opportunity.evidenceVersion;
+    relOpp.policyEpoch = result.opportunity.policyEpoch;
+    relOpp.buyerVerified = result.opportunity.buyerVerified;
+    relOpp.updatedAt = nowIso;
+    if (result.opportunity.buyerVerified) {
+      relOpp.missingEvidence = relOpp.missingEvidence.filter(
+        (m) => !m.blocksStage04Release,
+      );
+    }
+    for (const rel of releaseStore.releases.values()) {
+      if (
+        rel.record.tenantId === relOpp.tenantId &&
+        rel.record.opportunityId === id &&
+        rel.record.evidenceVersion < relOpp.evidenceVersion &&
+        rel.record.status === 'active'
+      ) {
+        rel.record.status = 'invalidated';
+        rel.record.invalidatedAt = rel.record.invalidatedAt ?? nowIso;
+        rel.revocationReason = 'evidence_revised';
+        rel.version += 1;
+      }
+    }
+    deliverableStore.invalidateByOpportunity(id, 'evidence_revised', nowIso);
+    vault.invalidateByOpportunity(id, 'evidence_revised', nowIso);
+  }
+
+  try {
+    await persistOpportunityToPg(runtime, result.opportunity);
+    for (const rel of releaseStore.releases.values()) {
+      if (rel.record.opportunityId === id) {
+        await persistReleaseToPg(runtime, rel);
+      }
+    }
+    for (const draft of deliverableStore.drafts.values()) {
+      if (draft.record.opportunityId === id) {
+        await persistDeliverableDraftToPg(runtime, draft);
+      }
+    }
+    for (const artId of result.backendInvalidation.allInvalidatedArtifactIds) {
+      const entry = vault.getEntrySnapshot(artId);
+      if (entry) await persistArtifactToPg(runtime, entry);
+    }
+  } catch (err) {
+    if (err instanceof CorePersistenceUnavailableError) {
+      return apiErrorResponse({
+        status: 503,
+        code: 'CHANNEL_UNAVAILABLE_NO_FALLBACK',
+        message: err.message,
+        requestId,
+        operationId,
+      });
+    }
+    throw err;
   }
 
   const controlEpoch = runtime.controlPlane.getControlEpoch(
@@ -162,18 +237,22 @@ export async function POST(
 
   if (idempotencyKey) {
     const clonedBody = (await response.clone().json()) as Record<string, unknown>;
-    runtime.recordIdempotency({
+    const idemRec = {
       tenantId: actor.tenantId,
       actorId: actor.actorId,
       scope,
       idempotencyKey,
       operationId,
       paramsHash,
+      expectedVersion: ifMatch.version,
+      outcomeStatus: 'completed' as const,
       status: 201,
       body: clonedBody,
       etagVersion: result.opportunity.evidenceVersion,
       createdAt: new Date().toISOString(),
-    });
+    };
+    runtime.recordIdempotency(idemRec);
+    await persistIdempotencyToPg(runtime, idemRec);
   }
 
   return response;

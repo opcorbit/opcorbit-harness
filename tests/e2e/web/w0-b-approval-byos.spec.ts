@@ -255,12 +255,23 @@ test.describe('W0-B Regression: Real Server Approval Persistence (R0-01) & Stick
         '服务端重开校验通过',
       );
 
+      const tamperResPromise = page.waitForResponse(
+        (res) =>
+          res.url().includes('/verify-reopen') &&
+          res.request().method() === 'POST',
+      );
       await page.getByTestId('verify-reopen-tamper-btn').click();
+      const tamperRes = await tamperResPromise;
+      expect(tamperRes.status()).toBe(409);
       await expect(page.getByTestId('reopen-verification-result')).toContainText(
         '禁止标记为已安全保存',
       );
 
-      expect(consoleErrors).toEqual([]);
+      // Filter only the intentional HTTP 409 browser resource log from the tamper negative probe
+      const unexpectedConsoleErrors = consoleErrors.filter(
+        (msg) => !msg.includes('status of 409'),
+      );
+      expect(unexpectedConsoleErrors).toEqual([]);
       expect(pageErrors).toEqual([]);
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });

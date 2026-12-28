@@ -7,13 +7,22 @@ import {
   buildDefaultMeta,
   computeCanonicalParamsHash,
   createRequestId,
+  ensureCoreStateHydratedFromPg,
   extractIdempotencyKey,
   extractOperationId,
   getRuntimeState,
   parseIfMatchVersion,
+  persistArtifactToPg,
+  persistDeliverableDraftToPg,
+  persistIdempotencyToPg,
+  persistOpportunityToPg,
+  persistReleaseToPg,
   requireAuthContext,
   uniformNotFoundResponse,
 } from '@/http';
+import { getArtifactVault } from '@/artifacts';
+import { getDeliverableStore } from '@/domain/marketing';
+import { getReleaseStore } from '@/domain/releases';
 import {
   idempotencyKeyRequiredResponse,
   preconditionRequiredResponse,
@@ -37,6 +46,7 @@ export async function POST(
 ) {
   const requestId = createRequestId(request);
   const runtime = getRuntimeState();
+  await ensureCoreStateHydratedFromPg(runtime);
   const auth = requireAuthContext(request, requestId, runtime);
   if (!auth.ok) return auth.response;
 
@@ -159,6 +169,49 @@ export async function POST(
       return uniformNotFoundResponse(requestId);
     }
 
+    // Synchronize updated opportunity & cascade invalidation to ReleaseStore / DeliverableStore / Vault and persist to PG18
+    const deliverableStore = getDeliverableStore();
+    const releaseStore = getReleaseStore();
+    const vault = getArtifactVault();
+    const nowIso = result.opportunity.updatedAt;
+    const relOpp = releaseStore.opportunities.get(id);
+    if (relOpp) {
+      relOpp.evidenceVersion = result.opportunity.evidenceVersion;
+      relOpp.policyEpoch = result.opportunity.policyEpoch;
+      relOpp.buyerVerified = result.opportunity.buyerVerified;
+      relOpp.updatedAt = nowIso;
+      for (const rel of releaseStore.releases.values()) {
+        if (
+          rel.record.tenantId === relOpp.tenantId &&
+          rel.record.opportunityId === id &&
+          rel.record.status === 'active'
+        ) {
+          rel.record.status = 'invalidated';
+          rel.record.invalidatedAt = rel.record.invalidatedAt ?? nowIso;
+          rel.revocationReason = triggerReason;
+          rel.version += 1;
+        }
+      }
+      deliverableStore.invalidateByOpportunity(id, triggerReason, nowIso);
+      vault.invalidateByOpportunity(id, triggerReason, nowIso);
+    }
+
+    await persistOpportunityToPg(runtime, result.opportunity);
+    for (const rel of releaseStore.releases.values()) {
+      if (rel.record.opportunityId === id) {
+        await persistReleaseToPg(runtime, rel);
+      }
+    }
+    for (const draft of deliverableStore.drafts.values()) {
+      if (draft.record.opportunityId === id) {
+        await persistDeliverableDraftToPg(runtime, draft);
+      }
+    }
+    for (const artId of result.backendInvalidation.allInvalidatedArtifactIds) {
+      const entry = vault.getEntrySnapshot(artId);
+      if (entry) await persistArtifactToPg(runtime, entry);
+    }
+
     const controlEpoch = runtime.controlPlane.getControlEpoch(
       actor.tenantId,
       opp.opportunityId,
@@ -183,18 +236,22 @@ export async function POST(
     });
 
     const clonedBody = (await response.clone().json()) as Record<string, unknown>;
-    runtime.recordIdempotency({
+    const idemRec = {
       tenantId: actor.tenantId,
       actorId: actor.actorId,
       scope,
       idempotencyKey,
       operationId,
       paramsHash,
+      expectedVersion: ifMatch.version,
+      outcomeStatus: 'completed' as const,
       status: 200,
       body: clonedBody,
       etagVersion: result.opportunity.evidenceVersion,
       createdAt: new Date().toISOString(),
-    });
+    };
+    runtime.recordIdempotency(idemRec);
+    await persistIdempotencyToPg(runtime, idemRec);
 
     return response;
   } catch (err) {

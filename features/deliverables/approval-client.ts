@@ -36,6 +36,7 @@ export interface ClientFailure {
   message: string;
   requestId: string | null;
   clearClientCache: boolean;
+  payload?: unknown;
 }
 
 export type ClientResult<T> = { ok: true; status: number; data: T } | ClientFailure;
@@ -289,6 +290,7 @@ export async function requestServerJson(
         message,
         requestId,
         clearClientCache,
+        payload: parsedJson,
       };
     }
 
@@ -1144,7 +1146,41 @@ export async function submitServerReopenVerification(params: {
       },
     },
   );
-  if (!res.ok) return res;
+  if (!res.ok) {
+    // W0-A fail-closed contract: tampered bytes return HTTP 409 DIGEST_MISMATCH with data.verification (verified=false)
+    if (res.status === 409 && res.code === 'DIGEST_MISMATCH' && res.payload) {
+      const tamperEnvelope = z
+        .object({
+          ok: z.literal(false),
+          code: z.literal('DIGEST_MISMATCH'),
+          data: z.object({
+            verification: VerifyReopenEnvelopeSchema.shape.data.shape.verification,
+          }),
+        })
+        .safeParse(res.payload);
+      if (
+        tamperEnvelope.success &&
+        tamperEnvelope.data.data.verification.serverReleaseReceiptId ===
+          params.serverReleaseReceiptId &&
+        tamperEnvelope.data.data.verification.verified === false
+      ) {
+        const v = tamperEnvelope.data.data.verification;
+        return {
+          ok: true,
+          status: 409,
+          data: {
+            verified: false,
+            localSha256: v.reopenedLocalSha256,
+            byteLength: v.reopenedByteLength,
+            receiptId: v.serverReleaseReceiptId,
+            verifiedAt: v.verifiedAt,
+            message: `${params.label}：服务端重开校验失败（HTTP 409 DIGEST_MISMATCH · 回执 ${v.serverReleaseReceiptId}），本地文件 SHA-256 与服务端放行摘要不一致，禁止标记为已安全保存！`,
+          },
+        };
+      }
+    }
+    return res;
+  }
 
   const parsed = VerifyReopenEnvelopeSchema.safeParse(res.json);
   if (
@@ -1581,6 +1617,7 @@ export async function submitSupplementBuyerEvidence(params: {
         excerpt: '已补充提交买单人角色确认说明，待服务端复核并更新证据版本。',
         observedDate: new Date().toISOString().slice(0, 10),
         expired: false,
+        verifiesBuyerRole: true,
       },
     },
   );

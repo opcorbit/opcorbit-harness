@@ -96,6 +96,7 @@ export type AuthorizeAndFetchArtifactResult =
         | 'ARTIFACT_REVOKED_OR_SUPERSEDED'
         | 'ARTIFACT_NOT_APPROVED_FOR_DOWNLOAD'
         | 'RELEASE_INVALID_OR_EXPIRED'
+        | 'CONTROL_EPOCH_REVOKED'
         | 'EPOCH_OR_VERSION_STALE'
         | 'SOURCE_UNREADABLE_FROZEN'
         | 'INTEGRITY_DIGEST_MISMATCH';
@@ -554,6 +555,8 @@ export class ArtifactVaultService {
     artifactId: string;
     approvalStatus: ArtifactRecord['approvalStatus'];
     supersededByArtifactId?: string | null;
+    originalReleaseEpoch?: number;
+    controlEpoch?: number;
   }): ArtifactRecord | null {
     const entry = this.entries.get(params.artifactId);
     if (!entry) return null;
@@ -564,6 +567,20 @@ export class ArtifactVaultService {
     entry.record.approvalStatus = params.approvalStatus;
     if (params.supersededByArtifactId !== undefined) {
       entry.supersededByArtifactId = params.supersededByArtifactId;
+    }
+    if (
+      params.approvalStatus === 'approved_internal_only' &&
+      params.originalReleaseEpoch !== undefined &&
+      params.originalReleaseEpoch > entry.originalReleaseEpoch
+    ) {
+      entry.originalReleaseEpoch = params.originalReleaseEpoch;
+    }
+    if (
+      params.approvalStatus === 'approved_internal_only' &&
+      params.controlEpoch !== undefined &&
+      params.controlEpoch > entry.controlEpoch
+    ) {
+      entry.controlEpoch = params.controlEpoch;
     }
     return structuredClone(entry.record);
   }
@@ -580,6 +597,9 @@ export class ArtifactVaultService {
     artifactId: string;
     action: FetchArtifactAction;
     requestId: string;
+    currentControlEpoch?: number;
+    callerSessionId?: string | null;
+    isSessionRevoked?: (sessionId: string) => boolean;
     now?: string;
   }): AuthorizeAndFetchArtifactResult {
     const lookup = constantWorkLookup<StoredArtifactEntry>({
@@ -677,6 +697,41 @@ export class ArtifactVaultService {
         message:
           '交付件所属证据版本或策略代次已过期，旧链接已立即拒绝，须基于最新有效版本重新核准',
       };
+    }
+
+    // 4b. F04 Real C01 Control Epoch & Session Revocation Check (fail-closed 410 on preview & download)
+    if (
+      params.currentControlEpoch !== undefined &&
+      params.currentControlEpoch > entry.originalReleaseEpoch
+    ) {
+      return {
+        ok: false,
+        status: 410,
+        code: 'CONTROL_EPOCH_REVOKED',
+        message: `C01 撤权纪元已推进（当前纪元 ${params.currentControlEpoch} > 工件原始发行纪元 ${entry.originalReleaseEpoch}），旧工件禁止访问或预览`,
+      };
+    }
+
+    if (params.isSessionRevoked) {
+      if (entry.sessionId && params.isSessionRevoked(entry.sessionId)) {
+        return {
+          ok: false,
+          status: 410,
+          code: 'CONTROL_EPOCH_REVOKED',
+          message: `工件关联签发会话 ${entry.sessionId} 已撤权，禁止访问或预览`,
+        };
+      }
+      if (
+        params.callerSessionId &&
+        params.isSessionRevoked(params.callerSessionId)
+      ) {
+        return {
+          ok: false,
+          status: 410,
+          code: 'CONTROL_EPOCH_REVOKED',
+          message: '当前会话已撤权，禁止访问或预览',
+        };
+      }
     }
 
     // 5. Downloads require explicit internal approval (v1 returned for revision or draft cannot download!)

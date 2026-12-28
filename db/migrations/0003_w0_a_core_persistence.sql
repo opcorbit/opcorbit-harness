@@ -162,4 +162,41 @@ ALTER TABLE command_idempotency
   ADD COLUMN IF NOT EXISTS audit_event_id TEXT,
   ADD COLUMN IF NOT EXISTS etag_version INTEGER;
 
+-- 10. Dual-Device Decision Resources (F08 / Mobile submit_review PG18 persistence)
+CREATE TABLE IF NOT EXISTS dual_device_decision_resources (
+  tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE RESTRICT,
+  resource_type TEXT NOT NULL,
+  resource_id TEXT NOT NULL,
+  project_id TEXT NOT NULL,
+  opportunity_id TEXT NOT NULL,
+  version INTEGER NOT NULL DEFAULT 1,
+  evidence_version INTEGER NOT NULL DEFAULT 1,
+  policy_epoch BIGINT NOT NULL DEFAULT 1,
+  control_epoch BIGINT NOT NULL DEFAULT 1,
+  status TEXT NOT NULL DEFAULT 'pending_review',
+  effective_executor_id TEXT,
+  dispatch_count INTEGER NOT NULL DEFAULT 0,
+  active_decision JSONB,
+  decision_log JSONB NOT NULL DEFAULT '[]'::jsonb,
+  conflicts JSONB NOT NULL DEFAULT '[]'::jsonb,
+  late_stale_results JSONB NOT NULL DEFAULT '[]'::jsonb,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (tenant_id, resource_type, resource_id),
+  CONSTRAINT dual_device_decision_resource_type_chk
+    CHECK (resource_type IN ('release', 'deliverable_draft', 'work_item')),
+  CONSTRAINT dual_device_decision_status_chk
+    CHECK (status IN (
+      'pending_review',
+      'approved',
+      'returned_for_revision',
+      'revoked_invalidated',
+      'cancelled',
+      'reassigned',
+      'invalidated_by_evidence'
+    ))
+);
+
+CREATE INDEX IF NOT EXISTS dual_device_decision_resources_tenant_project_idx
+  ON dual_device_decision_resources (tenant_id, project_id, updated_at DESC);
+
 COMMIT;

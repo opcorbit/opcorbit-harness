@@ -54,6 +54,7 @@ export {
   persistControlEpochToPg,
   persistConversationToPg,
   persistDeliverableDraftToPg,
+  persistDualDeviceDecisionResourceToPg,
   persistIdempotencyToPg,
   persistInboxItemToPg,
   persistOpportunityToPg,

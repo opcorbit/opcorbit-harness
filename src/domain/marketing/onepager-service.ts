@@ -175,6 +175,7 @@ export type MarketingErrorCode =
 export type GenerateBrandOnePagerInput = Stage04ControlledRenderInput & {
   actor: Actor;
   visibleToOperator?: boolean;
+  controlEpoch?: number;
   /**
    * Extra runtime keys are intentionally inspectable so `#11` contamination
    * attempts (raw 03 records, sensitive attachments, 03 chat history) are
@@ -219,6 +220,7 @@ export interface RedraftDeliverableInput {
   ifMatchVersion: number;
   revisionIntent: AuthorizedRevisionIntent;
   revisionNote?: string;
+  controlEpoch?: number;
   /**
    * If true, indicates the requested edit requires new business facts outside
    * the 3 approved fields -> rejected with REQUIRES_STAGE03_REVERIFICATION (US-035).
@@ -793,6 +795,13 @@ export class DeliverableStore {
       version: nextVersion,
     });
 
+    const rawControlEpoch =
+      typeof input.controlEpoch === 'number' &&
+      Number.isInteger(input.controlEpoch) &&
+      input.controlEpoch >= 1
+        ? input.controlEpoch
+        : verify.release.controlEpoch ?? 1;
+
     const storedArtifact = this.vault.storeImmutableArtifact({
       tenantId: req.tenantId,
       projectId: req.projectId,
@@ -803,6 +812,8 @@ export class DeliverableStore {
       content: rendered.markdown,
       evidenceVersion: req.evidenceVersion,
       policyEpoch: req.policyEpoch,
+      originalReleaseEpoch: rawControlEpoch,
+      controlEpoch: rawControlEpoch,
       approvalStatus: 'draft_pending_review',
       visibleToOperator:
         visibleToOperator ?? verify.release.visibleToOperator,
@@ -1050,6 +1061,13 @@ export class DeliverableStore {
       revisionNote,
     });
 
+    const redraftControlEpoch =
+      typeof input.controlEpoch === 'number' &&
+      Number.isInteger(input.controlEpoch) &&
+      input.controlEpoch >= 1
+        ? input.controlEpoch
+        : verify.release.controlEpoch ?? 1;
+
     const storedArtifact = this.vault.storeImmutableArtifact({
       tenantId: previous.record.tenantId,
       projectId: previous.record.projectId,
@@ -1060,6 +1078,8 @@ export class DeliverableStore {
       content: rendered.markdown,
       evidenceVersion: previous.record.evidenceVersion,
       policyEpoch: previous.record.policyEpoch,
+      originalReleaseEpoch: redraftControlEpoch,
+      controlEpoch: redraftControlEpoch,
       approvalStatus: 'draft_pending_review',
       visibleToOperator: previous.visibleToOperator,
       createdAt: now,
@@ -1334,6 +1354,8 @@ export class DeliverableStore {
       this.vault.updateArtifactApprovalStatus({
         artifactId: draft.record.artifactId,
         approvalStatus: 'approved_internal_only',
+        originalReleaseEpoch: effectiveControlEpoch,
+        controlEpoch: effectiveControlEpoch,
       });
     }
 

@@ -12,6 +12,7 @@ import type {
   LeafTurnUsageReceipt,
   ModelSwitchEvent,
 } from '@/domain/conversations/model-switch';
+import type { VersionedDecisionResource } from '@/policy/device-trust';
 
 export class CorePersistenceUnavailableError extends Error {
   readonly code = 'PG_CORE_PERSISTENCE_UNAVAILABLE' as const;
@@ -302,6 +303,30 @@ ALTER TABLE command_idempotency
   ADD COLUMN IF NOT EXISTS run_id TEXT,
   ADD COLUMN IF NOT EXISTS audit_event_id TEXT,
   ADD COLUMN IF NOT EXISTS etag_version INTEGER;
+
+CREATE TABLE IF NOT EXISTS dual_device_decision_resources (
+  tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE RESTRICT,
+  resource_type TEXT NOT NULL,
+  resource_id TEXT NOT NULL,
+  project_id TEXT NOT NULL,
+  opportunity_id TEXT NOT NULL,
+  version INTEGER NOT NULL DEFAULT 1,
+  evidence_version INTEGER NOT NULL DEFAULT 1,
+  policy_epoch BIGINT NOT NULL DEFAULT 1,
+  control_epoch BIGINT NOT NULL DEFAULT 1,
+  status TEXT NOT NULL DEFAULT 'pending_review',
+  effective_executor_id TEXT,
+  dispatch_count INTEGER NOT NULL DEFAULT 0,
+  active_decision JSONB,
+  decision_log JSONB NOT NULL DEFAULT '[]'::jsonb,
+  conflicts JSONB NOT NULL DEFAULT '[]'::jsonb,
+  late_stale_results JSONB NOT NULL DEFAULT '[]'::jsonb,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (tenant_id, resource_type, resource_id)
+);
+
+CREATE INDEX IF NOT EXISTS dual_device_decision_resources_tenant_project_idx
+  ON dual_device_decision_resources (tenant_id, project_id, updated_at DESC);
 `;
 
 export async function ensureCorePersistenceSchema(pool: Pool): Promise<void> {
@@ -1638,5 +1663,119 @@ export async function pgLoadCommandIdempotency(
       r.created_at instanceof Date
         ? r.created_at.toISOString()
         : new Date(r.created_at).toISOString(),
+  }));
+}
+
+export async function pgUpsertDualDeviceDecisionResource(
+  pool: Pool,
+  resource: VersionedDecisionResource,
+): Promise<void> {
+  await ensureCorePersistenceSchema(pool);
+  await pool.query(
+    `INSERT INTO dual_device_decision_resources (
+       tenant_id, resource_type, resource_id, project_id, opportunity_id,
+       version, evidence_version, policy_epoch, control_epoch, status,
+       effective_executor_id, dispatch_count, active_decision,
+       decision_log, conflicts, late_stale_results, updated_at
+     )
+     VALUES (
+       $1, $2, $3, $4, $5,
+       $6, $7, $8, $9, $10,
+       $11, $12, $13::jsonb,
+       $14::jsonb, $15::jsonb, $16::jsonb, $17
+     )
+     ON CONFLICT (tenant_id, resource_type, resource_id) DO UPDATE SET
+       project_id = EXCLUDED.project_id,
+       opportunity_id = EXCLUDED.opportunity_id,
+       version = EXCLUDED.version,
+       evidence_version = EXCLUDED.evidence_version,
+       policy_epoch = EXCLUDED.policy_epoch,
+       control_epoch = EXCLUDED.control_epoch,
+       status = EXCLUDED.status,
+       effective_executor_id = EXCLUDED.effective_executor_id,
+       dispatch_count = EXCLUDED.dispatch_count,
+       active_decision = EXCLUDED.active_decision,
+       decision_log = EXCLUDED.decision_log,
+       conflicts = EXCLUDED.conflicts,
+       late_stale_results = EXCLUDED.late_stale_results,
+       updated_at = EXCLUDED.updated_at`,
+    [
+      resource.tenantId,
+      resource.resourceType,
+      resource.resourceId,
+      resource.projectId,
+      resource.opportunityId,
+      resource.version,
+      resource.evidenceVersion,
+      resource.policyEpoch,
+      resource.controlEpoch,
+      resource.status,
+      resource.effectiveExecutorId,
+      resource.dispatchCount,
+      resource.activeDecision ? JSON.stringify(resource.activeDecision) : null,
+      JSON.stringify(resource.decisionLog),
+      JSON.stringify(resource.conflicts),
+      JSON.stringify(resource.lateStaleResults),
+      resource.updatedAt,
+    ],
+  );
+}
+
+export async function pgLoadDualDeviceDecisionResources(
+  pool: Pool,
+  tenantId: string,
+): Promise<VersionedDecisionResource[]> {
+  await ensureCorePersistenceSchema(pool);
+  const res = await pool.query<{
+    tenant_id: string;
+    resource_type: VersionedDecisionResource['resourceType'];
+    resource_id: string;
+    project_id: string;
+    opportunity_id: string;
+    version: number;
+    evidence_version: number;
+    policy_epoch: string | number;
+    control_epoch: string | number;
+    status: VersionedDecisionResource['status'];
+    effective_executor_id: string | null;
+    dispatch_count: number;
+    active_decision: VersionedDecisionResource['activeDecision'];
+    decision_log: VersionedDecisionResource['decisionLog'] | null;
+    conflicts: VersionedDecisionResource['conflicts'] | null;
+    late_stale_results: VersionedDecisionResource['lateStaleResults'] | null;
+    updated_at: Date | string;
+  }>(
+    `SELECT tenant_id, resource_type, resource_id, project_id, opportunity_id,
+            version, evidence_version, policy_epoch, control_epoch, status,
+            effective_executor_id, dispatch_count, active_decision,
+            decision_log, conflicts, late_stale_results, updated_at
+     FROM dual_device_decision_resources
+     WHERE tenant_id = $1`,
+    [tenantId],
+  );
+  return res.rows.map((r) => ({
+    tenantId: r.tenant_id,
+    resourceType: r.resource_type,
+    resourceId: r.resource_id,
+    projectId: r.project_id,
+    opportunityId: r.opportunity_id,
+    version: Number(r.version),
+    evidenceVersion: Number(r.evidence_version),
+    policyEpoch: Number(r.policy_epoch),
+    controlEpoch: Number(r.control_epoch),
+    status: r.status,
+    effectiveExecutorId: r.effective_executor_id ?? null,
+    dispatchCount: Number(r.dispatch_count),
+    maxConcurrentDispatches: 1,
+    activeDecision: r.active_decision ?? null,
+    decisionLog: Array.isArray(r.decision_log) ? r.decision_log : [],
+    conflicts: Array.isArray(r.conflicts) ? r.conflicts : [],
+    lateStaleResults: Array.isArray(r.late_stale_results)
+      ? r.late_stale_results
+      : [],
+    updatedAt:
+      r.updated_at instanceof Date
+        ? r.updated_at.toISOString()
+        : new Date(r.updated_at).toISOString(),
   }));
 }

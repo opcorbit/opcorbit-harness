@@ -166,6 +166,11 @@ export async function POST(
     ...restExtras
   } = body;
 
+  const currentControlEpoch = runtime.controlPlane.getControlEpoch(
+    actor.tenantId,
+    lookup.value.record.opportunityId,
+  );
+
   const result = store.redraftDeliverableVersion({
     ...restExtras,
     actor,
@@ -174,6 +179,7 @@ export async function POST(
     revisionIntent: revisionIntent as AuthorizedRevisionIntent,
     revisionNote,
     requiresNewBusinessFacts,
+    controlEpoch: currentControlEpoch,
   });
 
   if (!result.ok) {

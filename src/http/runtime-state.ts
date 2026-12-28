@@ -189,6 +189,7 @@ export interface SupplementEvidenceInput {
   excerpt: string;
   observedDate?: string;
   expired?: boolean;
+  verifiesBuyerRole?: boolean;
   now?: string;
 }
 
@@ -1908,6 +1909,21 @@ export class RuntimeState {
     };
 
     opp.evidence.push(newEvidence);
+
+    const inferredBuyerVerification =
+      input.verifiesBuyerRole === true ||
+      (input.verifiesBuyerRole !== false &&
+        !newEvidence.expired &&
+        /买单人/.test(`${input.sourceTitle} ${input.excerpt}`) &&
+        /(确认|签字|核认)/.test(`${input.sourceTitle} ${input.excerpt}`));
+
+    if (inferredBuyerVerification) {
+      opp.buyerVerified = true;
+      opp.missingEvidence = opp.missingEvidence.filter(
+        (m) => !m.blocksStage04Release,
+      );
+    }
+
     const invResult = this.executeInvalidation(
       input.actor,
       opp,

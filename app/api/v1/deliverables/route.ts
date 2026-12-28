@@ -124,6 +124,14 @@ export async function POST(request: Request) {
   }
 
   const { operationId: _opId, ...renderFields } = rawBody;
+  const oppIdForEpoch =
+    typeof renderFields['opportunityId'] === 'string'
+      ? renderFields['opportunityId']
+      : null;
+  const currentControlEpoch = runtime.controlPlane.getControlEpoch(
+    actor.tenantId,
+    oppIdForEpoch,
+  );
   const result = store.generateBrandOnePager04({
     ...(renderFields as Parameters<typeof store.generateBrandOnePager04>[0]),
     tenantId: (renderFields['tenantId'] as string | undefined) ?? actor.tenantId,
@@ -132,6 +140,7 @@ export async function POST(request: Request) {
     requestedAt:
       (renderFields['requestedAt'] as string | undefined) ??
       new Date().toISOString(),
+    controlEpoch: currentControlEpoch,
     actor,
   });
 

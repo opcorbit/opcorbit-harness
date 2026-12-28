@@ -210,7 +210,10 @@ export async function POST(
     requestId,
     operationId,
     meta: buildDefaultMeta({
-      policyEpoch: runtime.getTenantPolicyEpoch(actor.tenantId),
+      policyEpoch: Math.max(
+        runtime.getTenantPolicyEpoch(actor.tenantId),
+        entrySnapshot?.record.policyEpoch ?? 1,
+      ),
       controlEpoch: currentControlEpoch,
       allowedActions: [],
       blockingReasons: ['external_distribution_forbidden'],

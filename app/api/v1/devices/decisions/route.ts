@@ -1,17 +1,24 @@
 import { z } from 'zod';
+import { Sha256HexSchema } from '@contracts/identity';
+import { ControlRevocationError } from '@/control-plane/epoch-memory';
 import {
   DeviceTrustPolicyError,
   getDeviceTrustService,
 } from '@/policy';
+import { getDeliverableStore } from '@/domain/marketing';
+import { constantTimeSha256Equals } from '@/domain/releases';
 import {
+  CorePersistenceUnavailableError,
   apiErrorResponse,
   apiSuccessResponse,
   buildDefaultMeta,
   createRequestId,
+  ensureCoreStateHydratedFromPg,
   extractIdempotencyKey,
   extractOperationId,
   getRuntimeState,
   parseIfMatchVersion,
+  persistDualDeviceDecisionResourceToPg,
   requireAuthContext,
   uniformNotFoundResponse,
 } from '@/http';
@@ -19,6 +26,14 @@ import {
 export const dynamic = 'force-dynamic';
 
 const ResourceTypeSchema = z.enum(['release', 'deliverable_draft', 'work_item']);
+
+const ConfirmationStepSchema = z.object({
+  confirmationId: z.string().min(3).max(128),
+  actorId: z.string().min(3).max(64),
+  stage: z.union([z.literal(1), z.literal(2)]),
+  actionSummary: z.string().min(1).max(300),
+  confirmedAt: z.iso.datetime(),
+});
 
 const DecisionPostBodySchema = z.discriminatedUnion('kind', [
   z.object({
@@ -41,6 +56,9 @@ const DecisionPostBodySchema = z.discriminatedUnion('kind', [
     expectedIfMatchVersion: z.number().int().positive().optional(),
     expectedPolicyEpoch: z.number().int().positive().optional(),
     expectedControlEpoch: z.number().int().positive().optional(),
+    expectedRenderedSha256: Sha256HexSchema.optional(),
+    stage1Confirmation: ConfirmationStepSchema.optional(),
+    stage2Confirmation: ConfirmationStepSchema.optional(),
     reason: z.string().max(400).optional(),
     reassignToExecutorId: z.string().min(3).max(128).optional(),
   }),
@@ -66,6 +84,7 @@ const DecisionPostBodySchema = z.discriminatedUnion('kind', [
 export async function GET(request: Request) {
   const requestId = createRequestId(request);
   const runtime = getRuntimeState();
+  await ensureCoreStateHydratedFromPg(runtime);
   const auth = requireAuthContext(request, requestId, runtime);
   if (!auth.ok) return auth.response;
 
@@ -133,6 +152,7 @@ export async function GET(request: Request) {
 export async function POST(request: Request) {
   const requestId = createRequestId(request);
   const runtime = getRuntimeState();
+  await ensureCoreStateHydratedFromPg(runtime);
   const auth = requireAuthContext(request, requestId, runtime);
   if (!auth.ok) return auth.response;
 
@@ -174,6 +194,7 @@ export async function POST(request: Request) {
         actorId: actor.actorId,
         reason: parsed.data.reason,
       });
+      await persistDualDeviceDecisionResourceToPg(runtime, updated);
       return apiSuccessResponse({
         requestId,
         etagVersion: updated.version,
@@ -212,6 +233,7 @@ export async function POST(request: Request) {
         reportedForVersion: parsed.data.reportedForVersion,
         payloadSummary: parsed.data.payloadSummary,
       });
+      await persistDualDeviceDecisionResourceToPg(runtime, quarantined.resource);
       return apiSuccessResponse({
         requestId,
         etagVersion: quarantined.resource.version,
@@ -269,6 +291,92 @@ export async function POST(request: Request) {
     });
   }
 
+  // Validate sequential two-stage confirmation when supplied
+  if (parsed.data.stage1Confirmation || parsed.data.stage2Confirmation) {
+    const s1 = parsed.data.stage1Confirmation;
+    const s2 = parsed.data.stage2Confirmation;
+    if (
+      !s1 ||
+      !s2 ||
+      s1.stage !== 1 ||
+      s2.stage !== 2 ||
+      s1.confirmationId.trim() === s2.confirmationId.trim() ||
+      !(Date.parse(s2.confirmedAt) > Date.parse(s1.confirmedAt))
+    ) {
+      return apiErrorResponse({
+        status: 422,
+        code: 'UNPROCESSABLE_MISSING_EVIDENCE_OR_GRAPH',
+        message:
+          'Invalid two-stage confirmation: stage1Confirmation (stage=1) must strictly precede stage2Confirmation (stage=2) with distinct confirmationId',
+        requestId,
+        operationId,
+      });
+    }
+  }
+
+  // Validate expectedRenderedSha256 against authoritative deliverable draft when provided
+  if (
+    parsed.data.expectedRenderedSha256 &&
+    parsed.data.resourceType === 'deliverable_draft'
+  ) {
+    const deliverableStore = getDeliverableStore();
+    const draft = deliverableStore.drafts.get(parsed.data.resourceId);
+    if (
+      draft &&
+      draft.record.tenantId === actor.tenantId &&
+      !constantTimeSha256Equals(
+        parsed.data.expectedRenderedSha256,
+        draft.record.renderedSha256,
+      )
+    ) {
+      return apiErrorResponse({
+        status: 409,
+        code: 'CONFLICT_PARAMS_OR_INVALIDATED',
+        message:
+          'expectedRenderedSha256 does not match authoritative server deliverable draft digest',
+        requestId,
+        operationId,
+      });
+    }
+  }
+
+  // C01 fail-closed revocation check before committing decision
+  try {
+    runtime.assertMutationAllowedSync(
+      actor.tenantId,
+      null,
+      parsed.data.expectedControlEpoch,
+    );
+    if (parsed.data.opportunityId) {
+      runtime.assertMutationAllowedSync(
+        actor.tenantId,
+        parsed.data.opportunityId,
+        parsed.data.expectedControlEpoch,
+      );
+    }
+  } catch (err) {
+    if (err instanceof ControlRevocationError) {
+      return apiErrorResponse({
+        status: 409,
+        code: 'CONTROL_EPOCH_STALE',
+        message: err.message,
+        requestId,
+        operationId,
+        clearClientCache: true,
+      });
+    }
+    throw err;
+  }
+
+  const currentRuntimeControlEpoch = runtime.controlPlane.getControlEpoch(
+    actor.tenantId,
+    parsed.data.opportunityId ?? null,
+  );
+  deviceService.syncTenantControlEpoch(
+    actor.tenantId,
+    currentRuntimeControlEpoch,
+  );
+
   const deviceTrustId =
     parsed.data.deviceTrustId ??
     request.headers.get('x-opcorbit-device-trust-id')?.trim();
@@ -320,6 +428,44 @@ export async function POST(request: Request) {
     });
   }
 
+  try {
+    await persistDualDeviceDecisionResourceToPg(runtime, result.resource);
+  } catch (err) {
+    if (err instanceof CorePersistenceUnavailableError) {
+      return apiErrorResponse({
+        status: 503,
+        code: 'CHANNEL_UNAVAILABLE_NO_FALLBACK',
+        message: err.message,
+        requestId,
+        operationId,
+      });
+    }
+    throw err;
+  }
+
+  const approvalSigned =
+    result.decision.action === 'approve' &&
+    result.resource.status === 'approved';
+  const serverReceipt = {
+    receiptId: result.decision.decisionId,
+    decisionId: result.decision.decisionId,
+    tenantId: result.resource.tenantId,
+    projectId: result.resource.projectId,
+    opportunityId: result.resource.opportunityId,
+    resourceType: result.resource.resourceType,
+    resourceId: result.resource.resourceId,
+    action: result.decision.action,
+    version: result.resource.version,
+    expectedRenderedSha256: parsed.data.expectedRenderedSha256 ?? null,
+    actorId: result.decision.actorId,
+    deviceId: result.decision.deviceId,
+    policyEpoch: result.resource.policyEpoch,
+    controlEpoch: result.resource.controlEpoch,
+    operationId,
+    idempotencyKey: idempotencyKey ?? null,
+    recordedAt: result.decision.committedAt,
+  };
+
   return apiSuccessResponse({
     requestId,
     operationId,
@@ -334,8 +480,10 @@ export async function POST(request: Request) {
       committed: true,
       replayed: result.replayed,
       priorApprovalInvalidated: result.priorApprovalInvalidated,
+      approvalSigned,
       decision: result.decision,
       resource: result.resource,
+      serverReceipt,
     },
     headers: result.replayed ? { 'X-Idempotency-Replayed': 'true' } : undefined,
   });
