@@ -7,6 +7,8 @@
  */
 
 import crypto from 'node:crypto';
+import os from 'node:os';
+import path from 'node:path';
 import {
   ByosDriverError,
   type BucketConcurrencyLock,
@@ -36,9 +38,14 @@ import {
   type SerialBucketLease,
   type TerminationReason,
 } from '../../plane1-runtime-guard/src/index.ts';
-import type {
-  NeedsHumanConfirmationResult,
-  PreviewStateSuccessResult,
+import {
+  BrowserOpsEngine,
+  BrowserOpsEventEmitter,
+  FileBackedConsumedReceiptStore,
+  type BrowserOpsEngineOptions,
+  type ConsumedReceiptStore,
+  type NeedsHumanConfirmationResult,
+  type PreviewStateSuccessResult,
 } from '../../plane1-browser-ops/src/index.ts';
 import type {
   BlindReviewComparison,
@@ -484,6 +491,63 @@ export class GuardedByosRuntimeBridge {
       this.releaseRunLease(request.runId, 'guarded_resume_finally');
     }
   }
+}
+
+export interface GuardedBrowserOpsEngineOptions
+  extends Omit<BrowserOpsEngineOptions, 'policy'> {
+  readonly policy?: Omit<NonNullable<BrowserOpsEngineOptions['policy']>, 'consumedReceiptStore'> & {
+    readonly consumedReceiptStore?: ConsumedReceiptStore;
+  };
+  /**
+   * Persistent file path for `FileBackedConsumedReceiptStore`.
+   * Defaults to `<artifactDir>/consumed-receipts.json` (NEVER falls back to in-memory).
+   */
+  readonly receiptStorePath?: string;
+}
+
+export interface GuardedBrowserOpsEngineBundle {
+  readonly engine: BrowserOpsEngine;
+  readonly events: BrowserOpsEventEmitter;
+  readonly consumedReceiptStore: ConsumedReceiptStore;
+  readonly receiptStorePath: string;
+}
+
+/**
+ * Bridge factory for `BrowserOpsEngine` (`W1-D`) that ALWAYS wires a persistent
+ * `FileBackedConsumedReceiptStore` into `BrowserActionGuard` so consumed single-use
+ * `humanConfirmationReceipt` tokens can NEVER be replayed across process restarts.
+ */
+export function createGuardedBrowserOpsEngine(
+  options: GuardedBrowserOpsEngineOptions = {},
+  events: BrowserOpsEventEmitter = new BrowserOpsEventEmitter(),
+): GuardedBrowserOpsEngineBundle {
+  const artifactDir =
+    options.artifactDir ?? path.join(os.tmpdir(), 'opcorbit-browser-ops');
+  const receiptStorePath = path.resolve(
+    options.receiptStorePath ?? path.join(artifactDir, 'consumed-receipts.json'),
+  );
+  const consumedReceiptStore =
+    options.policy?.consumedReceiptStore ??
+    new FileBackedConsumedReceiptStore(receiptStorePath);
+
+  const engine = new BrowserOpsEngine(
+    {
+      ...options,
+      artifactDir,
+      policy: {
+        ...options.policy,
+        consumedReceiptStore,
+      },
+    },
+    events,
+  );
+
+  return {
+    engine,
+    events,
+    consumedReceiptStore,
+    receiptStorePath,
+  };
 }
 
 /**

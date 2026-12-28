@@ -8,11 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, describe, expect, it } from 'vitest';
-import {
-  BrowserOpsEngine,
-  FileBackedConsumedReceiptStore,
-  issueHumanConfirmationReceipt,
-} from '../../plane1-browser-ops/src/index.ts';
+import { issueHumanConfirmationReceipt } from '../../plane1-browser-ops/src/index.ts';
 import {
   BrowserOpsDrawerTab,
   NeedsYouDecisionCard,
@@ -23,6 +19,7 @@ import {
   DoubleConfirmRequiredError,
 } from '../../plane1-isolation-and-bots/src/index.js';
 import {
+  createGuardedBrowserOpsEngine,
   mapDecisionCardToNeedsYouItem,
   mapPreviewStateToBrowserOpsState,
   mapSubmitDecisionResultToUiResult,
@@ -123,16 +120,18 @@ describe('Scenario 3 · W1-D × W1-E × W1-F: Real Playwright Browser Ops + Draw
     });
 
     const confirmationSecret = 'opcorbit_integration_test_hmac_secret_v1';
-    const receiptStoreFile = path.join(artifactDir, 'consumed-receipts.json');
-    const engine = new BrowserOpsEngine({
-      artifactDir,
-      headless: true,
-      policy: {
-        allowLocalhost: true,
-        confirmationSecret,
-        consumedReceiptStore: new FileBackedConsumedReceiptStore(receiptStoreFile),
-      },
-    });
+    const receiptStorePath = path.join(artifactDir, 'consumed-receipts.json');
+    const { engine, receiptStorePath: resolvedStorePath } =
+      createGuardedBrowserOpsEngine({
+        artifactDir,
+        receiptStorePath,
+        headless: true,
+        policy: {
+          allowLocalhost: true,
+          confirmationSecret,
+        },
+      });
+    expect(resolvedStorePath).toBe(path.resolve(receiptStorePath));
     const sessionId = 'sess_browser_int_01';
     cleanupFns.push(async () => {
       await engine.closeSession({ sessionId, purgeArtifacts: true });
@@ -347,16 +346,16 @@ describe('Scenario 3 · W1-D × W1-E × W1-F: Real Playwright Browser Ops + Draw
     const closed = await engine.closeSession({ sessionId, purgeArtifacts: false });
     expect(closed.ok).toBe(true);
 
-    // Restarted BrowserOpsEngine loading the same persisted receipt store MUST also block replay
-    const restartedEngine = new BrowserOpsEngine({
+    // Restarted BrowserOpsEngine constructed via bridges.ts default FileBackedConsumedReceiptStore MUST also block replay
+    const { engine: restartedEngine } = createGuardedBrowserOpsEngine({
       artifactDir,
       headless: true,
       policy: {
         allowLocalhost: true,
         confirmationSecret,
-        consumedReceiptStore: new FileBackedConsumedReceiptStore(receiptStoreFile),
       },
     });
+    expect(fs.existsSync(resolvedStorePath)).toBe(true);
     cleanupFns.push(async () => {
       await restartedEngine.closeAllSessions({ purgeArtifacts: true });
     });

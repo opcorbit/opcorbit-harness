@@ -25,6 +25,7 @@ export const DEFAULT_FORBIDDEN_RULES: readonly ForbiddenImportRule[] = [
       /^@opcorbit\/plane1(?:[-/]|$)/i,
       /(?:^|\/)packages\/plane1-[^/]+(?:\/|$)/i,
       /(?:^|\/)plane1-[a-z0-9._-]+(?:\/|$)/i,
+      /^__UNRESOLVED_DYNAMIC_CREATE_REQUIRE__$/,
     ],
     resolvedPathPatterns: [
       /(?:^|\/)packages\/plane1-[^/]+(?:\/|$)/i,

@@ -319,4 +319,57 @@ describe('R4-01 Plane 1 vs Plane 2 Compile-Time Physical Isolation Gate', () => 
     expect(cli.stderr).toContain('@opcorbit/plane1-browser-ops');
     expect(cli.stderr).toContain('@opcorbit/plane1-git-worktree');
   });
+
+  it('P0-2 tail regression: intercepts namespace property alias (mod.createRequire), await import(node:module) secondary calls, destructured renames, and unresolved dynamic createRequire', () => {
+    const root = createTempPlane2Tree();
+    const tailBypassFile = path.join(root, 'plane2', 'src', 'api', 'tail-bypass.ts');
+    fs.writeFileSync(
+      tailBypassFile,
+      [
+        "import * as mod from 'node:module';",
+        'const makeReq = mod.createRequire;',
+        "export const leak1 = makeReq(import.meta.url)('@opcorbit/plane1-byos-drivers');",
+        'export async function loadViaAwaitImport(dynamicSpec: string) {',
+        "  const dynMod = await import('node:module');",
+        "  const leak2 = dynMod.createRequire(import.meta.url)('@opcorbit/plane1-byos-drivers');",
+        '  const { createRequire: mk2 } = dynMod;',
+        '  const req2 = mk2(import.meta.url);',
+        "  const leak3 = req2('@opcorbit/plane1-browser-ops');",
+        '  const leak4 = req2(dynamicSpec);',
+        '  return { leak2, leak3, leak4 };',
+        '}',
+      ].join('\n') + '\n',
+      'utf8',
+    );
+
+    const report = new PlaneIsolationVerifier().verify({
+      rootDir: root,
+      scanDirs: ['plane2'],
+    });
+
+    expect(report.passed).toBe(false);
+    expect(
+      report.violations.some(
+        (v) => v.line === 3 && v.kind === 'create_require' && v.specifier === '@opcorbit/plane1-byos-drivers',
+      ),
+    ).toBe(true);
+    expect(
+      report.violations.some(
+        (v) => v.line === 6 && v.kind === 'create_require' && v.specifier === '@opcorbit/plane1-byos-drivers',
+      ),
+    ).toBe(true);
+    expect(
+      report.violations.some(
+        (v) => v.line === 9 && v.kind === 'create_require' && v.specifier === '@opcorbit/plane1-browser-ops',
+      ),
+    ).toBe(true);
+    expect(
+      report.violations.some(
+        (v) =>
+          v.line === 10 &&
+          v.kind === 'create_require' &&
+          v.specifier === '__UNRESOLVED_DYNAMIC_CREATE_REQUIRE__',
+      ),
+    ).toBe(true);
+  });
 });
