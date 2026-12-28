@@ -57,18 +57,28 @@ export {
 } from './hmac';
 
 export {
+  ERR_RUNNER_INVALID_PGID,
+  RUNNER_FENCE_ENV_KEY,
+  assertValidProcessGroupId,
+  discoverLiveRunnerProcesses,
+  findFencedProcessPids,
   isPidAlive,
   isProcessGroupSignallable,
   listLiveProcessGroupPids,
+  readProcessTable,
   signalProcessGroup,
   terminateProcessGroup,
   verifyProcessGroupOrphans,
+  type DescendantDiscoveryOptions,
+  type DiscoveredProcessGroupState,
+  type ProcessTableEntry,
   type TerminateProcessGroupParams,
   type TerminateProcessGroupResult,
 } from './process-group';
 
 export {
   RemoteRunnerServer,
+  resolveExecutableRealpath,
   type RemoteRunnerServerOptions,
   type RunnerServerAddress,
 } from './server';

@@ -1,4 +1,6 @@
 import { spawn, type ChildProcess } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
+import fs from 'node:fs';
 import {
   createServer,
   type IncomingMessage,
@@ -14,6 +16,8 @@ import {
   verifyRunnerRequest,
 } from './hmac';
 import {
+  RUNNER_FENCE_ENV_KEY,
+  discoverLiveRunnerProcesses,
   terminateProcessGroup,
   verifyProcessGroupOrphans,
 } from './process-group';
@@ -55,6 +59,7 @@ function detectPlatform(): RunnerPlatform {
 }
 
 function buildSanitizedChildEnv(
+  fenceToken: string,
   extraEnv?: Readonly<Record<string, string>>,
 ): NodeJS.ProcessEnv {
   const safeBaseKeys = ['PATH', 'LANG', 'LC_ALL', 'TMPDIR', 'TMP', 'TEMP', 'TERM'];
@@ -67,12 +72,39 @@ function buildSanitizedChildEnv(
   }
   if (extraEnv) {
     for (const [k, v] of Object.entries(extraEnv)) {
-      if (typeof v === 'string' && !SENSITIVE_ENV_KEY_PATTERN.test(k)) {
+      if (
+        typeof v === 'string' &&
+        k !== RUNNER_FENCE_ENV_KEY &&
+        !SENSITIVE_ENV_KEY_PATTERN.test(k)
+      ) {
         env[k] = v;
       }
     }
   }
+  env[RUNNER_FENCE_ENV_KEY] = fenceToken;
   return env;
+}
+
+/**
+ * Resolves a command path strictly to its canonical realpath and verifies it is an
+ * existing regular executable file (P1-4). Never falls back to `path.basename`.
+ */
+export function resolveExecutableRealpath(commandPath: string): string | null {
+  const trimmed = commandPath.trim();
+  if (!trimmed || !path.isAbsolute(trimmed)) {
+    return null;
+  }
+  try {
+    const resolved = fs.realpathSync(trimmed);
+    const stat = fs.statSync(resolved);
+    if (!stat.isFile()) {
+      return null;
+    }
+    fs.accessSync(resolved, fs.constants.X_OK);
+    return resolved;
+  } catch {
+    return null;
+  }
 }
 
 interface ManagedRun {
@@ -82,6 +114,9 @@ interface ManagedRun {
   args: readonly string[];
   pid: number;
   pgid: number;
+  fenceToken: string;
+  trackedDescendantPids: Set<number>;
+  descendantPollTimer: ReturnType<typeof setInterval> | null;
   startedAtMs: number;
   startedAtIso: string;
   gracePeriodMs: number;
@@ -189,7 +224,22 @@ export class RemoteRunnerServer {
       2_500,
     );
     this.allowedCommands = options.allowedCommands
-      ? new Set(options.allowedCommands)
+      ? (() => {
+          const canonicalSet = new Set<string>();
+          for (const entry of options.allowedCommands) {
+            const trimmed = entry.trim();
+            if (!path.isAbsolute(trimmed)) {
+              throw new Error(
+                `allowedCommands entries MUST be absolute paths (received "${entry}"); basename allowlisting is forbidden.`,
+              );
+            }
+            const resolved = resolveExecutableRealpath(trimmed);
+            if (resolved) {
+              canonicalSet.add(resolved);
+            }
+          }
+          return canonicalSet;
+        })()
       : null;
     this.now = options.now ?? (() => Date.now());
     this.replayGuard = new NonceReplayGuard({
@@ -282,6 +332,8 @@ export class RemoteRunnerServer {
       const srv = this.server;
       this.server = null;
       this.address = null;
+      srv.closeIdleConnections?.();
+      srv.closeAllConnections?.();
       await new Promise<void>((resolve, reject) => {
         srv.close((err) => {
           if (err) reject(err);
@@ -315,12 +367,20 @@ export class RemoteRunnerServer {
     return Buffer.concat(chunks);
   }
 
-  private isCommandAllowed(command: string): boolean {
-    if (!this.allowedCommands) return true;
-    return (
-      this.allowedCommands.has(command) ||
-      this.allowedCommands.has(path.basename(command))
-    );
+  /**
+   * Authorizes a command strictly by canonical executable realpath when `allowedCommands` is configured (P1-4).
+   * Never matches by `path.basename` and rejects non-absolute paths, symlinks to disallowed binaries,
+   * directories, and non-executable files.
+   */
+  private resolveAuthorizedCommand(command: string): string | null {
+    if (!this.allowedCommands) {
+      return command;
+    }
+    const resolved = resolveExecutableRealpath(command);
+    if (!resolved) {
+      return null;
+    }
+    return this.allowedCommands.has(resolved) ? resolved : null;
   }
 
   private emitRunEvent(run: ManagedRun, eventWithoutSeq: RunnerEventInput): RunnerEvent {
@@ -530,11 +590,12 @@ export class RemoteRunnerServer {
       return;
     }
 
-    if (!this.isCommandAllowed(body.command)) {
+    const authorizedCommand = this.resolveAuthorizedCommand(body.command);
+    if (!authorizedCommand) {
       this.sendJson(res, 403, {
         ok: false,
         code: ERR_RUNNER_COMMAND_FORBIDDEN,
-        message: `Command "${body.command}" is not permitted by runner node command policy.`,
+        message: `Command "${body.command}" is not permitted by strict realpath runner command policy.`,
       });
       return;
     }
@@ -561,10 +622,11 @@ export class RemoteRunnerServer {
       2_500,
     );
 
-    const childEnv = buildSanitizedChildEnv(body.env);
+    const fenceToken = `${body.dispatchId}:${randomBytes(12).toString('hex')}`;
+    const childEnv = buildSanitizedChildEnv(fenceToken, body.env);
 
     // Spawn inside its own POSIX process group (`detached: true`) with shell disabled (no shell injection).
-    const child = spawn(body.command, args, {
+    const child = spawn(authorizedCommand, args, {
       detached: true,
       shell: false,
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -616,10 +678,13 @@ export class RemoteRunnerServer {
     const run: ManagedRun = {
       dispatchId: body.dispatchId,
       controlEpoch: body.controlEpoch,
-      command: body.command,
+      command: authorizedCommand,
       args,
       pid: spawnPid,
       pgid: spawnPid,
+      fenceToken,
+      trackedDescendantPids: new Set([spawnPid]),
+      descendantPollTimer: null,
       startedAtMs,
       startedAtIso,
       gracePeriodMs,
@@ -638,6 +703,27 @@ export class RemoteRunnerServer {
       resolveClosed,
       closedPromise,
     };
+
+    // Continuously record descendant PIDs (including detached/setsid escapes) while run is active
+    const pollDescendants = async () => {
+      if (run.finished) return;
+      try {
+        const state = await discoverLiveRunnerProcesses(run.pgid, {
+          fenceToken: run.fenceToken,
+          trackedPids: run.trackedDescendantPids,
+          rootPid: run.pid,
+        });
+        for (const pid of state.survivingPids) {
+          run.trackedDescendantPids.add(pid);
+        }
+      } catch {
+        // Non-fatal periodic discovery error; abort performs full re-scan
+      }
+    };
+    run.descendantPollTimer = setInterval(() => {
+      void pollDescendants();
+    }, 150);
+    run.descendantPollTimer.unref?.();
 
     this.runs.set(run.dispatchId, run);
 
@@ -690,6 +776,10 @@ export class RemoteRunnerServer {
         clearTimeout(run.timeoutTimer);
         run.timeoutTimer = null;
       }
+      if (run.descendantPollTimer) {
+        clearInterval(run.descendantPollTimer);
+        run.descendantPollTimer = null;
+      }
       run.resolveClosed();
 
       // If an abort is actively running, let abortRunInternal finalize the exited event
@@ -718,13 +808,24 @@ export class RemoteRunnerServer {
 
   private async finalizeNaturalExit(run: ManagedRun): Promise<void> {
     if (run.finished) return;
-    // Check for any orphaned grandchildren left behind after leader exited naturally
-    let orphanProof = await verifyProcessGroupOrphans(run.pgid);
+    if (run.descendantPollTimer) {
+      clearInterval(run.descendantPollTimer);
+      run.descendantPollTimer = null;
+    }
+    // Check for any orphaned or detached/setsid escaped grandchildren left behind after leader exited
+    const orphanOpts = {
+      fenceToken: run.fenceToken,
+      trackedPids: run.trackedDescendantPids,
+      rootPid: run.pid,
+    };
+    let orphanProof = await verifyProcessGroupOrphans(run.pgid, orphanOpts);
     if (!orphanProof.verifiedZeroOrphans) {
       const cleanup = await terminateProcessGroup({
         child: run.child,
         pgid: run.pgid,
         isChildClosed: () => run.childClosed,
+        fenceToken: run.fenceToken,
+        trackedPids: run.trackedDescendantPids,
         gracePeriodMs: Math.min(run.gracePeriodMs, 300),
       });
       orphanProof = cleanup.orphanProof;
@@ -975,17 +1076,43 @@ export class RemoteRunnerServer {
         clearTimeout(run.timeoutTimer);
         run.timeoutTimer = null;
       }
+      if (run.descendantPollTimer) {
+        clearInterval(run.descendantPollTimer);
+        run.descendantPollTimer = null;
+      }
+
+      const orphanOpts = {
+        fenceToken: run.fenceToken,
+        trackedPids: run.trackedDescendantPids,
+        rootPid: run.pid,
+      };
 
       if (run.finished) {
-        const orphanProof = await verifyProcessGroupOrphans(run.pgid);
+        let orphanProof = await verifyProcessGroupOrphans(run.pgid, orphanOpts);
+        let signalsSent: Array<'SIGTERM' | 'SIGKILL'> = [];
+        let killDurationMs = 0;
+        if (!orphanProof.verifiedZeroOrphans) {
+          const cleanup = await terminateProcessGroup({
+            child: run.child,
+            pgid: run.pgid,
+            isChildClosed: () => run.childClosed,
+            fenceToken: run.fenceToken,
+            trackedPids: run.trackedDescendantPids,
+            gracePeriodMs: params.gracePeriodMs,
+            hardDeadlineMs: 4_500,
+          });
+          orphanProof = cleanup.orphanProof;
+          signalsSent = cleanup.signalsSent;
+          killDurationMs = cleanup.killDurationMs;
+        }
         return {
           ok: true,
           dispatchId: run.dispatchId,
           nodeId: this.nodeId,
           pgid: run.pgid,
           status: 'already_exited',
-          signalsSent: [],
-          killDurationMs: 0,
+          signalsSent,
+          killDurationMs,
           survivingPids: orphanProof.survivingPids,
           survivingOrphanCount: orphanProof.survivingOrphanCount,
           verifiedZeroOrphans: orphanProof.verifiedZeroOrphans,
@@ -1007,6 +1134,8 @@ export class RemoteRunnerServer {
         child: run.child,
         pgid: run.pgid,
         isChildClosed: () => run.childClosed,
+        fenceToken: run.fenceToken,
+        trackedPids: run.trackedDescendantPids,
         gracePeriodMs: params.gracePeriodMs,
         hardDeadlineMs: 4_500,
       });

@@ -741,4 +741,200 @@ describe('R2-04 CommuteRemoteStore (3-Tab ViewModel, F07 hard lock, persistent r
 
     unsubscribe();
   });
+
+  it('[P0-4] silently discards late in-flight rehydrateFromServer and submitNeedsYouDecision HTTP 200 responses after C01 revokeAndClearScreen', async () => {
+    let resolveRehydrate!: (res: BackendRehydrateResponse) => void;
+    const deferredRehydrate = new Promise<BackendRehydrateResponse>((resolve) => {
+      resolveRehydrate = resolve;
+    });
+
+    const backend: CommuteBackendAdapter = {
+      fetchAuthoritativeState: () => deferredRehydrate,
+      submitNeedsYouDecision: async () => ({
+        ok: false,
+        httpStatus: 503,
+        message: 'unused',
+      }),
+    };
+
+    const pushDispatcher = new MobilePushDispatcher({
+      transports: [new InMemoryPushTransport('expo')],
+    });
+
+    const store = new CommuteRemoteStore({
+      backend,
+      pushDispatcher,
+    });
+
+    store.authenticateSession({
+      actorId: 'actor_sme_owner',
+      tenantId: 'tenant_synth_001',
+      deviceId: 'iphone_p04_01',
+      sessionToken: 'signed-session-bearer-p04-001',
+      controlEpoch: 4,
+      pushRegistration: {
+        provider: 'expo',
+        deviceToken: 'expo-synthetic-device-ref-p04',
+      },
+    });
+
+    // Start in-flight rehydrateFromServer (suspended waiting on backend HTTP 200)
+    const pendingRehydrate = store.rehydrateFromServer(['card_sensitive_p04']);
+
+    // While in flight, C01 revocation clears the screen & increments revocationGeneration
+    const genBefore = store.getSnapshot().revocationGeneration;
+    store.revokeAndClearScreen('c01_mid_flight_revoke', 5);
+    expect(store.getSnapshot().revocationGeneration).toBe(genBefore + 1);
+    expect(store.getSnapshot().revoked).toBe(true);
+    expect(store.getSnapshot().needsYouCards).toHaveLength(0);
+    expect(store.getSnapshot().unreadCount).toBe(0);
+
+    // Release the late HTTP 200 response containing sensitive cards, chats, and runs
+    resolveRehydrate({
+      ok: true,
+      httpStatus: 200,
+      serverVersion: 10,
+      controlEpoch: 4,
+      syncedAt: '2026-12-28T13:20:00.000Z',
+      cards: [
+        makeSampleCard({
+          cardId: 'card_sensitive_p04',
+          title: '机密合同审批（绝不可回显）',
+          summary: '迟到响应必须静默丢弃',
+        }),
+      ],
+      runs: [
+        {
+          dispatchId: 'disp_late_p04',
+          nodeId: 'mac-node-a',
+          title: '迟到运行记录',
+          status: 'running',
+          controlEpoch: 4,
+          startedAt: '2026-12-28T13:19:00.000Z',
+          updatedAt: '2026-12-28T13:20:00.000Z',
+        },
+      ],
+      messages: [
+        {
+          messageId: 'msg_late_p04',
+          sessionId: 'sess_p04',
+          role: 'assistant',
+          content: '迟到对话内容',
+          createdAt: '2026-12-28T13:20:00.000Z',
+        },
+      ],
+    });
+
+    const lateOutcome = await pendingRehydrate;
+    expect(lateOutcome.ok).toBe(false);
+    expect(lateOutcome.revoked).toBe(true);
+
+    // Strictly assert screen stays 100% cleared (ZERO resurrected cards/chats/runs/badges!)
+    const snap = store.getSnapshot();
+    expect(snap.revoked).toBe(true);
+    expect(snap.needsYouCards.length).toBe(0);
+    expect(snap.unreadCount).toBe(0);
+    expect(snap.needsYouBadgeCount).toBe(0);
+    expect(snap.chatMessages.length).toBe(0);
+    expect(snap.activeRuns.length).toBe(0);
+    expect(snap.chatDraft).toBe('');
+    expect(snap.authStatus).toBe('UNAUTHENTICATED');
+  });
+
+  it('[P0-4] prevents late in-flight submitNeedsYouDecision and cross-session rehydrate responses from mutating state after revocation/re-login', async () => {
+    const cardA = makeSampleCard({ cardId: 'card_user_a', version: 2 });
+    let resolveSubmit!: (res: BackendSubmitDecisionResponse) => void;
+    const deferredSubmit = new Promise<BackendSubmitDecisionResponse>((resolve) => {
+      resolveSubmit = resolve;
+    });
+
+    let rehydrateCalls = 0;
+    let resolveUserALateRehydrate!: (res: BackendRehydrateResponse) => void;
+    const deferredUserARehydrate = new Promise<BackendRehydrateResponse>((resolve) => {
+      resolveUserALateRehydrate = resolve;
+    });
+
+    const backend: CommuteBackendAdapter = {
+      fetchAuthoritativeState: async () => {
+        rehydrateCalls += 1;
+        if (rehydrateCalls === 1) {
+          return {
+            ok: true,
+            httpStatus: 200,
+            serverVersion: 2,
+            controlEpoch: 4,
+            syncedAt: '2026-12-28T13:21:00.000Z',
+            cards: [cardA],
+          };
+        }
+        return deferredUserARehydrate;
+      },
+      submitNeedsYouDecision: () => deferredSubmit,
+    };
+
+    const store = new CommuteRemoteStore({ backend });
+    store.authenticateSession({
+      actorId: 'actor_user_a',
+      tenantId: 'tenant_synth_001',
+      deviceId: 'iphone_p04_02',
+      sessionToken: 'signed-session-bearer-user-a',
+      controlEpoch: 4,
+    });
+    await store.rehydrateFromServer([cardA.cardId]);
+
+    // Kick off BOTH an in-flight decision submit AND a second in-flight rehydrate for User A
+    const pendingSubmit = store.submitNeedsYouDecision({
+      cardId: cardA.cardId,
+      decision: 'approve',
+    });
+    const pendingUserARehydrate = store.rehydrateFromServer([cardA.cardId]);
+
+    // Revoke User A, then re-authenticate as User B before User A's HTTP calls return
+    store.revokeAndClearScreen('c01_switch_actor_revoke', 5);
+    store.authenticateSession({
+      actorId: 'actor_user_b',
+      tenantId: 'tenant_synth_002',
+      deviceId: 'iphone_p04_02',
+      sessionToken: 'signed-session-bearer-user-b',
+      controlEpoch: 6,
+    });
+
+    // Release User A's late HTTP 200 approval receipt and late HTTP 200 rehydrate response
+    resolveSubmit({
+      ok: true,
+      httpStatus: 200,
+      receipt: {
+        persisted: true,
+        receiptId: 'rcpt_stale_user_a',
+        cardId: cardA.cardId,
+        operationId: 'op_stale',
+        decision: 'approve',
+        serverVersion: 3,
+        controlEpoch: 4,
+        persistedAt: '2026-12-28T13:22:00.000Z',
+      },
+    });
+    resolveUserALateRehydrate({
+      ok: true,
+      httpStatus: 200,
+      serverVersion: 3,
+      controlEpoch: 4,
+      syncedAt: '2026-12-28T13:22:00.000Z',
+      cards: [cardA],
+    });
+
+    const submitOutcome = await pendingSubmit;
+    const rehydrateOutcome = await pendingUserARehydrate;
+
+    expect(submitOutcome.ok).toBe(false);
+    expect(submitOutcome.approved).toBe(false);
+    expect(rehydrateOutcome.ok).toBe(false);
+
+    // User B's state MUST NOT be polluted by User A's late responses!
+    const snap = store.getSnapshot();
+    expect(snap.actorId).toBe('actor_user_b');
+    expect(snap.tenantId).toBe('tenant_synth_002');
+    expect(snap.needsYouCards.length).toBe(0);
+    expect(snap.unreadCount).toBe(0);
+  });
 });

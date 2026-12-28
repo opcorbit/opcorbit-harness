@@ -1,10 +1,16 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import type { ChildProcess } from 'node:child_process';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   ERR_RUNNER_AUTH_INVALID_SIGNATURE,
   ERR_RUNNER_AUTH_MISSING_HEADERS,
   ERR_RUNNER_AUTH_NONCE_REPLAY,
   ERR_RUNNER_AUTH_TIMESTAMP_SKEW,
+  ERR_RUNNER_COMMAND_FORBIDDEN,
   ERR_RUNNER_CONSERVATIVE_RECOVERY_NO_AUTO_REDISPATCH,
+  ERR_RUNNER_INVALID_PGID,
   ERR_RUNNER_PLANE_ISOLATION_FORBIDDEN,
   ERR_RUNNER_STALE_CONTROL_EPOCH,
   RUNNER_HEADER_NONCE,
@@ -15,9 +21,13 @@ import {
   RunnerConservativeRecoveryError,
   RunnerError,
   RunnerPlaneIsolationError,
+  assertValidProcessGroupId,
   isPidAlive,
   isProcessGroupSignallable,
+  signalProcessGroup,
   signRunnerRequest,
+  terminateProcessGroup,
+  verifyProcessGroupOrphans,
   type RunnerEvent,
 } from '../src/runner/index';
 
@@ -578,6 +588,286 @@ describe('R3-04 RemoteRunnerServer & RemoteRunnerCoordinator (real loopback + re
     await expect(coordinator.checkNodeHealth('mac-node-b')).rejects.toThrow();
     expect(coordinator.getNode('mac-node-b')?.status).toBe('lost');
     expect(coordinator.getTrackedDispatch('disp_drop_001')?.status).toBe('lost');
+  });
+
+  it('[P0-3] kills a detached/setsid escaped grandchild process in its own process group with 0 surviving orphans', async () => {
+    const { url } = await startTestServer({
+      nodeId: 'mac-node-a',
+      sharedSecret: TEST_HMAC_MATERIAL,
+      role: 'plane1_mac_runner',
+      plane: 'plane1',
+      platform: 'darwin',
+      host: '127.0.0.1',
+      port: 0,
+    });
+
+    const coordinator = new RemoteRunnerCoordinator({
+      sharedSecret: TEST_HMAC_MATERIAL,
+    });
+    coordinator.registerNode({
+      nodeId: 'mac-node-a',
+      role: 'plane1_mac_runner',
+      plane: 'plane1',
+      platform: 'darwin',
+      endpointUrl: url,
+    });
+
+    // Worker spawns a `detached: true` (setsid / new pgid!) grandchild that ALSO traps SIGTERM!
+    const detachedEscapeScript = `
+      const { spawn } = require('node:child_process');
+      process.on('SIGTERM', () => {});
+      const escaped = spawn(process.execPath, [
+        '-e',
+        "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000);"
+      ], { detached: true, stdio: 'ignore' });
+      escaped.unref();
+      process.stdout.write('ESCAPED:' + process.pid + ':' + escaped.pid + '\\n');
+      setInterval(() => {}, 1000);
+    `;
+
+    const dispatchRes = await coordinator.dispatch('mac-node-a', {
+      dispatchId: 'disp_detached_escape_p03',
+      plane: 'plane1',
+      command: process.execPath,
+      args: ['-e', detachedEscapeScript],
+      controlEpoch: 2,
+      gracePeriodMs: 250,
+    });
+
+    let parentPid = 0;
+    let escapedPid = 0;
+    const sseAbort = new AbortController();
+    let stdoutAcc = '';
+
+    try {
+      for await (const ev of coordinator.streamEvents(
+        'mac-node-a',
+        'disp_detached_escape_p03',
+        { signal: sseAbort.signal },
+      )) {
+        if (ev.type === 'stdout') {
+          stdoutAcc += ev.chunk;
+          const match = /ESCAPED:(\d+):(\d+)/.exec(stdoutAcc);
+          if (match?.[1] && match[2]) {
+            parentPid = Number(match[1]);
+            escapedPid = Number(match[2]);
+            sseAbort.abort();
+            break;
+          }
+        }
+      }
+    } catch {
+      // Expected after reading ESCAPED line
+    }
+
+    expect(parentPid).toBe(dispatchRes.pid);
+    expect(escapedPid).toBeGreaterThan(1);
+    expect(escapedPid).not.toBe(dispatchRes.pgid);
+    expect(isPidAlive(parentPid)).toBe(true);
+    expect(isPidAlive(escapedPid)).toBe(true);
+    // Confirm the grandchild really formed its own detached process group
+    expect(isProcessGroupSignallable(escapedPid)).toBe(true);
+
+    const abortReceipt = await coordinator.abort(
+      'mac-node-a',
+      'disp_detached_escape_p03',
+      {
+        reason: 'c01_p0_3_detached_escape_kill',
+        controlEpoch: 3,
+        gracePeriodMs: 250,
+      },
+    );
+
+    expect(abortReceipt.ok).toBe(true);
+    expect(abortReceipt.status).toBe('aborted');
+    expect(abortReceipt.killDurationMs).toBeLessThan(5_000);
+    expect(abortReceipt.survivingOrphanCount).toBe(0);
+    expect(abortReceipt.survivingPids).toEqual([]);
+    expect(abortReceipt.verifiedZeroOrphans).toBe(true);
+
+    // Direct OS-level verification: escaped detached grandchild is dead!
+    expect(isPidAlive(parentPid)).toBe(false);
+    expect(isPidAlive(escapedPid)).toBe(false);
+    expect(isProcessGroupSignallable(dispatchRes.pgid)).toBe(false);
+    expect(isProcessGroupSignallable(escapedPid)).toBe(false);
+  });
+
+  it('[P0-3] honestly reports verifiedZeroOrphans=false and survivingPids when an identified descendant cannot be killed or scan fails', async () => {
+    const fakeChild = {
+      kill: () => false,
+    } as unknown as ChildProcess;
+
+    // Case 1: unkillable survivor (e.g. EPERM) remains alive after SIGKILL deadline
+    const unkillableResult = await terminateProcessGroup({
+      child: fakeChild,
+      pgid: 42_000,
+      isChildClosed: () => true,
+      gracePeriodMs: 60,
+      hardDeadlineMs: 180,
+      signalPidImpl: () => {
+        // Simulate EPERM no-op
+      },
+      discoverOverride: async () => ({
+        scanComplete: true,
+        pgidSignallable: false,
+        liveEntries: [{ pid: 99_991, ppid: 1, pgid: 99_991, stat: 'S' }],
+        survivingPids: [99_991],
+      }),
+    });
+
+    expect(unkillableResult.orphanProof.verifiedZeroOrphans).toBe(false);
+    expect(unkillableResult.orphanProof.survivingPids).toEqual([99_991]);
+    expect(unkillableResult.orphanProof.survivingOrphanCount).toBe(1);
+
+    // Case 2: incomplete process/fence scan MUST NEVER claim verifiedZeroOrphans=true
+    const incompleteScanProof = await verifyProcessGroupOrphans(42_000, {
+      discoverOverride: async () => ({
+        scanComplete: false,
+        pgidSignallable: false,
+        liveEntries: [],
+        survivingPids: [],
+      }),
+    });
+    expect(incompleteScanProof.verifiedZeroOrphans).toBe(false);
+  });
+
+  it('[P1-4] enforces strict canonical realpath allowedCommands and 100% rejects spoofed /tmp/.../node basename binaries', async () => {
+    // Non-absolute basename in server allowedCommands config MUST throw fail-closed
+    expect(
+      () =>
+        new RemoteRunnerServer({
+          nodeId: 'mac-node-bad-cfg',
+          sharedSecret: TEST_HMAC_MATERIAL,
+          allowedCommands: ['node'],
+        }),
+    ).toThrow(/absolute paths/i);
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'opcorbit-p14-spoof-'));
+    try {
+      const spoofedNodePath = path.join(tmpDir, 'node');
+      fs.writeFileSync(spoofedNodePath, '#!/bin/sh\necho SPOOFED_BYPASS\n', {
+        mode: 0o755,
+      });
+
+      const symlinkToSh = path.join(tmpDir, 'node-symlink-sh');
+      fs.symlinkSync('/bin/sh', symlinkToSh);
+
+      const { url } = await startTestServer({
+        nodeId: 'mac-node-strict',
+        sharedSecret: TEST_HMAC_MATERIAL,
+        role: 'plane1_mac_runner',
+        plane: 'plane1',
+        platform: 'darwin',
+        allowedCommands: [process.execPath],
+      });
+
+      const coordinator = new RemoteRunnerCoordinator({
+        sharedSecret: TEST_HMAC_MATERIAL,
+      });
+      coordinator.registerNode({
+        nodeId: 'mac-node-strict',
+        role: 'plane1_mac_runner',
+        plane: 'plane1',
+        platform: 'darwin',
+        endpointUrl: url,
+      });
+
+      // 1. Spoofed /tmp/.../node with identical basename MUST be 100% rejected (403)
+      await expect(
+        coordinator.dispatch('mac-node-strict', {
+          dispatchId: 'disp_p14_spoof_tmp_node',
+          plane: 'plane1',
+          command: spoofedNodePath,
+          args: [],
+          controlEpoch: 1,
+        }),
+      ).rejects.toSatisfy(
+        (err: unknown) =>
+          err instanceof RunnerError &&
+          err.statusCode === 403 &&
+          err.code === ERR_RUNNER_COMMAND_FORBIDDEN,
+      );
+
+      // 2. Bare basename "node" MUST be 100% rejected (403)
+      await expect(
+        coordinator.dispatch('mac-node-strict', {
+          dispatchId: 'disp_p14_bare_node',
+          plane: 'plane1',
+          command: 'node',
+          args: ['-e', 'process.exit(0)'],
+          controlEpoch: 1,
+        }),
+      ).rejects.toSatisfy(
+        (err: unknown) =>
+          err instanceof RunnerError &&
+          err.statusCode === 403 &&
+          err.code === ERR_RUNNER_COMMAND_FORBIDDEN,
+      );
+
+      // 3. Symlink resolving to disallowed executable MUST be 100% rejected (403)
+      await expect(
+        coordinator.dispatch('mac-node-strict', {
+          dispatchId: 'disp_p14_symlink_sh',
+          plane: 'plane1',
+          command: symlinkToSh,
+          args: ['-c', 'echo nope'],
+          controlEpoch: 1,
+        }),
+      ).rejects.toSatisfy(
+        (err: unknown) =>
+          err instanceof RunnerError &&
+          err.statusCode === 403 &&
+          err.code === ERR_RUNNER_COMMAND_FORBIDDEN,
+      );
+
+      // 4. Legitimate exact allowed realpath succeeds (201)
+      const okRes = await coordinator.dispatch('mac-node-strict', {
+        dispatchId: 'disp_p14_legit_node',
+        plane: 'plane1',
+        command: process.execPath,
+        args: ['-e', 'process.stdout.write("legit-ok\\n")'],
+        controlEpoch: 1,
+      });
+      expect(okRes.ok).toBe(true);
+      const events: RunnerEvent[] = [];
+      for await (const ev of coordinator.streamEvents(
+        'mac-node-strict',
+        'disp_p14_legit_node',
+      )) {
+        events.push(ev);
+      }
+      expect(events.at(-1)).toMatchObject({
+        type: 'exited',
+        status: 'completed',
+        exitCode: 0,
+      });
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('[P1-5] strictly rejects pgid <= 1 (1, 0, negative, NaN, float) with RangeError and triggers zero process.kill calls', () => {
+    const killSpy = vi.spyOn(process, 'kill');
+    try {
+      const unsafePgids = [1, 0, -1, -99, Number.NaN, Number.POSITIVE_INFINITY, 1.5];
+
+      for (const badPgid of unsafePgids) {
+        expect(() => assertValidProcessGroupId(badPgid)).toThrow(RangeError);
+        expect(() => assertValidProcessGroupId(badPgid)).toThrow(
+          ERR_RUNNER_INVALID_PGID,
+        );
+        expect(() => signalProcessGroup(badPgid, 'SIGTERM')).toThrow(RangeError);
+        expect(() => signalProcessGroup(badPgid, 'SIGKILL')).toThrow(
+          ERR_RUNNER_INVALID_PGID,
+        );
+        expect(() => isProcessGroupSignallable(badPgid)).toThrow(RangeError);
+      }
+
+      // Hard proof: ZERO signals were ever dispatched to process.kill!
+      expect(killSpy).not.toHaveBeenCalled();
+    } finally {
+      killSpy.mockRestore();
+    }
   });
 
   it('marks missed-heartbeat nodes and runs unverifiable/lost and strictly forbids automatic re-dispatch', async () => {

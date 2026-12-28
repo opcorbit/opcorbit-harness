@@ -51,6 +51,7 @@ export interface CommuteRemoteSnapshot {
   readonly offlineGuard: CommuteOfflineGuardState;
   readonly needsYouCards: readonly NeedsYouCard[];
   readonly needsYouBadgeCount: number;
+  readonly unreadCount: number;
   readonly selectedCardId: string | null;
   readonly chatDraft: string;
   readonly chatMessages: readonly CommuteChatMessage[];
@@ -176,6 +177,7 @@ export class CommuteRemoteStore {
   private readonly listeners = new Set<() => void>();
 
   private sessionToken: string | null = null;
+  private sessionEpoch = 0;
   private snapshot: CommuteRemoteSnapshot;
 
   constructor(options: CommuteRemoteStoreOptions) {
@@ -202,6 +204,7 @@ export class CommuteRemoteStore {
       offlineGuard: createInitialCommuteOfflineGuardState(1, 1, 'stale_offline'),
       needsYouCards: [],
       needsYouBadgeCount: 0,
+      unreadCount: 0,
       selectedCardId: null,
       chatDraft: '',
       chatMessages: [],
@@ -241,12 +244,28 @@ export class CommuteRemoteStore {
       needsYouCards: nextCards,
       activeRuns: nextRuns,
       needsYouBadgeCount,
+      unreadCount: needsYouBadgeCount,
       runningCount,
     };
 
     for (const listener of this.listeners) {
       listener();
     }
+  }
+
+  /**
+   * Guard against late async responses overwriting a C01 revocation clear-screen or
+   * a subsequent session re-authentication (P0-4).
+   */
+  private isAsyncWriteStale(
+    capturedRevocationGeneration: number,
+    capturedSessionEpoch: number,
+  ): boolean {
+    return (
+      this.snapshot.revoked ||
+      this.snapshot.revocationGeneration !== capturedRevocationGeneration ||
+      this.sessionEpoch !== capturedSessionEpoch
+    );
   }
 
   /**
@@ -259,6 +278,7 @@ export class CommuteRemoteStore {
       throw new Error('authenticateSession requires a non-empty server-signed sessionToken');
     }
 
+    this.sessionEpoch += 1;
     this.sessionToken = token;
 
     if (params.pushRegistration && this.pushDispatcher) {
@@ -318,7 +338,9 @@ export class CommuteRemoteStore {
     runs?: readonly CommuteRunSummary[];
     messages?: readonly CommuteChatMessage[];
   }): void {
-    if (this.snapshot.revoked) return;
+    if (this.snapshot.revoked || this.snapshot.authStatus !== 'AUTHENTICATED') {
+      return;
+    }
     this.commit({
       ...(params.cards ? { needsYouCards: [...params.cards] } : {}),
       ...(params.runs ? { activeRuns: [...params.runs] } : {}),
@@ -365,6 +387,17 @@ export class CommuteRemoteStore {
   async rehydrateFromServer(
     targetCardIds?: readonly string[],
   ): Promise<CommuteRehydrateOutcome> {
+    if (this.snapshot.revoked) {
+      return {
+        ok: false,
+        revoked: true,
+        serverVersion: this.snapshot.offlineGuard.lastServerVersion,
+        controlEpoch: this.snapshot.controlEpoch,
+        rehydratedCardCount: 0,
+        message: '会话已撤权，拒绝重读并保持空屏。',
+      };
+    }
+
     if (isCommuteEffectivelyOffline(this.snapshot.offlineGuard)) {
       const staleGuard = markCommuteVersionSyncStaleOffline(
         this.snapshot.offlineGuard,
@@ -383,6 +416,9 @@ export class CommuteRemoteStore {
       };
     }
 
+    const startRevocationGeneration = this.snapshot.revocationGeneration;
+    const startSessionEpoch = this.sessionEpoch;
+
     let res;
     try {
       res = await this.backend.fetchAuthoritativeState({
@@ -392,6 +428,16 @@ export class CommuteRemoteStore {
         targetCardIds,
       });
     } catch {
+      if (this.isAsyncWriteStale(startRevocationGeneration, startSessionEpoch)) {
+        return {
+          ok: false,
+          revoked: this.snapshot.revoked,
+          serverVersion: this.snapshot.offlineGuard.lastServerVersion,
+          controlEpoch: this.snapshot.controlEpoch,
+          rehydratedCardCount: 0,
+          message: '在途重读因撤权或会话切换已作废，已静默丢弃。',
+        };
+      }
       const staleGuard = markCommuteVersionSyncStaleOffline(
         this.snapshot.offlineGuard,
       );
@@ -406,6 +452,19 @@ export class CommuteRemoteStore {
         controlEpoch: staleGuard.lastControlEpoch,
         rehydratedCardCount: 0,
         message: '服务端不可达，维持 stale_offline 硬锁定。',
+      };
+    }
+
+    // P0-4 Hard Fencing: if C01 revocation or session switch happened while await was in flight,
+    // 100% silently discard the late HTTP response so cleared screen/badges/cards NEVER resurrect!
+    if (this.isAsyncWriteStale(startRevocationGeneration, startSessionEpoch)) {
+      return {
+        ok: false,
+        revoked: this.snapshot.revoked,
+        serverVersion: this.snapshot.offlineGuard.lastServerVersion,
+        controlEpoch: this.snapshot.controlEpoch,
+        rehydratedCardCount: 0,
+        message: '在途重读因撤权或会话世代变更已作废，已静默丢弃迟到响应。',
       };
     }
 
@@ -584,6 +643,8 @@ export class CommuteRemoteStore {
 
     const operationId = createOperationId('op_commute');
     const idempotencyKey = `idem_${operationId}`;
+    const startRevocationGeneration = this.snapshot.revocationGeneration;
+    const startSessionEpoch = this.sessionEpoch;
 
     let response;
     try {
@@ -600,6 +661,20 @@ export class CommuteRemoteStore {
         deviceId: this.snapshot.deviceId ?? '',
       });
     } catch {
+      if (this.isAsyncWriteStale(startRevocationGeneration, startSessionEpoch)) {
+        return {
+          ok: false,
+          approved: false,
+          decision: params.decision,
+          httpStatus: 401,
+          blockedByF07: false,
+          revoked: this.snapshot.revoked,
+          localReceiptGenerated: false,
+          operationId,
+          serverReceipt: null,
+          message: '在途审批请求因撤权或会话变更已作废，已静默丢弃。',
+        };
+      }
       const staleGuard = markCommuteVersionSyncStaleOffline(
         this.snapshot.offlineGuard,
       );
@@ -618,6 +693,22 @@ export class CommuteRemoteStore {
         operationId,
         serverReceipt: null,
         message: F07_OFFLINE_APPROVAL_REJECTED_TEXT,
+      };
+    }
+
+    // P0-4 Hard Fencing: silently discard late approval response if C01 revocation or session switch happened in flight!
+    if (this.isAsyncWriteStale(startRevocationGeneration, startSessionEpoch)) {
+      return {
+        ok: false,
+        approved: false,
+        decision: params.decision,
+        httpStatus: 401,
+        blockedByF07: false,
+        revoked: this.snapshot.revoked,
+        localReceiptGenerated: false,
+        operationId,
+        serverReceipt: null,
+        message: '在途审批响应因撤权或会话世代变更已作废，已静默丢弃。',
       };
     }
 
@@ -760,8 +851,9 @@ export class CommuteRemoteStore {
       newControlEpoch ?? this.snapshot.controlEpoch + 1,
     );
 
-    // Clear Bearer session token immediately
+    // Clear Bearer session token and advance session epoch immediately
     this.sessionToken = null;
+    this.sessionEpoch += 1;
 
     // Immediately trigger push token revocation on bound dispatcher and/or custom callback
     let revocationReceipt: PushTokenRevocationReceipt | null = null;
