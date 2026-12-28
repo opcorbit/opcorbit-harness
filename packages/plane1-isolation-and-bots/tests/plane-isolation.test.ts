@@ -1,0 +1,243 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+import { runVerifyPlaneIsolationCli } from '../src/cli/verify-plane-isolation.js';
+import { PlaneIsolationVerifier } from '../src/isolation/verifier.js';
+
+const tempDirs: string[] = [];
+
+function createTempPlane2Tree(): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'opcorbit-r4-01-'));
+  tempDirs.push(dir);
+
+  fs.mkdirSync(path.join(dir, 'plane2', 'src', 'domain', 'billing'), { recursive: true });
+  fs.mkdirSync(path.join(dir, 'plane2', 'src', 'api'), { recursive: true });
+  fs.mkdirSync(path.join(dir, 'shared'), { recursive: true });
+
+  fs.writeFileSync(
+    path.join(dir, 'plane2', 'package.json'),
+    JSON.stringify(
+      {
+        name: '@opcorbit/plane2-commercial',
+        version: '0.1.0',
+        dependencies: {
+          react: '19.3.1',
+          zod: '4.6.7',
+        },
+      },
+      null,
+      2,
+    ),
+    'utf8',
+  );
+
+  fs.writeFileSync(
+    path.join(dir, 'plane2', 'src', 'domain', 'billing', 'ledger.ts'),
+    [
+      "import { z } from 'zod';",
+      '// Comments mentioning @opcorbit/plane1-byos-drivers must not trigger false positives',
+      'export const docNote = "Plane 2 never imports @opcorbit/plane1-browser-ops";',
+      'export const LedgerSchema = z.object({ id: z.string(), amountCents: z.number().int() });',
+      'export function formatLedgerId(id: string): string { return `ldg_${id}`; }',
+    ].join('\n') + '\n',
+    'utf8',
+  );
+
+  fs.writeFileSync(
+    path.join(dir, 'plane2', 'src', 'api', 'index.ts'),
+    [
+      "import { formatLedgerId } from '../domain/billing/ledger.js';",
+      'export function getCommercialEntry(id: string): string {',
+      '  return formatLedgerId(id);',
+      '}',
+    ].join('\n') + '\n',
+    'utf8',
+  );
+
+  return dir;
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()!;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+describe('R4-01 Plane 1 vs Plane 2 Compile-Time Physical Isolation Gate', () => {
+  it('passes 100% on a clean Plane 2 commercial directory tree (API + CLI)', () => {
+    const root = createTempPlane2Tree();
+    const verifier = new PlaneIsolationVerifier();
+    const report = verifier.verify({
+      rootDir: root,
+      scanDirs: ['plane2'],
+      entryPoints: ['plane2/src/api/index.ts'],
+    });
+
+    expect(report.passed).toBe(true);
+    expect(report.violations).toHaveLength(0);
+    expect(report.scannedFiles).toBe(2);
+    expect(report.scannedPackageJsons).toBe(1);
+
+    const cli = runVerifyPlaneIsolationCli([
+      '--root',
+      root,
+      '--scan',
+      'plane2',
+      '--entry',
+      'plane2/src/api/index.ts',
+    ]);
+    expect(cli.exitCode).toBe(0);
+    expect(cli.stdout).toContain('[R4-01 PASS]');
+    expect(cli.stderr).toBe('');
+  });
+
+  it('fails and pinpoints exact file:line when deep file imports @opcorbit/plane1-byos-drivers', () => {
+    const root = createTempPlane2Tree();
+    const deepFile = path.join(root, 'plane2', 'src', 'domain', 'billing', 'deep-leak.ts');
+    fs.writeFileSync(
+      deepFile,
+      [
+        'export const step = 1;',
+        'export const step2 = 2;',
+        "import { runLocalDriver } from '@opcorbit/plane1-byos-drivers';",
+        'export const exec = runLocalDriver;',
+      ].join('\n') + '\n',
+      'utf8',
+    );
+
+    const report = new PlaneIsolationVerifier().verify({
+      rootDir: root,
+      scanDirs: ['plane2'],
+    });
+
+    expect(report.passed).toBe(false);
+    expect(report.violations).toHaveLength(1);
+    const v = report.violations[0]!;
+    expect(v.file).toBe('plane2/src/domain/billing/deep-leak.ts');
+    expect(v.line).toBe(3);
+    expect(v.specifier).toBe('@opcorbit/plane1-byos-drivers');
+    expect(v.kind).toBe('import');
+    expect(v.formatted).toContain(
+      'plane2/src/domain/billing/deep-leak.ts:3 -> @opcorbit/plane1-byos-drivers',
+    );
+
+    const cli = runVerifyPlaneIsolationCli(['--root', root, '--scan', 'plane2']);
+    expect(cli.exitCode).toBe(1);
+    expect(cli.stderr).toContain('[R4-01 FAIL]');
+    expect(cli.stderr).toContain(
+      'plane2/src/domain/billing/deep-leak.ts:3 -> @opcorbit/plane1-byos-drivers',
+    );
+  });
+
+  it('detects require(), dynamic import(), template-literal dynamic import(), export from, and CLI/quota/worktree leaks', () => {
+    const root = createTempPlane2Tree();
+    const multiLeakFile = path.join(root, 'plane2', 'src', 'api', 'multi-leak.ts');
+    fs.writeFileSync(
+      multiLeakFile,
+      [
+        "export { agyRun } from '@/delegation/agy/runner';",
+        "const browser = require('../plane1-browser-ops');",
+        "export async function loadQuota() { return await import('../personal-quota-collector'); }",
+        'export async function loadWorktree(sub: string) { return await import(`@opcorbit/plane1-worktree-${sub}`); }',
+        "export type CodexDriver = import('../../../src/delegation/codex/index').CodexDriver;",
+        'export const ref = browser;',
+      ].join('\n') + '\n',
+      'utf8',
+    );
+
+    const report = new PlaneIsolationVerifier().verify({
+      rootDir: root,
+      scanDirs: ['plane2'],
+    });
+
+    expect(report.passed).toBe(false);
+    expect(report.violations).toHaveLength(5);
+
+    expect(report.violations.map((v) => ({ line: v.line, kind: v.kind, category: v.category }))).toEqual([
+      { line: 1, kind: 'export_from', category: 'byos_cli_driver' },
+      { line: 2, kind: 'require', category: 'plane1_package' },
+      { line: 3, kind: 'dynamic_import', category: 'personal_quota_collector' },
+      { line: 4, kind: 'dynamic_import', category: 'plane1_package' },
+      { line: 5, kind: 'import_type', category: 'byos_cli_driver' },
+    ]);
+  });
+
+  it('detects forbidden Plane 1 dependency in package.json with accurate line number', () => {
+    const root = createTempPlane2Tree();
+    const pkgPath = path.join(root, 'plane2', 'package.json');
+    fs.writeFileSync(
+      pkgPath,
+      [
+        '{',
+        '  "name": "@opcorbit/plane2-commercial",',
+        '  "version": "0.1.0",',
+        '  "dependencies": {',
+        '    "react": "19.3.1",',
+        '    "@opcorbit/plane1-isolation-and-bots": "workspace:*"',
+        '  }',
+        '}',
+      ].join('\n') + '\n',
+      'utf8',
+    );
+
+    const report = new PlaneIsolationVerifier().verify({
+      rootDir: root,
+      scanDirs: ['plane2'],
+    });
+
+    expect(report.passed).toBe(false);
+    expect(report.violations).toHaveLength(1);
+    expect(report.violations[0]?.file).toBe('plane2/package.json');
+    expect(report.violations[0]?.line).toBe(6);
+    expect(report.violations[0]?.kind).toBe('package_json_dependency');
+    expect(report.violations[0]?.specifier).toBe('@opcorbit/plane1-isolation-and-bots@workspace:*');
+  });
+
+  it('catches transitive imports leaving Plane 2 into an external helper that pulls Plane 1 code', () => {
+    const root = createTempPlane2Tree();
+    const sharedBridge = path.join(root, 'shared', 'bridge.ts');
+    fs.writeFileSync(
+      sharedBridge,
+      [
+        'export const tag = "bridge";',
+        "import { openWorktreeView } from '../packages/plane1-dev-tools/worktree-view';",
+        'export const fn = openWorktreeView;',
+      ].join('\n') + '\n',
+      'utf8',
+    );
+
+    const entryFile = path.join(root, 'plane2', 'src', 'api', 'index.ts');
+    fs.writeFileSync(
+      entryFile,
+      [
+        "import { fn } from '../../../shared/bridge.js';",
+        'export const exposed = fn;',
+      ].join('\n') + '\n',
+      'utf8',
+    );
+
+    const report = new PlaneIsolationVerifier().verify({
+      rootDir: root,
+      entryPoints: ['plane2/src/api/index.ts'],
+    });
+
+    expect(report.passed).toBe(false);
+    expect(report.violations).toHaveLength(1);
+    expect(report.violations[0]?.file).toBe('shared/bridge.ts');
+    expect(report.violations[0]?.line).toBe(2);
+    expect(report.violations[0]?.importChain).toEqual([
+      'plane2/src/api/index.ts',
+      'shared/bridge.ts',
+      '../packages/plane1-dev-tools/worktree-view',
+    ]);
+  });
+
+  it('fails closed (exit code 2) in CLI when target path does not exist', () => {
+    const root = createTempPlane2Tree();
+    const cli = runVerifyPlaneIsolationCli(['--root', root, '--scan', 'does-not-exist']);
+    expect(cli.exitCode).toBe(2);
+    expect(cli.stderr).toContain('does not exist');
+  });
+});

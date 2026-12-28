@@ -1,0 +1,27 @@
+{
+  "name": "@opcorbit/plane1-isolation-and-bots",
+  "version": "0.1.0",
+  "license": "Apache-2.0",
+  "private": true,
+  "type": "module",
+  "description": "Plane 1 vs Plane 2 compile-time physical isolation gate (R4-01) and Plane 1 persistent bot fleet, async orchestration, Needs-you decision cards, and cross-session search core.",
+  "engines": {
+    "node": ">=24.0.0 <25.0.0"
+  },
+  "exports": {
+    ".": "./src/index.ts",
+    "./isolation": "./src/isolation/index.ts",
+    "./bots": "./src/bots/index.ts",
+    "./orchestration": "./src/orchestration/index.ts",
+    "./decisions": "./src/decisions/index.ts",
+    "./search": "./src/search/index.ts"
+  },
+  "bin": {
+    "opcorbit-verify-plane-isolation": "./src/cli/verify-plane-isolation.ts"
+  },
+  "scripts": {
+    "typecheck": "PATH=\"../../node_modules/.bin:$PATH\" tsc -p tsconfig.json --noEmit",
+    "test": "PATH=\"../../node_modules/.bin:$PATH\" vitest run --config vitest.config.ts",
+    "verify:isolation": "PATH=\"../../node_modules/.bin:$PATH\" tsx src/cli/verify-plane-isolation.ts"
+  }
+}
