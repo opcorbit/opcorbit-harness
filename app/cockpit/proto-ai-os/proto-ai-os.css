@@ -1,0 +1,26 @@
+/*
+ * Copyright 2026 OpcOrbit Contributors
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Scoped exclusively to /cockpit/proto-ai-os so /cockpit's 100vh shell remains untouched.
+ */
+
+[data-testid='web-cockpit-root-frame']:has([data-proto-ai-os-root='true']) {
+  height: auto !important;
+  min-height: 100vh !important;
+  width: 100% !important;
+  overflow: visible !important;
+}
+
+[data-proto-ai-os-root='true'] {
+  color-scheme: light;
+  --bg: #ffffff;
+  --fg: #17242f;
+  --sub: #344454;
+  --mut: #4b5c6c;
+  --key: #164b42;
+}
+
+[data-proto-ai-os-root='true'] button code {
+  color: inherit;
+}
