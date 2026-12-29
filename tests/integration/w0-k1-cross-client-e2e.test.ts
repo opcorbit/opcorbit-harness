@@ -6010,6 +6010,306 @@ describe.skipIf(!HAS_PG_TEST)(
           [f2Key],
         );
         expect(afterReconcile.rows[0]!.outcome_status).toBe('failed');
+
+        // Second retry ALSO returns 409 IDEMPOTENCY_PREVIOUSLY_FAILED with ZERO external re-execution!
+        const secondRetryAfterRestart = await ownerFetchAfterF2(
+          `${SERVER_ORIGIN}/api/v1/conversations/${convF2Id}/messages`,
+          {
+            method: 'POST',
+            headers: {
+              'content-type': 'application/json',
+              ...(mode === 'sse' ? { accept: 'text/event-stream' } : {}),
+              'if-match': '"v1"',
+              'idempotency-key': f2Key,
+            },
+            body: f2Body,
+          },
+        );
+        expect(secondRetryAfterRestart.status).toBe(409);
+        const secondRetryText = await secondRetryAfterRestart.text();
+        expect(secondRetryText).toMatch(
+          /IDEMPOTENCY_PREVIOUSLY_FAILED|Previous execution with this Idempotency-Key failed/,
+        );
+        expect(secondRetryText).not.toContain('IDEMPOTENCY_IN_FLIGHT');
+        expect(byosCallCountF2).toBe(1);
+
+        // Grok R6 P2-1: Legacy `in_flight` row with empty '{}' snapshot (no __inFlightMeta)
+        // ALSO reconciles cleanly to `failed` once the PG18 advisory lock is acquired!
+        if (mode === 'json') {
+          await activePool!.query(
+            `UPDATE command_idempotency
+                SET outcome_status = 'in_flight',
+                    response_status = 0,
+                    response_snapshot = '{}'::jsonb
+              WHERE idempotency_key = $1`,
+            [f2Key],
+          );
+          await coldRestartServer();
+          const legacyLogin = await loginRealSession(
+            'approver_a',
+            'byos_internal_self_use',
+            'mac_web',
+          );
+          const legacyFetch = createRealBackendFetch(legacyLogin.cookieHeader);
+          getRuntimeState().conversations.configureExecution({
+            byos: {
+              strictStructuredOutput: false,
+              transport: async () => {
+                byosCallCountF2 += 1;
+                return {
+                  exitCode: 0,
+                  stdout: 'LEGACY_SHOULD_NEVER_REEXECUTE',
+                  stderr: '',
+                  durationMs: 2,
+                  reportedModelId: 'gpt-5.3-codex',
+                };
+              },
+            },
+          });
+          const legacyRetry = await legacyFetch(
+            `${SERVER_ORIGIN}/api/v1/conversations/${convF2Id}/messages`,
+            {
+              method: 'POST',
+              headers: {
+                'content-type': 'application/json',
+                'if-match': '"v1"',
+                'idempotency-key': f2Key,
+              },
+              body: f2Body,
+            },
+          );
+          expect(legacyRetry.status).toBe(409);
+          expect(await legacyRetry.text()).toContain('IDEMPOTENCY_PREVIOUSLY_FAILED');
+          expect(byosCallCountF2).toBe(1);
+          const afterLegacy = await activePool!.query<{ outcome_status: string }>(
+            `SELECT outcome_status FROM command_idempotency WHERE idempotency_key = $1`,
+            [f2Key],
+          );
+          expect(afterLegacy.rows[0]!.outcome_status).toBe('failed');
+        }
+      }
+
+      // -----------------------------------------------------------------------
+      // Attempt 5b (Codex R6-1 + Grok R6 P1-1): Dual-Active Multi-Runtime Live
+      // `in_flight` PG18 Session Advisory Lock Proof (BOTH JSON AND SSE)!
+      // - runtimeA holds PG18 advisory lock while paused inside BYOS transport.
+      // - Same-runtime retry on runtimeA -> 409 IDEMPOTENCY_IN_FLIGHT.
+      // - Concurrent retry on LIVE runtimeB (different runtimeBootId!) ->
+      //   409 IDEMPOTENCY_IN_FLIGHT (NOT IDEMPOTENCY_PREVIOUSLY_FAILED!) and
+      //   PG18 row STAYS `in_flight`.
+      // - Release runtimeA -> completes 201 v2 / SSE done, PG row = `completed`,
+      //   runtimeB GET sees v2 (2 messages), and runtimeB retry replays 201 v2 /
+      //   SSE done cleanly with total external calls === 1!
+      // -----------------------------------------------------------------------
+      for (const mode of ['json', 'sse'] as const) {
+        await coldRestartServer();
+        const runtimeA = getRuntimeState();
+        const loginA = await loginRealSession(
+          'approver_a',
+          'byos_internal_self_use',
+          'mac_web',
+        );
+        const fetchA = createRealBackendFetch(loginA.cookieHeader);
+
+        let totalByosCalls5b = 0;
+        let notifyTransportEntered!: () => void;
+        let releaseTransport!: () => void;
+        const transportEnteredP = new Promise<void>((r) => {
+          notifyTransportEntered = r;
+        });
+        const transportGateP = new Promise<void>((r) => {
+          releaseTransport = r;
+        });
+
+        runtimeA.conversations.configureExecution({
+          byos: {
+            strictStructuredOutput: false,
+            transport: async () => {
+              totalByosCalls5b += 1;
+              notifyTransportEntered();
+              await transportGateP;
+              return {
+                exitCode: 0,
+                stdout: `A5b dual-runtime live winner (${mode})`,
+                stderr: '',
+                durationMs: 5,
+                reportedModelId: 'gpt-5.3-codex',
+              };
+            },
+          },
+        });
+
+        const conv5bRes = await fetchA(
+          `${SERVER_ORIGIN}/api/v1/conversations`,
+          {
+            method: 'POST',
+            headers: {
+              'content-type': 'application/json',
+              'idempotency-key': `idem_a5b_conv_${mode}_${randomUUID().slice(0, 6)}`,
+            },
+            body: JSON.stringify({
+              projectId: 'proj_synth_pilot_a',
+              opportunityId: 'opp_alpha_001',
+              title: `A5b Dual-Runtime Advisory Lock (${mode})`,
+              executionMode: 'byos_internal_self_use',
+              byosClient: 'codex',
+              selectedModelId: 'gpt-5.3-codex',
+            }),
+          },
+        );
+        expect(conv5bRes.status).toBe(201);
+        const conv5bId = (
+          (await conv5bRes.json()) as {
+            data: { conversation: { conversationId: string } };
+          }
+        ).data.conversation.conversationId;
+
+        const key5b = `idem_a5b_live_${mode}_${randomUUID().slice(0, 6)}`;
+        const body5b = JSON.stringify({
+          content: `Dual-runtime live in_flight proof (${mode})`,
+          explainExistingOnly: false,
+        });
+        const headers5b = {
+          'content-type': 'application/json',
+          ...(mode === 'sse' ? { accept: 'text/event-stream' } : {}),
+          'if-match': '"v1"',
+          'idempotency-key': key5b,
+        };
+
+        // Start runtimeA request (reserves PG in_flight + acquires PG18 advisory lock -> pauses in BYOS transport!)
+        const reqAPromise = fetchA(
+          `${SERVER_ORIGIN}/api/v1/conversations/${conv5bId}/messages`,
+          { method: 'POST', headers: headers5b, body: body5b },
+        );
+        // For SSE, response headers arrive immediately as HTTP 200; start consuming stream so transport runs!
+        let sseTextAPromise: Promise<string> | null = null;
+        const g = globalThis as unknown as {
+          __opcorbitRuntimeState?: ReturnType<typeof getRuntimeState>;
+        };
+        let runtimeB!: ReturnType<typeof getRuntimeState>;
+        try {
+          if (mode === 'sse') {
+            const sseResA = await reqAPromise;
+            expect(sseResA.status).toBe(200);
+            sseTextAPromise = sseResA.text();
+          }
+          await transportEnteredP;
+
+          // 1) Same-runtime live retry on runtimeA -> 409 in-flight!
+          const sameRtRetry = await fetchA(
+            `${SERVER_ORIGIN}/api/v1/conversations/${conv5bId}/messages`,
+            { method: 'POST', headers: headers5b, body: body5b },
+          );
+          expect(sameRtRetry.status).toBe(409);
+          const sameRtText = await sameRtRetry.text();
+          expect(sameRtText).toMatch(
+            /IDEMPOTENCY_IN_FLIGHT|currently executing in flight/,
+          );
+          expect(sameRtText).not.toContain('IDEMPOTENCY_PREVIOUSLY_FAILED');
+
+          // 2) Create LIVE runtimeB (distinct runtimeBootId!) sharing the same PG18 pool!
+          runtimeB = resetRuntimeState({
+            authSecret: AUTH_SECRET,
+            pgHooks: {
+              appPool: activePool!,
+              requirePgL0FastPath: true,
+            },
+          });
+          expect(runtimeB.runtimeBootId).not.toBe(runtimeA.runtimeBootId);
+          runtimeB.conversations.configureExecution({
+            byos: {
+              strictStructuredOutput: false,
+              transport: async () => {
+                totalByosCalls5b += 1;
+                return {
+                  exitCode: 0,
+                  stdout: 'RUNTIME_B_MUST_NEVER_RUN',
+                  stderr: '',
+                  durationMs: 2,
+                  reportedModelId: 'gpt-5.3-codex',
+                };
+              },
+            },
+          });
+
+          // While runtimeA is STILL live & holding PG18 advisory lock, runtimeB retries same key!
+          const reqBWhileLive = await fetchA(
+            `${SERVER_ORIGIN}/api/v1/conversations/${conv5bId}/messages`,
+            { method: 'POST', headers: headers5b, body: body5b },
+          );
+          expect(reqBWhileLive.status).toBe(409);
+          const reqBText = await reqBWhileLive.text();
+          expect(reqBText).toContain('IDEMPOTENCY_IN_FLIGHT');
+          expect(reqBText).not.toContain('IDEMPOTENCY_PREVIOUSLY_FAILED');
+
+          // PG18 command_idempotency MUST STILL be `in_flight` (NOT corrupted to `failed`!)
+          const pgRowDuringLive = await activePool!.query<{
+            outcome_status: string;
+          }>(
+            `SELECT outcome_status FROM command_idempotency WHERE idempotency_key = $1`,
+            [key5b],
+          );
+          expect(pgRowDuringLive.rows).toHaveLength(1);
+          expect(pgRowDuringLive.rows[0]!.outcome_status).toBe('in_flight');
+        } finally {
+          g.__opcorbitRuntimeState = runtimeA;
+          releaseTransport();
+        }
+
+        // 3) runtimeA MUST commit cleanly now that transport was released!
+        if (mode === 'sse') {
+          const sseTextA = await sseTextAPromise!;
+          expect(sseTextA).toContain('event: done');
+          expect(sseTextA).not.toContain('event: error');
+          expect(sseTextA).toContain(`A5b dual-runtime live winner (${mode})`);
+        } else {
+          const jsonResA = await reqAPromise;
+          expect(jsonResA.status).toBe(201);
+          const jsonBodyA = (await jsonResA.json()) as {
+            data: { conversation: { version: number } };
+          };
+          expect(jsonBodyA.data.conversation.version).toBe(2);
+        }
+
+        // PG18 row MUST now be `completed`!
+        const pgRowAfterCommit = await activePool!.query<{
+          outcome_status: string;
+        }>(
+          `SELECT outcome_status FROM command_idempotency WHERE idempotency_key = $1`,
+          [key5b],
+        );
+        expect(pgRowAfterCommit.rows[0]!.outcome_status).toBe('completed');
+
+        // 4) Switch back to runtimeB -> GET sees v2 (2 messages), retry replays winner, total calls === 1!
+        g.__opcorbitRuntimeState = runtimeB;
+        const getOnB = await fetchA(
+          `${SERVER_ORIGIN}/api/v1/conversations/${conv5bId}/messages`,
+          { method: 'GET' },
+        );
+        expect(getOnB.status).toBe(200);
+        const getOnBJson = (await getOnB.json()) as {
+          data: { conversation: { version: number }; messages: unknown[] };
+        };
+        expect(getOnBJson.data.conversation.version).toBe(2);
+        expect(getOnBJson.data.messages).toHaveLength(2);
+
+        const replayOnB = await fetchA(
+          `${SERVER_ORIGIN}/api/v1/conversations/${conv5bId}/messages`,
+          { method: 'POST', headers: headers5b, body: body5b },
+        );
+        expect(replayOnB.headers.get('x-idempotency-replayed')).toBe('true');
+        if (mode === 'sse') {
+          expect([200, 201]).toContain(replayOnB.status);
+          const replayTextB = await replayOnB.text();
+          expect(replayTextB).toContain(`A5b dual-runtime live winner (${mode})`);
+        } else {
+          expect(replayOnB.status).toBe(201);
+          const replayBodyB = (await replayOnB.json()) as {
+            data: { conversation: { version: number } };
+          };
+          expect(replayBodyB.data.conversation.version).toBe(2);
+        }
+        expect(totalByosCalls5b).toBe(1);
       }
 
       // -----------------------------------------------------------------------

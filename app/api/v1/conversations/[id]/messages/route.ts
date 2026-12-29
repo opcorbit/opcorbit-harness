@@ -1017,6 +1017,11 @@ export async function POST(
         });
       }
 
+      const releaseSseAdvisoryLock =
+        prePgReserve.enabled && prePgReserve.kind === 'reserved'
+          ? prePgReserve.releaseAdvisoryLock
+          : async () => {};
+
       // P2-2: Persist unique `turn_attempted` under per-conversation lock BEFORE upgrading to HTTP 200 SSE!
       // If PG rejects `attempted`, this throws and returns HTTP 503 JSON instead of HTTP 200 SSE!
       let prePersistedAttempt:
@@ -1047,14 +1052,18 @@ export async function POST(
               stageOnly: true,
             });
       } catch (prepErr) {
-        if (prePgReserve.enabled) {
-          await releasePgIdempotencyInFlight(runtime, {
-            tenantId: actor.tenantId,
-            actorId: actor.actorId,
-            scope,
-            idempotencyKey,
-            operationId,
-          });
+        try {
+          if (prePgReserve.enabled) {
+            await releasePgIdempotencyInFlight(runtime, {
+              tenantId: actor.tenantId,
+              actorId: actor.actorId,
+              scope,
+              idempotencyKey,
+              operationId,
+            });
+          }
+        } finally {
+          await releaseSseAdvisoryLock();
         }
         throw prepErr;
       }
@@ -1212,6 +1221,7 @@ export async function POST(
                       },
                     ),
                   );
+                  await releaseSseAdvisoryLock();
                   safeClose();
                   return;
                 }
@@ -1265,6 +1275,7 @@ export async function POST(
                 );
                 runtime.conversations.publishThread(turn.thread);
                 runtime.recordIdempotency(idemRec);
+                await releaseSseAdvisoryLock();
                 writeEvent('done', envelope);
                 safeClose();
               })
@@ -1316,6 +1327,7 @@ export async function POST(
                 } else {
                   releaseInFlight();
                 }
+                await releaseSseAdvisoryLock();
                 if (streamClosed || streamAbortController.signal.aborted) {
                   safeClose();
                   return;
@@ -1345,9 +1357,10 @@ export async function POST(
                 });
                 safeClose();
               })
-              .finally(() => {
+              .finally(async () => {
                 prePersistedAttempt?.releaseLock();
                 request.signal.removeEventListener('abort', onRequestAbort);
+                await releaseSseAdvisoryLock();
               });
           },
           pull() {
@@ -1440,136 +1453,82 @@ export async function POST(
         });
       }
 
-      externalExecutionStarted = !sendPayload.explainExistingOnly;
-      let turn: Awaited<ReturnType<typeof runtime.conversations.executeTurn>>;
-      try {
-        turn = await runtime.conversations.executeTurn({
-          tenantId: actor.tenantId,
-          actorId: actor.actorId,
-          conversationId: id,
-          content: sendPayload.content,
-          explainExistingOnly: sendPayload.explainExistingOnly,
-          expectedVersion: ifMatch.version,
-          expectedProjectId: sendPayload.expectedProjectId,
-          expectedOpportunityId: sendPayload.expectedOpportunityId,
-          expectedExecutionMode: sendPayload.expectedExecutionMode,
-          expectedByosClient: sendPayload.expectedByosClient,
-          expectedSelectedModelId: sendPayload.expectedSelectedModelId,
-          policyEpoch,
-          controlEpoch,
-          operationId,
-          sessionId: session.sessionId,
-          abortSignal: request.signal,
-          boundRevocationCheckSync: boundGuard.checkSync,
-          requireBoundRevocationCheck: true,
-          stageOnly: true,
-        });
-      } catch (execErr) {
-        if (prePgReserve.enabled) {
-          if (!externalExecutionStarted) {
-            await releasePgIdempotencyInFlight(runtime, {
-              tenantId: actor.tenantId,
-              actorId: actor.actorId,
-              scope,
-              idempotencyKey,
-              operationId,
-            });
-          } else {
-            const domainErr =
-              execErr instanceof ConversationDomainError ? execErr : null;
-            const errCode = domainErr?.code ?? '';
-            const isUnknown =
-              errCode === 'BYOS_EXECUTION_TIMEOUT' ||
-              errCode === 'TURN_ABORTED' ||
-              domainErr?.terminalStatus === 'timed_out' ||
-              domainErr?.terminalStatus === 'aborted';
-            await markPgIdempotencyFailed(runtime, {
-              tenantId: actor.tenantId,
-              actorId: actor.actorId,
-              scope,
-              idempotencyKey,
-              paramsHash,
-              expectedVersion: ifMatch.version,
-              outcomeStatus: isUnknown ? 'outcome_unknown' : 'failed',
-              statusCode: domainErr?.status ?? (isUnknown ? 504 : 503),
-              body: {
-                ok: false,
-                code: isUnknown
-                  ? 'IDEMPOTENCY_OUTCOME_UNKNOWN'
-                  : 'IDEMPOTENCY_PREVIOUSLY_FAILED',
-                runId: domainErr?.runId ?? null,
-                auditEventId: domainErr?.auditEventId ?? null,
-              },
-              runId: domainErr?.runId ?? null,
-              auditEventId: domainErr?.auditEventId ?? null,
-            });
-          }
-        }
-        throw execErr;
-      }
+      const releaseJsonAdvisoryLock =
+        prePgReserve.enabled && prePgReserve.kind === 'reserved'
+          ? prePgReserve.releaseAdvisoryLock
+          : async () => {};
 
-      if (!runtime.canAccessConversation(actor.actorId, turn.thread)) {
-        if (prePgReserve.enabled && !externalExecutionStarted) {
-          await releasePgIdempotencyInFlight(runtime, {
+      try {
+        externalExecutionStarted = !sendPayload.explainExistingOnly;
+        let turn: Awaited<ReturnType<typeof runtime.conversations.executeTurn>>;
+        try {
+          turn = await runtime.conversations.executeTurn({
             tenantId: actor.tenantId,
             actorId: actor.actorId,
-            scope,
-            idempotencyKey,
+            conversationId: id,
+            content: sendPayload.content,
+            explainExistingOnly: sendPayload.explainExistingOnly,
+            expectedVersion: ifMatch.version,
+            expectedProjectId: sendPayload.expectedProjectId,
+            expectedOpportunityId: sendPayload.expectedOpportunityId,
+            expectedExecutionMode: sendPayload.expectedExecutionMode,
+            expectedByosClient: sendPayload.expectedByosClient,
+            expectedSelectedModelId: sendPayload.expectedSelectedModelId,
+            policyEpoch,
+            controlEpoch,
             operationId,
+            sessionId: session.sessionId,
+            abortSignal: request.signal,
+            boundRevocationCheckSync: boundGuard.checkSync,
+            requireBoundRevocationCheck: true,
+            stageOnly: true,
           });
+        } catch (execErr) {
+          if (prePgReserve.enabled) {
+            if (!externalExecutionStarted) {
+              await releasePgIdempotencyInFlight(runtime, {
+                tenantId: actor.tenantId,
+                actorId: actor.actorId,
+                scope,
+                idempotencyKey,
+                operationId,
+              });
+            } else {
+              const domainErr =
+                execErr instanceof ConversationDomainError ? execErr : null;
+              const errCode = domainErr?.code ?? '';
+              const isUnknown =
+                errCode === 'BYOS_EXECUTION_TIMEOUT' ||
+                errCode === 'TURN_ABORTED' ||
+                domainErr?.terminalStatus === 'timed_out' ||
+                domainErr?.terminalStatus === 'aborted';
+              await markPgIdempotencyFailed(runtime, {
+                tenantId: actor.tenantId,
+                actorId: actor.actorId,
+                scope,
+                idempotencyKey,
+                paramsHash,
+                expectedVersion: ifMatch.version,
+                outcomeStatus: isUnknown ? 'outcome_unknown' : 'failed',
+                statusCode: domainErr?.status ?? (isUnknown ? 504 : 503),
+                body: {
+                  ok: false,
+                  code: isUnknown
+                    ? 'IDEMPOTENCY_OUTCOME_UNKNOWN'
+                    : 'IDEMPOTENCY_PREVIOUSLY_FAILED',
+                  runId: domainErr?.runId ?? null,
+                  auditEventId: domainErr?.auditEventId ?? null,
+                },
+                runId: domainErr?.runId ?? null,
+                auditEventId: domainErr?.auditEventId ?? null,
+              });
+            }
+          }
+          throw execErr;
         }
-        releaseInFlight();
-        return uniformNotFoundResponse(requestId);
-      }
 
-      const response = apiSuccessResponse({
-        status: 201,
-        requestId,
-        operationId,
-        etagVersion: turn.thread.version,
-        meta: buildDefaultMeta({
-          workRev: turn.thread.version,
-          policyEpoch,
-          controlEpoch,
-          allowedActions: ['preselect_mode', 'send_message'],
-        }),
-        data: {
-          conversation: turn.thread,
-          userMessage: turn.userMessage,
-          assistantMessage: turn.assistantMessage,
-          receipt: turn.receipt,
-          auditEvent: turn.auditEvent,
-        },
-      });
-
-      const cloned = (await response.clone().json()) as Record<string, unknown>;
-      const idemRec = {
-        tenantId: actor.tenantId,
-        actorId: actor.actorId,
-        scope,
-        idempotencyKey,
-        operationId,
-        paramsHash,
-        expectedVersion: ifMatch.version,
-        outcomeStatus: 'completed' as const,
-        runId: turn.receipt.runId,
-        auditEventId: turn.auditEvent.auditEventId,
-        status: 201,
-        body: cloned,
-        etagVersion: turn.thread.version,
-        createdAt: new Date().toISOString(),
-      };
-
-      try {
-        await withCorePersistenceTransaction(runtime, async (tx) => {
-          await tx.upsertConversation(turn.thread, {
-            expectedPreviousVersion: ifMatch.version,
-          });
-          await tx.finalizeIdempotency(idemRec);
-        });
-      } catch (pgErr) {
-        if (prePgReserve.enabled) {
-          if (!externalExecutionStarted) {
+        if (!runtime.canAccessConversation(actor.actorId, turn.thread)) {
+          if (prePgReserve.enabled && !externalExecutionStarted) {
             await releasePgIdempotencyInFlight(runtime, {
               tenantId: actor.tenantId,
               actorId: actor.actorId,
@@ -1577,50 +1536,113 @@ export async function POST(
               idempotencyKey,
               operationId,
             });
-          } else {
-            await markPgIdempotencyFailed(runtime, {
-              tenantId: actor.tenantId,
-              actorId: actor.actorId,
-              scope,
-              idempotencyKey,
-              paramsHash,
-              expectedVersion: ifMatch.version,
-              outcomeStatus: 'failed',
-              statusCode: 503,
-              body: {
-                ok: false,
-                code: 'IDEMPOTENCY_PREVIOUSLY_FAILED',
-                runId: turn.receipt.runId,
-                auditEventId: turn.auditEvent.auditEventId,
-              },
-              runId: turn.receipt.runId,
-              auditEventId: turn.auditEvent.auditEventId,
-            });
           }
+          releaseInFlight();
+          return uniformNotFoundResponse(requestId);
         }
-        const mapped = mapCorePersistenceErrorToResponse(
-          pgErr,
+
+        const response = apiSuccessResponse({
+          status: 201,
           requestId,
           operationId,
-        );
-        if (mapped) {
-          if (externalExecutionStarted) {
-            recordDurableFailureOutcome(pgErr);
-          } else {
-            releaseInFlight();
-          }
-          return mapped;
-        }
-        throw pgErr;
-      }
+          etagVersion: turn.thread.version,
+          meta: buildDefaultMeta({
+            workRev: turn.thread.version,
+            policyEpoch,
+            controlEpoch,
+            allowedActions: ['preselect_mode', 'send_message'],
+          }),
+          data: {
+            conversation: turn.thread,
+            userMessage: turn.userMessage,
+            assistantMessage: turn.assistantMessage,
+            receipt: turn.receipt,
+            auditEvent: turn.auditEvent,
+          },
+        });
 
-      // Publish committed staged thread into live memory ONLY AFTER PG18 COMMIT!
-      runtime.unmarkLocalPgInFlight(
-        `${actor.tenantId}::${actor.actorId}::${scope}::${idempotencyKey}`,
-      );
-      runtime.conversations.publishThread(turn.thread);
-      runtime.recordIdempotency(idemRec);
-      return response;
+        const cloned = (await response.clone().json()) as Record<string, unknown>;
+        const idemRec = {
+          tenantId: actor.tenantId,
+          actorId: actor.actorId,
+          scope,
+          idempotencyKey,
+          operationId,
+          paramsHash,
+          expectedVersion: ifMatch.version,
+          outcomeStatus: 'completed' as const,
+          runId: turn.receipt.runId,
+          auditEventId: turn.auditEvent.auditEventId,
+          status: 201,
+          body: cloned,
+          etagVersion: turn.thread.version,
+          createdAt: new Date().toISOString(),
+        };
+
+        try {
+          await withCorePersistenceTransaction(runtime, async (tx) => {
+            await tx.upsertConversation(turn.thread, {
+              expectedPreviousVersion: ifMatch.version,
+            });
+            await tx.finalizeIdempotency(idemRec);
+          });
+        } catch (pgErr) {
+          if (prePgReserve.enabled) {
+            if (!externalExecutionStarted) {
+              await releasePgIdempotencyInFlight(runtime, {
+                tenantId: actor.tenantId,
+                actorId: actor.actorId,
+                scope,
+                idempotencyKey,
+                operationId,
+              });
+            } else {
+              await markPgIdempotencyFailed(runtime, {
+                tenantId: actor.tenantId,
+                actorId: actor.actorId,
+                scope,
+                idempotencyKey,
+                paramsHash,
+                expectedVersion: ifMatch.version,
+                outcomeStatus: 'failed',
+                statusCode: 503,
+                body: {
+                  ok: false,
+                  code: 'IDEMPOTENCY_PREVIOUSLY_FAILED',
+                  runId: turn.receipt.runId,
+                  auditEventId: turn.auditEvent.auditEventId,
+                },
+                runId: turn.receipt.runId,
+                auditEventId: turn.auditEvent.auditEventId,
+              });
+            }
+          }
+          const mapped = mapCorePersistenceErrorToResponse(
+            pgErr,
+            requestId,
+            operationId,
+          );
+          if (mapped) {
+            if (externalExecutionStarted) {
+              recordDurableFailureOutcome(pgErr);
+            } else {
+              releaseInFlight();
+            }
+            return mapped;
+          }
+          throw pgErr;
+        }
+
+        // Publish committed staged thread into live memory ONLY AFTER PG18 COMMIT!
+        runtime.unmarkLocalPgInFlight(
+          `${actor.tenantId}::${actor.actorId}::${scope}::${idempotencyKey}`,
+        );
+        runtime.conversations.publishThread(turn.thread);
+        runtime.recordIdempotency(idemRec);
+        return response;
+      } finally {
+        await releaseJsonAdvisoryLock();
+      }
     });
   } catch (err) {
     if (externalExecutionStarted) {

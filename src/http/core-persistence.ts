@@ -4,6 +4,7 @@ import {
   CorePersistenceUnavailableError,
   DurableVersionConflictError,
   ensureCorePersistenceSchema,
+  pgAcquireIdempotencyAdvisoryLock,
   pgAppendControlEpoch,
   pgAppendDualDeviceLateStaleResult,
   pgAssertApprovalReplayStillValid,
@@ -103,6 +104,47 @@ interface HydrationRecord {
 const hydratedByRuntime = new WeakMap<RuntimeState, HydrationRecord>();
 const publishGenerationByRuntime = new WeakMap<RuntimeState, number>();
 const ensuredBaseRowsByPool = new WeakSet<Pool>();
+const advisoryLockPoolByAppPool = new WeakMap<Pool, Pool>();
+
+/**
+ * Attempt 5b: Dedicated session-advisory-lock pool paired 1:1 with each business `appPool`.
+ * Holding a session-level PG advisory lock across long-running external BYOS/BYOK turns
+ * MUST NEVER consume slots of the 12-slot business `appPool` (otherwise 12 concurrent turns
+ * or an 11/12 saturated pool would self-deadlock when opening the commit/audit transaction!).
+ * Paired `appPool.end()` cleanly drains and closes this advisory-lock pool too.
+ */
+function getOrCreateAdvisoryLockPool(appPool: Pool): Pool {
+  const existing = advisoryLockPoolByAppPool.get(appPool);
+  if (existing && !existing.ended && !existing.ending) {
+    return existing;
+  }
+  const opts = (appPool as unknown as { options?: Record<string, unknown> })
+    .options;
+  const lockPool = new Pool({
+    ...(opts ?? {}),
+    max: 16,
+    idleTimeoutMillis: 1_000,
+    allowExitOnIdle: true,
+    application_name: 'opcorbit-idempotency-advisory-lock',
+  });
+  lockPool.on('error', () => {
+    // Broken lock sockets are destroyed via client.release(true); PG drops session locks automatically.
+  });
+  advisoryLockPoolByAppPool.set(appPool, lockPool);
+
+  const origEnd = appPool.end.bind(appPool);
+  appPool.end = (async () => {
+    try {
+      await origEnd();
+    } finally {
+      if (!lockPool.ended && !lockPool.ending) {
+        await lockPool.end().catch(() => {});
+      }
+    }
+  }) as typeof appPool.end;
+
+  return lockPool;
+}
 
 function getPublishGeneration(runtime: RuntimeState): number {
   return publishGenerationByRuntime.get(runtime) ?? 0;
@@ -689,16 +731,51 @@ export async function reservePgIdempotencyBeforeExecution(
   },
 ): Promise<
   | { enabled: false }
-  | { enabled: true; kind: 'reserved' }
+  | { enabled: true; kind: 'reserved'; releaseAdvisoryLock: () => Promise<void> }
   | { enabled: true; kind: 'replay'; record: PersistedIdempotencyRow }
 > {
   const pool = resolveCorePersistencePool(runtime);
   if (!pool) return { enabled: false };
   const localKey = `${params.tenantId}::${params.actorId}::${params.scope}::${params.idempotencyKey}`;
-  let client: PoolClient | null = null;
-  let committedReconciledError: DurableVersionConflictError | null = null;
+
+  // Attempt 5b: Same-process in-flight fast guard BEFORE acquiring PG advisory lock
+  if (runtime.isLocalPgInFlight(localKey)) {
+    throw new DurableVersionConflictError(
+      409,
+      'CONFLICT_PARAMS_OR_INVALIDATED',
+      'IDEMPOTENCY_IN_FLIGHT: Request with this Idempotency-Key is already in flight',
+    );
+  }
+
+  let advisoryLock: { acquired: true; release: () => Promise<void> } | null =
+    null;
   try {
     await ensureCorePersistenceSchema(pool);
+    const lockPool = getOrCreateAdvisoryLockPool(pool);
+    const lockAttempt = await pgAcquireIdempotencyAdvisoryLock(lockPool, {
+      tenantId: params.tenantId,
+      actorId: params.actorId,
+      scope: params.scope,
+      idempotencyKey: params.idempotencyKey,
+    });
+    if (!lockAttempt.acquired) {
+      // Another live worker in the cluster holds this session advisory lock right now!
+      // NEVER touch or mutate command_idempotency — return 409 IDEMPOTENCY_IN_FLIGHT!
+      throw new DurableVersionConflictError(
+        409,
+        'CONFLICT_PARAMS_OR_INVALIDATED',
+        'IDEMPOTENCY_IN_FLIGHT: Request with this Idempotency-Key is currently in flight in another live worker',
+      );
+    }
+    advisoryLock = lockAttempt;
+  } catch (err) {
+    throw wrapPgError('advisoryLock', err);
+  }
+
+  let client: PoolClient | null = null;
+  let committedReconciledError: DurableVersionConflictError | null = null;
+  let handoffLockToCaller = false;
+  try {
     client = await pool.connect();
     await client.query('BEGIN');
     await ensureBaseRows(client, runtime);
@@ -708,6 +785,7 @@ export async function reservePgIdempotencyBeforeExecution(
       isLocallyInFlight: runtime.isLocalPgInFlight(localKey),
       externalExecutionMayHaveStarted:
         params.externalExecutionMayHaveStarted ?? true,
+      advisoryLockHeldByCaller: true,
     });
     await client.query('COMMIT');
     if (res.kind === 'reconciled_orphan_failed') {
@@ -720,8 +798,14 @@ export async function reservePgIdempotencyBeforeExecution(
     }
     if (res.kind === 'reserved') {
       runtime.markLocalPgInFlight(localKey);
+      handoffLockToCaller = true;
+      return {
+        enabled: true,
+        kind: 'reserved',
+        releaseAdvisoryLock: advisoryLock.release,
+      };
     }
-    return { enabled: true, ...res };
+    return { enabled: true, kind: 'replay', record: res.record };
   } catch (err) {
     if (committedReconciledError && err === committedReconciledError) {
       throw err;
@@ -736,6 +820,9 @@ export async function reservePgIdempotencyBeforeExecution(
     throw wrapPgError('reserveIdempotency', err);
   } finally {
     client?.release();
+    if (!handoffLockToCaller) {
+      await advisoryLock.release();
+    }
   }
 }
 

@@ -78,6 +78,7 @@ export {
   CorePersistenceUnavailableError,
   DurableVersionConflictError,
   ensureCorePersistenceSchema,
+  pgAcquireIdempotencyAdvisoryLock,
   pgAppendControlEpoch,
   pgAppendDualDeviceLateStaleResult,
   pgAssertApprovalReplayStillValid,
@@ -137,6 +138,7 @@ export {
   type PersistedOpportunityRow,
   type PersistedReleaseRow,
   type PersistedSessionRow,
+  type PgIdempotencyAdvisoryLockHandle,
   type PgQueryable,
   type PgReserveIdempotencyResult,
 } from './core-state-pg';

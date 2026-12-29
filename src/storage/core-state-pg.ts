@@ -2323,6 +2323,81 @@ export async function pgLoadConversations(
   }));
 }
 
+export interface PgIdempotencyAdvisoryLockHandle {
+  acquired: true;
+  release: () => Promise<void>;
+}
+
+function computeIdempotencyAdvisoryLockKeys(params: {
+  tenantId: string;
+  actorId: string;
+  scope: string;
+  idempotencyKey: string;
+}): [number, number] {
+  const digest = createHash('sha256')
+    .update(
+      `ooh:idem:${params.tenantId}\0${params.actorId}\0${params.scope}\0${params.idempotencyKey}`,
+    )
+    .digest();
+  return [digest.readInt32BE(0), digest.readInt32BE(4)];
+}
+
+/**
+ * Attempt 5b (Codex R6-1 + Grok R6 P1-1):
+ * Acquires a non-blocking PostgreSQL 18 session-level advisory lock on a dedicated
+ * checked-out PoolClient for `(tenantId, actorId, scope, idempotencyKey)`.
+ * - If another live process/worker holds the lock, immediately releases the client
+ *   and returns `{ acquired: false }` (caller returns 409 IDEMPOTENCY_IN_FLIGHT without
+ *   touching or corrupting the owner's live `in_flight` row!).
+ * - If acquired, caller holds the lock across reserve -> external execution -> finalize/cleanup
+ *   and MUST invoke `release()` in `finally`. If unlock fails on a broken socket,
+ *   `lockClient.release(true)` destroys the socket so PostgreSQL drops the session lock!
+ */
+export async function pgAcquireIdempotencyAdvisoryLock(
+  pool: Pool,
+  params: {
+    tenantId: string;
+    actorId: string;
+    scope: string;
+    idempotencyKey: string;
+  },
+): Promise<{ acquired: false } | PgIdempotencyAdvisoryLockHandle> {
+  const [lockKey1, lockKey2] = computeIdempotencyAdvisoryLockKeys(params);
+  const lockClient = await pool.connect();
+  try {
+    const res = await lockClient.query<{ acquired: boolean }>(
+      `SELECT pg_try_advisory_lock($1::int4, $2::int4) AS acquired`,
+      [lockKey1, lockKey2],
+    );
+    if (res.rows[0]?.acquired !== true) {
+      lockClient.release();
+      return { acquired: false };
+    }
+    let released = false;
+    return {
+      acquired: true,
+      release: async () => {
+        if (released) return;
+        released = true;
+        try {
+          await lockClient.query(
+            `SELECT pg_advisory_unlock($1::int4, $2::int4)`,
+            [lockKey1, lockKey2],
+          );
+          lockClient.release();
+        } catch {
+          // Destroy broken socket so PostgreSQL drops the session advisory lock
+          // and the pool never leaks a held lock!
+          lockClient.release(true);
+        }
+      },
+    };
+  } catch (err) {
+    lockClient.release(true);
+    throw err;
+  }
+}
+
 export async function pgReserveCommandIdempotencyInFlight(
   client: PoolClient,
   params: {
@@ -2337,6 +2412,7 @@ export async function pgReserveCommandIdempotencyInFlight(
     runtimeBootId?: string;
     isLocallyInFlight?: boolean;
     externalExecutionMayHaveStarted?: boolean;
+    advisoryLockHeldByCaller?: boolean;
   },
 ): Promise<PgReserveIdempotencyResult> {
   const rowId = `idem_${randomUUID().replace(/-/g, '').slice(0, 16)}`;
@@ -2451,9 +2527,13 @@ export async function pgReserveCommandIdempotencyInFlight(
       rawMeta!.runtimeBootId === params.runtimeBootId &&
       params.isLocallyInFlight === true;
 
-    if (hasBootOwner && params.runtimeBootId !== undefined && !isSameLiveProcess) {
-      // Attempt 5 Fix 2 (Codex R5 Point 6): Reconcile orphaned PG `in_flight` row
-      // left behind when a prior process/request crashed or suffered a DB outage during cleanup.
+    // Attempt 5b (Codex R6-1 + Grok R6 P1-1 + Grok R6 P2-1):
+    // ONLY reconcile/reclaim an existing `in_flight` row when the caller EXCLUSIVELY holds
+    // the PostgreSQL session-level advisory lock (`advisoryLockHeldByCaller === true`) AND
+    // this process is NOT already executing it locally!
+    // Holding the PG session advisory lock mathematically proves NO live process in the
+    // cluster is executing this key (including legacy rows without `__inFlightMeta`).
+    if (params.advisoryLockHeldByCaller === true && !isSameLiveProcess) {
       if (existing.params_hash !== params.paramsHash) {
         throw new DurableVersionConflictError(
           409,
@@ -2471,7 +2551,7 @@ export async function pgReserveCommandIdempotencyInFlight(
           `Idempotency-Key reused with different If-Match version (recorded v${existing.if_match_version}, got v${params.expectedVersion})`,
         );
       }
-      if (rawMeta!.externalExecutionMayHaveStarted === false) {
+      if (rawMeta?.externalExecutionMayHaveStarted === false) {
         const reclaimRes = await client.query(
           `UPDATE command_idempotency
               SET operation_id = $5,
@@ -2504,7 +2584,7 @@ export async function pgReserveCommandIdempotencyInFlight(
         code: 'IDEMPOTENCY_PREVIOUSLY_FAILED',
         outcomeUnknown: true,
         reconciledFromOrphanedInFlight: true,
-        priorRuntimeBootId: rawMeta!.runtimeBootId,
+        priorRuntimeBootId: rawMeta?.runtimeBootId ?? null,
         reconciledAt: createdAt,
       };
       const recRes = await client.query(
