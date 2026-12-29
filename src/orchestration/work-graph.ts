@@ -87,6 +87,12 @@ export interface ManagedWorkGraph {
   controlEpoch: number;
   policyEpoch: number;
   nodeMeta: Record<string, NodeRuntimeMetadata>;
+  lastDispatch?: {
+    nodeId: string;
+    executionId: string;
+    planRev: number;
+    dependsOnNodeIds: string[];
+  };
   updatedAt: string;
 }
 
@@ -331,6 +337,7 @@ function cloneManaged(managed: ManagedWorkGraph, now?: string): ManagedWorkGraph
       })),
     },
     nodeMeta: structuredClone(managed.nodeMeta),
+    ...(managed.lastDispatch && { lastDispatch: structuredClone(managed.lastDispatch) }),
     updatedAt: now ?? new Date().toISOString(),
   };
 }
@@ -426,9 +433,43 @@ export function dispatchWorkNode(
 
   node.status = 'running';
   node.executionId = executionId;
+  next.lastDispatch = {
+    nodeId,
+    executionId,
+    planRev: next.graph.planRev,
+    dependsOnNodeIds: [...node.dependsOnNodeIds],
+  };
   next.graph.graphRev += 1;
   next.graph = WorkGraphSchema.parse(next.graph);
   return next;
+}
+
+function markWorkNodeCompleted(graph: WorkGraph, node: WorkNode): void {
+  if (!areDependenciesCompleted(graph, node)) {
+    throw new GraphInvalidTransitionError(
+      `Cannot complete node "${node.nodeId}": upstream dependencies are not all completed`,
+    );
+  }
+  node.status = 'completed';
+}
+
+function hasSupersededRunningExecution(managed: ManagedWorkGraph, node: WorkNode): boolean {
+  const dispatch = managed.lastDispatch;
+  if (
+    node.status !== 'running' ||
+    !dispatch ||
+    dispatch.nodeId !== node.nodeId ||
+    dispatch.executionId !== node.executionId ||
+    dispatch.planRev >= managed.graph.planRev
+  ) {
+    return false;
+  }
+
+  return (
+    dispatch.dependsOnNodeIds.every((id) => node.dependsOnNodeIds.includes(id)) &&
+    node.dependsOnNodeIds.some((id) => !dispatch.dependsOnNodeIds.includes(id)) &&
+    areDependenciesCompleted(managed.graph, { ...node, dependsOnNodeIds: dispatch.dependsOnNodeIds })
+  );
 }
 
 export function completeWorkNode(
@@ -445,12 +486,22 @@ export function completeWorkNode(
     );
   }
 
-  node.status = 'completed';
-  if (meta) {
-    next.nodeMeta[nodeId] = {
-      ...next.nodeMeta[nodeId],
-      ...meta,
-    };
+  if (hasSupersededRunningExecution(next, node)) {
+    // Release the single active slot after a prerequisite was inserted mid-flight.
+    // The old receipt cannot satisfy the current plan or publish its deliverable.
+    node.status = 'waiting_dependency';
+    node.executionId = null;
+  } else {
+    markWorkNodeCompleted(next.graph, node);
+    if (meta) {
+      next.nodeMeta[nodeId] = {
+        ...next.nodeMeta[nodeId],
+        ...meta,
+      };
+    }
+  }
+  if (next.lastDispatch?.nodeId === nodeId) {
+    delete next.lastDispatch;
   }
   next.graph.graphRev += 1;
   next.graph = WorkGraphSchema.parse(next.graph);
@@ -529,7 +580,11 @@ export function approveHumanGate(
     );
   }
 
-  node.status = mode === 'mark_completed' ? 'completed' : 'queued';
+  if (mode === 'mark_completed') {
+    markWorkNodeCompleted(next.graph, node);
+  } else {
+    node.status = 'queued';
+  }
   next.nodeMeta[nodeId] = {
     ...next.nodeMeta[nodeId],
     approvedByActorId: approverActorId,

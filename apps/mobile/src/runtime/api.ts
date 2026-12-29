@@ -177,7 +177,8 @@ export function createOperationId(prefix = 'op_mob'): string {
  * - Enforces F07 offline guard on guarded mutations (approve/release/submit) with ZERO fake local receipts
  * - Sends If-Match, Idempotency-Key, and X-Operation-Id headers on writes
  * - Enforces G05 uniform 404 handling (never reveals existence of hidden resources)
- * - Immediately calls cache.clearAllOnRevocation() on 401, clearClientCache=true, or CONTROL_EPOCH_STALE
+ * - Clears the active cache on HTTP 401 or an authoritative revocation envelope
+ * - Discards responses after abort or a change in cache generation
  */
 export async function opcorbitMobileFetch<TData>(
   path: string,
@@ -192,6 +193,9 @@ export async function opcorbitMobileFetch<TData>(
 
   const baseUrl = normalizeBaseUrl(options.baseUrl ?? DEFAULT_BACKEND_URL);
   const cache = options.cacheStore ?? defaultScopedCache;
+  const { signal } = options;
+  let generation = cache.generation;
+  const isStale = () => signal?.aborted || cache.generation !== generation;
 
   // F07 Hard Guard: block approval/release/submit before any network call when offline or un-rehydrated
   if (options.guardedAction && options.offlineGuardState) {
@@ -239,23 +243,28 @@ export async function opcorbitMobileFetch<TData>(
     headers['X-Operation-Id'] = options.operationId;
   }
 
-  if (options.signal?.aborted) {
-    return {
+  const abortedResult = (): MobileFetchResult<TData> => ({
+    ok: false,
+    status: 503,
+    error: {
       ok: false,
       status: 503,
-      error: {
-        ok: false,
-        status: 503,
-        code: options.guardedAction
-          ? 'OFFLINE_APPROVAL_BLOCKED'
-          : 'CHANNEL_UNAVAILABLE_NO_FALLBACK',
-        message: '请求已因会话切换或撤权中止',
-        requestId: 'mobile_request_aborted',
-        operationId: options.operationId ?? null,
-        clearClientCache: false,
-      },
-    };
-  }
+      code: options.guardedAction
+        ? 'OFFLINE_APPROVAL_BLOCKED'
+        : 'CHANNEL_UNAVAILABLE_NO_FALLBACK',
+      message: '请求已因会话切换或撤权中止',
+      requestId: 'mobile_request_aborted',
+      operationId: options.operationId ?? null,
+      clearClientCache: false,
+    },
+  });
+  if (isStale()) return abortedResult();
+
+  const clearForResponse = (reason: string) => {
+    // Account for this response's clear; listeners may advance the cache again.
+    generation += 1;
+    cache.clearAllOnRevocation(reason);
+  };
 
   const fetchFn = options.fetchImpl ?? globalThis.fetch;
   let response: Response;
@@ -265,9 +274,10 @@ export async function opcorbitMobileFetch<TData>(
       headers,
       body:
         options.body !== undefined ? JSON.stringify(options.body) : undefined,
-      signal: options.signal,
+      signal,
     });
   } catch {
+    if (isStale()) return abortedResult();
     return {
       ok: false,
       status: 503,
@@ -287,8 +297,11 @@ export async function opcorbitMobileFetch<TData>(
     };
   }
 
+  if (isStale()) return abortedResult();
+
   if (response.status === 401) {
-    cache.clearAllOnRevocation('http_401_unauthenticated');
+    clearForResponse('http_401_unauthenticated');
+    if (isStale()) return abortedResult();
   }
 
   let payload: unknown = null;
@@ -297,6 +310,8 @@ export async function opcorbitMobileFetch<TData>(
   } catch {
     payload = null;
   }
+
+  if (isStale()) return abortedResult();
 
   // G05 Uniform 404 normalization: unauthorized and nonexistent IDs look identical
   if (response.status === 404) {
@@ -315,11 +330,13 @@ export async function opcorbitMobileFetch<TData>(
     const parsedErr = ApiErrorEnvelopeSchema.safeParse(payload);
     if (parsedErr.success) {
       if (
-        parsedErr.data.clearClientCache ||
-        parsedErr.data.code === 'UNAUTHENTICATED_CLEAR_SCREEN' ||
-        parsedErr.data.code === 'CONTROL_EPOCH_STALE'
+        response.status !== 401 &&
+        (parsedErr.data.clearClientCache ||
+          parsedErr.data.code === 'UNAUTHENTICATED_CLEAR_SCREEN' ||
+          parsedErr.data.code === 'CONTROL_EPOCH_STALE')
       ) {
-        cache.clearAllOnRevocation(parsedErr.data.code);
+        clearForResponse(parsedErr.data.code);
+        if (isStale()) return abortedResult();
       }
       return { ok: false, status: response.status, error: parsedErr.data };
     }

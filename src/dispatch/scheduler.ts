@@ -503,7 +503,7 @@ export class SingleActiveLeaseScheduler {
           `Lease policyEpoch ${lease.policyEpoch} != current ${input.currentPolicyEpoch}`,
         );
       }
-      if (now.getTime() > lease.expiresAt.getTime()) {
+      if (lease.expiresAt.getTime() <= now.getTime()) {
         throw new StaleLeaseFenceError(
           'LEASE_EXPIRED',
           input.leaseId,
@@ -874,7 +874,7 @@ export class SingleActiveLeaseScheduler {
       );
     }
 
-    if (now.getTime() > lease.expiresAt.getTime()) {
+    if (lease.expiresAt.getTime() <= now.getTime()) {
       throw new StaleLeaseFenceError(
         'LEASE_EXPIRED',
         ctx.leaseId,

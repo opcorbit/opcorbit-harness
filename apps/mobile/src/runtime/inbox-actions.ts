@@ -129,6 +129,10 @@ export function isInboxReadPath(path: string): boolean {
   return INBOX_READ_PATH_RE.test(path);
 }
 
+function deliverableApprovalPath(draftId: string): string {
+  return `/api/v1/deliverables/${encodeURIComponent(draftId)}/approve`;
+}
+
 /**
  * Strictly separates the 3 action classes & their authoritative backend routes:
  * 1. `mark_read`     -> POST /api/v1/inbox/:inboxId/read          (read-only, NEVER approves)
@@ -165,7 +169,7 @@ export function resolveActionRoute(
       }
       return {
         ok: true,
-        path: `/api/v1/deliverables/${encodeURIComponent(draftId)}/approve`,
+        path: deliverableApprovalPath(draftId),
       };
     }
     case 'release': {
@@ -419,36 +423,58 @@ export function validateServerApprovalReceipt(params: {
         reason: `服务端交付件状态为 ${String(record.status)}（非 approved_internal_only），拒绝标记已批准。`,
       };
     }
+    const draftId = record.draftId;
     if (
-      params.expectedDraftId &&
-      typeof record.draftId === 'string' &&
-      record.draftId !== params.expectedDraftId
+      typeof draftId !== 'string' ||
+      !DRAFT_ID_RE.test(draftId) ||
+      params.routePath !== deliverableApprovalPath(draftId) ||
+      (params.expectedDraftId !== undefined && draftId !== params.expectedDraftId)
     ) {
       return {
         valid: false,
         receiptId: null,
-        reason: `服务端回执草稿 ID（${record.draftId}）与目标不匹配，拒绝标记已批准。`,
+        reason: '核准路由、服务端回执草稿 ID 与提交目标不匹配，拒绝标记已批准。',
       };
     }
-    if (
-      typeof record.projectId === 'string' &&
-      record.projectId !== params.expectedProjectId
-    ) {
+    if (record.projectId !== params.expectedProjectId) {
       return {
         valid: false,
         receiptId: null,
         reason: '服务端回执 projectId 与目标项目不一致，拒绝标记已批准。',
       };
     }
-    const receiptSha =
-      typeof decision.approvedRenderedSha256 === 'string'
-        ? decision.approvedRenderedSha256
-        : typeof record.renderedSha256 === 'string'
-          ? record.renderedSha256
-          : null;
+    // Compact responses can omit redundant fields. Any supplied copy must match.
     if (
-      params.expectedRenderedSha256 &&
-      receiptSha !== params.expectedRenderedSha256
+      record.opportunityId !== undefined &&
+      record.opportunityId !== params.expectedOpportunityId
+    ) {
+      return {
+        valid: false,
+        receiptId: null,
+        reason: '服务端回执 opportunityId 与目标机会不一致，拒绝标记已批准。',
+      };
+    }
+    const { expectedVersion, expectedRenderedSha256 } = params;
+    if (
+      !Number.isSafeInteger(expectedVersion) ||
+      expectedVersion < 1 ||
+      decision.approvedVersion !== expectedVersion ||
+      (record.version !== undefined && record.version !== expectedVersion)
+    ) {
+      return {
+        valid: false,
+        receiptId: null,
+        reason: `服务端核准版本与提交版本 v${expectedVersion} 不一致，拒绝标记已批准。`,
+      };
+    }
+
+    const receiptSha = decision.approvedRenderedSha256 ?? record.renderedSha256;
+    if (
+      (receiptSha !== undefined && typeof receiptSha !== 'string') ||
+      (expectedRenderedSha256 !== undefined && receiptSha !== expectedRenderedSha256) ||
+      (record.renderedSha256 !== undefined && record.renderedSha256 !== receiptSha) ||
+      (decision.approvedRenderedSha256 !== undefined &&
+        decision.approvedRenderedSha256 !== receiptSha)
     ) {
       return {
         valid: false,
@@ -457,24 +483,37 @@ export function validateServerApprovalReceipt(params: {
           '服务端回执渲染摘要（renderedSha256）与提交目标不一致，拒绝标记已批准。',
       };
     }
-    if (
-      typeof decision.approvedVersion === 'number' &&
-      decision.approvedVersion !== params.expectedVersion
-    ) {
-      return {
-        valid: false,
-        receiptId: null,
-        reason: `服务端核准版本 v${decision.approvedVersion} 与提交版本 v${params.expectedVersion} 不一致。`,
-      };
+
+    const receiptTarget = {
+      resourceType: 'deliverable_draft',
+      resourceId: draftId,
+      projectId: params.expectedProjectId,
+      opportunityId: params.expectedOpportunityId,
+      version: expectedVersion,
+      expectedRenderedSha256: receiptSha,
+    };
+    for (const receipt of [serverReceiptObj, asRecord(data.approvalReceipt)]) {
+      if (!receipt) continue;
+      if (
+        (receipt.receiptId !== undefined &&
+          (typeof receipt.receiptId !== 'string' ||
+            receipt.receiptId.trim() !== serverReceiptId)) ||
+        Object.entries(receiptTarget).some(
+          ([key, value]) => receipt[key] !== undefined && receipt[key] !== value,
+        )
+      ) {
+        return {
+          valid: false,
+          receiptId: null,
+          reason: '服务端持久化回执与本次交付件核准目标不一致，拒绝标记已批准。',
+        };
+      }
     }
     return {
       valid: true,
       receiptId: serverReceiptId,
       decisionId,
-      resourceId:
-        typeof record.draftId === 'string'
-          ? record.draftId
-          : (params.expectedDraftId ?? null),
+      resourceId: draftId,
       reason: 'verified_deliverable_approval',
     };
   }

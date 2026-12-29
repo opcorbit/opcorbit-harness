@@ -257,8 +257,8 @@ export function createContinuityHandoff(
  * - Instant cache wipe + screen clear on identity switch, tenant switch,
  *   session revocation, device unbind, or controlEpoch tightening.
  * - Blocks stale-page submission when version or policyEpoch advanced.
- * - Preserves target device's local uncommitted draft & model pre-selection
- *   without letting the remote device overwrite it.
+ * - Preserves local draft & model pre-selection for the target device and
+ *   handoff resource.
  * - Never silently falls back to cloud/other model when sole host sleeps.
  */
 export function resumeOnTargetDevice(
@@ -349,9 +349,21 @@ export function resumeOnTargetDevice(
     };
   }
 
-  const preservedLocalDraft = input.targetLocalDraft
-    ? LocalUncommittedDraftSchema.parse(input.targetLocalDraft)
-    : null;
+  const localDraft = input.targetLocalDraft;
+  const draftDeviceId = localDraft?.deviceId;
+  const draftResourceId = localDraft?.resourceId;
+  const preservedLocalDraft =
+    localDraft &&
+    draftDeviceId === input.targetDeviceId &&
+    draftResourceId === pointer.resourceId
+      ? LocalUncommittedDraftSchema.parse({
+          deviceId: draftDeviceId,
+          resourceId: draftResourceId,
+          draftText: localDraft.draftText,
+          pendingModelSelection: localDraft.pendingModelSelection,
+          updatedAt: localDraft.updatedAt,
+        })
+      : null;
 
   // 3. Authoritative version / policyEpoch / SSE freshness check BEFORE focus restore
   const staleReasons: Array<
@@ -428,12 +440,12 @@ export function resumeOnTargetDevice(
 
 /**
  * Stateful per-device draft & continuity coordinator (US-042, US-043, US-069):
- * Keeps uncommitted input text and pre-selected model strictly scoped to the
- * local device so remote turns/refreshes never clobber local drafts, while
+ * Keeps uncommitted input text and pre-selected model scoped to each exact
+ * device/resource pair so remote turns/refreshes never clobber local drafts, while
  * immediately wiping all drafts and cached views on revocation or identity switch.
  */
 export class DeviceContinuityStore {
-  private readonly drafts = new Map<string, LocalUncommittedDraft>();
+  private readonly drafts = new Map<string, Readonly<LocalUncommittedDraft>>();
   private readonly cacheStore: ScopedCacheStore;
   private screenClearCount = 0;
 
@@ -446,20 +458,22 @@ export class DeviceContinuityStore {
   }
 
   private draftKey(deviceId: string, resourceId: string): string {
-    return `${deviceId}::${resourceId}`;
+    // Encode the ordered pair without interpreting delimiters in either ID.
+    return JSON.stringify([deviceId, resourceId]);
   }
 
   saveLocalDraft(draft: LocalUncommittedDraft): LocalUncommittedDraft {
     const parsed = LocalUncommittedDraftSchema.parse(draft);
     this.drafts.set(this.draftKey(parsed.deviceId, parsed.resourceId), parsed);
-    return parsed;
+    return { ...parsed };
   }
 
   getLocalDraft(
     deviceId: string,
     resourceId: string,
   ): LocalUncommittedDraft | null {
-    return this.drafts.get(this.draftKey(deviceId, resourceId)) ?? null;
+    const draft = this.drafts.get(this.draftKey(deviceId, resourceId));
+    return draft ? { ...draft } : null;
   }
 
   clearLocalDraft(deviceId: string, resourceId: string): void {

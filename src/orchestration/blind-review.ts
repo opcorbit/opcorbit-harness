@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { Sha256HexSchema } from '@contracts/identity';
 
 /**
@@ -423,6 +424,7 @@ export function submitBlindReviewVerdict(
     next.revealedAt = ts;
   }
 
+  recordRoundUpdate(round, next);
   return next;
 }
 
@@ -637,6 +639,7 @@ export function arbitrateBlindReviewFinding(
     );
   }
 
+  recordRoundUpdate(round, next);
   return next;
 }
 
@@ -716,6 +719,9 @@ export function startFreshRevisionReviewRound(
     now: ts,
   });
 
+  if (previousRound.status !== 'superseded_by_revision') {
+    recordRoundUpdate(previousRound, supersededRound);
+  }
   return { supersededRound, freshRound };
 }
 
@@ -737,6 +743,51 @@ export function isRoundValidSignOffForVersion(
   return evaluateBlindReviewOutcome(round).mergeAllowed;
 }
 
+interface RoundUpdate {
+  source: BlindReviewRound;
+  before: BlindReviewRound;
+  after: BlindReviewRound;
+  prior: RoundUpdate | undefined;
+}
+
+const roundUpdates = new WeakMap<BlindReviewRound, RoundUpdate>();
+const savedRoundOrigins = new WeakMap<BlindReviewRound, WeakSet<BlindReviewRound>>();
+
+function recordRoundUpdate(source: BlindReviewRound, result: BlindReviewRound): void {
+  const prior = roundUpdates.get(source);
+  roundUpdates.set(result, {
+    source,
+    before: structuredClone(source),
+    after: structuredClone(result),
+    prior: prior && isDeepStrictEqual(source, prior.after) ? prior : undefined,
+  });
+}
+
+function recordSavedRoundOrigin(view: BlindReviewRound, stored: BlindReviewRound): void {
+  let origins = savedRoundOrigins.get(view);
+  if (!origins) {
+    origins = new WeakSet();
+    savedRoundOrigins.set(view, origins);
+  }
+  origins.add(stored);
+}
+
+function copySavedRound(stored: BlindReviewRound): BlindReviewRound {
+  const view = structuredClone(stored);
+  recordSavedRoundOrigin(view, stored);
+  return view;
+}
+
+function updateStartsAt(update: RoundUpdate | undefined, stored: BlindReviewRound): boolean {
+  for (let step = update; step; step = step.prior) {
+    // Internal object identity distinguishes equal-looking states across saves.
+    if (savedRoundOrigins.get(step.source)?.has(stored) && isDeepStrictEqual(step.before, stored)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Stateful Blind Review Service (used by API routes).
  */
@@ -744,20 +795,39 @@ export class BlindReviewService {
   private readonly rounds = new Map<string, BlindReviewRound>();
 
   saveRound(round: BlindReviewRound): BlindReviewRound {
-    this.rounds.set(round.roundId, structuredClone(round));
-    return structuredClone(round);
+    const next = structuredClone(round);
+    const current = this.rounds.get(next.roundId);
+    if (current && isDeepStrictEqual(current, next)) return copySavedRound(current);
+
+    const update = roundUpdates.get(round);
+    if (
+      (update && !isDeepStrictEqual(update.after, next))
+      || (current && (
+        current.status === 'superseded_by_revision' || !updateStartsAt(update, current)
+      ))
+    ) {
+      throw new BlindReviewError(
+        'ROUND_SAVE_CONFLICT',
+        `Blind review round "${next.roundId}" differs from its stored state without a valid update`,
+        409,
+      );
+    }
+
+    this.rounds.set(next.roundId, next);
+    recordSavedRoundOrigin(round, next);
+    return copySavedRound(next);
   }
 
   getRound(roundId: string): BlindReviewRound | null {
     const r = this.rounds.get(roundId);
-    return r ? structuredClone(r) : null;
+    return r ? copySavedRound(r) : null;
   }
 
   listRoundsForWorkItem(tenantId: string, workItemId: string): BlindReviewRound[] {
     const out: BlindReviewRound[] = [];
     for (const r of this.rounds.values()) {
       if (r.tenantId === tenantId && r.workItemId === workItemId) {
-        out.push(structuredClone(r));
+        out.push(copySavedRound(r));
       }
     }
     return out.sort((a, b) => a.roundNumber - b.roundNumber);
