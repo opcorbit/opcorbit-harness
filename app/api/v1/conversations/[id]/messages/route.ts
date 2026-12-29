@@ -943,6 +943,7 @@ export async function POST(
           operationId,
           paramsHash,
           expectedVersion: ifMatch.version,
+          externalExecutionMayHaveStarted: !sendPayload.explainExistingOnly,
         });
       } catch (pgErr) {
         releaseInFlight();
@@ -1049,6 +1050,7 @@ export async function POST(
         if (prePgReserve.enabled) {
           await releasePgIdempotencyInFlight(runtime, {
             tenantId: actor.tenantId,
+            actorId: actor.actorId,
             scope,
             idempotencyKey,
             operationId,
@@ -1172,6 +1174,7 @@ export async function POST(
                     if (!externalExecutionStarted) {
                       await releasePgIdempotencyInFlight(runtime, {
                         tenantId: actor.tenantId,
+                        actorId: actor.actorId,
                         scope,
                         idempotencyKey,
                         operationId,
@@ -1257,6 +1260,9 @@ export async function POST(
                 });
 
                 // Publish committed staged thread into live memory ONLY AFTER PG18 COMMIT!
+                runtime.unmarkLocalPgInFlight(
+                  `${actor.tenantId}::${actor.actorId}::${scope}::${idempotencyKey}`,
+                );
                 runtime.conversations.publishThread(turn.thread);
                 runtime.recordIdempotency(idemRec);
                 writeEvent('done', envelope);
@@ -1275,6 +1281,7 @@ export async function POST(
                   if (!externalExecutionStarted) {
                     await releasePgIdempotencyInFlight(runtime, {
                       tenantId: actor.tenantId,
+                      actorId: actor.actorId,
                       scope,
                       idempotencyKey,
                       operationId,
@@ -1385,6 +1392,7 @@ export async function POST(
           operationId,
           paramsHash,
           expectedVersion: ifMatch.version,
+          externalExecutionMayHaveStarted: !sendPayload.explainExistingOnly,
         });
       } catch (pgErr) {
         releaseInFlight();
@@ -1461,6 +1469,7 @@ export async function POST(
           if (!externalExecutionStarted) {
             await releasePgIdempotencyInFlight(runtime, {
               tenantId: actor.tenantId,
+              actorId: actor.actorId,
               scope,
               idempotencyKey,
               operationId,
@@ -1503,6 +1512,7 @@ export async function POST(
         if (prePgReserve.enabled && !externalExecutionStarted) {
           await releasePgIdempotencyInFlight(runtime, {
             tenantId: actor.tenantId,
+            actorId: actor.actorId,
             scope,
             idempotencyKey,
             operationId,
@@ -1562,6 +1572,7 @@ export async function POST(
           if (!externalExecutionStarted) {
             await releasePgIdempotencyInFlight(runtime, {
               tenantId: actor.tenantId,
+              actorId: actor.actorId,
               scope,
               idempotencyKey,
               operationId,
@@ -1604,6 +1615,9 @@ export async function POST(
       }
 
       // Publish committed staged thread into live memory ONLY AFTER PG18 COMMIT!
+      runtime.unmarkLocalPgInFlight(
+        `${actor.tenantId}::${actor.actorId}::${scope}::${idempotencyKey}`,
+      );
       runtime.conversations.publishThread(turn.thread);
       runtime.recordIdempotency(idemRec);
       return response;

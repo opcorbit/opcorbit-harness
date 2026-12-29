@@ -825,9 +825,16 @@ export async function POST(request: Request) {
       decData.resourceId,
     );
     const replayDataObj = reserved.record.body?.data as
-      | { approvalSigned?: boolean; opportunityExactControlEpoch?: number }
+      | {
+          approvalSigned?: boolean;
+          opportunityExactControlEpoch?: number;
+          decision?: { decisionId?: string; action?: string };
+          resource?: { version?: number; status?: string };
+        }
       | undefined;
-    const replayWasApproval = Boolean(replayDataObj?.approvalSigned);
+    const replayWasApproval =
+      Boolean(replayDataObj?.approvalSigned) ||
+      replayDataObj?.decision?.action === 'approve';
     const replayOppExactEpoch =
       typeof replayDataObj?.opportunityExactControlEpoch === 'number'
         ? replayDataObj.opportunityExactControlEpoch
@@ -855,28 +862,50 @@ export async function POST(request: Request) {
     }
 
     if (liveRes) {
-      const terminalBlocked =
+      const invalidatedStatus =
         liveRes.status === 'invalidated_by_evidence' ||
-        liveRes.status === 'revoked_invalidated' ||
-        liveRes.status === 'cancelled' ||
-        liveRes.status === 'returned_for_revision';
-      const approvalSuperseded =
-        replayWasApproval &&
-        (liveRes.status !== 'approved' ||
-          Boolean(liveRes.activeDecision?.priorApprovalInvalidated));
-      if (
-        terminalBlocked ||
-        approvalSuperseded ||
-        liveRes.controlEpoch > effectiveExpectedControlEpoch
-      ) {
-        return apiErrorResponse({
-          status: 409,
-          code: 'CONTROL_EPOCH_STALE',
-          message: `双端决议目标 ${decData.resourceId} 当前状态为 ${liveRes.status}（controlEpoch=${liveRes.controlEpoch}），禁止重放旧审批回执`,
-          requestId,
-          operationId,
-          clearClientCache: true,
-        });
+        liveRes.status === 'revoked_invalidated';
+      const epochAdvanced = liveRes.controlEpoch > effectiveExpectedControlEpoch;
+
+      if (replayWasApproval) {
+        const approvalBlocked =
+          invalidatedStatus ||
+          liveRes.status === 'cancelled' ||
+          liveRes.status === 'returned_for_revision' ||
+          liveRes.status !== 'approved' ||
+          Boolean(liveRes.activeDecision?.priorApprovalInvalidated);
+        if (approvalBlocked || epochAdvanced) {
+          return apiErrorResponse({
+            status: 409,
+            code: 'CONTROL_EPOCH_STALE',
+            message: `双端决议目标 ${decData.resourceId} 当前状态为 ${liveRes.status}（controlEpoch=${liveRes.controlEpoch}），禁止重放旧审批回执`,
+            requestId,
+            operationId,
+            clearClientCache: true,
+          });
+        }
+      } else {
+        // Attempt 5 Fix 3 (Codex R5-1): Valid non-approval self-retry (`cancel` / `return_for_revision`)
+        // replays 200 iff live resource STILL matches this exact decision and was NOT invalidated/epoch-advanced!
+        const replayedDecisionId = replayDataObj?.decision?.decisionId;
+        const replayedVersion = replayDataObj?.resource?.version;
+        const replayedStatus = replayDataObj?.resource?.status;
+        const matchesExactDecision =
+          typeof replayedDecisionId === 'string' &&
+          replayedDecisionId.length > 0 &&
+          liveRes.activeDecision?.decisionId === replayedDecisionId &&
+          (replayedVersion === undefined || liveRes.version === replayedVersion) &&
+          (replayedStatus === undefined || liveRes.status === replayedStatus);
+        if (invalidatedStatus || epochAdvanced || !matchesExactDecision) {
+          return apiErrorResponse({
+            status: 409,
+            code: 'CONTROL_EPOCH_STALE',
+            message: `双端决议目标 ${decData.resourceId} 当前状态为 ${liveRes.status}（v${liveRes.version}, controlEpoch=${liveRes.controlEpoch}），禁止重放已被取代的决议`,
+            requestId,
+            operationId,
+            clearClientCache: true,
+          });
+        }
       }
     }
     const replayBody = structuredClone(reserved.record.body) as Record<
@@ -1069,8 +1098,16 @@ export async function POST(request: Request) {
         });
         if (pgRes.kind === 'replay') {
           const pgReplayData = pgRes.record.body?.data as
-            | { approvalSigned?: boolean; opportunityExactControlEpoch?: number }
+            | {
+                approvalSigned?: boolean;
+                opportunityExactControlEpoch?: number;
+                decision?: { decisionId?: string; action?: string };
+                resource?: { version?: number; status?: string };
+              }
             | undefined;
+          const pgReplayWasApproval =
+            Boolean(pgReplayData?.approvalSigned) ||
+            pgReplayData?.decision?.action === 'approve';
           await tx.assertApprovalReplayStillValid({
             tenantId: actor.tenantId,
             opportunityId: resolvedOppId,
@@ -1081,7 +1118,13 @@ export async function POST(request: Request) {
                 : null,
             dualDeviceResourceType: decData.resourceType,
             dualDeviceResourceId: decData.resourceId,
-            replayedApprovalSigned: Boolean(pgReplayData?.approvalSigned),
+            replayedApprovalSigned: pgReplayWasApproval,
+            replayedDecisionId: pgReplayData?.decision?.decisionId ?? null,
+            replayedVersion:
+              typeof pgReplayData?.resource?.version === 'number'
+                ? pgReplayData.resource.version
+                : null,
+            replayedStatus: pgReplayData?.resource?.status ?? null,
           });
           pgReplayRecord = structuredClone(pgRes.record.body);
           pgReplayStatus = pgRes.record.status;

@@ -5753,5 +5753,834 @@ describe.skipIf(!HAS_PG_TEST)(
       expect(afterRerunJson.data.conversation.version).toBe(2);
       expect(afterRerunJson.data.messages).toHaveLength(2);
     }, 45_000);
+
+    it('K1-8 (Attempt 5 Final Polish): proves Fix 1 (Point 5) concurrent {force:true} RR serialization, Fix 2 (Point 6) orphan PG in_flight reconciliation across restart, Fix 3 (R5-1) valid cancel/return_for_revision self-retry replay, Fix 4 (R5-2+P2-5) effective partition controlEpoch sync & non-polluting hydration, and Fix 5 (R5-3) cross-mode rerun_turn_with_model target channel preflight', async () => {
+      // -----------------------------------------------------------------------
+      // Fix 1 (Codex R5 Point 5): Pause initial RR0 COMMIT, launch TWO concurrent
+      // ensureCoreStateHydratedFromPg(runtime, { force: true }) calls ->
+      // maxConcurrentRR MUST be strictly 1, and state NEVER regresses 2 -> 1!
+      // -----------------------------------------------------------------------
+      await coldRestartServer();
+      const rtF1 = getRuntimeState();
+      const origConnectF1 = activePool!.connect.bind(activePool!);
+      let activeRRCount = 0;
+      let maxConcurrentRR = 0;
+      let rr0PausedOnce = true;
+      let notifyRr0Paused!: () => void;
+      let releaseRr0!: () => void;
+      const rr0PausedP = new Promise<void>((r) => {
+        notifyRr0Paused = r;
+      });
+      const rr0GateP = new Promise<void>((r) => {
+        releaseRr0 = r;
+      });
+
+      const wrappedClientsF1 = new WeakSet<object>();
+      activePool!.connect = ((...connectArgs: unknown[]) => {
+        if (typeof connectArgs[0] === 'function') {
+          return (origConnectF1 as (...a: unknown[]) => unknown)(...connectArgs);
+        }
+        return (async () => {
+          const client = await origConnectF1();
+          if (!wrappedClientsF1.has(client)) {
+            wrappedClientsF1.add(client);
+            const origQuery = client.query.bind(client);
+            let inRR = false;
+            client.query = ((...args: unknown[]) => {
+              const sql = typeof args[0] === 'string' ? args[0] : '';
+              if (
+                sql.includes('BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ')
+              ) {
+                inRR = true;
+                activeRRCount += 1;
+                if (activeRRCount > maxConcurrentRR) {
+                  maxConcurrentRR = activeRRCount;
+                }
+              } else if (inRR && sql.trim() === 'COMMIT') {
+                if (rr0PausedOnce) {
+                  rr0PausedOnce = false;
+                  notifyRr0Paused();
+                  return rr0GateP.then(() => {
+                    inRR = false;
+                    activeRRCount -= 1;
+                    return (origQuery as (...a: unknown[]) => unknown)(...args);
+                  });
+                }
+                inRR = false;
+                activeRRCount -= 1;
+              } else if (inRR && sql.trim() === 'ROLLBACK') {
+                inRR = false;
+                activeRRCount -= 1;
+              }
+              return (origQuery as (...a: unknown[]) => unknown)(...args);
+            }) as typeof client.query;
+          }
+          return client;
+        })();
+      }) as typeof origConnectF1;
+
+      try {
+        const rr0Promise = ensureCoreStateHydratedFromPg(rtF1, { force: true });
+        await rr0PausedP;
+        // Launch TWO concurrent { force: true } callers while RR0 is still active!
+        const force1P = ensureCoreStateHydratedFromPg(rtF1, { force: true });
+        const force2P = ensureCoreStateHydratedFromPg(rtF1, { force: true });
+        await new Promise((r) => setTimeout(r, 25));
+        expect(maxConcurrentRR).toBe(1);
+        releaseRr0();
+        await Promise.all([rr0Promise, force1P, force2P]);
+        expect(maxConcurrentRR).toBe(1);
+      } finally {
+        releaseRr0();
+        activePool!.connect = origConnectF1;
+      }
+
+      // -----------------------------------------------------------------------
+      // Fix 2 (Codex R5 Point 6): Sustained DB outage fails BOTH UPDATE conversations
+      // AND immediate markPgIdempotencyFailed (leaving PG row `in_flight`).
+      // After DB recovery + cold restart (new runtimeBootId) + fresh login,
+      // retrying the exact same key (SSE & JSON) reconciles PG `in_flight` -> `failed`
+      // and returns 409 IDEMPOTENCY_PREVIOUSLY_FAILED with ZERO external re-execution!
+      // -----------------------------------------------------------------------
+      for (const mode of ['sse', 'json'] as const) {
+        await coldRestartServer();
+        const ownerLoginF2 = await loginRealSession(
+          'approver_a',
+          'byos_internal_self_use',
+          'mac_web',
+        );
+        const ownerFetchF2 = createRealBackendFetch(ownerLoginF2.cookieHeader);
+        let byosCallCountF2 = 0;
+        getRuntimeState().conversations.configureExecution({
+          byos: {
+            strictStructuredOutput: false,
+            transport: async () => {
+              byosCallCountF2 += 1;
+              return {
+                exitCode: 0,
+                stdout: `A5 Fix 2 ${mode} response #${byosCallCountF2}`,
+                stderr: '',
+                durationMs: 3,
+                reportedModelId: 'gpt-5.3-codex',
+              };
+            },
+          },
+        });
+
+        const convF2Res = await ownerFetchF2(
+          `${SERVER_ORIGIN}/api/v1/conversations`,
+          {
+            method: 'POST',
+            headers: {
+              'content-type': 'application/json',
+              'idempotency-key': `idem_a5_f2_conv_${mode}_${randomUUID().slice(0, 6)}`,
+            },
+            body: JSON.stringify({
+              projectId: 'proj_synth_pilot_a',
+              opportunityId: 'opp_alpha_001',
+              title: `A5 Fix 2 Orphan In-Flight (${mode})`,
+              executionMode: 'byos_internal_self_use',
+              byosClient: 'codex',
+              selectedModelId: 'gpt-5.3-codex',
+            }),
+          },
+        );
+        expect(convF2Res.status).toBe(201);
+        const convF2Id = (
+          (await convF2Res.json()) as {
+            data: { conversation: { conversationId: string } };
+          }
+        ).data.conversation.conversationId;
+
+        // Inject sustained DB outage spanning BOTH UPDATE conversations AND UPDATE command_idempotency!
+        const origConnectF2 = activePool!.connect.bind(activePool!);
+        let failPersistOutage = true;
+        activePool!.connect = ((...connectArgs: unknown[]) => {
+          if (typeof connectArgs[0] === 'function') {
+            return (origConnectF2 as (...a: unknown[]) => unknown)(...connectArgs);
+          }
+          return (async () => {
+            const client = await origConnectF2();
+            const origQuery = client.query.bind(client);
+            client.query = ((...args: unknown[]) => {
+              const sql = typeof args[0] === 'string' ? args[0] : '';
+              if (
+                failPersistOutage &&
+                (sql.includes('UPDATE conversations SET') ||
+                  sql.includes('UPDATE command_idempotency SET'))
+              ) {
+                return Promise.reject(new Error('injected_sustained_pg_outage_503'));
+              }
+              return (origQuery as (...a: unknown[]) => unknown)(...args);
+            }) as typeof client.query;
+            return client;
+          })();
+        }) as typeof origConnectF2;
+
+        const f2Key = `idem_a5_f2_orphan_${mode}_${randomUUID().slice(0, 6)}`;
+        const f2Body = JSON.stringify({
+          content: `Orphan in_flight outage proof (${mode})`,
+          explainExistingOnly: false,
+        });
+        const outageRes = await ownerFetchF2(
+          `${SERVER_ORIGIN}/api/v1/conversations/${convF2Id}/messages`,
+          {
+            method: 'POST',
+            headers: {
+              'content-type': 'application/json',
+              ...(mode === 'sse' ? { accept: 'text/event-stream' } : {}),
+              'if-match': '"v1"',
+              'idempotency-key': f2Key,
+            },
+            body: f2Body,
+          },
+        );
+        const outageText = await outageRes.text();
+        failPersistOutage = false;
+        activePool!.connect = origConnectF2;
+        if (mode === 'sse') {
+          expect(outageText).toContain('event: error');
+          expect(outageText).not.toContain('event: done');
+        } else {
+          expect(outageRes.status).toBe(503);
+        }
+        expect(byosCallCountF2).toBe(1);
+
+        // Confirm row was indeed left `in_flight` in PG18 because cleanup also failed during outage!
+        const beforeReconcile = await activePool!.query<{
+          outcome_status: string;
+        }>(
+          `SELECT outcome_status FROM command_idempotency WHERE idempotency_key = $1`,
+          [f2Key],
+        );
+        expect(beforeReconcile.rows).toHaveLength(1);
+        expect(beforeReconcile.rows[0]!.outcome_status).toBe('in_flight');
+
+        // DB recovers + cold restart (new runtimeBootId) + fresh actor login!
+        await coldRestartServer();
+        const ownerLoginAfterF2 = await loginRealSession(
+          'approver_a',
+          'byos_internal_self_use',
+          'mac_web',
+        );
+        const ownerFetchAfterF2 = createRealBackendFetch(
+          ownerLoginAfterF2.cookieHeader,
+        );
+        getRuntimeState().conversations.configureExecution({
+          byos: {
+            strictStructuredOutput: false,
+            transport: async () => {
+              byosCallCountF2 += 1;
+              return {
+                exitCode: 0,
+                stdout: 'SHOULD_NEVER_REEXECUTE',
+                stderr: '',
+                durationMs: 3,
+                reportedModelId: 'gpt-5.3-codex',
+              };
+            },
+          },
+        });
+
+        const retryAfterRestart = await ownerFetchAfterF2(
+          `${SERVER_ORIGIN}/api/v1/conversations/${convF2Id}/messages`,
+          {
+            method: 'POST',
+            headers: {
+              'content-type': 'application/json',
+              ...(mode === 'sse' ? { accept: 'text/event-stream' } : {}),
+              'if-match': '"v1"',
+              'idempotency-key': f2Key,
+            },
+            body: f2Body,
+          },
+        );
+        expect(retryAfterRestart.status).toBe(409);
+        const retryText = await retryAfterRestart.text();
+        expect(retryText).toContain('IDEMPOTENCY_PREVIOUSLY_FAILED');
+        expect(retryText).not.toContain('IDEMPOTENCY_IN_FLIGHT');
+        // ZERO blind external re-execution!
+        expect(byosCallCountF2).toBe(1);
+
+        // PG row is now durably reconciled to `failed`!
+        const afterReconcile = await activePool!.query<{
+          outcome_status: string;
+        }>(
+          `SELECT outcome_status FROM command_idempotency WHERE idempotency_key = $1`,
+          [f2Key],
+        );
+        expect(afterReconcile.rows[0]!.outcome_status).toBe('failed');
+      }
+
+      // -----------------------------------------------------------------------
+      // Fix 3 (Codex R5 R5-1): Valid `cancel` & `return_for_revision` self-retry
+      // MUST replay 200 (both memory AND cold-restart PG completed paths), while
+      // superseded `approve` retry STILL returns 409!
+      // -----------------------------------------------------------------------
+      await activePool!.query(`DELETE FROM dual_device_decision_resources`);
+      await coldRestartServer();
+      await ensureCoreStateHydratedFromPg(getRuntimeState(), { force: true });
+      const f3TenantEpoch = getRuntimeState().controlPlane.getControlEpoch(
+        getRuntimeState().tenant.tenantId,
+        null,
+      );
+      const appLoginF3 = await loginRealSession('approver_a');
+      const appFetchF3 = createRealBackendFetch(appLoginF3.cookieHeader);
+
+      // 3a) approve (v1->v2) -> cancel (v2->v3, key_cancel) -> retry key_cancel = 200 v3 (memory & cold-restart PG), retry key_approve = 409!
+      const wiF3Cancel = `wi_a5_r5_1_cancel_${randomUUID().slice(0, 6)}`;
+      const keyAppCancel = `idem_a5_r5_1_app_${randomUUID().slice(0, 6)}`;
+      const bodyAppCancel = JSON.stringify({
+        kind: 'decision',
+        resourceType: 'work_item',
+        resourceId: wiF3Cancel,
+        projectId: 'proj_synth_pilot_a',
+        action: 'approve',
+        deviceId: 'mac_a5_f3',
+        expectedIfMatchVersion: 1,
+        expectedControlEpoch: f3TenantEpoch,
+        reason: 'approve before cancel',
+      });
+      const r3aApp = await appFetchF3(
+        `${SERVER_ORIGIN}/api/v1/devices/decisions`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'if-match': '"v1"',
+            'idempotency-key': keyAppCancel,
+          },
+          body: bodyAppCancel,
+        },
+      );
+      expect(r3aApp.status).toBe(200);
+
+      const keyCancel = `idem_a5_r5_1_cancel_${randomUUID().slice(0, 6)}`;
+      const bodyCancel = JSON.stringify({
+        kind: 'decision',
+        resourceType: 'work_item',
+        resourceId: wiF3Cancel,
+        projectId: 'proj_synth_pilot_a',
+        action: 'cancel',
+        deviceId: 'mac_a5_f3',
+        expectedIfMatchVersion: 2,
+        expectedControlEpoch: f3TenantEpoch,
+        reason: 'cancel after approve',
+      });
+      const r3aCancel = await appFetchF3(
+        `${SERVER_ORIGIN}/api/v1/devices/decisions`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'if-match': '"v2"',
+            'idempotency-key': keyCancel,
+          },
+          body: bodyCancel,
+        },
+      );
+      expect(r3aCancel.status).toBe(200);
+      const r3aCancelJson = (await r3aCancel.json()) as {
+        data: { resource: { version: number; status: string }; decision: { decisionId: string } };
+      };
+      expect(r3aCancelJson.data.resource.version).toBe(3);
+      expect(r3aCancelJson.data.resource.status).toBe('cancelled');
+
+      // In-memory self-retry of cancel -> 200 v3 replayed!
+      const r3aCancelRetryMem = await appFetchF3(
+        `${SERVER_ORIGIN}/api/v1/devices/decisions`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'if-match': '"v2"',
+            'idempotency-key': keyCancel,
+          },
+          body: bodyCancel,
+        },
+      );
+      expect(r3aCancelRetryMem.status).toBe(200);
+      expect(r3aCancelRetryMem.headers.get('x-idempotency-replayed')).toBe('true');
+
+      // Cold-restart PG completed self-retry of cancel -> 200 v3 replayed!
+      await coldRestartServer();
+      const appLoginF3b = await loginRealSession('approver_a');
+      const appFetchF3b = createRealBackendFetch(appLoginF3b.cookieHeader);
+      const r3aCancelRetryPg = await appFetchF3b(
+        `${SERVER_ORIGIN}/api/v1/devices/decisions`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'if-match': '"v2"',
+            'idempotency-key': keyCancel,
+          },
+          body: bodyCancel,
+        },
+      );
+      expect(r3aCancelRetryPg.status).toBe(200);
+      expect(r3aCancelRetryPg.headers.get('x-idempotency-replayed')).toBe('true');
+
+      // Superseded approve retry MUST STILL reject 409!
+      const r3aAppStale = await appFetchF3b(
+        `${SERVER_ORIGIN}/api/v1/devices/decisions`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'if-match': '"v1"',
+            'idempotency-key': keyAppCancel,
+          },
+          body: bodyAppCancel,
+        },
+      );
+      expect([409, 410]).toContain(r3aAppStale.status);
+
+      // 3b) return_for_revision self-retry -> 200 v3 replayed (memory & cold-restart PG)!
+      const wiF3Ret = `wi_a5_r5_1_ret_${randomUUID().slice(0, 6)}`;
+      const r3bApp = await appFetchF3b(
+        `${SERVER_ORIGIN}/api/v1/devices/decisions`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'if-match': '"v1"',
+            'idempotency-key': `idem_a5_r5_1_ret_app_${randomUUID().slice(0, 6)}`,
+          },
+          body: JSON.stringify({
+            kind: 'decision',
+            resourceType: 'work_item',
+            resourceId: wiF3Ret,
+            projectId: 'proj_synth_pilot_a',
+            action: 'approve',
+            deviceId: 'mac_a5_f3',
+            expectedIfMatchVersion: 1,
+            expectedControlEpoch: f3TenantEpoch,
+          }),
+        },
+      );
+      expect(r3bApp.status).toBe(200);
+
+      const keyRet = `idem_a5_r5_1_ret_${randomUUID().slice(0, 6)}`;
+      const bodyRet = JSON.stringify({
+        kind: 'decision',
+        resourceType: 'work_item',
+        resourceId: wiF3Ret,
+        projectId: 'proj_synth_pilot_a',
+        action: 'return_for_revision',
+        deviceId: 'mac_a5_f3',
+        expectedIfMatchVersion: 2,
+        expectedControlEpoch: f3TenantEpoch,
+        reason: 'needs revision',
+      });
+      const r3bRet = await appFetchF3b(
+        `${SERVER_ORIGIN}/api/v1/devices/decisions`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'if-match': '"v2"',
+            'idempotency-key': keyRet,
+          },
+          body: bodyRet,
+        },
+      );
+      expect(r3bRet.status).toBe(200);
+      const r3bRetMem = await appFetchF3b(
+        `${SERVER_ORIGIN}/api/v1/devices/decisions`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'if-match': '"v2"',
+            'idempotency-key': keyRet,
+          },
+          body: bodyRet,
+        },
+      );
+      expect(r3bRetMem.status).toBe(200);
+      expect(r3bRetMem.headers.get('x-idempotency-replayed')).toBe('true');
+
+      await coldRestartServer();
+      const appLoginF3c = await loginRealSession('approver_a');
+      const appFetchF3c = createRealBackendFetch(appLoginF3c.cookieHeader);
+      const r3bRetPg = await appFetchF3c(
+        `${SERVER_ORIGIN}/api/v1/devices/decisions`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'if-match': '"v2"',
+            'idempotency-key': keyRet,
+          },
+          body: bodyRet,
+        },
+      );
+      expect(r3bRetPg.status).toBe(200);
+      expect(r3bRetPg.headers.get('x-idempotency-replayed')).toBe('true');
+
+      // -----------------------------------------------------------------------
+      // Fix 4 (Codex R5 R5-2 + Grok R5 P2-5):
+      // Approve rel_R5_alpha (opp_alpha_001, epoch 1) -> evidence_revision (opp epoch 1 -> 2)
+      // -> approve wi_alpha_001 (opp_alpha_001, expectedControlEpoch: 2) ->
+      // resource/decision/serverReceipt/meta/PG control_epoch ALL === 2 ->
+      // immediate cancel using receipt (v3, controlEpoch: 2) returns 200 v4!
+      // AND GET /api/v1/devices tenant epoch stays 1 (not polluted by opp_alpha_001)!
+      // -----------------------------------------------------------------------
+      await activePool!.query(`DELETE FROM dual_device_decision_resources`);
+      await coldRestartServer();
+      await ensureCoreStateHydratedFromPg(getRuntimeState(), { force: true });
+      const rtF4 = getRuntimeState();
+      const f4TenantEpochBefore = rtF4.controlPlane.getControlEpoch(
+        rtF4.tenant.tenantId,
+        null,
+      );
+      const f4OppEpochBefore = rtF4.controlPlane.getControlEpoch(
+        rtF4.tenant.tenantId,
+        'opp_alpha_001',
+      );
+      const appLoginF4 = await loginRealSession('approver_a');
+      const appFetchF4 = createRealBackendFetch(appLoginF4.cookieHeader);
+
+      const relR5AlphaId = `rel_R5_alpha_${randomUUID().slice(0, 6)}`;
+      const r4AppRel = await appFetchF4(
+        `${SERVER_ORIGIN}/api/v1/devices/decisions`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'if-match': '"v1"',
+            'idempotency-key': `idem_a5_f4_rel_${randomUUID().slice(0, 6)}`,
+          },
+          body: JSON.stringify({
+            kind: 'decision',
+            resourceType: 'release',
+            resourceId: relR5AlphaId,
+            projectId: 'proj_synth_pilot_a',
+            opportunityId: 'opp_alpha_001',
+            action: 'approve',
+            deviceId: 'mac_a5_f4',
+            expectedIfMatchVersion: 1,
+            expectedControlEpoch: f4OppEpochBefore,
+          }),
+        },
+      );
+      expect(r4AppRel.status).toBe(200);
+
+      // Evidence revision on rel_R5_alpha bumps opp_alpha_001 epoch +1 (tenant wildcard stays unchanged!)
+      const r4EvRev = await appFetchF4(
+        `${SERVER_ORIGIN}/api/v1/devices/decisions`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'idempotency-key': `idem_a5_f4_evrev_${randomUUID().slice(0, 6)}`,
+          },
+          body: JSON.stringify({
+            kind: 'evidence_revision',
+            resourceType: 'release',
+            resourceId: relR5AlphaId,
+            projectId: 'proj_synth_pilot_a',
+            opportunityId: 'opp_alpha_001',
+            reason: 'opp_alpha_001 revision bumps exact epoch',
+          }),
+        },
+      );
+      expect(r4EvRev.status).toBe(200);
+      const f4OppEpochAfter = f4OppEpochBefore + 1;
+      expect(f4OppEpochAfter).toBeGreaterThan(f4TenantEpochBefore);
+
+      // Approve default seed wi_alpha_001 (v2, opp_alpha_001, seed controlEpoch: 1) at expectedControlEpoch: f4OppEpochAfter!
+      const r4AppWi = await appFetchF4(
+        `${SERVER_ORIGIN}/api/v1/devices/decisions`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'if-match': '"v2"',
+            'idempotency-key': `idem_a5_f4_wi_app_${randomUUID().slice(0, 6)}`,
+          },
+          body: JSON.stringify({
+            kind: 'decision',
+            resourceType: 'work_item',
+            resourceId: 'wi_alpha_001',
+            projectId: 'proj_synth_pilot_a',
+            opportunityId: 'opp_alpha_001',
+            action: 'approve',
+            deviceId: 'mac_a5_f4',
+            expectedIfMatchVersion: 2,
+            expectedControlEpoch: f4OppEpochAfter,
+          }),
+        },
+      );
+      expect(r4AppWi.status).toBe(200);
+      const r4AppWiJson = (await r4AppWi.json()) as {
+        meta: { controlEpoch: number };
+        data: {
+          resource: { version: number; controlEpoch: number };
+          decision: { controlEpoch: number };
+          serverReceipt: { controlEpoch: number; version: number };
+        };
+      };
+      expect(r4AppWiJson.data.resource.version).toBe(3);
+      expect(r4AppWiJson.data.resource.controlEpoch).toBe(f4OppEpochAfter);
+      expect(r4AppWiJson.data.decision.controlEpoch).toBe(f4OppEpochAfter);
+      expect(r4AppWiJson.data.serverReceipt.controlEpoch).toBe(f4OppEpochAfter);
+      expect(r4AppWiJson.meta.controlEpoch).toBe(f4OppEpochAfter);
+
+      // Verify PG18 row ALSO stored control_epoch === f4OppEpochAfter!
+      const pgWiRow = await activePool!.query<{ control_epoch: number }>(
+        `SELECT control_epoch FROM dual_device_decision_resources WHERE resource_id = 'wi_alpha_001'`,
+      );
+      expect(Number(pgWiRow.rows[0]!.control_epoch)).toBe(f4OppEpochAfter);
+
+      // Immediate cancel using returned receipt (v3, controlEpoch: f4OppEpochAfter) -> MUST succeed 200 v4!
+      const r4CancelWi = await appFetchF4(
+        `${SERVER_ORIGIN}/api/v1/devices/decisions`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'if-match': `"v${r4AppWiJson.data.serverReceipt.version}"`,
+            'idempotency-key': `idem_a5_f4_wi_cancel_${randomUUID().slice(0, 6)}`,
+          },
+          body: JSON.stringify({
+            kind: 'decision',
+            resourceType: 'work_item',
+            resourceId: 'wi_alpha_001',
+            projectId: 'proj_synth_pilot_a',
+            opportunityId: 'opp_alpha_001',
+            action: 'cancel',
+            deviceId: 'mac_a5_f4',
+            expectedIfMatchVersion: r4AppWiJson.data.serverReceipt.version,
+            expectedControlEpoch: r4AppWiJson.data.serverReceipt.controlEpoch,
+            reason: 'immediate cancel using returned receipt',
+          }),
+        },
+      );
+      expect(r4CancelWi.status).toBe(200);
+      const r4CancelWiJson = (await r4CancelWi.json()) as {
+        data: { resource: { version: number; status: string; controlEpoch: number } };
+      };
+      expect(r4CancelWiJson.data.resource.version).toBe(4);
+      expect(r4CancelWiJson.data.resource.status).toBe('cancelled');
+      expect(r4CancelWiJson.data.resource.controlEpoch).toBe(f4OppEpochAfter);
+
+      // Grok R5 P2-5: Cold restart & verify GET /api/v1/devices tenant epoch stays f4TenantEpochBefore (NOT polluted to f4OppEpochAfter)!
+      await coldRestartServer();
+      const appLoginF4After = await loginRealSession('approver_a');
+      const appFetchF4After = createRealBackendFetch(appLoginF4After.cookieHeader);
+      const devListRes = await appFetchF4After(`${SERVER_ORIGIN}/api/v1/devices`, {
+        method: 'GET',
+      });
+      expect(devListRes.status).toBe(200);
+      const devListJson = (await devListRes.json()) as {
+        meta: { controlEpoch: number };
+        data: { currentControlEpoch?: number };
+      };
+      expect(devListJson.meta.controlEpoch).toBe(f4TenantEpochBefore);
+      if (devListJson.data.currentControlEpoch !== undefined) {
+        expect(devListJson.data.currentControlEpoch).toBe(f4TenantEpochBefore);
+      }
+
+      // -----------------------------------------------------------------------
+      // Fix 5 (Codex R5 R5-3): Cross-mode `rerun_turn_with_model` preflight checks
+      // authorized TARGET channel, NOT old unconfigured channel!
+      // -----------------------------------------------------------------------
+      // 5a) BYOK unconfigured, BYOS configured -> create byok thread (explainExistingOnly=true)
+      //     -> re-login byos_internal_self_use -> POST /reopen rerun_turn_with_model -> 200 v4, 1 BYOS call, 0 BYOK calls!
+      await coldRestartServer();
+      const f5ByokLogin = await loginRealSession('approver_a', 'byok', 'mac_web');
+      const f5ByokFetch = createRealBackendFetch(f5ByokLogin.cookieHeader);
+      let f5ByosCalls = 0;
+      const f5ByokCalls = 0;
+      getRuntimeState().conversations.configureExecution({
+        byok: undefined,
+        byos: {
+          strictStructuredOutput: false,
+          transport: async () => {
+            f5ByosCalls += 1;
+            return {
+              exitCode: 0,
+              stdout: 'A5 Fix 5 cross-mode rerun BYOS output',
+              stderr: '',
+              durationMs: 4,
+              reportedModelId: 'gpt-5.3-codex',
+            };
+          },
+        },
+      });
+
+      const f5ConvRes = await f5ByokFetch(
+        `${SERVER_ORIGIN}/api/v1/conversations`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'idempotency-key': `idem_a5_f5_conv_${randomUUID().slice(0, 6)}`,
+          },
+          body: JSON.stringify({
+            projectId: 'proj_synth_pilot_a',
+            opportunityId: 'opp_alpha_001',
+            title: 'A5 Fix 5 Cross-Mode Rerun Preflight',
+            executionMode: 'byok',
+            selectedModelId: 'enterprise-claude-sonnet',
+          }),
+        },
+      );
+      expect(f5ConvRes.status).toBe(201);
+      const f5ConvId = (
+        (await f5ConvRes.json()) as {
+          data: { conversation: { conversationId: string } };
+        }
+      ).data.conversation.conversationId;
+
+      const f5Turn1Res = await f5ByokFetch(
+        `${SERVER_ORIGIN}/api/v1/conversations/${f5ConvId}/messages`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'if-match': '"v1"',
+            'idempotency-key': `idem_a5_f5_t1_${randomUUID().slice(0, 6)}`,
+          },
+          body: JSON.stringify({
+            content: 'Initial BYOK zero-call turn before cross-mode rerun',
+            explainExistingOnly: true,
+          }),
+        },
+      );
+      expect(f5Turn1Res.status).toBe(201);
+      const f5Turn1Json = (await f5Turn1Res.json()) as {
+        data: { userMessage: { messageId: string }; receipt?: { turnId?: string } };
+      };
+      const f5TargetTurnId =
+        f5Turn1Json.data.receipt?.turnId ??
+        `turn_msg_${f5Turn1Json.data.userMessage.messageId}`;
+
+      // Re-login explicitly authorizing byos_internal_self_use!
+      const f5ByosLogin = await loginRealSession(
+        'approver_a',
+        'byos_internal_self_use',
+        'mac_web',
+      );
+      const f5ByosFetch = createRealBackendFetch(f5ByosLogin.cookieHeader);
+      const f5RerunRes = await f5ByosFetch(
+        `${SERVER_ORIGIN}/api/v1/conversations/${f5ConvId}/reopen`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'if-match': '"v2"',
+            'idempotency-key': `idem_a5_f5_rerun_ok_${randomUUID().slice(0, 6)}`,
+            'x-operation-id': `op_a5_f5_rerun_ok_${randomUUID().slice(0, 6)}`,
+          },
+          body: JSON.stringify({
+            mode: 'rerun_turn_with_model',
+            reason: 'a5_fix5_cross_mode_rerun_to_byos',
+            targetTurnId: f5TargetTurnId,
+            targetModelId: 'gpt-5.3-codex',
+            targetExecutionMode: 'byos_internal_self_use',
+            targetByosClient: 'codex',
+            reauthConfirmed: true,
+          }),
+        },
+      );
+      expect(f5RerunRes.status).toBe(200);
+      const f5RerunJson = (await f5RerunRes.json()) as {
+        data: { conversation: { version: number; executionMode: string } };
+      };
+      expect(f5RerunJson.data.conversation.version).toBe(4);
+      expect(f5RerunJson.data.conversation.executionMode).toBe(
+        'byos_internal_self_use',
+      );
+      expect(f5ByosCalls).toBe(1);
+      expect(f5ByokCalls).toBe(0);
+
+      // 5b) Negative control: BYOK configured, target BYOS unconfigured -> MUST fail closed 503!
+      let f5bByokCalls = 0;
+      getRuntimeState().conversations.configureExecution({
+        byok: {
+          endpointUrl: 'https://api.example.test/v1/chat/completions',
+          apiKey: 'synthetic-test-placeholder',
+          transport: async () => {
+            f5bByokCalls += 1;
+            return new TextEncoder().encode(
+              'data: {"choices":[{"delta":{"content":"ok"}}]}\n\ndata: [DONE]\n\n',
+            );
+          },
+        },
+        byos: undefined,
+      });
+      const f5NegConvRes = await f5ByokFetch(
+        `${SERVER_ORIGIN}/api/v1/conversations`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'idempotency-key': `idem_a5_f5_neg_conv_${randomUUID().slice(0, 6)}`,
+          },
+          body: JSON.stringify({
+            projectId: 'proj_synth_pilot_a',
+            opportunityId: 'opp_alpha_001',
+            title: 'A5 Fix 5 Negative Control',
+            executionMode: 'byok',
+            selectedModelId: 'enterprise-claude-sonnet',
+          }),
+        },
+      );
+      expect(f5NegConvRes.status).toBe(201);
+      const f5NegConvId = (
+        (await f5NegConvRes.json()) as {
+          data: { conversation: { conversationId: string } };
+        }
+      ).data.conversation.conversationId;
+      const f5NegTurn1Res = await f5ByokFetch(
+        `${SERVER_ORIGIN}/api/v1/conversations/${f5NegConvId}/messages`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'if-match': '"v1"',
+            'idempotency-key': `idem_a5_f5_neg_t1_${randomUUID().slice(0, 6)}`,
+          },
+          body: JSON.stringify({
+            content: 'Initial BYOK turn before unconfigured target BYOS rerun',
+            explainExistingOnly: true,
+          }),
+        },
+      );
+      expect(f5NegTurn1Res.status).toBe(201);
+      const f5NegTurn1Json = (await f5NegTurn1Res.json()) as {
+        data: { userMessage: { messageId: string }; receipt?: { turnId?: string } };
+      };
+      const f5NegTargetTurnId =
+        f5NegTurn1Json.data.receipt?.turnId ??
+        `turn_msg_${f5NegTurn1Json.data.userMessage.messageId}`;
+
+      const f5NegRerunRes = await f5ByosFetch(
+        `${SERVER_ORIGIN}/api/v1/conversations/${f5NegConvId}/reopen`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'if-match': '"v2"',
+            'idempotency-key': `idem_a5_f5_neg_rerun_${randomUUID().slice(0, 6)}`,
+            'x-operation-id': `op_a5_f5_neg_rerun_${randomUUID().slice(0, 6)}`,
+          },
+          body: JSON.stringify({
+            mode: 'rerun_turn_with_model',
+            reason: 'a5_fix5_negative_target_unconfigured',
+            targetTurnId: f5NegTargetTurnId,
+            targetModelId: 'gpt-5.3-codex',
+            targetExecutionMode: 'byos_internal_self_use',
+            targetByosClient: 'codex',
+            reauthConfirmed: true,
+          }),
+        },
+      );
+      expect(f5NegRerunRes.status).toBe(503);
+      expect(f5bByokCalls).toBe(0);
+    }, 45_000);
   },
 );

@@ -264,7 +264,8 @@ export interface PersistedDeviceTrustSessionRow {
 
 export type PgReserveIdempotencyResult =
   | { kind: 'reserved' }
-  | { kind: 'replay'; record: PersistedIdempotencyRow };
+  | { kind: 'replay'; record: PersistedIdempotencyRow }
+  | { kind: 'reconciled_orphan_failed'; message: string };
 
 const schemaReadyByPool = new WeakMap<Pool, Promise<void>>();
 
@@ -2333,6 +2334,9 @@ export async function pgReserveCommandIdempotencyInFlight(
     paramsHash: string;
     expectedVersion?: number;
     createdAt?: string;
+    runtimeBootId?: string;
+    isLocallyInFlight?: boolean;
+    externalExecutionMayHaveStarted?: boolean;
   },
 ): Promise<PgReserveIdempotencyResult> {
   const rowId = `idem_${randomUUID().replace(/-/g, '').slice(0, 16)}`;
@@ -2346,6 +2350,18 @@ export async function pgReserveCommandIdempotencyInFlight(
       .slice(0, 20)}`;
   const versionVal = params.expectedVersion ?? 1;
   const createdAt = params.createdAt ?? new Date().toISOString();
+  const inFlightSnapshot = JSON.stringify(
+    params.runtimeBootId
+      ? {
+          __inFlightMeta: {
+            runtimeBootId: params.runtimeBootId,
+            reservedAtIso: createdAt,
+            externalExecutionMayHaveStarted:
+              params.externalExecutionMayHaveStarted ?? true,
+          },
+        }
+      : {},
+  );
 
   const insRes = await client.query<{ idempotency_key: string }>(
     `INSERT INTO command_idempotency (
@@ -2357,7 +2373,7 @@ export async function pgReserveCommandIdempotencyInFlight(
      VALUES (
        $1, $2, $3, $4, $5,
        $6, $7, $8, $9,
-       0, '{}'::jsonb,
+       0, $11::jsonb,
        'in_flight', NULL, NULL, NULL, $10
      )
      ON CONFLICT (tenant_id, actor_id, scope, idempotency_key) DO NOTHING
@@ -2373,6 +2389,7 @@ export async function pgReserveCommandIdempotencyInFlight(
       params.paramsHash,
       versionVal,
       createdAt,
+      inFlightSnapshot,
     ],
   );
 
@@ -2413,6 +2430,112 @@ export async function pgReserveCommandIdempotencyInFlight(
     );
   }
   if (existing.outcome_status === 'in_flight') {
+    const rawMeta =
+      existing.response_snapshot &&
+      typeof existing.response_snapshot === 'object' &&
+      !Array.isArray(existing.response_snapshot)
+        ? (existing.response_snapshot.__inFlightMeta as
+            | {
+                runtimeBootId?: string | null;
+                reservedAtIso?: string;
+                externalExecutionMayHaveStarted?: boolean;
+              }
+            | undefined)
+        : undefined;
+    const hasBootOwner =
+      typeof rawMeta?.runtimeBootId === 'string' &&
+      rawMeta.runtimeBootId.length > 0;
+    const isSameLiveProcess =
+      hasBootOwner &&
+      params.runtimeBootId !== undefined &&
+      rawMeta!.runtimeBootId === params.runtimeBootId &&
+      params.isLocallyInFlight === true;
+
+    if (hasBootOwner && params.runtimeBootId !== undefined && !isSameLiveProcess) {
+      // Attempt 5 Fix 2 (Codex R5 Point 6): Reconcile orphaned PG `in_flight` row
+      // left behind when a prior process/request crashed or suffered a DB outage during cleanup.
+      if (existing.params_hash !== params.paramsHash) {
+        throw new DurableVersionConflictError(
+          409,
+          'CONFLICT_PARAMS_OR_INVALIDATED',
+          'IDEMPOTENCY_CONFLICT: Idempotency-Key reused with different request parameters',
+        );
+      }
+      if (
+        params.expectedVersion !== undefined &&
+        Number(existing.if_match_version) !== params.expectedVersion
+      ) {
+        throw new DurableVersionConflictError(
+          412,
+          'PRECONDITION_VERSION_MISMATCH',
+          `Idempotency-Key reused with different If-Match version (recorded v${existing.if_match_version}, got v${params.expectedVersion})`,
+        );
+      }
+      if (rawMeta!.externalExecutionMayHaveStarted === false) {
+        const reclaimRes = await client.query(
+          `UPDATE command_idempotency
+              SET operation_id = $5,
+                  response_snapshot = $6::jsonb,
+                  created_at = $7
+            WHERE tenant_id = $1 AND actor_id = $2 AND scope = $3 AND idempotency_key = $4
+              AND outcome_status = 'in_flight'`,
+          [
+            params.tenantId,
+            params.actorId,
+            params.scope,
+            params.idempotencyKey,
+            opId,
+            inFlightSnapshot,
+            createdAt,
+          ],
+        );
+        if (reclaimRes.rowCount !== 1) {
+          throw new DurableVersionConflictError(
+            409,
+            'CONFLICT_PARAMS_OR_INVALIDATED',
+            'IDEMPOTENCY_IN_FLIGHT: Concurrent orphan reclaim conflict',
+          );
+        }
+        return { kind: 'reserved' };
+      }
+
+      const reconciledBody = {
+        ok: false,
+        code: 'IDEMPOTENCY_PREVIOUSLY_FAILED',
+        outcomeUnknown: true,
+        reconciledFromOrphanedInFlight: true,
+        priorRuntimeBootId: rawMeta!.runtimeBootId,
+        reconciledAt: createdAt,
+      };
+      const recRes = await client.query(
+        `UPDATE command_idempotency
+            SET response_status = 503,
+                response_snapshot = $5::jsonb,
+                outcome_status = 'failed'
+          WHERE tenant_id = $1 AND actor_id = $2 AND scope = $3 AND idempotency_key = $4
+            AND outcome_status = 'in_flight'`,
+        [
+          params.tenantId,
+          params.actorId,
+          params.scope,
+          params.idempotencyKey,
+          JSON.stringify(reconciledBody),
+        ],
+      );
+      if (recRes.rowCount !== 1) {
+        throw new DurableVersionConflictError(
+          409,
+          'CONFLICT_PARAMS_OR_INVALIDATED',
+          'IDEMPOTENCY_IN_FLIGHT: Orphan reconciliation race',
+        );
+      }
+      return {
+        kind: 'reconciled_orphan_failed',
+        message:
+          'IDEMPOTENCY_PREVIOUSLY_FAILED: Reconciled orphaned in_flight execution from prior process/request (outcome unknown; zero external re-execution)',
+      };
+    }
+
     throw new DurableVersionConflictError(
       409,
       'CONFLICT_PARAMS_OR_INVALIDATED',
@@ -2534,11 +2657,11 @@ export async function pgMarkCommandIdempotencyFailed(
     runId?: string | null;
     auditEventId?: string | null;
   },
-): Promise<void> {
+): Promise<{ updated: boolean }> {
   await ensureSchemaIfPool(pool);
   const versionVal = params.expectedVersion ?? 1;
-  const run = async (q: PgQueryable) => {
-    await q.query(
+  const run = async (q: PgQueryable): Promise<{ updated: boolean }> => {
+    const res = await q.query(
       `UPDATE command_idempotency SET
          response_status = $5,
          response_snapshot = $6::jsonb,
@@ -2566,16 +2689,17 @@ export async function pgMarkCommandIdempotencyFailed(
         versionVal,
       ],
     );
+    return { updated: (res.rowCount ?? 0) === 1 };
   };
   if (isPgPool(pool)) {
     const client = await pool.connect();
     try {
-      await run(client);
+      return await run(client);
     } finally {
       client.release();
     }
   } else {
-    await run(pool);
+    return await run(pool);
   }
 }
 
@@ -2598,6 +2722,9 @@ export async function pgAssertApprovalReplayStillValid(
     dualDeviceResourceType?: string | null;
     dualDeviceResourceId?: string | null;
     replayedApprovalSigned?: boolean;
+    replayedDecisionId?: string | null;
+    replayedVersion?: number | null;
+    replayedStatus?: string | null;
   },
 ): Promise<void> {
   let resolvedOppId = params.opportunityId ?? null;
@@ -2672,11 +2799,15 @@ export async function pgAssertApprovalReplayStillValid(
   if (params.dualDeviceResourceType && params.dualDeviceResourceId) {
     const decRes = await client.query<{
       status: string;
+      version: number;
       control_epoch: number;
       opportunity_id: string | null;
-      active_decision: { priorApprovalInvalidated?: boolean } | null;
+      active_decision: {
+        decisionId?: string;
+        priorApprovalInvalidated?: boolean;
+      } | null;
     }>(
-      `SELECT status, control_epoch, opportunity_id, active_decision
+      `SELECT status, version, control_epoch, opportunity_id, active_decision
          FROM dual_device_decision_resources
         WHERE tenant_id = $1 AND resource_type = $2 AND resource_id = $3`,
       [
@@ -2690,26 +2821,49 @@ export async function pgAssertApprovalReplayStillValid(
       resolvedOppId = row.opportunity_id;
     }
     if (row) {
-      const terminalBlockedStatus =
+      const isSignedApproval = Boolean(params.replayedApprovalSigned);
+      const invalidatedStatus =
         row.status === 'invalidated_by_evidence' ||
         row.status === 'revoked_invalidated' ||
-        row.status === 'revoked' ||
-        row.status === 'cancelled' ||
-        row.status === 'returned_for_revision';
-      const approvalSuperseded =
-        Boolean(params.replayedApprovalSigned) &&
-        (row.status !== 'approved' ||
-          Boolean(row.active_decision?.priorApprovalInvalidated));
-      if (
-        terminalBlockedStatus ||
-        approvalSuperseded ||
-        Number(row.control_epoch) > params.expectedControlEpoch
-      ) {
-        throw new DurableVersionConflictError(
-          409,
-          'CONTROL_EPOCH_STALE',
-          `Dual-device resource ${params.dualDeviceResourceId} is ${row.status} at controlEpoch ${row.control_epoch}; replaying stale approval is forbidden`,
-        );
+        row.status === 'revoked';
+      const epochAdvanced =
+        Number(row.control_epoch) > params.expectedControlEpoch;
+
+      if (isSignedApproval) {
+        const approvalBlockedStatus =
+          invalidatedStatus ||
+          row.status === 'cancelled' ||
+          row.status === 'returned_for_revision' ||
+          row.status !== 'approved' ||
+          Boolean(row.active_decision?.priorApprovalInvalidated);
+        if (approvalBlockedStatus || epochAdvanced) {
+          throw new DurableVersionConflictError(
+            409,
+            'CONTROL_EPOCH_STALE',
+            `Dual-device resource ${params.dualDeviceResourceId} is ${row.status} at controlEpoch ${row.control_epoch}; replaying stale approval is forbidden`,
+          );
+        }
+      } else {
+        // Attempt 5 Fix 3 (Codex R5-1): Non-approval decisions (`cancel` / `return_for_revision`)
+        // may safely replay 200 iff the DB row STILL matches this exact decision (version, status, decisionId)
+        // and was NOT invalidated or epoch-advanced!
+        const matchesExactReplayedDecision =
+          typeof params.replayedDecisionId === 'string' &&
+          params.replayedDecisionId.length > 0 &&
+          row.active_decision?.decisionId === params.replayedDecisionId &&
+          (params.replayedVersion === null ||
+            params.replayedVersion === undefined ||
+            Number(row.version) === params.replayedVersion) &&
+          (params.replayedStatus === null ||
+            params.replayedStatus === undefined ||
+            row.status === params.replayedStatus);
+        if (invalidatedStatus || epochAdvanced || !matchesExactReplayedDecision) {
+          throw new DurableVersionConflictError(
+            409,
+            'CONTROL_EPOCH_STALE',
+            `Dual-device resource ${params.dualDeviceResourceId} is ${row.status} at v${row.version} (controlEpoch=${row.control_epoch}); replaying superseded decision is forbidden`,
+          );
+        }
       }
     }
   }

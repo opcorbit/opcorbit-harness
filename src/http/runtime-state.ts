@@ -336,6 +336,7 @@ class InProcessControlPlaneAdapter implements RuntimeControlPlaneAdapter {
 }
 
 export class RuntimeState {
+  readonly runtimeBootId: string = randomUUID();
   readonly tenant: Tenant;
   readonly actors = new Map<string, Actor>();
   readonly sessions = new Map<string, Session>();
@@ -371,6 +372,8 @@ export class RuntimeState {
       startedAt: string;
     }
   >();
+  /** Attempt 5 Fix 2 (Codex R5 Point 6): Tracks PG command_idempotency keys genuinely in-flight in this live runtime boot. */
+  private readonly activeLocalPgInFlightKeys = new Set<string>();
   /** P0-1: Tracks sessions that explicitly re-authorized a channel switch via POST /api/v1/session. */
   private readonly explicitAuthorizedModeBySession = new Map<string, ExecutionMode>();
   /** Codex P1-07 + Grok P1-2: Per-conversation async mutex held across domain step + PG18 COMMIT. */
@@ -2731,6 +2734,19 @@ export class RuntimeState {
     }
 
     return { kind: 'new' };
+  }
+
+  /** Attempt 5 Fix 2 (Codex R5 Point 6): Track PG command_idempotency keys actively executing in this process boot. */
+  markLocalPgInFlight(compositeKey: string): void {
+    this.activeLocalPgInFlightKeys.add(compositeKey);
+  }
+
+  unmarkLocalPgInFlight(compositeKey: string): void {
+    this.activeLocalPgInFlightKeys.delete(compositeKey);
+  }
+
+  isLocalPgInFlight(compositeKey: string): boolean {
+    return this.activeLocalPgInFlightKeys.has(compositeKey);
   }
 
   /**

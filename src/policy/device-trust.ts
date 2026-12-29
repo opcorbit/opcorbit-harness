@@ -994,9 +994,13 @@ export class DeviceTrustPolicyService {
         res.resourceId,
       );
       this.resources.set(key, structuredClone(res));
-      const existingEpoch = this.getControlEpoch(res.tenantId);
-      if (res.controlEpoch > existingEpoch) {
-        this.tenantControlEpochs.set(res.tenantId, res.controlEpoch);
+      // Attempt 5 Fix 4 (Grok R5 P2-5): NEVER raise tenant-wide controlEpoch from an
+      // opportunity-scoped resource's controlEpoch — only tenant-scoped (`!res.opportunityId`) rows!
+      if (!res.opportunityId) {
+        const existingEpoch = this.getControlEpoch(res.tenantId);
+        if (res.controlEpoch > existingEpoch) {
+          this.tenantControlEpochs.set(res.tenantId, res.controlEpoch);
+        }
       }
       const replayMap = replayCachesByKey?.get(key);
       if (replayMap) {
@@ -1163,35 +1167,63 @@ export class DeviceTrustPolicyService {
         };
       }
       if (existingReplay.result.committed) {
-        // Attempt 4 Point 1 (Codex R4 A1): NEVER replay stale committed approval from opReplayCache
-        // if live resource was subsequently cancelled, revoked, invalidated, or returned!
+        // Attempt 4 Point 1 (Codex R4 A1) + Attempt 5 Fix 3 (Codex R5-1):
+        // - Signed approval (`action === 'approve'`): NEVER replay if resource was cancelled,
+        //   revoked, invalidated, returned, or epoch-advanced!
+        // - Non-approval decision (`cancel` / `return_for_revision`): ALLOW 200 self-retry iff
+        //   the live resource STILL matches this exact decision (decisionId, version, status)
+        //   and was NOT invalidated or epoch-advanced!
         const cachedWasApproval =
           existingReplay.result.decision.action === 'approve';
-        const terminalBlocked =
+        const invalidatedStatus =
           res.status === 'invalidated_by_evidence' ||
-          res.status === 'revoked_invalidated' ||
-          res.status === 'cancelled' ||
-          res.status === 'returned_for_revision';
-        const approvalSuperseded =
-          cachedWasApproval &&
-          (res.status !== 'approved' ||
-            Boolean(res.activeDecision?.priorApprovalInvalidated));
+          res.status === 'revoked_invalidated';
         const epochStale =
           input.expectedControlEpoch !== undefined &&
-          res.controlEpoch > input.expectedControlEpoch;
-        if (terminalBlocked || approvalSuperseded || epochStale) {
-          return {
-            committed: false,
-            replayed: false,
-            httpStatus: 409,
-            code: 'CONTROL_EPOCH_STALE',
-            message: `目标 ${input.resourceId} 当前状态为 ${res.status}（controlEpoch=${res.controlEpoch}），禁止从 opReplayCache 重放旧审批结果`,
-            conflict: null,
-            latestResource: res,
-            latestDecision: res.activeDecision,
-            diffSummary: '目标已撤回/作废/取消，禁止重放旧批准回执。',
-            silentOverwritePrevented: true,
-          };
+          (res.controlEpoch > input.expectedControlEpoch ||
+            (input.currentPartitionEpoch !== undefined &&
+              input.currentPartitionEpoch > input.expectedControlEpoch));
+        if (cachedWasApproval) {
+          const approvalBlocked =
+            invalidatedStatus ||
+            res.status === 'cancelled' ||
+            res.status === 'returned_for_revision' ||
+            res.status !== 'approved' ||
+            Boolean(res.activeDecision?.priorApprovalInvalidated);
+          if (approvalBlocked || epochStale) {
+            return {
+              committed: false,
+              replayed: false,
+              httpStatus: 409,
+              code: 'CONTROL_EPOCH_STALE',
+              message: `目标 ${input.resourceId} 当前状态为 ${res.status}（controlEpoch=${res.controlEpoch}），禁止从 opReplayCache 重放旧审批结果`,
+              conflict: null,
+              latestResource: res,
+              latestDecision: res.activeDecision,
+              diffSummary: '目标已撤回/作废/取消，禁止重放旧批准回执。',
+              silentOverwritePrevented: true,
+            };
+          }
+        } else {
+          const matchesExactDecision =
+            res.activeDecision?.decisionId ===
+              existingReplay.result.decision.decisionId &&
+            res.version === existingReplay.result.resource.version &&
+            res.status === existingReplay.result.resource.status;
+          if (invalidatedStatus || epochStale || !matchesExactDecision) {
+            return {
+              committed: false,
+              replayed: false,
+              httpStatus: 409,
+              code: 'CONTROL_EPOCH_STALE',
+              message: `目标 ${input.resourceId} 当前状态为 ${res.status}（v${res.version}, controlEpoch=${res.controlEpoch}），禁止从 opReplayCache 重放已被取代的决议`,
+              conflict: null,
+              latestResource: res,
+              latestDecision: res.activeDecision,
+              diffSummary: '目标已推进或作废，禁止重放旧决议。',
+              silentOverwritePrevented: true,
+            };
+          }
         }
         return {
           ...structuredClone(existingReplay.result),
@@ -1340,6 +1372,13 @@ export class DeviceTrustPolicyService {
     const committedVersion = previousVersion + 1;
     let priorApprovalInvalidated = false;
     let inFlightOldExecutorAuditRequired = false;
+
+    // Attempt 5 Fix 4 (Codex R5-2): Synchronize accepted resource's controlEpoch with the
+    // validated effective partition epoch so resource/decision/serverReceipt/meta/PG all
+    // report the exact same epoch (preventing immediate follow-up cancel 409!).
+    if (effectiveResourceControlEpoch > resource.controlEpoch) {
+      resource.controlEpoch = effectiveResourceControlEpoch;
+    }
 
     if (input.action === 'approve') {
       resource.status = 'approved';

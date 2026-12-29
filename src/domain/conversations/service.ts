@@ -507,6 +507,8 @@ export class ConversationService {
     boundRevocationCheckSync?: SyncRevocationChecker;
     requireBoundRevocationCheck?: boolean;
     allowedInFlightRunId?: string;
+    /** Attempt 5 Fix 5 (Codex R5-3): When staging a cross-mode rerun, evaluate channel readiness on the authorized target thread. */
+    stagedBaseThread?: ConversationThread;
   }): ConversationThread {
     const thread = this.threads.get(params.conversationId);
     if (
@@ -520,6 +522,11 @@ export class ConversationService {
         404,
       );
     }
+
+    // Attempt 5 Fix 5 (Codex R5-3): Live identity, version, scope, lock & C01 checks stay on
+    // live `thread`, while channel/model expectations and transport readiness evaluate the
+    // authorized `stagedBaseThread` when running a staged cross-mode `rerun_turn_with_model`!
+    const effectiveChannelThread = params.stagedBaseThread ?? thread;
 
     // P0-2 + D10: Atomic expectedVersion, target scope & expectedMode/Client/Model verification inside same critical section
     if (
@@ -554,7 +561,7 @@ export class ConversationService {
     }
     if (
       params.expectedExecutionMode !== undefined &&
-      thread.executionMode !== params.expectedExecutionMode
+      effectiveChannelThread.executionMode !== params.expectedExecutionMode
     ) {
       throw new ConversationDomainError(
         'CONVERSATION_MODE_MISMATCH',
@@ -564,8 +571,8 @@ export class ConversationService {
     }
     if (
       params.expectedByosClient !== undefined &&
-      thread.executionMode === 'byos_internal_self_use' &&
-      thread.byosClient !== params.expectedByosClient
+      effectiveChannelThread.executionMode === 'byos_internal_self_use' &&
+      effectiveChannelThread.byosClient !== params.expectedByosClient
     ) {
       throw new ConversationDomainError(
         'CONVERSATION_CLIENT_MISMATCH',
@@ -575,7 +582,7 @@ export class ConversationService {
     }
     if (
       params.expectedSelectedModelId !== undefined &&
-      thread.selectedModelId !== params.expectedSelectedModelId
+      effectiveChannelThread.selectedModelId !== params.expectedSelectedModelId
     ) {
       throw new ConversationDomainError(
         'CONVERSATION_MODEL_MISMATCH',
@@ -627,7 +634,7 @@ export class ConversationService {
 
     this.assertNotRevokedForTurn(params.boundRevocationCheckSync);
 
-    if (thread.executionMode === 'byok') {
+    if (effectiveChannelThread.executionMode === 'byok') {
       const endpointUrl =
         this.executionConfig.byok?.endpointUrl ??
         (process.env.OPCORBIT_BYOK_ENDPOINT_URL?.trim() ||
@@ -650,7 +657,7 @@ export class ConversationService {
       return thread;
     }
 
-    if (thread.executionMode === 'n1x_vllm') {
+    if (effectiveChannelThread.executionMode === 'n1x_vllm') {
       const endpointUrl =
         this.executionConfig.n1xVllm?.endpointUrl ??
         (process.env.OPCORBIT_N1X_VLLM_ENDPOINT_URL?.trim() ||
@@ -670,7 +677,7 @@ export class ConversationService {
     }
 
     // byos_internal_self_use read-only preflight
-    const client: ByosClientKind = thread.byosClient ?? 'codex';
+    const client: ByosClientKind = effectiveChannelThread.byosClient ?? 'codex';
     // Owner Mandate (e2022): Strict zero-relaxation — agy is unconditionally disabled across ALL entrypoints!
     if (client === 'agy') {
       throw new ConversationDomainError(
@@ -1750,6 +1757,7 @@ export class ConversationService {
       boundRevocationCheckSync: input.boundRevocationCheckSync,
       requireBoundRevocationCheck: input.requireBoundRevocationCheck,
       allowedInFlightRunId: preAttempt?.runId,
+      stagedBaseThread: input.stagedBaseThread,
     });
     const thread = input.stagedBaseThread
       ? structuredClone(input.stagedBaseThread)

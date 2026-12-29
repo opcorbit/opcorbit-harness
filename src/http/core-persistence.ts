@@ -39,6 +39,7 @@ import {
   type PersistedArtifactRow,
   type PersistedDeliverableDraftRow,
   type PersistedDeviceTrustSessionRow,
+  type PersistedIdempotencyRow,
   type PersistedInboxRow,
   type PersistedOpportunityEvidenceRow,
   type PersistedReleaseRow,
@@ -96,6 +97,7 @@ interface HydrationRecord {
   deviceService: DeviceTrustPolicyService;
   lastWatermark: string | null;
   inFlightRefresh: Promise<void> | null;
+  refreshSeq: number;
 }
 
 const hydratedByRuntime = new WeakMap<RuntimeState, HydrationRecord>();
@@ -368,6 +370,9 @@ export interface CorePersistenceTx {
     dualDeviceResourceType?: string | null;
     dualDeviceResourceId?: string | null;
     replayedApprovalSigned?: boolean;
+    replayedDecisionId?: string | null;
+    replayedVersion?: number | null;
+    replayedStatus?: string | null;
   }): Promise<void>;
   cascadeInvalidateDualDeviceResources(params: {
     tenantId: string;
@@ -483,8 +488,22 @@ function buildCorePersistenceTx(
 ): CorePersistenceTx {
   return {
     client,
-    reserveIdempotencyInFlight: (params) =>
-      pgReserveCommandIdempotencyInFlight(client, params),
+    reserveIdempotencyInFlight: async (params) => {
+      const localKey = `${params.tenantId}::${params.actorId}::${params.scope}::${params.idempotencyKey}`;
+      const res = await pgReserveCommandIdempotencyInFlight(client, {
+        ...params,
+        runtimeBootId: runtime.runtimeBootId,
+        isLocallyInFlight: runtime.isLocalPgInFlight(localKey),
+      });
+      if (res.kind === 'reconciled_orphan_failed') {
+        throw new DurableVersionConflictError(
+          409,
+          'CONFLICT_PARAMS_OR_INVALIDATED',
+          res.message,
+        );
+      }
+      return res;
+    },
     finalizeIdempotency: (record) =>
       pgFinalizeCommandIdempotency(client, {
         tenantId: record.tenantId,
@@ -666,20 +685,47 @@ export async function reservePgIdempotencyBeforeExecution(
     paramsHash: string;
     expectedVersion?: number;
     createdAt?: string;
+    externalExecutionMayHaveStarted?: boolean;
   },
-): Promise<{ enabled: false } | ({ enabled: true } & PgReserveIdempotencyResult)> {
+): Promise<
+  | { enabled: false }
+  | { enabled: true; kind: 'reserved' }
+  | { enabled: true; kind: 'replay'; record: PersistedIdempotencyRow }
+> {
   const pool = resolveCorePersistencePool(runtime);
   if (!pool) return { enabled: false };
+  const localKey = `${params.tenantId}::${params.actorId}::${params.scope}::${params.idempotencyKey}`;
   let client: PoolClient | null = null;
+  let committedReconciledError: DurableVersionConflictError | null = null;
   try {
     await ensureCorePersistenceSchema(pool);
     client = await pool.connect();
     await client.query('BEGIN');
     await ensureBaseRows(client, runtime);
-    const res = await pgReserveCommandIdempotencyInFlight(client, params);
+    const res = await pgReserveCommandIdempotencyInFlight(client, {
+      ...params,
+      runtimeBootId: runtime.runtimeBootId,
+      isLocallyInFlight: runtime.isLocalPgInFlight(localKey),
+      externalExecutionMayHaveStarted:
+        params.externalExecutionMayHaveStarted ?? true,
+    });
     await client.query('COMMIT');
+    if (res.kind === 'reconciled_orphan_failed') {
+      committedReconciledError = new DurableVersionConflictError(
+        409,
+        'CONFLICT_PARAMS_OR_INVALIDATED',
+        res.message,
+      );
+      throw committedReconciledError;
+    }
+    if (res.kind === 'reserved') {
+      runtime.markLocalPgInFlight(localKey);
+    }
     return { enabled: true, ...res };
   } catch (err) {
+    if (committedReconciledError && err === committedReconciledError) {
+      throw err;
+    }
     if (client) {
       try {
         await client.query('ROLLBACK');
@@ -697,11 +743,17 @@ export async function releasePgIdempotencyInFlight(
   runtime: RuntimeState,
   params: {
     tenantId: string;
+    actorId?: string;
     scope: string;
     idempotencyKey: string;
     operationId?: string | null;
   },
 ): Promise<void> {
+  if (params.actorId) {
+    runtime.unmarkLocalPgInFlight(
+      `${params.tenantId}::${params.actorId}::${params.scope}::${params.idempotencyKey}`,
+    );
+  }
   const pool = resolveCorePersistencePool(runtime);
   if (!pool) return;
   try {
@@ -726,13 +778,19 @@ export async function markPgIdempotencyFailed(
     runId?: string | null;
     auditEventId?: string | null;
   },
-): Promise<void> {
+): Promise<boolean> {
+  runtime.unmarkLocalPgInFlight(
+    `${params.tenantId}::${params.actorId}::${params.scope}::${params.idempotencyKey}`,
+  );
   const pool = resolveCorePersistencePool(runtime);
-  if (!pool) return;
+  if (!pool) return false;
   try {
-    await pgMarkCommandIdempotencyFailed(pool, params);
+    const res = await pgMarkCommandIdempotencyFailed(pool, params);
+    return res.updated;
   } catch {
-    // best-effort cleanup when PG itself is temporarily down
+    // best-effort cleanup when PG itself is temporarily down; orphaned in_flight
+    // rows are reconciled atomically on retry via runtimeBootId ownership!
+    return false;
   }
 }
 
@@ -818,61 +876,43 @@ export async function ensureCoreStateHydratedFromPg(
       deviceService,
       lastWatermark: null,
       inFlightRefresh: null,
+      refreshSeq: 0,
     };
     hydratedByRuntime.set(runtime, record);
   }
 
-  // Attempt 4 Point 5 (Codex R4 B1 + Grok R4 P1-3 + P2-1):
-  // Single-flight serialized hydration loop per runtime!
-  // - Never allows two overlapping refreshes to run concurrently or apply out of order.
+  // Attempt 5 Fix 1 (Codex R5 Point 5) + Attempt 4 Point 5 (Codex R4 B1 + Grok R4 P1-3 + P2-1):
+  // Unconditional single-flight serialized hydration loop per runtime (BOTH normal AND `{ force: true }`!):
+  // - `while (record.inFlightRefresh !== null)` strictly guarantees at most ONE REPEATABLE READ
+  //   transaction runs per runtime at ANY instant — zero overlapping RR transactions or 2 -> 1 regressions!
   // - Entire apply block is strictly synchronous (zero awaits) and checks publishGeneration
   //   at entry before overwriting memory or updating lastWatermark.
+  const enteredRefreshSeq = record.refreshSeq;
   let remainingForce = Boolean(options?.force);
   for (;;) {
-    if (record.inFlightRefresh !== null) {
+    while (record.inFlightRefresh !== null) {
       await record.inFlightRefresh;
-      if (!remainingForce) {
-        // After waiting for the in-flight refresh, verify freshness against live PG watermark
-        if (record.lastWatermark !== null) {
-          let liveWatermark: string;
-          try {
-            liveWatermark = await pgFetchCoreStateWatermark(pool, tenantId);
-          } catch (err) {
-            throw wrapPgError('watermark', err);
-          }
-          if (
-            liveWatermark === record.lastWatermark &&
-            record.inFlightRefresh === null
-          ) {
-            return true;
-          }
-          if (record.inFlightRefresh !== null) continue;
-        } else {
-          // A concurrent local COMMIT invalidated lastWatermark while the refresh ran;
-          // loop once more to either verify or perform a clean post-commit refresh.
-          continue;
-        }
-      }
     }
 
-    if (!remainingForce && record.lastWatermark !== null) {
+    if (
+      (!remainingForce || record.refreshSeq > enteredRefreshSeq) &&
+      record.lastWatermark !== null
+    ) {
       let liveWatermark: string;
       try {
         liveWatermark = await pgFetchCoreStateWatermark(pool, tenantId);
       } catch (err) {
         throw wrapPgError('watermark', err);
       }
-      if (
-        liveWatermark === record.lastWatermark &&
-        record.inFlightRefresh === null
-      ) {
+      if (record.inFlightRefresh !== null) continue;
+      if (liveWatermark === record.lastWatermark) {
         return true;
       }
-      if (record.inFlightRefresh !== null) continue;
     }
 
     const activeRecord = record;
     remainingForce = false;
+    activeRecord.refreshSeq += 1;
     let refreshPromise: Promise<void> | null = null;
     refreshPromise = (async () => {
       try {
