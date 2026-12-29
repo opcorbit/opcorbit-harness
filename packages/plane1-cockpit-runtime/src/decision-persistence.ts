@@ -12,6 +12,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import {
   DecisionCardError,
   DecisionCardService,
@@ -22,7 +23,7 @@ import {
   type RevokeDecisionCardInput,
   type SubmitDecisionInput,
   type SubmitDecisionResult,
-} from '../../plane1-isolation-and-bots/src/index.js';
+} from '../../plane1-isolation-and-bots/src/decisions/index.js';
 
 export interface DecisionCardMetadata {
   readonly targetLabel?: string;
@@ -104,6 +105,167 @@ function isMissingFile(error: unknown): boolean {
   return (error as NodeJS.ErrnoException).code === 'ENOENT';
 }
 
+function readFileImage(storagePath: string): Buffer | null {
+  try {
+    return fs.readFileSync(storagePath);
+  } catch (error) {
+    if (isMissingFile(error)) return null;
+    throw error;
+  }
+}
+
+const LOCK_HEADER = 'opcorbit-decision-store:sqlite:v1';
+const LOCK_MARKER_LIMIT = 128;
+const LOCK_APPLICATION_ID = 0x4f4f484c;
+const SQLITE_BUSY = 5;
+const SQLITE_LOCKED = 6;
+
+function lockConflict(storagePath: string): DecisionCardError {
+  return new DecisionCardError(
+    'PERSISTENCE_CONFLICT',
+    `Another writer or an unrecognized lock blocks the decision store at ${storagePath}`,
+  );
+}
+
+function lockDatabasePath(lockPath: string, id: string): string {
+  return path.join(path.dirname(lockPath), `.decision-lock-${id}.sqlite`);
+}
+
+function publishLockFile(lockPath: string): void {
+  const id = crypto.randomUUID();
+  const databasePath = lockDatabasePath(lockPath, id);
+  const markerPath = databasePath + '.marker';
+  fs.closeSync(fs.openSync(databasePath, 'wx', 0o600));
+  const database = new DatabaseSync(databasePath);
+  try {
+    database.exec(`PRAGMA application_id = ${LOCK_APPLICATION_ID}`);
+  } finally {
+    database.close();
+  }
+
+  const inode = fs.lstatSync(databasePath, { bigint: true }).ino;
+  const fd = fs.openSync(markerPath, 'wx', 0o600);
+  try {
+    try {
+      fs.writeFileSync(fd, `${LOCK_HEADER}\n${id}\n${inode}\n`);
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+
+    // Publish the fully initialized pair in one step. An interrupted candidate
+    // before the link is unreferenced and can never become a competing lock.
+    try {
+      fs.linkSync(markerPath, lockPath);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+      fs.unlinkSync(databasePath);
+    }
+  } finally {
+    fs.unlinkSync(markerPath);
+  }
+}
+
+function readLockMarker(lockPath: string, storagePath: string): { id: string; inode: bigint } {
+  const entry = fs.lstatSync(lockPath, { throwIfNoEntry: false });
+  if (!entry?.isFile() || entry.size > LOCK_MARKER_LIMIT) throw lockConflict(storagePath);
+
+  // The marker has a separate inode from the database. Opening and closing a
+  // raw database fd could release a POSIX lock held by another SQLite connection.
+  const fd = fs.openSync(
+    lockPath,
+    fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK,
+  );
+  try {
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile() || stat.size > LOCK_MARKER_LIMIT) throw lockConflict(storagePath);
+    const bytes = Buffer.alloc(LOCK_MARKER_LIMIT);
+    const length = fs.readSync(fd, bytes, 0, bytes.length, 0);
+    const [header, id, inode, end, extra] = bytes.toString('utf8', 0, length).split('\n');
+    if (
+      header !== LOCK_HEADER || !id || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(id) ||
+      !inode || !/^[1-9][0-9]*$/.test(inode) || end !== '' || extra !== undefined
+    ) {
+      throw lockConflict(storagePath);
+    }
+    return { id, inode: BigInt(inode) };
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function beginExclusiveWrite(database: DatabaseSync, storagePath: string): void {
+  try {
+    database.exec('BEGIN IMMEDIATE');
+  } catch (error) {
+    const errcode = (error as { errcode?: number }).errcode;
+    const primaryCode = errcode === undefined ? undefined : errcode & 0xff;
+    if (primaryCode === SQLITE_BUSY || primaryCode === SQLITE_LOCKED) throw lockConflict(storagePath);
+    throw error;
+  }
+}
+
+class CurrentDecisionWriteLock {
+  readonly #storagePath: string;
+
+  private constructor(storagePath: string) {
+    this.#storagePath = storagePath;
+  }
+
+  get storagePath(): string {
+    return this.#storagePath;
+  }
+
+  static run<T>(
+    storagePath: string,
+    expected: Buffer | null,
+    write: (lock: CurrentDecisionWriteLock) => T,
+  ): T {
+    const lockPath = `${storagePath}.lock`;
+    fs.mkdirSync(path.dirname(lockPath), { recursive: true });
+    if (!fs.lstatSync(lockPath, { throwIfNoEntry: false })) publishLockFile(lockPath);
+    const marker = readLockMarker(lockPath, storagePath);
+    const databasePath = lockDatabasePath(lockPath, marker.id);
+    const entry = fs.lstatSync(databasePath, { bigint: true, throwIfNoEntry: false });
+    if (!entry?.isFile() || entry.ino !== marker.inode) throw lockConflict(storagePath);
+    // A valid lock never writes after publication and has no recovery sidecars.
+    for (const suffix of ['-journal', '-wal', '-shm']) {
+      if (fs.lstatSync(databasePath + suffix, { throwIfNoEntry: false })) {
+        throw lockConflict(storagePath);
+      }
+    }
+
+    const database = new DatabaseSync(databasePath);
+    try {
+      // Native SQLite coordinates both connections in the same process and
+      // processes on the same host. This transaction never writes lock data.
+      beginExclusiveWrite(database, storagePath);
+      const named = fs.lstatSync(databasePath, { bigint: true, throwIfNoEntry: false });
+      const currentMarker = readLockMarker(lockPath, storagePath);
+      if (
+        !named?.isFile() || named.dev !== entry.dev || named.ino !== entry.ino ||
+        currentMarker.id !== marker.id || currentMarker.inode !== marker.inode ||
+        database.prepare('PRAGMA application_id').get()?.application_id !== LOCK_APPLICATION_ID
+      ) {
+        throw lockConflict(storagePath);
+      }
+      const current = readFileImage(storagePath);
+      const matches = expected === null ? current === null : current?.equals(expected);
+      if (!matches) {
+        throw new DecisionCardError(
+          'PERSISTENCE_CONFLICT',
+          `Decision store changed at ${storagePath}; reopen it before writing`,
+        );
+      }
+      return write(new CurrentDecisionWriteLock(storagePath));
+    } finally {
+      // Closing rolls back the reservation. Process and worker termination
+      // also close the native handle, so no ownership is inferred from time.
+      database.close();
+    }
+  }
+}
+
 function getInternalCardsMap(
   service: DecisionCardService,
 ): Map<string, DecisionCard> {
@@ -153,7 +315,7 @@ export class FileBackedDecisionStore {
     }
     this.persistWriter = options.persistWriter ?? defaultAtomicPersistWriter;
 
-    const fileImage = this.readFileImage();
+    const fileImage = readFileImage(this.storagePath);
     if (fileImage !== null) {
       const raw = fileImage.toString('utf8').trim();
       if (raw) {
@@ -170,16 +332,9 @@ export class FileBackedDecisionStore {
       orderedIds: [],
       metadataById: new Map(),
     };
-    this.live = this.withWriteLock(fileImage, () => this.commitSnapshotToDisk(initial));
-  }
-
-  private readFileImage(): Buffer | null {
-    try {
-      return fs.readFileSync(this.storagePath);
-    } catch (error) {
-      if (isMissingFile(error)) return null;
-      throw error;
-    }
+    this.live = CurrentDecisionWriteLock.run(this.storagePath, fileImage, (lock) =>
+      this.commitSnapshotToDisk(lock, initial),
+    );
   }
 
   private loadSnapshot(fileImage: Buffer, raw: string): CommittedSnapshot {
@@ -215,34 +370,6 @@ export class FileBackedDecisionStore {
     return { service, orderedIds, metadataById, fileImage };
   }
 
-  private withWriteLock<T>(expected: Buffer | null, write: () => T): T {
-    const lockPath = `${this.storagePath}.lock`;
-    fs.mkdirSync(path.dirname(lockPath), { recursive: true });
-    try {
-      fs.mkdirSync(lockPath, { mode: 0o700 });
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-      throw new DecisionCardError(
-        'PERSISTENCE_CONFLICT',
-        `Another writer holds the decision store lock at ${this.filePath}`,
-      );
-    }
-
-    try {
-      const current = this.readFileImage();
-      const matches = expected === null ? current === null : current?.equals(expected);
-      if (!matches) {
-        throw new DecisionCardError(
-          'PERSISTENCE_CONFLICT',
-          `Decision store changed at ${this.filePath}; reopen it before writing`,
-        );
-      }
-      return write();
-    } finally {
-      fs.rmdirSync(lockPath);
-    }
-  }
-
   private serializeSnapshot(snapshot: StoreSnapshot): string {
     const records: PersistedDecisionRecord[] = snapshot.orderedIds.map((id) => {
       const card = snapshot.service.getCard(id);
@@ -265,10 +392,10 @@ export class FileBackedDecisionStore {
     return JSON.stringify(payload, null, 2) + '\n';
   }
 
-  private commitSnapshotToDisk(snapshot: StoreSnapshot): CommittedSnapshot {
+  private commitSnapshotToDisk(lock: CurrentDecisionWriteLock, snapshot: StoreSnapshot): CommittedSnapshot {
     const serialized = this.serializeSnapshot(snapshot);
     const fileImage = Buffer.from(serialized, 'utf8');
-    this.persistWriter(this.storagePath, serialized);
+    this.persistWriter(lock.storagePath, serialized);
     return { ...snapshot, fileImage };
   }
 
@@ -279,11 +406,15 @@ export class FileBackedDecisionStore {
   private runCommitBeforePublish<T>(
     mutate: (shadow: StoreSnapshot) => T,
   ): T {
-    const { committed, result } = this.withWriteLock(this.live.fileImage, () => {
-      const shadow = cloneSnapshot(this.live);
-      const result = mutate(shadow);
-      return { committed: this.commitSnapshotToDisk(shadow), result };
-    });
+    const { committed, result } = CurrentDecisionWriteLock.run(
+      this.storagePath,
+      this.live.fileImage,
+      (lock) => {
+        const shadow = cloneSnapshot(this.live);
+        const result = mutate(shadow);
+        return { committed: this.commitSnapshotToDisk(lock, shadow), result };
+      },
+    );
     this.live = committed;
     return result;
   }

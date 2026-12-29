@@ -18,6 +18,7 @@ import {
   requireAuthContext,
   uniformNotFoundResponse,
   withCorePersistenceTransaction,
+  type StoredIdempotencyRecord,
 } from '@/http';
 import { getArtifactVault } from '@/artifacts';
 import { getDeliverableStore } from '@/domain/marketing';
@@ -263,15 +264,11 @@ export async function POST(request: Request) {
     });
   }
 
-  const response = apiSuccessResponse({
+  const responseBody = {
+    ok: true,
     status: 201,
     requestId,
     operationId,
-    etagVersion: registered.entry.record.version,
-    headers: {
-      'X-Content-SHA256': registered.entry.record.sha256Digest,
-      'X-Server-Release-Receipt': registered.receipt.serverReleaseReceiptId,
-    },
     meta: buildDefaultMeta({
       workRev: registered.entry.record.evidenceVersion,
       policyEpoch: registered.entry.record.policyEpoch,
@@ -287,9 +284,8 @@ export async function POST(request: Request) {
       sessionId: registered.entry.sessionId,
       receipt: registered.receipt,
     },
-  });
+  } as const;
 
-  const clonedBody = (await response.clone().json()) as Record<string, unknown>;
   const idemRec = {
     tenantId: actor.tenantId,
     actorId: actor.actorId,
@@ -297,12 +293,24 @@ export async function POST(request: Request) {
     idempotencyKey,
     operationId,
     paramsHash,
-    outcomeStatus: 'completed' as const,
-    status: 201,
-    body: clonedBody,
+    outcomeStatus: 'completed',
+    status: responseBody.status,
+    body: responseBody,
     etagVersion: registered.entry.record.version,
     createdAt: registered.entry.record.createdAt,
-  };
+  } satisfies StoredIdempotencyRecord;
+
+  // Serialize the idempotency payload for the client before starting durable writes.
+  const response = NextResponse.json(idemRec.body, {
+    status: idemRec.status,
+    headers: {
+      'Cache-Control': 'no-store',
+      'x-request-id': responseBody.requestId,
+      'X-Content-SHA256': responseBody.data.contentSha256,
+      'X-Server-Release-Receipt': responseBody.data.receipt.serverReleaseReceiptId,
+      ETag: `"v${idemRec.etagVersion}"`,
+    },
+  });
 
   try {
     await withCorePersistenceTransaction(runtime, async (tx) => {

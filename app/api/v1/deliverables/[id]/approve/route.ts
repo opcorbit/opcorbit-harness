@@ -18,6 +18,7 @@ import {
   requireAuthContext,
   uniformNotFoundResponse,
   withCorePersistenceTransaction,
+  type StoredIdempotencyRecord,
 } from '@/http';
 import { getDeliverableStore } from '@/domain/marketing';
 import { getReleaseStore } from '@/domain/releases';
@@ -48,10 +49,40 @@ const ApproveBodySchema = z.object({
   externalSend: z.boolean().optional(),
 });
 
+type ApprovalResponseSnapshot = {
+  serializedBody: string;
+  status: number;
+  statusText: string;
+  headers: Headers;
+};
+
+type ApprovalReplay = Pick<StoredIdempotencyRecord, 'status' | 'body'>;
+
+async function snapshotApprovalResponse(
+  response: NextResponse,
+): Promise<ApprovalResponseSnapshot> {
+  return {
+    serializedBody: await response.text(),
+    status: response.status,
+    statusText: response.statusText,
+    headers: new Headers(response.headers),
+  };
+}
+
+function replayApproval(record: ApprovalReplay): NextResponse {
+  return NextResponse.json(record.body, {
+    status: record.status,
+    headers: {
+      'Cache-Control': 'no-store',
+      'X-Idempotency-Replayed': 'true',
+    },
+  });
+}
+
 export async function POST(
   request: Request,
   context: { params: Promise<{ id: string }> },
-) {
+): Promise<NextResponse> {
   const requestId = createRequestId(request);
   const runtime = getRuntimeState();
   try {
@@ -249,13 +280,7 @@ export async function POST(
   }
 
   if (reserved.kind === 'replay') {
-    return NextResponse.json(reserved.record.body, {
-      status: reserved.record.status,
-      headers: {
-        'Cache-Control': 'no-store',
-        'X-Idempotency-Replayed': 'true',
-      },
-    });
+    return replayApproval(reserved.record);
   }
 
   const releaseInFlight = () => {
@@ -313,28 +338,30 @@ export async function POST(
     receiptId: result.approvalReceipt.receiptId,
   };
 
-  const response = apiSuccessResponse({
-    requestId,
-    operationId,
-    etagVersion: result.draft.record.version,
-    meta: buildDefaultMeta({
-      workRev: result.draft.record.evidenceVersion,
-      policyEpoch: result.draft.record.policyEpoch,
-      controlEpoch: currentControlEpoch,
-      allowedActions: ['download_artifact', 'verify_reopen'],
-      blockingReasons: ['external_distribution_forbidden'],
+  // Keep a wire snapshot across the transaction so the caller gets a fresh body.
+  const { serializedBody, ...responseInit } = await snapshotApprovalResponse(
+    apiSuccessResponse({
+      requestId,
+      operationId,
+      etagVersion: result.draft.record.version,
+      meta: buildDefaultMeta({
+        workRev: result.draft.record.evidenceVersion,
+        policyEpoch: result.draft.record.policyEpoch,
+        controlEpoch: currentControlEpoch,
+        allowedActions: ['download_artifact', 'verify_reopen'],
+        blockingReasons: ['external_distribution_forbidden'],
+      }),
+      data: {
+        deliverable: result.draft,
+        approvalSigned: true,
+        approvalReceipt: result.approvalReceipt,
+        serverReceipt,
+        externalMessagesSent: 0,
+      },
     }),
-    data: {
-      deliverable: result.draft,
-      approvalSigned: true,
-      approvalReceipt: result.approvalReceipt,
-      serverReceipt,
-      externalMessagesSent: 0,
-    },
-  });
+  );
 
-  const clonedBody = (await response.clone().json()) as Record<string, unknown>;
-  const idemRec = {
+  const idemRec: StoredIdempotencyRecord = {
     tenantId: actor.tenantId,
     actorId: actor.actorId,
     scope,
@@ -342,9 +369,9 @@ export async function POST(
     operationId,
     paramsHash,
     expectedVersion: ifMatchVersion,
-    outcomeStatus: 'completed' as const,
-    status: 200,
-    body: clonedBody,
+    outcomeStatus: 'completed',
+    status: responseInit.status,
+    body: JSON.parse(serializedBody) as StoredIdempotencyRecord['body'],
     etagVersion: result.draft.record.version,
     createdAt: result.approvalReceipt.recordedAt,
   };
@@ -353,8 +380,7 @@ export async function POST(
   // 1. command_idempotency (reserve in_flight) -> 2. releases (FOR UPDATE) ->
   // 3. deliverable_drafts (FOR UPDATE) -> 4. artifacts -> 5. approval_receipts -> 6. finalize idempotency
   // Live memory is published STRICTLY AFTER COMMIT succeeds!
-  let pgReplayedRecord: { status: number; body: Record<string, unknown> } | null =
-    null;
+  const pgResult: { replay?: ApprovalReplay } = {};
   try {
     await withCorePersistenceTransaction(runtime, async (tx) => {
       const pgRes = await tx.reserveIdempotencyInFlight({
@@ -374,7 +400,7 @@ export async function POST(
           draftId: id,
           releaseId: targetDraft.record.releaseId,
         });
-        pgReplayedRecord = {
+        pgResult.replay = {
           status: pgRes.record.status,
           body: pgRes.record.body,
         };
@@ -398,19 +424,9 @@ export async function POST(
     throw err;
   }
 
-  if (pgReplayedRecord) {
+  if (pgResult.replay) {
     releaseInFlight();
-    const replay = pgReplayedRecord as {
-      status: number;
-      body: Record<string, unknown>;
-    };
-    return NextResponse.json(replay.body, {
-      status: replay.status,
-      headers: {
-        'Cache-Control': 'no-store',
-        'X-Idempotency-Replayed': 'true',
-      },
-    });
+    return replayApproval(pgResult.replay);
   }
 
   // Publish committed state into live memory ONLY AFTER PG18 COMMIT!
@@ -420,5 +436,5 @@ export async function POST(
     result.stagedArtifactEntry,
   );
   runtime.recordIdempotency(idemRec);
-  return response;
+  return new NextResponse(serializedBody, responseInit);
 }

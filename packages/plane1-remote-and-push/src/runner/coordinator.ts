@@ -1,3 +1,20 @@
+import { createHash, randomUUID } from 'node:crypto';
+import {
+  closeSync,
+  constants as fsConstants,
+  fstatSync,
+  fsyncSync,
+  linkSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  readdirSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import { constants as osConstants } from 'node:os';
+import { join, resolve } from 'node:path';
 import { signRunnerRequest } from './hmac';
 import {
   detectRunnerContainmentLevel,
@@ -39,6 +56,8 @@ export interface RemoteRunnerCoordinatorOptions {
   requestTimeoutMs?: number;
   fetchImpl?: typeof fetch;
   now?: () => number;
+  /** Dedicated directory on a local filesystem, shared by all coordinating instances. */
+  dispatchLedgerDir?: string;
 }
 
 export interface HeartbeatEvaluationResult {
@@ -67,6 +86,225 @@ function isAuthErrorCode(code: unknown): code is RunnerAuthErrorCode {
   );
 }
 
+type DispatchClaim = {
+  readonly kind: 'claim';
+  readonly nodeId: string;
+  readonly originDigest: string;
+  readonly controlEpoch: number;
+  readonly startedAt: string;
+};
+type DispatchExit = Extract<RunnerEvent, { type: 'exited' }>;
+type DispatchTerminal =
+  | { readonly kind: 'abort'; readonly updatedAt: string }
+  | ({
+      readonly kind: 'exit';
+      readonly updatedAt: string;
+    } & Readonly<Pick<DispatchExit, 'status' | 'exitCode' | 'signal'>>);
+type DispatchLedgerRecord = DispatchClaim | DispatchTerminal;
+type DispatchLedgerState = {
+  readonly claim: DispatchClaim;
+  readonly terminal?: DispatchTerminal;
+};
+
+const ledgerFilename = /^([a-f0-9]{64})\.v1\.(claim|abort|exit)$/;
+const ledgerStagingFilename = /^\.pending-[a-f0-9-]{36}$/;
+const runnerSignals = new Set([
+  ...Object.keys(osConstants.signals),
+  'SIGBREAK', 'SIGINFO', 'SIGIOT', 'SIGLOST', 'SIGPOLL', 'SIGPWR', 'SIGSTKFLT', 'SIGUNUSED',
+]);
+
+function ledgerDigest(value: string): string {
+  return createHash('sha256').update(value).digest('hex');
+}
+
+function isIsoTimestamp(value: unknown): value is string {
+  return typeof value === 'string' && Number.isFinite(Date.parse(value)) &&
+    new Date(value).toISOString() === value;
+}
+
+function isLedgerRecord(value: unknown): value is DispatchLedgerRecord {
+  if (typeof value !== 'object' || value === null) return false;
+  const record = value as Record<string, unknown>;
+  switch (record.kind) {
+    case 'claim':
+      return typeof record.nodeId === 'string' && record.nodeId.length > 0 &&
+        typeof record.originDigest === 'string' && /^[a-f0-9]{64}$/.test(record.originDigest) &&
+        typeof record.controlEpoch === 'number' && Number.isInteger(record.controlEpoch) &&
+        record.controlEpoch >= 0 && isIsoTimestamp(record.startedAt);
+    case 'abort':
+      return isIsoTimestamp(record.updatedAt);
+    case 'exit':
+      return isIsoTimestamp(record.updatedAt) &&
+        (record.status === 'completed' || record.status === 'failed' ||
+          record.status === 'aborted' || record.status === 'timed_out') &&
+        (record.exitCode === null || Number.isInteger(record.exitCode)) &&
+        (record.signal === null ||
+          (typeof record.signal === 'string' && runnerSignals.has(record.signal)));
+    default:
+      return false;
+  }
+}
+
+function isFsError(error: unknown, code: string): boolean {
+  return error instanceof Error && 'code' in error && error.code === code;
+}
+
+function ledgerUnavailable(): RunnerError {
+  return new RunnerError(ERR_RUNNER_HTTP_ERROR, 'Runner dispatch ledger is unavailable or invalid.', 500);
+}
+
+function ledgerStatus(state: DispatchLedgerState): TrackedRemoteDispatch['status'] {
+  if (state.terminal?.kind === 'exit') return state.terminal.status;
+  return state.terminal ? 'aborted' : 'unverifiable';
+}
+
+/**
+ * The claim is immutable and outlives every outcome. Abort receipts and SSE exits
+ * use separate immutable files so a concurrent receipt cannot replace exit evidence.
+ */
+class DispatchLedger {
+  private readonly directory: string;
+  private identity?: { dev: number; ino: number };
+
+  constructor(directory: string) {
+    if (!directory.trim()) throw ledgerUnavailable();
+    this.directory = resolve(directory);
+  }
+
+  get(dispatchId: string): DispatchLedgerState | undefined {
+    try {
+      this.checkDirectory();
+      return this.readState(ledgerDigest(JSON.stringify(dispatchId)));
+    } catch {
+      throw ledgerUnavailable();
+    }
+  }
+
+  reserve(dispatchId: string, claim: DispatchClaim): DispatchLedgerState | undefined {
+    try {
+      this.checkDirectory();
+      const key = ledgerDigest(JSON.stringify(dispatchId));
+      const existing = this.readState(key);
+      if (existing) return existing;
+      this.checkIntegrity();
+      if (this.publish(key, claim)) return undefined;
+      const winner = this.readState(key);
+      if (!winner) throw ledgerUnavailable();
+      return winner;
+    } catch {
+      throw ledgerUnavailable();
+    }
+  }
+
+  confirm(dispatchId: string, terminal: DispatchTerminal): void {
+    try {
+      const state = this.get(dispatchId);
+      if (!state) throw ledgerUnavailable();
+      this.publish(ledgerDigest(JSON.stringify(dispatchId)), terminal);
+    } catch {
+      throw ledgerUnavailable();
+    }
+  }
+
+  private checkDirectory(): number {
+    if (!this.identity) mkdirSync(this.directory, { recursive: true, mode: 0o700 });
+    const info = lstatSync(this.directory);
+    const { dev, ino } = info;
+    if (!info.isDirectory() || (this.identity &&
+        (this.identity.dev !== dev || this.identity.ino !== ino))) throw ledgerUnavailable();
+    this.identity ??= { dev, ino };
+    return info.mode;
+  }
+
+  private checkIntegrity(): void {
+    for (const filename of readdirSync(this.directory)) {
+      if (ledgerStagingFilename.test(filename)) continue;
+      const [, key, kind] = ledgerFilename.exec(filename) ?? [];
+      if (!key || (kind !== 'claim' && kind !== 'abort' && kind !== 'exit') ||
+          !this.read(key, kind) || (kind !== 'claim' && !this.read(key, 'claim'))) {
+        throw ledgerUnavailable();
+      }
+    }
+  }
+
+  private readState(key: string): DispatchLedgerState | undefined {
+    // Read confirmations first so a concurrent new claim cannot look orphaned.
+    const abort = this.read(key, 'abort');
+    const exit = this.read(key, 'exit');
+    const claim = this.read(key, 'claim');
+    if (claim?.kind === 'claim') {
+      const terminal = exit?.kind === 'exit' ? exit : abort?.kind === 'abort' ? abort : undefined;
+      return { claim, terminal };
+    }
+    if (abort || exit) throw ledgerUnavailable();
+    return undefined;
+  }
+
+  private read(key: string, kind: DispatchLedgerRecord['kind']): DispatchLedgerRecord | undefined {
+    const filename = `${key}.v1.${kind}`;
+    let fd: number;
+    try {
+      fd = openSync(join(this.directory, filename),
+        fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK);
+    } catch (error) {
+      if (isFsError(error, 'ENOENT')) return undefined;
+      throw error;
+    }
+    try {
+      if (!fstatSync(fd).isFile()) throw ledgerUnavailable();
+      const content = readFileSync(fd, 'utf8');
+      const checksum = content.slice(0, 64);
+      const json = content.slice(65);
+      if (content[64] !== '\n' || checksum !== ledgerDigest(`${filename}\n${json}`)) {
+        throw ledgerUnavailable();
+      }
+      const record: unknown = JSON.parse(json);
+      if (!isLedgerRecord(record) || record.kind !== kind) throw ledgerUnavailable();
+      return record;
+    } finally {
+      closeSync(fd);
+    }
+  }
+
+  private publish(key: string, record: DispatchLedgerRecord): boolean {
+    if (!isLedgerRecord(record) || (this.checkDirectory() & 0o222) === 0) {
+      throw ledgerUnavailable();
+    }
+    const filename = `${key}.v1.${record.kind}`;
+    const json = JSON.stringify(record);
+    const pending = join(this.directory, `.pending-${randomUUID()}`);
+    const fd = openSync(pending, 'wx', 0o600);
+    try {
+      try {
+        writeFileSync(fd, `${ledgerDigest(`${filename}\n${json}`)}\n${json}`, 'utf8');
+        fsyncSync(fd);
+      } finally {
+        closeSync(fd);
+      }
+      this.checkDirectory();
+      try {
+        // The destination is created exactly once and readers only see complete records.
+        linkSync(pending, join(this.directory, filename));
+      } catch (error) {
+        if (isFsError(error, 'EEXIST')) {
+          if (!this.read(key, record.kind)) throw ledgerUnavailable();
+          return false;
+        }
+        throw error;
+      }
+      const directoryFd = openSync(this.directory, fsConstants.O_RDONLY | fsConstants.O_DIRECTORY);
+      try {
+        fsyncSync(directoryFd);
+      } finally {
+        closeSync(directoryFd);
+      }
+      return true;
+    } finally {
+      unlinkSync(pending);
+    }
+  }
+}
+
 /**
  * Tailscale lightweight cross-machine Runner Coordinator (R3-04):
  * - Code-level hard lock forbidding self-use Runner dispatch to `plane2_inference` nodes
@@ -83,6 +321,7 @@ export class RemoteRunnerCoordinator {
   private readonly requestTimeoutMs: number;
   private readonly fetchImpl: typeof fetch;
   private readonly now: () => number;
+  private readonly dispatchLedger?: DispatchLedger;
 
   private readonly nodes = new Map<string, RunnerNodeState>();
   private readonly dispatches = new Map<string, TrackedRemoteDispatch>();
@@ -106,6 +345,9 @@ export class RemoteRunnerCoordinator {
     this.requestTimeoutMs = Math.max(options.requestTimeoutMs ?? 10_000, 500);
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch;
     this.now = options.now ?? (() => Date.now());
+    if (options.dispatchLedgerDir !== undefined) {
+      this.dispatchLedger = new DispatchLedger(options.dispatchLedgerDir);
+    }
   }
 
   registerNode(registration: RunnerNodeRegistration): RunnerNodeState {
@@ -156,7 +398,24 @@ export class RemoteRunnerCoordinator {
 
   getTrackedDispatch(dispatchId: string): TrackedRemoteDispatch | undefined {
     const record = this.dispatches.get(dispatchId);
-    return record ? { ...record } : undefined;
+    const state = this.dispatchLedger?.get(dispatchId);
+    if (!state) return record ? { ...record } : undefined;
+
+    const { claim, terminal } = state;
+    return {
+      dispatchId,
+      nodeId: claim.nodeId,
+      controlEpoch: claim.controlEpoch,
+      autoRedispatchForbidden: true,
+      status: terminal ? ledgerStatus(state) : record?.status ?? 'unverifiable',
+      startedAt: record?.startedAt ?? claim.startedAt,
+      updatedAt: terminal?.updatedAt ?? record?.updatedAt ?? claim.startedAt,
+      pid: record?.pid ?? null,
+      pgid: record?.pgid ?? null,
+      recoveryNote: record?.recoveryNote ?? null,
+      lastExitCode: terminal?.kind === 'exit' ? terminal.exitCode : null,
+      lastSignal: terminal?.kind === 'exit' ? terminal.signal : null,
+    };
   }
 
   listTrackedDispatches(): TrackedRemoteDispatch[] {
@@ -247,6 +506,19 @@ export class RemoteRunnerCoordinator {
     return node;
   }
 
+  private isDispatchOwner(node: RunnerNodeState, state: DispatchLedgerState): boolean {
+    return state.claim.nodeId === node.nodeId &&
+      state.claim.originDigest === ledgerDigest(node.endpointUrl);
+  }
+
+  private checkDispatchOwner(node: RunnerNodeState, dispatchId: string): DispatchLedgerState | undefined {
+    const state = this.dispatchLedger?.get(dispatchId);
+    if (state && !this.isDispatchOwner(node, state)) {
+      throw new RunnerConservativeRecoveryError(dispatchId, ledgerStatus(state));
+    }
+    return state;
+  }
+
   private markNodeDispatchesDegraded(
     nodeId: string,
     nextStatus: 'unverifiable' | 'lost',
@@ -318,6 +590,7 @@ export class RemoteRunnerCoordinator {
         headers,
         body: params.method === 'POST' ? bodyText : undefined,
         signal: controller.signal,
+        ...(this.dispatchLedger && { redirect: 'error' }),
       });
     } finally {
       clearTimeout(timeout);
@@ -518,7 +791,7 @@ export class RemoteRunnerCoordinator {
   ): Promise<RunnerDispatchResponse> {
     const { dispatchId } = request;
     // A tracked ID belongs to its original attempt, including after it exits.
-    const existing = this.dispatches.get(dispatchId);
+    const existing = this.getTrackedDispatch(dispatchId);
     if (existing) {
       throw new RunnerConservativeRecoveryError(dispatchId, existing.status);
     }
@@ -552,6 +825,15 @@ export class RemoteRunnerCoordinator {
       lastExitCode: null,
       lastSignal: null,
     };
+    const winner = this.dispatchLedger?.reserve(dispatchId, {
+      kind: 'claim',
+      nodeId: node.nodeId,
+      originDigest: ledgerDigest(node.endpointUrl),
+      controlEpoch: request.controlEpoch,
+      startedAt: nowIso,
+    });
+    if (winner) throw new RunnerConservativeRecoveryError(dispatchId, ledgerStatus(winner));
+
     // Reserve before the first await so concurrent dispatch calls cannot reuse the ID.
     this.dispatches.set(dispatchId, tracked);
 
@@ -580,7 +862,7 @@ export class RemoteRunnerCoordinator {
 
     if (!response.ok) {
       const error = await this.parseErrorResponse(response, node);
-      if (response.status >= 500) {
+      if (this.dispatchLedger || response.status >= 500) {
         tracked.status = 'unverifiable';
         tracked.updatedAt = new Date(this.now()).toISOString();
         tracked.recoveryNote = `Runner returned HTTP ${response.status}; marked unverifiable without retry.`;
@@ -591,7 +873,25 @@ export class RemoteRunnerCoordinator {
       throw error;
     }
 
-    const result = (await response.json()) as RunnerDispatchResponse;
+    let result: RunnerDispatchResponse;
+    try {
+      result = (await response.json()) as RunnerDispatchResponse;
+      if (this.dispatchLedger && (
+        result?.ok !== true || result.dispatchId !== dispatchId || result.nodeId !== node.nodeId ||
+        result.controlEpoch !== request.controlEpoch || result.status !== 'running' ||
+        result.plane !== 'plane1' || result.role !== 'plane1_mac_runner' ||
+        !Number.isInteger(result.pid) || result.pid <= 0 ||
+        !Number.isInteger(result.pgid) || result.pgid <= 0 || !isIsoTimestamp(result.startedAt)
+      )) {
+        throw new RunnerError(ERR_RUNNER_HTTP_ERROR, 'Runner returned an invalid dispatch acknowledgement.', 502);
+      }
+    } catch (error) {
+      if (this.dispatchLedger) {
+        tracked.status = 'unverifiable';
+        tracked.updatedAt = new Date(this.now()).toISOString();
+      }
+      throw error;
+    }
     tracked.pid = result.pid;
     tracked.pgid = result.pgid;
     tracked.startedAt = result.startedAt;
@@ -608,6 +908,7 @@ export class RemoteRunnerCoordinator {
     options?: { afterSeq?: number; signal?: AbortSignal },
   ): AsyncGenerator<RunnerEvent> {
     const node = this.requireNode(nodeId);
+    const state = this.checkDispatchOwner(node, dispatchId);
     const query =
       typeof options?.afterSeq === 'number' && options.afterSeq > 0
         ? `?afterSeq=${Math.floor(options.afterSeq)}`
@@ -636,6 +937,24 @@ export class RemoteRunnerCoordinator {
     let buffer = '';
 
     const tracked = this.dispatches.get(dispatchId);
+    const observeExit = (event: DispatchExit): void => {
+      if (state) {
+        if (event.dispatchId !== dispatchId) throw ledgerUnavailable();
+        this.dispatchLedger?.confirm(dispatchId, {
+          kind: 'exit',
+          status: event.status,
+          exitCode: event.exitCode,
+          signal: event.signal,
+          updatedAt: event.ts,
+        });
+      }
+      if (tracked) {
+        tracked.status = event.status;
+        tracked.lastExitCode = event.exitCode;
+        tracked.lastSignal = event.signal;
+        tracked.updatedAt = event.ts;
+      }
+    };
 
     const parseFrame = (rawFrame: string): RunnerEvent | null => {
       const dataLines: string[] = [];
@@ -660,12 +979,7 @@ export class RemoteRunnerCoordinator {
           buffer = buffer.slice(boundaryIndex + 2);
           const ev = parseFrame(rawFrame);
           if (ev) {
-            if (ev.type === 'exited' && tracked) {
-              tracked.status = ev.status;
-              tracked.lastExitCode = ev.exitCode;
-              tracked.lastSignal = ev.signal;
-              tracked.updatedAt = ev.ts;
-            }
+            if (ev.type === 'exited') observeExit(ev);
             yield ev;
           }
           boundaryIndex = buffer.indexOf('\n\n');
@@ -676,12 +990,7 @@ export class RemoteRunnerCoordinator {
       if (trailing.length > 0) {
         const ev = parseFrame(trailing);
         if (ev) {
-          if (ev.type === 'exited' && tracked) {
-            tracked.status = ev.status;
-            tracked.lastExitCode = ev.exitCode;
-            tracked.lastSignal = ev.signal;
-            tracked.updatedAt = ev.ts;
-          }
+          if (ev.type === 'exited') observeExit(ev);
           yield ev;
         }
       }
@@ -696,6 +1005,7 @@ export class RemoteRunnerCoordinator {
     request?: RunnerAbortRequest,
   ): Promise<RunnerAbortReceipt> {
     const node = this.requireNode(nodeId);
+    const state = this.checkDispatchOwner(node, dispatchId);
     const pathWithQuery = `/v1/runner/abort/${encodeURIComponent(dispatchId)}`;
     const rawBody = JSON.stringify(request ?? {});
 
@@ -711,6 +1021,10 @@ export class RemoteRunnerCoordinator {
     }
 
     const receipt = (await response.json()) as RunnerAbortReceipt;
+    if (state && receipt.status === 'aborted') {
+      if (receipt.dispatchId !== dispatchId || receipt.nodeId !== node.nodeId) throw ledgerUnavailable();
+      this.dispatchLedger?.confirm(dispatchId, { kind: 'abort', updatedAt: receipt.abortedAt });
+    }
     const tracked = this.dispatches.get(dispatchId);
     if (tracked && receipt.status === 'aborted') {
       tracked.status = 'aborted';
@@ -739,6 +1053,13 @@ export class RemoteRunnerCoordinator {
 
     const receipt = (await response.json()) as RunnerRevokeReceipt;
     for (const aborted of receipt.abortedDispatches) {
+      const state = this.dispatchLedger?.get(aborted.dispatchId);
+      if (state) {
+        if (!this.isDispatchOwner(node, state)) continue;
+        if (receipt.nodeId !== node.nodeId || aborted.nodeId !== node.nodeId) throw ledgerUnavailable();
+        if (aborted.status !== 'aborted') continue;
+        this.dispatchLedger?.confirm(aborted.dispatchId, { kind: 'abort', updatedAt: aborted.abortedAt });
+      }
       const tracked = this.dispatches.get(aborted.dispatchId);
       if (tracked) {
         tracked.status = 'aborted';

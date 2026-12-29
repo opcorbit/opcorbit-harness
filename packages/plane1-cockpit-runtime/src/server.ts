@@ -781,6 +781,9 @@ export class Plane1RuntimeServer {
         sharedSecret:
           options.runnerSharedSecret ??
           `runner_secret_${crypto.randomBytes(16).toString('hex')}`,
+        dispatchLedgerDir: this.ownsTempDataDir
+          ? undefined
+          : path.join(this.dataDir, 'runner-dispatch-ledger'),
       });
 
     // 8. Mobile Push Dispatcher + CommuteRemoteStore (F07 / C01 guarded)

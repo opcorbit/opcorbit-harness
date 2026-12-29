@@ -16,6 +16,7 @@ import {
   uniformNotFoundResponse,
   idempotencyKeyRequiredResponse,
   withCorePersistenceTransaction,
+  type StoredIdempotencyRecord,
 } from '@/http';
 import {
   getDeliverableStore,
@@ -38,6 +39,42 @@ const RedraftBodySchema = z
     ifMatchVersion: z.number().int().positive().optional(),
   })
   .passthrough();
+
+type FirstReceipt = Readonly<{
+  status: 201;
+  headers: Headers;
+  serializedBody: string;
+  body: StoredIdempotencyRecord['body'];
+}>;
+
+type ReplayReceipt = Pick<StoredIdempotencyRecord, 'status' | 'body'>;
+
+async function prepareFirstReceipt(
+  params: Omit<Parameters<typeof apiSuccessResponse>[0], 'status' | 'etagVersion'> & {
+    etagVersion: number;
+  },
+): Promise<FirstReceipt> {
+  const status = 201;
+  const formatted = apiSuccessResponse({ ...params, status });
+  // Keep the wire bytes and their persisted JSON together, outside any response stream.
+  const serializedBody = await formatted.text();
+  return {
+    status,
+    headers: new Headers(formatted.headers),
+    serializedBody,
+    body: JSON.parse(serializedBody) as StoredIdempotencyRecord['body'],
+  };
+}
+
+function replayReceipt(record: ReplayReceipt): NextResponse {
+  return NextResponse.json(record.body, {
+    status: record.status,
+    headers: {
+      'Cache-Control': 'no-store',
+      'X-Idempotency-Replayed': 'true',
+    },
+  });
+}
 
 export async function POST(
   request: Request,
@@ -129,13 +166,7 @@ export async function POST(
   }
 
   if (reserved.kind === 'replay') {
-    return NextResponse.json(reserved.record.body, {
-      status: reserved.record.status,
-      headers: {
-        'Cache-Control': 'no-store',
-        'X-Idempotency-Replayed': 'true',
-      },
-    });
+    return replayReceipt(reserved.record);
   }
 
   const releaseInFlight = () => {
@@ -223,8 +254,7 @@ export async function POST(
     });
   }
 
-  const response = apiSuccessResponse({
-    status: 201,
+  const receipt = await prepareFirstReceipt({
     requestId,
     operationId,
     etagVersion: result.draft.record.version,
@@ -241,8 +271,7 @@ export async function POST(
     },
   });
 
-  const clonedBody = (await response.clone().json()) as Record<string, unknown>;
-  const idemRec = {
+  const idemRec: StoredIdempotencyRecord = {
     tenantId: actor.tenantId,
     actorId: actor.actorId,
     scope,
@@ -250,15 +279,14 @@ export async function POST(
     operationId,
     paramsHash,
     expectedVersion: ifMatchVersion,
-    outcomeStatus: 'completed' as const,
-    status: 201,
-    body: clonedBody,
+    outcomeStatus: 'completed',
+    status: receipt.status,
+    body: receipt.body,
     etagVersion: result.draft.record.version,
     createdAt: new Date().toISOString(),
   };
 
-  let pgReplayedRecord: { status: number; body: Record<string, unknown> } | null =
-    null;
+  const persistence: { replay: ReplayReceipt | null } = { replay: null };
   try {
     await withCorePersistenceTransaction(runtime, async (tx) => {
       const pgRes = await tx.reserveIdempotencyInFlight({
@@ -271,7 +299,7 @@ export async function POST(
         expectedVersion: ifMatchVersion,
       });
       if (pgRes.kind === 'replay') {
-        pgReplayedRecord = {
+        persistence.replay = {
           status: pgRes.record.status,
           body: pgRes.record.body,
         };
@@ -294,19 +322,9 @@ export async function POST(
     throw err;
   }
 
-  if (pgReplayedRecord) {
+  if (persistence.replay) {
     releaseInFlight();
-    const replay = pgReplayedRecord as {
-      status: number;
-      body: Record<string, unknown>;
-    };
-    return NextResponse.json(replay.body, {
-      status: replay.status,
-      headers: {
-        'Cache-Control': 'no-store',
-        'X-Idempotency-Replayed': 'true',
-      },
-    });
+    return replayReceipt(persistence.replay);
   }
 
   store.publishRedraftedDraft(
@@ -315,5 +333,8 @@ export async function POST(
     result.stagedSupersededArtifactEntry,
   );
   runtime.recordIdempotency(idemRec);
-  return response;
+  return new NextResponse(receipt.serializedBody, {
+    status: receipt.status,
+    headers: receipt.headers,
+  });
 }
