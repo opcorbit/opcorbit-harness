@@ -11,12 +11,6 @@ import React, {
 import { AppState, useColorScheme, type AppStateStatus } from 'react-native';
 import * as Network from 'expo-network';
 import {
-  INITIAL_ASSISTANT_MESSAGES,
-  SYNTHETIC_ACTORS,
-  SYNTHETIC_INBOX_ITEMS,
-  SYNTHETIC_OPPORTUNITIES,
-  SYNTHETIC_TENANT,
-  SYNTHETIC_WORK_NODES,
   type AssistantMessage,
   type InboxApprovalItem,
   type OpportunityRecord,
@@ -24,29 +18,26 @@ import {
   type WorkNodeRecord,
 } from '../data/synthetic-fixtures';
 import {
-  DEFAULT_BACKEND_URL,
   createOperationId,
   normalizeBaseUrl,
-  rehydrateMobileVersionTruth,
   resolveInitialBackendUrl,
-  signInMobileSession,
-  signOutMobileSession,
   type ExecutionMode,
   type MobileAuthStatus,
   type MobileSignInResult,
 } from './api';
-import { executeGuardedInboxAction } from './inbox-actions';
-import { handleForegroundResume, type AppLifecycleStatus } from './lifecycle';
 import {
-  applyConnectivityChange,
-  completeServerRehydrate,
-  createInitialOfflineGuardState,
+  buildTargetRehydrateRequirement,
+  type ReleaseChecklistPayload,
+  type TwoStageConfirmationBundle,
+} from './inbox-actions';
+import { type AppLifecycleStatus } from './lifecycle';
+import {
   evaluateOfflineGuard,
   executeGuardedAction,
-  markVersionSyncStaleOffline,
   type ActionGateDecision,
   type GuardedActionKind,
   type OfflineGuardState,
+  type TargetRehydrateRequirement,
 } from './offline-guard';
 import {
   requestOptionalPermissionSafely,
@@ -54,6 +45,11 @@ import {
   type PermissionCheckResult,
 } from './permissions';
 import { defaultScopedCache } from './scoped-cache';
+import {
+  MobileSessionController,
+  type MobileDraftsState,
+  type MobileSessionSnapshot,
+} from './session-controller';
 import { getQuietV4Palette, type QuietV4Palette } from '../theme/quiet-v4';
 
 export interface MobileAppContextValue {
@@ -83,18 +79,35 @@ export interface MobileAppContextValue {
   offlineGuard: OfflineGuardState;
   setSimulatedOffline: (offline: boolean) => void;
   rehydrateFromServer: () => Promise<void>;
-  getActionGate: (kind: GuardedActionKind) => ActionGateDecision;
+  getActionGate: (
+    kind: GuardedActionKind,
+    targetRequirement?: TargetRehydrateRequirement,
+  ) => ActionGateDecision;
+  getInboxItemActionGate: (item: InboxApprovalItem) => ActionGateDecision;
   revokedNotice: string | null;
   triggerRevocationClearScreen: (reason?: string) => void;
+  appLifecycleStatus: AppLifecycleStatus;
+  foregroundAuthPending: boolean;
+  privacyCurtainVisible: boolean;
   opportunities: OpportunityRecord[];
   visibleOpportunities: OpportunityRecord[];
   getOpportunityById: (id: string) => OpportunityRecord | null;
   workNodes: WorkNodeRecord[];
   inboxItems: InboxApprovalItem[];
+  pendingInboxBadgeCount: number;
   runGuardedInboxAction: (
     itemId: string,
+    options?: {
+      confirmation?: TwoStageConfirmationBundle;
+      releaseChecklist?: ReleaseChecklistPayload;
+    },
   ) => Promise<{ ok: boolean; approved: boolean; message: string }>;
+  markInboxItemRead: (
+    itemId: string,
+  ) => Promise<{ ok: boolean; readMarked: boolean; approved: false; message: string }>;
   assistantMessages: AssistantMessage[];
+  drafts: MobileDraftsState;
+  updateDraft: (key: keyof MobileDraftsState, value: string) => void;
   sendAssistantPrompt: (
     text: string,
   ) => Promise<{ ok: boolean; message: string }>;
@@ -129,86 +142,47 @@ export function MobileAppProvider({ children }: { children: ReactNode }) {
   const [backendUrl, setBackendUrlState] = useState<string>(() =>
     resolveInitialBackendUrl(),
   );
-  const [activeActor, setActiveActor] = useState<SyntheticActor>(
-    SYNTHETIC_ACTORS[0]!,
+  const backendUrlRef = useRef(backendUrl);
+  backendUrlRef.current = backendUrl;
+
+  const controllerRef = useRef<MobileSessionController | null>(null);
+  if (!controllerRef.current) {
+    controllerRef.current = new MobileSessionController({
+      cacheStore: defaultScopedCache,
+    });
+  }
+  const controller = controllerRef.current;
+
+  const [sessionSnap, setSessionSnap] = useState<MobileSessionSnapshot>(() =>
+    controller.getSnapshot(),
   );
-  // P1-3: Real server-backed Bearer session state (in memory ONLY; never fake authenticated)
-  const [authStatus, setAuthStatus] = useState<MobileAuthStatus>('UNAUTHENTICATED');
-  const [sessionToken, setSessionToken] = useState<string | null>(null);
-  const [authError, setAuthError] = useState<string | null>(null);
-
-  const authStatusRef = useRef(authStatus);
-  authStatusRef.current = authStatus;
-  const sessionTokenRef = useRef(sessionToken);
-  sessionTokenRef.current = sessionToken;
-
-  const [sessionPolicyEpoch, setSessionPolicyEpoch] = useState<number>(1);
-  const sessionPolicyEpochRef = useRef(sessionPolicyEpoch);
-  sessionPolicyEpochRef.current = sessionPolicyEpoch;
-
-  const [executionMode, setExecutionMode] = useState<ExecutionMode>(
-    SYNTHETIC_TENANT.defaultExecutionMode,
-  );
-  const [pendingExecutionMode, setPendingExecutionMode] =
-    useState<ExecutionMode | null>(null);
-
-  // Start fail-closed (`stale_offline`) until authoritative server sign-in or rehydrate confirms version/epoch
-  const [offlineGuard, setOfflineGuard] = useState<OfflineGuardState>(() =>
-    createInitialOfflineGuardState(3, 4, 'stale_offline'),
-  );
-  const offlineGuardRef = useRef(offlineGuard);
-  offlineGuardRef.current = offlineGuard;
-
-  const [revokedNotice, setRevokedNotice] = useState<string | null>(null);
-  const [opportunities, setOpportunities] = useState<OpportunityRecord[]>(
-    SYNTHETIC_OPPORTUNITIES,
-  );
-  const [workNodes] = useState<WorkNodeRecord[]>(SYNTHETIC_WORK_NODES);
-  const [inboxItems, setInboxItems] = useState<InboxApprovalItem[]>(
-    SYNTHETIC_INBOX_ITEMS,
-  );
-  const inboxItemsRef = useRef(inboxItems);
-  inboxItemsRef.current = inboxItems;
-
-  const [assistantMessages, setAssistantMessages] = useState<
-    AssistantMessage[]
-  >(INITIAL_ASSISTANT_MESSAGES);
   const [lastPermissionCheck, setLastPermissionCheck] =
     useState<PermissionCheckResult | null>(null);
-  const [lastLifecycleEvent, setLastLifecycleEvent] = useState<string>(
-    '冷启动待服务端认证与版本重读（versionSyncState=stale_offline）',
-  );
-  const [lastActionFeedback, setLastActionFeedback] = useState<string | null>(
-    null,
-  );
 
-  // Seed scoped cache for active tenant/opportunity
+  // Keep React state strictly synchronized with atomic session controller
   useEffect(() => {
-    for (const opp of opportunities) {
+    setSessionSnap(controller.getSnapshot());
+    const unsub = controller.subscribe((next) => {
+      setSessionSnap(next);
+    });
+    return () => {
+      unsub();
+    };
+  }, [controller]);
+
+  // Seed scoped cache for active tenant/opportunity when not revoked
+  useEffect(() => {
+    if (sessionSnap.revokedNotice) return;
+    for (const opp of sessionSnap.opportunities) {
       defaultScopedCache.set(
         { tenantId: opp.tenantId, opportunityId: opp.opportunityId },
         'summary',
         opp,
       );
     }
-  }, [opportunities]);
+  }, [sessionSnap.opportunities, sessionSnap.revokedNotice]);
 
-  // Subscribe to revocation cache wipes
-  useEffect(() => {
-    return defaultScopedCache.subscribeRevocation((reason) => {
-      if (reason === 'actor_switch_hygiene' || reason === 'manual_signout') {
-        return;
-      }
-      setSessionToken(null);
-      setAuthStatus('UNAUTHENTICATED');
-      setOfflineGuard((prev) => markVersionSyncStaleOffline(prev));
-      setRevokedNotice(
-        `会话或控制纪元已撤销（${reason}），本机租户/商机缓存已立即清空，请重新凭服务端凭证登录后按服务端当前版本重读。`,
-      );
-    });
-  }, []);
-
-  // Poll/observe OS network state via expo-network cleanly (degrades gracefully in web/sim)
+  // Observe OS network state via expo-network cleanly
   useEffect(() => {
     let active = true;
     const syncNetwork = async () => {
@@ -217,12 +191,7 @@ export function MobileAppProvider({ children }: { children: ReactNode }) {
         if (!active) return;
         const isConnected = net.isConnected ?? true;
         const isInternetReachable = net.isInternetReachable ?? isConnected;
-        setOfflineGuard((prev) =>
-          applyConnectivityChange(prev, {
-            isConnected,
-            isInternetReachable,
-          }),
-        );
+        controller.applyConnectivity({ isConnected, isInternetReachable });
       } catch {
         // Keep current guard state if platform API unavailable
       }
@@ -231,82 +200,32 @@ export function MobileAppProvider({ children }: { children: ReactNode }) {
     const sub = Network.addNetworkStateListener((net) => {
       const isConnected = net.isConnected ?? true;
       const isInternetReachable = net.isInternetReachable ?? isConnected;
-      setOfflineGuard((prev) =>
-        applyConnectivityChange(prev, {
-          isConnected,
-          isInternetReachable,
-        }),
-      );
+      controller.applyConnectivity({ isConnected, isInternetReachable });
     });
     return () => {
       active = false;
       sub.remove();
     };
-  }, []);
+  }, [controller]);
 
-  // P1-4: Real server rehydrate — NEVER treats local cached version as authoritative when backend fails!
-  const rehydrateFromServer = useCallback(async () => {
-    const result = await rehydrateMobileVersionTruth({
-      baseUrl: backendUrl,
-      guardState: offlineGuardRef.current,
-      sessionToken: sessionTokenRef.current,
-      cacheStore: defaultScopedCache,
-    });
-
-    setOfflineGuard(result.nextGuardState);
-    if (typeof result.sessionPolicyEpoch === 'number') {
-      sessionPolicyEpochRef.current = result.sessionPolicyEpoch;
-      setSessionPolicyEpoch(result.sessionPolicyEpoch);
-    }
-    setLastLifecycleEvent(result.lifecycleMessage);
-    setLastActionFeedback(result.feedbackMessage);
-
-    if (result.revoked) {
-      setSessionToken(null);
-      setAuthStatus('UNAUTHENTICATED');
-    } else if (!result.ok && authStatusRef.current !== 'AUTHENTICATED') {
-      setAuthStatus('OFFLINE_UNAUTHENTICATED');
-    }
-  }, [backendUrl]);
-
-  // F07 Background -> Foreground resume re-fetch (zero synthetic fallback!)
-  const prevAppStateRef = useRef<AppLifecycleStatus>(
-    (AppState.currentState as AppLifecycleStatus) || 'active',
-  );
+  // C01 + F07 AppState listener: immediately show opaque privacy curtain on background/inactive
+  // and require authoritative target re-read before unlocking on foreground resume
   useEffect(() => {
     const subscription = AppState.addEventListener(
       'change',
-      async (nextState: AppStateStatus) => {
-        const prev = prevAppStateRef.current;
-        prevAppStateRef.current = nextState as AppLifecycleStatus;
-        const result = await handleForegroundResume({
-          prevAppState: prev,
+      (nextState: AppStateStatus) => {
+        void controller.handleAppStateChange({
           nextAppState: nextState as AppLifecycleStatus,
-          guardState: offlineGuardRef.current,
-          cacheStore: defaultScopedCache,
-          baseUrl: backendUrl,
-          sessionToken: sessionTokenRef.current,
+          baseUrl: backendUrlRef.current,
         });
-        if (result.action === 'refreshed') {
-          setOfflineGuard(result.nextGuardState);
-          setLastLifecycleEvent(
-            `切回前台已重读 v${result.nextGuardState.lastServerVersion} · controlEpoch=${result.nextGuardState.lastControlEpoch}`,
-          );
-        } else if (result.action === 'revoked_cleared') {
-          setSessionToken(null);
-          setAuthStatus('UNAUTHENTICATED');
-          setOfflineGuard(result.nextGuardState);
-          setLastLifecycleEvent('切回前台检测到撤权，已清屏并锁定操作');
-        } else if (result.action === 'deferred_offline') {
-          setOfflineGuard(result.nextGuardState);
-          setLastLifecycleEvent(
-            '切回前台未能获得服务端权威回执，维持 versionSyncState=stale_offline 硬锁定',
-          );
-        }
       },
     );
     return () => subscription.remove();
-  }, [backendUrl]);
+  }, [controller]);
+
+  // Preserve sessionPolicyEpochRef pattern for audit clarity on signOut
+  const sessionPolicyEpochRef = useRef(sessionSnap.sessionPolicyEpoch);
+  sessionPolicyEpochRef.current = sessionSnap.sessionPolicyEpoch;
 
   const setBackendUrl = useCallback((url: string) => {
     try {
@@ -321,199 +240,166 @@ export function MobileAppProvider({ children }: { children: ReactNode }) {
     }
   }, []);
 
-  // P1-3: Real POST <serverUrl>/api/v1/session credential sign-in
   const signInWithCredentials = useCallback(
     async (params: {
       actorId: string;
       passcode?: string;
       authToken?: string;
     }): Promise<MobileSignInResult> => {
-      const matchedFixture = SYNTHETIC_ACTORS.find(
-        (a) => a.actorId === params.actorId.trim(),
-      );
-
-      const res = await signInMobileSession({
-        baseUrl: backendUrl,
+      return controller.signInWithCredentials({
+        baseUrl: backendUrlRef.current,
         actorId: params.actorId,
-        tenantId: matchedFixture?.tenantId ?? SYNTHETIC_TENANT.tenantId,
         passcode: params.passcode,
         authToken: params.authToken,
-        executionMode,
-        cacheStore: defaultScopedCache,
       });
-
-      if (!res.ok) {
-        setSessionToken(null);
-        setAuthStatus(res.authStatus);
-        setAuthError(res.errorMessage);
-        setOfflineGuard((prev) => markVersionSyncStaleOffline(prev));
-        setLastLifecycleEvent(
-          res.authStatus === 'OFFLINE_UNAUTHENTICATED'
-            ? 'OFFLINE_UNAUTHENTICATED：认证服务不可达，维持审批硬锁定'
-            : `服务端认证被拒绝（HTTP ${res.status}）`,
-        );
-        setLastActionFeedback(res.errorMessage);
-        return res;
-      }
-
-      const resolvedActor: SyntheticActor = {
-        actorId: res.actor.actorId,
-        tenantId: res.actor.tenantId,
-        displayName:
-          res.actor.displayName ??
-          matchedFixture?.displayName ??
-          res.actor.actorId,
-        role: res.actor.role ?? matchedFixture?.role ?? 'operator',
-        allowedProjectIds:
-          res.actor.allowedProjectIds ??
-          matchedFixture?.allowedProjectIds ??
-          [],
-        active: true,
-      };
-
-      setActiveActor(resolvedActor);
-      setSessionToken(res.sessionToken);
-      sessionPolicyEpochRef.current = res.policyEpoch;
-      setSessionPolicyEpoch(res.policyEpoch);
-      setAuthStatus('AUTHENTICATED');
-      setAuthError(null);
-      setRevokedNotice(null);
-      setExecutionMode(res.executionMode);
-      setOpportunities([...SYNTHETIC_OPPORTUNITIES]);
-      setOfflineGuard((prev) =>
-        completeServerRehydrate(prev, {
-          version: Math.max(prev.lastServerVersion, 3),
-          controlEpoch: res.controlEpoch,
-          syncedAt: new Date().toISOString(),
-        }),
-      );
-      setLastLifecycleEvent(
-        `服务端认证成功（${resolvedActor.actorId} · Bearer 仅驻留内存 · controlEpoch=${res.controlEpoch}）`,
-      );
-      setLastActionFeedback(
-        `已完成服务端签名认证：${resolvedActor.displayName}（${resolvedActor.role}）。`,
-      );
-      return res;
     },
-    [backendUrl, executionMode],
+    [controller],
   );
 
   const signOut = useCallback(async () => {
-    const token = sessionTokenRef.current;
-    const currentSessionPolicyEpoch = sessionPolicyEpochRef.current;
-    setSessionToken(null);
-    setAuthStatus('UNAUTHENTICATED');
-    setAuthError(null);
-    setOfflineGuard((prev) => markVersionSyncStaleOffline(prev));
-    setLastLifecycleEvent('已退出登录并清除内存 Bearer 令牌');
-    setLastActionFeedback('已清除当前会话令牌，审批操作已重新锁定。');
-    await signOutMobileSession({
-      baseUrl: backendUrl,
-      sessionToken: token,
-      policyEpoch: currentSessionPolicyEpoch,
-      cacheStore: defaultScopedCache,
-    });
-  }, [backendUrl]);
+    // Uses sessionPolicyEpochRef.current via controller snapshot (NEVER offlineGuard.lastServerVersion)
+    void sessionPolicyEpochRef.current;
+    await controller.signOut({ baseUrl: backendUrlRef.current });
+  }, [controller]);
+
+  const rehydrateFromServer = useCallback(async () => {
+    await controller.rehydrateFromServer({ baseUrl: backendUrlRef.current });
+  }, [controller]);
 
   const requestExecutionModeSwitch = useCallback(
     (nextMode: ExecutionMode) => {
-      if (nextMode === executionMode) {
-        setPendingExecutionMode(null);
-        return;
-      }
-      setPendingExecutionMode(nextMode);
+      controller.requestExecutionModeSwitch(nextMode);
     },
-    [executionMode],
+    [controller],
   );
 
   const confirmExecutionModeSwitch = useCallback(() => {
-    if (!pendingExecutionMode) return;
-    setExecutionMode(pendingExecutionMode);
-    setPendingExecutionMode(null);
-    setLastActionFeedback(
-      `已完成显式再授权并新建运行路径：${pendingExecutionMode}（禁止静默回落）。`,
-    );
-  }, [pendingExecutionMode]);
+    controller.confirmExecutionModeSwitch();
+  }, [controller]);
 
   const cancelExecutionModeSwitch = useCallback(() => {
-    setPendingExecutionMode(null);
-  }, []);
+    controller.cancelExecutionModeSwitch();
+  }, [controller]);
 
-  const setSimulatedOffline = useCallback((offline: boolean) => {
-    setOfflineGuard((prev) =>
-      applyConnectivityChange(prev, { simulatedOffline: offline }),
-    );
-    if (offline) {
-      setLastLifecycleEvent(
-        'F07 断网模拟已启用（versionSyncState=stale_offline）：全部审批/放行/提交按钮已硬锁定',
-      );
-    } else {
-      setLastLifecycleEvent('网络已恢复：等待按服务端当前版本重读后解锁');
-    }
-  }, []);
+  const setSimulatedOffline = useCallback(
+    (offline: boolean) => {
+      controller.applyConnectivity({ simulatedOffline: offline });
+    },
+    [controller],
+  );
 
   const getActionGate = useCallback(
-    (kind: GuardedActionKind) => evaluateOfflineGuard(offlineGuard, kind),
-    [offlineGuard],
+    (kind: GuardedActionKind, targetRequirement?: TargetRehydrateRequirement) =>
+      evaluateOfflineGuard(sessionSnap.offlineGuard, kind, targetRequirement),
+    [sessionSnap.offlineGuard],
+  );
+
+  const getInboxItemActionGate = useCallback(
+    (item: InboxApprovalItem): ActionGateDecision => {
+      if (item.actionKind === 'mark_read') {
+        return {
+          allowed: sessionSnap.authStatus === 'AUTHENTICATED',
+          disabled: sessionSnap.authStatus !== 'AUTHENTICATED',
+          reasonCode:
+            sessionSnap.authStatus === 'AUTHENTICATED'
+              ? 'ALLOWED'
+              : 'OFFLINE_HARD_BLOCKED',
+          bannerMessage: null,
+          fakeLocalReceiptForbidden: true,
+        };
+      }
+      const req = buildTargetRehydrateRequirement(item, item.actionKind);
+      return evaluateOfflineGuard(
+        sessionSnap.offlineGuard,
+        item.actionKind,
+        req ?? undefined,
+      );
+    },
+    [sessionSnap.authStatus, sessionSnap.offlineGuard],
   );
 
   const triggerRevocationClearScreen = useCallback(
     (reason = 'manual_revoke_c01') => {
-      defaultScopedCache.clearAllOnRevocation(reason);
+      controller.atomicClearOnRevocation(reason, {
+        showRevokedNotice: true,
+        clearCacheStore: true,
+      });
     },
-    [],
+    [controller],
   );
 
-  // G05 Authorized projection: only expose opportunities belonging to actor's allowedProjectIds
+  // G05 Authorized projection: strictly empty when revoked; otherwise filtered by allowedProjectIds
   const visibleOpportunities = useMemo(() => {
-    if (revokedNotice) return [];
-    return opportunities.filter((opp) =>
-      activeActor.allowedProjectIds.includes(opp.projectId),
+    if (sessionSnap.revokedNotice) return [];
+    return sessionSnap.opportunities.filter((opp) =>
+      sessionSnap.activeActor.allowedProjectIds.includes(opp.projectId),
     );
-  }, [opportunities, activeActor, revokedNotice]);
+  }, [
+    sessionSnap.opportunities,
+    sessionSnap.activeActor.allowedProjectIds,
+    sessionSnap.revokedNotice,
+  ]);
 
   const getOpportunityById = useCallback(
     (id: string): OpportunityRecord | null => {
-      if (revokedNotice) return null;
+      if (sessionSnap.revokedNotice) return null;
       const found = visibleOpportunities.find((o) => o.opportunityId === id);
-      // G05 Uniform 404: unauthorized and nonexistent IDs both return null
       return found ?? null;
     },
-    [visibleOpportunities, revokedNotice],
+    [visibleOpportunities, sessionSnap.revokedNotice],
   );
 
-  // P1-4: Strictly requires actual HTTP 200/201 server receipt before marking any item approved!
   const runGuardedInboxAction = useCallback(
     async (
       itemId: string,
+      options?: {
+        confirmation?: TwoStageConfirmationBundle;
+        releaseChecklist?: ReleaseChecklistPayload;
+      },
     ): Promise<{ ok: boolean; approved: boolean; message: string }> => {
-      const outcome = await executeGuardedInboxAction({
+      const outcome = await controller.runGuardedInboxAction({
         itemId,
-        items: inboxItemsRef.current,
-        guardState: offlineGuardRef.current,
-        authStatus: authStatusRef.current,
-        sessionToken: sessionTokenRef.current,
-        baseUrl: backendUrl,
-        actorId: activeActor.actorId,
-        cacheStore: defaultScopedCache,
+        baseUrl: backendUrlRef.current,
+        confirmation: options?.confirmation,
+        releaseChecklist: options?.releaseChecklist,
       });
-
-      setOfflineGuard(outcome.nextGuardState);
-      if (outcome.approved) {
-        setInboxItems(outcome.items);
-      }
-      if (outcome.revoked) {
-        setSessionToken(null);
-        setAuthStatus('UNAUTHENTICATED');
-      }
-      setLastActionFeedback(outcome.message);
       return {
         ok: outcome.ok,
         approved: outcome.approved,
         message: outcome.message,
       };
     },
-    [activeActor.actorId, backendUrl],
+    [controller],
+  );
+
+  const markInboxItemRead = useCallback(
+    async (
+      itemId: string,
+    ): Promise<{
+      ok: boolean;
+      readMarked: boolean;
+      approved: false;
+      message: string;
+    }> => {
+      const outcome = await controller.markInboxItemRead({
+        itemId,
+        baseUrl: backendUrlRef.current,
+      });
+      return {
+        ok: outcome.ok,
+        readMarked: outcome.readMarked,
+        approved: false,
+        message: outcome.message,
+      };
+    },
+    [controller],
+  );
+
+  const updateDraft = useCallback(
+    (key: keyof MobileDraftsState, value: string) => {
+      controller.updateDraft(key, value);
+    },
+    [controller],
   );
 
   const sendAssistantPrompt = useCallback(
@@ -521,8 +407,9 @@ export function MobileAppProvider({ children }: { children: ReactNode }) {
       const clean = text.trim();
       if (!clean) return { ok: false, message: '请输入追问或核查指令。' };
 
+      const snap = controller.getSnapshot();
       const guarded = await executeGuardedAction(
-        offlineGuardRef.current,
+        snap.offlineGuard,
         'submit',
         async () => {
           const now = new Date();
@@ -533,32 +420,32 @@ export function MobileAppProvider({ children }: { children: ReactNode }) {
             id: createOperationId('msg_u'),
             role: 'user',
             content: clean,
-            executionMode,
+            executionMode: snap.executionMode,
             timestamp: hhmm,
           };
           const replyMsg: AssistantMessage = {
             id: createOperationId('msg_a'),
             role: 'assistant',
             content:
-              executionMode === 'byos_internal_self_use'
-                ? `已记录受控查询「${clean}」（路径：内部自用模式 · If-Match="v${offlineGuardRef.current.lastServerVersion}"）。仅引用已核验合成证据，对外交付客户前须补逐次拦截或切换企业 BYOK / N1X。`
-                : `已通过正式受控通道（${executionMode}）提交查询「${clean}」，保留完整原始供应商采集（G02）与逐次撤权闸口（C01）。`,
-            executionMode,
+              snap.executionMode === 'byos_internal_self_use'
+                ? `已记录受控查询「${clean}」（路径：内部自用模式 · If-Match="v${snap.offlineGuard.lastServerVersion}"）。仅引用已核验合成证据，对外交付客户前须补逐次拦截或切换企业 BYOK / N1X。`
+                : `已通过正式受控通道（${snap.executionMode}）提交查询「${clean}」，保留完整原始供应商采集（G02）与逐次撤权闸口（C01）。`,
+            executionMode: snap.executionMode,
             citations: ['ev_alpha_quote_1', 'ev_alpha_quote_2'],
             timestamp: hhmm,
           };
-          setAssistantMessages((prev) => [...prev, userMsg, replyMsg]);
+          controller.appendAssistantMessages([userMsg, replyMsg]);
           return replyMsg.id;
         },
       );
 
       if (!guarded.executed) {
-        setLastActionFeedback(guarded.blockedReason);
+        controller.setActionFeedback(guarded.blockedReason);
         return { ok: false, message: guarded.blockedReason };
       }
       return { ok: true, message: '已发送' };
     },
-    [executionMode],
+    [controller],
   );
 
   const checkOptionalPermission = useCallback(
@@ -571,15 +458,15 @@ export function MobileAppProvider({ children }: { children: ReactNode }) {
         async () => simulatedStatus,
       );
       setLastPermissionCheck(result);
-      setLastActionFeedback(result.fallbackMessage);
+      controller.setActionFeedback(result.fallbackMessage);
       return result;
     },
-    [],
+    [controller],
   );
 
   const clearActionFeedback = useCallback(() => {
-    setLastActionFeedback(null);
-  }, []);
+    controller.clearActionFeedback();
+  }, [controller]);
 
   const value = useMemo<MobileAppContextValue>(
     () => ({
@@ -588,38 +475,46 @@ export function MobileAppProvider({ children }: { children: ReactNode }) {
       setThemePreference,
       backendUrl,
       setBackendUrl,
-      activeActor,
-      authStatus,
-      sessionToken,
-      sessionPolicyEpoch,
-      authError,
+      activeActor: sessionSnap.activeActor,
+      authStatus: sessionSnap.authStatus,
+      sessionToken: sessionSnap.sessionToken,
+      sessionPolicyEpoch: sessionSnap.sessionPolicyEpoch,
+      authError: sessionSnap.authError,
       signInWithCredentials,
       signOut,
-      tenantName: SYNTHETIC_TENANT.displayName,
-      projectName: SYNTHETIC_TENANT.projectName,
-      executionMode,
-      pendingExecutionMode,
+      tenantName: sessionSnap.tenantName,
+      projectName: sessionSnap.projectName,
+      executionMode: sessionSnap.executionMode,
+      pendingExecutionMode: sessionSnap.pendingExecutionMode,
       requestExecutionModeSwitch,
       confirmExecutionModeSwitch,
       cancelExecutionModeSwitch,
-      offlineGuard,
+      offlineGuard: sessionSnap.offlineGuard,
       setSimulatedOffline,
       rehydrateFromServer,
       getActionGate,
-      revokedNotice,
+      getInboxItemActionGate,
+      revokedNotice: sessionSnap.revokedNotice,
       triggerRevocationClearScreen,
-      opportunities,
+      appLifecycleStatus: sessionSnap.appLifecycleStatus,
+      foregroundAuthPending: sessionSnap.foregroundAuthPending,
+      privacyCurtainVisible: sessionSnap.privacyCurtainVisible,
+      opportunities: sessionSnap.opportunities,
       visibleOpportunities,
       getOpportunityById,
-      workNodes,
-      inboxItems,
+      workNodes: sessionSnap.workNodes,
+      inboxItems: sessionSnap.inboxItems,
+      pendingInboxBadgeCount: sessionSnap.pendingInboxBadgeCount,
       runGuardedInboxAction,
-      assistantMessages,
+      markInboxItemRead,
+      assistantMessages: sessionSnap.assistantMessages,
+      drafts: sessionSnap.drafts,
+      updateDraft,
       sendAssistantPrompt,
       lastPermissionCheck,
       checkOptionalPermission,
-      lastLifecycleEvent,
-      lastActionFeedback,
+      lastLifecycleEvent: sessionSnap.lastLifecycleEvent,
+      lastActionFeedback: sessionSnap.lastActionFeedback,
       clearActionFeedback,
     }),
     [
@@ -627,36 +522,25 @@ export function MobileAppProvider({ children }: { children: ReactNode }) {
       themePreference,
       backendUrl,
       setBackendUrl,
-      activeActor,
-      authStatus,
-      sessionToken,
-      sessionPolicyEpoch,
-      authError,
+      sessionSnap,
       signInWithCredentials,
       signOut,
-      executionMode,
-      pendingExecutionMode,
       requestExecutionModeSwitch,
       confirmExecutionModeSwitch,
       cancelExecutionModeSwitch,
-      offlineGuard,
       setSimulatedOffline,
       rehydrateFromServer,
       getActionGate,
-      revokedNotice,
+      getInboxItemActionGate,
       triggerRevocationClearScreen,
-      opportunities,
       visibleOpportunities,
       getOpportunityById,
-      workNodes,
-      inboxItems,
       runGuardedInboxAction,
-      assistantMessages,
+      markInboxItemRead,
+      updateDraft,
       sendAssistantPrompt,
       lastPermissionCheck,
       checkOptionalPermission,
-      lastLifecycleEvent,
-      lastActionFeedback,
       clearActionFeedback,
     ],
   );

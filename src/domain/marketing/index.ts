@@ -21,4 +21,5 @@ export {
   type RedraftDeliverableResult,
   type ReturnForRevisionInput,
   type ReturnForRevisionResult,
+  type ServerApprovalReceipt,
 } from './onepager-service';

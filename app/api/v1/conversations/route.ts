@@ -11,11 +11,14 @@ import {
   buildDefaultMeta,
   computeCanonicalParamsHash,
   createRequestId,
+  ensureCoreStateHydratedFromPg,
   extractIdempotencyKey,
   extractOperationId,
   getRuntimeState,
+  mapCorePersistenceErrorToResponse,
   requireAuthContext,
   uniformNotFoundResponse,
+  withCorePersistenceTransaction,
 } from '@/http';
 import { idempotencyKeyRequiredResponse } from '@/http/errors';
 
@@ -35,6 +38,13 @@ const CreateConversationBodySchema = z.object({
 export async function GET(request: Request) {
   const requestId = createRequestId(request);
   const runtime = getRuntimeState();
+  try {
+    await ensureCoreStateHydratedFromPg(runtime);
+  } catch (err) {
+    const mapped = mapCorePersistenceErrorToResponse(err, requestId);
+    if (mapped) return mapped;
+    throw err;
+  }
   const auth = requireAuthContext(request, requestId, runtime);
   if (!auth.ok) return auth.response;
 
@@ -65,6 +75,13 @@ export async function GET(request: Request) {
 export async function POST(request: Request) {
   const requestId = createRequestId(request);
   const runtime = getRuntimeState();
+  try {
+    await ensureCoreStateHydratedFromPg(runtime);
+  } catch (err) {
+    const mapped = mapCorePersistenceErrorToResponse(err, requestId);
+    if (mapped) return mapped;
+    throw err;
+  }
   const auth = requireAuthContext(request, requestId, runtime);
   if (!auth.ok) return auth.response;
 
@@ -215,7 +232,8 @@ export async function POST(request: Request) {
   });
 
   try {
-    // P0-A + D06: Persists audit BEFORE inserting into memory and re-checks access/revocation/abort AFTER await!
+    // Consensus P1-B (Codex B5 + Grok P1-2): Stage thread WITHOUT inserting into live `threads`
+    // Map until PG18 COMMIT succeeds (zero uncommitted visibility during paused INSERT or 503)!
     const created = await runtime.conversations.createConversationAsync({
       tenantId: actor.tenantId,
       projectId,
@@ -232,6 +250,7 @@ export async function POST(request: Request) {
       sessionId: activeSession.session.sessionId,
       abortSignal: request.signal,
       boundRevocationCheckSync: boundGuard.checkSync,
+      stageOnly: true,
     });
 
     if (!runtime.canAccessConversation(actor.actorId, created.thread)) {
@@ -259,20 +278,77 @@ export async function POST(request: Request) {
     });
 
     const clonedBody = (await response.clone().json()) as Record<string, unknown>;
-    runtime.recordIdempotency({
+    const idemRec = {
       tenantId: actor.tenantId,
       actorId: actor.actorId,
       scope,
       idempotencyKey,
       operationId,
       paramsHash,
-      outcomeStatus: 'completed',
+      outcomeStatus: 'completed' as const,
       status: 201,
       body: clonedBody,
       etagVersion: created.thread.version,
       createdAt: new Date().toISOString(),
-    });
+    };
 
+    // Grok P1-2: Single PG18 transaction for conversation create + idempotency!
+    let pgReplayBody: Record<string, unknown> | null = null;
+    let pgReplayStatus = 201;
+    let pgReplayEtag: number | undefined;
+    try {
+      await withCorePersistenceTransaction(runtime, async (tx) => {
+        const pgRes = await tx.reserveIdempotencyInFlight({
+          tenantId: actor.tenantId,
+          actorId: actor.actorId,
+          scope,
+          idempotencyKey,
+          operationId,
+          paramsHash,
+          createdAt: idemRec.createdAt,
+        });
+        if (pgRes.kind === 'replay') {
+          pgReplayBody = pgRes.record.body;
+          pgReplayStatus = pgRes.record.status;
+          pgReplayEtag = pgRes.record.etagVersion;
+          return;
+        }
+        await tx.upsertConversation(created.thread, { isCreate: true });
+        await tx.finalizeIdempotency(idemRec);
+      });
+    } catch (pgErr) {
+      runtime.conversations.removeThreadIfUncommitted(
+        created.thread.conversationId,
+      );
+      releaseInFlight();
+      const mapped = mapCorePersistenceErrorToResponse(
+        pgErr,
+        requestId,
+        operationId,
+      );
+      if (mapped) return mapped;
+      throw pgErr;
+    }
+
+    if (pgReplayBody !== null) {
+      runtime.conversations.removeThreadIfUncommitted(
+        created.thread.conversationId,
+      );
+      releaseInFlight();
+      return NextResponse.json(pgReplayBody, {
+        status: pgReplayStatus,
+        headers: {
+          'Cache-Control': 'no-store',
+          'X-Idempotency-Replayed': 'true',
+          'x-request-id': requestId,
+          ...(pgReplayEtag !== undefined ? { ETag: `"v${pgReplayEtag}"` } : {}),
+        },
+      });
+    }
+
+    // Publish staged thread into live `threads` Map ONLY AFTER PG18 COMMIT succeeded!
+    runtime.conversations.publishThread(created.thread);
+    runtime.recordIdempotency(idemRec);
     return response;
   } catch (err) {
     releaseInFlight();

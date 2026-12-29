@@ -1,7 +1,13 @@
 'use client';
 
 import Link from 'next/link';
-import { useEffect, useMemo, useState, type ChangeEvent } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useState,
+  type ChangeEvent,
+} from 'react';
 import {
   Ban,
   Bot,
@@ -14,8 +20,11 @@ import {
   Home,
   Inbox,
   Lock,
+  Maximize2,
   Menu,
+  Minimize2,
   Moon,
+  RefreshCw,
   RotateCcw,
   ShieldAlert,
   ShieldCheck,
@@ -28,24 +37,49 @@ import {
   BottomBar,
   Button,
   Drawer,
+  FocusGuard,
   InspectorPane,
   InternalSelfUseBanner,
   StagePane,
 } from '@/ui/harness';
 import {
+  beginApprovalStage1,
+  completeApprovalStage2,
+  createClientIdempotencyKey,
+  fetchDeliverablesServerSnapshot,
+  isApprovalConfirmationReady,
+  requestServerDownloadReceipt,
+  requestServerJson,
+  submitDeliverableApproval,
+  submitExternalSendProbe,
+  submitGenerateDraftFromRelease,
+  submitIssueReleaseAndGenerateDraft,
+  submitOpportunityCascadeInvalidation,
+  submitRedraftDeliverable,
+  submitReturnDeliverableForRevision,
+  submitServerReopenVerification,
+  submitSupplementBuyerEvidence,
+  type ApprovalStageConfirmation,
+  type ClientFailure,
+} from './approval-client';
+import {
   buildCanonicalThreeFieldJson,
   computeBrowserSha256Hex,
   computeSectionDiffs,
-  renderOnePagerPreview,
   type DeliverableDraftView,
   type DeliverableOpportunityView,
   type DeliverablesInitialModel,
+  type ServerDownloadReceiptView,
+  type ServerReleaseView,
+  type ServerReopenVerificationView,
+  type ServerSessionActorView,
 } from './model';
 import styles from './deliverables.module.css';
 import { AnnotationsEngineeringPanel } from './AnnotationsEngineeringPanel';
 
 export interface DeliverablesWorkspaceProps {
   initialModel: DeliverablesInitialModel;
+  hasLiveSession?: boolean;
 }
 
 const NAV_ITEMS = [
@@ -70,7 +104,7 @@ const NAV_ITEMS = [
 const STATUS_LABEL_MAP: Record<DeliverableDraftView['status'], string> = {
   draft_pending_review: '待独立复核',
   returned_for_revision: '已退回修订',
-  approved_internal_only: '已内部核准',
+  approved_internal_only: '已落库核准',
   invalidated: '已失效（需重签）',
 };
 
@@ -86,21 +120,36 @@ const STATUS_TONE_MAP: Record<
 
 export function DeliverablesWorkspace({
   initialModel,
+  hasLiveSession = false,
 }: DeliverablesWorkspaceProps) {
   const [executionMode, setExecutionMode] = useState<ExecutionMode>(
     initialModel.initialExecutionMode,
   );
   const [pendingMode, setPendingMode] = useState<ExecutionMode | null>(null);
+  const [modeSubmitting, setModeSubmitting] = useState(false);
+  const [sessionPolicyEpoch, setSessionPolicyEpoch] = useState<number>(1);
+  const [controlEpoch, setControlEpoch] = useState<number>(1);
+  const [currentActor, setCurrentActor] =
+    useState<ServerSessionActorView | null>(null);
+  const [serverSynced, setServerSynced] = useState(false);
+  const [syncing, setSyncing] = useState(false);
+
   const [theme, setTheme] = useState<'light' | 'dark'>('light');
+  const [focusMode, setFocusMode] = useState(false);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [revoked, setRevoked] = useState(false);
 
   const [opportunities, setOpportunities] = useState<
     DeliverableOpportunityView[]
   >(initialModel.opportunities);
+  const [serverReleases, setServerReleases] = useState<ServerReleaseView[]>([]);
+  const [allServerDrafts, setAllServerDrafts] = useState<
+    DeliverableDraftView[]
+  >([]);
   const [selectedOppId, setSelectedOppId] = useState<string>(
     initialModel.opportunities[0]?.opportunityId ?? 'opp_alpha_001',
   );
+  const [selectedDraftId, setSelectedDraftId] = useState<string | null>(null);
 
   const currentOpp =
     opportunities.find((o) => o.opportunityId === selectedOppId) ??
@@ -122,29 +171,31 @@ export function DeliverablesWorkspace({
     '计算三字段摘要中...',
   );
 
-  // SME Separation of Duties state
+  // Separation of Duties & release two-stage confirmation state
   const [singlePersonMode, setSinglePersonMode] = useState(false);
   const [singlePersonOptInAt, setSinglePersonOptInAt] = useState<string | null>(
     null,
   );
-  const [stage1ConfirmedAt, setStage1ConfirmedAt] = useState<string | null>(
-    null,
-  );
-  const [stage2ConfirmedAt, setStage2ConfirmedAt] = useState<string | null>(
-    null,
-  );
+  const [releaseStage1At, setReleaseStage1At] = useState<string | null>(null);
+  const [releaseStage2At, setReleaseStage2At] = useState<string | null>(null);
 
-  // Release & Draft state
-  const [issuedReleaseId, setIssuedReleaseId] = useState<string | null>(
-    currentOpp.activeReleaseId,
-  );
-  const [releaseStatus, setReleaseStatus] = useState<
-    'active' | 'invalidated' | 'revoked' | 'expired'
-  >(currentOpp.activeReleaseStatus);
-  const [draftHistory, setDraftHistory] = useState<DeliverableDraftView[]>([]);
-  const [activeDraft, setActiveDraft] = useState<DeliverableDraftView | null>(
-    null,
-  );
+  // Deliverable internal approval two-stage confirmation state (non-skippable)
+  const [approveStage1, setApproveStage1] =
+    useState<ApprovalStageConfirmation | null>(null);
+  const [approveStage2, setApproveStage2] =
+    useState<ApprovalStageConfirmation | null>(null);
+  const [approvalSuccessReceipt, setApprovalSuccessReceipt] = useState<{
+    draftId: string;
+    version: number;
+    receiptId: string;
+    requestId: string | null;
+    approvedAt: string;
+  } | null>(null);
+  const [approvalError, setApprovalError] = useState<{
+    code: string;
+    status: number;
+    message: string;
+  } | null>(null);
 
   // Return-for-revision & redraft state
   const [returnReason, setReturnReason] = useState(
@@ -160,28 +211,170 @@ export function DeliverablesWorkspace({
     '已补充不含未实测性能指标与对外报价边界声明',
   );
 
-  // Download receipt & local reopen SHA-256 verification state
-  const [downloadReceipt, setDownloadReceipt] = useState<{
-    receiptId: string;
-    releasedSha256: string;
-    byteLength: number;
-    releasedAt: string;
-    contentUtf8: string;
-  } | null>(null);
-  const [reopenVerification, setReopenVerification] = useState<{
-    verified: boolean;
-    localSha256: string;
-    byteLength: number;
-    message: string;
-  } | null>(null);
+  // Server-backed download receipt & reopen SHA-256 verification state
+  const [downloadReceipt, setDownloadReceipt] =
+    useState<ServerDownloadReceiptView | null>(null);
+  const [reopenVerification, setReopenVerification] =
+    useState<ServerReopenVerificationView | null>(null);
 
-  // Feedback notices
+  // Action pending & feedback state
+  const [busyAction, setBusyAction] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<{
     tone: 'good' | 'warn' | 'bad' | 'info';
     text: string;
   } | null>(null);
   const [externalSendAlert, setExternalSendAlert] = useState<string | null>(
     null,
+  );
+
+  const releasesById = useMemo(
+    () => new Map(serverReleases.map((r) => [r.releaseId, r])),
+    [serverReleases],
+  );
+
+  const oppReleases = useMemo(
+    () =>
+      serverReleases.filter((r) => r.opportunityId === currentOpp.opportunityId),
+    [serverReleases, currentOpp.opportunityId],
+  );
+
+  const activeServerRelease = useMemo(
+    () =>
+      oppReleases.find((r) => r.status === 'active') ??
+      oppReleases[oppReleases.length - 1] ??
+      null,
+    [oppReleases],
+  );
+
+  const draftHistory = useMemo(
+    () =>
+      allServerDrafts
+        .filter((d) => d.opportunityId === currentOpp.opportunityId)
+        .sort(
+          (a, b) =>
+            a.version - b.version || a.updatedAt.localeCompare(b.updatedAt),
+        ),
+    [allServerDrafts, currentOpp.opportunityId],
+  );
+
+  const activeDraft = useMemo(() => {
+    if (draftHistory.length === 0) return null;
+    if (selectedDraftId) {
+      const matched = draftHistory.find((d) => d.draftId === selectedDraftId);
+      if (matched) return matched;
+    }
+    return draftHistory[draftHistory.length - 1] ?? null;
+  }, [draftHistory, selectedDraftId]);
+
+  const handleFailure = useCallback(
+    (failure: ClientFailure, target: 'general' | 'approval' = 'general') => {
+      if (failure.clearClientCache || failure.kind === 'revoked') {
+        defaultScopedCache.clearAllOnRevocation();
+        setRevoked(true);
+        setAllServerDrafts([]);
+        setServerReleases([]);
+        setDownloadReceipt(null);
+        setReopenVerification(null);
+        setApproveStage1(null);
+        setApproveStage2(null);
+        setApprovalSuccessReceipt(null);
+      }
+
+      const statusLabel = failure.status > 0 ? `HTTP ${failure.status}` : failure.code;
+      const fullMessage = `${statusLabel}（${failure.code}）：${failure.message}`;
+
+      if (target === 'approval') {
+        setApprovalSuccessReceipt(null);
+        setApprovalError({
+          code: failure.code,
+          status: failure.status,
+          message: fullMessage,
+        });
+        if (
+          failure.kind === 'conflict' ||
+          failure.kind === 'precondition' ||
+          failure.kind === 'gone'
+        ) {
+          setApproveStage1(null);
+          setApproveStage2(null);
+        }
+      }
+
+      setFeedback({
+        tone: 'bad',
+        text: fullMessage,
+      });
+    },
+    [],
+  );
+
+  const hydrateFromServer = useCallback(
+    async (opts?: {
+      preferOppId?: string;
+      preferDraftId?: string;
+      silent?: boolean;
+    }): Promise<boolean> => {
+      setSyncing(true);
+      try {
+        const snap = await fetchDeliverablesServerSnapshot();
+        if (!snap.ok) {
+          if (!opts?.silent || snap.clearClientCache) {
+            handleFailure(snap);
+          }
+          return false;
+        }
+
+        const data = snap.data;
+        setCurrentActor(data.actor);
+        setExecutionMode(data.executionMode);
+        setSessionPolicyEpoch(data.sessionPolicyEpoch);
+        setControlEpoch(data.controlEpoch);
+        setServerReleases(data.releases);
+        setAllServerDrafts(data.drafts);
+        setServerSynced(true);
+
+        if (data.actor.role === 'sme_owner') {
+          setSinglePersonMode((prev) => {
+            if (!prev) {
+              setSinglePersonOptInAt(new Date().toISOString());
+            }
+            return true;
+          });
+        }
+
+        if (data.opportunities.length > 0) {
+          setOpportunities(data.opportunities);
+          const targetOppId = opts?.preferOppId ?? selectedOppId;
+          const nextOpp =
+            data.opportunities.find((o) => o.opportunityId === targetOppId) ??
+            data.opportunities[0]!;
+          setSelectedOppId(nextOpp.opportunityId);
+          setServiceName(nextOpp.defaultServiceName);
+          setRequiredInputsText(nextOpp.defaultRequiredInputs.join('\n'));
+          setDeliverableScope(nextOpp.defaultDeliverableScope);
+
+          const oppDrafts = data.drafts.filter(
+            (d) => d.opportunityId === nextOpp.opportunityId,
+          );
+          if (opts?.preferDraftId) {
+            setSelectedDraftId(opts.preferDraftId);
+          } else if (
+            selectedDraftId &&
+            oppDrafts.some((d) => d.draftId === selectedDraftId)
+          ) {
+            setSelectedDraftId(selectedDraftId);
+          } else {
+            setSelectedDraftId(
+              oppDrafts[oppDrafts.length - 1]?.draftId ?? null,
+            );
+          }
+        }
+        return true;
+      } finally {
+        setSyncing(false);
+      }
+    },
+    [handleFailure, selectedDraftId, selectedOppId],
   );
 
   useEffect(() => {
@@ -191,27 +384,49 @@ export function DeliverablesWorkspace({
   useEffect(() => {
     return defaultScopedCache.subscribeRevocation(() => {
       setRevoked(true);
-      setActiveDraft(null);
-      setDraftHistory([]);
+      setAllServerDrafts([]);
+      setServerReleases([]);
       setDownloadReceipt(null);
       setReopenVerification(null);
+      setApproveStage1(null);
+      setApproveStage2(null);
+      setApprovalSuccessReceipt(null);
     });
   }, []);
 
-  // Sync form fields when switching opportunities
+  useEffect(() => {
+    if (!hasLiveSession) return;
+    void hydrateFromServer({ silent: true });
+    // Run initial server hydration once on mount when session cookie exists
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [hasLiveSession]);
+
+  // Reset per-draft approval confirmations whenever active draft/version/digest changes
+  useEffect(() => {
+    setApproveStage1(null);
+    setApproveStage2(null);
+    setApprovalError(null);
+    setDownloadReceipt(null);
+    setReopenVerification(null);
+  }, [activeDraft?.draftId, activeDraft?.version, activeDraft?.renderedSha256]);
+
   const handleSelectOpportunity = (opp: DeliverableOpportunityView) => {
     setSelectedOppId(opp.opportunityId);
     setServiceName(opp.defaultServiceName);
     setRequiredInputsText(opp.defaultRequiredInputs.join('\n'));
     setDeliverableScope(opp.defaultDeliverableScope);
-    setIssuedReleaseId(opp.activeReleaseId);
-    setReleaseStatus(opp.activeReleaseStatus);
-    setActiveDraft(null);
-    setDraftHistory([]);
+    const oppDrafts = allServerDrafts.filter(
+      (d) => d.opportunityId === opp.opportunityId,
+    );
+    setSelectedDraftId(oppDrafts[oppDrafts.length - 1]?.draftId ?? null);
+    setReleaseStage1At(null);
+    setReleaseStage2At(null);
+    setApproveStage1(null);
+    setApproveStage2(null);
+    setApprovalSuccessReceipt(null);
+    setApprovalError(null);
     setDownloadReceipt(null);
     setReopenVerification(null);
-    setStage1ConfirmedAt(null);
-    setStage2ConfirmedAt(null);
     setFeedback(null);
   };
 
@@ -244,54 +459,60 @@ export function DeliverablesWorkspace({
   const handleToggleSinglePersonMode = (checked: boolean) => {
     setSinglePersonMode(checked);
     setSinglePersonOptInAt(checked ? new Date().toISOString() : null);
-    setStage1ConfirmedAt(null);
-    setStage2ConfirmedAt(null);
+    setReleaseStage1At(null);
+    setReleaseStage2At(null);
+    setApproveStage1(null);
+    setApproveStage2(null);
   };
 
-  const handleStage1Confirm = () => {
+  const handleReleaseStage1Confirm = () => {
     const now = new Date().toISOString();
-    setStage1ConfirmedAt(now);
-    setStage2ConfirmedAt(null);
+    setReleaseStage1At(now);
+    setReleaseStage2At(null);
     setFeedback({
       tone: 'info',
-      text: '已完成第一阶段确认，请复核摘要与有效期后执行第二阶段独立确认。',
+      text: '已完成放行第一阶段核认，请复核摘要与有效期后再执行第二阶段独立确认。',
     });
   };
 
-  const handleStage2Confirm = () => {
-    if (!stage1ConfirmedAt) {
+  const handleReleaseStage2Confirm = () => {
+    if (!releaseStage1At) {
       setFeedback({
         tone: 'warn',
-        text: '请先完成第一阶段确认，再按顺序执行第二阶段确认。',
+        text: '请先完成放行第一阶段确认，禁止跳步执行第二阶段确认。',
       });
       return;
     }
-    const stage1Ms = Date.parse(stage1ConfirmedAt);
-    const stage2Iso = new Date(Math.max(Date.now(), stage1Ms + 1000)).toISOString();
-    setStage2ConfirmedAt(stage2Iso);
+    const stage1Ms = Date.parse(releaseStage1At);
+    const stage2Iso = new Date(
+      Math.max(Date.now(), stage1Ms + 1000),
+    ).toISOString();
+    setReleaseStage2At(stage2Iso);
     setFeedback({
-      tone: 'good',
-      text: '已完成两阶段顺序独立确认，满足放行审批前提。',
+      tone: 'info',
+      text: '已完成放行两阶段顺序确认，现在可向服务端提交签发请求。',
     });
   };
 
-  const handleSupplementBuyerEvidence = () => {
-    setOpportunities((prev) =>
-      prev.map((opp) =>
-        opp.opportunityId === currentOpp.opportunityId
-          ? {
-              ...opp,
-              buyerVerified: true,
-              missingBlockingDescription: null,
-              evidenceVersion: opp.evidenceVersion + 1,
-            }
-          : opp,
-      ),
-    );
-    setFeedback({
-      tone: 'good',
-      text: '已补充买单人角色依据并完成商机复核，当前可逐项勾选三字段签发素材放行许可。',
-    });
+  const handleSupplementBuyerEvidence = async () => {
+    setBusyAction('supplement_evidence');
+    setFeedback(null);
+    try {
+      const res = await submitSupplementBuyerEvidence({
+        opportunity: currentOpp,
+      });
+      if (!res.ok) {
+        handleFailure(res);
+        return;
+      }
+      await hydrateFromServer({ preferOppId: currentOpp.opportunityId });
+      setFeedback({
+        tone: 'info',
+        text: res.data.message,
+      });
+    } finally {
+      setBusyAction(null);
+    }
   };
 
   const handleIssueReleaseAndRender = async () => {
@@ -316,220 +537,374 @@ export function DeliverablesWorkspace({
       return;
     }
 
-    if (singlePersonMode) {
-      if (!singlePersonOptInAt || !stage1ConfirmedAt || !stage2ConfirmedAt) {
-        setFeedback({
-          tone: 'warn',
-          text: '小微单人自审模式须先勾选显式开启，并依次完成第一阶段与第二阶段独立确认。',
-        });
-        return;
-      }
-      if (Date.parse(stage2ConfirmedAt) <= Date.parse(stage1ConfirmedAt)) {
-        setFeedback({
-          tone: 'bad',
-          text: '第二阶段确认时间必须严格晚于第一阶段确认时间。',
-        });
-        return;
-      }
+    if (!releaseStage1At || !releaseStage2At) {
+      setFeedback({
+        tone: 'warn',
+        text: '请依次完成放行第一阶段与第二阶段顺序确认，不可跳步签发许可。',
+      });
+      return;
     }
 
-    const newRelId = `rel_${currentOpp.opportunityId.replace(/^opp_/, '')}_v${currentOpp.evidenceVersion}_${Date.now().toString(36)}`;
-    const rendered = renderOnePagerPreview({
-      serviceName,
-      requiredInputs:
-        requiredInputsList.length > 0 ? requiredInputsList : ['脱敏台账摘要'],
-      deliverableScope,
-      releaseId: newRelId,
-      threeFieldDigest,
-      version: 1,
-    });
-    const renderedSha256 = await computeBrowserSha256Hex(rendered.markdown);
-    const now = new Date().toISOString();
+    if (Date.parse(releaseStage2At) <= Date.parse(releaseStage1At)) {
+      setFeedback({
+        tone: 'bad',
+        text: '第二阶段确认时间必须严格晚于第一阶段确认时间。',
+      });
+      return;
+    }
 
-    const draftV1: DeliverableDraftView = {
-      draftId: `drf_${currentOpp.opportunityId.replace(/^opp_/, '')}_v1_${Date.now().toString(36)}`,
-      opportunityId: currentOpp.opportunityId,
-      releaseId: newRelId,
-      artifactId: `art_${currentOpp.opportunityId.replace(/^opp_/, '')}_v1_${Date.now().toString(36)}`,
-      version: 1,
-      status: 'draft_pending_review',
-      title: rendered.title,
-      sections: rendered.sections,
-      markdown: rendered.markdown,
-      renderedSha256,
-      returnReason: null,
-      requiredChanges: [],
-      approverName: initialModel.approverName,
-      reviewerName: singlePersonMode
-        ? `${initialModel.approverName}（单人自审）`
-        : initialModel.reviewerName,
-      sodModeLabel: singlePersonMode ? '小微单人自审（已标记）' : '默认双人分权复核',
-      selfReviewMarker: singlePersonMode,
-      updatedAt: now,
+    const actor = currentActor ?? {
+      actorId: 'approver_a',
+      tenantId: 'tenant_synth_001',
+      displayName: initialModel.approverName,
+      role: 'opportunity_approver',
+      allowedProjectIds: [currentOpp.projectId],
     };
 
-    setIssuedReleaseId(newRelId);
-    setReleaseStatus('active');
-    setDraftHistory([draftV1]);
-    setActiveDraft(draftV1);
-    setDownloadReceipt(null);
-    setReopenVerification(null);
-    setOpportunities((prev) =>
-      prev.map((opp) =>
-        opp.opportunityId === currentOpp.opportunityId
-          ? {
-              ...opp,
-              activeReleaseId: newRelId,
-              activeReleaseStatus: 'active',
-              activeArtifactId: draftV1.artifactId,
-              activeArtifactStatus: 'draft_pending_review',
-            }
-          : opp,
-      ),
-    );
-    setFeedback({
-      tone: 'good',
-      text: `已签发摘要绑定许可 ${newRelId} 并生成品牌单页 v1（仅依据三字段渲染，进入待独立复核）。`,
-    });
+    setBusyAction('issue_release');
+    setFeedback(null);
+    try {
+      const res = await submitIssueReleaseAndGenerateDraft({
+        opportunity: currentOpp,
+        currentActor: actor,
+        reviewerActorId: singlePersonMode ? actor.actorId : 'reviewer_b',
+        expectedControlEpoch: currentOpp.controlEpoch ?? controlEpoch,
+        fields: {
+          serviceName: serviceName.trim() || currentOpp.defaultServiceName,
+          requiredInputs:
+            requiredInputsList.length > 0
+              ? requiredInputsList
+              : currentOpp.defaultRequiredInputs,
+          deliverableScope:
+            deliverableScope.trim() || currentOpp.defaultDeliverableScope,
+        },
+        checklist: {
+          serviceNameApproved: checkServiceName,
+          requiredInputsApproved: checkRequiredInputs,
+          deliverableScopeApproved: checkDeliverableScope,
+          expiresAtReviewed: checkExpiry,
+        },
+        singlePersonMode,
+        singlePersonOptInAt,
+        stage1ConfirmedAt: releaseStage1At,
+        stage2ConfirmedAt: releaseStage2At,
+      });
+
+      if (!res.ok) {
+        handleFailure(res);
+        return;
+      }
+
+      setReleaseStage1At(null);
+      setReleaseStage2At(null);
+      const synced = await hydrateFromServer({
+        preferOppId: currentOpp.opportunityId,
+        preferDraftId: res.data.draft.draftId,
+      });
+      if (!synced) return;
+
+      setFeedback({
+        tone: 'good',
+        text: `服务端已签发摘要绑定许可 ${res.data.release.releaseId} 并落库生成品牌单页 v${res.data.draft.version}（草稿 ${res.data.draft.draftId}，进入待独立复核）。`,
+      });
+    } finally {
+      setBusyAction(null);
+    }
   };
 
-  const handleReturnForRevision = () => {
+  const handleGenerateDraftFromActiveRelease = async () => {
+    if (!activeServerRelease || activeServerRelease.status !== 'active') {
+      setFeedback({
+        tone: 'warn',
+        text: '当前商机无有效放行许可，请先签发新的放行许可。',
+      });
+      return;
+    }
+
+    setBusyAction('generate_draft');
+    setFeedback(null);
+    try {
+      const res = await submitGenerateDraftFromRelease({
+        release: activeServerRelease,
+        requestedByActorId: currentActor?.actorId ?? 'reviewer_b',
+      });
+      if (!res.ok) {
+        handleFailure(res);
+        return;
+      }
+
+      const synced = await hydrateFromServer({
+        preferOppId: currentOpp.opportunityId,
+        preferDraftId: res.data.draftId,
+      });
+      if (!synced) return;
+
+      setFeedback({
+        tone: 'good',
+        text: `服务端已基于有效许可 ${activeServerRelease.releaseId} 落库生成新草稿 ${res.data.draftId}（v${res.data.version}，待独立复核）。`,
+      });
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleReturnForRevision = async () => {
     if (!activeDraft || activeDraft.status === 'invalidated') return;
     if (returnReason.trim().length < 4) {
       setFeedback({ tone: 'warn', text: '退回修订必须填写明确的退回原因。' });
       return;
     }
-    const updated: DeliverableDraftView = {
-      ...activeDraft,
-      status: 'returned_for_revision',
-      returnReason: returnReason.trim(),
-      requiredChanges: [revisionNote.trim() || '补充内部审阅与边界声明'],
-      updatedAt: new Date().toISOString(),
-    };
-    setActiveDraft(updated);
-    setDraftHistory((prev) =>
-      prev.map((d) => (d.draftId === updated.draftId ? updated : d)),
-    );
-    setDownloadReceipt(null);
-    setFeedback({
-      tone: 'warn',
-      text: `已退回 v${updated.version} 修订；该旧版本下载已禁止，请选择受控修订意图重新起稿。`,
-    });
+
+    setBusyAction('return_revision');
+    setFeedback(null);
+    try {
+      const res = await submitReturnDeliverableForRevision({
+        draft: activeDraft,
+        returnReason: returnReason.trim(),
+        requiredChanges: [revisionNote.trim() || '补充内部审阅与边界声明'],
+        releasesById,
+      });
+      if (!res.ok) {
+        handleFailure(res);
+        return;
+      }
+
+      await hydrateFromServer({
+        preferOppId: currentOpp.opportunityId,
+        preferDraftId: res.data.draftId,
+      });
+      setDownloadReceipt(null);
+      setApprovalSuccessReceipt(null);
+      setFeedback({
+        tone: 'warn',
+        text: `服务端已将 v${res.data.version} 退回修订；该版本下载已禁止，请选择受控修订意图重新起稿。`,
+      });
+    } finally {
+      setBusyAction(null);
+    }
   };
 
   const handleRedraftNextVersion = async () => {
     if (!activeDraft || activeDraft.status !== 'returned_for_revision') return;
-    const nextVersion = activeDraft.version + 1;
-    const rendered = renderOnePagerPreview({
-      serviceName,
-      requiredInputs:
-        requiredInputsList.length > 0 ? requiredInputsList : ['脱敏台账摘要'],
-      deliverableScope,
-      releaseId: activeDraft.releaseId,
-      threeFieldDigest,
-      version: nextVersion,
-      revisionIntent,
-      revisionNote,
-    });
-    const renderedSha256 = await computeBrowserSha256Hex(rendered.markdown);
-    const nextDraft: DeliverableDraftView = {
-      ...activeDraft,
-      draftId: `drf_${currentOpp.opportunityId.replace(/^opp_/, '')}_v${nextVersion}_${Date.now().toString(36)}`,
-      artifactId: `art_${currentOpp.opportunityId.replace(/^opp_/, '')}_v${nextVersion}_${Date.now().toString(36)}`,
-      version: nextVersion,
-      status: 'draft_pending_review',
-      title: rendered.title,
-      sections: rendered.sections,
-      markdown: rendered.markdown,
-      renderedSha256,
-      updatedAt: new Date().toISOString(),
-    };
+    setBusyAction('redraft');
+    setFeedback(null);
+    try {
+      const res = await submitRedraftDeliverable({
+        draft: activeDraft,
+        revisionIntent,
+        revisionNote: revisionNote.trim(),
+        releasesById,
+      });
+      if (!res.ok) {
+        handleFailure(res);
+        return;
+      }
 
-    setDraftHistory((prev) => [...prev, nextDraft]);
-    setActiveDraft(nextDraft);
-    setDownloadReceipt(null);
-    setReopenVerification(null);
+      await hydrateFromServer({
+        preferOppId: currentOpp.opportunityId,
+        preferDraftId: res.data.draftId,
+      });
+      setDownloadReceipt(null);
+      setReopenVerification(null);
+      setApprovalSuccessReceipt(null);
+      setFeedback({
+        tone: 'info',
+        text: `服务端已落库生成修订版 v${res.data.version}（${res.data.draftId}），请对照差异后执行两阶段确认核准。`,
+      });
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleApproveStage1Click = () => {
+    if (!activeDraft || activeDraft.status !== 'draft_pending_review') return;
+    const step1 = beginApprovalStage1(activeDraft);
+    if (!step1) return;
+    setApproveStage1(step1);
+    setApproveStage2(null);
+    setApprovalError(null);
     setFeedback({
       tone: 'info',
-      text: `已生成修订版 v${nextVersion}，可下方对照版本差异并执行独立内部核准。`,
+      text: `已完成审批第一阶段核认（草稿 ${activeDraft.draftId} v${activeDraft.version}），请点击第二阶段确认解锁服务端落库提交。`,
     });
   };
 
-  const handleApproveInternalOnly = () => {
-    if (!activeDraft || activeDraft.status !== 'draft_pending_review') return;
-    const approved: DeliverableDraftView = {
-      ...activeDraft,
-      status: 'approved_internal_only',
-      updatedAt: new Date().toISOString(),
-    };
-    setActiveDraft(approved);
-    setDraftHistory((prev) =>
-      prev.map((d) => (d.draftId === approved.draftId ? approved : d)),
-    );
-    setOpportunities((prev) =>
-      prev.map((opp) =>
-        opp.opportunityId === currentOpp.opportunityId
-          ? { ...opp, activeArtifactStatus: 'approved_internal_only' }
-          : opp,
-      ),
-    );
-    setFeedback({
-      tone: 'good',
-      text: `已完成独立内部核准（v${approved.version}，仅限内部签收，零客户消息发出）。现在可放行下载并执行本地重开校验。`,
-    });
-  };
-
-  const handleDownloadAndIssueReceipt = () => {
-    if (!activeDraft || activeDraft.status !== 'approved_internal_only') {
+  const handleApproveStage2Click = () => {
+    if (!activeDraft || !approveStage1) {
       setFeedback({
-        tone: 'bad',
-        text: '仅已内部核准的最新有效版本允许放行下载；未核准、已退回或已失效版本不可下载。',
+        tone: 'warn',
+        text: '请先完成审批第一阶段核认，不可跳步执行第二阶段确认。',
       });
       return;
     }
-    const bytes = new TextEncoder().encode(activeDraft.markdown);
-    const receiptId = `rcpt_${Date.now().toString(36)}`;
-    setDownloadReceipt({
-      receiptId,
-      releasedSha256: activeDraft.renderedSha256,
-      byteLength: bytes.byteLength,
-      releasedAt: new Date().toISOString(),
-      contentUtf8: activeDraft.markdown,
-    });
-    setReopenVerification(null);
-
-    // Trigger browser file save download if available
-    if (typeof window !== 'undefined' && typeof Blob !== 'undefined') {
-      const blob = new Blob([bytes], { type: 'text/markdown;charset=utf-8' });
-      const url = URL.createObjectURL(blob);
-      const anchor = document.createElement('a');
-      anchor.href = url;
-      anchor.download = `${activeDraft.draftId}-v${activeDraft.version}.md`;
-      anchor.click();
-      URL.revokeObjectURL(url);
+    const step2 = completeApprovalStage2(activeDraft, approveStage1);
+    if (!step2) {
+      setFeedback({
+        tone: 'warn',
+        text: '第一阶段确认与当前草稿版本或摘要不一致，请重新执行第一阶段确认。',
+      });
+      setApproveStage1(null);
+      setApproveStage2(null);
+      return;
     }
-
+    setApproveStage2(step2);
+    setApprovalError(null);
     setFeedback({
       tone: 'info',
-      text: `已签发服务端放行回执 ${receiptId}。注意：服务端回执仅代表文件已放行，请重开本地文件核验 SHA-256 摘要。`,
+      text: `已完成审批两阶段顺序确认（草稿 v${activeDraft.version}），请点击提交服务端核准落库。`,
     });
+  };
+
+  const approvalReady = isApprovalConfirmationReady(
+    activeDraft,
+    approveStage1,
+    approveStage2,
+  );
+
+  const handleApproveInternalOnly = async () => {
+    if (!activeDraft || activeDraft.status !== 'draft_pending_review') return;
+    if (!approvalReady) {
+      setApprovalError({
+        code: 'TWO_STAGE_CONFIRMATION_REQUIRED',
+        status: 422,
+        message: '必须依次完成审批第一阶段与第二阶段显式确认（不可跳步）后方可提交服务端落库。',
+      });
+      return;
+    }
+
+    setBusyAction('approve');
+    setApprovalError(null);
+    setApprovalSuccessReceipt(null);
+    setFeedback(null);
+
+    const linkedRelease = releasesById.get(activeDraft.releaseId);
+    const releaseApproverActorId =
+      linkedRelease?.approverId ?? activeDraft.approverActorId ?? 'approver_a';
+    const actorId = currentActor?.actorId ?? 'reviewer_b';
+
+    try {
+      const res = await submitDeliverableApproval({
+        draft: activeDraft,
+        currentActorId: actorId,
+        releaseApproverActorId,
+        expectedControlEpoch: currentOpp.controlEpoch ?? controlEpoch,
+        singlePersonMode,
+        singlePersonOptInAt,
+        stage1: approveStage1,
+        stage2: approveStage2,
+        releasesById,
+      });
+
+      if (!res.ok) {
+        handleFailure(res, 'approval');
+        return;
+      }
+
+      // Sync full snapshot from server after authoritative single-draft re-read
+      const synced = await hydrateFromServer({
+        preferOppId: currentOpp.opportunityId,
+        preferDraftId: res.data.draft.draftId,
+      });
+      if (!synced) {
+        setApprovalError({
+          code: 'POST_APPROVAL_SNAPSHOT_SYNC_FAILED',
+          status: 0,
+          message: '服务端重读列表状态未完成，请点击重新拉取服务端状态核实落库结果。',
+        });
+        return;
+      }
+
+      setApproveStage1(null);
+      setApproveStage2(null);
+      setApprovalSuccessReceipt({
+        draftId: res.data.draft.draftId,
+        version: res.data.draft.version,
+        receiptId: res.data.receiptId,
+        requestId: res.data.requestId,
+        approvedAt: res.data.approvedAt,
+      });
+      setFeedback({
+        tone: 'good',
+        text: `已落库批准（v${res.data.draft.version}，服务端真实审批回执号 ${res.data.receiptId}，已重读服务端确认，仅限内部签收，零客户消息发出）。`,
+      });
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleDownloadAndIssueReceipt = async () => {
+    if (!activeDraft || activeDraft.status !== 'approved_internal_only') {
+      setFeedback({
+        tone: 'bad',
+        text: '仅已在服务端落库核准的最新有效版本允许放行下载；未核准、已退回或已失效版本不可下载。',
+      });
+      return;
+    }
+
+    setBusyAction('download');
+    setFeedback(null);
+    setDownloadReceipt(null);
+    setReopenVerification(null);
+
+    try {
+      const res = await requestServerDownloadReceipt({
+        artifactId: activeDraft.artifactId,
+        releaseId: activeDraft.releaseId,
+      });
+      if (!res.ok) {
+        handleFailure(res);
+        return;
+      }
+
+      setDownloadReceipt(res.data);
+
+      // Trigger browser file save download of exact server-returned bytes
+      if (typeof window !== 'undefined' && typeof Blob !== 'undefined') {
+        const bytes = new TextEncoder().encode(res.data.contentUtf8);
+        const blob = new Blob([bytes], {
+          type: 'text/markdown;charset=utf-8',
+        });
+        const url = URL.createObjectURL(blob);
+        const anchor = document.createElement('a');
+        anchor.href = url;
+        anchor.download = `${activeDraft.draftId}-v${activeDraft.version}.md`;
+        anchor.click();
+        URL.revokeObjectURL(url);
+      }
+
+      setFeedback({
+        tone: 'info',
+        text: `已签发服务端真实放行回执 ${res.data.receiptId}。注意：服务端回执仅代表文件已放行，请重开本地文件核验 SHA-256 摘要。`,
+      });
+    } finally {
+      setBusyAction(null);
+    }
   };
 
   const handleVerifyReopenedBytes = async (
     bytes: Uint8Array,
     label: string,
   ) => {
-    if (!downloadReceipt) return;
-    const localSha256 = await computeBrowserSha256Hex(bytes);
-    const verified = localSha256 === downloadReceipt.releasedSha256;
-    setReopenVerification({
-      verified,
-      localSha256,
-      byteLength: bytes.byteLength,
-      message: verified
-        ? `${label}：重开文件 SHA-256 与服务端放行摘要完全一致，本地保存核验通过。`
-        : `${label}：重开文件 SHA-256 与服务端放行摘要不一致，禁止标记为已安全保存！`,
-    });
+    if (!downloadReceipt || !activeDraft) return;
+    setBusyAction('verify_reopen');
+    setFeedback(null);
+    try {
+      const res = await submitServerReopenVerification({
+        artifactId: downloadReceipt.artifactId,
+        releaseId: downloadReceipt.releaseId,
+        serverReleaseReceiptId: downloadReceipt.receiptId,
+        reopenedBytes: bytes,
+        label,
+      });
+      if (!res.ok) {
+        handleFailure(res);
+        setReopenVerification(null);
+        return;
+      }
+      setReopenVerification(res.data);
+    } finally {
+      setBusyAction(null);
+    }
   };
 
   const handleLocalFileInput = async (e: ChangeEvent<HTMLInputElement>) => {
@@ -539,51 +914,103 @@ export function DeliverablesWorkspace({
     await handleVerifyReopenedBytes(new Uint8Array(buf), `文件 ${file.name}`);
   };
 
-  const handleInvalidateCurrentOpportunity = () => {
-    setReleaseStatus('invalidated');
-    if (activeDraft) {
-      const inv: DeliverableDraftView = {
-        ...activeDraft,
-        status: 'invalidated',
-        returnReason: '上游商机依据已换版，依赖许可、单页与导出链接已同步失效',
-        updatedAt: new Date().toISOString(),
-      };
-      setActiveDraft(inv);
-      setDraftHistory((prev) =>
-        prev.map((d) => ({ ...d, status: 'invalidated' })),
-      );
+  const handleInvalidateCurrentOpportunity = async () => {
+    setBusyAction('invalidate');
+    setFeedback(null);
+    try {
+      const res = await submitOpportunityCascadeInvalidation({
+        opportunity: currentOpp,
+        activeRelease: activeServerRelease,
+      });
+      if (!res.ok) {
+        handleFailure(res);
+        return;
+      }
+      setDownloadReceipt(null);
+      setReopenVerification(null);
+      setApprovalSuccessReceipt(null);
+      await hydrateFromServer({ preferOppId: currentOpp.opportunityId });
+      setFeedback({
+        tone: 'bad',
+        text: res.data.message,
+      });
+    } finally {
+      setBusyAction(null);
     }
-    setDownloadReceipt(null);
-    setReopenVerification(null);
-    setOpportunities((prev) =>
-      prev.map((opp) =>
-        opp.opportunityId === currentOpp.opportunityId
-          ? {
-              ...opp,
-              evidenceVersion: opp.evidenceVersion + 1,
-              policyEpoch: opp.policyEpoch + 1,
-              activeReleaseStatus: 'invalidated',
-              activeArtifactStatus: 'invalidated',
-            }
-          : opp,
-      ),
-    );
-    setFeedback({
-      tone: 'bad',
-      text: `已对「${currentOpp.title}」执行联动失效：相关放行许可、单页草稿与下载链接均已作废，其他商机保持完全有效。已保存本地副本无法远程追回，须手工处置。`,
-    });
   };
 
-  const handleAttemptExternalSend = () => {
+  const handleAttemptExternalSend = async () => {
+    if (activeDraft) {
+      const res = await submitExternalSendProbe({
+        draftId: activeDraft.draftId,
+      });
+      if (res.clearClientCache) {
+        defaultScopedCache.clearAllOnRevocation();
+        setRevoked(true);
+      }
+      setExternalSendAlert(res.blockedMessage);
+      return;
+    }
     setExternalSendAlert(
       '禁止外发（仅内部签收）：系统已拦截对外发送与自动分享请求，未向任何客户发送消息。',
     );
   };
 
+  const handleConfirmExecutionModeSwitch = async () => {
+    if (!pendingMode) return;
+    setModeSubmitting(true);
+    setFeedback(null);
+    try {
+      const res = await requestServerJson('/api/v1/session', {
+        method: 'POST',
+        ifMatchVersion: sessionPolicyEpoch,
+        idempotencyKey: createClientIdempotencyKey('mode_switch'),
+        body: {
+          action: 'switch_execution_mode',
+          executionMode: pendingMode,
+          reauthConfirmed: true,
+        },
+      });
+      if (!res.ok) {
+        handleFailure(res);
+        return;
+      }
+      const payload = res.json as {
+        ok?: boolean;
+        data?: {
+          executionMode?: ExecutionMode;
+          session?: { policyEpoch?: number; controlEpoch?: number };
+        };
+      };
+      if (!payload?.ok || !payload.data?.executionMode) {
+        setFeedback({
+          tone: 'bad',
+          text: '服务端再授权响应缺少运行路径确认字段，已保持原运行路径不变。',
+        });
+        return;
+      }
+      setExecutionMode(payload.data.executionMode);
+      if (typeof payload.data.session?.policyEpoch === 'number') {
+        setSessionPolicyEpoch(payload.data.session.policyEpoch);
+      }
+      if (typeof payload.data.session?.controlEpoch === 'number') {
+        setControlEpoch(payload.data.session.controlEpoch);
+      }
+      setPendingMode(null);
+      setFeedback({
+        tone: 'good',
+        text: `服务端已完成显式再授权并切换运行路径至 ${payload.data.executionMode}。`,
+      });
+    } finally {
+      setModeSubmitting(false);
+    }
+  };
+
+  const activeDraftIndex = activeDraft
+    ? draftHistory.findIndex((d) => d.draftId === activeDraft.draftId)
+    : -1;
   const previousDraftForDiff =
-    draftHistory.length >= 2
-      ? draftHistory[draftHistory.length - 2]!
-      : null;
+    activeDraftIndex > 0 ? draftHistory[activeDraftIndex - 1]! : null;
 
   const sectionDiffs = useMemo(() => {
     if (!previousDraftForDiff || !activeDraft) return null;
@@ -591,744 +1018,1044 @@ export function DeliverablesWorkspace({
     return computeSectionDiffs(previousDraftForDiff, activeDraft);
   }, [previousDraftForDiff, activeDraft]);
 
+  const effectiveReceiptId =
+    activeDraft?.status === 'approved_internal_only'
+      ? (activeDraft.approvalDecision?.receiptId ??
+          (approvalSuccessReceipt?.draftId === activeDraft.draftId
+            ? approvalSuccessReceipt.receiptId
+            : null))
+      : null;
+
   return (
-    <div className="orbit-shell" data-testid="deliverables-page">
-      {/* 1. Desktop Left Icon Rail */}
-      <nav className="rail" aria-label="主导航栏">
-        <Link href="/" aria-label="工作台首页">
-          <img src="/mark.svg" alt="OpcOrbit" className="logo" />
-        </Link>
-        {NAV_ITEMS.map((item) => {
-          const Icon = item.icon;
-          return (
-            <Link
-              key={item.href}
-              href={item.href}
-              className={`rail-item${item.active ? ' on' : ''}`}
-              aria-current={item.active ? 'page' : undefined}
-            >
-              <Icon size={18} strokeWidth={1.7} aria-hidden="true" />
-              <span>{item.label}</span>
-            </Link>
-          );
-        })}
-      </nav>
-
-      {/* 2. Desktop Secondary Tree */}
-      <aside className="tree" aria-label="交付件导航">
-        <div className="brand">
-          <span>交付件与放行</span>
-        </div>
-        <small className="caps">商机对照</small>
-        {opportunities.map((opp) => (
-          <button
-            key={opp.opportunityId}
-            type="button"
-            className={`nav${opp.opportunityId === currentOpp.opportunityId ? ' on' : ''}`}
-            onClick={() => handleSelectOpportunity(opp)}
-          >
-            <FileCheck2 size={15} aria-hidden="true" />
-            <span className="cut">{opp.title}</span>
-          </button>
-        ))}
-        <div className="rule" />
-        <small className="caps">流程约束</small>
-        <div style={{ padding: '4px 10px', fontSize: 12, color: 'var(--mut)' }}>
-          仅限内部签收，严禁对外发送或自动分享。
-        </div>
-      </aside>
-
-      {/* 3. Primary Stage */}
-      <StagePane>
-        <header className="mast">
-          <Button
-            variant="ghost"
-            className="mobile-menu-trigger"
-            aria-label="打开导航菜单"
-            onClick={() => setDrawerOpen(true)}
-          >
-            <Menu size={18} aria-hidden="true" />
-          </Button>
-          <div className="grow">
-            <strong>{initialModel.tenantName}</strong>
-            <span className="mast-sub">素材放行 · 品牌单页 · 重开核验</span>
-          </div>
-          <Badge tone="bad">禁止外发（仅内部签收）</Badge>
-          <Button
-            variant="ghost"
-            aria-label={theme === 'light' ? '切换深色主题' : '切换浅色主题'}
-            onClick={() => setTheme((t) => (t === 'light' ? 'dark' : 'light'))}
-          >
-            {theme === 'light' ? (
-              <Moon size={16} aria-hidden="true" />
-            ) : (
-              <Sun size={16} aria-hidden="true" />
-            )}
-          </Button>
-        </header>
-
-        <InternalSelfUseBanner
-          executionMode={executionMode}
-          onSelectMode={(next) => {
-            if (next !== executionMode) setPendingMode(next);
-          }}
-        />
-
-        {pendingMode && (
-          <div className="self-use-banner" role="alert">
-            <span>
-              切换运行路径需重新确认授权并新建运行，确认切换至 {pendingMode}？
-            </span>
-            <div className="actionRow">
-              <Button
-                variant="primary"
-                onClick={() => {
-                  setExecutionMode(pendingMode);
-                  setPendingMode(null);
-                }}
+    <FocusGuard active={focusMode} onEscape={() => setFocusMode(false)}>
+      <div
+        className={`orbit-shell${focusMode ? ' focus-mode' : ''}`}
+        data-testid="deliverables-page"
+      >
+        {/* 1. Desktop Left Icon Rail */}
+        <nav className="rail" aria-label="主导航栏">
+          <Link href="/" aria-label="工作台首页">
+            <img src="/mark.svg" alt="OpcOrbit" className="logo" />
+          </Link>
+          {NAV_ITEMS.map((item) => {
+            const Icon = item.icon;
+            return (
+              <Link
+                key={item.href}
+                href={item.href}
+                className={`rail-item${item.active ? ' on' : ''}`}
+                aria-current={item.active ? 'page' : undefined}
               >
-                确认切换
-              </Button>
-              <Button onClick={() => setPendingMode(null)}>取消</Button>
-            </div>
+                <Icon size={18} strokeWidth={1.7} aria-hidden="true" />
+                <span>{item.label}</span>
+              </Link>
+            );
+          })}
+        </nav>
+
+        {/* 2. Desktop Secondary Tree */}
+        <aside className="tree" aria-label="交付件导航">
+          <div className="brand">
+            <span>交付件与放行</span>
           </div>
-        )}
-
-        <main className={styles.workspaceBody}>
-          {revoked ? (
-            <section
-              className={`${styles.statusCallout} ${styles.calloutBad}`}
-              role="alert"
+          <small className="caps">商机对照</small>
+          {opportunities.map((opp) => (
+            <button
+              key={opp.opportunityId}
+              type="button"
+              className={`nav${opp.opportunityId === currentOpp.opportunityId ? ' on' : ''}`}
+              onClick={() => handleSelectOpportunity(opp)}
             >
-              <strong>当前会话授权已撤销，已清空页面缓存内容。</strong>
-              <span>请重新登录后再查看授权范围内的交付件与放行记录。</span>
-            </section>
-          ) : (
-            <>
-              <div>
-                <h1>交付件放行与内部签收</h1>
-                <p style={{ marginTop: 4 }}>
-                  逐项核认三字段摘要并签发素材放行许可，在隔离视图内生成品牌单页、对照版本差异、独立核准并校验重开文件摘要。
-                </p>
-              </div>
+              <FileCheck2 size={15} aria-hidden="true" />
+              <span className="cut">{opp.title}</span>
+            </button>
+          ))}
+          <div className="rule" />
+          <small className="caps">流程约束</small>
+          <div style={{ padding: '4px 10px', fontSize: 12, color: 'var(--mut)' }}>
+            仅限内部签收，严禁对外发送或自动分享。
+          </div>
+        </aside>
 
-              {/* Persistent External-Send Guard */}
-              <div className={styles.guardBanner} role="region" aria-label="外发阻断提示">
-                <div className="h" style={{ gap: 8 }}>
-                  <Ban size={16} aria-hidden="true" />
-                  <strong>禁止外发（仅内部签收）</strong>
-                  <span>当前单页与不可变文件仅限内部核准存档，不支持客户外发。</span>
+        {/* 3. Primary Stage */}
+        <StagePane>
+          <header className="mast">
+            <Button
+              variant="ghost"
+              className="mobile-menu-trigger"
+              aria-label="打开导航菜单"
+              onClick={() => setDrawerOpen(true)}
+            >
+              <Menu size={18} aria-hidden="true" />
+            </Button>
+            <div className="grow">
+              <strong>{initialModel.tenantName}</strong>
+              <span className="mast-sub">素材放行 · 品牌单页 · 重开核验</span>
+            </div>
+            <Badge tone="bad">禁止外发（仅内部签收）</Badge>
+            <Button
+              variant="ghost"
+              aria-label={theme === 'light' ? '切换深色主题' : '切换浅色主题'}
+              onClick={() => setTheme((t) => (t === 'light' ? 'dark' : 'light'))}
+            >
+              {theme === 'light' ? (
+                <Moon size={16} aria-hidden="true" />
+              ) : (
+                <Sun size={16} aria-hidden="true" />
+              )}
+            </Button>
+            <Button
+              variant="ghost"
+              aria-label={focusMode ? '退出专注视图' : '切换专注视图'}
+              aria-pressed={focusMode}
+              onClick={() => setFocusMode((prev) => !prev)}
+            >
+              {focusMode ? (
+                <Minimize2 size={16} aria-hidden="true" />
+              ) : (
+                <Maximize2 size={16} aria-hidden="true" />
+              )}
+            </Button>
+          </header>
+
+          <InternalSelfUseBanner
+            executionMode={executionMode}
+            stickyTop
+            onSelectMode={(next) => {
+              if (next !== executionMode) setPendingMode(next);
+            }}
+          />
+
+          {pendingMode && (
+            <div
+              className="notice warn"
+              role="alertdialog"
+              aria-label="运行路径切换再授权确认"
+              style={{ margin: '12px 24px 0' }}
+            >
+              <ShieldAlert size={16} aria-hidden="true" />
+              <div className="grow">
+                <strong>切换运行路径需经服务端再授权并新建运行</strong>
+                <div style={{ fontSize: 12.5 }}>
+                  当前保持 <code className="mono">{executionMode}</code>，确认切换至{' '}
+                  <code className="mono">{pendingMode}</code>？
                 </div>
-                <Button onClick={handleAttemptExternalSend}>
-                  测试外发拦截
+              </div>
+              <div className={styles.actionRow}>
+                <Button
+                  variant="primary"
+                  disabled={modeSubmitting}
+                  onClick={() => void handleConfirmExecutionModeSwitch()}
+                >
+                  {modeSubmitting ? '正在服务端再授权...' : '确认切换'}
+                </Button>
+                <Button
+                  disabled={modeSubmitting}
+                  onClick={() => setPendingMode(null)}
+                >
+                  取消
                 </Button>
               </div>
+            </div>
+          )}
 
-              {externalSendAlert && (
-                <div
-                  className={`${styles.statusCallout} ${styles.calloutBad}`}
-                  role="alert"
-                >
-                  {externalSendAlert}
-                </div>
-              )}
-
-              {feedback && (
-                <div
-                  className={`${styles.statusCallout} ${
-                    feedback.tone === 'good'
-                      ? styles.calloutGood
-                      : feedback.tone === 'warn'
-                        ? styles.calloutWarn
-                        : feedback.tone === 'bad'
-                          ? styles.calloutBad
-                          : styles.calloutInfo
-                  }`}
-                  role="status"
-                >
-                  {feedback.text}
-                </div>
-              )}
-
-              {/* Opportunity Selector Strip (Opp A vs Opp B Isolation View) */}
-              <section className={styles.oppStrip} aria-label="商机切换">
-                {opportunities.map((opp) => (
-                  <button
-                    key={opp.opportunityId}
-                    type="button"
-                    className={`${styles.oppTile}${
-                      opp.opportunityId === currentOpp.opportunityId
-                        ? ` ${styles.oppTileActive}`
-                        : ''
-                    }`}
-                    onClick={() => handleSelectOpportunity(opp)}
-                  >
-                    <div className="between">
-                      <strong>{opp.title}</strong>
-                      <Badge
-                        tone={
-                          opp.activeReleaseStatus === 'active' ? 'good' : 'bad'
-                        }
-                      >
-                        {opp.activeReleaseStatus === 'active'
-                          ? '许可有效'
-                          : '已失效'}
-                      </Badge>
-                    </div>
-                    <small>
-                      依据版本 v{opp.evidenceVersion} · 买单人核验：
-                      {opp.buyerVerified ? '已确认角色' : '缺失待补'}
-                    </small>
-                  </button>
-                ))}
-              </section>
-
-              {/* Card 1: Material Release Approval Card */}
+          <main className={styles.workspaceBody}>
+            {revoked ? (
               <section
-                className={styles.sectionCard}
-                aria-labelledby="release-card-heading"
+                className={`${styles.statusCallout} ${styles.calloutBad}`}
+                role="alert"
+                data-testid="deliverables-revoked-alert"
               >
-                <div className={styles.sectionHeader}>
+                <strong>当前会话授权已撤销或过期，已清空页面缓存内容。</strong>
+                <span>请重新登录后再查看授权范围内的交付件与放行记录。</span>
+                <div className={styles.actionRow}>
+                  <Link href="/login" className="btn primary">
+                    重新验证身份
+                  </Link>
+                </div>
+              </section>
+            ) : (
+              <>
+                <div className="between wrap" style={{ gap: 10 }}>
                   <div>
-                    <h2 id="release-card-heading">素材放行审批单</h2>
-                    <small>
-                      审批人：{initialModel.approverName} · 依据版本：v
-                      {currentOpp.evidenceVersion}
-                    </small>
+                    <h1>交付件放行与内部签收</h1>
+                    <p style={{ marginTop: 4 }}>
+                      逐项核认三字段摘要并经服务端签发素材放行许可，完成两阶段显式确认落库核准并校验重开文件摘要。
+                    </p>
                   </div>
-                  <Badge tone={currentOpp.buyerVerified ? 'good' : 'bad'}>
-                    {currentOpp.buyerVerified ? '买单人角色已证' : '缺买单人依据'}
-                  </Badge>
+                  <div className={styles.actionRow}>
+                    <Badge tone={serverSynced ? 'good' : 'warn'}>
+                      {serverSynced ? '服务端实时落库' : '待服务端同步'}
+                    </Badge>
+                    <Button
+                      data-testid="reload-server-state-btn"
+                      disabled={syncing}
+                      onClick={() =>
+                        void hydrateFromServer({
+                          preferOppId: currentOpp.opportunityId,
+                          preferDraftId: activeDraft?.draftId,
+                        })
+                      }
+                    >
+                      <RefreshCw size={14} aria-hidden="true" />
+                      {syncing ? '同步中...' : '重新拉取服务端状态'}
+                    </Button>
+                  </div>
                 </div>
 
-                {!currentOpp.buyerVerified && (
+                {/* Persistent External-Send Guard */}
+                <div
+                  className={styles.guardBanner}
+                  role="region"
+                  aria-label="外发阻断提示"
+                >
+                  <div className="h" style={{ gap: 8 }}>
+                    <Ban size={16} aria-hidden="true" />
+                    <strong>禁止外发（仅内部签收）</strong>
+                    <span>
+                      当前单页与不可变文件仅限内部核准存档，不支持客户外发。
+                    </span>
+                  </div>
+                  <Button onClick={() => void handleAttemptExternalSend()}>
+                    测试外发拦截
+                  </Button>
+                </div>
+
+                {externalSendAlert && (
                   <div
-                    className={`${styles.statusCallout} ${styles.calloutWarn}`}
+                    className={`${styles.statusCallout} ${styles.calloutBad}`}
+                    role="alert"
                   >
-                    <div>
-                      <strong>当前禁止交接：</strong>
-                      {currentOpp.missingBlockingDescription ??
-                        '缺少买单人角色确认依据，即使三字段填齐也不可签发许可。'}
-                    </div>
-                    <div className="actionRow">
-                      <Button
-                        variant="primary"
-                        onClick={handleSupplementBuyerEvidence}
-                      >
-                        补充买单人角色依据并复查
-                      </Button>
-                      <Link
-                        href={`/opportunities/${currentOpp.opportunityId}`}
-                        className="btn"
-                      >
-                        返回商机查证
-                      </Link>
-                    </div>
+                    {externalSendAlert}
                   </div>
                 )}
 
-                <div className={styles.formGrid}>
-                  <label className={styles.fieldLabel}>
-                    <span>1. 服务名称</span>
-                    <input
-                      className={styles.textInput}
-                      value={serviceName}
-                      onChange={(e) => setServiceName(e.target.value)}
-                    />
-                  </label>
-                  <label className={styles.fieldLabel}>
-                    <span>3. 交付范围边界</span>
-                    <input
-                      className={styles.textInput}
-                      value={deliverableScope}
-                      onChange={(e) => setDeliverableScope(e.target.value)}
-                    />
-                  </label>
-                  <label className={`${styles.fieldLabel} ${styles.fieldFull}`}>
-                    <span>2. 所需输入清单（每行一项脱敏材料）</span>
-                    <textarea
-                      className={styles.textArea}
-                      value={requiredInputsText}
-                      onChange={(e) => setRequiredInputsText(e.target.value)}
-                    />
-                  </label>
-                </div>
-
-                <div className={styles.checklistGrid}>
-                  <label className={styles.checklistRow}>
-                    <input
-                      type="checkbox"
-                      checked={checkServiceName}
-                      onChange={(e) => setCheckServiceName(e.target.checked)}
-                    />
-                    <span>已核验服务名称准确且不含虚构承诺</span>
-                  </label>
-                  <label className={styles.checklistRow}>
-                    <input
-                      type="checkbox"
-                      checked={checkRequiredInputs}
-                      onChange={(e) => setCheckRequiredInputs(e.target.checked)}
-                    />
-                    <span>已核验所需输入清单均为脱敏材料</span>
-                  </label>
-                  <label className={styles.checklistRow}>
-                    <input
-                      type="checkbox"
-                      checked={checkDeliverableScope}
-                      onChange={(e) =>
-                        setCheckDeliverableScope(e.target.checked)
-                      }
-                    />
-                    <span>已核验交付范围限定于内部审阅单页</span>
-                  </label>
-                  <label className={styles.checklistRow}>
-                    <input
-                      type="checkbox"
-                      checked={checkExpiry}
-                      onChange={(e) => setCheckExpiry(e.target.checked)}
-                    />
-                    <span>已复核放行许可 72 小时有效期与防外发限制</span>
-                  </label>
-                </div>
-
-                <div className={styles.digestBox}>
-                  <small>三字段值摘要（SHA-256 绑定放行许可）</small>
-                  <code
-                    className={styles.digestCode}
-                    data-testid="three-field-digest"
+                {feedback && (
+                  <div
+                    className={`${styles.statusCallout} ${
+                      feedback.tone === 'good'
+                        ? styles.calloutGood
+                        : feedback.tone === 'warn'
+                          ? styles.calloutWarn
+                          : feedback.tone === 'bad'
+                            ? styles.calloutBad
+                            : styles.calloutInfo
+                    }`}
+                    role={feedback.tone === 'bad' ? 'alert' : 'status'}
+                    data-testid="deliverables-feedback-banner"
                   >
-                    {threeFieldDigest}
-                  </code>
-                  {issuedReleaseId && (
-                    <small>
-                      当前放行编号：{issuedReleaseId}（状态：
-                      {releaseStatus === 'active' ? '有效' : '已失效'}）
-                    </small>
-                  )}
-                </div>
+                    {feedback.text}
+                  </div>
+                )}
 
-                {/* SME Separation of Duties Controls */}
-                <div className={styles.sodBox}>
-                  <div className="between wrap">
-                    <div className="h" style={{ gap: 8 }}>
-                      <ShieldCheck size={16} aria-hidden="true" />
-                      <strong>职责分离与审批模式</strong>
+                {/* Opportunity Selector Strip */}
+                <section className={styles.oppStrip} aria-label="商机切换">
+                  {opportunities.map((opp) => (
+                    <button
+                      key={opp.opportunityId}
+                      type="button"
+                      data-testid={`opp-tile-${opp.opportunityId}`}
+                      className={`${styles.oppTile}${
+                        opp.opportunityId === currentOpp.opportunityId
+                          ? ` ${styles.oppTileActive}`
+                          : ''
+                      }`}
+                      onClick={() => handleSelectOpportunity(opp)}
+                    >
+                      <div className="between">
+                        <strong>{opp.title}</strong>
+                        <Badge
+                          tone={
+                            opp.activeReleaseStatus === 'active'
+                              ? 'good'
+                              : 'bad'
+                          }
+                        >
+                          {opp.activeReleaseStatus === 'active'
+                            ? '许可有效'
+                            : '已失效'}
+                        </Badge>
+                      </div>
+                      <small>
+                        依据版本 v{opp.evidenceVersion} · 买单人核验：
+                        {opp.buyerVerified ? '已确认角色' : '缺失待补'}
+                      </small>
+                    </button>
+                  ))}
+                </section>
+
+                {/* Card 1: Material Release Approval Card */}
+                <section
+                  className={styles.sectionCard}
+                  aria-labelledby="release-card-heading"
+                >
+                  <div className={styles.sectionHeader}>
+                    <div>
+                      <h2 id="release-card-heading">素材放行审批单</h2>
+                      <small>
+                        当前身份：{currentActor?.displayName ?? initialModel.approverName} ·
+                        依据版本：v{currentOpp.evidenceVersion} · 策略代次：
+                        {currentOpp.policyEpoch}
+                      </small>
                     </div>
-                    <Badge tone={singlePersonMode ? 'warn' : 'info'}>
-                      {singlePersonMode ? '单人自审模式（需两步顺序确认）' : '默认双人分权'}
+                    <Badge tone={currentOpp.buyerVerified ? 'good' : 'bad'}>
+                      {currentOpp.buyerVerified ? '买单人角色已证' : '缺买单人依据'}
                     </Badge>
                   </div>
 
-                  <label className={styles.checklistRow}>
-                    <input
-                      type="checkbox"
-                      checked={singlePersonMode}
-                      onChange={(e) =>
-                        handleToggleSinglePersonMode(e.target.checked)
-                      }
-                    />
-                    <span>
-                      显式开启小微单人自审模式（强制记录自审标记，并须完成两阶段顺序独立确认）
-                    </span>
-                  </label>
+                  {!currentOpp.buyerVerified && (
+                    <div
+                      className={`${styles.statusCallout} ${styles.calloutWarn}`}
+                    >
+                      <div>
+                        <strong>当前禁止签发新放行许可：</strong>
+                        {currentOpp.missingBlockingDescription ??
+                          '缺少买单人角色确认依据，即使三字段填齐也不可签发新许可。'}
+                      </div>
+                      <div className={styles.actionRow}>
+                        <Button
+                          variant="primary"
+                          disabled={busyAction !== null}
+                          onClick={() => void handleSupplementBuyerEvidence()}
+                        >
+                          向服务端提交买单人角色依据
+                        </Button>
+                        <Link
+                          href={`/opportunities/${currentOpp.opportunityId}`}
+                          className="btn"
+                        >
+                          返回商机查证
+                        </Link>
+                      </div>
+                    </div>
+                  )}
 
-                  {!singlePersonMode ? (
-                    <small>
-                      当前模式：批准人（{initialModel.approverName}）与独立复核人（
-                      {initialModel.reviewerName}）分权审批，单页起稿方不可自行越权签发。
-                    </small>
-                  ) : (
+                  <div className={styles.formGrid}>
+                    <label className={styles.fieldLabel}>
+                      <span>1. 服务名称</span>
+                      <input
+                        className={styles.textInput}
+                        value={serviceName}
+                        onChange={(e) => setServiceName(e.target.value)}
+                      />
+                    </label>
+                    <label className={styles.fieldLabel}>
+                      <span>3. 交付范围边界</span>
+                      <input
+                        className={styles.textInput}
+                        value={deliverableScope}
+                        onChange={(e) => setDeliverableScope(e.target.value)}
+                      />
+                    </label>
+                    <label className={`${styles.fieldLabel} ${styles.fieldFull}`}>
+                      <span>2. 所需输入清单（每行一项脱敏材料）</span>
+                      <textarea
+                        className={styles.textArea}
+                        value={requiredInputsText}
+                        onChange={(e) => setRequiredInputsText(e.target.value)}
+                      />
+                    </label>
+                  </div>
+
+                  <div className={styles.checklistGrid}>
+                    <label className={styles.checklistRow}>
+                      <input
+                        type="checkbox"
+                        checked={checkServiceName}
+                        onChange={(e) => setCheckServiceName(e.target.checked)}
+                      />
+                      <span>已核验服务名称准确且不含虚构承诺</span>
+                    </label>
+                    <label className={styles.checklistRow}>
+                      <input
+                        type="checkbox"
+                        checked={checkRequiredInputs}
+                        onChange={(e) =>
+                          setCheckRequiredInputs(e.target.checked)
+                        }
+                      />
+                      <span>已核验所需输入清单均为脱敏材料</span>
+                    </label>
+                    <label className={styles.checklistRow}>
+                      <input
+                        type="checkbox"
+                        checked={checkDeliverableScope}
+                        onChange={(e) =>
+                          setCheckDeliverableScope(e.target.checked)
+                        }
+                      />
+                      <span>已核验交付范围限定于内部审阅单页</span>
+                    </label>
+                    <label className={styles.checklistRow}>
+                      <input
+                        type="checkbox"
+                        checked={checkExpiry}
+                        onChange={(e) => setCheckExpiry(e.target.checked)}
+                      />
+                      <span>已复核放行许可 72 小时有效期与防外发限制</span>
+                    </label>
+                  </div>
+
+                  <div className={styles.digestBox}>
+                    <small>三字段值摘要（SHA-256 绑定服务端放行许可）</small>
+                    <code
+                      className={styles.digestCode}
+                      data-testid="three-field-digest"
+                    >
+                      {threeFieldDigest}
+                    </code>
+                    {activeServerRelease && (
+                      <small>
+                        服务端放行编号：{activeServerRelease.releaseId}（状态：
+                        {activeServerRelease.status === 'active'
+                          ? '有效'
+                          : '已失效'}
+                        ）
+                      </small>
+                    )}
+                  </div>
+
+                  {/* Separation of Duties & Release Two-Stage Confirmation */}
+                  <div className={styles.sodBox}>
+                    <div className="between wrap">
+                      <div className="h" style={{ gap: 8 }}>
+                        <ShieldCheck size={16} aria-hidden="true" />
+                        <strong>职责分离与两阶段确认</strong>
+                      </div>
+                      <Badge tone={singlePersonMode ? 'warn' : 'info'}>
+                        {singlePersonMode
+                          ? '单人自审模式（两步顺序确认）'
+                          : '默认双人分权'}
+                      </Badge>
+                    </div>
+
+                    <label className={styles.checklistRow}>
+                      <input
+                        type="checkbox"
+                        data-testid="single-person-mode-checkbox"
+                        checked={singlePersonMode}
+                        onChange={(e) =>
+                          handleToggleSinglePersonMode(e.target.checked)
+                        }
+                      />
+                      <span>
+                        显式开启小微单人自审模式（强制记录自审标记，并须完成两阶段顺序独立确认）
+                      </span>
+                    </label>
+
                     <div className={styles.sodSteps}>
-                      <Button onClick={handleStage1Confirm}>
-                        {stage1ConfirmedAt
-                          ? '已完成：第一阶段摘要确认'
+                      <Button
+                        data-testid="release-stage1-btn"
+                        onClick={handleReleaseStage1Confirm}
+                      >
+                        {releaseStage1At
+                          ? '已完成：第一阶段三字段摘要确认'
                           : '第一阶段：核认三字段摘要'}
                       </Button>
                       <Button
-                        disabled={!stage1ConfirmedAt}
-                        onClick={handleStage2Confirm}
+                        data-testid="release-stage2-btn"
+                        disabled={!releaseStage1At}
+                        onClick={handleReleaseStage2Confirm}
                       >
-                        {stage2ConfirmedAt
-                          ? '已完成：第二阶段独立确认'
+                        {releaseStage2At
+                          ? '已完成：第二阶段放行确认'
                           : '第二阶段：独立复核并确认'}
                       </Button>
                     </div>
-                  )}
-                </div>
-
-                <div className={styles.actionRow}>
-                  <Button
-                    variant="primary"
-                    onClick={() => void handleIssueReleaseAndRender()}
-                  >
-                    签发放行许可并生成品牌单页
-                  </Button>
-                  <Button onClick={handleInvalidateCurrentOpportunity}>
-                    模拟依据换版（联动失效）
-                  </Button>
-                </div>
-              </section>
-
-              {/* Card 2: Brand One-Pager Preview, Return-for-Revision & Diff Viewer */}
-              <section
-                className={styles.sectionCard}
-                aria-labelledby="onepager-heading"
-              >
-                <div className={styles.sectionHeader}>
-                  <div>
-                    <h2 id="onepager-heading">品牌单页预览与版本复核</h2>
-                    <small>
-                      仅接受有效放行许可与三字段输入，严格隔离原始商机台账与历史会话
-                    </small>
                   </div>
-                  {activeDraft && (
-                    <Badge tone={STATUS_TONE_MAP[activeDraft.status]}>
-                      v{activeDraft.version} ·{' '}
-                      {STATUS_LABEL_MAP[activeDraft.status]}
-                    </Badge>
-                  )}
-                </div>
 
-                {!activeDraft ? (
-                  <div className={`${styles.statusCallout} ${styles.calloutInfo}`}>
-                    请先完成上方素材放行审批，签发摘要绑定许可后即可生成品牌单页草稿。
-                  </div>
-                ) : (
-                  <>
-                    <div className={styles.onePagerFrame}>
-                      <div className="between wrap">
-                        <h3>{activeDraft.title}</h3>
-                        <Badge tone="bad">禁止外发（仅内部签收）</Badge>
-                      </div>
-                      {activeDraft.sections.map((sec) => (
-                        <div
-                          key={sec.sectionKey}
-                          className={styles.onePagerSection}
-                        >
-                          <strong>{sec.heading}</strong>
-                          <pre className={styles.preBlock}>{sec.bodyMarkdown}</pre>
-                        </div>
-                      ))}
-                      <small className={styles.digestCode}>
-                        稿件渲染摘要：{activeDraft.renderedSha256}
-                      </small>
-                    </div>
-
-                    {/* Side-by-Side Diff Viewer when v2+ exists */}
-                    {sectionDiffs && previousDraftForDiff && (
-                      <div style={{ display: 'grid', gap: 10 }}>
-                        <div className="h" style={{ gap: 8 }}>
-                          <FileDiff size={16} aria-hidden="true" />
-                          <h3>
-                            版本对照差异（v{previousDraftForDiff.version} → v
-                            {activeDraft.version}）
-                          </h3>
-                        </div>
-                        {activeDraft.returnReason && (
-                          <small>退回依据：{activeDraft.returnReason}</small>
-                        )}
-                        <div className={styles.diffGrid}>
-                          <div className={styles.diffColumn}>
-                            <strong>上一版本 v{previousDraftForDiff.version}</strong>
-                            {sectionDiffs.map((sec) => (
-                              <div key={`prev-${sec.sectionKey}`}>
-                                <small>{sec.heading}</small>
-                                {sec.lines
-                                  .filter((l) => l.kind !== 'added')
-                                  .map((line, idx) => (
-                                    <div
-                                      key={idx}
-                                      className={
-                                        line.kind === 'removed'
-                                          ? styles.diffLineRemoved
-                                          : styles.diffLineUnchanged
-                                      }
-                                    >
-                                      {line.text}
-                                    </div>
-                                  ))}
-                              </div>
-                            ))}
-                          </div>
-                          <div className={styles.diffColumn}>
-                            <strong>当前版本 v{activeDraft.version}</strong>
-                            {sectionDiffs.map((sec) => (
-                              <div key={`cur-${sec.sectionKey}`}>
-                                <small>{sec.heading}</small>
-                                {sec.lines
-                                  .filter((l) => l.kind !== 'removed')
-                                  .map((line, idx) => (
-                                    <div
-                                      key={idx}
-                                      className={
-                                        line.kind === 'added'
-                                          ? styles.diffLineAdded
-                                          : styles.diffLineUnchanged
-                                      }
-                                    >
-                                      {line.text}
-                                    </div>
-                                  ))}
-                              </div>
-                            ))}
-                          </div>
-                        </div>
-                      </div>
-                    )}
-
-                    {/* Return-for-Revision & Redraft & Approve Actions */}
-                    <div className={styles.formGrid}>
-                      <label className={styles.fieldLabel}>
-                        <span>退回修订原因</span>
-                        <input
-                          className={styles.textInput}
-                          value={returnReason}
-                          onChange={(e) => setReturnReason(e.target.value)}
-                          disabled={activeDraft.status === 'invalidated'}
-                        />
-                      </label>
-                      <label className={styles.fieldLabel}>
-                        <span>受控修订意图（限三字段内）</span>
-                        <select
-                          className={styles.selectInput}
-                          value={revisionIntent}
-                          onChange={(e) =>
-                            setRevisionIntent(
-                              e.target.value as typeof revisionIntent,
-                            )
-                          }
-                          disabled={activeDraft.status === 'invalidated'}
-                        >
-                          <option value="clarify_scope_boundary">
-                            澄清交付范围边界
-                          </option>
-                          <option value="refine_internal_watermark">
-                            强化内部防外发水印
-                          </option>
-                          <option value="format_checklist_clarity">
-                            优化所需输入清单排版
-                          </option>
-                          <option value="tighten_wording_within_release">
-                            收紧措辞（严格对齐放行原文）
-                          </option>
-                        </select>
-                      </label>
-                      <label className={`${styles.fieldLabel} ${styles.fieldFull}`}>
-                        <span>修订说明</span>
-                        <input
-                          className={styles.textInput}
-                          value={revisionNote}
-                          onChange={(e) => setRevisionNote(e.target.value)}
-                          disabled={activeDraft.status === 'invalidated'}
-                        />
-                      </label>
-                    </div>
-
-                    <div className={styles.actionRow}>
-                      <Button
-                        disabled={activeDraft.status !== 'draft_pending_review'}
-                        onClick={handleReturnForRevision}
-                      >
-                        <RotateCcw size={14} aria-hidden="true" />
-                        退回修订
-                      </Button>
-                      <Button
-                        disabled={activeDraft.status !== 'returned_for_revision'}
-                        onClick={() => void handleRedraftNextVersion()}
-                      >
-                        生成修订新版本
-                      </Button>
-                      <Button
-                        variant="primary"
-                        disabled={activeDraft.status !== 'draft_pending_review'}
-                        onClick={handleApproveInternalOnly}
-                      >
-                        <CheckCircle2 size={14} aria-hidden="true" />
-                        独立内部核准（v{activeDraft.version}）
-                      </Button>
-                    </div>
-                  </>
-                )}
-              </section>
-
-              {/* Card 3: Immutable Save & Local Reopen SHA-256 Verification Widget */}
-              <section
-                className={styles.sectionCard}
-                aria-labelledby="reopen-heading"
-              >
-                <div className={styles.sectionHeader}>
-                  <div>
-                    <h2 id="reopen-heading">不可变文件保存与重开摘要核验</h2>
-                    <small>
-                      服务端回执仅证明文件已放行，实际本地保存必须重开文件核对 SHA-256
-                    </small>
-                  </div>
-                  <Badge tone="info">禁止自动分享</Badge>
-                </div>
-
-                <div className={styles.reopenWidget}>
-                  <div className="actionRow">
+                  <div className={styles.actionRow}>
                     <Button
                       variant="primary"
+                      data-testid="issue-release-and-render-btn"
                       disabled={
-                        !activeDraft ||
-                        activeDraft.status !== 'approved_internal_only'
+                        busyAction !== null ||
+                        !releaseStage1At ||
+                        !releaseStage2At
                       }
-                      onClick={handleDownloadAndIssueReceipt}
+                      onClick={() => void handleIssueReleaseAndRender()}
                     >
-                      <Download size={14} aria-hidden="true" />
-                      放行下载并获取服务端回执
+                      {busyAction === 'issue_release'
+                        ? '正在服务端签发放行...'
+                        : '签发新放行许可并生成品牌单页'}
+                    </Button>
+                    {activeServerRelease?.status === 'active' && (
+                      <Button
+                        data-testid="generate-draft-from-release-btn"
+                        disabled={busyAction !== null}
+                        onClick={() =>
+                          void handleGenerateDraftFromActiveRelease()
+                        }
+                      >
+                        {busyAction === 'generate_draft'
+                          ? '正在服务端生成草稿...'
+                          : '基于当前有效许可生成新单页草稿'}
+                      </Button>
+                    )}
+                    <Button
+                      disabled={busyAction !== null}
+                      onClick={() => void handleInvalidateCurrentOpportunity()}
+                    >
+                      依据换版（服务端联动失效）
                     </Button>
                   </div>
+                </section>
 
-                  {downloadReceipt && (
+                {/* Card 2: Brand One-Pager Preview, Two-Stage Server Approval & Diff Viewer */}
+                <section
+                  className={styles.sectionCard}
+                  aria-labelledby="onepager-heading"
+                >
+                  <div className={styles.sectionHeader}>
+                    <div>
+                      <h2 id="onepager-heading">品牌单页预览与服务端落库核准</h2>
+                      <small>
+                        仅接受服务端有效放行许可渲染；核准须完成两阶段顺序确认并收到服务端真落库回执
+                      </small>
+                    </div>
+                    {activeDraft && (
+                      <Badge
+                        tone={STATUS_TONE_MAP[activeDraft.status]}
+                      >
+                        <span data-testid="active-draft-status-badge">
+                          v{activeDraft.version} ·{' '}
+                          {STATUS_LABEL_MAP[activeDraft.status]}
+                        </span>
+                      </Badge>
+                    )}
+                  </div>
+
+                  {draftHistory.length > 1 && (
+                    <div
+                      className={styles.draftVersionStrip}
+                      aria-label="服务端稿件版本切换"
+                    >
+                      <small>已落库草稿版本：</small>
+                      {draftHistory.map((d) => (
+                        <Button
+                          key={d.draftId}
+                          variant={
+                            d.draftId === activeDraft?.draftId
+                              ? 'primary'
+                              : 'default'
+                          }
+                          data-testid={`draft-select-${d.draftId}`}
+                          onClick={() => setSelectedDraftId(d.draftId)}
+                        >
+                          v{d.version} · {STATUS_LABEL_MAP[d.status]}
+                        </Button>
+                      ))}
+                    </div>
+                  )}
+
+                  {!activeDraft ? (
+                    <div
+                      className={`${styles.statusCallout} ${styles.calloutInfo}`}
+                    >
+                      当前商机暂无已拉取的品牌单页草稿，请先通过上方按钮由服务端签发放行许可或基于有效许可生成草稿。
+                    </div>
+                  ) : (
                     <>
-                      <div className={styles.digestBox}>
-                        <small>
-                          服务端放行回执编号：{downloadReceipt.receiptId}（仅证明服务端放行，不代表本地落盘）
+                      <div
+                        className={styles.onePagerFrame}
+                        data-testid="active-draft-card"
+                        data-draft-id={activeDraft.draftId}
+                        data-draft-status={activeDraft.status}
+                        data-draft-version={activeDraft.version}
+                      >
+                        <div className="between wrap">
+                          <h3>{activeDraft.title}</h3>
+                          <Badge tone="bad">禁止外发（仅内部签收）</Badge>
+                        </div>
+                        {activeDraft.sections.map((sec) => (
+                          <div
+                            key={sec.sectionKey}
+                            className={styles.onePagerSection}
+                          >
+                            <strong>{sec.heading}</strong>
+                            <pre className={styles.preBlock}>
+                              {sec.bodyMarkdown}
+                            </pre>
+                          </div>
+                        ))}
+                        <small className={styles.digestCode}>
+                          草稿编号：{activeDraft.draftId} · 渲染摘要：
+                          {activeDraft.renderedSha256}
                         </small>
-                        <code className={styles.digestCode}>
-                          放行摘要：{downloadReceipt.releasedSha256}
-                        </code>
                       </div>
 
-                      <label className={styles.fieldLabel}>
-                        <span>重开本地已保存文件进行 SHA-256 核验</span>
-                        <input
-                          type="file"
-                          className={styles.fileInput}
-                          onChange={(e) => void handleLocalFileInput(e)}
-                        />
-                      </label>
+                      {/* Persisted Server Approval Receipt Card (ONLY when server confirmed approved_internal_only with real serverReceipt.receiptId) */}
+                      {activeDraft.status === 'approved_internal_only' && (
+                        <div
+                          className={styles.receiptCard}
+                          role="status"
+                          data-testid="approval-success-banner"
+                        >
+                          <strong>
+                            {effectiveReceiptId
+                              ? `已落库批准（v${activeDraft.version} · 仅限内部签收，零客户消息发出）`
+                              : `状态已标记内部批准但回执未核实（v${activeDraft.version}）`}
+                          </strong>
+                          <code
+                            className={styles.digestCode}
+                            data-testid="approval-server-receipt-id"
+                          >
+                            服务端审批回执号：{effectiveReceiptId ?? '回执未核实'}
+                          </code>
+                          <small>
+                            核准摘要：{activeDraft.renderedSha256} · 核准时间：
+                            {activeDraft.approvalDecision?.approvedAt ??
+                              approvalSuccessReceipt?.approvedAt ??
+                              activeDraft.updatedAt}
+                          </small>
+                        </div>
+                      )}
+
+                      {/* Strict Two-Stage Approval Confirmation Gate (non-skippable) */}
+                      {activeDraft.status === 'draft_pending_review' && (
+                        <div
+                          className={styles.approvalGateBox}
+                          data-testid="deliverable-approval-gate"
+                        >
+                          <div className="between wrap">
+                            <div className="h" style={{ gap: 8 }}>
+                              <ShieldCheck size={16} aria-hidden="true" />
+                              <strong>两阶段显式审批确认（不可跳步 · 真落库）</strong>
+                            </div>
+                            <Badge tone={approvalReady ? 'good' : 'warn'}>
+                              {approvalReady
+                                ? '两段确认已齐备，可提交落库'
+                                : approveStage1
+                                  ? '待完成第二阶段确认'
+                                  : '待完成第一阶段核认'}
+                            </Badge>
+                          </div>
+
+                          <small>
+                            待批目标：项目{' '}
+                            <code className="mono">{activeDraft.projectId}</code> ·
+                            草稿 <code className="mono">{activeDraft.draftId}</code>{' '}
+                            v{activeDraft.version} · 依据版本 v
+                            {activeDraft.evidenceVersion} · 策略代次{' '}
+                            {activeDraft.policyEpoch}
+                          </small>
+
+                          <div className={styles.sodSteps}>
+                            <Button
+                              data-testid="approve-stage1-btn"
+                              disabled={busyAction !== null}
+                              onClick={handleApproveStage1Click}
+                            >
+                              {approveStage1
+                                ? '已完成第一阶段：已核对版本与 SHA-256 摘要'
+                                : '第一阶段：核对稿件版本与 SHA-256 摘要'}
+                            </Button>
+                            <Button
+                              data-testid="approve-stage2-btn"
+                              disabled={!approveStage1 || busyAction !== null}
+                              onClick={handleApproveStage2Click}
+                            >
+                              {approveStage2
+                                ? '已完成第二阶段：已确认仅内部签收意图'
+                                : '第二阶段：确认仅内部签收（禁止外发）'}
+                            </Button>
+                          </div>
+
+                          {approvalError && (
+                            <div
+                              className={`${styles.statusCallout} ${styles.calloutBad}`}
+                              role="alert"
+                              data-testid="approval-error-banner"
+                            >
+                              <strong>服务端审批未落库（保持未批状态）</strong>
+                              <span>{approvalError.message}</span>
+                              <div className={styles.actionRow}>
+                                <Button
+                                  data-testid="approval-error-reload-btn"
+                                  disabled={syncing}
+                                  onClick={() =>
+                                    void hydrateFromServer({
+                                      preferOppId: currentOpp.opportunityId,
+                                      preferDraftId: activeDraft.draftId,
+                                    })
+                                  }
+                                >
+                                  重新拉取服务端最新状态
+                                </Button>
+                                {approvalReady && (
+                                  <Button
+                                    data-testid="retry-approval-btn"
+                                    disabled={busyAction !== null}
+                                    onClick={() =>
+                                      void handleApproveInternalOnly()
+                                    }
+                                  >
+                                    重试服务端审批
+                                  </Button>
+                                )}
+                              </div>
+                            </div>
+                          )}
+
+                          <div className={styles.actionRow}>
+                            <Button
+                              variant="primary"
+                              data-testid="approve-submit-btn"
+                              disabled={!approvalReady || busyAction !== null}
+                              onClick={() => void handleApproveInternalOnly()}
+                            >
+                              <CheckCircle2 size={14} aria-hidden="true" />
+                              {busyAction === 'approve'
+                                ? '正在服务端审批落库并重读校验...'
+                                : `提交服务端核准落库（v${activeDraft.version}）`}
+                            </Button>
+                          </div>
+                        </div>
+                      )}
+
+                      {/* Side-by-Side Diff Viewer when v2+ exists */}
+                      {sectionDiffs && previousDraftForDiff && (
+                        <div style={{ display: 'grid', gap: 10 }}>
+                          <div className="h" style={{ gap: 8 }}>
+                            <FileDiff size={16} aria-hidden="true" />
+                            <h3>
+                              版本对照差异（v{previousDraftForDiff.version} → v
+                              {activeDraft.version}）
+                            </h3>
+                          </div>
+                          {activeDraft.returnReason && (
+                            <small>退回依据：{activeDraft.returnReason}</small>
+                          )}
+                          <div className={styles.diffGrid}>
+                            <div className={styles.diffColumn}>
+                              <strong>
+                                上一版本 v{previousDraftForDiff.version}
+                              </strong>
+                              {sectionDiffs.map((sec) => (
+                                <div key={`prev-${sec.sectionKey}`}>
+                                  <small>{sec.heading}</small>
+                                  {sec.lines
+                                    .filter((l) => l.kind !== 'added')
+                                    .map((line, idx) => (
+                                      <div
+                                        key={idx}
+                                        className={
+                                          line.kind === 'removed'
+                                            ? styles.diffLineRemoved
+                                            : styles.diffLineUnchanged
+                                        }
+                                      >
+                                        {line.text}
+                                      </div>
+                                    ))}
+                                </div>
+                              ))}
+                            </div>
+                            <div className={styles.diffColumn}>
+                              <strong>当前版本 v{activeDraft.version}</strong>
+                              {sectionDiffs.map((sec) => (
+                                <div key={`cur-${sec.sectionKey}`}>
+                                  <small>{sec.heading}</small>
+                                  {sec.lines
+                                    .filter((l) => l.kind !== 'removed')
+                                    .map((line, idx) => (
+                                      <div
+                                        key={idx}
+                                        className={
+                                          line.kind === 'added'
+                                            ? styles.diffLineAdded
+                                            : styles.diffLineUnchanged
+                                        }
+                                      >
+                                        {line.text}
+                                      </div>
+                                    ))}
+                                </div>
+                              ))}
+                            </div>
+                          </div>
+                        </div>
+                      )}
+
+                      {/* Return-for-Revision & Redraft Actions */}
+                      <div className={styles.formGrid}>
+                        <label className={styles.fieldLabel}>
+                          <span>退回修订原因</span>
+                          <input
+                            className={styles.textInput}
+                            value={returnReason}
+                            onChange={(e) => setReturnReason(e.target.value)}
+                            disabled={activeDraft.status === 'invalidated'}
+                          />
+                        </label>
+                        <label className={styles.fieldLabel}>
+                          <span>受控修订意图（限三字段内）</span>
+                          <select
+                            className={styles.selectInput}
+                            value={revisionIntent}
+                            onChange={(e) =>
+                              setRevisionIntent(
+                                e.target.value as typeof revisionIntent,
+                              )
+                            }
+                            disabled={activeDraft.status === 'invalidated'}
+                          >
+                            <option value="clarify_scope_boundary">
+                              澄清交付范围边界
+                            </option>
+                            <option value="refine_internal_watermark">
+                              强化内部防外发水印
+                            </option>
+                            <option value="format_checklist_clarity">
+                              优化所需输入清单排版
+                            </option>
+                            <option value="tighten_wording_within_release">
+                              收紧措辞（严格对齐放行原文）
+                            </option>
+                          </select>
+                        </label>
+                        <label
+                          className={`${styles.fieldLabel} ${styles.fieldFull}`}
+                        >
+                          <span>修订说明</span>
+                          <input
+                            className={styles.textInput}
+                            value={revisionNote}
+                            onChange={(e) => setRevisionNote(e.target.value)}
+                            disabled={activeDraft.status === 'invalidated'}
+                          />
+                        </label>
+                      </div>
 
                       <div className={styles.actionRow}>
                         <Button
-                          onClick={() =>
-                            void handleVerifyReopenedBytes(
-                              new TextEncoder().encode(
-                                downloadReceipt.contentUtf8,
-                              ),
-                              '重开原样文件校验',
-                            )
+                          data-testid="return-revision-btn"
+                          disabled={
+                            activeDraft.status === 'invalidated' ||
+                            busyAction !== null
                           }
+                          onClick={() => void handleReturnForRevision()}
                         >
-                          核验一致文件字节
+                          <RotateCcw size={14} aria-hidden="true" />
+                          退回修订
                         </Button>
                         <Button
-                          onClick={() =>
-                            void handleVerifyReopenedBytes(
-                              new TextEncoder().encode(
-                                `${downloadReceipt.contentUtf8}\n[篡改字节]`,
-                              ),
-                              '重开异常文件校验',
-                            )
+                          data-testid="redraft-next-btn"
+                          disabled={
+                            activeDraft.status !== 'returned_for_revision' ||
+                            busyAction !== null
                           }
+                          onClick={() => void handleRedraftNextVersion()}
                         >
-                          模拟篡改字节校验
+                          生成修订新版本
                         </Button>
                       </div>
                     </>
                   )}
+                </section>
 
-                  {reopenVerification && (
-                    <div
-                      className={`${styles.statusCallout} ${
-                        reopenVerification.verified
-                          ? styles.calloutGood
-                          : styles.calloutBad
-                      }`}
-                      role="status"
-                    >
-                      <strong>{reopenVerification.message}</strong>
-                      <code className={styles.digestCode}>
-                        重开摘要：{reopenVerification.localSha256}（
-                        {reopenVerification.byteLength} 字节）
-                      </code>
+                {/* Card 3: Immutable Save & Server Reopen SHA-256 Verification Widget */}
+                <section
+                  className={styles.sectionCard}
+                  aria-labelledby="reopen-heading"
+                >
+                  <div className={styles.sectionHeader}>
+                    <div>
+                      <h2 id="reopen-heading">不可变文件保存与重开摘要核验</h2>
+                      <small>
+                        服务端放行回执仅由服务端签发并证明文件已放行，实际本地保存必须重开文件核对 SHA-256
+                      </small>
                     </div>
-                  )}
+                    <Badge tone="info">禁止自动分享</Badge>
+                  </div>
+
+                  <div className={styles.reopenWidget}>
+                    <div className={styles.actionRow}>
+                      <Button
+                        variant="primary"
+                        data-testid="download-artifact-btn"
+                        disabled={
+                          !activeDraft ||
+                          activeDraft.status !== 'approved_internal_only' ||
+                          !activeDraft.artifactId ||
+                          busyAction !== null
+                        }
+                        onClick={() => void handleDownloadAndIssueReceipt()}
+                      >
+                        <Download size={14} aria-hidden="true" />
+                        {busyAction === 'download'
+                          ? '正在请求服务端放行回执...'
+                          : '放行下载并获取服务端回执'}
+                      </Button>
+                    </div>
+
+                    {downloadReceipt && (
+                      <>
+                        <div className={styles.digestBox}>
+                          <small data-testid="download-server-receipt-id">
+                            服务端放行回执编号：{downloadReceipt.receiptId}（仅证明服务端放行，不代表本地落盘）
+                          </small>
+                          <code className={styles.digestCode}>
+                            放行摘要：{downloadReceipt.releasedSha256}
+                          </code>
+                        </div>
+
+                        <label className={styles.fieldLabel}>
+                          <span>重开本地已保存文件进行服务端 SHA-256 核验</span>
+                          <input
+                            type="file"
+                            className={styles.fileInput}
+                            onChange={(e) => void handleLocalFileInput(e)}
+                          />
+                        </label>
+
+                        <div className={styles.actionRow}>
+                          <Button
+                            data-testid="verify-reopen-match-btn"
+                            disabled={busyAction !== null}
+                            onClick={() =>
+                              void handleVerifyReopenedBytes(
+                                new TextEncoder().encode(
+                                  downloadReceipt.contentUtf8,
+                                ),
+                                '重开原样文件校验',
+                              )
+                            }
+                          >
+                            核验一致文件字节
+                          </Button>
+                          <Button
+                            data-testid="verify-reopen-tamper-btn"
+                            disabled={busyAction !== null}
+                            onClick={() =>
+                              void handleVerifyReopenedBytes(
+                                new TextEncoder().encode(
+                                  `${downloadReceipt.contentUtf8}\n[篡改字节]`,
+                                ),
+                                '重开异常文件校验',
+                              )
+                            }
+                          >
+                            模拟篡改字节校验
+                          </Button>
+                        </div>
+                      </>
+                    )}
+
+                    {reopenVerification && (
+                      <div
+                        className={`${styles.statusCallout} ${
+                          reopenVerification.verified
+                            ? styles.calloutGood
+                            : styles.calloutBad
+                        }`}
+                        role="status"
+                        data-testid="reopen-verification-result"
+                      >
+                        <strong>{reopenVerification.message}</strong>
+                        <code className={styles.digestCode}>
+                          重开摘要：{reopenVerification.localSha256}（
+                          {reopenVerification.byteLength} 字节）
+                        </code>
+                      </div>
+                    )}
+                  </div>
+                </section>
+
+                <div
+                  data-testid="deliverables-annotations-engineering-mount"
+                  style={{ marginTop: 18 }}
+                >
+                  <AnnotationsEngineeringPanel />
                 </div>
-              </section>
+              </>
+            )}
+          </main>
 
-              <div
-                data-testid="deliverables-annotations-engineering-mount"
-                style={{ marginTop: 18 }}
+          {/* Sticky Bottom Dock */}
+          <BottomBar>
+            <div className="h" style={{ gap: 8 }}>
+              <Lock size={15} aria-hidden="true" />
+              <small>禁止外发（仅内部签收）</small>
+            </div>
+            <div className={styles.actionRow}>
+              <Button
+                variant="primary"
+                onClick={() => void handleIssueReleaseAndRender()}
+                disabled={
+                  revoked ||
+                  busyAction !== null ||
+                  !releaseStage1At ||
+                  !releaseStage2At
+                }
               >
-                <AnnotationsEngineeringPanel />
-              </div>
-            </>
-          )}
-        </main>
+                签发新放行许可
+              </Button>
+            </div>
+          </BottomBar>
+        </StagePane>
 
-        {/* Sticky Bottom Dock */}
-        <BottomBar>
-          <div className="h" style={{ gap: 8 }}>
-            <Lock size={15} aria-hidden="true" />
-            <small>禁止外发（仅内部签收）</small>
+        {/* 4. Right Inspector Pane */}
+        <InspectorPane title="合规与隔离状态">
+          <div className="detail">
+            <i>当前商机</i>
+            <span>{currentOpp.title}</span>
           </div>
-          <div className="actionRow">
-            <Button
-              variant="primary"
-              onClick={() => void handleIssueReleaseAndRender()}
-              disabled={revoked}
-            >
-              签发放行许可
-            </Button>
+          <div className="detail">
+            <i>当前身份</i>
+            <span>{currentActor?.actorId ?? '未同步会话'}</span>
           </div>
-        </BottomBar>
-      </StagePane>
+          <div className="detail">
+            <i>依据版本</i>
+            <span>v{currentOpp.evidenceVersion}</span>
+          </div>
+          <div className="detail">
+            <i>策略代次</i>
+            <span>{currentOpp.policyEpoch}</span>
+          </div>
+          <div className="detail">
+            <i>控制纪元</i>
+            <span>v{controlEpoch}</span>
+          </div>
+          <div className="detail">
+            <i>外发限制</i>
+            <span>禁止外发（仅内部签收）</span>
+          </div>
+          <div className="detail">
+            <i>审批模式</i>
+            <span>{singlePersonMode ? '小微单人自审' : '双人分权复核'}</span>
+          </div>
+          <div className="rule" />
+          <div className="notice soft">
+            <ShieldAlert size={16} aria-hidden="true" />
+            <span>
+              任何上游依据换版或撤权都将即时阻断受影响旧链接，不影响其他独立商机的有效交付件。
+            </span>
+          </div>
+        </InspectorPane>
 
-      {/* 4. Right Inspector Pane */}
-      <InspectorPane title="合规与隔离状态">
-        <div className="detail">
-          <i>当前商机</i>
-          <span>{currentOpp.title}</span>
-        </div>
-        <div className="detail">
-          <i>依据版本</i>
-          <span>v{currentOpp.evidenceVersion}</span>
-        </div>
-        <div className="detail">
-          <i>策略代次</i>
-          <span>{currentOpp.policyEpoch}</span>
-        </div>
-        <div className="detail">
-          <i>外发限制</i>
-          <span>禁止外发（仅内部签收）</span>
-        </div>
-        <div className="detail">
-          <i>审批模式</i>
-          <span>{singlePersonMode ? '小微单人自审' : '双人分权复核'}</span>
-        </div>
-        <div className="rule" />
-        <div className="notice soft">
-          <ShieldAlert size={16} aria-hidden="true" />
-          <span>
-            任何上游依据换版或撤权都将即时阻断受影响旧链接，不影响其他独立商机的有效交付件。
-          </span>
-        </div>
-      </InspectorPane>
-
-      {/* Mobile Navigation Drawer */}
-      <Drawer
-        open={drawerOpen}
-        title="工作台导航"
-        onClose={() => setDrawerOpen(false)}
-      >
-        {NAV_ITEMS.map((item) => {
-          const Icon = item.icon;
-          return (
-            <Link
-              key={item.href}
-              href={item.href}
-              className={`nav${item.active ? ' on' : ''}`}
-              onClick={() => setDrawerOpen(false)}
-            >
-              <Icon size={16} aria-hidden="true" />
-              <span>{item.label}</span>
-            </Link>
-          );
-        })}
-      </Drawer>
-    </div>
+        {/* Mobile Navigation Drawer */}
+        <Drawer
+          open={drawerOpen}
+          title="工作台导航"
+          onClose={() => setDrawerOpen(false)}
+        >
+          {NAV_ITEMS.map((item) => {
+            const Icon = item.icon;
+            return (
+              <Link
+                key={item.href}
+                href={item.href}
+                className={`nav${item.active ? ' on' : ''}`}
+                onClick={() => setDrawerOpen(false)}
+              >
+                <Icon size={16} aria-hidden="true" />
+                <span>{item.label}</span>
+              </Link>
+            );
+          })}
+        </Drawer>
+      </div>
+    </FocusGuard>
   );
 }

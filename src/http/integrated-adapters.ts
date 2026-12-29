@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import type { Pool } from 'pg';
+import type { Pool, PoolClient } from 'pg';
 import type { Actor, AuthorizationGrant, ExecutionMode } from '@contracts/index';
 import { createAppDb, createAppPool } from '@db/pools';
 import {
@@ -10,10 +10,11 @@ import {
   assertExactPartitionNotRevokedSync,
   assertNotRevokedSync,
   createControlEpochMemory,
+  internalBucketToPublicEpoch,
+  publicEpochToInternalBucket,
   publishRevocationEpochAtomic,
   readControlHealthSync,
   readExactPartitionBucketSync,
-  readGlobalEpochSync,
   readHeartbeatMsSync,
   readPartitionEpochSync,
   type ControlEpochMemoryView,
@@ -249,6 +250,8 @@ export async function executePgL0InvalidationForActor(params: {
   executionMode?: ExecutionMode;
   controlEpoch?: number;
   requestId: string;
+  /** Codex P0-05: Reuse caller's active PG transaction PoolClient for single-TX atomicity. */
+  existingClient?: PoolClient;
 }): Promise<LivePgL0InvalidationAttempt> {
   const isProduction =
     process.env.NODE_ENV === 'production' ||
@@ -260,7 +263,8 @@ export async function executePgL0InvalidationForActor(params: {
 
   const configuredUrl = resolveLivePgDatabaseUrl(params.pgHooks);
   const pgRequired = Boolean(
-    params.pgHooks?.appPool ||
+    params.existingClient ||
+      params.pgHooks?.appPool ||
       params.pgHooks?.requirePgL0FastPath ||
       configuredUrl ||
       isProduction,
@@ -271,13 +275,15 @@ export async function executePgL0InvalidationForActor(params: {
   }
 
   const poolRef = getOrCreateAppPool(params.pgHooks);
-  if (!poolRef) {
+  if (!poolRef && !params.existingClient) {
     throw new PgL0FastPathUnavailableError(
       'PG_L0_FAST_PATH_UNAVAILABLE: PostgreSQL 18 is required in production/serving mode, but DATABASE_URL is not configured; refusing silent in-memory fallback',
     );
   }
 
-  const appDb = createAppDb(poolRef.pool);
+  const appDb = poolRef
+    ? createAppDb(poolRef.pool)
+    : (undefined as unknown as ReturnType<typeof createAppDb>);
 
   try {
     const output = await executeL0InvalidationFastPath(appDb, {
@@ -289,6 +295,7 @@ export async function executePgL0InvalidationForActor(params: {
       ifMatchEvidenceVersion: params.ifMatchEvidenceVersion,
       executionMode: params.executionMode ?? 'byok',
       controlEpoch: params.controlEpoch ?? 1,
+      existingClient: params.existingClient,
       caller: {
         viewerActorId: params.actor.actorId,
         tenantId: params.actor.tenantId,
@@ -448,7 +455,7 @@ export function createIntegratedRuntimeAdapters(options?: {
       const maxBucket = Math.max(partitionBucket, wildcardBucket);
       // Partition buckets start at 0 before first revoke; API EpochSchema is >= 1,
       // so public controlEpoch = bucket + 1 (1 initially, 2 after 1st revoke, etc.)
-      return Math.max(1, maxBucket + 1);
+      return internalBucketToPublicEpoch(maxBucket);
     },
     getPartitionControlEpoch(
       tenantId: string,
@@ -458,7 +465,7 @@ export function createIntegratedRuntimeAdapters(options?: {
       const partitionKey = `${tenantId}:${opportunityId ?? '*'}`;
       // P0-1: Read ONLY the raw exact partition bucket slot (NEVER max with wildcard!)
       const exactBucket = readExactPartitionBucketSync(view, partitionKey);
-      return Math.max(1, exactBucket + 1);
+      return internalBucketToPublicEpoch(exactBucket);
     },
     getExactPartitionEpoch(
       tenantId: string,
@@ -467,20 +474,36 @@ export function createIntegratedRuntimeAdapters(options?: {
       const { view } = resolveActiveView();
       const partitionKey = `${tenantId}:${opportunityId ?? '*'}`;
       const exactBucket = readExactPartitionBucketSync(view, partitionKey);
-      return Math.max(1, exactBucket + 1);
+      return internalBucketToPublicEpoch(exactBucket);
     },
     assertExactPartitionNotRevokedSync(
       tenantId: string,
-      opportunityId?: string | null,
-      expectedExactEpoch?: number,
+      opportunityId: string | null | undefined,
+      expectedExactEpoch: number,
       maxHeartbeatAgeMs?: number,
     ): void {
       const { view, handle } = resolveActiveView();
       const partitionKey = `${tenantId}:${opportunityId ?? '*'}`;
+      // Codex P0-04 / Grok P1-7 / Attempt 3 P0-A1: Fail closed if expectedExactEpoch is missing/invalid (NEVER copy live bucket!)
+      if (
+        typeof expectedExactEpoch !== 'number' ||
+        !Number.isInteger(expectedExactEpoch) ||
+        expectedExactEpoch < 1
+      ) {
+        const observed = readExactPartitionBucketSync(view, partitionKey);
+        throw new ControlRevocationError(
+          'REVOKED',
+          `CONTROL_EPOCH_REQUIRED: expectedExactEpoch is mandatory for partition ${partitionKey}`,
+          {
+            partitionKey,
+            expectedEpoch: 0,
+            observedEpoch: observed,
+            heartbeatAgeMs: Number.POSITIVE_INFINITY,
+          },
+        );
+      }
       const effectiveExpectedBucket =
-        expectedExactEpoch !== undefined
-          ? Math.max(0, expectedExactEpoch - 1)
-          : readExactPartitionBucketSync(view, partitionKey);
+        publicEpochToInternalBucket(expectedExactEpoch);
 
       if (handle) {
         assertExactPartitionNotRevokedSync(
@@ -525,7 +548,8 @@ export function createIntegratedRuntimeAdapters(options?: {
         partitionKey,
         Math.max(1, currentBucket + 1),
       );
-      return Math.max(1, published.bucketEpoch + 1, readGlobalEpochSync(view));
+      // Codex P1-03: Return exact partition public epoch (NEVER inflated by unrelated global epoch!)
+      return internalBucketToPublicEpoch(published.bucketEpoch);
     },
     assertNotRevokedSync(
       tenantId: string,
@@ -535,11 +559,13 @@ export function createIntegratedRuntimeAdapters(options?: {
     ): void {
       const { view, handle } = resolveActiveView();
       const partitionKey = `${tenantId}:${opportunityId ?? '*'}`;
-      // Translate public controlEpoch (>= 1, where 1 == bucket 0) to SharedArrayBuffer bucket epoch
+      // Translate public controlEpoch (>= 1, where 1 == bucket 0) to SharedArrayBuffer bucket epoch.
+      // P0-C fail-closed: NEVER copy the current bumped partition epoch when expectedEpoch is omitted;
+      // missing expectedEpoch binds strictly to initial bucket 0 (public epoch 1) so any C01 revocation rejects.
       const effectiveExpectedBucket =
         expectedEpoch !== undefined
-          ? Math.max(0, expectedEpoch - 1)
-          : readPartitionEpochSync(view, partitionKey);
+          ? publicEpochToInternalBucket(expectedEpoch)
+          : 0;
 
       if (handle) {
         // Real out-of-loop control plane is attached: ALWAYS enforce full health +

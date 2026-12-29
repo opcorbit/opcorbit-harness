@@ -1,8 +1,6 @@
 import React from 'react';
 import { ScrollView, StyleSheet, Text, View } from 'react-native';
 import { useRouter } from 'expo-router';
-import { SafeAreaView } from 'react-native-safe-area-context';
-import { ByosBanner } from '../../src/components/ByosBanner';
 import { OfflineGuardBanner } from '../../src/components/OfflineGuardBanner';
 import {
   Badge,
@@ -41,10 +39,7 @@ export default function WorkboardScreen() {
   );
 
   return (
-    <SafeAreaView
-      edges={['top']}
-      style={[styles.safe, { backgroundColor: palette.chrome }]}
-    >
+    <View style={[styles.safe, { backgroundColor: palette.chrome }]}>
       <View
         style={[
           styles.masthead,
@@ -63,7 +58,6 @@ export default function WorkboardScreen() {
       </View>
 
       <ScrollView contentContainerStyle={styles.scrollContent}>
-        <ByosBanner compact />
         <OfflineGuardBanner />
         <RevokedScreenGuard onReverify={() => router.push('/login')} />
 
@@ -138,7 +132,7 @@ export default function WorkboardScreen() {
           </>
         )}
       </ScrollView>
-    </SafeAreaView>
+    </View>
   );
 }
 

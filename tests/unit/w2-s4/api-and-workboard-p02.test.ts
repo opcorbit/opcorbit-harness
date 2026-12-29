@@ -155,6 +155,7 @@ describe('Wave 2 Slot 4 — HTTP Route Handlers & Grok Wave 1 P0-2 Control-Plane
           deviceId: 'macos_host_01',
           deviceTrustId: macData.data.device.deviceTrustId,
           deviceToken: macData.data.deviceToken,
+          expectedControlEpoch: macData.data.device.controlEpochAtBind,
           operationId: 'op_f08_mac_01',
         },
         {
@@ -179,6 +180,7 @@ describe('Wave 2 Slot 4 — HTTP Route Handlers & Grok Wave 1 P0-2 Control-Plane
           deviceId: 'iphone_16_pro',
           deviceTrustId: iphoneData.data.device.deviceTrustId,
           deviceToken: iphoneData.data.deviceToken,
+          expectedControlEpoch: iphoneData.data.device.controlEpochAtBind,
           operationId: 'op_f08_iphone_01',
         },
         {

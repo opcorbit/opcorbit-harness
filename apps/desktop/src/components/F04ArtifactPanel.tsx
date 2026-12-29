@@ -1,10 +1,11 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   CheckCircle2,
   EyeOff,
   FileCheck2,
   FolderOpen,
   Play,
+  RefreshCw,
   Save,
   ShieldAlert,
   ShieldX,
@@ -12,8 +13,16 @@ import {
 import {
   F04_DEFAULT_FILENAME,
   F04_STALE_V1_DRAFT,
-  buildF04ApprovedV2Content,
 } from '../data/syntheticFixtures';
+import {
+  fetchDesktopAuthorizedArtifacts,
+  fetchDesktopServerArtifactForExport,
+  reopenAndVerifyBoundArtifact,
+  type DesktopAuthStatus,
+  type DesktopAuthorizedArtifactSummary,
+  type DesktopExportedServerArtifact,
+  type DesktopServerReopenVerification,
+} from '../lib/apiClient';
 import {
   computeSha256Hex,
   isTauriRuntime,
@@ -27,118 +36,289 @@ import {
 
 export interface F04ArtifactPanelProps {
   currentReleaseEpoch: number;
+  policyEpoch: number;
+  serverUrl: string;
+  sessionToken: string | null;
+  sessionOrigin: string | null;
+  authStatus: DesktopAuthStatus;
+  backendReachable: boolean;
+  revokedCleared: boolean;
   lastFocusRestored: string | null;
   autoRunVerify?: boolean;
   onOpenCommandPalette: () => void;
   onVerificationUpdate: (summary: string) => void;
+  onAuthInvalidated?: (reason: string) => void;
+  onServerEpochAdvance?: (nextEpoch: number) => void;
 }
+
+const F04_DEFAULT_ARTIFACT_ID = 'art_alpha_visible_001';
+const F04_STALE_PROBE_FILENAME = 'f04-stale-epoch-probe.md';
 
 export function F04ArtifactPanel({
   currentReleaseEpoch,
+  policyEpoch,
+  serverUrl,
+  sessionToken,
+  sessionOrigin,
+  authStatus,
+  backendReachable,
+  revokedCleared,
   lastFocusRestored,
   autoRunVerify = false,
   onOpenCommandPalette,
   onVerificationUpdate,
+  onAuthInvalidated,
+  onServerEpochAdvance,
 }: F04ArtifactPanelProps) {
   const [imeNote, setImeNote] = useState(
-    '【内部复核意见】已核对合成商机A单页内容，无未核实报价与吞吐承诺，同意内部沙箱保存（epoch 2）。',
+    '【本地复核备忘】仅用于中文输入法（IME）与焦点恢复验证，不会篡改或替代服务端不可变工件字节。',
   );
   const [isComposing, setIsComposing] = useState(false);
   const [imeEventsCount, setImeEventsCount] = useState(0);
 
-  const [expectedSha256, setExpectedSha256] = useState<string>('计算中…');
-  const [viewClosed, setViewClosed] = useState(false);
-  const [savedReceipt, setSavedReceipt] = useState<SavedArtifactReceipt | null>(null);
-  const [reopenReceipt, setReopenReceipt] = useState<VerifiedReopenReceipt | null>(null);
-  const [staleRejection, setStaleRejection] = useState<SecurityCommandError | null>(null);
-  const [traversalRejection, setTraversalRejection] = useState<SecurityCommandError | null>(null);
+  const [authorizedArtifacts, setAuthorizedArtifacts] = useState<
+    DesktopAuthorizedArtifactSummary[]
+  >([]);
+  const [selectedArtifactId, setSelectedArtifactId] = useState<string>(
+    F04_DEFAULT_ARTIFACT_ID,
+  );
+  const [exportedArtifact, setExportedArtifact] =
+    useState<DesktopExportedServerArtifact | null>(null);
+  const [viewClosed, setViewClosed] = useState(true);
+  const [savedReceipt, setSavedReceipt] = useState<SavedArtifactReceipt | null>(
+    null,
+  );
+  const [reopenReceipt, setReopenReceipt] =
+    useState<VerifiedReopenReceipt | null>(null);
+  const [serverVerification, setServerVerification] =
+    useState<DesktopServerReopenVerification | null>(null);
+  const [reopenRejection, setReopenRejection] =
+    useState<SecurityCommandError | null>(null);
+  const [staleRejection, setStaleRejection] =
+    useState<SecurityCommandError | null>(null);
+  const [traversalRejection, setTraversalRejection] =
+    useState<SecurityCommandError | null>(null);
   const [busyStep, setBusyStep] = useState<string | null>(null);
 
   const imeInputRef = useRef<HTMLInputElement | null>(null);
   const autoVerifyRanRef = useRef(false);
 
-  const artifactEpoch = currentReleaseEpoch;
-  const approvedContent = buildF04ApprovedV2Content(imeNote);
+  const isAuthenticatedOnOrigin =
+    authStatus === 'AUTHENTICATED' &&
+    Boolean(sessionToken) &&
+    sessionOrigin === serverUrl;
+
+  // Fail-closed screen hygiene: clear in-memory preview immediately on C01 revocation or auth loss.
+  // Note: persisted disk artifact & .f04-bindings/*.binding.json stay bound to their originalReleaseEpoch.
+  useEffect(() => {
+    if (revokedCleared || !isAuthenticatedOnOrigin) {
+      setReopenReceipt(null);
+      setServerVerification(null);
+      setExportedArtifact(null);
+      setViewClosed(true);
+    }
+  }, [revokedCleared, isAuthenticatedOnOrigin, serverUrl, sessionToken]);
+
+  const loadAuthorizedArtifacts = useCallback(async () => {
+    if (!isAuthenticatedOnOrigin || !sessionToken) {
+      setAuthorizedArtifacts([]);
+      return;
+    }
+    const res = await fetchDesktopAuthorizedArtifacts({
+      serverUrl,
+      sessionToken,
+      sessionOrigin,
+    });
+    if (!res.ok) {
+      if (res.clearClientCache || res.status === 401) {
+        onAuthInvalidated?.(res.message);
+      }
+      return;
+    }
+    setAuthorizedArtifacts(res.artifacts);
+    if (
+      res.artifacts.length > 0 &&
+      !res.artifacts.some((a) => a.artifactId === selectedArtifactId)
+    ) {
+      setSelectedArtifactId(res.artifacts[0]!.artifactId);
+    }
+  }, [
+    isAuthenticatedOnOrigin,
+    sessionToken,
+    serverUrl,
+    sessionOrigin,
+    selectedArtifactId,
+    onAuthInvalidated,
+  ]);
 
   useEffect(() => {
-    let cancelled = false;
-    computeSha256Hex(approvedContent).then((digest) => {
-      if (!cancelled) setExpectedSha256(digest);
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [approvedContent]);
+    if (isAuthenticatedOnOrigin && backendReachable) {
+      void loadAuthorizedArtifacts();
+    }
+  }, [isAuthenticatedOnOrigin, backendReachable, loadAuthorizedArtifacts]);
 
-  const handleSave = async () => {
+  // Step 1: Fetch real immutable artifact from server, verify SHA-256, and persist file + immutable binding on disk.
+  const handleSave = async (): Promise<SavedArtifactReceipt | null> => {
     setBusyStep('saving');
+    setReopenRejection(null);
     try {
-      const digest = await computeSha256Hex(approvedContent);
-      setExpectedSha256(digest);
-      const receipt = await saveVerifiedArtifact(F04_DEFAULT_FILENAME, approvedContent, digest);
+      const exportedRes = await fetchDesktopServerArtifactForExport({
+        serverUrl,
+        sessionToken,
+        sessionOrigin,
+        artifactId: selectedArtifactId,
+      });
+
+      if (!exportedRes.ok) {
+        if (exportedRes.clearClientCache || exportedRes.status === 401) {
+          onAuthInvalidated?.(exportedRes.message);
+        }
+        const errObj: SecurityCommandError = {
+          code: exportedRes.code,
+          message: exportedRes.message,
+        };
+        setReopenRejection(errObj);
+        setReopenReceipt(null);
+        setServerVerification(null);
+        setViewClosed(true);
+        onVerificationUpdate(`导出被拒绝 (Fail-Closed): ${errObj.code}`);
+        return null;
+      }
+
+      const exp = exportedRes.exported;
+      const receipt = await saveVerifiedArtifact({
+        filename: F04_DEFAULT_FILENAME,
+        content: exp.contentUtf8,
+        expectedSha256: exp.sha256Digest,
+        artifactId: exp.artifactId,
+        releaseId: exp.releaseId,
+        originalReleaseEpoch: exp.originalReleaseEpoch,
+        serverReleaseReceiptId: exp.serverReleaseReceiptId,
+        boundOrigin: exp.boundOrigin,
+      });
+
+      setExportedArtifact(exp);
       setSavedReceipt(receipt);
       setReopenReceipt(null);
+      setServerVerification(null);
       setViewClosed(false);
-      onVerificationUpdate(`已保存 ${receipt.filename} (${receipt.byte_length} B)`);
-      return receipt;
-    } finally {
-      setBusyStep(null);
-    }
-  };
-
-  const handleCloseResetView = () => {
-    setViewClosed(true);
-    setReopenReceipt(null);
-  };
-
-  const handleReopenAndVerify = async (overrideDigest?: string) => {
-    setBusyStep('reopening');
-    try {
-      const digest = overrideDigest ?? (await computeSha256Hex(approvedContent));
-      const receipt = await reopenAndVerifyArtifact(
-        F04_DEFAULT_FILENAME,
-        digest,
-        currentReleaseEpoch,
-        artifactEpoch,
+      onVerificationUpdate(
+        `已绑定落盘 ${receipt.artifact_id} (originalEpoch=${receipt.original_release_epoch}, ${receipt.byte_length} B)`,
       );
-      setViewClosed(false);
-      setReopenReceipt(receipt);
-      onVerificationUpdate(`重开 SHA-256 逐字节匹配 (${receipt.sha256.slice(0, 12)}…)`);
       return receipt;
     } catch (err) {
       const normalized = normalizeSecurityError(err);
-      setStaleRejection(normalized);
+      setReopenRejection(normalized);
+      onVerificationUpdate(`落盘失败: ${normalized.code}`);
       return null;
     } finally {
       setBusyStep(null);
     }
   };
 
-  const handleTestStaleDraftRejection = async () => {
-    setBusyStep('stale');
+  // Step 2: Close & purge in-memory preview buffer (disk file + persisted binding remain intact).
+  const handleCloseResetView = () => {
+    setViewClosed(true);
+    setReopenReceipt(null);
+    setServerVerification(null);
+    setExportedArtifact(null);
+  };
+
+  // Step 3: Dual-Gate Reopen Verification (Local Disk SHA-256 + Persisted Original Epoch + Independent Server C01 Check).
+  const handleReopenAndVerify = async (): Promise<VerifiedReopenReceipt | null> => {
+    setBusyStep('reopening');
+    setReopenRejection(null);
     try {
-      const staleDigest = await computeSha256Hex(F04_STALE_V1_DRAFT);
-      const staleEpoch = Math.max(0, currentReleaseEpoch - 1);
-      await reopenAndVerifyArtifact(
-        F04_DEFAULT_FILENAME,
-        staleDigest,
+      const result = await reopenAndVerifyBoundArtifact({
+        filename: F04_DEFAULT_FILENAME,
         currentReleaseEpoch,
-        staleEpoch,
+        expectedArtifactId: savedReceipt?.artifact_id ?? selectedArtifactId,
+        serverUrl,
+        sessionToken,
+        sessionOrigin,
+      });
+
+      if (!result.ok) {
+        setViewClosed(true);
+        setReopenReceipt(null);
+        setServerVerification(null);
+        if (result.clearClientCache || result.status === 401) {
+          onAuthInvalidated?.(result.message);
+        }
+        if (
+          typeof result.authoritativeServerEpoch === 'number' &&
+          result.authoritativeServerEpoch > currentReleaseEpoch
+        ) {
+          onServerEpochAdvance?.(result.authoritativeServerEpoch);
+        }
+        const errObj: SecurityCommandError = {
+          code: result.code,
+          message: result.message,
+        };
+        setReopenRejection(errObj);
+        onVerificationUpdate(`重开核验拒绝 (Fail-Closed): ${errObj.code}`);
+        return null;
+      }
+
+      setViewClosed(false);
+      setReopenReceipt(result.localReceipt);
+      setServerVerification(result.serverVerification);
+      onVerificationUpdate(
+        `双端核验通过 ${result.localReceipt.artifact_id} (originalEpoch=${result.localReceipt.original_release_epoch}, SHA-256 ${result.localReceipt.sha256.slice(0, 12)}…)`,
       );
-    } catch (err) {
-      const normalized = normalizeSecurityError(err);
-      setStaleRejection(normalized);
-      onVerificationUpdate(`已拒绝旧稿: ${normalized.code}`);
+      return result.localReceipt;
     } finally {
       setBusyStep(null);
     }
   };
 
+  // Step 4: Negative control — save a probe bound at original_release_epoch=1, then reopen at epoch >= 2 (same bytes!).
+  const handleTestStaleDraftRejection = async () => {
+    setBusyStep('stale');
+    try {
+      const staleDigest = await computeSha256Hex(F04_STALE_V1_DRAFT);
+      await saveVerifiedArtifact({
+        filename: F04_STALE_PROBE_FILENAME,
+        content: F04_STALE_V1_DRAFT,
+        expectedSha256: staleDigest,
+        artifactId: 'art_stale_probe_001',
+        releaseId: 'rel_stale_probe_001',
+        originalReleaseEpoch: 1,
+        serverReleaseReceiptId: 'rcpt_stale_probe_001',
+        boundOrigin: serverUrl,
+      });
+
+      // Attempt to reopen the exact same disk bytes after authoritative release epoch advanced >= 2.
+      const advancedEpoch = Math.max(2, currentReleaseEpoch + 1);
+      await reopenAndVerifyArtifact({
+        filename: F04_STALE_PROBE_FILENAME,
+        currentReleaseEpoch: advancedEpoch,
+        expectedArtifactId: 'art_stale_probe_001',
+      });
+    } catch (err) {
+      const normalized = normalizeSecurityError(err);
+      setStaleRejection(normalized);
+      onVerificationUpdate(`已阻断旧纪元同字节工件: ${normalized.code}`);
+    } finally {
+      setBusyStep(null);
+    }
+  };
+
+  // Step 5: Negative control — path traversal probe.
   const handleTestPathTraversal = async () => {
     setBusyStep('traversal');
     try {
       const digest = await computeSha256Hex('blocked');
-      await saveVerifiedArtifact('../etc/passwd', 'blocked', digest);
+      await saveVerifiedArtifact({
+        filename: '../etc/passwd',
+        content: 'blocked',
+        expectedSha256: digest,
+        artifactId: 'art_probe_trav_001',
+        releaseId: 'rel_probe_trav_001',
+        originalReleaseEpoch: 1,
+        serverReleaseReceiptId: 'rcpt_probe_trav_001',
+        boundOrigin: serverUrl,
+      });
     } catch (err) {
       setTraversalRejection(normalizeSecurityError(err));
     } finally {
@@ -148,8 +328,10 @@ export function F04ArtifactPanel({
 
   const handleRunFullF04Loop = async () => {
     const saved = await handleSave();
-    setViewClosed(true);
-    await handleReopenAndVerify(saved.sha256);
+    if (saved) {
+      handleCloseResetView();
+      await handleReopenAndVerify();
+    }
     await handleTestStaleDraftRejection();
     await handleTestPathTraversal();
   };
@@ -161,6 +343,18 @@ export function F04ArtifactPanel({
     }
   });
 
+  const activeBoundEpoch =
+    reopenReceipt?.original_release_epoch ??
+    savedReceipt?.original_release_epoch ??
+    exportedArtifact?.originalReleaseEpoch ??
+    null;
+
+  const activeBoundDigest =
+    reopenReceipt?.sha256 ??
+    savedReceipt?.sha256 ??
+    exportedArtifact?.sha256Digest ??
+    '尚未从服务端拉取并绑定不可变工件';
+
   return (
     <div className="stack" data-testid="f04-artifact-panel">
       {/* Header Action Bar */}
@@ -169,34 +363,83 @@ export function F04ArtifactPanel({
           <div>
             <div className="h wrap">
               <FileCheck2 size={16} aria-hidden="true" />
-              <h3>F04 交付件受控保存 · 关闭重开字节摘要核验 · 旧稿拒绝</h3>
+              <h3>F04 真纪元绑定保存 · 关闭重开双端核验（本地 SHA-256 + 服务端 C01）</h3>
               <span className={`chip ${isTauriRuntime() ? 'tone-good' : 'tone-info'}`}>
                 {isTauriRuntime() ? 'Tauri 2 Native Rust IPC' : 'Web Preview Fallback'}
               </span>
             </div>
             <small>
-              目标文件 <code>{F04_DEFAULT_FILENAME}</code> · 当前权威纪元{' '}
-              <code>current_release_epoch={currentReleaseEpoch}</code> · 沙箱目录隔离（禁止{' '}
-              <code>..</code> 与符号链接）
+              目标文件 <code>{F04_DEFAULT_FILENAME}</code> · 当前界面纪元{' '}
+              <code>currentReleaseEpoch={currentReleaseEpoch}</code> /{' '}
+              <code>policyEpoch={policyEpoch}</code> · 持久化原纪元{' '}
+              <code>
+                originalReleaseEpoch={activeBoundEpoch ?? '未绑定'}
+              </code>
+              （禁止自比合成纪元）
             </small>
           </div>
-          <button
-            type="button"
-            className="btn primary"
-            data-testid="f04-run-full-loop"
-            disabled={busyStep !== null}
-            onClick={handleRunFullF04Loop}
+          <div className="h wrap" style={{ gap: 6 }}>
+            <button
+              type="button"
+              className="btn"
+              disabled={busyStep !== null || !isAuthenticatedOnOrigin}
+              onClick={() => void loadAuthorizedArtifacts()}
+            >
+              <RefreshCw size={13} aria-hidden="true" />
+              <span>刷新授权工件</span>
+            </button>
+            <button
+              type="button"
+              className="btn primary"
+              data-testid="f04-run-full-loop"
+              disabled={busyStep !== null}
+              onClick={() => void handleRunFullF04Loop()}
+            >
+              <Play size={13} aria-hidden="true" />
+              <span>一键运行 F04 真纪元闭环核验</span>
+            </button>
+          </div>
+        </div>
+
+        {/* Authoritative Server Artifact Selector */}
+        <div className="between wrap" style={{ gap: 8 }}>
+          <label className="h wrap" style={{ gap: 6, fontSize: 12 }}>
+            <strong>服务端不可变工件：</strong>
+            <select
+              aria-label="选择服务端不可变工件"
+              className="select"
+              style={{ width: 'auto', padding: '4px 8px', fontSize: 12 }}
+              value={selectedArtifactId}
+              onChange={(e) => setSelectedArtifactId(e.target.value)}
+            >
+              {authorizedArtifacts.length === 0 ? (
+                <option value={F04_DEFAULT_ARTIFACT_ID}>
+                  {F04_DEFAULT_ARTIFACT_ID}（登录后拉取实时清单）
+                </option>
+              ) : (
+                authorizedArtifacts.map((art) => (
+                  <option key={art.artifactId} value={art.artifactId}>
+                    {art.artifactId} · {art.releaseId} · v{art.version} ({art.approvalStatus})
+                  </option>
+                ))
+              )}
+            </select>
+          </label>
+          <span
+            className={`chip ${isAuthenticatedOnOrigin ? 'tone-good' : 'tone-warn'}`}
+            data-testid="f04-server-binding-status"
           >
-            <Play size={13} aria-hidden="true" />
-            <span>一键运行 F04 完整闭环核验</span>
-          </button>
+            {isAuthenticatedOnOrigin
+              ? `已连接权威服务 ${serverUrl}（重开必核 C01 撤权态）`
+              : '未完成服务端认证：导出与重开按 Fail-Closed 全部拒绝'}
+          </span>
         </div>
 
         {/* Chinese IME + Focus Restoration Strip */}
         <div className="grid-2">
           <div className="stack" style={{ gap: 6 }}>
             <label htmlFor="f04-chinese-ime-input" style={{ fontSize: 12, fontWeight: 560 }}>
-              中文输入法（IME）与批注核验输入框
+              中文输入法（IME）复核备忘（仅本地输入校验，不改写服务端不可变字节）
             </label>
             <input
               id="f04-chinese-ime-input"
@@ -251,15 +494,17 @@ export function F04ArtifactPanel({
         <button
           type="button"
           className="btn primary"
+          data-testid="f04-save-btn"
           disabled={busyStep !== null}
-          onClick={handleSave}
+          onClick={() => void handleSave()}
         >
           <Save size={13} aria-hidden="true" />
-          <span>1. 受控保存到沙箱</span>
+          <span>1. 从服务端拉取并绑定保存到沙箱</span>
         </button>
         <button
           type="button"
           className="btn"
+          data-testid="f04-close-btn"
           disabled={busyStep !== null}
           onClick={handleCloseResetView}
         >
@@ -269,46 +514,63 @@ export function F04ArtifactPanel({
         <button
           type="button"
           className="btn"
+          data-testid="f04-reopen-btn"
           disabled={busyStep !== null}
-          onClick={() => handleReopenAndVerify()}
+          onClick={() => void handleReopenAndVerify()}
         >
           <FolderOpen size={13} aria-hidden="true" />
-          <span>3. 从磁盘重开并校验 SHA-256</span>
+          <span>3. 重开核验（本地 SHA-256 + 服务端 C01）</span>
         </button>
         <button
           type="button"
           className="btn danger"
+          data-testid="f04-stale-probe-btn"
           disabled={busyStep !== null}
-          onClick={handleTestStaleDraftRejection}
+          onClick={() => void handleTestStaleDraftRejection()}
         >
           <ShieldX size={13} aria-hidden="true" />
-          <span>4. 验证旧稿拒绝 (epoch 1 &lt; {currentReleaseEpoch})</span>
+          <span>4. 验证同字节旧纪元拒绝 (originalEpoch=1)</span>
         </button>
         <button
           type="button"
           className="btn danger"
+          data-testid="f04-traversal-probe-btn"
           disabled={busyStep !== null}
-          onClick={handleTestPathTraversal}
+          onClick={() => void handleTestPathTraversal()}
         >
           <ShieldAlert size={13} aria-hidden="true" />
           <span>5. 验证路径穿越拦截 (../etc/passwd)</span>
         </button>
       </div>
 
-      {/* Deterministic Rust Receipts & Rejections (above the fold for immediate F04 auditability) */}
+      {/* Deterministic Rust + Server Receipts & Fail-Closed Rejections */}
       <div className="grid-2">
         <section className="tile stack" style={{ gap: 6, padding: '10px 13px' }}>
-          <h3>沙箱保存与重开逐字节核验回执</h3>
+          <h3>不可变绑定保存与双端重开回执</h3>
           {savedReceipt || reopenReceipt ? (
-            <div className="notice good" style={{ flexDirection: 'column', gap: 3, padding: '8px 10px' }}>
+            <div
+              className="notice good"
+              data-testid="f04-verified-receipt"
+              style={{ flexDirection: 'column', gap: 3, padding: '8px 10px' }}
+            >
               <div className="h wrap">
                 <CheckCircle2 size={14} aria-hidden="true" />
                 <strong>
-                  {reopenReceipt
-                    ? `保存并重开逐字节 SHA-256 匹配 (byte_exact_match=true · ${reopenReceipt.byte_length} B)`
-                    : `save_verified_artifact 落盘成功 (${savedReceipt?.byte_length} B)`}
+                  {reopenReceipt && serverVerification
+                    ? `本地磁盘 SHA-256 + 服务端 C01 双端核验通过 (${reopenReceipt.byte_length} B)`
+                    : `已持久化不可变绑定落盘 (${savedReceipt?.byte_length} B · 待重开双端核验)`}
                 </strong>
               </div>
+              <small className="mono" style={{ color: 'inherit', wordBreak: 'break-all' }}>
+                artifactId: {(reopenReceipt ?? savedReceipt)!.artifact_id} · releaseId:{' '}
+                {(reopenReceipt ?? savedReceipt)!.release_id}
+              </small>
+              <small className="mono" style={{ color: 'inherit', wordBreak: 'break-all' }}>
+                originalReleaseEpoch: {(reopenReceipt ?? savedReceipt)!.original_release_epoch}
+                {serverVerification
+                  ? ` · serverEpoch: ${serverVerification.authoritativeServerEpoch} (control=${serverVerification.serverControlEpoch}, policy=${serverVerification.serverPolicyEpoch})`
+                  : ''}
+              </small>
               <small className="mono" style={{ color: 'inherit', wordBreak: 'break-all' }}>
                 SHA-256: {(reopenReceipt ?? savedReceipt)!.sha256}
               </small>
@@ -317,28 +579,57 @@ export function F04ArtifactPanel({
               </small>
             </div>
           ) : (
-            <small>尚未保存文件；点击上方「1. 受控保存到沙箱」或「一键运行 F04 完整闭环核验」。</small>
+            <small>
+              尚未绑定导出文件；请先完成服务端凭证登录，再点击「1. 从服务端拉取并绑定保存到沙箱」。
+            </small>
           )}
         </section>
 
         <section className="tile stack" style={{ gap: 6, padding: '10px 13px' }}>
-          <h3>旧稿 / 撤权稿与路径穿越阻断证明</h3>
-          {staleRejection ? (
-            <div className="notice bad" role="alert" style={{ flexDirection: 'column', gap: 2, padding: '8px 10px' }}>
+          <h3>Fail-Closed 阻断证明（撤权 / 篡改 / 旧纪元 / 越界）</h3>
+          {reopenRejection && (
+            <div
+              className="notice bad"
+              role="alert"
+              data-testid="f04-reopen-rejection"
+              style={{ flexDirection: 'column', gap: 2, padding: '8px 10px' }}
+            >
               <div className="h">
                 <ShieldX size={14} aria-hidden="true" />
-                <strong>
-                  旧稿已拦截 · {staleRejection.code}
-                </strong>
+                <strong>双端核验已拒绝 · {reopenRejection.code}</strong>
+              </div>
+              <span style={{ fontSize: 11.5 }}>{reopenRejection.message}</span>
+            </div>
+          )}
+
+          {staleRejection ? (
+            <div
+              className="notice bad"
+              role="alert"
+              data-testid="f04-stale-rejection"
+              style={{ flexDirection: 'column', gap: 2, padding: '8px 10px' }}
+            >
+              <div className="h">
+                <ShieldX size={14} aria-hidden="true" />
+                <strong>同字节旧纪元已拦截 · {staleRejection.code}</strong>
               </div>
               <span style={{ fontSize: 11.5 }}>{staleRejection.message}</span>
             </div>
           ) : (
-            <small>点击「4. 验证旧稿拒绝」可实测 Rust 拒绝过期纪元草稿返回 STALE_DRAFT_REJECTED。</small>
+            !reopenRejection && (
+              <small>
+                点击「4. 验证同字节旧纪元拒绝」可实测 Rust 基于持久化绑定拒绝过期原纪元并返回 STALE_DRAFT_REJECTED。
+              </small>
+            )
           )}
 
           {traversalRejection && (
-            <div className="notice bad" role="alert" style={{ flexDirection: 'column', gap: 2, padding: '7px 10px' }}>
+            <div
+              className="notice bad"
+              role="alert"
+              data-testid="f04-traversal-rejection"
+              style={{ flexDirection: 'column', gap: 2, padding: '7px 10px' }}
+            >
               <div className="h">
                 <ShieldAlert size={13} aria-hidden="true" />
                 <strong>越界路径已拦截 · {traversalRejection.code}</strong>
@@ -348,43 +639,68 @@ export function F04ArtifactPanel({
         </section>
       </div>
 
-      {/* File Diff + Preview */}
+      {/* Immutable Provenance Summary + Real Reopened Content Preview */}
       <div className="grid-2">
         <section className="tile stack" style={{ gap: 7, padding: '12px 14px' }}>
           <div className="between">
-            <h3>版本对照 Diff（旧稿 v1 → 核准稿 v2）</h3>
-            <span className="chip tone-warn">v1 已作废</span>
+            <h3>不可变绑定凭证（.f04-bindings 持久化摘要）</h3>
+            <span className={`chip ${activeBoundEpoch ? 'tone-good' : 'tone-warn'}`}>
+              {activeBoundEpoch ? `已锁定 originalEpoch=${activeBoundEpoch}` : '未绑定'}
+            </span>
           </div>
           <div className="diff-box">
-            <div className="diff-line del">- # 合成商机 A 品牌单页（旧稿 v1 · epoch 1 · 已作废）</div>
-            <div className="diff-line del">- releaseId: rel_alpha_visible_001 (artifact_epoch: 1)</div>
-            <div className="diff-line add">+ # 合成商机 A · 内部品牌单页（核准稿 v2 · epoch {artifactEpoch}）</div>
-            <div className="diff-line add">+ 交付范围：不含未签认报价、客户隐私及未实测并发承诺</div>
-            <div className="diff-line add">+ 中文复核批注：{imeNote}</div>
+            <div className="diff-line ctx">
+              artifactId: {(reopenReceipt ?? savedReceipt)?.artifact_id ?? selectedArtifactId}
+            </div>
+            <div className="diff-line ctx">
+              releaseId: {(reopenReceipt ?? savedReceipt)?.release_id ?? '待服务端签发'}
+            </div>
+            <div className="diff-line ctx">
+              receiptId:{' '}
+              {(reopenReceipt ?? savedReceipt)?.server_release_receipt_id ?? '待服务端签发'}
+            </div>
+            <div className="diff-line add">
+              originalReleaseEpoch: {activeBoundEpoch ?? '未绑定（严禁自比 currentReleaseEpoch）'}
+            </div>
+            <div className="diff-line del">
+              - 旧版漏洞已根除：不再以 currentReleaseEpoch 自比合成内容
+            </div>
           </div>
           <small className="mono" style={{ wordBreak: 'break-all' }}>
-            预期 SHA-256：{expectedSha256}
+            绑定 SHA-256：{activeBoundDigest}
           </small>
         </section>
 
         <section className="tile stack" style={{ gap: 7, padding: '12px 14px' }}>
           <div className="between">
-            <h3>实时文件预览（磁盘重开态）</h3>
-            {viewClosed ? (
-              <span className="chip tone-warn">视图已关闭 · 内存缓冲已清空</span>
-            ) : reopenReceipt ? (
-              <span className="chip tone-good">磁盘重开校验通过 · 逐字节一致</span>
+            <h3>受控文件预览（仅双端核验通过后释放正文）</h3>
+            {reopenReceipt && serverVerification ? (
+              <span className="chip tone-good">本地 SHA-256 + 服务端 C01 双重通过</span>
+            ) : viewClosed ? (
+              <span className="chip tone-warn">视图已锁闭 · 未放行磁盘正文</span>
             ) : (
-              <span className="chip tone-info">待写盘核验</span>
+              <span className="chip tone-info">已绑定落盘 · 待关闭重开双端核验</span>
             )}
           </div>
-          {viewClosed ? (
-            <div className="notice soft" style={{ minHeight: 110, alignItems: 'center', justifyContent: 'center' }}>
-              <span>已模拟关闭并重置预览视图，内存内容已释放。请点击「3. 从磁盘重开并校验 SHA-256」重新从沙箱目录读取。</span>
+          {reopenReceipt && serverVerification ? (
+            <div
+              className="code-block"
+              data-testid="f04-reopened-content"
+              style={{ maxHeight: 150, overflowY: 'auto' }}
+            >
+              {reopenReceipt.content}
             </div>
           ) : (
-            <div className="code-block" style={{ maxHeight: 130, overflowY: 'auto' }}>
-              {reopenReceipt ? reopenReceipt.content : approvedContent}
+            <div
+              className="notice soft"
+              data-testid="f04-locked-preview"
+              style={{ minHeight: 110, alignItems: 'center', justifyContent: 'center' }}
+            >
+              <span>
+                {reopenRejection
+                  ? `已按 Fail-Closed 拒绝打开内容（${reopenRejection.code}）：未通过本地 SHA-256 或服务端 C01 纪元校验前严禁展示正文。`
+                  : '内存预览已锁闭。点击「3. 重开核验（本地 SHA-256 + 服务端 C01）」并在本地与服务端双重校验通过后方可展示磁盘正文。'}
+              </span>
             </div>
           )}
         </section>

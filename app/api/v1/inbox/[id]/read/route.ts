@@ -1,16 +1,20 @@
 import { NextResponse } from 'next/server';
+import { ControlRevocationError } from '@/control-plane/epoch-memory';
 import {
   apiErrorResponse,
   apiSuccessResponse,
   buildDefaultMeta,
   computeCanonicalParamsHash,
   createRequestId,
+  ensureCoreStateHydratedFromPg,
   extractIdempotencyKey,
   extractOperationId,
   getRuntimeState,
+  mapCorePersistenceErrorToResponse,
   parseIfMatchVersion,
   requireAuthContext,
   uniformNotFoundResponse,
+  withCorePersistenceTransaction,
 } from '@/http';
 import {
   idempotencyKeyRequiredResponse,
@@ -25,6 +29,13 @@ export async function POST(
 ) {
   const requestId = createRequestId(request);
   const runtime = getRuntimeState();
+  try {
+    await ensureCoreStateHydratedFromPg(runtime);
+  } catch (err) {
+    const mapped = mapCorePersistenceErrorToResponse(err, requestId);
+    if (mapped) return mapped;
+    throw err;
+  }
   const auth = requireAuthContext(request, requestId, runtime);
   if (!auth.ok) return auth.response;
 
@@ -47,40 +58,7 @@ export async function POST(
     action: 'mark_read',
   });
 
-  if (idempotencyKey) {
-    const idem = runtime.checkIdempotency({
-      tenantId: actor.tenantId,
-      actorId: actor.actorId,
-      scope,
-      idempotencyKey,
-      operationId,
-      paramsHash,
-    });
-    if (idem.kind === 'conflict') {
-      return apiErrorResponse({
-        status: 409,
-        code: 'CONFLICT_PARAMS_OR_INVALIDATED',
-        message: idem.reason,
-        requestId,
-        operationId,
-      });
-    }
-    if (idem.kind === 'replay') {
-      return NextResponse.json(idem.record.body, {
-        status: idem.record.status,
-        headers: {
-          'Cache-Control': 'no-store',
-          'X-Idempotency-Replayed': 'true',
-          'x-request-id': requestId,
-          ...(idem.record.etagVersion !== undefined
-            ? { ETag: `"v${idem.record.etagVersion}"` }
-            : {}),
-        },
-      });
-    }
-  }
-
-  // P1-7: Unconditional mandatory If-Match (412)
+  // P1-3 + P1-7: Validate mandatory If-Match AND C01 revocation BEFORE allowing idempotency replay!
   const ifMatch = parseIfMatchVersion(request.headers.get('if-match'));
   if (ifMatch.state === 'missing') {
     return preconditionRequiredResponse(
@@ -108,43 +86,149 @@ export async function POST(
     );
   }
 
-  const updated = runtime.markInboxRead(actor, id);
-  if (!updated) {
-    return uniformNotFoundResponse(requestId);
+  // C01 fail-closed check BEFORE replay or mutating read state
+  try {
+    runtime.assertMutationAllowedSync(
+      actor.tenantId,
+      null,
+      auth.context.session?.controlEpoch,
+    );
+  } catch (err) {
+    if (err instanceof ControlRevocationError) {
+      return apiErrorResponse({
+        status: 409,
+        code: 'CONTROL_EPOCH_STALE',
+        message: err.message,
+        requestId,
+        operationId,
+        clearClientCache: true,
+      });
+    }
+    throw err;
   }
 
-  const response = apiSuccessResponse({
-    requestId,
-    operationId,
-    etagVersion: updated.sourceVersion,
-    meta: buildDefaultMeta({
-      workRev: updated.sourceVersion,
-      policyEpoch: runtime.getTenantPolicyEpoch(actor.tenantId),
-      controlEpoch: runtime.controlPlane.getControlEpoch(actor.tenantId, null),
-      allowedActions: ['open_source_resource'],
-      blockingReasons: ['read_does_not_close_or_sign_approval'],
-    }),
-    data: {
-      item: updated,
-      readDoesNotClose: true,
-      closed: updated.closed,
-      approvalSigned: updated.approvalSigned,
-    },
-  });
-
-  const cloned = (await response.clone().json()) as Record<string, unknown>;
-  runtime.recordIdempotency({
+  const idem = runtime.checkIdempotency({
     tenantId: actor.tenantId,
     actorId: actor.actorId,
     scope,
     idempotencyKey,
     operationId,
     paramsHash,
-    status: 200,
-    body: cloned,
-    etagVersion: updated.sourceVersion,
-    createdAt: new Date().toISOString(),
+  });
+  if (idem.kind === 'conflict') {
+    return apiErrorResponse({
+      status: 409,
+      code: 'CONFLICT_PARAMS_OR_INVALIDATED',
+      message: idem.reason,
+      requestId,
+      operationId,
+    });
+  }
+  if (idem.kind === 'replay') {
+    return NextResponse.json(idem.record.body, {
+      status: idem.record.status,
+      headers: {
+        'Cache-Control': 'no-store',
+        'X-Idempotency-Replayed': 'true',
+        'x-request-id': requestId,
+        ...(idem.record.etagVersion !== undefined
+          ? { ETag: `"v${idem.record.etagVersion}"` }
+          : {}),
+      },
+    });
+  }
+
+  // Codex P1-10 + Grok P0-2: Commit-Before-Publish!
+  // Stage read mutation WITHOUT modifying live runtime inbox item until PG18 COMMIT succeeds.
+  const staged = runtime.stageMarkInboxRead(actor, id);
+  if (!staged) {
+    return uniformNotFoundResponse(requestId);
+  }
+
+  const readAt = new Date().toISOString();
+  const response = apiSuccessResponse({
+    requestId,
+    operationId,
+    etagVersion: staged.sourceVersion,
+    meta: buildDefaultMeta({
+      workRev: staged.sourceVersion,
+      policyEpoch: runtime.getTenantPolicyEpoch(actor.tenantId),
+      controlEpoch: runtime.controlPlane.getControlEpoch(actor.tenantId, null),
+      allowedActions: ['open_source_resource'],
+      blockingReasons: ['read_does_not_close_or_sign_approval'],
+    }),
+    data: {
+      item: {
+        ...staged,
+        approvalSigned: false,
+      },
+      readDoesNotClose: true,
+      closed: false,
+      approvalSigned: false,
+      persistedAt: readAt,
+    },
   });
 
+  const cloned = (await response.clone().json()) as Record<string, unknown>;
+  const idemRec = {
+    tenantId: actor.tenantId,
+    actorId: actor.actorId,
+    scope,
+    idempotencyKey,
+    operationId,
+    paramsHash,
+    expectedVersion: ifMatch.version,
+    outcomeStatus: 'completed' as const,
+    status: 200,
+    body: cloned,
+    etagVersion: staged.sourceVersion,
+    createdAt: readAt,
+  };
+
+  let pgReplayBody: Record<string, unknown> | null = null;
+  let pgReplayStatus = 200;
+  let pgReplayEtag: number | undefined;
+  try {
+    await withCorePersistenceTransaction(runtime, async (tx) => {
+      const pgRes = await tx.reserveIdempotencyInFlight({
+        tenantId: actor.tenantId,
+        actorId: actor.actorId,
+        scope,
+        idempotencyKey,
+        operationId,
+        paramsHash,
+        expectedVersion: ifMatch.version,
+        createdAt: readAt,
+      });
+      if (pgRes.kind === 'replay') {
+        pgReplayBody = pgRes.record.body;
+        pgReplayStatus = pgRes.record.status;
+        pgReplayEtag = pgRes.record.etagVersion;
+        return;
+      }
+      await tx.upsertInboxItem(staged, readAt);
+      await tx.finalizeIdempotency(idemRec);
+    });
+  } catch (err) {
+    const mapped = mapCorePersistenceErrorToResponse(err, requestId, operationId);
+    if (mapped) return mapped;
+    throw err;
+  }
+
+  if (pgReplayBody !== null) {
+    return NextResponse.json(pgReplayBody, {
+      status: pgReplayStatus,
+      headers: {
+        'Cache-Control': 'no-store',
+        'X-Idempotency-Replayed': 'true',
+        'x-request-id': requestId,
+        ...(pgReplayEtag !== undefined ? { ETag: `"v${pgReplayEtag}"` } : {}),
+      },
+    });
+  }
+
+  // Publish into live memory ONLY AFTER PG18 COMMIT succeeded!
+  runtime.publishInboxItem(staged);
+  runtime.recordIdempotency(idemRec);
   return response;
 }

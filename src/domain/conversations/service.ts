@@ -249,6 +249,8 @@ export interface CreateConversationInput {
   now?: string;
   abortSignal?: AbortSignal;
   boundRevocationCheckSync?: SyncRevocationChecker;
+  /** Attempt 3 Consensus P1-B: Stage thread without inserting into live map before PG COMMIT. */
+  stageOnly?: boolean;
 }
 
 export interface PreSelectModeInput {
@@ -265,6 +267,8 @@ export interface PreSelectModeInput {
   now?: string;
   abortSignal?: AbortSignal;
   boundRevocationCheckSync?: SyncRevocationChecker;
+  /** Attempt 3 Consensus P1-B: Stage mode change without mutating live map before PG COMMIT. */
+  stageOnly?: boolean;
 }
 
 export interface PreSelectModeResult {
@@ -283,6 +287,8 @@ export interface PrePersistedTurnAttempt {
   now: string;
   lockHeld: true;
   releaseLock: () => void;
+  /** Attempt 4 Point 6 (Grok R4 P1-1): Staged attempt audit event held off live thread until PG COMMIT. */
+  stagedAttemptAuditEvent?: ConversationAuditEvent;
 }
 
 export interface AppendTurnInput {
@@ -311,6 +317,12 @@ export interface AppendTurnInput {
   prePersistedAttempt?: PrePersistedTurnAttempt;
   onOutputDelta?: (delta: string) => boolean | void;
   onStreamControlReady?: (ctrl: { pause: () => void; resume: () => void }) => void;
+  /** Attempt 3 P0-A2: Stage turn commit without mutating live map before PG COMMIT. */
+  stageOnly?: boolean;
+  /** Attempt 4 Point 7 (Grok R4 P1-2): Staged pre-selected base thread for rerun_turn_with_model without mutating live map. */
+  stagedBaseThread?: ConversationThread;
+  /** Attempt 5d Fix 1 (Codex R8 R7-1a): Synchronous pre-transport guard invoked right after final turn_attempted audit wait and immediately before external model transport (0 awaits in between). */
+  assertBeforeExternalTransport?: () => void;
 }
 
 export interface AppendTurnResult {
@@ -497,6 +509,8 @@ export class ConversationService {
     boundRevocationCheckSync?: SyncRevocationChecker;
     requireBoundRevocationCheck?: boolean;
     allowedInFlightRunId?: string;
+    /** Attempt 5 Fix 5 (Codex R5-3): When staging a cross-mode rerun, evaluate channel readiness on the authorized target thread. */
+    stagedBaseThread?: ConversationThread;
   }): ConversationThread {
     const thread = this.threads.get(params.conversationId);
     if (
@@ -510,6 +524,11 @@ export class ConversationService {
         404,
       );
     }
+
+    // Attempt 5 Fix 5 (Codex R5-3): Live identity, version, scope, lock & C01 checks stay on
+    // live `thread`, while channel/model expectations and transport readiness evaluate the
+    // authorized `stagedBaseThread` when running a staged cross-mode `rerun_turn_with_model`!
+    const effectiveChannelThread = params.stagedBaseThread ?? thread;
 
     // P0-2 + D10: Atomic expectedVersion, target scope & expectedMode/Client/Model verification inside same critical section
     if (
@@ -544,7 +563,7 @@ export class ConversationService {
     }
     if (
       params.expectedExecutionMode !== undefined &&
-      thread.executionMode !== params.expectedExecutionMode
+      effectiveChannelThread.executionMode !== params.expectedExecutionMode
     ) {
       throw new ConversationDomainError(
         'CONVERSATION_MODE_MISMATCH',
@@ -554,8 +573,8 @@ export class ConversationService {
     }
     if (
       params.expectedByosClient !== undefined &&
-      thread.executionMode === 'byos_internal_self_use' &&
-      thread.byosClient !== params.expectedByosClient
+      effectiveChannelThread.executionMode === 'byos_internal_self_use' &&
+      effectiveChannelThread.byosClient !== params.expectedByosClient
     ) {
       throw new ConversationDomainError(
         'CONVERSATION_CLIENT_MISMATCH',
@@ -565,7 +584,7 @@ export class ConversationService {
     }
     if (
       params.expectedSelectedModelId !== undefined &&
-      thread.selectedModelId !== params.expectedSelectedModelId
+      effectiveChannelThread.selectedModelId !== params.expectedSelectedModelId
     ) {
       throw new ConversationDomainError(
         'CONVERSATION_MODEL_MISMATCH',
@@ -617,7 +636,7 @@ export class ConversationService {
 
     this.assertNotRevokedForTurn(params.boundRevocationCheckSync);
 
-    if (thread.executionMode === 'byok') {
+    if (effectiveChannelThread.executionMode === 'byok') {
       const endpointUrl =
         this.executionConfig.byok?.endpointUrl ??
         (process.env.OPCORBIT_BYOK_ENDPOINT_URL?.trim() ||
@@ -640,7 +659,7 @@ export class ConversationService {
       return thread;
     }
 
-    if (thread.executionMode === 'n1x_vllm') {
+    if (effectiveChannelThread.executionMode === 'n1x_vllm') {
       const endpointUrl =
         this.executionConfig.n1xVllm?.endpointUrl ??
         (process.env.OPCORBIT_N1X_VLLM_ENDPOINT_URL?.trim() ||
@@ -660,7 +679,7 @@ export class ConversationService {
     }
 
     // byos_internal_self_use read-only preflight
-    const client: ByosClientKind = thread.byosClient ?? 'codex';
+    const client: ByosClientKind = effectiveChannelThread.byosClient ?? 'codex';
     // Owner Mandate (e2022): Strict zero-relaxation — agy is unconditionally disabled across ALL entrypoints!
     if (client === 'agy') {
       throw new ConversationDomainError(
@@ -1057,12 +1076,22 @@ export class ConversationService {
     assertCreateStillValid();
 
     thread.auditEvents.push(auditEvent);
-    this.threads.set(conversationId, thread);
+    if (!input.stageOnly) {
+      this.threads.set(conversationId, thread);
+    }
     return {
       thread: structuredClone(thread),
       preSelectZeroCall: true,
       modelCallsExecuted: 0,
     };
+  }
+
+  /**
+   * Attempt 3 P0-A2 + Consensus P1-B: Publish a committed staged thread into live memory
+   * ONLY AFTER PostgreSQL 18 COMMIT succeeds.
+   */
+  publishThread(thread: ConversationThread): void {
+    this.threads.set(thread.conversationId, structuredClone(thread));
   }
 
   listConversations(
@@ -1095,6 +1124,84 @@ export class ConversationService {
       return null;
     }
     return structuredClone(thread);
+  }
+
+  hydrateThreadsFromPersisted(threads: readonly ConversationThread[]): void {
+    for (const thread of threads) {
+      const prev = this.threads.get(thread.conversationId);
+      const hydrated = structuredClone(thread);
+      // Attempt 4 Point 5 (Grok R4 P1-3): Preserve committed in-memory auditEvents when PG thread
+      // projection carries an empty array so same-process GET /messages never wipes `turn_completed`!
+      if (prev && prev.auditEvents.length > 0) {
+        const existingIds = new Set(
+          hydrated.auditEvents.map((e) => e.auditEventId),
+        );
+        const preserved = prev.auditEvents.filter(
+          (e) => !existingIds.has(e.auditEventId),
+        );
+        if (preserved.length > 0) {
+          hydrated.auditEvents = [
+            ...structuredClone(preserved),
+            ...hydrated.auditEvents,
+          ];
+        }
+      }
+      this.threads.set(thread.conversationId, hydrated);
+    }
+  }
+
+  removeThreadIfUncommitted(conversationId: string): void {
+    this.threads.delete(conversationId);
+  }
+
+  captureFullThreadSnapshot(conversationId: string): ConversationThread | null {
+    const thread = this.threads.get(conversationId);
+    return thread ? structuredClone(thread) : null;
+  }
+
+  restoreFullThreadSnapshot(
+    conversationId: string,
+    snapshot: ConversationThread | null,
+  ): void {
+    if (!snapshot) return;
+    const current = this.threads.get(conversationId);
+    if (!current) {
+      this.threads.set(conversationId, structuredClone(snapshot));
+      return;
+    }
+    // Preserve any real external execution audit events while restoring all uncommitted state
+    const existingAuditIds = new Set(
+      snapshot.auditEvents.map((e) => e.auditEventId),
+    );
+    const extraAudits = current.auditEvents.filter(
+      (e) => !existingAuditIds.has(e.auditEventId),
+    );
+    const restored = structuredClone(snapshot);
+    if (extraAudits.length > 0) {
+      restored.auditEvents.push(...structuredClone(extraAudits));
+    }
+    this.threads.set(conversationId, restored);
+  }
+
+  restoreThreadSelectionSnapshot(
+    conversationId: string,
+    snapshot: {
+      executionMode: ExecutionMode;
+      byosClient: ByosClientKind | null;
+      selectedModelId: string;
+      modePolicy: ExecutionModePolicy;
+      version: number;
+      updatedAt: string;
+    },
+  ): void {
+    const thread = this.threads.get(conversationId);
+    if (!thread) return;
+    thread.executionMode = snapshot.executionMode;
+    thread.byosClient = snapshot.byosClient;
+    thread.selectedModelId = snapshot.selectedModelId;
+    thread.modePolicy = structuredClone(snapshot.modePolicy);
+    thread.version = snapshot.version;
+    thread.updatedAt = snapshot.updatedAt;
   }
 
   /**
@@ -1302,16 +1409,17 @@ export class ConversationService {
       });
       assertPreSelectStillValid();
 
-      thread.executionMode = nextMode;
-      thread.byosClient = byosClient;
-      thread.selectedModelId = nextSelectedModelId;
-      thread.modePolicy = modePolicy;
-      thread.version += 1;
-      thread.updatedAt = now;
-      thread.auditEvents.push(auditEvent);
+      const targetThread = input.stageOnly ? structuredClone(thread) : thread;
+      targetThread.executionMode = nextMode;
+      targetThread.byosClient = byosClient;
+      targetThread.selectedModelId = nextSelectedModelId;
+      targetThread.modePolicy = modePolicy;
+      targetThread.version += 1;
+      targetThread.updatedAt = now;
+      targetThread.auditEvents.push(auditEvent);
 
       return {
-        thread: structuredClone(thread),
+        thread: structuredClone(targetThread),
         preSelectZeroCall: true,
         modelCallsExecuted: 0,
         modePolicy,
@@ -1584,30 +1692,32 @@ export class ConversationService {
     };
 
     try {
+      const attemptEvent = this.buildAuditEvent({
+        conversationId: thread.conversationId,
+        tenantId: thread.tenantId,
+        actorId: thread.actorId,
+        executionMode: thread.executionMode,
+        byosClient: thread.byosClient,
+        selectedModelId: thread.selectedModelId,
+        modePolicy: structuredClone(thread.modePolicy),
+        policyEpoch,
+        controlEpoch,
+        action: 'turn_attempted',
+        modelCallsExecuted: 0,
+        recordedAt: now,
+        runId,
+        operationId,
+        terminalStatus: 'attempted',
+        cliProvider: client,
+        requestedModelId: thread.selectedModelId,
+        sandboxProfileName,
+        sandboxCompatFlags: [],
+        lowPrivUserActive: false,
+      });
       await this.recordAuditEventAsync(
         thread,
-        this.buildAuditEvent({
-          conversationId: thread.conversationId,
-          tenantId: thread.tenantId,
-          actorId: thread.actorId,
-          executionMode: thread.executionMode,
-          byosClient: thread.byosClient,
-          selectedModelId: thread.selectedModelId,
-          modePolicy: structuredClone(thread.modePolicy),
-          policyEpoch,
-          controlEpoch,
-          action: 'turn_attempted',
-          modelCallsExecuted: 0,
-          recordedAt: now,
-          runId,
-          operationId,
-          terminalStatus: 'attempted',
-          cliProvider: client,
-          requestedModelId: thread.selectedModelId,
-          sandboxProfileName,
-          sandboxCompatFlags: [],
-          lowPrivUserActive: false,
-        }),
+        attemptEvent,
+        !input.stageOnly,
       );
       return {
         runId,
@@ -1616,6 +1726,7 @@ export class ConversationService {
         now,
         lockHeld: true,
         releaseLock,
+        ...(input.stageOnly ? { stagedAttemptAuditEvent: attemptEvent } : {}),
       };
     } catch (err) {
       releaseLock();
@@ -1633,7 +1744,7 @@ export class ConversationService {
   async executeTurn(input: AppendTurnInput): Promise<AppendTurnResult> {
     const preAttempt = input.prePersistedAttempt;
     // P0-2 + P0-4 + D10: Single synchronous critical section BEFORE any await!
-    const thread = this.assertTurnPreconditionsSync({
+    const liveCheckedThread = this.assertTurnPreconditionsSync({
       tenantId: input.tenantId,
       actorId: input.actorId,
       conversationId: input.conversationId,
@@ -1648,7 +1759,15 @@ export class ConversationService {
       boundRevocationCheckSync: input.boundRevocationCheckSync,
       requireBoundRevocationCheck: input.requireBoundRevocationCheck,
       allowedInFlightRunId: preAttempt?.runId,
+      stagedBaseThread: input.stagedBaseThread,
     });
+    const thread = input.stagedBaseThread
+      ? structuredClone(input.stagedBaseThread)
+      : liveCheckedThread;
+    const stagedAuditEvents: ConversationAuditEvent[] =
+      preAttempt?.stagedAttemptAuditEvent
+        ? [preAttempt.stagedAttemptAuditEvent]
+        : [];
 
     const now = preAttempt?.now ?? input.now ?? new Date().toISOString();
     const policyEpoch = input.policyEpoch ?? thread.policyEpoch;
@@ -1784,6 +1903,7 @@ export class ConversationService {
           now,
           boundRevocationCheckSync: input.boundRevocationCheckSync,
           abortSignal: input.abortSignal,
+          stageOnly: input.stageOnly,
         });
       }
 
@@ -1826,27 +1946,26 @@ export class ConversationService {
 
       // P0-A + D06 + P2-2: Record attempt audit (unless already pre-persisted before SSE upgrade!)
       if (!preAttempt) {
-        await this.recordAuditEventAsync(
-          thread,
-          this.buildAuditEvent({
-            conversationId: thread.conversationId,
-            tenantId: thread.tenantId,
-            actorId: thread.actorId,
-            executionMode: frozen.executionMode,
-            byosClient: frozen.byosClient,
-            selectedModelId: frozen.selectedModelId,
-            modePolicy: frozen.modePolicy,
-            policyEpoch,
-            controlEpoch,
-            action: 'turn_attempted',
-            modelCallsExecuted: 0,
-            recordedAt: now,
-            runId,
-            operationId,
-            terminalStatus: 'attempted',
-            requestedModelId: frozen.selectedModelId,
-          }),
-        );
+        const byokAttemptEv = this.buildAuditEvent({
+          conversationId: thread.conversationId,
+          tenantId: thread.tenantId,
+          actorId: thread.actorId,
+          executionMode: frozen.executionMode,
+          byosClient: frozen.byosClient,
+          selectedModelId: frozen.selectedModelId,
+          modePolicy: frozen.modePolicy,
+          policyEpoch,
+          controlEpoch,
+          action: 'turn_attempted',
+          modelCallsExecuted: 0,
+          recordedAt: now,
+          runId,
+          operationId,
+          terminalStatus: 'attempted',
+          requestedModelId: frozen.selectedModelId,
+        });
+        await this.recordAuditEventAsync(thread, byokAttemptEv, !input.stageOnly);
+        if (input.stageOnly) stagedAuditEvents.push(byokAttemptEv);
       }
       if (input.abortSignal?.aborted) {
         await recordFormalTerminalAsync(attemptStartedAt, 'byok', 'aborted');
@@ -1857,6 +1976,7 @@ export class ConversationService {
           await recordFormalTerminalAsync(attemptStartedAt, 'byok', 'revoked');
         }
       }
+      input.assertBeforeExternalTransport?.();
 
       let byokRes;
       try {
@@ -2016,6 +2136,8 @@ export class ConversationService {
           boundRevocationCheckSync: checkRevocationSync,
           abortSignal: input.abortSignal,
           sessionId: input.sessionId ?? null,
+          stageOnly: input.stageOnly,
+          stagedAuditEvents,
         });
       } catch (commitErr) {
         if (
@@ -2080,27 +2202,26 @@ export class ConversationService {
       }
 
       if (!preAttempt) {
-        await this.recordAuditEventAsync(
-          thread,
-          this.buildAuditEvent({
-            conversationId: thread.conversationId,
-            tenantId: thread.tenantId,
-            actorId: thread.actorId,
-            executionMode: frozen.executionMode,
-            byosClient: frozen.byosClient,
-            selectedModelId: frozen.selectedModelId,
-            modePolicy: frozen.modePolicy,
-            policyEpoch,
-            controlEpoch,
-            action: 'turn_attempted',
-            modelCallsExecuted: 0,
-            recordedAt: now,
-            runId,
-            operationId,
-            terminalStatus: 'attempted',
-            requestedModelId: frozen.selectedModelId,
-          }),
-        );
+        const n1xAttemptEv = this.buildAuditEvent({
+          conversationId: thread.conversationId,
+          tenantId: thread.tenantId,
+          actorId: thread.actorId,
+          executionMode: frozen.executionMode,
+          byosClient: frozen.byosClient,
+          selectedModelId: frozen.selectedModelId,
+          modePolicy: frozen.modePolicy,
+          policyEpoch,
+          controlEpoch,
+          action: 'turn_attempted',
+          modelCallsExecuted: 0,
+          recordedAt: now,
+          runId,
+          operationId,
+          terminalStatus: 'attempted',
+          requestedModelId: frozen.selectedModelId,
+        });
+        await this.recordAuditEventAsync(thread, n1xAttemptEv, !input.stageOnly);
+        if (input.stageOnly) stagedAuditEvents.push(n1xAttemptEv);
       }
       if (input.abortSignal?.aborted) {
         await recordFormalTerminalAsync(attemptStartedAt, 'n1x_vllm', 'aborted');
@@ -2111,6 +2232,7 @@ export class ConversationService {
           await recordFormalTerminalAsync(attemptStartedAt, 'n1x_vllm', 'revoked');
         }
       }
+      input.assertBeforeExternalTransport?.();
 
       let vllmRes;
       try {
@@ -2269,6 +2391,8 @@ export class ConversationService {
           boundRevocationCheckSync: checkRevocationSync,
           abortSignal: input.abortSignal,
           sessionId: input.sessionId ?? null,
+          stageOnly: input.stageOnly,
+          stagedAuditEvents,
         });
       } catch (commitErr) {
         if (
@@ -2348,31 +2472,30 @@ export class ConversationService {
 
     // P1-10 + P2-2: Await reliable pre-launch attempt audit (unless already pre-persisted before SSE upgrade!)
     if (!preAttempt) {
-      await this.recordAuditEventAsync(
-        thread,
-        this.buildAuditEvent({
-          conversationId: thread.conversationId,
-          tenantId: thread.tenantId,
-          actorId: thread.actorId,
-          executionMode: frozen.executionMode,
-          byosClient: frozen.byosClient,
-          selectedModelId: frozen.selectedModelId,
-          modePolicy: frozen.modePolicy,
-          policyEpoch,
-          controlEpoch,
-          action: 'turn_attempted',
-          modelCallsExecuted: 0,
-          recordedAt: now,
-          runId,
-          operationId,
-          terminalStatus: 'attempted',
-          cliProvider: client,
-          requestedModelId: frozen.selectedModelId,
-          sandboxProfileName,
-          sandboxCompatFlags,
-          lowPrivUserActive: false,
-        }),
-      );
+      const byosAttemptEv = this.buildAuditEvent({
+        conversationId: thread.conversationId,
+        tenantId: thread.tenantId,
+        actorId: thread.actorId,
+        executionMode: frozen.executionMode,
+        byosClient: frozen.byosClient,
+        selectedModelId: frozen.selectedModelId,
+        modePolicy: frozen.modePolicy,
+        policyEpoch,
+        controlEpoch,
+        action: 'turn_attempted',
+        modelCallsExecuted: 0,
+        recordedAt: now,
+        runId,
+        operationId,
+        terminalStatus: 'attempted',
+        cliProvider: client,
+        requestedModelId: frozen.selectedModelId,
+        sandboxProfileName,
+        sandboxCompatFlags,
+        lowPrivUserActive: false,
+      });
+      await this.recordAuditEventAsync(thread, byosAttemptEv, !input.stageOnly);
+      if (input.stageOnly) stagedAuditEvents.push(byosAttemptEv);
     }
 
     let terminalAuditRecorded = false;
@@ -2619,6 +2742,8 @@ export class ConversationService {
             }
           },
         });
+
+        input.assertBeforeExternalTransport?.();
 
         let cliRes;
         try {
@@ -3012,6 +3137,8 @@ export class ConversationService {
           boundRevocationCheckSync: checkRevocationSync,
           abortSignal: input.abortSignal,
           sessionId: input.sessionId ?? null,
+          stageOnly: input.stageOnly,
+          stagedAuditEvents,
         });
         terminalAuditRecorded = true;
         return committed;
@@ -3064,7 +3191,8 @@ export class ConversationService {
         (unexpectedErr.code === 'AUDIT_PERSISTENCE_FAILED' ||
           unexpectedErr.code === 'AUDIT_PERSISTENCE_UNAVAILABLE' ||
           unexpectedErr.code === 'CONTROL_EPOCH_REVOKED' ||
-          unexpectedErr.code === 'TURN_ABORTED')
+          unexpectedErr.code === 'TURN_ABORTED' ||
+          unexpectedErr.code === 'PRE_EXECUTION_LOCK_LOST')
       ) {
         throw unexpectedErr;
       }
@@ -3239,6 +3367,8 @@ export class ConversationService {
       boundRevocationCheckSync?: SyncRevocationChecker;
       abortSignal?: AbortSignal;
       sessionId?: string | null;
+      stageOnly?: boolean;
+      stagedAuditEvents?: ConversationAuditEvent[];
     },
   ): Promise<AppendTurnResult> {
     if (params.abortSignal?.aborted) {
@@ -3313,16 +3443,26 @@ export class ConversationService {
       throw postCommitErr;
     }
 
-    thread.auditEvents.push(auditEvent);
-    thread.policyEpoch = params.policyEpoch;
-    thread.controlEpoch = params.controlEpoch;
-    if (!zeroCall) thread.modelCallCount += 1;
-    thread.messages.push(userMessage, assistantMessage);
-    thread.version += 1;
-    thread.updatedAt = now;
+    const targetThread = params.stageOnly ? structuredClone(thread) : thread;
+    if (params.stageOnly && params.stagedAuditEvents && params.stagedAuditEvents.length > 0) {
+      const existingIds = new Set(targetThread.auditEvents.map((e) => e.auditEventId));
+      for (const ev of params.stagedAuditEvents) {
+        if (!existingIds.has(ev.auditEventId)) {
+          targetThread.auditEvents.push(ev);
+          existingIds.add(ev.auditEventId);
+        }
+      }
+    }
+    targetThread.auditEvents.push(auditEvent);
+    targetThread.policyEpoch = params.policyEpoch;
+    targetThread.controlEpoch = params.controlEpoch;
+    if (!zeroCall) targetThread.modelCallCount += 1;
+    targetThread.messages.push(userMessage, assistantMessage);
+    targetThread.version += 1;
+    targetThread.updatedAt = now;
 
     return {
-      thread: structuredClone(thread),
+      thread: structuredClone(targetThread),
       userMessage,
       assistantMessage,
       receipt,

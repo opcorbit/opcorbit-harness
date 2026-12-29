@@ -320,4 +320,126 @@ describe('W2-S3 · Model Switching A->B->A, Pre-Select Zero-Call, Mode Re-Auth &
       }),
     ).toThrowError(/Silent fallback blocked/i);
   });
+
+  it('enforces R0-05b fail-closed 403 anti-escalation on agy reruns, client smuggling, auditor_readonly, session lock & stale controlEpoch', () => {
+    const coordinator = new ModelSwitchCoordinator();
+    const convId = 'conv_r005b_guard_001';
+    coordinator.initializeConversationSelection({
+      conversationId: convId,
+      executionMode: 'byok',
+      modelId: 'enterprise-claude-sonnet',
+    });
+
+    const expect403 = (fn: () => unknown, expectedCode: string) => {
+      try {
+        fn();
+        throw new Error(`Expected ModelSwitchError(${expectedCode})`);
+      } catch (err) {
+        expect(err).toBeInstanceOf(ModelSwitchError);
+        const mse = err as ModelSwitchError;
+        expect(mse.status).toBe(403);
+        expect(mse.code).toBe(expectedCode);
+      }
+    };
+
+    // 1. Read-only auditor cannot switch models
+    expect403(
+      () =>
+        coordinator.switchModel({
+          tenantId: 'tenant_synth_sme',
+          actorId: 'auditor_1',
+          actorRole: 'auditor_readonly',
+          conversationId: convId,
+          operationId: 'op_auditor_403',
+          targetModelId: 'enterprise-gpt-4.1',
+        }),
+      'FORBIDDEN_ROLE_CHANNEL_ESCALATION',
+    );
+
+    // 2. Client smuggling: codex model + targetByosClient='agy'
+    expect403(
+      () =>
+        coordinator.switchModel({
+          tenantId: 'tenant_synth_sme',
+          actorId: 'approver_a',
+          actorRole: 'opportunity_approver',
+          conversationId: convId,
+          operationId: 'op_smuggle_403',
+          targetModelId: 'gpt-5.3-codex',
+          targetExecutionMode: 'byos_internal_self_use',
+          targetByosClient: 'agy',
+          reauthConfirmed: true,
+        }),
+      'BYOS_CLIENT_ESCALATION_FORBIDDEN',
+    );
+
+    // 3. Rerun execution into policy-disabled agy channel
+    expect403(
+      () =>
+        coordinator.switchModel({
+          tenantId: 'tenant_synth_sme',
+          actorId: 'approver_a',
+          actorRole: 'opportunity_approver',
+          conversationId: convId,
+          operationId: 'op_rerun_agy_403',
+          targetModelId: 'gemini-4-neon',
+          targetExecutionMode: 'byos_internal_self_use',
+          targetByosClient: 'agy',
+          reauthConfirmed: true,
+          isRerunExecution: true,
+        }),
+      'BYOS_CHANNEL_EXECUTION_FORBIDDEN',
+    );
+
+    // 4. Non-owner role (operator) attempting to select agy
+    expect403(
+      () =>
+        coordinator.switchModel({
+          tenantId: 'tenant_synth_sme',
+          actorId: 'operator_1',
+          actorRole: 'operator',
+          conversationId: convId,
+          operationId: 'op_operator_agy_403',
+          targetModelId: 'gemini-4-neon',
+          targetExecutionMode: 'byos_internal_self_use',
+          targetByosClient: 'agy',
+          reauthConfirmed: true,
+        }),
+      'BYOS_CHANNEL_ESCALATION_FORBIDDEN',
+    );
+
+    // 5. Session explicit channel lock blocks switching to another executionMode
+    expect403(
+      () =>
+        coordinator.switchModel({
+          tenantId: 'tenant_synth_sme',
+          actorId: 'approver_a',
+          actorRole: 'opportunity_approver',
+          conversationId: convId,
+          operationId: 'op_sess_lock_403',
+          targetModelId: 'gpt-5.3-codex',
+          targetExecutionMode: 'byos_internal_self_use',
+          targetByosClient: 'codex',
+          sessionAuthorizedMode: 'byok',
+          reauthConfirmed: true,
+        }),
+      'SESSION_CHANNEL_ESCALATION_FORBIDDEN',
+    );
+
+    // 6. Stale controlEpoch rejected fail-closed with 403
+    expect403(
+      () =>
+        coordinator.switchModel({
+          tenantId: 'tenant_synth_sme',
+          actorId: 'approver_a',
+          actorRole: 'opportunity_approver',
+          conversationId: convId,
+          operationId: 'op_stale_epoch_403',
+          targetModelId: 'enterprise-gpt-4.1',
+          controlEpoch: 3,
+          expectedControlEpoch: 1,
+        }),
+      'EPOCH_AUTHORIZATION_FORBIDDEN',
+    );
+  });
 });

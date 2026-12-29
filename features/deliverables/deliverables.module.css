@@ -119,6 +119,33 @@
   gap: 10px;
 }
 
+.approvalGateBox {
+  padding: 14px 16px;
+  border-radius: 11px;
+  border: 1px solid var(--stroke);
+  background: var(--panel);
+  display: grid;
+  gap: 12px;
+}
+
+.receiptCard {
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--goodLine);
+  background: var(--goodBg);
+  color: var(--good);
+  display: grid;
+  gap: 6px;
+  font-size: 13px;
+}
+
+.draftVersionStrip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
 .onePagerFrame {
   border: 1px solid var(--stroke);
   border-radius: 12px;

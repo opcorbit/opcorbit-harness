@@ -12,13 +12,16 @@ import {
   buildDefaultMeta,
   computeCanonicalParamsHash,
   createRequestId,
+  ensureCoreStateHydratedFromPg,
   extractIdempotencyKey,
   extractOperationId,
   getRuntimeState,
+  mapCorePersistenceErrorToResponse,
   parseIfMatchVersion,
   requireAuthContext,
   uniformNotFoundResponse,
   idempotencyKeyRequiredResponse,
+  withCorePersistenceTransaction,
 } from '@/http';
 
 export const dynamic = 'force-dynamic';
@@ -35,6 +38,13 @@ export async function POST(
 ) {
   const requestId = createRequestId(request);
   const runtime = getRuntimeState();
+  try {
+    await ensureCoreStateHydratedFromPg(runtime);
+  } catch (err) {
+    const mapped = mapCorePersistenceErrorToResponse(err, requestId);
+    if (mapped) return mapped;
+    throw err;
+  }
   const auth = requireAuthContext(request, requestId, runtime);
   if (!auth.ok) return auth.response;
 
@@ -195,25 +205,34 @@ export async function POST(
   }
 
   try {
-    const unbound = deviceService.unbindDevice({
+    // Grok P0-2 + P0-3 + Codex P0-02: Commit-Before-Publish!
+    // Stage unbind + revoked session + bumped epoch WITHOUT mutating live deviceService,
+    // runtime.sessions, or controlPlane until PG18 COMMIT succeeds.
+    const currentTenantEpoch = Math.max(
+      runtime.controlPlane.getControlEpoch(actor.tenantId, null),
+      deviceService.getControlEpoch(actor.tenantId),
+    );
+    const stagedUnbind = deviceService.stageUnbindDevice({
       deviceTrustId,
       tenantId: actor.tenantId,
       revokedByActorId: actor.actorId,
       revokedByRole: actor.role,
       revokedFromDeviceId: parsed.data.revokedFromDeviceId ?? null,
       reason: parsed.data.reason,
+      minimumEpochAfter: currentTenantEpoch + 1,
     });
+    const syncedControlEpoch = stagedUnbind.newControlEpoch;
 
-    // Propagate immediate revocation into runtime session + out-of-loop control plane + split proxy
-    runtime.revokeSession(unbound.session.sessionId, undefined, {
-      tenantId: actor.tenantId,
-      actorId: actor.actorId,
-    });
-    await notifyControlPlaneSessionLogout(unbound.session.sessionId);
-    const syncedControlEpoch = Math.max(
-      runtime.controlPlane.bumpControlEpoch(actor.tenantId, null),
-      unbound.newControlEpoch,
+    const existingSessSnap = runtime.captureSessionSnapshot(
+      stagedUnbind.session.sessionId,
     );
+    const stagedRevokedSession = existingSessSnap?.session
+      ? {
+          ...existingSessSnap.session,
+          revokedAt: stagedUnbind.session.unboundAt ?? new Date().toISOString(),
+          controlEpoch: syncedControlEpoch,
+        }
+      : null;
 
     const response = apiSuccessResponse({
       requestId,
@@ -225,34 +244,122 @@ export async function POST(
         allowedActions: ['list_trusted_devices'],
       }),
       data: {
-        device: unbound.session,
-        audit: unbound.audit,
-        screenClearSignal: unbound.screenClearSignal,
-        clientCacheCleared: unbound.clientCacheCleared,
-        otherTrustedDeviceIds: unbound.otherTrustedDeviceIds,
+        device: stagedUnbind.session,
+        audit: stagedUnbind.audit,
+        screenClearSignal: stagedUnbind.screenClearSignal,
+        clientCacheCleared: stagedUnbind.clientCacheCleared,
+        otherTrustedDeviceIds: stagedUnbind.otherTrustedDeviceIds,
       },
     });
     // Internal signal intercepted & stripped by split reverse proxy for O(1) revokedSessionIds
     response.headers.set(
       INTERNAL_REVOKED_SESSION_HEADER,
-      unbound.session.sessionId,
+      stagedUnbind.session.sessionId,
     );
 
-    if (idempotencyKey) {
-      const cloned = (await response.clone().json()) as Record<string, unknown>;
-      runtime.recordIdempotency({
-        tenantId: actor.tenantId,
-        actorId: actor.actorId,
-        scope,
-        idempotencyKey,
+    const cloned = (await response.clone().json()) as Record<string, unknown>;
+    const idemRec = {
+      tenantId: actor.tenantId,
+      actorId: actor.actorId,
+      scope,
+      idempotencyKey,
+      operationId,
+      paramsHash,
+      expectedVersion:
+        existing.controlEpochAtRevoke ?? existing.controlEpochAtBind,
+      outcomeStatus: 'completed' as const,
+      status: 200,
+      body: cloned,
+      etagVersion: syncedControlEpoch,
+      createdAt: new Date().toISOString(),
+    };
+
+    let pgReplayBody: Record<string, unknown> | null = null;
+    let pgReplayStatus = 200;
+    try {
+      await withCorePersistenceTransaction(runtime, async (tx) => {
+        const pgRes = await tx.reserveIdempotencyInFlight({
+          tenantId: actor.tenantId,
+          actorId: actor.actorId,
+          scope,
+          idempotencyKey,
+          operationId,
+          paramsHash,
+          expectedVersion: idemRec.expectedVersion,
+          createdAt: idemRec.createdAt,
+        });
+        if (pgRes.kind === 'replay') {
+          pgReplayBody = pgRes.record.body;
+          pgReplayStatus = pgRes.record.status;
+          return;
+        }
+
+        if (stagedRevokedSession) {
+          await tx.upsertSession(
+            stagedRevokedSession,
+            runtime.getExplicitSessionAuthorizedExecutionMode(
+              stagedRevokedSession.sessionId,
+            ),
+          );
+        }
+        await tx.upsertDeviceTrustSession({
+          deviceTrustId: stagedUnbind.session.deviceTrustId,
+          tenantId: stagedUnbind.session.tenantId,
+          actorId: stagedUnbind.session.actorId,
+          sessionId: stagedUnbind.session.sessionId,
+          deviceId: stagedUnbind.session.deviceId,
+          deviceKind: stagedUnbind.session.deviceKind,
+          deviceLabel: stagedUnbind.session.deviceLabel,
+          originUrl: stagedUnbind.session.originUrl,
+          trustStatus: stagedUnbind.session.trustStatus,
+          controlEpochAtBind: stagedUnbind.session.controlEpochAtBind,
+          controlEpochAtRevoke: stagedUnbind.session.controlEpochAtRevoke,
+          boundAt: stagedUnbind.session.boundAt,
+          unboundAt: stagedUnbind.session.unboundAt,
+          tokenDigestSha256: stagedUnbind.tokenDigestSha256,
+        });
+        await tx.appendControlEpoch({
+          tenantId: actor.tenantId,
+          opportunityId: null,
+          epochValue: syncedControlEpoch,
+          actorId: actor.actorId,
+          reason: parsed.data.reason,
+        });
+        await tx.finalizeIdempotency(idemRec);
+      });
+    } catch (pgErr) {
+      const mapped = mapCorePersistenceErrorToResponse(
+        pgErr,
+        requestId,
         operationId,
-        paramsHash,
-        status: 200,
-        body: cloned,
-        createdAt: new Date().toISOString(),
+      );
+      if (mapped) return mapped;
+      throw pgErr;
+    }
+
+    if (pgReplayBody !== null) {
+      return NextResponse.json(pgReplayBody, {
+        status: pgReplayStatus,
+        headers: {
+          'Cache-Control': 'no-store',
+          'X-Idempotency-Replayed': 'true',
+        },
       });
     }
 
+    // Publish committed unbind + session revocation + control epoch ONLY AFTER PG18 COMMIT succeeded!
+    deviceService.publishUnboundDevice(stagedUnbind);
+    runtime.revokeSession(stagedUnbind.session.sessionId, undefined, {
+      tenantId: actor.tenantId,
+      actorId: actor.actorId,
+    });
+    await notifyControlPlaneSessionLogout(stagedUnbind.session.sessionId);
+    runtime.hydrateControlEpochFromPersisted(
+      actor.tenantId,
+      null,
+      syncedControlEpoch,
+    );
+    runtime.recordIdempotency(idemRec);
     return response;
   } catch (err) {
     if (err instanceof DeviceTrustPolicyError) {

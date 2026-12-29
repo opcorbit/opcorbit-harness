@@ -7,6 +7,7 @@ export interface DeliverableOpportunityView {
   title: string;
   evidenceVersion: number;
   policyEpoch: number;
+  controlEpoch?: number;
   buyerVerified: boolean;
   missingBlockingDescription: string | null;
   defaultServiceName: string;
@@ -32,12 +33,76 @@ export interface DeliverableSectionView {
   bodyMarkdown: string;
 }
 
+export interface ServerSessionActorView {
+  actorId: string;
+  tenantId: string;
+  displayName: string;
+  role: string;
+  allowedProjectIds: string[];
+}
+
+export interface ServerApprovalDecisionView {
+  decisionId: string;
+  receiptId: string | null;
+  reviewerActorId: string;
+  approverActorId: string;
+  sodMode: 'two_person' | 'single_person_self_review';
+  selfReviewMarker: boolean;
+  approvedVersion: number;
+  approvedRenderedSha256: string;
+  approvedAt: string;
+  receiptSignature: string | null;
+}
+
+export interface ServerReleaseView {
+  releaseId: string;
+  tenantId: string;
+  projectId: string;
+  opportunityId: string;
+  approverId: string;
+  serviceName: string;
+  requiredInputs: string[];
+  deliverableScope: string;
+  threeFieldValueDigest: string;
+  evidenceVersion: number;
+  policyEpoch: number;
+  status: 'active' | 'invalidated' | 'expired' | 'revoked';
+  version: number;
+  sodMode: 'two_person' | 'single_person_self_review';
+  selfReviewMarker: boolean;
+  issuedAt: string;
+  expiresAt: string;
+}
+
+export interface ServerDownloadReceiptView {
+  receiptId: string;
+  artifactId: string;
+  releaseId: string;
+  releasedSha256: string;
+  byteLength: number;
+  releasedAt: string;
+  contentUtf8: string;
+  requestId: string | null;
+}
+
+export interface ServerReopenVerificationView {
+  verified: boolean;
+  localSha256: string;
+  byteLength: number;
+  receiptId: string;
+  verifiedAt: string;
+  message: string;
+}
+
 export interface DeliverableDraftView {
   draftId: string;
+  projectId: string;
   opportunityId: string;
   releaseId: string;
   artifactId: string;
   version: number;
+  evidenceVersion: number;
+  policyEpoch: number;
   status:
     | 'draft_pending_review'
     | 'returned_for_revision'
@@ -49,11 +114,14 @@ export interface DeliverableDraftView {
   renderedSha256: string;
   returnReason: string | null;
   requiredChanges: string[];
+  approverActorId: string;
   approverName: string;
   reviewerName: string | null;
   sodModeLabel: string;
   selfReviewMarker: boolean;
   updatedAt: string;
+  approvalDecision: ServerApprovalDecisionView | null;
+  persistedOnServer: boolean;
 }
 
 export interface DiffLineView {

@@ -58,7 +58,15 @@ export function F05CapabilitiesPanel({
 
     // Probe 1: Parent directory traversal
     try {
-      await saveVerifiedArtifact('../escape.md', 'probe', validDigest);
+      await saveVerifiedArtifact({
+        filename: '../escape.md',
+        content: 'probe',
+        expectedSha256: validDigest,
+        artifactId: 'art_f05_probe_001',
+        releaseId: 'rel_f05_probe_001',
+        originalReleaseEpoch: 1,
+        serverReleaseReceiptId: 'rcpt_f05_probe_001',
+      });
       results.push({
         id: 'probe_traversal',
         label: '拒绝父目录穿越 (../escape.md)',
@@ -81,7 +89,15 @@ export function F05CapabilitiesPanel({
 
     // Probe 2: Absolute system file path
     try {
-      await saveVerifiedArtifact('/etc/hosts', 'probe', validDigest);
+      await saveVerifiedArtifact({
+        filename: '/etc/hosts',
+        content: 'probe',
+        expectedSha256: validDigest,
+        artifactId: 'art_f05_probe_002',
+        releaseId: 'rel_f05_probe_002',
+        originalReleaseEpoch: 1,
+        serverReleaseReceiptId: 'rcpt_f05_probe_002',
+      });
       results.push({
         id: 'probe_abs',
         label: '拒绝绝对系统路径 (/etc/hosts)',
@@ -102,17 +118,26 @@ export function F05CapabilitiesPanel({
       });
     }
 
-    // Probe 3: Stale/revoked draft epoch
+    // Probe 3: Stale/revoked draft epoch verified against persisted binding (NOT caller-supplied epoch)
+    const probeAdvancedEpoch = Math.max(2, currentReleaseEpoch);
     try {
-      await reopenAndVerifyArtifact(
-        'probe-stale.md',
-        validDigest,
-        currentReleaseEpoch,
-        Math.max(0, currentReleaseEpoch - 1),
-      );
+      await saveVerifiedArtifact({
+        filename: 'probe-stale.md',
+        content: 'probe',
+        expectedSha256: validDigest,
+        artifactId: 'art_f05_probe_003',
+        releaseId: 'rel_f05_probe_003',
+        originalReleaseEpoch: 1,
+        serverReleaseReceiptId: 'rcpt_f05_probe_003',
+      });
+      await reopenAndVerifyArtifact({
+        filename: 'probe-stale.md',
+        currentReleaseEpoch: probeAdvancedEpoch,
+        expectedArtifactId: 'art_f05_probe_003',
+      });
       results.push({
         id: 'probe_stale',
-        label: `拒绝旧纪元草稿 (epoch ${Math.max(0, currentReleaseEpoch - 1)} < ${currentReleaseEpoch})`,
+        label: `拒绝旧纪元持久化绑定 (originalEpoch 1 < ${probeAdvancedEpoch})`,
         expectedCode: 'STALE_DRAFT_REJECTED',
         actualCode: 'UNEXPECTED_ALLOW',
         passed: false,
@@ -122,7 +147,7 @@ export function F05CapabilitiesPanel({
       const e = normalizeSecurityError(err);
       results.push({
         id: 'probe_stale',
-        label: `拒绝旧纪元草稿 (epoch ${Math.max(0, currentReleaseEpoch - 1)} < ${currentReleaseEpoch})`,
+        label: `拒绝旧纪元持久化绑定 (originalEpoch 1 < ${probeAdvancedEpoch})`,
         expectedCode: 'STALE_DRAFT_REJECTED',
         actualCode: e.code,
         passed: e.code === 'STALE_DRAFT_REJECTED',
@@ -132,11 +157,16 @@ export function F05CapabilitiesPanel({
 
     // Probe 4: Digest tamper mismatch on save
     try {
-      await saveVerifiedArtifact(
-        'tampered.md',
-        'tampered-body',
-        '0000000000000000000000000000000000000000000000000000000000000000',
-      );
+      await saveVerifiedArtifact({
+        filename: 'tampered.md',
+        content: 'tampered-body',
+        expectedSha256:
+          '0000000000000000000000000000000000000000000000000000000000000000',
+        artifactId: 'art_f05_probe_004',
+        releaseId: 'rel_f05_probe_004',
+        originalReleaseEpoch: 1,
+        serverReleaseReceiptId: 'rcpt_f05_probe_004',
+      });
       results.push({
         id: 'probe_digest',
         label: '拒绝摘要篡改写盘 (SHA-256 mismatch)',

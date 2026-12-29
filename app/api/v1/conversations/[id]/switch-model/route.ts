@@ -16,12 +16,15 @@ import {
   buildDefaultMeta,
   computeCanonicalParamsHash,
   createRequestId,
+  ensureCoreStateHydratedFromPg,
   extractIdempotencyKey,
   extractOperationId,
   getRuntimeState,
+  mapCorePersistenceErrorToResponse,
   parseIfMatchVersion,
   requireAuthContext,
   uniformNotFoundResponse,
+  withCorePersistenceTransaction,
 } from '@/http';
 import {
   idempotencyKeyRequiredResponse,
@@ -55,6 +58,9 @@ const SwitchModelBodySchema = z.object({
   byosClient: ByosClientKindSchema.optional(),
   connectionId: z.string().min(2).max(120).optional(),
   reauthConfirmed: z.boolean().default(false),
+  isRerunExecution: z.boolean().default(false),
+  expectedPolicyEpoch: z.number().int().positive().optional(),
+  expectedControlEpoch: z.number().int().positive().optional(),
   requireTools: z.boolean().optional(),
   requireAttachments: z.boolean().optional(),
   requiredMaterialIds: z.array(z.string().min(1).max(128)).optional(),
@@ -67,6 +73,13 @@ export async function GET(
 ) {
   const requestId = createRequestId(request);
   const runtime = getRuntimeState();
+  try {
+    await ensureCoreStateHydratedFromPg(runtime);
+  } catch (err) {
+    const mapped = mapCorePersistenceErrorToResponse(err, requestId);
+    if (mapped) return mapped;
+    throw err;
+  }
   const auth = requireAuthContext(request, requestId, runtime);
   if (!auth.ok) return auth.response;
 
@@ -117,6 +130,13 @@ export async function POST(
 ) {
   const requestId = createRequestId(request);
   const runtime = getRuntimeState();
+  try {
+    await ensureCoreStateHydratedFromPg(runtime);
+  } catch (err) {
+    const mapped = mapCorePersistenceErrorToResponse(err, requestId);
+    if (mapped) return mapped;
+    throw err;
+  }
   const auth = requireAuthContext(request, requestId, runtime);
   if (!auth.ok) return auth.response;
 
@@ -204,11 +224,95 @@ export async function POST(
     byosClient: parsed.data.byosClient ?? null,
     connectionId: parsed.data.connectionId ?? null,
     reauthConfirmed: parsed.data.reauthConfirmed,
+    isRerunExecution: parsed.data.isRerunExecution,
     recordLeafReceipt: parsed.data.recordLeafReceipt ?? null,
   });
 
-  if (idempotencyKey) {
-    const existingIdem = runtime.checkIdempotency({
+  // Fail fast with 409 if a turn is currently executing on this thread (avoid queueing behind BYOS turn!)
+  if (runtime.conversations.isConversationInFlight(id)) {
+    return apiErrorResponse({
+      status: 409,
+      code: 'CONFLICT_PARAMS_OR_INVALIDATED',
+      message: 'Model switch conflict (CONVERSATION_IN_FLIGHT_CONFLICT)',
+      requestId,
+      operationId,
+    });
+  }
+
+  // Codex P1-07 + Grok P1-2 + Consensus P1-B: Hold per-conversation mutex across the ENTIRE operation
+  // (idempotency replay -> authoritative version check -> domain staging -> single PG18 TX -> publish)
+  return await runtime.withConversationLock(id, async () => {
+    if (idempotencyKey) {
+      const existingIdem = runtime.checkIdempotency({
+        tenantId: actor.tenantId,
+        actorId: actor.actorId,
+        scope,
+        idempotencyKey,
+        operationId,
+        paramsHash,
+        expectedVersion: ifMatch.version,
+      });
+      if (existingIdem.kind === 'version_mismatch') {
+        return apiErrorResponse({
+          status: 412,
+          code: 'PRECONDITION_VERSION_MISMATCH',
+          message: existingIdem.reason,
+          requestId,
+          operationId,
+        });
+      }
+      if (existingIdem.kind === 'conflict') {
+        return apiErrorResponse({
+          status: 409,
+          code: 'CONFLICT_PARAMS_OR_INVALIDATED',
+          message: existingIdem.reason,
+          requestId,
+          operationId,
+        });
+      }
+      if (existingIdem.kind === 'replay') {
+        return NextResponse.json(existingIdem.record.body, {
+          status: existingIdem.record.status,
+          headers: {
+            'Cache-Control': 'no-store',
+            'X-Idempotency-Replayed': 'true',
+            'x-request-id': requestId,
+            ...(existingIdem.record.etagVersion !== undefined
+              ? { ETag: `"v${existingIdem.record.etagVersion}"` }
+              : {}),
+          },
+        });
+      }
+    }
+
+    const lockedThread = runtime.conversations.getConversation(
+      actor.tenantId,
+      actor.actorId,
+      id,
+    );
+    if (!lockedThread || !runtime.canAccessConversation(actor.actorId, lockedThread)) {
+      return uniformNotFoundResponse(requestId);
+    }
+    if (ifMatch.version !== lockedThread.version) {
+      return apiErrorResponse({
+        status: 412,
+        code: 'PRECONDITION_VERSION_MISMATCH',
+        message: `If-Match version mismatch: expected "v${lockedThread.version}"`,
+        requestId,
+        operationId,
+      });
+    }
+
+    if (!idempotencyKey) {
+      return idempotencyKeyRequiredResponse(
+        requestId,
+        'Idempotency-Key header is required for switch-model mutations',
+        operationId,
+      );
+    }
+
+    // D04: Atomically reserve idempotency key + operationId BEFORE side effects!
+    const reserved = runtime.reserveIdempotencyInFlight({
       tenantId: actor.tenantId,
       actorId: actor.actorId,
       scope,
@@ -217,321 +321,369 @@ export async function POST(
       paramsHash,
       expectedVersion: ifMatch.version,
     });
-    if (existingIdem.kind === 'version_mismatch') {
+    if (reserved.kind === 'version_mismatch') {
       return apiErrorResponse({
         status: 412,
         code: 'PRECONDITION_VERSION_MISMATCH',
-        message: existingIdem.reason,
+        message: reserved.reason,
         requestId,
         operationId,
       });
     }
-    if (existingIdem.kind === 'conflict') {
+    if (reserved.kind === 'conflict') {
       return apiErrorResponse({
         status: 409,
         code: 'CONFLICT_PARAMS_OR_INVALIDATED',
-        message: existingIdem.reason,
+        message: reserved.reason,
         requestId,
         operationId,
       });
     }
-    if (existingIdem.kind === 'replay') {
-      return NextResponse.json(existingIdem.record.body, {
-        status: existingIdem.record.status,
+    if (reserved.kind === 'replay') {
+      return NextResponse.json(reserved.record.body, {
+        status: reserved.record.status,
         headers: {
           'Cache-Control': 'no-store',
           'X-Idempotency-Replayed': 'true',
           'x-request-id': requestId,
-          ...(existingIdem.record.etagVersion !== undefined
-            ? { ETag: `"v${existingIdem.record.etagVersion}"` }
+          ...(reserved.record.etagVersion !== undefined
+            ? { ETag: `"v${reserved.record.etagVersion}"` }
             : {}),
         },
       });
     }
-  }
 
-  if (ifMatch.version !== thread.version) {
-    return apiErrorResponse({
-      status: 412,
-      code: 'PRECONDITION_VERSION_MISMATCH',
-      message: `If-Match version mismatch: expected "v${thread.version}"`,
-      requestId,
-      operationId,
-    });
-  }
+    const releaseInFlight = () => {
+      runtime.releaseIdempotencyInFlight({
+        tenantId: actor.tenantId,
+        actorId: actor.actorId,
+        scope,
+        idempotencyKey,
+        operationId,
+      });
+    };
 
-  if (!idempotencyKey) {
-    return idempotencyKeyRequiredResponse(
-      requestId,
-      'Idempotency-Key header is required for switch-model mutations',
-      operationId,
+    const coordinator = getModelSwitchCoordinator(runtime.conversations);
+    const engine = getMultiTurnEngine(runtime.conversations);
+    engine.hydrateFromThread(lockedThread);
+
+    const policyEpoch = runtime.getTenantPolicyEpoch(actor.tenantId);
+    const controlEpoch = runtime.controlPlane.getControlEpoch(
+      actor.tenantId,
+      lockedThread.opportunityId,
     );
-  }
-
-  // D04: Atomically reserve idempotency key + operationId BEFORE side effects!
-  const reserved = runtime.reserveIdempotencyInFlight({
-    tenantId: actor.tenantId,
-    actorId: actor.actorId,
-    scope,
-    idempotencyKey,
-    operationId,
-    paramsHash,
-    expectedVersion: ifMatch.version,
-  });
-  if (reserved.kind === 'version_mismatch') {
-    return apiErrorResponse({
-      status: 412,
-      code: 'PRECONDITION_VERSION_MISMATCH',
-      message: reserved.reason,
-      requestId,
-      operationId,
-    });
-  }
-  if (reserved.kind === 'conflict') {
-    return apiErrorResponse({
-      status: 409,
-      code: 'CONFLICT_PARAMS_OR_INVALIDATED',
-      message: reserved.reason,
-      requestId,
-      operationId,
-    });
-  }
-  if (reserved.kind === 'replay') {
-    return NextResponse.json(reserved.record.body, {
-      status: reserved.record.status,
-      headers: {
-        'Cache-Control': 'no-store',
-        'X-Idempotency-Replayed': 'true',
-        'x-request-id': requestId,
-        ...(reserved.record.etagVersion !== undefined
-          ? { ETag: `"v${reserved.record.etagVersion}"` }
-          : {}),
-      },
-    });
-  }
-
-  const releaseInFlight = () => {
-    runtime.releaseIdempotencyInFlight({
-      tenantId: actor.tenantId,
+    const boundGuard = runtime.createBoundConversationGuard({
       actorId: actor.actorId,
-      scope,
-      idempotencyKey,
-      operationId,
-    });
-  };
-
-  const coordinator = getModelSwitchCoordinator(runtime.conversations);
-  const engine = getMultiTurnEngine(runtime.conversations);
-  engine.hydrateFromThread(thread);
-
-  const policyEpoch = runtime.getTenantPolicyEpoch(actor.tenantId);
-  const controlEpoch = runtime.controlPlane.getControlEpoch(
-    actor.tenantId,
-    thread.opportunityId,
-  );
-  const boundGuard = runtime.createBoundConversationGuard({
-    actorId: actor.actorId,
-    sessionId: session.sessionId,
-    thread,
-  });
-
-  // P0-B + D06: Snapshot coordinator state so ANY failure (409/422/503/revocation) rolls back atomically!
-  const coordinatorSnapshot = coordinator.captureConversationSnapshot(id);
-
-  try {
-    // Check in-flight lock BEFORE touching coordinator state
-    if (runtime.conversations.isConversationInFlight(id)) {
-      throw new ConversationDomainError(
-        'CONVERSATION_IN_FLIGHT_CONFLICT',
-        'Cannot switch model while a turn is in flight',
-        409,
-      );
-    }
-
-    const switched = coordinator.switchModel({
-      tenantId: actor.tenantId,
-      actorId: actor.actorId,
-      conversationId: id,
-      operationId,
-      targetModelId: parsed.data.targetModelId,
-      targetExecutionMode: parsed.data.executionMode,
-      targetByosClient: parsed.data.byosClient,
-      targetConnectionId: parsed.data.connectionId,
-      reauthConfirmed: parsed.data.reauthConfirmed,
-      requireTools: parsed.data.requireTools,
-      requireAttachments: parsed.data.requireAttachments,
-      requiredMaterialIds: parsed.data.requiredMaterialIds,
-      currentExecutionMode: thread.executionMode,
-      currentModelId: thread.selectedModelId,
-      currentByosClient: thread.byosClient,
-      policyEpoch,
-      controlEpoch,
+      sessionId: session.sessionId,
+      thread: lockedThread,
     });
 
-    // P0-A + P0-B + D06: Locked async preSelect persists audit BEFORE mutating thread version
-    // and re-checks revocation/access/abort AFTER await!
-    const synced = await runtime.conversations.preSelectExecutionModeAsync({
-      tenantId: actor.tenantId,
-      actorId: actor.actorId,
-      conversationId: id,
-      executionMode: switched.activeSelection.executionMode,
-      byosClient: switched.activeSelection.byosClient ?? undefined,
-      selectedModelId: switched.activeSelection.modelId,
-      reauthConfirmed: parsed.data.reauthConfirmed,
-      expectedVersion: ifMatch.version,
-      boundRevocationCheckSync: boundGuard.checkSync,
-      abortSignal: request.signal,
-    });
+    // Codex P1-07: Full snapshot of thread + coordinator + multiturn engine before mutation
+    const coordinatorSnapshot = coordinator.captureConversationSnapshot(id);
+    const engineSnapshot = engine.captureSessionSnapshot(id);
+    const fullThreadSnapshot =
+      runtime.conversations.captureFullThreadSnapshot(id);
 
-    if (!runtime.canAccessConversation(actor.actorId, synced.thread)) {
-      coordinator.restoreConversationSnapshot(id, coordinatorSnapshot);
-      releaseInFlight();
-      return uniformNotFoundResponse(requestId);
-    }
+    try {
+      const preGuard = boundGuard.checkSync();
+      if (preGuard.revoked || preGuard.heartbeatExpired) {
+        throw new ConversationDomainError(
+          'CONTROL_EPOCH_REVOKED',
+          preGuard.reason ?? 'Model switch blocked by control-plane revocation',
+          409,
+        );
+      }
 
-    let recordedLeafReceipt = null;
-    if (parsed.data.recordLeafReceipt) {
-      recordedLeafReceipt = coordinator.recordLeafTurnReceipt({
+      if (runtime.conversations.isConversationInFlight(id)) {
+        throw new ConversationDomainError(
+          'CONVERSATION_IN_FLIGHT_CONFLICT',
+          'Cannot switch model while a turn is in flight',
+          409,
+        );
+      }
+
+      const sessionAuthorizedMode =
+        runtime.getExplicitSessionAuthorizedExecutionMode(session.sessionId);
+
+      // Attempt 4 Point 7 (Codex R4 B5 + Grok R4 P2-3): Stage coordinator switch WITHOUT mutating
+      // live `coordinator.switchHistory` BEFORE `preSelectExecutionModeAsync` awaits `INSERT INTO audit_events`
+      // or BEFORE PG18 COMMIT!
+      const switched = coordinator.switchModel({
+        tenantId: actor.tenantId,
+        actorId: actor.actorId,
+        actorRole: actor.role,
+        conversationId: id,
+        operationId,
+        targetModelId: parsed.data.targetModelId,
+        targetExecutionMode: parsed.data.executionMode,
+        targetByosClient: parsed.data.byosClient,
+        targetConnectionId: parsed.data.connectionId,
+        reauthConfirmed: parsed.data.reauthConfirmed,
+        isRerunExecution: parsed.data.isRerunExecution,
+        sessionAuthorizedMode,
+        requireTools: parsed.data.requireTools,
+        requireAttachments: parsed.data.requireAttachments,
+        requiredMaterialIds: parsed.data.requiredMaterialIds,
+        currentExecutionMode: lockedThread.executionMode,
+        currentModelId: lockedThread.selectedModelId,
+        currentByosClient: lockedThread.byosClient,
+        policyEpoch,
+        controlEpoch,
+        expectedPolicyEpoch: parsed.data.expectedPolicyEpoch,
+        expectedControlEpoch: parsed.data.expectedControlEpoch,
+        stageOnly: true,
+      });
+
+      const synced = await runtime.conversations.preSelectExecutionModeAsync({
         tenantId: actor.tenantId,
         actorId: actor.actorId,
         conversationId: id,
-        turnId: parsed.data.recordLeafReceipt.turnId,
-        runId: parsed.data.recordLeafReceipt.runId,
-        leafOperationId: operationId,
-        turnIndex: parsed.data.recordLeafReceipt.turnIndex,
-        versionNumber: parsed.data.recordLeafReceipt.versionNumber,
-        modelId: switched.activeSelection.modelId,
         executionMode: switched.activeSelection.executionMode,
-        byosClient: switched.activeSelection.byosClient,
-        connectionId: switched.activeSelection.connectionId,
-        providerId: switched.activeSelection.providerId,
-        inputTokens: parsed.data.recordLeafReceipt.inputTokens,
-        outputTokens: parsed.data.recordLeafReceipt.outputTokens,
-        costCents: parsed.data.recordLeafReceipt.costCents,
-        costStatus: parsed.data.recordLeafReceipt.costStatus,
-        policyEpoch,
-        controlEpoch,
+        byosClient: switched.activeSelection.byosClient ?? undefined,
+        selectedModelId: switched.activeSelection.modelId,
+        reauthConfirmed: parsed.data.reauthConfirmed,
+        expectedVersion: ifMatch.version,
+        boundRevocationCheckSync: boundGuard.checkSync,
+        abortSignal: request.signal,
+        stageOnly: true,
       });
-    }
 
-    const response = apiSuccessResponse({
-      status: 200,
-      requestId,
-      operationId,
-      etagVersion: synced.thread.version,
-      meta: buildDefaultMeta({
-        workRev: synced.thread.version,
-        policyEpoch,
-        controlEpoch,
-        allowedActions: ['switch_model', 'send_message', 'reopen_conversation'],
-      }),
-      data: {
-        conversation: synced.thread,
-        switchEvent: switched.switchEvent,
+      if (!runtime.canAccessConversation(actor.actorId, synced.thread)) {
+        releaseInFlight();
+        return uniformNotFoundResponse(requestId);
+      }
+
+      let recordedLeafReceipt = null;
+      if (parsed.data.recordLeafReceipt) {
+        recordedLeafReceipt = coordinator.recordLeafTurnReceipt({
+          tenantId: actor.tenantId,
+          actorId: actor.actorId,
+          conversationId: id,
+          turnId: parsed.data.recordLeafReceipt.turnId,
+          runId: parsed.data.recordLeafReceipt.runId,
+          leafOperationId: operationId,
+          turnIndex: parsed.data.recordLeafReceipt.turnIndex,
+          versionNumber: parsed.data.recordLeafReceipt.versionNumber,
+          modelId: switched.activeSelection.modelId,
+          executionMode: switched.activeSelection.executionMode,
+          byosClient: switched.activeSelection.byosClient,
+          connectionId: switched.activeSelection.connectionId,
+          providerId: switched.activeSelection.providerId,
+          inputTokens: parsed.data.recordLeafReceipt.inputTokens,
+          outputTokens: parsed.data.recordLeafReceipt.outputTokens,
+          costCents: parsed.data.recordLeafReceipt.costCents,
+          costStatus: parsed.data.recordLeafReceipt.costStatus,
+          policyEpoch,
+          controlEpoch,
+          stageOnly: true,
+        });
+      }
+
+      const stagedSwitchHistory = switched.switchHistory;
+      const stagedLeafReceipts = recordedLeafReceipt
+        ? [...coordinator.getLeafReceipts(id), recordedLeafReceipt]
+        : coordinator.getLeafReceipts(id);
+      const stagedUsageByModel =
+        coordinator.summarizeUsageFromReceipts(stagedLeafReceipts);
+      const stagedPreservedSnapshots = engine.getPreservedSnapshots(id);
+
+      const response = apiSuccessResponse({
+        status: 200,
+        requestId,
+        operationId,
+        etagVersion: synced.thread.version,
+        meta: buildDefaultMeta({
+          workRev: synced.thread.version,
+          policyEpoch,
+          controlEpoch,
+          allowedActions: ['switch_model', 'send_message', 'reopen_conversation'],
+        }),
+        data: {
+          conversation: synced.thread,
+          switchEvent: switched.switchEvent,
+          activeSelection: switched.activeSelection,
+          modePolicy: switched.modePolicy,
+          auditEvent: synced.auditEvent,
+          preSelectZeroCall: switched.preSelectZeroCall,
+          preSelectOutboundCalls: switched.preSelectOutboundCalls,
+          modelCallsExecuted: switched.modelCallsExecuted,
+          switchHistory: stagedSwitchHistory,
+          recordedLeafReceipt,
+          leafReceipts: stagedLeafReceipts,
+          usageByModel: stagedUsageByModel,
+        },
+      });
+
+      const clonedBody = (await response.clone().json()) as Record<string, unknown>;
+      const idemRec = {
+        tenantId: actor.tenantId,
+        actorId: actor.actorId,
+        scope,
+        idempotencyKey,
+        operationId,
+        paramsHash,
+        expectedVersion: ifMatch.version,
+        outcomeStatus: 'completed' as const,
+        status: 200,
+        body: clonedBody,
+        etagVersion: synced.thread.version,
+        createdAt: new Date().toISOString(),
+      };
+
+      // Single atomic PG18 TX while holding per-conversation lock!
+      let pgReplayBody: Record<string, unknown> | null = null;
+      let pgReplayStatus = 200;
+      let pgReplayEtag: number | undefined;
+      await withCorePersistenceTransaction(runtime, async (tx) => {
+        const pgRes = await tx.reserveIdempotencyInFlight({
+          tenantId: actor.tenantId,
+          actorId: actor.actorId,
+          scope,
+          idempotencyKey,
+          operationId,
+          paramsHash,
+          expectedVersion: ifMatch.version,
+          createdAt: idemRec.createdAt,
+        });
+        if (pgRes.kind === 'replay') {
+          pgReplayBody = pgRes.record.body;
+          pgReplayStatus = pgRes.record.status;
+          pgReplayEtag = pgRes.record.etagVersion;
+          return;
+        }
+        await tx.upsertConversation(synced.thread, {
+          expectedPreviousVersion: ifMatch.version,
+          switchHistory: stagedSwitchHistory,
+          leafReceipts: stagedLeafReceipts,
+          preservedSnapshots: stagedPreservedSnapshots,
+        });
+        await tx.finalizeIdempotency(idemRec);
+      });
+
+      if (pgReplayBody !== null) {
+        releaseInFlight();
+        return NextResponse.json(pgReplayBody, {
+          status: pgReplayStatus,
+          headers: {
+            'Cache-Control': 'no-store',
+            'X-Idempotency-Replayed': 'true',
+            'x-request-id': requestId,
+            ...(pgReplayEtag !== undefined ? { ETag: `"v${pgReplayEtag}"` } : {}),
+          },
+        });
+      }
+
+      // Publish committed thread + coordinator state into live memory ONLY AFTER PG18 COMMIT!
+      runtime.conversations.publishThread(synced.thread);
+      coordinator.publishStagedSwitch(id, {
         activeSelection: switched.activeSelection,
-        modePolicy: switched.modePolicy,
-        auditEvent: synced.auditEvent,
-        preSelectZeroCall: switched.preSelectZeroCall,
-        preSelectOutboundCalls: switched.preSelectOutboundCalls,
-        modelCallsExecuted: switched.modelCallsExecuted,
-        switchHistory: switched.switchHistory,
-        recordedLeafReceipt,
-        leafReceipts: coordinator.getLeafReceipts(id),
-        usageByModel: coordinator.summarizeUsageByModel(id),
-      },
-    });
+        switchEvent: switched.switchEvent,
+        leafReceipt: recordedLeafReceipt,
+      });
+      runtime.recordIdempotency(idemRec);
+      return response;
+    } catch (err) {
+      // Codex P1-07: Restore FULL thread + coordinator + engine snapshot under lock!
+      runtime.conversations.restoreFullThreadSnapshot(id, fullThreadSnapshot);
+      coordinator.restoreConversationSnapshot(id, coordinatorSnapshot);
+      engine.restoreSessionSnapshot(id, engineSnapshot);
+      releaseInFlight();
 
-    const clonedBody = (await response.clone().json()) as Record<string, unknown>;
-    runtime.recordIdempotency({
-      tenantId: actor.tenantId,
-      actorId: actor.actorId,
-      scope,
-      idempotencyKey,
-      operationId,
-      paramsHash,
-      expectedVersion: ifMatch.version,
-      outcomeStatus: 'completed',
-      status: 200,
-      body: clonedBody,
-      etagVersion: synced.thread.version,
-      createdAt: new Date().toISOString(),
-    });
-
-    return response;
-  } catch (err) {
-    // P0-B + D06: Always roll back coordinator state so thread & coordinator stay 100% atomic!
-    coordinator.restoreConversationSnapshot(id, coordinatorSnapshot);
-    releaseInFlight();
-
-    const domainErr = err instanceof ConversationDomainError ? err : null;
-    const switchErr = err instanceof ModelSwitchError ? err : null;
-    const errCode = domainErr?.code ?? switchErr?.code ?? '';
-
-    if (
-      errCode === 'CONVERSATION_NOT_FOUND' ||
-      (errCode === 'CONTROL_EPOCH_REVOKED' &&
-        !runtime.canAccessConversation(actor.actorId, thread))
-    ) {
-      return uniformNotFoundResponse(requestId);
-    }
-    if (errCode === 'CONTROL_EPOCH_REVOKED') {
-      return apiErrorResponse({
-        status: 409,
-        code: 'CONTROL_EPOCH_STALE',
-        message: 'Model switch terminated by control-plane revocation',
+      const mappedCore = mapCorePersistenceErrorToResponse(
+        err,
         requestId,
         operationId,
-        clearClientCache: true,
-      });
-    }
-    if (errCode === 'PRECONDITION_VERSION_MISMATCH') {
+      );
+      if (mappedCore) return mappedCore;
+
+      const domainErr = err instanceof ConversationDomainError ? err : null;
+      const switchErr = err instanceof ModelSwitchError ? err : null;
+      const errCode = domainErr?.code ?? switchErr?.code ?? '';
+
+      if (
+        errCode === 'CONVERSATION_NOT_FOUND' ||
+        (errCode === 'CONTROL_EPOCH_REVOKED' &&
+          !runtime.canAccessConversation(actor.actorId, lockedThread))
+      ) {
+        return uniformNotFoundResponse(requestId);
+      }
+      if (
+        errCode === 'FORBIDDEN_ROLE_CHANNEL_ESCALATION' ||
+        errCode === 'BYOS_CLIENT_ESCALATION_FORBIDDEN' ||
+        errCode === 'BYOS_CHANNEL_ESCALATION_FORBIDDEN' ||
+        errCode === 'BYOS_CHANNEL_EXECUTION_FORBIDDEN' ||
+        errCode === 'SESSION_CHANNEL_ESCALATION_FORBIDDEN' ||
+        errCode === 'EPOCH_AUTHORIZATION_FORBIDDEN' ||
+        errCode === 'MODEL_NOT_AUTHORIZED' ||
+        errCode === 'MISSING_REQUIRED_MATERIALS' ||
+        switchErr?.status === 403
+      ) {
+        return apiErrorResponse({
+          status: 403,
+          code: 'FORBIDDEN_ACTION',
+          message: `${errCode || 'FORBIDDEN_CHANNEL_ESCALATION'}: Model switch or channel escalation rejected fail-closed`,
+          requestId,
+          operationId,
+        });
+      }
+      if (errCode === 'CONTROL_EPOCH_REVOKED') {
+        return apiErrorResponse({
+          status: 409,
+          code: 'CONTROL_EPOCH_STALE',
+          message: 'Model switch terminated by control-plane revocation',
+          requestId,
+          operationId,
+          clearClientCache: true,
+        });
+      }
+      if (errCode === 'PRECONDITION_VERSION_MISMATCH') {
+        return apiErrorResponse({
+          status: 412,
+          code: 'PRECONDITION_VERSION_MISMATCH',
+          message: 'Conversation version mismatch; reload latest state and retry',
+          requestId,
+          operationId,
+        });
+      }
+      if (
+        errCode === 'EXPLICIT_REAUTH_REQUIRED' ||
+        errCode === 'CONVERSATION_IN_FLIGHT_CONFLICT' ||
+        errCode === 'CONVERSATION_VERSION_CONFLICT' ||
+        errCode === 'TURN_ABORTED'
+      ) {
+        return apiErrorResponse({
+          status: 409,
+          code: 'CONFLICT_PARAMS_OR_INVALIDATED',
+          message: `Model switch conflict (${errCode})`,
+          requestId,
+          operationId,
+        });
+      }
+      if (
+        errCode === 'MODEL_UNAVAILABLE' ||
+        errCode === 'SILENT_FALLBACK_FORBIDDEN' ||
+        errCode === 'AUDIT_PERSISTENCE_FAILED' ||
+        errCode === 'AUDIT_PERSISTENCE_UNAVAILABLE'
+      ) {
+        return apiErrorResponse({
+          status: 503,
+          code: 'CHANNEL_UNAVAILABLE_NO_FALLBACK',
+          message:
+            errCode === 'AUDIT_PERSISTENCE_FAILED' ||
+            errCode === 'AUDIT_PERSISTENCE_UNAVAILABLE'
+              ? 'Required execution audit persistence unavailable or failed'
+              : 'Requested model or channel is unavailable (no silent fallback)',
+          requestId,
+          operationId,
+        });
+      }
       return apiErrorResponse({
-        status: 412,
-        code: 'PRECONDITION_VERSION_MISMATCH',
-        message: 'Conversation version mismatch; reload latest state and retry',
+        status: 422,
+        code: 'UNPROCESSABLE_MISSING_EVIDENCE_OR_GRAPH',
+        message: 'Model switch failed (sanitized)',
         requestId,
         operationId,
       });
     }
-    if (
-      errCode === 'EXPLICIT_REAUTH_REQUIRED' ||
-      errCode === 'CONVERSATION_IN_FLIGHT_CONFLICT' ||
-      errCode === 'CONVERSATION_VERSION_CONFLICT' ||
-      errCode === 'TURN_ABORTED'
-    ) {
-      return apiErrorResponse({
-        status: 409,
-        code: 'CONFLICT_PARAMS_OR_INVALIDATED',
-        message: `Model switch conflict (${errCode})`,
-        requestId,
-        operationId,
-      });
-    }
-    if (
-      errCode === 'MODEL_UNAVAILABLE' ||
-      errCode === 'SILENT_FALLBACK_FORBIDDEN' ||
-      errCode === 'AUDIT_PERSISTENCE_FAILED' ||
-      errCode === 'AUDIT_PERSISTENCE_UNAVAILABLE'
-    ) {
-      return apiErrorResponse({
-        status: 503,
-        code: 'CHANNEL_UNAVAILABLE_NO_FALLBACK',
-        message:
-          errCode === 'AUDIT_PERSISTENCE_FAILED' ||
-          errCode === 'AUDIT_PERSISTENCE_UNAVAILABLE'
-            ? 'Required execution audit persistence unavailable or failed'
-            : 'Requested model or channel is unavailable (no silent fallback)',
-        requestId,
-        operationId,
-      });
-    }
-    // D07: Strictly sanitized fallback
-    return apiErrorResponse({
-      status: 422,
-      code: 'UNPROCESSABLE_MISSING_EVIDENCE_OR_GRAPH',
-      message: 'Model switch failed (sanitized)',
-      requestId,
-      operationId,
-    });
-  }
+  });
 }

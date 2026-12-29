@@ -6,13 +6,16 @@ import {
   buildDefaultMeta,
   computeCanonicalParamsHash,
   createRequestId,
+  ensureCoreStateHydratedFromPg,
   extractIdempotencyKey,
   extractOperationId,
   getRuntimeState,
+  mapCorePersistenceErrorToResponse,
   parseIfMatchVersion,
   requireAuthContext,
   uniformNotFoundResponse,
   idempotencyKeyRequiredResponse,
+  withCorePersistenceTransaction,
 } from '@/http';
 import {
   getDeliverableStore,
@@ -42,6 +45,13 @@ export async function POST(
 ) {
   const requestId = createRequestId(request);
   const runtime = getRuntimeState();
+  try {
+    await ensureCoreStateHydratedFromPg(runtime);
+  } catch (err) {
+    const mapped = mapCorePersistenceErrorToResponse(err, requestId);
+    if (mapped) return mapped;
+    throw err;
+  }
   const auth = requireAuthContext(request, requestId, runtime);
   if (!auth.ok) return auth.response;
 
@@ -96,7 +106,7 @@ export async function POST(
     requiresNewBusinessFacts: Boolean(body.requiresNewBusinessFacts),
   });
 
-  const idem = runtime.checkIdempotency({
+  const reserved = runtime.reserveIdempotencyInFlight({
     tenantId: actor.tenantId,
     actorId: actor.actorId,
     scope,
@@ -105,19 +115,22 @@ export async function POST(
     paramsHash,
   });
 
-  if (idem.kind === 'conflict') {
+  if (reserved.kind === 'conflict' || reserved.kind === 'version_mismatch') {
     return apiErrorResponse({
-      status: 409,
-      code: 'CONFLICT_PARAMS_OR_INVALIDATED',
-      message: idem.reason,
+      status: reserved.kind === 'version_mismatch' ? 412 : 409,
+      code:
+        reserved.kind === 'version_mismatch'
+          ? 'PRECONDITION_VERSION_MISMATCH'
+          : 'CONFLICT_PARAMS_OR_INVALIDATED',
+      message: reserved.reason,
       requestId,
       operationId,
     });
   }
 
-  if (idem.kind === 'replay') {
-    return NextResponse.json(idem.record.body, {
-      status: idem.record.status,
+  if (reserved.kind === 'replay') {
+    return NextResponse.json(reserved.record.body, {
+      status: reserved.record.status,
       headers: {
         'Cache-Control': 'no-store',
         'X-Idempotency-Replayed': 'true',
@@ -125,11 +138,22 @@ export async function POST(
     });
   }
 
+  const releaseInFlight = () => {
+    runtime.releaseIdempotencyInFlight({
+      tenantId: actor.tenantId,
+      actorId: actor.actorId,
+      scope,
+      idempotencyKey,
+      operationId,
+    });
+  };
+
   const ifMatchHeader = request.headers.get('if-match');
   let ifMatchVersion = body.ifMatchVersion;
   if (ifMatchHeader !== null) {
     const parsedIfMatch = parseIfMatchVersion(ifMatchHeader);
     if (parsedIfMatch.state !== 'valid') {
+      releaseInFlight();
       return apiErrorResponse({
         status: 412,
         code: 'PRECONDITION_VERSION_MISMATCH',
@@ -142,6 +166,7 @@ export async function POST(
   }
 
   if (ifMatchVersion === undefined) {
+    releaseInFlight();
     return apiErrorResponse({
       status: 412,
       code: 'PRECONDITION_VERSION_MISMATCH',
@@ -160,6 +185,12 @@ export async function POST(
     ...restExtras
   } = body;
 
+  const currentControlEpoch = runtime.controlPlane.getControlEpoch(
+    actor.tenantId,
+    lookup.value.record.opportunityId,
+  );
+
+  // Commit-Before-Publish: Stage redraft WITHOUT mutating live maps or vault!
   const result = store.redraftDeliverableVersion({
     ...restExtras,
     actor,
@@ -168,9 +199,12 @@ export async function POST(
     revisionIntent: revisionIntent as AuthorizedRevisionIntent,
     revisionNote,
     requiresNewBusinessFacts,
+    controlEpoch: currentControlEpoch,
+    stageOnly: true,
   });
 
   if (!result.ok) {
+    releaseInFlight();
     if (result.status === 404) {
       return uniformNotFoundResponse(requestId);
     }
@@ -197,10 +231,7 @@ export async function POST(
     meta: buildDefaultMeta({
       workRev: result.draft.record.evidenceVersion,
       policyEpoch: result.draft.record.policyEpoch,
-      controlEpoch: runtime.controlPlane.getControlEpoch(
-        actor.tenantId,
-        result.draft.record.opportunityId,
-      ),
+      controlEpoch: currentControlEpoch,
       allowedActions: ['approve_internal_only', 'return_for_revision'],
       blockingReasons: ['pending_independent_human_review'],
     }),
@@ -210,21 +241,79 @@ export async function POST(
     },
   });
 
-  if (idempotencyKey) {
-    const clonedBody = (await response.clone().json()) as Record<string, unknown>;
-    runtime.recordIdempotency({
-      tenantId: actor.tenantId,
-      actorId: actor.actorId,
-      scope,
-      idempotencyKey,
-      operationId,
-      paramsHash,
-      status: 201,
-      body: clonedBody,
-      etagVersion: result.draft.record.version,
-      createdAt: new Date().toISOString(),
+  const clonedBody = (await response.clone().json()) as Record<string, unknown>;
+  const idemRec = {
+    tenantId: actor.tenantId,
+    actorId: actor.actorId,
+    scope,
+    idempotencyKey,
+    operationId,
+    paramsHash,
+    expectedVersion: ifMatchVersion,
+    outcomeStatus: 'completed' as const,
+    status: 201,
+    body: clonedBody,
+    etagVersion: result.draft.record.version,
+    createdAt: new Date().toISOString(),
+  };
+
+  let pgReplayedRecord: { status: number; body: Record<string, unknown> } | null =
+    null;
+  try {
+    await withCorePersistenceTransaction(runtime, async (tx) => {
+      const pgRes = await tx.reserveIdempotencyInFlight({
+        tenantId: actor.tenantId,
+        actorId: actor.actorId,
+        scope,
+        idempotencyKey,
+        operationId,
+        paramsHash,
+        expectedVersion: ifMatchVersion,
+      });
+      if (pgRes.kind === 'replay') {
+        pgReplayedRecord = {
+          status: pgRes.record.status,
+          body: pgRes.record.body,
+        };
+        return;
+      }
+      await tx.lockReleaseForUpdate(result.draft.record.releaseId);
+      await tx.assertDeliverableDraftMutableForRedraft(id, ifMatchVersion);
+      await tx.upsertDeliverableDraft(result.draft, {
+        stagedArtifactEntry: result.stagedArtifactEntry,
+      });
+      if (result.stagedSupersededArtifactEntry) {
+        await tx.upsertArtifact(result.stagedSupersededArtifactEntry);
+      }
+      await tx.finalizeIdempotency(idemRec);
+    });
+  } catch (err) {
+    releaseInFlight();
+    const mapped = mapCorePersistenceErrorToResponse(err, requestId, operationId);
+    if (mapped) return mapped;
+    throw err;
+  }
+
+  if (pgReplayedRecord) {
+    releaseInFlight();
+    const replay = pgReplayedRecord as {
+      status: number;
+      body: Record<string, unknown>;
+    };
+    return NextResponse.json(replay.body, {
+      status: replay.status,
+      headers: {
+        'Cache-Control': 'no-store',
+        'X-Idempotency-Replayed': 'true',
+      },
     });
   }
 
+  store.publishRedraftedDraft(
+    result.draft,
+    result.stagedArtifactEntry,
+    result.stagedSupersededArtifactEntry,
+  );
+  runtime.recordIdempotency(idemRec);
   return response;
 }

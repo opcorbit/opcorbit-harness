@@ -83,36 +83,38 @@ export default function LoginScreen() {
       edges={['top', 'bottom']}
       style={[styles.safe, { backgroundColor: palette.chrome }]}
     >
+      <View
+        style={[
+          styles.masthead,
+          { backgroundColor: palette.bg, borderBottomColor: palette.line },
+        ]}
+      >
+        <Pressable
+          accessibilityRole="button"
+          onPress={() =>
+            router.canGoBack() ? router.back() : router.replace('/(tabs)/today')
+          }
+          style={styles.closeBtn}
+        >
+          <Ionicons name="close" size={22} color={palette.fg} />
+        </Pressable>
+        <Text style={[styles.mastTitle, { color: palette.fg }]}>
+          服务端凭证登录与配置
+        </Text>
+        <Badge label={authStatus} tone={statusTone} />
+      </View>
+
+      {/* R0-04 Pinned non-collapsible BYOS 54-char top bar outside ScrollView & KeyboardAvoidingView */}
+      <ByosBanner pinned />
+
       <KeyboardAvoidingView
         style={styles.flex}
         behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
       >
-        <View
-          style={[
-            styles.masthead,
-            { backgroundColor: palette.bg, borderBottomColor: palette.line },
-          ]}
-        >
-          <Pressable
-            accessibilityRole="button"
-            onPress={() =>
-              router.canGoBack() ? router.back() : router.replace('/(tabs)/today')
-            }
-            style={styles.closeBtn}
-          >
-            <Ionicons name="close" size={22} color={palette.fg} />
-          </Pressable>
-          <Text style={[styles.mastTitle, { color: palette.fg }]}>
-            服务端凭证登录与配置
-          </Text>
-          <Badge label={authStatus} tone={statusTone} />
-        </View>
-
         <ScrollView
           contentContainerStyle={styles.scrollContent}
           keyboardShouldPersistTaps="handled"
         >
-          <ByosBanner compact />
 
           {(loginFeedback || authError || authStatus === 'OFFLINE_UNAUTHENTICATED') && (
             <View

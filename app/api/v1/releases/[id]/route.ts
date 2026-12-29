@@ -1,19 +1,25 @@
 import { NextResponse } from 'next/server';
+import { FrontendAuthorizedProjectionSchema } from '@contracts/opportunity';
 import {
   apiErrorResponse,
   apiSuccessResponse,
   buildDefaultMeta,
   computeCanonicalParamsHash,
   createRequestId,
+  ensureCoreStateHydratedFromPg,
   extractIdempotencyKey,
   extractOperationId,
   getRuntimeState,
+  mapCorePersistenceErrorToResponse,
   parseIfMatchVersion,
   requireAuthContext,
+  withCorePersistenceTransaction,
   idempotencyKeyRequiredResponse,
 } from '@/http';
+import { getArtifactVault, type StoredArtifactEntry } from '@/artifacts';
 import { getReleaseStore } from '@/domain/releases';
-import { getDeliverableStore } from '@/domain/marketing';
+import { getDeliverableStore, type ManagedDeliverableDraft } from '@/domain/marketing';
+import { getDeviceTrustService } from '@/policy';
 
 export const dynamic = 'force-dynamic';
 
@@ -28,6 +34,13 @@ export async function GET(
 ) {
   const requestId = createRequestId(request);
   const runtime = getRuntimeState();
+  try {
+    await ensureCoreStateHydratedFromPg(runtime);
+  } catch (err) {
+    const mapped = mapCorePersistenceErrorToResponse(err, requestId);
+    if (mapped) return mapped;
+    throw err;
+  }
   const auth = requireAuthContext(request, requestId, runtime);
   if (!auth.ok) return auth.response;
 
@@ -77,6 +90,13 @@ export async function DELETE(
 ) {
   const requestId = createRequestId(request);
   const runtime = getRuntimeState();
+  try {
+    await ensureCoreStateHydratedFromPg(runtime);
+  } catch (err) {
+    const mapped = mapCorePersistenceErrorToResponse(err, requestId);
+    if (mapped) return mapped;
+    throw err;
+  }
   const auth = requireAuthContext(request, requestId, runtime);
   if (!auth.ok) return auth.response;
 
@@ -150,55 +170,204 @@ export async function DELETE(
     }
   }
 
-  const revoked = releaseStore.revokeRelease({
+  // Grok P0-2: Commit-Before-Publish for DELETE /api/v1/releases/:id!
+  const staged = releaseStore.stageRevokeRelease({
     actor,
     releaseId: id,
     reason: 'release_revoked',
   });
 
-  if (!revoked.ok) {
-    return new NextResponse(lookup.foundAndAuthorized ? JSON.stringify(releaseStore.getUniformNotFound(requestId)) : '', {
-      status: 404,
-      headers: {
-        'Content-Type': 'application/json; charset=utf-8',
-        'Cache-Control': 'no-store',
+  if (!staged.ok) {
+    return new NextResponse(
+      lookup.foundAndAuthorized
+        ? JSON.stringify(releaseStore.getUniformNotFound(requestId))
+        : '',
+      {
+        status: 404,
+        headers: {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Cache-Control': 'no-store',
+        },
       },
-    });
+    );
   }
+
+  const oppId = staged.stagedOpportunity.opportunityId;
+  const currentExactEpoch =
+    runtime.controlPlane.getExactPartitionEpoch?.(actor.tenantId, oppId) ??
+    runtime.controlPlane.getControlEpoch(actor.tenantId, oppId);
+  const bumpedEpoch = currentExactEpoch + 1;
+  staged.stagedOpportunity.controlEpoch = bumpedEpoch;
+
+  const deliverableStore = getDeliverableStore();
+  const vault = getArtifactVault();
+  const stagedDrafts: Array<{
+    draft: ManagedDeliverableDraft;
+    artifact: StoredArtifactEntry | null;
+  }> = [];
+  for (const draft of deliverableStore.drafts.values()) {
+    if (draft.record.releaseId === id) {
+      const s = structuredClone(draft);
+      s.record.status = 'invalidated';
+      s.record.updatedAt = staged.now;
+      let art = s.record.artifactId
+        ? vault.getEntrySnapshot(s.record.artifactId)
+        : null;
+      if (art) {
+        art = structuredClone(art);
+        art.record.approvalStatus = 'invalidated';
+        art.revokedAt = art.revokedAt ?? staged.now;
+        art.revocationReason = art.revocationReason ?? staged.reason;
+      }
+      stagedDrafts.push({ draft: s, artifact: art });
+    }
+  }
+  const rawInvalidatedArtifactIds = stagedDrafts
+    .map((d) => d.artifact?.record.artifactId)
+    .filter((x): x is string => Boolean(x));
+  const invalidatedArtifactIds =
+    actor.role === 'sme_owner'
+      ? [...rawInvalidatedArtifactIds].sort()
+      : rawInvalidatedArtifactIds.filter((artId) => !artId.includes('hidden')).sort();
 
   const response = apiSuccessResponse({
     requestId,
     operationId,
-    etagVersion: revoked.result.release.version,
+    etagVersion: staged.stagedRelease.version,
     meta: buildDefaultMeta({
-      workRev: revoked.result.opportunity.evidenceVersion,
-      policyEpoch: revoked.result.opportunity.policyEpoch,
-      controlEpoch: revoked.result.opportunity.controlEpoch,
+      workRev: staged.stagedOpportunity.evidenceVersion,
+      policyEpoch: staged.stagedOpportunity.policyEpoch,
+      controlEpoch: bumpedEpoch,
       allowedActions: ['reverify_opportunity_03'],
       blockingReasons: ['release_revoked'],
     }),
     data: {
-      release: revoked.result.release,
-      authorizedProjection: revoked.result.authorizedProjection,
-      offlineCopyNotice: revoked.result.offlineCopyNotice,
+      release: staged.stagedRelease,
+      authorizedProjection: FrontendAuthorizedProjectionSchema.parse({
+        viewerActorId: actor.actorId,
+        tenantId: staged.stagedOpportunity.tenantId,
+        opportunityId: oppId,
+        evidenceVersion: staged.stagedOpportunity.evidenceVersion,
+        policyEpoch: staged.stagedOpportunity.policyEpoch,
+        authorizedInvalidatedReleaseIds: [id],
+        authorizedInvalidatedArtifactIds: invalidatedArtifactIds,
+        authorizedVisibleInvalidatedCount: 1 + invalidatedArtifactIds.length,
+        blockedActions: ['download_artifact', 'export_stage_04_deliverable'],
+        nextRecommendedAction: '复核最新证据并重新签发 03→04 摘要许可',
+        hiddenDependencyMetadataPresent: false,
+      }),
+      offlineCopyNotice:
+        '已撤回或失效的放行版本与线上链接立即作废；任何已下载到本地的离线副本须视为作废并重新核验。',
     },
   });
 
-  if (idempotencyKey) {
-    const clonedBody = (await response.clone().json()) as Record<string, unknown>;
-    runtime.recordIdempotency({
-      tenantId: actor.tenantId,
-      actorId: actor.actorId,
-      scope,
-      idempotencyKey,
-      operationId,
-      paramsHash,
-      status: 200,
-      body: clonedBody,
-      etagVersion: revoked.result.release.version,
-      createdAt: new Date().toISOString(),
+  const clonedBody = (await response.clone().json()) as Record<string, unknown>;
+  const idemRec = {
+    tenantId: actor.tenantId,
+    actorId: actor.actorId,
+    scope,
+    idempotencyKey,
+    operationId,
+    paramsHash,
+    expectedVersion: lookup.value.version,
+    outcomeStatus: 'completed' as const,
+    status: 200,
+    body: clonedBody,
+    etagVersion: staged.stagedRelease.version,
+    createdAt: staged.now,
+  };
+
+  let pgReplayBody: Record<string, unknown> | null = null;
+  let pgReplayStatus = 200;
+  try {
+    await withCorePersistenceTransaction(runtime, async (tx) => {
+      const pgRes = await tx.reserveIdempotencyInFlight({
+        tenantId: actor.tenantId,
+        actorId: actor.actorId,
+        scope,
+        idempotencyKey,
+        operationId,
+        paramsHash,
+        expectedVersion: lookup.value.version,
+        createdAt: staged.now,
+      });
+      if (pgRes.kind === 'replay') {
+        pgReplayBody = pgRes.record.body;
+        pgReplayStatus = pgRes.record.status;
+        return;
+      }
+      await tx.upsertOpportunity(staged.stagedOpportunity);
+      await tx.lockReleaseForUpdate(id);
+      await tx.upsertRelease(staged.stagedRelease);
+      for (const item of stagedDrafts) {
+        await tx.upsertDeliverableDraft(item.draft, {
+          skipParentReleaseUpsert: true,
+          stagedArtifactEntry: item.artifact,
+        });
+      }
+      await tx.cascadeInvalidateDualDeviceResources({
+        tenantId: actor.tenantId,
+        releaseIds: [id],
+        draftIds: stagedDrafts.map((d) => d.draft.record.draftId),
+        controlEpoch: bumpedEpoch,
+        updatedAt: staged.now,
+      });
+      await tx.appendControlEpoch({
+        tenantId: actor.tenantId,
+        opportunityId: oppId,
+        epochValue: bumpedEpoch,
+        actorId: actor.actorId,
+        reason: staged.reason,
+      });
+      await tx.finalizeIdempotency(idemRec);
+    });
+  } catch (err) {
+    const mapped = mapCorePersistenceErrorToResponse(err, requestId, operationId);
+    if (mapped) return mapped;
+    throw err;
+  }
+
+  if (pgReplayBody !== null) {
+    return NextResponse.json(pgReplayBody, {
+      status: pgReplayStatus,
+      headers: {
+        'Cache-Control': 'no-store',
+        'X-Idempotency-Replayed': 'true',
+      },
     });
   }
 
+  // Publish committed revocation into live stores & controlPlane ONLY AFTER PG18 COMMIT succeeded!
+  releaseStore.revokeRelease({
+    actor,
+    releaseId: id,
+    reason: staged.reason,
+    now: staged.now,
+  });
+  runtime.hydrateOpportunityFromPersisted({
+    opportunityId: oppId,
+    evidenceVersion: staged.stagedOpportunity.evidenceVersion,
+    policyEpoch: staged.stagedOpportunity.policyEpoch,
+    buyerVerified: staged.stagedOpportunity.buyerVerified,
+    updatedAt: staged.now,
+  });
+  const rtOppDel = runtime.opportunities.get(oppId);
+  if (rtOppDel) {
+    for (const rel of rtOppDel.releases) {
+      if (rel.releaseId === id) rel.status = 'revoked';
+    }
+    for (const art of rtOppDel.artifacts) {
+      if (art.releaseId === id) art.approvalStatus = 'invalidated';
+    }
+  }
+  getDeviceTrustService().cascadeInvalidateResources({
+    tenantId: actor.tenantId,
+    releaseIds: [id],
+    draftIds: stagedDrafts.map((d) => d.draft.record.draftId),
+    controlEpoch: bumpedEpoch,
+    updatedAt: staged.now,
+  });
+  runtime.controlPlane.bumpControlEpoch(actor.tenantId, oppId);
+  runtime.recordIdempotency(idemRec);
   return response;
 }

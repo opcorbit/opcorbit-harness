@@ -1,12 +1,9 @@
-import React from 'react';
+import React, { useState } from 'react';
 import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { useLocalSearchParams, useRouter } from 'expo-router';
-import {
-  SafeAreaView,
-  useSafeAreaInsets,
-} from 'react-native-safe-area-context';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
-import { ByosBanner } from '../../src/components/ByosBanner';
+import { ApprovalConfirmModal } from '../../src/components/ApprovalConfirmModal';
 import { OfflineGuardBanner } from '../../src/components/OfflineGuardBanner';
 import {
   ActionButton,
@@ -15,6 +12,7 @@ import {
   DetailRow,
   RevokedScreenGuard,
 } from '../../src/components/UiPrimitives';
+import type { InboxApprovalItem } from '../../src/data/synthetic-fixtures';
 import { useMobileApp } from '../../src/runtime/state';
 import {
   MIN_TAP_TARGET,
@@ -30,24 +28,38 @@ export default function OpportunityDetailScreen() {
   const {
     palette,
     getOpportunityById,
+    inboxItems,
     getActionGate,
+    getInboxItemActionGate,
     runGuardedInboxAction,
     revokedNotice,
     lastActionFeedback,
   } = useMobileApp();
 
+  const [confirmingItem, setConfirmingItem] =
+    useState<InboxApprovalItem | null>(null);
+
   const opportunity = id ? getOpportunityById(id) : null;
-  const releaseGate = getActionGate('release');
-  const approveGate = getActionGate('approve');
+  const approveItem =
+    inboxItems.find(
+      (i) => i.opportunityId === id && i.actionKind === 'approve',
+    ) ?? null;
+  const releaseItem =
+    inboxItems.find(
+      (i) => i.opportunityId === id && i.actionKind === 'release',
+    ) ?? null;
+  const releaseGate = releaseItem
+    ? getInboxItemActionGate(releaseItem)
+    : getActionGate('release');
+  const approveGate = approveItem
+    ? getInboxItemActionGate(approveItem)
+    : getActionGate('approve');
 
   const hasStage04Blocker =
     opportunity?.missingEvidence.some((m) => m.blocksStage04Release) ?? false;
 
   return (
-    <SafeAreaView
-      edges={['top']}
-      style={[styles.safe, { backgroundColor: palette.chrome }]}
-    >
+    <View style={[styles.safe, { backgroundColor: palette.chrome }]}>
       {/* Navigation Masthead */}
       <View
         style={[
@@ -86,7 +98,6 @@ export default function OpportunityDetailScreen() {
           { paddingBottom: 100 + insets.bottom },
         ]}
       >
-        <ByosBanner compact />
         <OfflineGuardBanner />
         <RevokedScreenGuard onReverify={() => router.push('/login')} />
 
@@ -330,34 +341,45 @@ export default function OpportunityDetailScreen() {
           <ActionButton
             label={
               approveGate.disabled
-                ? '确认查证（离线锁）'
-                : '确认查证报告'
+                ? '核准交付件（离线/待重读锁）'
+                : '两段确认核准交付件'
             }
             variant="secondary"
-            disabled={approveGate.disabled}
+            disabled={approveGate.disabled || !approveItem}
             onPress={() => {
-              void runGuardedInboxAction('appr_alpha_v3_001');
+              if (approveItem) setConfirmingItem(approveItem);
             }}
             style={{ flex: 1 }}
           />
           <ActionButton
             label={
               releaseGate.disabled
-                ? '03→04 放行（离线锁）'
+                ? '03→04 放行（离线/待重读锁）'
                 : hasStage04Blocker
                   ? '缺买单人签字（阻断）'
                   : '03→04 放行审批'
             }
             variant="primary"
-            disabled={releaseGate.disabled || hasStage04Blocker}
+            disabled={releaseGate.disabled || hasStage04Blocker || !releaseItem}
             onPress={() => {
-              void runGuardedInboxAction('rel_alpha_03_04_002');
+              if (releaseItem) setConfirmingItem(releaseItem);
             }}
             style={{ flex: 1 }}
           />
         </View>
       )}
-    </SafeAreaView>
+
+      <ApprovalConfirmModal
+        item={confirmingItem}
+        onCancel={() => setConfirmingItem(null)}
+        onConfirm={async (confirmation) => {
+          if (!confirmingItem) return;
+          const targetId = confirmingItem.id;
+          setConfirmingItem(null);
+          await runGuardedInboxAction(targetId, { confirmation });
+        }}
+      />
+    </View>
   );
 }
 

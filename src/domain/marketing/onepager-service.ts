@@ -22,7 +22,11 @@ import {
   type ConstantWorkLookupResult,
   type ReleaseStore,
 } from '@/domain/releases';
-import { getArtifactVault, type ArtifactVaultService } from '@/artifacts';
+import {
+  getArtifactVault,
+  type ArtifactVaultService,
+  type StoredArtifactEntry,
+} from '@/artifacts';
 
 /**
  * Forbidden keys that indicate raw 03 opportunity records, sensitive attachments,
@@ -84,6 +88,27 @@ export type AuthorizedRevisionIntent =
   | 'format_checklist_clarity'
   | 'tighten_wording_within_release';
 
+export interface ServerApprovalReceipt {
+  receiptId: string;
+  tenantId: string;
+  projectId: string;
+  opportunityId: string;
+  resourceType: 'deliverable_draft' | 'release';
+  resourceId: string;
+  releaseId: string;
+  version: number;
+  expectedRenderedSha256: string;
+  approverActorId: string;
+  reviewerActorId: string;
+  sodMode: 'two_person' | 'single_person_self_review';
+  selfReviewMarker: boolean;
+  policyEpoch: number;
+  controlEpoch: number;
+  operationId: string | null;
+  idempotencyKey: string | null;
+  recordedAt: string;
+}
+
 export interface ManagedDeliverableDraft {
   record: DeliverableDraftRecord;
   markdown: string;
@@ -93,12 +118,14 @@ export interface ManagedDeliverableDraft {
   requiredChanges: string[];
   approvalDecision: {
     decisionId: string;
+    receiptId?: string;
     reviewerActorId: string;
     approverActorId: string;
     sodMode: 'two_person' | 'single_person_self_review';
     selfReviewMarker: boolean;
     approvedVersion: number;
     approvedRenderedSha256: string;
+    controlEpoch?: number;
     approvedAt: string;
   } | null;
   stage03HistoryInherited: false;
@@ -135,6 +162,9 @@ export type MarketingErrorCode =
   | 'STAGE03_HISTORY_INHERITANCE_FORBIDDEN'
   | 'FORGED_OR_INVALID_RELEASE'
   | 'DIGEST_MISMATCH'
+  | 'PROJECT_SCOPE_MISMATCH'
+  | 'CONTROL_EPOCH_REQUIRED'
+  | 'CONTROL_EPOCH_REVOKED'
   | 'STALE_POLICY_EPOCH'
   | 'STALE_EVIDENCE_VERSION'
   | 'SOURCE_UNREADABLE_FROZEN'
@@ -144,12 +174,16 @@ export type MarketingErrorCode =
   | 'REQUIRES_STAGE03_REVERIFICATION'
   | 'DRAFT_INVALIDATED'
   | 'DRAFT_ALREADY_APPROVED'
+  | 'DRAFT_ALREADY_RETURNED'
+  | 'DRAFT_RETURNED_FOR_REVISION'
   | 'EXTERNAL_SEND_FORBIDDEN'
   | 'INVALID_RENDER_INPUT';
 
 export type GenerateBrandOnePagerInput = Stage04ControlledRenderInput & {
   actor: Actor;
   visibleToOperator?: boolean;
+  controlEpoch?: number;
+  stageOnly?: boolean;
   /**
    * Extra runtime keys are intentionally inspectable so `#11` contamination
    * attempts (raw 03 records, sensitive attachments, 03 chat history) are
@@ -162,6 +196,7 @@ export type GenerateBrandOnePagerResult =
   | {
       ok: true;
       draft: ManagedDeliverableDraft;
+      stagedArtifactEntry?: StoredArtifactEntry | null;
     }
   | {
       ok: false;
@@ -174,12 +209,14 @@ export type GenerateBrandOnePagerResult =
 export interface ReturnForRevisionInput {
   actor: Actor;
   payload: DeliverableReturnForRevision;
+  stageOnly?: boolean;
 }
 
 export type ReturnForRevisionResult =
   | {
       ok: true;
       draft: ManagedDeliverableDraft;
+      stagedArtifactEntry?: StoredArtifactEntry | null;
     }
   | {
       ok: false;
@@ -194,6 +231,8 @@ export interface RedraftDeliverableInput {
   ifMatchVersion: number;
   revisionIntent: AuthorizedRevisionIntent;
   revisionNote?: string;
+  controlEpoch?: number;
+  stageOnly?: boolean;
   /**
    * If true, indicates the requested edit requires new business facts outside
    * the 3 approved fields -> rejected with REQUIRES_STAGE03_REVERIFICATION (US-035).
@@ -210,6 +249,8 @@ export type RedraftDeliverableResult =
       ok: true;
       draft: ManagedDeliverableDraft;
       diff: DeliverableVersionDiff;
+      stagedArtifactEntry?: StoredArtifactEntry | null;
+      stagedSupersededArtifactEntry?: StoredArtifactEntry | null;
     }
   | {
       ok: false;
@@ -221,20 +262,29 @@ export type RedraftDeliverableResult =
 export interface AcceptDeliverableVersionInput {
   actor: Actor;
   draftId: string;
+  projectId?: string;
   ifMatchVersion: number;
   expectedRenderedSha256: string;
+  expectedPolicyEpoch?: number;
+  expectedControlEpoch: number;
+  currentControlEpoch?: number;
+  operationId?: string | null;
+  idempotencyKey?: string | null;
   smeSinglePersonModeEnabled?: boolean;
   requestSinglePersonSelfReview?: boolean;
   singlePersonModeOptInAt?: string | null;
   stage1Confirmation: ConfirmationStepRecord;
   stage2Confirmation: ConfirmationStepRecord;
   approvedAt?: string;
+  stageOnly?: boolean;
 }
 
 export type AcceptDeliverableVersionResult =
   | {
       ok: true;
       draft: ManagedDeliverableDraft;
+      approvalReceipt: ServerApprovalReceipt;
+      stagedArtifactEntry?: StoredArtifactEntry | null;
     }
   | {
       ok: false;
@@ -496,6 +546,7 @@ export class DeliverableStore {
   private readonly releaseStore: ReleaseStore;
   private readonly vault: ArtifactVaultService;
   readonly drafts = new Map<string, ManagedDeliverableDraft>();
+  readonly approvalReceipts = new Map<string, ServerApprovalReceipt>();
   private readonly dummyDraft = buildDummyDraft();
 
   constructor(
@@ -760,6 +811,13 @@ export class DeliverableStore {
       version: nextVersion,
     });
 
+    const rawControlEpoch =
+      typeof input.controlEpoch === 'number' &&
+      Number.isInteger(input.controlEpoch) &&
+      input.controlEpoch >= 1
+        ? input.controlEpoch
+        : verify.release.controlEpoch ?? 1;
+
     const storedArtifact = this.vault.storeImmutableArtifact({
       tenantId: req.tenantId,
       projectId: req.projectId,
@@ -770,6 +828,8 @@ export class DeliverableStore {
       content: rendered.markdown,
       evidenceVersion: req.evidenceVersion,
       policyEpoch: req.policyEpoch,
+      originalReleaseEpoch: rawControlEpoch,
+      controlEpoch: rawControlEpoch,
       approvalStatus: 'draft_pending_review',
       visibleToOperator:
         visibleToOperator ?? verify.release.visibleToOperator,
@@ -818,12 +878,39 @@ export class DeliverableStore {
       stage03HistoryInherited: false,
     };
 
+    const stagedArtifactEntry = this.vault.getEntrySnapshot(
+      storedArtifact.record.artifactId,
+    );
+    if (input.stageOnly === true) {
+      // Commit-Before-Publish: remove staged artifact from live vault until PG COMMIT succeeds!
+      this.vault.restoreEntrySnapshot(storedArtifact.record.artifactId, null);
+      return {
+        ok: true,
+        draft: structuredClone(managed),
+        stagedArtifactEntry,
+      };
+    }
+
     this.drafts.set(record.draftId, managed);
 
     return {
       ok: true,
       draft: structuredClone(managed),
+      stagedArtifactEntry,
     };
+  }
+
+  publishGeneratedDraft(
+    draft: ManagedDeliverableDraft,
+    stagedArtifactEntry?: StoredArtifactEntry | null,
+  ): void {
+    if (stagedArtifactEntry) {
+      this.vault.restoreEntrySnapshot(
+        stagedArtifactEntry.record.artifactId,
+        stagedArtifactEntry,
+      );
+    }
+    this.drafts.set(draft.record.draftId, structuredClone(draft));
   }
 
   /**
@@ -863,6 +950,26 @@ export class DeliverableStore {
       };
     }
 
+    // Codex P0-03 + Grok P0-1: Strict monotonic deliverable state machine!
+    // Approved drafts can NEVER be rewound back to `returned_for_revision` (receipt would be orphaned).
+    if (draft.record.status === 'approved_internal_only') {
+      return {
+        ok: false,
+        status: 409,
+        code: 'DRAFT_ALREADY_APPROVED',
+        message: `版本 v${draft.record.version} 已完成内部核准并落盘回执，禁止退回覆盖`,
+      };
+    }
+
+    if (draft.record.status === 'returned_for_revision') {
+      return {
+        ok: false,
+        status: 409,
+        code: 'DRAFT_ALREADY_RETURNED',
+        message: `版本 v${draft.record.version} 已处于退回修订状态，请通过重起稿生成新版本`,
+      };
+    }
+
     if (draft.record.releaseId !== payload.releaseId) {
       return {
         ok: false,
@@ -881,24 +988,57 @@ export class DeliverableStore {
       };
     }
 
-    draft.record.status = 'returned_for_revision';
-    draft.record.returnReason = payload.returnReason;
-    draft.record.reviewerActorId = input.actor.actorId;
-    draft.record.updatedAt = payload.returnedAt;
-    draft.requiredChanges = [...payload.requiredChanges];
-    draft.approvalDecision = null;
+    const stagedDraft = structuredClone(draft);
+    stagedDraft.record.status = 'returned_for_revision';
+    stagedDraft.record.returnReason = payload.returnReason;
+    stagedDraft.record.reviewerActorId = input.actor.actorId;
+    stagedDraft.record.updatedAt = payload.returnedAt;
+    stagedDraft.requiredChanges = [...payload.requiredChanges];
+    stagedDraft.approvalDecision = null;
 
-    if (draft.record.artifactId) {
+    let stagedArtifactEntry: StoredArtifactEntry | null = null;
+    if (stagedDraft.record.artifactId) {
+      const existingArt = this.vault.getEntrySnapshot(
+        stagedDraft.record.artifactId,
+      );
+      if (existingArt) {
+        stagedArtifactEntry = structuredClone(existingArt);
+        stagedArtifactEntry.record.approvalStatus = 'returned_for_revision';
+      }
+    }
+
+    if (input.stageOnly) {
+      return {
+        ok: true,
+        draft: stagedDraft,
+        stagedArtifactEntry,
+      };
+    }
+
+    this.publishReturnedDraft(stagedDraft, stagedArtifactEntry);
+    return {
+      ok: true,
+      draft: structuredClone(stagedDraft),
+      stagedArtifactEntry,
+    };
+  }
+
+  publishReturnedDraft(
+    draft: ManagedDeliverableDraft,
+    stagedArtifactEntry?: StoredArtifactEntry | null,
+  ): void {
+    this.drafts.set(draft.record.draftId, structuredClone(draft));
+    if (stagedArtifactEntry) {
+      this.vault.restoreEntrySnapshot(
+        stagedArtifactEntry.record.artifactId,
+        stagedArtifactEntry,
+      );
+    } else if (draft.record.artifactId) {
       this.vault.updateArtifactApprovalStatus({
         artifactId: draft.record.artifactId,
         approvalStatus: 'returned_for_revision',
       });
     }
-
-    return {
-      ok: true,
-      draft: structuredClone(draft),
-    };
   }
 
   /**
@@ -1017,6 +1157,13 @@ export class DeliverableStore {
       revisionNote,
     });
 
+    const redraftControlEpoch =
+      typeof input.controlEpoch === 'number' &&
+      Number.isInteger(input.controlEpoch) &&
+      input.controlEpoch >= 1
+        ? input.controlEpoch
+        : verify.release.controlEpoch ?? 1;
+
     const storedArtifact = this.vault.storeImmutableArtifact({
       tenantId: previous.record.tenantId,
       projectId: previous.record.projectId,
@@ -1027,6 +1174,8 @@ export class DeliverableStore {
       content: rendered.markdown,
       evidenceVersion: previous.record.evidenceVersion,
       policyEpoch: previous.record.policyEpoch,
+      originalReleaseEpoch: redraftControlEpoch,
+      controlEpoch: redraftControlEpoch,
       approvalStatus: 'draft_pending_review',
       visibleToOperator: previous.visibleToOperator,
       createdAt: now,
@@ -1041,13 +1190,18 @@ export class DeliverableStore {
       };
     }
 
+    const prevArtSnap = previous.record.artifactId
+      ? this.vault.getEntrySnapshot(previous.record.artifactId)
+      : null;
+
     // Mark previous version's artifact superseded so v1 can never be downloaded
-    if (previous.record.artifactId) {
-      this.vault.updateArtifactApprovalStatus({
-        artifactId: previous.record.artifactId,
-        approvalStatus: 'returned_for_revision',
-        supersededByArtifactId: storedArtifact.record.artifactId,
-      });
+    let stagedSupersededArtifactEntry: StoredArtifactEntry | null = null;
+    if (previous.record.artifactId && prevArtSnap) {
+      stagedSupersededArtifactEntry = structuredClone(prevArtSnap);
+      stagedSupersededArtifactEntry.record.approvalStatus =
+        'returned_for_revision';
+      stagedSupersededArtifactEntry.supersededByArtifactId =
+        storedArtifact.record.artifactId;
     }
 
     const nextRecord = DeliverableDraftRecordSchema.parse({
@@ -1082,18 +1236,59 @@ export class DeliverableStore {
       stage03HistoryInherited: false,
     };
 
-    this.drafts.set(nextDraftId, nextDraft);
+    const stagedArtifactEntry = this.vault.getEntrySnapshot(
+      storedArtifact.record.artifactId,
+    );
     const diff = computeDraftDiff(
       previous.record,
       nextRecord,
       previous.record.returnReason,
     );
 
+    if (input.stageOnly === true) {
+      this.vault.restoreEntrySnapshot(storedArtifact.record.artifactId, null);
+      return {
+        ok: true,
+        draft: structuredClone(nextDraft),
+        diff,
+        stagedArtifactEntry,
+        stagedSupersededArtifactEntry,
+      };
+    }
+
+    this.publishRedraftedDraft(
+      nextDraft,
+      stagedArtifactEntry,
+      stagedSupersededArtifactEntry,
+    );
+
     return {
       ok: true,
       draft: structuredClone(nextDraft),
       diff,
+      stagedArtifactEntry,
+      stagedSupersededArtifactEntry,
     };
+  }
+
+  publishRedraftedDraft(
+    draft: ManagedDeliverableDraft,
+    stagedArtifactEntry?: StoredArtifactEntry | null,
+    stagedSupersededArtifactEntry?: StoredArtifactEntry | null,
+  ): void {
+    if (stagedArtifactEntry) {
+      this.vault.restoreEntrySnapshot(
+        stagedArtifactEntry.record.artifactId,
+        stagedArtifactEntry,
+      );
+    }
+    if (stagedSupersededArtifactEntry) {
+      this.vault.restoreEntrySnapshot(
+        stagedSupersededArtifactEntry.record.artifactId,
+        stagedSupersededArtifactEntry,
+      );
+    }
+    this.drafts.set(draft.record.draftId, structuredClone(draft));
   }
 
   /**
@@ -1116,6 +1311,57 @@ export class DeliverableStore {
       };
     }
 
+    if (
+      input.projectId !== undefined &&
+      input.projectId !== draft.record.projectId
+    ) {
+      return {
+        ok: false,
+        status: 403,
+        code: 'PROJECT_SCOPE_MISMATCH',
+        message: `projectId (${input.projectId}) 与目标交付件归属项目不匹配，禁止越界核准`,
+      };
+    }
+
+    if (
+      input.expectedPolicyEpoch !== undefined &&
+      input.expectedPolicyEpoch !== draft.record.policyEpoch
+    ) {
+      return {
+        ok: false,
+        status: 412,
+        code: 'STALE_POLICY_EPOCH',
+        message: `策略纪元不匹配（当前 ${draft.record.policyEpoch}，提交为 ${input.expectedPolicyEpoch}）`,
+      };
+    }
+
+    // Codex P0-04 + Grok P1-7: Strictly require explicit expectedControlEpoch (fail-closed even at epoch 1!)
+    if (
+      input.expectedControlEpoch === undefined ||
+      !Number.isInteger(input.expectedControlEpoch) ||
+      input.expectedControlEpoch < 1
+    ) {
+      return {
+        ok: false,
+        status: 422,
+        code: 'CONTROL_EPOCH_REQUIRED',
+        message: '必须显式提供有效的 expectedControlEpoch 才可执行核准落库',
+      };
+    }
+
+    const effectiveControlEpoch = input.currentControlEpoch ?? 1;
+    if (
+      effectiveControlEpoch > input.expectedControlEpoch ||
+      input.expectedControlEpoch !== effectiveControlEpoch
+    ) {
+      return {
+        ok: false,
+        status: 409,
+        code: 'CONTROL_EPOCH_REVOKED',
+        message: `控制纪元已变化或已撤权（当前 ${effectiveControlEpoch}，提交为 ${input.expectedControlEpoch}）`,
+      };
+    }
+
     if (draft.record.status === 'invalidated') {
       return {
         ok: false,
@@ -1131,6 +1377,16 @@ export class DeliverableStore {
         status: 409,
         code: 'DRAFT_ALREADY_APPROVED',
         message: `版本 v${draft.record.version} 已完成内部核准`,
+      };
+    }
+
+    // Codex P0-03 + Grok P1-11: Returned draft MUST be redrafted to v(N+1) before approval!
+    if (draft.record.status === 'returned_for_revision') {
+      return {
+        ok: false,
+        status: 409,
+        code: 'DRAFT_RETURNED_FOR_REVISION',
+        message: `版本 v${draft.record.version} 已退回修订，禁止对同一版本直接核准，请先重起稿生成新版本`,
       };
     }
 
@@ -1219,31 +1475,108 @@ export class DeliverableStore {
       };
     }
 
-    draft.record.status = 'approved_internal_only';
-    draft.record.reviewerActorId = input.actor.actorId;
-    draft.record.updatedAt = now;
-    draft.approvalDecision = {
-      decisionId: `dec_${randomUUID().replace(/-/g, '').slice(0, 12)}`,
+    const decisionId = `dec_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
+    const receiptId = `appr_rcpt_${randomUUID().replace(/-/g, '').slice(0, 14)}`;
+
+    const stagedDraft = structuredClone(draft);
+    stagedDraft.record.status = 'approved_internal_only';
+    stagedDraft.record.reviewerActorId = input.actor.actorId;
+    stagedDraft.record.updatedAt = now;
+    stagedDraft.approvalDecision = {
+      decisionId,
+      receiptId,
       reviewerActorId: input.actor.actorId,
       approverActorId: managedRel.record.approverId,
       sodMode: sod.mode,
       selfReviewMarker: sod.auditTrail.selfReviewMarker,
-      approvedVersion: draft.record.version,
-      approvedRenderedSha256: draft.record.renderedSha256,
+      approvedVersion: stagedDraft.record.version,
+      approvedRenderedSha256: stagedDraft.record.renderedSha256,
+      controlEpoch: effectiveControlEpoch,
       approvedAt: now,
     };
 
-    if (draft.record.artifactId) {
+    const approvalReceipt: ServerApprovalReceipt = {
+      receiptId,
+      tenantId: stagedDraft.record.tenantId,
+      projectId: stagedDraft.record.projectId,
+      opportunityId: stagedDraft.record.opportunityId,
+      resourceType: 'deliverable_draft',
+      resourceId: stagedDraft.record.draftId,
+      releaseId: stagedDraft.record.releaseId,
+      version: stagedDraft.record.version,
+      expectedRenderedSha256: stagedDraft.record.renderedSha256,
+      approverActorId: managedRel.record.approverId,
+      reviewerActorId: input.actor.actorId,
+      sodMode: sod.mode,
+      selfReviewMarker: sod.auditTrail.selfReviewMarker,
+      policyEpoch: stagedDraft.record.policyEpoch,
+      controlEpoch: effectiveControlEpoch,
+      operationId: input.operationId ?? null,
+      idempotencyKey: input.idempotencyKey ?? null,
+      recordedAt: now,
+    };
+
+    let stagedArtifactEntry: StoredArtifactEntry | null = null;
+    if (stagedDraft.record.artifactId) {
+      const existingArt = this.vault.getEntrySnapshot(
+        stagedDraft.record.artifactId,
+      );
+      if (existingArt) {
+        stagedArtifactEntry = structuredClone(existingArt);
+        stagedArtifactEntry.record.approvalStatus = 'approved_internal_only';
+        stagedArtifactEntry.originalReleaseEpoch = Math.max(
+          stagedArtifactEntry.originalReleaseEpoch,
+          effectiveControlEpoch,
+        );
+        stagedArtifactEntry.controlEpoch = Math.max(
+          stagedArtifactEntry.controlEpoch,
+          effectiveControlEpoch,
+        );
+      }
+    }
+
+    // Codex P0-02 + Grok P1-1: Commit-Before-Publish — do NOT mutate live maps when stageOnly=true!
+    if (input.stageOnly) {
+      return {
+        ok: true,
+        draft: stagedDraft,
+        approvalReceipt,
+        stagedArtifactEntry,
+      };
+    }
+
+    this.publishApprovedDraft(stagedDraft, approvalReceipt, stagedArtifactEntry);
+    return {
+      ok: true,
+      draft: structuredClone(stagedDraft),
+      approvalReceipt: structuredClone(approvalReceipt),
+      stagedArtifactEntry,
+    };
+  }
+
+  publishApprovedDraft(
+    draft: ManagedDeliverableDraft,
+    approvalReceipt: ServerApprovalReceipt,
+    stagedArtifactEntry?: StoredArtifactEntry | null,
+  ): void {
+    this.drafts.set(draft.record.draftId, structuredClone(draft));
+    this.approvalReceipts.set(
+      approvalReceipt.receiptId,
+      structuredClone(approvalReceipt),
+    );
+    if (stagedArtifactEntry) {
+      this.vault.restoreEntrySnapshot(
+        stagedArtifactEntry.record.artifactId,
+        stagedArtifactEntry,
+      );
+    } else if (draft.record.artifactId) {
       this.vault.updateArtifactApprovalStatus({
         artifactId: draft.record.artifactId,
         approvalStatus: 'approved_internal_only',
+        originalReleaseEpoch: approvalReceipt.controlEpoch,
+        controlEpoch: approvalReceipt.controlEpoch,
       });
     }
-
-    return {
-      ok: true,
-      draft: structuredClone(draft),
-    };
   }
 
   /**
@@ -1269,6 +1602,26 @@ export class DeliverableStore {
       current.record,
       previous.record.returnReason,
     );
+  }
+
+  captureDraftSnapshot(draftId: string): ManagedDeliverableDraft | null {
+    const existing = this.drafts.get(draftId);
+    return existing ? structuredClone(existing) : null;
+  }
+
+  restoreDraftSnapshot(
+    draftId: string,
+    snapshot: ManagedDeliverableDraft | null,
+    receiptIdToDelete?: string | null,
+  ): void {
+    if (snapshot) {
+      this.drafts.set(draftId, structuredClone(snapshot));
+    } else {
+      this.drafts.delete(draftId);
+    }
+    if (receiptIdToDelete) {
+      this.approvalReceipts.delete(receiptIdToDelete);
+    }
   }
 
   invalidateByOpportunity(
@@ -1305,6 +1658,18 @@ export class DeliverableStore {
       }
     }
     return ids.sort();
+  }
+
+  hydrateFromPersisted(
+    drafts: readonly ManagedDeliverableDraft[],
+    receipts: readonly ServerApprovalReceipt[] = [],
+  ): void {
+    for (const draft of drafts) {
+      this.drafts.set(draft.record.draftId, structuredClone(draft));
+    }
+    for (const receipt of receipts) {
+      this.approvalReceipts.set(receipt.receiptId, structuredClone(receipt));
+    }
   }
 }
 

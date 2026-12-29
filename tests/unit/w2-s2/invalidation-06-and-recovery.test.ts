@@ -356,6 +356,7 @@ describe('#06 Reverse-Dependency Invalidation, Source Recovery & 03 Verification
       actor: singleOwner,
       draftId: draftV2.draft.record.draftId,
       ifMatchVersion: 1,
+      expectedControlEpoch: 1,
       expectedRenderedSha256: draftV2.draft.record.renderedSha256,
       smeSinglePersonModeEnabled: true,
       requestSinglePersonSelfReview: true,

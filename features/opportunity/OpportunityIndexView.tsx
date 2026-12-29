@@ -193,6 +193,7 @@ export function OpportunityIndexView({
 
         <InternalSelfUseBanner
           executionMode={executionMode}
+          stickyTop
           onSelectMode={(next) => {
             if (next === executionMode) {
               setPendingMode(null);
