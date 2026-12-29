@@ -2,16 +2,38 @@ import React from 'react';
 import { Tabs } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import {
+  COMMUTE_TABS,
+  MIN_TOUCH_TARGET_PT,
+} from '../../src/runtime/commute-remote-store';
 import { useMobileApp } from '../../src/runtime/state';
 
+/**
+ * R2-04 30-Second One-Handed iOS Commute Remote:
+ * Strictly 3 solid big bottom tabs (>=44pt touch target):
+ *   1. 待拍板 (inbox / needs_you)
+ *   2. 主力对话 (assistant / chat)
+ *   3. 跑着的任务 (workboard / runs)
+ * Secondary Wave 0 screens (`today`, `opportunities`) remain routable via `href: null`.
+ */
 export default function TabsLayout() {
-  const { palette, pendingInboxBadgeCount, revokedNotice } = useMobileApp();
+  const {
+    palette,
+    pendingInboxBadgeCount,
+    setCommuteActiveTab,
+    revokedNotice,
+  } = useMobileApp();
   const insets = useSafeAreaInsets();
-  const bottomPad = Math.max(insets.bottom, 8);
-  const inboxBadge =
+  const bottomPad = Math.max(insets.bottom, 10);
+
+  const needsYouBadge =
     !revokedNotice && pendingInboxBadgeCount > 0
       ? pendingInboxBadgeCount
       : undefined;
+  // Codex P2-06: Hide synthetic demo node count badge on bottom tab bar until real live task feed is wired
+  const runsBadge = undefined;
+
+  const [needsYouTab, chatTab, runsTab] = COMMUTE_TABS;
 
   return (
     <Tabs
@@ -23,37 +45,33 @@ export default function TabsLayout() {
           backgroundColor: palette.bg,
           borderTopColor: palette.line,
           borderTopWidth: 1,
-          height: 56 + bottomPad,
+          height: 62 + bottomPad,
           paddingTop: 6,
           paddingBottom: bottomPad,
         },
+        tabBarItemStyle: {
+          minHeight: MIN_TOUCH_TARGET_PT,
+          paddingVertical: 4,
+        },
         tabBarLabelStyle: {
-          fontSize: 11,
-          fontWeight: '600',
+          fontSize: 13,
+          fontWeight: '700',
         },
       }}
     >
       <Tabs.Screen
-        name="today"
-        options={{
-          title: '今日',
-          tabBarIcon: ({ color, size }) => (
-            <Ionicons
-              name="home-outline"
-              size={size - 2}
-              color={typeof color === 'string' ? color : palette.railFg}
-            />
-          ),
+        name="inbox"
+        listeners={{
+          tabPress: () => setCommuteActiveTab('needs_you'),
         }}
-      />
-      <Tabs.Screen
-        name="opportunities"
         options={{
-          title: '03商机',
-          tabBarIcon: ({ color, size }) => (
+          title: needsYouTab.label,
+          tabBarAccessibilityLabel: needsYouTab.accessibilityLabel,
+          tabBarBadge: needsYouBadge,
+          tabBarIcon: ({ color, focused }) => (
             <Ionicons
-              name="document-text-outline"
-              size={size - 2}
+              name={focused ? 'checkmark-done-circle' : 'checkmark-done-circle-outline'}
+              size={24}
               color={typeof color === 'string' ? color : palette.railFg}
             />
           ),
@@ -61,12 +79,16 @@ export default function TabsLayout() {
       />
       <Tabs.Screen
         name="assistant"
+        listeners={{
+          tabPress: () => setCommuteActiveTab('chat'),
+        }}
         options={{
-          title: '主助手',
-          tabBarIcon: ({ color, size }) => (
+          title: chatTab.label,
+          tabBarAccessibilityLabel: chatTab.accessibilityLabel,
+          tabBarIcon: ({ color, focused }) => (
             <Ionicons
-              name="sparkles-outline"
-              size={size - 2}
+              name={focused ? 'chatbubbles' : 'chatbubbles-outline'}
+              size={24}
               color={typeof color === 'string' ? color : palette.railFg}
             />
           ),
@@ -74,29 +96,35 @@ export default function TabsLayout() {
       />
       <Tabs.Screen
         name="workboard"
+        listeners={{
+          tabPress: () => setCommuteActiveTab('runs'),
+        }}
         options={{
-          title: '看板',
-          tabBarIcon: ({ color, size }) => (
+          title: runsTab.label,
+          tabBarAccessibilityLabel: runsTab.accessibilityLabel,
+          tabBarBadge: runsBadge,
+          tabBarIcon: ({ color, focused }) => (
             <Ionicons
-              name="git-branch-outline"
-              size={size - 2}
+              name={focused ? 'pulse' : 'pulse-outline'}
+              size={24}
               color={typeof color === 'string' ? color : palette.railFg}
             />
           ),
         }}
       />
+      {/* Secondary Wave 0 screens kept routable without adding a 4th/5th bottom tab */}
       <Tabs.Screen
-        name="inbox"
+        name="today"
         options={{
-          title: '收件箱',
-          tabBarBadge: inboxBadge,
-          tabBarIcon: ({ color, size }) => (
-            <Ionicons
-              name="mail-unread-outline"
-              size={size - 2}
-              color={typeof color === 'string' ? color : palette.railFg}
-            />
-          ),
+          href: null,
+          title: '今日概览',
+        }}
+      />
+      <Tabs.Screen
+        name="opportunities"
+        options={{
+          href: null,
+          title: '03商机',
         }}
       />
     </Tabs>

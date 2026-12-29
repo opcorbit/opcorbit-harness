@@ -1,0 +1,189 @@
+/**
+ * Copyright 2026 OpcOrbit Contributors
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Pure browser/HTTP client types for Plane 1 Thin Hosts (Web `/cockpit` and
+ * Tauri `OpcOrbit Desktop`). Strictly ZERO imports of Node built-ins or local
+ * CLI/browser/worktree/quota driver packages so frontend bundles stay 100%
+ * pure HTTP/SSE clients (`R4-01` clean).
+ */
+
+import type {
+  BrowserOpsState,
+  CockpitEngineId,
+  CockpitMessage,
+  DiffFileItem,
+  DiffLineAnnotation,
+  EngineOption,
+  EngineSelection,
+  ExecutionMode,
+  NeedsYouDecisionItem,
+  PersistentBotItem,
+  QuotaBucketItem,
+  SessionSummaryItem,
+  SingleActiveOwnership,
+  WorktreeItem,
+} from '../../plane1-cockpit-ui/src/index';
+
+export const PLANE1_SESSION_TOKEN_HEADER = 'x-opcorbit-session-token' as const;
+export const PLANE1_CSRF_HEADER = 'x-opcorbit-csrf' as const;
+export const PLANE1_HUMAN_CONFIRM_TOKEN_HEADER =
+  'x-opcorbit-human-confirm-token' as const;
+
+export interface Plane1ClientHealthResponse {
+  readonly ok: true;
+  readonly plane: 'plane1';
+  readonly executionMode: ExecutionMode;
+  readonly formalExecutorReady?: {
+    readonly byok: boolean;
+    readonly n1x_vllm: boolean;
+  };
+  readonly host: string;
+  readonly port: number;
+  readonly policyEpoch: number;
+  readonly controlEpoch: number;
+  readonly activeRunCount: number;
+  readonly uptimeMs: number;
+  readonly serverTime: string;
+  readonly packagesWired: readonly string[];
+}
+
+export interface Plane1ClientQuotaResponse {
+  readonly ok: true;
+  readonly buckets: readonly QuotaBucketItem[];
+  readonly singleActiveOwnership: SingleActiveOwnership;
+}
+
+export interface Plane1ClientBotsResponse {
+  readonly ok: true;
+  readonly bots: readonly PersistentBotItem[];
+  readonly engines: readonly EngineOption[];
+  readonly defaultEngineSelection: EngineSelection;
+}
+
+export interface Plane1WorktreesResponse {
+  readonly ok: true;
+  readonly worktrees: readonly WorktreeItem[];
+  readonly repos: ReadonlyArray<{
+    readonly id: string;
+    readonly name: string;
+    readonly slug: string;
+    readonly rootPath: string;
+    readonly defaultBranch: string;
+  }>;
+}
+
+export interface Plane1DiffResponse {
+  readonly ok: true;
+  readonly worktreeId: string;
+  readonly files: readonly DiffFileItem[];
+  readonly annotations: readonly DiffLineAnnotation[];
+}
+
+export interface Plane1ClientDecisionsResponse {
+  readonly ok: true;
+  readonly policyEpoch: number;
+  readonly controlEpoch: number;
+  readonly decisions: readonly NeedsYouDecisionItem[];
+}
+
+export interface Plane1MessagesResponse {
+  readonly ok: true;
+  readonly botId: string | null;
+  readonly messages: readonly CockpitMessage[];
+  readonly sessions: readonly SessionSummaryItem[];
+}
+
+export interface Plane1BrowserPreviewResponse {
+  readonly ok: true;
+  readonly sessionId: string;
+  readonly browserOps: BrowserOpsState;
+}
+
+export interface Plane1ClientStreamEvent {
+  readonly type: string;
+  readonly delta?: string;
+  readonly message?: string;
+  readonly [key: string]: unknown;
+}
+
+export interface Plane1ClientTurnSsePayload {
+  readonly runId: string;
+  readonly sessionId: string;
+  readonly botId: string;
+  readonly event: Plane1ClientStreamEvent;
+}
+
+/**
+ * Public non-sensitive bootstrap metadata embedded in `GET /` HTML.
+ * Strictly NEVER contains `sessionToken` or `humanConfirmToken` (passed out-of-band
+ * via Tauri IPC / Web BFF / test init script).
+ */
+export interface Plane1HostBootstrapConfig {
+  readonly apiBaseUrl: string;
+  readonly executionMode: ExecutionMode;
+  readonly initialBotId: string | null;
+  readonly initialWorktreeId: string | null;
+  readonly initialBrowserSessionId: string;
+  readonly initialBrowserTargetUrl: string | null;
+}
+
+/**
+ * Out-of-band session token bridge ONLY. Strictly excludes `humanConfirmToken`
+ * so ordinary read/write session tokens are never co-located with high-risk
+ * human confirmation credentials.
+ */
+export interface Plane1HostBridge {
+  readonly getSessionToken: () => string;
+}
+
+export interface Plane1HumanConfirmContext {
+  readonly action: 'browser_irreversible' | 'pr_merge';
+  readonly actionId: string;
+  readonly sessionId: string;
+  readonly target?: string;
+  readonly summary?: string;
+}
+
+export type Plane1HumanConfirmProvider = (
+  context: Plane1HumanConfirmContext,
+) => Promise<string | null> | string | null;
+
+/**
+ * Independent high-risk human confirmation bridge (e.g., Tauri native confirmation
+ * dialog IPC `confirm_human_action` or dedicated interactive confirmation flow).
+ * Kept strictly separate from `Plane1HostBridge` / `sessionToken`.
+ */
+export interface Plane1HumanConfirmBridge {
+  readonly requestHumanConfirmToken: Plane1HumanConfirmProvider;
+}
+
+export interface Plane1CockpitClientState {
+  readonly executionMode: ExecutionMode;
+  readonly bots: readonly PersistentBotItem[];
+  readonly activeBotId: string | null;
+  readonly worktrees: readonly WorktreeItem[];
+  readonly activeWorktreeId: string | null;
+  readonly sessions: readonly SessionSummaryItem[];
+  readonly quotas: readonly QuotaBucketItem[];
+  readonly singleActiveOwnership: SingleActiveOwnership;
+  readonly engines: readonly EngineOption[];
+  readonly engineSelection: EngineSelection;
+  readonly messages: readonly CockpitMessage[];
+  readonly decisions: readonly NeedsYouDecisionItem[];
+  readonly diffFiles: readonly DiffFileItem[];
+  readonly diffAnnotations: readonly DiffLineAnnotation[];
+  readonly browserOps: BrowserOpsState | null;
+  readonly isTurnRunning: boolean;
+  readonly activeRunId: string | null;
+  readonly lastRevocationReason: string | null;
+  readonly errorMessage: string | null;
+}
+
+export type Plane1CockpitStateListener = (state: Plane1CockpitClientState) => void;
+
+export interface Plane1EngineSwitchEvent {
+  readonly engine: CockpitEngineId;
+  readonly model: string;
+  readonly effort: EngineSelection['effort'];
+}

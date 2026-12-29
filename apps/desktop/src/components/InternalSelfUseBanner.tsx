@@ -8,6 +8,8 @@ export interface InternalSelfUseBannerProps {
   executionMode: ExecutionMode;
   pendingMode: ExecutionMode | null;
   switching?: boolean;
+  /** Disables mode-switch controls during in-flight login or abnormal split-brain lock requiring re-login (P1-02a/b). */
+  disabled?: boolean;
   onRequestModeChange: (nextMode: ExecutionMode) => void;
   onConfirmModeChange: () => void;
   onCancelModeChange: () => void;
@@ -23,11 +25,13 @@ export function InternalSelfUseBanner({
   executionMode,
   pendingMode,
   switching = false,
+  disabled = false,
   onRequestModeChange,
   onConfirmModeChange,
   onCancelModeChange,
 }: InternalSelfUseBannerProps) {
   const isSelfUse = executionMode === 'byos_internal_self_use';
+  const controlsDisabled = switching || disabled;
 
   return (
     <>
@@ -57,7 +61,7 @@ export function InternalSelfUseBanner({
           <select
             aria-label="运行路径选择"
             className="select"
-            disabled={switching}
+            disabled={controlsDisabled}
             value={pendingMode ?? executionMode}
             onChange={(e) => onRequestModeChange(e.target.value as ExecutionMode)}
             style={{ width: 'auto', padding: '4px 8px', fontSize: 12 }}
@@ -88,7 +92,7 @@ export function InternalSelfUseBanner({
             <button
               type="button"
               className="btn"
-              disabled={switching}
+              disabled={controlsDisabled}
               onClick={onCancelModeChange}
             >
               取消并保留原路径
@@ -96,7 +100,7 @@ export function InternalSelfUseBanner({
             <button
               type="button"
               className="btn primary"
-              disabled={switching}
+              disabled={controlsDisabled}
               onClick={onConfirmModeChange}
             >
               {switching ? '切换中…' : '确认再授权并切换'}

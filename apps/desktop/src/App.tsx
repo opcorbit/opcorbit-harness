@@ -1,16 +1,8 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Bot,
-  Command,
   FileCheck2,
-  FileSearch,
-  FolderKanban,
-  Home,
-  Inbox,
   KeyRound,
   LogOut,
-  Maximize2,
-  Minimize2,
   Monitor,
   Moon,
   RefreshCw,
@@ -22,17 +14,20 @@ import {
   X,
   Zap,
 } from 'lucide-react';
+import type { CommandPaletteActionItem } from '@opcorbit/plane1-cockpit-ui';
+import { Plane1ThinHostApp } from '@opcorbit/plane1-cockpit-runtime/host';
+import type {
+  Plane1HostBootstrapConfig,
+  Plane1HumanConfirmContext,
+} from '@opcorbit/plane1-cockpit-runtime/client-types';
 import {
-  INITIAL_INBOX_ITEMS,
-  INITIAL_WORKBOARD_RUNS,
   SYNTHETIC_TENANT,
   type ExecutionMode,
-  type WorkboardRunItem,
-  type WorkspaceSection,
 } from './data/syntheticFixtures';
 import {
   createInitialDesktopSessionState,
   executeControlPlaneRevoke,
+  fetchDesktopSessionSnapshot,
   signInDesktopSession,
   signOutDesktopSession,
   switchDesktopExecutionMode,
@@ -40,9 +35,13 @@ import {
 } from './lib/apiClient';
 import {
   ALLOWED_BACKEND_PRESETS,
+  confirmHumanAction,
+  getPlane1Bootstrap,
   isTauriRuntime,
+  normalizeSecurityError,
   probeBackendHealth,
   validateBackendUrl,
+  type Plane1BootstrapPayload,
 } from './lib/tauriBridge';
 import {
   applyThemePreferenceToDocument,
@@ -53,203 +52,338 @@ import {
   subscribeSystemColorScheme,
   type ThemePreference,
 } from './lib/themeMode';
-import { AssistantPane } from './components/AssistantPane';
-import { CommandPaletteModal, type CommandPaletteItem } from './components/CommandPaletteModal';
 import { F04ArtifactPanel } from './components/F04ArtifactPanel';
 import { F05CapabilitiesPanel } from './components/F05CapabilitiesPanel';
-import { InboxPane } from './components/InboxPane';
 import { InternalSelfUseBanner } from './components/InternalSelfUseBanner';
-import { OpportunityPane } from './components/OpportunityPane';
-import { TodayPane } from './components/TodayPane';
-import { WorkboardPane } from './components/WorkboardPane';
 
-const NAV_ITEMS: Array<{
-  id: WorkspaceSection;
-  railLabel: string;
-  label: string;
-  tag: string;
-  shortcut: string;
-  hint: string;
-  icon: typeof Home;
-}> = [
-  {
-    id: 'today',
-    railLabel: '今日',
-    label: '今日工作台',
-    tag: 'US-002/003/070',
-    shortcut: '⌘1',
-    hint: '授权范围搜索与待处理事项',
-    icon: Home,
-  },
-  {
-    id: 'opportunity',
-    railLabel: '03商机',
-    label: '03 商机查证',
-    tag: 'opp_alpha_001',
-    shortcut: '⌘2',
-    hint: '事实、冲突、缺口、下一步与 03→04 许可',
-    icon: FileSearch,
-  },
-  {
-    id: 'assignment',
-    railLabel: '主助手',
-    label: '主助手对话',
-    tag: 'R0 Chat',
-    shortcut: '⌘3',
-    hint: '中文多轮对话与证据引用交接',
-    icon: Bot,
-  },
-  {
-    id: 'workboard',
-    railLabel: '工作项',
-    label: '工作项 S1',
-    tag: 'S1 + C01',
-    shortcut: '⌘4',
-    hint: '单活跃工作图与独立控制面撤权',
-    icon: FolderKanban,
-  },
-  {
-    id: 'inbox',
-    railLabel: '收件箱',
-    label: '收件箱',
-    tag: 'G05 投影',
-    shortcut: '⌘5',
-    hint: '仅授权可见投影（零隐藏依赖泄漏）',
-    icon: Inbox,
-  },
-  {
-    id: 'f04',
-    railLabel: 'F04核验',
-    label: 'F04 交付核验',
-    tag: 'SHA-256',
-    shortcut: '⌘6',
-    hint: '中文 IME、文件预览、受控保存、关闭重开与旧稿拒绝',
-    icon: FileCheck2,
-  },
-  {
-    id: 'f05',
-    railLabel: 'F05权限',
-    label: 'F05 能力审计',
-    tag: '最小权限',
-    shortcut: '⌘7',
-    hint: 'Tauri 2 最小窗口/命令白名单、CSP 与负向安全探针',
-    icon: ShieldCheck,
-  },
-];
+const LOCAL_PLANE1_FETCH_TIMEOUT_MS = 5000;
 
-const PALETTE_ITEMS: CommandPaletteItem[] = NAV_ITEMS.map((item) => ({
-  id: item.id,
-  label: item.label,
-  shortcut: item.shortcut,
-  hint: item.hint,
-}));
+function isValidExecutionMode(value: unknown): value is ExecutionMode {
+  return (
+    value === 'byos_internal_self_use' ||
+    value === 'byok' ||
+    value === 'n1x_vllm'
+  );
+}
 
-function parseHashRoute(): {
-  section: WorkspaceSection;
+type LocalPlane1JsonResult =
+  | {
+      ok: true;
+      status: number;
+      data: Record<string, unknown>;
+    }
+  | {
+      ok: false;
+      outcome: 'rejected' | 'unknown';
+      status: number;
+      data: Record<string, unknown>;
+      message: string;
+    };
+
+async function fetchLocalPlane1JsonWithTimeout(
+  url: string,
+  init: RequestInit,
+  parentSignal: AbortSignal,
+  timeoutMs = LOCAL_PLANE1_FETCH_TIMEOUT_MS,
+): Promise<LocalPlane1JsonResult> {
+  const ctrl = new AbortController();
+  let timedOut = false;
+  const timer = window.setTimeout(() => {
+    timedOut = true;
+    ctrl.abort();
+  }, timeoutMs);
+  const onParentAbort = () => ctrl.abort();
+  if (parentSignal.aborted) {
+    ctrl.abort();
+  } else {
+    parentSignal.addEventListener('abort', onParentAbort, { once: true });
+  }
+  try {
+    const res = await fetch(url, { ...init, signal: ctrl.signal });
+    const rawText = await res.text();
+    let data: Record<string, unknown> = {};
+    let parsedOk = false;
+    if (rawText.trim().length > 0) {
+      try {
+        const parsed = JSON.parse(rawText) as unknown;
+        if (parsed && typeof parsed === 'object') {
+          data = parsed as Record<string, unknown>;
+          parsedOk = true;
+        }
+      } catch {
+        parsedOk = false;
+      }
+    }
+    if (res.ok) {
+      if (!parsedOk) {
+        return {
+          ok: false,
+          outcome: 'unknown',
+          status: res.status,
+          data: {},
+          message: `本地运行时返回了无法解析的成功响应（HTTP ${res.status}，结果未知）`,
+        };
+      }
+      return { ok: true, status: res.status, data };
+    }
+    const msg =
+      typeof data.message === 'string' && data.message.trim().length > 0
+        ? data.message
+        : `本地运行时返回 HTTP ${res.status}`;
+    return {
+      ok: false,
+      // 4xx with parsed response is an explicit server refusal; 5xx or unreadable error is unknown.
+      outcome: res.status >= 400 && res.status < 500 ? 'rejected' : 'unknown',
+      status: res.status,
+      data,
+      message: msg,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      outcome: 'unknown',
+      status: 503,
+      data: {},
+      message:
+        err instanceof Error && err.name === 'AbortError'
+          ? timedOut
+            ? `本地运行时请求超时（${timeoutMs}ms，结果未知）`
+            : '本地运行时请求已中止（结果未知）'
+          : '本地运行时响应断流或网络中断（结果未知）',
+    };
+  } finally {
+    window.clearTimeout(timer);
+    parentSignal.removeEventListener('abort', onParentAbort);
+  }
+}
+
+type LocalPlane1ModeProbeResult =
+  | {
+      ok: true;
+      executionMode: ExecutionMode;
+      formalExecutorReady: { byok: boolean; n1x_vllm: boolean };
+    }
+  | {
+      ok: false;
+      status: number;
+      message: string;
+    };
+
+async function readLocalPlane1ExecutionMode(
+  bootstrap: Plane1BootstrapPayload,
+  parentSignal: AbortSignal,
+): Promise<LocalPlane1ModeProbeResult> {
+  const headers = {
+    Accept: 'application/json',
+    'x-opcorbit-session-token': bootstrap.session_token,
+  };
+  let probeRes = await fetchLocalPlane1JsonWithTimeout(
+    `${bootstrap.api_base_url}/api/plane1/execution-mode`,
+    { method: 'GET', headers },
+    parentSignal,
+  );
+  if (!probeRes.ok && probeRes.status === 404) {
+    probeRes = await fetchLocalPlane1JsonWithTimeout(
+      `${bootstrap.api_base_url}/api/plane1/health`,
+      { method: 'GET', headers },
+      parentSignal,
+    );
+  }
+  if (!probeRes.ok) {
+    return {
+      ok: false,
+      status: probeRes.status,
+      message: probeRes.message,
+    };
+  }
+  if (!isValidExecutionMode(probeRes.data.executionMode)) {
+    return {
+      ok: false,
+      status: 502,
+      message: '本地运行时回读缺少权威 executionMode 字段（Fail-Closed）',
+    };
+  }
+  const readinessRaw =
+    probeRes.data.formalExecutorReady &&
+    typeof probeRes.data.formalExecutorReady === 'object'
+      ? (probeRes.data.formalExecutorReady as Record<string, unknown>)
+      : null;
+  return {
+    ok: true,
+    executionMode: probeRes.data.executionMode,
+    formalExecutorReady: {
+      byok: readinessRaw?.byok === true,
+      n1x_vllm: readinessRaw?.n1x_vllm === true,
+    },
+  };
+}
+
+type GovernanceDrawerKind = 'none' | 'f04' | 'f05';
+
+function parseInitialDrawer(): {
+  drawer: GovernanceDrawerKind;
   autoRunF04: boolean;
   autoRunF05: boolean;
 } {
   if (typeof window === 'undefined') {
-    return { section: 'today', autoRunF04: false, autoRunF05: false };
+    return { drawer: 'none', autoRunF04: false, autoRunF05: false };
   }
   const hash = window.location.hash.replace(/^#/, '');
-  if (hash === 'f04-verify') {
-    return { section: 'f04', autoRunF04: true, autoRunF05: false };
+  if (hash === 'f04-verify' || hash === 'f04') {
+    return { drawer: 'f04', autoRunF04: hash === 'f04-verify', autoRunF05: false };
   }
-  if (hash === 'f05-audit') {
-    return { section: 'f05', autoRunF04: false, autoRunF05: true };
+  if (hash === 'f05-audit' || hash === 'f05') {
+    return { drawer: 'f05', autoRunF04: false, autoRunF05: hash === 'f05-audit' };
   }
-  if (
-    hash === 'today' ||
-    hash === 'opportunity' ||
-    hash === 'assignment' ||
-    hash === 'workboard' ||
-    hash === 'inbox' ||
-    hash === 'f04' ||
-    hash === 'f05'
-  ) {
-    return { section: hash, autoRunF04: false, autoRunF05: false };
-  }
-  return { section: 'today', autoRunF04: false, autoRunF05: false };
+  return { drawer: 'none', autoRunF04: false, autoRunF05: false };
 }
 
 export function App() {
-  const initialRoute = parseHashRoute();
-  const [activeSection, setActiveSection] = useState<WorkspaceSection>(initialRoute.section);
-  const [autoRunF04, setAutoRunF04] = useState(initialRoute.autoRunF04);
-  const [autoRunF05, setAutoRunF05] = useState(initialRoute.autoRunF05);
-  const [executionMode, setExecutionMode] = useState<ExecutionMode>('byos_internal_self_use');
+  const initialDrawer = parseInitialDrawer();
+  const [activeDrawer, setActiveDrawer] = useState<GovernanceDrawerKind>(
+    initialDrawer.drawer,
+  );
+  const [autoRunF04, setAutoRunF04] = useState(initialDrawer.autoRunF04);
+  const [autoRunF05, setAutoRunF05] = useState(initialDrawer.autoRunF05);
+
+  // Plane 1 Managed Loopback Runtime Bootstrap State (Zero Synthetic Fallback)
+  const [plane1Bootstrap, setPlane1Bootstrap] =
+    useState<Plane1BootstrapPayload | null>(null);
+  const [plane1Loading, setPlane1Loading] = useState<boolean>(true);
+  const [plane1Error, setPlane1Error] = useState<string | null>(null);
+  const [cockpitHydrationError, setCockpitHydrationError] = useState<
+    string | null
+  >(null);
+  const [plane1RetryNonce, setPlane1RetryNonce] = useState<number>(0);
+
+  // Wave 0 Governance, BYOS Mode, Theme & F04/F05/C01 Session Guards
+  const [executionMode, setExecutionMode] = useState<ExecutionMode>(
+    'byos_internal_self_use',
+  );
   const [pendingMode, setPendingMode] = useState<ExecutionMode | null>(null);
   const [switchingChannel, setSwitchingChannel] = useState<boolean>(false);
-  const [channelGen, setChannelGen] = useState<number>(1);
-  const [confirmedModeSwitch, setConfirmedModeSwitch] = useState<{
-    mode: ExecutionMode;
-    seq: number;
-  } | null>(null);
-  const [themePreference, setThemePreference] = useState<ThemePreference>('system');
-  const [systemDark, setSystemDark] = useState<boolean>(() => detectSystemDarkMode());
+  const [channelSplitLockReason, setChannelSplitLockReason] = useState<
+    string | null
+  >(null);
+  const [commandPaletteFilter, setCommandPaletteFilter] = useState<string>('');
+  const [themePreference, setThemePreference] =
+    useState<ThemePreference>('system');
+  const [systemDark, setSystemDark] = useState<boolean>(() =>
+    detectSystemDarkMode(),
+  );
   const resolvedTheme = resolveEffectiveTheme(themePreference, systemDark);
-  const [focusMode, setFocusMode] = useState(false);
-  const [paletteOpen, setPaletteOpen] = useState(false);
-  const [reloginModalOpen, setReloginModalOpen] = useState(false);
-  const [lastFocusRestored, setLastFocusRestored] = useState<string | null>(null);
+  const [reloginModalOpen, setReloginModalOpen] = useState<boolean>(false);
 
-  const [backendUrl, setBackendUrl] = useState<string>(ALLOWED_BACKEND_PRESETS[0].url);
+  const [backendUrlDraft, setBackendUrlDraft] = useState<string>(
+    ALLOWED_BACKEND_PRESETS[0].url,
+  );
+  const [activeOrigin, setActiveOrigin] = useState<string>(
+    ALLOWED_BACKEND_PRESETS[0].url,
+  );
   const [backendStatus, setBackendStatus] = useState<{
     reachable: boolean;
     statusText: string;
     checkedAt: string;
   }>({
     reachable: false,
-    statusText: '正在探测主应用健康状态…',
+    statusText: '正在探测控制面与工件核验服务…',
     checkedAt: '--:--:--',
   });
   const [backendError, setBackendError] = useState<string | null>(null);
+  const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
+  const [lastFocusRestored, setLastFocusRestored] = useState<string | null>(
+    null,
+  );
 
   const [policyEpoch, setPolicyEpoch] = useState(2);
   const [sessionPolicyEpoch, setSessionPolicyEpoch] = useState(1);
   const [releaseEpoch, setReleaseEpoch] = useState(2);
   const [revokedCleared, setRevokedCleared] = useState(false);
-  const [workboardRuns, setWorkboardRuns] = useState<WorkboardRunItem[]>(INITIAL_WORKBOARD_RUNS);
-  const [revocationLog, setRevocationLog] = useState<string[]>([]);
   const [revokePending, setRevokePending] = useState(false);
   const [revokeError, setRevokeError] = useState<string | null>(null);
-  const [f04StatusSummary, setF04StatusSummary] = useState('待执行磁盘保存与 SHA-256 核验');
+  const [f04StatusSummary, setF04StatusSummary] = useState(
+    '待执行 F04 不可变工件纪元核验',
+  );
 
-  // P1-2 + P1-13: In-memory only signed session state + monotonic sessionGen for origin/actor isolation
+  // In-memory signed session state for Wave 0 F04/C01 server endpoints
   const [sessionState, setSessionState] = useState<DesktopSessionState>(() =>
     createInitialDesktopSessionState('byos_internal_self_use', 2, 2),
   );
-  const [sessionGen, setSessionGen] = useState<number>(1);
-  const [loginActorId, setLoginActorId] = useState<string>(SYNTHETIC_TENANT.actorId);
+  const [loginActorId, setLoginActorId] = useState<string>(
+    SYNTHETIC_TENANT.actorId,
+  );
   const [loginPasscode, setLoginPasscode] = useState<string>('');
   const [loginPending, setLoginPending] = useState(false);
   const [authBanner, setAuthBanner] = useState<string | null>(null);
 
-  const focusRestoreRef = useRef<HTMLElement | null>(null);
   const reloginReturnFocusRef = useRef<HTMLElement | null>(null);
-  const loginPasscodeInputRef = useRef<HTMLInputElement | null>(null);
   const modalPasscodeInputRef = useRef<HTMLInputElement | null>(null);
-  // P0-5 + D12: Synchronous origin/generation fence, independent revokeOpRef & AbortControllers
+  const commandPaletteReturnFocusRef = useRef<HTMLElement | null>(null);
+  const commandPaletteInputRef = useRef<HTMLInputElement | null>(null);
+  const commandPaletteCloseBtnRef = useRef<HTMLButtonElement | null>(null);
   const originGenRef = useRef<number>(1);
   const currentOriginRef = useRef<string>(ALLOWED_BACKEND_PRESETS[0].url);
   const channelGenRef = useRef<number>(1);
-  const switchSeqRef = useRef<number>(0);
+  /** Shared monotonic generation serializing login, modal-cancel, channel switch, revoke & signout (P1-02b). */
+  const authChannelGenRef = useRef<number>(1);
+  const loginPendingRef = useRef<boolean>(false);
+  const switchingChannelRef = useRef<boolean>(false);
+  const revokePendingRef = useRef<boolean>(false);
+  /** Authoritative ref mirror of abnormal split-brain lock reason (P1-02a). */
+  const channelSplitLockRef = useRef<string | null>(null);
   const revokeOpRef = useRef<number>(0);
   const loginAbortRef = useRef<AbortController | null>(null);
   const healthAbortRef = useRef<AbortController | null>(null);
   const modeSwitchAbortRef = useRef<AbortController | null>(null);
+  const diagAbortRef = useRef<AbortController | null>(null);
+
+  const updateChannelSplitLock = useCallback((reason: string | null) => {
+    channelSplitLockRef.current = reason;
+    setChannelSplitLockReason(reason);
+  }, []);
+
+  /**
+   * Shared fail-closed split-lock guard invoked BEFORE resetting `switchingChannelRef`
+   * across EVERY session invalidation / sign-out / C01 revoke interrupt path (P1-02 R6).
+   * - Explicit `explicitSplitLockReason` (string or null) always wins.
+   * - Otherwise preserves any active `channelSplitLockRef.current`, OR sets a split-brain
+   *   lock whenever `switchingChannelRef.current` was true at interrupt time.
+   * - Preserves normal non-switching sign-out / C01 revoke (returns null when neither applies).
+   */
+  const applyInterruptSplitLock = useCallback(
+    (interruptReason: string, explicitSplitLockReason?: string | null): string | null => {
+      const wasSwitching = switchingChannelRef.current;
+      const effectiveSplitLock =
+        explicitSplitLockReason !== undefined
+          ? explicitSplitLockReason
+          : (channelSplitLockRef.current ??
+            (wasSwitching
+              ? `运行路径切换被中断（${interruptReason}），两端状态未决；已锁定消息发送，请重新登录核验两端运行路径。`
+              : null));
+      if (effectiveSplitLock !== channelSplitLockRef.current) {
+        updateChannelSplitLock(effectiveSplitLock);
+      }
+      return effectiveSplitLock;
+    },
+    [updateChannelSplitLock],
+  );
 
   useEffect(() => {
     return () => {
       originGenRef.current += 1;
       channelGenRef.current += 1;
+      authChannelGenRef.current += 1;
+      loginPendingRef.current = false;
+      switchingChannelRef.current = false;
+      revokePendingRef.current = false;
       loginAbortRef.current?.abort();
       healthAbortRef.current?.abort();
       modeSwitchAbortRef.current?.abort();
+      diagAbortRef.current?.abort();
     };
   }, []);
 
+  // Reactive OS dark mode synchronization (Item 102 C6)
   useEffect(() => {
     setSystemDark(detectSystemDarkMode());
     return subscribeSystemColorScheme((isDark) => {
@@ -267,49 +401,50 @@ export function App() {
     }
   }, [themePreference, resolvedTheme]);
 
-  const openReloginModal = useCallback(() => {
-    if (typeof document !== 'undefined') {
-      reloginReturnFocusRef.current = document.activeElement as HTMLElement | null;
-    }
-    setReloginModalOpen(true);
-    window.setTimeout(() => {
-      modalPasscodeInputRef.current?.focus();
-    }, 0);
-  }, []);
-
-  const closeReloginModal = useCallback(() => {
-    setReloginModalOpen(false);
-    const prev = reloginReturnFocusRef.current;
-    reloginReturnFocusRef.current = null;
-    if (prev && prev.isConnected && typeof prev.focus === 'function') {
-      window.setTimeout(() => {
-        prev.focus();
-      }, 0);
-    }
-  }, []);
-
-  useEffect(() => {
-    if (!reloginModalOpen) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        closeReloginModal();
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [reloginModalOpen, closeReloginModal]);
-
+  // Hash navigation for deterministic F04/F05/cockpit launches
   useEffect(() => {
     const onHashChange = () => {
-      const next = parseHashRoute();
-      setActiveSection(next.section);
+      const next = parseInitialDrawer();
+      setActiveDrawer(next.drawer);
       if (next.autoRunF04) setAutoRunF04(true);
       if (next.autoRunF05) setAutoRunF05(true);
     };
     window.addEventListener('hashchange', onHashChange);
     return () => window.removeEventListener('hashchange', onHashChange);
   }, []);
+
+  // Out-of-band Plane 1 bootstrap via Tauri IPC (or test bridge); zero synthetic fallback
+  useEffect(() => {
+    let cancelled = false;
+    setPlane1Loading(true);
+    setPlane1Error(null);
+    setCockpitHydrationError(null);
+
+    void getPlane1Bootstrap()
+      .then((payload) => {
+        if (cancelled) return;
+        setPlane1Bootstrap(payload);
+        if (
+          payload.execution_mode === 'byos_internal_self_use' ||
+          payload.execution_mode === 'byok' ||
+          payload.execution_mode === 'n1x_vllm'
+        ) {
+          setExecutionMode(payload.execution_mode);
+        }
+        setPlane1Loading(false);
+      })
+      .catch((err: unknown) => {
+        if (cancelled) return;
+        const normalized = normalizeSecurityError(err);
+        setPlane1Bootstrap(null);
+        setPlane1Error(`${normalized.code}: ${normalized.message}`);
+        setPlane1Loading(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [plane1RetryNonce]);
 
   const checkBackend = useCallback(
     async (
@@ -333,9 +468,7 @@ export function App() {
       const abortCtrl = new AbortController();
       healthAbortRef.current = abortCtrl;
       setBackendError(null);
-      // P0-5: Only pass Bearer token if it was issued for this exact origin!
-      const safeToken =
-        token && tokenOrigin === probeOrigin ? token : null;
+      const safeToken = token && tokenOrigin === probeOrigin ? token : null;
       const result = await probeBackendHealth(probeOrigin, safeToken, {
         sessionOrigin: safeToken ? tokenOrigin : undefined,
         abortSignal: abortCtrl.signal,
@@ -352,86 +485,295 @@ export function App() {
   );
 
   useEffect(() => {
-    void checkBackend(backendUrl, sessionState.sessionToken, sessionState.origin);
-  }, [backendUrl, checkBackend, sessionState.sessionToken, sessionState.origin]);
+    void checkBackend(
+      activeOrigin,
+      sessionState.sessionToken,
+      sessionState.origin,
+    );
+  }, [
+    activeOrigin,
+    checkBackend,
+    sessionState.sessionToken,
+    sessionState.origin,
+  ]);
 
-  const toggleFocusMode = useCallback(() => {
-    setFocusMode((prev) => {
-      if (!prev) {
-        focusRestoreRef.current = document.activeElement as HTMLElement | null;
-        return true;
-      }
-      const target = focusRestoreRef.current;
-      if (target && typeof target.focus === 'function') {
-        const label =
-          target.getAttribute('aria-label') || target.textContent?.trim() || '专注视图按钮';
-        setLastFocusRestored(`退出专注模式 -> 恢复至「${label}」`);
-        window.setTimeout(() => target.focus(), 0);
-      }
-      focusRestoreRef.current = null;
-      return false;
-    });
+  const openCommandPaletteModal = useCallback(() => {
+    if (typeof document !== 'undefined') {
+      commandPaletteReturnFocusRef.current =
+        document.activeElement as HTMLElement | null;
+    }
+    setCommandPaletteFilter('');
+    setCommandPaletteOpen(true);
+    window.setTimeout(() => {
+      (commandPaletteInputRef.current ?? commandPaletteCloseBtnRef.current)?.focus();
+    }, 0);
   }, []);
 
-  // Global keyboard shortcuts (Cmd+K, Esc, Cmd+1..7)
+  const closeCommandPaletteModal = useCallback(() => {
+    setCommandPaletteOpen(false);
+    setCommandPaletteFilter('');
+    const prev = commandPaletteReturnFocusRef.current;
+    commandPaletteReturnFocusRef.current = null;
+    if (prev && prev.isConnected && typeof prev.focus === 'function') {
+      const label =
+        prev.getAttribute('aria-label') ??
+        prev.textContent?.trim() ??
+        prev.tagName.toLowerCase();
+      window.setTimeout(() => {
+        prev.focus();
+      }, 0);
+      setLastFocusRestored(`Esc 已恢复焦点至：${label}`);
+    }
+  }, []);
+
+  // Codex P2-04: Capture-phase Meta+K / Ctrl+K handler when F04/F05 drawer is open so lower z-index
+  // Cockpit shortcutEngine never hijacks keyboard shortcut behind the drawer.
   useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
+    if (activeDrawer === 'none' && !commandPaletteOpen) return;
+    const onCaptureKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
-        setPaletteOpen((open) => !open);
-        return;
-      }
-      if ((e.metaKey || e.ctrlKey) && /^[1-7]$/.test(e.key)) {
-        const idx = Number(e.key) - 1;
-        const nav = NAV_ITEMS[idx];
-        if (nav) {
-          e.preventDefault();
-          setActiveSection(nav.id);
+        e.stopImmediatePropagation();
+        if (commandPaletteOpen) {
+          closeCommandPaletteModal();
+        } else {
+          openCommandPaletteModal();
         }
         return;
       }
-      if (e.key === 'Escape' && focusMode && !paletteOpen && !reloginModalOpen) {
+      if (commandPaletteOpen && e.key === 'Escape') {
         e.preventDefault();
-        toggleFocusMode();
+        e.stopImmediatePropagation();
+        closeCommandPaletteModal();
+      }
+    };
+    window.addEventListener('keydown', onCaptureKeyDown, { capture: true });
+    return () =>
+      window.removeEventListener('keydown', onCaptureKeyDown, { capture: true });
+  }, [
+    activeDrawer,
+    commandPaletteOpen,
+    openCommandPaletteModal,
+    closeCommandPaletteModal,
+  ]);
+
+  const invalidateControlPlaneSession = useCallback(
+    (reason: string, preserveSplitLockReason?: string | null) => {
+      // P1-02 (R6 consensus): Evaluate & apply split-lock BEFORE clearing switchingChannelRef!
+      applyInterruptSplitLock(`会话失效：${reason}`, preserveSplitLockReason);
+      originGenRef.current += 1;
+      channelGenRef.current += 1;
+      authChannelGenRef.current += 1;
+      revokeOpRef.current += 1;
+      loginPendingRef.current = false;
+      switchingChannelRef.current = false;
+      revokePendingRef.current = false;
+      loginAbortRef.current?.abort();
+      loginAbortRef.current = null;
+      modeSwitchAbortRef.current?.abort();
+      modeSwitchAbortRef.current = null;
+      healthAbortRef.current?.abort();
+      healthAbortRef.current = null;
+      setLoginPending(false);
+      setRevokePending(false);
+      setSwitchingChannel(false);
+      setPendingMode(null);
+      setLoginPasscode('');
+      setSessionState((prev) => ({
+        ...prev,
+        status: 'UNAUTHENTICATED',
+        sessionToken: null,
+        origin: null,
+        sessionId: null,
+        actor: null,
+        errorMessage: reason,
+      }));
+      setRevokedCleared(true);
+    },
+    [applyInterruptSplitLock],
+  );
+
+  const openReloginModal = useCallback(() => {
+    // P1-02b: Never open re-login / origin-editor modal while a channel switch is in flight.
+    if (switchingChannelRef.current) {
+      return;
+    }
+    if (typeof document !== 'undefined') {
+      reloginReturnFocusRef.current =
+        document.activeElement as HTMLElement | null;
+    }
+    const width =
+      typeof window !== 'undefined' ? window.innerWidth : 1024;
+    const useModal = shouldUseReloginModalForFocus({
+      viewportWidth: width,
+      focusMode: false,
+      sidebarInputVisible: false,
+    });
+    if (useModal || true) {
+      setReloginModalOpen(true);
+      window.setTimeout(() => {
+        modalPasscodeInputRef.current?.focus();
+      }, 0);
+    }
+  }, []);
+
+  const closeReloginModal = useCallback(() => {
+    // P1-02b: Closing the login modal (close button or Esc) while login is in flight MUST
+    // immediately abort the pending request, advance authChannelGenRef, and reset loginPending
+    // so any late 201 response is unconditionally discarded.
+    if (loginPendingRef.current || loginAbortRef.current !== null) {
+      authChannelGenRef.current += 1;
+      loginAbortRef.current?.abort();
+      loginAbortRef.current = null;
+      loginPendingRef.current = false;
+      setLoginPending(false);
+    }
+    setReloginModalOpen(false);
+    const prev = reloginReturnFocusRef.current;
+    reloginReturnFocusRef.current = null;
+    if (prev && prev.isConnected && typeof prev.focus === 'function') {
+      window.setTimeout(() => {
+        prev.focus();
+      }, 0);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!reloginModalOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        closeReloginModal();
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [focusMode, paletteOpen, reloginModalOpen, toggleFocusMode]);
+  }, [reloginModalOpen, closeReloginModal]);
 
-  // P1-2 + P0-5: Real credential sign-in calling POST <serverUrl>/api/v1/session bound to currentOrigin + originGenRef
+  const handleBackendUrlChange = (nextRaw: string) => {
+    // P1-02b: Refuse origin switches while a channel switch is in flight so an already-committed
+    // local/Wave 0 switch cannot be orphaned; preserve origin-change abort of in-flight login.
+    if (switchingChannelRef.current) {
+      setBackendError('运行路径切换进行中，请等待切换完成后再修改控制面来源。');
+      return;
+    }
+    setBackendUrlDraft(nextRaw);
+    const check = validateBackendUrl(nextRaw);
+    if (!check.ok) {
+      setBackendError(check.reason);
+      return;
+    }
+    setBackendError(null);
+    if (check.normalized !== currentOriginRef.current) {
+      originGenRef.current += 1;
+      channelGenRef.current += 1;
+      authChannelGenRef.current += 1;
+      revokeOpRef.current += 1;
+      loginPendingRef.current = false;
+      switchingChannelRef.current = false;
+      revokePendingRef.current = false;
+      currentOriginRef.current = check.normalized;
+      setActiveOrigin(check.normalized);
+      loginAbortRef.current?.abort();
+      loginAbortRef.current = null;
+      modeSwitchAbortRef.current?.abort();
+      modeSwitchAbortRef.current = null;
+      healthAbortRef.current?.abort();
+      healthAbortRef.current = null;
+      diagAbortRef.current?.abort();
+      diagAbortRef.current = null;
+      setLoginPending(false);
+      setRevokePending(false);
+      setSwitchingChannel(false);
+      setPendingMode(null);
+      setLoginPasscode('');
+      setSessionState(
+        createInitialDesktopSessionState(
+          executionMode,
+          policyEpoch,
+          releaseEpoch,
+        ),
+      );
+      setAuthBanner(
+        `已切换控制面来源至 ${check.normalized}，旧来源会话已清零，请重新认证。`,
+      );
+    }
+  };
+
   const handleDesktopSignIn = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
-    const targetUrlCheck = validateBackendUrl(backendUrl);
+    // P1-02b: Strict mutual exclusion with in-flight channel switch, C01 revoke, or duplicate login
+    if (
+      switchingChannelRef.current ||
+      loginPendingRef.current ||
+      revokePendingRef.current
+    ) {
+      return;
+    }
+    const targetUrlCheck = validateBackendUrl(backendUrlDraft);
     if (!targetUrlCheck.ok) {
       setAuthBanner(targetUrlCheck.reason);
       return;
     }
     const targetOrigin = targetUrlCheck.normalized;
-    const loginGen = originGenRef.current;
+    setActiveOrigin(targetOrigin);
+    currentOriginRef.current = targetOrigin;
+    const loginOriginGen = originGenRef.current;
+    const opGen = ++authChannelGenRef.current;
+    diagAbortRef.current?.abort();
+    diagAbortRef.current = null;
     loginAbortRef.current?.abort();
     const abortCtrl = new AbortController();
     loginAbortRef.current = abortCtrl;
 
+    loginPendingRef.current = true;
     setLoginPending(true);
+    setPendingMode(null);
     setAuthBanner(null);
     setRevokeError(null);
 
+    const isLoginStillCurrent = () =>
+      authChannelGenRef.current === opGen &&
+      originGenRef.current === loginOriginGen &&
+      currentOriginRef.current === targetOrigin &&
+      !abortCtrl.signal.aborted;
+
     try {
+      // P1-02b Re-login Dual-Side Consistency Gate:
+      // 1) Read authoritative local executionMode BEFORE calling Wave 0 POST /api/v1/session.
+      // 2) Require explicit server-returned executionMode (never fall back to requested mode);
+      //    if 201 omits it, verify via GET /api/v1/session with the new token or fail closed.
+      // 3) Re-read local executionMode AFTER login returns and verify postLocalMode === serverMode
+      //    under the same unbroken authChannelGenRef before unlocking!
+      let authoritativeLoginMode: ExecutionMode = executionMode;
+      if (plane1Bootstrap) {
+        const localProbe = await readLocalPlane1ExecutionMode(
+          plane1Bootstrap,
+          abortCtrl.signal,
+        );
+        if (!isLoginStillCurrent()) {
+          return;
+        }
+        if (!localProbe.ok) {
+          const lockMsg = `登录核验失败：无法读取本地 Plane 1 运行路径（${localProbe.message}），已拒绝解锁消息发送，请确认本地运行时状态后重试。`;
+          updateChannelSplitLock(lockMsg);
+          setAuthBanner(lockMsg);
+          setRevokeError(lockMsg);
+          return;
+        }
+        authoritativeLoginMode = localProbe.executionMode;
+      }
+
       const result = await signInDesktopSession({
         serverUrl: targetOrigin,
         actorId: loginActorId,
         tenantId: SYNTHETIC_TENANT.tenantId,
         passcode: loginPasscode,
-        executionMode,
+        executionMode: authoritativeLoginMode,
         abortSignal: abortCtrl.signal,
       });
 
-      // P0-5: Discard late login response if user switched backend origin or invalidated session mid-flight!
-      if (
-        originGenRef.current !== loginGen ||
-        currentOriginRef.current !== targetOrigin
-      ) {
+      if (!isLoginStillCurrent()) {
         return;
       }
 
@@ -449,29 +791,76 @@ export function App() {
         return;
       }
 
-      setSessionState(result.session);
-      setSessionGen((g) => g + 1);
+      // P1-02b: Never accept missing/corrupted server executionMode via client fallback!
+      let verifiedServerMode = result.serverReturnedExecutionMode;
+      if (verifiedServerMode === null) {
+        const snap = await fetchDesktopSessionSnapshot({
+          serverUrl: targetOrigin,
+          sessionToken: result.session.sessionToken,
+          sessionOrigin: result.session.origin,
+          abortSignal: abortCtrl.signal,
+          timeoutMs: LOCAL_PLANE1_FETCH_TIMEOUT_MS,
+        });
+        if (!isLoginStillCurrent()) {
+          return;
+        }
+        if (!snap.ok) {
+          const missingMsg = `登录回执缺少权威 executionMode 且二次会话回读失败（${snap.message}），已按 Fail-Closed 清空会话并保持锁定。`;
+          invalidateControlPlaneSession(missingMsg, missingMsg);
+          setAuthBanner(missingMsg);
+          setRevokeError(missingMsg);
+          return;
+        }
+        verifiedServerMode = snap.executionMode;
+      }
+
+      // Post-login local mode re-verification when local bootstrap is connected
+      if (plane1Bootstrap) {
+        const postLocalProbe = await readLocalPlane1ExecutionMode(
+          plane1Bootstrap,
+          abortCtrl.signal,
+        );
+        if (!isLoginStillCurrent()) {
+          return;
+        }
+        if (!postLocalProbe.ok) {
+          const postErrMsg = `登录后复核本地 Plane 1 运行路径失败（${postLocalProbe.message}），已按 Fail-Closed 清空会话并保持锁定。`;
+          invalidateControlPlaneSession(postErrMsg, postErrMsg);
+          setAuthBanner(postErrMsg);
+          setRevokeError(postErrMsg);
+          return;
+        }
+        if (postLocalProbe.executionMode !== verifiedServerMode) {
+          const mismatchMsg = `重登双端一致性核验失败：控制面返回 ${verifiedServerMode}，但本地运行时当前为 ${postLocalProbe.executionMode}；已拒绝解锁发送，请核验两端配置后重试。`;
+          invalidateControlPlaneSession(mismatchMsg, mismatchMsg);
+          setAuthBanner(mismatchMsg);
+          setRevokeError(mismatchMsg);
+          return;
+        }
+      }
+
+      const verifiedSession: DesktopSessionState = {
+        ...result.session,
+        executionMode: verifiedServerMode,
+      };
+      setSessionState(verifiedSession);
       setPolicyEpoch(result.session.policyEpoch);
       setSessionPolicyEpoch(result.session.policyEpoch);
       setReleaseEpoch(result.session.controlEpoch);
-      setExecutionMode(result.session.executionMode);
+      setExecutionMode(verifiedServerMode);
+      updateChannelSplitLock(null);
       setRevokedCleared(false);
-      setWorkboardRuns(
-        INITIAL_WORKBOARD_RUNS.map((r) => ({
-          ...r,
-          policyEpoch: result.session.policyEpoch,
-        })),
-      );
       setLoginPasscode('');
       setReloginModalOpen(false);
       setAuthBanner(
-        `已通过 POST /api/v1/session 完成服务端签名认证（${result.session.actor?.actorId ?? loginActorId}），Bearer 会话令牌仅驻留内存且严格绑定源 ${result.session.origin}。`,
+        `已完成服务端签名认证（${verifiedSession.actor?.actorId ?? loginActorId}），Bearer 会话严格绑定源 ${verifiedSession.origin}（双端模式：${verifiedServerMode}）。`,
       );
     } finally {
       if (loginAbortRef.current === abortCtrl) {
         loginAbortRef.current = null;
       }
-      if (originGenRef.current === loginGen) {
+      if (authChannelGenRef.current === opGen) {
+        loginPendingRef.current = false;
         setLoginPending(false);
       }
     }
@@ -481,12 +870,27 @@ export function App() {
     const token = sessionState.sessionToken;
     const tokenOrigin = sessionState.origin;
     const currentSessionPolicyEpoch = sessionPolicyEpoch;
+    const targetOrigin = currentOriginRef.current;
+    // P1-02 (R6 consensus): Even if sign-out is invoked programmatically during a channel switch,
+    // apply fail-closed split-lock BEFORE clearing switchingChannelRef; preserve normal unlocked sign-out.
+    const activeLockAfterSignOut = applyInterruptSplitLock('登出中断在途运行路径切换');
     originGenRef.current += 1;
+    channelGenRef.current += 1;
+    authChannelGenRef.current += 1;
     revokeOpRef.current += 1;
+    loginPendingRef.current = false;
+    switchingChannelRef.current = false;
+    revokePendingRef.current = false;
     loginAbortRef.current?.abort();
     loginAbortRef.current = null;
+    modeSwitchAbortRef.current?.abort();
+    modeSwitchAbortRef.current = null;
+    diagAbortRef.current?.abort();
+    diagAbortRef.current = null;
     setLoginPending(false);
     setRevokePending(false);
+    setSwitchingChannel(false);
+    setPendingMode(null);
     setSessionState(
       createInitialDesktopSessionState(
         executionMode,
@@ -494,12 +898,14 @@ export function App() {
         releaseEpoch,
       ),
     );
-    setSessionGen((g) => g + 1);
-    setRevokeError(null);
-    setAuthBanner('已清除内存 Bearer 会话令牌，当前状态：UNAUTHENTICATED。');
-    if (token && tokenOrigin === backendUrl) {
+    setRevokeError(activeLockAfterSignOut);
+    setAuthBanner(
+      activeLockAfterSignOut ??
+        '已清除内存 Bearer 会话令牌，当前状态：UNAUTHENTICATED。',
+    );
+    if (token && tokenOrigin === targetOrigin) {
       await signOutDesktopSession({
-        serverUrl: backendUrl,
+        serverUrl: targetOrigin,
         sessionToken: token,
         sessionOrigin: tokenOrigin,
         policyEpoch: currentSessionPolicyEpoch,
@@ -507,17 +913,36 @@ export function App() {
     }
   };
 
-  // P0-A + D12: Real POST <serverUrl>/control/v1/revoke with independent revokeOpRef so revokePending ALWAYS resets!
   const handleRevokeClearAll = async () => {
+    if (revokePendingRef.current) {
+      return;
+    }
+    // P1-02 (R6 consensus): Emergency C01 kill-switch stays clickable during a channel switch,
+    // but MUST synchronously lock fail-closed and abort the in-flight switch BEFORE awaiting revoke!
+    const interruptedSwitch = switchingChannelRef.current;
+    const entryLockReason = interruptedSwitch
+      ? applyInterruptSplitLock('C01 撤权清屏中断在途运行路径切换')
+      : channelSplitLockRef.current;
+    if (interruptedSwitch) {
+      channelGenRef.current += 1;
+      authChannelGenRef.current += 1;
+      switchingChannelRef.current = false;
+      modeSwitchAbortRef.current?.abort();
+      modeSwitchAbortRef.current = null;
+      setSwitchingChannel(false);
+    }
+    setPendingMode(null);
+
     const revokeGen = originGenRef.current;
     const revokeOrigin = currentOriginRef.current;
     const revokeOpId = ++revokeOpRef.current;
+    revokePendingRef.current = true;
     setRevokePending(true);
-    setRevokeError(null);
+    setRevokeError(entryLockReason);
 
     try {
       const result = await executeControlPlaneRevoke({
-        serverUrl: backendUrl,
+        serverUrl: revokeOrigin,
         sessionToken: sessionState.sessionToken,
         sessionOrigin: sessionState.origin,
         tenantId: sessionState.actor?.tenantId ?? SYNTHETIC_TENANT.tenantId,
@@ -536,993 +961,1053 @@ export function App() {
       }
 
       if (!result.ok) {
-        // Fail-closed: surface honest alert and NEVER log a fake local revoke success!
         setRevokeError(`${result.errorAlert}（${result.detail}）`);
         if (result.clearClientCache) {
+          applyInterruptSplitLock('C01 撤权响应要求清缓存');
           originGenRef.current += 1;
+          channelGenRef.current += 1;
+          authChannelGenRef.current += 1;
+          loginPendingRef.current = false;
+          switchingChannelRef.current = false;
+          loginAbortRef.current?.abort();
+          loginAbortRef.current = null;
+          modeSwitchAbortRef.current?.abort();
+          modeSwitchAbortRef.current = null;
+          setLoginPending(false);
+          setSwitchingChannel(false);
+          setPendingMode(null);
+          setLoginPasscode('');
           setSessionState((prev) => ({
             ...prev,
             status: 'UNAUTHENTICATED',
             sessionToken: null,
             origin: null,
             sessionId: null,
+            actor: null,
             errorMessage: result.detail,
           }));
-          setSessionGen((g) => g + 1);
+          setRevokedCleared(true);
         }
         return;
       }
 
-      const ts = new Date().toLocaleTimeString('zh-CN', { hour12: false });
+      // P1-01 + P1-02 (R6 consensus): Synchronously preserve/apply interrupt split-lock
+      // BEFORE clearing switchingChannelRef; immediately wipe Bearer token & session state.
+      const finalLockReason = applyInterruptSplitLock('C01 撤权清屏中断在途运行路径切换');
+      originGenRef.current += 1;
+      channelGenRef.current += 1;
+      authChannelGenRef.current += 1;
+      loginPendingRef.current = false;
+      switchingChannelRef.current = false;
+      loginAbortRef.current?.abort();
+      loginAbortRef.current = null;
+      modeSwitchAbortRef.current?.abort();
+      modeSwitchAbortRef.current = null;
+      setLoginPending(false);
+      setSwitchingChannel(false);
+      setPendingMode(null);
+      setLoginPasscode('');
       setPolicyEpoch(result.nextPolicyEpoch);
       setReleaseEpoch(result.nextReleaseEpoch);
-      setRevokedCleared(true);
-      setWorkboardRuns((prev) =>
-        prev.map((r) =>
-          r.status === 'running'
-            ? { ...r, status: 'revoked', policyEpoch: result.nextPolicyEpoch }
-            : r,
+      setSessionState(
+        createInitialDesktopSessionState(
+          executionMode,
+          result.nextPolicyEpoch,
+          result.nextReleaseEpoch,
         ),
       );
-      setRevocationLog((prev) => [
-        `[${ts}] HTTP ${result.status} C01 POST /control/v1/revoke 权威受理 (cmd=${result.commandId}) -> controlEpoch=${result.newControlEpoch}, policyEpoch=${result.nextPolicyEpoch}, releaseEpoch=${result.nextReleaseEpoch}${
-          result.localEffectLatencyMs !== null
-            ? `, latency=${result.localEffectLatencyMs}ms`
-            : ''
-        }`,
-        ...prev,
-      ]);
-      // Wipe in-memory token after revocation so re-entry requires real re-authentication.
-      originGenRef.current += 1;
-      setSessionState((prev) => ({
-        ...prev,
-        status: 'UNAUTHENTICATED',
-        sessionToken: null,
-        origin: null,
-        sessionId: null,
-        policyEpoch: sessionPolicyEpoch,
-        controlEpoch: result.newControlEpoch,
-        errorMessage: '会话已由控制面撤权，请重新凭服务端凭证登录。',
-      }));
-      setSessionGen((g) => g + 1);
+      setRevokedCleared(true);
+      setRevokeError(finalLockReason);
+      setAuthBanner(
+        `控制面撤权已落盘（P${result.nextPolicyEpoch} / E${result.newControlEpoch}，command=${result.commandId}），旧会话与内存 Bearer 令牌已清零，请重新认证。`,
+      );
     } finally {
-      // D12: Always clear revokePending for the active revoke operation (even though originGenRef bumped on success!)
       if (revokeOpRef.current === revokeOpId) {
+        revokePendingRef.current = false;
         setRevokePending(false);
       }
     }
   };
 
-  const handleBackendUrlChange = (nextUrl: string) => {
-    // P0-5 + P1-13 + D12 + E04: Synchronously bump originGenRef/revokeOpRef, abort any in-flight login/probe, wipe old origin Bearer token AND passcode input!
-    originGenRef.current += 1;
-    revokeOpRef.current += 1;
-    currentOriginRef.current = nextUrl;
-    loginAbortRef.current?.abort();
-    loginAbortRef.current = null;
-    healthAbortRef.current?.abort();
-    healthAbortRef.current = null;
-    setLoginPending(false);
-    setRevokePending(false);
-    setLoginPasscode('');
-    setBackendUrl(nextUrl);
-    setSessionState(
-      createInitialDesktopSessionState(
-        executionMode,
-        sessionPolicyEpoch,
-        releaseEpoch,
-      ),
-    );
-    setSessionGen((g) => g + 1);
-    setRevokeError(null);
-    setAuthBanner('已切换主服务地址，旧服务令牌、在途登录与会话缓存已清除；请在新服务完成凭证登录。');
-  };
-
-  const isSidebarLoginVisible = (): boolean => {
-    const input = loginPasscodeInputRef.current;
-    if (!input || !input.isConnected || typeof window === 'undefined') {
-      return false;
-    }
-    let node: HTMLElement | null = input;
-    while (node) {
-      const style = window.getComputedStyle(node);
-      if (style.display === 'none' || style.visibility === 'hidden') {
-        return false;
-      }
-      node = node.parentElement;
-    }
-    return true;
-  };
-
-  const focusReloginEntry = () => {
-    const viewportWidth =
-      typeof window !== 'undefined' ? window.innerWidth : 1280;
-    const useModal = shouldUseReloginModalForFocus({
-      viewportWidth,
-      focusMode,
-      sidebarInputVisible: isSidebarLoginVisible(),
-    });
-    if (useModal) {
-      openReloginModal();
+  const handleConfirmExecutionMode = async () => {
+    // P1-02b + R6 consensus: Strict mutual exclusion with in-flight login, C01 revoke, or concurrent switch
+    if (
+      !pendingMode ||
+      loginPendingRef.current ||
+      switchingChannelRef.current ||
+      revokePendingRef.current
+    ) {
       return;
     }
-    loginPasscodeInputRef.current?.focus();
-  };
-
-  const handleRestoreSession = () => {
-    setRevokeError(null);
-    if (sessionState.status !== 'AUTHENTICATED' || !sessionState.sessionToken) {
-      setAuthBanner('撤权后须通过「服务端真实登录」重新验证口令获取新签名 Bearer 令牌。');
-      focusReloginEntry();
-      return;
-    }
-    const ts = new Date().toLocaleTimeString('zh-CN', { hour12: false });
-    setRevokedCleared(false);
-    setWorkboardRuns(
-      INITIAL_WORKBOARD_RUNS.map((r) => ({ ...r, policyEpoch })),
-    );
-    setRevocationLog((prev) => [
-      `[${ts}] 已凭新签名会话令牌按权威纪元 policyEpoch=${policyEpoch} / releaseEpoch=${releaseEpoch} 恢复受控视图`,
-      ...prev,
-    ]);
-  };
-
-  const handleAuthInvalidated = useCallback(
-    (reason: string) => {
-      originGenRef.current += 1;
-      channelGenRef.current += 1;
-      setChannelGen(channelGenRef.current);
-      setPendingMode(null);
-      setSwitchingChannel(false);
-      setConfirmedModeSwitch(null);
-      setSessionState(
-        createInitialDesktopSessionState(
-          executionMode,
-          sessionPolicyEpoch,
-          releaseEpoch,
-        ),
+    // P1-02a: While holding an abnormal split-brain lock, reject EVERY unilateral channel switch
+    // (including switching back to BYOS) until a verified re-login confirms both sides match.
+    if (channelSplitLockRef.current !== null) {
+      setRevokeError(
+        '当前处于双端分脑锁定状态，严禁在未重新登录完成双端核验前单边切换运行路径（含切回 BYOS）；请先重新认证。',
       );
-      setSessionGen((g) => g + 1);
-      setAuthBanner(`会话认证已失效，已清空旧身份缓存：${reason}`);
+      setPendingMode(null);
+      return;
+    }
+    const previousMode = executionMode;
+    const targetMode = pendingMode;
+    const targetOrigin = currentOriginRef.current;
+    const switchGen = ++channelGenRef.current;
+    const opGen = ++authChannelGenRef.current;
+    diagAbortRef.current?.abort();
+    diagAbortRef.current = null;
+    modeSwitchAbortRef.current?.abort();
+    const abortCtrl = new AbortController();
+    modeSwitchAbortRef.current = abortCtrl;
+    switchingChannelRef.current = true;
+    setSwitchingChannel(true);
+    // P1-02b: Synchronously close any open re-login modal when starting a channel switch
+    // so origin edits inside the modal cannot interrupt or orphan an in-flight switch.
+    reloginReturnFocusRef.current = null;
+    setReloginModalOpen(false);
+    setRevokeError(null);
+
+    const isSwitchStillCurrent = () =>
+      channelGenRef.current === switchGen &&
+      authChannelGenRef.current === opGen &&
+      !abortCtrl.signal.aborted;
+
+    try {
+      const isControlPlaneAuthenticated =
+        sessionState.status === 'AUTHENTICATED' &&
+        Boolean(sessionState.sessionToken) &&
+        sessionState.origin === targetOrigin;
+      const activeSessionToken = sessionState.sessionToken;
+      const activeSessionOrigin = sessionState.origin;
+
+      const failClosedSplitLock = (detail: string): string => {
+        const lockReason = `${detail} 已清空会话并锁定消息发送，请重新登录核验两端运行路径。`;
+        updateChannelSplitLock(lockReason);
+        invalidateControlPlaneSession(lockReason, lockReason);
+        setRevokeError(lockReason);
+        setPendingMode(null);
+        return lockReason;
+      };
+
+      // Non-blocking diagnostic local readback launched strictly AFTER synchronous fail-closed
+      // lock & session wipe. Never delays locking, never transmits a wiped Wave 0 Bearer token,
+      // and never alters lock/session state — only appends local diagnostic context to revokeError.
+      const launchNonBlockingLocalDiagnostic = (lockedReason: string) => {
+        if (!plane1Bootstrap) return;
+        const diagGen = authChannelGenRef.current;
+        diagAbortRef.current?.abort();
+        const diagCtrl = new AbortController();
+        diagAbortRef.current = diagCtrl;
+        void readLocalPlane1ExecutionMode(plane1Bootstrap, diagCtrl.signal)
+          .then((localDiag) => {
+            if (
+              diagCtrl.signal.aborted ||
+              authChannelGenRef.current !== diagGen ||
+              channelSplitLockRef.current !== lockedReason
+            ) {
+              return;
+            }
+            const diagSuffix = `（诊断快照：本地=${localDiag.ok ? localDiag.executionMode : 'unknown'}）`;
+            setRevokeError(`${lockedReason}${diagSuffix}`);
+          })
+          .finally(() => {
+            if (diagAbortRef.current === diagCtrl) {
+              diagAbortRef.current = null;
+            }
+          });
+      };
+
+      const readBothSidesAuthoritative = async () => {
+        const [wave0Snap, localSnap] = await Promise.all([
+          isControlPlaneAuthenticated && activeSessionToken
+            ? fetchDesktopSessionSnapshot({
+                serverUrl: targetOrigin,
+                sessionToken: activeSessionToken,
+                sessionOrigin: activeSessionOrigin,
+                abortSignal: abortCtrl.signal,
+                timeoutMs: LOCAL_PLANE1_FETCH_TIMEOUT_MS,
+              })
+            : Promise.resolve(null),
+          plane1Bootstrap
+            ? readLocalPlane1ExecutionMode(plane1Bootstrap, abortCtrl.signal)
+            : Promise.resolve(null),
+        ]);
+        return { wave0Snap, localSnap };
+      };
+
+      const compensateWave0AndVerify = async (
+        rollbackToMode: ExecutionMode,
+        epochForIfMatch: number,
+        reasonPrefix: string,
+      ): Promise<boolean> => {
+        if (!isControlPlaneAuthenticated || !activeSessionToken) {
+          return false;
+        }
+        updateChannelSplitLock(
+          '两端运行路径状态存在分歧，已冻结消息发送并尝试补偿回滚控制面会话…',
+        );
+        let rollbackCommittedExplicitly = false;
+        let rollbackFailureDetail = '控制面补偿回滚响应结果未知（超时或断流）';
+        try {
+          const rollbackRes = await switchDesktopExecutionMode({
+            serverUrl: targetOrigin,
+            sessionToken: activeSessionToken,
+            sessionOrigin: activeSessionOrigin,
+            executionMode: rollbackToMode,
+            policyEpoch: epochForIfMatch,
+            abortSignal: abortCtrl.signal,
+          });
+          if (!isSwitchStillCurrent()) return false;
+          if (rollbackRes.ok) {
+            rollbackCommittedExplicitly = true;
+          } else {
+            rollbackFailureDetail =
+              rollbackRes.executionOutcome === 'unknown' || rollbackRes.unreachable
+                ? `控制面补偿回滚结果未知（${rollbackRes.message}，按 Fail-Closed 禁止凭瞬时回读解锁）`
+                : `控制面补偿回滚被拒绝（${rollbackRes.message}）`;
+          }
+        } catch {
+          if (!isSwitchStillCurrent()) return false;
+          rollbackFailureDetail =
+            '控制面补偿回滚异常中断（结果未知，按 Fail-Closed 禁止凭瞬时回读解锁）';
+        }
+
+        // P1-02a: If compensation did NOT return an explicit 2xx commit receipt (401/500/unknown/error),
+        // SYNCHRONOUSLY lock + wipe session BEFORE any diagnostic GET so no interleaved invalidation
+        // callback (e.g. F04 401) can ever race or unlock the composer.
+        if (!rollbackCommittedExplicitly) {
+          const lockedReason = failClosedSplitLock(
+            `${reasonPrefix} ${rollbackFailureDetail}。`,
+          );
+          launchNonBlockingLocalDiagnostic(lockedReason);
+          return false;
+        }
+
+        // Explicit 2xx compensation receipt received -> confirm dual-side consistency before unlocking.
+        const postCheck = await readBothSidesAuthoritative();
+        if (!isSwitchStillCurrent()) return false;
+        const wave0Matches =
+          postCheck.wave0Snap?.ok === true &&
+          postCheck.wave0Snap.executionMode === rollbackToMode;
+        const localMatches =
+          !plane1Bootstrap ||
+          (postCheck.localSnap?.ok === true &&
+            postCheck.localSnap.executionMode === rollbackToMode);
+        if (wave0Matches && localMatches) {
+          updateChannelSplitLock(null);
+          setExecutionMode(rollbackToMode);
+          setRevokeError(
+            `${reasonPrefix} 已同步将控制面会话回滚并经双端回读确认均为 ${rollbackToMode}，保持两端一致。`,
+          );
+          setPendingMode(null);
+          return true;
+        }
+        failClosedSplitLock(
+          `${reasonPrefix} 控制面补偿回滚后双端回读未能确认一致（Wave 0=${postCheck.wave0Snap?.ok ? postCheck.wave0Snap.executionMode : 'unknown'}，本地=${postCheck.localSnap?.ok ? postCheck.localSnap.executionMode : 'unknown'}）。`,
+        );
+        return false;
+      };
+
+      // P1-02: Zero-Split-Brain Gate — BEFORE touching Wave 0 authoritative session,
+      // require BOTH local Plane 1 runtime connectivity AND side-effect-free formal executor readiness!
+      if (targetMode !== 'byos_internal_self_use') {
+        if (!plane1Bootstrap) {
+          if (isSwitchStillCurrent()) {
+            setRevokeError(
+              `拒绝切换至 ${targetMode}：本地 Plane 1 运行时未连通，无法核验正式执行器就绪态；未改动控制面会话，继续保持 54 字 BYOS 自用模式。`,
+            );
+            setPendingMode(null);
+          }
+          return;
+        }
+
+        if (!isControlPlaneAuthenticated) {
+          if (isSwitchStillCurrent()) {
+            setRevokeError(
+              `拒绝切换至 ${targetMode}：须先完成控制面认证并确认正式执行器就绪，当前保持 ${previousMode}（54 字 BYOS 自用提示不变）。`,
+            );
+            setPendingMode(null);
+          }
+          return;
+        }
+
+        // Side-effect-free read-only readiness probe (5s timeout) BEFORE mutating Wave 0!
+        const probe = await readLocalPlane1ExecutionMode(
+          plane1Bootstrap,
+          abortCtrl.signal,
+        );
+        if (!isSwitchStillCurrent()) return;
+        if (!probe.ok) {
+          setRevokeError(
+            `无法核验本地运行时就绪状态（${probe.message}），已拒绝切换且未改动控制面会话，当前保持 ${previousMode}。`,
+          );
+          setPendingMode(null);
+          return;
+        }
+        if (probe.formalExecutorReady[targetMode] !== true) {
+          setRevokeError(
+            `本地运行时正式执行器（${targetMode}）尚未就绪，已拒绝切换且未改动控制面会话，当前保持 ${previousMode}。`,
+          );
+          setPendingMode(null);
+          return;
+        }
+      }
+
+      // Step 1: Authoritative Wave 0 control plane channel switch (when authenticated)
+      let wave0Switched = false;
+      let latestWave0PolicyEpoch = sessionPolicyEpoch;
+      if (isControlPlaneAuthenticated && activeSessionToken) {
+        const result = await switchDesktopExecutionMode({
+          serverUrl: targetOrigin,
+          sessionToken: activeSessionToken,
+          sessionOrigin: activeSessionOrigin,
+          executionMode: targetMode,
+          policyEpoch: sessionPolicyEpoch,
+          abortSignal: abortCtrl.signal,
+        });
+        if (!isSwitchStillCurrent()) return;
+        if (!result.ok) {
+          if (result.clearClientCache || result.status === 401) {
+            // Explicit pre-mutation Wave 0 auth rejection (neither side switched mode): wipe session cleanly.
+            invalidateControlPlaneSession(result.message, null);
+            setRevokeError(
+              `切换运行路径被控制面拒绝（保持 ${previousMode}）：${result.message}`,
+            );
+            setPendingMode(null);
+            return;
+          }
+          // P1-02a: Unknown Step 1 outcome (timeout / dropped stream / 5xx) MUST fail-closed synchronously
+          // BEFORE any diagnostic GET — wipe session and hold split-brain lock until verified re-login.
+          if (result.executionOutcome === 'unknown' || result.unreachable) {
+            const lockedReason = failClosedSplitLock(
+              `控制面切换结果未知（${result.message}），在途写入状态未决，禁止凭瞬时回读解锁。`,
+            );
+            launchNonBlockingLocalDiagnostic(lockedReason);
+            return;
+          }
+
+          setRevokeError(
+            `切换运行路径被控制面拒绝（保持 ${previousMode}）：${result.message}`,
+          );
+          setPendingMode(null);
+          return;
+        }
+        wave0Switched = true;
+      }
+
+      // Step 2: Local Plane 1 runtime commit (5s timeout).
+      // - Explicit 4xx refusal -> compensate Wave 0 back to previousMode (only unlock on explicit 2xx + dual readback).
+      // - Unknown outcome -> read back both sides:
+      //   * Case A (both == targetMode): 0 rollbacks, adopt targetMode & unlock;
+      //   * Case B (local == previousMode): compensate Wave 0 (unlock ONLY on explicit 2xx + dual readback; unknown fails closed);
+      //   * Case C (readback failed or modes diverge): fail-closed wipe & lock!
+      if (plane1Bootstrap) {
+        const localRes = await fetchLocalPlane1JsonWithTimeout(
+          `${plane1Bootstrap.api_base_url}/api/plane1/execution-mode`,
+          {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'x-opcorbit-session-token': plane1Bootstrap.session_token,
+            },
+            body: JSON.stringify({ executionMode: targetMode }),
+          },
+          abortCtrl.signal,
+        );
+        if (!isSwitchStillCurrent()) return;
+
+        const localExplicitlyCommitted =
+          localRes.ok && localRes.data.executionMode === targetMode;
+
+        if (!localExplicitlyCommitted) {
+          const isUnknownOutcome =
+            localRes.ok || localRes.outcome === 'unknown';
+
+          if (isUnknownOutcome) {
+            updateChannelSplitLock(
+              '本地运行时切换响应中断或超时，已冻结消息发送并回读双端实际运行路径…',
+            );
+            const { wave0Snap, localSnap } = await readBothSidesAuthoritative();
+            if (!isSwitchStillCurrent()) return;
+
+            if (
+              !localSnap?.ok ||
+              (isControlPlaneAuthenticated && !wave0Snap?.ok)
+            ) {
+              failClosedSplitLock(
+                `本地运行时切换 ${targetMode} 响应结果未知，且双端回读失败。`,
+              );
+              return;
+            }
+
+            const actualLocalMode = localSnap.executionMode;
+            const actualWave0Mode = wave0Snap?.ok
+              ? wave0Snap.executionMode
+              : actualLocalMode;
+            if (wave0Snap?.ok) {
+              latestWave0PolicyEpoch = wave0Snap.policyEpoch;
+            }
+
+            // Case A: Local actually committed targetMode AND Wave 0 is also targetMode -> 0 rollbacks!
+            if (
+              actualLocalMode === targetMode &&
+              actualWave0Mode === targetMode
+            ) {
+              updateChannelSplitLock(null);
+              setExecutionMode(targetMode);
+              setPendingMode(null);
+              setAuthBanner(
+                `本地切换响应中断，经双端回读确认均已同步为 ${targetMode}（0 次多余回滚）。`,
+              );
+              return;
+            }
+
+            // Case B: Local confirmed still at previousMode -> compensate Wave 0 (unlocks ONLY on explicit 2xx + dual readback)
+            if (actualLocalMode === previousMode) {
+              if (wave0Switched && actualWave0Mode !== previousMode) {
+                await compensateWave0AndVerify(
+                  previousMode,
+                  latestWave0PolicyEpoch,
+                  `本地运行时切换 ${targetMode} 中断且回读确认为 ${previousMode}。`,
+                );
+                return;
+              }
+              if (actualWave0Mode === previousMode) {
+                updateChannelSplitLock(null);
+                setExecutionMode(previousMode);
+                setRevokeError(
+                  `本地运行时切换 ${targetMode} 未生效，双端回读均保持 ${previousMode}。`,
+                );
+                setPendingMode(null);
+                return;
+              }
+            }
+
+            // Case C: Modes still diverge or unexpected state -> NEVER blind rollback, fail closed!
+            failClosedSplitLock(
+              `本地切换结果未知且双端回读不一致（Wave 0=${actualWave0Mode}，本地=${actualLocalMode}）。`,
+            );
+            return;
+          }
+
+          // Explicit 4xx business refusal from local runtime
+          const localErrorMsg =
+            localRes.message ||
+            `本地运行时拒绝切换至 ${targetMode}（HTTP ${localRes.status}），当前保持 ${previousMode}。`;
+          if (wave0Switched && activeSessionToken) {
+            await compensateWave0AndVerify(
+              previousMode,
+              latestWave0PolicyEpoch,
+              localErrorMsg,
+            );
+            return;
+          }
+          setRevokeError(localErrorMsg);
+          setPendingMode(null);
+          return;
+        }
+      } else if (!isControlPlaneAuthenticated) {
+        if (isSwitchStillCurrent()) {
+          setRevokeError(
+            '切换运行路径失败：本地运行时与控制面均未连通，保持原路径不变。',
+          );
+          setPendingMode(null);
+        }
+        return;
+      }
+
+      if (isSwitchStillCurrent()) {
+        updateChannelSplitLock(null);
+        setExecutionMode(targetMode);
+        setPendingMode(null);
+        setAuthBanner(`运行路径已切换并完成权威核验：${targetMode}。`);
+      }
+    } catch {
+      if (isSwitchStillCurrent()) {
+        setRevokeError('切换运行路径请求中断，保持原路径不变。');
+        setPendingMode(null);
+      }
+    } finally {
+      if (modeSwitchAbortRef.current === abortCtrl) {
+        modeSwitchAbortRef.current = null;
+      }
+      if (
+        channelGenRef.current === switchGen &&
+        authChannelGenRef.current === opGen
+      ) {
+        switchingChannelRef.current = false;
+        setSwitchingChannel(false);
+      }
+    }
+  };
+
+  // P1-1: Independent high-risk human confirmation delegated strictly to native OS dialog IPC
+  // (zero renderer boolean trust; returns single-use 60s action-bound HMAC-SHA256 ticket).
+  const requestHumanConfirmToken = useCallback(
+    async (context: Plane1HumanConfirmContext): Promise<string | null> => {
+      try {
+        const receipt = await confirmHumanAction({
+          action: context.action,
+          actionId: context.actionId,
+          summary: context.summary ?? context.actionId,
+          target: context.target ?? context.sessionId,
+        });
+        return receipt.approved ? receipt.human_confirm_ticket : null;
+      } catch (err) {
+        const normalized = normalizeSecurityError(err);
+        setAuthBanner(
+          `高危人工确认未通过（${normalized.code}）：${normalized.message}`,
+        );
+        return null;
+      }
     },
-    [executionMode, sessionPolicyEpoch, releaseEpoch],
+    [],
   );
 
-  const currentMeta = NAV_ITEMS.find((i) => i.id === activeSection) ?? NAV_ITEMS[0]!;
-  const themeButtonLabel =
+  const bootstrapConfig = useMemo<Plane1HostBootstrapConfig | null>(() => {
+    if (!plane1Bootstrap) return null;
+    const initialMode: ExecutionMode =
+      plane1Bootstrap.execution_mode === 'byok' ||
+      plane1Bootstrap.execution_mode === 'n1x_vllm'
+        ? plane1Bootstrap.execution_mode
+        : 'byos_internal_self_use';
+    return {
+      apiBaseUrl: plane1Bootstrap.api_base_url,
+      executionMode: initialMode,
+      initialBotId: null,
+      initialWorktreeId: null,
+      initialBrowserSessionId: 'cockpit-browser-main',
+      initialBrowserTargetUrl: plane1Bootstrap.browser_target_url,
+    };
+  }, [plane1Bootstrap]);
+
+  const extraPaletteCommands = useMemo<CommandPaletteActionItem[]>(
+    () => [
+      {
+        id: 'desktop-open-f04',
+        label: '打开 F04 不可变工件纪元校验抽屉',
+        description: 'SHA-256 逐字节重开验证、旧稿纪元拦截与服务端双核验',
+        onRun: () => setActiveDrawer('f04'),
+      },
+      {
+        id: 'desktop-open-f05',
+        label: '打开 F05 Tauri 最小能力与 CSP 审计抽屉',
+        description: '检查最小命令白名单、严格 CSP 与负向安全探针',
+        onRun: () => setActiveDrawer('f05'),
+      },
+      {
+        id: 'desktop-open-relogin',
+        label: '打开控制面会话认证 / 重新登录窗口',
+        description: '绑定 F04/C01 控制面会话令牌与运行来源',
+        onRun: () => openReloginModal(),
+      },
+    ],
+    [openReloginModal],
+  );
+
+  const cycleTheme = () => {
+    setThemePreference((prev) => cycleThemePreference(prev, resolvedTheme));
+  };
+
+  const ThemeIcon =
     themePreference === 'system'
-      ? `外观跟随系统（当前${resolvedTheme === 'dark' ? '深色' : '浅色'}），点击切换手动外观`
-      : themePreference === 'dark'
-        ? '当前深色外观，点击切换浅色外观'
-        : '当前浅色外观，点击恢复跟随系统';
+      ? Monitor
+      : resolvedTheme === 'dark'
+        ? Moon
+        : Sun;
 
   return (
-    <div className="desktop-app-frame" data-testid="desktop-app-frame">
-      {/* R0-04b: Independent outer non-scrolling, non-collapsible top governance bar */}
+    <div
+      className="desktop-app-frame"
+      data-testid="desktop-app-frame"
+      data-theme-resolved={resolvedTheme}
+    >
+      {/* R0-04b: Independent Non-Scrolling Outer 54-Char BYOS Governance Top Bar */}
       <div
         className="top-governance-bar"
         data-testid="byos-persistent-top-bar"
-        role="region"
-        aria-label="运行路径与内部自用模式常驻顶栏"
       >
         <InternalSelfUseBanner
           executionMode={executionMode}
           pendingMode={pendingMode}
           switching={switchingChannel}
-          onRequestModeChange={(nextMode) => {
-            if (switchingChannel) return;
-            if (nextMode === executionMode) {
-              setPendingMode(null);
-              return;
-            }
-            setPendingMode(nextMode);
-          }}
-          onCancelModeChange={() => {
-            if (switchingChannel) return;
-            setPendingMode(null);
-          }}
-          onConfirmModeChange={() => {
-            if (!pendingMode || switchingChannel) return;
-            const targetMode = pendingMode;
-            setPendingMode(null);
-            // P0-1: Immediately increment channelGen synchronously BEFORE calling switch API
-            // so any in-flight AssistantPane create/preselect/send chain is aborted immediately!
-            channelGenRef.current += 1;
-            const nextChannelGen = channelGenRef.current;
-            setChannelGen(nextChannelGen);
-            setConfirmedModeSwitch(null);
-
+          disabled={loginPending || revokePending || Boolean(channelSplitLockReason)}
+          onRequestModeChange={(next) => {
             if (
-              sessionState.status === 'AUTHENTICATED' &&
-              sessionState.sessionToken &&
-              sessionState.origin === backendUrl
+              loginPendingRef.current ||
+              switchingChannelRef.current ||
+              revokePendingRef.current ||
+              channelSplitLockRef.current !== null
             ) {
-              const switchGen = originGenRef.current;
-              const switchOrigin = currentOriginRef.current;
-              modeSwitchAbortRef.current?.abort();
-              const switchCtrl = new AbortController();
-              modeSwitchAbortRef.current = switchCtrl;
-              setSwitchingChannel(true);
-              void switchDesktopExecutionMode({
-                serverUrl: backendUrl,
-                sessionToken: sessionState.sessionToken,
-                sessionOrigin: sessionState.origin,
-                executionMode: targetMode,
-                policyEpoch: sessionPolicyEpoch,
-                abortSignal: switchCtrl.signal,
-              })
-                .then((res) => {
-                  if (
-                    originGenRef.current !== switchGen ||
-                    currentOriginRef.current !== switchOrigin ||
-                    channelGenRef.current !== nextChannelGen
-                  ) {
-                    return;
-                  }
-                  if (res.ok) {
-                    switchSeqRef.current += 1;
-                    setConfirmedModeSwitch({
-                      mode: targetMode,
-                      seq: switchSeqRef.current,
-                    });
-                    setExecutionMode(targetMode);
-                    setAuthBanner(`已通过服务端 Bearer 再授权切换至运行路径：${targetMode}`);
-                  } else {
-                    setAuthBanner(`运行路径再授权切换被服务端拒绝（HTTP ${res.status}）：${res.message}`);
-                    if (res.clearClientCache) {
-                      originGenRef.current += 1;
-                      setSessionState((prev) => ({
-                        ...prev,
-                        status: 'UNAUTHENTICATED',
-                        sessionToken: null,
-                        origin: null,
-                        sessionId: null,
-                      }));
-                      setSessionGen((g) => g + 1);
-                    }
-                  }
-                })
-                .finally(() => {
-                  if (channelGenRef.current === nextChannelGen) {
-                    setSwitchingChannel(false);
-                  }
-                });
               return;
             }
-            setAuthBanner('未完成服务端凭证登录（缺少签名 Bearer 令牌），仅记录本地视图预览路径，服务端受控写操作保持阻断。');
-            setExecutionMode(targetMode);
+            if (next !== executionMode) {
+              setPendingMode(next);
+            }
           }}
+          onConfirmModeChange={() => void handleConfirmExecutionMode()}
+          onCancelModeChange={() => setPendingMode(null)}
         />
       </div>
 
-      <div className={`orbit-shell${focusMode ? ' focus-mode' : ''}`}>
-        {/* Pane 1: Left Icon Rail (64px) */}
-        <nav className="rail" aria-label="主导航栏">
-          <img src="/mark.svg" alt="OpcOrbit" className="logo" style={{ marginBottom: 4 }} />
-          {NAV_ITEMS.map((item) => {
-            const Icon = item.icon;
-            const active = item.id === activeSection;
-            return (
-              <button
-                key={item.id}
-                type="button"
-                className={`rail-item${active ? ' on' : ''}`}
-                aria-current={active ? 'page' : undefined}
-                aria-label={item.label}
-                onClick={() => setActiveSection(item.id)}
-              >
-                <Icon size={17} aria-hidden="true" />
-                <span>{item.railLabel}</span>
-              </button>
-            );
-          })}
+      {/* P1-03: Dedicated Workspace Container strictly below top-governance-bar */}
+      <div
+        className="desktop-workspace-area"
+        data-testid="desktop-workspace-area"
+      >
+        {/* Ultra-Compact Desktop Governance & Guardrail Utility Strip (always visible, outside any collapsible tree) */}
+        <header
+          className="desktop-cockpit-topbar"
+          data-testid="desktop-governance-topbar"
+        >
+        <div className="h wrap" style={{ gap: 8 }}>
+          <span className="brand" style={{ fontSize: 13 }}>
+            OpcOrbit Desktop · Plane 1
+          </span>
+          <span
+            className={`chip ${plane1Bootstrap && !cockpitHydrationError ? 'tone-good' : 'tone-warn'}`}
+            data-testid="desktop-runtime-status-chip"
+          >
+            {plane1Bootstrap && !cockpitHydrationError ? (
+              <Wifi size={12} aria-hidden="true" />
+            ) : (
+              <WifiOff size={12} aria-hidden="true" />
+            )}
+            <span>
+              {plane1Bootstrap
+                ? `本地运行时 ${plane1Bootstrap.api_base_url}`
+                : plane1Loading
+                  ? '正在拉起 127.0.0.1:0 运行时…'
+                  : '本地运行时未连通'}
+            </span>
+          </span>
+          <span className="chip" data-testid="desktop-host-mode-chip">
+            {isTauriRuntime() ? 'Tauri 2 原生宿主' : '浏览器预览宿主'}
+          </span>
+        </div>
 
-          {/* Item 102 C5: Always-visible auth/re-login entry in rail (remains visible at <= 1120px) */}
-          <div className="rail-auth-footer">
-            <button
-              type="button"
-              className={`rail-item${reloginModalOpen ? ' on' : ''}`}
-              data-testid="rail-auth-trigger"
-              aria-label={
-                sessionState.status === 'AUTHENTICATED'
-                  ? '查看或切换服务端登录会话'
-                  : '打开服务端重新登录弹窗'
-              }
-              onClick={openReloginModal}
-            >
-              <KeyRound size={16} aria-hidden="true" />
-              <span>{sessionState.status === 'AUTHENTICATED' ? '已登录' : '重登'}</span>
-            </button>
-          </div>
-        </nav>
+        <div className="h wrap" style={{ gap: 6 }}>
+          <button
+            type="button"
+            className={`btn${activeDrawer === 'f04' ? ' primary' : ''}`}
+            onClick={() =>
+              setActiveDrawer((prev) => (prev === 'f04' ? 'none' : 'f04'))
+            }
+            data-testid="desktop-open-f04-btn"
+          >
+            <FileCheck2 size={13} aria-hidden="true" />
+            <span>F04 工件核验</span>
+          </button>
 
-        {/* Pane 2: Secondary Navigation Tree (208px) */}
-        <aside className="tree" aria-label="工作区导航树">
-          <div className="brand">
-            <span>OpcOrbit Desktop</span>
-          </div>
+          <button
+            type="button"
+            className={`btn${activeDrawer === 'f05' ? ' primary' : ''}`}
+            onClick={() =>
+              setActiveDrawer((prev) => (prev === 'f05' ? 'none' : 'f05'))
+            }
+            data-testid="desktop-open-f05-btn"
+          >
+            <ShieldCheck size={13} aria-hidden="true" />
+            <span>F05 能力审计</span>
+          </button>
 
-          <small className="section-label">当前企业与授权项目</small>
-          <div className="notice soft" style={{ padding: '9px 10px' }}>
-            <div style={{ minWidth: 0 }}>
-              <strong style={{ display: 'block', fontSize: 12.5 }}>
-                {SYNTHETIC_TENANT.displayName}
-              </strong>
-              <small>{SYNTHETIC_TENANT.activeProjectLabel}</small>
-            </div>
-          </div>
+          <button
+            type="button"
+            className="btn"
+            disabled={switchingChannel}
+            onClick={openReloginModal}
+            data-testid="masthead-auth-trigger"
+          >
+            <KeyRound size={13} aria-hidden="true" />
+            <span>
+              {sessionState.status === 'AUTHENTICATED'
+                ? `已认证 ${sessionState.actor?.actorId ?? ''}`
+                : '会话认证 / 重新登录'}
+            </span>
+          </button>
 
-          <small className="section-label">V6 工作台模块</small>
-          {NAV_ITEMS.map((item) => {
-            const Icon = item.icon;
-            const active = item.id === activeSection;
-            return (
-              <button
-                key={item.id}
-                type="button"
-                className={`nav${active ? ' on' : ''}`}
-                onClick={() => setActiveSection(item.id)}
-              >
-                <Icon size={14} aria-hidden="true" />
-                <span className="cut grow">{item.label}</span>
-                <small className="mono" style={{ fontSize: 10.5 }}>
-                  {item.shortcut}
-                </small>
-              </button>
-            );
-          })}
+          <button
+            type="button"
+            className="btn ghost"
+            aria-label="快捷会话认证入口"
+            disabled={switchingChannel}
+            onClick={openReloginModal}
+            data-testid="rail-auth-trigger"
+            style={{ padding: '5px 8px' }}
+          >
+            <KeyRound size={12} aria-hidden="true" />
+          </button>
 
-          <div className="rule" />
-          <small className="section-label">主服务连接配置</small>
-          <div className="stack" style={{ gap: 6, padding: '0 4px' }}>
-            <select
-              aria-label="主服务地址预设"
-              className="select"
-              style={{ fontSize: 11.5, padding: '6px 7px' }}
-              value={backendUrl}
-              onChange={(e) => handleBackendUrlChange(e.target.value)}
-            >
-              {ALLOWED_BACKEND_PRESETS.map((preset) => (
-                <option key={preset.url} value={preset.url}>
-                  {preset.label}
-                </option>
-              ))}
-            </select>
+          {sessionState.status === 'AUTHENTICATED' ? (
             <button
               type="button"
               className="btn"
-              style={{ width: '100%', padding: '5px 8px', fontSize: 11.5 }}
-              onClick={() =>
-                void checkBackend(
-                  backendUrl,
-                  sessionState.sessionToken,
-                  sessionState.origin,
-                )
-              }
+              disabled={switchingChannel}
+              onClick={() => void handleDesktopSignOut()}
+              data-testid="desktop-signout-btn"
             >
-              <RefreshCw size={12} aria-hidden="true" />
-              <span>重新探测主服务</span>
+              <LogOut size={13} aria-hidden="true" />
+              <span>登出</span>
             </button>
-          </div>
-
-          <div className="rule" />
-          <small className="section-label">服务端真实登录 (Bearer)</small>
-          <form
-            className="stack"
-            style={{ gap: 6, padding: '0 4px' }}
-            onSubmit={(e) => void handleDesktopSignIn(e)}
-          >
-            <div className="between" style={{ gap: 4 }}>
-              <span
-                className={`chip ${
-                  sessionState.status === 'AUTHENTICATED'
-                    ? 'tone-good'
-                    : sessionState.status === 'OFFLINE_UNAUTHENTICATED'
-                      ? 'tone-bad'
-                      : 'tone-warn'
-                }`}
-                style={{ fontSize: 10.5, padding: '2px 6px' }}
-                data-testid="desktop-auth-status"
-              >
-                {sessionState.status === 'AUTHENTICATED'
-                  ? `已认证 · ${sessionState.actor?.actorId ?? loginActorId}`
-                  : sessionState.status}
-              </span>
-            </div>
-            <select
-              aria-label="登录身份"
-              className="select"
-              style={{ fontSize: 11.5, padding: '5px 7px' }}
-              value={loginActorId}
-              onChange={(e) => setLoginActorId(e.target.value)}
-              disabled={loginPending}
-            >
-              <option value="approver_a">approver_a · 负责人甲</option>
-              <option value="reviewer_b">reviewer_b · 复核人乙</option>
-              <option value="single_sme_owner">single_sme_owner · 单人老板丁</option>
-            </select>
-            <input
-              ref={loginPasscodeInputRef}
-              type="password"
-              aria-label="服务端登录口令"
-              className="input"
-              style={{ fontSize: 11.5, padding: '5px 7px' }}
-              placeholder="输入服务端凭证口令…"
-              value={loginPasscode}
-              onChange={(e) => setLoginPasscode(e.target.value)}
-              disabled={loginPending}
-              autoComplete="off"
-            />
-            <div className="h" style={{ gap: 4 }}>
-              <button
-                type="submit"
-                className="btn primary"
-                style={{ flex: 1, padding: '5px 8px', fontSize: 11.5 }}
-                disabled={loginPending}
-              >
-                <KeyRound size={12} aria-hidden="true" />
-                <span>{loginPending ? '认证中…' : '凭证登录'}</span>
-              </button>
-              {sessionState.status === 'AUTHENTICATED' && (
-                <button
-                  type="button"
-                  className="btn"
-                  style={{ padding: '5px 7px', fontSize: 11.5 }}
-                  aria-label="退出登录并清除内存令牌"
-                  onClick={() => void handleDesktopSignOut()}
-                >
-                  <LogOut size={12} aria-hidden="true" />
-                </button>
-              )}
-            </div>
-          </form>
-
-          <div style={{ marginTop: 'auto', paddingTop: 12 }}>
-            <div className="rule" />
-            <small style={{ display: 'block', padding: '0 6px' }}>
-              Tauri 2 Native · macOS
-              <br />
-              <code>{isTauriRuntime() ? 'Native WKWebView + Rust' : 'Vite Web Preview'}</code>
-            </small>
-          </div>
-        </aside>
-
-        {/* Pane 3: Primary Stage */}
-        <main className="stage">
-          <header className="mast">
-            <div className="grow cut">
-              <strong>{currentMeta.label}</strong>
-              <span style={{ color: 'var(--mut)', marginLeft: 8, fontSize: 12.5 }}>
-                {SYNTHETIC_TENANT.activeProjectLabel} · {currentMeta.tag}
-              </span>
-            </div>
-
-            <div className="h" style={{ gap: 6, flex: 'none' }}>
-              {/* Item 102 C5: Always-visible & focusable re-login entry across ALL widths (including <= 1120px & focus-mode) */}
-              <button
-                type="button"
-                className={`btn${sessionState.status !== 'AUTHENTICATED' ? ' primary' : ''}`}
-                data-testid="masthead-auth-trigger"
-                aria-label={
-                  sessionState.status === 'AUTHENTICATED'
-                    ? `会话已认证（${sessionState.actor?.actorId ?? loginActorId}），点击管理或重新登录`
-                    : '服务端重新登录入口'
-                }
-                onClick={openReloginModal}
-              >
-                <KeyRound size={13} aria-hidden="true" />
-                <span>
-                  {sessionState.status === 'AUTHENTICATED'
-                    ? `${sessionState.actor?.actorId ?? loginActorId}`
-                    : '服务端重登'}
-                </span>
-              </button>
-
-              <button
-                type="button"
-                className="btn"
-                aria-label="打开快捷指令面板 Cmd+K"
-                onClick={() => setPaletteOpen(true)}
-              >
-                <Command size={13} aria-hidden="true" />
-                <span>快捷跳转</span>
-                <code style={{ fontSize: 11 }}>⌘K</code>
-              </button>
-
-              {/* Item 102 C6: System dark-mode following (prefers-color-scheme) + manual toggle */}
-              <button
-                type="button"
-                className="btn ghost"
-                data-testid="theme-toggle-btn"
-                data-theme-preference={themePreference}
-                data-resolved-theme={resolvedTheme}
-                aria-label={themeButtonLabel}
-                title={themeButtonLabel}
-                onClick={() =>
-                  setThemePreference((prev) =>
-                    cycleThemePreference(prev, resolvedTheme),
-                  )
-                }
-              >
-                {themePreference === 'system' ? (
-                  <Monitor size={15} aria-hidden="true" />
-                ) : resolvedTheme === 'dark' ? (
-                  <Sun size={15} aria-hidden="true" />
-                ) : (
-                  <Moon size={15} aria-hidden="true" />
-                )}
-              </button>
-
-              <button
-                type="button"
-                className="btn ghost"
-                aria-pressed={focusMode}
-                aria-label={focusMode ? '退出专注视图' : '进入专注视图'}
-                onClick={toggleFocusMode}
-              >
-                {focusMode ? (
-                  <>
-                    <Minimize2 size={14} aria-hidden="true" />
-                    <span>退出专注</span>
-                  </>
-                ) : (
-                  <>
-                    <Maximize2 size={14} aria-hidden="true" />
-                    <span>专注视图</span>
-                  </>
-                )}
-              </button>
-            </div>
-          </header>
-
-          {/* Backend Connectivity / Auth / Revoke Fail-Closed Strip */}
-          <div className="offline-strip" role="status">
-            <div className="h wrap" style={{ gap: 6 }}>
-              {backendStatus.reachable ? (
-                <Wifi size={13} aria-hidden="true" />
-              ) : (
-                <WifiOff size={13} aria-hidden="true" />
-              )}
-              <strong>
-                {backendStatus.reachable ? '在线主服务模式' : '主服务离线 · OFFLINE_UNAUTHENTICATED'}
-              </strong>
-              <span>{backendError ?? backendStatus.statusText}</span>
-            </div>
-            <div className="h" style={{ gap: 8, flex: 'none' }}>
-              <small style={{ color: 'inherit', whiteSpace: 'nowrap' }}>
-                认证：{sessionState.status} · 探测 {backendStatus.checkedAt}
-              </small>
-              {sessionState.status !== 'AUTHENTICATED' && (
-                <button
-                  type="button"
-                  className="btn"
-                  data-testid="strip-relogin-trigger"
-                  style={{ padding: '2px 8px', fontSize: 11 }}
-                  onClick={focusReloginEntry}
-                >
-                  立即重登
-                </button>
-              )}
-            </div>
-          </div>
-
-          {/* Independent scrollable workspace body (strictly inside stage, BELOW outer BYOS top bar) */}
-          <div className="stage-scroll" data-testid="desktop-stage-scroll">
-            {revokeError && (
-              <div
-                className="notice bad"
-                role="alert"
-                data-testid="revoke-error-alert"
-                style={{ margin: '10px 24px 0' }}
-              >
-                <ShieldAlert size={16} aria-hidden="true" style={{ flex: 'none', marginTop: 2 }} />
-                <div className="grow">
-                  <strong>{revokeError}</strong>
-                </div>
-                <button
-                  type="button"
-                  className="btn"
-                  style={{ padding: '3px 8px', fontSize: 11.5 }}
-                  onClick={() => setRevokeError(null)}
-                >
-                  关闭
-                </button>
-              </div>
-            )}
-
-            {authBanner && (
-              <div
-                className={`notice ${
-                  sessionState.status === 'AUTHENTICATED' ? 'good' : 'warn'
-                }`}
-                role="status"
-                data-testid="desktop-auth-banner"
-                style={{ margin: '10px 24px 0' }}
-              >
-                <div className="grow">{authBanner}</div>
-                <button
-                  type="button"
-                  className="btn"
-                  style={{ padding: '3px 8px', fontSize: 11.5 }}
-                  onClick={() => setAuthBanner(null)}
-                >
-                  知道了
-                </button>
-              </div>
-            )}
-
-            {/* Main Workspace Content */}
-            <div className="body">
-              <div className="between wrap" style={{ marginBottom: 10 }}>
-                <span className="caps">
-                  OpcOrbit Native Mac · V6 Quiet v4 · {currentMeta.tag}
-                </span>
-                <div className="h">
-                  <span className="chip tone-info">policyEpoch {policyEpoch}</span>
-                  <span className="chip tone-good">releaseEpoch {releaseEpoch}</span>
-                </div>
-              </div>
-
-              <h1 style={{ marginBottom: 14 }}>{currentMeta.label}</h1>
-
-              {activeSection === 'today' && (
-                <TodayPane onNavigate={setActiveSection} revokedCleared={revokedCleared} />
-              )}
-
-              {activeSection === 'opportunity' && (
-                <OpportunityPane
-                  releaseEpoch={releaseEpoch}
-                  revokedCleared={revokedCleared}
-                  onNavigate={setActiveSection}
-                />
-              )}
-
-              {activeSection === 'assignment' && (
-                <AssistantPane
-                  key={`${backendUrl}::${sessionState.actor?.actorId ?? 'anon'}::${sessionGen}`}
-                  executionMode={executionMode}
-                  channelGen={channelGen}
-                  channelSwitchBlocked={pendingMode !== null || switchingChannel}
-                  confirmedModeSwitch={confirmedModeSwitch}
-                  onConsumeConfirmedModeSwitch={(seq) => {
-                    setConfirmedModeSwitch((cur) =>
-                      cur && cur.seq === seq ? null : cur,
-                    );
-                  }}
-                  onSyncServerBinding={(binding) => {
-                    // P0-2: Sync authoritative server channel (e.g. N1X v3 from recovery GET)
-                    // directly into App state WITHOUT fabricating a user reauth confirmation!
-                    setPendingMode(null);
-                    setConfirmedModeSwitch(null);
-                    setExecutionMode(binding.executionMode);
-                  }}
-                  onRequestModeReauth={(targetMode) => {
-                    if (!switchingChannel) {
-                      setPendingMode(targetMode);
-                    }
-                  }}
-                  backendReachable={backendStatus.reachable}
-                  serverUrl={backendUrl}
-                  sessionToken={
-                    sessionState.origin === backendUrl
-                      ? sessionState.sessionToken
-                      : null
-                  }
-                  sessionOrigin={sessionState.origin}
-                  authStatus={
-                    sessionState.origin === backendUrl
-                      ? sessionState.status
-                      : 'UNAUTHENTICATED'
-                  }
-                  actorId={sessionState.actor?.actorId ?? null}
-                  onAuthInvalidated={handleAuthInvalidated}
-                />
-              )}
-
-              {activeSection === 'workboard' && (
-                <WorkboardPane
-                  runs={workboardRuns}
-                  policyEpoch={policyEpoch}
-                  releaseEpoch={releaseEpoch}
-                  revocationLog={revocationLog}
-                  authStatus={sessionState.status}
-                  revokePending={revokePending}
-                  revokeError={revokeError}
-                  onRevokeActive={handleRevokeClearAll}
-                  onRestoreSession={handleRestoreSession}
-                />
-              )}
-
-              {activeSection === 'inbox' && (
-                <InboxPane
-                  items={INITIAL_INBOX_ITEMS}
-                  revokedCleared={revokedCleared}
-                  onNavigate={setActiveSection}
-                />
-              )}
-
-              {activeSection === 'f04' && (
-                <F04ArtifactPanel
-                  currentReleaseEpoch={releaseEpoch}
-                  policyEpoch={policyEpoch}
-                  serverUrl={backendUrl}
-                  sessionToken={
-                    sessionState.origin === backendUrl
-                      ? sessionState.sessionToken
-                      : null
-                  }
-                  sessionOrigin={sessionState.origin}
-                  authStatus={
-                    sessionState.origin === backendUrl
-                      ? sessionState.status
-                      : 'UNAUTHENTICATED'
-                  }
-                  backendReachable={backendStatus.reachable}
-                  revokedCleared={revokedCleared}
-                  lastFocusRestored={lastFocusRestored}
-                  autoRunVerify={autoRunF04}
-                  onOpenCommandPalette={() => setPaletteOpen(true)}
-                  onVerificationUpdate={setF04StatusSummary}
-                  onAuthInvalidated={handleAuthInvalidated}
-                  onServerEpochAdvance={(nextEpoch) => {
-                    setReleaseEpoch((prev) => Math.max(prev, nextEpoch));
-                  }}
-                />
-              )}
-
-              {activeSection === 'f05' && (
-                <F05CapabilitiesPanel
-                  currentReleaseEpoch={releaseEpoch}
-                  autoRunProbes={autoRunF05}
-                />
-              )}
-            </div>
-          </div>
-
-          {/* Sticky Action Dock */}
-          <footer className="dock">
-            <div className="h wrap">
-              {revokedCleared ? (
-                <button
-                  type="button"
-                  className="btn primary"
-                  data-testid="dock-restore-session-btn"
-                  onClick={handleRestoreSession}
-                >
-                  重新登录验证并恢复视图
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  className="btn danger"
-                  disabled={revokePending}
-                  onClick={() => void handleRevokeClearAll()}
-                >
-                  {revokePending
-                    ? '正在调用 /control/v1/revoke…'
-                    : '执行 C01 撤权 (/control/v1/revoke)'}
-                </button>
-              )}
-              <button
-                type="button"
-                className="btn"
-                onClick={() => setActiveSection('f05')}
-              >
-                <ShieldCheck size={14} aria-hidden="true" />
-                <span>F05 能力审计</span>
-              </button>
-            </div>
+          ) : (
             <button
               type="button"
-              className="btn primary"
-              onClick={() => setActiveSection('f04')}
+              className="btn"
+              disabled={switchingChannel}
+              onClick={openReloginModal}
+              data-testid="strip-relogin-trigger"
             >
-              <Zap size={14} aria-hidden="true" />
-              <span>进入 F04 文件保存与重开核验</span>
+              <span>重新认证</span>
             </button>
-          </footer>
-        </main>
+          )}
 
-        {/* Pane 4: Right Inspector Pane */}
-        <aside className="side" aria-label="运行与安全护栏">
-          <div className="mast">运行与安全护栏</div>
-          <div className="pad stack" style={{ gap: 10 }}>
-            <div>
-              <div className="caps" style={{ marginBottom: 6 }}>
-                运行时与通道状态
-              </div>
-              <div className="detail">
-                <i>运行路径</i>
-                <code className="mono">{executionMode}</code>
-              </div>
-              <div className="detail">
-                <i>主服务</i>
-                <span className="cut">{backendUrl}</span>
-              </div>
-              <div className="detail">
-                <i>会话认证</i>
-                <span
-                  className={`chip ${
-                    sessionState.status === 'AUTHENTICATED'
-                      ? 'tone-good'
-                      : sessionState.status === 'OFFLINE_UNAUTHENTICATED'
-                        ? 'tone-bad'
-                        : 'tone-warn'
-                  }`}
-                >
-                  {sessionState.status === 'AUTHENTICATED'
-                    ? 'Bearer 已签名 (内存)'
-                    : sessionState.status}
-                </span>
-              </div>
-              <div className="detail">
-                <i>连接状态</i>
-                <span className={`chip ${backendStatus.reachable ? 'tone-good' : 'tone-warn'}`}>
-                  {backendStatus.reachable ? '在线已连通' : '主服务不可达'}
-                </span>
-              </div>
-              <div className="detail">
-                <i>权威纪元</i>
-                <code className="mono">
-                  policy={policyEpoch} / release={releaseEpoch}
-                </code>
+          <button
+            type="button"
+            className="btn danger"
+            disabled={revokePending}
+            onClick={() => void handleRevokeClearAll()}
+            data-testid="desktop-c01-revoke-btn"
+          >
+            <Zap size={13} aria-hidden="true" />
+            <span>{revokePending ? '撤权中…' : 'C01 撤权清屏'}</span>
+          </button>
+
+          <button
+            type="button"
+            className="btn"
+            onClick={cycleTheme}
+            data-testid="desktop-theme-cycle-btn"
+            title="切换外观主题（跟随系统 / 浅色 / 暗色）"
+          >
+            <ThemeIcon size={13} aria-hidden="true" />
+            <span>
+              {themePreference === 'system'
+                ? '跟随系统'
+                : resolvedTheme === 'dark'
+                  ? '暗色'
+                  : '浅色'}
+            </span>
+          </button>
+        </div>
+      </header>
+
+      {(revokeError || authBanner || cockpitHydrationError) && (
+        <div
+          className={`notice ${revokeError || cockpitHydrationError ? 'bad' : 'info'}`}
+          style={{ borderRadius: 0, padding: '6px 14px', flexShrink: 0 }}
+          role="status"
+          data-testid="desktop-status-banner"
+        >
+          <span className="grow">
+            {revokeError ?? cockpitHydrationError ?? authBanner}
+          </span>
+          <button
+            type="button"
+            className="btn ghost"
+            style={{ padding: '2px 6px' }}
+            onClick={() => {
+              setRevokeError(null);
+              setAuthBanner(null);
+              setCockpitHydrationError(null);
+            }}
+          >
+            <X size={12} aria-hidden="true" />
+          </button>
+        </div>
+      )}
+
+      {/* Main Workspace Shell (Zero static synthetic fallback panes) */}
+      <div className="orbit-shell">
+        <div
+          className="stage-scroll desktop-cockpit-stage"
+          data-testid="desktop-stage-scroll"
+        >
+          {bootstrapConfig && plane1Bootstrap ? (
+            <Plane1ThinHostApp
+              key={`${plane1Bootstrap.api_base_url}:${plane1RetryNonce}`}
+              config={bootstrapConfig}
+              sessionToken={plane1Bootstrap.session_token}
+              requestHumanConfirmToken={requestHumanConfirmToken}
+              showTopBanner={false}
+              theme={resolvedTheme}
+              onThemeChange={setThemePreference}
+              extraPaletteCommands={extraPaletteCommands}
+              composerDisabled={
+                switchingChannel || Boolean(channelSplitLockReason)
+              }
+              composerBlockedReason={
+                channelSplitLockReason ??
+                (switchingChannel
+                  ? '正在核验运行路径切换授权，已暂时冻结消息发送。'
+                  : null)
+              }
+              executionMode={executionMode}
+              onExecutionModeObserved={setExecutionMode}
+              onHydrationError={setCockpitHydrationError}
+            />
+          ) : (
+            <div
+              className="desktop-plane1-empty-state"
+              data-testid="desktop-plane1-offline-state"
+            >
+              <div className="tile" style={{ maxWidth: 560, width: '100%' }}>
+                <div className="h" style={{ marginBottom: 8 }}>
+                  <ShieldAlert size={18} aria-hidden="true" />
+                  <h2>
+                    {plane1Loading
+                      ? '正在安全拉起本地 Plane 1 运行时（127.0.0.1:0）…'
+                      : '本地 Plane 1 运行时未连通（零样例回退）'}
+                  </h2>
+                </div>
+                <p style={{ marginBottom: 12 }}>
+                  {plane1Loading
+                    ? 'Tauri Rust 后端正在通过带外 IPC 启动受控本机服务端并生成独立会话凭据，绝不向静态页面或 URL 注入令牌。'
+                    : (plane1Error ??
+                      '未能获取本地 Plane 1 运行时引导信息；桌面壳严格禁止回退至离线样例卡片或断线合成助手对话。')}
+                </p>
+                <div className="h wrap" style={{ gap: 8 }}>
+                  <button
+                    type="button"
+                    className="btn primary"
+                    onClick={() => setPlane1RetryNonce((n) => n + 1)}
+                    data-testid="desktop-retry-bootstrap-btn"
+                  >
+                    <RefreshCw size={13} aria-hidden="true" />
+                    <span>重新拉起本地运行时</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => setActiveDrawer('f04')}
+                  >
+                    <FileCheck2 size={13} aria-hidden="true" />
+                    <span>打开 F04 交付核验</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => setActiveDrawer('f05')}
+                  >
+                    <ShieldCheck size={13} aria-hidden="true" />
+                    <span>打开 F05 能力审计</span>
+                  </button>
+                </div>
               </div>
             </div>
-
-            <div className="rule" />
-
-            <div>
-              <div className="caps" style={{ marginBottom: 6 }}>
-                F04 / F05 桌面安全状态
-              </div>
-              <div className="detail">
-                <i>F04 核验</i>
-                <span>{f04StatusSummary}</span>
-              </div>
-              <div className="detail">
-                <i>F05 权限</i>
-                <span className="chip tone-good">0 Shell / 0 无限制 FS</span>
-              </div>
-              <div className="detail">
-                <i>控制面</i>
-                <span>/control/v1/revoke (独立端口)</span>
-              </div>
-              <div className="detail">
-                <i>外发拦截</i>
-                <span className="chip tone-warn">内部自用禁止对外客户交付</span>
-              </div>
-            </div>
-
-            <div className="rule" />
-
-            <div className="notice soft" style={{ flexDirection: 'column', gap: 5 }}>
-              <strong>快捷键与焦点恢复（US-004）</strong>
-              <small>
-                • <code>⌘K</code> 打开快捷跳转，<code>Esc</code> 关闭并恢复原控件焦点
-              </small>
-              <small>
-                • <code>⌘1–⌘7</code> 快速切换 7 个核心工作区视图
-              </small>
-              <small>
-                • 切换运行路径必须通过显式再授权对话框确认，严禁静默切换
-              </small>
-            </div>
-          </div>
-        </aside>
+          )}
+        </div>
       </div>
 
-      {/* Item 102 C5: Accessible Re-Login Modal for <= 1120px narrow windows & focus-mode */}
-      {reloginModalOpen && (
-        <div
-          className="modal-backdrop"
-          role="dialog"
-          aria-modal="true"
-          aria-label="服务端真实凭证登录 (Bearer)"
-          data-testid="relogin-modal"
-          onClick={(e) => {
-            if (e.target === e.currentTarget) closeReloginModal();
-          }}
-        >
-          <div className="modal-card stack">
-            <div className="between">
-              <div className="h">
-                <KeyRound size={15} aria-hidden="true" />
-                <strong>服务端真实登录 / 重新验证会话 (Bearer)</strong>
-              </div>
-              <button
-                type="button"
-                className="btn ghost"
-                aria-label="关闭服务端登录弹窗"
-                onClick={closeReloginModal}
-              >
-                <X size={15} aria-hidden="true" />
-              </button>
+        {switchingChannel && (
+          <div
+            className="desktop-freeze-overlay"
+            role="status"
+            aria-live="assertive"
+            data-testid="channel-switch-freeze-overlay"
+          >
+            <div className="tile" style={{ padding: '12px 18px' }}>
+              正在核验运行路径切换授权，已暂时冻结消息发送…
             </div>
+          </div>
+        )}
 
-            <form
-              className="stack"
-              style={{ gap: 10 }}
-              onSubmit={(e) => void handleDesktopSignIn(e)}
-            >
-              <div className="stack" style={{ gap: 4 }}>
-                <label htmlFor="relogin-modal-backend" style={{ fontSize: 12, fontWeight: 560 }}>
-                  主服务地址（切换将立即清空旧源 Bearer 令牌）
-                </label>
-                <select
-                  id="relogin-modal-backend"
-                  aria-label="弹窗主服务地址预设"
-                  className="select"
-                  value={backendUrl}
-                  onChange={(e) => handleBackendUrlChange(e.target.value)}
+        {/* Wave 0 F04 / F05 Slide-Over Governance Drawer (strictly confined below top-governance-bar) */}
+        {activeDrawer !== 'none' && (
+          <div
+            className="desktop-overlay-backdrop"
+            role="dialog"
+            aria-modal="true"
+            aria-label={
+              activeDrawer === 'f04'
+                ? 'F04 不可变工件纪元校验抽屉'
+                : 'F05 Tauri 最小能力审计抽屉'
+            }
+            data-testid={`desktop-drawer-${activeDrawer}`}
+          >
+            <div className="desktop-overlay-drawer">
+              <div className="desktop-overlay-header">
+                <div>
+                  <strong>
+                    {activeDrawer === 'f04'
+                      ? 'F04 不可变工件纪元校验（Wave 0 验真保留）'
+                      : 'F05 Tauri 2 最小能力与 CSP 审计'}
+                  </strong>
+                  <div style={{ fontSize: 11.5, color: 'var(--mut)' }}>
+                    {activeDrawer === 'f04'
+                      ? f04StatusSummary
+                      : '零 shell/fs 插件 · 最小窗口与命令白名单'}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => setActiveDrawer('none')}
+                  data-testid="desktop-close-governance-drawer-btn"
                 >
-                  {ALLOWED_BACKEND_PRESETS.map((preset) => (
-                    <option key={preset.url} value={preset.url}>
-                      {preset.label}
-                    </option>
-                  ))}
-                </select>
+                  <X size={13} aria-hidden="true" />
+                  <span>关闭</span>
+                </button>
               </div>
+              <div className="desktop-overlay-body">
+                {activeDrawer === 'f04' ? (
+                  <F04ArtifactPanel
+                    currentReleaseEpoch={releaseEpoch}
+                    policyEpoch={policyEpoch}
+                    serverUrl={activeOrigin}
+                    sessionToken={sessionState.sessionToken}
+                    sessionOrigin={sessionState.origin}
+                    authStatus={sessionState.status}
+                    backendReachable={backendStatus.reachable}
+                    revokedCleared={revokedCleared}
+                    lastFocusRestored={lastFocusRestored}
+                    autoRunVerify={autoRunF04}
+                    onOpenCommandPalette={openCommandPaletteModal}
+                    onVerificationUpdate={setF04StatusSummary}
+                    onAuthInvalidated={(reason) => {
+                      invalidateControlPlaneSession(reason);
+                    }}
+                    onServerEpochAdvance={(nextEpoch) => {
+                      setReleaseEpoch((prev) => Math.max(prev, nextEpoch));
+                    }}
+                  />
+                ) : (
+                  <F05CapabilitiesPanel
+                    currentReleaseEpoch={releaseEpoch}
+                    autoRunProbes={autoRunF05}
+                  />
+                )}
+              </div>
+            </div>
+          </div>
+        )}
 
-              <div className="stack" style={{ gap: 4 }}>
-                <label htmlFor="relogin-modal-actor" style={{ fontSize: 12, fontWeight: 560 }}>
-                  登录身份
-                </label>
-                <select
-                  id="relogin-modal-actor"
-                  aria-label="弹窗登录身份"
-                  className="select"
-                  value={loginActorId}
-                  onChange={(e) => setLoginActorId(e.target.value)}
-                  disabled={loginPending}
+        {/* P2-04: Accessible Desktop Quick Command Palette Modal (preserves mounted F04 drawer & restores focus on Esc) */}
+        {commandPaletteOpen && (
+          <div
+            className="desktop-overlay-backdrop desktop-modal-backdrop"
+            role="dialog"
+            aria-modal="true"
+            aria-label="桌面快捷命令面板（Cmd+K）"
+            data-testid="desktop-command-palette-modal"
+          >
+            <div className="desktop-modal-card">
+              <div className="desktop-overlay-header">
+                <strong>快捷命令面板（按 Esc 恢复原焦点）</strong>
+                <button
+                  ref={commandPaletteCloseBtnRef}
+                  type="button"
+                  className="btn ghost"
+                  onClick={closeCommandPaletteModal}
+                  data-testid="desktop-command-palette-close-btn"
                 >
-                  <option value="approver_a">approver_a · 负责人甲</option>
-                  <option value="reviewer_b">reviewer_b · 复核人乙</option>
-                  <option value="single_sme_owner">single_sme_owner · 单人老板丁</option>
-                </select>
+                  <X size={14} aria-hidden="true" />
+                </button>
               </div>
-
-              <div className="stack" style={{ gap: 4 }}>
-                <label htmlFor="relogin-modal-passcode" style={{ fontSize: 12, fontWeight: 560 }}>
-                  服务端凭证口令
-                </label>
+              <div className="stack" style={{ padding: 14, gap: 8 }}>
                 <input
-                  id="relogin-modal-passcode"
-                  ref={modalPasscodeInputRef}
-                  data-testid="relogin-modal-passcode-input"
-                  type="password"
-                  aria-label="弹窗服务端登录口令"
+                  ref={commandPaletteInputRef}
+                  type="text"
                   className="input"
-                  placeholder="输入服务端凭证口令…"
-                  value={loginPasscode}
-                  onChange={(e) => setLoginPasscode(e.target.value)}
-                  disabled={loginPending}
-                  autoComplete="off"
+                  aria-label="搜索桌面快捷命令"
+                  placeholder="筛选桌面治理与快捷命令…（按 Esc 关闭并恢复焦点）"
+                  value={commandPaletteFilter}
+                  onChange={(e) => setCommandPaletteFilter(e.target.value)}
+                  data-testid="desktop-command-palette-input"
                 />
-              </div>
-
-              <div className="between wrap" style={{ gap: 8 }}>
-                <span
-                  className={`chip ${
-                    sessionState.status === 'AUTHENTICATED'
-                      ? 'tone-good'
-                      : sessionState.status === 'OFFLINE_UNAUTHENTICATED'
-                        ? 'tone-bad'
-                        : 'tone-warn'
-                  }`}
-                >
-                  当前状态：{sessionState.status}
-                </span>
-                <div className="h" style={{ gap: 6 }}>
-                  {sessionState.status === 'AUTHENTICATED' && (
+                {extraPaletteCommands
+                  .filter(
+                    (cmd) =>
+                      !commandPaletteFilter.trim() ||
+                      cmd.label
+                        .toLowerCase()
+                        .includes(commandPaletteFilter.trim().toLowerCase()),
+                  )
+                  .map((cmd) => (
                     <button
+                      key={cmd.id}
                       type="button"
-                      className="btn danger"
-                      onClick={() => void handleDesktopSignOut()}
+                      className="btn"
+                      style={{ justifyContent: 'space-between', width: '100%' }}
+                      onClick={() => {
+                        closeCommandPaletteModal();
+                        cmd.onRun();
+                      }}
                     >
-                      <LogOut size={13} aria-hidden="true" />
-                      <span>退出并清除令牌</span>
+                      <span>{cmd.label}</span>
+                      {cmd.description && (
+                        <small style={{ color: 'var(--mut)' }}>
+                          {cmd.description}
+                        </small>
+                      )}
                     </button>
+                  ))}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Narrow-Window Safe Re-Login Modal (Item 102 C5) */}
+        {reloginModalOpen && (
+          <div
+            className="desktop-overlay-backdrop desktop-modal-backdrop"
+            role="dialog"
+            aria-modal="true"
+            aria-label="控制面会话重新认证"
+            data-testid="desktop-relogin-modal"
+          >
+            <div className="desktop-modal-card">
+              <div className="desktop-overlay-header">
+                <strong>控制面会话认证 / F04 工件核验绑定</strong>
+                <button
+                  type="button"
+                  className="btn ghost"
+                  onClick={closeReloginModal}
+                >
+                  <X size={14} aria-hidden="true" />
+                </button>
+              </div>
+              <form
+                className="stack"
+                style={{ padding: 16 }}
+                onSubmit={(e) => void handleDesktopSignIn(e)}
+              >
+                <label className="stack" style={{ gap: 4 }}>
+                  <span className="caps">
+                    控制面后端地址（原生 CSP 仅允许本机回环 http://127.0.0.1 / http://localhost）
+                  </span>
+                  <input
+                    className="input"
+                    disabled={switchingChannel}
+                    value={backendUrlDraft}
+                    onChange={(e) => handleBackendUrlChange(e.target.value)}
+                  />
+                  {backendError && (
+                    <small style={{ color: 'var(--bad)' }}>{backendError}</small>
                   )}
+                  <small>{backendStatus.statusText}</small>
+                </label>
+
+                <label className="stack" style={{ gap: 4 }}>
+                  <span className="caps">操作员 ID</span>
+                  <input
+                    className="input"
+                    value={loginActorId}
+                    onChange={(e) => setLoginActorId(e.target.value)}
+                  />
+                </label>
+
+                <label className="stack" style={{ gap: 4 }}>
+                  <span className="caps">认证口令（仅内存使用，切源自动清空）</span>
+                  <input
+                    ref={modalPasscodeInputRef}
+                    type="password"
+                    className="input"
+                    value={loginPasscode}
+                    onChange={(e) => setLoginPasscode(e.target.value)}
+                    placeholder="输入控制面认证口令"
+                  />
+                </label>
+
+                <div className="h" style={{ justifyContent: 'flex-end', gap: 8 }}>
                   <button
                     type="button"
                     className="btn"
@@ -1533,29 +2018,16 @@ export function App() {
                   <button
                     type="submit"
                     className="btn primary"
-                    data-testid="relogin-modal-submit"
-                    disabled={loginPending}
+                    disabled={loginPending || switchingChannel || revokePending}
                   >
-                    <KeyRound size={13} aria-hidden="true" />
-                    <span>{loginPending ? '认证中…' : '凭证登录'}</span>
+                    {loginPending ? '认证中…' : '签名认证'}
                   </button>
                 </div>
-              </div>
-            </form>
+              </form>
+            </div>
           </div>
-        </div>
-      )}
-
-      {/* Cmd+K Command Palette with Focus Restoration */}
-      <CommandPaletteModal
-        open={paletteOpen}
-        items={PALETTE_ITEMS}
-        onSelect={(sec) => setActiveSection(sec)}
-        onClose={(restored) => {
-          setPaletteOpen(false);
-          setLastFocusRestored(`关闭 Cmd+K -> 恢复至「${restored}」`);
-        }}
-      />
+        )}
+      </div>
     </div>
   );
 }

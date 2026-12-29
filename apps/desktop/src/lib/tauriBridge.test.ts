@@ -28,13 +28,14 @@ describe('OpcOrbit Desktop F04/F05 bridge & governance guards', () => {
     );
   });
 
-  it('allows only loopback and approved HTTPS backend URLs (F05)', () => {
+  it('allows only loopback HTTP backend URLs aligned with converged loopback-only CSP (F05 / P2-03)', () => {
     expect(validateBackendUrl('http://127.0.0.1:3000').ok).toBe(true);
-    expect(validateBackendUrl('http://127.0.0.1:3195').ok).toBe(true);
-    expect(validateBackendUrl('https://harness.lan.internal:3000').ok).toBe(true);
+    expect(validateBackendUrl('http://127.0.0.1:3195/').ok).toBe(true);
+    expect(validateBackendUrl('http://localhost:3000/').ok).toBe(true);
+    expect(validateBackendUrl('https://harness.lan.internal:3000').ok).toBe(false);
     expect(validateBackendUrl('http://harness.lan.internal:3000').ok).toBe(false);
-    expect(validateBackendUrl('https://198.51.100.10:3000', ['198.51.100.10']).ok).toBe(true);
-    expect(validateBackendUrl('http://198.51.100.10:3000', ['198.51.100.10']).ok).toBe(false);
+    expect(validateBackendUrl('https://198.51.100.10:3000').ok).toBe(false);
+    expect(validateBackendUrl('http://198.51.100.10:3000').ok).toBe(false);
     expect(validateBackendUrl('https://evil.example.com').ok).toBe(false);
     expect(validateBackendUrl('javascript:alert(1)').ok).toBe(false);
   });
@@ -119,14 +120,26 @@ describe('OpcOrbit Desktop F04/F05 bridge & governance guards', () => {
     expect(authorizedHits.some((item) => item.projectId === 'proj_synth_pilot_b')).toBe(false);
   });
 
-  it('enforces converged tight CSP with no wildcard, no unsafe-eval, and loopback/LAN connect-src only (P1-11)', () => {
+  it('enforces converged tight loopback-only CSP with blob screenshots, no broad https: exfiltration, no global wildcard, and no unsafe-eval/unsafe-inline (P1-11)', () => {
     expect(CONVERGED_DESKTOP_CSP).toContain("default-src 'self'");
     expect(CONVERGED_DESKTOP_CSP).toContain("script-src 'self'");
+    expect(CONVERGED_DESKTOP_CSP).toContain("img-src 'self' blob:");
     expect(CONVERGED_DESKTOP_CSP).toContain("object-src 'none'");
-    expect(CONVERGED_DESKTOP_CSP).not.toContain('*');
     expect(CONVERGED_DESKTOP_CSP).not.toContain('unsafe-eval');
     expect(CONVERGED_DESKTOP_CSP).not.toContain('unsafe-inline');
-    expect(CONVERGED_DESKTOP_CSP).toContain('connect-src');
-    expect(CONVERGED_DESKTOP_CSP).toContain('http://127.0.0.1:3000');
+    expect(CONVERGED_DESKTOP_CSP).toContain(
+      "connect-src 'self' http://127.0.0.1:* http://localhost:*;",
+    );
+    expect(CONVERGED_DESKTOP_CSP).not.toContain('https:');
+    // Strictly forbid any wildcard outside loopback connect-src port tokens
+    for (const directive of CONVERGED_DESKTOP_CSP.split(';').map((d) => d.trim()).filter(Boolean)) {
+      const [name, ...tokens] = directive.split(/\s+/);
+      for (const token of tokens) {
+        if (token.includes('*')) {
+          expect(name).toBe('connect-src');
+          expect(['http://127.0.0.1:*', 'http://localhost:*']).toContain(token);
+        }
+      }
+    }
   });
 });

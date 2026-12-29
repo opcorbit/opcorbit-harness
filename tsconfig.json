@@ -15,6 +15,7 @@
     "esModuleInterop": true,
     "module": "esnext",
     "moduleResolution": "bundler",
+    "allowImportingTsExtensions": true,
     "resolveJsonModule": true,
     "isolatedModules": true,
     "jsx": "react-jsx",
@@ -39,6 +40,21 @@
       ],
       "@/*": [
         "./src/*"
+      ],
+      "@opcorbit/plane1-cockpit-ui": [
+        "./packages/plane1-cockpit-ui/src/index.ts"
+      ],
+      "@opcorbit/plane1-cockpit-ui/styles.css": [
+        "./packages/plane1-cockpit-ui/src/styles/plane1-cockpit.css"
+      ],
+      "@opcorbit/plane1-cockpit-runtime/host": [
+        "./packages/plane1-cockpit-runtime/src/host-app.tsx"
+      ],
+      "@opcorbit/plane1-cockpit-runtime/adapter": [
+        "./packages/plane1-cockpit-runtime/src/http-cockpit-adapter.ts"
+      ],
+      "@opcorbit/plane1-cockpit-runtime/client-types": [
+        "./packages/plane1-cockpit-runtime/src/client-types.ts"
       ]
     }
   },

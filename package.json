@@ -16,6 +16,8 @@
     "start": "node scripts/start-serving.mjs",
     "start:byos-local": "node scripts/start-byos-local.mjs",
     "typecheck": "tsc --noEmit",
+    "typecheck:commercial": "tsc -p tsconfig.commercial.json --noEmit",
+    "verify:commercial-isolation": "node scripts/verify-commercial-isolation.mjs",
     "test": "vitest run",
     "test:contracts": "vitest run tests/contracts",
     "test:e2e": "playwright test",

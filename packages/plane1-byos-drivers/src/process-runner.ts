@@ -1,0 +1,623 @@
+import { spawn, type ChildProcess } from 'node:child_process';
+import { ByosDriverError } from './errors';
+import type {
+  ByosDriverId,
+  ProcessGroupController,
+  ProcessGroupHandle,
+  SessionFence,
+} from './types';
+
+export const EXPLICITLY_STRIPPED_ENV_KEYS = Object.freeze([
+  'OPENAI_API_KEY',
+  'OPENAI_BASE_URL',
+  'OPENAI_ORG_ID',
+  'ANTHROPIC_API_KEY',
+  'ANTHROPIC_AUTH_TOKEN',
+  'GEMINI_API_KEY',
+  'GOOGLE_API_KEY',
+  'GOOGLE_GENERATIVE_AI_API_KEY',
+  'XAI_API_KEY',
+  'GROK_API_KEY',
+  'OPENROUTER_API_KEY',
+  'AZURE_OPENAI_API_KEY',
+  'OPCORBIT_BYOK_API_KEY',
+  'OPCORBIT_AUTH_SECRET',
+  'OPCORBIT_CONTROL_TOKEN',
+  'OPCORBIT_CONTROL_DATABASE_URL',
+  'DATABASE_URL',
+  'DATABASE_URL_TEST',
+  'CONTROL_DATABASE_URL',
+  'PGPASSWORD',
+  'PGUSER',
+  'PGHOST',
+  'PGPORT',
+  'PGDATABASE',
+  'PGPASSFILE',
+  'AWS_ACCESS_KEY_ID',
+  'AWS_SECRET_ACCESS_KEY',
+  'AWS_SESSION_TOKEN',
+] as const);
+
+const SAFE_PASSTHROUGH_ENV_KEYS = new Set<string>([
+  'PATH',
+  'HOME',
+  'USER',
+  'LOGNAME',
+  'SHELL',
+  'LANG',
+  'LC_ALL',
+  'LC_CTYPE',
+  'TERM',
+  'COLORTERM',
+  'TZ',
+  'TMPDIR',
+  'TEMP',
+  'TMP',
+  'XDG_CONFIG_HOME',
+  'XDG_CACHE_HOME',
+  'XDG_DATA_HOME',
+  'XDG_STATE_HOME',
+  'CODEX_HOME',
+  'HTTP_PROXY',
+  'HTTPS_PROXY',
+  'NO_PROXY',
+  'ALL_PROXY',
+  'http_proxy',
+  'https_proxy',
+  'no_proxy',
+  'all_proxy',
+]);
+
+const SENSITIVE_KEY_PATTERN =
+  /(API_KEY|SECRET|TOKEN|PASSWORD|PASSWD|CREDENTIAL|PRIVATE_KEY|^PG[A-Z_]*$|^DATABASE_|^CONTROL_DATABASE_|^OPCORBIT_)/i;
+
+const EXPLICIT_STRIP_SET = new Set<string>(EXPLICITLY_STRIPPED_ENV_KEYS);
+
+export function assertNoNulBytes(
+  value: string,
+  label: string,
+  driverId?: ByosDriverId,
+): void {
+  if (value.includes('\u0000')) {
+    throw new ByosDriverError(
+      'ERR_INVALID_INPUT_NUL_BYTE',
+      `Invalid ${label}: NUL character (\\u0000) is strictly forbidden`,
+      {
+        driverId,
+        httpStatus: 422,
+        details: { label },
+      },
+    );
+  }
+}
+
+/**
+ * Scrubs sensitive API keys / DB credentials from child process env so BYOS subscription
+ * CLIs cannot silently switch to paid API billing or read host secrets.
+ */
+export function scrubDriverEnvironment(
+  sourceEnv: Readonly<Record<string, string | undefined>> = process.env,
+  extraSafeEnv?: Readonly<Record<string, string>>,
+): { env: Record<string, string>; strippedKeys: string[] } {
+  const env: Record<string, string> = {};
+  const stripped = new Set<string>();
+
+  for (const [key, val] of Object.entries(sourceEnv)) {
+    if (val === undefined) continue;
+    if (EXPLICIT_STRIP_SET.has(key) || SENSITIVE_KEY_PATTERN.test(key)) {
+      stripped.add(key);
+      continue;
+    }
+    if (SAFE_PASSTHROUGH_ENV_KEYS.has(key)) {
+      env[key] = val;
+    }
+  }
+
+  if (extraSafeEnv) {
+    for (const [key, val] of Object.entries(extraSafeEnv)) {
+      if (EXPLICIT_STRIP_SET.has(key) || SENSITIVE_KEY_PATTERN.test(key)) {
+        throw new ByosDriverError(
+          'ERR_CHANNEL_POLICY_DENIED',
+          `Refusing to inject sensitive env key "${key}" into BYOS child process`,
+          { httpStatus: 403 },
+        );
+      }
+      env[key] = val;
+    }
+  }
+
+  return {
+    env,
+    strippedKeys: Array.from(stripped).sort(),
+  };
+}
+
+function sendProcessGroupSignal(pgid: number, signal: NodeJS.Signals): boolean {
+  if (!Number.isInteger(pgid) || pgid <= 0) return false;
+  try {
+    if (process.platform !== 'win32') {
+      process.kill(-pgid, signal);
+    } else {
+      process.kill(pgid, signal);
+    }
+    return true;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === 'ESRCH') return false;
+    try {
+      process.kill(pgid, signal);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+}
+
+function isProcessGroupAlive(pgid: number): boolean {
+  if (!Number.isInteger(pgid) || pgid <= 0) return false;
+  try {
+    if (process.platform !== 'win32') {
+      process.kill(-pgid, 0);
+    } else {
+      process.kill(pgid, 0);
+    }
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException)?.code !== 'ESRCH';
+  }
+}
+
+async function terminateProcessGroupWithGrace(
+  pgid: number,
+  signal: NodeJS.Signals = 'SIGTERM',
+  graceMs = 150,
+): Promise<void> {
+  if (!isProcessGroupAlive(pgid)) return;
+  sendProcessGroupSignal(pgid, signal);
+
+  const deadline = Date.now() + Math.max(20, graceMs);
+  while (Date.now() < deadline) {
+    if (!isProcessGroupAlive(pgid)) return;
+    await new Promise((resolve) => setTimeout(resolve, 15));
+  }
+
+  if (isProcessGroupAlive(pgid)) {
+    sendProcessGroupSignal(pgid, 'SIGKILL');
+  }
+}
+
+/**
+ * Default POSIX process-group controller used when `packages/plane1-runtime-guard`
+ * does not inject a custom `ProcessGroupController`.
+ */
+export class DefaultProcessGroupController implements ProcessGroupController {
+  private readonly handlesByRunId = new Map<string, ProcessGroupHandle>();
+
+  registerProcess(params: {
+    readonly pid: number;
+    readonly pgid: number;
+    readonly driverId: ByosDriverId;
+    readonly runId: string;
+    readonly sessionId?: string;
+  }): ProcessGroupHandle {
+    const handle: ProcessGroupHandle = {
+      pid: params.pid,
+      pgid: params.pgid,
+      driverId: params.driverId,
+      runId: params.runId,
+      terminate: async (signal = 'SIGTERM', graceMs = 150) => {
+        try {
+          await terminateProcessGroupWithGrace(params.pgid, signal, graceMs);
+        } finally {
+          this.handlesByRunId.delete(params.runId);
+        }
+      },
+    };
+    this.handlesByRunId.set(params.runId, handle);
+    return handle;
+  }
+
+  async terminateRun(runId: string, _reason: string): Promise<void> {
+    const handle = this.handlesByRunId.get(runId);
+    if (!handle) return;
+    await handle.terminate('SIGTERM', 150);
+  }
+
+  async terminateAll(_reason: string): Promise<void> {
+    const handles = Array.from(this.handlesByRunId.values());
+    await Promise.all(handles.map((h) => h.terminate('SIGTERM', 150)));
+  }
+
+  getActiveCount(): number {
+    return this.handlesByRunId.size;
+  }
+}
+
+export interface BinaryProbeResult {
+  readonly available: boolean;
+  readonly exitCode: number | null;
+  readonly stdout: string;
+  readonly stderr: string;
+  readonly errorMessage: string | null;
+}
+
+/**
+ * Executes a real read-only `<binary> --version` probe with `shell: false`,
+ * scrubbed environment, bounded output, and hard timeout.
+ */
+export async function probeBinaryVersion(params: {
+  readonly driverId: ByosDriverId;
+  readonly binaryPath: string;
+  readonly args?: readonly string[];
+  readonly timeoutMs?: number;
+  readonly sourceEnv?: Readonly<Record<string, string | undefined>>;
+}): Promise<BinaryProbeResult> {
+  assertNoNulBytes(params.binaryPath, 'binaryPath', params.driverId);
+  const args = params.args ? [...params.args] : ['--version'];
+  for (const arg of args) {
+    assertNoNulBytes(arg, 'probe arg', params.driverId);
+  }
+  const timeoutMs = params.timeoutMs ?? 5_000;
+  const { env } = scrubDriverEnvironment(params.sourceEnv ?? process.env);
+
+  return new Promise<BinaryProbeResult>((resolve) => {
+    let settled = false;
+    let stdout = '';
+    let stderr = '';
+    const maxBytes = 32 * 1024;
+    let child: ChildProcess;
+
+    try {
+      child = spawn(params.binaryPath, args, {
+        shell: false,
+        detached: process.platform !== 'win32',
+        stdio: ['ignore', 'pipe', 'pipe'],
+        env,
+      });
+    } catch (err) {
+      resolve({
+        available: false,
+        exitCode: null,
+        stdout: '',
+        stderr: '',
+        errorMessage: err instanceof Error ? err.message : String(err),
+      });
+      return;
+    }
+
+    const pgid = child.pid ?? 0;
+    const finish = (result: BinaryProbeResult) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(result);
+    };
+
+    const timer = setTimeout(() => {
+      if (pgid > 0) {
+        void terminateProcessGroupWithGrace(pgid, 'SIGTERM', 100);
+      }
+      finish({
+        available: false,
+        exitCode: null,
+        stdout,
+        stderr,
+        errorMessage: `Version probe timed out after ${timeoutMs}ms`,
+      });
+    }, timeoutMs);
+    timer.unref();
+
+    child.stdout?.on('data', (chunk: Buffer) => {
+      if (stdout.length < maxBytes) {
+        stdout += chunk.toString('utf8').slice(0, maxBytes - stdout.length);
+      }
+    });
+    child.stderr?.on('data', (chunk: Buffer) => {
+      if (stderr.length < maxBytes) {
+        stderr += chunk.toString('utf8').slice(0, maxBytes - stderr.length);
+      }
+    });
+
+    child.once('error', (err) => {
+      finish({
+        available: false,
+        exitCode: null,
+        stdout,
+        stderr,
+        errorMessage: err.message,
+      });
+    });
+
+    child.once('close', (code) => {
+      finish({
+        available: code === 0,
+        exitCode: code,
+        stdout,
+        stderr,
+        errorMessage: code === 0 ? null : `Exited with code ${String(code)}`,
+      });
+    });
+  });
+}
+
+export function assertSessionFenceActive(
+  driverId: ByosDriverId,
+  sessionFence?: SessionFence,
+): void {
+  if (!sessionFence) return;
+  const snapshot = sessionFence.checkSync();
+  if (snapshot.revoked || snapshot.heartbeatExpired) {
+    throw new ByosDriverError(
+      'ERR_SESSION_FENCE_REVOKED',
+      `Session fence "${sessionFence.fenceId}" blocked "${driverId}": ${
+        snapshot.heartbeatExpired
+          ? 'control_heartbeat_expired'
+          : snapshot.reason ?? 'revoked'
+      }`,
+      {
+        driverId,
+        httpStatus: 409,
+        details: {
+          fenceId: sessionFence.fenceId,
+          sessionId: snapshot.sessionId,
+          fenceEpoch: snapshot.fenceEpoch,
+          heartbeatExpired: Boolean(snapshot.heartbeatExpired),
+        },
+      },
+    );
+  }
+}
+
+/**
+ * Push-to-pull async queue that exposes a clean `AsyncIterable<T>` with deterministic
+ * backpressure-safe ordering, error propagation, and consumer-abort cleanup.
+ */
+export class AsyncEventQueue<T> implements AsyncIterable<T> {
+  private readonly items: T[] = [];
+  private readonly waiters: Array<{
+    resolve: (result: IteratorResult<T>) => void;
+    reject: (err: unknown) => void;
+  }> = [];
+  private ended = false;
+  private failure: unknown = undefined;
+  private hasFailure = false;
+  private readonly onConsumerClose?: () => void | Promise<void>;
+
+  constructor(onConsumerClose?: () => void | Promise<void>) {
+    this.onConsumerClose = onConsumerClose;
+  }
+
+  push(item: T): void {
+    if (this.ended) return;
+    const waiter = this.waiters.shift();
+    if (waiter) {
+      waiter.resolve({ value: item, done: false });
+    } else {
+      this.items.push(item);
+    }
+  }
+
+  end(): void {
+    if (this.ended) return;
+    this.ended = true;
+    while (this.waiters.length > 0) {
+      const waiter = this.waiters.shift()!;
+      waiter.resolve({ value: undefined as unknown as T, done: true });
+    }
+  }
+
+  fail(err: unknown): void {
+    if (this.ended) return;
+    this.ended = true;
+    this.hasFailure = true;
+    this.failure = err;
+    while (this.waiters.length > 0) {
+      const waiter = this.waiters.shift()!;
+      waiter.reject(err);
+    }
+  }
+
+  [Symbol.asyncIterator](): AsyncIterator<T> {
+    return {
+      next: (): Promise<IteratorResult<T>> => {
+        if (this.items.length > 0) {
+          const value = this.items.shift()!;
+          return Promise.resolve({ value, done: false });
+        }
+        if (this.hasFailure) {
+          const err = this.failure;
+          this.hasFailure = false;
+          this.failure = undefined;
+          return Promise.reject(err);
+        }
+        if (this.ended) {
+          return Promise.resolve({ value: undefined as unknown as T, done: true });
+        }
+        return new Promise<IteratorResult<T>>((resolve, reject) => {
+          this.waiters.push({ resolve, reject });
+        });
+      },
+      return: async (): Promise<IteratorResult<T>> => {
+        this.ended = true;
+        if (this.onConsumerClose) {
+          await this.onConsumerClose();
+        }
+        return { value: undefined as unknown as T, done: true };
+      },
+    };
+  }
+}
+
+export interface ManagedRunRegistration {
+  readonly runId: string;
+  readonly abort: (reason: string) => Promise<void>;
+}
+
+/**
+ * Spawns a real child process (`shell: false`, isolated POSIX process group) wired to
+ * timeout, AbortSignal, SessionFence, and ProcessGroupController.
+ */
+export function spawnManagedSubprocess(params: {
+  readonly driverId: ByosDriverId;
+  readonly runId: string;
+  readonly binaryPath: string;
+  readonly args: readonly string[];
+  readonly cwd: string;
+  readonly env: Record<string, string>;
+  readonly sessionId?: string;
+  readonly timeoutMs: number;
+  readonly abortSignal?: AbortSignal;
+  readonly sessionFence?: SessionFence;
+  readonly processGroupController: ProcessGroupController;
+  readonly onBeforeTerminate?: (reason: string) => void;
+  readonly onFatalInterrupt: (error: ByosDriverError) => void;
+}): {
+  readonly child: ChildProcess;
+  readonly startedAtMs: number;
+  readonly terminate: (reason: string) => Promise<void>;
+  readonly cleanup: () => void;
+} {
+  assertNoNulBytes(params.binaryPath, 'binaryPath', params.driverId);
+  assertNoNulBytes(params.cwd, 'cwd', params.driverId);
+  for (let i = 0; i < params.args.length; i += 1) {
+    assertNoNulBytes(params.args[i]!, `args[${i}]`, params.driverId);
+  }
+  assertSessionFenceActive(params.driverId, params.sessionFence);
+
+  if (params.abortSignal?.aborted) {
+    throw new ByosDriverError(
+      'ERR_PROCESS_ABORTED',
+      `Execution aborted before spawning "${params.driverId}"`,
+      { driverId: params.driverId, httpStatus: 409 },
+    );
+  }
+
+  const startedAtMs = Date.now();
+  let child: ChildProcess;
+  try {
+    child = spawn(params.binaryPath, [...params.args], {
+      cwd: params.cwd,
+      env: params.env,
+      shell: false,
+      detached: process.platform !== 'win32',
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+  } catch (err) {
+    throw new ByosDriverError(
+      'ERR_PROCESS_SPAWN_FAILED',
+      `Failed to spawn "${params.driverId}" CLI binary: ${
+        err instanceof Error ? err.message : String(err)
+      }`,
+      { driverId: params.driverId, httpStatus: 503, cause: err },
+    );
+  }
+
+  const pid = child.pid ?? 0;
+  const groupHandle =
+    pid > 0
+      ? params.processGroupController.registerProcess({
+          pid,
+          pgid: pid,
+          driverId: params.driverId,
+          runId: params.runId,
+          sessionId: params.sessionId,
+        })
+      : null;
+
+  let terminated = false;
+  let cleaned = false;
+
+  const terminate = async (reason: string): Promise<void> => {
+    if (terminated) return;
+    terminated = true;
+    try {
+      params.onBeforeTerminate?.(reason);
+    } catch {
+      // best-effort pre-terminate hook (e.g. ACP session/cancel)
+    }
+    if (groupHandle) {
+      await groupHandle.terminate('SIGTERM', 150);
+    } else if (pid > 0) {
+      await terminateProcessGroupWithGrace(pid, 'SIGTERM', 150);
+    } else {
+      try {
+        child.kill('SIGTERM');
+      } catch {
+        // ignore
+      }
+    }
+  };
+
+  const timeoutTimer = setTimeout(() => {
+    const err = new ByosDriverError(
+      'ERR_PROCESS_TIMEOUT',
+      `"${params.driverId}" turn "${params.runId}" timed out after ${params.timeoutMs}ms`,
+      {
+        driverId: params.driverId,
+        httpStatus: 504,
+        details: { runId: params.runId, timeoutMs: params.timeoutMs },
+      },
+    );
+    params.onFatalInterrupt(err);
+    void terminate('timeout');
+  }, params.timeoutMs);
+  timeoutTimer.unref();
+
+  const onAbort = () => {
+    const err = new ByosDriverError(
+      'ERR_PROCESS_ABORTED',
+      `"${params.driverId}" turn "${params.runId}" aborted by AbortSignal`,
+      {
+        driverId: params.driverId,
+        httpStatus: 409,
+        details: { runId: params.runId },
+      },
+    );
+    params.onFatalInterrupt(err);
+    void terminate('abort_signal');
+  };
+  params.abortSignal?.addEventListener('abort', onAbort, { once: true });
+
+  const unsubscribeFence = params.sessionFence?.onRevoke?.((snapshot) => {
+    const err = new ByosDriverError(
+      'ERR_SESSION_FENCE_REVOKED',
+      `Session fence "${params.sessionFence?.fenceId}" revoked mid-turn: ${snapshot.reason ?? 'revoked'}`,
+      {
+        driverId: params.driverId,
+        httpStatus: 409,
+        details: {
+          runId: params.runId,
+          fenceEpoch: snapshot.fenceEpoch,
+          heartbeatExpired: Boolean(snapshot.heartbeatExpired),
+        },
+      },
+    );
+    params.onFatalInterrupt(err);
+    void terminate('session_fence_revoked');
+  });
+
+  const fencePollTimer = params.sessionFence
+    ? setInterval(() => {
+        try {
+          assertSessionFenceActive(params.driverId, params.sessionFence);
+        } catch (err) {
+          if (err instanceof ByosDriverError) {
+            params.onFatalInterrupt(err);
+            void terminate('session_fence_poll_revoked');
+          }
+        }
+      }, 50)
+    : null;
+  fencePollTimer?.unref();
+
+  const cleanup = () => {
+    if (cleaned) return;
+    cleaned = true;
+    clearTimeout(timeoutTimer);
+    if (fencePollTimer) clearInterval(fencePollTimer);
+    params.abortSignal?.removeEventListener('abort', onAbort);
+    unsubscribeFence?.();
+  };
+
+  return { child, startedAtMs, terminate, cleanup };
+}

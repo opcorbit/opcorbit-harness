@@ -1,0 +1,21 @@
+{
+  "name": "@opcorbit/plane1-automation-daemon",
+  "version": "0.1.0",
+  "license": "Apache-2.0",
+  "private": true,
+  "type": "module",
+  "description": "OpcOrbit Plane 1 standalone automation scheduler daemon, signed inbound webhook gateway, and single-active lease coordinator (R3-01, R3-02, R3-03).",
+  "engines": {
+    "node": ">=24.0.0 <25.0.0"
+  },
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "default": "./src/index.ts"
+    }
+  },
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run --config vitest.config.ts"
+  }
+}

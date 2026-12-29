@@ -1,0 +1,245 @@
+import { buildCrossSessionSearchSql, buildSessionTimelineSql } from './sql-builder.js';
+import type {
+  CrossSessionSearchHit,
+  CrossSessionSearchQuery,
+  CrossSessionSearchResult,
+  PgQueryable,
+  RevocationEventEntry,
+  ScreenshotRef,
+  SessionMessageRecord,
+  SessionMessageRole,
+  SessionTraceTimeline,
+  ToolTraceEntry,
+} from './types.js';
+
+function toEpochMs(value: string | Date): number {
+  return value instanceof Date ? value.getTime() : Date.parse(value);
+}
+
+function buildSearchableText(msg: SessionMessageRecord): string {
+  const parts = [
+    msg.content,
+    msg.repoSlug,
+    msg.botId,
+    ...msg.toolTrace.map((t) => `${t.toolName} ${t.argsSummary} ${t.status}`),
+    ...msg.screenshotRefs.map((s) => `${s.caption} ${s.relativePath}`),
+    ...msg.revocationEvents.map((r) => `${r.reason} ${r.actorId}`),
+  ];
+  return parts.join('\n').toLowerCase();
+}
+
+function cloneRecord(msg: SessionMessageRecord): SessionMessageRecord {
+  return {
+    ...msg,
+    toolTrace: msg.toolTrace.map((t) => ({ ...t })),
+    screenshotRefs: msg.screenshotRefs.map((s) => ({ ...s })),
+    revocationEvents: msg.revocationEvents.map((r) => ({ ...r })),
+  };
+}
+
+function computeTimeline(sessionId: string, messages: SessionMessageRecord[]): SessionTraceTimeline {
+  const sorted = [...messages].sort(
+    (a, b) => Date.parse(a.occurredAt) - Date.parse(b.occurredAt) || a.id.localeCompare(b.id),
+  );
+  const botIds = [...new Set(sorted.map((m) => m.botId))];
+  const repoSlugs = [...new Set(sorted.map((m) => m.repoSlug))];
+  let toolTraceCount = 0;
+  let screenshotCount = 0;
+  let revocationEventCount = 0;
+
+  for (const m of sorted) {
+    toolTraceCount += m.toolTrace.length;
+    screenshotCount += m.screenshotRefs.length;
+    revocationEventCount += m.revocationEvents.length;
+  }
+
+  return {
+    sessionId,
+    botIds,
+    repoSlugs,
+    messages: sorted.map(cloneRecord),
+    toolTraceCount,
+    screenshotCount,
+    revocationEventCount,
+  };
+}
+
+/**
+ * In-memory cross-session search index supporting mixed CJK/English keywords,
+ * multi-dimensional filters (bot, repo, time range, session/run/task, trace flags),
+ * and complete tool-trace / screenshot / revocation timeline retrieval.
+ */
+export class CrossSessionSearchService {
+  private readonly records = new Map<string, SessionMessageRecord>();
+  private readonly searchableCache = new Map<string, string>();
+
+  indexMessage(record: SessionMessageRecord): void {
+    const copy = cloneRecord(record);
+    this.records.set(copy.id, copy);
+    this.searchableCache.set(copy.id, buildSearchableText(copy));
+  }
+
+  indexBatch(records: readonly SessionMessageRecord[]): void {
+    for (const record of records) {
+      this.indexMessage(record);
+    }
+  }
+
+  search(input: CrossSessionSearchQuery): CrossSessionSearchResult {
+    const botFilter = new Set([
+      ...(input.botId ? [input.botId] : []),
+      ...(input.botIds ?? []),
+    ]);
+    const repoFilter = new Set([
+      ...(input.repoSlug ? [input.repoSlug] : []),
+      ...(input.repoSlugs ?? []),
+    ]);
+    const fromMs = input.fromTime !== undefined ? toEpochMs(input.fromTime) : null;
+    const toMs = input.toTime !== undefined ? toEpochMs(input.toTime) : null;
+    const queryTerms = (input.query?.trim() ?? '')
+      .toLowerCase()
+      .split(/\s+/)
+      .filter(Boolean);
+
+    const matched: CrossSessionSearchHit[] = [];
+
+    for (const record of this.records.values()) {
+      if (botFilter.size > 0 && !botFilter.has(record.botId)) continue;
+      if (repoFilter.size > 0 && !repoFilter.has(record.repoSlug)) continue;
+      if (input.sessionId && record.sessionId !== input.sessionId) continue;
+      if (input.runId && record.runId !== input.runId) continue;
+      if (input.taskId && record.taskId !== input.taskId) continue;
+      if (input.role && record.role !== input.role) continue;
+
+      const occurredMs = Date.parse(record.occurredAt);
+      if (fromMs !== null && occurredMs < fromMs) continue;
+      if (toMs !== null && occurredMs > toMs) continue;
+
+      if (input.hasToolTrace === true && record.toolTrace.length === 0) continue;
+      if (input.hasScreenshots === true && record.screenshotRefs.length === 0) continue;
+      if (input.hasRevocations === true && record.revocationEvents.length === 0) continue;
+
+      let score = 1;
+      const matchedTerms: string[] = [];
+
+      if (queryTerms.length > 0) {
+        const haystack = this.searchableCache.get(record.id) ?? '';
+        const contentLower = record.content.toLowerCase();
+        let allMatched = true;
+        score = 0;
+
+        for (const term of queryTerms) {
+          if (!haystack.includes(term)) {
+            allMatched = false;
+            break;
+          }
+          matchedTerms.push(term);
+          // Count occurrences; boost primary content matches over auxiliary metadata
+          let contentHits = 0;
+          let idx = contentLower.indexOf(term);
+          while (idx !== -1) {
+            contentHits += 1;
+            idx = contentLower.indexOf(term, idx + term.length);
+          }
+          score += contentHits > 0 ? 2 + contentHits : 1;
+        }
+
+        if (!allMatched) continue;
+      }
+
+      matched.push({
+        message: cloneRecord(record),
+        score,
+        matchedTerms,
+      });
+    }
+
+    matched.sort(
+      (a, b) =>
+        b.score - a.score ||
+        Date.parse(b.message.occurredAt) - Date.parse(a.message.occurredAt) ||
+        a.message.id.localeCompare(b.message.id),
+    );
+
+    const offset = Math.max(0, Math.floor(input.offset ?? 0));
+    const limit = Math.max(1, Math.min(200, Math.floor(input.limit ?? 50)));
+
+    return {
+      total: matched.length,
+      hits: matched.slice(offset, offset + limit),
+    };
+  }
+
+  getSessionTimeline(sessionId: string): SessionTraceTimeline {
+    const msgs = [...this.records.values()].filter((m) => m.sessionId === sessionId);
+    return computeTimeline(sessionId, msgs);
+  }
+}
+
+interface RawSessionMessageRow extends Record<string, unknown> {
+  id: string;
+  session_id: string;
+  run_id: string | null;
+  task_id: string | null;
+  bot_id: string;
+  repo_slug: string;
+  role: SessionMessageRole;
+  content: string;
+  tool_trace: ToolTraceEntry[];
+  screenshot_refs: ScreenshotRef[];
+  revocation_events: RevocationEventEntry[];
+  policy_epoch: string | number;
+  occurred_at: string | Date;
+  search_rank?: number;
+}
+
+function mapPgRow(row: RawSessionMessageRow): SessionMessageRecord {
+  return {
+    id: row.id,
+    sessionId: row.session_id,
+    runId: row.run_id,
+    taskId: row.task_id,
+    botId: row.bot_id,
+    repoSlug: row.repo_slug,
+    role: row.role,
+    content: row.content,
+    toolTrace: Array.isArray(row.tool_trace) ? row.tool_trace : [],
+    screenshotRefs: Array.isArray(row.screenshot_refs) ? row.screenshot_refs : [],
+    revocationEvents: Array.isArray(row.revocation_events) ? row.revocation_events : [],
+    policyEpoch: Number(row.policy_epoch),
+    occurredAt:
+      row.occurred_at instanceof Date ? row.occurred_at.toISOString() : String(row.occurred_at),
+  };
+}
+
+/**
+ * PostgreSQL 18 execution adapter backed by `plane1.session_messages`.
+ */
+export class PgCrossSessionSearchAdapter {
+  private readonly db: PgQueryable;
+
+  constructor(db: PgQueryable) {
+    this.db = db;
+  }
+
+  async search(input: CrossSessionSearchQuery): Promise<CrossSessionSearchResult> {
+    const sql = buildCrossSessionSearchSql(input);
+    const { rows } = await this.db.query<RawSessionMessageRow>(sql.text, sql.values);
+    const terms = (input.query?.trim() ?? '').toLowerCase().split(/\s+/).filter(Boolean);
+    const hits: CrossSessionSearchHit[] = rows.map((row) => ({
+      message: mapPgRow(row),
+      score: typeof row.search_rank === 'number' ? row.search_rank : 1,
+      matchedTerms: terms,
+    }));
+    return {
+      total: hits.length,
+      hits,
+    };
+  }
+
+  async getSessionTimeline(sessionId: string): Promise<SessionTraceTimeline> {
+    const sql = buildSessionTimelineSql(sessionId);
+    const { rows } = await this.db.query<RawSessionMessageRow>(sql.text, sql.values);
+    return computeTimeline(sessionId, rows.map(mapPgRow));
+  }
+}

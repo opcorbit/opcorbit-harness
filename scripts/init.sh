@@ -10,10 +10,18 @@ if command -v pnpm >/dev/null 2>&1; then
   pnpm -v || true
 fi
 
-# 1. Verify flat v0.11 x RC8 layout (packages/ permanently removed; apps/ reserved ONLY for native desktop & mobile lanes)
+# 1. Verify flat v0.11 x RC8 layout (packages/ reserved ONLY for R4-01 isolated packages/plane1-*; apps/ reserved ONLY for native desktop & mobile lanes)
 if [ -d "packages" ]; then
-  echo "[init] ERROR: Legacy packages/ directory still exists" >&2
-  exit 1
+  for entry in packages/*; do
+    [ -e "$entry" ] || continue
+    case "$entry" in
+      packages/plane1-*) ;;
+      *)
+        echo "[init] ERROR: Unauthorized legacy directory under packages/: $entry (only R4-01 isolated packages/plane1-* allowed)" >&2
+        exit 1
+        ;;
+    esac
+  done
 fi
 if [ -d "apps" ]; then
   for entry in apps/*; do

@@ -77,8 +77,34 @@ export interface SecurityCommandError {
   message: string;
 }
 
+export interface Plane1BootstrapPayload {
+  api_base_url: string;
+  session_token: string;
+  execution_mode: string;
+  browser_target_url: string;
+  runtime_pid: number | null;
+  allowed_origins: string[];
+}
+
+export interface HumanConfirmActionInput {
+  action: 'browser_irreversible' | 'pr_merge';
+  actionId: string;
+  summary: string;
+  target: string;
+}
+
+export interface HumanConfirmTicketReceipt {
+  approved: boolean;
+  action: string;
+  action_id: string;
+  target: string;
+  human_confirm_ticket: string;
+  issued_at_ms: number;
+  expires_at_ms: number;
+}
+
 export const CONVERGED_DESKTOP_CSP =
-  "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; connect-src 'self' http://127.0.0.1:3000 http://127.0.0.1:3195 http://localhost:3000 http://localhost:3195 https:; object-src 'none'; media-src 'none'; frame-src 'none'; child-src 'none'; worker-src 'none'; manifest-src 'self'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'" as const;
+  "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' blob:; font-src 'self'; connect-src 'self' http://127.0.0.1:* http://localhost:*; object-src 'none'; media-src 'none'; frame-src 'none'; child-src 'none'; worker-src 'none'; manifest-src 'self'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'" as const;
 
 export const ALLOWED_BACKEND_PRESETS = [
   { label: '本机 127.0.0.1:3000', url: 'http://127.0.0.1:3000' },
@@ -92,49 +118,26 @@ export function isTauriRuntime(): boolean {
   );
 }
 
-function getApprovedLanHosts(): string[] {
-  const metaEnv =
-    typeof import.meta !== 'undefined'
-      ? (import.meta as { env?: Record<string, string | undefined> }).env
-      : undefined;
-  const raw =
-    metaEnv?.VITE_APPROVED_LAN_HOSTS ??
-    (typeof process !== 'undefined' ? process.env.VITE_APPROVED_LAN_HOSTS : undefined);
-  if (!raw) return [];
-  return raw
-    .split(',')
-    .map((h) => h.trim().toLowerCase())
-    .filter((h) => h.length > 0);
-}
-
 /**
- * F05 backend endpoint allowlist check: only permit loopback or explicit private LAN/HTTPS targets.
+ * F05 backend endpoint allowlist check: strictly aligned with converged loopback-only CSP
+ * (`connect-src 'self' http://127.0.0.1:* http://localhost:*`).
  */
 export function validateBackendUrl(
   rawUrl: string,
-  approvedLanHosts?: string[],
 ): { ok: true; normalized: string } | { ok: false; reason: string } {
   try {
     const parsed = new URL(rawUrl.trim());
     const host = parsed.hostname.toLowerCase();
     const isLoopback = host === '127.0.0.1' || host === 'localhost';
-    const configuredHosts = (approvedLanHosts ?? getApprovedLanHosts()).map((h) =>
-      h.trim().toLowerCase(),
-    );
-    const isApprovedLan =
-      configuredHosts.includes(host) || host.endsWith('.lan.internal');
     if (parsed.protocol === 'http:' && isLoopback) {
-      return { ok: true, normalized: parsed.origin };
-    }
-    if (parsed.protocol === 'https:' && (isLoopback || isApprovedLan)) {
       return { ok: true, normalized: parsed.origin };
     }
     return {
       ok: false,
-      reason: `F05 拒绝未授权后端来源：${parsed.origin}（仅允许本机回环 http(s)://127.0.0.1|localhost 或受控 HTTPS 来源）`,
+      reason: `F05 拒绝未授权后端来源：${parsed.origin}（原生 CSP 仅允许本机回环 http://127.0.0.1:<port> 或 http://localhost:<port>）`,
     };
   } catch {
-    return { ok: false, reason: '后端 URL 格式无效，请填写合法的 http(s):// 地址' };
+    return { ok: false, reason: '后端 URL 格式无效，请填写合法的本机回环 http://127.0.0.1:<port> 或 http://localhost:<port> 地址' };
   }
 }
 
@@ -526,6 +529,8 @@ export async function inspectCapabilities(): Promise<CapabilityAuditReport> {
       'save_verified_artifact',
       'reopen_and_verify_artifact',
       'inspect_capabilities',
+      'get_plane1_bootstrap',
+      'confirm_human_action',
     ],
     blocked_capabilities: [
       {
@@ -552,4 +557,119 @@ export async function inspectCapabilities(): Promise<CapabilityAuditReport> {
     arbitrary_shell_blocked: true,
     unrestricted_fs_blocked: true,
   };
+}
+
+interface DesktopPreviewWindowBridges {
+  __OPCORBIT_PLANE1_HOST_BRIDGE__?: {
+    getSessionToken: () => string;
+  };
+  __OPCORBIT_PLANE1_BOOTSTRAP_CONFIG__?: {
+    apiBaseUrl: string;
+    executionMode?: string;
+    browserTargetUrl?: string;
+  };
+  __OPCORBIT_PLANE1_HUMAN_CONFIRM_BRIDGE__?: {
+    requestHumanConfirmToken: (ctx: {
+      action: 'browser_irreversible' | 'pr_merge';
+      actionId: string;
+      summary: string;
+      target: string;
+    }) => Promise<string | null> | string | null;
+  };
+}
+
+/**
+ * Fetches out-of-band Plane 1 loopback bootstrap (`api_base_url` + `session_token` ONLY).
+ * Strictly NEVER returns `human_confirm_token` and NEVER reads secrets from URL or static HTML.
+ */
+export async function getPlane1Bootstrap(): Promise<Plane1BootstrapPayload> {
+  if (isTauriRuntime()) {
+    return invoke<Plane1BootstrapPayload>('get_plane1_bootstrap');
+  }
+
+  if (typeof window !== 'undefined') {
+    const w = window as unknown as DesktopPreviewWindowBridges;
+    const cfg = w.__OPCORBIT_PLANE1_BOOTSTRAP_CONFIG__;
+    const token = w.__OPCORBIT_PLANE1_HOST_BRIDGE__?.getSessionToken?.()?.trim() ?? '';
+    if (cfg?.apiBaseUrl && token.length > 0) {
+      const check = validateBackendUrl(cfg.apiBaseUrl);
+      if (!check.ok) {
+        throw {
+          code: 'INVALID_RUNTIME_ORIGIN',
+          message: check.reason,
+        } satisfies SecurityCommandError;
+      }
+      return {
+        api_base_url: check.normalized,
+        session_token: token,
+        execution_mode: cfg.executionMode ?? 'byos_internal_self_use',
+        browser_target_url:
+          cfg.browserTargetUrl ??
+          `${check.normalized}/__local-browser-target?tag=desktop-live`,
+        runtime_pid: null,
+        allowed_origins: [
+          'tauri://localhost',
+          'http://tauri.localhost',
+          'http://127.0.0.1:*',
+          'http://localhost:*',
+        ],
+      };
+    }
+  }
+
+  throw {
+    code: 'PLANE1_RUNTIME_UNAVAILABLE',
+    message:
+      '未检测到 Tauri 托管的本地 Plane 1 运行时或带外主机桥接（拒绝回退至样例数据）。',
+  } satisfies SecurityCommandError;
+}
+
+/**
+ * Independent high-risk human confirmation bridge (P1-1: strictly separated from
+ * `getPlane1Bootstrap` and zero renderer boolean trust).
+ * In Tauri runtime, invokes native Rust `confirm_human_action` which displays a blocking
+ * macOS OS confirmation dialog outside WebView JS and returns a single-use 60s HMAC ticket
+ * bound to exact `(action, actionId, target)`.
+ */
+export async function confirmHumanAction(
+  input: HumanConfirmActionInput,
+): Promise<HumanConfirmTicketReceipt> {
+  if (isTauriRuntime()) {
+    return invoke<HumanConfirmTicketReceipt>('confirm_human_action', {
+      action: input.action,
+      action_id: input.actionId,
+      summary: input.summary,
+      target: input.target,
+    });
+  }
+
+  if (typeof window !== 'undefined') {
+    const w = window as unknown as DesktopPreviewWindowBridges;
+    const bridge = w.__OPCORBIT_PLANE1_HUMAN_CONFIRM_BRIDGE__;
+    if (bridge?.requestHumanConfirmToken) {
+      const ticket = await bridge.requestHumanConfirmToken({
+        action: input.action,
+        actionId: input.actionId,
+        summary: input.summary,
+        target: input.target,
+      });
+      if (ticket && ticket.trim().length > 0) {
+        const now = Date.now();
+        return {
+          approved: true,
+          action: input.action,
+          action_id: input.actionId,
+          target: input.target,
+          human_confirm_ticket: ticket.trim(),
+          issued_at_ms: now,
+          expires_at_ms: now + 60_000,
+        };
+      }
+    }
+  }
+
+  throw {
+    code: 'HUMAN_CONFIRM_BRIDGE_UNAVAILABLE',
+    message: '未配置原生或独立高危人工确认桥接，拒绝签发单次人工确认票据。',
+  } satisfies SecurityCommandError;
 }

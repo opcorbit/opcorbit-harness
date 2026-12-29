@@ -1,0 +1,46 @@
+{
+  "name": "@opcorbit/plane1-browser-ops",
+  "version": "0.1.0",
+  "license": "Apache-2.0",
+  "private": true,
+  "type": "module",
+  "description": "Controlled Browser Operations Engine (Playwright/CDP 10 primitives, irreversible action guard, and drawer preview state) for OpcOrbit",
+  "engines": {
+    "node": ">=24.0.0 <25.0.0"
+  },
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "default": "./src/index.ts"
+    },
+    "./tools": {
+      "types": "./src/tools.ts",
+      "default": "./src/tools.ts"
+    },
+    "./guard": {
+      "types": "./src/guard.ts",
+      "default": "./src/guard.ts"
+    },
+    "./events": {
+      "types": "./src/events.ts",
+      "default": "./src/events.ts"
+    }
+  },
+  "scripts": {
+    "typecheck": "PATH=\"./node_modules/.bin:../../node_modules/.bin:$PATH\" tsc -p tsconfig.json --noEmit",
+    "test": "PATH=\"./node_modules/.bin:../../node_modules/.bin:$PATH\" vitest run --config vitest.config.ts"
+  },
+  "devDependencies": {
+    "@types/node": "24.19.5",
+    "playwright": "1.66.1",
+    "typescript": "5.9.3",
+    "vitest": "4.1.12",
+    "zod": "4.6.7"
+  },
+  "peerDependencies": {
+    "playwright": "^1.66.0",
+    "zod": "^4.6.0"
+  }
+}

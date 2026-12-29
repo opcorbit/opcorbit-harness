@@ -677,4 +677,14 @@ describe('R0-04b & Item 102 C5/C6: Persistent BYOS top bar, narrow-window re-log
     unsubscribe();
     expect(listeners.length).toBe(0);
   });
+
+  it('R1-08 & R2-06: cold-start desktop shell renders zero synthetic TodayPane/AssistantPane samples and provides F04/F05 drawer triggers', () => {
+    const html = renderToStaticMarkup(createElement(App));
+    expect(html).toContain('data-testid="desktop-plane1-offline-state"');
+    expect(html).toContain('data-testid="desktop-open-f04-btn"');
+    expect(html).toContain('data-testid="desktop-open-f05-btn"');
+    expect(html).not.toContain('TodayPane');
+    expect(html).not.toContain('AssistantPane');
+    expect(html).not.toContain('合成试点项目甲');
+  });
 });

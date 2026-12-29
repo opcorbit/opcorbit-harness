@@ -855,16 +855,18 @@ describe('OpcOrbit Desktop P0-A real revoke & P1-2 Bearer auth hardening', () =>
       expect(droppedRes.idempotencyKey).toBe('idem_keep_exact_001');
     }
 
-    // D12 + E04: Verify App.tsx uses independent revokeOpRef (so revoke button resets cleanly for 2nd revoke)
-    // and clears loginPasscode on origin switch, while AssistantPane never backfills sessionOrigin ?? serverUrl
-    const { readFileSync } = await import('node:fs');
+    // D12 + E04 + R2-06: Verify App.tsx uses independent revokeOpRef, clears loginPasscode on origin switch,
+    // mounts Plane1ThinHostApp, and has 100% removed legacy synthetic TodayPane & AssistantPane demos
+    const { existsSync, readFileSync } = await import('node:fs');
     const { resolve } = await import('node:path');
     const appSrc = readFileSync(resolve(__dirname, '../App.tsx'), 'utf8');
-    const paneSrc = readFileSync(resolve(__dirname, '../components/AssistantPane.tsx'), 'utf8');
     expect(appSrc).toContain('revokeOpRef');
-    expect(appSrc).toContain('setLoginPasscode(\'\')');
-    expect(paneSrc).not.toContain('sessionOrigin ?? serverUrl');
-    expect(paneSrc).toContain('recoverDesktopUnknownOutcomeTurn');
+    expect(appSrc).toContain("setLoginPasscode('')");
+    expect(appSrc).toContain('Plane1ThinHostApp');
+    expect(appSrc).not.toContain('TodayPane');
+    expect(appSrc).not.toContain('AssistantPane');
+    expect(existsSync(resolve(__dirname, '../components/TodayPane.tsx'))).toBe(false);
+    expect(existsSync(resolve(__dirname, '../components/AssistantPane.tsx'))).toBe(false);
   });
 
   it('R4 P1-6 + P1-7 + P2-3: bound-thread 404 signals wipe without auto-create, contradictory model receipts are rejected in both directions, and lost-response recovery replays frozen v1 + idempotencyKey', async () => {
