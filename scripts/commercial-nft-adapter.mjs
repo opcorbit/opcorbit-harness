@@ -2,17 +2,20 @@
  * Copyright 2026 OpcOrbit Contributors
  * SPDX-License-Identifier: Apache-2.0
  *
- * Next.js 16 Commercial Build Adapter (`Grok P2-2`, `Grok P2-3`, `P1-05`):
+ * Next.js 16 Commercial Build Adapter (`Grok P2-2`, `Grok P2-3`, `P1-05`, `P2-N3`):
  * Applies `outputFileTracingExcludes` parity to `instrumentation.js.nft.json`
  * (and any other server `.nft.json` trace files) under `OPCORBIT_BUILD_PROFILE=commercial`,
  * closing an upstream Next 16.5.3 Turbopack gap where `InstrumentationEndpoint::trace_result`
  * ignores `outputFileTracingExcludes` even when all App Router routes honor it.
  *
- * Strictly preserves Next 16 `.nft.json` metadata invariants (`next/dist/build/nft.js`):
- * - Filters parallel `fileHashes` array by identical index (`fileHashes.length === files.length`),
- * - Remaps sorted `symlinks` tuples `[fileIndex, target, rootIndex?]` via `oldIndex -> newIndex`
- *   (dropping entries whose file or target was excluded),
- * - Anchors exclusions to project-root relative paths so `node_modules/*` dependencies are never harmed.
+ * Two-phase strict Next 16 `.nft.json` pruning (`next/dist/build/nft.js` L74-103):
+ * - Phase 1: Inspect `files` AND `symlinks` (resolving symlink targets across both same-root
+ *   and cross-root `rootIndex` per Next's `nft.js:95-98`). Whenever a symlink's source OR its
+ *   resolved target hits an excluded commercial path, add the symlink's source `fileIndex` to
+ *   `excludedIndices` so source file, parallel hash, and symlink tuple are removed atomically
+ *   (zero orphan plain-file residue!).
+ * - Phase 2: Filter `files` and parallel `fileHashes` by `excludedIndices`, build `oldIdx -> newIdx`,
+ *   and remap all surviving `symlinks` tuples in strictly ascending order.
  */
 
 import fs from 'node:fs';
@@ -27,7 +30,7 @@ const COMMERCIAL_EXCLUDED_ROOT_PREFIXES = [
   'tests/',
 ];
 
-function isExcludedCommercialTracePath(tracedRelPath, baseDir, projectDir) {
+export function isExcludedCommercialTracePath(tracedRelPath, baseDir, projectDir) {
   const raw = String(tracedRelPath).replace(/\\/g, '/');
   let repoRel = '';
   if (baseDir && projectDir) {
@@ -44,10 +47,26 @@ function isExcludedCommercialTracePath(tracedRelPath, baseDir, projectDir) {
   );
 }
 
-function pruneNftFileList(list, listBaseDir, projectDir) {
+function resolveRootBaseDir(rootIndex, traceDir, additionalRoots) {
+  if (rootIndex === undefined || rootIndex === null || rootIndex === -1) {
+    return traceDir;
+  }
+  if (
+    Number.isInteger(rootIndex) &&
+    rootIndex >= 0 &&
+    rootIndex < additionalRoots.length &&
+    typeof additionalRoots[rootIndex]?.path === 'string'
+  ) {
+    return path.resolve(traceDir, additionalRoots[rootIndex].path);
+  }
+  return traceDir;
+}
+
+function pruneNftFileList(list, currentRootIndex, traceDir, additionalRoots, projectDir) {
   if (!list || !Array.isArray(list.files)) {
     return false;
   }
+  const listBaseDir = resolveRootBaseDir(currentRootIndex, traceDir, additionalRoots);
   const origFiles = list.files;
   const hasArrayHashes = Array.isArray(list.fileHashes);
   const hasObjHashes =
@@ -56,18 +75,48 @@ function pruneNftFileList(list, listBaseDir, projectDir) {
     typeof list.fileHashes === 'object';
   const origSymlinks = Array.isArray(list.symlinks) ? list.symlinks : null;
 
+  // Phase 1: Collect every excluded file index — both directly excluded source files AND
+  // symlinks whose resolved target (same-root or cross-root via rootIndex) is excluded.
+  const excludedIndices = new Set();
+  for (let oldIdx = 0; oldIdx < origFiles.length; oldIdx += 1) {
+    if (isExcludedCommercialTracePath(origFiles[oldIdx], listBaseDir, projectDir)) {
+      excludedIndices.add(oldIdx);
+    }
+  }
+  if (origSymlinks !== null) {
+    for (const tuple of origSymlinks) {
+      if (!Array.isArray(tuple) || tuple.length < 2) {
+        continue;
+      }
+      const [oldIdx, target, explicitTargetRootIndex] = tuple;
+      if (!Number.isInteger(oldIdx) || oldIdx < 0 || oldIdx >= origFiles.length) {
+        continue;
+      }
+      const effectiveTargetRootIndex =
+        explicitTargetRootIndex !== undefined ? explicitTargetRootIndex : currentRootIndex;
+      const targetBaseDir = resolveRootBaseDir(
+        effectiveTargetRootIndex,
+        traceDir,
+        additionalRoots,
+      );
+      if (isExcludedCommercialTracePath(target, targetBaseDir, projectDir)) {
+        excludedIndices.add(oldIdx);
+      }
+    }
+  }
+
+  // Phase 2: Filter files & parallel fileHashes atomically, build oldIdx -> newIdx, remap surviving symlinks.
   const nextFiles = [];
   const nextArrayHashes = hasArrayHashes ? [] : null;
   const oldToNewIndex = new Map();
 
   for (let oldIdx = 0; oldIdx < origFiles.length; oldIdx += 1) {
-    const fileEntry = origFiles[oldIdx];
-    if (isExcludedCommercialTracePath(fileEntry, listBaseDir, projectDir)) {
+    if (excludedIndices.has(oldIdx)) {
       continue;
     }
     const newIdx = nextFiles.length;
     oldToNewIndex.set(oldIdx, newIdx);
-    nextFiles.push(fileEntry);
+    nextFiles.push(origFiles[oldIdx]);
     if (nextArrayHashes !== null) {
       nextArrayHashes.push(list.fileHashes[oldIdx]);
     }
@@ -79,18 +128,12 @@ function pruneNftFileList(list, listBaseDir, projectDir) {
     const remapped = [];
     for (const tuple of origSymlinks) {
       if (!Array.isArray(tuple) || tuple.length < 2) {
-        continue;
-      }
-      const [oldIdx, target, rootIndex] = tuple;
-      const mappedIdx = oldToNewIndex.get(oldIdx);
-      if (mappedIdx === undefined) {
         changed = true;
         continue;
       }
-      if (
-        rootIndex === undefined &&
-        isExcludedCommercialTracePath(target, listBaseDir, projectDir)
-      ) {
+      const [oldIdx, target, explicitTargetRootIndex] = tuple;
+      const mappedIdx = oldToNewIndex.get(oldIdx);
+      if (mappedIdx === undefined) {
         changed = true;
         continue;
       }
@@ -98,8 +141,8 @@ function pruneNftFileList(list, listBaseDir, projectDir) {
         changed = true;
       }
       remapped.push(
-        rootIndex !== undefined
-          ? [mappedIdx, target, rootIndex]
+        explicitTargetRootIndex !== undefined
+          ? [mappedIdx, target, explicitTargetRootIndex]
           : [mappedIdx, target],
       );
     }
@@ -125,6 +168,29 @@ function pruneNftFileList(list, listBaseDir, projectDir) {
     list.symlinks = nextSymlinks;
   }
   return changed;
+}
+
+/**
+ * Applies two-phase commercial Plane 1 exclusion to an in-memory `.nft.json` object
+ * (both root trace list and `additionalRoots`), preserving Next 16 `mapNftFileEntries` parity.
+ */
+export function pruneNftDocument(parsed, nftFilePath, projectDir) {
+  const traceDir = path.dirname(nftFilePath);
+  const additionalRoots = Array.isArray(parsed.additionalRoots)
+    ? parsed.additionalRoots
+    : [];
+  let mutated = pruneNftFileList(parsed, -1, traceDir, additionalRoots, projectDir);
+  for (let rootIdx = 0; rootIdx < additionalRoots.length; rootIdx += 1) {
+    const rootEntry = additionalRoots[rootIdx];
+    if (rootEntry && typeof rootEntry === 'object') {
+      if (
+        pruneNftFileList(rootEntry, rootIdx, traceDir, additionalRoots, projectDir)
+      ) {
+        mutated = true;
+      }
+    }
+  }
+  return mutated;
 }
 
 function collectNftFiles(dir, acc = []) {
@@ -156,22 +222,7 @@ const commercialNftAdapter = {
     for (const nftFile of nftFiles) {
       const raw = fs.readFileSync(nftFile, 'utf8');
       const parsed = JSON.parse(raw);
-      const traceDir = path.dirname(nftFile);
-      let mutated = pruneNftFileList(parsed, traceDir, resolvedProjectDir);
-      if (Array.isArray(parsed.additionalRoots)) {
-        for (const rootEntry of parsed.additionalRoots) {
-          if (rootEntry && typeof rootEntry === 'object') {
-            const rootDir =
-              typeof rootEntry.path === 'string'
-                ? path.resolve(traceDir, rootEntry.path)
-                : traceDir;
-            if (pruneNftFileList(rootEntry, rootDir, resolvedProjectDir)) {
-              mutated = true;
-            }
-          }
-        }
-      }
-      if (mutated) {
+      if (pruneNftDocument(parsed, nftFile, resolvedProjectDir)) {
         fs.writeFileSync(nftFile, `${JSON.stringify(parsed)}\n`, 'utf8');
       }
     }

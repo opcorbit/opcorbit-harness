@@ -452,6 +452,8 @@ export type DesktopSignInResult =
       ok: true;
       status: number;
       session: DesktopSessionState;
+      /** Authoritative executionMode explicitly returned by server; null if omitted/invalid (never client-defaulted). */
+      serverReturnedExecutionMode: ExecutionMode | null;
     }
   | {
       ok: false;
@@ -578,16 +580,20 @@ export async function signInDesktopSession(
         : 2;
 
   const executionModeRaw = data.executionMode ?? sessionObj?.executionMode;
-  const executionMode: ExecutionMode =
+  const serverReturnedExecutionMode: ExecutionMode | null =
     executionModeRaw === 'byok' ||
     executionModeRaw === 'n1x_vllm' ||
     executionModeRaw === 'byos_internal_self_use'
       ? executionModeRaw
-      : (params.executionMode ?? 'byos_internal_self_use');
+      : null;
+  // P1-02b: NEVER silently fall back to caller-requested params.executionMode when server omits/corrupts executionMode!
+  const executionMode: ExecutionMode =
+    serverReturnedExecutionMode ?? 'byos_internal_self_use';
 
   return {
     ok: true,
     status: res.status,
+    serverReturnedExecutionMode,
     session: {
       status: 'AUTHENTICATED',
       sessionToken: signedToken,
@@ -761,9 +767,10 @@ export async function fetchDesktopSessionSnapshot(params: {
       message: '控制面会话回读缺少权威 executionMode 字段（Fail-Closed）',
     };
   }
+  // Prefer session-level policyEpoch when present so If-Match matches session precondition cleanly.
   const policyEpoch =
-    readPositiveInt(meta?.policyEpoch) ??
     readPositiveInt(sessionObj?.policyEpoch) ??
+    readPositiveInt(meta?.policyEpoch) ??
     1;
   const controlEpoch =
     readPositiveInt(meta?.controlEpoch) ??

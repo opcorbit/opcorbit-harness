@@ -77,9 +77,10 @@ export class HttpCockpitAdapter implements CockpitAdapter {
   private readonly listeners = new Set<Plane1CockpitStateListener>();
   private state: Plane1CockpitClientState;
   private activeStreamAbortController: AbortController | null = null;
-  private lastScreenshotBlobUrl: string | null = null;
+  private activeScreenshotObjectUrl: string | null = null;
   private sendingBlockedReason: string | null = null;
   private lastConfirmedBrowserReceipt: unknown = null;
+  private executionModeVersion = 0;
   private readonly previewGenBySession = new Map<string, number>();
   private readonly confirmedActionIdsBySession = new Map<string, Set<string>>();
 
@@ -123,10 +124,11 @@ export class HttpCockpitAdapter implements CockpitAdapter {
 
   /**
    * Synchronizes the adapter's cached executionMode with an externally verified authoritative mode
-   * (e.g. Desktop dual-side switch / re-login check) so subsequent message/bot state refreshes
-   * never overwrite the host's top bar with a stale cached executionMode.
+   * (e.g. Desktop dual-side switch / re-login check) and advances `executionModeVersion` so any
+   * in-flight initial `hydrateAll()` health response can NEVER overwrite the newer mode (P1-02c).
    */
   syncExecutionMode(mode: ExecutionMode): void {
+    this.executionModeVersion += 1;
     if (this.state.executionMode !== mode) {
       this.setState({ executionMode: mode });
     }
@@ -184,6 +186,47 @@ export class HttpCockpitAdapter implements CockpitAdapter {
     return browserOps;
   }
 
+  private commitScreenshotObjectUrl(
+    candidateObjectUrl: string | null,
+    nextScreenshotUrl: string | null | undefined,
+  ): void {
+    const normalizedNext = nextScreenshotUrl ?? null;
+    if (
+      typeof URL === 'undefined' ||
+      typeof URL.revokeObjectURL !== 'function'
+    ) {
+      if (candidateObjectUrl !== null) {
+        this.activeScreenshotObjectUrl = candidateObjectUrl;
+      } else if (normalizedNext === null) {
+        this.activeScreenshotObjectUrl = null;
+      }
+      return;
+    }
+    if (candidateObjectUrl !== null) {
+      if (
+        this.activeScreenshotObjectUrl &&
+        this.activeScreenshotObjectUrl !== candidateObjectUrl
+      ) {
+        URL.revokeObjectURL(this.activeScreenshotObjectUrl);
+      }
+      this.activeScreenshotObjectUrl = candidateObjectUrl;
+    } else if (normalizedNext === null && this.activeScreenshotObjectUrl) {
+      URL.revokeObjectURL(this.activeScreenshotObjectUrl);
+      this.activeScreenshotObjectUrl = null;
+    }
+  }
+
+  private discardCandidateObjectUrl(candidateObjectUrl: string | null): void {
+    if (
+      candidateObjectUrl &&
+      candidateObjectUrl !== this.activeScreenshotObjectUrl &&
+      typeof URL !== 'undefined' &&
+      typeof URL.revokeObjectURL === 'function'
+    ) {
+      URL.revokeObjectURL(candidateObjectUrl);
+    }
+  }
+
   private async applyBrowserOpsIfLatest(
     sessionId: string,
     reqGen: number,
@@ -192,15 +235,19 @@ export class HttpCockpitAdapter implements CockpitAdapter {
     if (reqGen !== this.currentPreviewGen(sessionId)) {
       return false;
     }
-    const resolvedBrowserOps =
+    const { browserOps: resolvedBrowserOps, candidateObjectUrl } =
       await this.resolveAuthenticatedBrowserOps(browserOps);
     if (reqGen !== this.currentPreviewGen(sessionId)) {
+      // P2-N2: Stale branch ONLY revokes its own discarded candidate URL, NEVER touching activeScreenshotObjectUrl!
+      this.discardCandidateObjectUrl(candidateObjectUrl);
       return false;
     }
     const sanitized = this.sanitizeBrowserOpsForSession(
       sessionId,
       resolvedBrowserOps,
     );
+    // Synchronous publish point after final generation check: revoke superseded active URL and register new URL.
+    this.commitScreenshotObjectUrl(candidateObjectUrl, sanitized.screenshotUrl);
     this.setState({ browserOps: sanitized });
     return true;
   }
@@ -240,20 +287,22 @@ export class HttpCockpitAdapter implements CockpitAdapter {
 
   /**
    * Resolves authenticated `/api/plane1/browser-ops/screenshots/:id` URLs into
-   * browser-renderable `blob:` URLs via authenticated `fetch` so `<img>` never
-   * puts tokens in query strings and unauthenticated `GET` remains strictly 401.
+   * candidate browser-renderable `blob:` URLs via authenticated `fetch`.
+   * P2-N2: Purely produces `candidateObjectUrl` WITHOUT mutating or revoking
+   * `this.activeScreenshotObjectUrl`; registration/revocation happens ONLY at the
+   * final synchronous publish point after generation validation passes.
    */
   private async resolveAuthenticatedBrowserOps(
     browserOps: BrowserOpsState,
-  ): Promise<BrowserOpsState> {
+  ): Promise<{ browserOps: BrowserOpsState; candidateObjectUrl: string | null }> {
     if (
       !browserOps.screenshotUrl ||
       !browserOps.screenshotUrl.startsWith('/api/plane1/browser-ops/screenshots/')
     ) {
-      return browserOps;
+      return { browserOps, candidateObjectUrl: null };
     }
     if (typeof URL === 'undefined' || typeof URL.createObjectURL !== 'function') {
-      return browserOps;
+      return { browserOps, candidateObjectUrl: null };
     }
     try {
       const response = await this.fetchImpl(
@@ -268,20 +317,25 @@ export class HttpCockpitAdapter implements CockpitAdapter {
         },
       );
       if (!response.ok) {
-        return { ...browserOps, screenshotUrl: null };
+        return {
+          browserOps: { ...browserOps, screenshotUrl: null },
+          candidateObjectUrl: null,
+        };
       }
       const blob = await response.blob();
-      const nextBlobUrl = URL.createObjectURL(blob);
-      if (this.lastScreenshotBlobUrl) {
-        URL.revokeObjectURL(this.lastScreenshotBlobUrl);
-      }
-      this.lastScreenshotBlobUrl = nextBlobUrl;
+      const candidateObjectUrl = URL.createObjectURL(blob);
       return {
-        ...browserOps,
-        screenshotUrl: nextBlobUrl,
+        browserOps: {
+          ...browserOps,
+          screenshotUrl: candidateObjectUrl,
+        },
+        candidateObjectUrl,
       };
     } catch {
-      return { ...browserOps, screenshotUrl: null };
+      return {
+        browserOps: { ...browserOps, screenshotUrl: null },
+        candidateObjectUrl: null,
+      };
     }
   }
 
@@ -310,6 +364,9 @@ export class HttpCockpitAdapter implements CockpitAdapter {
   async hydrateAll(): Promise<Plane1CockpitClientState> {
     const previewSessionId = this.browserSessionId;
     const previewReqGen = this.nextPreviewGen(previewSessionId);
+    // P1-02c: Capture executionModeVersion BEFORE launching /health & sibling requests so
+    // any authoritative mode switch synced mid-hydration is never overwritten by a stale /health.
+    const modeVersionAtStart = this.executionModeVersion;
     const [healthRes, botsRes, quotaRes, worktreesRes, decisionsRes, previewRes] =
       await Promise.all([
         this.fetchJson<Plane1ClientHealthResponse>('/api/plane1/health'),
@@ -358,21 +415,33 @@ export class HttpCockpitAdapter implements CockpitAdapter {
           }),
     ]);
 
-    const resolvedBrowserOps =
+    const resolvedBundle =
       previewReqGen === this.currentPreviewGen(previewSessionId)
         ? await this.resolveAuthenticatedBrowserOps(previewRes.data.browserOps)
         : null;
-    const nextBrowserOps =
-      resolvedBrowserOps &&
-      previewReqGen === this.currentPreviewGen(previewSessionId)
-        ? this.sanitizeBrowserOpsForSession(
-            previewSessionId,
-            resolvedBrowserOps,
-          )
-        : this.state.browserOps;
+    let nextBrowserOps = this.state.browserOps;
+    if (resolvedBundle) {
+      if (previewReqGen === this.currentPreviewGen(previewSessionId)) {
+        nextBrowserOps = this.sanitizeBrowserOpsForSession(
+          previewSessionId,
+          resolvedBundle.browserOps,
+        );
+        this.commitScreenshotObjectUrl(
+          resolvedBundle.candidateObjectUrl,
+          nextBrowserOps.screenshotUrl,
+        );
+      } else {
+        this.discardCandidateObjectUrl(resolvedBundle.candidateObjectUrl);
+      }
+    }
+
+    const nextExecutionMode =
+      this.executionModeVersion === modeVersionAtStart
+        ? healthRes.data.executionMode
+        : this.state.executionMode;
 
     this.setState({
-      executionMode: healthRes.data.executionMode,
+      executionMode: nextExecutionMode,
       bots: botsRes.data.bots,
       activeBotId: nextBotId,
       engines: botsRes.data.engines,
@@ -520,6 +589,7 @@ export class HttpCockpitAdapter implements CockpitAdapter {
       body: { executionMode: nextMode },
     });
     if (res.ok && res.data.executionMode) {
+      this.executionModeVersion += 1;
       this.setState({ executionMode: res.data.executionMode, errorMessage: null });
     } else {
       this.setState({

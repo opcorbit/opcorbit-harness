@@ -112,23 +112,22 @@ export function Plane1ThinHostApp({
   }, [adapter, composerDisabled, composerBlockedReason]);
 
   useEffect(() => {
+    const notifyExecutionModeIfChanged = (mode: ExecutionMode) => {
+      if (mode !== lastObservedExecutionModeRef.current) {
+        lastObservedExecutionModeRef.current = mode;
+        onExecutionModeObservedRef.current?.(mode);
+      }
+    };
     const unsubscribe = adapter.subscribe((next) => {
       setState(next);
-      // Grok P2-1 / Codex P1-02: ONLY notify outer host when executionMode genuinely changes,
-      // preventing ordinary message/bot/quota refreshes from overwriting the host top bar with stale cache.
-      if (next.executionMode !== lastObservedExecutionModeRef.current) {
-        lastObservedExecutionModeRef.current = next.executionMode;
-        onExecutionModeObservedRef.current?.(next.executionMode);
-      }
+      // Grok P2-1 / Codex P1-02c: Share one mode deduplication gate across subscription & hydrateAll promise
+      notifyExecutionModeIfChanged(next.executionMode);
     });
     void adapter
       .hydrateAll()
       .then((hydrated) => {
         onHydrationErrorRef.current?.(null);
-        if (hydrated.executionMode !== lastObservedExecutionModeRef.current) {
-          lastObservedExecutionModeRef.current = hydrated.executionMode;
-          onExecutionModeObservedRef.current?.(hydrated.executionMode);
-        }
+        notifyExecutionModeIfChanged(hydrated.executionMode);
       })
       .catch((err: unknown) => {
         const msg =

@@ -360,6 +360,24 @@ if (
     }
     try {
       const mapped = mapNftFileEntries(parsed, nftPath, REPO_ROOT);
+      for (const item of mapped) {
+        const destNorm = String(item.destination ?? '').replace(/\\/g, '/');
+        const linkNorm = item.symlinkTarget
+          ? String(item.symlinkTarget).replace(/\\/g, '/')
+          : '';
+        if (
+          destNorm.includes('packages/plane1-') ||
+          destNorm.includes('app/cockpit') ||
+          destNorm.includes('app/api/plane1') ||
+          linkNorm.includes('packages/plane1-') ||
+          linkNorm.includes('app/cockpit') ||
+          linkNorm.includes('app/api/plane1')
+        ) {
+          leakedNftEntries.push(
+            `${relNftPath} (mapped) -> ${destNorm}${linkNorm ? ` => ${linkNorm}` : ''}`,
+          );
+        }
+      }
       totalMappedEntries += mapped.length;
     } catch (err) {
       integrityErrors.push(

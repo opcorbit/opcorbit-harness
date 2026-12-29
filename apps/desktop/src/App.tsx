@@ -324,6 +324,10 @@ export function App() {
   const originGenRef = useRef<number>(1);
   const currentOriginRef = useRef<string>(ALLOWED_BACKEND_PRESETS[0].url);
   const channelGenRef = useRef<number>(1);
+  /** Shared monotonic generation serializing login, modal-cancel, channel switch, revoke & signout (P1-02b). */
+  const authChannelGenRef = useRef<number>(1);
+  const loginPendingRef = useRef<boolean>(false);
+  const switchingChannelRef = useRef<boolean>(false);
   const revokeOpRef = useRef<number>(0);
   const loginAbortRef = useRef<AbortController | null>(null);
   const healthAbortRef = useRef<AbortController | null>(null);
@@ -333,6 +337,9 @@ export function App() {
     return () => {
       originGenRef.current += 1;
       channelGenRef.current += 1;
+      authChannelGenRef.current += 1;
+      loginPendingRef.current = false;
+      switchingChannelRef.current = false;
       loginAbortRef.current?.abort();
       healthAbortRef.current?.abort();
       modeSwitchAbortRef.current?.abort();
@@ -517,7 +524,10 @@ export function App() {
     (reason: string, preserveSplitLockReason?: string | null) => {
       originGenRef.current += 1;
       channelGenRef.current += 1;
+      authChannelGenRef.current += 1;
       revokeOpRef.current += 1;
+      loginPendingRef.current = false;
+      switchingChannelRef.current = false;
       loginAbortRef.current?.abort();
       loginAbortRef.current = null;
       modeSwitchAbortRef.current?.abort();
@@ -567,6 +577,16 @@ export function App() {
   }, []);
 
   const closeReloginModal = useCallback(() => {
+    // P1-02b: Closing the login modal (close button or Esc) while login is in flight MUST
+    // immediately abort the pending request, advance authChannelGenRef, and reset loginPending
+    // so any late 201 response is unconditionally discarded.
+    if (loginPendingRef.current || loginAbortRef.current !== null) {
+      authChannelGenRef.current += 1;
+      loginAbortRef.current?.abort();
+      loginAbortRef.current = null;
+      loginPendingRef.current = false;
+      setLoginPending(false);
+    }
     setReloginModalOpen(false);
     const prev = reloginReturnFocusRef.current;
     reloginReturnFocusRef.current = null;
@@ -600,7 +620,10 @@ export function App() {
     if (check.normalized !== currentOriginRef.current) {
       originGenRef.current += 1;
       channelGenRef.current += 1;
+      authChannelGenRef.current += 1;
       revokeOpRef.current += 1;
+      loginPendingRef.current = false;
+      switchingChannelRef.current = false;
       currentOriginRef.current = check.normalized;
       setActiveOrigin(check.normalized);
       loginAbortRef.current?.abort();
@@ -629,6 +652,10 @@ export function App() {
 
   const handleDesktopSignIn = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
+    // P1-02b: Strict mutual exclusion with in-flight channel switch or duplicate login
+    if (switchingChannelRef.current || loginPendingRef.current) {
+      return;
+    }
     const targetUrlCheck = validateBackendUrl(backendUrlDraft);
     if (!targetUrlCheck.ok) {
       setAuthBanner(targetUrlCheck.reason);
@@ -637,31 +664,38 @@ export function App() {
     const targetOrigin = targetUrlCheck.normalized;
     setActiveOrigin(targetOrigin);
     currentOriginRef.current = targetOrigin;
-    const loginGen = originGenRef.current;
+    const loginOriginGen = originGenRef.current;
+    const opGen = ++authChannelGenRef.current;
     loginAbortRef.current?.abort();
     const abortCtrl = new AbortController();
     loginAbortRef.current = abortCtrl;
 
+    loginPendingRef.current = true;
     setLoginPending(true);
+    setPendingMode(null);
     setAuthBanner(null);
     setRevokeError(null);
 
+    const isLoginStillCurrent = () =>
+      authChannelGenRef.current === opGen &&
+      originGenRef.current === loginOriginGen &&
+      currentOriginRef.current === targetOrigin &&
+      !abortCtrl.signal.aborted;
+
     try {
-      // P1-02 Re-login Dual-Side Consistency Gate:
-      // Whenever local Plane 1 bootstrap is present, read authoritative local executionMode FIRST,
-      // request Wave 0 session in that exact mode, and verify Wave 0 returns the same mode before
-      // unlocking channelSplitLockReason or allowing message dispatch.
+      // P1-02b Re-login Dual-Side Consistency Gate:
+      // 1) Read authoritative local executionMode BEFORE calling Wave 0 POST /api/v1/session.
+      // 2) Require explicit server-returned executionMode (never fall back to requested mode);
+      //    if 201 omits it, verify via GET /api/v1/session with the new token or fail closed.
+      // 3) Re-read local executionMode AFTER login returns and verify postLocalMode === serverMode
+      //    under the same unbroken authChannelGenRef before unlocking!
       let authoritativeLoginMode: ExecutionMode = executionMode;
-      let verifiedLocalMode: ExecutionMode | null = null;
       if (plane1Bootstrap) {
         const localProbe = await readLocalPlane1ExecutionMode(
           plane1Bootstrap,
           abortCtrl.signal,
         );
-        if (
-          originGenRef.current !== loginGen ||
-          currentOriginRef.current !== targetOrigin
-        ) {
+        if (!isLoginStillCurrent()) {
           return;
         }
         if (!localProbe.ok) {
@@ -672,7 +706,6 @@ export function App() {
           return;
         }
         authoritativeLoginMode = localProbe.executionMode;
-        verifiedLocalMode = localProbe.executionMode;
       }
 
       const result = await signInDesktopSession({
@@ -684,10 +717,7 @@ export function App() {
         abortSignal: abortCtrl.signal,
       });
 
-      if (
-        originGenRef.current !== loginGen ||
-        currentOriginRef.current !== targetOrigin
-      ) {
+      if (!isLoginStillCurrent()) {
         return;
       }
 
@@ -705,34 +735,76 @@ export function App() {
         return;
       }
 
-      if (
-        verifiedLocalMode !== null &&
-        result.session.executionMode !== verifiedLocalMode
-      ) {
-        const mismatchMsg = `重登双端一致性核验失败：控制面返回 ${result.session.executionMode}，但本地运行时为 ${verifiedLocalMode}；已拒绝解锁发送，请核验两端配置后重试。`;
-        invalidateControlPlaneSession(mismatchMsg, mismatchMsg);
-        setAuthBanner(mismatchMsg);
-        setRevokeError(mismatchMsg);
-        return;
+      // P1-02b: Never accept missing/corrupted server executionMode via client fallback!
+      let verifiedServerMode = result.serverReturnedExecutionMode;
+      if (verifiedServerMode === null) {
+        const snap = await fetchDesktopSessionSnapshot({
+          serverUrl: targetOrigin,
+          sessionToken: result.session.sessionToken,
+          sessionOrigin: result.session.origin,
+          abortSignal: abortCtrl.signal,
+          timeoutMs: LOCAL_PLANE1_FETCH_TIMEOUT_MS,
+        });
+        if (!isLoginStillCurrent()) {
+          return;
+        }
+        if (!snap.ok) {
+          const missingMsg = `登录回执缺少权威 executionMode 且二次会话回读失败（${snap.message}），已按 Fail-Closed 清空会话并保持锁定。`;
+          invalidateControlPlaneSession(missingMsg, missingMsg);
+          setAuthBanner(missingMsg);
+          setRevokeError(missingMsg);
+          return;
+        }
+        verifiedServerMode = snap.executionMode;
       }
 
-      setSessionState(result.session);
+      // Post-login local mode re-verification when local bootstrap is connected
+      if (plane1Bootstrap) {
+        const postLocalProbe = await readLocalPlane1ExecutionMode(
+          plane1Bootstrap,
+          abortCtrl.signal,
+        );
+        if (!isLoginStillCurrent()) {
+          return;
+        }
+        if (!postLocalProbe.ok) {
+          const postErrMsg = `登录后复核本地 Plane 1 运行路径失败（${postLocalProbe.message}），已按 Fail-Closed 清空会话并保持锁定。`;
+          invalidateControlPlaneSession(postErrMsg, postErrMsg);
+          setAuthBanner(postErrMsg);
+          setRevokeError(postErrMsg);
+          return;
+        }
+        if (postLocalProbe.executionMode !== verifiedServerMode) {
+          const mismatchMsg = `重登双端一致性核验失败：控制面返回 ${verifiedServerMode}，但本地运行时当前为 ${postLocalProbe.executionMode}；已拒绝解锁发送，请核验两端配置后重试。`;
+          invalidateControlPlaneSession(mismatchMsg, mismatchMsg);
+          setAuthBanner(mismatchMsg);
+          setRevokeError(mismatchMsg);
+          return;
+        }
+      }
+
+      const verifiedSession: DesktopSessionState = {
+        ...result.session,
+        executionMode: verifiedServerMode,
+      };
+      setSessionState(verifiedSession);
       setPolicyEpoch(result.session.policyEpoch);
       setSessionPolicyEpoch(result.session.policyEpoch);
       setReleaseEpoch(result.session.controlEpoch);
-      setExecutionMode(result.session.executionMode);
+      setExecutionMode(verifiedServerMode);
       setChannelSplitLockReason(null);
       setRevokedCleared(false);
       setLoginPasscode('');
       setReloginModalOpen(false);
       setAuthBanner(
-        `已完成服务端签名认证（${result.session.actor?.actorId ?? loginActorId}），Bearer 会话严格绑定源 ${result.session.origin}（双端模式：${result.session.executionMode}）。`,
+        `已完成服务端签名认证（${verifiedSession.actor?.actorId ?? loginActorId}），Bearer 会话严格绑定源 ${verifiedSession.origin}（双端模式：${verifiedServerMode}）。`,
       );
     } finally {
       if (loginAbortRef.current === abortCtrl) {
         loginAbortRef.current = null;
       }
-      if (originGenRef.current === loginGen) {
+      if (authChannelGenRef.current === opGen) {
+        loginPendingRef.current = false;
         setLoginPending(false);
       }
     }
@@ -745,7 +817,10 @@ export function App() {
     const targetOrigin = currentOriginRef.current;
     originGenRef.current += 1;
     channelGenRef.current += 1;
+    authChannelGenRef.current += 1;
     revokeOpRef.current += 1;
+    loginPendingRef.current = false;
+    switchingChannelRef.current = false;
     loginAbortRef.current?.abort();
     loginAbortRef.current = null;
     modeSwitchAbortRef.current?.abort();
@@ -805,6 +880,9 @@ export function App() {
         if (result.clearClientCache) {
           originGenRef.current += 1;
           channelGenRef.current += 1;
+          authChannelGenRef.current += 1;
+          loginPendingRef.current = false;
+          switchingChannelRef.current = false;
           loginAbortRef.current?.abort();
           loginAbortRef.current = null;
           modeSwitchAbortRef.current?.abort();
@@ -831,6 +909,9 @@ export function App() {
       // sessionId, authenticated state, and any in-flight login/channel switches.
       originGenRef.current += 1;
       channelGenRef.current += 1;
+      authChannelGenRef.current += 1;
+      loginPendingRef.current = false;
+      switchingChannelRef.current = false;
       loginAbortRef.current?.abort();
       loginAbortRef.current = null;
       modeSwitchAbortRef.current?.abort();
@@ -860,16 +941,26 @@ export function App() {
   };
 
   const handleConfirmExecutionMode = async () => {
-    if (!pendingMode) return;
+    // P1-02b: Strict mutual exclusion with in-flight login or concurrent channel switch
+    if (!pendingMode || loginPendingRef.current || switchingChannelRef.current) {
+      return;
+    }
     const previousMode = executionMode;
     const targetMode = pendingMode;
     const targetOrigin = currentOriginRef.current;
     const switchGen = ++channelGenRef.current;
+    const opGen = ++authChannelGenRef.current;
     modeSwitchAbortRef.current?.abort();
     const abortCtrl = new AbortController();
     modeSwitchAbortRef.current = abortCtrl;
+    switchingChannelRef.current = true;
     setSwitchingChannel(true);
     setRevokeError(null);
+
+    const isSwitchStillCurrent = () =>
+      channelGenRef.current === switchGen &&
+      authChannelGenRef.current === opGen &&
+      !abortCtrl.signal.aborted;
 
     try {
       const isControlPlaneAuthenticated =
@@ -915,6 +1006,8 @@ export function App() {
         setChannelSplitLockReason(
           '两端运行路径状态存在分歧，已冻结消息发送并尝试补偿回滚控制面会话…',
         );
+        let rollbackCommittedExplicitly = false;
+        let rollbackFailureDetail = '控制面补偿回滚响应结果未知（超时或断流）';
         try {
           const rollbackRes = await switchDesktopExecutionMode({
             serverUrl: targetOrigin,
@@ -924,17 +1017,34 @@ export function App() {
             policyEpoch: epochForIfMatch,
             abortSignal: abortCtrl.signal,
           });
-          if (channelGenRef.current !== switchGen) return false;
-          if (!rollbackRes.ok && rollbackRes.executionOutcome !== 'unknown' && !rollbackRes.unreachable) {
-            failClosedSplitLock(`${reasonPrefix} 控制面补偿回滚被拒绝（${rollbackRes.message}）。`);
-            return false;
+          if (!isSwitchStillCurrent()) return false;
+          if (rollbackRes.ok) {
+            rollbackCommittedExplicitly = true;
+          } else {
+            rollbackFailureDetail =
+              rollbackRes.executionOutcome === 'unknown' || rollbackRes.unreachable
+                ? `控制面补偿回滚结果未知（${rollbackRes.message}，按 Fail-Closed 禁止凭瞬时回读解锁）`
+                : `控制面补偿回滚被拒绝（${rollbackRes.message}）`;
           }
         } catch {
-          if (channelGenRef.current !== switchGen) return false;
-          // Fall through to authoritative dual-side readback to determine true final state.
+          if (!isSwitchStillCurrent()) return false;
+          rollbackFailureDetail =
+            '控制面补偿回滚异常中断（结果未知，按 Fail-Closed 禁止凭瞬时回读解锁）';
         }
+
+        // P1-02a: If compensation did NOT return an explicit 2xx commit receipt (e.g. timeout/unknown/5xx/error),
+        // strictly FAIL-CLOSED! Diagnostic readback is used ONLY for error reporting, NEVER to unlock.
+        if (!rollbackCommittedExplicitly) {
+          const diag = await readBothSidesAuthoritative();
+          if (!isSwitchStillCurrent()) return false;
+          const diagSuffix = `（诊断快照：Wave 0=${diag.wave0Snap?.ok ? diag.wave0Snap.executionMode : 'unknown'}，本地=${diag.localSnap?.ok ? diag.localSnap.executionMode : 'unknown'}）`;
+          failClosedSplitLock(`${reasonPrefix} ${rollbackFailureDetail}${diagSuffix}。`);
+          return false;
+        }
+
+        // Explicit 2xx compensation receipt received -> confirm dual-side consistency before unlocking.
         const postCheck = await readBothSidesAuthoritative();
-        if (channelGenRef.current !== switchGen) return false;
+        if (!isSwitchStillCurrent()) return false;
         const wave0Matches =
           postCheck.wave0Snap?.ok === true &&
           postCheck.wave0Snap.executionMode === rollbackToMode;
@@ -961,7 +1071,7 @@ export function App() {
       // require BOTH local Plane 1 runtime connectivity AND side-effect-free formal executor readiness!
       if (targetMode !== 'byos_internal_self_use') {
         if (!plane1Bootstrap) {
-          if (channelGenRef.current === switchGen) {
+          if (isSwitchStillCurrent()) {
             setRevokeError(
               `拒绝切换至 ${targetMode}：本地 Plane 1 运行时未连通，无法核验正式执行器就绪态；未改动控制面会话，继续保持 54 字 BYOS 自用模式。`,
             );
@@ -971,7 +1081,7 @@ export function App() {
         }
 
         if (!isControlPlaneAuthenticated) {
-          if (channelGenRef.current === switchGen) {
+          if (isSwitchStillCurrent()) {
             setRevokeError(
               `拒绝切换至 ${targetMode}：须先完成控制面认证并确认正式执行器就绪，当前保持 ${previousMode}（54 字 BYOS 自用提示不变）。`,
             );
@@ -985,7 +1095,7 @@ export function App() {
           plane1Bootstrap,
           abortCtrl.signal,
         );
-        if (channelGenRef.current !== switchGen) return;
+        if (!isSwitchStillCurrent()) return;
         if (!probe.ok) {
           setRevokeError(
             `无法核验本地运行时就绪状态（${probe.message}），已拒绝切换且未改动控制面会话，当前保持 ${previousMode}。`,
@@ -1014,7 +1124,7 @@ export function App() {
           policyEpoch: sessionPolicyEpoch,
           abortSignal: abortCtrl.signal,
         });
-        if (channelGenRef.current !== switchGen) return;
+        if (!isSwitchStillCurrent()) return;
         if (!result.ok) {
           if (result.clearClientCache || result.status === 401) {
             invalidateControlPlaneSession(result.message);
@@ -1024,59 +1134,18 @@ export function App() {
             setPendingMode(null);
             return;
           }
-          // P1-02 / Grok P2-2: Unknown Step 1 outcome (timeout / dropped stream / 5xx)
-          // MUST NOT be treated as a clean refusal! Keep sending frozen and adjudicate via dual-side readback.
+          // P1-02a: Unknown Step 1 outcome (timeout / dropped stream / 5xx) MUST fail-closed!
+          // A transient GET cannot prove the in-flight Wave 0 POST has finished persisting or rolling back,
+          // so NEVER unlock on transient GET — wipe session and hold split-brain lock until re-login.
           if (result.executionOutcome === 'unknown' || result.unreachable) {
             setChannelSplitLockReason(
-              '控制面切换响应结果未知（超时或断流），已冻结消息发送并回读双端权威状态…',
+              '控制面切换响应结果未知（超时或断流），已按 Fail-Closed 冻结消息发送并采集双端诊断快照…',
             );
-            const { wave0Snap, localSnap } = await readBothSidesAuthoritative();
-            if (channelGenRef.current !== switchGen) return;
-            const localOk = !plane1Bootstrap || localSnap?.ok === true;
-            if (!wave0Snap?.ok || !localOk) {
-              failClosedSplitLock(
-                `控制面切换结果未知（${result.message}），且双端状态回读失败。`,
-              );
-              return;
-            }
-            const actualLocal = localSnap?.ok ? localSnap.executionMode : wave0Snap.executionMode;
-            if (
-              wave0Snap.executionMode === previousMode &&
-              actualLocal === previousMode
-            ) {
-              setChannelSplitLockReason(null);
-              setExecutionMode(previousMode);
-              setRevokeError(
-                `控制面切换中断（${result.message}），双端回读均仍为 ${previousMode}，已安全恢复。`,
-              );
-              setPendingMode(null);
-              return;
-            }
-            if (
-              wave0Snap.executionMode === targetMode &&
-              actualLocal === targetMode
-            ) {
-              setChannelSplitLockReason(null);
-              setExecutionMode(targetMode);
-              setPendingMode(null);
-              setAuthBanner(
-                `控制面切换响应中断，经双端回读确认均已同步为 ${targetMode}。`,
-              );
-              return;
-            }
-            if (
-              wave0Snap.executionMode === targetMode &&
-              actualLocal === previousMode
-            ) {
-              await compensateWave0AndVerify(
-                previousMode,
-                wave0Snap.policyEpoch,
-                `控制面切换结果未知后回读发现 Wave 0 已切为 ${targetMode} 而本地仍为 ${previousMode}。`,
-              );
-              return;
-            }
+            const diag = await readBothSidesAuthoritative();
+            if (!isSwitchStillCurrent()) return;
+            const diagSuffix = `（诊断快照：Wave 0=${diag.wave0Snap?.ok ? diag.wave0Snap.executionMode : 'unknown'}，本地=${diag.localSnap?.ok ? diag.localSnap.executionMode : 'unknown'}）`;
             failClosedSplitLock(
-              `控制面切换结果未知，双端回读不一致（Wave 0=${wave0Snap.executionMode}，本地=${actualLocal}）。`,
+              `控制面切换结果未知（${result.message}），在途写入状态未决，禁止凭瞬时回读解锁${diagSuffix}。`,
             );
             return;
           }
@@ -1091,13 +1160,11 @@ export function App() {
       }
 
       // Step 2: Local Plane 1 runtime commit (5s timeout).
-      // CRITICAL (Codex P1-02 Regression 1 & Grok P2-2):
-      // - On explicit 4xx business refusal: compensate Wave 0 back to previousMode and verify both sides.
-      // - On UNKNOWN outcome (dropped stream / timeout / network error / 5xx): NEVER blindly roll back Wave 0!
-      //   First read back BOTH local GET /api/plane1/execution-mode AND Wave 0 GET /api/v1/session:
-      //   * Case A (both == targetMode): 0 rollback POSTs, adopt targetMode & unlock!
-      //   * Case B (local == previousMode): compensate Wave 0 to previousMode & verify both sides before unlock;
-      //   * Case C (readback failed or modes diverge): wipe session & keep channelSplitLockReason locked!
+      // - Explicit 4xx refusal -> compensate Wave 0 back to previousMode (only unlock on explicit 2xx + dual readback).
+      // - Unknown outcome -> read back both sides:
+      //   * Case A (both == targetMode): 0 rollbacks, adopt targetMode & unlock;
+      //   * Case B (local == previousMode): compensate Wave 0 (unlock ONLY on explicit 2xx + dual readback; unknown fails closed);
+      //   * Case C (readback failed or modes diverge): fail-closed wipe & lock!
       if (plane1Bootstrap) {
         const localRes = await fetchLocalPlane1JsonWithTimeout(
           `${plane1Bootstrap.api_base_url}/api/plane1/execution-mode`,
@@ -1111,7 +1178,7 @@ export function App() {
           },
           abortCtrl.signal,
         );
-        if (channelGenRef.current !== switchGen) return;
+        if (!isSwitchStillCurrent()) return;
 
         const localExplicitlyCommitted =
           localRes.ok && localRes.data.executionMode === targetMode;
@@ -1125,7 +1192,7 @@ export function App() {
               '本地运行时切换响应中断或超时，已冻结消息发送并回读双端实际运行路径…',
             );
             const { wave0Snap, localSnap } = await readBothSidesAuthoritative();
-            if (channelGenRef.current !== switchGen) return;
+            if (!isSwitchStillCurrent()) return;
 
             if (
               !localSnap?.ok ||
@@ -1159,7 +1226,7 @@ export function App() {
               return;
             }
 
-            // Case B: Local confirmed still at previousMode -> now safe to compensate Wave 0 back to previousMode
+            // Case B: Local confirmed still at previousMode -> compensate Wave 0 (unlocks ONLY on explicit 2xx + dual readback)
             if (actualLocalMode === previousMode) {
               if (wave0Switched && actualWave0Mode !== previousMode) {
                 await compensateWave0AndVerify(
@@ -1204,7 +1271,7 @@ export function App() {
           return;
         }
       } else if (!isControlPlaneAuthenticated) {
-        if (channelGenRef.current === switchGen) {
+        if (isSwitchStillCurrent()) {
           setRevokeError(
             '切换运行路径失败：本地运行时与控制面均未连通，保持原路径不变。',
           );
@@ -1213,14 +1280,14 @@ export function App() {
         return;
       }
 
-      if (channelGenRef.current === switchGen) {
+      if (isSwitchStillCurrent()) {
         setChannelSplitLockReason(null);
         setExecutionMode(targetMode);
         setPendingMode(null);
         setAuthBanner(`运行路径已切换并完成权威核验：${targetMode}。`);
       }
     } catch {
-      if (channelGenRef.current === switchGen) {
+      if (isSwitchStillCurrent()) {
         setRevokeError('切换运行路径请求中断，保持原路径不变。');
         setPendingMode(null);
       }
@@ -1228,7 +1295,11 @@ export function App() {
       if (modeSwitchAbortRef.current === abortCtrl) {
         modeSwitchAbortRef.current = null;
       }
-      if (channelGenRef.current === switchGen) {
+      if (
+        channelGenRef.current === switchGen &&
+        authChannelGenRef.current === opGen
+      ) {
+        switchingChannelRef.current = false;
         setSwitchingChannel(false);
       }
     }
@@ -1324,7 +1395,11 @@ export function App() {
           executionMode={executionMode}
           pendingMode={pendingMode}
           switching={switchingChannel}
+          disabled={loginPending}
           onRequestModeChange={(next) => {
+            if (loginPendingRef.current || switchingChannelRef.current) {
+              return;
+            }
             if (next !== executionMode) {
               setPendingMode(next);
             }
@@ -1798,7 +1873,7 @@ export function App() {
                   <button
                     type="submit"
                     className="btn primary"
-                    disabled={loginPending}
+                    disabled={loginPending || switchingChannel}
                   >
                     {loginPending ? '认证中…' : '签名认证'}
                   </button>

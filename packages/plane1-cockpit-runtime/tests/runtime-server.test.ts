@@ -2776,4 +2776,230 @@ describe('Plane1RuntimeServer — Live HTTP/SSE wiring & Red-Team P0/P1 Hardenin
       expect(execOk.status).toBe(200);
     }
   });
+
+  it('P1-02c & P2-N2 R4 regressions: executionModeVersion prevents late hydrateAll /health from overwriting newer synced mode, and late PNG blob never revokes active screenshot object URL', async () => {
+    // 1) P1-02c: Both directions (byok -> BYOS and BYOS -> byok) while hydrateAll /quota is delayed
+    for (const dir of [
+      { healthMode: 'byok' as const, switchedMode: 'byos_internal_self_use' as const },
+      { healthMode: 'byos_internal_self_use' as const, switchedMode: 'byok' as const },
+    ]) {
+      let releaseQuota: (() => void) | null = null;
+      let quotaReached = false;
+
+      const stubFetch: typeof fetch = async (input) => {
+        const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        const pathname = new URL(urlStr).pathname;
+        if (pathname === '/api/plane1/health') {
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              plane: 'plane1',
+              executionMode: dir.healthMode,
+              formalExecutorReady: { byok: true, n1x_vllm: false },
+              packagesWired: [],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (pathname === '/api/plane1/quota') {
+          quotaReached = true;
+          await new Promise<void>((resolve) => {
+            releaseQuota = resolve;
+          });
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              buckets: [
+                {
+                  id: 'b_agy',
+                  provider: 'agy',
+                  label: 'agy',
+                  usedPercent: 12,
+                  velocityDeltaPp: 1,
+                  status: 'green',
+                },
+              ],
+              singleActiveOwnership: {
+                active: false,
+                ownerBotId: null,
+                ownerBotName: null,
+                runId: null,
+              },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (pathname === '/api/plane1/bots') {
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              bots: [{ id: 'bot_cos', name: 'CoS', role: 'CoS', pendingDecisionCount: 0 }],
+              engines: [],
+              defaultEngineSelection: { engine: 'agy', model: 'gemini-4-neon', effort: 'xhigh' },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (pathname === '/api/plane1/worktrees') {
+          return new Response(JSON.stringify({ ok: true, worktrees: [] }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        if (pathname === '/api/plane1/decisions') {
+          return new Response(JSON.stringify({ ok: true, decisions: [] }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        if (pathname === '/api/plane1/messages') {
+          return new Response(
+            JSON.stringify({ ok: true, botId: 'bot_cos', messages: [], sessions: [] }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            sessionId: 'cockpit-browser-main',
+            browserOps: {
+              currentUrl: null,
+              pageTitle: 'idle',
+              status: 'idle',
+              screenshotUrl: null,
+              screenshotCapturedAt: null,
+              actionTrace: [],
+              pendingIrreversibleAction: null,
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      };
+
+      const adapter = new HttpCockpitAdapter({
+        baseUrl: 'http://127.0.0.1:49901',
+        sessionToken: 'tok_r4_modever',
+        initialExecutionMode: dir.healthMode,
+        fetchImpl: stubFetch,
+      });
+
+      const hydratePromise = adapter.hydrateAll();
+      for (let i = 0; i < 40 && !quotaReached; i += 1) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      expect(quotaReached).toBe(true);
+
+      // Authoritative switch arrives BEFORE hydrateAll finishes!
+      adapter.syncExecutionMode(dir.switchedMode);
+      expect(adapter.getState().executionMode).toBe(dir.switchedMode);
+
+      // Release delayed /quota -> hydrateAll finishes hydrating quotas/bots WITHOUT overwriting executionMode!
+      const rel = releaseQuota as (() => void) | null;
+      rel?.();
+      await hydratePromise;
+      expect(adapter.getState().executionMode).toBe(dir.switchedMode);
+      expect(adapter.getState().quotas).toHaveLength(1);
+      expect(adapter.getState().bots).toHaveLength(1);
+    }
+
+    // 2) P2-N2: Late PNG blob from stale preview A MUST ONLY revoke candidate URL A, NEVER active URL B!
+    const createdUrls: string[] = [];
+    const revokedUrls: string[] = [];
+    const origCreateObjectURL = URL.createObjectURL;
+    const origRevokeObjectURL = URL.revokeObjectURL;
+    let blobSeq = 0;
+    URL.createObjectURL = (() => {
+      blobSeq += 1;
+      const u = `blob:http://127.0.0.1/shot-${blobSeq}`;
+      createdUrls.push(u);
+      return u;
+    }) as typeof URL.createObjectURL;
+    URL.revokeObjectURL = ((u: string) => {
+      revokedUrls.push(u);
+    }) as typeof URL.revokeObjectURL;
+
+    try {
+      let previewCallNum = 0;
+      let releasePngA: (() => void) | null = null;
+      let pngAReached = false;
+
+      const blobRaceFetch: typeof fetch = async (input) => {
+        const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        const pathname = new URL(urlStr).pathname;
+        if (pathname.endsWith('/preview')) {
+          previewCallNum += 1;
+          const shotId = previewCallNum === 1 ? 'shot_a' : 'shot_b';
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              sessionId: 'sess-blob-race',
+              browserOps: {
+                currentUrl: 'http://127.0.0.1/target',
+                pageTitle: shotId,
+                status: 'active',
+                screenshotUrl: `/api/plane1/browser-ops/screenshots/${shotId}`,
+                screenshotCapturedAt: new Date().toISOString(),
+                actionTrace: [],
+                pendingIrreversibleAction: null,
+              },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (pathname === '/api/plane1/browser-ops/screenshots/shot_a') {
+          pngAReached = true;
+          await new Promise<void>((resolve) => {
+            releasePngA = resolve;
+          });
+          return new Response(PNG_MAGIC, {
+            status: 200,
+            headers: { 'Content-Type': 'image/png' },
+          });
+        }
+        if (pathname === '/api/plane1/browser-ops/screenshots/shot_b') {
+          return new Response(PNG_MAGIC, {
+            status: 200,
+            headers: { 'Content-Type': 'image/png' },
+          });
+        }
+        return new Response('{}', { status: 404 });
+      };
+
+      const blobAdapter = new HttpCockpitAdapter({
+        baseUrl: 'http://127.0.0.1:49902',
+        sessionToken: 'tok_r4_blob',
+        browserSessionId: 'sess-blob-race',
+        fetchImpl: blobRaceFetch,
+      });
+
+      // Start Preview A (JSON returns immediately, PNG blob A held)
+      const previewAPromise = blobAdapter.refreshBrowserPreview();
+      for (let i = 0; i < 40 && !pngAReached; i += 1) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      expect(pngAReached).toBe(true);
+
+      // Start & complete Preview B -> publishes URL B (blob://.../shot-1)
+      await blobAdapter.refreshBrowserPreview();
+      const activeUrlB = blobAdapter.getState().browserOps?.screenshotUrl;
+      expect(activeUrlB).toBe('blob:http://127.0.0.1/shot-1');
+      expect(revokedUrls).toEqual([]);
+
+      // Now release stale PNG blob A -> creates candidate URL A (shot-2), sees stale gen, revokes ONLY shot-2!
+      const relA = releasePngA as (() => void) | null;
+      relA?.();
+      await previewAPromise;
+
+      expect(createdUrls).toEqual([
+        'blob:http://127.0.0.1/shot-1',
+        'blob:http://127.0.0.1/shot-2',
+      ]);
+      expect(revokedUrls).toEqual(['blob:http://127.0.0.1/shot-2']);
+      expect(revokedUrls).not.toContain(activeUrlB);
+      expect(blobAdapter.getState().browserOps?.screenshotUrl).toBe(activeUrlB);
+    } finally {
+      URL.createObjectURL = origCreateObjectURL;
+      URL.revokeObjectURL = origRevokeObjectURL;
+    }
+  });
 });

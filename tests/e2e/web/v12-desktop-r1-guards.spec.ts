@@ -1518,4 +1518,372 @@ test.describe('Desktop R1 Guards (P1-01, P1-02, P1-03, P2-01..P2-05)', () => {
     await expect(page.getByTestId('byos-verbatim-notice')).toHaveCount(1);
     await expect(page.getByTestId('formal-channel-notice')).toHaveCount(0);
   });
+
+  test('P1-02 R4 Attempt 4: Compensation timeout fail-closed despite transient GET, login/switch mutual exclusion & Esc cancel, missing login executionMode fail-closed, and late hydrateAll /health drop', async ({
+    page,
+  }) => {
+    const plane1Origin = 'http://127.0.0.1:49893';
+    let wave0SessionMode: 'byos_internal_self_use' | 'byok' | 'n1x_vllm' = 'byok';
+    let localServerMode: 'byos_internal_self_use' | 'byok' | 'n1x_vllm' = 'byok';
+    let plane1TurnCalls = 0;
+
+    // Scenario controls
+    const gates: {
+      releaseQuota: (() => void) | null;
+      releaseDelayedLogin: (() => void) | null;
+    } = { releaseQuota: null, releaseDelayedLogin: null };
+    let holdInitialQuota = true;
+    let holdNextLogin = false;
+    let omitExecutionModeOnLogin = false;
+    let failSessionGetOnReadback = false;
+    let failLocalPostWith409 = false;
+    let dropCompensationPostAfterTransientByos = false;
+    let transientWave0GetMode: 'byos_internal_self_use' | 'byok' | null = null;
+
+    await page.addInitScript(
+      ({ p1Url }) => {
+        const w = window as unknown as Record<string, unknown>;
+        w.__OPCORBIT_PLANE1_BOOTSTRAP_CONFIG__ = {
+          apiBaseUrl: p1Url,
+          executionMode: 'byok',
+          browserTargetUrl: `${p1Url}/__local-browser-target?tag=p102-r4`,
+        };
+        w.__OPCORBIT_PLANE1_HOST_BRIDGE__ = {
+          getSessionToken: () => 'p1tok_p102_r4_attempt4_001',
+        };
+        w.__OPCORBIT_PLANE1_HUMAN_CONFIRM_BRIDGE__ = {
+          requestHumanConfirmToken: async () => 'p1tkt.v1.mock.r4',
+        };
+      },
+      { p1Url: plane1Origin },
+    );
+
+    await page.route(`${plane1Origin}/api/plane1/**`, async (route) => {
+      const req = route.request();
+      const pathname = new URL(req.url()).pathname;
+      if (pathname === '/api/plane1/health') {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            ok: true,
+            plane: 'plane1',
+            executionMode: localServerMode,
+            formalExecutorReady: { byok: true, n1x_vllm: false },
+            packagesWired: [],
+          }),
+        });
+        return;
+      }
+      if (pathname === '/api/plane1/quota') {
+        if (holdInitialQuota) {
+          holdInitialQuota = false;
+          await new Promise<void>((resolve) => {
+            gates.releaseQuota = resolve;
+          });
+        }
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            ok: true,
+            buckets: [],
+            singleActiveOwnership: {
+              active: false,
+              ownerBotId: null,
+              ownerBotName: null,
+              runId: null,
+            },
+          }),
+        });
+        return;
+      }
+      if (pathname === '/api/plane1/execution-mode' && req.method() === 'GET') {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            ok: true,
+            executionMode: localServerMode,
+            formalExecutorReady: { byok: true, n1x_vllm: false },
+          }),
+        });
+        return;
+      }
+      if (pathname === '/api/plane1/execution-mode' && req.method() === 'POST') {
+        if (failLocalPostWith409) {
+          failLocalPostWith409 = false;
+          await route.fulfill({
+            status: 409,
+            contentType: 'application/json',
+            body: JSON.stringify({
+              ok: false,
+              code: 'ERR_FORMAL_EXECUTOR_UNAVAILABLE',
+              executionMode: localServerMode,
+              message: '本地运行时拒绝切换（409）',
+            }),
+          });
+          return;
+        }
+        const body = req.postDataJSON() as {
+          executionMode: 'byos_internal_self_use' | 'byok' | 'n1x_vllm';
+        };
+        localServerMode = body.executionMode;
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            ok: true,
+            executionMode: localServerMode,
+            formalExecutorReady: { byok: true, n1x_vllm: false },
+          }),
+        });
+        return;
+      }
+      if (pathname === '/api/plane1/turns' && req.method() === 'POST') {
+        plane1TurnCalls += 1;
+        await route.fulfill({
+          status: 200,
+          contentType: 'text/event-stream',
+          body: 'event: turn_started\ndata: {"runId":"run_r4"}\n\n',
+        });
+        return;
+      }
+      if (pathname === '/api/plane1/bots') {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            ok: true,
+            bots: [{ id: 'bot_cos', name: 'CoS', role: 'CoS', pendingDecisionCount: 0 }],
+            engines: [],
+            defaultEngineSelection: { engine: 'agy', model: 'gemini-4-neon', effort: 'xhigh' },
+          }),
+        });
+        return;
+      }
+      if (pathname === '/api/plane1/worktrees') {
+        await route.fulfill({ status: 200, contentType: 'application/json', body: '{"ok":true,"worktrees":[]}' });
+        return;
+      }
+      if (pathname === '/api/plane1/decisions') {
+        await route.fulfill({ status: 200, contentType: 'application/json', body: '{"ok":true,"decisions":[]}' });
+        return;
+      }
+      if (pathname === '/api/plane1/messages') {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: '{"ok":true,"botId":"bot_cos","messages":[],"sessions":[]}',
+        });
+        return;
+      }
+      if (pathname.endsWith('/preview')) {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            ok: true,
+            sessionId: 'cockpit-browser-main',
+            browserOps: {
+              currentUrl: null,
+              pageTitle: 'idle',
+              status: 'idle',
+              screenshotUrl: null,
+              screenshotCapturedAt: null,
+              actionTrace: [],
+              pendingIrreversibleAction: null,
+            },
+          }),
+        });
+        return;
+      }
+      await route.fulfill({ status: 200, contentType: 'application/json', body: '{"ok":true}' });
+    });
+
+    await page.route(/^http:\/\/127\.0\.0\.1:3000\//, async (route) => {
+      const req = route.request();
+      const url = new URL(req.url());
+      if (url.pathname === '/api/v1/health') {
+        await route.fulfill({ status: 200, contentType: 'application/json', body: '{"ok":true}' });
+        return;
+      }
+      if (url.pathname === '/api/v1/session' && req.method() === 'GET') {
+        if (failSessionGetOnReadback) {
+          await route.fulfill({
+            status: 500,
+            contentType: 'application/json',
+            body: JSON.stringify({ ok: false, message: 'session readback unavailable' }),
+          });
+          return;
+        }
+        const reportedMode = transientWave0GetMode ?? wave0SessionMode;
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            ok: true,
+            data: {
+              executionMode: reportedMode,
+              session: {
+                sessionId: 'sess_r4_001',
+                executionMode: reportedMode,
+                policyEpoch: 2,
+                controlEpoch: 2,
+              },
+            },
+            meta: { policyEpoch: 2, controlEpoch: 2 },
+          }),
+        });
+        return;
+      }
+      if (url.pathname === '/api/v1/session' && req.method() === 'POST') {
+        const body = req.postDataJSON() as {
+          executionMode?: 'byos_internal_self_use' | 'byok' | 'n1x_vllm';
+          passcode?: string;
+        };
+        if (body.passcode) {
+          if (holdNextLogin) {
+            holdNextLogin = false;
+            await new Promise<void>((resolve) => {
+              gates.releaseDelayedLogin = resolve;
+            });
+          }
+          const requestedMode = body.executionMode ?? 'byos_internal_self_use';
+          wave0SessionMode = requestedMode;
+          try {
+            await route.fulfill({
+              status: 201,
+              contentType: 'application/json',
+              body: JSON.stringify({
+                ok: true,
+                data: {
+                  sessionToken: 'tok_r4_attempt4_001',
+                  sessionId: 'sess_r4_001',
+                  ...(omitExecutionModeOnLogin ? {} : { executionMode: wave0SessionMode }),
+                  actor: {
+                    actorId: 'approver_a',
+                    tenantId: 'tenant_synth_001',
+                    role: 'opportunity_approver',
+                    authorizedProjectIds: ['proj_synth_pilot_a'],
+                  },
+                },
+                meta: { policyEpoch: 2, controlEpoch: 2 },
+              }),
+            });
+          } catch {
+            // Expected if client aborted in-flight login on Esc
+          }
+          return;
+        }
+        const target = body.executionMode ?? wave0SessionMode;
+        if (
+          dropCompensationPostAfterTransientByos &&
+          target === 'byos_internal_self_use'
+        ) {
+          dropCompensationPostAfterTransientByos = false;
+          // Simulate Wave 0 in-memory transient BYOS visible to GET before PG failure rolls back to BYOK!
+          transientWave0GetMode = 'byos_internal_self_use';
+          wave0SessionMode = 'byok';
+          await route.abort('connectionreset');
+          return;
+        }
+        wave0SessionMode = target;
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            ok: true,
+            data: { executionMode: wave0SessionMode },
+            meta: { policyEpoch: 2, controlEpoch: 2 },
+          }),
+        });
+        return;
+      }
+      await route.fulfill({ status: 200, contentType: 'application/json', body: '{"ok":true}' });
+    });
+
+    await page.setViewportSize({ width: 1380, height: 820 });
+    // Do NOT wait for networkidle because /quota is intentionally held to test P1-02c!
+    await page.goto(desktopUrl, { waitUntil: 'domcontentloaded' });
+    await expect(page.getByTestId('plane1-cockpit-shell')).toBeVisible();
+    await expect.poll(() => gates.releaseQuota !== null).toBe(true);
+
+    // 1) P1-02c: While initial hydrateAll /quota is delayed (after /health returned byok),
+    //    sign in at byok, switch byok -> BYOS, THEN release delayed /quota -> top bar MUST stay BYOS!
+    await page.getByTestId('masthead-auth-trigger').click();
+    await page.getByTestId('desktop-relogin-modal').locator('input[type="password"]').fill('pass123');
+    await page.getByTestId('desktop-relogin-modal').locator('button[type="submit"]').click();
+    await expect(page.getByTestId('masthead-auth-trigger')).toContainText('已认证');
+    await expect(page.getByTestId('formal-channel-notice')).toHaveCount(1);
+
+    await page.getByLabel('运行路径选择').selectOption('byos_internal_self_use');
+    await page.getByRole('button', { name: '确认再授权并切换' }).click();
+    await expect(page.getByTestId('byos-verbatim-notice')).toHaveCount(1);
+    await expect(page.getByTestId('formal-channel-notice')).toHaveCount(0);
+
+    // Release delayed initial /quota (carrying stale /health=byok) -> top bar MUST NOT flip back to formal!
+    gates.releaseQuota?.();
+    await page.waitForTimeout(250);
+    await expect(page.getByTestId('byos-verbatim-notice')).toHaveCount(1);
+    await expect(page.getByTestId('formal-channel-notice')).toHaveCount(0);
+
+    // 2) P1-02b (Mutual Exclusion + Esc Abort): Hold re-login 201 -> verify mode-switch <select> disabled ->
+    //    press Escape (aborts login + bumps shared gen) -> switch BYOS -> byok -> release late 201 -> stays byok!
+    holdNextLogin = true;
+    await page.getByTestId('masthead-auth-trigger').click();
+    const modal = page.getByTestId('desktop-relogin-modal');
+    await modal.locator('input[type="password"]').fill('pass123');
+    await modal.locator('button[type="submit"]').click();
+    await expect.poll(() => gates.releaseDelayedLogin !== null).toBe(true);
+    // Mode selector MUST be disabled while loginPending is true
+    await expect(page.getByLabel('运行路径选择')).toBeDisabled();
+
+    // Press Escape -> closes modal, aborts in-flight login, re-enables mode selector
+    await page.keyboard.press('Escape');
+    await expect(page.getByTestId('desktop-relogin-modal')).toHaveCount(0);
+    await expect(page.getByLabel('运行路径选择')).toBeEnabled();
+
+    // Switch BYOS -> byok cleanly, THEN release late 201 (which had requested BYOS) -> top bar stays byok!
+    await page.getByLabel('运行路径选择').selectOption('byok');
+    await page.getByRole('button', { name: '确认再授权并切换' }).click();
+    await expect(page.getByTestId('formal-channel-notice')).toHaveCount(1);
+    gates.releaseDelayedLogin?.();
+    await page.waitForTimeout(200);
+    await expect(page.getByTestId('formal-channel-notice')).toHaveCount(1);
+    await expect(page.getByTestId('byos-verbatim-notice')).toHaveCount(0);
+
+    // Switch back to BYOS cleanly for Target 1 test
+    await page.getByLabel('运行路径选择').selectOption('byos_internal_self_use');
+    await page.getByRole('button', { name: '确认再授权并切换' }).click();
+    await expect(page.getByTestId('byos-verbatim-notice')).toHaveCount(1);
+
+    // 3) P1-02a (Compensation Unknown/Timeout Fail-Closed despite transient GET returning BYOS/BYOS!):
+    //    BYOS -> byok: Step 1 Wave 0 commits byok (200), Step 2 local returns 409, compensation POST drops (unknown)
+    //    while transient GET /api/v1/session reports BYOS (before PG rollback reverts Wave 0 to byok!) ->
+    //    Desktop MUST fail-closed: wipe session, keep composer hard-disabled, 0 turns sent!
+    failLocalPostWith409 = true;
+    dropCompensationPostAfterTransientByos = true;
+    await page.getByLabel('运行路径选择').selectOption('byok');
+    await page.getByRole('button', { name: '确认再授权并切换' }).click();
+    await expect(page.getByTestId('desktop-signout-btn')).toHaveCount(0);
+    const composer = page.getByTestId('composer-textarea');
+    await expect(composer).toBeDisabled();
+    await composer.dispatchEvent('keydown', { key: 'Enter', bubbles: true });
+    expect(plane1TurnCalls).toBe(0);
+    transientWave0GetMode = null;
+
+    // 4) P1-02b (Missing executionMode in login 201 — NO client fallback!):
+    //    Login returns 201 without executionMode and secondary GET /api/v1/session returns 500 ->
+    //    Desktop MUST fail-closed (not fall back to requested mode), wipe session, and keep composer disabled!
+    omitExecutionModeOnLogin = true;
+    failSessionGetOnReadback = true;
+    await page.getByTestId('masthead-auth-trigger').click();
+    await page.getByTestId('desktop-relogin-modal').locator('input[type="password"]').fill('pass123');
+    await page.getByTestId('desktop-relogin-modal').locator('button[type="submit"]').click();
+    await expect(page.getByTestId('desktop-status-banner')).toContainText('缺少权威 executionMode');
+    await expect(page.getByTestId('desktop-signout-btn')).toHaveCount(0);
+    await expect(composer).toBeDisabled();
+    expect(plane1TurnCalls).toBe(0);
+  });
 });
