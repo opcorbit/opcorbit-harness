@@ -1,0 +1,322 @@
+import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { describe, test } from 'node:test';
+import { promisify } from 'node:util';
+import { fileURLToPath } from 'node:url';
+import { runEngineeringOsCheck } from '../../scripts/check-engineering-os.mjs';
+
+const execFileAsync = promisify(execFile);
+const script = fileURLToPath(new URL('../../scripts/check-engineering-os.mjs', import.meta.url));
+const requiredDocs = [
+  'BETS.md',
+  'docs/engineering-os/README.md',
+  'docs/engineering-os/lanes.md',
+  'docs/engineering-os/seven-principles.md',
+  'work/_templates/intent.md',
+  'work/_templates/spec.md',
+];
+const intentFile = 'work/example/intent.md';
+const specFile = 'work/example/spec.md';
+const conflictHeading = '## 0. Policy Conflicts & Areas of Concern';
+const thinMap = '# Repository map\n';
+const intent = [
+  '# Example intent',
+  '## Why',
+  '## Outcome',
+  '## Non-goals',
+  '## Constraints',
+  '## Three Elemental Skills',
+].join('\n') + '\n';
+const spec = ['# Example spec', conflictHeading, 'Status: READY', '## Evals', ''].join('\n');
+
+// All leak fixtures are synthetic and carry no live credentials or local usernames.
+const fakeUnixPath = '/Users/' + 'example-user/secret';
+const fakeToken = 'sk-' + 'test1234567890abcdef';
+const fakeBusinessId = 'example-external-tenant-492';
+
+async function fixture(t, { full = true, linked = false, agents = thinMap } = {}) {
+  const root = await mkdtemp(join(tmpdir(), 'engineering-os-check-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  async function write(file, contents) {
+    const path = join(root, file);
+    const directory = dirname(path);
+    if (directory !== root) await mkdir(directory, { recursive: true });
+    await writeFile(path, contents);
+  }
+
+  await Promise.all([
+    write('AGENTS.md', agents),
+    linked ? symlink('AGENTS.md', join(root, 'CLAUDE.md')) : write('CLAUDE.md', agents),
+    ...(full ? [
+      ...requiredDocs.map((file) => write(file, '# Example governance document\n')),
+      write(intentFile, intent),
+      write(specFile, spec),
+    ] : []),
+  ]);
+  return { root, write };
+}
+
+async function run(root, { args = ['--json'], useCwd = false, privateIdentifiers } = {}) {
+  const env = { ...process.env };
+  delete env.ENGINEERING_OS_PRIVATE_IDENTIFIERS;
+  if (privateIdentifiers !== undefined) env.ENGINEERING_OS_PRIVATE_IDENTIFIERS = privateIdentifiers;
+
+  try {
+    const result = await execFileAsync(process.execPath, [
+      script, ...args, ...(useCwd ? [] : ['--root', root]),
+    ], { cwd: useCwd ? root : dirname(root), encoding: 'utf8', env });
+    return { ...result, status: 0 };
+  } catch (error) {
+    if (!Number.isInteger(error.code)) throw error;
+    return { stdout: error.stdout, stderr: error.stderr, status: error.code };
+  }
+}
+
+async function jsonResult(root, status, options) {
+  const result = await run(root, options);
+  assert.equal(result.status, status, result.stderr || result.stdout);
+  assert.equal(result.stderr, '');
+  const report = JSON.parse(result.stdout);
+  assert.equal(report.ok, status === 0);
+  assert.equal(report.checks.length, 5);
+  return report;
+}
+
+function check(rootDir, options) {
+  return runEngineeringOsCheck({ rootDir, ...options });
+}
+
+function expectFailure(report, rule, file, line, reason) {
+  assert.equal(report.ok, false);
+  const check = report.checks.find((candidate) => candidate.rule === rule);
+  assert.equal(check?.status, 'FAIL', JSON.stringify(report));
+  const violation = check.violations.find((item) =>
+    item.file === file && item.line === line && reason.test(item.message));
+  assert.ok(violation, JSON.stringify(check));
+}
+
+describe('engineering OS gate', { concurrency: 8 }, () => {
+  test('a complete fixture passes via cwd and the reusable API', async (t) => {
+    const { root } = await fixture(t, { linked: true });
+    const report = await jsonResult(root, 0, { useCwd: true });
+    assert.equal(report.errorCount, 0);
+    assert.deepEqual(report.checks.map(({ status }) => status), Array(5).fill('PASS'));
+    assert.deepEqual(check(root), report);
+  });
+
+  test('the plain CLI prints five rule outcomes and identifies a failing location', async (t) => {
+    const { root, write } = await fixture(t);
+    await write(specFile, spec.replace('READY', 'BLOCKED'));
+    const result = await run(root, { args: [] });
+    assert.equal(result.status, 1, result.stderr);
+    assert.equal(result.stderr, '');
+    assert.equal(result.stdout.match(/^PASS\b/gm)?.length, 4);
+    assert.match(result.stdout, /^FAIL\s+spec-structure\b/m);
+    assert.match(result.stdout, /work\/example\/spec\.md:3\b.*BLOCKED/);
+  });
+
+  test('150 AGENTS lines with BOM, CRLF and terminal newline pass', async (t) => {
+    const { root } = await fixture(t, { agents: '\uFEFF' + 'map\r\n'.repeat(150) });
+    assert.equal(check(root).errorCount, 0);
+  });
+
+  test('151 AGENTS lines fail at line 151 under the thin-map rule', async (t) => {
+    const { root } = await fixture(t, { agents: 'map\n'.repeat(151) });
+    expectFailure(await jsonResult(root, 1), 'agents-thin-map', 'AGENTS.md', 151, /151.*150/);
+  });
+
+  test('blank or missing AGENTS files fail', async (t) => {
+    const { root, write } = await fixture(t);
+    await write('AGENTS.md', '\n \t\n');
+    expectFailure(check(root), 'agents-thin-map', 'AGENTS.md', 1, /empty/i);
+    await rm(join(root, 'AGENTS.md'));
+    expectFailure(check(root), 'agents-thin-map', 'AGENTS.md', null, /missing/i);
+  });
+
+  test('divergent CLAUDE content fails on its first changed line', async (t) => {
+    const { root, write } = await fixture(t);
+    await write('CLAUDE.md', thinMap + 'Additional instruction\n');
+    expectFailure(check(root), 'agents-thin-map', 'CLAUDE.md', 2, /match/i);
+  });
+
+  test('strict mode reports every missing document and isolation mode permits absent sets', async (t) => {
+    const { root } = await fixture(t, { full: false });
+    const report = await jsonResult(root, 1);
+    assert.equal(report.errorCount, requiredDocs.length);
+    for (const file of requiredDocs) {
+      expectFailure(report, 'core-docs', file, null, /missing/i);
+    }
+    assert.equal((await jsonResult(root, 0, { args: ['--json', '--allow-missing-docs'] })).errorCount, 0);
+  });
+
+  test('isolation mode still rejects an incomplete governance directory', async (t) => {
+    const { root, write } = await fixture(t, { full: false });
+    await write('docs/engineering-os/README.md', '# Example\n');
+    const report = check(root, { allowMissingDocs: true });
+    expectFailure(report, 'core-docs', 'docs/engineering-os/lanes.md', null, /missing/i);
+  });
+
+  test('an 80-line intent and policy heading on physical line 40 pass', async (t) => {
+    const { root, write } = await fixture(t);
+    await write(intentFile, intent + '\n'.repeat(74));
+    await write(specFile, '# Example spec\n' + '\n'.repeat(38) + conflictHeading + '\n## Verification\n');
+    assert.equal(check(root).errorCount, 0);
+  });
+
+  test('an 81-line intent fails at line 81', async (t) => {
+    const { root, write } = await fixture(t);
+    await write(intentFile, intent + '\n'.repeat(75));
+    expectFailure(await jsonResult(root, 1), 'intent-structure', intentFile, 81, /81.*80/);
+  });
+
+  test('an intent missing the Non-goals section fails despite a fenced copy', async (t) => {
+    const { root, write } = await fixture(t);
+    await write(intentFile, intent.replace('## Non-goals', '```markdown\n## Non-goals\n```'));
+    expectFailure(check(root), 'intent-structure', intentFile, null, /Non-goals/);
+  });
+
+  for (const sql of ['CREATE TABLE sample (id int)', 'ALTER\nTABLE sample ADD COLUMN id int']) {
+    test(`intent rejects ${sql.split(/\s/)[0]} TABLE at its starting line`, async (t) => {
+      const { root, write } = await fixture(t);
+      await write(intentFile, intent + sql + '\n');
+      expectFailure(check(root), 'intent-structure', intentFile, 7, /implementation/i);
+    });
+  }
+
+  test('the spec policy heading at line 41 is too late', async (t) => {
+    const { root, write } = await fixture(t);
+    await write(specFile, '# Example spec\n' + '\n'.repeat(39) + conflictHeading + '\n## Evals\n');
+    expectFailure(await jsonResult(root, 1), 'spec-structure', specFile, 41, /first 40/i);
+  });
+
+  test('the spec requires a policy heading and an Evals or Verification heading', async (t) => {
+    const { root, write } = await fixture(t);
+    await write(specFile, spec.replace(conflictHeading, 'Policy prose').replace('## Evals', 'Evals prose'));
+    const report = check(root);
+    expectFailure(report, 'spec-structure', specFile, null, /Policy Conflicts/);
+    expectFailure(report, 'spec-structure', specFile, null, /Evals.*Verification/);
+  });
+
+  test('an unresolved BLOCKED status fails at the conflicting line', async (t) => {
+    const { root, write } = await fixture(t);
+    await write(specFile, spec + '\n- **Status:** BLOCKED\n');
+    expectFailure(check(root), 'spec-structure', specFile, 6, /BLOCKED.*conflict/i);
+  });
+
+  test('work lanes require both documents and template structure is exempt', async (t) => {
+    const { root, write } = await fixture(t);
+    await write('work/_templates/intent.md', 'template content\n');
+    await rm(join(root, specFile));
+    expectFailure(check(root), 'spec-structure', specFile, null, /missing/i);
+  });
+
+  test('leaks across all six scan scopes fail with exact paths and lines', async (t) => {
+    const { root, write } = await fixture(t);
+    const samples = [
+      ['BETS.md', fakeUnixPath, /local.*path/i],
+      ['AGENTS.md', '/home/' + 'example-user/secret', /local.*path/i],
+      ['docs/engineering-os/nested/example.md', fakeToken, /credential/i],
+      ['work/_templates/example.md', 'ghp_' + 'fakeFixtureOnly', /credential/i],
+      ['features/ai-os-proto/example.ts', 'xoxb-' + 'fakeFixtureOnly', /credential/i],
+      ['app/cockpit/proto-ai-os/nested/example.txt', 'C:\\Users\\' + 'example-user', /local.*path/i],
+      ['app/cockpit/proto-ai-os/another.txt', 'BEGIN ' + 'PRIVATE KEY', /credential/i],
+    ];
+    await Promise.all(samples.map(([file, leak]) => write(file, `# Example\n${leak}\n`)));
+    const report = await jsonResult(root, 1);
+    for (const [file, leak, reason] of samples) {
+      expectFailure(report, 'public-repo-leaks', file, 2, reason);
+      assert.ok(!JSON.stringify(report).includes(leak), 'diagnostics must not echo the matched value');
+    }
+  });
+
+  test('a committed symlink target is scanned without opening its destination', async (t) => {
+    const { root } = await fixture(t);
+    await symlink(fakeUnixPath, join(root, 'docs/engineering-os/example-link'));
+    expectFailure(check(root), 'public-repo-leaks',
+      'docs/engineering-os/example-link', 1, /local.*path/i);
+  });
+
+  test('a link to an in-repo regular file cannot hide leaks from its scan scope', async (t) => {
+    const { root, write } = await fixture(t);
+    await write('docs/example-target.txt', `# Example\n${fakeToken}\n`);
+    await symlink('../example-target.txt', join(root, 'docs/engineering-os/example-link'));
+    expectFailure(check(root), 'public-repo-leaks',
+      'docs/engineering-os/example-link', 2, /credential/i);
+  });
+
+  test('configured private external business identifiers fail without echoing their values', async (t) => {
+    const { root, write } = await fixture(t);
+    await write('BETS.md', `# Example\nhttps://example.invalid/${fakeBusinessId.toUpperCase()}\n`);
+    const report = await jsonResult(root, 1, { privateIdentifiers: JSON.stringify([fakeBusinessId]) });
+    expectFailure(report, 'public-repo-leaks', 'BETS.md', 2, /private.*business identifier/i);
+    assert.ok(!JSON.stringify(report).toLowerCase().includes(fakeBusinessId));
+  });
+
+  test('an ambiguous private-identifier policy fails instead of silently skipping the rule', async (t) => {
+    const { root } = await fixture(t);
+    const result = await run(root, { privateIdentifiers: 'not a JSON array' });
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /ENGINEERING_OS_PRIVATE_IDENTIFIERS.*JSON array/);
+    assert.ok(!result.stderr.includes('not a JSON array'));
+  });
+
+  test('numbered compound template headings pass while unrelated headings still fail', async (t) => {
+    const { root, write } = await fixture(t);
+    await write(intentFile, [
+      '## 1. Why & Problem',
+      '## 2. Outcome & Scope',
+      '## 3. Non-goals',
+      '## 4. Constraints',
+      '## 5. Three Elemental Skills',
+      '',
+    ].join('\n'));
+    await write(specFile, [
+      conflictHeading,
+      'Status: RESOLVED',
+      '## 3. Executable Evals & Verification',
+      '',
+    ].join('\n'));
+    assert.equal(check(root).errorCount, 0);
+
+    await write(intentFile, [
+      '## 1. Why this fails',
+      '## 2. Outcome & Scope',
+      '## 3. Non-goals',
+      '## 4. Constraints',
+      '## 5. Three Elemental Skills',
+      '',
+    ].join('\n'));
+    await write(specFile, [
+      conflictHeading,
+      'Status: RESOLVED',
+      '## 3. Notes about evals',
+      '',
+    ].join('\n'));
+    const report = check(root);
+    expectFailure(report, 'intent-structure', intentFile, null, /Missing Why heading/);
+    expectFailure(report, 'spec-structure', specFile, null, /Missing Evals or Verification heading/);
+  });
+
+  test('out-of-scope paths and an ordinary task-prefixed word are ignored', async (t) => {
+    const { root, write } = await fixture(t);
+    await write('docs/unrelated.md', fakeToken);
+    await write('features/ai-os-prototype/unrelated.ts', fakeUnixPath);
+    await write('BETS.md', 'task-owner\n');
+    assert.equal(check(root).errorCount, 0);
+  });
+});
+
+const baselineRoot = process.env.ENGINEERING_OS_BASELINE_ROOT;
+test('the clean public baseline fails the default CLI because governance docs are absent', {
+  skip: baselineRoot ? false : 'set ENGINEERING_OS_BASELINE_ROOT to the pinned clean checkout',
+}, async () => {
+  const result = await run(baselineRoot, { args: [], useCwd: true });
+  assert.equal(result.status, 1, result.stderr || result.stdout);
+  assert.equal(result.stderr, '');
+  assert.match(result.stdout, /^FAIL core-docs\b/m);
+  assert.match(result.stdout, /^  BETS\.md — Required document is missing$/m);
+  assert.match(result.stdout, /^  docs\/engineering-os\/README\.md — Required document is missing$/m);
+});

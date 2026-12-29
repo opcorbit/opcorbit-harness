@@ -24,6 +24,7 @@
     "db:generate": "drizzle-kit generate",
     "db:check": "drizzle-kit check",
     "check:docs": "node -e \"const fs=require('fs'); const required=['AGENTS.md','CLAUDE.md','DESIGN.md','docs/index.md','docs/ARCHITECTURE.md','docs/DECISIONS.md','docs/M0-SPEC.md','docs/PLANS.md','docs/feature-list.json','docs/ui-v6-open-interactions.md']; for (const f of required) { if (!fs.existsSync(f)) { console.error('MISSING:', f); process.exit(1); } } const fl=JSON.parse(fs.readFileSync('docs/feature-list.json','utf8')); if (!Array.isArray(fl.mainnetStories) || fl.mainnetStories.length !== 102) { console.error('EXPECTED 102 mainnetStories, got:', fl.mainnetStories?.length); process.exit(1); } const nonMainnet=Object.values(fl.nonMainnetScope?.groups||{}).flat(); const all=[...fl.mainnetStories,...nonMainnet]; if (all.length !== 164) { console.error('EXPECTED 164 total stories, got:', all.length); process.exit(1); } for (const s of all) { if (!Array.isArray(s.tests) || !Array.isArray(s.macScreenshots) || !Array.isArray(s.iosScreenshots) || !('evidence' in s)) { console.error('MISSING TRACKING FIELDS:', s.id); process.exit(1); } } console.log('docs-ok (102 mainnet + 62 extended = 164 US tracked, 41+1 roles)');\"",
+    "check:engineering-os": "node scripts/check-engineering-os.mjs",
     "check:secrets": "gitleaks detect --source . --redact"
   },
   "dependencies": {
