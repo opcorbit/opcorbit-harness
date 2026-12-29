@@ -328,6 +328,7 @@ export function App() {
   const authChannelGenRef = useRef<number>(1);
   const loginPendingRef = useRef<boolean>(false);
   const switchingChannelRef = useRef<boolean>(false);
+  const revokePendingRef = useRef<boolean>(false);
   /** Authoritative ref mirror of abnormal split-brain lock reason (P1-02a). */
   const channelSplitLockRef = useRef<string | null>(null);
   const revokeOpRef = useRef<number>(0);
@@ -341,6 +342,32 @@ export function App() {
     setChannelSplitLockReason(reason);
   }, []);
 
+  /**
+   * Shared fail-closed split-lock guard invoked BEFORE resetting `switchingChannelRef`
+   * across EVERY session invalidation / sign-out / C01 revoke interrupt path (P1-02 R6).
+   * - Explicit `explicitSplitLockReason` (string or null) always wins.
+   * - Otherwise preserves any active `channelSplitLockRef.current`, OR sets a split-brain
+   *   lock whenever `switchingChannelRef.current` was true at interrupt time.
+   * - Preserves normal non-switching sign-out / C01 revoke (returns null when neither applies).
+   */
+  const applyInterruptSplitLock = useCallback(
+    (interruptReason: string, explicitSplitLockReason?: string | null): string | null => {
+      const wasSwitching = switchingChannelRef.current;
+      const effectiveSplitLock =
+        explicitSplitLockReason !== undefined
+          ? explicitSplitLockReason
+          : (channelSplitLockRef.current ??
+            (wasSwitching
+              ? `运行路径切换被中断（${interruptReason}），两端状态未决；已锁定消息发送，请重新登录核验两端运行路径。`
+              : null));
+      if (effectiveSplitLock !== channelSplitLockRef.current) {
+        updateChannelSplitLock(effectiveSplitLock);
+      }
+      return effectiveSplitLock;
+    },
+    [updateChannelSplitLock],
+  );
+
   useEffect(() => {
     return () => {
       originGenRef.current += 1;
@@ -348,6 +375,7 @@ export function App() {
       authChannelGenRef.current += 1;
       loginPendingRef.current = false;
       switchingChannelRef.current = false;
+      revokePendingRef.current = false;
       loginAbortRef.current?.abort();
       healthAbortRef.current?.abort();
       modeSwitchAbortRef.current?.abort();
@@ -531,13 +559,15 @@ export function App() {
 
   const invalidateControlPlaneSession = useCallback(
     (reason: string, preserveSplitLockReason?: string | null) => {
-      const wasSwitching = switchingChannelRef.current;
+      // P1-02 (R6 consensus): Evaluate & apply split-lock BEFORE clearing switchingChannelRef!
+      applyInterruptSplitLock(`会话失效：${reason}`, preserveSplitLockReason);
       originGenRef.current += 1;
       channelGenRef.current += 1;
       authChannelGenRef.current += 1;
       revokeOpRef.current += 1;
       loginPendingRef.current = false;
       switchingChannelRef.current = false;
+      revokePendingRef.current = false;
       loginAbortRef.current?.abort();
       loginAbortRef.current = null;
       modeSwitchAbortRef.current?.abort();
@@ -548,16 +578,6 @@ export function App() {
       setRevokePending(false);
       setSwitchingChannel(false);
       setPendingMode(null);
-      // P1-02a: Generic invalidation callbacks (e.g. F04 onAuthInvalidated passing 1 arg)
-      // MUST preserve any active split-brain lock unless the caller explicitly clears it (null).
-      // If an auth invalidation interrupts an in-flight channel switch, fail-closed and lock!
-      if (preserveSplitLockReason !== undefined) {
-        updateChannelSplitLock(preserveSplitLockReason);
-      } else if (wasSwitching && channelSplitLockRef.current === null) {
-        updateChannelSplitLock(
-          `运行路径切换期间会话失效（${reason}），两端状态未决；已锁定消息发送，请重新登录核验两端运行路径。`,
-        );
-      }
       setLoginPasscode('');
       setSessionState((prev) => ({
         ...prev,
@@ -570,7 +590,7 @@ export function App() {
       }));
       setRevokedCleared(true);
     },
-    [updateChannelSplitLock],
+    [applyInterruptSplitLock],
   );
 
   const openReloginModal = useCallback(() => {
@@ -651,6 +671,7 @@ export function App() {
       revokeOpRef.current += 1;
       loginPendingRef.current = false;
       switchingChannelRef.current = false;
+      revokePendingRef.current = false;
       currentOriginRef.current = check.normalized;
       setActiveOrigin(check.normalized);
       loginAbortRef.current?.abort();
@@ -681,8 +702,12 @@ export function App() {
 
   const handleDesktopSignIn = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
-    // P1-02b: Strict mutual exclusion with in-flight channel switch or duplicate login
-    if (switchingChannelRef.current || loginPendingRef.current) {
+    // P1-02b: Strict mutual exclusion with in-flight channel switch, C01 revoke, or duplicate login
+    if (
+      switchingChannelRef.current ||
+      loginPendingRef.current ||
+      revokePendingRef.current
+    ) {
       return;
     }
     const targetUrlCheck = validateBackendUrl(backendUrlDraft);
@@ -846,16 +871,22 @@ export function App() {
     const tokenOrigin = sessionState.origin;
     const currentSessionPolicyEpoch = sessionPolicyEpoch;
     const targetOrigin = currentOriginRef.current;
+    // P1-02 (R6 consensus): Even if sign-out is invoked programmatically during a channel switch,
+    // apply fail-closed split-lock BEFORE clearing switchingChannelRef; preserve normal unlocked sign-out.
+    const activeLockAfterSignOut = applyInterruptSplitLock('登出中断在途运行路径切换');
     originGenRef.current += 1;
     channelGenRef.current += 1;
     authChannelGenRef.current += 1;
     revokeOpRef.current += 1;
     loginPendingRef.current = false;
     switchingChannelRef.current = false;
+    revokePendingRef.current = false;
     loginAbortRef.current?.abort();
     loginAbortRef.current = null;
     modeSwitchAbortRef.current?.abort();
     modeSwitchAbortRef.current = null;
+    diagAbortRef.current?.abort();
+    diagAbortRef.current = null;
     setLoginPending(false);
     setRevokePending(false);
     setSwitchingChannel(false);
@@ -867,8 +898,11 @@ export function App() {
         releaseEpoch,
       ),
     );
-    setRevokeError(null);
-    setAuthBanner('已清除内存 Bearer 会话令牌，当前状态：UNAUTHENTICATED。');
+    setRevokeError(activeLockAfterSignOut);
+    setAuthBanner(
+      activeLockAfterSignOut ??
+        '已清除内存 Bearer 会话令牌，当前状态：UNAUTHENTICATED。',
+    );
     if (token && tokenOrigin === targetOrigin) {
       await signOutDesktopSession({
         serverUrl: targetOrigin,
@@ -880,11 +914,31 @@ export function App() {
   };
 
   const handleRevokeClearAll = async () => {
+    if (revokePendingRef.current) {
+      return;
+    }
+    // P1-02 (R6 consensus): Emergency C01 kill-switch stays clickable during a channel switch,
+    // but MUST synchronously lock fail-closed and abort the in-flight switch BEFORE awaiting revoke!
+    const interruptedSwitch = switchingChannelRef.current;
+    const entryLockReason = interruptedSwitch
+      ? applyInterruptSplitLock('C01 撤权清屏中断在途运行路径切换')
+      : channelSplitLockRef.current;
+    if (interruptedSwitch) {
+      channelGenRef.current += 1;
+      authChannelGenRef.current += 1;
+      switchingChannelRef.current = false;
+      modeSwitchAbortRef.current?.abort();
+      modeSwitchAbortRef.current = null;
+      setSwitchingChannel(false);
+    }
+    setPendingMode(null);
+
     const revokeGen = originGenRef.current;
     const revokeOrigin = currentOriginRef.current;
     const revokeOpId = ++revokeOpRef.current;
+    revokePendingRef.current = true;
     setRevokePending(true);
-    setRevokeError(null);
+    setRevokeError(entryLockReason);
 
     try {
       const result = await executeControlPlaneRevoke({
@@ -909,6 +963,7 @@ export function App() {
       if (!result.ok) {
         setRevokeError(`${result.errorAlert}（${result.detail}）`);
         if (result.clearClientCache) {
+          applyInterruptSplitLock('C01 撤权响应要求清缓存');
           originGenRef.current += 1;
           channelGenRef.current += 1;
           authChannelGenRef.current += 1;
@@ -936,8 +991,9 @@ export function App() {
         return;
       }
 
-      // P1-01: C01 revocation MUST immediately invalidate and wipe in-memory Bearer token,
-      // sessionId, authenticated state, and any in-flight login/channel switches.
+      // P1-01 + P1-02 (R6 consensus): Synchronously preserve/apply interrupt split-lock
+      // BEFORE clearing switchingChannelRef; immediately wipe Bearer token & session state.
+      const finalLockReason = applyInterruptSplitLock('C01 撤权清屏中断在途运行路径切换');
       originGenRef.current += 1;
       channelGenRef.current += 1;
       authChannelGenRef.current += 1;
@@ -961,19 +1017,26 @@ export function App() {
         ),
       );
       setRevokedCleared(true);
+      setRevokeError(finalLockReason);
       setAuthBanner(
         `控制面撤权已落盘（P${result.nextPolicyEpoch} / E${result.newControlEpoch}，command=${result.commandId}），旧会话与内存 Bearer 令牌已清零，请重新认证。`,
       );
     } finally {
       if (revokeOpRef.current === revokeOpId) {
+        revokePendingRef.current = false;
         setRevokePending(false);
       }
     }
   };
 
   const handleConfirmExecutionMode = async () => {
-    // P1-02b: Strict mutual exclusion with in-flight login or concurrent channel switch
-    if (!pendingMode || loginPendingRef.current || switchingChannelRef.current) {
+    // P1-02b + R6 consensus: Strict mutual exclusion with in-flight login, C01 revoke, or concurrent switch
+    if (
+      !pendingMode ||
+      loginPendingRef.current ||
+      switchingChannelRef.current ||
+      revokePendingRef.current
+    ) {
       return;
     }
     // P1-02a: While holding an abnormal split-brain lock, reject EVERY unilateral channel switch
@@ -1467,11 +1530,12 @@ export function App() {
           executionMode={executionMode}
           pendingMode={pendingMode}
           switching={switchingChannel}
-          disabled={loginPending || Boolean(channelSplitLockReason)}
+          disabled={loginPending || revokePending || Boolean(channelSplitLockReason)}
           onRequestModeChange={(next) => {
             if (
               loginPendingRef.current ||
               switchingChannelRef.current ||
+              revokePendingRef.current ||
               channelSplitLockRef.current !== null
             ) {
               return;
@@ -1577,6 +1641,7 @@ export function App() {
             <button
               type="button"
               className="btn"
+              disabled={switchingChannel}
               onClick={() => void handleDesktopSignOut()}
               data-testid="desktop-signout-btn"
             >
@@ -1953,7 +2018,7 @@ export function App() {
                   <button
                     type="submit"
                     className="btn primary"
-                    disabled={loginPending || switchingChannel}
+                    disabled={loginPending || switchingChannel || revokePending}
                   >
                     {loginPending ? '认证中…' : '签名认证'}
                   </button>

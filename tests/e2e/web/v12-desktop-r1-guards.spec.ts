@@ -2427,4 +2427,449 @@ test.describe('Desktop R1 Guards (P1-01, P1-02, P1-03, P2-01..P2-05)', () => {
     await expect(page.getByTestId('masthead-auth-trigger')).toContainText('已认证');
     await expect(composer).toBeEnabled();
   });
+
+  test('P1-02 R6 Attempt 5b: Sign-out disabled during switch, C01 interrupt at Step 1/Step 2 fails closed with split-lock (non-empty draft Enter = 0 turns until dual-verified re-login), C01 blocks concurrent switch, and non-switching C01 does not falsely lock', async ({
+    page,
+  }) => {
+    const plane1Origin = 'http://127.0.0.1:49895';
+    let wave0SessionMode: 'byos_internal_self_use' | 'byok' | 'n1x_vllm' = 'byok';
+    let localServerMode: 'byos_internal_self_use' | 'byok' | 'n1x_vllm' = 'byok';
+    let plane1TurnCalls = 0;
+    let currentEpoch = 2;
+
+    let holdNextWave0Step1 = false;
+    let holdNextLocalStep2AfterWrite = false;
+    let holdNextC01Revoke = false;
+
+    const gates: {
+      releaseWave0Step1: (() => void) | null;
+      releaseLocalStep2: (() => void) | null;
+      releaseC01Revoke: (() => void) | null;
+    } = {
+      releaseWave0Step1: null,
+      releaseLocalStep2: null,
+      releaseC01Revoke: null,
+    };
+    const resetGate = (key: keyof typeof gates) => {
+      gates[key] = null;
+    };
+    const releaseGate = (key: keyof typeof gates) => {
+      const fn = gates[key];
+      gates[key] = null;
+      fn?.();
+    };
+
+    await page.addInitScript(
+      ({ p1Url }) => {
+        const w = window as unknown as Record<string, unknown>;
+        w.__OPCORBIT_PLANE1_BOOTSTRAP_CONFIG__ = {
+          apiBaseUrl: p1Url,
+          executionMode: 'byok',
+          browserTargetUrl: `${p1Url}/__local-browser-target?tag=p102-r6`,
+        };
+        w.__OPCORBIT_PLANE1_HOST_BRIDGE__ = {
+          getSessionToken: () => 'p1tok_p102_r6_attempt5b_001',
+        };
+        w.__OPCORBIT_PLANE1_HUMAN_CONFIRM_BRIDGE__ = {
+          requestHumanConfirmToken: async () => 'p1tkt.v1.mock.r6',
+        };
+      },
+      { p1Url: plane1Origin },
+    );
+
+    await page.route(`${plane1Origin}/api/plane1/**`, async (route) => {
+      const req = route.request();
+      const pathname = new URL(req.url()).pathname;
+      if (pathname === '/api/plane1/health') {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            ok: true,
+            plane: 'plane1',
+            executionMode: localServerMode,
+            formalExecutorReady: { byok: true, n1x_vllm: false },
+            packagesWired: [],
+          }),
+        });
+        return;
+      }
+      if (pathname === '/api/plane1/execution-mode' && req.method() === 'GET') {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            ok: true,
+            executionMode: localServerMode,
+            formalExecutorReady: { byok: true, n1x_vllm: false },
+          }),
+        });
+        return;
+      }
+      if (pathname === '/api/plane1/execution-mode' && req.method() === 'POST') {
+        const body = req.postDataJSON() as {
+          executionMode: 'byos_internal_self_use' | 'byok' | 'n1x_vllm';
+        };
+        // Commit locally BEFORE delaying response (exact R6 Codex + Grok counterexample!)
+        localServerMode = body.executionMode;
+        if (holdNextLocalStep2AfterWrite) {
+          holdNextLocalStep2AfterWrite = false;
+          await new Promise<void>((resolve) => {
+            gates.releaseLocalStep2 = resolve;
+          });
+        }
+        try {
+          await route.fulfill({
+            status: 200,
+            contentType: 'application/json',
+            body: JSON.stringify({
+              ok: true,
+              executionMode: localServerMode,
+              formalExecutorReady: { byok: true, n1x_vllm: false },
+            }),
+          });
+        } catch {
+          // Expected if client aborted in-flight switch on C01 revoke
+        }
+        return;
+      }
+      if (pathname === '/api/plane1/turns' && req.method() === 'POST') {
+        plane1TurnCalls += 1;
+        await route.fulfill({
+          status: 200,
+          contentType: 'text/event-stream',
+          body: 'event: turn_started\ndata: {"runId":"run_r6"}\n\n',
+        });
+        return;
+      }
+      if (pathname === '/api/plane1/bots') {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            ok: true,
+            bots: [{ id: 'bot_cos', name: 'CoS', role: 'CoS', pendingDecisionCount: 0 }],
+            engines: [],
+            defaultEngineSelection: { engine: 'agy', model: 'gemini-4-neon', effort: 'xhigh' },
+          }),
+        });
+        return;
+      }
+      if (pathname === '/api/plane1/quota') {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            ok: true,
+            buckets: [],
+            singleActiveOwnership: {
+              active: false,
+              ownerBotId: null,
+              ownerBotName: null,
+              runId: null,
+            },
+          }),
+        });
+        return;
+      }
+      if (pathname === '/api/plane1/worktrees') {
+        await route.fulfill({ status: 200, contentType: 'application/json', body: '{"ok":true,"worktrees":[]}' });
+        return;
+      }
+      if (pathname === '/api/plane1/decisions') {
+        await route.fulfill({ status: 200, contentType: 'application/json', body: '{"ok":true,"decisions":[]}' });
+        return;
+      }
+      if (pathname === '/api/plane1/messages') {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: '{"ok":true,"botId":"bot_cos","messages":[],"sessions":[]}',
+        });
+        return;
+      }
+      if (pathname.endsWith('/preview')) {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            ok: true,
+            sessionId: 'cockpit-browser-main',
+            browserOps: {
+              currentUrl: null,
+              pageTitle: 'idle',
+              status: 'idle',
+              screenshotUrl: null,
+              screenshotCapturedAt: null,
+              actionTrace: [],
+              pendingIrreversibleAction: null,
+            },
+          }),
+        });
+        return;
+      }
+      await route.fulfill({ status: 200, contentType: 'application/json', body: '{"ok":true}' });
+    });
+
+    await page.route(/^http:\/\/127\.0\.0\.1:3000\//, async (route) => {
+      const req = route.request();
+      const url = new URL(req.url());
+      if (url.pathname === '/api/v1/health') {
+        await route.fulfill({ status: 200, contentType: 'application/json', body: '{"ok":true}' });
+        return;
+      }
+      if (url.pathname === '/control/v1/revoke' && req.method() === 'POST') {
+        if (holdNextC01Revoke) {
+          holdNextC01Revoke = false;
+          await new Promise<void>((resolve) => {
+            gates.releaseC01Revoke = resolve;
+          });
+        }
+        currentEpoch += 1;
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            ok: true,
+            commandId: `cmd_c01_r6_${currentEpoch}`,
+            newControlEpoch: currentEpoch,
+            policyEpoch: currentEpoch,
+            effectiveAt: new Date().toISOString(),
+          }),
+        });
+        return;
+      }
+      if (url.pathname === '/api/v1/session' && req.method() === 'DELETE') {
+        await route.fulfill({ status: 200, contentType: 'application/json', body: '{"ok":true}' });
+        return;
+      }
+      if (url.pathname === '/api/v1/session' && req.method() === 'GET') {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            ok: true,
+            data: {
+              executionMode: wave0SessionMode,
+              session: {
+                sessionId: 'sess_r6_001',
+                executionMode: wave0SessionMode,
+                policyEpoch: currentEpoch,
+                controlEpoch: currentEpoch,
+              },
+            },
+            meta: { policyEpoch: currentEpoch, controlEpoch: currentEpoch },
+          }),
+        });
+        return;
+      }
+      if (url.pathname === '/api/v1/session' && req.method() === 'POST') {
+        const body = req.postDataJSON() as {
+          executionMode?: 'byos_internal_self_use' | 'byok' | 'n1x_vllm';
+          passcode?: string;
+        };
+        if (body.passcode) {
+          wave0SessionMode = body.executionMode ?? 'byos_internal_self_use';
+          await route.fulfill({
+            status: 201,
+            contentType: 'application/json',
+            body: JSON.stringify({
+              ok: true,
+              data: {
+                sessionToken: `tok_r6_attempt5b_${currentEpoch}`,
+                sessionId: 'sess_r6_001',
+                executionMode: wave0SessionMode,
+                actor: {
+                  actorId: 'approver_a',
+                  tenantId: 'tenant_synth_001',
+                  role: 'opportunity_approver',
+                  authorizedProjectIds: ['proj_synth_pilot_a'],
+                },
+              },
+              meta: { policyEpoch: currentEpoch, controlEpoch: currentEpoch },
+            }),
+          });
+          return;
+        }
+        const target = body.executionMode ?? wave0SessionMode;
+        wave0SessionMode = target;
+        if (holdNextWave0Step1) {
+          holdNextWave0Step1 = false;
+          await new Promise<void>((resolve) => {
+            gates.releaseWave0Step1 = resolve;
+          });
+        }
+        try {
+          await route.fulfill({
+            status: 200,
+            contentType: 'application/json',
+            body: JSON.stringify({
+              ok: true,
+              data: { executionMode: wave0SessionMode },
+              meta: { policyEpoch: currentEpoch, controlEpoch: currentEpoch },
+            }),
+          });
+        } catch {
+          // Expected if aborted by C01 revoke
+        }
+        return;
+      }
+      await route.fulfill({ status: 200, contentType: 'application/json', body: '{"ok":true}' });
+    });
+
+    await page.setViewportSize({ width: 1380, height: 820 });
+    await page.goto(desktopUrl, { waitUntil: 'networkidle' });
+    await expect(page.getByTestId('plane1-cockpit-shell')).toBeVisible();
+
+    const signIn = async () => {
+      await page.getByTestId('masthead-auth-trigger').click();
+      const modal = page.getByTestId('desktop-relogin-modal');
+      await modal.locator('input[type="password"]').fill('pass123');
+      await modal.locator('button[type="submit"]').click();
+      await expect(page.getByTestId('masthead-auth-trigger')).toContainText('已认证');
+    };
+
+    const composer = page.getByTestId('composer-textarea');
+    const modeSelect = page.getByLabel('运行路径选择');
+    const signOutBtn = page.getByTestId('desktop-signout-btn');
+    const c01Btn = page.getByTestId('desktop-c01-revoke-btn');
+
+    // =========================================================================
+    // Scenario A (Sign-out disabled across BOTH Step 1 and Step 2 windows)
+    // =========================================================================
+    await signIn();
+    await expect(page.getByTestId('formal-channel-notice')).toHaveCount(1);
+
+    // A1: Hold Wave 0 Step 1 (BYOK -> BYOS) -> sign-out button MUST be disabled!
+    await composer.fill('non-empty draft during step1 signout guard');
+    resetGate('releaseWave0Step1');
+    holdNextWave0Step1 = true;
+    await modeSelect.selectOption('byos_internal_self_use');
+    await page.getByRole('button', { name: '确认再授权并切换' }).click();
+    await expect.poll(() => gates.releaseWave0Step1 !== null).toBe(true);
+    await expect(signOutBtn).toBeDisabled();
+    await expect(composer).toBeDisabled();
+    await expect(composer).toHaveValue('non-empty draft during step1 signout guard');
+    const turnsBeforeA1 = plane1TurnCalls;
+    await composer.dispatchEvent('keydown', { key: 'Enter', bubbles: true });
+    expect(plane1TurnCalls).toBe(turnsBeforeA1);
+    releaseGate('releaseWave0Step1');
+    await expect(page.getByTestId('byos-verbatim-notice')).toHaveCount(1);
+
+    // Switch back to dual BYOK for A2
+    await modeSelect.selectOption('byok');
+    await page.getByRole('button', { name: '确认再授权并切换' }).click();
+    await expect(page.getByTestId('formal-channel-notice')).toHaveCount(1);
+
+    // A2: Hold local Step 2 AFTER localServerMode already committed BYOS -> sign-out MUST be disabled!
+    await composer.fill('non-empty draft during step2 signout guard');
+    resetGate('releaseLocalStep2');
+    holdNextLocalStep2AfterWrite = true;
+    await modeSelect.selectOption('byos_internal_self_use');
+    await page.getByRole('button', { name: '确认再授权并切换' }).click();
+    await expect.poll(() => gates.releaseLocalStep2 !== null).toBe(true);
+    expect(localServerMode).toBe('byos_internal_self_use');
+    await expect(signOutBtn).toBeDisabled();
+    await expect(composer).toBeDisabled();
+    releaseGate('releaseLocalStep2');
+    await expect(page.getByTestId('byos-verbatim-notice')).toHaveCount(1);
+
+    // =========================================================================
+    // Scenario B (C01 revoke interrupting Step 1 AND Step 2 -> fail-closed split-lock!)
+    // =========================================================================
+    // B1: Dual BYOK -> BYOS with Step 1 held -> click C01 revoke -> release Step 1 ->
+    //     session wiped, split-lock held, non-empty draft Enter = 0 turns!
+    await modeSelect.selectOption('byok');
+    await page.getByRole('button', { name: '确认再授权并切换' }).click();
+    await expect(page.getByTestId('formal-channel-notice')).toHaveCount(1);
+    await composer.fill('non-empty draft step1 c01 interrupt');
+
+    resetGate('releaseWave0Step1');
+    holdNextWave0Step1 = true;
+    await modeSelect.selectOption('byos_internal_self_use');
+    await page.getByRole('button', { name: '确认再授权并切换' }).click();
+    await expect.poll(() => gates.releaseWave0Step1 !== null).toBe(true);
+
+    // Emergency C01 remains clickable during switch, synchronously locks & wipes
+    await expect(c01Btn).toBeEnabled();
+    await c01Btn.dispatchEvent('click');
+    await expect(signOutBtn).toHaveCount(0);
+    releaseGate('releaseWave0Step1');
+    await page.waitForTimeout(150);
+
+    await expect(modeSelect).toBeDisabled();
+    await expect(composer).toBeDisabled();
+    await expect(composer).toHaveValue('non-empty draft step1 c01 interrupt');
+    const turnsBeforeB1 = plane1TurnCalls;
+    await composer.dispatchEvent('keydown', { key: 'Enter', bubbles: true });
+    expect(plane1TurnCalls).toBe(turnsBeforeB1);
+
+    // Re-login reconciles both sides back to localServerMode ('byok') and unlocks
+    await signIn();
+    await expect(modeSelect).toBeEnabled();
+    await expect(composer).toBeEnabled();
+    await expect(page.getByTestId('formal-channel-notice')).toHaveCount(1);
+
+    // B2: Exact Codex + Grok R6 P1 counterexample — Dual BYOK -> BYOS, Wave 0 commits BYOS (200),
+    //     local Step 2 ALREADY writes localServerMode = 'byos_internal_self_use' and holds response ->
+    //     click C01 revoke -> release delayed Step 2 -> MUST stay split-locked (non-empty draft Enter = 0 turns),
+    //     and ONLY after valid re-login reconciling BYOS does sending unlock with 54-char BYOS notice!
+    await composer.fill('non-empty draft step2 c01 interrupt');
+    resetGate('releaseLocalStep2');
+    holdNextLocalStep2AfterWrite = true;
+    await modeSelect.selectOption('byos_internal_self_use');
+    await page.getByRole('button', { name: '确认再授权并切换' }).click();
+    await expect.poll(() => gates.releaseLocalStep2 !== null).toBe(true);
+    expect(wave0SessionMode).toBe('byos_internal_self_use');
+    expect(localServerMode).toBe('byos_internal_self_use');
+
+    await c01Btn.dispatchEvent('click');
+    await expect(signOutBtn).toHaveCount(0);
+    releaseGate('releaseLocalStep2');
+    await page.waitForTimeout(150);
+
+    await expect(modeSelect).toBeDisabled();
+    await expect(composer).toBeDisabled();
+    await expect(composer).toHaveValue('non-empty draft step2 c01 interrupt');
+    const turnsBeforeB2 = plane1TurnCalls;
+    await composer.dispatchEvent('keydown', { key: 'Enter', bubbles: true });
+    expect(plane1TurnCalls).toBe(turnsBeforeB2);
+
+    // Valid re-login reads local BYOS, logs in as BYOS, verifies dual-side match -> unlocks & shows 54-char BYOS notice!
+    await signIn();
+    await expect(page.getByTestId('byos-verbatim-notice')).toHaveCount(1);
+    await expect(page.getByTestId('formal-channel-notice')).toHaveCount(0);
+    await expect(modeSelect).toBeEnabled();
+    await expect(composer).toBeEnabled();
+    await expect(composer).toHaveValue('non-empty draft step2 c01 interrupt');
+    await composer.press('Enter');
+    await expect.poll(() => plane1TurnCalls).toBe(turnsBeforeB2 + 1);
+
+    // =========================================================================
+    // Scenario C (C01-first blocks concurrent channel switch; non-switching C01 does NOT falsely lock)
+    // =========================================================================
+    resetGate('releaseC01Revoke');
+    holdNextC01Revoke = true;
+    await c01Btn.click();
+    await expect.poll(() => gates.releaseC01Revoke !== null).toBe(true);
+
+    // While C01 revoke is pending, mode selector MUST be disabled and cannot open switch dialog!
+    await expect(modeSelect).toBeDisabled();
+    await modeSelect.evaluate((el) => {
+      const sel = el as HTMLSelectElement;
+      sel.value = 'byok';
+      sel.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await expect(page.getByTestId('execution-mode-reauth-dialog')).toHaveCount(0);
+
+    // Release normal non-switching C01 revoke -> session wiped, NO false split-lock, local BYOS still usable!
+    releaseGate('releaseC01Revoke');
+    await expect(signOutBtn).toHaveCount(0);
+    await expect(modeSelect).toBeEnabled();
+    await expect(composer).toBeEnabled();
+    await composer.fill('non-empty draft after normal non-switching c01');
+    const turnsBeforeC = plane1TurnCalls;
+    await composer.press('Enter');
+    await expect.poll(() => plane1TurnCalls).toBe(turnsBeforeC + 1);
+  });
 });
