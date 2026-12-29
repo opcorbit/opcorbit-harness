@@ -236,7 +236,7 @@ export async function POST(
     stagedOppForProj,
   );
 
-  const response = apiSuccessResponse({
+  const preparedResponse = apiSuccessResponse({
     status: 201,
     requestId,
     operationId,
@@ -255,7 +255,8 @@ export async function POST(
     },
   });
 
-  const clonedBody = (await response.clone().json()) as Record<string, unknown>;
+  // Persist the serialized receipt and give the caller a fresh body after commit.
+  const responseBody = await preparedResponse.text();
   const idemRec = {
     tenantId: actor.tenantId,
     actorId: actor.actorId,
@@ -265,8 +266,8 @@ export async function POST(
     paramsHash,
     expectedVersion: ifMatch.version,
     outcomeStatus: 'completed' as const,
-    status: 201,
-    body: clonedBody,
+    status: preparedResponse.status,
+    body: JSON.parse(responseBody) as Record<string, unknown>,
     etagVersion: staged.stagedOpportunity.evidenceVersion,
     createdAt: new Date().toISOString(),
   };
@@ -396,5 +397,8 @@ export async function POST(
   }
 
   runtime.recordIdempotency(idemRec);
-  return response;
+  return new NextResponse(responseBody, {
+    status: preparedResponse.status,
+    headers: preparedResponse.headers,
+  });
 }

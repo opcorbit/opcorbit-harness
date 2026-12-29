@@ -5,8 +5,8 @@
  * File-backed persistence layer around `DecisionCardService` (`plane1-isolation-and-bots`)
  * enforcing strict Commit-Before-Publish:
  * every state mutation executes on an isolated shadow clone and is atomically flushed
- * (`tmp` + `fsync` + `rename`) BEFORE live in-memory state is updated. If disk persistence
- * fails, live in-memory state remains 100% untouched (zero memory pollution / zero fake green).
+ * (`tmp` + `fsync` + `rename`) BEFORE live in-memory state is updated. Writers compare
+ * their loaded file image under an exclusive filesystem lock before committing.
  */
 
 import crypto from 'node:crypto';
@@ -53,13 +53,12 @@ export type AtomicPersistWriter = (filePath: string, serialized: string) => void
 export interface FileBackedDecisionStoreOptions {
   readonly initialPolicyEpoch?: number;
   readonly initialControlEpoch?: number;
-  /** Optional persistence writer override (used for deterministic disk-failure tests). */
+  /** Synchronously persist the supplied bytes atomically or throw. */
   readonly persistWriter?: AtomicPersistWriter;
 }
 
 function defaultAtomicPersistWriter(filePath: string, serialized: string): void {
   const dir = path.dirname(filePath);
-  fs.mkdirSync(dir, { recursive: true });
   const tmpPath = path.join(
     dir,
     `.${path.basename(filePath)}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`,
@@ -97,6 +96,14 @@ interface StoreSnapshot {
   metadataById: Map<string, DecisionCardMetadata>;
 }
 
+interface CommittedSnapshot extends StoreSnapshot {
+  readonly fileImage: Buffer;
+}
+
+function isMissingFile(error: unknown): boolean {
+  return (error as NodeJS.ErrnoException).code === 'ENOENT';
+}
+
 function getInternalCardsMap(
   service: DecisionCardService,
 ): Map<string, DecisionCard> {
@@ -131,59 +138,54 @@ function cloneSnapshot(source: StoreSnapshot): StoreSnapshot {
 
 export class FileBackedDecisionStore {
   readonly filePath: string;
+  private readonly storagePath: string;
   private readonly persistWriter: AtomicPersistWriter;
-  private live: StoreSnapshot;
+  private live: CommittedSnapshot;
 
   constructor(filePath: string, options: FileBackedDecisionStoreOptions = {}) {
     this.filePath = path.resolve(filePath);
+    // Resolve an existing alias so writers through it lock and replace the same file.
+    try {
+      this.storagePath = fs.realpathSync(this.filePath);
+    } catch (error) {
+      if (!isMissingFile(error)) throw error;
+      this.storagePath = this.filePath;
+    }
     this.persistWriter = options.persistWriter ?? defaultAtomicPersistWriter;
 
-    const loaded = this.readFileIfExists();
-    if (loaded) {
-      const service = new DecisionCardService(
-        loaded.policyEpoch,
-        loaded.controlEpoch,
-      );
-      const cardsMap = getInternalCardsMap(service);
-      const orderedIds: string[] = [];
-      const metadataById = new Map<string, DecisionCardMetadata>();
-      for (const rec of loaded.records) {
-        cardsMap.set(rec.card.id, { ...rec.card });
-        orderedIds.push(rec.card.id);
-        metadataById.set(rec.card.id, {
-          targetLabel: rec.targetLabel,
-          selectedOptionIds: rec.selectedOptionIds
-            ? [...rec.selectedOptionIds]
-            : undefined,
-          rationale: rec.rationale,
-          confirmedStage1At: rec.confirmedStage1At,
-          confirmedStage2At: rec.confirmedStage2At,
-        });
+    const fileImage = this.readFileImage();
+    if (fileImage !== null) {
+      const raw = fileImage.toString('utf8').trim();
+      if (raw) {
+        this.live = this.loadSnapshot(fileImage, raw);
+        return;
       }
-      this.live = { service, orderedIds, metadataById };
-    } else {
-      const initial: StoreSnapshot = {
-        service: new DecisionCardService(
-          options.initialPolicyEpoch ?? 1,
-          options.initialControlEpoch ?? 1,
-        ),
-        orderedIds: [],
-        metadataById: new Map(),
-      };
-      this.commitSnapshotToDisk(initial);
-      this.live = initial;
+    }
+
+    const initial: StoreSnapshot = {
+      service: new DecisionCardService(
+        options.initialPolicyEpoch ?? 1,
+        options.initialControlEpoch ?? 1,
+      ),
+      orderedIds: [],
+      metadataById: new Map(),
+    };
+    this.live = this.withWriteLock(fileImage, () => this.commitSnapshotToDisk(initial));
+  }
+
+  private readFileImage(): Buffer | null {
+    try {
+      return fs.readFileSync(this.storagePath);
+    } catch (error) {
+      if (isMissingFile(error)) return null;
+      throw error;
     }
   }
 
-  private readFileIfExists(): PersistedDecisionFileSchema | null {
-    if (!fs.existsSync(this.filePath)) {
-      return null;
-    }
-    const raw = fs.readFileSync(this.filePath, 'utf8').trim();
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as Partial<PersistedDecisionFileSchema>;
+  private loadSnapshot(fileImage: Buffer, raw: string): CommittedSnapshot {
+    const parsed = JSON.parse(raw) as Partial<PersistedDecisionFileSchema> | null;
     if (
-      parsed.schemaVersion !== 1 ||
+      parsed?.schemaVersion !== 1 ||
       typeof parsed.policyEpoch !== 'number' ||
       typeof parsed.controlEpoch !== 'number' ||
       !Array.isArray(parsed.records)
@@ -193,7 +195,52 @@ export class FileBackedDecisionStore {
         `Invalid persisted decision store format at ${this.filePath}`,
       );
     }
-    return parsed as PersistedDecisionFileSchema;
+    const service = new DecisionCardService(parsed.policyEpoch, parsed.controlEpoch);
+    const cardsMap = getInternalCardsMap(service);
+    const orderedIds: string[] = [];
+    const metadataById = new Map<string, DecisionCardMetadata>();
+    for (const rec of parsed.records) {
+      cardsMap.set(rec.card.id, { ...rec.card });
+      orderedIds.push(rec.card.id);
+      metadataById.set(rec.card.id, {
+        targetLabel: rec.targetLabel,
+        selectedOptionIds: rec.selectedOptionIds
+          ? [...rec.selectedOptionIds]
+          : undefined,
+        rationale: rec.rationale,
+        confirmedStage1At: rec.confirmedStage1At,
+        confirmedStage2At: rec.confirmedStage2At,
+      });
+    }
+    return { service, orderedIds, metadataById, fileImage };
+  }
+
+  private withWriteLock<T>(expected: Buffer | null, write: () => T): T {
+    const lockPath = `${this.storagePath}.lock`;
+    fs.mkdirSync(path.dirname(lockPath), { recursive: true });
+    try {
+      fs.mkdirSync(lockPath, { mode: 0o700 });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+      throw new DecisionCardError(
+        'PERSISTENCE_CONFLICT',
+        `Another writer holds the decision store lock at ${this.filePath}`,
+      );
+    }
+
+    try {
+      const current = this.readFileImage();
+      const matches = expected === null ? current === null : current?.equals(expected);
+      if (!matches) {
+        throw new DecisionCardError(
+          'PERSISTENCE_CONFLICT',
+          `Decision store changed at ${this.filePath}; reopen it before writing`,
+        );
+      }
+      return write();
+    } finally {
+      fs.rmdirSync(lockPath);
+    }
   }
 
   private serializeSnapshot(snapshot: StoreSnapshot): string {
@@ -218,9 +265,11 @@ export class FileBackedDecisionStore {
     return JSON.stringify(payload, null, 2) + '\n';
   }
 
-  private commitSnapshotToDisk(snapshot: StoreSnapshot): void {
+  private commitSnapshotToDisk(snapshot: StoreSnapshot): CommittedSnapshot {
     const serialized = this.serializeSnapshot(snapshot);
-    this.persistWriter(this.filePath, serialized);
+    const fileImage = Buffer.from(serialized, 'utf8');
+    this.persistWriter(this.storagePath, serialized);
+    return { ...snapshot, fileImage };
   }
 
   /**
@@ -230,10 +279,12 @@ export class FileBackedDecisionStore {
   private runCommitBeforePublish<T>(
     mutate: (shadow: StoreSnapshot) => T,
   ): T {
-    const shadow = cloneSnapshot(this.live);
-    const result = mutate(shadow);
-    this.commitSnapshotToDisk(shadow);
-    this.live = shadow;
+    const { committed, result } = this.withWriteLock(this.live.fileImage, () => {
+      const shadow = cloneSnapshot(this.live);
+      const result = mutate(shadow);
+      return { committed: this.commitSnapshotToDisk(shadow), result };
+    });
+    this.live = committed;
     return result;
   }
 

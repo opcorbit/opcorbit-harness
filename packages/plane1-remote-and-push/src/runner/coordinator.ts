@@ -516,29 +516,17 @@ export class RemoteRunnerCoordinator {
     nodeId: string,
     request: RunnerDispatchRequest,
   ): Promise<RunnerDispatchResponse> {
-    const node = this.requireNode(nodeId);
-
-    // 1. Code-level hard plane isolation lock (executed BEFORE any network call!)
-    this.assertPlane1DispatchAllowed(node, request.plane ?? 'plane1');
-
-    // 1b. Fail-closed containment policy gate (executed BEFORE any network call!)
-    this.assertContainmentPolicyAllowed(node, request.requiredContainmentLevel);
-
-    // 2. Conservative recovery lock: forbid re-dispatching an in-flight / unverifiable / lost dispatchId
-    const existing = this.dispatches.get(request.dispatchId);
-    if (
-      existing &&
-      (existing.status === 'running' ||
-        existing.status === 'unverifiable' ||
-        existing.status === 'lost')
-    ) {
-      throw new RunnerConservativeRecoveryError(
-        request.dispatchId,
-        existing.status,
-      );
+    const { dispatchId } = request;
+    // A tracked ID belongs to its original attempt, including after it exits.
+    const existing = this.dispatches.get(dispatchId);
+    if (existing) {
+      throw new RunnerConservativeRecoveryError(dispatchId, existing.status);
     }
 
-    // 3. Refuse dispatch to nodes already known to be unverifiable or lost
+    const node = this.requireNode(nodeId);
+    this.assertPlane1DispatchAllowed(node, request.plane ?? 'plane1');
+    this.assertContainmentPolicyAllowed(node, request.requiredContainmentLevel);
+
     if (node.status === 'unverifiable' || node.status === 'lost') {
       throw new RunnerNodeUnavailableError(node.nodeId, node.status);
     }
@@ -551,7 +539,7 @@ export class RemoteRunnerCoordinator {
     const nowIso = new Date(this.now()).toISOString();
 
     const tracked: TrackedRemoteDispatch = {
-      dispatchId: request.dispatchId,
+      dispatchId,
       nodeId: node.nodeId,
       controlEpoch: request.controlEpoch,
       status: 'running',
@@ -564,7 +552,8 @@ export class RemoteRunnerCoordinator {
       lastExitCode: null,
       lastSignal: null,
     };
-    this.dispatches.set(request.dispatchId, tracked);
+    // Reserve before the first await so concurrent dispatch calls cannot reuse the ID.
+    this.dispatches.set(dispatchId, tracked);
 
     let response: Response;
     try {
@@ -597,7 +586,7 @@ export class RemoteRunnerCoordinator {
         tracked.recoveryNote = `Runner returned HTTP ${response.status}; marked unverifiable without retry.`;
       } else {
         // Deterministic 4xx rejection means the worker was definitely NOT spawned
-        this.dispatches.delete(request.dispatchId);
+        this.dispatches.delete(dispatchId);
       }
       throw error;
     }

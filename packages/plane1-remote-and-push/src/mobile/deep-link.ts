@@ -4,15 +4,13 @@ export const COMMUTE_DEEP_LINK_SCHEME = 'opcorbit' as const;
 
 const SAFE_IDENTIFIER_PATTERN = /^[A-Za-z0-9._:@-]{1,160}$/;
 
+function isValidEntityId(entityId: string): boolean {
+  return entityId !== '.' && !entityId.includes('..') && SAFE_IDENTIFIER_PATTERN.test(entityId);
+}
+
 function assertValidEntityId(entityId: string, label: string): string {
   const trimmed = entityId.trim();
-  if (
-    !trimmed ||
-    trimmed.includes('..') ||
-    trimmed.includes('/') ||
-    trimmed.includes('\\') ||
-    !SAFE_IDENTIFIER_PATTERN.test(trimmed)
-  ) {
+  if (!isValidEntityId(trimmed)) {
     throw new Error(`Invalid ${label} for deep link: "${entityId}"`);
   }
   return trimmed;
@@ -69,7 +67,8 @@ export type ParsedCommuteDeepLink =
  */
 export function parseCommuteDeepLink(rawUrl: string): ParsedCommuteDeepLink {
   const trimmed = rawUrl.trim();
-  if (!trimmed.startsWith(`${COMMUTE_DEEP_LINK_SCHEME}://`)) {
+  const schemePrefix = `${COMMUTE_DEEP_LINK_SCHEME}://`;
+  if (!trimmed.startsWith(schemePrefix)) {
     return {
       ok: false,
       code: ERR_DEEP_LINK_INVALID,
@@ -88,9 +87,11 @@ export function parseCommuteDeepLink(rawUrl: string): ParsedCommuteDeepLink {
     };
   }
 
-  const host = parsed.hostname.toLowerCase();
-  const segments = parsed.pathname.split('/').filter((seg) => seg.length > 0);
-  if (segments.length !== 1 || !segments[0]) {
+  // URL.pathname normalizes dot segments, so validate the original path.
+  const encodedEntityId = /^[^/?#]*\/([^/?#]+)(?=[?#]|$)/.exec(
+    trimmed.slice(schemePrefix.length),
+  )?.[1];
+  if (!encodedEntityId) {
     return {
       ok: false,
       code: ERR_DEEP_LINK_INVALID,
@@ -100,7 +101,7 @@ export function parseCommuteDeepLink(rawUrl: string): ParsedCommuteDeepLink {
 
   let entityId: string;
   try {
-    entityId = decodeURIComponent(segments[0]);
+    entityId = decodeURIComponent(encodedEntityId);
   } catch {
     return {
       ok: false,
@@ -109,12 +110,7 @@ export function parseCommuteDeepLink(rawUrl: string): ParsedCommuteDeepLink {
     };
   }
 
-  if (
-    entityId.includes('..') ||
-    entityId.includes('/') ||
-    entityId.includes('\\') ||
-    !SAFE_IDENTIFIER_PATTERN.test(entityId)
-  ) {
+  if (!isValidEntityId(entityId)) {
     return {
       ok: false,
       code: ERR_DEEP_LINK_INVALID,
@@ -122,6 +118,7 @@ export function parseCommuteDeepLink(rawUrl: string): ParsedCommuteDeepLink {
     };
   }
 
+  const host = parsed.hostname.toLowerCase();
   if (host === 'needs-you') {
     return {
       ok: true,

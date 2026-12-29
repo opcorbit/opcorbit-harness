@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { addAbortListener } from 'node:events';
 import {
   createGuardAuditEvent,
   emitGuardAudit,
@@ -83,8 +84,9 @@ interface ActiveSlot {
 interface QueuedWaiter {
   readonly holderId: string;
   readonly metadata?: Readonly<Record<string, unknown>>;
+  readonly signal?: AbortSignal;
   readonly resolve: (lease: SerialBucketLease) => void;
-  readonly reject: (error: Error) => void;
+  readonly abort: () => void;
   readonly cleanup: () => void;
   settled: boolean;
 }
@@ -92,6 +94,25 @@ interface QueuedWaiter {
 interface BucketSlotTable {
   active: ActiveSlot | null;
   queue: QueuedWaiter[];
+}
+
+function queueAbortedError(
+  bucketKey: string,
+  requesterId: string,
+  holder: ActiveSlot | null | undefined,
+  queueDepth: number,
+): SerialBucketContentionError {
+  return new SerialBucketContentionError({
+    bucketKey,
+    requesterId,
+    holderId: holder?.holderId ?? '',
+    holderAcquiredAt: holder?.acquiredAt ?? '',
+    queueDepth,
+    reason: 'queue_aborted',
+    message: holder
+      ? undefined
+      : `Serial bucket "${bucketKey}" acquisition aborted for "${requesterId}" (queue_aborted)`,
+  });
 }
 
 export interface SerialBucketMutexOptions {
@@ -161,6 +182,11 @@ export class SerialBucketMutex {
     while (table.queue.length > 0 && table.active === null) {
       const waiter = table.queue.shift()!;
       if (waiter.settled) continue;
+      // A preceding abort listener can release the holder before our listener runs.
+      if (waiter.signal?.aborted) {
+        waiter.abort();
+        continue;
+      }
       waiter.settled = true;
       waiter.cleanup();
 
@@ -200,6 +226,12 @@ export class SerialBucketMutex {
     const holderId = options.holderId.trim();
     if (!holderId) {
       throw new Error('SerialBucketMutex.acquire requires a non-empty holderId');
+    }
+
+    const signal = options.signal;
+    if (signal?.aborted) {
+      const existing = this.buckets.get(bucketKey);
+      throw queueAbortedError(bucketKey, holderId, existing?.active, existing?.queue.length ?? 0);
     }
 
     const table = this.getOrCreateTable(bucketKey);
@@ -264,28 +296,16 @@ export class SerialBucketMutex {
       throw err;
     }
 
-    if (options.signal?.aborted) {
-      throw new SerialBucketContentionError({
-        bucketKey,
-        requesterId: holderId,
-        holderId: currentHolder.holderId,
-        holderAcquiredAt: currentHolder.acquiredAt,
-        queueDepth: table.queue.length,
-        reason: 'queue_aborted',
-      });
-    }
-
     return new Promise<SerialBucketLease>((resolve, reject) => {
       let timer: ReturnType<typeof setTimeout> | null = null;
+      let abortListener: Disposable | undefined;
 
       const cleanup = () => {
         if (timer) {
           clearTimeout(timer);
           timer = null;
         }
-        if (options.signal) {
-          options.signal.removeEventListener('abort', onAbort);
-        }
+        abortListener?.[Symbol.dispose]();
       };
 
       const removeFromQueue = (target: QueuedWaiter) => {
@@ -295,35 +315,28 @@ export class SerialBucketMutex {
         }
       };
 
-      const waiter: QueuedWaiter = {
-        holderId,
-        metadata: options.metadata,
-        resolve,
-        reject,
-        cleanup,
-        settled: false,
-      };
-
       const onAbort = () => {
         if (waiter.settled) return;
         waiter.settled = true;
         cleanup();
         removeFromQueue(waiter);
-        const activeNow = table.active ?? currentHolder;
         reject(
-          new SerialBucketContentionError({
-            bucketKey,
-            requesterId: holderId,
-            holderId: activeNow.holderId,
-            holderAcquiredAt: activeNow.acquiredAt,
-            queueDepth: table.queue.length,
-            reason: 'queue_aborted',
-          }),
+          queueAbortedError(bucketKey, holderId, table.active ?? currentHolder, table.queue.length),
         );
       };
 
-      if (options.signal) {
-        options.signal.addEventListener('abort', onAbort, { once: true });
+      const waiter: QueuedWaiter = {
+        holderId,
+        metadata: options.metadata,
+        signal,
+        resolve,
+        abort: onAbort,
+        cleanup,
+        settled: false,
+      };
+
+      if (signal) {
+        abortListener = addAbortListener(signal, onAbort);
       }
 
       if (

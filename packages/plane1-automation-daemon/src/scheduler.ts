@@ -150,6 +150,10 @@ export interface SchedulerHealthStatus {
   readonly jobs: readonly JobStatusSummary[];
 }
 
+type JobCompletion =
+  | { readonly completed: false; readonly completedAtMs: null }
+  | { readonly completed: true; readonly completedAtMs: number | null };
+
 interface InternalJobState {
   readonly jobId: string;
   readonly displayName: string;
@@ -162,9 +166,15 @@ interface InternalJobState {
   readonly registeredAtMs: number;
   enabled: boolean;
   lastScheduledSlotMs: number | null;
-  completed: boolean;
-  completedAtMs: number | null;
+  completion: JobCompletion;
   readonly executedSlotKeys: Set<string>;
+}
+
+function latestKnownTimestamp(current: number | null, restored: number | null): number | null {
+  if (current === null || restored === null) {
+    return current ?? restored;
+  }
+  return Math.max(current, restored);
 }
 
 const ISO_WITH_TZ_REGEX =
@@ -290,8 +300,7 @@ export class AutomationSchedulerDaemon {
         registeredAtMs,
         enabled: definition.enabled ?? true,
         lastScheduledSlotMs: definition.initialLastScheduledSlotMs ?? null,
-        completed: false,
-        completedAtMs: null,
+        completion: { completed: false, completedAtMs: null },
         executedSlotKeys: new Set<string>(),
       });
       return;
@@ -308,8 +317,7 @@ export class AutomationSchedulerDaemon {
       registeredAtMs,
       enabled: definition.enabled ?? true,
       lastScheduledSlotMs: definition.initialLastScheduledSlotMs ?? null,
-      completed: false,
-      completedAtMs: null,
+      completion: { completed: false, completedAtMs: null },
       executedSlotKeys: new Set<string>(),
     });
   }
@@ -336,7 +344,7 @@ export class AutomationSchedulerDaemon {
 
     for (const job of this.jobs.values()) {
       let nextSlotMs: number | null = null;
-      if (job.enabled && !job.completed) {
+      if (job.enabled && !job.completion.completed) {
         if (job.scheduleKind === 'cron' && job.parsedCron && job.timezone) {
           const cursor = job.lastScheduledSlotMs ?? nowMs;
           nextSlotMs = getNextCronSlot(job.parsedCron, job.timezone, cursor);
@@ -351,7 +359,7 @@ export class AutomationSchedulerDaemon {
         scheduleKind: job.scheduleKind,
         misfirePolicy: job.misfirePolicy,
         enabled: job.enabled,
-        completed: job.completed,
+        completed: job.completion.completed,
         lastScheduledSlotIso:
           job.lastScheduledSlotMs !== null
             ? new Date(job.lastScheduledSlotMs).toISOString()
@@ -388,8 +396,7 @@ export class AutomationSchedulerDaemon {
       jobs.push({
         jobId: job.jobId,
         lastScheduledSlotMs: job.lastScheduledSlotMs,
-        completed: job.completed,
-        completedAtMs: job.completedAtMs,
+        ...job.completion,
         executedSlotKeys: [...job.executedSlotKeys],
       });
     }
@@ -403,16 +410,27 @@ export class AutomationSchedulerDaemon {
 
   restoreState(snapshot: SchedulerStateSnapshot): void {
     assertPlane1(snapshot.plane, 'restoreState');
-    this.lastTickAtMs = snapshot.lastTickAtMs;
+    // A snapshot can carry progress missing from this daemon even if some of
+    // its fields predate live progress. Merge each field independently.
+    this.lastTickAtMs = latestKnownTimestamp(this.lastTickAtMs, snapshot.lastTickAtMs);
     for (const persisted of snapshot.jobs) {
       const job = this.jobs.get(persisted.jobId);
       if (!job) {
         continue;
       }
-      job.lastScheduledSlotMs = persisted.lastScheduledSlotMs;
-      job.completed = persisted.completed;
-      job.completedAtMs = persisted.completedAtMs;
-      job.executedSlotKeys.clear();
+      job.lastScheduledSlotMs = latestKnownTimestamp(
+        job.lastScheduledSlotMs,
+        persisted.lastScheduledSlotMs,
+      );
+      if (job.scheduleKind === 'one_shot' && persisted.completed) {
+        job.completion = {
+          completed: true,
+          completedAtMs: latestKnownTimestamp(
+            job.completion.completedAtMs,
+            persisted.completedAtMs,
+          ),
+        };
+      }
       for (const key of persisted.executedSlotKeys) {
         job.executedSlotKeys.add(key);
       }
@@ -425,7 +443,7 @@ export class AutomationSchedulerDaemon {
     }
     this.lifecycle = 'running';
     this.startedAtMs = this.clock.now();
-    this.lastTickAtMs = this.startedAtMs;
+    this.lastTickAtMs = latestKnownTimestamp(this.lastTickAtMs, this.startedAtMs);
 
     if (this.healthServerConfig) {
       await this.startHealthServer(this.healthServerConfig);
@@ -521,24 +539,28 @@ export class AutomationSchedulerDaemon {
       return;
     }
     const nowMs = explicitNowMs ?? this.clock.now();
+    const previousTickAtMs = this.lastTickAtMs;
+    if (previousTickAtMs !== null && nowMs < previousTickAtMs) {
+      return;
+    }
+    this.lastTickAtMs = nowMs;
 
     if (
-      this.lastTickAtMs !== null &&
-      nowMs - this.lastTickAtMs >
+      previousTickAtMs !== null &&
+      nowMs - previousTickAtMs >
         this.tickIntervalMs + this.sleepDetectionThresholdMs
     ) {
       this.recordAudit('wake_detected', undefined, {
-        previousTickIso: new Date(this.lastTickAtMs).toISOString(),
+        previousTickIso: new Date(previousTickAtMs).toISOString(),
         currentTickIso: new Date(nowMs).toISOString(),
-        sleepDurationMs: nowMs - this.lastTickAtMs,
+        sleepDurationMs: nowMs - previousTickAtMs,
       });
     }
-    this.lastTickAtMs = nowMs;
 
     const dispatches: ScheduledJobInvocation[] = [];
 
     for (const job of this.jobs.values()) {
-      if (!job.enabled || job.completed) {
+      if (!job.enabled || job.completion.completed) {
         continue;
       }
 
@@ -646,8 +668,7 @@ export class AutomationSchedulerDaemon {
     const ageMs = nowMs - job.runAtMs;
     const isOnTime = ageMs <= job.graceWindowMs;
 
-    job.completed = true;
-    job.completedAtMs = nowMs;
+    job.completion = { completed: true, completedAtMs: nowMs };
     job.lastScheduledSlotMs = job.runAtMs;
 
     if (!isOnTime && job.misfirePolicy === 'skip') {

@@ -155,7 +155,17 @@ export interface QuotaVelocityGuardOptions {
 interface SamplePoint {
   readonly timestampMs: number;
   readonly usedPercent: number;
-  readonly resetAt: string | null;
+}
+
+interface BucketState {
+  readonly timestampMs: number;
+  readonly reading: QuotaBucketReading;
+  readonly history: SamplePoint[];
+}
+
+interface CollectorState {
+  readonly timestampMs: number;
+  readonly health: CollectorHealthSnapshot;
 }
 
 function round2(n: number): number {
@@ -199,12 +209,8 @@ export class QuotaVelocityGuard {
   private readonly failClosedOnMissingTelemetry: boolean;
   private readonly auditSink?: GuardAuditSink;
 
-  private readonly latestReadings = new Map<QuotaBucketId, QuotaBucketReading>();
-  private readonly sampleHistory = new Map<QuotaBucketId, SamplePoint[]>();
-  private readonly collectorHealth = new Map<
-    QuotaSourceCli,
-    CollectorHealthSnapshot
-  >();
+  private readonly buckets = new Map<QuotaBucketId, BucketState>();
+  private readonly collectorHealth = new Map<QuotaSourceCli, CollectorState>();
 
   constructor(options: QuotaVelocityGuardOptions = {}) {
     this.collectors = options.collectors ?? [];
@@ -241,7 +247,7 @@ export class QuotaVelocityGuard {
             sourceCli: collector.sourceCli,
             status: 'degraded',
             buckets: [],
-            collectedAt: new Date().toISOString(),
+            collectedAt: new Date(startedAt).toISOString(),
             latencyMs: Math.max(0, Date.now() - startedAt),
             degradedReason: err instanceof Error ? err.message : String(err),
           };
@@ -261,71 +267,81 @@ export class QuotaVelocityGuard {
    * for velocity delta calculation.
    */
   ingestCollectionResult(result: QuotaCollectionResult): void {
-    this.collectorHealth.set(result.sourceCli, {
-      sourceCli: result.sourceCli,
-      status: result.status,
-      degradedReason: result.degradedReason,
-      collectedAt: result.collectedAt,
-      latencyMs: result.latencyMs,
+    // Bucket readings have their own observation times, independent of collector health.
+    this.recordReadings(result.buckets);
+
+    const { sourceCli, status, degradedReason, collectedAt, latencyMs } = result;
+    const timestampMs = Date.parse(collectedAt);
+    const previous = this.collectorHealth.get(sourceCli);
+    if (Number.isNaN(timestampMs) || (previous && timestampMs <= previous.timestampMs)) {
+      return;
+    }
+    this.collectorHealth.set(sourceCli, {
+      timestampMs,
+      health: { sourceCli, status, degradedReason, collectedAt, latencyMs },
     });
 
-    if (result.status !== 'ok' && result.degradedReason) {
+    if (status !== 'ok' && degradedReason) {
       emitGuardAudit(
         this.auditSink,
         createGuardAuditEvent({
           category: 'quota_guard',
           action: 'collector_degraded',
           severity: 'warn',
-          reason: `${result.sourceCli} quota collector ${result.status}: ${result.degradedReason}`,
-          details: {
-            sourceCli: result.sourceCli,
-            status: result.status,
-            latencyMs: result.latencyMs,
-            degradedReason: result.degradedReason,
-          },
+          reason: `${sourceCli} quota collector ${status}: ${degradedReason}`,
+          details: { sourceCli, status, latencyMs, degradedReason },
         }),
       );
     }
-
-    this.recordReadings(result.buckets);
   }
 
   /**
    * Directly records bucket readings (useful for pushing readings from external pollers or tests).
    */
   recordReadings(readings: readonly QuotaBucketReading[]): void {
-    for (const reading of readings) {
-      const tsMs = Date.parse(reading.collectedAt);
-      const sampleTimeMs = Number.isNaN(tsMs) ? Date.now() : tsMs;
-      this.latestReadings.set(reading.bucketId, reading);
+    for (const input of readings) {
+      const { bucketId, collectedAt } = input;
+      const timestampMs = Date.parse(collectedAt);
+      const previous = this.buckets.get(bucketId);
+      // Only newer observations can replace the reading or change the burst baseline.
+      if (Number.isNaN(timestampMs) || (previous && timestampMs <= previous.timestampMs)) {
+        continue;
+      }
 
-      const history = this.sampleHistory.get(reading.bucketId) ?? [];
-      // If window reset occurred (resetAt shifted forward or usage dropped sharply), reset baseline history
-      const prev = history[history.length - 1];
+      const reading: QuotaBucketReading = {
+        bucketId,
+        collectedAt,
+        providerFamily: input.providerFamily,
+        sourceCli: input.sourceCli,
+        window: input.window,
+        usedPercent: input.usedPercent,
+        remainingPercent: input.remainingPercent,
+        resetAt: input.resetAt,
+        windowDurationMs: input.windowDurationMs,
+        label: input.label,
+      };
+      const { usedPercent, resetAt } = reading;
+      const history = previous?.history ?? [];
+      const last = previous?.reading;
       if (
-        prev &&
-        ((prev.resetAt && reading.resetAt && prev.resetAt !== reading.resetAt) ||
-          reading.usedPercent + 10 < prev.usedPercent)
+        last &&
+        ((last.resetAt && resetAt && last.resetAt !== resetAt) ||
+          usedPercent + 10 < last.usedPercent)
       ) {
         history.length = 0;
       }
 
-      history.push({
-        timestampMs: sampleTimeMs,
-        usedPercent: reading.usedPercent,
-        resetAt: reading.resetAt,
-      });
-
-      const cutoff = sampleTimeMs - this.historyRetentionMs;
-      while (history.length > 2 && (history[0]?.timestampMs ?? sampleTimeMs) < cutoff) {
+      history.push({ timestampMs, usedPercent });
+      const cutoff = timestampMs - this.historyRetentionMs;
+      while (history.length > 2 && (history[0]?.timestampMs ?? timestampMs) < cutoff) {
         history.shift();
       }
-      this.sampleHistory.set(reading.bucketId, history);
+      this.buckets.set(bucketId, { timestampMs, reading, history });
     }
   }
 
   private evaluateBucket(
-    reading: QuotaBucketReading,
+    { reading, history }: BucketState,
     nowMs: number,
   ): QuotaBucketStatusSnapshot {
     // 1. Pace excess relative to linear window progress (if resetAt is known)
@@ -346,8 +362,7 @@ export class QuotaVelocityGuard {
 
     // 2. Sample burst excess relative to expected slope across observed history samples
     let sampleBurstExcessPp: number | null = null;
-    const history = this.sampleHistory.get(reading.bucketId);
-    if (history && history.length >= 2 && reading.windowDurationMs > 0) {
+    if (history.length >= 2 && reading.windowDurationMs > 0) {
       const latest = history[history.length - 1]!;
       let maxBurst = Number.NEGATIVE_INFINITY;
       for (let i = 0; i < history.length - 1; i++) {
@@ -441,14 +456,13 @@ export class QuotaVelocityGuard {
 
   getTrafficLightSnapshot(nowMs: number = Date.now()): QuotaTrafficLightSnapshot {
     const buckets: QuotaBucketStatusSnapshot[] = [];
-    for (const reading of this.latestReadings.values()) {
-      buckets.push(this.evaluateBucket(reading, nowMs));
+    for (const state of this.buckets.values()) {
+      buckets.push(this.evaluateBucket(state, nowMs));
     }
     buckets.sort((a, b) => a.bucketId.localeCompare(b.bucketId));
 
-    const collectors = [...this.collectorHealth.values()].sort((a, b) =>
-      a.sourceCli.localeCompare(b.sourceCli),
-    );
+    const collectors = Array.from(this.collectorHealth.values(), ({ health }) => ({ ...health }))
+      .sort((a, b) => a.sourceCli.localeCompare(b.sourceCli));
     const serialLocks = this.serialMutex.getAllStates();
     const alerts: QuotaAlertSummary[] = [];
 

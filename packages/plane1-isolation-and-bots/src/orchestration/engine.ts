@@ -369,6 +369,80 @@ export class OrchestrationEngine {
   }
 
   /**
+   * Starts a new attempt for the latest failed execution dispatch in the run.
+   */
+  retryFailedTask(
+    runId: string,
+    assignment: DispatchAssignment,
+    failedDispatchId: string,
+  ): OrchestrationDispatch {
+    const run = this.runs.get(runId);
+    if (!run) {
+      throw new OrchestrationError('RUN_NOT_FOUND', `Run not found: ${runId}`);
+    }
+
+    const task = this.tasks.get(assignment.taskId);
+    if (!task || task.runId !== runId) {
+      throw new OrchestrationError('TASK_NOT_FOUND', `Task ${assignment.taskId} not found in run ${runId}.`);
+    }
+
+    const failedDispatch = this.dispatches.get(failedDispatchId);
+    if (!failedDispatch || failedDispatch.runId !== runId || failedDispatch.taskId !== task.id) {
+      throw new OrchestrationError('DISPATCH_NOT_FOUND', `Dispatch ${failedDispatchId} not found for task ${task.id}.`);
+    }
+
+    if (task.taskKind !== 'execution' || task.status !== 'failed') {
+      throw new OrchestrationError('TASK_NOT_RETRYABLE', `Task ${task.id} must be a failed execution task.`);
+    }
+
+    const hasNewerAttempt = [...this.dispatches.values()].some(
+      (dispatch) => dispatch.taskId === task.id && dispatch.attemptNo > failedDispatch.attemptNo,
+    );
+    if (failedDispatch.status !== 'worker_done_failed' || hasNewerAttempt) {
+      throw new OrchestrationError(
+        'DISPATCH_NOT_RETRYABLE',
+        `Dispatch ${failedDispatchId} must be the latest failed attempt for task ${task.id}.`,
+      );
+    }
+
+    const expectedSha8 =
+      normalizeSha8(assignment.expectedDossierSha8, 'expectedDossierSha8') ??
+      task.expectedDossierSha8;
+    const now = new Date().toISOString();
+    const dispatch: OrchestrationDispatch = {
+      id: makeId('disp'),
+      runId,
+      taskId: task.id,
+      workerBotId: assignment.workerBotId,
+      attemptNo: failedDispatch.attemptNo + 1,
+      status: 'running',
+      expectedDossierSha8: expectedSha8,
+      receiptDossierSha8: null,
+      summary: null,
+      dispatchedAt: now,
+      settledAt: null,
+    };
+
+    this.dispatches.set(dispatch.id, dispatch);
+    task.assignedBotId = dispatch.workerBotId;
+    task.status = 'running';
+    task.expectedDossierSha8 = expectedSha8;
+    task.receivedDossierSha8 = null;
+    task.dossierMatchStatus = expectedSha8 ? 'pending' : 'not_applicable';
+    task.mergeAllowed = false;
+    task.resultSummary = null;
+    task.redFlagReason = null;
+    task.terminalAt = null;
+    task.updatedAt = now;
+
+    run.status = 'running';
+    run.completedAt = null;
+    run.updatedAt = now;
+
+    return { ...dispatch };
+  }
+
+  /**
    * Settles a worker dispatch on `worker_done`, enforces blind-review dossierSha8 consistency,
    * updates downstream DAG tasks, and notifies registered wakeup listeners.
    */
@@ -455,8 +529,13 @@ export class OrchestrationEngine {
     // Recompute downstream DAG tasks within the run
     const newlyReadyTaskIds: string[] = [];
     for (const candidate of this.tasks.values()) {
-      if (candidate.runId !== run.id || candidate.status !== 'pending') continue;
-      if (candidate.dependsOnTaskIds.includes(task.id) && task.status !== 'succeeded') {
+      if (candidate.runId !== run.id) continue;
+      const recheckBlockedTask =
+        candidate.status === 'blocked' &&
+        task.status === 'succeeded' &&
+        candidate.dependsOnTaskIds.includes(task.id);
+      if (candidate.status !== 'pending' && !recheckBlockedTask) continue;
+      if (task.status !== 'succeeded' && candidate.dependsOnTaskIds.includes(task.id)) {
         candidate.status = 'blocked';
         candidate.updatedAt = now;
         continue;
@@ -487,6 +566,16 @@ export class OrchestrationEngine {
     }
     run.updatedAt = now;
 
+    // Snapshot this settlement before a wake listener can start a retry.
+    const event: WorkerDoneEvent = {
+      dispatch: { ...dispatch },
+      task: { ...task, dependsOnTaskIds: [...task.dependsOnTaskIds] },
+      run: { ...run },
+      mergeAllowed,
+      redFlagReason,
+      newlyReadyTaskIds,
+    };
+
     // Wake coordinator (rootBotId) on worker_done
     this.emitWake({
       recipientBotId: run.rootBotId,
@@ -496,15 +585,6 @@ export class OrchestrationEngine {
       taskId: task.id,
       triggeredAt: now,
     });
-
-    const event: WorkerDoneEvent = {
-      dispatch: { ...dispatch },
-      task: { ...task, dependsOnTaskIds: [...task.dependsOnTaskIds] },
-      run: { ...run },
-      mergeAllowed,
-      redFlagReason,
-      newlyReadyTaskIds,
-    };
 
     for (const listener of this.workerDoneListeners) {
       listener(event);
