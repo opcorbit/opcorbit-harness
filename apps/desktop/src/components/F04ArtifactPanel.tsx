@@ -102,6 +102,8 @@ export function F04ArtifactPanel({
 
   const imeInputRef = useRef<HTMLInputElement | null>(null);
   const autoVerifyRanRef = useRef(false);
+  const panelGenRef = useRef<number>(1);
+  const inflightControllersRef = useRef<Set<AbortController>>(new Set());
 
   const normalizedServerUrl = (() => {
     try {
@@ -117,40 +119,132 @@ export function F04ArtifactPanel({
     Boolean(sessionToken) &&
     sessionOrigin === normalizedServerUrl;
 
-  // Fail-closed screen hygiene: clear in-memory preview & artifact list immediately on C01 revocation or auth loss.
-  // Note: persisted disk artifact & .f04-bindings/*.binding.json stay bound to their originalReleaseEpoch.
+  const latestContextRef = useRef({
+    authenticated: isAuthenticatedOnOrigin,
+    revoked: revokedCleared,
+    epoch: currentReleaseEpoch,
+    origin: normalizedServerUrl,
+    token: sessionToken,
+  });
+  latestContextRef.current = {
+    authenticated: isAuthenticatedOnOrigin,
+    revoked: revokedCleared,
+    epoch: currentReleaseEpoch,
+    origin: normalizedServerUrl,
+    token: sessionToken,
+  };
+
+  const beginPanelRequest = useCallback(() => {
+    const controller = new AbortController();
+    inflightControllersRef.current.add(controller);
+    return {
+      controller,
+      gen: panelGenRef.current,
+      epoch: latestContextRef.current.epoch,
+      origin: latestContextRef.current.origin,
+      token: latestContextRef.current.token,
+    };
+  }, []);
+
+  const finishPanelRequest = useCallback((controller: AbortController) => {
+    inflightControllersRef.current.delete(controller);
+  }, []);
+
+  const isResponseCurrent = useCallback(
+    (req: {
+      controller: AbortController;
+      gen: number;
+      epoch: number;
+      origin: string;
+      token: string | null;
+    }) => {
+      const cur = latestContextRef.current;
+      return (
+        !req.controller.signal.aborted &&
+        req.gen === panelGenRef.current &&
+        cur.authenticated &&
+        !cur.revoked &&
+        cur.epoch === req.epoch &&
+        cur.origin === req.origin &&
+        cur.token === req.token
+      );
+    },
+    [],
+  );
+
+  const abortInflightRequests = useCallback(() => {
+    panelGenRef.current += 1;
+    for (const ctrl of inflightControllersRef.current) {
+      ctrl.abort();
+    }
+    inflightControllersRef.current.clear();
+  }, []);
+
   useEffect(() => {
+    return () => {
+      abortInflightRequests();
+    };
+  }, [abortInflightRequests]);
+
+  // Fail-closed screen hygiene (P1-01): on C01 revocation, auth loss, epoch advance, or origin/token switch,
+  // immediately bump panelGenRef, abort EVERY in-flight F04 request, and wipe in-memory list/preview/receipts.
+  // Persisted disk artifact & .f04-bindings/*.binding.json stay bound to their originalReleaseEpoch.
+  useEffect(() => {
+    abortInflightRequests();
     if (revokedCleared || !isAuthenticatedOnOrigin) {
       setAuthorizedArtifacts([]);
+      setSelectedArtifactId(F04_DEFAULT_ARTIFACT_ID);
       setReopenReceipt(null);
       setServerVerification(null);
       setExportedArtifact(null);
+      setSavedReceipt(null);
+      setViewClosed(true);
+      setBusyStep(null);
+    } else {
+      setReopenReceipt(null);
+      setServerVerification(null);
       setViewClosed(true);
     }
-  }, [revokedCleared, isAuthenticatedOnOrigin, normalizedServerUrl, sessionToken]);
+  }, [
+    revokedCleared,
+    isAuthenticatedOnOrigin,
+    normalizedServerUrl,
+    sessionToken,
+    currentReleaseEpoch,
+    abortInflightRequests,
+  ]);
 
   const loadAuthorizedArtifacts = useCallback(async () => {
     if (revokedCleared || !isAuthenticatedOnOrigin || !sessionToken) {
       setAuthorizedArtifacts([]);
       return;
     }
-    const res = await fetchDesktopAuthorizedArtifacts({
-      serverUrl: normalizedServerUrl,
-      sessionToken,
-      sessionOrigin,
-    });
-    if (!res.ok) {
-      if (res.clearClientCache || res.status === 401) {
-        onAuthInvalidated?.(res.message);
+    const req = beginPanelRequest();
+    try {
+      const res = await fetchDesktopAuthorizedArtifacts({
+        serverUrl: normalizedServerUrl,
+        sessionToken,
+        sessionOrigin,
+        abortSignal: req.controller.signal,
+      });
+      if (!isResponseCurrent(req)) {
+        return;
       }
-      return;
-    }
-    setAuthorizedArtifacts(res.artifacts);
-    if (
-      res.artifacts.length > 0 &&
-      !res.artifacts.some((a) => a.artifactId === selectedArtifactId)
-    ) {
-      setSelectedArtifactId(res.artifacts[0]!.artifactId);
+      if (!res.ok) {
+        if (res.clearClientCache || res.status === 401) {
+          onAuthInvalidated?.(res.message);
+        }
+        return;
+      }
+      setAuthorizedArtifacts(res.artifacts);
+      if (
+        res.artifacts.length > 0 &&
+        !res.artifacts.some((a) => a.artifactId === selectedArtifactId)
+      ) {
+        setSelectedArtifactId(res.artifacts[0]!.artifactId);
+      }
+    } finally {
+      finishPanelRequest(req.controller);
     }
   }, [
     revokedCleared,
@@ -160,6 +254,9 @@ export function F04ArtifactPanel({
     sessionOrigin,
     selectedArtifactId,
     onAuthInvalidated,
+    beginPanelRequest,
+    finishPanelRequest,
+    isResponseCurrent,
   ]);
 
   useEffect(() => {
@@ -180,6 +277,7 @@ export function F04ArtifactPanel({
       onVerificationUpdate(`导出被拒绝 (Fail-Closed): ${errObj.code}`);
       return null;
     }
+    const req = beginPanelRequest();
     setBusyStep('saving');
     setReopenRejection(null);
     try {
@@ -188,7 +286,11 @@ export function F04ArtifactPanel({
         sessionToken,
         sessionOrigin,
         artifactId: selectedArtifactId,
+        abortSignal: req.controller.signal,
       });
+      if (!isResponseCurrent(req)) {
+        return null;
+      }
 
       if (!exportedRes.ok) {
         if (exportedRes.clearClientCache || exportedRes.status === 401) {
@@ -207,6 +309,10 @@ export function F04ArtifactPanel({
       }
 
       const exp = exportedRes.exported;
+      // Verify generation/auth/epoch STILL valid right before persisting to local disk storage
+      if (!isResponseCurrent(req)) {
+        return null;
+      }
       const receipt = await saveVerifiedArtifact({
         filename: F04_DEFAULT_FILENAME,
         content: exp.contentUtf8,
@@ -217,6 +323,9 @@ export function F04ArtifactPanel({
         serverReleaseReceiptId: exp.serverReleaseReceiptId,
         boundOrigin: exp.boundOrigin,
       });
+      if (!isResponseCurrent(req)) {
+        return null;
+      }
 
       setExportedArtifact(exp);
       setSavedReceipt(receipt);
@@ -228,12 +337,18 @@ export function F04ArtifactPanel({
       );
       return receipt;
     } catch (err) {
+      if (!isResponseCurrent(req)) {
+        return null;
+      }
       const normalized = normalizeSecurityError(err);
       setReopenRejection(normalized);
       onVerificationUpdate(`落盘失败: ${normalized.code}`);
       return null;
     } finally {
-      setBusyStep(null);
+      finishPanelRequest(req.controller);
+      if (req.gen === panelGenRef.current) {
+        setBusyStep(null);
+      }
     }
   };
 
@@ -247,6 +362,17 @@ export function F04ArtifactPanel({
 
   // Step 3: Dual-Gate Reopen Verification (Local Disk SHA-256 + Persisted Original Epoch + Independent Server C01 Check).
   const handleReopenAndVerify = async (): Promise<VerifiedReopenReceipt | null> => {
+    if (revokedCleared || !isAuthenticatedOnOrigin || !sessionToken) {
+      setViewClosed(true);
+      setReopenReceipt(null);
+      setServerVerification(null);
+      setReopenRejection({
+        code: 'AUTH_REQUIRED_OR_REVOKED',
+        message: '当前未认证或已撤权，拒绝重开与展示磁盘正文。',
+      });
+      return null;
+    }
+    const req = beginPanelRequest();
     setBusyStep('reopening');
     setReopenRejection(null);
     try {
@@ -257,7 +383,12 @@ export function F04ArtifactPanel({
         serverUrl: normalizedServerUrl,
         sessionToken,
         sessionOrigin,
+        abortSignal: req.controller.signal,
       });
+      // P1-01: Discard late responses if C01 revoke/auth loss/epoch advance occurred while in-flight
+      if (!isResponseCurrent(req)) {
+        return null;
+      }
 
       if (!result.ok) {
         setViewClosed(true);
@@ -281,6 +412,18 @@ export function F04ArtifactPanel({
         return null;
       }
 
+      if (
+        result.localReceipt.original_release_epoch <
+          latestContextRef.current.epoch ||
+        result.serverVerification.authoritativeServerEpoch <
+          latestContextRef.current.epoch
+      ) {
+        setViewClosed(true);
+        setReopenReceipt(null);
+        setServerVerification(null);
+        return null;
+      }
+
       setViewClosed(false);
       setReopenReceipt(result.localReceipt);
       setServerVerification(result.serverVerification);
@@ -289,7 +432,10 @@ export function F04ArtifactPanel({
       );
       return result.localReceipt;
     } finally {
-      setBusyStep(null);
+      finishPanelRequest(req.controller);
+      if (req.gen === panelGenRef.current) {
+        setBusyStep(null);
+      }
     }
   };
 
@@ -433,7 +579,7 @@ export function F04ArtifactPanel({
               value={selectedArtifactId}
               onChange={(e) => setSelectedArtifactId(e.target.value)}
             >
-              {authorizedArtifacts.length === 0 ? (
+              {!isAuthenticatedOnOrigin || revokedCleared || authorizedArtifacts.length === 0 ? (
                 <option value={F04_DEFAULT_ARTIFACT_ID}>
                   {F04_DEFAULT_ARTIFACT_ID}（登录后拉取实时清单）
                 </option>
@@ -695,7 +841,12 @@ export function F04ArtifactPanel({
         <section className="tile stack" style={{ gap: 7, padding: '12px 14px' }}>
           <div className="between">
             <h3>受控文件预览（仅双端核验通过后释放正文）</h3>
-            {reopenReceipt && serverVerification ? (
+            {isAuthenticatedOnOrigin &&
+            !revokedCleared &&
+            reopenReceipt &&
+            serverVerification &&
+            reopenReceipt.original_release_epoch >= currentReleaseEpoch &&
+            serverVerification.authoritativeServerEpoch >= currentReleaseEpoch ? (
               <span className="chip tone-good">本地 SHA-256 + 服务端 C01 双重通过</span>
             ) : viewClosed ? (
               <span className="chip tone-warn">视图已锁闭 · 未放行磁盘正文</span>
@@ -703,7 +854,12 @@ export function F04ArtifactPanel({
               <span className="chip tone-info">已绑定落盘 · 待关闭重开双端核验</span>
             )}
           </div>
-          {reopenReceipt && serverVerification ? (
+          {isAuthenticatedOnOrigin &&
+          !revokedCleared &&
+          reopenReceipt &&
+          serverVerification &&
+          reopenReceipt.original_release_epoch >= currentReleaseEpoch &&
+          serverVerification.authoritativeServerEpoch >= currentReleaseEpoch ? (
             <div
               className="code-block"
               data-testid="f04-reopened-content"

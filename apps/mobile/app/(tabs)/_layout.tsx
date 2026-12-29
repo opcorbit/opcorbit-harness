@@ -20,7 +20,6 @@ export default function TabsLayout() {
   const {
     palette,
     pendingInboxBadgeCount,
-    commuteSnapshot,
     setCommuteActiveTab,
     revokedNotice,
   } = useMobileApp();
@@ -31,10 +30,8 @@ export default function TabsLayout() {
     !revokedNotice && pendingInboxBadgeCount > 0
       ? pendingInboxBadgeCount
       : undefined;
-  const runsBadge =
-    !revokedNotice && commuteSnapshot.runningCount > 0
-      ? commuteSnapshot.runningCount
-      : undefined;
+  // Codex P2-06: Hide synthetic demo node count badge on bottom tab bar until real live task feed is wired
+  const runsBadge = undefined;
 
   const [needsYouTab, chatTab, runsTab] = COMMUTE_TABS;
 

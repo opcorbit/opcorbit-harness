@@ -608,27 +608,35 @@ export function mapPreviewStateToBrowserOpsState(
   );
 
   const pendingAction = pendingConfirmation
-    ? {
-        actionId: pendingConfirmation.traceId,
-        title: `放行 ${pendingConfirmation.action} (${pendingConfirmation.selector})`,
-        targetUrl: pendingConfirmation.targetUrl,
-        actionSummary: pendingConfirmation.reason,
-        riskNote: `命中不可逆特征：${pendingConfirmation.matchedSignals.join(', ') || 'explicit_requireHumanConfirm'}`,
-      }
-    : preview.pendingHumanConfirmation
-      ? {
-          actionId: preview.traceId,
-          title: `放行 ${preview.pendingHumanConfirmation.selector}`,
-          targetUrl: preview.pendingHumanConfirmation.targetUrl,
-          actionSummary: preview.pendingHumanConfirmation.reason,
-          riskNote: '不可逆外部操作，必须经服务端人工确认落库后放行。',
-        }
-      : null;
+    ? (() => {
+        const inputLen = pendingConfirmation.requiredConfirmationPayload?.inputLength;
+        const inputHash = pendingConfirmation.requiredConfirmationPayload?.inputSha256;
+        const inputDigestSummary =
+          inputHash !== undefined
+            ? ` · 输入摘要 len=${inputLen ?? 0} sha256=${inputHash.slice(0, 12)}…（已脱敏）`
+            : '';
+        return {
+          actionId: pendingConfirmation.traceId,
+          title: `放行 ${pendingConfirmation.action} (${pendingConfirmation.selector})`,
+          targetUrl: pendingConfirmation.targetUrl,
+          actionSummary: `${pendingConfirmation.action} ${pendingConfirmation.selector}${inputDigestSummary} — ${pendingConfirmation.reason}`,
+          riskNote: `命中不可逆特征：${pendingConfirmation.matchedSignals.join(', ') || 'explicit_requireHumanConfirm'}`,
+        };
+      })()
+    : null;
+
+  // P1-04: NEVER fabricate a pending action from preview.pendingHumanConfirmation / preview.traceId.
+  // Authoritative server pendingConfirmation Map is the SOLE source of truth for awaiting_confirmation cards.
+  const effectiveStatus: BrowserOpsState['status'] = pendingAction
+    ? 'awaiting_confirmation'
+    : preview.status === 'waiting_human_confirmation'
+      ? 'active'
+      : statusMap[preview.status];
 
   return {
     currentUrl: preview.url || null,
     pageTitle: preview.title || null,
-    status: pendingAction ? 'awaiting_confirmation' : statusMap[preview.status],
+    status: effectiveStatus,
     screenshotUrl: preview.latestScreenshot?.inlinePreview.dataUri ?? null,
     screenshotCapturedAt: preview.latestScreenshot?.capturedAt ?? null,
     actionTrace,

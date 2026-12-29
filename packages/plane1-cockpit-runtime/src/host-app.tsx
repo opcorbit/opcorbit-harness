@@ -42,6 +42,9 @@ export interface Plane1ThinHostAppProps {
   readonly showTopBanner?: boolean;
   readonly topBannerExtraSlot?: ReactNode;
   readonly extraPaletteCommands?: readonly CommandPaletteActionItem[];
+  /** Hard-freezes message sending across QueuedComposer & HttpCockpitAdapter (e.g. during channel switch / split-brain lock). */
+  readonly composerDisabled?: boolean;
+  readonly composerBlockedReason?: string | null;
   readonly onExecutionModeObserved?: (mode: ExecutionMode) => void;
   readonly onHydrationError?: (message: string | null) => void;
 }
@@ -57,6 +60,8 @@ export function Plane1ThinHostApp({
   showTopBanner = true,
   topBannerExtraSlot,
   extraPaletteCommands,
+  composerDisabled = false,
+  composerBlockedReason = null,
   onExecutionModeObserved,
   onHydrationError,
 }: Plane1ThinHostAppProps) {
@@ -85,6 +90,13 @@ export function Plane1ThinHostApp({
   onExecutionModeObservedRef.current = onExecutionModeObserved;
   const onHydrationErrorRef = useRef(onHydrationError);
   onHydrationErrorRef.current = onHydrationError;
+
+  useEffect(() => {
+    const blockedReason = composerDisabled
+      ? (composerBlockedReason ?? '正在核验运行路径切换授权，已暂时冻结消息发送。')
+      : composerBlockedReason;
+    adapter.setSendingBlocked(blockedReason);
+  }, [adapter, composerDisabled, composerBlockedReason]);
 
   useEffect(() => {
     const unsubscribe = adapter.subscribe((next) => {
@@ -144,6 +156,14 @@ export function Plane1ThinHostApp({
       messages={state.messages}
       decisions={state.decisions}
       isTurnRunning={state.isTurnRunning}
+      composerDisabled={composerDisabled || Boolean(composerBlockedReason)}
+      composerPlaceholder={
+        composerDisabled || composerBlockedReason
+          ? (composerBlockedReason ?? '运行路径核验中，消息发送已冻结…')
+          : undefined
+      }
+      errorMessage={state.errorMessage}
+      onDismissError={() => adapter.clearError()}
       diffFiles={state.diffFiles}
       diffAnnotations={state.diffAnnotations}
       browserOps={state.browserOps}

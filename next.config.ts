@@ -1,6 +1,22 @@
+import path from 'node:path';
 import type { NextConfig } from 'next';
 
 const isCommercialProfile = process.env.OPCORBIT_BUILD_PROFILE === 'commercial';
+
+const commercialTracingExcludeGlobs = [
+  './packages/plane1-*/**',
+  'packages/plane1-*/**',
+  './packages/**',
+  'packages/**',
+  './app/cockpit/**',
+  'app/cockpit/**',
+  './app/api/plane1/**',
+  'app/api/plane1/**',
+  './apps/**',
+  'apps/**',
+  './tests/**',
+  'tests/**',
+];
 
 const nextConfig: NextConfig = {
   reactStrictMode: true,
@@ -12,6 +28,15 @@ const nextConfig: NextConfig = {
     ? {
         typescript: {
           tsconfigPath: 'tsconfig.commercial.json',
+        },
+        adapterPath: path.resolve(
+          process.cwd(),
+          'scripts/commercial-nft-adapter.mjs',
+        ),
+        outputFileTracingExcludes: {
+          '*': commercialTracingExcludeGlobs,
+          '**': commercialTracingExcludeGlobs,
+          '/**/*': commercialTracingExcludeGlobs,
         },
       }
     : {

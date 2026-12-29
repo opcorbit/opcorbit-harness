@@ -50,6 +50,10 @@ describe('R2-04 iOS 30-Second Commute Remote (3 Solid Tabs + >=44pt/>=16pt + F07
     expect(tabsLayoutSrc).toContain('name="inbox"');
     expect(tabsLayoutSrc).toContain('name="assistant"');
     expect(tabsLayoutSrc).toContain('name="workboard"');
+    // Codex P2-06: Bottom tab bar MUST NOT display synthetic demo node count badge before live task stream exists
+    expect(tabsLayoutSrc).not.toContain('commuteSnapshot.runningCount');
+    expect(tabsLayoutSrc).toContain('const runsBadge = undefined;');
+    expect(COMMUTE_TABS[2].accessibilityLabel).toContain('静态演示');
     expect(tabsLayoutSrc).toMatch(/name="today"[\s\S]*?href:\s*null/);
     expect(tabsLayoutSrc).toMatch(/name="opportunities"[\s\S]*?href:\s*null/);
 

@@ -9,7 +9,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { chromium, type Browser, type BrowserContext, type Page, type Route } from 'playwright';
 import { BrowserOpsEventEmitter } from './events.ts';
-import { BrowserActionGuard, type CaptchaPageProbeInput } from './guard.ts';
+import {
+  BrowserActionGuard,
+  computeInputValueSha256,
+  type CaptchaPageProbeInput,
+} from './guard.ts';
 import {
   type ActionTraceEntry,
   type BrowserOpsEngineOptions,
@@ -1025,12 +1029,14 @@ export class BrowserOpsEngine {
     });
     const { value: loggedValue, redacted } = this.guard.redactValue(input.value, isSensitive);
 
+    const inputSha256 = computeInputValueSha256(input.value);
     const evaluation = this.guard.evaluateAction({
       sessionId: input.sessionId,
       action: 'fill',
       targetUrl: currentUrl,
       selector: input.selector,
       element,
+      inputValue: input.value,
       requireHumanConfirm: input.requireHumanConfirm,
       risk: input.risk,
       humanConfirmationReceipt: input.humanConfirmationReceipt,
@@ -1067,6 +1073,8 @@ export class BrowserOpsEngine {
           action: 'fill',
           targetUrl: currentUrl,
           selector: input.selector,
+          inputSha256,
+          inputLength: input.value.length,
         },
         traceId,
       };
@@ -1100,6 +1108,8 @@ export class BrowserOpsEngine {
         : rawMsg;
       throw new Error(safeMsg);
     }
+    session.status = 'active';
+    session.pendingHumanConfirmation = null;
 
     const durationMs = Date.now() - startedAt;
     this.recordTrace(session, {
@@ -1194,12 +1204,14 @@ export class BrowserOpsEngine {
     });
     const { value: loggedText, redacted } = this.guard.redactValue(input.text, isSensitive);
 
+    const inputSha256 = computeInputValueSha256(input.text);
     const evaluation = this.guard.evaluateAction({
       sessionId: input.sessionId,
       action: 'type',
       targetUrl: currentUrl,
       selector: input.selector,
       element,
+      inputValue: input.text,
       requireHumanConfirm: input.requireHumanConfirm,
       risk: input.risk,
       humanConfirmationReceipt: input.humanConfirmationReceipt,
@@ -1236,6 +1248,8 @@ export class BrowserOpsEngine {
           action: 'type',
           targetUrl: currentUrl,
           selector: input.selector,
+          inputSha256,
+          inputLength: input.text.length,
         },
         traceId,
       };
@@ -1271,6 +1285,8 @@ export class BrowserOpsEngine {
         : rawMsg;
       throw new Error(safeMsg);
     }
+    session.status = 'active';
+    session.pendingHumanConfirmation = null;
 
     const durationMs = Date.now() - startedAt;
     this.recordTrace(session, {

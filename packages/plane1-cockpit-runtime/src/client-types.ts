@@ -34,6 +34,10 @@ export interface Plane1ClientHealthResponse {
   readonly ok: true;
   readonly plane: 'plane1';
   readonly executionMode: ExecutionMode;
+  readonly formalExecutorReady?: {
+    readonly byok: boolean;
+    readonly n1x_vllm: boolean;
+  };
   readonly host: string;
   readonly port: number;
   readonly policyEpoch: number;

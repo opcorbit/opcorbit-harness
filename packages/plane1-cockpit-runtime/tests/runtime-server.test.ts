@@ -16,6 +16,7 @@ import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   FileBackedDecisionStore,
+  HttpCockpitAdapter,
   PLANE1_HUMAN_CONFIRM_TOKEN_HEADER,
   PLANE1_SESSION_TOKEN_HEADER,
   Plane1RuntimeServer,
@@ -2348,5 +2349,210 @@ describe('Plane1RuntimeServer — Live HTTP/SSE wiring & Red-Team P0/P1 Hardenin
       expect(turnJson.code).toBe('ERR_FORMAL_EXECUTOR_UNAVAILABLE');
       expect(byosRegistryCalls).toBe(0);
     }
+
+    // Side-effect-free readiness probes (GET /api/plane1/health & GET /api/plane1/execution-mode)
+    const healthProbe = await fetch(`${addrDefault.url}/api/plane1/health`, {
+      headers: authHeaders(serverDefault),
+    });
+    expect(healthProbe.status).toBe(200);
+    const healthJson = (await healthProbe.json()) as Plane1RuntimeHealthResponse;
+    expect(healthJson.formalExecutorReady).toEqual({
+      byok: false,
+      n1x_vllm: false,
+    });
+
+    const modeProbe = await fetch(`${addrDefault.url}/api/plane1/execution-mode`, {
+      headers: authHeaders(serverDefault),
+    });
+    expect(modeProbe.status).toBe(200);
+    expect(await modeProbe.json()).toEqual({
+      ok: true,
+      executionMode: 'byos_internal_self_use',
+      formalExecutorReady: { byok: false, n1x_vllm: false },
+    });
+
+    // HttpCockpitAdapter sending freeze: 0 HTTP requests while sendingBlockedReason is active
+    let adapterHttpCalls = 0;
+    const frozenAdapter = new HttpCockpitAdapter({
+      baseUrl: addrDefault.url,
+      sessionToken: serverDefault.sessionToken,
+      initialBotId: 'bot_cos',
+      fetchImpl: (async (input, init) => {
+        adapterHttpCalls += 1;
+        return fetch(input, init);
+      }) as typeof fetch,
+    });
+    frozenAdapter.setSendingBlocked('运行路径切换核验中，禁止发送');
+    await frozenAdapter.onSendMessage({
+      text: 'should not dispatch',
+      attachments: [],
+      mentions: [],
+    });
+    expect(adapterHttpCalls).toBe(0);
+    expect(frozenAdapter.getState().errorMessage).toContain('禁止发送');
+  });
+
+  it('P1-04 tail + Grok P2-3/P2-4: HttpCockpitAdapter confirm never resurrects phantom pending cards across click/fill/type, clears engine pendingHumanConfirmation, and enforces fill/type inputSha256 binding', async () => {
+    const sharedSecret = `p1hcsec_${crypto.randomBytes(24).toString('hex')}`;
+    const server = new Plane1RuntimeServer({
+      dataDir: createTempDir('p1-p104-tail-'),
+      quotaCliRunner: deterministicQuotaCliRunner,
+      humanConfirmHmacSecret: sharedSecret,
+      requireSignedHumanTicket: true,
+      serveHostApp: true,
+    });
+    activeServers.push(server);
+    const addr = await server.start();
+    const sessionId = 'sess-p104-adapter';
+    const targetUrl = `${addr.url}/__local-browser-target?tag=p104-tail`;
+
+    const openRes = await fetch(`${addr.url}/api/plane1/browser-ops/open_url`, {
+      method: 'POST',
+      headers: authHeaders(server, { 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ sessionId, url: targetUrl }),
+    });
+    expect(openRes.status).toBe(200);
+
+    const observedSummaries: string[] = [];
+    const adapter = new HttpCockpitAdapter({
+      baseUrl: addr.url,
+      sessionToken: server.sessionToken,
+      browserSessionId: sessionId,
+      requestHumanConfirmToken: async (ctx) => {
+        if (ctx.summary) observedSummaries.push(ctx.summary);
+        return signHumanConfirmTicket(sharedSecret, {
+          action: ctx.action,
+          actionId: ctx.actionId,
+          target: ctx.target ?? targetUrl,
+        });
+      },
+    });
+
+    // Helper: trigger pending -> refresh preview -> confirm via HttpCockpitAdapter -> verify 0 resurrected cards -> execute with receipt -> verify engine state cleared
+    const actions: Array<{
+      kind: 'click' | 'fill' | 'type';
+      endpoint: string;
+      payload: Record<string, unknown>;
+      tamperedPayload?: Record<string, unknown>;
+    }> = [
+      {
+        kind: 'click',
+        endpoint: '/api/plane1/browser-ops/click',
+        payload: {
+          sessionId,
+          selector: '#safe-action-btn',
+          requireHumanConfirm: true,
+        },
+      },
+      {
+        kind: 'fill',
+        endpoint: '/api/plane1/browser-ops/fill',
+        payload: {
+          sessionId,
+          selector: '#safe-note-input',
+          value: 'confirmed-fill-v1',
+          requireHumanConfirm: true,
+        },
+        tamperedPayload: {
+          sessionId,
+          selector: '#safe-note-input',
+          value: 'tampered-fill-v2',
+          requireHumanConfirm: true,
+        },
+      },
+      {
+        kind: 'type',
+        endpoint: '/api/plane1/browser-ops/type',
+        payload: {
+          sessionId,
+          selector: '#safe-note-input',
+          text: 'confirmed-type-v1',
+          requireHumanConfirm: true,
+        },
+        tamperedPayload: {
+          sessionId,
+          selector: '#safe-note-input',
+          text: 'tampered-type-v2',
+          requireHumanConfirm: true,
+        },
+      },
+    ];
+
+    for (const item of actions) {
+      const triggerRes = await fetch(`${addr.url}${item.endpoint}`, {
+        method: 'POST',
+        headers: authHeaders(server, { 'Content-Type': 'application/json' }),
+        body: JSON.stringify(item.payload),
+      });
+      expect(triggerRes.status).toBe(409);
+      const pendingJson = (await triggerRes.json()) as { traceId: string };
+
+      await adapter.refreshBrowserPreview();
+      const pendingUi = adapter.getState().browserOps?.pendingIrreversibleAction;
+      expect(pendingUi).not.toBeNull();
+      expect(pendingUi!.actionId).toBe(pendingJson.traceId);
+      // Authoritative summary MUST expose action & selector (and sha256 digest without plaintext for fill/type)
+      expect(pendingUi!.actionSummary).toContain(item.kind);
+      expect(pendingUi!.actionSummary).toContain(String(item.payload.selector));
+      if (item.kind === 'fill' || item.kind === 'type') {
+        expect(pendingUi!.actionSummary).toContain('sha256=');
+        expect(pendingUi!.actionSummary).not.toContain('confirmed-fill-v1');
+        expect(pendingUi!.actionSummary).not.toContain('confirmed-type-v1');
+      }
+
+      // Confirm once via HttpCockpitAdapter -> auto-refreshes preview -> 0 phantom resurrected pending cards!
+      await adapter.onBrowserConfirmIrreversible(pendingUi!.actionId, true);
+      expect(adapter.getState().errorMessage).toBeNull();
+      expect(
+        adapter.getState().browserOps?.pendingIrreversibleAction,
+      ).toBeNull();
+      expect(adapter.getState().browserOps?.status).not.toBe(
+        'awaiting_confirmation',
+      );
+
+      const receipt = adapter.getLastConfirmedBrowserReceipt();
+      expect(receipt).toBeTruthy();
+
+      // Grok P2-3: fill/type receipt MUST reject tampered input value (v1 -> v2) BEFORE consuming receipt
+      if (item.tamperedPayload) {
+        const tamperRes = await fetch(`${addr.url}${item.endpoint}`, {
+          method: 'POST',
+          headers: authHeaders(server, { 'Content-Type': 'application/json' }),
+          body: JSON.stringify({
+            ...item.tamperedPayload,
+            humanConfirmationReceipt: receipt,
+          }),
+        });
+        expect(tamperRes.status).toBe(409);
+        const tamperJson = (await tamperRes.json()) as {
+          code: string;
+          reason: string;
+        };
+        expect(tamperJson.code).toBe('INVALID_CONFIRMATION_RECEIPT');
+        expect(tamperJson.reason).toContain('inputSha256');
+      }
+
+      // Executing original confirmed payload succeeds 200 AND clears engine pendingHumanConfirmation!
+      const execRes = await fetch(`${addr.url}${item.endpoint}`, {
+        method: 'POST',
+        headers: authHeaders(server, { 'Content-Type': 'application/json' }),
+        body: JSON.stringify({
+          ...item.payload,
+          humanConfirmationReceipt: receipt,
+        }),
+      });
+      expect(execRes.status).toBe(200);
+
+      const enginePreview = await server.browserOpsBundle.engine.previewState({
+        sessionId,
+      });
+      expect(enginePreview.ok).toBe(true);
+      if (enginePreview.ok) {
+        expect(enginePreview.pendingHumanConfirmation).toBeNull();
+        expect(enginePreview.status).toBe('active');
+      }
+    }
+
+    expect(observedSummaries.length).toBe(3);
   });
 });

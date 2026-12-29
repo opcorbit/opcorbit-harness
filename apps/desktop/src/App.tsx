@@ -99,6 +99,10 @@ export function App() {
   );
   const [pendingMode, setPendingMode] = useState<ExecutionMode | null>(null);
   const [switchingChannel, setSwitchingChannel] = useState<boolean>(false);
+  const [channelSplitLockReason, setChannelSplitLockReason] = useState<
+    string | null
+  >(null);
+  const [commandPaletteFilter, setCommandPaletteFilter] = useState<string>('');
   const [themePreference, setThemePreference] =
     useState<ThemePreference>('system');
   const [systemDark, setSystemDark] = useState<boolean>(() =>
@@ -152,6 +156,7 @@ export function App() {
   const reloginReturnFocusRef = useRef<HTMLElement | null>(null);
   const modalPasscodeInputRef = useRef<HTMLInputElement | null>(null);
   const commandPaletteReturnFocusRef = useRef<HTMLElement | null>(null);
+  const commandPaletteInputRef = useRef<HTMLInputElement | null>(null);
   const commandPaletteCloseBtnRef = useRef<HTMLButtonElement | null>(null);
   const originGenRef = useRef<number>(1);
   const currentOriginRef = useRef<string>(ALLOWED_BACKEND_PRESETS[0].url);
@@ -290,14 +295,16 @@ export function App() {
       commandPaletteReturnFocusRef.current =
         document.activeElement as HTMLElement | null;
     }
+    setCommandPaletteFilter('');
     setCommandPaletteOpen(true);
     window.setTimeout(() => {
-      commandPaletteCloseBtnRef.current?.focus();
+      (commandPaletteInputRef.current ?? commandPaletteCloseBtnRef.current)?.focus();
     }, 0);
   }, []);
 
   const closeCommandPaletteModal = useCallback(() => {
     setCommandPaletteOpen(false);
+    setCommandPaletteFilter('');
     const prev = commandPaletteReturnFocusRef.current;
     commandPaletteReturnFocusRef.current = null;
     if (prev && prev.isConnected && typeof prev.focus === 'function') {
@@ -312,17 +319,67 @@ export function App() {
     }
   }, []);
 
+  // Codex P2-04: Capture-phase Meta+K / Ctrl+K handler when F04/F05 drawer is open so lower z-index
+  // Cockpit shortcutEngine never hijacks keyboard shortcut behind the drawer.
   useEffect(() => {
-    if (!commandPaletteOpen) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
+    if (activeDrawer === 'none' && !commandPaletteOpen) return;
+    const onCaptureKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
+        e.stopImmediatePropagation();
+        if (commandPaletteOpen) {
+          closeCommandPaletteModal();
+        } else {
+          openCommandPaletteModal();
+        }
+        return;
+      }
+      if (commandPaletteOpen && e.key === 'Escape') {
+        e.preventDefault();
+        e.stopImmediatePropagation();
         closeCommandPaletteModal();
       }
     };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [commandPaletteOpen, closeCommandPaletteModal]);
+    window.addEventListener('keydown', onCaptureKeyDown, { capture: true });
+    return () =>
+      window.removeEventListener('keydown', onCaptureKeyDown, { capture: true });
+  }, [
+    activeDrawer,
+    commandPaletteOpen,
+    openCommandPaletteModal,
+    closeCommandPaletteModal,
+  ]);
+
+  const invalidateControlPlaneSession = useCallback(
+    (reason: string) => {
+      originGenRef.current += 1;
+      channelGenRef.current += 1;
+      revokeOpRef.current += 1;
+      loginAbortRef.current?.abort();
+      loginAbortRef.current = null;
+      modeSwitchAbortRef.current?.abort();
+      modeSwitchAbortRef.current = null;
+      healthAbortRef.current?.abort();
+      healthAbortRef.current = null;
+      setLoginPending(false);
+      setRevokePending(false);
+      setSwitchingChannel(false);
+      setPendingMode(null);
+      setChannelSplitLockReason(null);
+      setLoginPasscode('');
+      setSessionState((prev) => ({
+        ...prev,
+        status: 'UNAUTHENTICATED',
+        sessionToken: null,
+        origin: null,
+        sessionId: null,
+        actor: null,
+        errorMessage: reason,
+      }));
+      setRevokedCleared(true);
+    },
+    [],
+  );
 
   const openReloginModal = useCallback(() => {
     if (typeof document !== 'undefined') {
@@ -460,6 +517,7 @@ export function App() {
       setSessionPolicyEpoch(result.session.policyEpoch);
       setReleaseEpoch(result.session.controlEpoch);
       setExecutionMode(result.session.executionMode);
+      setChannelSplitLockReason(null);
       setRevokedCleared(false);
       setLoginPasscode('');
       setReloginModalOpen(false);
@@ -599,6 +657,7 @@ export function App() {
 
   const handleConfirmExecutionMode = async () => {
     if (!pendingMode) return;
+    const previousMode = executionMode;
     const targetMode = pendingMode;
     const targetOrigin = currentOriginRef.current;
     const switchGen = ++channelGenRef.current;
@@ -614,19 +673,83 @@ export function App() {
         Boolean(sessionState.sessionToken) &&
         sessionState.origin === targetOrigin;
 
-      // P1-02: Switching to formal BYOK / N1X requires BOTH Wave 0 authoritative re-auth
-      // AND local runtime formal executor readiness. NEVER flip banner before both succeed!
-      if (targetMode !== 'byos_internal_self_use' && !isControlPlaneAuthenticated) {
-        if (channelGenRef.current === switchGen) {
-          setRevokeError(
-            `拒绝切换至 ${targetMode}：须先完成控制面认证并确认正式执行器就绪，当前保持 ${executionMode}（54 字 BYOS 自用提示不变）。`,
-          );
-          setPendingMode(null);
+      // P1-02: Zero-Split-Brain Gate — BEFORE touching Wave 0 authoritative session,
+      // require BOTH local Plane 1 runtime connectivity AND side-effect-free formal executor readiness!
+      if (targetMode !== 'byos_internal_self_use') {
+        if (!plane1Bootstrap) {
+          if (channelGenRef.current === switchGen) {
+            setRevokeError(
+              `拒绝切换至 ${targetMode}：本地 Plane 1 运行时未连通，无法核验正式执行器就绪态；未改动控制面会话，继续保持 54 字 BYOS 自用模式。`,
+            );
+            setPendingMode(null);
+          }
+          return;
         }
-        return;
+
+        if (!isControlPlaneAuthenticated) {
+          if (channelGenRef.current === switchGen) {
+            setRevokeError(
+              `拒绝切换至 ${targetMode}：须先完成控制面认证并确认正式执行器就绪，当前保持 ${previousMode}（54 字 BYOS 自用提示不变）。`,
+            );
+            setPendingMode(null);
+          }
+          return;
+        }
+
+        // Side-effect-free read-only readiness probe BEFORE mutating Wave 0!
+        let readinessReady = false;
+        let readinessError = `本地运行时正式执行器（${targetMode}）尚未就绪，已拒绝切换且未改动控制面会话，当前保持 ${previousMode}。`;
+        try {
+          let probeRes = await fetch(
+            `${plane1Bootstrap.api_base_url}/api/plane1/execution-mode`,
+            {
+              method: 'GET',
+              headers: {
+                Accept: 'application/json',
+                'x-opcorbit-session-token': plane1Bootstrap.session_token,
+              },
+              signal: abortCtrl.signal,
+            },
+          );
+          if (probeRes.status === 404) {
+            probeRes = await fetch(
+              `${plane1Bootstrap.api_base_url}/api/plane1/health`,
+              {
+                method: 'GET',
+                headers: {
+                  Accept: 'application/json',
+                  'x-opcorbit-session-token': plane1Bootstrap.session_token,
+                },
+                signal: abortCtrl.signal,
+              },
+            );
+          }
+          if (channelGenRef.current !== switchGen) return;
+          if (probeRes.ok) {
+            const probeJson = (await probeRes.json()) as {
+              formalExecutorReady?: { byok?: boolean; n1x_vllm?: boolean };
+            };
+            readinessReady =
+              probeJson.formalExecutorReady?.[targetMode] === true;
+          } else {
+            readinessError = `无法核验本地运行时就绪状态（HTTP ${probeRes.status}），已拒绝切换且未改动控制面会话，当前保持 ${previousMode}。`;
+          }
+        } catch {
+          if (channelGenRef.current !== switchGen) return;
+          readinessError = `本地运行时就绪探测中断，已拒绝切换且未改动控制面会话，当前保持 ${previousMode}。`;
+        }
+
+        if (!readinessReady) {
+          if (channelGenRef.current === switchGen) {
+            setRevokeError(readinessError);
+            setPendingMode(null);
+          }
+          return;
+        }
       }
 
       // Step 1: Authoritative Wave 0 control plane channel switch (when authenticated)
+      let wave0Switched = false;
       if (isControlPlaneAuthenticated && sessionState.sessionToken) {
         const result = await switchDesktopExecutionMode({
           serverUrl: targetOrigin,
@@ -639,54 +762,96 @@ export function App() {
         if (channelGenRef.current !== switchGen) return;
         if (!result.ok) {
           if (result.clearClientCache || result.status === 401) {
-            originGenRef.current += 1;
-            loginAbortRef.current?.abort();
-            loginAbortRef.current = null;
-            setLoginPending(false);
-            setLoginPasscode('');
-            setSessionState(
-              createInitialDesktopSessionState(
-                executionMode,
-                policyEpoch,
-                releaseEpoch,
-              ),
-            );
-            setRevokedCleared(true);
+            invalidateControlPlaneSession(result.message);
           }
           setRevokeError(
-            `切换运行路径被控制面拒绝（保持 ${executionMode}）：${result.message}`,
+            `切换运行路径被控制面拒绝（保持 ${previousMode}）：${result.message}`,
           );
           setPendingMode(null);
           return;
         }
+        wave0Switched = true;
       }
 
-      // Step 2: Local Plane 1 runtime MUST confirm formal executor readiness before UI flips
+      // Step 2: Local Plane 1 runtime commit — if this fails/times out after Wave 0 switched,
+      // freeze sending, attempt deterministic Wave 0 compensation back to previousMode, and if
+      // consistency cannot be restored, wipe session fail-closed (ZERO split-brain!).
       if (plane1Bootstrap) {
-        const res = await fetch(
-          `${plane1Bootstrap.api_base_url}/api/plane1/execution-mode`,
-          {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              'x-opcorbit-session-token': plane1Bootstrap.session_token,
-            },
-            body: JSON.stringify({ executionMode: targetMode }),
-            signal: abortCtrl.signal,
-          },
-        );
-        if (channelGenRef.current !== switchGen) return;
-        let data: { ok?: boolean; executionMode?: ExecutionMode; message?: string } = {};
+        let localCommitted = false;
+        let localErrorMsg = `本地运行时拒绝切换至 ${targetMode}，当前保持 ${previousMode}。`;
         try {
-          data = (await res.json()) as typeof data;
-        } catch {
-          data = {};
-        }
-        if (!res.ok || data.executionMode !== targetMode) {
-          setRevokeError(
-            data.message ??
-              `本地运行时拒绝切换至 ${targetMode}（HTTP ${res.status}），当前保持 ${executionMode}。`,
+          const res = await fetch(
+            `${plane1Bootstrap.api_base_url}/api/plane1/execution-mode`,
+            {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                'x-opcorbit-session-token': plane1Bootstrap.session_token,
+              },
+              body: JSON.stringify({ executionMode: targetMode }),
+              signal: abortCtrl.signal,
+            },
           );
+          if (channelGenRef.current !== switchGen) return;
+          let data: { ok?: boolean; executionMode?: ExecutionMode; message?: string } = {};
+          try {
+            data = (await res.json()) as typeof data;
+          } catch {
+            data = {};
+          }
+          if (res.ok && data.executionMode === targetMode) {
+            localCommitted = true;
+          } else {
+            localErrorMsg =
+              data.message ??
+              `本地运行时拒绝切换至 ${targetMode}（HTTP ${res.status}），当前保持 ${previousMode}。`;
+          }
+        } catch {
+          if (channelGenRef.current !== switchGen) return;
+          localErrorMsg = `本地运行时切换 ${targetMode} 超时或中断，正在核验两端一致性。`;
+        }
+
+        if (!localCommitted) {
+          if (wave0Switched && sessionState.sessionToken) {
+            setChannelSplitLockReason(
+              '两端运行路径状态不一致，已冻结消息发送并尝试回滚控制面会话…',
+            );
+            let compensated = false;
+            try {
+              const rollbackRes = await switchDesktopExecutionMode({
+                serverUrl: targetOrigin,
+                sessionToken: sessionState.sessionToken,
+                sessionOrigin: sessionState.origin,
+                executionMode: previousMode,
+                policyEpoch: sessionPolicyEpoch,
+                abortSignal: abortCtrl.signal,
+              });
+              compensated = rollbackRes.ok;
+            } catch {
+              compensated = false;
+            }
+            if (channelGenRef.current !== switchGen) return;
+            if (!compensated) {
+              invalidateControlPlaneSession(
+                `${localErrorMsg} 控制面回滚失败，已按 Fail-Closed 清空会话并要求重新认证。`,
+              );
+              setChannelSplitLockReason(
+                '控制面与本地运行时模式不一致且回滚失败，已清空会话并锁定发送，请重新登录。',
+              );
+              setRevokeError(
+                `${localErrorMsg} 控制面回滚失败，已清空会话并冻结发送，请重新登录。`,
+              );
+              setPendingMode(null);
+              return;
+            }
+            setChannelSplitLockReason(null);
+            setRevokeError(
+              `${localErrorMsg} 已同步将控制面会话回滚至 ${previousMode}，保持两端一致。`,
+            );
+            setPendingMode(null);
+            return;
+          }
+          setRevokeError(localErrorMsg);
           setPendingMode(null);
           return;
         }
@@ -701,6 +866,7 @@ export function App() {
       }
 
       if (channelGenRef.current === switchGen) {
+        setChannelSplitLockReason(null);
         setExecutionMode(targetMode);
         setPendingMode(null);
         setAuthBanner(`运行路径已切换并完成权威核验：${targetMode}。`);
@@ -998,6 +1164,15 @@ export function App() {
               theme={resolvedTheme}
               onThemeChange={setThemePreference}
               extraPaletteCommands={extraPaletteCommands}
+              composerDisabled={
+                switchingChannel || Boolean(channelSplitLockReason)
+              }
+              composerBlockedReason={
+                channelSplitLockReason ??
+                (switchingChannel
+                  ? '正在核验运行路径切换授权，已暂时冻结消息发送。'
+                  : null)
+              }
               onExecutionModeObserved={setExecutionMode}
               onHydrationError={setCockpitHydrationError}
             />
@@ -1120,17 +1295,7 @@ export function App() {
                     onOpenCommandPalette={openCommandPaletteModal}
                     onVerificationUpdate={setF04StatusSummary}
                     onAuthInvalidated={(reason) => {
-                      originGenRef.current += 1;
-                      setSessionState((prev) => ({
-                        ...prev,
-                        status: 'UNAUTHENTICATED',
-                        sessionToken: null,
-                        origin: null,
-                        sessionId: null,
-                        actor: null,
-                        errorMessage: reason,
-                      }));
-                      setRevokedCleared(true);
+                      invalidateControlPlaneSession(reason);
                     }}
                     onServerEpochAdvance={(nextEpoch) => {
                       setReleaseEpoch((prev) => Math.max(prev, nextEpoch));
@@ -1170,23 +1335,43 @@ export function App() {
                 </button>
               </div>
               <div className="stack" style={{ padding: 14, gap: 8 }}>
-                {extraPaletteCommands.map((cmd) => (
-                  <button
-                    key={cmd.id}
-                    type="button"
-                    className="btn"
-                    style={{ justifyContent: 'space-between', width: '100%' }}
-                    onClick={() => {
-                      closeCommandPaletteModal();
-                      cmd.onRun();
-                    }}
-                  >
-                    <span>{cmd.label}</span>
-                    {cmd.description && (
-                      <small style={{ color: 'var(--mut)' }}>{cmd.description}</small>
-                    )}
-                  </button>
-                ))}
+                <input
+                  ref={commandPaletteInputRef}
+                  type="text"
+                  className="input"
+                  aria-label="搜索桌面快捷命令"
+                  placeholder="筛选桌面治理与快捷命令…（按 Esc 关闭并恢复焦点）"
+                  value={commandPaletteFilter}
+                  onChange={(e) => setCommandPaletteFilter(e.target.value)}
+                  data-testid="desktop-command-palette-input"
+                />
+                {extraPaletteCommands
+                  .filter(
+                    (cmd) =>
+                      !commandPaletteFilter.trim() ||
+                      cmd.label
+                        .toLowerCase()
+                        .includes(commandPaletteFilter.trim().toLowerCase()),
+                  )
+                  .map((cmd) => (
+                    <button
+                      key={cmd.id}
+                      type="button"
+                      className="btn"
+                      style={{ justifyContent: 'space-between', width: '100%' }}
+                      onClick={() => {
+                        closeCommandPaletteModal();
+                        cmd.onRun();
+                      }}
+                    >
+                      <span>{cmd.label}</span>
+                      {cmd.description && (
+                        <small style={{ color: 'var(--mut)' }}>
+                          {cmd.description}
+                        </small>
+                      )}
+                    </button>
+                  ))}
               </div>
             </div>
           </div>

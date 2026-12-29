@@ -291,6 +291,18 @@ test.describe('Desktop R1 Guards (P1-01, P1-02, P1-03, P2-01..P2-05)', () => {
         return;
       }
       if (pathname === '/api/plane1/execution-mode') {
+        if (req.method() === 'GET') {
+          await route.fulfill({
+            status: 200,
+            contentType: 'application/json',
+            body: JSON.stringify({
+              ok: true,
+              executionMode: 'byos_internal_self_use',
+              formalExecutorReady: { byok: true, n1x_vllm: false },
+            }),
+          });
+          return;
+        }
         await route.fulfill({
           status: 200,
           contentType: 'application/json',
@@ -434,7 +446,7 @@ test.describe('Desktop R1 Guards (P1-01, P1-02, P1-03, P2-01..P2-05)', () => {
     await page.getByTestId('desktop-open-f04-btn').click();
     await expect(page.getByTestId('f04-server-binding-status')).toContainText('已连接权威服务');
 
-    // P2-04: Type IME note inside F04, open Cmd+K modal -> F04 stays mounted, Esc restores focus & preserves note!
+    // P2-04: Type IME note inside F04, test BOTH button click AND real keyboard Meta+K + elementFromPoint hit test!
     const imeInput = page.locator('#f04-chinese-ime-input');
     await imeInput.fill('复核意见保留测试');
     await page.getByRole('button', { name: '打开 Cmd+K 快捷面板测试焦点恢复' }).click();
@@ -442,6 +454,42 @@ test.describe('Desktop R1 Guards (P1-01, P1-02, P1-03, P2-01..P2-05)', () => {
     await expect(page.getByTestId('desktop-drawer-f04')).toBeVisible();
     await page.keyboard.press('Escape');
     await expect(page.getByTestId('desktop-command-palette-modal')).toHaveCount(0);
+    await expect(imeInput).toHaveValue('复核意见保留测试');
+
+    // Real keyboard Meta+K while focused in F04 IME input at 1380px -> opens z-index 80 desktop modal (NOT occluded global z-index 50 palette!)
+    await page.setViewportSize({ width: 1380, height: 820 });
+    await imeInput.focus();
+    await page.keyboard.press('Meta+k');
+    await expect(page.getByTestId('desktop-command-palette-modal')).toBeVisible();
+    await expect(page.getByTestId('command-palette')).toHaveCount(0);
+    const paletteInput = page.getByTestId('desktop-command-palette-input');
+    await expect(paletteInput).toBeFocused();
+    const hitCheck = await page.evaluate(() => {
+      const input = document.querySelector<HTMLElement>(
+        '[data-testid="desktop-command-palette-input"]',
+      );
+      const modalEl = document.querySelector<HTMLElement>(
+        '[data-testid="desktop-command-palette-modal"]',
+      );
+      const drawerEl = document.querySelector<HTMLElement>(
+        '[data-testid="desktop-drawer-f04"]',
+      );
+      if (!input || !modalEl || !drawerEl) return { ok: false };
+      const r = input.getBoundingClientRect();
+      const topEl = document.elementFromPoint(
+        r.left + r.width / 2,
+        r.top + r.height / 2,
+      );
+      return {
+        ok: true,
+        hitsModal: topEl !== null && modalEl.contains(topEl),
+        hitsDrawer: topEl !== null && drawerEl.contains(topEl),
+      };
+    });
+    expect(hitCheck).toEqual({ ok: true, hitsModal: true, hitsDrawer: false });
+    await page.keyboard.press('Escape');
+    await expect(page.getByTestId('desktop-command-palette-modal')).toHaveCount(0);
+    await expect(imeInput).toBeFocused();
     await expect(imeInput).toHaveValue('复核意见保留测试');
 
     // Close F04 and test P2-01 sign-out DELETE fires with normalized origin
@@ -497,5 +545,623 @@ test.describe('Desktop R1 Guards (P1-01, P1-02, P1-03, P2-01..P2-05)', () => {
     await expect(submitBtn).toBeEnabled();
     await page.waitForTimeout(500);
     await expect(submitBtn).toBeEnabled();
+  });
+
+  test('P1-01 Dual-Order F04 Race: late GET ?mode=preview and /api/v1/artifacts responses after C01 revoke NEVER re-render content or stale artifacts', async ({
+    page,
+  }) => {
+    const sampleContent = 'R2-TEST-ONLY-LATE-PREVIEW-CONTENT-LINE';
+    const sampleSha = await (async () => {
+      const cryptoMod = await import('node:crypto');
+      return cryptoMod.createHash('sha256').update(sampleContent, 'utf8').digest('hex');
+    })();
+
+    const lateGates: {
+      releasePreview: (() => void) | null;
+      releaseList: (() => void) | null;
+    } = {
+      releasePreview: null,
+      releaseList: null,
+    };
+    let holdPreview = false;
+    let holdList = false;
+
+    let currentEpoch = 2;
+
+    await page.route(/^http:\/\/127\.0\.0\.1:3000\//, async (route) => {
+      const req = route.request();
+      const url = new URL(req.url());
+      if (url.pathname === '/api/v1/health') {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({ ok: true, status: 'ok' }),
+        });
+        return;
+      }
+      if (url.pathname === '/api/v1/session' && req.method() === 'POST') {
+        await route.fulfill({
+          status: 201,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            ok: true,
+            data: {
+              sessionToken: 'tok_race_test_001',
+              sessionId: 'sess_race_001',
+              executionMode: 'byos_internal_self_use',
+              actor: {
+                actorId: 'approver_a',
+                tenantId: 'tenant_synth_001',
+                role: 'opportunity_approver',
+                authorizedProjectIds: ['proj_synth_pilot_a'],
+              },
+            },
+            meta: { policyEpoch: currentEpoch, controlEpoch: currentEpoch },
+          }),
+        });
+        return;
+      }
+      if (url.pathname === '/control/v1/revoke' && req.method() === 'POST') {
+        currentEpoch += 1;
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            ok: true,
+            commandId: `cmd_c01_race_${currentEpoch}`,
+            newControlEpoch: currentEpoch,
+            policyEpoch: currentEpoch,
+            effectiveAt: new Date().toISOString(),
+          }),
+        });
+        return;
+      }
+      if (url.pathname === '/api/v1/artifacts' && req.method() === 'GET') {
+        if (holdList) {
+          await new Promise<void>((resolve) => {
+            lateGates.releaseList = resolve;
+          });
+        }
+        try {
+          await route.fulfill({
+            status: 200,
+            contentType: 'application/json',
+            body: JSON.stringify({
+              ok: true,
+              data: {
+                artifacts: [
+                  {
+                    artifactId: 'art_late_race_001',
+                    releaseId: 'rel_late_race_001',
+                    opportunityId: 'opp_alpha_001',
+                    projectId: 'proj_synth_pilot_a',
+                    version: 2,
+                    sha256Digest: sampleSha,
+                    byteLength: Buffer.byteLength(sampleContent, 'utf8'),
+                    evidenceVersion: 1,
+                    policyEpoch: currentEpoch,
+                    approvalStatus: 'approved_internal_only',
+                    createdAt: new Date().toISOString(),
+                  },
+                ],
+              },
+              meta: { policyEpoch: currentEpoch, controlEpoch: currentEpoch },
+            }),
+          });
+        } catch {
+          // Request already aborted by client AbortController (expected in Order A)
+        }
+        return;
+      }
+      if (
+        url.pathname === '/api/v1/artifacts/art_late_race_001' &&
+        req.method() === 'GET'
+      ) {
+        const isPreview = url.searchParams.get('mode') === 'preview';
+        if (isPreview && holdPreview) {
+          await new Promise<void>((resolve) => {
+            lateGates.releasePreview = resolve;
+          });
+        }
+        try {
+          await route.fulfill({
+            status: 200,
+            contentType: 'application/json',
+            headers: { 'x-content-sha256': sampleSha },
+            body: JSON.stringify({
+              ok: true,
+              data: {
+                artifact: {
+                  artifactId: 'art_late_race_001',
+                  releaseId: 'rel_late_race_001',
+                  opportunityId: 'opp_alpha_001',
+                  projectId: 'proj_synth_pilot_a',
+                  version: 2,
+                  approvalStatus: 'approved_internal_only',
+                  sha256Digest: sampleSha,
+                  byteLength: Buffer.byteLength(sampleContent, 'utf8'),
+                  evidenceVersion: 1,
+                  policyEpoch: currentEpoch,
+                  releaseEpoch: currentEpoch,
+                },
+                receipt: {
+                  serverReleaseReceiptId: `rcpt_race_${currentEpoch}`,
+                  serverReleasedSha256: sampleSha,
+                  originalReleaseEpoch: currentEpoch,
+                },
+                contentUtf8: sampleContent,
+              },
+              meta: { policyEpoch: currentEpoch, controlEpoch: currentEpoch },
+            }),
+          });
+        } catch {
+          // Request already aborted by client AbortController (expected in Order A)
+        }
+        return;
+      }
+      if (
+        url.pathname === '/api/v1/artifacts/art_late_race_001/verify-reopen' &&
+        req.method() === 'POST'
+      ) {
+        try {
+          await route.fulfill({
+            status: 200,
+            contentType: 'application/json',
+            body: JSON.stringify({
+              ok: true,
+              data: {
+                verification: {
+                  artifactId: 'art_late_race_001',
+                  releaseId: 'rel_late_race_001',
+                  serverReleaseReceiptId: `rcpt_race_${currentEpoch}`,
+                  serverReleasedSha256: sampleSha,
+                  reopenedLocalSha256: sampleSha,
+                  reopenedByteLength: Buffer.byteLength(sampleContent, 'utf8'),
+                  verified: true,
+                  verifiedAt: new Date().toISOString(),
+                  currentReleaseEpoch: currentEpoch,
+                },
+              },
+              meta: { policyEpoch: currentEpoch, controlEpoch: currentEpoch },
+            }),
+          });
+        } catch {
+          // Request aborted
+        }
+        return;
+      }
+      await route.fulfill({ status: 404, body: '{}' });
+    });
+
+    await page.setViewportSize({ width: 1280, height: 820 });
+    await page.goto(desktopUrl, { waitUntil: 'networkidle' });
+
+    const signIn = async () => {
+      await page.getByTestId('masthead-auth-trigger').click();
+      const modal = page.getByTestId('desktop-relogin-modal');
+      await modal.locator('input[type="password"]').fill('pass123');
+      await modal.locator('button[type="submit"]').click();
+      await expect(page.getByTestId('masthead-auth-trigger')).toContainText('已认证');
+    };
+
+    // Order A: Keep F04 MOUNTED while C01 revoke completes BEFORE delayed GET ?mode=preview & delayed list resolve -> 0 content & 0 stale artifact!
+    await signIn();
+    await page.getByTestId('desktop-open-f04-btn').click();
+    await expect(page.getByLabel('选择服务端不可变工件')).toContainText('art_late_race_001');
+    await page.getByTestId('f04-save-btn').click();
+    await expect(page.getByTestId('f04-server-binding-status')).toContainText('已连接权威服务');
+    await expect(page.getByTestId('f04-artifact-panel')).toContainText('rel_late_race_001');
+
+    // Close preview, arm delayed preview + delayed list, start reopen + list refresh
+    await page.getByTestId('f04-close-btn').click();
+    holdPreview = true;
+    holdList = true;
+    await page.getByRole('button', { name: /刷新授权工件/ }).click();
+    await page.getByTestId('f04-reopen-btn').click();
+    await expect.poll(() => lateGates.releasePreview !== null).toBe(true);
+    await expect.poll(() => lateGates.releaseList !== null).toBe(true);
+
+    // Execute C01 revoke while F04 stays MOUNTED, THEN release late responses
+    await page.getByTestId('desktop-c01-revoke-btn').dispatchEvent('click');
+    await expect(page.getByTestId('masthead-auth-trigger')).not.toContainText('已认证');
+    lateGates.releasePreview?.();
+    lateGates.releaseList?.();
+    await page.waitForTimeout(300);
+
+    await expect(page.getByTestId('f04-reopened-content')).toHaveCount(0);
+    await expect(page.getByLabel('选择服务端不可变工件')).not.toContainText('art_late_race_001');
+    await expect(page.getByTestId('f04-save-btn')).toBeDisabled();
+
+    // Order B: Preview arrives first -> content visible -> C01 revoke completes -> content immediately cleared to 0!
+    holdPreview = false;
+    holdList = false;
+    lateGates.releasePreview = null;
+    lateGates.releaseList = null;
+    await page.getByTestId('desktop-close-governance-drawer-btn').click();
+    await signIn();
+    await page.getByTestId('desktop-open-f04-btn').click();
+    await expect(page.getByLabel('选择服务端不可变工件')).toContainText('art_late_race_001');
+    await page.getByTestId('f04-save-btn').click();
+    await expect(page.getByTestId('f04-artifact-panel')).toContainText('rel_late_race_001');
+    await page.getByTestId('f04-close-btn').click();
+    await page.getByTestId('f04-reopen-btn').click();
+    await expect(page.getByTestId('f04-reopened-content')).toContainText(sampleContent);
+
+    await page.getByTestId('desktop-c01-revoke-btn').dispatchEvent('click');
+    await expect(page.getByTestId('masthead-auth-trigger')).not.toContainText('已认证');
+    await expect(page.getByTestId('f04-reopened-content')).toHaveCount(0);
+    await expect(page.getByTestId('f04-save-btn')).toBeDisabled();
+  });
+
+  test('P1-02 Zero Split-Brain + True Composer Freeze + No-Bootstrap Fail-Closed + P1-04 Visible Cockpit Error Alert', async ({
+    page,
+  }) => {
+    const plane1Origin = 'http://127.0.0.1:49889';
+    let wave0SessionMode = 'byos_internal_self_use';
+    let wave0ModeSwitchCalls = 0;
+    let plane1TurnCalls = 0;
+    let readinessState = { byok: false, n1x_vllm: false };
+    let delayReadinessMs = 0;
+    let failStep2LocalMode = false;
+    let failWave0Rollback = false;
+    let browserPendingCleared = false;
+
+    await page.addInitScript(
+      ({ p1Url }) => {
+        const w = window as unknown as Record<string, unknown>;
+        w.__OPCORBIT_PLANE1_BOOTSTRAP_CONFIG__ = {
+          apiBaseUrl: p1Url,
+          executionMode: 'byos_internal_self_use',
+          browserTargetUrl: `${p1Url}/__local-browser-target?tag=p102`,
+        };
+        w.__OPCORBIT_PLANE1_HOST_BRIDGE__ = {
+          getSessionToken: () => 'p1tok_p102_splitbrain_guard_12345',
+        };
+        w.__OPCORBIT_PLANE1_HUMAN_CONFIRM_BRIDGE__ = {
+          requestHumanConfirmToken: async () => 'p1tkt.v1.mock.ticket',
+        };
+      },
+      { p1Url: plane1Origin },
+    );
+
+    await page.route(`${plane1Origin}/api/plane1/**`, async (route) => {
+      const req = route.request();
+      const pathname = new URL(req.url()).pathname;
+      if (pathname === '/api/plane1/health') {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            ok: true,
+            plane: 'plane1',
+            executionMode: 'byos_internal_self_use',
+            formalExecutorReady: readinessState,
+            packagesWired: [],
+          }),
+        });
+        return;
+      }
+      if (pathname === '/api/plane1/execution-mode' && req.method() === 'GET') {
+        if (delayReadinessMs > 0) {
+          await new Promise((r) => setTimeout(r, delayReadinessMs));
+        }
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            ok: true,
+            executionMode: 'byos_internal_self_use',
+            formalExecutorReady: readinessState,
+          }),
+        });
+        return;
+      }
+      if (pathname === '/api/plane1/execution-mode' && req.method() === 'POST') {
+        if (failStep2LocalMode) {
+          await route.fulfill({
+            status: 409,
+            contentType: 'application/json',
+            body: JSON.stringify({
+              ok: false,
+              code: 'ERR_FORMAL_EXECUTOR_UNAVAILABLE',
+              executionMode: 'byos_internal_self_use',
+              message: '本地运行时第二步拒绝切换 BYOK（模拟竞态失效）',
+            }),
+          });
+          return;
+        }
+        await route.fulfill({
+          status: 409,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            ok: false,
+            code: 'ERR_FORMAL_EXECUTOR_UNAVAILABLE',
+            executionMode: 'byos_internal_self_use',
+            message: '正式执行器未就绪',
+          }),
+        });
+        return;
+      }
+      if (pathname === '/api/plane1/turns' && req.method() === 'POST') {
+        plane1TurnCalls += 1;
+        await route.fulfill({
+          status: 409,
+          contentType: 'application/json',
+          body: JSON.stringify({ ok: false, message: 'should never be called while frozen' }),
+        });
+        return;
+      }
+      if (pathname === '/api/plane1/bots') {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            ok: true,
+            bots: [{ id: 'bot_cos', name: 'CoS', role: 'Chief of Staff', pendingDecisionCount: 0 }],
+            engines: [],
+            defaultEngineSelection: { engine: 'agy', model: 'gemini-4-neon', effort: 'xhigh' },
+          }),
+        });
+        return;
+      }
+      if (pathname === '/api/plane1/quota') {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            ok: true,
+            buckets: [],
+            singleActiveOwnership: { active: false, ownerBotId: null, ownerBotName: null, runId: null },
+          }),
+        });
+        return;
+      }
+      if (pathname === '/api/plane1/worktrees') {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({ ok: true, worktrees: [] }),
+        });
+        return;
+      }
+      if (pathname === '/api/plane1/decisions') {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({ ok: true, decisions: [] }),
+        });
+        return;
+      }
+      if (pathname === '/api/plane1/messages') {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({ ok: true, botId: 'bot_cos', messages: [], sessions: [] }),
+        });
+        return;
+      }
+      if (pathname.endsWith('/preview')) {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            ok: true,
+            sessionId: 'cockpit-browser-main',
+            browserOps: {
+              currentUrl: `${plane1Origin}/__local-browser-target`,
+              pageTitle: 'Target',
+              status: browserPendingCleared ? 'ready' : 'awaiting_confirmation',
+              screenshotUrl: null,
+              screenshotCapturedAt: null,
+              actionTrace: [],
+              pendingIrreversibleAction: browserPendingCleared
+                ? null
+                : {
+                    actionId: 'trc_stale_404_demo',
+                    title: '放行 click (#delete-prod-btn)',
+                    targetUrl: `${plane1Origin}/__local-browser-target`,
+                    actionSummary: 'click #delete-prod-btn — irreversible',
+                    riskNote: 'explicit_requireHumanConfirm',
+                  },
+            },
+          }),
+        });
+        return;
+      }
+      if (pathname === '/api/plane1/browser-ops/issue_confirmation_receipt') {
+        browserPendingCleared = true;
+        await route.fulfill({
+          status: 404,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            ok: false,
+            code: 'ERR_BROWSER_PENDING_ACTION_NOT_FOUND',
+            message: '服务端待确认动作已失效或不存在（404）',
+          }),
+        });
+        return;
+      }
+      await route.fulfill({ status: 200, contentType: 'application/json', body: '{"ok":true}' });
+    });
+
+    await page.route(/^http:\/\/127\.0\.0\.1:3000\//, async (route) => {
+      const req = route.request();
+      const url = new URL(req.url());
+      if (url.pathname === '/api/v1/health') {
+        await route.fulfill({ status: 200, contentType: 'application/json', body: '{"ok":true}' });
+        return;
+      }
+      if (url.pathname === '/api/v1/session' && req.method() === 'POST') {
+        const body = req.postDataJSON() as { executionMode?: string; passcode?: string };
+        if (body.passcode) {
+          wave0SessionMode = 'byos_internal_self_use';
+          await route.fulfill({
+            status: 201,
+            contentType: 'application/json',
+            body: JSON.stringify({
+              ok: true,
+              data: {
+                sessionToken: 'tok_p102_wave0_abcdef123456',
+                sessionId: 'sess_p102_001',
+                executionMode: 'byos_internal_self_use',
+                actor: {
+                  actorId: 'approver_a',
+                  tenantId: 'tenant_synth_001',
+                  role: 'opportunity_approver',
+                  authorizedProjectIds: ['proj_synth_pilot_a'],
+                },
+              },
+              meta: { policyEpoch: 2, controlEpoch: 2 },
+            }),
+          });
+          return;
+        }
+        // Mode switch call
+        if (failWave0Rollback && body.executionMode === 'byos_internal_self_use') {
+          await route.fulfill({
+            status: 500,
+            contentType: 'application/json',
+            body: JSON.stringify({ ok: false, message: 'rollback failed' }),
+          });
+          return;
+        }
+        wave0ModeSwitchCalls += 1;
+        wave0SessionMode = body.executionMode ?? wave0SessionMode;
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            ok: true,
+            data: { executionMode: wave0SessionMode },
+            meta: { policyEpoch: 2, controlEpoch: 2 },
+          }),
+        });
+        return;
+      }
+      await route.fulfill({ status: 200, contentType: 'application/json', body: '{"ok":true}' });
+    });
+
+    await page.setViewportSize({ width: 1380, height: 820 });
+    await page.goto(desktopUrl, { waitUntil: 'networkidle' });
+    await expect(page.getByTestId('plane1-cockpit-shell')).toBeVisible();
+
+    // Sign into Wave 0
+    await page.getByTestId('masthead-auth-trigger').click();
+    await page.getByTestId('desktop-relogin-modal').locator('input[type="password"]').fill('pass123');
+    await page.getByTestId('desktop-relogin-modal').locator('button[type="submit"]').click();
+    await expect(page.getByTestId('masthead-auth-trigger')).toContainText('已认证');
+
+    // ① & ②: Local formalExecutorReady is false -> trying BYOK & N1X makes 0 Wave 0 switch calls (ZERO split-brain!)
+    for (const mode of ['byok', 'n1x_vllm'] as const) {
+      await page.getByLabel('运行路径选择').selectOption(mode);
+      await page.getByRole('button', { name: '确认再授权并切换' }).click();
+      await expect(page.getByTestId('desktop-status-banner')).toContainText('尚未就绪');
+      expect(wave0SessionMode).toBe('byos_internal_self_use');
+      expect(wave0ModeSwitchCalls).toBe(0);
+      await expect(page.getByTestId('byos-verbatim-notice')).toHaveCount(1);
+      await expect(page.getByTestId('formal-channel-notice')).toHaveCount(0);
+    }
+
+    // ③: During delayed switch, composer textarea is hard-disabled, cannot be focused via Tab, and Enter produces 0 /api/plane1/turns calls!
+    const composer = page.getByTestId('composer-textarea');
+    await composer.fill('attempt send during freeze');
+    delayReadinessMs = 600;
+    await page.getByLabel('运行路径选择').selectOption('byok');
+    await page.getByRole('button', { name: '确认再授权并切换' }).click();
+    await expect(composer).toBeDisabled();
+    await page.keyboard.press('Tab');
+    const focusedComposerDuringFreeze = await composer.evaluate(
+      (el) => document.activeElement === el,
+    );
+    expect(focusedComposerDuringFreeze).toBe(false);
+    await composer.dispatchEvent('keydown', { key: 'Enter', bubbles: true });
+    expect(plane1TurnCalls).toBe(0);
+    await expect(composer).toBeEnabled({ timeout: 3000 });
+    delayReadinessMs = 0;
+
+    // P1-04 / Grok P2-4: Visible role="alert" cockpit error when Browser Ops confirmation returns 404, and refreshed authoritative state clears stale card!
+    await page.getByTestId('header-toggle-browser-btn').click();
+    await expect(page.getByTestId('browser-irreversible-gate')).toBeVisible();
+    await page.getByTestId('browser-irreversible-approve-btn').click();
+    await expect(page.getByTestId('cockpit-error-alert')).toBeVisible();
+    await expect(page.getByTestId('cockpit-error-alert')).toHaveAttribute('role', 'alert');
+    await expect(page.getByTestId('cockpit-error-alert')).toContainText('404');
+    await expect(page.getByTestId('browser-irreversible-gate')).toHaveCount(0);
+
+    // ⑤: Pre-check passes (byok: true), Wave 0 switches, Step 2 local POST returns 409 & Wave 0 rollback fails -> wipes session + locks composer!
+    readinessState = { byok: true, n1x_vllm: false };
+    failStep2LocalMode = true;
+    failWave0Rollback = true;
+    await page.getByLabel('运行路径选择').selectOption('byok');
+    await page.getByRole('button', { name: '确认再授权并切换' }).click();
+    await expect(page.getByTestId('desktop-signout-btn')).toHaveCount(0);
+    await expect(composer).toBeDisabled();
+    await expect(page.getByTestId('byos-verbatim-notice')).toHaveCount(1);
+    await expect(page.getByTestId('formal-channel-notice')).toHaveCount(0);
+    expect(plane1TurnCalls).toBe(0);
+  });
+
+  test('P1-02 (④): Without local Plane 1 bootstrap, Wave 0 only NEVER flips banner to formal N1X or mutates Wave 0 session', async ({
+    page,
+  }) => {
+    let wave0SwitchCalls = 0;
+    await page.route(/^http:\/\/127\.0\.0\.1:3000\//, async (route) => {
+      const req = route.request();
+      const url = new URL(req.url());
+      if (url.pathname === '/api/v1/health') {
+        await route.fulfill({ status: 200, contentType: 'application/json', body: '{"ok":true}' });
+        return;
+      }
+      if (url.pathname === '/api/v1/session' && req.method() === 'POST') {
+        const body = req.postDataJSON() as { passcode?: string };
+        if (body.passcode) {
+          await route.fulfill({
+            status: 201,
+            contentType: 'application/json',
+            body: JSON.stringify({
+              ok: true,
+              data: {
+                sessionToken: 'tok_nobootstrap_abcdef123456',
+                sessionId: 'sess_noboot_001',
+                executionMode: 'byos_internal_self_use',
+                actor: {
+                  actorId: 'approver_a',
+                  tenantId: 'tenant_synth_001',
+                  role: 'opportunity_approver',
+                  authorizedProjectIds: ['proj_synth_pilot_a'],
+                },
+              },
+              meta: { policyEpoch: 2, controlEpoch: 2 },
+            }),
+          });
+          return;
+        }
+        wave0SwitchCalls += 1;
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({ ok: true, data: { executionMode: 'n1x_vllm' } }),
+        });
+        return;
+      }
+      await route.fulfill({ status: 404, body: '{}' });
+    });
+
+    await page.setViewportSize({ width: 1280, height: 820 });
+    await page.goto(desktopUrl, { waitUntil: 'networkidle' });
+    await expect(page.getByTestId('desktop-plane1-offline-state')).toBeVisible();
+
+    await page.getByTestId('masthead-auth-trigger').click();
+    await page.getByTestId('desktop-relogin-modal').locator('input[type="password"]').fill('pass123');
+    await page.getByTestId('desktop-relogin-modal').locator('button[type="submit"]').click();
+    await expect(page.getByTestId('masthead-auth-trigger')).toContainText('已认证');
+
+    await page.getByLabel('运行路径选择').selectOption('n1x_vllm');
+    await page.getByRole('button', { name: '确认再授权并切换' }).click();
+
+    expect(wave0SwitchCalls).toBe(0);
+    await expect(page.getByTestId('formal-channel-notice')).toHaveCount(0);
+    await expect(page.getByTestId('byos-verbatim-notice')).toHaveCount(1);
+    await expect(page.getByTestId('desktop-status-banner')).toContainText('未连通');
   });
 });

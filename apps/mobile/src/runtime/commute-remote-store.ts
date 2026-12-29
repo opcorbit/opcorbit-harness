@@ -56,7 +56,7 @@ export const COMMUTE_TABS: readonly [
     id: 'runs',
     routeName: 'workboard',
     label: '跑着的任务',
-    accessibilityLabel: '运行中后台任务状态',
+    accessibilityLabel: '跑着的任务（静态演示工作节点，尚未接入实时任务流）',
     minTouchTargetPt: MIN_TOUCH_TARGET_PT,
     minBodyFontPt: MIN_BODY_FONT_PT,
   },

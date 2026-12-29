@@ -1737,6 +1737,10 @@ export class Plane1RuntimeServer {
       await this.handlePostMobileCommuteDecision(req, res);
       return;
     }
+    if (method === 'GET' && pathname === '/api/plane1/execution-mode') {
+      this.handleGetExecutionMode(res);
+      return;
+    }
     if (method === 'POST' && pathname === '/api/plane1/execution-mode') {
       await this.handleSetExecutionMode(req, res);
       return;
@@ -1793,6 +1797,10 @@ export class Plane1RuntimeServer {
       ok: true,
       plane: 'plane1',
       executionMode: this.executionMode,
+      formalExecutorReady: {
+        byok: this.formalExecutorReady.byok,
+        n1x_vllm: this.formalExecutorReady.n1x_vllm,
+      },
       host: this.host,
       port: this.boundAddress?.port ?? this.requestedPort,
       policyEpoch: Math.max(
@@ -2206,6 +2214,17 @@ export class Plane1RuntimeServer {
           ? { effort: body.effort as 'low' | 'medium' | 'high' | 'xhigh' }
           : undefined,
     };
+
+    // Synchronous re-check right before dispatch (closes await window above)
+    if (this.executionMode !== 'byos_internal_self_use') {
+      this.sendJson(res, 409, {
+        ok: false,
+        code: 'ERR_FORMAL_EXECUTOR_UNAVAILABLE',
+        executionMode: this.executionMode,
+        message: `Execution mode "${this.executionMode}" cannot dispatch via local BYOS subscription drivers; configure and enable a formal ${this.executionMode} executor first.`,
+      });
+      return;
+    }
 
     const guardEval = this.byosBridge.evaluateQuotaAndDispatch({
       registry: this.byosRegistry,
@@ -3031,6 +3050,13 @@ export class Plane1RuntimeServer {
             action: authoritativeAction,
             targetUrl: authoritativeTargetUrl,
             selector: authoritativeSelector,
+            ...(pendingRecord.pending.requiredConfirmationPayload?.inputSha256 !==
+            undefined
+              ? {
+                  inputSha256:
+                    pendingRecord.pending.requiredConfirmationPayload.inputSha256,
+                }
+              : {}),
             approvedBy: this.defaultActorId,
           },
         );
@@ -3825,6 +3851,17 @@ export class Plane1RuntimeServer {
     if (mode === 'byok') return this.formalExecutorReady.byok;
     if (mode === 'n1x_vllm') return this.formalExecutorReady.n1x_vllm;
     return true;
+  }
+
+  private handleGetExecutionMode(res: ServerResponse): void {
+    this.sendJson(res, 200, {
+      ok: true,
+      executionMode: this.executionMode,
+      formalExecutorReady: {
+        byok: this.formalExecutorReady.byok,
+        n1x_vllm: this.formalExecutorReady.n1x_vllm,
+      },
+    });
   }
 
   private async handleSetExecutionMode(

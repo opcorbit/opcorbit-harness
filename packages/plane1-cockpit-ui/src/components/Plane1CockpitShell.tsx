@@ -80,6 +80,12 @@ export interface Plane1CockpitShellProps {
   messages: readonly CockpitMessage[];
   decisions: readonly NeedsYouDecisionItem[];
   isTurnRunning: boolean;
+  /** Hard-disables composer textarea, keyboard submit, queue flush, and submit button (e.g. during channel re-auth switch). */
+  composerDisabled?: boolean;
+  composerPlaceholder?: string;
+  /** Visible error alert rendered in the cockpit center stage with role="alert" (e.g. 404/409 server rejections). */
+  errorMessage?: string | null;
+  onDismissError?: () => void;
   mentionFiles?: readonly MentionFileItem[];
   slashCommands?: readonly SlashCommandItem[];
   queuedTurns?: readonly QueuedTurnItem[];
@@ -124,6 +130,10 @@ export function Plane1CockpitShell({
   messages,
   decisions,
   isTurnRunning,
+  composerDisabled = false,
+  composerPlaceholder,
+  errorMessage = null,
+  onDismissError,
   mentionFiles = [],
   slashCommands = [],
   queuedTurns,
@@ -617,6 +627,39 @@ export function Plane1CockpitShell({
             </div>
           </div>
 
+          {/* Visible Cockpit Error Alert (P1-04 / Grok P2-4) */}
+          {errorMessage && (
+            <div
+              role="alert"
+              data-testid="cockpit-error-alert"
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 10,
+                padding: '7px 12px',
+                borderBottom: '1px solid var(--p1-danger, #b91c1c)',
+                background: 'var(--p1-danger-bg, #fef2f2)',
+                color: 'var(--p1-danger, #b91c1c)',
+                fontSize: 12.5,
+                flexShrink: 0,
+              }}
+            >
+              <span>{errorMessage}</span>
+              {onDismissError && (
+                <button
+                  type="button"
+                  className="p1-btn p1-btn-ghost"
+                  aria-label="关闭错误提示"
+                  data-testid="cockpit-error-dismiss-btn"
+                  onClick={onDismissError}
+                >
+                  关闭
+                </button>
+              )}
+            </div>
+          )}
+
           {/* Scrollable Message Stream + Inline Unlinked Decisions */}
           <div
             ref={centerScrollRef}
@@ -657,6 +700,8 @@ export function Plane1CockpitShell({
           <QueuedComposer
             isTurnRunning={isTurnRunning}
             escAbortArmed={escAbortArmed}
+            disabled={composerDisabled}
+            placeholder={composerPlaceholder}
             mentionFiles={mentionFiles}
             slashCommands={slashCommands}
             queuedTurns={queuedTurns}

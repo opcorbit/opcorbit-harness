@@ -56,6 +56,10 @@ export const HumanConfirmationReceiptSchema = z.object({
   action: z.enum(['openUrl', 'click', 'fill', 'type']),
   targetUrl: z.string().min(1).max(2048),
   selector: z.string().max(512).optional(),
+  inputSha256: z
+    .string()
+    .regex(/^[a-f0-9]{64}$/, 'inputSha256 must be a 64-char hex SHA-256 digest')
+    .optional(),
   approvedBy: z.string().min(1).max(128),
   issuedAt: z.string().datetime(),
   expiresAt: z.string().datetime(),
@@ -262,6 +266,8 @@ export interface NeedsHumanConfirmationResult {
     action: 'click' | 'fill' | 'type' | 'openUrl';
     targetUrl: string;
     selector: string;
+    inputSha256?: string;
+    inputLength?: number;
   };
   traceId: string;
 }

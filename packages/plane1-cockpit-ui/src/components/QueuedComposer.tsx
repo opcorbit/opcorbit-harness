@@ -129,12 +129,12 @@ export function QueuedComposer({
     };
   }, []);
 
-  // Automatic FIFO dequeue when active turn transitions running -> idle
+  // Automatic FIFO dequeue when active turn transitions running -> idle (strictly blocked when disabled)
   useEffect(() => {
     const wasRunning = prevRunningRef.current;
     prevRunningRef.current = isTurnRunning;
 
-    if (wasRunning && !isTurnRunning && queueRef.current.length > 0) {
+    if (!disabled && wasRunning && !isTurnRunning && queueRef.current.length > 0) {
       const { next, remaining } = dequeueTurnItem(queueRef.current);
       if (next) {
         updateQueueRef.current(remaining);
@@ -145,7 +145,7 @@ export function QueuedComposer({
         });
       }
     }
-  }, [isTurnRunning]);
+  }, [isTurnRunning, disabled]);
 
   const trigger = useMemo(
     () => detectTrigger(draft, cursorPos),
@@ -309,7 +309,7 @@ export function QueuedComposer({
   };
 
   const handleFlushNextManually = () => {
-    if (isTurnRunning || queue.length === 0) return;
+    if (disabled || isTurnRunning || queue.length === 0) return;
     const { next, remaining } = dequeueTurnItem(queue);
     if (!next) return;
     updateQueue(remaining);
@@ -321,6 +321,12 @@ export function QueuedComposer({
   };
 
   const handleKeyDown = (event: ReactKeyboardEvent<HTMLTextAreaElement>) => {
+    if (disabled) {
+      if (event.key === 'Enter') {
+        event.preventDefault();
+      }
+      return;
+    }
     if (composingRef.current || event.nativeEvent.isComposing) {
       return;
     }
@@ -387,6 +393,7 @@ export function QueuedComposer({
                 type="button"
                 className="p1-btn"
                 style={{ padding: '2px 7px', fontSize: 11 }}
+                disabled={disabled}
                 onClick={handleFlushNextManually}
                 data-testid="flush-next-queued-btn"
               >

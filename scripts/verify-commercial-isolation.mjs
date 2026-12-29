@@ -220,6 +220,52 @@ if (
   console.log(
     `[verify:commercial-isolation] Commercial .next manifest verified: ${Object.keys(manifest).length} routes, 0 Plane 1 leaks.`,
   );
+
+  // Grok P2-2: Walk ALL .next/**/*.nft.json traces (routes, instrumentation, next-server) and verify ZERO Plane 1 source leaks
+  const nextDir = path.join(REPO_ROOT, '.next');
+  const nftFiles = [];
+  const walkNft = (dir) => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walkNft(full);
+      } else if (entry.isFile() && entry.name.endsWith('.nft.json')) {
+        nftFiles.push(full);
+      }
+    }
+  };
+  if (fs.existsSync(nextDir)) {
+    walkNft(nextDir);
+  }
+  const leakedNftEntries = [];
+  for (const nftPath of nftFiles) {
+    const parsed = JSON.parse(fs.readFileSync(nftPath, 'utf8'));
+    const files = Array.isArray(parsed.files) ? parsed.files : [];
+    const hashKeys =
+      parsed.fileHashes && typeof parsed.fileHashes === 'object'
+        ? Object.keys(parsed.fileHashes)
+        : [];
+    for (const traced of [...files, ...hashKeys]) {
+      const normalized = String(traced).replace(/\\/g, '/');
+      if (
+        normalized.includes('packages/plane1-') ||
+        normalized.includes('app/cockpit') ||
+        normalized.includes('app/api/plane1')
+      ) {
+        leakedNftEntries.push(`${path.relative(REPO_ROOT, nftPath)} -> ${normalized}`);
+      }
+    }
+  }
+  if (leakedNftEntries.length > 0) {
+    console.error(
+      `[verify:commercial-isolation] FAIL: commercial .nft.json traces leaked ${leakedNftEntries.length} Plane 1 file(s):`,
+      leakedNftEntries.slice(0, 10),
+    );
+    process.exit(1);
+  }
+  console.log(
+    `[verify:commercial-isolation] Commercial .nft.json file tracing verified: ${nftFiles.length} trace files scanned, 0 Plane 1 leaks.`,
+  );
 }
 
 // Keep createRequire referenced only if needed by future extensions

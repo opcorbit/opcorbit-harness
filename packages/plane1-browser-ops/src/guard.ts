@@ -87,9 +87,14 @@ export interface ReceiptSignablePayload {
   action: 'openUrl' | 'click' | 'fill' | 'type';
   targetUrl: string;
   selector?: string;
+  inputSha256?: string;
   approvedBy: string;
   issuedAt: string;
   expiresAt: string;
+}
+
+export function computeInputValueSha256(value: string): string {
+  return crypto.createHash('sha256').update(value, 'utf8').digest('hex');
 }
 
 export interface CaptchaPageProbeInput {
@@ -202,7 +207,7 @@ export class FileBackedConsumedReceiptStore implements ConsumedReceiptStore {
 }
 
 function buildReceiptSigningString(payload: ReceiptSignablePayload): string {
-  return [
+  const fields = [
     payload.receiptId,
     payload.sessionId,
     payload.action,
@@ -211,7 +216,11 @@ function buildReceiptSigningString(payload: ReceiptSignablePayload): string {
     payload.approvedBy,
     payload.issuedAt,
     payload.expiresAt,
-  ].join('\n');
+  ];
+  if (payload.inputSha256 !== undefined) {
+    fields.push(`inputSha256:${payload.inputSha256}`);
+  }
+  return fields.join('\n');
 }
 
 export function issueHumanConfirmationReceipt(
@@ -234,6 +243,7 @@ export function issueHumanConfirmationReceipt(
     action: payload.action,
     targetUrl: normalizeUrlForConfirmation(payload.targetUrl),
     selector: payload.selector,
+    ...(payload.inputSha256 !== undefined ? { inputSha256: payload.inputSha256 } : {}),
     approvedBy: payload.approvedBy,
     issuedAt: payload.issuedAt ?? new Date(now).toISOString(),
     expiresAt: payload.expiresAt ?? new Date(now + ttlMs).toISOString(),
@@ -746,6 +756,7 @@ export class BrowserActionGuard {
     targetUrl: string;
     selector: string;
     element: ElementSemantics;
+    inputValue?: string;
     requireHumanConfirm?: boolean;
     risk?: ActionRiskLevel;
     humanConfirmationReceipt?: HumanConfirmationReceipt;
@@ -776,11 +787,18 @@ export class BrowserActionGuard {
       };
     }
 
+    const expectedInputSha256 =
+      (params.action === 'fill' || params.action === 'type') &&
+      params.inputValue !== undefined
+        ? computeInputValueSha256(params.inputValue)
+        : undefined;
+
     const verification = this.verifyAndConsumeReceipt(params.humanConfirmationReceipt, {
       sessionId: params.sessionId,
       action: params.action,
       targetUrl: params.targetUrl,
       selector: params.selector,
+      inputSha256: expectedInputSha256,
     });
 
     if (!verification.valid) {
@@ -807,6 +825,7 @@ export class BrowserActionGuard {
       action: 'openUrl' | 'click' | 'fill' | 'type';
       targetUrl: string;
       selector?: string;
+      inputSha256?: string;
     },
   ): { valid: boolean; reason: string } {
     const parsed = HumanConfirmationReceiptSchema.safeParse(receipt);
@@ -836,6 +855,16 @@ export class BrowserActionGuard {
       return { valid: false, reason: 'humanConfirmationReceipt selector mismatch' };
     }
 
+    if (
+      expected.inputSha256 !== undefined &&
+      receipt.inputSha256 !== expected.inputSha256
+    ) {
+      return {
+        valid: false,
+        reason: 'humanConfirmationReceipt inputSha256 mismatch (input value differs from confirmed payload)',
+      };
+    }
+
     const nowMs = Date.now();
     const issuedMs = Date.parse(receipt.issuedAt);
     const expiresMs = Date.parse(receipt.expiresAt);
@@ -855,6 +884,9 @@ export class BrowserActionGuard {
           action: receipt.action,
           targetUrl: receipt.targetUrl,
           selector: receipt.selector,
+          ...(receipt.inputSha256 !== undefined
+            ? { inputSha256: receipt.inputSha256 }
+            : {}),
           approvedBy: receipt.approvedBy,
           issuedAt: receipt.issuedAt,
           expiresAt: receipt.expiresAt,

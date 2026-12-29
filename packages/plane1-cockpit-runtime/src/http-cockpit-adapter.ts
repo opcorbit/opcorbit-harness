@@ -78,6 +78,8 @@ export class HttpCockpitAdapter implements CockpitAdapter {
   private state: Plane1CockpitClientState;
   private activeStreamAbortController: AbortController | null = null;
   private lastScreenshotBlobUrl: string | null = null;
+  private sendingBlockedReason: string | null = null;
+  private lastConfirmedBrowserReceipt: unknown = null;
 
   constructor(options: HttpCockpitAdapterOptions) {
     this.baseUrl = options.baseUrl.replace(/\/+$/, '');
@@ -111,6 +113,20 @@ export class HttpCockpitAdapter implements CockpitAdapter {
 
   getState(): Plane1CockpitClientState {
     return this.state;
+  }
+
+  setSendingBlocked(reason: string | null): void {
+    this.sendingBlockedReason = reason && reason.trim().length > 0 ? reason.trim() : null;
+  }
+
+  clearError(): void {
+    if (this.state.errorMessage !== null) {
+      this.setState({ errorMessage: null });
+    }
+  }
+
+  getLastConfirmedBrowserReceipt(): unknown {
+    return this.lastConfirmedBrowserReceipt;
   }
 
   subscribe(listener: Plane1CockpitStateListener): () => void {
@@ -430,6 +446,10 @@ export class HttpCockpitAdapter implements CockpitAdapter {
   };
 
   onSendMessage = async (payload: ComposerSubmitPayload): Promise<void> => {
+    if (this.sendingBlockedReason) {
+      this.setState({ errorMessage: this.sendingBlockedReason });
+      return;
+    }
     const botId = this.state.activeBotId ?? this.state.bots[0]?.id;
     if (!botId) return;
 
@@ -744,6 +764,7 @@ export class HttpCockpitAdapter implements CockpitAdapter {
         ok?: boolean;
         code?: string;
         message?: string;
+        receipt?: unknown;
       }>('/api/plane1/browser-ops/issue_confirmation_receipt', {
         method: 'POST',
         extraHeaders: {
@@ -762,6 +783,7 @@ export class HttpCockpitAdapter implements CockpitAdapter {
             `不可逆浏览器操作确认失败（HTTP ${res.status}）`,
         });
       } else {
+        this.lastConfirmedBrowserReceipt = res.data?.receipt ?? null;
         this.setState({ errorMessage: null });
       }
     }
