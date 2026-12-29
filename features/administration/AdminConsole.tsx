@@ -54,6 +54,19 @@ export interface AdminConsoleProps {
 
 type AdminTab = 'my-bots' | 'templates-create' | 'channels';
 
+type NlDraftRequest = Readonly<{ prompt: string }>;
+
+type NlDraftEdits = {
+  displayName: string;
+  systemPrompt: string;
+  outputFormat: string;
+};
+
+type NlDraftPreview = NlDraftEdits & {
+  request: NlDraftRequest;
+  draft: NaturalLanguageBotDraft;
+};
+
 const LooseEnvelopeSchema = z.object({
   ok: z.literal(true),
   data: z.record(z.string(), z.unknown()),
@@ -162,6 +175,7 @@ export function AdminConsole({
     tone: 'info' | 'warn';
     title: string;
     detail: string;
+    nlPreviewRequest?: NlDraftRequest;
   } | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
@@ -192,10 +206,8 @@ export function AdminConsole({
   const [nlPrompt, setNlPrompt] = useState<string>(
     '把培训笔记整理成三道复习题，每题附答案',
   );
-  const [nlDraft, setNlDraft] = useState<NaturalLanguageBotDraft | null>(null);
-  const [nlEditName, setNlEditName] = useState<string>('');
-  const [nlEditPrompt, setNlEditPrompt] = useState<string>('');
-  const [nlEditOutputFormat, setNlEditOutputFormat] = useState<string>('');
+  const nlDraftRequestRef = useRef<NlDraftRequest>({ prompt: nlPrompt });
+  const [nlPreview, setNlPreview] = useState<NlDraftPreview | null>(null);
 
   // Revision publish form
   const [revPrompt, setRevPrompt] = useState<string>('');
@@ -276,7 +288,7 @@ export function AdminConsole({
     return defaultScopedCache.subscribeRevocation(() => {
       setRevokedCleared(true);
       setBots([]);
-      setNlDraft(null);
+      resetNlDraft();
       setCloneReauthAlert(null);
     });
   }, []);
@@ -304,7 +316,7 @@ export function AdminConsole({
     setBots(updated);
   }
 
-  function upsertBotState(nextBot: BotInstanceAggregate) {
+  function upsertBotState(nextBot: BotInstanceAggregate, select = true) {
     setBots((prev) => {
       const exists = prev.some((item) => item.bot.botId === nextBot.bot.botId);
       if (!exists) return [nextBot, ...prev];
@@ -312,7 +324,7 @@ export function AdminConsole({
         item.bot.botId === nextBot.bot.botId ? nextBot : item,
       );
     });
-    setSelectedBotId(nextBot.bot.botId);
+    if (select) setSelectedBotId(nextBot.bot.botId);
   }
 
   async function handleCreateFromTemplate(isIndependent: boolean) {
@@ -450,7 +462,31 @@ export function AdminConsole({
     }
   }
 
+  function resetNlDraft(prompt = nlDraftRequestRef.current.prompt) {
+    // Replace the request identity synchronously so old handlers and responses
+    // are invalid even before React has removed the preview.
+    const request: NlDraftRequest = { prompt };
+    nlDraftRequestRef.current = request;
+    setNlPreview(null);
+    setFeedbackBanner((banner) => (banner?.nlPreviewRequest ? null : banner));
+    return request;
+  }
+
+  function handleNlPromptChange(prompt: string) {
+    if (prompt === nlDraftRequestRef.current.prompt) return;
+    resetNlDraft(prompt);
+    setNlPrompt(prompt);
+  }
+
+  function editNlPreview(edits: Partial<NlDraftEdits>) {
+    const request = nlPreview?.request;
+    setNlPreview((preview) =>
+      preview && preview.request === request ? { ...preview, ...edits } : preview,
+    );
+  }
+
   async function handleGenerateNlDraft() {
+    const request = resetNlDraft();
     setErrorMessage(null);
     try {
       let draft: NaturalLanguageBotDraft;
@@ -461,9 +497,10 @@ export function AdminConsole({
           body: {
             action: 'draft_natural_language',
             projectId: templateProjectId,
-            naturalLanguagePrompt: nlPrompt,
+            naturalLanguagePrompt: request.prompt,
           },
         });
+        if (nlDraftRequestRef.current !== request) return;
         if (!res.ok) {
           setErrorMessage(res.error.message);
           return;
@@ -474,21 +511,26 @@ export function AdminConsole({
           tenantId: initialData.tenantId,
           projectId: templateProjectId,
           createdByActorId: initialData.actorId,
-          naturalLanguagePrompt: nlPrompt,
+          naturalLanguagePrompt: request.prompt,
         });
       }
 
-      setNlDraft(draft);
-      setNlEditName(draft.suggestedDisplayName);
-      setNlEditPrompt(draft.suggestedSystemPrompt);
-      setNlEditOutputFormat(draft.suggestedOutputFormat);
+      setNlPreview({
+        request,
+        draft,
+        displayName: draft.suggestedDisplayName,
+        systemPrompt: draft.suggestedSystemPrompt,
+        outputFormat: draft.suggestedOutputFormat,
+      });
       setFeedbackBanner({
         tone: 'info',
+        nlPreviewRequest: request,
         title: '已生成自然语言预览草稿（尚未保存、未自动授权）',
         detail:
           '请逐项检查指令、工具边界与输出示例；修改满意后点击「确认并保存草稿」才会入库。',
       });
     } catch (err) {
+      if (nlDraftRequestRef.current !== request) return;
       setErrorMessage(
         err instanceof Error ? err.message : '生成自然语言草稿失败。',
       );
@@ -496,7 +538,9 @@ export function AdminConsole({
   }
 
   async function handleConfirmNlDraft() {
-    if (!nlDraft) return;
+    if (!nlPreview || nlDraftRequestRef.current !== nlPreview.request) return;
+    const { request, draft, displayName, systemPrompt, outputFormat } = nlPreview;
+    const draftInput = { draft, displayName, systemPrompt, outputFormat };
     setErrorMessage(null);
     try {
       if (hasLiveSession) {
@@ -505,40 +549,39 @@ export function AdminConsole({
           operationId: createClientOperationId('op_nlconfirm'),
           body: {
             action: 'confirm_natural_language_draft',
-            draft: nlDraft,
-            displayName: nlEditName,
-            systemPrompt: nlEditPrompt,
-            outputFormat: nlEditOutputFormat,
+            ...draftInput,
           },
         });
+        const isCurrent = nlDraftRequestRef.current === request;
         if (!res.ok) {
-          setErrorMessage(res.error.message);
+          if (isCurrent) setErrorMessage(res.error.message);
           return;
         }
         const savedBot = res.data.data.bot as BotInstanceAggregate;
-        upsertBotState(savedBot);
+        upsertBotState(savedBot, isCurrent);
       } else {
         const savedBot =
           await localServiceRef.current!.confirmNaturalLanguageDraft({
-            draft: nlDraft,
+            ...draftInput,
             confirmedByActorId: initialData.actorId,
-            displayName: nlEditName,
-            systemPrompt: nlEditPrompt,
-            outputFormat: nlEditOutputFormat,
           });
         await refreshFromLocal();
-        setSelectedBotId(savedBot.bot.botId);
+        if (nlDraftRequestRef.current === request) {
+          setSelectedBotId(savedBot.bot.botId);
+        }
       }
 
-      setNlDraft(null);
+      if (nlDraftRequestRef.current !== request) return;
+      resetNlDraft();
       setActiveTab('my-bots');
       setFeedbackBanner({
         tone: 'info',
-        title: `草稿已确认保存为「${nlEditName}」`,
+        title: `草稿已确认保存为「${displayName}」`,
         detail:
           '配置生成费用与后续工作调用费用已分账记录；新助手仍处于待授权状态，需显式授权后方可运行。',
       });
     } catch (err) {
+      if (nlDraftRequestRef.current !== request) return;
       setErrorMessage(err instanceof Error ? err.message : '保存草稿失败。');
     }
   }
@@ -1745,7 +1788,7 @@ export function AdminConsole({
                   className={styles.textarea}
                   data-testid="nl-prompt-input"
                   value={nlPrompt}
-                  onChange={(e) => setNlPrompt(e.target.value)}
+                  onChange={(e) => handleNlPromptChange(e.target.value)}
                 />
               </label>
               <div className={styles.actionRow}>
@@ -1759,7 +1802,7 @@ export function AdminConsole({
                 </Button>
               </div>
 
-              {nlDraft && (
+              {nlPreview && (
                 <div className={styles.previewBox} data-testid="nl-draft-preview">
                   <div className="between">
                     <strong>自然语言配置预览草稿</strong>
@@ -1771,12 +1814,12 @@ export function AdminConsole({
                   <small>
                     费用分账：配置起草归属配置准备账目，后续执行归属正式工作账目；无权业务工具已自动剔除。
                   </small>
-                  {nlDraft.excludedUnauthorizedTools.length > 0 && (
+                  {nlPreview.draft.excludedUnauthorizedTools.length > 0 && (
                     <div className="notice warn">
                       <ShieldAlert size={15} aria-hidden="true" />
                       <div>
                         已自动拦截未授权工具：
-                        {nlDraft.excludedUnauthorizedTools
+                        {nlPreview.draft.excludedUnauthorizedTools
                           .map((t) => `${t.tool}（${t.reason}）`)
                           .join('；')}
                       </div>
@@ -1787,8 +1830,8 @@ export function AdminConsole({
                     <input
                       className={styles.input}
                       data-testid="nl-edit-name-input"
-                      value={nlEditName}
-                      onChange={(e) => setNlEditName(e.target.value)}
+                      value={nlPreview.displayName}
+                      onChange={(e) => editNlPreview({ displayName: e.target.value })}
                     />
                   </label>
                   <label className={styles.field}>
@@ -1798,8 +1841,8 @@ export function AdminConsole({
                     <textarea
                       className={styles.textarea}
                       data-testid="nl-edit-prompt-input"
-                      value={nlEditPrompt}
-                      onChange={(e) => setNlEditPrompt(e.target.value)}
+                      value={nlPreview.systemPrompt}
+                      onChange={(e) => editNlPreview({ systemPrompt: e.target.value })}
                     />
                   </label>
                   <label className={styles.field}>
@@ -1807,8 +1850,8 @@ export function AdminConsole({
                     <input
                       className={styles.input}
                       data-testid="nl-edit-output-input"
-                      value={nlEditOutputFormat}
-                      onChange={(e) => setNlEditOutputFormat(e.target.value)}
+                      value={nlPreview.outputFormat}
+                      onChange={(e) => editNlPreview({ outputFormat: e.target.value })}
                     />
                   </label>
                   <div className={styles.actionRow}>
@@ -1819,7 +1862,7 @@ export function AdminConsole({
                     >
                       <span>确认并保存草稿</span>
                     </Button>
-                    <Button onClick={() => setNlDraft(null)}>放弃草稿</Button>
+                    <Button onClick={() => resetNlDraft()}>放弃草稿</Button>
                   </div>
                 </div>
               )}

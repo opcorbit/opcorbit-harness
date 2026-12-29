@@ -312,41 +312,190 @@ export function renderOnePagerPreview(params: {
   return { title, sections, markdown };
 }
 
+// Hirschberg's longest common subsequence. Report matching indices in order,
+// using rolling rows sized to the shorter input and shared by all subproblems.
+function matchLines(
+  first: readonly string[],
+  second: readonly string[],
+  match: (firstIndex: number, secondIndex: number) => void,
+): void {
+  let scores: [Uint32Array, Uint32Array] | undefined;
+
+  function scoreHalf(
+    row: Uint32Array,
+    firstStart: number,
+    firstEnd: number,
+    secondStart: number,
+    secondEnd: number,
+    reverse: boolean,
+  ): void {
+    const width = secondEnd - secondStart;
+    row.fill(0, 0, width + 1);
+    for (let i = 0; i < firstEnd - firstStart; i += 1) {
+      const line = first[reverse ? firstEnd - 1 - i : firstStart + i];
+      let diagonal = 0;
+      for (let j = 1; j <= width; j += 1) {
+        const above = row[j]!;
+        const other = second[reverse ? secondEnd - j : secondStart + j - 1];
+        row[j] = line === other ? diagonal + 1 : Math.max(above, row[j - 1]!);
+        diagonal = above;
+      }
+    }
+  }
+
+  function split(
+    firstStart: number,
+    firstEnd: number,
+    secondStart: number,
+    secondEnd: number,
+  ): void {
+    if (firstEnd - firstStart === 1) {
+      for (let j = secondStart; j < secondEnd; j += 1) {
+        if (first[firstStart] === second[j]) {
+          match(firstStart, j);
+          break;
+        }
+      }
+      return;
+    }
+
+    const width = secondEnd - secondStart;
+    if (!scores) {
+      // A disjoint middle has no matches and needs no scoring pass.
+      const candidates = new Set(second.slice(secondStart, secondEnd));
+      let i = firstStart;
+      while (i < firstEnd && !candidates.has(first[i]!)) i += 1;
+      if (i === firstEnd) return;
+      scores = [new Uint32Array(width + 1), new Uint32Array(width + 1)];
+    }
+
+    const [forward, backward] = scores;
+    const firstMid = firstStart + Math.floor((firstEnd - firstStart) / 2);
+    scoreHalf(forward, firstStart, firstMid, secondStart, secondEnd, false);
+    scoreHalf(backward, firstMid, firstEnd, secondStart, secondEnd, true);
+
+    let best = 0;
+    let secondMid = secondStart;
+    for (let j = 0; j <= width; j += 1) {
+      const length = forward[j]! + backward[width - j]!;
+      if (length > best) {
+        best = length;
+        secondMid = secondStart + j;
+      }
+    }
+    if (best === 0) return;
+    visit(firstStart, firstMid, secondStart, secondMid);
+    visit(firstMid, firstEnd, secondMid, secondEnd);
+  }
+
+  function visit(
+    firstStart: number,
+    firstEnd: number,
+    secondStart: number,
+    secondEnd: number,
+  ): void {
+    while (
+      firstStart < firstEnd &&
+      secondStart < secondEnd &&
+      first[firstStart] === second[secondStart]
+    ) {
+      match(firstStart, secondStart);
+      firstStart += 1;
+      secondStart += 1;
+    }
+
+    const suffixEnd = firstEnd;
+    while (
+      firstStart < firstEnd &&
+      secondStart < secondEnd &&
+      first[firstEnd - 1] === second[secondEnd - 1]
+    ) {
+      firstEnd -= 1;
+      secondEnd -= 1;
+    }
+
+    if (firstStart < firstEnd && secondStart < secondEnd) {
+      split(firstStart, firstEnd, secondStart, secondEnd);
+    }
+    while (firstEnd < suffixEnd) {
+      match(firstEnd, secondEnd);
+      firstEnd += 1;
+      secondEnd += 1;
+    }
+  }
+
+  visit(0, first.length, 0, second.length);
+}
+
+function diffLines(previousText: string, currentText: string): DiffLineView[] {
+  const previous = previousText ? previousText.split('\n') : [];
+  const current = currentText ? currentText.split('\n') : [];
+  const lines: DiffLineView[] = [];
+  let previousIndex = 0;
+  let currentIndex = 0;
+
+  // Each side is consumed monotonically. A match is the only row shared by both.
+  function emitChanges(previousEnd: number, currentEnd: number): void {
+    for (; previousIndex < previousEnd; previousIndex += 1) {
+      lines.push({ kind: 'removed', text: previous[previousIndex]! });
+    }
+    for (; currentIndex < currentEnd; currentIndex += 1) {
+      lines.push({ kind: 'added', text: current[currentIndex]! });
+    }
+  }
+
+  function emitMatch(oldMatch: number, newMatch: number): void {
+    emitChanges(oldMatch, newMatch);
+    lines.push({ kind: 'unchanged', text: previous[oldMatch]! });
+    previousIndex += 1;
+    currentIndex += 1;
+  }
+
+  if (previous.length >= current.length) {
+    matchLines(previous, current, emitMatch);
+  } else {
+    matchLines(current, previous, (newMatch, oldMatch) => emitMatch(oldMatch, newMatch));
+  }
+  emitChanges(previous.length, current.length);
+  return lines;
+}
+
+function diffSection(
+  { sectionKey, heading }: DeliverableSectionView,
+  previous: string | undefined,
+  current: string | undefined,
+): SectionDiffView {
+  const previousText = previous ?? '';
+  const currentText = current ?? '';
+  return {
+    sectionKey,
+    heading,
+    changed: previous !== current,
+    previousText,
+    currentText,
+    lines: diffLines(previousText, currentText),
+  };
+}
+
 export function computeSectionDiffs(
   previous: DeliverableDraftView,
   current: DeliverableDraftView,
 ): SectionDiffView[] {
-  const prevMap = new Map(previous.sections.map((s) => [s.sectionKey, s]));
-  return current.sections.map((cur) => {
-    const prev = prevMap.get(cur.sectionKey);
-    const prevText = prev?.bodyMarkdown ?? '';
-    const curText = cur.bodyMarkdown;
-    const prevLines = prevText.split('\n');
-    const curLines = curText.split('\n');
-    const prevSet = new Set(prevLines);
-    const curSet = new Set(curLines);
-    const lines: DiffLineView[] = [];
-
-    for (const line of prevLines) {
-      if (!curSet.has(line)) {
-        lines.push({ kind: 'removed', text: line });
-      }
+  const previousSections = new Map(
+    previous.sections.map((section) => [section.sectionKey, section]),
+  );
+  const currentKeys = new Set(current.sections.map((section) => section.sectionKey));
+  const diffs = current.sections.map((section) =>
+    diffSection(
+      section,
+      previousSections.get(section.sectionKey)?.bodyMarkdown,
+      section.bodyMarkdown,
+    ),
+  );
+  for (const section of previous.sections) {
+    if (!currentKeys.has(section.sectionKey)) {
+      diffs.push(diffSection(section, section.bodyMarkdown, undefined));
     }
-    for (const line of curLines) {
-      if (!prevSet.has(line)) {
-        lines.push({ kind: 'added', text: line });
-      } else {
-        lines.push({ kind: 'unchanged', text: line });
-      }
-    }
-
-    return {
-      sectionKey: cur.sectionKey,
-      heading: cur.heading,
-      changed: prevText !== curText,
-      previousText: prevText,
-      currentText: curText,
-      lines,
-    };
-  });
+  }
+  return diffs;
 }

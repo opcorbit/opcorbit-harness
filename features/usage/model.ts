@@ -95,7 +95,13 @@ export function formatMicrosMoney(
 ): string {
   if (micros === null) return '多币种分列';
   const symbol = currency === 'USD' ? '$' : '¥';
-  return `${symbol}${(micros / 1_000_000).toFixed(2)}`;
+  if (!Number.isSafeInteger(micros)) return `${symbol}—`;
+
+  // One cent is 10,000 micros. Round the magnitude before applying the sign.
+  const cents = (BigInt(Math.abs(micros)) + 5_000n) / 10_000n;
+  const sign = micros < 0 && cents !== 0n ? '-' : '';
+  const centDigits = (cents % 100n).toString().padStart(2, '0');
+  return `${symbol}${sign}${cents / 100n}.${centDigits}`;
 }
 
 export function formatCurrencyMap(
@@ -106,12 +112,9 @@ export function formatCurrencyMap(
   if (activeCurrencies.length === 0) {
     return field === 'unknownCostUpperBoundMicros' ? '无未知敞口' : '—';
   }
-  const parts = activeCurrencies.map((curr) => {
-    const val = costsByCurrency[curr][field];
-    const symbol = curr === 'USD' ? '$' : '¥';
-    return `${symbol}${(val / 1_000_000).toFixed(2)}`;
-  });
-  return parts.join(' + ');
+  return activeCurrencies
+    .map((currency) => formatMicrosMoney(costsByCurrency[currency][field], currency))
+    .join(' + ');
 }
 
 export function formatDurationSeconds(durationMs: number): string {

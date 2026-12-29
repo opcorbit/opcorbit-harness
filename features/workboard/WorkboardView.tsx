@@ -183,6 +183,33 @@ export interface WorkboardViewProps {
   fetchImpl?: typeof fetch;
 }
 
+type ManualCloseUpperBoundResult =
+  | { ok: true; cents: number }
+  | { ok: false; error: string };
+
+function formatManualCloseUpperBound(cents: number): string {
+  const digits = String(cents).padStart(3, '0');
+  return `¥${digits.slice(0, -2)}.${digits.slice(-2)}`;
+}
+
+function parseManualCloseUpperBound(value: string): ManualCloseUpperBoundResult {
+  if (!/^(?:[0-9]+(?:\.[0-9]{1,2})?|\.[0-9]{1,2})$/.test(value)) {
+    return { ok: false, error: '请输入非负的十进制金额（元，最多两位小数）。' };
+  }
+
+  // Assemble the integer cents before converting to a number.
+  const [yuan = '', fraction = ''] = value.split('.');
+  const cents = Number(`${yuan}${fraction.padEnd(2, '0')}`);
+  if (!Number.isSafeInteger(cents)) {
+    return {
+      ok: false,
+      error: `未知费用上限不能超过 ${formatManualCloseUpperBound(Number.MAX_SAFE_INTEGER)}。`,
+    };
+  }
+
+  return { ok: true, cents };
+}
+
 export function WorkboardView({
   onTightenRevoke,
   controlPlaneBaseUrl,
@@ -306,19 +333,18 @@ export function WorkboardView({
 
   const handleSubmitManualClose = () => {
     if (!manualCloseTarget || controlsLockedByRevoke) return;
-    const parsedYuan = Number(upperBoundYuan);
-    if (!Number.isFinite(parsedYuan) || parsedYuan < 0) {
-      setModalError('请输入合法的未知费用上限（元，非负数字）。');
+    const amount = parseManualCloseUpperBound(upperBoundYuan);
+    if (!amount.ok) {
+      setModalError(amount.error);
       return;
     }
-    const cents = Math.round(parsedYuan * 100);
     const result = applyResponsibleManualClose(state, {
       nodeId: manualCloseTarget.nodeId,
       reservationId: manualCloseTarget.reservationId,
       actorId,
       actorRole,
       riskAcceptanceNote: riskNote,
-      unknownCostUpperBoundCents: cents,
+      unknownCostUpperBoundCents: amount.cents,
     });
     if (!result.ok) {
       setModalError(result.error);
@@ -620,7 +646,7 @@ export function WorkboardView({
                               人工结案人：<code>{reservation.manualClosedByActorId}</code> ·
                               风险上限{' '}
                               <strong>
-                                {formatCentsYuan(
+                                {formatManualCloseUpperBound(
                                   reservation.unknownCostUpperBoundCents ?? 0,
                                 )}
                               </strong>
@@ -830,9 +856,8 @@ export function WorkboardView({
             <label style={{ display: 'grid', gap: 5, fontSize: 13 }}>
               <span>未知费用风险上限（人民币元）</span>
               <input
-                type="number"
-                min="0"
-                step="0.01"
+                type="text"
+                inputMode="decimal"
                 data-testid="manual-close-upper-bound-input"
                 value={upperBoundYuan}
                 onChange={(e) => setUpperBoundYuan(e.target.value)}
