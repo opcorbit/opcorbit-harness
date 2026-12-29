@@ -34,6 +34,9 @@ import type {
   EngineOption,
   EngineSelection,
   ExecutionMode,
+  Ip01CockpitStatus,
+  Ip01MessageScope,
+  Ip01SourcePointer,
   MentionFileItem,
   NeedsYouDecisionItem,
   PersistentBotItem,
@@ -50,6 +53,7 @@ import type {
 import { ByosBoundaryBanner } from './ByosBoundaryBanner';
 import { CommandPalette } from './CommandPalette';
 import { LeftRailSidebar } from './LeftRailSidebar';
+import { Ip01PreviewPanel } from './Ip01PreviewPanel';
 import { MessageStreamView } from './MessageStreamView';
 import { NeedsYouDecisionCard } from './NeedsYouDecisionCard';
 import { QueuedComposer } from './QueuedComposer';
@@ -58,6 +62,10 @@ import { RightContextDrawer } from './RightContextDrawer';
 export interface Plane1CockpitShellProps {
   adapter: CockpitAdapter;
   executionMode: ExecutionMode;
+  ip01?: Ip01CockpitStatus;
+  activeSourceScope?: Ip01MessageScope | null;
+  sourceLinksByMessageId?: readonly [string, Ip01SourcePointer][];
+  sourceTarget?: Ip01SourcePointer | null;
   theme?: CockpitThemeMode;
   platform?: ShortcutPlatform;
   /** Whether to render the built-in top BYOS banner (default true; hosts that render their own outer pinned 54-char bar may pass false). */
@@ -109,6 +117,10 @@ export interface Plane1CockpitShellProps {
 export function Plane1CockpitShell({
   adapter,
   executionMode,
+  ip01,
+  activeSourceScope,
+  sourceTarget,
+  sourceLinksByMessageId,
   theme = 'system',
   platform: explicitPlatform,
   showTopBanner = true,
@@ -372,18 +384,34 @@ export function Plane1CockpitShell({
 
   const themeAttr = theme === 'system' ? undefined : theme;
 
+  const shellRef = useRef<HTMLDivElement>(null);
+  const [draftVersion, setDraftVersion] = useState(0);
+  const previewActions = ip01 ? adapter.ip01Actions : undefined;
+  const readOnlyPreview = ip01?.state === 'readonly_pending_verification';
+  const previewScopeKey = JSON.stringify([
+    ip01?.bootGeneration, activeSourceScope?.projectId, activeBotId, activeSourceScope?.conversationId,
+  ]);
+  const displayedNotice = () => shellRef.current
+    ?.querySelector('[data-execution-mode="byos_internal_self_use"] [data-testid="byos-boundary-notice-text"]')
+    ?.textContent ?? undefined;
+  const submitDecision: typeof adapter.onSubmitDecision = (payload) => {
+    if (readOnlyPreview) return Promise.resolve({ ok: false, httpStatus: 423, message: '宿主待核。' });
+    return adapter.onSubmitDecision({ ...payload, displayedNotice: displayedNotice() });
+  };
+
   return (
     <div
+      ref={shellRef}
       className="p1-root"
       data-p1-theme={themeAttr}
       data-focus-mode={focusMode ? 'true' : 'false'}
       data-testid="plane1-cockpit-shell"
     >
       {/* Independent Non-Scrolling Top BYOS Boundary Banner Slot (Always Visible when enabled) */}
-      {showTopBanner && (
+      {(showTopBanner || ip01) && (
         <ByosBoundaryBanner
           executionMode={executionMode}
-          onRequestModeChange={adapter.onRequestExecutionModeChange}
+          onRequestModeChange={ip01 ? undefined : adapter.onRequestExecutionModeChange}
           extraSlot={topBannerExtraSlot}
         />
       )}
@@ -660,6 +688,12 @@ export function Plane1CockpitShell({
             </div>
           )}
 
+          {readOnlyPreview && <p role="status" className="p1-muted">宿主待核，新增操作已暂停。</p>}
+          {previewActions && activeBotId && (
+            <Ip01PreviewPanel key={`ip01-panel:${previewScopeKey}`} actions={previewActions} botId={activeBotId}
+              scope={activeSourceScope} messages={messages} readOnly={readOnlyPreview}
+              displayedNotice={displayedNotice} draftVersion={draftVersion} />
+          )}
           {/* Scrollable Message Stream + Inline Unlinked Decisions */}
           <div
             ref={centerScrollRef}
@@ -668,10 +702,16 @@ export function Plane1CockpitShell({
           >
             <MessageStreamView
               messages={messages}
+              activeSourceScope={activeSourceScope ?? undefined}
+              sourceTarget={sourceTarget}
+              sourceLinksByMessageId={sourceLinksByMessageId && new Map(sourceLinksByMessageId)}
+              onOpenSource={previewActions?.openSource}
               decisionsById={decisionsById}
               onMarkDecisionRead={adapter.onMarkDecisionRead}
               onInitiateDecisionConfirm={adapter.onInitiateDecisionConfirm}
-              onSubmitDecision={adapter.onSubmitDecision}
+              onSubmitDecision={submitDecision}
+              onLookupDecision={adapter.onLookupDecision}
+              readOnly={readOnlyPreview}
               onSessionRevoked={adapter.onSessionRevoked}
               onCopyText={adapter.onCopyText}
               syntaxHighlighter={integrations?.syntaxHighlighter}
@@ -688,7 +728,9 @@ export function Plane1CockpitShell({
                     decision={decision}
                     onMarkDecisionRead={adapter.onMarkDecisionRead}
                     onInitiateDecisionConfirm={adapter.onInitiateDecisionConfirm}
-                    onSubmitDecision={adapter.onSubmitDecision}
+                    onSubmitDecision={submitDecision}
+                    onLookupDecision={adapter.onLookupDecision}
+                    readOnly={readOnlyPreview}
                     onSessionRevoked={adapter.onSessionRevoked}
                   />
                 ))}
@@ -698,14 +740,19 @@ export function Plane1CockpitShell({
 
           {/* Native <textarea> Queued Composer */}
           <QueuedComposer
+            key={ip01 ? `ip01-composer:${previewScopeKey}` : undefined}
             isTurnRunning={isTurnRunning}
             escAbortArmed={escAbortArmed}
-            disabled={composerDisabled}
+            disabled={composerDisabled || readOnlyPreview}
             placeholder={composerPlaceholder}
             mentionFiles={mentionFiles}
             slashCommands={slashCommands}
-            queuedTurns={queuedTurns}
-            onQueueChange={onQueueChange}
+            queuedTurns={ip01 ? undefined : queuedTurns}
+            onQueueChange={ip01 ? undefined : onQueueChange}
+            onSaveDraft={previewActions && activeBotId ? async ({ text }) => {
+              await previewActions.onSaveDraft(activeBotId, text);
+              setDraftVersion((version) => version + 1);
+            } : undefined}
             onSendMessage={adapter.onSendMessage}
             onAbortActiveTurn={adapter.onAbortActiveTurn}
           />
@@ -735,7 +782,9 @@ export function Plane1CockpitShell({
             pendingNeedsYouCount={totalPendingNeedsYouCount}
             onMarkDecisionRead={adapter.onMarkDecisionRead}
             onInitiateDecisionConfirm={adapter.onInitiateDecisionConfirm}
-            onSubmitDecision={adapter.onSubmitDecision}
+            onSubmitDecision={submitDecision}
+            onLookupDecision={adapter.onLookupDecision}
+            readOnly={readOnlyPreview}
             onSessionRevoked={adapter.onSessionRevoked}
           />
         )}

@@ -65,6 +65,7 @@ export interface CommuteRemoteSnapshot {
 
 export interface CommuteRemoteStoreOptions {
   backend: CommuteBackendAdapter;
+  auditCompetingAnswers?: boolean;
   pushDispatcher?: MobilePushDispatcher;
   onRevokePushTokens?: (scope: {
     tenantId?: string;
@@ -118,6 +119,9 @@ interface CommuteDecisionParams {
   cardId: string;
   decision: 'approve' | 'reject';
   note?: string;
+  displayedNotice?: string;
+  expectedVersion?: number;
+  expectedPolicyEpoch?: number;
 }
 
 export type CommuteDeepLinkNavigationResult =
@@ -177,6 +181,7 @@ function isValidPersistedReceipt(
  */
 export class CommuteRemoteStore {
   private readonly backend: CommuteBackendAdapter;
+  private readonly auditCompetingAnswers: boolean;
   private readonly pushDispatcher?: MobilePushDispatcher;
   private readonly onRevokePushTokens?: CommuteRemoteStoreOptions['onRevokePushTokens'];
   private readonly now: () => number;
@@ -191,6 +196,7 @@ export class CommuteRemoteStore {
 
   constructor(options: CommuteRemoteStoreOptions) {
     this.backend = options.backend;
+    this.auditCompetingAnswers = options.auditCompetingAnswers === true;
     this.pushDispatcher = options.pushDispatcher;
     this.onRevokePushTokens = options.onRevokePushTokens;
     this.now = options.now ?? (() => Date.now());
@@ -649,11 +655,10 @@ export class CommuteRemoteStore {
       };
     }
 
-    if (target.status !== 'pending') {
-      return this.decisionConflict(
-        params.decision, null,
-        `记录当前状态为 ${target.status}，禁止重复提交或基于失效版本审批。`,
-      );
+    const competingSettledAnswer = this.auditCompetingAnswers && ['approved', 'rejected'].includes(target.status)
+      && params.expectedVersion === target.version - 1;
+    if (target.status !== 'pending' && !competingSettledAnswer) {
+      return this.decisionConflict(params.decision, null, '请查询当前的原决定。');
     }
 
     if (target.requiresBuyerSignoff && params.decision === 'approve') {
@@ -675,7 +680,9 @@ export class CommuteRemoteStore {
     const gate = evaluateCommuteApprovalGate(
       this.snapshot.offlineGuard,
       target.actionKind,
-      { targetId: target.cardId, expectedVersion: target.version },
+      { targetId: target.cardId, expectedVersion: competingSettledAnswer &&
+        this.snapshot.offlineGuard.rehydratedTargetVersions[target.cardId] === params.expectedVersion
+        ? params.expectedVersion! : target.version },
     );
 
     if (!gate.allowed) {
@@ -700,9 +707,10 @@ export class CommuteRemoteStore {
     const pendingCards = this.pendingDecisionCards;
     const { cardId } = target;
     const authoritativeTarget = this.authoritativeCards.get(cardId);
-    if (authoritativeTarget?.version !== target.version || authoritativeTarget.status !== 'pending') {
+    if (authoritativeTarget?.version !== target.version || authoritativeTarget.status !== target.status) {
       return this.decisionConflict(params.decision, null, '审批目标已变更，请查看当前记录。');
     }
+    if (this.auditCompetingAnswers) return this.sendNeedsYouDecision(params, target, gate, sessionToken);
     if (pendingCards.has(cardId)) {
       return this.decisionConflict(params.decision, null, '该记录已有审批提交正在处理。');
     }
@@ -741,7 +749,9 @@ export class CommuteRemoteStore {
         cardId,
         decision: params.decision,
         note: params.note,
-        ifMatchVersion: version,
+        ifMatchVersion: params.expectedVersion ?? version,
+        expectedPolicyEpoch: params.expectedPolicyEpoch,
+        displayedNotice: params.displayedNotice,
         controlEpoch: this.snapshot.controlEpoch,
         operationId,
         idempotencyKey,

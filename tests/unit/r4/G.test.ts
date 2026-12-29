@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { renderToStaticMarkup } from 'react-dom/server';
@@ -96,9 +97,7 @@ describe('US-080 clarifying reply default rendering', () => {
   });
 });
 
-// The default Node run executes the rendering tests above. Mounting these
-// interactions requires a DOM environment.
-describe.skipIf(typeof document === 'undefined')('US-080 clarifying reply UI', () => {
+describe('US-080 clarifying reply UI', () => {
   let container: HTMLDivElement;
   let root: Root;
   let props: MultiTurnControlsProps;

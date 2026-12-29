@@ -20,6 +20,7 @@ import type {
   ExecutionMode,
   SingleActiveOwnership,
 } from '../../plane1-cockpit-ui/src/index';
+import type { Ip01CockpitActions, Ip01DraftItem, Ip01FormalOperation, Ip01ReportAssignment, Ip01ReportView, Ip01SourcePointer, Ip01Work } from '../../plane1-cockpit-ui/src/types';
 import {
   PLANE1_HUMAN_CONFIRM_TOKEN_HEADER,
   PLANE1_SESSION_TOKEN_HEADER,
@@ -365,7 +366,7 @@ export class HttpCockpitAdapter implements CockpitAdapter {
   private async fetchJson<T>(
     pathWithQuery: string,
     init?: {
-      readonly method?: 'GET' | 'POST';
+      readonly method?: 'GET' | 'POST' | 'PATCH';
       readonly body?: unknown;
       readonly extraHeaders?: Record<string, string>;
     },
@@ -432,15 +433,23 @@ export class HttpCockpitAdapter implements CockpitAdapter {
     botId: string,
     isCurrent: () => boolean,
     required = false,
+    conversationId?: string,
+    sourceTarget?: Ip01SourcePointer,
   ): Promise<void> {
+    const query = `botId=${encodeURIComponent(botId)}${conversationId
+      ? `&conversationId=${encodeURIComponent(conversationId)}` : ''}`;
     return this.applyLatest(
       isCurrent,
       () => this.fetchProjection<Plane1MessagesResponse>(
-        `/api/plane1/messages?botId=${encodeURIComponent(botId)}`, required,
+        `/api/plane1/messages?${query}`, required,
       ),
       (data) => {
         if (data.botId !== botId) return;
-        this.setState({ activeBotId: botId, messages: data.messages, sessions: data.sessions });
+        if (conversationId && data.sourceScope?.conversationId !== conversationId) return;
+        this.setState({
+          activeBotId: botId, messages: data.messages, sessions: data.sessions,
+          activeSourceScope: data.sourceScope, sourceLinksByMessageId: data.sourceLinksByMessageId, sourceTarget: sourceTarget ?? null,
+        });
       },
     );
   }
@@ -496,7 +505,7 @@ export class HttpCockpitAdapter implements CockpitAdapter {
       this.applyLatest(
         () => hydrationCurrent() && this.executionModeVersion === modeVersion,
         () => this.fetchProjection<Plane1ClientHealthResponse>('/api/plane1/health', true),
-        (data) => this.setState({ executionMode: data.executionMode }),
+        (data) => this.setState({ executionMode: data.executionMode, ip01: data.ip01 }),
       ),
       this.applyLatest(botsCurrent, () => bots, (data) => this.publishBotCatalog(data, true)),
       this.applyLatest(worktreesCurrent, () => worktrees, (data) => this.setState({ worktrees: data.worktrees })),
@@ -588,7 +597,7 @@ export class HttpCockpitAdapter implements CockpitAdapter {
     const decisionsCurrent = this.beginRead('decisions');
     if (this.state.activeBotId !== botId) {
       this.botSelectionVersion += 1;
-      this.setState({ activeBotId: botId, messages: [], sessions: [], decisions: [] });
+      this.setState({ activeBotId: botId, messages: [], sessions: [], decisions: [], activeSourceScope: null, sourceLinksByMessageId: [], sourceTarget: null });
     }
     await Promise.all([
       this.loadMessages(botId, messagesCurrent),
@@ -680,6 +689,7 @@ export class HttpCockpitAdapter implements CockpitAdapter {
   };
 
   onSendMessage = async (payload: ComposerSubmitPayload): Promise<void> => {
+    if (this.state.ip01?.state === 'readonly_pending_verification') return;
     if (this.sendingBlockedReason) {
       this.setState({ errorMessage: this.sendingBlockedReason });
       return;
@@ -691,6 +701,8 @@ export class HttpCockpitAdapter implements CockpitAdapter {
     const isSelectedBot = () => botSelectionVersion === this.botSelectionVersion &&
       botId === (this.state.activeBotId ?? this.state.bots[0]?.id);
     this.beginRead('messages');
+    const conversationId = this.state.activeSourceScope?.conversationId;
+    let completedConversationId = conversationId;
 
     const nowIso = new Date().toISOString();
     const pendingUserMsg: CockpitMessage = {
@@ -730,7 +742,8 @@ export class HttpCockpitAdapter implements CockpitAdapter {
         body: JSON.stringify({
           botId,
           worktreeId: this.state.activeWorktreeId,
-          driverId: this.state.engineSelection.engine,
+          driverId: this.state.ip01 ? this.state.ip01.channels[0] : this.state.engineSelection.engine,
+          conversationId,
           model: this.state.engineSelection.model,
           effort: this.state.engineSelection.effort,
           prompt: payload.text,
@@ -778,6 +791,9 @@ export class HttpCockpitAdapter implements CockpitAdapter {
         const parsed = JSON.parse(dataLines.join('\n')) as Record<string, unknown>;
 
         if (!ownsStream()) return;
+        if (this.state.ip01 && eventName === 'turn_done' && typeof parsed.sessionId === 'string') {
+          completedConversationId = parsed.sessionId;
+        }
         if (eventName === 'turn_started' && typeof parsed.runId === 'string') {
           this.setState({ activeRunId: parsed.runId });
         } else if (!isSelectedBot()) {
@@ -833,7 +849,9 @@ export class HttpCockpitAdapter implements CockpitAdapter {
           }),
         });
         await Promise.all([
-          isSelectedBot() && this.onSelectBot(botId).catch(() => {}),
+          isSelectedBot() && (this.state.ip01
+            ? this.loadMessages(botId, this.beginRead('messages'), false, completedConversationId)
+            : this.onSelectBot(botId)).catch(() => {}),
           this.refreshQuota().catch(() => {}),
         ]);
       }
@@ -919,6 +937,7 @@ export class HttpCockpitAdapter implements CockpitAdapter {
           expectedVersion,
           expectedPolicyEpoch,
           doubleConfirm: payload.doubleConfirm,
+          displayedNotice: payload.displayedNotice,
         },
       },
     );
@@ -943,8 +962,165 @@ export class HttpCockpitAdapter implements CockpitAdapter {
     return res.data;
   };
 
+  private async privateIp01Request<T>(route: string, body?: unknown, method?: 'PATCH'): Promise<T> {
+    const result = await this.fetchJson<T & { code?: string }>(`/api/plane1/ip01/${route}`,
+      body === undefined ? undefined : { method: method ?? 'POST', body });
+    if (!result.ok) {
+      if (result.status === 401) this.onSessionRevoked('查看权限已失效。');
+      if (result.status === 423 && this.state.ip01) {
+        this.setState({ ip01: { ...this.state.ip01, state: 'readonly_pending_verification' } });
+      }
+      throw new Error(result.status === 401 || result.status === 404 ? '查看权限已失效。'
+        : result.status === 409 || result.status === 412 ? '状态已变更或待核，请重新读取。' : '操作待核，请重试。');
+    }
+    return result.data;
+  }
+
+  onSelectSession = async (conversationId: string): Promise<void> => {
+    const session = this.state.sessions.find(({ id }) => id === conversationId);
+    if (!session || !this.state.ip01) return;
+    this.botSelectionVersion += 1;
+    this.setState({ messages: [], activeSourceScope: null, sourceLinksByMessageId: [], sourceTarget: null });
+    await this.loadMessages(session.botId, this.beginRead('messages'), true, conversationId);
+  };
+
+  private async reportDecisionCard(key: string, body: { botId: string; runId?: string; title: string; summary: string }) {
+    const digest = await globalThis.crypto.subtle.digest('SHA-256', new TextEncoder().encode(key));
+    const id = `ip01_report_${Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('')}`;
+    const created = await this.fetchJson<{ card: { version: number } }>('/api/plane1/decisions', {
+      method: 'POST', body: { id, ...body },
+    });
+    if (created.ok) return { id, ...created.data.card };
+    if (created.status !== 409) throw new Error('报告决定待核。');
+    const current = await this.fetchJson<Plane1ClientDecisionsResponse>('/api/plane1/decisions');
+    const card = current.ok ? current.data.decisions.find((item) => item.id === id) : undefined;
+    if (!card?.version) throw new Error('报告决定待核。');
+    return { id, version: card.version };
+  }
+
+  private async submitReportDecision(card: { id: string; version: number },
+    action: 'adopt_report' | 'review_report', reportBinding?: unknown) {
+    const response = await this.fetchJson<DecisionSubmitResult>(`/api/plane1/decisions/${card.id}/submit`, {
+      method: 'POST', body: { action, expectedVersion: card.version, reportBinding },
+    });
+    const state = action === 'adopt_report' ? 'report_adopted' : 'report_review_authorized';
+    if (response.ok && response.data.ok && response.data.state === state && response.data.receipt) return response.data.receipt;
+    if (response.status === 409) {
+      const original = await this.onLookupDecision(card.id);
+      if (original.ok && original.state === state && original.receipt) return original.receipt;
+    }
+    throw new Error('内部报告同源待核。');
+  }
+
+  private async submitFormalWork(
+    target: { botId: string; conversationId: string; workItemId: string; expectedRevision: number },
+    displayedNotice: string | undefined,
+  ): Promise<string> {
+    const { authorization } = await this.privateIp01Request<{ authorization: { authorizationId: string } }>(
+      'work/authorize', target,
+    );
+    const operationId = authorization.authorizationId;
+    const result = await this.privateIp01Request<{ operationId: string }>('formal',
+      { ...target, authorization, operationId, idempotencyKey: operationId, displayedNotice });
+    return result.operationId;
+  }
+
+  readonly ip01Actions: Ip01CockpitActions = {
+    onSaveDraft: async (botId, text) => { await this.privateIp01Request('drafts', { botId, text }); },
+    listDrafts: async (botId) => (await this.privateIp01Request<{ drafts: Ip01DraftItem[] }>(
+      `drafts?${new URLSearchParams({ botId })}`,
+    )).drafts,
+    editDraft: async (botId, draft, text) => {
+      await this.privateIp01Request(`drafts/${encodeURIComponent(draft.draftId)}`,
+        { botId, expectedVersion: draft.version, text }, 'PATCH');
+    },
+    approveDraft: async (botId, draft) => {
+      await this.privateIp01Request(`drafts/${encodeURIComponent(draft.draftId)}/approve`,
+        { botId, expectedVersion: draft.version, approved: true });
+    },
+    openSource: async (source) => {
+      const current = this.beginRead('messages');
+      const located = await this.privateIp01Request<{ source: Ip01SourcePointer }>('work/locate', source);
+      if (!current() || located.source.messageId !== source.messageId ||
+          located.source.projectId !== source.projectId || located.source.botId !== source.botId ||
+          located.source.conversationId !== source.conversationId) return;
+      ++this.botSelectionVersion;
+      this.setState({ activeBotId: source.botId, activeSourceScope: null, sourceLinksByMessageId: [], sourceTarget: null, messages: [] });
+      await this.loadMessages(source.botId, current, true, source.conversationId,
+        { ...located.source, requestId: globalThis.crypto.randomUUID() });
+    },
+    recordWork: async (source, title, previous) => (await this.privateIp01Request<{ work: Ip01Work }>(
+      previous ? 'work/correct' : 'work/assign',
+      { ...source, title, workItemId: previous?.workItemId, expectedRevision: previous?.revision },
+    )).work,
+    submitFormal: (work, displayedNotice) => this.submitFormalWork({
+      ...work.currentSource, workItemId: work.workItemId, expectedRevision: work.revision,
+    }, displayedNotice),
+    submitDraftWork: async (botId, draft, displayedNotice) => {
+      if (!draft.workItemId || !draft.conversationId) throw new Error('草稿工作项待核。');
+      return this.submitFormalWork({ botId, workItemId: draft.workItemId,
+        conversationId: draft.conversationId, expectedRevision: 1 }, displayedNotice);
+    },
+    listFormal: async () => (await this.privateIp01Request<{ operations: Ip01FormalOperation[] }>('formal')).operations,
+    viewFormal: async (operationId) => {
+      const { operation } = await this.privateIp01Request<{ operation: Omit<Ip01FormalOperation, 'operationId'> }>(
+        `formal/${encodeURIComponent(operationId)}`,
+      );
+      return { ...operation, operationId };
+    },
+    lateOutput: async (operationId) => (await this.privateIp01Request<{
+      output: Awaited<ReturnType<Ip01CockpitActions['lateOutput']>>;
+    }>(`formal/${encodeURIComponent(operationId)}/late-output`)).output,
+    listReports: () => this.privateIp01Request('reports'),
+    stopFormal: async (operationId) => {
+      await this.privateIp01Request(`formal/${encodeURIComponent(operationId)}/stop`, {});
+    },
+    today: async () => (await this.privateIp01Request<{ reports: Awaited<ReturnType<Ip01CockpitActions['today']>> }>('today')).reports,
+    report: async (action) => (await this.privateIp01Request<{ report: Ip01ReportView }>('reports', {
+      ...action, ...(action.action === 'disposition' && { operationId: globalThis.crypto.randomUUID() }),
+    })).report,
+    adoptReport: async ({ botId, seatId: _seatId, ...reportBinding }) => {
+      const card = await this.reportDecisionCard(JSON.stringify(['adopt', reportBinding]), {
+        botId, title: '采纳内部报告', summary: reportBinding.reportId,
+      });
+      await this.submitReportDecision(card, 'adopt_report', reportBinding);
+    },
+    prepareReport: async ({ source, reportId, originalRef, runId, reviewers, previous }) => {
+      const version = previous ? previous.version + 1 : 1;
+      const card = await this.reportDecisionCard(JSON.stringify(['review', source, reportId, version, originalRef, runId]), {
+        botId: source.botId, runId, title: '批准内部审阅', summary: reportId,
+      });
+      const { origin } = await this.privateIp01Request<{ origin: Omit<Ip01ReportAssignment, 't4DecisionId'> }>('report-origin', {
+        ...source, cardId: card.id, reportId, version, originalRef,
+      });
+      const receipt = await this.submitReportDecision(card, 'review_report');
+      const binding = { ...origin, t4DecisionId: receipt.receiptId };
+      await this.privateIp01Request('reports', {
+        action: previous ? 'revise' : 'create', binding, previous, reviewers,
+      });
+    },
+  };
+
+  onLookupDecision = async (decisionId: string): Promise<DecisionSubmitResult> => {
+    const response = await this.fetchJson<DecisionSubmitResult>(
+      `/api/plane1/decisions/${encodeURIComponent(decisionId)}`,
+    );
+    if (response.status === 401) {
+      this.onSessionRevoked('查看权限已失效。');
+      return { ok: false, httpStatus: 401, code: 'ACCESS_LOST', message: '查看权限已失效。' };
+    }
+    if (!response.data.ok && response.data.code === 'ACCESS_LOST') {
+      this.beginRead('decisions');
+      this.setState({ decisions: this.state.decisions.filter(({ id }) => id !== decisionId) });
+    }
+    return response.data;
+  };
+
   onSessionRevoked = (reason: string): void => {
-    this.setState({ lastRevocationReason: reason });
+    this.botSelectionVersion += 1;
+    this.beginRead('decisions');
+    this.beginRead('messages');
+    this.setState({ lastRevocationReason: reason, decisions: [], messages: [], activeSourceScope: null, sourceLinksByMessageId: [], sourceTarget: null, activeBotId: null });
   };
 
   onSendDiffAnnotations = async (

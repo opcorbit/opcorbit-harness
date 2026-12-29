@@ -53,6 +53,8 @@ export interface RightContextDrawerProps {
   onSubmitDecision: (
     payload: DecisionSubmitPayload,
   ) => Promise<DecisionSubmitResult>;
+  readOnly?: boolean;
+  onLookupDecision?: (decisionId: string) => Promise<DecisionSubmitResult>;
   onSessionRevoked?: (reason: string) => void;
 }
 
@@ -80,6 +82,8 @@ export function RightContextDrawer({
   onInitiateDecisionConfirm,
   onSubmitDecision,
   onSessionRevoked,
+  onLookupDecision,
+  readOnly,
 }: RightContextDrawerProps) {
   if (!open) return null;
 
@@ -197,6 +201,8 @@ export function RightContextDrawer({
             onMarkDecisionRead={onMarkDecisionRead}
             onInitiateDecisionConfirm={onInitiateDecisionConfirm}
             onSubmitDecision={onSubmitDecision}
+            onLookupDecision={onLookupDecision}
+            readOnly={readOnly}
             onSessionRevoked={onSessionRevoked}
           />
         )}

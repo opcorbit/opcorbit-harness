@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import { act, createElement } from 'react';
 import type { Root } from 'react-dom/client';
 import { renderToStaticMarkup } from 'react-dom/server';
@@ -20,7 +21,6 @@ vi.mock('@/client-runtime', async (importOriginal) => ({
 
 const fixtures = loadSyntheticFixtures();
 const request = vi.mocked(opcorbitFetch);
-const offlineDom = process.env.R4B_HAPPY_DOM;
 const prepButtonId = 'release-prep-submit-btn';
 
 function syntheticDetail(overrides: Partial<OpportunityDetailModel> = {}) {
@@ -87,26 +87,11 @@ describe('R4B initial render without a DOM dependency', () => {
 });
 
 // Opt in with an absolute path to a temporary happy-dom/lib/index.js.
-describe.skipIf(!offlineDom)('R4B mounted opportunity handoff', () => {
-  let window: Window & typeof globalThis;
+describe('R4B mounted opportunity handoff', () => {
   let container: HTMLDivElement;
   let root: Root | undefined;
 
   beforeEach(async () => {
-    const { Window: OfflineWindow } = await import(offlineDom!);
-    window = new OfflineWindow({
-      url: 'https://r4b.invalid/',
-      settings: {
-        disableJavaScriptEvaluation: true,
-        disableJavaScriptFileLoading: true,
-        disableCSSFileLoading: true,
-        disableIframePageLoading: true,
-        disableComputedStyleRendering: true,
-      },
-    });
-    vi.stubGlobal('window', window);
-    vi.stubGlobal('self', window);
-    vi.stubGlobal('document', window.document);
     vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
     vi.stubGlobal('fetch', vi.fn(() => { throw new Error('Unexpected network request'); }));
     request.mockReset().mockRejectedValue(new Error('Synthetic offline response'));
@@ -119,6 +104,7 @@ describe.skipIf(!offlineDom)('R4B mounted opportunity handoff', () => {
   afterEach(async () => {
     await act(async () => root?.unmount());
     root = undefined;
+    container.remove();
     vi.unstubAllGlobals();
   });
 
