@@ -24,6 +24,7 @@ import {
   mapCorePersistenceErrorToResponse,
   parseIfMatchVersion,
   requireAuthContext,
+  type StoredIdempotencyRecord,
   uniformNotFoundResponse,
   withCorePersistenceTransaction,
 } from '@/http';
@@ -56,6 +57,24 @@ const ReopenBodySchema = z.object({
   answerText: z.string().max(4000).nullable().optional(),
   deviceLabel: z.string().min(2).max(64).optional(),
 });
+
+type PreparedReopenReceipt = Pick<StoredIdempotencyRecord, 'status' | 'body'> & {
+  json: string;
+  headers: Headers;
+};
+
+async function prepareReopenReceipt(
+  params: Parameters<typeof apiSuccessResponse>[0],
+): Promise<PreparedReopenReceipt> {
+  const formatted = apiSuccessResponse(params);
+  const json = await formatted.text();
+  return {
+    json,
+    body: JSON.parse(json) as StoredIdempotencyRecord['body'],
+    status: formatted.status,
+    headers: formatted.headers,
+  };
+}
 
 export async function POST(
   request: Request,
@@ -462,7 +481,7 @@ export async function POST(
       // For non-rerun modes that still updated engine in-place, restore pre-commit engine snapshot before PG TX
       engine.restoreSessionSnapshot(id, engineSnapshot);
 
-      const response = apiSuccessResponse({
+      const receipt = await prepareReopenReceipt({
         status: 200,
         requestId,
         operationId,
@@ -490,7 +509,6 @@ export async function POST(
         },
       });
 
-      const clonedBody = (await response.clone().json()) as Record<string, unknown>;
       const idemRec = {
         tenantId: actor.tenantId,
         actorId: actor.actorId,
@@ -500,8 +518,8 @@ export async function POST(
         paramsHash,
         expectedVersion: ifMatch.version,
         outcomeStatus: 'completed' as const,
-        status: 200,
-        body: clonedBody,
+        status: receipt.status,
+        body: receipt.body,
         etagVersion: latestThread.version,
         createdAt: new Date().toISOString(),
       };
@@ -556,7 +574,11 @@ export async function POST(
       }
       engine.restoreSessionSnapshot(id, stagedEngineSnapshot);
       runtime.recordIdempotency(idemRec);
-      return response;
+      // Give the caller a fresh body from the same JSON used for the stored receipt.
+      return new NextResponse(receipt.json, {
+        status: receipt.status,
+        headers: receipt.headers,
+      });
     } catch (err) {
       // Codex P1-07: Restore FULL thread (including messages/call counts, keeping real external audits),
       // coordinator, AND multi-turn engine state atomically under lock!

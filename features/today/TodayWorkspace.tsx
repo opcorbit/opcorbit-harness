@@ -140,7 +140,7 @@ export function TodayWorkspace({
 
   const [revoked, setRevoked] = useState(false);
   const [syncMessage, setSyncMessage] = useState<string | null>(null);
-  const [focusedIndex, setFocusedIndex] = useState<number>(0);
+  const [focusedIndex, setFocusedIndex] = useState<number | null>(0);
 
   const [focusMode, setFocusMode] = useState(false);
   const [drawerOpen, setDrawerOpen] = useState(false);
@@ -251,19 +251,27 @@ export function TodayWorkspace({
     [decisions, query, scope, statusFilter, botFilter, revoked],
   );
 
+  const lastVisibleIndex = visibleDecisions.length - 1;
+  const visibleFocusedIndex =
+    lastVisibleIndex < 0 ? null : Math.min(focusedIndex ?? 0, lastVisibleIndex);
+
+  // Reconcile before committing so expanding the queue cannot restore a stale index.
+  if (focusedIndex !== visibleFocusedIndex) {
+    setFocusedIndex(visibleFocusedIndex);
+  }
+
   const currentBrief = initialData.briefs[briefPeriod];
 
   const handleQueueKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
-    if (revoked || visibleDecisions.length === 0) return;
-    if (event.key === 'ArrowDown') {
-      event.preventDefault();
-      setFocusedIndex((prev) =>
-        Math.min(prev + 1, visibleDecisions.length - 1),
-      );
-    } else if (event.key === 'ArrowUp') {
-      event.preventDefault();
-      setFocusedIndex((prev) => Math.max(prev - 1, 0));
-    }
+    if (visibleFocusedIndex === null) return;
+    if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
+
+    event.preventDefault();
+    const delta = event.key === 'ArrowDown' ? 1 : -1;
+    setFocusedIndex((prev) => {
+      const currentIndex = prev ?? visibleFocusedIndex;
+      return Math.max(0, Math.min(currentIndex + delta, lastVisibleIndex));
+    });
   };
 
   const handleSearchCommit = () => {
@@ -764,7 +772,7 @@ export function TodayWorkspace({
                     </div>
                   ) : (
                     visibleDecisions.map((item, index) => {
-                      const isFocused = index === focusedIndex;
+                      const isFocused = index === visibleFocusedIndex;
                       return (
                         <article
                           key={item.id}

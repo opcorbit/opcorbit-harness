@@ -82,6 +82,7 @@ import {
   StalePolicyEpochError,
   scaffoldDefaultBotFleet,
   type DecisionCard,
+  type DecisionIntent,
   type LoadedBotWorkspace,
 } from '../../plane1-isolation-and-bots/src/index.js';
 import {
@@ -89,7 +90,7 @@ import {
   SingleActiveLeaseCoordinator,
   type AutomationLeaseRecord,
   type ManagedAutomationJob,
-} from '../../plane1-automation-daemon/src/index.js';
+} from '../../plane1-automation-daemon/src/lease-coordinator.js';
 import {
   CommuteRemoteStore,
   InMemoryPushTransport,
@@ -107,7 +108,6 @@ import {
 import type {
   BrowserOpsState,
   CockpitMessage,
-  DecisionApprovalState,
   DecisionSubmitResult,
   DiffFileItem,
   DiffLineAnnotation,
@@ -126,13 +126,19 @@ import {
   createGuardedBrowserOpsEngine,
   mapPreviewStateToBrowserOpsState,
   mapSubmitDecisionResultToUiResult,
+  mapDecisionCardToNeedsYouItem,
   signChannelAuthToken,
   type GuardedBrowserOpsEngineBundle,
 } from '../../plane1-integration-suite/src/bridges.ts';
 import {
   FileBackedDecisionStore,
   type AtomicPersistWriter,
+  type DecisionAttemptInput,
+  type DecisionPermission,
 } from './decision-persistence.ts';
+import { Ip01LinkError } from './ip01-reports.ts';
+import { Ip01Preview, type Ip01PreviewOptions } from './ip01-preview.ts';
+import { IP01_INTERNAL_NOTICE } from './ip01-host-audit.ts';
 import {
   PLANE1_CSRF_HEADER,
   PLANE1_HUMAN_CONFIRM_TOKEN_HEADER,
@@ -254,6 +260,7 @@ export interface Plane1RuntimeServerAddress {
 }
 
 export interface Plane1RuntimeServerOptions {
+  readonly ip01?: Ip01PreviewOptions;
   /** Bind host. Defaults strictly to `127.0.0.1` (loopback only). */
   readonly host?: string;
   /** Bind port. Use `0` for ephemeral port. Defaults to `0`. */
@@ -516,6 +523,7 @@ export class Plane1RuntimeServer {
   readonly commuteStore: CommuteRemoteStore;
 
   private executionMode: ExecutionMode;
+  private readonly ip01?: Ip01Preview;
   private readonly formalExecutorReady: {
     readonly byok: boolean;
     readonly n1x_vllm: boolean;
@@ -567,7 +575,7 @@ export class Plane1RuntimeServer {
       );
     }
     this.requestedPort = options.port ?? 0;
-    this.executionMode = options.executionMode ?? 'byos_internal_self_use';
+    this.executionMode = options.ip01 ? 'byos_internal_self_use' : options.executionMode ?? 'byos_internal_self_use';
     this.formalExecutorReady = {
       byok: options.formalExecutorReady?.byok === true,
       n1x_vllm: options.formalExecutorReady?.n1x_vllm === true,
@@ -627,7 +635,7 @@ export class Plane1RuntimeServer {
     // 1. Runtime Guard: QuotaVelocityGuard + SerialBucketMutex + SessionFenceRegistry
     this.serialMutex = new SerialBucketMutex();
     this.sessionFenceRegistry = new SessionFenceRegistry();
-    const collectors: readonly QuotaCollector[] = options.quotaCollectors ?? [
+    const collectors: readonly QuotaCollector[] = options.ip01 ? [] : options.quotaCollectors ?? [
       new AgyCliQuotaCollector({
         runner: options.quotaCliRunner,
         timeoutMs: 1_500,
@@ -659,30 +667,27 @@ export class Plane1RuntimeServer {
     });
     const bucketLock = this.byosBridge.createBucketLockAdapter('reject');
 
-    const agyDriver = new AgyByosDriver({
-      ...(options.byosDrivers?.agy ?? {}),
-      policyEpochProvider: this.byosBridge.createPolicyEpochProvider(),
-      tokenSignatureVerifier: this.byosBridge.createTokenSignatureVerifier(
-        this.signingSecret,
-      ),
-      bucketLock,
-      processGroupController,
-    });
-    const codexDriver = new CodexByosDriver({
-      ...(options.byosDrivers?.codex ?? {}),
-      processGroupController,
-    });
-    const grokDriver = new GrokByosDriver({
-      ...(options.byosDrivers?.grok ?? {}),
-      processGroupController,
-    });
-    this.byosRegistry = new ByosDriverRegistry({
-      processGroupController,
-      bucketLock,
-    })
-      .register(agyDriver)
-      .register(codexDriver)
-      .register(grokDriver);
+    this.byosRegistry = new ByosDriverRegistry({ processGroupController, bucketLock });
+    if (!options.ip01) {
+      const agyDriver = new AgyByosDriver({
+        ...(options.byosDrivers?.agy ?? {}),
+        policyEpochProvider: this.byosBridge.createPolicyEpochProvider(),
+        tokenSignatureVerifier: this.byosBridge.createTokenSignatureVerifier(
+          this.signingSecret,
+        ),
+        bucketLock,
+        processGroupController,
+      });
+      const codexDriver = new CodexByosDriver({
+        ...(options.byosDrivers?.codex ?? {}),
+        processGroupController,
+      });
+      const grokDriver = new GrokByosDriver({
+        ...(options.byosDrivers?.grok ?? {}),
+        processGroupController,
+      });
+      this.byosRegistry.register(agyDriver).register(codexDriver).register(grokDriver);
+    }
 
     // 3. Git Worktree & Diff Review & GH PR
     this.gitRepository = new InMemoryGitWorktreeRepository();
@@ -781,7 +786,15 @@ export class Plane1RuntimeServer {
         sharedSecret:
           options.runnerSharedSecret ??
           `runner_secret_${crypto.randomBytes(16).toString('hex')}`,
+        dispatchLedgerDir: this.ownsTempDataDir
+          ? undefined
+          : path.join(this.dataDir, 'runner-dispatch-ledger'),
       });
+
+    if (options.ip01) {
+      this.ip01 = new Ip01Preview(options.ip01, this.tenantId, this.defaultActorId, this.dataDir,
+        this.decisionStore, (botId) => this.loadedWorkspaces.some((bot) => bot.id === botId));
+    }
 
     // 8. Mobile Push Dispatcher + CommuteRemoteStore (F07 / C01 guarded)
     this.pushDispatcher = new MobilePushDispatcher({
@@ -790,9 +803,10 @@ export class Plane1RuntimeServer {
     const commuteBackend: CommuteBackendAdapter = {
       fetchAuthoritativeState: async () => {
         const currentEpoch = this.decisionStore.getCurrentControlEpoch();
-        const cards: MobileNeedsYouCard[] = this.decisionStore
-          .listCards()
-          .map((c) => this.mapDecisionCardToMobileCard(c));
+        const cards: MobileNeedsYouCard[] = [];
+        for (const card of this.decisionStore.listCards()) {
+          cards.push(await this.mapDecisionCardToMobileCard(card));
+        }
         return {
           ok: true,
           httpStatus: 200,
@@ -827,25 +841,41 @@ export class Plane1RuntimeServer {
                 'High-risk irreversible decision requires explicit two-stage challenge-response via /initiate-confirm + /submit.',
             };
           }
-          const result = this.decisionStore.submitDecision({
-            cardId: card.id,
-            action: params.decision,
-            actorId: params.actorId,
+          const attempt = this.recordDecision(card, {
+            entry: 'mobile',
+            sourceOperationId: params.operationId,
+            reportSource: await this.ip01?.decisionSource(card.id),
+            intent: params.decision,
             expectedVersion: params.ifMatchVersion,
-            expectedPolicyEpoch: this.decisionStore.getCurrentPolicyEpoch(),
+            expectedPolicyEpoch: params.expectedPolicyEpoch ?? card.policyEpoch,
+            rationale: params.note,
+            byosEvidence: {
+              displayedNotice: params.displayedNotice,
+              audit: {
+                internalSelfUseNotice: IP01_INTERNAL_NOTICE,
+                retryInterceptionSupported: false,
+                externalCustomerDeliveryBlocked: true,
+              },
+            },
           });
+          const original = this.decisionStore.getCard(card.id);
+          await this.ip01?.formal.applyDecision(original, attempt);
+          if (!attempt.decisionId || attempt.outcome !== 'committed') {
+            const status = attempt.freezeReason ? 412 : 409;
+            return { ok: false, httpStatus: status, errorCode: attempt.code ?? 'DECISION_RECEIPT_UNVERIFIED', message: '请查询原决定。' };
+          }
           return {
             ok: true,
             httpStatus: 200,
             receipt: {
               persisted: true,
-              receiptId: result.serverReceiptId,
-              cardId: result.card.id,
+              receiptId: attempt.decisionId,
+              cardId: original.id,
               operationId: params.operationId,
               decision: params.decision,
-              persistedAt: result.card.decidedAt ?? result.card.updatedAt,
-              serverVersion: result.card.version,
-              controlEpoch: result.card.controlEpoch,
+              persistedAt: original.decidedAt ?? original.updatedAt,
+              serverVersion: original.version,
+              controlEpoch: original.controlEpoch,
             },
           };
         } catch (err) {
@@ -876,6 +906,7 @@ export class Plane1RuntimeServer {
     };
     this.commuteStore = new CommuteRemoteStore({
       backend: commuteBackend,
+      auditCompetingAnswers: Boolean(this.ip01),
       pushDispatcher: this.pushDispatcher,
     });
   }
@@ -902,7 +933,7 @@ export class Plane1RuntimeServer {
     }
 
     // Perform an initial non-throwing quota collection so /api/plane1/quota has live data immediately
-    await this.quotaGuard.refresh().catch(() => {});
+    if (!this.ip01) await this.quotaGuard.refresh().catch(() => {});
 
     const srv = createServer((req, res) => {
       void this.handleRequest(req, res).catch((err: unknown) => {
@@ -910,7 +941,7 @@ export class Plane1RuntimeServer {
           this.sendJson(res, 500, {
             ok: false,
             code: 'ERR_INTERNAL_SERVER_ERROR',
-            message: err instanceof Error ? err.message : String(err),
+            message: this.ip01 ? '状态待核。' : err instanceof Error ? err.message : String(err),
           });
         } else {
           res.end();
@@ -933,6 +964,7 @@ export class Plane1RuntimeServer {
       port: addr.port,
       url: `http://${this.host}:${addr.port}`,
     };
+    this.ip01?.formal.start();
     this.startParentWatchdog();
     return this.boundAddress;
   }
@@ -980,6 +1012,7 @@ export class Plane1RuntimeServer {
 
   async stop(): Promise<void> {
     this.stopParentWatchdog();
+    await this.ip01?.formal.stop();
     // Abort any active turns & terminate managed child process groups
     for (const active of this.activeRunAbortControllers.values()) {
       active.controller.abort('server_shutdown');
@@ -1006,6 +1039,7 @@ export class Plane1RuntimeServer {
       this.boundAddress = null;
       await new Promise<void>((resolve) => {
         srv.close(() => resolve());
+        if (this.ip01) srv.closeAllConnections();
       });
     }
 
@@ -1019,7 +1053,7 @@ export class Plane1RuntimeServer {
     return ws?.displayName ?? botId;
   }
 
-  private mapDecisionCardToMobileCard(card: DecisionCard): MobileNeedsYouCard {
+  private async mapDecisionCardToMobileCard(card: DecisionCard): Promise<MobileNeedsYouCard> {
     const statusMap: Record<DecisionCard['status'], MobileNeedsYouCard['status']> = {
       read: 'pending',
       pending_verify: 'pending',
@@ -1027,6 +1061,16 @@ export class Plane1RuntimeServer {
       rejected: 'rejected',
       revoked: 'invalidated',
     };
+    let decisionState: MobileNeedsYouCard['decisionState'];
+    if (card.status === 'revoked') decisionState = 'execution_revoked';
+    if (card.status === 'rejected') decisionState = 'rejected';
+    if (card.status === 'approved_persisted') {
+      const { intent, adoptionVerified } = await this.decisionProjection(card);
+      if (intent === 'adopt_report' && adoptionVerified !== false) decisionState = 'report_adopted';
+      else if (intent === 'review_report') decisionState = 'report_review_authorized';
+      else if (intent === 'defer') decisionState = 'deferred';
+      else decisionState = 'recorded_execution_pending';
+    }
     return {
       cardId: card.id,
       sessionId: `sess_${card.botId}`,
@@ -1035,6 +1079,7 @@ export class Plane1RuntimeServer {
       actionKind:
         card.riskLevel === 'high_irreversible' ? 'release' : 'approve',
       status: statusMap[card.status],
+      decisionState,
       version: card.version,
       serverReceiptId: card.serverReceiptId,
       updatedAt: card.updatedAt,
@@ -1053,30 +1098,58 @@ export class Plane1RuntimeServer {
     return { repos, worktrees: all };
   }
 
-  private mapDecisionCardToUiItem(card: DecisionCard): NeedsYouDecisionItem {
-    const meta = this.decisionStore.getMetadata(card.id);
-    // In Plane 1 Cockpit UI:
-    // - `read`: interactive unsubmitted state (NEVER green)
-    // - `pending_verify`: in-flight submission awaiting receipt
-    // - `approved_persisted`: green ONLY with verified serverReceiptId
-    // - `revoked`: locked / invalidated
-    const uiState: DecisionApprovalState =
-      card.status === 'revoked' || card.status === 'rejected'
-        ? 'revoked'
-        : card.status === 'approved_persisted' && card.serverReceiptId
-          ? 'approved_persisted'
-          : 'read';
-
+  private decisionPermission(cardId: string): DecisionPermission {
+    // The authenticated local runtime token grants only its configured owner principal.
     return {
-      id: card.id,
-      botId: card.botId,
-      botName: this.resolveBotName(card.botId),
-      title: card.title,
-      summary: card.summary,
-      targetLabel: meta.targetLabel,
-      mode: 'single',
-      riskLevel: card.riskLevel === 'high_irreversible' ? 'high' : 'low',
-      state: uiState,
+      cardId,
+      canView: true,
+      canDecide: true,
+      checkedAt: new Date().toISOString(),
+      policyEpoch: this.decisionStore.getCurrentPolicyEpoch(),
+      controlEpoch: this.decisionStore.getCurrentControlEpoch(),
+    };
+  }
+
+  private decisionIntent(card: DecisionCard): DecisionIntent | undefined {
+    const lookup = this.decisionStore.lookupDecision(card.id, this.decisionPermission(card.id));
+    return lookup.access === 'visible' ? lookup.decision?.intent : undefined;
+  }
+
+  private async decisionProjection(card: DecisionCard) {
+    const intent = this.decisionIntent(card);
+    const adoption = intent === 'adopt_report' && card.serverReceiptId
+      ? this.decisionStore.getDecisionAttempts(card.id).find(
+        (attempt) => attempt.outcome === 'committed' && attempt.decisionId === card.serverReceiptId,
+      )?.reportAdoption : undefined;
+    return {
+      intent,
+      executionVerified: await this.ip01?.formal.hasVerifiedDecision(card),
+      adoptionVerified: this.ip01 && intent === 'adopt_report'
+        ? await this.ip01.verifyAdoption(card.botId, adoption, () => true).catch(() => false) : undefined,
+    };
+  }
+
+  private recordDecision(card: DecisionCard, input: Omit<DecisionAttemptInput,
+    'cardId' | 'actorId' | 'scope' | 'permission' | 'executionMode'>) {
+    const record = () => this.decisionStore.submitDecisionAttempt({
+      ...input,
+      cardId: card.id,
+      actorId: this.defaultActorId,
+      scope: { cardId: card.id, runId: card.runId, taskId: card.taskId },
+      permission: this.decisionPermission(card.id),
+      executionMode: this.executionMode,
+    });
+    return this.ip01 ? this.ip01.auditDecision(record) : record();
+  }
+
+  private async mapDecisionCardToUiItem(card: DecisionCard): Promise<NeedsYouDecisionItem> {
+    const meta = this.decisionStore.getMetadata(card.id);
+    return {
+      ...mapDecisionCardToNeedsYouItem(card, {
+        botName: this.resolveBotName(card.botId),
+        targetLabel: meta.targetLabel,
+        projection: await this.decisionProjection(card),
+      }),
       isRead: card.isRead,
       version: card.version,
       policyEpoch: card.policyEpoch,
@@ -1084,36 +1157,28 @@ export class Plane1RuntimeServer {
       expectedConfirmPhrase: card.expectedConfirmPhrase,
       selectedOptionIds: meta.selectedOptionIds ? [...meta.selectedOptionIds] : undefined,
       note: meta.rationale ?? undefined,
-      options: [
-        {
-          id: 'approve',
-          label: '确认放行并持久化审计回执',
-          recommended: card.riskLevel !== 'high_irreversible',
-          destructive: card.riskLevel === 'high_irreversible',
-        },
-        {
-          id: 'reject',
-          label: '拒绝执行并退回修改',
-        },
-      ],
-      receipt:
-        card.status === 'approved_persisted' &&
-        card.serverReceiptId &&
-        card.decidedAt
-          ? {
-              receiptId: card.serverReceiptId,
-              persistedAt: card.decidedAt,
-              serverVerified: true,
-              httpStatus: 200,
-              policyEpoch: card.policyEpoch,
-              controlEpoch: card.controlEpoch,
-              actorId: card.decidedBy ?? undefined,
-            }
-          : null,
-      revokedReason: card.revocationReason,
-      controlEpoch: card.controlEpoch,
-      createdAt: card.createdAt,
     };
+  }
+
+  private async handleGetDecision(cardId: string, res: ServerResponse): Promise<void> {
+    if (!this.decisionStore.hasCard(cardId)) {
+      this.sendJson(res, 404, { ok: false, code: 'ACCESS_LOST', message: '查看权限已失效。' });
+      return;
+    }
+    const lookup = this.decisionStore.lookupDecision(cardId, this.decisionPermission(cardId));
+    if (lookup.access === 'lost') {
+      this.sendJson(res, 403, { ok: false, code: 'ACCESS_LOST', message: '查看权限已失效。' });
+      return;
+    }
+    if (lookup.access !== 'visible' || !lookup.card.serverReceiptId) {
+      this.sendJson(res, 409, { ok: false, code: 'DECISION_RECEIPT_UNVERIFIED', message: '原决定回执待核。' });
+      return;
+    }
+    const result = mapSubmitDecisionResultToUiResult(
+      { card: lookup.card, serverReceiptId: lookup.card.serverReceiptId },
+      await this.decisionProjection(lookup.card),
+    );
+    this.sendJson(res, result.httpStatus ?? 200, result);
   }
 
   private buildAllowedOriginSet(): Set<string> {
@@ -1586,7 +1651,48 @@ export class Plane1RuntimeServer {
           return;
         }
       }
-      if (!this.verifySessionToken(req, res)) {
+      if (this.ip01) {
+        if (method === 'GET' && pathname === '/api/plane1/health') {
+          this.handleHealth(res);
+          return;
+        }
+        const token = req.headers[PLANE1_SESSION_TOKEN_HEADER];
+        const isOwner = typeof token === 'string' && constantTimeStringEqual(token, this.sessionToken);
+        const reportsOnly = pathname === '/api/plane1/ip01/reports';
+        const actor = await this.ip01.authorize(req, isOwner, reportsOnly);
+        if (!actor) {
+          this.sendJson(res, 401, { ok: false, code: 'ACCESS_LOST', message: '查看权限已失效。' });
+          return;
+        }
+        if (pathname.startsWith('/api/plane1/ip01/')) {
+          await this.ip01.route({
+            req, res, url: parsedUrl, actor,
+            readJson: () => this.readJsonBody(req),
+            send: (status, body) => this.sendJson(res, status, body),
+          });
+          return;
+        }
+        if (method === 'GET' && /^\/api\/plane1\/browser-ops\/[^/]+\/preview$/.test(pathname)) {
+          this.sendJson(res, 200, { ok: true, browserOps: {
+            currentUrl: null, pageTitle: null, status: 'idle', screenshotUrl: null,
+            screenshotCapturedAt: null, actionTrace: [], pendingIrreversibleAction: null,
+          } });
+          return;
+        }
+        const decisionRoute = /^\/api\/plane1\/decisions(?:\/[^/]+(?:\/(?:read|initiate-confirm|submit|revoke))?)?$/.test(pathname);
+        const safeRead = method === 'GET' && ['/api/plane1/quota', '/api/plane1/bots', '/api/plane1/messages',
+          '/api/plane1/worktrees', '/api/plane1/browser-ops/preview'].includes(pathname);
+        const turn = method === 'POST' && pathname === '/api/plane1/turns';
+        const mobile = /^\/api\/plane1\/mobile\/commute(?:\/decision(?:\/[^/]+)?)?$/.test(pathname);
+        if (!safeRead && !turn && !decisionRoute && !mobile) {
+          this.sendJson(res, 405, { ok: false, code: 'IP01_OFFLINE_ONLY' });
+          return;
+        }
+        if (method !== 'GET' && !pathname.endsWith('/revoke') && this.ip01.host.status().state !== 'ready') {
+          this.sendJson(res, 423, { ok: false, code: 'IP01_READ_ONLY' });
+          return;
+        }
+      } else if (!this.verifySessionToken(req, res)) {
         return;
       }
     } else if (
@@ -1616,7 +1722,7 @@ export class Plane1RuntimeServer {
       return;
     }
     if (method === 'GET' && pathname === '/api/plane1/messages') {
-      this.handleGetMessages(parsedUrl, res);
+      await this.handleGetMessages(parsedUrl, res);
       return;
     }
     if (method === 'POST' && pathname === '/api/plane1/orchestration/dispatch') {
@@ -1690,13 +1796,19 @@ export class Plane1RuntimeServer {
 
     // 6. Decisions (Read / Initiate-Confirm / Submit / Revoke + Create)
     if (method === 'GET' && pathname === '/api/plane1/decisions') {
-      this.handleGetDecisions(res);
+      await this.handleGetDecisions(res);
       return;
     }
     if (method === 'POST' && pathname === '/api/plane1/decisions') {
       await this.handleCreateDecision(req, res);
       return;
     }
+    const lookupCardMatch = pathname.match(/^\/api\/plane1\/decisions\/([^/]+)$/);
+    if (method === 'GET' && lookupCardMatch?.[1]) {
+      await this.handleGetDecision(decodeURIComponent(lookupCardMatch[1]), res);
+      return;
+    }
+
     const decisionActionMatch =
       /^\/api\/plane1\/decisions\/([^/]+)\/(read|initiate-confirm|submit|revoke)$/.exec(
         pathname,
@@ -1730,7 +1842,12 @@ export class Plane1RuntimeServer {
       return;
     }
     if (method === 'GET' && pathname === '/api/plane1/mobile/commute') {
-      this.handleGetMobileCommute(res);
+      await this.handleGetMobileCommute(res);
+      return;
+    }
+    const mobileOriginal = /^\/api\/plane1\/mobile\/commute\/decision\/([^/]+)$/.exec(pathname)?.[1];
+    if (method === 'GET' && mobileOriginal) {
+      await this.handleGetDecision(decodeURIComponent(mobileOriginal), res);
       return;
     }
     if (method === 'POST' && pathname === '/api/plane1/mobile/commute/decision') {
@@ -1759,6 +1876,7 @@ export class Plane1RuntimeServer {
     // P0-1: STRICTLY NEVER embed sessionToken or humanConfirmToken in GET / HTML!
     const bootstrap: Plane1HostBootstrapConfig = {
       apiBaseUrl: this.boundAddress?.url ?? '',
+      ip01Reports: Boolean(this.ip01),
       executionMode: this.executionMode,
       initialBotId: this.loadedWorkspaces[0]?.id ?? null,
       initialWorktreeId: activeWorktree?.id ?? null,
@@ -1795,6 +1913,7 @@ export class Plane1RuntimeServer {
     const epochs = this.byosBridge.getCurrentEpochs();
     const payload: Plane1RuntimeHealthResponse = {
       ok: true,
+      ip01: this.ip01 ? { ...this.ip01.host.status(), notice: IP01_INTERNAL_NOTICE } : undefined,
       plane: 'plane1',
       executionMode: this.executionMode,
       formalExecutorReady: {
@@ -1893,7 +2012,7 @@ export class Plane1RuntimeServer {
     parsedUrl: URL,
     res: ServerResponse,
   ): Promise<void> {
-    if (parsedUrl.searchParams.get('refresh') === '1') {
+    if (!this.ip01 && parsedUrl.searchParams.get('refresh') === '1') {
       await this.quotaGuard.refresh().catch(() => {});
     }
     const snapshot = this.quotaGuard.getTrafficLightSnapshot();
@@ -1902,7 +2021,7 @@ export class Plane1RuntimeServer {
       ok: true,
       snapshot,
       serialBucket,
-      buckets: this.mapQuotaSnapshotToUiBuckets(snapshot),
+      buckets: this.ip01 ? [] : this.mapQuotaSnapshotToUiBuckets(snapshot),
       singleActiveOwnership: this.getSingleActiveOwnership(),
     };
     this.sendJson(res, 200, payload);
@@ -1944,7 +2063,7 @@ export class Plane1RuntimeServer {
       ok: true,
       bots,
       workspaces: this.loadedWorkspaces,
-      engines: DEFAULT_ENGINES,
+      engines: this.ip01 ? [] : DEFAULT_ENGINES,
       defaultEngineSelection: {
         engine: 'agy',
         model: 'gemini-4-neon',
@@ -1954,8 +2073,13 @@ export class Plane1RuntimeServer {
     this.sendJson(res, 200, payload);
   }
 
-  private handleGetMessages(parsedUrl: URL, res: ServerResponse): void {
+  private async handleGetMessages(parsedUrl: URL, res: ServerResponse): Promise<void> {
     const botId = parsedUrl.searchParams.get('botId');
+    if (this.ip01) {
+      const view = botId && await this.ip01.messages(botId, parsedUrl.searchParams.get('conversationId'));
+      this.sendJson(res, view ? 200 : 404, view || { ok: false, code: 'ACCESS_LOST' });
+      return;
+    }
     const messages = botId
       ? [...(this.messagesByBotId.get(botId) ?? [])]
       : Array.from(this.messagesByBotId.values()).flat();
@@ -2100,6 +2224,22 @@ export class Plane1RuntimeServer {
     res: ServerResponse,
   ): Promise<void> {
     const body = await this.readJsonBody<Partial<Plane1TurnRequestBody>>(req);
+    if (this.ip01) {
+      const turn = await this.ip01.consultation(body).catch((error: unknown) => {
+        if (error && typeof error === 'object' && 'issues' in error) return { invalid: true } as const;
+        throw error;
+      });
+      if (!turn || 'rejected' in turn || 'invalid' in turn) {
+        this.sendJson(res, !turn ? 404 : 'rejected' in turn ? 422 : 400, { ok: false, code: 'IP01_TURN_REJECTED' });
+        return;
+      }
+      const { thread, runId } = turn;
+      const base = { runId, sessionId: thread.conversationId, botId: thread.botId };
+      res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store' });
+      res.write(`event: turn_started\ndata: ${JSON.stringify(base)}\n\n`);
+      res.end(`event: turn_done\ndata: ${JSON.stringify(base)}\n\n`);
+      return;
+    }
     if (!body.botId || !body.prompt || body.prompt.trim().length === 0) {
       this.sendJson(res, 400, {
         ok: false,
@@ -3325,9 +3465,9 @@ export class Plane1RuntimeServer {
     res.end(bytes);
   }
 
-  private handleGetDecisions(res: ServerResponse): void {
+  private async handleGetDecisions(res: ServerResponse): Promise<void> {
     const cards = this.decisionStore.listCards();
-    const decisions = cards.map((c) => this.mapDecisionCardToUiItem(c));
+    const decisions = await Promise.all(cards.map((card) => this.mapDecisionCardToUiItem(card)));
     const payload: Plane1DecisionsResponse = {
       ok: true,
       policyEpoch: this.decisionStore.getCurrentPolicyEpoch(),
@@ -3345,6 +3485,8 @@ export class Plane1RuntimeServer {
     const body = await this.readJsonBody<{
       id?: string;
       botId?: string;
+      runId?: string;
+      taskId?: string;
       title?: string;
       summary?: string;
       riskLevel?: 'standard' | 'high_irreversible';
@@ -3366,6 +3508,8 @@ export class Plane1RuntimeServer {
       const card = this.decisionStore.createCard({
         id: body.id,
         botId: body.botId,
+        runId: this.ip01 ? body.runId : undefined,
+        taskId: this.ip01 ? body.taskId : undefined,
         title: body.title,
         summary: body.summary,
         riskLevel: body.riskLevel ?? 'standard',
@@ -3376,7 +3520,7 @@ export class Plane1RuntimeServer {
       this.sendJson(res, 201, {
         ok: true,
         card,
-        decision: this.mapDecisionCardToUiItem(card),
+        decision: await this.mapDecisionCardToUiItem(card),
       });
     } catch (err) {
       this.sendJson(res, 409, {
@@ -3402,7 +3546,7 @@ export class Plane1RuntimeServer {
       this.sendJson(res, 200, {
         ok: true,
         card,
-        decision: this.mapDecisionCardToUiItem(card),
+        decision: await this.mapDecisionCardToUiItem(card),
         serverReceiptId: null,
       });
     } catch (err) {
@@ -3477,6 +3621,20 @@ export class Plane1RuntimeServer {
     }
   }
 
+  private trackDecisionResponse(res: ServerResponse, cardId: string, attemptId: string): void {
+    const onClose = () => {
+      if (!res.writableFinished) {
+        try {
+          this.decisionStore.recordDecisionResponseLoss(cardId, attemptId);
+        } catch {
+          // Reconciliation still uses the committed attempt.
+        }
+      }
+    };
+    if (res.destroyed) onClose();
+    else res.once('close', onClose);
+  }
+
   private async handleSubmitDecision(
     cardId: string,
     req: IncomingMessage,
@@ -3484,7 +3642,9 @@ export class Plane1RuntimeServer {
   ): Promise<void> {
     const body = await this.readJsonBody<{
       actorId?: string;
-      action?: 'approve' | 'reject';
+      action?: DecisionIntent;
+      displayedNotice?: string;
+      reportBinding?: unknown;
       selectedOptionIds?: string[];
       rationale?: string;
       expectedVersion?: number;
@@ -3516,9 +3676,12 @@ export class Plane1RuntimeServer {
 
     try {
       const card = this.decisionStore.getCard(cardId);
-      const action: 'approve' | 'reject' =
-        body.action ??
-        (body.selectedOptionIds?.includes('reject') ? 'reject' : 'approve');
+      const action = body.action ?? (['reject', 'review_report', 'adopt_report', 'defer'] as const)
+        .find((intent) => body.selectedOptionIds?.includes(intent)) ?? 'approve';
+      if (!['approve', 'reject', 'review_report', 'adopt_report', 'defer'].includes(action)) {
+        this.sendJson(res, 422, { ok: false, code: 'INVALID_DECISION_ACTION', message: '请提供有效答复。' });
+        return;
+      }
 
       // Enforce two-stage confirmation timestamps from the Cockpit UI
       if (action === 'approve') {
@@ -3574,27 +3737,57 @@ export class Plane1RuntimeServer {
         }
       }
 
-      const result = this.decisionStore.submitDecision({
-        cardId: card.id,
-        action,
-        actorId: body.actorId ?? this.defaultActorId,
-        expectedVersion: body.expectedVersion,
-        expectedPolicyEpoch:
-          body.expectedPolicyEpoch ?? card.policyEpoch,
+      const expectedVersion = body.expectedVersion;
+      const reportSource = await this.ip01?.decisionSource(card.id);
+      if (action === 'review_report' && !reportSource) throw new Ip01LinkError('IP01_SOURCE_PENDING', 412);
+      const commit = (reportAdoption?: DecisionAttemptInput['reportAdoption']) => this.recordDecision(card, {
+        entry: 'cockpit',
+        reportSource,
+        reportAdoption,
+        intent: action,
+        expectedVersion,
+        expectedPolicyEpoch: body.expectedPolicyEpoch ?? card.policyEpoch,
         doubleConfirm: resolvedDoubleConfirm,
         selectedOptionIds: body.selectedOptionIds,
         rationale: body.rationale ?? null,
         confirmedStage1At: body.confirmedStage1At ?? null,
         confirmedStage2At: body.confirmedStage2At ?? null,
+        byosEvidence: {
+          displayedNotice: typeof body.displayedNotice === 'string' ? body.displayedNotice : undefined,
+          audit: {
+            internalSelfUseNotice: IP01_INTERNAL_NOTICE,
+            retryInterceptionSupported: false,
+            externalCustomerDeliveryBlocked: true,
+          },
+        },
       });
+      const attempt = action === 'adopt_report' && this.ip01
+        ? await this.ip01.verifyAdoption(card.botId, body.reportBinding, commit)
+        : commit();
+      if (attempt.outcome !== 'committed' || !attempt.decisionId) {
+        const code = attempt.code ?? 'DECISION_RECEIPT_UNVERIFIED';
+        const status = code === 'ACCESS_LOST' || code === 'DECISION_PERMISSION_DENIED' || code === 'DOUBLE_CONFIRM_REQUIRED' ? 403 : 409;
+        this.sendJson(res, status, { ok: false, httpStatus: status, code, message: '请查询原决定。' });
+        return;
+      }
 
-      const uiResult = mapSubmitDecisionResultToUiResult(result);
-      this.sendJson(res, uiResult.ok ? 200 : uiResult.httpStatus ?? 409, {
+      this.trackDecisionResponse(res, cardId, attempt.attemptId);
+      const settled = this.decisionStore.getCard(card.id);
+      await this.ip01?.formal.applyDecision(settled, attempt);
+      const uiResult = mapSubmitDecisionResultToUiResult(
+        { card: settled, serverReceiptId: attempt.decisionId },
+        await this.decisionProjection(settled),
+      );
+      this.sendJson(res, uiResult.httpStatus ?? 200, {
         ...uiResult,
-        card: result.card,
-        decision: this.mapDecisionCardToUiItem(result.card),
+        card: settled,
+        decision: await this.mapDecisionCardToUiItem(settled),
       });
     } catch (err) {
+      if (err instanceof Ip01LinkError) {
+        this.sendJson(res, err.status, { ok: false, httpStatus: err.status, code: err.code, message: '内部报告同源待核。' });
+        return;
+      }
       if (err instanceof DecisionRevokedError || err instanceof StalePolicyEpochError) {
         const failPayload: DecisionSubmitResult = {
           ok: false,
@@ -3663,7 +3856,7 @@ export class Plane1RuntimeServer {
       this.sendJson(res, 200, {
         ok: true,
         card,
-        decision: this.mapDecisionCardToUiItem(card),
+        decision: await this.mapDecisionCardToUiItem(card),
         policyEpoch: this.decisionStore.getCurrentPolicyEpoch(),
       });
     } catch (err) {
@@ -3809,10 +4002,29 @@ export class Plane1RuntimeServer {
     }
   }
 
-  private handleGetMobileCommute(res: ServerResponse): void {
+  private async handleGetMobileCommute(res: ServerResponse): Promise<void> {
+    if (this.ip01) {
+      const session = this.commuteStore.getSnapshot();
+      if (session.revoked) {
+        this.sendJson(res, 401, { ok: false, code: 'ACCESS_LOST' });
+        return;
+      }
+      if (session.authStatus === 'UNAUTHENTICATED') {
+        this.commuteStore.authenticateSession({
+          sessionToken: this.sessionToken, tenantId: this.tenantId, actorId: this.defaultActorId,
+          deviceId: 'ip01-mobile', controlEpoch: this.decisionStore.getCurrentControlEpoch(),
+        });
+      }
+      const refreshed = await this.commuteStore.rehydrateFromServer();
+      if (!refreshed.ok) {
+        this.sendJson(res, refreshed.revoked ? 401 : 503, { ok: false, code: 'IP01_PENDING_VERIFICATION' });
+        return;
+      }
+    }
     const payload: Plane1MobileCommuteResponse = {
       ok: true,
       snapshot: this.commuteStore.getSnapshot(),
+      byosNotice: this.executionMode === 'byos_internal_self_use' ? IP01_INTERNAL_NOTICE : undefined,
       registeredPushDeviceCount: this.pushDispatcher.listActiveTokens().length,
     };
     this.sendJson(res, 200, payload);
@@ -3826,6 +4038,9 @@ export class Plane1RuntimeServer {
       cardId?: string;
       decision?: 'approve' | 'reject';
       note?: string;
+      displayedNotice?: string;
+      expectedVersion?: number;
+      expectedPolicyEpoch?: number;
     }>(req);
     if (!body.cardId || (body.decision !== 'approve' && body.decision !== 'reject')) {
       this.sendJson(res, 400, {
@@ -3840,10 +4055,20 @@ export class Plane1RuntimeServer {
       cardId: body.cardId,
       decision: body.decision,
       note: body.note,
+      displayedNotice: typeof body.displayedNotice === 'string' ? body.displayedNotice : undefined,
+      expectedVersion: Number.isInteger(body.expectedVersion) ? body.expectedVersion : undefined,
+      expectedPolicyEpoch: Number.isInteger(body.expectedPolicyEpoch) ? body.expectedPolicyEpoch : undefined,
     });
+    if (outcome.ok && outcome.operationId && this.decisionStore.hasCard(body.cardId)) {
+      const attempt = this.decisionStore.getDecisionAttempts(body.cardId).find(
+        (item) => item.entry === 'mobile' && item.outcome === 'committed' && item.sourceOperationId === outcome.operationId,
+      );
+      if (attempt) this.trackDecisionResponse(res, body.cardId, attempt.attemptId);
+    }
     this.sendJson(res, outcome.httpStatus || (outcome.ok ? 200 : 409), {
       ...outcome,
       snapshot: this.commuteStore.getSnapshot(),
+      byosNotice: this.executionMode === 'byos_internal_self_use' ? IP01_INTERNAL_NOTICE : undefined,
     });
   }
 

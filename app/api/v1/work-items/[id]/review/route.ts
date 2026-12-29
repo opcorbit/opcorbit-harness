@@ -129,6 +129,9 @@ export async function GET(
     (seatIdParam === 'RV1' || seatIdParam === 'RV2' || seatIdParam === 'RV3') &&
     latest
   ) {
+    if (latest.revealedAt === null && latest.seats[seatIdParam].reviewerActorId !== actor.actorId) {
+      return uniformNotFoundResponse(requestId);
+    }
     const seatView = getBlindReviewViewForSeat(latest, seatIdParam);
     return apiSuccessResponse({
       requestId,
@@ -169,12 +172,13 @@ export async function GET(
         artifactId: r.artifactId,
         artifactVersion: r.artifactVersion,
         artifactSha8: r.artifactSha8,
+        artifactSha256: r.artifactSha256,
         status: r.status,
-        evaluation: evaluateBlindReviewOutcome(r),
-        // Hide raw peer verdicts while sealed_collecting!
+        evaluation: r.revealedAt !== null ? evaluateBlindReviewOutcome(r) : null,
         seats:
-          r.status === 'sealed_collecting'
-            ? {
+          r.revealedAt !== null
+            ? r.seats
+            : {
                 RV1: {
                   seatId: 'RV1',
                   status: r.seats.RV1.status,
@@ -190,8 +194,7 @@ export async function GET(
                   status: r.seats.RV3.status,
                   sealed: true,
                 },
-              }
-            : r.seats,
+              },
       })),
     },
   });
@@ -344,7 +347,7 @@ export async function POST(
         }),
         data: {
           round,
-          evaluation: evaluateBlindReviewOutcome(round),
+          evaluation: null,
         },
       });
 
@@ -398,7 +401,7 @@ export async function POST(
       data: {
         supersededRoundId: supersededRound.roundId,
         round: freshRound,
-        evaluation: evaluateBlindReviewOutcome(freshRound),
+        evaluation: null,
       },
     });
 

@@ -25,6 +25,7 @@ import {
   requireAuthContext,
   uniformNotFoundResponse,
   withCorePersistenceTransaction,
+  type StoredIdempotencyRecord,
 } from '@/http';
 import {
   idempotencyKeyRequiredResponse,
@@ -124,10 +125,33 @@ export async function GET(
   });
 }
 
+type PreparedSwitchReceipt = {
+  wireBody: string;
+  body: StoredIdempotencyRecord['body'];
+  init: { status: number; statusText: string; headers: Headers };
+};
+
+async function prepareSwitchReceipt(
+  params: Parameters<typeof apiSuccessResponse>[0],
+): Promise<PreparedSwitchReceipt> {
+  // Consume the draft once and keep the rendered JSON separate from the response stream.
+  const draft = apiSuccessResponse(params);
+  const wireBody = await draft.text();
+  return {
+    wireBody,
+    body: JSON.parse(wireBody) as StoredIdempotencyRecord['body'],
+    init: {
+      status: draft.status,
+      statusText: draft.statusText,
+      headers: new Headers(draft.headers),
+    },
+  };
+}
+
 export async function POST(
   request: Request,
   context: { params: Promise<{ id: string }> },
-) {
+): Promise<NextResponse> {
   const requestId = createRequestId(request);
   const runtime = getRuntimeState();
   try {
@@ -487,7 +511,7 @@ export async function POST(
         coordinator.summarizeUsageFromReceipts(stagedLeafReceipts);
       const stagedPreservedSnapshots = engine.getPreservedSnapshots(id);
 
-      const response = apiSuccessResponse({
+      const receipt = await prepareSwitchReceipt({
         status: 200,
         requestId,
         operationId,
@@ -514,7 +538,6 @@ export async function POST(
         },
       });
 
-      const clonedBody = (await response.clone().json()) as Record<string, unknown>;
       const idemRec = {
         tenantId: actor.tenantId,
         actorId: actor.actorId,
@@ -524,8 +547,8 @@ export async function POST(
         paramsHash,
         expectedVersion: ifMatch.version,
         outcomeStatus: 'completed' as const,
-        status: 200,
-        body: clonedBody,
+        status: receipt.init.status,
+        body: receipt.body,
         etagVersion: synced.thread.version,
         createdAt: new Date().toISOString(),
       };
@@ -581,7 +604,7 @@ export async function POST(
         leafReceipt: recordedLeafReceipt,
       });
       runtime.recordIdempotency(idemRec);
-      return response;
+      return new NextResponse(receipt.wireBody, receipt.init);
     } catch (err) {
       // Codex P1-07: Restore FULL thread + coordinator + engine snapshot under lock!
       runtime.conversations.restoreFullThreadSnapshot(id, fullThreadSnapshot);

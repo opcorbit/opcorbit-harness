@@ -9,6 +9,7 @@ import {
 } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import {
   DEFAULT_MAX_TIMESTAMP_SKEW_MS,
   DEFAULT_NONCE_TTL_MS,
@@ -136,6 +137,8 @@ interface ManagedRun {
   exitCode: number | null;
   exitSignal: NodeJS.Signals | null;
   lastOrphanProof?: RunnerOrphanProof;
+  journaled: boolean;
+  journalFailed: boolean;
   seq: number;
   events: RunnerEvent[];
   subscribers: Set<(event: RunnerEvent) => void>;
@@ -151,6 +154,184 @@ type RunnerEventInput =
   | Omit<Extract<RunnerEvent, { type: 'stderr' }>, 'seq'>
   | Omit<Extract<RunnerEvent, { type: 'abort_requested' }>, 'seq'>
   | Omit<Extract<RunnerEvent, { type: 'exited' }>, 'seq'>;
+
+export type DetachedRunnerEvent = RunnerEvent | {
+  type: 'taken_over';
+  dispatchId: string;
+  seq: number;
+  ts: string;
+};
+
+type DetachedJournalEventInput =
+  RunnerEventInput | Omit<Extract<DetachedRunnerEvent, { type: 'taken_over' }>, 'seq'>;
+
+export const DETACHED_JOURNAL_PAGE_SIZE = 32;
+
+export interface DetachedJournalPage {
+  nodeId: string;
+  dispatchId: string;
+  controlEpoch: number;
+  leaseExpiresAt: number;
+  afterSeq: number;
+  head: number;
+  state: 'live' | 'terminal' | 'unverifiable';
+  terminalSeq: number;
+  events: DetachedRunnerEvent[];
+}
+
+export function isDetachedRunnerEvent(value: unknown): value is DetachedRunnerEvent {
+  if (!value || typeof value !== 'object') return false;
+  const event = value as Record<string, unknown>;
+  if (!Number.isSafeInteger(event.seq) || Number(event.seq) < 1 ||
+      typeof event.dispatchId !== 'string' || typeof event.ts !== 'string' ||
+      !Number.isFinite(Date.parse(event.ts))) return false;
+  switch (event.type) {
+    case 'started':
+      return Number.isSafeInteger(event.pid) && Number(event.pid) > 0 &&
+        Number.isSafeInteger(event.pgid) && Number(event.pgid) > 0 &&
+        Number.isSafeInteger(event.controlEpoch) && Number(event.controlEpoch) >= 0;
+    case 'taken_over':
+      return true;
+    case 'stdout':
+    case 'stderr':
+      return typeof event.chunk === 'string';
+    case 'abort_requested':
+      return typeof event.reason === 'string' && Number.isSafeInteger(event.controlEpoch) &&
+        Number(event.controlEpoch) >= 0;
+    case 'exited':
+      return typeof event.status === 'string' && ['completed', 'failed', 'aborted', 'timed_out'].includes(event.status) &&
+        (event.orphanProof === undefined || isDetachedOrphanProof(event.orphanProof)) &&
+        (event.exitCode === null || Number.isSafeInteger(event.exitCode)) &&
+        (event.signal === null || typeof event.signal === 'string') &&
+        typeof event.durationMs === 'number' && Number.isFinite(event.durationMs) && event.durationMs >= 0;
+    default:
+      return false;
+  }
+}
+
+function isDetachedOrphanProof(value: unknown): value is RunnerOrphanProof {
+  if (!value || typeof value !== 'object') return false;
+  const proof = value as Record<string, unknown>;
+  return Number.isSafeInteger(proof.pgid) && Number(proof.pgid) > 0 &&
+    Array.isArray(proof.survivingPids) && proof.survivingPids.every((pid) => Number.isSafeInteger(pid) && pid > 0) &&
+    proof.survivingOrphanCount === proof.survivingPids.length &&
+    typeof proof.verifiedZeroOrphans === 'boolean' && typeof proof.sentinelPipeClosed === 'boolean' &&
+    (proof.containmentLevel === 'posix_pgid_fd_fence' || proof.containmentLevel === 'kernel_cgroup_v2') &&
+    typeof proof.checkedAt === 'string' && Number.isFinite(Date.parse(proof.checkedAt));
+}
+
+type JournalRun = {
+  node_id: string;
+  control_epoch: number;
+  lease_expires_at: number;
+  head: number;
+  terminal_seq: number;
+};
+
+class DetachedEventJournal {
+  private readonly db: DatabaseSync;
+
+  constructor(filename: string) {
+    if (!path.isAbsolute(filename)) throw new Error('Runner journal requires an absolute persistent path.');
+    this.db = new DatabaseSync(filename, { timeout: 2_000 });
+    try {
+      this.db.exec(`
+        PRAGMA synchronous = FULL;
+        PRAGMA foreign_keys = ON;
+        CREATE TABLE IF NOT EXISTS detached_runs (
+          dispatch_id TEXT PRIMARY KEY, node_id TEXT NOT NULL, control_epoch INTEGER NOT NULL,
+          lease_expires_at INTEGER NOT NULL, head INTEGER NOT NULL DEFAULT 0,
+          terminal_seq INTEGER NOT NULL DEFAULT 0
+        ) STRICT;
+        CREATE TABLE IF NOT EXISTS detached_stop_fences (
+          dispatch_id TEXT PRIMARY KEY, node_id TEXT NOT NULL, control_epoch INTEGER NOT NULL
+        ) STRICT;
+        CREATE TABLE IF NOT EXISTS detached_events (
+          dispatch_id TEXT NOT NULL REFERENCES detached_runs(dispatch_id), seq INTEGER NOT NULL,
+          event TEXT NOT NULL, PRIMARY KEY (dispatch_id, seq)
+        ) STRICT;
+      `);
+    } catch (error) {
+      this.db.close();
+      throw error;
+    }
+  }
+
+  close(): void { this.db.close(); }
+
+  has(dispatchId: string): boolean {
+    return this.db.prepare('SELECT 1 FROM detached_runs WHERE dispatch_id = ?').get(dispatchId) !== undefined;
+  }
+
+  isStopped(dispatchId: string): boolean {
+    return this.db.prepare('SELECT 1 FROM detached_stop_fences WHERE dispatch_id = ?').get(dispatchId) !== undefined;
+  }
+
+  fenceStop(dispatchId: string, nodeId: string, controlEpoch: number): void {
+    this.db.prepare(`
+      INSERT INTO detached_stop_fences VALUES (?, ?, ?) ON CONFLICT (dispatch_id) DO NOTHING
+    `).run(dispatchId, nodeId, controlEpoch);
+  }
+
+  reserve(dispatchId: string, nodeId: string, controlEpoch: number, leaseExpiresAt: number): boolean {
+    return this.db.prepare(`
+      INSERT INTO detached_runs (dispatch_id, node_id, control_epoch, lease_expires_at)
+      SELECT ?, ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM detached_stop_fences WHERE dispatch_id = ?)
+      ON CONFLICT (dispatch_id) DO NOTHING
+    `).run(dispatchId, nodeId, controlEpoch, leaseExpiresAt, dispatchId).changes === 1;
+  }
+
+  append(event: DetachedJournalEventInput, nodeId: string): void {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const output = event.type === 'stdout' || event.type === 'stderr';
+      const row = this.db.prepare(`
+        UPDATE detached_runs SET head = head + 1,
+          terminal_seq = CASE WHEN ? THEN head + 1 ELSE terminal_seq END
+        WHERE dispatch_id = ? AND node_id = ? AND (terminal_seq = 0 OR ?)
+        RETURNING head
+      `).get(event.type === 'exited' ? 1 : 0, event.dispatchId, nodeId, output ? 1 : 0);
+      if (!row) throw new Error('Runner journal append has no live reservation.');
+      this.db.prepare('INSERT INTO detached_events VALUES (?, ?, ?)').run(
+        event.dispatchId, row.head!, JSON.stringify({ ...event, seq: row.head }),
+      );
+      this.db.exec('COMMIT');
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
+  read(nodeId: string, dispatchId: string, afterSeq: number, now: number, live: boolean): DetachedJournalPage | null {
+    // Read head and page in a single SQLite snapshot.
+    this.db.exec('BEGIN');
+    try {
+      const row = this.db.prepare('SELECT * FROM detached_runs WHERE dispatch_id = ?')
+        .get(dispatchId) as JournalRun | undefined;
+      if (!row || row.node_id !== nodeId) return null;
+      const page: DetachedJournalPage = {
+        nodeId, dispatchId, afterSeq, head: row.head, controlEpoch: row.control_epoch,
+        leaseExpiresAt: row.lease_expires_at, terminalSeq: row.terminal_seq, state: 'unverifiable', events: [],
+      };
+      if (now >= row.lease_expires_at || (!live && !row.terminal_seq) || afterSeq > row.head) return page;
+      if (afterSeq > 0 && !this.db.prepare('SELECT 1 FROM detached_events WHERE dispatch_id = ? AND seq = ?')
+          .get(dispatchId, afterSeq)) return page;
+      const entries = this.db.prepare(`
+        SELECT event FROM detached_events WHERE dispatch_id = ? AND seq > ? ORDER BY seq LIMIT ?
+      `).all(dispatchId, afterSeq, DETACHED_JOURNAL_PAGE_SIZE);
+      if (entries.length !== Math.min(row.head - afterSeq, DETACHED_JOURNAL_PAGE_SIZE)) return page;
+      const events: DetachedRunnerEvent[] = [];
+      for (const [index, entry] of entries.entries()) {
+        const event: unknown = JSON.parse(String(entry.event));
+        if (!isDetachedRunnerEvent(event) || event.dispatchId !== dispatchId || event.seq !== afterSeq + index + 1) return page;
+        events.push(event);
+      }
+      return { ...page, events, state: row.terminal_seq ? 'terminal' : 'live' };
+    } finally {
+      this.db.exec('ROLLBACK');
+    }
+  }
+}
 
 export interface RemoteRunnerServerOptions {
   nodeId: string;
@@ -168,6 +349,8 @@ export interface RemoteRunnerServerOptions {
   defaultTimeoutMs?: number;
   defaultGracePeriodMs?: number;
   allowedCommands?: readonly string[];
+  /** Absolute path on this node's persistent local filesystem. */
+  detachedEventJournalPath?: string;
   now?: () => number;
 }
 
@@ -195,6 +378,9 @@ export class RemoteRunnerServer {
   private readonly now: () => number;
   private readonly replayGuard: NonceReplayGuard;
   private readonly runs = new Map<string, ManagedRun>();
+  private readonly spawning = new Set<string>();
+  private readonly journalPath?: string;
+  private journal?: DetachedEventJournal;
   private readonly activeStreams = new Set<ServerResponse>();
   private readonly createdAtMs: number;
 
@@ -249,6 +435,7 @@ export class RemoteRunnerServer {
           return canonicalSet;
         })()
       : null;
+    this.journalPath = options.detachedEventJournalPath;
     this.now = options.now ?? (() => Date.now());
     this.replayGuard = new NonceReplayGuard({
       ttlMs: options.nonceTtlMs ?? DEFAULT_NONCE_TTL_MS,
@@ -278,6 +465,7 @@ export class RemoteRunnerServer {
     if (this.server && this.address) {
       return this.address;
     }
+    if (this.journalPath !== undefined) this.journal = new DetachedEventJournal(this.journalPath);
     const server = createServer((req, res) => {
       void this.handleHttpRequest(req, res).catch((err) => {
         if (!res.headersSent) {
@@ -298,6 +486,10 @@ export class RemoteRunnerServer {
         server.removeListener('error', reject);
         resolve();
       });
+    }).catch((error: unknown) => {
+      this.journal?.close();
+      this.journal = undefined;
+      throw error;
     });
 
     const bound = server.address() as AddressInfo | null;
@@ -362,6 +554,8 @@ export class RemoteRunnerServer {
         });
       });
     }
+    this.journal?.close();
+    this.journal = undefined;
   }
 
   private sendJson(res: ServerResponse, status: number, payload: unknown): void {
@@ -404,7 +598,26 @@ export class RemoteRunnerServer {
     return this.allowedCommands.has(resolved) ? resolved : null;
   }
 
+  private recordDetachedEvent(run: ManagedRun, event: DetachedJournalEventInput): void {
+    if (!run.journaled || run.journalFailed) return;
+    try {
+      if (!this.journal) throw new Error('Runner journal is closed.');
+      this.journal.append(event, this.nodeId);
+    } catch {
+      run.journalFailed = true;
+      if (!run.finished && !run.abortPromise) {
+        queueMicrotask(() => {
+          void this.abortRunInternal(run, {
+            reason: 'detached_journal_unavailable', controlEpoch: run.controlEpoch,
+            gracePeriodMs: run.gracePeriodMs,
+          }).catch(() => {});
+        });
+      }
+    }
+  }
+
   private emitRunEvent(run: ManagedRun, eventWithoutSeq: RunnerEventInput): RunnerEvent {
+    this.recordDetachedEvent(run, eventWithoutSeq);
     run.seq += 1;
     const fullEvent = { ...eventWithoutSeq, seq: run.seq } as RunnerEvent;
     run.events.push(fullEvent);
@@ -484,6 +697,24 @@ export class RemoteRunnerServer {
       return;
     }
 
+    const journalMatch = /^\/v1\/runner\/detached\/([^/]+)$/.exec(pathname);
+    if (method === 'GET' && journalMatch?.[1]) {
+      const dispatchId = decodeURIComponent(journalMatch[1]);
+      const afterSeq = Number(parsedUrl.searchParams.get('afterSeq') ?? 0);
+      const expectedNode = parsedUrl.searchParams.get('nodeId');
+      if (!DISPATCH_ID_PATTERN.test(dispatchId) || !Number.isSafeInteger(afterSeq) ||
+          afterSeq < 0 || expectedNode !== this.nodeId) {
+        this.sendJson(res, 400, { ok: false, code: ERR_RUNNER_PAYLOAD_INVALID });
+        return;
+      }
+      const run = this.runs.get(dispatchId);
+      const page = this.journal?.read(this.nodeId, dispatchId, afterSeq, this.now(),
+        Boolean(run?.journaled && !run.finished && !run.journalFailed));
+      if (!page) this.sendJson(res, 404, { ok: false, code: ERR_RUNNER_DISPATCH_NOT_FOUND });
+      else this.sendJson(res, 200, page);
+      return;
+    }
+
     const abortMatch = /^\/v1\/runner\/abort\/([^/]+)$/.exec(pathname);
     if (method === 'POST' && abortMatch?.[1]) {
       const dispatchId = decodeURIComponent(abortMatch[1]);
@@ -542,7 +773,10 @@ export class RemoteRunnerServer {
       return;
     }
 
-    const body = parsed as Partial<RunnerDispatchRequest>;
+    const body = parsed as Partial<RunnerDispatchRequest> & {
+      detachedLeaseExpiresAt?: number;
+      detachedNodeId?: string;
+    };
 
     // Defense-in-depth hard lock: plane2_inference or non-plane1 MUST NEVER run self-use workers!
     const requestedPlane = body.plane ?? 'plane1';
@@ -629,7 +863,8 @@ export class RemoteRunnerServer {
       return;
     }
 
-    if (this.runs.has(body.dispatchId)) {
+    if (this.runs.has(body.dispatchId) || this.spawning.has(body.dispatchId) ||
+        this.journal?.has(body.dispatchId) || this.journal?.isStopped(body.dispatchId)) {
       this.sendJson(res, 409, {
         ok: false,
         code: ERR_RUNNER_CONSERVATIVE_RECOVERY_NO_AUTO_REDISPATCH,
@@ -670,14 +905,28 @@ export class RemoteRunnerServer {
       2_500,
     );
 
+    const leaseExpiresAt = body.detachedLeaseExpiresAt;
+    if (leaseExpiresAt !== undefined) {
+      if (!Number.isSafeInteger(leaseExpiresAt) || leaseExpiresAt <= this.now() ||
+          body.detachedNodeId !== this.nodeId || !this.journal) {
+        this.sendJson(res, 409, { ok: false, code: ERR_RUNNER_CONSERVATIVE_RECOVERY_NO_AUTO_REDISPATCH });
+        return;
+      }
+      if (!this.journal.reserve(body.dispatchId, this.nodeId, body.controlEpoch, leaseExpiresAt)) {
+        this.sendJson(res, 409, { ok: false, code: ERR_RUNNER_CONSERVATIVE_RECOVERY_NO_AUTO_REDISPATCH });
+        return;
+      }
+    }
+    this.spawning.add(body.dispatchId);
     const fenceToken = `${body.dispatchId}:${randomBytes(12).toString('hex')}`;
     const childEnv = buildSanitizedChildEnv(fenceToken, body.env);
-    const sentinelPipe = createSentinelPipe();
+    let sentinelPipe: SentinelPipeHandle | null = null;
 
     // Spawn inside its own POSIX process group (`detached: true`) with shell disabled (no shell injection),
     // passing the sentinel FIFO write-end on fd 3 so descendants inherit it across setsid/env-scrub/reparenting.
     let child: ChildProcess;
     try {
+      sentinelPipe = createSentinelPipe();
       child = spawn(authorizedCommand, args, {
         detached: true,
         shell: false,
@@ -688,6 +937,7 @@ export class RemoteRunnerServer {
         env: childEnv,
       });
     } catch (err) {
+      this.spawning.delete(body.dispatchId);
       sentinelPipe?.dispose();
       this.sendJson(res, 422, {
         ok: false,
@@ -730,6 +980,7 @@ export class RemoteRunnerServer {
       return null;
     });
 
+    this.spawning.delete(body.dispatchId);
     if (spawnPid === null) {
       return;
     }
@@ -765,6 +1016,8 @@ export class RemoteRunnerServer {
       timedOut: false,
       exitCode: null,
       exitSignal: null,
+      journaled: leaseExpiresAt !== undefined,
+      journalFailed: false,
       seq: 0,
       events: [],
       subscribers: new Set(),
@@ -862,6 +1115,23 @@ export class RemoteRunnerServer {
       }
     });
 
+    if (leaseExpiresAt !== undefined && (run.controlEpoch < this.minControlEpoch ||
+        this.now() >= leaseExpiresAt || this.journal?.isStopped(run.dispatchId))) {
+      await this.abortRunInternal(run, {
+        reason: 'detached_admission_expired', controlEpoch: this.minControlEpoch,
+        gracePeriodMs: run.gracePeriodMs,
+      });
+      this.sendJson(res, 409, { ok: false, code: ERR_RUNNER_CONSERVATIVE_RECOVERY_NO_AUTO_REDISPATCH });
+      return;
+    }
+    this.recordDetachedEvent(run, {
+      type: 'taken_over', dispatchId: run.dispatchId, ts: new Date(this.now()).toISOString(),
+    });
+    if (run.journalFailed) {
+      this.sendJson(res, 503, { ok: false, code: ERR_RUNNER_CONSERVATIVE_RECOVERY_NO_AUTO_REDISPATCH });
+      return;
+    }
+
     const response: RunnerDispatchResponse = {
       ok: true,
       dispatchId: run.dispatchId,
@@ -954,6 +1224,11 @@ export class RemoteRunnerServer {
       return;
     }
 
+    if (run.journaled) {
+      this.sendJson(res, 409, { ok: false, code: ERR_RUNNER_CONSERVATIVE_RECOVERY_NO_AUTO_REDISPATCH });
+      return;
+    }
+
     const headerLastEventId = req.headers['last-event-id'];
     const queryAfterSeq = parsedUrl.searchParams.get('afterSeq');
     const rawAfter =
@@ -1019,16 +1294,7 @@ export class RemoteRunnerServer {
     res: ServerResponse,
   ): Promise<void> {
     const run = this.runs.get(dispatchId);
-    if (!run) {
-      this.sendJson(res, 404, {
-        ok: false,
-        code: ERR_RUNNER_DISPATCH_NOT_FOUND,
-        message: `Dispatch "${dispatchId}" not found on node "${this.nodeId}".`,
-      });
-      return;
-    }
-
-    let body: RunnerAbortRequest = {};
+    let body: RunnerAbortRequest & { detachedStopNodeId?: string } = {};
     if (rawBody.length > 0) {
       try {
         const parsed = JSON.parse(rawBody.toString('utf8'));
@@ -1045,6 +1311,24 @@ export class RemoteRunnerServer {
       }
     }
 
+    if (body.detachedStopNodeId !== undefined) {
+      if (!this.journal || body.detachedStopNodeId !== this.nodeId || !DISPATCH_ID_PATTERN.test(dispatchId) ||
+          typeof body.controlEpoch !== 'number' || !Number.isSafeInteger(body.controlEpoch) ||
+          body.controlEpoch < 0 || (run && (!run.journaled || body.controlEpoch < run.controlEpoch))) {
+        this.sendJson(res, 409, { ok: false, code: ERR_RUNNER_CONSERVATIVE_RECOVERY_NO_AUTO_REDISPATCH });
+        return;
+      }
+      // Commit the fence before deciding whether there is already a child to terminate.
+      this.journal.fenceStop(dispatchId, this.nodeId, body.controlEpoch);
+    }
+    if (!run) {
+      this.sendJson(res, 404, {
+        ok: false, code: ERR_RUNNER_DISPATCH_NOT_FOUND,
+        message: `Dispatch "${dispatchId}" not found on node "${this.nodeId}".`,
+      });
+      return;
+    }
+
     if (
       typeof body.controlEpoch === 'number' &&
       Number.isInteger(body.controlEpoch) &&
@@ -1059,6 +1343,10 @@ export class RemoteRunnerServer {
       gracePeriodMs: body.gracePeriodMs ?? run.gracePeriodMs,
     });
 
+    if (run.journalFailed) {
+      this.sendJson(res, 503, { ok: false, code: ERR_RUNNER_CONSERVATIVE_RECOVERY_NO_AUTO_REDISPATCH });
+      return;
+    }
     this.sendJson(res, 200, receipt);
   }
 

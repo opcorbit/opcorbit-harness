@@ -53,16 +53,15 @@ export function isValidPersistenceReceipt(
  *   if a caller supplies `approved_persisted` without a valid receipt, downgrade to
  *   `pending_verify` so green can never appear without verified persistence.
  */
+const recordedDecisionStates: readonly DecisionApprovalState[] = [
+  'approved_persisted', 'recorded_execution_pending', 'rejected', 'report_adopted', 'report_review_authorized', 'deferred',
+];
+
 export function resolveDecisionVisualState(
   state: DecisionApprovalState,
   receipt: DecisionPersistenceReceipt | null | undefined,
 ): DecisionApprovalState {
-  if (state === 'revoked') return 'revoked';
-  if (state === 'approved_persisted') {
-    return isValidPersistenceReceipt(receipt)
-      ? 'approved_persisted'
-      : 'pending_verify';
-  }
+  if (recordedDecisionStates.includes(state) && !isValidPersistenceReceipt(receipt)) return 'answer_pending';
   return state;
 }
 
@@ -81,80 +80,27 @@ export interface EvaluatedDecisionSubmission {
 export function evaluateDecisionSubmitResult(
   result: DecisionSubmitResult | null | undefined,
 ): EvaluatedDecisionSubmission {
-  if (!result || typeof result !== 'object') {
-    return {
-      nextState: 'read',
-      receipt: null,
-      errorMessage: '服务端未返回有效响应，审批未落库（禁止标记为已批准）。',
-      revokedReason: null,
-      shouldNotifyRevocation: false,
-    };
+  if (result?.ok && recordedDecisionStates.includes(result.state) && isValidPersistenceReceipt(result.receipt) &&
+      (result.httpStatus === undefined || (result.httpStatus >= 200 && result.httpStatus < 300))) {
+    return { nextState: result.state, receipt: result.receipt, errorMessage: null, revokedReason: null, shouldNotifyRevocation: false };
   }
-
-  if (!result.ok) {
-    const isRevoked =
-      result.revoked === true ||
-      result.httpStatus === 401 ||
-      result.code === 'UNAUTHENTICATED_CLEAR_SCREEN' ||
-      result.code === 'CONTROL_EPOCH_STALE' ||
-      result.code === 'REVOKED';
-
-    if (isRevoked) {
-      const reason =
-        result.revokedReason ||
-        result.message ||
-        '会话或授权已撤权失效（HTTP 401 / 控制纪元变更）。';
-      return {
-        nextState: 'revoked',
-        receipt: null,
-        errorMessage: reason,
-        revokedReason: reason,
-        shouldNotifyRevocation: true,
-      };
+  if (result && !result.ok) {
+    if (result.httpStatus === 401 || result.code === 'ACCESS_LOST' || result.code === 'UNAUTHENTICATED_CLEAR_SCREEN') {
+      return { nextState: 'access_lost', receipt: null, errorMessage: '查看权限已失效。', revokedReason: null, shouldNotifyRevocation: true };
     }
-
-    if (result.httpStatus === 409) {
-      return {
-        nextState: 'read',
-        receipt: null,
-        errorMessage:
-          result.message ||
-          '审批版本冲突或状态已变更（HTTP 409），服务端未落库，请刷新后重核。',
-        revokedReason: null,
-        shouldNotifyRevocation: false,
-      };
+    if (result.revoked || result.code === 'DECISION_REVOKED' || result.code === 'REVOKED' ||
+        result.code === 'CONTROL_EPOCH_STALE' || result.code === 'STALE_CONTROL_EPOCH') {
+      const reason = result.revokedReason ?? result.message;
+      return { nextState: 'revoked', receipt: null, errorMessage: reason, revokedReason: reason, shouldNotifyRevocation: false };
     }
-
-    return {
-      nextState: 'read',
-      receipt: null,
-      errorMessage:
-        result.message || '服务端拒绝或未能持久化审批，状态保持未批准。',
-      revokedReason: null,
-      shouldNotifyRevocation: false,
-    };
+    if (result.code === 'DECISION_PERMISSION_DENIED' || result.code === 'DOUBLE_CONFIRM_REQUIRED' ||
+        result.code === 'CONFLICT_PARAMS_OR_INVALIDATED') {
+      return { nextState: 'read', receipt: null, errorMessage: result.message, revokedReason: null, shouldNotifyRevocation: false };
+    }
   }
-
-  if (
-    result.state !== 'approved_persisted' ||
-    !isValidPersistenceReceipt(result.receipt)
-  ) {
-    return {
-      nextState: 'read',
-      receipt: null,
-      errorMessage:
-        '服务端响应缺少合法持久化回执（receiptId / persistedAt / serverVerified），严禁标记为已落库批准。',
-      revokedReason: null,
-      shouldNotifyRevocation: false,
-    };
-  }
-
   return {
-    nextState: 'approved_persisted',
-    receipt: result.receipt,
-    errorMessage: null,
-    revokedReason: null,
-    shouldNotifyRevocation: false,
+    nextState: 'answer_pending', receipt: null, errorMessage: '暂未取得可核对的答复，请查询原决定。',
+    revokedReason: null, shouldNotifyRevocation: false,
   };
 }
 

@@ -47,6 +47,8 @@ export type S2ErrorCode =
   | 'S2_STALE_SLOT_FENCE'
   | 'S2_AUTO_CHAIN_FORBIDDEN'
   | 'S2_HUMAN_APPROVAL_REQUIRED'
+  | 'S2_BATCH_EXECUTION_IN_PROGRESS'
+  | 'S2_BATCH_ALREADY_EXECUTED'
   | 'S2_OVERLAP_PROOF_FAILED'
   | 'S2_EMPTY_TASK_BATCH'
   | 'S2_BATCH_NOT_FOUND';
@@ -307,6 +309,7 @@ export interface S2ChecklistSubGraphBatch {
   approvedByActorId: string | null;
   approvedAt: string | null;
   approvalNote: string | null;
+  /** Terminal for approval and execution. Approval metadata remains for audit. */
   executed: boolean;
   executedRunId: string | null;
   executedAt: string | null;
@@ -593,6 +596,30 @@ export function partitionChecklistIntoSubGraphs(
   };
 }
 
+// Derived plans share untouched batch objects. Weak keys keep their claims
+// independent of same-ID batches and allow discarded batch objects to be collected.
+const checklistBatchClaims = new WeakMap<S2ChecklistSubGraphBatch, 'in_progress' | 'settled'>();
+
+function assertChecklistBatchAvailable(batch: S2ChecklistSubGraphBatch): void {
+  const claim = checklistBatchClaims.get(batch);
+  if (batch.executed || claim === 'settled') {
+    throw new S2DispatchError(
+      409,
+      'S2_BATCH_ALREADY_EXECUTED',
+      `Checklist batch "${batch.batchId}" has already executed`,
+      { batchId: batch.batchId, batchIndex: batch.batchIndex },
+    );
+  }
+  if (claim === 'in_progress') {
+    throw new S2DispatchError(
+      409,
+      'S2_BATCH_EXECUTION_IN_PROGRESS',
+      `Checklist batch "${batch.batchId}" is already running`,
+      { batchId: batch.batchId, batchIndex: batch.batchIndex },
+    );
+  }
+}
+
 /**
  * Grants explicit human approval to a SINGLE sub-graph batch (never auto-approves subsequent batches).
  */
@@ -617,6 +644,7 @@ export function approveChecklistSubGraphBatch(
       `Checklist batch "${params.batchId}" not found in plan "${plan.planId}"`,
     );
   }
+  assertChecklistBatchAvailable(target);
 
   const nowIso = new Date().toISOString();
   const nextBatches = plan.batches.map((b) =>
@@ -670,10 +698,15 @@ export function insertUrgentIntoChecklistPlan(
   const mergedPending = [normalizedUrgent, ...pendingItems];
   const nowIso = new Date().toISOString();
   const rebuiltPendingBatches: S2ChecklistSubGraphBatch[] = [];
+  const completedBatchIndexes = new Set(completedBatches.map((batch) => batch.batchIndex));
+  let batchIndex = 1;
 
   for (let offset = 0; offset < mergedPending.length; offset += S2_MAX_SUBGRAPH_NODES) {
     const chunk = mergedPending.slice(offset, offset + S2_MAX_SUBGRAPH_NODES);
-    const batchIndex = completedBatches.length + rebuiltPendingBatches.length + 1;
+    // An explicitly approved later batch can complete before an earlier one.
+    while (completedBatchIndexes.has(batchIndex)) {
+      batchIndex += 1;
+    }
     const batchId = `${plan.planId}_b${String(batchIndex).padStart(2, '0')}`;
     rebuiltPendingBatches.push({
       batchId,
@@ -694,6 +727,7 @@ export function insertUrgentIntoChecklistPlan(
       executedRunId: null,
       executedAt: null,
     });
+    batchIndex += 1;
   }
 
   const allBatches = [...completedBatches, ...rebuiltPendingBatches];
@@ -926,6 +960,23 @@ export class DualSlotS2Scheduler {
    * on revocation, quota breach, or execution fault while preserving slot fencing.
    */
   async executeSubGraph(input: S2RunInput): Promise<S2DualSlotRunReport> {
+    const inflightPromises = new Set<Promise<void>>();
+    try {
+      return await this.executeWithSlots(input, inflightPromises);
+    } catch (error) {
+      // A dispatch failure can occur after a slot starts. Keep the run pending
+      // until those slots settle so a caller can safely release its claim.
+      if (inflightPromises.size > 0) {
+        await Promise.allSettled(inflightPromises);
+      }
+      throw error;
+    }
+  }
+
+  private async executeWithSlots(
+    input: S2RunInput,
+    inflightPromises: Set<Promise<void>>,
+  ): Promise<S2DualSlotRunReport> {
     if (!Array.isArray(input.tasks) || input.tasks.length === 0) {
       throw new S2DispatchError(
         422,
@@ -969,7 +1020,6 @@ export class DualSlotS2Scheduler {
 
     const records: S2SlotExecutionRecord[] = [];
     const executionOrderNodeIds: string[] = [];
-    const inflightPromises = new Set<Promise<void>>();
     let peakObservedConcurrency = 0;
     let postDowngradeMaxConcurrency = 0;
     let totalSpentCents = input.quotaPolicy?.alreadySpentCents ?? 0;
@@ -1384,6 +1434,7 @@ export async function executeApprovedChecklistBatch(params: {
       `Checklist batch "${params.batchId}" not found in plan "${params.plan.planId}"`,
     );
   }
+  assertChecklistBatchAvailable(batch);
 
   if (batch.approvalStatus !== 'approved_for_single_batch' || !batch.approvedByActorId) {
     throw new S2HumanApprovalRequiredError(batch.batchId, batch.batchIndex);
@@ -1393,27 +1444,35 @@ export async function executeApprovedChecklistBatch(params: {
     throw new S2SubGraphLimitError(batch.nodeCount);
   }
 
-  const scheduler = new DualSlotS2Scheduler();
-  const runReport = await scheduler.executeSubGraph({
-    tenantId: params.plan.tenantId,
-    projectId: params.plan.projectId,
-    workGraphId: `${params.plan.workGraphId}:${batch.batchId}`,
-    policyEpoch: params.policyEpoch,
-    controlEpoch: params.controlEpoch,
-    quotaPolicy: params.quotaPolicy,
-    revocation: params.revocation,
-    defaultTaskDurationMs: params.taskDurationMs ?? 20,
-    tasks: batch.items.map((item) => ({
-      nodeId: item.itemId,
-      title: item.title,
-      readOnly: item.readOnly,
-      executionMode: item.executionMode,
-      sideEffectKind: 'none',
-      priority: item.priority,
-      estimatedCostCents: item.estimatedCostCents,
-      workDurationMs: params.taskDurationMs ?? 20,
-    })),
-  });
+  checklistBatchClaims.set(batch, 'in_progress');
+  let runReport: S2DualSlotRunReport;
+  try {
+    const scheduler = new DualSlotS2Scheduler();
+    runReport = await scheduler.executeSubGraph({
+      tenantId: params.plan.tenantId,
+      projectId: params.plan.projectId,
+      workGraphId: `${params.plan.workGraphId}:${batch.batchId}`,
+      policyEpoch: params.policyEpoch,
+      controlEpoch: params.controlEpoch,
+      quotaPolicy: params.quotaPolicy,
+      revocation: params.revocation,
+      defaultTaskDurationMs: params.taskDurationMs ?? 20,
+      tasks: batch.items.map((item) => ({
+        nodeId: item.itemId,
+        title: item.title,
+        readOnly: item.readOnly,
+        executionMode: item.executionMode,
+        sideEffectKind: 'none',
+        priority: item.priority,
+        estimatedCostCents: item.estimatedCostCents,
+        workDurationMs: params.taskDurationMs ?? 20,
+      })),
+    });
+  } catch (error) {
+    checklistBatchClaims.delete(batch);
+    throw error;
+  }
+  checklistBatchClaims.set(batch, 'settled');
 
   const nowIso = new Date().toISOString();
   // Strictly mark ONLY this single batch executed; NEVER mutate or auto-approve any other batch

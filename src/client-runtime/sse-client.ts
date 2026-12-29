@@ -60,6 +60,15 @@ export class SseCursorTracker {
   }
 
   syncAfterSnapshot(seq: number, cursor: string): void {
+    if (!Number.isSafeInteger(seq) || seq < 0 || typeof cursor !== 'string' || cursor.length === 0) {
+      return;
+    }
+
+    // A fresh generation can seed an empty snapshot at zero.
+    if (this.lastCursor !== null && seq <= this.lastSeq) {
+      return;
+    }
+
     this.lastSeq = seq;
     this.lastCursor = cursor;
   }

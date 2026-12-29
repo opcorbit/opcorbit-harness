@@ -260,6 +260,10 @@ export interface TodayFilterOptions {
   revoked: boolean;
 }
 
+function normalizeSearchQuery(query: string): string {
+  return query.trim().toLowerCase();
+}
+
 /**
  * Pure scoped search & filter (US-003, US-070, G05).
  * - Immediately returns [] when revoked so zero stale items remain on screen.
@@ -273,7 +277,7 @@ export function filterTodayDecisions(
     return [];
   }
 
-  const normalizedQuery = options.query.trim().toLowerCase();
+  const normalizedQuery = normalizeSearchQuery(options.query);
 
   return items.filter((item) => {
     if (
@@ -285,7 +289,7 @@ export function filterTodayDecisions(
 
     if (
       options.statusFilter !== 'all' &&
-      item.status !== options.statusFilter
+      (item.handledByPeer || item.status !== options.statusFilter)
     ) {
       return false;
     }
@@ -362,15 +366,15 @@ export function markDecisionHandledByPeer(
   items: PendingDecisionItem[],
   itemId: string,
 ): PendingDecisionItem[] {
-  return items.map((item) =>
-    item.id === itemId
-      ? {
-          ...item,
-          handledByPeer: true,
-          summary: `${item.summary}（已由同权限协作者先一步处理，当前仅保留只读记录）`,
-        }
-      : item,
-  );
+  return items.map((item) => {
+    if (item.id !== itemId || item.handledByPeer) return item;
+
+    return {
+      ...item,
+      handledByPeer: true,
+      summary: `${item.summary}（已由同权限协作者先一步处理，当前仅保留只读记录）`,
+    };
+  });
 }
 
 export function addRecentSearch(
@@ -379,8 +383,15 @@ export function addRecentSearch(
 ): string[] {
   const trimmed = nextQuery.trim();
   if (!trimmed) return existing;
-  const deduped = existing.filter((item) => item !== trimmed);
-  return [trimmed, ...deduped].slice(0, 5);
+
+  const recent = new Map<string, string>();
+  for (const query of [trimmed, ...existing]) {
+    const key = normalizeSearchQuery(query);
+    if (!key || recent.has(key)) continue;
+    recent.set(key, query.trim());
+    if (recent.size === 5) break;
+  }
+  return [...recent.values()];
 }
 
 export function clearRecentSearches(): string[] {

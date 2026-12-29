@@ -324,6 +324,71 @@ export function parseAgyUsageJson(
   return results;
 }
 
+type TextPercentMeaning = 'used' | 'remaining';
+
+function textPercentMeaning(label: string | undefined): TextPercentMeaning | undefined {
+  if (label === undefined) return undefined;
+  return label.toLowerCase() === 'used' ? 'used' : 'remaining';
+}
+
+function textPercentPrefix(gap: string): TextPercentMeaning | undefined {
+  return textPercentMeaning(gap.match(/\b(used|remaining|left)\s*[:=]?\s*$/i)?.[1]);
+}
+
+function textPercentSuffix(gap: string): TextPercentMeaning | undefined {
+  const match = gap.match(/^\s*(?:\(\s*(used|remaining|left)\s*\)|(used|remaining|left)\b(?!\s*[:=]))/i);
+  return textPercentMeaning(match?.[1] ?? match?.[2]);
+}
+
+function combineTextPercentMeanings(
+  before: TextPercentMeaning | undefined,
+  after: TextPercentMeaning | undefined,
+): TextPercentMeaning | 'unlabeled' | 'conflict' {
+  if (before && after && before !== after) return 'conflict';
+  return before ?? after ?? 'unlabeled';
+}
+
+function parseTextUsedPercent(line: string): number | null {
+  const [first, second, extra] = line.matchAll(/([+-]?(?:\d+(?:\.\d+)?|\.\d+))\s*%/g);
+  if (!first || extra) return null;
+
+  const firstValue = Number(first[1]);
+  if (!Number.isFinite(firstValue) || firstValue < 0) return null;
+
+  const firstStart = first.index ?? 0;
+  const firstEnd = firstStart + first[0].length;
+  const beforeFirst = textPercentPrefix(line.slice(0, firstStart));
+
+  if (!second) {
+    const meaning = combineTextPercentMeanings(beforeFirst, textPercentSuffix(line.slice(firstEnd)));
+    if (meaning === 'conflict') return null;
+    return clampPercent(meaning === 'remaining' ? 100 - firstValue : firstValue);
+  }
+
+  const secondValue = Number(second[1]);
+  if (firstValue > 100 || !(secondValue >= 0 && secondValue <= 100)) return null;
+  if (Math.abs(firstValue + secondValue - 100) > 1e-9) return null;
+
+  const secondStart = second.index ?? firstEnd;
+  const secondEnd = secondStart + second[0].length;
+  const between = line.slice(firstEnd, secondStart);
+  const afterSecond = textPercentSuffix(line.slice(secondEnd));
+
+  // A lone cue between the two values may attach to either one. Keep any
+  // independent cues on the outside before using it to fill a missing meaning.
+  const shared = textPercentMeaning(between.match(/^\s*(used|remaining|left)\s*$/i)?.[1]);
+  const firstMeaning = shared
+    ? beforeFirst ?? shared
+    : combineTextPercentMeanings(beforeFirst, textPercentSuffix(between));
+  const secondMeaning = shared
+    ? afterSecond ?? shared
+    : combineTextPercentMeanings(textPercentPrefix(between), afterSecond);
+
+  if (firstMeaning === 'used' && secondMeaning === 'remaining') return clampPercent(firstValue);
+  if (firstMeaning === 'remaining' && secondMeaning === 'used') return clampPercent(secondValue);
+  return null;
+}
+
 export interface ParsedAuxiliaryUsage {
   readonly buckets: readonly QuotaBucketReading[];
   readonly unsupportedReason: string | null;
@@ -485,15 +550,8 @@ function parseGenericCliUsage(
     .filter(Boolean);
 
   for (const line of lines) {
-    const pctMatch = line.match(/(\d+(?:\.\d+)?)\s*%/);
-    if (!pctMatch) continue;
-    const rawPct = Number.parseFloat(pctMatch[1] ?? '0');
-    const lineLower = line.toLowerCase();
-    const isRemaining =
-      lineLower.includes('remaining') || lineLower.includes('left');
-    const usedPercent = isRemaining
-      ? clampPercent(100 - rawPct)
-      : clampPercent(rawPct);
+    const usedPercent = parseTextUsedPercent(line);
+    if (usedPercent === null) continue;
     const remainingPercent = clampPercent(100 - usedPercent);
     const win = inferWindowKind(line);
     const isoMatch = line.match(/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z/);

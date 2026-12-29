@@ -17,6 +17,7 @@ import {
   parseIfMatchVersion,
   requireAuthContext,
   uniformNotFoundResponse,
+  type StoredIdempotencyRecord,
 } from '@/http';
 import {
   idempotencyKeyRequiredResponse,
@@ -24,6 +25,11 @@ import {
 } from '@/http/errors';
 
 export const dynamic = 'force-dynamic';
+
+type PatchReceipt = Pick<StoredIdempotencyRecord, 'status' | 'body'> & {
+  json: string;
+  headers: Headers;
+};
 
 const PatchReminderBodySchema = z.discriminatedUnion('action', [
   z.object({
@@ -312,7 +318,7 @@ export async function PATCH(
       nextResourceVersion = res.reminder.version;
     }
 
-    const response = apiSuccessResponse({
+    const draft = apiSuccessResponse({
       status: 200,
       requestId,
       operationId,
@@ -326,7 +332,19 @@ export async function PATCH(
       data: responseData,
     });
 
-    const clonedBody = (await response.clone().json()) as Record<string, unknown>;
+    // Buffer the formatted JSON and give the client a fresh, independent body.
+    const json = await draft.text();
+    const receipt: PatchReceipt = {
+      json,
+      body: JSON.parse(json) as PatchReceipt['body'],
+      status: draft.status,
+      headers: draft.headers,
+    };
+    const response = new NextResponse(receipt.json, {
+      status: receipt.status,
+      headers: receipt.headers,
+    });
+
     runtime.recordIdempotency({
       tenantId: actor.tenantId,
       actorId: actor.actorId,
@@ -334,8 +352,8 @@ export async function PATCH(
       idempotencyKey,
       operationId,
       paramsHash,
-      status: 200,
-      body: clonedBody,
+      status: receipt.status,
+      body: receipt.body,
       etagVersion: nextResourceVersion,
       createdAt: new Date().toISOString(),
     });

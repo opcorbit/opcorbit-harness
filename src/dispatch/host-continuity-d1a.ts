@@ -549,6 +549,9 @@ export function evaluateHostContinuity(
     recordedAt: checkedAt,
   };
 
+  const transitionHistory = structuredClone(options?.previousHistory ?? []);
+  transitionHistory.push(transition);
+
   return {
     continuityId,
     tenantId: input.tenantId,
@@ -581,7 +584,7 @@ export function evaluateHostContinuity(
     contractRecord,
     checkedAt,
     updatedAt: checkedAt,
-    transitionHistory: [...(options?.previousHistory ?? []), transition],
+    transitionHistory,
   };
 }
 
@@ -622,6 +625,7 @@ export function assertHostContinuityAvailable(
 /**
  * Tenant-scoped, versioned in-memory registry for D1a host continuity state.
  * Supports strict tenant isolation and optimistic concurrency (`expectedVersion`).
+ * Public methods return detached snapshots of registry-owned records.
  */
 export class HostContinuityRegistry {
   private readonly records = new Map<string, HostContinuityRecord>();
@@ -651,11 +655,13 @@ export class HostContinuityRegistry {
       if (topologyFilter && record.topology !== topologyFilter) continue;
       results.push(record);
     }
-    return results.sort((a, b) => a.continuityId.localeCompare(b.continuityId));
+    results.sort((a, b) => a.continuityId.localeCompare(b.continuityId));
+    return structuredClone(results);
   }
 
   getById(tenantId: string, continuityId: string): HostContinuityRecord | null {
-    return this.records.get(this.key(tenantId, continuityId)) ?? null;
+    const record = this.records.get(this.key(tenantId, continuityId));
+    return record ? structuredClone(record) : null;
   }
 
   registerOrEvaluate(
@@ -664,8 +670,8 @@ export class HostContinuityRegistry {
   ): HostContinuityRecord {
     const parsed = EvaluateHostContinuityInputSchema.parse(input);
     const existing = parsed.continuityId
-      ? this.getById(parsed.tenantId, parsed.continuityId)
-      : null;
+      ? this.records.get(this.key(parsed.tenantId, parsed.continuityId))
+      : undefined;
 
     if (expectedVersion !== undefined) {
       const currentVersion = existing
@@ -689,7 +695,7 @@ export class HostContinuityRegistry {
 
     this.records.set(this.key(record.tenantId, record.continuityId), record);
     this.bumpTenantCollectionVersion(record.tenantId);
-    return record;
+    return structuredClone(record);
   }
 
   update(
@@ -698,7 +704,7 @@ export class HostContinuityRegistry {
     patch: UpdateHostContinuityInput,
     expectedVersion: number,
   ): HostContinuityRecord | null {
-    const existing = this.getById(tenantId, continuityId);
+    const existing = this.records.get(this.key(tenantId, continuityId));
     if (!existing) {
       return null;
     }
@@ -755,7 +761,7 @@ export class HostContinuityRegistry {
 
     this.records.set(this.key(tenantId, continuityId), updated);
     this.bumpTenantCollectionVersion(tenantId);
-    return updated;
+    return structuredClone(updated);
   }
 
   reset(): void {

@@ -87,6 +87,25 @@ const MessagesPostBodySchema = z.union([
   SendTurnBodySchema,
 ]);
 
+async function preparePersistedSuccess<TData>(
+  params: Parameters<typeof apiSuccessResponse<TData>>[0] & {
+    etagVersion: number;
+  },
+) {
+  const response = apiSuccessResponse(params);
+  const { status, statusText, headers } = response;
+  // Use the validated, serialized envelope for both persistence and a fresh
+  // response body. The body consumed here never crosses the transaction.
+  const json = await response.text();
+  const body: Record<string, unknown> = JSON.parse(json);
+  return {
+    status,
+    etagVersion: params.etagVersion,
+    body,
+    toResponse: () => new NextResponse(json, { status, statusText, headers }),
+  };
+}
+
 /**
  * P1-10 + P1-11 + P1-12: Strictly sanitized error mapper using allowlisted error codes,
  * safe non-leaking messages, explicit correlation IDs (runId, auditEventId), and clear
@@ -750,7 +769,7 @@ export async function POST(
             return uniformNotFoundResponse(requestId);
           }
 
-          const response = apiSuccessResponse({
+          const success = await preparePersistedSuccess({
             requestId,
             operationId,
             etagVersion: result.thread.version,
@@ -770,7 +789,6 @@ export async function POST(
             },
           });
 
-          const cloned = (await response.clone().json()) as Record<string, unknown>;
           const idemRec = {
             tenantId: actor.tenantId,
             actorId: actor.actorId,
@@ -780,9 +798,9 @@ export async function POST(
             paramsHash,
             expectedVersion: ifMatch.version,
             outcomeStatus: 'completed' as const,
-            status: 200,
-            body: cloned,
-            etagVersion: result.thread.version,
+            status: success.status,
+            body: success.body,
+            etagVersion: success.etagVersion,
             createdAt: new Date().toISOString(),
           };
 
@@ -835,7 +853,7 @@ export async function POST(
             );
           }
           runtime.recordIdempotency(idemRec);
-          return response;
+          return success.toResponse();
         } catch (err) {
           runtime.conversations.restoreFullThreadSnapshot(id, fullSnapshot);
           const mapped = mapCorePersistenceErrorToResponse(
@@ -1628,7 +1646,7 @@ export async function POST(
           return uniformNotFoundResponse(requestId);
         }
 
-        const response = apiSuccessResponse({
+        const success = await preparePersistedSuccess({
           status: 201,
           requestId,
           operationId,
@@ -1648,7 +1666,6 @@ export async function POST(
           },
         });
 
-        const cloned = (await response.clone().json()) as Record<string, unknown>;
         const idemRec = {
           tenantId: actor.tenantId,
           actorId: actor.actorId,
@@ -1660,9 +1677,9 @@ export async function POST(
           outcomeStatus: 'completed' as const,
           runId: turn.receipt.runId,
           auditEventId: turn.auditEvent.auditEventId,
-          status: 201,
-          body: cloned,
-          etagVersion: turn.thread.version,
+          status: success.status,
+          body: success.body,
+          etagVersion: success.etagVersion,
           createdAt: new Date().toISOString(),
         };
 
@@ -1726,7 +1743,7 @@ export async function POST(
         );
         runtime.conversations.publishThread(turn.thread);
         runtime.recordIdempotency(idemRec);
-        return response;
+        return success.toResponse();
       } finally {
         await releaseJsonAdvisoryLock();
       }

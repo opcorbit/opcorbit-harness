@@ -5,9 +5,9 @@ import {
   INTERNAL_SELF_USE_NOTICE,
   type BusinessCommandEnvelope,
   type ExecutionMode,
-} from '@contracts/index';
-import * as schema from '@db/schema/index';
-import { and, eq } from 'drizzle-orm';
+} from '../../contracts/index';
+import * as schema from '../../db/schema/index';
+import { and, DrizzleQueryError, eq, sql } from 'drizzle-orm';
 import { drizzle, type NodePgDatabase } from 'drizzle-orm/node-postgres';
 import type { Pool, PoolClient } from 'pg';
 import {
@@ -101,6 +101,15 @@ export function computeParamsHash(params: unknown): string {
     .digest('hex');
 }
 
+export const PENDING_DISPATCH_EVENT_TYPE = 'dispatch.pending';
+
+export class PendingDispatchRequiredError extends Error {
+  constructor(operationId: string) {
+    super(`Required pending dispatch for operation "${operationId}" is missing or was not persisted.`);
+    this.name = 'PendingDispatchRequiredError';
+  }
+}
+
 export interface PendingDispatchIntent {
   dispatchId: string;
   kind: string;
@@ -149,10 +158,9 @@ export interface ExecuteAtomicCommandInput<
     tx: CommandTransactionDb,
     client: PoolClient,
   ) => Promise<CommandMutationResult<TReceipt>>;
-  /**
-   * Optional atomic hook to persist a pending dispatch record within the same
-   * database transaction before commit.
-   */
+  /** Formal assignments require an intent with dispatchId equal to the stable operationId. */
+  requirePendingDispatch?: true;
+  /** Additional transactional projection for callers with an existing dispatch store. */
   persistPendingDispatch?: (
     tx: CommandTransactionDb,
     client: PoolClient,
@@ -172,19 +180,11 @@ export interface ExecuteAtomicCommandOutput<
   pendingDispatch: PendingDispatchIntent | null;
 }
 
-function isPgUniqueViolation(err: unknown): boolean {
-  return (
-    typeof err === 'object' &&
-    err !== null &&
-    'code' in err &&
-    (err as { code?: unknown }).code === '23505'
-  );
-}
-
-function getPgConstraintName(err: unknown): string {
-  return typeof err === 'object' && err !== null && 'constraint' in err
-    ? String((err as { constraint?: unknown }).constraint ?? '')
-    : '';
+function getPgUniqueConstraint(error: unknown): string | undefined {
+  const cause = error instanceof DrizzleQueryError ? error.cause : error;
+  if (typeof cause === 'object' && cause !== null && 'code' in cause && cause.code === '23505' &&
+      'constraint' in cause && typeof cause.constraint === 'string') return cause.constraint;
+  return undefined;
 }
 
 function resolveAuditPolicyFields(executionMode: ExecutionMode): {
@@ -204,6 +204,22 @@ function resolveAuditPolicyFields(executionMode: ExecutionMode): {
     retryInterceptionSupported: true,
     externalCustomerDeliveryBlocked: false,
   };
+}
+
+async function assertPendingDispatchCommitted(
+  db: CommandTransactionDb,
+  envelope: BusinessCommandEnvelope,
+  operationId: string,
+): Promise<void> {
+  const [pending] = await db.select({ id: schema.auditEvents.id }).from(schema.auditEvents).where(and(
+    eq(schema.auditEvents.tenantId, envelope.tenantId),
+    eq(schema.auditEvents.actorId, envelope.actorId),
+    eq(schema.auditEvents.eventType, PENDING_DISPATCH_EVENT_TYPE),
+    sql`${schema.auditEvents.payload}->>'operationId' = ${operationId}`,
+    sql`${schema.auditEvents.payload}->>'scope' = ${envelope.scope}`,
+    sql`${schema.auditEvents.payload}->'dispatch'->>'dispatchId' = ${operationId}`,
+  )).limit(1);
+  if (!pending) throw new PendingDispatchRequiredError(operationId);
 }
 
 /**
@@ -284,6 +300,7 @@ export async function executeAtomicCommand<
       }
 
       // Identical idempotencyKey + paramsHash: at-most-once replay of stored receipt
+      if (input.requirePendingDispatch) await assertPendingDispatchCommitted(tx, envelope, stored.operationId);
       await client.query('COMMIT');
       inTransaction = false;
       return {
@@ -325,6 +342,9 @@ export async function executeAtomicCommand<
     const mutation = await input.mutate(tx, client);
     const responseStatus = mutation.responseStatus ?? 200;
     const pendingDispatch = mutation.pendingDispatch ?? null;
+    if (input.requirePendingDispatch && pendingDispatch?.dispatchId !== envelope.operationId) {
+      throw new PendingDispatchRequiredError(envelope.operationId);
+    }
 
     // 6. Persist command_idempotency receipt snapshot atomically
     const idempotencyRowId = `cmd_${crypto.randomBytes(12).toString('hex')}`;
@@ -342,21 +362,22 @@ export async function executeAtomicCommand<
       responseSnapshot: mutation.receipt,
     });
 
-    // 7. Persist immutable audit_events entry inside the SAME transaction
-    await tx.insert(schema.auditEvents).values({
-      id: auditEventId,
+    const auditContext = {
       tenantId: envelope.tenantId,
       actorId: envelope.actorId,
-      eventType: `command.${envelope.intent}`,
       resourceType: input.resourceType,
       resourceId: input.resourceId,
       executionMode: input.executionMode,
-      internalSelfUseNotice: auditPolicy.internalSelfUseNotice,
-      retryInterceptionSupported: auditPolicy.retryInterceptionSupported,
-      externalCustomerDeliveryBlocked:
-        auditPolicy.externalCustomerDeliveryBlocked,
+      ...auditPolicy,
       policyEpoch: input.policyEpoch,
       controlEpoch: input.controlEpoch,
+    };
+
+    // 7. Persist immutable audit_events entry inside the SAME transaction
+    await tx.insert(schema.auditEvents).values({
+      ...auditContext,
+      id: auditEventId,
+      eventType: `command.${envelope.intent}`,
       payload: {
         idempotencyKey: envelope.idempotencyKey,
         operationId: envelope.operationId,
@@ -368,9 +389,23 @@ export async function executeAtomicCommand<
       },
     });
 
-    // 8. Persist optional pending dispatch intent inside the SAME transaction
-    if (pendingDispatch && input.persistPendingDispatch) {
-      await input.persistPendingDispatch(tx, client, pendingDispatch);
+    // 8. An append-only pending record is the durable handoff to the scheduler.
+    // Its insert must succeed on this transaction's client before exposing the receipt.
+    if (pendingDispatch) {
+      const pendingId = `aud_${crypto.randomBytes(12).toString('hex')}`;
+      const [written] = await tx.insert(schema.auditEvents).values({
+        ...auditContext,
+        id: pendingId,
+        eventType: PENDING_DISPATCH_EVENT_TYPE,
+        payload: {
+          operationId: envelope.operationId,
+          idempotencyKey: envelope.idempotencyKey,
+          scope: envelope.scope,
+          dispatch: pendingDispatch,
+        },
+      }).returning({ id: schema.auditEvents.id });
+      if (written?.id !== pendingId) throw new PendingDispatchRequiredError(envelope.operationId);
+      await input.persistPendingDispatch?.(tx, client, pendingDispatch);
     }
 
     // 9. Final synchronous pre-commit C01 revocation fence (fail-closed)
@@ -405,49 +440,43 @@ export async function executeAtomicCommand<
       inTransaction = false;
     }
 
-    // Handle concurrent duplicate race cleanly via unique constraint inspection
-    if (isPgUniqueViolation(err)) {
-      const constraint = getPgConstraintName(err);
-      if (constraint === 'command_idempotency_tenant_key_uidx') {
-        const db = drizzle(client, { schema });
-        const winner = await db
-          .select()
-          .from(schema.commandIdempotency)
-          .where(
-            and(
-              eq(schema.commandIdempotency.tenantId, envelope.tenantId),
-              eq(schema.commandIdempotency.actorId, envelope.actorId),
-              eq(schema.commandIdempotency.scope, envelope.scope),
-              eq(
-                schema.commandIdempotency.idempotencyKey,
-                envelope.idempotencyKey,
-              ),
-            ),
-          )
-          .limit(1);
-        if (winner.length > 0) {
-          const stored = winner[0]!;
-          if (stored.paramsHash !== envelope.paramsHash) {
-            throw new IdempotencyConflictError({
-              idempotencyKey: envelope.idempotencyKey,
-              expectedParamsHash: stored.paramsHash,
-              providedParamsHash: envelope.paramsHash,
-            });
-          }
-          return {
-            idempotentReplay: true,
-            status: stored.responseStatus,
-            operationId: stored.operationId,
-            idempotencyKey: stored.idempotencyKey,
-            receipt: stored.responseSnapshot as TReceipt,
-            auditEventId: null,
-            pendingDispatch: null,
-          };
+    // Either unique index can be the first to report a concurrent replay.
+    const constraint = getPgUniqueConstraint(err);
+    if (constraint === 'command_idempotency_tenant_key_uidx' ||
+        constraint === 'command_idempotency_operation_uidx') {
+      const db = drizzle(client, { schema });
+      const [winner] = await db
+        .select()
+        .from(schema.commandIdempotency)
+        .where(
+          and(
+            eq(schema.commandIdempotency.tenantId, envelope.tenantId),
+            eq(schema.commandIdempotency.actorId, envelope.actorId),
+            eq(schema.commandIdempotency.scope, envelope.scope),
+            eq(schema.commandIdempotency.idempotencyKey, envelope.idempotencyKey),
+          ),
+        )
+        .limit(1);
+      if (winner) {
+        if (winner.paramsHash !== envelope.paramsHash) {
+          throw new IdempotencyConflictError({
+            idempotencyKey: envelope.idempotencyKey,
+            expectedParamsHash: winner.paramsHash,
+            providedParamsHash: envelope.paramsHash,
+          });
         }
+        if (input.requirePendingDispatch) await assertPendingDispatchCommitted(db, envelope, winner.operationId);
+        return {
+          idempotentReplay: true,
+          status: winner.responseStatus,
+          operationId: winner.operationId,
+          idempotencyKey: winner.idempotencyKey,
+          receipt: winner.responseSnapshot as TReceipt,
+          auditEventId: null,
+          pendingDispatch: null,
+        };
       }
-      if (constraint === 'command_idempotency_operation_uidx') {
-        throw new OperationIdConflictError(envelope.operationId);
-      }
+      if (constraint === 'command_idempotency_operation_uidx') throw new OperationIdConflictError(envelope.operationId);
     }
 
     throw err;

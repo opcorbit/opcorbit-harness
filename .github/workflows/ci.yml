@@ -1,0 +1,72 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main, integration/harness-r1-r9]
+  push:
+    branches: [main, integration/harness-r1-r9, 'feat/**', 'proto/**']
+
+permissions: { contents: read }
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    env:
+      NODE_OPTIONS: --max-old-space-size=4096
+      DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/opcorbit_ci
+      IP01_TEST_DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/opcorbit_ci
+      DATABASE_URL_TEST: postgresql://postgres:postgres@127.0.0.1:5432/opcorbit_harness_test
+      CONTROL_DATABASE_URL_TEST: postgresql://postgres:postgres@127.0.0.1:5432/opcorbit_harness_test
+      K1_REQUIRE_PG: '1'
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: opcorbit_ci
+          POSTGRES_INITDB_ARGS: --auth-local=scram-sha-256 --auth-host=scram-sha-256
+        ports:
+          - '5432:5432'
+        options: >-
+          --health-cmd "pg_isready -U postgres -d opcorbit_ci"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: '10.33.3'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'pnpm'
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm exec playwright install --with-deps --only-shell chromium
+      - name: Initialize PostgreSQL test databases
+        env:
+          POSTGRES_CONTAINER: ${{ job.services.postgres.id }}
+          PGPASSWORD: postgres
+        run: |
+          docker exec -e PGPASSWORD "$POSTGRES_CONTAINER" psql -X -v ON_ERROR_STOP=1 -U postgres -d opcorbit_ci -c 'CREATE DATABASE opcorbit_harness_test'
+          for database in opcorbit_ci opcorbit_harness_test; do
+            for migration in db/migrations/*.sql; do
+              docker exec -i -e PGPASSWORD "$POSTGRES_CONTAINER" psql -X -v ON_ERROR_STOP=1 -U postgres -d "$database" < "$migration"
+            done
+          done
+      - run: pnpm run check:docs
+      - run: pnpm run verify:commercial-isolation
+      - run: pnpm run typecheck
+      - run: pnpm run typecheck:commercial
+      - run: pnpm run test:contracts
+      - run: pnpm exec vitest run
+      - run: pnpm --filter '@opcorbit/plane1-*' --workspace-concurrency=1 run test
+      - run: pnpm --filter '@opcorbit/plane1-*' --workspace-concurrency=1 run typecheck
+      - name: Check Engineering OS
+        if: ${{ hashFiles('scripts/check-engineering-os.mjs') != '' }}
+        run: node scripts/check-engineering-os.mjs

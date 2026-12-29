@@ -1,6 +1,7 @@
 'use client';
 
 import Link from 'next/link';
+import { useSearchParams } from 'next/navigation';
 import {
   useCallback,
   useEffect,
@@ -61,6 +62,7 @@ import {
   submitSupplementBuyerEvidence,
   type ApprovalStageConfirmation,
   type ClientFailure,
+  type ServerDeliverablesSnapshot,
 } from './approval-client';
 import {
   buildCanonicalThreeFieldJson,
@@ -118,7 +120,406 @@ const STATUS_TONE_MAP: Record<
   invalidated: 'bad',
 };
 
-export function DeliverablesWorkspace({
+interface ArrivalTarget {
+  opportunityId: string;
+  evidenceVersion: number;
+}
+
+type ArrivalQuery =
+  | { kind: 'unscoped' | 'pending' | 'invalid' }
+  | { kind: 'target'; target: ArrivalTarget };
+
+type ArrivalSource =
+  | { kind: 'rehearsal'; opportunities: DeliverableOpportunityView[] }
+  | { kind: 'live'; snapshot: ServerDeliverablesSnapshot };
+
+const ARRIVAL_MESSAGES = {
+  pending: '正在切换或同步当前交付来源，请稍候。',
+  invalid: '交付定位参数无效。链接须各包含一个商机编号和正整数依据版本。',
+  unavailable: '商机不存在或当前身份无权访问。',
+  ambiguous: '当前来源中的商机匹配不唯一，请返回商机查证。',
+  wrongVersion: '依据版本已变更，请返回商机查证重新打开当前版本。',
+  failed: '交付来源访问失败，未能核实当前交付信息。',
+} as const;
+
+interface ReleaseFieldValues {
+  serviceName: string;
+  requiredInputsText: string;
+  deliverableScope: string;
+}
+
+type ArrivalProjection =
+  | { kind: 'blocked'; reason: keyof typeof ARRIVAL_MESSAGES }
+  | {
+      kind: 'ready';
+      opportunity: DeliverableOpportunityView;
+      fields: ReleaseFieldValues;
+      drafts: DeliverableDraftView[];
+      executionMode: ExecutionMode | null;
+    };
+
+function parseArrivalQuery(
+  search: Pick<URLSearchParams, 'getAll'> | null,
+): ArrivalQuery {
+  if (!search) return { kind: 'pending' };
+
+  const ids = search.getAll('opportunityId');
+  const versions = search.getAll('evidenceVersion');
+  if (ids.length === 0 && versions.length === 0) return { kind: 'unscoped' };
+
+  const [opportunityId] = ids;
+  const [rawVersion] = versions;
+  if (
+    ids.length !== 1 ||
+    versions.length !== 1 ||
+    !opportunityId ||
+    opportunityId !== opportunityId.trim() ||
+    !rawVersion ||
+    !/^\d+$/.test(rawVersion)
+  ) {
+    return { kind: 'invalid' };
+  }
+
+  const evidenceVersion = Number(rawVersion);
+  if (!Number.isSafeInteger(evidenceVersion) || evidenceVersion <= 0) {
+    return { kind: 'invalid' };
+  }
+
+  return { kind: 'target', target: { opportunityId, evidenceVersion } };
+}
+
+function compareDrafts(a: DeliverableDraftView, b: DeliverableDraftView) {
+  return a.version - b.version || a.updatedAt.localeCompare(b.updatedAt);
+}
+
+function projectArrival(
+  target: ArrivalTarget,
+  source: ArrivalSource,
+): ArrivalProjection {
+  const opportunities =
+    source.kind === 'live' ? source.snapshot.opportunities : source.opportunities;
+  const matching = opportunities.filter(
+    (opp) => opp.opportunityId === target.opportunityId,
+  );
+  const [opportunity] = matching;
+  if (
+    !opportunity ||
+    (source.kind === 'live' &&
+      matching.some(
+        (opp) => !source.snapshot.actor.allowedProjectIds.includes(opp.projectId),
+      ))
+  ) {
+    return { kind: 'blocked', reason: 'unavailable' };
+  }
+  if (matching.length !== 1) return { kind: 'blocked', reason: 'ambiguous' };
+  if (opportunity.evidenceVersion !== target.evidenceVersion) {
+    return { kind: 'blocked', reason: 'wrongVersion' };
+  }
+
+  if (source.kind === 'rehearsal') {
+    return {
+      kind: 'ready',
+      opportunity,
+      fields: {
+        serviceName: opportunity.defaultServiceName,
+        requiredInputsText: opportunity.defaultRequiredInputs.join('\n'),
+        deliverableScope: opportunity.defaultDeliverableScope,
+      },
+      drafts: [],
+      executionMode: null,
+    };
+  }
+
+  const matchesEvidence = (record: ArrivalTarget & { projectId: string }) =>
+    record.opportunityId === opportunity.opportunityId &&
+    record.projectId === opportunity.projectId &&
+    record.evidenceVersion === target.evidenceVersion;
+  const releases = source.snapshot.releases.filter(
+    (release) =>
+      release.tenantId === source.snapshot.actor.tenantId && matchesEvidence(release),
+  );
+  const release =
+    releases.find((item) => item.status === 'active') ?? releases.at(-1);
+
+  return {
+    kind: 'ready',
+    opportunity,
+    fields: {
+      // The snapshot's default fields may come from a release on an earlier evidence version.
+      serviceName: release?.serviceName ?? `${opportunity.title} · 内部核对服务`,
+      requiredInputsText: (
+        release?.requiredInputs ?? ['脱敏台账摘要', '范围核对清单']
+      ).join('\n'),
+      deliverableScope:
+        release?.deliverableScope ?? '内部品牌单页草稿（仅限内部审阅）',
+    },
+    drafts: source.snapshot.drafts.filter(matchesEvidence).sort(compareDrafts),
+    executionMode: source.snapshot.executionMode,
+  };
+}
+
+export function DeliverablesWorkspace(props: DeliverablesWorkspaceProps) {
+  const query = parseArrivalQuery(useSearchParams());
+  // Keep session loss blocked for the lifetime of this page.
+  const [hasSeenLiveSession, setHasSeenLiveSession] = useState(
+    Boolean(props.hasLiveSession),
+  );
+  if (props.hasLiveSession && !hasSeenLiveSession) setHasSeenLiveSession(true);
+
+  if (query.kind === 'unscoped') return <DeliverablesWorkbench {...props} />;
+  if (query.kind !== 'target') {
+    return <ArrivalView arrival={{ kind: 'blocked', reason: query.kind }} />;
+  }
+
+  const { target } = query;
+  const targetKey = JSON.stringify([target.opportunityId, target.evidenceVersion]);
+  if (props.hasLiveSession) {
+    return <LiveArrival key={targetKey} target={target} />;
+  }
+  if (hasSeenLiveSession) {
+    return <ArrivalView arrival={{ kind: 'blocked', reason: 'unavailable' }} />;
+  }
+
+  const arrival = projectArrival(target, {
+    kind: 'rehearsal',
+    opportunities: props.initialModel.opportunities,
+  });
+  return <ArrivalView key={targetKey} arrival={arrival} />;
+}
+
+function LiveArrival({ target }: { target: ArrivalTarget }) {
+  const { opportunityId, evidenceVersion } = target;
+  const [arrival, setArrival] = useState<ArrivalProjection>({
+    kind: 'blocked',
+    reason: 'pending',
+  });
+  const [startingGeneration] = useState(() => defaultScopedCache.generation);
+
+  useEffect(() => {
+    let current = true;
+    const revoke = () => {
+      current = false;
+      setArrival({ kind: 'blocked', reason: 'unavailable' });
+    };
+    const unsubscribe = defaultScopedCache.subscribeRevocation(revoke);
+
+    async function loadArrival() {
+      try {
+        const result = await fetchDeliverablesServerSnapshot({
+          fetchImpl: (input, init) => fetch(input, { ...init, cache: 'no-store' }),
+        });
+        if (!current) return;
+        if (result.ok) {
+          setArrival(
+            projectArrival(
+              { opportunityId, evidenceVersion },
+              { kind: 'live', snapshot: result.data },
+            ),
+          );
+        } else if (result.clearClientCache || result.kind === 'revoked') {
+          defaultScopedCache.clearAllOnRevocation();
+        } else {
+          setArrival({
+            kind: 'blocked',
+            reason: result.kind === 'forbidden' ? 'unavailable' : 'failed',
+          });
+        }
+      } catch {
+        if (current) setArrival({ kind: 'blocked', reason: 'failed' });
+      }
+    }
+
+    if (defaultScopedCache.generation === startingGeneration) {
+      void loadArrival();
+    } else {
+      revoke();
+    }
+    return () => {
+      current = false;
+      unsubscribe();
+    };
+  }, [opportunityId, evidenceVersion, startingGeneration]);
+
+  return <ArrivalView arrival={arrival} />;
+}
+
+function ArrivalView({ arrival }: { arrival: ArrivalProjection }) {
+  const [selectedDraftId, setSelectedDraftId] = useState<string | null>(null);
+  if (arrival.kind === 'blocked') {
+    const pending = arrival.reason === 'pending';
+    return (
+      <main className={styles.workspaceBody} data-testid="deliverables-page">
+        <section
+          className={`${styles.statusCallout} ${pending ? styles.calloutInfo : styles.calloutBad}`}
+          role={pending ? 'status' : 'alert'}
+        >
+          <h1>{pending ? '正在定位交付件' : '交付定位已阻断'}</h1>
+          <p>{ARRIVAL_MESSAGES[arrival.reason]}</p>
+          <Link href="/opportunities" className="btn">
+            返回商机查证
+          </Link>
+        </section>
+      </main>
+    );
+  }
+
+  const { opportunity, fields, drafts, executionMode } = arrival;
+  const draft =
+    drafts.find((item) => item.draftId === selectedDraftId) ?? drafts.at(-1);
+  return (
+    <main className={styles.workspaceBody} data-testid="deliverables-page">
+      <div className={styles.sectionHeader}>
+        <div>
+          <h1>{opportunity.title}</h1>
+          <p>依据版本 v{opportunity.evidenceVersion} · 只读定位</p>
+        </div>
+        <div className={styles.actionRow}>
+          <Link href="/opportunities" className="btn">
+            返回商机查证
+          </Link>
+          <Link href="/deliverables" className="btn">
+            交付件工作台
+          </Link>
+        </div>
+      </div>
+      {executionMode ? (
+        <InternalSelfUseBanner executionMode={executionMode} />
+      ) : (
+        <div
+          className={`${styles.statusCallout} ${styles.calloutInfo}`}
+          role="status"
+        >
+          离线合成演练，仅供查看示例。
+        </div>
+      )}
+      <section
+        className={styles.sectionCard}
+        aria-labelledby="arrival-release-heading"
+      >
+        <h2 id="arrival-release-heading">素材放行审批单</h2>
+        <ReleaseFields values={fields} />
+      </section>
+      <section
+        className={styles.sectionCard}
+        aria-labelledby="arrival-draft-heading"
+      >
+        <h2 id="arrival-draft-heading">品牌单页预览</h2>
+        <DraftVersionStrip
+          drafts={drafts}
+          activeDraftId={draft?.draftId}
+          onSelect={setSelectedDraftId}
+        />
+        {draft ? (
+          <>
+            <Badge tone={STATUS_TONE_MAP[draft.status]}>
+              v{draft.version} · {STATUS_LABEL_MAP[draft.status]}
+            </Badge>
+            <DraftPreview draft={draft} />
+          </>
+        ) : (
+          <p className={`${styles.statusCallout} ${styles.calloutInfo}`}>
+            当前依据版本暂无已同步的品牌单页草稿。
+          </p>
+        )}
+      </section>
+    </main>
+  );
+}
+
+function ReleaseFields({
+  values,
+  onChange,
+}: {
+  values: ReleaseFieldValues;
+  onChange?: Record<keyof ReleaseFieldValues, (value: string) => void>;
+}) {
+  return (
+    <div className={styles.formGrid}>
+      <label className={styles.fieldLabel}>
+        <span>1. 服务名称</span>
+        <input
+          className={styles.textInput}
+          value={values.serviceName}
+          readOnly={!onChange}
+          onChange={(e) => onChange?.serviceName(e.target.value)}
+        />
+      </label>
+      <label className={styles.fieldLabel}>
+        <span>3. 交付范围边界</span>
+        <input
+          className={styles.textInput}
+          value={values.deliverableScope}
+          readOnly={!onChange}
+          onChange={(e) => onChange?.deliverableScope(e.target.value)}
+        />
+      </label>
+      <label className={`${styles.fieldLabel} ${styles.fieldFull}`}>
+        <span>2. 所需输入清单（每行一项脱敏材料）</span>
+        <textarea
+          className={styles.textArea}
+          value={values.requiredInputsText}
+          readOnly={!onChange}
+          onChange={(e) => onChange?.requiredInputsText(e.target.value)}
+        />
+      </label>
+    </div>
+  );
+}
+
+function DraftVersionStrip({
+  drafts,
+  activeDraftId,
+  onSelect,
+}: {
+  drafts: DeliverableDraftView[];
+  activeDraftId: string | undefined;
+  onSelect: (draftId: string) => void;
+}) {
+  if (drafts.length < 2) return null;
+  return (
+    <div className={styles.draftVersionStrip} aria-label="服务端稿件版本切换">
+      <small>已落库草稿版本：</small>
+      {drafts.map((draft) => (
+        <Button
+          key={draft.draftId}
+          variant={draft.draftId === activeDraftId ? 'primary' : 'default'}
+          data-testid={`draft-select-${draft.draftId}`}
+          onClick={() => onSelect(draft.draftId)}
+        >
+          v{draft.version} · {STATUS_LABEL_MAP[draft.status]}
+        </Button>
+      ))}
+    </div>
+  );
+}
+
+function DraftPreview({ draft }: { draft: DeliverableDraftView }) {
+  return (
+    <div
+      className={styles.onePagerFrame}
+      data-testid="active-draft-card"
+      data-draft-id={draft.draftId}
+      data-draft-status={draft.status}
+      data-draft-version={draft.version}
+    >
+      <div className="between wrap">
+        <h3>{draft.title}</h3>
+        <Badge tone="bad">禁止外发（仅内部签收）</Badge>
+      </div>
+      {draft.sections.map((section) => (
+        <div key={section.sectionKey} className={styles.onePagerSection}>
+          <strong>{section.heading}</strong>
+          <pre className={styles.preBlock}>{section.bodyMarkdown}</pre>
+        </div>
+      ))}
+      <small className={styles.digestCode}>
+        草稿编号：{draft.draftId} · 渲染摘要：{draft.renderedSha256}
+      </small>
+    </div>
+  );
+}
+
+function DeliverablesWorkbench({
   initialModel,
   hasLiveSession = false,
 }: DeliverablesWorkspaceProps) {
@@ -250,10 +651,7 @@ export function DeliverablesWorkspace({
     () =>
       allServerDrafts
         .filter((d) => d.opportunityId === currentOpp.opportunityId)
-        .sort(
-          (a, b) =>
-            a.version - b.version || a.updatedAt.localeCompare(b.updatedAt),
-        ),
+        .sort(compareDrafts),
     [allServerDrafts, currentOpp.opportunityId],
   );
 
@@ -1330,32 +1728,14 @@ export function DeliverablesWorkspace({
                     </div>
                   )}
 
-                  <div className={styles.formGrid}>
-                    <label className={styles.fieldLabel}>
-                      <span>1. 服务名称</span>
-                      <input
-                        className={styles.textInput}
-                        value={serviceName}
-                        onChange={(e) => setServiceName(e.target.value)}
-                      />
-                    </label>
-                    <label className={styles.fieldLabel}>
-                      <span>3. 交付范围边界</span>
-                      <input
-                        className={styles.textInput}
-                        value={deliverableScope}
-                        onChange={(e) => setDeliverableScope(e.target.value)}
-                      />
-                    </label>
-                    <label className={`${styles.fieldLabel} ${styles.fieldFull}`}>
-                      <span>2. 所需输入清单（每行一项脱敏材料）</span>
-                      <textarea
-                        className={styles.textArea}
-                        value={requiredInputsText}
-                        onChange={(e) => setRequiredInputsText(e.target.value)}
-                      />
-                    </label>
-                  </div>
+                  <ReleaseFields
+                    values={{ serviceName, requiredInputsText, deliverableScope }}
+                    onChange={{
+                      serviceName: setServiceName,
+                      requiredInputsText: setRequiredInputsText,
+                      deliverableScope: setDeliverableScope,
+                    }}
+                  />
 
                   <div className={styles.checklistGrid}>
                     <label className={styles.checklistRow}>
@@ -1525,28 +1905,11 @@ export function DeliverablesWorkspace({
                     )}
                   </div>
 
-                  {draftHistory.length > 1 && (
-                    <div
-                      className={styles.draftVersionStrip}
-                      aria-label="服务端稿件版本切换"
-                    >
-                      <small>已落库草稿版本：</small>
-                      {draftHistory.map((d) => (
-                        <Button
-                          key={d.draftId}
-                          variant={
-                            d.draftId === activeDraft?.draftId
-                              ? 'primary'
-                              : 'default'
-                          }
-                          data-testid={`draft-select-${d.draftId}`}
-                          onClick={() => setSelectedDraftId(d.draftId)}
-                        >
-                          v{d.version} · {STATUS_LABEL_MAP[d.status]}
-                        </Button>
-                      ))}
-                    </div>
-                  )}
+                  <DraftVersionStrip
+                    drafts={draftHistory}
+                    activeDraftId={activeDraft?.draftId}
+                    onSelect={setSelectedDraftId}
+                  />
 
                   {!activeDraft ? (
                     <div
@@ -1556,33 +1919,7 @@ export function DeliverablesWorkspace({
                     </div>
                   ) : (
                     <>
-                      <div
-                        className={styles.onePagerFrame}
-                        data-testid="active-draft-card"
-                        data-draft-id={activeDraft.draftId}
-                        data-draft-status={activeDraft.status}
-                        data-draft-version={activeDraft.version}
-                      >
-                        <div className="between wrap">
-                          <h3>{activeDraft.title}</h3>
-                          <Badge tone="bad">禁止外发（仅内部签收）</Badge>
-                        </div>
-                        {activeDraft.sections.map((sec) => (
-                          <div
-                            key={sec.sectionKey}
-                            className={styles.onePagerSection}
-                          >
-                            <strong>{sec.heading}</strong>
-                            <pre className={styles.preBlock}>
-                              {sec.bodyMarkdown}
-                            </pre>
-                          </div>
-                        ))}
-                        <small className={styles.digestCode}>
-                          草稿编号：{activeDraft.draftId} · 渲染摘要：
-                          {activeDraft.renderedSha256}
-                        </small>
-                      </div>
+                      <DraftPreview draft={activeDraft} />
 
                       {/* Persisted Server Approval Receipt Card (ONLY when server confirmed approved_internal_only with real serverReceipt.receiptId) */}
                       {activeDraft.status === 'approved_internal_only' && (

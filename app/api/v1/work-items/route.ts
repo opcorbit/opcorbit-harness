@@ -19,6 +19,7 @@ import {
   requireAuthContext,
   uniformNotFoundResponse,
   idempotencyKeyRequiredResponse,
+  type StoredIdempotencyRecord,
 } from '@/http';
 
 export const dynamic = 'force-dynamic';
@@ -32,6 +33,21 @@ const CreateWorkItemBodySchema = z.object({
   allowRecursion: z.boolean().optional(),
   nodes: z.array(WorkNodeSchema),
 });
+
+type PreparedWorkItemReceipt = Readonly<{
+  status: 201;
+  headers: Headers;
+  body: string;
+}>;
+
+async function prepareWorkItemReceipt(
+  params: Omit<Parameters<typeof apiSuccessResponse>[0], 'status'>,
+): Promise<PreparedWorkItemReceipt> {
+  const status = 201;
+  const response = apiSuccessResponse({ ...params, status });
+  // Keep the wire JSON from the shared formatter. The caller gets a fresh body stream.
+  return { status, headers: response.headers, body: await response.text() };
+}
 
 export async function GET(request: Request) {
   const requestId = createRequestId(request);
@@ -164,8 +180,7 @@ export async function POST(request: Request) {
 
     runtime.saveWorkGraph(managed, 'work.changed');
 
-    const response = apiSuccessResponse({
-      status: 201,
+    const receipt = await prepareWorkItemReceipt({
       requestId,
       operationId,
       etagVersion: managed.graph.graphRev,
@@ -184,23 +199,23 @@ export async function POST(request: Request) {
       },
     });
 
-    if (idempotencyKey) {
-      const clonedBody = (await response.clone().json()) as Record<string, unknown>;
-      runtime.recordIdempotency({
-        tenantId: actor.tenantId,
-        actorId: actor.actorId,
-        scope,
-        idempotencyKey,
-        operationId,
-        paramsHash,
-        status: 201,
-        body: clonedBody,
-        etagVersion: managed.graph.graphRev,
-        createdAt: new Date().toISOString(),
-      });
-    }
+    runtime.recordIdempotency({
+      tenantId: actor.tenantId,
+      actorId: actor.actorId,
+      scope,
+      idempotencyKey,
+      operationId,
+      paramsHash,
+      status: receipt.status,
+      body: JSON.parse(receipt.body) as StoredIdempotencyRecord['body'],
+      etagVersion: managed.graph.graphRev,
+      createdAt: new Date().toISOString(),
+    });
 
-    return response;
+    return new NextResponse(receipt.body, {
+      status: receipt.status,
+      headers: receipt.headers,
+    });
   } catch (err) {
     if (err instanceof WorkGraphError) {
       return apiErrorResponse({

@@ -1,4 +1,6 @@
+import { z } from 'zod';
 import { SseEventFrameSchema, type SseEventFrame } from '@contracts/http-sse';
+import { EpochSchema } from '@contracts/identity';
 import { defaultScopedCache, type ScopedCacheStore } from './scoped-cache';
 import { SseCursorTracker } from './sse-client';
 
@@ -50,6 +52,24 @@ export interface AuthoritativeSnapshotReloadResult {
   controlEpoch: number;
   revoked?: boolean;
 }
+
+const SnapshotDataSchema = z.object({
+  seq: z.int().positive(),
+  cursor: z.string().refine((cursor) => cursor.trim().length > 0),
+  // Validate every own string key before the resource versions are applied.
+  resourceVersions: z.preprocess(
+    (value) => {
+      if (value === null || typeof value !== 'object') return undefined;
+      const prototype = Object.getPrototypeOf(value);
+      if (prototype !== null && prototype !== Object.prototype) return undefined;
+      return Object.entries(value);
+    },
+    z.array(z.tuple([z.string(), z.int().nonnegative()])),
+  ),
+  policyEpoch: EpochSchema,
+  controlEpoch: EpochSchema,
+  revoked: z.literal(false).optional(),
+});
 
 export type OfflineSseProcessOutcome =
   | {
@@ -123,6 +143,9 @@ export interface ScreenClearEvent {
 
 type ScreenClearListener = (event: ScreenClearEvent) => void;
 
+// The entry identifies one registration even when its public record changes.
+type PendingOperationEntry = { record: PendingOperationRecord };
+
 export class OfflineSyncController {
   private networkState: NetworkConnectivityState = 'online';
   private identity: ActiveIdentityScope;
@@ -131,7 +154,7 @@ export class OfflineSyncController {
   private readonly appliedResourceVersions = new Map<string, number>();
   private readonly pendingByOperationId = new Map<
     string,
-    PendingOperationRecord
+    PendingOperationEntry
   >();
   private readonly pendingByResourceIntent = new Map<string, string>();
   private readonly committedDecisions = new Map<
@@ -174,12 +197,12 @@ export class OfflineSyncController {
     // When disconnecting while operations are in-flight, mark them unknown_pending_reconcile
     // so reconnect MUST query original operationId receipts before creating new actions.
     if (next !== 'online') {
-      for (const [opId, record] of this.pendingByOperationId.entries()) {
-        if (record.status === 'pending') {
-          this.pendingByOperationId.set(opId, {
-            ...record,
+      for (const entry of this.pendingByOperationId.values()) {
+        if (entry.record.status === 'pending') {
+          entry.record = {
+            ...entry.record,
             status: 'unknown_pending_reconcile',
-          });
+          };
         }
       }
     }
@@ -206,7 +229,7 @@ export class OfflineSyncController {
   }
 
   listPendingOperations(): PendingOperationRecord[] {
-    return Array.from(this.pendingByOperationId.values());
+    return Array.from(this.pendingByOperationId.values(), ({ record }) => record);
   }
 
   getAppliedResourceVersion(resourceId: string): number | undefined {
@@ -326,10 +349,27 @@ export class OfflineSyncController {
         );
       }
 
-      const snapshot = await this.snapshotLoader();
-      this.fullSnapshotReloadCount += 1;
+      const generation = this.screenClearCount;
+      const staleOutcome = {
+        kind: 'deduplicated_or_late',
+        reason: 'duplicate_or_stale_seq',
+        seq: outcome.receivedSeq,
+        resourceId: parsedFrame.resourceId,
+        gapDetected: false,
+        fullSnapshotReloaded: false,
+      } as const;
+      let loaded: AuthoritativeSnapshotReloadResult;
+      try {
+        loaded = await this.snapshotLoader();
+      } catch (error) {
+        if (generation !== this.screenClearCount) return staleOutcome;
+        throw error;
+      }
 
-      if (snapshot.revoked) {
+      if (generation !== this.screenClearCount) return staleOutcome;
+      // Honor active-scope revocation even when the snapshot data is unusable.
+      if (loaded?.revoked === true) {
+        this.fullSnapshotReloadCount += 1;
         this.clearScreenAndWipeCache('snapshot_revoked');
         return {
           kind: 'revoked_screen_cleared',
@@ -338,11 +378,18 @@ export class OfflineSyncController {
         };
       }
 
-      for (const [resId, ver] of Object.entries(snapshot.resourceVersions)) {
+      const parsedSnapshot = SnapshotDataSchema.safeParse(loaded);
+      if (!parsedSnapshot.success || parsedSnapshot.data.seq <= this.sseTracker.currentSeq) {
+        return staleOutcome;
+      }
+
+      const snapshot = parsedSnapshot.data;
+      for (const [resId, ver] of snapshot.resourceVersions) {
         const existing = this.appliedResourceVersions.get(resId) ?? 0;
         this.appliedResourceVersions.set(resId, Math.max(existing, ver));
       }
       this.sseTracker.syncAfterSnapshot(snapshot.seq, snapshot.cursor);
+      this.fullSnapshotReloadCount += 1;
 
       return {
         kind: 'gap_reloaded_snapshot',
@@ -419,7 +466,7 @@ export class OfflineSyncController {
       };
     }
 
-    const existingSameOp = this.pendingByOperationId.get(input.operationId);
+    const existingSameOp = this.pendingByOperationId.get(input.operationId)?.record;
     if (existingSameOp) {
       if (existingSameOp.paramsHash !== input.paramsHash) {
         return {
@@ -466,7 +513,7 @@ export class OfflineSyncController {
       createdAt: now.toISOString(),
     };
 
-    this.pendingByOperationId.set(record.operationId, record);
+    this.pendingByOperationId.set(record.operationId, { record });
     this.pendingByResourceIntent.set(riKey, record.operationId);
 
     return {
@@ -495,13 +542,43 @@ export class OfflineSyncController {
     const stillPendingUnknown: PendingOperationRecord[] = [];
     const clearedRejectedOrNotFound: string[] = [];
 
-    for (const record of Array.from(this.pendingByOperationId.values())) {
-      const receipt = await queryReceipt(record.operationId);
-      const riKey = this.resourceIntentKey(record.resourceId, record.intent);
+    const generation = this.screenClearCount;
+    for (const [operationId, entry] of Array.from(this.pendingByOperationId)) {
+      if (this.pendingByOperationId.get(operationId) !== entry) continue;
 
+      let receipt: ReconciledOperationReceipt;
+      try {
+        receipt = await queryReceipt(operationId);
+      } catch (error) {
+        if (generation !== this.screenClearCount) break;
+        throw error;
+      }
+
+      if (generation !== this.screenClearCount) break;
+      if (
+        receipt.operationId !== operationId ||
+        this.pendingByOperationId.get(operationId) !== entry
+      ) {
+        continue;
+      }
+
+      const { record } = entry;
+      if (receipt.status === 'still_pending_unknown') {
+        entry.record = {
+          ...record,
+          status: 'unknown_pending_reconcile',
+          reservedCents:
+            receipt.reservedCentsPreserved ?? record.reservedCents,
+        };
+        stillPendingUnknown.push(entry.record);
+        continue;
+      }
+
+      this.pendingByOperationId.delete(operationId);
+      this.pendingByResourceIntent.delete(
+        this.resourceIntentKey(record.resourceId, record.intent),
+      );
       if (receipt.status === 'committed') {
-        this.pendingByOperationId.delete(record.operationId);
-        this.pendingByResourceIntent.delete(riKey);
         const committedVersion =
           receipt.committedVersion ?? record.ifMatchVersion + 1;
         const prevVersion =
@@ -511,26 +588,20 @@ export class OfflineSyncController {
           Math.max(prevVersion, committedVersion),
         );
         if (receipt.decisionId) {
-          this.committedDecisions.set(record.operationId, {
+          this.committedDecisions.set(operationId, {
             decisionId: receipt.decisionId,
             committedVersion,
           });
         }
         committed.push(receipt);
-      } else if (receipt.status === 'still_pending_unknown') {
-        const updated: PendingOperationRecord = {
-          ...record,
-          status: 'unknown_pending_reconcile',
-          reservedCents:
-            receipt.reservedCentsPreserved ?? record.reservedCents,
-        };
-        this.pendingByOperationId.set(record.operationId, updated);
-        stillPendingUnknown.push(updated);
       } else {
-        this.pendingByOperationId.delete(record.operationId);
-        this.pendingByResourceIntent.delete(riKey);
-        clearedRejectedOrNotFound.push(record.operationId);
+        clearedRejectedOrNotFound.push(operationId);
       }
+    }
+
+    // An interrupted batch must not publish results collected before the clear.
+    if (generation !== this.screenClearCount) {
+      return { committed: [], stillPendingUnknown: [], clearedRejectedOrNotFound: [] };
     }
 
     return { committed, stillPendingUnknown, clearedRejectedOrNotFound };

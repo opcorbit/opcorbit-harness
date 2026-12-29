@@ -95,6 +95,7 @@ export class MobilePushDispatcher {
   private readonly revokedEpochByActor = new Map<string, number>();
   private readonly revokedEpochByTenant = new Map<string, number>();
   private readonly dedupeCache = new Map<string, number>();
+  private readonly inFlightDedupeKeys = new Set<string>();
   private readonly lastCategoryDeliveryAt = new Map<string, number>();
 
   private readonly dedupeWindowMs: number;
@@ -353,6 +354,7 @@ export class MobilePushDispatcher {
     const redactedCopy = LOCK_SCREEN_REDACTED_COPY[event.type];
 
     for (const token of candidateTokens) {
+      const isCurrentRegistration = this.tokensByDevice.get(token.deviceId) === token;
       const revokedFloor = this.getEffectiveRevokedEpoch({
         tenantId: token.tenantId,
         actorId: token.actorId,
@@ -361,22 +363,27 @@ export class MobilePushDispatcher {
 
       // Enforce C01 revocation & stale-epoch rejection before sending
       if (token.controlEpoch < revokedFloor || token.controlEpoch < event.controlEpoch) {
-        this.tokensByDevice.delete(token.deviceId);
+        if (isCurrentRegistration) this.tokensByDevice.delete(token.deviceId);
         skippedRevokedCount += 1;
         continue;
       }
+      // An earlier send in this fanout may have yielded during token replacement.
+      if (!isCurrentRegistration) continue;
 
-      // Idempotent deduplication per (deviceId, idempotencyKey)
-      const dedupeKey = `${token.deviceId}::${baseIdempotencyKey}`;
+      const deviceScope = [token.tenantId, token.actorId, token.deviceId];
+      const dedupeKey = JSON.stringify([...deviceScope, baseIdempotencyKey]);
       const existingExpiry = this.dedupeCache.get(dedupeKey);
-      if (existingExpiry !== undefined && existingExpiry > nowMs) {
+      if (
+        this.inFlightDedupeKeys.has(dedupeKey) ||
+        (existingExpiry !== undefined && existingExpiry > nowMs)
+      ) {
         deduplicatedDeviceIds.push(token.deviceId);
         continue;
       }
 
       // Optional anti-spam rate limiting per (deviceId, category)
+      const rateKey = JSON.stringify([...deviceScope, event.type]);
       if (this.minIntervalPerCategoryMs > 0) {
-        const rateKey = `${token.deviceId}::${event.type}`;
         const lastSentAt = this.lastCategoryDeliveryAt.get(rateKey);
         if (
           lastSentAt !== undefined &&
@@ -431,24 +438,29 @@ export class MobilePushDispatcher {
         },
       };
 
-      const receipt = await transport.send(payload);
-      const record: PushDeliveryRecord = {
-        deviceId: token.deviceId,
-        tokenId: token.tokenId,
-        provider: token.provider,
-        deepLink: route.deepLink,
-        receipt,
-      };
+      this.inFlightDedupeKeys.add(dedupeKey);
+      try {
+        const receipt = await transport.send(payload);
+        const record: PushDeliveryRecord = {
+          deviceId: token.deviceId,
+          tokenId: token.tokenId,
+          provider: token.provider,
+          deepLink: route.deepLink,
+          receipt,
+        };
 
-      if (receipt.ok) {
-        this.dedupeCache.set(dedupeKey, nowMs + this.dedupeWindowMs);
-        this.lastCategoryDeliveryAt.set(`${token.deviceId}::${event.type}`, nowMs);
-        delivered.push(record);
-      } else {
-        if (receipt.tokenInvalidated) {
-          this.tokensByDevice.delete(token.deviceId);
+        if (receipt.ok) {
+          this.dedupeCache.set(dedupeKey, nowMs + this.dedupeWindowMs);
+          this.lastCategoryDeliveryAt.set(rateKey, nowMs);
+          delivered.push(record);
+        } else {
+          if (receipt.tokenInvalidated && this.tokensByDevice.get(token.deviceId) === token) {
+            this.tokensByDevice.delete(token.deviceId);
+          }
+          failed.push(record);
         }
-        failed.push(record);
+      } finally {
+        this.inFlightDedupeKeys.delete(dedupeKey);
       }
     }
 

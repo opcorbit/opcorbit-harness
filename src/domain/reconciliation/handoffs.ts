@@ -69,18 +69,33 @@ function sanitizeCarryItems(items: HandoffCarryItem[]): DualTargetHandoffLedgerR
   };
 }
 
+const returnCoverage = Symbol('returnCoverage');
+type LedgerWithReturnCoverage = DualTargetHandoffLedgerRecord & {
+  [returnCoverage]?: ReadonlyMap<number, readonly string[]>;
+};
+
 function buildAlignmentMatrix(
   alignedUsIds: string[],
   targets: TargetDispatchLedgerEntry[],
   returns: DualTargetHandoffLedgerRecord['returns'],
-  coveredUsByHandoff: Map<string, Set<string>>,
+  coverageByReturnIndex: ReadonlyMap<number, readonly string[]>,
   currentSourceVersion: number,
 ): UsAlignmentRow[] {
-  const validReturnByHandoff = new Map<string, boolean>();
-  for (const ret of returns) {
-    if (ret.unlocksGate && ret.returnedForSourceVersion === currentSourceVersion) {
-      validReturnByHandoff.set(ret.handoffId, true);
+  const coveredUsByHandoff = new Map<string, Set<string>>();
+  for (const [index, ret] of returns.entries()) {
+    const coveredUsIds = coverageByReturnIndex.get(index);
+    if (
+      !ret.unlocksGate ||
+      ret.returnedForSourceVersion !== currentSourceVersion ||
+      coveredUsIds === undefined
+    ) {
+      continue;
     }
+    const coveredSet = coveredUsByHandoff.get(ret.handoffId) ?? new Set<string>();
+    for (const usId of coveredUsIds) {
+      coveredSet.add(usId);
+    }
+    coveredUsByHandoff.set(ret.handoffId, coveredSet);
   }
 
   return alignedUsIds.map((usId) => {
@@ -89,11 +104,7 @@ function buildAlignmentMatrix(
     let allVersionMatched = true;
 
     for (const target of targets) {
-      const hasValidReturn = validReturnByHandoff.get(target.handoffId) === true;
-      const coveredSet = coveredUsByHandoff.get(target.handoffId);
-      const explicitCover = coveredSet ? coveredSet.has(usId) : false;
-
-      if (hasValidReturn && (!coveredSet || coveredSet.size === 0 || explicitCover)) {
+      if (coveredUsByHandoff.get(target.handoffId)?.has(usId)) {
         coveredByTargets.push(target.targetRoleLabel);
       } else {
         pendingTargets.push(target.targetRoleLabel);
@@ -303,6 +314,14 @@ export function recordDualTargetReturn(
     returnedAt,
   });
 
+  // Match coverage by receipt position because repeated submissions can share a returnId.
+  // The service's public structured clones omit this non-enumerable symbol.
+  const coverageByReturnIndex = new Map((ledger as LedgerWithReturnCoverage)[returnCoverage]);
+  coverageByReturnIndex.set(
+    nextLedger.returns.length,
+    input.coveredUsIds.length === 0 ? [...nextLedger.alignedUsIds] : input.coveredUsIds,
+  );
+  Object.defineProperty(nextLedger, returnCoverage, { value: coverageByReturnIndex });
   nextLedger.returns.push(handoffReturn);
   targetEntry.receipt = HandoffReceiptSchema.parse({
     ...targetEntry.receipt,
@@ -322,22 +341,11 @@ export function recordDualTargetReturn(
     });
   }
 
-  const coveredUsByHandoff = new Map<string, Set<string>>();
-  for (const existing of nextLedger.returns) {
-    if (existing.unlocksGate) {
-      const set = coveredUsByHandoff.get(existing.handoffId) ?? new Set<string>();
-      if (existing.returnId === handoffReturn.returnId) {
-        for (const us of input.coveredUsIds) set.add(us);
-      }
-      coveredUsByHandoff.set(existing.handoffId, set);
-    }
-  }
-
   nextLedger.alignmentMatrix = buildAlignmentMatrix(
     nextLedger.alignedUsIds,
     nextLedger.targets,
     nextLedger.returns,
-    coveredUsByHandoff,
+    coverageByReturnIndex,
     nextLedger.sourceVersion,
   );
 

@@ -1,6 +1,6 @@
 'use client';
 
-import { useState } from 'react';
+import { useId, useState } from 'react';
 import Link from 'next/link';
 import {
   ArrowRight,
@@ -13,6 +13,21 @@ import {
   Sun,
 } from 'lucide-react';
 import { Badge, Button, Card } from '@/ui/harness';
+import {
+  ADHOC_ALERT,
+  describeBriefDecision,
+  formatBusinessDate,
+  INITIAL_BRIEF_DAY,
+  MORNING_ITEMS,
+  nextBusinessDate,
+  projectCarryover,
+  SIGNAL_TODO_ID,
+  updateBriefDays,
+  type BriefAction,
+  type BriefDay,
+  type BriefDecision,
+  type BriefItem,
+} from './dailyBriefPreview';
 
 export interface DailyBriefPanelProps {
   businessDate?: string;
@@ -24,32 +39,6 @@ interface PanelSourceState {
   label: string;
   syncState: 'synced' | 'pending_sync' | 'revoked';
   syncedAt: string | null;
-}
-
-interface PanelBriefItem {
-  itemId: string;
-  title: string;
-  categoryLabel: string;
-  tone: 'info' | 'warn' | 'bad' | 'good';
-  summary: string;
-  deepLinkHref: string;
-  decisionStatus:
-    | 'pending'
-    | 'prioritized'
-    | 'deferred'
-    | 'signed_off'
-    | 'awaiting_evidence'
-    | 'unresolved_alert';
-  deferredUntilDate?: string;
-  ownerLabel?: string;
-  isAdhoc?: boolean;
-}
-
-interface PanelCalendarConflict {
-  conflictId: string;
-  titleA: string;
-  titleB: string;
-  windowLabel: string;
 }
 
 const INITIAL_SOURCES: PanelSourceState[] = [
@@ -73,192 +62,162 @@ const INITIAL_SOURCES: PanelSourceState[] = [
   },
 ];
 
-const INITIAL_MORNING_ITEMS: PanelBriefItem[] = [
-  {
-    itemId: 'opp-alpha-evidence',
-    title: '华东智造商机补证与证据核验',
-    categoryLabel: '待补证据',
-    tone: 'warn',
-    summary: '客户验收条款摘录已更新，待确认是否纳入放行清单。',
-    deepLinkHref: '/opportunities/opp_alpha_001',
-    decisionStatus: 'pending',
-    ownerLabel: '张总',
-  },
-  {
-    itemId: 'cost-reconcile',
-    title: '月度回执对账与未知费用封顶复核',
-    categoryLabel: '待核费用',
-    tone: 'info',
-    summary: '存在一笔待核回执，需确认是否人工结案并保留差异单。',
-    deepLinkHref: '/usage',
-    decisionStatus: 'pending',
-    ownerLabel: '林财务',
-  },
-  {
-    itemId: 'release-gate',
-    title: '03→04 品牌一页纸内部放行复核',
-    categoryLabel: '待拍板',
-    tone: 'good',
-    summary: '两项前置核验已齐备，等待今日拍板顺序确认。',
-    deepLinkHref: '/deliverables',
-    decisionStatus: 'pending',
-    ownerLabel: '王经理',
-  },
-];
-
-const CALENDAR_CONFLICT_FIXTURE: PanelCalendarConflict = {
-  conflictId: 'calconf_morning_overlap',
+const CALENDAR_CONFLICT = {
   titleA: '客户交付方案内部评审',
   titleB: '华东商机复盘例会',
   windowLabel: '10:30 - 11:00',
 };
 
+const actionStyle = { minHeight: 44, maxWidth: '100%' };
+
+function EvidenceLink({ href }: { href: string }) {
+  return (
+    <Link href={href} prefetch={false} className="btn" style={actionStyle}>
+      <span>查看原事项与依据</span>
+      <ArrowRight size={14} aria-hidden="true" />
+    </Link>
+  );
+}
+
+function BriefItemRow({
+  item,
+  morning,
+  evening,
+  isEvening,
+  canDefer,
+  dispatch,
+}: {
+  item: BriefItem;
+  morning?: BriefDecision;
+  evening?: BriefDecision;
+  isEvening: boolean;
+  canDefer: boolean;
+  dispatch: (action: BriefAction) => void;
+}) {
+  const itemId = item.itemId;
+  const ownerId = useId();
+  const [ownerDraft, setOwnerDraft] = useState<string>();
+  const owner = ownerDraft ?? (evening?.status === 'awaiting_evidence' ? evening.owner : item.ownerLabel);
+  const unverifiedCost = item.kind === 'unreconciled_cost';
+
+  return (
+    <article className="rowbox" data-testid={`daily-item-${itemId}`}>
+      <div style={{ display: 'grid', gap: 8 }}>
+        <div className="h wrap" style={{ gap: 6 }}>
+          <Badge tone={item.tone}>{item.categoryLabel}</Badge>
+          <Badge tone={morning?.status === 'deferred' ? 'warn' : 'info'}>
+            晨报：{describeBriefDecision(morning)}
+          </Badge>
+          {isEvening && (
+            <Badge tone={evening?.status === 'signed_off' ? 'good' : 'info'}>
+              夜报：{describeBriefDecision(evening)}
+            </Badge>
+          )}
+        </div>
+        <h3 style={{ fontSize: 15 }}>{item.title}</h3>
+        <p style={{ fontSize: 13 }}>{item.summary}</p>
+        <div className="h wrap" style={{ gap: 8 }}>
+          <EvidenceLink href={item.deepLinkHref} />
+          {isEvening ? (
+            <Button
+              disabled={unverifiedCost}
+              style={actionStyle}
+              onClick={() => dispatch({ type: 'sign_off', itemId })}
+            >
+              签收完成
+            </Button>
+          ) : (
+            <Button style={actionStyle} onClick={() => dispatch({ type: 'prioritize', itemId })}>
+              今日优先处理
+            </Button>
+          )}
+          <Button
+            disabled={!canDefer}
+            style={actionStyle}
+            onClick={() => dispatch({ type: 'defer', itemId })}
+          >
+            延至明日
+          </Button>
+        </div>
+        {isEvening && (
+          <>
+            {unverifiedCost && <small>费用仍待核对，将继续列入次日承接。</small>}
+            <form
+              style={{ display: 'grid', gap: 6 }}
+              onSubmit={(event) => {
+                event.preventDefault();
+                dispatch({ type: 'await_evidence', itemId, owner });
+                setOwnerDraft(undefined);
+              }}
+            >
+              <label htmlFor={ownerId}>补证负责人</label>
+              <div className="h wrap" style={{ gap: 8 }}>
+                <input
+                  id={ownerId}
+                  required
+                  value={owner}
+                  onChange={(event) => setOwnerDraft(event.currentTarget.value)}
+                  style={{
+                    ...actionStyle,
+                    flex: '1 1 9rem',
+                    minWidth: 0,
+                    border: '1px solid var(--stroke)',
+                    borderRadius: 9,
+                    padding: '8px 10px',
+                    fontSize: 16,
+                  }}
+                />
+                <Button type="submit" disabled={!owner.trim()} style={actionStyle}>
+                  待补证
+                </Button>
+              </div>
+            </form>
+          </>
+        )}
+      </div>
+    </article>
+  );
+}
+
 export function DailyBriefPanel({
-  businessDate = '2026-12-28',
+  businessDate,
   timezone = 'Asia/Shanghai',
 }: DailyBriefPanelProps) {
-  const [briefVersion, setBriefVersion] = useState<number>(1);
-  const [activePeriod, setActivePeriod] = useState<'morning' | 'evening'>('morning');
-  const [sources, setSources] = useState<PanelSourceState[]>(INITIAL_SOURCES);
-  const [items, setItems] = useState<PanelBriefItem[]>(INITIAL_MORNING_ITEMS);
-  const [calendarConflicts, setCalendarConflicts] = useState<PanelCalendarConflict[]>(
-    [],
+  const date = businessDate ?? formatBusinessDate(new Date(), timezone);
+  const tomorrow = nextBusinessDate(date);
+  const [days, setDays] = useState<ReadonlyMap<string, BriefDay>>(() => new Map());
+  const day = days.get(date) ?? INITIAL_BRIEF_DAY;
+  const { eveningGenerated } = day;
+  const dispatch = (action: BriefAction) => setDays((previous) => updateBriefDays(previous, date, action));
+
+  const sources = INITIAL_SOURCES.map((source) =>
+    source.sourceId === 'src_calendar_synthetic' && day.calendarSynced
+      ? { ...source, syncState: 'synced' as const, syncedAt: '08:42' }
+      : source,
   );
-  const [signalConvertedTodoId, setSignalConvertedTodoId] = useState<string | null>(
-    null,
-  );
-  const [eveningGenerated, setEveningGenerated] = useState<boolean>(false);
-  const [statusNotice, setStatusNotice] = useState<string>(
-    '昨日夜报仅作只读参考，未顶替今日晨报。所有核对均需手动触发，无后台自动派发。',
-  );
-
-  const pendingSources = sources.filter((s) => s.syncState === 'pending_sync');
-  const isPartialReady = pendingSources.length > 0;
-
-  const handleSyncCalendarRefresh = () => {
-    setSources((prev) =>
-      prev.map((s) =>
-        s.sourceId === 'src_calendar_synthetic'
-          ? { ...s, syncState: 'synced', syncedAt: '08:42' }
-          : s,
-      ),
-    );
-    setCalendarConflicts([CALENDAR_CONFLICT_FIXTURE]);
-    setBriefVersion((v) => v + 1);
-    setStatusNotice(
-      '合成日历已补齐并刷新同一天晨报：检测到 1 组时段冲突，未修改任何外部日历，也未代发会议邀请。',
-    );
-  };
-
-  const handlePrioritizeItem = (itemId: string) => {
-    setItems((prev) =>
-      prev.map((item) =>
-        item.itemId === itemId
-          ? { ...item, decisionStatus: 'prioritized' }
-          : item,
-      ),
-    );
-    setBriefVersion((v) => v + 1);
-    setStatusNotice('已记录优先处理决定（仅对当前版本生效，无自动审批或外部写入）。');
-  };
-
-  const handleDeferItem = (itemId: string) => {
-    setItems((prev) =>
-      prev.map((item) =>
-        item.itemId === itemId
-          ? {
-              ...item,
-              decisionStatus: 'deferred',
-              deferredUntilDate: '2026-12-29',
-            }
-          : item,
-      ),
-    );
-    setBriefVersion((v) => v + 1);
-    setStatusNotice('已明确延期至 2026-12-29，将在次日晨报唯一承接，不产生重复工作项。');
-  };
-
-  const handleConvertSignalOnce = () => {
-    if (signalConvertedTodoId) {
-      setStatusNotice(
-        `同源信号已对应唯一待办 ${signalConvertedTodoId}，重复点击不会重复建单。`,
-      );
-      return;
-    }
-    const createdId = 'todo_signal_supplier_quote';
-    setSignalConvertedTodoId(createdId);
-    setStatusNotice(
-      `已将新信号转为唯一待办（${createdId}），未触发自动派发。`,
-    );
-  };
-
-  const handleGenerateEveningBrief = () => {
-    setActivePeriod('evening');
-    setEveningGenerated(true);
-    setItems((prev) => {
-      const updated = prev.map((item, idx) => {
-        if (idx === 0) {
-          return { ...item, decisionStatus: 'signed_off' as const };
-        }
-        if (idx === 1) {
-          return {
-            ...item,
-            decisionStatus: 'awaiting_evidence' as const,
-            ownerLabel: '林财务',
-          };
-        }
-        return {
-          ...item,
-          decisionStatus: 'deferred' as const,
-          deferredUntilDate: '2026-12-29',
-        };
-      });
-      const hasAdhoc = updated.some((i) => i.itemId === 'adhoc-alert');
-      if (hasAdhoc) return updated;
-      return [
-        ...updated,
-        {
-          itemId: 'adhoc-alert',
-          title: '晚间临时告警：沙箱工作节点延迟升高',
-          categoryLabel: '临时告警',
-          tone: 'bad',
-          summary: '独立保留处理状态，未结案前跨日不会自动消失。',
-          deepLinkHref: '/inbox',
-          decisionStatus: 'unresolved_alert',
-          ownerLabel: '值守负责人',
-          isAdhoc: true,
-        },
-      ];
-    });
-    setStatusNotice(
-      '已手动生成今日夜报并完成早晚对照：原三项与晚间新增临时告警分列，次日仅承接仍需处理事项（0 重复建单）。',
-    );
-  };
-
-  const originalItems = items.filter((i) => !i.isAdhoc);
-  const adhocItems = items.filter((i) => i.isAdhoc);
-  const carryoverItems = items.filter((i) => i.decisionStatus !== 'signed_off');
+  const isPartialReady = sources.some((source) => source.syncState === 'pending_sync');
+  const carryoverItems = projectCarryover(day, date);
 
   return (
     <div
       data-testid="daily-brief-panel"
-      style={{ display: 'grid', gap: 16, minWidth: 0 }}
+      style={{ display: 'grid', gap: 16, minWidth: 0, overflowWrap: 'anywhere' }}
     >
       <Card
-        title={activePeriod === 'morning' ? '今日晨报（手动只读核对）' : '今日夜报与早晚对照'}
-        subtitle={`${businessDate} · ${timezone} · v${briefVersion}`}
+        title={eveningGenerated ? '今日夜报与早晚对照' : '今日晨报（手动核对）'}
+        subtitle={`${date} · ${timezone} · v${day.version}`}
         pretty
       >
         <div className="h wrap" style={{ gap: 8, marginBottom: 12 }}>
           <Badge tone="good">
             <ShieldCheck size={13} aria-hidden="true" />
-            <span>仅手动只读核对 · 零后台定时派发</span>
+            <span>合成数据 · 本地预览</span>
           </Badge>
           <Badge tone={isPartialReady ? 'warn' : 'info'}>
-            {activePeriod === 'morning' ? (
-              <Sun size={13} aria-hidden="true" />
-            ) : (
+            {eveningGenerated ? (
               <Moon size={13} aria-hidden="true" />
+            ) : (
+              <Sun size={13} aria-hidden="true" />
             )}
             <span data-testid="daily-brief-readiness">
               {isPartialReady ? '部分就绪（存在未同步来源）' : '来源齐备'}
@@ -290,16 +249,17 @@ export function DailyBriefPanel({
         </div>
 
         <div className="notice soft" role="status" style={{ marginBottom: 12 }}>
-          <span>{statusNotice}</span>
+          <span>{day.notice}</span>
         </div>
+        <p style={{ marginBottom: 12 }}>决定仅保留在当前页面，刷新后清空。</p>
 
         <div className="h wrap" style={{ gap: 10 }}>
           {isPartialReady && (
             <Button
               variant="primary"
               data-testid="daily-sync-calendar-btn"
-              style={{ minHeight: 44 }}
-              onClick={handleSyncCalendarRefresh}
+              style={actionStyle}
+              onClick={() => dispatch({ type: 'sync_calendar' })}
             >
               <RefreshCw size={14} aria-hidden="true" />
               <span>补齐合成日历并刷新晨报</span>
@@ -307,145 +267,111 @@ export function DailyBriefPanel({
           )}
           <Button
             data-testid="daily-convert-signal-btn"
-            style={{ minHeight: 44 }}
-            onClick={handleConvertSignalOnce}
+            style={actionStyle}
+            onClick={() => dispatch({ type: 'convert_signal' })}
           >
             <CheckCircle2 size={14} aria-hidden="true" />
             <span>
-              {signalConvertedTodoId
-                ? `信号已转唯一待办 (${signalConvertedTodoId})`
+              {day.signalConverted
+                ? `信号待办预览（${SIGNAL_TODO_ID}）`
                 : '将新信号转为待办（去重）'}
             </span>
           </Button>
           <Button
             variant={eveningGenerated ? 'default' : 'primary'}
             data-testid="daily-generate-evening-btn"
-            style={{ minHeight: 44 }}
-            onClick={handleGenerateEveningBrief}
+            style={actionStyle}
+            onClick={() => dispatch({ type: 'generate_evening' })}
           >
             <Moon size={14} aria-hidden="true" />
-            <span>手动生成夜报并核对次日承接</span>
+            <span>{eveningGenerated ? '重新生成夜报' : '手动生成夜报并核对次日承接'}</span>
           </Button>
         </div>
       </Card>
 
-      {calendarConflicts.length > 0 && (
+      {day.calendarSynced && (
         <Card title="日程时段冲突提示（只读）" subtitle="收到变更依据前持续保留">
-          <div style={{ display: 'grid', gap: 8 }}>
-            {calendarConflicts.map((conf) => (
-              <div
-                key={conf.conflictId}
-                className="notice warn"
-                data-testid="daily-calendar-conflict"
-              >
-                <CalendarClock size={16} aria-hidden="true" />
-                <div className="grow">
-                  <strong>
-                    时段重叠（{conf.windowLabel}）：{conf.titleA} 与 {conf.titleB}
-                  </strong>
-                  <div>仅提示待人工调整，不会修改外部日历或自动发送会议邀请。</div>
-                </div>
-              </div>
-            ))}
+          <div className="notice warn" data-testid="daily-calendar-conflict">
+            <CalendarClock size={16} aria-hidden="true" />
+            <div className="grow">
+              <strong>
+                时段重叠（{CALENDAR_CONFLICT.windowLabel}）：{CALENDAR_CONFLICT.titleA} 与 {CALENDAR_CONFLICT.titleB}
+              </strong>
+              <div>日程调整及邀请由人员在日历中处理。</div>
+            </div>
           </div>
         </Card>
       )}
 
-      <Card
-        title="今日原始核对事项"
-        subtitle={`共 ${originalItems.length} 项`}
-      >
+      <Card title="今日原始核对事项" subtitle={`共 ${MORNING_ITEMS.length} 项`}>
         <div style={{ display: 'grid', gap: 10 }}>
-          {originalItems.map((item) => (
-            <article
-              key={item.itemId}
-              className="rowbox"
-              data-testid={`daily-item-${item.itemId}`}
-            >
-              <div style={{ display: 'grid', gap: 8 }}>
-                <div className="h wrap" style={{ gap: 6 }}>
-                  <Badge tone={item.tone}>{item.categoryLabel}</Badge>
-                  <Badge
-                    tone={
-                      item.decisionStatus === 'signed_off'
-                        ? 'good'
-                        : item.decisionStatus === 'deferred'
-                          ? 'warn'
-                          : 'info'
-                    }
-                  >
-                    {item.decisionStatus === 'pending' && '待确认'}
-                    {item.decisionStatus === 'prioritized' && '今日优先处理'}
-                    {item.decisionStatus === 'deferred' &&
-                      `已延期至 ${item.deferredUntilDate ?? '次日'}`}
-                    {item.decisionStatus === 'signed_off' && '已签收完成'}
-                    {item.decisionStatus === 'awaiting_evidence' &&
-                      `待补证（负责人：${item.ownerLabel ?? '待指定'}）`}
-                  </Badge>
-                </div>
-
-                <h3 style={{ fontSize: 15 }}>{item.title}</h3>
-                <p style={{ fontSize: 13 }}>{item.summary}</p>
-
-                <div className="h wrap" style={{ gap: 8 }}>
-                  <Link
-                    href={item.deepLinkHref}
-                    className="btn"
-                    style={{ minHeight: 44 }}
-                  >
-                    <span>查看原事项与依据</span>
-                    <ArrowRight size={14} aria-hidden="true" />
-                  </Link>
-                  {item.decisionStatus !== 'signed_off' && (
-                    <>
-                      <Button
-                        style={{ minHeight: 44 }}
-                        onClick={() => handlePrioritizeItem(item.itemId)}
-                      >
-                        今日优先处理
-                      </Button>
-                      <Button
-                        style={{ minHeight: 44 }}
-                        onClick={() => handleDeferItem(item.itemId)}
-                      >
-                        延至明日
-                      </Button>
-                    </>
-                  )}
-                </div>
-              </div>
-            </article>
+          {MORNING_ITEMS.map((item) => (
+            <BriefItemRow
+              key={`${date}:${item.itemId}`}
+              item={item}
+              morning={day.morningDecisions[item.itemId]}
+              evening={day.eveningDecisions[item.itemId]}
+              isEvening={eveningGenerated}
+              canDefer={tomorrow !== null}
+              dispatch={dispatch}
+            />
           ))}
         </div>
       </Card>
 
       {eveningGenerated && (
-        <Card
-          title="晚间新增临时事项与次日唯一承接"
-          subtitle={`承接 ${carryoverItems.length} 项 · 跨日零重复建单`}
-        >
-          <div style={{ display: 'grid', gap: 10 }}>
-            {adhocItems.map((adhoc) => (
-              <div
-                key={adhoc.itemId}
-                className="notice warn"
-                data-testid="daily-adhoc-alert"
-              >
-                <div className="grow">
-                  <strong>{adhoc.title}</strong>
-                  <div>{adhoc.summary}</div>
+        <>
+          <Card title="晚间新增临时事项">
+            <div className="notice warn" data-testid="daily-adhoc-alert">
+              <div className="grow" style={{ display: 'grid', gap: 8 }}>
+                <Badge tone={ADHOC_ALERT.tone}>未决告警</Badge>
+                <strong>{ADHOC_ALERT.title}</strong>
+                <div>{ADHOC_ALERT.summary}</div>
+                <div>负责人：{ADHOC_ALERT.ownerLabel}</div>
+                <div>
+                  <EvidenceLink href={ADHOC_ALERT.deepLinkHref} />
                 </div>
               </div>
-            ))}
+            </div>
+          </Card>
 
+          <Card title="次日承接预览" subtitle={tomorrow ?? undefined}>
             <div className="notice soft" data-testid="daily-carryover-summary">
               <span>
-                次日晨报将仅承接仍需处理的 {carryoverItems.length}{' '}
-                项（延期事项附目标日期、待补证附负责人、未决告警与未核费用跨日保留），并按来源唯一键去重，保证零重复工作项。
+                {tomorrow
+                  ? `来自 ${date} 夜报，共 ${carryoverItems.length} 项未完事项。`
+                  : '业务日期无效，无法计算次日承接。'}
               </span>
             </div>
-          </div>
-        </Card>
+            {carryoverItems.length > 0 && (
+              <ul style={{ listStyle: 'none', padding: 0, margin: 0 }}>
+                {carryoverItems.map(({ item, date: targetDate, owner, status }) => (
+                  <li
+                    key={item.itemId}
+                    className="rowbox"
+                    data-testid={`daily-carryover-item-${item.itemId}`}
+                  >
+                    <div style={{ display: 'grid', gap: 8 }}>
+                      <div className="h wrap" style={{ gap: 6 }}>
+                        <strong>{item.title}</strong>
+                        <Badge tone={item.tone}>{status}</Badge>
+                        {item.kind === 'unreconciled_cost' && <Badge tone="warn">费用待核</Badge>}
+                      </div>
+                      <div className="h wrap" style={{ gap: 8 }}>
+                        <span>目标日期：<time dateTime={targetDate}>{targetDate}</time></span>
+                        <span>负责人：{owner}</span>
+                      </div>
+                      <p>依据：{item.summary}</p>
+                      <div>
+                        <EvidenceLink href={item.deepLinkHref} />
+                      </div>
+                    </div>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </Card>
+        </>
       )}
     </div>
   );

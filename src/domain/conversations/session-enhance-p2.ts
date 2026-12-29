@@ -197,19 +197,30 @@ export interface OffScreenDiffRecord {
 // US-086 (P2): Local Unsent Draft Isolation & Cross-Bot Verification
 // ============================================================================
 
-export interface LocalUnsentDraft {
-  draftKey: string;
+interface LocalDraftIdentity {
   tenantId: string;
   actorId: string;
   botId: string;
   deviceId: string;
   conversationId: string;
+}
+
+export interface LocalUnsentDraft extends LocalDraftIdentity {
+  draftKey: string;
   draftText: string;
   referencedCitationIds: string[];
   attachedImageIds: string[];
   preSelectedModelId: string;
   inferenceCallsExecuted: 0;
   updatedAt: string;
+}
+
+function snapshotLocalDraft(draft: LocalUnsentDraft): LocalUnsentDraft {
+  return {
+    ...draft,
+    referencedCitationIds: [...draft.referencedCitationIds],
+    attachedImageIds: [...draft.attachedImageIds],
+  };
 }
 
 export interface CrossBotVerificationRecord {
@@ -1060,35 +1071,19 @@ export class SessionEnhanceP2Engine {
   // US-086: Local Unsent Draft Isolation & Cross-Bot Verification (Zero Privilege Bleed)
   // --------------------------------------------------------------------------
 
-  private draftCompositeKey(
-    tenantId: string,
-    actorId: string,
-    botId: string,
-    deviceId: string,
-    conversationId: string,
-  ): string {
-    return `${tenantId}:${actorId}:${botId}:${deviceId}:${conversationId}`;
+  private draftCompositeKey(identity: LocalDraftIdentity): string {
+    const { tenantId, actorId, botId, deviceId, conversationId } = identity;
+    return JSON.stringify([tenantId, actorId, botId, deviceId, conversationId]);
   }
 
-  saveLocalUnsentDraft(params: {
-    tenantId: string;
-    actorId: string;
-    botId: string;
-    deviceId: string;
-    conversationId: string;
+  saveLocalUnsentDraft(params: LocalDraftIdentity & {
     draftText: string;
     referencedCitationIds?: string[];
     attachedImageIds?: string[];
     preSelectedModelId: string;
     now?: string;
   }): { draft: LocalUnsentDraft; version: number } {
-    const draftKey = this.draftCompositeKey(
-      params.tenantId,
-      params.actorId,
-      params.botId,
-      params.deviceId,
-      params.conversationId,
-    );
+    const draftKey = this.draftCompositeKey(params);
     const draft: LocalUnsentDraft = {
       draftKey,
       tenantId: params.tenantId,
@@ -1105,28 +1100,16 @@ export class SessionEnhanceP2Engine {
     };
     this.localDrafts.set(draftKey, draft);
     const version = this.bumpTenantVersion(params.tenantId);
-    return { draft, version };
+    return { draft: snapshotLocalDraft(draft), version };
   }
 
   /**
    * Returns unsent draft ONLY for the exact (tenantId, actorId, botId, deviceId, conversationId).
    * Other Bots (Bot B) and other devices NEVER see this draft (returns null).
    */
-  getLocalUnsentDraft(params: {
-    tenantId: string;
-    actorId: string;
-    botId: string;
-    deviceId: string;
-    conversationId: string;
-  }): LocalUnsentDraft | null {
-    const draftKey = this.draftCompositeKey(
-      params.tenantId,
-      params.actorId,
-      params.botId,
-      params.deviceId,
-      params.conversationId,
-    );
-    return this.localDrafts.get(draftKey) ?? null;
+  getLocalUnsentDraft(params: LocalDraftIdentity): LocalUnsentDraft | null {
+    const draft = this.localDrafts.get(this.draftCompositeKey(params));
+    return draft ? snapshotLocalDraft(draft) : null;
   }
 
   runCrossBotVerification(params: {

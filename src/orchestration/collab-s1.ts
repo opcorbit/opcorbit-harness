@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import {
   WorkGraphSchema,
   WorkNodeSchema,
@@ -214,8 +215,20 @@ function makeId(prefix: string): string {
   return `${prefix}_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
 }
 
+// Preserve the saved base through in-process operations without adding fields to session payloads.
+const savedSessionBases = new WeakMap<CollabS1Session, CollabS1Session>();
+
 function cloneSession(session: CollabS1Session): CollabS1Session {
-  return structuredClone(session);
+  const copy = structuredClone(session);
+  const base = savedSessionBases.get(session);
+  if (base) savedSessionBases.set(copy, base);
+  return copy;
+}
+
+function readCollabSnapshot(stored: CollabS1Session): CollabS1Session {
+  const copy = structuredClone(stored);
+  savedSessionBases.set(copy, stored);
+  return copy;
 }
 
 export function createCollabS1Session(
@@ -1478,33 +1491,127 @@ export function evaluateIncidentTriageReadiness(session: CollabS1Session): {
   };
 }
 
+function collabScopeKey(graph: WorkGraph): string {
+  return JSON.stringify([graph.tenantId, graph.projectId]);
+}
+
+function assertFreshCollabWrite(
+  current: CollabS1Session,
+  next: CollabS1Session,
+  base: CollabS1Session | undefined,
+): void {
+  const before = current.managed;
+  const after = next.managed;
+  const sameGraphRev = after.graph.graphRev === before.graph.graphRev;
+  // The route creates the first incident graph from scratch at v1.
+  const initialIncidentLink =
+    sameGraphRev &&
+    before.graph.graphRev === 1 &&
+    current.timeline.length === 0 &&
+    !current.planOnlyMode &&
+    !before.tightenedPlanOnly &&
+    next.incidentLinkage !== null &&
+    next.timeline.length === 1 &&
+    next.timeline[0]?.kind === 'incident_triage_linked' &&
+    before.graph.nodes.every((node) =>
+      node.status !== 'running' &&
+      node.status !== 'pending_remote_unknown' &&
+      node.status !== 'manual_closed',
+    );
+
+  const versionRegressed =
+    after.graph.graphRev < before.graph.graphRev ||
+    after.graph.workRev < before.graph.workRev ||
+    after.graph.planRev < before.graph.planRev ||
+    after.policyEpoch < before.policyEpoch ||
+    after.controlEpoch < before.controlEpoch ||
+    next.executionSideEffectsCount < current.executionSideEffectsCount;
+  const branchVersionRegressed = !initialIncidentLink &&
+    Object.entries(current.branchVersions).some(([nodeId, version]) =>
+      !Object.hasOwn(next.branchVersions, nodeId) || (next.branchVersions[nodeId] ?? 0) < version,
+    );
+  const graphChangedWithoutRevision =
+    !initialIncidentLink && sameGraphRev && !isDeepStrictEqual(after.graph, before.graph);
+  const hasNoNewVersionOrEvent =
+    sameGraphRev &&
+    next.timeline.length === current.timeline.length &&
+    after.policyEpoch === before.policyEpoch &&
+    after.controlEpoch === before.controlEpoch;
+
+  if (
+    (base && base !== current) ||
+    versionRegressed ||
+    branchVersionRegressed ||
+    graphChangedWithoutRevision ||
+    hasNoNewVersionOrEvent ||
+    (current.cancelled && !next.cancelled) ||
+    !isDeepStrictEqual(next.timeline.slice(0, current.timeline.length), current.timeline)
+  ) {
+    throw new CollabS1Error(
+      'STALE_COLLAB_SESSION',
+      'Collaboration snapshot conflicts with the current session',
+      409,
+    );
+  }
+}
+
 /**
- * Stateful S1 Collaboration Service (keyed by workItemId) used by API routes.
+ * Stateful S1 Collaboration Service used by API routes.
  */
 export class CollabS1Service {
-  private readonly sessions = new Map<string, CollabS1Session>();
+  private readonly sessions = new Map<string, Map<string, CollabS1Session>>();
 
   getOrCreateFromGraph(managed: ManagedWorkGraph): CollabS1Session {
-    const existing = this.sessions.get(managed.graph.workItemId);
+    const graph = managed.graph;
+    const scopeKey = collabScopeKey(graph);
+    const scopes = this.sessions.get(graph.workItemId) ?? new Map<string, CollabS1Session>();
+    const existing = scopes.get(scopeKey);
     if (existing) {
-      return structuredClone(existing);
+      return readCollabSnapshot(existing);
     }
     const created = createCollabS1Session(managed);
-    this.sessions.set(managed.graph.workItemId, structuredClone(created));
-    return created;
+    scopes.set(scopeKey, created);
+    this.sessions.set(graph.workItemId, scopes);
+    return readCollabSnapshot(created);
   }
 
   save(session: CollabS1Session): CollabS1Session {
-    this.sessions.set(
-      session.managed.graph.workItemId,
-      structuredClone(session),
-    );
-    return structuredClone(session);
+    const graph = session.managed.graph;
+    const scopeKey = collabScopeKey(graph);
+    const scopes = this.sessions.get(graph.workItemId) ?? new Map<string, CollabS1Session>();
+    const existing = scopes.get(scopeKey);
+    const base = savedSessionBases.get(session);
+    const baseGraph = base?.managed.graph;
+    if (
+      (baseGraph && (baseGraph.workItemId !== graph.workItemId || collabScopeKey(baseGraph) !== scopeKey)) ||
+      (!existing && scopes.size > 0)
+    ) {
+      throw new CollabS1Error(
+        'COLLAB_SESSION_SCOPE_MISMATCH',
+        'Collaboration snapshot does not match a registered work item scope',
+        409,
+      );
+    }
+    if (existing && isDeepStrictEqual(session, existing)) {
+      savedSessionBases.set(session, existing);
+      return readCollabSnapshot(existing);
+    }
+    if (existing) {
+      assertFreshCollabWrite(existing, session, base);
+    }
+    const stored = structuredClone(session);
+    scopes.set(scopeKey, stored);
+    this.sessions.set(graph.workItemId, scopes);
+    savedSessionBases.set(session, stored);
+    return readCollabSnapshot(stored);
   }
 
   get(workItemId: string): CollabS1Session | null {
-    const existing = this.sessions.get(workItemId);
-    return existing ? structuredClone(existing) : null;
+    const scopes = this.sessions.get(workItemId);
+    // Callers without a scope cannot disambiguate a reused work item ID.
+    if (scopes?.size !== 1) return null;
+    const [existing] = scopes.values();
+    return existing ? readCollabSnapshot(existing) : null;
   }
 
   clear(): void {

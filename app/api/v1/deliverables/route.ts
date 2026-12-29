@@ -14,6 +14,7 @@ import {
   uniformNotFoundResponse,
   idempotencyKeyRequiredResponse,
   withCorePersistenceTransaction,
+  type StoredIdempotencyRecord,
 } from '@/http';
 import { getDeliverableStore } from '@/domain/marketing';
 import { getReleaseStore } from '@/domain/releases';
@@ -71,6 +72,32 @@ export async function GET(request: Request) {
       authorizedVisibleCount: enrichedDrafts.length,
     },
   });
+}
+
+type DraftCreationReceipt = Readonly<{
+  body: StoredIdempotencyRecord['body'];
+  serializedBody: string;
+  init: Readonly<{ status: 201; statusText: string; headers: Headers }>;
+}>;
+
+async function prepareDraftCreationReceipt(
+  params: Parameters<typeof apiSuccessResponse>[0] & {
+    status: 201;
+    etagVersion: number;
+  },
+): Promise<DraftCreationReceipt> {
+  const response = apiSuccessResponse(params);
+  // Keep the validated wire payload and its metadata across the transaction.
+  const serializedBody = await response.text();
+  return {
+    body: JSON.parse(serializedBody) as DraftCreationReceipt['body'],
+    serializedBody,
+    init: {
+      status: params.status,
+      statusText: response.statusText,
+      headers: new Headers(response.headers),
+    },
+  };
 }
 
 export async function POST(request: Request) {
@@ -259,7 +286,7 @@ export async function POST(request: Request) {
     createdInboxItems[0] ??
     null;
 
-  const response = apiSuccessResponse({
+  const receipt = await prepareDraftCreationReceipt({
     status: 201,
     requestId,
     operationId,
@@ -281,7 +308,6 @@ export async function POST(request: Request) {
     },
   });
 
-  const clonedBody = (await response.clone().json()) as Record<string, unknown>;
   const idemRec = {
     tenantId: actor.tenantId,
     actorId: actor.actorId,
@@ -289,12 +315,12 @@ export async function POST(request: Request) {
     idempotencyKey,
     operationId,
     paramsHash,
-    outcomeStatus: 'completed' as const,
-    status: 201,
-    body: clonedBody,
+    outcomeStatus: 'completed',
+    status: receipt.init.status,
+    body: receipt.body,
     etagVersion: result.draft.record.version,
     createdAt: new Date().toISOString(),
-  };
+  } satisfies StoredIdempotencyRecord;
 
   let pgReplayedRecord: { status: number; body: Record<string, unknown> } | null =
     null;
@@ -350,5 +376,5 @@ export async function POST(request: Request) {
     runtime.publishInboxItem(inb);
   }
   runtime.recordIdempotency(idemRec);
-  return response;
+  return new NextResponse(receipt.serializedBody, receipt.init);
 }

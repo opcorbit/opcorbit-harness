@@ -65,11 +65,8 @@ export function MultiTurnControls({
   onMidTaskAction,
 }: MultiTurnControlsProps) {
   const [contextDrawerOpen, setContextDrawerOpen] = useState(false);
-  const [selectedOptionId, setSelectedOptionId] = useState<string | null>(
-    state.clarifyingQuestion.options[0]?.optionId ?? null,
-  );
-  const [freeTextReply, setFreeTextReply] = useState('');
   const [historyQuery, setHistoryQuery] = useState('');
+  const question = state.clarifyingQuestion;
 
   const contextPreview = buildContextPreviewSummary(
     messages,
@@ -265,7 +262,7 @@ export function MultiTurnControls({
       <Card
         title="助手澄清反问与历史快查"
         subtitle={
-          state.clarifyingQuestion.status === 'open'
+          question.status === 'open'
             ? '待您确认 · 仅恢复当前项'
             : '已完成确认'
         }
@@ -282,107 +279,30 @@ export function MultiTurnControls({
             />
             <div className="grow">
               <strong style={{ fontSize: 13 }}>
-                {state.clarifyingQuestion.prompt}
+                {question.prompt}
               </strong>
               <div>
                 <small>
-                  关联工作项：{state.clarifyingQuestion.workItemId} ·
+                  关联工作项：{question.workItemId} ·
                   回复仅写回原等待项，不触发额外计费外呼，不自动提升权限
                 </small>
               </div>
             </div>
-            <Badge
-              tone={
-                state.clarifyingQuestion.status === 'open' ? 'warn' : 'good'
-              }
-            >
-              {state.clarifyingQuestion.status === 'open'
-                ? '等待回复'
-                : '已答复恢复'}
+            <Badge tone={question.status === 'open' ? 'warn' : 'good'}>
+              {question.status === 'open' ? '等待回复' : '已答复恢复'}
             </Badge>
           </div>
 
-          <div
-            className="h wrap"
-            style={{ gap: 8 }}
-            role="radiogroup"
-            aria-label="澄清反问选项"
-          >
-            {state.clarifyingQuestion.options.map((opt) => {
-              const checked = selectedOptionId === opt.optionId;
-              return (
-                <button
-                  key={opt.optionId}
-                  type="button"
-                  role="radio"
-                  aria-checked={checked}
-                  disabled={
-                    revoked || state.clarifyingQuestion.status === 'answered'
-                  }
-                  data-testid={`clarify-option-${opt.optionId}`}
-                  onClick={() => setSelectedOptionId(opt.optionId)}
-                  style={{
-                    flex: '1 1 220px',
-                    textAlign: 'left',
-                    padding: '10px 12px',
-                    borderRadius: 10,
-                    border: checked
-                      ? '1px solid var(--primary)'
-                      : '1px solid var(--line)',
-                    background: checked ? 'var(--current)' : 'var(--bg)',
-                    color: 'var(--fg)',
-                    cursor:
-                      revoked || state.clarifyingQuestion.status === 'answered'
-                        ? 'not-allowed'
-                        : 'pointer',
-                    minHeight: 44,
-                  }}
-                >
-                  <strong style={{ display: 'block', fontSize: 12.5 }}>
-                    {opt.label}
-                  </strong>
-                  <small>{opt.impactSummary}</small>
-                </button>
-              );
-            })}
-          </div>
-
-          <div className="h wrap" style={{ gap: 8 }}>
-            <input
-              type="text"
-              value={freeTextReply}
-              disabled={
-                revoked || state.clarifyingQuestion.status === 'answered'
-              }
-              data-testid="clarify-freetext-input"
-              placeholder="补充说明（可选）..."
-              aria-label="澄清反问自由补充说明"
-              onChange={(e) => setFreeTextReply(e.target.value)}
-              style={{
-                flex: '1 1 200px',
-                minHeight: 40,
-                padding: '8px 11px',
-                borderRadius: 9,
-                border: '1px solid var(--stroke)',
-                background: 'var(--bg)',
-                color: 'var(--fg)',
-                fontSize: 13,
-              }}
-            />
-            <Button
-              variant="primary"
-              disabled={
-                revoked || state.clarifyingQuestion.status === 'answered'
-              }
-              data-testid="clarify-submit-btn"
-              onClick={() => {
-                onSubmitClarifyingAnswer(selectedOptionId, freeTextReply);
-                setFreeTextReply('');
-              }}
-            >
-              <span>提交澄清答复（0 外呼）</span>
-            </Button>
-          </div>
+          <ClarifyingReplyFields
+            key={JSON.stringify([
+              question.workItemId,
+              question.questionId,
+              revoked,
+            ])}
+            question={question}
+            revoked={revoked}
+            onSubmitClarifyingAnswer={onSubmitClarifyingAnswer}
+          />
 
           {/* Long-session quick search */}
           <div className="rule" style={{ margin: '4px 0' }} />
@@ -620,5 +540,109 @@ export function MultiTurnControls({
         </div>
       </Drawer>
     </section>
+  );
+}
+
+function ClarifyingReplyFields({
+  question,
+  revoked,
+  onSubmitClarifyingAnswer,
+}: Pick<MultiTurnControlsProps, 'revoked' | 'onSubmitClarifyingAnswer'> & {
+  question: MultiTurnUiState['clarifyingQuestion'];
+}) {
+  const [preferredOptionId, setPreferredOptionId] = useState<string | null>(null);
+  const [freeTextReply, setFreeTextReply] = useState('');
+  const preferredOption = question.options.find(
+    (option) => option.optionId === preferredOptionId,
+  );
+
+  // Forget removed choices so an option that returns cannot reclaim selection.
+  if (preferredOptionId !== null && !preferredOption) {
+    setPreferredOptionId(null);
+  }
+
+  const selectedOptionId = revoked
+    ? null
+    : (preferredOption ?? question.options[0])?.optionId ?? null;
+  const canEdit = !revoked && question.status === 'open';
+  const canSubmit =
+    canEdit && (selectedOptionId !== null || freeTextReply.trim() !== '');
+
+  return (
+    <>
+      <div
+        className="h wrap"
+        style={{ gap: 8 }}
+        role="radiogroup"
+        aria-label="澄清反问选项"
+      >
+        {question.options.map((opt) => {
+          const checked = selectedOptionId === opt.optionId;
+          return (
+            <button
+              key={opt.optionId}
+              type="button"
+              role="radio"
+              aria-checked={checked}
+              disabled={!canEdit}
+              data-testid={`clarify-option-${opt.optionId}`}
+              onClick={() => setPreferredOptionId(opt.optionId)}
+              style={{
+                flex: '1 1 220px',
+                textAlign: 'left',
+                padding: '10px 12px',
+                borderRadius: 10,
+                border: checked
+                  ? '1px solid var(--primary)'
+                  : '1px solid var(--line)',
+                background: checked ? 'var(--current)' : 'var(--bg)',
+                color: 'var(--fg)',
+                cursor: canEdit ? 'pointer' : 'not-allowed',
+                minHeight: 44,
+              }}
+            >
+              <strong style={{ display: 'block', fontSize: 12.5 }}>
+                {opt.label}
+              </strong>
+              <small>{opt.impactSummary}</small>
+            </button>
+          );
+        })}
+      </div>
+
+      <div className="h wrap" style={{ gap: 8 }}>
+        <input
+          type="text"
+          value={freeTextReply}
+          disabled={!canEdit}
+          data-testid="clarify-freetext-input"
+          placeholder="补充说明（可选）..."
+          aria-label="澄清反问自由补充说明"
+          onChange={(e) => setFreeTextReply(e.target.value)}
+          style={{
+            flex: '1 1 200px',
+            minHeight: 40,
+            padding: '8px 11px',
+            borderRadius: 9,
+            border: '1px solid var(--stroke)',
+            background: 'var(--bg)',
+            color: 'var(--fg)',
+            fontSize: 13,
+          }}
+        />
+        <Button
+          variant="primary"
+          disabled={!canSubmit}
+          data-testid="clarify-submit-btn"
+          onClick={() => {
+            if (!canSubmit) return;
+            onSubmitClarifyingAnswer(selectedOptionId, freeTextReply);
+            setFreeTextReply('');
+          }}
+        >
+          <span>提交澄清答复（0 外呼）</span>
+        </Button>
+      </div>
+    </>
   );
 }

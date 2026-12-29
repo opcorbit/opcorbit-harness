@@ -16,6 +16,7 @@ import {
   type CommandPaletteActionItem,
   type ExecutionMode,
 } from '../../plane1-cockpit-ui/src/index';
+import { Ip01ReportPanel } from '../../plane1-cockpit-ui/src/components/Ip01ReportPanel';
 import { HttpCockpitAdapter } from './http-cockpit-adapter.ts';
 import type {
   Plane1CockpitClientState,
@@ -82,6 +83,7 @@ export function Plane1ThinHostApp({
         defaultBrowserTargetUrl: config.initialBrowserTargetUrl,
       }),
   );
+  const [reportOnly, setReportOnly] = useState<boolean | null>(config.ip01Reports ? null : false);
   const [state, setState] = useState<Plane1CockpitClientState>(() =>
     adapter.getState(),
   );
@@ -112,6 +114,17 @@ export function Plane1ThinHostApp({
   }, [adapter, composerDisabled, composerBlockedReason]);
 
   useEffect(() => {
+    if (!config.ip01Reports) return;
+    let active = true;
+    void adapter.ip01Actions.listReports().then(({ canManage }) => {
+      if (active) setReportOnly(!canManage);
+    }).catch(() => { if (active) setReportOnly(false); });
+    return () => { active = false; };
+  }, [adapter, config.ip01Reports]);
+
+  useEffect(() => {
+    if (reportOnly === null) return;
+    if (reportOnly) return adapter.subscribe(setState);
     const notifyExecutionModeIfChanged = (mode: ExecutionMode) => {
       if (mode !== lastObservedExecutionModeRef.current) {
         lastObservedExecutionModeRef.current = mode;
@@ -135,7 +148,7 @@ export function Plane1ThinHostApp({
         onHydrationErrorRef.current?.(msg);
       });
     return unsubscribe;
-  }, [adapter]);
+  }, [adapter, reportOnly]);
 
   const toggleTheme = () => {
     const next: CockpitThemeMode = activeTheme === 'dark' ? 'light' : 'dark';
@@ -145,10 +158,18 @@ export function Plane1ThinHostApp({
     onThemeChange?.(next);
   };
 
+  if (reportOnly === null) return <p role="status">正在核验访问权限。</p>;
+  if (reportOnly) return <main>{state.lastRevocationReason
+    ? <p role="alert">{state.lastRevocationReason}</p> : <Ip01ReportPanel actions={adapter.ip01Actions} />}</main>;
+
   return (
     <Plane1CockpitShell
       adapter={adapter}
       executionMode={state.executionMode}
+      ip01={state.ip01}
+      activeSourceScope={state.activeSourceScope}
+      sourceTarget={state.sourceTarget}
+      sourceLinksByMessageId={state.sourceLinksByMessageId}
       theme={activeTheme}
       showTopBanner={showTopBanner}
       topBannerExtraSlot={

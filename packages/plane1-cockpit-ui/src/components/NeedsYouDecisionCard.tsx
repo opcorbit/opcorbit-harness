@@ -10,9 +10,8 @@ import {
   ShieldAlert,
 } from 'lucide-react';
 import {
-  evaluateDecisionSubmitResult,
   isHighRiskDecision,
-  resolveDecisionVisualState,
+  isValidPersistenceReceipt,
 } from '../adapters/stateGuards';
 import type {
   DecisionApprovalState,
@@ -23,25 +22,54 @@ import type {
   NeedsYouDecisionItem,
 } from '../types';
 
+type RecordedDecisionState =
+  | 'approved_persisted'
+  | 'rejected'
+  | 'recorded_execution_pending'
+  | 'report_adopted'
+  | 'report_review_authorized'
+  | 'deferred';
+type DecisionCardState = DecisionApprovalState;
+export type Ip01NeedsYouDecisionItem = NeedsYouDecisionItem;
+export type Ip01DecisionUiResult = DecisionSubmitResult;
+
 export interface NeedsYouDecisionCardProps {
-  decision: NeedsYouDecisionItem;
+  decision: Ip01NeedsYouDecisionItem;
   onMarkDecisionRead?: (decisionId: string) => void | Promise<void>;
   onInitiateDecisionConfirm?: (
     decisionId: string,
   ) => Promise<DecisionDoubleConfirmChallenge>;
   onSubmitDecision: (
     payload: DecisionSubmitPayload,
-  ) => Promise<DecisionSubmitResult>;
+  ) => Promise<Ip01DecisionUiResult>;
+  onLookupDecision?: (decisionId: string) => Promise<Ip01DecisionUiResult>;
   onSessionRevoked?: (reason: string) => void;
   compact?: boolean;
+  readOnly?: boolean;
 }
 
-const STATE_LABELS: Record<DecisionApprovalState, string> = {
+const STATE_LABELS: Record<DecisionCardState, string> = {
   read: '已读',
   pending_verify: '提交待核',
+  answer_pending: '答复待核',
   approved_persisted: '服务端已落库批准',
   revoked: '撤权失效',
+  rejected: '已记录拒绝',
+  access_lost: '查看权限已失效',
+  recorded_execution_pending: '决定已记录，执行待核',
+  report_adopted: '已采纳报告',
+  report_review_authorized: '已准入内部复核',
+  deferred: '已记录暂缓',
 };
+
+function isRecordedState(state: DecisionCardState | null): state is RecordedDecisionState {
+  return state === 'approved_persisted' || state === 'rejected' || state === 'recorded_execution_pending' ||
+    state === 'report_adopted' || state === 'report_review_authorized' || state === 'deferred';
+}
+
+function requiresExecutionApproval(options: string[]): boolean {
+  return !options.some((id) => id === 'reject' || id === 'adopt_report' || id === 'review_report' || id === 'defer');
+}
 
 const RISK_LABELS = {
   low: '低风险',
@@ -50,18 +78,25 @@ const RISK_LABELS = {
   critical: '关键高危',
 } as const;
 
-export function NeedsYouDecisionCard({
+export function NeedsYouDecisionCard(props: NeedsYouDecisionCardProps) {
+  return <DecisionCardContent key={props.decision.id} {...props} />;
+}
+
+function DecisionCardContent({
   decision,
   onMarkDecisionRead,
   onInitiateDecisionConfirm,
   onSubmitDecision,
+  onLookupDecision,
   onSessionRevoked,
   compact = false,
+  readOnly = false,
 }: NeedsYouDecisionCardProps) {
   const highRisk = isHighRiskDecision(decision.riskLevel);
   const [markingRead, setMarkingRead] = useState(false);
   const [localRead, setLocalRead] = useState<boolean>(Boolean(decision.isRead));
   const [initiatingConfirm, setInitiatingConfirm] = useState(false);
+  const [lookingUp, setLookingUp] = useState(false);
   const [challenge, setChallenge] =
     useState<DecisionDoubleConfirmChallenge | null>(null);
   const [confirmPhraseInput, setConfirmPhraseInput] = useState('');
@@ -73,7 +108,7 @@ export function NeedsYouDecisionCard({
   const [stage1ConfirmedAt, setStage1ConfirmedAt] = useState<string | null>(
     null,
   );
-  const [localState, setLocalState] = useState<DecisionApprovalState | null>(
+  const [localState, setLocalState] = useState<DecisionCardState | null>(
     null,
   );
   const [localReceipt, setLocalReceipt] =
@@ -82,20 +117,7 @@ export function NeedsYouDecisionCard({
   const [localRevokedReason, setLocalRevokedReason] = useState<string | null>(
     null,
   );
-
-  // Sync cleanly when authoritative props change (e.g., server revocation or new decision)
-  useEffect(() => {
-    setSelectedIds(decision.selectedOptionIds ?? []);
-    setRationale(decision.note ?? '');
-    setStage1ConfirmedAt(null);
-    setChallenge(null);
-    setConfirmPhraseInput('');
-    setLocalState(null);
-    setLocalReceipt(null);
-    setLocalError(null);
-    setLocalRevokedReason(null);
-    setLocalRead(Boolean(decision.isRead));
-  }, [decision.id]);
+  const [localExecutionRevoked, setLocalExecutionRevoked] = useState(false);
 
   useEffect(() => {
     if (decision.isRead) {
@@ -103,33 +125,76 @@ export function NeedsYouDecisionCard({
     }
   }, [decision.isRead]);
 
-  useEffect(() => {
-    if (decision.state === 'revoked') {
-      setStage1ConfirmedAt(null);
-      setLocalState('revoked');
-      setLocalReceipt(null);
-    } else if (decision.state === 'approved_persisted' && decision.receipt) {
-      setLocalState('approved_persisted');
-      setLocalReceipt(decision.receipt);
-      setLocalError(null);
-    }
-  }, [decision.state, decision.receipt]);
-
-  const rawState: DecisionApprovalState =
-    decision.state === 'revoked' ? 'revoked' : (localState ?? decision.state);
-  const effectiveReceipt =
-    rawState === 'revoked' ? null : (localReceipt ?? decision.receipt ?? null);
-  const visualState = resolveDecisionVisualState(rawState, effectiveReceipt);
-
-  const isRevoked = visualState === 'revoked';
-  const isPending = visualState === 'pending_verify';
-  const isApproved = visualState === 'approved_persisted';
-  const controlsDisabled = isRevoked || isPending || isApproved;
+  const accessLost = decision.state === 'access_lost' || localState === 'access_lost';
+  const authorityRevoked = decision.state === 'revoked' || decision.executionPermission === 'revoked';
+  const receiptFromProps = isValidPersistenceReceipt(decision.receipt) ? decision.receipt : null;
+  const authoritativeState = isRecordedState(decision.state) || decision.state === 'revoked';
+  const rawState = accessLost ? 'access_lost'
+    : decision.state === 'revoked' || localState === 'revoked' ? 'revoked'
+      : authoritativeState ? decision.state : localState ?? decision.state;
+  const effectiveReceipt = accessLost ? null
+    : authoritativeState ? receiptFromProps ?? (decision.state === localState ? localReceipt : null)
+      : localReceipt;
+  const visualState = isRecordedState(rawState) && !effectiveReceipt ? 'answer_pending' : rawState;
+  const isRevoked = visualState === 'revoked' || authorityRevoked || localExecutionRevoked;
+  const isPending = visualState === 'pending_verify' || visualState === 'answer_pending';
+  const isRecorded = isRecordedState(visualState);
+  const controlsDisabled = readOnly || accessLost || isRevoked || isPending || isRecorded;
+  const receiptTone = visualState === 'approved_persisted' && !isRevoked ? 'approved' : 'read';
 
   const revokedReasonText =
     localRevokedReason ||
     decision.revokedReason ||
-    '当前审批项已随会话或控制纪元撤权失效，所有提交操作已锁定。';
+    '当前决定的执行许可已收回，提交操作已锁定。';
+
+  const applyResponse = (response: Ip01DecisionUiResult) => {
+    setLocalReceipt(null);
+    setLocalError(null);
+    if (response?.ok && isRecordedState(response.state) &&
+        isValidPersistenceReceipt(response.receipt) &&
+        (response.httpStatus === undefined || (response.httpStatus >= 200 && response.httpStatus < 300))) {
+      setLocalState(response.state);
+      setLocalReceipt(response.receipt);
+      setLocalExecutionRevoked('executionPermission' in response && response.executionPermission === 'revoked');
+      return;
+    }
+    if (response && !response.ok) {
+      const { code, httpStatus, message } = response;
+      if (code === 'ACCESS_LOST' || code === 'UNAUTHENTICATED_CLEAR_SCREEN' || httpStatus === 401) {
+        setLocalState('access_lost');
+        if (code === 'UNAUTHENTICATED_CLEAR_SCREEN' || httpStatus === 401) onSessionRevoked?.(message);
+        return;
+      }
+      if (code === 'DECISION_REVOKED' || code === 'CONTROL_EPOCH_STALE' ||
+          code === 'STALE_CONTROL_EPOCH' || code === 'REVOKED' ||
+          (response.revoked === true && code !== 'STALE_POLICY_EPOCH')) {
+        setLocalState('revoked');
+        setLocalRevokedReason(response.revokedReason ?? message);
+        if (code === 'CONTROL_EPOCH_STALE' || httpStatus === 401) onSessionRevoked?.(message);
+        return;
+      }
+      if (code === 'DECISION_PERMISSION_DENIED' || code === 'DOUBLE_CONFIRM_REQUIRED' ||
+          code === 'CONFLICT_PARAMS_OR_INVALIDATED') {
+        setLocalState('read');
+        setLocalError(message);
+        return;
+      }
+    }
+    setLocalState('answer_pending');
+    setLocalError('暂未取得可核对的答复，请查询原决定。');
+  };
+
+  const lookupOriginal = async () => {
+    if (!onLookupDecision || lookingUp || visualState !== 'answer_pending' || isRevoked) return;
+    setLookingUp(true);
+    try {
+      applyResponse(await onLookupDecision(decision.id));
+    } catch {
+      setLocalError('暂未取得可核对的答复，请稍后查询原决定。');
+    } finally {
+      setLookingUp(false);
+    }
+  };
 
   const toggleOption = (optionId: string) => {
     if (controlsDisabled) return;
@@ -156,7 +221,7 @@ export function NeedsYouDecisionCard({
     const needsServerChallenge =
       Boolean(onInitiateDecisionConfirm) &&
       (decision.requiresDoubleConfirm === true || highRisk) &&
-      !selectedIds.includes('reject');
+      requiresExecutionApproval(selectedIds);
 
     if (needsServerChallenge && onInitiateDecisionConfirm) {
       setInitiatingConfirm(true);
@@ -184,7 +249,7 @@ export function NeedsYouDecisionCard({
     challenge?.requiresDoubleConfirm &&
       challenge.challengeToken &&
       challenge.expectedConfirmPhrase &&
-      !selectedIds.includes('reject'),
+      requiresExecutionApproval(selectedIds),
   );
 
   const handleConfirmSubmit = async () => {
@@ -229,26 +294,11 @@ export function NeedsYouDecisionCard({
     };
 
     try {
-      const response = await onSubmitDecision(payload);
-      const evaluated = evaluateDecisionSubmitResult(response);
-
-      setLocalState(evaluated.nextState);
-      setLocalReceipt(evaluated.receipt);
-      setLocalError(evaluated.errorMessage);
-      setLocalRevokedReason(evaluated.revokedReason);
-      setStage1ConfirmedAt(null);
-
-      if (evaluated.shouldNotifyRevocation && evaluated.revokedReason) {
-        onSessionRevoked?.(evaluated.revokedReason);
-      }
-    } catch (err) {
-      const message =
-        err instanceof Error && err.message
-          ? `网络或请求失败（未落库，严禁标记已批准）：${err.message}`
-          : '网络断开或服务端无响应，审批未落库（状态保持已读未批准）。';
-      setLocalState('read');
-      setLocalReceipt(null);
-      setLocalError(message);
+      applyResponse(await onSubmitDecision(payload));
+    } catch {
+      setLocalState('answer_pending');
+      setLocalError('答复暂未收到，请查询原决定。');
+    } finally {
       setStage1ConfirmedAt(null);
     }
   };
@@ -262,13 +312,27 @@ export function NeedsYouDecisionCard({
       case 'read':
         return <Eye size={12} aria-hidden="true" />;
       case 'pending_verify':
+      case 'answer_pending':
+      case 'recorded_execution_pending':
         return <Clock size={12} aria-hidden="true" />;
       case 'approved_persisted':
+      case 'report_adopted':
+      case 'report_review_authorized':
+      case 'deferred':
         return <CheckCircle2 size={12} aria-hidden="true" />;
+      case 'rejected':
       case 'revoked':
         return <Ban size={12} aria-hidden="true" />;
     }
   };
+
+  if (accessLost) {
+    return (
+      <article className="p1-decision-card" data-decision-state="access_lost">
+        <p role="status" style={{ margin: 0 }}>{STATE_LABELS.access_lost}</p>
+      </article>
+    );
+  }
 
   return (
     <article
@@ -277,8 +341,9 @@ export function NeedsYouDecisionCard({
       data-decision-state={visualState}
       data-risk-level={decision.riskLevel}
       aria-label={`待拍板决策：${decision.title}`}
+      style={{ minWidth: 0, overflowWrap: 'anywhere' }}
     >
-      <div className="p1-between" style={{ alignItems: 'flex-start' }}>
+      <div className="p1-between" style={{ alignItems: 'flex-start', flexWrap: 'wrap', gap: 8 }}>
         <div style={{ display: 'flex', flexDirection: 'column', gap: 3, minWidth: 0 }}>
           <div className="p1-row" style={{ flexWrap: 'wrap' }}>
             <span className="p1-badge">{decision.botName}</span>
@@ -307,6 +372,7 @@ export function NeedsYouDecisionCard({
           data-decision-state={visualState}
           role="status"
           aria-live="polite"
+          style={{ minWidth: 0, maxWidth: '100%' }}
         >
           {renderStateIcon()}
           <span>{STATE_LABELS[visualState]}</span>
@@ -315,7 +381,7 @@ export function NeedsYouDecisionCard({
 
       <p style={{ margin: 0, color: 'var(--p1-sub-fg)' }}>{decision.summary}</p>
 
-      {highRisk && !isApproved && !isRevoked && (
+      {highRisk && !isRecorded && !isRevoked && (
         <div
           className="p1-row"
           data-testid={`high-risk-notice-${decision.id}`}
@@ -385,7 +451,7 @@ export function NeedsYouDecisionCard({
         })}
       </div>
 
-      {!isApproved && (
+      {!isRecorded && !isRevoked && (
         <label style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
           <span className="p1-muted">审批备注（可选，随落库审计一并留痕）</span>
           <input
@@ -412,12 +478,12 @@ export function NeedsYouDecisionCard({
             fontSize: 12,
           }}
         >
-          <strong>撤权失效：</strong>
-          {revokedReasonText}
+          <strong>执行许可已收回</strong>
+          <div>{revokedReasonText}</div>
         </div>
       )}
 
-      {localError && !isRevoked && (
+      {localError && !isRevoked && !isRecorded && (
         <div
           role="alert"
           data-testid={`decision-error-alert-${decision.id}`}
@@ -437,15 +503,26 @@ export function NeedsYouDecisionCard({
         </div>
       )}
 
-      {isApproved && effectiveReceipt && (
+      {visualState === 'answer_pending' && onLookupDecision && !isRevoked && (
+        <button
+          type="button"
+          className="p1-btn"
+          disabled={lookingUp}
+          onClick={() => { void lookupOriginal(); }}
+        >
+          {lookingUp ? '查询中…' : '查询原决定'}
+        </button>
+      )}
+
+      {(isRecorded || isRevoked) && effectiveReceipt && (
         <div
           data-testid={`decision-receipt-${decision.id}`}
           style={{
             padding: '7px 9px',
             borderRadius: 5,
-            border: '1px solid var(--p1-approved-border)',
-            background: 'var(--p1-approved-bg)',
-            color: 'var(--p1-approved-fg)',
+            border: `1px solid var(--p1-${receiptTone}-border)`,
+            background: `var(--p1-${receiptTone}-bg)`,
+            color: `var(--p1-${receiptTone}-fg)`,
             fontSize: 12,
           }}
         >
@@ -463,14 +540,14 @@ export function NeedsYouDecisionCard({
       )}
 
       {/* Stage 1 & Stage 2 Confirmation Controls */}
-      {!isApproved && !isRevoked && (
+      {!isRecorded && !isRevoked && visualState !== 'answer_pending' && (
         <div>
           {stage1ConfirmedAt === null ? (
             <div className="p1-between" style={{ gap: 8, flexWrap: 'wrap' }}>
               <span className="p1-muted">
-                当前状态为「{STATE_LABELS[visualState]}」，须经两段确认并收到服务端落库回执后才会变绿生效。
+                确认所选答复后，凭服务端回执核对原决定。
               </span>
-              <div className="p1-row">
+              <div className="p1-row" style={{ flexWrap: 'wrap' }}>
                 {onMarkDecisionRead && (
                   <button
                     type="button"
@@ -551,7 +628,7 @@ export function NeedsYouDecisionCard({
                   />
                 </label>
               )}
-              <div className="p1-row" style={{ justifyContent: 'flex-end' }}>
+              <div className="p1-row" style={{ justifyContent: 'flex-end', flexWrap: 'wrap' }}>
                 <button
                   type="button"
                   className="p1-btn"
