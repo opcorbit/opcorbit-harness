@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -16,8 +16,6 @@ import { defaultScopedCache } from '@/client-runtime';
 import { Badge, Button, Card } from '@/ui/harness';
 import type {
   BudgetLimitConfig,
-  MeteringAccountRecord,
-  ReservationViewRecord,
   UsagePeriodPreset,
   UsageSummaryResult,
 } from '@/ai/metering';
@@ -36,36 +34,50 @@ import {
 } from './model';
 import styles from './usage.module.css';
 import { BillingReconcilePanel } from './BillingReconcilePanel';
+import { UsageAudit } from './cross/UsageAudit';
 
 export interface UsageWorkspaceProps {
   initialData: UsageWorkspaceInitialData;
 }
 
+type UsageFilters = Readonly<{ period: UsagePeriodPreset; model: string }>;
+
+const INITIAL_USAGE_FILTERS: UsageFilters = { period: 'all', model: '' };
+
+type UsageSnapshot = Readonly<{
+  filters: UsageFilters;
+  data: UsageWorkspaceInitialData;
+}>;
+
+type UsageSummaryResponseData = UsageSummaryResult &
+  Omit<UsageWorkspaceInitialData, 'summary'>;
+
+type UsageRefreshScope = {
+  filters: UsageFilters;
+  request: AbortController | null;
+};
+
+type UsageStatusMessage = {
+  tone: 'good' | 'warn' | 'bad';
+  text: string;
+  source?: 'summary';
+};
+
 export function UsageWorkspace({ initialData }: UsageWorkspaceProps) {
-  const [summary, setSummary] = useState<UsageSummaryResult>(initialData.summary);
-  const [accounts, setAccounts] = useState<
-    Array<Readonly<MeteringAccountRecord> & { projectId: string }>
-  >(initialData.accounts);
-  const [limits, setLimits] = useState<Array<Readonly<BudgetLimitConfig>>>(
-    initialData.limits,
-  );
-  const [reservations, setReservations] = useState<ReservationViewRecord[]>(
-    initialData.reservations,
-  );
-  const [scopeVisibility, setScopeVisibility] = useState(
-    initialData.scopeVisibility,
-  );
+  const [filters, setFilters] = useState(INITIAL_USAGE_FILTERS);
+  const [snapshot, setSnapshot] = useState<UsageSnapshot>({
+    filters: INITIAL_USAGE_FILTERS,
+    data: initialData,
+  });
+  const { summary, accounts, limits, reservations, scopeVisibility } = snapshot.data;
+  const { period, model: selectedModel } = filters;
+  const refreshScope = useRef<UsageRefreshScope | null>(null);
 
   const [activeTab, setActiveTab] = useState<UsageTabId>('workItem');
-  const [period, setPeriod] = useState<UsagePeriodPreset>('all');
-  const [selectedModel, setSelectedModel] = useState<string>('');
   const [selectedBucketKey, setSelectedBucketKey] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [revokedCleared, setRevokedCleared] = useState(false);
-  const [statusMessage, setStatusMessage] = useState<{
-    tone: 'good' | 'warn' | 'bad';
-    text: string;
-  } | null>(null);
+  const [statusMessage, setStatusMessage] = useState<UsageStatusMessage | null>(null);
 
   // Responsible-Person Manual Close workflow state
   const [selectedReservationId, setSelectedReservationId] = useState<string>(
@@ -96,19 +108,39 @@ export function UsageWorkspace({ initialData }: UsageWorkspaceProps) {
   const [draftPerTurnYuan, setDraftPerTurnYuan] = useState<string>('');
   const [draftMaxTools, setDraftMaxTools] = useState<string>('');
 
+  useLayoutEffect(() => {
+    const scope: UsageRefreshScope = { filters: INITIAL_USAGE_FILTERS, request: null };
+    refreshScope.current = scope;
+
+    const invalidate = () => {
+      refreshScope.current = null;
+      scope.request?.abort();
+    };
+    const unsubscribe = defaultScopedCache.subscribeRevocation(() => {
+      invalidate();
+      setRevokedCleared(true);
+      setSnapshot(({ filters, data }) => ({
+        filters,
+        data: { ...data, reservations: [], accounts: [], limits: [] },
+      }));
+    });
+    return () => {
+      unsubscribe();
+      invalidate();
+    };
+  }, []);
+
   useEffect(() => {
+    if (!refreshScope.current) return;
     defaultScopedCache.set(
       { tenantId: summary.scope.tenantId, opportunityId: 'usage_ledger' },
       'usage_summary_generated_at',
       summary.generatedAt,
     );
-    return defaultScopedCache.subscribeRevocation(() => {
-      setRevokedCleared(true);
-      setReservations([]);
-      setAccounts([]);
-      setLimits([]);
-    });
   }, [summary.generatedAt, summary.scope.tenantId]);
+
+  const snapshotMatchesFilters = snapshot.filters === filters;
+  const canDrillDown = snapshotMatchesFilters && !loading;
 
   const activeBuckets = useMemo(
     () => getBucketsForTab(summary, activeTab),
@@ -116,8 +148,11 @@ export function UsageWorkspace({ initialData }: UsageWorkspaceProps) {
   );
 
   const selectedBucket = useMemo(
-    () => activeBuckets.find((b) => b.key === selectedBucketKey) ?? null,
-    [activeBuckets, selectedBucketKey],
+    () =>
+      canDrillDown
+        ? activeBuckets.find((b) => b.key === selectedBucketKey) ?? null
+        : null,
+    [activeBuckets, canDrillDown, selectedBucketKey],
   );
 
   const drilldownLeaves = useMemo(() => {
@@ -136,72 +171,87 @@ export function UsageWorkspace({ initialData }: UsageWorkspaceProps) {
 
   const distinctModels = useMemo(() => {
     const models = new Set<string>();
+    if (selectedModel) models.add(selectedModel);
     for (const ev of summary.leafEvents) {
       models.add(ev.requestedModel);
       if (ev.actualModel) models.add(ev.actualModel);
     }
     return Array.from(models).sort();
-  }, [summary.leafEvents]);
+  }, [selectedModel, summary.leafEvents]);
 
-  const refreshSummary = async (
-    nextPeriod: UsagePeriodPreset = period,
-    nextModel: string = selectedModel,
-  ) => {
+  const refreshSummary = async () => {
+    const scope = refreshScope.current;
+    if (!scope) return;
+
+    const requestedFilters = scope.filters;
+    const request = new AbortController();
+    const previousRequest = scope.request;
+    scope.request = request;
+    previousRequest?.abort();
+
+    // A request owns the UI only while both its mount and controller are current.
+    const isCurrent = () => refreshScope.current === scope && scope.request === request;
     setLoading(true);
+    setSelectedBucketKey(null);
+    setStatusMessage((message) => message?.source === 'summary' ? null : message);
     try {
-      const qs = new URLSearchParams();
-      qs.set('period', nextPeriod);
-      if (nextModel) qs.set('model', nextModel);
+      const qs = new URLSearchParams({ period: requestedFilters.period });
+      if (requestedFilters.model) qs.set('model', requestedFilters.model);
 
       const response = await fetch(`/api/v1/usage/summary?${qs.toString()}`, {
         method: 'GET',
         credentials: 'include',
+        signal: request.signal,
         headers: {
           Accept: 'application/json',
         },
       });
+      if (!isCurrent()) return;
       if (response.status === 401) {
         defaultScopedCache.clearAllOnRevocation();
         return;
       }
       const json = (await response.json()) as {
         ok: boolean;
-        data?: UsageWorkspaceInitialData & UsageSummaryResult;
+        data?: UsageSummaryResponseData;
         message?: string;
       };
+      if (!isCurrent()) return;
       if (json.ok && json.data) {
-        const d = json.data;
-        setSummary(d);
-        setAccounts(d.accounts);
-        setLimits(d.limits);
-        setReservations(d.reservations);
-        setScopeVisibility(d.scopeVisibility);
+        const { accounts, limits, reservations, scopeVisibility, ...summary } = json.data;
+        setSnapshot({
+          filters: requestedFilters,
+          data: { summary, accounts, limits, reservations, scopeVisibility },
+        });
       } else {
         setStatusMessage({
+          source: 'summary',
           tone: 'bad',
           text: json.message ?? '刷新用量数据失败',
         });
       }
     } catch {
+      if (!isCurrent()) return;
       setStatusMessage({
+        source: 'summary',
         tone: 'warn',
         text: '网络请求暂未完成，当前继续保留上次已核验快照',
       });
     } finally {
-      setLoading(false);
+      if (isCurrent()) {
+        scope.request = null;
+        setLoading(false);
+      }
     }
   };
 
-  const handlePeriodChange = (next: UsagePeriodPreset) => {
-    setPeriod(next);
-    setSelectedBucketKey(null);
-    void refreshSummary(next, selectedModel);
-  };
-
-  const handleModelFilterChange = (nextModel: string) => {
-    setSelectedModel(nextModel);
-    setSelectedBucketKey(null);
-    void refreshSummary(period, nextModel);
+  const changeFilters = (change: Partial<UsageFilters>) => {
+    const scope = refreshScope.current;
+    if (!scope) return;
+    const nextFilters = { ...scope.filters, ...change };
+    scope.filters = nextFilters;
+    setFilters(nextFilters);
+    void refreshSummary();
   };
 
   const toggleSiblingBranch = (branchId: string) => {
@@ -283,7 +333,7 @@ export function UsageWorkspace({ initialData }: UsageWorkspaceProps) {
         tone: 'good',
         text: `已完成负责人人工结案：原预占继续锁定待正式对账核销，操作号 ${json.data?.permanentlyExcludedOperationId ?? ''} 已永久禁止重发执行票据，已标记 ${branchCount} 条无依赖独立分支可局部解冻。`,
       });
-      await refreshSummary(period, selectedModel);
+      await refreshSummary();
     } catch {
       setStatusMessage({
         tone: 'bad',
@@ -357,7 +407,7 @@ export function UsageWorkspace({ initialData }: UsageWorkspaceProps) {
         tone: 'good',
         text: `正式对账核销完成（凭证 ${reconciliationRef.trim()}）：原预占已按实结金额核销释放，操作号 ${json.data?.permanentlyExcludedOperationId ?? ''} 仍永久禁止重发执行票据。`,
       });
-      await refreshSummary(period, selectedModel);
+      await refreshSummary();
     } catch {
       setStatusMessage({
         tone: 'bad',
@@ -416,7 +466,7 @@ export function UsageWorkspace({ initialData }: UsageWorkspaceProps) {
         tone: 'good',
         text: `已更新项目预算限额（版本推进至 v${limit.version + 1}），独立计费与禁止静默切户护栏保持生效。`,
       });
-      await refreshSummary(period, selectedModel);
+      await refreshSummary();
     } catch {
       setStatusMessage({ tone: 'bad', text: '更新预算限额时网络异常' });
     } finally {
@@ -450,7 +500,7 @@ export function UsageWorkspace({ initialData }: UsageWorkspaceProps) {
               className={`${styles.periodBtn}${period === opt.id ? ` ${styles.periodBtnActive}` : ''}`}
               aria-pressed={period === opt.id}
               data-testid={`usage-period-${opt.id}`}
-              onClick={() => handlePeriodChange(opt.id)}
+              onClick={() => changeFilters({ period: opt.id })}
             >
               {opt.label}
             </button>
@@ -460,7 +510,7 @@ export function UsageWorkspace({ initialData }: UsageWorkspaceProps) {
             className={styles.selectInput}
             value={selectedModel}
             data-testid="usage-model-filter"
-            onChange={(e) => handleModelFilterChange(e.target.value)}
+            onChange={(e) => changeFilters({ model: e.target.value })}
           >
             <option value="">全部模型</option>
             {distinctModels.map((m) => (
@@ -479,9 +529,10 @@ export function UsageWorkspace({ initialData }: UsageWorkspaceProps) {
               时区 {summary.timezone} · 更新 {summary.generatedAt.slice(0, 19).replace('T', ' ')}
             </span>
           </small>
+          {!snapshotMatchesFilters && <small>显示上次已核验快照</small>}
           <Button
             variant="ghost"
-            onClick={() => void refreshSummary(period, selectedModel)}
+            onClick={() => void refreshSummary()}
             disabled={loading}
             aria-label="刷新用量汇总"
           >
@@ -644,9 +695,15 @@ export function UsageWorkspace({ initialData }: UsageWorkspaceProps) {
                     return (
                       <tr
                         key={bucket.key}
-                        className={`${styles.ledgerRowInteractive}${isSelected ? ` ${styles.ledgerRowSelected}` : ''}`}
-                        onClick={() =>
-                          setSelectedBucketKey(isSelected ? null : bucket.key)
+                        className={
+                          canDrillDown
+                            ? `${styles.ledgerRowInteractive}${isSelected ? ` ${styles.ledgerRowSelected}` : ''}`
+                            : undefined
+                        }
+                        onClick={
+                          canDrillDown
+                            ? () => setSelectedBucketKey(isSelected ? null : bucket.key)
+                            : undefined
                         }
                         data-testid={`usage-row-${bucket.key}`}
                       >
@@ -1337,6 +1394,7 @@ export function UsageWorkspace({ initialData }: UsageWorkspaceProps) {
         </div>
       </Card>
 
+      <UsageAudit />
       <div data-testid="usage-billing-reconcile-mount" style={{ marginTop: 18 }}>
         <BillingReconcilePanel
           initialData={{

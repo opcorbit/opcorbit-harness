@@ -399,7 +399,7 @@ describe('Plane 1 Real Chromium Cockpit E2E (Plane1RuntimeServer + HttpCockpitAd
       const receiptEl = page.getByTestId('decision-receipt-card_e2e_approve');
       await receiptEl.waitFor({ state: 'visible', timeout: 10_000 });
       expect(await approveBadge.getAttribute('data-decision-state')).toBe(
-        'approved_persisted',
+        'recorded_execution_pending',
       );
       const receiptTextBeforeReload = (await receiptEl.textContent()) ?? '';
       expect(receiptTextBeforeReload).toMatch(/rcpt_e1_[a-f0-9]+/);
@@ -422,7 +422,7 @@ describe('Plane 1 Real Chromium Cockpit E2E (Plane1RuntimeServer + HttpCockpitAd
           .isDisabled(),
       ).toBe(true);
 
-      // Reload entire browser page -> approved_persisted + exact serverReceiptId MUST persist!
+      // Reload and verify the same receipt with execution evidence still pending.
       await page.reload({ waitUntil: 'networkidle' });
       await page
         .getByTestId('decision-receipt-card_e2e_approve')
@@ -431,7 +431,7 @@ describe('Plane 1 Real Chromium Cockpit E2E (Plane1RuntimeServer + HttpCockpitAd
         await page
           .getByTestId('decision-state-badge-card_e2e_approve')
           .getAttribute('data-decision-state'),
-      ).toBe('approved_persisted');
+      ).toBe('recorded_execution_pending');
       expect(
         await page
           .getByTestId('decision-receipt-card_e2e_approve')

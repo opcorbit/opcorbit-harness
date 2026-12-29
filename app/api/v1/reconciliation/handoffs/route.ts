@@ -6,6 +6,7 @@ import {
   getReconciliationService,
   HandoffCarryItemSchema,
   ReconciliationDomainError,
+  type ReconciliationService,
 } from '@/domain/reconciliation';
 import {
   apiErrorResponse,
@@ -63,6 +64,12 @@ const HandoffsPostSchema = z.discriminatedUnion('action', [
   DispatchHandoffBodySchema,
   RecordReturnBodySchema,
 ]);
+
+type HandoffMutationResult =
+  | ({ action: 'dispatch'; handoffReturn?: never } &
+      ReturnType<ReconciliationService['dispatchHandoff']>)
+  | ({ action: 'record_return' } &
+      ReturnType<ReconciliationService['recordHandoffReturn']>);
 
 export async function GET(request: Request) {
   const requestId = createRequestId(request);
@@ -186,88 +193,78 @@ export async function POST(request: Request) {
   }
 
   try {
+    let result: HandoffMutationResult;
     if (parsed.data.action === 'dispatch') {
-      const { ledger, version } = service.dispatchHandoff({
-        handoffGroupId: parsed.data.handoffGroupId,
-        tenantId: actor.tenantId,
-        projectId: parsed.data.projectId,
-        workItemId: parsed.data.workItemId,
-        sourceThreadId: parsed.data.sourceThreadId,
-        sourceVersion: parsed.data.sourceVersion,
-        approvalVersion: parsed.data.approvalVersion,
-        policyEpoch: runtime.getTenantPolicyEpoch(actor.tenantId),
-        requestedByActorId: actor.actorId,
-        explicitlyAuthorized: parsed.data.explicitlyAuthorized,
-        alignedUsIds: parsed.data.alignedUsIds,
-        sharedExcerptText: parsed.data.sharedExcerptText,
-        sharedExcerptDigest: parsed.data.sharedExcerptDigest,
-        targets: parsed.data.targets,
-        attemptAutoExternalDispatch: parsed.data.attemptAutoExternalDispatch,
-        carryItems: parsed.data.carryItems,
-        syntheticOnly: parsed.data.syntheticOnly,
-        createdAt: parsed.data.createdAt,
-      });
-
-      const response = apiSuccessResponse({
-        status: 201,
-        requestId,
-        operationId,
-        etagVersion: version,
-        meta: buildDefaultMeta({
-          workRev: version,
+      result = {
+        action: 'dispatch',
+        ...service.dispatchHandoff({
+          handoffGroupId: parsed.data.handoffGroupId,
+          tenantId: actor.tenantId,
+          projectId: parsed.data.projectId,
+          workItemId: parsed.data.workItemId,
+          sourceThreadId: parsed.data.sourceThreadId,
+          sourceVersion: parsed.data.sourceVersion,
+          approvalVersion: parsed.data.approvalVersion,
           policyEpoch: runtime.getTenantPolicyEpoch(actor.tenantId),
-          controlEpoch: runtime.controlPlane.getControlEpoch(actor.tenantId, null),
-          allowedActions: ['record_handoff_return'],
+          requestedByActorId: actor.actorId,
+          explicitlyAuthorized: parsed.data.explicitlyAuthorized,
+          alignedUsIds: parsed.data.alignedUsIds,
+          sharedExcerptText: parsed.data.sharedExcerptText,
+          sharedExcerptDigest: parsed.data.sharedExcerptDigest,
+          targets: parsed.data.targets,
+          attemptAutoExternalDispatch: parsed.data.attemptAutoExternalDispatch,
+          carryItems: parsed.data.carryItems,
+          syntheticOnly: parsed.data.syntheticOnly,
+          createdAt: parsed.data.createdAt,
         }),
-        data: { ledger },
-      });
-
-      const clonedBody = (await response.clone().json()) as Record<string, unknown>;
-      runtime.recordIdempotency({
-        tenantId: actor.tenantId,
-        actorId: actor.actorId,
-        scope,
-        idempotencyKey,
-        operationId,
-        paramsHash,
-        status: 201,
-        body: clonedBody,
-        etagVersion: version,
-        createdAt: new Date().toISOString(),
-      });
-
-      return response;
+      };
+    } else {
+      result = {
+        action: 'record_return',
+        ...service.recordHandoffReturn({
+          tenantId: actor.tenantId,
+          handoffGroupId: parsed.data.handoffGroupId,
+          handoffId: parsed.data.handoffId,
+          gateId: parsed.data.gateId,
+          targetThreadId: parsed.data.targetThreadId,
+          returnedForSourceVersion: parsed.data.returnedForSourceVersion,
+          returnPayloadDigest: parsed.data.returnPayloadDigest,
+          returnLocation: parsed.data.returnLocation,
+          coveredUsIds: parsed.data.coveredUsIds,
+          acceptedByActorId: actor.actorId,
+          returnedAt: parsed.data.returnedAt,
+        }),
+      };
     }
 
-    const { ledger, handoffReturn, version } = service.recordHandoffReturn({
-      tenantId: actor.tenantId,
-      handoffGroupId: parsed.data.handoffGroupId,
-      handoffId: parsed.data.handoffId,
-      gateId: parsed.data.gateId,
-      targetThreadId: parsed.data.targetThreadId,
-      returnedForSourceVersion: parsed.data.returnedForSourceVersion,
-      returnPayloadDigest: parsed.data.returnPayloadDigest,
-      returnLocation: parsed.data.returnLocation,
-      coveredUsIds: parsed.data.coveredUsIds,
-      acceptedByActorId: actor.actorId,
-      returnedAt: parsed.data.returnedAt,
-    });
-
-    const response = apiSuccessResponse({
-      status: 200,
+    const { ledger, version } = result;
+    const dispatched = result.action === 'dispatch';
+    const status = dispatched ? 201 : 200;
+    const envelope = {
+      ok: true,
+      status,
       requestId,
       operationId,
-      etagVersion: version,
       meta: buildDefaultMeta({
         workRev: version,
         policyEpoch: runtime.getTenantPolicyEpoch(actor.tenantId),
         controlEpoch: runtime.controlPlane.getControlEpoch(actor.tenantId, null),
-        allowedActions: ['view_handoff_alignment'],
+        allowedActions: dispatched ? ['record_handoff_return'] : ['view_handoff_alignment'],
       }),
-      data: { ledger, handoffReturn },
-    });
+      data: dispatched ? { ledger } : { ledger, handoffReturn: result.handoffReturn },
+    };
 
-    const clonedBody = (await response.clone().json()) as Record<string, unknown>;
+    // Use the same JSON snapshot for the first response and the stored replay.
+    const json = JSON.stringify(envelope);
+    const response = new NextResponse(json, {
+      status,
+      headers: {
+        'Cache-Control': 'no-store',
+        'Content-Type': 'application/json',
+        'x-request-id': requestId,
+        ETag: `"v${version}"`,
+      },
+    });
     runtime.recordIdempotency({
       tenantId: actor.tenantId,
       actorId: actor.actorId,
@@ -275,8 +272,8 @@ export async function POST(request: Request) {
       idempotencyKey,
       operationId,
       paramsHash,
-      status: 200,
-      body: clonedBody,
+      status,
+      body: JSON.parse(json),
       etagVersion: version,
       createdAt: new Date().toISOString(),
     });

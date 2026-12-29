@@ -22,6 +22,8 @@ export interface GlobalNeedsYouQueueTabProps {
   onSubmitDecision: (
     payload: DecisionSubmitPayload,
   ) => Promise<DecisionSubmitResult>;
+  readOnly?: boolean;
+  onLookupDecision?: (decisionId: string) => Promise<DecisionSubmitResult>;
   onSessionRevoked?: (reason: string) => void;
 }
 
@@ -32,12 +34,14 @@ export function GlobalNeedsYouQueueTab({
   onInitiateDecisionConfirm,
   onSubmitDecision,
   onSessionRevoked,
+  onLookupDecision,
+  readOnly,
 }: GlobalNeedsYouQueueTabProps) {
   const [selectedBotFilter, setSelectedBotFilter] = useState<string>('all');
   const [showResolved, setShowResolved] = useState(false);
 
   const categorized = useMemo(() => {
-    return decisions.map((item) => ({
+    return decisions.filter((item) => item.state !== 'access_lost').map((item) => ({
       item,
       resolvedState: resolveDecisionVisualState(item.state, item.receipt),
     }));
@@ -45,7 +49,7 @@ export function GlobalNeedsYouQueueTab({
 
   const pendingCount = categorized.filter(
     (x) =>
-      x.resolvedState === 'read' || x.resolvedState === 'pending_verify',
+      x.resolvedState === 'read' || x.resolvedState === 'pending_verify' || x.resolvedState === 'answer_pending',
   ).length;
 
   const visibleItems = categorized.filter((entry) => {
@@ -57,8 +61,7 @@ export function GlobalNeedsYouQueueTab({
     }
     if (
       !showResolved &&
-      (entry.resolvedState === 'approved_persisted' ||
-        entry.resolvedState === 'revoked')
+      !['read', 'pending_verify', 'answer_pending', 'recorded_execution_pending'].includes(entry.resolvedState)
     ) {
       return false;
     }
@@ -95,10 +98,10 @@ export function GlobalNeedsYouQueueTab({
           style={{ fontSize: 11.5 }}
           onClick={() => setSelectedBotFilter('all')}
         >
-          全部 ({decisions.length})
+          全部 ({categorized.length})
         </button>
         {bots.map((bot) => {
-          const countForBot = decisions.filter((d) => d.botId === bot.id).length;
+          const countForBot = categorized.filter(({ item }) => item.botId === bot.id).length;
           return (
             <button
               key={bot.id}
@@ -131,6 +134,8 @@ export function GlobalNeedsYouQueueTab({
               onMarkDecisionRead={onMarkDecisionRead}
               onInitiateDecisionConfirm={onInitiateDecisionConfirm}
               onSubmitDecision={onSubmitDecision}
+              onLookupDecision={onLookupDecision}
+              readOnly={readOnly}
               onSessionRevoked={onSessionRevoked}
             />
           ))}

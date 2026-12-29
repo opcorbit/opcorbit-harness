@@ -22,13 +22,29 @@ import type {
 import { BlindReviewCompareView } from './BlindReviewCompareView';
 import { NeedsYouDecisionCard } from './NeedsYouDecisionCard';
 
+export interface Ip01MessageSourceScope {
+  projectId: string;
+  botId: string;
+  conversationId: string;
+}
+
+export interface Ip01MessageSource extends Ip01MessageSourceScope {
+  messageId: string;
+}
+
 export interface MessageStreamViewProps {
   messages: readonly CockpitMessage[];
+  activeSourceScope?: Ip01MessageSourceScope;
+  sourceLinksByMessageId?: ReadonlyMap<string, Ip01MessageSource>;
+  sourceTarget?: (Ip01MessageSource & { requestId?: string }) | null;
+  onOpenSource?: (source: Ip01MessageSource) => void;
   decisionsById?: ReadonlyMap<string, NeedsYouDecisionItem>;
   onMarkDecisionRead?: (decisionId: string) => void | Promise<void>;
   onInitiateDecisionConfirm?: (
     decisionId: string,
   ) => Promise<DecisionDoubleConfirmChallenge>;
+  readOnly?: boolean;
+  onLookupDecision?: (decisionId: string) => Promise<DecisionSubmitResult>;
   onSubmitDecision?: (
     payload: DecisionSubmitPayload,
   ) => Promise<DecisionSubmitResult>;
@@ -36,6 +52,20 @@ export interface MessageStreamViewProps {
   onCopyText?: (text: string) => void | Promise<void>;
   syntaxHighlighter?: SyntaxHighlighterAdapter;
   emptyHint?: string;
+}
+
+function isSameSourceScope(
+  active: Ip01MessageSourceScope | undefined,
+  source: Ip01MessageSource,
+) {
+  return active?.projectId === source.projectId &&
+    active.botId === source.botId &&
+    active.conversationId === source.conversationId;
+}
+
+function focusSourceMessage(message: HTMLElement) {
+  message.scrollIntoView?.({ block: 'center' });
+  message.focus({ preventScroll: true });
 }
 
 const TOOL_STATUS_LABELS: Record<ToolCallBlock['status'], string> = {
@@ -235,10 +265,16 @@ function ToolCallItem({
 
 export function MessageStreamView({
   messages,
+  activeSourceScope,
+  sourceLinksByMessageId,
+  sourceTarget,
+  onOpenSource,
   decisionsById,
   onMarkDecisionRead,
   onInitiateDecisionConfirm,
   onSubmitDecision,
+  onLookupDecision,
+  readOnly,
   onSessionRevoked,
   onCopyText,
   syntaxHighlighter,
@@ -246,12 +282,30 @@ export function MessageStreamView({
 }: MessageStreamViewProps) {
   const [copiedMsgId, setCopiedMsgId] = useState<string | null>(null);
   const msgCopyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const messageElements = useRef(new Map<string, HTMLElement>());
+  const focusedTarget = useRef<{ key: string; element: HTMLElement } | null>(null);
 
   useEffect(() => {
     return () => {
       if (msgCopyTimerRef.current !== null) clearTimeout(msgCopyTimerRef.current);
     };
   }, []);
+
+  useEffect(() => {
+    if (!sourceTarget || !isSameSourceScope(activeSourceScope, sourceTarget)) {
+      focusedTarget.current = null;
+      return;
+    }
+    const element = messageElements.current.get(sourceTarget.messageId);
+    if (!element) return;
+    const key = JSON.stringify([
+      sourceTarget.projectId, sourceTarget.botId, sourceTarget.conversationId,
+      sourceTarget.messageId, sourceTarget.requestId,
+    ]);
+    if (focusedTarget.current?.key === key && focusedTarget.current.element === element) return;
+    focusSourceMessage(element);
+    focusedTarget.current = { key, element };
+  }, [activeSourceScope, messages, sourceTarget]);
 
   if (messages.length === 0) {
     return (
@@ -289,10 +343,20 @@ export function MessageStreamView({
           msg.decisionId && decisionsById
             ? decisionsById.get(msg.decisionId)
             : undefined;
+        const sourceLink = sourceLinksByMessageId?.get(msg.id);
+        const localSource = sourceLink && isSameSourceScope(activeSourceScope, sourceLink);
+        const canOpenSource = sourceLink && (
+          onOpenSource || (localSource && messages.some((message) => message.id === sourceLink.messageId))
+        );
 
         return (
           <article
             key={msg.id}
+            ref={(element) => {
+              if (element) messageElements.current.set(msg.id, element);
+              else messageElements.current.delete(msg.id);
+            }}
+            tabIndex={activeSourceScope ? -1 : undefined}
             className="p1-msg-card"
             data-role={msg.role}
             data-testid={`message-${msg.id}`}
@@ -306,6 +370,19 @@ export function MessageStreamView({
               </div>
               <div className="p1-row">
                 <span className="p1-muted p1-mono">{msg.timestamp}</span>
+                {canOpenSource && (
+                  <button
+                    type="button"
+                    className="p1-btn p1-btn-ghost"
+                    onClick={() => {
+                      const element = localSource ? messageElements.current.get(sourceLink.messageId) : undefined;
+                      if (element) focusSourceMessage(element);
+                      else onOpenSource?.(sourceLink);
+                    }}
+                  >
+                    定位原话
+                  </button>
+                )}
                 {msg.content && (
                   <button
                     type="button"
@@ -363,6 +440,8 @@ export function MessageStreamView({
                 onMarkDecisionRead={onMarkDecisionRead}
                 onInitiateDecisionConfirm={onInitiateDecisionConfirm}
                 onSubmitDecision={onSubmitDecision}
+                onLookupDecision={onLookupDecision}
+                readOnly={readOnly}
                 onSessionRevoked={onSessionRevoked}
               />
             )}

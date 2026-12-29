@@ -3,7 +3,6 @@ import { z } from 'zod';
 import { Sha256HexSchema } from '@contracts/identity';
 import {
   apiErrorResponse,
-  apiSuccessResponse,
   buildDefaultMeta,
   computeCanonicalParamsHash,
   createRequestId,
@@ -15,6 +14,7 @@ import {
   persistIdempotencyToPg,
   requireAuthContext,
   idempotencyKeyRequiredResponse,
+  type StoredIdempotencyRecord,
 } from '@/http';
 import { getArtifactVault } from '@/artifacts';
 import { getDeliverableStore } from '@/domain/marketing';
@@ -215,7 +215,9 @@ export async function POST(
     });
   }
 
-  const response = apiSuccessResponse({
+  const receipt = {
+    ok: true,
+    status: 200,
     requestId,
     operationId,
     meta: buildDefaultMeta({
@@ -232,35 +234,39 @@ export async function POST(
       originalReleaseEpoch: result.verification.originalReleaseEpoch ?? 1,
       currentControlEpoch,
     },
-  });
+  } as const;
 
-  if (idempotencyKey) {
-    const clonedBody = (await response.clone().json()) as Record<string, unknown>;
-    const idemRec = {
-      tenantId: actor.tenantId,
-      actorId: actor.actorId,
-      scope,
-      idempotencyKey,
+  const response = NextResponse.json(receipt, {
+    status: receipt.status,
+    headers: {
+      'Cache-Control': 'no-store',
+      'x-request-id': requestId,
+    },
+  });
+  const idemRec = {
+    tenantId: actor.tenantId,
+    actorId: actor.actorId,
+    scope,
+    idempotencyKey,
+    operationId,
+    paramsHash,
+    outcomeStatus: 'completed',
+    status: receipt.status,
+    body: receipt,
+    createdAt: result.verification.verifiedAt,
+  } satisfies StoredIdempotencyRecord;
+  try {
+    await persistIdempotencyToPg(runtime, idemRec);
+  } catch (err) {
+    const mapped = mapCorePersistenceErrorToResponse(
+      err,
+      requestId,
       operationId,
-      paramsHash,
-      outcomeStatus: 'completed' as const,
-      status: 200,
-      body: clonedBody,
-      createdAt: result.verification.verifiedAt,
-    };
-    try {
-      await persistIdempotencyToPg(runtime, idemRec);
-    } catch (err) {
-      const mapped = mapCorePersistenceErrorToResponse(
-        err,
-        requestId,
-        operationId,
-      );
-      if (mapped) return mapped;
-      throw err;
-    }
-    runtime.recordIdempotency(idemRec);
+    );
+    if (mapped) return mapped;
+    throw err;
   }
+  runtime.recordIdempotency(idemRec);
 
   return response;
 }

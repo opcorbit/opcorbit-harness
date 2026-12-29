@@ -85,17 +85,32 @@ export function detectShikiLanguage(filePath: string): string {
   return 'text';
 }
 
+const GIT_PATH_ESCAPES: Readonly<Record<string, string>> = {
+  a: '\x07',
+  b: '\b',
+  f: '\f',
+  n: '\n',
+  r: '\r',
+  t: '\t',
+  v: '\v',
+  '"': '"',
+  '\\': '\\',
+};
+
 function unquoteGitPath(raw: string): string {
-  const trimmed = raw.trim();
-  if (trimmed.startsWith('"') && trimmed.endsWith('"')) {
-    const inner = trimmed.slice(1, -1);
-    return inner
-      .replace(/\\"/g, '"')
-      .replace(/\\\\/g, '\\')
-      .replace(/\\t/g, '\t')
-      .replace(/\\n/g, '\n');
+  if (!raw.startsWith('"') || !raw.endsWith('"')) {
+    return raw;
   }
-  return trimmed;
+
+  // Each octal escape encodes a byte. Decode a run together to preserve UTF-8
+  // code points. The single replacement pass leaves escaped backslashes literal.
+  return raw.slice(1, -1).replace(/(?:\\[0-3][0-7]{2})+|\\[abfnrtv"\\]/g, (escaped) => {
+    if (escaped.length === 2) {
+      return GIT_PATH_ESCAPES[escaped.slice(1)] ?? escaped;
+    }
+    const bytes = escaped.split('\\').slice(1).map((octal) => Number.parseInt(octal, 8));
+    return Buffer.from(bytes).toString('utf8');
+  });
 }
 
 function stripDiffPrefix(rawPath: string, expectedPrefix: 'a/' | 'b/'): string | null {
@@ -115,23 +130,24 @@ function parseDiffGitHeader(line: string): { oldPath: string; newPath: string } 
   }
   const rest = line.slice('diff --git '.length);
 
-  // Quoted paths: diff --git "a/foo bar.ts" "b/foo bar.ts"
-  if (rest.startsWith('"')) {
-    const match = rest.match(/^("(?:\\.|[^"\\])*")\s+("(?:\\.|[^"\\])*")$/);
-    if (match && match[1] && match[2]) {
-      return {
-        oldPath: stripDiffPrefix(match[1], 'a/') ?? unquoteGitPath(match[1]),
-        newPath: stripDiffPrefix(match[2], 'b/') ?? unquoteGitPath(match[2]),
-      };
+  // For a path with no rename, Git uses the same spelling on both sides.
+  // An unquoted filename can itself contain the apparent " b/" separator.
+  const middle = Math.floor(rest.length / 2);
+  if (rest.startsWith('a/') && rest.slice(middle, middle + 3) === ' b/') {
+    const oldPath = rest.slice(2, middle);
+    const newPath = rest.slice(middle + 3);
+    if (oldPath === newPath) {
+      return { oldPath, newPath };
     }
   }
 
-  // Standard unquoted format: a/<old> b/<new>
-  const bMarkerIdx = rest.lastIndexOf(' b/');
-  if (bMarkerIdx > 0 && rest.startsWith('a/')) {
-    const oldPart = rest.slice(2, bMarkerIdx);
-    const newPart = rest.slice(bMarkerIdx + 3);
-    return { oldPath: oldPart, newPath: newPart };
+  // Git decides whether to quote each side independently.
+  const match = rest.match(/^("(?:\\.|[^"\\])*"|a\/[^"]*) ("(?:\\.|[^"\\])*"|b\/[^"]*)$/);
+  if (match?.[1] && match[2]) {
+    return {
+      oldPath: stripDiffPrefix(match[1], 'a/') ?? unquoteGitPath(match[1]),
+      newPath: stripDiffPrefix(match[2], 'b/') ?? unquoteGitPath(match[2]),
+    };
   }
 
   const parts = rest.split(' ');
@@ -142,6 +158,12 @@ function parseDiffGitHeader(line: string): { oldPath: string; newPath: string } 
     };
   }
   return null;
+}
+
+function parseFileMarkerPath(line: string, expectedPrefix: 'a/' | 'b/'): string | null {
+  // Git terminates a space-containing unquoted path with a tab in ---/+++ fields.
+  const pathField = line.slice(4).split('\t', 1)[0] ?? '';
+  return stripDiffPrefix(pathField, expectedPrefix);
 }
 
 const HUNK_HEADER_REGEX = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(?:\s?(.*))?$/;
@@ -246,7 +268,7 @@ export function parseUnifiedDiff(rawDiff: string): DiffFile[] {
         continue;
       }
       if (line.startsWith('--- ')) {
-        const parsedOld = stripDiffPrefix(line.slice(4), 'a/');
+        const parsedOld = parseFileMarkerPath(line, 'a/');
         currentFile.oldPath = parsedOld;
         if (parsedOld === null) {
           currentFile.status = 'added';
@@ -254,7 +276,7 @@ export function parseUnifiedDiff(rawDiff: string): DiffFile[] {
         continue;
       }
       if (line.startsWith('+++ ')) {
-        const parsedNew = stripDiffPrefix(line.slice(4), 'b/');
+        const parsedNew = parseFileMarkerPath(line, 'b/');
         currentFile.newPath = parsedNew;
         if (parsedNew === null) {
           currentFile.status = 'deleted';
@@ -456,6 +478,7 @@ export interface ExtractedDiffAnchor {
 /**
  * Locate an exact `(filePath, side, lineNumber)` anchor inside parsed diffs
  * and format surrounding context lines for inline review or worker fix prompts.
+ * A range requires ordered endpoints on the requested side of the same hunk.
  */
 export function extractAnchorFromDiff(
   diffFiles: readonly DiffFile[],
@@ -480,26 +503,22 @@ export function extractAnchorFromDiff(
   const contextRadius = Math.max(0, params.contextLines ?? 3);
   const targetEnd = params.endLineNumber ?? params.lineNumber;
 
+  if (targetEnd < params.lineNumber) {
+    return null;
+  }
+
+  const lineNumberKey = params.side === 'old' ? 'oldLineNumber' : 'newLineNumber';
   for (const hunk of file.hunks) {
-    const startIdx = hunk.lines.findIndex((line) =>
-      params.side === 'old'
-        ? line.oldLineNumber === params.lineNumber
-        : line.newLineNumber === params.lineNumber,
-    );
+    const startIdx = hunk.lines.findIndex((line) => line[lineNumberKey] === params.lineNumber);
     if (startIdx === -1) {
       continue;
     }
 
-    let endIdx = startIdx;
-    if (targetEnd > params.lineNumber) {
-      const matchedEndIdx = hunk.lines.findIndex((line) =>
-        params.side === 'old'
-          ? line.oldLineNumber === targetEnd
-          : line.newLineNumber === targetEnd,
-      );
-      if (matchedEndIdx >= startIdx) {
-        endIdx = matchedEndIdx;
-      }
+    const endIdx = targetEnd === params.lineNumber
+      ? startIdx
+      : hunk.lines.findIndex((line) => line[lineNumberKey] === targetEnd);
+    if (endIdx < startIdx) {
+      return null;
     }
 
     const sliceStart = Math.max(0, startIdx - contextRadius);

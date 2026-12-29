@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import type { z } from 'zod';
 import {
   ClientSurfaceKindSchema,
@@ -330,6 +331,7 @@ export type ContinuityD2aG3ErrorCode =
   | 'REVIEW_NOT_FOUND'
   | 'SAME_TOOL_REVIEW_FORBIDDEN'
   | 'VERSION_MISMATCH_412'
+  | 'REVIEW_ALREADY_SUBMITTED'
   | 'ISOLATION_BOUNDARY_VIOLATION'
   | 'EXECUTION_AUTHORITY_TRANSFER_FORBIDDEN'
   | 'UNRECOGNIZED_REVIEWER_TOOL'
@@ -893,7 +895,7 @@ export class ContinuityD2aG3Engine {
     };
 
     this.reviewsById.set(reviewPairId, record);
-    return { review: record, version: nextVersion };
+    return { review: structuredClone(record), version: nextVersion };
   }
 
   submitCrossToolReview(
@@ -955,21 +957,28 @@ export class ContinuityD2aG3Engine {
       );
     }
 
-    const now = input.now ?? new Date().toISOString();
+    const priorSubmission = isAuthorSide
+      ? existing.toolASubmission
+      : existing.toolBSubmission;
+    const now =
+      input.now ?? priorSubmission?.submittedAt ?? new Date().toISOString();
     IsoTimestampSchema.parse(now);
+    // Compare retries using the timestamp and generated finding IDs of the accepted receipt.
+    const submittedAt = priorSubmission?.submittedAt ?? now;
 
     const contractEntry = DualToolReviewEntrySchema.parse({
       toolId: input.toolId,
       clientSurface: input.clientSurface,
       reviewedDigest,
       verdict: input.verdict,
-      reviewedAt: now,
+      reviewedAt: submittedAt,
     });
 
     const findings: CrossToolReviewFinding[] = (input.findings ?? []).map(
       (f, idx) => ({
         findingId:
           f.findingId ??
+          priorSubmission?.findings[idx]?.findingId ??
           `fnd_${existing.reviewPairId.slice(-6)}_${idx + 1}_${randomUUID().slice(0, 4)}`,
         reviewerToolId: input.toolId,
         severity: f.severity,
@@ -996,34 +1005,43 @@ export class ContinuityD2aG3Engine {
       currency: input.currency ?? delegationDefaults.currency,
       executionAuthority: 'read_only_review_only',
       submittedByActorId: input.actorId,
-      submittedAt: now,
+      submittedAt,
       contractEntry,
     };
 
-    if (isAuthorSide) {
-      existing.toolASubmission = submission;
-    } else {
-      existing.toolBSubmission = submission;
+    if (priorSubmission) {
+      if (!isDeepStrictEqual(priorSubmission, submission)) {
+        throw new ContinuityD2aG3Error(
+          'REVIEW_ALREADY_SUBMITTED',
+          'A different review is already submitted for this tool and source version (US-136)',
+          409,
+        );
+      }
+      return { review: structuredClone(existing), version: existing.version };
     }
 
-    if (existing.toolASubmission && existing.toolBSubmission) {
-      existing.contractReview = DualToolSameVersionReviewSchema.parse({
-        reviewPairId: existing.reviewPairId,
-        tenantId: existing.tenantId,
-        targetVersionDigest: existing.selectionDigestSha256,
-        toolA: existing.toolASubmission.contractEntry,
-        toolB: existing.toolBSubmission.contractEntry,
-      });
-      existing.status = 'dual_reviewed';
-    } else {
-      existing.status = 'partially_reviewed';
-    }
+    const toolASubmission = isAuthorSide ? submission : existing.toolASubmission;
+    const toolBSubmission = isReviewerSide ? submission : existing.toolBSubmission;
+    const contractReview =
+      toolASubmission && toolBSubmission
+        ? DualToolSameVersionReviewSchema.parse({
+            reviewPairId: existing.reviewPairId,
+            tenantId: existing.tenantId,
+            targetVersionDigest: existing.selectionDigestSha256,
+            toolA: toolASubmission.contractEntry,
+            toolB: toolBSubmission.contractEntry,
+          })
+        : null;
 
     const nextVersion = this.bumpTenantVersion(input.tenantId);
+    existing.toolASubmission = toolASubmission;
+    existing.toolBSubmission = toolBSubmission;
+    existing.contractReview = contractReview;
+    existing.status = contractReview ? 'dual_reviewed' : 'partially_reviewed';
     existing.version = nextVersion;
     existing.updatedAt = now;
 
-    return { review: existing, version: nextVersion };
+    return { review: structuredClone(existing), version: nextVersion };
   }
 
   recordRevisionDisposition(
@@ -1100,7 +1118,7 @@ export class ContinuityD2aG3Engine {
     existing.version = nextTenantVersion;
     existing.updatedAt = now;
 
-    return { review: existing, version: nextTenantVersion };
+    return { review: structuredClone(existing), version: nextTenantVersion };
   }
 
   getReview(
@@ -1109,7 +1127,7 @@ export class ContinuityD2aG3Engine {
   ): CrossToolSameVersionReviewRecord | null {
     const rec = this.reviewsById.get(reviewPairId);
     if (!rec || rec.tenantId !== tenantId) return null;
-    return rec;
+    return structuredClone(rec);
   }
 
   listReviews(
@@ -1120,7 +1138,7 @@ export class ContinuityD2aG3Engine {
     for (const rec of this.reviewsById.values()) {
       if (rec.tenantId !== tenantId) continue;
       if (projectId && rec.projectId !== projectId) continue;
-      results.push(rec);
+      results.push(structuredClone(rec));
     }
     return results.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
   }

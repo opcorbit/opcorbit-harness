@@ -9,6 +9,7 @@ export class CrossToolReconcileError extends Error {
     | 'EXCHANGE_NOT_FOUND'
     | 'SYNTHETIC_ONLY_REQUIRED'
     | 'RESIGN_PRECONDITION_UNMET'
+    | 'REPLY_GENERATION_NOT_ACTIVE'
     | 'REVOKED_BODY_READ_BLOCKED'
     | 'EXCHANGE_ALREADY_REVOKED'
     | 'OLD_CLIENT_NOT_STOPPED_TAKEOVER_BLOCKED'
@@ -312,11 +313,11 @@ export class CrossToolReconcile154Engine {
 
     this.exchanges.set(dispatchId, exchange);
     const version = this.bumpTenantVersion(input.tenantId);
-    return { exchange, version };
+    return { exchange: structuredClone(exchange), version };
   }
 
   /**
-   * Exception 1a: Timeout leaves the exchange strictly in `timeout_pending_verification`.
+   * Exception 1a: Record the timeout once the active window closes.
    */
   markTimeoutPendingCheck(params: {
     tenantId: string;
@@ -332,16 +333,27 @@ export class CrossToolReconcile154Engine {
       );
     }
     const now = params.observedAt ?? new Date().toISOString();
+    const activeWindowExpired = Date.parse(now) > Date.parse(exchange.expiresAt);
+    if (
+      exchange.status === 'accepted_completed' ||
+      exchange.status === 'timeout_pending_verification' ||
+      !activeWindowExpired
+    ) {
+      return {
+        exchange: structuredClone(exchange),
+        version: this.getTenantVersion(params.tenantId),
+      };
+    }
+
     exchange.status = 'timeout_pending_verification';
     exchange.timeoutObservedAt = now;
     exchange.updatedAt = now;
     const version = this.bumpTenantVersion(params.tenantId);
-    return { exchange, version };
+    return { exchange: structuredClone(exchange), version };
   }
 
   /**
-   * Exception 1b: Re-sign after timeout is HARD-BLOCKED unless BOTH
-   * `confirmedUnacceptedByTarget === true` AND `ledgerReconciledCleared === true`.
+   * Exception 1b: Re-sign consumes a pending timeout after both confirmations.
    */
   resignAfterTimeout(params: {
     tenantId: string;
@@ -361,12 +373,13 @@ export class CrossToolReconcile154Engine {
       );
     }
     if (
+      exchange.status !== 'timeout_pending_verification' ||
       !params.confirmedUnacceptedByTarget ||
       !params.ledgerReconciledCleared
     ) {
       throw new CrossToolReconcileError(
         'RESIGN_PRECONDITION_UNMET',
-        'Timeout re-sign hard-blocked: must confirm BOTH target non-acceptance (confirmedUnacceptedByTarget=true) AND cleared ledger reconciliation (ledgerReconciledCleared=true)',
+        'Re-sign requires a pending timeout and both confirmations: target non-acceptance and cleared ledger reconciliation',
         409,
       );
     }
@@ -391,7 +404,7 @@ export class CrossToolReconcile154Engine {
     exchange.updatedAt = now;
 
     const version = this.bumpTenantVersion(params.tenantId);
-    return { exchange, version };
+    return { exchange: structuredClone(exchange), version };
   }
 
   /**
@@ -410,17 +423,7 @@ export class CrossToolReconcile154Engine {
     const replyDigestSha256 = sha256Hex(input.replyBody);
 
     if (exchange.revoked) {
-      exchange.updatedAt = observedAt;
-      const version = this.bumpTenantVersion(input.tenantId);
-      return {
-        outcome: 'rejected_revoked',
-        acceptedCount: exchange.acceptedCount,
-        duplicateIgnoredCount: exchange.duplicateIgnoredCount,
-        isolatedLateReplyCount: exchange.isolatedLateReplies.length,
-        overwroteActiveDecision: false,
-        exchange,
-        version,
-      };
+      return this.finishReplyIngestion(exchange, 'rejected_revoked', observedAt);
     }
 
     // 1. Out-of-order / stale generation late reply -> ISOLATE!
@@ -441,41 +444,21 @@ export class CrossToolReconcile154Engine {
         overwroteActiveDecision: false,
         observedAt,
       });
-      exchange.updatedAt = observedAt;
-      const version = this.bumpTenantVersion(input.tenantId);
-      return {
-        outcome: 'stale_late_reply_isolated',
-        acceptedCount: exchange.acceptedCount,
-        duplicateIgnoredCount: exchange.duplicateIgnoredCount,
-        isolatedLateReplyCount: exchange.isolatedLateReplies.length,
-        overwroteActiveDecision: false,
-        exchange,
-        version,
-      };
+      return this.finishReplyIngestion(exchange, 'stale_late_reply_isolated', observedAt);
     }
 
     // 2. Duplicate check within active generation (before expiry check so retries of an already-accepted reply stay deduplicated)
     const replyKey = `${input.generation}:${input.replyId}:${replyDigestSha256}`;
-    const sameGenAlreadyAccepted =
-      exchange.acceptedReply !== null &&
-      exchange.acceptedReply.generation === input.generation;
+    const activeGenerationAlreadyHasDecision =
+      input.generation === exchange.activeGeneration &&
+      exchange.acceptedReply !== null;
 
     if (
       exchange.seenReplyKeys.includes(replyKey) ||
-      sameGenAlreadyAccepted
+      activeGenerationAlreadyHasDecision
     ) {
       exchange.duplicateIgnoredCount += 1;
-      exchange.updatedAt = observedAt;
-      const version = this.bumpTenantVersion(input.tenantId);
-      return {
-        outcome: 'duplicate_ignored',
-        acceptedCount: exchange.acceptedCount,
-        duplicateIgnoredCount: exchange.duplicateIgnoredCount,
-        isolatedLateReplyCount: exchange.isolatedLateReplies.length,
-        overwroteActiveDecision: false,
-        exchange,
-        version,
-      };
+      return this.finishReplyIngestion(exchange, 'duplicate_ignored', observedAt);
     }
 
     // 3. Expired reply past valid window -> ISOLATE pending review, NEVER overwrite!
@@ -491,17 +474,15 @@ export class CrossToolReconcile154Engine {
         overwroteActiveDecision: false,
         observedAt,
       });
-      exchange.updatedAt = observedAt;
-      const version = this.bumpTenantVersion(input.tenantId);
-      return {
-        outcome: 'expired_reply_isolated_pending_review',
-        acceptedCount: exchange.acceptedCount,
-        duplicateIgnoredCount: exchange.duplicateIgnoredCount,
-        isolatedLateReplyCount: exchange.isolatedLateReplies.length,
-        overwroteActiveDecision: false,
-        exchange,
-        version,
-      };
+      return this.finishReplyIngestion(exchange, 'expired_reply_isolated_pending_review', observedAt);
+    }
+
+    if (input.generation !== exchange.activeGeneration) {
+      throw new CrossToolReconcileError(
+        'REPLY_GENERATION_NOT_ACTIVE',
+        'Cannot accept a reply from a generation that has not been issued',
+        409,
+      );
     }
 
     // 4. Valid active-generation first arrival -> accept strictly ONCE!
@@ -517,16 +498,23 @@ export class CrossToolReconcile154Engine {
     };
     exchange.acceptedCount += 1;
     exchange.status = 'accepted_completed';
-    exchange.updatedAt = observedAt;
+    return this.finishReplyIngestion(exchange, 'accepted_once', observedAt);
+  }
 
-    const version = this.bumpTenantVersion(input.tenantId);
+  private finishReplyIngestion(
+    exchange: CrossToolExchangeRecord,
+    outcome: IngestCrossToolReplyResult['outcome'],
+    observedAt: string,
+  ): IngestCrossToolReplyResult {
+    exchange.updatedAt = observedAt;
+    const version = this.bumpTenantVersion(exchange.tenantId);
     return {
-      outcome: 'accepted_once',
+      outcome,
       acceptedCount: exchange.acceptedCount,
       duplicateIgnoredCount: exchange.duplicateIgnoredCount,
       isolatedLateReplyCount: exchange.isolatedLateReplies.length,
       overwroteActiveDecision: false,
-      exchange,
+      exchange: structuredClone(exchange),
       version,
     };
   }
@@ -570,7 +558,7 @@ export class CrossToolReconcile154Engine {
     exchange.updatedAt = now;
 
     const version = this.bumpTenantVersion(params.tenantId);
-    return { exchange, version };
+    return { exchange: structuredClone(exchange), version };
   }
 
   /**
@@ -594,7 +582,7 @@ export class CrossToolReconcile154Engine {
       bodyAccessible: true,
       payloadBody: exchange.payloadBody,
       acceptedReplyBody: exchange.acceptedReply?.bodyText ?? null,
-      deliveredScopeRecord: exchange.deliveredScopeRecord,
+      deliveredScopeRecord: structuredClone(exchange.deliveredScopeRecord),
     };
   }
 
@@ -618,7 +606,7 @@ export class CrossToolReconcile154Engine {
         : null;
     exchange.updatedAt = now;
     const version = this.bumpTenantVersion(params.tenantId);
-    return { exchange, version };
+    return { exchange: structuredClone(exchange), version };
   }
 
   /**
@@ -690,7 +678,7 @@ export class CrossToolReconcile154Engine {
       allowed: true,
       newActiveOwnerClientId: params.requestingClientId,
       generationAtTakeover: nextGen,
-      exchange,
+      exchange: structuredClone(exchange),
       version,
     };
   }
@@ -701,13 +689,13 @@ export class CrossToolReconcile154Engine {
   ): CrossToolExchangeRecord | null {
     const rec = this.exchanges.get(dispatchId);
     if (!rec || rec.tenantId !== tenantId) return null;
-    return rec;
+    return structuredClone(rec);
   }
 
   listExchanges(tenantId: string): CrossToolExchangeRecord[] {
-    return Array.from(this.exchanges.values()).filter(
-      (e) => e.tenantId === tenantId,
-    );
+    return Array.from(this.exchanges.values())
+      .filter((exchange) => exchange.tenantId === tenantId)
+      .map((exchange) => structuredClone(exchange));
   }
 }
 

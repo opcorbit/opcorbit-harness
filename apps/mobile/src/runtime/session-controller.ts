@@ -43,7 +43,7 @@ import {
   type OfflineGuardState,
   type VerifiedTargetSnapshot,
 } from './offline-guard';
-import { defaultScopedCache, type ScopedCacheStore } from './scoped-cache';
+import { defaultScopedCache, ScopedCacheStore } from './scoped-cache';
 
 export interface MobileDraftsState {
   todayQuickMemo: string;
@@ -148,6 +148,7 @@ export class MobileSessionController {
   private readonly activeControllers = new Set<AbortController>();
   private readonly unsubscribeCache: () => void;
   private wipingFromController = false;
+  private rehydrateSequence = 0;
 
   constructor(options: {
     cacheStore?: ScopedCacheStore;
@@ -173,7 +174,10 @@ export class MobileSessionController {
       if (reason === 'actor_switch_hygiene' || reason === 'manual_signout') {
         return;
       }
-      this.atomicClearOnRevocation(reason, { showRevokedNotice: true });
+      this.atomicClearOnRevocation(reason, {
+        showRevokedNotice: true,
+        clearCacheStore: false,
+      });
     });
   }
 
@@ -236,6 +240,33 @@ export class MobileSessionController {
         this.snapshot.requestGeneration === generation,
       finish: () => {
         this.activeControllers.delete(controller);
+      },
+    };
+  }
+
+  private beginTrackedRehydrate() {
+    const req = this.beginTrackedRequest();
+    const sequence = ++this.rehydrateSequence;
+    const { syncGeneration } = this.snapshot.offlineGuard;
+    const cacheStore = new ScopedCacheStore();
+
+    // The API clears its cache as soon as it sees a revocation. Forward that
+    // signal only while it belongs to the live request generation.
+    const unsubscribe = cacheStore.subscribeRevocation((reason) => {
+      if (req.isCurrent()) this.cacheStore.clearAllOnRevocation(reason);
+    });
+
+    return {
+      signal: req.signal,
+      cacheStore,
+      isCurrent: req.isCurrent,
+      canCommit: () =>
+        req.isCurrent() &&
+        this.rehydrateSequence === sequence &&
+        this.snapshot.offlineGuard.syncGeneration === syncGeneration,
+      finish: () => {
+        unsubscribe();
+        req.finish();
       },
     };
   }
@@ -374,6 +405,9 @@ export class MobileSessionController {
     this.emit({
       ...this.snapshot,
       offlineGuard: nextGuard,
+      foregroundAuthPending:
+        this.snapshot.foregroundAuthPending &&
+        nextGuard.syncGeneration === this.snapshot.offlineGuard.syncGeneration,
       lastLifecycleEvent: lifecycleEvent,
     });
   }
@@ -575,7 +609,7 @@ export class MobileSessionController {
 
   /**
    * Authoritative server re-read of session + target drafts/opportunities + inbox.
-   * Discards late responses if requestGeneration changed while in flight (0 echo).
+   * Only the latest read of the current session and guard generation can publish.
    */
   async rehydrateFromServer(params: {
     baseUrl: string;
@@ -583,7 +617,7 @@ export class MobileSessionController {
     targetOpportunityIds?: string[];
     fetchImpl?: typeof fetch;
   }): Promise<{ ok: boolean; revoked: boolean; ignoredStale: boolean }> {
-    const req = this.beginTrackedRequest();
+    const req = this.beginTrackedRehydrate();
     const startGuard = this.snapshot.offlineGuard;
     const startToken = this.snapshot.sessionToken;
 
@@ -617,20 +651,18 @@ export class MobileSessionController {
         targetOpportunityIds: opportunityIds,
         expectedSyncGeneration: startGuard.syncGeneration,
         signal: req.signal,
-        cacheStore: this.cacheStore,
+        cacheStore: req.cacheStore,
         fetchImpl: params.fetchImpl,
       });
 
-      // C01 / Account-Switch Zero-Echo Guard: discard stale async responses completely!
-      if (!req.isCurrent()) {
-        return { ok: false, revoked: false, ignoredStale: true };
-      }
-
-      if (result.revoked) {
+      if (result.revoked && req.isCurrent()) {
         this.atomicClearOnRevocation('server_rehydrate_revoked_401', {
           showRevokedNotice: true,
         });
         return { ok: false, revoked: true, ignoredStale: false };
+      }
+      if (!req.canCommit()) {
+        return { ok: false, revoked: false, ignoredStale: true };
       }
 
       const nextInbox = result.ok
@@ -882,6 +914,7 @@ export class MobileSessionController {
     const shouldVerifyForeground =
       this.snapshot.authStatus === 'AUTHENTICATED' &&
       Boolean(this.snapshot.sessionToken);
+    const req = shouldVerifyForeground ? this.beginTrackedRehydrate() : null;
 
     this.emit({
       ...this.snapshot,
@@ -893,11 +926,10 @@ export class MobileSessionController {
         : '切回前台：当前未认证，维持审批硬锁定',
     });
 
-    if (!shouldVerifyForeground) {
+    if (!req) {
       return;
     }
 
-    const req = this.beginTrackedRequest();
     const draftIds = Array.from(
       new Set(
         this.snapshot.inboxItems
@@ -920,7 +952,7 @@ export class MobileSessionController {
         prevAppState,
         nextAppState: 'active',
         guardState: foregroundLocked,
-        cacheStore: this.cacheStore,
+        cacheStore: req.cacheStore,
         baseUrl: params.baseUrl,
         sessionToken: this.snapshot.sessionToken,
         targetDraftIds: draftIds,
@@ -930,15 +962,15 @@ export class MobileSessionController {
         fetchImpl: params.fetchImpl,
       });
 
-      if (!req.isCurrent()) {
-        return;
-      }
-
-      if (result.action === 'revoked_cleared') {
+      if (result.action === 'revoked_cleared' && req.isCurrent()) {
         this.atomicClearOnRevocation(
           result.revocationReason ?? 'foreground_resume_revoked',
           { showRevokedNotice: true },
         );
+        return;
+      }
+
+      if (!req.canCommit()) {
         return;
       }
 

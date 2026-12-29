@@ -1,8 +1,8 @@
 import { NextResponse } from 'next/server';
 import { z } from 'zod';
+import { Sha256HexSchema } from '@contracts/identity';
 import {
   BlindReviewError,
-  evaluateBlindReviewOutcome,
   getBlindReviewService,
   getBlindReviewViewForSeat,
   submitBlindReviewVerdict,
@@ -30,7 +30,8 @@ const SubmitVerdictBodySchema = z.object({
   roundId: z.string().min(6).max(128),
   seatId: z.enum(['RV1', 'RV2', 'RV3']),
   artifactVersion: z.number().int().positive(),
-  artifactSha8: z.string().length(8),
+  artifactSha256: Sha256HexSchema,
+  artifactSha8: z.string().length(8).optional(),
   actualModel: z.string().min(1).max(120).optional(),
   verdict: z.enum(['approve', 'request_changes', 'p0_block']),
   rationale: z.string().min(1).max(2000),
@@ -162,12 +163,26 @@ export async function POST(
     }
   }
 
+  if (
+    parsed.data.artifactVersion !== round.artifactVersion ||
+    parsed.data.artifactSha256 !== round.artifactSha256 ||
+    (parsed.data.artifactSha8 !== undefined && parsed.data.artifactSha8 !== round.artifactSha8)
+  ) {
+    return apiErrorResponse({
+      status: 412,
+      code: 'PRECONDITION_VERSION_MISMATCH',
+      message: 'Verdict must match the round artifact version and full SHA-256 digest',
+      requestId,
+      operationId,
+    });
+  }
+
   try {
     const updated = submitBlindReviewVerdict(round, {
       seatId: parsed.data.seatId,
       reviewerActorId: actor.actorId,
       artifactVersion: parsed.data.artifactVersion,
-      artifactSha8: parsed.data.artifactSha8,
+      artifactSha8: round.artifactSha8,
       actualModel: parsed.data.actualModel,
       verdict: parsed.data.verdict,
       rationale: parsed.data.rationale,
@@ -188,17 +203,14 @@ export async function POST(
         policyEpoch: managed.policyEpoch,
         controlEpoch: managed.controlEpoch,
         allowedActions:
-          updated.status === 'revealed'
+          updated.revealedAt !== null
             ? ['arbitrate_blind_review', 'start_revision_round']
             : ['wait_remaining_seats'],
       }),
       data: {
         roundStatus: updated.status,
         seatView,
-        evaluation:
-          updated.status === 'revealed'
-            ? evaluateBlindReviewOutcome(updated)
-            : null,
+        evaluation: seatView.evaluation,
       },
     });
 

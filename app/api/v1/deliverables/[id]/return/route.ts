@@ -16,6 +16,7 @@ import {
   uniformNotFoundResponse,
   idempotencyKeyRequiredResponse,
   withCorePersistenceTransaction,
+  type StoredIdempotencyRecord,
 } from '@/http';
 import { getDeliverableStore } from '@/domain/marketing';
 
@@ -28,6 +29,37 @@ const ReturnBodySchema = z.object({
   requiredChanges: z.array(z.string().min(2).max(300)).min(1),
   ifMatchVersion: z.number().int().positive().optional(),
 });
+
+type StoredReturnReceipt = Pick<StoredIdempotencyRecord, 'body' | 'status'>;
+
+type ReturnReceipt = {
+  serializedBody: string;
+  body: StoredReturnReceipt['body'];
+  init: { status: number; statusText: string; headers: Headers };
+};
+
+async function readReturnReceipt(response: NextResponse): Promise<ReturnReceipt> {
+  const serializedBody = await response.text();
+  return {
+    serializedBody,
+    body: JSON.parse(serializedBody) as ReturnReceipt['body'],
+    init: {
+      status: response.status,
+      statusText: response.statusText,
+      headers: new Headers(response.headers),
+    },
+  };
+}
+
+function replayReturnReceipt({ body, status }: StoredReturnReceipt): NextResponse {
+  return NextResponse.json(body, {
+    status,
+    headers: {
+      'Cache-Control': 'no-store',
+      'X-Idempotency-Replayed': 'true',
+    },
+  });
+}
 
 export async function POST(
   request: Request,
@@ -119,13 +151,7 @@ export async function POST(
   }
 
   if (reserved.kind === 'replay') {
-    return NextResponse.json(reserved.record.body, {
-      status: reserved.record.status,
-      headers: {
-        'Cache-Control': 'no-store',
-        'X-Idempotency-Replayed': 'true',
-      },
-    });
+    return replayReturnReceipt(reserved.record);
   }
 
   const releaseInFlight = () => {
@@ -203,27 +229,28 @@ export async function POST(
     });
   }
 
-  const response = apiSuccessResponse({
-    requestId,
-    operationId,
-    etagVersion: result.draft.record.version,
-    meta: buildDefaultMeta({
-      workRev: result.draft.record.evidenceVersion,
-      policyEpoch: result.draft.record.policyEpoch,
-      controlEpoch: runtime.controlPlane.getControlEpoch(
-        actor.tenantId,
-        result.draft.record.opportunityId,
-      ),
-      allowedActions: ['redraft_deliverable_version'],
-      blockingReasons: ['returned_for_revision_download_blocked'],
+  const receipt = await readReturnReceipt(
+    apiSuccessResponse({
+      requestId,
+      operationId,
+      etagVersion: result.draft.record.version,
+      meta: buildDefaultMeta({
+        workRev: result.draft.record.evidenceVersion,
+        policyEpoch: result.draft.record.policyEpoch,
+        controlEpoch: runtime.controlPlane.getControlEpoch(
+          actor.tenantId,
+          result.draft.record.opportunityId,
+        ),
+        allowedActions: ['redraft_deliverable_version'],
+        blockingReasons: ['returned_for_revision_download_blocked'],
+      }),
+      data: {
+        deliverable: result.draft,
+      },
     }),
-    data: {
-      deliverable: result.draft,
-    },
-  });
+  );
 
-  const clonedBody = (await response.clone().json()) as Record<string, unknown>;
-  const idemRec = {
+  const idemRec: StoredIdempotencyRecord = {
     tenantId: actor.tenantId,
     actorId: actor.actorId,
     scope,
@@ -231,15 +258,14 @@ export async function POST(
     operationId,
     paramsHash,
     expectedVersion: ifMatchVersion,
-    outcomeStatus: 'completed' as const,
-    status: 200,
-    body: clonedBody,
+    outcomeStatus: 'completed',
+    status: receipt.init.status,
+    body: receipt.body,
     etagVersion: result.draft.record.version,
     createdAt: new Date().toISOString(),
   };
 
-  let pgReplayedRecord: { status: number; body: Record<string, unknown> } | null =
-    null;
+  const transactionResult: { replay?: StoredReturnReceipt } = {};
   try {
     await withCorePersistenceTransaction(runtime, async (tx) => {
       const pgRes = await tx.reserveIdempotencyInFlight({
@@ -252,10 +278,7 @@ export async function POST(
         expectedVersion: ifMatchVersion,
       });
       if (pgRes.kind === 'replay') {
-        pgReplayedRecord = {
-          status: pgRes.record.status,
-          body: pgRes.record.body,
-        };
+        transactionResult.replay = pgRes.record;
         return;
       }
       // Canonical lock order: releases (FOR UPDATE) -> deliverable_drafts (FOR UPDATE) -> artifacts
@@ -274,22 +297,12 @@ export async function POST(
     throw err;
   }
 
-  if (pgReplayedRecord) {
+  if (transactionResult.replay) {
     releaseInFlight();
-    const replay = pgReplayedRecord as {
-      status: number;
-      body: Record<string, unknown>;
-    };
-    return NextResponse.json(replay.body, {
-      status: replay.status,
-      headers: {
-        'Cache-Control': 'no-store',
-        'X-Idempotency-Replayed': 'true',
-      },
-    });
+    return replayReturnReceipt(transactionResult.replay);
   }
 
   store.publishReturnedDraft(result.draft, result.stagedArtifactEntry);
   runtime.recordIdempotency(idemRec);
-  return response;
+  return new NextResponse(receipt.serializedBody, receipt.init);
 }

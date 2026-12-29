@@ -2228,6 +2228,7 @@ export async function pgUpsertConversation(
 export async function pgLoadConversations(
   pool: PgQueryable,
   tenantId: string,
+  scope?: Pick<ConversationThread, 'actorId' | 'projectId' | 'botId'>,
 ): Promise<PersistedConversationBundle[]> {
   await ensureSchemaIfPool(pool);
   const convRes = await pool.query<{
@@ -2252,8 +2253,10 @@ export async function pgLoadConversations(
     created_at: Date | string;
     updated_at: Date | string;
   }>(
-    `SELECT * FROM conversations WHERE tenant_id = $1 ORDER BY created_at ASC`,
-    [tenantId],
+    `SELECT * FROM conversations WHERE tenant_id = $1
+       ${scope ? 'AND actor_id = $2 AND project_id = $3 AND bot_id = $4' : ''}
+       ORDER BY created_at ASC, id ASC`,
+    scope ? [tenantId, scope.actorId, scope.projectId, scope.botId] : [tenantId],
   );
 
   if (convRes.rows.length === 0) return [];

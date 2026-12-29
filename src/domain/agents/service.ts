@@ -859,7 +859,7 @@ export class AgentLifecycleService {
       input.defaultExecutionMode ?? 'byos_internal_self_use';
 
     return {
-      draftId: `drf_${randomUUID().replace(/-/g, '').slice(0, 12)}`,
+      draftId: `drf_${globalThis.crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`,
       tenantId: input.tenantId,
       projectId: input.projectId,
       createdByActorId: input.createdByActorId,

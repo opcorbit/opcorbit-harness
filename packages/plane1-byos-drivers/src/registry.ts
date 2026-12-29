@@ -1,3 +1,4 @@
+import { basename, delimiter, isAbsolute, sep } from 'node:path';
 import {
   DriverCircuitBreaker,
   assertExplicitFallbackNotice,
@@ -17,7 +18,13 @@ import {
   type GrokDriverOptions,
 } from './drivers/grok-driver';
 import { ByosDriverError, isByosDriverError } from './errors';
-import { DefaultProcessGroupController } from './process-runner';
+import {
+  DefaultProcessGroupController,
+  assertNoNulBytes,
+  assertSessionFenceActive,
+  probeBinaryVersion,
+} from './process-runner';
+import { assertCliVersionSupported } from './semver-pin';
 import type {
   AbortTurnResult,
   BucketConcurrencyLock,
@@ -34,6 +41,8 @@ import type {
   ProcessGroupController,
   SessionFence,
 } from './types';
+
+const defaultDriverBinaries = new WeakMap<ByosDriver, string>();
 
 export interface ByosDriverRegistryOptions {
   readonly circuitBreaker?: DriverCircuitBreaker;
@@ -303,13 +312,7 @@ export class ByosDriverRegistry {
     }
   }
 
-  private async *executeWithCircuitBreaker(
-    driverId: ByosDriverId,
-    request: ByosTurnRequest,
-    resumeSessionId: string | undefined,
-  ): AsyncGenerator<ByosStreamEvent> {
-    const driver = this.get(driverId);
-
+  private assertCircuitAllowsExecution(driverId: ByosDriverId): void {
     const gate = this.circuitBreaker.canExecute(driverId);
     if (!gate.allowed) {
       assertExplicitFallbackNotice(gate.decision);
@@ -329,25 +332,98 @@ export class ByosDriverRegistry {
         },
       );
     }
+  }
+
+  private async verifyDefaultDriverVersion(
+    driver: ByosDriver,
+    binaryPath: string,
+    request: ByosTurnRequest,
+  ): Promise<void> {
+    const { driverId } = driver;
+    const assertTurnActive = () => {
+      assertSessionFenceActive(driverId, request.sessionFence);
+      if (request.abortSignal?.aborted) {
+        throw new ByosDriverError(
+          'ERR_PROCESS_ABORTED',
+          `Execution aborted before spawning "${driverId}"`,
+          { driverId },
+        );
+      }
+    };
+    assertTurnActive();
+
+    let probePath = binaryPath;
+    let sourceEnv = request.sourceEnv ?? process.env;
+    if (request.cwd !== undefined && request.cwd !== process.cwd()) {
+      assertNoNulBytes(request.cwd, 'cwd', driverId);
+      const cwd = isAbsolute(request.cwd)
+        ? request.cwd
+        : `${process.cwd()}${sep}${request.cwd}`;
+      // The version prober runs from the parent cwd. Keep relative executable
+      // and PATH lookups anchored to the directory the turn will run in.
+      if (!isAbsolute(binaryPath) && basename(binaryPath) !== binaryPath) {
+        probePath = `${cwd}${sep}${binaryPath}`;
+      }
+      if (sourceEnv.PATH !== undefined) {
+        sourceEnv = {
+          ...sourceEnv,
+          PATH: sourceEnv.PATH.split(delimiter)
+            .map((directory) => isAbsolute(directory) ? directory : `${cwd}${sep}${directory}`)
+            .join(delimiter),
+        };
+      }
+    }
+
+    const probe = await probeBinaryVersion({ driverId, binaryPath: probePath, sourceEnv });
+    assertTurnActive();
+    if (!probe.available) {
+      throw new ByosDriverError(
+        'ERR_CLI_BINARY_UNAVAILABLE',
+        `Unable to verify "${driverId}" CLI version: ${probe.errorMessage ?? 'binary unavailable'}`,
+        { driverId },
+      );
+    }
+    assertCliVersionSupported(
+      driverId,
+      probe.stdout.trim() || probe.stderr.trim(),
+      driver.versionSpec,
+    );
+  }
+
+  private async *executeWithCircuitBreaker(
+    driverId: ByosDriverId,
+    request: ByosTurnRequest,
+    resumeSessionId: string | undefined,
+  ): AsyncGenerator<ByosStreamEvent> {
+    const driver = this.get(driverId);
+    this.assertCircuitAllowsExecution(driverId);
+    const binaryPath = defaultDriverBinaries.get(driver);
 
     const enrichedRequest: ByosTurnRequest = {
       ...request,
+      sourceEnv: binaryPath === undefined
+        ? request.sourceEnv
+        : { ...(request.sourceEnv ?? process.env) },
       processGroupController:
         request.processGroupController ?? this.processGroupController,
       sessionFence: request.sessionFence ?? this.defaultSessionFence,
       bucketLock: request.bucketLock ?? this.bucketLock,
     };
 
-    const stream =
-      resumeSessionId !== undefined
-        ? driver.resumeTurn({
-            ...enrichedRequest,
-            sessionId: resumeSessionId,
-          })
-        : driver.runTurn(enrichedRequest);
-
     let completedCleanly = false;
     try {
+      if (binaryPath !== undefined) {
+        await this.verifyDefaultDriverVersion(driver, binaryPath, enrichedRequest);
+        this.assertCircuitAllowsExecution(driverId);
+      }
+      const stream =
+        resumeSessionId !== undefined
+          ? driver.resumeTurn({
+              ...enrichedRequest,
+              sessionId: resumeSessionId,
+            })
+          : driver.runTurn(enrichedRequest);
+
       for await (const event of stream) {
         if (event.type === 'turn_completed') {
           completedCleanly = true;
@@ -414,26 +490,22 @@ export function createDefaultByosDriverRegistry(
     processGroupController,
   });
 
-  registry
-    .register(
-      new AgyByosDriver({
-        processGroupController,
-        bucketLock: options?.bucketLock,
-        ...options?.agy,
-      }),
-    )
-    .register(
-      new CodexByosDriver({
-        processGroupController,
-        ...options?.codex,
-      }),
-    )
-    .register(
-      new GrokByosDriver({
-        processGroupController,
-        ...options?.grok,
-      }),
-    );
+  const agy = new AgyByosDriver({
+    processGroupController,
+    bucketLock: options?.bucketLock,
+    ...options?.agy,
+  });
+  const codex = new CodexByosDriver({
+    processGroupController,
+    ...options?.codex,
+  });
+  const grok = new GrokByosDriver({
+    processGroupController,
+    ...options?.grok,
+  });
+  defaultDriverBinaries.set(agy, options?.agy?.binaryPath ?? agy.driverId);
+  defaultDriverBinaries.set(codex, options?.codex?.binaryPath ?? codex.driverId);
+  defaultDriverBinaries.set(grok, options?.grok?.binaryPath ?? grok.driverId);
 
-  return registry;
+  return registry.register(agy).register(codex).register(grok);
 }

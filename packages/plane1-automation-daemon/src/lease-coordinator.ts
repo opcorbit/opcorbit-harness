@@ -1265,6 +1265,10 @@ export class InMemoryLeaseStore implements LeaseStore {
         lease.ownerPlane === 'ooh_plane1' &&
         lease.holderId === params.holderId &&
         lease.fencingToken === params.fencingToken;
+      const committed =
+        tokenStillAuthoritative &&
+        (params.status === 'failed' ||
+          (lease.leaseExpiresAtMs !== null && lease.leaseExpiresAtMs > params.nowMs));
 
       const idx = this.runs.findIndex((run) => run.runId === params.runId);
       if (idx >= 0) {
@@ -1273,13 +1277,12 @@ export class InMemoryLeaseStore implements LeaseStore {
         if (existingRun.status === 'failed_expired') {
           return { committed: false };
         }
-        // Refuse committing 'succeeded' if the fencing token was superseded/rolled back
         const effectiveStatus: 'succeeded' | 'failed' =
-          params.status === 'succeeded' && !tokenStillAuthoritative
+          params.status === 'succeeded' && !committed
             ? 'failed'
             : params.status;
         const effectiveError =
-          params.status === 'succeeded' && !tokenStillAuthoritative
+          params.status === 'succeeded' && !committed
             ? 'fencing_token_lost_before_commit'
             : params.errorMessage;
 
@@ -1304,8 +1307,7 @@ export class InMemoryLeaseStore implements LeaseStore {
         }
       }
 
-      // Release lease ONLY if holder + fencingToken still match (prevent zombie overwrite)
-      if (lease && tokenStillAuthoritative) {
+      if (committed) {
         this.leases.set(params.jobId, {
           ...lease,
           holderId: null,
@@ -1316,7 +1318,7 @@ export class InMemoryLeaseStore implements LeaseStore {
         });
       }
 
-      return { committed: tokenStillAuthoritative };
+      return { committed };
     });
   }
 
@@ -1333,7 +1335,9 @@ export class InMemoryLeaseStore implements LeaseStore {
         !lease ||
         lease.ownerPlane !== 'ooh_plane1' ||
         lease.holderId !== params.holderId ||
-        lease.fencingToken !== params.fencingToken
+        lease.fencingToken !== params.fencingToken ||
+        lease.leaseExpiresAtMs === null ||
+        lease.leaseExpiresAtMs <= params.nowMs
       ) {
         return { renewed: false, leaseExpiresAtMs: null };
       }
@@ -1429,6 +1433,19 @@ export interface PgTransactionClient {
 
 export interface PgLeaseExecutor extends PgTransactionClient {
   withTransaction<T>(fn: (tx: PgTransactionClient) => Promise<T>): Promise<T>;
+}
+
+type PgTimestamp = Date | string;
+
+function pgTimestampMs(value: unknown): number {
+  // PostgreSQL drivers can return Date objects whose string form omits milliseconds.
+  const ms = value instanceof Date
+    ? value.getTime()
+    : typeof value === 'string' ? Date.parse(value) : NaN;
+  if (!Number.isFinite(ms)) {
+    throw new Error('Invalid PostgreSQL timestamp');
+  }
+  return ms;
 }
 
 /**
@@ -1613,13 +1630,13 @@ export class PostgresLeaseStore implements LeaseStore {
       activeRunId: row.active_run_id ? String(row.active_run_id) : null,
       fencingToken: Number(row.fencing_token),
       leaseAcquiredAtMs: row.lease_acquired_at
-        ? Date.parse(String(row.lease_acquired_at))
+        ? pgTimestampMs(row.lease_acquired_at)
         : null,
       leaseExpiresAtMs: row.lease_expires_at
-        ? Date.parse(String(row.lease_expires_at))
+        ? pgTimestampMs(row.lease_expires_at)
         : null,
       lastHeartbeatAtMs: row.last_heartbeat_at
-        ? Date.parse(String(row.last_heartbeat_at))
+        ? pgTimestampMs(row.last_heartbeat_at)
         : null,
       lastIdempotencyKey: row.last_idempotency_key
         ? String(row.last_idempotency_key)
@@ -1648,8 +1665,8 @@ export class PostgresLeaseStore implements LeaseStore {
       triggerSource: row.trigger_source as RunTriggerSource,
       status: row.status as RunStatus,
       scheduledSlotIso: row.scheduled_slot ? String(row.scheduled_slot) : null,
-      startedAtMs: Date.parse(String(row.started_at)),
-      finishedAtMs: row.finished_at ? Date.parse(String(row.finished_at)) : null,
+      startedAtMs: pgTimestampMs(row.started_at),
+      finishedAtMs: row.finished_at ? pgTimestampMs(row.finished_at) : null,
       errorMessage: row.error_message ? String(row.error_message) : null,
       metadata: (row.metadata as Record<string, unknown>) ?? {},
     }));
@@ -1676,7 +1693,7 @@ export class PostgresLeaseStore implements LeaseStore {
       receiptDigest: row.receipt_digest ? String(row.receipt_digest) : null,
       actor: String(row.actor),
       reason: String(row.reason),
-      createdAtMs: Date.parse(String(row.created_at)),
+      createdAtMs: pgTimestampMs(row.created_at),
     }));
   }
 
@@ -1922,7 +1939,7 @@ export class PostgresLeaseStore implements LeaseStore {
         holder_id: string | null;
         active_run_id: string | null;
         fencing_token: string | number;
-        lease_expires_at: string | null;
+        lease_expires_at: PgTimestamp | null;
       }>(
         `SELECT owner_plane, holder_id, active_run_id, fencing_token, lease_expires_at
          FROM plane1.automation_leases
@@ -1963,9 +1980,9 @@ export class PostgresLeaseStore implements LeaseStore {
       }
 
       let recoveredFromRunId: string | null = null;
-      const existingExpiresMs = lease.lease_expires_at
-        ? Date.parse(String(lease.lease_expires_at))
-        : null;
+      const existingExpiresMs = lease.lease_expires_at === null
+        ? null
+        : pgTimestampMs(lease.lease_expires_at);
 
       if (lease.holder_id !== null) {
         const leaseActive =
@@ -2250,6 +2267,7 @@ export class PostgresLeaseStore implements LeaseStore {
     nowMs: number;
   }): Promise<{ committed: boolean }> {
     const nowIso = new Date(params.nowMs).toISOString();
+    const requiresActiveLease = params.status === 'succeeded';
     return this.db.withTransaction(async (tx) => {
       const released = await tx.query<{ job_id: string }>(
         `UPDATE plane1.automation_leases
@@ -2263,8 +2281,11 @@ export class PostgresLeaseStore implements LeaseStore {
            AND owner_plane = 'ooh_plane1'
            AND holder_id = $2
            AND fencing_token = $3
+           ${requiresActiveLease ? 'AND lease_expires_at > $4' : ''}
          RETURNING job_id`,
-        [params.jobId, params.holderId, params.fencingToken],
+        requiresActiveLease
+          ? [params.jobId, params.holderId, params.fencingToken, nowIso]
+          : [params.jobId, params.holderId, params.fencingToken],
       );
       const committed = released.rows.length > 0;
       const effectiveStatus =
@@ -2301,6 +2322,7 @@ export class PostgresLeaseStore implements LeaseStore {
          AND owner_plane = 'ooh_plane1'
          AND holder_id = $2
          AND fencing_token = $3
+         AND lease_expires_at > $5
        RETURNING job_id`,
       [
         params.jobId,
@@ -2691,7 +2713,7 @@ export class SingleActiveLeaseCoordinator {
                 new FencingTokenLostError(
                   input.jobId,
                   acquired.fencingToken,
-                  'lease renewal rejected (fencing token superseded or rolled back)',
+                  'lease renewal rejected (lease expired or fencing token lost)',
                 ),
               );
             }
@@ -2779,6 +2801,7 @@ export class SingleActiveLeaseCoordinator {
           acquired.fencingToken,
           'lease expired or fencing token superseded before run completion',
         );
+        abortController.abort(lostErr);
         await this.store.completeRunAndReleaseLease({
           jobId: input.jobId,
           runId: acquired.runId,
@@ -2809,6 +2832,12 @@ export class SingleActiveLeaseCoordinator {
         nowMs: this.clock.now(),
       });
       if (!completion.committed) {
+        const lostErr = new FencingTokenLostError(
+          input.jobId,
+          acquired.fencingToken,
+          'completion commit rejected because the lease expired or ownership changed',
+        );
+        abortController.abort(lostErr);
         return {
           executed: true,
           outcome: 'failed',
@@ -2816,11 +2845,7 @@ export class SingleActiveLeaseCoordinator {
           runId: acquired.runId,
           fencingToken: acquired.fencingToken,
           renewalCount,
-          error: new FencingTokenLostError(
-            input.jobId,
-            acquired.fencingToken,
-            'completion commit rejected because lease ownership changed',
-          ),
+          error: lostErr,
         };
       }
 

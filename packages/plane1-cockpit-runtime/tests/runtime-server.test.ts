@@ -855,10 +855,10 @@ describe('Plane1RuntimeServer — Live HTTP/SSE wiring & Red-Team P0/P1 Hardenin
       state: string;
       receipt: { receiptId: string; serverVerified: true };
     };
-    expect(submitJson.state).toBe('approved_persisted');
+    expect(submitJson.state).toBe('recorded_execution_pending');
     expect(submitJson.receipt.receiptId).toMatch(/^rcpt_e1_/);
 
-    // Revoke second card -> subsequent submit MUST fail closed with 401
+    // Revoke second card -> subsequent submit keeps the execution revocation distinct
     const revokeRes = await fetch(
       `${addr1.url}/api/plane1/decisions/card_revoke_1/revoke`,
       {
@@ -882,8 +882,8 @@ describe('Plane1RuntimeServer — Live HTTP/SSE wiring & Red-Team P0/P1 Hardenin
         }),
       },
     );
-    expect(revokedSubmit.status).toBe(401);
-    expect(((await revokedSubmit.json()) as { revoked: boolean }).revoked).toBe(true);
+    expect(revokedSubmit.status).toBe(409);
+    expect(await revokedSubmit.json()).toMatchObject({ ok: false, code: 'DECISION_REVOKED' });
 
     // Restart brand new server on same dataDir -> persisted receipt & revoked state survive!
     await server1.stop();
@@ -906,7 +906,7 @@ describe('Plane1RuntimeServer — Live HTTP/SSE wiring & Red-Team P0/P1 Hardenin
     const reloadedRevoked = reloaded.decisions.find(
       (d) => d.id === 'card_revoke_1',
     );
-    expect(reloadedApproved?.state).toBe('approved_persisted');
+    expect(reloadedApproved?.state).toBe('recorded_execution_pending');
     expect(reloadedApproved?.receipt?.receiptId).toBe(
       submitJson.receipt.receiptId,
     );

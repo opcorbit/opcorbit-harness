@@ -310,6 +310,7 @@ export interface EvaluateScheduleTickResult {
     | 'AUTOMATION_NOT_ACTIVE'
     | 'AUTOMATION_PAUSED'
     | 'AUTOMATION_EXPIRED'
+    | 'DUPLICATE_SCHEDULE_TICK'
     | 'MAX_RUNS_REACHED'
     | 'SKIPPED_QUIET_HOURS';
   todo: InternalTodoExecutionRecord | null;
@@ -1424,6 +1425,7 @@ export class PersonalAutomationService {
    * - targetActionKind MUST be internal_todo_only
    * - quietHours suppress execution
    * - expiresAt halts execution
+   * - an already executed UTC instant cannot create another todo
    * - maxRuns halts execution
    */
   evaluateAndExecuteTick(
@@ -1501,7 +1503,8 @@ export class PersonalAutomationService {
       };
     }
 
-    if (Date.parse(tickUtcIso) >= Date.parse(record.expiresAt)) {
+    const tickUtcMs = Date.parse(tickUtcIso);
+    if (tickUtcMs >= Date.parse(record.expiresAt)) {
       record.auditTrail.push(
         makeAuditEntry({
           eventType: 'tick_halted_expired',
@@ -1515,6 +1518,16 @@ export class PersonalAutomationService {
       return {
         executed: false,
         haltReason: 'AUTOMATION_EXPIRED',
+        todo: null,
+        automation: cloneRecord(record),
+      };
+    }
+
+    // Match the instant against this rule's successful ticks, even after its last run.
+    if (record.createdTodos.some(todo => Date.parse(todo.scheduledForUtc) === tickUtcMs)) {
+      return {
+        executed: false,
+        haltReason: 'DUPLICATE_SCHEDULE_TICK',
         todo: null,
         automation: cloneRecord(record),
       };
@@ -1539,7 +1552,7 @@ export class PersonalAutomationService {
       };
     }
 
-    const zoned = getZonedParts(new Date(tickUtcIso), record.timezone);
+    const zoned = getZonedParts(new Date(tickUtcMs), record.timezone);
     if (isWithinQuietHours(zoned.hour, zoned.minute, record.quietHours)) {
       record.auditTrail.push(
         makeAuditEntry({

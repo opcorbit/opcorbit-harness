@@ -344,14 +344,40 @@ export class DiffReviewEngine {
     comments: readonly InlineDiffComment[],
     context: WorkerFixPromptContext,
   ): Promise<WorkerFixPromptPackage> {
-    if (comments.length === 0) {
+    const firstComment = comments[0];
+    if (!firstComment) {
       throw new DiffReviewError(
         'DIFF_REVIEW_ERROR',
         'Cannot build a worker fix prompt from an empty comment list',
       );
     }
 
+    const { tenantId, worktreeId } = firstComment;
+    if (context.worktreeId !== undefined && context.worktreeId !== worktreeId) {
+      throw new DiffReviewError(
+        'DIFF_REVIEW_ERROR',
+        'Worker fix prompt context does not match the comment batch worktree',
+      );
+    }
+
+    const seenIds = new Set<string>();
     for (const comment of comments) {
+      if (comment.worktreeId !== worktreeId || comment.tenantId !== tenantId) {
+        throw new DiffReviewError(
+          'DIFF_REVIEW_ERROR',
+          'All comments in a worker fix batch must belong to the same worktree and tenant',
+          { commentId: comment.id },
+        );
+      }
+      if (seenIds.has(comment.id)) {
+        throw new DiffReviewError(
+          'DIFF_REVIEW_ERROR',
+          'Duplicate comment ID in worker fix batch',
+          { commentId: comment.id },
+        );
+      }
+      seenIds.add(comment.id);
+
       if (comment.status === 'resolved') {
         throw new DiffReviewError(
           'INVALID_COMMENT_STATE',
@@ -432,29 +458,22 @@ export class DiffReviewEngine {
       });
     }
 
-    if (shouldTransition) {
-      const byTenant = new Map<string, string[]>();
-      for (const comment of sorted) {
-        const list = byTenant.get(comment.tenantId) ?? [];
-        list.push(comment.id);
-        byTenant.set(comment.tenantId, list);
-      }
-      for (const [tenantId, ids] of byTenant.entries()) {
-        await this.repository.markCommentsDispatched(
-          ids,
-          batchId,
-          generatedAt,
-          tenantId,
-        );
-      }
-    }
-
+    const commentIds = items.map((item) => item.commentId);
     const promptMarkdown = formatWorkerFixPromptMarkdown({
       batchId,
       generatedAt,
       context,
       items,
     });
+
+    if (shouldTransition) {
+      await this.repository.markCommentsDispatched(
+        commentIds,
+        batchId,
+        generatedAt,
+        tenantId,
+      );
+    }
 
     return {
       batchId,
@@ -463,7 +482,7 @@ export class DiffReviewEngine {
       worktreePath: context.worktreePath,
       branchName: context.branchName,
       baseRef: context.baseRef ?? null,
-      commentIds: items.map((item) => item.commentId),
+      commentIds,
       items,
       transitions,
       promptMarkdown,

@@ -39,6 +39,8 @@ export interface QueuedComposerProps {
   queuedTurns?: readonly QueuedTurnItem[];
   onQueueChange?: (nextQueue: QueuedTurnItem[]) => void;
   onSendMessage: (payload: ComposerSubmitPayload) => void | Promise<void>;
+  /** Private text-only persistence. Bind the callback to the active draft scope. */
+  onSaveDraft?: (draft: { text: string }) => void | Promise<void>;
   onAbortActiveTurn?: () => void | Promise<void>;
 }
 
@@ -87,6 +89,7 @@ export function QueuedComposer({
   queuedTurns: controlledQueue,
   onQueueChange,
   onSendMessage,
+  onSaveDraft,
   onAbortActiveTurn,
 }: QueuedComposerProps) {
   const [draft, setDraft] = useState('');
@@ -94,15 +97,18 @@ export function QueuedComposer({
   const [attachments, setAttachments] = useState<ComposerAttachment[]>([]);
   const [internalQueue, setInternalQueue] = useState<QueuedTurnItem[]>([]);
   const [activeSuggestionIdx, setActiveSuggestionIdx] = useState(0);
+  const [draftSaveStatus, setDraftSaveStatus] = useState<'saving' | 'saved' | 'failed' | null>(null);
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const composingRef = useRef(false);
+  const savingDraftRef = useRef(false);
   const queueSeqRef = useRef(0);
   const attachmentSeqRef = useRef(0);
   const objectUrlsRef = useRef<Set<string>>(new Set());
   const prevRunningRef = useRef(isTurnRunning);
 
   const queue = controlledQueue ?? internalQueue;
+  const inputDisabled = disabled || draftSaveStatus === 'saving';
   const queueRef = useRef(queue);
   queueRef.current = queue;
 
@@ -186,7 +192,7 @@ export function QueuedComposer({
   }, [trigger?.kind, trigger?.query]);
 
   const applyMention = (item: MentionFileItem) => {
-    if (!trigger) return;
+    if (!trigger || savingDraftRef.current) return;
     const inserted = `@${item.path} `;
     const nextText =
       draft.slice(0, trigger.startIndex) +
@@ -202,7 +208,7 @@ export function QueuedComposer({
   };
 
   const applySlashCommand = (cmd: SlashCommandItem) => {
-    if (!trigger) return;
+    if (!trigger || savingDraftRef.current) return;
     const rawInsert = cmd.insertText ?? `${cmd.command} `;
     const inserted = rawInsert.endsWith(' ') ? rawInsert : `${rawInsert} `;
     const nextText =
@@ -219,6 +225,7 @@ export function QueuedComposer({
   };
 
   const handlePaste = (event: ReactClipboardEvent<HTMLTextAreaElement>) => {
+    if (savingDraftRef.current) return;
     const clipboard = event.clipboardData;
     if (!clipboard) return;
 
@@ -276,7 +283,7 @@ export function QueuedComposer({
   };
 
   const submitCurrentDraft = () => {
-    if (disabled) return;
+    if (disabled || savingDraftRef.current) return;
     const trimmed = draft.trim();
     if (!trimmed && attachments.length === 0) return;
 
@@ -289,6 +296,7 @@ export function QueuedComposer({
     setDraft('');
     setCursorPos(0);
     setAttachments([]);
+    setDraftSaveStatus(null);
 
     if (isTurnRunning) {
       queueSeqRef.current += 1;
@@ -302,6 +310,22 @@ export function QueuedComposer({
     }
 
     void onSendMessage(payload);
+  };
+
+  const savePrivateDraft = async () => {
+    if (!onSaveDraft || disabled || savingDraftRef.current || composingRef.current || !draft.trim()) return;
+    savingDraftRef.current = true;
+    setDraftSaveStatus('saving');
+    try {
+      await onSaveDraft({ text: draft });
+      setDraft('');
+      setCursorPos(0);
+      setDraftSaveStatus('saved');
+    } catch {
+      setDraftSaveStatus('failed');
+    } finally {
+      savingDraftRef.current = false;
+    }
   };
 
   const handleCancelQueued = (queueId: string) => {
@@ -321,7 +345,7 @@ export function QueuedComposer({
   };
 
   const handleKeyDown = (event: ReactKeyboardEvent<HTMLTextAreaElement>) => {
-    if (disabled) {
+    if (inputDisabled || savingDraftRef.current) {
       if (event.key === 'Enter') {
         event.preventDefault();
       }
@@ -557,12 +581,14 @@ export function QueuedComposer({
         className="p1-textarea"
         aria-label="对话输入框"
         data-testid="composer-textarea"
-        disabled={disabled}
+        disabled={inputDisabled}
         placeholder={placeholder}
         value={draft}
         onChange={(e) => {
+          if (savingDraftRef.current) return;
           setDraft(e.target.value);
           setCursorPos(e.target.selectionStart ?? e.target.value.length);
+          setDraftSaveStatus(null);
         }}
         onSelect={(e) => {
           setCursorPos(e.currentTarget.selectionStart ?? draft.length);
@@ -598,6 +624,14 @@ export function QueuedComposer({
               Enter 发送 · Shift+Enter 换行 · @ 引用文件 · / 指令 · 支持粘贴截图
             </span>
           )}
+          {draftSaveStatus === 'saved' && (
+            <span role="status" className="p1-muted">
+              {attachments.length > 0 ? '文字已另存为草稿，截图仍在输入框' : '已另存草稿'}
+            </span>
+          )}
+          {draftSaveStatus === 'failed' && (
+            <span role="alert">草稿保存失败，请重试</span>
+          )}
         </div>
 
         <div className="p1-row">
@@ -614,10 +648,20 @@ export function QueuedComposer({
               <span>中止轮次</span>
             </button>
           )}
+          {onSaveDraft && (
+            <button
+              type="button"
+              className="p1-btn"
+              disabled={inputDisabled || !draft.trim()}
+              onClick={() => { void savePrivateDraft(); }}
+            >
+              {draftSaveStatus === 'saving' ? '正在保存草稿…' : '另存草稿'}
+            </button>
+          )}
           <button
             type="button"
             className="p1-btn p1-btn-primary"
-            disabled={disabled || (!draft.trim() && attachments.length === 0)}
+            disabled={inputDisabled || (!draft.trim() && attachments.length === 0)}
             onClick={submitCurrentDraft}
             data-testid="composer-submit-btn"
           >

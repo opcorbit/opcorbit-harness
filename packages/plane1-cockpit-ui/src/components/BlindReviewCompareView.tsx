@@ -1,10 +1,22 @@
 'use client';
 
 import { AlertTriangle, CheckCircle2, Scale, ShieldAlert } from 'lucide-react';
-import type { BlindReviewComparison, BlindReviewVerdict } from '../types';
+import type { BlindReviewComparison, BlindReviewFinding, BlindReviewSeat, BlindReviewVerdict } from '../types';
+
+type CompareSeat = Omit<BlindReviewSeat, 'findings'> & {
+  sha256?: string | null;
+  usageTokens?: number | null;
+  usageCostCents?: number | null;
+  findings: Array<BlindReviewFinding & { evidenceRef?: string | null }>;
+};
 
 export interface BlindReviewCompareViewProps {
-  review: BlindReviewComparison;
+  review: Omit<BlindReviewComparison, 'seats'> & {
+    mode?: 'ip01_two_seat';
+    dossierSha256?: string | null;
+    peerVerdictsHidden?: boolean;
+    seats: CompareSeat[];
+  };
 }
 
 const VERDICT_META: Record<
@@ -24,16 +36,38 @@ const SEVERITY_CLASS: Record<'P0' | 'P1' | 'P2' | 'note', string> = {
   note: 'p1-badge',
 };
 
-/**
- * Inline side-by-side multi-model blind review comparison view.
- * Highlights verdicts, divergence points, and verifies each seat's `sha8` against dossierSha8.
- */
+const SHA256_HEX = /^[0-9a-f]{64}$/i;
+
 export function BlindReviewCompareView({
   review,
 }: BlindReviewCompareViewProps) {
-  const mismatchedSeats = review.seats.filter(
-    (seat) => seat.sha8.toLowerCase() !== review.dossierSha8.toLowerCase(),
-  );
+  const isTwoSeat = review.mode === 'ip01_two_seat';
+  const compareFullDigest = isTwoSeat || review.dossierSha256 !== undefined;
+  const digestLabel = compareFullDigest ? 'SHA-256' : 'sha8';
+  const dossierDigest = compareFullDigest ? review.dossierSha256 : review.dossierSha8;
+  const showReceipts = isTwoSeat
+    ? review.peerVerdictsHidden === false &&
+      review.seats.length === 2 &&
+      ['RV1', 'RV2'].every((seatId) => review.seats.some((seat) => seat.seatId === seatId))
+    : review.peerVerdictsHidden !== true;
+  const seats = showReceipts ? review.seats.map((seat) => {
+    const digest = compareFullDigest ? seat.sha256 : seat.sha8;
+    const digestMissing = compareFullDigest && (
+      !digest || !dossierDigest || !SHA256_HEX.test(digest) || !SHA256_HEX.test(dossierDigest)
+    );
+    return {
+      seat,
+      digest,
+      digestMissing,
+      shaMatches: !digestMissing && digest?.toLowerCase() === dossierDigest?.toLowerCase(),
+    };
+  }) : [];
+  const mismatchedCount = seats.filter(({ shaMatches }) => !shaMatches).length;
+  const divergencePoints = showReceipts ? review.divergencePoints : [];
+  const verdictsDiffer = isTwoSeat && new Set(seats.map(({ seat }) => seat.verdict)).size > 1;
+  const displayedDivergences = verdictsDiffer && divergencePoints.length === 0
+    ? ['两席结论不同']
+    : divergencePoints;
 
   return (
     <section
@@ -45,31 +79,31 @@ export function BlindReviewCompareView({
         <div className="p1-row">
           <Scale size={14} aria-hidden="true" />
           <strong>{review.title}</strong>
-          <span className="p1-badge">{review.seats.length} 席并排盲审</span>
+          <span className="p1-badge">{isTwoSeat ? 2 : review.seats.length} 席并排盲审</span>
         </div>
         <span
           className={
-            mismatchedSeats.length > 0
+            mismatchedCount > 0
               ? 'p1-badge p1-badge-danger p1-mono'
               : 'p1-badge p1-mono'
           }
           data-testid={`blind-review-dossier-sha8-${review.reviewId}`}
         >
-          Dossier sha8: {review.dossierSha8}
-          {mismatchedSeats.length > 0
-            ? ` · ${mismatchedSeats.length} 席校对不一致`
-            : ' · 全席一致'}
+          {digestLabel} 原件摘要 {dossierDigest || '缺失'}
+          {mismatchedCount > 0
+            ? ` · ${mismatchedCount} 席校对不一致`
+            : seats.length > 0 && ' · 全席一致'}
         </span>
       </div>
 
-      {review.seats.length === 0 ? (
+      {!showReceipts ? (
+        <div className="p1-muted">评审意见仍封存，齐备揭示后可查看。</div>
+      ) : seats.length === 0 ? (
         <div className="p1-muted">暂无盲审席位返回结论。</div>
       ) : (
         <div className="p1-blind-grid" data-testid="blind-review-seats-grid">
-          {review.seats.map((seat) => {
+          {seats.map(({ seat, digest, digestMissing, shaMatches }) => {
             const verdictMeta = VERDICT_META[seat.verdict];
-            const shaMatches =
-              seat.sha8.toLowerCase() === review.dossierSha8.toLowerCase();
 
             return (
               <article
@@ -114,6 +148,9 @@ export function BlindReviewCompareView({
                           {finding.severity}
                         </span>
                         <span>{finding.text}</span>
+                        {isTwoSeat && !finding.evidenceRef?.trim() && (
+                          <span className="p1-badge p1-badge-warn" style={{ marginLeft: 5 }}>缺证</span>
+                        )}
                       </li>
                     ))}
                   </ul>
@@ -135,6 +172,8 @@ export function BlindReviewCompareView({
                       display: 'inline-flex',
                       alignItems: 'center',
                       gap: 4,
+                      overflowWrap: 'anywhere',
+                      minWidth: 0,
                     }}
                   >
                     {shaMatches ? (
@@ -142,20 +181,29 @@ export function BlindReviewCompareView({
                     ) : (
                       <ShieldAlert size={11} aria-hidden="true" />
                     )}
-                    sha8: {seat.sha8}
-                    {!shaMatches ? ' (失配)' : ''}
+                    <span>
+                      {digestLabel} {digestMissing ? '缺失或无效' : digest}
+                      {!digestMissing && !shaMatches && ' (失配)'}
+                    </span>
                   </span>
                   {typeof seat.latencyMs === 'number' && (
                     <span className="p1-muted">{seat.latencyMs}ms</span>
                   )}
                 </footer>
+                {isTwoSeat && (
+                  <div className="p1-muted">
+                    {seat.usageTokens == null ? '用量未知' : `${seat.usageTokens} tokens`}
+                    {' · '}
+                    {seat.usageCostCents == null ? '费用未知' : `${seat.usageCostCents} 分`}
+                  </div>
+                )}
               </article>
             );
           })}
         </div>
       )}
 
-      {review.divergencePoints.length > 0 && (
+      {displayedDivergences.length > 0 && (
         <div
           data-testid={`blind-review-divergences-${review.reviewId}`}
           style={{
@@ -169,10 +217,10 @@ export function BlindReviewCompareView({
         >
           <div className="p1-row" style={{ fontWeight: 600, marginBottom: 4 }}>
             <AlertTriangle size={13} aria-hidden="true" />
-            <span>分歧点 ({review.divergencePoints.length})</span>
+            <span>分歧点 ({displayedDivergences.length})</span>
           </div>
           <ul style={{ margin: 0, paddingLeft: 18 }}>
-            {review.divergencePoints.map((point, index) => (
+            {displayedDivergences.map((point, index) => (
               <li key={`div-${index}`}>{point}</li>
             ))}
           </ul>
@@ -185,9 +233,9 @@ export function BlindReviewCompareView({
         data-testid={`blind-review-footnote-${review.reviewId}`}
       >
         <span>
-          sha8 校对注脚：基准 <code className="p1-mono">{review.dossierSha8}</code> · 校验时间 {review.createdAt}
+          {digestLabel} 校对注脚：基准 <code className="p1-mono" style={{ overflowWrap: 'anywhere' }}>{dossierDigest || '缺失'}</code> · 校验时间 {review.createdAt}
         </span>
-        {review.conclusion && <span>裁决摘要：{review.conclusion}</span>}
+        {showReceipts && review.conclusion && <span>裁决摘要：{review.conclusion}</span>}
       </div>
     </section>
   );

@@ -1058,28 +1058,37 @@ export class ModelSwitchCoordinator {
       leafReceipt?: LeafTurnUsageReceipt | null;
     },
   ): void {
+    const { activeSelection, switchEvent, leafReceipt } = staged;
+    if (switchEvent.conversationId !== conversationId) return;
+
     let state = this.stateByConversation.get(conversationId);
     if (!state) {
       state = {
-        activeSelection: structuredClone(staged.activeSelection),
+        activeSelection: structuredClone(activeSelection),
         switchHistory: [],
         leafReceipts: [],
       };
       this.stateByConversation.set(conversationId, state);
     }
-    state.activeSelection = structuredClone(staged.activeSelection);
+
     if (
-      !state.switchHistory.some((e) => e.switchId === staged.switchEvent.switchId)
+      !state.switchHistory.some((event) => event.switchId === switchEvent.switchId)
     ) {
-      state.switchHistory.push(structuredClone(staged.switchEvent));
+      // Committed history can arrive out of order. Only a later change advances the selection.
+      if (
+        activeSelection.preSelectionChangeCount >
+        state.activeSelection.preSelectionChangeCount
+      ) {
+        state.activeSelection = structuredClone(activeSelection);
+      }
+      state.switchHistory.push(structuredClone(switchEvent));
     }
+
     if (
-      staged.leafReceipt &&
-      !state.leafReceipts.some(
-        (r) => r.receiptId === staged.leafReceipt!.receiptId,
-      )
+      leafReceipt?.conversationId === conversationId &&
+      !state.leafReceipts.some((receipt) => receipt.receiptId === leafReceipt.receiptId)
     ) {
-      state.leafReceipts.push(structuredClone(staged.leafReceipt));
+      state.leafReceipts.push(structuredClone(leafReceipt));
     }
   }
 

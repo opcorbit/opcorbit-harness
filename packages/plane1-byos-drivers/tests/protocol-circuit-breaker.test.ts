@@ -1,4 +1,4 @@
-import { execFileSync } from 'node:child_process';
+import { accessSync, constants } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import {
   DEFAULT_CLI_VERSION_SPECS,
@@ -18,15 +18,6 @@ import {
   createAuthoritativeAgyAuthOptions,
   createValidAuthContext,
 } from './helpers';
-
-function commandExistsOnHost(binary: string): boolean {
-  try {
-    execFileSync('which', [binary], { stdio: 'pipe' });
-    return true;
-  } catch {
-    return false;
-  }
-}
 
 describe('R1-07 · Protocol Contracts, SemVer Pinning, Circuit Breaker & Unified Registry', () => {
   it('enforces SemVer version pinning across all three CLIs', () => {
@@ -358,22 +349,33 @@ describe('R1-07 · Protocol Contracts, SemVer Pinning, Circuit Breaker & Unified
     expect(registeredPids.length).toBeGreaterThanOrEqual(1);
   });
 
-  it('probes real locally installed agy / codex / grok binaries read-only (--version) when present on host', async () => {
-    const registry = createDefaultByosDriverRegistry();
+  it('requires installed supported clients to be available with a parsed version', async () => {
+    const binaries = { agy: FIXTURE_PATHS.agy, codex: FIXTURE_PATHS.codex, grok: FIXTURE_PATHS.grok };
+    const registry = createDefaultByosDriverRegistry({
+      agy: { binaryPath: binaries.agy },
+      codex: { binaryPath: binaries.codex },
+      grok: { binaryPath: binaries.grok },
+    });
     const capabilities = await registry.probeAllCapabilities({ timeoutMs: 5_000 });
-
-    const drivers: readonly ByosDriverId[] = ['agy', 'codex', 'grok'];
-    for (const id of drivers) {
-      const cap = capabilities[id];
-      expect(cap).toBeDefined();
-      expect(cap!.supportedVersionRange).toBe(
-        DEFAULT_CLI_VERSION_SPECS[id].supportedVersionRange,
-      );
-      if (commandExistsOnHost(id)) {
-        expect(cap!.available).toBe(true);
-        expect(cap!.parsedVersion).not.toBeNull();
-        expect(cap!.versionSupported).toBe(true);
-      }
+    for (const id of ['agy', 'codex', 'grok'] as const satisfies readonly ByosDriverId[]) {
+      expect(() => accessSync(binaries[id], constants.X_OK)).not.toThrow();
+      expect(capabilities[id]).toMatchObject({
+        available: true,
+        parsedVersion: expect.any(Object),
+        versionSupported: true,
+        supportedVersionRange: DEFAULT_CLI_VERSION_SPECS[id].supportedVersionRange,
+      });
     }
+  });
+
+  it('reports unsupported versions and failed probes without claiming support', async () => {
+    const registry = createDefaultByosDriverRegistry({
+      agy: { binaryPath: FIXTURE_PATHS.unsupportedVersion },
+      codex: { binaryPath: `${FIXTURE_PATHS.codex}.missing` },
+      grok: { binaryPath: FIXTURE_PATHS.grok },
+    });
+    const capabilities = await registry.probeAllCapabilities({ timeoutMs: 5_000 });
+    expect(capabilities.agy).toMatchObject({ versionSupported: false, parsedVersion: expect.any(Object) });
+    expect(capabilities.codex).toMatchObject({ available: false, versionSupported: false, parsedVersion: null });
   });
 });

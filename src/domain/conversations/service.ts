@@ -231,6 +231,71 @@ export interface ConversationThread {
   updatedAt: string;
 }
 
+export type Ip01ConversationScope = Pick<
+  ConversationThread,
+  'tenantId' | 'actorId' | 'projectId' | 'botId' | 'conversationId'
+>;
+
+export interface Ip01ConversationSource extends Ip01ConversationScope {
+  messageId: string;
+}
+
+export type Ip01ConversationAccess = (scope: Ip01ConversationScope) => boolean;
+
+export type Ip01WorkIntent =
+  | { kind: 'consultation' }
+  | { kind: 'assign'; title: string }
+  | { kind: 'correct'; title: string; workItemId: string; expectedRevision: number };
+
+export interface Ip01WorkAuthorization {
+  workItemId: string;
+  revision: number;
+  authorizationId: string;
+}
+
+interface Ip01ConversationWorkRecord {
+  workItemId: string;
+  revision: number;
+  title: string;
+  originalMessageId: string;
+  currentMessageId: string;
+  sourceMessageIds: string[];
+  approvedDraft?: { draftId: string; draftVersion: number };
+  recoverySource?: { messageId: string; sourceVersion: string; startOffset: number; endOffset: number };
+  authorizationId: string | null;
+}
+
+export interface Ip01ConversationWorkState {
+  items: Ip01ConversationWorkRecord[];
+}
+
+export interface Ip01ConversationWorkStore<Transaction = void> {
+  /**
+   * Serialize all operations on the full scope, starting from the committed
+   * state. Commit the supplied state only if the callback succeeds. Keep the
+   * scope locked until both the callback and the commit have finished.
+   */
+  transact<T>(
+    scope: Ip01ConversationScope,
+    action: (state: Ip01ConversationWorkState, transaction: Transaction) => T | Promise<T>,
+  ): Promise<T>;
+}
+
+export interface Ip01ConversationWork {
+  workItemId: string;
+  revision: number;
+  title: string;
+  originalSource: Ip01ConversationSource;
+  currentSource: Ip01ConversationSource;
+  recoverySource?: Ip01ConversationWorkRecord['recoverySource'];
+  approvedDraft?: Ip01ConversationWorkRecord['approvedDraft'];
+}
+
+export interface Ip01WorkIntentResult {
+  work: Ip01ConversationWork;
+  cosSummary: Pick<Ip01ConversationWork, 'workItemId' | 'revision' | 'title'> | null;
+}
+
 export interface CreateConversationInput {
   conversationId?: string;
   tenantId: string;
@@ -457,6 +522,42 @@ function makeShortId(prefix: string): string {
 
 export function sha256Hex(value: string): string {
   return createHash('sha256').update(value, 'utf8').digest('hex');
+}
+
+function ip01ConversationScope({
+  tenantId, actorId, projectId, botId, conversationId,
+}: Ip01ConversationScope): Ip01ConversationScope {
+  return { tenantId, actorId, projectId, botId, conversationId };
+}
+
+function projectIp01Work(
+  scope: Ip01ConversationScope,
+  item: Ip01ConversationWorkRecord,
+): Ip01ConversationWork {
+  return {
+    workItemId: item.workItemId,
+    revision: item.revision,
+    title: item.title,
+    originalSource: { ...scope, messageId: item.originalMessageId },
+    currentSource: { ...scope, messageId: item.currentMessageId },
+    recoverySource: item.recoverySource,
+    approvedDraft: item.approvedDraft,
+  };
+}
+
+function requireIp01WorkRevision(
+  state: Ip01ConversationWorkState,
+  workItemId: string,
+  expectedRevision: number,
+): Ip01ConversationWorkRecord {
+  const item = state.items.find((entry) => entry.workItemId === workItemId);
+  if (!item) {
+    throw new ConversationDomainError('IP01_WORK_NOT_FOUND', 'Work item not found', 404);
+  }
+  if (item.revision !== expectedRevision) {
+    throw new ConversationDomainError('IP01_WORK_REVISION_MISMATCH', 'Work revision has changed', 412);
+  }
+  return item;
 }
 
 export class ConversationService {
@@ -1124,6 +1225,143 @@ export class ConversationService {
       return null;
     }
     return structuredClone(thread);
+  }
+
+  private authorizedIp01Thread(scope: Ip01ConversationScope, canAccess: Ip01ConversationAccess) {
+    const thread = this.threads.get(scope.conversationId);
+    if (
+      thread?.tenantId === scope.tenantId &&
+      thread.actorId === scope.actorId &&
+      thread.projectId === scope.projectId &&
+      thread.botId === scope.botId &&
+      canAccess(scope)
+    ) {
+      return thread;
+    }
+    return null;
+  }
+
+  locateIp01Source(
+    source: Ip01ConversationSource,
+    canAccess: Ip01ConversationAccess,
+  ): { source: Ip01ConversationSource; message: Omit<ConversationMessage, 'receipt'> } | null {
+    const scope = ip01ConversationScope(source);
+    const message = this.authorizedIp01Thread(scope, canAccess)?.messages.find(
+      (entry) => entry.messageId === source.messageId,
+    );
+    if (!message) return null;
+    const { messageId, role, content, createdAt } = message;
+    return { source: { ...scope, messageId }, message: { messageId, role, content, createdAt } };
+  }
+
+  /** Call with an explicit UI action and a committed user message. */
+  async recordIp01WorkIntent(
+    source: Ip01ConversationSource,
+    intent: Ip01WorkIntent,
+    canAccess: Ip01ConversationAccess,
+    store: Ip01ConversationWorkStore<unknown>,
+  ): Promise<Ip01WorkIntentResult | null> {
+    const scope = ip01ConversationScope(source);
+    const messageId = source.messageId;
+    const requireUserMessage = () => {
+      if (this.locateIp01Source({ ...scope, messageId }, canAccess)?.message.role !== 'user') {
+        throw new ConversationDomainError('IP01_SOURCE_NOT_FOUND', 'Source message not found', 404);
+      }
+    };
+    requireUserMessage();
+    if (intent.kind === 'consultation') return null;
+    if (intent.kind !== 'assign' && intent.kind !== 'correct') {
+      throw new ConversationDomainError('IP01_INVALID_INTENT', 'An explicit work action is required');
+    }
+    const title = typeof intent.title === 'string' ? intent.title.trim() : '';
+    if (!title || title.includes('\u0000')) {
+      throw new ConversationDomainError('IP01_INVALID_WORK_TITLE', 'A work title is required');
+    }
+    const action = { ...intent };
+
+    return store.transact(scope, (state) => {
+      requireUserMessage();
+      const existing = state.items.find((item) => item.sourceMessageIds.includes(messageId));
+      if (action.kind === 'correct') {
+        const item = requireIp01WorkRevision(state, action.workItemId, action.expectedRevision);
+        if (existing) {
+          throw new ConversationDomainError('IP01_SOURCE_ALREADY_USED', 'Source message is already linked', 409);
+        }
+        item.revision += 1;
+        item.title = title;
+        item.currentMessageId = messageId;
+        item.sourceMessageIds.push(messageId);
+        item.authorizationId = null;
+        return { work: projectIp01Work(scope, item), cosSummary: null };
+      }
+
+      if (existing) return { work: projectIp01Work(scope, existing), cosSummary: null };
+      const original = this.locateIp01Source({ ...scope, messageId }, canAccess)!.message;
+      const item: Ip01ConversationWorkRecord = {
+        workItemId: `wi_ip01_${randomUUID()}`,
+        revision: 1,
+        title,
+        originalMessageId: messageId,
+        currentMessageId: messageId,
+        sourceMessageIds: [messageId],
+        recoverySource: { messageId, sourceVersion: messageId, startOffset: 0, endOffset: original.content.length },
+        authorizationId: null,
+      };
+      state.items.push(item);
+      return {
+        work: projectIp01Work(scope, item),
+        cosSummary: { workItemId: item.workItemId, revision: item.revision, title },
+      };
+    });
+  }
+
+  async authorizeIp01Work(
+    target: Ip01ConversationScope,
+    workItemId: string,
+    expectedRevision: number,
+    canAccess: Ip01ConversationAccess,
+    store: Ip01ConversationWorkStore<unknown>,
+  ): Promise<Ip01WorkAuthorization> {
+    const scope = ip01ConversationScope(target);
+    this.requireIp01WorkScope(scope, canAccess);
+    return store.transact(scope, (state) => {
+      this.requireIp01WorkScope(scope, canAccess);
+      const item = requireIp01WorkRevision(state, workItemId, expectedRevision);
+      item.authorizationId ??= randomUUID();
+      return { workItemId, revision: item.revision, authorizationId: item.authorizationId };
+    });
+  }
+
+  /**
+   * Run the dispatch admission/commit under the same serialization as a correction.
+   * Keep transport out of the transaction; the executor must enforce its normal egress guards.
+   */
+  async withIp01WorkAuthorization<T, Transaction>(
+    target: Ip01ConversationScope,
+    authorization: Ip01WorkAuthorization,
+    canAccess: Ip01ConversationAccess,
+    store: Ip01ConversationWorkStore<Transaction>,
+    commitAuthorized: (work: Ip01ConversationWork, transaction: Transaction) => T | Promise<T>,
+  ): Promise<T> {
+    const scope = ip01ConversationScope(target);
+    this.requireIp01WorkScope(scope, canAccess);
+    const { workItemId, revision, authorizationId } = authorization;
+    return store.transact(scope, async (state, transaction) => {
+      this.requireIp01WorkScope(scope, canAccess);
+      const item = requireIp01WorkRevision(state, workItemId, revision);
+      if (item.authorizationId === null || item.authorizationId !== authorizationId) {
+        throw new ConversationDomainError('IP01_WORK_APPROVAL_REQUIRED', 'Current work approval is required', 412);
+      }
+      const result = await commitAuthorized(projectIp01Work(scope, item), transaction);
+      this.requireIp01WorkScope(scope, canAccess);
+      return result;
+    });
+  }
+
+  private requireIp01WorkScope(scope: Ip01ConversationScope, canAccess: Ip01ConversationAccess) {
+    if (!this.authorizedIp01Thread(scope, canAccess)) {
+      throw new ConversationDomainError('IP01_WORK_NOT_FOUND', 'Work item not found', 404);
+    }
   }
 
   hydrateThreadsFromPersisted(threads: readonly ConversationThread[]): void {
