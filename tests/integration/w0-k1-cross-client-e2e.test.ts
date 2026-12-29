@@ -6313,6 +6313,281 @@ describe.skipIf(!HAS_PG_TEST)(
       }
 
       // -----------------------------------------------------------------------
+      // Attempt 5c (Codex R7-1): Real PG18 `pg_terminate_backend` lock-socket drop
+      // BEFORE reservation -> ZERO unhandled 'error' event, Process A fails closed 503
+      // (0 external calls, NEVER touches Process B's live `in_flight` row!), and
+      // Process B completes cleanly (201 v2 JSON / done SSE + replay)!
+      // -----------------------------------------------------------------------
+      for (const mode of ['json', 'sse'] as const) {
+        await coldRestartServer();
+        const runtimeA = getRuntimeState();
+        const loginA = await loginRealSession(
+          'approver_a',
+          'byos_internal_self_use',
+          'mac_web',
+        );
+        const fetchA = createRealBackendFetch(loginA.cookieHeader);
+
+        let aByosCalls = 0;
+        let bByosCalls = 0;
+        runtimeA.conversations.configureExecution({
+          byos: {
+            strictStructuredOutput: false,
+            transport: async () => {
+              aByosCalls += 1;
+              return {
+                exitCode: 0,
+                stdout: 'A_MUST_NEVER_EXECUTE_AFTER_LOCK_DROP',
+                stderr: '',
+                durationMs: 2,
+                reportedModelId: 'gpt-5.3-codex',
+              };
+            },
+          },
+        });
+
+        const convR7Res = await fetchA(
+          `${SERVER_ORIGIN}/api/v1/conversations`,
+          {
+            method: 'POST',
+            headers: {
+              'content-type': 'application/json',
+              'idempotency-key': `idem_r7_conv_${mode}_${randomUUID().slice(0, 6)}`,
+            },
+            body: JSON.stringify({
+              projectId: 'proj_synth_pilot_a',
+              opportunityId: 'opp_alpha_001',
+              title: `A5c R7-1 Lock Backend Terminate (${mode})`,
+              executionMode: 'byos_internal_self_use',
+              byosClient: 'codex',
+              selectedModelId: 'gpt-5.3-codex',
+            }),
+          },
+        );
+        expect(convR7Res.status).toBe(201);
+        const convR7Id = (
+          (await convR7Res.json()) as {
+            data: { conversation: { conversationId: string } };
+          }
+        ).data.conversation.conversationId;
+
+        const keyR7 = `idem_r7_drop_${mode}_${randomUUID().slice(0, 6)}`;
+        const bodyR7 = JSON.stringify({
+          content: `R7-1 lock socket drop proof (${mode})`,
+          explainExistingOnly: false,
+        });
+        const headersR7 = {
+          'content-type': 'application/json',
+          ...(mode === 'sse' ? { accept: 'text/event-stream' } : {}),
+          'if-match': '"v1"',
+          'idempotency-key': keyR7,
+        };
+
+        const unhandledR7: unknown[] = [];
+        const onUncaughtR7 = (err: unknown) => {
+          unhandledR7.push(err);
+        };
+        process.on('uncaughtException', onUncaughtR7);
+
+        // Hook `pg.Client.prototype.query` once to pause Process A's advisory-lock client
+        // right AFTER `pg_try_advisory_lock` succeeds and BEFORE `BEGIN` executes!
+        const { Client: PgClientCtor } = await import('pg');
+        const origClientQuery = PgClientCtor.prototype.query;
+        let aLockClient: unknown = null;
+        let pauseABeforeBeginOnce = true;
+        let notifyAPausedBeforeBegin!: () => void;
+        let releaseABeforeBegin!: () => void;
+        const aPausedBeforeBeginP = new Promise<void>((r) => {
+          notifyAPausedBeforeBegin = r;
+        });
+        const aResumeBeforeBeginP = new Promise<void>((r) => {
+          releaseABeforeBegin = r;
+        });
+
+        PgClientCtor.prototype.query = (function (
+          this: unknown,
+          ...args: unknown[]
+        ) {
+          const sql = typeof args[0] === 'string' ? args[0] : '';
+          if (
+            pauseABeforeBeginOnce &&
+            aLockClient === null &&
+            sql.includes('pg_try_advisory_lock')
+          ) {
+            aLockClient = this;
+          } else if (
+            pauseABeforeBeginOnce &&
+            this === aLockClient &&
+            sql.trim() === 'BEGIN'
+          ) {
+            pauseABeforeBeginOnce = false;
+            notifyAPausedBeforeBegin();
+            return aResumeBeforeBeginP.then(() =>
+              (origClientQuery as (...a: unknown[]) => unknown).apply(
+                this,
+                args,
+              ),
+            );
+          }
+          return (origClientQuery as (...a: unknown[]) => unknown).apply(
+            this,
+            args,
+          );
+        }) as typeof PgClientCtor.prototype.query;
+
+        let notifyBInTransport!: () => void;
+        let releaseBTransport!: () => void;
+        const bInTransportP = new Promise<void>((r) => {
+          notifyBInTransport = r;
+        });
+        const bTransportGateP = new Promise<void>((r) => {
+          releaseBTransport = r;
+        });
+
+        const g = globalThis as unknown as {
+          __opcorbitRuntimeState?: ReturnType<typeof getRuntimeState>;
+        };
+
+        try {
+          // Step 1: Start Process A -> acquires PG18 advisory lock -> pauses before BEGIN
+          const reqAP = fetchA(
+            `${SERVER_ORIGIN}/api/v1/conversations/${convR7Id}/messages`,
+            { method: 'POST', headers: headersR7, body: bodyR7 },
+          );
+          await aPausedBeforeBeginP;
+          PgClientCtor.prototype.query = origClientQuery;
+
+          // Step 2: Terminate Process A's exact PG18 advisory-lock backend via real `pg_terminate_backend`!
+          const pidRes = await activePool!.query<{ pid: number }>(
+            `SELECT a.pid
+               FROM pg_stat_activity a
+               JOIN pg_locks l ON l.pid = a.pid
+              WHERE a.application_name = 'opcorbit-idempotency-advisory-lock'
+                AND l.locktype = 'advisory'
+                AND l.granted = true`,
+          );
+          expect(pidRes.rows.length).toBeGreaterThanOrEqual(1);
+          for (const row of pidRes.rows) {
+            await activePool!.query(`SELECT pg_terminate_backend($1)`, [row.pid]);
+          }
+          await new Promise((r) => setTimeout(r, 35));
+          // ZERO unhandled 'error' events in Node!
+          expect(unhandledR7).toHaveLength(0);
+
+          // Step 3: Process B (distinct runtimeBootId) acquires advisory lock, commits `in_flight`, pauses in transport!
+          const runtimeB = resetRuntimeState({
+            authSecret: AUTH_SECRET,
+            pgHooks: {
+              appPool: activePool!,
+              requirePgL0FastPath: true,
+            },
+          });
+          runtimeB.conversations.configureExecution({
+            byos: {
+              strictStructuredOutput: false,
+              transport: async () => {
+                bByosCalls += 1;
+                notifyBInTransport();
+                await bTransportGateP;
+                return {
+                  exitCode: 0,
+                  stdout: `R7-1 Process B winner (${mode})`,
+                  stderr: '',
+                  durationMs: 4,
+                  reportedModelId: 'gpt-5.3-codex',
+                };
+              },
+            },
+          });
+
+          const reqBP = fetchA(
+            `${SERVER_ORIGIN}/api/v1/conversations/${convR7Id}/messages`,
+            { method: 'POST', headers: headersR7, body: bodyR7 },
+          );
+          let sseTextBP: Promise<string> | null = null;
+          if (mode === 'sse') {
+            const sseResB = await reqBP;
+            expect(sseResB.status).toBe(200);
+            sseTextBP = sseResB.text();
+          }
+          await bInTransportP;
+
+          // Step 4: Resume Process A -> MUST fail closed 503 with 0 external calls and NEVER touch B's `in_flight` row!
+          releaseABeforeBegin();
+          const resA = await reqAP;
+          expect(resA.status).toBe(503);
+          expect(aByosCalls).toBe(0);
+          expect(unhandledR7).toHaveLength(0);
+
+          const pgRowStillB = await activePool!.query<{
+            outcome_status: string;
+            boot_id: string | null;
+          }>(
+            `SELECT outcome_status,
+                    response_snapshot->'__inFlightMeta'->>'runtimeBootId' AS boot_id
+               FROM command_idempotency
+              WHERE idempotency_key = $1`,
+            [keyR7],
+          );
+          expect(pgRowStillB.rows).toHaveLength(1);
+          expect(pgRowStillB.rows[0]!.outcome_status).toBe('in_flight');
+          expect(pgRowStillB.rows[0]!.boot_id).toBe(runtimeB.runtimeBootId);
+
+          // Step 5: Release Process B -> MUST commit cleanly (201 v2 JSON / done SSE) & replay cleanly!
+          releaseBTransport();
+          if (mode === 'sse') {
+            const sseTextB = await sseTextBP!;
+            expect(sseTextB).toContain('event: done');
+            expect(sseTextB).not.toContain('event: error');
+            expect(sseTextB).toContain(`R7-1 Process B winner (${mode})`);
+          } else {
+            const resB = await reqBP;
+            expect(resB.status).toBe(201);
+            const jsonB = (await resB.json()) as {
+              data: { conversation: { version: number } };
+            };
+            expect(jsonB.data.conversation.version).toBe(2);
+          }
+          expect(bByosCalls).toBe(1);
+          expect(aByosCalls).toBe(0);
+
+          const pgRowDoneB = await activePool!.query<{
+            outcome_status: string;
+          }>(
+            `SELECT outcome_status FROM command_idempotency WHERE idempotency_key = $1`,
+            [keyR7],
+          );
+          expect(pgRowDoneB.rows[0]!.outcome_status).toBe('completed');
+
+          const getAfterR7 = await fetchA(
+            `${SERVER_ORIGIN}/api/v1/conversations/${convR7Id}/messages`,
+            { method: 'GET' },
+          );
+          expect(getAfterR7.status).toBe(200);
+          const getAfterR7Json = (await getAfterR7.json()) as {
+            data: { conversation: { version: number }; messages: unknown[] };
+          };
+          expect(getAfterR7Json.data.conversation.version).toBe(2);
+          expect(getAfterR7Json.data.messages).toHaveLength(2);
+
+          const replayR7 = await fetchA(
+            `${SERVER_ORIGIN}/api/v1/conversations/${convR7Id}/messages`,
+            { method: 'POST', headers: headersR7, body: bodyR7 },
+          );
+          expect(replayR7.headers.get('x-idempotency-replayed')).toBe('true');
+          expect([200, 201]).toContain(replayR7.status);
+          expect(await replayR7.text()).toContain(`R7-1 Process B winner (${mode})`);
+          expect(bByosCalls).toBe(1);
+        } finally {
+          PgClientCtor.prototype.query = origClientQuery;
+          releaseABeforeBegin();
+          releaseBTransport();
+          process.removeListener('uncaughtException', onUncaughtR7);
+          g.__opcorbitRuntimeState = runtimeA;
+        }
+      }
+
+      // -----------------------------------------------------------------------
       // Fix 3 (Codex R5 R5-1): Valid `cancel` & `return_for_revision` self-retry
       // MUST replay 200 (both memory AND cold-restart PG completed paths), while
       // superseded `approve` retry STILL returns 409!

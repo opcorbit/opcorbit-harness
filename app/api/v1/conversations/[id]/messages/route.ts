@@ -1017,10 +1017,36 @@ export async function POST(
         });
       }
 
-      const releaseSseAdvisoryLock =
+      const sseAdvisoryLock =
         prePgReserve.enabled && prePgReserve.kind === 'reserved'
-          ? prePgReserve.releaseAdvisoryLock
-          : async () => {};
+          ? prePgReserve.advisoryLock
+          : null;
+      const releaseSseAdvisoryLock =
+        sseAdvisoryLock ? sseAdvisoryLock.release : async () => {};
+
+      // Attempt 5c (Codex R7-1): Pre-execution lock-held guard BEFORE prepareStreamAttemptAsync / SSE upgrade!
+      if (sseAdvisoryLock && !sseAdvisoryLock.isHeld()) {
+        try {
+          await releasePgIdempotencyInFlight(runtime, {
+            tenantId: actor.tenantId,
+            actorId: actor.actorId,
+            scope,
+            idempotencyKey,
+            operationId,
+          });
+        } finally {
+          await releaseSseAdvisoryLock();
+          releaseInFlight();
+        }
+        return apiErrorResponse({
+          status: 503,
+          code: 'CHANNEL_UNAVAILABLE_NO_FALLBACK',
+          message:
+            'PG_ADVISORY_LOCK_LOST: Idempotency lock dropped before execution; failing closed with 0 external calls',
+          requestId,
+          operationId,
+        });
+      }
 
       // P2-2: Persist unique `turn_attempted` under per-conversation lock BEFORE upgrading to HTTP 200 SSE!
       // If PG rejects `attempted`, this throws and returns HTTP 503 JSON instead of HTTP 200 SSE!
@@ -1137,6 +1163,15 @@ export async function POST(
             // per-conversation lock; NEVER mutate live `threads` before PG18 COMMIT succeeds!
             void runtime
               .withConversationLock(id, async () => {
+                // Attempt 5c (Codex R7-1): Re-verify advisory lock is still held right before external executeTurn!
+                if (sseAdvisoryLock && !sseAdvisoryLock.isHeld()) {
+                  externalExecutionStarted = false;
+                  throw new ConversationDomainError(
+                    'UPSTREAM_NOT_CONFIGURED_FAIL_CLOSED',
+                    'PG_ADVISORY_LOCK_LOST: Advisory lock dropped before turn execution',
+                    503,
+                  );
+                }
                 const turn = await runtime.conversations.executeTurn({
                   tenantId: actor.tenantId,
                   actorId: actor.actorId,
@@ -1453,12 +1488,33 @@ export async function POST(
         });
       }
 
-      const releaseJsonAdvisoryLock =
+      const jsonAdvisoryLock =
         prePgReserve.enabled && prePgReserve.kind === 'reserved'
-          ? prePgReserve.releaseAdvisoryLock
-          : async () => {};
+          ? prePgReserve.advisoryLock
+          : null;
+      const releaseJsonAdvisoryLock =
+        jsonAdvisoryLock ? jsonAdvisoryLock.release : async () => {};
 
       try {
+        // Attempt 5c (Codex R7-1): Pre-execution lock-held guard BEFORE external executeTurn!
+        if (jsonAdvisoryLock && !jsonAdvisoryLock.isHeld()) {
+          await releasePgIdempotencyInFlight(runtime, {
+            tenantId: actor.tenantId,
+            actorId: actor.actorId,
+            scope,
+            idempotencyKey,
+            operationId,
+          });
+          releaseInFlight();
+          return apiErrorResponse({
+            status: 503,
+            code: 'CHANNEL_UNAVAILABLE_NO_FALLBACK',
+            message:
+              'PG_ADVISORY_LOCK_LOST: Idempotency lock dropped before execution; failing closed with 0 external calls',
+            requestId,
+            operationId,
+          });
+        }
         externalExecutionStarted = !sendPayload.explainExistingOnly;
         let turn: Awaited<ReturnType<typeof runtime.conversations.executeTurn>>;
         try {

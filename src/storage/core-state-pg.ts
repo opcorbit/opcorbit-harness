@@ -2325,6 +2325,9 @@ export async function pgLoadConversations(
 
 export interface PgIdempotencyAdvisoryLockHandle {
   acquired: true;
+  client: PoolClient;
+  isHeld: () => boolean;
+  markBroken: () => void;
   release: () => Promise<void>;
 }
 
@@ -2343,15 +2346,18 @@ function computeIdempotencyAdvisoryLockKeys(params: {
 }
 
 /**
- * Attempt 5b (Codex R6-1 + Grok R6 P1-1):
+ * Attempt 5b + Attempt 5c (Codex R6-1 + Grok R6 P1-1 + Codex R7-1):
  * Acquires a non-blocking PostgreSQL 18 session-level advisory lock on a dedicated
  * checked-out PoolClient for `(tenantId, actorId, scope, idempotencyKey)`.
- * - If another live process/worker holds the lock, immediately releases the client
- *   and returns `{ acquired: false }` (caller returns 409 IDEMPOTENCY_IN_FLIGHT without
- *   touching or corrupting the owner's live `in_flight` row!).
- * - If acquired, caller holds the lock across reserve -> external execution -> finalize/cleanup
- *   and MUST invoke `release()` in `finally`. If unlock fails on a broken socket,
- *   `lockClient.release(true)` destroys the socket so PostgreSQL drops the session lock!
+ * - Immediately attaches `'error'` & `'end'` listeners on checkout so a socket drop
+ *   while held NEVER emits an unhandled `'error'` event and immediately flips `isHeld()`
+ *   to `false`.
+ * - Exposes `client` so reservation & orphan reconciliation execute on the EXACT SAME
+ *   PostgreSQL backend session holding the advisory lock (physically impossible for a
+ *   disconnected worker to mutate another live worker's `in_flight` row!).
+ * - `release()` is strictly idempotent: healthy clients detach listeners & return to
+ *   pool after `pg_advisory_unlock`; broken/lost clients destroy the socket via
+ *   `release(true)` once (keeping the error swallow listener on the dying socket).
  */
 export async function pgAcquireIdempotencyAdvisoryLock(
   pool: Pool,
@@ -2364,36 +2370,83 @@ export async function pgAcquireIdempotencyAdvisoryLock(
 ): Promise<{ acquired: false } | PgIdempotencyAdvisoryLockHandle> {
   const [lockKey1, lockKey2] = computeIdempotencyAdvisoryLockKeys(params);
   const lockClient = await pool.connect();
+  let lockLost = false;
+  let released = false;
+  const onError = () => {
+    lockLost = true;
+  };
+  const onEnd = () => {
+    lockLost = true;
+  };
+  lockClient.on('error', onError);
+  lockClient.on('end', onEnd);
+
+  const destroyClientOnce = () => {
+    lockClient.removeListener('end', onEnd);
+    // Keep `onError` attached on the destroyed client so trailing socket close
+    // errors never become unhandled 'error' events!
+    lockClient.release(true);
+  };
+
   try {
     const res = await lockClient.query<{ acquired: boolean }>(
       `SELECT pg_try_advisory_lock($1::int4, $2::int4) AS acquired`,
       [lockKey1, lockKey2],
     );
+    if (lockLost) {
+      released = true;
+      destroyClientOnce();
+      throw new CorePersistenceUnavailableError(
+        'PG_ADVISORY_LOCK_LOST: Lock client disconnected during pg_try_advisory_lock',
+      );
+    }
     if (res.rows[0]?.acquired !== true) {
+      released = true;
+      lockClient.removeListener('error', onError);
+      lockClient.removeListener('end', onEnd);
       lockClient.release();
       return { acquired: false };
     }
-    let released = false;
     return {
       acquired: true,
+      client: lockClient,
+      isHeld: () => !released && !lockLost,
+      markBroken: () => {
+        lockLost = true;
+      },
       release: async () => {
         if (released) return;
         released = true;
+        if (lockLost) {
+          destroyClientOnce();
+          return;
+        }
         try {
           await lockClient.query(
             `SELECT pg_advisory_unlock($1::int4, $2::int4)`,
             [lockKey1, lockKey2],
           );
-          lockClient.release();
+          if (lockLost) {
+            destroyClientOnce();
+          } else {
+            lockClient.removeListener('error', onError);
+            lockClient.removeListener('end', onEnd);
+            lockClient.release();
+          }
         } catch {
           // Destroy broken socket so PostgreSQL drops the session advisory lock
           // and the pool never leaks a held lock!
-          lockClient.release(true);
+          lockLost = true;
+          destroyClientOnce();
         }
       },
     };
   } catch (err) {
-    lockClient.release(true);
+    if (!released) {
+      released = true;
+      lockLost = true;
+      destroyClientOnce();
+    }
     throw err;
   }
 }
@@ -2686,6 +2739,7 @@ export async function pgReleaseCommandIdempotencyInFlight(
     scope: string;
     idempotencyKey: string;
     operationId?: string | null;
+    runtimeBootId?: string | null;
   },
 ): Promise<void> {
   await ensureSchemaIfPool(pool);
@@ -2696,12 +2750,14 @@ export async function pgReleaseCommandIdempotencyInFlight(
           AND scope = $2
           AND idempotency_key = $3
           AND outcome_status = 'in_flight'
-          AND ($4::text IS NULL OR operation_id = $4)`,
+          AND ($4::text IS NULL OR operation_id = $4)
+          AND ($5::text IS NULL OR response_snapshot->'__inFlightMeta'->>'runtimeBootId' = $5)`,
       [
         params.tenantId,
         params.scope,
         params.idempotencyKey,
         params.operationId ?? null,
+        params.runtimeBootId ?? null,
       ],
     );
   };
@@ -2736,6 +2792,7 @@ export async function pgMarkCommandIdempotencyFailed(
     body: Record<string, unknown>;
     runId?: string | null;
     auditEventId?: string | null;
+    runtimeBootId?: string | null;
   },
 ): Promise<{ updated: boolean }> {
   await ensureSchemaIfPool(pool);
@@ -2754,7 +2811,8 @@ export async function pgMarkCommandIdempotencyFailed(
          AND idempotency_key = $4
          AND params_hash = $10
          AND if_match_version = $11
-         AND outcome_status = 'in_flight'`,
+         AND outcome_status = 'in_flight'
+         AND ($12::text IS NULL OR response_snapshot->'__inFlightMeta'->>'runtimeBootId' = $12)`,
       [
         params.tenantId,
         params.actorId,
@@ -2767,6 +2825,7 @@ export async function pgMarkCommandIdempotencyFailed(
         params.auditEventId ?? null,
         params.paramsHash,
         versionVal,
+        params.runtimeBootId ?? null,
       ],
     );
     return { updated: (res.rowCount ?? 0) === 1 };

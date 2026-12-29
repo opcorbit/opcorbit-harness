@@ -44,6 +44,7 @@ import {
   type PersistedInboxRow,
   type PersistedOpportunityEvidenceRow,
   type PersistedReleaseRow,
+  type PgIdempotencyAdvisoryLockHandle,
   type PgQueryable,
   type PgReserveIdempotencyResult,
 } from '@/storage/core-state-pg';
@@ -731,7 +732,12 @@ export async function reservePgIdempotencyBeforeExecution(
   },
 ): Promise<
   | { enabled: false }
-  | { enabled: true; kind: 'reserved'; releaseAdvisoryLock: () => Promise<void> }
+  | {
+      enabled: true;
+      kind: 'reserved';
+      advisoryLock: PgIdempotencyAdvisoryLockHandle;
+      releaseAdvisoryLock: () => Promise<void>;
+    }
   | { enabled: true; kind: 'replay'; record: PersistedIdempotencyRow }
 > {
   const pool = resolveCorePersistencePool(runtime);
@@ -747,8 +753,7 @@ export async function reservePgIdempotencyBeforeExecution(
     );
   }
 
-  let advisoryLock: { acquired: true; release: () => Promise<void> } | null =
-    null;
+  let advisoryLock: PgIdempotencyAdvisoryLockHandle | null = null;
   try {
     await ensureCorePersistenceSchema(pool);
     const lockPool = getOrCreateAdvisoryLockPool(pool);
@@ -772,14 +777,24 @@ export async function reservePgIdempotencyBeforeExecution(
     throw wrapPgError('advisoryLock', err);
   }
 
-  let client: PoolClient | null = null;
+  // Attempt 5c (Codex R7-1): Execute reservation & orphan-reconciliation transaction
+  // DIRECTLY ON `advisoryLock.client` (the exact PostgreSQL backend session holding the
+  // session advisory lock!). If the lock socket drops before or during reservation, PG
+  // kills the session simultaneously — making it physically impossible for a disconnected
+  // worker to mutate another live worker's `in_flight` row!
+  let inTx = false;
   let committedReconciledError: DurableVersionConflictError | null = null;
   let handoffLockToCaller = false;
   try {
-    client = await pool.connect();
-    await client.query('BEGIN');
-    await ensureBaseRows(client, runtime);
-    const res = await pgReserveCommandIdempotencyInFlight(client, {
+    if (!advisoryLock.isHeld()) {
+      throw new CorePersistenceUnavailableError(
+        'PG_ADVISORY_LOCK_LOST: Advisory lock connection dropped before reservation',
+      );
+    }
+    await advisoryLock.client.query('BEGIN');
+    inTx = true;
+    await ensureBaseRows(advisoryLock.client, runtime);
+    const res = await pgReserveCommandIdempotencyInFlight(advisoryLock.client, {
       ...params,
       runtimeBootId: runtime.runtimeBootId,
       isLocallyInFlight: runtime.isLocalPgInFlight(localKey),
@@ -787,7 +802,13 @@ export async function reservePgIdempotencyBeforeExecution(
         params.externalExecutionMayHaveStarted ?? true,
       advisoryLockHeldByCaller: true,
     });
-    await client.query('COMMIT');
+    await advisoryLock.client.query('COMMIT');
+    inTx = false;
+    if (!advisoryLock.isHeld()) {
+      throw new CorePersistenceUnavailableError(
+        'PG_ADVISORY_LOCK_LOST: Advisory lock connection dropped during reservation',
+      );
+    }
     if (res.kind === 'reconciled_orphan_failed') {
       committedReconciledError = new DurableVersionConflictError(
         409,
@@ -802,6 +823,7 @@ export async function reservePgIdempotencyBeforeExecution(
       return {
         enabled: true,
         kind: 'reserved',
+        advisoryLock,
         releaseAdvisoryLock: advisoryLock.release,
       };
     }
@@ -810,16 +832,19 @@ export async function reservePgIdempotencyBeforeExecution(
     if (committedReconciledError && err === committedReconciledError) {
       throw err;
     }
-    if (client) {
-      try {
-        await client.query('ROLLBACK');
-      } catch {
-        // ignore rollback error
+    if (inTx) {
+      if (advisoryLock.isHeld()) {
+        try {
+          await advisoryLock.client.query('ROLLBACK');
+        } catch {
+          advisoryLock.markBroken();
+        }
+      } else {
+        advisoryLock.markBroken();
       }
     }
     throw wrapPgError('reserveIdempotency', err);
   } finally {
-    client?.release();
     if (!handoffLockToCaller) {
       await advisoryLock.release();
     }
@@ -844,7 +869,10 @@ export async function releasePgIdempotencyInFlight(
   const pool = resolveCorePersistencePool(runtime);
   if (!pool) return;
   try {
-    await pgReleaseCommandIdempotencyInFlight(pool, params);
+    await pgReleaseCommandIdempotencyInFlight(pool, {
+      ...params,
+      runtimeBootId: runtime.runtimeBootId,
+    });
   } catch {
     // best-effort cleanup on abort/503 rollback
   }
@@ -872,7 +900,10 @@ export async function markPgIdempotencyFailed(
   const pool = resolveCorePersistencePool(runtime);
   if (!pool) return false;
   try {
-    const res = await pgMarkCommandIdempotencyFailed(pool, params);
+    const res = await pgMarkCommandIdempotencyFailed(pool, {
+      ...params,
+      runtimeBootId: runtime.runtimeBootId,
+    });
     return res.updated;
   } catch {
     // best-effort cleanup when PG itself is temporarily down; orphaned in_flight
