@@ -6457,20 +6457,111 @@ describe.skipIf(!HAS_PG_TEST)(
           await aPausedBeforeBeginP;
           PgClientCtor.prototype.query = origClientQuery;
 
-          // Step 2: Terminate Process A's exact PG18 advisory-lock backend via real `pg_terminate_backend`!
-          const pidRes = await activePool!.query<{ pid: number }>(
-            `SELECT a.pid
-               FROM pg_stat_activity a
-               JOIN pg_locks l ON l.pid = a.pid
-              WHERE a.application_name = 'opcorbit-idempotency-advisory-lock'
-                AND l.locktype = 'advisory'
-                AND l.granted = true`,
+          // R8-1 negative control: start a CONCURRENT UNRELATED-KEY request holding its own
+          // PG18 advisory lock on a separate conversation; terminating ONLY A's exact PID MUST
+          // NOT affect or terminate this unrelated lock holder!
+          const unrelatedConvRes = await fetchA(
+            `${SERVER_ORIGIN}/api/v1/conversations`,
+            {
+              method: 'POST',
+              headers: {
+                'content-type': 'application/json',
+                'idempotency-key': `idem_r8_1_unrel_conv_${mode}_${randomUUID().slice(0, 6)}`,
+              },
+              body: JSON.stringify({
+                projectId: 'proj_synth_pilot_a',
+                opportunityId: 'opp_alpha_001',
+                title: `R8-1 Unrelated Lock Holder (${mode})`,
+                executionMode: 'byos_internal_self_use',
+                byosClient: 'codex',
+                selectedModelId: 'gpt-5.3-codex',
+              }),
+            },
           );
-          expect(pidRes.rows.length).toBeGreaterThanOrEqual(1);
-          for (const row of pidRes.rows) {
-            await activePool!.query(`SELECT pg_terminate_backend($1)`, [row.pid]);
-          }
-          await new Promise((r) => setTimeout(r, 35));
+          expect(unrelatedConvRes.status).toBe(201);
+          const unrelatedConvId = (
+            (await unrelatedConvRes.json()) as {
+              data: { conversation: { conversationId: string } };
+            }
+          ).data.conversation.conversationId;
+
+          let notifyUnrelatedInTransport!: () => void;
+          let releaseUnrelatedTransport!: () => void;
+          const unrelatedInTransportP = new Promise<void>((r) => {
+            notifyUnrelatedInTransport = r;
+          });
+          const unrelatedGateP = new Promise<void>((r) => {
+            releaseUnrelatedTransport = r;
+          });
+          runtimeA.conversations.configureExecution({
+            byos: {
+              strictStructuredOutput: false,
+              transport: async (req) => {
+                if (req.prompt.includes('UNRELATED_LOCK_HOLDER')) {
+                  notifyUnrelatedInTransport();
+                  await unrelatedGateP;
+                  return {
+                    exitCode: 0,
+                    stdout: 'R8-1 unrelated holder survived',
+                    stderr: '',
+                    durationMs: 3,
+                    reportedModelId: 'gpt-5.3-codex',
+                  };
+                }
+                aByosCalls += 1;
+                return {
+                  exitCode: 0,
+                  stdout: 'A_MUST_NEVER_EXECUTE_AFTER_LOCK_DROP',
+                  stderr: '',
+                  durationMs: 2,
+                  reportedModelId: 'gpt-5.3-codex',
+                };
+              },
+            },
+          });
+
+          const unrelatedReqP = fetchA(
+            `${SERVER_ORIGIN}/api/v1/conversations/${unrelatedConvId}/messages`,
+            {
+              method: 'POST',
+              headers: {
+                'content-type': 'application/json',
+                'if-match': '"v1"',
+                'idempotency-key': `idem_r8_1_unrel_msg_${mode}_${randomUUID().slice(0, 6)}`,
+              },
+              body: JSON.stringify({
+                content: 'UNRELATED_LOCK_HOLDER must survive single-PID termination',
+                explainExistingOnly: false,
+              }),
+            },
+          );
+          await unrelatedInTransportP;
+
+          // Step 2 (R8-1): Terminate ONLY Process A's EXACT captured backend PID (bound to current_database())
+          // and await the real 'error'/'end' event on `aLockClient` (zero fixed sleep!).
+          const capturedLockClient = aLockClient as {
+            processID?: number;
+            once: (ev: string, fn: () => void) => void;
+          };
+          const targetPid = capturedLockClient.processID;
+          expect(typeof targetPid).toBe('number');
+          expect(targetPid!).toBeGreaterThan(0);
+
+          const clientDisconnectedP = new Promise<void>((resolve) => {
+            capturedLockClient.once('error', () => resolve());
+            capturedLockClient.once('end', () => resolve());
+          });
+          const termRes = await activePool!.query<{
+            pg_terminate_backend: boolean;
+          }>(
+            `SELECT pg_terminate_backend(pid)
+               FROM pg_stat_activity
+              WHERE pid = $1 AND datname = current_database()`,
+            [targetPid],
+          );
+          expect(termRes.rows).toHaveLength(1);
+          expect(termRes.rows[0]!.pg_terminate_backend).toBe(true);
+          await clientDisconnectedP;
           // ZERO unhandled 'error' events in Node!
           expect(unhandledR7).toHaveLength(0);
 
@@ -6551,6 +6642,15 @@ describe.skipIf(!HAS_PG_TEST)(
           expect(bByosCalls).toBe(1);
           expect(aByosCalls).toBe(0);
 
+          // Verify unrelated concurrent lock holder survived single-PID termination & commits 201 v2 cleanly!
+          releaseUnrelatedTransport();
+          const unrelatedRes = await unrelatedReqP;
+          expect(unrelatedRes.status).toBe(201);
+          const unrelatedJson = (await unrelatedRes.json()) as {
+            data: { conversation: { version: number } };
+          };
+          expect(unrelatedJson.data.conversation.version).toBe(2);
+
           const pgRowDoneB = await activePool!.query<{
             outcome_status: string;
           }>(
@@ -6584,6 +6684,183 @@ describe.skipIf(!HAS_PG_TEST)(
           releaseBTransport();
           process.removeListener('uncaughtException', onUncaughtR7);
           g.__opcorbitRuntimeState = runtimeA;
+        }
+      }
+
+      // -----------------------------------------------------------------------
+      // Attempt 5d Fix 1 + Fix 5 (Codex R8 R7-1a + Grok R8 P2-1):
+      // JSON POST /messages reserves `in_flight` -> pauses during `turn_attempted`
+      // audit wait -> A's exact advisory-lock PID is terminated on PG18 ->
+      // A's post-audit `assertBeforeExternalTransport` fires -> 503 with 0 BYOS calls
+      // & boot-fenced cleanup deletes A's unexecuted `in_flight` row ->
+      // same-key retry succeeds 201 v2 with 1 BYOS call!
+      // -----------------------------------------------------------------------
+      {
+        await coldRestartServer();
+        const rt7a = getRuntimeState();
+        const login7a = await loginRealSession(
+          'approver_a',
+          'byos_internal_self_use',
+          'mac_web',
+        );
+        const fetch7a = createRealBackendFetch(login7a.cookieHeader);
+
+        const conv7aRes = await fetch7a(
+          `${SERVER_ORIGIN}/api/v1/conversations`,
+          {
+            method: 'POST',
+            headers: {
+              'content-type': 'application/json',
+              'idempotency-key': `idem_r7_1a_conv_${randomUUID().slice(0, 6)}`,
+            },
+            body: JSON.stringify({
+              projectId: 'proj_synth_pilot_a',
+              opportunityId: 'opp_alpha_001',
+              title: 'A5d R7-1a JSON Post-Audit Lock Drop Proof',
+              executionMode: 'byos_internal_self_use',
+              byosClient: 'codex',
+              selectedModelId: 'gpt-5.3-codex',
+            }),
+          },
+        );
+        expect(conv7aRes.status).toBe(201);
+        const conv7aId = (
+          (await conv7aRes.json()) as {
+            data: { conversation: { conversationId: string } };
+          }
+        ).data.conversation.conversationId;
+
+        const { Client: PgClientCtor } = await import('pg');
+        const origClientQuery = PgClientCtor.prototype.query;
+        let captured7aLockClient: {
+          processID?: number;
+          once: (ev: string, fn: () => void) => void;
+        } | null = null;
+        PgClientCtor.prototype.query = (function (
+          this: unknown,
+          ...args: unknown[]
+        ) {
+          const sql = typeof args[0] === 'string' ? args[0] : '';
+          if (
+            captured7aLockClient === null &&
+            sql.includes('pg_try_advisory_lock')
+          ) {
+            captured7aLockClient = this as {
+              processID?: number;
+              once: (ev: string, fn: () => void) => void;
+            };
+          }
+          return (origClientQuery as (...a: unknown[]) => unknown).apply(
+            this,
+            args,
+          );
+        }) as typeof PgClientCtor.prototype.query;
+
+        let notifyAuditWait!: () => void;
+        let releaseAuditWait!: () => void;
+        const auditWaitP = new Promise<void>((r) => {
+          notifyAuditWait = r;
+        });
+        const auditGateP = new Promise<void>((r) => {
+          releaseAuditWait = r;
+        });
+        let r7aByosCalls = 0;
+        let pauseAuditOnce = true;
+
+        rt7a.conversations.configureExecution({
+          onAuditEvent: async (ev) => {
+            if (pauseAuditOnce && ev.action === 'turn_attempted') {
+              pauseAuditOnce = false;
+              notifyAuditWait();
+              await auditGateP;
+            }
+          },
+          byos: {
+            strictStructuredOutput: false,
+            transport: async () => {
+              r7aByosCalls += 1;
+              return {
+                exitCode: 0,
+                stdout: 'R7-1a clean retry winner',
+                stderr: '',
+                durationMs: 3,
+                reportedModelId: 'gpt-5.3-codex',
+              };
+            },
+          },
+        });
+
+        const key7a = `idem_r7_1a_msg_${randomUUID().slice(0, 6)}`;
+        const body7a = JSON.stringify({
+          content: 'R7-1a post-audit lock-drop zero-call proof',
+          explainExistingOnly: false,
+        });
+
+        try {
+          const req7aP = fetch7a(
+            `${SERVER_ORIGIN}/api/v1/conversations/${conv7aId}/messages`,
+            {
+              method: 'POST',
+              headers: {
+                'content-type': 'application/json',
+                'if-match': '"v1"',
+                'idempotency-key': key7a,
+              },
+              body: body7a,
+            },
+          );
+          await auditWaitP;
+          PgClientCtor.prototype.query = origClientQuery;
+
+          // Terminate ONLY this exact captured advisory-lock PID while paused inside `turn_attempted` audit!
+          expect(captured7aLockClient).not.toBeNull();
+          const pid7a = captured7aLockClient!.processID!;
+          expect(pid7a).toBeGreaterThan(0);
+          const disc7aP = new Promise<void>((resolve) => {
+            captured7aLockClient!.once('error', () => resolve());
+            captured7aLockClient!.once('end', () => resolve());
+          });
+          const term7a = await activePool!.query<{
+            pg_terminate_backend: boolean;
+          }>(
+            `SELECT pg_terminate_backend(pid)
+               FROM pg_stat_activity
+              WHERE pid = $1 AND datname = current_database()`,
+            [pid7a],
+          );
+          expect(term7a.rows).toHaveLength(1);
+          expect(term7a.rows[0]!.pg_terminate_backend).toBe(true);
+          await disc7aP;
+
+          // Resume `turn_attempted` audit -> post-audit `assertBeforeExternalTransport` fires!
+          releaseAuditWait();
+          const res7aFail = await req7aP;
+          expect(res7aFail.status).toBe(503);
+          // ZERO external BYOS calls invoked!
+          expect(r7aByosCalls).toBe(0);
+
+          // Boot-fenced cleanup removed our unexecuted `in_flight` row -> same-key retry succeeds 201 v2!
+          const res7aRetry = await fetch7a(
+            `${SERVER_ORIGIN}/api/v1/conversations/${conv7aId}/messages`,
+            {
+              method: 'POST',
+              headers: {
+                'content-type': 'application/json',
+                'if-match': '"v1"',
+                'idempotency-key': key7a,
+              },
+              body: body7a,
+            },
+          );
+          expect(res7aRetry.status).toBe(201);
+          const json7aRetry = (await res7aRetry.json()) as {
+            data: { conversation: { version: number } };
+          };
+          expect(json7aRetry.data.conversation.version).toBe(2);
+          expect(r7aByosCalls).toBe(1);
+        } finally {
+          PgClientCtor.prototype.query = origClientQuery;
+          releaseAuditWait();
         }
       }
 

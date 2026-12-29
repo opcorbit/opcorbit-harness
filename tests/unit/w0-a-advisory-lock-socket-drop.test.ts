@@ -1,7 +1,12 @@
+import { execFile } from 'node:child_process';
+import path from 'node:path';
 import { Duplex } from 'node:stream';
+import { promisify } from 'node:util';
 import { Pool } from 'pg';
 import { describe, expect, it } from 'vitest';
 import { pgAcquireIdempotencyAdvisoryLock } from '@/storage';
+
+const execFileAsync = promisify(execFile);
 
 /**
  * Minimal real PostgreSQL v3 wire-protocol Duplex server for deterministic
@@ -233,6 +238,169 @@ describe('Codex R7-1: pgAcquireIdempotencyAdvisoryLock checked-out client error/
         await lock.release();
         expect(lock.isHeld()).toBe(false);
       }
+    } finally {
+      await pool.end().catch(() => {});
+    }
+  });
+
+  it('R7-1b: bare Node child process (ZERO uncaughtException handler) survives same-tick ReadyForQuery(I) + destroy/FATAL 57P01 on checkout with exit code 0 and 0 leaked clients', async () => {
+    const tsxBin = path.resolve(process.cwd(), 'node_modules/.bin/tsx');
+    const script = `
+      import { Duplex } from 'node:stream';
+      import { Pool } from 'pg';
+      import { pgAcquireIdempotencyAdvisoryLock } from './src/storage/core-state-pg';
+
+      function buildMsg(tag: string, body: Buffer): Buffer {
+        const out = Buffer.alloc(1 + 4 + body.length);
+        out.write(tag, 0, 'ascii');
+        out.writeInt32BE(4 + body.length, 1);
+        body.copy(out, 5);
+        return out;
+      }
+
+      function runCase(mode: 'econnreset' | 'fatal_57p01'): Promise<void> {
+        return new Promise<void>(async (resolve, reject) => {
+          const pool = new Pool({
+            user: 'test',
+            database: 'test',
+            max: 1,
+            stream: () => {
+              let startupDone = false;
+              let recvBuf = Buffer.alloc(0);
+              const stream = new Duplex({
+                read() {},
+                write(chunk: Buffer, _enc, cb) {
+                  recvBuf = Buffer.concat([recvBuf, chunk]);
+                  if (!startupDone && recvBuf.length >= 4) {
+                    const msgLen = recvBuf.readInt32BE(0);
+                    if (recvBuf.length >= msgLen) {
+                      recvBuf = recvBuf.subarray(msgLen);
+                      startupDone = true;
+                      const authOk = Buffer.alloc(4);
+                      authOk.writeInt32BE(0, 0);
+                      const backendKey = Buffer.alloc(8);
+                      backendKey.writeInt32BE(4242, 0);
+                      backendKey.writeInt32BE(99, 4);
+                      const rfq = buildMsg('Z', Buffer.from('I', 'ascii'));
+                      const handshake = Buffer.concat([
+                        buildMsg('R', authOk),
+                        buildMsg('K', backendKey),
+                        rfq,
+                      ]);
+                      // SAME-TICK delivery: ReadyForQuery(I) triggers pg-pool checkout,
+                      // followed SYNCHRONOUSLY in the exact same setImmediate tick by socket drop / FATAL 57P01!
+                      setImmediate(() => {
+                        this.push(handshake);
+                        if (mode === 'fatal_57p01') {
+                          const errFields = Buffer.from(
+                            'SFATAL\\0C57P01\\0Mterminating connection due to administrator command\\0\\0',
+                            'utf8',
+                          );
+                          this.push(buildMsg('E', errFields));
+                          this.destroy();
+                        } else {
+                          this.destroy(
+                            Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' }),
+                          );
+                        }
+                      });
+                    }
+                  }
+                  cb();
+                },
+              });
+              const s = stream as unknown as Record<string, unknown>;
+              s.setNoDelay = () => stream;
+              s.setKeepAlive = () => stream;
+              s.ref = () => stream;
+              s.unref = () => stream;
+              s.connect = () => {
+                queueMicrotask(() => stream.emit('connect'));
+                return stream;
+              };
+              return stream;
+            },
+          });
+
+          try {
+            let rejected = false;
+            try {
+              await pgAcquireIdempotencyAdvisoryLock(pool, {
+                tenantId: 'tenant_synth_001',
+                actorId: 'approver_a',
+                scope: 'POST:/api/v1/conversations/conv_r7_1b/messages',
+                idempotencyKey: 'idem_r7_1b_' + mode,
+              });
+            } catch {
+              rejected = true;
+            }
+            if (!rejected) {
+              throw new Error('Expected pgAcquireIdempotencyAdvisoryLock to reject for ' + mode);
+            }
+            await new Promise((r) => setTimeout(r, 25));
+            if (pool.totalCount !== 0 || pool.idleCount !== 0 || pool.waitingCount !== 0) {
+              throw new Error(
+                'Leaked pool client in ' + mode + ': total=' + pool.totalCount + ' idle=' + pool.idleCount,
+              );
+            }
+            await pool.end();
+            resolve();
+          } catch (e) {
+            await pool.end().catch(() => {});
+            reject(e);
+          }
+        });
+      }
+
+      (async () => {
+        await runCase('econnreset');
+        await runCase('fatal_57p01');
+        console.log('R7_1B_BARE_CHILD_OK');
+      })().catch((e) => {
+        console.error(e);
+        process.exit(1);
+      });
+    `;
+
+    const { stdout } = await execFileAsync(tsxBin, ['-e', script], {
+      cwd: process.cwd(),
+      timeout: 15_000,
+    });
+    expect(stdout).toContain('R7_1B_BARE_CHILD_OK');
+  }, 20_000);
+
+  it('R8-2: destroys client via done(true) when transaction status is non-idle (T/E) instead of returning in-transaction client to lockPool', async () => {
+    const pool = new Pool({
+      user: 'test',
+      database: 'test',
+      max: 1,
+      stream: () => createFakePgWireStream({ acquiredValue: 't' }),
+    });
+    try {
+      const lock = await pgAcquireIdempotencyAdvisoryLock(pool, {
+        tenantId: 'tenant_synth_001',
+        actorId: 'approver_a',
+        scope: 'POST:/api/v1/conversations/conv_r8_2/messages',
+        idempotencyKey: 'idem_r8_2_tx_status',
+      });
+      expect(lock.acquired).toBe(true);
+      if (!lock.acquired) return;
+
+      // Simulate BEGIN query_timeout leaving client in 'T' (in-transaction) state even after unlock query!
+      const origQuery = lock.client.query.bind(lock.client);
+      lock.client.query = (async (...args: unknown[]) => {
+        const res = await (origQuery as (...a: unknown[]) => Promise<unknown>)(
+          ...args,
+        );
+        (lock.client as unknown as { _txStatus: string })._txStatus = 'T';
+        return res;
+      }) as typeof lock.client.query;
+
+      await lock.release();
+      expect(lock.isHeld()).toBe(false);
+      // Client MUST have been destroyed via done(true), NOT returned idle to lockPool!
+      expect(pool.idleCount).toBe(0);
+      expect(pool.totalCount).toBe(0);
     } finally {
       await pool.end().catch(() => {});
     }

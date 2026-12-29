@@ -2345,19 +2345,34 @@ function computeIdempotencyAdvisoryLockKeys(params: {
   return [digest.readInt32BE(0), digest.readInt32BE(4)];
 }
 
+function isLockClientIdleTransaction(client: PoolClient): boolean {
+  const c = client as unknown as {
+    _txStatus?: string | null;
+    getTransactionStatus?: () => string | null;
+    connection?: { _transactionStatus?: string | null };
+  };
+  const status =
+    typeof c.getTransactionStatus === 'function'
+      ? c.getTransactionStatus()
+      : (c._txStatus ?? c.connection?._transactionStatus ?? null);
+  // If driver exposes transaction status, require strictly idle 'I' (never return 'T' or 'E' to pool!).
+  return status === null || status === 'I';
+}
+
 /**
- * Attempt 5b + Attempt 5c (Codex R6-1 + Grok R6 P1-1 + Codex R7-1):
+ * Attempt 5b + Attempt 5c + Attempt 5d (Codex R6-1 + Grok R6 P1-1 + Codex R7-1/R7-1b/R8-2):
  * Acquires a non-blocking PostgreSQL 18 session-level advisory lock on a dedicated
  * checked-out PoolClient for `(tenantId, actorId, scope, idempotencyKey)`.
- * - Immediately attaches `'error'` & `'end'` listeners on checkout so a socket drop
- *   while held NEVER emits an unhandled `'error'` event and immediately flips `isHeld()`
- *   to `false`.
+ * - Checks out via callback form `pool.connect((err, client, done) => ...)` and attaches
+ *   `'error'` & `'end'` listeners SYNCHRONOUSLY inside the connect callback before
+ *   resolving the Promise — ZERO same-tick unhandled `'error'` window after `pg-pool`
+ *   detaches its idle error listener!
  * - Exposes `client` so reservation & orphan reconciliation execute on the EXACT SAME
- *   PostgreSQL backend session holding the advisory lock (physically impossible for a
- *   disconnected worker to mutate another live worker's `in_flight` row!).
- * - `release()` is strictly idempotent: healthy clients detach listeners & return to
- *   pool after `pg_advisory_unlock`; broken/lost clients destroy the socket via
- *   `release(true)` once (keeping the error swallow listener on the dying socket).
+ *   PostgreSQL backend session holding the advisory lock.
+ * - `release()` is strictly idempotent: healthy idle (`'I'`) clients detach listeners &
+ *   return to pool after `pg_advisory_unlock`; broken, lost, or non-idle (`'T'`/`'E'`)
+ *   clients destroy the socket via `done(true)` once (keeping the error swallow listener
+ *   on the dying socket).
  */
 export async function pgAcquireIdempotencyAdvisoryLock(
   pool: Pool,
@@ -2369,7 +2384,6 @@ export async function pgAcquireIdempotencyAdvisoryLock(
   },
 ): Promise<{ acquired: false } | PgIdempotencyAdvisoryLockHandle> {
   const [lockKey1, lockKey2] = computeIdempotencyAdvisoryLockKeys(params);
-  const lockClient = await pool.connect();
   let lockLost = false;
   let released = false;
   const onError = () => {
@@ -2378,15 +2392,41 @@ export async function pgAcquireIdempotencyAdvisoryLock(
   const onEnd = () => {
     lockLost = true;
   };
-  lockClient.on('error', onError);
-  lockClient.on('end', onEnd);
+
+  const { lockClient, done } = await new Promise<{
+    lockClient: PoolClient;
+    done: (release?: unknown) => void;
+  }>((resolve, reject) => {
+    pool.connect((err, client, release) => {
+      if (err || !client || !release) {
+        reject(
+          err ??
+            new CorePersistenceUnavailableError(
+              'PG_ADVISORY_LOCK_CONNECT_FAILED: Pool returned empty client',
+            ),
+        );
+        return;
+      }
+      client.on('error', onError);
+      client.on('end', onEnd);
+      resolve({ lockClient: client, done: release });
+    });
+  });
 
   const destroyClientOnce = () => {
     lockClient.removeListener('end', onEnd);
     // Keep `onError` attached on the destroyed client so trailing socket close
     // errors never become unhandled 'error' events!
-    lockClient.release(true);
+    done(true);
   };
+
+  if (lockLost) {
+    released = true;
+    destroyClientOnce();
+    throw new CorePersistenceUnavailableError(
+      'PG_ADVISORY_LOCK_LOST: Lock client disconnected immediately upon checkout',
+    );
+  }
 
   try {
     const res = await lockClient.query<{ acquired: boolean }>(
@@ -2402,9 +2442,13 @@ export async function pgAcquireIdempotencyAdvisoryLock(
     }
     if (res.rows[0]?.acquired !== true) {
       released = true;
-      lockClient.removeListener('error', onError);
-      lockClient.removeListener('end', onEnd);
-      lockClient.release();
+      if (!isLockClientIdleTransaction(lockClient)) {
+        destroyClientOnce();
+      } else {
+        lockClient.removeListener('error', onError);
+        lockClient.removeListener('end', onEnd);
+        done();
+      }
       return { acquired: false };
     }
     return {
@@ -2426,12 +2470,12 @@ export async function pgAcquireIdempotencyAdvisoryLock(
             `SELECT pg_advisory_unlock($1::int4, $2::int4)`,
             [lockKey1, lockKey2],
           );
-          if (lockLost) {
+          if (lockLost || !isLockClientIdleTransaction(lockClient)) {
             destroyClientOnce();
           } else {
             lockClient.removeListener('error', onError);
             lockClient.removeListener('end', onEnd);
-            lockClient.release();
+            done();
           }
         } catch {
           // Destroy broken socket so PostgreSQL drops the session advisory lock

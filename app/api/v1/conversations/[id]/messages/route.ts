@@ -121,6 +121,17 @@ function mapDomainErrorToHttpResponse(
   if (auditEventId) extraHeaders['x-opcorbit-audit-event-id'] = auditEventId;
   if (terminalStatus) extraHeaders['x-opcorbit-terminal-status'] = terminalStatus;
 
+  if (errCode === 'PRE_EXECUTION_LOCK_LOST') {
+    return apiErrorResponse({
+      status: 503,
+      code: 'CHANNEL_UNAVAILABLE_NO_FALLBACK',
+      message:
+        'PG_ADVISORY_LOCK_LOST: Idempotency advisory lock dropped before external transport; failing closed with 0 external calls',
+      requestId,
+      operationId,
+      headers: extraHeaders,
+    });
+  }
   if (errCode === 'CONVERSATION_NOT_FOUND') {
     return uniformNotFoundResponse(requestId);
   }
@@ -1193,6 +1204,16 @@ export async function POST(
                   boundRevocationCheckSync: boundGuard.checkSync,
                   requireBoundRevocationCheck: true,
                   stageOnly: true,
+                  assertBeforeExternalTransport: () => {
+                    if (sseAdvisoryLock && !sseAdvisoryLock.isHeld()) {
+                      externalExecutionStarted = false;
+                      throw new ConversationDomainError(
+                        'PRE_EXECUTION_LOCK_LOST',
+                        'PG_ADVISORY_LOCK_LOST: Advisory lock dropped before external transport invocation',
+                        503,
+                      );
+                    }
+                  },
                   onStreamControlReady: (ctrl) => {
                     streamBackpressureCtrl = ctrl;
                   },
@@ -1538,6 +1559,16 @@ export async function POST(
             boundRevocationCheckSync: boundGuard.checkSync,
             requireBoundRevocationCheck: true,
             stageOnly: true,
+            assertBeforeExternalTransport: () => {
+              if (jsonAdvisoryLock && !jsonAdvisoryLock.isHeld()) {
+                externalExecutionStarted = false;
+                throw new ConversationDomainError(
+                  'PRE_EXECUTION_LOCK_LOST',
+                  'PG_ADVISORY_LOCK_LOST: Advisory lock dropped before external transport invocation',
+                  503,
+                );
+              }
+            },
           });
         } catch (execErr) {
           if (prePgReserve.enabled) {

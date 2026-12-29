@@ -321,6 +321,8 @@ export interface AppendTurnInput {
   stageOnly?: boolean;
   /** Attempt 4 Point 7 (Grok R4 P1-2): Staged pre-selected base thread for rerun_turn_with_model without mutating live map. */
   stagedBaseThread?: ConversationThread;
+  /** Attempt 5d Fix 1 (Codex R8 R7-1a): Synchronous pre-transport guard invoked right after final turn_attempted audit wait and immediately before external model transport (0 awaits in between). */
+  assertBeforeExternalTransport?: () => void;
 }
 
 export interface AppendTurnResult {
@@ -1974,6 +1976,7 @@ export class ConversationService {
           await recordFormalTerminalAsync(attemptStartedAt, 'byok', 'revoked');
         }
       }
+      input.assertBeforeExternalTransport?.();
 
       let byokRes;
       try {
@@ -2229,6 +2232,7 @@ export class ConversationService {
           await recordFormalTerminalAsync(attemptStartedAt, 'n1x_vllm', 'revoked');
         }
       }
+      input.assertBeforeExternalTransport?.();
 
       let vllmRes;
       try {
@@ -2739,6 +2743,8 @@ export class ConversationService {
           },
         });
 
+        input.assertBeforeExternalTransport?.();
+
         let cliRes;
         try {
           byosUpstreamInvoked = true;
@@ -3185,7 +3191,8 @@ export class ConversationService {
         (unexpectedErr.code === 'AUDIT_PERSISTENCE_FAILED' ||
           unexpectedErr.code === 'AUDIT_PERSISTENCE_UNAVAILABLE' ||
           unexpectedErr.code === 'CONTROL_EPOCH_REVOKED' ||
-          unexpectedErr.code === 'TURN_ABORTED')
+          unexpectedErr.code === 'TURN_ABORTED' ||
+          unexpectedErr.code === 'PRE_EXECUTION_LOCK_LOST')
       ) {
         throw unexpectedErr;
       }

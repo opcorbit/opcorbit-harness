@@ -791,8 +791,10 @@ export async function reservePgIdempotencyBeforeExecution(
         'PG_ADVISORY_LOCK_LOST: Advisory lock connection dropped before reservation',
       );
     }
-    await advisoryLock.client.query('BEGIN');
+    // Attempt 5d Fix 4 (Codex R8 R8-2): Set `inTx = true` BEFORE `BEGIN` so any
+    // client `query_timeout` during `BEGIN` still runs `ROLLBACK` / `markBroken()`.
     inTx = true;
+    await advisoryLock.client.query('BEGIN');
     await ensureBaseRows(advisoryLock.client, runtime);
     const res = await pgReserveCommandIdempotencyInFlight(advisoryLock.client, {
       ...params,
@@ -805,6 +807,18 @@ export async function reservePgIdempotencyBeforeExecution(
     await advisoryLock.client.query('COMMIT');
     inTx = false;
     if (!advisoryLock.isHeld()) {
+      // Attempt 5d Fix 5 (Grok R8 P2-1): If lock dropped right after COMMIT before handoff
+      // (0 external calls started!), run best-effort boot-fenced delete of our unexecuted
+      // `in_flight` row so client can safely retry with the same Idempotency-Key!
+      if (res.kind === 'reserved') {
+        await releasePgIdempotencyInFlight(runtime, {
+          tenantId: params.tenantId,
+          actorId: params.actorId,
+          scope: params.scope,
+          idempotencyKey: params.idempotencyKey,
+          operationId: params.operationId,
+        });
+      }
       throw new CorePersistenceUnavailableError(
         'PG_ADVISORY_LOCK_LOST: Advisory lock connection dropped during reservation',
       );
