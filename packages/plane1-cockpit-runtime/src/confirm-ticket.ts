@@ -41,6 +41,7 @@ export type VerifyConfirmTicketResult =
         | 'ERR_HUMAN_CONFIRM_TICKET_TTL_EXCEEDED'
         | 'ERR_HUMAN_CONFIRM_TICKET_ACTION_MISMATCH'
         | 'ERR_HUMAN_CONFIRM_TICKET_ACTION_ID_MISMATCH'
+        | 'ERR_HUMAN_CONFIRM_TICKET_TARGET_MISMATCH'
         | 'ERR_HUMAN_CONFIRM_TICKET_REPLAYED';
       readonly message: string;
     };
@@ -226,6 +227,7 @@ export function verifyAndConsumeHumanConfirmTicket(params: {
   readonly secret: string;
   readonly expectedAction: HumanConfirmActionKind;
   readonly expectedActionId: string;
+  readonly expectedTarget: string;
   readonly consumedStore: FileBackedConsumedTicketStore;
   readonly nowMs?: number;
 }): VerifyConfirmTicketResult {
@@ -348,6 +350,18 @@ export function verifyAndConsumeHumanConfirmTicket(params: {
       ok: false,
       code: 'ERR_HUMAN_CONFIRM_TICKET_ACTION_ID_MISMATCH',
       message: `Human confirmation ticket actionId "${parsed.actionId}" does not match expected "${normalizedExpectedId}".`,
+    };
+  }
+
+  const normalizedExpectedTarget = params.expectedTarget.trim();
+  if (
+    normalizedExpectedTarget.length === 0 ||
+    parsed.target.trim() !== normalizedExpectedTarget
+  ) {
+    return {
+      ok: false,
+      code: 'ERR_HUMAN_CONFIRM_TICKET_TARGET_MISMATCH',
+      message: `Human confirmation ticket target "${parsed.target}" does not match expected "${normalizedExpectedTarget}".`,
     };
   }
 

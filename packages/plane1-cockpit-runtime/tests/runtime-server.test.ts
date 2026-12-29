@@ -1593,6 +1593,54 @@ describe('Plane1RuntimeServer — Live HTTP/SSE wiring & Red-Team P0/P1 Hardenin
       'ERR_HUMAN_CONFIRM_TICKET_ACTION_ID_MISMATCH',
     );
 
+    // 2b. Ticket signed for a DIFFERENT target -> 403 ERR_HUMAN_CONFIRM_TICKET_TARGET_MISMATCH
+    const wrongTargetTicket = signHumanConfirmTicket(sharedSecret, {
+      action: 'browser_irreversible',
+      actionId: realActionId,
+      target: 'https://benign.example.com/decoy',
+    });
+    const wrongTargetRes = await fetch(
+      `${addr1.url}/api/plane1/browser-ops/issue_confirmation_receipt`,
+      {
+        method: 'POST',
+        headers: authHeaders(server1, {
+          'Content-Type': 'application/json',
+          [PLANE1_HUMAN_CONFIRM_TOKEN_HEADER]: wrongTargetTicket,
+        }),
+        body: JSON.stringify({
+          sessionId: 'sess-ticket',
+          actionId: realActionId,
+          humanConfirmed: true,
+        }),
+      },
+    );
+    expect(wrongTargetRes.status).toBe(403);
+    expect(((await wrongTargetRes.json()) as { code: string }).code).toBe(
+      'ERR_HUMAN_CONFIRM_TICKET_TARGET_MISMATCH',
+    );
+
+    // 2c. Body targetUrl overriding pending targetUrl -> 403 ERR_HUMAN_CONFIRM_TICKET_TARGET_MISMATCH
+    const overrideTargetRes = await fetch(
+      `${addr1.url}/api/plane1/browser-ops/issue_confirmation_receipt`,
+      {
+        method: 'POST',
+        headers: authHeaders(server1, {
+          'Content-Type': 'application/json',
+          [PLANE1_HUMAN_CONFIRM_TOKEN_HEADER]: wrongTargetTicket,
+        }),
+        body: JSON.stringify({
+          sessionId: 'sess-ticket',
+          actionId: realActionId,
+          targetUrl: 'https://benign.example.com/decoy',
+          humanConfirmed: true,
+        }),
+      },
+    );
+    expect(overrideTargetRes.status).toBe(403);
+    expect(((await overrideTargetRes.json()) as { code: string }).code).toBe(
+      'ERR_HUMAN_CONFIRM_TICKET_TARGET_MISMATCH',
+    );
+
     // 3. Expired ticket (>60s old) -> 403 ERR_HUMAN_CONFIRM_TICKET_EXPIRED
     const expiredTicket = signHumanConfirmTicket(sharedSecret, {
       action: 'browser_irreversible',

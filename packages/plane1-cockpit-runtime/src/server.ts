@@ -1239,6 +1239,7 @@ export class Plane1RuntimeServer {
       readonly bodyToken?: unknown;
       readonly expectedAction: HumanConfirmActionKind;
       readonly expectedActionId: string;
+      readonly expectedTarget: string;
     },
   ): { ok: true } | { ok: false; code: string; message: string } {
     const rawHeader = req.headers[PLANE1_HUMAN_CONFIRM_TOKEN_HEADER];
@@ -1284,6 +1285,7 @@ export class Plane1RuntimeServer {
         secret: this.humanConfirmHmacSecret,
         expectedAction: params.expectedAction,
         expectedActionId: params.expectedActionId,
+        expectedTarget: params.expectedTarget,
         consumedStore: this.consumedConfirmTicketStore,
       });
       if (!ticketResult.ok) {
@@ -2601,12 +2603,14 @@ export class Plane1RuntimeServer {
           typeof body.actionId === 'string' && body.actionId.trim().length > 0
             ? body.actionId.trim()
             : String(body.prRef ?? '').trim();
+        const expectedTarget = String(body.prRef ?? '').trim();
         const verifyRes =
           body.humanConfirmed === true && rawExternalToken.length > 0
             ? this.verifyHumanConfirmCredential(req, {
                 bodyToken: rawExternalToken,
                 expectedAction: 'pr_merge',
                 expectedActionId,
+                expectedTarget,
               })
             : {
                 ok: false as const,
@@ -2742,14 +2746,33 @@ export class Plane1RuntimeServer {
         }
         const expectedActionId =
           pendingRecord?.pending.traceId ?? bodyActionId ?? sessionId;
+        const bodyTargetUrl =
+          typeof body.targetUrl === 'string' && body.targetUrl.trim().length > 0
+            ? body.targetUrl.trim()
+            : null;
+        if (
+          pendingRecord &&
+          bodyTargetUrl &&
+          bodyTargetUrl !== pendingRecord.pending.targetUrl
+        ) {
+          this.sendJson(res, 403, {
+            ok: false,
+            code: 'ERR_HUMAN_CONFIRM_TICKET_TARGET_MISMATCH',
+            message: `Requested targetUrl "${bodyTargetUrl}" does not match pending browser confirmation target "${pendingRecord.pending.targetUrl}".`,
+          });
+          return;
+        }
+        const targetUrl = bodyTargetUrl ?? pendingRecord?.pending.targetUrl;
 
-        // P0-1 + P1-1: Independent human confirmation credential or single-use 60s action-bound HMAC ticket required
+        // P0-1 + P1-1 + P2-High: Independent human confirmation credential or single-use 60s
+        // (action, actionId, target)-bound HMAC ticket required
         const verifyRes =
           body.humanConfirmed === true
             ? this.verifyHumanConfirmCredential(req, {
                 bodyToken: body.humanConfirmToken,
                 expectedAction: 'browser_irreversible',
                 expectedActionId,
+                expectedTarget: targetUrl?.trim() ?? '',
               })
             : {
                 ok: false as const,
@@ -2766,10 +2789,6 @@ export class Plane1RuntimeServer {
           return;
         }
 
-        const targetUrl =
-          typeof body.targetUrl === 'string'
-            ? body.targetUrl
-            : pendingRecord?.pending.targetUrl;
         const targetAction =
           typeof body.action === 'string'
             ? (body.action as 'click' | 'fill' | 'type')
