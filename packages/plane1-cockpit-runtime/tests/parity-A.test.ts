@@ -129,10 +129,7 @@ const worktreeB = { target: 'B', files: ['B.ts'], annotations: ['annotation-B'] 
 const botA = { target: 'A', messages: ['message-A'], sessions: ['session-A'] };
 const botB = { target: 'B', messages: ['message-B'], sessions: ['session-B'] };
 
-// Opt in to the desired invariant to replay the original adapter's red cases.
-const assertLatestOnOriginal = process.env.R3A_ASSERT_ADAPTER_LATEST === '1';
-
-describe('original HttpCockpitAdapter', () => {
+describe('HttpCockpitAdapter selection', () => {
   it('Worktree sequential control', async () => {
     const { adapter } = adapterWithReplies(...worktreeReplies(
       Response.json(diff('A')), Response.json(diff('B')),
@@ -155,7 +152,7 @@ describe('original HttpCockpitAdapter', () => {
     expect(botView(adapter)).toEqual(botB);
   });
 
-  it('Worktree out-of-order characterization', async () => {
+  it('keeps the selected worktree when an earlier response arrives late', async () => {
     const a = deferred<Response>();
     const b = deferred<Response>();
     const replies = worktreeReplies(a.promise, b.promise);
@@ -170,12 +167,10 @@ describe('original HttpCockpitAdapter', () => {
     a.resolve(Response.json(diff('A')));
     await first;
 
-    expect(worktreeView(adapter)).toEqual(assertLatestOnOriginal
-      ? worktreeB
-      : { ...worktreeA, target: 'B' });
+    expect(worktreeView(adapter)).toEqual(worktreeB);
   });
 
-  it('Bot out-of-order characterization', async () => {
+  it('keeps the selected bot when an earlier response arrives late', async () => {
     const a = deferred<Response>();
     const b = deferred<Response>();
     const replies = botReplies(a.promise, b.promise);
@@ -190,7 +185,7 @@ describe('original HttpCockpitAdapter', () => {
     a.resolve(Response.json(messages('A')));
     await first;
 
-    expect(botView(adapter)).toEqual(assertLatestOnOriginal ? botB : botA);
+    expect(botView(adapter)).toEqual(botB);
   });
 });
 
