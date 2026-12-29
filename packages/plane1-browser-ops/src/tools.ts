@@ -34,6 +34,7 @@ export interface JsonSchemaProperty {
   type: 'string' | 'number' | 'integer' | 'boolean' | 'object' | 'array';
   description: string;
   enum?: readonly string[];
+  pattern?: string;
   minimum?: number;
   maximum?: number;
   properties?: Record<string, JsonSchemaProperty>;
@@ -64,35 +65,57 @@ export interface BrowserOpsToolDefinition {
   };
 }
 
+const HUMAN_CONFIRMATION_RECEIPT_BASE_PROPERTIES: Record<
+  string,
+  JsonSchemaProperty
+> = {
+  receiptId: { type: 'string', description: 'Unique single-use receipt identifier.' },
+  sessionId: { type: 'string', description: 'Bound browser session ID.' },
+  action: {
+    type: 'string',
+    enum: ['openUrl', 'click', 'fill', 'type'],
+    description: 'Bound browser primitive.',
+  },
+  targetUrl: { type: 'string', description: 'Bound normalized target URL.' },
+  selector: { type: 'string', description: 'Bound target selector if applicable.' },
+  inputSha256: {
+    type: 'string',
+    pattern: '^[a-f0-9]{64}$',
+    description:
+      '64-char lowercase hex SHA-256 of the confirmed input value (required for fill/type receipts; optional for click).',
+  },
+  approvedBy: { type: 'string', description: 'Operator identifier who confirmed.' },
+  issuedAt: { type: 'string', description: 'ISO-8601 issue timestamp.' },
+  expiresAt: { type: 'string', description: 'ISO-8601 expiry timestamp.' },
+  signature: { type: 'string', description: '64-char hex HMAC-SHA256 signature.' },
+};
+
+const HUMAN_CONFIRMATION_RECEIPT_BASE_REQUIRED = [
+  'receiptId',
+  'sessionId',
+  'action',
+  'targetUrl',
+  'approvedBy',
+  'issuedAt',
+  'expiresAt',
+  'signature',
+] as const;
+
 const HUMAN_CONFIRMATION_RECEIPT_JSON_SCHEMA: JsonSchemaProperty = {
   type: 'object',
   description:
     'Optional server-signed human confirmation receipt authorizing an irreversible or externally consequential action.',
-  properties: {
-    receiptId: { type: 'string', description: 'Unique single-use receipt identifier.' },
-    sessionId: { type: 'string', description: 'Bound browser session ID.' },
-    action: {
-      type: 'string',
-      enum: ['openUrl', 'click', 'fill', 'type'],
-      description: 'Bound browser primitive.',
-    },
-    targetUrl: { type: 'string', description: 'Bound normalized target URL.' },
-    selector: { type: 'string', description: 'Bound target selector if applicable.' },
-    approvedBy: { type: 'string', description: 'Operator identifier who confirmed.' },
-    issuedAt: { type: 'string', description: 'ISO-8601 issue timestamp.' },
-    expiresAt: { type: 'string', description: 'ISO-8601 expiry timestamp.' },
-    signature: { type: 'string', description: '64-char hex HMAC-SHA256 signature.' },
-  },
-  required: [
-    'receiptId',
-    'sessionId',
-    'action',
-    'targetUrl',
-    'approvedBy',
-    'issuedAt',
-    'expiresAt',
-    'signature',
-  ],
+  properties: HUMAN_CONFIRMATION_RECEIPT_BASE_PROPERTIES,
+  required: [...HUMAN_CONFIRMATION_RECEIPT_BASE_REQUIRED],
+  additionalProperties: false,
+};
+
+const INPUT_BOUND_HUMAN_CONFIRMATION_RECEIPT_JSON_SCHEMA: JsonSchemaProperty = {
+  type: 'object',
+  description:
+    'Optional server-signed human confirmation receipt bound to exact inputSha256 authorizing an irreversible fill/type action.',
+  properties: HUMAN_CONFIRMATION_RECEIPT_BASE_PROPERTIES,
+  required: [...HUMAN_CONFIRMATION_RECEIPT_BASE_REQUIRED, 'inputSha256'],
   additionalProperties: false,
 };
 
@@ -194,7 +217,7 @@ export const BROWSER_OPS_TOOL_DEFINITIONS: readonly BrowserOpsToolDefinition[] =
           enum: ['read_only', 'reversible', 'irreversible'],
           description: 'Caller-declared risk classification.',
         },
-        humanConfirmationReceipt: HUMAN_CONFIRMATION_RECEIPT_JSON_SCHEMA,
+        humanConfirmationReceipt: INPUT_BOUND_HUMAN_CONFIRMATION_RECEIPT_JSON_SCHEMA,
         timeoutMs: {
           type: 'integer',
           minimum: 100,
@@ -237,7 +260,7 @@ export const BROWSER_OPS_TOOL_DEFINITIONS: readonly BrowserOpsToolDefinition[] =
           enum: ['read_only', 'reversible', 'irreversible'],
           description: 'Caller-declared risk classification.',
         },
-        humanConfirmationReceipt: HUMAN_CONFIRMATION_RECEIPT_JSON_SCHEMA,
+        humanConfirmationReceipt: INPUT_BOUND_HUMAN_CONFIRMATION_RECEIPT_JSON_SCHEMA,
         timeoutMs: {
           type: 'integer',
           minimum: 100,

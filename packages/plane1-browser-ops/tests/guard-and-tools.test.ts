@@ -4,8 +4,10 @@
  */
 
 import fs from 'node:fs';
+import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import {
   BROWSER_OPS_TOOL_DEFINITIONS,
@@ -18,6 +20,20 @@ import {
   REDACTED_VALUE,
   validateBrowserOpsToolArgs,
 } from '../src/index.ts';
+import { computeInputValueSha256 } from '../src/guard.ts';
+
+function loadWorkspaceAjv(): new (opts?: Record<string, unknown>) => {
+  compile: (schema: Record<string, unknown>) => ((data: unknown) => boolean) & {
+    errors?: Array<{ instancePath?: string; keyword?: string; message?: string }> | null;
+  };
+} {
+  const here = path.dirname(fileURLToPath(import.meta.url));
+  const pfPkg = fs.realpathSync(
+    path.resolve(here, '../../../node_modules/promptfoo/package.json'),
+  );
+  const mod = createRequire(pfPkg)('ajv');
+  return (mod.default ?? mod) as ReturnType<typeof loadWorkspaceAjv>;
+}
 
 function joinOctets(octets: [number, number, number, number]): string {
   return octets.join('.');
@@ -319,6 +335,163 @@ describe('BrowserActionGuard — URL policy, receipts, CAPTCHA & redaction', () 
       expect(loopbackRebind.reason).toContain('loopback');
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('P1-04 R3 regression: exported JSON Schemas (Ajv 8), Zod schemas, and BrowserActionGuard stay 100% isomorphic for click/fill/type inputSha256 receipts', () => {
+    const Ajv = loadWorkspaceAjv();
+    const ajv = new Ajv({ allErrors: true, strict: false });
+    const defs = new Map(
+      getBrowserOpsToolDefinitions().map((d) => [d.name, d.inputSchema]),
+    );
+    const validateClickAjv = ajv.compile(
+      defs.get('browser_click') as unknown as Record<string, unknown>,
+    );
+    const validateFillAjv = ajv.compile(
+      defs.get('browser_fill') as unknown as Record<string, unknown>,
+    );
+    const validateTypeAjv = ajv.compile(
+      defs.get('browser_type') as unknown as Record<string, unknown>,
+    );
+
+    const secret = 'test-ajv-zod-guard-isomorphism-secret';
+    const guard = new BrowserActionGuard({
+      allowedDomains: ['checkout.opcorbit.test'],
+      confirmationSecret: secret,
+    });
+    const targetUrl = 'https://checkout.opcorbit.test/form';
+    const element = {
+      tagName: 'button',
+      role: 'button',
+      type: 'submit',
+      accessibleName: 'Submit',
+      textSnippet: 'Submit',
+      inForm: true,
+      disabled: false,
+      visible: true,
+      isSensitiveInput: false,
+    };
+
+    // 1. browser_click WITHOUT inputSha256 passes Ajv -> Zod -> Guard
+    const clickReceipt = issueHumanConfirmationReceipt(secret, {
+      sessionId: 'sess-ajv-1',
+      action: 'click',
+      targetUrl,
+      selector: '#submit-btn',
+      approvedBy: 'op-1',
+    });
+    const clickArgs = {
+      sessionId: 'sess-ajv-1',
+      selector: '#submit-btn',
+      requireHumanConfirm: true,
+      humanConfirmationReceipt: clickReceipt,
+    };
+    expect(validateClickAjv(clickArgs)).toBe(true);
+    expect(() => validateBrowserOpsToolArgs('browser_click', clickArgs)).not.toThrow();
+    expect(
+      guard.evaluateAction({
+        sessionId: 'sess-ajv-1',
+        action: 'click',
+        targetUrl,
+        selector: '#submit-btn',
+        element,
+        humanConfirmationReceipt: clickReceipt,
+      }).decision,
+    ).toBe('allow');
+
+    // 2. browser_fill & browser_type WITH inputSha256 pass Ajv -> Zod -> Guard,
+    //    while stripping inputSha256 is rejected by BOTH Ajv and Guard, and mutated v2 is rejected by Guard!
+    const inputCases = [
+      {
+        toolName: 'browser_fill' as const,
+        action: 'fill' as const,
+        ajvFn: validateFillAjv,
+        valueKey: 'value' as const,
+        v1: '合成中文输入-fill-v1',
+        v2: '合成中文输入-fill-v2',
+      },
+      {
+        toolName: 'browser_type' as const,
+        action: 'type' as const,
+        ajvFn: validateTypeAjv,
+        valueKey: 'text' as const,
+        v1: '合成中文输入-type-v1',
+        v2: '合成中文输入-type-v2',
+      },
+    ];
+
+    for (const tc of inputCases) {
+      const shaV1 = computeInputValueSha256(tc.v1);
+      const receipt = issueHumanConfirmationReceipt(secret, {
+        sessionId: 'sess-ajv-1',
+        action: tc.action,
+        targetUrl,
+        selector: '#amount-input',
+        inputSha256: shaV1,
+        approvedBy: 'op-1',
+      });
+
+      // Stripping inputSha256 MUST fail Ajv AND fail Guard
+      const { inputSha256: _omitted, ...receiptWithoutHash } = receipt;
+      const missingHashArgs = {
+        sessionId: 'sess-ajv-1',
+        selector: '#amount-input',
+        [tc.valueKey]: tc.v1,
+        requireHumanConfirm: true,
+        humanConfirmationReceipt: receiptWithoutHash,
+      };
+      expect(tc.ajvFn(missingHashArgs)).toBe(false);
+      expect(
+        guard.evaluateAction({
+          sessionId: 'sess-ajv-1',
+          action: tc.action,
+          targetUrl,
+          selector: '#amount-input',
+          inputValue: tc.v1,
+          requireHumanConfirm: true,
+          element,
+          humanConfirmationReceipt: receiptWithoutHash,
+        }).decision,
+      ).toBe('invalid_receipt');
+
+      // Full receipt with inputSha256 passes Ajv + Zod
+      const validArgs = {
+        sessionId: 'sess-ajv-1',
+        selector: '#amount-input',
+        [tc.valueKey]: tc.v1,
+        requireHumanConfirm: true,
+        humanConfirmationReceipt: receipt,
+      };
+      expect(tc.ajvFn(validArgs)).toBe(true);
+      expect(() => validateBrowserOpsToolArgs(tc.toolName, validArgs)).not.toThrow();
+
+      // Mutated input v2 rejected by Guard WITHOUT consuming receipt
+      expect(
+        guard.evaluateAction({
+          sessionId: 'sess-ajv-1',
+          action: tc.action,
+          targetUrl,
+          selector: '#amount-input',
+          inputValue: tc.v2,
+          requireHumanConfirm: true,
+          element,
+          humanConfirmationReceipt: receipt,
+        }).decision,
+      ).toBe('invalid_receipt');
+
+      // Original input v1 succeeds once
+      expect(
+        guard.evaluateAction({
+          sessionId: 'sess-ajv-1',
+          action: tc.action,
+          targetUrl,
+          selector: '#amount-input',
+          inputValue: tc.v1,
+          requireHumanConfirm: true,
+          element,
+          humanConfirmationReceipt: receipt,
+        }).decision,
+      ).toBe('allow');
     }
   });
 });

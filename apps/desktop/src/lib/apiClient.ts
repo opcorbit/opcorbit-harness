@@ -678,6 +678,109 @@ export async function switchDesktopExecutionMode(params: {
   });
 }
 
+export type DesktopSessionSnapshotResult =
+  | {
+      ok: true;
+      status: number;
+      executionMode: ExecutionMode;
+      policyEpoch: number;
+      controlEpoch: number;
+      sessionId: string | null;
+    }
+  | {
+      ok: false;
+      status: number;
+      clearClientCache: boolean;
+      message: string;
+    };
+
+/**
+ * Authoritative read-only session readback (`GET /api/v1/session`) used to adjudicate
+ * split-brain risk whenever a channel switch POST outcome is unknown or requires verification.
+ */
+export async function fetchDesktopSessionSnapshot(params: {
+  serverUrl: string;
+  sessionToken: string | null;
+  sessionOrigin?: string | null;
+  abortSignal?: AbortSignal;
+  timeoutMs?: number;
+  fetchImpl?: typeof fetch;
+}): Promise<DesktopSessionSnapshotResult> {
+  if (!params.sessionToken) {
+    return {
+      ok: false,
+      status: 401,
+      clearClientCache: true,
+      message: '缺少有效会话令牌，无法回读控制面会话状态',
+    };
+  }
+  const res = await desktopAuthorizedFetch({
+    serverUrl: params.serverUrl,
+    path: '/api/v1/session',
+    method: 'GET',
+    sessionToken: params.sessionToken,
+    sessionOrigin: params.sessionOrigin,
+    abortSignal: params.abortSignal,
+    timeoutMs: params.timeoutMs ?? 5000,
+    fetchImpl: params.fetchImpl,
+  });
+  if (!res.ok) {
+    return {
+      ok: false,
+      status: res.status,
+      clearClientCache: res.clearClientCache,
+      message: res.message,
+    };
+  }
+  const root =
+    typeof res.payload === 'object' && res.payload !== null
+      ? (res.payload as Record<string, unknown>)
+      : null;
+  const data =
+    root?.ok === true && typeof root.data === 'object' && root.data !== null
+      ? (root.data as Record<string, unknown>)
+      : null;
+  const meta =
+    root?.ok === true && typeof root.meta === 'object' && root.meta !== null
+      ? (root.meta as Record<string, unknown>)
+      : null;
+  const sessionObj =
+    data && typeof data.session === 'object' && data.session !== null
+      ? (data.session as Record<string, unknown>)
+      : null;
+  const rawMode = data?.executionMode ?? sessionObj?.executionMode;
+  if (
+    rawMode !== 'byos_internal_self_use' &&
+    rawMode !== 'byok' &&
+    rawMode !== 'n1x_vllm'
+  ) {
+    return {
+      ok: false,
+      status: 502,
+      clearClientCache: false,
+      message: '控制面会话回读缺少权威 executionMode 字段（Fail-Closed）',
+    };
+  }
+  const policyEpoch =
+    readPositiveInt(meta?.policyEpoch) ??
+    readPositiveInt(sessionObj?.policyEpoch) ??
+    1;
+  const controlEpoch =
+    readPositiveInt(meta?.controlEpoch) ??
+    readPositiveInt(sessionObj?.controlEpoch) ??
+    1;
+  const sessionId =
+    typeof sessionObj?.sessionId === 'string' ? sessionObj.sessionId : null;
+  return {
+    ok: true,
+    status: res.status,
+    executionMode: rawMode,
+    policyEpoch,
+    controlEpoch,
+    sessionId,
+  };
+}
+
 export type ControlRevocationReason =
   | 'user_stop_or_plan_only'
   | 'evidence_revised_invalidation'

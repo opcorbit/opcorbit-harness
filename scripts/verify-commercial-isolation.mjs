@@ -106,48 +106,90 @@ runStep('3/5 R4-01 --profile wave1-packages (--tsconfig tsconfig.json)', TSX_BIN
   'package.json',
 ]);
 
-// 4. Programmatic Next 16 production build-input isolation verification (P1-05)
+// 4. Programmatic Next 16 production build-input isolation verification (P1-05 + P2-N1)
 console.log(
-  '[verify:commercial-isolation] 4/5 Programmatic Next 16 loadConfig / loadJsConfig / findPageFile isolation check',
+  '[verify:commercial-isolation] 4/5 Programmatic Next 16 loadConfig / loadJsConfig / findPageFile isolation check (root + alternate cwd)',
 );
 const nextProbeScript = `
+const fs = require('node:fs');
 const path = require('node:path');
-const { PHASE_PRODUCTION_BUILD } = require('next/constants');
-const loadConfig = require('next/dist/server/config').default;
-const loadJsConfig = require('next/dist/build/load-jsconfig').default;
-const { findPageFile } = require('next/dist/server/lib/find-page-file');
+const { createRequire } = require('node:module');
+const { pathToFileURL } = require('node:url');
+const repoRoot = process.argv[1];
+const repoReq = createRequire(path.join(repoRoot, 'package.json'));
+const { PHASE_PRODUCTION_BUILD } = repoReq('next/constants');
+const loadConfig = repoReq('next/dist/server/config').default;
+const loadJsConfig = repoReq('next/dist/build/load-jsconfig').default;
+const { findPageFile } = repoReq('next/dist/server/lib/find-page-file');
 (async () => {
-  const cwd = process.cwd();
-  const cfg = await loadConfig(PHASE_PRODUCTION_BUILD, cwd);
-  if (cfg.typescript?.tsconfigPath !== 'tsconfig.commercial.json') {
-    throw new Error('Expected tsconfigPath=tsconfig.commercial.json, got: ' + cfg.typescript?.tsconfigPath);
-  }
-  const jsCfg = await loadJsConfig(cwd, cfg);
-  const paths = jsCfg?.jsConfig?.compilerOptions?.paths || {};
-  const plane1Aliases = Object.keys(paths).filter((k) => k.includes('plane1'));
-  if (plane1Aliases.length !== 0) {
-    throw new Error('Commercial tsconfig leaked plane1 aliases: ' + JSON.stringify(plane1Aliases));
-  }
-  if (Array.isArray(cfg.transpilePackages) && cfg.transpilePackages.some((p) => String(p).includes('plane1'))) {
-    throw new Error('Commercial transpilePackages leaked plane1 packages');
-  }
-  const appDir = path.join(cwd, 'app');
-  for (const route of ['/cockpit/page', '/cockpit/layout', '/api/plane1/[...path]/route']) {
-    const found = await findPageFile(appDir, route, cfg.pageExtensions, true);
-    if (found !== null) {
-      throw new Error('Commercial Next App Router still discovered Plane 1 route ' + route + ' -> ' + found);
+  const expectCommercial = process.argv[2] === 'commercial';
+  const cfg = await loadConfig(PHASE_PRODUCTION_BUILD, repoRoot);
+  const expectedAdapter = path.resolve(repoRoot, 'scripts/commercial-nft-adapter.mjs');
+  if (expectCommercial) {
+    if (cfg.typescript?.tsconfigPath !== 'tsconfig.commercial.json') {
+      throw new Error('Expected tsconfigPath=tsconfig.commercial.json, got: ' + cfg.typescript?.tsconfigPath);
+    }
+    if (cfg.adapterPath !== expectedAdapter) {
+      throw new Error('Expected adapterPath=' + expectedAdapter + ', got: ' + cfg.adapterPath);
+    }
+    if (!fs.existsSync(cfg.adapterPath)) {
+      throw new Error('Resolved commercial adapterPath does not exist: ' + cfg.adapterPath);
+    }
+    const mod = await import(pathToFileURL(cfg.adapterPath).href);
+    if (typeof mod?.default?.onBuildComplete !== 'function') {
+      throw new Error('Commercial adapter module missing onBuildComplete export');
+    }
+    const jsCfg = await loadJsConfig(repoRoot, cfg);
+    const paths = jsCfg?.jsConfig?.compilerOptions?.paths || {};
+    const plane1Aliases = Object.keys(paths).filter((k) => k.includes('plane1'));
+    if (plane1Aliases.length !== 0) {
+      throw new Error('Commercial tsconfig leaked plane1 aliases: ' + JSON.stringify(plane1Aliases));
+    }
+    if (Array.isArray(cfg.transpilePackages) && cfg.transpilePackages.some((p) => String(p).includes('plane1'))) {
+      throw new Error('Commercial transpilePackages leaked plane1 packages');
+    }
+    const appDir = path.join(repoRoot, 'app');
+    for (const route of ['/cockpit/page', '/cockpit/layout', '/api/plane1/[...path]/route']) {
+      const found = await findPageFile(appDir, route, cfg.pageExtensions, true);
+      if (found !== null) {
+        throw new Error('Commercial Next App Router still discovered Plane 1 route ' + route + ' -> ' + found);
+      }
+    }
+  } else {
+    if (cfg.adapterPath !== undefined) {
+      throw new Error('Default profile must not set commercial adapterPath, got: ' + cfg.adapterPath);
+    }
+    const appDir = path.join(repoRoot, 'app');
+    const foundCockpit = await findPageFile(appDir, '/cockpit/page', cfg.pageExtensions, true);
+    if (!foundCockpit) {
+      throw new Error('Default profile failed to discover /cockpit/page from cwd=' + process.cwd());
     }
   }
-  console.log('[verify:commercial-isolation] Next 16 commercial build-input verified: tsconfig.commercial.json, 0 plane1 aliases, 0 discovered Plane 1 routes.');
+  console.log('[verify:commercial-isolation] Next 16 loadConfig verified (mode=' + process.argv[2] + ', cwd=' + path.relative(repoRoot, process.cwd() || '.') + ').');
 })().catch((err) => {
   console.error('[verify:commercial-isolation] FAIL:', err);
   process.exit(1);
 });
 `;
-execFileSync(process.execPath, ['-e', nextProbeScript], {
+// 4a. Commercial profile from REPO_ROOT
+execFileSync(process.execPath, ['-e', nextProbeScript, REPO_ROOT, 'commercial'], {
   cwd: REPO_ROOT,
   stdio: 'inherit',
   env: { ...process.env, OPCORBIT_BUILD_PROFILE: 'commercial' },
+});
+// 4b. P2-N1: Bidirectional alternate-cwd checks from apps/desktop passing explicit REPO_ROOT
+const altCwd = path.join(REPO_ROOT, 'apps', 'desktop');
+execFileSync(process.execPath, ['-e', nextProbeScript, REPO_ROOT, 'commercial'], {
+  cwd: altCwd,
+  stdio: 'inherit',
+  env: { ...process.env, OPCORBIT_BUILD_PROFILE: 'commercial' },
+});
+const defaultEnv = { ...process.env };
+delete defaultEnv.OPCORBIT_BUILD_PROFILE;
+execFileSync(process.execPath, ['-e', nextProbeScript, REPO_ROOT, 'default'], {
+  cwd: altCwd,
+  stdio: 'inherit',
+  env: defaultEnv,
 });
 
 // 5. Runtime defense-in-depth hard-404 execution check (+ commercial manifest check if present)
@@ -221,7 +263,8 @@ if (
     `[verify:commercial-isolation] Commercial .next manifest verified: ${Object.keys(manifest).length} routes, 0 Plane 1 leaks.`,
   );
 
-  // Grok P2-2: Walk ALL .next/**/*.nft.json traces (routes, instrumentation, next-server) and verify ZERO Plane 1 source leaks
+  // Grok P2-2 + P2-3: Walk ALL .next/**/*.nft.json traces (routes, instrumentation, next-server),
+  // verify ZERO Plane 1 source leaks AND strict structural alignment of parallel `fileHashes` + `symlinks`.
   const nextDir = path.join(REPO_ROOT, '.next');
   const nftFiles = [];
   const walkNft = (dir) => {
@@ -237,23 +280,91 @@ if (
   if (fs.existsSync(nextDir)) {
     walkNft(nextDir);
   }
+  const rootRequire = createRequire(path.join(REPO_ROOT, 'package.json'));
+  const { mapNftFileEntries } = rootRequire('next/dist/build/nft');
   const leakedNftEntries = [];
-  for (const nftPath of nftFiles) {
-    const parsed = JSON.parse(fs.readFileSync(nftPath, 'utf8'));
-    const files = Array.isArray(parsed.files) ? parsed.files : [];
-    const hashKeys =
-      parsed.fileHashes && typeof parsed.fileHashes === 'object'
-        ? Object.keys(parsed.fileHashes)
-        : [];
-    for (const traced of [...files, ...hashKeys]) {
+  const integrityErrors = [];
+  let totalMappedEntries = 0;
+
+  const checkListIntegrity = (relNftPath, label, list) => {
+    const files = Array.isArray(list.files) ? list.files : [];
+    for (const traced of files) {
       const normalized = String(traced).replace(/\\/g, '/');
       if (
         normalized.includes('packages/plane1-') ||
         normalized.includes('app/cockpit') ||
         normalized.includes('app/api/plane1')
       ) {
-        leakedNftEntries.push(`${path.relative(REPO_ROOT, nftPath)} -> ${normalized}`);
+        leakedNftEntries.push(`${relNftPath} (${label}) -> ${normalized}`);
       }
+    }
+    if (Array.isArray(list.fileHashes)) {
+      if (list.fileHashes.length !== files.length) {
+        integrityErrors.push(
+          `${relNftPath} (${label}): fileHashes.length (${list.fileHashes.length}) !== files.length (${files.length})`,
+        );
+      }
+    } else if (list.fileHashes && typeof list.fileHashes === 'object') {
+      for (const k of Object.keys(list.fileHashes)) {
+        const normalized = String(k).replace(/\\/g, '/');
+        if (
+          normalized.includes('packages/plane1-') ||
+          normalized.includes('app/cockpit') ||
+          normalized.includes('app/api/plane1')
+        ) {
+          leakedNftEntries.push(`${relNftPath} (${label}.fileHashes) -> ${normalized}`);
+        }
+      }
+    }
+    if (Array.isArray(list.symlinks)) {
+      let prevIdx = -1;
+      for (const tuple of list.symlinks) {
+        if (!Array.isArray(tuple) || tuple.length < 2) {
+          integrityErrors.push(`${relNftPath} (${label}): invalid symlink tuple ${JSON.stringify(tuple)}`);
+          continue;
+        }
+        const [idx, target] = tuple;
+        if (!Number.isInteger(idx) || idx < 0 || idx >= files.length) {
+          integrityErrors.push(
+            `${relNftPath} (${label}): symlink index ${idx} out of bounds [0, ${files.length})`,
+          );
+        }
+        if (Number.isInteger(idx) && idx <= prevIdx) {
+          integrityErrors.push(
+            `${relNftPath} (${label}): symlinks not strictly sorted (${idx} after ${prevIdx})`,
+          );
+        }
+        prevIdx = idx;
+        const normalizedTarget = String(target).replace(/\\/g, '/');
+        if (
+          normalizedTarget.includes('packages/plane1-') ||
+          normalizedTarget.includes('app/cockpit') ||
+          normalizedTarget.includes('app/api/plane1')
+        ) {
+          leakedNftEntries.push(`${relNftPath} (${label}.symlinks) -> ${normalizedTarget}`);
+        }
+      }
+    }
+  };
+
+  for (const nftPath of nftFiles) {
+    const relNftPath = path.relative(REPO_ROOT, nftPath);
+    const parsed = JSON.parse(fs.readFileSync(nftPath, 'utf8'));
+    checkListIntegrity(relNftPath, 'root', parsed);
+    if (Array.isArray(parsed.additionalRoots)) {
+      parsed.additionalRoots.forEach((rootList, idx) => {
+        if (rootList && typeof rootList === 'object') {
+          checkListIntegrity(relNftPath, `additionalRoots[${idx}]`, rootList);
+        }
+      });
+    }
+    try {
+      const mapped = mapNftFileEntries(parsed, nftPath, REPO_ROOT);
+      totalMappedEntries += mapped.length;
+    } catch (err) {
+      integrityErrors.push(
+        `${relNftPath}: mapNftFileEntries threw: ${err instanceof Error ? err.message : String(err)}`,
+      );
     }
   }
   if (leakedNftEntries.length > 0) {
@@ -263,8 +374,15 @@ if (
     );
     process.exit(1);
   }
+  if (integrityErrors.length > 0) {
+    console.error(
+      `[verify:commercial-isolation] FAIL: commercial .nft.json metadata integrity check failed (${integrityErrors.length} error(s)):`,
+      integrityErrors.slice(0, 10),
+    );
+    process.exit(1);
+  }
   console.log(
-    `[verify:commercial-isolation] Commercial .nft.json file tracing verified: ${nftFiles.length} trace files scanned, 0 Plane 1 leaks.`,
+    `[verify:commercial-isolation] Commercial .nft.json file tracing & metadata verified: ${nftFiles.length} trace files scanned, ${totalMappedEntries} entries mapped via Next mapNftFileEntries, 0 Plane 1 leaks, 0 fileHashes/symlinks index mismatches.`,
   );
 }
 

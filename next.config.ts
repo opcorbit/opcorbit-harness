@@ -1,6 +1,8 @@
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import type { NextConfig } from 'next';
 
+const CONFIG_DIR = path.dirname(fileURLToPath(import.meta.url));
 const isCommercialProfile = process.env.OPCORBIT_BUILD_PROFILE === 'commercial';
 
 const commercialTracingExcludeGlobs = [
@@ -30,7 +32,7 @@ const nextConfig: NextConfig = {
           tsconfigPath: 'tsconfig.commercial.json',
         },
         adapterPath: path.resolve(
-          process.cwd(),
+          CONFIG_DIR,
           'scripts/commercial-nft-adapter.mjs',
         ),
         outputFileTracingExcludes: {

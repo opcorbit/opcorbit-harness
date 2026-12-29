@@ -27,6 +27,7 @@ import {
 import {
   createInitialDesktopSessionState,
   executeControlPlaneRevoke,
+  fetchDesktopSessionSnapshot,
   signInDesktopSession,
   signOutDesktopSession,
   switchDesktopExecutionMode,
@@ -54,6 +55,168 @@ import {
 import { F04ArtifactPanel } from './components/F04ArtifactPanel';
 import { F05CapabilitiesPanel } from './components/F05CapabilitiesPanel';
 import { InternalSelfUseBanner } from './components/InternalSelfUseBanner';
+
+const LOCAL_PLANE1_FETCH_TIMEOUT_MS = 5000;
+
+function isValidExecutionMode(value: unknown): value is ExecutionMode {
+  return (
+    value === 'byos_internal_self_use' ||
+    value === 'byok' ||
+    value === 'n1x_vllm'
+  );
+}
+
+type LocalPlane1JsonResult =
+  | {
+      ok: true;
+      status: number;
+      data: Record<string, unknown>;
+    }
+  | {
+      ok: false;
+      outcome: 'rejected' | 'unknown';
+      status: number;
+      data: Record<string, unknown>;
+      message: string;
+    };
+
+async function fetchLocalPlane1JsonWithTimeout(
+  url: string,
+  init: RequestInit,
+  parentSignal: AbortSignal,
+  timeoutMs = LOCAL_PLANE1_FETCH_TIMEOUT_MS,
+): Promise<LocalPlane1JsonResult> {
+  const ctrl = new AbortController();
+  let timedOut = false;
+  const timer = window.setTimeout(() => {
+    timedOut = true;
+    ctrl.abort();
+  }, timeoutMs);
+  const onParentAbort = () => ctrl.abort();
+  if (parentSignal.aborted) {
+    ctrl.abort();
+  } else {
+    parentSignal.addEventListener('abort', onParentAbort, { once: true });
+  }
+  try {
+    const res = await fetch(url, { ...init, signal: ctrl.signal });
+    const rawText = await res.text();
+    let data: Record<string, unknown> = {};
+    let parsedOk = false;
+    if (rawText.trim().length > 0) {
+      try {
+        const parsed = JSON.parse(rawText) as unknown;
+        if (parsed && typeof parsed === 'object') {
+          data = parsed as Record<string, unknown>;
+          parsedOk = true;
+        }
+      } catch {
+        parsedOk = false;
+      }
+    }
+    if (res.ok) {
+      if (!parsedOk) {
+        return {
+          ok: false,
+          outcome: 'unknown',
+          status: res.status,
+          data: {},
+          message: `本地运行时返回了无法解析的成功响应（HTTP ${res.status}，结果未知）`,
+        };
+      }
+      return { ok: true, status: res.status, data };
+    }
+    const msg =
+      typeof data.message === 'string' && data.message.trim().length > 0
+        ? data.message
+        : `本地运行时返回 HTTP ${res.status}`;
+    return {
+      ok: false,
+      // 4xx with parsed response is an explicit server refusal; 5xx or unreadable error is unknown.
+      outcome: res.status >= 400 && res.status < 500 ? 'rejected' : 'unknown',
+      status: res.status,
+      data,
+      message: msg,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      outcome: 'unknown',
+      status: 503,
+      data: {},
+      message:
+        err instanceof Error && err.name === 'AbortError'
+          ? timedOut
+            ? `本地运行时请求超时（${timeoutMs}ms，结果未知）`
+            : '本地运行时请求已中止（结果未知）'
+          : '本地运行时响应断流或网络中断（结果未知）',
+    };
+  } finally {
+    window.clearTimeout(timer);
+    parentSignal.removeEventListener('abort', onParentAbort);
+  }
+}
+
+type LocalPlane1ModeProbeResult =
+  | {
+      ok: true;
+      executionMode: ExecutionMode;
+      formalExecutorReady: { byok: boolean; n1x_vllm: boolean };
+    }
+  | {
+      ok: false;
+      status: number;
+      message: string;
+    };
+
+async function readLocalPlane1ExecutionMode(
+  bootstrap: Plane1BootstrapPayload,
+  parentSignal: AbortSignal,
+): Promise<LocalPlane1ModeProbeResult> {
+  const headers = {
+    Accept: 'application/json',
+    'x-opcorbit-session-token': bootstrap.session_token,
+  };
+  let probeRes = await fetchLocalPlane1JsonWithTimeout(
+    `${bootstrap.api_base_url}/api/plane1/execution-mode`,
+    { method: 'GET', headers },
+    parentSignal,
+  );
+  if (!probeRes.ok && probeRes.status === 404) {
+    probeRes = await fetchLocalPlane1JsonWithTimeout(
+      `${bootstrap.api_base_url}/api/plane1/health`,
+      { method: 'GET', headers },
+      parentSignal,
+    );
+  }
+  if (!probeRes.ok) {
+    return {
+      ok: false,
+      status: probeRes.status,
+      message: probeRes.message,
+    };
+  }
+  if (!isValidExecutionMode(probeRes.data.executionMode)) {
+    return {
+      ok: false,
+      status: 502,
+      message: '本地运行时回读缺少权威 executionMode 字段（Fail-Closed）',
+    };
+  }
+  const readinessRaw =
+    probeRes.data.formalExecutorReady &&
+    typeof probeRes.data.formalExecutorReady === 'object'
+      ? (probeRes.data.formalExecutorReady as Record<string, unknown>)
+      : null;
+  return {
+    ok: true,
+    executionMode: probeRes.data.executionMode,
+    formalExecutorReady: {
+      byok: readinessRaw?.byok === true,
+      n1x_vllm: readinessRaw?.n1x_vllm === true,
+    },
+  };
+}
 
 type GovernanceDrawerKind = 'none' | 'f04' | 'f05';
 
@@ -351,7 +514,7 @@ export function App() {
   ]);
 
   const invalidateControlPlaneSession = useCallback(
-    (reason: string) => {
+    (reason: string, preserveSplitLockReason?: string | null) => {
       originGenRef.current += 1;
       channelGenRef.current += 1;
       revokeOpRef.current += 1;
@@ -365,7 +528,9 @@ export function App() {
       setRevokePending(false);
       setSwitchingChannel(false);
       setPendingMode(null);
-      setChannelSplitLockReason(null);
+      setChannelSplitLockReason(
+        preserveSplitLockReason !== undefined ? preserveSplitLockReason : null,
+      );
       setLoginPasscode('');
       setSessionState((prev) => ({
         ...prev,
@@ -482,12 +647,40 @@ export function App() {
     setRevokeError(null);
 
     try {
+      // P1-02 Re-login Dual-Side Consistency Gate:
+      // Whenever local Plane 1 bootstrap is present, read authoritative local executionMode FIRST,
+      // request Wave 0 session in that exact mode, and verify Wave 0 returns the same mode before
+      // unlocking channelSplitLockReason or allowing message dispatch.
+      let authoritativeLoginMode: ExecutionMode = executionMode;
+      let verifiedLocalMode: ExecutionMode | null = null;
+      if (plane1Bootstrap) {
+        const localProbe = await readLocalPlane1ExecutionMode(
+          plane1Bootstrap,
+          abortCtrl.signal,
+        );
+        if (
+          originGenRef.current !== loginGen ||
+          currentOriginRef.current !== targetOrigin
+        ) {
+          return;
+        }
+        if (!localProbe.ok) {
+          const lockMsg = `登录核验失败：无法读取本地 Plane 1 运行路径（${localProbe.message}），已拒绝解锁消息发送，请确认本地运行时状态后重试。`;
+          setChannelSplitLockReason(lockMsg);
+          setAuthBanner(lockMsg);
+          setRevokeError(lockMsg);
+          return;
+        }
+        authoritativeLoginMode = localProbe.executionMode;
+        verifiedLocalMode = localProbe.executionMode;
+      }
+
       const result = await signInDesktopSession({
         serverUrl: targetOrigin,
         actorId: loginActorId,
         tenantId: SYNTHETIC_TENANT.tenantId,
         passcode: loginPasscode,
-        executionMode,
+        executionMode: authoritativeLoginMode,
         abortSignal: abortCtrl.signal,
       });
 
@@ -512,6 +705,17 @@ export function App() {
         return;
       }
 
+      if (
+        verifiedLocalMode !== null &&
+        result.session.executionMode !== verifiedLocalMode
+      ) {
+        const mismatchMsg = `重登双端一致性核验失败：控制面返回 ${result.session.executionMode}，但本地运行时为 ${verifiedLocalMode}；已拒绝解锁发送，请核验两端配置后重试。`;
+        invalidateControlPlaneSession(mismatchMsg, mismatchMsg);
+        setAuthBanner(mismatchMsg);
+        setRevokeError(mismatchMsg);
+        return;
+      }
+
       setSessionState(result.session);
       setPolicyEpoch(result.session.policyEpoch);
       setSessionPolicyEpoch(result.session.policyEpoch);
@@ -522,7 +726,7 @@ export function App() {
       setLoginPasscode('');
       setReloginModalOpen(false);
       setAuthBanner(
-        `已完成服务端签名认证（${result.session.actor?.actorId ?? loginActorId}），Bearer 会话严格绑定源 ${result.session.origin}。`,
+        `已完成服务端签名认证（${result.session.actor?.actorId ?? loginActorId}），Bearer 会话严格绑定源 ${result.session.origin}（双端模式：${result.session.executionMode}）。`,
       );
     } finally {
       if (loginAbortRef.current === abortCtrl) {
@@ -672,6 +876,86 @@ export function App() {
         sessionState.status === 'AUTHENTICATED' &&
         Boolean(sessionState.sessionToken) &&
         sessionState.origin === targetOrigin;
+      const activeSessionToken = sessionState.sessionToken;
+      const activeSessionOrigin = sessionState.origin;
+
+      const failClosedSplitLock = (detail: string) => {
+        const lockReason = `${detail} 已清空会话并锁定消息发送，请重新登录核验两端运行路径。`;
+        invalidateControlPlaneSession(lockReason, lockReason);
+        setRevokeError(lockReason);
+        setPendingMode(null);
+      };
+
+      const readBothSidesAuthoritative = async () => {
+        const [wave0Snap, localSnap] = await Promise.all([
+          isControlPlaneAuthenticated && activeSessionToken
+            ? fetchDesktopSessionSnapshot({
+                serverUrl: targetOrigin,
+                sessionToken: activeSessionToken,
+                sessionOrigin: activeSessionOrigin,
+                abortSignal: abortCtrl.signal,
+                timeoutMs: LOCAL_PLANE1_FETCH_TIMEOUT_MS,
+              })
+            : Promise.resolve(null),
+          plane1Bootstrap
+            ? readLocalPlane1ExecutionMode(plane1Bootstrap, abortCtrl.signal)
+            : Promise.resolve(null),
+        ]);
+        return { wave0Snap, localSnap };
+      };
+
+      const compensateWave0AndVerify = async (
+        rollbackToMode: ExecutionMode,
+        epochForIfMatch: number,
+        reasonPrefix: string,
+      ): Promise<boolean> => {
+        if (!isControlPlaneAuthenticated || !activeSessionToken) {
+          return false;
+        }
+        setChannelSplitLockReason(
+          '两端运行路径状态存在分歧，已冻结消息发送并尝试补偿回滚控制面会话…',
+        );
+        try {
+          const rollbackRes = await switchDesktopExecutionMode({
+            serverUrl: targetOrigin,
+            sessionToken: activeSessionToken,
+            sessionOrigin: activeSessionOrigin,
+            executionMode: rollbackToMode,
+            policyEpoch: epochForIfMatch,
+            abortSignal: abortCtrl.signal,
+          });
+          if (channelGenRef.current !== switchGen) return false;
+          if (!rollbackRes.ok && rollbackRes.executionOutcome !== 'unknown' && !rollbackRes.unreachable) {
+            failClosedSplitLock(`${reasonPrefix} 控制面补偿回滚被拒绝（${rollbackRes.message}）。`);
+            return false;
+          }
+        } catch {
+          if (channelGenRef.current !== switchGen) return false;
+          // Fall through to authoritative dual-side readback to determine true final state.
+        }
+        const postCheck = await readBothSidesAuthoritative();
+        if (channelGenRef.current !== switchGen) return false;
+        const wave0Matches =
+          postCheck.wave0Snap?.ok === true &&
+          postCheck.wave0Snap.executionMode === rollbackToMode;
+        const localMatches =
+          !plane1Bootstrap ||
+          (postCheck.localSnap?.ok === true &&
+            postCheck.localSnap.executionMode === rollbackToMode);
+        if (wave0Matches && localMatches) {
+          setChannelSplitLockReason(null);
+          setExecutionMode(rollbackToMode);
+          setRevokeError(
+            `${reasonPrefix} 已同步将控制面会话回滚并经双端回读确认均为 ${rollbackToMode}，保持两端一致。`,
+          );
+          setPendingMode(null);
+          return true;
+        }
+        failClosedSplitLock(
+          `${reasonPrefix} 控制面补偿回滚后双端回读未能确认一致（Wave 0=${postCheck.wave0Snap?.ok ? postCheck.wave0Snap.executionMode : 'unknown'}，本地=${postCheck.localSnap?.ok ? postCheck.localSnap.executionMode : 'unknown'}）。`,
+        );
+        return false;
+      };
 
       // P1-02: Zero-Split-Brain Gate — BEFORE touching Wave 0 authoritative session,
       // require BOTH local Plane 1 runtime connectivity AND side-effect-free formal executor readiness!
@@ -696,65 +980,36 @@ export function App() {
           return;
         }
 
-        // Side-effect-free read-only readiness probe BEFORE mutating Wave 0!
-        let readinessReady = false;
-        let readinessError = `本地运行时正式执行器（${targetMode}）尚未就绪，已拒绝切换且未改动控制面会话，当前保持 ${previousMode}。`;
-        try {
-          let probeRes = await fetch(
-            `${plane1Bootstrap.api_base_url}/api/plane1/execution-mode`,
-            {
-              method: 'GET',
-              headers: {
-                Accept: 'application/json',
-                'x-opcorbit-session-token': plane1Bootstrap.session_token,
-              },
-              signal: abortCtrl.signal,
-            },
+        // Side-effect-free read-only readiness probe (5s timeout) BEFORE mutating Wave 0!
+        const probe = await readLocalPlane1ExecutionMode(
+          plane1Bootstrap,
+          abortCtrl.signal,
+        );
+        if (channelGenRef.current !== switchGen) return;
+        if (!probe.ok) {
+          setRevokeError(
+            `无法核验本地运行时就绪状态（${probe.message}），已拒绝切换且未改动控制面会话，当前保持 ${previousMode}。`,
           );
-          if (probeRes.status === 404) {
-            probeRes = await fetch(
-              `${plane1Bootstrap.api_base_url}/api/plane1/health`,
-              {
-                method: 'GET',
-                headers: {
-                  Accept: 'application/json',
-                  'x-opcorbit-session-token': plane1Bootstrap.session_token,
-                },
-                signal: abortCtrl.signal,
-              },
-            );
-          }
-          if (channelGenRef.current !== switchGen) return;
-          if (probeRes.ok) {
-            const probeJson = (await probeRes.json()) as {
-              formalExecutorReady?: { byok?: boolean; n1x_vllm?: boolean };
-            };
-            readinessReady =
-              probeJson.formalExecutorReady?.[targetMode] === true;
-          } else {
-            readinessError = `无法核验本地运行时就绪状态（HTTP ${probeRes.status}），已拒绝切换且未改动控制面会话，当前保持 ${previousMode}。`;
-          }
-        } catch {
-          if (channelGenRef.current !== switchGen) return;
-          readinessError = `本地运行时就绪探测中断，已拒绝切换且未改动控制面会话，当前保持 ${previousMode}。`;
+          setPendingMode(null);
+          return;
         }
-
-        if (!readinessReady) {
-          if (channelGenRef.current === switchGen) {
-            setRevokeError(readinessError);
-            setPendingMode(null);
-          }
+        if (probe.formalExecutorReady[targetMode] !== true) {
+          setRevokeError(
+            `本地运行时正式执行器（${targetMode}）尚未就绪，已拒绝切换且未改动控制面会话，当前保持 ${previousMode}。`,
+          );
+          setPendingMode(null);
           return;
         }
       }
 
       // Step 1: Authoritative Wave 0 control plane channel switch (when authenticated)
       let wave0Switched = false;
-      if (isControlPlaneAuthenticated && sessionState.sessionToken) {
+      let latestWave0PolicyEpoch = sessionPolicyEpoch;
+      if (isControlPlaneAuthenticated && activeSessionToken) {
         const result = await switchDesktopExecutionMode({
           serverUrl: targetOrigin,
-          sessionToken: sessionState.sessionToken,
-          sessionOrigin: sessionState.origin,
+          sessionToken: activeSessionToken,
+          sessionOrigin: activeSessionOrigin,
           executionMode: targetMode,
           policyEpoch: sessionPolicyEpoch,
           abortSignal: abortCtrl.signal,
@@ -763,7 +1018,69 @@ export function App() {
         if (!result.ok) {
           if (result.clearClientCache || result.status === 401) {
             invalidateControlPlaneSession(result.message);
+            setRevokeError(
+              `切换运行路径被控制面拒绝（保持 ${previousMode}）：${result.message}`,
+            );
+            setPendingMode(null);
+            return;
           }
+          // P1-02 / Grok P2-2: Unknown Step 1 outcome (timeout / dropped stream / 5xx)
+          // MUST NOT be treated as a clean refusal! Keep sending frozen and adjudicate via dual-side readback.
+          if (result.executionOutcome === 'unknown' || result.unreachable) {
+            setChannelSplitLockReason(
+              '控制面切换响应结果未知（超时或断流），已冻结消息发送并回读双端权威状态…',
+            );
+            const { wave0Snap, localSnap } = await readBothSidesAuthoritative();
+            if (channelGenRef.current !== switchGen) return;
+            const localOk = !plane1Bootstrap || localSnap?.ok === true;
+            if (!wave0Snap?.ok || !localOk) {
+              failClosedSplitLock(
+                `控制面切换结果未知（${result.message}），且双端状态回读失败。`,
+              );
+              return;
+            }
+            const actualLocal = localSnap?.ok ? localSnap.executionMode : wave0Snap.executionMode;
+            if (
+              wave0Snap.executionMode === previousMode &&
+              actualLocal === previousMode
+            ) {
+              setChannelSplitLockReason(null);
+              setExecutionMode(previousMode);
+              setRevokeError(
+                `控制面切换中断（${result.message}），双端回读均仍为 ${previousMode}，已安全恢复。`,
+              );
+              setPendingMode(null);
+              return;
+            }
+            if (
+              wave0Snap.executionMode === targetMode &&
+              actualLocal === targetMode
+            ) {
+              setChannelSplitLockReason(null);
+              setExecutionMode(targetMode);
+              setPendingMode(null);
+              setAuthBanner(
+                `控制面切换响应中断，经双端回读确认均已同步为 ${targetMode}。`,
+              );
+              return;
+            }
+            if (
+              wave0Snap.executionMode === targetMode &&
+              actualLocal === previousMode
+            ) {
+              await compensateWave0AndVerify(
+                previousMode,
+                wave0Snap.policyEpoch,
+                `控制面切换结果未知后回读发现 Wave 0 已切为 ${targetMode} 而本地仍为 ${previousMode}。`,
+              );
+              return;
+            }
+            failClosedSplitLock(
+              `控制面切换结果未知，双端回读不一致（Wave 0=${wave0Snap.executionMode}，本地=${actualLocal}）。`,
+            );
+            return;
+          }
+
           setRevokeError(
             `切换运行路径被控制面拒绝（保持 ${previousMode}）：${result.message}`,
           );
@@ -773,82 +1090,113 @@ export function App() {
         wave0Switched = true;
       }
 
-      // Step 2: Local Plane 1 runtime commit — if this fails/times out after Wave 0 switched,
-      // freeze sending, attempt deterministic Wave 0 compensation back to previousMode, and if
-      // consistency cannot be restored, wipe session fail-closed (ZERO split-brain!).
+      // Step 2: Local Plane 1 runtime commit (5s timeout).
+      // CRITICAL (Codex P1-02 Regression 1 & Grok P2-2):
+      // - On explicit 4xx business refusal: compensate Wave 0 back to previousMode and verify both sides.
+      // - On UNKNOWN outcome (dropped stream / timeout / network error / 5xx): NEVER blindly roll back Wave 0!
+      //   First read back BOTH local GET /api/plane1/execution-mode AND Wave 0 GET /api/v1/session:
+      //   * Case A (both == targetMode): 0 rollback POSTs, adopt targetMode & unlock!
+      //   * Case B (local == previousMode): compensate Wave 0 to previousMode & verify both sides before unlock;
+      //   * Case C (readback failed or modes diverge): wipe session & keep channelSplitLockReason locked!
       if (plane1Bootstrap) {
-        let localCommitted = false;
-        let localErrorMsg = `本地运行时拒绝切换至 ${targetMode}，当前保持 ${previousMode}。`;
-        try {
-          const res = await fetch(
-            `${plane1Bootstrap.api_base_url}/api/plane1/execution-mode`,
-            {
-              method: 'POST',
-              headers: {
-                'Content-Type': 'application/json',
-                'x-opcorbit-session-token': plane1Bootstrap.session_token,
-              },
-              body: JSON.stringify({ executionMode: targetMode }),
-              signal: abortCtrl.signal,
+        const localRes = await fetchLocalPlane1JsonWithTimeout(
+          `${plane1Bootstrap.api_base_url}/api/plane1/execution-mode`,
+          {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'x-opcorbit-session-token': plane1Bootstrap.session_token,
             },
-          );
-          if (channelGenRef.current !== switchGen) return;
-          let data: { ok?: boolean; executionMode?: ExecutionMode; message?: string } = {};
-          try {
-            data = (await res.json()) as typeof data;
-          } catch {
-            data = {};
-          }
-          if (res.ok && data.executionMode === targetMode) {
-            localCommitted = true;
-          } else {
-            localErrorMsg =
-              data.message ??
-              `本地运行时拒绝切换至 ${targetMode}（HTTP ${res.status}），当前保持 ${previousMode}。`;
-          }
-        } catch {
-          if (channelGenRef.current !== switchGen) return;
-          localErrorMsg = `本地运行时切换 ${targetMode} 超时或中断，正在核验两端一致性。`;
-        }
+            body: JSON.stringify({ executionMode: targetMode }),
+          },
+          abortCtrl.signal,
+        );
+        if (channelGenRef.current !== switchGen) return;
 
-        if (!localCommitted) {
-          if (wave0Switched && sessionState.sessionToken) {
+        const localExplicitlyCommitted =
+          localRes.ok && localRes.data.executionMode === targetMode;
+
+        if (!localExplicitlyCommitted) {
+          const isUnknownOutcome =
+            localRes.ok || localRes.outcome === 'unknown';
+
+          if (isUnknownOutcome) {
             setChannelSplitLockReason(
-              '两端运行路径状态不一致，已冻结消息发送并尝试回滚控制面会话…',
+              '本地运行时切换响应中断或超时，已冻结消息发送并回读双端实际运行路径…',
             );
-            let compensated = false;
-            try {
-              const rollbackRes = await switchDesktopExecutionMode({
-                serverUrl: targetOrigin,
-                sessionToken: sessionState.sessionToken,
-                sessionOrigin: sessionState.origin,
-                executionMode: previousMode,
-                policyEpoch: sessionPolicyEpoch,
-                abortSignal: abortCtrl.signal,
-              });
-              compensated = rollbackRes.ok;
-            } catch {
-              compensated = false;
-            }
+            const { wave0Snap, localSnap } = await readBothSidesAuthoritative();
             if (channelGenRef.current !== switchGen) return;
-            if (!compensated) {
-              invalidateControlPlaneSession(
-                `${localErrorMsg} 控制面回滚失败，已按 Fail-Closed 清空会话并要求重新认证。`,
+
+            if (
+              !localSnap?.ok ||
+              (isControlPlaneAuthenticated && !wave0Snap?.ok)
+            ) {
+              failClosedSplitLock(
+                `本地运行时切换 ${targetMode} 响应结果未知，且双端回读失败。`,
               );
-              setChannelSplitLockReason(
-                '控制面与本地运行时模式不一致且回滚失败，已清空会话并锁定发送，请重新登录。',
-              );
-              setRevokeError(
-                `${localErrorMsg} 控制面回滚失败，已清空会话并冻结发送，请重新登录。`,
-              );
-              setPendingMode(null);
               return;
             }
-            setChannelSplitLockReason(null);
-            setRevokeError(
-              `${localErrorMsg} 已同步将控制面会话回滚至 ${previousMode}，保持两端一致。`,
+
+            const actualLocalMode = localSnap.executionMode;
+            const actualWave0Mode = wave0Snap?.ok
+              ? wave0Snap.executionMode
+              : actualLocalMode;
+            if (wave0Snap?.ok) {
+              latestWave0PolicyEpoch = wave0Snap.policyEpoch;
+            }
+
+            // Case A: Local actually committed targetMode AND Wave 0 is also targetMode -> 0 rollbacks!
+            if (
+              actualLocalMode === targetMode &&
+              actualWave0Mode === targetMode
+            ) {
+              setChannelSplitLockReason(null);
+              setExecutionMode(targetMode);
+              setPendingMode(null);
+              setAuthBanner(
+                `本地切换响应中断，经双端回读确认均已同步为 ${targetMode}（0 次多余回滚）。`,
+              );
+              return;
+            }
+
+            // Case B: Local confirmed still at previousMode -> now safe to compensate Wave 0 back to previousMode
+            if (actualLocalMode === previousMode) {
+              if (wave0Switched && actualWave0Mode !== previousMode) {
+                await compensateWave0AndVerify(
+                  previousMode,
+                  latestWave0PolicyEpoch,
+                  `本地运行时切换 ${targetMode} 中断且回读确认为 ${previousMode}。`,
+                );
+                return;
+              }
+              if (actualWave0Mode === previousMode) {
+                setChannelSplitLockReason(null);
+                setExecutionMode(previousMode);
+                setRevokeError(
+                  `本地运行时切换 ${targetMode} 未生效，双端回读均保持 ${previousMode}。`,
+                );
+                setPendingMode(null);
+                return;
+              }
+            }
+
+            // Case C: Modes still diverge or unexpected state -> NEVER blind rollback, fail closed!
+            failClosedSplitLock(
+              `本地切换结果未知且双端回读不一致（Wave 0=${actualWave0Mode}，本地=${actualLocalMode}）。`,
             );
-            setPendingMode(null);
+            return;
+          }
+
+          // Explicit 4xx business refusal from local runtime
+          const localErrorMsg =
+            localRes.message ||
+            `本地运行时拒绝切换至 ${targetMode}（HTTP ${localRes.status}），当前保持 ${previousMode}。`;
+          if (wave0Switched && activeSessionToken) {
+            await compensateWave0AndVerify(
+              previousMode,
+              latestWave0PolicyEpoch,
+              localErrorMsg,
+            );
             return;
           }
           setRevokeError(localErrorMsg);
@@ -1173,6 +1521,7 @@ export function App() {
                   ? '正在核验运行路径切换授权，已暂时冻结消息发送。'
                   : null)
               }
+              executionMode={executionMode}
               onExecutionModeObserved={setExecutionMode}
               onHydrationError={setCockpitHydrationError}
             />

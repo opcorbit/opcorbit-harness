@@ -45,6 +45,8 @@ export interface Plane1ThinHostAppProps {
   /** Hard-freezes message sending across QueuedComposer & HttpCockpitAdapter (e.g. during channel switch / split-brain lock). */
   readonly composerDisabled?: boolean;
   readonly composerBlockedReason?: string | null;
+  /** Optional controlled authoritative executionMode synced from outer host into HttpCockpitAdapter. */
+  readonly executionMode?: ExecutionMode;
   readonly onExecutionModeObserved?: (mode: ExecutionMode) => void;
   readonly onHydrationError?: (message: string | null) => void;
 }
@@ -62,6 +64,7 @@ export function Plane1ThinHostApp({
   extraPaletteCommands,
   composerDisabled = false,
   composerBlockedReason = null,
+  executionMode: controlledExecutionMode,
   onExecutionModeObserved,
   onHydrationError,
 }: Plane1ThinHostAppProps) {
@@ -90,6 +93,16 @@ export function Plane1ThinHostApp({
   onExecutionModeObservedRef.current = onExecutionModeObserved;
   const onHydrationErrorRef = useRef(onHydrationError);
   onHydrationErrorRef.current = onHydrationError;
+  const lastObservedExecutionModeRef = useRef<ExecutionMode>(
+    controlledExecutionMode ?? adapter.getState().executionMode,
+  );
+
+  useEffect(() => {
+    if (controlledExecutionMode !== undefined) {
+      lastObservedExecutionModeRef.current = controlledExecutionMode;
+      adapter.syncExecutionMode(controlledExecutionMode);
+    }
+  }, [adapter, controlledExecutionMode]);
 
   useEffect(() => {
     const blockedReason = composerDisabled
@@ -101,13 +114,21 @@ export function Plane1ThinHostApp({
   useEffect(() => {
     const unsubscribe = adapter.subscribe((next) => {
       setState(next);
-      onExecutionModeObservedRef.current?.(next.executionMode);
+      // Grok P2-1 / Codex P1-02: ONLY notify outer host when executionMode genuinely changes,
+      // preventing ordinary message/bot/quota refreshes from overwriting the host top bar with stale cache.
+      if (next.executionMode !== lastObservedExecutionModeRef.current) {
+        lastObservedExecutionModeRef.current = next.executionMode;
+        onExecutionModeObservedRef.current?.(next.executionMode);
+      }
     });
     void adapter
       .hydrateAll()
       .then((hydrated) => {
         onHydrationErrorRef.current?.(null);
-        onExecutionModeObservedRef.current?.(hydrated.executionMode);
+        if (hydrated.executionMode !== lastObservedExecutionModeRef.current) {
+          lastObservedExecutionModeRef.current = hydrated.executionMode;
+          onExecutionModeObservedRef.current?.(hydrated.executionMode);
+        }
       })
       .catch((err: unknown) => {
         const msg =

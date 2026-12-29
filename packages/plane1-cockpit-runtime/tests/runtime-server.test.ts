@@ -11,9 +11,15 @@ import { execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
+import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
+import {
+  getBrowserOpsToolDefinitions,
+  validateBrowserOpsToolArgs,
+} from '../../plane1-browser-ops/src/index.ts';
 import {
   FileBackedDecisionStore,
   HttpCockpitAdapter,
@@ -2554,5 +2560,220 @@ describe('Plane1RuntimeServer — Live HTTP/SSE wiring & Red-Team P0/P1 Hardenin
     }
 
     expect(observedSummaries.length).toBe(3);
+  });
+
+  it('P1-04 R3 out-of-order concurrency & Ajv+Zod+HTTP receipt chain: delayed real 200 GET preview from screenshot capture NEVER resurrects confirmed card across click/fill/type, and server receipt passes Ajv -> Zod -> HTTP 200', async () => {
+    const sharedSecret = `p1hcsec_${crypto.randomBytes(24).toString('hex')}`;
+    const server = new Plane1RuntimeServer({
+      dataDir: createTempDir('p1-p104-r3-race-'),
+      quotaCliRunner: deterministicQuotaCliRunner,
+      humanConfirmHmacSecret: sharedSecret,
+      requireSignedHumanTicket: true,
+      serveHostApp: true,
+    });
+    activeServers.push(server);
+    const addr = await server.start();
+    const sessionId = 'sess-p104-r3-race';
+    const targetUrl = `${addr.url}/__local-browser-target?tag=p104-r3`;
+
+    // Load real workspace Ajv 8 to validate exported browser tool JSON Schemas
+    const here = path.dirname(fileURLToPath(import.meta.url));
+    const pfPkg = fs.realpathSync(
+      path.resolve(here, '../../../node_modules/promptfoo/package.json'),
+    );
+    const ajvMod = createRequire(pfPkg)('ajv');
+    const AjvCtor = (ajvMod.default ?? ajvMod) as new (
+      opts?: Record<string, unknown>,
+    ) => {
+      compile: (schema: Record<string, unknown>) => (data: unknown) => boolean;
+    };
+    const ajv = new AjvCtor({ allErrors: true, strict: false });
+    const toolSchemas = new Map(
+      getBrowserOpsToolDefinitions().map((d) => [
+        d.name,
+        ajv.compile(d.inputSchema as unknown as Record<string, unknown>),
+      ]),
+    );
+
+    const openRes = await fetch(`${addr.url}/api/plane1/browser-ops/open_url`, {
+      method: 'POST',
+      headers: authHeaders(server, { 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ sessionId, url: targetUrl }),
+    });
+    expect(openRes.status).toBe(200);
+
+    // Controllable fetch wrapper that holds the FIRST GET preview triggered by screenshot_viewport
+    // until AFTER onBrowserConfirmIrreversible completes and refreshes with 0 pending cards!
+    let holdNextPreviewResponse = false;
+    let heldPreviewRelease: (() => void) | null = null;
+    let heldPreviewCaptured = false;
+    let heldPreviewRawJson: Record<string, unknown> | null = null;
+
+    const raceFetch: typeof fetch = async (input, init) => {
+      const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const method = (init?.method ?? 'GET').toUpperCase();
+      const realResponse = await fetch(input, init);
+      if (
+        holdNextPreviewResponse &&
+        method === 'GET' &&
+        urlStr.includes(`/api/plane1/browser-ops/${sessionId}/preview`)
+      ) {
+        holdNextPreviewResponse = false;
+        const bodyText = await realResponse.text();
+        heldPreviewRawJson = JSON.parse(bodyText) as Record<string, unknown>;
+        heldPreviewCaptured = true;
+        await new Promise<void>((resolve) => {
+          heldPreviewRelease = resolve;
+        });
+        return new Response(bodyText, {
+          status: realResponse.status,
+          headers: realResponse.headers,
+        });
+      }
+      return realResponse;
+    };
+
+    const adapter = new HttpCockpitAdapter({
+      baseUrl: addr.url,
+      sessionToken: server.sessionToken,
+      browserSessionId: sessionId,
+      fetchImpl: raceFetch,
+      requestHumanConfirmToken: async (ctx) =>
+        signHumanConfirmTicket(sharedSecret, {
+          action: ctx.action,
+          actionId: ctx.actionId,
+          target: ctx.target ?? targetUrl,
+        }),
+    });
+
+    const cases = [
+      {
+        kind: 'click' as const,
+        toolName: 'browser_click' as const,
+        endpoint: '/api/plane1/browser-ops/click',
+        payload: {
+          sessionId,
+          selector: '#safe-action-btn',
+          requireHumanConfirm: true,
+        },
+        valueKey: null,
+      },
+      {
+        kind: 'fill' as const,
+        toolName: 'browser_fill' as const,
+        endpoint: '/api/plane1/browser-ops/fill',
+        payload: {
+          sessionId,
+          selector: '#safe-note-input',
+          value: '合成中文-r3-fill-v1',
+          requireHumanConfirm: true,
+        },
+        valueKey: 'value' as const,
+      },
+      {
+        kind: 'type' as const,
+        toolName: 'browser_type' as const,
+        endpoint: '/api/plane1/browser-ops/type',
+        payload: {
+          sessionId,
+          selector: '#safe-note-input',
+          text: '合成中文-r3-type-v1',
+          requireHumanConfirm: true,
+        },
+        valueKey: 'text' as const,
+      },
+    ];
+
+    for (const tc of cases) {
+      // 1. Trigger server-side pending confirmation (409)
+      const trig = await fetch(`${addr.url}${tc.endpoint}`, {
+        method: 'POST',
+        headers: authHeaders(server, { 'Content-Type': 'application/json' }),
+        body: JSON.stringify(tc.payload),
+      });
+      expect(trig.status).toBe(409);
+      const { traceId } = (await trig.json()) as { traceId: string };
+
+      await adapter.refreshBrowserPreview();
+      expect(adapter.getState().browserOps?.pendingIrreversibleAction?.actionId).toBe(traceId);
+
+      // 2. Click "实拍截图" -> intercept its real 200 GET preview BEFORE releasing it
+      heldPreviewCaptured = false;
+      heldPreviewRelease = null;
+      heldPreviewRawJson = null;
+      holdNextPreviewResponse = true;
+      const screenshotPromise = adapter.onBrowserCaptureScreenshot();
+      for (let i = 0; i < 60 && !heldPreviewCaptured; i += 1) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      expect(heldPreviewCaptured).toBe(true);
+      const heldBrowserOps = (
+        heldPreviewRawJson as unknown as {
+          browserOps?: {
+            status?: string;
+            pendingIrreversibleAction?: { actionId?: string } | null;
+          };
+        } | null
+      )?.browserOps;
+      expect(heldBrowserOps?.status).toBe('awaiting_confirmation');
+      expect(heldBrowserOps?.pendingIrreversibleAction?.actionId).toBe(traceId);
+
+      // 3. Confirm action -> real 200 + fresh preview -> 0 pending cards
+      await adapter.onBrowserConfirmIrreversible(traceId, true);
+      expect(adapter.getState().browserOps?.pendingIrreversibleAction).toBeNull();
+      expect(adapter.getState().browserOps?.status).not.toBe('awaiting_confirmation');
+
+      // 4. NOW release the delayed earlier real 200 GET preview -> MUST NEVER resurrect (stays null / 0 cards!)
+      const releaseFn = heldPreviewRelease as (() => void) | null;
+      releaseFn?.();
+      await screenshotPromise;
+      expect(adapter.getState().browserOps?.pendingIrreversibleAction).toBeNull();
+      expect(adapter.getState().browserOps?.status).not.toBe('awaiting_confirmation');
+
+      // 5. Chain server-issued receipt through Ajv 8 -> Zod -> real HTTP 200 execution
+      const receipt = adapter.getLastConfirmedBrowserReceipt() as Record<string, unknown>;
+      expect(receipt).toBeTruthy();
+      const ajvValidate = toolSchemas.get(tc.toolName)!;
+      const fullArgs = { ...tc.payload, humanConfirmationReceipt: receipt };
+      expect(ajvValidate(fullArgs)).toBe(true);
+      expect(() => validateBrowserOpsToolArgs(tc.toolName, fullArgs)).not.toThrow();
+
+      if (tc.valueKey) {
+        // Stripping inputSha256 MUST fail BOTH Ajv AND real HTTP 409 (without consuming receipt)
+        const { inputSha256: _drop, ...strippedReceipt } = receipt;
+        expect(
+          ajvValidate({ ...tc.payload, humanConfirmationReceipt: strippedReceipt }),
+        ).toBe(false);
+        const stripHttp = await fetch(`${addr.url}${tc.endpoint}`, {
+          method: 'POST',
+          headers: authHeaders(server, { 'Content-Type': 'application/json' }),
+          body: JSON.stringify({
+            ...tc.payload,
+            humanConfirmationReceipt: strippedReceipt,
+          }),
+        });
+        expect(stripHttp.status).toBe(409);
+
+        // Changing value to v2 MUST also fail HTTP 409 without consuming receipt
+        const wrongValHttp = await fetch(`${addr.url}${tc.endpoint}`, {
+          method: 'POST',
+          headers: authHeaders(server, { 'Content-Type': 'application/json' }),
+          body: JSON.stringify({
+            ...tc.payload,
+            [tc.valueKey]: 'tampered-r3-v2',
+            humanConfirmationReceipt: receipt,
+          }),
+        });
+        expect(wrongValHttp.status).toBe(409);
+      }
+
+      // Executing original confirmed args with real server receipt succeeds 200!
+      const execOk = await fetch(`${addr.url}${tc.endpoint}`, {
+        method: 'POST',
+        headers: authHeaders(server, { 'Content-Type': 'application/json' }),
+        body: JSON.stringify(fullArgs),
+      });
+      expect(execOk.status).toBe(200);
+    }
   });
 });

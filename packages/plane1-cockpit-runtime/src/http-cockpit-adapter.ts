@@ -80,6 +80,8 @@ export class HttpCockpitAdapter implements CockpitAdapter {
   private lastScreenshotBlobUrl: string | null = null;
   private sendingBlockedReason: string | null = null;
   private lastConfirmedBrowserReceipt: unknown = null;
+  private readonly previewGenBySession = new Map<string, number>();
+  private readonly confirmedActionIdsBySession = new Map<string, Set<string>>();
 
   constructor(options: HttpCockpitAdapterOptions) {
     this.baseUrl = options.baseUrl.replace(/\/+$/, '');
@@ -119,6 +121,17 @@ export class HttpCockpitAdapter implements CockpitAdapter {
     this.sendingBlockedReason = reason && reason.trim().length > 0 ? reason.trim() : null;
   }
 
+  /**
+   * Synchronizes the adapter's cached executionMode with an externally verified authoritative mode
+   * (e.g. Desktop dual-side switch / re-login check) so subsequent message/bot state refreshes
+   * never overwrite the host's top bar with a stale cached executionMode.
+   */
+  syncExecutionMode(mode: ExecutionMode): void {
+    if (this.state.executionMode !== mode) {
+      this.setState({ executionMode: mode });
+    }
+  }
+
   clearError(): void {
     if (this.state.errorMessage !== null) {
       this.setState({ errorMessage: null });
@@ -127,6 +140,69 @@ export class HttpCockpitAdapter implements CockpitAdapter {
 
   getLastConfirmedBrowserReceipt(): unknown {
     return this.lastConfirmedBrowserReceipt;
+  }
+
+  private currentPreviewGen(sessionId: string): number {
+    return this.previewGenBySession.get(sessionId) ?? 0;
+  }
+
+  private nextPreviewGen(sessionId: string): number {
+    const next = this.currentPreviewGen(sessionId) + 1;
+    this.previewGenBySession.set(sessionId, next);
+    return next;
+  }
+
+  private recordConfirmedActionId(sessionId: string, actionId: string): void {
+    let set = this.confirmedActionIdsBySession.get(sessionId);
+    if (!set) {
+      set = new Set<string>();
+      this.confirmedActionIdsBySession.set(sessionId, set);
+    }
+    set.add(actionId);
+    if (set.size > 256) {
+      const oldest = set.values().next().value;
+      if (oldest) set.delete(oldest);
+    }
+  }
+
+  private sanitizeBrowserOpsForSession(
+    sessionId: string,
+    browserOps: BrowserOpsState,
+  ): BrowserOpsState {
+    const confirmedSet = this.confirmedActionIdsBySession.get(sessionId);
+    const pending = browserOps.pendingIrreversibleAction;
+    if (pending && confirmedSet?.has(pending.actionId)) {
+      return {
+        ...browserOps,
+        status:
+          browserOps.status === 'awaiting_confirmation'
+            ? 'active'
+            : browserOps.status,
+        pendingIrreversibleAction: null,
+      };
+    }
+    return browserOps;
+  }
+
+  private async applyBrowserOpsIfLatest(
+    sessionId: string,
+    reqGen: number,
+    browserOps: BrowserOpsState,
+  ): Promise<boolean> {
+    if (reqGen !== this.currentPreviewGen(sessionId)) {
+      return false;
+    }
+    const resolvedBrowserOps =
+      await this.resolveAuthenticatedBrowserOps(browserOps);
+    if (reqGen !== this.currentPreviewGen(sessionId)) {
+      return false;
+    }
+    const sanitized = this.sanitizeBrowserOpsForSession(
+      sessionId,
+      resolvedBrowserOps,
+    );
+    this.setState({ browserOps: sanitized });
+    return true;
   }
 
   subscribe(listener: Plane1CockpitStateListener): () => void {
@@ -232,6 +308,8 @@ export class HttpCockpitAdapter implements CockpitAdapter {
    * Hydrates the entire cockpit state directly from live Plane 1 server endpoints.
    */
   async hydrateAll(): Promise<Plane1CockpitClientState> {
+    const previewSessionId = this.browserSessionId;
+    const previewReqGen = this.nextPreviewGen(previewSessionId);
     const [healthRes, botsRes, quotaRes, worktreesRes, decisionsRes, previewRes] =
       await Promise.all([
         this.fetchJson<Plane1ClientHealthResponse>('/api/plane1/health'),
@@ -240,7 +318,7 @@ export class HttpCockpitAdapter implements CockpitAdapter {
         this.fetchJson<Plane1WorktreesResponse>('/api/plane1/worktrees'),
         this.fetchJson<Plane1ClientDecisionsResponse>('/api/plane1/decisions'),
         this.fetchJson<Plane1BrowserPreviewResponse>(
-          `/api/plane1/browser-ops/${encodeURIComponent(this.browserSessionId)}/preview`,
+          `/api/plane1/browser-ops/${encodeURIComponent(previewSessionId)}/preview`,
         ),
       ]);
 
@@ -280,9 +358,18 @@ export class HttpCockpitAdapter implements CockpitAdapter {
           }),
     ]);
 
-    const resolvedBrowserOps = await this.resolveAuthenticatedBrowserOps(
-      previewRes.data.browserOps,
-    );
+    const resolvedBrowserOps =
+      previewReqGen === this.currentPreviewGen(previewSessionId)
+        ? await this.resolveAuthenticatedBrowserOps(previewRes.data.browserOps)
+        : null;
+    const nextBrowserOps =
+      resolvedBrowserOps &&
+      previewReqGen === this.currentPreviewGen(previewSessionId)
+        ? this.sanitizeBrowserOpsForSession(
+            previewSessionId,
+            resolvedBrowserOps,
+          )
+        : this.state.browserOps;
 
     this.setState({
       executionMode: healthRes.data.executionMode,
@@ -302,7 +389,7 @@ export class HttpCockpitAdapter implements CockpitAdapter {
       sessions: messagesRes.data.sessions,
       diffFiles: diffRes.data.files,
       diffAnnotations: diffRes.data.annotations,
-      browserOps: resolvedBrowserOps,
+      browserOps: nextBrowserOps,
       errorMessage: null,
     });
 
@@ -349,16 +436,13 @@ export class HttpCockpitAdapter implements CockpitAdapter {
   }
 
   async refreshBrowserPreview(): Promise<void> {
+    const sessionId = this.browserSessionId;
+    const reqGen = this.nextPreviewGen(sessionId);
     const res = await this.fetchJson<Plane1BrowserPreviewResponse>(
-      `/api/plane1/browser-ops/${encodeURIComponent(this.browserSessionId)}/preview`,
+      `/api/plane1/browser-ops/${encodeURIComponent(sessionId)}/preview`,
     );
     if (res.ok) {
-      const resolvedBrowserOps = await this.resolveAuthenticatedBrowserOps(
-        res.data.browserOps,
-      );
-      this.setState({
-        browserOps: resolvedBrowserOps,
-      });
+      await this.applyBrowserOpsIfLatest(sessionId, reqGen, res.data.browserOps);
     }
   }
 
@@ -777,14 +861,37 @@ export class HttpCockpitAdapter implements CockpitAdapter {
         },
       });
       if (!res.ok) {
+        // Invalidate any stale in-flight GET preview before loading authoritative server state
+        this.nextPreviewGen(this.browserSessionId);
         this.setState({
           errorMessage:
             res.data?.message ??
             `不可逆浏览器操作确认失败（HTTP ${res.status}）`,
         });
       } else {
+        // P1-04: Immediately advance per-session preview generation and strip the confirmed actionId
+        // so any stale in-flight GET preview (e.g. from concurrent screenshot capture) can NEVER
+        // resurrect the confirmed pending card after arriving out-of-order.
+        this.nextPreviewGen(this.browserSessionId);
+        this.recordConfirmedActionId(this.browserSessionId, actionId);
         this.lastConfirmedBrowserReceipt = res.data?.receipt ?? null;
-        this.setState({ errorMessage: null });
+        const currentBrowserOps = this.state.browserOps;
+        const nextBrowserOps =
+          currentBrowserOps &&
+          currentBrowserOps.pendingIrreversibleAction?.actionId === actionId
+            ? {
+                ...currentBrowserOps,
+                status:
+                  currentBrowserOps.status === 'awaiting_confirmation'
+                    ? ('active' as const)
+                    : currentBrowserOps.status,
+                pendingIrreversibleAction: null,
+              }
+            : currentBrowserOps;
+        this.setState({
+          browserOps: nextBrowserOps,
+          errorMessage: null,
+        });
       }
     }
     await this.refreshBrowserPreview();
