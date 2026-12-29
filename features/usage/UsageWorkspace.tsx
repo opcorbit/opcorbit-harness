@@ -34,6 +34,7 @@ import {
 } from './model';
 import styles from './usage.module.css';
 import { BillingReconcilePanel } from './BillingReconcilePanel';
+import { UsageAudit } from './cross/UsageAudit';
 
 export interface UsageWorkspaceProps {
   initialData: UsageWorkspaceInitialData;
@@ -1393,6 +1394,7 @@ export function UsageWorkspace({ initialData }: UsageWorkspaceProps) {
         </div>
       </Card>
 
+      <UsageAudit />
       <div data-testid="usage-billing-reconcile-mount" style={{ marginTop: 18 }}>
         <BillingReconcilePanel
           initialData={{
