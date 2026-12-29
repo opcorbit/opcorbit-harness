@@ -327,6 +327,13 @@ export function computeSuiteBundleDigest(artifacts: SuiteBundleMember[]): string
   return computeTextSha256(canonical);
 }
 
+function requiresAnchorResign(annotation: DeliverableAnnotation): boolean {
+  return (
+    annotation.anchorStatus === 'anchor_lost_reselect_required' ||
+    annotation.versionedResignRequired
+  );
+}
+
 function buildDummyDeliverable(): DeliverableTargetRecord {
   const content = 'placeholder-deliverable';
   return {
@@ -961,9 +968,9 @@ export class AnnotationsP3Service {
 
   /**
    * US-125: When the original tool produces a revised deliverable version,
-   * re-verify every attached anchor against the new immutable content/hash.
-   * Any invalidated anchor is marked `anchor_lost_reselect_required` +
-   * `versionedResignRequired = true`, blocking approval until re-selected & re-signed!
+   * re-verify anchors against the new immutable content/hash. Once an anchor
+   * is lost, it blocks approval until explicitly re-selected and re-signed,
+   * even if its original content or screenshot region matches again.
    */
   reviseDeliverableVersion(
     input: ReviseDeliverableVersionInput,
@@ -995,6 +1002,15 @@ export class AnnotationsP3Service {
     }
 
     const deliv = lookup.value;
+    if (!Number.isSafeInteger(input.newVersion) || input.newVersion <= 0) {
+      return {
+        ok: false,
+        status: 409,
+        code: 'VERSION_MISMATCH',
+        message: '新版本号必须为正安全整数',
+      };
+    }
+
     if (input.newVersion <= deliv.artifactVersion) {
       return {
         ok: false,
@@ -1068,6 +1084,9 @@ export class AnnotationsP3Service {
         });
         ann.lostAnchorReason = `原工具修订 ${input.originalToolRevisionRef} 升至 v${input.newVersion} 后，原定位片段或区域摘要已变化，触发 ANCHOR_LOST_RESELECT_REQUIRED`;
         ann.recordVersion += 1;
+      }
+
+      if (requiresAnchorResign(ann.record)) {
         lostAnchorAnnotationIds.push(ann.record.annotationId);
       } else {
         preservedAnnotationIds.push(ann.record.annotationId);
@@ -1137,10 +1156,7 @@ export class AnnotationsP3Service {
     for (const ann of this.annotations.values()) {
       if (ann.record.deliverableId !== deliv.deliverableId) continue;
       total += 1;
-      if (
-        ann.record.anchorStatus === 'anchor_lost_reselect_required' ||
-        ann.record.versionedResignRequired
-      ) {
+      if (requiresAnchorResign(ann.record)) {
         lostIds.push(ann.record.annotationId);
       }
     }
@@ -1205,10 +1221,7 @@ export class AnnotationsP3Service {
     }
 
     const ann = lookup.value;
-    if (
-      ann.record.anchorStatus !== 'anchor_lost_reselect_required' &&
-      !ann.record.versionedResignRequired
-    ) {
+    if (!requiresAnchorResign(ann.record)) {
       return {
         ok: false,
         status: 409,

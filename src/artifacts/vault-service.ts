@@ -179,6 +179,14 @@ function buildDummyArtifactEntry(): StoredArtifactEntry {
   };
 }
 
+function isArtifactTerminal(entry: StoredArtifactEntry): boolean {
+  return (
+    entry.record.approvalStatus === 'invalidated' ||
+    entry.revokedAt !== null ||
+    entry.supersededByArtifactId !== null
+  );
+}
+
 export class ArtifactVaultService {
   private readonly releaseStore: ReleaseStore;
   private readonly entries = new Map<string, StoredArtifactEntry>();
@@ -549,6 +557,28 @@ export class ArtifactVaultService {
   ): void {
     for (const entry of entries) {
       const existing = this.entries.get(entry.record.artifactId);
+      if (existing && isArtifactTerminal(existing)) {
+        // A persisted reread can predate a withdrawal already applied here.
+        // Keep the live entry and accept only additional terminal facts.
+        if (entry.record.approvalStatus === 'invalidated') {
+          existing.record.approvalStatus = 'invalidated';
+        }
+        existing.revokedAt ??= entry.revokedAt;
+        existing.revocationReason ??= entry.revocationReason;
+        existing.supersededByArtifactId ??= entry.supersededByArtifactId;
+
+        if (
+          existing.bytes.byteLength === 0 &&
+          entry.bytes.byteLength === existing.record.byteLength
+        ) {
+          const bytes = new Uint8Array(entry.bytes);
+          if (constantTimeSha256Equals(sha256Bytes(bytes), existing.record.sha256Digest)) {
+            existing.bytes = bytes;
+          }
+        }
+        continue;
+      }
+
       const effectiveBytes =
         entry.bytes.byteLength > 0
           ? new Uint8Array(entry.bytes)
@@ -645,11 +675,7 @@ export class ArtifactVaultService {
     const now = params.now ?? new Date().toISOString();
 
     // 1. Immediately reject invalidated, revoked, or superseded links (410, #06)
-    if (
-      rec.approvalStatus === 'invalidated' ||
-      entry.revokedAt !== null ||
-      entry.supersededByArtifactId !== null
-    ) {
+    if (isArtifactTerminal(entry)) {
       return {
         ok: false,
         status: 410,
@@ -856,11 +882,7 @@ export class ArtifactVaultService {
     const rec = entry.record;
     const now = input.verifiedAt ?? new Date().toISOString();
 
-    if (
-      rec.approvalStatus === 'invalidated' ||
-      entry.revokedAt !== null ||
-      entry.supersededByArtifactId !== null
-    ) {
+    if (isArtifactTerminal(entry)) {
       return {
         ok: false,
         status: 410,

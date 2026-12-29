@@ -13,6 +13,8 @@ import {
 export const SELECTION_ISOLATION_UNPROVABLE_ZERO_OUTBOUND =
   'SELECTION_ISOLATION_UNPROVABLE_ZERO_OUTBOUND' as const;
 
+const DUPLICATE_ITEM_ID_REASON = 'Selection bundle contains a duplicate itemId';
+
 const PNG_SIGNATURE = Uint8Array.from([
   0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
 ]);
@@ -1605,6 +1607,15 @@ export function isolateAndProveSelection(params: {
 // Multi-Item Bundle Proof & Fail-Closed Zero-Outbound Guard Wrapper
 // ---------------------------------------------------------------------------
 
+function hasDuplicateItemIds(items: readonly IsolatedSelectionItem[]): boolean {
+  const itemIds = new Set<string>();
+  for (const { itemId } of items) {
+    if (itemIds.has(itemId)) return true;
+    itemIds.add(itemId);
+  }
+  return false;
+}
+
 export function isolateSelectionBundle(params: {
   tenantId: string;
   sources: SelectionSourceInput[];
@@ -1656,6 +1667,14 @@ export function isolateSelectionBundle(params: {
     totalStrippedOut += res.metrics.strippedOutOfSelectionBytes;
     totalStrippedHidden += res.metrics.strippedHiddenFieldBytes;
     totalStrippedMeta += res.metrics.strippedImageMetadataBytes;
+  }
+
+  if (hasDuplicateItemIds(isolatedItems)) {
+    return buildFailClosedResult({
+      tenantId: params.tenantId,
+      reason: DUPLICATE_ITEM_ID_REASON,
+      verifiedAt,
+    });
   }
 
   const bundleSha256 = computeBundleSha256(isolatedItems);
@@ -2009,7 +2028,8 @@ export class SelectionIsolationStore {
         code:
           | 'RESOURCE_NOT_FOUND'
           | 'PRECONDITION_VERSION_MISMATCH'
-          | 'ITEM_NOT_FOUND';
+          | 'ITEM_NOT_FOUND'
+          | typeof SELECTION_ISOLATION_UNPROVABLE_ZERO_OUTBOUND;
         message: string;
       } {
     const bundle = this.bundles.get(params.bundleId);
@@ -2032,6 +2052,15 @@ export class SelectionIsolationStore {
     }
 
     const rawItems = this.rawItemsByBundle.get(params.bundleId) ?? [];
+    if (hasDuplicateItemIds(rawItems)) {
+      return {
+        ok: false,
+        status: 422,
+        code: SELECTION_ISOLATION_UNPROVABLE_ZERO_OUTBOUND,
+        message: DUPLICATE_ITEM_ID_REASON,
+      };
+    }
+
     const remaining = rawItems.filter((item) => item.itemId !== params.itemId);
     if (remaining.length === rawItems.length) {
       return {

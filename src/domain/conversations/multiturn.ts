@@ -441,7 +441,10 @@ export class MultiTurnConversationEngine {
     string,
     WorkItemConversionRecord
   >();
-  private readonly handoffsByOperation = new Map<string, TargetedHandoffRecord>();
+  private readonly handoffsByOperation = new Map<
+    string,
+    { actorId: string; record: TargetedHandoffRecord }
+  >();
   private readonly handoffsById = new Map<string, TargetedHandoffRecord>();
   private readonly taskGroups = new Map<string, ManagedTaskGroup>();
 
@@ -2222,7 +2225,7 @@ export class MultiTurnConversationEngine {
 
   /**
    * Sends selected excerpt + authorized version link back to a uniquely identified target thread (US-090).
-   * - Idempotent by operationId (never creates duplicate session or duplicate delivery).
+   * - Replays an operation only for the same intent and a currently available target.
    * - Never reroutes to another Bot when target is unauthorized/archived.
    * - Executes 0 model calls when `allowInference` is false.
    */
@@ -2250,18 +2253,38 @@ export class MultiTurnConversationEngine {
       params.sourceConversationId,
     );
 
-    const opKey = `${params.tenantId}::${params.operationId}`;
-    const existing = this.handoffsByOperation.get(opKey);
-    if (existing) {
-      return { record: structuredClone(existing), deduplicated: true };
-    }
-
     if (!params.targetAuthorized || params.targetArchived) {
       throw new MultiTurnError(
         'HANDOFF_TARGET_UNAVAILABLE_NO_REROUTE',
         `Target thread "${params.targetThreadId}" is unauthorized or archived; rerouting to another Bot is forbidden`,
         { rerouteToOtherBotForbidden: true },
       );
+    }
+
+    const opKey = JSON.stringify([params.tenantId, params.operationId]);
+    const scopeDirective = params.scopeDirective ?? '只规划';
+    const existing = this.handoffsByOperation.get(opKey);
+    if (existing) {
+      const { record } = existing;
+      if (
+        existing.actorId !== params.actorId ||
+        record.sourceConversationId !== params.sourceConversationId ||
+        record.targetProjectId !== params.targetProjectId ||
+        record.targetThreadId !== params.targetThreadId ||
+        record.targetBotId !== params.targetBotId ||
+        record.selectedExcerpt !== params.selectedExcerpt ||
+        record.sourceVersionLink !== params.sourceVersionLink ||
+        record.scopeDirective !== scopeDirective ||
+        record.returnLocation !== params.returnLocation ||
+        record.allowInference !== params.allowInference
+      ) {
+        throw new MultiTurnError(
+          'HANDOFF_OPERATION_CONFLICT',
+          `Operation "${params.operationId}" already belongs to a different handoff intent`,
+          { rerouteToOtherBotForbidden: true },
+        );
+      }
+      return { record: structuredClone(record), deduplicated: true };
     }
 
     const now = params.now ?? new Date().toISOString();
@@ -2276,7 +2299,7 @@ export class MultiTurnConversationEngine {
       selectedExcerpt: params.selectedExcerpt,
       excerptDigest: sha256Hex(params.selectedExcerpt),
       sourceVersionLink: params.sourceVersionLink,
-      scopeDirective: params.scopeDirective ?? '只规划',
+      scopeDirective,
       returnLocation: params.returnLocation,
       allowInference: params.allowInference,
       deliveryStatus: 'dispatched',
@@ -2286,7 +2309,7 @@ export class MultiTurnConversationEngine {
       updatedAt: now,
     };
 
-    this.handoffsByOperation.set(opKey, record);
+    this.handoffsByOperation.set(opKey, { actorId: params.actorId, record });
     this.handoffsById.set(record.handoffId, record);
     return { record: structuredClone(record), deduplicated: false };
   }
@@ -2303,8 +2326,10 @@ export class MultiTurnConversationEngine {
         `Targeted handoff not found: ${handoffId}`,
       );
     }
-    record.deliveryStatus = nextStatus;
-    record.updatedAt = now ?? new Date().toISOString();
+    if (record.deliveryStatus !== 'replied' && record.deliveryStatus !== nextStatus) {
+      record.deliveryStatus = nextStatus;
+      record.updatedAt = now ?? new Date().toISOString();
+    }
     return structuredClone(record);
   }
 

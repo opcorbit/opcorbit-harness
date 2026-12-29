@@ -84,6 +84,19 @@ function normalizeSha8(value: string | null | undefined, fieldName: string): str
   return trimmed;
 }
 
+function assertBlindReviewDossierMatch(
+  runId: string,
+  lockedSha8: string | null,
+  expectedSha8: string | null,
+): void {
+  if (lockedSha8 !== null && expectedSha8 !== lockedSha8) {
+    throw new OrchestrationError(
+      'BLIND_REVIEW_DOSSIER_MISMATCH',
+      `Blind review in run ${runId} requires dossier SHA8 "${lockedSha8}", got "${expectedSha8}".`,
+    );
+  }
+}
+
 function makeId(prefix: string): string {
   return `${prefix}_${crypto.randomBytes(6).toString('hex')}`;
 }
@@ -92,6 +105,8 @@ export class OrchestrationEngine {
   private readonly runs = new Map<string, OrchestrationRun>();
   private readonly tasks = new Map<string, OrchestrationTask>();
   private readonly dispatches = new Map<string, OrchestrationDispatch>();
+  // Runs without an explicit lock are pinned by their first committed blind dispatch.
+  private readonly blindReviewDossierByRun = new Map<string, string>();
   private readonly mailboxById = new Map<string, BotMailboxMessage>();
   private readonly mailboxByRequestId = new Map<string, BotMailboxMessage>();
 
@@ -156,6 +171,10 @@ export class OrchestrationEngine {
     return { ...run };
   }
 
+  private getLockedBlindReviewDossier(run: OrchestrationRun): string | null {
+    return run.dossierSha8 ?? this.blindReviewDossierByRun.get(run.id) ?? null;
+  }
+
   createTask(input: CreateTaskInput): OrchestrationTask {
     const run = this.runs.get(input.runId);
     if (!run) {
@@ -195,11 +214,14 @@ export class OrchestrationEngine {
       normalizeSha8(input.expectedDossierSha8, 'expectedDossierSha8') ??
       (taskKind === 'blind_review' ? run.dossierSha8 : null);
 
-    if (taskKind === 'blind_review' && !expectedDossierSha8) {
-      throw new OrchestrationError(
-        'BLIND_REVIEW_SHA8_REQUIRED',
-        'Blind review tasks require an expectedDossierSha8 lock on the task or parent run.',
-      );
+    if (taskKind === 'blind_review') {
+      if (expectedDossierSha8 === null) {
+        throw new OrchestrationError(
+          'BLIND_REVIEW_SHA8_REQUIRED',
+          'Blind review tasks require an expectedDossierSha8 lock on the task or parent run.',
+        );
+      }
+      assertBlindReviewDossierMatch(run.id, this.getLockedBlindReviewDossier(run), expectedDossierSha8);
     }
 
     const allDepsSatisfied = dependsOnTaskIds.every(
@@ -261,9 +283,9 @@ export class OrchestrationEngine {
       throw new OrchestrationError('EMPTY_DISPATCH_BATCH', 'At least one assignment is required.');
     }
 
-    // Validate entire batch atomically before mutating state
+    // Validate task eligibility for the whole batch before resolving dossier locks.
     const seenTaskIds = new Set<string>();
-    for (const assignment of assignments) {
+    const readyAssignments = Array.from(assignments, (assignment) => {
       if (seenTaskIds.has(assignment.taskId)) {
         throw new OrchestrationError(
           'DUPLICATE_TASK_IN_BATCH',
@@ -285,29 +307,33 @@ export class OrchestrationEngine {
           `Task ${task.id} is in status "${task.status}" and cannot be dispatched (must be "ready").`,
         );
       }
-    }
+      return { assignment, task };
+    });
 
-    const now = new Date().toISOString();
-    if (run.status === 'queued') {
-      run.status = 'running';
-      run.updatedAt = now;
-    }
-
-    const created: OrchestrationDispatch[] = [];
-    for (const assignment of assignments) {
-      const task = this.tasks.get(assignment.taskId)!;
-      const priorAttempts = [...this.dispatches.values()].filter(
-        (d) => d.taskId === task.id,
-      ).length;
+    let blindReviewSha8 = this.getLockedBlindReviewDossier(run);
+    const checkedAssignments = readyAssignments.map(({ assignment, task }) => {
       const expectedSha8 =
         normalizeSha8(assignment.expectedDossierSha8, 'expectedDossierSha8') ??
         task.expectedDossierSha8;
+      if (task.taskKind === 'blind_review') {
+        assertBlindReviewDossierMatch(runId, blindReviewSha8, task.expectedDossierSha8);
+        assertBlindReviewDossierMatch(runId, task.expectedDossierSha8, expectedSha8);
+        blindReviewSha8 ??= task.expectedDossierSha8;
+      }
+      return { task, workerBotId: assignment.workerBotId, expectedSha8 };
+    });
+
+    const now = new Date().toISOString();
+    const prepared = checkedAssignments.map(({ task, workerBotId, expectedSha8 }) => {
+      const priorAttempts = [...this.dispatches.values()].filter(
+        (d) => d.taskId === task.id,
+      ).length;
 
       const dispatch: OrchestrationDispatch = {
         id: makeId('disp'),
         runId,
         taskId: task.id,
-        workerBotId: assignment.workerBotId,
+        workerBotId,
         attemptNo: priorAttempts + 1,
         status: 'running',
         expectedDossierSha8: expectedSha8,
@@ -316,12 +342,24 @@ export class OrchestrationEngine {
         dispatchedAt: now,
         settledAt: null,
       };
+      return { task, dispatch };
+    });
 
+    if (run.status === 'queued') {
+      run.status = 'running';
+      run.updatedAt = now;
+    }
+    if (run.dossierSha8 === null && blindReviewSha8 !== null) {
+      this.blindReviewDossierByRun.set(runId, blindReviewSha8);
+    }
+
+    const created: OrchestrationDispatch[] = [];
+    for (const { task, dispatch } of prepared) {
       this.dispatches.set(dispatch.id, dispatch);
-      task.assignedBotId = assignment.workerBotId;
+      task.assignedBotId = dispatch.workerBotId;
       task.status = 'running';
-      task.expectedDossierSha8 = expectedSha8;
-      task.dossierMatchStatus = expectedSha8 ? 'pending' : 'not_applicable';
+      task.expectedDossierSha8 = dispatch.expectedDossierSha8;
+      task.dossierMatchStatus = dispatch.expectedDossierSha8 ? 'pending' : 'not_applicable';
       task.updatedAt = now;
 
       created.push({ ...dispatch });
@@ -362,7 +400,8 @@ export class OrchestrationEngine {
     let mergeAllowed = true;
     let redFlagReason: string | null = null;
 
-    const requiredSha8 = dispatch.expectedDossierSha8 ?? task.expectedDossierSha8;
+    const blindReviewSha8 = task.taskKind === 'blind_review' ? this.getLockedBlindReviewDossier(run) : null;
+    const requiredSha8 = blindReviewSha8 ?? dispatch.expectedDossierSha8 ?? task.expectedDossierSha8;
     if (requiredSha8 !== null) {
       if (!normalizedReceiptSha8 || !SHA8_REGEX.test(normalizedReceiptSha8) || normalizedReceiptSha8 !== requiredSha8) {
         // Blind review dossier SHA8 mismatch -> automatic red flag & merge block
