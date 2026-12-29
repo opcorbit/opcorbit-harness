@@ -17,7 +17,7 @@
 import http from 'node:http';
 import { NextRequest } from 'next/server';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { GET, POST } from '../../../app/api/plane1/[...path]/route';
+import { GET, POST } from '../../../app/api/plane1/[...path]/route.plane1';
 
 const ORIG_ENV = { ...process.env };
 let mockUpstream: http.Server | null = null;

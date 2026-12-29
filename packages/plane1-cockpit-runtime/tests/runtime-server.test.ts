@@ -1670,10 +1670,12 @@ describe('Plane1RuntimeServer — Live HTTP/SSE wiring & Red-Team P0/P1 Hardenin
     );
 
     // 4. Tampered signature -> 403 ERR_HUMAN_CONFIRM_TICKET_SIGNATURE
+    const validNonce = 'a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6';
     const validTicket = signHumanConfirmTicket(sharedSecret, {
       action: 'browser_irreversible',
       actionId: realActionId,
       target: targetUrl,
+      nonce: validNonce,
     });
     const tamperedTicket = validTicket.slice(0, -1) + (validTicket.endsWith('0') ? '1' : '0');
     const tamperedRes = await fetch(
@@ -1713,15 +1715,24 @@ describe('Plane1RuntimeServer — Live HTTP/SSE wiring & Red-Team P0/P1 Hardenin
       },
     );
     expect(okRes.status).toBe(200);
+    expect(server1.consumedConfirmTicketStore.has(validNonce)).toBe(true);
 
-    // 6. Replaying the exact same ticket -> 403 ERR_HUMAN_CONFIRM_TICKET_REPLAYED
-    const replayRes = await fetch(
+    // 6. Calling issue_confirmation_receipt WITHOUT a pending record -> 404 ERR_BROWSER_PENDING_ACTION_NOT_FOUND
+    //    (cannot forge confirmation context, and MUST NOT consume fresh ticket nonce!)
+    const freshUnusedNonce = '11223344556677889900aabbccddeeff';
+    const freshUnusedTicket = signHumanConfirmTicket(sharedSecret, {
+      action: 'browser_irreversible',
+      actionId: realActionId,
+      target: targetUrl,
+      nonce: freshUnusedNonce,
+    });
+    const noPendingRes = await fetch(
       `${addr1.url}/api/plane1/browser-ops/issue_confirmation_receipt`,
       {
         method: 'POST',
         headers: authHeaders(server1, {
           'Content-Type': 'application/json',
-          [PLANE1_HUMAN_CONFIRM_TOKEN_HEADER]: validTicket,
+          [PLANE1_HUMAN_CONFIRM_TOKEN_HEADER]: freshUnusedTicket,
         }),
         body: JSON.stringify({
           sessionId: 'sess-ticket',
@@ -1729,6 +1740,45 @@ describe('Plane1RuntimeServer — Live HTTP/SSE wiring & Red-Team P0/P1 Hardenin
           targetUrl,
           action: 'click',
           selector: '#delete-prod-btn',
+          humanConfirmed: true,
+        }),
+      },
+    );
+    expect(noPendingRes.status).toBe(404);
+    expect(((await noPendingRes.json()) as { code: string }).code).toBe(
+      'ERR_BROWSER_PENDING_ACTION_NOT_FOUND',
+    );
+    expect(server1.consumedConfirmTicketStore.has(freshUnusedNonce)).toBe(false);
+
+    // 6b. Re-triggering a pending action and replaying the ALREADY-CONSUMED nonce -> 403 ERR_HUMAN_CONFIRM_TICKET_REPLAYED
+    const blockedClick2 = await fetch(`${addr1.url}/api/plane1/browser-ops/click`, {
+      method: 'POST',
+      headers: authHeaders(server1, { 'Content-Type': 'application/json' }),
+      body: JSON.stringify({
+        sessionId: 'sess-ticket',
+        selector: '#delete-prod-btn',
+        requireHumanConfirm: true,
+      }),
+    });
+    expect(blockedClick2.status).toBe(409);
+    const pending2 = (await blockedClick2.json()) as { traceId: string };
+    const replayedNonceTicket = signHumanConfirmTicket(sharedSecret, {
+      action: 'browser_irreversible',
+      actionId: pending2.traceId,
+      target: targetUrl,
+      nonce: validNonce,
+    });
+    const replayRes = await fetch(
+      `${addr1.url}/api/plane1/browser-ops/issue_confirmation_receipt`,
+      {
+        method: 'POST',
+        headers: authHeaders(server1, {
+          'Content-Type': 'application/json',
+          [PLANE1_HUMAN_CONFIRM_TOKEN_HEADER]: replayedNonceTicket,
+        }),
+        body: JSON.stringify({
+          sessionId: 'sess-ticket',
+          actionId: pending2.traceId,
           humanConfirmed: true,
         }),
       },
@@ -1745,24 +1795,49 @@ describe('Plane1RuntimeServer — Live HTTP/SSE wiring & Red-Team P0/P1 Hardenin
       quotaCliRunner: deterministicQuotaCliRunner,
       humanConfirmHmacSecret: sharedSecret,
       requireSignedHumanTicket: true,
-      serveHostApp: false,
+      serveHostApp: true,
     });
     activeServers.push(server2);
     const addr2 = await server2.start();
+    const targetUrl2 = `${addr2.url}/__local-browser-target?tag=ticket-restart`;
+    await fetch(`${addr2.url}/api/plane1/browser-ops/open_url`, {
+      method: 'POST',
+      headers: authHeaders(server2, { 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ sessionId: 'sess-ticket-2', url: targetUrl2 }),
+    });
+    const blockedAfterRestart = await fetch(
+      `${addr2.url}/api/plane1/browser-ops/click`,
+      {
+        method: 'POST',
+        headers: authHeaders(server2, { 'Content-Type': 'application/json' }),
+        body: JSON.stringify({
+          sessionId: 'sess-ticket-2',
+          selector: '#delete-prod-btn',
+          requireHumanConfirm: true,
+        }),
+      },
+    );
+    expect(blockedAfterRestart.status).toBe(409);
+    const pendingAfterRestart = (await blockedAfterRestart.json()) as {
+      traceId: string;
+    };
+    const replayedAcrossRestartTicket = signHumanConfirmTicket(sharedSecret, {
+      action: 'browser_irreversible',
+      actionId: pendingAfterRestart.traceId,
+      target: targetUrl2,
+      nonce: validNonce,
+    });
     const replayAfterRestart = await fetch(
       `${addr2.url}/api/plane1/browser-ops/issue_confirmation_receipt`,
       {
         method: 'POST',
         headers: authHeaders(server2, {
           'Content-Type': 'application/json',
-          [PLANE1_HUMAN_CONFIRM_TOKEN_HEADER]: validTicket,
+          [PLANE1_HUMAN_CONFIRM_TOKEN_HEADER]: replayedAcrossRestartTicket,
         }),
         body: JSON.stringify({
-          sessionId: 'sess-ticket',
-          actionId: realActionId,
-          targetUrl,
-          action: 'click',
-          selector: '#delete-prod-btn',
+          sessionId: 'sess-ticket-2',
+          actionId: pendingAfterRestart.traceId,
           humanConfirmed: true,
         }),
       },
@@ -1802,5 +1877,476 @@ describe('Plane1RuntimeServer — Live HTTP/SSE wiring & Red-Team P0/P1 Hardenin
     }
     expect(watchdogFired).toBe(true);
     expect(watchedServer.getAddress()).toBeNull();
+  });
+
+  it('P1-04 Browser Ops: registers click/fill/type pending actions, rejects selector/action tamper with 0 nonce consumption, and binds receipts solely to server pending record', async () => {
+    const sharedSecret = `p1hcsec_${crypto.randomBytes(24).toString('hex')}`;
+    const server = new Plane1RuntimeServer({
+      dataDir: createTempDir('p1-bops-p104-'),
+      quotaCliRunner: deterministicQuotaCliRunner,
+      humanConfirmHmacSecret: sharedSecret,
+      requireSignedHumanTicket: true,
+      serveHostApp: true,
+    });
+    activeServers.push(server);
+    const addr = await server.start();
+    const targetUrl = `${addr.url}/__local-browser-target?tag=p104-bops`;
+
+    await fetch(`${addr.url}/api/plane1/browser-ops/open_url`, {
+      method: 'POST',
+      headers: authHeaders(server, { 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ sessionId: 'sess-p104', url: targetUrl }),
+    });
+
+    // 1. Trigger pending click on #safe-action-btn, attempt tamper with #delete-prod-btn and wrong action
+    const blockedSafeClick = await fetch(
+      `${addr.url}/api/plane1/browser-ops/click`,
+      {
+        method: 'POST',
+        headers: authHeaders(server, { 'Content-Type': 'application/json' }),
+        body: JSON.stringify({
+          sessionId: 'sess-p104',
+          selector: '#safe-action-btn',
+          requireHumanConfirm: true,
+        }),
+      },
+    );
+    expect(blockedSafeClick.status).toBe(409);
+    const safePending = (await blockedSafeClick.json()) as { traceId: string };
+    const safeNonce = 'aa00bb11cc22dd33ee44ff5566778899';
+    const safeTicket = signHumanConfirmTicket(sharedSecret, {
+      action: 'browser_irreversible',
+      actionId: safePending.traceId,
+      target: targetUrl,
+      nonce: safeNonce,
+    });
+
+    // Tampered selector -> 403 AND 0 nonce consumption
+    const tamperSelectorRes = await fetch(
+      `${addr.url}/api/plane1/browser-ops/issue_confirmation_receipt`,
+      {
+        method: 'POST',
+        headers: authHeaders(server, {
+          'Content-Type': 'application/json',
+          [PLANE1_HUMAN_CONFIRM_TOKEN_HEADER]: safeTicket,
+        }),
+        body: JSON.stringify({
+          sessionId: 'sess-p104',
+          actionId: safePending.traceId,
+          selector: '#delete-prod-btn',
+          humanConfirmed: true,
+        }),
+      },
+    );
+    expect(tamperSelectorRes.status).toBe(403);
+    expect(((await tamperSelectorRes.json()) as { code: string }).code).toBe(
+      'ERR_BROWSER_PENDING_ACTION_MISMATCH',
+    );
+    expect(server.consumedConfirmTicketStore.has(safeNonce)).toBe(false);
+
+    // Tampered action -> 403 AND 0 nonce consumption
+    const tamperActionRes = await fetch(
+      `${addr.url}/api/plane1/browser-ops/issue_confirmation_receipt`,
+      {
+        method: 'POST',
+        headers: authHeaders(server, {
+          'Content-Type': 'application/json',
+          [PLANE1_HUMAN_CONFIRM_TOKEN_HEADER]: safeTicket,
+        }),
+        body: JSON.stringify({
+          sessionId: 'sess-p104',
+          actionId: safePending.traceId,
+          action: 'fill',
+          humanConfirmed: true,
+        }),
+      },
+    );
+    expect(tamperActionRes.status).toBe(403);
+    expect(((await tamperActionRes.json()) as { code: string }).code).toBe(
+      'ERR_BROWSER_PENDING_ACTION_MISMATCH',
+    );
+    expect(server.consumedConfirmTicketStore.has(safeNonce)).toBe(false);
+
+    // Valid redemption succeeds ONCE and binds receipt strictly to #safe-action-btn
+    const okClickReceiptRes = await fetch(
+      `${addr.url}/api/plane1/browser-ops/issue_confirmation_receipt`,
+      {
+        method: 'POST',
+        headers: authHeaders(server, {
+          'Content-Type': 'application/json',
+          [PLANE1_HUMAN_CONFIRM_TOKEN_HEADER]: safeTicket,
+        }),
+        body: JSON.stringify({
+          sessionId: 'sess-p104',
+          actionId: safePending.traceId,
+          humanConfirmed: true,
+        }),
+      },
+    );
+    expect(okClickReceiptRes.status).toBe(200);
+    const clickReceiptJson = (await okClickReceiptRes.json()) as {
+      ok: true;
+      receipt: { selector: string; action: string };
+    };
+    expect(clickReceiptJson.receipt.selector).toBe('#safe-action-btn');
+    expect(clickReceiptJson.receipt.action).toBe('click');
+    expect(server.consumedConfirmTicketStore.has(safeNonce)).toBe(true);
+
+    // 2. fill pending confirmation -> registers & confirms cleanly
+    const blockedFill = await fetch(`${addr.url}/api/plane1/browser-ops/fill`, {
+      method: 'POST',
+      headers: authHeaders(server, { 'Content-Type': 'application/json' }),
+      body: JSON.stringify({
+        sessionId: 'sess-p104',
+        selector: '#safe-note-input',
+        value: 'hello-fill',
+        requireHumanConfirm: true,
+      }),
+    });
+    expect(blockedFill.status).toBe(409);
+    const fillPending = (await blockedFill.json()) as { traceId: string };
+    const fillTicket = signHumanConfirmTicket(sharedSecret, {
+      action: 'browser_irreversible',
+      actionId: fillPending.traceId,
+      target: targetUrl,
+    });
+    const fillReceiptRes = await fetch(
+      `${addr.url}/api/plane1/browser-ops/issue_confirmation_receipt`,
+      {
+        method: 'POST',
+        headers: authHeaders(server, {
+          'Content-Type': 'application/json',
+          [PLANE1_HUMAN_CONFIRM_TOKEN_HEADER]: fillTicket,
+        }),
+        body: JSON.stringify({
+          sessionId: 'sess-p104',
+          actionId: fillPending.traceId,
+          humanConfirmed: true,
+        }),
+      },
+    );
+    expect(fillReceiptRes.status).toBe(200);
+    const { receipt: fillReceipt } = (await fillReceiptRes.json()) as {
+      receipt: unknown;
+    };
+    const confirmedFill = await fetch(
+      `${addr.url}/api/plane1/browser-ops/fill`,
+      {
+        method: 'POST',
+        headers: authHeaders(server, { 'Content-Type': 'application/json' }),
+        body: JSON.stringify({
+          sessionId: 'sess-p104',
+          selector: '#safe-note-input',
+          value: 'hello-fill',
+          requireHumanConfirm: true,
+          humanConfirmationReceipt: fillReceipt,
+        }),
+      },
+    );
+    expect(confirmedFill.status).toBe(200);
+
+    // 3. type pending confirmation -> registers & confirms cleanly (fixes Codex P1-04)
+    const blockedType = await fetch(`${addr.url}/api/plane1/browser-ops/type`, {
+      method: 'POST',
+      headers: authHeaders(server, { 'Content-Type': 'application/json' }),
+      body: JSON.stringify({
+        sessionId: 'sess-p104',
+        selector: '#safe-note-input',
+        text: 'hello-type',
+        requireHumanConfirm: true,
+      }),
+    });
+    expect(blockedType.status).toBe(409);
+    const typePending = (await blockedType.json()) as { traceId: string };
+    const previewRes = await fetch(
+      `${addr.url}/api/plane1/browser-ops/sess-p104/preview`,
+      { headers: authHeaders(server) },
+    );
+    expect(previewRes.status).toBe(200);
+    const previewJson = (await previewRes.json()) as {
+      browserOps: {
+        pendingIrreversibleAction: { actionId: string; targetUrl: string } | null;
+      };
+    };
+    expect(previewJson.browserOps.pendingIrreversibleAction?.actionId).toBe(
+      typePending.traceId,
+    );
+    const typeTicket = signHumanConfirmTicket(sharedSecret, {
+      action: 'browser_irreversible',
+      actionId: typePending.traceId,
+      target: targetUrl,
+    });
+    const typeReceiptRes = await fetch(
+      `${addr.url}/api/plane1/browser-ops/issue_confirmation_receipt`,
+      {
+        method: 'POST',
+        headers: authHeaders(server, {
+          'Content-Type': 'application/json',
+          [PLANE1_HUMAN_CONFIRM_TOKEN_HEADER]: typeTicket,
+        }),
+        body: JSON.stringify({
+          sessionId: 'sess-p104',
+          actionId: typePending.traceId,
+          humanConfirmed: true,
+        }),
+      },
+    );
+    expect(typeReceiptRes.status).toBe(200);
+    const { receipt: typeReceipt } = (await typeReceiptRes.json()) as {
+      receipt: unknown;
+    };
+    const confirmedType = await fetch(
+      `${addr.url}/api/plane1/browser-ops/type`,
+      {
+        method: 'POST',
+        headers: authHeaders(server, { 'Content-Type': 'application/json' }),
+        body: JSON.stringify({
+          sessionId: 'sess-p104',
+          selector: '#safe-note-input',
+          text: 'hello-type',
+          requireHumanConfirm: true,
+          humanConfirmationReceipt: typeReceipt,
+        }),
+      },
+    );
+    expect(confirmedType.status).toBe(200);
+  });
+
+  it('P1-04 / P2-08 pr_merge: binds ticket to authoritative worktree repo+PR number with 0 nonce consumption on mismatch and passes --repo to gh', async () => {
+    const sharedSecret = `p1hcsec_${crypto.randomBytes(24).toString('hex')}`;
+    const recordedGhCalls: { command: string; args: readonly string[]; cwd?: string }[] = [];
+    const fakeGhRunner = {
+      async run(command: string, args: readonly string[], options?: { cwd?: string }) {
+        recordedGhCalls.push({ command, args: [...args], cwd: options?.cwd });
+        return { exitCode: 0, stdout: 'Merged pull request #42', stderr: '' };
+      },
+    };
+
+    const dataDir = createTempDir('p1-pr-merge-p104-');
+    const wtAPath = path.join(dataDir, 'wt-repo-a');
+    const wtBPath = path.join(dataDir, 'wt-repo-b');
+    fs.mkdirSync(wtAPath, { recursive: true });
+    fs.mkdirSync(wtBPath, { recursive: true });
+
+    const server = new Plane1RuntimeServer({
+      dataDir,
+      quotaCliRunner: deterministicQuotaCliRunner,
+      humanConfirmHmacSecret: sharedSecret,
+      requireSignedHumanTicket: true,
+      ghProcessRunner: fakeGhRunner,
+      allowManualPrMerge: true,
+      serveHostApp: false,
+    });
+    activeServers.push(server);
+
+    await server.gitRepository.upsertRepo({
+      id: 'repo_a',
+      tenantId: server.tenantId,
+      name: 'repoA',
+      rootPath: wtAPath,
+      gitDir: path.join(wtAPath, '.git'),
+      defaultBranch: 'main',
+      remoteUrl: 'https://github.com/opcorbit/repoA.git',
+      worktreeBaseDir: dataDir,
+      metadata: {},
+    });
+    await server.gitRepository.upsertRepo({
+      id: 'repo_b',
+      tenantId: server.tenantId,
+      name: 'repoB',
+      rootPath: wtBPath,
+      gitDir: path.join(wtBPath, '.git'),
+      defaultBranch: 'main',
+      remoteUrl: 'git@github.com:opcorbit/repoB.git',
+      worktreeBaseDir: dataDir,
+      metadata: {},
+    });
+    await server.gitRepository.createWorktree({
+      id: 'wt_a',
+      tenantId: server.tenantId,
+      repoId: 'repo_a',
+      worktreePath: wtAPath,
+      branchName: 'feat/a',
+      baseRef: 'main',
+      headSha: 'aaaaaaa1',
+      isMainWorktree: false,
+      status: 'active',
+      dirtyCount: 0,
+      aheadCount: 1,
+      behindCount: 0,
+      assignedWorkerId: null,
+      metadata: {},
+    });
+    await server.gitRepository.createWorktree({
+      id: 'wt_b',
+      tenantId: server.tenantId,
+      repoId: 'repo_b',
+      worktreePath: wtBPath,
+      branchName: 'feat/b',
+      baseRef: 'main',
+      headSha: 'bbbbbbb2',
+      isMainWorktree: false,
+      status: 'active',
+      dirtyCount: 0,
+      aheadCount: 1,
+      behindCount: 0,
+      assignedWorkerId: null,
+      metadata: {},
+    });
+
+    const addr = await server.start();
+    const prNonce = 'cc11dd22ee33ff44556677889900aabb';
+    const repoA42Ticket = signHumanConfirmTicket(sharedSecret, {
+      action: 'pr_merge',
+      actionId: 'opcorbit/repoA#42',
+      target: 'opcorbit/repoA#42',
+      nonce: prNonce,
+    });
+
+    // 1. Omitting worktreeId when multiple worktrees exist -> 400 ERR_WORKTREE_REQUIRED, 0 nonce consumption
+    const ambiguousRes = await fetch(`${addr.url}/api/plane1/pr`, {
+      method: 'POST',
+      headers: authHeaders(server, { 'Content-Type': 'application/json' }),
+      body: JSON.stringify({
+        action: 'merge',
+        prRef: 42,
+        actionId: 'opcorbit/repoA#42',
+        humanConfirmed: true,
+        humanConfirmationToken: repoA42Ticket,
+      }),
+    });
+    expect(ambiguousRes.status).toBe(400);
+    expect(((await ambiguousRes.json()) as { code: string }).code).toBe(
+      'ERR_WORKTREE_REQUIRED',
+    );
+    expect(recordedGhCalls.length).toBe(0);
+    expect(server.consumedConfirmTicketStore.has(prNonce)).toBe(false);
+
+    // 2. Cross-repo mismatch: ticket for opcorbit/repoA#42 sent to wt_b (opcorbit/repoB) -> 403, 0 nonce consumption
+    const wrongRepoRes = await fetch(`${addr.url}/api/plane1/pr`, {
+      method: 'POST',
+      headers: authHeaders(server, { 'Content-Type': 'application/json' }),
+      body: JSON.stringify({
+        action: 'merge',
+        worktreeId: 'wt_b',
+        prRef: 42,
+        actionId: 'opcorbit/repoA#42',
+        humanConfirmed: true,
+        humanConfirmationToken: repoA42Ticket,
+      }),
+    });
+    expect(wrongRepoRes.status).toBe(403);
+    expect(((await wrongRepoRes.json()) as { code: string }).code).toBe(
+      'ERR_HUMAN_CONFIRM_TICKET_TARGET_MISMATCH',
+    );
+    expect(recordedGhCalls.length).toBe(0);
+    expect(server.consumedConfirmTicketStore.has(prNonce)).toBe(false);
+
+    // 3. Cross-number mismatch: ticket for opcorbit/repoA#42 sent for PR #99 -> 403, 0 nonce consumption
+    const wrongNumRes = await fetch(`${addr.url}/api/plane1/pr`, {
+      method: 'POST',
+      headers: authHeaders(server, { 'Content-Type': 'application/json' }),
+      body: JSON.stringify({
+        action: 'merge',
+        worktreeId: 'wt_a',
+        prRef: 99,
+        actionId: 'opcorbit/repoA#42',
+        humanConfirmed: true,
+        humanConfirmationToken: repoA42Ticket,
+      }),
+    });
+    expect(wrongNumRes.status).toBe(403);
+    expect(((await wrongNumRes.json()) as { code: string }).code).toBe(
+      'ERR_HUMAN_CONFIRM_TICKET_TARGET_MISMATCH',
+    );
+    expect(recordedGhCalls.length).toBe(0);
+    expect(server.consumedConfirmTicketStore.has(prNonce)).toBe(false);
+
+    // 4. Matching repo + PR number succeeds ONCE and passes explicit --repo opcorbit/repoA to gh
+    const okMergeRes = await fetch(`${addr.url}/api/plane1/pr`, {
+      method: 'POST',
+      headers: authHeaders(server, { 'Content-Type': 'application/json' }),
+      body: JSON.stringify({
+        action: 'merge',
+        worktreeId: 'wt_a',
+        prRef: 'https://github.com/opcorbit/repoA/pull/42',
+        actionId: 'opcorbit/repoA#42',
+        humanConfirmed: true,
+        humanConfirmationToken: repoA42Ticket,
+      }),
+    });
+    expect(okMergeRes.status).toBe(200);
+    expect(server.consumedConfirmTicketStore.has(prNonce)).toBe(true);
+    expect(recordedGhCalls.length).toBe(1);
+    expect(recordedGhCalls[0]!.command).toBe('gh');
+    expect(recordedGhCalls[0]!.args).toEqual([
+      'pr',
+      'merge',
+      '42',
+      '--squash',
+      '--repo',
+      'opcorbit/repoA',
+    ]);
+  });
+
+  it('P1-02 Fail-Closed: rejects BYOK/N1X mode switch when formal executors are not ready and blocks turn dispatch with 0 byosRegistry calls', async () => {
+    const serverDefault = new Plane1RuntimeServer({
+      dataDir: createTempDir('p1-p102-default-'),
+      quotaCliRunner: deterministicQuotaCliRunner,
+      serveHostApp: false,
+    });
+    activeServers.push(serverDefault);
+    const addrDefault = await serverDefault.start();
+
+    for (const targetMode of ['byok', 'n1x_vllm'] as const) {
+      const switchRes = await fetch(`${addrDefault.url}/api/plane1/execution-mode`, {
+        method: 'POST',
+        headers: authHeaders(serverDefault, { 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ executionMode: targetMode }),
+      });
+      expect(switchRes.status).toBe(409);
+      const switchJson = (await switchRes.json()) as {
+        ok: boolean;
+        code: string;
+        executionMode: string;
+      };
+      expect(switchJson.ok).toBe(false);
+      expect(switchJson.code).toBe('ERR_FORMAL_EXECUTOR_UNAVAILABLE');
+      expect(switchJson.executionMode).toBe('byos_internal_self_use');
+      expect(serverDefault.getExecutionMode()).toBe('byos_internal_self_use');
+    }
+
+    // Even if a runtime instance is initialized in byok or n1x_vllm mode, turns MUST NOT fall back to byosRegistry
+    for (const formalMode of ['byok', 'n1x_vllm'] as const) {
+      const formalServer = new Plane1RuntimeServer({
+        dataDir: createTempDir(`p1-p102-${formalMode}-`),
+        quotaCliRunner: deterministicQuotaCliRunner,
+        executionMode: formalMode,
+        serveHostApp: false,
+      });
+      activeServers.push(formalServer);
+      let byosRegistryCalls = 0;
+      const origGet = formalServer.byosRegistry.get.bind(formalServer.byosRegistry);
+      formalServer.byosRegistry.get = ((id) => {
+        byosRegistryCalls += 1;
+        return origGet(id);
+      }) as typeof formalServer.byosRegistry.get;
+      const addrFormal = await formalServer.start();
+
+      const turnRes = await fetch(`${addrFormal.url}/api/plane1/turns`, {
+        method: 'POST',
+        headers: authHeaders(formalServer, { 'Content-Type': 'application/json' }),
+        body: JSON.stringify({
+          botId: 'bot_cos',
+          driverId: 'agy',
+          prompt: 'attempt dispatch under formal mode',
+        }),
+      });
+      expect(turnRes.status).toBe(409);
+      const turnJson = (await turnRes.json()) as { ok: boolean; code: string };
+      expect(turnJson.ok).toBe(false);
+      expect(turnJson.code).toBe('ERR_FORMAL_EXECUTOR_UNAVAILABLE');
+      expect(byosRegistryCalls).toBe(0);
+    }
   });
 });

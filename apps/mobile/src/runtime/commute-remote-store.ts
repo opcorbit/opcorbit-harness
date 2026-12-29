@@ -4,6 +4,7 @@ import {
   type ActionGateDecision,
   type OfflineGuardState,
 } from './offline-guard';
+import { buildTargetRehydrateRequirement } from './inbox-actions';
 import type { MobileSessionSnapshot } from './session-controller';
 import type { InboxApprovalItem, WorkNodeRecord } from '../data/synthetic-fixtures';
 
@@ -298,12 +299,14 @@ function projectSessionToCommuteSnapshot(
  */
 export class CommuteRemoteStore {
   private readonly listeners = new Set<() => void>();
+  private lastSession: MobileSessionSnapshot;
   private snapshot: CommuteRemoteSnapshot;
 
   constructor(
     initialSession: MobileSessionSnapshot,
     initialTab: CommuteTabId = 'needs_you',
   ) {
+    this.lastSession = initialSession;
     this.snapshot = projectSessionToCommuteSnapshot(initialSession, {
       activeTab: initialTab,
       selectedCardId: null,
@@ -328,6 +331,7 @@ export class CommuteRemoteStore {
   }
 
   syncFromSession(session: MobileSessionSnapshot): CommuteRemoteSnapshot {
+    this.lastSession = session;
     this.snapshot = projectSessionToCommuteSnapshot(session, {
       activeTab: this.snapshot.activeTab,
       selectedCardId: this.snapshot.selectedCardId,
@@ -348,17 +352,28 @@ export class CommuteRemoteStore {
   }
 
   getCardApprovalGate(cardId: string): ActionGateDecision {
-    const card = this.snapshot.needsYouCards.find((c) => c.cardId === cardId);
+    const item = this.lastSession.inboxItems.find(
+      (i) =>
+        i.id === cardId ||
+        i.inboxId === cardId ||
+        i.targetDraftId === cardId,
+    );
     const kind =
-      card?.actionKind === 'release'
+      item?.actionKind === 'release'
         ? 'release'
-        : card?.actionKind === 'submit_review'
+        : item?.actionKind === 'submit_review'
           ? 'submit_review'
           : 'approve';
-    return evaluateOfflineGuard(this.snapshot.offlineGuard, kind, {
-      targetId: cardId,
-      expectedVersion: card?.version ?? -1,
-    });
+    const targetReq = item
+      ? buildTargetRehydrateRequirement(item, kind)
+      : null;
+    if (!targetReq) {
+      return evaluateOfflineGuard(this.snapshot.offlineGuard, kind, {
+        targetId: cardId,
+        expectedVersion: -1,
+      });
+    }
+    return evaluateOfflineGuard(this.snapshot.offlineGuard, kind, targetReq);
   }
 
   handleDeepLink(rawUrl: string): ParsedCommuteDeepLink {

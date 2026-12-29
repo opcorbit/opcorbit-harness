@@ -5,12 +5,19 @@ const isCommercialProfile = process.env.OPCORBIT_BUILD_PROFILE === 'commercial';
 const nextConfig: NextConfig = {
   reactStrictMode: true,
   poweredByHeader: false,
-  experimental: {
-    externalDir: true,
-  },
+  pageExtensions: isCommercialProfile
+    ? ['tsx', 'ts', 'jsx', 'js']
+    : ['plane1.tsx', 'plane1.ts', 'tsx', 'ts', 'jsx', 'js'],
   ...(isCommercialProfile
-    ? {}
+    ? {
+        typescript: {
+          tsconfigPath: 'tsconfig.commercial.json',
+        },
+      }
     : {
+        experimental: {
+          externalDir: true,
+        },
         transpilePackages: [
           '@opcorbit/plane1-cockpit-ui',
           '@opcorbit/plane1-cockpit-runtime',

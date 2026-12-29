@@ -107,7 +107,10 @@ export function App() {
   const resolvedTheme = resolveEffectiveTheme(themePreference, systemDark);
   const [reloginModalOpen, setReloginModalOpen] = useState<boolean>(false);
 
-  const [backendUrl, setBackendUrl] = useState<string>(
+  const [backendUrlDraft, setBackendUrlDraft] = useState<string>(
+    ALLOWED_BACKEND_PRESETS[0].url,
+  );
+  const [activeOrigin, setActiveOrigin] = useState<string>(
     ALLOWED_BACKEND_PRESETS[0].url,
   );
   const [backendStatus, setBackendStatus] = useState<{
@@ -120,6 +123,10 @@ export function App() {
     checkedAt: '--:--:--',
   });
   const [backendError, setBackendError] = useState<string | null>(null);
+  const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
+  const [lastFocusRestored, setLastFocusRestored] = useState<string | null>(
+    null,
+  );
 
   const [policyEpoch, setPolicyEpoch] = useState(2);
   const [sessionPolicyEpoch, setSessionPolicyEpoch] = useState(1);
@@ -144,6 +151,8 @@ export function App() {
 
   const reloginReturnFocusRef = useRef<HTMLElement | null>(null);
   const modalPasscodeInputRef = useRef<HTMLInputElement | null>(null);
+  const commandPaletteReturnFocusRef = useRef<HTMLElement | null>(null);
+  const commandPaletteCloseBtnRef = useRef<HTMLButtonElement | null>(null);
   const originGenRef = useRef<number>(1);
   const currentOriginRef = useRef<string>(ALLOWED_BACKEND_PRESETS[0].url);
   const channelGenRef = useRef<number>(1);
@@ -265,16 +274,55 @@ export function App() {
 
   useEffect(() => {
     void checkBackend(
-      backendUrl,
+      activeOrigin,
       sessionState.sessionToken,
       sessionState.origin,
     );
   }, [
-    backendUrl,
+    activeOrigin,
     checkBackend,
     sessionState.sessionToken,
     sessionState.origin,
   ]);
+
+  const openCommandPaletteModal = useCallback(() => {
+    if (typeof document !== 'undefined') {
+      commandPaletteReturnFocusRef.current =
+        document.activeElement as HTMLElement | null;
+    }
+    setCommandPaletteOpen(true);
+    window.setTimeout(() => {
+      commandPaletteCloseBtnRef.current?.focus();
+    }, 0);
+  }, []);
+
+  const closeCommandPaletteModal = useCallback(() => {
+    setCommandPaletteOpen(false);
+    const prev = commandPaletteReturnFocusRef.current;
+    commandPaletteReturnFocusRef.current = null;
+    if (prev && prev.isConnected && typeof prev.focus === 'function') {
+      const label =
+        prev.getAttribute('aria-label') ??
+        prev.textContent?.trim() ??
+        prev.tagName.toLowerCase();
+      window.setTimeout(() => {
+        prev.focus();
+      }, 0);
+      setLastFocusRestored(`Esc 已恢复焦点至：${label}`);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!commandPaletteOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        closeCommandPaletteModal();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [commandPaletteOpen, closeCommandPaletteModal]);
 
   const openReloginModal = useCallback(() => {
     if (typeof document !== 'undefined') {
@@ -320,19 +368,29 @@ export function App() {
   }, [reloginModalOpen, closeReloginModal]);
 
   const handleBackendUrlChange = (nextRaw: string) => {
-    setBackendUrl(nextRaw);
+    setBackendUrlDraft(nextRaw);
     const check = validateBackendUrl(nextRaw);
     if (!check.ok) {
       setBackendError(check.reason);
       return;
     }
+    setBackendError(null);
     if (check.normalized !== currentOriginRef.current) {
       originGenRef.current += 1;
       channelGenRef.current += 1;
       revokeOpRef.current += 1;
       currentOriginRef.current = check.normalized;
+      setActiveOrigin(check.normalized);
       loginAbortRef.current?.abort();
+      loginAbortRef.current = null;
       modeSwitchAbortRef.current?.abort();
+      modeSwitchAbortRef.current = null;
+      healthAbortRef.current?.abort();
+      healthAbortRef.current = null;
+      setLoginPending(false);
+      setRevokePending(false);
+      setSwitchingChannel(false);
+      setPendingMode(null);
       setLoginPasscode('');
       setSessionState(
         createInitialDesktopSessionState(
@@ -349,12 +407,14 @@ export function App() {
 
   const handleDesktopSignIn = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
-    const targetUrlCheck = validateBackendUrl(backendUrl);
+    const targetUrlCheck = validateBackendUrl(backendUrlDraft);
     if (!targetUrlCheck.ok) {
       setAuthBanner(targetUrlCheck.reason);
       return;
     }
     const targetOrigin = targetUrlCheck.normalized;
+    setActiveOrigin(targetOrigin);
+    currentOriginRef.current = targetOrigin;
     const loginGen = originGenRef.current;
     loginAbortRef.current?.abort();
     const abortCtrl = new AbortController();
@@ -420,12 +480,18 @@ export function App() {
     const token = sessionState.sessionToken;
     const tokenOrigin = sessionState.origin;
     const currentSessionPolicyEpoch = sessionPolicyEpoch;
+    const targetOrigin = currentOriginRef.current;
     originGenRef.current += 1;
+    channelGenRef.current += 1;
     revokeOpRef.current += 1;
     loginAbortRef.current?.abort();
     loginAbortRef.current = null;
+    modeSwitchAbortRef.current?.abort();
+    modeSwitchAbortRef.current = null;
     setLoginPending(false);
     setRevokePending(false);
+    setSwitchingChannel(false);
+    setPendingMode(null);
     setSessionState(
       createInitialDesktopSessionState(
         executionMode,
@@ -435,9 +501,9 @@ export function App() {
     );
     setRevokeError(null);
     setAuthBanner('已清除内存 Bearer 会话令牌，当前状态：UNAUTHENTICATED。');
-    if (token && tokenOrigin === backendUrl) {
+    if (token && tokenOrigin === targetOrigin) {
       await signOutDesktopSession({
-        serverUrl: backendUrl,
+        serverUrl: targetOrigin,
         sessionToken: token,
         sessionOrigin: tokenOrigin,
         policyEpoch: currentSessionPolicyEpoch,
@@ -454,7 +520,7 @@ export function App() {
 
     try {
       const result = await executeControlPlaneRevoke({
-        serverUrl: backendUrl,
+        serverUrl: revokeOrigin,
         sessionToken: sessionState.sessionToken,
         sessionOrigin: sessionState.origin,
         tenantId: sessionState.actor?.tenantId ?? SYNTHETIC_TENANT.tenantId,
@@ -476,12 +542,22 @@ export function App() {
         setRevokeError(`${result.errorAlert}（${result.detail}）`);
         if (result.clearClientCache) {
           originGenRef.current += 1;
+          channelGenRef.current += 1;
+          loginAbortRef.current?.abort();
+          loginAbortRef.current = null;
+          modeSwitchAbortRef.current?.abort();
+          modeSwitchAbortRef.current = null;
+          setLoginPending(false);
+          setSwitchingChannel(false);
+          setPendingMode(null);
+          setLoginPasscode('');
           setSessionState((prev) => ({
             ...prev,
             status: 'UNAUTHENTICATED',
             sessionToken: null,
             origin: null,
             sessionId: null,
+            actor: null,
             errorMessage: result.detail,
           }));
           setRevokedCleared(true);
@@ -489,11 +565,30 @@ export function App() {
         return;
       }
 
+      // P1-01: C01 revocation MUST immediately invalidate and wipe in-memory Bearer token,
+      // sessionId, authenticated state, and any in-flight login/channel switches.
+      originGenRef.current += 1;
+      channelGenRef.current += 1;
+      loginAbortRef.current?.abort();
+      loginAbortRef.current = null;
+      modeSwitchAbortRef.current?.abort();
+      modeSwitchAbortRef.current = null;
+      setLoginPending(false);
+      setSwitchingChannel(false);
+      setPendingMode(null);
+      setLoginPasscode('');
       setPolicyEpoch(result.nextPolicyEpoch);
       setReleaseEpoch(result.nextReleaseEpoch);
+      setSessionState(
+        createInitialDesktopSessionState(
+          executionMode,
+          result.nextPolicyEpoch,
+          result.nextReleaseEpoch,
+        ),
+      );
       setRevokedCleared(true);
       setAuthBanner(
-        `控制面撤权已落盘（P${result.nextPolicyEpoch} / E${result.newControlEpoch}，command=${result.commandId}）。`,
+        `控制面撤权已落盘（P${result.nextPolicyEpoch} / E${result.newControlEpoch}，command=${result.commandId}），旧会话与内存 Bearer 令牌已清零，请重新认证。`,
       );
     } finally {
       if (revokeOpRef.current === revokeOpId) {
@@ -505,14 +600,68 @@ export function App() {
   const handleConfirmExecutionMode = async () => {
     if (!pendingMode) return;
     const targetMode = pendingMode;
+    const targetOrigin = currentOriginRef.current;
     const switchGen = ++channelGenRef.current;
     modeSwitchAbortRef.current?.abort();
     const abortCtrl = new AbortController();
     modeSwitchAbortRef.current = abortCtrl;
     setSwitchingChannel(true);
+    setRevokeError(null);
 
     try {
-      // Update Plane 1 local runtime if connected
+      const isControlPlaneAuthenticated =
+        sessionState.status === 'AUTHENTICATED' &&
+        Boolean(sessionState.sessionToken) &&
+        sessionState.origin === targetOrigin;
+
+      // P1-02: Switching to formal BYOK / N1X requires BOTH Wave 0 authoritative re-auth
+      // AND local runtime formal executor readiness. NEVER flip banner before both succeed!
+      if (targetMode !== 'byos_internal_self_use' && !isControlPlaneAuthenticated) {
+        if (channelGenRef.current === switchGen) {
+          setRevokeError(
+            `拒绝切换至 ${targetMode}：须先完成控制面认证并确认正式执行器就绪，当前保持 ${executionMode}（54 字 BYOS 自用提示不变）。`,
+          );
+          setPendingMode(null);
+        }
+        return;
+      }
+
+      // Step 1: Authoritative Wave 0 control plane channel switch (when authenticated)
+      if (isControlPlaneAuthenticated && sessionState.sessionToken) {
+        const result = await switchDesktopExecutionMode({
+          serverUrl: targetOrigin,
+          sessionToken: sessionState.sessionToken,
+          sessionOrigin: sessionState.origin,
+          executionMode: targetMode,
+          policyEpoch: sessionPolicyEpoch,
+          abortSignal: abortCtrl.signal,
+        });
+        if (channelGenRef.current !== switchGen) return;
+        if (!result.ok) {
+          if (result.clearClientCache || result.status === 401) {
+            originGenRef.current += 1;
+            loginAbortRef.current?.abort();
+            loginAbortRef.current = null;
+            setLoginPending(false);
+            setLoginPasscode('');
+            setSessionState(
+              createInitialDesktopSessionState(
+                executionMode,
+                policyEpoch,
+                releaseEpoch,
+              ),
+            );
+            setRevokedCleared(true);
+          }
+          setRevokeError(
+            `切换运行路径被控制面拒绝（保持 ${executionMode}）：${result.message}`,
+          );
+          setPendingMode(null);
+          return;
+        }
+      }
+
+      // Step 2: Local Plane 1 runtime MUST confirm formal executor readiness before UI flips
       if (plane1Bootstrap) {
         const res = await fetch(
           `${plane1Bootstrap.api_base_url}/api/plane1/execution-mode`,
@@ -526,37 +675,39 @@ export function App() {
             signal: abortCtrl.signal,
           },
         );
-        if (res.ok && channelGenRef.current === switchGen) {
-          setExecutionMode(targetMode);
+        if (channelGenRef.current !== switchGen) return;
+        let data: { ok?: boolean; executionMode?: ExecutionMode; message?: string } = {};
+        try {
+          data = (await res.json()) as typeof data;
+        } catch {
+          data = {};
+        }
+        if (!res.ok || data.executionMode !== targetMode) {
+          setRevokeError(
+            data.message ??
+              `本地运行时拒绝切换至 ${targetMode}（HTTP ${res.status}），当前保持 ${executionMode}。`,
+          );
+          setPendingMode(null);
+          return;
+        }
+      } else if (!isControlPlaneAuthenticated) {
+        if (channelGenRef.current === switchGen) {
+          setRevokeError(
+            '切换运行路径失败：本地运行时与控制面均未连通，保持原路径不变。',
+          );
           setPendingMode(null);
         }
+        return;
       }
 
-      // Also synchronize Wave 0 backend channel if authenticated
-      if (
-        sessionState.status === 'AUTHENTICATED' &&
-        sessionState.sessionToken &&
-        sessionState.origin === backendUrl
-      ) {
-        const result = await switchDesktopExecutionMode({
-          serverUrl: backendUrl,
-          sessionToken: sessionState.sessionToken,
-          sessionOrigin: sessionState.origin,
-          executionMode: targetMode,
-          policyEpoch: sessionPolicyEpoch,
-          abortSignal: abortCtrl.signal,
-        });
-        if (channelGenRef.current === switchGen && result.ok) {
-          setExecutionMode(targetMode);
-          setPendingMode(null);
-        }
-      } else if (!plane1Bootstrap && channelGenRef.current === switchGen) {
-        setAuthBanner('切换运行路径失败：本地运行时与控制面均未连通，保持原路径不变。');
+      if (channelGenRef.current === switchGen) {
+        setExecutionMode(targetMode);
         setPendingMode(null);
+        setAuthBanner(`运行路径已切换并完成权威核验：${targetMode}。`);
       }
     } catch {
       if (channelGenRef.current === switchGen) {
-        setAuthBanner('切换运行路径请求中断，保持原路径不变。');
+        setRevokeError('切换运行路径请求中断，保持原路径不变。');
         setPendingMode(null);
       }
     } finally {
@@ -594,15 +745,20 @@ export function App() {
 
   const bootstrapConfig = useMemo<Plane1HostBootstrapConfig | null>(() => {
     if (!plane1Bootstrap) return null;
+    const initialMode: ExecutionMode =
+      plane1Bootstrap.execution_mode === 'byok' ||
+      plane1Bootstrap.execution_mode === 'n1x_vllm'
+        ? plane1Bootstrap.execution_mode
+        : 'byos_internal_self_use';
     return {
       apiBaseUrl: plane1Bootstrap.api_base_url,
-      executionMode,
+      executionMode: initialMode,
       initialBotId: null,
       initialWorktreeId: null,
       initialBrowserSessionId: 'cockpit-browser-main',
       initialBrowserTargetUrl: plane1Bootstrap.browser_target_url,
     };
-  }, [plane1Bootstrap, executionMode]);
+  }, [plane1Bootstrap]);
 
   const extraPaletteCommands = useMemo<CommandPaletteActionItem[]>(
     () => [
@@ -664,11 +820,16 @@ export function App() {
         />
       </div>
 
-      {/* Ultra-Compact Desktop Governance & Guardrail Utility Strip (always visible, outside any collapsible tree) */}
-      <header
-        className="desktop-cockpit-topbar"
-        data-testid="desktop-governance-topbar"
+      {/* P1-03: Dedicated Workspace Container strictly below top-governance-bar */}
+      <div
+        className="desktop-workspace-area"
+        data-testid="desktop-workspace-area"
       >
+        {/* Ultra-Compact Desktop Governance & Guardrail Utility Strip (always visible, outside any collapsible tree) */}
+        <header
+          className="desktop-cockpit-topbar"
+          data-testid="desktop-governance-topbar"
+        >
         <div className="h wrap" style={{ gap: 8 }}>
           <span className="brand" style={{ fontSize: 13 }}>
             OpcOrbit Desktop · Plane 1
@@ -835,9 +996,9 @@ export function App() {
               requestHumanConfirmToken={requestHumanConfirmToken}
               showTopBanner={false}
               theme={resolvedTheme}
-              onThemeChange={(next) => setThemePreference(next)}
+              onThemeChange={setThemePreference}
               extraPaletteCommands={extraPaletteCommands}
-              onExecutionModeObserved={(mode) => setExecutionMode(mode)}
+              onExecutionModeObserved={setExecutionMode}
               onHydrationError={setCockpitHydrationError}
             />
           ) : (
@@ -893,164 +1054,226 @@ export function App() {
         </div>
       </div>
 
-      {/* Wave 0 F04 / F05 Slide-Over Governance Drawer */}
-      {activeDrawer !== 'none' && (
-        <div
-          className="desktop-overlay-backdrop"
-          role="dialog"
-          aria-modal="true"
-          aria-label={
-            activeDrawer === 'f04'
-              ? 'F04 不可变工件纪元校验抽屉'
-              : 'F05 Tauri 最小能力审计抽屉'
-          }
-          data-testid={`desktop-drawer-${activeDrawer}`}
-        >
-          <div className="desktop-overlay-drawer">
-            <div className="desktop-overlay-header">
-              <div>
-                <strong>
-                  {activeDrawer === 'f04'
-                    ? 'F04 不可变工件纪元校验（Wave 0 验真保留）'
-                    : 'F05 Tauri 2 最小能力与 CSP 审计'}
-                </strong>
-                <div style={{ fontSize: 11.5, color: 'var(--mut)' }}>
-                  {activeDrawer === 'f04'
-                    ? f04StatusSummary
-                    : '零 shell/fs 插件 · 最小窗口与命令白名单'}
-                </div>
-              </div>
-              <button
-                type="button"
-                className="btn"
-                onClick={() => setActiveDrawer('none')}
-                data-testid="desktop-close-governance-drawer-btn"
-              >
-                <X size={13} aria-hidden="true" />
-                <span>关闭</span>
-              </button>
-            </div>
-            <div className="desktop-overlay-body">
-              {activeDrawer === 'f04' ? (
-                <F04ArtifactPanel
-                  currentReleaseEpoch={releaseEpoch}
-                  policyEpoch={policyEpoch}
-                  serverUrl={backendUrl}
-                  sessionToken={sessionState.sessionToken}
-                  sessionOrigin={sessionState.origin}
-                  authStatus={sessionState.status}
-                  backendReachable={backendStatus.reachable}
-                  revokedCleared={revokedCleared}
-                  lastFocusRestored={null}
-                  autoRunVerify={autoRunF04}
-                  onOpenCommandPalette={() => setActiveDrawer('none')}
-                  onVerificationUpdate={setF04StatusSummary}
-                  onAuthInvalidated={(reason) => {
-                    originGenRef.current += 1;
-                    setSessionState((prev) => ({
-                      ...prev,
-                      status: 'UNAUTHENTICATED',
-                      sessionToken: null,
-                      origin: null,
-                      sessionId: null,
-                      errorMessage: reason,
-                    }));
-                    setRevokedCleared(true);
-                  }}
-                  onServerEpochAdvance={(nextEpoch) => {
-                    setReleaseEpoch((prev) => Math.max(prev, nextEpoch));
-                  }}
-                />
-              ) : (
-                <F05CapabilitiesPanel
-                  currentReleaseEpoch={releaseEpoch}
-                  autoRunProbes={autoRunF05}
-                />
-              )}
+        {switchingChannel && (
+          <div
+            className="desktop-freeze-overlay"
+            role="status"
+            aria-live="assertive"
+            data-testid="channel-switch-freeze-overlay"
+          >
+            <div className="tile" style={{ padding: '12px 18px' }}>
+              正在核验运行路径切换授权，已暂时冻结消息发送…
             </div>
           </div>
-        </div>
-      )}
+        )}
 
-      {/* Narrow-Window Safe Re-Login Modal (Item 102 C5) */}
-      {reloginModalOpen && (
-        <div
-          className="desktop-overlay-backdrop"
-          role="dialog"
-          aria-modal="true"
-          aria-label="控制面会话重新认证"
-          data-testid="desktop-relogin-modal"
-        >
-          <div className="desktop-modal-card">
-            <div className="desktop-overlay-header">
-              <strong>控制面会话认证 / F04 工件核验绑定</strong>
-              <button
-                type="button"
-                className="btn ghost"
-                onClick={closeReloginModal}
-              >
-                <X size={14} aria-hidden="true" />
-              </button>
-            </div>
-            <form
-              className="stack"
-              style={{ padding: 16 }}
-              onSubmit={(e) => void handleDesktopSignIn(e)}
-            >
-              <label className="stack" style={{ gap: 4 }}>
-                <span className="caps">控制面后端地址（仅允许回环或受控 HTTPS）</span>
-                <input
-                  className="input"
-                  value={backendUrl}
-                  onChange={(e) => handleBackendUrlChange(e.target.value)}
-                />
-                {backendError && (
-                  <small style={{ color: 'var(--bad)' }}>{backendError}</small>
-                )}
-                <small>{backendStatus.statusText}</small>
-              </label>
-
-              <label className="stack" style={{ gap: 4 }}>
-                <span className="caps">操作员 ID</span>
-                <input
-                  className="input"
-                  value={loginActorId}
-                  onChange={(e) => setLoginActorId(e.target.value)}
-                />
-              </label>
-
-              <label className="stack" style={{ gap: 4 }}>
-                <span className="caps">认证口令（仅内存使用，切源自动清空）</span>
-                <input
-                  ref={modalPasscodeInputRef}
-                  type="password"
-                  className="input"
-                  value={loginPasscode}
-                  onChange={(e) => setLoginPasscode(e.target.value)}
-                  placeholder="输入控制面认证口令"
-                />
-              </label>
-
-              <div className="h" style={{ justifyContent: 'flex-end', gap: 8 }}>
+        {/* Wave 0 F04 / F05 Slide-Over Governance Drawer (strictly confined below top-governance-bar) */}
+        {activeDrawer !== 'none' && (
+          <div
+            className="desktop-overlay-backdrop"
+            role="dialog"
+            aria-modal="true"
+            aria-label={
+              activeDrawer === 'f04'
+                ? 'F04 不可变工件纪元校验抽屉'
+                : 'F05 Tauri 最小能力审计抽屉'
+            }
+            data-testid={`desktop-drawer-${activeDrawer}`}
+          >
+            <div className="desktop-overlay-drawer">
+              <div className="desktop-overlay-header">
+                <div>
+                  <strong>
+                    {activeDrawer === 'f04'
+                      ? 'F04 不可变工件纪元校验（Wave 0 验真保留）'
+                      : 'F05 Tauri 2 最小能力与 CSP 审计'}
+                  </strong>
+                  <div style={{ fontSize: 11.5, color: 'var(--mut)' }}>
+                    {activeDrawer === 'f04'
+                      ? f04StatusSummary
+                      : '零 shell/fs 插件 · 最小窗口与命令白名单'}
+                  </div>
+                </div>
                 <button
                   type="button"
                   className="btn"
-                  onClick={closeReloginModal}
+                  onClick={() => setActiveDrawer('none')}
+                  data-testid="desktop-close-governance-drawer-btn"
                 >
-                  取消
-                </button>
-                <button
-                  type="submit"
-                  className="btn primary"
-                  disabled={loginPending}
-                >
-                  {loginPending ? '认证中…' : '签名认证'}
+                  <X size={13} aria-hidden="true" />
+                  <span>关闭</span>
                 </button>
               </div>
-            </form>
+              <div className="desktop-overlay-body">
+                {activeDrawer === 'f04' ? (
+                  <F04ArtifactPanel
+                    currentReleaseEpoch={releaseEpoch}
+                    policyEpoch={policyEpoch}
+                    serverUrl={activeOrigin}
+                    sessionToken={sessionState.sessionToken}
+                    sessionOrigin={sessionState.origin}
+                    authStatus={sessionState.status}
+                    backendReachable={backendStatus.reachable}
+                    revokedCleared={revokedCleared}
+                    lastFocusRestored={lastFocusRestored}
+                    autoRunVerify={autoRunF04}
+                    onOpenCommandPalette={openCommandPaletteModal}
+                    onVerificationUpdate={setF04StatusSummary}
+                    onAuthInvalidated={(reason) => {
+                      originGenRef.current += 1;
+                      setSessionState((prev) => ({
+                        ...prev,
+                        status: 'UNAUTHENTICATED',
+                        sessionToken: null,
+                        origin: null,
+                        sessionId: null,
+                        actor: null,
+                        errorMessage: reason,
+                      }));
+                      setRevokedCleared(true);
+                    }}
+                    onServerEpochAdvance={(nextEpoch) => {
+                      setReleaseEpoch((prev) => Math.max(prev, nextEpoch));
+                    }}
+                  />
+                ) : (
+                  <F05CapabilitiesPanel
+                    currentReleaseEpoch={releaseEpoch}
+                    autoRunProbes={autoRunF05}
+                  />
+                )}
+              </div>
+            </div>
           </div>
-        </div>
-      )}
+        )}
+
+        {/* P2-04: Accessible Desktop Quick Command Palette Modal (preserves mounted F04 drawer & restores focus on Esc) */}
+        {commandPaletteOpen && (
+          <div
+            className="desktop-overlay-backdrop desktop-modal-backdrop"
+            role="dialog"
+            aria-modal="true"
+            aria-label="桌面快捷命令面板（Cmd+K）"
+            data-testid="desktop-command-palette-modal"
+          >
+            <div className="desktop-modal-card">
+              <div className="desktop-overlay-header">
+                <strong>快捷命令面板（按 Esc 恢复原焦点）</strong>
+                <button
+                  ref={commandPaletteCloseBtnRef}
+                  type="button"
+                  className="btn ghost"
+                  onClick={closeCommandPaletteModal}
+                  data-testid="desktop-command-palette-close-btn"
+                >
+                  <X size={14} aria-hidden="true" />
+                </button>
+              </div>
+              <div className="stack" style={{ padding: 14, gap: 8 }}>
+                {extraPaletteCommands.map((cmd) => (
+                  <button
+                    key={cmd.id}
+                    type="button"
+                    className="btn"
+                    style={{ justifyContent: 'space-between', width: '100%' }}
+                    onClick={() => {
+                      closeCommandPaletteModal();
+                      cmd.onRun();
+                    }}
+                  >
+                    <span>{cmd.label}</span>
+                    {cmd.description && (
+                      <small style={{ color: 'var(--mut)' }}>{cmd.description}</small>
+                    )}
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Narrow-Window Safe Re-Login Modal (Item 102 C5) */}
+        {reloginModalOpen && (
+          <div
+            className="desktop-overlay-backdrop desktop-modal-backdrop"
+            role="dialog"
+            aria-modal="true"
+            aria-label="控制面会话重新认证"
+            data-testid="desktop-relogin-modal"
+          >
+            <div className="desktop-modal-card">
+              <div className="desktop-overlay-header">
+                <strong>控制面会话认证 / F04 工件核验绑定</strong>
+                <button
+                  type="button"
+                  className="btn ghost"
+                  onClick={closeReloginModal}
+                >
+                  <X size={14} aria-hidden="true" />
+                </button>
+              </div>
+              <form
+                className="stack"
+                style={{ padding: 16 }}
+                onSubmit={(e) => void handleDesktopSignIn(e)}
+              >
+                <label className="stack" style={{ gap: 4 }}>
+                  <span className="caps">
+                    控制面后端地址（原生 CSP 仅允许本机回环 http://127.0.0.1 / http://localhost）
+                  </span>
+                  <input
+                    className="input"
+                    value={backendUrlDraft}
+                    onChange={(e) => handleBackendUrlChange(e.target.value)}
+                  />
+                  {backendError && (
+                    <small style={{ color: 'var(--bad)' }}>{backendError}</small>
+                  )}
+                  <small>{backendStatus.statusText}</small>
+                </label>
+
+                <label className="stack" style={{ gap: 4 }}>
+                  <span className="caps">操作员 ID</span>
+                  <input
+                    className="input"
+                    value={loginActorId}
+                    onChange={(e) => setLoginActorId(e.target.value)}
+                  />
+                </label>
+
+                <label className="stack" style={{ gap: 4 }}>
+                  <span className="caps">认证口令（仅内存使用，切源自动清空）</span>
+                  <input
+                    ref={modalPasscodeInputRef}
+                    type="password"
+                    className="input"
+                    value={loginPasscode}
+                    onChange={(e) => setLoginPasscode(e.target.value)}
+                    placeholder="输入控制面认证口令"
+                  />
+                </label>
+
+                <div className="h" style={{ justifyContent: 'flex-end', gap: 8 }}>
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={closeReloginModal}
+                  >
+                    取消
+                  </button>
+                  <button
+                    type="submit"
+                    className="btn primary"
+                    disabled={loginPending}
+                  >
+                    {loginPending ? '认证中…' : '签名认证'}
+                  </button>
+                </div>
+              </form>
+            </div>
+          </div>
+        )}
+      </div>
     </div>
   );
 }

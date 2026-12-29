@@ -9,7 +9,7 @@
 
 'use client';
 
-import { useEffect, useState, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import {
   Plane1CockpitShell,
   type CockpitThemeMode,
@@ -81,25 +81,29 @@ export function Plane1ThinHostApp({
     useState<CockpitThemeMode>(initialTheme);
 
   const activeTheme = controlledTheme ?? internalTheme;
+  const onExecutionModeObservedRef = useRef(onExecutionModeObserved);
+  onExecutionModeObservedRef.current = onExecutionModeObserved;
+  const onHydrationErrorRef = useRef(onHydrationError);
+  onHydrationErrorRef.current = onHydrationError;
 
   useEffect(() => {
     const unsubscribe = adapter.subscribe((next) => {
       setState(next);
-      onExecutionModeObserved?.(next.executionMode);
+      onExecutionModeObservedRef.current?.(next.executionMode);
     });
     void adapter
       .hydrateAll()
       .then((hydrated) => {
-        onHydrationError?.(null);
-        onExecutionModeObserved?.(hydrated.executionMode);
+        onHydrationErrorRef.current?.(null);
+        onExecutionModeObservedRef.current?.(hydrated.executionMode);
       })
       .catch((err: unknown) => {
         const msg =
           err instanceof Error ? err.message : '无法连接 Plane 1 本地运行时';
-        onHydrationError?.(msg);
+        onHydrationErrorRef.current?.(msg);
       });
     return unsubscribe;
-  }, [adapter, onExecutionModeObserved, onHydrationError]);
+  }, [adapter]);
 
   const toggleTheme = () => {
     const next: CockpitThemeMode = activeTheme === 'dark' ? 'light' : 'dark';

@@ -57,15 +57,15 @@ export default function WorkboardScreen() {
       >
         <View style={{ flex: 1 }}>
           <Text style={[styles.title, { color: palette.fg }]}>
-            跑着的任务 · 后台执行状态
+            跑着的任务 · 演示工作节点
           </Text>
           <Text style={[styles.sub, { color: palette.mut }]}>
-            单活槽位 S1 · 活跃 {commuteSnapshot.runningCount} 项 · 触控 ≥44pt / 正文 ≥16pt
+            静态演示工作节点（未接实时任务流）· 触控 ≥44pt / 正文 ≥16pt
           </Text>
         </View>
         <Badge
-          label={revokedNotice ? '运行 0' : `活跃 ${commuteSnapshot.runningCount}`}
-          tone={revokedNotice ? 'neutral' : 'primary'}
+          label={revokedNotice ? '已撤权清屏' : `演示 ${workNodes.length} 项`}
+          tone="neutral"
         />
       </View>
 
@@ -77,7 +77,7 @@ export default function WorkboardScreen() {
           <>
             <View style={styles.quickBar}>
               <ActionButton
-                label="从服务端重读任务状态"
+                label="重读会话与待办版本"
                 variant="secondary"
                 onPress={() => {
                   void rehydrateFromServer();
@@ -92,8 +92,8 @@ export default function WorkboardScreen() {
               />
             </View>
             <Card
-              title="版本与预算总览（SYNTH-ALPHA）"
-              subtitle="所有写操作受 If-Match 与租约围栏保护"
+              title="版本与预算总览（静态演示数据 · SYNTH-ALPHA）"
+              subtitle="下方工作节点为静态演示样例；上方按钮仅重读服务端会话、目标快照与待拍板队列"
             >
               <DetailRow
                 label="workRev / planRev / graphRev"

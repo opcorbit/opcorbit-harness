@@ -118,49 +118,26 @@ export function isTauriRuntime(): boolean {
   );
 }
 
-function getApprovedLanHosts(): string[] {
-  const metaEnv =
-    typeof import.meta !== 'undefined'
-      ? (import.meta as { env?: Record<string, string | undefined> }).env
-      : undefined;
-  const raw =
-    metaEnv?.VITE_APPROVED_LAN_HOSTS ??
-    (typeof process !== 'undefined' ? process.env.VITE_APPROVED_LAN_HOSTS : undefined);
-  if (!raw) return [];
-  return raw
-    .split(',')
-    .map((h) => h.trim().toLowerCase())
-    .filter((h) => h.length > 0);
-}
-
 /**
- * F05 backend endpoint allowlist check: only permit loopback or explicit private LAN/HTTPS targets.
+ * F05 backend endpoint allowlist check: strictly aligned with converged loopback-only CSP
+ * (`connect-src 'self' http://127.0.0.1:* http://localhost:*`).
  */
 export function validateBackendUrl(
   rawUrl: string,
-  approvedLanHosts?: string[],
 ): { ok: true; normalized: string } | { ok: false; reason: string } {
   try {
     const parsed = new URL(rawUrl.trim());
     const host = parsed.hostname.toLowerCase();
     const isLoopback = host === '127.0.0.1' || host === 'localhost';
-    const configuredHosts = (approvedLanHosts ?? getApprovedLanHosts()).map((h) =>
-      h.trim().toLowerCase(),
-    );
-    const isApprovedLan =
-      configuredHosts.includes(host) || host.endsWith('.lan.internal');
     if (parsed.protocol === 'http:' && isLoopback) {
-      return { ok: true, normalized: parsed.origin };
-    }
-    if (parsed.protocol === 'https:' && (isLoopback || isApprovedLan)) {
       return { ok: true, normalized: parsed.origin };
     }
     return {
       ok: false,
-      reason: `F05 拒绝未授权后端来源：${parsed.origin}（仅允许本机回环 http(s)://127.0.0.1|localhost 或受控 HTTPS 来源）`,
+      reason: `F05 拒绝未授权后端来源：${parsed.origin}（原生 CSP 仅允许本机回环 http://127.0.0.1:<port> 或 http://localhost:<port>）`,
     };
   } catch {
-    return { ok: false, reason: '后端 URL 格式无效，请填写合法的 http(s):// 地址' };
+    return { ok: false, reason: '后端 URL 格式无效，请填写合法的本机回环 http://127.0.0.1:<port> 或 http://localhost:<port> 地址' };
   }
 }
 

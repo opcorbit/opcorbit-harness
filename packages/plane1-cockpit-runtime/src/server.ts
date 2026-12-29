@@ -298,6 +298,13 @@ export interface Plane1RuntimeServerOptions {
   readonly gitAllowedBaseDirs?: readonly string[];
   readonly gitProcessRunner?: ProcessRunner;
   readonly ghProcessRunner?: ProcessRunner;
+  /** Optional explicit manual PR merge gate (strictly defaults to disabled / allowManualMerge=false). */
+  readonly allowManualPrMerge?: boolean;
+  /** Optional readiness flags for formal executors (BYOK / N1X). Defaults strictly to false (fail-closed). */
+  readonly formalExecutorReady?: {
+    readonly byok?: boolean;
+    readonly n1x_vllm?: boolean;
+  };
   /** Optional custom browser-ops policy / engine options. */
   readonly browserOpsPolicy?: Omit<BrowserOpsPolicyConfig, 'consumedReceiptStore'>;
   readonly browserOpsHeadless?: boolean;
@@ -345,6 +352,75 @@ function isLoopbackHost(host: string): boolean {
     normalized === 'localhost' ||
     normalized === '::1'
   );
+}
+
+const GITHUB_SLUG_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+const GITHUB_PR_URL_RE =
+  /^https:\/\/github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/pull\/(\d+)\/?$/;
+
+function extractGitHubRepoSlugFromRemoteUrl(remoteUrl: string | null | undefined): string | null {
+  if (!remoteUrl || typeof remoteUrl !== 'string') return null;
+  const trimmed = remoteUrl.trim();
+  if (!trimmed) return null;
+  // https://github.com/owner/repo(.git)
+  const httpsMatch = /^https?:\/\/github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+?)(?:\.git)?\/?$/i.exec(
+    trimmed,
+  );
+  if (httpsMatch?.[1] && GITHUB_SLUG_RE.test(httpsMatch[1])) {
+    return httpsMatch[1];
+  }
+  // git@github.com:owner/repo(.git) or ssh://git@github.com/owner/repo(.git)
+  const sshMatch =
+    /^(?:git@github\.com:|ssh:\/\/git@github\.com\/)([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+?)(?:\.git)?\/?$/i.exec(
+      trimmed,
+    );
+  if (sshMatch?.[1] && GITHUB_SLUG_RE.test(sshMatch[1])) {
+    return sshMatch[1];
+  }
+  return null;
+}
+
+function parsePrRefForMerge(rawPrRef: unknown):
+  | { readonly ok: true; readonly prNumber: number; readonly urlRepoSlug: string | null }
+  | { readonly ok: false; readonly message: string } {
+  if (typeof rawPrRef === 'number') {
+    if (!Number.isInteger(rawPrRef) || rawPrRef <= 0) {
+      return { ok: false, message: 'PR number must be a positive integer.' };
+    }
+    return { ok: true, prNumber: rawPrRef, urlRepoSlug: null };
+  }
+  if (typeof rawPrRef !== 'string' || rawPrRef.trim().length === 0) {
+    return { ok: false, message: 'prRef is required for PR merge.' };
+  }
+  const trimmed = rawPrRef.trim();
+  if (/^\d+$/.test(trimmed)) {
+    const parsed = Number.parseInt(trimmed, 10);
+    if (!Number.isInteger(parsed) || parsed <= 0) {
+      return { ok: false, message: 'PR number must be a positive integer.' };
+    }
+    return { ok: true, prNumber: parsed, urlRepoSlug: null };
+  }
+  const urlMatch = GITHUB_PR_URL_RE.exec(trimmed);
+  if (urlMatch?.[1] && urlMatch[2]) {
+    const parsed = Number.parseInt(urlMatch[2], 10);
+    if (!Number.isInteger(parsed) || parsed <= 0) {
+      return { ok: false, message: 'PR URL number must be a positive integer.' };
+    }
+    return { ok: true, prNumber: parsed, urlRepoSlug: urlMatch[1] };
+  }
+  const slugRefMatch = /^([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)#(\d+)$/.exec(trimmed);
+  if (slugRefMatch?.[1] && slugRefMatch[2]) {
+    const parsed = Number.parseInt(slugRefMatch[2], 10);
+    if (!Number.isInteger(parsed) || parsed <= 0) {
+      return { ok: false, message: 'PR slug reference number must be positive.' };
+    }
+    return { ok: true, prNumber: parsed, urlRepoSlug: slugRefMatch[1] };
+  }
+  return {
+    ok: false,
+    message:
+      'prRef for PR merge must be a positive PR number, owner/repo#number, or https://github.com/owner/repo/pull/number URL.',
+  };
 }
 
 function resolveProviderFamily(
@@ -440,6 +516,10 @@ export class Plane1RuntimeServer {
   readonly commuteStore: CommuteRemoteStore;
 
   private executionMode: ExecutionMode;
+  private readonly formalExecutorReady: {
+    readonly byok: boolean;
+    readonly n1x_vllm: boolean;
+  };
   private server: Server | null = null;
   private boundAddress: Plane1RuntimeServerAddress | null = null;
   private readonly parentPid: number | null;
@@ -488,6 +568,10 @@ export class Plane1RuntimeServer {
     }
     this.requestedPort = options.port ?? 0;
     this.executionMode = options.executionMode ?? 'byos_internal_self_use';
+    this.formalExecutorReady = {
+      byok: options.formalExecutorReady?.byok === true,
+      n1x_vllm: options.formalExecutorReady?.n1x_vllm === true,
+    };
     this.sessionToken =
       options.sessionToken ?? `p1tok_${crypto.randomBytes(24).toString('hex')}`;
     this.humanConfirmToken =
@@ -623,6 +707,11 @@ export class Plane1RuntimeServer {
     this.ghPrService = new GhPrService({
       repository: this.gitRepository,
       runner: options.ghProcessRunner ?? options.gitProcessRunner,
+      allowManualMerge: options.allowManualPrMerge === true,
+      verifyHumanConfirmationToken:
+        options.allowManualPrMerge === true
+          ? async (token) => token.trim().length > 0
+          : undefined,
     });
 
     // 4. Guarded Browser Ops Engine with persistent FileBackedConsumedReceiptStore
@@ -1240,6 +1329,7 @@ export class Plane1RuntimeServer {
       readonly expectedAction: HumanConfirmActionKind;
       readonly expectedActionId: string;
       readonly expectedTarget: string;
+      readonly expectedTargetAliases?: readonly string[];
     },
   ): { ok: true } | { ok: false; code: string; message: string } {
     const rawHeader = req.headers[PLANE1_HUMAN_CONFIRM_TOKEN_HEADER];
@@ -1286,6 +1376,7 @@ export class Plane1RuntimeServer {
         expectedAction: params.expectedAction,
         expectedActionId: params.expectedActionId,
         expectedTarget: params.expectedTarget,
+        expectedTargetAliases: params.expectedTargetAliases,
         consumedStore: this.consumedConfirmTicketStore,
       });
       if (!ticketResult.ok) {
@@ -1472,6 +1563,7 @@ export class Plane1RuntimeServer {
     <p>Time: <code id="target-ts">${new Date().toISOString()}</code></p>
     <button id="safe-action-btn" type="button" style="padding:8px 14px;border-radius:6px;border:1px solid #18181b;background:#18181b;color:#fff;">Inspect Status</button>
     <button id="delete-prod-btn" type="button" style="margin-left:8px;padding:8px 14px;border-radius:6px;border:1px solid #b91c1c;background:#dc2626;color:#fff;">Delete Production</button>
+    <input id="safe-note-input" type="text" placeholder="Operator note" style="display:block;margin-top:12px;padding:6px 10px;border:1px solid #cbd5e1;border-radius:6px;width:260px;" />
   </main>
 </body>
 </html>`;
@@ -2005,6 +2097,18 @@ export class Plane1RuntimeServer {
         ok: false,
         code: 'ERR_TURN_INVALID_PAYLOAD',
         message: 'botId and non-empty prompt are required.',
+      });
+      return;
+    }
+
+    // P1-02 Fail-Closed: byosRegistry may ONLY execute under byos_internal_self_use.
+    // Formal BYOK / N1X modes MUST NEVER fall back to BYOS subscription drivers.
+    if (this.executionMode !== 'byos_internal_self_use') {
+      this.sendJson(res, 409, {
+        ok: false,
+        code: 'ERR_FORMAL_EXECUTOR_UNAVAILABLE',
+        executionMode: this.executionMode,
+        message: `Execution mode "${this.executionMode}" cannot dispatch via local BYOS subscription drivers; configure and enable a formal ${this.executionMode} executor first.`,
       });
       return;
     }
@@ -2578,7 +2682,16 @@ export class Plane1RuntimeServer {
     }>(req);
 
     const action = body.action ?? 'create';
-    const { worktrees: allWorktrees } = await this.listAllTenantWorktrees();
+    const { repos, worktrees: allWorktrees } = await this.listAllTenantWorktrees();
+    if (action === 'merge' && !body.worktreeId && allWorktrees.length !== 1) {
+      this.sendJson(res, 400, {
+        ok: false,
+        code: 'ERR_WORKTREE_REQUIRED',
+        message:
+          'worktreeId is required for PR merge whenever the repository scope cannot be uniquely determined.',
+      });
+      return;
+    }
     const target = body.worktreeId
       ? allWorktrees.find((w) => w.id === body.worktreeId)
       : allWorktrees[0];
@@ -2593,31 +2706,107 @@ export class Plane1RuntimeServer {
 
     try {
       if (action === 'merge') {
-        // P1-4 + P1-1: NEVER synthesize a fallback token on the server!
-        // Require explicit humanConfirmed=true AND a verified external credential (or single-use action-bound HMAC ticket).
+        // P1-4 + P1-1 + P2-08: NEVER synthesize a fallback token on the server!
+        // Step 1: Pure syntax/header-body consistency check BEFORE repo resolution & nonce consumption.
         const rawExternalToken =
           typeof body.humanConfirmationToken === 'string'
             ? body.humanConfirmationToken.trim()
             : '';
+        const rawHeaderToken = req.headers[PLANE1_HUMAN_CONFIRM_TOKEN_HEADER];
+        const headerToken =
+          typeof rawHeaderToken === 'string' && rawHeaderToken.trim().length > 0
+            ? rawHeaderToken.trim()
+            : null;
+        if (
+          body.humanConfirmed !== true ||
+          rawExternalToken.length === 0 ||
+          Array.isArray(rawHeaderToken) ||
+          (headerToken !== null &&
+            !constantTimeStringEqual(headerToken, rawExternalToken))
+        ) {
+          this.sendJson(res, 403, {
+            ok: false,
+            code: 'ERR_HUMAN_CONFIRMATION_REQUIRED',
+            message:
+              'PR merge requires explicit humanConfirmed=true and a valid matching external humanConfirmationToken (auto-merge and server-synthesized tokens are forbidden).',
+          });
+          return;
+        }
+        // Reject forged static credentials BEFORE repo lookup (0 nonce consumption)
+        if (!rawExternalToken.startsWith(HUMAN_CONFIRM_TICKET_PREFIX)) {
+          if (this.requireSignedHumanTicket) {
+            this.sendJson(res, 403, {
+              ok: false,
+              code: 'ERR_SIGNED_HUMAN_TICKET_REQUIRED',
+              message:
+                'Static human confirmation tokens are forbidden; a single-use short-TTL action-bound p1tkt.v1 HMAC ticket from OS native confirmation is required.',
+            });
+            return;
+          }
+          if (!constantTimeStringEqual(rawExternalToken, this.humanConfirmToken)) {
+            this.sendJson(res, 403, {
+              ok: false,
+              code: 'ERR_HUMAN_CONFIRMATION_REQUIRED',
+              message: 'Invalid human confirmation credential.',
+            });
+            return;
+          }
+        }
+
+        // Step 2: Resolve authoritative repository slug & PR number BEFORE verifying/consuming ticket nonce.
+        const parsedPr = parsePrRefForMerge(body.prRef);
+        if (!parsedPr.ok) {
+          this.sendJson(res, 400, {
+            ok: false,
+            code: 'ERR_PR_REF_INVALID',
+            message: parsedPr.message,
+          });
+          return;
+        }
+        const repoRecord = repos.find((r) => r.id === target.repoId);
+        const metadataSlug =
+          typeof repoRecord?.metadata?.repoSlug === 'string' &&
+          GITHUB_SLUG_RE.test(repoRecord.metadata.repoSlug.trim())
+            ? repoRecord.metadata.repoSlug.trim()
+            : null;
+        const authoritativeRepoSlug =
+          extractGitHubRepoSlugFromRemoteUrl(repoRecord?.remoteUrl) ??
+          metadataSlug;
+        if (!authoritativeRepoSlug) {
+          this.sendJson(res, 422, {
+            ok: false,
+            code: 'ERR_PR_REPO_UNRESOLVED',
+            message:
+              'Unable to resolve authoritative GitHub owner/repo slug for the selected worktree; refusing PR merge.',
+          });
+          return;
+        }
+        if (
+          parsedPr.urlRepoSlug &&
+          parsedPr.urlRepoSlug.toLowerCase() !==
+            authoritativeRepoSlug.toLowerCase()
+        ) {
+          this.sendJson(res, 403, {
+            ok: false,
+            code: 'ERR_HUMAN_CONFIRM_TICKET_TARGET_MISMATCH',
+            message: `PR reference repository "${parsedPr.urlRepoSlug}" does not match selected worktree repository "${authoritativeRepoSlug}".`,
+          });
+          return;
+        }
+
+        const canonicalPrTarget = `${authoritativeRepoSlug}#${parsedPr.prNumber}`;
+        const canonicalPrUrl = `https://github.com/${authoritativeRepoSlug}/pull/${parsedPr.prNumber}`;
         const expectedActionId =
           typeof body.actionId === 'string' && body.actionId.trim().length > 0
             ? body.actionId.trim()
-            : String(body.prRef ?? '').trim();
-        const expectedTarget = String(body.prRef ?? '').trim();
-        const verifyRes =
-          body.humanConfirmed === true && rawExternalToken.length > 0
-            ? this.verifyHumanConfirmCredential(req, {
-                bodyToken: rawExternalToken,
-                expectedAction: 'pr_merge',
-                expectedActionId,
-                expectedTarget,
-              })
-            : {
-                ok: false as const,
-                code: 'ERR_HUMAN_CONFIRMATION_REQUIRED',
-                message:
-                  'PR merge requires explicit humanConfirmed=true and a valid external humanConfirmationToken (auto-merge and server-synthesized tokens are forbidden).',
-              };
+            : canonicalPrTarget;
+        const verifyRes = this.verifyHumanConfirmCredential(req, {
+          bodyToken: rawExternalToken,
+          expectedAction: 'pr_merge',
+          expectedActionId,
+          expectedTarget: canonicalPrTarget,
+          expectedTargetAliases: [canonicalPrUrl],
+        });
         if (!verifyRes.ok) {
           this.sendJson(res, 403, {
             ok: false,
@@ -2632,7 +2821,8 @@ export class Plane1RuntimeServer {
         }
         const merged = await this.ghPrService.mergePr({
           cwd: target.worktreePath,
-          prRef: body.prRef ?? '',
+          prRef: parsedPr.prNumber,
+          repoSlug: authoritativeRepoSlug,
           mergeMethod: 'squash',
           confirmedBy: this.defaultActorId,
           humanConfirmationToken: rawExternalToken,
@@ -2727,52 +2917,97 @@ export class Plane1RuntimeServer {
 
     try {
       if (action === 'issue_confirmation_receipt') {
+        // P1-04: Server-side pending confirmation record is the SOLE source of truth.
+        // Reject missing/incomplete/mismatched context BEFORE verifying/consuming ticket nonce!
         const pendingRecord = this.pendingBrowserConfirmations.get(sessionId);
+        if (!pendingRecord) {
+          this.sendJson(res, 404, {
+            ok: false,
+            code: 'ERR_BROWSER_PENDING_ACTION_NOT_FOUND',
+            message: `No pending irreversible browser confirmation found for session "${sessionId}".`,
+          });
+          return;
+        }
+
+        const authoritativeActionId = pendingRecord.pending.traceId?.trim() ?? '';
+        const authoritativeTargetUrl = pendingRecord.pending.targetUrl?.trim() ?? '';
+        const authoritativeAction = pendingRecord.pending.action;
+        const authoritativeSelector = pendingRecord.pending.selector?.trim() ?? '';
+        if (
+          !authoritativeActionId ||
+          !authoritativeTargetUrl ||
+          !authoritativeAction ||
+          !authoritativeSelector
+        ) {
+          this.sendJson(res, 409, {
+            ok: false,
+            code: 'ERR_CONFIRMATION_CONTEXT_MISSING',
+            message: 'Pending irreversible browser action context is incomplete.',
+          });
+          return;
+        }
+
         const bodyActionId =
           typeof body.actionId === 'string' && body.actionId.trim().length > 0
             ? body.actionId.trim()
             : null;
-        if (
-          pendingRecord &&
-          bodyActionId &&
-          bodyActionId !== pendingRecord.pending.traceId
-        ) {
+        if (bodyActionId && bodyActionId !== authoritativeActionId) {
           this.sendJson(res, 403, {
             ok: false,
             code: 'ERR_HUMAN_CONFIRM_TICKET_ACTION_ID_MISMATCH',
-            message: `Requested actionId "${bodyActionId}" does not match pending browser confirmation "${pendingRecord.pending.traceId}".`,
+            message: `Requested actionId "${bodyActionId}" does not match pending browser confirmation "${authoritativeActionId}".`,
           });
           return;
         }
-        const expectedActionId =
-          pendingRecord?.pending.traceId ?? bodyActionId ?? sessionId;
+
         const bodyTargetUrl =
           typeof body.targetUrl === 'string' && body.targetUrl.trim().length > 0
             ? body.targetUrl.trim()
             : null;
-        if (
-          pendingRecord &&
-          bodyTargetUrl &&
-          bodyTargetUrl !== pendingRecord.pending.targetUrl
-        ) {
+        if (bodyTargetUrl && bodyTargetUrl !== authoritativeTargetUrl) {
           this.sendJson(res, 403, {
             ok: false,
             code: 'ERR_HUMAN_CONFIRM_TICKET_TARGET_MISMATCH',
-            message: `Requested targetUrl "${bodyTargetUrl}" does not match pending browser confirmation target "${pendingRecord.pending.targetUrl}".`,
+            message: `Requested targetUrl "${bodyTargetUrl}" does not match pending browser confirmation target "${authoritativeTargetUrl}".`,
           });
           return;
         }
-        const targetUrl = bodyTargetUrl ?? pendingRecord?.pending.targetUrl;
 
-        // P0-1 + P1-1 + P2-High: Independent human confirmation credential or single-use 60s
+        const bodyAction =
+          typeof body.action === 'string' && body.action.trim().length > 0
+            ? body.action.trim()
+            : null;
+        if (bodyAction && bodyAction !== authoritativeAction) {
+          this.sendJson(res, 403, {
+            ok: false,
+            code: 'ERR_BROWSER_PENDING_ACTION_MISMATCH',
+            message: `Requested action "${bodyAction}" does not match pending browser confirmation action "${authoritativeAction}".`,
+          });
+          return;
+        }
+
+        const bodySelector =
+          typeof body.selector === 'string' && body.selector.trim().length > 0
+            ? body.selector.trim()
+            : null;
+        if (bodySelector && bodySelector !== authoritativeSelector) {
+          this.sendJson(res, 403, {
+            ok: false,
+            code: 'ERR_BROWSER_PENDING_ACTION_MISMATCH',
+            message: `Requested selector "${bodySelector}" does not match pending browser confirmation selector "${authoritativeSelector}".`,
+          });
+          return;
+        }
+
+        // P0-1 + P1-1 + P1-04: Independent human confirmation credential or single-use 60s
         // (action, actionId, target)-bound HMAC ticket required
         const verifyRes =
           body.humanConfirmed === true
             ? this.verifyHumanConfirmCredential(req, {
                 bodyToken: body.humanConfirmToken,
                 expectedAction: 'browser_irreversible',
-                expectedActionId,
-                expectedTarget: targetUrl?.trim() ?? '',
+                expectedActionId: authoritativeActionId,
+                expectedTarget: authoritativeTargetUrl,
               })
             : {
                 ok: false as const,
@@ -2789,30 +3024,13 @@ export class Plane1RuntimeServer {
           return;
         }
 
-        const targetAction =
-          typeof body.action === 'string'
-            ? (body.action as 'click' | 'fill' | 'type')
-            : pendingRecord?.pending.action;
-        const selector =
-          typeof body.selector === 'string'
-            ? body.selector
-            : pendingRecord?.pending.selector;
-
-        if (!targetUrl || !targetAction || !selector) {
-          this.sendJson(res, 400, {
-            ok: false,
-            code: 'ERR_CONFIRMATION_CONTEXT_MISSING',
-            message: 'No pending irreversible browser action context found.',
-          });
-          return;
-        }
         const receipt: HumanConfirmationReceipt = issueHumanConfirmationReceipt(
           this.signingSecret,
           {
-            sessionId,
-            action: targetAction,
-            targetUrl,
-            selector,
+            sessionId: pendingRecord.sessionId,
+            action: authoritativeAction,
+            targetUrl: authoritativeTargetUrl,
+            selector: authoritativeSelector,
             approvedBy: this.defaultActorId,
           },
         );
@@ -2869,6 +3087,8 @@ export class Plane1RuntimeServer {
             sessionId,
             pending: result,
           });
+        } else if (result.ok) {
+          this.pendingBrowserConfirmations.delete(sessionId);
         }
         this.sendJson(res, result.ok ? 200 : 409, result);
         return;
@@ -2884,6 +3104,14 @@ export class Plane1RuntimeServer {
             | HumanConfirmationReceipt
             | undefined,
         });
+        if (!result.ok && result.code === 'NEEDS_HUMAN_CONFIRMATION') {
+          this.pendingBrowserConfirmations.set(sessionId, {
+            sessionId,
+            pending: result,
+          });
+        } else if (result.ok) {
+          this.pendingBrowserConfirmations.delete(sessionId);
+        }
         this.sendJson(res, result.ok ? 200 : 409, result);
         return;
       }
@@ -3593,6 +3821,12 @@ export class Plane1RuntimeServer {
     });
   }
 
+  private isFormalExecutorReady(mode: ExecutionMode): boolean {
+    if (mode === 'byok') return this.formalExecutorReady.byok;
+    if (mode === 'n1x_vllm') return this.formalExecutorReady.n1x_vllm;
+    return true;
+  }
+
   private async handleSetExecutionMode(
     req: IncomingMessage,
     res: ServerResponse,
@@ -3607,6 +3841,18 @@ export class Plane1RuntimeServer {
         ok: false,
         code: 'ERR_INVALID_EXECUTION_MODE',
         message: 'executionMode must be byos_internal_self_use | byok | n1x_vllm.',
+      });
+      return;
+    }
+    if (
+      body.executionMode !== 'byos_internal_self_use' &&
+      !this.isFormalExecutorReady(body.executionMode)
+    ) {
+      this.sendJson(res, 409, {
+        ok: false,
+        code: 'ERR_FORMAL_EXECUTOR_UNAVAILABLE',
+        executionMode: this.executionMode,
+        message: `正式执行器（${body.executionMode}）在当前本地运行时未就绪，已拒绝切换并保持 ${this.executionMode}。`,
       });
       return;
     }

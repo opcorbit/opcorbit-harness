@@ -411,15 +411,21 @@ export class HttpCockpitAdapter implements CockpitAdapter {
   onRequestExecutionModeChange = async (
     nextMode: ExecutionMode,
   ): Promise<void> => {
-    const res = await this.fetchJson<{ ok: boolean; executionMode?: ExecutionMode }>(
-      '/api/plane1/execution-mode',
-      {
-        method: 'POST',
-        body: { executionMode: nextMode },
-      },
-    );
+    const res = await this.fetchJson<{
+      ok: boolean;
+      executionMode?: ExecutionMode;
+      message?: string;
+    }>('/api/plane1/execution-mode', {
+      method: 'POST',
+      body: { executionMode: nextMode },
+    });
     if (res.ok && res.data.executionMode) {
-      this.setState({ executionMode: res.data.executionMode });
+      this.setState({ executionMode: res.data.executionMode, errorMessage: null });
+    } else {
+      this.setState({
+        errorMessage:
+          res.data?.message ?? `运行模式切换被服务端拒绝（HTTP ${res.status}）`,
+      });
     }
   };
 
@@ -734,20 +740,30 @@ export class HttpCockpitAdapter implements CockpitAdapter {
         await this.refreshBrowserPreview();
         return;
       }
-      await this.fetchJson(
-        '/api/plane1/browser-ops/issue_confirmation_receipt',
-        {
-          method: 'POST',
-          extraHeaders: {
-            [PLANE1_HUMAN_CONFIRM_TOKEN_HEADER]: confirmToken.trim(),
-          },
-          body: {
-            sessionId: this.browserSessionId,
-            actionId,
-            humanConfirmed: true,
-          },
+      const res = await this.fetchJson<{
+        ok?: boolean;
+        code?: string;
+        message?: string;
+      }>('/api/plane1/browser-ops/issue_confirmation_receipt', {
+        method: 'POST',
+        extraHeaders: {
+          [PLANE1_HUMAN_CONFIRM_TOKEN_HEADER]: confirmToken.trim(),
         },
-      );
+        body: {
+          sessionId: this.browserSessionId,
+          actionId,
+          humanConfirmed: true,
+        },
+      });
+      if (!res.ok) {
+        this.setState({
+          errorMessage:
+            res.data?.message ??
+            `不可逆浏览器操作确认失败（HTTP ${res.status}）`,
+        });
+      } else {
+        this.setState({ errorMessage: null });
+      }
     }
     await this.refreshBrowserPreview();
   };

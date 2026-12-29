@@ -103,29 +103,39 @@ export function F04ArtifactPanel({
   const imeInputRef = useRef<HTMLInputElement | null>(null);
   const autoVerifyRanRef = useRef(false);
 
+  const normalizedServerUrl = (() => {
+    try {
+      return new URL(serverUrl.trim()).origin;
+    } catch {
+      return serverUrl.trim().replace(/\/+$/, '');
+    }
+  })();
+
   const isAuthenticatedOnOrigin =
+    !revokedCleared &&
     authStatus === 'AUTHENTICATED' &&
     Boolean(sessionToken) &&
-    sessionOrigin === serverUrl;
+    sessionOrigin === normalizedServerUrl;
 
-  // Fail-closed screen hygiene: clear in-memory preview immediately on C01 revocation or auth loss.
+  // Fail-closed screen hygiene: clear in-memory preview & artifact list immediately on C01 revocation or auth loss.
   // Note: persisted disk artifact & .f04-bindings/*.binding.json stay bound to their originalReleaseEpoch.
   useEffect(() => {
     if (revokedCleared || !isAuthenticatedOnOrigin) {
+      setAuthorizedArtifacts([]);
       setReopenReceipt(null);
       setServerVerification(null);
       setExportedArtifact(null);
       setViewClosed(true);
     }
-  }, [revokedCleared, isAuthenticatedOnOrigin, serverUrl, sessionToken]);
+  }, [revokedCleared, isAuthenticatedOnOrigin, normalizedServerUrl, sessionToken]);
 
   const loadAuthorizedArtifacts = useCallback(async () => {
-    if (!isAuthenticatedOnOrigin || !sessionToken) {
+    if (revokedCleared || !isAuthenticatedOnOrigin || !sessionToken) {
       setAuthorizedArtifacts([]);
       return;
     }
     const res = await fetchDesktopAuthorizedArtifacts({
-      serverUrl,
+      serverUrl: normalizedServerUrl,
       sessionToken,
       sessionOrigin,
     });
@@ -143,27 +153,38 @@ export function F04ArtifactPanel({
       setSelectedArtifactId(res.artifacts[0]!.artifactId);
     }
   }, [
+    revokedCleared,
     isAuthenticatedOnOrigin,
     sessionToken,
-    serverUrl,
+    normalizedServerUrl,
     sessionOrigin,
     selectedArtifactId,
     onAuthInvalidated,
   ]);
 
   useEffect(() => {
-    if (isAuthenticatedOnOrigin && backendReachable) {
+    if (!revokedCleared && isAuthenticatedOnOrigin && backendReachable) {
       void loadAuthorizedArtifacts();
     }
-  }, [isAuthenticatedOnOrigin, backendReachable, loadAuthorizedArtifacts]);
+  }, [revokedCleared, isAuthenticatedOnOrigin, backendReachable, loadAuthorizedArtifacts]);
 
   // Step 1: Fetch real immutable artifact from server, verify SHA-256, and persist file + immutable binding on disk.
   const handleSave = async (): Promise<SavedArtifactReceipt | null> => {
+    if (revokedCleared || !isAuthenticatedOnOrigin || !sessionToken) {
+      const errObj: SecurityCommandError = {
+        code: 'AUTH_REQUIRED_OR_REVOKED',
+        message: '当前未认证或已执行 C01 撤权，已禁用导出与保存；请重新登录后重试。',
+      };
+      setReopenRejection(errObj);
+      setViewClosed(true);
+      onVerificationUpdate(`导出被拒绝 (Fail-Closed): ${errObj.code}`);
+      return null;
+    }
     setBusyStep('saving');
     setReopenRejection(null);
     try {
       const exportedRes = await fetchDesktopServerArtifactForExport({
-        serverUrl,
+        serverUrl: normalizedServerUrl,
         sessionToken,
         sessionOrigin,
         artifactId: selectedArtifactId,
@@ -233,7 +254,7 @@ export function F04ArtifactPanel({
         filename: F04_DEFAULT_FILENAME,
         currentReleaseEpoch,
         expectedArtifactId: savedReceipt?.artifact_id ?? selectedArtifactId,
-        serverUrl,
+        serverUrl: normalizedServerUrl,
         sessionToken,
         sessionOrigin,
       });
@@ -285,7 +306,7 @@ export function F04ArtifactPanel({
         releaseId: 'rel_stale_probe_001',
         originalReleaseEpoch: 1,
         serverReleaseReceiptId: 'rcpt_stale_probe_001',
-        boundOrigin: serverUrl,
+        boundOrigin: normalizedServerUrl,
       });
 
       // Attempt to reopen the exact same disk bytes after authoritative release epoch advanced >= 2.
@@ -317,7 +338,7 @@ export function F04ArtifactPanel({
         releaseId: 'rel_probe_trav_001',
         originalReleaseEpoch: 1,
         serverReleaseReceiptId: 'rcpt_probe_trav_001',
-        boundOrigin: serverUrl,
+        boundOrigin: normalizedServerUrl,
       });
     } catch (err) {
       setTraversalRejection(normalizeSecurityError(err));
@@ -430,7 +451,7 @@ export function F04ArtifactPanel({
             data-testid="f04-server-binding-status"
           >
             {isAuthenticatedOnOrigin
-              ? `已连接权威服务 ${serverUrl}（重开必核 C01 撤权态）`
+              ? `已连接权威服务 ${normalizedServerUrl}（重开必核 C01 撤权态）`
               : '未完成服务端认证：导出与重开按 Fail-Closed 全部拒绝'}
           </span>
         </div>
@@ -495,7 +516,7 @@ export function F04ArtifactPanel({
           type="button"
           className="btn primary"
           data-testid="f04-save-btn"
-          disabled={busyStep !== null}
+          disabled={busyStep !== null || !isAuthenticatedOnOrigin || revokedCleared}
           onClick={() => void handleSave()}
         >
           <Save size={13} aria-hidden="true" />

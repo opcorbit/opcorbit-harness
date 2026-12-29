@@ -28,13 +28,14 @@ describe('OpcOrbit Desktop F04/F05 bridge & governance guards', () => {
     );
   });
 
-  it('allows only loopback and approved HTTPS backend URLs (F05)', () => {
+  it('allows only loopback HTTP backend URLs aligned with converged loopback-only CSP (F05 / P2-03)', () => {
     expect(validateBackendUrl('http://127.0.0.1:3000').ok).toBe(true);
-    expect(validateBackendUrl('http://127.0.0.1:3195').ok).toBe(true);
-    expect(validateBackendUrl('https://harness.lan.internal:3000').ok).toBe(true);
+    expect(validateBackendUrl('http://127.0.0.1:3195/').ok).toBe(true);
+    expect(validateBackendUrl('http://localhost:3000/').ok).toBe(true);
+    expect(validateBackendUrl('https://harness.lan.internal:3000').ok).toBe(false);
     expect(validateBackendUrl('http://harness.lan.internal:3000').ok).toBe(false);
-    expect(validateBackendUrl('https://198.51.100.10:3000', ['198.51.100.10']).ok).toBe(true);
-    expect(validateBackendUrl('http://198.51.100.10:3000', ['198.51.100.10']).ok).toBe(false);
+    expect(validateBackendUrl('https://198.51.100.10:3000').ok).toBe(false);
+    expect(validateBackendUrl('http://198.51.100.10:3000').ok).toBe(false);
     expect(validateBackendUrl('https://evil.example.com').ok).toBe(false);
     expect(validateBackendUrl('javascript:alert(1)').ok).toBe(false);
   });

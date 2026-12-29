@@ -228,6 +228,7 @@ export function verifyAndConsumeHumanConfirmTicket(params: {
   readonly expectedAction: HumanConfirmActionKind;
   readonly expectedActionId: string;
   readonly expectedTarget: string;
+  readonly expectedTargetAliases?: readonly string[];
   readonly consumedStore: FileBackedConsumedTicketStore;
   readonly nowMs?: number;
 }): VerifyConfirmTicketResult {
@@ -354,9 +355,13 @@ export function verifyAndConsumeHumanConfirmTicket(params: {
   }
 
   const normalizedExpectedTarget = params.expectedTarget.trim();
+  const allowedTargets = [
+    normalizedExpectedTarget,
+    ...(params.expectedTargetAliases ?? []).map((t) => t.trim()),
+  ].filter((t) => t.length > 0);
   if (
     normalizedExpectedTarget.length === 0 ||
-    parsed.target.trim() !== normalizedExpectedTarget
+    !allowedTargets.includes(parsed.target.trim())
   ) {
     return {
       ok: false,
