@@ -328,10 +328,18 @@ export function App() {
   const authChannelGenRef = useRef<number>(1);
   const loginPendingRef = useRef<boolean>(false);
   const switchingChannelRef = useRef<boolean>(false);
+  /** Authoritative ref mirror of abnormal split-brain lock reason (P1-02a). */
+  const channelSplitLockRef = useRef<string | null>(null);
   const revokeOpRef = useRef<number>(0);
   const loginAbortRef = useRef<AbortController | null>(null);
   const healthAbortRef = useRef<AbortController | null>(null);
   const modeSwitchAbortRef = useRef<AbortController | null>(null);
+  const diagAbortRef = useRef<AbortController | null>(null);
+
+  const updateChannelSplitLock = useCallback((reason: string | null) => {
+    channelSplitLockRef.current = reason;
+    setChannelSplitLockReason(reason);
+  }, []);
 
   useEffect(() => {
     return () => {
@@ -343,6 +351,7 @@ export function App() {
       loginAbortRef.current?.abort();
       healthAbortRef.current?.abort();
       modeSwitchAbortRef.current?.abort();
+      diagAbortRef.current?.abort();
     };
   }, []);
 
@@ -522,6 +531,7 @@ export function App() {
 
   const invalidateControlPlaneSession = useCallback(
     (reason: string, preserveSplitLockReason?: string | null) => {
+      const wasSwitching = switchingChannelRef.current;
       originGenRef.current += 1;
       channelGenRef.current += 1;
       authChannelGenRef.current += 1;
@@ -538,9 +548,16 @@ export function App() {
       setRevokePending(false);
       setSwitchingChannel(false);
       setPendingMode(null);
-      setChannelSplitLockReason(
-        preserveSplitLockReason !== undefined ? preserveSplitLockReason : null,
-      );
+      // P1-02a: Generic invalidation callbacks (e.g. F04 onAuthInvalidated passing 1 arg)
+      // MUST preserve any active split-brain lock unless the caller explicitly clears it (null).
+      // If an auth invalidation interrupts an in-flight channel switch, fail-closed and lock!
+      if (preserveSplitLockReason !== undefined) {
+        updateChannelSplitLock(preserveSplitLockReason);
+      } else if (wasSwitching && channelSplitLockRef.current === null) {
+        updateChannelSplitLock(
+          `运行路径切换期间会话失效（${reason}），两端状态未决；已锁定消息发送，请重新登录核验两端运行路径。`,
+        );
+      }
       setLoginPasscode('');
       setSessionState((prev) => ({
         ...prev,
@@ -553,10 +570,14 @@ export function App() {
       }));
       setRevokedCleared(true);
     },
-    [],
+    [updateChannelSplitLock],
   );
 
   const openReloginModal = useCallback(() => {
+    // P1-02b: Never open re-login / origin-editor modal while a channel switch is in flight.
+    if (switchingChannelRef.current) {
+      return;
+    }
     if (typeof document !== 'undefined') {
       reloginReturnFocusRef.current =
         document.activeElement as HTMLElement | null;
@@ -610,6 +631,12 @@ export function App() {
   }, [reloginModalOpen, closeReloginModal]);
 
   const handleBackendUrlChange = (nextRaw: string) => {
+    // P1-02b: Refuse origin switches while a channel switch is in flight so an already-committed
+    // local/Wave 0 switch cannot be orphaned; preserve origin-change abort of in-flight login.
+    if (switchingChannelRef.current) {
+      setBackendError('运行路径切换进行中，请等待切换完成后再修改控制面来源。');
+      return;
+    }
     setBackendUrlDraft(nextRaw);
     const check = validateBackendUrl(nextRaw);
     if (!check.ok) {
@@ -632,6 +659,8 @@ export function App() {
       modeSwitchAbortRef.current = null;
       healthAbortRef.current?.abort();
       healthAbortRef.current = null;
+      diagAbortRef.current?.abort();
+      diagAbortRef.current = null;
       setLoginPending(false);
       setRevokePending(false);
       setSwitchingChannel(false);
@@ -666,6 +695,8 @@ export function App() {
     currentOriginRef.current = targetOrigin;
     const loginOriginGen = originGenRef.current;
     const opGen = ++authChannelGenRef.current;
+    diagAbortRef.current?.abort();
+    diagAbortRef.current = null;
     loginAbortRef.current?.abort();
     const abortCtrl = new AbortController();
     loginAbortRef.current = abortCtrl;
@@ -700,7 +731,7 @@ export function App() {
         }
         if (!localProbe.ok) {
           const lockMsg = `登录核验失败：无法读取本地 Plane 1 运行路径（${localProbe.message}），已拒绝解锁消息发送，请确认本地运行时状态后重试。`;
-          setChannelSplitLockReason(lockMsg);
+          updateChannelSplitLock(lockMsg);
           setAuthBanner(lockMsg);
           setRevokeError(lockMsg);
           return;
@@ -792,7 +823,7 @@ export function App() {
       setSessionPolicyEpoch(result.session.policyEpoch);
       setReleaseEpoch(result.session.controlEpoch);
       setExecutionMode(verifiedServerMode);
-      setChannelSplitLockReason(null);
+      updateChannelSplitLock(null);
       setRevokedCleared(false);
       setLoginPasscode('');
       setReloginModalOpen(false);
@@ -945,16 +976,31 @@ export function App() {
     if (!pendingMode || loginPendingRef.current || switchingChannelRef.current) {
       return;
     }
+    // P1-02a: While holding an abnormal split-brain lock, reject EVERY unilateral channel switch
+    // (including switching back to BYOS) until a verified re-login confirms both sides match.
+    if (channelSplitLockRef.current !== null) {
+      setRevokeError(
+        '当前处于双端分脑锁定状态，严禁在未重新登录完成双端核验前单边切换运行路径（含切回 BYOS）；请先重新认证。',
+      );
+      setPendingMode(null);
+      return;
+    }
     const previousMode = executionMode;
     const targetMode = pendingMode;
     const targetOrigin = currentOriginRef.current;
     const switchGen = ++channelGenRef.current;
     const opGen = ++authChannelGenRef.current;
+    diagAbortRef.current?.abort();
+    diagAbortRef.current = null;
     modeSwitchAbortRef.current?.abort();
     const abortCtrl = new AbortController();
     modeSwitchAbortRef.current = abortCtrl;
     switchingChannelRef.current = true;
     setSwitchingChannel(true);
+    // P1-02b: Synchronously close any open re-login modal when starting a channel switch
+    // so origin edits inside the modal cannot interrupt or orphan an in-flight switch.
+    reloginReturnFocusRef.current = null;
+    setReloginModalOpen(false);
     setRevokeError(null);
 
     const isSwitchStillCurrent = () =>
@@ -970,11 +1016,41 @@ export function App() {
       const activeSessionToken = sessionState.sessionToken;
       const activeSessionOrigin = sessionState.origin;
 
-      const failClosedSplitLock = (detail: string) => {
+      const failClosedSplitLock = (detail: string): string => {
         const lockReason = `${detail} 已清空会话并锁定消息发送，请重新登录核验两端运行路径。`;
+        updateChannelSplitLock(lockReason);
         invalidateControlPlaneSession(lockReason, lockReason);
         setRevokeError(lockReason);
         setPendingMode(null);
+        return lockReason;
+      };
+
+      // Non-blocking diagnostic local readback launched strictly AFTER synchronous fail-closed
+      // lock & session wipe. Never delays locking, never transmits a wiped Wave 0 Bearer token,
+      // and never alters lock/session state — only appends local diagnostic context to revokeError.
+      const launchNonBlockingLocalDiagnostic = (lockedReason: string) => {
+        if (!plane1Bootstrap) return;
+        const diagGen = authChannelGenRef.current;
+        diagAbortRef.current?.abort();
+        const diagCtrl = new AbortController();
+        diagAbortRef.current = diagCtrl;
+        void readLocalPlane1ExecutionMode(plane1Bootstrap, diagCtrl.signal)
+          .then((localDiag) => {
+            if (
+              diagCtrl.signal.aborted ||
+              authChannelGenRef.current !== diagGen ||
+              channelSplitLockRef.current !== lockedReason
+            ) {
+              return;
+            }
+            const diagSuffix = `（诊断快照：本地=${localDiag.ok ? localDiag.executionMode : 'unknown'}）`;
+            setRevokeError(`${lockedReason}${diagSuffix}`);
+          })
+          .finally(() => {
+            if (diagAbortRef.current === diagCtrl) {
+              diagAbortRef.current = null;
+            }
+          });
       };
 
       const readBothSidesAuthoritative = async () => {
@@ -1003,7 +1079,7 @@ export function App() {
         if (!isControlPlaneAuthenticated || !activeSessionToken) {
           return false;
         }
-        setChannelSplitLockReason(
+        updateChannelSplitLock(
           '两端运行路径状态存在分歧，已冻结消息发送并尝试补偿回滚控制面会话…',
         );
         let rollbackCommittedExplicitly = false;
@@ -1032,13 +1108,14 @@ export function App() {
             '控制面补偿回滚异常中断（结果未知，按 Fail-Closed 禁止凭瞬时回读解锁）';
         }
 
-        // P1-02a: If compensation did NOT return an explicit 2xx commit receipt (e.g. timeout/unknown/5xx/error),
-        // strictly FAIL-CLOSED! Diagnostic readback is used ONLY for error reporting, NEVER to unlock.
+        // P1-02a: If compensation did NOT return an explicit 2xx commit receipt (401/500/unknown/error),
+        // SYNCHRONOUSLY lock + wipe session BEFORE any diagnostic GET so no interleaved invalidation
+        // callback (e.g. F04 401) can ever race or unlock the composer.
         if (!rollbackCommittedExplicitly) {
-          const diag = await readBothSidesAuthoritative();
-          if (!isSwitchStillCurrent()) return false;
-          const diagSuffix = `（诊断快照：Wave 0=${diag.wave0Snap?.ok ? diag.wave0Snap.executionMode : 'unknown'}，本地=${diag.localSnap?.ok ? diag.localSnap.executionMode : 'unknown'}）`;
-          failClosedSplitLock(`${reasonPrefix} ${rollbackFailureDetail}${diagSuffix}。`);
+          const lockedReason = failClosedSplitLock(
+            `${reasonPrefix} ${rollbackFailureDetail}。`,
+          );
+          launchNonBlockingLocalDiagnostic(lockedReason);
           return false;
         }
 
@@ -1053,7 +1130,7 @@ export function App() {
           (postCheck.localSnap?.ok === true &&
             postCheck.localSnap.executionMode === rollbackToMode);
         if (wave0Matches && localMatches) {
-          setChannelSplitLockReason(null);
+          updateChannelSplitLock(null);
           setExecutionMode(rollbackToMode);
           setRevokeError(
             `${reasonPrefix} 已同步将控制面会话回滚并经双端回读确认均为 ${rollbackToMode}，保持两端一致。`,
@@ -1127,26 +1204,21 @@ export function App() {
         if (!isSwitchStillCurrent()) return;
         if (!result.ok) {
           if (result.clearClientCache || result.status === 401) {
-            invalidateControlPlaneSession(result.message);
+            // Explicit pre-mutation Wave 0 auth rejection (neither side switched mode): wipe session cleanly.
+            invalidateControlPlaneSession(result.message, null);
             setRevokeError(
               `切换运行路径被控制面拒绝（保持 ${previousMode}）：${result.message}`,
             );
             setPendingMode(null);
             return;
           }
-          // P1-02a: Unknown Step 1 outcome (timeout / dropped stream / 5xx) MUST fail-closed!
-          // A transient GET cannot prove the in-flight Wave 0 POST has finished persisting or rolling back,
-          // so NEVER unlock on transient GET — wipe session and hold split-brain lock until re-login.
+          // P1-02a: Unknown Step 1 outcome (timeout / dropped stream / 5xx) MUST fail-closed synchronously
+          // BEFORE any diagnostic GET — wipe session and hold split-brain lock until verified re-login.
           if (result.executionOutcome === 'unknown' || result.unreachable) {
-            setChannelSplitLockReason(
-              '控制面切换响应结果未知（超时或断流），已按 Fail-Closed 冻结消息发送并采集双端诊断快照…',
+            const lockedReason = failClosedSplitLock(
+              `控制面切换结果未知（${result.message}），在途写入状态未决，禁止凭瞬时回读解锁。`,
             );
-            const diag = await readBothSidesAuthoritative();
-            if (!isSwitchStillCurrent()) return;
-            const diagSuffix = `（诊断快照：Wave 0=${diag.wave0Snap?.ok ? diag.wave0Snap.executionMode : 'unknown'}，本地=${diag.localSnap?.ok ? diag.localSnap.executionMode : 'unknown'}）`;
-            failClosedSplitLock(
-              `控制面切换结果未知（${result.message}），在途写入状态未决，禁止凭瞬时回读解锁${diagSuffix}。`,
-            );
+            launchNonBlockingLocalDiagnostic(lockedReason);
             return;
           }
 
@@ -1188,7 +1260,7 @@ export function App() {
             localRes.ok || localRes.outcome === 'unknown';
 
           if (isUnknownOutcome) {
-            setChannelSplitLockReason(
+            updateChannelSplitLock(
               '本地运行时切换响应中断或超时，已冻结消息发送并回读双端实际运行路径…',
             );
             const { wave0Snap, localSnap } = await readBothSidesAuthoritative();
@@ -1217,7 +1289,7 @@ export function App() {
               actualLocalMode === targetMode &&
               actualWave0Mode === targetMode
             ) {
-              setChannelSplitLockReason(null);
+              updateChannelSplitLock(null);
               setExecutionMode(targetMode);
               setPendingMode(null);
               setAuthBanner(
@@ -1237,7 +1309,7 @@ export function App() {
                 return;
               }
               if (actualWave0Mode === previousMode) {
-                setChannelSplitLockReason(null);
+                updateChannelSplitLock(null);
                 setExecutionMode(previousMode);
                 setRevokeError(
                   `本地运行时切换 ${targetMode} 未生效，双端回读均保持 ${previousMode}。`,
@@ -1281,7 +1353,7 @@ export function App() {
       }
 
       if (isSwitchStillCurrent()) {
-        setChannelSplitLockReason(null);
+        updateChannelSplitLock(null);
         setExecutionMode(targetMode);
         setPendingMode(null);
         setAuthBanner(`运行路径已切换并完成权威核验：${targetMode}。`);
@@ -1395,9 +1467,13 @@ export function App() {
           executionMode={executionMode}
           pendingMode={pendingMode}
           switching={switchingChannel}
-          disabled={loginPending}
+          disabled={loginPending || Boolean(channelSplitLockReason)}
           onRequestModeChange={(next) => {
-            if (loginPendingRef.current || switchingChannelRef.current) {
+            if (
+              loginPendingRef.current ||
+              switchingChannelRef.current ||
+              channelSplitLockRef.current !== null
+            ) {
               return;
             }
             if (next !== executionMode) {
@@ -1473,6 +1549,7 @@ export function App() {
           <button
             type="button"
             className="btn"
+            disabled={switchingChannel}
             onClick={openReloginModal}
             data-testid="masthead-auth-trigger"
           >
@@ -1488,6 +1565,7 @@ export function App() {
             type="button"
             className="btn ghost"
             aria-label="快捷会话认证入口"
+            disabled={switchingChannel}
             onClick={openReloginModal}
             data-testid="rail-auth-trigger"
             style={{ padding: '5px 8px' }}
@@ -1509,6 +1587,7 @@ export function App() {
             <button
               type="button"
               className="btn"
+              disabled={switchingChannel}
               onClick={openReloginModal}
               data-testid="strip-relogin-trigger"
             >
@@ -1832,6 +1911,7 @@ export function App() {
                   </span>
                   <input
                     className="input"
+                    disabled={switchingChannel}
                     value={backendUrlDraft}
                     onChange={(e) => handleBackendUrlChange(e.target.value)}
                   />

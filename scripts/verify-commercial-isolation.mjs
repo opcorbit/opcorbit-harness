@@ -21,6 +21,7 @@ import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { inspectNftDocumentCommercialIsolation } from './commercial-nft-adapter.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '..');
@@ -263,8 +264,9 @@ if (
     `[verify:commercial-isolation] Commercial .next manifest verified: ${Object.keys(manifest).length} routes, 0 Plane 1 leaks.`,
   );
 
-  // Grok P2-2 + P2-3: Walk ALL .next/**/*.nft.json traces (routes, instrumentation, next-server),
-  // verify ZERO Plane 1 source leaks AND strict structural alignment of parallel `fileHashes` + `symlinks`.
+  // Grok P2-2 + P2-3 + P2-N3: Walk ALL .next/**/*.nft.json traces (routes, instrumentation, next-server),
+  // resolve every file & symlink tuple (same-root, rootIndex=-1, rootIndex>=0) to project-relative paths
+  // per Next 16 `nft.js:95-98`, and verify ZERO excluded directory/file leaks AND strict metadata parity.
   const nextDir = path.join(REPO_ROOT, '.next');
   const nftFiles = [];
   const walkNft = (dir) => {
@@ -286,104 +288,17 @@ if (
   const integrityErrors = [];
   let totalMappedEntries = 0;
 
-  const checkListIntegrity = (relNftPath, label, list) => {
-    const files = Array.isArray(list.files) ? list.files : [];
-    for (const traced of files) {
-      const normalized = String(traced).replace(/\\/g, '/');
-      if (
-        normalized.includes('packages/plane1-') ||
-        normalized.includes('app/cockpit') ||
-        normalized.includes('app/api/plane1')
-      ) {
-        leakedNftEntries.push(`${relNftPath} (${label}) -> ${normalized}`);
-      }
-    }
-    if (Array.isArray(list.fileHashes)) {
-      if (list.fileHashes.length !== files.length) {
-        integrityErrors.push(
-          `${relNftPath} (${label}): fileHashes.length (${list.fileHashes.length}) !== files.length (${files.length})`,
-        );
-      }
-    } else if (list.fileHashes && typeof list.fileHashes === 'object') {
-      for (const k of Object.keys(list.fileHashes)) {
-        const normalized = String(k).replace(/\\/g, '/');
-        if (
-          normalized.includes('packages/plane1-') ||
-          normalized.includes('app/cockpit') ||
-          normalized.includes('app/api/plane1')
-        ) {
-          leakedNftEntries.push(`${relNftPath} (${label}.fileHashes) -> ${normalized}`);
-        }
-      }
-    }
-    if (Array.isArray(list.symlinks)) {
-      let prevIdx = -1;
-      for (const tuple of list.symlinks) {
-        if (!Array.isArray(tuple) || tuple.length < 2) {
-          integrityErrors.push(`${relNftPath} (${label}): invalid symlink tuple ${JSON.stringify(tuple)}`);
-          continue;
-        }
-        const [idx, target] = tuple;
-        if (!Number.isInteger(idx) || idx < 0 || idx >= files.length) {
-          integrityErrors.push(
-            `${relNftPath} (${label}): symlink index ${idx} out of bounds [0, ${files.length})`,
-          );
-        }
-        if (Number.isInteger(idx) && idx <= prevIdx) {
-          integrityErrors.push(
-            `${relNftPath} (${label}): symlinks not strictly sorted (${idx} after ${prevIdx})`,
-          );
-        }
-        prevIdx = idx;
-        const normalizedTarget = String(target).replace(/\\/g, '/');
-        if (
-          normalizedTarget.includes('packages/plane1-') ||
-          normalizedTarget.includes('app/cockpit') ||
-          normalizedTarget.includes('app/api/plane1')
-        ) {
-          leakedNftEntries.push(`${relNftPath} (${label}.symlinks) -> ${normalizedTarget}`);
-        }
-      }
-    }
-  };
-
   for (const nftPath of nftFiles) {
-    const relNftPath = path.relative(REPO_ROOT, nftPath);
     const parsed = JSON.parse(fs.readFileSync(nftPath, 'utf8'));
-    checkListIntegrity(relNftPath, 'root', parsed);
-    if (Array.isArray(parsed.additionalRoots)) {
-      parsed.additionalRoots.forEach((rootList, idx) => {
-        if (rootList && typeof rootList === 'object') {
-          checkListIntegrity(relNftPath, `additionalRoots[${idx}]`, rootList);
-        }
-      });
-    }
-    try {
-      const mapped = mapNftFileEntries(parsed, nftPath, REPO_ROOT);
-      for (const item of mapped) {
-        const destNorm = String(item.destination ?? '').replace(/\\/g, '/');
-        const linkNorm = item.symlinkTarget
-          ? String(item.symlinkTarget).replace(/\\/g, '/')
-          : '';
-        if (
-          destNorm.includes('packages/plane1-') ||
-          destNorm.includes('app/cockpit') ||
-          destNorm.includes('app/api/plane1') ||
-          linkNorm.includes('packages/plane1-') ||
-          linkNorm.includes('app/cockpit') ||
-          linkNorm.includes('app/api/plane1')
-        ) {
-          leakedNftEntries.push(
-            `${relNftPath} (mapped) -> ${destNorm}${linkNorm ? ` => ${linkNorm}` : ''}`,
-          );
-        }
-      }
-      totalMappedEntries += mapped.length;
-    } catch (err) {
-      integrityErrors.push(
-        `${relNftPath}: mapNftFileEntries threw: ${err instanceof Error ? err.message : String(err)}`,
-      );
-    }
+    const audit = inspectNftDocumentCommercialIsolation(
+      parsed,
+      nftPath,
+      REPO_ROOT,
+      mapNftFileEntries,
+    );
+    leakedNftEntries.push(...audit.leakedEntries);
+    integrityErrors.push(...audit.integrityErrors);
+    totalMappedEntries += audit.mappedCount;
   }
   if (leakedNftEntries.length > 0) {
     console.error(

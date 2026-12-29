@@ -8,7 +8,7 @@ export interface InternalSelfUseBannerProps {
   executionMode: ExecutionMode;
   pendingMode: ExecutionMode | null;
   switching?: boolean;
-  /** Disables mode-switch controls while an overlapping auth/login operation is in flight (P1-02b). */
+  /** Disables mode-switch controls during in-flight login or abnormal split-brain lock requiring re-login (P1-02a/b). */
   disabled?: boolean;
   onRequestModeChange: (nextMode: ExecutionMode) => void;
   onConfirmModeChange: () => void;

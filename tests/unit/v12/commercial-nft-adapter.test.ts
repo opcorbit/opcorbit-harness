@@ -18,16 +18,32 @@ const adapterModuleUrl = pathToFileURL(
   path.resolve(here, '../../../scripts/commercial-nft-adapter.mjs'),
 ).href;
 
-async function loadPruneNftDocument(): Promise<
-  (parsed: Record<string, unknown>, nftFilePath: string, projectDir: string) => boolean
-> {
-  const mod = (await import(adapterModuleUrl)) as {
-    pruneNftDocument: (
-      parsed: Record<string, unknown>,
-      nftFilePath: string,
-      projectDir: string,
-    ) => boolean;
+interface CommercialNftAdapterModule {
+  pruneNftDocument: (
+    parsed: Record<string, unknown>,
+    nftFilePath: string,
+    projectDir: string,
+  ) => boolean;
+  inspectNftDocumentCommercialIsolation: (
+    parsed: Record<string, unknown>,
+    nftFilePath: string,
+    projectDir: string,
+    mapNftFileEntriesFn?: typeof mapNftFileEntries,
+  ) => {
+    leakedEntries: string[];
+    integrityErrors: string[];
+    mappedCount: number;
   };
+}
+
+async function loadAdapterModule(): Promise<CommercialNftAdapterModule> {
+  return (await import(adapterModuleUrl)) as CommercialNftAdapterModule;
+}
+
+async function loadPruneNftDocument(): Promise<
+  CommercialNftAdapterModule['pruneNftDocument']
+> {
+  const mod = await loadAdapterModule();
   return mod.pruneNftDocument;
 }
 
@@ -195,5 +211,166 @@ describe('commercial-nft-adapter two-phase symlink & file pruning (P2-N3)', () =
       symlinkCrossesRoot: false,
       symlinkTarget: 'next_additional_roots/nm-root/zod/index.js',
     });
+  });
+
+  it('prunes & flags slashless excluded directory symlinks (same-root, rootIndex=0, rootIndex=-1) and object fileHashes while preserving neighboring legal directories (P2-N3 R5)', async () => {
+    const { pruneNftDocument, inspectNftDocumentCommercialIsolation } =
+      await loadAdapterModule();
+
+    // 1) Exact Codex R5 cross-root counterexample: additionalRoots[0].path = '../../app', symlink [0, 'cockpit', 0]
+    const crossRootDirDoc = {
+      version: 1,
+      files: ['../../alias'],
+      fileHashes: ['hash-alias'],
+      symlinks: [[0, 'cockpit', 0]],
+      additionalRoots: [
+        {
+          name: 'ui-root',
+          path: '../../app',
+          files: [],
+          fileHashes: [],
+          symlinks: [],
+        },
+      ],
+    };
+    const beforeCrossAudit = inspectNftDocumentCommercialIsolation(
+      crossRootDirDoc,
+      nftPath,
+      repoRoot,
+      mapNftFileEntries,
+    );
+    expect(beforeCrossAudit.leakedEntries.length).toBeGreaterThan(0);
+    expect(beforeCrossAudit.leakedEntries[0]).toContain('app/cockpit');
+
+    expect(pruneNftDocument(crossRootDirDoc, nftPath, repoRoot)).toBe(true);
+    expect(crossRootDirDoc.files).toEqual([]);
+    expect(crossRootDirDoc.fileHashes).toEqual([]);
+    expect(crossRootDirDoc.symlinks).toEqual([]);
+
+    const afterCrossAudit = inspectNftDocumentCommercialIsolation(
+      crossRootDirDoc,
+      nftPath,
+      repoRoot,
+      mapNftFileEntries,
+    );
+    expect(afterCrossAudit.leakedEntries).toEqual([]);
+    expect(afterCrossAudit.integrityErrors).toEqual([]);
+    expect(afterCrossAudit.mappedCount).toBe(0);
+
+    // 2) Same-root slashless directory symlinks + reverse rootIndex=-1 + object fileHashes + chained symlink
+    const mixedDirDoc = {
+      version: 1,
+      files: [
+        '../../alias-cockpit',
+        '../../alias-api-plane1',
+        '../../alias-plane1-pkg',
+        '../../alias-desktop',
+        '../../alias-mobile',
+        '../../alias-tests',
+        '../../alias-chained-outer',
+        '../../src/keep.ts',
+      ],
+      fileHashes: {
+        '../../alias-cockpit': 'h-cockpit',
+        '../../alias-api-plane1': 'h-api-plane1',
+        '../../alias-plane1-pkg': 'h-plane1-pkg',
+        '../../alias-desktop': 'h-desktop',
+        '../../alias-mobile': 'h-mobile',
+        '../../alias-tests': 'h-tests',
+        '../../alias-chained-outer': 'h-chained',
+        '../../src/keep.ts': 'h-keep',
+      } as Record<string, string>,
+      symlinks: [
+        [0, '../../app/cockpit'],
+        [1, '../../app/api/plane1'],
+        [2, '../../packages/plane1-cockpit-runtime'],
+        [3, '../../apps/desktop'],
+        [4, '../../apps/mobile'],
+        [5, '../../tests'],
+        [6, '../../alias-cockpit'],
+      ],
+      additionalRoots: [
+        {
+          name: 'nm-root',
+          path: '../../node_modules',
+          files: ['link-to-plane1-dir', 'zod/index.js'],
+          fileHashes: ['h-nm-0', 'h-nm-1'],
+          symlinks: [[0, '../../app/api/plane1', -1]],
+        },
+      ],
+    };
+
+    const beforeMixedAudit = inspectNftDocumentCommercialIsolation(
+      mixedDirDoc,
+      nftPath,
+      repoRoot,
+      mapNftFileEntries,
+    );
+    expect(beforeMixedAudit.leakedEntries.length).toBeGreaterThanOrEqual(7);
+
+    expect(pruneNftDocument(mixedDirDoc, nftPath, repoRoot)).toBe(true);
+    expect(mixedDirDoc.files).toEqual(['../../src/keep.ts']);
+    // Object fileHashes MUST delete all removed symlink source keys while keeping surviving keys
+    expect(mixedDirDoc.fileHashes).toEqual({ '../../src/keep.ts': 'h-keep' });
+    expect(mixedDirDoc.symlinks).toEqual([]);
+    expect(mixedDirDoc.additionalRoots[0]!.files).toEqual(['zod/index.js']);
+    expect(mixedDirDoc.additionalRoots[0]!.fileHashes).toEqual(['h-nm-1']);
+    expect(mixedDirDoc.additionalRoots[0]!.symlinks).toEqual([]);
+
+    const afterMixedAudit = inspectNftDocumentCommercialIsolation(
+      mixedDirDoc,
+      nftPath,
+      repoRoot,
+      mapNftFileEntries,
+    );
+    expect(afterMixedAudit.leakedEntries).toEqual([]);
+    expect(afterMixedAudit.integrityErrors).toEqual([]);
+    expect(afterMixedAudit.mappedCount).toBe(2);
+
+    // 3) Negative control: neighboring legal directories MUST be preserved untouched!
+    const neighboringLegalDoc = {
+      version: 1,
+      files: [
+        '../../app/cockpit-public/page.tsx',
+        '../../app/api/plane10/route.ts',
+        '../../apps/desktop-docs/guide.md',
+        '../../link-cockpit-public',
+        '../../link-plane10',
+        '../../link-desktop-docs',
+      ],
+      fileHashes: ['h0', 'h1', 'h2', 'h3', 'h4', 'h5'],
+      symlinks: [
+        [3, '../../app/cockpit-public'],
+        [4, 'plane10', 0],
+        [5, '../../apps/desktop-docs'],
+      ],
+      additionalRoots: [
+        {
+          name: 'api-root',
+          path: '../../app/api',
+          files: ['plane10/route.ts'],
+          fileHashes: ['h-api-0'],
+          symlinks: [],
+        },
+      ],
+    };
+
+    const beforeLegalAudit = inspectNftDocumentCommercialIsolation(
+      neighboringLegalDoc,
+      nftPath,
+      repoRoot,
+      mapNftFileEntries,
+    );
+    expect(beforeLegalAudit.leakedEntries).toEqual([]);
+    expect(beforeLegalAudit.integrityErrors).toEqual([]);
+
+    expect(pruneNftDocument(neighboringLegalDoc, nftPath, repoRoot)).toBe(false);
+    expect(neighboringLegalDoc.files).toHaveLength(6);
+    expect(neighboringLegalDoc.fileHashes).toHaveLength(6);
+    expect(neighboringLegalDoc.symlinks).toEqual([
+      [3, '../../app/cockpit-public'],
+      [4, 'plane10', 0],
+      [5, '../../apps/desktop-docs'],
+    ]);
   });
 });

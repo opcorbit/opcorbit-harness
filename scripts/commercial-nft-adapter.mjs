@@ -21,33 +21,61 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
-const COMMERCIAL_EXCLUDED_ROOT_PREFIXES = [
-  'packages/plane1-',
-  'packages/',
-  'app/cockpit/',
-  'app/api/plane1/',
-  'apps/',
-  'tests/',
-];
+const PLANE1_PACKAGE_DIR_RE = /^packages\/plane1-[^/]+(\/|$)/;
 
-export function isExcludedCommercialTracePath(tracedRelPath, baseDir, projectDir) {
-  const raw = String(tracedRelPath).replace(/\\/g, '/');
-  let repoRel = '';
-  if (baseDir && projectDir) {
-    const absTarget = path.resolve(baseDir, raw);
-    repoRel = path.relative(projectDir, absTarget).replace(/\\/g, '/');
-  } else {
-    repoRel = raw.replace(/^(\.\.\/)+/, '').replace(/^\.\//, '');
-  }
-  if (!repoRel || repoRel.startsWith('../') || repoRel.startsWith('node_modules/')) {
+/**
+ * Normalizes a repo-relative path (stripping leading `./` and trailing `/`) and checks
+ * whether it matches an excluded commercial directory (exact directory itself OR child path),
+ * while strictly preserving neighboring legal directories such as `app/cockpit-public`,
+ * `app/api/plane10`, or `apps/desktop-docs`.
+ */
+export function isExcludedCommercialRepoRelPath(repoRelRaw) {
+  const rel = String(repoRelRaw ?? '')
+    .replace(/\\/g, '/')
+    .replace(/^(\.\/)+/, '')
+    .replace(/\/+$/, '');
+  if (
+    !rel ||
+    rel === '.' ||
+    rel === '..' ||
+    rel.startsWith('../') ||
+    rel === 'node_modules' ||
+    rel.startsWith('node_modules/')
+  ) {
     return false;
   }
-  return COMMERCIAL_EXCLUDED_ROOT_PREFIXES.some((prefix) =>
-    repoRel.startsWith(prefix),
+  return (
+    rel === 'app/cockpit' ||
+    rel.startsWith('app/cockpit/') ||
+    rel === 'app/api/plane1' ||
+    rel.startsWith('app/api/plane1/') ||
+    rel === 'packages' ||
+    PLANE1_PACKAGE_DIR_RE.test(rel) ||
+    rel === 'apps' ||
+    rel === 'apps/desktop' ||
+    rel.startsWith('apps/desktop/') ||
+    rel === 'apps/mobile' ||
+    rel.startsWith('apps/mobile/') ||
+    rel === 'tests' ||
+    rel.startsWith('tests/')
   );
 }
 
-function resolveRootBaseDir(rootIndex, traceDir, additionalRoots) {
+export function resolveTracePathToRepoRel(tracedRelPath, baseDir, projectDir) {
+  const raw = String(tracedRelPath ?? '').replace(/\\/g, '/');
+  if (baseDir && projectDir) {
+    const absTarget = path.resolve(baseDir, raw);
+    return path.relative(projectDir, absTarget).replace(/\\/g, '/');
+  }
+  return raw.replace(/^(\.\.\/)+/, '').replace(/^(\.\/)+/, '');
+}
+
+export function isExcludedCommercialTracePath(tracedRelPath, baseDir, projectDir) {
+  const repoRel = resolveTracePathToRepoRel(tracedRelPath, baseDir, projectDir);
+  return isExcludedCommercialRepoRelPath(repoRel);
+}
+
+export function resolveRootBaseDir(rootIndex, traceDir, additionalRoots) {
   if (rootIndex === undefined || rootIndex === null || rootIndex === -1) {
     return traceDir;
   }
@@ -76,31 +104,54 @@ function pruneNftFileList(list, currentRootIndex, traceDir, additionalRoots, pro
   const origSymlinks = Array.isArray(list.symlinks) ? list.symlinks : null;
 
   // Phase 1: Collect every excluded file index — both directly excluded source files AND
-  // symlinks whose resolved target (same-root or cross-root via rootIndex) is excluded.
+  // symlinks whose resolved target (same-root or cross-root via rootIndex, including slashless
+  // excluded directory targets and chained symlinks) hits an excluded commercial path.
   const excludedIndices = new Set();
+  const excludedAbsPaths = new Set();
+  const markExcluded = (oldIdx) => {
+    if (excludedIndices.has(oldIdx)) return false;
+    excludedIndices.add(oldIdx);
+    excludedAbsPaths.add(path.resolve(listBaseDir, String(origFiles[oldIdx] ?? '')));
+    return true;
+  };
   for (let oldIdx = 0; oldIdx < origFiles.length; oldIdx += 1) {
     if (isExcludedCommercialTracePath(origFiles[oldIdx], listBaseDir, projectDir)) {
-      excludedIndices.add(oldIdx);
+      markExcluded(oldIdx);
     }
   }
   if (origSymlinks !== null) {
-    for (const tuple of origSymlinks) {
-      if (!Array.isArray(tuple) || tuple.length < 2) {
-        continue;
-      }
-      const [oldIdx, target, explicitTargetRootIndex] = tuple;
-      if (!Number.isInteger(oldIdx) || oldIdx < 0 || oldIdx >= origFiles.length) {
-        continue;
-      }
-      const effectiveTargetRootIndex =
-        explicitTargetRootIndex !== undefined ? explicitTargetRootIndex : currentRootIndex;
-      const targetBaseDir = resolveRootBaseDir(
-        effectiveTargetRootIndex,
-        traceDir,
-        additionalRoots,
-      );
-      if (isExcludedCommercialTracePath(target, targetBaseDir, projectDir)) {
-        excludedIndices.add(oldIdx);
+    let added = true;
+    while (added) {
+      added = false;
+      for (const tuple of origSymlinks) {
+        if (!Array.isArray(tuple) || tuple.length < 2) {
+          continue;
+        }
+        const [oldIdx, target, explicitTargetRootIndex] = tuple;
+        if (
+          !Number.isInteger(oldIdx) ||
+          oldIdx < 0 ||
+          oldIdx >= origFiles.length ||
+          excludedIndices.has(oldIdx)
+        ) {
+          continue;
+        }
+        const effectiveTargetRootIndex =
+          explicitTargetRootIndex !== undefined ? explicitTargetRootIndex : currentRootIndex;
+        const targetBaseDir = resolveRootBaseDir(
+          effectiveTargetRootIndex,
+          traceDir,
+          additionalRoots,
+        );
+        const absTarget = path.resolve(targetBaseDir, String(target ?? ''));
+        if (
+          excludedAbsPaths.has(absTarget) ||
+          isExcludedCommercialTracePath(target, targetBaseDir, projectDir)
+        ) {
+          if (markExcluded(oldIdx)) {
+            added = true;
+          }
+        }
       }
     }
   }
@@ -109,9 +160,11 @@ function pruneNftFileList(list, currentRootIndex, traceDir, additionalRoots, pro
   const nextFiles = [];
   const nextArrayHashes = hasArrayHashes ? [] : null;
   const oldToNewIndex = new Map();
+  const removedFileKeys = new Set();
 
   for (let oldIdx = 0; oldIdx < origFiles.length; oldIdx += 1) {
     if (excludedIndices.has(oldIdx)) {
+      removedFileKeys.add(origFiles[oldIdx]);
       continue;
     }
     const newIdx = nextFiles.length;
@@ -158,7 +211,10 @@ function pruneNftFileList(list, currentRootIndex, traceDir, additionalRoots, pro
     list.fileHashes = nextArrayHashes;
   } else if (hasObjHashes) {
     for (const key of Object.keys(list.fileHashes)) {
-      if (isExcludedCommercialTracePath(key, listBaseDir, projectDir)) {
+      if (
+        removedFileKeys.has(key) ||
+        isExcludedCommercialTracePath(key, listBaseDir, projectDir)
+      ) {
         delete list.fileHashes[key];
         changed = true;
       }
@@ -168,6 +224,148 @@ function pruneNftFileList(list, currentRootIndex, traceDir, additionalRoots, pro
     list.symlinks = nextSymlinks;
   }
   return changed;
+}
+
+/**
+ * Audits an `.nft.json` document (root + all `additionalRoots`) for commercial Plane 1 leaks
+ * and metadata integrity. Resolves EVERY file and symlink tuple (same-root, `rootIndex = -1`,
+ * and `rootIndex >= 0`) to project-relative paths per Next 16 `nft.js:95-98` rules instead of
+ * relying only on mapped `next_additional_roots/...` names.
+ */
+export function inspectNftDocumentCommercialIsolation(
+  parsed,
+  nftFilePath,
+  projectDir,
+  mapNftFileEntriesFn,
+) {
+  const relNftPath = path.relative(projectDir, nftFilePath).replace(/\\/g, '/');
+  const traceDir = path.dirname(nftFilePath);
+  const additionalRoots = Array.isArray(parsed?.additionalRoots)
+    ? parsed.additionalRoots
+    : [];
+  const leakedEntries = [];
+  const integrityErrors = [];
+  let mappedCount = 0;
+
+  const inspectList = (label, list, currentRootIndex) => {
+    const listBaseDir = resolveRootBaseDir(currentRootIndex, traceDir, additionalRoots);
+    const files = Array.isArray(list?.files) ? list.files : [];
+    const fileSet = new Set(files);
+
+    for (const traced of files) {
+      const repoRel = resolveTracePathToRepoRel(traced, listBaseDir, projectDir);
+      if (isExcludedCommercialRepoRelPath(repoRel)) {
+        leakedEntries.push(`${relNftPath} (${label}.files) -> ${repoRel}`);
+      }
+    }
+
+    if (Array.isArray(list?.fileHashes)) {
+      if (list.fileHashes.length !== files.length) {
+        integrityErrors.push(
+          `${relNftPath} (${label}): fileHashes.length (${list.fileHashes.length}) !== files.length (${files.length})`,
+        );
+      }
+    } else if (list?.fileHashes && typeof list.fileHashes === 'object') {
+      for (const k of Object.keys(list.fileHashes)) {
+        const repoRel = resolveTracePathToRepoRel(k, listBaseDir, projectDir);
+        if (isExcludedCommercialRepoRelPath(repoRel)) {
+          leakedEntries.push(`${relNftPath} (${label}.fileHashes) -> ${repoRel}`);
+        } else if (!fileSet.has(k)) {
+          integrityErrors.push(
+            `${relNftPath} (${label}.fileHashes): orphan hash key not in files (${k})`,
+          );
+        }
+      }
+    }
+
+    if (Array.isArray(list?.symlinks)) {
+      let prevIdx = -1;
+      for (const tuple of list.symlinks) {
+        if (!Array.isArray(tuple) || tuple.length < 2) {
+          integrityErrors.push(
+            `${relNftPath} (${label}): invalid symlink tuple ${JSON.stringify(tuple)}`,
+          );
+          continue;
+        }
+        const [idx, target, explicitTargetRootIndex] = tuple;
+        if (!Number.isInteger(idx) || idx < 0 || idx >= files.length) {
+          integrityErrors.push(
+            `${relNftPath} (${label}): symlink index ${idx} out of bounds [0, ${files.length})`,
+          );
+          continue;
+        }
+        if (idx <= prevIdx) {
+          integrityErrors.push(
+            `${relNftPath} (${label}): symlinks not strictly sorted (${idx} after ${prevIdx})`,
+          );
+        }
+        prevIdx = idx;
+
+        const sourceRepoRel = resolveTracePathToRepoRel(
+          files[idx],
+          listBaseDir,
+          projectDir,
+        );
+        if (isExcludedCommercialRepoRelPath(sourceRepoRel)) {
+          leakedEntries.push(
+            `${relNftPath} (${label}.symlinks.source) -> ${sourceRepoRel}`,
+          );
+        }
+
+        const effectiveTargetRootIndex =
+          explicitTargetRootIndex !== undefined ? explicitTargetRootIndex : currentRootIndex;
+        const targetBaseDir = resolveRootBaseDir(
+          effectiveTargetRootIndex,
+          traceDir,
+          additionalRoots,
+        );
+        const targetRepoRel = resolveTracePathToRepoRel(
+          target,
+          targetBaseDir,
+          projectDir,
+        );
+        if (isExcludedCommercialRepoRelPath(targetRepoRel)) {
+          leakedEntries.push(
+            `${relNftPath} (${label}.symlinks.target) -> ${sourceRepoRel} => ${targetRepoRel}`,
+          );
+        }
+      }
+    }
+  };
+
+  inspectList('root', parsed, -1);
+  additionalRoots.forEach((rootList, idx) => {
+    if (rootList && typeof rootList === 'object') {
+      inspectList(`additionalRoots[${idx}]`, rootList, idx);
+    }
+  });
+
+  if (typeof mapNftFileEntriesFn === 'function') {
+    try {
+      const mapped = mapNftFileEntriesFn(parsed, nftFilePath, projectDir);
+      for (const item of mapped) {
+        const destNorm = String(item.destination ?? '').replace(/\\/g, '/');
+        const linkNorm = item.symlinkTarget
+          ? String(item.symlinkTarget).replace(/\\/g, '/')
+          : '';
+        if (
+          isExcludedCommercialRepoRelPath(destNorm) ||
+          (linkNorm && isExcludedCommercialRepoRelPath(linkNorm))
+        ) {
+          leakedEntries.push(
+            `${relNftPath} (mapped) -> ${destNorm}${linkNorm ? ` => ${linkNorm}` : ''}`,
+          );
+        }
+      }
+      mappedCount = mapped.length;
+    } catch (err) {
+      integrityErrors.push(
+        `${relNftPath}: mapNftFileEntries threw: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+
+  return { leakedEntries, integrityErrors, mappedCount };
 }
 
 /**

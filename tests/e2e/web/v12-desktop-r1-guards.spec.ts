@@ -1886,4 +1886,545 @@ test.describe('Desktop R1 Guards (P1-01, P1-02, P1-03, P2-01..P2-05)', () => {
     await expect(composer).toBeDisabled();
     expect(plane1TurnCalls).toBe(0);
   });
+
+  test('P1-02 R5 Attempt 5: F04 401 during compensation/diagnostic window preserves split-lock, split-lock blocks unilateral BYOS retry, and channel switch closes/blocks re-login modal & origin edit', async ({
+    page,
+  }) => {
+    const plane1Origin = 'http://127.0.0.1:49894';
+    let wave0SessionMode: 'byos_internal_self_use' | 'byok' | 'n1x_vllm' =
+      'byos_internal_self_use';
+    let localServerMode: 'byos_internal_self_use' | 'byok' | 'n1x_vllm' =
+      'byos_internal_self_use';
+    let plane1TurnCalls = 0;
+    let localModePostCalls = 0;
+
+    let failNextLocalMode409 = false;
+    let holdNextLocalModePost = false;
+    let holdNextLocalDiagGet = false;
+    let return401OnNextWave0Compensation = false;
+    let holdNextWave0Compensation = false;
+    let abortNextWave0Step1 = false;
+    let holdNextF04Artifacts401 = false;
+
+    const gates: {
+      releaseLocalDiagGet: (() => void) | null;
+      releaseF04Artifacts401: (() => void) | null;
+      releaseWave0Comp: (() => void) | null;
+      releaseLocalModePost: (() => void) | null;
+    } = {
+      releaseLocalDiagGet: null,
+      releaseF04Artifacts401: null,
+      releaseWave0Comp: null,
+      releaseLocalModePost: null,
+    };
+    const resetGate = (key: keyof typeof gates) => {
+      gates[key] = null;
+    };
+    const releaseGate = (key: keyof typeof gates) => {
+      const fn = gates[key];
+      gates[key] = null;
+      fn?.();
+    };
+
+    await page.addInitScript(
+      ({ p1Url }) => {
+        const w = window as unknown as Record<string, unknown>;
+        w.__OPCORBIT_PLANE1_BOOTSTRAP_CONFIG__ = {
+          apiBaseUrl: p1Url,
+          executionMode: 'byos_internal_self_use',
+          browserTargetUrl: `${p1Url}/__local-browser-target?tag=p102-r5`,
+        };
+        w.__OPCORBIT_PLANE1_HOST_BRIDGE__ = {
+          getSessionToken: () => 'p1tok_p102_r5_attempt5_001',
+        };
+        w.__OPCORBIT_PLANE1_HUMAN_CONFIRM_BRIDGE__ = {
+          requestHumanConfirmToken: async () => 'p1tkt.v1.mock.r5',
+        };
+      },
+      { p1Url: plane1Origin },
+    );
+
+    await page.route(`${plane1Origin}/api/plane1/**`, async (route) => {
+      const req = route.request();
+      const pathname = new URL(req.url()).pathname;
+      if (pathname === '/api/plane1/health') {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            ok: true,
+            plane: 'plane1',
+            executionMode: localServerMode,
+            formalExecutorReady: { byok: true, n1x_vllm: false },
+            packagesWired: [],
+          }),
+        });
+        return;
+      }
+      if (pathname === '/api/plane1/execution-mode' && req.method() === 'GET') {
+        if (holdNextLocalDiagGet) {
+          holdNextLocalDiagGet = false;
+          await new Promise<void>((resolve) => {
+            gates.releaseLocalDiagGet = resolve;
+          });
+        }
+        try {
+          await route.fulfill({
+            status: 200,
+            contentType: 'application/json',
+            body: JSON.stringify({
+              ok: true,
+              executionMode: localServerMode,
+              formalExecutorReady: { byok: true, n1x_vllm: false },
+            }),
+          });
+        } catch {
+          // Expected if aborted
+        }
+        return;
+      }
+      if (pathname === '/api/plane1/execution-mode' && req.method() === 'POST') {
+        localModePostCalls += 1;
+        if (failNextLocalMode409) {
+          failNextLocalMode409 = false;
+          await route.fulfill({
+            status: 409,
+            contentType: 'application/json',
+            body: JSON.stringify({
+              ok: false,
+              code: 'ERR_FORMAL_EXECUTOR_UNAVAILABLE',
+              executionMode: localServerMode,
+              message: '本地运行时第二步拒绝切换（409）',
+            }),
+          });
+          return;
+        }
+        const body = req.postDataJSON() as {
+          executionMode: 'byos_internal_self_use' | 'byok' | 'n1x_vllm';
+        };
+        localServerMode = body.executionMode;
+        if (holdNextLocalModePost) {
+          holdNextLocalModePost = false;
+          await new Promise<void>((resolve) => {
+            gates.releaseLocalModePost = resolve;
+          });
+        }
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            ok: true,
+            executionMode: localServerMode,
+            formalExecutorReady: { byok: true, n1x_vllm: false },
+          }),
+        });
+        return;
+      }
+      if (pathname === '/api/plane1/turns' && req.method() === 'POST') {
+        plane1TurnCalls += 1;
+        await route.fulfill({
+          status: 200,
+          contentType: 'text/event-stream',
+          body: 'event: turn_started\ndata: {"runId":"run_r5"}\n\n',
+        });
+        return;
+      }
+      if (pathname === '/api/plane1/bots') {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            ok: true,
+            bots: [{ id: 'bot_cos', name: 'CoS', role: 'CoS', pendingDecisionCount: 0 }],
+            engines: [],
+            defaultEngineSelection: { engine: 'agy', model: 'gemini-4-neon', effort: 'xhigh' },
+          }),
+        });
+        return;
+      }
+      if (pathname === '/api/plane1/quota') {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            ok: true,
+            buckets: [],
+            singleActiveOwnership: {
+              active: false,
+              ownerBotId: null,
+              ownerBotName: null,
+              runId: null,
+            },
+          }),
+        });
+        return;
+      }
+      if (pathname === '/api/plane1/worktrees') {
+        await route.fulfill({ status: 200, contentType: 'application/json', body: '{"ok":true,"worktrees":[]}' });
+        return;
+      }
+      if (pathname === '/api/plane1/decisions') {
+        await route.fulfill({ status: 200, contentType: 'application/json', body: '{"ok":true,"decisions":[]}' });
+        return;
+      }
+      if (pathname === '/api/plane1/messages') {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: '{"ok":true,"botId":"bot_cos","messages":[],"sessions":[]}',
+        });
+        return;
+      }
+      if (pathname.endsWith('/preview')) {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            ok: true,
+            sessionId: 'cockpit-browser-main',
+            browserOps: {
+              currentUrl: null,
+              pageTitle: 'idle',
+              status: 'idle',
+              screenshotUrl: null,
+              screenshotCapturedAt: null,
+              actionTrace: [],
+              pendingIrreversibleAction: null,
+            },
+          }),
+        });
+        return;
+      }
+      await route.fulfill({ status: 200, contentType: 'application/json', body: '{"ok":true}' });
+    });
+
+    await page.route(/^http:\/\/127\.0\.0\.1:3000\//, async (route) => {
+      const req = route.request();
+      const url = new URL(req.url());
+      if (url.pathname === '/api/v1/health') {
+        await route.fulfill({ status: 200, contentType: 'application/json', body: '{"ok":true}' });
+        return;
+      }
+      if (url.pathname === '/api/v1/artifacts' && req.method() === 'GET') {
+        if (holdNextF04Artifacts401) {
+          holdNextF04Artifacts401 = false;
+          await new Promise<void>((resolve) => {
+            gates.releaseF04Artifacts401 = resolve;
+          });
+          try {
+            await route.fulfill({
+              status: 401,
+              contentType: 'application/json',
+              body: JSON.stringify({
+                ok: false,
+                code: 'UNAUTHORIZED',
+                message: 'F04 session expired during compensation window',
+                clearClientCache: true,
+              }),
+            });
+          } catch {
+            // Expected if F04 aborted on synchronous session wipe
+          }
+          return;
+        }
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            ok: true,
+            data: {
+              artifacts: [
+                {
+                  artifactId: 'art_r5_guard_001',
+                  releaseId: 'rel_r5_guard_001',
+                  opportunityId: 'opp_alpha_001',
+                  projectId: 'proj_synth_pilot_a',
+                  version: 1,
+                  sha256Digest: 'a'.repeat(64),
+                  byteLength: 16,
+                  evidenceVersion: 1,
+                  policyEpoch: 2,
+                  approvalStatus: 'approved_internal_only',
+                  createdAt: new Date().toISOString(),
+                },
+              ],
+            },
+            meta: { policyEpoch: 2, controlEpoch: 2 },
+          }),
+        });
+        return;
+      }
+      if (url.pathname === '/api/v1/session' && req.method() === 'GET') {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            ok: true,
+            data: {
+              executionMode: wave0SessionMode,
+              session: {
+                sessionId: 'sess_r5_001',
+                executionMode: wave0SessionMode,
+                policyEpoch: 2,
+                controlEpoch: 2,
+              },
+            },
+            meta: { policyEpoch: 2, controlEpoch: 2 },
+          }),
+        });
+        return;
+      }
+      if (url.pathname === '/api/v1/session' && req.method() === 'POST') {
+        const body = req.postDataJSON() as {
+          executionMode?: 'byos_internal_self_use' | 'byok' | 'n1x_vllm';
+          passcode?: string;
+        };
+        if (body.passcode) {
+          wave0SessionMode = body.executionMode ?? 'byos_internal_self_use';
+          await route.fulfill({
+            status: 201,
+            contentType: 'application/json',
+            body: JSON.stringify({
+              ok: true,
+              data: {
+                sessionToken: 'tok_r5_attempt5_001',
+                sessionId: 'sess_r5_001',
+                executionMode: wave0SessionMode,
+                actor: {
+                  actorId: 'approver_a',
+                  tenantId: 'tenant_synth_001',
+                  role: 'opportunity_approver',
+                  authorizedProjectIds: ['proj_synth_pilot_a'],
+                },
+              },
+              meta: { policyEpoch: 2, controlEpoch: 2 },
+            }),
+          });
+          return;
+        }
+        const target = body.executionMode ?? wave0SessionMode;
+        if (abortNextWave0Step1) {
+          abortNextWave0Step1 = false;
+          await route.abort('connectionreset');
+          return;
+        }
+        if (holdNextWave0Compensation && target === 'byos_internal_self_use') {
+          holdNextWave0Compensation = false;
+          await new Promise<void>((resolve) => {
+            gates.releaseWave0Comp = resolve;
+          });
+          try {
+            await route.fulfill({
+              status: 401,
+              contentType: 'application/json',
+              body: JSON.stringify({
+                ok: false,
+                code: 'UNAUTHORIZED',
+                message: 'session expired during compensation',
+                clearClientCache: true,
+              }),
+            });
+          } catch {
+            // Expected if aborted by F04 401
+          }
+          return;
+        }
+        if (return401OnNextWave0Compensation && target === 'byos_internal_self_use') {
+          return401OnNextWave0Compensation = false;
+          // Arm delayed local diagnostic GET right before returning compensation 401
+          holdNextLocalDiagGet = true;
+          await route.fulfill({
+            status: 401,
+            contentType: 'application/json',
+            body: JSON.stringify({
+              ok: false,
+              code: 'UNAUTHORIZED',
+              message: 'compensation 401 session expired',
+              clearClientCache: true,
+            }),
+          });
+          return;
+        }
+        wave0SessionMode = target;
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            ok: true,
+            data: { executionMode: wave0SessionMode },
+            meta: { policyEpoch: 2, controlEpoch: 2 },
+          }),
+        });
+        return;
+      }
+      await route.fulfill({ status: 200, contentType: 'application/json', body: '{"ok":true}' });
+    });
+
+    await page.setViewportSize({ width: 1380, height: 820 });
+    await page.goto(desktopUrl, { waitUntil: 'networkidle' });
+    await expect(page.getByTestId('plane1-cockpit-shell')).toBeVisible();
+
+    const signIn = async () => {
+      await page.getByTestId('masthead-auth-trigger').click();
+      const modal = page.getByTestId('desktop-relogin-modal');
+      await modal.locator('input[type="password"]').fill('pass123');
+      await modal.locator('button[type="submit"]').click();
+      await expect(page.getByTestId('masthead-auth-trigger')).toContainText('已认证');
+    };
+
+    const composer = page.getByTestId('composer-textarea');
+    const modeSelect = page.getByLabel('运行路径选择');
+
+    // =========================================================================
+    // Target 1-A1: Compensation returns 401 -> local diagnostic GET delayed ->
+    //              in-flight F04 refresh returns 401 -> diagnostic GET completes
+    //              => synchronous lock+wipe already active, F04 refresh disabled,
+    //                 composer stays disabled & 0 turns until re-login!
+    // =========================================================================
+    await signIn();
+    await page.getByTestId('desktop-open-f04-btn').click();
+    await expect(page.getByTestId('desktop-drawer-f04')).toBeVisible();
+    await expect(page.getByLabel('选择服务端不可变工件')).toContainText('art_r5_guard_001');
+
+    // Start an F04 refresh that will return 401 during the diagnostic window
+    holdNextF04Artifacts401 = true;
+    await page.getByRole('button', { name: /刷新授权工件/ }).click();
+    await expect.poll(() => gates.releaseF04Artifacts401 !== null).toBe(true);
+
+    // Trigger BYOS -> byok switch (Step 1 200 -> Step 2 local 409 -> compensation 401 -> delayed diag GET)
+    failNextLocalMode409 = true;
+    return401OnNextWave0Compensation = true;
+    await modeSelect.selectOption('byok');
+    await page.getByRole('button', { name: '确认再授权并切换' }).click();
+
+    // Wait for non-blocking local diagnostic GET to be held
+    await expect.poll(() => gates.releaseLocalDiagGet !== null).toBe(true);
+
+    // EVEN BEFORE diagnostic GET resolves: session is ALREADY wiped, F04 refresh disabled, modeSelect disabled!
+    await expect(page.getByTestId('desktop-signout-btn')).toHaveCount(0);
+    await expect(page.getByRole('button', { name: /刷新授权工件/ })).toBeDisabled();
+    await expect(modeSelect).toBeDisabled();
+
+    // Release F04 401 while diagnostic GET is STILL pending, THEN release diagnostic GET
+    releaseGate('releaseF04Artifacts401');
+    await page.waitForTimeout(120);
+    releaseGate('releaseLocalDiagGet');
+    await page.waitForTimeout(150);
+
+    // Close F04 drawer -> composer MUST remain hard-disabled, 0 turns!
+    await page.getByTestId('desktop-close-governance-drawer-btn').click();
+    await expect(composer).toBeDisabled();
+    await expect(modeSelect).toBeDisabled();
+    await composer.dispatchEvent('keydown', { key: 'Enter', bubbles: true });
+    expect(plane1TurnCalls).toBe(0);
+
+    // =========================================================================
+    // Target 1-A2: F04 401 fires MID-COMPENSATION POST (directly invoking
+    //              single-arg invalidateControlPlaneSession via onAuthInvalidated)
+    //              => existing split-brain lock MUST be preserved (never nulled)!
+    // =========================================================================
+    await signIn();
+    await expect(composer).toBeEnabled();
+    await page.getByTestId('desktop-open-f04-btn').click();
+    await expect(page.getByLabel('选择服务端不可变工件')).toContainText('art_r5_guard_001');
+
+    resetGate('releaseF04Artifacts401');
+    resetGate('releaseWave0Comp');
+    holdNextF04Artifacts401 = true;
+    await page.getByRole('button', { name: /刷新授权工件/ }).click();
+    await expect.poll(() => gates.releaseF04Artifacts401 !== null).toBe(true);
+
+    failNextLocalMode409 = true;
+    holdNextWave0Compensation = true;
+    await modeSelect.selectOption('byok');
+    await page.getByRole('button', { name: '确认再授权并切换' }).click();
+    await expect.poll(() => gates.releaseWave0Comp !== null).toBe(true);
+
+    // Fire F04 401 while compensation POST is still in flight -> calls onAuthInvalidated(reason)
+    releaseGate('releaseF04Artifacts401');
+    await expect(page.getByTestId('desktop-signout-btn')).toHaveCount(0);
+    releaseGate('releaseWave0Comp');
+    await page.waitForTimeout(150);
+    await page.getByTestId('desktop-close-governance-drawer-btn').click();
+
+    await expect(composer).toBeDisabled();
+    await expect(modeSelect).toBeDisabled();
+    await composer.dispatchEvent('keydown', { key: 'Enter', bubbles: true });
+    expect(plane1TurnCalls).toBe(0);
+
+    // =========================================================================
+    // Target 2: From authenticated dual BYOK, Step 1 fails/unknown -> wipes &
+    //           locks -> without re-login, attempting to select/confirm BYOS
+    //           MUST be blocked (selector disabled, 0 local POSTs, composer frozen)!
+    // =========================================================================
+    await signIn();
+    await expect(composer).toBeEnabled();
+    // Switch cleanly to dual BYOK first
+    await modeSelect.selectOption('byok');
+    await page.getByRole('button', { name: '确认再授权并切换' }).click();
+    await expect(page.getByTestId('formal-channel-notice')).toHaveCount(1);
+    expect(wave0SessionMode).toBe('byok');
+    expect(localServerMode).toBe('byok');
+
+    // Attempt BYOK -> BYOS with Step 1 connectionreset (unknown) -> wipes & sets split-lock
+    abortNextWave0Step1 = true;
+    await modeSelect.selectOption('byos_internal_self_use');
+    await page.getByRole('button', { name: '确认再授权并切换' }).click();
+    await expect(page.getByTestId('desktop-signout-btn')).toHaveCount(0);
+    await expect(composer).toBeDisabled();
+    await expect(modeSelect).toBeDisabled();
+
+    // Without re-login, try programmatically changing selector to BYOS -> MUST do nothing!
+    const localPostsBeforeBlockedRetry = localModePostCalls;
+    await modeSelect.evaluate((el) => {
+      const sel = el as HTMLSelectElement;
+      sel.value = 'byos_internal_self_use';
+      sel.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await expect(page.getByTestId('execution-mode-reauth-dialog')).toHaveCount(0);
+    expect(localModePostCalls).toBe(localPostsBeforeBlockedRetry);
+    await expect(composer).toBeDisabled();
+    await composer.dispatchEvent('keydown', { key: 'Enter', bubbles: true });
+    expect(plane1TurnCalls).toBe(0);
+
+    // =========================================================================
+    // Target 3: Authenticated dual BYOK -> open re-login modal (unsubmitted) ->
+    //           confirm BYOK -> BYOS with delayed local 200 -> modal closes
+    //           synchronously, auth triggers disabled & origin edit blocked
+    //           during switch -> after local 200 completes, both sides & top bar
+    //           are BYOS with 54-char notice visible!
+    // =========================================================================
+    await signIn();
+    await expect(page.getByTestId('formal-channel-notice')).toHaveCount(1);
+    await expect(composer).toBeEnabled();
+
+    // Open re-login modal (leave unsubmitted!)
+    await page.getByTestId('masthead-auth-trigger').click();
+    await expect(page.getByTestId('desktop-relogin-modal')).toBeVisible();
+
+    // Confirm BYOK -> BYOS while delaying local POST 200
+    resetGate('releaseLocalModePost');
+    holdNextLocalModePost = true;
+    await modeSelect.selectOption('byos_internal_self_use');
+    await page.getByRole('button', { name: '确认再授权并切换' }).click();
+    await expect.poll(() => gates.releaseLocalModePost !== null).toBe(true);
+
+    // Modal MUST have closed synchronously; all auth triggers disabled; clicking cannot reopen modal!
+    await expect(page.getByTestId('desktop-relogin-modal')).toHaveCount(0);
+    await expect(page.getByTestId('masthead-auth-trigger')).toBeDisabled();
+    await expect(page.getByTestId('rail-auth-trigger')).toBeDisabled();
+    await page.getByTestId('masthead-auth-trigger').dispatchEvent('click');
+    await expect(page.getByTestId('desktop-relogin-modal')).toHaveCount(0);
+    await expect(composer).toBeDisabled();
+
+    // Release delayed local POST 200 -> both sides & top bar agree on BYOS with 54-char notice!
+    releaseGate('releaseLocalModePost');
+    await expect(page.getByTestId('byos-verbatim-notice')).toHaveCount(1);
+    await expect(page.getByTestId('formal-channel-notice')).toHaveCount(0);
+    expect(wave0SessionMode).toBe('byos_internal_self_use');
+    expect(localServerMode).toBe('byos_internal_self_use');
+    await expect(page.getByTestId('masthead-auth-trigger')).toBeEnabled();
+    await expect(page.getByTestId('masthead-auth-trigger')).toContainText('已认证');
+    await expect(composer).toBeEnabled();
+  });
 });
