@@ -2,6 +2,8 @@
 
 > **Role**: Concise navigation map & non-negotiable invariants for all coding agents (`Antigravity` / `Codex` / `Claude` / `Grok` / `Orca`). Detailed specs live in `docs/` (`Progressive Disclosure` — read `docs/index.md` and `docs/M0-SPEC.md` before designing or editing).
 
+- [90-Day Bets](BETS.md) · [Engineering OS](docs/engineering-os/README.md) — 公开赌注、三通道分流、七项门禁与验收回执（`docs/engineering-os/`、模板 `work/_templates/`）。
+
 ## 1. Product, Stack & Toolchain Baseline (Locked 2026-12-27 · F0 Freeze)
 - **Product**: `OpcOrbit` (`opcorbit-harness`) — domestic China SME AI Harness (`v0.11` 102 mainnet US × `v1.10 RC8 bf35166e` + Round 2 Patch-1/Patch-2 + 6 P2s + UI/UX V6 Quiet v4).
 - **Stack**: **Full-Stack TypeScript Flat Repository** (`Next.js 16` + `React 19` + `Zod 4` + `Drizzle ORM 0.45` + `PostgreSQL 18` + `Vercel AI SDK 7 ToolLoopAgent` + `Vitest` + `Playwright`). All web/backend roles stay strictly within the 41+1 flat directories; `apps/desktop` (Tauri 2 Mac App) and `apps/mobile` (React Native + Expo Router iOS App) are reserved exclusively for the native client lanes (`W2-M1`, `W2-M2`), while `packages/` is reserved strictly for physically isolated `packages/plane1-*` modules (`R4-01` guarded) and any non-`plane1-*` legacy `packages/` directories remain permanently forbidden.
@@ -73,6 +75,7 @@
 ## 3. Quick Commands (Node 24 + `pnpm@10.33.3`)
 - Bootstrap & smoke check: `bash scripts/init.sh`
 - Docs & 102-US registry check: `pnpm run check:docs`
+- Engineering OS mechanical gate: `pnpm run check:engineering-os`
 - Typecheck: `pnpm run typecheck`
 - Contract & integrity unit tests: `pnpm run test:contracts`
 - Production Next.js build: `pnpm run build`
