@@ -17,6 +17,7 @@ import {
   parseIfMatchVersion,
   requireAuthContext,
   uniformNotFoundResponse,
+  type StoredIdempotencyRecord,
 } from '@/http';
 import {
   idempotencyKeyRequiredResponse,
@@ -120,6 +121,36 @@ const PostRemindersBodySchema = z.union([
   DeferDecisionBodySchema,
   CreateReminderBodySchema,
 ]);
+
+type MutationReceiptMetadata = {
+  status: 200 | 201;
+  etagVersion: number;
+};
+
+const MutationReceiptBodySchema = z.record(z.string(), z.unknown());
+
+async function buildMutationReceipt(
+  options: Parameters<typeof apiSuccessResponse<Record<string, unknown>>>[0] &
+    MutationReceiptMetadata,
+): Promise<{
+  response: NextResponse;
+  record: MutationReceiptMetadata & Pick<StoredIdempotencyRecord, 'body'>;
+}> {
+  const rendered = apiSuccessResponse(options);
+  // Use the same serialized JSON for the replay record and a fresh client stream.
+  const json = await rendered.text();
+  const body = MutationReceiptBodySchema.parse(JSON.parse(json));
+  const { status, etagVersion } = options;
+
+  return {
+    response: new NextResponse(json, {
+      status,
+      statusText: rendered.statusText,
+      headers: rendered.headers,
+    }),
+    record: { status, etagVersion, body },
+  };
+}
 
 function mapRemindersErrorCode(err: RemindersP9Error) {
   switch (err.httpStatus) {
@@ -434,7 +465,7 @@ export async function POST(request: Request) {
       nextVersion = res.tenantVersion;
     }
 
-    const response = apiSuccessResponse({
+    const receipt = await buildMutationReceipt({
       status: statusCode,
       requestId,
       operationId,
@@ -448,7 +479,6 @@ export async function POST(request: Request) {
       data: responseData,
     });
 
-    const clonedBody = (await response.clone().json()) as Record<string, unknown>;
     runtime.recordIdempotency({
       tenantId: actor.tenantId,
       actorId: actor.actorId,
@@ -456,13 +486,11 @@ export async function POST(request: Request) {
       idempotencyKey,
       operationId,
       paramsHash,
-      status: statusCode,
-      body: clonedBody,
-      etagVersion: nextVersion,
+      ...receipt.record,
       createdAt: new Date().toISOString(),
     });
 
-    return response;
+    return receipt.response;
   } catch (err) {
     if (err instanceof RemindersP9Error) {
       if (err.httpStatus === 404) {

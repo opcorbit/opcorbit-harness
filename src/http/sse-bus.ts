@@ -1,4 +1,5 @@
-import type { Actor } from '@contracts/identity';
+import { randomUUID } from 'node:crypto';
+import { ActorIdSchema, TenantIdSchema, type Actor } from '@contracts/identity';
 import {
   SseEventFrameSchema,
   type SseEventFrame,
@@ -79,6 +80,7 @@ export function formatSseResyncDirective(directive: SseGapResyncDirective): stri
   return `event: resync\ndata: ${JSON.stringify(directive)}\n\n`;
 }
 
+/** Extracts a sequence only. Catch-up must also validate the cursor's stream. */
 export function parseLastEventSeq(lastEventId: string | null): number | null {
   if (!lastEventId || lastEventId.trim().length === 0) {
     return null;
@@ -96,9 +98,30 @@ export function parseLastEventSeq(lastEventId: string | null): number | null {
   return null;
 }
 
+function actorCursorPrefix(tenantId: string, actorId: string): string {
+  const joined = `${tenantId}_${actorId}`;
+  // Preserve legacy cursors whose identity has exactly one valid split.
+  for (let split = joined.indexOf('_'); split !== -1; split = joined.indexOf('_', split + 1)) {
+    if (
+      split !== tenantId.length &&
+      TenantIdSchema.safeParse(joined.slice(0, split)).success &&
+      ActorIdSchema.safeParse(joined.slice(split + 1)).success
+    ) {
+      // A dot cannot occur in either ID, so it uniquely marks the boundary.
+      return `cur_${tenantId}.${actorId}_`;
+    }
+  }
+  return `cur_${joined}_`;
+}
+
+function copyFrames(frames: readonly Readonly<SseEventFrame>[]): SseEventFrame[] {
+  return frames.map((frame) => ({ ...frame }));
+}
+
 interface ActorCursorLog {
+  readonly cursorPrefix: string;
   nextSeq: number;
-  frames: SseEventFrame[];
+  frames: Readonly<SseEventFrame>[];
 }
 
 /**
@@ -129,7 +152,7 @@ export class SseBus {
     const key = this.actorLogKey(tenantId, actorId);
     let log = this.actorLogs.get(key);
     if (!log) {
-      log = { nextSeq: 1, frames: [] };
+      log = { cursorPrefix: actorCursorPrefix(tenantId, actorId), nextSeq: 1, frames: [] };
       this.actorLogs.set(key, log);
     }
     return log;
@@ -139,14 +162,14 @@ export class SseBus {
     actor: Actor,
     event: StoredInternalEvent,
     authorizedVisibleCount: number,
-  ): SseEventFrame {
+  ): Readonly<SseEventFrame> {
     const log = this.getOrCreateActorLog(actor.tenantId, actor.actorId);
     const seq = log.nextSeq;
     log.nextSeq += 1;
 
     const frame = SseEventFrameSchema.parse({
       seq,
-      cursor: `cur_${actor.tenantId}_${actor.actorId}_${seq}`,
+      cursor: `${log.cursorPrefix}${seq}`,
       eventType: event.eventType,
       tenantId: event.tenantId,
       resourceId: event.resourceId,
@@ -206,7 +229,7 @@ export class SseBus {
     this.tenantEvents.set(stored.tenantId, list);
 
     // Project once per unique authorized actor in this tenant
-    const projectedFramesByActor = new Map<string, SseEventFrame>();
+    const projectedFramesByActor = new Map<string, Readonly<SseEventFrame>>();
     const actorPool = new Map<string, Actor>();
     for (const actor of knownActors) {
       if (actor.tenantId === stored.tenantId) {
@@ -247,7 +270,15 @@ export class SseBus {
       if (sub.actor.tenantId !== stored.tenantId) continue;
       const frame = projectedFramesByActor.get(sub.actor.actorId);
       if (frame) {
-        sub.onFrame(frame);
+        try {
+          const result = sub.onFrame({ ...frame });
+          // A void callback may still return a promise.
+          if (result !== undefined) {
+            void Promise.resolve(result).catch(() => {});
+          }
+        } catch {
+          // A failed subscriber must not interrupt the remaining deliveries.
+        }
       }
     }
 
@@ -268,13 +299,17 @@ export class SseBus {
       return {
         gapDetected: false,
         resyncDirective: null,
-        frames: [...log.frames],
+        frames: copyFrames(log.frames),
         latestSeq,
       };
     }
 
-    const parsedSeq = parseLastEventSeq(lastEventId);
-    if (parsedSeq === null) {
+    const cursor = lastEventId.trim();
+    const parsedSeq = parseLastEventSeq(cursor);
+    if (
+      parsedSeq === null ||
+      (!/^\d+$/.test(cursor) && cursor !== `${log.cursorPrefix}${parsedSeq}`)
+    ) {
       return {
         gapDetected: true,
         resyncDirective: {
@@ -288,7 +323,7 @@ export class SseBus {
           latestSeq,
           emittedAt: new Date().toISOString(),
         },
-        frames: [...log.frames],
+        frames: copyFrames(log.frames),
         latestSeq,
       };
     }
@@ -325,6 +360,7 @@ export class SseBus {
 
     const earliestAvailableSeq = log.frames[0]?.seq ?? latestSeq + 1;
     const expectedNextSeq = parsedSeq + 1;
+    const frames = copyFrames(log.frames.filter((frame) => frame.seq > parsedSeq));
 
     // Retention window evicted events between parsedSeq and earliestAvailableSeq
     if (earliestAvailableSeq > expectedNextSeq) {
@@ -341,7 +377,7 @@ export class SseBus {
           latestSeq,
           emittedAt: new Date().toISOString(),
         },
-        frames: log.frames.filter((f) => f.seq > parsedSeq),
+        frames,
         latestSeq,
       };
     }
@@ -349,7 +385,7 @@ export class SseBus {
     return {
       gapDetected: false,
       resyncDirective: null,
-      frames: log.frames.filter((f) => f.seq > parsedSeq),
+      frames,
       latestSeq,
     };
   }
@@ -367,10 +403,18 @@ export class SseBus {
 
   getActorFrames(actor: Actor): SseEventFrame[] {
     const log = this.getOrCreateActorLog(actor.tenantId, actor.actorId);
-    return [...log.frames];
+    return copyFrames(log.frames);
   }
 
   clearActorLog(tenantId: string, actorId: string): void {
-    this.actorLogs.delete(this.actorLogKey(tenantId, actorId));
+    const key = this.actorLogKey(tenantId, actorId);
+    if (!this.actorLogs.has(key)) return;
+
+    // Restart sequence numbers in a namespace that cannot match pre-clear cursors.
+    this.actorLogs.set(key, {
+      cursorPrefix: `cur_~${randomUUID()}_`,
+      nextSeq: 1,
+      frames: [],
+    });
   }
 }

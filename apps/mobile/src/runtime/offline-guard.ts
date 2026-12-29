@@ -50,6 +50,13 @@ export type VerifiedTargetKind =
   | 'work_item';
 
 const SHA256_HEX_RE = /^[a-f0-9]{64}$/;
+const targetVersionHistory = Symbol('targetVersionHistory');
+
+interface TargetVersionHistory {
+  syncGeneration: number;
+  versions: ReadonlyMap<string, number>;
+  lastScope: ReadonlySet<string>;
+}
 
 export interface VerifiedTargetSnapshot {
   targetId: string;
@@ -97,12 +104,15 @@ export interface OfflineGuardState {
   appLifecycleLocked: boolean;
   /** Monotonic barrier incremented on offline, background, account switch, and revocation */
   syncGeneration: number;
+  /** Response version for the last verified target scope */
   lastServerVersion: number;
   lastPolicyEpoch: number;
   lastControlEpoch: number;
   lastSyncedAt: string | null;
   /** Authoritative target snapshots re-read from server, keyed by targetId */
   verifiedTargets: Record<string, VerifiedTargetSnapshot>;
+  /** Same-generation comparison data survives session-only locks and changes in target scope. */
+  [targetVersionHistory]?: TargetVersionHistory | null;
 }
 
 export interface ActionGateDecision {
@@ -147,6 +157,108 @@ function isValidTargetSnapshot(
   return true;
 }
 
+function areEquivalentTargetSnapshots(
+  left: VerifiedTargetSnapshot,
+  right: VerifiedTargetSnapshot,
+): boolean {
+  if (
+    left.targetKind !== right.targetKind ||
+    left.projectId !== right.projectId ||
+    left.version !== right.version ||
+    left.renderedSha256 !== right.renderedSha256 ||
+    left.policyEpoch !== right.policyEpoch ||
+    left.controlEpoch !== right.controlEpoch ||
+    left.status !== right.status ||
+    (left.approvalReceiptId ?? null) !== (right.approvalReceiptId ?? null) ||
+    (left.inboxId ?? null) !== (right.inboxId ?? null) ||
+    (left.inboxSourceVersion ?? null) !== (right.inboxSourceVersion ?? null) ||
+    !Array.isArray(left.allowedActions) ||
+    !Array.isArray(right.allowedActions)
+  ) {
+    return false;
+  }
+
+  const leftActions = new Set(left.allowedActions);
+  const rightActions = new Set(right.allowedActions);
+  return (
+    leftActions.size === rightActions.size &&
+    [...leftActions].every((action) => rightActions.has(action))
+  );
+}
+
+function collectVerifiedTargets(
+  snapshots: VerifiedTargetSnapshot[],
+  syncGeneration: number,
+): Record<string, VerifiedTargetSnapshot> | null {
+  const seen = new Map<string, VerifiedTargetSnapshot>();
+  const verified: [string, VerifiedTargetSnapshot][] = [];
+  for (const snap of snapshots) {
+    const duplicate = seen.get(snap.targetId);
+    if (duplicate) {
+      if (!areEquivalentTargetSnapshots(duplicate, snap)) return null;
+      continue;
+    }
+    seen.set(snap.targetId, snap);
+
+    const bound = { ...snap, syncGeneration };
+    if (isValidTargetSnapshot(bound, syncGeneration)) {
+      bound.allowedActions = [...bound.allowedActions];
+      verified.push([bound.targetId, bound]);
+    }
+  }
+  return Object.fromEntries(verified);
+}
+
+function targetIdentity(snap: VerifiedTargetSnapshot): string {
+  return JSON.stringify([snap.projectId, snap.targetKind, snap.targetId]);
+}
+
+function getTargetVersionHistory(state: OfflineGuardState): TargetVersionHistory {
+  const history = state[targetVersionHistory];
+  if (history?.syncGeneration === state.syncGeneration) return history;
+
+  const versions = new Map<string, number>();
+  if (state.targetSnapshotVerified) {
+    for (const snap of Object.values(state.verifiedTargets)) {
+      if (snap.syncGeneration === state.syncGeneration) {
+        versions.set(targetIdentity(snap), snap.version);
+      }
+    }
+  }
+  return {
+    syncGeneration: state.syncGeneration,
+    versions,
+    lastScope: new Set(versions.keys()),
+  };
+}
+
+function advanceTargetVersionHistory(
+  prev: OfflineGuardState,
+  nextTargets: Record<string, VerifiedTargetSnapshot>,
+  nextServerVersion: number,
+): TargetVersionHistory | null {
+  const history = getTargetVersionHistory(prev);
+  const versions = new Map(history.versions);
+  const scope = new Set<string>();
+  for (const snap of Object.values(nextTargets)) {
+    const identity = targetIdentity(snap);
+    const priorVersion = versions.get(identity);
+    if (priorVersion !== undefined && snap.version < priorVersion) return null;
+    scope.add(identity);
+    versions.set(identity, snap.version);
+  }
+
+  // The response version summarizes the target scope, which can change between reads.
+  if (
+    nextServerVersion < prev.lastServerVersion &&
+    scope.size === history.lastScope.size &&
+    [...scope].every((identity) => history.lastScope.has(identity))
+  ) {
+    return null;
+  }
+  return { syncGeneration: prev.syncGeneration, versions, lastScope: scope };
+}
+
 export function createInitialOfflineGuardState(
   initialVersion = 1,
   initialControlEpoch = 1,
@@ -155,16 +267,7 @@ export function createInitialOfflineGuardState(
   initialPolicyEpoch = 1,
 ): OfflineGuardState {
   const syncGeneration = 1;
-  const verifiedTargets: Record<string, VerifiedTargetSnapshot> = {};
-  for (const snap of initialTargets) {
-    const normalized: VerifiedTargetSnapshot = {
-      ...snap,
-      syncGeneration,
-    };
-    if (isValidTargetSnapshot(normalized, syncGeneration)) {
-      verifiedTargets[normalized.targetId] = normalized;
-    }
-  }
+  const verifiedTargets = collectVerifiedTargets(initialTargets, syncGeneration) ?? {};
   const hasVerifiedTargets = Object.keys(verifiedTargets).length > 0;
   const authoritative =
     versionSyncState === 'authoritative' && hasVerifiedTargets;
@@ -217,6 +320,7 @@ export function markVersionSyncStaleOffline(
     targetSnapshotVerified: false,
     syncGeneration: prev.syncGeneration + 1,
     verifiedTargets: {},
+    [targetVersionHistory]: null,
   };
 }
 
@@ -240,6 +344,7 @@ export function markAccountSwitchLocked(
     targetSnapshotVerified: false,
     syncGeneration: prev.syncGeneration + 1,
     verifiedTargets: {},
+    [targetVersionHistory]: null,
   };
 }
 
@@ -266,6 +371,7 @@ export function markLifecycleTransitionLocked(
       targetSnapshotVerified: false,
       syncGeneration: prev.syncGeneration + 1,
       verifiedTargets: {},
+      [targetVersionHistory]: null,
     };
   }
   // Returning to active foreground: lift lifecycle flag only, keep rehydrate lock until server re-read!
@@ -318,6 +424,7 @@ export function recordSessionEpochOnly(
     lastPolicyEpoch: sessionTruth.policyEpoch,
     lastControlEpoch: sessionTruth.controlEpoch,
     verifiedTargets: {},
+    [targetVersionHistory]: getTargetVersionHistory(prev),
   };
 }
 
@@ -356,6 +463,7 @@ export function applyConnectivityChange(
       targetSnapshotVerified: false,
       syncGeneration: prev.syncGeneration + 1,
       verifiedTargets: {},
+      [targetVersionHistory]: null,
     };
   }
 
@@ -416,6 +524,7 @@ export function completeServerRehydrate(
       sessionEpochVerified: false,
       targetSnapshotVerified: false,
       verifiedTargets: {},
+      [targetVersionHistory]: null,
     };
   }
 
@@ -428,6 +537,7 @@ export function completeServerRehydrate(
       sessionEpochVerified: false,
       targetSnapshotVerified: false,
       verifiedTargets: {},
+      [targetVersionHistory]: null,
     };
   }
 
@@ -439,17 +549,11 @@ export function completeServerRehydrate(
     return prev;
   }
 
-  const incomingTargets = serverTruth.verifiedTargets ?? [];
-  const nextTargets: Record<string, VerifiedTargetSnapshot> = {};
-  for (const snap of incomingTargets) {
-    const bound: VerifiedTargetSnapshot = {
-      ...snap,
-      syncGeneration: prev.syncGeneration,
-    };
-    if (isValidTargetSnapshot(bound, prev.syncGeneration)) {
-      nextTargets[bound.targetId] = bound;
-    }
-  }
+  const nextTargets = collectVerifiedTargets(
+    serverTruth.verifiedTargets ?? [],
+    prev.syncGeneration,
+  );
+  if (nextTargets === null) return prev;
 
   // R0-03a Hard Invariant: NEVER unlock without verified target snapshots!
   if (Object.keys(nextTargets).length === 0) {
@@ -463,8 +567,12 @@ export function completeServerRehydrate(
       lastPolicyEpoch: serverTruth.policyEpoch ?? prev.lastPolicyEpoch,
       lastControlEpoch: serverTruth.controlEpoch,
       verifiedTargets: {},
+      [targetVersionHistory]: getTargetVersionHistory(prev),
     };
   }
+
+  const history = advanceTargetVersionHistory(prev, nextTargets, serverTruth.version);
+  if (history === null) return prev;
 
   return {
     ...prev,
@@ -478,6 +586,7 @@ export function completeServerRehydrate(
     lastControlEpoch: serverTruth.controlEpoch,
     lastSyncedAt: serverTruth.syncedAt ?? new Date().toISOString(),
     verifiedTargets: nextTargets,
+    [targetVersionHistory]: history,
   };
 }
 

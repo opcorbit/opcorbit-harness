@@ -246,6 +246,7 @@ export interface NeedsYouCard {
   title: string;
   summary: string;
   actionKind: NeedsYouActionKind;
+  decisionState?: 'rejected' | 'recorded_execution_pending' | 'execution_revoked' | 'report_adopted' | 'report_review_authorized' | 'deferred';
   status: NeedsYouCardStatus;
   version: number;
   opportunityId?: string;
@@ -342,6 +343,8 @@ export interface CommuteBackendAdapter {
     decision: 'approve' | 'reject';
     note?: string;
     ifMatchVersion: number;
+    expectedPolicyEpoch?: number;
+    displayedNotice?: string;
     controlEpoch: number;
     operationId: string;
     idempotencyKey: string;

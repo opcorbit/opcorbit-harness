@@ -1,3 +1,4 @@
+import { fixtureSandboxCompletion } from '../../helpers/sandbox-echo-fixture';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { beforeEach, describe, expect, it } from 'vitest';
@@ -291,6 +292,7 @@ describe('W2-S3 · REST Routes (switch-model & reopen) + Commercial Quiet v4 UI'
   });
 
   it('enforces If-Match, operationId, old-version immutability, rerun leaf receipts & side-effect block on /reopen', async () => {
+    using sandboxFixture = process.platform === 'linux' ? fixtureSandboxCompletion() : undefined;
     const runtime = resetRuntimeState();
     ACTOR_HEADERS = createSignedAuthHeaders('approver_a');
 
@@ -484,7 +486,7 @@ describe('W2-S3 · REST Routes (switch-model & reopen) + Commercial Quiet v4 UI'
       }),
       { params: Promise.resolve({ id: convId }) },
     );
-    expect(rerunRes.status).toBe(200);
+    expect(rerunRes.status, await rerunRes.clone().text()).toBe(200);
     const rerunJson = (await rerunRes.json()) as {
       data: {
         preservedOldVersion: boolean;

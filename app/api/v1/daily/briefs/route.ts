@@ -9,6 +9,10 @@ import {
   SyntheticCalendarSlotSchema,
   SyntheticDailySourceItemSchema,
   SyntheticSourceStatusSchema,
+  type DailyDecisionRecord,
+  type EveningBriefRecord,
+  type MorningBriefRecord,
+  type MorningEveningDiffResult,
 } from '@/domain/daily';
 import {
   apiErrorResponse,
@@ -102,6 +106,18 @@ const DailyPostSchema = z.discriminatedUnion('action', [
   DecisionActionSchema,
   DiffActionSchema,
 ]);
+
+type DailyPostReceipt = {
+  version: number;
+  allowedActions: string[];
+} & (
+  | { status: 201; data: { morningBrief: MorningBriefRecord } }
+  | { status: 201; data: { eveningBrief: EveningBriefRecord } }
+  | { status: 200; data: { decision: DailyDecisionRecord } }
+  | { status: 200; data: { diff: MorningEveningDiffResult } }
+);
+
+const JsonObjectSchema = z.record(z.string(), z.unknown());
 
 export async function GET(request: Request) {
   const requestId = createRequestId(request);
@@ -242,6 +258,39 @@ export async function POST(request: Request) {
   const policyEpoch = runtime.getTenantPolicyEpoch(actor.tenantId);
   const controlEpoch = runtime.controlPlane.getControlEpoch(actor.tenantId, null);
 
+  const finishReceipt = async ({ status, version, allowedActions, data }: DailyPostReceipt) => {
+    const formatted = apiSuccessResponse({
+      status,
+      requestId,
+      operationId,
+      etagVersion: version,
+      meta: buildDefaultMeta({ workRev: version, policyEpoch, controlEpoch, allowedActions }),
+      data,
+    });
+    const serialized = await formatted.text();
+    const body = JsonObjectSchema.parse(JSON.parse(serialized));
+
+    runtime.recordIdempotency({
+      tenantId: actor.tenantId,
+      actorId: actor.actorId,
+      scope,
+      idempotencyKey,
+      operationId,
+      paramsHash,
+      status,
+      body,
+      etagVersion: version,
+      createdAt: new Date().toISOString(),
+    });
+
+    // The caller receives a fresh stream containing the formatted receipt.
+    return new NextResponse(serialized, {
+      status,
+      statusText: formatted.statusText,
+      headers: formatted.headers,
+    });
+  };
+
   try {
     if (parsed.data.action === 'morning_brief') {
       const { brief, version } = service.createOrRefreshMorningBrief({
@@ -266,34 +315,12 @@ export async function POST(request: Request) {
         generatedAt: parsed.data.generatedAt,
       });
 
-      const response = apiSuccessResponse({
+      return await finishReceipt({
         status: 201,
-        requestId,
-        operationId,
-        etagVersion: version,
-        meta: buildDefaultMeta({
-          workRev: version,
-          policyEpoch,
-          controlEpoch,
-          allowedActions: ['daily_decision', 'evening_brief'],
-        }),
+        version,
+        allowedActions: ['daily_decision', 'evening_brief'],
         data: { morningBrief: brief },
       });
-
-      const clonedBody = (await response.clone().json()) as Record<string, unknown>;
-      runtime.recordIdempotency({
-        tenantId: actor.tenantId,
-        actorId: actor.actorId,
-        scope,
-        idempotencyKey,
-        operationId,
-        paramsHash,
-        status: 201,
-        body: clonedBody,
-        etagVersion: version,
-        createdAt: new Date().toISOString(),
-      });
-      return response;
     }
 
     if (parsed.data.action === 'evening_brief') {
@@ -318,34 +345,12 @@ export async function POST(request: Request) {
         generatedAt: parsed.data.generatedAt,
       });
 
-      const response = apiSuccessResponse({
+      return await finishReceipt({
         status: 201,
-        requestId,
-        operationId,
-        etagVersion: version,
-        meta: buildDefaultMeta({
-          workRev: version,
-          policyEpoch,
-          controlEpoch,
-          allowedActions: ['diff_carryover'],
-        }),
+        version,
+        allowedActions: ['diff_carryover'],
         data: { eveningBrief: brief },
       });
-
-      const clonedBody = (await response.clone().json()) as Record<string, unknown>;
-      runtime.recordIdempotency({
-        tenantId: actor.tenantId,
-        actorId: actor.actorId,
-        scope,
-        idempotencyKey,
-        operationId,
-        paramsHash,
-        status: 201,
-        body: clonedBody,
-        etagVersion: version,
-        createdAt: new Date().toISOString(),
-      });
-      return response;
     }
 
     if (parsed.data.action === 'daily_decision') {
@@ -365,34 +370,12 @@ export async function POST(request: Request) {
         decidedAt: parsed.data.decidedAt,
       });
 
-      const response = apiSuccessResponse({
+      return await finishReceipt({
         status: 200,
-        requestId,
-        operationId,
-        etagVersion: version,
-        meta: buildDefaultMeta({
-          workRev: version,
-          policyEpoch,
-          controlEpoch,
-          allowedActions: ['evening_brief', 'diff_carryover'],
-        }),
+        version,
+        allowedActions: ['evening_brief', 'diff_carryover'],
         data: { decision },
       });
-
-      const clonedBody = (await response.clone().json()) as Record<string, unknown>;
-      runtime.recordIdempotency({
-        tenantId: actor.tenantId,
-        actorId: actor.actorId,
-        scope,
-        idempotencyKey,
-        operationId,
-        paramsHash,
-        status: 200,
-        body: clonedBody,
-        etagVersion: version,
-        createdAt: new Date().toISOString(),
-      });
-      return response;
     }
 
     const diff = service.computeDiff({
@@ -403,34 +386,12 @@ export async function POST(request: Request) {
       computedAt: parsed.data.computedAt,
     });
 
-    const response = apiSuccessResponse({
+    return await finishReceipt({
       status: 200,
-      requestId,
-      operationId,
-      etagVersion: currentVersion,
-      meta: buildDefaultMeta({
-        workRev: currentVersion,
-        policyEpoch,
-        controlEpoch,
-        allowedActions: ['carryover_to_next_morning'],
-      }),
+      version: currentVersion,
+      allowedActions: ['carryover_to_next_morning'],
       data: { diff },
     });
-
-    const clonedBody = (await response.clone().json()) as Record<string, unknown>;
-    runtime.recordIdempotency({
-      tenantId: actor.tenantId,
-      actorId: actor.actorId,
-      scope,
-      idempotencyKey,
-      operationId,
-      paramsHash,
-      status: 200,
-      body: clonedBody,
-      etagVersion: currentVersion,
-      createdAt: new Date().toISOString(),
-    });
-    return response;
   } catch (err) {
     if (err instanceof DailyDomainError) {
       if (err.httpStatus === 404) {

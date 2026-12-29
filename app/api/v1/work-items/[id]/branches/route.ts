@@ -215,6 +215,26 @@ const BranchActionBodySchema = z.discriminatedUnion('action', [
   }),
 ]);
 
+type BranchSuccessReceipt = Readonly<{
+  bodyText: string;
+  init: Readonly<Pick<Response, 'status' | 'statusText' | 'headers'>>;
+}>;
+
+async function prepareBranchSuccessReceipt<TData>(
+  params: Parameters<typeof apiSuccessResponse<TData>>[0],
+): Promise<BranchSuccessReceipt> {
+  const formatted = apiSuccessResponse(params);
+  // Consume the formatter's stream here so the caller receives a fresh body.
+  return {
+    bodyText: await formatted.text(),
+    init: {
+      status: formatted.status,
+      statusText: formatted.statusText,
+      headers: formatted.headers,
+    },
+  };
+}
+
 function checkOptionalDeviceTrust(
   request: Request,
   tenantId: string,
@@ -579,7 +599,7 @@ export async function POST(
     collabService.save(updated);
     runtime.saveWorkGraph(updated.managed, 'work.changed');
 
-    const response = apiSuccessResponse({
+    const receipt = await prepareBranchSuccessReceipt({
       requestId,
       operationId,
       etagVersion: updated.managed.graph.graphRev,
@@ -599,23 +619,21 @@ export async function POST(
       },
     });
 
-    if (idempotencyKey) {
-      const cloned = (await response.clone().json()) as Record<string, unknown>;
-      runtime.recordIdempotency({
-        tenantId: actor.tenantId,
-        actorId: actor.actorId,
-        scope,
-        idempotencyKey,
-        operationId,
-        paramsHash,
-        status: 200,
-        body: cloned,
-        etagVersion: updated.managed.graph.graphRev,
-        createdAt: new Date().toISOString(),
-      });
-    }
+    const body = JSON.parse(receipt.bodyText) as Record<string, unknown>;
+    runtime.recordIdempotency({
+      tenantId: actor.tenantId,
+      actorId: actor.actorId,
+      scope,
+      idempotencyKey,
+      operationId,
+      paramsHash,
+      status: receipt.init.status,
+      body,
+      etagVersion: updated.managed.graph.graphRev,
+      createdAt: new Date().toISOString(),
+    });
 
-    return response;
+    return new NextResponse(receipt.bodyText, receipt.init);
   } catch (err) {
     if (err instanceof SingleActiveSlotError) {
       return apiErrorResponse({

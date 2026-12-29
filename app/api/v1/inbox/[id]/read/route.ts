@@ -15,6 +15,7 @@ import {
   requireAuthContext,
   uniformNotFoundResponse,
   withCorePersistenceTransaction,
+  type StoredIdempotencyRecord,
 } from '@/http';
 import {
   idempotencyKeyRequiredResponse,
@@ -22,6 +23,40 @@ import {
 } from '@/http/errors';
 
 export const dynamic = 'force-dynamic';
+
+type ReplayRecord = Pick<StoredIdempotencyRecord, 'body' | 'status' | 'etagVersion'>;
+
+type SerializedReadReceipt = Readonly<{
+  json: string;
+  body: StoredIdempotencyRecord['body'];
+  status: number;
+  headers: Headers;
+}>;
+
+async function serializeReadReceipt(
+  input: Parameters<typeof apiSuccessResponse>[0],
+): Promise<SerializedReadReceipt> {
+  const response = apiSuccessResponse(input);
+  // Keep the formatter's validated JSON for persistence and the eventual client response.
+  const json = await response.text();
+  const body: unknown = JSON.parse(json);
+  if (body === null || typeof body !== 'object' || Array.isArray(body)) {
+    throw new TypeError('Inbox read receipt must be a JSON object');
+  }
+  return { json, body: { ...body }, status: response.status, headers: response.headers };
+}
+
+function replayReadReceipt(record: ReplayRecord, requestId: string): NextResponse {
+  return NextResponse.json(record.body, {
+    status: record.status,
+    headers: {
+      'Cache-Control': 'no-store',
+      'X-Idempotency-Replayed': 'true',
+      'x-request-id': requestId,
+      ...(record.etagVersion !== undefined ? { ETag: `"v${record.etagVersion}"` } : {}),
+    },
+  });
+}
 
 export async function POST(
   request: Request,
@@ -125,17 +160,7 @@ export async function POST(
     });
   }
   if (idem.kind === 'replay') {
-    return NextResponse.json(idem.record.body, {
-      status: idem.record.status,
-      headers: {
-        'Cache-Control': 'no-store',
-        'X-Idempotency-Replayed': 'true',
-        'x-request-id': requestId,
-        ...(idem.record.etagVersion !== undefined
-          ? { ETag: `"v${idem.record.etagVersion}"` }
-          : {}),
-      },
-    });
+    return replayReadReceipt(idem.record, requestId);
   }
 
   // Codex P1-10 + Grok P0-2: Commit-Before-Publish!
@@ -146,7 +171,7 @@ export async function POST(
   }
 
   const readAt = new Date().toISOString();
-  const response = apiSuccessResponse({
+  const receipt = await serializeReadReceipt({
     requestId,
     operationId,
     etagVersion: staged.sourceVersion,
@@ -169,8 +194,7 @@ export async function POST(
     },
   });
 
-  const cloned = (await response.clone().json()) as Record<string, unknown>;
-  const idemRec = {
+  const idemRec: StoredIdempotencyRecord = {
     tenantId: actor.tenantId,
     actorId: actor.actorId,
     scope,
@@ -178,16 +202,14 @@ export async function POST(
     operationId,
     paramsHash,
     expectedVersion: ifMatch.version,
-    outcomeStatus: 'completed' as const,
-    status: 200,
-    body: cloned,
+    outcomeStatus: 'completed',
+    status: receipt.status,
+    body: receipt.body,
     etagVersion: staged.sourceVersion,
     createdAt: readAt,
   };
 
-  let pgReplayBody: Record<string, unknown> | null = null;
-  let pgReplayStatus = 200;
-  let pgReplayEtag: number | undefined;
+  const durableResult: { replay?: ReplayRecord } = {};
   try {
     await withCorePersistenceTransaction(runtime, async (tx) => {
       const pgRes = await tx.reserveIdempotencyInFlight({
@@ -201,9 +223,7 @@ export async function POST(
         createdAt: readAt,
       });
       if (pgRes.kind === 'replay') {
-        pgReplayBody = pgRes.record.body;
-        pgReplayStatus = pgRes.record.status;
-        pgReplayEtag = pgRes.record.etagVersion;
+        durableResult.replay = pgRes.record;
         return;
       }
       await tx.upsertInboxItem(staged, readAt);
@@ -215,20 +235,13 @@ export async function POST(
     throw err;
   }
 
-  if (pgReplayBody !== null) {
-    return NextResponse.json(pgReplayBody, {
-      status: pgReplayStatus,
-      headers: {
-        'Cache-Control': 'no-store',
-        'X-Idempotency-Replayed': 'true',
-        'x-request-id': requestId,
-        ...(pgReplayEtag !== undefined ? { ETag: `"v${pgReplayEtag}"` } : {}),
-      },
-    });
+  if (durableResult.replay) {
+    return replayReadReceipt(durableResult.replay, requestId);
   }
 
   // Publish into live memory ONLY AFTER PG18 COMMIT succeeded!
   runtime.publishInboxItem(staged);
   runtime.recordIdempotency(idemRec);
-  return response;
+  // Give the client a fresh body after the transaction and in-memory publication.
+  return new NextResponse(receipt.json, { status: receipt.status, headers: receipt.headers });
 }

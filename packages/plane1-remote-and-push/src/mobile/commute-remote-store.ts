@@ -65,6 +65,7 @@ export interface CommuteRemoteSnapshot {
 
 export interface CommuteRemoteStoreOptions {
   backend: CommuteBackendAdapter;
+  auditCompetingAnswers?: boolean;
   pushDispatcher?: MobilePushDispatcher;
   onRevokePushTokens?: (scope: {
     tenantId?: string;
@@ -112,6 +113,15 @@ export interface CommuteDecisionOutcome {
   serverReceipt: PersistedDecisionReceipt | null;
   gateDecision?: CommuteActionGateDecision;
   message: string;
+}
+
+interface CommuteDecisionParams {
+  cardId: string;
+  decision: 'approve' | 'reject';
+  note?: string;
+  displayedNotice?: string;
+  expectedVersion?: number;
+  expectedPolicyEpoch?: number;
 }
 
 export type CommuteDeepLinkNavigationResult =
@@ -171,6 +181,7 @@ function isValidPersistedReceipt(
  */
 export class CommuteRemoteStore {
   private readonly backend: CommuteBackendAdapter;
+  private readonly auditCompetingAnswers: boolean;
   private readonly pushDispatcher?: MobilePushDispatcher;
   private readonly onRevokePushTokens?: CommuteRemoteStoreOptions['onRevokePushTokens'];
   private readonly now: () => number;
@@ -178,10 +189,14 @@ export class CommuteRemoteStore {
 
   private sessionToken: string | null = null;
   private sessionEpoch = 0;
+  private rehydrateSequence = 0;
+  private pendingDecisionCards = new Set<string>();
+  private readonly authoritativeCards = new Map<string, NeedsYouCard>();
   private snapshot: CommuteRemoteSnapshot;
 
   constructor(options: CommuteRemoteStoreOptions) {
     this.backend = options.backend;
+    this.auditCompetingAnswers = options.auditCompetingAnswers === true;
     this.pushDispatcher = options.pushDispatcher;
     this.onRevokePushTokens = options.onRevokePushTokens;
     this.now = options.now ?? (() => Date.now());
@@ -268,6 +283,36 @@ export class CommuteRemoteStore {
     );
   }
 
+  private discardedRehydrate(message: string): CommuteRehydrateOutcome {
+    return {
+      ok: false,
+      revoked: this.snapshot.revoked,
+      serverVersion: this.snapshot.offlineGuard.lastServerVersion,
+      controlEpoch: this.snapshot.controlEpoch,
+      rehydratedCardCount: 0,
+      message,
+    };
+  }
+
+  private decisionConflict(
+    decision: CommuteDecisionParams['decision'],
+    operationId: string | null,
+    message: string,
+  ): CommuteDecisionOutcome {
+    return {
+      ok: false,
+      approved: false,
+      decision,
+      httpStatus: 409,
+      blockedByF07: false,
+      revoked: false,
+      localReceiptGenerated: false,
+      operationId,
+      serverReceipt: null,
+      message,
+    };
+  }
+
   /**
    * Authenticates an active mobile session (in-memory Bearer token only).
    * Starts fail-closed (`stale_offline`) until `rehydrateFromServer()` confirms authoritative targets.
@@ -280,6 +325,12 @@ export class CommuteRemoteStore {
 
     this.sessionEpoch += 1;
     this.sessionToken = token;
+    this.pendingDecisionCards = new Set();
+    this.authoritativeCards.clear();
+    const scopeChanged =
+      this.snapshot.actorId !== params.actorId ||
+      this.snapshot.tenantId !== params.tenantId ||
+      this.snapshot.deviceId !== params.deviceId;
 
     if (params.pushRegistration && this.pushDispatcher) {
       this.pushDispatcher.registerDeviceToken({
@@ -316,6 +367,16 @@ export class CommuteRemoteStore {
       revoked: false,
       revocationReason: null,
       offlineGuard: guardWithCurrentConnectivity,
+      ...(scopeChanged ? {
+        needsYouCards: [],
+        selectedCardId: null,
+        chatDraft: '',
+        chatMessages: [],
+        selectedSessionId: null,
+        activeRuns: [],
+        selectedDispatchId: null,
+        lastPushRevocation: null,
+      } : {}),
       lastActionFeedback:
         '已完成服务端会话绑定，待按服务端当前版本重读目标记录后开放审批。',
     });
@@ -358,6 +419,7 @@ export class CommuteRemoteStore {
       next,
     );
     const offlineNow = isCommuteEffectivelyOffline(nextGuard);
+    if (offlineNow) this.rehydrateSequence += 1;
     this.commit({
       offlineGuard: nextGuard,
       lastActionFeedback: offlineNow
@@ -418,6 +480,8 @@ export class CommuteRemoteStore {
 
     const startRevocationGeneration = this.snapshot.revocationGeneration;
     const startSessionEpoch = this.sessionEpoch;
+    const requestSequence = ++this.rehydrateSequence;
+    const superseded = '在途重读已被后续重读或连接变化取代。';
 
     let res;
     try {
@@ -429,14 +493,10 @@ export class CommuteRemoteStore {
       });
     } catch {
       if (this.isAsyncWriteStale(startRevocationGeneration, startSessionEpoch)) {
-        return {
-          ok: false,
-          revoked: this.snapshot.revoked,
-          serverVersion: this.snapshot.offlineGuard.lastServerVersion,
-          controlEpoch: this.snapshot.controlEpoch,
-          rehydratedCardCount: 0,
-          message: '在途重读因撤权或会话切换已作废，已静默丢弃。',
-        };
+        return this.discardedRehydrate('在途重读因撤权或会话切换已作废。');
+      }
+      if (requestSequence !== this.rehydrateSequence) {
+        return this.discardedRehydrate(superseded);
       }
       const staleGuard = markCommuteVersionSyncStaleOffline(
         this.snapshot.offlineGuard,
@@ -458,14 +518,7 @@ export class CommuteRemoteStore {
     // P0-4 Hard Fencing: if C01 revocation or session switch happened while await was in flight,
     // 100% silently discard the late HTTP response so cleared screen/badges/cards NEVER resurrect!
     if (this.isAsyncWriteStale(startRevocationGeneration, startSessionEpoch)) {
-      return {
-        ok: false,
-        revoked: this.snapshot.revoked,
-        serverVersion: this.snapshot.offlineGuard.lastServerVersion,
-        controlEpoch: this.snapshot.controlEpoch,
-        rehydratedCardCount: 0,
-        message: '在途重读因撤权或会话世代变更已作废，已静默丢弃迟到响应。',
-      };
+      return this.discardedRehydrate('在途重读因撤权或会话切换已作废。');
     }
 
     if (!res.ok) {
@@ -480,14 +533,10 @@ export class CommuteRemoteStore {
         this.revokeAndClearScreen(
           res.errorCode ?? `http_${res.httpStatus}_revoked`,
         );
-        return {
-          ok: false,
-          revoked: true,
-          serverVersion: this.snapshot.offlineGuard.lastServerVersion,
-          controlEpoch: this.snapshot.controlEpoch,
-          rehydratedCardCount: 0,
-          message: res.message,
-        };
+        return this.discardedRehydrate(res.message);
+      }
+      if (requestSequence !== this.rehydrateSequence) {
+        return this.discardedRehydrate(superseded);
       }
 
       const staleGuard = markCommuteVersionSyncStaleOffline(
@@ -507,9 +556,32 @@ export class CommuteRemoteStore {
       };
     }
 
+    if (requestSequence !== this.rehydrateSequence) {
+      return this.discardedRehydrate(superseded);
+    }
+    if (
+      res.serverVersion < this.snapshot.offlineGuard.lastServerVersion ||
+      res.controlEpoch < this.snapshot.controlEpoch
+    ) {
+      return this.discardedRehydrate('服务端重读的版本或控制纪元已过期。');
+    }
+
     const rehydratedTargets: Record<string, number> = {};
+    const visibleCardIds = new Set(this.snapshot.needsYouCards.map(({ cardId }) => cardId));
+    const nextCards: NeedsYouCard[] = [];
     for (const card of res.cards) {
+      // A newer projection can still carry a stale version of an individual card.
+      const known = this.authoritativeCards.get(card.cardId);
+      if (known && (
+        card.version < known.version ||
+        (card.version === known.version && known.status !== 'pending' && card.status === 'pending')
+      )) {
+        if (visibleCardIds.has(card.cardId)) nextCards.push(known);
+        continue;
+      }
+      this.authoritativeCards.set(card.cardId, card);
       rehydratedTargets[card.cardId] = card.version;
+      nextCards.push(card);
     }
 
     const nextGuard = completeCommuteServerRehydrate(
@@ -525,7 +597,7 @@ export class CommuteRemoteStore {
     this.commit({
       controlEpoch: res.controlEpoch,
       offlineGuard: nextGuard,
-      needsYouCards: [...res.cards],
+      needsYouCards: nextCards,
       ...(res.runs ? { activeRuns: [...res.runs] } : {}),
       ...(res.messages ? { chatMessages: [...res.messages] } : {}),
       lastActionFeedback: `已完成服务端权威重读（v${res.serverVersion} · controlEpoch=${res.controlEpoch} · ${res.cards.length} 条目标记录）。`,
@@ -546,12 +618,9 @@ export class CommuteRemoteStore {
    * 1. F07 pre-flight gate: offline / stale_offline / un-rehydrated target -> 100% blocked BEFORE network
    * 2. Persistent Server Receipt gate: card NEVER transitions to `approved` without HTTP 200/201 + `persisted: true` + `receiptId`
    */
-  async submitNeedsYouDecision(params: {
-    cardId: string;
-    decision: 'approve' | 'reject';
-    note?: string;
-  }): Promise<CommuteDecisionOutcome> {
-    if (this.snapshot.revoked || this.snapshot.authStatus !== 'AUTHENTICATED' || !this.sessionToken) {
+  async submitNeedsYouDecision(params: CommuteDecisionParams): Promise<CommuteDecisionOutcome> {
+    const sessionToken = this.sessionToken;
+    if (this.snapshot.revoked || this.snapshot.authStatus !== 'AUTHENTICATED' || !sessionToken) {
       const msg = `${F07_OFFLINE_APPROVAL_REJECTED_TEXT}（当前未认证或已撤权）`;
       this.commit({ lastActionFeedback: msg });
       return {
@@ -586,19 +655,10 @@ export class CommuteRemoteStore {
       };
     }
 
-    if (target.status !== 'pending') {
-      return {
-        ok: false,
-        approved: false,
-        decision: params.decision,
-        httpStatus: 409,
-        blockedByF07: false,
-        revoked: false,
-        localReceiptGenerated: false,
-        operationId: null,
-        serverReceipt: null,
-        message: `记录当前状态为 ${target.status}，禁止重复提交或基于失效版本审批。`,
-      };
+    const competingSettledAnswer = this.auditCompetingAnswers && ['approved', 'rejected'].includes(target.status)
+      && params.expectedVersion === target.version - 1;
+    if (target.status !== 'pending' && !competingSettledAnswer) {
+      return this.decisionConflict(params.decision, null, '请查询当前的原决定。');
     }
 
     if (target.requiresBuyerSignoff && params.decision === 'approve') {
@@ -620,7 +680,9 @@ export class CommuteRemoteStore {
     const gate = evaluateCommuteApprovalGate(
       this.snapshot.offlineGuard,
       target.actionKind,
-      { targetId: target.cardId, expectedVersion: target.version },
+      { targetId: target.cardId, expectedVersion: competingSettledAnswer &&
+        this.snapshot.offlineGuard.rehydratedTargetVersions[target.cardId] === params.expectedVersion
+        ? params.expectedVersion! : target.version },
     );
 
     if (!gate.allowed) {
@@ -641,22 +703,59 @@ export class CommuteRemoteStore {
       };
     }
 
+    // Capture the session's set so an old request can only release its own slot.
+    const pendingCards = this.pendingDecisionCards;
+    const { cardId } = target;
+    const authoritativeTarget = this.authoritativeCards.get(cardId);
+    if (authoritativeTarget?.version !== target.version || authoritativeTarget.status !== target.status) {
+      return this.decisionConflict(params.decision, null, '审批目标已变更，请查看当前记录。');
+    }
+    if (this.auditCompetingAnswers) return this.sendNeedsYouDecision(params, target, gate, sessionToken);
+    if (pendingCards.has(cardId)) {
+      return this.decisionConflict(params.decision, null, '该记录已有审批提交正在处理。');
+    }
+    pendingCards.add(cardId);
+    try {
+      return await this.sendNeedsYouDecision(params, target, gate, sessionToken);
+    } finally {
+      pendingCards.delete(cardId);
+    }
+  }
+
+  private async sendNeedsYouDecision(
+    params: CommuteDecisionParams,
+    target: NeedsYouCard,
+    gate: CommuteActionGateDecision,
+    sessionToken: string,
+  ): Promise<CommuteDecisionOutcome> {
+    const { cardId, version } = target;
     const operationId = createOperationId('op_commute');
     const idempotencyKey = `idem_${operationId}`;
     const startRevocationGeneration = this.snapshot.revocationGeneration;
     const startSessionEpoch = this.sessionEpoch;
+    const getCurrentCard = () => this.snapshot.needsYouCards.find((card) => card.cardId === cardId);
+    const isSubmittedTarget = (card: NeedsYouCard | undefined) => {
+      const authoritative = this.authoritativeCards.get(cardId);
+      return card?.version === version && card.status === 'pending' &&
+        authoritative?.version === version && authoritative.status === 'pending';
+    };
+    const targetChanged = () => this.decisionConflict(
+      params.decision, operationId, '审批目标已变更，请查看当前记录。',
+    );
 
     let response;
     try {
       response = await this.backend.submitNeedsYouDecision({
-        cardId: target.cardId,
+        cardId,
         decision: params.decision,
         note: params.note,
-        ifMatchVersion: target.version,
+        ifMatchVersion: params.expectedVersion ?? version,
+        expectedPolicyEpoch: params.expectedPolicyEpoch,
+        displayedNotice: params.displayedNotice,
         controlEpoch: this.snapshot.controlEpoch,
         operationId,
         idempotencyKey,
-        sessionToken: this.sessionToken,
+        sessionToken,
         actorId: this.snapshot.actorId ?? '',
         deviceId: this.snapshot.deviceId ?? '',
       });
@@ -675,6 +774,7 @@ export class CommuteRemoteStore {
           message: '在途审批请求因撤权或会话变更已作废，已静默丢弃。',
         };
       }
+      if (!isSubmittedTarget(getCurrentCard())) return targetChanged();
       const staleGuard = markCommuteVersionSyncStaleOffline(
         this.snapshot.offlineGuard,
       );
@@ -737,6 +837,7 @@ export class CommuteRemoteStore {
           message: response.message,
         };
       }
+      if (!isSubmittedTarget(getCurrentCard())) return targetChanged();
 
       const nextGuard =
         response.httpStatus >= 500 || response.httpStatus === 503
@@ -762,17 +863,21 @@ export class CommuteRemoteStore {
       };
     }
 
+    const currentCard = getCurrentCard();
+    const isStillPending = isSubmittedTarget(currentCard);
+
     // Gate 2: Strictly forbid setting `approved` unless HTTP 200/201 carries a persisted server receipt!
     const statusAuthoritative =
       response.httpStatus === 200 || response.httpStatus === 201;
     if (
       !statusAuthoritative ||
       !isValidPersistedReceipt(response.receipt, {
-        cardId: target.cardId,
+        cardId,
         operationId,
         decision: params.decision,
       })
     ) {
+      if (!isStillPending) return targetChanged();
       const staleGuard = markCommuteVersionSyncStaleOffline(
         this.snapshot.offlineGuard,
       );
@@ -796,25 +901,37 @@ export class CommuteRemoteStore {
     }
 
     const persistedReceipt = response.receipt;
+    if (
+      persistedReceipt.serverVersion < version ||
+      persistedReceipt.controlEpoch < this.snapshot.controlEpoch
+    ) {
+      return this.decisionConflict(params.decision, operationId, '服务端审批回执的版本或控制纪元已过期。');
+    }
+
     const nextStatus = params.decision === 'approve' ? 'approved' : 'rejected';
-    const nextCards = this.snapshot.needsYouCards.map((card) =>
-      card.cardId === target.cardId
-        ? {
-            ...card,
-            status: nextStatus as NeedsYouCard['status'],
-            version: persistedReceipt.serverVersion,
-            serverReceiptId: persistedReceipt.receiptId,
-            updatedAt: persistedReceipt.persistedAt,
-          }
-        : card,
-    );
+    if (!currentCard) return targetChanged();
+    const confirmedByRefresh =
+      currentCard.status === nextStatus &&
+      currentCard.version === persistedReceipt.serverVersion &&
+      currentCard.serverReceiptId === persistedReceipt.receiptId &&
+      this.authoritativeCards.get(cardId) === currentCard;
+    if (!isStillPending && !confirmedByRefresh) return targetChanged();
+
+    const decidedCard: NeedsYouCard = confirmedByRefresh ? currentCard : {
+      ...currentCard,
+      status: nextStatus,
+      version: persistedReceipt.serverVersion,
+      serverReceiptId: persistedReceipt.receiptId,
+      updatedAt: persistedReceipt.persistedAt,
+    };
+    this.authoritativeCards.set(cardId, decidedCard);
 
     this.commit({
       controlEpoch: Math.max(
         this.snapshot.controlEpoch,
         persistedReceipt.controlEpoch,
       ),
-      needsYouCards: nextCards,
+      needsYouCards: this.snapshot.needsYouCards.map((card) => card.cardId === cardId ? decidedCard : card),
       lastActionFeedback: `服务端持久化回执确认（receipt=${persistedReceipt.receiptId} · HTTP ${response.httpStatus}）。`,
     });
 
@@ -854,6 +971,8 @@ export class CommuteRemoteStore {
     // Clear Bearer session token and advance session epoch immediately
     this.sessionToken = null;
     this.sessionEpoch += 1;
+    this.pendingDecisionCards = new Set();
+    this.authoritativeCards.clear();
 
     // Immediately trigger push token revocation on bound dispatcher and/or custom callback
     let revocationReceipt: PushTokenRevocationReceipt | null = null;

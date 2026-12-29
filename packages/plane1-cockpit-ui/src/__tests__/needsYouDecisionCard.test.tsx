@@ -177,10 +177,7 @@ describe('NeedsYouDecisionCard — strict 4-state anti-fake-green guarantees', (
     await waitFor(() => {
       expect(screen.getByTestId('decision-error-alert-dec-no-rcpt')).toBeInTheDocument();
     });
-    expect(screen.getByTestId('decision-state-badge-dec-no-rcpt')).toHaveAttribute(
-      'data-decision-state',
-      'read',
-    );
+    expect(screen.getByTestId('decision-state-badge-dec-no-rcpt')).toHaveTextContent('答复待核');
     expect(screen.queryByTestId('decision-receipt-dec-no-rcpt')).not.toBeInTheDocument();
     unmount();
 
@@ -228,16 +225,16 @@ describe('NeedsYouDecisionCard — strict 4-state anti-fake-green guarantees', (
 
     await waitFor(() => {
       expect(screen.getByTestId('decision-error-alert-dec-offline')).toHaveTextContent(
-        'Failed to fetch',
+        '答复暂未收到，请查询原决定。',
       );
     });
     expect(screen.getByTestId('decision-state-badge-dec-offline')).toHaveAttribute(
       'data-decision-state',
-      'read',
+      'answer_pending',
     );
   });
 
-  it('transitions to revoked and disables controls on HTTP 401 or pre-revoked state, and blocks unverified approved_persisted props', async () => {
+  it('masks the card on HTTP 401 and keeps missing approval evidence pending', async () => {
     const onSessionRevoked = vi.fn();
     const unauthorizedSubmit = vi.fn(async (): Promise<DecisionSubmitResult> => ({
       ok: false,
@@ -260,17 +257,14 @@ describe('NeedsYouDecisionCard — strict 4-state anti-fake-green guarantees', (
     fireEvent.click(screen.getByTestId('decision-stage2-submit-dec-401'));
 
     await waitFor(() => {
-      expect(screen.getByTestId('decision-state-badge-dec-401')).toHaveAttribute(
-        'data-decision-state',
-        'revoked',
-      );
+      expect(screen.getByText('查看权限已失效')).toBeInTheDocument();
     });
     expect(onSessionRevoked).toHaveBeenCalledTimes(1);
-    expect(screen.getByLabelText(/放行并记录审计/)).toBeDisabled();
+    expect(screen.queryByLabelText(/放行并记录审计/)).not.toBeInTheDocument();
     expect(screen.queryByTestId('decision-stage1-btn-dec-401')).not.toBeInTheDocument();
     unmount();
 
-    // Defensive check: caller passes approved_persisted WITHOUT valid receipt -> downgraded to pending_verify!
+    // Defensive check: caller passes approved_persisted WITHOUT valid receipt -> shows answer_pending!
     render(
       <NeedsYouDecisionCard
         decision={buildDecision({
@@ -283,7 +277,7 @@ describe('NeedsYouDecisionCard — strict 4-state anti-fake-green guarantees', (
     );
     expect(screen.getByTestId('decision-state-badge-dec-fake-prop')).toHaveAttribute(
       'data-decision-state',
-      'pending_verify',
+      'answer_pending',
     );
   });
 });

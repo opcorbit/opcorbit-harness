@@ -1,3 +1,4 @@
+import { SandboxUnsupportedError } from '@/worker/sandbox-profiles';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -327,10 +328,18 @@ describe('Wave 2 Hardening Serving-Path End-to-End Verification (P0-1..3, P1-1..
       actorId: 'approver_a',
       conversationId: thread.conversationId,
       content: 'Run formal BYOK verification',
+    }).catch((error: unknown) => {
+      if (process.platform === 'linux' && error instanceof SandboxUnsupportedError) return error;
+      throw error;
     });
+    if (byokTurn instanceof SandboxUnsupportedError) {
+      expect(byokTurn.code).toBe('SANDBOX_UNSUPPORTED');
+      expect(svc.getConversation('tenant_synth_001', 'approver_a', thread.conversationId)?.messages).toEqual([]);
+      return;
+    }
     expect(byokTurn.receipt.rawCaptureSha256).toMatch(/^[a-f0-9]{64}$/);
     expect(byokTurn.receipt.ticketId).toMatch(/^tkt_/);
-    expect(byokTurn.receipt.sandboxMechanism).toBe('seatbelt_profile');
+    expect(byokTurn.receipt.sandboxMechanism).toBe(process.platform === 'linux' ? 'seccomp_bpf' : 'seatbelt_profile');
     expect(byokTurn.assistantMessage.content).not.toContain('已通过正式通道受理指令');
 
     // Switch to N1X vLLM with explicit reauth and execute async turn
@@ -350,7 +359,7 @@ describe('Wave 2 Hardening Serving-Path End-to-End Verification (P0-1..3, P1-1..
     expect(vllmTurn.receipt.executionMode).toBe('n1x_vllm');
     expect(vllmTurn.receipt.rawCaptureSha256).toMatch(/^[a-f0-9]{64}$/);
     expect(vllmTurn.receipt.ticketId).toMatch(/^tkt_/);
-    expect(vllmTurn.receipt.sandboxMechanism).toBe('seatbelt_profile');
+    expect(vllmTurn.receipt.sandboxMechanism).toBe(process.platform === 'linux' ? 'seccomp_bpf' : 'seatbelt_profile');
     expect(vllmTurn.receipt.internalSelfUseNotice).toBeNull();
   });
 

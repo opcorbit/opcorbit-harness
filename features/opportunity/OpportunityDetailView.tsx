@@ -88,7 +88,38 @@ const NAV_ITEMS = [
   },
 ] as const;
 
-export function OpportunityDetailView({
+type PositiveEvidenceVersion = number & {
+  readonly positiveEvidenceVersion: unique symbol;
+};
+
+function isPositiveEvidenceVersion(
+  version: number,
+): version is PositiveEvidenceVersion {
+  return Number.isSafeInteger(version) && version > 0;
+}
+
+function buildDeliverablesHref(
+  opportunityId: OpportunityDetailModel['opportunityId'],
+  evidenceVersion: PositiveEvidenceVersion,
+): string {
+  return `/deliverables?opportunityId=${encodeURIComponent(opportunityId)}&evidenceVersion=${evidenceVersion}`;
+}
+
+export function OpportunityDetailView(props: OpportunityDetailViewProps) {
+  const snapshot = props.lookup.found ? props.lookup.detail : null;
+  const key = JSON.stringify([
+    props.requestedId,
+    snapshot?.tenantId,
+    snapshot?.evidenceVersion,
+    snapshot?.policyEpoch,
+    snapshot?.controlEpoch,
+    props.hasLiveSession ?? false,
+  ]);
+
+  return <OpportunityDetail key={key} {...props} />;
+}
+
+function OpportunityDetail({
   requestedId,
   lookup,
   initialExecutionMode = 'byos_internal_self_use',
@@ -121,8 +152,8 @@ export function OpportunityDetailView({
   // US-038 L0 Impact Check state
   const [l0Impact, setL0Impact] = useState<L0ImpactCheckProjection | null>(null);
 
-  // 03->04 Prep status
-  const [prepReceiptNote, setPrepReceiptNote] = useState<string | null>(null);
+  const [preparedDetail, setPreparedDetail] =
+    useState<OpportunityDetailModel | null>(null);
 
   // Revocation & UI Chrome
   const [revoked, setRevoked] = useState(false);
@@ -135,7 +166,7 @@ export function OpportunityDetailView({
   }, [theme]);
 
   useEffect(() => {
-    if (detail) {
+    if (detail && !revoked) {
       defaultScopedCache.set(
         { tenantId: detail.tenantId, opportunityId: detail.opportunityId },
         'opportunity_detail',
@@ -146,17 +177,20 @@ export function OpportunityDetailView({
     return defaultScopedCache.subscribeRevocation(() => {
       setRevoked(true);
       setL0Impact(null);
-      setPrepReceiptNote(null);
+      setPreparedDetail(null);
       setSuppFeedback({
         tone: 'bad',
         text: '控制面撤权已生效：本机商机缓存已清空，所有补证与放行预备按钮已禁用。',
       });
     });
-  }, [detail]);
+  }, [detail, revoked]);
 
+  const initialEvidenceVersion = lookup.found
+    ? lookup.detail.evidenceVersion
+    : null;
   // Attempt live same-origin hydration for authorized opportunity when a session cookie exists
   useEffect(() => {
-    if (!lookup.found || !hasLiveSession) return;
+    if (initialEvidenceVersion === null || !hasLiveSession) return;
     const controller = new AbortController();
     let cancelled = false;
 
@@ -169,13 +203,15 @@ export function OpportunityDetailView({
         );
         if (cancelled) return;
         if (res.ok) {
+          const result = res.data.data;
           setDetail((prev) =>
-            prev
+            prev?.opportunityId === result.opportunityId &&
+            prev.evidenceVersion === initialEvidenceVersion
               ? {
                   ...prev,
-                  evidenceVersion: res.data.data.evidenceVersion,
-                  policyEpoch: res.data.data.policyEpoch,
-                  controlEpoch: res.data.data.controlEpoch ?? prev.controlEpoch,
+                  evidenceVersion: result.evidenceVersion,
+                  policyEpoch: result.policyEpoch,
+                  controlEpoch: result.controlEpoch ?? prev.controlEpoch,
                   dataSource: 'live_server',
                 }
               : prev,
@@ -200,12 +236,31 @@ export function OpportunityDetailView({
       cancelled = true;
       controller.abort();
     };
-  }, [lookup.found, requestedId]);
+  }, [hasLiveSession, initialEvidenceVersion, requestedId]);
 
   const checklistReadiness = useMemo(
     () => (detail ? evaluateThreeFieldChecklist(detail, revoked) : null),
     [detail, revoked],
   );
+
+  const evidenceVersion =
+    detail && isPositiveEvidenceVersion(detail.evidenceVersion)
+      ? detail.evidenceVersion
+      : null;
+  const prepTarget =
+    detail &&
+    detail.opportunityId === requestedId &&
+    checklistReadiness?.canSubmitPrep &&
+    !submittingSupp &&
+    evidenceVersion !== null
+      ? { detail, evidenceVersion }
+      : null;
+  // Preparation belongs to the exact detail snapshot the operator reviewed.
+  const preparedTarget =
+    prepTarget?.detail === preparedDetail ? prepTarget : null;
+  const prepBlockerReason =
+    checklistReadiness?.blockerReason ??
+    (evidenceVersion === null ? '当前证据版本无效，请刷新商机后重试。' : null);
 
   const handleToggleChecklist = (
     key: 'serviceName' | 'requiredInputs' | 'deliverableScope',
@@ -217,7 +272,6 @@ export function OpportunityDetailView({
         item.key === key ? { ...item, selected: !item.selected } : item,
       ),
     });
-    setPrepReceiptNote(null);
   };
 
   const handleRunL0Impact = () => {
@@ -231,6 +285,7 @@ export function OpportunityDetailView({
     if (!detail || revoked || submittingSupp) return;
 
     setSubmittingSupp(true);
+    setPreparedDetail(null);
     setSuppFeedback(null);
 
     let mode: 'live_server' | 'offline_draft_uncommitted' =
@@ -282,11 +337,14 @@ export function OpportunityDetailView({
       return;
     }
 
-    setDetail(outcome.nextState);
+    setDetail({
+      ...outcome.nextState,
+      dataSource:
+        mode === 'live_server' ? 'live_server' : 'offline_fixture_fallback',
+    });
     setL0Impact(outcome.impact);
     setSuppTitle('');
     setSuppExcerpt('');
-    setPrepReceiptNote(null);
     setSuppFeedback({
       tone: mode === 'live_server' ? 'good' : 'warn',
       text:
@@ -294,15 +352,6 @@ export function OpportunityDetailView({
           ? `补证已写入服务端并换版至 v${outcome.nextState.evidenceVersion}；已使 ${outcome.invalidatedReleaseCount} 项旧放行单与 ${outcome.invalidatedArtifactCount} 项旧审批立即失效。`
           : `离线演练换版至 v${outcome.nextState.evidenceVersion}（非服务端批准回执）；旧版可见放行单（${outcome.invalidatedReleaseCount}）与审批（${outcome.invalidatedArtifactCount}）已立即标记失效。`,
     });
-  };
-
-  const handlePrepareRelease = () => {
-    if (!detail || !checklistReadiness?.canSubmitPrep || revoked) return;
-    setPrepReceiptNote(
-      detail.dataSource === 'live_server'
-        ? `已生成 03→04 三字段放行申请草稿（绑定 evidence v${detail.evidenceVersion}），待主控面复核签发 releaseId。`
-        : `离线演练：三字段核对清单已就绪（绑定 evidence v${detail.evidenceVersion}）；未连接服务端，未伪造任何正式 releaseId 或批准回执。`,
-    );
   };
 
   // G05 Uniform 404 Screen (exact same response for unauthorized & nonexistent IDs)
@@ -1021,38 +1070,57 @@ export function OpportunityDetailView({
                     </label>
                   ))}
 
-                  {checklistReadiness?.blockerReason && (
+                  {prepBlockerReason && (
                     <div
                       className="notice warn"
                       data-testid="release-checklist-blocker"
                     >
                       <AlertTriangle size={15} aria-hidden="true" />
-                      <span>{checklistReadiness.blockerReason}</span>
+                      <span>{prepBlockerReason}</span>
                     </div>
                   )}
 
-                  {prepReceiptNote && (
+                  {preparedTarget && (
                     <div
                       className="notice soft"
+                      role="status"
                       data-testid="release-prep-receipt"
                     >
                       <ShieldCheck size={15} aria-hidden="true" />
-                      <span>{prepReceiptNote}</span>
+                      <span>
+                        {preparedTarget.detail.dataSource === 'live_server'
+                          ? `正式数据 · 三字段核对已在本地准备（证据 v${preparedTarget.evidenceVersion}）。草稿创建和批准须在服务端完成。`
+                          : `离线演练 · 三字段核对已在本地准备（证据 v${preparedTarget.evidenceVersion}）。`}
+                      </span>
                     </div>
                   )}
 
                   <div className={styles.actionRow}>
                     <Button
                       variant="primary"
-                      disabled={!checklistReadiness?.canSubmitPrep || revoked}
+                      disabled={!prepTarget}
                       data-testid="release-prep-submit-btn"
-                      onClick={handlePrepareRelease}
+                      onClick={() =>
+                        setPreparedDetail(prepTarget?.detail ?? null)
+                      }
                     >
                       <span>
-                        准备 03→04 放行草稿（{checklistReadiness?.selectedCount}/
+                        本地准备 03→04（{checklistReadiness?.selectedCount}/
                         {checklistReadiness?.totalCount}）
                       </span>
                     </Button>
+                    {preparedTarget && (
+                      <Link
+                        className="btn"
+                        prefetch={false}
+                        href={buildDeliverablesHref(
+                          preparedTarget.detail.opportunityId,
+                          preparedTarget.evidenceVersion,
+                        )}
+                      >
+                        前往 04 交付物
+                      </Link>
+                    )}
                   </div>
                 </div>
               </Card>

@@ -30,6 +30,7 @@ import {
   persistControlEpochToPg,
   requireAuthContext,
   uniformNotFoundResponse,
+  type StoredIdempotencyRecord,
 } from '@/http';
 import {
   idempotencyKeyRequiredResponse,
@@ -91,6 +92,28 @@ const PatchWorkItemBodySchema = z.discriminatedUnion('action', [
     reason: z.string().min(1).max(300).default('user_stop_or_plan_only'),
   }),
 ]);
+
+type PatchSuccessReceipt = Readonly<{
+  status: 200;
+  etagVersion: number;
+  headers: Headers;
+  json: string;
+}>;
+
+async function serializePatchSuccessReceipt(
+  params: Omit<Parameters<typeof apiSuccessResponse>[0], 'status' | 'etagVersion'> & {
+    etagVersion: number;
+  },
+): Promise<PatchSuccessReceipt> {
+  const status = 200;
+  const formatted = apiSuccessResponse({ ...params, status });
+  return {
+    status,
+    etagVersion: params.etagVersion,
+    headers: formatted.headers,
+    json: await formatted.text(),
+  };
+}
 
 export async function GET(
   request: Request,
@@ -376,7 +399,7 @@ export async function PATCH(
 
     runtime.saveWorkGraph(updated, eventType);
 
-    const response = apiSuccessResponse({
+    const receipt = await serializePatchSuccessReceipt({
       requestId,
       operationId,
       etagVersion: updated.graph.graphRev,
@@ -398,23 +421,23 @@ export async function PATCH(
       },
     });
 
-    if (idempotencyKey) {
-      const clonedBody = (await response.clone().json()) as Record<string, unknown>;
-      runtime.recordIdempotency({
-        tenantId: actor.tenantId,
-        actorId: actor.actorId,
-        scope,
-        idempotencyKey,
-        operationId,
-        paramsHash,
-        status: 200,
-        body: clonedBody,
-        etagVersion: updated.graph.graphRev,
-        createdAt: new Date().toISOString(),
-      });
-    }
+    runtime.recordIdempotency({
+      tenantId: actor.tenantId,
+      actorId: actor.actorId,
+      scope,
+      idempotencyKey,
+      operationId,
+      paramsHash,
+      status: receipt.status,
+      body: JSON.parse(receipt.json) as StoredIdempotencyRecord['body'],
+      etagVersion: receipt.etagVersion,
+      createdAt: new Date().toISOString(),
+    });
 
-    return response;
+    return new NextResponse(receipt.json, {
+      status: receipt.status,
+      headers: receipt.headers,
+    });
   } catch (err) {
     if (err instanceof ControlRevocationError) {
       return apiErrorResponse({

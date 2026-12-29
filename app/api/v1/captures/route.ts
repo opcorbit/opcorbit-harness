@@ -24,6 +24,7 @@ import {
   parseIfMatchVersion,
   requireAuthContext,
   uniformNotFoundResponse,
+  type StoredIdempotencyRecord,
 } from '@/http';
 import {
   idempotencyKeyRequiredResponse,
@@ -31,6 +32,25 @@ import {
 } from '@/http/errors';
 
 export const dynamic = 'force-dynamic';
+
+type CaptureReceipt = {
+  readonly bodyText: string;
+  readonly replayBody: StoredIdempotencyRecord['body'];
+  readonly responseInit: Required<Pick<ResponseInit, 'status' | 'statusText' | 'headers'>>;
+};
+
+async function snapshotCaptureReceipt(response: NextResponse): Promise<CaptureReceipt> {
+  const bodyText = await response.text();
+  return {
+    bodyText,
+    replayBody: JSON.parse(bodyText) as StoredIdempotencyRecord['body'],
+    responseInit: {
+      status: response.status,
+      statusText: response.statusText,
+      headers: response.headers,
+    },
+  };
+}
 
 const CaptureCategorySchema = z.enum([
   'opportunity_note',
@@ -319,7 +339,8 @@ export async function POST(request: Request) {
     version: number,
     data: Record<string, unknown>,
   ) => {
-    const response = apiSuccessResponse({
+    // 幂等记录和首次回执使用同一份已序列化的 JSON，首次回执有独立的响应流。
+    const receipt = await snapshotCaptureReceipt(apiSuccessResponse({
       status,
       requestId,
       operationId,
@@ -338,12 +359,8 @@ export async function POST(request: Request) {
         ],
       }),
       data,
-    });
+    }));
 
-    const clonedBody = (await response.clone().json()) as Record<
-      string,
-      unknown
-    >;
     runtime.recordIdempotency({
       tenantId: actor.tenantId,
       actorId: actor.actorId,
@@ -352,11 +369,11 @@ export async function POST(request: Request) {
       operationId,
       paramsHash,
       status,
-      body: clonedBody,
+      body: receipt.replayBody,
       etagVersion: version,
       createdAt: new Date().toISOString(),
     });
-    return response;
+    return new NextResponse(receipt.bodyText, receipt.responseInit);
   };
 
   try {

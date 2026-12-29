@@ -1235,7 +1235,13 @@ export class MissedRunRecoveryEngine {
     // (or if already executed on occurrence 1, it was caught above with 0 new runs).
     const winnerDeviceId = input.triggerDeviceId;
 
-    const executionPromise = (async (): Promise<MissedRunRecoveryResult> => {
+    // The hook can reenter or throw before returning its promise.
+    const { promise, resolve, reject } = Promise.withResolvers<MissedRunRecoveryResult>();
+    const claim: InFlightClaim = { claimerDeviceId: winnerDeviceId, promise };
+    this.inFlightClaims.set(runMapKey, claim);
+    this.inFlightClaims.set(slotMapKey, claim);
+
+    void (async (): Promise<MissedRunRecoveryResult> => {
       try {
         const utcExecutionTimestamp = dstResolution.utcExecutionTimestamp!;
         let artifact: ExistingArtifactReference | null = null;
@@ -1327,20 +1333,16 @@ export class MissedRunRecoveryEngine {
           errorCode: null,
         };
       } finally {
-        this.inFlightClaims.delete(runMapKey);
-        this.inFlightClaims.delete(slotMapKey);
+        if (this.inFlightClaims.get(runMapKey) === claim) {
+          this.inFlightClaims.delete(runMapKey);
+        }
+        if (this.inFlightClaims.get(slotMapKey) === claim) {
+          this.inFlightClaims.delete(slotMapKey);
+        }
       }
-    })();
+    })().then(resolve, reject);
 
-    // Reserve BOTH keys synchronously BEFORE returning/awaiting the promise!
-    const claim: InFlightClaim = {
-      claimerDeviceId: winnerDeviceId,
-      promise: executionPromise,
-    };
-    this.inFlightClaims.set(runMapKey, claim);
-    this.inFlightClaims.set(slotMapKey, claim);
-
-    return executionPromise;
+    return promise;
   }
 
   reset(): void {

@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Anchor,
@@ -28,6 +28,14 @@ import type {
 } from '@/artifacts/engineering-evidence-p5';
 import { defaultScopedCache } from '@/client-runtime';
 import { Badge, Button, Card } from '@/ui/harness';
+import { IssueReverificationRow } from './IssueReverificationRow';
+import {
+  buildReverificationPayload,
+  clearSubmittedDraft,
+  mergeEngineeringBoard,
+  reverificationKey,
+  type ReverificationDraft,
+} from './reverification';
 
 const P3_UI_READ_ONLY_NOTICE =
   '只读审阅与批注模式：本面板仅记录截图提问、文件审阅与锚点批注，任何文件修改均须由原工具执行。';
@@ -87,6 +95,15 @@ function makeIdempotencyKey(prefix: string): string {
   return `idem_${prefix}_${rand}`;
 }
 
+function emptyReverificationDraft(sourceVersion: number): ReverificationDraft {
+  return { sourceVersion, commitSha: '', evidence: '' };
+}
+
+interface PendingReverification {
+  key: string;
+  draft: ReverificationDraft;
+}
+
 export function AnnotationsEngineeringPanel({
   initialTab = 'p3_annotations',
   initialDeliverables = [],
@@ -131,6 +148,8 @@ export function AnnotationsEngineeringPanel({
     useState(initialP5Version);
   const [boards, setBoards] =
     useState<ManagedEngineeringEvidenceBoard[]>(initialBoards);
+  const currentBoards = useRef(initialBoards);
+  const latestCollectionVersion = useRef(initialP5Version);
   const [selectedReviewId, setSelectedReviewId] = useState<string>(
     initialBoards[0]?.review.reviewId ?? '',
   );
@@ -143,8 +162,50 @@ export function AnnotationsEngineeringPanel({
   const [returnFilePath, setReturnFilePath] = useState('src/http/errors.ts');
   const [returnLineRange, setReturnLineRange] = useState('L45-L68');
   const [returnDescription, setReturnDescription] = useState('');
-  const [reverifyCommitSha, setReverifyCommitSha] = useState('');
-  const [reverifyEvidence, setReverifyEvidence] = useState('');
+  const [reverificationDrafts, setReverificationDrafts] =
+    useState<Record<string, ReverificationDraft>>({});
+  const [reverificationNotices, setReverificationNotices] =
+    useState<Record<string, string>>({});
+  const inFlightReverifications = useRef(new Map<string, PendingReverification>());
+  const [pendingReverifications, setPendingReverifications] =
+    useState<ReadonlyMap<string, PendingReverification>>(new Map());
+  const [conflictedVersions, setConflictedVersions] =
+    useState<ReadonlyMap<string, number>>(new Map());
+
+  const replaceBoards = useCallback((next: ManagedEngineeringEvidenceBoard[]) => {
+    currentBoards.current = next;
+    setBoards(next);
+  }, []);
+
+  const acceptBoard = (incoming: ManagedEngineeringEvidenceBoard) => {
+    const previous = currentBoards.current;
+    const updated = mergeEngineeringBoard(previous, incoming);
+    if (updated === previous) return false;
+    replaceBoards(updated);
+    return true;
+  };
+
+  const acceptBoardCollection = useCallback(async (res: Response, generation: number) => {
+    if (!res.ok) return;
+    const { data } = (await res.json()) as {
+      data: { collectionVersion: number; boards: ManagedEngineeringEvidenceBoard[] };
+    };
+    if (
+      generation !== defaultScopedCache.generation ||
+      data.collectionVersion < latestCollectionVersion.current
+    ) return;
+
+    latestCollectionVersion.current = data.collectionVersion;
+    setP5CollectionVersion(data.collectionVersion);
+    const byId = new Map(
+      currentBoards.current.map((board) => [board.review.reviewId, board]),
+    );
+    replaceBoards(data.boards.map((incoming) => {
+      const current = byId.get(incoming.review.reviewId);
+      return current && current.recordVersion > incoming.recordVersion ? current : incoming;
+    }));
+    setSelectedReviewId((id) => id || data.boards[0]?.review.reviewId || '');
+  }, [replaceBoards]);
 
   // Revocation fail-closed screen wipe
   useEffect(() => {
@@ -154,15 +215,21 @@ export function AnnotationsEngineeringPanel({
       setAnnotations([]);
       setMediaReviews([]);
       setSuites([]);
-      setBoards([]);
+      replaceBoards([]);
+      setReverificationDrafts({});
+      setReverificationNotices({});
+      inFlightReverifications.current.clear();
+      setPendingReverifications(new Map());
+      setConflictedVersions(new Map());
       setNotice({
         tone: 'bad',
         text: '当前会话已被撤销或失效，已立即清空批注与工程证据看板缓存，请重新登录。',
       });
     });
-  }, []);
+  }, [replaceBoards]);
 
   const refreshAll = useCallback(async () => {
+    const generation = defaultScopedCache.generation;
     setBusy(true);
     try {
       const [p3Res, p5Res] = await Promise.all([
@@ -170,6 +237,7 @@ export function AnnotationsEngineeringPanel({
         fetch('/api/v1/engineering-review', { cache: 'no-store' }),
       ]);
 
+      if (generation !== defaultScopedCache.generation) return;
       if (p3Res.status === 401 || p5Res.status === 401) {
         defaultScopedCache.clearAllOnRevocation();
         return;
@@ -185,33 +253,24 @@ export function AnnotationsEngineeringPanel({
             suites: ManagedDeliverableSuite[];
           };
         };
+        if (generation !== defaultScopedCache.generation) return;
         setP3BoardVersion(json.data.boardVersion);
         setDeliverables(json.data.deliverables);
         setAnnotations(json.data.annotations);
         setMediaReviews(json.data.mediaReviews);
         setSuites(json.data.suites);
-        if (!selectedDeliverableId && json.data.deliverables[0]) {
-          setSelectedDeliverableId(json.data.deliverables[0].deliverableId);
-        }
+        setSelectedDeliverableId((id) => id || json.data.deliverables[0]?.deliverableId || '');
       }
 
-      if (p5Res.ok) {
-        const json = (await p5Res.json()) as {
-          data: {
-            collectionVersion: number;
-            boards: ManagedEngineeringEvidenceBoard[];
-          };
-        };
-        setP5CollectionVersion(json.data.collectionVersion);
-        setBoards(json.data.boards);
-        if (!selectedReviewId && json.data.boards[0]) {
-          setSelectedReviewId(json.data.boards[0].review.reviewId);
-        }
+      await acceptBoardCollection(p5Res, generation);
+    } catch {
+      if (generation === defaultScopedCache.generation) {
+        setNotice({ tone: 'bad', text: '刷新失败，请重试。' });
       }
     } finally {
       setBusy(false);
     }
-  }, [selectedDeliverableId, selectedReviewId]);
+  }, [acceptBoardCollection]);
 
   useEffect(() => {
     if (
@@ -488,13 +547,7 @@ export function AnnotationsEngineeringPanel({
         setNotice({ tone: 'bad', text: json.message ?? '基线确认失败' });
         return;
       }
-      setBoards((prev) =>
-        prev.map((b) =>
-          b.review.reviewId === json.data!.board.review.reviewId
-            ? json.data!.board
-            : b,
-        ),
-      );
+      acceptBoard(json.data.board);
       setNotice({
         tone: 'good',
         text: `已确认工作区 ${json.data.board.baseline.workspaceId} 基线 ${json.data.board.baseline.commitSha}。`,
@@ -558,13 +611,7 @@ export function AnnotationsEngineeringPanel({
         setNotice({ tone: 'bad', text: json.message ?? '提交报错定位失败' });
         return;
       }
-      setBoards((prev) =>
-        prev.map((b) =>
-          b.review.reviewId === json.data!.board.review.reviewId
-            ? json.data!.board
-            : b,
-        ),
-      );
+      acceptBoard(json.data.board);
       setErrorExcerpt('');
       setLocalizationSummary('');
       setNotice({
@@ -620,13 +667,7 @@ export function AnnotationsEngineeringPanel({
         setNotice({ tone: 'bad', text: json.message ?? '退回具体问题失败' });
         return;
       }
-      setBoards((prev) =>
-        prev.map((b) =>
-          b.review.reviewId === json.data!.board.review.reviewId
-            ? json.data!.board
-            : b,
-        ),
-      );
+      acceptBoard(json.data.board);
       setReturnDescription('');
       setNotice({
         tone: 'warn',
@@ -637,68 +678,99 @@ export function AnnotationsEngineeringPanel({
     }
   };
 
-  const handleReverifyIssue = async (issueId: string) => {
-    if (!activeBoard || !reverifyCommitSha.trim() || !reverifyEvidence.trim()) {
-      setNotice({
-        tone: 'warn',
-        text: '逐条复验关闭前，须填写修订后 commitSha 与脱敏复验证据。',
-      });
-      return;
-    }
-    setBusy(true);
-    setNotice(null);
+  const pendingReverification = activeBoard
+    ? pendingReverifications.get(activeBoard.review.reviewId)
+    : undefined;
+  const activeReverificationPending = !!pendingReverification;
+  const activeReverificationBlocked = activeBoard
+    ? (conflictedVersions.get(activeBoard.review.reviewId) ?? -1) >= activeBoard.recordVersion
+    : false;
+
+  const handleReverifyIssue = async (issueId: string, verifiedPass: boolean) => {
+    if (!activeBoard || revoked || busy || activeReverificationBlocked) return;
+    const { review, recordVersion } = activeBoard;
+    const { reviewId } = review;
+    const key = reverificationKey(reviewId, issueId);
+    const draft = reverificationDrafts[key];
+    const current = currentBoards.current.find((board) => board.review.reviewId === reviewId);
+    if (
+      !draft ||
+      current?.recordVersion !== recordVersion ||
+      inFlightReverifications.current.has(reviewId)
+    ) return;
+    const payload = buildReverificationPayload(current, issueId, draft, verifiedPass);
+    if (!payload) return;
+
+    const generation = defaultScopedCache.generation;
+    const report = (text: string) =>
+      setReverificationNotices((previous) => ({ ...previous, [key]: text }));
+
+    inFlightReverifications.current.set(reviewId, { key, draft });
+    setPendingReverifications(new Map(inFlightReverifications.current));
+    report('正在提交复验结果…');
     try {
       const res = await fetch(
-        `/api/v1/engineering-review/${encodeURIComponent(activeBoard.review.reviewId)}`,
+        `/api/v1/engineering-review/${encodeURIComponent(reviewId)}`,
         {
           method: 'PATCH',
           headers: {
             'content-type': 'application/json',
-            'if-match': `"v${activeBoard.recordVersion}"`,
+            'if-match': `"v${recordVersion}"`,
             'idempotency-key': makeIdempotencyKey('reverify'),
           },
-          body: JSON.stringify({
-            action: 'reverify_issues',
-            revisedCommitSha: reverifyCommitSha.trim(),
-            verifications: [
-              {
-                issueId,
-                verifiedPass: true,
-                verificationEvidence: reverifyEvidence.trim(),
-              },
-            ],
-          }),
+          body: JSON.stringify(payload),
         },
       );
+      if (generation !== defaultScopedCache.generation) return;
       if (res.status === 401) {
         defaultScopedCache.clearAllOnRevocation();
         return;
       }
-      const json = (await res.json()) as {
-        ok: boolean;
-        message?: string;
-        data?: {
-          board: ManagedEngineeringEvidenceBoard;
-          remainingOpenIssueIds: string[];
-        };
-      };
-      if (!res.ok || !json.ok || !json.data) {
-        setNotice({ tone: 'bad', text: json.message ?? '逐条复验失败' });
+      if (res.status === 412) {
+        setConflictedVersions((previous) => new Map(previous).set(reviewId, recordVersion));
+        report('看板版本已更新。草稿已保留，请刷新并确认后重试。');
+        try {
+          const latest = await fetch('/api/v1/engineering-review', { cache: 'no-store' });
+          if (generation !== defaultScopedCache.generation) return;
+          if (latest.status === 401) {
+            defaultScopedCache.clearAllOnRevocation();
+            return;
+          }
+          await acceptBoardCollection(latest, generation);
+        } catch {
+          // Keep this version blocked until a newer snapshot arrives.
+        }
         return;
       }
-      setBoards((prev) =>
-        prev.map((b) =>
-          b.review.reviewId === json.data!.board.review.reviewId
-            ? json.data!.board
-            : b,
-        ),
-      );
-      setNotice({
-        tone: 'good',
-        text: `已关闭真正复验过的问题 ${issueId}；剩余未复验问题 ${json.data.remainingOpenIssueIds.length} 条。`,
-      });
+
+      const json = (await res.json().catch(() => null)) as {
+        ok: boolean;
+        message?: string;
+        data?: { board: ManagedEngineeringEvidenceBoard };
+      } | null;
+      if (generation !== defaultScopedCache.generation) return;
+      const incoming = json?.data?.board;
+      if (
+        !res.ok ||
+        !json?.ok ||
+        !incoming ||
+        incoming.review.reviewId !== reviewId ||
+        incoming.recordVersion <= recordVersion
+      ) {
+        report(json?.message ?? '提交复验失败，草稿已保留，可重试。');
+        return;
+      }
+      const accepted = acceptBoard(incoming);
+      // A successful receipt confirms this draft even when the board has already advanced.
+      setReverificationDrafts((previous) => clearSubmittedDraft(previous, key, draft));
+      report(accepted && !verifiedPass ? '已记录未通过，问题仍待复验。' : '');
+    } catch {
+      if (generation === defaultScopedCache.generation) {
+        report('提交复验失败，草稿已保留，可重试。');
+      }
     } finally {
-      setBusy(false);
+      inFlightReverifications.current.delete(reviewId);
+      setPendingReverifications(new Map(inFlightReverifications.current));
     }
   };
 
@@ -1264,10 +1336,11 @@ export function AnnotationsEngineeringPanel({
                         ? 'primary'
                         : 'default'
                     }
+                    aria-pressed={activeBoard?.review.reviewId === b.review.reviewId}
                     onClick={() => setSelectedReviewId(b.review.reviewId)}
                     style={{ minHeight: 44 }}
                   >
-                    {b.title} ({b.baseline.commitSha})
+                    {b.title} · {b.review.reviewId} ({b.baseline.commitSha})
                   </Button>
                 ))}
               </div>
@@ -1390,7 +1463,7 @@ export function AnnotationsEngineeringPanel({
                       {!activeBoard.baseline.baselineConfirmed && (
                         <Button
                           variant="primary"
-                          disabled={busy}
+                          disabled={busy || activeReverificationPending}
                           onClick={() => void handleConfirmBaseline()}
                           style={{ minHeight: 44 }}
                         >
@@ -1514,6 +1587,7 @@ export function AnnotationsEngineeringPanel({
                         variant="default"
                         disabled={
                           busy ||
+                          activeReverificationPending ||
                           !errorExcerpt.trim() ||
                           !localizationSummary.trim()
                         }
@@ -1594,7 +1668,9 @@ export function AnnotationsEngineeringPanel({
                     <div>
                       <Button
                         variant="default"
-                        disabled={busy || !returnDescription.trim()}
+                        disabled={
+                          busy || activeReverificationPending || !returnDescription.trim()
+                        }
                         onClick={() => void handleReturnMobileIssue()}
                         style={{ minHeight: 44 }}
                       >
@@ -1602,97 +1678,46 @@ export function AnnotationsEngineeringPanel({
                       </Button>
                     </div>
 
-                    {activeBoard.issues.length > 0 && (
-                      <div style={{ display: 'grid', gap: 8 }}>
-                        <div
-                          style={{
-                            display: 'grid',
-                            gridTemplateColumns:
-                              'repeat(auto-fit, minmax(180px, 1fr))',
-                            gap: 8,
-                          }}
-                        >
-                          <input
-                            placeholder="修订后 commitSha (7-40 位十六进制)"
-                            value={reverifyCommitSha}
-                            onChange={(e) =>
-                              setReverifyCommitSha(e.target.value)
-                            }
-                            style={{
-                              minHeight: 44,
-                              padding: '8px 10px',
-                              borderRadius: 8,
-                              border: '1px solid var(--stroke)',
-                              background: 'var(--bg)',
-                              color: 'var(--fg)',
-                              fontSize: 13,
-                            }}
-                          />
-                          <input
-                            placeholder="脱敏复验证据（每条问题须真实复验后才可关闭）"
-                            value={reverifyEvidence}
-                            onChange={(e) => setReverifyEvidence(e.target.value)}
-                            style={{
-                              minHeight: 44,
-                              padding: '8px 10px',
-                              borderRadius: 8,
-                              border: '1px solid var(--stroke)',
-                              background: 'var(--bg)',
-                              color: 'var(--fg)',
-                              fontSize: 13,
-                            }}
-                          />
-                        </div>
-
-                        {activeBoard.issues.map((iss) => (
-                          <div
-                            key={iss.issueId}
-                            style={{
-                              padding: 10,
-                              borderRadius: 8,
-                              border: '1px solid var(--line)',
-                              background: 'var(--panel)',
-                              display: 'flex',
-                              justifyContent: 'space-between',
-                              alignItems: 'center',
-                              flexWrap: 'wrap',
-                              gap: 8,
-                              fontSize: 12.5,
-                            }}
-                          >
-                            <div>
-                              <Badge
-                                tone={
-                                  iss.status === 'reverified_closed'
-                                    ? 'good'
-                                    : 'warn'
-                                }
-                              >
-                                {iss.status === 'reverified_closed'
-                                  ? '已复验关闭'
-                                  : '待复验'}
-                              </Badge>{' '}
-                              <code>
-                                {iss.filePath}:{iss.lineRange}
-                              </code>{' '}
-                              — {iss.description}
-                            </div>
-                            {iss.status === 'open' && (
-                              <Button
-                                variant="primary"
-                                disabled={busy}
-                                onClick={() =>
-                                  void handleReverifyIssue(iss.issueId)
-                                }
-                                style={{ minHeight: 44 }}
-                              >
-                                复验通过并关闭此条
-                              </Button>
-                            )}
-                          </div>
-                        ))}
-                      </div>
+                    {activeReverificationBlocked && (
+                      <div role="status">看板版本已过期，请刷新后继续复验。</div>
                     )}
+                    {activeBoard.issues.map((issue) => {
+                      const key = reverificationKey(activeBoard.review.reviewId, issue.issueId);
+                      const version = activeBoard.recordVersion;
+                      const draft = reverificationDrafts[key] ?? emptyReverificationDraft(version);
+                      return (
+                        <IssueReverificationRow
+                          key={key}
+                          issue={issue}
+                          recordVersion={version}
+                          draft={draft}
+                          draftPending={pendingReverification?.key === key &&
+                            pendingReverification.draft === draft}
+                          blocked={activeReverificationBlocked}
+                          busy={busy || activeReverificationPending}
+                          notice={reverificationNotices[key]}
+                          onEdit={(field, value) => {
+                            setReverificationDrafts((previous) => ({
+                              ...previous,
+                              [key]: {
+                                ...(previous[key] ?? emptyReverificationDraft(version)),
+                                [field]: value,
+                              },
+                            }));
+                            setReverificationNotices((previous) => ({ ...previous, [key]: '' }));
+                          }}
+                          onConfirm={() => {
+                            setReverificationDrafts((previous) => {
+                              const saved = previous[key];
+                              if (!saved) return previous;
+                              return { ...previous, [key]: { ...saved, sourceVersion: version } };
+                            });
+                            setReverificationNotices((previous) => ({ ...previous, [key]: '' }));
+                          }}
+                          onSubmit={(passed) => void handleReverifyIssue(issue.issueId, passed)}
+                        />
+                      );
+                    })}
                   </div>
                 </>
               )}

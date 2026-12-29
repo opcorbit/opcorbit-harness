@@ -596,7 +596,7 @@ export interface MidTaskBranchUiItem {
 
 export interface MultiTurnUiState {
   threadVersion: number;
-  lifecycleStatus: 'active' | 'waiting_human' | 'stopped_confirmed';
+  lifecycleStatus: 'active' | 'waiting_human' | 'completed' | 'stopped_confirmed';
   inFlightModelId: string | null;
   stopRequested: boolean;
   stopConfirmed: boolean;
@@ -842,17 +842,36 @@ export function applyClarifyingAnswerUiState(
   selectedOptionId: string | null,
   answerText: string,
 ): MultiTurnUiState {
-  if (state.clarifyingQuestion.status === 'answered') {
+  const { clarifyingQuestion, lifecycleStatus, stopRequested, stopConfirmed } = state;
+  if (
+    (lifecycleStatus !== 'active' && lifecycleStatus !== 'waiting_human') ||
+    stopRequested ||
+    stopConfirmed ||
+    clarifyingQuestion.status !== 'open'
+  ) {
     return state;
   }
+
+  const optionId = selectedOptionId || null;
+  const text = answerText.trim();
+  if (optionId === null && text.length === 0) {
+    return state;
+  }
+  if (
+    optionId !== null &&
+    !clarifyingQuestion.options.some((option) => option.optionId === optionId)
+  ) {
+    return state;
+  }
+
   return {
     ...state,
     lifecycleStatus: 'active',
     clarifyingQuestion: {
-      ...state.clarifyingQuestion,
+      ...clarifyingQuestion,
       status: 'answered',
-      selectedOptionId,
-      answerText: answerText.trim() || null,
+      selectedOptionId: optionId,
+      answerText: text || null,
       answeredAt: '2026-12-28 00:24',
       paidCallsTriggered: 0,
     },

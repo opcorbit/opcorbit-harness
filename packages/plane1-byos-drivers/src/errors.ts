@@ -73,13 +73,84 @@ export class ByosDriverError extends Error {
     this.driverId = options?.driverId;
     this.httpStatus = options?.httpStatus ?? defaultHttpStatusForCode(code);
     this.retryable = options?.retryable ?? false;
-    this.details = options?.details;
+    const details = options?.details;
+    this.details =
+      code === 'ERR_PROCESS_NON_ZERO_EXIT' &&
+      options?.driverId !== undefined &&
+      details?.failureKind === undefined &&
+      hasQuotaExhaustionDiagnostic(message)
+        ? { ...details, failureKind: 'quota_exhausted' }
+        : details;
     this.fallbackDecision = options?.fallbackDecision;
   }
 }
 
 export function isByosDriverError(error: unknown): error is ByosDriverError {
   return error instanceof ByosDriverError;
+}
+
+const PROCESS_ERROR_PREFIX =
+  /^(?:(?:agy(?: ACP)?|codex|grok) exited with (?:non-zero )?code -?\d+|agy ACP RPC error):[ \t]*/i;
+const ERROR_LABEL = /^(?:api )?error(?: code)?:[ \t]*/i;
+const HTTP_STATUS_PREFIX =
+  /^(?:(?:http(?:\/\d+(?:\.\d+)?)?(?: error| status)?|unexpected status|status(?: code)?)[ \t]*[:=]?[ \t]*)?[45]\d{2}(?=[ \t:.,(-]|$)(?: (?:too many requests|service unavailable))?[ \t]*[:.,-]?[ \t]*/i;
+
+const QUOTA_QUALIFIER = String.raw`[a-z][a-z0-9]*(?:[-_][a-z0-9]+)*(?:['’]s)?`;
+const QUOTA_SUBJECT = String.raw`(?:(?:your|the) )?((?:${QUOTA_QUALIFIER} ){0,2})quota(?: limit)?`;
+const QUOTA_SCOPE = String.raw`(?: for (?:(?:this|the|your) )?(?:account|organization|project|model|subscription))?`;
+const QUOTA_PASSIVE_STATEMENT = new RegExp(
+  String.raw`^${QUOTA_SUBJECT}${QUOTA_SCOPE} (?:(?:is|was|has been) )?(?:exhausted|exceeded)${QUOTA_SCOPE}$`,
+  'i',
+);
+const QUOTA_ACTIVE_STATEMENT = new RegExp(
+  String.raw`^you (?:have )?(?:exhausted|exceeded) ${QUOTA_SUBJECT}$`,
+  'i',
+);
+const QUOTA_SCOPE_WORDS = new Set([
+  'account', 'api', 'billing', 'bucket', 'current', 'daily', 'model', 'monthly',
+  'organization', 'plan', 'project', 'provider', 'request', 'service', 'session',
+  'subscription', 'team', 'tenant', 'token', 'usage', 'user', 'weekly', 'workspace',
+]);
+const NON_ASSERTIVE_QUOTA_WORDS = new Set([
+  'never', 'no', 'non', 'not', 'without',
+  'expected', 'false', 'hypothetical', 'maybe', 'possible', 'potential', 'suspected', 'unconfirmed', 'unverified',
+  'audit', 'check', 'checking', 'debug', 'example', 'file', 'filename', 'info', 'log', 'logged',
+  'logging', 'message', 'note', 'notice', 'report', 'reported', 'trace', 'warn', 'warning',
+]);
+const QUOTA_CODE = /^(?:quota_exhausted|insufficient_quota)$/i;
+const QUOTA_ADVICE = /[,.:;] (?:please )?(?:check your plan and billing details|try again later)$/i;
+
+function isAffirmativeQuotaStatement(diagnostic: string): boolean {
+  const match = QUOTA_PASSIVE_STATEMENT.exec(diagnostic) ?? QUOTA_ACTIVE_STATEMENT.exec(diagnostic);
+  if (!match) return false;
+
+  const qualifiers = match[1]?.trim().toLowerCase();
+  if (!qualifiers) return true;
+
+  const words = qualifiers.split(' ').map((word) => word.replace(/['’]s$/, ''));
+  if (words.some((word) => word.split(/[-_]/).some((part) => NON_ASSERTIVE_QUOTA_WORDS.has(part)))) {
+    return false;
+  }
+
+  // An owner may qualify quota directly. A two-word qualifier must also name a scope or limit type.
+  return words.length === 1 || words.some((word) => QUOTA_SCOPE_WORDS.has(word));
+}
+
+function hasQuotaExhaustionDiagnostic(message: string): boolean {
+  const text = message.replace(PROCESS_ERROR_PREFIX, '');
+  return text.split(/\r?\n/).some((line) => {
+    let diagnostic = line.trim()
+      .replace(ERROR_LABEL, '')
+      .replace(HTTP_STATUS_PREFIX, '')
+      .replace(ERROR_LABEL, '')
+      .replace(/[.!]$/, '');
+    if (diagnostic.startsWith('(') && diagnostic.endsWith(')')) {
+      diagnostic = diagnostic.slice(1, -1).trim();
+    }
+
+    // Require a complete affirmative diagnostic so paths, negation and bare statuses stay ordinary.
+    return QUOTA_CODE.test(diagnostic) || isAffirmativeQuotaStatement(diagnostic.replace(QUOTA_ADVICE, ''));
+  });
 }
 
 function defaultHttpStatusForCode(code: ByosDriverErrorCode): ByosHttpStatus {

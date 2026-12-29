@@ -2,7 +2,11 @@ export type InboxCategory = 'approval' | 'risk_revoke' | 'general';
 
 export type InboxTriageFilter = 'all_pending' | 'approval' | 'risk_revoke' | 'read';
 
-export interface InboxProjectionItem {
+type InboxReadReceipt =
+  | { read: false; readAt: null }
+  | { read: true; readAt: string };
+
+export type InboxProjectionItem = InboxReadReceipt & {
   itemId: string;
   tenantId: string;
   opportunityId: string;
@@ -15,11 +19,9 @@ export interface InboxProjectionItem {
   deepLinkLabel: string;
   requiresFormalDecision: boolean;
   approvalState: 'pending_decision' | 'risk_notice' | 'completed_by_peer';
-  read: boolean;
-  readAt: string | null;
   updatedAt: string;
   restrictedToAuthorizedCaller: true;
-}
+};
 
 export interface InboxProjectionState {
   tenantId: string;
@@ -151,53 +153,47 @@ export function markInboxItemReadOnly(
   itemId: string,
   nowIso: string = new Date().toISOString(),
 ): InboxProjectionState {
+  if (state.revokedCleared) return state;
+
+  const target = state.items.find((item) => item.itemId === itemId && !item.read);
+  if (!target) return state;
+
+  const readItem: InboxProjectionItem = { ...target, read: true, readAt: nowIso };
   return {
     ...state,
-    items: state.items.map((item) =>
-      item.itemId === itemId
-        ? {
-            ...item,
-            read: true,
-            readAt: nowIso,
-            // Explicitly preserve approvalState unchanged
-            approvalState: item.approvalState,
-          }
-        : item,
-    ),
+    items: state.items.map((item) => (item === target ? readItem : item)),
   };
 }
 
 /**
- * US-002 open interaction closure: When another authorized peer resolves a pending
- * item first, refresh projection and drop/reconcile the item's pending count.
+ * US-002: Project peer completion even when the caller has already read the item.
  */
 export function applyPeerResolvedRefresh(
   state: InboxProjectionState,
 ): InboxProjectionState {
-  const target = state.items.find(
-    (item) => item.itemId === 'inb_alpha_blind_review' && !item.read,
-  );
-  if (!target) {
-    return {
-      ...state,
-      lastSyncNotice: '投影已是最新（无新的他人先处理变更）。',
-    };
+  if (state.revokedCleared) return state;
+
+  const target = state.items.find((item) => item.itemId === 'inb_alpha_blind_review');
+  if (target?.approvalState === 'completed_by_peer') return state;
+  if (target?.approvalState !== 'pending_decision') {
+    const lastSyncNotice = '投影已是最新（无新的他人先处理变更）。';
+    return state.lastSyncNotice === lastSyncNotice ? state : { ...state, lastSyncNotice };
   }
+
+  const completedItem: InboxProjectionItem = {
+    ...target,
+    read: true,
+    readAt: target.readAt ?? new Date().toISOString(),
+    approvalState: 'completed_by_peer',
+    summary: `${target.summary}（同步提示：该项已由同行完成处理，待处理计数已自动刷新）`,
+  };
+  const pendingCountNotice = target.read
+    ? '该项此前已读，当前授权待处理计数未变化'
+    : '当前授权待处理计数已实时递减';
   return {
     ...state,
-    items: state.items.map((item) =>
-      item.itemId === target.itemId
-        ? {
-            ...item,
-            read: true,
-            readAt: new Date().toISOString(),
-            approvalState: 'completed_by_peer',
-            summary: `${item.summary}（同步提示：该项已由同行完成处理，待处理计数已自动刷新）`,
-          }
-        : item,
-    ),
-    lastSyncNotice:
-      '已按权威变化投影刷新：同行先处理 1 项待办，当前授权待处理计数已实时递减（US-002）。',
+    items: state.items.map((item) => (item === target ? completedItem : item)),
+    lastSyncNotice: `已按权威变化投影刷新：同行先处理 1 项待办，${pendingCountNotice}（US-002）。`,
   };
 }
 

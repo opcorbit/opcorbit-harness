@@ -5,6 +5,7 @@
 
 import crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
+import { deserialize, serialize } from 'node:v8';
 
 export type BrowserOpsEventType =
   | 'session_opened'
@@ -30,14 +31,26 @@ export interface BrowserOpsDrawerEvent {
 
 export type BrowserOpsEventListener = (event: BrowserOpsDrawerEvent) => void;
 
+type EventChannel = 'event' | `type:${BrowserOpsEventType}` | `session:${string}`;
+type OwnedEvent = Readonly<BrowserOpsDrawerEvent>;
+
+function copyPayload(payload: Record<string, unknown>): Record<string, unknown> {
+  // Each round trip owns its binary storage and preserves Buffer's JSON representation.
+  return deserialize(serialize(payload)) as Record<string, unknown>;
+}
+
+function copyEvent(event: OwnedEvent): BrowserOpsDrawerEvent {
+  return { ...event, payload: copyPayload(event.payload) };
+}
+
 /**
  * Structured event bus powering real-time Web and OpcOrbit Desktop right-hand drawers.
  * Emits sanitized navigation, action trace, screenshot, and human-gate events.
  */
 export class BrowserOpsEventEmitter {
-  private readonly emitter = new EventEmitter();
+  private readonly emitter = new EventEmitter<Record<EventChannel, [BrowserOpsDrawerEvent]>>();
   private readonly historyLimit: number;
-  private readonly history: BrowserOpsDrawerEvent[] = [];
+  private readonly history: OwnedEvent[] = [];
 
   constructor(options: { historyLimit?: number } = {}) {
     this.historyLimit = options.historyLimit ?? 200;
@@ -50,13 +63,20 @@ export class BrowserOpsEventEmitter {
     url: string;
     payload?: Record<string, unknown>;
   }): BrowserOpsDrawerEvent {
-    const event: BrowserOpsDrawerEvent = {
+    const payload = copyPayload(input.payload === undefined ? {} : input.payload);
+    if (payload === null || typeof payload !== 'object' || Object.getPrototypeOf(payload) !== Object.prototype) {
+      throw new TypeError('Browser operations event payload must be a record');
+    }
+    // Reject data that would break SSE before touching history or invoking listeners.
+    JSON.stringify(payload);
+
+    const event: OwnedEvent = {
       eventId: `evt_${crypto.randomUUID().replace(/-/g, '')}`,
       timestamp: new Date().toISOString(),
       sessionId: input.sessionId,
       type: input.type,
       url: input.url,
-      payload: input.payload ?? {},
+      payload,
     };
 
     this.history.push(event);
@@ -64,10 +84,22 @@ export class BrowserOpsEventEmitter {
       this.history.splice(0, this.history.length - this.historyLimit);
     }
 
-    this.emitter.emit('event', event);
-    this.emitter.emit(`type:${event.type}`, event);
-    this.emitter.emit(`session:${event.sessionId}`, event);
-    return event;
+    this.deliver('event', event);
+    this.deliver(`type:${event.type}`, event);
+    this.deliver(`session:${event.sessionId}`, event);
+    return copyEvent(event);
+  }
+
+  private deliver(channel: EventChannel, event: OwnedEvent): void {
+    // Take the listener snapshot when this channel starts, as EventEmitter.emit does.
+    for (const listener of this.emitter.listeners(channel)) {
+      const delivery = copyEvent(event);
+      try {
+        void Promise.resolve(listener.call(this.emitter, delivery)).catch(() => {});
+      } catch {
+        // A synchronous listener failure cannot interrupt other consumers.
+      }
+    }
   }
 
   onAny(listener: BrowserOpsEventListener): () => void {
@@ -78,7 +110,7 @@ export class BrowserOpsEventEmitter {
   }
 
   onType(type: BrowserOpsEventType, listener: BrowserOpsEventListener): () => void {
-    const channel = `type:${type}`;
+    const channel = `type:${type}` as const;
     this.emitter.on(channel, listener);
     return () => {
       this.emitter.off(channel, listener);
@@ -86,7 +118,7 @@ export class BrowserOpsEventEmitter {
   }
 
   onSession(sessionId: string, listener: BrowserOpsEventListener): () => void {
-    const channel = `session:${sessionId}`;
+    const channel = `session:${sessionId}` as const;
     this.emitter.on(channel, listener);
     return () => {
       this.emitter.off(channel, listener);
@@ -97,7 +129,7 @@ export class BrowserOpsEventEmitter {
     const filtered = sessionId
       ? this.history.filter((e) => e.sessionId === sessionId)
       : this.history;
-    return filtered.slice(-Math.max(1, limit));
+    return filtered.slice(-Math.max(1, limit)).map(copyEvent);
   }
 
   formatSseChunk(event: BrowserOpsDrawerEvent): string {

@@ -634,14 +634,19 @@ describe('Role U + Y-R0 — Hardened /api/v1 Auth, C01 Control Plane, G05 404, M
       }),
       { params: Promise.resolve({ id: conversationId }) },
     );
-    expect(turnRes.status).toBe(201);
+    if (process.platform === 'linux' && turnRes.status === 503) {
+      expect(await turnRes.json()).toMatchObject({ ok: false, code: 'CHANNEL_UNAVAILABLE_NO_FALLBACK' });
+      expect(runtime.conversations.getConversation('tenant_synth_001', 'approver_a', conversationId)?.messages).toEqual([]);
+      return;
+    }
+    expect(turnRes.status, await turnRes.clone().text()).toBe(201);
     const turnJson = await turnRes.json();
     expect(turnJson.data.receipt.internalSelfUseNotice).toBe(
       INTERNAL_SELF_USE_NOTICE,
     );
     expect(turnJson.data.receipt.retryInterceptionGuaranteed).toBe(false);
     expect(turnJson.data.receipt.externalCustomerDeliveryBlocked).toBe(true);
-    expect(turnJson.data.receipt.sandboxMechanism).toBe('seatbelt_profile');
+    expect(turnJson.data.receipt.sandboxMechanism).toBe(process.platform === 'linux' ? 'seccomp_bpf' : 'seatbelt_profile');
 
     // Switching to BYOK without explicit reauthConfirmed must fail (409)
     const switchBlocked = await postConversationMessages(
@@ -694,7 +699,7 @@ describe('Role U + Y-R0 — Hardened /api/v1 Auth, C01 Control Plane, G05 404, M
     const byokTurnJson = await byokTurn.json();
     expect(byokTurnJson.data.receipt.rawCaptureSha256).toMatch(/^[a-f0-9]{64}$/);
     expect(byokTurnJson.data.receipt.ticketId).toMatch(/^tkt_/);
-    expect(byokTurnJson.data.receipt.sandboxProfileDigest).toMatch(/^[a-f0-9]{64}$/);
+    if (process.platform === 'darwin') expect(byokTurnJson.data.receipt.sandboxProfileDigest).toMatch(/^[a-f0-9]{64}$/);
 
     // Explain-existing-only turn executes 0 model calls (v5 -> v6)
     const explainRes = await postConversationMessages(

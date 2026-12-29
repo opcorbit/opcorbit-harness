@@ -19,6 +19,7 @@ import {
   requireAuthContext,
   uniformNotFoundResponse,
   withCorePersistenceTransaction,
+  type StoredIdempotencyRecord,
 } from '@/http';
 import { idempotencyKeyRequiredResponse } from '@/http/errors';
 
@@ -34,6 +35,28 @@ const CreateConversationBodySchema = z.object({
   byosClient: ByosClientKindSchema.optional(),
   selectedModelId: z.string().min(2).max(120).optional(),
 });
+
+const ConversationReceiptBodySchema = z.record(z.string(), z.unknown());
+
+type PreparedConversationReceipt = Readonly<{
+  record: Readonly<Pick<StoredIdempotencyRecord, 'status' | 'body'>>;
+  respond: () => NextResponse;
+}>;
+
+async function prepareConversationReceipt<TData>(
+  params: Parameters<typeof apiSuccessResponse<TData>>[0],
+): Promise<PreparedConversationReceipt> {
+  const response = apiSuccessResponse(params);
+  const { status, statusText, headers } = response;
+  const json = await response.text();
+  const body = ConversationReceiptBodySchema.parse(JSON.parse(json));
+
+  // Persist the same JSON as the first receipt, whose stream is created after commit.
+  return {
+    record: { status, body },
+    respond: () => new NextResponse(json, { status, statusText, headers }),
+  };
+}
 
 export async function GET(request: Request) {
   const requestId = createRequestId(request);
@@ -258,7 +281,7 @@ export async function POST(request: Request) {
       return uniformNotFoundResponse(requestId);
     }
 
-    const response = apiSuccessResponse({
+    const receipt = await prepareConversationReceipt({
       status: 201,
       requestId,
       operationId,
@@ -277,7 +300,6 @@ export async function POST(request: Request) {
       },
     });
 
-    const clonedBody = (await response.clone().json()) as Record<string, unknown>;
     const idemRec = {
       tenantId: actor.tenantId,
       actorId: actor.actorId,
@@ -285,12 +307,11 @@ export async function POST(request: Request) {
       idempotencyKey,
       operationId,
       paramsHash,
-      outcomeStatus: 'completed' as const,
-      status: 201,
-      body: clonedBody,
+      outcomeStatus: 'completed',
+      ...receipt.record,
       etagVersion: created.thread.version,
       createdAt: new Date().toISOString(),
-    };
+    } satisfies StoredIdempotencyRecord;
 
     // Grok P1-2: Single PG18 transaction for conversation create + idempotency!
     let pgReplayBody: Record<string, unknown> | null = null;
@@ -349,7 +370,7 @@ export async function POST(request: Request) {
     // Publish staged thread into live `threads` Map ONLY AFTER PG18 COMMIT succeeded!
     runtime.conversations.publishThread(created.thread);
     runtime.recordIdempotency(idemRec);
-    return response;
+    return receipt.respond();
   } catch (err) {
     releaseInFlight();
     const domainErr = err instanceof ConversationDomainError ? err : null;

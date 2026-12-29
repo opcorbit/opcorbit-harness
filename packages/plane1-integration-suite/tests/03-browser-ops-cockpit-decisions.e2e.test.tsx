@@ -282,10 +282,10 @@ describe('Scenario 3 · W1-D × W1-E × W1-F: Real Playwright Browser Ops + Draw
     expect(settled.card.status).toBe('approved_persisted');
     expect(settled.serverReceiptId).toMatch(/^rcpt_e3_/);
 
-    // Verify cockpit UI accepts authoritative receipt -> approved_persisted (green)
+    // The decision is durable while execution evidence is still pending.
     const uiSubmitResult = mapSubmitDecisionResultToUiResult(settled);
     const evaluated = evaluateDecisionSubmitResult(uiSubmitResult);
-    expect(evaluated.nextState).toBe('approved_persisted');
+    expect(evaluated.nextState).toBe('recorded_execution_pending');
     expect(evaluated.receipt?.receiptId).toBe(settled.serverReceiptId);
 
     const approvedUiItem = mapDecisionCardToNeedsYouItem(settled.card, {
@@ -298,7 +298,7 @@ describe('Scenario 3 · W1-D × W1-E × W1-F: Real Playwright Browser Ops + Draw
         onSubmitDecision={async () => uiSubmitResult}
       />,
     );
-    expect(approvedHtml).toContain('data-decision-state="approved_persisted"');
+    expect(approvedHtml).toContain('data-decision-state="recorded_execution_pending"');
     expect(approvedHtml).toContain(settled.serverReceiptId);
 
     // 5. Issue single-use HMAC HumanConfirmationReceipt bound to serverReceiptId & release action

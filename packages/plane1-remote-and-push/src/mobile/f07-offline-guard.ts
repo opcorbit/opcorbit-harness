@@ -152,6 +152,14 @@ export function applyCommuteConnectivityChange(
   };
 }
 
+function isValidVersion(version: number): boolean {
+  return Number.isSafeInteger(version) && version > 0;
+}
+
+function isValidTargetId(targetId: string): boolean {
+  return typeof targetId === 'string' && targetId.trim().length > 0;
+}
+
 export function completeCommuteServerRehydrate(
   prev: CommuteOfflineGuardState,
   serverTruth: {
@@ -164,15 +172,44 @@ export function completeCommuteServerRehydrate(
   if (isCommuteEffectivelyOffline(prev)) {
     return markCommuteVersionSyncStaleOffline(prev);
   }
+
+  const { version, controlEpoch, rehydratedTargets } = serverTruth;
+  // An advance in one counter cannot compensate for rollback in the other.
+  if (
+    !isValidVersion(version) ||
+    !Number.isSafeInteger(controlEpoch) ||
+    controlEpoch < 0 ||
+    version < prev.lastServerVersion ||
+    controlEpoch < prev.lastControlEpoch
+  ) {
+    return markCommuteVersionSyncStaleOffline(prev);
+  }
+
+  if (rehydratedTargets === null || typeof rehydratedTargets !== 'object') {
+    return markCommuteVersionSyncStaleOffline(prev);
+  }
+  const targetPrototype = Object.getPrototypeOf(rehydratedTargets);
+  if (targetPrototype !== Object.prototype && targetPrototype !== null) {
+    return markCommuteVersionSyncStaleOffline(prev);
+  }
+  const targets = Object.entries(rehydratedTargets);
+  if (
+    targets.some(([targetId, targetVersion]) =>
+      !isValidTargetId(targetId) || !isValidVersion(targetVersion),
+    )
+  ) {
+    return markCommuteVersionSyncStaleOffline(prev);
+  }
+
   return {
     ...prev,
     phase: 'online_verified',
     versionSyncState: 'authoritative',
     requiresServerRehydrate: false,
-    lastServerVersion: serverTruth.version,
-    lastControlEpoch: serverTruth.controlEpoch,
+    lastServerVersion: version,
+    lastControlEpoch: controlEpoch,
     lastSyncedAt: serverTruth.syncedAt ?? new Date().toISOString(),
-    rehydratedTargetVersions: { ...serverTruth.rehydratedTargets },
+    rehydratedTargetVersions: Object.fromEntries(targets),
   };
 }
 
@@ -220,8 +257,13 @@ export function evaluateCommuteApprovalGate(
     };
   }
   if (target) {
-    const confirmedVersion = state.rehydratedTargetVersions[target.targetId];
-    if (confirmedVersion !== target.expectedVersion) {
+    const { targetId, expectedVersion } = target;
+    if (
+      !isValidTargetId(targetId) ||
+      !isValidVersion(expectedVersion) ||
+      !Object.hasOwn(state.rehydratedTargetVersions, targetId) ||
+      state.rehydratedTargetVersions[targetId] !== expectedVersion
+    ) {
       return {
         allowed: false,
         disabled: true,

@@ -39,6 +39,16 @@ export class StalePolicyEpochError extends DecisionCardError {
   }
 }
 
+export class StaleControlEpochError extends DecisionCardError {
+  constructor(cardId: string, providedEpoch: number, cardEpoch: number, currentEpoch: number) {
+    super(
+      'STALE_CONTROL_EPOCH',
+      `Stale control epoch on decision card ${cardId}: provided=${providedEpoch}, card=${cardEpoch}, current=${currentEpoch}.`,
+    );
+    this.name = 'StaleControlEpochError';
+  }
+}
+
 export class DecisionRevokedError extends DecisionCardError {
   constructor(cardId: string, reason: string | null) {
     super(
@@ -65,6 +75,12 @@ function constantTimeHexEqual(a: string, b: string): boolean {
   const bufB = Buffer.from(b, 'utf8');
   if (bufA.length !== bufB.length) return false;
   return crypto.timingSafeEqual(bufA, bufB);
+}
+
+export type DecisionIntent = 'approve' | 'reject' | 'review_report' | 'adopt_report' | 'defer';
+
+export function newDecisionAttemptId(): string {
+  return `attempt_${crypto.randomUUID()}`;
 }
 
 export class DecisionCardService {
@@ -204,7 +220,7 @@ export class DecisionCardService {
     if (!card) {
       throw new DecisionCardError('CARD_NOT_FOUND', `Decision card not found: ${cardId}`);
     }
-    if (card.status === 'revoked') {
+    if (card.status === 'revoked' || card.revokedAt) {
       throw new DecisionRevokedError(card.id, card.revocationReason);
     }
     if (card.status === 'approved_persisted' || card.status === 'rejected') {
@@ -221,6 +237,7 @@ export class DecisionCardService {
         this.currentPolicyEpoch,
       );
     }
+    this.assertControlEpoch(card, card.controlEpoch);
     if (!card.requiresDoubleConfirm || !card.expectedConfirmPhrase) {
       throw new DecisionCardError(
         'DOUBLE_CONFIRM_NOT_REQUIRED',
@@ -247,13 +264,16 @@ export class DecisionCardService {
    * Enforces: not revoked -> not already decided -> fresh policyEpoch ->
    * exact optimistic lock version -> high-risk double confirm -> real serverReceiptId.
    */
-  submitDecision(input: SubmitDecisionInput): SubmitDecisionResult {
+  submitDecision(input: SubmitDecisionInput & {
+    expectedControlEpoch?: number;
+    intent?: DecisionIntent;
+  }): SubmitDecisionResult {
     const card = this.cards.get(input.cardId);
     if (!card) {
       throw new DecisionCardError('CARD_NOT_FOUND', `Decision card not found: ${input.cardId}`);
     }
 
-    if (card.status === 'revoked') {
+    if (card.status === 'revoked' || card.revokedAt) {
       throw new DecisionRevokedError(card.id, card.revocationReason);
     }
 
@@ -276,13 +296,24 @@ export class DecisionCardService {
       );
     }
 
+    this.assertControlEpoch(card, input.expectedControlEpoch ?? card.controlEpoch);
+
     if (input.expectedVersion !== card.version) {
       throw new OptimisticLockError(card.id, input.expectedVersion, card.version);
     }
 
+    const intent = input.intent === undefined ? input.action : input.intent;
+    if (
+      (input.action !== 'approve' && input.action !== 'reject') ||
+      (intent !== 'approve' && intent !== 'reject' && intent !== 'review_report' && intent !== 'adopt_report' && intent !== 'defer') ||
+      (intent === 'reject') !== (input.action === 'reject')
+    ) {
+      throw new DecisionCardError('INVALID_DECISION_ACTION', 'Invalid decision action or intent.');
+    }
+
     const now = new Date().toISOString();
 
-    if (input.action === 'approve' && card.requiresDoubleConfirm) {
+    if (intent === 'approve' && card.requiresDoubleConfirm) {
       if (!input.doubleConfirm) {
         throw new DoubleConfirmRequiredError(
           card.id,
@@ -309,7 +340,8 @@ export class DecisionCardService {
       card.secondConfirmedAt = now;
     }
 
-    const serverReceiptId = `rcpt_e${this.currentPolicyEpoch}_${crypto.randomBytes(8).toString('hex')}`;
+    const suffix = input.intent === undefined ? crypto.randomBytes(8).toString('hex') : crypto.randomUUID();
+    const serverReceiptId = `rcpt_e${this.currentPolicyEpoch}_${suffix}`;
 
     card.status = input.action === 'approve' ? 'approved_persisted' : 'rejected';
     card.serverReceiptId = serverReceiptId;
@@ -324,6 +356,12 @@ export class DecisionCardService {
     };
   }
 
+  private assertControlEpoch(card: DecisionCard, expectedEpoch: number): void {
+    if (expectedEpoch !== this.currentControlEpoch || card.controlEpoch !== this.currentControlEpoch) {
+      throw new StaleControlEpochError(card.id, expectedEpoch, card.controlEpoch, this.currentControlEpoch);
+    }
+  }
+
   /**
    * Immediately revokes a decision card and blocks any subsequent approval persistence.
    */
@@ -333,8 +371,10 @@ export class DecisionCardService {
       throw new DecisionCardError('CARD_NOT_FOUND', `Decision card not found: ${input.cardId}`);
     }
 
+    if (card.status === 'revoked' || card.revokedAt) return { ...card };
+
     const now = new Date().toISOString();
-    card.status = 'revoked';
+    if (card.status !== 'rejected') card.status = 'revoked';
     card.revokedAt = now;
     card.revocationReason = `[${input.actorId}] ${input.reason}`;
     card.version += 1;
