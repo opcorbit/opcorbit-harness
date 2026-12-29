@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import { act, createElement, type AnchorHTMLAttributes } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -267,33 +268,23 @@ function deferred<T>() {
 
 // Optional DOM runtime outside the repository. The server-render tests above
 // run in the repository's default Node environment with its locked dependencies.
-const happyDomModule = process.env.OOH_R4C_HAPPY_DOM;
 
-describe.skipIf(!happyDomModule)('R4C 交付页挂载与 live 来源', () => {
-  let browser: Window;
+describe('R4C 交付页挂载与 live 来源', () => {
   let container: HTMLElement;
   let root: import('react-dom/client').Root;
 
   beforeEach(async () => {
-    const { Window: HappyWindow } = await import(happyDomModule!) as {
-      Window: new (options: object) => Window;
-    };
-    browser = new HappyWindow({
-      url: 'https://r4c.test/deliverables',
-      settings: { disableCSSFileLoading: true, disableJavaScriptFileLoading: true },
-    });
-    vi.stubGlobal('window', browser);
-    vi.stubGlobal('document', browser.document);
     vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
-    container = browser.document.createElement('div');
-    browser.document.body.append(container);
+    container = document.createElement('div');
+    document.body.append(container);
     const { createRoot } = await import('react-dom/client');
     root = createRoot(container);
   });
 
   afterEach(async () => {
     await act(() => root.unmount());
-    browser.close();
+    container.remove();
+    vi.unstubAllGlobals();
   });
 
   async function mount(query: string, hasLiveSession = true) {

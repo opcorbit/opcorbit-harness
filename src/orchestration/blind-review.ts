@@ -114,6 +114,7 @@ export interface BlindReviewSeatView {
   roundNumber: number;
   artifactVersion: number;
   artifactSha8: string;
+  artifactSha256: string;
   sanitizedArtifactSummary: string;
   viewerSeatId: BlindReviewSeatId;
   roundStatus: BlindReviewRound['status'];
@@ -430,19 +431,19 @@ export function submitBlindReviewVerdict(
 
 /**
  * Returns a strictly isolated view for a seat:
- * - While status === 'sealed_collecting', peer verdicts, rationales, and findings are NEVER exposed.
+ * - A round without a reveal timestamp keeps peer receipts sealed, including after revision.
  * - Once all 3 seats submit (`revealed`), all 3 independent receipts and the evaluation are exposed.
  */
 export function getBlindReviewViewForSeat(
   round: BlindReviewRound,
   viewerSeatId: BlindReviewSeatId,
 ): BlindReviewSeatView {
-  const isRevealed = round.status !== 'sealed_collecting';
+  const isRevealed = round.revealedAt !== null;
   const peerSeats = BLIND_REVIEW_SEATS.filter((s) => s !== viewerSeatId);
 
   const peers: BlindReviewSeatView['peers'] = peerSeats.map((seatId) => {
     const peer = round.seats[seatId];
-    if (!isRevealed) {
+    if (!isRevealed || peer.status !== 'submitted') {
       return {
         seatId,
         focus: peer.focus,
@@ -468,6 +469,7 @@ export function getBlindReviewViewForSeat(
     roundNumber: round.roundNumber,
     artifactVersion: round.artifactVersion,
     artifactSha8: round.artifactSha8,
+    artifactSha256: round.artifactSha256,
     sanitizedArtifactSummary: round.sanitizedArtifactSummary,
     viewerSeatId,
     roundStatus: round.status,

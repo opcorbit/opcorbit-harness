@@ -39,9 +39,11 @@ export function ByosBoundaryBanner({
       aria-label="运行通道边界横幅"
       data-testid="byos-boundary-banner"
       data-execution-mode={executionMode}
+      data-retry-interception-supported={isSelfUse ? 'false' : undefined}
+      data-external-customer-delivery-blocked={isSelfUse ? 'true' : undefined}
     >
       <div className="p1-banner-inner">
-        <div className="p1-banner-text">
+        <div className="p1-banner-text" style={{ flexWrap: 'wrap', maxWidth: '100%', alignItems: 'baseline' }}>
           {isSelfUse ? (
             <ShieldAlert size={14} aria-hidden="true" style={{ flexShrink: 0 }} />
           ) : (
@@ -50,18 +52,22 @@ export function ByosBoundaryBanner({
           <span className={isSelfUse ? 'p1-badge p1-badge-warn' : 'p1-badge p1-badge-ok'}>
             {MODE_LABELS[executionMode]}
           </span>
-          <span data-testid="byos-boundary-notice-text">
+          <span
+            data-testid="byos-boundary-notice-text"
+            style={{ flex: '1 1 16em', minWidth: 0, overflowWrap: 'anywhere', whiteSpace: 'normal' }}
+          >
             {isSelfUse ? BYOS_INTERNAL_SELF_USE_NOTICE : FORMAL_CHANNEL_NOTICE}
           </span>
         </div>
 
-        <div className="p1-row">
+        <div className="p1-row" style={{ flexWrap: 'wrap', minWidth: 0, maxWidth: '100%', overflowWrap: 'anywhere' }}>
           {onRequestModeChange && (
-            <label className="p1-row" style={{ fontSize: 11.5 }}>
+            <label className="p1-row" style={{ fontSize: 11.5, flexWrap: 'wrap', minWidth: 0, maxWidth: '100%' }}>
               <span>通道</span>
               <select
                 aria-label="运行通道切换"
                 className="p1-select"
+                style={{ minWidth: 0, maxWidth: '100%' }}
                 value={executionMode}
                 onChange={(e) =>
                   onRequestModeChange(e.target.value as ExecutionMode)

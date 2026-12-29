@@ -53,8 +53,6 @@ import type {
   BlindReviewVerdict,
   BrowserActionTraceItem,
   BrowserOpsState,
-  DecisionApprovalState,
-  DecisionRiskLevel,
   DecisionSubmitResult,
   NeedsYouDecisionItem,
 } from '../../plane1-cockpit-ui/src/index';
@@ -64,6 +62,54 @@ import type {
   OrchestrationTask,
   SubmitDecisionResult,
 } from '../../plane1-isolation-and-bots/src/index.js';
+
+import {
+  mapIp01DecisionSubmit, projectIp01Decision, type Ip01DecisionProjectionOptions,
+} from './ip01-decision-mapping.js';
+import type { Ip01TwoSeatReview } from '../../../src/orchestration/ip01-two-seat-review';
+
+export function deliverIp01OfflineCall(
+  observer: { observeCall(call: { channel: 'offline-stub'; callId: string }): void },
+  callId: string,
+): void {
+  observer.observeCall({ channel: 'offline-stub', callId });
+}
+
+export function projectIp01ReportToCockpit(
+  review: Awaited<ReturnType<Ip01TwoSeatReview['getReview']>>,
+  createdAt: string,
+): BlindReviewComparison {
+  const { binding, receipts } = review;
+  const verdicts = { approve: 'pass', request_changes: 'conditional', p0_block: 'block' } as const;
+  const sha8 = binding.sha256.slice(0, 8);
+  return {
+    reviewId: binding.reportId,
+    title: '内部报告复核',
+    dossierSha8: sha8,
+    dossierSha256: binding.sha256,
+    createdAt,
+    mode: 'ip01_two_seat',
+    peerVerdictsHidden: review.revealedAt === null || !receipts,
+    seats: receipts?.map((item) => ({
+      seatId: item.seatId,
+      label: item.seatId,
+      engineLabel: item.actualModel ?? '模型待核',
+      actualModel: item.actualModel,
+      verdict: verdicts[item.verdict],
+      summary: item.rationale,
+      findings: item.findings.map((finding) => ({
+        severity: finding.severity,
+        text: finding.summary,
+        evidenceRef: finding.evidenceRef,
+      })),
+      sha8,
+      sha256: item.sha256,
+      usageTokens: item.usageTokens,
+      usageCostCents: item.usageCostCents,
+    })) ?? [],
+    divergencePoints: review.verdictsDiffer ? ['两席结论不同'] : [],
+  };
+}
 
 export interface ActiveDriverProcessRecord {
   readonly runId: string;
@@ -644,98 +690,42 @@ export function mapPreviewStateToBrowserOpsState(
   };
 }
 
-/**
- * Maps a `DecisionCard` (`W1-F`) into `NeedsYouDecisionItem` (`W1-E`).
- * Strictly preserves the anti-fake-green invariant: only `approved_persisted`
- * with a non-null `serverReceiptId` yields a verified persistence receipt.
- */
+/** Maps persisted card facts to the same projection used by submission reconciliation. */
 export function mapDecisionCardToNeedsYouItem(
   card: DecisionCard,
   params: {
     readonly botName: string;
     readonly targetLabel?: string;
+    readonly projection?: Ip01DecisionProjectionOptions;
   },
 ): NeedsYouDecisionItem {
-  const stateMap: Record<DecisionCard['status'], DecisionApprovalState> = {
-    read: 'read',
-    pending_verify: 'pending_verify',
-    approved_persisted: 'approved_persisted',
-    rejected: 'revoked',
-    revoked: 'revoked',
-  };
-
-  const riskLevel: DecisionRiskLevel =
-    card.riskLevel === 'high_irreversible' ? 'critical' : 'medium';
-
+  const projection = projectIp01Decision(card, params.projection);
+  const visible = projection.state !== 'access_lost';
   return {
     id: card.id,
-    botId: card.botId,
-    botName: params.botName,
-    title: card.title,
-    summary: card.summary,
-    targetLabel: params.targetLabel,
+    botId: visible ? card.botId : '',
+    botName: visible ? params.botName : '',
+    title: visible ? card.title : '',
+    summary: visible ? card.summary : '',
+    targetLabel: visible ? params.targetLabel : undefined,
     mode: 'single',
-    riskLevel,
-    state: stateMap[card.status],
-    options: [
-      {
-        id: 'approve',
-        label: '确认放行并记录服务端审计回执',
-        destructive: card.riskLevel === 'high_irreversible',
-      },
-      {
-        id: 'reject',
-        label: '拒绝执行',
-      },
-    ],
-    receipt:
-      card.status === 'approved_persisted' &&
-      card.serverReceiptId &&
-      card.decidedAt
-        ? {
-            receiptId: card.serverReceiptId,
-            persistedAt: card.decidedAt,
-            serverVerified: true,
-            httpStatus: 200,
-            policyEpoch: card.policyEpoch,
-            controlEpoch: card.controlEpoch,
-            actorId: card.decidedBy ?? undefined,
-          }
-        : null,
-    revokedReason: card.revocationReason,
-    controlEpoch: card.controlEpoch,
-    createdAt: card.createdAt,
+    riskLevel: card.riskLevel === 'high_irreversible' ? 'critical' : 'medium',
+    ...projection,
+    options: visible ? [
+      { id: 'approve', label: '确认放行并记录服务端审计回执', destructive: card.riskLevel === 'high_irreversible' },
+      { id: 'reject', label: '拒绝执行' },
+    ] : [],
+    revokedReason: visible ? card.revocationReason : undefined,
+    controlEpoch: visible ? card.controlEpoch : undefined,
+    createdAt: visible ? card.createdAt : '',
   };
 }
 
-/**
- * Maps `DecisionCardService.submitDecision()` (`W1-F`) into `DecisionSubmitResult` (`W1-E`).
- */
 export function mapSubmitDecisionResultToUiResult(
   result: SubmitDecisionResult,
+  projection?: Ip01DecisionProjectionOptions,
 ): DecisionSubmitResult {
-  if (result.card.status !== 'approved_persisted' || !result.serverReceiptId) {
-    return {
-      ok: false,
-      httpStatus: 409,
-      code: 'DECISION_NOT_APPROVED',
-      message: `Decision settled in status "${result.card.status}" without approval receipt.`,
-    };
-  }
-  return {
-    ok: true,
-    httpStatus: 200,
-    state: 'approved_persisted',
-    receipt: {
-      receiptId: result.serverReceiptId,
-      persistedAt: result.card.decidedAt ?? result.card.updatedAt,
-      serverVerified: true,
-      httpStatus: 200,
-      policyEpoch: result.card.policyEpoch,
-      controlEpoch: result.card.controlEpoch,
-      actorId: result.card.decidedBy ?? undefined,
-    },
-  };
+  return mapIp01DecisionSubmit(result, projection);
 }
 
 /**

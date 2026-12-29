@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import {
   act,
   Children,
@@ -295,24 +296,13 @@ describe('Today queue keyboard focus in Node (US-003 / US-070)', () => {
   });
 });
 
-// Supply the absolute happy-dom entry path from a temporary install outside the checkout.
-const domEntry = process.env.R4L_HAPPY_DOM;
-
-describe.skipIf(!domEntry)('Today queue keyboard focus (US-003 / US-070)', () => {
-  let browser: Window & typeof globalThis & { happyDOM: { close(): Promise<void> } };
+describe('Today queue keyboard focus (US-003 / US-070)', () => {
   let createRoot: typeof import('react-dom/client').createRoot;
   let TodayWorkspace: typeof import('../../../features/today/TodayWorkspace').TodayWorkspace;
   let focusedClass: string;
   let root: Root;
 
   beforeAll(async () => {
-    const { Window: TestWindow } = await import(/* @vite-ignore */ domEntry!);
-    browser = new TestWindow({
-      settings: { disableJavaScriptEvaluation: true, disableCSSFileLoading: true },
-    });
-    vi.stubGlobal('window', browser);
-    vi.stubGlobal('self', browser);
-    vi.stubGlobal('document', browser.document);
     vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
     vi.stubGlobal('fetch', vi.fn(() => { throw new Error('Unexpected network call'); }));
     ({ createRoot } = await import('react-dom/client'));
@@ -324,7 +314,6 @@ describe.skipIf(!domEntry)('Today queue keyboard focus (US-003 / US-070)', () =>
   });
 
   afterAll(async () => {
-    await browser?.happyDOM.close();
     vi.unstubAllGlobals();
   });
 
@@ -359,7 +348,7 @@ describe.skipIf(!domEntry)('Today queue keyboard focus (US-003 / US-070)', () =>
   }
 
   async function press(target: EventTarget, key: string) {
-    const event = new browser.KeyboardEvent('keydown', { key, bubbles: true, cancelable: true });
+    const event = new window.KeyboardEvent('keydown', { key, bubbles: true, cancelable: true });
     await act(async () => { target.dispatchEvent(event); });
     return event.defaultPrevented;
   }
@@ -462,9 +451,9 @@ describe.skipIf(!domEntry)('Today queue keyboard focus (US-003 / US-070)', () =>
     expect(await press(queue(), '/')).toBe(true);
     expect(document.activeElement).toBe(search);
     await act(async () => {
-      Object.getOwnPropertyDescriptor(browser.HTMLInputElement.prototype, 'value')!
+      Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')!
         .set!.call(search, 'opp_alpha_001');
-      search.dispatchEvent(new browser.Event('input', { bubbles: true }));
+      search.dispatchEvent(new window.Event('input', { bubbles: true }));
     });
     expectQueue(['alpha-first', 'alpha-second'], 'alpha-first');
     await press(queue(), 'ArrowDown');
@@ -472,7 +461,7 @@ describe.skipIf(!domEntry)('Today queue keyboard focus (US-003 / US-070)', () =>
     const scope = byTestId<HTMLSelectElement>('today-scope-select');
     await act(async () => {
       scope.value = 'opp_alpha_001';
-      scope.dispatchEvent(new browser.Event('change', { bubbles: true }));
+      scope.dispatchEvent(new window.Event('change', { bubbles: true }));
     });
     expectQueue(['alpha-first', 'alpha-second'], 'alpha-first');
     await press(queue(), 'ArrowDown');
@@ -480,7 +469,7 @@ describe.skipIf(!domEntry)('Today queue keyboard focus (US-003 / US-070)', () =>
     const bot = byTestId<HTMLSelectElement>('today-bot-select');
     await act(async () => {
       bot.value = 'Bot A';
-      bot.dispatchEvent(new browser.Event('change', { bubbles: true }));
+      bot.dispatchEvent(new window.Event('change', { bubbles: true }));
     });
     expectQueue(['alpha-first'], 'alpha-first');
     expect(byTestId('decision-open-opp-alpha-first').getAttribute('href'))

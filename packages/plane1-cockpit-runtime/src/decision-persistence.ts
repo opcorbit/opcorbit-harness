@@ -13,11 +13,14 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { INTERNAL_SELF_USE_NOTICE } from '../../plane1-byos-drivers/src/types.js';
 import {
   DecisionCardError,
   DecisionCardService,
+  newDecisionAttemptId,
   type CreateDecisionCardInput,
   type DecisionCard,
+  type DecisionIntent,
   type DoubleConfirmChallenge,
   type MarkReadInput,
   type RevokeDecisionCardInput,
@@ -40,7 +43,94 @@ export interface PersistedDecisionRecord {
   readonly rationale?: string | null;
   readonly confirmedStage1At?: string | null;
   readonly confirmedStage2At?: string | null;
+  readonly attempts?: readonly DecisionAttempt[];
 }
+
+export interface DecisionPermission {
+  readonly cardId: string;
+  readonly canView: boolean;
+  readonly canDecide: boolean;
+  readonly checkedAt: string;
+  readonly policyEpoch: number;
+  readonly controlEpoch: number;
+}
+
+interface DecisionScope {
+  readonly cardId: string;
+  readonly runId: string | null;
+  readonly taskId: string | null;
+}
+
+const BYOS_DECISION_AUDIT = {
+  internalSelfUseNotice: INTERNAL_SELF_USE_NOTICE,
+  retryInterceptionSupported: false,
+  externalCustomerDeliveryBlocked: true,
+} as const;
+
+interface ByosDecisionEvidence {
+  readonly displayedNotice?: string;
+  readonly audit?: {
+    readonly internalSelfUseNotice?: string;
+    readonly retryInterceptionSupported?: boolean;
+    readonly externalCustomerDeliveryBlocked?: boolean;
+  };
+}
+
+export type Ip01DecisionSourceEvidence = {
+  readonly tenantId: string;
+  readonly projectId: string;
+  readonly reportId: string;
+  readonly version: number;
+  readonly originalRef: string;
+  readonly sha256: string;
+  readonly authorActorId: string;
+};
+
+export interface DecisionAttemptInput extends Omit<SubmitDecisionInput, 'action'>, DecisionCardMetadata {
+  readonly entry: 'cockpit' | 'mobile';
+  readonly sourceOperationId?: string;
+  readonly reportSource?: Ip01DecisionSourceEvidence;
+  readonly reportAdoption?: Ip01DecisionSourceEvidence & { readonly t4DecisionId: string };
+  readonly intent: DecisionIntent;
+  readonly permission: DecisionPermission;
+  readonly scope: DecisionScope;
+  readonly executionMode: 'byos_internal_self_use' | 'byok' | 'n1x_vllm';
+  readonly byosEvidence?: ByosDecisionEvidence;
+}
+
+interface DecisionAction {
+  readonly kind: 'execute_approved_scope';
+  readonly decisionId: string;
+  readonly scope: DecisionScope;
+}
+
+type DecisionFreezeReason = 'BYOS_NOTICE_MISSING' | 'BYOS_AUDIT_MISSING';
+
+export interface DecisionAttempt extends Omit<DecisionAttemptInput, 'doubleConfirm'> {
+  readonly attemptId: string;
+  readonly recordedAt: string;
+  readonly responseLost: boolean;
+  readonly outcome: 'committed' | 'conflict' | 'blocked';
+  readonly code?: string;
+  readonly decisionId: string | null;
+  readonly newActions: readonly DecisionAction[];
+  readonly freezeReason?: DecisionFreezeReason;
+  readonly byosAudit?: typeof BYOS_DECISION_AUDIT;
+}
+
+export type DecisionLookup =
+  | { readonly access: 'lost' }
+  | { readonly access: 'pending' }
+  | {
+      readonly access: 'visible';
+      readonly card: DecisionCard;
+      readonly decision: {
+        readonly decisionId: string;
+        readonly intent: DecisionIntent;
+        readonly freezeReason?: DecisionFreezeReason;
+        readonly newActions: readonly [];
+      } | null;
+    };
 
 interface PersistedDecisionFileSchema {
   readonly schemaVersion: 1;
@@ -83,6 +173,10 @@ function defaultAtomicPersistWriter(filePath: string, serialized: string): void 
   }
   fs.closeSync(fd);
   fs.renameSync(tmpPath, filePath);
+  syncDirectory(dir);
+}
+
+function syncDirectory(dir: string): void {
   const dirFd = fs.openSync(dir, 'r');
   try {
     fs.fsyncSync(dirFd);
@@ -95,6 +189,7 @@ interface StoreSnapshot {
   service: DecisionCardService;
   orderedIds: string[];
   metadataById: Map<string, DecisionCardMetadata>;
+  attemptsById: Map<string, readonly DecisionAttempt[]>;
 }
 
 interface CommittedSnapshot extends StoreSnapshot {
@@ -218,12 +313,24 @@ class CurrentDecisionWriteLock {
 
   static run<T>(
     storagePath: string,
-    expected: Buffer | null,
-    write: (lock: CurrentDecisionWriteLock) => T,
+    expected: Buffer | null | undefined,
+    write: (lock: CurrentDecisionWriteLock, current: Buffer | null) => T,
+    readOnly = false,
   ): T {
     const lockPath = `${storagePath}.lock`;
-    fs.mkdirSync(path.dirname(lockPath), { recursive: true });
-    if (!fs.lstatSync(lockPath, { throwIfNoEntry: false })) publishLockFile(lockPath);
+    if (readOnly) {
+      if (!fs.lstatSync(lockPath, { throwIfNoEntry: false })) {
+        const current = readFileImage(storagePath);
+        // A legacy file can predate the lock. If a writer published it during
+        // the read, join that lock before exposing the newer snapshot.
+        if (!fs.lstatSync(lockPath, { throwIfNoEntry: false })) {
+          return write(new CurrentDecisionWriteLock(storagePath), current);
+        }
+      }
+    } else {
+      fs.mkdirSync(path.dirname(lockPath), { recursive: true });
+      if (!fs.lstatSync(lockPath, { throwIfNoEntry: false })) publishLockFile(lockPath);
+    }
     const marker = readLockMarker(lockPath, storagePath);
     const databasePath = lockDatabasePath(lockPath, marker.id);
     const entry = fs.lstatSync(databasePath, { bigint: true, throwIfNoEntry: false });
@@ -239,6 +346,7 @@ class CurrentDecisionWriteLock {
     try {
       // Native SQLite coordinates both connections in the same process and
       // processes on the same host. This transaction never writes lock data.
+      if (expected === undefined && !readOnly) database.exec('PRAGMA busy_timeout = 5000');
       beginExclusiveWrite(database, storagePath);
       const named = fs.lstatSync(databasePath, { bigint: true, throwIfNoEntry: false });
       const currentMarker = readLockMarker(lockPath, storagePath);
@@ -250,14 +358,13 @@ class CurrentDecisionWriteLock {
         throw lockConflict(storagePath);
       }
       const current = readFileImage(storagePath);
-      const matches = expected === null ? current === null : current?.equals(expected);
-      if (!matches) {
+      if (expected !== undefined && !(expected === null ? current === null : current?.equals(expected))) {
         throw new DecisionCardError(
           'PERSISTENCE_CONFLICT',
           `Decision store changed at ${storagePath}; reopen it before writing`,
         );
       }
-      return write(new CurrentDecisionWriteLock(storagePath));
+      return write(new CurrentDecisionWriteLock(storagePath), current);
     } finally {
       // Closing rolls back the reservation. Process and worker termination
       // also close the native handle, so no ownership is inferred from time.
@@ -295,7 +402,32 @@ function cloneSnapshot(source: StoreSnapshot): StoreSnapshot {
     service: shadowService,
     orderedIds: [...source.orderedIds],
     metadataById,
+    attemptsById: new Map(source.attemptsById),
   };
+}
+
+function checkedBy(
+  permission: DecisionPermission,
+  cardId: string,
+  service: DecisionCardService,
+  at: string,
+): boolean {
+  const checkedAt = Date.parse(permission.checkedAt);
+  return permission.cardId === cardId && permission.canView === true &&
+    Number.isFinite(checkedAt) && checkedAt <= Date.parse(at) &&
+    permission.policyEpoch === service.getCurrentPolicyEpoch() &&
+    permission.controlEpoch === service.getCurrentControlEpoch();
+}
+
+function freezeByosExecution(input: DecisionAttemptInput): DecisionFreezeReason | undefined {
+  if (input.executionMode !== 'byos_internal_self_use' || input.intent !== 'approve') return;
+  if (input.byosEvidence?.displayedNotice !== INTERNAL_SELF_USE_NOTICE) return 'BYOS_NOTICE_MISSING';
+  const audit = input.byosEvidence.audit;
+  if (
+    audit?.internalSelfUseNotice !== INTERNAL_SELF_USE_NOTICE ||
+    audit.retryInterceptionSupported !== false ||
+    audit.externalCustomerDeliveryBlocked !== true
+  ) return 'BYOS_AUDIT_MISSING';
 }
 
 export class FileBackedDecisionStore {
@@ -331,6 +463,7 @@ export class FileBackedDecisionStore {
       ),
       orderedIds: [],
       metadataById: new Map(),
+      attemptsById: new Map(),
     };
     this.live = CurrentDecisionWriteLock.run(this.storagePath, fileImage, (lock) =>
       this.commitSnapshotToDisk(lock, initial),
@@ -354,6 +487,7 @@ export class FileBackedDecisionStore {
     const cardsMap = getInternalCardsMap(service);
     const orderedIds: string[] = [];
     const metadataById = new Map<string, DecisionCardMetadata>();
+    const attemptsById = new Map<string, readonly DecisionAttempt[]>();
     for (const rec of parsed.records) {
       cardsMap.set(rec.card.id, { ...rec.card });
       orderedIds.push(rec.card.id);
@@ -366,8 +500,34 @@ export class FileBackedDecisionStore {
         confirmedStage1At: rec.confirmedStage1At,
         confirmedStage2At: rec.confirmedStage2At,
       });
+      if (rec.attempts) attemptsById.set(rec.card.id, rec.attempts);
     }
-    return { service, orderedIds, metadataById, fileImage };
+    return { service, orderedIds, metadataById, attemptsById, fileImage };
+  }
+
+  private snapshotFromDisk(fileImage: Buffer | null): CommittedSnapshot {
+    if (!fileImage) {
+      throw new DecisionCardError('CORRUPT_PERSISTENCE_STORE', 'The decision store file disappeared.');
+    }
+    return this.live.fileImage.equals(fileImage)
+      ? this.live
+      : this.loadSnapshot(fileImage, fileImage.toString('utf8'));
+  }
+
+  private readCommittedSnapshot<T>(inspect: (latest: CommittedSnapshot) => T): T {
+    return CurrentDecisionWriteLock.run(this.storagePath, undefined, (_lock, current) => {
+      const latest = this.snapshotFromDisk(current);
+      // A writer can die between rename and directory fsync. Confirm durability
+      // under the same lock before exposing that file as an original decision.
+      const fd = fs.openSync(this.storagePath, 'r');
+      try {
+        fs.fsyncSync(fd);
+      } finally {
+        fs.closeSync(fd);
+      }
+      syncDirectory(path.dirname(this.storagePath));
+      return inspect(latest);
+    }, true);
   }
 
   private serializeSnapshot(snapshot: StoreSnapshot): string {
@@ -381,6 +541,7 @@ export class FileBackedDecisionStore {
         rationale: meta?.rationale,
         confirmedStage1At: meta?.confirmedStage1At,
         confirmedStage2At: meta?.confirmedStage2At,
+        attempts: snapshot.attemptsById.get(id),
       };
     });
     const payload: PersistedDecisionFileSchema = {
@@ -405,12 +566,13 @@ export class FileBackedDecisionStore {
    */
   private runCommitBeforePublish<T>(
     mutate: (shadow: StoreSnapshot) => T,
+    useLatest = false,
   ): T {
     const { committed, result } = CurrentDecisionWriteLock.run(
       this.storagePath,
-      this.live.fileImage,
-      (lock) => {
-        const shadow = cloneSnapshot(this.live);
+      useLatest ? undefined : this.live.fileImage,
+      (lock, current) => {
+        const shadow = cloneSnapshot(useLatest ? this.snapshotFromDisk(current) : this.live);
         const result = mutate(shadow);
         return { committed: this.commitSnapshotToDisk(lock, shadow), result };
       },
@@ -507,6 +669,121 @@ export class FileBackedDecisionStore {
       });
       return result;
     });
+  }
+
+  /** Submit each independently authorized entry once. A loser is an audited attempt. */
+  submitDecisionAttempt(input: DecisionAttemptInput): DecisionAttempt {
+    const attemptId = newDecisionAttemptId();
+    const {
+      cardId, actorId, entry, sourceOperationId, intent, expectedVersion, expectedPolicyEpoch, doubleConfirm,
+      targetLabel, selectedOptionIds, rationale, confirmedStage1At, confirmedStage2At,
+      executionMode,
+    } = input;
+    const permission = { ...input.permission };
+    const scope = { ...input.scope };
+    return this.runCommitBeforePublish((shadow) => {
+      const card = shadow.service.getCard(cardId);
+      const recordedAt = new Date().toISOString();
+      const raw = {
+        attemptId, cardId, actorId, entry, sourceOperationId, intent, expectedVersion, expectedPolicyEpoch,
+        permission, scope, executionMode, recordedAt, responseLost: false, targetLabel,
+        selectedOptionIds: selectedOptionIds?.slice(), rationale, confirmedStage1At, confirmedStage2At,
+        byosEvidence: input.byosEvidence ? structuredClone(input.byosEvidence) : undefined,
+        reportSource: input.reportSource ? { ...input.reportSource } : undefined,
+        reportAdoption: input.reportAdoption ? { ...input.reportAdoption } : undefined,
+        byosAudit: executionMode === 'byos_internal_self_use' ? BYOS_DECISION_AUDIT : undefined,
+      };
+      let attempt: DecisionAttempt;
+      let freezeReason: DecisionFreezeReason | undefined;
+      const reject = (code: string) => new DecisionCardError(code, code);
+      try {
+        if (permission.canView !== true || permission.cardId !== cardId) throw reject('ACCESS_LOST');
+        if (permission.canDecide !== true) throw reject('DECISION_PERMISSION_DENIED');
+        if (scope.cardId !== card.id || scope.runId !== card.runId || scope.taskId !== card.taskId) {
+          throw reject('DECISION_SCOPE_MISMATCH');
+        }
+        if (
+          (entry !== 'cockpit' && entry !== 'mobile') || !actorId.trim() ||
+          (executionMode !== 'byos_internal_self_use' && executionMode !== 'byok' && executionMode !== 'n1x_vllm')
+        ) throw reject('INVALID_DECISION_ATTEMPT');
+        if (intent !== 'approve' && intent !== 'reject' && intent !== 'review_report' && intent !== 'adopt_report' && intent !== 'defer') {
+          throw reject('INVALID_DECISION_ACTION');
+        }
+        if (permission.policyEpoch !== shadow.service.getCurrentPolicyEpoch()) throw reject('STALE_POLICY_EPOCH');
+        if (permission.controlEpoch !== shadow.service.getCurrentControlEpoch()) throw reject('STALE_CONTROL_EPOCH');
+        if (!checkedBy(permission, cardId, shadow.service, recordedAt)) throw reject('DECISION_PERMISSION_DENIED');
+
+        freezeReason = freezeByosExecution(input);
+        if (entry === 'mobile' && freezeReason) throw reject(freezeReason);
+        const result = shadow.service.submitDecision({
+          cardId, actorId, expectedVersion, expectedPolicyEpoch, doubleConfirm, intent,
+          action: intent === 'reject' ? 'reject' : 'approve',
+          expectedControlEpoch: permission.controlEpoch,
+        });
+        const decisionId = result.serverReceiptId;
+        const newActions: DecisionAction[] = intent === 'approve' && !freezeReason
+          ? [{ kind: 'execute_approved_scope', decisionId, scope }]
+          : [];
+        attempt = { ...raw, outcome: 'committed', decisionId, newActions, freezeReason };
+
+        const prev = shadow.metadataById.get(cardId);
+        shadow.metadataById.set(cardId, {
+          ...prev, selectedOptionIds: raw.selectedOptionIds ?? prev?.selectedOptionIds,
+          rationale, confirmedStage1At, confirmedStage2At,
+        });
+      } catch (error) {
+        if (!(error instanceof DecisionCardError)) throw error;
+        const conflict = error.code === 'CARD_ALREADY_DECIDED';
+        attempt = {
+          ...raw, outcome: conflict ? 'conflict' : 'blocked', code: error.code,
+          decisionId: conflict ? card.serverReceiptId : null, newActions: [], freezeReason,
+        };
+      }
+      shadow.attemptsById.set(cardId, [...(shadow.attemptsById.get(cardId) ?? []), attempt]);
+      return structuredClone(attempt);
+    }, true);
+  }
+
+  /** Server-side audit only. Callers must not use raw attempts as a client projection. */
+  getDecisionAttempts(cardId: string): readonly DecisionAttempt[] {
+    return this.readCommittedSnapshot((latest) =>
+      structuredClone(latest.attemptsById.get(cardId) ?? []),
+    );
+  }
+
+  /** A transport may record a known response loss without re-submitting the intent. */
+  recordDecisionResponseLoss(cardId: string, attemptId: string): void {
+    this.runCommitBeforePublish((shadow) => {
+      const attempts = shadow.attemptsById.get(cardId) ?? [];
+      if (!attempts.some((attempt) => attempt.attemptId === attemptId)) {
+        throw new DecisionCardError('ATTEMPT_NOT_FOUND', 'Decision attempt not found.');
+      }
+      shadow.attemptsById.set(cardId, attempts.map((attempt) =>
+        attempt.attemptId === attemptId ? { ...attempt, responseLost: true } : attempt,
+      ));
+    }, true);
+  }
+
+  /** Reconciliation is read-only and never returns newly eligible actions. */
+  lookupDecision(cardId: string, permission: DecisionPermission): DecisionLookup {
+    if (permission.canView !== true || permission.cardId !== cardId) return { access: 'lost' };
+    try {
+      return this.readCommittedSnapshot((latest) => {
+        if (!checkedBy(permission, cardId, latest.service, new Date().toISOString())) return { access: 'lost' };
+        const card = latest.service.getCard(cardId);
+        const winner = latest.attemptsById.get(cardId)?.find((attempt) => attempt.outcome === 'committed');
+        const decision = winner?.decisionId ? {
+          decisionId: winner.decisionId, intent: winner.intent, freezeReason: winner.freezeReason,
+          newActions: [] as const,
+        } : null;
+        return { access: 'visible', card, decision };
+      });
+    } catch (error) {
+      if (error instanceof DecisionCardError && error.code === 'PERSISTENCE_CONFLICT') {
+        return { access: 'pending' };
+      }
+      throw error;
+    }
   }
 
   revokeCard(input: RevokeDecisionCardInput): DecisionCard {

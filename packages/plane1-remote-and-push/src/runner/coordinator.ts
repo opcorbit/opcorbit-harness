@@ -17,6 +17,12 @@ import { constants as osConstants } from 'node:os';
 import { join, resolve } from 'node:path';
 import { signRunnerRequest } from './hmac';
 import {
+  DETACHED_JOURNAL_PAGE_SIZE,
+  isDetachedRunnerEvent,
+  type DetachedJournalPage,
+  type DetachedRunnerEvent,
+} from './server';
+import {
   detectRunnerContainmentLevel,
   meetsContainmentPolicy,
 } from './process-group';
@@ -60,6 +66,10 @@ export interface RemoteRunnerCoordinatorOptions {
   dispatchLedgerDir?: string;
 }
 
+export type DetachedRunnerRead =
+  | { state: 'live' | 'terminal'; events: readonly DetachedRunnerEvent[] }
+  | { state: 'unverifiable'; events: readonly []; reason: string };
+
 export interface HeartbeatEvaluationResult {
   unverifiableNodeIds: string[];
   lostNodeIds: string[];
@@ -92,6 +102,7 @@ type DispatchClaim = {
   readonly originDigest: string;
   readonly controlEpoch: number;
   readonly startedAt: string;
+  readonly detachedLeaseExpiresAt?: number;
 };
 type DispatchExit = Extract<RunnerEvent, { type: 'exited' }>;
 type DispatchTerminal =
@@ -130,7 +141,11 @@ function isLedgerRecord(value: unknown): value is DispatchLedgerRecord {
       return typeof record.nodeId === 'string' && record.nodeId.length > 0 &&
         typeof record.originDigest === 'string' && /^[a-f0-9]{64}$/.test(record.originDigest) &&
         typeof record.controlEpoch === 'number' && Number.isInteger(record.controlEpoch) &&
-        record.controlEpoch >= 0 && isIsoTimestamp(record.startedAt);
+        record.controlEpoch >= 0 && isIsoTimestamp(record.startedAt) &&
+        (record.detachedLeaseExpiresAt === undefined ||
+          (typeof record.detachedLeaseExpiresAt === 'number' &&
+            Number.isSafeInteger(record.detachedLeaseExpiresAt) &&
+            record.detachedLeaseExpiresAt > Date.parse(record.startedAt)));
     case 'abort':
       return isIsoTimestamp(record.updatedAt);
     case 'exit':
@@ -789,6 +804,30 @@ export class RemoteRunnerCoordinator {
     nodeId: string,
     request: RunnerDispatchRequest,
   ): Promise<RunnerDispatchResponse> {
+    return this.dispatchOnce(nodeId, request);
+  }
+
+  async dispatchDetached(
+    nodeId: string,
+    request: RunnerDispatchRequest,
+    leaseExpiresAt: number,
+    originalEndpointUrl: string,
+    onAcknowledged?: (receipt: RunnerDispatchResponse) => void,
+  ): Promise<RunnerDispatchResponse> {
+    if (!this.dispatchLedger || !Number.isSafeInteger(leaseExpiresAt) || leaseExpiresAt <= this.now() ||
+        this.nodes.get(nodeId)?.endpointUrl !== normalizeEndpointUrl(originalEndpointUrl)) {
+      throw new RunnerConservativeRecoveryError(request.dispatchId, 'unverifiable');
+    }
+    const receipt = await this.dispatchOnce(nodeId, request, leaseExpiresAt);
+    onAcknowledged?.(receipt);
+    return receipt;
+  }
+
+  private async dispatchOnce(
+    nodeId: string,
+    request: RunnerDispatchRequest,
+    detachedLeaseExpiresAt?: number,
+  ): Promise<RunnerDispatchResponse> {
     const { dispatchId } = request;
     // A tracked ID belongs to its original attempt, including after it exits.
     const existing = this.getTrackedDispatch(dispatchId);
@@ -804,9 +843,11 @@ export class RemoteRunnerCoordinator {
       throw new RunnerNodeUnavailableError(node.nodeId, node.status);
     }
 
-    const payload: RunnerDispatchRequest = {
+    const payload = {
       ...request,
       plane: 'plane1',
+      detachedLeaseExpiresAt,
+      detachedNodeId: detachedLeaseExpiresAt === undefined ? undefined : node.nodeId,
     };
     const rawBody = JSON.stringify(payload);
     const nowIso = new Date(this.now()).toISOString();
@@ -831,6 +872,7 @@ export class RemoteRunnerCoordinator {
       originDigest: ledgerDigest(node.endpointUrl),
       controlEpoch: request.controlEpoch,
       startedAt: nowIso,
+      detachedLeaseExpiresAt,
     });
     if (winner) throw new RunnerConservativeRecoveryError(dispatchId, ledgerStatus(winner));
 
@@ -900,6 +942,67 @@ export class RemoteRunnerCoordinator {
     node.consecutiveFailures = 0;
     node.status = 'healthy';
     return result;
+  }
+
+  /** Only the persisted owner may supply new evidence for this operation. */
+  async readDetached(nodeId: string, dispatchId: string, afterSeq: number): Promise<DetachedRunnerRead> {
+    const unverified = (reason: string): DetachedRunnerRead =>
+      ({ state: 'unverifiable', events: [], reason });
+    if (!Number.isSafeInteger(afterSeq) || afterSeq < 0) return unverified('invalid_cursor');
+    try {
+      const claim = this.dispatchLedger?.get(dispatchId)?.claim;
+      if (!claim || claim.nodeId !== nodeId || claim.detachedLeaseExpiresAt === undefined) {
+        return unverified('original_claim_unavailable');
+      }
+      const leaseExpiresAt = claim.detachedLeaseExpiresAt;
+      if (this.now() >= leaseExpiresAt) return unverified('lease_expired');
+      const node = this.nodes.get(nodeId);
+      if (!node || node.status === 'lost' || node.status === 'quarantined') {
+        return unverified('original_node_unavailable');
+      }
+      if (claim.originDigest !== ledgerDigest(node.endpointUrl)) return unverified('original_address_mismatch');
+
+      const query = new URLSearchParams({ nodeId, afterSeq: String(afterSeq) });
+      const response = await this.signedRequest({
+        node, method: 'GET',
+        pathWithQuery: `/v1/runner/detached/${encodeURIComponent(dispatchId)}?${query}`,
+        signal: AbortSignal.timeout(this.requestTimeoutMs), keepSignalAfterHeaders: true,
+      });
+      if (!response.ok) return unverified('original_journal_unavailable');
+      const page = (await response.json()) as Partial<DetachedJournalPage> | null;
+      if (this.now() >= leaseExpiresAt) return unverified('lease_expired');
+      const current = this.nodes.get(nodeId);
+      if (current !== node || current.status === 'lost' || current.status === 'quarantined') return unverified('original_node_unavailable');
+
+      if (!page || page.nodeId !== nodeId || page.dispatchId !== dispatchId ||
+          page.controlEpoch !== claim.controlEpoch || page.leaseExpiresAt !== leaseExpiresAt ||
+          page.afterSeq !== afterSeq || typeof page.head !== 'number' || !Number.isSafeInteger(page.head) ||
+          page.head < afterSeq || (page.state !== 'live' && page.state !== 'terminal') ||
+          typeof page.terminalSeq !== 'number' || !Number.isSafeInteger(page.terminalSeq) ||
+          (page.state === 'terminal' ? page.terminalSeq < 3 || page.terminalSeq > page.head : page.terminalSeq !== 0) ||
+          !Array.isArray(page.events) || page.events.length !== Math.min(page.head - afterSeq, DETACHED_JOURNAL_PAGE_SIZE)) {
+        return unverified('unverified_journal');
+      }
+
+      const end = afterSeq + page.events.length;
+      const terminal = page.terminalSeq > 0 && end >= page.terminalSeq;
+      for (const [index, event] of page.events.entries()) {
+        if (!isDetachedRunnerEvent(event) || event.dispatchId !== dispatchId ||
+            event.seq !== afterSeq + index + 1 ||
+            (event.seq === 1) !== (event.type === 'started') ||
+            (event.type === 'taken_over' && event.seq !== 2) ||
+            (event.seq === 2 && event.type !== 'taken_over' && event.type !== 'abort_requested') ||
+            (event.type === 'started' && event.controlEpoch !== claim.controlEpoch) ||
+            (event.type === 'exited') !== (event.seq === page.terminalSeq) ||
+            (terminal && event.seq > page.terminalSeq && event.type !== 'stdout' && event.type !== 'stderr')) {
+          return unverified('journal_sequence_gap');
+        }
+      }
+
+      return { state: terminal ? 'terminal' : 'live', events: page.events };
+    } catch {
+      return unverified('original_journal_unavailable');
+    }
   }
 
   async *streamEvents(
@@ -999,6 +1102,40 @@ export class RemoteRunnerCoordinator {
     }
   }
 
+  private hasVerifiedStop(receipt: RunnerAbortReceipt): boolean {
+    return receipt.ok === true && receipt.status === 'aborted' && receipt.verifiedZeroOrphans === true &&
+      receipt.sentinelPipeClosed === true && receipt.survivingOrphanCount === 0 &&
+      Array.isArray(receipt.survivingPids) && receipt.survivingPids.length === 0;
+  }
+
+  /** P-ctrl path. A stop that wins before dispatch also reserves the operation permanently. */
+  async abortDetached(
+    nodeId: string,
+    dispatchId: string,
+    leaseExpiresAt: number,
+    originalEndpointUrl: string,
+    request: RunnerAbortRequest & { controlEpoch: number },
+  ): Promise<RunnerAbortReceipt> {
+    const node = this.requireNode(nodeId);
+    const ledger = this.dispatchLedger;
+    if (!ledger || node.endpointUrl !== normalizeEndpointUrl(originalEndpointUrl) ||
+        !Number.isSafeInteger(leaseExpiresAt) || !Number.isSafeInteger(request.controlEpoch) ||
+        request.controlEpoch < 0) throw new RunnerConservativeRecoveryError(dispatchId, 'unverifiable');
+
+    const existing = ledger.get(dispatchId);
+    if (!existing && this.now() >= leaseExpiresAt) throw new RunnerConservativeRecoveryError(dispatchId, 'unverifiable');
+    const claim = (existing ?? ledger.reserve(dispatchId, {
+      kind: 'claim', nodeId, originDigest: ledgerDigest(node.endpointUrl),
+      controlEpoch: request.controlEpoch, startedAt: new Date(this.now()).toISOString(),
+      detachedLeaseExpiresAt: leaseExpiresAt,
+    }))?.claim;
+    if (claim && (claim.nodeId !== nodeId || claim.originDigest !== ledgerDigest(node.endpointUrl) ||
+        claim.detachedLeaseExpiresAt !== leaseExpiresAt || request.controlEpoch < claim.controlEpoch)) {
+      throw new RunnerConservativeRecoveryError(dispatchId, 'unverifiable');
+    }
+    return this.abort(nodeId, dispatchId, request);
+  }
+
   async abort(
     nodeId: string,
     dispatchId: string,
@@ -1007,7 +1144,11 @@ export class RemoteRunnerCoordinator {
     const node = this.requireNode(nodeId);
     const state = this.checkDispatchOwner(node, dispatchId);
     const pathWithQuery = `/v1/runner/abort/${encodeURIComponent(dispatchId)}`;
-    const rawBody = JSON.stringify(request ?? {});
+    const rawBody = JSON.stringify(state?.claim.detachedLeaseExpiresAt === undefined ? request ?? {} : {
+      ...request,
+      controlEpoch: request?.controlEpoch ?? state.claim.controlEpoch,
+      detachedStopNodeId: node.nodeId,
+    });
 
     const response = await this.signedRequest({
       node,
@@ -1021,12 +1162,14 @@ export class RemoteRunnerCoordinator {
     }
 
     const receipt = (await response.json()) as RunnerAbortReceipt;
-    if (state && receipt.status === 'aborted') {
+    const proved = state?.claim.detachedLeaseExpiresAt !== undefined
+      ? this.hasVerifiedStop(receipt) : receipt.status === 'aborted';
+    if (state && proved) {
       if (receipt.dispatchId !== dispatchId || receipt.nodeId !== node.nodeId) throw ledgerUnavailable();
       this.dispatchLedger?.confirm(dispatchId, { kind: 'abort', updatedAt: receipt.abortedAt });
     }
     const tracked = this.dispatches.get(dispatchId);
-    if (tracked && receipt.status === 'aborted') {
+    if (tracked && proved) {
       tracked.status = 'aborted';
       tracked.updatedAt = receipt.abortedAt;
     }
@@ -1057,7 +1200,8 @@ export class RemoteRunnerCoordinator {
       if (state) {
         if (!this.isDispatchOwner(node, state)) continue;
         if (receipt.nodeId !== node.nodeId || aborted.nodeId !== node.nodeId) throw ledgerUnavailable();
-        if (aborted.status !== 'aborted') continue;
+        if (aborted.status !== 'aborted' ||
+            (state.claim.detachedLeaseExpiresAt !== undefined && !this.hasVerifiedStop(aborted))) continue;
         this.dispatchLedger?.confirm(aborted.dispatchId, { kind: 'abort', updatedAt: aborted.abortedAt });
       }
       const tracked = this.dispatches.get(aborted.dispatchId);

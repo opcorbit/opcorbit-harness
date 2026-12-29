@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
+import { createAppPool, createControlPool } from '@db/pools';
 import {
   ExecutorRunRequestFrameSchema,
   OsSandboxProfileSchema,
@@ -172,32 +173,39 @@ describe('G01 OS Hard Sandbox & PostgreSQL 18 SCRAM-SHA-256 Isolation Suite (Q1 
     expect(runFrame.maxRetries).toBe(0);
   });
 
-  it.skipIf(
-    !fs.existsSync(
-      path.join(os.homedir(), '.config/opcorbit-harness/pg-dev.env'),
-    ),
-  )(
-    'verifies local PostgreSQL 18 SCRAM-SHA-256 hardening (zero trust/peer/md5, loopback-only, opcorbit_ctrl timeouts)',
-    () => {
-      const scriptPath = path.resolve(
-        process.cwd(),
-        'scripts/local/pg-verify-scram.sh',
-      );
-      expect(fs.existsSync(scriptPath)).toBe(true);
+  const standalonePg = path.join(os.homedir(), '.config/opcorbit-harness/pg-dev.env');
+  const pgUrl = process.env.DATABASE_URL_TEST;
+  const checkStandalone = !process.env.CI && fs.existsSync(standalonePg);
 
-      const output = execFileSync('/bin/bash', [scriptPath], {
-        encoding: 'utf8',
-        timeout: 20_000,
-        env: {
-          ...process.env,
-          PATH: `/opt/homebrew/bin:/opt/homebrew/opt/postgresql@18/bin:${process.env.PATH ?? ''}`,
-        },
+  it.skipIf(!pgUrl && !checkStandalone)('verifies live PostgreSQL 18 SCRAM and control-pool timeouts', async () => {
+    if (checkStandalone) {
+      const output = execFileSync('/bin/bash', [path.resolve('scripts/local/pg-verify-scram.sh')], {
+        encoding: 'utf8', timeout: 20_000,
       });
-
       expect(output).toContain('SHOW password_encryption = scram-sha-256');
       expect(output).toContain('0 trust/peer/md5, 0 sandbox');
       expect(output).toContain('[pg-verify-scram] ALL CHECKS PASSED');
-      console.log('[G01-METRIC] pg18_scram_sha256_verified=true');
-    },
-  );
+    } else {
+      expect(new URL(pgUrl!).hostname).toBe('127.0.0.1');
+      const app = createAppPool({ DATABASE_URL: pgUrl });
+      const control = createControlPool({ CONTROL_DATABASE_URL: process.env.CONTROL_DATABASE_URL_TEST });
+      try {
+        const version = await app.query('SHOW server_version_num');
+        expect(Number(version.rows[0].server_version_num)).toBeGreaterThanOrEqual(180000);
+        expect(Number(version.rows[0].server_version_num)).toBeLessThan(190000);
+        expect((await app.query('SHOW password_encryption')).rows[0]).toEqual({ password_encryption: 'scram-sha-256' });
+        const rules = await app.query<{ type: string; auth_method: string; error: string | null }>(
+          'SELECT type, auth_method, error FROM pg_hba_file_rules',
+        );
+        expect(rules.rows.some(({ type, auth_method }) => type === 'host' && auth_method === 'scram-sha-256')).toBe(true);
+        expect(rules.rows.every(({ auth_method, error }) =>
+          error === null && !['trust', 'peer', 'md5'].includes(auth_method))).toBe(true);
+        expect((await control.query('SHOW lock_timeout')).rows[0]).toEqual({ lock_timeout: '250ms' });
+        expect((await control.query('SHOW statement_timeout')).rows[0]).toEqual({ statement_timeout: '500ms' });
+      } finally {
+        await Promise.all([app.end(), control.end()]);
+      }
+    }
+    console.log('[G01-METRIC] pg18_scram_sha256_verified=true');
+  });
 });

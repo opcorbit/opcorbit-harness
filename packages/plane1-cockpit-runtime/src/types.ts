@@ -81,6 +81,7 @@ export interface Plane1RunnerDispatchHttpRequest {
 }
 
 export interface Plane1MobileCommuteResponse {
+  byosNotice?: string;
   readonly ok: true;
   readonly snapshot: CommuteRemoteSnapshot;
   readonly registeredPushDeviceCount: number;

@@ -1,3 +1,4 @@
+import type { Ip01CockpitStatus, Ip01MessageScope, Ip01SourcePointer } from '../../plane1-cockpit-ui/src/types';
 /**
  * Copyright 2026 OpcOrbit Contributors
  * SPDX-License-Identifier: Apache-2.0
@@ -33,6 +34,7 @@ export const PLANE1_HUMAN_CONFIRM_TOKEN_HEADER =
 export interface Plane1ClientHealthResponse {
   readonly ok: true;
   readonly plane: 'plane1';
+  readonly ip01?: Ip01CockpitStatus;
   readonly executionMode: ExecutionMode;
   readonly formalExecutorReady?: {
     readonly byok: boolean;
@@ -88,6 +90,8 @@ export interface Plane1ClientDecisionsResponse {
 }
 
 export interface Plane1MessagesResponse {
+  readonly sourceLinksByMessageId?: readonly [string, Ip01SourcePointer][];
+  readonly sourceScope?: Ip01MessageScope | null;
   readonly ok: true;
   readonly botId: string | null;
   readonly messages: readonly CockpitMessage[];
@@ -121,6 +125,7 @@ export interface Plane1ClientTurnSsePayload {
  */
 export interface Plane1HostBootstrapConfig {
   readonly apiBaseUrl: string;
+  readonly ip01Reports?: boolean;
   readonly executionMode: ExecutionMode;
   readonly initialBotId: string | null;
   readonly initialWorktreeId: string | null;
@@ -159,6 +164,10 @@ export interface Plane1HumanConfirmBridge {
 }
 
 export interface Plane1CockpitClientState {
+  readonly ip01?: Ip01CockpitStatus;
+  readonly sourceLinksByMessageId?: readonly [string, Ip01SourcePointer][];
+  readonly activeSourceScope?: Ip01MessageScope | null;
+  readonly sourceTarget?: Ip01SourcePointer | null;
   readonly executionMode: ExecutionMode;
   readonly bots: readonly PersistentBotItem[];
   readonly activeBotId: string | null;

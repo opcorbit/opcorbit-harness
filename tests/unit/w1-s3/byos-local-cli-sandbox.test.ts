@@ -1,3 +1,4 @@
+import { fixtureSandboxCompletion } from '../../helpers/sandbox-echo-fixture';
 import crypto from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -1115,7 +1116,7 @@ describe('PR #2 · Orca-Style Local BYOS CLI, Controlled Egress, Hardened Seatbe
       expect(fakeProbe.installed).toBe(true);
       expect(fakeProbe.versionVerified).toBe(false);
       expect(fakeProbe.ready).toBe(false);
-      expect(fakeProbe.errorCode).toBe('VERSION_FORMAT_UNRECOGNIZED');
+      expect(fakeProbe.errorCode).toBe(process.platform === 'darwin' ? 'VERSION_FORMAT_UNRECOGNIZED' : 'SANDBOX_UNSUPPORTED');
       expect(fakeProbe.authState).toBe('delegated_to_official_cli_unknown');
 
       // Zero-Relaxation: agy probe NEVER spawns and ALWAYS reports AGY_STRICT_SANDBOX_DISABLED!
@@ -2758,6 +2759,7 @@ describe('PR #2 · Orca-Style Local BYOS CLI, Controlled Egress, Hardened Seatbe
   // R3 P0-B: GET /switch-model Zero Side-Effect + Cross-Mode Reopen Without Reauth -> 409 (0 BYOS Calls) + Atomic Coordinator Rollback
   // =========================================================================
   it('R3 P0-B: GET /switch-model has 0 cache side-effects, cross-mode reopen without reauthConfirmed returns 409 (0 BYOS calls), and failed switch-model rolls back coordinator atomically', async () => {
+    using sandboxFixture = process.platform === 'linux' ? fixtureSandboxCompletion() : undefined;
     const runtime = resetRuntimeState();
     let byosCalls = 0;
     const n1xJsonReply = new TextEncoder().encode(
@@ -2864,7 +2866,7 @@ describe('PR #2 · Orca-Style Local BYOS CLI, Controlled Egress, Hardened Seatbe
       }),
       { params: Promise.resolve({ id: conv.conversationId }) },
     );
-    expect(n1xTurn.status).toBe(201);
+    expect(n1xTurn.status, await n1xTurn.clone().text()).toBe(201);
     const tThread = runtime.conversations.getConversation(
       'tenant_synth_001',
       'approver_a',
@@ -3125,26 +3127,30 @@ describe('PR #2 · Orca-Style Local BYOS CLI, Controlled Egress, Hardened Seatbe
         OPCORBIT_BYOS_CODEX_BIN: unsignedCodex,
         OPCORBIT_BYOS_CODEX_SHA256: pinnedSha,
       });
-      expect(pinnedAdmission.allowed).toBe(true);
-      expect(pinnedAdmission.fileIdentity?.identityMethod).toBe('pinned_sha256');
-      expect(
-        verifyBinaryIdentityUnchangedSync(
-          pinnedAdmission.resolvedRealPath!,
-          pinnedAdmission.fileIdentity,
-        ),
-      ).toBe(true);
-      // Missing metadata MUST return false (fail closed)
-      expect(
-        verifyBinaryIdentityUnchangedSync(pinnedAdmission.resolvedRealPath!, null),
-      ).toBe(false);
-      // Tamper file content -> MUST return false!
-      fs.appendFileSync(unsignedCodex, Buffer.from('\n'));
-      expect(
-        verifyBinaryIdentityUnchangedSync(
-          pinnedAdmission.resolvedRealPath!,
-          pinnedAdmission.fileIdentity,
-        ),
-      ).toBe(false);
+      if (process.platform !== 'darwin') {
+        expect(pinnedAdmission).toMatchObject({ allowed: false, errorCode: 'SANDBOX_UNSUPPORTED' });
+      } else {
+        expect(pinnedAdmission.allowed).toBe(true);
+        expect(pinnedAdmission.fileIdentity?.identityMethod).toBe('pinned_sha256');
+        expect(
+          verifyBinaryIdentityUnchangedSync(
+            pinnedAdmission.resolvedRealPath!,
+            pinnedAdmission.fileIdentity,
+          ),
+        ).toBe(true);
+        // Missing metadata MUST return false (fail closed)
+        expect(
+          verifyBinaryIdentityUnchangedSync(pinnedAdmission.resolvedRealPath!, null),
+        ).toBe(false);
+        // Tamper file content -> MUST return false!
+        fs.appendFileSync(unsignedCodex, Buffer.from('\n'));
+        expect(
+          verifyBinaryIdentityUnchangedSync(
+            pinnedAdmission.resolvedRealPath!,
+            pinnedAdmission.fileIdentity,
+          ),
+        ).toBe(false);
+      }
     } finally {
       fs.rmSync(tmpBinDir, { recursive: true, force: true });
     }
@@ -4933,6 +4939,10 @@ describe('PR #2 · Orca-Style Local BYOS CLI, Controlled Egress, Hardened Seatbe
       const lockClient = await readerPool.connect();
       const satClients: Array<import('pg').PoolClient> = [];
       const lockKey = 77889922;
+      const holderPid = (await lockClient.query<{ pid: number }>('SELECT pg_backend_pid() AS pid')).rows[0]!.pid;
+      const blockedCommit = `SELECT 1 FROM pg_stat_activity
+        WHERE datname = current_database() AND state = 'active' AND query = 'COMMIT'
+          AND $1::integer = ANY (pg_blocking_pids(pid))`;
 
       const ctrl = await ensureControlPlaneStarted({
         bindHost: '127.0.0.1',
@@ -5058,6 +5068,7 @@ describe('PR #2 · Orca-Style Local BYOS CLI, Controlled Egress, Hardened Seatbe
           triggerInstalled = false;
         }
 
+        expect(triggerInstalled).toBe(true);
         if (triggerInstalled) {
           rtLive.conversations.configureExecution({
             byos: {
@@ -5108,7 +5119,7 @@ describe('PR #2 · Orca-Style Local BYOS CLI, Controlled Egress, Hardened Seatbe
           let sawCommit1 = false;
           while (Date.now() < d1) {
             const act = await readerPool.query(
-              `SELECT 1 FROM pg_stat_activity WHERE state = 'active' AND query = 'COMMIT'`,
+              blockedCommit, [holderPid],
             );
             if (act.rows.length > 0) {
               sawCommit1 = true;
@@ -5172,13 +5183,18 @@ describe('PR #2 · Orca-Style Local BYOS CLI, Controlled Egress, Hardened Seatbe
             { params: Promise.resolve({ id: convSat.conversationId }) },
           );
           const d2 = Date.now() + 5_000;
+          let sawCommit2 = false;
           while (Date.now() < d2) {
             const act = await readerPool.query(
-              `SELECT 1 FROM pg_stat_activity WHERE state = 'active' AND query = 'COMMIT'`,
+              blockedCommit, [holderPid],
             );
-            if (act.rows.length > 0) break;
+            if (act.rows.length > 0) {
+              sawCommit2 = true;
+              break;
+            }
             await new Promise((r) => setTimeout(r, 15));
           }
+          expect(sawCommit2).toBe(true);
           // Queue independent sibling query on the saturated 12-slot appPool!
           const siblingSleepP = liveAppPool.query<{ ok: number }>(
             'SELECT 1 AS ok FROM pg_sleep(0.25)',
@@ -5197,12 +5213,10 @@ describe('PR #2 · Orca-Style Local BYOS CLI, Controlled Egress, Hardened Seatbe
             },
           );
           expect(ackSat.ok).toBe(true);
-          // Unlock after 70ms & release saturated slots so turn_revoked + siblingSleepP both finish!
-          await new Promise((r) => setTimeout(r, 70));
+          // Release clients held by the fixture before the terminal audit needs a pool slot.
+          // The sibling was queued while COMMIT was blocked and all 12 slots were occupied.
+          for (const c of satClients.splice(0)) c.release();
           await lockClient.query('SELECT pg_advisory_unlock($1)', [lockKey]);
-          for (const c of satClients.splice(0)) {
-            c.release();
-          }
           const [turnSatRes, siblingRes] = await Promise.all([
             turnSatP,
             siblingSleepP,
@@ -5219,6 +5233,8 @@ describe('PR #2 · Orca-Style Local BYOS CLI, Controlled Egress, Hardened Seatbe
           ).toHaveLength(0);
           expect(
             rowsSat.rows.filter((r) => r.event_type === 'conversation.turn_revoked'),
+            JSON.stringify({ response: await turnSatRes.clone().json(),
+              pending: rtLive.pendingTerminalAudits.filter(({ event }) => event.conversationId === convSat.conversationId) }),
           ).toHaveLength(1);
         }
       } finally {
@@ -5250,6 +5266,7 @@ describe('PR #2 · Orca-Style Local BYOS CLI, Controlled Egress, Hardened Seatbe
   //             when ready-state shutdown fails with CHILD_EXIT_UNCONFIRMED_AFTER_SIGKILL, while cleaning 0600 creds
   // =========================================================================
   it('R7 P1-3 + P2-1 + P2-4: full canonical JSONB audit equality, BYOK post-sandbox facts, and ready-state non-zero direct-entry exit', async () => {
+    using sandboxFixture = process.platform === 'linux' ? fixtureSandboxCompletion() : undefined;
     const byokSseBytes = Buffer.from(
       `data: ${JSON.stringify({
         seq: 0,
@@ -5384,7 +5401,7 @@ describe('PR #2 · Orca-Style Local BYOS CLI, Controlled Egress, Hardened Seatbe
         }),
         { params: Promise.resolve({ id: conv.conversationId }) },
       );
-      expect(res.status).toBe(409);
+      expect(res.status, await res.clone().text()).toBe(409);
       const threadAfter = rt.conversations.getConversation(
         'tenant_synth_001',
         'approver_a',

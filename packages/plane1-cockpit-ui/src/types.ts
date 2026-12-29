@@ -110,7 +110,16 @@ export type DecisionApprovalState =
   | 'read'
   | 'pending_verify'
   | 'approved_persisted'
+  | 'recorded_execution_pending'
+  | 'rejected'
+  | 'report_adopted'
+  | 'report_review_authorized'
+  | 'deferred'
+  | 'answer_pending'
+  | 'access_lost'
   | 'revoked';
+
+export type DecisionExecutionPermission = 'hidden' | 'none' | 'pending' | 'granted' | 'revoked';
 
 export type DecisionRiskLevel = 'low' | 'medium' | 'high' | 'critical';
 
@@ -144,6 +153,7 @@ export interface NeedsYouDecisionItem {
   mode: 'single' | 'multi';
   riskLevel: DecisionRiskLevel;
   state: DecisionApprovalState;
+  executionPermission?: DecisionExecutionPermission;
   isRead?: boolean;
   version?: number;
   policyEpoch?: number;
@@ -175,6 +185,7 @@ export interface DecisionSubmitPayload {
   rationale?: string;
   confirmedStage1At: string;
   confirmedStage2At: string;
+  displayedNotice?: string;
   expectedVersion?: number;
   expectedPolicyEpoch?: number;
   doubleConfirm?: {
@@ -187,7 +198,8 @@ export type DecisionSubmitResult =
   | {
       ok: true;
       httpStatus?: number;
-      state: 'approved_persisted';
+      state: 'approved_persisted' | 'recorded_execution_pending' | 'rejected' | 'report_adopted' | 'report_review_authorized' | 'deferred';
+      executionPermission?: DecisionExecutionPermission;
       receipt: DecisionPersistenceReceipt;
     }
   | {
@@ -219,6 +231,7 @@ export type BlindReviewVerdict = 'pass' | 'conditional' | 'block' | 'abstain';
 export interface BlindReviewFinding {
   severity: 'P0' | 'P1' | 'P2' | 'note';
   text: string;
+  evidenceRef?: string | null;
 }
 
 export interface BlindReviewSeat {
@@ -230,12 +243,19 @@ export interface BlindReviewSeat {
   findings: BlindReviewFinding[];
   sha8: string;
   latencyMs?: number | null;
+  sha256?: string;
+  actualModel?: string | null;
+  usageTokens?: number | null;
+  usageCostCents?: number | null;
 }
 
 export interface BlindReviewComparison {
   reviewId: string;
   title: string;
   dossierSha8: string;
+  dossierSha256?: string;
+  mode?: 'ip01_two_seat';
+  peerVerdictsHidden?: boolean;
   createdAt: string;
   seats: BlindReviewSeat[];
   divergencePoints: string[];
@@ -385,7 +405,100 @@ export interface CommandPaletteActionItem {
  * Strongly typed bridge injected by Web (Next.js App Router) and Desktop (Tauri 2) hosts.
  * Zero synthetic state or client-side receipt minting is permitted inside the UI package.
  */
+export interface Ip01CockpitStatus {
+  state: 'ready' | 'readonly_pending_verification';
+  reason: string | null;
+  bootGeneration: number;
+  channels: readonly ['offline-stub'];
+  notice: string;
+}
+
+export interface Ip01MessageScope {
+  projectId: string;
+  botId: string;
+  conversationId: string;
+}
+
+export interface Ip01SourcePointer extends Ip01MessageScope {
+  messageId: string;
+  requestId?: string;
+}
+
+export interface Ip01DraftItem {
+  draftId: string;
+  version: number;
+  body: string;
+  workItemId: string | null;
+  conversationId?: string | null;
+}
+
+export interface Ip01FormalOperation {
+  operationId: string;
+  phase: string;
+  lastConfirmedSeq?: number;
+  lastConfirmedAt?: string | null;
+}
+
+export interface Ip01Work {
+  workItemId: string;
+  revision: number;
+  title: string;
+  originalSource: Ip01SourcePointer;
+  currentSource: Ip01SourcePointer;
+}
+
+export interface Ip01ReportAssignment {
+  botId: string;
+  reportId: string;
+  version: number;
+  originalRef: string;
+  sha256: string;
+  t4DecisionId: string;
+  seatId: 'RV1' | 'RV2' | null;
+}
+
+export interface Ip01ReportView {
+  status: 'collecting' | 'revealed' | 'superseded';
+  activeSeat?: 'RV1' | 'RV2' | null;
+  originalBase64?: string;
+  ownReceipt?: object | null;
+  receipts?: Array<{
+    seatId: 'RV1' | 'RV2';
+    verdict: string;
+    rationale: string;
+    findings: Array<{ findingId: string; summary: string }>;
+  }> | null;
+}
+
+export interface Ip01CockpitActions {
+  onSaveDraft(botId: string, text: string): Promise<void>;
+  listDrafts(botId: string): Promise<Ip01DraftItem[]>;
+  editDraft(botId: string, draft: Ip01DraftItem, text: string): Promise<void>;
+  approveDraft(botId: string, draft: Ip01DraftItem): Promise<void>;
+  openSource(source: Ip01SourcePointer): Promise<void>;
+  recordWork(source: Ip01SourcePointer, title: string, previous?: Ip01Work): Promise<Ip01Work>;
+  submitFormal(work: Ip01Work, displayedNotice: string | undefined): Promise<string>;
+  submitDraftWork(botId: string, draft: Ip01DraftItem, displayedNotice: string | undefined): Promise<string>;
+  listFormal(): Promise<Ip01FormalOperation[]>;
+  viewFormal(operationId: string): Promise<Ip01FormalOperation>;
+  stopFormal(operationId: string): Promise<void>;
+  lateOutput(operationId: string): Promise<readonly { seq: number; chunk: string }[]>;
+  today(): Promise<{ reportId: string; version: number; status: string; recoveryKey?: string }[]>;
+  listReports(): Promise<{ canManage: boolean; reports: Ip01ReportAssignment[] }>;
+  report(action: Record<string, unknown>): Promise<Ip01ReportView>;
+  adoptReport(assignment: Ip01ReportAssignment): Promise<void>;
+  prepareReport(input: {
+    source: Ip01SourcePointer;
+    reportId: string;
+    originalRef: string;
+    runId?: string;
+    reviewers: { RV1: string; RV2: string };
+    previous?: Ip01ReportAssignment;
+  }): Promise<void>;
+}
+
 export interface CockpitAdapter {
+  readonly ip01Actions?: Ip01CockpitActions;
   onSelectBot: (botId: string) => void | Promise<void>;
   onSelectWorktree: (worktreeId: string) => void | Promise<void>;
   onCreateWorktreeSession: (repoId?: string) => void | Promise<void>;
@@ -409,6 +522,7 @@ export interface CockpitAdapter {
   onSubmitDecision: (
     payload: DecisionSubmitPayload,
   ) => Promise<DecisionSubmitResult>;
+  onLookupDecision?: (decisionId: string) => Promise<DecisionSubmitResult>;
   onSessionRevoked?: (reason: string) => void;
   onSendDiffAnnotations: (
     annotations: DiffLineAnnotation[],
