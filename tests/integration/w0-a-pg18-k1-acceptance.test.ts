@@ -310,6 +310,11 @@ describe.skipIf(!HAS_PG_TEST)(
             body: JSON.stringify({
               projectId: 'proj_synth_pilot_a',
               opportunityId: 'opp_alpha_001',
+              expectedControlEpoch:
+                getRuntimeState().controlPlane.getControlEpoch(
+                  'tenant_synth_001',
+                  'opp_alpha_001',
+                ),
               fields: {
                 serviceName: `合成商机A核准交付服务 #${i}`,
                 requiredInputs: [`脱敏需求清单 #${i}`, '内部审阅范围确认'],
@@ -418,6 +423,11 @@ describe.skipIf(!HAS_PG_TEST)(
               },
               body: JSON.stringify({
                 projectId: 'proj_synth_pilot_a',
+                expectedControlEpoch:
+                  getRuntimeState().controlPlane.getControlEpoch(
+                    'tenant_synth_001',
+                    'opp_alpha_001',
+                  ),
                 expectedRenderedSha256: createdDraft.renderedSha256,
                 stage1Confirmation: {
                   confirmationId: `conf_appr_${i}_s1`,
@@ -644,7 +654,11 @@ describe.skipIf(!HAS_PG_TEST)(
       // Pick a fresh pending draft
       const oppAlpha = getReleaseStore().opportunities.get('opp_alpha_001')!;
       const rel = Array.from(getReleaseStore().releases.values()).find(
-        (r) => r.record.opportunityId === 'opp_alpha_001' && r.record.status === 'active',
+        (r) =>
+          r.record.opportunityId === 'opp_alpha_001' &&
+          r.record.status === 'active' &&
+          r.record.evidenceVersion === oppAlpha.evidenceVersion &&
+          r.record.policyEpoch === oppAlpha.policyEpoch,
       )!;
 
       const negDraftId = `drf_k1_neg_${randomUUID().replace(/-/g, '').slice(0, 8)}`;
@@ -705,6 +719,10 @@ describe.skipIf(!HAS_PG_TEST)(
       expect(draftAfterRead.approvalDecision).toBeNull();
 
       const validConfirmations = {
+        expectedControlEpoch: getRuntimeState().controlPlane.getControlEpoch(
+          'tenant_synth_001',
+          'opp_alpha_001',
+        ),
         stage1Confirmation: {
           confirmationId: 'conf_neg_1',
           actorId: 'approver_a',
@@ -1117,6 +1135,11 @@ describe.skipIf(!HAS_PG_TEST)(
           body: JSON.stringify({
             projectId: 'proj_synth_pilot_a',
             opportunityId: 'opp_alpha_001',
+            expectedControlEpoch:
+              getRuntimeState().controlPlane.getControlEpoch(
+                'tenant_synth_001',
+                'opp_alpha_001',
+              ),
             fields: {
               serviceName: 'F04 不可变工件纪元核验单页',
               requiredInputs: ['脱敏需求摘要'],
@@ -1344,6 +1367,9 @@ describe.skipIf(!HAS_PG_TEST)(
         }),
         { params: Promise.resolve({ id: 'opp_alpha_001' }) },
       );
+      if (invalidateRes.status !== 200) {
+        throw new Error(`invalidateRes failed: ${invalidateRes.status} ${await invalidateRes.clone().text()}`);
+      }
       expect(invalidateRes.status).toBe(200);
 
       // Cold restart to prove bumped C01 epoch & invalidation are reloaded from PG18!

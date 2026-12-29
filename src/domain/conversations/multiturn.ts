@@ -387,6 +387,8 @@ export interface ReopenSessionInput {
   abortSignal?: AbortSignal;
   requireBoundRevocationCheck?: boolean;
   now?: string;
+  /** Attempt 4 Point 7 (Grok R4 P1-2): Stage rerun_turn_with_model without mutating live thread/coordinator/session before PG COMMIT. */
+  stageOnly?: boolean;
 }
 
 export interface ReopenSessionResult {
@@ -400,6 +402,12 @@ export interface ReopenSessionResult {
   sourceMaterialChangedWarning: string | null;
   resumedQuestion: ClarifyingQuestion | null;
   modelCallsExecuted: 0 | 1;
+  stagedThread?: ConversationThread;
+  stagedSwitch?: {
+    activeSelection: ReturnType<ModelSwitchCoordinator['switchModel']>['activeSelection'];
+    switchEvent: ReturnType<ModelSwitchCoordinator['switchModel']>['switchEvent'];
+    leafReceipt: LeafTurnUsageReceipt | null;
+  };
 }
 
 export class MultiTurnError extends ConversationDomainError {
@@ -1718,6 +1726,7 @@ export class MultiTurnConversationEngine {
       expectedPolicyEpoch: input.expectedPolicyEpoch,
       expectedControlEpoch: input.expectedControlEpoch,
       now,
+      stageOnly: input.stageOnly,
     });
 
     const includePreviousAnswer = Boolean(input.includePreviousAnswerInRerun);
@@ -1728,8 +1737,9 @@ export class MultiTurnConversationEngine {
         : null;
 
     const sel = switched.activeSelection;
+    let preSelectedThread: ConversationThread;
     try {
-      await this.conversationService.preSelectExecutionModeAsync({
+      const preRes = await this.conversationService.preSelectExecutionModeAsync({
         tenantId: session.tenantId,
         actorId: session.actorId,
         conversationId: session.conversationId,
@@ -1740,16 +1750,20 @@ export class MultiTurnConversationEngine {
         boundRevocationCheckSync: input.boundRevocationCheckSync,
         abortSignal: input.abortSignal,
         now,
+        stageOnly: input.stageOnly,
       });
+      preSelectedThread = preRes.thread;
     } catch (preErr) {
-      this.modelSwitch.restoreConversationSnapshot(
-        input.conversationId,
-        coordSnapshot,
-      );
-      this.conversationService.restoreThreadSelectionSnapshot(
-        input.conversationId,
-        threadSelectionSnapshot,
-      );
+      if (!input.stageOnly) {
+        this.modelSwitch.restoreConversationSnapshot(
+          input.conversationId,
+          coordSnapshot,
+        );
+        this.conversationService.restoreThreadSelectionSnapshot(
+          input.conversationId,
+          threadSelectionSnapshot,
+        );
+      }
       throw preErr;
     }
 
@@ -1772,16 +1786,20 @@ export class MultiTurnConversationEngine {
         boundRevocationCheckSync: input.boundRevocationCheckSync,
         requireBoundRevocationCheck: input.requireBoundRevocationCheck,
         now,
+        stageOnly: input.stageOnly,
+        ...(input.stageOnly ? { stagedBaseThread: preSelectedThread } : {}),
       });
     } catch (execErr) {
-      this.modelSwitch.restoreConversationSnapshot(
-        input.conversationId,
-        coordSnapshot,
-      );
-      this.conversationService.restoreThreadSelectionSnapshot(
-        input.conversationId,
-        threadSelectionSnapshot,
-      );
+      if (!input.stageOnly) {
+        this.modelSwitch.restoreConversationSnapshot(
+          input.conversationId,
+          coordSnapshot,
+        );
+        this.conversationService.restoreThreadSelectionSnapshot(
+          input.conversationId,
+          threadSelectionSnapshot,
+        );
+      }
       throw execErr;
     }
 
@@ -1809,6 +1827,7 @@ export class MultiTurnConversationEngine {
       policyEpoch: session.policyEpoch,
       controlEpoch: session.controlEpoch,
       now,
+      stageOnly: input.stageOnly,
     });
 
     const newTurnVersion: TurnVersionSnapshot = {
@@ -1840,26 +1859,40 @@ export class MultiTurnConversationEngine {
       createdAt: now,
     };
 
-    session.preservedSnapshots.push(preservedSnapshot);
-    turn.versions.push(newTurnVersion);
-    turn.activeVersionId = versionId;
-    turn.updatedAt = now;
+    const targetSession = input.stageOnly ? structuredClone(session) : session;
+    const targetTurn = targetSession.turns.find(
+      (t) => t.turnId === turn.turnId,
+    )!;
+    targetSession.preservedSnapshots.push(preservedSnapshot);
+    targetTurn.versions.push(newTurnVersion);
+    targetTurn.activeVersionId = versionId;
+    targetTurn.updatedAt = now;
 
-    session.lifecycleStatus = 'active';
-    session.version += 1;
-    session.updatedAt = now;
+    targetSession.lifecycleStatus = 'active';
+    targetSession.version += 1;
+    targetSession.updatedAt = now;
 
     return {
-      session: structuredClone(session),
+      session: structuredClone(targetSession),
       preservedSnapshot: structuredClone(preservedSnapshot),
       preservedOldVersion: true,
       previousVersionNumber,
-      newVersionNumber: session.version,
+      newVersionNumber: targetSession.version,
       rerunTurnVersion: structuredClone(newTurnVersion),
       leafReceipt,
       sourceMaterialChangedWarning,
       resumedQuestion: null,
       modelCallsExecuted: 1,
+      ...(input.stageOnly
+        ? {
+            stagedThread: delegated.thread,
+            stagedSwitch: {
+              activeSelection: sel,
+              switchEvent: switched.switchEvent,
+              leafReceipt,
+            },
+          }
+        : {}),
     };
   }
 

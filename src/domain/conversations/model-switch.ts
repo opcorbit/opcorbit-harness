@@ -163,6 +163,8 @@ export interface SwitchModelInput {
   expectedPolicyEpoch?: number;
   expectedControlEpoch?: number;
   now?: string;
+  /** Attempt 4 Point 7 (Codex R4 B5 + Grok R4 P2-3): Compute switch without mutating live coordinator state before PG COMMIT. */
+  stageOnly?: boolean;
 }
 
 export interface SwitchModelResult {
@@ -212,6 +214,8 @@ export interface RecordLeafReceiptInput {
   policyEpoch?: number;
   controlEpoch?: number;
   now?: string;
+  /** Attempt 4 Point 7: Compute leaf receipt without mutating live coordinator state before PG COMMIT. */
+  stageOnly?: boolean;
 }
 
 export class ModelSwitchError extends ConversationDomainError {
@@ -1007,8 +1011,11 @@ export class ModelSwitchCoordinator {
       preSelectionChangeCount: prev.preSelectionChangeCount + 1,
     };
 
-    state.activeSelection = nextSelection;
-    state.switchHistory.push(switchEvent);
+    const nextSwitchHistory = [...state.switchHistory, switchEvent];
+    if (!input.stageOnly) {
+      state.activeSelection = nextSelection;
+      state.switchHistory.push(switchEvent);
+    }
 
     const auditEvent = ExecutionAuditMetadataSchema.parse({
       auditEventId: makeId('aud'),
@@ -1034,8 +1041,46 @@ export class ModelSwitchCoordinator {
       modelCallsExecuted: 0,
       preSelectOutboundCalls: 0,
       preSelectionChangeCount: nextSelection.preSelectionChangeCount,
-      switchHistory: structuredClone(state.switchHistory),
+      switchHistory: structuredClone(nextSwitchHistory),
     };
+  }
+
+  /**
+   * Attempt 4 Point 7 (Codex R4 B5 + Grok R4 P1-2/P2-3):
+   * Publishes a staged model switch (and optional leaf receipt) into live coordinator state
+   * ONLY AFTER PG18 COMMIT succeeds.
+   */
+  publishStagedSwitch(
+    conversationId: string,
+    staged: {
+      activeSelection: ActiveModelSelection;
+      switchEvent: ModelSwitchEvent;
+      leafReceipt?: LeafTurnUsageReceipt | null;
+    },
+  ): void {
+    let state = this.stateByConversation.get(conversationId);
+    if (!state) {
+      state = {
+        activeSelection: structuredClone(staged.activeSelection),
+        switchHistory: [],
+        leafReceipts: [],
+      };
+      this.stateByConversation.set(conversationId, state);
+    }
+    state.activeSelection = structuredClone(staged.activeSelection);
+    if (
+      !state.switchHistory.some((e) => e.switchId === staged.switchEvent.switchId)
+    ) {
+      state.switchHistory.push(structuredClone(staged.switchEvent));
+    }
+    if (
+      staged.leafReceipt &&
+      !state.leafReceipts.some(
+        (r) => r.receiptId === staged.leafReceipt!.receiptId,
+      )
+    ) {
+      state.leafReceipts.push(structuredClone(staged.leafReceipt));
+    }
   }
 
   /**
@@ -1129,16 +1174,18 @@ export class ModelSwitchCoordinator {
       recordedAt: now,
     };
 
-    state.leafReceipts.push(receipt);
+    if (!input.stageOnly) {
+      state.leafReceipts.push(receipt);
+    }
     return structuredClone(receipt);
   }
 
   /**
-   * Aggregates leaf usage receipts separated by exact (executionMode, connectionId, providerId, modelId).
-   * Proves A -> B -> A leaf metering separation without blurring costs across models.
+   * Computes usage rollup from an arbitrary (staged or live) receipt list without mutating state.
    */
-  summarizeUsageByModel(conversationId: string): ModelUsageRollup[] {
-    const receipts = this.getLeafReceipts(conversationId);
+  summarizeUsageFromReceipts(
+    receipts: readonly LeafTurnUsageReceipt[],
+  ): ModelUsageRollup[] {
     const map = new Map<string, ModelUsageRollup>();
 
     for (const r of receipts) {
@@ -1166,6 +1213,14 @@ export class ModelSwitchCoordinator {
     }
 
     return Array.from(map.values());
+  }
+
+  /**
+   * Aggregates leaf usage receipts separated by exact (executionMode, connectionId, providerId, modelId).
+   * Proves A -> B -> A leaf metering separation without blurring costs across models.
+   */
+  summarizeUsageByModel(conversationId: string): ModelUsageRollup[] {
+    return this.summarizeUsageFromReceipts(this.getLeafReceipts(conversationId));
   }
 
   private resolveEntryForInit(params: {

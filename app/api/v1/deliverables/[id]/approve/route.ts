@@ -19,7 +19,6 @@ import {
   uniformNotFoundResponse,
   withCorePersistenceTransaction,
 } from '@/http';
-import { getArtifactVault } from '@/artifacts';
 import { getDeliverableStore } from '@/domain/marketing';
 import { getReleaseStore } from '@/domain/releases';
 
@@ -40,8 +39,7 @@ const ApproveBodySchema = z.object({
   ifMatchVersion: z.number().int().positive().optional(),
   expectedPolicyEpoch: z.number().int().positive().optional(),
   policyEpoch: z.number().int().positive().optional(),
-  expectedControlEpoch: z.number().int().positive().optional(),
-  controlEpoch: z.number().int().positive().optional(),
+  expectedControlEpoch: z.number().int().positive(),
   smeSinglePersonModeEnabled: z.boolean().optional(),
   requestSinglePersonSelfReview: z.boolean().optional(),
   singlePersonModeOptInAt: z.iso.datetime().nullable().optional(),
@@ -67,10 +65,8 @@ export async function POST(
   if (!auth.ok) return auth.response;
 
   const store = getDeliverableStore();
-  const vault = getArtifactVault();
-  const releaseStore = getReleaseStore();
   const { id } = await context.params;
-  const { actor, session } = auth.context;
+  const { actor } = auth.context;
 
   const lookup = store.lookupDraftConstantWork(actor, id, requestId);
   if (!lookup.foundAndAuthorized) {
@@ -155,11 +151,67 @@ export async function POST(
     });
   }
 
+  // Attempt 3 P0-A1: Strictly require explicit `expectedControlEpoch` (zero legacy `controlEpoch` alias bypass!)
+  // AND enforce live C01 / draft-invalidation / release-revocation checks BEFORE ANY in-memory OR PG replay!
+  const effectiveExpectedControlEpoch = body.expectedControlEpoch;
+  const targetDraft = lookup.value;
+  const effectiveExpectedPolicyEpoch =
+    body.expectedPolicyEpoch ?? body.policyEpoch;
+
+  const currentControlEpoch = runtime.controlPlane.getControlEpoch(
+    actor.tenantId,
+    targetDraft.record.opportunityId,
+  );
+  try {
+    runtime.assertMutationAllowedSync(
+      actor.tenantId,
+      null,
+      effectiveExpectedControlEpoch,
+    );
+    runtime.assertMutationAllowedSync(
+      actor.tenantId,
+      targetDraft.record.opportunityId,
+      effectiveExpectedControlEpoch,
+    );
+  } catch (err) {
+    if (err instanceof ControlRevocationError) {
+      return apiErrorResponse({
+        status: 409,
+        code: 'CONTROL_EPOCH_STALE',
+        message: err.message,
+        requestId,
+        operationId,
+        clearClientCache: true,
+      });
+    }
+    throw err;
+  }
+
+  const parentRelease = getReleaseStore().releases.get(
+    targetDraft.record.releaseId,
+  );
+  if (
+    targetDraft.record.status === 'invalidated' ||
+    parentRelease?.record.status === 'invalidated' ||
+    parentRelease?.record.status === 'revoked'
+  ) {
+    return apiErrorResponse({
+      status: 409,
+      code: 'CONFLICT_PARAMS_OR_INVALIDATED',
+      message:
+        '交付件或上游放行凭证已失效/撤回，严禁核准或重放旧审批回执（approvalSigned=true）',
+      requestId,
+      operationId,
+      clearClientCache: true,
+    });
+  }
+
   const scope = `deliverables:${id}:approve`;
   const paramsHash = computeCanonicalParamsHash({
     draftId: id,
     projectId: body.projectId,
     expectedRenderedSha256: body.expectedRenderedSha256,
+    expectedControlEpoch: effectiveExpectedControlEpoch,
     requestSinglePersonSelfReview: body.requestSinglePersonSelfReview ?? false,
     stage1ConfirmationId: body.stage1Confirmation.confirmationId,
     stage2ConfirmationId: body.stage2Confirmation.confirmationId,
@@ -216,63 +268,7 @@ export async function POST(
     });
   };
 
-  // P0-C: Strict C01 revocation & controlEpoch binding (NEVER default to current live epoch!)
-  const targetDraft = lookup.value;
-  const linkedArtifactSnap = targetDraft.record.artifactId
-    ? vault.getEntrySnapshot(targetDraft.record.artifactId)
-    : null;
-  const linkedRelease = releaseStore.releases.get(targetDraft.record.releaseId);
-  const draftOriginEpoch =
-    linkedArtifactSnap?.originalReleaseEpoch ??
-    linkedRelease?.controlEpoch ??
-    1;
-  const boundFallbackControlEpoch =
-    session?.controlEpoch !== undefined
-      ? Math.min(draftOriginEpoch, session.controlEpoch)
-      : draftOriginEpoch;
-  const effectiveExpectedPolicyEpoch =
-    body.expectedPolicyEpoch ?? body.policyEpoch;
-  const effectiveExpectedControlEpoch =
-    body.expectedControlEpoch ??
-    body.controlEpoch ??
-    boundFallbackControlEpoch;
-
-  const currentControlEpoch = runtime.controlPlane.getControlEpoch(
-    actor.tenantId,
-    targetDraft.record.opportunityId,
-  );
-  try {
-    runtime.assertMutationAllowedSync(
-      actor.tenantId,
-      null,
-      effectiveExpectedControlEpoch,
-    );
-    runtime.assertMutationAllowedSync(
-      actor.tenantId,
-      targetDraft.record.opportunityId,
-      effectiveExpectedControlEpoch,
-    );
-  } catch (err) {
-    releaseInFlight();
-    if (err instanceof ControlRevocationError) {
-      return apiErrorResponse({
-        status: 409,
-        code: 'CONTROL_EPOCH_STALE',
-        message: err.message,
-        requestId,
-        operationId,
-        clearClientCache: true,
-      });
-    }
-    throw err;
-  }
-
-  // Snapshot in-memory state BEFORE mutation so PG failure rolls back with ZERO memory pollution (P0-B)
-  const prevDraftSnapshot = store.captureDraftSnapshot(id);
-  const prevArtifactSnapshot = targetDraft.record.artifactId
-    ? vault.getEntrySnapshot(targetDraft.record.artifactId)
-    : null;
-
+  // Codex P0-02 + Grok P1-1: Commit-Before-Publish! Stage approval WITHOUT mutating live maps!
   const result = store.acceptDeliverableVersion({
     actor,
     draftId: id,
@@ -289,6 +285,7 @@ export async function POST(
     singlePersonModeOptInAt: body.singlePersonModeOptInAt,
     stage1Confirmation: body.stage1Confirmation,
     stage2Confirmation: body.stage2Confirmation,
+    stageOnly: true,
   });
 
   if (!result.ok) {
@@ -352,36 +349,76 @@ export async function POST(
     createdAt: result.approvalReceipt.recordedAt,
   };
 
-  // P0-B + P0-D: Single atomic PostgreSQL 18 transaction (FOR UPDATE version/status check +
-  // deliverable_drafts + artifacts + approval_receipts + command_idempotency).
-  // Roll back ALL in-memory mutations if transaction fails or conflicts!
+  // Codex P0-01 + P0-02 + Grok P1-9: Single atomic PG18 TX in canonical lock order:
+  // 1. command_idempotency (reserve in_flight) -> 2. releases (FOR UPDATE) ->
+  // 3. deliverable_drafts (FOR UPDATE) -> 4. artifacts -> 5. approval_receipts -> 6. finalize idempotency
+  // Live memory is published STRICTLY AFTER COMMIT succeeds!
+  let pgReplayedRecord: { status: number; body: Record<string, unknown> } | null =
+    null;
   try {
     await withCorePersistenceTransaction(runtime, async (tx) => {
+      const pgRes = await tx.reserveIdempotencyInFlight({
+        tenantId: actor.tenantId,
+        actorId: actor.actorId,
+        scope,
+        idempotencyKey,
+        operationId,
+        paramsHash,
+        expectedVersion: ifMatchVersion,
+      });
+      if (pgRes.kind === 'replay') {
+        await tx.assertApprovalReplayStillValid({
+          tenantId: actor.tenantId,
+          opportunityId: targetDraft.record.opportunityId,
+          expectedControlEpoch: effectiveExpectedControlEpoch,
+          draftId: id,
+          releaseId: targetDraft.record.releaseId,
+        });
+        pgReplayedRecord = {
+          status: pgRes.record.status,
+          body: pgRes.record.body,
+        };
+        return;
+      }
+      await tx.lockReleaseForUpdate(result.draft.record.releaseId);
       await tx.assertDeliverableDraftMutableForApproval(id, ifMatchVersion);
       await tx.upsertDeliverableDraft(result.draft, {
         enforceMonotonicUpdate: true,
+        stagedArtifactEntry: result.stagedArtifactEntry,
       });
-      await tx.insertApprovalReceipt(result.approvalReceipt);
-      await tx.upsertIdempotency(idemRec);
+      await tx.insertApprovalReceipt(result.approvalReceipt, {
+        skipParentReleaseUpsert: true,
+      });
+      await tx.finalizeIdempotency(idemRec);
     });
   } catch (err) {
-    store.restoreDraftSnapshot(
-      id,
-      prevDraftSnapshot,
-      result.approvalReceipt.receiptId,
-    );
-    if (targetDraft.record.artifactId) {
-      vault.restoreEntrySnapshot(
-        targetDraft.record.artifactId,
-        prevArtifactSnapshot,
-      );
-    }
     releaseInFlight();
     const mapped = mapCorePersistenceErrorToResponse(err, requestId, operationId);
     if (mapped) return mapped;
     throw err;
   }
 
+  if (pgReplayedRecord) {
+    releaseInFlight();
+    const replay = pgReplayedRecord as {
+      status: number;
+      body: Record<string, unknown>;
+    };
+    return NextResponse.json(replay.body, {
+      status: replay.status,
+      headers: {
+        'Cache-Control': 'no-store',
+        'X-Idempotency-Replayed': 'true',
+      },
+    });
+  }
+
+  // Publish committed state into live memory ONLY AFTER PG18 COMMIT!
+  store.publishApprovedDraft(
+    result.draft,
+    result.approvalReceipt,
+    result.stagedArtifactEntry,
+  );
   runtime.recordIdempotency(idemRec);
   return response;
 }

@@ -17,9 +17,9 @@ import {
   idempotencyKeyRequiredResponse,
   withCorePersistenceTransaction,
 } from '@/http';
-import { getArtifactVault } from '@/artifacts';
-import { getDeliverableStore } from '@/domain/marketing';
-import { getReleaseStore } from '@/domain/releases';
+import { getArtifactVault, type StoredArtifactEntry } from '@/artifacts';
+import { getDeliverableStore, type ManagedDeliverableDraft } from '@/domain/marketing';
+import { getReleaseStore, type ManagedReleaseRecord } from '@/domain/releases';
 
 export const dynamic = 'force-dynamic';
 
@@ -138,7 +138,10 @@ export async function POST(
     });
   }
 
-  const result = runtime.supplementEvidence({
+  // Grok P0-2 + Grok P1-4 + Codex P1-02: Commit-Before-Publish!
+  // Stage evidence & opportunity updates WITHOUT mutating live memory or bumping controlPlane
+  // until PG18 COMMIT succeeds.
+  const staged = runtime.stageSupplementEvidence({
     actor,
     opportunityId: id,
     sourceTitle: parsed.data.sourceTitle,
@@ -148,22 +151,229 @@ export async function POST(
     verifiesBuyerRole: parsed.data.verifiesBuyerRole,
   });
 
-  if (!result) {
+  if (!staged) {
     return uniformNotFoundResponse(requestId);
   }
 
-  // Synchronize updated opportunity (evidenceVersion, policyEpoch, buyerVerified) & dependent invalidations to ReleaseStore / DeliverableStore / Vault
   const deliverableStore = getDeliverableStore();
   const releaseStore = getReleaseStore();
   const vault = getArtifactVault();
-  const nowIso = result.opportunity.updatedAt;
+  const nowIso = staged.now;
+  const controlEpoch = staged.nextControlEpoch;
+
+  // Stage dependent invalidated releases, drafts, and artifacts (live stores untouched!)
+  const stagedReleasesToPersist: ManagedReleaseRecord[] = [];
+  for (const rel of releaseStore.releases.values()) {
+    if (rel.record.opportunityId === id) {
+      const stagedRel = structuredClone(rel);
+      if (
+        stagedRel.record.evidenceVersion < staged.stagedOpportunity.evidenceVersion &&
+        stagedRel.record.status === 'active'
+      ) {
+        stagedRel.record.status = 'invalidated';
+        stagedRel.record.invalidatedAt =
+          stagedRel.record.invalidatedAt ?? nowIso;
+        stagedRel.revocationReason = 'evidence_revised';
+        stagedRel.version += 1;
+      }
+      stagedReleasesToPersist.push(stagedRel);
+    }
+  }
+  const stagedDraftsToPersist: Array<{
+    draft: ManagedDeliverableDraft;
+    artifact: StoredArtifactEntry | null;
+  }> = [];
+  const persistedArtifactIds = new Set<string>();
+  for (const draft of deliverableStore.drafts.values()) {
+    if (draft.record.opportunityId === id) {
+      const stagedDraft = structuredClone(draft);
+      stagedDraft.record.status = 'invalidated';
+      stagedDraft.record.updatedAt = nowIso;
+      let stagedArt = stagedDraft.record.artifactId
+        ? vault.getEntrySnapshot(stagedDraft.record.artifactId)
+        : null;
+      if (stagedArt) {
+        stagedArt = structuredClone(stagedArt);
+        stagedArt.record.approvalStatus = 'invalidated';
+        stagedArt.revokedAt = stagedArt.revokedAt ?? nowIso;
+        stagedArt.revocationReason =
+          stagedArt.revocationReason ?? 'evidence_revised';
+        persistedArtifactIds.add(stagedArt.record.artifactId);
+      }
+      stagedDraftsToPersist.push({ draft: stagedDraft, artifact: stagedArt });
+    }
+  }
+  const extraStagedArtifacts: StoredArtifactEntry[] = [];
+  for (const art of opp.artifacts) {
+    if (persistedArtifactIds.has(art.artifactId)) continue;
+    const entry = vault.getEntrySnapshot(art.artifactId);
+    if (entry) {
+      const stagedEntry = structuredClone(entry);
+      stagedEntry.record.approvalStatus = 'invalidated';
+      stagedEntry.revokedAt = stagedEntry.revokedAt ?? nowIso;
+      stagedEntry.revocationReason =
+        stagedEntry.revocationReason ?? 'evidence_revised';
+      extraStagedArtifacts.push(stagedEntry);
+    }
+  }
+
+  // Project staged opportunity & authorized invalidation for response
+  const stagedOppForProj = structuredClone(staged.stagedOpportunity);
+  for (const rel of stagedOppForProj.releases) {
+    if (rel.status === 'active') rel.status = 'invalidated';
+  }
+  for (const art of stagedOppForProj.artifacts) {
+    art.approvalStatus = 'invalidated';
+  }
+  const projectedOpp = runtime.projectOpportunityForActor(
+    actor,
+    stagedOppForProj,
+  );
+  projectedOpp.controlEpoch = controlEpoch;
+
+  const authorizedProjection = runtime.projectInvalidationForActor(
+    actor,
+    stagedOppForProj,
+  );
+
+  const response = apiSuccessResponse({
+    status: 201,
+    requestId,
+    operationId,
+    etagVersion: staged.stagedOpportunity.evidenceVersion,
+    meta: buildDefaultMeta({
+      workRev: staged.stagedOpportunity.evidenceVersion,
+      policyEpoch: staged.stagedOpportunity.policyEpoch,
+      controlEpoch,
+      allowedActions: ['view_opportunity', 'reapprove_release_03_to_04'],
+      blockingReasons: ['evidence_revised_reapproval_required'],
+    }),
+    data: {
+      evidence: staged.evidence,
+      opportunity: projectedOpp,
+      authorizedProjection,
+    },
+  });
+
+  const clonedBody = (await response.clone().json()) as Record<string, unknown>;
+  const idemRec = {
+    tenantId: actor.tenantId,
+    actorId: actor.actorId,
+    scope,
+    idempotencyKey,
+    operationId,
+    paramsHash,
+    expectedVersion: ifMatch.version,
+    outcomeStatus: 'completed' as const,
+    status: 201,
+    body: clonedBody,
+    etagVersion: staged.stagedOpportunity.evidenceVersion,
+    createdAt: new Date().toISOString(),
+  };
+
+  let pgReplayBody: Record<string, unknown> | null = null;
+  let pgReplayStatus = 201;
+  let pgReplayEtag: number | undefined;
+
+  try {
+    // Canonical lock order (Grok P1-9):
+    // 1. command_idempotency -> 2. opportunities FOR UPDATE -> 3. releases -> 4. deliverable_drafts/artifacts -> 5. control_epochs -> 6. finalize
+    await withCorePersistenceTransaction(runtime, async (tx) => {
+      const pgRes = await tx.reserveIdempotencyInFlight({
+        tenantId: actor.tenantId,
+        actorId: actor.actorId,
+        scope,
+        idempotencyKey,
+        operationId,
+        paramsHash,
+        expectedVersion: ifMatch.version,
+        createdAt: nowIso,
+      });
+      if (pgRes.kind === 'replay') {
+        pgReplayBody = pgRes.record.body;
+        pgReplayStatus = pgRes.record.status;
+        pgReplayEtag = pgRes.record.etagVersion;
+        return;
+      }
+
+      await tx.assertOpportunityEvidenceVersion(id, ifMatch.version);
+      await tx.upsertOpportunity(staged.stagedOpportunity, {
+        expectedEvidenceVersion: staged.previousEvidenceVersion,
+      });
+      await tx.insertOpportunityEvidence({
+        evidenceId: staged.evidence.evidenceId,
+        tenantId: staged.stagedOpportunity.tenantId,
+        opportunityId: staged.stagedOpportunity.opportunityId,
+        evidenceVersion: staged.evidence.evidenceVersion,
+        sourceTitle: staged.evidence.sourceTitle,
+        evidenceKind: parsed.data.verifiesBuyerRole
+          ? 'buyer_verification'
+          : 'supplemented_evidence',
+        excerpt: staged.evidence.excerpt,
+        digest: staged.evidence.digest,
+        observedDate: staged.evidence.observedDate,
+        expired: staged.evidence.expired,
+        isHiddenDependent: staged.evidence.isHiddenDependent,
+        createdAt: nowIso,
+      });
+      for (const stagedRel of stagedReleasesToPersist) {
+        await tx.upsertRelease(stagedRel);
+      }
+      for (const item of stagedDraftsToPersist) {
+        await tx.upsertDeliverableDraft(item.draft, {
+          skipParentReleaseUpsert: true,
+          stagedArtifactEntry: item.artifact,
+        });
+      }
+      for (const stagedEntry of extraStagedArtifacts) {
+        await tx.upsertArtifact(stagedEntry, {
+          skipParentReleaseUpsert: true,
+        });
+      }
+      await tx.appendControlEpoch({
+        tenantId: actor.tenantId,
+        opportunityId: opp.opportunityId,
+        epochValue: controlEpoch,
+        actorId: actor.actorId,
+        reason: 'evidence_supplemented',
+      });
+      await tx.finalizeIdempotency(idemRec);
+    });
+  } catch (err) {
+    const mapped = mapCorePersistenceErrorToResponse(err, requestId, operationId);
+    if (mapped) return mapped;
+    throw err;
+  }
+
+  if (pgReplayBody !== null) {
+    return NextResponse.json(pgReplayBody, {
+      status: pgReplayStatus,
+      headers: {
+        'Cache-Control': 'no-store',
+        'X-Idempotency-Replayed': 'true',
+        ...(pgReplayEtag !== undefined ? { ETag: `"v${pgReplayEtag}"` } : {}),
+      },
+    });
+  }
+
+  // Publish into live memory & controlPlane ONLY AFTER PG18 COMMIT succeeded!
+  const published = runtime.publishSupplementedEvidence({
+    actor,
+    opportunityId: id,
+    evidence: staged.evidence,
+    buyerVerified: staged.stagedOpportunity.buyerVerified,
+    previousEvidenceVersion: staged.previousEvidenceVersion,
+    nextEvidenceVersion: staged.stagedOpportunity.evidenceVersion,
+    now: nowIso,
+  });
   const relOpp = releaseStore.opportunities.get(id);
-  if (relOpp) {
-    relOpp.evidenceVersion = result.opportunity.evidenceVersion;
-    relOpp.policyEpoch = result.opportunity.policyEpoch;
-    relOpp.buyerVerified = result.opportunity.buyerVerified;
+  if (relOpp && published) {
+    relOpp.evidenceVersion = published.opportunity.evidenceVersion;
+    relOpp.policyEpoch = published.opportunity.policyEpoch;
+    relOpp.buyerVerified = published.opportunity.buyerVerified;
     relOpp.updatedAt = nowIso;
-    if (result.opportunity.buyerVerified) {
+    relOpp.controlEpoch = controlEpoch;
+    if (published.opportunity.buyerVerified) {
       relOpp.missingEvidence = relOpp.missingEvidence.filter(
         (m) => !m.blocksStage04Release,
       );
@@ -183,99 +393,6 @@ export async function POST(
     }
     deliverableStore.invalidateByOpportunity(id, 'evidence_revised', nowIso);
     vault.invalidateByOpportunity(id, 'evidence_revised', nowIso);
-  }
-
-  // P0-B + P0-E + P1-6: Persist opportunity_evidence + opportunity + bumped control_epochs +
-  // invalidated releases/drafts/artifacts + idempotency in ONE atomic PostgreSQL 18 transaction!
-  const controlEpoch = runtime.controlPlane.getControlEpoch(
-    actor.tenantId,
-    opp.opportunityId,
-  );
-  if (relOpp) {
-    relOpp.controlEpoch = controlEpoch;
-  }
-
-  const response = apiSuccessResponse({
-    status: 201,
-    requestId,
-    operationId,
-    etagVersion: result.opportunity.evidenceVersion,
-    meta: buildDefaultMeta({
-      workRev: result.opportunity.evidenceVersion,
-      policyEpoch: result.opportunity.policyEpoch,
-      controlEpoch,
-      allowedActions: ['view_opportunity', 'reapprove_release_03_to_04'],
-      blockingReasons: ['evidence_revised_reapproval_required'],
-    }),
-    data: {
-      evidence: result.evidence,
-      opportunity: runtime.projectOpportunityForActor(actor, result.opportunity),
-      authorizedProjection: result.authorizedProjection,
-    },
-  });
-
-  const clonedBody = (await response.clone().json()) as Record<string, unknown>;
-  const idemRec = {
-    tenantId: actor.tenantId,
-    actorId: actor.actorId,
-    scope,
-    idempotencyKey,
-    operationId,
-    paramsHash,
-    expectedVersion: ifMatch.version,
-    outcomeStatus: 'completed' as const,
-    status: 201,
-    body: clonedBody,
-    etagVersion: result.opportunity.evidenceVersion,
-    createdAt: new Date().toISOString(),
-  };
-
-  try {
-    await withCorePersistenceTransaction(runtime, async (tx) => {
-      await tx.upsertOpportunity(result.opportunity);
-      await tx.insertOpportunityEvidence({
-        evidenceId: result.evidence.evidenceId,
-        tenantId: result.opportunity.tenantId,
-        opportunityId: result.opportunity.opportunityId,
-        evidenceVersion: result.evidence.evidenceVersion,
-        sourceTitle: result.evidence.sourceTitle,
-        evidenceKind: parsed.data.verifiesBuyerRole
-          ? 'buyer_verification'
-          : 'supplemented_evidence',
-        excerpt: result.evidence.excerpt,
-        digest: result.evidence.digest,
-        observedDate: result.evidence.observedDate,
-        expired: result.evidence.expired,
-        isHiddenDependent: result.evidence.isHiddenDependent,
-        createdAt: nowIso,
-      });
-      await tx.appendControlEpoch({
-        tenantId: actor.tenantId,
-        opportunityId: opp.opportunityId,
-        epochValue: controlEpoch,
-        actorId: actor.actorId,
-        reason: 'evidence_supplemented',
-      });
-      for (const rel of releaseStore.releases.values()) {
-        if (rel.record.opportunityId === id) {
-          await tx.upsertRelease(rel);
-        }
-      }
-      for (const draft of deliverableStore.drafts.values()) {
-        if (draft.record.opportunityId === id) {
-          await tx.upsertDeliverableDraft(draft);
-        }
-      }
-      for (const artId of result.backendInvalidation.allInvalidatedArtifactIds) {
-        const entry = vault.getEntrySnapshot(artId);
-        if (entry) await tx.upsertArtifact(entry);
-      }
-      await tx.upsertIdempotency(idemRec);
-    });
-  } catch (err) {
-    const mapped = mapCorePersistenceErrorToResponse(err, requestId, operationId);
-    if (mapped) return mapped;
-    throw err;
   }
 
   runtime.recordIdempotency(idemRec);

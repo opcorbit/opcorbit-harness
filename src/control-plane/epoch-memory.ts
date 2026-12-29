@@ -78,6 +78,22 @@ const COLON_CHAR_CODE = 58; // ':'
 const ASTERISK_CHAR_CODE = 42; // '*'
 
 /**
+ * Canonical C01 epoch unit conversion (Codex P1-03):
+ * - External/HTTP public controlEpoch starts at 1 (unrevoked) and increments 1 -> 2 -> 3 ...
+ * - Internal SharedArrayBuffer bucket & `control_epochs.epoch_value` start at 0 (unrevoked)
+ *   and append 1, 2, ... on each revocation.
+ */
+export function publicEpochToInternalBucket(publicEpoch: number): number {
+  if (!Number.isFinite(publicEpoch)) return 0;
+  return Math.max(0, Math.trunc(publicEpoch) - 1);
+}
+
+export function internalBucketToPublicEpoch(internalBucket: number): number {
+  if (!Number.isFinite(internalBucket)) return 1;
+  return Math.max(1, Math.trunc(internalBucket) + 1);
+}
+
+/**
  * Allocates a new 8-byte aligned SharedArrayBuffer and returns a typed view.
  */
 export function createControlEpochMemory(

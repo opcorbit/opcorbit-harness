@@ -4,12 +4,15 @@ import { describe, expect, it } from 'vitest';
 import { INTERNAL_SELF_USE_NOTICE } from '@contracts/identity';
 import {
   beginApprovalStage1,
+  clearPendingApprovalIdempotencyKeys,
   completeApprovalStage2,
   isApprovalConfirmationReady,
   requestServerDownloadReceipt,
   submitDeliverableApproval,
+  submitIssueReleaseAndGenerateDraft,
   validateApprovalResponsePayload,
   type DeliverableDraftView,
+  type DeliverableOpportunityView,
 } from '@features/deliverables';
 
 const ROOT_DIR = process.cwd();
@@ -271,6 +274,7 @@ describe('W0-B Anti-Fake-Green Web Approval (R0-01) & Persistent BYOS Banner (R0
       draft,
       currentActorId: 'reviewer_b',
       releaseApproverActorId: 'approver_a',
+      expectedControlEpoch: 1,
       singlePersonMode: false,
       singlePersonOptInAt: null,
       stage1,
@@ -483,5 +487,161 @@ describe('W0-B Anti-Fake-Green Web Approval (R0-01) & Persistent BYOS Banner (R0
       expect(badDownload.kind).toBe('missing_receipt');
       expect(badDownload.code).toBe('MISSING_SERVER_RELEASE_RECEIPT');
     }
+  });
+
+  it('Codex P1-05 + P2-02: Web release rejects approvalSigned:false or missing/mismatched serverReceipt BEFORE creating draft, and reuses idempotency key on unknown transport outcome', async () => {
+    clearPendingApprovalIdempotencyKeys();
+    const opp: DeliverableOpportunityView = {
+      opportunityId: 'opp_alpha_001',
+      projectId: 'proj_synth_pilot_a',
+      title: 'SYNTH-ALPHA 商机',
+      evidenceVersion: 2,
+      policyEpoch: 1,
+      controlEpoch: 2,
+      buyerVerified: true,
+      missingBlockingDescription: null,
+      defaultServiceName: '合规运营核对服务',
+      defaultRequiredInputs: ['脱敏台账摘要'],
+      defaultDeliverableScope: '内部品牌单页',
+      activeReleaseId: null,
+      activeReleaseStatus: 'active',
+      activeArtifactId: null,
+      activeArtifactStatus: 'draft_pending_review',
+    };
+    const actor = {
+      actorId: 'approver_a',
+      tenantId: 'tenant_synth_001',
+      displayName: 'Approver A',
+      role: 'opportunity_approver',
+      allowedProjectIds: ['proj_synth_pilot_a'],
+    };
+
+    // 1. Negative control: POST /api/v1/releases returns approvalSigned: false -> MUST reject before /deliverables!
+    const calledUrls: string[] = [];
+    const unsignedReleaseRes = await submitIssueReleaseAndGenerateDraft({
+      opportunity: opp,
+      currentActor: actor,
+      reviewerActorId: 'reviewer_b',
+      expectedControlEpoch: 2,
+      fields: {
+        serviceName: '合规运营核对服务',
+        requiredInputs: ['脱敏台账摘要'],
+        deliverableScope: '内部品牌单页',
+      },
+      checklist: {
+        serviceNameApproved: true,
+        requiredInputsApproved: true,
+        deliverableScopeApproved: true,
+        expiresAtReviewed: true,
+      },
+      singlePersonMode: false,
+      singlePersonOptInAt: null,
+      stage1ConfirmedAt: '2026-12-28T10:00:00.000Z',
+      stage2ConfirmedAt: '2026-12-28T10:00:05.000Z',
+      fetchImpl: async (input) => {
+        calledUrls.push(String(input));
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            data: {
+              approvalSigned: false,
+              release: {
+                record: {
+                  releaseId: 'rel_fake_001',
+                  tenantId: 'tenant_synth_001',
+                  projectId: 'proj_synth_pilot_a',
+                  opportunityId: 'opp_alpha_001',
+                  fields: {
+                    serviceName: '合规运营核对服务',
+                    requiredInputs: ['脱敏台账摘要'],
+                    deliverableScope: '内部品牌单页',
+                  },
+                  threeFieldValueDigest: VALID_SHA256,
+                  approverId: 'approver_a',
+                  evidenceVersion: 2,
+                  policyEpoch: 1,
+                  status: 'active',
+                  issuedAt: '2026-12-28T10:00:06.000Z',
+                  expiresAt: '2026-12-29T10:00:06.000Z',
+                },
+                version: 1,
+                serverReceiptId: 'rel_rcpt_fake001',
+                sodMode: 'two_person',
+                sodAuditTrail: {
+                  selfReviewMarker: false,
+                  stage1ConfirmationId: 'c1',
+                  stage2ConfirmationId: 'c2',
+                },
+              },
+            },
+          }),
+          { status: 201, headers: { 'Content-Type': 'application/json' } },
+        );
+      },
+    });
+    expect(unsignedReleaseRes.ok).toBe(false);
+    if (!unsignedReleaseRes.ok) {
+      expect(unsignedReleaseRes.code).toBe('MISSING_SERVER_RELEASE_RECEIPT');
+    }
+    expect(calledUrls).toEqual(['/api/v1/releases']);
+
+    // 2. Unknown transport outcome retry MUST reuse the EXACT same Idempotency-Key & X-Operation-Id!
+    const draft = makePendingDraft();
+    const stage1 = beginApprovalStage1(draft, Date.parse('2026-12-28T10:05:00.000Z'))!;
+    const stage2 = completeApprovalStage2(draft, stage1, Date.parse('2026-12-28T10:05:05.000Z'))!;
+    const seenHeaders: Array<{ idem: string | null; opId: string | null }> = [];
+    let attempt = 0;
+
+    const retryFetch: typeof fetch = async (_input, init) => {
+      if (init?.method === 'POST') {
+        const hdrs = new Headers(init.headers);
+        seenHeaders.push({
+          idem: hdrs.get('Idempotency-Key'),
+          opId: hdrs.get('X-Operation-Id'),
+        });
+        attempt += 1;
+        if (attempt === 1) {
+          throw new TypeError('Network dropped after send');
+        }
+        return new Response(
+          JSON.stringify(makeApprovedServerPayload(draft, 'dec_retry_ok_001')),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response(
+        JSON.stringify(makeApprovedServerPayload(draft, 'dec_retry_ok_001')),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    };
+
+    const firstTry = await submitDeliverableApproval({
+      draft,
+      currentActorId: 'reviewer_b',
+      releaseApproverActorId: 'approver_a',
+      expectedControlEpoch: 2,
+      singlePersonMode: false,
+      singlePersonOptInAt: null,
+      stage1,
+      stage2,
+      fetchImpl: retryFetch,
+    });
+    expect(firstTry.ok).toBe(false);
+
+    const secondTry = await submitDeliverableApproval({
+      draft,
+      currentActorId: 'reviewer_b',
+      releaseApproverActorId: 'approver_a',
+      expectedControlEpoch: 2,
+      singlePersonMode: false,
+      singlePersonOptInAt: null,
+      stage1,
+      stage2,
+      fetchImpl: retryFetch,
+    });
+    expect(secondTry.ok).toBe(true);
+    expect(seenHeaders).toHaveLength(2);
+    expect(seenHeaders[0]!.idem).toBeTruthy();
+    expect(seenHeaders[1]!.idem).toBe(seenHeaders[0]!.idem);
+    expect(seenHeaders[1]!.opId).toBe(seenHeaders[0]!.opId);
   });
 });

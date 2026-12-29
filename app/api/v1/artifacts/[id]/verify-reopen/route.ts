@@ -248,8 +248,18 @@ export async function POST(
       body: clonedBody,
       createdAt: result.verification.verifiedAt,
     };
+    try {
+      await persistIdempotencyToPg(runtime, idemRec);
+    } catch (err) {
+      const mapped = mapCorePersistenceErrorToResponse(
+        err,
+        requestId,
+        operationId,
+      );
+      if (mapped) return mapped;
+      throw err;
+    }
     runtime.recordIdempotency(idemRec);
-    await persistIdempotencyToPg(runtime, idemRec);
   }
 
   return response;

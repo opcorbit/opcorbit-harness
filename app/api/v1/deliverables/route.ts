@@ -15,8 +15,9 @@ import {
   idempotencyKeyRequiredResponse,
   withCorePersistenceTransaction,
 } from '@/http';
-import { getArtifactVault } from '@/artifacts';
 import { getDeliverableStore } from '@/domain/marketing';
+import { getReleaseStore } from '@/domain/releases';
+import type { RuntimeInboxItem } from '@/http/runtime-state';
 
 export const dynamic = 'force-dynamic';
 
@@ -36,6 +37,27 @@ export async function GET(request: Request) {
   const store = getDeliverableStore();
   const { actor } = auth.context;
   const drafts = store.listAuthorizedDrafts(actor);
+  const authorizedInbox = runtime.listAuthorizedInbox(actor);
+  const inboxByDraftId = new Map(
+    authorizedInbox
+      .filter((i) => i.sourceResourceType === 'deliverable_draft')
+      .map((i) => [i.sourceResourceId, i]),
+  );
+
+  // Codex P1-06: Attach each draft's exact opportunity partition controlEpoch & real server inbox mapping
+  const enrichedDrafts = drafts.map((d) => {
+    const oppCtrlEpoch = runtime.controlPlane.getControlEpoch(
+      actor.tenantId,
+      d.record.opportunityId,
+    );
+    const linkedInbox = inboxByDraftId.get(d.record.draftId);
+    return {
+      ...d,
+      controlEpoch: oppCtrlEpoch,
+      inboxId: linkedInbox?.inboxId ?? null,
+      inboxSourceVersion: linkedInbox?.sourceVersion ?? null,
+    };
+  });
 
   return apiSuccessResponse({
     requestId,
@@ -45,8 +67,8 @@ export async function GET(request: Request) {
       allowedActions: ['generate_brand_onepager_04', 'review_deliverable'],
     }),
     data: {
-      deliverables: drafts,
-      authorizedVisibleCount: drafts.length,
+      deliverables: enrichedDrafts,
+      authorizedVisibleCount: enrichedDrafts.length,
     },
   });
 }
@@ -167,6 +189,7 @@ export async function POST(request: Request) {
       (renderFields['requestedAt'] as string | undefined) ??
       new Date().toISOString(),
     controlEpoch: currentControlEpoch,
+    stageOnly: true,
     actor,
   });
 
@@ -189,6 +212,53 @@ export async function POST(request: Request) {
     });
   }
 
+  // Codex P1-06: Create REAL server-persisted inbox_items rows for authorized reviewer(s)/approver(s)
+  // so Mobile discovery never fabricates fake `inb_${draftId}` IDs and `/read` succeeds with 200!
+  const linkedRelease = getReleaseStore().releases.get(
+    result.draft.record.releaseId,
+  );
+  const recipientActorIds = new Set<string>([actor.actorId]);
+  if (linkedRelease?.record.smeSeparationOfDuties.reviewerActorId) {
+    recipientActorIds.add(
+      linkedRelease.record.smeSeparationOfDuties.reviewerActorId,
+    );
+  }
+  if (linkedRelease?.record.approverId) {
+    recipientActorIds.add(linkedRelease.record.approverId);
+  }
+  const nowIso = result.draft.record.createdAt;
+  const createdInboxItems: RuntimeInboxItem[] = Array.from(recipientActorIds)
+    .filter((aid) => {
+      const targetActor = runtime.getActor(aid);
+      return Boolean(
+        targetActor &&
+          targetActor.tenantId === result.draft.record.tenantId &&
+          targetActor.allowedProjectIds.includes(result.draft.record.projectId),
+      );
+    })
+    .map((recipientActorId) => ({
+      inboxId: `inb_drf_${result.draft.record.draftId}_${recipientActorId}`,
+      tenantId: result.draft.record.tenantId,
+      projectId: result.draft.record.projectId,
+      recipientActorId,
+      sourceResourceType: 'deliverable_draft',
+      sourceResourceId: result.draft.record.draftId,
+      sourceVersion: 1,
+      category: 'approval_required',
+      title: `待复核交付件：${result.draft.record.title}`,
+      summary: `品牌单页 v${result.draft.record.version}（仅内部审阅），请核对摘要后决定核准或退回。`,
+      isRead: false,
+      closed: false,
+      approvalSigned: false,
+      revokedAt: null,
+      createdAt: nowIso,
+    }));
+
+  const primaryInboxItem =
+    createdInboxItems.find((i) => i.recipientActorId === actor.actorId) ??
+    createdInboxItems[0] ??
+    null;
+
   const response = apiSuccessResponse({
     status: 201,
     requestId,
@@ -206,6 +276,8 @@ export async function POST(request: Request) {
     }),
     data: {
       deliverable: result.draft,
+      inboxItem: primaryInboxItem,
+      inboxItems: createdInboxItems,
     },
   });
 
@@ -224,25 +296,59 @@ export async function POST(request: Request) {
     createdAt: new Date().toISOString(),
   };
 
+  let pgReplayedRecord: { status: number; body: Record<string, unknown> } | null =
+    null;
   try {
     await withCorePersistenceTransaction(runtime, async (tx) => {
-      await tx.upsertDeliverableDraft(result.draft);
-      await tx.upsertIdempotency(idemRec);
+      const pgRes = await tx.reserveIdempotencyInFlight({
+        tenantId: actor.tenantId,
+        actorId: actor.actorId,
+        scope,
+        idempotencyKey,
+        operationId,
+        paramsHash,
+      });
+      if (pgRes.kind === 'replay') {
+        pgReplayedRecord = {
+          status: pgRes.record.status,
+          body: pgRes.record.body,
+        };
+        return;
+      }
+      await tx.upsertDeliverableDraft(result.draft, {
+        stagedArtifactEntry: result.stagedArtifactEntry,
+      });
+      for (const inb of createdInboxItems) {
+        await tx.upsertInboxItem(inb, null);
+      }
+      await tx.finalizeIdempotency(idemRec);
     });
   } catch (err) {
-    store.restoreDraftSnapshot(result.draft.record.draftId, null);
-    if (result.draft.record.artifactId) {
-      getArtifactVault().restoreEntrySnapshot(
-        result.draft.record.artifactId,
-        null,
-      );
-    }
     releaseInFlight();
     const mapped = mapCorePersistenceErrorToResponse(err, requestId, operationId);
     if (mapped) return mapped;
     throw err;
   }
 
+  if (pgReplayedRecord) {
+    releaseInFlight();
+    const replay = pgReplayedRecord as {
+      status: number;
+      body: Record<string, unknown>;
+    };
+    return NextResponse.json(replay.body, {
+      status: replay.status,
+      headers: {
+        'Cache-Control': 'no-store',
+        'X-Idempotency-Replayed': 'true',
+      },
+    });
+  }
+
+  store.publishGeneratedDraft(result.draft, result.stagedArtifactEntry);
+  for (const inb of createdInboxItems) {
+    runtime.publishInboxItem(inb);
+  }
   runtime.recordIdempotency(idemRec);
   return response;
 }

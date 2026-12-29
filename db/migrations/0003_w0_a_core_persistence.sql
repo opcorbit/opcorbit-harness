@@ -58,6 +58,40 @@ CREATE TABLE IF NOT EXISTS conversations (
 CREATE INDEX IF NOT EXISTS conversations_tenant_actor_idx
   ON conversations (tenant_id, actor_id, project_id);
 
+ALTER TABLE conversations
+  ADD COLUMN IF NOT EXISTS preserved_snapshots JSONB NOT NULL DEFAULT '[]'::jsonb;
+
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint
+    WHERE conname = 'conversations_exec_mode_chk'
+      AND conrelid = 'conversations'::regclass
+  ) THEN
+    ALTER TABLE conversations
+      ADD CONSTRAINT conversations_exec_mode_chk
+      CHECK (execution_mode IN ('byok', 'n1x_vllm', 'byos_internal_self_use'));
+  END IF;
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint
+    WHERE conname = 'conversations_byos_client_chk'
+      AND conrelid = 'conversations'::regclass
+  ) THEN
+    ALTER TABLE conversations
+      ADD CONSTRAINT conversations_byos_client_chk
+      CHECK (byos_client IS NULL OR byos_client IN ('agy', 'codex'));
+  END IF;
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint
+    WHERE conname = 'conversations_version_positive_chk'
+      AND conrelid = 'conversations'::regclass
+  ) THEN
+    ALTER TABLE conversations
+      ADD CONSTRAINT conversations_version_positive_chk
+      CHECK (version >= 1);
+  END IF;
+END $$;
+
 -- 3. Inbox items: full persistence with strict "read never signs approval" invariant
 ALTER TABLE inbox_items
   ADD COLUMN IF NOT EXISTS project_id TEXT NOT NULL DEFAULT 'proj_synth_pilot_a',
@@ -131,6 +165,31 @@ CREATE TABLE IF NOT EXISTS approval_receipts (
 CREATE INDEX IF NOT EXISTS approval_receipts_tenant_resource_idx
   ON approval_receipts (tenant_id, resource_type, resource_id);
 
+CREATE UNIQUE INDEX IF NOT EXISTS uq_approval_receipts_resource_version
+  ON approval_receipts (tenant_id, resource_type, resource_id, version);
+
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint
+    WHERE conname = 'approval_receipts_resource_type_chk'
+      AND conrelid = 'approval_receipts'::regclass
+  ) THEN
+    ALTER TABLE approval_receipts
+      ADD CONSTRAINT approval_receipts_resource_type_chk
+      CHECK (resource_type IN ('deliverable_draft', 'release'));
+  END IF;
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint
+    WHERE conname = 'approval_receipts_sod_mode_chk'
+      AND conrelid = 'approval_receipts'::regclass
+  ) THEN
+    ALTER TABLE approval_receipts
+      ADD CONSTRAINT approval_receipts_sod_mode_chk
+      CHECK (sod_mode IN ('two_person', 'single_person_self_review'));
+  END IF;
+END $$;
+
 -- 7. F04 Immutable Artifacts: persist immutable bytes, originalReleaseEpoch & revocation state
 ALTER TABLE artifacts
   ADD COLUMN IF NOT EXISTS content_base64 TEXT,
@@ -201,7 +260,44 @@ CREATE TABLE IF NOT EXISTS dual_device_decision_resources (
     ))
 );
 
+ALTER TABLE dual_device_decision_resources
+  ADD COLUMN IF NOT EXISTS op_replay_cache JSONB NOT NULL DEFAULT '{}'::jsonb;
+
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint
+    WHERE conname = 'dual_device_decision_resource_type_chk'
+      AND conrelid = 'dual_device_decision_resources'::regclass
+  ) THEN
+    ALTER TABLE dual_device_decision_resources
+      ADD CONSTRAINT dual_device_decision_resource_type_chk
+      CHECK (resource_type IN ('release', 'deliverable_draft', 'work_item'));
+  END IF;
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint
+    WHERE conname = 'dual_device_decision_status_chk'
+      AND conrelid = 'dual_device_decision_resources'::regclass
+  ) THEN
+    ALTER TABLE dual_device_decision_resources
+      ADD CONSTRAINT dual_device_decision_status_chk
+      CHECK (status IN (
+        'pending_review',
+        'approved',
+        'returned_for_revision',
+        'revoked_invalidated',
+        'cancelled',
+        'reassigned',
+        'invalidated_by_evidence'
+      ));
+  END IF;
+END $$;
+
 CREATE INDEX IF NOT EXISTS dual_device_decision_resources_tenant_project_idx
   ON dual_device_decision_resources (tenant_id, project_id, updated_at DESC);
+
+-- 11. Device Trust Sessions: persist device token digest for restart-safe F06 verification
+ALTER TABLE device_trust_sessions
+  ADD COLUMN IF NOT EXISTS token_digest_sha256 TEXT;
 
 COMMIT;

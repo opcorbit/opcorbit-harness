@@ -1,5 +1,6 @@
 import {
   rehydrateMobileVersionTruth,
+  type ServerDeliverableDiscoveryItem,
   type ServerInboxSyncItem,
 } from './api';
 import {
@@ -23,6 +24,7 @@ export interface ResumeRehydrateResult {
   nextGuardState: OfflineGuardState;
   verifiedTargets?: VerifiedTargetSnapshot[];
   serverInboxItems?: ServerInboxSyncItem[];
+  discoveredDeliverables?: ServerDeliverableDiscoveryItem[];
   sessionPolicyEpoch?: number;
   revocationReason?: string;
 }
@@ -127,6 +129,7 @@ export async function handleForegroundResume(params: {
       nextGuardState: rehydrated.nextGuardState,
       verifiedTargets: rehydrated.verifiedTargets,
       serverInboxItems: rehydrated.serverInboxItems,
+      discoveredDeliverables: rehydrated.discoveredDeliverables,
       sessionPolicyEpoch: rehydrated.sessionPolicyEpoch,
     };
   }

@@ -421,6 +421,7 @@ const ServerManagedReleaseSchema = z.object({
     expiresAt: z.string(),
   }),
   version: z.number().int().positive(),
+  serverReceiptId: z.string().min(6).nullable().optional(),
   sodMode: z.enum(['two_person', 'single_person_self_review']),
   sodAuditTrail: z.object({
     selfReviewMarker: z.boolean(),
@@ -428,6 +429,43 @@ const ServerManagedReleaseSchema = z.object({
     stage2ConfirmationId: z.string(),
   }),
 });
+
+// Codex P2-02 + Grok P2-4: Unknown-outcome idempotency key reuse cache
+const pendingApprovalMutationKeys = new Map<
+  string,
+  { operationId: string; idempotencyKey: string }
+>();
+
+export function clearPendingApprovalIdempotencyKeys(): void {
+  pendingApprovalMutationKeys.clear();
+}
+
+function acquirePendingMutationKey(
+  cacheKey: string,
+  prefix: string,
+): { operationId: string; idempotencyKey: string } {
+  const existing = pendingApprovalMutationKeys.get(cacheKey);
+  if (existing) return existing;
+  const fresh = {
+    operationId: createClientOperationId(prefix),
+    idempotencyKey: createClientIdempotencyKey(prefix),
+  };
+  pendingApprovalMutationKeys.set(cacheKey, fresh);
+  return fresh;
+}
+
+function isUnknownTransportOutcome(res: {
+  ok: false;
+  kind: string;
+  status: number;
+}): boolean {
+  return (
+    res.kind === 'timeout' ||
+    res.kind === 'network' ||
+    res.status === 0 ||
+    res.status >= 500
+  );
+}
 
 const SessionGetEnvelopeSchema = z.object({
   ok: z.literal(true),
@@ -879,7 +917,7 @@ export async function submitDeliverableApproval(params: {
   draft: DeliverableDraftView;
   currentActorId: string;
   releaseApproverActorId: string;
-  expectedControlEpoch?: number;
+  expectedControlEpoch: number;
   singlePersonMode: boolean;
   singlePersonOptInAt: string | null;
   stage1: ApprovalStageConfirmation | null;
@@ -900,10 +938,32 @@ export async function submitDeliverableApproval(params: {
     };
   }
 
+  // Codex P0-04: expectedControlEpoch is strictly mandatory (fail closed; never omit or silently default!)
+  if (
+    typeof params.expectedControlEpoch !== 'number' ||
+    !Number.isInteger(params.expectedControlEpoch) ||
+    params.expectedControlEpoch < 1
+  ) {
+    return {
+      ok: false,
+      kind: 'validation',
+      status: 422,
+      code: 'CONTROL_EPOCH_REQUIRED',
+      message:
+        '缺少有效的服务端控制纪元（expectedControlEpoch），请先重新拉取服务端状态后再提交审批。',
+      requestId: null,
+      clearClientCache: false,
+    };
+  }
+
   const stage1 = params.stage1!;
   const stage2 = params.stage2!;
-  const operationId = createClientOperationId('approve');
-  const idempotencyKey = createClientIdempotencyKey('approve');
+  // Codex P2-02 + Grok P2-4: Reuse exact (operationId, idempotencyKey) across unknown-outcome retries
+  const retryCacheKey = `approve:${params.draft.draftId}:v${params.draft.version}:${params.draft.renderedSha256}:${params.expectedControlEpoch}:${stage1.confirmationId}:${stage2.confirmationId}`;
+  const { operationId, idempotencyKey } = acquirePendingMutationKey(
+    retryCacheKey,
+    'approve',
+  );
 
   const stage1ActorId = params.singlePersonMode
     ? params.currentActorId
@@ -938,9 +998,7 @@ export async function submitDeliverableApproval(params: {
         opportunityId: params.draft.opportunityId,
         expectedPolicyEpoch: params.draft.policyEpoch,
         policyEpoch: params.draft.policyEpoch,
-        ...(params.expectedControlEpoch !== undefined
-          ? { expectedControlEpoch: params.expectedControlEpoch }
-          : {}),
+        expectedControlEpoch: params.expectedControlEpoch,
         evidenceVersion: params.draft.evidenceVersion,
         expectedRenderedSha256: params.draft.renderedSha256,
         ifMatchVersion: params.draft.version,
@@ -967,8 +1025,13 @@ export async function submitDeliverableApproval(params: {
   );
 
   if (!writeRes.ok) {
+    if (!isUnknownTransportOutcome(writeRes)) {
+      pendingApprovalMutationKeys.delete(retryCacheKey);
+    }
     return writeRes;
   }
+
+  pendingApprovalMutationKeys.delete(retryCacheKey);
 
   const validatedWrite = validateApprovalResponsePayload({
     payload: writeRes.json,
@@ -1249,6 +1312,7 @@ export async function submitIssueReleaseAndGenerateDraft(params: {
   opportunity: DeliverableOpportunityView;
   currentActor: ServerSessionActorView;
   reviewerActorId: string;
+  expectedControlEpoch: number;
   fields: {
     serviceName: string;
     requiredInputs: string[];
@@ -1267,10 +1331,35 @@ export async function submitIssueReleaseAndGenerateDraft(params: {
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
 }): Promise<
-  ClientResult<{ release: ServerReleaseView; draft: DeliverableDraftView }>
+  ClientResult<{
+    release: ServerReleaseView;
+    draft: DeliverableDraftView;
+    serverReceiptId: string;
+  }>
 > {
-  const relOperationId = createClientOperationId('release');
-  const relIdemKey = createClientIdempotencyKey('release');
+  // Attempt 3 P0-A1: Strictly require explicit caller-observed expectedControlEpoch (zero silent fallback!)
+  const expectedControlEpoch = params.expectedControlEpoch;
+  if (
+    typeof expectedControlEpoch !== 'number' ||
+    !Number.isInteger(expectedControlEpoch) ||
+    expectedControlEpoch < 1
+  ) {
+    return {
+      ok: false,
+      kind: 'validation',
+      status: 422,
+      code: 'CONTROL_EPOCH_REQUIRED',
+      message:
+        '缺少有效的服务端商机控制纪元（expectedControlEpoch），请先重新拉取服务端状态后再签发 03→04 放行许可。',
+      requestId: null,
+      clearClientCache: false,
+    };
+  }
+
+  // Codex P2-02 + Grok P2-4: Reuse exact (operationId, idempotencyKey) across unknown-outcome retries
+  const releaseCacheKey = `release:${params.opportunity.opportunityId}:v${params.opportunity.evidenceVersion}:e${expectedControlEpoch}:${params.fields.serviceName}:${params.stage1ConfirmedAt}:${params.stage2ConfirmedAt}`;
+  const { operationId: relOperationId, idempotencyKey: relIdemKey } =
+    acquirePendingMutationKey(releaseCacheKey, 'release');
 
   const stage1Ms = Date.parse(params.stage1ConfirmedAt);
   const optInAt = params.singlePersonMode
@@ -1301,7 +1390,7 @@ export async function submitIssueReleaseAndGenerateDraft(params: {
       checklist: params.checklist,
       purpose: 'release_issue_03_to_04',
       expectedEvidenceVersion: params.opportunity.evidenceVersion,
-      expectedControlEpoch: params.opportunity.controlEpoch ?? 1,
+      expectedControlEpoch,
       reviewerActorId: params.singlePersonMode
         ? params.currentActor.actorId
         : params.reviewerActorId,
@@ -1327,12 +1416,27 @@ export async function submitIssueReleaseAndGenerateDraft(params: {
     },
   });
 
-  if (!relRes.ok) return relRes;
+  if (!relRes.ok) {
+    if (!isUnknownTransportOutcome(relRes)) {
+      pendingApprovalMutationKeys.delete(releaseCacheKey);
+    }
+    return relRes;
+  }
 
+  pendingApprovalMutationKeys.delete(releaseCacheKey);
+
+  // Codex P1-05: Strictly require approvalSigned === true, serverReceipt.receiptId (^rel_rcpt_),
+  // and exact parity with release.serverReceiptId BEFORE creating any draft!
   const relEnvelope = z
     .object({
       ok: z.literal(true),
-      data: z.object({ release: ServerManagedReleaseSchema }),
+      data: z.object({
+        approvalSigned: z.literal(true),
+        serverReceipt: z.object({
+          receiptId: z.string().regex(/^rel_rcpt_[a-zA-Z0-9_-]{4,}$/),
+        }),
+        release: ServerManagedReleaseSchema,
+      }),
     })
     .safeParse(relRes.json);
 
@@ -1341,8 +1445,28 @@ export async function submitIssueReleaseAndGenerateDraft(params: {
       ok: false,
       kind: 'missing_receipt',
       status: relRes.status,
-      code: 'MISSING_SERVER_RELEASE_RECORD',
-      message: '服务端未返回有效的放行许可记录，拒绝展示放行成功。',
+      code: 'MISSING_SERVER_RELEASE_RECEIPT',
+      message:
+        '服务端放行响应缺少 approvalSigned=true 或持久化 serverReceipt.receiptId，拒绝展示放行成功或继续起稿。',
+      requestId: null,
+      clearClientCache: false,
+    };
+  }
+
+  const serverReceiptId = relEnvelope.data.data.serverReceipt.receiptId.trim();
+  const managedReleaseReceiptId =
+    relEnvelope.data.data.release.serverReceiptId?.trim() ?? null;
+  if (
+    !managedReleaseReceiptId ||
+    managedReleaseReceiptId !== serverReceiptId
+  ) {
+    return {
+      ok: false,
+      kind: 'missing_receipt',
+      status: relRes.status,
+      code: 'SERVER_RELEASE_RECEIPT_MISMATCH',
+      message:
+        '服务端放行许可 release.serverReceiptId 与 serverReceipt.receiptId 不一致，已阻断后续草稿生成。',
       requestId: null,
       clearClientCache: false,
     };
@@ -1364,6 +1488,7 @@ export async function submitIssueReleaseAndGenerateDraft(params: {
     data: {
       release: releaseView,
       draft: draftRes.data,
+      serverReceiptId,
     },
   };
 }

@@ -5,7 +5,9 @@ import {
   apiSuccessResponse,
   buildDefaultMeta,
   createRequestId,
+  ensureCoreStateHydratedFromPg,
   getRuntimeState,
+  mapCorePersistenceErrorToResponse,
 } from '@/http';
 
 export const dynamic = 'force-dynamic';
@@ -32,6 +34,14 @@ const VerifyDeviceAccessBodySchema = z.object({
 export async function POST(request: Request) {
   const requestId = createRequestId(request);
   const runtime = getRuntimeState();
+  // Consensus P1-A (Codex B1): Hydrate persisted device_trust_sessions from PG18 on cold start
+  try {
+    await ensureCoreStateHydratedFromPg(runtime);
+  } catch (err) {
+    const mapped = mapCorePersistenceErrorToResponse(err, requestId);
+    if (mapped) return mapped;
+    throw err;
+  }
 
   let rawBody: unknown;
   try {

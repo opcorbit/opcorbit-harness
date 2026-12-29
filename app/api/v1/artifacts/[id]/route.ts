@@ -125,7 +125,13 @@ export async function GET(
     });
   }
 
-  await persistArtifactReceiptToPg(runtime, result.receipt);
+  try {
+    await persistArtifactReceiptToPg(runtime, result.receipt);
+  } catch (err) {
+    const mapped = mapCorePersistenceErrorToResponse(err, requestId);
+    if (mapped) return mapped;
+    throw err;
+  }
 
   return apiSuccessResponse({
     requestId,

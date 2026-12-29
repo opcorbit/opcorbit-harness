@@ -706,6 +706,16 @@ const DeliverableRecordEnvelopeSchema = z.object({
     policyEpoch: z.number().int().nonnegative(),
     title: z.string().optional(),
   }),
+  approvalDecision: z
+    .object({
+      decisionId: z.string().min(1),
+      receiptId: z.string().min(1).nullable().optional(),
+    })
+    .nullable()
+    .optional(),
+  controlEpoch: z.number().int().positive().optional(),
+  inboxId: z.string().min(1).nullable().optional(),
+  inboxSourceVersion: z.number().int().positive().nullable().optional(),
 });
 
 const DeliverableSingleResponseSchema = z.object({
@@ -785,7 +795,7 @@ const InboxListResponseSchema = z.object({
         tenantId: z.string().min(1).optional(),
         projectId: z.string().min(1),
         sourceResourceType: z
-          .enum(['opportunity', 'work_item', 'handoff'])
+          .enum(['opportunity', 'work_item', 'handoff', 'deliverable_draft'])
           .optional(),
         sourceResourceId: z.string().min(1),
         sourceVersion: z.number().int().positive(),
@@ -810,7 +820,7 @@ export interface ServerInboxSyncItem {
   inboxId: string;
   tenantId?: string;
   projectId: string;
-  sourceResourceType?: 'opportunity' | 'work_item' | 'handoff';
+  sourceResourceType?: 'opportunity' | 'work_item' | 'handoff' | 'deliverable_draft';
   sourceResourceId: string;
   sourceVersion: number;
   category?: 'approval_required' | 'evidence_invalidated' | 'handoff_reply';
@@ -834,6 +844,9 @@ export interface ServerDeliverableDiscoveryItem {
   renderedSha256: string;
   policyEpoch: number;
   controlEpoch: number;
+  approvalReceiptId?: string | null;
+  inboxId?: string | null;
+  inboxSourceVersion?: number | null;
   updatedAt?: string;
 }
 
@@ -1020,7 +1033,8 @@ export async function rehydrateMobileVersionTruth(params: {
         };
       }
 
-      const rec = draftRes.data.data.deliverable.record;
+      const deliv = draftRes.data.data.deliverable;
+      const rec = deliv.record;
       if (
         !isProjectAuthorized(rec.projectId) ||
         !isValidSha256Hex(rec.renderedSha256)
@@ -1039,8 +1053,10 @@ export async function rehydrateMobileVersionTruth(params: {
 
       const effectiveCtrlEpoch = Math.max(
         sessionControlEpoch,
-        draftRes.data.meta.controlEpoch,
+        deliv.controlEpoch ?? draftRes.data.meta.controlEpoch,
       );
+      const approvalReceiptId =
+        deliv.approvalDecision?.receiptId?.trim() || null;
       seenTargetIds.add(rec.draftId);
       verifiedTargets.push({
         targetId: rec.draftId,
@@ -1052,6 +1068,9 @@ export async function rehydrateMobileVersionTruth(params: {
         controlEpoch: effectiveCtrlEpoch,
         allowedActions: draftRes.data.meta.allowedActions,
         status: rec.status,
+        approvalReceiptId,
+        inboxId: deliv.inboxId ?? null,
+        inboxSourceVersion: deliv.inboxSourceVersion ?? null,
         verifiedAt: nowIso,
         syncGeneration,
       });
@@ -1067,6 +1086,9 @@ export async function rehydrateMobileVersionTruth(params: {
         renderedSha256: rec.renderedSha256,
         policyEpoch: rec.policyEpoch,
         controlEpoch: effectiveCtrlEpoch,
+        approvalReceiptId,
+        inboxId: deliv.inboxId ?? null,
+        inboxSourceVersion: deliv.inboxSourceVersion ?? null,
         updatedAt: nowIso,
       });
     }
@@ -1104,10 +1126,13 @@ export async function rehydrateMobileVersionTruth(params: {
       ) {
         continue;
       }
+      // Codex P1-06: Use per-draft exact opportunity partition controlEpoch (NOT just tenant wildcard!)
       const effectiveCtrlEpoch = Math.max(
         sessionControlEpoch,
-        listRes.data.meta.controlEpoch,
+        item.controlEpoch ?? listRes.data.meta.controlEpoch,
       );
+      const approvalReceiptId =
+        item.approvalDecision?.receiptId?.trim() || null;
       if (!seenTargetIds.has(rec.draftId)) {
         seenTargetIds.add(rec.draftId);
         const derivedActions =
@@ -1128,6 +1153,9 @@ export async function rehydrateMobileVersionTruth(params: {
           controlEpoch: effectiveCtrlEpoch,
           allowedActions: derivedActions,
           status: rec.status,
+          approvalReceiptId,
+          inboxId: item.inboxId ?? null,
+          inboxSourceVersion: item.inboxSourceVersion ?? null,
           verifiedAt: nowIso,
           syncGeneration,
         });
@@ -1143,6 +1171,9 @@ export async function rehydrateMobileVersionTruth(params: {
           renderedSha256: rec.renderedSha256,
           policyEpoch: rec.policyEpoch,
           controlEpoch: effectiveCtrlEpoch,
+          approvalReceiptId,
+          inboxId: item.inboxId ?? null,
+          inboxSourceVersion: item.inboxSourceVersion ?? null,
           updatedAt: nowIso,
         });
       }

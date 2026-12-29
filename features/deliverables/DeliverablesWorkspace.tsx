@@ -568,6 +568,7 @@ export function DeliverablesWorkspace({
         opportunity: currentOpp,
         currentActor: actor,
         reviewerActorId: singlePersonMode ? actor.actorId : 'reviewer_b',
+        expectedControlEpoch: currentOpp.controlEpoch ?? controlEpoch,
         fields: {
           serviceName: serviceName.trim() || currentOpp.defaultServiceName,
           requiredInputs:

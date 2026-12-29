@@ -17,7 +17,6 @@ import {
   idempotencyKeyRequiredResponse,
   withCorePersistenceTransaction,
 } from '@/http';
-import { getArtifactVault } from '@/artifacts';
 import { getDeliverableStore } from '@/domain/marketing';
 
 export const dynamic = 'force-dynamic';
@@ -167,12 +166,7 @@ export async function POST(
     });
   }
 
-  const vault = getArtifactVault();
-  const prevDraftSnap = store.captureDraftSnapshot(id);
-  const prevArtSnap = lookup.value.record.artifactId
-    ? vault.getEntrySnapshot(lookup.value.record.artifactId)
-    : null;
-
+  // Codex P0-02 + P0-03 + Grok P0-1: Commit-Before-Publish! Stage return WITHOUT mutating live maps!
   const result = store.returnForRevision({
     actor,
     payload: {
@@ -186,6 +180,7 @@ export async function POST(
       ifMatchVersion,
       returnedAt: new Date().toISOString(),
     },
+    stageOnly: true,
   });
 
   if (!result.ok) {
@@ -243,22 +238,58 @@ export async function POST(
     createdAt: new Date().toISOString(),
   };
 
+  let pgReplayedRecord: { status: number; body: Record<string, unknown> } | null =
+    null;
   try {
     await withCorePersistenceTransaction(runtime, async (tx) => {
-      await tx.upsertDeliverableDraft(result.draft);
-      await tx.upsertIdempotency(idemRec);
+      const pgRes = await tx.reserveIdempotencyInFlight({
+        tenantId: actor.tenantId,
+        actorId: actor.actorId,
+        scope,
+        idempotencyKey,
+        operationId,
+        paramsHash,
+        expectedVersion: ifMatchVersion,
+      });
+      if (pgRes.kind === 'replay') {
+        pgReplayedRecord = {
+          status: pgRes.record.status,
+          body: pgRes.record.body,
+        };
+        return;
+      }
+      // Canonical lock order: releases (FOR UPDATE) -> deliverable_drafts (FOR UPDATE) -> artifacts
+      await tx.lockReleaseForUpdate(result.draft.record.releaseId);
+      await tx.assertDeliverableDraftMutableForReturn(id, ifMatchVersion);
+      await tx.upsertDeliverableDraft(result.draft, {
+        enforceMonotonicUpdate: true,
+        stagedArtifactEntry: result.stagedArtifactEntry,
+      });
+      await tx.finalizeIdempotency(idemRec);
     });
   } catch (err) {
-    store.restoreDraftSnapshot(id, prevDraftSnap);
-    if (lookup.value.record.artifactId) {
-      vault.restoreEntrySnapshot(lookup.value.record.artifactId, prevArtSnap);
-    }
     releaseInFlight();
     const mapped = mapCorePersistenceErrorToResponse(err, requestId, operationId);
     if (mapped) return mapped;
     throw err;
   }
 
+  if (pgReplayedRecord) {
+    releaseInFlight();
+    const replay = pgReplayedRecord as {
+      status: number;
+      body: Record<string, unknown>;
+    };
+    return NextResponse.json(replay.body, {
+      status: replay.status,
+      headers: {
+        'Cache-Control': 'no-store',
+        'X-Idempotency-Replayed': 'true',
+      },
+    });
+  }
+
+  store.publishReturnedDraft(result.draft, result.stagedArtifactEntry);
   runtime.recordIdempotency(idemRec);
   return response;
 }

@@ -1,7 +1,10 @@
 import crypto from 'node:crypto';
 import { monitorEventLoopDelay, performance } from 'node:perf_hooks';
 import { Readable } from 'node:stream';
+import type { PoolClient } from 'pg';
+import { drizzle } from 'drizzle-orm/node-postgres';
 import { and, asc, eq, isNull, ne, sql } from 'drizzle-orm';
+import * as dbSchema from '@db/schema/index';
 import {
   BackendFullInvalidationRecordSchema,
   FrontendAuthorizedProjectionSchema,
@@ -378,6 +381,8 @@ export interface RunL0InvalidationInput {
   controlEpoch?: number;
   /** Caller authorization context for G05 Standard Answer #2 projection. */
   caller: CallerProjectionContext;
+  /** Codex P0-05: Optional active PG transaction client so L0 SQL commits inside caller's single TX. */
+  existingClient?: PoolClient;
   /** Pre-registered RC8 hard cap H in ms (default 40,000 ms). */
   hardCapMs?: number;
   /** Pre-registered RC8 hit cap H_hit in ms (default 1,000 ms; MUST satisfy H_hit < H). */
@@ -511,27 +516,32 @@ export async function executeL0InvalidationFastPath(
 
     const triggerReason = input.triggerReason as FrozenL0TriggerReason;
 
-    // 1. P08 Fastest Equivalent Indexed SQL Baseline measurement
-    const p08Baseline = await computeInvalidationFastestSql(db, {
-      tenantId,
-      opportunityId,
-      clockMs: clock,
-    });
+    const existingTxDb: AppDbOrTx | null = input.existingClient
+      ? (drizzle(input.existingClient, { schema: dbSchema }) as unknown as AppDbOrTx)
+      : null;
 
-    // 2. Atomic full invalidation transaction (deterministic lock order: tenants -> opportunities)
-    const txResult = await withAppTransaction(
-      db,
-      async (tx) => {
-        const oppRows = await tx
-          .select()
-          .from(opportunities)
-          .where(
-            and(
-              eq(opportunities.id, opportunityId),
-              eq(opportunities.tenantId, tenantId),
-            ),
-          )
-          .limit(1);
+    // 1. P08 Fastest Equivalent Indexed SQL Baseline measurement
+    const p08Baseline = await computeInvalidationFastestSql(
+      existingTxDb ?? db,
+      {
+        tenantId,
+        opportunityId,
+        clockMs: clock,
+      },
+    );
+
+    const runInvalidationBody = async (tx: AppDbOrTx) => {
+      const oppRows = await tx
+        .select()
+        .from(opportunities)
+        .where(
+          and(
+            eq(opportunities.id, opportunityId),
+            eq(opportunities.tenantId, tenantId),
+          ),
+        )
+        .for('update')
+        .limit(1);
 
         const currentOpp = oppRows[0];
         if (!currentOpp) {
@@ -703,14 +713,17 @@ export async function executeL0InvalidationFastPath(
           backendFullInvalidation,
           artifactVisibility,
         };
-      },
-      {
-        locks: {
-          tenantId,
-          opportunityIds: [opportunityId],
-        },
-      },
-    );
+      };
+
+    // 2. Atomic full invalidation transaction: reuse caller's active PoolClient when provided (Codex P0-05)
+    const txResult = existingTxDb
+      ? await runInvalidationBody(existingTxDb)
+      : await withAppTransaction(db, runInvalidationBody, {
+          locks: {
+            tenantId,
+            opportunityIds: [opportunityId],
+          },
+        });
 
     // 3. Build G05 Standard Answer #2 (Frontend Authorized Projection)
     const frontendAuthorizedProjection = buildFrontendAuthorizedProjection({

@@ -22,6 +22,7 @@ export {
 } from './model';
 export {
   beginApprovalStage1,
+  clearPendingApprovalIdempotencyKeys,
   completeApprovalStage2,
   fetchDeliverablesServerSnapshot,
   isApprovalConfirmationReady,

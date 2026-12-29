@@ -196,6 +196,10 @@ export interface SubmitDualDeviceDecisionInput {
   expectedIfMatchVersion: number;
   expectedPolicyEpoch?: number;
   expectedControlEpoch?: number;
+  /** Initial controlEpoch when bootstrapping a brand-new resource (opportunity partition or tenant wildcard). */
+  initialControlEpoch?: number;
+  /** Attempt 4 Point 4 (Codex R4 N3): Authoritative effective partition controlEpoch aligned with route guard. */
+  currentPartitionEpoch?: number;
   reason?: string;
   reassignToExecutorId?: string;
   now?: string;
@@ -365,10 +369,75 @@ export class DeviceTrustPolicyService {
     return next;
   }
 
+  getDeviceRecord(
+    deviceTrustId: string,
+  ): { session: DeviceTrustSession; tokenDigestSha256: string } | null {
+    const rec = this.devicesById.get(deviceTrustId);
+    if (!rec) return null;
+    return {
+      session: structuredClone(rec.session),
+      tokenDigestSha256: rec.tokenDigestSha256,
+    };
+  }
+
+  hydrateDevicesFromPersisted(
+    rows: readonly {
+      deviceTrustId: string;
+      tenantId: string;
+      actorId: string;
+      sessionId: string;
+      deviceId: string;
+      deviceKind: 'mac_web' | 'iphone_safari' | 'desktop_tauri' | 'mobile_rn';
+      deviceLabel: string;
+      originUrl: string;
+      trustStatus: 'trusted' | 'unbound_revoked';
+      controlEpochAtBind: number;
+      controlEpochAtRevoke: number | null;
+      boundAt: string;
+      unboundAt: string | null;
+      tokenDigestSha256: string | null;
+    }[],
+  ): void {
+    for (const row of rows) {
+      const session = DeviceTrustSessionSchema.parse({
+        deviceTrustId: row.deviceTrustId,
+        tenantId: row.tenantId,
+        actorId: row.actorId,
+        sessionId: row.sessionId,
+        deviceId: row.deviceId,
+        deviceKind: row.deviceKind,
+        deviceLabel: row.deviceLabel,
+        originUrl: row.originUrl,
+        httpsRequiredForNonLoopback: true,
+        independentIdentityVerified: true,
+        trustStatus: row.trustStatus,
+        controlEpochAtBind: row.controlEpochAtBind,
+        controlEpochAtRevoke: row.controlEpochAtRevoke,
+        deepLinksRejectedAfterUnbind: true,
+        clientCacheClearedOnUnbind: true,
+        boundAt: row.boundAt,
+        unboundAt: row.unboundAt,
+      });
+      const existing = this.devicesById.get(row.deviceTrustId);
+      this.devicesById.set(row.deviceTrustId, {
+        session,
+        tokenDigestSha256:
+          row.tokenDigestSha256 ?? existing?.tokenDigestSha256 ?? '',
+      });
+      if (
+        row.controlEpochAtRevoke !== null &&
+        row.controlEpochAtRevoke > this.getControlEpoch(row.tenantId)
+      ) {
+        this.tenantControlEpochs.set(row.tenantId, row.controlEpochAtRevoke);
+      }
+    }
+  }
+
   /**
-   * F06 / US-045: Enroll a controlled trusted device with independent identity & per-device token.
+   * Commit-Before-Publish: Computes device enrollment without mutating live maps.
+   * Call `publishEnrolledDevice` strictly AFTER PG18 COMMIT succeeds.
    */
-  enrollDevice(input: EnrollTrustedDeviceInput): EnrollTrustedDeviceResult {
+  stageEnrollDevice(input: EnrollTrustedDeviceInput): EnrollTrustedDeviceResult {
     assertF06OriginHttps(input.originUrl);
 
     if (!input.independentIdentityVerified) {
@@ -379,7 +448,6 @@ export class DeviceTrustPolicyService {
       );
     }
 
-    // Forbid reusing a sessionId from an already-bound or revoked device (prevents self-restore!)
     for (const existing of this.devicesById.values()) {
       if (existing.session.sessionId === input.sessionId) {
         throw new DeviceTrustPolicyError(
@@ -395,7 +463,6 @@ export class DeviceTrustPolicyService {
       this.getControlEpoch(input.tenantId),
       input.controlEpochAtBind ?? 1,
     );
-    this.tenantControlEpochs.set(input.tenantId, currentEpoch);
 
     const deviceTrustId = `devt_${input.deviceKind.replace(/_/g, '')}_${randomUUID().replace(/-/g, '').slice(0, 10)}`;
     const session = DeviceTrustSessionSchema.parse({
@@ -421,15 +488,237 @@ export class DeviceTrustPolicyService {
     const deviceToken = `dtok_${randomBytes(24).toString('hex')}`;
     const tokenDigestSha256 = sha256Hex(deviceToken);
 
-    this.devicesById.set(deviceTrustId, {
-      session,
-      tokenDigestSha256,
-    });
-
     return {
-      session: structuredClone(session),
+      session,
       deviceToken,
       tokenDigestSha256,
+    };
+  }
+
+  publishEnrolledDevice(staged: EnrollTrustedDeviceResult): void {
+    const existingEpoch = this.getControlEpoch(staged.session.tenantId);
+    if (staged.session.controlEpochAtBind > existingEpoch) {
+      this.tenantControlEpochs.set(
+        staged.session.tenantId,
+        staged.session.controlEpochAtBind,
+      );
+    }
+    this.devicesById.set(staged.session.deviceTrustId, {
+      session: structuredClone(staged.session),
+      tokenDigestSha256: staged.tokenDigestSha256,
+    });
+  }
+
+  /**
+   * Commit-Before-Publish: Computes device unbind without mutating live maps or epoch.
+   * Call `publishUnboundDevice` strictly AFTER PG18 COMMIT succeeds.
+   */
+  stageUnbindDevice(params: {
+    deviceTrustId: string;
+    tenantId: string;
+    revokedByActorId: string;
+    revokedByRole: string;
+    revokedFromDeviceId?: string | null;
+    reason?: string;
+    minimumEpochAfter?: number;
+    now?: string;
+  }): UnbindDeviceResult & { tokenDigestSha256: string } {
+    const rec = this.devicesById.get(params.deviceTrustId);
+    if (!rec || rec.session.tenantId !== params.tenantId) {
+      throw new DeviceTrustPolicyError(
+        'DEVICE_TRUST_NOT_FOUND',
+        'Trusted device not found',
+        404,
+      );
+    }
+
+    const isSelf = rec.session.actorId === params.revokedByActorId;
+    const isAdmin =
+      params.revokedByRole === 'sme_owner' ||
+      params.revokedByRole === 'opportunity_approver';
+    if (!isSelf && !isAdmin) {
+      throw new DeviceTrustPolicyError(
+        'FORBIDDEN_DEVICE_UNBIND',
+        'Only the device owner or an authorized tenant approver may unbind this device',
+        403,
+      );
+    }
+
+    const ts = nowIso(params.now);
+    const epochBefore = this.getControlEpoch(params.tenantId);
+    const epochAfter = Math.max(
+      epochBefore + 1,
+      rec.session.controlEpochAtBind + 1,
+      params.minimumEpochAfter ?? 0,
+    );
+
+    const updatedSession = DeviceTrustSessionSchema.parse({
+      ...rec.session,
+      trustStatus: 'unbound_revoked',
+      controlEpochAtRevoke: epochAfter,
+      unboundAt: ts,
+    });
+
+    const audit: DeviceRevocationAuditRecord = {
+      auditId: makeId('daud'),
+      deviceTrustId: updatedSession.deviceTrustId,
+      tenantId: updatedSession.tenantId,
+      targetActorId: updatedSession.actorId,
+      targetDeviceId: updatedSession.deviceId,
+      revokedByActorId: params.revokedByActorId,
+      revokedFromDeviceId: params.revokedFromDeviceId ?? null,
+      reason: params.reason ?? 'device_unbound_or_lost',
+      controlEpochBefore: epochBefore,
+      controlEpochAfter: epochAfter,
+      screenClearSignalIssued: true,
+      deepLinksRejected: true,
+      revokedAt: ts,
+    };
+
+    const otherTrustedDeviceIds = Array.from(this.devicesById.values())
+      .filter(
+        (other) =>
+          other.session.tenantId === params.tenantId &&
+          other.session.actorId === updatedSession.actorId &&
+          other.session.deviceTrustId !== updatedSession.deviceTrustId &&
+          other.session.trustStatus === 'trusted',
+      )
+      .map((other) => other.session.deviceTrustId)
+      .sort((a, b) => a.localeCompare(b));
+
+    return {
+      session: updatedSession,
+      audit,
+      screenClearSignal: true,
+      clientCacheCleared: true,
+      newControlEpoch: epochAfter,
+      otherTrustedDeviceIds,
+      tokenDigestSha256: rec.tokenDigestSha256,
+    };
+  }
+
+  publishUnboundDevice(
+    staged: UnbindDeviceResult & { tokenDigestSha256?: string },
+  ): void {
+    const existing = this.devicesById.get(staged.session.deviceTrustId);
+    this.devicesById.set(staged.session.deviceTrustId, {
+      session: structuredClone(staged.session),
+      tokenDigestSha256:
+        staged.tokenDigestSha256 ?? existing?.tokenDigestSha256 ?? '',
+    });
+    const current = this.getControlEpoch(staged.session.tenantId);
+    if (staged.newControlEpoch > current) {
+      this.tenantControlEpochs.set(
+        staged.session.tenantId,
+        staged.newControlEpoch,
+      );
+    }
+    this.revocationAudits.push(structuredClone(staged.audit));
+  }
+
+  /**
+   * Commit-Before-Publish: Evaluates a dual-device decision on an isolated staged
+   * copy so live memory is NEVER mutated before PG18 COMMIT succeeds.
+   */
+  stageSubmitDualDeviceDecision(input: SubmitDualDeviceDecisionInput): {
+    result: SubmitDualDeviceDecisionResult;
+    nextResource: VersionedDecisionResource | null;
+    nextReplayCache: Record<
+      string,
+      { paramsHash: string; result: SubmitDualDeviceDecisionResult }
+    >;
+    nextTenantEpoch: number;
+  } {
+    const shadow = new DeviceTrustPolicyService();
+    shadow.resources.clear();
+    shadow.devicesById.clear();
+    shadow.tenantControlEpochs.clear();
+    shadow.opReplayCache.clear();
+
+    const curEpoch = this.getControlEpoch(input.tenantId);
+    shadow.tenantControlEpochs.set(input.tenantId, curEpoch);
+
+    const existingRes = this.getResource(
+      input.tenantId,
+      input.resourceType,
+      input.resourceId,
+    );
+    if (existingRes) {
+      shadow.resources.set(
+        shadow.resourceKey(input.tenantId, input.resourceType, input.resourceId),
+        structuredClone(existingRes),
+      );
+    }
+    if (input.deviceTrustId) {
+      const devRec = this.devicesById.get(input.deviceTrustId);
+      if (devRec) {
+        shadow.devicesById.set(input.deviceTrustId, structuredClone(devRec));
+      }
+    }
+    const replayEntries = this.exportReplayCacheForResource(
+      input.tenantId,
+      input.resourceType,
+      input.resourceId,
+    );
+    for (const [k, v] of Object.entries(replayEntries)) {
+      shadow.opReplayCache.set(k, structuredClone(v));
+    }
+
+    const result = shadow.submitDualDeviceDecision(input);
+    const nextResource = shadow.getResource(
+      input.tenantId,
+      input.resourceType,
+      input.resourceId,
+    );
+    const nextReplayCache = shadow.exportReplayCacheForResource(
+      input.tenantId,
+      input.resourceType,
+      input.resourceId,
+    );
+    return {
+      result,
+      nextResource,
+      nextReplayCache,
+      nextTenantEpoch: shadow.getControlEpoch(input.tenantId),
+    };
+  }
+
+  publishDualDeviceDecision(
+    tenantId: string,
+    resourceType: DualDeviceReviewConflict['resourceType'],
+    resourceId: string,
+    staged: {
+      nextResource: VersionedDecisionResource | null;
+      nextReplayCache: Record<
+        string,
+        { paramsHash: string; result: SubmitDualDeviceDecisionResult }
+      >;
+      nextTenantEpoch: number;
+    },
+  ): void {
+    if (staged.nextResource) {
+      const key = this.resourceKey(tenantId, resourceType, resourceId);
+      this.resources.set(key, structuredClone(staged.nextResource));
+    }
+    for (const [scopeKey, entry] of Object.entries(staged.nextReplayCache)) {
+      this.opReplayCache.set(scopeKey, structuredClone(entry));
+    }
+    const existingEpoch = this.getControlEpoch(tenantId);
+    if (staged.nextTenantEpoch > existingEpoch) {
+      this.tenantControlEpochs.set(tenantId, staged.nextTenantEpoch);
+    }
+  }
+
+  /**
+   * F06 / US-045: Enroll a controlled trusted device with independent identity & per-device token.
+   */
+  enrollDevice(input: EnrollTrustedDeviceInput): EnrollTrustedDeviceResult {
+    const staged = this.stageEnrollDevice(input);
+    this.publishEnrolledDevice(staged);
+    return {
+      session: structuredClone(staged.session),
+      deviceToken: staged.deviceToken,
+      tokenDigestSha256: staged.tokenDigestSha256,
     };
   }
 
@@ -705,9 +994,13 @@ export class DeviceTrustPolicyService {
         res.resourceId,
       );
       this.resources.set(key, structuredClone(res));
-      const existingEpoch = this.getControlEpoch(res.tenantId);
-      if (res.controlEpoch > existingEpoch) {
-        this.tenantControlEpochs.set(res.tenantId, res.controlEpoch);
+      // Attempt 5 Fix 4 (Grok R5 P2-5): NEVER raise tenant-wide controlEpoch from an
+      // opportunity-scoped resource's controlEpoch — only tenant-scoped (`!res.opportunityId`) rows!
+      if (!res.opportunityId) {
+        const existingEpoch = this.getControlEpoch(res.tenantId);
+        if (res.controlEpoch > existingEpoch) {
+          this.tenantControlEpochs.set(res.tenantId, res.controlEpoch);
+        }
       }
       const replayMap = replayCachesByKey?.get(key);
       if (replayMap) {
@@ -874,6 +1167,64 @@ export class DeviceTrustPolicyService {
         };
       }
       if (existingReplay.result.committed) {
+        // Attempt 4 Point 1 (Codex R4 A1) + Attempt 5 Fix 3 (Codex R5-1):
+        // - Signed approval (`action === 'approve'`): NEVER replay if resource was cancelled,
+        //   revoked, invalidated, returned, or epoch-advanced!
+        // - Non-approval decision (`cancel` / `return_for_revision`): ALLOW 200 self-retry iff
+        //   the live resource STILL matches this exact decision (decisionId, version, status)
+        //   and was NOT invalidated or epoch-advanced!
+        const cachedWasApproval =
+          existingReplay.result.decision.action === 'approve';
+        const invalidatedStatus =
+          res.status === 'invalidated_by_evidence' ||
+          res.status === 'revoked_invalidated';
+        const epochStale =
+          input.expectedControlEpoch !== undefined &&
+          (res.controlEpoch > input.expectedControlEpoch ||
+            (input.currentPartitionEpoch !== undefined &&
+              input.currentPartitionEpoch > input.expectedControlEpoch));
+        if (cachedWasApproval) {
+          const approvalBlocked =
+            invalidatedStatus ||
+            res.status === 'cancelled' ||
+            res.status === 'returned_for_revision' ||
+            res.status !== 'approved' ||
+            Boolean(res.activeDecision?.priorApprovalInvalidated);
+          if (approvalBlocked || epochStale) {
+            return {
+              committed: false,
+              replayed: false,
+              httpStatus: 409,
+              code: 'CONTROL_EPOCH_STALE',
+              message: `目标 ${input.resourceId} 当前状态为 ${res.status}（controlEpoch=${res.controlEpoch}），禁止从 opReplayCache 重放旧审批结果`,
+              conflict: null,
+              latestResource: res,
+              latestDecision: res.activeDecision,
+              diffSummary: '目标已撤回/作废/取消，禁止重放旧批准回执。',
+              silentOverwritePrevented: true,
+            };
+          }
+        } else {
+          const matchesExactDecision =
+            res.activeDecision?.decisionId ===
+              existingReplay.result.decision.decisionId &&
+            res.version === existingReplay.result.resource.version &&
+            res.status === existingReplay.result.resource.status;
+          if (invalidatedStatus || epochStale || !matchesExactDecision) {
+            return {
+              committed: false,
+              replayed: false,
+              httpStatus: 409,
+              code: 'CONTROL_EPOCH_STALE',
+              message: `目标 ${input.resourceId} 当前状态为 ${res.status}（v${res.version}, controlEpoch=${res.controlEpoch}），禁止从 opReplayCache 重放已被取代的决议`,
+              conflict: null,
+              latestResource: res,
+              latestDecision: res.activeDecision,
+              diffSummary: '目标已推进或作废，禁止重放旧决议。',
+              silentOverwritePrevented: true,
+            };
+          }
+        }
         return {
           ...structuredClone(existingReplay.result),
           replayed: true,
@@ -897,18 +1248,25 @@ export class DeviceTrustPolicyService {
         projectId: input.projectId,
         opportunityId: input.opportunityId ?? input.resourceId,
         initialVersion: Math.max(1, input.expectedIfMatchVersion),
+        controlEpoch: input.initialControlEpoch,
         now: ts,
       });
       resource = this.resources.get(key)!;
     }
 
     // 4. Epoch & Revocation CAS check
+    // Attempt 4 Point 4 (Codex R4 N3): Align domain check with route's effective partition epoch
+    // so an unaffected opportunity is NEVER trapped in a dual-409 deadlock!
+    const effectiveResourceControlEpoch = Math.max(
+      resource.controlEpoch,
+      input.currentPartitionEpoch ?? resource.controlEpoch,
+    );
     const expectedPolicyStale =
       input.expectedPolicyEpoch !== undefined &&
       input.expectedPolicyEpoch !== resource.policyEpoch;
     const expectedControlStale =
       input.expectedControlEpoch !== undefined &&
-      input.expectedControlEpoch !== resource.controlEpoch;
+      input.expectedControlEpoch !== effectiveResourceControlEpoch;
 
     // Special F08 rule: `revoke` is tighten-only and can supersede an already-approved
     // version if the caller targets the latest version OR explicitly revokes an active approval!
@@ -1014,6 +1372,13 @@ export class DeviceTrustPolicyService {
     const committedVersion = previousVersion + 1;
     let priorApprovalInvalidated = false;
     let inFlightOldExecutorAuditRequired = false;
+
+    // Attempt 5 Fix 4 (Codex R5-2): Synchronize accepted resource's controlEpoch with the
+    // validated effective partition epoch so resource/decision/serverReceipt/meta/PG all
+    // report the exact same epoch (preventing immediate follow-up cancel 409!).
+    if (effectiveResourceControlEpoch > resource.controlEpoch) {
+      resource.controlEpoch = effectiveResourceControlEpoch;
+    }
 
     if (input.action === 'approve') {
       resource.status = 'approved';
@@ -1146,6 +1511,195 @@ export class DeviceTrustPolicyService {
     resource.activeDecision = record;
     resource.decisionLog.push(record);
     return structuredClone(resource);
+  }
+
+  /**
+   * Attempt 3 P0-A3 + Attempt 4 Point 4 (Codex R4 N3):
+   * Stage evidence revision on a private cloned resource WITHOUT mutating live
+   * `resources` or `tenantControlEpochs` until PG18 COMMIT succeeds!
+   * When scoped to a specific `opportunityId`, bumps ONLY that opportunity partition's
+   * epoch (never polluting `tenantControlEpochs` or unrelated opportunities!).
+   */
+  stageInvalidateResourceOnEvidenceRevision(params: {
+    tenantId: string;
+    resourceType: DualDeviceReviewConflict['resourceType'];
+    resourceId: string;
+    actorId: string;
+    reason?: string;
+    currentPartitionEpoch?: number;
+    now?: string;
+  }): {
+    previousVersion: number;
+    nextControlEpoch: number;
+    targetOpportunityId: string | null;
+    stagedResource: VersionedDecisionResource;
+  } {
+    const key = this.resourceKey(
+      params.tenantId,
+      params.resourceType,
+      params.resourceId,
+    );
+    const live = this.resources.get(key);
+    if (!live) {
+      throw new DeviceTrustPolicyError(
+        'RESOURCE_NOT_FOUND',
+        `Resource not found: ${params.resourceId}`,
+        404,
+      );
+    }
+
+    const staged = structuredClone(live);
+    const ts = nowIso(params.now);
+    const previousVersion = staged.version;
+    const priorWasApproved = staged.status === 'approved';
+    const targetOpportunityId =
+      staged.opportunityId && staged.opportunityId !== '*'
+        ? staged.opportunityId
+        : null;
+    const baseEpoch =
+      params.currentPartitionEpoch ??
+      (targetOpportunityId
+        ? staged.controlEpoch
+        : Math.max(this.getControlEpoch(staged.tenantId), staged.controlEpoch));
+    const nextControlEpoch = Math.max(baseEpoch, staged.controlEpoch) + 1;
+    staged.evidenceVersion += 1;
+    staged.policyEpoch += 1;
+    staged.controlEpoch = nextControlEpoch;
+    staged.version = previousVersion + 1;
+    staged.status = 'invalidated_by_evidence';
+    staged.updatedAt = ts;
+
+    const record: CommittedDecisionRecord = {
+      decisionId: makeId('dec'),
+      operationId: makeId('op_evrev'),
+      action: 'revoke',
+      actorId: params.actorId,
+      deviceId: 'server_evidence_guard',
+      deviceTrustId: null,
+      previousVersion,
+      committedVersion: staged.version,
+      policyEpoch: staged.policyEpoch,
+      controlEpoch: staged.controlEpoch,
+      reason:
+        params.reason ??
+        `证据修订至 v${staged.evidenceVersion}，原批准自动失效`,
+      effectiveExecutorId: null,
+      inFlightOldExecutorAuditRequired: false,
+      priorApprovalInvalidated: priorWasApproved,
+      committedAt: ts,
+    };
+
+    staged.activeDecision = record;
+    staged.decisionLog.push(record);
+    return {
+      previousVersion,
+      nextControlEpoch,
+      targetOpportunityId,
+      stagedResource: staged,
+    };
+  }
+
+  publishEvidenceRevision(staged: {
+    nextControlEpoch: number;
+    targetOpportunityId?: string | null;
+    stagedResource: VersionedDecisionResource;
+  }): void {
+    const res = staged.stagedResource;
+    const key = this.resourceKey(res.tenantId, res.resourceType, res.resourceId);
+    this.resources.set(key, structuredClone(res));
+    // Attempt 4 Point 4 (Codex R4 N3): Only bump tenant-wide epoch when NOT scoped to a single opportunity!
+    if (!staged.targetOpportunityId) {
+      this.syncTenantControlEpoch(res.tenantId, staged.nextControlEpoch);
+    }
+  }
+
+  /**
+   * Attempt 4 Point 1 (Codex R4 A1): Cascade-invalidate matching live dual-device
+   * resources after PG18 COMMIT of release revocation / draft invalidation.
+   */
+  cascadeInvalidateResources(params: {
+    tenantId: string;
+    releaseIds: readonly string[];
+    draftIds: readonly string[];
+    controlEpoch: number;
+    updatedAt: string;
+  }): void {
+    const relSet = new Set(params.releaseIds);
+    const drfSet = new Set(params.draftIds);
+    for (const res of this.resources.values()) {
+      if (res.tenantId !== params.tenantId) continue;
+      const matches =
+        (res.resourceType === 'release' && relSet.has(res.resourceId)) ||
+        (res.resourceType === 'deliverable_draft' && drfSet.has(res.resourceId));
+      if (!matches) continue;
+      res.status = 'invalidated_by_evidence';
+      res.controlEpoch = Math.max(res.controlEpoch, params.controlEpoch);
+      res.updatedAt = params.updatedAt;
+    }
+  }
+
+  /**
+   * Attempt 3 P0-A3: Stage late stale result quarantine on a private cloned resource
+   * WITHOUT mutating live `resources` until PG18 COMMIT succeeds!
+   */
+  stageRecordLateStaleResult(params: {
+    tenantId: string;
+    resourceType: DualDeviceReviewConflict['resourceType'];
+    resourceId: string;
+    sourceDeviceId: string;
+    sourceExecutorId: string;
+    reportedForVersion: number;
+    payloadSummary: string;
+    now?: string;
+  }): {
+    quarantined: true;
+    overwroteActiveDecision: false;
+    record: LateStaleResultRecord;
+    stagedResource: VersionedDecisionResource;
+  } {
+    const key = this.resourceKey(
+      params.tenantId,
+      params.resourceType,
+      params.resourceId,
+    );
+    const live = this.resources.get(key);
+    if (!live) {
+      throw new DeviceTrustPolicyError(
+        'RESOURCE_NOT_FOUND',
+        `Resource not found: ${params.resourceId}`,
+        404,
+      );
+    }
+
+    const staged = structuredClone(live);
+    const ts = nowIso(params.now);
+    const record: LateStaleResultRecord = {
+      staleResultId: makeId('stale'),
+      sourceDeviceId: params.sourceDeviceId,
+      sourceExecutorId: params.sourceExecutorId,
+      reportedForVersion: params.reportedForVersion,
+      currentVersionAtArrival: staged.version,
+      payloadSummary: params.payloadSummary,
+      overwroteActiveDecision: false,
+      receivedAt: ts,
+    };
+    staged.lateStaleResults.push(record);
+    staged.updatedAt = ts;
+
+    return {
+      quarantined: true,
+      overwroteActiveDecision: false,
+      record,
+      stagedResource: staged,
+    };
+  }
+
+  publishLateStaleResult(staged: {
+    stagedResource: VersionedDecisionResource;
+  }): void {
+    const res = staged.stagedResource;
+    const key = this.resourceKey(res.tenantId, res.resourceType, res.resourceId);
+    this.resources.set(key, structuredClone(res));
   }
 
   /**

@@ -21,6 +21,7 @@ import {
   buildDefaultMeta,
   computeCanonicalParamsHash,
   createRequestId,
+  ensureCoreStateHydratedFromPg,
   extractIdempotencyKey,
   extractOperationId,
   getRuntimeState,
@@ -97,6 +98,13 @@ export async function GET(
 ) {
   const requestId = createRequestId(request);
   const runtime = getRuntimeState();
+  try {
+    await ensureCoreStateHydratedFromPg(runtime);
+  } catch (err) {
+    const mapped = mapCorePersistenceErrorToResponse(err, requestId);
+    if (mapped) return mapped;
+    throw err;
+  }
   const auth = requireAuthContext(request, requestId, runtime);
   if (!auth.ok) return auth.response;
 
@@ -135,6 +143,13 @@ export async function PATCH(
 ) {
   const requestId = createRequestId(request);
   const runtime = getRuntimeState();
+  try {
+    await ensureCoreStateHydratedFromPg(runtime);
+  } catch (err) {
+    const mapped = mapCorePersistenceErrorToResponse(err, requestId);
+    if (mapped) return mapped;
+    throw err;
+  }
   const auth = requireAuthContext(request, requestId, runtime);
   if (!auth.ok) return auth.response;
 
@@ -328,15 +343,14 @@ export async function PATCH(
       case 'tighten':
       case 'revoke': {
         updated = tightenWorkGraphToPlanOnly(managed, parsed.data.reason);
-        const bumpedEpoch = runtime.controlPlane.bumpControlEpoch(
-          actor.tenantId,
-          null,
-        );
+        // Grok P1-3: Persist bumped control_epochs in PG18 BEFORE bumping in-memory controlEpoch!
+        const nextEpoch =
+          runtime.controlPlane.getControlEpoch(actor.tenantId, null) + 1;
         try {
           await persistControlEpochToPg(runtime, {
             tenantId: actor.tenantId,
             opportunityId: null,
-            epochValue: bumpedEpoch,
+            epochValue: nextEpoch,
             actorId: actor.actorId,
             reason: parsed.data.reason ?? `work_item_${parsed.data.action}:${id}`,
           });
@@ -349,6 +363,7 @@ export async function PATCH(
           if (mapped) return mapped;
           throw pgErr;
         }
+        runtime.controlPlane.bumpControlEpoch(actor.tenantId, null);
         runtime.conversations.supersedeHandoffsForWorkItem(
           actor.tenantId,
           id,

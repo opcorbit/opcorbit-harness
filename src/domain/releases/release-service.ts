@@ -158,6 +158,7 @@ export interface IssueDigestBoundReleaseInput {
   ttlHours?: number;
   visibleToOperator?: boolean;
   controlEpoch?: number;
+  stageOnly?: boolean;
   now?: string;
 }
 
@@ -764,11 +765,78 @@ export class ReleaseStore {
       serverReceiptId: `rel_rcpt_${randomUUID().replace(/-/g, '').slice(0, 14)}`,
     };
 
-    this.releases.set(releaseId, managed);
+    if (!input.stageOnly) {
+      this.releases.set(releaseId, managed);
+    }
 
     return {
       ok: true,
       release: structuredClone(managed),
+    };
+  }
+
+  publishIssuedRelease(release: ManagedReleaseRecord): void {
+    this.releases.set(release.record.releaseId, structuredClone(release));
+  }
+
+  /**
+   * Commit-Before-Publish: Computes release revocation snapshots without mutating
+   * live maps or listeners until PG18 COMMIT succeeds.
+   */
+  stageRevokeRelease(params: {
+    actor: Actor;
+    releaseId: string;
+    reason?: string;
+    now?: string;
+  }):
+    | {
+        ok: true;
+        stagedRelease: ManagedReleaseRecord;
+        stagedOpportunity: OpportunityReleaseState;
+        reason: string;
+        now: string;
+      }
+    | { ok: false; status: 404 | 409; code: ReleaseErrorCode; message: string } {
+    const managed = this.releases.get(params.releaseId);
+    if (!managed || !this.canActorAccessRelease(params.actor, managed)) {
+      return {
+        ok: false,
+        status: 404,
+        code: 'RESOURCE_NOT_FOUND',
+        message: 'Resource not found',
+      };
+    }
+
+    const opp = this.opportunities.get(managed.record.opportunityId);
+    if (!opp) {
+      return {
+        ok: false,
+        status: 404,
+        code: 'RESOURCE_NOT_FOUND',
+        message: 'Resource not found',
+      };
+    }
+
+    const now = params.now ?? new Date().toISOString();
+    const reason = params.reason ?? 'release_revoked';
+
+    const stagedRelease = structuredClone(managed);
+    stagedRelease.record.status = 'revoked';
+    stagedRelease.record.invalidatedAt = stagedRelease.record.invalidatedAt ?? now;
+    stagedRelease.revocationReason = reason;
+    stagedRelease.version += 1;
+
+    const stagedOpportunity = structuredClone(opp);
+    stagedOpportunity.policyEpoch += 1;
+    stagedOpportunity.controlEpoch += 1;
+    stagedOpportunity.updatedAt = now;
+
+    return {
+      ok: true,
+      stagedRelease,
+      stagedOpportunity,
+      reason,
+      now,
     };
   }
 
