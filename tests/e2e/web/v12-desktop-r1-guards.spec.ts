@@ -132,6 +132,34 @@ async function assertZeroByosOcclusion(page: Page, drawerTestId: string): Promis
   }
 }
 
+async function assertSingleVisibleByosNotice(page: Page): Promise<void> {
+  const notice = page.getByTestId('byos-verbatim-notice');
+  await expect(page.getByText(BYOS_54_CHAR_NOTICE, { exact: true })
+    .filter({ visible: true })).toHaveCount(1);
+  await expect(notice).toBeVisible();
+  await expect(notice).toHaveText(BYOS_54_CHAR_NOTICE);
+  const visibleCharacters = await notice.evaluate((element) => {
+    const text = element.firstChild;
+    if (!text || text.nodeType !== Node.TEXT_NODE) return 0;
+
+    const range = document.createRange();
+    let visible = 0;
+    for (let i = 0; i < text.textContent!.length; i += 1) {
+      range.setStart(text, i);
+      range.setEnd(text, i + 1);
+      const rect = range.getBoundingClientRect();
+      const hit = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
+      if (rect.width > 0 && rect.height > 0 &&
+          rect.left >= 0 && rect.right <= window.innerWidth &&
+          rect.top >= 0 && rect.bottom <= window.innerHeight && element.contains(hit)) {
+        visible += 1;
+      }
+    }
+    return visible;
+  });
+  expect(visibleCharacters).toBe(54);
+}
+
 test.describe('Desktop R1 Guards (P1-01, P1-02, P1-03, P2-01..P2-05)', () => {
   let previewProc: ChildProcess | null = null;
   let desktopUrl = '';
@@ -154,6 +182,187 @@ test.describe('Desktop R1 Guards (P1-01, P1-02, P1-03, P2-01..P2-05)', () => {
     if (previewProc && !previewProc.killed) {
       previewProc.kill('SIGTERM');
     }
+  });
+
+  test('Issue #9: one unobscured 54-character BYOS notice in ready and fail-closed views', async ({ page }) => {
+    let state: 'ready' | 'unavailable' | 'missing-mode' | 'invalid-mode' | 'readonly' = 'ready';
+    await page.addInitScript((apiBaseUrl) => {
+      const w = window as unknown as Record<string, unknown>;
+      w.__OPCORBIT_PLANE1_BOOTSTRAP_CONFIG__ = { apiBaseUrl };
+      w.__OPCORBIT_PLANE1_HOST_BRIDGE__ = { getSessionToken: () => 'mock-session' };
+    }, desktopUrl);
+
+    await page.route(`${desktopUrl}/api/plane1/**`, (route) => {
+      const pathname = new URL(route.request().url()).pathname;
+      switch (pathname) {
+        case '/api/plane1/health':
+          if (state === 'unavailable') return route.fulfill({ status: 503, json: { ok: false } });
+          return route.fulfill({ json: {
+            ok: true,
+            wiredPackages: [],
+            executionMode: state === 'missing-mode' ? undefined
+              : state === 'invalid-mode' ? 'unrecognized' : 'byos_internal_self_use',
+            ip01: state === 'readonly' ? {
+              state: 'readonly_pending_verification',
+              reason: '宿主待核',
+              bootGeneration: 1,
+              channels: ['offline-stub'],
+              notice: BYOS_54_CHAR_NOTICE,
+            } : undefined,
+          } });
+        case '/api/plane1/bots': return route.fulfill({ json: { bots: [], engines: [] } });
+        case '/api/plane1/worktrees': return route.fulfill({ json: { worktrees: [] } });
+        case '/api/plane1/quota': return route.fulfill({ json: { buckets: [] } });
+        case '/api/plane1/decisions': return route.fulfill({ json: { decisions: [] } });
+        default: return route.fulfill({ json: { browserOps: {
+          currentUrl: null,
+          pageTitle: 'idle',
+          status: 'idle',
+          screenshotUrl: null,
+          capturedAt: null,
+          actionTrace: [],
+          pendingIrreversibleAction: null,
+        } } });
+      }
+    });
+
+    for (const width of [980, 1380]) {
+      await page.setViewportSize({ width, height: 820 });
+      state = 'ready';
+      await page.goto(desktopUrl, { waitUntil: 'networkidle' });
+      await expect(page.getByTestId('plane1-cockpit-shell')).toBeVisible();
+      await expect(page.getByTestId('desktop-status-banner')).toHaveCount(0);
+      await expect(page.getByTestId('byos-boundary-banner')).toHaveCount(0);
+      await assertSingleVisibleByosNotice(page);
+
+      state = 'unavailable';
+      await page.reload({ waitUntil: 'networkidle' });
+      await expect(page.getByTestId('desktop-status-banner')).toContainText('HTTP 503');
+      await expect(page.getByTestId('byos-boundary-banner')).toHaveCount(0);
+      await assertSingleVisibleByosNotice(page);
+
+      for (const malformed of ['missing-mode', 'invalid-mode'] as const) {
+        state = malformed;
+        await page.reload({ waitUntil: 'networkidle' });
+        await expect(page.getByTestId('formal-channel-notice')).toHaveCount(0);
+        await assertSingleVisibleByosNotice(page);
+      }
+
+      state = 'readonly';
+      await page.reload({ waitUntil: 'networkidle' });
+      await expect(page.getByTestId('composer-textarea')).toBeDisabled();
+      await expect(page.getByTestId('byos-boundary-notice-text')).toHaveText(BYOS_54_CHAR_NOTICE);
+      await expect(page.getByTestId('byos-boundary-banner')).toBeHidden();
+      await assertSingleVisibleByosNotice(page);
+
+      await page.getByTestId('desktop-open-f04-btn').click();
+      await expect(page.getByTestId('desktop-drawer-f04')).toBeVisible();
+      await assertZeroByosOcclusion(page, 'desktop-drawer-f04');
+    }
+  });
+
+  test('Issue #9: a standalone host gate keeps its error and skips the repeated notice', async ({ page }) => {
+    await page.setViewportSize({ width: 980, height: 820 });
+    await page.goto(desktopUrl, { waitUntil: 'networkidle' });
+    const stage = page.getByTestId('desktop-stage-scroll');
+    await expect(stage.getByTestId('desktop-plane1-offline-state')).toBeVisible();
+    // Exercise the embedding boundary with a standalone gate that uses its own markup.
+    await stage.evaluate((element, notice) => {
+      const gate = document.createElement('section');
+      gate.setAttribute('role', 'alert');
+      const error = document.createElement('h2');
+      error.textContent = '运行时缺少权威执行模式';
+      const copy = document.createElement('p');
+      copy.textContent = notice;
+      gate.append(error, copy);
+      element.append(gate);
+    }, BYOS_54_CHAR_NOTICE);
+    const gate = stage.getByRole('alert');
+    await expect(gate).toContainText('运行时缺少权威执行模式');
+    await expect(gate).toBeVisible();
+    const gateNotice = gate.getByText(BYOS_54_CHAR_NOTICE, { exact: true });
+    await expect(gateNotice).toBeHidden();
+    await assertSingleVisibleByosNotice(page);
+
+    // The first leaf remains the duplicate when later content quotes the same text.
+    await stage.evaluate((element, notice) => {
+      const quote = document.createElement('p');
+      quote.dataset.testid = 'later-notice-quote';
+      quote.textContent = notice;
+      element.append(quote);
+    }, BYOS_54_CHAR_NOTICE);
+    await expect(stage.getByTestId('later-notice-quote')).toBeVisible();
+    await expect(gateNotice).toBeHidden();
+  });
+
+  test.describe('Issue #9: stage 01 embedded notice regressions', () => {
+    test.beforeEach(async ({ page }) => {
+      await page.setViewportSize({ width: 980, height: 820 });
+      await page.goto(desktopUrl, { waitUntil: 'networkidle' });
+      await expect(page.getByTestId('desktop-plane1-offline-state')).toBeVisible();
+    });
+
+    test('reviewer keeps the report quote below the marked gate notice', async ({ page }) => {
+      const stage = page.getByTestId('desktop-stage-scroll');
+      await stage.evaluate((element, notice) => {
+        const reviewer = document.createElement('main');
+        const gateNotice = document.createElement('div');
+        gateNotice.dataset.testid = 'ip01-gate-notice';
+        const copy = document.createElement('span');
+        copy.textContent = notice;
+        gateNotice.append(copy);
+        const report = document.createElement('section');
+        const quote = document.createElement('p');
+        quote.dataset.testid = 'reviewer-report-quote';
+        quote.textContent = notice;
+        report.append(quote);
+        reviewer.append(gateNotice, report);
+        element.append(reviewer);
+      }, BYOS_54_CHAR_NOTICE);
+
+      await expect(stage.getByTestId('reviewer-report-quote')).toBeVisible();
+      await expect(stage.getByTestId('ip01-gate-notice')).toBeHidden();
+      await expect(page.getByTestId('byos-verbatim-notice')).toHaveText(BYOS_54_CHAR_NOTICE);
+    });
+
+    test('preserves distinct boundary and gate notices', async ({ page }) => {
+      const stage = page.getByTestId('desktop-stage-scroll');
+      await stage.evaluate((element) => {
+        const boundary = document.createElement('header');
+        boundary.dataset.testid = 'byos-boundary-banner';
+        boundary.dataset.executionMode = 'byok';
+        const copy = document.createElement('span');
+        copy.dataset.testid = 'byos-boundary-notice-text';
+        copy.textContent = '企业 BYOK 正式受控通道';
+        boundary.append(copy);
+        const gateNotice = document.createElement('div');
+        gateNotice.dataset.testid = 'ip01-gate-notice';
+        gateNotice.textContent = '运行时缺少权威执行模式';
+        element.append(boundary, gateNotice);
+      });
+
+      await expect(stage.getByTestId('byos-boundary-notice-text')).toBeVisible();
+      await expect(stage.getByTestId('ip01-gate-notice')).toBeVisible();
+      await assertSingleVisibleByosNotice(page);
+    });
+
+    test('owner keeps a quote inside the wrapped cockpit shell', async ({ page }) => {
+      const stage = page.getByTestId('desktop-stage-scroll');
+      await stage.evaluate((element, notice) => {
+        const ownerHost = document.createElement('div');
+        const shell = document.createElement('div');
+        shell.dataset.testid = 'plane1-cockpit-shell';
+        const quote = document.createElement('p');
+        quote.dataset.testid = 'owner-cockpit-quote';
+        quote.textContent = notice;
+        shell.append(quote);
+        ownerHost.append(shell);
+        element.append(ownerHost);
+      }, BYOS_54_CHAR_NOTICE);
+
+      await expect(stage.getByTestId('owner-cockpit-quote')).toBeVisible();
+      await expect(page.getByTestId('byos-verbatim-notice')).toHaveText(BYOS_54_CHAR_NOTICE);
+    });
   });
 
   test('P1-03: 54/54 BYOS characters have 0 occlusion under F04 and F05 drawers at both 980px and 1380px', async ({

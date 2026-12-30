@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   FileCheck2,
   KeyRound,
@@ -21,6 +21,7 @@ import type {
   Plane1HumanConfirmContext,
 } from '@opcorbit/plane1-cockpit-runtime/client-types';
 import {
+  INTERNAL_SELF_USE_NOTICE,
   SYNTHETIC_TENANT,
   type ExecutionMode,
 } from './data/syntheticFixtures';
@@ -316,6 +317,7 @@ export function App() {
   const [loginPending, setLoginPending] = useState(false);
   const [authBanner, setAuthBanner] = useState<string | null>(null);
 
+  const cockpitStageRef = useRef<HTMLDivElement | null>(null);
   const reloginReturnFocusRef = useRef<HTMLElement | null>(null);
   const modalPasscodeInputRef = useRef<HTMLInputElement | null>(null);
   const commandPaletteReturnFocusRef = useRef<HTMLElement | null>(null);
@@ -382,6 +384,50 @@ export function App() {
       diagAbortRef.current?.abort();
     };
   }, []);
+
+  useLayoutEffect(() => {
+    const stage = cockpitStageRef.current;
+    if (!stage || executionMode !== 'byos_internal_self_use') return;
+
+    // The pinned Desktop notice stays above drawers. Preserve the embedded text
+    // in the DOM for the cockpit's displayed-notice audit field.
+    const marker = 'data-desktop-duplicate-mode-notice';
+    const cockpitShell = '[data-testid="plane1-cockpit-shell"]';
+    const hasNoticeText = (element: Element) =>
+      element.textContent?.trim() === INTERNAL_SELF_USE_NOTICE;
+    let duplicate: Element | undefined;
+    const syncNotice = () => {
+      const boundary = stage.querySelector('[data-testid="byos-boundary-banner"]');
+      const boundaryCopy = boundary?.querySelector('[data-testid="byos-boundary-notice-text"]');
+      const gateNotice = stage.querySelector('[data-testid="ip01-gate-notice"]');
+      let next: Element | undefined;
+      if (boundary && boundaryCopy?.textContent === INTERNAL_SELF_USE_NOTICE) {
+        next = boundary;
+      } else if (gateNotice && !gateNotice.closest(cockpitShell) && hasNoticeText(gateNotice)) {
+        next = gateNotice;
+      } else {
+        // Standalone gates can use custom markup. Prefer the first innermost
+        // match in document order and keep quoted text inside the cockpit visible.
+        next = Array.from(stage.querySelectorAll('*')).find((element) =>
+          !element.closest(cockpitShell) &&
+          hasNoticeText(element) &&
+          !Array.from(element.querySelectorAll('*')).some(hasNoticeText),
+        );
+      }
+      if (next === duplicate) return;
+      duplicate?.removeAttribute(marker);
+      next?.setAttribute(marker, '');
+      duplicate = next;
+    };
+
+    syncNotice();
+    const observer = new MutationObserver(syncNotice);
+    observer.observe(stage, { childList: true, subtree: true, characterData: true });
+    return () => {
+      observer.disconnect();
+      duplicate?.removeAttribute(marker);
+    };
+  }, [executionMode]);
 
   // Reactive OS dark mode synchronization (Item 102 C6)
   useEffect(() => {
@@ -1719,6 +1765,7 @@ export function App() {
       <div className="orbit-shell">
         <div
           className="stage-scroll desktop-cockpit-stage"
+          ref={cockpitStageRef}
           data-testid="desktop-stage-scroll"
         >
           {bootstrapConfig && plane1Bootstrap ? (
@@ -1741,7 +1788,9 @@ export function App() {
                   : null)
               }
               executionMode={executionMode}
-              onExecutionModeObserved={setExecutionMode}
+              onExecutionModeObserved={(mode) => {
+                if (isValidExecutionMode(mode)) setExecutionMode(mode);
+              }}
               onHydrationError={setCockpitHydrationError}
             />
           ) : (

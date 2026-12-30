@@ -769,6 +769,10 @@ code {
   min-height: 0;
 }
 
+.desktop-cockpit-stage [data-desktop-duplicate-mode-notice] {
+  display: none;
+}
+
 .desktop-cockpit-stage > .p1-root {
   flex: 1;
   min-height: 0;
