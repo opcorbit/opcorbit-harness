@@ -132,7 +132,7 @@
           "policyEpoch": 1,
           "status": "active",
           "issuedAt": "2026-12-27T08:00:00.000Z",
-          "expiresAt": "2026-12-30T08:00:00.000Z"
+          "expiresAt": "2099-12-31T08:00:00.000Z"
         },
         {
           "releaseId": "rel_alpha_hidden_002",
@@ -147,7 +147,7 @@
           "policyEpoch": 1,
           "status": "active",
           "issuedAt": "2026-12-27T08:05:00.000Z",
-          "expiresAt": "2026-12-30T08:05:00.000Z"
+          "expiresAt": "2099-12-31T08:05:00.000Z"
         }
       ],
       "artifacts": [
@@ -222,7 +222,7 @@
           "policyEpoch": 1,
           "status": "active",
           "issuedAt": "2026-12-27T09:00:00.000Z",
-          "expiresAt": "2026-12-30T09:00:00.000Z"
+          "expiresAt": "2099-12-31T09:00:00.000Z"
         }
       ],
       "artifacts": [
