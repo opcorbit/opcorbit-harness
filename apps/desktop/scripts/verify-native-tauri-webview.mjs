@@ -70,6 +70,148 @@ const SKIP_BUILD = process.argv.includes('--skip-build');
 const activeChildren = new Set();
 const activeServers = new Set();
 
+export { FAIL_CLOSED_POST_PROBE_WINDOW_MS };
+
+export async function observeFailClosedPostProbeWindow({
+  getObserved,
+  isAborted,
+  probeTimeoutMs,
+  quietWindowMs = FAIL_CLOSED_POST_PROBE_WINDOW_MS,
+  pollIntervalMs = 100,
+  now = () => Date.now(),
+  sleepImpl = sleep,
+}) {
+  const findFirstHealthProbe = () =>
+    getObserved().find(
+      (r) =>
+        r.method === 'GET' &&
+        r.pathname === '/api/plane1/health' &&
+        r.origin === null &&
+        r.tokenMatched,
+    );
+
+  // Phase 1: Wait for the first valid Rust loopback health probe up to probeTimeoutMs.
+  const probeDeadline = now() + probeTimeoutMs;
+  let firstProbe = findFirstHealthProbe();
+  while (!firstProbe && !isAborted() && now() < probeDeadline) {
+    const remaining = probeDeadline - now();
+    await sleepImpl(Math.min(pollIntervalMs, Math.max(1, remaining)));
+    firstProbe = findFirstHealthProbe();
+  }
+  if (!firstProbe) {
+    firstProbe = findFirstHealthProbe();
+  }
+  if (!firstProbe) {
+    const aborted = isAborted();
+    return {
+      probeTimedOut: !aborted,
+      firstProbeAtMs: null,
+      observedQuietMs: 0,
+      quietWindowCompleted: false,
+      abortedDuringObservation: aborted,
+    };
+  }
+
+  // Phase 2: Always observe a full, uninterrupted >= quietWindowMs post-probe quiet window
+  // measured from firstProbeAtMs while the child process remains alive (independent of probeDeadline).
+  const firstProbeAtMs =
+    typeof firstProbe.observedAtMs === 'number' ? firstProbe.observedAtMs : now();
+  const quietDeadline = firstProbeAtMs + quietWindowMs;
+  while (!isAborted() && now() < quietDeadline) {
+    const remaining = quietDeadline - now();
+    await sleepImpl(Math.min(pollIntervalMs, Math.max(1, remaining)));
+  }
+
+  const observedQuietMs = Math.max(0, now() - firstProbeAtMs);
+  const abortedDuringObservation = isAborted();
+  const quietWindowCompleted =
+    !abortedDuringObservation && observedQuietMs >= quietWindowMs;
+
+  return {
+    probeTimedOut: false,
+    firstProbeAtMs,
+    observedQuietMs,
+    quietWindowCompleted,
+    abortedDuringObservation,
+  };
+}
+
+export function evaluateFailClosedScenario({
+  name,
+  mode,
+  port,
+  observed,
+  observation,
+  probeTimeoutMs = 12_000,
+  quietWindowMs = FAIL_CLOSED_POST_PROBE_WINDOW_MS,
+  stderrText = '',
+}) {
+  const leakedCount = observed.filter((r) => r.leakedSecret).length;
+  const rustHealthProbes = observed.filter(
+    (r) =>
+      r.method === 'GET' &&
+      r.pathname === '/api/plane1/health' &&
+      r.origin === null &&
+      r.tokenMatched,
+  );
+  const expectedHealthStatus = mode === 'fail_closed_503' ? 503 : 200;
+  const webviewRequests = observed.filter((r) => r.origin !== null);
+  const cockpitHydrationRequests = observed.filter(
+    (r) =>
+      r.method === 'GET' &&
+      r.pathname !== '/api/plane1/health' &&
+      r.pathname.startsWith('/api/plane1/'),
+  );
+  const probeStatusMatched =
+    rustHealthProbes.length >= 1 &&
+    rustHealthProbes.every((r) => r.responseStatus === expectedHealthStatus);
+  const quietSatisfied =
+    !observation.probeTimedOut &&
+    !observation.abortedDuringObservation &&
+    observation.quietWindowCompleted === true &&
+    observation.observedQuietMs >= quietWindowMs;
+
+  const passed =
+    quietSatisfied &&
+    probeStatusMatched &&
+    webviewRequests.length === 0 &&
+    cockpitHydrationRequests.length === 0 &&
+    leakedCount === 0;
+  const failKind =
+    mode === 'fail_closed_503' ? 'HTTP 503' : 'malformed HTTP 200 payload';
+
+  let reason;
+  if (passed) {
+    reason = `Native macOS Tauri 2 WebView invoked get_plane1_bootstrap, Rust health gate rejected ${failKind} fail-closed, and WKWebView remained settled for ${observation.observedQuietMs}ms (>= ${quietWindowMs}ms) with 0 WebView requests, 0 cockpit hydration requests, and 0 secret leaks`;
+  } else if (observation.probeTimedOut) {
+    reason = `Timeout waiting ${probeTimeoutMs}ms for Rust health probe (${failKind}): rustHealthProbes=${rustHealthProbes.length}`;
+  } else if (!quietSatisfied) {
+    reason = `Post-probe quiet window incomplete (${failKind}): observedQuietMs=${observation.observedQuietMs}ms < required ${quietWindowMs}ms (aborted=${Boolean(observation.abortedDuringObservation)})`;
+  } else {
+    reason = `Fail-closed check (${failKind}) failed: rustHealthProbes=${rustHealthProbes.length}, probeStatusMatched=${probeStatusMatched}, webviewRequests=${webviewRequests.length}, cockpitHydrationRequests=${cockpitHydrationRequests.length}, observedQuietMs=${observation.observedQuietMs}ms, leakedCount=${leakedCount}`;
+  }
+
+  return {
+    name,
+    passed,
+    reason,
+    port,
+    rustHealthProbeCount: rustHealthProbes.length,
+    webviewRequestCount: webviewRequests.length,
+    hydrationRequestCount: cockpitHydrationRequests.length,
+    observedQuietMs: observation.observedQuietMs,
+    quietWindowCompleted: observation.quietWindowCompleted,
+    probeTimedOut: observation.probeTimedOut,
+    postProbeSettleWindowMs: quietWindowMs,
+    leakedSecretCount: leakedCount,
+    observedPaths: observed.map(
+      (r) =>
+        `${r.method} ${r.url} (status=${r.responseStatus}, origin=${r.origin ?? 'none'})`,
+    ),
+    stderr: stderrText,
+  };
+}
+
 function runSyncOrThrow(cmd, args, options = {}) {
   console.log(`\n==> Running: ${cmd} ${args.join(' ')}`);
   const res = spawnSync(cmd, args, {
@@ -172,6 +314,7 @@ function createIsolatedMockRuntime({
 
       const record = {
         timestamp: new Date().toISOString(),
+        observedAtMs: Date.now(),
         method,
         url,
         pathname,
@@ -447,29 +590,16 @@ async function runNativeWebviewScenario({
     child.stdout?.on('data', (d) => stdoutChunks.push(d.toString('utf8')));
     child.stderr?.on('data', (d) => stderrChunks.push(d.toString('utf8')));
 
-    const deadline = Date.now() + waitTimeoutMs;
+    let failClosedObservation = null;
     if (mode === 'fail_closed_503' || mode === 'fail_closed_malformed_200') {
-      while (Date.now() < deadline) {
-        if (spawnError || earlyExit) break;
-        const sawRustHealthProbe = mock.observed.some(
-          (r) =>
-            r.method === 'GET' &&
-            r.pathname === '/api/plane1/health' &&
-            r.origin === null &&
-            r.tokenMatched,
-        );
-        if (sawRustHealthProbe) {
-          // Hold post-probe window to confirm fail-closed state stays settled with 0 hydration calls.
-          const settleDeadline = Date.now() + FAIL_CLOSED_POST_PROBE_WINDOW_MS;
-          while (Date.now() < settleDeadline) {
-            if (spawnError || earlyExit) break;
-            await sleep(100);
-          }
-          break;
-        }
-        await sleep(100);
-      }
+      failClosedObservation = await observeFailClosedPostProbeWindow({
+        getObserved: () => mock.observed,
+        isAborted: () => Boolean(spawnError || earlyExit),
+        probeTimeoutMs: waitTimeoutMs,
+        quietWindowMs: FAIL_CLOSED_POST_PROBE_WINDOW_MS,
+      });
     } else {
+      const deadline = Date.now() + waitTimeoutMs;
       while (Date.now() < deadline) {
         if (spawnError || earlyExit) break;
         const sawRustHealthProbe = mock.observed.some(
@@ -486,7 +616,7 @@ async function runNativeWebviewScenario({
           await sleep(300);
           break;
         }
-        await sleep(100);
+        await sleep(Math.min(100, Math.max(1, deadline - Date.now())));
       }
     }
 
@@ -521,6 +651,19 @@ async function runNativeWebviewScenario({
       };
     }
 
+    if (mode === 'fail_closed_503' || mode === 'fail_closed_malformed_200') {
+      return evaluateFailClosedScenario({
+        name,
+        mode,
+        port,
+        observed: mock.observed,
+        observation: failClosedObservation,
+        probeTimeoutMs: waitTimeoutMs,
+        quietWindowMs: FAIL_CLOSED_POST_PROBE_WINDOW_MS,
+        stderrText,
+      });
+    }
+
     const leakedCount = mock.observed.filter((r) => r.leakedSecret).length;
     const rustHealthProbes = mock.observed.filter(
       (r) =>
@@ -529,46 +672,6 @@ async function runNativeWebviewScenario({
         r.origin === null &&
         r.tokenMatched,
     );
-
-    if (mode === 'fail_closed_503' || mode === 'fail_closed_malformed_200') {
-      const expectedHealthStatus = mode === 'fail_closed_503' ? 503 : 200;
-      const webviewRequests = mock.observed.filter((r) => r.origin !== null);
-      const cockpitHydrationRequests = mock.observed.filter(
-        (r) =>
-          r.method === 'GET' &&
-          r.pathname !== '/api/plane1/health' &&
-          r.pathname.startsWith('/api/plane1/'),
-      );
-      const probeStatusMatched =
-        rustHealthProbes.length >= 1 &&
-        rustHealthProbes.every((r) => r.responseStatus === expectedHealthStatus);
-
-      const passed =
-        probeStatusMatched &&
-        webviewRequests.length === 0 &&
-        cockpitHydrationRequests.length === 0 &&
-        leakedCount === 0;
-      const failKind =
-        mode === 'fail_closed_503' ? 'HTTP 503' : 'malformed HTTP 200 payload';
-      return {
-        name,
-        passed,
-        reason: passed
-          ? `Native macOS Tauri 2 WebView invoked get_plane1_bootstrap, Rust health gate rejected ${failKind} fail-closed, and WKWebView remained settled for ${FAIL_CLOSED_POST_PROBE_WINDOW_MS}ms with 0 WebView requests, 0 cockpit hydration requests, and 0 secret leaks`
-          : `Fail-closed check (${failKind}) failed: rustHealthProbes=${rustHealthProbes.length}, probeStatusMatched=${probeStatusMatched}, webviewRequests=${webviewRequests.length}, cockpitHydrationRequests=${cockpitHydrationRequests.length}, leakedCount=${leakedCount}`,
-        port,
-        rustHealthProbeCount: rustHealthProbes.length,
-        webviewRequestCount: webviewRequests.length,
-        hydrationRequestCount: cockpitHydrationRequests.length,
-        postProbeSettleWindowMs: FAIL_CLOSED_POST_PROBE_WINDOW_MS,
-        leakedSecretCount: leakedCount,
-        observedPaths: mock.observed.map(
-          (r) =>
-            `${r.method} ${r.url} (status=${r.responseStatus}, origin=${r.origin ?? 'none'})`,
-        ),
-        stderr: stderrText,
-      };
-    }
 
     const hydrateAll = evaluateHydrateAllProgress(mock.observed);
     const webviewRequests = mock.observed.filter(
@@ -734,10 +837,16 @@ async function main() {
   }
 }
 
-main().catch((err) => {
-  console.error(
-    'Native Tauri 2 WebView verification failed:',
-    err instanceof Error ? err.message : String(err),
-  );
-  process.exit(1);
-});
+const IS_MAIN_MODULE =
+  process.argv[1] !== undefined &&
+  path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+
+if (IS_MAIN_MODULE) {
+  main().catch((err) => {
+    console.error(
+      'Native Tauri 2 WebView verification failed:',
+      err instanceof Error ? err.message : String(err),
+    );
+    process.exit(1);
+  });
+}
