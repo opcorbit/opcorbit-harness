@@ -191,6 +191,81 @@ pub fn validate_epoch(epoch: u64, field_name: &str) -> Result<u64, SecurityError
     Ok(epoch)
 }
 
+pub fn parse_loopback_http_origin(raw: &str) -> Result<(String, u16), SecurityError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 256
+        || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(SecurityError::new(
+            "INVALID_BOUND_ORIGIN",
+            "Origin must be a valid loopback HTTP origin without whitespace or control characters",
+        ));
+    }
+
+    let without_slash = trimmed.strip_suffix('/').unwrap_or(trimmed);
+    if without_slash.len() < 7 || !without_slash[..7].eq_ignore_ascii_case("http://") {
+        return Err(SecurityError::new(
+            "INVALID_BOUND_ORIGIN",
+            "Origin must use strict loopback http://127.0.0.1:<port> or http://localhost:<port>",
+        ));
+    }
+
+    let authority = &without_slash[7..];
+    if authority.contains('/')
+        || authority.contains('?')
+        || authority.contains('#')
+        || authority.contains('@')
+    {
+        return Err(SecurityError::new(
+            "INVALID_BOUND_ORIGIN",
+            "Origin must not contain credentials, path segments, query, or fragment",
+        ));
+    }
+
+    let (host_raw, port_str) = authority.split_once(':').ok_or_else(|| {
+        SecurityError::new(
+            "INVALID_BOUND_ORIGIN",
+            "Origin must include an explicit loopback port (http://127.0.0.1:<port> or http://localhost:<port>)",
+        )
+    })?;
+
+    let host = if host_raw == "127.0.0.1" {
+        "127.0.0.1".to_string()
+    } else if host_raw.eq_ignore_ascii_case("localhost") {
+        "localhost".to_string()
+    } else {
+        return Err(SecurityError::new(
+            "INVALID_BOUND_ORIGIN",
+            format!(
+                "Host '{}' is outside F05 loopback-only boundary (127.0.0.1 or localhost)",
+                host_raw
+            ),
+        ));
+    };
+
+    if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(SecurityError::new(
+            "INVALID_BOUND_ORIGIN",
+            format!("Invalid loopback port '{}'", port_str),
+        ));
+    }
+    let port: u16 = port_str.parse().map_err(|_| {
+        SecurityError::new(
+            "INVALID_BOUND_ORIGIN",
+            format!("Loopback port '{}' is out of u16 range", port_str),
+        )
+    })?;
+    if port == 0 {
+        return Err(SecurityError::new(
+            "INVALID_BOUND_ORIGIN",
+            "Loopback origin port must be >= 1",
+        ));
+    }
+
+    Ok((host, port))
+}
+
 pub fn validate_bound_origin(bound_origin: Option<&str>) -> Result<Option<String>, SecurityError> {
     let Some(raw) = bound_origin else {
         return Ok(None);
@@ -199,18 +274,8 @@ pub fn validate_bound_origin(bound_origin: Option<&str>) -> Result<Option<String
     if trimmed.is_empty() {
         return Ok(None);
     }
-    if trimmed.len() > 256
-        || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
-        || !(trimmed.starts_with("http://127.0.0.1")
-            || trimmed.starts_with("http://localhost")
-            || trimmed.starts_with("https://"))
-    {
-        return Err(SecurityError::new(
-            "INVALID_BOUND_ORIGIN",
-            "bound_origin must be an allowed loopback HTTP or HTTPS origin",
-        ));
-    }
-    Ok(Some(trimmed.to_string()))
+    let (host, port) = parse_loopback_http_origin(trimmed)?;
+    Ok(Some(format!("http://{}:{}", host, port)))
 }
 
 pub fn validate_window_label(label: &str) -> Result<(), SecurityError> {
@@ -227,20 +292,40 @@ pub fn validate_window_label(label: &str) -> Result<(), SecurityError> {
     }
 }
 
+fn matches_origin_boundary(url: &str, expected_lower_origin: &str) -> bool {
+    let len = expected_lower_origin.len();
+    if url.len() < len || !url.is_char_boundary(len) {
+        return false;
+    }
+    if !url[..len].eq_ignore_ascii_case(expected_lower_origin) {
+        return false;
+    }
+    let rest = &url[len..];
+    rest.is_empty()
+        || rest.starts_with('/')
+        || rest.starts_with('?')
+        || rest.starts_with('#')
+}
+
 pub fn validate_origin_url(url: &str, allow_dev_loopback: bool) -> Result<(), SecurityError> {
     let trimmed = url.trim();
-    let is_tauri_origin = trimmed == "tauri://localhost"
-        || trimmed.starts_with("tauri://localhost/")
-        || trimmed == "http://tauri.localhost"
-        || trimmed.starts_with("http://tauri.localhost/")
-        || trimmed == "https://tauri.localhost"
-        || trimmed.starts_with("https://tauri.localhost/");
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(SecurityError::new(
+            "UNAUTHORIZED_ORIGIN",
+            format!(
+                "Origin '{}' is outside F05 trusted desktop origin boundary",
+                trimmed
+            ),
+        ));
+    }
+
+    let is_tauri_origin = matches_origin_boundary(trimmed, "tauri://localhost")
+        || matches_origin_boundary(trimmed, "http://tauri.localhost")
+        || matches_origin_boundary(trimmed, "https://tauri.localhost");
 
     let is_dev_origin = allow_dev_loopback
-        && (trimmed == "http://127.0.0.1:1420"
-            || trimmed.starts_with("http://127.0.0.1:1420/")
-            || trimmed == "http://localhost:1420"
-            || trimmed.starts_with("http://localhost:1420/"));
+        && (matches_origin_boundary(trimmed, "http://127.0.0.1:1420")
+            || matches_origin_boundary(trimmed, "http://localhost:1420"));
 
     if is_tauri_origin || is_dev_origin {
         Ok(())
@@ -253,6 +338,16 @@ pub fn validate_origin_url(url: &str, allow_dev_loopback: bool) -> Result<(), Se
             ),
         ))
     }
+}
+
+pub fn validate_caller_context(
+    label: &str,
+    url: &str,
+    allow_dev_loopback: bool,
+) -> Result<(String, String), SecurityError> {
+    validate_window_label(label)?;
+    validate_origin_url(url, allow_dev_loopback)?;
+    Ok((label.to_string(), url.trim().to_string()))
 }
 
 pub fn validate_command_allowed(command_name: &str) -> Result<(), SecurityError> {
@@ -1322,6 +1417,20 @@ mod tests {
         );
 
         assert!(validate_origin_url("tauri://localhost/index.html", false).is_ok());
+        assert!(validate_origin_url("tauri://LOCALHOST/index.html", false).is_ok());
+        assert!(validate_origin_url("tauri://localhost#f04-verify", false).is_ok());
+        assert_eq!(
+            validate_origin_url("tauri://localhost.evil.com/index.html", false)
+                .unwrap_err()
+                .code,
+            "UNAUTHORIZED_ORIGIN"
+        );
+        assert_eq!(
+            validate_origin_url("tauri://localhost@evil.com/index.html", false)
+                .unwrap_err()
+                .code,
+            "UNAUTHORIZED_ORIGIN"
+        );
         assert_eq!(
             validate_origin_url("https://evil.example.com", false)
                 .unwrap_err()
@@ -1335,6 +1444,45 @@ mod tests {
             "UNAUTHORIZED_ORIGIN"
         );
         assert!(validate_origin_url("http://127.0.0.1:1420/", true).is_ok());
+        assert!(validate_origin_url("http://LOCALHOST:1420/", true).is_ok());
+        assert_eq!(
+            validate_origin_url("http://localhost:14200/", true)
+                .unwrap_err()
+                .code,
+            "UNAUTHORIZED_ORIGIN"
+        );
+        assert_eq!(
+            validate_origin_url("http://127.0.0.1:1420.evil.com/", true)
+                .unwrap_err()
+                .code,
+            "UNAUTHORIZED_ORIGIN"
+        );
+
+        assert_eq!(
+            validate_bound_origin(Some("http://LOCALHOST:19630/")).expect("mixed-case localhost"),
+            Some("http://localhost:19630".to_string())
+        );
+        assert_eq!(
+            validate_bound_origin(Some("HTTP://127.0.0.1:19631/")).expect("uppercase http"),
+            Some("http://127.0.0.1:19631".to_string())
+        );
+        for bad_bound in [
+            "http://127.0.0.1.evil.com:3000",
+            "http://localhost.evil.com:3000",
+            "http://127.0.0.1@evil.com:3000",
+            "https://evil.example.com",
+            "https://127.0.0.1:3000",
+            "http://127.0.0.1:0",
+            "http://127.0.0.1:3000/extra",
+            "http://[::1]:3000",
+        ] {
+            assert_eq!(
+                validate_bound_origin(Some(bad_bound)).unwrap_err().code,
+                "INVALID_BOUND_ORIGIN",
+                "bound_origin should reject '{}'",
+                bad_bound
+            );
+        }
 
         assert!(validate_command_allowed("save_verified_artifact").is_ok());
         assert_eq!(

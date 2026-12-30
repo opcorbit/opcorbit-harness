@@ -2,7 +2,8 @@ use crate::security::SecurityError;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{mpsc, Mutex};
@@ -24,6 +25,13 @@ pub const HUMAN_CONFIRM_TICKET_TTL_MS: u64 = 60_000;
 
 const STARTUP_TIMEOUT_SECS: u64 = 15;
 const SHUTDOWN_GRACE_MS: u64 = 1_500;
+const HEALTH_PROBE_TIMEOUT_MS: u64 = 3_000;
+const HEALTH_PROBE_MAX_BYTES: usize = 65_536;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuntimeHealthSnapshot {
+    pub execution_mode: String,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Plane1BootstrapPayload {
@@ -114,13 +122,26 @@ impl Plane1RuntimeManager {
                     }
                 }
             } else {
-                return Ok(build_bootstrap_payload(active));
+                // Re-verify external loopback runtime health fail-closed before returning cached credentials.
+                match probe_loopback_runtime_health(
+                    &active.api_base_url,
+                    &active.session_token,
+                    Duration::from_millis(HEALTH_PROBE_TIMEOUT_MS),
+                ) {
+                    Ok(health) => {
+                        active.execution_mode = health.execution_mode;
+                        return Ok(build_bootstrap_payload(active));
+                    }
+                    Err(err) => {
+                        *guard = None;
+                        return Err(err);
+                    }
+                }
             }
         }
 
-        // Optional external pre-started loopback runtime (strictly loopback validated)
+        // Optional external pre-started loopback runtime (strictly loopback validated + health-gated)
         if let Ok(external_url) = std::env::var("OPCORBIT_PLANE1_EXTERNAL_URL") {
-            let trimmed_url = validate_loopback_runtime_url(&external_url)?;
             let ext_session = std::env::var("OPCORBIT_PLANE1_EXTERNAL_SESSION_TOKEN")
                 .map_err(|_| {
                     SecurityError::new(
@@ -128,43 +149,90 @@ impl Plane1RuntimeManager {
                         "OPCORBIT_PLANE1_EXTERNAL_SESSION_TOKEN is required when OPCORBIT_PLANE1_EXTERNAL_URL is set",
                     )
                 })?;
-            let session_token = ext_session.trim().to_string();
-            if session_token.len() < 12 {
-                return Err(SecurityError::new(
-                    "INVALID_RUNTIME_SESSION_TOKEN",
-                    "External Plane 1 session token is too short",
-                ));
-            }
-            let human_confirm_hmac_secret =
-                std::env::var("OPCORBIT_PLANE1_EXTERNAL_HUMAN_CONFIRM_HMAC_SECRET")
-                    .ok()
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| s.len() >= 16)
-                    .unwrap_or_else(|| generate_csprng_secret("p1hcsec", 32).unwrap_or_default());
-
-            if human_confirm_hmac_secret.is_empty() || human_confirm_hmac_secret == session_token {
-                return Err(SecurityError::new(
-                    "INVALID_HUMAN_CONFIRM_SECRET",
-                    "human_confirm_hmac_secret must be non-empty and strictly distinct from sessionToken",
-                ));
-            }
-
-            let active = ActiveRuntime {
-                api_base_url: trimmed_url,
-                session_token,
-                human_confirm_hmac_secret,
-                execution_mode: "byos_internal_self_use".to_string(),
-                child: None,
-                runtime_pid: None,
-            };
-            let payload = build_bootstrap_payload(&active);
-            *guard = Some(active);
-            return Ok(payload);
+            let ext_hmac = std::env::var("OPCORBIT_PLANE1_EXTERNAL_HUMAN_CONFIRM_HMAC_SECRET").ok();
+            drop(guard);
+            return self.ensure_external_started(
+                &external_url,
+                &ext_session,
+                ext_hmac.as_deref(),
+            );
         }
 
         let spawned = spawn_managed_plane1_server(data_dir)?;
         let payload = build_bootstrap_payload(&spawned);
         *guard = Some(spawned);
+        Ok(payload)
+    }
+
+    pub fn ensure_external_started(
+        &self,
+        external_url: &str,
+        session_token_raw: &str,
+        human_confirm_hmac_secret_raw: Option<&str>,
+    ) -> Result<Plane1BootstrapPayload, SecurityError> {
+        self.ensure_external_started_with_timeout(
+            external_url,
+            session_token_raw,
+            human_confirm_hmac_secret_raw,
+            Duration::from_millis(HEALTH_PROBE_TIMEOUT_MS),
+        )
+    }
+
+    pub(crate) fn ensure_external_started_with_timeout(
+        &self,
+        external_url: &str,
+        session_token_raw: &str,
+        human_confirm_hmac_secret_raw: Option<&str>,
+        probe_timeout: Duration,
+    ) -> Result<Plane1BootstrapPayload, SecurityError> {
+        let mut guard = self.state.lock().map_err(|_| {
+            SecurityError::new("RUNTIME_LOCK_POISONED", "Plane 1 runtime state lock poisoned")
+        })?;
+
+        let trimmed_url = validate_loopback_runtime_url(external_url)?;
+        let session_token = session_token_raw.trim().to_string();
+        if session_token.len() < 12 {
+            *guard = None;
+            return Err(SecurityError::new(
+                "INVALID_RUNTIME_SESSION_TOKEN",
+                "External Plane 1 session token is too short",
+            ));
+        }
+
+        let human_confirm_hmac_secret = human_confirm_hmac_secret_raw
+            .map(|s| s.trim().to_string())
+            .filter(|s| s.len() >= 16)
+            .unwrap_or_else(|| generate_csprng_secret("p1hcsec", 32).unwrap_or_default());
+
+        if human_confirm_hmac_secret.is_empty() || human_confirm_hmac_secret == session_token {
+            *guard = None;
+            return Err(SecurityError::new(
+                "INVALID_HUMAN_CONFIRM_SECRET",
+                "human_confirm_hmac_secret must be non-empty and strictly distinct from sessionToken",
+            ));
+        }
+
+        // Fail-closed loopback health gate: never cache or hand out bootstrap payload until
+        // GET /api/plane1/health returns HTTP 200 with valid JSON {"ok": true, ...}.
+        let health = match probe_loopback_runtime_health(&trimmed_url, &session_token, probe_timeout)
+        {
+            Ok(snapshot) => snapshot,
+            Err(err) => {
+                *guard = None;
+                return Err(err);
+            }
+        };
+
+        let active = ActiveRuntime {
+            api_base_url: trimmed_url,
+            session_token,
+            human_confirm_hmac_secret,
+            execution_mode: health.execution_mode,
+            child: None,
+            runtime_pid: None,
+        };
+        let payload = build_bootstrap_payload(&active);
+        *guard = Some(active);
         Ok(payload)
     }
 
@@ -323,21 +391,78 @@ pub fn validate_confirm_action(action: &str) -> Result<&'static str, SecurityErr
     }
 }
 
-pub fn validate_loopback_runtime_url(raw: &str) -> Result<String, SecurityError> {
-    let trimmed = raw.trim().trim_end_matches('/');
-    let rest = trimmed
-        .strip_prefix("http://127.0.0.1:")
-        .or_else(|| trimmed.strip_prefix("http://localhost:"))
-        .ok_or_else(|| {
-            SecurityError::new(
-                "INVALID_RUNTIME_ORIGIN",
-                format!(
-                    "Plane 1 runtime URL '{}' must bind loopback http://127.0.0.1:<port> or http://localhost:<port>",
-                    trimmed
-                ),
-            )
-        })?;
-    let port: u16 = rest.parse().map_err(|_| {
+pub fn parse_loopback_runtime_addr(raw: &str) -> Result<(String, u16), SecurityError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 256
+        || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(SecurityError::new(
+            "INVALID_RUNTIME_ORIGIN",
+            format!(
+                "Plane 1 runtime URL '{}' must bind loopback http://127.0.0.1:<port> or http://localhost:<port>",
+                trimmed
+            ),
+        ));
+    }
+
+    let without_slash = trimmed.strip_suffix('/').unwrap_or(trimmed);
+    if without_slash.len() < 7 || !without_slash[..7].eq_ignore_ascii_case("http://") {
+        return Err(SecurityError::new(
+            "INVALID_RUNTIME_ORIGIN",
+            format!(
+                "Plane 1 runtime URL '{}' must bind loopback http://127.0.0.1:<port> or http://localhost:<port>",
+                trimmed
+            ),
+        ));
+    }
+
+    let authority = &without_slash[7..];
+    if authority.contains('/')
+        || authority.contains('?')
+        || authority.contains('#')
+        || authority.contains('@')
+    {
+        return Err(SecurityError::new(
+            "INVALID_RUNTIME_ORIGIN",
+            format!(
+                "Plane 1 runtime URL '{}' must not include credentials, paths, query, or fragment",
+                trimmed
+            ),
+        ));
+    }
+
+    let (host_raw, port_str) = authority.split_once(':').ok_or_else(|| {
+        SecurityError::new(
+            "INVALID_RUNTIME_ORIGIN",
+            format!(
+                "Plane 1 runtime URL '{}' must bind loopback http://127.0.0.1:<port> or http://localhost:<port>",
+                trimmed
+            ),
+        )
+    })?;
+
+    let normalized_host = if host_raw == "127.0.0.1" {
+        "127.0.0.1".to_string()
+    } else if host_raw.eq_ignore_ascii_case("localhost") {
+        "localhost".to_string()
+    } else {
+        return Err(SecurityError::new(
+            "INVALID_RUNTIME_ORIGIN",
+            format!(
+                "Plane 1 runtime URL '{}' must bind loopback http://127.0.0.1:<port> or http://localhost:<port>",
+                trimmed
+            ),
+        ));
+    };
+
+    if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(SecurityError::new(
+            "INVALID_RUNTIME_ORIGIN",
+            format!("Invalid loopback port in Plane 1 runtime URL '{}'", trimmed),
+        ));
+    }
+    let port: u16 = port_str.parse().map_err(|_| {
         SecurityError::new(
             "INVALID_RUNTIME_ORIGIN",
             format!("Invalid loopback port in Plane 1 runtime URL '{}'", trimmed),
@@ -349,7 +474,243 @@ pub fn validate_loopback_runtime_url(raw: &str) -> Result<String, SecurityError>
             "Plane 1 runtime URL port must be >= 1",
         ));
     }
-    Ok(trimmed.to_string())
+    Ok((normalized_host, port))
+}
+
+pub fn validate_loopback_runtime_url(raw: &str) -> Result<String, SecurityError> {
+    let (host, port) = parse_loopback_runtime_addr(raw)?;
+    Ok(format!("http://{}:{}", host, port))
+}
+
+fn decode_chunked_body(raw: &[u8]) -> Result<Vec<u8>, SecurityError> {
+    let mut out = Vec::new();
+    let mut cursor = 0usize;
+    while cursor < raw.len() {
+        let Some(rel_end) = raw[cursor..].windows(2).position(|w| w == b"\r\n") else {
+            return Err(SecurityError::new(
+                "RUNTIME_MALFORMED_HEALTH_PAYLOAD",
+                "Malformed chunked transfer encoding in Plane 1 health response",
+            ));
+        };
+        let size_line = std::str::from_utf8(&raw[cursor..cursor + rel_end]).map_err(|_| {
+            SecurityError::new(
+                "RUNTIME_MALFORMED_HEALTH_PAYLOAD",
+                "Invalid UTF-8 chunk size header in Plane 1 health response",
+            )
+        })?;
+        let size_hex = size_line.split(';').next().unwrap_or("").trim();
+        let chunk_len = usize::from_str_radix(size_hex, 16).map_err(|_| {
+            SecurityError::new(
+                "RUNTIME_MALFORMED_HEALTH_PAYLOAD",
+                "Invalid hex chunk length in Plane 1 health response",
+            )
+        })?;
+        cursor += rel_end + 2;
+        if chunk_len == 0 {
+            return Ok(out);
+        }
+        if cursor.saturating_add(chunk_len + 2) > raw.len() {
+            return Err(SecurityError::new(
+                "RUNTIME_MALFORMED_HEALTH_PAYLOAD",
+                "Truncated chunk body in Plane 1 health response",
+            ));
+        }
+        out.extend_from_slice(&raw[cursor..cursor + chunk_len]);
+        cursor += chunk_len;
+        if &raw[cursor..cursor + 2] != b"\r\n" {
+            return Err(SecurityError::new(
+                "RUNTIME_MALFORMED_HEALTH_PAYLOAD",
+                "Missing CRLF chunk terminator in Plane 1 health response",
+            ));
+        }
+        cursor += 2;
+    }
+    Err(SecurityError::new(
+        "RUNTIME_MALFORMED_HEALTH_PAYLOAD",
+        "Unterminated chunked Plane 1 health response",
+    ))
+}
+
+fn validate_health_execution_mode(raw: Option<&serde_json::Value>) -> Result<String, SecurityError> {
+    match raw {
+        None | Some(serde_json::Value::Null) => Ok("byos_internal_self_use".to_string()),
+        Some(serde_json::Value::String(mode))
+            if matches!(
+                mode.as_str(),
+                "byos_internal_self_use" | "byok" | "n1x_vllm"
+            ) =>
+        {
+            Ok(mode.clone())
+        }
+        Some(other) => Err(SecurityError::new(
+            "RUNTIME_MALFORMED_HEALTH_PAYLOAD",
+            format!(
+                "Plane 1 health payload contains invalid executionMode: {}",
+                other
+            ),
+        )),
+    }
+}
+
+/// Zero-dependency loopback-only HTTP/1.1 health probe (`GET /api/plane1/health`).
+/// Connects directly to `127.0.0.1:<port>` (immune to DNS rebinding) and fails closed on
+/// unreachable port, non-200 status (e.g. HTTP 503), or malformed/non-ready JSON payload.
+pub fn probe_loopback_runtime_health(
+    base_url: &str,
+    session_token: &str,
+    timeout: Duration,
+) -> Result<RuntimeHealthSnapshot, SecurityError> {
+    let (host, port) = parse_loopback_runtime_addr(base_url)?;
+    let normalized_url = format!("http://{}:{}", host, port);
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+
+    let mut stream = TcpStream::connect_timeout(&addr, timeout).map_err(|err| {
+        SecurityError::new(
+            "RUNTIME_UNREACHABLE",
+            format!(
+                "Plane 1 loopback runtime at {} is unreachable: {}",
+                normalized_url, err
+            ),
+        )
+    })?;
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+
+    let req = format!(
+        "GET /api/plane1/health HTTP/1.1\r\nHost: {}:{}\r\nAccept: application/json\r\nx-opcorbit-session-token: {}\r\nConnection: close\r\n\r\n",
+        host,
+        port,
+        session_token.trim()
+    );
+    stream.write_all(req.as_bytes()).map_err(|err| {
+        SecurityError::new(
+            "RUNTIME_UNREACHABLE",
+            format!(
+                "Failed to write health probe request to {}: {}",
+                normalized_url, err
+            ),
+        )
+    })?;
+    let _ = stream.flush();
+
+    let mut raw = Vec::new();
+    let mut limited = stream.take((HEALTH_PROBE_MAX_BYTES + 1) as u64);
+    limited.read_to_end(&mut raw).map_err(|err| {
+        SecurityError::new(
+            "RUNTIME_UNREACHABLE",
+            format!(
+                "Failed to read health probe response from {}: {}",
+                normalized_url, err
+            ),
+        )
+    })?;
+    if raw.is_empty() {
+        return Err(SecurityError::new(
+            "RUNTIME_MALFORMED_HEALTH_PAYLOAD",
+            format!(
+                "Plane 1 health endpoint at {} closed connection with empty response",
+                normalized_url
+            ),
+        ));
+    }
+    if raw.len() > HEALTH_PROBE_MAX_BYTES {
+        return Err(SecurityError::new(
+            "RUNTIME_MALFORMED_HEALTH_PAYLOAD",
+            format!(
+                "Plane 1 health response at {} exceeded {} bytes safety cap",
+                normalized_url, HEALTH_PROBE_MAX_BYTES
+            ),
+        ));
+    }
+
+    let (header_bytes, body_raw) =
+        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+            (&raw[..pos], &raw[pos + 4..])
+        } else if let Some(pos) = raw.windows(2).position(|w| w == b"\n\n") {
+            (&raw[..pos], &raw[pos + 2..])
+        } else {
+            return Err(SecurityError::new(
+                "RUNTIME_MALFORMED_HEALTH_PAYLOAD",
+                format!(
+                    "Plane 1 health response from {} missing HTTP header separator",
+                    normalized_url
+                ),
+            ));
+        };
+
+    let header_text = std::str::from_utf8(header_bytes).map_err(|_| {
+        SecurityError::new(
+            "RUNTIME_MALFORMED_HEALTH_PAYLOAD",
+            "Plane 1 health response headers are not valid UTF-8",
+        )
+    })?;
+    let mut lines = header_text.lines();
+    let status_line = lines.next().unwrap_or("");
+    let mut status_parts = status_line.split_whitespace();
+    let http_ver = status_parts.next().unwrap_or("");
+    let status_code: u16 = status_parts
+        .next()
+        .and_then(|code| code.parse::<u16>().ok())
+        .ok_or_else(|| {
+            SecurityError::new(
+                "RUNTIME_MALFORMED_HEALTH_PAYLOAD",
+                format!("Malformed HTTP status line '{}'", status_line),
+            )
+        })?;
+    if !http_ver.starts_with("HTTP/1.") {
+        return Err(SecurityError::new(
+            "RUNTIME_MALFORMED_HEALTH_PAYLOAD",
+            format!("Unsupported HTTP version in health response '{}'", http_ver),
+        ));
+    }
+    if status_code != 200 {
+        return Err(SecurityError::new(
+            "RUNTIME_UNHEALTHY",
+            format!(
+                "Plane 1 health endpoint at {} returned HTTP {} (fail-closed)",
+                normalized_url, status_code
+            ),
+        ));
+    }
+
+    let is_chunked = lines.any(|line| {
+        line.split_once(':')
+            .map(|(k, v)| {
+                k.trim().eq_ignore_ascii_case("transfer-encoding")
+                    && v.to_ascii_lowercase().contains("chunked")
+            })
+            .unwrap_or(false)
+    });
+
+    let decoded_body: Vec<u8> = if is_chunked {
+        decode_chunked_body(body_raw)?
+    } else {
+        body_raw.to_vec()
+    };
+
+    let parsed: serde_json::Value = serde_json::from_slice(&decoded_body).map_err(|err| {
+        SecurityError::new(
+            "RUNTIME_MALFORMED_HEALTH_PAYLOAD",
+            format!(
+                "Plane 1 health endpoint at {} returned invalid JSON: {}",
+                normalized_url, err
+            ),
+        )
+    })?;
+    let obj = parsed.as_object().ok_or_else(|| {
+        SecurityError::new(
+            "RUNTIME_MALFORMED_HEALTH_PAYLOAD",
+            "Plane 1 health payload must be a JSON object",
+        )
+    })?;
+    if obj.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+        return Err(SecurityError::new(
+            "RUNTIME_MALFORMED_HEALTH_PAYLOAD",
+            "Plane 1 health payload missing ok=true readiness flag",
+        ));
+    }
+    let execution_mode = validate_health_execution_mode(obj.get("executionMode"))?;
+    Ok(RuntimeHealthSnapshot { execution_mode })
 }
 
 pub fn generate_csprng_hex(byte_len: usize) -> Result<String, SecurityError> {
@@ -594,13 +955,25 @@ fn parse_ready_signal_line(line: &str) -> Option<ReadySignal> {
     if !trimmed.starts_with('{') {
         return None;
     }
-    let parsed: ReadySignal = serde_json::from_str(trimmed).ok()?;
-    if parsed.ready && (parsed.host == "127.0.0.1" || parsed.host == "localhost") && parsed.port > 0
-    {
-        Some(parsed)
-    } else {
-        None
+    let mut parsed: ReadySignal = serde_json::from_str(trimmed).ok()?;
+    if !parsed.ready || parsed.port == 0 {
+        return None;
     }
+    let normalized_host = if parsed.host == "127.0.0.1" {
+        "127.0.0.1"
+    } else if parsed.host.eq_ignore_ascii_case("localhost") {
+        "localhost"
+    } else {
+        return None;
+    };
+    let validated_url = validate_loopback_runtime_url(&parsed.url).ok()?;
+    let expected_url = format!("http://{}:{}", normalized_host, parsed.port);
+    if validated_url != expected_url {
+        return None;
+    }
+    parsed.host = normalized_host.to_string();
+    parsed.url = validated_url;
+    Some(parsed)
 }
 
 fn locate_node_binary() -> PathBuf {
@@ -782,12 +1155,24 @@ fn spawn_managed_plane1_server(data_dir: &Path) -> Result<ActiveRuntime, Securit
         }
     };
 
+    let health = match probe_loopback_runtime_health(
+        &validated_url,
+        &session_token,
+        Duration::from_millis(HEALTH_PROBE_TIMEOUT_MS),
+    ) {
+        Ok(snapshot) => snapshot,
+        Err(err) => {
+            kill_and_wait_child(&mut child);
+            return Err(err);
+        }
+    };
+
     let runtime_pid = ready.pid.or(Some(child.id()));
     Ok(ActiveRuntime {
         api_base_url: validated_url,
         session_token,
         human_confirm_hmac_secret,
-        execution_mode: "byos_internal_self_use".to_string(),
+        execution_mode: health.execution_mode,
         child: Some(child),
         runtime_pid,
     })
@@ -959,9 +1344,35 @@ mod tests {
             validate_loopback_runtime_url("http://localhost:51234").expect("valid"),
             "http://localhost:51234"
         );
-        assert!(validate_loopback_runtime_url("http://127.0.0.1:0").is_err());
-        assert!(validate_loopback_runtime_url("https://evil.example.com:4310").is_err());
-        assert!(validate_loopback_runtime_url("http://127.0.0.1.evil.com:4310").is_err());
+        assert_eq!(
+            validate_loopback_runtime_url("http://LOCALHOST:19630/").expect("mixed-case localhost"),
+            "http://localhost:19630"
+        );
+        assert_eq!(
+            validate_loopback_runtime_url("HTTP://127.0.0.1:19631").expect("uppercase scheme"),
+            "http://127.0.0.1:19631"
+        );
+        for bad in [
+            "http://127.0.0.1:0",
+            "http://localhost:0",
+            "http://127.0.0.1:+19630",
+            "http://127.0.0.1:19630/path",
+            "http://127.0.0.1:19630?x=1",
+            "http://user:pass@127.0.0.1:19630",
+            "https://127.0.0.1:19630",
+            "https://localhost:19630",
+            "https://evil.example.com:4310",
+            "http://127.0.0.1.evil.com:4310",
+            "http://localhost.evil.com:4310",
+            "http://[::1]:19630",
+            "http://0.0.0.0:19630",
+        ] {
+            assert!(
+                validate_loopback_runtime_url(bad).is_err(),
+                "expected loopback rejection for '{}'",
+                bad
+            );
+        }
     }
 
     #[test]
@@ -971,9 +1382,24 @@ mod tests {
         let parsed = parse_ready_signal_line(line).expect("parse ready");
         assert_eq!(parsed.port, 52345);
         assert_eq!(parsed.pid, Some(999));
+
+        let mixed =
+            r#"{"ready":true,"host":"LOCALHOST","port":19630,"url":"http://LOCALHOST:19630/","pid":1001}"#;
+        let parsed_mixed = parse_ready_signal_line(mixed).expect("parse mixed-case localhost");
+        assert_eq!(parsed_mixed.port, 19630);
+
         assert!(parse_ready_signal_line("not json").is_none());
         assert!(parse_ready_signal_line(
             r#"{"ready":false,"host":"127.0.0.1","port":1,"url":"http://127.0.0.1:1"}"#
+        )
+        .is_none());
+        // Mismatched host/port/url in ready signal must fail closed
+        assert!(parse_ready_signal_line(
+            r#"{"ready":true,"host":"127.0.0.1","port":19630,"url":"http://evil.example.com:19630"}"#
+        )
+        .is_none());
+        assert!(parse_ready_signal_line(
+            r#"{"ready":true,"host":"127.0.0.1","port":19630,"url":"http://127.0.0.1:19631"}"#
         )
         .is_none());
     }
@@ -1000,5 +1426,175 @@ mod tests {
             .expect("probe kill -0")
             .success();
         assert!(!alive, "child process {} must be terminated cleanly", pid);
+    }
+
+    fn next_isolated_test_port() -> u16 {
+        use std::sync::atomic::{AtomicU16, Ordering};
+        static NEXT_PORT: AtomicU16 = AtomicU16::new(19630);
+        let offset = NEXT_PORT.fetch_add(1, Ordering::SeqCst);
+        let port = 19630 + ((offset - 19630) % 10);
+        assert!((19630..=19639).contains(&port));
+        port
+    }
+
+    fn bind_isolated_loopback_port_in_range() -> (std::net::TcpListener, u16) {
+        for _ in 0..10 {
+            let port = next_isolated_test_port();
+            if let Ok(listener) = std::net::TcpListener::bind(("127.0.0.1", port)) {
+                return (listener, port);
+            }
+        }
+        panic!("No free loopback port available in isolated range 19630..=19639");
+    }
+
+    fn find_unbound_loopback_port_in_range() -> u16 {
+        let (listener, port) = bind_isolated_loopback_port_in_range();
+        drop(listener);
+        port
+    }
+
+    fn spawn_scripted_http_server(
+        responses: Vec<String>,
+    ) -> (u16, mpsc::Receiver<String>, thread::JoinHandle<()>) {
+        let (listener, port) = bind_isolated_loopback_port_in_range();
+        let (req_tx, req_rx) = mpsc::channel::<String>();
+        let handle = thread::spawn(move || {
+            for response in responses {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req_text = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let _ = req_tx.send(req_text);
+                    let _ = stream.write_all(response.as_bytes());
+                    let _ = stream.flush();
+                }
+            }
+        });
+        (port, req_rx, handle)
+    }
+
+    #[test]
+    fn test_runtime_health_gate_fails_closed_on_unreachable_503_and_malformed_payloads() {
+        let token = "p1tok_test_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let hmac = "p1hcsec_test_1111111111111111111111111111111111111111";
+
+        // 1. Unreachable loopback port in 19630..=19639 -> RUNTIME_UNREACHABLE, state stays None
+        let closed_port = find_unbound_loopback_port_in_range();
+        let mgr = Plane1RuntimeManager::new();
+        let unreachable_err = mgr
+            .ensure_external_started_with_timeout(
+                &format!("http://127.0.0.1:{}", closed_port),
+                token,
+                Some(hmac),
+                Duration::from_millis(400),
+            )
+            .expect_err("unreachable port must fail closed");
+        assert_eq!(unreachable_err.code, "RUNTIME_UNREACHABLE");
+        assert!(mgr.state.lock().expect("lock").is_none());
+
+        // Confirmation must also fail closed when runtime never started
+        let confirm_err = mgr
+            .confirm_human_action_with_prompt(
+                "browser_irreversible",
+                "act_unstarted_1",
+                "Blocked",
+                "http://127.0.0.1:19630",
+                |_, _, _, _| panic!("OS prompt must not run when runtime is unstarted"),
+            )
+            .expect_err("must reject unstarted runtime");
+        assert_eq!(confirm_err.code, "RUNTIME_NOT_STARTED");
+
+        // 2. HTTP 503 Service Unavailable -> RUNTIME_UNHEALTHY, state stays None
+        let (port_503, rx_503, h_503) = spawn_scripted_http_server(vec![
+            "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: 31\r\nConnection: close\r\n\r\n{\"ok\":false,\"code\":\"DEGRADED\"}"
+                .to_string(),
+        ]);
+        let err_503 = mgr
+            .ensure_external_started_with_timeout(
+                &format!("http://127.0.0.1:{}", port_503),
+                token,
+                Some(hmac),
+                Duration::from_millis(1000),
+            )
+            .expect_err("HTTP 503 must fail closed");
+        assert_eq!(err_503.code, "RUNTIME_UNHEALTHY");
+        assert!(err_503.message.contains("503"));
+        assert!(mgr.state.lock().expect("lock").is_none());
+        let seen_req = rx_503.recv_timeout(Duration::from_secs(1)).expect("req");
+        assert!(seen_req.starts_with("GET /api/plane1/health HTTP/1.1"));
+        assert!(seen_req.contains(&format!("x-opcorbit-session-token: {}", token)));
+        h_503.join().expect("join 503 server");
+
+        // 3. Malformed payloads (non-JSON, ok=false, invalid executionMode) -> RUNTIME_MALFORMED_HEALTH_PAYLOAD
+        let malformed_bodies = [
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 18\r\nConnection: close\r\n\r\n<html>broken</html>".to_string(),
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 12\r\nConnection: close\r\n\r\n{\"ok\":false}".to_string(),
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 48\r\nConnection: close\r\n\r\n{\"ok\":true,\"executionMode\":\"untrusted_override\"}".to_string(),
+        ];
+        for resp in malformed_bodies {
+            let (port_bad, _rx, handle) = spawn_scripted_http_server(vec![resp]);
+            let err = mgr
+                .ensure_external_started_with_timeout(
+                    &format!("http://LOCALHOST:{}/", port_bad),
+                    token,
+                    Some(hmac),
+                    Duration::from_millis(1000),
+                )
+                .expect_err("malformed health payload must fail closed");
+            assert_eq!(err.code, "RUNTIME_MALFORMED_HEALTH_PAYLOAD");
+            assert!(mgr.state.lock().expect("lock").is_none());
+            handle.join().expect("join malformed server");
+        }
+    }
+
+    #[test]
+    fn test_runtime_health_gate_accepts_valid_ready_and_chunked_then_fails_closed_on_subsequent_503() {
+        let token = "p1tok_test_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let hmac = "p1hcsec_test_2222222222222222222222222222222222222222";
+        let ready_json = r#"{"ok":true,"plane":"plane1","executionMode":"byos_internal_self_use"}"#;
+        let chunked_ready = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+            ready_json.len(),
+            ready_json
+        );
+        let degraded_503 =
+            "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: 12\r\nConnection: close\r\n\r\n{\"ok\":false}"
+                .to_string();
+
+        let (port, rx, handle) = spawn_scripted_http_server(vec![chunked_ready, degraded_503]);
+        let mgr = Plane1RuntimeManager::new();
+
+        // Mixed-case LOCALHOST with trailing slash normalizes cleanly on valid chunked ready response
+        let bootstrap = mgr
+            .ensure_external_started_with_timeout(
+                &format!("http://LOCALHOST:{}/", port),
+                token,
+                Some(hmac),
+                Duration::from_millis(1000),
+            )
+            .expect("valid ready runtime should succeed");
+        assert_eq!(bootstrap.api_base_url, format!("http://localhost:{}", port));
+        assert_eq!(bootstrap.session_token, token);
+        assert_eq!(bootstrap.execution_mode, "byos_internal_self_use");
+        let serialized = serde_json::to_string(&bootstrap).expect("serialize");
+        assert!(!serialized.contains(hmac));
+
+        let first_req = rx.recv_timeout(Duration::from_secs(1)).expect("first req");
+        assert!(first_req.contains(&format!("x-opcorbit-session-token: {}", token)));
+
+        // Subsequent degradation to HTTP 503 clears cached runtime and fails closed
+        let degraded_err = mgr
+            .ensure_external_started_with_timeout(
+                &format!("http://LOCALHOST:{}/", port),
+                token,
+                Some(hmac),
+                Duration::from_millis(1000),
+            )
+            .expect_err("subsequent 503 must fail closed");
+        assert_eq!(degraded_err.code, "RUNTIME_UNHEALTHY");
+        assert!(mgr.state.lock().expect("lock").is_none());
+
+        handle.join().expect("join ready/503 server");
     }
 }
