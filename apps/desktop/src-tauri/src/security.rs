@@ -191,6 +191,14 @@ pub fn validate_epoch(epoch: u64, field_name: &str) -> Result<u64, SecurityError
     Ok(epoch)
 }
 
+pub fn format_canonical_http_origin(host: &str, port: u16) -> String {
+    if port == 80 {
+        format!("http://{}", host)
+    } else {
+        format!("http://{}:{}", host, port)
+    }
+}
+
 pub fn parse_loopback_http_origin(raw: &str) -> Result<(String, u16), SecurityError> {
     let trimmed = raw.trim();
     if trimmed.is_empty()
@@ -207,7 +215,7 @@ pub fn parse_loopback_http_origin(raw: &str) -> Result<(String, u16), SecurityEr
     if without_slash.len() < 7 || !without_slash[..7].eq_ignore_ascii_case("http://") {
         return Err(SecurityError::new(
             "INVALID_BOUND_ORIGIN",
-            "Origin must use strict loopback http://127.0.0.1:<port> or http://localhost:<port>",
+            "Origin must use strict loopback http://127.0.0.1[:<port>] or http://localhost[:<port>]",
         ));
     }
 
@@ -223,12 +231,10 @@ pub fn parse_loopback_http_origin(raw: &str) -> Result<(String, u16), SecurityEr
         ));
     }
 
-    let (host_raw, port_str) = authority.split_once(':').ok_or_else(|| {
-        SecurityError::new(
-            "INVALID_BOUND_ORIGIN",
-            "Origin must include an explicit loopback port (http://127.0.0.1:<port> or http://localhost:<port>)",
-        )
-    })?;
+    let (host_raw, port_opt) = match authority.split_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (authority, None),
+    };
 
     let host = if host_raw == "127.0.0.1" {
         "127.0.0.1".to_string()
@@ -244,24 +250,30 @@ pub fn parse_loopback_http_origin(raw: &str) -> Result<(String, u16), SecurityEr
         ));
     };
 
-    if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(SecurityError::new(
-            "INVALID_BOUND_ORIGIN",
-            format!("Invalid loopback port '{}'", port_str),
-        ));
-    }
-    let port: u16 = port_str.parse().map_err(|_| {
-        SecurityError::new(
-            "INVALID_BOUND_ORIGIN",
-            format!("Loopback port '{}' is out of u16 range", port_str),
-        )
-    })?;
-    if port == 0 {
-        return Err(SecurityError::new(
-            "INVALID_BOUND_ORIGIN",
-            "Loopback origin port must be >= 1",
-        ));
-    }
+    let port = match port_opt {
+        None => 80u16,
+        Some(port_str) => {
+            if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(SecurityError::new(
+                    "INVALID_BOUND_ORIGIN",
+                    format!("Invalid loopback port '{}'", port_str),
+                ));
+            }
+            let parsed: u16 = port_str.parse().map_err(|_| {
+                SecurityError::new(
+                    "INVALID_BOUND_ORIGIN",
+                    format!("Loopback port '{}' is out of u16 range", port_str),
+                )
+            })?;
+            if parsed == 0 {
+                return Err(SecurityError::new(
+                    "INVALID_BOUND_ORIGIN",
+                    "Loopback origin port must be >= 1",
+                ));
+            }
+            parsed
+        }
+    };
 
     Ok((host, port))
 }
@@ -275,7 +287,7 @@ pub fn validate_bound_origin(bound_origin: Option<&str>) -> Result<Option<String
         return Ok(None);
     }
     let (host, port) = parse_loopback_http_origin(trimmed)?;
-    Ok(Some(format!("http://{}:{}", host, port)))
+    Ok(Some(format_canonical_http_origin(&host, port)))
 }
 
 pub fn validate_window_label(label: &str) -> Result<(), SecurityError> {
@@ -321,7 +333,9 @@ pub fn validate_origin_url(url: &str, allow_dev_loopback: bool) -> Result<(), Se
 
     let is_tauri_origin = matches_origin_boundary(trimmed, "tauri://localhost")
         || matches_origin_boundary(trimmed, "http://tauri.localhost")
-        || matches_origin_boundary(trimmed, "https://tauri.localhost");
+        || matches_origin_boundary(trimmed, "http://tauri.localhost:80")
+        || matches_origin_boundary(trimmed, "https://tauri.localhost")
+        || matches_origin_boundary(trimmed, "https://tauri.localhost:443");
 
     let is_dev_origin = allow_dev_loopback
         && (matches_origin_boundary(trimmed, "http://127.0.0.1:1420")
@@ -1459,6 +1473,22 @@ mod tests {
         );
 
         assert_eq!(
+            validate_bound_origin(Some("http://127.0.0.1")).expect("default port 80 bare"),
+            Some("http://127.0.0.1".to_string())
+        );
+        assert_eq!(
+            validate_bound_origin(Some("http://127.0.0.1:80")).expect("explicit port 80"),
+            Some("http://127.0.0.1".to_string())
+        );
+        assert_eq!(
+            validate_bound_origin(Some("http://LOCALHOST:80/")).expect("mixed-case localhost port 80"),
+            Some("http://localhost".to_string())
+        );
+        assert_eq!(
+            validate_bound_origin(Some("http://127.0.0.1:4312/")).expect("non-default port"),
+            Some("http://127.0.0.1:4312".to_string())
+        );
+        assert_eq!(
             validate_bound_origin(Some("http://LOCALHOST:19630/")).expect("mixed-case localhost"),
             Some("http://localhost:19630".to_string())
         );
@@ -1468,8 +1498,11 @@ mod tests {
         );
         for bad_bound in [
             "http://127.0.0.1.evil.com:3000",
+            "http://127.0.0.1.evil.com",
             "http://localhost.evil.com:3000",
+            "http://localhost.evil.com",
             "http://127.0.0.1@evil.com:3000",
+            "http://127.0.0.1:",
             "https://evil.example.com",
             "https://127.0.0.1:3000",
             "http://127.0.0.1:0",
@@ -1495,6 +1528,47 @@ mod tests {
                 .code,
             "UNAUTHORIZED_COMMAND"
         );
+    }
+
+    #[test]
+    fn test_f04_save_and_reopen_default_port_80_canonical_origin_parity() {
+        let dir = TempDir::new().expect("tempdir");
+        let exports = dir.path().join("exports");
+        let content = "# F04 HTTP :80 canonical origin parity\n";
+        let sha = compute_sha256_hex(content.as_bytes());
+
+        let cases = [
+            ("parity-bare-ip.md", "http://127.0.0.1", "http://127.0.0.1"),
+            ("parity-port80-ip.md", "http://127.0.0.1:80", "http://127.0.0.1"),
+            ("parity-port80-localhost.md", "http://LOCALHOST:80/", "http://localhost"),
+            ("parity-port4312.md", "http://127.0.0.1:4312/", "http://127.0.0.1:4312"),
+        ];
+
+        for (filename, input_origin, expected_canonical) in cases {
+            let saved = save_verified_artifact_in_dir(
+                &exports,
+                filename,
+                content,
+                &sha,
+                TEST_ARTIFACT_ID,
+                TEST_RELEASE_ID,
+                2,
+                TEST_RECEIPT_ID,
+                Some(input_origin),
+            )
+            .expect("save should succeed for canonical loopback origin");
+            assert_eq!(saved.bound_origin.as_deref(), Some(expected_canonical));
+
+            let reopened = reopen_and_verify_artifact_in_dir(
+                &exports,
+                filename,
+                2,
+                Some(TEST_ARTIFACT_ID),
+                Some(&sha),
+            )
+            .expect("reopen should preserve canonical bound_origin");
+            assert_eq!(reopened.bound_origin.as_deref(), Some(expected_canonical));
+        }
     }
 
     #[test]

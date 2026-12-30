@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  clearPreviewArtifactVaultForTest,
+  computeSha256Hex,
   confirmHumanAction,
   getPlane1Bootstrap,
   inspectCapabilities,
@@ -49,11 +51,13 @@ describe('Native Tauri 2 __TAURI_INTERNALS__ WebView bridge & fail-closed gate t
 
   beforeEach(() => {
     restoreWindow = null;
+    clearPreviewArtifactVaultForTest();
   });
 
   afterEach(() => {
     restoreWindow?.();
     restoreWindow = null;
+    clearPreviewArtifactVaultForTest();
     vi.restoreAllMocks();
   });
 
@@ -92,7 +96,23 @@ describe('Native Tauri 2 __TAURI_INTERNALS__ WebView bridge & fail-closed gate t
     }
   });
 
-  it('normalizes mixed-case LOCALHOST and rejects credentials, port 0, non-root paths, IPv6, and non-loopback hosts', () => {
+  it('normalizes mixed-case LOCALHOST and HTTP default port :80 identically to Rust while rejecting credentials, port 0, empty port, non-root paths, IPv6, and non-loopback hosts', async () => {
+    expect(validateBackendUrl('http://127.0.0.1')).toEqual({
+      ok: true,
+      normalized: 'http://127.0.0.1',
+    });
+    expect(validateBackendUrl('http://127.0.0.1:80')).toEqual({
+      ok: true,
+      normalized: 'http://127.0.0.1',
+    });
+    expect(validateBackendUrl('http://LOCALHOST:80/')).toEqual({
+      ok: true,
+      normalized: 'http://localhost',
+    });
+    expect(validateBackendUrl('http://127.0.0.1:4312/')).toEqual({
+      ok: true,
+      normalized: 'http://127.0.0.1:4312',
+    });
     expect(validateBackendUrl('http://LOCALHOST:19630/')).toEqual({
       ok: true,
       normalized: 'http://localhost:19630',
@@ -102,11 +122,35 @@ describe('Native Tauri 2 __TAURI_INTERNALS__ WebView bridge & fail-closed gate t
       normalized: 'http://127.0.0.1:19631',
     });
 
+    // F04 preview save/reopen parity: boundOrigin normalizes :80 identically to canonical RFC/WHATWG origin
+    const body = 'f04 default port 80 canonical origin parity payload';
+    const digest = await computeSha256Hex(body);
+    const savedDefaultPort = await saveVerifiedArtifact({
+      filename: 'f04-port80-parity.md',
+      content: body,
+      expectedSha256: digest,
+      artifactId: 'art_port80_parity_001',
+      releaseId: 'rel_port80_parity_001',
+      originalReleaseEpoch: 1,
+      serverReleaseReceiptId: 'rcpt_port80_parity_001',
+      boundOrigin: 'http://LOCALHOST:80/',
+    });
+    expect(savedDefaultPort.bound_origin).toBe('http://localhost');
+    const reopenedDefaultPort = await reopenAndVerifyArtifact({
+      filename: 'f04-port80-parity.md',
+      currentReleaseEpoch: 1,
+      expectedArtifactId: 'art_port80_parity_001',
+      expectedSha256: digest,
+    });
+    expect(reopenedDefaultPort.bound_origin).toBe('http://localhost');
+
     const rejected = [
       'http://user:pass@127.0.0.1:19630',
       'http://user@localhost:19630',
       'http://127.0.0.1:0',
       'http://localhost:0/',
+      'http://127.0.0.1:',
+      'http://localhost:/',
       'http://127.0.0.1:19630/evil',
       'http://127.0.0.1:19630/?x=1',
       'http://127.0.0.1:19630/#frag',

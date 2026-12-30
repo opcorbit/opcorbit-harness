@@ -1428,27 +1428,19 @@ mod tests {
         assert!(!alive, "child process {} must be terminated cleanly", pid);
     }
 
-    fn next_isolated_test_port() -> u16 {
-        use std::sync::atomic::{AtomicU16, Ordering};
-        static NEXT_PORT: AtomicU16 = AtomicU16::new(19630);
-        let offset = NEXT_PORT.fetch_add(1, Ordering::SeqCst);
-        let port = 19630 + ((offset - 19630) % 10);
-        assert!((19630..=19639).contains(&port));
-        port
+    fn bind_ephemeral_loopback_listener() -> (std::net::TcpListener, u16) {
+        let listener =
+            std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind OS ephemeral loopback port");
+        let port = listener
+            .local_addr()
+            .expect("read OS-assigned local_addr")
+            .port();
+        assert!(port > 0);
+        (listener, port)
     }
 
-    fn bind_isolated_loopback_port_in_range() -> (std::net::TcpListener, u16) {
-        for _ in 0..10 {
-            let port = next_isolated_test_port();
-            if let Ok(listener) = std::net::TcpListener::bind(("127.0.0.1", port)) {
-                return (listener, port);
-            }
-        }
-        panic!("No free loopback port available in isolated range 19630..=19639");
-    }
-
-    fn find_unbound_loopback_port_in_range() -> u16 {
-        let (listener, port) = bind_isolated_loopback_port_in_range();
+    fn allocate_closed_ephemeral_port() -> u16 {
+        let (listener, port) = bind_ephemeral_loopback_listener();
         drop(listener);
         port
     }
@@ -1456,7 +1448,7 @@ mod tests {
     fn spawn_scripted_http_server(
         responses: Vec<String>,
     ) -> (u16, mpsc::Receiver<String>, thread::JoinHandle<()>) {
-        let (listener, port) = bind_isolated_loopback_port_in_range();
+        let (listener, port) = bind_ephemeral_loopback_listener();
         let (req_tx, req_rx) = mpsc::channel::<String>();
         let handle = thread::spawn(move || {
             for response in responses {
@@ -1479,8 +1471,8 @@ mod tests {
         let token = "p1tok_test_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         let hmac = "p1hcsec_test_1111111111111111111111111111111111111111";
 
-        // 1. Unreachable loopback port in 19630..=19639 -> RUNTIME_UNREACHABLE, state stays None
-        let closed_port = find_unbound_loopback_port_in_range();
+        // 1. Unreachable OS-assigned ephemeral loopback port -> RUNTIME_UNREACHABLE, state stays None
+        let closed_port = allocate_closed_ephemeral_port();
         let mgr = Plane1RuntimeManager::new();
         let unreachable_err = mgr
             .ensure_external_started_with_timeout(
@@ -1549,52 +1541,91 @@ mod tests {
     }
 
     #[test]
-    fn test_runtime_health_gate_accepts_valid_ready_and_chunked_then_fails_closed_on_subsequent_503() {
+    fn test_cached_external_runtime_reuse_reprobes_healthy_then_fails_closed_on_503_and_closed_port()
+    {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
         let token = "p1tok_test_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
         let hmac = "p1hcsec_test_2222222222222222222222222222222222222222";
-        let ready_json = r#"{"ok":true,"plane":"plane1","executionMode":"byos_internal_self_use"}"#;
-        let chunked_ready = format!(
+        let ready_byos = r#"{"ok":true,"plane":"plane1","executionMode":"byos_internal_self_use"}"#;
+        let chunked_ready_byos = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{}\r\n0\r\n\r\n",
-            ready_json.len(),
-            ready_json
+            ready_byos.len(),
+            ready_byos
+        );
+        let ready_byok = r#"{"ok":true,"plane":"plane1","executionMode":"byok"}"#;
+        let healthy_reuse_byok = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            ready_byok.len(),
+            ready_byok
         );
         let degraded_503 =
             "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: 12\r\nConnection: close\r\n\r\n{\"ok\":false}"
                 .to_string();
 
-        let (port, rx, handle) = spawn_scripted_http_server(vec![chunked_ready, degraded_503]);
+        let (port, rx, handle) =
+            spawn_scripted_http_server(vec![chunked_ready_byos, healthy_reuse_byok, degraded_503]);
         let mgr = Plane1RuntimeManager::new();
 
-        // Mixed-case LOCALHOST with trailing slash normalizes cleanly on valid chunked ready response
-        let bootstrap = mgr
+        // 1. Initial external start populates cached ActiveRuntime (child: None)
+        let initial = mgr
             .ensure_external_started_with_timeout(
                 &format!("http://LOCALHOST:{}/", port),
                 token,
                 Some(hmac),
                 Duration::from_millis(1000),
             )
-            .expect("valid ready runtime should succeed");
-        assert_eq!(bootstrap.api_base_url, format!("http://localhost:{}", port));
-        assert_eq!(bootstrap.session_token, token);
-        assert_eq!(bootstrap.execution_mode, "byos_internal_self_use");
-        let serialized = serde_json::to_string(&bootstrap).expect("serialize");
+            .expect("initial external start should succeed");
+        assert_eq!(initial.api_base_url, format!("http://localhost:{}", port));
+        assert_eq!(initial.session_token, token);
+        assert_eq!(initial.execution_mode, "byos_internal_self_use");
+        let serialized = serde_json::to_string(&initial).expect("serialize");
         assert!(!serialized.contains(hmac));
-
         let first_req = rx.recv_timeout(Duration::from_secs(1)).expect("first req");
         assert!(first_req.contains(&format!("x-opcorbit-session-token: {}", token)));
 
-        // Subsequent degradation to HTTP 503 clears cached runtime and fails closed
-        let degraded_err = mgr
-            .ensure_external_started_with_timeout(
-                &format!("http://LOCALHOST:{}/", port),
-                token,
-                Some(hmac),
-                Duration::from_millis(1000),
-            )
-            .expect_err("subsequent 503 must fail closed");
-        assert_eq!(degraded_err.code, "RUNTIME_UNHEALTHY");
-        assert!(mgr.state.lock().expect("lock").is_none());
+        // 2. Real cached external reuse path via ensure_started(): re-probes health and updates execution_mode cleanly
+        let reused = mgr
+            .ensure_started(tmp.path())
+            .expect("healthy cached external runtime reuse via ensure_started should succeed");
+        assert_eq!(reused.api_base_url, format!("http://localhost:{}", port));
+        assert_eq!(reused.session_token, token);
+        assert_eq!(reused.execution_mode, "byok");
+        assert!(!serde_json::to_string(&reused).expect("serialize").contains(hmac));
+        let second_req = rx.recv_timeout(Duration::from_secs(1)).expect("second req");
+        assert!(second_req.starts_with("GET /api/plane1/health HTTP/1.1"));
+        assert!(second_req.contains(&format!("x-opcorbit-session-token: {}", token)));
 
-        handle.join().expect("join ready/503 server");
+        // 3. Cached external runtime degrades to HTTP 503 -> ensure_started() fails closed and clears cache
+        let err_503 = mgr
+            .ensure_started(tmp.path())
+            .expect_err("cached external runtime returning 503 must fail closed");
+        assert_eq!(err_503.code, "RUNTIME_UNHEALTHY");
+        assert!(mgr.state.lock().expect("lock").is_none());
+        let third_req = rx.recv_timeout(Duration::from_secs(1)).expect("third req");
+        assert!(third_req.starts_with("GET /api/plane1/health HTTP/1.1"));
+        handle.join().expect("join ready/reuse/503 server");
+
+        // 4. Cached external runtime closes/becomes unreachable -> ensure_started() fails closed and clears cache
+        let one_shot_ready = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            ready_byos.len(),
+            ready_byos
+        );
+        let (closed_port, _rx2, one_shot_handle) =
+            spawn_scripted_http_server(vec![one_shot_ready]);
+        mgr.ensure_external_started_with_timeout(
+            &format!("http://127.0.0.1:{}", closed_port),
+            token,
+            Some(hmac),
+            Duration::from_millis(1000),
+        )
+        .expect("one-shot start should succeed");
+        one_shot_handle.join().expect("mock server closes and drops listener");
+
+        let err_closed = mgr
+            .ensure_started(tmp.path())
+            .expect_err("cached external runtime on closed port must fail closed");
+        assert_eq!(err_closed.code, "RUNTIME_UNREACHABLE");
+        assert!(mgr.state.lock().expect("lock").is_none());
     }
 }

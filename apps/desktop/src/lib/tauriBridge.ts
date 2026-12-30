@@ -131,7 +131,16 @@ export function validateBackendUrl(
   rawUrl: string,
 ): { ok: true; normalized: string } | { ok: false; reason: string } {
   try {
-    const parsed = new URL(rawUrl.trim());
+    const trimmed = rawUrl.trim();
+    const withoutSlash = trimmed.endsWith('/') ? trimmed.slice(0, -1) : trimmed;
+    if (withoutSlash.endsWith(':')) {
+      return {
+        ok: false,
+        reason:
+          '后端 URL 端口不能为空，请填写合法的本机回环 http://127.0.0.1[:<port>] 或 http://localhost[:<port>] 地址',
+      };
+    }
+    const parsed = new URL(trimmed);
     const host = parsed.hostname.toLowerCase();
     const isLoopback = host === '127.0.0.1' || host === 'localhost';
     const hasEmbeddedCredentials =
@@ -395,15 +404,17 @@ export async function saveVerifiedArtifact(
       message: `Pre-save SHA-256 mismatch: expected ${input.expectedSha256}, got ${actual}`,
     } satisfies SecurityCommandError;
   }
-  const normalizedOrigin = input.boundOrigin?.trim() || null;
-  if (normalizedOrigin) {
-    const check = validateBackendUrl(normalizedOrigin);
+  const rawOrigin = input.boundOrigin?.trim() || null;
+  let canonicalOrigin: string | null = null;
+  if (rawOrigin) {
+    const check = validateBackendUrl(rawOrigin);
     if (!check.ok) {
       throw {
         code: 'INVALID_BOUND_ORIGIN',
         message: check.reason,
       } satisfies SecurityCommandError;
     }
+    canonicalOrigin = check.normalized;
   }
 
   const binding: PreviewArtifactBinding = {
@@ -412,7 +423,7 @@ export async function saveVerifiedArtifact(
     release_id: input.releaseId.trim(),
     original_release_epoch: input.originalReleaseEpoch,
     server_release_receipt_id: input.serverReleaseReceiptId.trim(),
-    bound_origin: normalizedOrigin,
+    bound_origin: canonicalOrigin,
     sha256: actual,
     byte_length: rawBytes.byteLength,
   };
