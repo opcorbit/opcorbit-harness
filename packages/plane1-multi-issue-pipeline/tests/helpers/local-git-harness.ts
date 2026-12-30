@@ -72,6 +72,7 @@ export async function sourceTreeChangedPaths(cwd: string): Promise<string[]> {
 export class LocalReviewWip implements ReviewWipProvider {
   readonly opened: Array<Pick<ReviewCandidate, 'branchName' | 'candidateSha'> & { id: string }> = [];
   private readonly pending = new Set<string>();
+  private nextId = 0;
 
   constructor(private readonly limit = true) {}
 
@@ -81,7 +82,7 @@ export class LocalReviewWip implements ReviewWipProvider {
 
   async publishCandidate(candidate: ReviewCandidate): Promise<string> {
     candidate.signal.throwIfAborted();
-    const id = `local-review-${this.opened.length + 1}`;
+    const id = `local-review-${++this.nextId}`;
     const actual = (await git(candidate.worktreePath, ['rev-parse', 'HEAD'])).trim();
     if (actual !== candidate.candidateSha) throw new Error('Review branch did not point to guarded commit');
     this.opened.push({ id, branchName: candidate.branchName, candidateSha: actual });
