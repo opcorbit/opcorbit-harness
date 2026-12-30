@@ -314,7 +314,7 @@ function buildDummyReleaseRecord(): ManagedReleaseRecord {
       smeSeparationOfDuties: sod,
       status: 'active',
       issuedAt: '2026-12-27T00:00:00.000Z',
-      expiresAt: '2026-12-30T00:00:00.000Z',
+      expiresAt: '2099-12-31T00:00:00.000Z',
       invalidatedAt: null,
     },
     version: 1,
