@@ -197,6 +197,8 @@ const DEFAULT_DESKTOP_ORIGINS: readonly string[] = Object.freeze([
   'http://tauri.localhost',
 ]);
 
+const AUTOMATION_DAEMON_PACKAGE = '@opcorbit/plane1-automation-daemon';
+
 const WIRED_PACKAGES: readonly string[] = Object.freeze([
   '@opcorbit/plane1-byos-drivers',
   '@opcorbit/plane1-runtime-guard',
@@ -204,9 +206,13 @@ const WIRED_PACKAGES: readonly string[] = Object.freeze([
   '@opcorbit/plane1-browser-ops',
   '@opcorbit/plane1-cockpit-ui',
   '@opcorbit/plane1-isolation-and-bots',
-  '@opcorbit/plane1-automation-daemon',
+  AUTOMATION_DAEMON_PACKAGE,
   '@opcorbit/plane1-remote-and-push',
 ]);
+
+const ISOLATED_WIRED_PACKAGES: readonly string[] = Object.freeze(
+  WIRED_PACKAGES.filter((pkg) => pkg !== AUTOMATION_DAEMON_PACKAGE),
+);
 
 const DEFAULT_ENGINES: readonly EngineOption[] = Object.freeze([
   {
@@ -1933,7 +1939,7 @@ export class Plane1RuntimeServer {
       activeRunCount: this.activeRunAbortControllers.size,
       uptimeMs: Date.now() - this.startedAtMs,
       serverTime: new Date().toISOString(),
-      packagesWired: WIRED_PACKAGES,
+      packagesWired: this.ip01 ? ISOLATED_WIRED_PACKAGES : WIRED_PACKAGES,
     };
     this.sendJson(res, 200, payload);
   }
