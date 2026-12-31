@@ -3,8 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  *
  * UI Copy Guard Contract (Role I Exclusive · Pure Types & Pure Functions).
- * Anchored to Six-Platform Design Constitution v0.2 §3.3, Zane `e3677` approvals,
- * and Feature Center v0.3 copy hygiene rules.
+ * Anchored to the WB1230 authoritative UI baseline copy hygiene rules.
  */
 
 import { z } from 'zod';
@@ -46,7 +45,6 @@ export const AUTHORITATIVE_UI_LABELS = {
   permissionConfirm: '确认',
   permissionDeny: '禁用',
   addSystem: '+ 添加系统',
-  fifthNavigationSlot: '功能中心',
   verificationDetailsDisclosure: '核验详情',
   roleNames: AUTHORITATIVE_CHINESE_ROLE_NAMES,
 } as const;
@@ -177,7 +175,7 @@ export function validatePermissionSegmentLabel(
 }
 
 /**
- * Inspects rendered UI copy against Constitution v0.2 §3.3 hygiene redlines.
+ * Inspects rendered UI copy against WB1230 UI copy hygiene redlines.
  * - Preserves mandatory compliance notices (BYOS internal self-use & demo-mode banners).
  * - Blocks engineering jargon across all primary surfaces.
  * - Blocks bare 64-hex digests and raw JSON/protocol identifiers on `main_card` and `approval_drawer`;
