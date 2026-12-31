@@ -6,10 +6,15 @@
 import { z } from 'zod';
 import { type BrowserOpsEngine } from './engine.ts';
 import {
+  type BrowserPrimitiveName,
   ClickInputSchema,
   CloseSessionInputSchema,
+  CreateProfileInputSchema,
+  DeleteProfileInputSchema,
   FillInputSchema,
+  ListProfilesInputSchema,
   OpenUrlInputSchema,
+  OpenWithProfileInputSchema,
   PreviewStateInputSchema,
   ScreenshotFullPageInputSchema,
   ScreenshotViewportInputSchema,
@@ -28,13 +33,19 @@ export type BrowserOpsToolName =
   | 'browser_screenshot_viewport'
   | 'browser_screenshot_full_page'
   | 'browser_preview_state'
-  | 'browser_close_session';
+  | 'browser_close_session'
+  | 'browser_create_profile'
+  | 'browser_list_profiles'
+  | 'browser_delete_profile'
+  | 'browser_open_with_profile';
 
 export interface JsonSchemaProperty {
   type: 'string' | 'number' | 'integer' | 'boolean' | 'object' | 'array';
   description: string;
   enum?: readonly string[];
   pattern?: string;
+  minLength?: number;
+  maxLength?: number;
   minimum?: number;
   maximum?: number;
   properties?: Record<string, JsonSchemaProperty>;
@@ -44,17 +55,7 @@ export interface JsonSchemaProperty {
 
 export interface BrowserOpsToolDefinition {
   name: BrowserOpsToolName;
-  primitive:
-    | 'openUrl'
-    | 'click'
-    | 'fill'
-    | 'type'
-    | 'waitFor'
-    | 'snapshot'
-    | 'screenshotViewport'
-    | 'screenshotFullPage'
-    | 'previewState'
-    | 'closeSession';
+  primitive: BrowserPrimitiveName;
   description: string;
   riskHint: 'read_only' | 'reversible' | 'guarded_irreversible';
   inputSchema: {
@@ -64,6 +65,23 @@ export interface BrowserOpsToolDefinition {
     additionalProperties: false;
   };
 }
+
+const PROFILE_ID_JSON_SCHEMA: JsonSchemaProperty = {
+  type: 'string',
+  minLength: 1,
+  maxLength: 64,
+  pattern: '^(?!(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$)[a-z0-9][a-z0-9_-]{0,63}$',
+  description:
+    'Isolated persistent profile identifier (1-64 lowercase alphanumeric, underscore, or hyphen chars; no path separators or reserved device names).',
+};
+
+const SESSION_ID_JSON_SCHEMA: JsonSchemaProperty = {
+  type: 'string',
+  minLength: 1,
+  maxLength: 128,
+  pattern: '^[a-zA-Z0-9._-]+$',
+  description: 'Unique identifier for the browser session.',
+};
 
 const HUMAN_CONFIRMATION_RECEIPT_BASE_PROPERTIES: Record<
   string,
@@ -130,6 +148,10 @@ export const BROWSER_OPS_TOOL_SCHEMAS = {
   browser_screenshot_full_page: ScreenshotFullPageInputSchema,
   browser_preview_state: PreviewStateInputSchema,
   browser_close_session: CloseSessionInputSchema,
+  browser_create_profile: CreateProfileInputSchema,
+  browser_list_profiles: ListProfilesInputSchema,
+  browser_delete_profile: DeleteProfileInputSchema,
+  browser_open_with_profile: OpenWithProfileInputSchema,
 } as const;
 
 export const BROWSER_OPS_TOOL_DEFINITIONS: readonly BrowserOpsToolDefinition[] = [
@@ -405,6 +427,117 @@ export const BROWSER_OPS_TOOL_DEFINITIONS: readonly BrowserOpsToolDefinition[] =
       additionalProperties: false,
     },
   },
+  {
+    name: 'browser_create_profile',
+    primitive: 'createProfile',
+    description:
+      'Create an isolated persistent browser profile directory (0700) with atomic metadata for storing per-tenant login sessions without cross-profile leakage.',
+    riskHint: 'reversible',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        profileId: PROFILE_ID_JSON_SCHEMA,
+        label: {
+          type: 'string',
+          minLength: 1,
+          maxLength: 120,
+          description: 'Optional human-readable display label for the profile.',
+        },
+        tenantId: {
+          type: 'string',
+          minLength: 1,
+          maxLength: 128,
+          description: 'Optional tenant identifier metadata bound to this profile.',
+        },
+      },
+      required: ['profileId'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'browser_list_profiles',
+    primitive: 'listProfiles',
+    description:
+      'List isolated persistent browser profiles on disk, optionally filtered by tenantId. Skips symlinks and invalid entries.',
+    riskHint: 'read_only',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        tenantId: {
+          type: 'string',
+          minLength: 1,
+          maxLength: 128,
+          description: 'Optional exact tenantId filter.',
+        },
+      },
+      required: [],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'browser_delete_profile',
+    primitive: 'deleteProfile',
+    description:
+      'Acquire exclusive profile lock, verify symlink and live browser fences, and permanently remove an idle persistent browser profile directory.',
+    riskHint: 'guarded_irreversible',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        profileId: PROFILE_ID_JSON_SCHEMA,
+      },
+      required: ['profileId'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'browser_open_with_profile',
+    primitive: 'openWithProfile',
+    description:
+      'Launch a persistent Chromium session bound to an isolated profile under exclusive lock, enforcing Browser-level CDP 3xx SSRF guard, popup guard, and CAPTCHA pause.',
+    riskHint: 'reversible',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        sessionId: SESSION_ID_JSON_SCHEMA,
+        profileId: PROFILE_ID_JSON_SCHEMA,
+        url: {
+          type: 'string',
+          minLength: 1,
+          maxLength: 2048,
+          description: 'Optional allowlisted HTTP/HTTPS URL to navigate to immediately after opening the profile.',
+        },
+        createIfMissing: {
+          type: 'boolean',
+          description: 'Create the profile automatically if it does not yet exist (defaults to false).',
+        },
+        label: {
+          type: 'string',
+          minLength: 1,
+          maxLength: 120,
+          description: 'Optional display label used when createIfMissing=true.',
+        },
+        tenantId: {
+          type: 'string',
+          minLength: 1,
+          maxLength: 128,
+          description: 'Optional tenantId metadata used when createIfMissing=true.',
+        },
+        waitUntil: {
+          type: 'string',
+          enum: ['load', 'domcontentloaded', 'networkidle', 'commit'],
+          description: 'Navigation readiness event to wait for (defaults to domcontentloaded).',
+        },
+        timeoutMs: {
+          type: 'integer',
+          minimum: 100,
+          maximum: 60000,
+          description: 'Optional navigation timeout in milliseconds.',
+        },
+      },
+      required: ['sessionId', 'profileId'],
+      additionalProperties: false,
+    },
+  },
 ] as const;
 
 export function getBrowserOpsToolDefinitions(): readonly BrowserOpsToolDefinition[] {
@@ -449,6 +582,16 @@ export function createBrowserOpsToolExecutor(engine: BrowserOpsEngine) {
         return engine.previewState(validateBrowserOpsToolArgs('browser_preview_state', args));
       case 'browser_close_session':
         return engine.closeSession(validateBrowserOpsToolArgs('browser_close_session', args));
+      case 'browser_create_profile':
+        return engine.createProfile(validateBrowserOpsToolArgs('browser_create_profile', args));
+      case 'browser_list_profiles':
+        return engine.listProfiles(validateBrowserOpsToolArgs('browser_list_profiles', args));
+      case 'browser_delete_profile':
+        return engine.deleteProfile(validateBrowserOpsToolArgs('browser_delete_profile', args));
+      case 'browser_open_with_profile':
+        return engine.openWithProfile(
+          validateBrowserOpsToolArgs('browser_open_with_profile', args),
+        );
       default: {
         const exhaustive: never = toolName;
         throw new Error(`Unsupported browser ops tool: ${String(exhaustive)}`);

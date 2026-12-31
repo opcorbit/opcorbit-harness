@@ -18,6 +18,10 @@ export const BrowserPrimitiveNameSchema = z.enum([
   'screenshotFullPage',
   'previewState',
   'closeSession',
+  'createProfile',
+  'listProfiles',
+  'deleteProfile',
+  'openWithProfile',
 ]);
 export type BrowserPrimitiveName = z.infer<typeof BrowserPrimitiveNameSchema>;
 
@@ -297,7 +301,8 @@ export interface OpenUrlSuccessResult {
 export type OpenUrlResult =
   | OpenUrlSuccessResult
   | PolicyBlockedResult
-  | CaptchaHumanTakeoverResult;
+  | CaptchaHumanTakeoverResult
+  | ProfileErrorResult;
 
 export interface ClickSuccessResult {
   ok: true;
@@ -518,7 +523,7 @@ export interface ProfileErrorResult {
   profileId?: string;
   sessionId?: string;
   traceId?: string;
-  action?: 'createProfile' | 'listProfiles' | 'deleteProfile' | 'openWithProfile';
+  action?: BrowserPrimitiveName;
 }
 
 export interface ProfileMetadata {
