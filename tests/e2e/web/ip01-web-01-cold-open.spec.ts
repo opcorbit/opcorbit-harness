@@ -17,6 +17,8 @@ import {
   IP01_AUDIT_FILE, reconcileIp01HostAudit, type Ip01AuditEvent,
   type Ip01HostAuditExpectation, type Ip01IndependentCallTrace,
 } from '../../../packages/plane1-cockpit-runtime/src/ip01-host-audit';
+import { ConversationService } from '../../../src/domain/conversations/service';
+import { pgUpsertConversation } from '../../../src/storage/core-state-pg';
 
 const dbUrl = process.env.OPCORBIT_WEB01_TEST_DATABASE_URL;
 const repo = path.resolve(__dirname, '../../..');
@@ -760,6 +762,121 @@ process.once('SIGTERM', () => {
     expect(await rawGet(port, '/cockpit', { 'x-forwarded-host': `non-loopback.invalid:${port}` })).toBe(404);
     expect(await rawGet(port, `${api}health`, { host: `non-loopback.invalid:${port}` })).toBe(403);
     expect(await rawGet(port, `${api}health`, { 'sec-fetch-site': 'cross-site' })).toBe(403);
+  });
+
+  test('PR #16 R2 P1-1..P1-4: IP01 offline fail-closed, actorId binding, A->B->A zero ghost draft, 401/403 wipe, and historical conversation preservation', async ({ page }) => {
+    const convService = new ConversationService();
+    const convA = convService.createConversation({
+      tenantId: tenant, actorId: owner, projectId: project, botId: 'bot_cos',
+      title: 'Historical Conversation A', selectedModelId: 'offline-stub',
+      policyEpoch: 1, controlEpoch: 1,
+    }).thread;
+    const convB = convService.createConversation({
+      tenantId: tenant, actorId: owner, projectId: project, botId: 'bot_cos',
+      title: 'Latest Conversation B', selectedModelId: 'offline-stub',
+      policyEpoch: 1, controlEpoch: 1,
+    }).thread;
+    const msgAId = `msg-a-${randomUUID()}`;
+    const msgBId = `msg-b-${randomUUID()}`;
+    const threadA = {
+      ...convA,
+      createdAt: '2026-12-30T01:00:00.000Z',
+      updatedAt: '2026-12-30T01:00:00.000Z',
+      messages: [{
+        messageId: msgAId, role: 'user' as const,
+        content: 'Historical Marker Alpha', modelId: 'offline-stub',
+        createdAt: '2026-12-30T01:00:00.000Z', receipt: null,
+      }],
+    };
+    const threadB = {
+      ...convB,
+      createdAt: '2026-12-30T02:00:00.000Z',
+      updatedAt: '2026-12-30T02:00:00.000Z',
+      messages: [{
+        messageId: msgBId, role: 'user' as const,
+        content: 'Latest Marker Beta', modelId: 'offline-stub',
+        createdAt: '2026-12-30T02:00:00.000Z', receipt: null,
+      }],
+    };
+    await pgUpsertConversation(app, { thread: threadA, switchHistory: [], leafReceipts: [] }, { isCreate: true });
+    await pgUpsertConversation(app, { thread: threadB, switchHistory: [], leafReceipts: [] }, { isCreate: true });
+
+    const selectSessionViaPalette = async (title: string) => {
+      await page.getByTestId('open-command-palette-btn').click();
+      const palette = page.getByTestId('command-palette');
+      await expect(palette).toBeVisible();
+      await palette.getByText(title, { exact: true }).click();
+      await expect(palette).toHaveCount(0);
+    };
+
+    // Verify handshake returns real verified actorId (P1-2).
+    const initialHandshake = page.waitForResponse((res) => res.url().endsWith(`${api}ip01/handshake`));
+    await page.goto(`${web}/cockpit`);
+    expect(await (await initialHandshake).json()).toMatchObject({ role: 'owner', actorId: owner });
+    await expect(page.getByTestId('plane1-cockpit-shell')).toBeVisible();
+    await expect(page.getByTestId(`message-${msgBId}`)).toContainText('Latest Marker Beta');
+
+    // Select historical conversation A and enter draft text (P1-4).
+    await selectSessionViaPalette('Historical Conversation A');
+    await expect(page.getByTestId(`message-${msgAId}`)).toContainText('Historical Marker Alpha');
+    const composer = page.getByTestId('composer-textarea');
+    await composer.fill('historical conv A unsent draft');
+    await expect(composer).toHaveValue('historical conv A unsent draft');
+
+    // P1-1: Going offline must IMMEDIATELY unmount cockpit & composer within 500ms!
+    const offlineStart = Date.now();
+    await page.context().setOffline(true);
+    try {
+      await expect(page.getByTestId('plane1-cockpit-shell')).toHaveCount(0, { timeout: 500 });
+      await expect(page.getByTestId('composer-textarea')).toHaveCount(0, { timeout: 500 });
+      expect(Date.now() - offlineStart).toBeLessThan(500);
+    } finally {
+      await page.context().setOffline(false);
+    }
+
+    // P1-1 + P1-4: Coming back online reconnects, stays on historical conversation A (NOT B), and restores A's draft!
+    await expect(page.getByTestId('plane1-cockpit-shell')).toBeVisible();
+    await expect(page.getByTestId(`message-${msgAId}`)).toContainText('Historical Marker Alpha');
+    await expect(page.getByTestId('composer-textarea')).toHaveValue('historical conv A unsent draft');
+
+    // P1-2: Switching A -> B -> A must NEVER resurrect a ghost draft from A!
+    await selectSessionViaPalette('Latest Conversation B');
+    await expect(page.getByTestId(`message-${msgBId}`)).toContainText('Latest Marker Beta');
+    await expect(page.getByTestId('composer-textarea')).toHaveValue('');
+    await selectSessionViaPalette('Historical Conversation A');
+    await expect(page.getByTestId(`message-${msgAId}`)).toContainText('Historical Marker Alpha');
+    await expect(page.getByTestId('composer-textarea')).toHaveValue('');
+
+    // P1-2: Sending/clearing a message clears the snapshot so subsequent reconnect never resurrects sent text.
+    await page.getByTestId('composer-textarea').fill('sent text must not resurrect');
+    await page.getByTestId('composer-textarea').press('Enter');
+    await expect(page.getByTestId('composer-textarea')).toHaveValue('');
+    const afterSendReconnect = page.waitForResponse((res) => res.url().endsWith(`${api}ip01/handshake?reconnect=1`));
+    await page.evaluate(() => window.dispatchEvent(new Event('online')));
+    expect((await afterSendReconnect).status()).toBe(200);
+    await expect(page.getByTestId('plane1-cockpit-shell')).toBeVisible();
+    await expect(page.getByTestId('composer-textarea')).toHaveValue('');
+
+    // P1-3: Unconditional 401/403 draft wipe across health, empty-body handshake 403, and status-events 403!
+    for (const [faultName, routePattern] of [
+      ['health-403', `**${api}health*`],
+      ['handshake-empty-403', `**${api}ip01/handshake*`],
+      ['status-events-403', `**${api}ip01/status-events*`],
+    ] as const) {
+      await page.getByTestId('composer-textarea').fill(`draft-before-${faultName}`);
+      await expect(page.getByTestId('composer-textarea')).toHaveValue(`draft-before-${faultName}`);
+      await page.route(routePattern, (route) => route.fulfill({ status: 403, body: '' }));
+      try {
+        await page.evaluate(() => window.dispatchEvent(new Event('online')));
+        await expect(page.getByTestId('plane1-cockpit-shell')).toHaveCount(0);
+        await expect(page.getByRole('button', { name: '重试连接' })).toBeEnabled();
+      } finally {
+        await page.unroute(routePattern);
+      }
+      await page.getByRole('button', { name: '重试连接' }).click();
+      await expect(page.getByTestId('plane1-cockpit-shell')).toBeVisible();
+      await expect(page.getByTestId('composer-textarea')).toHaveValue('');
+    }
   });
 
   test('P1-03 live PostgreSQL lease loss immediately removes the writable cockpit', async ({ page }) => {

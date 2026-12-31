@@ -510,10 +510,17 @@ export function recordIp01DiagnosticProbe(host: Ip01Host, reconnect: boolean): s
   return attemptId;
 }
 
+export type Ip01RoleCheckResult =
+  | Ip01Role
+  | { readonly role: Ip01Role; readonly actorId: string }
+  | 'unverified'
+  | 'forbidden'
+  | 'unavailable';
+
 export async function checkIp01HostAccess(
   host: Ip01Host,
   reconnect: boolean,
-  verifyRole: () => Promise<Ip01Role | 'unverified' | 'forbidden' | 'unavailable'>,
+  verifyRole: () => Promise<Ip01RoleCheckResult>,
 ) {
   const attemptId = randomUUID();
   const unavailable = () => {
@@ -523,8 +530,12 @@ export async function checkIp01HostAccess(
   if (!host.recordEvent({ type: reconnect ? 'reconnect_checked' : 'cold_open_handshake' }, attemptId) ||
     host.status().state !== 'ready') return unavailable();
 
-  const role = await verifyRole().catch(() => 'unavailable');
+  const verified = await verifyRole().catch(() => 'unavailable' as const);
   if (host.status().state !== 'ready') return unavailable();
+  const role = typeof verified === 'object' ? verified.role : verified;
+  const actorId = typeof verified === 'object' && verified.actorId.trim().length > 0
+    ? verified.actorId.trim()
+    : undefined;
   if (role !== 'owner' && role !== 'reviewer') {
     if (!host.recordEvent({ type: 'role_rejected', reason: role }, attemptId)) return unavailable();
     return {
@@ -534,6 +545,8 @@ export async function checkIp01HostAccess(
   }
   if (!host.recordEvent({ type: 'role_verified', role }, attemptId)) return unavailable();
   return { status: 200, body: {
-    ok: true, role, canManage: role === 'owner', ip01: ip01HealthStatus(host), attemptId,
+    ok: true, role, canManage: role === 'owner',
+    ...(actorId ? { actorId } : {}),
+    ip01: ip01HealthStatus(host), attemptId,
   } };
 }

@@ -1174,4 +1174,144 @@ describe('Issue #10 Parts 1 & 3 forward-compat & role-lock lifecycle boundary', 
     expect(transientResult).toMatchObject({ kind: 'error', ip01: true });
     expect('clearDraft' in transientResult ? transientResult.clearDraft : undefined).toBeUndefined();
   });
+
+  it('PR #16 R2 P1-1..P1-4: offline fail-closed helper, mandatory actorId binding, unconditional 401/403 wipe across all endpoints, and conversationId preservation on reconnect', async () => {
+    const {
+      shouldFailClosedOnOffline,
+      shouldResetIp01DraftOnScopeChange,
+      resolveIp01ReconnectDraft,
+    } = await import('../src/host-app.tsx');
+
+    // P1-1: IP01 must fail closed immediately on offline; ordinary mode stays mounted.
+    expect(shouldFailClosedOnOffline(true)).toBe(true);
+    expect(shouldFailClosedOnOffline(false)).toBe(false);
+
+    // P1-2: actorId MUST be non-empty and verified; missing/null/empty actorId MUST NEVER restore draft!
+    const validScope = {
+      deploymentId: 'preview-01',
+      bootGeneration: 1,
+      role: 'owner' as const,
+      actorId: 'owner-actor-1',
+      projectId: 'proj-1',
+      botId: 'bot_cos',
+      conversationId: 'conv-A',
+    };
+    expect(resolveIp01ReconnectDraft({ scope: { ...validScope, actorId: null }, text: 'ghost' }, { ...validScope, actorId: null })).toBe('');
+    expect(resolveIp01ReconnectDraft({ scope: { ...validScope, actorId: '' }, text: 'ghost' }, { ...validScope, actorId: '' })).toBe('');
+    expect(resolveIp01ReconnectDraft({ scope: { ...validScope, actorId: '   ' }, text: 'ghost' }, { ...validScope, actorId: '   ' })).toBe('');
+    expect(resolveIp01ReconnectDraft({ scope: validScope, text: 'valid' }, { ...validScope, actorId: 'owner-actor-2' })).toBe('');
+    expect(resolveIp01ReconnectDraft({ scope: validScope, text: 'valid' }, { ...validScope })).toBe('valid');
+
+    // P1-2: Bot/Conversation switch A -> B must reset draft snapshot so B -> A never resurrects ghost draft.
+    expect(shouldResetIp01DraftOnScopeChange('scope-A', 'scope-B')).toBe(true);
+    expect(shouldResetIp01DraftOnScopeChange('scope-A', 'scope-A')).toBe(false);
+    expect(shouldResetIp01DraftOnScopeChange(null, 'scope-A')).toBe(false);
+
+    // P1-2: checkIp01HostAccess returns verified actorId when verifyRole resolves with { role, actorId }.
+    const { config, verifier, prepareIp01Host, checkIp01HostAccess } = await startupFixture();
+    const host = await prepareIp01Host(config, verifier);
+    stops.push(host.stop);
+    const verifiedHandshake = await checkIp01HostAccess(
+      host,
+      false,
+      async () => ({ role: 'owner', actorId: 'owner-verified-42' }),
+    );
+    expect(verifiedHandshake.status).toBe(200);
+    expect(verifiedHandshake.body).toMatchObject({ role: 'owner', actorId: 'owner-verified-42' });
+
+    // P1-3: Unconditional 401/403 clearDraft across health, empty-body handshake 403, status-events 403, and messages 403.
+    for (const status of [401, 403] as const) {
+      const healthFail = fixture({ [health]: new Response(null, { status }) });
+      await expect(healthFail.adapter.checkAccess({ ip01Expected: true })).resolves.toMatchObject({
+        kind: 'error', ip01: true, clearDraft: true,
+      });
+    }
+    const emptyHandshake403 = fixture({
+      [health]: Response.json(summary),
+      [handshake]: new Response(null, { status: 403 }),
+    });
+    await expect(emptyHandshake403.adapter.checkAccess({ ip01Expected: true })).resolves.toMatchObject({
+      kind: 'error', ip01: true, clearDraft: true,
+    });
+
+    const statusEvents403 = fixture({
+      [health]: Response.json(summary),
+      [handshake]: Response.json({ ok: true, role: 'owner', canManage: true, actorId: 'owner-1', ip01 }),
+      '/api/plane1/ip01/status-events': new Response(null, { status: 403 }),
+    });
+    const checkedOwner = await statusEvents403.adapter.checkAccess({ ip01Expected: true });
+    expect(checkedOwner).toMatchObject({ kind: 'owner', actorId: 'owner-1' });
+    let statusErr: unknown;
+    try {
+      await statusEvents403.adapter.watchIp01Status(new AbortController().signal, () => {});
+    } catch (error) {
+      statusErr = error;
+    }
+    expect((statusErr as { clearDraft?: boolean } | undefined)?.clearDraft).toBe(true);
+    expect(statusEvents403.adapter.getState().lastRevocationReason).toBeTruthy();
+
+    // P1-4: hydrateAll preserves active conversationId (historical conv-A) on reconnect instead of jumping to conv-B.
+    const messageQueries: string[] = [];
+    const fetchReconnect = vi.fn<typeof fetch>(async (input) => {
+      const parsed = new URL(String(input), 'http://127.0.0.1');
+      if (parsed.pathname === health) return Response.json(summary);
+      if (parsed.pathname === handshake) {
+        return Response.json({ ok: true, role: 'owner', canManage: true, actorId: 'owner-1', ip01 });
+      }
+      if (parsed.pathname === '/api/plane1/bots') {
+        return Response.json({
+          ok: true,
+          bots: [{ id: 'bot_cos', name: 'CoS', slotIndex: 1, status: 'idle', unreadNeedsYouCount: 0 }],
+          engines: [],
+          defaultEngineSelection: { engine: 'agy', model: 'gemini-4-neon', effort: 'xhigh' },
+        });
+      }
+      if (parsed.pathname === '/api/plane1/worktrees') return Response.json({ ok: true, worktrees: [] });
+      if (parsed.pathname === '/api/plane1/quota') {
+        return Response.json({
+          ok: true, buckets: [], singleActiveOwnership: { active: false, ownerBotId: null, ownerBotName: null, runId: null },
+        });
+      }
+      if (parsed.pathname === '/api/plane1/decisions') return Response.json({ ok: true, decisions: [] });
+      if (parsed.pathname.includes('/browser-ops/')) {
+        return Response.json({
+          ok: true,
+          browserOps: {
+            currentUrl: null, pageTitle: 'idle', status: 'idle', screenshotUrl: null,
+            screenshotCapturedAt: null, actionTrace: [], pendingIrreversibleAction: null,
+          },
+        });
+      }
+      if (parsed.pathname === '/api/plane1/messages') {
+        messageQueries.push(parsed.search);
+        const convId = parsed.searchParams.get('conversationId') ?? 'conv-B';
+        return Response.json({
+          ok: true,
+          botId: 'bot_cos',
+          messages: [{ id: `msg-${convId}`, role: 'user', senderName: 'op', timestamp: new Date(0).toISOString(), content: `body-${convId}` }],
+          sessions: [
+            { id: 'conv-A', botId: 'bot_cos', title: 'Historical A', updatedAt: new Date(1000).toISOString(), status: 'idle' },
+            { id: 'conv-B', botId: 'bot_cos', title: 'Latest B', updatedAt: new Date(2000).toISOString(), status: 'idle' },
+          ],
+          sourceScope: { projectId: 'proj-1', botId: 'bot_cos', conversationId: convId },
+          sourceLinksByMessageId: [],
+        });
+      }
+      throw new Error(`Unexpected request: ${parsed.pathname}`);
+    });
+    const convAdapter = new HttpCockpitAdapter({
+      baseUrl: 'http://127.0.0.1', sessionToken: 'owner-tok', fetchImpl: fetchReconnect,
+    });
+    await convAdapter.checkAccess({ ip01Expected: true });
+    await convAdapter.hydrateAll({ healthChecked: true });
+    expect(convAdapter.getState().activeSourceScope?.conversationId).toBe('conv-B');
+    await convAdapter.onSelectSession('conv-A');
+    expect(convAdapter.getState().activeSourceScope?.conversationId).toBe('conv-A');
+
+    // Simulate reconnect hydration: MUST request conversationId=conv-A and stay on conv-A!
+    await convAdapter.checkAccess({ ip01Expected: true, reconnect: true });
+    await convAdapter.hydrateAll({ healthChecked: true });
+    expect(messageQueries.at(-1)).toContain('conversationId=conv-A');
+    expect(convAdapter.getState().activeSourceScope?.conversationId).toBe('conv-A');
+  });
 });

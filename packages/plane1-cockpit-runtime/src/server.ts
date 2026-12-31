@@ -1764,7 +1764,8 @@ export class Plane1RuntimeServer {
         if (method === 'GET' && pathname === '/api/plane1/ip01/handshake') {
           const result = await checkIp01HostAccess(host, reconnect, async () => {
             const actor = await preview.authorize(req, isOwner, true);
-            return actor ? (actor.canManageInternalReports ? 'owner' : 'reviewer')
+            return actor
+              ? { role: actor.canManageInternalReports ? 'owner' : 'reviewer', actorId: actor.actorId }
               : isOwner ? 'forbidden' : 'unverified';
           });
           this.sendJson(res, result.status, result.body);

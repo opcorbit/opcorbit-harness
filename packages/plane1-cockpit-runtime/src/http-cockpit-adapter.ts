@@ -62,7 +62,8 @@ export interface HttpCockpitAdapterOptions {
 }
 
 export type Plane1HostAccess =
-  | { kind: 'ordinary' | Ip01Role }
+  | { kind: 'ordinary' }
+  | { kind: Ip01Role; actorId?: string | null }
   | { kind: 'readonly'; status: Ip01HealthStatus | null }
   | { kind: 'error'; ip01: boolean; message: string; clearDraft?: boolean };
 
@@ -460,7 +461,7 @@ export class HttpCockpitAdapter implements CockpitAdapter {
     try {
       data = (await response.json()) as T;
     } catch (error) {
-      if (response.status !== 423) throw error;
+      if (response.status !== 423 && response.status !== 401 && response.status !== 403) throw error;
       data = null as T;
     }
     if (!init?.probe && response.status === 423 && generation === this.accessGeneration && data) {
@@ -471,7 +472,7 @@ export class HttpCockpitAdapter implements CockpitAdapter {
 
   private observeIp01Access(code: number, data?: unknown): void {
     if (!this.ip01Detected && !this.state.ip01) return;
-    if (code === 401) {
+    if (code === 401 || code === 403) {
       this.ip01WritesBlocked = true;
       this.onSessionRevoked('查看权限已失效。');
     }
@@ -537,6 +538,9 @@ export class HttpCockpitAdapter implements CockpitAdapter {
         this.ip01Detected = true;
         return readonly(health.data?.ip01);
       }
+      if (health.status === 401 || health.status === 403) {
+        return error(`无法核验本地运行时（HTTP ${health.status}）。`, true);
+      }
       if (health.status !== 200 || health.data?.ok !== true) {
         return error(`无法核验本地运行时（HTTP ${health.status}）。`);
       }
@@ -551,28 +555,38 @@ export class HttpCockpitAdapter implements CockpitAdapter {
       if (health.data.plane !== 'plane1' || !isIp01HealthStatus(status)) return error('本地运行时的内部预览状态待核。');
       if (status.state === 'readonly_pending_verification') return readonly(status);
       this.lastVerifiedIp01Status = status;
-      const identity = await this.fetchJson<{ ok?: boolean; role?: Ip01Role; canManage?: boolean; ip01?: unknown }>(
+      const identity = await this.fetchJson<{
+        ok?: boolean;
+        role?: Ip01Role;
+        canManage?: boolean;
+        actorId?: string;
+        ip01?: unknown;
+      }>(
         `/api/plane1/ip01/handshake${suffix}`, probe,
       );
       if (!isCurrent()) return error('核验已取消。');
       if (identity.status === 423) return readonly(identity.data?.ip01);
-      if (!identity.ok || identity.data?.ok !== true) {
-        const revoked = identity.status === 401 || identity.status === 403;
-        return error(revoked
-          ? '身份或角色核验失败，请检查本机授权后重试。' : '无法核验内部预览身份，请重试连接。', revoked);
+      if (identity.status === 401 || identity.status === 403) {
+        return error('身份或角色核验失败，请检查本机授权后重试。', true);
       }
-      const { ip01, role, canManage } = identity.data;
+      if (!identity.ok || identity.data?.ok !== true) {
+        return error('无法核验内部预览身份，请重试连接。');
+      }
+      const { ip01, role, canManage, actorId: rawActorId } = identity.data;
       if (!isIp01HealthStatus(ip01) || ip01.state !== 'ready' || ip01.deploymentId !== status.deploymentId ||
           ip01.bootGeneration !== status.bootGeneration ||
           !((role === 'owner' && canManage === true) || (role === 'reviewer' && canManage === false))) {
         return error('宿主或角色已变化，请重新核验。', true);
       }
       if (effectiveLockedRole && role !== effectiveLockedRole) return error('会话角色已变化，请核对本机授权。', true);
+      const actorId = typeof rawActorId === 'string' && rawActorId.trim().length > 0
+        ? rawActorId.trim()
+        : null;
       this.lockedIp01Role ??= role;
       this.disableDefaultSession ||= role === 'reviewer';
       this.ip01WritesBlocked = false;
       this.setState({ ip01, executionMode: ip01.mode, lastRevocationReason: null });
-      return { kind: role };
+      return { kind: role, actorId };
     } catch {
       return error('无法连接本地运行时，请重试连接。');
     }
@@ -600,6 +614,9 @@ export class HttpCockpitAdapter implements CockpitAdapter {
           }).catch(() => {});
           resolve();
           return;
+        }
+        if (response.status === 401 || response.status === 403) {
+          throw Object.assign(new Error('查看权限已失效。'), { clearDraft: true });
         }
         if (!response.ok || !response.body || !response.headers.get('content-type')?.includes('text/event-stream')) {
           throw new Error('无法连接宿主状态流，请重试连接。');
@@ -757,7 +774,11 @@ export class HttpCockpitAdapter implements CockpitAdapter {
     const diffCurrent = this.beginRead('diff');
     const decisionsCurrent = this.beginRead('decisions');
     const quotaCurrent = this.beginRead('quota');
-    const { activeBotId, activeWorktreeId } = this.state;
+    const { activeBotId, activeWorktreeId, activeSourceScope } = this.state;
+    const activeConversationId =
+      activeSourceScope && (!activeBotId || activeSourceScope.botId === activeBotId)
+        ? activeSourceScope.conversationId
+        : undefined;
     const generation = this.accessGeneration;
     const sameAccess = () => generation === this.accessGeneration;
     const modeVersion = this.executionModeVersion;
@@ -799,7 +820,21 @@ export class HttpCockpitAdapter implements CockpitAdapter {
         const botId = activeBotId ?? (await bots.then((catalog) =>
           this.state.bots[0]?.id ?? catalog?.bots[0]?.id,
         ));
-        if (botId && sameAccess()) await this.loadMessages(botId, () => messagesCurrent() && sameAccess(), true);
+        if (botId && sameAccess()) {
+          const conversationId =
+            activeConversationId && (!activeSourceScope || activeSourceScope.botId === botId)
+              ? activeConversationId
+              : undefined;
+          try {
+            await this.loadMessages(botId, () => messagesCurrent() && sameAccess(), true, conversationId);
+          } catch (error) {
+            if (conversationId && sameAccess() && error instanceof Error && error.message.includes('HTTP 404')) {
+              await this.loadMessages(botId, () => messagesCurrent() && sameAccess(), true);
+            } else {
+              throw error;
+            }
+          }
+        }
       })(),
       (async () => {
         if (!diffCurrent() || !sameAccess()) return;
