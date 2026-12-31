@@ -92,6 +92,7 @@ export interface Plane1CockpitShellProps {
   composerDisabled?: boolean;
   composerPlaceholder?: string;
   initialComposerDraft?: string;
+  composerResetEpoch?: number;
   onComposerDraftChange?: (text: string) => void;
   /** Visible error alert rendered in the cockpit center stage with role="alert" (e.g. 404/409 server rejections). */
   errorMessage?: string | null;
@@ -147,6 +148,7 @@ export function Plane1CockpitShell({
   composerDisabled = false,
   composerPlaceholder,
   initialComposerDraft,
+  composerResetEpoch,
   onComposerDraftChange,
   errorMessage = null,
   onDismissError,
@@ -750,6 +752,7 @@ export function Plane1CockpitShell({
             disabled={composerDisabled || readOnlyPreview}
             placeholder={composerPlaceholder}
             initialDraft={initialComposerDraft}
+            resetEpoch={composerResetEpoch}
             onDraftChange={onComposerDraftChange}
             mentionFiles={mentionFiles}
             slashCommands={slashCommands}

@@ -286,6 +286,7 @@ export function Plane1ThinHostApp({
   const ip01Expected = Boolean(config.ip01Preview || config.ip01Reports);
   const [access, setAccess] = useState<HostAccess>({ kind: 'waiting', ip01: ip01Expected });
   const [retry, setRetry] = useState(0);
+  const [draftResetEpoch, setDraftResetEpoch] = useState(() => adapter.getDraftRevocationEpoch());
   const ownerHost = useRef<HTMLDivElement>(null);
   const lockedRole = useRef<Ip01Role | null>(null);
   const verifiedActorIdRef = useRef<string | null>(null);
@@ -331,10 +332,12 @@ export function Plane1ThinHostApp({
   }), [adapter]);
 
   // Synchronously wipe saved IP01 draft on ANY HTTP 401/403 or revocation signal,
-  // even from a superseded in-flight request while reconnect health/handshake is pending.
-  useEffect(() => adapter.subscribeDraftRevocation(() => {
+  // even from a superseded in-flight request while reconnect health/handshake is pending
+  // or after the composer has already mounted.
+  useEffect(() => adapter.subscribeDraftRevocation((epoch) => {
     ip01ReconnectDraftRef.current = null;
     pendingReconnectRestoreRef.current = '';
+    setDraftResetEpoch(epoch);
   }), [adapter]);
 
   useEffect(() => {
@@ -443,10 +446,11 @@ export function Plane1ThinHostApp({
       setAccess((previous) => (previous.kind === 'ordinary' && next.kind === 'ordinary' ? previous : next));
     })().catch((error: unknown) => {
       if (controller.signal.aborted) return;
+      const revocation = adapter.getState().lastRevocationReason;
       const clearDraft = Boolean((error as { clearDraft?: boolean } | null)?.clearDraft)
-        || Boolean(adapter.getState().lastRevocationReason);
+        || Boolean(revocation);
       if (clearDraft) clearSavedDraft();
-      const message = error instanceof Error ? error.message : '无法连接本地运行时。';
+      const message = revocation ?? (error instanceof Error ? error.message : '无法连接本地运行时。');
       setAccess({ kind: 'error', ip01, message, ...(clearDraft ? { clearDraft: true } : {}) });
       onHydrationErrorRef.current?.(message);
     });
@@ -614,6 +618,7 @@ export function Plane1ThinHostApp({
       initialComposerDraft={
         access.kind === 'owner' ? pendingReconnectRestoreRef.current : undefined
       }
+      composerResetEpoch={access.kind === 'owner' ? draftResetEpoch : undefined}
       onComposerDraftChange={
         access.kind === 'owner'
           ? (text) => {

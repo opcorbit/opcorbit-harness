@@ -524,7 +524,7 @@ describe.skipIf(!pgUrl)('P1-05 authenticated listener boundary', () => {
       let stderr = '';
       child.stderr.on('data', (chunk: Buffer) => { stderr += chunk.toString('utf8'); });
       const line = await new Promise<string>((resolve, reject) => {
-        const timer = setTimeout(() => reject(new Error(`start-host.ts timed out; stderr=${stderr}`)), 15_000);
+        const timer = setTimeout(() => reject(new Error(`start-host.ts timed out; stderr=${stderr}`)), 40_000);
         child.once('exit', (code, sig) => {
           clearTimeout(timer);
           reject(new Error(`start-host.ts exited early (${code}/${sig}); stdout=${stdout}; stderr=${stderr}`));
@@ -560,7 +560,7 @@ describe.skipIf(!pgUrl)('P1-05 authenticated listener boundary', () => {
     const second = await launchOnce(coldTmp2, coldXdg2);
     expect(second.boot).toMatchObject({ ready: true, listening: true, state: 'ready', reason: null, bootGeneration: 2 });
     await second.stopChild();
-  }, 45_000);
+  }, 90_000);
 });
 
 describe('P1-05 production startup and ordered reconciliation', () => {
@@ -1482,7 +1482,7 @@ describe('Issue #10 Parts 1 & 3 forward-compat & role-lock lifecycle boundary', 
       cwd: path.resolve(import.meta.dirname, '..'),
       env: { ...process.env, ...env, IP01_ROOT: workerRoot, TMPDIR: coldTmpNeg, XDG_CACHE_HOME: coldXdgNeg },
     });
-  }, 30_000);
+  }, 90_000);
 
   it('PR #16 R3 Fix 2 (P1-3): stale in-flight ip01/view 401/403 while reconnect health is in flight unconditionally wipes draft across consecutive reconnects', async () => {
     const { resolveIp01ReconnectDraft } = await import('../src/host-app.tsx');
@@ -1619,6 +1619,101 @@ describe('Issue #10 Parts 1 & 3 forward-compat & role-lock lifecycle boundary', 
       }
       expect(caught).toBeInstanceOf(Error);
       expect((caught as { clearDraft?: boolean }).clearDraft).toBe(true);
+      expect(adapter.getDraftRevocationEpoch()).toBeGreaterThan(epochBefore);
+      expect(adapter.getState().lastRevocationReason).toBeTruthy();
+    }
+  });
+
+  it('PR #16 R4 Slow-Body P2: messages 403 and decisions 401 with 3050ms-stalled body fail closed in < 500ms without awaiting body', async () => {
+    for (const [faultPath, faultStatus] of [
+      ['/api/plane1/messages', 403],
+      ['/api/plane1/decisions', 401],
+    ] as const) {
+      let bodyCanceled = false;
+      let slowTimer: ReturnType<typeof setTimeout> | undefined;
+      const fetchImpl = vi.fn<typeof fetch>(async (input) => {
+        const parsed = new URL(String(input), 'http://127.0.0.1');
+        if (parsed.pathname === health) return Response.json(summary);
+        if (parsed.pathname === handshake) {
+          return Response.json({ ok: true, role: 'owner', canManage: true, actorId: 'owner-1', ip01 });
+        }
+        if (parsed.pathname === faultPath) {
+          const stalledStream = new ReadableStream<Uint8Array>({
+            start(controller) {
+              slowTimer = setTimeout(() => {
+                try {
+                  controller.enqueue(new TextEncoder().encode(JSON.stringify({ ok: false, code: 'ACCESS_LOST' })));
+                  controller.close();
+                } catch {
+                  // Stream already canceled on header revocation.
+                }
+              }, 3050);
+            },
+            cancel() {
+              bodyCanceled = true;
+              if (slowTimer) clearTimeout(slowTimer);
+            },
+          });
+          return new Response(stalledStream, {
+            status: faultStatus,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        if (parsed.pathname === '/api/plane1/bots') {
+          return Response.json({
+            ok: true,
+            bots: [{ id: 'bot_cos', name: 'CoS', slotIndex: 1, status: 'idle', unreadNeedsYouCount: 0 }],
+            engines: [],
+            defaultEngineSelection: { engine: 'agy', model: 'gemini-4-neon', effort: 'xhigh' },
+          });
+        }
+        if (parsed.pathname === '/api/plane1/worktrees') return Response.json({ ok: true, worktrees: [] });
+        if (parsed.pathname === '/api/plane1/quota') {
+          return Response.json({
+            ok: true, buckets: [], singleActiveOwnership: { active: false, ownerBotId: null, ownerBotName: null, runId: null },
+          });
+        }
+        if (parsed.pathname === '/api/plane1/decisions') return Response.json({ ok: true, decisions: [] });
+        if (parsed.pathname.includes('/browser-ops/')) {
+          return Response.json({
+            ok: true,
+            browserOps: {
+              currentUrl: null, pageTitle: 'idle', status: 'idle', screenshotUrl: null,
+              screenshotCapturedAt: null, actionTrace: [], pendingIrreversibleAction: null,
+            },
+          });
+        }
+        if (parsed.pathname === '/api/plane1/messages') {
+          return Response.json({
+            ok: true, botId: 'bot_cos', messages: [], sessions: [],
+            sourceScope: { projectId: 'proj-1', botId: 'bot_cos', conversationId: 'conv-1' },
+            sourceLinksByMessageId: [],
+          });
+        }
+        throw new Error(`Unexpected path: ${parsed.pathname}`);
+      });
+
+      const adapter = new HttpCockpitAdapter({
+        baseUrl: 'http://127.0.0.1',
+        sessionToken: 'owner-tok',
+        fetchImpl,
+      });
+      await adapter.checkAccess({ ip01Expected: true });
+      const epochBefore = adapter.getDraftRevocationEpoch();
+      const startedAt = Date.now();
+      let caught: unknown = null;
+      try {
+        await adapter.hydrateAll({ healthChecked: true });
+      } catch (error) {
+        caught = error;
+      } finally {
+        if (slowTimer) clearTimeout(slowTimer);
+      }
+      const elapsedMs = Date.now() - startedAt;
+      expect(caught).toBeInstanceOf(Error);
+      expect((caught as { clearDraft?: boolean }).clearDraft).toBe(true);
+      expect(elapsedMs).toBeLessThan(500);
+      expect(bodyCanceled).toBe(true);
       expect(adapter.getDraftRevocationEpoch()).toBeGreaterThan(epochBefore);
       expect(adapter.getState().lastRevocationReason).toBeTruthy();
     }

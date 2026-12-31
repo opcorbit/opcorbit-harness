@@ -993,6 +993,146 @@ process.once('SIGTERM', () => {
     }
   });
 
+  test('PR #16 R4: post-mount stale ip01/view 401/403 immediately clears live composer (never old+x), and 3050ms slow-body 403/401 exits verifying < 1s', async ({ page }) => {
+    await page.addInitScript(() => {
+      const origFetch = window.fetch.bind(window);
+      const w = window as unknown as {
+        __r4SlowFault?: { targetPath: string; status: number } | null;
+      };
+      w.__r4SlowFault = null;
+      window.fetch = (input: RequestInfo | URL, init?: RequestInit) => {
+        const fault = w.__r4SlowFault;
+        if (fault) {
+          const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+          if (url.includes(fault.targetPath)) {
+            let timer: number | undefined;
+            const stream = new ReadableStream<Uint8Array>({
+              start(controller) {
+                timer = window.setTimeout(() => {
+                  try {
+                    controller.enqueue(new TextEncoder().encode(JSON.stringify({ ok: false, code: 'ACCESS_LOST' })));
+                    controller.close();
+                  } catch {
+                    // Already canceled by fail-closed header handler.
+                  }
+                }, 3050);
+              },
+              cancel() {
+                if (timer !== undefined) window.clearTimeout(timer);
+              },
+            });
+            return Promise.resolve(new Response(stream, {
+              status: fault.status,
+              headers: { 'content-type': 'application/json' },
+            }));
+          }
+        }
+        return origFetch(input, init);
+      };
+    });
+
+    await page.goto(`${web}/cockpit`);
+    await expect(page.getByTestId('plane1-cockpit-shell')).toBeVisible();
+
+    // Part A (Narrow-Race P1): Reconnect #1 remounts composer with 'old', THEN late stale
+    // POST /api/plane1/ip01/view returns 401/403 while composer is already mounted.
+    // Assert live textarea immediately clears to '' (< 500ms) and typing 'x' + Reconnect #2 restores ONLY 'x'!
+    for (const staleStatus of [401, 403] as const) {
+      await page.getByTestId('composer-textarea').fill('old');
+      await expect(page.getByTestId('composer-textarea')).toHaveValue('old');
+
+      let releaseStaleView!: () => void;
+      let staleViewArrived!: () => void;
+      const staleViewReady = new Promise<void>((resolve) => { staleViewArrived = resolve; });
+      const staleViewGate = new Promise<void>((resolve) => { releaseStaleView = resolve; });
+      let heldView = false;
+
+      const viewPattern = `**${api}ip01/view*`;
+      await page.route(viewPattern, async (route) => {
+        if (!heldView && route.request().method() === 'POST') {
+          heldView = true;
+          staleViewArrived();
+          await staleViewGate;
+          await route.fulfill({
+            status: staleStatus,
+            contentType: 'application/json',
+            body: JSON.stringify({ ok: false, code: staleStatus === 401 ? 'ACCESS_LOST' : 'FORBIDDEN' }),
+          });
+          return;
+        }
+        await route.continue();
+      });
+
+      try {
+        // Trigger an in-flight ip01/view from generation 1.
+        await page.getByTestId('header-toggle-diff-btn').click();
+        await staleViewReady;
+
+        // Complete Reconnect #1 while the stale view request is STILL held in flight!
+        const reconnect1Handshake = page.waitForResponse((res) => res.url().endsWith(`${api}ip01/handshake?reconnect=1`));
+        await page.evaluate(() => window.dispatchEvent(new Event('online')));
+        expect((await reconnect1Handshake).status()).toBe(200);
+        await expect(page.getByTestId('plane1-cockpit-shell')).toBeVisible();
+        await expect(page.getByTestId('composer-textarea')).toHaveValue('old');
+
+        // NOW resolve the late stale ip01/view with 401/403 AFTER composer has mounted with 'old'!
+        const wipeStart = Date.now();
+        releaseStaleView();
+        await expect(page.getByTestId('composer-textarea')).toHaveValue('', { timeout: 500 });
+        expect(Date.now() - wipeStart).toBeLessThan(500);
+      } finally {
+        releaseStaleView();
+        await page.unroute(viewPattern);
+      }
+
+      // Typing 'x' afterward and reconnecting MUST restore ONLY 'x' (NEVER 'oldx')!
+      await page.getByTestId('composer-textarea').type('x');
+      await expect(page.getByTestId('composer-textarea')).toHaveValue('x');
+      const reconnect2Handshake = page.waitForResponse((res) => res.url().endsWith(`${api}ip01/handshake?reconnect=1`));
+      await page.evaluate(() => window.dispatchEvent(new Event('online')));
+      expect((await reconnect2Handshake).status()).toBe(200);
+      await expect(page.getByTestId('plane1-cockpit-shell')).toBeVisible();
+      await expect(page.getByTestId('composer-textarea')).toHaveValue('x');
+      await page.getByTestId('composer-textarea').fill('');
+    }
+
+    // Part B (Slow-Body P2): HTTP 403 on messages & HTTP 401 on decisions with immediate headers
+    // and 3050ms-stalled body MUST show retryable error gate + Retry button in < 1000ms!
+    for (const [faultPath, faultStatus] of [
+      [`${api}messages`, 403],
+      [`${api}decisions`, 401],
+    ] as const) {
+      await page.getByTestId('composer-textarea').fill(`draft-before-slow-${faultStatus}`);
+      await expect(page.getByTestId('composer-textarea')).toHaveValue(`draft-before-slow-${faultStatus}`);
+
+      await page.evaluate(({ targetPath, status }) => {
+        (window as unknown as { __r4SlowFault?: { targetPath: string; status: number } | null }).__r4SlowFault = {
+          targetPath,
+          status,
+        };
+      }, { targetPath: faultPath, status: faultStatus });
+
+      try {
+        const startedAt = Date.now();
+        await page.evaluate(() => window.dispatchEvent(new Event('online')));
+        await expect(page.getByRole('button', { name: '重试连接' })).toBeVisible({ timeout: 1000 });
+        await expect(page.getByText('正在核验本地运行时与访问权限。')).toHaveCount(0);
+        await expect(page.locator('main [role="alert"]')).toContainText('查看权限已失效。');
+        await expect(page.getByTestId('plane1-cockpit-shell')).toHaveCount(0);
+        expect(Date.now() - startedAt).toBeLessThan(1000);
+      } finally {
+        await page.evaluate(() => {
+          (window as unknown as { __r4SlowFault?: null }).__r4SlowFault = null;
+        });
+      }
+
+      // Clicking Retry recovers cleanly on 200 with wiped draft empty!
+      await page.getByRole('button', { name: '重试连接' }).click();
+      await expect(page.getByTestId('plane1-cockpit-shell')).toBeVisible();
+      await expect(page.getByTestId('composer-textarea')).toHaveValue('');
+    }
+  });
+
   test('P1-03 live PostgreSQL lease loss immediately removes the writable cockpit', async ({ page }) => {
     await page.goto(`${web}/cockpit`);
     await expect(page.getByTestId('plane1-cockpit-shell')).toBeVisible();

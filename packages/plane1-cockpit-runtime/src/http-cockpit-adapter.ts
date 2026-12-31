@@ -462,6 +462,9 @@ export class HttpCockpitAdapter implements CockpitAdapter {
     // even if this request belongs to a superseded generation or probe while reconnect is in flight.
     if (response.status === 401 || response.status === 403) {
       this.recordDraftRevocation();
+      if (this.ip01Detected || this.state.ip01) {
+        void response.body?.cancel().catch(() => {});
+      }
     }
     if (!probe && generation === this.accessGeneration) this.observeIp01Access(response.status);
     return response;
@@ -487,6 +490,10 @@ export class HttpCockpitAdapter implements CockpitAdapter {
       signal: init?.signal,
       cache: 'no-store',
     }, init?.probe);
+    // In IP01 mode, fail closed immediately on 401/403 status headers without awaiting a stalled body.
+    if ((response.status === 401 || response.status === 403) && (this.ip01Detected || this.state.ip01)) {
+      return { status: response.status, ok: false, data: null as T };
+    }
     let data: T;
     try {
       data = (await response.json()) as T;
@@ -1253,7 +1260,7 @@ export class HttpCockpitAdapter implements CockpitAdapter {
         body: {},
       },
     );
-    if (!res.ok || !res.data.ok) {
+    if (!res.ok || !res.data?.ok) {
       throw new Error(
         res.data?.message ??
           `服务端拒绝发起二次确认挑战（HTTP ${res.status}）`,
@@ -1355,7 +1362,7 @@ export class HttpCockpitAdapter implements CockpitAdapter {
       method: 'POST', body: { action, expectedVersion: card.version, reportBinding },
     });
     const state = action === 'adopt_report' ? 'report_adopted' : 'report_review_authorized';
-    if (response.ok && response.data.ok && response.data.state === state && response.data.receipt) return response.data.receipt;
+    if (response.ok && response.data?.ok && response.data.state === state && response.data.receipt) return response.data.receipt;
     if (response.status === 409) {
       const original = await this.onLookupDecision(card.id);
       if (original.ok && original.state === state && original.receipt) return original.receipt;
@@ -1456,11 +1463,11 @@ export class HttpCockpitAdapter implements CockpitAdapter {
     const response = await this.fetchJson<DecisionSubmitResult>(
       `/api/plane1/decisions/${encodeURIComponent(decisionId)}`,
     );
-    if (response.status === 401) {
+    if (response.status === 401 || response.status === 403) {
       this.onSessionRevoked('查看权限已失效。');
-      return { ok: false, httpStatus: 401, code: 'ACCESS_LOST', message: '查看权限已失效。' };
+      return { ok: false, httpStatus: response.status, code: 'ACCESS_LOST', message: '查看权限已失效。' };
     }
-    if (!response.data.ok && response.data.code === 'ACCESS_LOST') {
+    if (!response.data?.ok && response.data?.code === 'ACCESS_LOST') {
       this.beginRead('decisions');
       this.setState({ decisions: this.state.decisions.filter(({ id }) => id !== decisionId) });
     }

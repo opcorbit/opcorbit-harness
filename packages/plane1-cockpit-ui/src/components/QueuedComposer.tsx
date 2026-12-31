@@ -40,6 +40,8 @@ export interface QueuedComposerProps {
   onQueueChange?: (nextQueue: QueuedTurnItem[]) => void;
   /** Optional initial unsent draft (e.g. restored in-memory after same-identity IP01 reconnect). */
   initialDraft?: string;
+  /** Monotonic revocation/reset epoch; incrementing clears mounted local draft state immediately. */
+  resetEpoch?: number;
   /** Optional observer notified whenever the unsent composer draft text changes. */
   onDraftChange?: (text: string) => void;
   onSendMessage: (payload: ComposerSubmitPayload) => void | Promise<void>;
@@ -93,6 +95,7 @@ export function QueuedComposer({
   queuedTurns: controlledQueue,
   onQueueChange,
   initialDraft = '',
+  resetEpoch,
   onDraftChange,
   onSendMessage,
   onSaveDraft,
@@ -115,6 +118,22 @@ export function QueuedComposer({
   const onDraftChangeRef = useRef(onDraftChange);
   onDraftChangeRef.current = onDraftChange;
   const didMountDraftRef = useRef(false);
+  const lastResetEpochRef = useRef(resetEpoch);
+
+  useEffect(() => {
+    if (
+      resetEpoch !== undefined &&
+      lastResetEpochRef.current !== undefined &&
+      resetEpoch > lastResetEpochRef.current
+    ) {
+      lastResetEpochRef.current = resetEpoch;
+      setDraft('');
+      setCursorPos(0);
+      setActiveSuggestionIdx(0);
+    } else {
+      lastResetEpochRef.current = resetEpoch;
+    }
+  }, [resetEpoch]);
 
   useEffect(() => {
     if (!didMountDraftRef.current) {

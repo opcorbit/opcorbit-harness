@@ -158,4 +158,40 @@ describe('QueuedComposer — in-flight queueing, FIFO dequeue, cancel, triggers 
     expect(payload.attachments).toHaveLength(1);
     expect(payload.attachments[0].name).toBe('capture.png');
   });
+
+  it('PR #16 R4 Narrow-Race P1: incrementing resetEpoch immediately clears mounted composer textarea while preserving initialDraft on initial mount', () => {
+    const onSendMessage = vi.fn();
+    const draftChanges: string[] = [];
+    const { rerender } = render(
+      <QueuedComposer
+        isTurnRunning={false}
+        initialDraft="old"
+        resetEpoch={0}
+        onDraftChange={(text) => draftChanges.push(text)}
+        onSendMessage={onSendMessage}
+      />,
+    );
+
+    const textarea = screen.getByTestId('composer-textarea') as HTMLTextAreaElement;
+    // Initial mount with resetEpoch=0 preserves restored initialDraft
+    expect(textarea.value).toBe('old');
+
+    // Late stale 401/403 increments resetEpoch -> MUST immediately clear live textarea to ''
+    rerender(
+      <QueuedComposer
+        isTurnRunning={false}
+        initialDraft="old"
+        resetEpoch={1}
+        onDraftChange={(text) => draftChanges.push(text)}
+        onSendMessage={onSendMessage}
+      />,
+    );
+    expect(textarea.value).toBe('');
+    expect(draftChanges.at(-1)).toBe('');
+
+    // Typing 'x' afterward produces ONLY 'x', NEVER 'oldx'
+    fireEvent.change(textarea, { target: { value: 'x', selectionStart: 1 } });
+    expect(textarea.value).toBe('x');
+    expect(draftChanges.at(-1)).toBe('x');
+  });
 });
