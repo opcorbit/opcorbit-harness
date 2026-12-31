@@ -489,6 +489,78 @@ describe.skipIf(!pgUrl)('P1-05 authenticated listener boundary', () => {
     expect(injected).toHaveBeenCalledOnce();
     await assertStartupFreeze(() => startIp01Host(env), server);
   });
+
+  it('PR #16 R3 Fix 1 (live PG18): real tsx start-host.ts under empty TMPDIR/XDG_CACHE_HOME starts ready with zero automation-daemon and survives clean restart', async () => {
+    const { env } = await authenticatedStartupFixture();
+    const { spawn } = await import('node:child_process');
+    const coldTmp = fs.mkdtempSync(path.join(process.cwd(), '.web01-pg-cold-tmp-'));
+    const coldXdg = fs.mkdtempSync(path.join(process.cwd(), '.web01-pg-cold-xdg-'));
+    startupRoots.push(coldTmp, coldXdg);
+
+    const launchOnce = async (tmpDir: string, xdgDir: string) => {
+      const child = spawn(process.execPath, ['--import', 'tsx', 'scripts/start-host.ts'], {
+        cwd: path.resolve(import.meta.dirname, '..'),
+        env: {
+          ...process.env,
+          ...env,
+          TMPDIR: tmpDir,
+          XDG_CACHE_HOME: xdgDir,
+          PLANE1_BOOTSTRAP_JSON_STDOUT: '1',
+        },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      const stopChild = async () => {
+        if (child.exitCode !== null || child.signalCode !== null) return;
+        const exited = new Promise<void>((resolve) => child.once('exit', () => resolve()));
+        child.kill('SIGTERM');
+        await Promise.race([exited, new Promise<void>((resolve) => setTimeout(resolve, 4000))]);
+        if (child.exitCode === null && child.signalCode === null) {
+          child.kill('SIGKILL');
+          await exited;
+        }
+      };
+      stops.push(stopChild);
+      let stdout = '';
+      let stderr = '';
+      child.stderr.on('data', (chunk: Buffer) => { stderr += chunk.toString('utf8'); });
+      const line = await new Promise<string>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error(`start-host.ts timed out; stderr=${stderr}`)), 15_000);
+        child.once('exit', (code, sig) => {
+          clearTimeout(timer);
+          reject(new Error(`start-host.ts exited early (${code}/${sig}); stdout=${stdout}; stderr=${stderr}`));
+        });
+        child.stdout.on('data', (chunk: Buffer) => {
+          stdout += chunk.toString('utf8');
+          const nl = stdout.indexOf('\n');
+          if (nl !== -1) {
+            clearTimeout(timer);
+            resolve(stdout.slice(0, nl));
+          }
+        });
+      });
+      return { boot: JSON.parse(line) as Record<string, unknown>, stopChild };
+    };
+
+    // Cold boot #1 with brand-new empty TMPDIR + XDG_CACHE_HOME
+    const first = await launchOnce(coldTmp, coldXdg);
+    expect(first.boot).toMatchObject({ ready: true, listening: true, state: 'ready', reason: null, bootGeneration: 1 });
+    const healthRes = await fetch(`${env.PLANE1_RUNTIME_URL}/api/plane1/health`, {
+      headers: { 'x-opcorbit-session-token': env.PLANE1_SESSION_TOKEN, connection: 'close' },
+    });
+    expect(healthRes.status).toBe(200);
+    const healthJson = await healthRes.json() as { ip01?: { state?: string }; packagesWired?: string[] };
+    expect(healthJson.ip01?.state).toBe('ready');
+    expect(healthJson.packagesWired ?? []).not.toContain('@opcorbit/plane1-automation-daemon');
+    await first.stopChild();
+
+    // Clean restart #2 on the SAME IP01_ROOT with another fresh empty TMPDIR -> must stay ready!
+    const coldTmp2 = fs.mkdtempSync(path.join(process.cwd(), '.web01-pg-cold-tmp2-'));
+    const coldXdg2 = fs.mkdtempSync(path.join(process.cwd(), '.web01-pg-cold-xdg2-'));
+    startupRoots.push(coldTmp2, coldXdg2);
+    const second = await launchOnce(coldTmp2, coldXdg2);
+    expect(second.boot).toMatchObject({ ready: true, listening: true, state: 'ready', reason: null, bootGeneration: 2 });
+    await second.stopChild();
+  }, 45_000);
 });
 
 describe('P1-05 production startup and ordered reconciliation', () => {
@@ -1313,5 +1385,242 @@ describe('Issue #10 Parts 1 & 3 forward-compat & role-lock lifecycle boundary', 
     await convAdapter.hydrateAll({ healthChecked: true });
     expect(messageQueries.at(-1)).toContain('conversationId=conv-A');
     expect(convAdapter.getState().activeSourceScope?.conversationId).toBe('conv-A');
+  });
+
+  it('PR #16 R3 Fix 1 (no-PG): cold-cache empty TMPDIR/XDG_CACHE_HOME tsx startup loads runtime modules without false host_frozen while still freezing Worker injection', async () => {
+    const { env } = await startupFixture();
+    const coldTmp = fs.mkdtempSync(path.join(process.cwd(), '.web01-cold-tmp-'));
+    const coldXdg = fs.mkdtempSync(path.join(process.cwd(), '.web01-cold-xdg-'));
+    startupRoots.push(coldTmp, coldXdg);
+    const workerRoot = fs.mkdtempSync(path.join(process.cwd(), '.web01-cold-worker-'));
+    startupRoots.push(workerRoot);
+
+    // 1) Authenticated cold-cache load with mock verifier: even if PG app tables are unreachable later,
+    // preloading pools.ts + server.ts MUST happen BEFORE observeIp01Startup() so cold tsx/esbuild
+    // compilation NEVER records host_frozen or loads plane1-automation-daemon.
+    const cleanEntry = `
+      import assert from 'node:assert/strict';
+      import { startIp01Host } from './scripts/start-host.ts';
+      const loaded = new Set();
+      const origLoad = process.getActiveResourcesInfo;
+      const env = {
+        ...process.env,
+        PLANE1_SESSION_TOKEN: 'synthetic-cold-cache-token-1234567890',
+        IP01_TENANT_ID: 'cold-tenant',
+        IP01_PROJECT_ID: 'cold-project',
+        IP01_OWNER_ACTOR_ID: 'cold-owner',
+      };
+      let caughtError = null;
+      let runtime = null;
+      try {
+        runtime = await startIp01Host(env, async ({ identity }) => {
+          const { pgIdentity, ...node } = identity;
+          return { evidence: { pgIdentity, nodes: [node] }, release: async () => {} };
+        });
+      } catch (error) {
+        caughtError = error;
+      }
+      if (runtime) {
+        const records = runtime.audit.records();
+        await runtime.stop();
+        assert.equal(records.some((r) => r.type === 'host_frozen'), false, 'Cold tsx cache must NOT falsely freeze host');
+      } else {
+        // Without a live PG server, pool.query fails AFTER clean preloading; verify audit log has ZERO host_frozen!
+        const fs = await import('node:fs');
+        const path = await import('node:path');
+        const auditPath = path.join(env.IP01_ROOT, 'ip01-host-audit.jsonl');
+        const freezePath = path.join(env.IP01_ROOT, 'ip01-audit-frozen');
+        assert.equal(fs.existsSync(freezePath), false, 'Cold tsx cache must NOT create durable freeze marker');
+        const lines = fs.existsSync(auditPath)
+          ? fs.readFileSync(auditPath, 'utf8').trim().split('\\n').filter(Boolean).map((l) => JSON.parse(l))
+          : [];
+        assert.equal(lines.some((r) => r.type === 'host_frozen'), false, 'Cold tsx cache must NOT write host_frozen');
+        assert.ok(caughtError, 'Expected PG connection error without live DB');
+      }
+    `;
+    await promisify(execFile)(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', cleanEntry], {
+      cwd: path.resolve(import.meta.dirname, '..'),
+      env: { ...process.env, ...env, TMPDIR: coldTmp, XDG_CACHE_HOME: coldXdg },
+    });
+
+    // 2) Negative control under brand-new empty TMPDIR: injecting a real Worker during startup MUST STILL freeze!
+    const coldTmpNeg = fs.mkdtempSync(path.join(process.cwd(), '.web01-cold-tmp-neg-'));
+    const coldXdgNeg = fs.mkdtempSync(path.join(process.cwd(), '.web01-cold-xdg-neg-'));
+    startupRoots.push(coldTmpNeg, coldXdgNeg);
+    const workerEntry = `
+      import assert from 'node:assert/strict';
+      import { Worker } from 'node:worker_threads';
+      import { startIp01Host } from './scripts/start-host.ts';
+      const runtime = await startIp01Host(process.env, async ({ identity }) => {
+        const w = new Worker('import { parentPort } from "node:worker_threads"; parentPort?.postMessage("x");', { eval: true });
+        await new Promise((resolve) => w.once('exit', resolve));
+        const { pgIdentity, ...node } = identity;
+        return { evidence: { pgIdentity, nodes: [node] }, release: async () => {} };
+      });
+      try {
+        assert.equal(runtime.status().state, 'readonly_pending_verification');
+        assert.equal(runtime.status().reason, 'audit_integrity_unverified');
+        assert.equal(runtime.audit.records().some((r) => r.type === 'host_frozen' && r.reason === 'reconciliation_failed'), true);
+      } finally {
+        await runtime.stop();
+      }
+      // Restart on same IP01_ROOT must remain durably frozen and return HTTP 423!
+      const restarted = await startIp01Host(process.env, async ({ identity }) => {
+        const { pgIdentity, ...node } = identity;
+        return { evidence: { pgIdentity, nodes: [node] }, release: async () => {} };
+      });
+      try {
+        assert.equal(restarted.status().state, 'readonly_pending_verification');
+        assert.equal(restarted.status().reason, 'audit_integrity_unverified');
+        const res = await fetch(restarted.url + '/api/plane1/ip01/handshake', { headers: { connection: 'close' } });
+        assert.equal(res.status, 423);
+      } finally {
+        await restarted.stop();
+      }
+    `;
+    await promisify(execFile)(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', workerEntry], {
+      cwd: path.resolve(import.meta.dirname, '..'),
+      env: { ...process.env, ...env, IP01_ROOT: workerRoot, TMPDIR: coldTmpNeg, XDG_CACHE_HOME: coldXdgNeg },
+    });
+  }, 30_000);
+
+  it('PR #16 R3 Fix 2 (P1-3): stale in-flight ip01/view 401/403 while reconnect health is in flight unconditionally wipes draft across consecutive reconnects', async () => {
+    const { resolveIp01ReconnectDraft } = await import('../src/host-app.tsx');
+    for (const staleStatus of [401, 403] as const) {
+      const staleView = deferredResponse();
+      const reconnectHealth = deferredResponse();
+      let healthCount = 0;
+      const fetchImpl = vi.fn<typeof fetch>(async (input) => {
+        const parsed = new URL(String(input), 'http://127.0.0.1');
+        if (parsed.pathname === health) {
+          healthCount += 1;
+          if (healthCount === 2) return reconnectHealth.promise;
+          return Response.json(summary);
+        }
+        if (parsed.pathname === handshake) {
+          return Response.json({ ok: true, role: 'owner', canManage: true, actorId: 'owner-1', ip01 });
+        }
+        if (parsed.pathname === '/api/plane1/ip01/view') {
+          return staleView.promise;
+        }
+        throw new Error(`Unexpected path: ${parsed.pathname}`);
+      });
+
+      const adapter = new HttpCockpitAdapter({
+        baseUrl: 'http://127.0.0.1',
+        sessionToken: 'owner-tok',
+        fetchImpl,
+      });
+      const revokedEpochs: number[] = [];
+      const unsubscribe = adapter.subscribeDraftRevocation((epoch) => revokedEpochs.push(epoch));
+      try {
+        // Initial handshake (generation 1)
+        expect(await adapter.checkAccess({ ip01Expected: true })).toMatchObject({ kind: 'owner', actorId: 'owner-1' });
+        const scope = {
+          deploymentId: ip01.deploymentId,
+          bootGeneration: ip01.bootGeneration,
+          role: 'owner' as const,
+          actorId: 'owner-1',
+          projectId: 'proj-1',
+          botId: 'bot_cos',
+          conversationId: 'conv-A',
+        };
+        const savedSnapshot = { scope, text: 'secret unsent draft', revocationEpoch: adapter.getDraftRevocationEpoch() };
+
+        // Start in-flight ip01/view on generation 1
+        const viewPromise = adapter.recordIp01View('diff').catch(() => {});
+
+        // Start reconnect #1 (generation 2) with health held in flight
+        const reconnect1Promise = adapter.checkAccess({ ip01Expected: true, reconnect: true });
+        await vi.waitFor(() => expect(healthCount).toBe(2));
+
+        // Now older in-flight ip01/view (generation 1) returns 401 ACCESS_LOST / 403 while health is still in flight!
+        staleView.resolve(Response.json({ ok: false, code: 'ACCESS_LOST' }, { status: staleStatus }));
+        await viewPromise;
+
+        // MUST immediately bump draftRevocationEpoch and fire synchronous listener even though generation was superseded!
+        expect(revokedEpochs.length).toBeGreaterThanOrEqual(1);
+        expect(adapter.getDraftRevocationEpoch()).toBeGreaterThan(savedSnapshot.revocationEpoch);
+        expect(resolveIp01ReconnectDraft(savedSnapshot, scope, adapter.getDraftRevocationEpoch())).toBe('');
+
+        // Complete reconnect #1 AND reconnect #2 — pre-revocation draft MUST NEVER be restored!
+        reconnectHealth.resolve(Response.json(summary));
+        expect(await reconnect1Promise).toMatchObject({ kind: 'owner', actorId: 'owner-1' });
+        expect(resolveIp01ReconnectDraft(savedSnapshot, scope, adapter.getDraftRevocationEpoch())).toBe('');
+
+        expect(await adapter.checkAccess({ ip01Expected: true, reconnect: true })).toMatchObject({ kind: 'owner', actorId: 'owner-1' });
+        expect(resolveIp01ReconnectDraft(savedSnapshot, scope, adapter.getDraftRevocationEpoch())).toBe('');
+      } finally {
+        unsubscribe();
+      }
+    }
+  });
+
+  it('PR #16 R3 Fix 3 (P2): messages 403 and decisions 401 during hydrateAll reject immediately with clearDraft and set lastRevocationReason instead of hanging', async () => {
+    for (const [faultPath, faultStatus] of [
+      ['/api/plane1/messages', 403],
+      ['/api/plane1/decisions', 401],
+    ] as const) {
+      const fetchImpl = vi.fn<typeof fetch>(async (input) => {
+        const parsed = new URL(String(input), 'http://127.0.0.1');
+        if (parsed.pathname === health) return Response.json(summary);
+        if (parsed.pathname === handshake) {
+          return Response.json({ ok: true, role: 'owner', canManage: true, actorId: 'owner-1', ip01 });
+        }
+        if (parsed.pathname === faultPath) {
+          return Response.json({ ok: false, code: 'ACCESS_LOST' }, { status: faultStatus });
+        }
+        if (parsed.pathname === '/api/plane1/bots') {
+          return Response.json({
+            ok: true,
+            bots: [{ id: 'bot_cos', name: 'CoS', slotIndex: 1, status: 'idle', unreadNeedsYouCount: 0 }],
+            engines: [],
+            defaultEngineSelection: { engine: 'agy', model: 'gemini-4-neon', effort: 'xhigh' },
+          });
+        }
+        if (parsed.pathname === '/api/plane1/worktrees') return Response.json({ ok: true, worktrees: [] });
+        if (parsed.pathname === '/api/plane1/quota') {
+          return Response.json({
+            ok: true, buckets: [], singleActiveOwnership: { active: false, ownerBotId: null, ownerBotName: null, runId: null },
+          });
+        }
+        if (parsed.pathname === '/api/plane1/decisions') return Response.json({ ok: true, decisions: [] });
+        if (parsed.pathname.includes('/browser-ops/')) {
+          return Response.json({
+            ok: true,
+            browserOps: {
+              currentUrl: null, pageTitle: 'idle', status: 'idle', screenshotUrl: null,
+              screenshotCapturedAt: null, actionTrace: [], pendingIrreversibleAction: null,
+            },
+          });
+        }
+        if (parsed.pathname === '/api/plane1/messages') {
+          return Response.json({
+            ok: true, botId: 'bot_cos', messages: [], sessions: [],
+            sourceScope: { projectId: 'proj-1', botId: 'bot_cos', conversationId: 'conv-1' },
+            sourceLinksByMessageId: [],
+          });
+        }
+        throw new Error(`Unexpected path: ${parsed.pathname}`);
+      });
+
+      const adapter = new HttpCockpitAdapter({
+        baseUrl: 'http://127.0.0.1',
+        sessionToken: 'owner-tok',
+        fetchImpl,
+      });
+      await adapter.checkAccess({ ip01Expected: true });
+      const epochBefore = adapter.getDraftRevocationEpoch();
+      let caught: unknown = null;
+      try {
+        await adapter.hydrateAll({ healthChecked: true });
+      } catch (error) {
+        caught = error;
+      }
+      expect(caught).toBeInstanceOf(Error);
+      expect((caught as { clearDraft?: boolean }).clearDraft).toBe(true);
+      expect(adapter.getDraftRevocationEpoch()).toBeGreaterThan(epochBefore);
+      expect(adapter.getState().lastRevocationReason).toBeTruthy();
+    }
   });
 });

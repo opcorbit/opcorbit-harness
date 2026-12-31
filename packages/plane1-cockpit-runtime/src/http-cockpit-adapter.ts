@@ -145,11 +145,13 @@ export class HttpCockpitAdapter implements CockpitAdapter {
   private readonly defaultBrowserTargetUrl: string | null;
   private readonly fetchImpl: typeof fetch;
   private readonly listeners = new Set<Plane1CockpitStateListener>();
+  private readonly draftRevocationListeners = new Set<(epoch: number) => void>();
   private state: Plane1CockpitClientState;
   private ip01Detected = false;
   private ip01WritesBlocked = false;
   private lockedIp01Role: Ip01Role | null = null;
   private accessGeneration = 0;
+  private draftRevocationEpoch = 0;
   private lastVerifiedIp01Status: Ip01HealthStatus | null = null;
   private activeStreamAbortController: AbortController | null = null;
   private activeScreenshotObjectUrl: string | null = null;
@@ -205,6 +207,29 @@ export class HttpCockpitAdapter implements CockpitAdapter {
 
   getState(): Plane1CockpitClientState {
     return this.state;
+  }
+
+  getDraftRevocationEpoch(): number {
+    return this.draftRevocationEpoch;
+  }
+
+  subscribeDraftRevocation(listener: (epoch: number) => void): () => void {
+    this.draftRevocationListeners.add(listener);
+    return () => {
+      this.draftRevocationListeners.delete(listener);
+    };
+  }
+
+  private recordDraftRevocation(): void {
+    this.draftRevocationEpoch += 1;
+    const epoch = this.draftRevocationEpoch;
+    for (const listener of this.draftRevocationListeners) {
+      try {
+        listener(epoch);
+      } catch {
+        // Isolate subscriber failures so unconditional draft revocation never aborts.
+      }
+    }
   }
 
   setSendingBlocked(reason: string | null): void {
@@ -433,6 +458,11 @@ export class HttpCockpitAdapter implements CockpitAdapter {
     }
     const generation = this.accessGeneration;
     const response = await this.fetchImpl(`${this.baseUrl}${path}`, init);
+    // Unconditionally invalidate any saved IP01 reconnect draft on EVERY 401/403 response,
+    // even if this request belongs to a superseded generation or probe while reconnect is in flight.
+    if (response.status === 401 || response.status === 403) {
+      this.recordDraftRevocation();
+    }
     if (!probe && generation === this.accessGeneration) this.observeIp01Access(response.status);
     return response;
   }
@@ -474,10 +504,12 @@ export class HttpCockpitAdapter implements CockpitAdapter {
     if (!this.ip01Detected && !this.state.ip01) return;
     if (code === 401 || code === 403) {
       this.ip01WritesBlocked = true;
+      this.recordDraftRevocation();
       this.onSessionRevoked('查看权限已失效。');
     }
     if (code !== 423) return;
     this.ip01WritesBlocked = true;
+    this.recordDraftRevocation();
     const status = (data as { ip01?: unknown } | null)?.ip01;
     if (isIp01HealthStatus(status) && status.state === 'readonly_pending_verification') {
       this.setState({ ip01: status });
@@ -511,13 +543,17 @@ export class HttpCockpitAdapter implements CockpitAdapter {
     const timeout = AbortSignal.timeout(8000);
     const probe = { probe: true, signal: signal ? AbortSignal.any([signal, timeout]) : timeout };
     const modeVersion = this.executionModeVersion;
-    const error = (message: string, clearDraft = false): Plane1HostAccess => ({
-      kind: 'error',
-      ip01: this.ip01Detected,
-      message,
-      ...(clearDraft ? { clearDraft: true } : {}),
-    });
+    const error = (message: string, clearDraft = false): Plane1HostAccess => {
+      if (clearDraft) this.recordDraftRevocation();
+      return {
+        kind: 'error',
+        ip01: this.ip01Detected,
+        message,
+        ...(clearDraft ? { clearDraft: true } : {}),
+      };
+    };
     const readonly = (candidate: unknown): Plane1HostAccess => {
+      this.recordDraftRevocation();
       this.ip01WritesBlocked = true;
       const status = isIp01HealthStatus(candidate) && candidate.state === 'readonly_pending_verification' ? candidate
         : this.lastVerifiedIp01Status && { ...this.lastVerifiedIp01Status,
@@ -675,9 +711,16 @@ export class HttpCockpitAdapter implements CockpitAdapter {
   }
 
   private async fetchProjection<T>(path: string, required = false): Promise<T | null> {
+    const generation = this.accessGeneration;
     const response = await this.fetchJson<T>(path, this.ip01Detected ? { signal: AbortSignal.timeout(8000) } : undefined);
     if (response.ok) return response.data;
-    if (required) throw new Error(`加载 ${path} 失败（HTTP ${response.status}）`);
+    if (required) {
+      const error = new Error(`加载 ${path} 失败（HTTP ${response.status}）`);
+      if (response.status === 401 || response.status === 403) {
+        throw Object.assign(error, { clearDraft: true, revoked: true, accessGeneration: generation });
+      }
+      throw error;
+    }
     return null;
   }
 
@@ -691,7 +734,10 @@ export class HttpCockpitAdapter implements CockpitAdapter {
     try {
       data = await load();
     } catch (error) {
-      if (isCurrent()) throw error;
+      const revokedCurrent =
+        (error as { revoked?: boolean; accessGeneration?: number } | null)?.revoked === true &&
+        (error as { accessGeneration?: number } | null)?.accessGeneration === this.accessGeneration;
+      if (isCurrent() || revokedCurrent) throw error;
       return;
     }
     if (data !== null && isCurrent()) await publish(data);
@@ -1422,6 +1468,7 @@ export class HttpCockpitAdapter implements CockpitAdapter {
   };
 
   onSessionRevoked = (reason: string): void => {
+    this.recordDraftRevocation();
     this.botSelectionVersion += 1;
     this.beginRead('decisions');
     this.beginRead('messages');

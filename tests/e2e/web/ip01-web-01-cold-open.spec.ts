@@ -879,6 +879,120 @@ process.once('SIGTERM', () => {
     }
   });
 
+  test('PR #16 R3: stale in-flight ip01/view 401/403 wipes draft across consecutive reconnects, and messages 403 / decisions 401 exit verifying < 2s with Retry', async ({ page }) => {
+    await page.goto(`${web}/cockpit`);
+    await expect(page.getByTestId('plane1-cockpit-shell')).toBeVisible();
+
+    // Part A (P1-3 concurrency race): Hold reconnect health in flight while a prior
+    // in-flight POST /api/plane1/ip01/view returns 401 ACCESS_LOST (and separately 403).
+    // Assert old draft is permanently wiped ('') across BOTH reconnect #1 and reconnect #2!
+    for (const staleStatus of [401, 403] as const) {
+      await page.getByTestId('composer-textarea').fill(`stale-view-${staleStatus}-secret`);
+      await expect(page.getByTestId('composer-textarea')).toHaveValue(`stale-view-${staleStatus}-secret`);
+
+      let releaseStaleView!: () => void;
+      let staleViewArrived!: () => void;
+      const staleViewReady = new Promise<void>((resolve) => { staleViewArrived = resolve; });
+      const staleViewGate = new Promise<void>((resolve) => { releaseStaleView = resolve; });
+      let heldView = false;
+
+      let releaseReconnectHealth!: () => void;
+      let reconnectHealthArrived!: () => void;
+      const reconnectHealthReady = new Promise<void>((resolve) => { reconnectHealthArrived = resolve; });
+      const reconnectHealthGate = new Promise<void>((resolve) => { releaseReconnectHealth = resolve; });
+      let heldHealth = false;
+
+      const viewPattern = `**${api}ip01/view*`;
+      const healthPattern = `**${api}health?reconnect=1*`;
+      await page.route(viewPattern, async (route) => {
+        if (!heldView && route.request().method() === 'POST') {
+          heldView = true;
+          staleViewArrived();
+          await staleViewGate;
+          await route.fulfill({
+            status: staleStatus,
+            contentType: 'application/json',
+            body: JSON.stringify({ ok: false, code: staleStatus === 401 ? 'ACCESS_LOST' : 'FORBIDDEN' }),
+          });
+          return;
+        }
+        await route.continue();
+      });
+      await page.route(healthPattern, async (route) => {
+        if (!heldHealth) {
+          heldHealth = true;
+          reconnectHealthArrived();
+          await reconnectHealthGate;
+        }
+        await route.continue();
+      });
+
+      try {
+        // Trigger a view mutation so POST /api/plane1/ip01/view is actively in flight.
+        await page.getByTestId('header-toggle-diff-btn').click();
+        await staleViewReady;
+
+        // Trigger reconnect #1 and wait until health?reconnect=1 is actively in flight (new accessGeneration).
+        const reconnect1Handshake = page.waitForResponse((res) => res.url().endsWith(`${api}ip01/handshake?reconnect=1`));
+        await page.evaluate(() => window.dispatchEvent(new Event('online')));
+        await reconnectHealthReady;
+
+        // Now resolve the older superseded ip01/view with 401 / 403 while reconnect health is still in flight!
+        releaseStaleView();
+        // Give the browser microtask/fetch pipeline a moment to process the stale 401/403 before health resolves.
+        await page.waitForTimeout(80);
+        releaseReconnectHealth();
+
+        expect((await reconnect1Handshake).status()).toBe(200);
+        await expect(page.getByTestId('plane1-cockpit-shell')).toBeVisible();
+        // Reconnect #1 MUST NOT restore the revoked draft!
+        await expect(page.getByTestId('composer-textarea')).toHaveValue('');
+      } finally {
+        releaseStaleView();
+        releaseReconnectHealth();
+        await page.unroute(viewPattern);
+        await page.unroute(healthPattern);
+      }
+
+      // Trigger reconnect #2 — old draft MUST STILL remain wiped ('')!
+      const reconnect2Handshake = page.waitForResponse((res) => res.url().endsWith(`${api}ip01/handshake?reconnect=1`));
+      await page.evaluate(() => window.dispatchEvent(new Event('online')));
+      expect((await reconnect2Handshake).status()).toBe(200);
+      await expect(page.getByTestId('plane1-cockpit-shell')).toBeVisible();
+      await expect(page.getByTestId('composer-textarea')).toHaveValue('');
+    }
+
+    // Part B (New P2): messages 403 and decisions 401 must exit verifying within < 2s,
+    // render retryable error gate with visible Retry button, wipe draft, and recover cleanly on 200!
+    for (const [label, pattern, status] of [
+      ['messages-403', `**${api}messages*`, 403],
+      ['decisions-401', `**${api}decisions*`, 401],
+    ] as const) {
+      await page.getByTestId('composer-textarea').fill(`draft-before-${label}`);
+      await expect(page.getByTestId('composer-textarea')).toHaveValue(`draft-before-${label}`);
+      await page.route(pattern, (route) => route.fulfill({
+        status,
+        contentType: 'application/json',
+        body: JSON.stringify({ ok: false, code: status === 401 ? 'ACCESS_LOST' : 'FORBIDDEN' }),
+      }));
+      try {
+        const startedAt = Date.now();
+        await page.evaluate(() => window.dispatchEvent(new Event('online')));
+        await expect(page.getByRole('button', { name: '重试连接' })).toBeVisible({ timeout: 2000 });
+        await expect(page.getByText('正在核验本地运行时与访问权限。')).toHaveCount(0);
+        await expect(page.locator('main [role="alert"]')).toContainText('查看权限已失效。');
+        await expect(page.getByTestId('plane1-cockpit-shell')).toHaveCount(0);
+        expect(Date.now() - startedAt).toBeLessThan(2000);
+      } finally {
+        await page.unroute(pattern);
+      }
+      // Clicking Retry recovers cleanly when backend returns 200, with wiped draft empty!
+      await page.getByRole('button', { name: '重试连接' }).click();
+      await expect(page.getByTestId('plane1-cockpit-shell')).toBeVisible();
+      await expect(page.getByTestId('composer-textarea')).toHaveValue('');
+    }
+  });
+
   test('P1-03 live PostgreSQL lease loss immediately removes the writable cockpit', async ({ page }) => {
     await page.goto(`${web}/cockpit`);
     await expect(page.getByTestId('plane1-cockpit-shell')).toBeVisible();

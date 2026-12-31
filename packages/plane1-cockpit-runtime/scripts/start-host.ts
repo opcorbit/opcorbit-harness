@@ -335,6 +335,34 @@ export function observeIp01Startup(deps: ObserveIp01StartupDeps = {}) {
   };
 }
 
+interface PreloadedIp01RuntimeModules {
+  readonly createAppPool?: (typeof import('../../../db/pools.ts'))['createAppPool'];
+  readonly Plane1RuntimeServer?: (typeof import('../src/server.ts'))['Plane1RuntimeServer'];
+  readonly RemoteRunnerCoordinator?: (typeof import('../../plane1-remote-and-push/src/runner/coordinator.js'))['RemoteRunnerCoordinator'];
+}
+
+async function preloadIp01RuntimeModules(
+  env: NodeJS.ProcessEnv,
+  verify: Ip01PgVerifier | undefined,
+): Promise<PreloadedIp01RuntimeModules> {
+  // Eagerly resolve/compile legitimate local runtime modules BEFORE opening the
+  // cold-start observer so cold tsx/esbuild caches under empty TMPDIR/XDG_CACHE_HOME
+  // never spawn compilation workers inside `observeIp01Startup()`, while preserving
+  // strict inbound-daemon isolation in IP01 mode.
+  if (!verify) {
+    await import('pg');
+  }
+  if (!env.PLANE1_SESSION_TOKEN) {
+    return {};
+  }
+  const { createAppPool } = await import('../../../db/pools.ts');
+  const { Plane1RuntimeServer } = await import('../src/server.ts');
+  const RemoteRunnerCoordinator = env.IP01_RUNNER_URL
+    ? (await import('../../plane1-remote-and-push/src/runner/coordinator.js')).RemoteRunnerCoordinator
+    : undefined;
+  return { createAppPool, Plane1RuntimeServer, RemoteRunnerCoordinator };
+}
+
 export async function startIp01Host(
   env: NodeJS.ProcessEnv,
   verify?: Ip01PgVerifier,
@@ -343,9 +371,11 @@ export async function startIp01Host(
   if (env.OPCORBIT_BUILD_PROFILE === 'commercial') {
     throw new Error('The IP01 internal host is unavailable in the commercial profile');
   }
+  const config = readIp01Config(env);
+  const preloaded = await preloadIp01RuntimeModules(env, verify);
   const observation = observeIp01Startup();
   try {
-    return await observation.run(() => launchIp01Host(env, readIp01Config(env), verify, observeAudit, observation));
+    return await observation.run(() => launchIp01Host(env, config, verify, observeAudit, observation, preloaded));
   } finally {
     observation.close();
   }
@@ -357,6 +387,7 @@ async function launchIp01Host(
   verify: Ip01PgVerifier | undefined,
   observeAudit: Ip01AuditObserver | undefined,
   observation: ReturnType<typeof observeIp01Startup>,
+  preloaded: PreloadedIp01RuntimeModules,
 ) {
   const emitted: Ip01AuditEvent[] = [];
   let collectStartup = true;
@@ -438,8 +469,8 @@ async function launchIp01Host(
         if (!tenantId || !projectId || !actorId) throw new Error('IP01 authenticated preview requires tenant, project and owner IDs');
         const options = host.construct(() => ({ tenantId, projectId, actorId }));
         if (!options) throw new Error('IP01 host is no longer ready');
-        const { createAppPool } = await import('../../../db/pools.ts');
-        const { Plane1RuntimeServer } = await import('../src/server.ts');
+        const createAppPool = preloaded.createAppPool ?? (await import('../../../db/pools.ts')).createAppPool;
+        const Plane1RuntimeServer = preloaded.Plane1RuntimeServer ?? (await import('../src/server.ts')).Plane1RuntimeServer;
         const appUrl = new URL(env.IP01_APP_PG_URL ?? config.pgUrl);
         const verifiedUrl = new URL(config.pgUrl);
         if (appUrl.protocol !== verifiedUrl.protocol || appUrl.hostname !== verifiedUrl.hostname ||
@@ -447,7 +478,13 @@ async function launchIp01Host(
             appUrl.search || appUrl.hash) throw new Error('IP01 application pool must use the verified deployment database');
         pool = createAppPool({ DATABASE_URL: appUrl.href });
         const reviewerTokens = parseReviewerTokens(env.IP01_REVIEWER_TOKENS, actorId, env.PLANE1_SESSION_TOKEN);
-        runner = await configureIp01Runner(env, options.projectId, config.identity.root, runnerReady);
+        runner = await configureIp01Runner(
+          env,
+          options.projectId,
+          config.identity.root,
+          runnerReady,
+          preloaded.RemoteRunnerCoordinator,
+        );
         await pool.query('SELECT 1 FROM ip01_drafts LIMIT 0');
         await pool.query('SELECT 1 FROM ip01_internal_report_versions LIMIT 0');
         runtime = new Plane1RuntimeServer({
@@ -541,7 +578,11 @@ function parseReviewerTokens(raw: string | undefined, ownerId: string, ownerToke
 }
 
 async function configureIp01Runner(
-  env: NodeJS.ProcessEnv, projectId: string, root: string, startupReady: Promise<boolean>,
+  env: NodeJS.ProcessEnv,
+  projectId: string,
+  root: string,
+  startupReady: Promise<boolean>,
+  preloadedCoordinator?: (typeof import('../../plane1-remote-and-push/src/runner/coordinator.js'))['RemoteRunnerCoordinator'],
 ): Promise<Ip01Runner | undefined> {
   if (!env.IP01_RUNNER_URL) return undefined;
   const { IP01_RUNNER_NODE_ID: nodeId, IP01_RUNNER_SECRET: sharedSecret, IP01_STOP_CONTROL_URL, IP01_STOP_CONTROL_TOKEN } = env;
@@ -555,7 +596,8 @@ async function configureIp01Runner(
       controlUrl.username || controlUrl.password || controlUrl.pathname !== '/control/v1/ip01/detached-stop') {
     throw new Error('IP01 stop control requires a separate loopback ingress');
   }
-  const { RemoteRunnerCoordinator } = await import('../../plane1-remote-and-push/src/runner/coordinator.js');
+  const RemoteRunnerCoordinator =
+    preloadedCoordinator ?? (await import('../../plane1-remote-and-push/src/runner/coordinator.js')).RemoteRunnerCoordinator;
   const coordinator = new RemoteRunnerCoordinator({
     sharedSecret, dispatchLedgerDir: path.join(root, 'runner-dispatch-ledger'),
     async fetchImpl(input, init) {

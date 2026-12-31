@@ -89,6 +89,7 @@ export interface Ip01ReconnectDraftScope {
 export interface Ip01ReconnectDraftSnapshot {
   readonly scope: Ip01ReconnectDraftScope;
   readonly text: string;
+  readonly revocationEpoch?: number;
 }
 
 /**
@@ -134,8 +135,16 @@ export function shouldResetIp01DraftOnScopeChange(
 export function resolveIp01ReconnectDraft(
   snapshot: Ip01ReconnectDraftSnapshot | null,
   nextScope: Ip01ReconnectDraftScope | null,
+  currentRevocationEpoch?: number,
 ): string {
   if (!snapshot || !nextScope || snapshot.text.length === 0) return '';
+  if (
+    currentRevocationEpoch !== undefined &&
+    snapshot.revocationEpoch !== undefined &&
+    snapshot.revocationEpoch !== currentRevocationEpoch
+  ) {
+    return '';
+  }
   const savedActorId = snapshot.scope.actorId?.trim() ?? '';
   const nextActorId = nextScope.actorId?.trim() ?? '';
   if (!savedActorId || !nextActorId || savedActorId !== nextActorId) {
@@ -321,6 +330,13 @@ export function Plane1ThinHostApp({
     }
   }), [adapter]);
 
+  // Synchronously wipe saved IP01 draft on ANY HTTP 401/403 or revocation signal,
+  // even from a superseded in-flight request while reconnect health/handshake is pending.
+  useEffect(() => adapter.subscribeDraftRevocation(() => {
+    ip01ReconnectDraftRef.current = null;
+    pendingReconnectRestoreRef.current = '';
+  }), [adapter]);
+
   useEffect(() => {
     const controller = new AbortController();
     activeAccessAbortRef.current = controller;
@@ -391,18 +407,32 @@ export function Plane1ThinHostApp({
         }
         if (next.kind === 'owner') await adapter.hydrateAll({ healthChecked: true });
         if (controller.signal.aborted || streamFailed) return;
-        if (adapter.getState().lastRevocationReason) {
+        const hydrationRevocation = adapter.getState().lastRevocationReason;
+        if (hydrationRevocation) {
           clearSavedDraft();
+          onHydrationErrorRef.current?.(hydrationRevocation);
+          setAccess({ kind: 'error', ip01: true, message: hydrationRevocation, clearDraft: true });
           return;
         }
         if (adapter.getState().ip01?.state === 'ready') {
           await adapter.recordIp01View(next.kind === 'owner' ? 'workspace' : 'review_reports');
         }
         if (controller.signal.aborted || streamFailed) return;
+        const postViewRevocation = adapter.getState().lastRevocationReason;
+        if (postViewRevocation) {
+          clearSavedDraft();
+          onHydrationErrorRef.current?.(postViewRevocation);
+          setAccess({ kind: 'error', ip01: true, message: postViewRevocation, clearDraft: true });
+          return;
+        }
         if (next.kind === 'owner') {
           const latestState = adapter.getState();
           const nextScope = buildIp01DraftScope('owner', verifiedActorIdRef.current, latestState);
-          const restored = resolveIp01ReconnectDraft(ip01ReconnectDraftRef.current, nextScope);
+          const restored = resolveIp01ReconnectDraft(
+            ip01ReconnectDraftRef.current,
+            nextScope,
+            adapter.getDraftRevocationEpoch(),
+          );
           if (!restored) ip01ReconnectDraftRef.current = null;
           pendingReconnectRestoreRef.current = restored;
           lastOwnerScopeKeyRef.current = ownerScopeKeyFromState(latestState);
@@ -488,7 +518,17 @@ export function Plane1ThinHostApp({
         writing = writing.then(() => adapter.recordIp01View(view)).catch(() => {
           if (!active) return;
           active = false;
-          setAccess({ kind: 'error', ip01: true, message: '视图审计待核，请重试连接。' });
+          const revocation = adapter.getState().lastRevocationReason;
+          if (revocation) {
+            ip01ReconnectDraftRef.current = null;
+            pendingReconnectRestoreRef.current = '';
+          }
+          setAccess({
+            kind: 'error',
+            ip01: true,
+            message: revocation ?? '视图审计待核，请重试连接。',
+            ...(revocation ? { clearDraft: true } : {}),
+          });
         });
       }
     });
@@ -519,14 +559,14 @@ export function Plane1ThinHostApp({
       </Ip01Gate>
     );
   }
-  if (access.kind === 'waiting') {
-    return <Ip01Gate ip01={needsNotice}><p role="status">正在核验本地运行时与访问权限。</p></Ip01Gate>;
-  }
-  if (access.kind === 'error' || lostAccess) {
+  if (access.kind === 'error' || (lostAccess && access.kind !== 'waiting')) {
     return <Ip01Gate ip01={needsNotice}>
       <p role="alert">{lostAccess ? state.lastRevocationReason : access.kind === 'error' ? access.message : null}</p>
       {reconnect}
     </Ip01Gate>;
+  }
+  if (access.kind === 'waiting') {
+    return <Ip01Gate ip01={needsNotice}><p role="status">正在核验本地运行时与访问权限。</p></Ip01Gate>;
   }
   if (access.kind === 'reviewer') return <Ip01Gate ip01><Ip01ReportPanel actions={adapter.ip01Actions} /></Ip01Gate>;
 
@@ -584,7 +624,9 @@ export function Plane1ThinHostApp({
               }
               const latestState = adapter.getState();
               const scope = buildIp01DraftScope('owner', verifiedActorIdRef.current, latestState);
-              ip01ReconnectDraftRef.current = scope ? { scope, text } : null;
+              ip01ReconnectDraftRef.current = scope
+                ? { scope, text, revocationEpoch: adapter.getDraftRevocationEpoch() }
+                : null;
             }
           : undefined
       }
