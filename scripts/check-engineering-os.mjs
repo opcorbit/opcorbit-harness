@@ -49,10 +49,6 @@ const expiryFieldNames = new Set([
   'valid_until',
 ]);
 const isoDateLiteralRegex = /^(\d{4})-\d{2}-\d{2}(?:[T ][\d:.+-Z]+)?$/;
-const jsonExpiryPropertyRegex = new RegExp(
-  `"(${[...expiryFieldNames].join('|')})"\\s*:\\s*"(\\d{4}-\\d{2}-\\d{2}(?:[T ][\\d:.+-Z]+)?)"`,
-  'g',
-);
 
 function physicalLines(content) {
   const lines = content.replace(/^\uFEFF/, '').split(/\r\n|\n|\r/);
@@ -371,11 +367,13 @@ function extractHardcodedIsoLiteral(expr) {
     return matchIsoStringNode(unwrapExpression(e.arguments[0]));
   }
 
-  // `new Date('2026-12-31T00:00:00.000Z').toISOString()`
+  // `new Date('2026-12-31T00:00:00.000Z').toISOString()` / `.getTime()` / `.valueOf()`
   if (
     ts.isCallExpression(e) &&
     ts.isPropertyAccessExpression(e.expression) &&
-    e.expression.name.text === 'toISOString' &&
+    (e.expression.name.text === 'toISOString' ||
+      e.expression.name.text === 'getTime' ||
+      e.expression.name.text === 'valueOf') &&
     e.arguments.length === 0
   ) {
     return extractHardcodedIsoLiteral(e.expression.expression);
@@ -424,16 +422,43 @@ function classifyClockCall(callExpr) {
   if (root !== 'vi' && root !== 'jest') return null;
 
   if (method === 'useFakeTimers') {
+    let fakesDate = true;
     let pinsNow = false;
     const firstArg = callExpr.arguments[0] ? unwrapExpression(callExpr.arguments[0]) : null;
     if (firstArg && ts.isObjectLiteralExpression(firstArg)) {
-      pinsNow = firstArg.properties.some(
-        (prop) =>
-          (ts.isPropertyAssignment(prop) || ts.isShorthandPropertyAssignment(prop)) &&
-          propertyNameText(prop.name) === 'now',
-      );
+      for (const prop of firstArg.properties) {
+        if (!ts.isPropertyAssignment(prop) && !ts.isShorthandPropertyAssignment(prop)) {
+          continue;
+        }
+        const propName = propertyNameText(prop.name);
+        if (propName === 'now') {
+          pinsNow = true;
+        } else if (propName === 'toFake' && ts.isPropertyAssignment(prop)) {
+          const val = unwrapExpression(prop.initializer);
+          if (ts.isArrayLiteralExpression(val)) {
+            let hasSpread = false;
+            let includesDate = false;
+            for (const elem of val.elements) {
+              if (ts.isSpreadElement(elem)) {
+                hasSpread = true;
+              } else {
+                const unwrapped = unwrapExpression(elem);
+                if (
+                  (ts.isStringLiteral(unwrapped) || ts.isNoSubstitutionTemplateLiteral(unwrapped)) &&
+                  unwrapped.text === 'Date'
+                ) {
+                  includesDate = true;
+                }
+              }
+            }
+            if (!hasSpread && !includesDate) {
+              fakesDate = false;
+            }
+          }
+        }
+      }
     }
-    return { kind: 'useFakeTimers', pinsNow };
+    return { kind: 'useFakeTimers', fakesDate, pinsNow: fakesDate && pinsNow };
   }
   if (method === 'setSystemTime') {
     return { kind: 'setSystemTime' };
@@ -442,6 +467,25 @@ function classifyClockCall(callExpr) {
     return { kind: 'useRealTimers' };
   }
   return null;
+}
+
+function cloneClockState(state) {
+  return { fakeTimers: state.fakeTimers, systemTime: state.systemTime };
+}
+
+function joinClockStates(states) {
+  if (states.length === 0) {
+    return { fakeTimers: false, systemTime: false };
+  }
+  return {
+    fakeTimers: states.every((s) => s.fakeTimers),
+    systemTime: states.every((s) => s.systemTime),
+  };
+}
+
+function assignClockState(target, next) {
+  target.fakeTimers = next.fakeTimers;
+  target.systemTime = next.systemTime;
 }
 
 function isFunctionLikeNode(node) {
@@ -483,8 +527,10 @@ function scanCodeAstForClockViolations(relFile, raw, ext, violations) {
     const effect = classifyClockCall(callExpr);
     if (!effect) return;
     if (effect.kind === 'useFakeTimers') {
-      state.fakeTimers = true;
-      if (effect.pinsNow) state.systemTime = true;
+      if (effect.fakesDate) {
+        state.fakeTimers = true;
+        if (effect.pinsNow) state.systemTime = true;
+      }
     } else if (effect.kind === 'setSystemTime') {
       state.systemTime = true;
     } else if (effect.kind === 'useRealTimers') {
@@ -493,18 +539,18 @@ function scanCodeAstForClockViolations(relFile, raw, ext, violations) {
     }
   }
 
-  function walkExpressionOrClause(node, state, hookFrozen) {
+  function walkExpressionOrClause(node, state, hookState) {
     if (!node) return;
 
     if (isFunctionLikeNode(node)) {
-      analyzeFunctionBody(node, { fakeTimers: state.fakeTimers, systemTime: state.systemTime }, hookFrozen);
+      analyzeFunctionBody(node, cloneClockState(state), cloneClockState(hookState));
       return;
     }
 
     if (ts.isPropertyAssignment(node)) {
       const field = propertyNameText(node.name);
       recordIfViolation(field, node.initializer, state);
-      walkExpressionOrClause(node.initializer, state, hookFrozen);
+      walkExpressionOrClause(node.initializer, state, hookState);
       return;
     }
 
@@ -512,7 +558,7 @@ function scanCodeAstForClockViolations(relFile, raw, ext, violations) {
       const field = ts.isIdentifier(node.name) ? node.name.text : null;
       if (node.initializer) {
         recordIfViolation(field, node.initializer, state);
-        walkExpressionOrClause(node.initializer, state, hookFrozen);
+        walkExpressionOrClause(node.initializer, state, hookState);
       }
       return;
     }
@@ -523,14 +569,14 @@ function scanCodeAstForClockViolations(relFile, raw, ext, violations) {
     ) {
       const field = assignmentTargetField(node.left);
       recordIfViolation(field, node.right, state);
-      walkExpressionOrClause(node.left, state, hookFrozen);
-      walkExpressionOrClause(node.right, state, hookFrozen);
+      walkExpressionOrClause(node.left, state, hookState);
+      walkExpressionOrClause(node.right, state, hookState);
       return;
     }
 
     if (ts.isCallExpression(node)) {
       // Evaluate callee first so chained `vi.useFakeTimers().setSystemTime(...)` applies in order.
-      walkExpressionOrClause(node.expression, state, hookFrozen);
+      walkExpressionOrClause(node.expression, state, hookState);
       const calleeRoot = rootCalleeName(node.expression);
       const isDescribe = calleeRoot === 'describe';
       const isItOrTest = calleeRoot === 'it' || calleeRoot === 'test';
@@ -540,20 +586,18 @@ function scanCodeAstForClockViolations(relFile, raw, ext, violations) {
       for (const arg of node.arguments) {
         if (isFunctionLikeNode(arg) && (isDescribe || isItOrTest || isBeforeHook || isAfterHook)) {
           if (isDescribe) {
-            analyzeFunctionBody(arg, { fakeTimers: hookFrozen, systemTime: hookFrozen }, hookFrozen);
+            analyzeFunctionBody(arg, cloneClockState(hookState), cloneClockState(hookState));
           } else if (isItOrTest) {
-            analyzeFunctionBody(arg, { fakeTimers: hookFrozen, systemTime: hookFrozen }, hookFrozen);
+            analyzeFunctionBody(arg, cloneClockState(hookState), cloneClockState(hookState));
           } else if (isBeforeHook) {
-            const hookState = { fakeTimers: false, systemTime: false };
-            analyzeFunctionBody(arg, hookState, false);
-            if (hookState.fakeTimers && hookState.systemTime) {
-              state._hookFrozenOut = true;
-            }
+            // Sequential beforeEach/beforeAll hooks mutate hookState in declaration order
+            // (so a later beforeEach calling vi.useRealTimers() clears an earlier freeze).
+            analyzeFunctionBody(arg, hookState, cloneClockState(hookState));
           } else if (isAfterHook) {
-            analyzeFunctionBody(arg, { fakeTimers: false, systemTime: false }, false);
+            analyzeFunctionBody(arg, { fakeTimers: false, systemTime: false }, { fakeTimers: false, systemTime: false });
           }
         } else {
-          walkExpressionOrClause(arg, state, hookFrozen);
+          walkExpressionOrClause(arg, state, hookState);
         }
       }
 
@@ -561,61 +605,78 @@ function scanCodeAstForClockViolations(relFile, raw, ext, violations) {
       return;
     }
 
-    ts.forEachChild(node, (child) => walkExpressionOrClause(child, state, hookFrozen));
+    ts.forEachChild(node, (child) => walkExpressionOrClause(child, state, hookState));
   }
 
-  function analyzeFunctionBody(fnNode, localState, inheritedHookFrozen) {
+  function analyzeFunctionBody(fnNode, localState, inheritedHookState) {
     if (!fnNode.body) return;
     if (ts.isBlock(fnNode.body)) {
-      analyzeStatements(fnNode.body.statements, localState, inheritedHookFrozen);
+      analyzeStatements(fnNode.body.statements, localState, inheritedHookState);
     } else {
-      walkExpressionOrClause(fnNode.body, localState, inheritedHookFrozen);
+      walkExpressionOrClause(fnNode.body, localState, inheritedHookState);
     }
   }
 
-  function analyzeStatement(stmt, state, hookFrozenRef) {
+  function analyzeStatement(stmt, state, hookState) {
     if (ts.isFunctionDeclaration(stmt)) {
-      // Named helper functions only inherit enclosing beforeEach hook freeze, not sibling test local freezes.
-      analyzeFunctionBody(
-        stmt,
-        { fakeTimers: hookFrozenRef.value, systemTime: hookFrozenRef.value },
-        hookFrozenRef.value,
-      );
+      // Named helper functions inherit enclosing beforeEach hook state, not sibling test local freezes.
+      analyzeFunctionBody(stmt, cloneClockState(hookState), cloneClockState(hookState));
       return;
     }
 
     if (ts.isBlock(stmt)) {
-      analyzeStatements(stmt.statements, state, hookFrozenRef.value);
+      analyzeStatements(stmt.statements, state, hookState);
       return;
     }
 
     if (ts.isTryStatement(stmt)) {
-      const tryState = { fakeTimers: state.fakeTimers, systemTime: state.systemTime };
-      analyzeStatements(stmt.tryBlock.statements, tryState, hookFrozenRef.value);
+      const preTry = cloneClockState(state);
+      const tryState = cloneClockState(preTry);
+      analyzeStatements(stmt.tryBlock.statements, tryState, cloneClockState(hookState));
+      let merged = tryState;
       if (stmt.catchClause) {
-        const catchState = { fakeTimers: state.fakeTimers, systemTime: state.systemTime };
-        analyzeStatements(stmt.catchClause.block.statements, catchState, hookFrozenRef.value);
+        const catchState = cloneClockState(preTry);
+        analyzeStatements(stmt.catchClause.block.statements, catchState, cloneClockState(hookState));
+        merged = joinClockStates([tryState, catchState]);
       }
       if (stmt.finallyBlock) {
-        // Finally runs unconditionally (e.g. `finally { vi.useRealTimers(); }`) and updates outer state.
-        state.fakeTimers = tryState.fakeTimers;
-        state.systemTime = tryState.systemTime;
-        analyzeStatements(stmt.finallyBlock.statements, state, hookFrozenRef.value);
-      } else {
-        state.fakeTimers = tryState.fakeTimers;
-        state.systemTime = tryState.systemTime;
+        analyzeStatements(stmt.finallyBlock.statements, merged, cloneClockState(hookState));
       }
+      assignClockState(state, merged);
       return;
     }
 
     if (ts.isIfStatement(stmt)) {
-      walkExpressionOrClause(stmt.expression, state, hookFrozenRef.value);
-      const thenState = { fakeTimers: state.fakeTimers, systemTime: state.systemTime };
-      analyzeStatement(stmt.thenStatement, thenState, { value: hookFrozenRef.value });
+      walkExpressionOrClause(stmt.expression, state, hookState);
+      const preBranch = cloneClockState(state);
+      const thenState = cloneClockState(preBranch);
+      analyzeStatement(stmt.thenStatement, thenState, cloneClockState(hookState));
+      const elseState = cloneClockState(preBranch);
       if (stmt.elseStatement) {
-        const elseState = { fakeTimers: state.fakeTimers, systemTime: state.systemTime };
-        analyzeStatement(stmt.elseStatement, elseState, { value: hookFrozenRef.value });
+        analyzeStatement(stmt.elseStatement, elseState, cloneClockState(hookState));
       }
+      assignClockState(state, joinClockStates([thenState, elseState]));
+      return;
+    }
+
+    if (ts.isSwitchStatement(stmt)) {
+      walkExpressionOrClause(stmt.expression, state, hookState);
+      const preSwitch = cloneClockState(state);
+      const branchStates = [];
+      let hasDefault = false;
+      for (const clause of stmt.caseBlock.clauses) {
+        if (ts.isDefaultClause(clause)) hasDefault = true;
+        if (ts.isCaseClause(clause)) {
+          walkExpressionOrClause(clause.expression, cloneClockState(preSwitch), hookState);
+        }
+        const clauseState = cloneClockState(preSwitch);
+        analyzeStatements(clause.statements, clauseState, cloneClockState(hookState));
+        branchStates.push(clauseState);
+      }
+      if (!hasDefault) {
+        branchStates.push(preSwitch);
+      }
+      assignClockState(state, joinClockStates(branchStates));
       return;
     }
 
@@ -627,36 +688,66 @@ function scanCodeAstForClockViolations(relFile, raw, ext, violations) {
       ts.isDoStatement(stmt)
     ) {
       if (ts.isForStatement(stmt)) {
-        if (stmt.initializer) walkExpressionOrClause(stmt.initializer, state, hookFrozenRef.value);
-        if (stmt.condition) walkExpressionOrClause(stmt.condition, state, hookFrozenRef.value);
-        if (stmt.incrementor) walkExpressionOrClause(stmt.incrementor, state, hookFrozenRef.value);
+        if (stmt.initializer) walkExpressionOrClause(stmt.initializer, state, hookState);
+        if (stmt.condition) walkExpressionOrClause(stmt.condition, state, hookState);
+        if (stmt.incrementor) walkExpressionOrClause(stmt.incrementor, state, hookState);
       } else if (ts.isForOfStatement(stmt) || ts.isForInStatement(stmt)) {
-        walkExpressionOrClause(stmt.initializer, state, hookFrozenRef.value);
-        walkExpressionOrClause(stmt.expression, state, hookFrozenRef.value);
+        walkExpressionOrClause(stmt.initializer, state, hookState);
+        walkExpressionOrClause(stmt.expression, state, hookState);
       } else {
-        walkExpressionOrClause(stmt.expression, state, hookFrozenRef.value);
+        walkExpressionOrClause(stmt.expression, state, hookState);
       }
-      const loopState = { fakeTimers: state.fakeTimers, systemTime: state.systemTime };
-      analyzeStatement(stmt.statement, loopState, { value: hookFrozenRef.value });
+      const preLoop = cloneClockState(state);
+      const loopState = cloneClockState(preLoop);
+      analyzeStatement(stmt.statement, loopState, cloneClockState(hookState));
+      assignClockState(
+        state,
+        ts.isDoStatement(stmt) ? loopState : joinClockStates([preLoop, loopState]),
+      );
       return;
     }
 
-    state._hookFrozenOut = false;
-    walkExpressionOrClause(stmt, state, hookFrozenRef.value);
-    if (state._hookFrozenOut) {
-      hookFrozenRef.value = true;
-      state._hookFrozenOut = false;
-    }
+    walkExpressionOrClause(stmt, state, hookState);
   }
 
-  function analyzeStatements(statements, state, inheritedHookFrozen) {
-    const hookFrozenRef = { value: inheritedHookFrozen };
+  function analyzeStatements(statements, state, inheritedHookState) {
+    const hookState = cloneClockState(inheritedHookState);
     for (const stmt of statements) {
-      analyzeStatement(stmt, state, hookFrozenRef);
+      analyzeStatement(stmt, state, hookState);
     }
   }
 
-  analyzeStatements(sourceFile.statements, { fakeTimers: false, systemTime: false }, false);
+  analyzeStatements(
+    sourceFile.statements,
+    { fakeTimers: false, systemTime: false },
+    { fakeTimers: false, systemTime: false },
+  );
+}
+
+function scanJsonAstForClockViolations(relFile, raw, violations) {
+  const jsonFile = ts.parseJsonText(relFile, raw);
+  function visit(node) {
+    if (ts.isPropertyAssignment(node)) {
+      const field = propertyNameText(node.name);
+      if (field && expiryFieldNames.has(field)) {
+        const iso = matchIsoStringNode(unwrapExpression(node.initializer));
+        if (iso && iso.year > 2020 && iso.year < 2099) {
+          const { line } = jsonFile.getLineAndCharacterOfPosition(
+            node.initializer.getStart(jsonFile),
+          );
+          violations.push(
+            issue(
+              relFile,
+              line + 1,
+              `Hardcoded near-term ISO expiry/lease literal on "${field}" in JSON fixture; use <=2020 expired sentinel or >=2099 far-future sentinel`,
+            ),
+          );
+        }
+      }
+    }
+    ts.forEachChild(node, visit);
+  }
+  visit(jsonFile);
 }
 
 function clockScanRoots(root) {
@@ -690,24 +781,7 @@ function checkClockDeterminism(root) {
     const raw = readFileSync(fullPath, 'utf8');
     scannedFiles++;
     if (ext === '.json') {
-      const lines = physicalLines(raw);
-      lines.forEach((line, index) => {
-        jsonExpiryPropertyRegex.lastIndex = 0;
-        let match;
-        while ((match = jsonExpiryPropertyRegex.exec(line)) !== null) {
-          const field = match[1];
-          const year = Number(match[2].slice(0, 4));
-          // Safe historical expired sentinel (<= 2020) or static JSON far-future sentinel (>= 2099)
-          if (year <= 2020 || year >= 2099) continue;
-          violations.push(
-            issue(
-              relFile,
-              index + 1,
-              `Hardcoded near-term ISO expiry/lease literal on "${field}" in JSON fixture; use <=2020 expired sentinel or >=2099 far-future sentinel`,
-            ),
-          );
-        }
-      });
+      scanJsonAstForClockViolations(relFile, raw, violations);
       return;
     }
 

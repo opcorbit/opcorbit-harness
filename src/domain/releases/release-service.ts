@@ -195,7 +195,7 @@ export type IssueReleaseResult =
     };
 
 const STRICT_UTC_ISO_REGEX =
-  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?Z$/;
+  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?Z$/;
 
 /**
  * Strictly validates a UTC ISO-8601 timestamp (must end with `Z`, satisfy

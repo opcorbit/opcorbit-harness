@@ -5,10 +5,19 @@ import path from 'node:path';
 import { types as utilTypes } from 'node:util';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { loadSyntheticFixtures } from '@fixtures/v1/opportunities';
+import { POST as deliverablesRoutePost } from '../../../app/api/v1/deliverables/route';
 import { POST as redraftRoutePost } from '../../../app/api/v1/deliverables/[id]/redraft/route';
-import { getReleaseStore, resetReleaseStore } from '@/domain/releases';
+import {
+  getReleaseStore,
+  parseStrictUtcIsoTimestampMs,
+  resetReleaseStore,
+} from '@/domain/releases';
 import { getArtifactVault, resetArtifactVault } from '@/artifacts';
-import { getDeliverableStore, resetDeliverableStore } from '@/domain/marketing';
+import {
+  getDeliverableStore,
+  resetDeliverableStore,
+} from '@/domain/marketing';
+import { CampaignPlanStore } from '@/domain/marketing/campaign-plan-g1';
 import { resetRuntimeState, getRuntimeState } from '@/http';
 import { createSignedAuthHeaders } from '../../http/test-auth-helper';
 import { resolveTestDatabaseUrl } from '../w1-s1/pg-test-env';
@@ -192,49 +201,96 @@ describe('Clock determinism & +400d time-travel preload guard', () => {
     expect(parsed.strDiffMs).toBeLessThan(5000);
   });
 
-  it('eval Worker wrapper preserves CJS "use strict" directive prologue, #! hashbang, ESM eval, and workerData while shifting Date by +400d', () => {
+  it('Worker execArgv preload preserves semicolon-less "use strict", trailing-comment directives, multiline expressions, #! hashbangs, ESM static imports, and workerData while shifting Date by +400d', () => {
     const probe = `
       const { Worker } = require('node:worker_threads');
       const state = globalThis[Symbol.for('opcorbit.timeTravelState')];
       const realNow = state.realNow();
 
-      function runEvalWorker(code, options = {}) {
+      function runWorker(target, options = {}) {
+        const snapshot = JSON.stringify(options);
         return new Promise((resolve, reject) => {
-          const w = new Worker(code, { eval: true, ...options });
+          const w = new Worker(target, options);
+          if (JSON.stringify(options) !== snapshot) {
+            reject(new Error('Caller Worker options were mutated'));
+            return;
+          }
           w.once('message', resolve);
           w.once('error', reject);
         });
       }
 
       (async () => {
-        // 1. CJS "use strict" directive prologue MUST stay strict
-        const strictRes = await runEvalWorker(
-          '"use strict";\\nconst { parentPort, workerData } = require("node:worker_threads");\\n' +
-          'parentPort.postMessage({ isStrict: (function(){ return this === undefined; })(), now: Date.now(), ctorMatch: new Date().constructor === Date, wd: workerData });',
-          { execArgv: [], workerData: { tag: 'strict-cjs', n: 42 } },
+        // 1. Semicolon-less CJS "use strict" directive (eval: true, execArgv: [])
+        const noSemiStrict = await runWorker(
+          '"use strict"\\nconst { parentPort, workerData } = require("node:worker_threads")\\n' +
+          'parentPort.postMessage({ isStrict: (function(){ return this === undefined })(), now: Date.now(), ctorMatch: new Date().constructor === Date, wd: workerData })',
+          { eval: true, execArgv: [], workerData: { tag: 'no-semi-strict', n: 42 } },
         );
-        if (strictRes.isStrict !== true) throw new Error('CJS strict mode broken');
-        if ((strictRes.now - realNow) / 86400000 < 399) throw new Error('CJS strict worker not shifted');
-        if (strictRes.ctorMatch !== true) throw new Error('CJS worker Date.constructor mismatch');
-        if (strictRes.wd?.tag !== 'strict-cjs' || strictRes.wd?.n !== 42) throw new Error('workerData corrupted');
+        if (noSemiStrict.isStrict !== true) throw new Error('Semicolon-less CJS strict mode broken');
+        if ((noSemiStrict.now - realNow) / 86400000 < 399) throw new Error('Semicolon-less CJS worker not shifted');
+        if (noSemiStrict.ctorMatch !== true) throw new Error('Worker Date.constructor mismatch');
+        if (noSemiStrict.wd?.tag !== 'no-semi-strict' || noSemiStrict.wd?.n !== 42) throw new Error('workerData corrupted');
 
-        // 2. Hashbang (#!) on line 1 MUST execute without SyntaxError
-        const hashbangRes = await runEvalWorker(
-          '#!/usr/bin/env node\\n"use strict";\\nconst { parentPort } = require("node:worker_threads");\\n' +
+        // 2. Trailing-comment directive ("use strict" // comment)
+        const commentDirective = await runWorker(
+          '"use strict" // trailing comment\\nconst { parentPort } = require("node:worker_threads");\\n' +
           'parentPort.postMessage({ isStrict: (function(){ return this === undefined; })(), now: Date.now() });',
-          { execArgv: [] },
+          { eval: true, execArgv: [] },
+        );
+        if (commentDirective.isStrict !== true) throw new Error('Comment directive strict mode broken');
+        if ((commentDirective.now - realNow) / 86400000 < 399) throw new Error('Comment directive worker not shifted');
+
+        // 3. Leading multiline expression ("text"\\n.toUpperCase())
+        const multilineExpr = await runWorker(
+          'const val = "text"\\n.toUpperCase();\\n"text"\\n.toUpperCase();\\nconst { parentPort } = require("node:worker_threads");\\n' +
+          'parentPort.postMessage({ val, now: Date.now() });',
+          { eval: true, execArgv: [] },
+        );
+        if (multilineExpr.val !== 'TEXT') throw new Error('Multiline expression broken: ' + multilineExpr.val);
+        if ((multilineExpr.now - realNow) / 86400000 < 399) throw new Error('Multiline expression worker not shifted');
+
+        // 3b. Literal string on line 1 continued by .toUpperCase() on line 2
+        const leadingMultiline = await runWorker(
+          '"text"\\n.toUpperCase();\\nconst { parentPort } = require("node:worker_threads");\\n' +
+          'parentPort.postMessage({ ok: true, now: Date.now() });',
+          { eval: true, execArgv: [] },
+        );
+        if (!leadingMultiline.ok || (leadingMultiline.now - realNow) / 86400000 < 399) {
+          throw new Error('Leading multiline string expression worker failed');
+        }
+
+        // 4. Hashbang (#!) + semicolon-less strict mode
+        const hashbangRes = await runWorker(
+          '#!/usr/bin/env node\\n"use strict"\\nconst { parentPort } = require("node:worker_threads");\\n' +
+          'parentPort.postMessage({ isStrict: (function(){ return this === undefined; })(), now: Date.now() });',
+          { eval: true, execArgv: [] },
         );
         if (hashbangRes.isStrict !== true) throw new Error('Hashbang strict mode broken');
         if ((hashbangRes.now - realNow) / 86400000 < 399) throw new Error('Hashbang worker not shifted');
 
-        // 3. ESM eval Worker MUST execute and observe +400d shift + workerData
-        const esmRes = await runEvalWorker(
+        // 5a. Real ESM eval Worker with static import
+        const esmEvalRes = await runWorker(
           'import { parentPort, workerData } from "node:worker_threads";\\n' +
           'parentPort.postMessage({ now: Date.now(), wd: workerData });',
-          { workerData: { tag: 'esm-eval' } },
+          { eval: true, execArgv: [], workerData: { tag: 'esm-eval' } },
         );
-        if ((esmRes.now - realNow) / 86400000 < 399) throw new Error('ESM worker not shifted');
-        if (esmRes.wd?.tag !== 'esm-eval') throw new Error('ESM workerData corrupted');
+        if ((esmEvalRes.now - realNow) / 86400000 < 399) throw new Error('ESM eval worker not shifted');
+        if (esmEvalRes.wd?.tag !== 'esm-eval') throw new Error('ESM eval workerData corrupted');
+
+        // 5b. Real ESM data: URL Worker with scrubbed env
+        const esmDataUrl = new URL(
+          'data:text/javascript,' +
+            encodeURIComponent(
+              'import { parentPort, workerData } from "node:worker_threads"; parentPort.postMessage({ now: Date.now(), wd: workerData });',
+            ),
+        );
+        const esmDataRes = await runWorker(esmDataUrl, {
+          env: {},
+          workerData: { tag: 'esm-data-url' },
+        });
+        if ((esmDataRes.now - realNow) / 86400000 < 399) throw new Error('ESM data URL worker not shifted');
+        if (esmDataRes.wd?.tag !== 'esm-data-url') throw new Error('ESM data URL workerData corrupted');
 
         console.log(JSON.stringify({ ok: true }));
       })().catch((err) => {
@@ -561,5 +617,209 @@ describe('Clock determinism & +400d time-travel preload guard', () => {
     }
     expect(exitCode).not.toBe(0);
     expect(failedOutput).toContain('IP01_TEST_DATABASE_URL is required in CI');
+  });
+
+  it('CampaignPlanStore linkOnePager and returnCampaignPlanForRevision reject all 6 invalid timestamps with 422 and ZERO state mutation, then succeed on valid UTC', () => {
+    const { releaseStore, vault, deliverables, reviewerB, fields, release, v1 } =
+      setupExpiredBoundaryFixture();
+    const fixtures = loadSyntheticFixtures();
+    const approverA = fixtures.actors.find((a) => a.actorId === 'approver_a')!;
+    const campaignStore = new CampaignPlanStore(
+      releaseStore,
+      deliverables,
+      vault,
+    );
+
+    const created = campaignStore.createCampaignPlan({
+      actor: reviewerB,
+      tenantId: release.tenantId,
+      projectId: release.projectId,
+      opportunityId: release.opportunityId,
+      releaseId: release.releaseId,
+      threeFieldValueDigest: release.threeFieldValueDigest,
+      approvedFields: fields,
+      evidenceVersion: release.evidenceVersion,
+      policyEpoch: release.policyEpoch,
+      title: '时钟确定性验证营销方案',
+      recommendations: {
+        objectives: ['仅限内部演示'],
+        messagingAngles: ['严格沿用已放行三字段'],
+        internalPreviewChannels: ['内部周会'],
+        milestones: ['内部复核'],
+        riskAndBoundaryNotes: ['禁止外发'],
+      },
+      requestedAt: '2026-12-28T05:10:00.000Z',
+    });
+    expect(created.ok).toBe(true);
+    if (!created.ok) return;
+    const planId = created.plan.record.planId;
+
+    const invalidTimestamps = [
+      '',
+      'invalid-date',
+      'NaN',
+      '2026-02-30T00:00:00.000Z',
+      '2026-12-28T06:00:00',
+      '2026-12-28 06:00:00',
+    ];
+
+    // 1. linkOnePager with all 6 invalid timestamps -> 422 + 0 state mutation
+    const beforeLink = structuredClone(campaignStore.plans.get(planId)!);
+    for (const badTs of invalidTimestamps) {
+      const badLink = campaignStore.linkOnePager({
+        actor: reviewerB,
+        planId,
+        onePagerDraftId: v1.record.draftId,
+        ifMatchVersion: 1,
+        linkedAt: badTs,
+      });
+      expect(badLink.ok).toBe(false);
+      if (!badLink.ok) {
+        expect(badLink.status).toBe(422);
+        expect(badLink.code).toBe('INVALID_CAMPAIGN_INPUT');
+      }
+      expect(campaignStore.plans.get(planId)).toEqual(beforeLink);
+    }
+
+    // Valid UTC linkedAt succeeds immediately afterward
+    const goodLink = campaignStore.linkOnePager({
+      actor: reviewerB,
+      planId,
+      onePagerDraftId: v1.record.draftId,
+      ifMatchVersion: 1,
+      linkedAt: '2026-12-28T05:12:00.000Z',
+    });
+    expect(goodLink.ok).toBe(true);
+    if (!goodLink.ok) return;
+    expect(goodLink.plan.linkedOnePagers).toHaveLength(1);
+
+    // Approve plan so approvalDecision is populated before testing returnCampaignPlanForRevision
+    const approved = campaignStore.approveCampaignPlanInternal({
+      actor: reviewerB,
+      planId,
+      ifMatchVersion: 1,
+      expectedRenderedSha256: goodLink.plan.renderedSha256,
+      stage1Confirmation: {
+        confirmationId: 'conf_camp_r2_1',
+        actorId: approverA.actorId,
+        stage: 1,
+        actionSummary: '核认方案',
+        confirmedAt: '2026-12-28T05:13:00.000Z',
+      },
+      stage2Confirmation: {
+        confirmationId: 'conf_camp_r2_2',
+        actorId: reviewerB.actorId,
+        stage: 2,
+        actionSummary: '独立核准方案',
+        confirmedAt: '2026-12-28T05:14:00.000Z',
+      },
+      approvedAt: '2026-12-28T05:14:00.000Z',
+    });
+    expect(approved.ok).toBe(true);
+    if (!approved.ok) return;
+    expect(approved.plan.approvalDecision).not.toBeNull();
+
+    // 2. returnCampaignPlanForRevision with all 6 invalid timestamps -> 422 + 0 state mutation
+    const beforeReturn = structuredClone(campaignStore.plans.get(planId)!);
+    for (const badTs of invalidTimestamps) {
+      const badReturn = campaignStore.returnCampaignPlanForRevision({
+        actor: reviewerB,
+        planId,
+        ifMatchVersion: 1,
+        reason: '测试非法退回时间',
+        requiredChanges: ['保持原状'],
+        returnedAt: badTs,
+      });
+      expect(badReturn.ok).toBe(false);
+      if (!badReturn.ok) {
+        expect(badReturn.status).toBe(422);
+        expect(badReturn.code).toBe('INVALID_CAMPAIGN_INPUT');
+      }
+      expect(campaignStore.plans.get(planId)).toEqual(beforeReturn);
+    }
+
+    // Valid UTC returnedAt succeeds immediately afterward with returnHistory.length === 1
+    const goodReturn = campaignStore.returnCampaignPlanForRevision({
+      actor: reviewerB,
+      planId,
+      ifMatchVersion: 1,
+      reason: '合法时间退回修订',
+      requiredChanges: ['更新内部复核说明'],
+      returnedAt: '2026-12-28T05:15:00.000Z',
+    });
+    expect(goodReturn.ok).toBe(true);
+    if (goodReturn.ok) {
+      expect(goodReturn.plan.returnHistory).toHaveLength(1);
+      expect(goodReturn.plan.approvalDecision).toBeNull();
+    }
+  });
+
+  it('parseStrictUtcIsoTimestampMs, POST /api/v1/deliverables, and CampaignPlanStore accept >=10-digit fractional UTC seconds (matching contracts/identity.ts) while rejecting 2026-02-30 and missing Z', async () => {
+    const ts9 = '2026-12-28T05:20:00.123456789Z';
+    const ts10 = '2026-12-28T05:20:00.1234567890Z';
+
+    expect(parseStrictUtcIsoTimestampMs(ts9)).toBe(Date.parse(ts9));
+    expect(parseStrictUtcIsoTimestampMs(ts10)).toBe(Date.parse(ts10));
+    expect(parseStrictUtcIsoTimestampMs('2026-02-30T00:00:00.000Z')).toBeNull();
+    expect(parseStrictUtcIsoTimestampMs('2026-12-28T05:20:00.1234567890')).toBeNull();
+
+    const { releaseStore, vault, deliverables, runtime, reviewerB, fields, release } =
+      setupExpiredBoundaryFixture();
+    const campaignStore = new CampaignPlanStore(
+      releaseStore,
+      deliverables,
+      vault,
+    );
+
+    for (const [idx, ts] of [ts9, ts10].entries()) {
+      const req = new Request('http://127.0.0.1:3000/api/v1/deliverables', {
+        method: 'POST',
+        headers: createSignedAuthHeaders(
+          reviewerB.actorId,
+          { 'idempotency-key': `idem_frac_sec_${idx}` },
+          runtime,
+        ),
+        body: JSON.stringify({
+          draftId: `drf_frac_sec_${idx}`,
+          tenantId: release.tenantId,
+          projectId: release.projectId,
+          opportunityId: release.opportunityId,
+          releaseId: release.releaseId,
+          threeFieldValueDigest: release.threeFieldValueDigest,
+          approvedFields: fields,
+          evidenceVersion: release.evidenceVersion,
+          policyEpoch: release.policyEpoch,
+          rawOpportunitySourceAttached: false,
+          rawEvidenceExcerptsAttached: false,
+          stage04ReadOnlyBoundary: true,
+          requestedByActorId: reviewerB.actorId,
+          requestedAt: ts,
+        }),
+      });
+      const res = await deliverablesRoutePost(req);
+      expect(res.status).toBe(201);
+
+      const campRes = campaignStore.createCampaignPlan({
+        actor: reviewerB,
+        tenantId: release.tenantId,
+        projectId: release.projectId,
+        opportunityId: release.opportunityId,
+        releaseId: release.releaseId,
+        threeFieldValueDigest: release.threeFieldValueDigest,
+        approvedFields: fields,
+        evidenceVersion: release.evidenceVersion,
+        policyEpoch: release.policyEpoch,
+        title: `高精度时间营销方案 ${idx}`,
+        recommendations: {
+          objectives: ['内部验证'],
+          messagingAngles: ['沿用放行三字段'],
+          internalPreviewChannels: ['内部周会'],
+          milestones: ['复核'],
+          riskAndBoundaryNotes: ['禁止外发'],
+        },
+        requestedAt: ts,
+      });
+      expect(campRes.ok).toBe(true);
+    }
   });
 });

@@ -15,6 +15,7 @@ import {
   constantTimeSha256Equals,
   constantWorkLookup,
   getReleaseStore,
+  parseStrictUtcIsoTimestampMs,
   sha256Bytes,
   type ConstantWorkLookupResult,
   type ReleaseStore,
@@ -920,6 +921,16 @@ export class CampaignPlanStore {
     }
 
     const now = input.linkedAt ?? new Date().toISOString();
+    if (parseStrictUtcIsoTimestampMs(now) === null) {
+      return {
+        ok: false,
+        status: 422,
+        code: 'INVALID_CAMPAIGN_INPUT',
+        message:
+          'Invalid linkedAt timestamp: expected strict UTC ISO-8601 datetime ending with Z',
+      };
+    }
+
     const existingIdx = plan.linkedOnePagers.findIndex(
       (item) => item.draftId === draft.record.draftId,
     );
@@ -1093,15 +1104,17 @@ export class CampaignPlanStore {
     if (!verify.valid) {
       return {
         ok: false,
-        status: 409,
+        status: verify.code === 'INVALID_TIMESTAMP' ? 422 : 409,
         code:
-          verify.code === 'SOURCE_UNREADABLE_FROZEN'
-            ? 'SOURCE_UNREADABLE_FROZEN'
-            : verify.code === 'STALE_POLICY_EPOCH'
-              ? 'STALE_POLICY_EPOCH'
-              : verify.code === 'STALE_EVIDENCE_VERSION'
-                ? 'STALE_EVIDENCE_VERSION'
-                : 'FORGED_OR_INVALID_RELEASE',
+          verify.code === 'INVALID_TIMESTAMP'
+            ? 'INVALID_CAMPAIGN_INPUT'
+            : verify.code === 'SOURCE_UNREADABLE_FROZEN'
+              ? 'SOURCE_UNREADABLE_FROZEN'
+              : verify.code === 'STALE_POLICY_EPOCH'
+                ? 'STALE_POLICY_EPOCH'
+                : verify.code === 'STALE_EVIDENCE_VERSION'
+                  ? 'STALE_EVIDENCE_VERSION'
+                  : 'FORGED_OR_INVALID_RELEASE',
         message: verify.message,
       };
     }
@@ -1289,6 +1302,16 @@ export class CampaignPlanStore {
     }
 
     const now = input.returnedAt ?? new Date().toISOString();
+    if (parseStrictUtcIsoTimestampMs(now) === null) {
+      return {
+        ok: false,
+        status: 422,
+        code: 'INVALID_CAMPAIGN_INPUT',
+        message:
+          'Invalid returnedAt timestamp: expected strict UTC ISO-8601 datetime ending with Z',
+      };
+    }
+
     plan.returnHistory.push({
       returnId: `ret_camp_${randomUUID().replace(/-/g, '').slice(0, 10)}`,
       campaignVersion: plan.campaignVersion,
@@ -1411,15 +1434,17 @@ export class CampaignPlanStore {
     if (!verify.valid) {
       return {
         ok: false,
-        status: 409,
+        status: verify.code === 'INVALID_TIMESTAMP' ? 422 : 409,
         code:
-          verify.code === 'SOURCE_UNREADABLE_FROZEN'
-            ? 'SOURCE_UNREADABLE_FROZEN'
-            : verify.code === 'STALE_POLICY_EPOCH'
-              ? 'STALE_POLICY_EPOCH'
-              : verify.code === 'STALE_EVIDENCE_VERSION'
-                ? 'STALE_EVIDENCE_VERSION'
-                : 'FORGED_OR_INVALID_RELEASE',
+          verify.code === 'INVALID_TIMESTAMP'
+            ? 'INVALID_CAMPAIGN_INPUT'
+            : verify.code === 'SOURCE_UNREADABLE_FROZEN'
+              ? 'SOURCE_UNREADABLE_FROZEN'
+              : verify.code === 'STALE_POLICY_EPOCH'
+                ? 'STALE_POLICY_EPOCH'
+                : verify.code === 'STALE_EVIDENCE_VERSION'
+                  ? 'STALE_EVIDENCE_VERSION'
+                  : 'FORGED_OR_INVALID_RELEASE',
         message: verify.message,
       };
     }

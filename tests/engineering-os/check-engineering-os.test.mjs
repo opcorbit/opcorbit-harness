@@ -451,6 +451,107 @@ describe('engineering OS gate', { concurrency: 8 }, () => {
       JSON.stringify(clockCheck.violations),
     );
   });
+
+  test('clock-determinism AST guard catches branch-join restores, sequential hook restores, toFake excluding Date, .getTime()/.valueOf(), and multiline JSON fixtures', async (t) => {
+    const { root, write } = await fixture(t);
+    const expiryKey = 'expires' + 'At';
+    const bombIso = '2026-12-31T00:00:00.000Z';
+
+    // 1. Branch restore: if (...) vi.useRealTimers() clears freeze after merge
+    await write('tests/unit/branch-restore.test.ts', [
+      "it('conditional restore', () => {",
+      '  vi.useFakeTimers();',
+      '  vi.setSystemTime(0);',
+      '  if (vi.isFakeTimers()) vi.useRealTimers();',
+      `  const ${expiryKey} = '${bombIso}';`,
+      `  void ${expiryKey};`,
+      '});',
+      '',
+    ].join('\n'));
+
+    // 2. Sequential beforeEach hooks: 2nd hook restores timers so subsequent it() is unfrozen
+    await write('tests/unit/hook-chain.test.ts', [
+      "describe('chained hooks', () => {",
+      '  beforeEach(() => {',
+      '    vi.useFakeTimers();',
+      '    vi.setSystemTime(0);',
+      '  });',
+      '  beforeEach(() => {',
+      '    vi.useRealTimers();',
+      '  });',
+      "  it('runs unfrozen after second beforeEach', () => {",
+      `    const row = { ${expiryKey}: '${bombIso}' };`,
+      '    void row;',
+      '  });',
+      '});',
+      '',
+    ].join('\n'));
+
+    // 3. toFake explicitly excluding Date MUST NOT count as frozen Date
+    await write('tests/unit/tofake-no-date.test.ts', [
+      "it('only fakes setTimeout', () => {",
+      "  vi.useFakeTimers({ toFake: ['setTimeout'], now: 0 });",
+      `  const row = { ${expiryKey}: '${bombIso}' };`,
+      '  void row;',
+      '});',
+      "it('explicitly fakes Date with now', () => {",
+      "  vi.useFakeTimers({ toFake: ['Date'], now: 0 });",
+      `  const safeRow = { ${expiryKey}: '${bombIso}' };`,
+      '  void safeRow;',
+      '});',
+      '',
+    ].join('\n'));
+
+    // 4. Direct .getTime() and .valueOf() on fixed Date MUST fail; relative arithmetic MUST pass
+    await write('tests/unit/date-numeric.test.ts', [
+      `const ${expiryKey} = new Date('${bombIso}').getTime();`,
+      `const row = { ${expiryKey}: new Date('${bombIso}').valueOf() };`,
+      `const rel = { ${expiryKey}: new Date('${bombIso}').getTime() + 60_000 };`,
+      `void ${expiryKey}; void row; void rel;`,
+      '',
+    ].join('\n'));
+
+    // 5. Multiline JSON fixture: near-term value on next line MUST fail; >=2099 / <=2020 MUST pass
+    await write('fixtures/v1/multiline-bomb.json', [
+      '{',
+      `  "${expiryKey}":`,
+      `    "${bombIso}"`,
+      '}',
+      '',
+    ].join('\n'));
+    await write('fixtures/v1/multiline-safe.json', [
+      '{',
+      `  "${expiryKey}":`,
+      '    "2099-12-31T00:00:00.000Z",',
+      '  "validUntil":',
+      '    "2020-01-01T00:00:00.000Z"',
+      '}',
+      '',
+    ].join('\n'));
+
+    const report = await jsonResult(root, 1);
+    const clockCheck = report.checks.find((c) => c.rule === 'clock-determinism');
+    assert.ok(clockCheck);
+
+    expectFailure(report, 'clock-determinism', 'tests/unit/branch-restore.test.ts', 5, /expiresAt/);
+    expectFailure(report, 'clock-determinism', 'tests/unit/hook-chain.test.ts', 10, /expiresAt/);
+    expectFailure(report, 'clock-determinism', 'tests/unit/tofake-no-date.test.ts', 3, /expiresAt/);
+    assert.ok(
+      !clockCheck.violations.some((v) => v.file === 'tests/unit/tofake-no-date.test.ts' && v.line === 8),
+      'toFake including Date with now must not fail',
+    );
+    expectFailure(report, 'clock-determinism', 'tests/unit/date-numeric.test.ts', 1, /expiresAt/);
+    expectFailure(report, 'clock-determinism', 'tests/unit/date-numeric.test.ts', 2, /expiresAt/);
+    assert.ok(
+      !clockCheck.violations.some((v) => v.file === 'tests/unit/date-numeric.test.ts' && v.line === 3),
+      'relative .getTime() + 60_000 must not fail',
+    );
+    expectFailure(report, 'clock-determinism', 'fixtures/v1/multiline-bomb.json', 3, /expiresAt/);
+    assert.equal(
+      clockCheck.violations.filter((v) => v.file === 'fixtures/v1/multiline-safe.json').length,
+      0,
+    );
+  });
 });
 
 const baselineRoot = process.env.ENGINEERING_OS_BASELINE_ROOT;
