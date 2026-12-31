@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { App } from '../App';
+import { App, DesktopRetryBootstrapButton } from '../App';
 import {
   F04_DEFAULT_FILENAME,
   INTERNAL_SELF_USE_NOTICE,
@@ -22,6 +22,9 @@ import {
   type SanitizedSessionView,
 } from './tauriBridge';
 import {
+  AUTHENTICATING_MAX_POLLS,
+  AUTHENTICATING_POLL_DELAY_MS,
+  canTriggerRuntimeBootstrapRetry,
   classifyDesktopSessionView,
   classifyNativeRevokeError,
   startDesktopSessionBootPoll,
@@ -843,5 +846,244 @@ describe('R0-04b & Item 102 C5/C6: Persistent BYOS top bar, narrow-window re-log
     expect(persistFail.refreshAuthoritativeState).toBe(false);
     expect(persistFail.panelError).toContain('SESSION_LOCKED');
     expect(persistFail.panelError).toContain('REVOKE_LOCK_PERSIST_FAILED');
+  });
+
+  it('E-R5-05 (R5-04 + S2-14): disables bootstrap retry during revoke, invalidates late authenticated poll on revoke completion, and locks synchronous zero-await revoke finally', async () => {
+    // 1. Pure guard truth table
+    expect(canTriggerRuntimeBootstrapRetry({ plane1Loading: false, revokePending: false })).toBe(true);
+    expect(canTriggerRuntimeBootstrapRetry({ plane1Loading: false, revokePending: true })).toBe(false);
+    expect(canTriggerRuntimeBootstrapRetry({ plane1Loading: true, revokePending: false })).toBe(false);
+    expect(canTriggerRuntimeBootstrapRetry({ plane1Loading: true, revokePending: true })).toBe(false);
+
+    // 2. Rendered retry button strictly disabled while revokePending=true even when plane1Loading=false
+    const disabledDuringRevokeHtml = renderToStaticMarkup(
+      createElement(DesktopRetryBootstrapButton, {
+        plane1Loading: false,
+        revokePending: true,
+        onRetry: () => {},
+      }),
+    );
+    expect(disabledDuringRevokeHtml).toMatch(
+      /<button[^>]*disabled=""[^>]*data-testid="desktop-retry-bootstrap-btn"/,
+    );
+
+    const enabledIdleHtml = renderToStaticMarkup(
+      createElement(DesktopRetryBootstrapButton, {
+        plane1Loading: false,
+        revokePending: false,
+        onRetry: () => {},
+      }),
+    );
+    expect(enabledIdleHtml).toContain('data-testid="desktop-retry-bootstrap-btn"');
+    expect(enabledIdleHtml).not.toContain('disabled=""');
+
+    // 3. In-flight getDesktopSessionState returning authenticated=true AFTER revoke completion bumps generation is discarded!
+    let currentGen = 10;
+    let resolveInFlight!: (v: SanitizedSessionView) => void;
+    const inFlightPromise = new Promise<SanitizedSessionView>((resolve) => {
+      resolveInFlight = resolve;
+    });
+    let mounted = false;
+    const loadingEvents: boolean[] = [];
+
+    const ctrl = startDesktopSessionBootPoll({
+      expectedGeneration: 10,
+      getCurrentGeneration: () => currentGen,
+      fetchSessionState: () => inFlightPromise,
+      normalizeError: normalizeSecurityError,
+      onIssuerFingerprint: () => {},
+      onLoadingChange: (l) => loadingEvents.push(l),
+      onAuthenticated: () => {
+        mounted = true;
+      },
+      onTerminalFailure: () => {},
+    });
+
+    // Simulate revoke completion advancing sessionViewGenerationRef before late read resolves
+    currentGen = 11;
+    resolveInFlight({
+      connected: true,
+      runtime_connected: true,
+      authenticated: true,
+      locked: false,
+      lock_reason: null,
+      session_generation: 2,
+      issuer_fingerprint: 'b'.repeat(64),
+      principal_summary: 'owner@local',
+      execution_mode: 'byos_internal_self_use',
+      transport_mode: 'tauri_ipc_zero_credential',
+      api_base_url: 'http://127.0.0.1:19640',
+      browser_target_url: null,
+      runtime_pid: null,
+      allowed_origins: ['tauri://localhost'],
+      clean_exit_state: 'dirty',
+      pending_revoke_locked: false,
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(mounted).toBe(false);
+    expect(loadingEvents).toEqual([]);
+    ctrl.cancel();
+
+    // 4. Source invariants for App.tsx wiring + S2-14 synchronous zero-await revoke finally block
+    const appSrc = fs.readFileSync(path.resolve(LIB_DIR, '../App.tsx'), 'utf8');
+    const bootEffectMatch = appSrc.match(
+      /useEffect\(\(\) => \{([\s\S]*?)startDesktopSessionBootPoll\(/,
+    );
+    expect(bootEffectMatch).not.toBeNull();
+    expect(bootEffectMatch![1]).toMatch(/if\s*\(\s*revokePendingRef\.current\s*\)\s*\{\s*return;\s*\}/);
+
+    expect(appSrc).toMatch(
+      /revokeDesktopSessionNative\([\s\S]*?sessionViewGenerationRef\.current\s*\+=\s*1;\s*setPlane1Loading\(false\);/,
+    );
+    expect(appSrc).toMatch(
+      /<DesktopRetryBootstrapButton[\s\S]*?!revokePendingRef\.current[\s\S]*?canTriggerRuntimeBootstrapRetry/,
+    );
+
+    const revokeFnStart = appSrc.indexOf('const handleRevokeClearAll = async () => {');
+    const revokeFnEnd = appSrc.indexOf('const handleConfirmExecutionMode = async () => {', revokeFnStart);
+    expect(revokeFnStart).toBeGreaterThan(-1);
+    expect(revokeFnEnd).toBeGreaterThan(revokeFnStart);
+    const revokeFnBody = appSrc.slice(revokeFnStart, revokeFnEnd);
+    const finallyMatch = revokeFnBody.match(/\}\s*finally\s*\{([\s\S]*?)\n\s*\}\s*\n\s*\};/);
+    expect(finallyMatch).not.toBeNull();
+    const finallyBody = finallyMatch![1]!;
+    expect(finallyBody).toContain('revokePendingRef.current = false');
+    // Strip comments before checking zero `await` so explanatory comments mentioning `await` don't false-trigger
+    const finallyCodeOnly = finallyBody
+      .replace(/\/\*[\s\S]*?\*\//g, '')
+      .replace(/\/\/[^\n]*/g, '');
+    expect(finallyCodeOnly).not.toMatch(/\bawait\b/);
+  });
+
+  it('E-R5-06 (#5109642356): authenticating poll window >= 6s (55x120ms=6600ms), converges on 36th poll, and fails closed on 56th', async () => {
+    expect(AUTHENTICATING_MAX_POLLS).toBe(55);
+    expect(AUTHENTICATING_MAX_POLLS * AUTHENTICATING_POLL_DELAY_MS).toBeGreaterThanOrEqual(6000);
+
+    const authenticatingView: SanitizedSessionView = {
+      connected: false,
+      runtime_connected: false,
+      authenticated: false,
+      locked: false,
+      lock_reason: 'BOOT_AUTH_IN_PROGRESS',
+      session_generation: 3,
+      issuer_fingerprint: 'c'.repeat(64),
+      principal_summary: null,
+      execution_mode: 'byos_internal_self_use',
+      transport_mode: 'tauri_ipc_zero_credential',
+      api_base_url: null,
+      browser_target_url: null,
+      runtime_pid: null,
+      allowed_origins: ['tauri://localhost'],
+      clean_exit_state: 'authenticating',
+      pending_revoke_locked: false,
+    };
+    const authedView: SanitizedSessionView = {
+      ...authenticatingView,
+      connected: true,
+      runtime_connected: true,
+      authenticated: true,
+      lock_reason: null,
+      principal_summary: 'owner@local',
+      api_base_url: 'http://127.0.0.1:19641',
+      clean_exit_state: 'dirty',
+    };
+
+    vi.useFakeTimers();
+    try {
+      // 1. 35 consecutive authenticating responses -> 36th converges & mounts cleanly!
+      let calls36 = 0;
+      let mounted36: SanitizedSessionView | null = null;
+      const failures36: string[] = [];
+      let lastLoading36 = true;
+      const ctrl36 = startDesktopSessionBootPoll({
+        expectedGeneration: 1,
+        getCurrentGeneration: () => 1,
+        fetchSessionState: async () => {
+          calls36 += 1;
+          return calls36 <= 35 ? authenticatingView : authedView;
+        },
+        normalizeError: normalizeSecurityError,
+        onIssuerFingerprint: () => {},
+        onLoadingChange: (l) => {
+          lastLoading36 = l;
+        },
+        onAuthenticated: (v) => {
+          mounted36 = v;
+        },
+        onTerminalFailure: (m) => failures36.push(m),
+      });
+
+      await vi.advanceTimersByTimeAsync(0);
+      expect(calls36).toBe(1);
+      for (let i = 0; i < 34; i += 1) {
+        await vi.advanceTimersByTimeAsync(AUTHENTICATING_POLL_DELAY_MS);
+      }
+      expect(calls36).toBe(35);
+      expect(mounted36).toBeNull();
+      expect(failures36).toEqual([]);
+      expect(lastLoading36).toBe(true);
+
+      await vi.advanceTimersByTimeAsync(AUTHENTICATING_POLL_DELAY_MS);
+      expect(calls36).toBe(36);
+      expect(mounted36).toEqual(authedView);
+      expect(failures36).toEqual([]);
+      expect(lastLoading36).toBe(false);
+      ctrl36.cancel();
+
+      // 2. 55 authenticating retries -> 56th authenticating triggers Fail-Closed terminal state!
+      let calls56 = 0;
+      let mounted56 = false;
+      const failures56: string[] = [];
+      let lastLoading56 = true;
+      const ctrl56 = startDesktopSessionBootPoll({
+        expectedGeneration: 2,
+        getCurrentGeneration: () => 2,
+        fetchSessionState: async () => {
+          calls56 += 1;
+          return authenticatingView;
+        },
+        normalizeError: normalizeSecurityError,
+        onIssuerFingerprint: () => {},
+        onLoadingChange: (l) => {
+          lastLoading56 = l;
+        },
+        onAuthenticated: () => {
+          mounted56 = true;
+        },
+        onTerminalFailure: (m) => failures56.push(m),
+      });
+
+      await vi.advanceTimersByTimeAsync(0);
+      for (let i = 0; i < 54; i += 1) {
+        await vi.advanceTimersByTimeAsync(AUTHENTICATING_POLL_DELAY_MS);
+      }
+      expect(calls56).toBe(55);
+      expect(failures56).toEqual([]);
+      expect(mounted56).toBe(false);
+
+      // 56th call (attempt === 55 === AUTHENTICATING_MAX_POLLS) fails closed
+      await vi.advanceTimersByTimeAsync(AUTHENTICATING_POLL_DELAY_MS);
+      expect(calls56).toBe(56);
+      expect(mounted56).toBe(false);
+      expect(lastLoading56).toBe(false);
+      expect(failures56).toHaveLength(1);
+      expect(failures56[0]).toContain('UNAUTHENTICATED');
+
+      // Advancing further timers schedules 0 additional polls
+      await vi.advanceTimersByTimeAsync(AUTHENTICATING_POLL_DELAY_MS * 5);
+      expect(calls56).toBe(56);
+      ctrl56.cancel();
+
+      // 3. Configurable maxPolls override stays supported for PR-1b managed boot budget
+      expect(classifyDesktopSessionView(authenticatingView, 55, 170).kind).toBe(
+        'authenticating_retry',
+      );
+      expect(classifyDesktopSessionView(authenticatingView, 170, 170).kind).toBe(
+        'terminal_unauthenticated',
+      );
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

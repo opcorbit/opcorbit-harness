@@ -3,7 +3,7 @@ use crate::ipc_gateway::{parse_bounded_http_response, SanitizedSessionView};
 use crate::security::SecurityError;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::fs::{self, File};
+use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
@@ -95,6 +95,11 @@ struct RuntimeManagerInner {
     runtime_instance_id: u64,
     next_probe_seq: u64,
     latest_completed_probe_seq: u64,
+    min_valid_probe_seq: u64,
+    active_handshake_session_generation: u64,
+    next_attach_seq: u64,
+    latest_attach_seq: u64,
+    shutting_down: bool,
 }
 
 impl RuntimeManagerInner {
@@ -104,7 +109,19 @@ impl RuntimeManagerInner {
             runtime_instance_id: 0,
             next_probe_seq: 0,
             latest_completed_probe_seq: 0,
+            min_valid_probe_seq: 0,
+            active_handshake_session_generation: 0,
+            next_attach_seq: 0,
+            latest_attach_seq: 0,
+            shutting_down: false,
         }
+    }
+
+    fn advance_instance_and_invalidate_probes(&mut self) {
+        self.runtime_instance_id = self.runtime_instance_id.saturating_add(1);
+        self.next_probe_seq = self.next_probe_seq.saturating_add(1);
+        self.min_valid_probe_seq = self.next_probe_seq;
+        self.latest_completed_probe_seq = self.next_probe_seq;
     }
 }
 
@@ -127,19 +144,69 @@ impl Plane1RuntimeManager {
         }
     }
 
-    /// Locks the runtime session fail-closed (e.g. on revoke/dirty state), wiping in-memory credentials.
-    pub fn lock_session_fail_closed(&self, reason: impl Into<String>) {
-        if let Ok(mut lock_guard) = self.session_lock_reason.lock() {
-            *lock_guard = Some(reason.into());
+    /// Checks shutdown, session lock, and superseded handshake generation under `self.state.lock()`.
+    fn check_runtime_mutation_guard(
+        &self,
+        inner: &RuntimeManagerInner,
+        session_generation: u64,
+        stale_code: &'static str,
+    ) -> Result<(), SecurityError> {
+        if inner.shutting_down {
+            return Err(SecurityError::new("SESSION_REVOKED_OR_LOCKED", "Desktop runtime is shutting down"));
         }
-        self.shutdown();
+        self.assert_session_unlocked()?;
+        if session_generation > 0 && session_generation < inner.active_handshake_session_generation {
+            return Err(SecurityError::new(stale_code, "Session generation superseded by newer handshake"));
+        }
+        Ok(())
     }
 
-    /// Controlled unlock callable ONLY by `DesktopSessionCoordinator` after verifying zero active
-    /// `pending_revoke.json` lock during fresh native sign-in (R2-P1-11).
+    /// Locks runtime fail-closed (optionally scoped to `expected_handshake_gen`). Lock order: `state -> session_lock_reason`.
+    fn lock_session_fail_closed_inner(&self, expected_handshake_gen: Option<u64>, reason: String) {
+        let is_exiting = reason == "APP_EXITING";
+        let taken_child = self.state.lock().ok().and_then(|mut inner| {
+            if expected_handshake_gen.is_some_and(|g| inner.active_handshake_session_generation > g) {
+                return None;
+            }
+            if is_exiting {
+                inner.shutting_down = true;
+            }
+            if let Ok(mut lock_guard) = self.session_lock_reason.lock() {
+                if lock_guard.as_deref() != Some("APP_EXITING") {
+                    *lock_guard = Some(reason);
+                }
+            }
+            inner.advance_instance_and_invalidate_probes();
+            inner.active.take().and_then(|mut a| a.child.take())
+        });
+        if let Some(mut child) = taken_child {
+            kill_and_wait_child(&mut child);
+        }
+    }
+
+    pub fn lock_session_fail_closed(&self, reason: impl Into<String>) {
+        self.lock_session_fail_closed_inner(None, reason.into());
+    }
+
+    pub(crate) fn lock_session_fail_closed_for_generation(&self, expected_gen: u64, reason: impl Into<String>) {
+        self.lock_session_fail_closed_inner(Some(expected_gen), reason.into());
+    }
+
+    pub(crate) fn begin_session_handshake(&self, session_gen: u64) {
+        if let Ok(mut inner) = self.state.lock() {
+            inner.next_probe_seq = inner.next_probe_seq.saturating_add(1);
+            inner.min_valid_probe_seq = inner.next_probe_seq;
+            inner.active_handshake_session_generation = inner.active_handshake_session_generation.max(session_gen);
+        }
+    }
+
     pub(crate) fn unlock_for_new_session(&self) {
-        if let Ok(mut lock_guard) = self.session_lock_reason.lock() {
-            *lock_guard = None;
+        if let Ok(inner) = self.state.lock() {
+            if !inner.shutting_down {
+                if let Ok(mut lock_guard) = self.session_lock_reason.lock() {
+                    *lock_guard = None;
+                }
+            }
         }
     }
 
@@ -202,6 +269,7 @@ impl Plane1RuntimeManager {
             let mut inner = self.state.lock().map_err(|_| {
                 SecurityError::new("RUNTIME_LOCK_POISONED", "Plane 1 runtime state lock poisoned")
             })?;
+            self.check_runtime_mutation_guard(&inner, session_generation, "STALE_RUNTIME_PROBE")?;
 
             if let Some(active) = inner.active.as_mut() {
                 if let Some(child) = active.child.as_mut() {
@@ -217,8 +285,7 @@ impl Plane1RuntimeManager {
                         Ok(Some(_)) | Err(_) => {
                             kill_and_wait_child(child);
                             inner.active = None;
-                            inner.runtime_instance_id = inner.runtime_instance_id.saturating_add(1);
-                            inner.latest_completed_probe_seq = inner.next_probe_seq;
+                            inner.advance_instance_and_invalidate_probes();
                             None
                         }
                     }
@@ -250,16 +317,23 @@ impl Plane1RuntimeManager {
                 SecurityError::new("RUNTIME_LOCK_POISONED", "Plane 1 runtime state lock poisoned")
             })?;
 
-            // If session was locked while probing, fail closed without mutating anything further
-            if let Err(lock_err) = self.assert_session_unlocked() {
-                return Err(lock_err);
-            }
+            // Fail closed if locked, exiting, or superseded while probing
+            self.check_runtime_mutation_guard(&inner, session_generation, "STALE_RUNTIME_PROBE")?;
 
             // Case 1: Runtime instance was replaced, cleared, or restarted while this probe was in flight!
             if inner.runtime_instance_id != probed_instance_id {
                 return Err(SecurityError::new(
                     "STALE_RUNTIME_PROBE",
                     "Runtime instance changed while health probe was in flight",
+                ));
+            }
+
+            // Case 1b (R5-01 / Bugbot #5109642343): A newer session handshake started after this
+            // probe was dispatched -> NEVER clear `inner.active` or bump `runtime_instance_id`!
+            if my_probe_seq < inner.min_valid_probe_seq {
+                return Err(SecurityError::new(
+                    "STALE_RUNTIME_PROBE",
+                    "Health probe predates active session handshake and cannot mutate runtime state",
                 ));
             }
 
@@ -301,8 +375,7 @@ impl Plane1RuntimeManager {
                 }
                 Err(err) => {
                     inner.active = None;
-                    inner.runtime_instance_id = inner.runtime_instance_id.saturating_add(1);
-                    inner.latest_completed_probe_seq = inner.next_probe_seq;
+                    inner.advance_instance_and_invalidate_probes();
                     return Err(err);
                 }
             }
@@ -332,7 +405,7 @@ impl Plane1RuntimeManager {
         let mut inner = self.state.lock().map_err(|_| {
             SecurityError::new("RUNTIME_LOCK_POISONED", "Plane 1 runtime state lock poisoned")
         })?;
-        self.assert_session_unlocked()?;
+        self.check_runtime_mutation_guard(&inner, session_generation, "STALE_RUNTIME_PROBE")?;
         let spawned = spawn_managed_plane1_server(data_dir)?;
         let view = build_sanitized_session_view(
             &spawned,
@@ -341,8 +414,7 @@ impl Plane1RuntimeManager {
             session_generation,
         );
         inner.active = Some(spawned);
-        inner.runtime_instance_id = inner.runtime_instance_id.saturating_add(1);
-        inner.latest_completed_probe_seq = inner.next_probe_seq;
+        inner.advance_instance_and_invalidate_probes();
         Ok(view)
     }
 
@@ -412,14 +484,15 @@ impl Plane1RuntimeManager {
             ));
         }
 
-        // Snapshot current instance ID BEFORE releasing lock so cold-start health probe NEVER
-        // blocks concurrent `lock_session_fail_closed()` / `shutdown()` AND a failed attach
-        // NEVER clears a newer concurrent attach!
-        let instance_before = {
-            let inner = self.state.lock().map_err(|_| {
+        let (instance_before, my_attach_seq) = {
+            let mut inner = self.state.lock().map_err(|_| {
                 SecurityError::new("RUNTIME_LOCK_POISONED", "Plane 1 runtime state lock poisoned")
             })?;
-            inner.runtime_instance_id
+            self.check_runtime_mutation_guard(&inner, session_generation, "STALE_RUNTIME_ATTACH")?;
+            inner.next_attach_seq = inner.next_attach_seq.saturating_add(1);
+            let seq = inner.next_attach_seq;
+            inner.latest_attach_seq = seq;
+            (inner.runtime_instance_id, seq)
         };
 
         // Fail-closed loopback health gate OUTSIDE `self.state` mutex:
@@ -428,21 +501,34 @@ impl Plane1RuntimeManager {
             Ok(snapshot) => snapshot,
             Err(err) => {
                 if let Ok(mut inner) = self.state.lock() {
-                    if inner.runtime_instance_id == instance_before {
+                    if self
+                        .check_runtime_mutation_guard(
+                            &inner,
+                            session_generation,
+                            "STALE_RUNTIME_ATTACH",
+                        )
+                        .is_ok()
+                        && inner.runtime_instance_id == instance_before
+                        && my_attach_seq >= inner.latest_attach_seq
+                    {
                         inner.active = None;
-                        inner.runtime_instance_id = inner.runtime_instance_id.saturating_add(1);
-                        inner.latest_completed_probe_seq = inner.next_probe_seq;
+                        inner.advance_instance_and_invalidate_probes();
                     }
                 }
                 return Err(err);
             }
         };
 
-        self.assert_session_unlocked()?;
         let mut inner = self.state.lock().map_err(|_| {
             SecurityError::new("RUNTIME_LOCK_POISONED", "Plane 1 runtime state lock poisoned")
         })?;
-        self.assert_session_unlocked()?;
+        self.check_runtime_mutation_guard(&inner, session_generation, "STALE_RUNTIME_ATTACH")?;
+        if inner.runtime_instance_id != instance_before || my_attach_seq < inner.latest_attach_seq {
+            return Err(SecurityError::new(
+                "STALE_RUNTIME_ATTACH",
+                "External runtime attach was superseded while health probe was in flight",
+            ));
+        }
 
         let active = ActiveRuntime {
             api_base_url: trimmed_url,
@@ -459,8 +545,7 @@ impl Plane1RuntimeManager {
             session_generation,
         );
         inner.active = Some(active);
-        inner.runtime_instance_id = inner.runtime_instance_id.saturating_add(1);
-        inner.latest_completed_probe_seq = inner.next_probe_seq;
+        inner.advance_instance_and_invalidate_probes();
         Ok(view)
     }
 
@@ -638,14 +723,16 @@ impl Plane1RuntimeManager {
     }
 
     pub fn shutdown(&self) {
-        if let Ok(mut inner) = self.state.lock() {
-            inner.runtime_instance_id = inner.runtime_instance_id.saturating_add(1);
-            inner.latest_completed_probe_seq = inner.next_probe_seq;
-            if let Some(mut active) = inner.active.take() {
-                if let Some(mut child) = active.child.take() {
-                    kill_and_wait_child(&mut child);
-                }
+        let taken_child = {
+            if let Ok(mut inner) = self.state.lock() {
+                inner.advance_instance_and_invalidate_probes();
+                inner.active.take().and_then(|mut a| a.child.take())
+            } else {
+                None
             }
+        };
+        if let Some(mut child) = taken_child {
+            kill_and_wait_child(&mut child);
         }
     }
 }
@@ -909,21 +996,27 @@ pub fn probe_loopback_runtime_health(
     Ok(RuntimeHealthSnapshot { execution_mode })
 }
 
-pub fn generate_csprng_hex(byte_len: usize) -> Result<String, SecurityError> {
+fn generate_csprng_hex_with_filler<F>(byte_len: usize, fill_fn: F) -> Result<String, SecurityError>
+where
+    F: FnOnce(&mut [u8]) -> Result<(), String>,
+{
+    if byte_len == 0 {
+        return Ok(String::new());
+    }
     let mut bytes = vec![0u8; byte_len];
-    let mut urandom = File::open("/dev/urandom").map_err(|err| {
+    fill_fn(&mut bytes).map_err(|err| {
         SecurityError::new(
             "CSPRNG_UNAVAILABLE",
-            format!("Unable to open /dev/urandom for token generation: {}", err),
-        )
-    })?;
-    urandom.read_exact(&mut bytes).map_err(|err| {
-        SecurityError::new(
-            "CSPRNG_UNAVAILABLE",
-            format!("Unable to read CSPRNG bytes: {}", err),
+            format!("Unable to read OS CSPRNG bytes via getrandom: {}", err),
         )
     })?;
     Ok(hex::encode(bytes))
+}
+
+pub fn generate_csprng_hex(byte_len: usize) -> Result<String, SecurityError> {
+    generate_csprng_hex_with_filler(byte_len, |buf| {
+        getrandom::fill(buf).map_err(|err| err.to_string())
+    })
 }
 
 pub fn generate_csprng_secret(prefix: &str, byte_len: usize) -> Result<String, SecurityError> {
@@ -1886,5 +1979,292 @@ mod tests {
             .expect_err("cached external runtime on closed port must fail closed");
         assert_eq!(err_closed.code, "RUNTIME_UNREACHABLE");
         assert!(mgr.state.lock().expect("lock").active.is_none());
+    }
+
+    #[test]
+    fn test_e_r5_03_slow_attach_a_late_200_cannot_overwrite_fast_attach_b() {
+        use std::sync::Arc;
+
+        let ok_body = r#"{"ok":true,"executionMode":"byos_internal_self_use"}"#;
+        let ok_resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            ok_body.len(),
+            ok_body
+        );
+
+        // Case 1: Slow Attach A starts first, fast Attach B starts second & publishes first,
+        // then Attach A returns 200 -> MUST be rejected with STALE_RUNTIME_ATTACH and keep B!
+        {
+            let (listener_a, port_a) = bind_ephemeral_loopback_listener();
+            let (a_hit_tx, a_hit_rx) = mpsc::channel::<()>();
+            let (a_rel_tx, a_rel_rx) = mpsc::channel::<()>();
+            let resp_a = ok_resp.clone();
+            let srv_a = thread::spawn(move || {
+                if let Ok((mut stream, _)) = listener_a.accept() {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut buf = [0u8; 512];
+                    let _ = stream.read(&mut buf);
+                    let _ = a_hit_tx.send(());
+                    let _ = a_rel_rx.recv_timeout(Duration::from_secs(3));
+                    let _ = stream.write_all(resp_a.as_bytes());
+                    let _ = stream.flush();
+                    let _ = stream.shutdown(std::net::Shutdown::Write);
+                }
+            });
+
+            let (port_b, _rx_b, srv_b) = spawn_scripted_http_server(vec![ok_resp.clone()]);
+            let mgr = Arc::new(Plane1RuntimeManager::new());
+
+            let url_a = format!("http://127.0.0.1:{}", port_a);
+            let tok_a = "p1tok_attach_a_slow_00000000000000000";
+            let hmac_a = "p1hcsec_attach_a_slow_11111111111111111111";
+
+            let url_b = format!("http://127.0.0.1:{}", port_b);
+            let tok_b = "p1tok_attach_b_fast_00000000000000000";
+            let hmac_b = "p1hcsec_attach_b_fast_22222222222222222222";
+
+            let mgr_a = Arc::clone(&mgr);
+            let url_a_c = url_a.clone();
+            let t_a = thread::spawn(move || {
+                mgr_a.ensure_external_started_with_timeout(
+                    &url_a_c,
+                    tok_a,
+                    Some(hmac_a),
+                    Duration::from_secs(3),
+                )
+            });
+
+            a_hit_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("attach A probe hit server A");
+
+            let view_b = mgr
+                .ensure_external_started_with_timeout(
+                    &url_b,
+                    tok_b,
+                    Some(hmac_b),
+                    Duration::from_secs(2),
+                )
+                .expect("fast attach B must succeed");
+            assert_eq!(view_b.api_base_url.as_deref(), Some(url_b.as_str()));
+
+            // Now release slow Attach A's 200 -> MUST NOT overwrite Attach B!
+            let _ = a_rel_tx.send(());
+            let err_a = t_a
+                .join()
+                .expect("join attach A")
+                .expect_err("stale attach A returning 200 must be rejected");
+            assert_eq!(err_a.code, "STALE_RUNTIME_ATTACH");
+
+            let creds = mgr.active_credentials(None).expect("active creds must be B");
+            assert_eq!(creds.api_base_url, url_b);
+            assert_eq!(creds.session_token, tok_b);
+
+            srv_a.join().expect("join srv_a");
+            srv_b.join().expect("join srv_b");
+        }
+
+        // Case 2: Attach A starts first, Attach B starts second and is still probing when
+        // Attach A returns 200 -> bidirectional CAS (`my_attach_seq < latest_attach_seq`)
+        // rejects A without bumping `runtime_instance_id`, so Attach B still succeeds cleanly!
+        {
+            let (listener_a, port_a) = bind_ephemeral_loopback_listener();
+            let (a_hit_tx, a_hit_rx) = mpsc::channel::<()>();
+            let (a_rel_tx, a_rel_rx) = mpsc::channel::<()>();
+            let resp_a = ok_resp.clone();
+            let srv_a = thread::spawn(move || {
+                if let Ok((mut stream, _)) = listener_a.accept() {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut buf = [0u8; 512];
+                    let _ = stream.read(&mut buf);
+                    let _ = a_hit_tx.send(());
+                    let _ = a_rel_rx.recv_timeout(Duration::from_secs(3));
+                    let _ = stream.write_all(resp_a.as_bytes());
+                    let _ = stream.flush();
+                    let _ = stream.shutdown(std::net::Shutdown::Write);
+                }
+            });
+
+            let (listener_b, port_b) = bind_ephemeral_loopback_listener();
+            let (b_hit_tx, b_hit_rx) = mpsc::channel::<()>();
+            let (b_rel_tx, b_rel_rx) = mpsc::channel::<()>();
+            let resp_b = ok_resp.clone();
+            let srv_b = thread::spawn(move || {
+                if let Ok((mut stream, _)) = listener_b.accept() {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut buf = [0u8; 512];
+                    let _ = stream.read(&mut buf);
+                    let _ = b_hit_tx.send(());
+                    let _ = b_rel_rx.recv_timeout(Duration::from_secs(3));
+                    let _ = stream.write_all(resp_b.as_bytes());
+                    let _ = stream.flush();
+                    let _ = stream.shutdown(std::net::Shutdown::Write);
+                }
+            });
+
+            let mgr = Arc::new(Plane1RuntimeManager::new());
+            let url_a = format!("http://127.0.0.1:{}", port_a);
+            let url_b = format!("http://127.0.0.1:{}", port_b);
+            let tok_a = "p1tok_attach_a_early_0000000000000000";
+            let tok_b = "p1tok_attach_b_newer_0000000000000000";
+
+            let mgr_a = Arc::clone(&mgr);
+            let url_a_c = url_a.clone();
+            let t_a = thread::spawn(move || {
+                mgr_a.ensure_external_started_with_timeout(
+                    &url_a_c,
+                    tok_a,
+                    Some("p1hcsec_attach_a_early_11111111111111111"),
+                    Duration::from_secs(3),
+                )
+            });
+            a_hit_rx.recv_timeout(Duration::from_secs(2)).expect("hit A");
+
+            let mgr_b = Arc::clone(&mgr);
+            let url_b_c = url_b.clone();
+            let t_b = thread::spawn(move || {
+                mgr_b.ensure_external_started_with_timeout(
+                    &url_b_c,
+                    tok_b,
+                    Some("p1hcsec_attach_b_newer_22222222222222222"),
+                    Duration::from_secs(3),
+                )
+            });
+            b_hit_rx.recv_timeout(Duration::from_secs(2)).expect("hit B");
+
+            // Release older A first -> rejected by latest_attach_seq CAS!
+            let _ = a_rel_tx.send(());
+            let err_a = t_a
+                .join()
+                .expect("join A")
+                .expect_err("older attach A must fail when newer attach B is registered");
+            assert_eq!(err_a.code, "STALE_RUNTIME_ATTACH");
+
+            // Release newer B -> succeeds cleanly!
+            let _ = b_rel_tx.send(());
+            let view_b = t_b
+                .join()
+                .expect("join B")
+                .expect("newer attach B must publish cleanly");
+            assert_eq!(view_b.api_base_url.as_deref(), Some(url_b.as_str()));
+            let creds = mgr.active_credentials(None).expect("creds B");
+            assert_eq!(creds.api_base_url, url_b);
+            assert_eq!(creds.session_token, tok_b);
+
+            srv_a.join().expect("join srv_a");
+            srv_b.join().expect("join srv_b");
+        }
+    }
+
+    #[test]
+    fn test_e_r5_07_getrandom_csprng_error_mapping_zero_len_entropy_and_no_dev_urandom() {
+        use std::collections::HashSet;
+
+        // 1. byte_len == 0 returns Ok("") cleanly
+        assert_eq!(generate_csprng_hex(0).expect("zero byte_len"), "");
+
+        // 2. Filler error maps deterministically to CSPRNG_UNAVAILABLE
+        let err = generate_csprng_hex_with_filler(16, |_| Err("os entropy failure".to_string()))
+            .expect_err("failing CSPRNG filler must return CSPRNG_UNAVAILABLE");
+        assert_eq!(err.code, "CSPRNG_UNAVAILABLE");
+        assert!(err.message.contains("getrandom"));
+
+        // 3. High-entropy distinct outputs from real getrandom::fill
+        let mut seen = HashSet::new();
+        for _ in 0..32 {
+            let hex_val = generate_csprng_hex(32).expect("getrandom 32 bytes");
+            assert_eq!(hex_val.len(), 64);
+            assert!(hex_val.bytes().all(|b| b.is_ascii_hexdigit()));
+            assert!(
+                !hex_val.bytes().all(|b| b == b'0'),
+                "CSPRNG output must never be all-zero"
+            );
+            assert!(seen.insert(hex_val), "CSPRNG outputs must be unique");
+        }
+
+        // 4. Production source of plane1_runtime.rs uses getrandom::fill and contains ZERO /dev/urandom hardcoding
+        let src = fs::read_to_string(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/plane1_runtime.rs"),
+        )
+        .expect("read plane1_runtime.rs");
+        let prod_src = src
+            .split("\n#[cfg(test)]\nmod tests")
+            .next()
+            .expect("production section before mod tests");
+        let legacy_device_path = ["/", "dev", "/", "urandom"].concat();
+        assert!(
+            !prod_src.contains(&legacy_device_path),
+            "E-R5-07 violation: production code must not hardcode legacy urandom path"
+        );
+        assert!(
+            prod_src.contains("getrandom::fill"),
+            "E-R5-07 violation: production code must call getrandom::fill"
+        );
+    }
+
+    #[test]
+    fn test_r1_p1_01_superseded_session_generation_rejected_across_lock_window() {
+        let ok_body = r#"{"ok":true,"executionMode":"byos_internal_self_use"}"#;
+        let ok_resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            ok_body.len(),
+            ok_body
+        );
+        let err_503 =
+            "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: 12\r\nConnection: close\r\n\r\n{\"ok\":false}"
+                .to_string();
+        let (port_ok, _rx_ok, srv_ok) = spawn_scripted_http_server(vec![ok_resp.clone()]);
+        let (port_503, rx_503, srv_503) = spawn_scripted_http_server(vec![err_503]);
+
+        let mgr = Plane1RuntimeManager::new();
+        let url_ok = format!("http://127.0.0.1:{}", port_ok);
+        let tok_ok = "p1tok_r1_p1_01_ok_0000000000000000000";
+        mgr.ensure_external_started_with_timeout(
+            &url_ok,
+            tok_ok,
+            Some("p1hcsec_r1_p1_01_ok_111111111111111111"),
+            Duration::from_secs(2),
+        )
+        .expect("attach healthy runtime");
+        let inst_before = mgr.state.lock().expect("lock").runtime_instance_id;
+
+        // Newer handshake generation 2 starts!
+        mgr.begin_session_handshake(2);
+
+        // 1. Stale generation 1 calling ensure_started_with_auth_summary AFTER begin_session_handshake(2)
+        //    must be rejected immediately with STALE_RUNTIME_PROBE without touching inner.active or runtime_instance_id!
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let stale_probe = mgr
+            .ensure_started_with_auth_summary(tmp.path(), None, true, 1)
+            .expect_err("stale gen 1 probe must be rejected");
+        assert_eq!(stale_probe.code, "STALE_RUNTIME_PROBE");
+        assert_eq!(mgr.state.lock().expect("lock").runtime_instance_id, inst_before);
+        assert_eq!(mgr.active_credentials(None).expect("active intact").api_base_url, url_ok);
+
+        // 2. Stale generation 1 calling ensure_external_started_with_auth_summary against a 503 endpoint
+        //    must be rejected BEFORE issuing HTTP probe with STALE_RUNTIME_ATTACH without clearing active!
+        let stale_attach = mgr
+            .ensure_external_started_with_auth_summary(
+                &format!("http://127.0.0.1:{}", port_503),
+                "p1tok_r1_p1_01_bad_000000000000000000",
+                Some("p1hcsec_r1_p1_01_bad_22222222222222222"),
+                Duration::from_secs(1),
+                None,
+                true,
+                1,
+            )
+            .expect_err("stale gen 1 external attach must be rejected");
+        assert_eq!(stale_attach.code, "STALE_RUNTIME_ATTACH");
+        assert_eq!(mgr.state.lock().expect("lock").runtime_instance_id, inst_before);
+        assert_eq!(mgr.active_credentials(None).expect("active still intact").api_base_url, url_ok);
+        assert!(
+            rx_503.try_recv().is_err(),
+            "stale gen 1 attach must not even probe the 503 endpoint"
+        );
+
+        // Unblock scripted 503 server cleanly by connecting once
+        let _ = TcpStream::connect(("127.0.0.1", port_503));
+        srv_ok.join().expect("join srv_ok");
+        srv_503.join().expect("join srv_503");
     }
 }

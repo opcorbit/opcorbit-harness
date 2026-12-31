@@ -1,7 +1,26 @@
 import type { SanitizedSessionView, SecurityCommandError } from './tauriBridge';
 
 export const AUTHENTICATING_POLL_DELAY_MS = 120;
-export const AUTHENTICATING_MAX_POLLS = 25;
+/**
+ * Bugbot #5109642356: 55 × 120ms = 6600ms (>= 6000ms > 2 × HEALTH_PROBE_TIMEOUT_MS=3000ms),
+ * avoiding premature timeouts during legitimate slow startup or re-login handshakes.
+ */
+export const AUTHENTICATING_MAX_POLLS = 55;
+
+export interface RuntimeBootstrapRetryGuardState {
+  plane1Loading: boolean;
+  revokePending: boolean;
+}
+
+/**
+ * R5-04: Pure guard preventing manual runtime bootstrap retries while a boot/poll is already
+ * in progress OR while native C01 revoke is pending.
+ */
+export function canTriggerRuntimeBootstrapRetry(
+  state: RuntimeBootstrapRetryGuardState,
+): boolean {
+  return !state.plane1Loading && !state.revokePending;
+}
 
 export type DesktopSessionViewDecision =
   | { kind: 'authenticated'; view: SanitizedSessionView }
