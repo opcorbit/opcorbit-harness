@@ -259,6 +259,54 @@ describe('secret-redactor (Zero-FN + D-01 Zero-FP)', () => {
     ].join('\n');
     expect(scanSecrets(pubPem).total).toBe(0);
   });
+
+  it('closes R2 redactor regressions: underscore-prefixed env keys caught while CJK/English policy prose, TS code refs, and benign ?key= slugs stay 0-FP', () => {
+    // Underscore-prefixed strong credential keys (Bugbot #5)
+    const ghEnv = `${['GITHUB', '_TOKEN'].join('')}=${['short', 'secret'].join('')}`;
+    const appSec = `${['APP', '_SECRET'].join('')}=${['mySecret', 'Pass'].join('')}`;
+    const botTok = `${['BOT', '_AUTH_TOKEN'].join('')}=${['tokVal', '9988'].join('')}`;
+    const bareTok = `token=${['SuperSecret', '99xx'].join('')}`;
+    const bareSec = `secret=${['myPass', '1234'].join('')}`;
+    for (const sample of [ghEnv, appSec, botTok, bareTok, bareSec]) {
+      const r = redactSecrets(sample);
+      expect(r.byRule.CREDENTIAL_ASSIGNMENT, sample).toBe(1);
+      expect(r.redactedText, sample).toContain('[REDACTED:CREDENTIAL_ASSIGNMENT]');
+      expect(scanSecrets(r.redactedText).total, sample).toBe(0);
+    }
+
+    // Neon R2-NEW-01 + Grok G-R2-01: CJK memory rules, English policy values & TypeScript code snippets -> 0 FP
+    const safeProseAndTs = [
+      '- 规范 secret: 严禁明文写入记忆文件',
+      '- 预算控制 token: 单次上限不超过四万字',
+      '- 密钥规范 api_key: 仅允许从环境变量注入',
+      '- Policy token: production',
+      '- Policy secret: rotation',
+      '- Policy token: rotation-required',
+      '- Policy secret: encrypted-at-rest',
+      'const token = getAccessToken();',
+      'const secret = process.env.APP_SECRET;',
+      'const api_key = process.env.OPENAI_API_KEY;',
+      'const password = getDbPassword();',
+      'interface Auth { token: SessionToken; }',
+    ].join('\n');
+    expect(scanSecrets(safeProseAndTs).total).toBe(0);
+
+    // Grok Bugbot #4: benign ?key= slugs stay 0-FP while high-entropy / prefixed ?key= is redacted
+    const safeBareKeyUrls = [
+      'https://docs.example.com/guide?key=overview',
+      'https://docs.example.com/guide?key=getting-started',
+      'https://docs.example.com/guide?key=page-overview',
+      'https://docs.example.com/guide?key=section-alpha',
+      'https://docs.example.com/guide?key=overview2026',
+    ].join('\n');
+    expect(scanSecrets(safeBareKeyUrls).total).toBe(0);
+
+    const highEntropyKeyUrl = `https://api.example.com/v1?key=${['Ab9xK2mP7qR4tV8wZ1cN5jL3yF6'].join('')}`;
+    const rHighKey = redactSecrets(highEntropyKeyUrl);
+    expect(rHighKey.byRule.URL_SENSITIVE_PARAM).toBe(1);
+    expect(rHighKey.redactedText).toBe('https://api.example.com/v1?key=[REDACTED:URL_SENSITIVE_PARAM]');
+    expect(scanSecrets(rHighKey.redactedText).total).toBe(0);
+  });
 });
 
 describe('MemoryTidyUpService (R1-G04, F-04, Atomic Archive & D-01)', () => {
@@ -579,5 +627,69 @@ describe('MemoryTidyUpService (R1-G04, F-04, Atomic Archive & D-01)', () => {
     expect(fs.existsSync(intakeArchiveDir) ? fs.readdirSync(intakeArchiveDir) : []).toHaveLength(0);
     expect(fs.readdirSync(path.join(root, 'intake')).filter((f) => f.startsWith('.MEMORY.md.tmp.'))).toHaveLength(0);
     expect(fs.readFileSync(intakePath, 'utf8')).toBe(intakeBefore);
+  });
+
+  it('closes R2 tidy-up regressions: unclosed indented fence stops at any col-0 line (paragraph/blockquote/top-level fence), isolates unclosed code examples from tag extraction, ignores trailing semicolon prose expires, and handles standalone metadata lines', () => {
+    const root = createTempDir('opcorbit-tidy-r2-');
+    scaffoldDefaultBotFleet(root);
+
+    const baseNow = new Date();
+    const yesterdayStr = formatUtcDateOffset(baseNow, -1);
+    const tomorrowStr = formatUtcDateOffset(baseNow, 1);
+    const nextWeekStr = formatUtcDateOffset(baseNow, 7);
+
+    const relPath = path.join(root, 'release', 'MEMORY.md');
+    fs.writeFileSync(
+      relPath,
+      [
+        '# MEMORY — Release',
+        '',
+        `- Expired item with unclosed indented fence (expires: ${yesterdayStr})`,
+        '  ```ts',
+        '  const broken = true;',
+        'Top-level paragraph after unclosed fence must survive.',
+        '```bash',
+        'echo "top-level bash fence must survive"',
+        '```',
+        '- Core rule with unclosed fence showing expiry example',
+        '  ```md',
+        `  - demo (expires: ${yesterdayStr})`,
+        `- Keep production credentials rotated; expires: ${yesterdayStr}`,
+        `- expires: ${yesterdayStr}`,
+        '- Standalone expiry renewal target',
+        `  expires: ${tomorrowStr}`,
+        '- Standalone expiry renewal target',
+        `  expires: ${nextWeekStr}`,
+        '- 规范 secret: 严禁明文写入记忆文件',
+        '- 预算控制 token: 单次上限不超过四万字',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const svc = new MemoryTidyUpService(root);
+    const res = svc.tidyUpBotMemory('release', { now: baseNow });
+
+    // Expired entry with unclosed fence pruned, while subsequent col-0 paragraph & top-level ```bash block survive intact
+    expect(res.tidiedContent).not.toContain('Expired item with unclosed indented fence');
+    expect(res.tidiedContent).toContain('Top-level paragraph after unclosed fence must survive.');
+    expect(res.tidiedContent).toContain('```bash\necho "top-level bash fence must survive"\n```');
+
+    // Core rule whose unclosed indented fence contains (expires: yesterday) is NOT falsely expired
+    expect(res.tidiedContent).toContain('- Core rule with unclosed fence showing expiry example');
+
+    // Trailing semicolon prose '; expires: ...' is NOT treated as structured expiry -> preserved as core rule
+    expect(res.tidiedContent).toContain(`- Keep production credentials rotated; expires: ${yesterdayStr}`);
+
+    // Standalone '- expires: yesterday' metadata bullet IS recognized and pruned
+    expect(res.tidiedContent).not.toContain(`\n- expires: ${yesterdayStr}\n`);
+
+    // Standalone indented metadata line supports renewal deduplication keeping later date
+    expect(res.tidiedContent).toContain(`- Standalone expiry renewal target\n  expires: ${nextWeekStr}`);
+    expect(res.tidiedContent).not.toContain(`  expires: ${tomorrowStr}`);
+
+    // CJK policy bullets containing 'secret:' / 'token:' pass secret scan with 0 false blocks
+    expect(res.tidiedContent).toContain('- 规范 secret: 严禁明文写入记忆文件');
+    expect(res.tidiedContent).toContain('- 预算控制 token: 单次上限不超过四万字');
   });
 });

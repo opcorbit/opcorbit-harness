@@ -60,12 +60,21 @@ const PROVIDER_KEY_PATTERN = [
 ].join('|');
 const PROVIDER_KEY_RE = new RegExp(`(?<![A-Za-z0-9_-])(?:${PROVIDER_KEY_PATTERN})(?![A-Za-z0-9_-])`, 'g');
 const PROVIDER_KEY_TEST_RE = new RegExp(`^(?:${PROVIDER_KEY_PATTERN})$`);
+const KNOWN_SECRET_PREFIX_RE = new RegExp(
+  `^(?:${['sk[-_]', 'gh[pousr]_', 'github_pat_', `${'AI'}za`, `${'AK'}IA`, 'xox[baprs]-', 'eyJ'].join('|')})`,
+);
 
 const CRED_ASSIGN_RE =
-  /\b(api[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|secret[_-]?key|client[_-]?secret|private[_-]?key|aws[_-]?secret[_-]?access[_-]?key|secret[_-]?access[_-]?key|password|passwd|token|secret)(['"]?\s*[:=]\s*)(?:"((?:\\[\s\S]|[^"\\\r\n])+)"|'((?:\\[\s\S]|[^'\\\r\n])+)'|(\[REDACTED:[A-Z0-9_]+\](?=$|[\s'",;{}()&#])|[^\s'",;{}()]{8,}))/gi;
+  /(?<![A-Za-z0-9])([A-Za-z0-9]+(?:_[A-Za-z0-9]+)*_(?:token|secret|password|passwd|api_key|secret_key|access_key|private_key)|aws[_-]?secret[_-]?access[_-]?key|secret[_-]?access[_-]?key|api[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|secret[_-]?key|client[_-]?secret|private[_-]?key|password|passwd|token|secret)(['"]?\s*[:=]\s*)(?:"((?:\\[\s\S]|[^"\\\r\n])+)"|'((?:\\[\s\S]|[^'\\\r\n])+)'|(\[REDACTED:[A-Z0-9_]+\](?=$|[\s'",;{}()&#])|[^\s'",;{}()]{8,}))/gi;
 const BARE_CRED_KEY_RE = /^(?:token|secret)$/i;
 const BENIGN_CRED_VALUE_RE =
   /^(?:true|false|null|none|undefined|empty|disabled|enabled|optional|required|example|placeholder|redacted)$/i;
+const CJK_RE = /[\u4e00-\u9fff]/;
+const PRINTABLE_ASCII_ONLY_RE = /^[\x21-\x7e]+$/;
+const ALPHA_WORD_OR_HYPHEN_RE = /^[A-Za-z][A-Za-z_-]*$/;
+const CODE_CHAIN_REF_RE = /^[A-Za-z_$][A-Za-z0-9_$]*(?:\.[A-Za-z_$][A-Za-z0-9_$]*)+$/;
+const ENV_CODE_REF_RE = /^(?:process\.env|import\.meta\.env)\.[A-Za-z0-9_$.]+$/;
+const BARE_URL_KEY_EXEMPT_RE = /^(?:[A-Za-z]+(?:-[A-Za-z]+)*|[a-z]+\d{4})$/;
 
 const STANDALONE_ENTROPY_RE = /(?<![A-Za-z0-9_./:-])([A-Za-z0-9_-]{24,})(?![A-Za-z0-9_/-]|\.[A-Za-z0-9])/g;
 
@@ -113,14 +122,39 @@ function isHighEntropySecret(token: string, minEntropy: number): boolean {
 
 function isSensitiveBareKeyValue(rawVal: string): boolean {
   const val = safeDecodeURIComponent(rawVal);
-  if (val.length < 12) return false;
-  if (isHighEntropySecret(val, 4.2)) return true;
+  if (KNOWN_SECRET_PREFIX_RE.test(val)) return true;
+  if (val.length < 16 || BARE_URL_KEY_EXEMPT_RE.test(val) || EXEMPT_TOKEN_RES.some((r) => r.test(val))) {
+    return false;
+  }
+  const digits = val.match(/\d/g)?.length ?? 0;
   const classes =
     Number(/[a-z]/.test(val)) +
     Number(/[A-Z]/.test(val)) +
-    Number(/\d/.test(val)) +
+    Number(digits > 0) +
     Number(/[^A-Za-z0-9]/.test(val));
-  return /\d/.test(val) || classes >= 2;
+  return classes >= 3 && digits >= 3 && shannonEntropy(val) >= 4.2;
+}
+
+function shouldRedactCredentialAssignment(
+  keyName: string,
+  val: string,
+  isQuoted: boolean,
+  sourceText: string,
+  valEndIdx: number,
+): boolean {
+  if (val.length < 8 || REDACTED_RE.test(val) || BENIGN_CRED_VALUE_RE.test(val)) return false;
+  if (CJK_RE.test(val) || !/[\x21-\x7e]/.test(val)) return false;
+  if (!isQuoted && (ENV_CODE_REF_RE.test(val) || val.includes('()') || sourceText[valEndIdx] === '(')) return false;
+
+  if (!BARE_CRED_KEY_RE.test(keyName)) return true;
+
+  if (!PRINTABLE_ASCII_ONLY_RE.test(val)) return false;
+  if (val.startsWith('process.env.') || val.startsWith('import.meta.env.') || val.includes('()')) return false;
+  if (!isQuoted && CODE_CHAIN_REF_RE.test(val)) return false;
+  if (ALPHA_WORD_OR_HYPHEN_RE.test(val)) return false;
+  if (KNOWN_SECRET_PREFIX_RE.test(val) || PROVIDER_KEY_TEST_RE.test(val)) return true;
+  if (/\d/.test(val) && /[A-Za-z]/.test(val)) return true;
+  return /[A-Za-z]/.test(val) && /[^A-Za-z0-9]/.test(val) && shannonEntropy(val) >= 3.5;
 }
 
 function findPublicPemRanges(text: string): Array<{ start: number; end: number }> {
@@ -308,12 +342,12 @@ export function redactSecrets(input: string): SecretRedactionResult {
       sqVal: string | undefined,
       uVal: string | undefined,
       off: number,
+      source: string,
     ) => {
       const val = dqVal ?? sqVal ?? uVal ?? '';
-      if (val.length < 8 || REDACTED_RE.test(val)) return full;
-      if (BARE_CRED_KEY_RE.test(keyName) && BENIGN_CRED_VALUE_RE.test(val)) return full;
       const quote = dqVal !== undefined ? '"' : sqVal !== undefined ? "'" : '';
       const valStart = off + keyName.length + sep.length + quote.length;
+      if (!shouldRedactCredentialAssignment(keyName, val, quote !== '', source, valStart + val.length)) return full;
       hit('CREDENTIAL_ASSIGNMENT', valStart, valStart + val.length);
       return `${keyName}${sep}${quote}[REDACTED:CREDENTIAL_ASSIGNMENT]${quote}`;
     },

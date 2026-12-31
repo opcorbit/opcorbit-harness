@@ -78,12 +78,12 @@ type MarkdownBlock = { kind: 'verbatim'; lines: string[] } | ParsedEntry;
 
 const FENCE_OPEN_RE = /^ {0,3}(`{3,}|~{3,})/;
 const CORE_TAG_RE = /\[(?:CORE|PIN)\]|<!--\s*core\s*-->/i;
-const STRUCTURED_EXPIRES_RES: readonly RegExp[] = [
+const INLINE_EXPIRES_RES: readonly RegExp[] = [
   /\[\s*expires\s*:\s*([^\]]+?)\s*\]/i,
   /\(\s*expires\s*:\s*([^)]+?)\s*\)/i,
   /<!--\s*expires\s*:\s*([^\r\n]+?)\s*-->/i,
-  /(?:^|[;·|]\s*)\bexpires\s*:\s*(\S+)\s*$/i,
 ];
+const STANDALONE_EXPIRES_LINE_RE = /^expires\s*:\s*(\S+)\s*$/i;
 const ISO_DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
 const LEADING_DATE_RE = /^\[?(\d{4}-\d{2}-\d{2})\]?(?:\s*[-:|—]\s*|\s+)/;
 
@@ -183,8 +183,8 @@ function isClosingFence(line: string, fence: string): boolean {
 function hasClosingFenceAhead(lines: string[], fromIdx: number, fence: string): boolean {
   for (let j = fromIdx; j < lines.length; j++) {
     const cur = lines[j] ?? '';
+    if (/^\S/.test(cur)) return false;
     if (isClosingFence(cur, fence)) return true;
-    if (/^(?:[-*] +|#{1,6} )/.test(cur)) return false;
   }
   return false;
 }
@@ -201,7 +201,7 @@ function classifyEntryLines(lines: string[]): { proseLines: string[]; keyLines: 
       continue;
     }
     const open = i > 0 ? /^[ \t]+(`{3,}|~{3,})/.exec(line)?.[1] : undefined;
-    if (open && hasClosingFenceAhead(lines, i + 1, open)) {
+    if (open) {
       fence = open;
       keyLines.push(line.replace(/\s+/g, ' ').trim().toLowerCase());
       continue;
@@ -218,17 +218,21 @@ function classifyEntryLines(lines: string[]): { proseLines: string[]; keyLines: 
 function extractStructuredExpiry(proseLines: string[]): string | null {
   for (const rawLine of proseLines) {
     const line = rawLine.trim();
-    for (const re of STRUCTURED_EXPIRES_RES) {
+    for (const re of INLINE_EXPIRES_RES) {
       const m = re.exec(line);
       if (m?.[1]) return m[1].trim();
     }
+    const standalone = STANDALONE_EXPIRES_LINE_RE.exec(line.replace(/^[-*]\s+/, '').trim());
+    if (standalone?.[1]) return standalone[1].trim();
   }
   return null;
 }
 
 function stripStructuredExpiry(line: string): string {
+  const trimmed = line.trim();
+  if (STANDALONE_EXPIRES_LINE_RE.test(trimmed.replace(/^[-*]\s+/, '').trim())) return '';
   let out = line;
-  for (const re of STRUCTURED_EXPIRES_RES) {
+  for (const re of INLINE_EXPIRES_RES) {
     out = out.replace(new RegExp(re.source, 'gi'), '');
   }
   return out;
