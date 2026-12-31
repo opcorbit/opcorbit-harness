@@ -257,36 +257,58 @@ interface ParsedAgyStreamFrame {
   readonly usage?: ByosUsageSummary;
 }
 
+function readNonEmptyString(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function readNonNegInt(value: unknown): number | null {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
+    ? value
+    : null;
+}
+
+function readFirstDefinedNonNegInt(
+  obj: Record<string, unknown>,
+  keys: readonly string[],
+): number | null {
+  for (const key of keys) {
+    const value = obj[key];
+    if (value !== undefined && value !== null) {
+      return readNonNegInt(value);
+    }
+  }
+  return null;
+}
+
 function readUsageObject(raw: unknown): ByosUsageSummary | undefined {
-  if (!raw || typeof raw !== 'object') return undefined;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
   const obj = raw as Record<string, unknown>;
-  const inputTokens =
-    typeof obj.input_tokens === 'number'
-      ? obj.input_tokens
-      : typeof obj.inputTokens === 'number'
-        ? obj.inputTokens
-        : null;
-  const outputTokens =
-    typeof obj.output_tokens === 'number'
-      ? obj.output_tokens
-      : typeof obj.outputTokens === 'number'
-        ? obj.outputTokens
-        : null;
-  const cachedInputTokens =
-    typeof obj.cached_input_tokens === 'number'
-      ? obj.cached_input_tokens
-      : typeof obj.cachedInputTokens === 'number'
-        ? obj.cachedInputTokens
-        : null;
+  const inputTokens = readFirstDefinedNonNegInt(obj, [
+    'input_tokens',
+    'inputTokens',
+  ]);
+  const outputTokens = readFirstDefinedNonNegInt(obj, [
+    'output_tokens',
+    'outputTokens',
+  ]);
+  const cachedInputTokens = readFirstDefinedNonNegInt(obj, [
+    'cache_read_tokens',
+    'cached_input_tokens',
+    'cache_read_input_tokens',
+    'cachedInputTokens',
+  ]);
   if (inputTokens === null && outputTokens === null) return undefined;
+  const totalTokens =
+    inputTokens !== null && outputTokens !== null
+      ? inputTokens + outputTokens
+      : readFirstDefinedNonNegInt(obj, ['total_tokens', 'totalTokens']);
   return {
     inputTokens,
     outputTokens,
     cachedInputTokens,
-    totalTokens:
-      inputTokens !== null && outputTokens !== null
-        ? inputTokens + outputTokens
-        : null,
+    totalTokens,
   };
 }
 
@@ -337,15 +359,19 @@ export function parseAgyStreamJsonFrame(line: string): ParsedAgyStreamFrame {
   }
 
   if (event === 'session_started' || event === 'init') {
+    const initObj =
+      obj.init && typeof obj.init === 'object' && !Array.isArray(obj.init)
+        ? (obj.init as Record<string, unknown>)
+        : null;
     return {
       kind: 'session_started',
       sessionId:
-        typeof obj.conversation_id === 'string'
-          ? obj.conversation_id
-          : typeof obj.session_id === 'string'
-            ? obj.session_id
-            : undefined,
-      reportedModelId: typeof obj.model === 'string' ? obj.model : undefined,
+        readNonEmptyString(obj.conversation_id) ??
+        readNonEmptyString(obj.session_id) ??
+        readNonEmptyString(initObj?.conversation_id) ??
+        readNonEmptyString(initObj?.session_id),
+      reportedModelId:
+        readNonEmptyString(initObj?.model) ?? readNonEmptyString(obj.model),
     };
   }
 

@@ -8,6 +8,7 @@ import {
   buildCodexExecArgs,
   buildCodexResumeArgs,
   verifyIsolatedGitWorktree,
+  type ReasoningEffort,
 } from '../src/index';
 import { FIXTURE_PATHS, collectEvents } from './helpers';
 
@@ -349,6 +350,64 @@ describe('R1-02 · CodexByosDriver (Dual Mode)', () => {
       await hangAssertion;
     } finally {
       repo.cleanup();
+    }
+  });
+
+  it('rejects empty and invalid reasoning effort fail-closed before spawn in exec and resume args', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-effort-sentinel-'));
+    const markerFile = path.join(tmpDir, 'OPCORBIT_FORBIDDEN_SPAWN_DETECTED.marker');
+    const sentinelDriver = new CodexByosDriver({ binaryPath: FIXTURE_PATHS.spawnSentinel });
+    const baseEnv = { ...process.env, TMPDIR: tmpDir };
+
+    try {
+      for (const badEffort of ['', '   ', null, 'ultra', '--sandbox']) {
+        expect(() =>
+          buildCodexExecArgs({
+            sandboxMode: 'read-only',
+            cwd: tmpDir,
+            model: 'gpt-6.3-astra',
+            effort: badEffort as unknown as ReasoningEffort,
+          }),
+        ).toThrowError(/Invalid reasoning effort/);
+
+        expect(() =>
+          buildCodexResumeArgs({
+            sessionId: 'codex_thread_001',
+            sandboxMode: 'read-only',
+            cwd: tmpDir,
+            model: 'gpt-6.3-astra',
+            effort: badEffort as unknown as ReasoningEffort,
+          }),
+        ).toThrowError(/Invalid reasoning effort/);
+
+        await expect(
+          collectEvents(
+            sentinelDriver.runTurn({
+              runId: `codex_bad_effort_${String(badEffort)}`,
+              prompt: 'blocked',
+              cwd: tmpDir,
+              model: 'gpt-6.3-astra',
+              codex: { sandboxMode: 'read-only', effort: badEffort as unknown as ReasoningEffort },
+              sourceEnv: baseEnv,
+            }),
+          ),
+        ).rejects.toMatchObject({ code: 'ERR_REASONING_EFFORT_INVALID', httpStatus: 422 });
+      }
+
+      for (const validEffort of ['medium', 'high', 'xhigh', 'max'] as const) {
+        const execArgs = buildCodexExecArgs({
+          sandboxMode: 'read-only',
+          cwd: tmpDir,
+          model: 'gpt-6.3-astra',
+          effort: validEffort,
+        });
+        expect(execArgs).toContain('--effort');
+        expect(execArgs).toContain(validEffort);
+      }
+
+      expect(fs.existsSync(markerFile)).toBe(false);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
 });

@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { ByosDriverError } from '../errors';
+import { ByosDriverError, assertValidReasoningEffort } from '../errors';
 import { NdjsonLineFramer } from '../ndjson-framer';
 import {
   AsyncEventQueue,
@@ -380,8 +380,9 @@ export function buildCodexExecArgs(params: {
     assertNoNulBytes(params.model, 'codex model', 'codex');
     args.push('--model', params.model);
   }
-  if (params.effort) {
-    args.push('--effort', params.effort);
+  if (params.effort !== undefined) {
+    const validEffort = assertValidReasoningEffort(params.effort, 'codex');
+    args.push('--effort', validEffort);
   }
   args.push('-');
   return args;
@@ -421,8 +422,9 @@ export function buildCodexResumeArgs(params: {
     assertNoNulBytes(params.model, 'codex model', 'codex');
     args.push('--model', params.model);
   }
-  if (params.effort) {
-    args.push('--effort', params.effort);
+  if (params.effort !== undefined) {
+    const validEffort = assertValidReasoningEffort(params.effort, 'codex');
+    args.push('--effort', validEffort);
   }
   args.push(validSessionId, '-');
   return args;

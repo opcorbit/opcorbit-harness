@@ -9,6 +9,7 @@ import {
   buildAgyAcpArgs,
   buildAgyStreamJsonArgs,
   formatAgyStreamJsonStdinMessage,
+  parseAgyStreamJsonFrame,
   resolveAgyModelSelection,
   type BucketConcurrencyLock,
   type SessionFence,
@@ -566,5 +567,158 @@ describe('R1-01 · AgyByosDriver', () => {
     const abortRes = await driver.abortTurn('run_agy_acp_abort', 'user_cancel_acp');
     expect(abortRes.aborted).toBe(true);
     await acpHangAssertion;
+  });
+
+  it('extracts nested init.model and cache_read_tokens while preserving legacy fields and rejecting invalid token counts', async () => {
+    // 1. Nested agy 1.6.7 init.model & init.conversation_id + cache_read_tokens
+    const initFrame = parseAgyStreamJsonFrame(
+      JSON.stringify({
+        event: 'init',
+        init: { model: 'gemini-4-neon', conversation_id: 'agy_167_conv' },
+      }),
+    );
+    expect(initFrame).toMatchObject({
+      kind: 'session_started',
+      sessionId: 'agy_167_conv',
+      reportedModelId: 'gemini-4-neon',
+    });
+
+    const resultFrame = parseAgyStreamJsonFrame(
+      JSON.stringify({
+        event: 'result',
+        result: {
+          status: 'SUCCESS',
+          response: 'BYOS_AGY_OK',
+          usage: {
+            input_tokens: 21048,
+            output_tokens: 92,
+            cache_read_tokens: 18000,
+            thinking_tokens: 40,
+            total_tokens: 21180,
+          },
+        },
+      }),
+    );
+    expect(resultFrame.usage).toEqual({
+      inputTokens: 21048,
+      outputTokens: 92,
+      cachedInputTokens: 18000,
+      totalTokens: 21140,
+    });
+
+    // 2. Preserves explicit zero cache_read_tokens (not null)
+    const zeroCacheFrame = parseAgyStreamJsonFrame(
+      JSON.stringify({
+        event: 'result',
+        result: {
+          status: 'SUCCESS',
+          response: 'ok',
+          usage: { input_tokens: 100, output_tokens: 20, cache_read_tokens: 0 },
+        },
+      }),
+    );
+    expect(zeroCacheFrame.usage?.cachedInputTokens).toBe(0);
+
+    // 3. Legacy top-level model & legacy cached token aliases remain compatible
+    const legacyInit = parseAgyStreamJsonFrame(
+      JSON.stringify({
+        event: 'session_started',
+        conversation_id: 'agy_legacy_conv',
+        model: 'gemini-4-neon',
+      }),
+    );
+    expect(legacyInit).toMatchObject({
+      sessionId: 'agy_legacy_conv',
+      reportedModelId: 'gemini-4-neon',
+    });
+
+    for (const [key, expected] of [
+      ['cached_input_tokens', 50],
+      ['cache_read_input_tokens', 60],
+      ['cachedInputTokens', 70],
+    ] as const) {
+      const legacyUsage = parseAgyStreamJsonFrame(
+        JSON.stringify({
+          event: 'result',
+          result: {
+            status: 'SUCCESS',
+            response: 'ok',
+            usage: { input_tokens: 200, output_tokens: 30, [key]: expected },
+          },
+        }),
+      );
+      expect(legacyUsage.usage?.cachedInputTokens).toBe(expected);
+    }
+
+    // 4. Explicit invalid token counts normalize to null without silent fallback
+    for (const badVal of [-5, 3.14, '100']) {
+      const invalidUsage = parseAgyStreamJsonFrame(
+        JSON.stringify({
+          event: 'result',
+          result: {
+            status: 'SUCCESS',
+            response: 'ok',
+            usage: {
+              input_tokens: 200,
+              output_tokens: 30,
+              cache_read_tokens: badVal,
+              cached_input_tokens: 99,
+            },
+          },
+        }),
+      );
+      expect(invalidUsage.usage?.cachedInputTokens).toBeNull();
+    }
+
+    // 5. Real subprocess stream-json E2E through AgyByosDriver emits reportedModelId & cachedInputTokens
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-167-'));
+    const fakeAgy167 = path.join(tmpDir, 'mock-agy-167.mjs');
+    fs.writeFileSync(
+      fakeAgy167,
+      `#!/usr/bin/env node
+process.stdin.resume();
+process.stdin.on('end', () => {
+  const frames = [
+    { event: 'init', init: { model: 'gemini-4-neon', conversation_id: 'agy_167_live' } },
+    { event: 'step_update', step_update: { step_type: 'agent_response', text_delta: 'BYOS_AGY_OK' } },
+    { event: 'result', result: { status: 'SUCCESS', response: 'BYOS_AGY_OK', usage: { input_tokens: 21048, output_tokens: 92, cache_read_tokens: 18000, thinking_tokens: 40 } } },
+  ];
+  for (const f of frames) process.stdout.write(JSON.stringify(f) + '\\n');
+  process.exit(0);
+});
+`,
+      { mode: 0o755 },
+    );
+    try {
+      const driver = new AgyByosDriver({
+        binaryPath: fakeAgy167,
+        ...createAuthoritativeAgyAuthOptions(),
+      });
+      const events = await collectEvents(
+        driver.runTurn({
+          runId: 'run_agy_167_compat',
+          prompt: 'hi',
+          model: 'gemini-4-neon',
+          agy: { effort: 'high' },
+          authContext: createValidAuthContext('agy'),
+        }),
+      );
+      const started = events.find((e) => e.type === 'session_started');
+      expect(started?.type === 'session_started' && started.reportedModelId).toBe('gemini-4-neon');
+      const done = events.find((e) => e.type === 'turn_completed');
+      expect(done?.type).toBe('turn_completed');
+      if (done?.type === 'turn_completed') {
+        expect(done.sessionId).toBe('agy_167_live');
+        expect(done.reportedModelId).toBe('gemini-4-neon');
+        expect(done.usage).toEqual({
+          inputTokens: 21048,
+          outputTokens: 92,
+          cachedInputTokens: 18000,
+          totalTokens: 21140,
+        });
+      }
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });
