@@ -1,0 +1,9 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "opcorbit-quick-capture",
+  "description": "ADR-5 minimal capability isolated exclusively to the quick-capture window: zero shell, zero unrestricted fs, restricted to hide window and quick draft IPC.",
+  "windows": ["quick-capture"],
+  "permissions": [
+    "core:window:allow-hide"
+  ]
+}

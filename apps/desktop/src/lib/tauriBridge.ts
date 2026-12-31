@@ -1,4 +1,4 @@
-import { invoke } from '@tauri-apps/api/core';
+import { Channel, invoke } from '@tauri-apps/api/core';
 
 export interface SavedArtifactReceipt {
   filename: string;
@@ -55,13 +55,21 @@ export interface BlockedCapabilityItem {
   rationale: string;
 }
 
+export interface WindowCommandMatrixEntry {
+  window: string;
+  capability_id: string;
+  allowed_commands: string[];
+}
+
 export interface CapabilityAuditReport {
   app_identifier: string;
   capability_id: string;
+  capability_ids?: string[];
   caller_window: string;
   caller_origin: string;
   allowed_windows: string[];
   allowed_commands: string[];
+  window_command_matrix?: WindowCommandMatrixEntry[];
   blocked_capabilities: BlockedCapabilityItem[];
   sandbox_exports_dir: string;
   csp_policy: string;
@@ -77,13 +85,114 @@ export interface SecurityCommandError {
   message: string;
 }
 
-export interface Plane1BootstrapPayload {
-  api_base_url: string;
-  session_token: string;
+/**
+ * C3 Zero-Credential Sanitized Session View returned by `get_desktop_session_state`.
+ * Strictly NEVER contains plaintext `session_token`, Cookie secret, HMAC secret, or loopback proxy handle.
+ */
+export interface SanitizedSessionView {
+  connected: boolean;
+  runtime_connected: boolean;
+  authenticated: boolean;
+  locked: boolean;
+  lock_reason: string | null;
+  session_generation: number;
+  issuer_fingerprint: string | null;
+  principal_summary: string | null;
   execution_mode: string;
-  browser_target_url: string;
+  transport_mode: string;
+  api_base_url: string | null;
+  browser_target_url: string | null;
   runtime_pid: number | null;
   allowed_origins: string[];
+  clean_exit_state: string;
+  pending_revoke_locked: boolean;
+}
+
+export interface DesktopApiFetchRequest {
+  method: string;
+  path: string;
+  headers: Record<string, string>;
+  body?: string | null;
+  body_base64?: string | null;
+  client_request_id?: string | null;
+  timeout_ms?: number;
+}
+
+export interface DesktopApiFetchResponse {
+  status: number;
+  status_text: string;
+  headers: Record<string, string>;
+  body_base64: string;
+}
+
+export interface DesktopApiSseOpenRequest {
+  method: 'GET' | 'POST';
+  path: string;
+  headers: Record<string, string>;
+  body?: string | null;
+  body_base64?: string | null;
+  client_stream_id?: string | null;
+  timeout_ms?: number;
+}
+
+export interface DesktopApiSseOpenResponse {
+  stream_id: string;
+  status: number;
+  headers: Record<string, string>;
+}
+
+export interface DesktopApiSseCloseReceipt {
+  stream_id: string;
+  closed: boolean;
+  already_closed: boolean;
+}
+
+export type DesktopSseChannelEvent =
+  | { kind: 'chunk'; stream_id: string; data_base64: string }
+  | { kind: 'end'; stream_id: string; reason: string }
+  | { kind: 'error'; stream_id: string; code: string; message: string };
+
+export interface NativeAuthSheetRequest {
+  issuerFingerprint: string;
+  mode?: 'sign_in' | 'reauth_for_revoke' | 'unlock_check' | 'revoke';
+  tenantId?: string;
+  actorId?: string;
+  targetControlEpoch?: number;
+  reasonCode?: string;
+}
+
+export interface NativeAuthSheetReceipt {
+  sheet_state: string;
+  issuer_fingerprint: string;
+  authenticated: boolean;
+  locked: boolean;
+  pending_revoke_locked: boolean;
+  lock_reason: string | null;
+  revoke_operation_id: string | null;
+  disconnected_sse_count: number;
+  cancelled_fetch_count: number;
+  credentials_exposed_to_webview: boolean;
+  message: string;
+}
+
+export interface QuickDraftSubmissionRequest {
+  draftClientId: string;
+  bodyText: string;
+  issuerFingerprint?: string | null;
+}
+
+export interface QuickDraftReceipt {
+  draft_client_id: string;
+  accepted: boolean;
+  duplicate: boolean;
+  byte_length: number;
+  sha256: string;
+  tasks_delta: number;
+}
+
+export interface HideWindowReceipt {
+  window: string;
+  hidden: boolean;
 }
 
 export interface HumanConfirmActionInput {
@@ -179,16 +288,97 @@ export async function computeSha256Hex(content: string): Promise<string> {
   return computeSha256HexBytes(new TextEncoder().encode(content));
 }
 
+function sanitizeDiagnosticText(raw: string): string {
+  return raw
+    .replace(/Bearer\s+[A-Za-z0-9._~+/-]+=*/gi, 'Bearer [REDACTED]')
+    .replace(/\b(?:p1tok|p1hcsec|sess)_[A-Za-z0-9._-]+/g, '[REDACTED_SECRET]')
+    .replace(/[\r\n\0]+/g, ' ')
+    .slice(0, 512);
+}
+
+/**
+ * P2-04: Explicit allowlist of known security/runtime error codes mapped to static sanitized messages.
+ * Any code NOT in this registry (and any dynamic `message` fragment) is converged to fixed
+ * `UNEXPECTED_RUNTIME_ERROR` so untrusted strings are NEVER echoed to the UI!
+ */
+const KNOWN_SECURITY_ERROR_MESSAGES: Record<string, string> = {
+  PATH_TRAVERSAL_REJECTED: 'PATH_TRAVERSAL_REJECTED',
+  STALE_DRAFT_REJECTED: 'STALE_DRAFT_REJECTED',
+  DIGEST_MISMATCH: 'DIGEST_MISMATCH',
+  BINDING_METADATA_MISSING: 'BINDING_METADATA_MISSING',
+  BINDING_MISMATCH: 'BINDING_MISMATCH',
+  ARTIFACT_NOT_FOUND: 'ARTIFACT_NOT_FOUND',
+  INVALID_FILENAME: 'INVALID_FILENAME',
+  INVALID_ARTIFACT_ID: 'INVALID_ARTIFACT_ID',
+  INVALID_RELEASE_ID: 'INVALID_RELEASE_ID',
+  INVALID_EPOCH: 'INVALID_EPOCH',
+  INVALID_RECEIPT_ID: 'INVALID_RECEIPT_ID',
+  INVALID_DIGEST_FORMAT: 'INVALID_DIGEST_FORMAT',
+  INVALID_BOUND_ORIGIN: 'INVALID_BOUND_ORIGIN',
+  EMPTY_ARTIFACT: 'EMPTY_ARTIFACT',
+  UNAUTHORIZED_WINDOW: 'UNAUTHORIZED_WINDOW',
+  UNAUTHORIZED_ORIGIN: 'UNAUTHORIZED_ORIGIN',
+  UNAUTHORIZED_COMMAND: 'UNAUTHORIZED_COMMAND',
+  UNAUTHORIZED_WINDOW_COMMAND: 'UNAUTHORIZED_WINDOW_COMMAND',
+  UNAUTHENTICATED: 'UNAUTHENTICATED',
+  SESSION_REVOKED_OR_LOCKED: 'SESSION_REVOKED_OR_LOCKED',
+  SESSION_CREDENTIALS_MISSING: 'SESSION_CREDENTIALS_MISSING',
+  PENDING_REVOKE_LOCK_ACTIVE: 'PENDING_REVOKE_LOCK_ACTIVE',
+  REVOKE_LOCK_CONFLICT: 'REVOKE_LOCK_CONFLICT',
+  REVOKE_LOCK_PERSIST_FAILED: 'REVOKE_LOCK_PERSIST_FAILED',
+  REVOKE_TARGET_MISMATCH: 'REVOKE_TARGET_MISMATCH',
+  REVOKE_SCOPE_MISMATCH: 'REVOKE_SCOPE_MISMATCH',
+  INVALID_TARGET_CONTROL_EPOCH: 'INVALID_TARGET_CONTROL_EPOCH',
+  INVALID_ISSUER_FINGERPRINT: 'INVALID_ISSUER_FINGERPRINT',
+  INVALID_SESSION_VIEW: 'INVALID_SESSION_VIEW',
+  CREDENTIAL_LEAK_BLOCKED: 'CREDENTIAL_LEAK_BLOCKED',
+  INVALID_RUNTIME_ORIGIN: 'INVALID_RUNTIME_ORIGIN',
+  RUNTIME_INVALID_LOOPBACK_URL: 'RUNTIME_INVALID_LOOPBACK_URL',
+  RUNTIME_UNREACHABLE: 'RUNTIME_UNREACHABLE',
+  RUNTIME_UNHEALTHY: 'RUNTIME_UNHEALTHY',
+  RUNTIME_MALFORMED_HEALTH_PAYLOAD: 'RUNTIME_MALFORMED_HEALTH_PAYLOAD',
+  PLANE1_RUNTIME_UNAVAILABLE: 'PLANE1_RUNTIME_UNAVAILABLE',
+  HUMAN_CONFIRMATION_DECLINED: 'HUMAN_CONFIRMATION_DECLINED',
+  INVALID_HUMAN_CONFIRM_RECEIPT: 'INVALID_HUMAN_CONFIRM_RECEIPT',
+  IPC_FETCH_TIMEOUT: 'IPC_FETCH_TIMEOUT',
+  IPC_REQUEST_CANCELLED: 'IPC_REQUEST_CANCELLED',
+  IPC_SSE_CANCELLED: 'IPC_SSE_CANCELLED',
+  IPC_SSE_OPEN_TIMEOUT: 'IPC_SSE_OPEN_TIMEOUT',
+  IPC_BODY_TOO_LARGE: 'IPC_BODY_TOO_LARGE',
+  INVALID_IPC_PATH: 'INVALID_IPC_PATH',
+  RESPONSE_TRUNCATED: 'RESPONSE_TRUNCATED',
+  STREAM_TRUNCATED: 'STREAM_TRUNCATED',
+  SSE_EARLY_BUFFER_LIMIT_EXCEEDED: 'SSE_EARLY_BUFFER_LIMIT_EXCEEDED',
+  NATIVE_AUTH_SHEET_UNAVAILABLE: 'NATIVE_AUTH_SHEET_UNAVAILABLE',
+  QUICK_CAPTURE_UNAVAILABLE: 'QUICK_CAPTURE_UNAVAILABLE',
+  REQUEST_ABORTED: 'REQUEST_ABORTED',
+  IO_ERROR: 'IO_ERROR',
+};
+
 export function normalizeSecurityError(err: unknown): SecurityCommandError {
-  if (err && typeof err === 'object' && 'code' in err && 'message' in err) {
+  if (err && typeof err === 'object' && 'code' in err) {
+    const rawCode = String((err as { code: unknown }).code).trim();
+    if (Object.prototype.hasOwnProperty.call(KNOWN_SECURITY_ERROR_MESSAGES, rawCode)) {
+      return {
+        code: rawCode,
+        message: KNOWN_SECURITY_ERROR_MESSAGES[rawCode]!,
+      };
+    }
     return {
-      code: String((err as { code: unknown }).code),
-      message: String((err as { message: unknown }).message),
+      code: 'UNEXPECTED_RUNTIME_ERROR',
+      message: 'UNEXPECTED_RUNTIME_ERROR',
     };
   }
+  if (err instanceof Error && err.name === 'AbortError') {
+    return {
+      code: 'REQUEST_ABORTED',
+      message: 'REQUEST_ABORTED',
+    };
+  }
+  // P2-04: Never echo arbitrary raw unknown error text or dynamic fragments!
   return {
-    code: 'COMMAND_ERROR',
-    message: err instanceof Error ? err.message : String(err),
+    code: 'UNEXPECTED_RUNTIME_ERROR',
+    message: 'UNEXPECTED_RUNTIME_ERROR',
   };
 }
 
@@ -203,6 +393,15 @@ export async function probeBackendHealth(
     return {
       reachable: false,
       statusText: validation.reason,
+      checkedAt,
+    };
+  }
+
+  // P1-01: In Tauri Desktop runtime, WebView JS MUST NEVER attach Bearer credentials directly.
+  if (isTauriRuntime()) {
+    return {
+      reachable: false,
+      statusText: 'Tauri 桌面模式由 Rust 原生 IPC 托管认证与健康状态（WebView 零 Bearer 直连）',
       checkedAt,
     };
   }
@@ -549,15 +748,42 @@ export async function inspectCapabilities(): Promise<CapabilityAuditReport> {
   return {
     app_identifier: 'com.opcorbit.harness.desktop',
     capability_id: 'opcorbit-minimal-main (browser-preview-fallback)',
+    capability_ids: ['opcorbit-minimal-main', 'opcorbit-quick-capture'],
     caller_window: 'main',
     caller_origin: typeof window !== 'undefined' ? window.location.origin : 'http://127.0.0.1:1420',
-    allowed_windows: ['main'],
+    allowed_windows: ['main', 'quick-capture'],
     allowed_commands: [
       'save_verified_artifact',
       'reopen_and_verify_artifact',
       'inspect_capabilities',
-      'get_plane1_bootstrap',
+      'get_desktop_session_state',
+      'desktop_api_fetch',
+      'desktop_api_sse_open',
+      'desktop_api_sse_close',
       'confirm_human_action',
+      'open_native_auth_sheet',
+    ],
+    window_command_matrix: [
+      {
+        window: 'main',
+        capability_id: 'opcorbit-minimal-main',
+        allowed_commands: [
+          'save_verified_artifact',
+          'reopen_and_verify_artifact',
+          'inspect_capabilities',
+          'get_desktop_session_state',
+          'desktop_api_fetch',
+          'desktop_api_sse_open',
+          'desktop_api_sse_close',
+          'confirm_human_action',
+          'open_native_auth_sheet',
+        ],
+      },
+      {
+        window: 'quick-capture',
+        capability_id: 'opcorbit-quick-capture',
+        allowed_commands: ['submit_quick_draft', 'hide_quick_capture'],
+      },
     ],
     blocked_capabilities: [
       {
@@ -611,75 +837,107 @@ const ALLOWED_BOOTSTRAP_EXECUTION_MODES = new Set([
   'n1x_vllm',
 ]);
 
-function validateNativeBootstrapPayload(raw: unknown): Plane1BootstrapPayload {
+const FORBIDDEN_SESSION_VIEW_SECRET_KEYS = [
+  'session_token',
+  'sessionToken',
+  'human_confirm_hmac_secret',
+  'humanConfirmHmacSecret',
+  'human_confirm_token',
+  'humanConfirmToken',
+  'cookie',
+  'authorization',
+  'bearer_assertion',
+  'proxy_handle',
+  'proxyHandle',
+] as const;
+
+const FORBIDDEN_IPC_REQUEST_HEADERS = new Set([
+  'authorization',
+  'cookie',
+  'proxy-authorization',
+  'x-opcorbit-session-token',
+]);
+
+function encodeBytesToBase64(bytes: Uint8Array): string {
+  if (bytes.byteLength === 0) return '';
+  let binary = '';
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.byteLength; i += chunkSize) {
+    const slice = bytes.subarray(i, Math.min(i + chunkSize, bytes.byteLength));
+    binary += String.fromCharCode(...slice);
+  }
+  return globalThis.btoa(binary);
+}
+
+function decodeBase64ToBytes(b64: string): Uint8Array {
+  const clean = b64.trim();
+  if (!clean) return new Uint8Array(0);
+  const binary = globalThis.atob(clean);
+  const out = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) {
+    out[i] = binary.charCodeAt(i);
+  }
+  return out;
+}
+
+function validateSanitizedSessionView(raw: unknown): SanitizedSessionView {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     throw {
-      code: 'INVALID_BOOTSTRAP_PAYLOAD',
-      message: 'Native get_plane1_bootstrap returned an empty or non-object payload',
+      code: 'INVALID_SESSION_VIEW',
+      message: 'Native get_desktop_session_state returned an empty or non-object payload',
     } satisfies SecurityCommandError;
   }
   const rec = raw as Record<string, unknown>;
-  if (
-    'human_confirm_hmac_secret' in rec ||
-    'human_confirm_token' in rec ||
-    'humanConfirmHmacSecret' in rec
-  ) {
-    throw {
-      code: 'BOOTSTRAP_SECRET_LEAK_BLOCKED',
-      message:
-        'Native get_plane1_bootstrap payload unexpectedly contained human confirmation secret material',
-    } satisfies SecurityCommandError;
+  for (const forbidden of FORBIDDEN_SESSION_VIEW_SECRET_KEYS) {
+    if (forbidden in rec && rec[forbidden] !== undefined) {
+      throw {
+        code: 'CREDENTIAL_LEAK_BLOCKED',
+        message: `C3 violation: get_desktop_session_state unexpectedly contained secret field '${forbidden}'`,
+      } satisfies SecurityCommandError;
+    }
   }
 
-  const rawApiBase = typeof rec.api_base_url === 'string' ? rec.api_base_url : '';
-  const urlCheck = validateBackendUrl(rawApiBase);
-  if (!urlCheck.ok) {
-    throw {
-      code: 'INVALID_RUNTIME_ORIGIN',
-      message: urlCheck.reason,
-    } satisfies SecurityCommandError;
-  }
-
-  const sessionToken =
-    typeof rec.session_token === 'string' ? rec.session_token.trim() : '';
-  if (sessionToken.length === 0) {
-    throw {
-      code: 'INVALID_BOOTSTRAP_PAYLOAD',
-      message: 'Native get_plane1_bootstrap returned an empty session_token',
-    } satisfies SecurityCommandError;
+  let normalizedApiBase: string | null = null;
+  if (typeof rec.api_base_url === 'string' && rec.api_base_url.trim().length > 0) {
+    const urlCheck = validateBackendUrl(rec.api_base_url);
+    if (!urlCheck.ok) {
+      // P2-D: Always emit static sanitized message without echoing input/normalized origin!
+      throw {
+        code: 'INVALID_RUNTIME_ORIGIN',
+        message: 'INVALID_RUNTIME_ORIGIN',
+      } satisfies SecurityCommandError;
+    }
+    normalizedApiBase = urlCheck.normalized;
   }
 
   const executionMode =
     typeof rec.execution_mode === 'string' ? rec.execution_mode.trim() : '';
   if (!ALLOWED_BOOTSTRAP_EXECUTION_MODES.has(executionMode)) {
     throw {
-      code: 'INVALID_BOOTSTRAP_PAYLOAD',
-      message: `Native get_plane1_bootstrap returned unsupported execution_mode '${executionMode}'`,
+      code: 'INVALID_SESSION_VIEW',
+      message: 'Native get_desktop_session_state returned unsupported execution_mode',
     } satisfies SecurityCommandError;
   }
 
-  const rawBrowserTarget =
-    typeof rec.browser_target_url === 'string' ? rec.browser_target_url.trim() : '';
-  if (rawBrowserTarget.length === 0) {
-    throw {
-      code: 'INVALID_BOOTSTRAP_PAYLOAD',
-      message: 'Native get_plane1_bootstrap returned an empty browser_target_url',
-    } satisfies SecurityCommandError;
-  }
-  let browserTargetOrigin = '';
-  try {
-    browserTargetOrigin = new URL(rawBrowserTarget).origin;
-  } catch {
-    throw {
-      code: 'INVALID_BOOTSTRAP_PAYLOAD',
-      message: 'Native get_plane1_bootstrap returned an invalid browser_target_url',
-    } satisfies SecurityCommandError;
-  }
-  if (browserTargetOrigin !== urlCheck.normalized) {
-    throw {
-      code: 'INVALID_BOOTSTRAP_PAYLOAD',
-      message: `Native browser_target_url origin '${browserTargetOrigin}' does not match loopback runtime '${urlCheck.normalized}'`,
-    } satisfies SecurityCommandError;
+  let browserTargetUrl: string | null = null;
+  if (typeof rec.browser_target_url === 'string' && rec.browser_target_url.trim().length > 0) {
+    const rawTarget = rec.browser_target_url.trim();
+    let parsedOrigin = '';
+    try {
+      parsedOrigin = new URL(rawTarget).origin;
+    } catch {
+      throw {
+        code: 'INVALID_SESSION_VIEW',
+        message: 'Native get_desktop_session_state returned an invalid browser_target_url',
+      } satisfies SecurityCommandError;
+    }
+    if (normalizedApiBase && parsedOrigin !== normalizedApiBase) {
+      throw {
+        code: 'INVALID_SESSION_VIEW',
+        message: 'Native browser_target_url origin does not match loopback runtime',
+      } satisfies SecurityCommandError;
+    }
+    browserTargetUrl = rawTarget;
   }
 
   const allowedOrigins = Array.isArray(rec.allowed_origins)
@@ -691,13 +949,801 @@ function validateNativeBootstrapPayload(raw: unknown): Plane1BootstrapPayload {
       : null;
 
   return {
-    api_base_url: urlCheck.normalized,
-    session_token: sessionToken,
+    connected: rec.connected === true,
+    runtime_connected:
+      typeof rec.runtime_connected === 'boolean'
+        ? rec.runtime_connected
+        : rec.connected === true,
+    authenticated: rec.authenticated === true,
+    locked: rec.locked === true,
+    lock_reason: typeof rec.lock_reason === 'string' ? rec.lock_reason : null,
+    session_generation:
+      typeof rec.session_generation === 'number' &&
+      Number.isInteger(rec.session_generation) &&
+      rec.session_generation >= 0
+        ? rec.session_generation
+        : 0,
+    issuer_fingerprint:
+      typeof rec.issuer_fingerprint === 'string' ? rec.issuer_fingerprint : null,
+    principal_summary:
+      typeof rec.principal_summary === 'string' ? rec.principal_summary : null,
     execution_mode: executionMode,
-    browser_target_url: rawBrowserTarget,
+    transport_mode:
+      typeof rec.transport_mode === 'string' && rec.transport_mode.trim().length > 0
+        ? rec.transport_mode.trim()
+        : 'tauri_ipc_zero_credential',
+    api_base_url: normalizedApiBase,
+    browser_target_url: browserTargetUrl,
     runtime_pid: runtimePid,
     allowed_origins: allowedOrigins,
+    clean_exit_state:
+      typeof rec.clean_exit_state === 'string' ? rec.clean_exit_state : 'missing',
+    pending_revoke_locked: rec.pending_revoke_locked === true,
   };
+}
+
+/**
+ * Fetches C3 sanitized desktop session state (`get_desktop_session_state`).
+ * Strictly NEVER exposes plaintext `session_token`, Cookie secret, or loopback proxy handle.
+ */
+export async function getDesktopSessionState(): Promise<SanitizedSessionView> {
+  if (isTauriRuntime()) {
+    const raw = await invoke<unknown>('get_desktop_session_state');
+    return validateSanitizedSessionView(raw);
+  }
+
+  if (typeof window !== 'undefined') {
+    const w = window as unknown as DesktopPreviewWindowBridges;
+    const cfg = w.__OPCORBIT_PLANE1_BOOTSTRAP_CONFIG__;
+    if (cfg?.apiBaseUrl) {
+      const check = validateBackendUrl(cfg.apiBaseUrl);
+      if (!check.ok) {
+        // P2-D: Always emit static sanitized message without echoing input/normalized origin!
+        throw {
+          code: 'INVALID_RUNTIME_ORIGIN',
+          message: 'INVALID_RUNTIME_ORIGIN',
+        } satisfies SecurityCommandError;
+      }
+      return {
+        connected: true,
+        runtime_connected: true,
+        authenticated: true,
+        locked: false,
+        lock_reason: null,
+        session_generation: 1,
+        issuer_fingerprint: null,
+        principal_summary: 'browser-preview-session',
+        execution_mode: cfg.executionMode ?? 'byos_internal_self_use',
+        transport_mode: 'browser_preview_bridge',
+        api_base_url: check.normalized,
+        browser_target_url:
+          cfg.browserTargetUrl ??
+          `${check.normalized}/__local-browser-target?tag=desktop-live`,
+        runtime_pid: null,
+        allowed_origins: [
+          'tauri://localhost',
+          'http://tauri.localhost',
+          'http://127.0.0.1:*',
+          'http://localhost:*',
+        ],
+        clean_exit_state: 'clean',
+        pending_revoke_locked: false,
+      };
+    }
+  }
+
+  throw {
+    code: 'PLANE1_RUNTIME_UNAVAILABLE',
+    message:
+      '未检测到 Tauri 托管的本地 Plane 1 运行时或带外主机桥接（拒绝回退至样例数据）。',
+  } satisfies SecurityCommandError;
+}
+
+export interface DesktopIpcChannelLike<T> {
+  onmessage: ((message: T) => void) | null;
+}
+
+export interface DesktopIpcFetchOptions {
+  invokeImpl?: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
+  createChannelImpl?: () => DesktopIpcChannelLike<DesktopSseChannelEvent>;
+  defaultTimeoutMs?: number;
+}
+
+const MAX_JS_SSE_EARLY_QUEUE_EVENTS = 256;
+const MAX_JS_SSE_EARLY_QUEUE_BYTES = 2 * 1024 * 1024;
+const MAX_IPC_CLIENT_BODY_BYTES = 4 * 1024 * 1024;
+const NOOP_SSE_CHANNEL_HANDLER = (_event: DesktopSseChannelEvent): void => {};
+
+/**
+ * R3-P2-07: Exact decoded byte length of a Base64 string subtracting `=` / `==` padding
+ * so exactly 2,097,152 bytes (2 MiB) is accepted and 2,097,153 bytes is rejected!
+ */
+function exactBase64DecodedByteLength(b64: string): number {
+  const clean = b64.replace(/\s+/g, '');
+  if (clean.length === 0) return 0;
+  let padding = 0;
+  if (clean.endsWith('==')) {
+    padding = 2;
+  } else if (clean.endsWith('=')) {
+    padding = 1;
+  }
+  return Math.max(0, Math.floor((clean.length * 3) / 4) - padding);
+}
+
+let clientStreamSeq = 0;
+
+function createClientHexSuffix(): string {
+  clientStreamSeq += 1;
+  if (typeof globalThis.crypto?.getRandomValues === 'function') {
+    const buf = new Uint8Array(8);
+    globalThis.crypto.getRandomValues(buf);
+    return Array.from(buf)
+      .map((b) => b.toString(16).padStart(2, '0'))
+      .join('');
+  }
+  return `${Date.now().toString(16)}_${clientStreamSeq.toString(16)}`;
+}
+
+function createClientSseStreamId(): string {
+  return `sse_c_${createClientHexSuffix()}`;
+}
+
+function createClientFetchRequestId(): string {
+  return `req_c_${createClientHexSuffix()}`;
+}
+
+function isRequestObject(input: RequestInfo | URL): input is Request {
+  return (
+    typeof input === 'object' &&
+    input !== null &&
+    !(input instanceof URL) &&
+    'url' in input &&
+    typeof (input as Request).url === 'string'
+  );
+}
+
+function isNullBodyHttpStatus(status: number): boolean {
+  return status === 204 || status === 205 || status === 304;
+}
+
+function normalizeIpcPathFromFetchInput(input: RequestInfo | URL): string {
+  const raw =
+    typeof input === 'string'
+      ? input
+      : input instanceof URL
+        ? input.toString()
+        : input.url;
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    throw {
+      code: 'INVALID_IPC_PATH',
+      message: 'IPC fetch input URL cannot be empty',
+    } satisfies SecurityCommandError;
+  }
+
+  let relativePath = trimmed;
+  if (/^https?:\/\//i.test(trimmed)) {
+    let parsed: URL;
+    try {
+      parsed = new URL(trimmed);
+    } catch {
+      throw {
+        code: 'INVALID_IPC_PATH',
+        message: 'Invalid URL passed to desktop IPC fetch',
+      } satisfies SecurityCommandError;
+    }
+    const originCheck = validateBackendUrl(parsed.origin);
+    if (!originCheck.ok) {
+      throw {
+        code: 'INVALID_IPC_PATH',
+        message: 'Desktop IPC fetch rejected non-loopback origin',
+      } satisfies SecurityCommandError;
+    }
+    relativePath = `${parsed.pathname}${parsed.search}`;
+  }
+
+  if (
+    !relativePath.startsWith('/') ||
+    relativePath.startsWith('//') ||
+    relativePath.includes('://') ||
+    relativePath.includes('..') ||
+    /[\r\n\0\\]/.test(relativePath)
+  ) {
+    throw {
+      code: 'INVALID_IPC_PATH',
+      message: 'Desktop IPC fetch rejected unsafe request path',
+    } satisfies SecurityCommandError;
+  }
+  return relativePath;
+}
+
+function sanitizeClientIpcHeaders(
+  input: RequestInfo | URL,
+  init?: RequestInit,
+): Record<string, string> {
+  const merged = new Headers(isRequestObject(input) ? input.headers : undefined);
+  if (init?.headers) {
+    const override = new Headers(init.headers);
+    override.forEach((value, key) => {
+      merged.set(key, value);
+    });
+  }
+  const clean: Record<string, string> = {};
+  merged.forEach((value, key) => {
+    const lower = key.toLowerCase();
+    // C3 zero-credential guarantee: NEVER forward Authorization/Cookie/session tokens from WebView JS!
+    if (FORBIDDEN_IPC_REQUEST_HEADERS.has(lower)) {
+      return;
+    }
+    clean[lower] = value;
+  });
+  return clean;
+}
+
+async function serializeFetchBody(
+  body: BodyInit | null | undefined,
+  requestObj: Request | null,
+): Promise<{ body?: string; body_base64?: string }> {
+  // P2-03: If caller passed a `Request` without overriding `init.body`, inherit its body!
+  if (body === undefined && requestObj && requestObj.body !== null) {
+    const buf = await requestObj.clone().arrayBuffer();
+    if (buf.byteLength > MAX_IPC_CLIENT_BODY_BYTES) {
+      throw {
+        code: 'IPC_BODY_TOO_LARGE',
+        message: 'Request body exceeds 4 MiB safety cap',
+      } satisfies SecurityCommandError;
+    }
+    return buf.byteLength === 0
+      ? {}
+      : { body_base64: encodeBytesToBase64(new Uint8Array(buf)) };
+  }
+  if (body == null) return {};
+  if (typeof body === 'string') {
+    const encodedLen = new TextEncoder().encode(body).byteLength;
+    if (encodedLen > MAX_IPC_CLIENT_BODY_BYTES) {
+      throw {
+        code: 'IPC_BODY_TOO_LARGE',
+        message: 'Request body exceeds 4 MiB safety cap',
+      } satisfies SecurityCommandError;
+    }
+    return { body };
+  }
+  if (body instanceof URLSearchParams) {
+    const serialized = body.toString();
+    if (new TextEncoder().encode(serialized).byteLength > MAX_IPC_CLIENT_BODY_BYTES) {
+      throw {
+        code: 'IPC_BODY_TOO_LARGE',
+        message: 'Request body exceeds 4 MiB safety cap',
+      } satisfies SecurityCommandError;
+    }
+    return { body: serialized };
+  }
+  if (body instanceof Uint8Array) {
+    if (body.byteLength > MAX_IPC_CLIENT_BODY_BYTES) {
+      throw {
+        code: 'IPC_BODY_TOO_LARGE',
+        message: 'Request body exceeds 4 MiB safety cap',
+      } satisfies SecurityCommandError;
+    }
+    return { body_base64: encodeBytesToBase64(body) };
+  }
+  if (body instanceof ArrayBuffer) {
+    if (body.byteLength > MAX_IPC_CLIENT_BODY_BYTES) {
+      throw {
+        code: 'IPC_BODY_TOO_LARGE',
+        message: 'Request body exceeds 4 MiB safety cap',
+      } satisfies SecurityCommandError;
+    }
+    return { body_base64: encodeBytesToBase64(new Uint8Array(body)) };
+  }
+  if (ArrayBuffer.isView(body)) {
+    if (body.byteLength > MAX_IPC_CLIENT_BODY_BYTES) {
+      throw {
+        code: 'IPC_BODY_TOO_LARGE',
+        message: 'Request body exceeds 4 MiB safety cap',
+      } satisfies SecurityCommandError;
+    }
+    return {
+      body_base64: encodeBytesToBase64(
+        new Uint8Array(body.buffer, body.byteOffset, body.byteLength),
+      ),
+    };
+  }
+  if (typeof Blob !== 'undefined' && body instanceof Blob) {
+    if (body.size > MAX_IPC_CLIENT_BODY_BYTES) {
+      throw {
+        code: 'IPC_BODY_TOO_LARGE',
+        message: 'Request body exceeds 4 MiB safety cap',
+      } satisfies SecurityCommandError;
+    }
+    const buf = await body.arrayBuffer();
+    return { body_base64: encodeBytesToBase64(new Uint8Array(buf)) };
+  }
+  throw {
+    code: 'UNSUPPORTED_IPC_BODY',
+    message: 'Unsupported request body type for desktop IPC fetch',
+  } satisfies SecurityCommandError;
+}
+
+function createAbortError(): Error {
+  const err = new Error('The desktop IPC request was aborted');
+  err.name = 'AbortError';
+  return err;
+}
+
+function createTimeoutError(): SecurityCommandError {
+  return {
+    code: 'IPC_FETCH_TIMEOUT',
+    message: 'Desktop IPC request exceeded caller deadline',
+  };
+}
+
+/**
+ * Races an async Promise against BOTH an optional `AbortSignal` and an optional absolute
+ * `deadlineMs`, removing all listeners & timers immediately on settlement (P1-02 / P1-03).
+ */
+function raceWithAbortAndDeadline<T>(
+  promise: Promise<T>,
+  signal: AbortSignal | null | undefined,
+  deadlineMs: number | null,
+  onAbort?: () => void,
+  onTimeout?: () => void,
+): Promise<T> {
+  if (signal?.aborted) {
+    onAbort?.();
+    return Promise.reject(createAbortError());
+  }
+  if (deadlineMs !== null && Date.now() >= deadlineMs) {
+    onTimeout?.();
+    return Promise.reject(createTimeoutError());
+  }
+  if (!signal && deadlineMs === null) {
+    return promise;
+  }
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+
+    const cleanup = () => {
+      if (timer !== null) {
+        globalThis.clearTimeout(timer);
+        timer = null;
+      }
+      signal?.removeEventListener('abort', handleAbort);
+    };
+
+    const handleAbort = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      onAbort?.();
+      reject(createAbortError());
+    };
+
+    signal?.addEventListener('abort', handleAbort, { once: true });
+
+    if (deadlineMs !== null) {
+      const remaining = Math.max(0, deadlineMs - Date.now());
+      timer = globalThis.setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        onTimeout?.();
+        reject(createTimeoutError());
+      }, remaining);
+    }
+
+    promise.then(
+      (value) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(value);
+      },
+      (err) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(err);
+      },
+    );
+  });
+}
+
+/**
+ * C3 Zero-Credential `fetchImpl` adapter for `HttpCockpitAdapter` & Desktop clients (Fix Round 2 hardened):
+ * - Computes end-to-end `deadlineMs` BEFORE async body serialization (P1-03)
+ * - Races slow Blob/Request serialization against BOTH `AbortSignal` & `deadlineMs` (P1-02 / P1-03)
+ * - Cancels single in-flight REST requests via existing `desktop_api_sse_close({ stream_id: req_c_* })` (P1-03)
+ * - Fixes R2-P1-10 early SSE overflow hang & abort listener leak via separate `earlyTerminalError`
+ * - Ensures late-open SSE after abort always closes live stream handle (P1-02)
+ */
+export function createDesktopIpcFetchImpl(
+  options?: DesktopIpcFetchOptions,
+): typeof fetch {
+  const runInvoke =
+    options?.invokeImpl ??
+    (<T>(cmd: string, args?: Record<string, unknown>) => invoke<T>(cmd, args));
+  const createChannel =
+    options?.createChannelImpl ??
+    (() => new Channel<DesktopSseChannelEvent>() as DesktopIpcChannelLike<DesktopSseChannelEvent>);
+  const defaultTimeoutMs = options?.defaultTimeoutMs;
+
+  return (async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+    const requestObj = isRequestObject(input) ? input : null;
+    const signal = init?.signal ?? requestObj?.signal ?? undefined;
+    const deadlineMs =
+      defaultTimeoutMs !== undefined ? Date.now() + defaultTimeoutMs : null;
+
+    if (signal?.aborted) {
+      throw createAbortError();
+    }
+    if (deadlineMs !== null && Date.now() >= deadlineMs) {
+      throw createTimeoutError();
+    }
+
+    const method = (init?.method ?? requestObj?.method ?? 'GET').toUpperCase();
+    const path = normalizeIpcPathFromFetchInput(input);
+    const headers = sanitizeClientIpcHeaders(input, init);
+    // P1-02 / P1-03: Race async body serialization (e.g. slow Blob) against signal & total deadline!
+    const serializedBody = await raceWithAbortAndDeadline(
+      serializeFetchBody(init?.body, requestObj),
+      signal,
+      deadlineMs,
+    );
+
+    if (signal?.aborted) {
+      throw createAbortError();
+    }
+    const remainingTimeoutMs =
+      deadlineMs !== null ? Math.max(0, deadlineMs - Date.now()) : undefined;
+    if (remainingTimeoutMs !== undefined && remainingTimeoutMs <= 0) {
+      throw createTimeoutError();
+    }
+
+    const acceptHeader = headers.accept ?? '';
+    const isSse = acceptHeader.toLowerCase().includes('text/event-stream');
+
+    if (isSse) {
+      const sseMethod: 'GET' | 'POST' = method === 'POST' ? 'POST' : 'GET';
+      const clientStreamId = createClientSseStreamId();
+      const channel = createChannel();
+      let activeStreamId = clientStreamId;
+      let closedOnRust = false;
+      let cleanedUp = false;
+      let abortListenerAttached = false;
+      let streamSettled = false;
+      let earlyEnded = false;
+      let earlyTerminalError: Error | null = null;
+      let streamController: ReadableStreamDefaultController<Uint8Array> | null = null;
+      const earlyQueue: DesktopSseChannelEvent[] = [];
+      let earlyQueueBytes = 0;
+
+      const closeRustStreamOnce = (targetId = activeStreamId) => {
+        if (closedOnRust || !targetId) return;
+        closedOnRust = true;
+        void runInvoke<DesktopApiSseCloseReceipt>('desktop_api_sse_close', {
+          stream_id: targetId,
+        }).catch(() => {
+          // Best-effort idempotent cleanup
+        });
+      };
+
+      const onStreamAbort = () => {
+        cleanupOnce();
+        closeRustStreamOnce(activeStreamId);
+        if (!streamSettled && streamController) {
+          streamSettled = true;
+          try {
+            streamController.error(createAbortError());
+          } catch {
+            // Stream already closed/errored
+          }
+        }
+      };
+
+      // P2-02 + R3-P2-08: Unified one-shot cleanup across End, Error, open failure, cancel, and Response errors.
+      // Assign a no-op handler instead of `null` so `@tauri-apps/api` Channel `onmessage.call(...)` never throws TypeError on late events!
+      const cleanupOnce = () => {
+        if (cleanedUp) return;
+        cleanedUp = true;
+        if (abortListenerAttached) {
+          abortListenerAttached = false;
+          signal?.removeEventListener('abort', onStreamAbort);
+        }
+        channel.onmessage = NOOP_SSE_CHANNEL_HANDLER;
+      };
+
+      const dispatchEvent = (event: DesktopSseChannelEvent) => {
+        if (streamSettled || earlyTerminalError !== null) return;
+        if (!streamController) {
+          if (event.kind === 'error') {
+            // R2-P1-10: Preserve early error separately so ReadableStream.start() errors immediately!
+            earlyTerminalError = new Error(
+              `${event.code}: ${sanitizeDiagnosticText(event.message)}`,
+            );
+            earlyQueue.length = 0;
+            earlyQueueBytes = 0;
+            cleanupOnce();
+            closeRustStreamOnce(activeStreamId);
+            return;
+          }
+          if (event.kind === 'end') {
+            earlyEnded = true;
+            earlyQueue.push(event);
+            cleanupOnce();
+            return;
+          }
+          const decodedBytes = exactBase64DecodedByteLength(event.data_base64);
+          if (
+            earlyQueue.length >= MAX_JS_SSE_EARLY_QUEUE_EVENTS ||
+            earlyQueueBytes + decodedBytes > MAX_JS_SSE_EARLY_QUEUE_BYTES
+          ) {
+            // R2-P1-10: Record earlyTerminalError, clean up immediately, NEVER re-attach abort listener!
+            earlyTerminalError = new Error(
+              'SSE_EARLY_BUFFER_LIMIT_EXCEEDED: Early SSE event buffer exceeded safety limit',
+            );
+            earlyQueue.length = 0;
+            earlyQueueBytes = 0;
+            cleanupOnce();
+            closeRustStreamOnce(activeStreamId);
+            return;
+          }
+          earlyQueue.push(event);
+          earlyQueueBytes += decodedBytes;
+          return;
+        }
+        if (event.kind === 'chunk') {
+          const bytes = decodeBase64ToBytes(event.data_base64);
+          if (bytes.byteLength > 0) {
+            streamController.enqueue(bytes);
+          }
+        } else if (event.kind === 'end') {
+          streamSettled = true;
+          cleanupOnce();
+          try {
+            streamController.close();
+          } catch {
+            // Stream already closed
+          }
+        } else if (event.kind === 'error') {
+          streamSettled = true;
+          cleanupOnce();
+          closeRustStreamOnce(activeStreamId);
+          try {
+            streamController.error(
+              new Error(`${event.code}: ${sanitizeDiagnosticText(event.message)}`),
+            );
+          } catch {
+            // Stream already errored/closed
+          }
+        }
+      };
+
+      channel.onmessage = (event) => {
+        dispatchEvent(event);
+      };
+
+      const openPromise = runInvoke<DesktopApiSseOpenResponse>('desktop_api_sse_open', {
+        request: {
+          method: sseMethod,
+          path,
+          headers,
+          ...serializedBody,
+          client_stream_id: clientStreamId,
+          ...(remainingTimeoutMs !== undefined ? { timeout_ms: remainingTimeoutMs } : {}),
+        },
+        on_event: channel,
+      });
+
+      const handlePreOpenCancel = () => {
+        cleanupOnce();
+        closeRustStreamOnce(clientStreamId);
+        // P1-02: If openPromise STILL resolves later (even with the SAME streamId),
+        // ALWAYS issue an idempotent close on the live opened stream handle so it can never leak!
+        void openPromise.then(
+          (lateOpened) => {
+            const lateId = lateOpened?.stream_id || clientStreamId;
+            void runInvoke<DesktopApiSseCloseReceipt>('desktop_api_sse_close', {
+              stream_id: lateId,
+            }).catch(() => {});
+          },
+          () => {},
+        );
+      };
+
+      let opened: DesktopApiSseOpenResponse;
+      try {
+        opened = await raceWithAbortAndDeadline(
+          openPromise,
+          signal,
+          deadlineMs,
+          handlePreOpenCancel,
+          handlePreOpenCancel,
+        );
+      } catch (err) {
+        cleanupOnce();
+        throw err;
+      }
+
+      activeStreamId = opened.stream_id || clientStreamId;
+      if (signal?.aborted) {
+        cleanupOnce();
+        closeRustStreamOnce(activeStreamId);
+        throw createAbortError();
+      }
+
+      const responseHeaders = new Headers(opened.headers);
+      if (isNullBodyHttpStatus(opened.status)) {
+        cleanupOnce();
+        closeRustStreamOnce(activeStreamId);
+        return new Response(null, {
+          status: opened.status,
+          headers: responseHeaders,
+        });
+      }
+
+      // R2-P1-10: NEVER attach abort listener if stream already terminated/cleaned up during open!
+      if (!cleanedUp && !streamSettled && earlyTerminalError === null && !earlyEnded && signal) {
+        abortListenerAttached = true;
+        signal.addEventListener('abort', onStreamAbort, { once: true });
+      }
+
+      const bodyStream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          streamController = controller;
+          if (earlyTerminalError !== null) {
+            streamSettled = true;
+            cleanupOnce();
+            controller.error(earlyTerminalError);
+            return;
+          }
+          while (earlyQueue.length > 0 && !streamSettled) {
+            const next = earlyQueue.shift();
+            if (next) dispatchEvent(next);
+          }
+          earlyQueueBytes = 0;
+        },
+        cancel() {
+          streamSettled = true;
+          cleanupOnce();
+          closeRustStreamOnce(activeStreamId);
+        },
+      });
+
+      try {
+        return new Response(bodyStream, {
+          status: opened.status,
+          headers: responseHeaders,
+        });
+      } catch (err) {
+        streamSettled = true;
+        cleanupOnce();
+        closeRustStreamOnce(activeStreamId);
+        throw err;
+      }
+    }
+
+    // P1-03: Assign unique client_request_id, pass remaining timeout_ms, and cancel single Rust socket on abort/timeout!
+    const clientRequestId = createClientFetchRequestId();
+    const cancelRestOnRust = () => {
+      void runInvoke<DesktopApiSseCloseReceipt>('desktop_api_sse_close', {
+        stream_id: clientRequestId,
+      }).catch(() => {});
+    };
+    const fetchPromise = runInvoke<DesktopApiFetchResponse>('desktop_api_fetch', {
+      request: {
+        method,
+        path,
+        headers,
+        ...serializedBody,
+        client_request_id: clientRequestId,
+        ...(remainingTimeoutMs !== undefined ? { timeout_ms: remainingTimeoutMs } : {}),
+      },
+    });
+    const res = await raceWithAbortAndDeadline(
+      fetchPromise,
+      signal,
+      deadlineMs,
+      cancelRestOnRust,
+      cancelRestOnRust,
+    );
+    if (signal?.aborted) {
+      cancelRestOnRust();
+      throw createAbortError();
+    }
+    const responseHeaders = new Headers(res.headers);
+    const bytes = decodeBase64ToBytes(res.body_base64);
+    const noBodyStatus = isNullBodyHttpStatus(res.status) || method === 'HEAD';
+    const bodyCopy = new Uint8Array(bytes.byteLength);
+    bodyCopy.set(bytes);
+    return new Response(noBodyStatus ? null : bodyCopy.buffer, {
+      status: res.status,
+      statusText: res.status_text,
+      headers: responseHeaders,
+    });
+  }) as unknown as typeof fetch;
+}
+
+export async function closeDesktopSseStream(
+  streamId: string,
+): Promise<DesktopApiSseCloseReceipt> {
+  if (isTauriRuntime()) {
+    return invoke<DesktopApiSseCloseReceipt>('desktop_api_sse_close', {
+      stream_id: streamId,
+    });
+  }
+  return { stream_id: streamId, closed: true, already_closed: true };
+}
+
+export async function openNativeAuthSheet(
+  input: NativeAuthSheetRequest,
+): Promise<NativeAuthSheetReceipt> {
+  if (isTauriRuntime()) {
+    return invoke<NativeAuthSheetReceipt>('open_native_auth_sheet', {
+      request: {
+        issuer_fingerprint: input.issuerFingerprint,
+        mode: input.mode ?? 'sign_in',
+        ...(input.tenantId ? { tenant_id: input.tenantId } : {}),
+        ...(input.actorId ? { actor_id: input.actorId } : {}),
+        ...(input.targetControlEpoch !== undefined
+          ? { target_control_epoch: input.targetControlEpoch }
+          : {}),
+        ...(input.reasonCode ? { reason_code: input.reasonCode } : {}),
+      },
+    });
+  }
+  throw {
+    code: 'NATIVE_AUTH_SHEET_UNAVAILABLE',
+    message: '原生认证单仅在 Tauri 桌面宿主中可用。',
+  } satisfies SecurityCommandError;
+}
+
+/**
+ * P0-02: Invokes native Rust revoke cascade via the existing `open_native_auth_sheet` command
+ * (`mode: 'revoke'`) — preserves exact ADR-5 9+2 command matrix while persisting partition lock,
+ * cancelling in-flight REST, disconnecting all SSE streams, and wiping credentials.
+ */
+export async function revokeDesktopSessionNative(input: {
+  issuerFingerprint: string;
+  tenantId?: string;
+  actorId?: string;
+  targetControlEpoch?: number;
+  reasonCode?: string;
+}): Promise<NativeAuthSheetReceipt> {
+  return openNativeAuthSheet({
+    issuerFingerprint: input.issuerFingerprint,
+    mode: 'revoke',
+    tenantId: input.tenantId,
+    actorId: input.actorId,
+    targetControlEpoch: input.targetControlEpoch,
+    reasonCode: input.reasonCode ?? 'user_stop_or_plan_only',
+  });
+}
+
+export async function submitQuickDraft(
+  input: QuickDraftSubmissionRequest,
+): Promise<QuickDraftReceipt> {
+  if (isTauriRuntime()) {
+    return invoke<QuickDraftReceipt>('submit_quick_draft', {
+      request: {
+        draft_client_id: input.draftClientId,
+        body_text: input.bodyText,
+        issuer_fingerprint: input.issuerFingerprint ?? null,
+      },
+    });
+  }
+  throw {
+    code: 'QUICK_CAPTURE_UNAVAILABLE',
+    message: '快记草稿命令仅在 Tauri quick-capture 窗口中可用。',
+  } satisfies SecurityCommandError;
+}
+
+export async function hideQuickCapture(): Promise<HideWindowReceipt> {
+  if (isTauriRuntime()) {
+    return invoke<HideWindowReceipt>('hide_quick_capture');
+  }
+  return { window: 'quick-capture', hidden: true };
 }
 
 function validateNativeConfirmReceipt(
@@ -745,53 +1791,6 @@ function validateNativeConfirmReceipt(
     issued_at_ms: issuedAtMs,
     expires_at_ms: expiresAtMs,
   };
-}
-
-/**
- * Fetches out-of-band Plane 1 loopback bootstrap (`api_base_url` + `session_token` ONLY).
- * Strictly NEVER returns `human_confirm_token` and NEVER reads secrets from URL or static HTML.
- */
-export async function getPlane1Bootstrap(): Promise<Plane1BootstrapPayload> {
-  if (isTauriRuntime()) {
-    const raw = await invoke<unknown>('get_plane1_bootstrap');
-    return validateNativeBootstrapPayload(raw);
-  }
-
-  if (typeof window !== 'undefined') {
-    const w = window as unknown as DesktopPreviewWindowBridges;
-    const cfg = w.__OPCORBIT_PLANE1_BOOTSTRAP_CONFIG__;
-    const token = w.__OPCORBIT_PLANE1_HOST_BRIDGE__?.getSessionToken?.()?.trim() ?? '';
-    if (cfg?.apiBaseUrl && token.length > 0) {
-      const check = validateBackendUrl(cfg.apiBaseUrl);
-      if (!check.ok) {
-        throw {
-          code: 'INVALID_RUNTIME_ORIGIN',
-          message: check.reason,
-        } satisfies SecurityCommandError;
-      }
-      return {
-        api_base_url: check.normalized,
-        session_token: token,
-        execution_mode: cfg.executionMode ?? 'byos_internal_self_use',
-        browser_target_url:
-          cfg.browserTargetUrl ??
-          `${check.normalized}/__local-browser-target?tag=desktop-live`,
-        runtime_pid: null,
-        allowed_origins: [
-          'tauri://localhost',
-          'http://tauri.localhost',
-          'http://127.0.0.1:*',
-          'http://localhost:*',
-        ],
-      };
-    }
-  }
-
-  throw {
-    code: 'PLANE1_RUNTIME_UNAVAILABLE',
-    message:
-      '未检测到 Tauri 托管的本地 Plane 1 运行时或带外主机桥接（拒绝回退至样例数据）。',
-  } satisfies SecurityCommandError;
 }
 
 /**

@@ -2,6 +2,9 @@ import { describe, expect, it } from 'vitest';
 import {
   FAIL_CLOSED_POST_PROBE_WINDOW_MS,
   evaluateFailClosedScenario,
+  evaluateHydrateAllProgress,
+  evaluateReadyIpcScenario,
+  evaluateUnauthenticatedZeroTrafficScenario,
   observeFailClosedPostProbeWindow,
 } from '../../scripts/verify-native-tauri-webview.mjs';
 
@@ -214,5 +217,209 @@ describe('verify-native-tauri-webview.mjs fail-closed post-probe quiet window ga
     expect(observation.quietWindowCompleted).toBe(false);
     expect(observation.observedQuietMs).toBeLessThan(FAIL_CLOSED_POST_PROBE_WINDOW_MS);
     expect(verdict.passed).toBe(false);
+  });
+
+  it('P1-09b + P2-04: distinguishes startup_probe vs business_ipc /health, rejects out-of-order business requests and post-503 POST traffic, and omits raw stderr/query strings', () => {
+    const nonHealthPaths = [
+      '/api/plane1/bots',
+      '/api/plane1/worktrees',
+      '/api/plane1/quota',
+      '/api/plane1/decisions',
+      '/api/plane1/messages',
+      '/api/plane1/browser-ops/cockpit-browser-main/preview',
+    ];
+    const mkRec = (pathname, requestRole, method = 'GET', responseStatus = 200) => ({
+      method,
+      url: `${pathname}?secretToken=DO_NOT_ECHO`,
+      pathname,
+      origin: null,
+      requestRole,
+      tokenMatched: true,
+      leakedSecret: false,
+      responseStatus,
+    });
+
+    // 1. Two startup_probe /health + 6 non-health business_ipc MUST FAIL (0 business /health!)
+    const twoProbesOnly = [
+      mkRec('/api/plane1/health', 'startup_probe'),
+      mkRec('/api/plane1/health', 'startup_probe'),
+      ...nonHealthPaths.map((p) => mkRec(p, 'business_ipc')),
+    ];
+    const insufficientProgress = evaluateHydrateAllProgress(twoProbesOnly);
+    expect(insufficientProgress.startupHealthProbeSeen).toBe(true);
+    expect(insufficientProgress.allCompleted).toBe(false);
+    expect(insufficientProgress.missing).toEqual(['health']);
+
+    const insufficientVerdict = evaluateReadyIpcScenario({
+      name: 'native_webview_ready_ipc_hydration',
+      port: 61996,
+      observed: twoProbesOnly,
+      stderrText: 'RAW_STDERR_SECRET_SHOULD_NOT_APPEAR',
+    });
+    expect(insufficientVerdict.passed).toBe(false);
+    expect(insufficientVerdict.diagnosticCode).toBe('HYDRATION_INCOMPLETE');
+    // P2-04: Raw stderr and URL query strings NEVER echoed in structured output!
+    expect(JSON.stringify(insufficientVerdict)).not.toContain('RAW_STDERR_SECRET');
+    expect(JSON.stringify(insufficientVerdict)).not.toContain('DO_NOT_ECHO');
+
+    // 2. Business IPC arriving BEFORE startup_probe MUST FAIL!
+    const businessBeforeProbe = [
+      mkRec('/api/plane1/bots', 'business_ipc'),
+      mkRec('/api/plane1/health', 'startup_probe'),
+      mkRec('/api/plane1/health', 'business_ipc'),
+      ...nonHealthPaths.map((p) => mkRec(p, 'business_ipc')),
+    ];
+    const outOfOrderVerdict = evaluateReadyIpcScenario({
+      name: 'native_webview_ready_ipc_hydration',
+      port: 61996,
+      observed: businessBeforeProbe,
+    });
+    expect(outOfOrderVerdict.passed).toBe(false);
+    expect(outOfOrderVerdict.diagnosticCode).toBe('BUSINESS_BEFORE_STARTUP_PROBE');
+
+    // 3. Fail-closed 503 probe + 1 extra POST business request MUST FAIL (all HTTP methods blocked!)
+    const postAfter503 = [
+      mkRec('/api/plane1/health', 'startup_probe', 'GET', 503),
+      mkRec('/api/plane1/turns', 'business_ipc', 'POST', 200),
+    ];
+    const failClosedPostVerdict = evaluateFailClosedScenario({
+      name: 'native_webview_fail_closed_503',
+      mode: 'fail_closed_503',
+      port: 61996,
+      observed: postAfter503,
+      observation: {
+        probeTimedOut: false,
+        firstProbeAtMs: 0,
+        observedQuietMs: FAIL_CLOSED_POST_PROBE_WINDOW_MS,
+        quietWindowCompleted: true,
+        abortedDuringObservation: false,
+      },
+    });
+    expect(failClosedPostVerdict.passed).toBe(false);
+    expect(failClosedPostVerdict.hydrationRequestCount).toBe(1);
+
+    // 3b. P2-C: Fail-closed quiet window rejects ANY 2nd request, including unmatched OR duplicate GET /api/plane1/health!
+    const unmatchedHealthAfter503 = [
+      mkRec('/api/plane1/health', 'startup_probe', 'GET', 503),
+      {
+        ...mkRec('/api/plane1/health', 'startup_probe', 'GET', 503),
+        tokenMatched: false,
+      },
+    ];
+    expect(
+      evaluateFailClosedScenario({
+        name: 'native_webview_fail_closed_503',
+        mode: 'fail_closed_503',
+        port: 61996,
+        observed: unmatchedHealthAfter503,
+        observation: {
+          probeTimedOut: false,
+          firstProbeAtMs: 0,
+          observedQuietMs: FAIL_CLOSED_POST_PROBE_WINDOW_MS,
+          quietWindowCompleted: true,
+          abortedDuringObservation: false,
+        },
+      }).passed,
+    ).toBe(false);
+
+    const duplicateHealthAfter503 = [
+      mkRec('/api/plane1/health', 'startup_probe', 'GET', 503),
+      mkRec('/api/plane1/health', 'startup_probe', 'GET', 503),
+    ];
+    expect(
+      evaluateFailClosedScenario({
+        name: 'native_webview_fail_closed_503',
+        mode: 'fail_closed_503',
+        port: 61996,
+        observed: duplicateHealthAfter503,
+        observation: {
+          probeTimedOut: false,
+          firstProbeAtMs: 0,
+          observedQuietMs: FAIL_CLOSED_POST_PROBE_WINDOW_MS,
+          quietWindowCompleted: true,
+          abortedDuringObservation: false,
+        },
+      }).passed,
+    ).toBe(false);
+
+    // 4. Positive control: 1 startup_probe /health followed by ALL 7 business_ipc endpoints -> PASS!
+    const fullObserved = [
+      mkRec('/api/plane1/health', 'startup_probe'),
+      mkRec('/api/plane1/health', 'business_ipc'),
+      ...nonHealthPaths.map((p) => mkRec(p, 'business_ipc')),
+    ];
+    const progress = evaluateHydrateAllProgress(fullObserved);
+    expect(progress.allCompleted).toBe(true);
+    expect(progress.businessBeforeStartupProbe).toBe(false);
+    expect(progress.missing).toEqual([]);
+    expect(progress.businessIpcRequestCount).toBe(7);
+
+    // 4b. P2-C: Extra unmatched-token health request fails BOTH evaluateHydrateAllProgress and evaluateReadyIpcScenario!
+    const withUnmatchedHealth = [
+      ...fullObserved,
+      {
+        ...mkRec('/api/plane1/health', 'startup_probe', 'GET', 200),
+        tokenMatched: false,
+      },
+    ];
+    expect(evaluateHydrateAllProgress(withUnmatchedHealth).allCompleted).toBe(false);
+    expect(
+      evaluateReadyIpcScenario({
+        name: 'native_webview_ready_ipc_hydration',
+        port: 61996,
+        observed: withUnmatchedHealth,
+      }).passed,
+    ).toBe(false);
+
+    const readyVerdict = evaluateReadyIpcScenario({
+      name: 'native_webview_ready_ipc_hydration',
+      port: 61996,
+      observed: fullObserved,
+    });
+    expect(readyVerdict.passed).toBe(true);
+    expect(readyVerdict.directWebviewRequestCount).toBe(0);
+    expect(readyVerdict.nativeIpcRequestCount).toBe(8);
+
+    // 5. Any direct WebView HTTP request (origin !== null) MUST FAIL C3 zero-direct-WebView invariant!
+    const withDirectWebviewLeak = [
+      ...fullObserved,
+      {
+        method: 'GET',
+        url: '/api/plane1/bots',
+        pathname: '/api/plane1/bots',
+        origin: 'tauri://localhost',
+        requestRole: 'direct_webview',
+        tokenMatched: true,
+        leakedSecret: false,
+        responseStatus: 200,
+      },
+    ];
+    const failedVerdict = evaluateReadyIpcScenario({
+      name: 'native_webview_ready_ipc_hydration',
+      port: 61996,
+      observed: withDirectWebviewLeak,
+    });
+    expect(failedVerdict.passed).toBe(false);
+    expect(failedVerdict.diagnosticCode).toBe('DIRECT_WEBVIEW_VIOLATION');
+    expect(failedVerdict.directWebviewRequestCount).toBe(1);
+
+    // 6. Unauthenticated zero-traffic scenario passes ONLY with 0 requests across quiet window
+    const unauthOk = evaluateUnauthenticatedZeroTrafficScenario({
+      name: 'native_webview_unauthenticated_zero_traffic',
+      port: 61995,
+      observed: [],
+      observedQuietMs: FAIL_CLOSED_POST_PROBE_WINDOW_MS,
+    });
+    expect(unauthOk.passed).toBe(true);
+    expect(unauthOk.diagnosticCode).toBe('OK');
+
+    const unauthFail = evaluateUnauthenticatedZeroTrafficScenario({
+      name: 'native_webview_unauthenticated_zero_traffic',
+      port: 61995,
+      observed: [mkRec('/api/plane1/health', 'startup_probe')],
+      observedQuietMs: FAIL_CLOSED_POST_PROBE_WINDOW_MS,
+    });
+    expect(unauthFail.passed).toBe(false);
+    expect(unauthFail.diagnosticCode).toBe('UNAUTHENTICATED_TRAFFIC_VIOLATION');
   });
 });

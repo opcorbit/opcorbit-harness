@@ -3,17 +3,20 @@ import {
   clearPreviewArtifactVaultForTest,
   computeSha256Hex,
   confirmHumanAction,
-  getPlane1Bootstrap,
+  getDesktopSessionState,
   inspectCapabilities,
   isTauriRuntime,
   normalizeSecurityError,
+  openNativeAuthSheet,
   probeBackendHealth,
   reopenAndVerifyArtifact,
+  revokeDesktopSessionNative,
   saveVerifiedArtifact,
+  submitQuickDraft,
   validateBackendUrl,
   type CapabilityAuditReport,
   type HumanConfirmTicketReceipt,
-  type Plane1BootstrapPayload,
+  type SanitizedSessionView,
 } from './tauriBridge';
 
 type MockInvokeFn = (
@@ -170,11 +173,19 @@ describe('Native Tauri 2 __TAURI_INTERNALS__ WebView bridge & fail-closed gate t
     }
   });
 
-  it('validates native getPlane1Bootstrap IPC response and fails closed on unreachable, 503, malformed, non-loopback, or secret-leaking payloads', async () => {
-    const validPayload: Plane1BootstrapPayload = {
-      api_base_url: 'http://LOCALHOST:19632/',
-      session_token: 'p1tok_test_aaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+  it('validates native getDesktopSessionState IPC response and fails closed on unreachable, 503, malformed, non-loopback, or credential-leaking payloads', async () => {
+    const validView: SanitizedSessionView = {
+      connected: true,
+      runtime_connected: true,
+      authenticated: true,
+      locked: false,
+      lock_reason: null,
+      session_generation: 2,
+      issuer_fingerprint: 'a'.repeat(64),
+      principal_summary: 'owner@local',
       execution_mode: 'byos_internal_self_use',
+      transport_mode: 'tauri_ipc_zero_credential',
+      api_base_url: 'http://LOCALHOST:19632/',
       browser_target_url: 'http://localhost:19632/__local-browser-target?tag=desktop-live',
       runtime_pid: 4242,
       allowed_origins: [
@@ -183,25 +194,27 @@ describe('Native Tauri 2 __TAURI_INTERNALS__ WebView bridge & fail-closed gate t
         'http://127.0.0.1:*',
         'http://localhost:*',
       ],
+      clean_exit_state: 'dirty',
+      pending_revoke_locked: false,
     };
 
-    // 1. Valid native IPC bootstrap normalizes loopback URL cleanly
     let mode:
       | 'valid'
       | 'unreachable'
       | 'http503'
       | 'malformed_null'
       | 'non_loopback'
-      | 'empty_token'
       | 'bad_mode'
+      | 'leaked_session_token'
       | 'leaked_hmac'
+      | 'leaked_proxy_handle'
       | 'cross_origin_browser_target' = 'valid';
 
     const mock = installMockTauriWindow(async (cmd) => {
-      expect(cmd).toBe('get_plane1_bootstrap');
+      expect(cmd).toBe('get_desktop_session_state');
       switch (mode) {
         case 'valid':
-          return validPayload;
+          return validView;
         case 'unreachable':
           throw {
             code: 'RUNTIME_UNREACHABLE',
@@ -215,70 +228,101 @@ describe('Native Tauri 2 __TAURI_INTERNALS__ WebView bridge & fail-closed gate t
         case 'malformed_null':
           return null;
         case 'non_loopback':
-          return { ...validPayload, api_base_url: 'https://evil.example.com' };
-        case 'empty_token':
-          return { ...validPayload, session_token: '   ' };
+          return { ...validView, api_base_url: 'https://evil-marker-xyz.example.com' };
         case 'bad_mode':
-          return { ...validPayload, execution_mode: 'untrusted_mode' };
+          return { ...validView, execution_mode: 'untrusted_mode' };
+        case 'leaked_session_token':
+          return {
+            ...validView,
+            session_token: 'p1tok_should_never_cross_ipc_000000000000',
+          };
         case 'leaked_hmac':
           return {
-            ...validPayload,
+            ...validView,
             human_confirm_hmac_secret: 'p1hcsec_test_111111111111111111111111',
+          };
+        case 'leaked_proxy_handle':
+          return {
+            ...validView,
+            proxy_handle: 'loopback_handle_forbidden_by_c3',
           };
         case 'cross_origin_browser_target':
           return {
-            ...validPayload,
+            ...validView,
             browser_target_url: 'https://evil.example.com/phish',
           };
       }
     });
     restoreWindow = mock.restore;
 
-    const ok = await getPlane1Bootstrap();
+    const ok = await getDesktopSessionState();
     expect(ok.api_base_url).toBe('http://localhost:19632');
-    expect(ok.session_token).toBe(validPayload.session_token);
+    expect(ok.transport_mode).toBe('tauri_ipc_zero_credential');
+    expect('session_token' in ok).toBe(false);
     expect(mock.invokeMock).toHaveBeenCalledTimes(1);
 
-    // 2. Native Rust fail-closed errors propagate with normalized codes
+    // Native Rust fail-closed errors propagate with normalized codes
     mode = 'unreachable';
-    await expect(getPlane1Bootstrap()).rejects.toMatchObject({
+    await expect(getDesktopSessionState()).rejects.toMatchObject({
       code: 'RUNTIME_UNREACHABLE',
     });
 
     mode = 'http503';
-    await expect(getPlane1Bootstrap()).rejects.toMatchObject({
+    await expect(getDesktopSessionState()).rejects.toMatchObject({
       code: 'RUNTIME_UNHEALTHY',
     });
 
-    // 3. Malformed / non-loopback / secret-leaking IPC responses fail closed in bridge
+    // Malformed / non-loopback / credential-leaking IPC responses fail closed in bridge
     mode = 'malformed_null';
-    await expect(getPlane1Bootstrap()).rejects.toMatchObject({
-      code: 'INVALID_BOOTSTRAP_PAYLOAD',
+    await expect(getDesktopSessionState()).rejects.toMatchObject({
+      code: 'INVALID_SESSION_VIEW',
     });
 
     mode = 'non_loopback';
-    await expect(getPlane1Bootstrap()).rejects.toMatchObject({
+    // P2-D: Both the directly thrown INVALID_RUNTIME_ORIGIN error AND normalizeSecurityError(err)
+    // MUST use a static sanitized message and NEVER echo the raw or normalized origin!
+    let nonLoopbackErr: unknown = null;
+    try {
+      await getDesktopSessionState();
+    } catch (err) {
+      nonLoopbackErr = err;
+    }
+    expect(nonLoopbackErr).toMatchObject({
       code: 'INVALID_RUNTIME_ORIGIN',
+      message: 'INVALID_RUNTIME_ORIGIN',
     });
-
-    mode = 'empty_token';
-    await expect(getPlane1Bootstrap()).rejects.toMatchObject({
-      code: 'INVALID_BOOTSTRAP_PAYLOAD',
+    expect(String((nonLoopbackErr as { message?: unknown })?.message ?? '')).not.toContain(
+      'evil-marker-xyz',
+    );
+    expect(normalizeSecurityError(nonLoopbackErr)).toEqual({
+      code: 'INVALID_RUNTIME_ORIGIN',
+      message: 'INVALID_RUNTIME_ORIGIN',
     });
+    expect(normalizeSecurityError(nonLoopbackErr).message).not.toContain('evil-marker-xyz');
 
     mode = 'bad_mode';
-    await expect(getPlane1Bootstrap()).rejects.toMatchObject({
-      code: 'INVALID_BOOTSTRAP_PAYLOAD',
+    await expect(getDesktopSessionState()).rejects.toMatchObject({
+      code: 'INVALID_SESSION_VIEW',
+    });
+
+    mode = 'leaked_session_token';
+    await expect(getDesktopSessionState()).rejects.toMatchObject({
+      code: 'CREDENTIAL_LEAK_BLOCKED',
     });
 
     mode = 'leaked_hmac';
-    await expect(getPlane1Bootstrap()).rejects.toMatchObject({
-      code: 'BOOTSTRAP_SECRET_LEAK_BLOCKED',
+    await expect(getDesktopSessionState()).rejects.toMatchObject({
+      code: 'CREDENTIAL_LEAK_BLOCKED',
+    });
+
+    mode = 'leaked_proxy_handle';
+    await expect(getDesktopSessionState()).rejects.toMatchObject({
+      code: 'CREDENTIAL_LEAK_BLOCKED',
     });
 
     mode = 'cross_origin_browser_target';
-    await expect(getPlane1Bootstrap()).rejects.toMatchObject({
-      code: 'INVALID_BOOTSTRAP_PAYLOAD',
+    await expect(getDesktopSessionState()).rejects.toMatchObject({
+      code: 'INVALID_SESSION_VIEW',
     });
   });
 
@@ -373,15 +417,20 @@ describe('Native Tauri 2 __TAURI_INTERNALS__ WebView bridge & fail-closed gate t
     const auditReport: CapabilityAuditReport = {
       app_identifier: 'com.opcorbit.harness.desktop',
       capability_id: 'opcorbit-minimal-main',
+      capability_ids: ['opcorbit-minimal-main', 'opcorbit-quick-capture'],
       caller_window: 'main',
       caller_origin: 'tauri://localhost/',
-      allowed_windows: ['main'],
+      allowed_windows: ['main', 'quick-capture'],
       allowed_commands: [
         'save_verified_artifact',
         'reopen_and_verify_artifact',
         'inspect_capabilities',
-        'get_plane1_bootstrap',
+        'get_desktop_session_state',
+        'desktop_api_fetch',
+        'desktop_api_sse_open',
+        'desktop_api_sse_close',
         'confirm_human_action',
+        'open_native_auth_sheet',
       ],
       blocked_capabilities: [],
       sandbox_exports_dir: '/sandbox/exports',
@@ -395,6 +444,43 @@ describe('Native Tauri 2 __TAURI_INTERNALS__ WebView bridge & fail-closed gate t
 
     const mock = installMockTauriWindow(async (cmd, args) => {
       if (cmd === 'inspect_capabilities') return auditReport;
+      if (cmd === 'open_native_auth_sheet') {
+        const req = args?.request as { mode?: string; issuer_fingerprint?: string };
+        if (req?.mode === 'revoke') {
+          return {
+            sheet_state: 'native_sheet_locked_pending_revoke',
+            issuer_fingerprint: req.issuer_fingerprint ?? 'b'.repeat(64),
+            authenticated: false,
+            locked: true,
+            pending_revoke_locked: true,
+            lock_reason: 'PENDING_REVOKE_LOCK_ACTIVE',
+            revoke_operation_id: 'revop_test_001',
+            disconnected_sse_count: 2,
+            cancelled_fetch_count: 1,
+            credentials_exposed_to_webview: false,
+            message: 'revoked',
+          };
+        }
+        return {
+          sheet_state: 'native_sheet_pending_operator',
+          issuer_fingerprint: req?.issuer_fingerprint ?? 'b'.repeat(64),
+          authenticated: false,
+          locked: false,
+          pending_revoke_locked: false,
+          lock_reason: null,
+          revoke_operation_id: null,
+          disconnected_sse_count: 0,
+          cancelled_fetch_count: 0,
+          credentials_exposed_to_webview: false,
+          message: 'ok',
+        };
+      }
+      if (cmd === 'submit_quick_draft') {
+        throw {
+          code: 'UNAUTHORIZED_WINDOW_COMMAND',
+          message: 'main window cannot invoke quick-capture command',
+        };
+      }
       if (cmd === 'save_verified_artifact') {
         expect(args?.filename).toBe('../escape.md');
         throw {
@@ -415,6 +501,62 @@ describe('Native Tauri 2 __TAURI_INTERNALS__ WebView bridge & fail-closed gate t
     const inspected = await inspectCapabilities();
     expect(inspected.caller_window).toBe('main');
     expect(inspected.caller_origin).toBe('tauri://localhost/');
+    expect(inspected.allowed_commands).not.toContain('get_plane1_bootstrap');
+
+    const sheet = await openNativeAuthSheet({ issuerFingerprint: 'b'.repeat(64) });
+    expect(sheet.credentials_exposed_to_webview).toBe(false);
+    expect(sheet.locked).toBe(false);
+
+    const revoked = await revokeDesktopSessionNative({
+      issuerFingerprint: 'b'.repeat(64),
+      tenantId: 'tenant_synth_001',
+      actorId: 'owner_a',
+      targetControlEpoch: 4,
+    });
+    expect(revoked.locked).toBe(true);
+    expect(revoked.pending_revoke_locked).toBe(true);
+    expect(revoked.disconnected_sse_count).toBe(2);
+    expect(revoked.cancelled_fetch_count).toBe(1);
+    expect(revoked.credentials_exposed_to_webview).toBe(false);
+
+    // P1-01: In Tauri runtime, probeBackendHealth never leaks JS Bearer over loopback fetch
+    const fetchSpy = vi.fn();
+    vi.stubGlobal('fetch', fetchSpy);
+    const tauriProbe = await probeBackendHealth('http://127.0.0.1:3000', 'sess_secret_bearer', {
+      sessionOrigin: 'http://127.0.0.1:3000',
+    });
+    expect(tauriProbe.reachable).toBe(false);
+    expect(fetchSpy).not.toHaveBeenCalled();
+
+    // P2-04: normalizeSecurityError maps ONLY known allowlisted codes to fixed static messages,
+    // and converges unknown structured codes + raw Errors to UNEXPECTED_RUNTIME_ERROR (0 dynamic reflection!)
+    const knownSanitized = normalizeSecurityError({
+      code: 'INVALID_SESSION_VIEW',
+      message: 'Failed with Bearer secret_jwt_123 and MARKER_DYNAMIC_EXEC_MODE',
+    });
+    expect(knownSanitized.code).toBe('INVALID_SESSION_VIEW');
+    expect(knownSanitized.message).toBe('INVALID_SESSION_VIEW');
+    expect(knownSanitized.message).not.toContain('secret_jwt_123');
+    expect(knownSanitized.message).not.toContain('MARKER_DYNAMIC_EXEC_MODE');
+
+    const unknownCodeSanitized = normalizeSecurityError({
+      code: 'NOT_IN_REGISTRY',
+      message: 'RAW_STRUCTURED_MARKER_ABC',
+    });
+    expect(unknownCodeSanitized.code).toBe('UNEXPECTED_RUNTIME_ERROR');
+    expect(unknownCodeSanitized.message).toBe('UNEXPECTED_RUNTIME_ERROR');
+    expect(unknownCodeSanitized.message).not.toContain('RAW_STRUCTURED_MARKER_ABC');
+
+    const unknownNormalized = normalizeSecurityError(
+      new Error('RAW_UNTRUSTED_STACK_DETAIL_XYZ'),
+    );
+    expect(unknownNormalized.code).toBe('UNEXPECTED_RUNTIME_ERROR');
+    expect(unknownNormalized.message).toBe('UNEXPECTED_RUNTIME_ERROR');
+    expect(unknownNormalized.message).not.toContain('RAW_UNTRUSTED_STACK_DETAIL_XYZ');
+
+    await expect(
+      submitQuickDraft({ draftClientId: 'draft_001', bodyText: 'cross-window test' }),
+    ).rejects.toMatchObject({ code: 'UNAUTHORIZED_WINDOW_COMMAND' });
 
     try {
       await saveVerifiedArtifact({

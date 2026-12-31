@@ -15,6 +15,7 @@ import {
   Zap,
 } from 'lucide-react';
 import type { CommandPaletteActionItem } from '@opcorbit/plane1-cockpit-ui';
+import { HttpCockpitAdapter } from '@opcorbit/plane1-cockpit-runtime/adapter';
 import { Plane1ThinHostApp } from '@opcorbit/plane1-cockpit-runtime/host';
 import type {
   Plane1HostBootstrapConfig,
@@ -37,13 +38,21 @@ import {
 import {
   ALLOWED_BACKEND_PRESETS,
   confirmHumanAction,
-  getPlane1Bootstrap,
+  createDesktopIpcFetchImpl,
+  getDesktopSessionState,
   isTauriRuntime,
   normalizeSecurityError,
+  openNativeAuthSheet,
   probeBackendHealth,
+  revokeDesktopSessionNative,
   validateBackendUrl,
-  type Plane1BootstrapPayload,
+  type NativeAuthSheetReceipt,
+  type SanitizedSessionView,
 } from './lib/tauriBridge';
+import {
+  classifyNativeRevokeError,
+  startDesktopSessionBootPoll,
+} from './lib/desktopSessionUi';
 import {
   applyThemePreferenceToDocument,
   cycleThemePreference,
@@ -85,6 +94,7 @@ async function fetchLocalPlane1JsonWithTimeout(
   url: string,
   init: RequestInit,
   parentSignal: AbortSignal,
+  fetchImpl: typeof fetch,
   timeoutMs = LOCAL_PLANE1_FETCH_TIMEOUT_MS,
 ): Promise<LocalPlane1JsonResult> {
   const ctrl = new AbortController();
@@ -100,7 +110,7 @@ async function fetchLocalPlane1JsonWithTimeout(
     parentSignal.addEventListener('abort', onParentAbort, { once: true });
   }
   try {
-    const res = await fetch(url, { ...init, signal: ctrl.signal });
+    const res = await fetchImpl(url, { ...init, signal: ctrl.signal });
     const rawText = await res.text();
     let data: Record<string, unknown> = {};
     let parsedOk = false;
@@ -171,23 +181,29 @@ type LocalPlane1ModeProbeResult =
     };
 
 async function readLocalPlane1ExecutionMode(
-  bootstrap: Plane1BootstrapPayload,
+  session: SanitizedSessionView,
+  fetchImpl: typeof fetch,
   parentSignal: AbortSignal,
 ): Promise<LocalPlane1ModeProbeResult> {
-  const headers = {
+  const basePrefix =
+    session.transport_mode === 'tauri_ipc_zero_credential'
+      ? ''
+      : (session.api_base_url ?? '');
+  const headers: Record<string, string> = {
     Accept: 'application/json',
-    'x-opcorbit-session-token': bootstrap.session_token,
   };
   let probeRes = await fetchLocalPlane1JsonWithTimeout(
-    `${bootstrap.api_base_url}/api/plane1/execution-mode`,
+    `${basePrefix}/api/plane1/execution-mode`,
     { method: 'GET', headers },
     parentSignal,
+    fetchImpl,
   );
   if (!probeRes.ok && probeRes.status === 404) {
     probeRes = await fetchLocalPlane1JsonWithTimeout(
-      `${bootstrap.api_base_url}/api/plane1/health`,
+      `${basePrefix}/api/plane1/health`,
       { method: 'GET', headers },
       parentSignal,
+      fetchImpl,
     );
   }
   if (!probeRes.ok) {
@@ -247,15 +263,40 @@ export function App() {
   const [autoRunF04, setAutoRunF04] = useState(initialDrawer.autoRunF04);
   const [autoRunF05, setAutoRunF05] = useState(initialDrawer.autoRunF05);
 
-  // Plane 1 Managed Loopback Runtime Bootstrap State (Zero Synthetic Fallback)
-  const [plane1Bootstrap, setPlane1Bootstrap] =
-    useState<Plane1BootstrapPayload | null>(null);
+  // Plane 1 Managed Loopback Runtime C3 Zero-Credential Session View (Zero Synthetic Fallback)
+  const [plane1Session, setPlane1Session] =
+    useState<SanitizedSessionView | null>(null);
+  const [lastKnownIssuerFingerprint, setLastKnownIssuerFingerprint] =
+    useState<string | null>(null);
+  const [nativeAuthReceipt, setNativeAuthReceipt] =
+    useState<NativeAuthSheetReceipt | null>(null);
   const [plane1Loading, setPlane1Loading] = useState<boolean>(true);
   const [plane1Error, setPlane1Error] = useState<string | null>(null);
   const [cockpitHydrationError, setCockpitHydrationError] = useState<
     string | null
   >(null);
   const [plane1RetryNonce, setPlane1RetryNonce] = useState<number>(0);
+
+  const tauriNativeMode = isTauriRuntime();
+  // P0-01: In Tauri Desktop runtime, business panels (including #f04-verify) require authenticated & unlocked session!
+  const isTauriAuthenticated =
+    !tauriNativeMode ||
+    Boolean(
+      plane1Session && plane1Session.authenticated && !plane1Session.locked,
+    );
+
+  const plane1FetchImpl = useMemo<typeof fetch>(() => {
+    if (
+      tauriNativeMode ||
+      plane1Session?.transport_mode === 'tauri_ipc_zero_credential'
+    ) {
+      // P1-03: Enforce 5000ms end-to-end deadline through Rust desktop_api_fetch!
+      return createDesktopIpcFetchImpl({
+        defaultTimeoutMs: LOCAL_PLANE1_FETCH_TIMEOUT_MS,
+      });
+    }
+    return globalThis.fetch.bind(globalThis);
+  }, [tauriNativeMode, plane1Session?.transport_mode]);
 
   // Wave 0 Governance, BYOS Mode, Theme & F04/F05/C01 Session Guards
   const [executionMode, setExecutionMode] = useState<ExecutionMode>(
@@ -326,6 +367,8 @@ export function App() {
   const originGenRef = useRef<number>(1);
   const currentOriginRef = useRef<string>(ALLOWED_BACKEND_PRESETS[0].url);
   const channelGenRef = useRef<number>(1);
+  /** Monotonic desktop session view generation; bumped immediately on revoke to discard late startup responses (P0-02). */
+  const sessionViewGenerationRef = useRef<number>(1);
   /** Shared monotonic generation serializing login, modal-cancel, channel switch, revoke & signout (P1-02b). */
   const authChannelGenRef = useRef<number>(1);
   const loginPendingRef = useRef<boolean>(false);
@@ -459,36 +502,41 @@ export function App() {
     return () => window.removeEventListener('hashchange', onHashChange);
   }, []);
 
-  // Out-of-band Plane 1 bootstrap via Tauri IPC (or test bridge); zero synthetic fallback
+  // Out-of-band Plane 1 sanitized session state via C3 zero-credential IPC;
+  // P0-01 Hard Gate: ONLY mount business cockpit when `authenticated === true && !locked`!
+  // P0-02 + P2-A + Bugbot #5109416163: Handles `authenticating` loading state with bounded backoff
+  // polling while discarding late responses whenever `sessionViewGenerationRef` advances on revoke!
   useEffect(() => {
-    let cancelled = false;
+    const reqGen = ++sessionViewGenerationRef.current;
     setPlane1Loading(true);
     setPlane1Error(null);
     setCockpitHydrationError(null);
 
-    void getPlane1Bootstrap()
-      .then((payload) => {
-        if (cancelled) return;
-        setPlane1Bootstrap(payload);
+    const controller = startDesktopSessionBootPoll({
+      expectedGeneration: reqGen,
+      getCurrentGeneration: () => sessionViewGenerationRef.current,
+      fetchSessionState: getDesktopSessionState,
+      normalizeError: normalizeSecurityError,
+      onIssuerFingerprint: (fp) => setLastKnownIssuerFingerprint(fp),
+      onLoadingChange: (loading) => setPlane1Loading(loading),
+      onAuthenticated: (view) => {
+        setPlane1Session(view);
         if (
-          payload.execution_mode === 'byos_internal_self_use' ||
-          payload.execution_mode === 'byok' ||
-          payload.execution_mode === 'n1x_vllm'
+          view.execution_mode === 'byos_internal_self_use' ||
+          view.execution_mode === 'byok' ||
+          view.execution_mode === 'n1x_vllm'
         ) {
-          setExecutionMode(payload.execution_mode);
+          setExecutionMode(view.execution_mode);
         }
-        setPlane1Loading(false);
-      })
-      .catch((err: unknown) => {
-        if (cancelled) return;
-        const normalized = normalizeSecurityError(err);
-        setPlane1Bootstrap(null);
-        setPlane1Error(`${normalized.code}: ${normalized.message}`);
-        setPlane1Loading(false);
-      });
+      },
+      onTerminalFailure: (message) => {
+        setPlane1Session(null);
+        setPlane1Error(message);
+      },
+    });
 
     return () => {
-      cancelled = true;
+      controller.cancel();
     };
   }, [plane1RetryNonce]);
 
@@ -531,12 +579,17 @@ export function App() {
   );
 
   useEffect(() => {
+    // P1-01: In Tauri Desktop runtime, WebView JS NEVER runs direct loopback Bearer health probes.
+    if (tauriNativeMode) {
+      return;
+    }
     void checkBackend(
       activeOrigin,
       sessionState.sessionToken,
       sessionState.origin,
     );
   }, [
+    tauriNativeMode,
     activeOrigin,
     checkBackend,
     sessionState.sessionToken,
@@ -746,8 +799,46 @@ export function App() {
     }
   };
 
+  const handleNativeAuthSheetTrigger = useCallback(
+    async (mode: 'sign_in' | 'reauth_for_revoke' | 'unlock_check') => {
+      const targetFp =
+        plane1Session?.issuer_fingerprint ?? lastKnownIssuerFingerprint;
+      if (!targetFp || /^0{64}$/.test(targetFp)) {
+        setAuthBanner(
+          'UNAUTHENTICATED: 缺少有效部署分区 issuerFingerprint，请先刷新会话状态。',
+        );
+        return;
+      }
+      setLoginPending(true);
+      setAuthBanner(null);
+      try {
+        const receipt = await openNativeAuthSheet({
+          issuerFingerprint: targetFp,
+          mode,
+        });
+        setNativeAuthReceipt(receipt);
+        setAuthBanner(
+          `原生认证单状态：${receipt.sheet_state}（locked=${String(receipt.locked)}，WebView 零凭据暴露）。`,
+        );
+      } catch (err) {
+        const normalized = normalizeSecurityError(err);
+        setAuthBanner(`原生认证单受阻（${normalized.code}）：${normalized.message}`);
+      } finally {
+        setLoginPending(false);
+      }
+    },
+    [plane1Session?.issuer_fingerprint, lastKnownIssuerFingerprint],
+  );
+
   const handleDesktopSignIn = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
+    // P1-01: In Tauri Desktop runtime, block WebView plaintext passcode / JS Bearer login completely!
+    if (isTauriRuntime()) {
+      await handleNativeAuthSheetTrigger(
+        revokedCleared ? 'reauth_for_revoke' : 'sign_in',
+      );
+      return;
+    }
     // P1-02b: Strict mutual exclusion with in-flight channel switch, C01 revoke, or duplicate login
     if (
       switchingChannelRef.current ||
@@ -792,9 +883,10 @@ export function App() {
       // 3) Re-read local executionMode AFTER login returns and verify postLocalMode === serverMode
       //    under the same unbroken authChannelGenRef before unlocking!
       let authoritativeLoginMode: ExecutionMode = executionMode;
-      if (plane1Bootstrap) {
+      if (plane1Session) {
         const localProbe = await readLocalPlane1ExecutionMode(
-          plane1Bootstrap,
+          plane1Session,
+          plane1FetchImpl,
           abortCtrl.signal,
         );
         if (!isLoginStillCurrent()) {
@@ -860,10 +952,11 @@ export function App() {
         verifiedServerMode = snap.executionMode;
       }
 
-      // Post-login local mode re-verification when local bootstrap is connected
-      if (plane1Bootstrap) {
+      // Post-login local mode re-verification when local runtime session is connected
+      if (plane1Session) {
         const postLocalProbe = await readLocalPlane1ExecutionMode(
-          plane1Bootstrap,
+          plane1Session,
+          plane1FetchImpl,
           abortCtrl.signal,
         );
         if (!isLoginStillCurrent()) {
@@ -987,6 +1080,70 @@ export function App() {
     setRevokeError(entryLockReason);
 
     try {
+      // P0-02 + Bugbot #5108749371: In Tauri runtime, ALWAYS drive ordered native revoke FIRST
+      // using the active authenticated partition ONLY (NEVER send all-zero placeholder or Wave 0 synthetic actor/tenant).
+      // Bump sessionViewGenerationRef synchronously so any late startup getDesktopSessionState response is discarded!
+      if (isTauriRuntime()) {
+        const targetFp =
+          plane1Session?.issuer_fingerprint ?? lastKnownIssuerFingerprint;
+        if (
+          !targetFp ||
+          /^0{64}$/.test(targetFp) ||
+          (!plane1Session?.authenticated && !revokedCleared)
+        ) {
+          setRevokeError(
+            'UNAUTHENTICATED: 当前无已认证的桌面会话分区，已拒绝发起原生撤权。',
+          );
+          return;
+        }
+        // Synchronously invalidate any in-flight startup getDesktopSessionState() response & unmount cockpit!
+        sessionViewGenerationRef.current += 1;
+        setPlane1Loading(false);
+        setPlane1Session(null);
+        setPlane1Error('SESSION_LOCKED: 正在执行原生撤权并落盘分区写锁…');
+        setRevokedCleared(true);
+        setLoginPasscode('');
+
+        try {
+          const nativeReceipt = await revokeDesktopSessionNative({
+            issuerFingerprint: targetFp,
+            targetControlEpoch: releaseEpoch + 1,
+            reasonCode: 'user_stop_or_plan_only',
+          });
+          setNativeAuthReceipt(nativeReceipt);
+          setPlane1Session(null);
+          setPlane1Error(
+            `SESSION_LOCKED: 原生撤权已落盘分区锁（op=${nativeReceipt.revoke_operation_id ?? 'active'}，已断开 ${nativeReceipt.disconnected_sse_count} 条 SSE 流与 ${nativeReceipt.cancelled_fetch_count} 个在途请求）。`,
+          );
+          setSessionState(
+            createInitialDesktopSessionState(
+              executionMode,
+              policyEpoch,
+              releaseEpoch + 1,
+            ),
+          );
+          setAuthBanner(
+            `原生撤权已完成（locked=true，SSE 全断=${nativeReceipt.disconnected_sse_count}，旧凭据已销毁，需经原生认证单补推核验后方可解锁）。`,
+          );
+        } catch (err) {
+          const normalized = normalizeSecurityError(err);
+          // P0-02 + P2-B: Distinguish persistence failure from admission/validation rejections!
+          // Admission rejections clear the in-progress "正在执行原生撤权…" copy and re-query
+          // authoritative desktop session state rather than staying stuck or restoring stale cache.
+          const plan = classifyNativeRevokeError(normalized.code);
+          setRevokeError(plan.bannerMessage);
+          setPlane1Error(plan.panelError);
+          if (plan.refreshAuthoritativeState) {
+            setRevokedCleared(false);
+            setPlane1RetryNonce((n) => n + 1);
+          } else {
+            setPlane1Session(null);
+            setRevokedCleared(true);
+          }
+        }
+        return;
+      }
+
       const result = await executeControlPlaneRevoke({
         serverUrl: revokeOrigin,
         sessionToken: sessionState.sessionToken,
@@ -1138,12 +1295,12 @@ export function App() {
       // lock & session wipe. Never delays locking, never transmits a wiped Wave 0 Bearer token,
       // and never alters lock/session state — only appends local diagnostic context to revokeError.
       const launchNonBlockingLocalDiagnostic = (lockedReason: string) => {
-        if (!plane1Bootstrap) return;
+        if (!plane1Session) return;
         const diagGen = authChannelGenRef.current;
         diagAbortRef.current?.abort();
         const diagCtrl = new AbortController();
         diagAbortRef.current = diagCtrl;
-        void readLocalPlane1ExecutionMode(plane1Bootstrap, diagCtrl.signal)
+        void readLocalPlane1ExecutionMode(plane1Session, plane1FetchImpl, diagCtrl.signal)
           .then((localDiag) => {
             if (
               diagCtrl.signal.aborted ||
@@ -1173,8 +1330,8 @@ export function App() {
                 timeoutMs: LOCAL_PLANE1_FETCH_TIMEOUT_MS,
               })
             : Promise.resolve(null),
-          plane1Bootstrap
-            ? readLocalPlane1ExecutionMode(plane1Bootstrap, abortCtrl.signal)
+          plane1Session
+            ? readLocalPlane1ExecutionMode(plane1Session, plane1FetchImpl, abortCtrl.signal)
             : Promise.resolve(null),
         ]);
         return { wave0Snap, localSnap };
@@ -1235,7 +1392,7 @@ export function App() {
           postCheck.wave0Snap?.ok === true &&
           postCheck.wave0Snap.executionMode === rollbackToMode;
         const localMatches =
-          !plane1Bootstrap ||
+          !plane1Session ||
           (postCheck.localSnap?.ok === true &&
             postCheck.localSnap.executionMode === rollbackToMode);
         if (wave0Matches && localMatches) {
@@ -1256,7 +1413,7 @@ export function App() {
       // P1-02: Zero-Split-Brain Gate — BEFORE touching Wave 0 authoritative session,
       // require BOTH local Plane 1 runtime connectivity AND side-effect-free formal executor readiness!
       if (targetMode !== 'byos_internal_self_use') {
-        if (!plane1Bootstrap) {
+        if (!plane1Session) {
           if (isSwitchStillCurrent()) {
             setRevokeError(
               `拒绝切换至 ${targetMode}：本地 Plane 1 运行时未连通，无法核验正式执行器就绪态；未改动控制面会话，继续保持 54 字 BYOS 自用模式。`,
@@ -1278,7 +1435,8 @@ export function App() {
 
         // Side-effect-free read-only readiness probe (5s timeout) BEFORE mutating Wave 0!
         const probe = await readLocalPlane1ExecutionMode(
-          plane1Bootstrap,
+          plane1Session,
+          plane1FetchImpl,
           abortCtrl.signal,
         );
         if (!isSwitchStillCurrent()) return;
@@ -1346,18 +1504,22 @@ export function App() {
       //   * Case A (both == targetMode): 0 rollbacks, adopt targetMode & unlock;
       //   * Case B (local == previousMode): compensate Wave 0 (unlock ONLY on explicit 2xx + dual readback; unknown fails closed);
       //   * Case C (readback failed or modes diverge): fail-closed wipe & lock!
-      if (plane1Bootstrap) {
+      if (plane1Session) {
+        const localBasePrefix =
+          plane1Session.transport_mode === 'tauri_ipc_zero_credential'
+            ? ''
+            : (plane1Session.api_base_url ?? '');
         const localRes = await fetchLocalPlane1JsonWithTimeout(
-          `${plane1Bootstrap.api_base_url}/api/plane1/execution-mode`,
+          `${localBasePrefix}/api/plane1/execution-mode`,
           {
             method: 'POST',
             headers: {
               'Content-Type': 'application/json',
-              'x-opcorbit-session-token': plane1Bootstrap.session_token,
             },
             body: JSON.stringify({ executionMode: targetMode }),
           },
           abortCtrl.signal,
+          plane1FetchImpl,
         );
         if (!isSwitchStillCurrent()) return;
 
@@ -1510,21 +1672,43 @@ export function App() {
   );
 
   const bootstrapConfig = useMemo<Plane1HostBootstrapConfig | null>(() => {
-    if (!plane1Bootstrap) return null;
+    // P0-01 Hard Gate: strictly require authenticated === true && !locked!
+    if (!plane1Session || !plane1Session.authenticated || plane1Session.locked) {
+      return null;
+    }
     const initialMode: ExecutionMode =
-      plane1Bootstrap.execution_mode === 'byok' ||
-      plane1Bootstrap.execution_mode === 'n1x_vllm'
-        ? plane1Bootstrap.execution_mode
+      plane1Session.execution_mode === 'byok' ||
+      plane1Session.execution_mode === 'n1x_vllm'
+        ? plane1Session.execution_mode
         : 'byos_internal_self_use';
     return {
-      apiBaseUrl: plane1Bootstrap.api_base_url,
+      apiBaseUrl:
+        plane1Session.transport_mode === 'tauri_ipc_zero_credential'
+          ? ''
+          : (plane1Session.api_base_url ?? ''),
       executionMode: initialMode,
       initialBotId: null,
       initialWorktreeId: null,
       initialBrowserSessionId: 'cockpit-browser-main',
-      initialBrowserTargetUrl: plane1Bootstrap.browser_target_url,
+      initialBrowserTargetUrl: plane1Session.browser_target_url ?? '',
     };
-  }, [plane1Bootstrap]);
+  }, [plane1Session]);
+
+  const plane1Adapter = useMemo<HttpCockpitAdapter | null>(() => {
+    if (!bootstrapConfig || !plane1Session) return null;
+    return new HttpCockpitAdapter({
+      baseUrl: bootstrapConfig.apiBaseUrl,
+      // C3 zero-credential guarantee: WebView JS holds ZERO session_token; Rust IPC injects credentials.
+      sessionToken: '',
+      fetchImpl: plane1FetchImpl,
+      requestHumanConfirmToken,
+      initialExecutionMode: bootstrapConfig.executionMode,
+      initialBotId: bootstrapConfig.initialBotId,
+      initialWorktreeId: bootstrapConfig.initialWorktreeId,
+      browserSessionId: bootstrapConfig.initialBrowserSessionId,
+      defaultBrowserTargetUrl: bootstrapConfig.initialBrowserTargetUrl,
+    });
+  }, [bootstrapConfig, plane1Session, plane1FetchImpl, requestHumanConfirmToken]);
 
   const extraPaletteCommands = useMemo<CommandPaletteActionItem[]>(
     () => [
@@ -1610,17 +1794,17 @@ export function App() {
             OpcOrbit Desktop · Plane 1
           </span>
           <span
-            className={`chip ${plane1Bootstrap && !cockpitHydrationError ? 'tone-good' : 'tone-warn'}`}
+            className={`chip ${plane1Session && !cockpitHydrationError ? 'tone-good' : 'tone-warn'}`}
             data-testid="desktop-runtime-status-chip"
           >
-            {plane1Bootstrap && !cockpitHydrationError ? (
+            {plane1Session && !cockpitHydrationError ? (
               <Wifi size={12} aria-hidden="true" />
             ) : (
               <WifiOff size={12} aria-hidden="true" />
             )}
             <span>
-              {plane1Bootstrap
-                ? `本地运行时 ${plane1Bootstrap.api_base_url}`
+              {plane1Session
+                ? `本地运行时 ${plane1Session.api_base_url ?? 'IPC 零凭据网关'}`
                 : plane1Loading
                   ? '正在拉起 127.0.0.1:0 运行时…'
                   : '本地运行时未连通'}
@@ -1709,7 +1893,10 @@ export function App() {
           <button
             type="button"
             className="btn danger"
-            disabled={revokePending}
+            disabled={
+              revokePending ||
+              (tauriNativeMode && !plane1Session?.authenticated && !revokedCleared)
+            }
             onClick={() => void handleRevokeClearAll()}
             data-testid="desktop-c01-revoke-btn"
           >
@@ -1768,11 +1955,12 @@ export function App() {
           ref={cockpitStageRef}
           data-testid="desktop-stage-scroll"
         >
-          {bootstrapConfig && plane1Bootstrap ? (
+          {bootstrapConfig && plane1Session && plane1Adapter ? (
             <Plane1ThinHostApp
-              key={`${plane1Bootstrap.api_base_url}:${plane1RetryNonce}`}
+              key={`${plane1Session.api_base_url ?? 'ipc'}:${plane1RetryNonce}`}
               config={bootstrapConfig}
-              sessionToken={plane1Bootstrap.session_token}
+              sessionToken=""
+              adapter={plane1Adapter}
               requestHumanConfirmToken={requestHumanConfirmToken}
               showTopBanner={false}
               theme={resolvedTheme}
@@ -1817,7 +2005,12 @@ export function App() {
                   <button
                     type="button"
                     className="btn primary"
-                    onClick={() => setPlane1RetryNonce((n) => n + 1)}
+                    disabled={plane1Loading}
+                    onClick={() => {
+                      if (!plane1Loading) {
+                        setPlane1RetryNonce((n) => n + 1);
+                      }
+                    }}
                     data-testid="desktop-retry-bootstrap-btn"
                   >
                     <RefreshCw size={13} aria-hidden="true" />
@@ -1898,26 +2091,48 @@ export function App() {
               </div>
               <div className="desktop-overlay-body">
                 {activeDrawer === 'f04' ? (
-                  <F04ArtifactPanel
-                    currentReleaseEpoch={releaseEpoch}
-                    policyEpoch={policyEpoch}
-                    serverUrl={activeOrigin}
-                    sessionToken={sessionState.sessionToken}
-                    sessionOrigin={sessionState.origin}
-                    authStatus={sessionState.status}
-                    backendReachable={backendStatus.reachable}
-                    revokedCleared={revokedCleared}
-                    lastFocusRestored={lastFocusRestored}
-                    autoRunVerify={autoRunF04}
-                    onOpenCommandPalette={openCommandPaletteModal}
-                    onVerificationUpdate={setF04StatusSummary}
-                    onAuthInvalidated={(reason) => {
-                      invalidateControlPlaneSession(reason);
-                    }}
-                    onServerEpochAdvance={(nextEpoch) => {
-                      setReleaseEpoch((prev) => Math.max(prev, nextEpoch));
-                    }}
-                  />
+                  isTauriAuthenticated ? (
+                    <F04ArtifactPanel
+                      currentReleaseEpoch={releaseEpoch}
+                      policyEpoch={policyEpoch}
+                      serverUrl={activeOrigin}
+                      sessionToken={sessionState.sessionToken}
+                      sessionOrigin={sessionState.origin}
+                      authStatus={sessionState.status}
+                      backendReachable={backendStatus.reachable}
+                      revokedCleared={revokedCleared}
+                      lastFocusRestored={lastFocusRestored}
+                      autoRunVerify={autoRunF04}
+                      onOpenCommandPalette={openCommandPaletteModal}
+                      onVerificationUpdate={setF04StatusSummary}
+                      onAuthInvalidated={(reason) => {
+                        invalidateControlPlaneSession(reason);
+                      }}
+                      onServerEpochAdvance={(nextEpoch) => {
+                        setReleaseEpoch((prev) => Math.max(prev, nextEpoch));
+                      }}
+                    />
+                  ) : (
+                    <div
+                      className="tile"
+                      data-testid="desktop-f04-auth-locked-gate"
+                      style={{ padding: 16 }}
+                    >
+                      <h3 style={{ marginTop: 0 }}>
+                        F04 工件核验已锁定（未通过原生会话认证）
+                      </h3>
+                      <p>
+                        Tauri 桌面模式下，空 Keychain、异常重启（dirty）或撤权锁定状态严禁挂载 F04 工件面板或调用工件读写 IPC。请先通过原生认证单完成认证。
+                      </p>
+                      <button
+                        type="button"
+                        className="btn primary"
+                        onClick={openReloginModal}
+                      >
+                        打开原生认证单
+                      </button>
+                    </div>
+                  )
                 ) : (
                   <F05CapabilitiesPanel
                     currentReleaseEpoch={releaseEpoch}
@@ -2014,65 +2229,106 @@ export function App() {
                   <X size={14} aria-hidden="true" />
                 </button>
               </div>
-              <form
-                className="stack"
-                style={{ padding: 16 }}
-                onSubmit={(e) => void handleDesktopSignIn(e)}
-              >
-                <label className="stack" style={{ gap: 4 }}>
-                  <span className="caps">
-                    控制面后端地址（原生 CSP 仅允许本机回环 http://127.0.0.1 / http://localhost）
-                  </span>
-                  <input
-                    className="input"
-                    disabled={switchingChannel}
-                    value={backendUrlDraft}
-                    onChange={(e) => handleBackendUrlChange(e.target.value)}
-                  />
-                  {backendError && (
-                    <small style={{ color: 'var(--bad)' }}>{backendError}</small>
+              {tauriNativeMode ? (
+                <div
+                  className="stack"
+                  style={{ padding: 16, gap: 10 }}
+                  data-testid="desktop-native-auth-sheet-panel"
+                >
+                  <p style={{ margin: 0 }}>
+                    Tauri 桌面端遵循 C3 零凭据隔离：WebView 严禁输入明文口令或持有 Bearer 令牌，所有登录与撤权补推均通过 Rust 原生认证单在宿主机内存完成。
+                  </p>
+                  {nativeAuthReceipt && (
+                    <div className="code-block" style={{ fontSize: 11.5 }}>
+                      sheet_state: {nativeAuthReceipt.sheet_state} · locked:{' '}
+                      {String(nativeAuthReceipt.locked)} · pending_revoke:{' '}
+                      {String(nativeAuthReceipt.pending_revoke_locked)}
+                    </div>
                   )}
-                  <small>{backendStatus.statusText}</small>
-                </label>
-
-                <label className="stack" style={{ gap: 4 }}>
-                  <span className="caps">操作员 ID</span>
-                  <input
-                    className="input"
-                    value={loginActorId}
-                    onChange={(e) => setLoginActorId(e.target.value)}
-                  />
-                </label>
-
-                <label className="stack" style={{ gap: 4 }}>
-                  <span className="caps">认证口令（仅内存使用，切源自动清空）</span>
-                  <input
-                    ref={modalPasscodeInputRef}
-                    type="password"
-                    className="input"
-                    value={loginPasscode}
-                    onChange={(e) => setLoginPasscode(e.target.value)}
-                    placeholder="输入控制面认证口令"
-                  />
-                </label>
-
-                <div className="h" style={{ justifyContent: 'flex-end', gap: 8 }}>
-                  <button
-                    type="button"
-                    className="btn"
-                    onClick={closeReloginModal}
-                  >
-                    取消
-                  </button>
-                  <button
-                    type="submit"
-                    className="btn primary"
-                    disabled={loginPending || switchingChannel || revokePending}
-                  >
-                    {loginPending ? '认证中…' : '签名认证'}
-                  </button>
+                  <div className="h" style={{ justifyContent: 'flex-end', gap: 8 }}>
+                    <button
+                      type="button"
+                      className="btn"
+                      onClick={closeReloginModal}
+                    >
+                      关闭
+                    </button>
+                    <button
+                      type="button"
+                      className="btn primary"
+                      disabled={loginPending || revokePending}
+                      onClick={() =>
+                        void handleNativeAuthSheetTrigger(
+                          revokedCleared ? 'reauth_for_revoke' : 'sign_in',
+                        )
+                      }
+                      data-testid="desktop-trigger-native-auth-btn"
+                    >
+                      {loginPending ? '呼起原生认证单…' : '呼起 Rust 原生认证单'}
+                    </button>
+                  </div>
                 </div>
-              </form>
+              ) : (
+                <form
+                  className="stack"
+                  style={{ padding: 16 }}
+                  onSubmit={(e) => void handleDesktopSignIn(e)}
+                >
+                  <label className="stack" style={{ gap: 4 }}>
+                    <span className="caps">
+                      控制面后端地址（原生 CSP 仅允许本机回环 http://127.0.0.1 / http://localhost）
+                    </span>
+                    <input
+                      className="input"
+                      disabled={switchingChannel}
+                      value={backendUrlDraft}
+                      onChange={(e) => handleBackendUrlChange(e.target.value)}
+                    />
+                    {backendError && (
+                      <small style={{ color: 'var(--bad)' }}>{backendError}</small>
+                    )}
+                    <small>{backendStatus.statusText}</small>
+                  </label>
+
+                  <label className="stack" style={{ gap: 4 }}>
+                    <span className="caps">操作员 ID</span>
+                    <input
+                      className="input"
+                      value={loginActorId}
+                      onChange={(e) => setLoginActorId(e.target.value)}
+                    />
+                  </label>
+
+                  <label className="stack" style={{ gap: 4 }}>
+                    <span className="caps">认证口令（仅内存使用，切源自动清空）</span>
+                    <input
+                      ref={modalPasscodeInputRef}
+                      type="password"
+                      className="input"
+                      value={loginPasscode}
+                      onChange={(e) => setLoginPasscode(e.target.value)}
+                      placeholder="输入控制面认证口令"
+                    />
+                  </label>
+
+                  <div className="h" style={{ justifyContent: 'flex-end', gap: 8 }}>
+                    <button
+                      type="button"
+                      className="btn"
+                      onClick={closeReloginModal}
+                    >
+                      取消
+                    </button>
+                    <button
+                      type="submit"
+                      className="btn primary"
+                      disabled={loginPending || switchingChannel || revokePending}
+                    >
+                      {loginPending ? '认证中…' : '签名认证'}
+                    </button>
+                  </div>
+                </form>
+              )}
             </div>
           </div>
         )}

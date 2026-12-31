@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<!--
+  OpcOrbit Desktop Main Tauri Binary Entitlements (ADR-1 / T3 Hardened Runtime Baseline)
+  STRICT INVARIANTS:
+    - ZERO com.apple.security.cs.allow-jit
+    - ZERO com.apple.security.cs.allow-unsigned-executable-memory
+    - ZERO com.apple.security.cs.disable-library-validation
+  V8 JIT entitlements are isolated exclusively to the separately signed Node 24 Sidecar binary
+  (node24-sidecar.entitlements.plist).
+-->
+<dict>
+  <!-- Outbound loopback/API client networking for Rust host IPC gateway and control-plane probes -->
+  <key>com.apple.security.network.client</key>
+  <true/>
+</dict>
+</plist>

@@ -1,3 +1,5 @@
+use crate::auth_state::PartitionAuthStatusSummary;
+use crate::ipc_gateway::{parse_bounded_http_response, SanitizedSessionView};
 use crate::security::SecurityError;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -33,14 +35,13 @@ pub struct RuntimeHealthSnapshot {
     pub execution_mode: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Plane1BootstrapPayload {
+/// Strictly Rust-internal credentials snapshot used ONLY by Rust IPC gateway (`desktop_api_fetch`
+/// and `desktop_api_sse_open`). Intentionally NOT `Serialize` so it can never cross into WebView JS.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveRuntimeCredentials {
     pub api_base_url: String,
     pub session_token: String,
-    pub execution_mode: String,
-    pub browser_target_url: String,
-    pub runtime_pid: Option<u32>,
-    pub allowed_origins: Vec<String>,
+    pub bearer_assertion: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -88,8 +89,28 @@ struct ActiveRuntime {
     runtime_pid: Option<u32>,
 }
 
+struct RuntimeManagerInner {
+    active: Option<ActiveRuntime>,
+    /// Monotonic runtime instance identifier incremented on every attach/replace/shutdown/lock (P1-A / Bugbot #5109416173).
+    runtime_instance_id: u64,
+    next_probe_seq: u64,
+    latest_completed_probe_seq: u64,
+}
+
+impl RuntimeManagerInner {
+    fn new() -> Self {
+        Self {
+            active: None,
+            runtime_instance_id: 0,
+            next_probe_seq: 0,
+            latest_completed_probe_seq: 0,
+        }
+    }
+}
+
 pub struct Plane1RuntimeManager {
-    state: Mutex<Option<ActiveRuntime>>,
+    state: Mutex<RuntimeManagerInner>,
+    session_lock_reason: Mutex<Option<String>>,
 }
 
 impl Default for Plane1RuntimeManager {
@@ -101,41 +122,188 @@ impl Default for Plane1RuntimeManager {
 impl Plane1RuntimeManager {
     pub fn new() -> Self {
         Self {
-            state: Mutex::new(None),
+            state: Mutex::new(RuntimeManagerInner::new()),
+            session_lock_reason: Mutex::new(None),
         }
     }
 
-    pub fn ensure_started(&self, data_dir: &Path) -> Result<Plane1BootstrapPayload, SecurityError> {
-        let mut guard = self.state.lock().map_err(|_| {
-            SecurityError::new("RUNTIME_LOCK_POISONED", "Plane 1 runtime state lock poisoned")
-        })?;
+    /// Locks the runtime session fail-closed (e.g. on revoke/dirty state), wiping in-memory credentials.
+    pub fn lock_session_fail_closed(&self, reason: impl Into<String>) {
+        if let Ok(mut lock_guard) = self.session_lock_reason.lock() {
+            *lock_guard = Some(reason.into());
+        }
+        self.shutdown();
+    }
 
-        if let Some(active) = guard.as_mut() {
-            if let Some(child) = active.child.as_mut() {
-                match child.try_wait() {
-                    Ok(None) => {
-                        return Ok(build_bootstrap_payload(active));
+    /// Controlled unlock callable ONLY by `DesktopSessionCoordinator` after verifying zero active
+    /// `pending_revoke.json` lock during fresh native sign-in (R2-P1-11).
+    pub(crate) fn unlock_for_new_session(&self) {
+        if let Ok(mut lock_guard) = self.session_lock_reason.lock() {
+            *lock_guard = None;
+        }
+    }
+
+    pub fn assert_session_unlocked(&self) -> Result<(), SecurityError> {
+        let guard = self.session_lock_reason.lock().map_err(|_| {
+            SecurityError::new("RUNTIME_LOCK_POISONED", "Session lock state poisoned")
+        })?;
+        if let Some(ref reason) = *guard {
+            return Err(SecurityError::new(
+                "SESSION_REVOKED_OR_LOCKED",
+                format!("Desktop session is locked fail-closed: {}", reason),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Returns sanitized view for a started runtime ONLY when paired with explicit host auth state.
+    /// Never implies `authenticated = true` on runtime reachability alone!
+    pub fn ensure_started(&self, data_dir: &Path) -> Result<SanitizedSessionView, SecurityError> {
+        self.ensure_started_with_auth_summary(data_dir, None, false, 0)
+    }
+
+    pub fn ensure_started_with_auth_summary(
+        &self,
+        data_dir: &Path,
+        auth_summary: Option<&PartitionAuthStatusSummary>,
+        authenticated: bool,
+        session_generation: u64,
+    ) -> Result<SanitizedSessionView, SecurityError> {
+        // Bugbot #5108560252: NEVER restart or probe runtime when session is locked fail-closed!
+        if let Err(lock_err) = self.assert_session_unlocked() {
+            return Ok(SanitizedSessionView {
+                connected: false,
+                runtime_connected: false,
+                authenticated: false,
+                locked: true,
+                lock_reason: Some(lock_err.code),
+                session_generation,
+                issuer_fingerprint: auth_summary.map(|s| s.issuer_fingerprint.clone()),
+                principal_summary: None,
+                execution_mode: "byos_internal_self_use".to_string(),
+                transport_mode: "tauri_ipc_zero_credential".to_string(),
+                api_base_url: None,
+                browser_target_url: None,
+                runtime_pid: None,
+                allowed_origins: PLANE1_ALLOWED_ORIGINS
+                    .iter()
+                    .map(|s| (*s).to_string())
+                    .collect(),
+                clean_exit_state: auth_summary
+                    .map(|s| s.clean_exit_status.as_str().to_string())
+                    .unwrap_or_else(|| "dirty".to_string()),
+                pending_revoke_locked: auth_summary
+                    .map(|s| s.pending_revoke_locked)
+                    .unwrap_or(true),
+            });
+        }
+
+        let external_probe_target: Option<(u64, u64, String, String)> = {
+            let mut inner = self.state.lock().map_err(|_| {
+                SecurityError::new("RUNTIME_LOCK_POISONED", "Plane 1 runtime state lock poisoned")
+            })?;
+
+            if let Some(active) = inner.active.as_mut() {
+                if let Some(child) = active.child.as_mut() {
+                    match child.try_wait() {
+                        Ok(None) => {
+                            return Ok(build_sanitized_session_view(
+                                active,
+                                auth_summary,
+                                authenticated,
+                                session_generation,
+                            ));
+                        }
+                        Ok(Some(_)) | Err(_) => {
+                            kill_and_wait_child(child);
+                            inner.active = None;
+                            inner.runtime_instance_id = inner.runtime_instance_id.saturating_add(1);
+                            inner.latest_completed_probe_seq = inner.next_probe_seq;
+                            None
+                        }
                     }
-                    Ok(Some(_)) | Err(_) => {
-                        kill_and_wait_child(child);
-                        *guard = None;
-                    }
+                } else {
+                    let probe_url = active.api_base_url.clone();
+                    let probe_token = active.session_token.clone();
+                    inner.next_probe_seq = inner.next_probe_seq.saturating_add(1);
+                    let my_probe_seq = inner.next_probe_seq;
+                    let probed_instance_id = inner.runtime_instance_id;
+                    Some((probed_instance_id, my_probe_seq, probe_url, probe_token))
                 }
             } else {
-                // Re-verify external loopback runtime health fail-closed before returning cached credentials.
-                match probe_loopback_runtime_health(
-                    &active.api_base_url,
-                    &active.session_token,
-                    Duration::from_millis(HEALTH_PROBE_TIMEOUT_MS),
-                ) {
-                    Ok(health) => {
+                None
+            }
+        };
+
+        // P1-A + Bugbot #5109416173: Execute external health probe OUTSIDE `self.state` mutex,
+        // then guard result application with BOTH `runtime_instance_id` AND `probe_seq` so a
+        // late/stale 503 or 200 NEVER clears or overwrites a newer/healthy runtime instance!
+        if let Some((probed_instance_id, my_probe_seq, probe_url, probe_token)) =
+            external_probe_target
+        {
+            let probe_res = probe_loopback_runtime_health(
+                &probe_url,
+                &probe_token,
+                Duration::from_millis(HEALTH_PROBE_TIMEOUT_MS),
+            );
+            let mut inner = self.state.lock().map_err(|_| {
+                SecurityError::new("RUNTIME_LOCK_POISONED", "Plane 1 runtime state lock poisoned")
+            })?;
+
+            // If session was locked while probing, fail closed without mutating anything further
+            if let Err(lock_err) = self.assert_session_unlocked() {
+                return Err(lock_err);
+            }
+
+            // Case 1: Runtime instance was replaced, cleared, or restarted while this probe was in flight!
+            if inner.runtime_instance_id != probed_instance_id {
+                return Err(SecurityError::new(
+                    "STALE_RUNTIME_PROBE",
+                    "Runtime instance changed while health probe was in flight",
+                ));
+            }
+
+            // Case 2: A newer probe on the SAME runtime instance already completed before this one!
+            if my_probe_seq < inner.latest_completed_probe_seq {
+                if let Some(active) = inner.active.as_ref() {
+                    return Ok(build_sanitized_session_view(
+                        active,
+                        auth_summary,
+                        authenticated,
+                        session_generation,
+                    ));
+                }
+                return Err(probe_res.err().unwrap_or_else(|| {
+                    SecurityError::new(
+                        "RUNTIME_UNHEALTHY",
+                        "Newer health probe already cleared runtime instance",
+                    )
+                }));
+            }
+
+            // Case 3: This probe is authoritative for `probed_instance_id` -> advance watermark & apply!
+            inner.latest_completed_probe_seq = my_probe_seq;
+            match probe_res {
+                Ok(health) => {
+                    if let Some(active) = inner.active.as_mut() {
                         active.execution_mode = health.execution_mode;
-                        return Ok(build_bootstrap_payload(active));
+                        return Ok(build_sanitized_session_view(
+                            active,
+                            auth_summary,
+                            authenticated,
+                            session_generation,
+                        ));
                     }
-                    Err(err) => {
-                        *guard = None;
-                        return Err(err);
-                    }
+                    return Err(SecurityError::new(
+                        "SESSION_REVOKED_OR_LOCKED",
+                        "Runtime state was cleared during health verification",
+                    ));
+                }
+                Err(err) => {
+                    inner.active = None;
+                    inner.runtime_instance_id = inner.runtime_instance_id.saturating_add(1);
+                    inner.latest_completed_probe_seq = inner.next_probe_seq;
+                    return Err(err);
                 }
             }
         }
@@ -150,18 +318,32 @@ impl Plane1RuntimeManager {
                     )
                 })?;
             let ext_hmac = std::env::var("OPCORBIT_PLANE1_EXTERNAL_HUMAN_CONFIRM_HMAC_SECRET").ok();
-            drop(guard);
-            return self.ensure_external_started(
+            return self.ensure_external_started_with_auth_summary(
                 &external_url,
                 &ext_session,
                 ext_hmac.as_deref(),
+                Duration::from_millis(HEALTH_PROBE_TIMEOUT_MS),
+                auth_summary,
+                authenticated,
+                session_generation,
             );
         }
 
+        let mut inner = self.state.lock().map_err(|_| {
+            SecurityError::new("RUNTIME_LOCK_POISONED", "Plane 1 runtime state lock poisoned")
+        })?;
+        self.assert_session_unlocked()?;
         let spawned = spawn_managed_plane1_server(data_dir)?;
-        let payload = build_bootstrap_payload(&spawned);
-        *guard = Some(spawned);
-        Ok(payload)
+        let view = build_sanitized_session_view(
+            &spawned,
+            auth_summary,
+            authenticated,
+            session_generation,
+        );
+        inner.active = Some(spawned);
+        inner.runtime_instance_id = inner.runtime_instance_id.saturating_add(1);
+        inner.latest_completed_probe_seq = inner.next_probe_seq;
+        Ok(view)
     }
 
     pub fn ensure_external_started(
@@ -169,7 +351,7 @@ impl Plane1RuntimeManager {
         external_url: &str,
         session_token_raw: &str,
         human_confirm_hmac_secret_raw: Option<&str>,
-    ) -> Result<Plane1BootstrapPayload, SecurityError> {
+    ) -> Result<SanitizedSessionView, SecurityError> {
         self.ensure_external_started_with_timeout(
             external_url,
             session_token_raw,
@@ -184,15 +366,34 @@ impl Plane1RuntimeManager {
         session_token_raw: &str,
         human_confirm_hmac_secret_raw: Option<&str>,
         probe_timeout: Duration,
-    ) -> Result<Plane1BootstrapPayload, SecurityError> {
-        let mut guard = self.state.lock().map_err(|_| {
-            SecurityError::new("RUNTIME_LOCK_POISONED", "Plane 1 runtime state lock poisoned")
-        })?;
+    ) -> Result<SanitizedSessionView, SecurityError> {
+        self.ensure_external_started_with_auth_summary(
+            external_url,
+            session_token_raw,
+            human_confirm_hmac_secret_raw,
+            probe_timeout,
+            None,
+            false,
+            0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ensure_external_started_with_auth_summary(
+        &self,
+        external_url: &str,
+        session_token_raw: &str,
+        human_confirm_hmac_secret_raw: Option<&str>,
+        probe_timeout: Duration,
+        auth_summary: Option<&PartitionAuthStatusSummary>,
+        authenticated: bool,
+        session_generation: u64,
+    ) -> Result<SanitizedSessionView, SecurityError> {
+        self.assert_session_unlocked()?;
 
         let trimmed_url = validate_loopback_runtime_url(external_url)?;
         let session_token = session_token_raw.trim().to_string();
         if session_token.len() < 12 {
-            *guard = None;
             return Err(SecurityError::new(
                 "INVALID_RUNTIME_SESSION_TOKEN",
                 "External Plane 1 session token is too short",
@@ -205,23 +406,43 @@ impl Plane1RuntimeManager {
             .unwrap_or_else(|| generate_csprng_secret("p1hcsec", 32).unwrap_or_default());
 
         if human_confirm_hmac_secret.is_empty() || human_confirm_hmac_secret == session_token {
-            *guard = None;
             return Err(SecurityError::new(
                 "INVALID_HUMAN_CONFIRM_SECRET",
                 "human_confirm_hmac_secret must be non-empty and strictly distinct from sessionToken",
             ));
         }
 
-        // Fail-closed loopback health gate: never cache or hand out bootstrap payload until
-        // GET /api/plane1/health returns HTTP 200 with valid JSON {"ok": true, ...}.
+        // Snapshot current instance ID BEFORE releasing lock so cold-start health probe NEVER
+        // blocks concurrent `lock_session_fail_closed()` / `shutdown()` AND a failed attach
+        // NEVER clears a newer concurrent attach!
+        let instance_before = {
+            let inner = self.state.lock().map_err(|_| {
+                SecurityError::new("RUNTIME_LOCK_POISONED", "Plane 1 runtime state lock poisoned")
+            })?;
+            inner.runtime_instance_id
+        };
+
+        // Fail-closed loopback health gate OUTSIDE `self.state` mutex:
         let health = match probe_loopback_runtime_health(&trimmed_url, &session_token, probe_timeout)
         {
             Ok(snapshot) => snapshot,
             Err(err) => {
-                *guard = None;
+                if let Ok(mut inner) = self.state.lock() {
+                    if inner.runtime_instance_id == instance_before {
+                        inner.active = None;
+                        inner.runtime_instance_id = inner.runtime_instance_id.saturating_add(1);
+                        inner.latest_completed_probe_seq = inner.next_probe_seq;
+                    }
+                }
                 return Err(err);
             }
         };
+
+        self.assert_session_unlocked()?;
+        let mut inner = self.state.lock().map_err(|_| {
+            SecurityError::new("RUNTIME_LOCK_POISONED", "Plane 1 runtime state lock poisoned")
+        })?;
+        self.assert_session_unlocked()?;
 
         let active = ActiveRuntime {
             api_base_url: trimmed_url,
@@ -231,14 +452,64 @@ impl Plane1RuntimeManager {
             child: None,
             runtime_pid: None,
         };
-        let payload = build_bootstrap_payload(&active);
-        *guard = Some(active);
-        Ok(payload)
+        let view = build_sanitized_session_view(
+            &active,
+            auth_summary,
+            authenticated,
+            session_generation,
+        );
+        inner.active = Some(active);
+        inner.runtime_instance_id = inner.runtime_instance_id.saturating_add(1);
+        inner.latest_completed_probe_seq = inner.next_probe_seq;
+        Ok(view)
+    }
+
+    /// Snapshots active loopback runtime credentials strictly inside Rust memory for C3 IPC gateway.
+    pub fn active_credentials(
+        &self,
+        bearer_assertion: Option<String>,
+    ) -> Result<ActiveRuntimeCredentials, SecurityError> {
+        self.assert_session_unlocked()?;
+        let inner = self.state.lock().map_err(|_| {
+            SecurityError::new("RUNTIME_LOCK_POISONED", "Plane 1 runtime state lock poisoned")
+        })?;
+        let active = inner.active.as_ref().ok_or_else(|| {
+            SecurityError::new(
+                "RUNTIME_NOT_STARTED",
+                "Plane 1 runtime server must be started via get_desktop_session_state before IPC calls",
+            )
+        })?;
+        Ok(ActiveRuntimeCredentials {
+            api_base_url: active.api_base_url.clone(),
+            session_token: active.session_token.clone(),
+            bearer_assertion,
+        })
     }
 
     /// Triggers an OS-level native blocking confirmation dialog outside WebView JS and,
-    /// ONLY if the human operator clicks confirm, mints a single-use 60s HMAC-SHA256
-    /// ticket bound to exact `(action, action_id, target, nonce, expiresAtMs)`.
+    /// ONLY if the human operator clicks confirm AND `post_verify_fn` confirms the session
+    /// generation is still active & unlocked, mints a single-use 60s HMAC-SHA256 ticket.
+    pub fn confirm_human_action_native_with_verify<V>(
+        &self,
+        action: &str,
+        action_id: &str,
+        summary: &str,
+        target: &str,
+        post_verify_fn: V,
+    ) -> Result<HumanConfirmTicketReceipt, SecurityError>
+    where
+        V: FnOnce() -> Result<(), SecurityError>,
+    {
+        self.confirm_human_action_with_prompt_and_verify(
+            action,
+            action_id,
+            summary,
+            target,
+            prompt_native_os_confirmation,
+            post_verify_fn,
+        )
+    }
+
     pub fn confirm_human_action_native(
         &self,
         action: &str,
@@ -246,15 +517,10 @@ impl Plane1RuntimeManager {
         summary: &str,
         target: &str,
     ) -> Result<HumanConfirmTicketReceipt, SecurityError> {
-        self.confirm_human_action_with_prompt(
-            action,
-            action_id,
-            summary,
-            target,
-            prompt_native_os_confirmation,
-        )
+        self.confirm_human_action_native_with_verify(action, action_id, summary, target, || Ok(()))
     }
 
+    #[cfg(test)]
     pub(crate) fn confirm_human_action_with_prompt<F>(
         &self,
         action: &str,
@@ -265,6 +531,29 @@ impl Plane1RuntimeManager {
     ) -> Result<HumanConfirmTicketReceipt, SecurityError>
     where
         F: FnOnce(&str, &str, &str, &str) -> Result<bool, SecurityError>,
+    {
+        self.confirm_human_action_with_prompt_and_verify(
+            action,
+            action_id,
+            summary,
+            target,
+            prompt_fn,
+            || Ok(()),
+        )
+    }
+
+    pub(crate) fn confirm_human_action_with_prompt_and_verify<F, V>(
+        &self,
+        action: &str,
+        action_id: &str,
+        summary: &str,
+        target: &str,
+        prompt_fn: F,
+        post_verify_fn: V,
+    ) -> Result<HumanConfirmTicketReceipt, SecurityError>
+    where
+        F: FnOnce(&str, &str, &str, &str) -> Result<bool, SecurityError>,
+        V: FnOnce() -> Result<(), SecurityError>,
     {
         let normalized_action = validate_confirm_action(action)?;
         let normalized_id = action_id.trim();
@@ -290,13 +579,14 @@ impl Plane1RuntimeManager {
             ));
         }
 
-        // Verify runtime is active & snapshot the out-of-band HMAC secret BEFORE blocking on OS dialog
+        // Verify runtime is unlocked, active & snapshot the out-of-band HMAC secret BEFORE blocking on OS dialog
         // (do NOT hold Mutex across the blocking native OS confirmation dialog).
+        self.assert_session_unlocked()?;
         let signing_secret = {
-            let guard = self.state.lock().map_err(|_| {
+            let inner = self.state.lock().map_err(|_| {
                 SecurityError::new("RUNTIME_LOCK_POISONED", "Plane 1 runtime state lock poisoned")
             })?;
-            let active = guard.as_ref().ok_or_else(|| {
+            let active = inner.active.as_ref().ok_or_else(|| {
                 SecurityError::new(
                     "RUNTIME_NOT_STARTED",
                     "Plane 1 runtime server must be bootstrapped before human confirmation",
@@ -317,6 +607,10 @@ impl Plane1RuntimeManager {
                 "Operator cancelled or did not confirm the native OS confirmation dialog",
             ));
         }
+
+        // P0-02: Re-verify runtime lock AND coordinator session_generation AFTER blocking dialog returns!
+        self.assert_session_unlocked()?;
+        post_verify_fn()?;
 
         let issued_at_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -344,8 +638,10 @@ impl Plane1RuntimeManager {
     }
 
     pub fn shutdown(&self) {
-        if let Ok(mut guard) = self.state.lock() {
-            if let Some(mut active) = guard.take() {
+        if let Ok(mut inner) = self.state.lock() {
+            inner.runtime_instance_id = inner.runtime_instance_id.saturating_add(1);
+            inner.latest_completed_probe_seq = inner.next_probe_seq;
+            if let Some(mut active) = inner.active.take() {
                 if let Some(mut child) = active.child.take() {
                     kill_and_wait_child(&mut child);
                 }
@@ -360,20 +656,54 @@ impl Drop for Plane1RuntimeManager {
     }
 }
 
-fn build_bootstrap_payload(active: &ActiveRuntime) -> Plane1BootstrapPayload {
-    Plane1BootstrapPayload {
-        api_base_url: active.api_base_url.clone(),
-        session_token: active.session_token.clone(),
+fn build_sanitized_session_view(
+    active: &ActiveRuntime,
+    auth_summary: Option<&PartitionAuthStatusSummary>,
+    authenticated: bool,
+    session_generation: u64,
+) -> SanitizedSessionView {
+    let pending_revoke_locked = auth_summary
+        .map(|s| s.pending_revoke_locked)
+        .unwrap_or(false);
+    let clean_exit_state = auth_summary
+        .map(|s| s.clean_exit_status.as_str().to_string())
+        .unwrap_or_else(|| "missing".to_string());
+    let dirty_or_corrupted = matches!(clean_exit_state.as_str(), "dirty" | "corrupted");
+    let locked = pending_revoke_locked || (!authenticated && dirty_or_corrupted);
+    let effective_authenticated = authenticated && !locked;
+    let lock_reason = if locked {
+        auth_summary.and_then(|s| s.lock_reason.clone())
+    } else {
+        None
+    };
+
+    SanitizedSessionView {
+        connected: effective_authenticated,
+        runtime_connected: true,
+        authenticated: effective_authenticated,
+        locked,
+        lock_reason,
+        session_generation,
+        issuer_fingerprint: auth_summary.map(|s| s.issuer_fingerprint.clone()),
+        principal_summary: if effective_authenticated {
+            auth_summary.and_then(|s| s.principal_summary.clone())
+        } else {
+            None
+        },
         execution_mode: active.execution_mode.clone(),
-        browser_target_url: format!(
+        transport_mode: "tauri_ipc_zero_credential".to_string(),
+        api_base_url: Some(active.api_base_url.clone()),
+        browser_target_url: Some(format!(
             "{}/__local-browser-target?tag=desktop-live",
             active.api_base_url
-        ),
+        )),
         runtime_pid: active.runtime_pid,
         allowed_origins: PLANE1_ALLOWED_ORIGINS
             .iter()
             .map(|s| (*s).to_string())
             .collect(),
+        clean_exit_state,
+        pending_revoke_locked,
     }
 }
 
@@ -381,16 +711,14 @@ pub fn validate_confirm_action(action: &str) -> Result<&'static str, SecurityErr
     match action.trim() {
         "browser_irreversible" => Ok("browser_irreversible"),
         "pr_merge" => Ok("pr_merge"),
-        other => Err(SecurityError::new(
+        _ => Err(SecurityError::new(
             "INVALID_CONFIRM_ACTION",
-            format!(
-                "Unsupported high-risk action '{}' (allowed: browser_irreversible, pr_merge)",
-                other
-            ),
+            "Unsupported high-risk action (allowed: browser_irreversible, pr_merge)",
         )),
     }
 }
 
+/// Validates loopback runtime origin strictly without echoing raw untrusted URL strings (P2-04).
 pub fn parse_loopback_runtime_addr(raw: &str) -> Result<(String, u16), SecurityError> {
     let trimmed = raw.trim();
     if trimmed.is_empty()
@@ -398,22 +726,18 @@ pub fn parse_loopback_runtime_addr(raw: &str) -> Result<(String, u16), SecurityE
         || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
     {
         return Err(SecurityError::new(
-            "INVALID_RUNTIME_ORIGIN",
-            format!(
-                "Plane 1 runtime URL '{}' must bind loopback http://127.0.0.1:<port> or http://localhost:<port>",
-                trimmed
-            ),
+            "RUNTIME_INVALID_LOOPBACK_URL",
+            "Plane 1 runtime URL must bind loopback http://127.0.0.1:<port> or http://localhost:<port>",
         ));
     }
 
     let without_slash = trimmed.strip_suffix('/').unwrap_or(trimmed);
-    if without_slash.len() < 7 || !without_slash[..7].eq_ignore_ascii_case("http://") {
+    // P2-E: Check raw ASCII bytes before slicing so multi-byte UTF-8 inputs (e.g. "本机地址") NEVER panic!
+    let raw_bytes = without_slash.as_bytes();
+    if raw_bytes.len() < 7 || !raw_bytes[..7].eq_ignore_ascii_case(b"http://") {
         return Err(SecurityError::new(
-            "INVALID_RUNTIME_ORIGIN",
-            format!(
-                "Plane 1 runtime URL '{}' must bind loopback http://127.0.0.1:<port> or http://localhost:<port>",
-                trimmed
-            ),
+            "RUNTIME_INVALID_LOOPBACK_URL",
+            "Plane 1 runtime URL must bind loopback http://127.0.0.1:<port> or http://localhost:<port>",
         ));
     }
 
@@ -424,21 +748,15 @@ pub fn parse_loopback_runtime_addr(raw: &str) -> Result<(String, u16), SecurityE
         || authority.contains('@')
     {
         return Err(SecurityError::new(
-            "INVALID_RUNTIME_ORIGIN",
-            format!(
-                "Plane 1 runtime URL '{}' must not include credentials, paths, query, or fragment",
-                trimmed
-            ),
+            "RUNTIME_INVALID_LOOPBACK_URL",
+            "Plane 1 runtime URL must not include credentials, paths, query, or fragment",
         ));
     }
 
     let (host_raw, port_str) = authority.split_once(':').ok_or_else(|| {
         SecurityError::new(
-            "INVALID_RUNTIME_ORIGIN",
-            format!(
-                "Plane 1 runtime URL '{}' must bind loopback http://127.0.0.1:<port> or http://localhost:<port>",
-                trimmed
-            ),
+            "RUNTIME_INVALID_LOOPBACK_URL",
+            "Plane 1 runtime URL must specify an explicit loopback port",
         )
     })?;
 
@@ -448,29 +766,26 @@ pub fn parse_loopback_runtime_addr(raw: &str) -> Result<(String, u16), SecurityE
         "localhost".to_string()
     } else {
         return Err(SecurityError::new(
-            "INVALID_RUNTIME_ORIGIN",
-            format!(
-                "Plane 1 runtime URL '{}' must bind loopback http://127.0.0.1:<port> or http://localhost:<port>",
-                trimmed
-            ),
+            "RUNTIME_INVALID_LOOPBACK_URL",
+            "Plane 1 runtime URL host must be 127.0.0.1 or localhost",
         ));
     };
 
     if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
         return Err(SecurityError::new(
-            "INVALID_RUNTIME_ORIGIN",
-            format!("Invalid loopback port in Plane 1 runtime URL '{}'", trimmed),
+            "RUNTIME_INVALID_LOOPBACK_URL",
+            "Plane 1 runtime URL contains an invalid loopback port",
         ));
     }
     let port: u16 = port_str.parse().map_err(|_| {
         SecurityError::new(
-            "INVALID_RUNTIME_ORIGIN",
-            format!("Invalid loopback port in Plane 1 runtime URL '{}'", trimmed),
+            "RUNTIME_INVALID_LOOPBACK_URL",
+            "Plane 1 runtime URL contains an out-of-range loopback port",
         )
     })?;
     if port == 0 {
         return Err(SecurityError::new(
-            "INVALID_RUNTIME_ORIGIN",
+            "RUNTIME_INVALID_LOOPBACK_URL",
             "Plane 1 runtime URL port must be >= 1",
         ));
     }
@@ -480,55 +795,6 @@ pub fn parse_loopback_runtime_addr(raw: &str) -> Result<(String, u16), SecurityE
 pub fn validate_loopback_runtime_url(raw: &str) -> Result<String, SecurityError> {
     let (host, port) = parse_loopback_runtime_addr(raw)?;
     Ok(format!("http://{}:{}", host, port))
-}
-
-fn decode_chunked_body(raw: &[u8]) -> Result<Vec<u8>, SecurityError> {
-    let mut out = Vec::new();
-    let mut cursor = 0usize;
-    while cursor < raw.len() {
-        let Some(rel_end) = raw[cursor..].windows(2).position(|w| w == b"\r\n") else {
-            return Err(SecurityError::new(
-                "RUNTIME_MALFORMED_HEALTH_PAYLOAD",
-                "Malformed chunked transfer encoding in Plane 1 health response",
-            ));
-        };
-        let size_line = std::str::from_utf8(&raw[cursor..cursor + rel_end]).map_err(|_| {
-            SecurityError::new(
-                "RUNTIME_MALFORMED_HEALTH_PAYLOAD",
-                "Invalid UTF-8 chunk size header in Plane 1 health response",
-            )
-        })?;
-        let size_hex = size_line.split(';').next().unwrap_or("").trim();
-        let chunk_len = usize::from_str_radix(size_hex, 16).map_err(|_| {
-            SecurityError::new(
-                "RUNTIME_MALFORMED_HEALTH_PAYLOAD",
-                "Invalid hex chunk length in Plane 1 health response",
-            )
-        })?;
-        cursor += rel_end + 2;
-        if chunk_len == 0 {
-            return Ok(out);
-        }
-        if cursor.saturating_add(chunk_len + 2) > raw.len() {
-            return Err(SecurityError::new(
-                "RUNTIME_MALFORMED_HEALTH_PAYLOAD",
-                "Truncated chunk body in Plane 1 health response",
-            ));
-        }
-        out.extend_from_slice(&raw[cursor..cursor + chunk_len]);
-        cursor += chunk_len;
-        if &raw[cursor..cursor + 2] != b"\r\n" {
-            return Err(SecurityError::new(
-                "RUNTIME_MALFORMED_HEALTH_PAYLOAD",
-                "Missing CRLF chunk terminator in Plane 1 health response",
-            ));
-        }
-        cursor += 2;
-    }
-    Err(SecurityError::new(
-        "RUNTIME_MALFORMED_HEALTH_PAYLOAD",
-        "Unterminated chunked Plane 1 health response",
-    ))
 }
 
 fn validate_health_execution_mode(raw: Option<&serde_json::Value>) -> Result<String, SecurityError> {
@@ -542,35 +808,27 @@ fn validate_health_execution_mode(raw: Option<&serde_json::Value>) -> Result<Str
         {
             Ok(mode.clone())
         }
-        Some(other) => Err(SecurityError::new(
+        Some(_) => Err(SecurityError::new(
             "RUNTIME_MALFORMED_HEALTH_PAYLOAD",
-            format!(
-                "Plane 1 health payload contains invalid executionMode: {}",
-                other
-            ),
+            "Plane 1 health payload contains invalid executionMode",
         )),
     }
 }
 
 /// Zero-dependency loopback-only HTTP/1.1 health probe (`GET /api/plane1/health`).
-/// Connects directly to `127.0.0.1:<port>` (immune to DNS rebinding) and fails closed on
-/// unreachable port, non-200 status (e.g. HTTP 503), or malformed/non-ready JSON payload.
+/// Uses the shared bounded HTTP framing parser (P1-04) and emits sanitized diagnostics only (P2-04).
 pub fn probe_loopback_runtime_health(
     base_url: &str,
     session_token: &str,
     timeout: Duration,
 ) -> Result<RuntimeHealthSnapshot, SecurityError> {
     let (host, port) = parse_loopback_runtime_addr(base_url)?;
-    let normalized_url = format!("http://{}:{}", host, port);
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
 
-    let mut stream = TcpStream::connect_timeout(&addr, timeout).map_err(|err| {
+    let mut stream = TcpStream::connect_timeout(&addr, timeout).map_err(|_| {
         SecurityError::new(
             "RUNTIME_UNREACHABLE",
-            format!(
-                "Plane 1 loopback runtime at {} is unreachable: {}",
-                normalized_url, err
-            ),
+            "Plane 1 loopback runtime is unreachable",
         )
     })?;
     let _ = stream.set_read_timeout(Some(timeout));
@@ -582,119 +840,57 @@ pub fn probe_loopback_runtime_health(
         port,
         session_token.trim()
     );
-    stream.write_all(req.as_bytes()).map_err(|err| {
+    stream.write_all(req.as_bytes()).map_err(|_| {
         SecurityError::new(
             "RUNTIME_UNREACHABLE",
-            format!(
-                "Failed to write health probe request to {}: {}",
-                normalized_url, err
-            ),
+            "Failed to write health probe request to loopback runtime",
         )
     })?;
     let _ = stream.flush();
 
     let mut raw = Vec::new();
     let mut limited = stream.take((HEALTH_PROBE_MAX_BYTES + 1) as u64);
-    limited.read_to_end(&mut raw).map_err(|err| {
+    limited.read_to_end(&mut raw).map_err(|_| {
         SecurityError::new(
             "RUNTIME_UNREACHABLE",
-            format!(
-                "Failed to read health probe response from {}: {}",
-                normalized_url, err
-            ),
+            "Failed to read health probe response from loopback runtime",
         )
     })?;
     if raw.is_empty() {
         return Err(SecurityError::new(
             "RUNTIME_MALFORMED_HEALTH_PAYLOAD",
-            format!(
-                "Plane 1 health endpoint at {} closed connection with empty response",
-                normalized_url
-            ),
+            "Plane 1 health endpoint closed connection with empty response",
         ));
     }
     if raw.len() > HEALTH_PROBE_MAX_BYTES {
         return Err(SecurityError::new(
             "RUNTIME_MALFORMED_HEALTH_PAYLOAD",
-            format!(
-                "Plane 1 health response at {} exceeded {} bytes safety cap",
-                normalized_url, HEALTH_PROBE_MAX_BYTES
-            ),
+            "Plane 1 health response exceeded safety byte cap",
         ));
     }
 
-    let (header_bytes, body_raw) =
-        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
-            (&raw[..pos], &raw[pos + 4..])
-        } else if let Some(pos) = raw.windows(2).position(|w| w == b"\n\n") {
-            (&raw[..pos], &raw[pos + 2..])
-        } else {
-            return Err(SecurityError::new(
-                "RUNTIME_MALFORMED_HEALTH_PAYLOAD",
-                format!(
-                    "Plane 1 health response from {} missing HTTP header separator",
-                    normalized_url
-                ),
-            ));
-        };
-
-    let header_text = std::str::from_utf8(header_bytes).map_err(|_| {
-        SecurityError::new(
-            "RUNTIME_MALFORMED_HEALTH_PAYLOAD",
-            "Plane 1 health response headers are not valid UTF-8",
-        )
-    })?;
-    let mut lines = header_text.lines();
-    let status_line = lines.next().unwrap_or("");
-    let mut status_parts = status_line.split_whitespace();
-    let http_ver = status_parts.next().unwrap_or("");
-    let status_code: u16 = status_parts
-        .next()
-        .and_then(|code| code.parse::<u16>().ok())
-        .ok_or_else(|| {
+    let parsed_http =
+        parse_bounded_http_response(&raw, HEALTH_PROBE_MAX_BYTES, false).map_err(|_| {
             SecurityError::new(
                 "RUNTIME_MALFORMED_HEALTH_PAYLOAD",
-                format!("Malformed HTTP status line '{}'", status_line),
+                "Plane 1 health response failed bounded HTTP framing validation",
             )
         })?;
-    if !http_ver.starts_with("HTTP/1.") {
-        return Err(SecurityError::new(
-            "RUNTIME_MALFORMED_HEALTH_PAYLOAD",
-            format!("Unsupported HTTP version in health response '{}'", http_ver),
-        ));
-    }
-    if status_code != 200 {
+
+    if parsed_http.status != 200 {
         return Err(SecurityError::new(
             "RUNTIME_UNHEALTHY",
             format!(
-                "Plane 1 health endpoint at {} returned HTTP {} (fail-closed)",
-                normalized_url, status_code
+                "Plane 1 health endpoint returned HTTP {} (fail-closed)",
+                parsed_http.status
             ),
         ));
     }
 
-    let is_chunked = lines.any(|line| {
-        line.split_once(':')
-            .map(|(k, v)| {
-                k.trim().eq_ignore_ascii_case("transfer-encoding")
-                    && v.to_ascii_lowercase().contains("chunked")
-            })
-            .unwrap_or(false)
-    });
-
-    let decoded_body: Vec<u8> = if is_chunked {
-        decode_chunked_body(body_raw)?
-    } else {
-        body_raw.to_vec()
-    };
-
-    let parsed: serde_json::Value = serde_json::from_slice(&decoded_body).map_err(|err| {
+    let parsed: serde_json::Value = serde_json::from_slice(&parsed_http.body).map_err(|_| {
         SecurityError::new(
             "RUNTIME_MALFORMED_HEALTH_PAYLOAD",
-            format!(
-                "Plane 1 health endpoint at {} returned invalid JSON: {}",
-                normalized_url, err
-            ),
+            "Plane 1 health endpoint returned invalid JSON payload",
         )
     })?;
     let obj = parsed.as_object().ok_or_else(|| {
@@ -1237,7 +1433,7 @@ mod tests {
     }
 
     #[test]
-    fn test_bootstrap_payload_never_exposes_hmac_secret() {
+    fn test_sanitized_session_view_never_exposes_session_token_or_hmac_secret() {
         let active = ActiveRuntime {
             api_base_url: "http://127.0.0.1:49152".to_string(),
             session_token: "p1tok_session_secret_value_0000000000000000000000".to_string(),
@@ -1247,14 +1443,27 @@ mod tests {
             child: None,
             runtime_pid: Some(4242),
         };
-        let payload = build_bootstrap_payload(&active);
-        let serialized = serde_json::to_string(&payload).expect("serialize bootstrap");
-        assert!(serialized.contains(&active.session_token));
+        let view = build_sanitized_session_view(&active, None, false, 0);
+        let serialized = serde_json::to_string(&view).expect("serialize sanitized view");
+        assert!(
+            !serialized.contains(&active.session_token),
+            "C3 violation: plaintext session_token MUST NEVER appear in SanitizedSessionView"
+        );
+        assert!(
+            !serialized.contains("session_token"),
+            "C3 violation: session_token field MUST NOT exist in SanitizedSessionView"
+        );
         assert!(
             !serialized.contains(&active.human_confirm_hmac_secret),
-            "human_confirm_hmac_secret MUST NEVER appear in get_plane1_bootstrap payload"
+            "human_confirm_hmac_secret MUST NEVER appear in SanitizedSessionView"
         );
         assert!(!serialized.contains("human_confirm"));
+        assert_eq!(view.transport_mode, "tauri_ipc_zero_credential");
+        // P0-01: Without verified auth summary, runtime_connected may be true but authenticated MUST be false!
+        assert!(view.runtime_connected);
+        assert!(!view.authenticated);
+        assert!(!view.connected);
+        assert_eq!(view.clean_exit_state, "missing");
     }
 
     #[test]
@@ -1262,8 +1471,8 @@ mod tests {
         let mgr = Plane1RuntimeManager::new();
         let test_secret = "p1hcsec_unit_test_hmac_secret_11112222333344445555666677778888";
         {
-            let mut guard = mgr.state.lock().expect("lock");
-            *guard = Some(ActiveRuntime {
+            let mut inner = mgr.state.lock().expect("lock");
+            inner.active = Some(ActiveRuntime {
                 api_base_url: "http://127.0.0.1:49153".to_string(),
                 session_token: "p1tok_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
                 human_confirm_hmac_secret: test_secret.to_string(),
@@ -1271,6 +1480,7 @@ mod tests {
                 child: None,
                 runtime_pid: None,
             });
+            inner.runtime_instance_id += 1;
         }
 
         // 1. Operator cancels native OS dialog -> rejected with HUMAN_CONFIRMATION_DECLINED
@@ -1332,6 +1542,25 @@ mod tests {
         let signing_input = format!("{}.{}.{}", parts[0], parts[1], parts[2]);
         let expected_sig = hmac_sha256_hex(test_secret.as_bytes(), signing_input.as_bytes());
         assert_eq!(parts[3], expected_sig);
+
+        // 4. Locked session fails closed BEFORE running OS dialog or returning credentials
+        mgr.lock_session_fail_closed("pending_revoke_active");
+        assert_eq!(
+            mgr.active_credentials(None).unwrap_err().code,
+            "SESSION_REVOKED_OR_LOCKED"
+        );
+        assert_eq!(
+            mgr.confirm_human_action_with_prompt(
+                "browser_irreversible",
+                "act_locked_1",
+                "Blocked when locked",
+                "http://127.0.0.1:49153/page3",
+                |_a, _id, _s, _t| panic!("OS prompt must not run when session is locked"),
+            )
+            .unwrap_err()
+            .code,
+            "SESSION_REVOKED_OR_LOCKED"
+        );
     }
 
     #[test]
@@ -1353,6 +1582,9 @@ mod tests {
             "http://127.0.0.1:19631"
         );
         for bad in [
+            "本机地址",
+            "中文://127.0.0.1:3000",
+            "🚀http://127.0.0.1:3000",
             "http://127.0.0.1:0",
             "http://localhost:0",
             "http://127.0.0.1:+19630",
@@ -1367,10 +1599,12 @@ mod tests {
             "http://[::1]:19630",
             "http://0.0.0.0:19630",
         ] {
+            let err = validate_loopback_runtime_url(bad)
+                .expect_err("expected loopback rejection");
+            assert_eq!(err.code, "RUNTIME_INVALID_LOOPBACK_URL");
             assert!(
-                validate_loopback_runtime_url(bad).is_err(),
-                "expected loopback rejection for '{}'",
-                bad
+                !err.message.contains(bad) && !err.message.contains("evil.example.com") && !err.message.contains("pass"),
+                "P2-04: URL validation error must not echo raw untrusted URL input"
             );
         }
     }
@@ -1453,13 +1687,24 @@ mod tests {
         let handle = thread::spawn(move || {
             for response in responses {
                 if let Ok((mut stream, _)) = listener.accept() {
-                    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
-                    let mut buf = [0u8; 4096];
-                    let n = stream.read(&mut buf).unwrap_or(0);
-                    let req_text = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                    let mut req_buf = Vec::with_capacity(1024);
+                    let mut chunk = [0u8; 1024];
+                    while !req_buf.windows(4).any(|w| w == b"\r\n\r\n") && req_buf.len() < 16_384 {
+                        match stream.read(&mut chunk) {
+                            Ok(0) => break,
+                            Ok(n) => req_buf.extend_from_slice(&chunk[..n]),
+                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                            Err(_) => break,
+                        }
+                    }
+                    let req_text = String::from_utf8_lossy(&req_buf).to_string();
                     let _ = req_tx.send(req_text);
                     let _ = stream.write_all(response.as_bytes());
                     let _ = stream.flush();
+                    let _ = stream.shutdown(std::net::Shutdown::Write);
                 }
             }
         });
@@ -1483,7 +1728,7 @@ mod tests {
             )
             .expect_err("unreachable port must fail closed");
         assert_eq!(unreachable_err.code, "RUNTIME_UNREACHABLE");
-        assert!(mgr.state.lock().expect("lock").is_none());
+        assert!(mgr.state.lock().expect("lock").active.is_none());
 
         // Confirmation must also fail closed when runtime never started
         let confirm_err = mgr
@@ -1499,7 +1744,7 @@ mod tests {
 
         // 2. HTTP 503 Service Unavailable -> RUNTIME_UNHEALTHY, state stays None
         let (port_503, rx_503, h_503) = spawn_scripted_http_server(vec![
-            "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: 31\r\nConnection: close\r\n\r\n{\"ok\":false,\"code\":\"DEGRADED\"}"
+            "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: 30\r\nConnection: close\r\n\r\n{\"ok\":false,\"code\":\"DEGRADED\"}"
                 .to_string(),
         ]);
         let err_503 = mgr
@@ -1512,17 +1757,22 @@ mod tests {
             .expect_err("HTTP 503 must fail closed");
         assert_eq!(err_503.code, "RUNTIME_UNHEALTHY");
         assert!(err_503.message.contains("503"));
-        assert!(mgr.state.lock().expect("lock").is_none());
+        assert!(mgr.state.lock().expect("lock").active.is_none());
         let seen_req = rx_503.recv_timeout(Duration::from_secs(1)).expect("req");
         assert!(seen_req.starts_with("GET /api/plane1/health HTTP/1.1"));
         assert!(seen_req.contains(&format!("x-opcorbit-session-token: {}", token)));
         h_503.join().expect("join 503 server");
 
-        // 3. Malformed payloads (non-JSON, ok=false, invalid executionMode) -> RUNTIME_MALFORMED_HEALTH_PAYLOAD
+        // 3. Malformed payloads (non-JSON, ok=false, invalid executionMode, short Content-Length,
+        //    incomplete chunked zero-terminator, and secret-bearing status line) -> RUNTIME_MALFORMED_HEALTH_PAYLOAD
+        //    with ZERO raw upstream text echoed (P1-04 + P2-04)!
         let malformed_bodies = [
             "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 18\r\nConnection: close\r\n\r\n<html>broken</html>".to_string(),
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 12\r\nConnection: close\r\n\r\n{\"ok\":false}".to_string(),
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 48\r\nConnection: close\r\n\r\n{\"ok\":true,\"executionMode\":\"untrusted_override\"}".to_string(),
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 55\r\nConnection: close\r\n\r\n{\"ok\":true,\"executionMode\":\"SECRET_UNTRUSTED_OVERRIDE\"}".to_string(),
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 99\r\nConnection: close\r\n\r\n{\"ok\":true}".to_string(),
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\nb\r\n{\"ok\":true}\r\n0\r\n".to_string(),
+            "SECRET_PROTO_LEAK 200 OK\r\nContent-Length: 11\r\n\r\n{\"ok\":true}".to_string(),
         ];
         for resp in malformed_bodies {
             let (port_bad, _rx, handle) = spawn_scripted_http_server(vec![resp]);
@@ -1535,7 +1785,9 @@ mod tests {
                 )
                 .expect_err("malformed health payload must fail closed");
             assert_eq!(err.code, "RUNTIME_MALFORMED_HEALTH_PAYLOAD");
-            assert!(mgr.state.lock().expect("lock").is_none());
+            assert!(!err.message.contains("SECRET_UNTRUSTED_OVERRIDE"));
+            assert!(!err.message.contains("SECRET_PROTO_LEAK"));
+            assert!(mgr.state.lock().expect("lock").active.is_none());
             handle.join().expect("join malformed server");
         }
     }
@@ -1575,10 +1827,13 @@ mod tests {
                 Duration::from_millis(1000),
             )
             .expect("initial external start should succeed");
-        assert_eq!(initial.api_base_url, format!("http://localhost:{}", port));
-        assert_eq!(initial.session_token, token);
+        assert_eq!(
+            initial.api_base_url.as_deref(),
+            Some(format!("http://localhost:{}", port).as_str())
+        );
         assert_eq!(initial.execution_mode, "byos_internal_self_use");
         let serialized = serde_json::to_string(&initial).expect("serialize");
+        assert!(!serialized.contains(token));
         assert!(!serialized.contains(hmac));
         let first_req = rx.recv_timeout(Duration::from_secs(1)).expect("first req");
         assert!(first_req.contains(&format!("x-opcorbit-session-token: {}", token)));
@@ -1587,10 +1842,14 @@ mod tests {
         let reused = mgr
             .ensure_started(tmp.path())
             .expect("healthy cached external runtime reuse via ensure_started should succeed");
-        assert_eq!(reused.api_base_url, format!("http://localhost:{}", port));
-        assert_eq!(reused.session_token, token);
+        assert_eq!(
+            reused.api_base_url.as_deref(),
+            Some(format!("http://localhost:{}", port).as_str())
+        );
         assert_eq!(reused.execution_mode, "byok");
-        assert!(!serde_json::to_string(&reused).expect("serialize").contains(hmac));
+        let reused_json = serde_json::to_string(&reused).expect("serialize");
+        assert!(!reused_json.contains(token));
+        assert!(!reused_json.contains(hmac));
         let second_req = rx.recv_timeout(Duration::from_secs(1)).expect("second req");
         assert!(second_req.starts_with("GET /api/plane1/health HTTP/1.1"));
         assert!(second_req.contains(&format!("x-opcorbit-session-token: {}", token)));
@@ -1600,7 +1859,7 @@ mod tests {
             .ensure_started(tmp.path())
             .expect_err("cached external runtime returning 503 must fail closed");
         assert_eq!(err_503.code, "RUNTIME_UNHEALTHY");
-        assert!(mgr.state.lock().expect("lock").is_none());
+        assert!(mgr.state.lock().expect("lock").active.is_none());
         let third_req = rx.recv_timeout(Duration::from_secs(1)).expect("third req");
         assert!(third_req.starts_with("GET /api/plane1/health HTTP/1.1"));
         handle.join().expect("join ready/reuse/503 server");
@@ -1626,6 +1885,6 @@ mod tests {
             .ensure_started(tmp.path())
             .expect_err("cached external runtime on closed port must fail closed");
         assert_eq!(err_closed.code, "RUNTIME_UNREACHABLE");
-        assert!(mgr.state.lock().expect("lock").is_none());
+        assert!(mgr.state.lock().expect("lock").active.is_none());
     }
 }

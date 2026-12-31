@@ -11,13 +11,36 @@ use std::os::unix::fs::OpenOptionsExt;
 const MACOS_O_NOFOLLOW: i32 = 0x0100;
 
 pub const APP_IDENTIFIER: &str = "com.opcorbit.harness.desktop";
-pub const ALLOWED_WINDOWS: &[&str] = &["main"];
+pub const MAIN_CAPABILITY_ID: &str = "opcorbit-minimal-main";
+pub const QUICK_CAPTURE_CAPABILITY_ID: &str = "opcorbit-quick-capture";
+pub const ALLOWED_WINDOWS: &[&str] = &["main", "quick-capture"];
+pub const MAIN_WINDOW_ALLOWED_COMMANDS: &[&str] = &[
+    "save_verified_artifact",
+    "reopen_and_verify_artifact",
+    "inspect_capabilities",
+    "get_desktop_session_state",
+    "desktop_api_fetch",
+    "desktop_api_sse_open",
+    "desktop_api_sse_close",
+    "confirm_human_action",
+    "open_native_auth_sheet",
+];
+pub const QUICK_CAPTURE_WINDOW_ALLOWED_COMMANDS: &[&str] = &[
+    "submit_quick_draft",
+    "hide_quick_capture",
+];
 pub const ALLOWED_COMMANDS: &[&str] = &[
     "save_verified_artifact",
     "reopen_and_verify_artifact",
     "inspect_capabilities",
-    "get_plane1_bootstrap",
+    "get_desktop_session_state",
+    "desktop_api_fetch",
+    "desktop_api_sse_open",
+    "desktop_api_sse_close",
     "confirm_human_action",
+    "open_native_auth_sheet",
+    "submit_quick_draft",
+    "hide_quick_capture",
 ];
 pub const ALLOWED_EXTENSIONS: &[&str] = &["md", "txt", "json", "html", "csv"];
 pub const BINDINGS_SUBDIR: &str = ".f04-bindings";
@@ -92,14 +115,23 @@ pub struct BlockedCapabilityItem {
     pub rationale: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowCommandMatrixEntry {
+    pub window: String,
+    pub capability_id: String,
+    pub allowed_commands: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CapabilityAuditReport {
     pub app_identifier: String,
     pub capability_id: String,
+    pub capability_ids: Vec<String>,
     pub caller_window: String,
     pub caller_origin: String,
     pub allowed_windows: Vec<String>,
     pub allowed_commands: Vec<String>,
+    pub window_command_matrix: Vec<WindowCommandMatrixEntry>,
     pub blocked_capabilities: Vec<BlockedCapabilityItem>,
     pub sandbox_exports_dir: String,
     pub csp_policy: String,
@@ -364,6 +396,20 @@ pub fn validate_caller_context(
     Ok((label.to_string(), url.trim().to_string()))
 }
 
+pub fn allowed_commands_for_window(label: &str) -> Result<&'static [&'static str], SecurityError> {
+    match label {
+        "main" => Ok(MAIN_WINDOW_ALLOWED_COMMANDS),
+        "quick-capture" => Ok(QUICK_CAPTURE_WINDOW_ALLOWED_COMMANDS),
+        _ => Err(SecurityError::new(
+            "UNAUTHORIZED_WINDOW",
+            format!(
+                "Window '{}' is not in F05/ADR-5 minimal allowlist ({:?})",
+                label, ALLOWED_WINDOWS
+            ),
+        )),
+    }
+}
+
 pub fn validate_command_allowed(command_name: &str) -> Result<(), SecurityError> {
     if ALLOWED_COMMANDS.contains(&command_name) {
         Ok(())
@@ -371,11 +417,39 @@ pub fn validate_command_allowed(command_name: &str) -> Result<(), SecurityError>
         Err(SecurityError::new(
             "UNAUTHORIZED_COMMAND",
             format!(
-                "Command '{}' is rejected by F05 minimal command allowlist",
+                "Command '{}' is rejected by F05/ADR-5 minimal command allowlist",
                 command_name
             ),
         ))
     }
+}
+
+/// 2D Window-Command Authorization Matrix (ADR-5 / §3.4):
+/// Enforces exact `(window.label, origin, command_name)` triple on every `#[tauri::command]`.
+/// - `main`: strictly the 9 main-window commands
+/// - `quick-capture`: strictly `submit_quick_draft` and `hide_quick_capture`
+/// - Rejects cross-window privilege escalation (`UNAUTHORIZED_WINDOW_COMMAND`), unknown commands
+///   (`UNAUTHORIZED_COMMAND`), unlisted windows (`UNAUTHORIZED_WINDOW`), and untrusted origins (`UNAUTHORIZED_ORIGIN`).
+pub fn validate_caller_context_for_command(
+    label: &str,
+    url: &str,
+    command_name: &str,
+    allow_dev_loopback: bool,
+) -> Result<(String, String), SecurityError> {
+    validate_window_label(label)?;
+    validate_origin_url(url, allow_dev_loopback)?;
+    validate_command_allowed(command_name)?;
+    let window_cmds = allowed_commands_for_window(label)?;
+    if !window_cmds.contains(&command_name) {
+        return Err(SecurityError::new(
+            "UNAUTHORIZED_WINDOW_COMMAND",
+            format!(
+                "Window '{}' is forbidden from invoking command '{}' under ADR-5 2D authorization matrix",
+                label, command_name
+            ),
+        ));
+    }
+    Ok((label.to_string(), url.trim().to_string()))
 }
 
 pub fn validate_safe_filename(filename: &str) -> Result<String, SecurityError> {
@@ -1032,17 +1106,47 @@ pub fn inspect_capabilities_manifest(
     caller_origin: &str,
     allow_dev_loopback: bool,
 ) -> Result<CapabilityAuditReport, SecurityError> {
-    validate_window_label(caller_window)?;
-    validate_origin_url(caller_origin, allow_dev_loopback)?;
+    validate_caller_context_for_command(
+        caller_window,
+        caller_origin,
+        "inspect_capabilities",
+        allow_dev_loopback,
+    )?;
     let canonical_dir = ensure_safe_exports_dir(exports_dir)?;
+    let caller_allowed_commands = allowed_commands_for_window(caller_window)?;
 
     Ok(CapabilityAuditReport {
         app_identifier: APP_IDENTIFIER.to_string(),
-        capability_id: "opcorbit-minimal-main".to_string(),
+        capability_id: MAIN_CAPABILITY_ID.to_string(),
+        capability_ids: vec![
+            MAIN_CAPABILITY_ID.to_string(),
+            QUICK_CAPTURE_CAPABILITY_ID.to_string(),
+        ],
         caller_window: caller_window.to_string(),
         caller_origin: caller_origin.to_string(),
         allowed_windows: ALLOWED_WINDOWS.iter().map(|s| (*s).to_string()).collect(),
-        allowed_commands: ALLOWED_COMMANDS.iter().map(|s| (*s).to_string()).collect(),
+        allowed_commands: caller_allowed_commands
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect(),
+        window_command_matrix: vec![
+            WindowCommandMatrixEntry {
+                window: "main".to_string(),
+                capability_id: MAIN_CAPABILITY_ID.to_string(),
+                allowed_commands: MAIN_WINDOW_ALLOWED_COMMANDS
+                    .iter()
+                    .map(|s| (*s).to_string())
+                    .collect(),
+            },
+            WindowCommandMatrixEntry {
+                window: "quick-capture".to_string(),
+                capability_id: QUICK_CAPTURE_CAPABILITY_ID.to_string(),
+                allowed_commands: QUICK_CAPTURE_WINDOW_ALLOWED_COMMANDS
+                    .iter()
+                    .map(|s| (*s).to_string())
+                    .collect(),
+            },
+        ],
         blocked_capabilities: vec![
             BlockedCapabilityItem {
                 capability: "shell:allow-execute".to_string(),
@@ -1060,14 +1164,14 @@ pub fn inspect_capabilities_manifest(
                 rationale: "写盘前强校验 SHA-256、白名单文件名、禁止路径穿越与符号链接".to_string(),
             },
             BlockedCapabilityItem {
-                capability: "window:unlisted-caller".to_string(),
+                capability: "window:cross-window-escalation".to_string(),
                 status: "DENIED".to_string(),
-                rationale: "所有 IPC 命令运行时校验 window.label == main，拒绝未授权窗口".to_string(),
+                rationale: "二维窗口-命令鉴权矩阵：main 仅限 9 命令，quick-capture 仅限 submit_quick_draft/hide_quick_capture，拒绝跨窗越权与未授权窗口".to_string(),
             },
             BlockedCapabilityItem {
                 capability: "remote-untrusted-origin".to_string(),
                 status: "DENIED".to_string(),
-                rationale: "严苛 CSP + 运行时 origin 边界校验，拒绝外部未授信网页触发本地命令".to_string(),
+                rationale: "严苛 CSP（child-src 'none' / frame-src 'none'）+ 运行时 origin 边界校验，拒绝外部未授信网页触发本地命令".to_string(),
             },
         ],
         sandbox_exports_dir: canonical_dir.to_string_lossy().to_string(),
@@ -1572,41 +1676,221 @@ mod tests {
     }
 
     #[test]
+    fn test_2d_window_command_matrix_and_cross_window_escalation_blocked() {
+        assert_eq!(MAIN_WINDOW_ALLOWED_COMMANDS.len(), 9);
+        assert_eq!(QUICK_CAPTURE_WINDOW_ALLOWED_COMMANDS.len(), 2);
+
+        // All 9 main commands allowed from main on trusted release & debug origins
+        for cmd in MAIN_WINDOW_ALLOWED_COMMANDS {
+            assert!(
+                validate_caller_context_for_command("main", "tauri://localhost/", cmd, false)
+                    .is_ok(),
+                "main should allow {}",
+                cmd
+            );
+            assert!(
+                validate_caller_context_for_command("main", "http://127.0.0.1:1420/", cmd, true)
+                    .is_ok(),
+                "main debug should allow {}",
+                cmd
+            );
+            // Cross-window privilege escalation: quick-capture MUST NOT call ANY main command!
+            assert_eq!(
+                validate_caller_context_for_command(
+                    "quick-capture",
+                    "tauri://localhost/",
+                    cmd,
+                    false
+                )
+                .unwrap_err()
+                .code,
+                "UNAUTHORIZED_WINDOW_COMMAND",
+                "quick-capture must be blocked from calling main command {}",
+                cmd
+            );
+        }
+
+        // All 2 quick-capture commands allowed from quick-capture
+        for cmd in QUICK_CAPTURE_WINDOW_ALLOWED_COMMANDS {
+            assert!(
+                validate_caller_context_for_command(
+                    "quick-capture",
+                    "tauri://localhost/",
+                    cmd,
+                    false
+                )
+                .is_ok(),
+                "quick-capture should allow {}",
+                cmd
+            );
+            assert!(
+                validate_caller_context_for_command(
+                    "quick-capture",
+                    "http://127.0.0.1:1420/",
+                    cmd,
+                    true
+                )
+                .is_ok(),
+                "quick-capture debug should allow {}",
+                cmd
+            );
+            // Cross-window escalation: main MUST NOT call quick-capture-only commands!
+            assert_eq!(
+                validate_caller_context_for_command("main", "tauri://localhost/", cmd, false)
+                    .unwrap_err()
+                    .code,
+                "UNAUTHORIZED_WINDOW_COMMAND",
+                "main must be blocked from calling quick-capture command {}",
+                cmd
+            );
+        }
+
+        // Untrusted origin rejected for BOTH main and quick-capture
+        for win in ["main", "quick-capture"] {
+            let valid_cmd = if win == "main" {
+                "desktop_api_fetch"
+            } else {
+                "submit_quick_draft"
+            };
+            for bad_origin in [
+                "https://evil.example.com/",
+                "http://127.0.0.1:1420/", // rejected in release
+                "tauri://localhost.evil.com/",
+                "file:///etc/passwd",
+            ] {
+                assert_eq!(
+                    validate_caller_context_for_command(win, bad_origin, valid_cmd, false)
+                        .unwrap_err()
+                        .code,
+                    "UNAUTHORIZED_ORIGIN",
+                    "window '{}' must reject origin '{}'",
+                    win,
+                    bad_origin
+                );
+            }
+        }
+
+        // Unknown / deprecated commands (including legacy get_plane1_bootstrap) rejected for all windows
+        for unknown in [
+            "get_plane1_bootstrap",
+            "plugin:shell|execute",
+            "eval_js",
+            "unknown_cmd",
+        ] {
+            for win in ["main", "quick-capture"] {
+                assert_eq!(
+                    validate_caller_context_for_command(win, "tauri://localhost/", unknown, false)
+                        .unwrap_err()
+                        .code,
+                    "UNAUTHORIZED_COMMAND"
+                );
+            }
+        }
+
+        // CapabilityAuditReport reflects dual capabilities and 2D matrix, and rejects quick-capture caller
+        let tmp = TempDir::new().expect("tempdir");
+        let report = inspect_capabilities_manifest(
+            &tmp.path().join("exports"),
+            "main",
+            "tauri://localhost/",
+            false,
+        )
+        .expect("inspect report");
+        assert_eq!(report.capability_id, MAIN_CAPABILITY_ID);
+        assert_eq!(
+            report.capability_ids,
+            vec![
+                MAIN_CAPABILITY_ID.to_string(),
+                QUICK_CAPTURE_CAPABILITY_ID.to_string()
+            ]
+        );
+        assert_eq!(report.allowed_windows, vec!["main", "quick-capture"]);
+        assert_eq!(report.allowed_commands.len(), 9);
+        assert_eq!(report.window_command_matrix.len(), 2);
+        assert_eq!(report.window_command_matrix[0].window, "main");
+        assert_eq!(report.window_command_matrix[0].allowed_commands.len(), 9);
+        assert_eq!(report.window_command_matrix[1].window, "quick-capture");
+        assert_eq!(report.window_command_matrix[1].allowed_commands.len(), 2);
+
+        assert_eq!(
+            inspect_capabilities_manifest(
+                &tmp.path().join("exports"),
+                "quick-capture",
+                "tauri://localhost/",
+                false,
+            )
+            .unwrap_err()
+            .code,
+            "UNAUTHORIZED_WINDOW_COMMAND"
+        );
+    }
+
+    #[test]
     fn test_capabilities_and_tauri_conf_enforce_f05_minimal_permissions() {
         let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let cap_raw = fs::read_to_string(manifest_dir.join("capabilities/default.json"))
-            .expect("read capabilities/default.json");
-        let cap_json: serde_json::Value = serde_json::from_str(&cap_raw).expect("parse cap json");
+        let desktop_dir = manifest_dir.parent().expect("desktop dir");
 
-        let windows = cap_json["windows"].as_array().expect("windows array");
-        assert_eq!(windows.len(), 1);
-        assert_eq!(windows[0].as_str(), Some("main"));
+        // 1. Validate physical dual capability manifests (disjoint windows, zero shell/fs/execute)
+        let cap_specs = [
+            ("capabilities/default.json", MAIN_CAPABILITY_ID, "main"),
+            (
+                "capabilities/quick-capture.json",
+                QUICK_CAPTURE_CAPABILITY_ID,
+                "quick-capture",
+            ),
+        ];
+        for (rel_path, expected_id, expected_window) in cap_specs {
+            let cap_raw = fs::read_to_string(manifest_dir.join(rel_path))
+                .unwrap_or_else(|e| panic!("read {}: {}", rel_path, e));
+            let cap_json: serde_json::Value =
+                serde_json::from_str(&cap_raw).expect("parse cap json");
+            assert_eq!(cap_json["identifier"].as_str(), Some(expected_id));
 
-        let perms = cap_json["permissions"]
-            .as_array()
-            .expect("permissions array");
-        for perm in perms {
-            let s = perm.as_str().unwrap_or_default();
-            assert!(
-                !s.starts_with("shell:"),
-                "F05 violation: shell permission found: {}",
-                s
-            );
-            assert!(
-                !s.starts_with("fs:"),
-                "F05 violation: unrestricted fs permission found: {}",
-                s
-            );
-            assert!(
-                !s.contains("allow-execute"),
-                "F05 violation: execute permission found: {}",
-                s
-            );
+            let windows = cap_json["windows"].as_array().expect("windows array");
+            assert_eq!(windows.len(), 1);
+            assert_eq!(windows[0].as_str(), Some(expected_window));
+
+            let perms = cap_json["permissions"]
+                .as_array()
+                .expect("permissions array");
+            for perm in perms {
+                let s = perm.as_str().unwrap_or_default();
+                assert!(
+                    !s.starts_with("shell:"),
+                    "F05 violation in {}: shell permission found: {}",
+                    rel_path,
+                    s
+                );
+                assert!(
+                    !s.starts_with("fs:"),
+                    "F05 violation in {}: unrestricted fs permission found: {}",
+                    rel_path,
+                    s
+                );
+                assert!(
+                    !s.contains("allow-execute"),
+                    "F05 violation in {}: execute permission found: {}",
+                    rel_path,
+                    s
+                );
+            }
         }
 
         let conf_raw = fs::read_to_string(manifest_dir.join("tauri.conf.json"))
             .expect("read tauri.conf.json");
         let conf_json: serde_json::Value = serde_json::from_str(&conf_raw).expect("parse conf");
+        let registered_caps: Vec<&str> = conf_json["app"]["security"]["capabilities"]
+            .as_array()
+            .expect("security.capabilities array")
+            .iter()
+            .map(|v| v.as_str().expect("cap id"))
+            .collect();
+        assert_eq!(
+            registered_caps,
+            vec![MAIN_CAPABILITY_ID, QUICK_CAPTURE_CAPABILITY_ID],
+            "tauri.conf.json must register both isolated capabilities"
+        );
+
         let csp = conf_json["app"]["security"]["csp"]
             .as_str()
             .expect("strict non-null CSP required");
@@ -1614,11 +1898,34 @@ mod tests {
             csp, DECLARED_CSP,
             "tauri.conf.json CSP must match DECLARED_CSP verbatim"
         );
+        // D0-5 ADR-4 guard: child-src 'none' AND frame-src 'none' strictly unchanged in D0
         assert!(csp.contains("default-src 'self'"));
         assert!(csp.contains("object-src 'none'"));
+        assert!(csp.contains("frame-src 'none'"));
+        assert!(csp.contains("child-src 'none'"));
         assert!(csp.contains("frame-ancestors 'none'"));
+        assert!(!csp.contains("opcorbit-card:"), "D0 must not open microcard protocol prematurely");
         assert!(!csp.contains("unsafe-eval"), "CSP must forbid unsafe-eval");
         assert!(!csp.contains("unsafe-inline"), "CSP must forbid unsafe-inline");
+
+        // Byte-for-byte sync check with tauriBridge.ts and index.html (if CSP meta present)
+        let bridge_raw = fs::read_to_string(desktop_dir.join("src/lib/tauriBridge.ts"))
+            .expect("read tauriBridge.ts");
+        assert!(
+            bridge_raw.contains(DECLARED_CSP),
+            "apps/desktop/src/lib/tauriBridge.ts CONVERGED_DESKTOP_CSP must match DECLARED_CSP byte-for-byte"
+        );
+        let index_html =
+            fs::read_to_string(desktop_dir.join("index.html")).expect("read index.html");
+        if index_html
+            .to_ascii_lowercase()
+            .contains("content-security-policy")
+        {
+            assert!(
+                index_html.contains(DECLARED_CSP),
+                "apps/desktop/index.html CSP meta must match DECLARED_CSP verbatim"
+            );
+        }
         // Strictly forbid bare '*' or non-loopback wildcards anywhere in CSP
         for directive in csp.split(';').map(str::trim).filter(|d| !d.is_empty()) {
             let mut parts = directive.split_whitespace();
