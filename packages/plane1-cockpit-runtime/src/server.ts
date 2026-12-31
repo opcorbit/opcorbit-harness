@@ -38,6 +38,7 @@ import {
   type ChannelAuthToken,
   type CodexDriverOptions,
   type GrokDriverOptions,
+  type ReasoningEffort,
 } from '../../plane1-byos-drivers/src/index';
 import {
   AgyCliQuotaCollector,
@@ -181,6 +182,19 @@ const DEFAULT_MAX_BODY_BYTES = 1_048_576;
 const DEFAULT_MAX_USED_RUN_IDS = 10_000;
 const DEFAULT_USED_RUN_ID_TTL_MS = 24 * 60 * 60 * 1_000;
 const RUN_ID_PATTERN = /^[A-Za-z0-9._:-]{3,128}$/;
+const VALID_BYOS_DRIVER_IDS: ReadonlySet<string> = new Set<ByosDriverId>([
+  'agy',
+  'codex',
+  'grok',
+]);
+const VALID_REASONING_EFFORTS: ReadonlySet<string> = new Set<ReasoningEffort>([
+  'none',
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+  'max',
+]);
 const LOOPBACK_IPV4_ORIGIN_PATTERN = /^http:\/\/127\.0\.0\.1:(\d{1,5})$/;
 const LOOPBACK_LOCALHOST_ORIGIN_PATTERN = /^http:\/\/localhost:(\d{1,5})$/;
 
@@ -245,7 +259,7 @@ const DEFAULT_ENGINES: readonly EngineOption[] = Object.freeze([
     available: true,
     models: [
       {
-        id: 'gpt-6-3-astra',
+        id: 'gpt-6.3-astra',
         label: 'GPT-6.3 Astra',
         efforts: ['medium', 'high', 'max'],
       },
@@ -257,8 +271,8 @@ const DEFAULT_ENGINES: readonly EngineOption[] = Object.freeze([
     available: true,
     models: [
       {
-        id: 'grok-4.7-xhigh',
-        label: 'Grok 4.7 XHigh',
+        id: 'grok-4.7',
+        label: 'Grok 4.7',
         efforts: ['high', 'xhigh'],
       },
     ],
@@ -2689,7 +2703,36 @@ export class Plane1RuntimeServer {
       return;
     }
 
-    const driverId: ByosDriverId = body.driverId ?? 'agy';
+    const rawDriverId: unknown =
+      body.driverId === undefined ? 'agy' : body.driverId;
+    if (
+      typeof rawDriverId !== 'string' ||
+      !VALID_BYOS_DRIVER_IDS.has(rawDriverId)
+    ) {
+      this.sendJson(res, 400, {
+        ok: false,
+        code: 'ERR_TURN_INVALID_DRIVER',
+        message: `Unsupported driverId "${String(rawDriverId)}". Allowed: agy, codex, grok.`,
+      });
+      return;
+    }
+    const driverId = rawDriverId as ByosDriverId;
+
+    let validatedEffort: ReasoningEffort | undefined;
+    if (body.effort !== undefined) {
+      if (
+        typeof body.effort !== 'string' ||
+        !VALID_REASONING_EFFORTS.has(body.effort)
+      ) {
+        this.sendJson(res, 400, {
+          ok: false,
+          code: 'ERR_TURN_INVALID_EFFORT',
+          message: `Invalid reasoning effort "${String(body.effort)}". Allowed: none, low, medium, high, xhigh, max.`,
+        });
+        return;
+      }
+      validatedEffort = body.effort as ReasoningEffort;
+    }
     // P1-2: Server-authoritative unique runId; reject duplicate/colliding custom runIds with 409
     let runId: string;
     if (body.runId !== undefined) {
@@ -2778,8 +2821,16 @@ export class Plane1RuntimeServer {
         currentControlEpoch: epochs.controlEpoch,
       },
       agy:
-        driverId === 'agy' && body.effort
-          ? { effort: body.effort as 'low' | 'medium' | 'high' | 'xhigh' }
+        driverId === 'agy' && validatedEffort !== undefined
+          ? { effort: validatedEffort }
+          : undefined,
+      codex:
+        driverId === 'codex' && validatedEffort !== undefined
+          ? { effort: validatedEffort }
+          : undefined,
+      grok:
+        driverId === 'grok' && validatedEffort !== undefined
+          ? { effort: validatedEffort }
           : undefined,
     };
 

@@ -1,4 +1,4 @@
-import type { ByosDriverId, CircuitBreakerFallbackDecision } from './types';
+import type { ByosDriverId, CircuitBreakerFallbackDecision, ReasoningEffort } from './types';
 
 export type ByosDriverErrorCode =
   // W0-A / R1-01 Channel Auth & Policy Errors
@@ -41,6 +41,7 @@ export type ByosDriverErrorCode =
   // Runtime Guard & Input Safety Errors
   | 'ERR_SESSION_FENCE_REVOKED'
   | 'ERR_INVALID_INPUT_NUL_BYTE'
+  | 'ERR_REASONING_EFFORT_INVALID'
   | 'ERR_DRIVER_NOT_REGISTERED';
 
 export type ByosHttpStatus = 400 | 401 | 403 | 404 | 409 | 422 | 502 | 503 | 504;
@@ -177,6 +178,7 @@ function defaultHttpStatusForCode(code: ByosDriverErrorCode): ByosHttpStatus {
     case 'ERR_AGY_BUCKET_LOCK_REQUIRED':
       return 409;
     case 'ERR_INVALID_INPUT_NUL_BYTE':
+    case 'ERR_REASONING_EFFORT_INVALID':
     case 'ERR_CODEX_INVALID_CWD':
     case 'ERR_CODEX_SESSION_ID_INVALID':
     case 'ERR_GROK_SESSION_ID_INVALID':
@@ -200,4 +202,17 @@ function defaultHttpStatusForCode(code: ByosDriverErrorCode): ByosHttpStatus {
     case 'ERR_CODEX_RESUME_SANDBOX_UNSUPPORTED':
       return 503;
   }
+}
+
+const VALID_REASONING_EFFORTS: ReadonlySet<string> = new Set<ReasoningEffort>(['none', 'low', 'medium', 'high', 'xhigh', 'max']);
+
+export function assertValidReasoningEffort(effort: unknown, driverId: ByosDriverId): ReasoningEffort {
+  if (typeof effort !== 'string' || !VALID_REASONING_EFFORTS.has(effort)) {
+    throw new ByosDriverError(
+      'ERR_REASONING_EFFORT_INVALID',
+      `Invalid reasoning effort "${String(effort)}" for "${driverId}" driver (allowed: none, low, medium, high, xhigh, max)`,
+      { driverId, httpStatus: 422, details: { requestedEffort: effort } },
+    );
+  }
+  return effort as ReasoningEffort;
 }

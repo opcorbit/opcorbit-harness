@@ -1,4 +1,4 @@
-import { ByosDriverError } from '../errors';
+import { ByosDriverError, assertValidReasoningEffort } from '../errors';
 import { NdjsonLineFramer } from '../ndjson-framer';
 import {
   AsyncEventQueue,
@@ -232,8 +232,9 @@ export function buildGrokExecArgs(params: {
 
   args.push('--model', params.model);
 
-  if (params.effort) {
-    args.push('--reasoning-effort', params.effort);
+  if (params.effort !== undefined) {
+    const validEffort = assertValidReasoningEffort(params.effort, 'grok');
+    args.push('--reasoning-effort', validEffort);
   }
   if (params.cwd) {
     assertNoNulBytes(params.cwd, 'grok cwd', 'grok');
@@ -290,6 +291,9 @@ export interface GrokDriverOptions {
 interface ParsedGrokFrame {
   readonly kind:
     | 'system_init'
+    | 'user_echo'
+    | 'thinking_completed'
+    | 'retry'
     | 'text_delta'
     | 'reasoning_delta'
     | 'assistant_message'
@@ -299,6 +303,8 @@ interface ParsedGrokFrame {
     | 'error';
   readonly sessionId?: string;
   readonly reportedModelId?: string;
+  readonly reportedModelCandidates?: readonly string[];
+  readonly isPartialAssistant?: boolean;
   readonly delta?: string;
   readonly finalText?: string;
   readonly callId?: string;
@@ -310,37 +316,44 @@ interface ParsedGrokFrame {
   readonly errorMessage?: string;
 }
 
+function readNonNegInt(value: unknown): number | null {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : null;
+}
+
+function readFirstDefinedNonNegInt(obj: Record<string, unknown>, keys: readonly string[]): number | null {
+  for (const key of keys) {
+    if (obj[key] !== undefined && obj[key] !== null) return readNonNegInt(obj[key]);
+  }
+  return null;
+}
+
+function collectModelCandidates(
+  obj: Record<string, unknown>,
+  message?: Record<string, unknown> | null,
+): readonly string[] | undefined {
+  const candidates: string[] = [];
+  for (const raw of [obj.model, message?.model]) {
+    if (typeof raw === 'string' && raw.trim().length > 0 && !candidates.includes(raw.trim())) {
+      candidates.push(raw.trim());
+    }
+  }
+  return candidates.length > 0 ? candidates : undefined;
+}
+
 function readGrokUsage(raw: unknown): ByosUsageSummary | undefined {
-  if (!raw || typeof raw !== 'object') return undefined;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
   const obj = raw as Record<string, unknown>;
-  const inputTokens =
-    typeof obj.input_tokens === 'number'
-      ? obj.input_tokens
-      : typeof obj.prompt_tokens === 'number'
-        ? obj.prompt_tokens
-        : null;
-  const outputTokens =
-    typeof obj.output_tokens === 'number'
-      ? obj.output_tokens
-      : typeof obj.completion_tokens === 'number'
-        ? obj.completion_tokens
-        : null;
-  const cachedInputTokens =
-    typeof obj.cache_read_input_tokens === 'number'
-      ? obj.cache_read_input_tokens
-      : typeof obj.cached_input_tokens === 'number'
-        ? obj.cached_input_tokens
-        : null;
+  const inputTokens = readFirstDefinedNonNegInt(obj, ['inputTokens', 'input_tokens', 'prompt_tokens']);
+  const outputTokens = readFirstDefinedNonNegInt(obj, ['outputTokens', 'output_tokens', 'completion_tokens']);
+  const cachedInputTokens = readFirstDefinedNonNegInt(obj, [
+    'cacheReadTokens', 'cachedInputTokens', 'cache_read_input_tokens', 'cached_input_tokens', 'cache_read_tokens',
+  ]);
   if (inputTokens === null && outputTokens === null) return undefined;
-  return {
-    inputTokens,
-    outputTokens,
-    cachedInputTokens,
-    totalTokens:
-      inputTokens !== null && outputTokens !== null
-        ? inputTokens + outputTokens
-        : null,
-  };
+  const totalTokens =
+    inputTokens !== null && outputTokens !== null
+      ? inputTokens + outputTokens
+      : readFirstDefinedNonNegInt(obj, ['totalTokens', 'total_tokens']);
+  return { inputTokens, outputTokens, cachedInputTokens, totalTokens };
 }
 
 export function parseGrokStreamJsonFrame(line: string): ParsedGrokFrame {
@@ -394,11 +407,46 @@ export function parseGrokStreamJsonFrame(line: string): ParsedGrokFrame {
         : undefined;
 
   if (type === 'system') {
+    const modelCandidates = collectModelCandidates(obj);
     return {
       kind: 'system_init',
       sessionId,
-      reportedModelId: typeof obj.model === 'string' ? obj.model : undefined,
+      reportedModelId: modelCandidates?.[0],
+      reportedModelCandidates: modelCandidates,
     };
+  }
+
+  if (type === 'user') {
+    let message: Record<string, unknown> | null = null;
+    if (obj.message !== undefined) {
+      if (!obj.message || typeof obj.message !== 'object' || Array.isArray(obj.message)) {
+        throw new ByosDriverError('ERR_PROTOCOL_UNKNOWN_EVENT', 'Invalid "message" payload in grok stream-json user frame', { driverId: 'grok', httpStatus: 502 });
+      }
+      message = obj.message as Record<string, unknown>;
+      if (message.role !== undefined && message.role !== 'user') {
+        throw new ByosDriverError('ERR_PROTOCOL_UNKNOWN_EVENT', `Unexpected message.role "${String(message.role)}" in grok stream-json user frame`, { driverId: 'grok', httpStatus: 502 });
+      }
+    }
+    const modelCandidates = collectModelCandidates(obj, message);
+    return { kind: 'user_echo', sessionId, reportedModelId: modelCandidates?.[0], reportedModelCandidates: modelCandidates };
+  }
+
+  if (type === 'thinking') {
+    const subtype = typeof obj.subtype === 'string' ? obj.subtype : '';
+    const modelCandidates = collectModelCandidates(obj);
+    if (subtype === 'delta') {
+      const delta = typeof obj.text === 'string' ? obj.text : typeof obj.delta === 'string' ? obj.delta : '';
+      return { kind: 'reasoning_delta', sessionId, reportedModelId: modelCandidates?.[0], reportedModelCandidates: modelCandidates, delta };
+    }
+    if (subtype === 'completed') {
+      return { kind: 'thinking_completed', sessionId, reportedModelId: modelCandidates?.[0], reportedModelCandidates: modelCandidates };
+    }
+    throw new ByosDriverError('ERR_PROTOCOL_UNKNOWN_EVENT', `Unsupported grok stream-json thinking subtype "${subtype}"`, { driverId: 'grok', httpStatus: 502, details: { type, subtype } });
+  }
+
+  if (type === 'retry') {
+    const modelCandidates = collectModelCandidates(obj);
+    return { kind: 'retry', sessionId, reportedModelId: modelCandidates?.[0], reportedModelCandidates: modelCandidates };
   }
 
   if (type === 'text_delta') {
@@ -453,7 +501,9 @@ export function parseGrokStreamJsonFrame(line: string): ParsedGrokFrame {
 
   if (type === 'assistant') {
     const message =
-      obj.message && typeof obj.message === 'object'
+      obj.message &&
+      typeof obj.message === 'object' &&
+      !Array.isArray(obj.message)
         ? (obj.message as Record<string, unknown>)
         : null;
     let text = '';
@@ -471,11 +521,16 @@ export function parseGrokStreamJsonFrame(line: string): ParsedGrokFrame {
     } else if (typeof obj.text === 'string') {
       text = obj.text;
     }
+    const modelCandidates = collectModelCandidates(obj, message);
+    const isPartialAssistant =
+      typeof obj.timestamp_ms === 'number' && obj.model_call_id === undefined;
     return {
       kind: 'assistant_message',
       sessionId,
-      reportedModelId: typeof obj.model === 'string' ? obj.model : undefined,
+      reportedModelId: modelCandidates?.[0],
+      reportedModelCandidates: modelCandidates,
       finalText: text,
+      isPartialAssistant,
     };
   }
 
@@ -548,10 +603,12 @@ export function parseGrokStreamJsonFrame(line: string): ParsedGrokFrame {
               : 'grok stream-json returned terminal error result',
       };
     }
+    const modelCandidates = collectModelCandidates(obj);
     return {
       kind: 'result',
       sessionId,
-      reportedModelId: typeof obj.model === 'string' ? obj.model : undefined,
+      reportedModelId: modelCandidates?.[0],
+      reportedModelCandidates: modelCandidates,
       finalText: typeof obj.result === 'string' ? obj.result : undefined,
       usage: readGrokUsage(obj.usage),
     };
@@ -779,6 +836,8 @@ export class GrokByosDriver implements ByosDriver {
     let activeSessionId: string | null = resumeSessionId ?? null;
     let reportedModelId: string | null = null;
     let streamedText = '';
+    let segmentStreamedText = '';
+    let pendingDuplicateWholeEcho: string | null = null;
     let finalResponseText: string | null = null;
     let latestUsage: ByosUsageSummary = {
       inputTokens: null,
@@ -884,6 +943,35 @@ export class GrokByosDriver implements ByosDriver {
       });
     };
 
+    const emitTextDelta = (delta: string) => {
+      streamedText += delta;
+      segmentStreamedText += delta;
+      queue.push({
+        type: 'text_delta',
+        driverId: 'grok',
+        runId: request.runId,
+        sequence: nextSeq(),
+        timestamp: new Date().toISOString(),
+        sessionId: activeSessionId,
+        protocol: 'stream-json',
+        delta,
+      });
+    };
+
+    const flushPendingEchoAsChunk = () => {
+      if (pendingDuplicateWholeEcho !== null) {
+        const chunk = pendingDuplicateWholeEcho;
+        pendingDuplicateWholeEcho = null;
+        emitTextDelta(chunk);
+      }
+    };
+
+    const resetSegment = (clearFinalText: boolean) => {
+      pendingDuplicateWholeEcho = null;
+      segmentStreamedText = '';
+      if (clearFinalText) finalResponseText = null;
+    };
+
     const framer = new NdjsonLineFramer({
       driverId: 'grok',
       maxLineBytes: this.maxLineBytes,
@@ -897,18 +985,16 @@ export class GrokByosDriver implements ByosDriver {
       if (frame.sessionId) {
         activeSessionId = frame.sessionId;
       }
-      if (frame.reportedModelId) {
-        verifyUpstreamReportedModel(frame.reportedModelId);
+      const modelCandidates =
+        frame.reportedModelCandidates ??
+        (frame.reportedModelId ? [frame.reportedModelId] : []);
+      for (const candidate of modelCandidates) {
+        verifyUpstreamReportedModel(candidate);
         if (settled) return;
+      }
+      if (frame.reportedModelId) {
         reportedModelId = frame.reportedModelId;
       }
-
-      if (frame.kind === 'system_init') {
-        emitSessionStartedIfNeeded();
-        return;
-      }
-
-      emitSessionStartedIfNeeded();
 
       if (terminalReceived) {
         const err = new ByosDriverError(
@@ -921,20 +1007,28 @@ export class GrokByosDriver implements ByosDriver {
         return;
       }
 
+      if (frame.kind === 'system_init') {
+        emitSessionStartedIfNeeded();
+        return;
+      }
+
+      if (frame.kind === 'user_echo' || frame.kind === 'thinking_completed') {
+        return;
+      }
+
+      if (frame.kind === 'retry') {
+        resetSegment(true);
+        return;
+      }
+
+      emitSessionStartedIfNeeded();
+
       switch (frame.kind) {
         case 'text_delta': {
           if (frame.delta) {
-            streamedText += frame.delta;
-            queue.push({
-              type: 'text_delta',
-              driverId: 'grok',
-              runId: request.runId,
-              sequence: nextSeq(),
-              timestamp: new Date().toISOString(),
-              sessionId: activeSessionId,
-              protocol: 'stream-json',
-              delta: frame.delta,
-            });
+            flushPendingEchoAsChunk();
+            emitTextDelta(frame.delta);
+            finalResponseText = null;
           }
           break;
         }
@@ -955,24 +1049,56 @@ export class GrokByosDriver implements ByosDriver {
         }
         case 'assistant_message': {
           const text = frame.finalText ?? '';
-          if (text) {
-            finalResponseText = text;
-            if (streamedText.length === 0) {
-              queue.push({
-                type: 'text_delta',
-                driverId: 'grok',
-                runId: request.runId,
-                sequence: nextSeq(),
-                timestamp: new Date().toISOString(),
-                sessionId: activeSessionId,
-                protocol: 'stream-json',
-                delta: text,
-              });
+          if (frame.isPartialAssistant) {
+            if (!text) break;
+            if (pendingDuplicateWholeEcho !== null) {
+              if (text === segmentStreamedText + pendingDuplicateWholeEcho) {
+                flushPendingEchoAsChunk();
+                pendingDuplicateWholeEcho = text;
+                finalResponseText = text;
+              } else {
+                flushPendingEchoAsChunk();
+                if (segmentStreamedText.length > 0 && text === segmentStreamedText) {
+                  pendingDuplicateWholeEcho = text;
+                  finalResponseText = text;
+                } else {
+                  emitTextDelta(text);
+                  finalResponseText = null;
+                }
+              }
+            } else if (segmentStreamedText.length > 0 && text === segmentStreamedText) {
+              pendingDuplicateWholeEcho = text;
+              finalResponseText = text;
+            } else {
+              emitTextDelta(text);
+              finalResponseText = null;
             }
+          } else {
+            if (text) {
+              if (pendingDuplicateWholeEcho !== null) {
+                const combined = segmentStreamedText + pendingDuplicateWholeEcho;
+                if (text === combined || text.startsWith(combined)) {
+                  flushPendingEchoAsChunk();
+                } else {
+                  pendingDuplicateWholeEcho = null;
+                }
+              }
+              finalResponseText = text;
+              if (segmentStreamedText.length === 0) {
+                emitTextDelta(text);
+              } else if (
+                text.startsWith(segmentStreamedText) &&
+                text.length > segmentStreamedText.length
+              ) {
+                emitTextDelta(text.slice(segmentStreamedText.length));
+              }
+            }
+            resetSegment(false);
           }
           break;
         }
         case 'tool_call': {
+          resetSegment(true);
           queue.push({
             type: 'tool_call',
             driverId: 'grok',
@@ -1006,6 +1132,7 @@ export class GrokByosDriver implements ByosDriver {
         }
         case 'result': {
           terminalReceived = true;
+          resetSegment(false);
           if (frame.usage) {
             latestUsage = frame.usage;
             queue.push({

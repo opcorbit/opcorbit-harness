@@ -3002,4 +3002,192 @@ describe('Plane1RuntimeServer — Live HTTP/SSE wiring & Red-Team P0/P1 Hardenin
       URL.revokeObjectURL = origRevokeObjectURL;
     }
   });
+
+  it('exposes canonical DEFAULT_ENGINES model IDs and forwards validated effort to grok and codex while rejecting empty/invalid effort fail-closed', async () => {
+    const dataDir = createTempDir('p1-gap1a-engines-');
+    const fakeGrokBin = path.join(dataDir, 'fake-grok.mjs');
+    const fakeCodexBin = path.join(dataDir, 'fake-codex.mjs');
+
+    fs.writeFileSync(
+      fakeGrokBin,
+      `#!/usr/bin/env node
+const argv = process.argv.slice(2);
+process.stdin.resume();
+process.stdin.on('end', () => {
+  const payload = 'GROK_ARGV:' + JSON.stringify(argv);
+  const frames = [
+    { type: 'system', subtype: 'init', session_id: 'grok_arg_s1', model: 'grok-4.7' },
+    { type: 'user', message: { role: 'user', content: [{ type: 'text', text: 'echo' }] }, session_id: 'grok_arg_s1' },
+    { type: 'assistant', timestamp_ms: 1700000000001, session_id: 'grok_arg_s1', message: { role: 'assistant', content: [{ type: 'text', text: payload }] } },
+    { type: 'assistant', model_call_id: 'mc_1', session_id: 'grok_arg_s1', message: { role: 'assistant', content: [{ type: 'text', text: payload }] } },
+    { type: 'result', subtype: 'success', is_error: false, session_id: 'grok_arg_s1', model: 'grok-4.7', result: payload, usage: { inputTokens: 12, outputTokens: 4, cacheReadTokens: 2 } },
+  ];
+  for (const f of frames) process.stdout.write(JSON.stringify(f) + '\\n');
+  process.exit(0);
+});
+`,
+      { mode: 0o755 },
+    );
+
+    fs.writeFileSync(
+      fakeCodexBin,
+      `#!/usr/bin/env node
+const argv = process.argv.slice(2);
+process.stdin.resume();
+process.stdin.on('end', () => {
+  const payload = 'CODEX_ARGV:' + JSON.stringify(argv);
+  const frames = [
+    { type: 'thread.started', thread_id: 'codex_arg_s1', model: 'gpt-6.3-astra' },
+    { type: 'item.completed', item: { type: 'agent_message', text: payload } },
+    { type: 'turn.completed', usage: { input_tokens: 15, output_tokens: 5, cached_input_tokens: 3 } },
+  ];
+  for (const f of frames) process.stdout.write(JSON.stringify(f) + '\\n');
+  process.exit(0);
+});
+`,
+      { mode: 0o755 },
+    );
+
+    const server = new Plane1RuntimeServer({
+      dataDir,
+      quotaCliRunner: deterministicQuotaCliRunner,
+      byosDrivers: {
+        grok: { binaryPath: fakeGrokBin },
+        codex: { binaryPath: fakeCodexBin },
+      },
+      serveHostApp: false,
+    });
+    activeServers.push(server);
+    const addr = await server.start();
+
+    // 1. Canonical DEFAULT_ENGINES model IDs
+    const botsRes = (await (
+      await fetch(`${addr.url}/api/plane1/bots`, { headers: authHeaders(server) })
+    ).json()) as Plane1BotsResponse;
+    const codexEngine = botsRes.engines.find((e) => e.id === 'codex');
+    const grokEngine = botsRes.engines.find((e) => e.id === 'grok');
+    expect(codexEngine?.models.map((m) => m.id)).toEqual(['gpt-6.3-astra']);
+    expect(grokEngine?.models).toEqual([
+      { id: 'grok-4.7', label: 'Grok 4.7', efforts: ['high', 'xhigh'] },
+    ]);
+
+    // 2. Reject empty/invalid effort and invalid driverId with 400 BEFORE recording runId
+    const reusableRunId = 'run_gap1a_reusable_01';
+    for (const badEffort of ['', '   ', null, 'ultra', '--model']) {
+      const badRes = await fetch(`${addr.url}/api/plane1/turns`, {
+        method: 'POST',
+        headers: authHeaders(server, { 'Content-Type': 'application/json' }),
+        body: JSON.stringify({
+          runId: reusableRunId,
+          botId: 'bot_engineer',
+          driverId: 'grok',
+          model: 'grok-4.7',
+          effort: badEffort,
+          prompt: 'should be blocked',
+        }),
+      });
+      expect(badRes.status).toBe(400);
+      expect(((await badRes.json()) as { code: string }).code).toBe('ERR_TURN_INVALID_EFFORT');
+    }
+
+    const badDriverRes = await fetch(`${addr.url}/api/plane1/turns`, {
+      method: 'POST',
+      headers: authHeaders(server, { 'Content-Type': 'application/json' }),
+      body: JSON.stringify({
+        runId: reusableRunId,
+        botId: 'bot_engineer',
+        driverId: 'unknown',
+        prompt: 'should be blocked',
+      }),
+    });
+    expect(badDriverRes.status).toBe(400);
+    expect(((await badDriverRes.json()) as { code: string }).code).toBe('ERR_TURN_INVALID_DRIVER');
+
+    const nullDriverRes = await fetch(`${addr.url}/api/plane1/turns`, {
+      method: 'POST',
+      headers: authHeaders(server, { 'Content-Type': 'application/json' }),
+      body: JSON.stringify({
+        runId: reusableRunId,
+        botId: 'bot_engineer',
+        driverId: null,
+        prompt: 'should be blocked',
+      }),
+    });
+    expect(nullDriverRes.status).toBe(400);
+    expect(((await nullDriverRes.json()) as { code: string }).code).toBe('ERR_TURN_INVALID_DRIVER');
+
+    // 3. Valid grok turn reuses runId (proving 400s never poisoned usedRunIds) & forwards --reasoning-effort
+    const grokRes = await fetch(`${addr.url}/api/plane1/turns`, {
+      method: 'POST',
+      headers: authHeaders(server, {
+        'Content-Type': 'application/json',
+        Accept: 'text/event-stream',
+      }),
+      body: JSON.stringify({
+        runId: reusableRunId,
+        botId: 'bot_engineer',
+        driverId: 'grok',
+        model: 'grok-4.7',
+        effort: 'xhigh',
+        prompt: 'check grok effort forwarding',
+      }),
+    });
+    expect(grokRes.status).toBe(200);
+    const extractFinalTextFromSse = (sse: string): string => {
+      for (const line of sse.split('\n')) {
+        if (!line.startsWith('data: ')) continue;
+        const parsed = JSON.parse(line.slice(6)) as {
+          event?: { type?: string; finalText?: string };
+        };
+        if (parsed.event?.type === 'turn_completed' && typeof parsed.event.finalText === 'string') {
+          return parsed.event.finalText;
+        }
+      }
+      throw new Error(`Missing turn_completed in SSE:\n${sse}`);
+    };
+
+    const grokSse = await grokRes.text();
+    expect(grokSse).toContain('event: turn_done');
+    const grokFinal = extractFinalTextFromSse(grokSse);
+    expect(grokFinal.startsWith('GROK_ARGV:')).toBe(true);
+    const grokArgv = JSON.parse(grokFinal.slice('GROK_ARGV:'.length)) as string[];
+    expect(grokArgv.slice(grokArgv.indexOf('--model'), grokArgv.indexOf('--model') + 2)).toEqual([
+      '--model',
+      'grok-4.7',
+    ]);
+    expect(
+      grokArgv.slice(grokArgv.indexOf('--reasoning-effort'), grokArgv.indexOf('--reasoning-effort') + 2),
+    ).toEqual(['--reasoning-effort', 'xhigh']);
+
+    // 4. Valid codex turn forwards --model gpt-6.3-astra --effort max (offline mock binary, 0 real codex calls)
+    const codexRes = await fetch(`${addr.url}/api/plane1/turns`, {
+      method: 'POST',
+      headers: authHeaders(server, {
+        'Content-Type': 'application/json',
+        Accept: 'text/event-stream',
+      }),
+      body: JSON.stringify({
+        runId: 'run_gap1a_codex_mock_01',
+        botId: 'bot_engineer',
+        driverId: 'codex',
+        model: 'gpt-6.3-astra',
+        effort: 'max',
+        prompt: 'check codex effort forwarding',
+      }),
+    });
+    expect(codexRes.status).toBe(200);
+    const codexSse = await codexRes.text();
+    expect(codexSse).toContain('event: turn_done');
+    const codexFinal = extractFinalTextFromSse(codexSse);
+    expect(codexFinal.startsWith('CODEX_ARGV:')).toBe(true);
+    const codexArgv = JSON.parse(codexFinal.slice('CODEX_ARGV:'.length)) as string[];
+    expect(codexArgv.slice(codexArgv.indexOf('--model'), codexArgv.indexOf('--model') + 2)).toEqual([
+      '--model',
+      'gpt-6.3-astra',
+    ]);
+    expect(codexArgv.slice(codexArgv.indexOf('--effort'), codexArgv.indexOf('--effort') + 2)).toEqual([
+      '--effort',
+      'max',
+    ]);
+  });
 });

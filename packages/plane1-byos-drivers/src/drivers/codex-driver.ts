@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { ByosDriverError } from '../errors';
+import { ByosDriverError, assertValidReasoningEffort } from '../errors';
 import { NdjsonLineFramer } from '../ndjson-framer';
 import {
   AsyncEventQueue,
@@ -380,8 +380,9 @@ export function buildCodexExecArgs(params: {
     assertNoNulBytes(params.model, 'codex model', 'codex');
     args.push('--model', params.model);
   }
-  if (params.effort) {
-    args.push('--effort', params.effort);
+  if (params.effort !== undefined) {
+    const validEffort = assertValidReasoningEffort(params.effort, 'codex');
+    args.push('--effort', validEffort);
   }
   args.push('-');
   return args;
@@ -421,8 +422,9 @@ export function buildCodexResumeArgs(params: {
     assertNoNulBytes(params.model, 'codex model', 'codex');
     args.push('--model', params.model);
   }
-  if (params.effort) {
-    args.push('--effort', params.effort);
+  if (params.effort !== undefined) {
+    const validEffort = assertValidReasoningEffort(params.effort, 'codex');
+    args.push('--effort', validEffort);
   }
   args.push(validSessionId, '-');
   return args;
@@ -861,14 +863,6 @@ export class CodexByosDriver implements ByosDriver {
       worktreeVerifier: this.worktreeVerifier,
     });
 
-    if (resumeSessionId !== undefined) {
-      await this.assertResumeSandboxPinningSupported(
-        sandboxMode,
-        verifiedCwd,
-        request.sourceEnv,
-      );
-    }
-
     const modelId = request.model ?? CODEX_DEFAULT_MODEL;
     const args =
       resumeSessionId !== undefined
@@ -886,6 +880,14 @@ export class CodexByosDriver implements ByosDriver {
             effort: request.codex?.effort,
             persistSession: request.codex?.persistSession,
           });
+
+    if (resumeSessionId !== undefined) {
+      await this.assertResumeSandboxPinningSupported(
+        sandboxMode,
+        verifiedCwd,
+        request.sourceEnv,
+      );
+    }
 
     const timeoutMs = request.timeoutMs ?? this.defaultTimeoutMs;
     const { env } = scrubDriverEnvironment(request.sourceEnv ?? process.env);
