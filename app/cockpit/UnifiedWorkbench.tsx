@@ -1,6 +1,8 @@
 'use client';
-import { Workflow, type Launch } from './stories/Workflow';
-import { journeys, destination as legacyDestination, type ActiveFlow, type Flow } from './stories/workflows';
+import { journeys, destination as legacyDestination, type ActiveFlow, type Flow, type Launch } from './stories/workflows';
+import type {
+  DesktopChromeConfig, StoryOverlaySlotProps, WorkbenchChromeVariant, WorkbenchPlatformCapabilities, WorkbenchRuntimeHealth,
+} from './wb30/host-contract';
 import { useAgenda, AgendaRows, NoteEditor, type Note } from './stories/Agenda';
 import { useEffect, useId, useRef, useState, useLayoutEffect, useSyncExternalStore, type ReactNode } from 'react';
 import {
@@ -170,11 +172,17 @@ import {
 } from '@opcorbit/plane1-cockpit-runtime/client-types';
 import type { HttpCockpitAdapter } from '@opcorbit/plane1-cockpit-runtime/adapter';
 
-type Props = {
+export type UnifiedWorkbenchProps = {
   adapter: HttpCockpitAdapter;
   state: State;
   profile: NonNullable<Plane1HostBootstrapConfig['webWorkspace']>;
   readOnly?: boolean;
+  chromeVariant?: WorkbenchChromeVariant;
+  platformCapabilities?: WorkbenchPlatformCapabilities;
+  desktopChrome?: DesktopChromeConfig;
+  runtimeHealth?: WorkbenchRuntimeHealth;
+  storyOverlaySlot?: (props: StoryOverlaySlotProps) => ReactNode;
+  disableUrlSync?: boolean;
 };
 type Draft = Awaited<ReturnType<HttpCockpitAdapter['ip01Actions']['listDrafts']>>[number];
 type Report = Awaited<ReturnType<HttpCockpitAdapter['ip01Actions']['listReports']>>['reports'][number];
@@ -317,7 +325,10 @@ function Avatar({ id }: { id: string }) {
     </span>
   );
 }
-export function UnifiedWorkbench({ adapter, state, profile, readOnly: hostReadOnly }: Props) {
+export function UnifiedWorkbench({
+  adapter, state, profile, readOnly: hostReadOnly, chromeVariant = 'web', storyOverlaySlot, disableUrlSync = false,
+}: UnifiedWorkbenchProps) {
+  const hasStoryOverlay = Boolean(storyOverlaySlot);
   const actions = adapter.ip01Actions;
   const accessBinding = JSON.stringify([state.ip01?.deploymentId, state.ip01?.bootGeneration,
     state.ip01?.state, state.lastRevocationReason, hostReadOnly]);
@@ -429,7 +440,6 @@ export function UnifiedWorkbench({ adapter, state, profile, readOnly: hostReadOn
   const [sourceKey, setSourceKey] = useState<string>();
   const [workTitle, rename] = useState('');
   const [spotlight, highlight] = useState<string>();
-  const [showDone, completed] = useState(false);
   const [selected, select] = useState<Entry>();
   const [threadMsgs, setThreadMsgs] = useState<readonly Message[]>();
   const [tab, setTab] = useState(0);
@@ -602,6 +612,7 @@ export function UnifiedWorkbench({ adapter, state, profile, readOnly: hostReadOn
     if (firstAvailable) choose(firstAvailable.id);
   }, [target, bots, wb30Directory]);
   const launch: Launch = (flow, step = 0, context) => {
+    if (!hasStoryOverlay) return;
     show();
     display({
       flow,
@@ -617,7 +628,7 @@ export function UnifiedWorkbench({ adapter, state, profile, readOnly: hostReadOn
     });
   };
   useEffect(() => {
-    if (!index) return;
+    if (disableUrlSync || !index) return;
     function route() {
       const hash = location.hash.slice(1);
       if (!hash) { handledLegacyHash.current = ''; return; }
@@ -639,7 +650,7 @@ export function UnifiedWorkbench({ adapter, state, profile, readOnly: hostReadOn
     route();
     window.addEventListener('hashchange', route);
     return () => window.removeEventListener('hashchange', route);
-  }, [index, target, targetThread]);
+  }, [disableUrlSync, index, target, targetThread]);
   const query = (panel === 'search' ? find : page === 'projects' ? filter : '').trim().toLowerCase();
   const canSearchMessages = panel !== 'search' || searchType === 'all' || searchType === 'messages';
   const current = Boolean(index && targetThread && state.activeBotId === target &&
@@ -1059,6 +1070,7 @@ export function UnifiedWorkbench({ adapter, state, profile, readOnly: hostReadOn
     step = 0,
     context?: ActiveFlow['context'],
   ) {
+    if (!hasStoryOverlay) return null;
     return (
       <button className="flow-button" data-flow={flow} onClick={() => launch(flow, step, context)}>
         <Icon icon={icon} size={15} />
@@ -1071,6 +1083,10 @@ export function UnifiedWorkbench({ adapter, state, profile, readOnly: hostReadOn
   }
   function locate(n: Note) {
     if (n.link.flow && Object.hasOwn(journeys, n.link.flow)) {
+      if (!hasStoryOverlay) {
+        setNotice('当前客户端未启用旧版演练工作流。');
+        return;
+      }
       const step = n.link.step ?? 0;
       launch(n.link.flow, journeys[n.link.flow].steps[step] ? step : 0, { label: n.title, text: n.title });
       return;
@@ -1156,14 +1172,14 @@ export function UnifiedWorkbench({ adapter, state, profile, readOnly: hostReadOn
         {work.length} 项工作　·　{plans.filter((n) => !n.done).length} 项待跟进　·　
         {results.length} 份报告　·　{saved.length} 个个人成果书签
       </p>
-      <div className="flow-actions">
+      {hasStoryOverlay && <div className="flow-actions">
         {tool('team', Waypoints)}
         {tool('opportunity', Search)}
         {tool('engineering', Code2)}
         {tool('delivery', ClipboardCheck)}
         {tool('handoff', Route, '交接')}
         {tool('costs', Receipt, '用量')}
-      </div>
+      </div>}
       <h3>找谁聊？</h3>
       <div className="flow-actions">
         <button className="flow-button" onClick={() => navigateProject(1)}>项目对话记录</button>
@@ -1255,10 +1271,10 @@ export function UnifiedWorkbench({ adapter, state, profile, readOnly: hostReadOn
             </button>
           ))}
       </div>
-      <div className="flow-actions quiet">
+      {hasStoryOverlay && <div className="flow-actions quiet">
         {tool('migration', Route)}
         {tool('track', ListChecks, '成果跟进')}
-      </div>
+      </div>}
     </div>
   );
 
@@ -1436,13 +1452,14 @@ export function UnifiedWorkbench({ adapter, state, profile, readOnly: hostReadOn
   }, [index, scope, adapter, readOnly]);
 
   function address(values: Record<string, string | undefined>) {
-    const url = new URL(location.href);
-    for (const key of ['wb', 'bot', 'thread', 'message', 'project', 'tab', 'filter']) url.searchParams.delete(key);
-    for (const [key, value] of Object.entries(values)) {
-      if (value) url.searchParams.set(key, value);
-    }
-    url.hash = '';
-    if (url.href !== location.href) history.pushState(history.state, '', url);
+    if (disableUrlSync) return;
+    try {
+      const url = new URL(location.href);
+      for (const key of ['wb', 'bot', 'thread', 'message', 'project', 'tab', 'filter']) url.searchParams.delete(key);
+      for (const [key, value] of Object.entries(values)) { if (value) url.searchParams.set(key, value); }
+      url.hash = '';
+      if (url.href !== location.href) history.pushState(history.state, '', url);
+    } catch { /* ignore custom-protocol History API errors */ }
   }
 
   function startNew(id?: string, updateUrl = true, initialSpace?: Wb30Space) {
@@ -1567,7 +1584,7 @@ export function UnifiedWorkbench({ adapter, state, profile, readOnly: hostReadOn
 
   const routeReady = useRef<string>(undefined);
   useEffect(() => {
-    if (!index) return;
+    if (disableUrlSync || !index) return;
     function restore() {
       const params = new URLSearchParams(location.search);
       const wb = params.get('wb');
@@ -1610,7 +1627,7 @@ export function UnifiedWorkbench({ adapter, state, profile, readOnly: hostReadOn
     const onPopState = () => { restore(); };
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
-  }, [scope, index, bots, target]);
+  }, [disableUrlSync, scope, index, bots, target]);
 
   const [threadRead, setThreadRead] = useState<{
     key: string;
@@ -2283,7 +2300,7 @@ export function UnifiedWorkbench({ adapter, state, profile, readOnly: hostReadOn
       ) : (
         <p>部分接入 · 暂无可回读的项目晨报。可打开旧版独立演练。</p>
       )}
-      <button onClick={() => launch('brief')}>打开晨晚报演练</button>
+      {hasStoryOverlay && <button onClick={() => launch('brief')}>打开晨晚报演练</button>}
     </div> },
   } : homePanel ? {
     kind: 'decision', decision: homePanel, expanded: homeExpanded, expired: !homeDecision,
@@ -3736,11 +3753,11 @@ export function UnifiedWorkbench({ adapter, state, profile, readOnly: hostReadOn
         <h2>本地离线演练</h2>
         <p>消息和草稿保存在本机服务中。模拟回复不代表真实 Bot 接手。收藏与稍后处理只保存在此浏览器。</p>
         <p>按 ⌘ / Ctrl + K 搜索，Enter 发送，Shift + Enter 换行。</p>
-        <div className="flow-actions">
+        {hasStoryOverlay && <div className="flow-actions">
           {tool('identity', ShieldCheck)}
           {tool('billing', Receipt)}
           {tool('manage', SlidersHorizontal, '旧版 Bot 配置 · 独立演练')}
-        </div>
+        </div>}
         <button className="ghost" onClick={theme}>
           切换{dark ? '浅色' : '深色'}主题
         </button>
@@ -3752,7 +3769,7 @@ export function UnifiedWorkbench({ adapter, state, profile, readOnly: hostReadOn
           <Icon icon={FilePenLine} />
           仅存草稿
         </button>
-        <div className="flow-actions">
+        {hasStoryOverlay && <div className="flow-actions">
           {tool('plan', ListChecks, '拆分任务', 0, { label: name(target) })}
           {tool('research', Search, '核查资料', 0, { label: name(target) })}
           {tool('conversation', History, '手机接续 · 原型', 4, {
@@ -3760,7 +3777,7 @@ export function UnifiedWorkbench({ adapter, state, profile, readOnly: hostReadOn
           })}
           {tool('model', SlidersHorizontal)}
           {tool('schedule', Clock, '设提醒', 0, { label: name(target) })}
-        </div>
+        </div>}
         <button className="slink flex" onClick={() => { go('ideas'); address({ wb: 'ideas' }); }}>
           查看留存
         </button>
@@ -3958,7 +3975,7 @@ export function UnifiedWorkbench({ adapter, state, profile, readOnly: hostReadOn
             ? 'needs_you'
             : views[page];
   return (
-    <div className="wb30-workbench" data-theme={appearance} data-workspace-view={view}>
+    <div className="wb30-workbench" data-theme={appearance} data-chrome={chromeVariant} data-workspace-view={view}>
       <WorkbenchNav
         activeSection={activeSection} selection={navSelection} theme={appearance}
         collapsed={!expanded} onCollapsedChange={(value) => expand(!value)}
@@ -4063,11 +4080,11 @@ export function UnifiedWorkbench({ adapter, state, profile, readOnly: hostReadOn
                     })), ...localFavorites])}
                   composer={composer}
                   headerActions={<div className="wb30-header-actions">
-                    <button popoverTarget={homeMenuId} aria-label="更多工作流" title="更多工作流" onClick={(event) => {
+                    {hasStoryOverlay && <button popoverTarget={homeMenuId} aria-label="更多工作流" title="更多工作流" onClick={(event) => {
                       const bounds = event.currentTarget.getBoundingClientRect();
                       homeMenu.current?.style.setProperty('--menu-top', bounds.bottom + 4 + 'px');
                       homeMenu.current?.style.setProperty('--menu-right', Math.max(8, innerWidth - bounds.right) + 'px');
-                    }}><Ellipsis size={18} aria-hidden /></button>
+                    }}><Ellipsis size={18} aria-hidden /></button>}
                     <button aria-label="事项与交付" title="事项与交付" onClick={() => show('advanced')}>
                       <PanelRight size={16} aria-hidden />
                     </button>
@@ -4804,7 +4821,7 @@ export function UnifiedWorkbench({ adapter, state, profile, readOnly: hostReadOn
                 </div>
               )}
             </div>
-            {(page === 'bots' || page === 'profile') && !readOnly && index && (
+            {hasStoryOverlay && (page === 'bots' || page === 'profile') && !readOnly && index && (
               <div className="wb30-catalog-tools">
                 <button onClick={() => launch('manage')}>旧版 Bot 配置 · 独立演练</button>
               </div>
@@ -4828,7 +4845,7 @@ export function UnifiedWorkbench({ adapter, state, profile, readOnly: hostReadOn
             </aside>
           </div>}
         </div>
-        {homeSurface && <div id={homeMenuId} className="wb30-workflow-menu" popover="auto" ref={homeMenu}>
+        {hasStoryOverlay && homeSurface && <div id={homeMenuId} className="wb30-workflow-menu" popover="auto" ref={homeMenu}>
           {homeWorkflows.map(([key, Glyph, label]) => <button key={key} data-flow={key} onClick={() => {
             homeMenu.current?.hidePopover();
             launch(key);
@@ -4836,16 +4853,18 @@ export function UnifiedWorkbench({ adapter, state, profile, readOnly: hostReadOn
         </div>}
         <p className="wb30-notice" data-testid="byos-boundary-notice-text">{IP01_INTERNAL_NOTICE}</p>
       </main>
-      {index && !failed && flow && <Workflow
-        active={flow} change={display} close={() => display(undefined)}
-        plan={() => {
+      {index && !failed && flow && storyOverlaySlot?.({
+        active: flow,
+        change: display,
+        close: () => display(undefined),
+        plan: () => {
           const { context, flow: key, step } = flow;
           display(undefined);
           if (!readOnly) agenda.edit({
             kind: 'plan', title: journeys[key].steps[step]![0] + ' · ' + context.label, link: { flow: key, step },
           });
-        }}
-      />}
+        },
+      })}
       {index && !failed && agenda.draft && agenda.draft.kind === 'plan' && !readOnly && (
         <NoteEditor draft={agenda.draft} save={agenda.save} close={() => agenda.edit(undefined)} />
       )}

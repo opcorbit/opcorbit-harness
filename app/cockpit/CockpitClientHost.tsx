@@ -11,7 +11,8 @@
 
 import { useCallback } from 'react';
 import { Plane1ThinHostApp } from '@opcorbit/plane1-cockpit-runtime/host';
-import { UnifiedWorkbench } from './UnifiedWorkbench';
+import { UnifiedWorkbench, type UnifiedWorkbenchProps } from './UnifiedWorkbench';
+import { Workflow } from './stories/Workflow';
 import type {
   Plane1HostBootstrapConfig,
   Plane1HostBridge,
@@ -28,6 +29,10 @@ declare global {
 
 export interface CockpitClientHostProps {
   readonly config: Plane1HostBootstrapConfig;
+}
+
+function WebUnifiedWorkbenchHost(props: Pick<UnifiedWorkbenchProps, 'adapter' | 'state' | 'profile' | 'readOnly'>) {
+  return <UnifiedWorkbench {...props} chromeVariant="web" storyOverlaySlot={(slotProps) => <Workflow {...slotProps} />} />;
 }
 
 export function CockpitClientHost({ config }: CockpitClientHostProps) {
@@ -72,7 +77,7 @@ export function CockpitClientHost({ config }: CockpitClientHostProps) {
       <div style={{ flex: 1, minHeight: 0, display: 'flex' }}>
         <Plane1ThinHostApp
           config={config}
-          ownerWorkspace={config.webWorkspace ? UnifiedWorkbench : undefined}
+          ownerWorkspace={config.webWorkspace ? WebUnifiedWorkbenchHost : undefined}
           sessionToken=""
           readSessionToken={readSessionToken}
           requestHumanConfirmToken={requestHumanConfirmToken}
