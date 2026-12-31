@@ -12,6 +12,7 @@ import { AsyncLocalStorage, createHook } from 'node:async_hooks';
 import { channel } from 'node:diagnostics_channel';
 import fs from 'node:fs';
 import { createServer, type ClientRequest, type Server } from 'node:http';
+import { createRequire } from 'node:module';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import type { Pool } from 'pg';
@@ -39,39 +40,194 @@ function parseAllowedOrigins(raw: string | undefined): string[] {
     .filter((s) => s.length > 0);
 }
 
-const syncProcessObservers = new Set<() => void>();
-let restoreSyncSpawn: (() => void) | undefined;
+export type SyncProcessProbeFailureReason =
+  | 'process_binding_missing'
+  | 'spawn_sync_binding_threw'
+  | 'spawn_sync_descriptor_missing'
+  | 'spawn_sync_not_writable_or_configurable';
 
-function observeSyncProcesses(observer: () => void): (() => void) | undefined {
+export interface SyncProcessObserverCapability {
+  readonly supported: boolean;
+  readonly mechanism: 'process_binding_spawn_sync' | 'unavailable';
+  readonly nodeVersion: string;
+  readonly reason: SyncProcessProbeFailureReason | null;
+  readonly detail: string;
+}
+
+export function probeSyncProcessObserverCapability(
+  proc: { binding?: (name: string) => unknown; version?: string } = process as NodeJS.Process & {
+    binding?: (name: string) => unknown;
+  },
+): SyncProcessObserverCapability {
+  const nodeVersion = proc.version ?? process.version;
+  if (typeof proc.binding !== 'function') {
+    return {
+      supported: false,
+      mechanism: 'unavailable',
+      nodeVersion,
+      reason: 'process_binding_missing',
+      detail: `Node ${nodeVersion} does not expose process.binding('spawn_sync'); cold-start guard fails closed to prevent unobservable sync spawns.`,
+    };
+  }
+  let binding: unknown;
+  try {
+    binding = proc.binding('spawn_sync');
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    return {
+      supported: false,
+      mechanism: 'unavailable',
+      nodeVersion,
+      reason: 'spawn_sync_binding_threw',
+      detail: `process.binding('spawn_sync') failed on Node ${nodeVersion} (${message}); cold-start guard fails closed.`,
+    };
+  }
+  if (!binding || typeof binding !== 'object') {
+    return {
+      supported: false,
+      mechanism: 'unavailable',
+      nodeVersion,
+      reason: 'spawn_sync_descriptor_missing',
+      detail: `process.binding('spawn_sync') returned a non-object on Node ${nodeVersion}; cold-start guard fails closed.`,
+    };
+  }
+  const descriptor = Object.getOwnPropertyDescriptor(binding, 'spawn');
+  if (!descriptor || typeof descriptor.value !== 'function') {
+    return {
+      supported: false,
+      mechanism: 'unavailable',
+      nodeVersion,
+      reason: 'spawn_sync_descriptor_missing',
+      detail: `process.binding('spawn_sync').spawn is missing or not a function on Node ${nodeVersion}; cold-start guard fails closed.`,
+    };
+  }
+  if (descriptor.configurable === false && descriptor.writable === false) {
+    return {
+      supported: false,
+      mechanism: 'unavailable',
+      nodeVersion,
+      reason: 'spawn_sync_not_writable_or_configurable',
+      detail: `process.binding('spawn_sync').spawn is neither configurable nor writable on Node ${nodeVersion}; cold-start guard fails closed.`,
+    };
+  }
+  return {
+    supported: true,
+    mechanism: 'process_binding_spawn_sync',
+    nodeVersion,
+    reason: null,
+    detail: `process.binding('spawn_sync').spawn is interceptable on Node ${nodeVersion}.`,
+  };
+}
+
+const syncProcessObservers = new Set<(channel: 'process-sync' | 'process-sync-fallback') => void>();
+let restoreSyncSpawn: (() => void) | undefined;
+let syncProcessHookComplete = false;
+
+function runRestoresSafely(restores: ReadonlyArray<() => void>): void {
+  for (let i = restores.length - 1; i >= 0; i -= 1) {
+    try {
+      restores[i]!();
+    } catch {
+      // Isolate per-step teardown errors so remaining wrappers and subscriptions always clean up.
+    }
+  }
+}
+
+export function installChildProcessSyncFallback(
+  target?: Record<string, unknown>,
+  notify: (channel: 'process-sync-fallback') => void = (channelName) => {
+    for (const observe of syncProcessObservers) observe(channelName);
+  },
+): (() => void) | undefined {
+  const restores: Array<() => void> = [];
+  try {
+    const childProcess = target ?? (createRequire(import.meta.url)('node:child_process') as Record<string, unknown>);
+    for (const method of ['spawnSync', 'execFileSync', 'execSync'] as const) {
+      const descriptor = Object.getOwnPropertyDescriptor(childProcess, method);
+      if (!descriptor || typeof descriptor.value !== 'function') continue;
+      if (descriptor.configurable === false && descriptor.writable === false) continue;
+      const original = descriptor.value as (...args: unknown[]) => unknown;
+      Object.defineProperty(childProcess, method, {
+        ...descriptor,
+        value(this: unknown, ...args: unknown[]) {
+          notify('process-sync-fallback');
+          return Reflect.apply(original, this, args);
+        },
+      });
+      restores.push(() => { Object.defineProperty(childProcess, method, descriptor); });
+    }
+    if (restores.length === 0) return undefined;
+    let restored = false;
+    return () => {
+      if (restored) return;
+      restored = true;
+      runRestoresSafely(restores);
+    };
+  } catch {
+    // Roll back any wrappers installed before the failure so no partial mutation leaks.
+    runRestoresSafely(restores);
+    return undefined;
+  }
+}
+
+function observeSyncProcesses(
+  observer: (channel: 'process-sync' | 'process-sync-fallback') => void,
+): { readonly unobserve: () => void; readonly complete: boolean } {
   if (syncProcessObservers.size === 0) {
     // Node 24 routes all three sync APIs through this binding, including functions
     // cached by CommonJS callers before the observation window was opened.
-    try {
-      const node = process as NodeJS.Process & { binding(name: 'spawn_sync'): object };
-      const binding = node.binding('spawn_sync');
-      const descriptor = Object.getOwnPropertyDescriptor(binding, 'spawn');
-      if (!descriptor || typeof descriptor.value !== 'function') return undefined;
-      const spawn = descriptor.value;
-      Object.defineProperty(binding, 'spawn', {
-        ...descriptor,
-        value(this: unknown, ...args: unknown[]) {
-          for (const observe of syncProcessObservers) observe();
-          return Reflect.apply(spawn, this, args);
-        },
-      });
-      restoreSyncSpawn = () => { Object.defineProperty(binding, 'spawn', descriptor); };
-    } catch {
-      // An unavailable observation primitive leaves the trace incomplete.
-      return undefined;
+    const capability = probeSyncProcessObserverCapability();
+    syncProcessHookComplete = false;
+    if (capability.supported) {
+      try {
+        const node = process as NodeJS.Process & { binding(name: 'spawn_sync'): object };
+        const binding = node.binding('spawn_sync');
+        const descriptor = Object.getOwnPropertyDescriptor(binding, 'spawn');
+        if (descriptor && typeof descriptor.value === 'function') {
+          const spawn = descriptor.value;
+          Object.defineProperty(binding, 'spawn', {
+            ...descriptor,
+            value(this: unknown, ...args: unknown[]) {
+              for (const observe of syncProcessObservers) observe('process-sync');
+              return Reflect.apply(spawn, this, args);
+            },
+          });
+          restoreSyncSpawn = () => { Object.defineProperty(binding, 'spawn', descriptor); };
+          syncProcessHookComplete = true;
+        }
+      } catch {
+        syncProcessHookComplete = false;
+      }
+    }
+    if (!syncProcessHookComplete) {
+      const reason = capability.reason ?? 'spawn_sync_not_writable_or_configurable';
+      // Defense-in-depth: attach public child_process sync wrappers while keeping
+      // `complete: false` so pre-cached ESM/CJS references can never silently bypass
+      // the cold-start guard on Node 25+ if `process.binding('spawn_sync')` is removed.
+      console.warn(`[IP01] cold-start sync-process guard degraded (${reason}): ${capability.detail}`);
+      restoreSyncSpawn = installChildProcessSyncFallback();
     }
   }
   syncProcessObservers.add(observer);
-  return () => {
-    syncProcessObservers.delete(observer);
-    if (syncProcessObservers.size === 0) {
-      restoreSyncSpawn?.();
-      restoreSyncSpawn = undefined;
-    }
+  const complete = syncProcessHookComplete;
+  let unobserved = false;
+  return {
+    complete,
+    unobserve: () => {
+      if (unobserved) return;
+      unobserved = true;
+      syncProcessObservers.delete(observer);
+      if (syncProcessObservers.size === 0) {
+        const restore = restoreSyncSpawn;
+        restoreSyncSpawn = undefined;
+        syncProcessHookComplete = false;
+        try {
+          restore?.();
+        } catch {
+          // Never allow a throwing binding/fallback restore to abort outer teardown.
+        }
+      }
+    },
   };
 }
 
@@ -82,23 +238,26 @@ export function isLoopbackHost(host: string | undefined): boolean {
   return LOOPBACK_HOSTS.has(host.trim().toLowerCase());
 }
 
-function observeIp01Startup() {
+export interface ObserveIp01StartupDeps {
+  readonly createHookImpl?: typeof createHook;
+  readonly observeSyncProcessesImpl?: typeof observeSyncProcesses;
+  readonly channelImpl?: (name: string) => {
+    subscribe(fn: (event: unknown) => void): void;
+    unsubscribe(fn: (event: unknown) => void): void;
+  };
+}
+
+export function observeIp01Startup(deps: ObserveIp01StartupDeps = {}) {
+  const createHookImpl = deps.createHookImpl ?? createHook;
+  const observeSyncProcessesImpl = deps.observeSyncProcessesImpl ?? observeSyncProcesses;
+  const channelImpl = deps.channelImpl ?? ((name: string) => channel(name));
+
   const scope = new AsyncLocalStorage<boolean>();
   const calls: (Ip01ObservedCall & { target?: string })[] = [];
   let open = true;
-  const observe = (channel: string, target?: string) => {
-    if (open && scope.getStore()) calls.push({ channel, callId: `startup-call-${calls.length + 1}`, target });
+  const observe = (channelName: string, target?: string) => {
+    if (open && scope.getStore()) calls.push({ channel: channelName, callId: `startup-call-${calls.length + 1}`, target });
   };
-  const processHook = createHook({
-    init(_id, type) {
-      if (type === 'PROCESSWRAP') observe('process');
-      else if (type === 'WORKER') observe('worker');
-    },
-  }).enable();
-  const unobserveSyncProcesses = observeSyncProcesses(() => observe('process-sync'));
-  const undici = channel('undici:request:create');
-  const httpCreated = channel('http.client.request.created');
-  const httpStarted = channel('http.client.request.start');
   const httpRequests = new WeakSet<ClientRequest>();
   const onUndici = (event: unknown) => {
     if (!scope.getStore()) return;
@@ -120,30 +279,57 @@ function observeIp01Startup() {
     const host = request?.host;
     if (!isLoopbackHost(host)) observe('http', host);
   };
-  undici.subscribe(onUndici);
-  httpCreated.subscribe(onHttp);
-  httpStarted.subscribe(onHttp);
+
+  const teardowns: Array<() => void> = [];
+  let syncProcessObservation!: ReturnType<typeof observeSyncProcesses>;
+  try {
+    const processHook = createHookImpl({
+      init(_id, type) {
+        if (type === 'PROCESSWRAP') observe('process');
+        else if (type === 'WORKER') observe('worker');
+      },
+    }).enable();
+    teardowns.push(() => processHook.disable());
+
+    syncProcessObservation = observeSyncProcessesImpl((channelName) => observe(channelName));
+    teardowns.push(() => syncProcessObservation.unobserve());
+
+    const undici = channelImpl('undici:request:create');
+    undici.subscribe(onUndici);
+    teardowns.push(() => undici.unsubscribe(onUndici));
+
+    const httpCreated = channelImpl('http.client.request.created');
+    httpCreated.subscribe(onHttp);
+    teardowns.push(() => httpCreated.unsubscribe(onHttp));
+
+    const httpStarted = channelImpl('http.client.request.start');
+    httpStarted.subscribe(onHttp);
+    teardowns.push(() => httpStarted.unsubscribe(onHttp));
+  } catch (error) {
+    open = false;
+    runRestoresSafely(teardowns);
+    throw error;
+  }
+
   const close = () => {
     if (!open) return;
     open = false;
-    processHook.disable();
-    unobserveSyncProcesses?.();
-    undici.unsubscribe(onUndici);
-    httpCreated.unsubscribe(onHttp);
-    httpStarted.unsubscribe(onHttp);
+    runRestoresSafely(teardowns);
   };
   const snapshot = (attemptId: string): Ip01IndependentCallTrace => ({
     attemptId,
-    complete: open && scope.getStore() === true && unobserveSyncProcesses !== undefined,
+    complete: open && scope.getStore() === true && syncProcessObservation.complete,
     calls: [...calls],
   });
   return {
     run: <T>(callback: () => T) => scope.run(true, callback),
     snapshot,
     seal(attemptId: string): Ip01IndependentCallTrace {
-      const trace = snapshot(attemptId);
-      close();
-      return trace;
+      try {
+        return snapshot(attemptId);
+      } finally {
+        close();
+      }
     },
     close,
   };

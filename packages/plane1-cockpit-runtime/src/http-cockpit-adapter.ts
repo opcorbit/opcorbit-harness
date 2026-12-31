@@ -147,6 +147,7 @@ export class HttpCockpitAdapter implements CockpitAdapter {
   private state: Plane1CockpitClientState;
   private ip01Detected = false;
   private ip01WritesBlocked = false;
+  private lockedIp01Role: Ip01Role | null = null;
   private accessGeneration = 0;
   private lastVerifiedIp01Status: Ip01HealthStatus | null = null;
   private activeStreamAbortController: AbortController | null = null;
@@ -501,7 +502,8 @@ export class HttpCockpitAdapter implements CockpitAdapter {
       this.sessionToken = sessionToken?.trim() ?? '';
       this.disableDefaultSession ||= sessionToken !== null;
     }
-    this.disableDefaultSession ||= lockedRole === 'reviewer';
+    const effectiveLockedRole = lockedRole ?? this.lockedIp01Role;
+    this.disableDefaultSession ||= effectiveLockedRole === 'reviewer';
     this.ip01Detected ||= ip01Expected;
     this.ip01WritesBlocked ||= this.ip01Detected;
     const suffix = reconnect ? '?reconnect=1' : '';
@@ -559,7 +561,8 @@ export class HttpCockpitAdapter implements CockpitAdapter {
           !((role === 'owner' && canManage === true) || (role === 'reviewer' && canManage === false))) {
         return error('宿主或角色已变化，请重新核验。');
       }
-      if (lockedRole && role !== lockedRole) return error('会话角色已变化，请核对本机授权。');
+      if (effectiveLockedRole && role !== effectiveLockedRole) return error('会话角色已变化，请核对本机授权。');
+      this.lockedIp01Role ??= role;
       this.disableDefaultSession ||= role === 'reviewer';
       this.ip01WritesBlocked = false;
       this.setState({ ip01, executionMode: ip01.mode, lastRevocationReason: null });

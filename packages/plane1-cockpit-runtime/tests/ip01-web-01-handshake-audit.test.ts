@@ -826,3 +826,288 @@ describe('Issue #7 cold-start guard hardening', () => {
     }
   });
 });
+
+describe('Issue #10 Parts 1 & 3 forward-compat & role-lock lifecycle boundary', () => {
+  it('#10.1 reports process_binding_spawn_sync capability on Node 24 and diagnoses Node 25+ incompatibilities', async () => {
+    const { probeSyncProcessObserverCapability } = await import('../scripts/start-host.ts');
+    const current = probeSyncProcessObserverCapability();
+    expect(current).toMatchObject({
+      supported: true,
+      mechanism: 'process_binding_spawn_sync',
+      nodeVersion: process.version,
+      reason: null,
+    });
+
+    const missingBinding = probeSyncProcessObserverCapability({ version: 'v25.0.0' });
+    expect(missingBinding).toMatchObject({
+      supported: false,
+      mechanism: 'unavailable',
+      nodeVersion: 'v25.0.0',
+      reason: 'process_binding_missing',
+    });
+
+    const throwingBinding = probeSyncProcessObserverCapability({
+      version: 'v25.1.0',
+      binding: () => { throw new Error('No such module: spawn_sync'); },
+    });
+    expect(throwingBinding).toMatchObject({
+      supported: false,
+      mechanism: 'unavailable',
+      nodeVersion: 'v25.1.0',
+      reason: 'spawn_sync_binding_threw',
+    });
+    expect(throwingBinding.detail).toContain('No such module: spawn_sync');
+
+    const frozenBinding = Object.freeze({ spawn: () => ({ status: 0 }) });
+    const nonConfigurable = probeSyncProcessObserverCapability({
+      version: 'v25.2.0',
+      binding: () => frozenBinding,
+    });
+    expect(nonConfigurable).toMatchObject({
+      supported: false,
+      mechanism: 'unavailable',
+      nodeVersion: 'v25.2.0',
+      reason: 'spawn_sync_not_writable_or_configurable',
+    });
+  });
+
+  it.each(['missing', 'throwing'] as const)(
+    '#10.1 fails closed with diagnostic warning when process.binding(spawn_sync) is %s (simulated Node 25+)',
+    async (mode) => {
+      const { env, verifier, startIp01Host } = await startupFixture();
+      const proc = process as NodeJS.Process & { binding?: (name: string) => unknown };
+      const originalDescriptor = Object.getOwnPropertyDescriptor(proc, 'binding');
+      const builtin = requireBuiltin('node:child_process') as typeof import('node:child_process');
+      const originalApis = [builtin.spawnSync, builtin.execFileSync, builtin.execSync];
+      const warnings: string[] = [];
+      const warnSpy = vi.spyOn(console, 'warn').mockImplementation((...args: unknown[]) => {
+        warnings.push(args.map(String).join(' '));
+      });
+
+      try {
+        if (mode === 'missing') {
+          Object.defineProperty(proc, 'binding', { value: undefined, configurable: true, writable: true });
+        } else {
+          Object.defineProperty(proc, 'binding', {
+            value: (name: string) => {
+              if (name === 'spawn_sync') throw new Error('Simulated Node 25+ removed binding: spawn_sync');
+              return originalDescriptor?.value?.call(proc, name);
+            },
+            configurable: true,
+            writable: true,
+          });
+        }
+
+        const server = await startIp01Host(env, async (config) => {
+          // Even a sync spawn invoked during the degraded window must never silently pass.
+          expect(builtin.spawnSync(process.execPath, ['-e', '']).status).toBe(0);
+          return verifier(config);
+        });
+        stops.push(server.stop);
+
+        // Must fail closed deterministically (zero silent bypass).
+        expect(server.status()).toMatchObject({
+          state: 'readonly_pending_verification',
+          reason: 'audit_integrity_unverified',
+          bootGeneration: 1,
+        });
+        expect(server.audit.records()).toContainEqual(
+          expect.objectContaining({ type: 'host_frozen', reason: 'reconciliation_failed' }),
+        );
+        // Must emit a clear diagnostic warning naming the exact compatibility reason.
+        const expectedReason = mode === 'missing' ? 'process_binding_missing' : 'spawn_sync_binding_threw';
+        expect(warnings.some((line) => line.includes(expectedReason))).toBe(true);
+        // Defense-in-depth child_process wrapper must be cleanly restored after seal/close.
+        expect([builtin.spawnSync, builtin.execFileSync, builtin.execSync]).toEqual(originalApis);
+      } finally {
+        warnSpy.mockRestore();
+        if (originalDescriptor) {
+          Object.defineProperty(proc, 'binding', originalDescriptor);
+        }
+      }
+    },
+  );
+
+  it('#10.1 rolls back already-installed wrappers on partial-install failure and isolates per-wrapper restore errors', async () => {
+    const { installChildProcessSyncFallback } = await import('../scripts/start-host.ts');
+
+    // (a) Partial-install failure: spawnSync installs, execFileSync throws -> spawnSync MUST roll back!
+    const origSpawn = vi.fn(() => ({ status: 0 }));
+    const origExecFile = vi.fn(() => '');
+    const origExec = vi.fn(() => '');
+    const backingA: Record<string, unknown> = {
+      spawnSync: origSpawn,
+      execFileSync: origExecFile,
+      execSync: origExec,
+    };
+    const proxyA = new Proxy(backingA, {
+      defineProperty(target, prop, descriptor) {
+        if (prop === 'execFileSync') throw new Error('Simulated mid-install defineProperty failure');
+        return Reflect.defineProperty(target, prop, descriptor);
+      },
+    });
+    const observedA: string[] = [];
+    expect(installChildProcessSyncFallback(proxyA, (ch) => observedA.push(ch))).toBeUndefined();
+    expect(backingA.spawnSync).toBe(origSpawn);
+    expect(backingA.execFileSync).toBe(origExecFile);
+    expect(backingA.execSync).toBe(origExec);
+
+    // (b) Single throwing restore: execSync restore throws -> execFileSync and spawnSync MUST still restore!
+    const backingB: Record<string, unknown> = {
+      spawnSync: origSpawn,
+      execFileSync: origExecFile,
+      execSync: origExec,
+    };
+    let restoring = false;
+    const proxyB = new Proxy(backingB, {
+      defineProperty(target, prop, descriptor) {
+        if (restoring && prop === 'execSync') throw new Error('Simulated restore failure on execSync');
+        return Reflect.defineProperty(target, prop, descriptor);
+      },
+    });
+    const observedB: string[] = [];
+    const restoreB = installChildProcessSyncFallback(proxyB, (ch) => observedB.push(ch));
+    expect(typeof restoreB).toBe('function');
+    expect(backingB.spawnSync).not.toBe(origSpawn);
+    expect(backingB.execFileSync).not.toBe(origExecFile);
+    expect(backingB.execSync).not.toBe(origExec);
+    (backingB.spawnSync as () => unknown)();
+    expect(observedB).toEqual(['process-sync-fallback']);
+
+    restoring = true;
+    expect(() => restoreB!()).not.toThrow();
+    expect(backingB.execFileSync).toBe(origExecFile);
+    expect(backingB.spawnSync).toBe(origSpawn);
+  });
+
+  it('#10.1 rolls back partial startup observer setup and isolates throwing teardown/unsubscribe steps', async () => {
+    const { observeIp01Startup } = await import('../scripts/start-host.ts');
+
+    // (a) Partial-install failure inside observeIp01Startup: httpCreated.subscribe throws ->
+    //     undici.unsubscribe, sync.unobserve, and processHook.disable MUST all run in reverse order.
+    const rollbackLog: string[] = [];
+    expect(() => observeIp01Startup({
+      createHookImpl: (() => ({
+        enable() { return this; },
+        disable() { rollbackLog.push('processHook.disable'); return this; },
+      })) as unknown as typeof import('node:async_hooks').createHook,
+      observeSyncProcessesImpl: () => ({
+        complete: true,
+        unobserve: () => rollbackLog.push('sync.unobserve'),
+      }),
+      channelImpl: (name) => ({
+        subscribe: () => {
+          if (name === 'http.client.request.created') {
+            throw new Error('Simulated diagnostics_channel subscribe failure');
+          }
+        },
+        unsubscribe: () => rollbackLog.push(`unsubscribe:${name}`),
+      }),
+    })).toThrow(/Simulated diagnostics_channel subscribe failure/);
+    expect(rollbackLog).toEqual([
+      'unsubscribe:undici:request:create',
+      'sync.unobserve',
+      'processHook.disable',
+    ]);
+
+    // (b) Single throwing restore/unsubscribe during close(): throwing sync.unobserve and
+    //     http.client.request.created unsubscribe MUST NOT abort remaining cleanups.
+    const closeLog: string[] = [];
+    const obs = observeIp01Startup({
+      createHookImpl: (() => ({
+        enable() { return this; },
+        disable() { closeLog.push('processHook.disable'); return this; },
+      })) as unknown as typeof import('node:async_hooks').createHook,
+      observeSyncProcessesImpl: () => ({
+        complete: true,
+        unobserve: () => {
+          closeLog.push('sync.unobserve');
+          throw new Error('Simulated sync restore throw');
+        },
+      }),
+      channelImpl: (name) => ({
+        subscribe: () => {},
+        unsubscribe: () => {
+          closeLog.push(`unsubscribe:${name}`);
+          if (name === 'http.client.request.created') {
+            throw new Error('Simulated channel unsubscribe throw');
+          }
+        },
+      }),
+    });
+    expect(() => obs.close()).not.toThrow();
+    expect(closeLog).toEqual([
+      'unsubscribe:http.client.request.start',
+      'unsubscribe:http.client.request.created',
+      'unsubscribe:undici:request:create',
+      'sync.unobserve',
+      'processHook.disable',
+    ]);
+  });
+
+  it('#10.3 pins in-page reconnect role immutability on HttpCockpitAdapter even when lockedRole param is omitted', async () => {
+    let serverRole: 'owner' | 'reviewer' = 'reviewer';
+    const seenHeaders: string[] = [];
+    const fetchImpl = vi.fn<typeof fetch>(async (input, init) => {
+      const { pathname } = new URL(String(input), 'http://127.0.0.1');
+      if (pathname === health) return Response.json(summary);
+      if (pathname === handshake) {
+        seenHeaders.push(new Headers(init?.headers).get('x-opcorbit-disable-default-session') ?? '');
+        return Response.json({
+          ok: true, role: serverRole, canManage: serverRole === 'owner', ip01,
+        });
+      }
+      throw new Error(`Unexpected request: ${pathname}`);
+    });
+
+    // Case A: reviewer -> owner mid-session escalation must fail closed even without explicit lockedRole argument.
+    const reviewerAdapter = new HttpCockpitAdapter({ baseUrl: 'http://127.0.0.1', sessionToken: 'rev-tok', fetchImpl });
+    expect((await reviewerAdapter.checkAccess({ ip01Expected: true })).kind).toBe('reviewer');
+    serverRole = 'owner';
+    const escalated = await reviewerAdapter.checkAccess({ ip01Expected: true, reconnect: true, sessionToken: '' });
+    expect(escalated).toMatchObject({ kind: 'error', ip01: true });
+    expect(seenHeaders.at(-1)).toBe('1');
+
+    // Case B: owner -> reviewer mid-session drift must also fail closed within the same session.
+    serverRole = 'owner';
+    const ownerAdapter = new HttpCockpitAdapter({ baseUrl: 'http://127.0.0.1', sessionToken: 'own-tok', fetchImpl });
+    expect((await ownerAdapter.checkAccess({ ip01Expected: true })).kind).toBe('owner');
+    serverRole = 'reviewer';
+    const drifted = await ownerAdapter.checkAccess({ ip01Expected: true, reconnect: true, sessionToken: 'rev-tok' });
+    expect(drifted).toMatchObject({ kind: 'error', ip01: true });
+
+    // Case C: full hard reload starts a brand-new adapter + cold-open handshake (reconnect: false) with clean server-verified role.
+    serverRole = 'owner';
+    const reloadedAdapter = new HttpCockpitAdapter({ baseUrl: 'http://127.0.0.1', sessionToken: 'own-tok', fetchImpl });
+    expect((await reloadedAdapter.checkAccess({ ip01Expected: true, reconnect: false })).kind).toBe('owner');
+  });
+
+  it('#10.3 exposes explicit IP01_ROLE_LOCK_LIFECYCLE contract and pure evaluateIp01RoleLock helper in host-app', async () => {
+    const { IP01_ROLE_LOCK_LIFECYCLE, evaluateIp01RoleLock } = await import('../src/host-app.tsx');
+
+    expect(IP01_ROLE_LOCK_LIFECYCLE).toEqual({
+      scope: 'in_memory_document_session',
+      persistsAcrossHardReload: false,
+      immutableAcrossInPageReconnects: true,
+      storagePersistence: 'none',
+    });
+
+    // Fresh document mount (after full hard reload): latches initial verified role.
+    expect(evaluateIp01RoleLock(null, 'reviewer')).toEqual({ ok: true, nextLockedRole: 'reviewer' });
+    expect(evaluateIp01RoleLock(null, 'owner')).toEqual({ ok: true, nextLockedRole: 'owner' });
+    // In-page reconnects with unchanged role succeed.
+    expect(evaluateIp01RoleLock('reviewer', 'reviewer')).toEqual({ ok: true, nextLockedRole: 'reviewer' });
+    expect(evaluateIp01RoleLock('owner', 'owner')).toEqual({ ok: true, nextLockedRole: 'owner' });
+    // In-page reconnects with role change fail closed in both directions.
+    expect(evaluateIp01RoleLock('reviewer', 'owner')).toEqual({
+      ok: false, lockedRole: 'reviewer', observedRole: 'owner', reason: 'role_changed_during_session',
+    });
+    expect(evaluateIp01RoleLock('owner', 'reviewer')).toEqual({
+      ok: false, lockedRole: 'owner', observedRole: 'reviewer', reason: 'role_changed_during_session',
+    });
+
+    // Pin that host-app never persists lockedRole in client-mutable Web Storage.
+    const hostAppSource = fs.readFileSync(new URL('../src/host-app.tsx', import.meta.url), 'utf8');
+    expect(hostAppSource).not.toMatch(/sessionStorage\.|localStorage\./);
+  });
+});

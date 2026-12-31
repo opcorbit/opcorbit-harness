@@ -29,6 +29,53 @@ import {
 
 type HostAccess = Plane1HostAccess | { kind: 'waiting'; ip01: boolean };
 
+/**
+ * Role-lock lifecycle boundary (Issue #10 Part 3):
+ * - Scope: strictly bound to the current mounted `Plane1ThinHostApp` document instance
+ *   (in-memory `useRef` + `HttpCockpitAdapter` instance state); never persisted to Web Storage.
+ * - In-page reconnects (`online` / retry button): once verified, the session role (`owner` or
+ *   `reviewer`) is immutable for the lifetime of the mounted document — both `reviewer -> owner`
+ *   escalation and `owner -> reviewer` mid-session drift fail closed.
+ * - Full hard page reload: destroys JS memory and starts a fresh cold-open handshake
+ *   (`reconnect = false`) where the runtime `/api/plane1/ip01/handshake` + BFF/host bridge
+ *   credential is the authoritative boundary. Persisting `lockedRole` in `sessionStorage` would
+ *   not add a trusted security boundary (same-origin mutable) and would break legitimate
+ *   cross-reload owner/reviewer switching in single-tab testing and multi-entry workbenches.
+ */
+export const IP01_ROLE_LOCK_LIFECYCLE = Object.freeze({
+  scope: 'in_memory_document_session',
+  persistsAcrossHardReload: false,
+  immutableAcrossInPageReconnects: true,
+  storagePersistence: 'none',
+} as const);
+
+export type Ip01RoleLockEvaluation =
+  | { readonly ok: true; readonly nextLockedRole: Ip01Role }
+  | {
+      readonly ok: false;
+      readonly lockedRole: Ip01Role;
+      readonly observedRole: Ip01Role;
+      readonly reason: 'role_changed_during_session';
+    };
+
+export function evaluateIp01RoleLock(
+  currentLockedRole: Ip01Role | null,
+  observedRole: Ip01Role,
+): Ip01RoleLockEvaluation {
+  if (currentLockedRole !== null && currentLockedRole !== observedRole) {
+    return {
+      ok: false,
+      lockedRole: currentLockedRole,
+      observedRole,
+      reason: 'role_changed_during_session',
+    };
+  }
+  return {
+    ok: true,
+    nextLockedRole: currentLockedRole ?? observedRole,
+  };
+}
+
 function visibleOwnerViews(host: HTMLElement): readonly [Ip01View, Ip01View | null, Ip01View | null, Ip01View | null] {
   const tab = host.querySelector('[data-testid="right-context-drawer"] [role="tab"][aria-selected="true"]');
   let drawer: Ip01View | null = null;
@@ -192,7 +239,14 @@ export function Plane1ThinHostApp({
         setAccess(next);
         await adapter.hydrateAll({ healthChecked: true });
       } else if (next.kind === 'owner' || next.kind === 'reviewer') {
-        lockedRole.current ??= next.kind;
+        const roleLock = evaluateIp01RoleLock(lockedRole.current, next.kind);
+        if (!roleLock.ok) {
+          const message = '会话角色已变化，请核对本机授权。';
+          onHydrationErrorRef.current?.(message);
+          setAccess({ kind: 'error', ip01: true, message });
+          return;
+        }
+        lockedRole.current = roleLock.nextLockedRole;
         await adapter.watchIp01Status(controller.signal, () => {
           streamFailed = true;
           setAccess({ kind: 'error', ip01: true, message: '宿主状态流已断开，请重试连接。' });
