@@ -452,6 +452,18 @@ test('E-T3-01 (desktop raw DTO hygiene): H02/B06/B08/B09/B10/C03 scrub internal 
   expectNoInternalLeaks(b10Text);
   expect(b10Text).toContain('BuyCN');
 
+  // S1-02 · Projects page -> detail panel NeedsYouDecisionCard scrubs targetLabel (wb30-buycn -> BuyCN)
+  await page.getByRole('navigation', { name: '主导航' }).getByRole('button', { name: '项目' }).click();
+  await expect(page.getByTestId('workspace-project')).toBeVisible();
+  await page.getByTestId('workspace-project').getByRole('button', { name: /批准首批试用名单/ }).click();
+  const detailPanel = page.locator('.wb30-legacy-panel');
+  await expect(detailPanel).toBeVisible();
+  const detailText = await detailPanel.innerText();
+  expectNoInternalLeaks(detailText);
+  expect(detailText).toContain('BuyCN');
+  expect(detailText).not.toContain('wb30-buycn');
+  await detailPanel.getByRole('button', { name: '关闭' }).click();
+
   // B06 fallback path (when wb30DirectoryView is unavailable): eliminates `b.name + ' · ' + role(b.id)` English concat in desktop mode
   await mountWorkbench(page, {
     chromeVariant: 'desktop',
@@ -528,6 +540,21 @@ test('E-T3-01 (desktop C03 deduplication): 0 .wb30-turn-actions above composer &
   await plainReply.getByRole('button', { name: '执行记录' }).click();
   await expect(drawer.getByRole('heading', { name: '本轮详情' })).toBeVisible();
   await expect(drawer.getByRole('tab', { name: '执行记录' })).toHaveAttribute('aria-selected', 'true');
+  // S1-01 / G-P1-01: plain reply (runId: null) MUST stay honestly empty and never cross-bind msg-reply-1's run-trial-1
+  const plainRunText = await drawer.innerText();
+  expect(plainRunText).not.toContain('核对试用清单');
+  expect(plainRunText).not.toContain('req-1');
+  expect(plainRunText).not.toContain('rcpt-1');
+  await drawer.getByRole('tab', { name: '模型与用量' }).click();
+  const plainUsageText = await drawer.innerText();
+  expect(plainUsageText).not.toContain('req-1');
+  expect(plainUsageText).not.toContain('rcpt-1');
+  await drawer.getByRole('button', { name: '关闭本轮详情' }).click();
+
+  // Switching back to citedReply (runId: run-trial-1) still displays its own run steps accurately
+  await citedReply.getByRole('button', { name: '执行记录' }).click();
+  await expect(drawer.getByRole('tab', { name: '执行记录' })).toHaveAttribute('aria-selected', 'true');
+  await expect(drawer).toContainText('核对试用清单');
   await drawer.getByRole('button', { name: '关闭本轮详情' }).click();
 
   await plainReply.getByRole('button', { name: '拆分任务' }).click();
@@ -561,4 +588,24 @@ test('E-T3-01 (web chrome zero regression on C03): keeps .wb30-turn-actions, top
   await expect(citedReply.getByRole('button', { name: /1\s*处依据/ })).toBeVisible();
   await expect(citedReply.getByRole('button', { name: '执行记录' })).toHaveCount(0);
   await expect(citedReply.getByRole('button', { name: '拆分任务' })).toHaveCount(0);
+
+  // Bugbot #5111592066: Web BotDirectory fallback must not reattach raw English template names before Chinese responsibilities
+  await mountWorkbench(page, {
+    chromeVariant: 'web',
+    executionChannel: 'offline-stub',
+    fixturePreset: 'raw-ids-and-english-bots',
+    omitDirectory: true,
+    theme: 'light',
+  });
+  await page.getByRole('navigation', { name: '主导航' }).getByRole('button', { name: '对话' }).click();
+  await page.getByRole('button', { name: '查看全部 Bot' }).click();
+  await expect(page.getByRole('heading', { level: 1, name: '我的 Bot' })).toBeVisible();
+  const webFallbackDirText = await readVisibleSurfaceText(page);
+  expectNoInternalLeaks(webFallbackDirText);
+  expect(webFallbackDirText).not.toContain('Chief of Staff Coordinator · ');
+  expect(webFallbackDirText).not.toContain('Technical & Market Researcher · ');
+  expect(webFallbackDirText).toContain('幕僚长');
+  expect(webFallbackDirText).toContain('研究员');
+  expect(webFallbackDirText).toContain('Acme Custom Analyst');
+  expect(webFallbackDirText).toContain('Tracks weekly SaaS pricing');
 });

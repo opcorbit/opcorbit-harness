@@ -1420,7 +1420,13 @@ export function UnifiedWorkbench({
               <NeedsYouDecisionCard
                 key={card.id}
                 actorId={index?.preferenceScope ?? state.ip01?.deploymentId ?? 'anonymous'}
-                decision={{ ...card, botName: name(card.botId) }}
+                decision={{
+                  ...card,
+                  botName: name(card.botId),
+                  ...(card.targetLabel
+                    ? { targetLabel: formatSpaceDisplayName({ kind: 'project', projectId: card.targetLabel }, index?.projectId, project) }
+                    : {}),
+                }}
                 readOnly={readOnly}
                 displayedNotice={IP01_INTERNAL_NOTICE}
                 onMarkDecisionRead={adapter.onMarkDecisionRead}
@@ -2539,6 +2545,8 @@ export function UnifiedWorkbench({
     botId: target,
     conversationId: threadId ?? '',
   };
+  // F3: When an explicit target messageId is requested and missing, clear turn actions (never fall back to last message).
+  const currentMessage = resolveCurrentTurnMessage(scopedMessages, messageTarget, liveThread);
   const turnMessage = turnPanel?.source && sameMessage(turnPanel.source) ?
     scopedMessages.find((m) => m.id === turnPanel.source?.messageId) : undefined;
   const wb30TurnMessage = turnMessage && activeWb30Conversation
@@ -2549,11 +2557,11 @@ export function UnifiedWorkbench({
     messageId: turnMessage.id,
     revision: wb30TurnMessage?.ref.revision ?? ('message:' + turnMessage.id),
   } : undefined;
-  const turnRunId =
-    turnPanel?.source?.runId ??
-    wb30TurnMessage?.runId ??
-    (threadId ? latestRunIdByConv[threadId] : undefined) ??
-    (liveThread && turnMessage?.streaming ? state.activeRunId ?? undefined : undefined);
+  const turnRunId = wb30TurnMessage
+    ? (turnPanel?.source?.runId ?? wb30TurnMessage.runId ?? undefined)
+    : (turnPanel?.source?.runId
+      ?? (liveThread && turnMessage?.streaming ? state.activeRunId ?? undefined : undefined)
+      ?? (turnMessage?.id === currentMessage?.id && threadId ? latestRunIdByConv[threadId] : undefined));
   const turnEvidenceKey = turn ? `${turn.conversationId}:${turn.messageId}` : undefined;
   const turnArtifactRef = turn && activeWb30Conversation
     ? activeWb30Conversation.artifactRefs.find((a) => a.sourceMessageId === turn.messageId)
@@ -2723,7 +2731,7 @@ export function UnifiedWorkbench({
       run: { ...ref, runId: runDto.runId },
       title: runDto.state === 'completed' ? '执行完成' : runDto.state === 'stopped' ? '已停止执行' : '正在生成回复',
       status,
-      scopeLabel: project,
+      scopeLabel: activeSpaceLabel,
       steps: runDto.steps.map((s) => ({
         id: s.id,
         title: s.title,
@@ -3276,8 +3284,6 @@ export function UnifiedWorkbench({
     return scopedMessages.find((message) => message.id === messageId && message.role === 'assistant' && !message.streaming);
   }
 
-  // F3: When an explicit target messageId is requested and missing, clear turn actions (never fall back to last message).
-  const currentMessage = resolveCurrentTurnMessage(scopedMessages, messageTarget, liveThread);
   const messageRef: ChatMessageRef | undefined = currentMessage && threadId ? {
     messageId: currentMessage.id,
     ...(activeProjectId ? { projectId: activeProjectId } : {}),
@@ -4492,9 +4498,7 @@ export function UnifiedWorkbench({
                         projectId: currentProject,
                         space: currentProject ? { kind: 'project' as const, projectId: currentProject } : { kind: 'personal' as const },
                         name: meta.name,
-                        responsibility: isDesktop
-                          ? meta.responsibility
-                          : (b.name !== meta.name ? b.name + ' · ' + meta.responsibility : meta.responsibility),
+                        responsibility: meta.responsibility,
                         scopeLabel: evaluated.capabilities.canStart ? project : project + ' · ' + (evaluated.capabilities.unavailableReason ?? '不可发起工作'),
                         status: evaluated.lifecycle,
                         lifecycle: evaluated.lifecycle,

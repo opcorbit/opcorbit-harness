@@ -647,7 +647,10 @@ function createHarnessData(config: MacEmbedHarnessConfig) {
         messageId === replyMsgId
           ? ok(evidenceDto)
           : Promise.resolve({ ok: false as const, status: 404, code: 'NOT_FOUND' as const, message: 'no evidence', retryable: false, error: { code: 'NOT_FOUND' as const, httpStatus: 404, message: 'no evidence', retryable: false } }),
-      getRun: () => ok(runDto),
+      getRun: (requestedRunId: string) =>
+        requestedRunId === runId
+          ? ok(runDto)
+          : Promise.resolve({ ok: false as const, status: 404, code: 'NOT_FOUND' as const, message: 'run not found', retryable: false, error: { code: 'NOT_FOUND' as const, httpStatus: 404, message: 'run not found', retryable: false } }),
       getOperation: () => Promise.resolve({ ok: false as const, status: 404, code: 'NOT_FOUND' as const, message: 'not found', retryable: false, error: { code: 'NOT_FOUND' as const, httpStatus: 404, message: 'not found', retryable: false } }),
       getArtifactPlan: () => Promise.resolve({ ok: false as const, status: 404, code: 'NOT_FOUND' as const, message: 'not found', retryable: false, error: { code: 'NOT_FOUND' as const, httpStatus: 404, message: 'not found', retryable: false } }),
       getPlan: () => Promise.resolve({ ok: false as const, status: 404, code: 'NOT_FOUND' as const, message: 'not found', retryable: false, error: { code: 'NOT_FOUND' as const, httpStatus: 404, message: 'not found', retryable: false } }),

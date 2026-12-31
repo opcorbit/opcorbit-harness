@@ -582,5 +582,9 @@ describe('E-T3-01 (unit): ChatWorkspace desktop compact footer & top channel ded
     expect(wbSource).toMatch(/desktopCompactActions=\{isDesktop\}/);
     expect(wbSource).toMatch(/suppressTopChannelBanner=\{isDesktop\}/);
     expect(wbSource).toMatch(/\{!isDesktop\s*&&\s*currentMessage\s*&&\s*messageRef\s*&&\s*<div className="wb30-actions wb30-turn-actions"/);
+    // R1 regression guards: S1-01 per-message runId isolation, S1-02 detail card targetLabel hygiene, #5111592066 clean fallback
+    expect(wbSource).toMatch(/const turnRunId = wb30TurnMessage\s*\?\s*\(turnPanel\?\.source\?\.runId \?\? wb30TurnMessage\.runId \?\? undefined\)/);
+    expect(wbSource).toMatch(/card\.targetLabel\s*\?\s*\{\s*targetLabel:\s*formatSpaceDisplayName\(/);
+    expect(wbSource).not.toContain("b.name !== meta.name ? b.name + ' · '");
   });
 });
