@@ -18,6 +18,7 @@ export {
   ReleaseStore,
   getReleaseStore,
   issueDigestBoundRelease,
+  parseStrictUtcIsoTimestampMs,
   resetReleaseStore,
   type HumanTakeoverResult,
   type InvalidateOpportunityCascadeInput,

@@ -364,6 +364,93 @@ describe('engineering OS gate', { concurrency: 8 }, () => {
     const greenReport = await jsonResult(root, 0);
     assert.equal(greenReport.errorCount, 0);
   });
+
+  test('clock-determinism AST guard enforces scope-local freezes, catches multiline/template/Date.parse/assignment/regex cases, and avoids prose false positives', async (t) => {
+    const { root, write } = await fixture(t);
+    const expiryKey = 'expires' + 'At';
+    const bombIso = '2026-12-31T00:00:00.000Z';
+
+    // 1. Sibling it() freezing & restoring timers must NOT exempt another it(), nor post-useRealTimers code
+    await write('tests/unit/scope-leak.test.ts', [
+      "describe('scope leak', () => {",
+      "  it('freezes locally', () => {",
+      '    vi.useFakeTimers();',
+      `    vi.setSystemTime(new Date('2026-12-30T00:00:00.000Z'));`,
+      `    const ok = { ${expiryKey}: '${bombIso}' };`,
+      '    vi.useRealTimers();',
+      `    const afterRestore = { ${expiryKey}: '${bombIso}' };`,
+      '    void ok; void afterRestore;',
+      '  });',
+      "  it('unfrozen sibling with vi.useFakeTimers() and setSystemTime() in title', () => {",
+      `    const sibling = { ${expiryKey}: '${bombIso}' };`,
+      '    void sibling;',
+      '  });',
+      '});',
+      '',
+    ].join('\n'));
+
+    // 2. Multiline, Date.parse, static template, member assignment, and regex literals
+    await write('tests/unit/ast-variants.test.ts', [
+      'const obj = {',
+      `  ${expiryKey}:`,
+      `    '${bombIso}',`,
+      '};',
+      `const parsed = { ${expiryKey}: Date.parse('${bombIso}') };`,
+      `const templated = { ${expiryKey}: \`${bombIso}\` };`,
+      `const wrapped = { ${expiryKey}: new Date(\n  '${bombIso}',\n) };`,
+      `const target: Record<string, string> = {};`,
+      `target.${expiryKey} = '${bombIso}';`,
+      'const re1 = /[/*]/;',
+      `const afterRegex1 = { ${expiryKey}: '${bombIso}' };`,
+      `const re2 = /[//]/; const ${expiryKey} = '${bombIso}';`,
+      'void obj; void parsed; void templated; void wrapped; void target; void re1; void afterRegex1; void re2;',
+      '',
+    ].join('\n'));
+
+    // 3. Valid cases: prose example string, relative math, and enclosing beforeEach freeze
+    await write('tests/unit/ast-safe.test.ts', [
+      `const docExample = "example: { ${expiryKey}: '${bombIso}' }";`,
+      `const rel1 = { ${expiryKey}: new Date(Date.now() + 86_400_000).toISOString() };`,
+      `const rel2 = { ${expiryKey}: Date.parse('${bombIso}') + 3600_000 };`,
+      "describe('frozen by beforeEach', () => {",
+      '  beforeEach(() => {',
+      '    vi.useFakeTimers();',
+      `    vi.setSystemTime(new Date('2026-12-30T00:00:00.000Z'));`,
+      '  });',
+      '  afterEach(() => { vi.useRealTimers(); });',
+      "  it('uses frozen clock safely', () => {",
+      `    const frozen = { ${expiryKey}: '${bombIso}' };`,
+      '    void frozen;',
+      '  });',
+      '});',
+      'void docExample; void rel1; void rel2;',
+      '',
+    ].join('\n'));
+
+    const report = await jsonResult(root, 1);
+    const clockCheck = report.checks.find((c) => c.rule === 'clock-determinism');
+    assert.ok(clockCheck);
+
+    // scope-leak.test.ts: line 7 (after useRealTimers) & line 11 (sibling it); line 5 MUST pass
+    expectFailure(report, 'clock-determinism', 'tests/unit/scope-leak.test.ts', 7, /expiresAt/);
+    expectFailure(report, 'clock-determinism', 'tests/unit/scope-leak.test.ts', 11, /expiresAt/);
+    assert.ok(
+      !clockCheck.violations.some((v) => v.file === 'tests/unit/scope-leak.test.ts' && v.line === 5),
+      'line 5 inside active frozen clock must not fail',
+    );
+
+    // ast-variants.test.ts: all 7 variants caught at exact lines
+    for (const expectedLine of [3, 5, 6, 7, 11, 13, 14]) {
+      expectFailure(report, 'clock-determinism', 'tests/unit/ast-variants.test.ts', expectedLine, /expiresAt/);
+    }
+
+    // ast-safe.test.ts: zero false positives
+    assert.equal(
+      clockCheck.violations.filter((v) => v.file === 'tests/unit/ast-safe.test.ts').length,
+      0,
+      JSON.stringify(clockCheck.violations),
+    );
+  });
 });
 
 const baselineRoot = process.env.ENGINEERING_OS_BASELINE_ROOT;

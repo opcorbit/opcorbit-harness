@@ -36,6 +36,12 @@ function parseDotEnvFile(filePath: string): Record<string, string> {
  * ~/.config/opcorbit-harness/pg-dev.env (Role J local bootstrap location).
  */
 export function loadPgTestEnv(): PgTestEnv {
+  if (process.env.OPCORBIT_TIME_TRAVEL_NO_PG === '1') {
+    throw new Error(
+      'Live PostgreSQL disabled under OPCORBIT_TIME_TRAVEL_NO_PG=1',
+    );
+  }
+
   const fileEnv = parseDotEnvFile(
     path.join(os.homedir(), '.config', 'opcorbit-harness', 'pg-dev.env'),
   );

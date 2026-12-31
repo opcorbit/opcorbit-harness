@@ -1,6 +1,7 @@
 import { lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync, statSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import ts from 'typescript';
 
 const coreDocs = [
   ['BETS.md', ''],
@@ -37,17 +38,21 @@ const leakPatterns = [
 const clockIgnoredDirs = new Set(['node_modules', '.next', 'dist', 'coverage', '.git']);
 const clockCodeExts = new Set(['.ts', '.tsx', '.js', '.mjs', '.cjs']);
 const clockScanExts = new Set([...clockCodeExts, '.json']);
-const expiryFieldPattern = '(?:expiresAt|grantExpiresAt|expires_at|grant_expires_at|leaseExpiresAt|lease_expires_at|validUntil|valid_until)';
-const expiryPropertyRegex = new RegExp(
-  `(?:["'])?\\b(${expiryFieldPattern})\\b(?:["'])?\\s*:\\s*(?:new\\s+Date\\s*\\(\\s*)?["'](\\d{4}-\\d{2}-\\d{2}(?:[T ][\\d:.+-Z]+)?)["']`,
+const expiryFieldNames = new Set([
+  'expiresAt',
+  'grantExpiresAt',
+  'expires_at',
+  'grant_expires_at',
+  'leaseExpiresAt',
+  'lease_expires_at',
+  'validUntil',
+  'valid_until',
+]);
+const isoDateLiteralRegex = /^(\d{4})-\d{2}-\d{2}(?:[T ][\d:.+-Z]+)?$/;
+const jsonExpiryPropertyRegex = new RegExp(
+  `"(${[...expiryFieldNames].join('|')})"\\s*:\\s*"(\\d{4}-\\d{2}-\\d{2}(?:[T ][\\d:.+-Z]+)?)"`,
   'g',
 );
-const expiryBindingRegex = new RegExp(
-  `\\b(?:const|let|var)\\s+(${expiryFieldPattern})\\b(?:\\s*:[^=]+)?\\s*=\\s*(?:new\\s+Date\\s*\\(\\s*)?["'](\\d{4}-\\d{2}-\\d{2}(?:[T ][\\d:.+-Z]+)?)["']`,
-  'g',
-);
-const fakeTimersPattern = /\b(?:vi|jest)\.useFakeTimers\s*\(/;
-const setSystemTimePattern = /\bsetSystemTime\s*\(/;
 
 function physicalLines(content) {
   const lines = content.replace(/^\uFEFF/, '').split(/\r\n|\n|\r/);
@@ -305,66 +310,353 @@ function checkLeaks(root, privateIdentifiers) {
   return report('public-repo-leaks', `Scanned ${files} file(s) and symbolic link(s)`, violations);
 }
 
-function stripJsCommentsPreserveLines(content) {
-  let out = '';
-  let state = 'normal';
-  for (let i = 0; i < content.length; i++) {
-    const ch = content[i];
-    const next = content[i + 1];
-    if (state === 'normal') {
-      if (ch === '/' && next === '/') {
-        state = 'lineComment';
-        i++;
-        continue;
-      }
-      if (ch === '/' && next === '*') {
-        state = 'blockComment';
-        i++;
-        continue;
-      }
-      if (ch === "'") {
-        state = 'single';
-        out += ch;
-        continue;
-      }
-      if (ch === '"') {
-        state = 'double';
-        out += ch;
-        continue;
-      }
-      if (ch === '`') {
-        state = 'template';
-        out += ch;
-        continue;
-      }
-      out += ch;
-    } else if (state === 'lineComment') {
-      if (ch === '\n' || ch === '\r') {
-        state = 'normal';
-        out += ch;
-      }
-    } else if (state === 'blockComment') {
-      if (ch === '*' && next === '/') {
-        state = 'normal';
-        i++;
-      } else if (ch === '\n' || ch === '\r') {
-        out += ch;
-      }
-    } else {
-      out += ch;
-      if (ch === '\\' && i + 1 < content.length) {
-        out += next;
-        i++;
-      } else if (
-        (state === 'single' && ch === "'") ||
-        (state === 'double' && ch === '"') ||
-        (state === 'template' && ch === '`')
-      ) {
-        state = 'normal';
-      }
+function scriptKindForExt(ext) {
+  switch (ext) {
+    case '.tsx':
+      return ts.ScriptKind.TSX;
+    case '.ts':
+      return ts.ScriptKind.TS;
+    default:
+      return ts.ScriptKind.JS;
+  }
+}
+
+function unwrapExpression(expr) {
+  let current = expr;
+  while (
+    ts.isParenthesizedExpression(current) ||
+    ts.isAsExpression(current) ||
+    ts.isSatisfiesExpression(current) ||
+    ts.isNonNullExpression(current) ||
+    ts.isTypeAssertionExpression(current)
+  ) {
+    current = current.expression;
+  }
+  return current;
+}
+
+function matchIsoStringNode(node) {
+  if (!ts.isStringLiteral(node) && !ts.isNoSubstitutionTemplateLiteral(node)) {
+    return null;
+  }
+  const match = isoDateLiteralRegex.exec(node.text.trim());
+  if (!match) return null;
+  return { literal: node.text, year: Number(match[1]) };
+}
+
+function extractHardcodedIsoLiteral(expr) {
+  const e = unwrapExpression(expr);
+  const direct = matchIsoStringNode(e);
+  if (direct) return direct;
+
+  // `new Date('2026-12-31T00:00:00.000Z')`
+  if (
+    ts.isNewExpression(e) &&
+    ts.isIdentifier(e.expression) &&
+    e.expression.text === 'Date' &&
+    e.arguments?.length === 1
+  ) {
+    return matchIsoStringNode(unwrapExpression(e.arguments[0]));
+  }
+
+  // `Date.parse('2026-12-31T00:00:00.000Z')`
+  if (
+    ts.isCallExpression(e) &&
+    ts.isPropertyAccessExpression(e.expression) &&
+    ts.isIdentifier(e.expression.expression) &&
+    e.expression.expression.text === 'Date' &&
+    e.expression.name.text === 'parse' &&
+    e.arguments.length === 1
+  ) {
+    return matchIsoStringNode(unwrapExpression(e.arguments[0]));
+  }
+
+  // `new Date('2026-12-31T00:00:00.000Z').toISOString()`
+  if (
+    ts.isCallExpression(e) &&
+    ts.isPropertyAccessExpression(e.expression) &&
+    e.expression.name.text === 'toISOString' &&
+    e.arguments.length === 0
+  ) {
+    return extractHardcodedIsoLiteral(e.expression.expression);
+  }
+
+  return null;
+}
+
+function propertyNameText(nameNode) {
+  if (ts.isIdentifier(nameNode) || ts.isStringLiteral(nameNode) || ts.isNoSubstitutionTemplateLiteral(nameNode)) {
+    return nameNode.text;
+  }
+  return null;
+}
+
+function assignmentTargetField(leftNode) {
+  const left = unwrapExpression(leftNode);
+  if (ts.isIdentifier(left)) return left.text;
+  if (ts.isPropertyAccessExpression(left)) return left.name.text;
+  if (ts.isElementAccessExpression(left) && left.argumentExpression) {
+    const arg = unwrapExpression(left.argumentExpression);
+    if (ts.isStringLiteral(arg) || ts.isNoSubstitutionTemplateLiteral(arg)) {
+      return arg.text;
     }
   }
-  return out;
+  return null;
+}
+
+function rootCalleeName(expr) {
+  let current = unwrapExpression(expr);
+  while (ts.isCallExpression(current) || ts.isPropertyAccessExpression(current)) {
+    if (ts.isCallExpression(current)) {
+      current = unwrapExpression(current.expression);
+    } else {
+      current = unwrapExpression(current.expression);
+    }
+  }
+  return ts.isIdentifier(current) ? current.text : null;
+}
+
+function classifyClockCall(callExpr) {
+  const callee = unwrapExpression(callExpr.expression);
+  if (!ts.isPropertyAccessExpression(callee)) return null;
+  const method = callee.name.text;
+  const root = rootCalleeName(callee.expression);
+  if (root !== 'vi' && root !== 'jest') return null;
+
+  if (method === 'useFakeTimers') {
+    let pinsNow = false;
+    const firstArg = callExpr.arguments[0] ? unwrapExpression(callExpr.arguments[0]) : null;
+    if (firstArg && ts.isObjectLiteralExpression(firstArg)) {
+      pinsNow = firstArg.properties.some(
+        (prop) =>
+          (ts.isPropertyAssignment(prop) || ts.isShorthandPropertyAssignment(prop)) &&
+          propertyNameText(prop.name) === 'now',
+      );
+    }
+    return { kind: 'useFakeTimers', pinsNow };
+  }
+  if (method === 'setSystemTime') {
+    return { kind: 'setSystemTime' };
+  }
+  if (method === 'useRealTimers') {
+    return { kind: 'useRealTimers' };
+  }
+  return null;
+}
+
+function isFunctionLikeNode(node) {
+  return (
+    ts.isFunctionDeclaration(node) ||
+    ts.isFunctionExpression(node) ||
+    ts.isArrowFunction(node) ||
+    ts.isMethodDeclaration(node) ||
+    ts.isGetAccessorDeclaration(node) ||
+    ts.isSetAccessorDeclaration(node)
+  );
+}
+
+function scanCodeAstForClockViolations(relFile, raw, ext, violations) {
+  const sourceFile = ts.createSourceFile(
+    relFile,
+    raw,
+    ts.ScriptTarget.Latest,
+    true,
+    scriptKindForExt(ext),
+  );
+
+  function recordIfViolation(field, valueExpr, state) {
+    if (!field || !expiryFieldNames.has(field)) return;
+    if (state.fakeTimers && state.systemTime) return;
+    const hardcoded = extractHardcodedIsoLiteral(valueExpr);
+    if (!hardcoded || hardcoded.year <= 2020) return;
+    const { line } = sourceFile.getLineAndCharacterOfPosition(valueExpr.getStart(sourceFile));
+    violations.push(
+      issue(
+        relFile,
+        line + 1,
+        `Hardcoded ISO expiry/lease literal on "${field}" without active frozen clock; use a relative offset, vi.useFakeTimers()+setSystemTime() in scope, or <=2020 expired sentinel`,
+      ),
+    );
+  }
+
+  function applyStateFromCall(callExpr, state) {
+    const effect = classifyClockCall(callExpr);
+    if (!effect) return;
+    if (effect.kind === 'useFakeTimers') {
+      state.fakeTimers = true;
+      if (effect.pinsNow) state.systemTime = true;
+    } else if (effect.kind === 'setSystemTime') {
+      state.systemTime = true;
+    } else if (effect.kind === 'useRealTimers') {
+      state.fakeTimers = false;
+      state.systemTime = false;
+    }
+  }
+
+  function walkExpressionOrClause(node, state, hookFrozen) {
+    if (!node) return;
+
+    if (isFunctionLikeNode(node)) {
+      analyzeFunctionBody(node, { fakeTimers: state.fakeTimers, systemTime: state.systemTime }, hookFrozen);
+      return;
+    }
+
+    if (ts.isPropertyAssignment(node)) {
+      const field = propertyNameText(node.name);
+      recordIfViolation(field, node.initializer, state);
+      walkExpressionOrClause(node.initializer, state, hookFrozen);
+      return;
+    }
+
+    if (ts.isVariableDeclaration(node)) {
+      const field = ts.isIdentifier(node.name) ? node.name.text : null;
+      if (node.initializer) {
+        recordIfViolation(field, node.initializer, state);
+        walkExpressionOrClause(node.initializer, state, hookFrozen);
+      }
+      return;
+    }
+
+    if (
+      ts.isBinaryExpression(node) &&
+      node.operatorToken.kind === ts.SyntaxKind.EqualsToken
+    ) {
+      const field = assignmentTargetField(node.left);
+      recordIfViolation(field, node.right, state);
+      walkExpressionOrClause(node.left, state, hookFrozen);
+      walkExpressionOrClause(node.right, state, hookFrozen);
+      return;
+    }
+
+    if (ts.isCallExpression(node)) {
+      // Evaluate callee first so chained `vi.useFakeTimers().setSystemTime(...)` applies in order.
+      walkExpressionOrClause(node.expression, state, hookFrozen);
+      const calleeRoot = rootCalleeName(node.expression);
+      const isDescribe = calleeRoot === 'describe';
+      const isItOrTest = calleeRoot === 'it' || calleeRoot === 'test';
+      const isBeforeHook = calleeRoot === 'beforeEach' || calleeRoot === 'beforeAll';
+      const isAfterHook = calleeRoot === 'afterEach' || calleeRoot === 'afterAll';
+
+      for (const arg of node.arguments) {
+        if (isFunctionLikeNode(arg) && (isDescribe || isItOrTest || isBeforeHook || isAfterHook)) {
+          if (isDescribe) {
+            analyzeFunctionBody(arg, { fakeTimers: hookFrozen, systemTime: hookFrozen }, hookFrozen);
+          } else if (isItOrTest) {
+            analyzeFunctionBody(arg, { fakeTimers: hookFrozen, systemTime: hookFrozen }, hookFrozen);
+          } else if (isBeforeHook) {
+            const hookState = { fakeTimers: false, systemTime: false };
+            analyzeFunctionBody(arg, hookState, false);
+            if (hookState.fakeTimers && hookState.systemTime) {
+              state._hookFrozenOut = true;
+            }
+          } else if (isAfterHook) {
+            analyzeFunctionBody(arg, { fakeTimers: false, systemTime: false }, false);
+          }
+        } else {
+          walkExpressionOrClause(arg, state, hookFrozen);
+        }
+      }
+
+      applyStateFromCall(node, state);
+      return;
+    }
+
+    ts.forEachChild(node, (child) => walkExpressionOrClause(child, state, hookFrozen));
+  }
+
+  function analyzeFunctionBody(fnNode, localState, inheritedHookFrozen) {
+    if (!fnNode.body) return;
+    if (ts.isBlock(fnNode.body)) {
+      analyzeStatements(fnNode.body.statements, localState, inheritedHookFrozen);
+    } else {
+      walkExpressionOrClause(fnNode.body, localState, inheritedHookFrozen);
+    }
+  }
+
+  function analyzeStatement(stmt, state, hookFrozenRef) {
+    if (ts.isFunctionDeclaration(stmt)) {
+      // Named helper functions only inherit enclosing beforeEach hook freeze, not sibling test local freezes.
+      analyzeFunctionBody(
+        stmt,
+        { fakeTimers: hookFrozenRef.value, systemTime: hookFrozenRef.value },
+        hookFrozenRef.value,
+      );
+      return;
+    }
+
+    if (ts.isBlock(stmt)) {
+      analyzeStatements(stmt.statements, state, hookFrozenRef.value);
+      return;
+    }
+
+    if (ts.isTryStatement(stmt)) {
+      const tryState = { fakeTimers: state.fakeTimers, systemTime: state.systemTime };
+      analyzeStatements(stmt.tryBlock.statements, tryState, hookFrozenRef.value);
+      if (stmt.catchClause) {
+        const catchState = { fakeTimers: state.fakeTimers, systemTime: state.systemTime };
+        analyzeStatements(stmt.catchClause.block.statements, catchState, hookFrozenRef.value);
+      }
+      if (stmt.finallyBlock) {
+        // Finally runs unconditionally (e.g. `finally { vi.useRealTimers(); }`) and updates outer state.
+        state.fakeTimers = tryState.fakeTimers;
+        state.systemTime = tryState.systemTime;
+        analyzeStatements(stmt.finallyBlock.statements, state, hookFrozenRef.value);
+      } else {
+        state.fakeTimers = tryState.fakeTimers;
+        state.systemTime = tryState.systemTime;
+      }
+      return;
+    }
+
+    if (ts.isIfStatement(stmt)) {
+      walkExpressionOrClause(stmt.expression, state, hookFrozenRef.value);
+      const thenState = { fakeTimers: state.fakeTimers, systemTime: state.systemTime };
+      analyzeStatement(stmt.thenStatement, thenState, { value: hookFrozenRef.value });
+      if (stmt.elseStatement) {
+        const elseState = { fakeTimers: state.fakeTimers, systemTime: state.systemTime };
+        analyzeStatement(stmt.elseStatement, elseState, { value: hookFrozenRef.value });
+      }
+      return;
+    }
+
+    if (
+      ts.isForStatement(stmt) ||
+      ts.isForOfStatement(stmt) ||
+      ts.isForInStatement(stmt) ||
+      ts.isWhileStatement(stmt) ||
+      ts.isDoStatement(stmt)
+    ) {
+      if (ts.isForStatement(stmt)) {
+        if (stmt.initializer) walkExpressionOrClause(stmt.initializer, state, hookFrozenRef.value);
+        if (stmt.condition) walkExpressionOrClause(stmt.condition, state, hookFrozenRef.value);
+        if (stmt.incrementor) walkExpressionOrClause(stmt.incrementor, state, hookFrozenRef.value);
+      } else if (ts.isForOfStatement(stmt) || ts.isForInStatement(stmt)) {
+        walkExpressionOrClause(stmt.initializer, state, hookFrozenRef.value);
+        walkExpressionOrClause(stmt.expression, state, hookFrozenRef.value);
+      } else {
+        walkExpressionOrClause(stmt.expression, state, hookFrozenRef.value);
+      }
+      const loopState = { fakeTimers: state.fakeTimers, systemTime: state.systemTime };
+      analyzeStatement(stmt.statement, loopState, { value: hookFrozenRef.value });
+      return;
+    }
+
+    state._hookFrozenOut = false;
+    walkExpressionOrClause(stmt, state, hookFrozenRef.value);
+    if (state._hookFrozenOut) {
+      hookFrozenRef.value = true;
+      state._hookFrozenOut = false;
+    }
+  }
+
+  function analyzeStatements(statements, state, inheritedHookFrozen) {
+    const hookFrozenRef = { value: inheritedHookFrozen };
+    for (const stmt of statements) {
+      analyzeStatement(stmt, state, hookFrozenRef);
+    }
+  }
+
+  analyzeStatements(sourceFile.statements, { fakeTimers: false, systemTime: false }, false);
 }
 
 function clockScanRoots(root) {
@@ -397,38 +689,29 @@ function checkClockDeterminism(root) {
 
     const raw = readFileSync(fullPath, 'utf8');
     scannedFiles++;
-    const isJson = ext === '.json';
-    const normalized = isJson ? raw : stripJsCommentsPreserveLines(raw);
-
-    // Files that explicitly freeze the system clock via useFakeTimers + setSystemTime are deterministic.
-    if (!isJson && fakeTimersPattern.test(normalized) && setSystemTimePattern.test(normalized)) {
-      return;
-    }
-
-    const lines = physicalLines(normalized);
-    lines.forEach((line, index) => {
-      const patterns = isJson ? [expiryPropertyRegex] : [expiryPropertyRegex, expiryBindingRegex];
-      for (const regex of patterns) {
-        regex.lastIndex = 0;
+    if (ext === '.json') {
+      const lines = physicalLines(raw);
+      lines.forEach((line, index) => {
+        jsonExpiryPropertyRegex.lastIndex = 0;
         let match;
-        while ((match = regex.exec(line)) !== null) {
+        while ((match = jsonExpiryPropertyRegex.exec(line)) !== null) {
           const field = match[1];
-          const literal = match[2];
-          const year = Number(literal.slice(0, 4));
-          // Safe historical expired sentinel (<= 2020) always remains expired.
-          if (year <= 2020) continue;
-          // Static JSON fixtures cannot compute Date.now(); far-future sentinels (>= 2099) are allowed there.
-          if (isJson && year >= 2099) continue;
+          const year = Number(match[2].slice(0, 4));
+          // Safe historical expired sentinel (<= 2020) or static JSON far-future sentinel (>= 2099)
+          if (year <= 2020 || year >= 2099) continue;
           violations.push(
             issue(
               relFile,
               index + 1,
-              `Hardcoded ISO expiry/lease literal on "${field}" without frozen clock; use a relative offset, vi.useFakeTimers()+setSystemTime(), or <=2020 expired sentinel`,
+              `Hardcoded near-term ISO expiry/lease literal on "${field}" in JSON fixture; use <=2020 expired sentinel or >=2099 far-future sentinel`,
             ),
           );
         }
-      }
-    });
+      });
+      return;
+    }
+
+    scanCodeAstForClockViolations(relFile, raw, ext, violations);
   }
 
   function visit(relPath) {

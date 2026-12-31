@@ -18,6 +18,7 @@ import {
   constantTimeSha256Equals,
   constantWorkLookup,
   getReleaseStore,
+  parseStrictUtcIsoTimestampMs,
   sha256Bytes,
   type ConstantWorkLookupResult,
   type ReleaseStore,
@@ -777,6 +778,7 @@ export class DeliverableStore {
         SCOPE_MISMATCH: 403,
         RELEASE_NOT_ACTIVE: 409,
         RELEASE_EXPIRED: 409,
+        INVALID_TIMESTAMP: 422,
         SOURCE_UNREADABLE_FROZEN: 409,
         STALE_POLICY_EPOCH: 409,
         STALE_EVIDENCE_VERSION: 409,
@@ -788,6 +790,7 @@ export class DeliverableStore {
         SCOPE_MISMATCH: 'FORGED_OR_INVALID_RELEASE',
         RELEASE_NOT_ACTIVE: 'FORGED_OR_INVALID_RELEASE',
         RELEASE_EXPIRED: 'FORGED_OR_INVALID_RELEASE',
+        INVALID_TIMESTAMP: 'INVALID_RENDER_INPUT',
         SOURCE_UNREADABLE_FROZEN: 'SOURCE_UNREADABLE_FROZEN',
         STALE_POLICY_EPOCH: 'STALE_POLICY_EPOCH',
         STALE_EVIDENCE_VERSION: 'STALE_EVIDENCE_VERSION',
@@ -1125,6 +1128,19 @@ export class DeliverableStore {
       };
     }
 
+    if (
+      providedNow !== undefined &&
+      parseStrictUtcIsoTimestampMs(providedNow) === null
+    ) {
+      return {
+        ok: false,
+        status: 422,
+        code: 'INVALID_RENDER_INPUT',
+        message:
+          'Invalid now timestamp: expected strict UTC ISO-8601 datetime ending with Z',
+      };
+    }
+
     const now = providedNow ?? new Date().toISOString();
     const verify = this.releaseStore.verifyReleaseForStage04({
       tenantId: previous.record.tenantId,
@@ -1141,15 +1157,17 @@ export class DeliverableStore {
     if (!verify.valid) {
       return {
         ok: false,
-        status: 409,
+        status: verify.code === 'INVALID_TIMESTAMP' ? 422 : 409,
         code:
-          verify.code === 'SOURCE_UNREADABLE_FROZEN'
-            ? 'SOURCE_UNREADABLE_FROZEN'
-            : verify.code === 'STALE_POLICY_EPOCH'
-              ? 'STALE_POLICY_EPOCH'
-              : verify.code === 'STALE_EVIDENCE_VERSION'
-                ? 'STALE_EVIDENCE_VERSION'
-                : 'FORGED_OR_INVALID_RELEASE',
+          verify.code === 'INVALID_TIMESTAMP'
+            ? 'INVALID_RENDER_INPUT'
+            : verify.code === 'SOURCE_UNREADABLE_FROZEN'
+              ? 'SOURCE_UNREADABLE_FROZEN'
+              : verify.code === 'STALE_POLICY_EPOCH'
+                ? 'STALE_POLICY_EPOCH'
+                : verify.code === 'STALE_EVIDENCE_VERSION'
+                  ? 'STALE_EVIDENCE_VERSION'
+                  : 'FORGED_OR_INVALID_RELEASE',
         message: verify.message,
       };
     }
@@ -1449,15 +1467,17 @@ export class DeliverableStore {
     if (!verify.valid) {
       return {
         ok: false,
-        status: 409,
+        status: verify.code === 'INVALID_TIMESTAMP' ? 422 : 409,
         code:
-          verify.code === 'SOURCE_UNREADABLE_FROZEN'
-            ? 'SOURCE_UNREADABLE_FROZEN'
-            : verify.code === 'STALE_POLICY_EPOCH'
-              ? 'STALE_POLICY_EPOCH'
-              : verify.code === 'STALE_EVIDENCE_VERSION'
-                ? 'STALE_EVIDENCE_VERSION'
-                : 'FORGED_OR_INVALID_RELEASE',
+          verify.code === 'INVALID_TIMESTAMP'
+            ? 'INVALID_RENDER_INPUT'
+            : verify.code === 'SOURCE_UNREADABLE_FROZEN'
+              ? 'SOURCE_UNREADABLE_FROZEN'
+              : verify.code === 'STALE_POLICY_EPOCH'
+                ? 'STALE_POLICY_EPOCH'
+                : verify.code === 'STALE_EVIDENCE_VERSION'
+                  ? 'STALE_EVIDENCE_VERSION'
+                  : 'FORGED_OR_INVALID_RELEASE',
         message: verify.message,
       };
     }

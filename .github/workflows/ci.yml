@@ -70,5 +70,8 @@ jobs:
       - name: Check Engineering OS
         if: ${{ hashFiles('scripts/check-engineering-os.mjs') != '' }}
         run: node scripts/check-engineering-os.mjs
+      - name: Test Engineering OS Gate
+        if: ${{ hashFiles('tests/engineering-os/check-engineering-os.test.mjs') != '' }}
+        run: node --test tests/engineering-os/check-engineering-os.test.mjs
       - name: Time-Travel Clock Determinism Gate (+400d)
         run: pnpm run test:time-travel

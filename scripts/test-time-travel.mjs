@@ -28,37 +28,28 @@ const PRELOAD_PATH = path.resolve(__dirname, 'lib', 'time-travel-preload.mjs');
 const DEFAULT_OFFSET_DAYS = 400;
 
 /**
- * Transparent exclusion list for suites that depend on unshifted external
- * PostgreSQL `NOW()` or real-time C01 busy-wait millisecond latency benchmarks.
+ * Transparent file-level exclusion list ONLY for suites whose entire file requires
+ * an external live PostgreSQL 18 server (`NOW()` is outside the Node preload).
+ * Mixed files (e.g. `l0-invalidation-sql`, `w0-a-pg18-k1-acceptance`, `c01-revocation-block`,
+ * `g01-sandbox`, `ip01-s06-http-integration`) stay INCLUDED and use `OPCORBIT_TIME_TRAVEL_NO_PG=1`
+ * to skip only their live-PG / busy-wait benchmark blocks while executing all pure unit tests.
  */
 const EXCLUDED_INTEGRATION_SUITES = [
   {
-    glob: 'tests/integration/**',
-    reason: 'Live PostgreSQL 18 DDL/NOW() cross-client integration suites (DB clock is external to Node preload)',
-  },
-  {
-    glob: 'tests/unit/w0-a-advisory-lock-socket-drop.test.ts',
-    reason: 'Live PostgreSQL advisory lock / socket-drop integration test',
-  },
-  {
-    glob: 'tests/unit/w1-s1/l0-invalidation-sql.test.ts',
-    reason: 'Live PostgreSQL L0 SQL invalidation suite using DB-side NOW()',
+    glob: 'tests/integration/w0-k1-cross-client-e2e.test.ts',
+    reason: 'Entire file is a live PostgreSQL 18 cross-client E2E suite (external DB NOW())',
   },
   {
     glob: 'tests/recovery/pg18-isolated-recovery.test.ts',
-    reason: 'Live PostgreSQL 18 isolated recovery integration test',
+    reason: 'Entire file is a live PostgreSQL 18 isolated recovery integration suite',
   },
   {
     glob: 'tests/unit/w1-s2/commands-dispatch.test.ts',
-    reason: 'Live PostgreSQL command/lease dispatch integration test using DB-side NOW()',
+    reason: 'Entire file is a live PostgreSQL command/lease dispatch integration suite (DB-side NOW())',
   },
   {
     glob: 'tests/unit/w1-s2/control-plane-c01.test.ts',
-    reason: 'Live PostgreSQL control_epochs + C01 real-time latency integration suite',
-  },
-  {
-    glob: 'tests/faults/c01-revocation-block.test.ts',
-    reason: 'Real-time C01 out-of-event-loop busy-wait P95<=100ms latency benchmark',
+    reason: 'Entire file is a live PostgreSQL control_epochs + C01 latency integration suite',
   },
 ];
 
@@ -76,6 +67,7 @@ function buildShiftedEnv(days) {
     delete env[key];
   }
   env.OPCORBIT_TIME_TRAVEL_DAYS = String(days);
+  env.OPCORBIT_TIME_TRAVEL_NO_PG = '1';
   const importFlag = `--import ${pathToFileURL(PRELOAD_PATH).href}`;
   env.NODE_OPTIONS = env.NODE_OPTIONS
     ? `${env.NODE_OPTIONS} ${importFlag}`

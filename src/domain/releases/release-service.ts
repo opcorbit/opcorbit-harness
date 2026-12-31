@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import type { Actor } from '@contracts/identity';
+import { IsoTimestampSchema, type Actor } from '@contracts/identity';
 import {
   AuthorizationPurposeSchema,
   type SmeSeparationOfDuties,
@@ -194,6 +194,45 @@ export type IssueReleaseResult =
       returnPath?: string;
     };
 
+const STRICT_UTC_ISO_REGEX =
+  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?Z$/;
+
+/**
+ * Strictly validates a UTC ISO-8601 timestamp (must end with `Z`, satisfy
+ * `IsoTimestampSchema`, and round-trip calendar fields with zero rollover such
+ * as `2026-02-30`). Returns epoch ms or `null` if invalid.
+ */
+export function parseStrictUtcIsoTimestampMs(value: string): number | null {
+  if (typeof value !== 'string') return null;
+  const match = STRICT_UTC_ISO_REGEX.exec(value);
+  if (!match) return null;
+  if (!IsoTimestampSchema.safeParse(value).success) return null;
+
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const second = Number(match[6]);
+
+  const ms = Date.parse(value);
+  if (!Number.isFinite(ms)) return null;
+
+  const check = new Date(ms);
+  if (
+    check.getUTCFullYear() !== year ||
+    check.getUTCMonth() + 1 !== month ||
+    check.getUTCDate() !== day ||
+    check.getUTCHours() !== hour ||
+    check.getUTCMinutes() !== minute ||
+    check.getUTCSeconds() !== second
+  ) {
+    return null;
+  }
+
+  return ms;
+}
+
 export type VerifyReleaseForStage04Result =
   | {
       valid: true;
@@ -207,6 +246,7 @@ export type VerifyReleaseForStage04Result =
         | 'SCOPE_MISMATCH'
         | 'RELEASE_NOT_ACTIVE'
         | 'RELEASE_EXPIRED'
+        | 'INVALID_TIMESTAMP'
         | 'DIGEST_MISMATCH'
         | 'STALE_POLICY_EPOCH'
         | 'STALE_EVIDENCE_VERSION'
@@ -913,13 +953,26 @@ export class ReleaseStore {
       };
     }
 
-    const nowMs = Date.parse(params.now ?? new Date().toISOString());
-    const expiresAtMs = Date.parse(rec.expiresAt);
-    if (
-      !Number.isFinite(nowMs) ||
-      !Number.isFinite(expiresAtMs) ||
-      nowMs >= expiresAtMs
-    ) {
+    const effectiveNow = params.now ?? new Date().toISOString();
+    const nowMs = parseStrictUtcIsoTimestampMs(effectiveNow);
+    if (nowMs === null) {
+      return {
+        valid: false,
+        code: 'INVALID_TIMESTAMP',
+        message: 'Invalid evaluation timestamp: expected strict UTC ISO-8601 datetime ending with Z',
+      };
+    }
+
+    const expiresAtMs = parseStrictUtcIsoTimestampMs(rec.expiresAt);
+    if (expiresAtMs === null) {
+      return {
+        valid: false,
+        code: 'INVALID_TIMESTAMP',
+        message: `Release ${rec.releaseId} has an invalid expiresAt timestamp`,
+      };
+    }
+
+    if (nowMs >= expiresAtMs) {
       rec.status = 'expired';
       return {
         valid: false,
