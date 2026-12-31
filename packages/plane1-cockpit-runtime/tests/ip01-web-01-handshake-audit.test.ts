@@ -9,10 +9,11 @@ import fs from 'node:fs';
 import * as http from 'node:http';
 import * as https from 'node:https';
 import { createRequire } from 'node:module';
-import { createServer } from 'node:net';
+import { createServer, type AddressInfo } from 'node:net';
 import { hostname } from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
+import { Worker } from 'node:worker_threads';
 import { Pool } from 'pg';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { HttpCockpitAdapter } from '../src/http-cockpit-adapter.ts';
@@ -664,5 +665,164 @@ describe('P1-05 production startup and ordered reconciliation', () => {
     expect(restarted.status()).toMatchObject({
       state: 'readonly_pending_verification', reason: 'audit_integrity_unverified', bootGeneration: 1,
     });
+  });
+});
+
+describe('Issue #7 cold-start guard hardening', () => {
+  it('#7.1 freezes when a worker_threads.Worker is created during the cold-start window', async () => {
+    const { env, verifier, startIp01Host } = await startupFixture();
+    const server = await startIp01Host(env, async (config) => {
+      const worker = new Worker(
+        'import("node:worker_threads").then(({ parentPort }) => parentPort?.postMessage("egress-probe"));',
+        { eval: true },
+      );
+      try {
+        await new Promise<void>((resolve, reject) => {
+          worker.once('error', reject);
+          worker.once('exit', () => resolve());
+        });
+      } finally {
+        await worker.terminate();
+      }
+      return verifier(config);
+    });
+    await assertStartupFreeze(() => startIp01Host(env, verifier), server);
+  });
+
+  it('#7.1 allows unrelated concurrent workers outside startup scope and post-seal workers', async () => {
+    const { env, verifier, startIp01Host } = await startupFixture();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const starting = startIp01Host(env, async (config) => {
+      await gate;
+      return verifier(config);
+    });
+    const unrelated = new Worker('', { eval: true });
+    try {
+      await new Promise<void>((resolve) => unrelated.once('exit', () => resolve()));
+    } finally {
+      await unrelated.terminate();
+    }
+    release();
+    const server = await starting;
+    stops.push(server.stop);
+    expect(server.status()).toMatchObject({ state: 'ready', bootGeneration: 1 });
+
+    // Post-seal worker must also work without affecting the ready host.
+    const postSeal = new Worker('', { eval: true });
+    try {
+      await new Promise<void>((resolve) => postSeal.once('exit', () => resolve()));
+    } finally {
+      await postSeal.terminate();
+    }
+    expect(server.status()).toMatchObject({ state: 'ready', bootGeneration: 1 });
+  });
+
+  it.each(['LOCALHOST', 'LocalHost', ' LOCALHOST '])(
+    '#7.2 allows valid case-variant loopback host %j without false-positive lockdown',
+    async (candidateHost) => {
+      const loopback = http.createServer((_req, res) => res.end('ok'));
+      await new Promise<void>((resolve, reject) => {
+        loopback.once('error', reject);
+        loopback.listen(0, '127.0.0.1', resolve);
+      });
+      try {
+        const address = loopback.address();
+        if (!address || typeof address === 'string') {
+          throw new Error('Expected OS-assigned loopback AddressInfo');
+        }
+        const loopbackPort = (address as AddressInfo).port;
+        const { env, verifier, startIp01Host } = await startupFixture();
+
+        const server = await startIp01Host(env, async (config) => {
+          await new Promise<void>((resolve, reject) => {
+            const req = http.request(
+              {
+                host: candidateHost,
+                port: loopbackPort,
+                agent: false,
+                lookup(_host, options, done) {
+                  if (options.all) done(null, [{ address: '127.0.0.1', family: 4 }], 4);
+                  else done(null, '127.0.0.1', 4);
+                },
+              },
+              (res) => {
+                res.resume();
+                res.once('end', resolve);
+              },
+            );
+            req.once('error', reject);
+            req.end();
+          });
+          return verifier(config);
+        });
+        stops.push(server.stop);
+        expect(server.status()).toMatchObject({ state: 'ready', bootGeneration: 1 });
+        expect(server.audit.records().map(({ type }) => type)).toEqual(['host_start', 'refresh_suppressed']);
+      } finally {
+        await new Promise<void>((resolve) => {
+          loopback.close(() => resolve());
+          loopback.closeAllConnections();
+        });
+      }
+    },
+  );
+
+  it.each(['LOCALHOST.evil.com', '127.0.0.1.evil.com', 'LOCALHOST@evil.com', 'example.com'])(
+    '#7.2 still blocks non-loopback lookalike host %j during cold-start window',
+    async (maliciousHost) => {
+      const { env, verifier, startIp01Host } = await startupFixture();
+      const server = await startIp01Host(env, async (config) => {
+        const code = await new Promise<string | undefined>((resolve, reject) => {
+          const req = http.request(
+            {
+              hostname: maliciousHost,
+              port: Number(env.PLANE1_PORT),
+              agent: false,
+              lookup(_host, _options, done) {
+                done(Object.assign(new Error('Synthetic offline DNS failure'), { code: 'ENOTFOUND' }), '', 4);
+              },
+            },
+            () => reject(new Error('Offline probe unexpectedly connected')),
+          );
+          req.once('error', (error: NodeJS.ErrnoException) => resolve(error.code));
+          req.end();
+        });
+        expect(code).toBe('ENOTFOUND');
+        return verifier(config);
+      });
+      await assertStartupFreeze(() => startIp01Host(env, verifier), server);
+    },
+  );
+
+  it('#7.1 freezes when a CommonJS worker_threads.Worker is created during the cold-start window', async () => {
+    const { env, verifier, startIp01Host } = await startupFixture();
+    const cjsWorkerThreads = requireBuiltin('node:worker_threads') as typeof import('node:worker_threads');
+    const server = await startIp01Host(env, async (config) => {
+      const worker = new cjsWorkerThreads.Worker('', { eval: true });
+      try {
+        await new Promise<void>((resolve, reject) => {
+          worker.once('error', reject);
+          worker.once('exit', () => resolve());
+        });
+      } finally {
+        await worker.terminate();
+      }
+      return verifier(config);
+    });
+    await assertStartupFreeze(() => startIp01Host(env, verifier), server);
+  });
+
+  it('#7.2 isLoopbackHost strictly normalizes case/whitespace while rejecting non-loopback hosts', async () => {
+    const { isLoopbackHost } = await import('../scripts/start-host.ts');
+    for (const allowed of ['127.0.0.1', 'localhost', 'LOCALHOST', 'LocalHost', ' LOCALHOST ', '[::1]', '::1', ' [::1] ']) {
+      expect(isLoopbackHost(allowed)).toBe(true);
+    }
+    for (const denied of [
+      'LOCALHOST.evil.com', '127.0.0.1.evil.com', 'LOCALHOST@evil.com', 'example.com',
+      'localhost:19621', '0.0.0.0', '127.0.0.2', '', '   ', undefined,
+    ]) {
+      expect(isLoopbackHost(denied)).toBe(false);
+    }
   });
 });

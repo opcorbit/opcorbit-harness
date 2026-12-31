@@ -75,6 +75,13 @@ function observeSyncProcesses(observer: () => void): (() => void) | undefined {
   };
 }
 
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]', '::1']);
+
+export function isLoopbackHost(host: string | undefined): boolean {
+  if (typeof host !== 'string') return false;
+  return LOOPBACK_HOSTS.has(host.trim().toLowerCase());
+}
+
 function observeIp01Startup() {
   const scope = new AsyncLocalStorage<boolean>();
   const calls: (Ip01ObservedCall & { target?: string })[] = [];
@@ -85,6 +92,7 @@ function observeIp01Startup() {
   const processHook = createHook({
     init(_id, type) {
       if (type === 'PROCESSWRAP') observe('process');
+      else if (type === 'WORKER') observe('worker');
     },
   }).enable();
   const unobserveSyncProcesses = observeSyncProcesses(() => observe('process-sync'));
@@ -92,13 +100,12 @@ function observeIp01Startup() {
   const httpCreated = channel('http.client.request.created');
   const httpStarted = channel('http.client.request.start');
   const httpRequests = new WeakSet<ClientRequest>();
-  const loopback = ['127.0.0.1', 'localhost', '[::1]', '::1'];
   const onUndici = (event: unknown) => {
     if (!scope.getStore()) return;
     const origin = (event as { request?: { origin?: string } })?.request?.origin;
     try {
       const host = origin ? new URL(origin).hostname : undefined;
-      if (!host || !loopback.includes(host)) observe('undici', host);
+      if (!isLoopbackHost(host)) observe('undici', host);
     } catch {
       observe('undici');
     }
@@ -111,7 +118,7 @@ function observeIp01Startup() {
       httpRequests.add(request);
     }
     const host = request?.host;
-    if (!host || !loopback.includes(host)) observe('http', host);
+    if (!isLoopbackHost(host)) observe('http', host);
   };
   undici.subscribe(onUndici);
   httpCreated.subscribe(onHttp);
