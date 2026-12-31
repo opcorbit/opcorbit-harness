@@ -3190,4 +3190,608 @@ process.stdin.on('end', () => {
       'max',
     ]);
   });
+
+  it('enforces 10_000ms quota timeout, per-source single-flight dedup, non-blocking first-screen reads, convergent ?refresh=1, disconnect-safe turn wait, and clean stop()', async () => {
+    type QuotaPayloadWithRefresh = Plane1QuotaResponse & {
+      quotaRefresh?: import('../src/server.ts').Plane1QuotaRefreshStatus;
+    };
+
+    // Part A: default 10_000ms timeout, <50ms start/reads/async refresh, single-flight dedup, independent agy retry
+    const dataDirA = createTempDir('p1-gap1b-e6a-');
+    const seenTimeouts: Partial<Record<'agy' | 'codex' | 'grok', number>> = {};
+    let grokCalls = 0;
+    let grokCompleted = false;
+    let agyCalls = 0;
+    let agyFirstDoneAt = 0;
+    let agyRetryStartedWhileGrokInFlight = false;
+
+    const sleepWithAbort = (ms: number, signal?: AbortSignal) =>
+      new Promise<boolean>((resolve) => {
+        if (signal?.aborted) { resolve(true); return; }
+        const onAbort = () => { clearTimeout(t); resolve(true); };
+        const t = setTimeout(() => { signal?.removeEventListener('abort', onAbort); resolve(false); }, ms);
+        t.unref();
+        signal?.addEventListener('abort', onAbort, { once: true });
+      });
+
+    const runnerA: CliCommandRunner = async (binary, _args, options) => {
+      if (binary.includes('grok')) {
+        seenTimeouts.grok = options.timeoutMs;
+        grokCalls += 1;
+        const aborted = await sleepWithAbort(350, options.signal);
+        if (aborted) return { stdout: '', stderr: '', exitCode: null, timedOut: true, errorCode: 'ABORT_ERR' };
+        grokCompleted = true;
+        return { stdout: 'Grok daily usage: 25% used\n', stderr: '', exitCode: 0, timedOut: false };
+      }
+      if (binary.includes('agy')) {
+        seenTimeouts.agy = options.timeoutMs;
+        agyCalls += 1;
+        const callNo = agyCalls;
+        if (callNo === 1) {
+          await sleepWithAbort(35, options.signal);
+          agyFirstDoneAt = Date.now();
+          return { stdout: '', stderr: 'transient agy quota failure', exitCode: 1, timedOut: false };
+        }
+        agyRetryStartedWhileGrokInFlight = !grokCompleted;
+        await sleepWithAbort(20, options.signal);
+        return {
+          stdout: JSON.stringify({
+            buckets: [
+              { id: 'gemini-5h', used_percent: 41, window: '5h', reset_at: new Date(Date.now() + 2 * 3600_000).toISOString() },
+              { id: '3p-5h', used_percent: 52, window: '5h', reset_at: new Date(Date.now() + 2 * 3600_000).toISOString() },
+            ],
+          }),
+          stderr: '',
+          exitCode: 0,
+          timedOut: false,
+        };
+      }
+      seenTimeouts.codex = options.timeoutMs;
+      await sleepWithAbort(20, options.signal);
+      return { stdout: 'Codex 5h usage: 30% used (resets in 3h)\n', stderr: '', exitCode: 0, timedOut: false };
+    };
+
+    const serverA = new Plane1RuntimeServer({
+      dataDir: dataDirA,
+      quotaCliRunner: runnerA,
+      quotaRefreshIntervalMs: 0,
+      serveHostApp: false,
+    });
+    activeServers.push(serverA);
+
+    const startBegin = Date.now();
+    const addrA = await serverA.start();
+    expect(Date.now() - startBegin).toBeLessThan(50);
+
+    // 5 concurrent GET /quota + 1 GET /quota?refresh=1&async=1 -> all <50ms, grok spawned once
+    const readsBegin = Date.now();
+    const readResponses = await Promise.all([
+      ...Array.from({ length: 5 }, () =>
+        fetch(`${addrA.url}/api/plane1/quota`, { headers: authHeaders(serverA) }).then((r) => r.json() as Promise<QuotaPayloadWithRefresh>),
+      ),
+      fetch(`${addrA.url}/api/plane1/quota?refresh=1&async=1`, { headers: authHeaders(serverA) }).then(
+        (r) => r.json() as Promise<QuotaPayloadWithRefresh>,
+      ),
+    ]);
+    expect(Date.now() - readsBegin).toBeLessThan(50);
+    for (const payload of readResponses) {
+      expect(payload.ok).toBe(true);
+      expect(payload.quotaRefresh?.refreshing).toBe(true);
+    }
+    expect(grokCalls).toBe(1);
+    expect(seenTimeouts).toEqual({ agy: 10_000, codex: 10_000, grok: 10_000 });
+
+    // Wait for agy #1 failure + >=10ms gap (avoids same-ms guard drop) while grok is STILL in flight
+    const waitStart = Date.now();
+    while (agyFirstDoneAt === 0 && Date.now() - waitStart < 300) {
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    expect(agyFirstDoneAt).toBeGreaterThan(0);
+    await new Promise((r) => setTimeout(r, 12));
+    expect(grokCompleted).toBe(false);
+
+    // Explicit ?refresh=1 immediately retries failed agy while reusing in-flight grok, and waits to converge
+    const converged = (await (
+      await fetch(`${addrA.url}/api/plane1/quota?refresh=1`, { headers: authHeaders(serverA) })
+    ).json()) as QuotaPayloadWithRefresh;
+    expect(agyRetryStartedWhileGrokInFlight).toBe(true);
+    expect(grokCalls).toBe(1);
+    expect(agyCalls).toBe(2);
+    expect(converged.buckets.find((b) => b.channel === 'agy_gemini')?.usedPercent).toBe(41);
+    expect(converged.buckets.find((b) => b.channel === 'agy_3p_serial')?.usedPercent).toBe(52);
+    expect(converged.buckets.find((b) => b.channel === 'grok')?.usedPercent).toBe(25);
+    expect(converged.quotaRefresh?.state).toBe('ready');
+    expect(converged.quotaRefresh?.refreshing).toBe(false);
+    expect(converged.quotaRefresh?.collectorErrors).toEqual({});
+    await serverA.stop();
+
+    // Part B: POST /turns disconnect during slow quota wait (3p + fixed runId), Node 24 R2-N-01 healthy wait + concurrent runId race, and 0-wait cached dispatch
+    const dataDirB = createTempDir('p1-gap1b-e6b-');
+    const spawnLogPath = path.join(dataDirB, 'agy-spawns.log');
+    const fakeAgyBin = path.join(dataDirB, 'fake-agy-e6.mjs');
+    fs.writeFileSync(
+      fakeAgyBin,
+      `#!/usr/bin/env node
+import fs from 'node:fs';
+fs.appendFileSync(${JSON.stringify(spawnLogPath)}, 'spawn\\n');
+process.stdin.resume();
+process.stdin.on('end', () => {
+  process.stdout.write(JSON.stringify({ event: 'init', init: { model: 'gemini-4-neon', conversation_id: 'agy_e6_s1' } }) + '\\n');
+  process.stdout.write(JSON.stringify({ event: 'step_update', step_update: { step_type: 'agent_response', text_delta: 'E6_TURN_OK' } }) + '\\n');
+  process.stdout.write(JSON.stringify({ event: 'result', result: { status: 'SUCCESS', conversation_id: 'agy_e6_s1', response: 'E6_TURN_OK' } }) + '\\n');
+  process.exit(0);
+});
+`,
+      { mode: 0o755 },
+    );
+    const readSpawnCount = () =>
+      fs.existsSync(spawnLogPath) ? fs.readFileSync(spawnLogPath, 'utf8').trim().split('\n').filter(Boolean).length : 0;
+
+    let releaseAgyFirst!: () => void;
+    const agyFirstGate = new Promise<void>((resolve) => { releaseAgyFirst = resolve; });
+    let agyBCount = 0;
+    let agySecondCompleted = false;
+
+    const runnerB: CliCommandRunner = async (binary, _args, options) => {
+      if (binary.includes('agy')) {
+        agyBCount += 1;
+        if (agyBCount === 1) {
+          await agyFirstGate;
+        } else {
+          await sleepWithAbort(350, options.signal);
+          agySecondCompleted = true;
+        }
+        return {
+          stdout: JSON.stringify({
+            buckets: [
+              { id: 'gemini-5h', used_percent: 30, window: '5h', reset_at: new Date(Date.now() + 2 * 3600_000).toISOString() },
+              { id: '3p-5h', used_percent: 40, window: '5h', reset_at: new Date(Date.now() + 2 * 3600_000).toISOString() },
+            ],
+          }),
+          stderr: '',
+          exitCode: 0,
+          timedOut: false,
+        };
+      }
+      return { stdout: 'Grok daily usage: 20% used\n', stderr: '', exitCode: 0, timedOut: false };
+    };
+
+    const serverB = new Plane1RuntimeServer({
+      dataDir: dataDirB,
+      quotaCliRunner: runnerB,
+      byosDrivers: { agy: { binaryPath: fakeAgyBin, defaultProtocol: 'stream-json' } },
+      quotaRefreshIntervalMs: 0,
+      serveHostApp: false,
+    });
+    activeServers.push(serverB);
+    const addrB = await serverB.start();
+
+    // Disconnect client while POST /turns (3p claude-opus-5-5) is waiting on initial agy quota collection
+    const reusableRunId = 'run_e6_disconnect_reuse_01';
+    await new Promise<void>((resolve) => {
+      const reqBody = JSON.stringify({
+        runId: reusableRunId,
+        botId: 'bot_engineer',
+        driverId: 'agy',
+        model: 'claude-opus-5-5',
+        effort: 'high',
+        prompt: 'aborted during quota wait',
+      });
+      const clientReq = http.request({
+        host: '127.0.0.1',
+        port: addrB.port,
+        method: 'POST',
+        path: '/api/plane1/turns',
+        headers: {
+          Host: `127.0.0.1:${addrB.port}`,
+          'Content-Type': 'application/json',
+          Accept: 'text/event-stream',
+          'Content-Length': String(Buffer.byteLength(reqBody)),
+          [PLANE1_SESSION_TOKEN_HEADER]: serverB.sessionToken,
+        },
+      });
+      clientReq.on('error', () => {});
+      clientReq.write(reqBody);
+      clientReq.end();
+      setTimeout(() => {
+        clientReq.destroy();
+        setTimeout(resolve, 35);
+      }, 35);
+    });
+    expect(readSpawnCount()).toBe(0);
+    expect(serverB.serialMutex.getState('3p').locked).toBe(false);
+
+    // R2-N-01 lock: send 2 healthy concurrent POST /turns with the SAME reusableRunId while agy #1 is STILL in flight
+    const makeTurnFetch = () =>
+      fetch(`${addrB.url}/api/plane1/turns`, {
+        method: 'POST',
+        headers: authHeaders(serverB, { 'Content-Type': 'application/json', Accept: 'text/event-stream' }),
+        body: JSON.stringify({
+          runId: reusableRunId,
+          botId: 'bot_engineer',
+          driverId: 'agy',
+          model: 'claude-opus-5-5',
+          effort: 'high',
+          prompt: 'healthy after disconnect',
+        }),
+      });
+    const concurrentP1 = makeTurnFetch();
+    const concurrentP2 = makeTurnFetch();
+    await new Promise((r) => setTimeout(r, 30));
+    releaseAgyFirst();
+    const [res1, res2] = await Promise.all([concurrentP1, concurrentP2]);
+    const sorted = [res1, res2].sort((a, b) => a.status - b.status);
+    expect(sorted[0]?.status).toBe(200);
+    expect(sorted[1]?.status).toBe(409);
+    const sseOk = await sorted[0]!.text();
+    const conflictJson = (await sorted[1]!.json()) as { code: string };
+    expect(sseOk).toContain('event: turn_done');
+    expect(sseOk).toContain('E6_TURN_OK');
+    expect(conflictJson.code).toBe('ERR_RUN_ID_CONFLICT');
+    expect(readSpawnCount()).toBe(1);
+    expect(serverB.serialMutex.getState('3p').locked).toBe(false);
+
+    // Cached buckets already exist -> trigger slow 350ms background refresh and verify POST /turns dispatches with 0 wait
+    await new Promise((r) => setTimeout(r, 10));
+    const asyncTrigger = await fetch(`${addrB.url}/api/plane1/quota?refresh=1&async=1`, { headers: authHeaders(serverB) });
+    expect(asyncTrigger.status).toBe(200);
+    const fastTurnStart = Date.now();
+    const fastTurnRes = await fetch(`${addrB.url}/api/plane1/turns`, {
+      method: 'POST',
+      headers: authHeaders(serverB, { 'Content-Type': 'application/json', Accept: 'text/event-stream' }),
+      body: JSON.stringify({
+        runId: 'run_e6_cached_zero_wait',
+        botId: 'bot_engineer',
+        driverId: 'agy',
+        model: 'gemini-4-neon',
+        effort: 'high',
+        prompt: 'dispatch without waiting for periodic refresh',
+      }),
+    });
+    expect(fastTurnRes.status).toBe(200);
+    const fastSse = await fastTurnRes.text();
+    expect(fastSse).toContain('event: turn_done');
+    expect(Date.now() - fastTurnStart).toBeLessThan(250);
+    expect(agySecondCompleted).toBe(false);
+    await serverB.stop();
+
+    // Part C: hung 9_000ms collector (ignoring AbortSignal) + throwing collector -> stop() aborts signal, settles <200ms, 0 UnhandledPromiseRejection
+    const dataDirC = createTempDir('p1-gap1b-e6c-');
+    const observedSignals: Array<AbortSignal | undefined> = [];
+    const unhandledErrors: unknown[] = [];
+    const onUnhandled = (reason: unknown) => { unhandledErrors.push(reason); };
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      const hungRunner: CliCommandRunner = async (binary, _args, options) => {
+        observedSignals.push(options.signal);
+        if (binary.includes('codex')) {
+          throw new Error('simulated collector crash');
+        }
+        return await new Promise((resolve) => {
+          const t = setTimeout(
+            () => resolve({ stdout: '', stderr: '', exitCode: 0, timedOut: false }),
+            9_000,
+          );
+          t.unref();
+        });
+      };
+      const serverC = new Plane1RuntimeServer({
+        dataDir: dataDirC,
+        quotaCliRunner: hungRunner,
+        quotaRefreshIntervalMs: 60_000,
+        serveHostApp: false,
+      });
+      activeServers.push(serverC);
+      await serverC.start();
+      await new Promise((r) => setTimeout(r, 15));
+      expect(observedSignals.length).toBeGreaterThanOrEqual(2);
+      expect(observedSignals.every((s) => s?.aborted === false)).toBe(true);
+
+      const stopStart = Date.now();
+      await serverC.stop();
+      expect(Date.now() - stopStart).toBeLessThan(200);
+      expect(observedSignals.every((s) => s?.aborted === true)).toBe(true);
+      await new Promise((r) => setTimeout(r, 20));
+      expect(unhandledErrors).toEqual([]);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
+  });
+
+  it('selects worst bucket per family, escalates stale buckets to amber on collector failure, enforces source-aware fail-closed 429, and preserves IP01 isolation', async () => {
+    type QuotaPayloadWithRefresh = Plane1QuotaResponse & {
+      attemptId?: string;
+      quotaRefresh?: import('../src/server.ts').Plane1QuotaRefreshStatus;
+    };
+
+    // Part A: worst bucket per family (gemini-5h 15% green vs gemini-weekly 92% red) & stale bucket escalation on timeout
+    const dataDirA = createTempDir('p1-gap1b-e7a-');
+    let grokShouldTimeout = false;
+    const runnerA: CliCommandRunner = async (binary) => {
+      if (binary.includes('agy')) {
+        return {
+          stdout: JSON.stringify({
+            buckets: [
+              { id: 'gemini-5h', used_percent: 15, window: '5h', reset_at: new Date(Date.now() + 3 * 3600_000).toISOString() },
+              { id: 'gemini-weekly', used_percent: 92, window: 'weekly', reset_at: new Date(Date.now() + 4 * 24 * 3600_000).toISOString() },
+              { id: '3p-5h', used_percent: 20, window: '5h', reset_at: new Date(Date.now() + 3 * 3600_000).toISOString() },
+            ],
+          }),
+          stderr: '',
+          exitCode: 0,
+          timedOut: false,
+        };
+      }
+      if (binary.includes('grok')) {
+        if (!grokShouldTimeout) {
+          return { stdout: 'Grok daily usage: 25% used\n', stderr: '', exitCode: 0, timedOut: false };
+        }
+        return { stdout: '', stderr: '', exitCode: null, timedOut: true };
+      }
+      return { stdout: 'Codex 5h usage: 10% used\n', stderr: '', exitCode: 0, timedOut: false };
+    };
+
+    const serverA = new Plane1RuntimeServer({
+      dataDir: dataDirA,
+      quotaCliRunner: runnerA,
+      quotaRefreshIntervalMs: 0,
+      serveHostApp: false,
+    });
+    activeServers.push(serverA);
+    const addrA = await serverA.start();
+
+    const firstQuota = (await (
+      await fetch(`${addrA.url}/api/plane1/quota?refresh=1`, { headers: authHeaders(serverA) })
+    ).json()) as QuotaPayloadWithRefresh;
+    const geminiBucket = firstQuota.buckets.find((b) => b.channel === 'agy_gemini');
+    expect(geminiBucket?.usedPercent).toBe(92);
+    expect(geminiBucket?.status).toBe('red');
+    expect(firstQuota.buckets.find((b) => b.channel === 'grok')?.status).toBe('green');
+
+    // Wait >=10ms then refresh again -> grok times out -> cached 25% bucket MUST escalate from green to amber with stale detail
+    await new Promise((r) => setTimeout(r, 12));
+    grokShouldTimeout = true;
+    await fetch(`${addrA.url}/api/plane1/quota?refresh=1`, { headers: authHeaders(serverA) });
+    const staleQuota = (await (
+      await fetch(`${addrA.url}/api/plane1/quota`, { headers: authHeaders(serverA) })
+    ).json()) as QuotaPayloadWithRefresh;
+    const staleGrok = staleQuota.buckets.find((b) => b.channel === 'grok');
+    expect(staleGrok?.usedPercent).toBe(25);
+    expect(staleGrok?.status).toBe('amber');
+    expect(staleGrok?.detail).toContain('stale');
+    expect(staleGrok?.detail).toMatch(/timeout|timed out/i);
+    expect(staleQuota.quotaRefresh?.state).toBe('degraded');
+    expect(staleQuota.quotaRefresh?.stale).toBe(true);
+    expect(staleQuota.quotaRefresh?.collectorErrors.grok).toMatch(/timed out/i);
+    expect(Object.prototype.hasOwnProperty.call(staleQuota, 'collectorErrors')).toBe(false);
+    await serverA.stop();
+
+    // Part B: source-aware fail-closed 429 (grok 0-bucket -> 429/0 spawn; agy -> 200; codex degraded -> default 200 + amber, explicit true -> 429; empty collectors -> 200)
+    const dataDirB = createTempDir('p1-gap1b-e7b-');
+    const makeMockDriver = (name: 'agy' | 'grok' | 'codex') => {
+      const logFile = path.join(dataDirB, `${name}-spawns.log`);
+      const binFile = path.join(dataDirB, `mock-${name}-e7.mjs`);
+      const frames =
+        name === 'agy'
+          ? [
+              { event: 'init', init: { model: 'gemini-4-neon', conversation_id: 'e7_agy_1' } },
+              { event: 'step_update', step_update: { step_type: 'agent_response', text_delta: 'E7_AGY_OK' } },
+              { event: 'result', result: { status: 'SUCCESS', conversation_id: 'e7_agy_1', response: 'E7_AGY_OK' } },
+            ]
+          : name === 'grok'
+            ? [
+                { type: 'system', subtype: 'init', session_id: 'e7_grok_1', model: 'grok-4.7' },
+                { type: 'assistant', model_call_id: 'mc_e7', session_id: 'e7_grok_1', message: { role: 'assistant', content: [{ type: 'text', text: 'E7_GROK_OK' }] } },
+                { type: 'result', subtype: 'success', is_error: false, session_id: 'e7_grok_1', model: 'grok-4.7', result: 'E7_GROK_OK', usage: { inputTokens: 10, outputTokens: 2, cacheReadTokens: 0 } },
+              ]
+            : [
+                { type: 'thread.started', thread_id: 'e7_codex_1', model: 'gpt-6.3-astra' },
+                { type: 'item.completed', item: { type: 'agent_message', text: 'E7_CODEX_OK' } },
+                { type: 'turn.completed', usage: { input_tokens: 10, output_tokens: 2, cached_input_tokens: 0 } },
+              ];
+      fs.writeFileSync(
+        binFile,
+        `#!/usr/bin/env node
+import fs from 'node:fs';
+fs.appendFileSync(${JSON.stringify(logFile)}, 'spawn\\n');
+process.stdin.resume();
+process.stdin.on('end', () => {
+  for (const f of ${JSON.stringify(frames)}) process.stdout.write(JSON.stringify(f) + '\\n');
+  process.exit(0);
+});
+`,
+        { mode: 0o755 },
+      );
+      const count = () =>
+        fs.existsSync(logFile) ? fs.readFileSync(logFile, 'utf8').trim().split('\n').filter(Boolean).length : 0;
+      return { binFile, count };
+    };
+
+    const mockAgy = makeMockDriver('agy');
+    const mockGrok = makeMockDriver('grok');
+    const mockCodex = makeMockDriver('codex');
+
+    const runnerB: CliCommandRunner = async (binary) => {
+      if (binary.includes('agy')) {
+        return {
+          stdout: JSON.stringify({
+            buckets: [
+              { id: 'gemini-5h', used_percent: 36, window: '5h', reset_at: new Date(Date.now() + 2 * 3600_000).toISOString() },
+              { id: '3p-5h', used_percent: 40, window: '5h', reset_at: new Date(Date.now() + 2 * 3600_000).toISOString() },
+            ],
+          }),
+          stderr: '',
+          exitCode: 0,
+          timedOut: false,
+        };
+      }
+      if (binary.includes('grok')) {
+        return { stdout: '', stderr: '', exitCode: null, timedOut: true };
+      }
+      return { stdout: '', stderr: "error: unknown command 'usage'", exitCode: 2, timedOut: false };
+    };
+
+    const serverB = new Plane1RuntimeServer({
+      dataDir: dataDirB,
+      quotaCliRunner: runnerB,
+      byosDrivers: {
+        agy: { binaryPath: mockAgy.binFile },
+        grok: { binaryPath: mockGrok.binFile },
+        codex: { binaryPath: mockCodex.binFile },
+      },
+      quotaRefreshIntervalMs: 0,
+      serveHostApp: false,
+    });
+    activeServers.push(serverB);
+    const addrB = await serverB.start();
+
+    const quotaB = (await (
+      await fetch(`${addrB.url}/api/plane1/quota?refresh=1`, { headers: authHeaders(serverB) })
+    ).json()) as QuotaPayloadWithRefresh;
+    expect(quotaB.buckets.find((b) => b.channel === 'codex')?.status).toBe('amber');
+    expect(quotaB.quotaRefresh?.collectorErrors.codex).toBeTruthy();
+    expect(quotaB.quotaRefresh?.collectorErrors.grok).toBeTruthy();
+
+    // grok 0-bucket -> 429 block_no_bucket_telemetry, 0 spawn
+    const grokBlocked = await fetch(`${addrB.url}/api/plane1/turns`, {
+      method: 'POST',
+      headers: authHeaders(serverB, { 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ botId: 'bot_engineer', driverId: 'grok', model: 'grok-4.7', effort: 'high', prompt: 'blocked' }),
+    });
+    expect(grokBlocked.status).toBe(429);
+    const grokBlockedJson = (await grokBlocked.json()) as { code: string; decision: { decision: string } };
+    expect(grokBlockedJson.code).toBe('ERR_QUOTA_BLOCKED');
+    expect(grokBlockedJson.decision.decision).toBe('block_no_bucket_telemetry');
+    expect(mockGrok.count()).toBe(0);
+
+    // agy has 36% bucket -> 200 SSE
+    const agyOk = await fetch(`${addrB.url}/api/plane1/turns`, {
+      method: 'POST',
+      headers: authHeaders(serverB, { 'Content-Type': 'application/json', Accept: 'text/event-stream' }),
+      body: JSON.stringify({ botId: 'bot_engineer', driverId: 'agy', model: 'gemini-4-neon', effort: 'high', prompt: 'ok' }),
+    });
+    expect(agyOk.status).toBe(200);
+    expect(await agyOk.text()).toContain('E7_AGY_OK');
+    expect(mockAgy.count()).toBe(1);
+
+    // codex degraded -> default does NOT 429-deadlock (offline mock binary, 0 real codex calls)
+    const codexOk = await fetch(`${addrB.url}/api/plane1/turns`, {
+      method: 'POST',
+      headers: authHeaders(serverB, { 'Content-Type': 'application/json', Accept: 'text/event-stream' }),
+      body: JSON.stringify({ botId: 'bot_engineer', driverId: 'codex', model: 'gpt-6.3-astra', effort: 'high', prompt: 'ok' }),
+    });
+    expect(codexOk.status).toBe(200);
+    expect(await codexOk.text()).toContain('E7_CODEX_OK');
+    expect(mockCodex.count()).toBe(1);
+    await serverB.stop();
+
+    // Explicit failClosedOnMissingTelemetry: true -> codex 0-bucket returns 429 with 0 spawn
+    const dataDirStrict = createTempDir('p1-gap1b-e7-strict-');
+    const serverStrict = new Plane1RuntimeServer({
+      dataDir: dataDirStrict,
+      quotaCliRunner: runnerB,
+      failClosedOnMissingTelemetry: true,
+      byosDrivers: { codex: { binaryPath: mockCodex.binFile } },
+      quotaRefreshIntervalMs: 0,
+      serveHostApp: false,
+    });
+    activeServers.push(serverStrict);
+    const addrStrict = await serverStrict.start();
+    const codexBeforeStrict = mockCodex.count();
+    const codexStrictBlocked = await fetch(`${addrStrict.url}/api/plane1/turns`, {
+      method: 'POST',
+      headers: authHeaders(serverStrict, { 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ botId: 'bot_engineer', driverId: 'codex', model: 'gpt-6.3-astra', effort: 'high', prompt: 'strict' }),
+    });
+    expect(codexStrictBlocked.status).toBe(429);
+    const codexStrictJson = (await codexStrictBlocked.json()) as { code: string; decision: { decision: string } };
+    expect(codexStrictJson.code).toBe('ERR_QUOTA_BLOCKED');
+    expect(codexStrictJson.decision.decision).toBe('block_no_bucket_telemetry');
+    expect(mockCodex.count()).toBe(codexBeforeStrict);
+    await serverStrict.stop();
+
+    // Empty quotaCollectors: [] -> never 429
+    const dataDirEmpty = createTempDir('p1-gap1b-e7-empty-');
+    const serverEmpty = new Plane1RuntimeServer({
+      dataDir: dataDirEmpty,
+      quotaCollectors: [],
+      byosDrivers: { grok: { binaryPath: mockGrok.binFile } },
+      serveHostApp: false,
+    });
+    activeServers.push(serverEmpty);
+    const addrEmpty = await serverEmpty.start();
+    const grokEmptyOk = await fetch(`${addrEmpty.url}/api/plane1/turns`, {
+      method: 'POST',
+      headers: authHeaders(serverEmpty, { 'Content-Type': 'application/json', Accept: 'text/event-stream' }),
+      body: JSON.stringify({ botId: 'bot_engineer', driverId: 'grok', model: 'grok-4.7', effort: 'high', prompt: 'empty collectors' }),
+    });
+    expect(grokEmptyOk.status).toBe(200);
+    expect(await grokEmptyOk.text()).toContain('E7_GROK_OK');
+    await serverEmpty.stop();
+
+    // Part C: IP01 isolation -> 0 collectors, 0 timers, buckets: [], refresh_suppressed preserved
+    const dataDirIp01 = createTempDir('p1-gap1b-e7-ip01-');
+    let ip01StartupSuppressed = 0;
+    const ip01RecordedEvents: Array<{ type: string; phase?: string }> = [];
+    let ip01RunnerCalls = 0;
+    const ip01HostStub = {
+      status: () => ({
+        deploymentId: 'ip01-e7-check',
+        state: 'ready' as const,
+        reason: null,
+        bootGeneration: 1,
+        channels: ['offline-stub'] as const,
+      }),
+      assertCanStart: () => {},
+      recordStartupRefreshSuppressed: () => { ip01StartupSuppressed += 1; },
+      recordEvent: (event: { type: string; phase?: string }) => {
+        ip01RecordedEvents.push(event);
+        return true;
+      },
+    };
+    const ip01PoolStub = {
+      query: async (sqlText: string) =>
+        typeof sqlText === 'string' && sqlText.includes('FROM users')
+          ? { rows: [{ ok: 1 }], rowCount: 1 }
+          : { rows: [], rowCount: 0 },
+      connect: async () => ({ query: async () => ({ rows: [], rowCount: 0 }), release: () => {} }),
+    };
+    const serverIp01 = new Plane1RuntimeServer({
+      dataDir: dataDirIp01,
+      quotaCliRunner: async () => {
+        ip01RunnerCalls += 1;
+        return { stdout: '', stderr: '', exitCode: 0, timedOut: false };
+      },
+      quotaRefreshIntervalMs: 15,
+      serveHostApp: false,
+      ip01: {
+        host: ip01HostStub as unknown as import('../src/ip01-preview.ts').Ip01Host,
+        pool: ip01PoolStub as unknown as import('pg').Pool,
+        projectId: 'proj_ip01_e7',
+      },
+    });
+    activeServers.push(serverIp01);
+    const addrIp01 = await serverIp01.start();
+    await new Promise((r) => setTimeout(r, 40));
+    expect(ip01StartupSuppressed).toBe(1);
+    expect(ip01RunnerCalls).toBe(0);
+
+    const ip01Quota = (await (
+      await fetch(`${addrIp01.url}/api/plane1/quota`, { headers: authHeaders(serverIp01) })
+    ).json()) as QuotaPayloadWithRefresh;
+    expect(ip01Quota.ok).toBe(true);
+    expect(ip01Quota.buckets).toEqual([]);
+    expect(ip01Quota.quotaRefresh?.state).toBe('idle');
+    expect(ip01Quota.quotaRefresh?.refreshing).toBe(false);
+
+    const ip01Refresh = (await (
+      await fetch(`${addrIp01.url}/api/plane1/quota?refresh=1`, { headers: authHeaders(serverIp01) })
+    ).json()) as QuotaPayloadWithRefresh;
+    expect(ip01Refresh.ok).toBe(true);
+    expect(ip01Refresh.buckets).toEqual([]);
+    expect(ip01Refresh.attemptId).toBeTruthy();
+    expect(ip01RecordedEvents).toContainEqual({ type: 'refresh_suppressed', phase: 'explicit' });
+    expect(ip01RunnerCalls).toBe(0);
+    await serverIp01.stop();
+  });
 });
