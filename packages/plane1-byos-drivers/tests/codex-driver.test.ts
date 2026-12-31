@@ -392,6 +392,20 @@ describe('R1-02 · CodexByosDriver (Dual Mode)', () => {
             }),
           ),
         ).rejects.toMatchObject({ code: 'ERR_REASONING_EFFORT_INVALID', httpStatus: 422 });
+
+        await expect(
+          collectEvents(
+            sentinelDriver.resumeTurn({
+              runId: `codex_resume_bad_effort_${String(badEffort)}`,
+              sessionId: 'codex_thread_001',
+              prompt: 'blocked resume',
+              cwd: tmpDir,
+              model: 'gpt-6.3-astra',
+              codex: { sandboxMode: 'read-only', effort: badEffort as unknown as ReasoningEffort },
+              sourceEnv: baseEnv,
+            }),
+          ),
+        ).rejects.toMatchObject({ code: 'ERR_REASONING_EFFORT_INVALID', httpStatus: 422 });
       }
 
       for (const validEffort of ['medium', 'high', 'xhigh', 'max'] as const) {

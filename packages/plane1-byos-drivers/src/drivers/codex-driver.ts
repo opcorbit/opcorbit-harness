@@ -863,14 +863,6 @@ export class CodexByosDriver implements ByosDriver {
       worktreeVerifier: this.worktreeVerifier,
     });
 
-    if (resumeSessionId !== undefined) {
-      await this.assertResumeSandboxPinningSupported(
-        sandboxMode,
-        verifiedCwd,
-        request.sourceEnv,
-      );
-    }
-
     const modelId = request.model ?? CODEX_DEFAULT_MODEL;
     const args =
       resumeSessionId !== undefined
@@ -888,6 +880,14 @@ export class CodexByosDriver implements ByosDriver {
             effort: request.codex?.effort,
             persistSession: request.codex?.persistSession,
           });
+
+    if (resumeSessionId !== undefined) {
+      await this.assertResumeSandboxPinningSupported(
+        sandboxMode,
+        verifiedCwd,
+        request.sourceEnv,
+      );
+    }
 
     const timeoutMs = request.timeoutMs ?? this.defaultTimeoutMs;
     const { env } = scrubDriverEnvironment(request.sourceEnv ?? process.env);

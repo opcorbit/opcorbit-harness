@@ -836,7 +836,8 @@ export class GrokByosDriver implements ByosDriver {
     let activeSessionId: string | null = resumeSessionId ?? null;
     let reportedModelId: string | null = null;
     let streamedText = '';
-    let partialAssistantBuffer = '';
+    let segmentStreamedText = '';
+    let pendingDuplicateWholeEcho: string | null = null;
     let finalResponseText: string | null = null;
     let latestUsage: ByosUsageSummary = {
       inputTokens: null,
@@ -942,6 +943,35 @@ export class GrokByosDriver implements ByosDriver {
       });
     };
 
+    const emitTextDelta = (delta: string) => {
+      streamedText += delta;
+      segmentStreamedText += delta;
+      queue.push({
+        type: 'text_delta',
+        driverId: 'grok',
+        runId: request.runId,
+        sequence: nextSeq(),
+        timestamp: new Date().toISOString(),
+        sessionId: activeSessionId,
+        protocol: 'stream-json',
+        delta,
+      });
+    };
+
+    const flushPendingEchoAsChunk = () => {
+      if (pendingDuplicateWholeEcho !== null) {
+        const chunk = pendingDuplicateWholeEcho;
+        pendingDuplicateWholeEcho = null;
+        emitTextDelta(chunk);
+      }
+    };
+
+    const resetSegment = (clearFinalText: boolean) => {
+      pendingDuplicateWholeEcho = null;
+      segmentStreamedText = '';
+      if (clearFinalText) finalResponseText = null;
+    };
+
     const framer = new NdjsonLineFramer({
       driverId: 'grok',
       maxLineBytes: this.maxLineBytes,
@@ -987,7 +1017,7 @@ export class GrokByosDriver implements ByosDriver {
       }
 
       if (frame.kind === 'retry') {
-        partialAssistantBuffer = '';
+        resetSegment(true);
         return;
       }
 
@@ -996,17 +1026,9 @@ export class GrokByosDriver implements ByosDriver {
       switch (frame.kind) {
         case 'text_delta': {
           if (frame.delta) {
-            streamedText += frame.delta;
-            queue.push({
-              type: 'text_delta',
-              driverId: 'grok',
-              runId: request.runId,
-              sequence: nextSeq(),
-              timestamp: new Date().toISOString(),
-              sessionId: activeSessionId,
-              protocol: 'stream-json',
-              delta: frame.delta,
-            });
+            flushPendingEchoAsChunk();
+            emitTextDelta(frame.delta);
+            finalResponseText = null;
           }
           break;
         }
@@ -1027,35 +1049,56 @@ export class GrokByosDriver implements ByosDriver {
         }
         case 'assistant_message': {
           const text = frame.finalText ?? '';
-          const emitDelta = (delta: string) => {
-            streamedText += delta;
-            queue.push({
-              type: 'text_delta',
-              driverId: 'grok',
-              runId: request.runId,
-              sequence: nextSeq(),
-              timestamp: new Date().toISOString(),
-              sessionId: activeSessionId,
-              protocol: 'stream-json',
-              delta,
-            });
-          };
           if (frame.isPartialAssistant) {
-            if (text) {
-              partialAssistantBuffer += text;
-              emitDelta(text);
+            if (!text) break;
+            if (pendingDuplicateWholeEcho !== null) {
+              if (text === segmentStreamedText + pendingDuplicateWholeEcho) {
+                flushPendingEchoAsChunk();
+                pendingDuplicateWholeEcho = text;
+                finalResponseText = text;
+              } else {
+                flushPendingEchoAsChunk();
+                if (segmentStreamedText.length > 0 && text === segmentStreamedText) {
+                  pendingDuplicateWholeEcho = text;
+                  finalResponseText = text;
+                } else {
+                  emitTextDelta(text);
+                  finalResponseText = null;
+                }
+              }
+            } else if (segmentStreamedText.length > 0 && text === segmentStreamedText) {
+              pendingDuplicateWholeEcho = text;
+              finalResponseText = text;
+            } else {
+              emitTextDelta(text);
+              finalResponseText = null;
             }
           } else {
             if (text) {
+              if (pendingDuplicateWholeEcho !== null) {
+                const combined = segmentStreamedText + pendingDuplicateWholeEcho;
+                if (text === combined || text.startsWith(combined)) {
+                  flushPendingEchoAsChunk();
+                } else {
+                  pendingDuplicateWholeEcho = null;
+                }
+              }
               finalResponseText = text;
-              if (partialAssistantBuffer.length === 0 && streamedText.length === 0) emitDelta(text);
+              if (segmentStreamedText.length === 0) {
+                emitTextDelta(text);
+              } else if (
+                text.startsWith(segmentStreamedText) &&
+                text.length > segmentStreamedText.length
+              ) {
+                emitTextDelta(text.slice(segmentStreamedText.length));
+              }
             }
-            partialAssistantBuffer = '';
+            resetSegment(false);
           }
           break;
         }
         case 'tool_call': {
-          partialAssistantBuffer = '';
+          resetSegment(true);
           queue.push({
             type: 'tool_call',
             driverId: 'grok',
@@ -1089,6 +1132,7 @@ export class GrokByosDriver implements ByosDriver {
         }
         case 'result': {
           terminalReceived = true;
+          resetSegment(false);
           if (frame.usage) {
             latestUsage = frame.usage;
             queue.push({

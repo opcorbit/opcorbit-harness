@@ -2703,7 +2703,8 @@ export class Plane1RuntimeServer {
       return;
     }
 
-    const rawDriverId: unknown = body.driverId ?? 'agy';
+    const rawDriverId: unknown =
+      body.driverId === undefined ? 'agy' : body.driverId;
     if (
       typeof rawDriverId !== 'string' ||
       !VALID_BYOS_DRIVER_IDS.has(rawDriverId)

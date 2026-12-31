@@ -3103,6 +3103,19 @@ process.stdin.on('end', () => {
     expect(badDriverRes.status).toBe(400);
     expect(((await badDriverRes.json()) as { code: string }).code).toBe('ERR_TURN_INVALID_DRIVER');
 
+    const nullDriverRes = await fetch(`${addr.url}/api/plane1/turns`, {
+      method: 'POST',
+      headers: authHeaders(server, { 'Content-Type': 'application/json' }),
+      body: JSON.stringify({
+        runId: reusableRunId,
+        botId: 'bot_engineer',
+        driverId: null,
+        prompt: 'should be blocked',
+      }),
+    });
+    expect(nullDriverRes.status).toBe(400);
+    expect(((await nullDriverRes.json()) as { code: string }).code).toBe('ERR_TURN_INVALID_DRIVER');
+
     // 3. Valid grok turn reuses runId (proving 400s never poisoned usedRunIds) & forwards --reasoning-effort
     const grokRes = await fetch(`${addr.url}/api/plane1/turns`, {
       method: 'POST',

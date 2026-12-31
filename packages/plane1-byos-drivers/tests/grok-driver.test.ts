@@ -474,4 +474,131 @@ process.exit(0);
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('preserves multi-segment whole assistant frames, partial tail completion, stale finalText reset, and no-model_call_id duplicate whole echoes (PR27-N-01 & PR27-G-01)', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'grok-seg-'));
+    const runFrames = async (
+      name: string,
+      frames: readonly unknown[],
+      includePartialMessages?: boolean,
+    ) => {
+      const cli = path.join(tmpDir, `${name}.mjs`);
+      fs.writeFileSync(
+        cli,
+        `#!/usr/bin/env node\nfor (const f of ${JSON.stringify(frames)}) process.stdout.write(JSON.stringify(f) + '\\n');\nprocess.exit(0);\n`,
+        { mode: 0o755 },
+      );
+      const drv = new GrokByosDriver({ binaryPath: cli });
+      const events = await collectEvents(
+        drv.runTurn({
+          runId: `run_${name}`,
+          prompt: 'test',
+          model: 'grok-4.7',
+          grok: { includePartialMessages },
+        }),
+      );
+      const deltas = events
+        .filter((e) => e.type === 'text_delta')
+        .map((e) => (e.type === 'text_delta' ? e.delta : ''))
+        .join('');
+      const done = events.find((e) => e.type === 'turn_completed');
+      return {
+        deltas,
+        finalText: done?.type === 'turn_completed' ? done.finalText : null,
+      };
+    };
+
+    try {
+      // PR27-N-01 Path A: multi-segment whole-only assistant messages (includePartialMessages: false)
+      const pathA = await runFrames(
+        'multi_whole_no_partial',
+        [
+          { type: 'system', subtype: 'init', session_id: 's_a', model: 'grok-4.7' },
+          { type: 'assistant', model_call_id: 'mc_1', session_id: 's_a', message: { role: 'assistant', content: [{ type: 'text', text: 'Step 1.' }] } },
+          { type: 'tool_call', subtype: 'started', call_id: 'tc_1', session_id: 's_a', tool_call: { name: 'lookup', arguments: {} } },
+          { type: 'tool_call', subtype: 'completed', call_id: 'tc_1', session_id: 's_a', tool_call: { name: 'lookup', result: '42', is_error: false } },
+          { type: 'assistant', session_id: 's_a', message: { role: 'assistant', content: [{ type: 'text', text: 'Final answer: 42' }] } },
+          { type: 'result', subtype: 'success', is_error: false, session_id: 's_a', model: 'grok-4.7', result: 'Final answer: 42' },
+        ],
+        false,
+      );
+      expect(pathA.deltas).toBe('Step 1.Final answer: 42');
+      expect(pathA.finalText).toBe('Final answer: 42');
+
+      // PR27-N-01 Path B: partial("Draft") -> retry -> whole("Recovered answer")
+      const pathB = await runFrames('partial_retry_whole', [
+        { type: 'system', subtype: 'init', session_id: 's_b', model: 'grok-4.7' },
+        { type: 'assistant', timestamp_ms: 1700000000001, session_id: 's_b', message: { role: 'assistant', content: [{ type: 'text', text: 'Draft' }] } },
+        { type: 'retry', subtype: 'starting', attempt: 1, session_id: 's_b' },
+        { type: 'assistant', model_call_id: 'mc_2', session_id: 's_b', message: { role: 'assistant', content: [{ type: 'text', text: 'Recovered answer' }] } },
+        { type: 'result', subtype: 'success', is_error: false, session_id: 's_b', model: 'grok-4.7', result: 'Recovered answer' },
+      ]);
+      expect(pathB.deltas).toBe('DraftRecovered answer');
+      expect(pathB.finalText).toBe('Recovered answer');
+
+      // PR27-N-01 Path C: partial("BYOS_") -> whole("BYOS_GROK_OK") completes missing tail without doubling
+      const pathC = await runFrames('partial_tail_completion', [
+        { type: 'system', subtype: 'init', session_id: 's_c', model: 'grok-4.7' },
+        { type: 'assistant', timestamp_ms: 1700000000001, session_id: 's_c', message: { role: 'assistant', content: [{ type: 'text', text: 'BYOS_' }] } },
+        { type: 'assistant', model_call_id: 'mc_3', session_id: 's_c', message: { role: 'assistant', content: [{ type: 'text', text: 'BYOS_GROK_OK' }] } },
+        { type: 'result', subtype: 'success', is_error: false, session_id: 's_c', model: 'grok-4.7', result: 'BYOS_GROK_OK' },
+      ]);
+      expect(pathC.deltas).toBe('BYOS_GROK_OK');
+      expect(pathC.finalText).toBe('BYOS_GROK_OK');
+
+      // PR27-N-01 Path D: whole("Step 1.") -> tool_call -> partial("Step 2.") -> result without `result` field clears stale finalResponseText
+      const pathD = await runFrames('stale_final_text_reset', [
+        { type: 'system', subtype: 'init', session_id: 's_d', model: 'grok-4.7' },
+        { type: 'assistant', model_call_id: 'mc_4', session_id: 's_d', message: { role: 'assistant', content: [{ type: 'text', text: 'Step 1.' }] } },
+        { type: 'tool_call', subtype: 'started', call_id: 'tc_2', session_id: 's_d', tool_call: { name: 'check', arguments: {} } },
+        { type: 'tool_call', subtype: 'completed', call_id: 'tc_2', session_id: 's_d', tool_call: { name: 'check', result: 'ok', is_error: false } },
+        { type: 'assistant', timestamp_ms: 1700000000002, session_id: 's_d', message: { role: 'assistant', content: [{ type: 'text', text: 'Step 2.' }] } },
+        { type: 'result', subtype: 'success', is_error: false, session_id: 's_d', model: 'grok-4.7' },
+      ]);
+      expect(pathD.deltas).toBe('Step 1.Step 2.');
+      expect(pathD.finalText).toBe('Step 1.Step 2.');
+
+      // PR27-G-01 Path 1: pre-tool whole assistant without model_call_id (same keys as chunk) does not double
+      const g1Path1 = await runFrames('no_id_whole_before_tool', [
+        { type: 'system', subtype: 'init', session_id: 's_g1', model: 'grok-4.7' },
+        { type: 'assistant', timestamp_ms: 1700000000001, session_id: 's_g1', message: { role: 'assistant', content: [{ type: 'text', text: 'Listing' }] } },
+        { type: 'assistant', timestamp_ms: 1700000000002, session_id: 's_g1', message: { role: 'assistant', content: [{ type: 'text', text: ' them.' }] } },
+        { type: 'assistant', timestamp_ms: 1700000000003, session_id: 's_g1', message: { role: 'assistant', content: [{ type: 'text', text: 'Listing them.' }] } },
+        { type: 'tool_call', subtype: 'started', call_id: 'tc_g1', session_id: 's_g1', tool_call: { name: 'ls', arguments: {} } },
+        { type: 'tool_call', subtype: 'completed', call_id: 'tc_g1', session_id: 's_g1', tool_call: { name: 'ls', result: 'a.rs', is_error: false } },
+        { type: 'assistant', timestamp_ms: 1700000000004, session_id: 's_g1', message: { role: 'assistant', content: [{ type: 'text', text: 'One file: a.rs' }] } },
+        { type: 'assistant', session_id: 's_g1', message: { role: 'assistant', content: [{ type: 'text', text: 'One file: a.rs' }] } },
+        { type: 'result', subtype: 'success', is_error: false, session_id: 's_g1', model: 'grok-4.7', result: 'Listing them.One file: a.rs' },
+      ]);
+      expect(g1Path1.deltas).toBe('Listing them.One file: a.rs');
+      expect(g1Path1.finalText).toBe('Listing them.One file: a.rs');
+
+      // PR27-G-01 Path 2: pre-retry held whole assistant without model_call_id does not produce DraftDraft
+      const g1Path2 = await runFrames('no_id_whole_before_retry', [
+        { type: 'system', subtype: 'init', session_id: 's_g2', model: 'grok-4.7' },
+        { type: 'assistant', timestamp_ms: 1700000000001, session_id: 's_g2', message: { role: 'assistant', content: [{ type: 'text', text: 'Draft' }] } },
+        { type: 'assistant', timestamp_ms: 1700000000002, session_id: 's_g2', message: { role: 'assistant', content: [{ type: 'text', text: 'Draft' }] } },
+        { type: 'retry', subtype: 'starting', attempt: 1, session_id: 's_g2' },
+        { type: 'assistant', session_id: 's_g2', message: { role: 'assistant', content: [{ type: 'text', text: 'OK' }] } },
+        { type: 'result', subtype: 'success', is_error: false, session_id: 's_g2', model: 'grok-4.7', result: 'OK' },
+      ]);
+      expect(g1Path2.deltas).toBe('DraftOK');
+      expect(g1Path2.finalText).toBe('OK');
+
+      // PR27-G-01 Path 3: consecutive identical single-token chunks "a" + "a" + whole_no_id("aa") + tool_call -> "aa" (0 dropped, 0 doubled)
+      const g1Path3 = await runFrames('repeated_chunks_then_no_id_whole', [
+        { type: 'system', subtype: 'init', session_id: 's_g3', model: 'grok-4.7' },
+        { type: 'assistant', timestamp_ms: 1700000000001, session_id: 's_g3', message: { role: 'assistant', content: [{ type: 'text', text: 'a' }] } },
+        { type: 'assistant', timestamp_ms: 1700000000002, session_id: 's_g3', message: { role: 'assistant', content: [{ type: 'text', text: 'a' }] } },
+        { type: 'assistant', timestamp_ms: 1700000000003, session_id: 's_g3', message: { role: 'assistant', content: [{ type: 'text', text: 'aa' }] } },
+        { type: 'tool_call', subtype: 'started', call_id: 'tc_g3', session_id: 's_g3', tool_call: { name: 'noop', arguments: {} } },
+        { type: 'tool_call', subtype: 'completed', call_id: 'tc_g3', session_id: 's_g3', tool_call: { name: 'noop', result: 'ok', is_error: false } },
+        { type: 'result', subtype: 'success', is_error: false, session_id: 's_g3', model: 'grok-4.7', result: 'aa' },
+      ]);
+      expect(g1Path3.deltas).toBe('aa');
+      expect(g1Path3.finalText).toBe('aa');
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });
