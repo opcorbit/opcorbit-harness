@@ -1,0 +1,52 @@
+.root {
+  display: inline-block;
+  flex-shrink: 0;
+}
+
+.ring {
+  animation: orbitBreath 1.8s ease-in-out infinite;
+}
+
+.cometHead {
+  stroke-dasharray: 14.9 109.0;
+  animation: orbitCruise 1.8s cubic-bezier(0.42, 0.08, 0.58, 0.92) infinite;
+}
+
+.cometTail {
+  stroke-dasharray: 37.2 86.7;
+  animation: orbitCruise 1.8s cubic-bezier(0.42, 0.08, 0.58, 0.92) infinite;
+}
+
+@keyframes orbitCruise {
+  from {
+    stroke-dashoffset: 0;
+  }
+
+  to {
+    stroke-dashoffset: 123.9;
+  }
+}
+
+@keyframes orbitBreath {
+  0%,
+  100% {
+    opacity: 1;
+  }
+
+  50% {
+    opacity: 0.86;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ring,
+  .cometHead,
+  .cometTail {
+    animation: none;
+  }
+
+  .cometHead,
+  .cometTail {
+    stroke-dashoffset: 79.3;
+  }
+}

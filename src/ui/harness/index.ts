@@ -9,3 +9,9 @@ export {
   type InternalSelfUseBannerProps,
 } from './InternalSelfUseBanner';
 export { FocusGuard, type FocusGuardProps } from './FocusGuard';
+export {
+  OpcOrbitMark,
+  OpcOrbitLoader,
+  type OpcOrbitMarkProps,
+  type OpcOrbitLoaderProps,
+} from './OpcOrbitBrand';
