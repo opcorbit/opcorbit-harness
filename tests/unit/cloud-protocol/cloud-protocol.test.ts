@@ -244,8 +244,12 @@ describe('EVAL-01 · issuerFingerprint parity with desktop auth_state.rs', () =>
       ['https://cloud.opcorbit.com|evil', 'prod-1'],
       ['https://cloud.opcorbit.com', 'prod|1'],
       ['https://cloud.opcorbit.com\n', 'prod-1'],
-      ['https://cloud.opcorbit.com', 'prod\r1'],
+      ['https://cloud.opcorbit.com\r1', 'prod-1'],
       ['https://cloud.opcorbit.com\x00', 'prod-1'],
+      ['\uFEFFhttps://cloud.opcorbit.com', 'prod-1'],
+      ['https://cloud.opcorbit.com', '\uFEFFprod-1'],
+      ['\u0085https://cloud.opcorbit.com', 'prod-1'],
+      ['https://cloud.opcorbit.com', 'prod-1\u0085'],
     ] as const) {
       expect(() => computeIssuerFingerprint(origin, dep)).toThrow(/INVALID_ISSUER_FINGERPRINT/);
     }
@@ -339,9 +343,21 @@ describe('EVAL-02 · DeviceTrustRegistration, ROLE_MAX_SCOPES & CloudAuthSession
 
     const smallOrderKeys = [
       Buffer.alloc(32, 0).toString('base64url'),
+      Buffer.from('0000000000000000000000000000000000000000000000000000000000000080', 'hex').toString('base64url'),
       Buffer.from('0100000000000000000000000000000000000000000000000000000000000000', 'hex').toString('base64url'),
+      Buffer.from('0100000000000000000000000000000000000000000000000000000000000080', 'hex').toString('base64url'),
       Buffer.from('ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f', 'hex').toString('base64url'),
+      Buffer.from('ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff', 'hex').toString('base64url'),
+      Buffer.from('edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f', 'hex').toString('base64url'),
+      Buffer.from('edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff', 'hex').toString('base64url'),
+      Buffer.from('eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f', 'hex').toString('base64url'),
+      Buffer.from('eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff', 'hex').toString('base64url'),
       Buffer.from('c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a', 'hex').toString('base64url'),
+      Buffer.from('c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac03fa', 'hex').toString('base64url'),
+      Buffer.from('26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05', 'hex').toString('base64url'),
+      Buffer.from('26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc85', 'hex').toString('base64url'),
+      Buffer.from('0200000000000000000000000000000000000000000000000000000000000000', 'hex').toString('base64url'),
+      Buffer.from('ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff', 'hex').toString('base64url'),
       'short_key',
     ];
     for (const badKey of smallOrderKeys) {
@@ -349,6 +365,17 @@ describe('EVAL-02 · DeviceTrustRegistration, ROLE_MAX_SCOPES & CloudAuthSession
       expect(res.ok).toBe(false);
       if (!res.ok) expect(res.code).toBe('INVALID_DEVICE_PUBLIC_KEY');
     }
+
+    // 100 freshly generated real Ed25519 public keys must pass 100% of the time
+    for (let i = 0; i < 100; i += 1) {
+      const kp = generateKeyPairSync('ed25519');
+      const raw32 = kp.publicKey.export({ format: 'der', type: 'spki' }).subarray(-32).toString('base64url');
+      expect(validateDeviceTrustRegistration(makeRegistration(now, { devicePublicKey: raw32 })).ok).toBe(true);
+    }
+
+    // ROLE_MAX_SCOPES is deeply frozen
+    expect(Object.isFrozen(ROLE_MAX_SCOPES)).toBe(true);
+    expect(Object.isFrozen(ROLE_MAX_SCOPES.owner)).toBe(true);
   });
 
   it('validates CloudAuthSession time windows, options guards, dual epochs, secrets, and boundRegistration intersection', () => {
@@ -414,6 +441,19 @@ describe('EVAL-02 · DeviceTrustRegistration, ROLE_MAX_SCOPES & CloudAuthSession
     // Hostile Proxy getter never throws uncaught errors
     const hostile = new Proxy({}, { get() { throw new Error('boom'); }, ownKeys() { return ['protocolVersion']; }, getOwnPropertyDescriptor() { return { enumerable: true, configurable: true }; } });
     expect(validateCloudAuthSession(hostile, { nowMs: now })).toMatchObject({ ok: false, code: 'INVALID_INPUT' });
+
+    // Unrecognized key with CRLF and >60 chars is sanitized (PR-R1-N-S1-01)
+    const evilKey = `evil\r\ninjected_${'x'.repeat(60)}`;
+    const unknownKeyRes = validateCloudAuthSession(makeSession(now, { [evilKey]: 'v' }), { nowMs: now });
+    expect(unknownKeyRes.ok).toBe(false);
+    if (!unknownKeyRes.ok) {
+      expect(unknownKeyRes.code).toBe('INVALID_INPUT');
+      expect(unknownKeyRes.message).toBe('Unrecognized payload field rejected');
+      expect(unknownKeyRes.message).not.toMatch(/[\r\n]/);
+      expect(unknownKeyRes.details?.[0]).toBeDefined();
+      expect(unknownKeyRes.details?.[0]?.length).toBeLessThanOrEqual(32);
+      expect(unknownKeyRes.details?.[0]).toMatch(/^[A-Za-z0-9_.:-]+$/);
+    }
   });
 });
 
@@ -460,12 +500,31 @@ describe('EVAL-03 · E2EE plaintext defense (incl. R2 0x00/0xFF hardening) & len
       Buffer.concat([Buffer.from('内部报价草稿正文', 'utf8'), Buffer.from([0xff])]),
       Buffer.from('\x00\x00\x00\x00\x00\x00{"draft":1}\x00\x00\x00\x00\x00\x00', 'utf8'),
       Buffer.from('\x01\x02\x03\x04\x05\x06api_key\x01\x02\x03\x04\x05\x06', 'utf8'),
+      // R1 Grok S1-01 & S1-02: C0/DEL-wrapped JSON and multi-byte C0 padding
+      Buffer.concat([Buffer.alloc(6, 0x01), Buffer.from('{"draft":1}', 'utf8'), Buffer.alloc(6, 0x01)]),
+      Buffer.concat([Buffer.alloc(6, 0x7f), Buffer.from('{"draft":1}', 'utf8'), Buffer.alloc(6, 0x7f)]),
+      Buffer.concat([Buffer.from([0x01]), Buffer.from('{"正文":"报价"}', 'utf8'), Buffer.alloc(4, 0x01)]),
+      Buffer.concat([Buffer.from('quarterly-quote-draft-body', 'utf8'), Buffer.alloc(5, 0x01)]),
     ];
 
     for (const buf of plaintextPayloads) {
       const res = validateEncryptedSyncEnvelope(makeEncryptedEnvelope({ ciphertext: buf.toString('base64url') }));
       expect(res.ok).toBe(false);
       if (!res.ok) expect(res.code).toBe('PLAINTEXT_IN_CIPHERTEXT');
+    }
+
+    // 2,000 real AES-256-GCM ciphertexts produce 0 false positives
+    const keyBuf = createHash('sha256').update('synthetic-fp-rate-dek').digest();
+    const baseEnv = makeEncryptedEnvelope();
+    const aadBuf = Buffer.from(baseEnv.aad as string, 'base64url');
+    for (let i = 0; i < 2_000; i += 1) {
+      const iv = Buffer.alloc(12, 0);
+      iv.writeUInt32BE(i + 1, 8);
+      const c = createCipheriv('aes-256-gcm', keyBuf, iv);
+      c.setAAD(aadBuf);
+      const ct = Buffer.concat([c.update(Buffer.from(`{"n":${i}}`, 'utf8')), c.final(), c.getAuthTag()]);
+      const res = validateEncryptedSyncEnvelope({ ...baseEnv, nonce: iv.toString('base64url'), ciphertext: ct.toString('base64url') });
+      expect(res.ok).toBe(true);
     }
   });
 
@@ -591,10 +650,98 @@ describe('EVAL-05 · C01 Revoke Broadcast (offline Ed25519 + 2D lattice + target
     // Full 2D lattice against local=(5,5)
     expect(evaluateRevokeBroadcast(makeSignedRevokeBroadcast(now, { policyEpoch: 4, controlEpoch: 6 }), local, { issuerPublicKey: ISSUER_KEYPAIR.publicKey })).toMatchObject({ ok: false, code: 'STALE_POLICY_EPOCH_ROLLBACK' });
     expect(evaluateRevokeBroadcast(makeSignedRevokeBroadcast(now, { policyEpoch: 6, controlEpoch: 4 }), local, { issuerPublicKey: ISSUER_KEYPAIR.publicKey })).toMatchObject({ ok: false, code: 'STALE_CONTROL_EPOCH_ROLLBACK' });
-    expect(evaluateRevokeBroadcast(makeSignedRevokeBroadcast(now, { policyEpoch: 5, controlEpoch: 5 }), local, { issuerPublicKey: ISSUER_KEYPAIR.publicKey })).toMatchObject({
+
+    // True idempotent redelivery at equal epoch requires matching lastAppliedRevokeOperationId (Bugbot #5111593874)
+    const equalRevoke = makeSignedRevokeBroadcast(now, { revokeOperationId: 'revop_aaaa0000bbbb1111', policyEpoch: 5, controlEpoch: 5 });
+    expect(
+      evaluateRevokeBroadcast(equalRevoke, { ...local, lastAppliedRevokeOperationId: 'revop_aaaa0000bbbb1111' }, { issuerPublicKey: ISSUER_KEYPAIR.publicKey }),
+    ).toMatchObject({
       ok: true,
       data: { action: 'noop_already_at_epoch', clearClientCache: false, nextPolicyEpoch: 5, nextControlEpoch: 5 },
     });
+    // Equal epoch WITHOUT matching lastAppliedRevokeOperationId fails closed -> revoke_and_clear_screen
+    expect(evaluateRevokeBroadcast(equalRevoke, local, { issuerPublicKey: ISSUER_KEYPAIR.publicKey })).toMatchObject({
+      ok: true,
+      data: { action: 'revoke_and_clear_screen', clearClientCache: true, nextPolicyEpoch: 5, nextControlEpoch: 5, appliedRevokeOperationId: 'revop_aaaa0000bbbb1111' },
+    });
+
+    // Bugbot #5111593874 scenario (a): noop_other_device advances watermark to (6,6), then signed local revoke at (6,6) must STILL revoke
+    const otherStep = evaluateRevokeBroadcast(
+      makeSignedRevokeBroadcast(now, { revokeOperationId: 'revop_1111000022223333', targetDeviceId: OTHER_DEVICE_ID, policyEpoch: 6, controlEpoch: 6 }),
+      local,
+      { issuerPublicKey: ISSUER_KEYPAIR.publicKey },
+    );
+    expect(otherStep).toMatchObject({ ok: true, data: { action: 'noop_other_device', clearClientCache: false, nextPolicyEpoch: 6, nextControlEpoch: 6 } });
+    const afterOtherLocal = { ...local, policyEpoch: 6, controlEpoch: 6 };
+    const localAtSix = makeSignedRevokeBroadcast(now, { revokeOperationId: 'revop_4444000055556666', policyEpoch: 6, controlEpoch: 6 });
+    expect(evaluateRevokeBroadcast(localAtSix, afterOtherLocal, { issuerPublicKey: ISSUER_KEYPAIR.publicKey })).toMatchObject({
+      ok: true,
+      data: { action: 'revoke_and_clear_screen', clearClientCache: true, nextPolicyEpoch: 6, nextControlEpoch: 6, appliedRevokeOperationId: 'revop_4444000055556666' },
+    });
+    // Redelivery after recording lastAppliedRevokeOperationId -> noop_already_at_epoch
+    expect(
+      evaluateRevokeBroadcast(localAtSix, { ...afterOtherLocal, lastAppliedRevokeOperationId: 'revop_4444000055556666' }, { issuerPublicKey: ISSUER_KEYPAIR.publicKey }),
+    ).toMatchObject({
+      ok: true,
+      data: { action: 'noop_already_at_epoch', clearClientCache: false, nextPolicyEpoch: 6, nextControlEpoch: 6 },
+    });
+
+    // Bugbot #5111593874 scenario (b): reconnect invalidate_and_resync advances watermark to (6,6), then signed local revoke at (6,6) must STILL revoke
+    const reconnectAdvance = evaluateOfflineReconnectGate(
+      makeSignedReconnectProof(now, { observedPolicyEpoch: 6, observedControlEpoch: 6 }),
+      local,
+      { issuerPublicKey: ISSUER_KEYPAIR.publicKey, expectedNonce: 'nonce_reconnect_0123456789abcdef', nowMs: now },
+    );
+    expect(reconnectAdvance).toMatchObject({ ok: true, data: { action: 'invalidate_and_resync', clearClientCache: true, nextPolicyEpoch: 6, nextControlEpoch: 6 } });
+    expect(evaluateRevokeBroadcast(localAtSix, { ...local, policyEpoch: 6, controlEpoch: 6 }, { issuerPublicKey: ISSUER_KEYPAIR.publicKey })).toMatchObject({
+      ok: true,
+      data: { action: 'revoke_and_clear_screen', clearClientCache: true, nextPolicyEpoch: 6, nextControlEpoch: 6, appliedRevokeOperationId: 'revop_4444000055556666' },
+    });
+
+    // Valid 44B Ed25519 SPKI DER Buffer & public PEM string accepted; small-order/off-curve/private keys rejected (PR-R1-N-S0-01)
+    const validSpkiDer = ISSUER_KEYPAIR.publicKey.export({ format: 'der', type: 'spki' });
+    const validPem = ISSUER_KEYPAIR.publicKey.export({ format: 'pem', type: 'spki' }) as string;
+    const privatePem = ISSUER_KEYPAIR.privateKey.export({ format: 'pem', type: 'pkcs8' }) as string;
+    const privateDer = ISSUER_KEYPAIR.privateKey.export({ format: 'der', type: 'pkcs8' });
+    expect(validSpkiDer.length).toBe(44);
+    expect(evaluateRevokeBroadcast(validBroadcast, local, { issuerPublicKey: validSpkiDer }).ok).toBe(true);
+    expect(evaluateRevokeBroadcast(validBroadcast, local, { issuerPublicKey: validPem }).ok).toBe(true);
+
+    const badIssuerKeys = [
+      Buffer.from('0000000000000000000000000000000000000000000000000000000000000000', 'hex'),
+      Buffer.from('0100000000000000000000000000000000000000000000000000000000000080', 'hex'),
+      Buffer.from('ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff', 'hex'),
+      Buffer.from('edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff', 'hex'),
+      Buffer.from('eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff', 'hex'),
+      Buffer.from('0200000000000000000000000000000000000000000000000000000000000000', 'hex'),
+      Buffer.from('ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff', 'hex'),
+      privatePem,
+      Buffer.from(privatePem, 'utf8'),
+      privateDer,
+      ISSUER_KEYPAIR.privateKey,
+    ];
+    for (const badKey of badIssuerKeys) {
+      expect(evaluateRevokeBroadcast(validBroadcast, local, { issuerPublicKey: badKey })).toMatchObject({ ok: false, code: 'INVALID_REVOKE_SIGNATURE' });
+    }
+
+    // Unrecognized key with CRLF in localState is sanitized (PR-R1-N-S1-01)
+    const evilLocalKey = `bad\r\nlocal_${'y'.repeat(60)}`;
+    const badLocalRes = evaluateRevokeBroadcast(validBroadcast, { ...local, [evilLocalKey]: 1 }, { issuerPublicKey: ISSUER_KEYPAIR.publicKey });
+    expect(badLocalRes.ok).toBe(false);
+    if (!badLocalRes.ok) {
+      expect(badLocalRes.code).toBe('INVALID_LOCAL_STATE');
+      expect(badLocalRes.message).toBe('Unrecognized payload field rejected');
+      expect(badLocalRes.message).not.toMatch(/[\r\n]/);
+      expect(badLocalRes.details?.[0]?.length).toBeLessThanOrEqual(32);
+    }
+
+    // encodeSigning rejects newline injection (PR-R1-N-S2-02)
+    expect(() =>
+      serializeCloudRevokeBroadcastSigningPayload({
+        ...(validBroadcast as Omit<CloudRevokeBroadcast, 'signature'>),
+        keyId: 'bad\nkey',
+      }),
+    ).toThrow(/INVALID_SIGNING_FIELD/);
 
     for (const [p, c] of [[6, 5], [5, 6], [6, 6]] as const) {
       expect(evaluateRevokeBroadcast(makeSignedRevokeBroadcast(now, { policyEpoch: p, controlEpoch: c }), local, { issuerPublicKey: ISSUER_KEYPAIR.publicKey })).toMatchObject({
@@ -642,6 +789,25 @@ describe('EVAL-05 · C01 Revoke Broadcast (offline Ed25519 + 2D lattice + target
       ok: true,
       data: { action: 'invalidate_and_resync', clearClientCache: true, nextPolicyEpoch: 6, nextControlEpoch: 5 },
     });
+
+    // Reconnect gate accepts valid 44B Ed25519 SPKI DER Buffer and rejects small-order/off-curve/private keys
+    const validProof = makeSignedReconnectProof(now, { observedPolicyEpoch: 5, observedControlEpoch: 5 });
+    const spkiDer = ISSUER_KEYPAIR.publicKey.export({ format: 'der', type: 'spki' });
+    expect(evaluateOfflineReconnectGate(validProof, local, { ...baseOpts, issuerPublicKey: spkiDer }).ok).toBe(true);
+    const privPem = ISSUER_KEYPAIR.privateKey.export({ format: 'pem', type: 'pkcs8' }) as string;
+    for (const badKey of [
+      Buffer.from('0100000000000000000000000000000000000000000000000000000000000080', 'hex'),
+      Buffer.from('ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff', 'hex'),
+      Buffer.from('edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff', 'hex'),
+      Buffer.from('eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff', 'hex'),
+      Buffer.from('0000000000000000000000000000000000000000000000000000000000000000', 'hex'),
+      Buffer.from('0200000000000000000000000000000000000000000000000000000000000000', 'hex'),
+      Buffer.from('ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff', 'hex'),
+      privPem,
+      ISSUER_KEYPAIR.privateKey,
+    ]) {
+      expect(evaluateOfflineReconnectGate(validProof, local, { ...baseOpts, issuerPublicKey: badKey })).toMatchObject({ ok: false, code: 'INVALID_RECONNECT_SIGNATURE' });
+    }
   });
 });
 
@@ -741,7 +907,15 @@ describe('EVAL-07 · LocalOfflineCloudBridge zero-network, fail-closed trust roo
         code: 'FORBIDDEN_PLAINTEXT_FIELD',
       });
 
-      // Pluggable adapter passthrough
+      // Pluggable adapter passthrough + defensive trust-root Buffer copy + hostile options Proxy guard
+      const spkiCopyBuf = Buffer.from(ISSUER_KEYPAIR.publicKey.export({ format: 'der', type: 'spki' }));
+      const bufBridge = new LocalOfflineCloudBridge({ trustedIssuerPublicKey: spkiCopyBuf });
+      spkiCopyBuf.fill(0);
+      expect(bufBridge.handleRevokeBroadcast(revokeMsg, local)).toMatchObject({ ok: true, mode: 'local_offline', persistedLocallyOnly: true });
+
+      const hostileOpts = new Proxy({}, { ownKeys() { throw new Error('proxy-opts'); } }) as { expectedNonce: string };
+      expect(bufBridge.verifyOfflineReconnect(proofMsg, local, hostileOpts)).toMatchObject({ ok: false, mode: 'local_offline', code: 'INVALID_INPUT' });
+
       const customBridge: CloudProtocolBridge = trustedBridge;
       expect(createDefaultCloudProtocolBridge(customBridge)).toBe(customBridge);
       expect(fetchCalls).toBe(0);
