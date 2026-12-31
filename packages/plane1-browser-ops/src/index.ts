@@ -49,7 +49,11 @@ export {
   type ProfileLockLease,
   type VerifiedUserDataDirResult,
 } from './profiles.ts';
-export { executeGrabElement, type ExecuteGrabElementParams } from './grab.ts';
+export {
+  executeGrabElement,
+  redactSelectorForAudit,
+  type ExecuteGrabElementParams,
+} from './grab.ts';
 export {
   ActionRiskLevelSchema,
   BrowserPrimitiveNameSchema,

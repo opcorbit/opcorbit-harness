@@ -41,13 +41,20 @@ describe('browser_grab_element — Real Playwright E2E (NEG-G1..NEG-G4, Zero Moc
     'c2lnbmF0dXJlX2dyYWJfZTJlX3N5bnRoXzAwMQ',
   ].join('.');
   const synthSkLive = ['sk', 'live', 'grab', 'synthetic9988'].join('-');
+  const synthSkLiveAlt = ['sk', 'live', 'grab', 'alternate7766'].join('-');
   const synthPwd = ['Top', 'Secret', 'Pass', '9911!'].join('_');
   const synthDataTok = ['tok', 'attr', 'secret', '5544'].join('_');
   const synthDataSec = ['sec', 'attr', 'value', '6655'].join('_');
   const synthDataCk = ['ck', 'attr', 'value', '7766'].join('_');
   const synthRawSpanSecret = ['custom', 'erp', 'raw', 'secret', '999'].join('-');
   const synthShadowSecret = ['shadow', 'pwd', 'secret', '3344'].join('_');
+  const synthShadowSecretAlt = ['shadow', 'pwd', 'secret', '9988'].join('_');
   const synthSelSecret = ['sel', 'input', 'secret', '2233'].join('_');
+  const synthR1Raw = ['RAW', 'SEC', 'AAAA', '1111'].join('_');
+  const synthR1RawAlt = ['RAW', 'SEC', 'ZZZZ', '9999'].join('_');
+  const synthR1SubstrTok = ['sub', 'tok', 'leak', '8844'].join('_');
+  const synthR1Code = ['ORD', 'SECRET', '4455'].join('-');
+  const synthR1Sid = ['SID', 'SECRET', '6677'].join('-');
   const synthOtp = '847291';
   const synthCaptchaOtp = '619482';
 
@@ -153,6 +160,11 @@ describe('browser_grab_element — Real Playwright E2E (NEG-G1..NEG-G4, Zero Moc
 
     <div id="card-labelled-panel" class="box" aria-labelledby="api-secret">Safe Body</div>
 
+    <div id="card-pattern-only" class="box">
+      <p>Plain Panel</p>
+      <span id="plain-note">${synthSkLive}</span>
+    </div>
+
     <div id="hidden-box" style="display: none;">Hidden Non-Sensitive Text</div>
 
     <button class="dup-item" id="dup-1">Item One</button>
@@ -183,6 +195,118 @@ describe('browser_grab_element — Real Playwright E2E (NEG-G1..NEG-G4, Zero Moc
     document.getElementById('otp-input').addEventListener('input', (e) => {
       document.getElementById('otp-echo').textContent = 'OTP=' + e.target.value;
     });
+  </script>
+</body>
+</html>`);
+        return;
+      }
+
+      if (parsed.pathname === '/grab-r1-regression') {
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+        res.end(`<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <title>Grab R1 Regression Fixture</title>
+  <style>
+    body { margin: 0; padding: 20px; font-family: "Courier New", monospace; }
+    .card { margin: 14px 0; padding: 12px; border: 1px solid #94a3b8; width: 460px; position: relative; }
+  </style>
+</head>
+<body>
+  <!-- PR3B2-N01 (4 bypasses) -->
+  <div id="card-dc" class="card">
+    <p>DC Header</p>
+    <div id="api-secret-dc" style="display: contents"><span id="dc-val" style="display:inline-block;width:280px;">${synthR1Raw}</span></div>
+  </div>
+
+  <div id="card-select-opt" class="card">
+    <p>Select Header</p>
+    <select id="env-sel" style="width: 300px; font-family: monospace;">
+      <option id="env-opt" value="prod" selected>${synthSkLive}</option>
+    </select>
+  </div>
+
+  <div id="card-zero-h" class="card" style="height: 60px;">
+    <div id="api-secret-zero" style="height: 0; overflow: visible;"><span id="zero-val">${synthR1Raw}</span></div>
+  </div>
+
+  <div id="card-abs-child" class="card" style="height: 70px;">
+    <div id="api-secret-abs" style="width: 10px; height: 10px;"><span id="abs-val" style="position: absolute; left: 60px; top: 30px;">${synthR1Raw}</span></div>
+  </div>
+
+  <!-- Bugbot #5112779425: non-descendant absolute sensitive element overlapping target clip -->
+  <div style="position: relative; width: 480px; height: 90px; margin: 14px 0;">
+    <div id="overlap-target-card" style="width: 460px; height: 80px; padding: 10px; border: 1px solid #64748b; background: #f8fafc;">
+      <span>Clean Target Background</span>
+    </div>
+    <input id="overlapping-pwd" type="password" value="${synthPwd}" style="position: absolute; left: 180px; top: 20px; width: 160px; height: 26px;" />
+  </div>
+
+  <!-- PR3B2-N02 + Bugbot #5112779440: painted placeholder & broken img alt -->
+  <div id="card-ph" class="card">
+    <input id="plain-ph" type="text" placeholder="${synthSkLive}" style="width: 320px; font-family: monospace;" />
+  </div>
+  <div id="card-broken-img" class="card">
+    <img id="broken-img" src="http://127.0.0.1:1/404.png" alt="${synthSkLive}" width="260" height="36" />
+  </div>
+
+  <!-- PR3B2-N03: straddled boundary secret with repeated tail substring -->
+  <div id="card-straddle-dup" class="card">
+    <span>Order 123456</span><span id="sd-p1"></span><span id="sd-p2">123456</span>
+  </div>
+
+  <!-- PR3B2-N04: non-contenteditable sensitive display ancestors + negative control <form id="password-form"> -->
+  <div id="card-inline-wrap" class="card">
+    <span id="api-secret-span"><b id="inner-bold">${synthR1Raw}</b></span>
+  </div>
+  <div id="api-secret-box" class="card" aria-label="API Secret">
+    <code id="inner-code">${synthR1Raw}</code>
+  </div>
+  <form id="password-form" class="card">
+    <input id="form-pwd" type="password" value="${synthPwd}" />
+    <button id="ok-btn" type="button">Continue</button>
+  </form>
+
+  <!-- PR3B2-N05 + G01 + G05: closed shadow DOM + video -->
+  <div id="card-closed-sh" class="card">
+    <p>Closed Shadow Card</p>
+    <div id="closed-sh-host" style="width: 240px; height: 32px;"></div>
+  </div>
+  <div style="position: relative; width: 480px; height: 70px; margin: 14px 0;">
+    <div id="overlap-closed-target" style="width: 460px; height: 60px; border: 1px solid #64748b;">Under Closed Host</div>
+    <div id="overlap-closed-host" style="position: absolute; left: 120px; top: 10px; width: 160px; height: 30px;"></div>
+  </div>
+  <div id="card-video" class="card">
+    <p>Video Box</p>
+    <video id="sample-video" width="160" height="40"></video>
+  </div>
+
+  <!-- PR3B2-N06: iframe srcdoc sensitive HTML -->
+  <iframe id="srcdoc-frame" srcdoc="<input type='password' value='${synthR1Raw}'>"></iframe>
+
+  <!-- Bugbot #5112779449: non-URL attributes with relative URLs + benign question -->
+  <div id="rel-attr-el" class="card"
+       data-next="login?code=${synthR1Code}&amp;tab=1"
+       data-back="../cb?sid=${synthR1Sid}"
+       data-help="Need help? Email us"
+       title="Key ${synthSkLive}">
+    Relative Attr Check
+  </div>
+
+  <!-- PR3B2-N09: multiple label[for] + aria-labelledby must merge without masking sensitive label -->
+  <div class="card">
+    <label for="multi-lbl-inp">Info</label>
+    <span id="otp-title">Verification OTP</span>
+    <input id="multi-lbl-inp" type="text" aria-labelledby="otp-title" value="556677" />
+  </div>
+
+  <script>
+    document.getElementById('sd-p1').textContent = ['sk', 'live', 'abc123'].join('-');
+    const c1 = document.getElementById('closed-sh-host').attachShadow({ mode: 'closed' });
+    c1.innerHTML = '<input type="password" value="${synthPwd}" /><span>${synthR1Raw}</span>';
+    const c2 = document.getElementById('overlap-closed-host').attachShadow({ mode: 'closed' });
+    c2.innerHTML = '<span>${synthR1Raw}</span>';
   </script>
 </body>
 </html>`);
@@ -386,8 +510,14 @@ describe('browser_grab_element — Real Playwright E2E (NEG-G1..NEG-G4, Zero Moc
       expect(secretChildCard.screenshot?.kind).toBe('element_crop');
 
       // 5. Parent container with <input type="password"> -> masked element_crop PNG, latestScreenshot UNCHANGED
-      // Changing the password input length (4 chars -> 24 chars) MUST produce the EXACT same PNG SHA-256,
-      // proving the password field is 100% occluded by Playwright's solid #111827 mask!
+      // Blur before both captures so Linux Chromium Aura outer focus ring never differs across fills;
+      // doubling the password length (22 -> 44 chars) MUST produce the EXACT same PNG SHA-256!
+      const g2Page = (
+        engine as unknown as { sessions: Map<string, { page: import('playwright').Page }> }
+      ).sessions.get(sessionId)!.page;
+      await engine.fill({ sessionId, selector: '#card-pwd', value: synthPwd });
+      await g2Page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
+
       const pwdCard = await engine.grabElement({ sessionId, selector: '#card-login-panel' });
       expect(pwdCard.ok).toBe(true);
       if (!pwdCard.ok) throw new Error('pwdCard failed');
@@ -403,12 +533,13 @@ describe('browser_grab_element — Real Playwright E2E (NEG-G1..NEG-G4, Zero Moc
       );
 
       await engine.fill({ sessionId, selector: '#card-pwd', value: `${synthPwd}${synthPwd}` });
+      await g2Page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
       const pwdCardAfterMut = await engine.grabElement({ sessionId, selector: '#card-login-panel' });
       expect(pwdCardAfterMut.ok).toBe(true);
       if (!pwdCardAfterMut.ok) throw new Error('pwdCardAfterMut failed');
       expect(pwdCardAfterMut.screenshot?.sha256).toBe(pwdCard.screenshot!.sha256);
 
-      // 6. Parent container with open shadowRoot password input + shadow secret span
+      // 6. Parent container with open shadowRoot password input + shadow secret span (lock masked PNG SHA invariance)
       const shadowPwdCard = await engine.grabElement({ sessionId, selector: '#card-shadow-panel' });
       expect(shadowPwdCard.ok).toBe(true);
       if (!shadowPwdCard.ok) throw new Error('shadowPwdCard failed');
@@ -417,27 +548,66 @@ describe('browser_grab_element — Real Playwright E2E (NEG-G1..NEG-G4, Zero Moc
       expect(shadowPwdCard.element.text).toContain('Shadow Container');
       expect(shadowPwdCard.element.text).toContain(REDACTED_VALUE);
       expect(shadowPwdCard.element.text).not.toContain(synthShadowSecret);
+      expect(shadowPwdCard.screenshot).not.toBeNull();
+      await g2Page.evaluate((nextVal) => {
+        const sr = document.getElementById('shadow-host')?.shadowRoot;
+        const inp = sr?.getElementById('sh-pwd') as HTMLInputElement | null;
+        if (inp) inp.value = nextVal;
+      }, `${synthShadowSecretAlt}${synthShadowSecretAlt}`);
+      const shadowPwdCardAfterMut = await engine.grabElement({
+        sessionId,
+        selector: '#card-shadow-panel',
+      });
+      expect(shadowPwdCardAfterMut.ok).toBe(true);
+      if (!shadowPwdCardAfterMut.ok) throw new Error('shadowPwdCardAfterMut failed');
+      expect(shadowPwdCardAfterMut.screenshot?.sha256).toBe(shadowPwdCard.screenshot!.sha256);
 
-      // 7. Parent container with <iframe> and <canvas> -> Fail-Closed SENSITIVE_DESCENDANT_UNMASKABLE
+      // 7. Parent container with harmless <iframe> and <canvas> -> Fail-Closed SENSITIVE_DESCENDANT_UNMASKABLE & redacted === false (Bugbot #5112779458)
       const iframeCard = await engine.grabElement({ sessionId, selector: '#card-iframe' });
       expect(iframeCard.ok).toBe(true);
       if (!iframeCard.ok) throw new Error('iframeCard failed');
       expect(iframeCard.screenshot).toBeNull();
       expect(iframeCard.screenshotSuppressedReason).toBe('SENSITIVE_DESCENDANT_UNMASKABLE');
+      expect(iframeCard.element.redacted).toBe(false);
 
       const canvasCard = await engine.grabElement({ sessionId, selector: '#card-canvas' });
       expect(canvasCard.ok).toBe(true);
       if (!canvasCard.ok) throw new Error('canvasCard failed');
       expect(canvasCard.screenshot).toBeNull();
       expect(canvasCard.screenshotSuppressedReason).toBe('SENSITIVE_DESCENDANT_UNMASKABLE');
+      expect(canvasCard.element.redacted).toBe(false);
 
-      // 8. Parent container with plain <input> whose live .value contains sk-live-... secret
+      // 8. Parent container with plain <input> whose live .value contains sk-live-... secret (lock masked PNG SHA invariance)
       const liveValCard = await engine.grabElement({ sessionId, selector: '#card-live-val' });
       expect(liveValCard.ok).toBe(true);
       if (!liveValCard.ok) throw new Error('liveValCard failed');
       expect(liveValCard.element.isSensitive).toBe(false);
       expect(liveValCard.element.redacted).toBe(true);
       expect(liveValCard.element.text).not.toContain(synthSkLive);
+      expect(liveValCard.screenshot).not.toBeNull();
+      await g2Page.evaluate((nextVal) => {
+        const el = document.getElementById('plain-live-input') as HTMLInputElement | null;
+        if (el) el.value = nextVal;
+      }, synthSkLiveAlt);
+      const liveValCardAfterMut = await engine.grabElement({
+        sessionId,
+        selector: '#card-live-val',
+      });
+      expect(liveValCardAfterMut.ok).toBe(true);
+      if (!liveValCardAfterMut.ok) throw new Error('liveValCardAfterMut failed');
+      expect(liveValCardAfterMut.screenshot?.sha256).toBe(liveValCard.screenshot!.sha256);
+
+      // 8b. Pattern-only non-sensitive id <span id="plain-note">sk-live-...</span> (PR3B2-G07)
+      const patternOnlyCard = await engine.grabElement({
+        sessionId,
+        selector: '#card-pattern-only',
+      });
+      expect(patternOnlyCard.ok).toBe(true);
+      if (!patternOnlyCard.ok) throw new Error('patternOnlyCard failed');
+      expect(patternOnlyCard.element.isSensitive).toBe(false);
+      expect(patternOnlyCard.element.redacted).toBe(true);
+      expect(patternOnlyCard.element.text).toBe(`Plain Panel ${REDACTED_VALUE}`);
+      expect(patternOnlyCard.element.text).not.toContain(synthSkLive);
 
       // 9. Split secret across adjacent sibling <span>s -> redacted (zero tail leak!) & fail-closed screenshot
       const splitCard = await engine.grabElement({ sessionId, selector: '#card-split-panel' });
@@ -827,6 +997,323 @@ describe('browser_grab_element — Real Playwright E2E (NEG-G1..NEG-G4, Zero Moc
       expect(profGrabPwd.screenshotSuppressedReason).toBe('SENSITIVE_ELEMENT_REDACTED');
 
       await engine.closeSession({ sessionId: profSess, purgeArtifacts: true });
+    } finally {
+      unsub();
+      await engine.closeAllSessions({ purgeArtifacts: true });
+    }
+  });
+
+  it('R1 Regression (PR3B2-N01..N07, N09, G01, G05, Bugbot #5112779425/#5112779440/#5112779449/#5112779458): closes zero-box/select/overflow masks, overlapping elements, painted placeholder/alt, repeated-tail straddle, sensitive ancestors, closed shadow, video, srcdoc, selector audit, and relative attrs', async () => {
+    const events = new BrowserOpsEventEmitter();
+    const capturedEvents: BrowserOpsDrawerEvent[] = [];
+    const artDir = path.join(tmpDir, 'r1-regression');
+    const engine = new BrowserOpsEngine({ artifactDir: artDir, headless: true }, events);
+    const sessionId = 'sess-r1-reg';
+    const unsub = events.onSession(sessionId, (e) => capturedEvents.push(e));
+
+    try {
+      const openRes = await engine.openUrl({ sessionId, url: `${baseUrl}/grab-r1-regression` });
+      expect(openRes.ok).toBe(true);
+      const page = (
+        engine as unknown as { sessions: Map<string, { page: import('playwright').Page }> }
+      ).sessions.get(sessionId)!.page;
+
+      // 1. PR3B2-N01: 4 zero-box / non-enclosing / <select><option> bypasses
+      const dcCard = await engine.grabElement({ sessionId, selector: '#card-dc' });
+      expect(dcCard.ok).toBe(true);
+      if (!dcCard.ok) throw new Error('dcCard failed');
+      expect(dcCard.element.text).not.toContain(synthR1Raw);
+      expect(dcCard.screenshot).toBeNull();
+      expect(dcCard.screenshotSuppressedReason).toBe('SENSITIVE_DESCENDANT_UNMASKABLE');
+
+      const selOptCard1 = await engine.grabElement({ sessionId, selector: '#card-select-opt' });
+      expect(selOptCard1.ok).toBe(true);
+      if (!selOptCard1.ok) throw new Error('selOptCard1 failed');
+      expect(selOptCard1.element.text).not.toContain(synthSkLive);
+      if (selOptCard1.screenshot !== null) {
+        await page.evaluate((nextVal) => {
+          const opt = document.getElementById('env-opt');
+          if (opt) opt.textContent = nextVal;
+        }, synthSkLiveAlt);
+        const selOptCard2 = await engine.grabElement({ sessionId, selector: '#card-select-opt' });
+        expect(selOptCard2.ok).toBe(true);
+        if (!selOptCard2.ok) throw new Error('selOptCard2 failed');
+        expect(selOptCard2.screenshot?.sha256).toBe(selOptCard1.screenshot.sha256);
+      } else {
+        expect(selOptCard1.screenshotSuppressedReason).toBe('SENSITIVE_DESCENDANT_UNMASKABLE');
+      }
+
+      const zeroHCard = await engine.grabElement({ sessionId, selector: '#card-zero-h' });
+      expect(zeroHCard.ok).toBe(true);
+      if (!zeroHCard.ok) throw new Error('zeroHCard failed');
+      expect(zeroHCard.screenshot).toBeNull();
+      expect(zeroHCard.screenshotSuppressedReason).toBe('SENSITIVE_DESCENDANT_UNMASKABLE');
+
+      const absChildCard = await engine.grabElement({ sessionId, selector: '#card-abs-child' });
+      expect(absChildCard.ok).toBe(true);
+      if (!absChildCard.ok) throw new Error('absChildCard failed');
+      expect(absChildCard.screenshot).toBeNull();
+      expect(absChildCard.screenshotSuppressedReason).toBe('SENSITIVE_DESCENDANT_UNMASKABLE');
+
+      // 2. Bugbot #5112779425: non-descendant overlapping password input painted into target clip
+      const overlapCard1 = await engine.grabElement({
+        sessionId,
+        selector: '#overlap-target-card',
+      });
+      expect(overlapCard1.ok).toBe(true);
+      if (!overlapCard1.ok) throw new Error('overlapCard1 failed');
+      expect(overlapCard1.element.redacted).toBe(true);
+      if (overlapCard1.screenshot !== null) {
+        await page.evaluate((nextPwd) => {
+          const el = document.getElementById('overlapping-pwd') as HTMLInputElement | null;
+          if (el) el.value = nextPwd;
+        }, `${synthPwd}${synthPwd}`);
+        const overlapCard2 = await engine.grabElement({
+          sessionId,
+          selector: '#overlap-target-card',
+        });
+        expect(overlapCard2.ok).toBe(true);
+        if (!overlapCard2.ok) throw new Error('overlapCard2 failed');
+        expect(overlapCard2.screenshot?.sha256).toBe(overlapCard1.screenshot.sha256);
+      } else {
+        expect(overlapCard1.screenshotSuppressedReason).toBe('SENSITIVE_DESCENDANT_UNMASKABLE');
+      }
+
+      // 3. PR3B2-N02 + Bugbot #5112779440: painted placeholder (direct & container) + broken img alt
+      const phDirect = await engine.grabElement({ sessionId, selector: '#plain-ph' });
+      expect(phDirect.ok).toBe(true);
+      if (!phDirect.ok) throw new Error('phDirect failed');
+      expect(phDirect.element.isSensitive).toBe(true);
+      expect(phDirect.element.redacted).toBe(true);
+      expect(phDirect.screenshot).toBeNull();
+      expect(phDirect.screenshotSuppressedReason).toBe('SENSITIVE_ELEMENT_REDACTED');
+
+      const phCard1 = await engine.grabElement({ sessionId, selector: '#card-ph' });
+      expect(phCard1.ok).toBe(true);
+      if (!phCard1.ok) throw new Error('phCard1 failed');
+      expect(phCard1.element.redacted).toBe(true);
+      if (phCard1.screenshot !== null) {
+        await page.evaluate((nextPh) => {
+          document.getElementById('plain-ph')?.setAttribute('placeholder', nextPh);
+        }, synthSkLiveAlt);
+        const phCard2 = await engine.grabElement({ sessionId, selector: '#card-ph' });
+        expect(phCard2.ok).toBe(true);
+        if (!phCard2.ok) throw new Error('phCard2 failed');
+        expect(phCard2.screenshot?.sha256).toBe(phCard1.screenshot.sha256);
+      } else {
+        expect(phCard1.screenshotSuppressedReason).toBe('SENSITIVE_DESCENDANT_UNMASKABLE');
+      }
+
+      const imgDirect = await engine.grabElement({ sessionId, selector: '#broken-img' });
+      expect(imgDirect.ok).toBe(true);
+      if (!imgDirect.ok) throw new Error('imgDirect failed');
+      expect(imgDirect.element.isSensitive).toBe(true);
+      expect(imgDirect.screenshot).toBeNull();
+      expect(imgDirect.screenshotSuppressedReason).toBe('SENSITIVE_ELEMENT_REDACTED');
+
+      const imgCard1 = await engine.grabElement({ sessionId, selector: '#card-broken-img' });
+      expect(imgCard1.ok).toBe(true);
+      if (!imgCard1.ok) throw new Error('imgCard1 failed');
+      expect(imgCard1.element.redacted).toBe(true);
+      if (imgCard1.screenshot !== null) {
+        await page.evaluate((nextAlt) => {
+          document.getElementById('broken-img')?.setAttribute('alt', nextAlt);
+        }, synthSkLiveAlt);
+        const imgCard2 = await engine.grabElement({ sessionId, selector: '#card-broken-img' });
+        expect(imgCard2.ok).toBe(true);
+        if (!imgCard2.ok) throw new Error('imgCard2 failed');
+        expect(imgCard2.screenshot?.sha256).toBe(imgCard1.screenshot.sha256);
+      } else {
+        expect(imgCard1.screenshotSuppressedReason).toBe('SENSITIVE_DESCENDANT_UNMASKABLE');
+      }
+
+      // 4. PR3B2-N03: straddled boundary secret with repeated tail substring ("123456")
+      const straddleDup = await engine.grabElement({ sessionId, selector: '#card-straddle-dup' });
+      expect(straddleDup.ok).toBe(true);
+      if (!straddleDup.ok) throw new Error('straddleDup failed');
+      expect(straddleDup.element.redacted).toBe(true);
+      expect(straddleDup.element.text).toBe(`Order 123456 ${REDACTED_VALUE}`);
+      expect(straddleDup.screenshot).toBeNull();
+      expect(straddleDup.screenshotSuppressedReason).toBe('SENSITIVE_DESCENDANT_UNMASKABLE');
+
+      // 5. PR3B2-N04: non-contenteditable sensitive display ancestors via selector & point + negative control <form id="password-form">
+      const innerBoldSel = await engine.grabElement({ sessionId, selector: '#inner-bold' });
+      expect(innerBoldSel.ok).toBe(true);
+      if (!innerBoldSel.ok) throw new Error('innerBoldSel failed');
+      expect(innerBoldSel.element.isSensitive).toBe(true);
+      expect(innerBoldSel.element.text).toBe(REDACTED_VALUE);
+      expect(innerBoldSel.screenshot).toBeNull();
+      expect(innerBoldSel.screenshotSuppressedReason).toBe('SENSITIVE_ELEMENT_REDACTED');
+
+      const boldBox = innerBoldSel.element.boundingBox!;
+      const innerBoldPt = await engine.grabElement({
+        sessionId,
+        point: { x: boldBox.x + boldBox.width / 2, y: boldBox.y + boldBox.height / 2 },
+      });
+      expect(innerBoldPt.ok).toBe(true);
+      if (!innerBoldPt.ok) throw new Error('innerBoldPt failed');
+      expect(innerBoldPt.element.isSensitive).toBe(true);
+      expect(innerBoldPt.element.text).toBe(REDACTED_VALUE);
+      expect(innerBoldPt.screenshot).toBeNull();
+
+      const innerCodeSel = await engine.grabElement({ sessionId, selector: '#inner-code' });
+      expect(innerCodeSel.ok).toBe(true);
+      if (!innerCodeSel.ok) throw new Error('innerCodeSel failed');
+      expect(innerCodeSel.element.isSensitive).toBe(true);
+      expect(innerCodeSel.element.text).toBe(REDACTED_VALUE);
+      expect(innerCodeSel.screenshot).toBeNull();
+
+      // Negative control: <form id="password-form"><button id="ok-btn">Continue</button></form> MUST remain non-sensitive with valid PNG
+      const okFormBtn = await engine.grabElement({ sessionId, selector: '#ok-btn' });
+      expect(okFormBtn.ok).toBe(true);
+      if (!okFormBtn.ok) throw new Error('okFormBtn failed');
+      expect(okFormBtn.element.isSensitive).toBe(false);
+      expect(okFormBtn.element.redacted).toBe(false);
+      expect(okFormBtn.element.text).toBe('Continue');
+      expect(okFormBtn.screenshot).not.toBeNull();
+      expect(okFormBtn.screenshot?.kind).toBe('element_crop');
+
+      // 6. PR3B2-N05 + G01 + G05: closed shadow DOM (container, direct host, overlapping host) + <video>
+      const closedCard = await engine.grabElement({ sessionId, selector: '#card-closed-sh' });
+      expect(closedCard.ok).toBe(true);
+      if (!closedCard.ok) throw new Error('closedCard failed');
+      expect(closedCard.screenshot).toBeNull();
+      expect(closedCard.screenshotSuppressedReason).toBe('SENSITIVE_DESCENDANT_UNMASKABLE');
+
+      const closedHostDirect = await engine.grabElement({
+        sessionId,
+        selector: '#closed-sh-host',
+      });
+      expect(closedHostDirect.ok).toBe(true);
+      if (!closedHostDirect.ok) throw new Error('closedHostDirect failed');
+      expect(closedHostDirect.screenshot).toBeNull();
+      expect(closedHostDirect.screenshotSuppressedReason).toBe('SENSITIVE_DESCENDANT_UNMASKABLE');
+
+      const overlapClosed = await engine.grabElement({
+        sessionId,
+        selector: '#overlap-closed-target',
+      });
+      expect(overlapClosed.ok).toBe(true);
+      if (!overlapClosed.ok) throw new Error('overlapClosed failed');
+      expect(overlapClosed.screenshot).toBeNull();
+      expect(overlapClosed.screenshotSuppressedReason).toBe('SENSITIVE_DESCENDANT_UNMASKABLE');
+
+      const videoCard = await engine.grabElement({ sessionId, selector: '#card-video' });
+      expect(videoCard.ok).toBe(true);
+      if (!videoCard.ok) throw new Error('videoCard failed');
+      expect(videoCard.screenshot).toBeNull();
+      expect(videoCard.screenshotSuppressedReason).toBe('SENSITIVE_DESCENDANT_UNMASKABLE');
+      expect(videoCard.element.redacted).toBe(false);
+
+      // 7. PR3B2-N06: iframe[srcdoc] with sensitive HTML features -> full [REDACTED]
+      const srcdocFrame = await engine.grabElement({ sessionId, selector: '#srcdoc-frame' });
+      expect(srcdocFrame.ok).toBe(true);
+      if (!srcdocFrame.ok) throw new Error('srcdocFrame failed');
+      expect(srcdocFrame.element.attributes.srcdoc).toBe(REDACTED_VALUE);
+      expect(srcdocFrame.element.redacted).toBe(true);
+      expect(srcdocFrame.screenshot).toBeNull();
+
+      // 8. PR3B2-N07: CSS substring selectors (*=, ^=, $=) & unclosed quotes -> 0 plaintext in reason & previewState.recentActions
+      const badSubstr1 = await engine.grabElement({
+        sessionId,
+        selector: `button[data-token*="${synthR1SubstrTok}"[[[`,
+      });
+      expect(badSubstr1.ok).toBe(false);
+      if (badSubstr1.ok || badSubstr1.code !== 'INVALID_SELECTOR') {
+        throw new Error(`Expected INVALID_SELECTOR, got ${JSON.stringify(badSubstr1)}`);
+      }
+      expect(badSubstr1.reason).toBe('Invalid CSS selector syntax');
+
+      const missSubstr2 = await engine.grabElement({
+        sessionId,
+        selector: `button[data-token*="${synthR1SubstrTok}"]`,
+      });
+      expect(missSubstr2.ok).toBe(false);
+      if (missSubstr2.ok || missSubstr2.code !== 'ELEMENT_NOT_FOUND') {
+        throw new Error(`Expected ELEMENT_NOT_FOUND, got ${JSON.stringify(missSubstr2)}`);
+      }
+
+      const unclosedQuote = await engine.grabElement({
+        sessionId,
+        selector: `button[data-token="${synthR1SubstrTok}`,
+      });
+      expect(unclosedQuote.ok).toBe(false);
+      if (
+        unclosedQuote.ok ||
+        (unclosedQuote.code !== 'ELEMENT_NOT_FOUND' && unclosedQuote.code !== 'INVALID_SELECTOR')
+      ) {
+        throw new Error(`Expected ELEMENT_NOT_FOUND/INVALID_SELECTOR, got ${JSON.stringify(unclosedQuote)}`);
+      }
+
+      // 9. Bugbot #5112779449: non-URL relative URL attrs + benign English question + title redaction flag
+      const relAttrRes = await engine.grabElement({
+        sessionId,
+        selector: '#rel-attr-el',
+        maxAttributes: 2,
+      });
+      expect(relAttrRes.ok).toBe(true);
+      if (!relAttrRes.ok) throw new Error('relAttrRes failed');
+      expect(relAttrRes.element.redacted).toBe(true);
+
+      const relAttrFull = await engine.grabElement({ sessionId, selector: '#rel-attr-el' });
+      expect(relAttrFull.ok).toBe(true);
+      if (!relAttrFull.ok) throw new Error('relAttrFull failed');
+      expect(relAttrFull.element.attributes['data-next']).toBe(`login?code=${REDACTED_VALUE}&tab=1`);
+      expect(relAttrFull.element.attributes['data-back']).toBe(`../cb?sid=${REDACTED_VALUE}`);
+      expect(relAttrFull.element.attributes['data-help']).toBe('Need help? Email us');
+
+      // 10. PR3B2-N09: multiple labels + aria-labelledby merged -> sensitive input detected even when <label for> is benign "Info"
+      const multiLbl = await engine.grabElement({ sessionId, selector: '#multi-lbl-inp' });
+      expect(multiLbl.ok).toBe(true);
+      if (!multiLbl.ok) throw new Error('multiLbl failed');
+      expect(multiLbl.element.isSensitive).toBe(true);
+      expect(multiLbl.element.value).toBe(REDACTED_VALUE);
+      expect(multiLbl.screenshot).toBeNull();
+      expect(multiLbl.screenshotSuppressedReason).toBe('SENSITIVE_ELEMENT_REDACTED');
+
+      const preview = await engine.previewState({ sessionId });
+      expect(preview.ok).toBe(true);
+      const r1AuditBlob = JSON.stringify({
+        dcCard,
+        selOptCard1,
+        zeroHCard,
+        absChildCard,
+        overlapCard1,
+        phDirect,
+        phCard1,
+        imgDirect,
+        imgCard1,
+        straddleDup,
+        innerBoldSel,
+        innerBoldPt,
+        innerCodeSel,
+        closedCard,
+        closedHostDirect,
+        overlapClosed,
+        srcdocFrame,
+        badSubstr1,
+        missSubstr2,
+        unclosedQuote,
+        relAttrRes,
+        relAttrFull,
+        multiLbl,
+        preview,
+        capturedEvents,
+      });
+
+      for (const secret of [
+        synthR1Raw,
+        synthR1RawAlt,
+        synthR1SubstrTok,
+        synthR1Code,
+        synthR1Sid,
+        synthSkLive,
+        synthSkLiveAlt,
+        synthPwd,
+        '556677',
+      ]) {
+        expect(r1AuditBlob, `R1 regression must never leak ${secret}`).not.toContain(secret);
+      }
     } finally {
       unsub();
       await engine.closeAllSessions({ purgeArtifacts: true });

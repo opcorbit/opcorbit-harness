@@ -26,7 +26,7 @@ import {
   computeInputValueSha256,
   type CaptchaPageProbeInput,
 } from './guard.ts';
-import { executeGrabElement } from './grab.ts';
+import { executeGrabElement, redactSelectorForAudit } from './grab.ts';
 import {
   assertDisjointPaths,
   BrowserProfileManager,
@@ -2949,7 +2949,7 @@ export class BrowserOpsEngine {
 
     const safeInputSelector =
       input.selector !== undefined
-        ? this.guard.redactSensitiveText(input.selector, session.knownSensitiveValues)
+        ? redactSelectorForAudit(input.selector, this.guard, session.knownSensitiveValues)
         : undefined;
 
     // 1. Re-validate active page URL (SSRF / post-load DNS rebinding defense)
