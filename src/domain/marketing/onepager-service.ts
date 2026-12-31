@@ -231,6 +231,12 @@ export interface RedraftDeliverableInput {
   ifMatchVersion: number;
   revisionIntent: AuthorizedRevisionIntent;
   revisionNote?: string;
+  /**
+   * Optional explicit UTC ISO timestamp for deterministic domain/unit tests.
+   * Defaults to `new Date().toISOString()`. HTTP routes MUST NEVER populate this
+   * from untrusted client request payloads.
+   */
+  now?: string;
   controlEpoch?: number;
   stageOnly?: boolean;
   /**
@@ -1055,6 +1061,9 @@ export class DeliverableStore {
       revisionIntent,
       revisionNote,
       requiresNewBusinessFacts,
+      now: providedNow,
+      controlEpoch: _controlEpoch,
+      stageOnly: _stageOnly,
       ...extra
     } = input;
 
@@ -1116,7 +1125,7 @@ export class DeliverableStore {
       };
     }
 
-    const now = new Date().toISOString();
+    const now = providedNow ?? new Date().toISOString();
     const verify = this.releaseStore.verifyReleaseForStage04({
       tenantId: previous.record.tenantId,
       projectId: previous.record.projectId,

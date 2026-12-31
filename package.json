@@ -20,6 +20,7 @@
     "verify:commercial-isolation": "node scripts/verify-commercial-isolation.mjs",
     "test": "vitest run",
     "test:contracts": "vitest run tests/contracts",
+    "test:time-travel": "node scripts/test-time-travel.mjs",
     "test:e2e": "playwright test",
     "db:generate": "drizzle-kit generate",
     "db:check": "drizzle-kit check",

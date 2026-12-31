@@ -12,7 +12,7 @@ const ownerScope = [tenantId, owner, [projectId]] as const;
 const nowIso = '2027-01-15T00:00:00.000Z';
 const tickA = '2027-01-16T08:00:00.000Z';
 const tickB = '2027-01-16T08:00:00.001Z';
-const expiresAt = '2027-01-17T00:00:00.000Z';
+const expiresAt = new Date(Date.parse(nowIso) + 48 * 3600_000).toISOString();
 const duplicate = 'DUPLICATE_SCHEDULE_TICK';
 
 type Rule = 'primary' | 'sibling';
@@ -159,7 +159,9 @@ it('accepts both distinct UTC instants of a repeated DST wall time', () => {
     ...defaults,
     timezone: 'America/New_York',
     quietHours: { start: '22:00', end: '01:00' },
-    expiresAt: '2027-11-08T00:00:00.000Z',
+    expiresAt: new Date(
+      Date.parse('2027-11-07T01:30:00-05:00') + 17.5 * 3600_000,
+    ).toISOString(),
   });
   const early = '2027-11-07T01:30:00-04:00';
   const late = '2027-11-07T01:30:00-05:00';

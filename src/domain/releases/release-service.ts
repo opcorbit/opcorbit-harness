@@ -914,7 +914,12 @@ export class ReleaseStore {
     }
 
     const nowMs = Date.parse(params.now ?? new Date().toISOString());
-    if (nowMs >= Date.parse(rec.expiresAt)) {
+    const expiresAtMs = Date.parse(rec.expiresAt);
+    if (
+      !Number.isFinite(nowMs) ||
+      !Number.isFinite(expiresAtMs) ||
+      nowMs >= expiresAtMs
+    ) {
       rec.status = 'expired';
       return {
         valid: false,

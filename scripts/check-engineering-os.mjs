@@ -34,6 +34,20 @@ const leakPatterns = [
   [/\/(?:Users|home)\/[A-Za-z0-9._-]+\/|[A-Z]:\\{1,2}Users\\{1,2}/i, 'Local absolute path'],
   [/(?<![A-Za-z0-9_])(?:sk-|ghp_|xoxb-)|BEGIN[ \t]+PRIVATE[ \t]+KEY/, 'Private credential prefix'],
 ];
+const clockIgnoredDirs = new Set(['node_modules', '.next', 'dist', 'coverage', '.git']);
+const clockCodeExts = new Set(['.ts', '.tsx', '.js', '.mjs', '.cjs']);
+const clockScanExts = new Set([...clockCodeExts, '.json']);
+const expiryFieldPattern = '(?:expiresAt|grantExpiresAt|expires_at|grant_expires_at|leaseExpiresAt|lease_expires_at|validUntil|valid_until)';
+const expiryPropertyRegex = new RegExp(
+  `(?:["'])?\\b(${expiryFieldPattern})\\b(?:["'])?\\s*:\\s*(?:new\\s+Date\\s*\\(\\s*)?["'](\\d{4}-\\d{2}-\\d{2}(?:[T ][\\d:.+-Z]+)?)["']`,
+  'g',
+);
+const expiryBindingRegex = new RegExp(
+  `\\b(?:const|let|var)\\s+(${expiryFieldPattern})\\b(?:\\s*:[^=]+)?\\s*=\\s*(?:new\\s+Date\\s*\\(\\s*)?["'](\\d{4}-\\d{2}-\\d{2}(?:[T ][\\d:.+-Z]+)?)["']`,
+  'g',
+);
+const fakeTimersPattern = /\b(?:vi|jest)\.useFakeTimers\s*\(/;
+const setSystemTimePattern = /\bsetSystemTime\s*\(/;
 
 function physicalLines(content) {
   const lines = content.replace(/^\uFEFF/, '').split(/\r\n|\n|\r/);
@@ -291,6 +305,166 @@ function checkLeaks(root, privateIdentifiers) {
   return report('public-repo-leaks', `Scanned ${files} file(s) and symbolic link(s)`, violations);
 }
 
+function stripJsCommentsPreserveLines(content) {
+  let out = '';
+  let state = 'normal';
+  for (let i = 0; i < content.length; i++) {
+    const ch = content[i];
+    const next = content[i + 1];
+    if (state === 'normal') {
+      if (ch === '/' && next === '/') {
+        state = 'lineComment';
+        i++;
+        continue;
+      }
+      if (ch === '/' && next === '*') {
+        state = 'blockComment';
+        i++;
+        continue;
+      }
+      if (ch === "'") {
+        state = 'single';
+        out += ch;
+        continue;
+      }
+      if (ch === '"') {
+        state = 'double';
+        out += ch;
+        continue;
+      }
+      if (ch === '`') {
+        state = 'template';
+        out += ch;
+        continue;
+      }
+      out += ch;
+    } else if (state === 'lineComment') {
+      if (ch === '\n' || ch === '\r') {
+        state = 'normal';
+        out += ch;
+      }
+    } else if (state === 'blockComment') {
+      if (ch === '*' && next === '/') {
+        state = 'normal';
+        i++;
+      } else if (ch === '\n' || ch === '\r') {
+        out += ch;
+      }
+    } else {
+      out += ch;
+      if (ch === '\\' && i + 1 < content.length) {
+        out += next;
+        i++;
+      } else if (
+        (state === 'single' && ch === "'") ||
+        (state === 'double' && ch === '"') ||
+        (state === 'template' && ch === '`')
+      ) {
+        state = 'normal';
+      }
+    }
+  }
+  return out;
+}
+
+function clockScanRoots(root) {
+  const roots = ['tests', 'fixtures'];
+  for (const container of ['packages', 'apps']) {
+    const dirPath = join(root, container);
+    const stat = lstatSync(dirPath, { throwIfNoEntry: false });
+    if (!stat || !stat.isDirectory()) continue;
+    for (const entry of readdirSync(dirPath, { withFileTypes: true })) {
+      if (!entry.isDirectory() || clockIgnoredDirs.has(entry.name)) continue;
+      for (const sub of ['tests', 'src/__tests__']) {
+        const rel = `${container}/${entry.name}/${sub}`;
+        if (lstatSync(join(root, rel), { throwIfNoEntry: false })?.isDirectory()) {
+          roots.push(rel);
+        }
+      }
+    }
+  }
+  return roots.sort();
+}
+
+function checkClockDeterminism(root) {
+  const violations = [];
+  let scannedFiles = 0;
+
+  function scanFile(relFile, fullPath) {
+    const extMatch = /\.[^.]+$/.exec(relFile);
+    const ext = extMatch ? extMatch[0].toLowerCase() : '';
+    if (!clockScanExts.has(ext)) return;
+
+    const raw = readFileSync(fullPath, 'utf8');
+    scannedFiles++;
+    const isJson = ext === '.json';
+    const normalized = isJson ? raw : stripJsCommentsPreserveLines(raw);
+
+    // Files that explicitly freeze the system clock via useFakeTimers + setSystemTime are deterministic.
+    if (!isJson && fakeTimersPattern.test(normalized) && setSystemTimePattern.test(normalized)) {
+      return;
+    }
+
+    const lines = physicalLines(normalized);
+    lines.forEach((line, index) => {
+      const patterns = isJson ? [expiryPropertyRegex] : [expiryPropertyRegex, expiryBindingRegex];
+      for (const regex of patterns) {
+        regex.lastIndex = 0;
+        let match;
+        while ((match = regex.exec(line)) !== null) {
+          const field = match[1];
+          const literal = match[2];
+          const year = Number(literal.slice(0, 4));
+          // Safe historical expired sentinel (<= 2020) always remains expired.
+          if (year <= 2020) continue;
+          // Static JSON fixtures cannot compute Date.now(); far-future sentinels (>= 2099) are allowed there.
+          if (isJson && year >= 2099) continue;
+          violations.push(
+            issue(
+              relFile,
+              index + 1,
+              `Hardcoded ISO expiry/lease literal on "${field}" without frozen clock; use a relative offset, vi.useFakeTimers()+setSystemTime(), or <=2020 expired sentinel`,
+            ),
+          );
+        }
+      }
+    });
+  }
+
+  function visit(relPath) {
+    const fullPath = join(root, relPath);
+    try {
+      const entry = lstatSync(fullPath, { throwIfNoEntry: false });
+      if (!entry || entry.isSymbolicLink()) return;
+      if (entry.isDirectory()) {
+        for (const name of readdirSync(fullPath).sort()) {
+          if (clockIgnoredDirs.has(name)) continue;
+          visit(`${relPath}/${name}`);
+        }
+        return;
+      }
+      if (entry.isFile()) {
+        const real = realpathSync.native(fullPath);
+        if (insideRoot(root, real)) scanFile(relPath, real);
+      }
+    } catch (error) {
+      violations.push(issue(relPath, null, `Cannot scan clock-determinism path (${error.code ?? 'unknown error'})`));
+    }
+  }
+
+  for (const relRoot of clockScanRoots(root)) {
+    if (lstatSync(join(root, relRoot), { throwIfNoEntry: false })) {
+      visit(relRoot);
+    }
+  }
+
+  return report(
+    'clock-determinism',
+    `Scanned ${scannedFiles} test/fixture file(s) with 0 hardcoded expiry/lease time bombs`,
+    violations,
+  );
+}
+
 function isIdentifierList(identifiers) {
   return Array.isArray(identifiers) &&
     identifiers.every((identifier) => typeof identifier === 'string' && identifier.trim());
@@ -312,6 +486,7 @@ export function runEngineeringOsCheck({ rootDir, allowMissingDocs = false, priva
     checkCoreDocs(root, allowMissingDocs),
     ...checkWork(root),
     checkLeaks(root, privateIdentifiers),
+    checkClockDeterminism(root),
   ];
   const errorCount = checks.reduce((total, check) => total + check.violations.length, 0);
   return { ok: errorCount === 0, errorCount, checks };

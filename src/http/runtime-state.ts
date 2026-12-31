@@ -1668,13 +1668,22 @@ export class RuntimeState {
     return structuredClone(session);
   }
 
-  getActiveSession(sessionId: string): { session: Session; actor: Actor } | null {
+  getActiveSession(
+    sessionId: string,
+    now?: string,
+  ): { session: Session; actor: Actor } | null {
     const session = this.sessions.get(sessionId);
     if (!session) return null;
     if (session.revokedAt !== null || this.controlPlane.isSessionRevoked(sessionId)) {
       return null;
     }
-    if (Date.parse(session.expiresAt) <= Date.now()) {
+    const nowMs = now !== undefined ? Date.parse(now) : Date.now();
+    const expiresAtMs = Date.parse(session.expiresAt);
+    if (
+      !Number.isFinite(nowMs) ||
+      !Number.isFinite(expiresAtMs) ||
+      expiresAtMs <= nowMs
+    ) {
       return null;
     }
     const actor = this.actors.get(session.actorId);

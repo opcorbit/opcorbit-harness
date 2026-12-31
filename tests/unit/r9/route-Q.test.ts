@@ -242,7 +242,9 @@ function additionalMutations(): Mutation[] {
         requiresIndependentApproval: false,
         grantApprovalEpoch: 3,
         currentApprovalEpoch: 3,
-        grantExpiresAt: '2099-01-05T00:00:00.000Z',
+        grantExpiresAt: new Date(
+          Date.now() + 24 * 60 * 60 * 1000,
+        ).toISOString(),
       },
       status: 201,
       expectedData: {

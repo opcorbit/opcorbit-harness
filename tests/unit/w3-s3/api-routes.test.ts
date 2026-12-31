@@ -322,7 +322,9 @@ describe('W3-S3 Authenticated REST API Handlers (/api/v1/{research,session-tools
           targetClientId: 'codex_cli',
           sourceVersion: 1,
           payloadBody: '绝密复核正文',
-          expiresAt: '2026-12-28T08:00:00.000Z',
+          expiresAt: new Date(
+            Date.parse('2026-12-28T07:00:00.000Z') + 3600_000,
+          ).toISOString(),
           deliveredAt: '2026-12-28T07:00:00.000Z',
           syntheticOnly: true,
           now: '2026-12-28T07:00:00.000Z',

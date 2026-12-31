@@ -18,12 +18,13 @@ type SqlQuery = { text: string; rowMode?: string };
 type Stop = 'unknown' | 'confirmed' | 'manual-closed' | 'probe-confirmed';
 type Holder = 'current' | 'released' | 'stale-fence' | 'stale-recovery';
 
-const expiresAt = new Date('2030-06-15T12:00:00.000Z');
+const anchorAcquiredIso = '2030-06-15T11:59:30.000Z';
+const acquiredAt = new Date(anchorAcquiredIso);
+const expiresAt = new Date(acquiredAt.getTime() + 30_000);
 const tenantId = 'tenant_r6j';
 const graphId = 'graph_r6j';
 const nodeId = 'node_r6j';
 const replacementId = 'lease_replacement';
-const acquiredAt = new Date(expiresAt.getTime() - 30_000);
 const incumbent = {
   id: 'lease_incumbent',
   tenantId,

@@ -174,7 +174,9 @@ describe('SW03 / SW07 / SW12 Negative Fault Injection & C02 Reservation Lock Sui
       recoveryId: 'rec_epoch_001',
       workerPid: 42001,
       acquiredAt: '2026-12-27T10:10:01.000Z',
-      expiresAt: '2026-12-27T10:11:01.000Z',
+      expiresAt: new Date(
+        Date.parse('2026-12-27T10:10:01.000Z') + 60_000,
+      ).toISOString(),
       releasedAt: null,
     };
     expect(() => store.claimLease(lease1, true)).toThrow(
@@ -240,7 +242,9 @@ describe('SW03 / SW07 / SW12 Negative Fault Injection & C02 Reservation Lock Sui
       recoveryId: 'rec_epoch_001',
       workerPid: 42010,
       acquiredAt: '2026-12-27T10:12:01.000Z',
-      expiresAt: '2026-12-27T10:13:01.000Z',
+      expiresAt: new Date(
+        Date.parse('2026-12-27T10:12:01.000Z') + 60_000,
+      ).toISOString(),
       releasedAt: null,
     });
     const lease2 = store.claimLease({
@@ -341,7 +345,9 @@ describe('SW03 / SW07 / SW12 Negative Fault Injection & C02 Reservation Lock Sui
       recoveryId: 'rec_epoch_001',
       workerPid: 42022,
       acquiredAt: '2026-12-27T10:15:00.000Z',
-      expiresAt: '2026-12-27T10:16:00.000Z',
+      expiresAt: new Date(
+        Date.parse('2026-12-27T10:15:00.000Z') + 60_000,
+      ).toISOString(),
       releasedAt: null,
     });
     expect(store.writebackWithLease(preRestoreLease)).toEqual({ ok: true });

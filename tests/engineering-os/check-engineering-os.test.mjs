@@ -81,7 +81,7 @@ async function jsonResult(root, status, options) {
   assert.equal(result.stderr, '');
   const report = JSON.parse(result.stdout);
   assert.equal(report.ok, status === 0);
-  assert.equal(report.checks.length, 5);
+  assert.equal(report.checks.length, 6);
   return report;
 }
 
@@ -103,17 +103,17 @@ describe('engineering OS gate', { concurrency: 8 }, () => {
     const { root } = await fixture(t, { linked: true });
     const report = await jsonResult(root, 0, { useCwd: true });
     assert.equal(report.errorCount, 0);
-    assert.deepEqual(report.checks.map(({ status }) => status), Array(5).fill('PASS'));
+    assert.deepEqual(report.checks.map(({ status }) => status), Array(6).fill('PASS'));
     assert.deepEqual(check(root), report);
   });
 
-  test('the plain CLI prints five rule outcomes and identifies a failing location', async (t) => {
+  test('the plain CLI prints six rule outcomes and identifies a failing location', async (t) => {
     const { root, write } = await fixture(t);
     await write(specFile, spec.replace('READY', 'BLOCKED'));
     const result = await run(root, { args: [] });
     assert.equal(result.status, 1, result.stderr);
     assert.equal(result.stderr, '');
-    assert.equal(result.stdout.match(/^PASS\b/gm)?.length, 4);
+    assert.equal(result.stdout.match(/^PASS\b/gm)?.length, 5);
     assert.match(result.stdout, /^FAIL\s+spec-structure\b/m);
     assert.match(result.stdout, /work\/example\/spec\.md:3\b.*BLOCKED/);
   });
@@ -306,6 +306,63 @@ describe('engineering OS gate', { concurrency: 8 }, () => {
     await write('features/ai-os-prototype/unrelated.ts', fakeUnixPath);
     await write('BETS.md', 'task-owner\n');
     assert.equal(check(root).errorCount, 0);
+  });
+
+  test('clock-determinism blocks hardcoded expiry/lease ISO literals without frozen clock and passes once fixed (red -> green)', async (t) => {
+    const { root, write } = await fixture(t);
+    const expiryKey = 'expires' + 'At';
+    const grantKey = 'grant' + 'ExpiresAt';
+    const leaseKey = 'lease' + 'ExpiresAt';
+    const validKey = 'valid' + 'Until';
+    const bombIso = '2026-12-31T00:00:00.000Z';
+
+    // RED: unfrozen test files & near-term fixture JSON with hardcoded expiry literals MUST fail
+    await write('tests/unit/time-bomb.test.ts', [
+      'const payload = {',
+      `  ${expiryKey}: '${bombIso}',`,
+      `  ${grantKey}: '2027-01-15T00:00:00.000Z',`,
+      '};',
+      `const ${leaseKey} = '2026-12-31T12:00:00.000Z';`,
+      '',
+    ].join('\n'));
+    await write('packages/plane1-sample/tests/lease-bomb.test.ts', [
+      `const grant = { ${validKey}: '${bombIso}' };`,
+      '',
+    ].join('\n'));
+    await write('fixtures/v1/sample.json', JSON.stringify({ [expiryKey]: bombIso }, null, 2));
+
+    const redReport = await jsonResult(root, 1);
+    expectFailure(redReport, 'clock-determinism', 'tests/unit/time-bomb.test.ts', 2, /expiresAt/);
+    expectFailure(redReport, 'clock-determinism', 'tests/unit/time-bomb.test.ts', 3, /grantExpiresAt/);
+    expectFailure(redReport, 'clock-determinism', 'tests/unit/time-bomb.test.ts', 5, /leaseExpiresAt/);
+    expectFailure(redReport, 'clock-determinism', 'packages/plane1-sample/tests/lease-bomb.test.ts', 1, /validUntil/);
+    expectFailure(redReport, 'clock-determinism', 'fixtures/v1/sample.json', 2, /expiresAt/);
+
+    // GREEN 1: relative time expressions pass
+    await write('tests/unit/time-bomb.test.ts', [
+      'const payload = {',
+      `  ${expiryKey}: new Date(Date.now() + 86_400_000).toISOString(),`,
+      `  ${grantKey}: new Date(Date.now() + 3600_000).toISOString(),`,
+      '};',
+      `// ${expiryKey}: '${bombIso}' in comments must not false-positive`,
+      `/* ${grantKey}: '${bombIso}' in block comments must not false-positive */`,
+      `const expiredSentinel = { ${expiryKey}: '2020-01-01T00:00:00.000Z' };`,
+      '',
+    ].join('\n'));
+
+    // GREEN 2: frozen clock via vi.useFakeTimers() + vi.setSystemTime() passes
+    await write('packages/plane1-sample/tests/lease-bomb.test.ts', [
+      'vi.useFakeTimers();',
+      `vi.setSystemTime(new Date('2026-12-30T00:00:00.000Z'));`,
+      `const grant = { ${validKey}: '${bombIso}' };`,
+      '',
+    ].join('\n'));
+
+    // GREEN 3: static JSON far-future sentinel (>= 2099) passes
+    await write('fixtures/v1/sample.json', JSON.stringify({ [expiryKey]: '2099-12-31T00:00:00.000Z' }, null, 2));
+
+    const greenReport = await jsonResult(root, 0);
+    assert.equal(greenReport.errorCount, 0);
   });
 });
 

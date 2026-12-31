@@ -213,6 +213,7 @@ export async function POST(
     revisionIntent,
     revisionNote,
     requiresNewBusinessFacts,
+    now: _ignoredClientNow,
     ...restExtras
   } = body;
 
@@ -230,6 +231,7 @@ export async function POST(
     revisionIntent: revisionIntent as AuthorizedRevisionIntent,
     revisionNote,
     requiresNewBusinessFacts,
+    now: undefined,
     controlEpoch: currentControlEpoch,
     stageOnly: true,
   });

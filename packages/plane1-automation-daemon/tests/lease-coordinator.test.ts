@@ -919,7 +919,9 @@ describe('R3-03 SingleActiveLeaseCoordinator & PG18 DDL', () => {
                 holder_id: 'crashed-pg-worker',
                 active_run_id: 'old-crashed-run-1',
                 fencing_token: 2,
-                lease_expires_at: '2026-12-28T00:50:00.000Z',
+                lease_expires_at: new Date(
+                  Date.parse('2026-12-28T01:00:00.000Z') - 10 * 60_000,
+                ).toISOString(),
               } as never,
             ],
           };
@@ -981,7 +983,7 @@ describe('R3-03 SingleActiveLeaseCoordinator & PG18 DDL', () => {
       requestTimestampMs: Date.parse('2026-12-28T01:00:00.000Z'),
       bodySha256: 'a'.repeat(64),
       receivedAtMs: Date.parse('2026-12-28T01:00:01.000Z'),
-      expiresAtMs: Date.parse('2026-12-29T01:00:01.000Z'),
+      expiresAtMs: Date.parse('2026-12-28T01:00:01.000Z') + 24 * 3600_000,
     });
     expect(claim.claimed).toBe(true);
     expect(dedupQueries[0]).toContain('INSERT INTO plane1.inbound_dedup');

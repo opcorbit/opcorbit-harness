@@ -229,7 +229,11 @@ describe('Role P — Policy Intersection, Delegation, G05 Uniform 404 & G06 SME 
           name: 'expired TTL',
           input: {
             actor: OPERATOR_ACTOR,
-            grants: [makeGrant({ expiresAt: '2026-12-27T11:59:59.000Z' })],
+            grants: [
+              makeGrant({
+                expiresAt: new Date(Date.parse(BASE_NOW) - 1000).toISOString(),
+              }),
+            ],
             request: {
               tenantId: 'tenant_synth_001',
               projectId: 'proj_alpha',
