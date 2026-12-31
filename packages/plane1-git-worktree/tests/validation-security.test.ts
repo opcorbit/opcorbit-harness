@@ -137,8 +137,8 @@ describe('validation & security guardrails', () => {
     );
     expect(assertSafePrRef(42)).toBe('42');
     expect(
-      assertSafePrRef('https://github.com/opcorbit/opcorbit-harness/pull/42'),
-    ).toBe('https://github.com/opcorbit/opcorbit-harness/pull/42');
+      assertSafePrRef('https://github.com/zanehu-ai/opcorbit-harness/pull/42'),
+    ).toBe('https://github.com/zanehu-ai/opcorbit-harness/pull/42');
   });
 
   it('rejects non-git directories, repo subdirectories, symlinked repo roots, and symlinked .git entries', async () => {

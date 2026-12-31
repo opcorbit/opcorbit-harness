@@ -33,7 +33,7 @@ function createScriptedRunner(
 const SAMPLE_PR_VIEW_CLEAN = JSON.stringify({
   number: 108,
   title: 'feat(plane1): add git worktree and diff review engine',
-  url: 'https://github.com/opcorbit/opcorbit-harness/pull/108',
+  url: 'https://github.com/zanehu-ai/opcorbit-harness/pull/108',
   state: 'OPEN',
   isDraft: false,
   headRefName: 'feat/w1-c-git-worktree',
@@ -57,7 +57,7 @@ const SAMPLE_PR_VIEW_CLEAN = JSON.stringify({
       workflowName: 'CI',
       conclusion: 'SUCCESS',
       status: 'COMPLETED',
-      detailsUrl: 'https://github.com/opcorbit/opcorbit-harness/actions/runs/1',
+      detailsUrl: 'https://github.com/zanehu-ai/opcorbit-harness/actions/runs/1',
     },
   ],
 });
@@ -68,7 +68,7 @@ const SAMPLE_CHECKS_ALL_GREEN = JSON.stringify([
     completedAt: '2026-12-28T11:28:00Z',
     description: 'TypeScript check passed',
     event: 'pull_request',
-    link: 'https://github.com/opcorbit/opcorbit-harness/actions/runs/101',
+    link: 'https://github.com/zanehu-ai/opcorbit-harness/actions/runs/101',
     name: 'typecheck',
     startedAt: '2026-12-28T11:27:00Z',
     state: 'SUCCESS',
@@ -79,7 +79,7 @@ const SAMPLE_CHECKS_ALL_GREEN = JSON.stringify([
     completedAt: '2026-12-28T11:29:00Z',
     description: 'Vitest suite passed',
     event: 'pull_request',
-    link: 'https://github.com/opcorbit/opcorbit-harness/actions/runs/102',
+    link: 'https://github.com/zanehu-ai/opcorbit-harness/actions/runs/102',
     name: 'unit-and-e2e',
     startedAt: '2026-12-28T11:27:10Z',
     state: 'SUCCESS',
@@ -90,7 +90,7 @@ const SAMPLE_CHECKS_ALL_GREEN = JSON.stringify([
     completedAt: '2026-12-28T11:29:05Z',
     description: 'Skipped for docs-only path',
     event: 'pull_request',
-    link: 'https://github.com/opcorbit/opcorbit-harness/actions/runs/103',
+    link: 'https://github.com/zanehu-ai/opcorbit-harness/actions/runs/103',
     name: 'optional-macos-bundle',
     startedAt: '2026-12-28T11:29:04Z',
     state: 'SKIPPED',
@@ -104,7 +104,7 @@ const SAMPLE_CHECKS_FAILED = JSON.stringify([
     completedAt: '2026-12-28T11:28:00Z',
     description: 'Typecheck ok',
     event: 'pull_request',
-    link: 'https://github.com/opcorbit/opcorbit-harness/actions/runs/201',
+    link: 'https://github.com/zanehu-ai/opcorbit-harness/actions/runs/201',
     name: 'typecheck',
     startedAt: '2026-12-28T11:27:00Z',
     state: 'SUCCESS',
@@ -115,7 +115,7 @@ const SAMPLE_CHECKS_FAILED = JSON.stringify([
     completedAt: '2026-12-28T11:28:40Z',
     description: '2 tests failed',
     event: 'pull_request',
-    link: 'https://github.com/opcorbit/opcorbit-harness/actions/runs/202',
+    link: 'https://github.com/zanehu-ai/opcorbit-harness/actions/runs/202',
     name: 'vitest',
     startedAt: '2026-12-28T11:27:10Z',
     state: 'FAILURE',
@@ -129,7 +129,7 @@ const SAMPLE_CHECKS_PENDING = JSON.stringify([
     completedAt: '2026-12-28T11:28:00Z',
     description: 'Lint passed',
     event: 'pull_request',
-    link: 'https://github.com/opcorbit/opcorbit-harness/actions/runs/301',
+    link: 'https://github.com/zanehu-ai/opcorbit-harness/actions/runs/301',
     name: 'lint',
     startedAt: '2026-12-28T11:27:00Z',
     state: 'SUCCESS',
@@ -140,7 +140,7 @@ const SAMPLE_CHECKS_PENDING = JSON.stringify([
     completedAt: '',
     description: 'Running integration tests',
     event: 'pull_request',
-    link: 'https://github.com/opcorbit/opcorbit-harness/actions/runs/302',
+    link: 'https://github.com/zanehu-ai/opcorbit-harness/actions/runs/302',
     name: 'integration',
     startedAt: '2026-12-28T11:28:05Z',
     state: 'IN_PROGRESS',
@@ -324,7 +324,7 @@ describe('GhPrService', () => {
       rootPath: '/workspace/repo',
       gitDir: '/workspace/repo/.git',
       defaultBranch: 'main',
-      remoteUrl: 'https://github.com/opcorbit/opcorbit-harness.git',
+      remoteUrl: 'https://github.com/zanehu-ai/opcorbit-harness.git',
       worktreeBaseDir: null,
     });
 
@@ -342,7 +342,7 @@ describe('GhPrService', () => {
       if (call.command === 'gh' && call.args[1] === 'create') {
         return {
           exitCode: 0,
-          stdout: 'https://github.com/opcorbit/opcorbit-harness/pull/108\n',
+          stdout: 'https://github.com/zanehu-ai/opcorbit-harness/pull/108\n',
           stderr: '',
         };
       }

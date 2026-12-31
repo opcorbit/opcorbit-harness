@@ -1,4 +1,4 @@
-# AGENTS.md — `opcorbit/opcorbit-harness`
+# AGENTS.md — `zanehu-ai/opcorbit-harness`
 
 > **Role**: Concise navigation map & non-negotiable invariants for all coding agents (`Antigravity` / `Codex` / `Claude` / `Grok` / `Orca`). Detailed specs live in `docs/` (`Progressive Disclosure` — read `docs/index.md` and `docs/M0-SPEC.md` before designing or editing).
 
@@ -8,7 +8,7 @@
 - **Product**: `OpcOrbit` (`opcorbit-harness`) — domestic China SME AI Harness (`v0.11` 102 mainnet US × `v1.10 RC8 bf35166e` + Round 2 Patch-1/Patch-2 + 6 P2s + UI/UX V6 Quiet v4).
 - **Stack**: **Full-Stack TypeScript Flat Repository** (`Next.js 16` + `React 19` + `Zod 4` + `Drizzle ORM 0.45` + `PostgreSQL 18` + `Vercel AI SDK 7 ToolLoopAgent` + `Vitest` + `Playwright`). All web/backend roles stay strictly within the 41+1 flat directories; `apps/desktop` (Tauri 2 Mac App) and `apps/mobile` (React Native + Expo Router iOS App) are reserved exclusively for the native client lanes (`W2-M1`, `W2-M2`), while `packages/` is reserved strictly for physically isolated `packages/plane1-*` modules (`R4-01` guarded) and any non-`plane1-*` legacy `packages/` directories remain permanently forbidden.
 - **Toolchain Lock**: **`Node 24` (`>=24.0.0 <25.0.0`) + `pnpm@10.33.3`**. NEVER invoke `pnpm 9` to generate or mutate `pnpm-lock.yaml`.
-- **Canonical Multi-Machine Path Convention**: Multi-host deployments (`macos-host`, `secondary-macos-host`, `linux-gpu-host`, `local-workstation`) standardize canonical repository coordinates under `~/workspace/opcorbit/opcorbit-harness` (isolated worktrees branch from this repo).
+- **Canonical Multi-Machine Path Convention**: Multi-host deployments (`macos-host`, `secondary-macos-host`, `linux-gpu-host`, `local-workstation`) standardize canonical repository coordinates under `~/workspace/zanehu-ai/opcorbit-harness` (isolated worktrees branch from this repo).
 - **Hard Architectural Boundaries**:
   - **No M1 Rust Core here**: Do NOT introduce Rust crates into M1 of this repository. Native high-performance / Rust executor research lives separately in `bloodharness/blood-harness`; this repo preserves only a versioned `Executor.run` contract boundary (`contracts/executor-ipc.ts`) as a future option.
   - **Out-of-Event-Loop Revocation Control Plane (`C01` + Patch-1)**: `P-ctrl` (`src/control-plane/`) owns revocation/kill-switch HTTP ingress (`/control/v1/revoke` over isolated loopback port or Unix socket routed directly by reverse proxy, bypassing main `/api/v1`), dedicated short-tx PG pool (`opcorbit_ctrl` with `lock_timeout`), append-only `control_epochs`, partitioned `SharedArrayBuffer`/`Atomics`, heartbeat expiry `fail-closed`, and independent control fd.

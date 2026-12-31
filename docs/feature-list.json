@@ -1,9 +1,9 @@
 {
   "schemaVersion": "2.0.0",
-  "project": "opcorbit/opcorbit-harness",
+  "project": "zanehu-ai/opcorbit-harness",
   "baseline": "v0.11-reviewed x v1.10-rc8@bf35166e",
   "updatedAt": "2026-12-28",
-  "canonicalPath": "~/workspace/opcorbit/opcorbit-harness",
+  "canonicalPath": "~/workspace/zanehu-ai/opcorbit-harness",
   "toolchain": {
     "node": ">=24.0.0 <25.0.0",
     "pnpm": "10.33.3"

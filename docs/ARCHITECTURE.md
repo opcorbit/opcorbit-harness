@@ -18,7 +18,7 @@
    - Product Phase 1 permits `executionMode: 'byos_internal_self_use'` (operator's local official Antigravity `agy` / Codex subscription clients) for internal self-use across the 102 mainnet US, bounded by mandatory UI banner & audit field `内部自用模式（订阅客户端内部重试暂不可逐次拦截，对外交付客户前须补逐次拦截或切换企业 BYOK / N1X）`.
    - Formal `byok` (enterprise API) and `n1x_vllm` (private vLLM) channels remain 100% intact with raw provider capture and immutable one-time tickets (`G02`).
 5. **Canonical Multi-Host Coordinates**:
-   - Standard path across deployment hosts (`macos-host`, `secondary-macos-host`, `linux-gpu-host`, `local-workstation`): **`~/workspace/opcorbit/opcorbit-harness`**.
+   - Standard path across deployment hosts (`macos-host`, `secondary-macos-host`, `linux-gpu-host`, `local-workstation`): **`~/workspace/zanehu-ai/opcorbit-harness`**.
    - Physical placement: `macos-host` (primary coding + PG 18), `secondary-macos-host` (eval/isolation/faults/Playwright + light auxiliary coding), `linux-gpu-host` (vLLM inference + Linux/Win OS sandbox verification + `$0` cloud-quota statistical batch runs), `local-workstation` (Role `I` coordination, non-author `RV1–3` reviews, Mac/iPhone `W2` real-device acceptance).
 
 ## 3. Role `I` Single-Writer Rule & 41+1 Zero-Overlap Ownership Matrix

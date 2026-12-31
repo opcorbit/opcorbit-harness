@@ -600,11 +600,11 @@ export class EngineeringEvidenceP5Service {
       title: '商机甲网关限流修复只读证据板',
       baseline: {
         workspaceId: 'ws_opcorbit_mac48g_alpha',
-        repoSlug: 'opcorbit/opcorbit-harness',
+        repoSlug: 'zanehu-ai/opcorbit-harness',
         branchName: 'integration/v2-164us',
         commitSha: alphaCommit,
         baselineDigestSha256: sha256Text(
-          `ws_opcorbit_mac48g_alpha:opcorbit/opcorbit-harness:integration/v2-164us:${alphaCommit}`,
+          `ws_opcorbit_mac48g_alpha:zanehu-ai/opcorbit-harness:integration/v2-164us:${alphaCommit}`,
         ),
         baselineConfirmed: true,
         confirmedByActorId: 'approver_a',
@@ -675,11 +675,11 @@ export class EngineeringEvidenceP5Service {
       title: '项目乙隔离证据板',
       baseline: {
         workspaceId: 'ws_opcorbit_mac48g_beta',
-        repoSlug: 'opcorbit/opcorbit-harness',
+        repoSlug: 'zanehu-ai/opcorbit-harness',
         branchName: 'feat/beta-only',
         commitSha: betaCommit,
         baselineDigestSha256: sha256Text(
-          `ws_opcorbit_mac48g_beta:opcorbit/opcorbit-harness:feat/beta-only:${betaCommit}`,
+          `ws_opcorbit_mac48g_beta:zanehu-ai/opcorbit-harness:feat/beta-only:${betaCommit}`,
         ),
         baselineConfirmed: false,
         confirmedByActorId: null,
