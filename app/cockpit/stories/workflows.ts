@@ -185,6 +185,7 @@ export const journeys = {
 export type Flow = keyof typeof journeys;
 export type TaskContext = { label: string; text?: string };
 export type ActiveFlow = { flow: Flow; step: number; context: TaskContext };
+export type Launch = (flow: Flow, step?: number, context?: ActiveFlow['context']) => void;
 export const nativeActions = {
   today: [40, 70, 3, 46],
   projects: [15, 48],
