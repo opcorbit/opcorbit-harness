@@ -112,10 +112,15 @@ export const ALLOWED_BACKEND_PRESETS = [
 ] as const;
 
 export function isTauriRuntime(): boolean {
-  return (
-    typeof window !== 'undefined' &&
-    '__TAURI_INTERNALS__' in window
-  );
+  if (typeof window === 'undefined') {
+    return false;
+  }
+  const internals = (
+    window as unknown as {
+      __TAURI_INTERNALS__?: { invoke?: unknown } | null;
+    }
+  ).__TAURI_INTERNALS__;
+  return Boolean(internals && typeof internals.invoke === 'function');
 }
 
 /**
@@ -126,10 +131,30 @@ export function validateBackendUrl(
   rawUrl: string,
 ): { ok: true; normalized: string } | { ok: false; reason: string } {
   try {
-    const parsed = new URL(rawUrl.trim());
+    const trimmed = rawUrl.trim();
+    const withoutSlash = trimmed.endsWith('/') ? trimmed.slice(0, -1) : trimmed;
+    if (withoutSlash.endsWith(':')) {
+      return {
+        ok: false,
+        reason:
+          '后端 URL 端口不能为空，请填写合法的本机回环 http://127.0.0.1[:<port>] 或 http://localhost[:<port>] 地址',
+      };
+    }
+    const parsed = new URL(trimmed);
     const host = parsed.hostname.toLowerCase();
     const isLoopback = host === '127.0.0.1' || host === 'localhost';
-    if (parsed.protocol === 'http:' && isLoopback) {
+    const hasEmbeddedCredentials =
+      parsed.username.length > 0 || parsed.password.length > 0;
+    const hasInvalidPort = parsed.port === '0';
+    const hasExtraParts =
+      parsed.pathname !== '/' || parsed.search.length > 0 || parsed.hash.length > 0;
+    if (
+      parsed.protocol === 'http:' &&
+      isLoopback &&
+      !hasEmbeddedCredentials &&
+      !hasInvalidPort &&
+      !hasExtraParts
+    ) {
       return { ok: true, normalized: parsed.origin };
     }
     return {
@@ -379,15 +404,17 @@ export async function saveVerifiedArtifact(
       message: `Pre-save SHA-256 mismatch: expected ${input.expectedSha256}, got ${actual}`,
     } satisfies SecurityCommandError;
   }
-  const normalizedOrigin = input.boundOrigin?.trim() || null;
-  if (normalizedOrigin) {
-    const check = validateBackendUrl(normalizedOrigin);
+  const rawOrigin = input.boundOrigin?.trim() || null;
+  let canonicalOrigin: string | null = null;
+  if (rawOrigin) {
+    const check = validateBackendUrl(rawOrigin);
     if (!check.ok) {
       throw {
         code: 'INVALID_BOUND_ORIGIN',
         message: check.reason,
       } satisfies SecurityCommandError;
     }
+    canonicalOrigin = check.normalized;
   }
 
   const binding: PreviewArtifactBinding = {
@@ -396,7 +423,7 @@ export async function saveVerifiedArtifact(
     release_id: input.releaseId.trim(),
     original_release_epoch: input.originalReleaseEpoch,
     server_release_receipt_id: input.serverReleaseReceiptId.trim(),
-    bound_origin: normalizedOrigin,
+    bound_origin: canonicalOrigin,
     sha256: actual,
     byte_length: rawBytes.byteLength,
   };
@@ -578,13 +605,156 @@ interface DesktopPreviewWindowBridges {
   };
 }
 
+const ALLOWED_BOOTSTRAP_EXECUTION_MODES = new Set([
+  'byos_internal_self_use',
+  'byok',
+  'n1x_vllm',
+]);
+
+function validateNativeBootstrapPayload(raw: unknown): Plane1BootstrapPayload {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw {
+      code: 'INVALID_BOOTSTRAP_PAYLOAD',
+      message: 'Native get_plane1_bootstrap returned an empty or non-object payload',
+    } satisfies SecurityCommandError;
+  }
+  const rec = raw as Record<string, unknown>;
+  if (
+    'human_confirm_hmac_secret' in rec ||
+    'human_confirm_token' in rec ||
+    'humanConfirmHmacSecret' in rec
+  ) {
+    throw {
+      code: 'BOOTSTRAP_SECRET_LEAK_BLOCKED',
+      message:
+        'Native get_plane1_bootstrap payload unexpectedly contained human confirmation secret material',
+    } satisfies SecurityCommandError;
+  }
+
+  const rawApiBase = typeof rec.api_base_url === 'string' ? rec.api_base_url : '';
+  const urlCheck = validateBackendUrl(rawApiBase);
+  if (!urlCheck.ok) {
+    throw {
+      code: 'INVALID_RUNTIME_ORIGIN',
+      message: urlCheck.reason,
+    } satisfies SecurityCommandError;
+  }
+
+  const sessionToken =
+    typeof rec.session_token === 'string' ? rec.session_token.trim() : '';
+  if (sessionToken.length === 0) {
+    throw {
+      code: 'INVALID_BOOTSTRAP_PAYLOAD',
+      message: 'Native get_plane1_bootstrap returned an empty session_token',
+    } satisfies SecurityCommandError;
+  }
+
+  const executionMode =
+    typeof rec.execution_mode === 'string' ? rec.execution_mode.trim() : '';
+  if (!ALLOWED_BOOTSTRAP_EXECUTION_MODES.has(executionMode)) {
+    throw {
+      code: 'INVALID_BOOTSTRAP_PAYLOAD',
+      message: `Native get_plane1_bootstrap returned unsupported execution_mode '${executionMode}'`,
+    } satisfies SecurityCommandError;
+  }
+
+  const rawBrowserTarget =
+    typeof rec.browser_target_url === 'string' ? rec.browser_target_url.trim() : '';
+  if (rawBrowserTarget.length === 0) {
+    throw {
+      code: 'INVALID_BOOTSTRAP_PAYLOAD',
+      message: 'Native get_plane1_bootstrap returned an empty browser_target_url',
+    } satisfies SecurityCommandError;
+  }
+  let browserTargetOrigin = '';
+  try {
+    browserTargetOrigin = new URL(rawBrowserTarget).origin;
+  } catch {
+    throw {
+      code: 'INVALID_BOOTSTRAP_PAYLOAD',
+      message: 'Native get_plane1_bootstrap returned an invalid browser_target_url',
+    } satisfies SecurityCommandError;
+  }
+  if (browserTargetOrigin !== urlCheck.normalized) {
+    throw {
+      code: 'INVALID_BOOTSTRAP_PAYLOAD',
+      message: `Native browser_target_url origin '${browserTargetOrigin}' does not match loopback runtime '${urlCheck.normalized}'`,
+    } satisfies SecurityCommandError;
+  }
+
+  const allowedOrigins = Array.isArray(rec.allowed_origins)
+    ? rec.allowed_origins.filter((item): item is string => typeof item === 'string')
+    : [];
+  const runtimePid =
+    typeof rec.runtime_pid === 'number' && Number.isInteger(rec.runtime_pid)
+      ? rec.runtime_pid
+      : null;
+
+  return {
+    api_base_url: urlCheck.normalized,
+    session_token: sessionToken,
+    execution_mode: executionMode,
+    browser_target_url: rawBrowserTarget,
+    runtime_pid: runtimePid,
+    allowed_origins: allowedOrigins,
+  };
+}
+
+function validateNativeConfirmReceipt(
+  raw: unknown,
+  expected: HumanConfirmActionInput,
+): HumanConfirmTicketReceipt {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw {
+      code: 'INVALID_HUMAN_CONFIRM_RECEIPT',
+      message: 'Native confirm_human_action returned an empty or non-object receipt',
+    } satisfies SecurityCommandError;
+  }
+  const rec = raw as Record<string, unknown>;
+  const ticket =
+    typeof rec.human_confirm_ticket === 'string'
+      ? rec.human_confirm_ticket.trim()
+      : '';
+  const issuedAtMs = rec.issued_at_ms;
+  const expiresAtMs = rec.expires_at_ms;
+  if (
+    rec.approved !== true ||
+    rec.action !== expected.action ||
+    rec.action_id !== expected.actionId ||
+    rec.target !== expected.target ||
+    !ticket.startsWith('p1tkt.v1.') ||
+    ticket.length <= 'p1tkt.v1.'.length ||
+    typeof issuedAtMs !== 'number' ||
+    typeof expiresAtMs !== 'number' ||
+    !Number.isFinite(issuedAtMs) ||
+    !Number.isFinite(expiresAtMs) ||
+    expiresAtMs <= issuedAtMs
+  ) {
+    throw {
+      code: 'INVALID_HUMAN_CONFIRM_RECEIPT',
+      message:
+        'Native confirm_human_action receipt failed action/target/ticket binding verification',
+    } satisfies SecurityCommandError;
+  }
+  return {
+    approved: true,
+    action: expected.action,
+    action_id: expected.actionId,
+    target: expected.target,
+    human_confirm_ticket: ticket,
+    issued_at_ms: issuedAtMs,
+    expires_at_ms: expiresAtMs,
+  };
+}
+
 /**
  * Fetches out-of-band Plane 1 loopback bootstrap (`api_base_url` + `session_token` ONLY).
  * Strictly NEVER returns `human_confirm_token` and NEVER reads secrets from URL or static HTML.
  */
 export async function getPlane1Bootstrap(): Promise<Plane1BootstrapPayload> {
   if (isTauriRuntime()) {
-    return invoke<Plane1BootstrapPayload>('get_plane1_bootstrap');
+    const raw = await invoke<unknown>('get_plane1_bootstrap');
+    return validateNativeBootstrapPayload(raw);
   }
 
   if (typeof window !== 'undefined') {
@@ -635,12 +805,13 @@ export async function confirmHumanAction(
   input: HumanConfirmActionInput,
 ): Promise<HumanConfirmTicketReceipt> {
   if (isTauriRuntime()) {
-    return invoke<HumanConfirmTicketReceipt>('confirm_human_action', {
+    const raw = await invoke<unknown>('confirm_human_action', {
       action: input.action,
       action_id: input.actionId,
       summary: input.summary,
       target: input.target,
     });
+    return validateNativeConfirmReceipt(raw, input);
   }
 
   if (typeof window !== 'undefined') {

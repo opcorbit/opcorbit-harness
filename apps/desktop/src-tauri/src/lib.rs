@@ -4,7 +4,7 @@ pub mod security;
 use plane1_runtime::{HumanConfirmTicketReceipt, Plane1BootstrapPayload, Plane1RuntimeManager};
 use security::{
     inspect_capabilities_manifest, reopen_and_verify_artifact_in_dir,
-    save_verified_artifact_in_dir, validate_origin_url, validate_window_label,
+    save_verified_artifact_in_dir, validate_caller_context,
     CapabilityAuditReport, SavedArtifactReceipt, SecurityError, VerifiedReopenReceipt,
 };
 use std::path::PathBuf;
@@ -33,15 +33,11 @@ fn resolve_plane1_data_dir(app: &AppHandle) -> Result<PathBuf, SecurityError> {
 
 fn verify_caller_context(window: &WebviewWindow) -> Result<(String, String), SecurityError> {
     let label = window.label().to_string();
-    validate_window_label(&label)?;
-
     let url = window
         .url()
         .map(|u| u.to_string())
         .unwrap_or_else(|_| "unknown".to_string());
-    validate_origin_url(&url, cfg!(debug_assertions))?;
-
-    Ok((label, url))
+    validate_caller_context(&label, &url, cfg!(debug_assertions))
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -191,4 +187,88 @@ pub fn run() {
             runtime.shutdown();
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::security::{validate_command_allowed, ALLOWED_COMMANDS};
+
+    #[test]
+    fn test_native_ipc_allowlist_and_caller_context_fail_closed_invariants() {
+        assert_eq!(
+            ALLOWED_COMMANDS,
+            &[
+                "save_verified_artifact",
+                "reopen_and_verify_artifact",
+                "inspect_capabilities",
+                "get_plane1_bootstrap",
+                "confirm_human_action",
+            ]
+        );
+        for cmd in ALLOWED_COMMANDS {
+            assert!(validate_command_allowed(cmd).is_ok());
+        }
+        for forbidden in [
+            "plugin:shell|execute",
+            "plugin:fs|read_file",
+            "plugin:fs|write_file",
+            "run_shell",
+            "eval_js",
+        ] {
+            assert_eq!(
+                validate_command_allowed(forbidden).unwrap_err().code,
+                "UNAUTHORIZED_COMMAND"
+            );
+        }
+
+        // Release caller gate: accepts only main + tauri origin (including mixed-case localhost), rejects dev loopback & external origins
+        assert!(validate_caller_context("main", "tauri://localhost/", false).is_ok());
+        assert!(validate_caller_context("main", "tauri://LOCALHOST/#cockpit", false).is_ok());
+        assert_eq!(
+            validate_caller_context("popup", "tauri://localhost/", false)
+                .unwrap_err()
+                .code,
+            "UNAUTHORIZED_WINDOW"
+        );
+        assert_eq!(
+            validate_caller_context("main", "http://127.0.0.1:1420/", false)
+                .unwrap_err()
+                .code,
+            "UNAUTHORIZED_ORIGIN"
+        );
+        assert_eq!(
+            validate_caller_context("main", "http://LOCALHOST:1420/", false)
+                .unwrap_err()
+                .code,
+            "UNAUTHORIZED_ORIGIN"
+        );
+        assert_eq!(
+            validate_caller_context("main", "https://evil.example.com/", false)
+                .unwrap_err()
+                .code,
+            "UNAUTHORIZED_ORIGIN"
+        );
+        assert_eq!(
+            validate_caller_context("main", "tauri://localhost.evil.com/", false)
+                .unwrap_err()
+                .code,
+            "UNAUTHORIZED_ORIGIN"
+        );
+        assert_eq!(
+            validate_caller_context("main", "file:///etc/passwd", false)
+                .unwrap_err()
+                .code,
+            "UNAUTHORIZED_ORIGIN"
+        );
+
+        // Debug caller gate: permits 127.0.0.1:1420 / LOCALHOST:1420 but still rejects other ports and non-loopback hosts
+        assert!(validate_caller_context("main", "http://LOCALHOST:1420/", true).is_ok());
+        assert_eq!(
+            validate_caller_context("main", "http://127.0.0.1:19630/", true)
+                .unwrap_err()
+                .code,
+            "UNAUTHORIZED_ORIGIN"
+        );
+    }
 }
