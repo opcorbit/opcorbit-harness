@@ -29,7 +29,10 @@ import {
   redactSensitiveUrl,
   validateBrowserOpsToolArgs,
 } from '../src/index.ts';
-import { computeInputValueSha256 } from '../src/guard.ts';
+import {
+  computeInputValueSha256,
+  normalizeSelectorForConfirmation,
+} from '../src/guard.ts';
 
 function loadWorkspaceAjv(): new (opts?: Record<string, unknown>) => {
   compile: (schema: Record<string, unknown>) => ((data: unknown) => boolean) & {
@@ -1395,6 +1398,557 @@ describe('BrowserActionGuard — URL policy, receipts, CAPTCHA & redaction', () 
       unsubscribe();
       for (const t of pendingTimers) clearTimeout(t);
       pendingTimers.clear();
+      await engine.closeAllSessions({ purgeArtifacts: true });
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+      server.closeAllConnections?.();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it('PR-3b-1 R2 Regression (Unit): keyed HMAC URL/selector confirmation binding, escaped-quote redaction, protocol-relative userinfo, and linear-time ReDoS safety', () => {
+    const secret = 'unit-pr3b1-r2-confirmation-secret-32bytes';
+    const guard = new BrowserActionGuard({
+      allowedDomains: ['checkout.opcorbit.test'],
+      confirmationSecret: secret,
+    });
+    const jwtA = [
+      'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9',
+      'eyJzdWIiOiJ1c2VyLWEtMDAxIn0',
+      'c2lnbmF0dXJlX2FfdGVzdF8wMDE',
+    ].join('.');
+    const jwtB = [
+      'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9',
+      'eyJzdWIiOiJ1c2VyLWItMDAyIn0',
+      'c2lnbmF0dXJlX2JfdGVzdF8wMDI',
+    ].join('.');
+
+    // 1. Keyed HMAC URL confirmation tags: zero plaintext, idempotent, anti-replay across ?code, ?access_token, userinfo, and #hash
+    const urlA = `https://checkout.opcorbit.test/delete?code=ORD-100&access_token=${jwtA}&order=1`;
+    const urlDiffCode = `https://checkout.opcorbit.test/delete?code=ORD-200&access_token=${jwtA}&order=1`;
+    const urlDiffTok = `https://checkout.opcorbit.test/delete?code=ORD-100&access_token=${jwtB}&order=1`;
+
+    const formattedA = guard.formatConfirmationTargetUrl(urlA);
+    expect(formattedA).not.toContain('ORD-100');
+    expect(formattedA).not.toContain(jwtA);
+    expect(formattedA).toMatch(/access_token=\[REDACTED:[0-9a-f]{16}\]/);
+    expect(formattedA).toMatch(/code=\[REDACTED:[0-9a-f]{16}\]/);
+    expect(formattedA).toContain('&order=1');
+    // Idempotency: re-normalizing already-tagged URL yields byte-for-byte identical output
+    expect(normalizeUrlForConfirmation(formattedA, secret)).toBe(formattedA);
+    expect(normalizeUrlForConfirmation(urlA, secret)).toBe(formattedA);
+    expect(guard.formatConfirmationTargetUrl(urlDiffCode)).not.toBe(formattedA);
+    expect(guard.formatConfirmationTargetUrl(urlDiffTok)).not.toBe(formattedA);
+
+    // Userinfo keyed tags distinguish distinct credentials & remain idempotent
+    const userUrlA = 'https://alice:passAlpha99@checkout.opcorbit.test/pay?order=1';
+    const userUrlB = 'https://bob:passBeta99@checkout.opcorbit.test/pay?order=1';
+    const normUserA = normalizeUrlForConfirmation(userUrlA, secret);
+    const normUserB = normalizeUrlForConfirmation(userUrlB, secret);
+    expect(normUserA).toMatch(/^https:\/\/\[REDACTED:[0-9a-f]{16}\]@checkout\.opcorbit\.test\/pay\?order=1$/);
+    expect(normUserA).not.toBe(normUserB);
+    expect(normalizeUrlForConfirmation(normUserA, secret)).toBe(normUserA);
+
+    // Hash fragment with sensitive params binds keyed tag & stays idempotent, while plain #frag is stripped
+    const hashUrlA = `https://checkout.opcorbit.test/app#access_token=${jwtA}&tab=1`;
+    const hashUrlB = `https://checkout.opcorbit.test/app#access_token=${jwtB}&tab=1`;
+    const normHashA = normalizeUrlForConfirmation(hashUrlA, secret);
+    const normHashB = normalizeUrlForConfirmation(hashUrlB, secret);
+    expect(normHashA).toMatch(/#access_token=\[REDACTED:[0-9a-f]{16}\]&tab=1$/);
+    expect(normHashA).not.toBe(normHashB);
+    expect(normalizeUrlForConfirmation(normHashA, secret)).toBe(normHashA);
+    expect(normalizeUrlForConfirmation('https://checkout.opcorbit.test/pay?b=2&a=1#frag', secret)).toBe(
+      'https://checkout.opcorbit.test/pay?a=1&b=2',
+    );
+
+    const submitElement = {
+      tagName: 'button',
+      role: 'button',
+      type: 'submit',
+      accessibleName: 'Delete',
+      textSnippet: 'Delete',
+      inForm: true,
+      disabled: false,
+      visible: true,
+      isSensitiveInput: false,
+    };
+    const rcptFromFormatted = issueHumanConfirmationReceipt(secret, {
+      sessionId: 'sess-r2-u1',
+      action: 'click',
+      targetUrl: formattedA,
+      selector: '#del-btn',
+      approvedBy: 'op-r2',
+    });
+    const rcptFromRaw = issueHumanConfirmationReceipt(secret, {
+      sessionId: 'sess-r2-u1',
+      action: 'click',
+      targetUrl: urlA,
+      selector: '#del-btn',
+      approvedBy: 'op-r2',
+    });
+    expect(rcptFromFormatted.targetUrl).toBe(formattedA);
+    expect(rcptFromRaw.targetUrl).toBe(formattedA);
+
+    // Cross-query replay MUST fail closed
+    expect(
+      guard.evaluateAction({
+        sessionId: 'sess-r2-u1',
+        action: 'click',
+        targetUrl: urlDiffCode,
+        selector: '#del-btn',
+        element: submitElement,
+        humanConfirmationReceipt: rcptFromFormatted,
+      }).decision,
+    ).toBe('invalid_receipt');
+    expect(
+      guard.evaluateAction({
+        sessionId: 'sess-r2-u1',
+        action: 'click',
+        targetUrl: urlDiffTok,
+        selector: '#del-btn',
+        element: submitElement,
+        humanConfirmationReceipt: rcptFromFormatted,
+      }).decision,
+    ).toBe('invalid_receipt');
+    // Unkeyed display URL receipt MUST NOT verify against real secret URL
+    const unkeyedDisplayRcpt = issueHumanConfirmationReceipt(secret, {
+      sessionId: 'sess-r2-u1',
+      action: 'click',
+      targetUrl: redactSensitiveUrl(urlA),
+      selector: '#del-btn',
+      approvedBy: 'op-r2',
+    });
+    expect(
+      guard.evaluateAction({
+        sessionId: 'sess-r2-u1',
+        action: 'click',
+        targetUrl: urlA,
+        selector: '#del-btn',
+        element: submitElement,
+        humanConfirmationReceipt: unkeyedDisplayRcpt,
+      }).decision,
+    ).toBe('invalid_receipt');
+    // Exact URL succeeds
+    expect(
+      guard.evaluateAction({
+        sessionId: 'sess-r2-u1',
+        action: 'click',
+        targetUrl: urlA,
+        selector: '#del-btn',
+        element: submitElement,
+        humanConfirmationReceipt: rcptFromFormatted,
+      }).decision,
+    ).toBe('allow');
+
+    // 2. Keyed selector confirmation normalization: ordinary selector untouched, sensitive selector tagged & anti-collision
+    expect(normalizeSelectorForConfirmation('#pay-submit-btn', secret)).toBe('#pay-submit-btn');
+    const selSecA = ['btn', 'secret', 'alpha', '111'].join('_');
+    const selSecB = ['btn', 'secret', 'beta', '222'].join('_');
+    const selA = `button[data-token="${selSecA}"]`;
+    const selB = `button[data-token="${selSecB}"]`;
+    const fmtSelA = guard.formatConfirmationSelector(selA);
+    const fmtSelB = guard.formatConfirmationSelector(selB);
+    expect(fmtSelA).toMatch(/^button\[data-token="\[REDACTED:[0-9a-f]{16}\]"\]$/);
+    expect(fmtSelA).not.toContain(selSecA);
+    expect(fmtSelA).not.toBe(fmtSelB);
+    expect(normalizeSelectorForConfirmation(fmtSelA, secret)).toBe(fmtSelA);
+
+    // 3. Backslash-escaped quotes (\'...' and \"...\") in Playwright call logs, Cookie, Set-Cookie
+    const sqSecret = ['single', 'quote', 'secret', '7766'].join('_');
+    const dqSecret = ['double', 'quote', 'secret', '8877'].join('_');
+    const pwLog = [
+      `waiting for locator('div[data-token=\\'${sqSecret}\\']').first()`,
+      `waiting for locator("div[data-secret=\\"${dqSecret}\\"]").first()`,
+      `Cookie: session=\\'${sqSecret}\\'; theme=light`,
+      `Set-Cookie: sid=\\"${dqSecret}\\"; HttpOnly`,
+    ].join('\n');
+    const redPwLog = redactSensitiveText(pwLog);
+    expect(redPwLog).not.toContain(sqSecret);
+    expect(redPwLog).not.toContain(dqSecret);
+    expect(redPwLog).toContain(`data-token=\\'${REDACTED_VALUE}\\'`);
+    expect(redPwLog).toContain(`data-secret=\\"${REDACTED_VALUE}\\"`);
+    expect(redPwLog).toContain(`session=\\'${REDACTED_VALUE}\\'`);
+    expect(redPwLog).toContain(`sid=\\"${REDACTED_VALUE}\\"`);
+    expect(redPwLog).toContain('theme=light');
+    expect(redactSensitiveText(redPwLog)).toBe(redPwLog);
+
+    // 4. Protocol-relative URL userinfo redaction (PR3B1-R2-N04)
+    expect(redactSensitiveUrl('//alice:topPass99@portal.opcorbit.test/app?token=abc&tab=1')).toBe(
+      `//${REDACTED_VALUE}@portal.opcorbit.test/app?token=${REDACTED_VALUE}&tab=1`,
+    );
+
+    // 5. Linear-time ReDoS check on 50,000-char adversarial backslash/quote/bracket inputs
+    const redosInputs = [
+      `data-token=\\'${'a\\'.repeat(25_000)}`,
+      `data-token=\\"${'b\\'.repeat(25_000)}`,
+      `http://host/${'[0'.repeat(25_000)}`,
+      `http://host/${'[REDACTED:'.repeat(5_000)}`,
+    ];
+    const t0 = Date.now();
+    for (const adv of redosInputs) {
+      redactSensitiveText(adv);
+    }
+    expect(Date.now() - t0).toBeLessThan(250);
+  });
+
+  it('PR-3b-1 R2 Regression (Real Playwright E2E): HMAC cross-query & cross-selector anti-replay, single-quote selector timeout, sensitive contenteditable descendants & 3-char PIN, and hostile probeCaptcha evaluate error redaction', async () => {
+    const confirmationSecret = 'e2e-pr3b1-r2-confirmation-secret-32bytes';
+    const jwtA = [
+      'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9',
+      'eyJzdWIiOiJyMi1lMmUtdXNlci1hIn0',
+      'c2lnbmF0dXJlX3IyX2UyZV9hMDAx',
+    ].join('.');
+    const jwtB = [
+      'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9',
+      'eyJzdWIiOiJyMi1lMmUtdXNlci1iIn0',
+      'c2lnbmF0dXJlX3IyX2UyZV9iMDAy',
+    ].join('.');
+    const sqSecret = ['single', 'quote', 'secret', '7766'].join('_');
+    const btnSecretA = ['btn', 'secret', 'alpha', '101'].join('_');
+    const btnSecretB = ['btn', 'secret', 'beta', '202'].join('_');
+    const inputSelSecret = ['input', 'sel', 'secret', '303'].join('_');
+    const nestedHrefTok = ['nested', 'href', 'tok', '404'].join('_');
+    const longJwtBtn = [
+      `eyJ${'A'.repeat(700)}`,
+      'eyJzdWIiOiJsb25nLWp3dC1idG4ifQ',
+      'c2lnbmF0dXJlX2xvbmdfand0X2J0bg',
+    ].join('.');
+
+    const server = http.createServer((req, res) => {
+      const parsed = new URL(req.url ?? '/', 'http://127.0.0.1');
+      if (parsed.pathname === '/checkout') {
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+        res.end(`<!doctype html>
+<html>
+<head><title>R2 Checkout</title></head>
+<body>
+  <form id="pay-form">
+    <button id="pay-submit-btn" type="submit">Pay 确认下单</button>
+    <button id="pay-tok-a" type="submit" data-token="${btnSecretA}">确认下单 A</button>
+    <button id="pay-tok-b" type="submit" data-token="${btnSecretB}">确认下单 B</button>
+    <input id="note-tok" type="text" data-token="${inputSelSecret}" />
+  </form>
+  <div id="state">UNPAID</div>
+  <script>
+    document.getElementById('pay-form').addEventListener('submit', (e) => {
+      e.preventDefault();
+      document.getElementById('state').textContent = 'PAID_CONFIRMED';
+    });
+  </script>
+</body>
+</html>`);
+        return;
+      }
+      if (parsed.pathname === '/editable-nested') {
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+        res.end(`<!doctype html>
+<html>
+<head><title>R2 Editable Nested</title></head>
+<body>
+  <p id="public-note">Public greeting visible</p>
+  <div id="secret-token" contenteditable="true">918 <a id="nested-ce-link" href="http://127.0.0.1/x?token=${nestedHrefTok}">PIN 918</a> <button id="nested-ce-btn">Copy 918</button></div>
+  <div id="public-editor" contenteditable="true">Public editor notes</div>
+  <button id="long-jwt-btn">Prefix ${longJwtBtn} Suffix</button>
+</body>
+</html>`);
+        return;
+      }
+      if (parsed.pathname === '/hostile-eval') {
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+        res.end(`<!doctype html>
+<html>
+<head><title>Hostile Evaluate</title></head>
+<body>
+  <button id="go">Go</button>
+  <script>
+    Object.defineProperty(document.body, 'innerText', {
+      configurable: true,
+      get() {
+        throw new Error('hostile innerText at ' + window.location.href);
+      }
+    });
+  </script>
+</body>
+</html>`);
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+      res.end('<html><body><p>ok</p></body></html>');
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+    const addr = server.address();
+    if (!addr || typeof addr === 'string') throw new Error('Failed to bind server');
+    const port = addr.port;
+    const baseUrl = `http://127.0.0.1:${port}`;
+    const checkoutBase = `http://checkout.opcorbit.test:${port}/checkout`;
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'opcorbit-pr3b1-r2-e2e-'));
+
+    const engine = new BrowserOpsEngine({
+      artifactDir: tmpDir,
+      headless: true,
+      launchArgs: ['--host-resolver-rules=MAP checkout.opcorbit.test 127.0.0.1'],
+      policy: {
+        allowLocalhost: true,
+        allowedDomains: ['checkout.opcorbit.test'],
+        confirmationSecret,
+        dnsLookup: async (hostname) => {
+          if (hostname === 'checkout.opcorbit.test') {
+            return [{ address: '93.184.216.34', family: 4 }];
+          }
+          return [{ address: '127.0.0.1', family: 4 }];
+        },
+      },
+    });
+
+    const sessionId = 'sess-pr3b1-r2';
+    try {
+      // 1. HMAC cross-query anti-replay on ?code=ORD-100 vs ORD-200 and ?access_token=jwtA vs jwtB
+      const openOrd100 = await engine.openUrl({
+        sessionId,
+        url: `${checkoutBase}?code=ORD-100&access_token=${jwtA}&order=1`,
+      });
+      expect(openOrd100.ok).toBe(true);
+
+      const needConfirmOrd100 = await engine.click({
+        sessionId,
+        selector: '#pay-submit-btn',
+      });
+      expect(needConfirmOrd100.ok).toBe(false);
+      if (needConfirmOrd100.ok || needConfirmOrd100.code !== 'NEEDS_HUMAN_CONFIRMATION') {
+        throw new Error(`Expected NEEDS_HUMAN_CONFIRMATION, got ${JSON.stringify(needConfirmOrd100)}`);
+      }
+      expect(needConfirmOrd100.targetUrl).toBe(
+        `${checkoutBase}?code=${REDACTED_VALUE}&access_token=${REDACTED_VALUE}&order=1`,
+      );
+      expect(needConfirmOrd100.requiredConfirmationPayload.targetUrl).toMatch(
+        /access_token=\[REDACTED:[0-9a-f]{16}\]&code=\[REDACTED:[0-9a-f]{16}\]&order=1$/,
+      );
+      expect(JSON.stringify(needConfirmOrd100)).not.toContain(jwtA);
+      expect(JSON.stringify(needConfirmOrd100)).not.toContain('ORD-100');
+
+      const receiptOrd100 = issueHumanConfirmationReceipt(confirmationSecret, {
+        sessionId,
+        action: 'click',
+        targetUrl: needConfirmOrd100.requiredConfirmationPayload.targetUrl,
+        selector: needConfirmOrd100.requiredConfirmationPayload.selector,
+        approvedBy: 'operator-r2',
+      });
+
+      // Navigate to different ?code=ORD-200 -> receipt MUST be rejected
+      await engine.openUrl({
+        sessionId,
+        url: `${checkoutBase}?code=ORD-200&access_token=${jwtA}&order=1`,
+      });
+      const replayDiffCode = await engine.click({
+        sessionId,
+        selector: '#pay-submit-btn',
+        humanConfirmationReceipt: receiptOrd100,
+      });
+      expect(replayDiffCode.ok).toBe(false);
+      if (replayDiffCode.ok || replayDiffCode.code !== 'INVALID_CONFIRMATION_RECEIPT') {
+        throw new Error(`Expected INVALID_CONFIRMATION_RECEIPT on ORD-200, got ${JSON.stringify(replayDiffCode)}`);
+      }
+
+      // Navigate to different ?access_token=jwtB -> receipt MUST be rejected
+      await engine.openUrl({
+        sessionId,
+        url: `${checkoutBase}?code=ORD-100&access_token=${jwtB}&order=1`,
+      });
+      const replayDiffTok = await engine.click({
+        sessionId,
+        selector: '#pay-submit-btn',
+        humanConfirmationReceipt: receiptOrd100,
+      });
+      expect(replayDiffTok.ok).toBe(false);
+      if (replayDiffTok.ok || replayDiffTok.code !== 'INVALID_CONFIRMATION_RECEIPT') {
+        throw new Error(`Expected INVALID_CONFIRMATION_RECEIPT on jwtB, got ${JSON.stringify(replayDiffTok)}`);
+      }
+
+      // Navigate back to original ?code=ORD-100&access_token=jwtA -> receipt succeeds
+      await engine.openUrl({
+        sessionId,
+        url: `${checkoutBase}?code=ORD-100&access_token=${jwtA}&order=1`,
+      });
+      const okOrd100 = await engine.click({
+        sessionId,
+        selector: '#pay-submit-btn',
+        humanConfirmationReceipt: receiptOrd100,
+      });
+      expect(okOrd100.ok).toBe(true);
+
+      // 2. requiredConfirmationPayload.selector keyed redaction & cross-selector anti-collision
+      const selConfirmA = await engine.click({
+        sessionId,
+        selector: `button[data-token="${btnSecretA}"]`,
+      });
+      expect(selConfirmA.ok).toBe(false);
+      if (selConfirmA.ok || selConfirmA.code !== 'NEEDS_HUMAN_CONFIRMATION') {
+        throw new Error(`Expected NEEDS_HUMAN_CONFIRMATION for btn A, got ${JSON.stringify(selConfirmA)}`);
+      }
+      expect(selConfirmA.selector).toBe(`button[data-token="${REDACTED_VALUE}"]`);
+      expect(selConfirmA.requiredConfirmationPayload.selector).toMatch(
+        /^button\[data-token="\[REDACTED:[0-9a-f]{16}\]"\]$/,
+      );
+      expect(JSON.stringify(selConfirmA)).not.toContain(btnSecretA);
+
+      const receiptSelA = issueHumanConfirmationReceipt(confirmationSecret, {
+        sessionId,
+        action: 'click',
+        targetUrl: selConfirmA.requiredConfirmationPayload.targetUrl,
+        selector: selConfirmA.requiredConfirmationPayload.selector,
+        approvedBy: 'operator-r2',
+      });
+      // Attempting to use btnSecretA receipt on btnSecretB MUST fail closed
+      const selMismatch = await engine.click({
+        sessionId,
+        selector: `button[data-token="${btnSecretB}"]`,
+        humanConfirmationReceipt: receiptSelA,
+      });
+      expect(selMismatch.ok).toBe(false);
+      if (selMismatch.ok || selMismatch.code !== 'INVALID_CONFIRMATION_RECEIPT') {
+        throw new Error(`Expected INVALID_CONFIRMATION_RECEIPT on btn B, got ${JSON.stringify(selMismatch)}`);
+      }
+      // Using receipt on matching btnSecretA succeeds
+      const selMatchOk = await engine.click({
+        sessionId,
+        selector: `button[data-token="${btnSecretA}"]`,
+        humanConfirmationReceipt: receiptSelA,
+      });
+      expect(selMatchOk.ok).toBe(true);
+
+      // Also verify fill & type requiredConfirmationPayload.selector redaction
+      const fillConfirm = await engine.fill({
+        sessionId,
+        selector: `input[data-token="${inputSelSecret}"]`,
+        value: 'order-note',
+        requireHumanConfirm: true,
+      });
+      expect(fillConfirm.ok).toBe(false);
+      if (fillConfirm.ok || fillConfirm.code !== 'NEEDS_HUMAN_CONFIRMATION') {
+        throw new Error('Expected fill NEEDS_HUMAN_CONFIRMATION');
+      }
+      expect(fillConfirm.requiredConfirmationPayload.selector).toMatch(
+        /^input\[data-token="\[REDACTED:[0-9a-f]{16}\]"\]$/,
+      );
+      expect(JSON.stringify(fillConfirm)).not.toContain(inputSelSecret);
+
+      const typeConfirm = await engine.type({
+        sessionId,
+        selector: `input[data-token="${inputSelSecret}"]`,
+        text: 'typed-note',
+        requireHumanConfirm: true,
+      });
+      expect(typeConfirm.ok).toBe(false);
+      if (typeConfirm.ok || typeConfirm.code !== 'NEEDS_HUMAN_CONFIRMATION') {
+        throw new Error('Expected type NEEDS_HUMAN_CONFIRMATION');
+      }
+      expect(typeConfirm.requiredConfirmationPayload.selector).toMatch(
+        /^input\[data-token="\[REDACTED:[0-9a-f]{16}\]"\]$/,
+      );
+      expect(JSON.stringify(typeConfirm)).not.toContain(inputSelSecret);
+
+      // 3. Single-quote attribute selector timeout on BOTH click & waitFor -> TimeoutError with 0 plaintext
+      let clickSqErr: Error | null = null;
+      try {
+        await engine.click({
+          sessionId,
+          selector: `div[data-token='${sqSecret}']`,
+          timeoutMs: 120,
+        });
+      } catch (err) {
+        clickSqErr = err as Error;
+      }
+      expect(clickSqErr).not.toBeNull();
+      expect(clickSqErr?.name).toBe('TimeoutError');
+      expect(clickSqErr?.message).not.toContain(sqSecret);
+      expect(clickSqErr?.stack ?? '').not.toContain(sqSecret);
+
+      let waitSqErr: Error | null = null;
+      try {
+        await engine.waitFor({
+          sessionId,
+          selector: `span[data-secret='${sqSecret}']`,
+          timeoutMs: 120,
+        });
+      } catch (err) {
+        waitSqErr = err as Error;
+      }
+      expect(waitSqErr).not.toBeNull();
+      expect(waitSqErr?.name).toBe('TimeoutError');
+      expect(waitSqErr?.message).not.toContain(sqSecret);
+      expect(waitSqErr?.stack ?? '').not.toContain(sqSecret);
+
+      // 4. Sensitive contenteditable with nested <a> / <button> descendants, 3-char PIN (918), & >700-char JWT button name
+      const openEditable = await engine.openUrl({
+        sessionId,
+        url: `${baseUrl}/editable-nested`,
+      });
+      expect(openEditable.ok).toBe(true);
+
+      const snapEditable = await engine.snapshot({ sessionId, maxTextLength: 120 });
+      expect(snapEditable.ok).toBe(true);
+      if (!snapEditable.ok) throw new Error('snapshot failed');
+
+      const ceRoot = snapEditable.elements.find((e) => e.selector === '#secret-token');
+      const ceLink = snapEditable.elements.find((e) => e.selector === '#nested-ce-link');
+      const ceBtn = snapEditable.elements.find((e) => e.selector === '#nested-ce-btn');
+      const pubEditor = snapEditable.elements.find((e) => e.selector === '#public-editor');
+      const longJwtEl = snapEditable.elements.find((e) => e.selector === '#long-jwt-btn');
+
+      expect(ceRoot?.name).toBe(REDACTED_VALUE);
+      expect(ceRoot?.value).toBe(REDACTED_VALUE);
+      expect(ceLink?.name).toBe(REDACTED_VALUE);
+      expect(ceLink?.value).toBe(REDACTED_VALUE);
+      expect(ceBtn?.name).toBe(REDACTED_VALUE);
+      expect(ceBtn?.value).toBe(REDACTED_VALUE);
+      expect(pubEditor?.name).toBe('Public editor notes');
+      expect(longJwtEl?.name).toBe(`Prefix ${REDACTED_VALUE} Suffix`);
+      expect(snapEditable.textExcerpt).toContain('Public greeting visible');
+      expect(snapEditable.textExcerpt).toContain('Public editor notes');
+      expect(snapEditable.textExcerpt).toContain(REDACTED_VALUE);
+
+      const snapJson = JSON.stringify(snapEditable);
+      expect(snapJson).not.toContain('918');
+      expect(snapJson).not.toContain(nestedHrefTok);
+      expect(snapJson).not.toContain(longJwtBtn.slice(0, 32));
+
+      // 5. probeCaptcha page.evaluate exception carrying sensitive URL (openUrl, snapshot, click) -> 0 plaintext
+      let openHostileErr: Error | null = null;
+      try {
+        await engine.openUrl({
+          sessionId,
+          url: `${baseUrl}/hostile-eval?access_token=${jwtA}`,
+        });
+      } catch (err) {
+        openHostileErr = err as Error;
+      }
+      expect(openHostileErr).not.toBeNull();
+      expect(openHostileErr?.message).toContain(`access_token=${REDACTED_VALUE}`);
+      expect(openHostileErr?.message).not.toContain(jwtA);
+      expect(openHostileErr?.stack ?? '').not.toContain(jwtA);
+
+      let snapHostileErr: Error | null = null;
+      try {
+        await engine.snapshot({ sessionId });
+      } catch (err) {
+        snapHostileErr = err as Error;
+      }
+      expect(snapHostileErr).not.toBeNull();
+      expect(snapHostileErr?.message).toContain(`access_token=${REDACTED_VALUE}`);
+      expect(snapHostileErr?.message).not.toContain(jwtA);
+      expect(snapHostileErr?.stack ?? '').not.toContain(jwtA);
+
+      let clickHostileErr: Error | null = null;
+      try {
+        await engine.click({ sessionId, selector: '#go' });
+      } catch (err) {
+        clickHostileErr = err as Error;
+      }
+      expect(clickHostileErr).not.toBeNull();
+      expect(clickHostileErr?.message).toContain(`access_token=${REDACTED_VALUE}`);
+      expect(clickHostileErr?.message).not.toContain(jwtA);
+      expect(clickHostileErr?.stack ?? '').not.toContain(jwtA);
+    } finally {
       await engine.closeAllSessions({ purgeArtifacts: true });
       fs.rmSync(tmpDir, { recursive: true, force: true });
       server.closeAllConnections?.();

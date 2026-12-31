@@ -1290,40 +1290,45 @@ export class BrowserOpsEngine {
     startedAt: number,
     options: { captureScreenshot?: boolean } = {},
   ): Promise<CaptchaHumanTakeoverResult | null> {
-    const probe: CaptchaPageProbeInput = await session.page.evaluate(() => {
-      const captchaSelectors = [
-        '.g-recaptcha',
-        '#g-recaptcha',
-        '.h-captcha',
-        '.cf-turnstile',
-        '#challenge-running',
-        '#cf-challenge-running',
-        'altcha-widget',
-        '[data-captcha]',
-        '[data-sitekey]',
-        '#captcha-box',
-        '.geetest_holder',
-      ];
-      const matchedDomSelectors = captchaSelectors.filter((sel) => {
-        try {
-          return document.querySelector(sel) !== null;
-        } catch {
-          return false;
-        }
+    let probe: CaptchaPageProbeInput;
+    try {
+      probe = await session.page.evaluate(() => {
+        const captchaSelectors = [
+          '.g-recaptcha',
+          '#g-recaptcha',
+          '.h-captcha',
+          '.cf-turnstile',
+          '#challenge-running',
+          '#cf-challenge-running',
+          'altcha-widget',
+          '[data-captcha]',
+          '[data-sitekey]',
+          '#captcha-box',
+          '.geetest_holder',
+        ];
+        const matchedDomSelectors = captchaSelectors.filter((sel) => {
+          try {
+            return document.querySelector(sel) !== null;
+          } catch {
+            return false;
+          }
+        });
+
+        const iframeSrcs = Array.from(document.querySelectorAll('iframe'))
+          .map((el) => el.getAttribute('src') ?? '')
+          .filter(Boolean);
+
+        return {
+          url: window.location.href,
+          title: document.title ?? '',
+          bodyTextSnippet: (document.body?.innerText ?? '').slice(0, 2000),
+          iframeSrcs,
+          matchedDomSelectors,
+        };
       });
-
-      const iframeSrcs = Array.from(document.querySelectorAll('iframe'))
-        .map((el) => el.getAttribute('src') ?? '')
-        .filter(Boolean);
-
-      return {
-        url: window.location.href,
-        title: document.title ?? '',
-        bodyTextSnippet: (document.body?.innerText ?? '').slice(0, 2000),
-        iframeSrcs,
-        matchedDomSelectors,
-      };
-    });
+    } catch (error) {
+      throw this.redactPlaywrightError(error, session);
+    }
 
     const result = this.guard.detectCaptcha(probe);
     if (!result.detected) {
@@ -1749,6 +1754,7 @@ export class BrowserOpsEngine {
       requireHumanConfirm: input.requireHumanConfirm,
       risk: input.risk,
       humanConfirmationReceipt: input.humanConfirmationReceipt,
+      extraSecrets: session.knownSensitiveValues,
     });
 
     const redactedUrlBefore = this.guard.redactSensitiveUrl(urlBefore);
@@ -1826,8 +1832,11 @@ export class BrowserOpsEngine {
         requiredConfirmationPayload: {
           sessionId: input.sessionId,
           action: 'click',
-          targetUrl: redactedUrlBefore,
-          selector: input.selector,
+          targetUrl: this.guard.formatConfirmationTargetUrl(urlBefore),
+          selector: this.guard.formatConfirmationSelector(
+            input.selector,
+            session.knownSensitiveValues,
+          ),
         },
         traceId,
       };
@@ -2025,6 +2034,7 @@ export class BrowserOpsEngine {
       requireHumanConfirm: input.requireHumanConfirm,
       risk: input.risk,
       humanConfirmationReceipt: input.humanConfirmationReceipt,
+      extraSecrets: session.knownSensitiveValues,
     });
 
     if (evaluation.decision === 'needs_human_confirmation') {
@@ -2061,8 +2071,11 @@ export class BrowserOpsEngine {
         requiredConfirmationPayload: {
           sessionId: input.sessionId,
           action: 'fill',
-          targetUrl: redactedCurrentUrl,
-          selector: input.selector,
+          targetUrl: this.guard.formatConfirmationTargetUrl(currentUrl),
+          selector: this.guard.formatConfirmationSelector(
+            input.selector,
+            session.knownSensitiveValues,
+          ),
           inputSha256,
           inputLength: input.value.length,
         },
@@ -2217,6 +2230,7 @@ export class BrowserOpsEngine {
       requireHumanConfirm: input.requireHumanConfirm,
       risk: input.risk,
       humanConfirmationReceipt: input.humanConfirmationReceipt,
+      extraSecrets: session.knownSensitiveValues,
     });
 
     if (evaluation.decision === 'needs_human_confirmation') {
@@ -2253,8 +2267,11 @@ export class BrowserOpsEngine {
         requiredConfirmationPayload: {
           sessionId: input.sessionId,
           action: 'type',
-          targetUrl: redactedCurrentUrl,
-          selector: input.selector,
+          targetUrl: this.guard.formatConfirmationTargetUrl(currentUrl),
+          selector: this.guard.formatConfirmationSelector(
+            input.selector,
+            session.knownSensitiveValues,
+          ),
           inputSha256,
           inputLength: input.text.length,
         },
@@ -2457,6 +2474,8 @@ export class BrowserOpsEngine {
             '[role="status"]',
             '[role="alert"]',
             '[contenteditable="true"]',
+            '[contenteditable=""]',
+            '[contenteditable="plaintext-only"]',
           ].join(',');
 
           const allMatches = Array.from(document.querySelectorAll(query));
@@ -2517,17 +2536,15 @@ export class BrowserOpsEngine {
             return segments.join(' > ') || tag;
           }
 
-          const rawElements: Array<{
-            el: SnapshotElement;
+          function extractDescriptor(el: Element, selector: string): {
             desc: SensitiveFieldDescriptor;
-            isTextValue: boolean;
-            isContentEditable: boolean;
-            rawText: string;
-          }> = [];
-
-          for (let i = 0; i < uniqueElements.length && rawElements.length < limit; i += 1) {
-            const el = uniqueElements[i]!;
-            const htmlEl = el as HTMLElement;
+            ariaLabel: string;
+            labelText: string;
+            placeholder: string;
+            nameAttr: string;
+            typeAttr: string | null;
+            roleAttr: string | null;
+          } {
             const tagName = el.tagName.toLowerCase();
             const typeAttr = el.getAttribute('type');
             const roleAttr = el.getAttribute('role');
@@ -2536,8 +2553,6 @@ export class BrowserOpsEngine {
             const idAttr = el.getAttribute('id') ?? '';
             const nameAttr = el.getAttribute('name') ?? '';
             const autocompleteAttr = (el.getAttribute('autocomplete') ?? '').toLowerCase();
-            const isContentEditable =
-              el.getAttribute('contenteditable') === 'true' || htmlEl.isContentEditable === true;
 
             let labelText = '';
             if (idAttr) {
@@ -2554,10 +2569,80 @@ export class BrowserOpsEngine {
               attributes[attr.name] = attr.value;
             }
 
+            return {
+              desc: {
+                tagName,
+                type: typeAttr,
+                autocomplete: autocompleteAttr,
+                name: nameAttr,
+                id: idAttr,
+                ariaLabel,
+                placeholder,
+                associatedLabel: labelText,
+                selector,
+                attributes,
+              },
+              ariaLabel,
+              labelText,
+              placeholder,
+              nameAttr,
+              typeAttr,
+              roleAttr,
+            };
+          }
+
+          // Collect all contenteditable elements independently of maxElements limit so
+          // both descendants and textExcerpt subtrees are always classified by guard.ts SSOT.
+          const ceQuery =
+            '[contenteditable="true"],[contenteditable=""],[contenteditable="plaintext-only"]';
+          const ceIndexMap = new Map<Element, number>();
+          const ceEntries: Array<{ desc: SensitiveFieldDescriptor; rawText: string }> = [];
+          for (const ceEl of Array.from(document.querySelectorAll(ceQuery))) {
+            const htmlCe = ceEl as HTMLElement;
+            const ceIdx = ceEntries.length;
+            ceIndexMap.set(ceEl, ceIdx);
+            const ceSelector = buildSelector(ceEl);
+            const { desc } = extractDescriptor(ceEl, ceSelector);
+            const ceText = (htmlCe.innerText || ceEl.textContent || '').replace(/\s+/g, ' ').trim();
+            ceEntries.push({ desc, rawText: ceText });
+          }
+
+          const rawElements: Array<{
+            el: SnapshotElement;
+            desc: SensitiveFieldDescriptor;
+            isTextValue: boolean;
+            isContentEditable: boolean;
+            ancestorCeIndices: number[];
+            rawText: string;
+          }> = [];
+
+          const nameBufferLimit = Math.max(maxLen + 512, 4096);
+
+          for (let i = 0; i < uniqueElements.length && rawElements.length < limit; i += 1) {
+            const el = uniqueElements[i]!;
+            const htmlEl = el as HTMLElement;
+            const tagName = el.tagName.toLowerCase();
+            const isContentEditable =
+              ceIndexMap.has(el) || htmlEl.isContentEditable === true;
+
+            const ancestorCeIndices: number[] = [];
+            let walker: Element | null = el;
+            while (walker) {
+              const foundCeIdx = ceIndexMap.get(walker);
+              if (foundCeIdx !== undefined) {
+                ancestorCeIndices.push(foundCeIdx);
+              }
+              walker = walker.parentElement;
+            }
+
+            const selector = buildSelector(el);
+            const { desc, ariaLabel, labelText, placeholder, nameAttr, typeAttr, roleAttr } =
+              extractDescriptor(el, selector);
+
             const rawText = (htmlEl.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
-            // Keep +512 buffer so Node-side redaction completes before slicing to maxLen
+            // Keep generous buffer so Node-side redaction completes before slicing to maxLen
             const accessibleName = (ariaLabel || labelText || rawText || placeholder || nameAttr)
-              .slice(0, maxLen + 512);
+              .slice(0, nameBufferLimit);
 
             const style = window.getComputedStyle(htmlEl);
             const rect = htmlEl.getBoundingClientRect();
@@ -2610,7 +2695,6 @@ export class BrowserOpsEngine {
               rawValue = (el as HTMLSelectElement).value;
             }
 
-            const selector = buildSelector(el);
             rawElements.push({
               el: {
                 index: rawElements.length,
@@ -2624,32 +2708,95 @@ export class BrowserOpsEngine {
                 ...(typeAttr ? { inputType: typeAttr } : {}),
                 ...(checked !== undefined ? { checked } : {}),
               },
-              desc: {
-                tagName,
-                type: typeAttr,
-                autocomplete: autocompleteAttr,
-                name: nameAttr,
-                id: idAttr,
-                ariaLabel,
-                placeholder,
-                associatedLabel: labelText,
-                selector,
-                attributes,
-              },
+              desc,
               isTextValue,
               isContentEditable,
-              rawText: isContentEditable ? rawText : '',
+              ancestorCeIndices,
+              rawText: isContentEditable || ancestorCeIndices.length > 0 ? rawText : '',
             });
           }
 
-          const textExcerpt = (document.body?.innerText ?? '')
-            .replace(/\s+/g, ' ')
-            .trim()
-            .slice(0, 1500 + 512);
+          let ceMarkerPrefix = '';
+          let textExcerpt = '';
+          if (ceEntries.length === 0) {
+            textExcerpt = (document.body?.innerText ?? '')
+              .replace(/\s+/g, ' ')
+              .trim()
+              .slice(0, 1500 + 2048);
+          } else if (document.body) {
+            ceMarkerPrefix = `__OPCORBIT_CE_${Math.random().toString(36).slice(2, 10)}_`;
+            const skipTags = new Set([
+              'SCRIPT',
+              'STYLE',
+              'NOSCRIPT',
+              'TEMPLATE',
+              'TEXTAREA',
+              'SELECT',
+              'OPTION',
+            ]);
+            const blockTags = new Set([
+              'DIV',
+              'P',
+              'LI',
+              'TR',
+              'BR',
+              'H1',
+              'H2',
+              'H3',
+              'H4',
+              'H5',
+              'H6',
+              'SECTION',
+              'ARTICLE',
+              'HEADER',
+              'FOOTER',
+              'PRE',
+              'BLOCKQUOTE',
+              'TD',
+              'TH',
+            ]);
+            const chunks: string[] = [];
+            let charBudget = 16384;
+            const walkBody = (node: Node): void => {
+              if (charBudget <= 0) return;
+              if (node.nodeType === Node.TEXT_NODE) {
+                const txt = node.nodeValue ?? '';
+                if (txt) {
+                  const piece = txt.slice(0, charBudget);
+                  chunks.push(piece);
+                  charBudget -= piece.length;
+                }
+                return;
+              }
+              if (node.nodeType !== Node.ELEMENT_NODE) return;
+              const elem = node as Element;
+              if (skipTags.has(elem.tagName)) return;
+              const computed = window.getComputedStyle(elem);
+              if (computed.display === 'none' || computed.visibility === 'hidden') return;
+
+              const ceIdx = ceIndexMap.get(elem);
+              if (ceIdx !== undefined) {
+                chunks.push(` ${ceMarkerPrefix}S${ceIdx}__ `);
+              }
+              for (const child of Array.from(elem.childNodes)) {
+                walkBody(child);
+                if (charBudget <= 0) break;
+              }
+              if (ceIdx !== undefined) {
+                chunks.push(` ${ceMarkerPrefix}E${ceIdx}__ `);
+              } else if (blockTags.has(elem.tagName)) {
+                chunks.push(' ');
+              }
+            };
+            walkBody(document.body);
+            textExcerpt = chunks.join('');
+          }
 
           return {
             title: document.title ?? '',
             url: window.location.href,
+            ceEntries,
+            ceMarkerPrefix,
             rawElements,
             totalInteractiveCount: uniqueElements.length,
             truncated: uniqueElements.length > rawElements.length,
@@ -2662,18 +2809,35 @@ export class BrowserOpsEngine {
       throw this.redactPlaywrightError(error, session);
     }
 
+    const ceSensitive = extracted.ceEntries.map((ce) =>
+      this.guard.isSensitiveFieldDescriptor(ce.desc),
+    );
     const sensitiveEditableTexts: string[] = [];
+    for (let i = 0; i < extracted.ceEntries.length; i += 1) {
+      if (ceSensitive[i]) {
+        const txt = extracted.ceEntries[i]!.rawText;
+        if (txt.length >= 4) {
+          sensitiveEditableTexts.push(txt);
+        }
+      }
+    }
+    const excerptSecrets =
+      sensitiveEditableTexts.length > 0
+        ? [...session.knownSensitiveValues, ...sensitiveEditableTexts]
+        : session.knownSensitiveValues;
+
     const elements: SnapshotElement[] = extracted.rawElements.map(
-      ({ el, desc, isTextValue, isContentEditable, rawText }) => {
+      ({ el, desc, isTextValue, isContentEditable, ancestorCeIndices, rawText }) => {
         const isSensitive = this.guard.isSensitiveFieldDescriptor(desc);
-        if (isContentEditable && isSensitive) {
-          if (rawText.length >= 4) {
-            sensitiveEditableTexts.push(rawText);
-          }
+        const inSensitiveEditable = ancestorCeIndices.some((idx) => ceSensitive[idx] === true);
+        if (inSensitiveEditable || (isContentEditable && isSensitive)) {
           return {
             ...el,
             name: REDACTED_VALUE,
-            value: rawText.length > 0 ? REDACTED_VALUE : el.value ? REDACTED_VALUE : null,
+            value:
+              rawText.length > 0 || (el.value !== null && el.value.length > 0)
+                ? REDACTED_VALUE
+                : null,
           };
         }
         let value = el.value;
@@ -2684,30 +2848,60 @@ export class BrowserOpsEngine {
                 ? REDACTED_VALUE
                 : ''
               : this.guard
-                  .redactSensitiveText(value, session.knownSensitiveValues)
+                  .redactSensitiveText(value, excerptSecrets)
                   .slice(0, maxTextLength);
         }
         return {
           ...el,
           name: this.guard
-            .redactSensitiveText(el.name, session.knownSensitiveValues)
+            .redactSensitiveText(el.name, excerptSecrets)
             .slice(0, maxTextLength),
           value,
         };
       },
     );
 
-    const excerptSecrets =
-      sensitiveEditableTexts.length > 0
-        ? [...session.knownSensitiveValues, ...sensitiveEditableTexts]
-        : session.knownSensitiveValues;
+    let resolvedExcerpt = extracted.textExcerpt;
+    if (extracted.ceMarkerPrefix) {
+      const markerRe = new RegExp(
+        `${extracted.ceMarkerPrefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}([SE])(\\d+)__`,
+        'g',
+      );
+      const outParts: string[] = [];
+      let sensitiveDepth = 0;
+      let cursor = 0;
+      let m: RegExpExecArray | null;
+      while ((m = markerRe.exec(resolvedExcerpt)) !== null) {
+        if (sensitiveDepth === 0 && m.index > cursor) {
+          outParts.push(resolvedExcerpt.slice(cursor, m.index));
+        }
+        const kind = m[1];
+        const idx = Number(m[2]);
+        if (ceSensitive[idx]) {
+          if (kind === 'S') {
+            if (sensitiveDepth === 0) {
+              outParts.push(` ${REDACTED_VALUE} `);
+            }
+            sensitiveDepth += 1;
+          } else {
+            sensitiveDepth = Math.max(0, sensitiveDepth - 1);
+          }
+        }
+        cursor = markerRe.lastIndex;
+      }
+      if (sensitiveDepth === 0 && cursor < resolvedExcerpt.length) {
+        outParts.push(resolvedExcerpt.slice(cursor));
+      }
+      resolvedExcerpt = outParts.join('').replace(/\s+/g, ' ').trim();
+    }
+
     const redactedUrl = this.guard.redactSensitiveUrl(extracted.url);
     const redactedTitle = this.guard.redactSensitiveText(
       extracted.title,
       excerptSecrets,
     );
     const redactedExcerpt = this.guard
-      .redactSensitiveText(extracted.textExcerpt, excerptSecrets)
+      .redactSensitiveText(resolvedExcerpt, excerptSecrets)
       .slice(0, 1500);
     const durationMs = Date.now() - startedAt;
     this.recordTrace(session, {
