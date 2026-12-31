@@ -783,7 +783,7 @@ impl DesktopSessionCoordinator {
         bundle: PartitionedCredentialBundle,
         data_dir: &Path,
     ) -> Result<SanitizedSessionView, SecurityError> {
-        let _sign_in_guard = self.sign_in_gate.lock().map_err(|_| {
+        let sign_in_guard = self.sign_in_gate.lock().map_err(|_| {
             SecurityError::new("SIGN_IN_LOCK_POISONED", "Sign-in serialization lock poisoned")
         })?;
 
@@ -834,6 +834,8 @@ impl DesktopSessionCoordinator {
                     }
                     _ => None,
                 }
+            } else if let Some(ref existing_pending) = guard.sign_in_in_progress {
+                existing_pending.prior_authenticated_identity.clone()
             } else {
                 None
             };
@@ -859,6 +861,9 @@ impl DesktopSessionCoordinator {
             self.runtime.unlock_for_new_session();
             effective_gen
         };
+        // PR-1b (S2-15): Release `sign_in_gate` BEFORE out-of-lock managed spawn & health handshake
+        // (after `_exit_gate` drops, preserving acyclic lock order) so a revoked slow spawn never blocks a new login!
+        drop(sign_in_guard);
 
         self.finish_session_handshake(data_dir, &fp, effective_gen)
     }
@@ -4967,5 +4972,827 @@ mod tests {
 
         stop.store(true, Ordering::SeqCst);
         srv.join().expect("join srv r2_5110856942");
+    }
+
+    #[cfg(unix)]
+    fn is_os_pid_alive(pid: u32) -> bool {
+        std::process::Command::new("/bin/kill")
+            .args(["-0", &pid.to_string()])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+
+    #[cfg(unix)]
+    fn wait_os_pid_dead(pid: u32, timeout: Duration) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        while std::time::Instant::now() < deadline {
+            if !is_os_pid_alive(pid) {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        !is_os_pid_alive(pid)
+    }
+
+    #[cfg(unix)]
+    fn spawn_test_pgroup_child(
+        dir: &Path,
+        tag: &str,
+        trap_term: bool,
+    ) -> (
+        plane1_runtime::ManagedChildGuard,
+        u32,
+        u32,
+        PathBuf,
+        PathBuf,
+    ) {
+        use std::os::unix::process::CommandExt;
+
+        let gc_file = dir.join(format!("{}_gc.pid", tag));
+        let ready_file = dir.join(format!("{}_ready", tag));
+        let term_file = dir.join(format!("{}_term", tag));
+        let rel_file = dir.join(format!("{}_rel", tag));
+        let script = if trap_term {
+            r#"
+/bin/sleep 30 &
+echo "$!" > "$1"
+trap 'touch "$3"; while [ ! -f "$4" ]; do /bin/sleep 0.02; done; exit 0' TERM
+touch "$2"
+while :; do /bin/sleep 0.05; done
+"#
+        } else {
+            r#"
+/bin/sleep 30 &
+echo "$!" > "$1"
+touch "$2"
+while :; do /bin/sleep 0.05; done
+"#
+        };
+        let mut cmd = std::process::Command::new("/bin/sh");
+        cmd.arg("-c")
+            .arg(script)
+            .arg("sh")
+            .arg(&gc_file)
+            .arg(&ready_file)
+            .arg(&term_file)
+            .arg(&rel_file)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        cmd.process_group(0);
+        let child = cmd.spawn().expect("spawn test managed shell");
+        let pid = child.id();
+        let guard = plane1_runtime::ManagedChildGuard::new(child);
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while !ready_file.is_file() && std::time::Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert!(ready_file.is_file(), "managed shell failed to reach ready");
+        let gc_pid: u32 = std::fs::read_to_string(&gc_file)
+            .expect("read gc pid")
+            .trim()
+            .parse()
+            .expect("parse gc pid");
+        assert!(is_os_pid_alive(pid) && is_os_pid_alive(gc_pid));
+        (guard, pid, gc_pid, term_file, rel_file)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_e_byos_01_handle_app_exit_reaps_managed_out_of_lock_and_preserves_external_service() {
+        let tmp = TempDir::new().expect("tempdir");
+        let data_dir = tmp.path().join("plane1-runtime");
+        let ok_resp = {
+            let body = r#"{"ok":true,"executionMode":"byos_internal_self_use"}"#;
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            )
+            .into_bytes()
+        };
+
+        // --- 1. Managed daemon: handle_app_exit() drops child pgroup strictly AFTER releasing runtime state lock ---
+        {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind e_byos_01_m");
+            let port = listener.local_addr().expect("addr").port();
+            let ok_c = ok_resp.clone();
+            let srv = thread::spawn(move || {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let _ = read_http_request_head(&mut stream);
+                    write_http_and_close(&mut stream, &ok_c);
+                }
+            });
+
+            let (guard, child_pid, gc_pid, term_file, rel_file) =
+                spawn_test_pgroup_child(tmp.path(), "exit_managed", true);
+            let slot = Arc::new(Mutex::new(Some(guard)));
+            let slot_c = Arc::clone(&slot);
+            let url = format!("http://127.0.0.1:{}", port);
+
+            let rt = Arc::new(Plane1RuntimeManager::with_managed_spawner_for_test(
+                move |_dir| {
+                    let child = slot_c.lock().expect("slot").take().expect("one spawn");
+                    Ok(plane1_runtime::ManagedSpawnLaunch {
+                        api_base_url: url.clone(),
+                        session_token: "p1tok_exit_managed_00000000000000000".to_string(),
+                        human_confirm_hmac_secret:
+                            "p1hcsec_exit_managed_1111111111111111111111".to_string(),
+                        child,
+                        runtime_pid: Some(child_pid),
+                    })
+                },
+            ));
+            let coord = Arc::new(DesktopSessionCoordinator::with_components(
+                Arc::new(DesktopAuthStateStore::new(tmp.path().join("auth-exit-m"))),
+                rt,
+                Arc::new(SseStreamRegistry::new()),
+                Arc::new(InFlightFetchRegistry::new()),
+                Arc::new(QuickDraftStore::new()),
+            ));
+            let fp = compute_issuer_fingerprint("http://127.0.0.1:3000", "byos-exit-m");
+            let signed_in = coord
+                .complete_native_sign_in(
+                    PartitionedCredentialBundle {
+                        issuer_fingerprint: fp.clone(),
+                        tenant_id: "tenant_plane1_local".to_string(),
+                        actor_id: "operator_local".to_string(),
+                        principal_summary: "operator@local".to_string(),
+                        bearer_assertion: "bearer_exit_m".to_string(),
+                        policy_epoch: 1,
+                        control_epoch: 1,
+                    },
+                    &data_dir,
+                )
+                .expect("managed sign-in");
+            assert!(signed_in.authenticated && !signed_in.locked);
+            srv.join().expect("join managed exit srv");
+
+            let coord_exit = Arc::clone(&coord);
+            let t_exit = thread::spawn(move || coord_exit.handle_app_exit());
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while !term_file.is_file() && std::time::Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(15));
+            }
+            assert!(term_file.is_file(), "handle_app_exit must trigger SIGTERM on managed child");
+            assert!(
+                coord.runtime().try_lock_state_for_test(),
+                "E-BYOS-01 / S2-09: handle_app_exit MUST release runtime state lock BEFORE kill_and_wait_child"
+            );
+            std::fs::write(&rel_file, b"ok").expect("release managed child");
+            t_exit.join().expect("join exit");
+
+            assert!(wait_os_pid_dead(child_pid, Duration::from_secs(2)));
+            assert!(wait_os_pid_dead(gc_pid, Duration::from_secs(2)));
+            assert_eq!(
+                coord.auth_store().inspect_clean_exit_marker(&fp).expect("marker").0,
+                CleanExitInspectStatus::Clean
+            );
+        }
+
+        // --- 2. External loopback service: handle_app_exit() MUST leave external OS process & HTTP server alive ---
+        {
+            let (ext_guard, ext_pid, _ext_gc, _t, _r) =
+                spawn_test_pgroup_child(tmp.path(), "exit_external", false);
+            let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind e_byos_01_ext");
+            let port = listener.local_addr().expect("addr").port();
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_c = Arc::clone(&stop);
+            let ok_c = ok_resp.clone();
+            let srv = thread::spawn(move || {
+                let _ = listener.set_nonblocking(true);
+                while !stop_c.load(Ordering::SeqCst) {
+                    if let Ok((mut stream, _)) = listener.accept() {
+                        let _ = read_http_request_head(&mut stream);
+                        write_http_and_close(&mut stream, &ok_c);
+                    } else {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                }
+            });
+
+            let coord = DesktopSessionCoordinator::new(tmp.path().join("auth-exit-ext"));
+            let ext_url = format!("http://127.0.0.1:{}", port);
+            let ext_tok = "p1tok_exit_external_0000000000000000";
+            coord
+                .runtime()
+                .ensure_external_started(
+                    &ext_url,
+                    ext_tok,
+                    Some("p1hcsec_exit_external_111111111111111111111"),
+                )
+                .expect("attach external");
+            let fp = compute_issuer_fingerprint(&ext_url, "byos-exit-ext");
+            coord
+                .complete_native_sign_in(
+                    PartitionedCredentialBundle {
+                        issuer_fingerprint: fp,
+                        tenant_id: "tenant_plane1_local".to_string(),
+                        actor_id: "operator_local".to_string(),
+                        principal_summary: "operator@local".to_string(),
+                        bearer_assertion: "bearer_exit_ext".to_string(),
+                        policy_epoch: 1,
+                        control_epoch: 1,
+                    },
+                    &data_dir,
+                )
+                .expect("external sign-in");
+
+            coord.handle_app_exit();
+
+            assert!(
+                is_os_pid_alive(ext_pid),
+                "E-BYOS-01 violation: handle_app_exit MUST NOT kill external process"
+            );
+            let health = plane1_runtime::probe_loopback_runtime_health(
+                &ext_url,
+                ext_tok,
+                Duration::from_secs(1),
+            )
+            .expect("external HTTP service must remain responsive after handle_app_exit");
+            assert_eq!(health.execution_mode, "byos_internal_self_use");
+
+            stop.store(true, Ordering::SeqCst);
+            srv.join().expect("join ext srv");
+            drop(ext_guard);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_e_byos_02_causal_barrier_revoke_during_spawn_and_s2_15_new_login_isolation() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let tmp = TempDir::new().expect("tempdir");
+        let data_dir = tmp.path().join("plane1-runtime");
+        let ok_resp = {
+            let body = r#"{"ok":true,"executionMode":"byos_internal_self_use"}"#;
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            )
+            .into_bytes()
+        };
+
+        // --- 1. Causal concurrency barrier: execute_native_revoke() completes with locked=true
+        //        BEFORE blocked managed spawn releases its barrier; after release, orphan is reaped! ---
+        {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind e_byos_02_a");
+            let port = listener.local_addr().expect("addr").port();
+            let ok_c = ok_resp.clone();
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_c = Arc::clone(&stop);
+            let srv = thread::spawn(move || {
+                let _ = listener.set_nonblocking(true);
+                while !stop_c.load(Ordering::SeqCst) {
+                    if let Ok((mut stream, _)) = listener.accept() {
+                        let _ = read_http_request_head(&mut stream);
+                        write_http_and_close(&mut stream, &ok_c);
+                    } else {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                }
+            });
+
+            let spawn_idx = Arc::new(AtomicUsize::new(0));
+            let spawn_idx_c = Arc::clone(&spawn_idx);
+            let orphan_pids = Arc::new(Mutex::new(None::<(u32, u32)>));
+            let orphan_pids_c = Arc::clone(&orphan_pids);
+            let (entered_tx, entered_rx) = mpsc::channel::<()>();
+            let (release_tx, release_rx) = mpsc::channel::<()>();
+            let release_rx = Arc::new(Mutex::new(release_rx));
+            let tmp_root = tmp.path().to_path_buf();
+            let url = format!("http://127.0.0.1:{}", port);
+
+            let rt = Arc::new(Plane1RuntimeManager::with_managed_spawner_for_test(
+                move |_dir| {
+                    let n = spawn_idx_c.fetch_add(1, Ordering::SeqCst);
+                    let (child, pid, gc_pid, _t, _r) =
+                        spawn_test_pgroup_child(&tmp_root, &format!("rev_spawn_{}", n), false);
+                    if n == 1 {
+                        *orphan_pids_c.lock().expect("pids") = Some((pid, gc_pid));
+                        let _ = entered_tx.send(());
+                        // Causal barrier: blocks until AFTER execute_native_revoke() returns!
+                        let _ = release_rx
+                            .lock()
+                            .expect("rel")
+                            .recv_timeout(Duration::from_secs(5));
+                    }
+                    Ok(plane1_runtime::ManagedSpawnLaunch {
+                        api_base_url: url.clone(),
+                        session_token: format!("p1tok_byos02_rev_{}_000000000000000", n),
+                        human_confirm_hmac_secret: format!(
+                            "p1hcsec_byos02_rev_{}_11111111111111111111",
+                            n
+                        ),
+                        child,
+                        runtime_pid: Some(pid),
+                    })
+                },
+            ));
+            let coord = Arc::new(DesktopSessionCoordinator::with_components(
+                Arc::new(DesktopAuthStateStore::new(tmp.path().join("auth-byos02-a"))),
+                rt,
+                Arc::new(SseStreamRegistry::new()),
+                Arc::new(InFlightFetchRegistry::new()),
+                Arc::new(QuickDraftStore::new()),
+            ));
+            let fp = compute_issuer_fingerprint("http://127.0.0.1:3000", "byos02-a");
+            // Gen 1 authenticated session
+            coord
+                .complete_native_sign_in(
+                    PartitionedCredentialBundle {
+                        issuer_fingerprint: fp.clone(),
+                        tenant_id: "tenant_plane1_local".to_string(),
+                        actor_id: "operator_local".to_string(),
+                        principal_summary: "operator@local".to_string(),
+                        bearer_assertion: "bearer_g1".to_string(),
+                        policy_epoch: 1,
+                        control_epoch: 1,
+                    },
+                    &data_dir,
+                )
+                .expect("gen1 sign-in");
+            // Stop Gen 1 runtime so Gen 2 re-login enters out-of-lock managed spawn #2
+            coord.runtime().shutdown();
+
+            let c_relogin = Arc::clone(&coord);
+            let d_relogin = data_dir.clone();
+            let fp_relogin = fp.clone();
+            let t_relogin = thread::spawn(move || {
+                c_relogin.complete_native_sign_in(
+                    PartitionedCredentialBundle {
+                        issuer_fingerprint: fp_relogin,
+                        tenant_id: "tenant_plane1_local".to_string(),
+                        actor_id: "operator_local".to_string(),
+                        principal_summary: "operator@local".to_string(),
+                        bearer_assertion: "bearer_g2".to_string(),
+                        policy_epoch: 2,
+                        control_epoch: 2,
+                    },
+                    &d_relogin,
+                )
+            });
+
+            // Wait until Gen 2 managed spawn is parked at the causal barrier
+            entered_rx.recv_timeout(Duration::from_secs(3)).expect("spawn #2 parked");
+            let (pid2, gc2) = orphan_pids.lock().expect("pids").expect("pid2 recorded");
+            assert!(is_os_pid_alive(pid2) && is_os_pid_alive(gc2));
+
+            // Causal barrier assertion (0 wall-clock thresholds): revoke MUST complete BEFORE release_tx!
+            let revoke_receipt = coord
+                .execute_native_revoke(&NativeAuthSheetRequest {
+                    issuer_fingerprint: fp,
+                    mode: Some("revoke".to_string()),
+                    tenant_id: None,
+                    actor_id: None,
+                    target_control_epoch: Some(3),
+                    reason_code: Some("emergency_stop_during_spawn".to_string()),
+                })
+                .expect("E-BYOS-02: execute_native_revoke must complete while spawn is blocked");
+            assert!(revoke_receipt.locked && revoke_receipt.pending_revoke_locked);
+
+            // NOW release spawn barrier -> CAS fails and drops ManagedChildGuard outside lock (0 orphans!)
+            let _ = release_tx.send(());
+            let relogin_err = t_relogin
+                .join()
+                .expect("join relogin")
+                .expect_err("revoked in-flight spawn must fail closed");
+            assert_eq!(relogin_err.code, "SESSION_REVOKED_OR_LOCKED");
+            assert!(
+                wait_os_pid_dead(pid2, Duration::from_secs(2)),
+                "E-BYOS-02: revoked orphan child {} must be killed out-of-lock",
+                pid2
+            );
+            assert!(
+                wait_os_pid_dead(gc2, Duration::from_secs(2)),
+                "E-BYOS-02: revoked orphan grandchild {} must be killed",
+                gc2
+            );
+            assert_eq!(
+                coord.runtime().active_credentials(None).unwrap_err().code,
+                "SESSION_REVOKED_OR_LOCKED"
+            );
+            stop.store(true, Ordering::SeqCst);
+            srv.join().expect("join srv byos02-a");
+        }
+
+        // --- 2. S2-15 end-to-end Coordinator isolation: after revoke bumps `runtime_instance_id`,
+        //        new login on unlocked partition launches independently BEFORE old paused spawn finishes! ---
+        {
+            let listener_a = TcpListener::bind(("127.0.0.1", 0)).expect("bind s2_15_a");
+            let port_a = listener_a.local_addr().expect("addr").port();
+            let listener_b = TcpListener::bind(("127.0.0.1", 0)).expect("bind s2_15_b");
+            let port_b = listener_b.local_addr().expect("addr").port();
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_a = Arc::clone(&stop);
+            let stop_b = Arc::clone(&stop);
+            let ok_a = ok_resp.clone();
+            let ok_b = ok_resp.clone();
+            let srv_a = thread::spawn(move || {
+                let _ = listener_a.set_nonblocking(true);
+                while !stop_a.load(Ordering::SeqCst) {
+                    if let Ok((mut s, _)) = listener_a.accept() {
+                        let _ = read_http_request_head(&mut s);
+                        write_http_and_close(&mut s, &ok_a);
+                    } else {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                }
+            });
+            let srv_b = thread::spawn(move || {
+                let _ = listener_b.set_nonblocking(true);
+                while !stop_b.load(Ordering::SeqCst) {
+                    if let Ok((mut s, _)) = listener_b.accept() {
+                        let _ = read_http_request_head(&mut s);
+                        write_http_and_close(&mut s, &ok_b);
+                    } else {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                }
+            });
+
+            let spawn_idx = Arc::new(AtomicUsize::new(0));
+            let spawn_idx_c = Arc::clone(&spawn_idx);
+            let tracked_pids = Arc::new(Mutex::new(Vec::<(u32, u32)>::new()));
+            let tracked_pids_c = Arc::clone(&tracked_pids);
+            let (old_entered_tx, old_entered_rx) = mpsc::channel::<()>();
+            let (old_rel_tx, old_rel_rx) = mpsc::channel::<()>();
+            let old_rel_rx = Arc::new(Mutex::new(old_rel_rx));
+            let tmp_root = tmp.path().to_path_buf();
+            let url_a = format!("http://127.0.0.1:{}", port_a);
+            let url_b = format!("http://127.0.0.1:{}", port_b);
+            let url_b_c = url_b.clone();
+
+            let rt = Arc::new(Plane1RuntimeManager::with_managed_spawner_for_test(
+                move |_dir| {
+                    let n = spawn_idx_c.fetch_add(1, Ordering::SeqCst);
+                    let (child, pid, gc_pid, _t, _r) =
+                        spawn_test_pgroup_child(&tmp_root, &format!("s2_15_coord_{}", n), false);
+                    tracked_pids_c.lock().expect("pids").push((pid, gc_pid));
+                    if n == 1 {
+                        let _ = old_entered_tx.send(());
+                        let _ = old_rel_rx
+                            .lock()
+                            .expect("rel")
+                            .recv_timeout(Duration::from_secs(5));
+                    }
+                    let target_url = if n <= 1 { url_a.clone() } else { url_b_c.clone() };
+                    Ok(plane1_runtime::ManagedSpawnLaunch {
+                        api_base_url: target_url,
+                        session_token: format!("p1tok_s2_15_coord_{}_0000000000000", n),
+                        human_confirm_hmac_secret: format!(
+                            "p1hcsec_s2_15_coord_{}_111111111111111111",
+                            n
+                        ),
+                        child,
+                        runtime_pid: Some(pid),
+                    })
+                },
+            ));
+            let coord = Arc::new(DesktopSessionCoordinator::with_components(
+                Arc::new(DesktopAuthStateStore::new(tmp.path().join("auth-byos02-b"))),
+                rt,
+                Arc::new(SseStreamRegistry::new()),
+                Arc::new(InFlightFetchRegistry::new()),
+                Arc::new(QuickDraftStore::new()),
+            ));
+
+            let fp_a = compute_issuer_fingerprint("http://127.0.0.1:3000", "byos02-part-a");
+            let fp_b = compute_issuer_fingerprint("http://127.0.0.1:3000", "byos02-part-b");
+            coord
+                .complete_native_sign_in(
+                    PartitionedCredentialBundle {
+                        issuer_fingerprint: fp_a.clone(),
+                        tenant_id: "tenant_a".to_string(),
+                        actor_id: "actor_a".to_string(),
+                        principal_summary: "a@local".to_string(),
+                        bearer_assertion: "bearer_a1".to_string(),
+                        policy_epoch: 1,
+                        control_epoch: 1,
+                    },
+                    &data_dir,
+                )
+                .expect("part A gen1");
+            coord.runtime().shutdown();
+
+            // Thread A re-logs into Partition A -> parks at spawn #1 barrier (`instance_before = k`)
+            let c_a = Arc::clone(&coord);
+            let d_a = data_dir.clone();
+            let fp_a_c = fp_a.clone();
+            let t_a = thread::spawn(move || {
+                c_a.complete_native_sign_in(
+                    PartitionedCredentialBundle {
+                        issuer_fingerprint: fp_a_c,
+                        tenant_id: "tenant_a".to_string(),
+                        actor_id: "actor_a".to_string(),
+                        principal_summary: "a@local".to_string(),
+                        bearer_assertion: "bearer_a2".to_string(),
+                        policy_epoch: 2,
+                        control_epoch: 2,
+                    },
+                    &d_a,
+                )
+            });
+            old_entered_rx
+                .recv_timeout(Duration::from_secs(3))
+                .expect("part A spawn parked");
+
+            // Revoke Partition A -> increments `runtime_instance_id` to `k + 1`!
+            let rev = coord
+                .execute_native_revoke(&NativeAuthSheetRequest {
+                    issuer_fingerprint: fp_a,
+                    mode: Some("revoke".to_string()),
+                    tenant_id: None,
+                    actor_id: None,
+                    target_control_epoch: Some(3),
+                    reason_code: Some("revoke_part_a".to_string()),
+                })
+                .expect("revoke part A");
+            assert!(rev.locked && rev.pending_revoke_locked);
+
+            // IMMEDIATELY log into fresh Partition B on SAME `data_dir` BEFORE old spawn A releases!
+            let view_b = coord
+                .complete_native_sign_in(
+                    PartitionedCredentialBundle {
+                        issuer_fingerprint: fp_b,
+                        tenant_id: "tenant_b".to_string(),
+                        actor_id: "actor_b".to_string(),
+                        principal_summary: "b@local".to_string(),
+                        bearer_assertion: "bearer_b1".to_string(),
+                        policy_epoch: 1,
+                        control_epoch: 1,
+                    },
+                    &data_dir,
+                )
+                .expect("S2-15: new login on new instance_before must independently launch child B");
+            assert!(view_b.authenticated && !view_b.locked);
+            assert_eq!(view_b.api_base_url.as_deref(), Some(url_b.as_str()));
+            assert_eq!(spawn_idx.load(Ordering::SeqCst), 3);
+
+            // Release stale spawn A -> MUST fail closed, reap child A, and keep Partition B healthy!
+            let _ = old_rel_tx.send(());
+            let err_a = t_a
+                .join()
+                .expect("join part A")
+                .expect_err("stale part A spawn must fail");
+            assert_eq!(err_a.code, "SESSION_REVOKED_OR_LOCKED");
+
+            let pids = tracked_pids.lock().expect("pids").clone();
+            assert_eq!(pids.len(), 3);
+            let (old_pid, old_gc) = pids[1];
+            let (live_pid, live_gc) = pids[2];
+            assert!(wait_os_pid_dead(old_pid, Duration::from_secs(2)));
+            assert!(wait_os_pid_dead(old_gc, Duration::from_secs(2)));
+            assert!(is_os_pid_alive(live_pid), "Partition B managed child must stay alive");
+            let (live_creds, _) = coord
+                .require_authenticated_credentials()
+                .expect("Partition B remains authenticated after stale spawn A exits");
+            assert_eq!(live_creds.api_base_url, url_b);
+
+            coord.handle_app_exit();
+            assert!(wait_os_pid_dead(live_pid, Duration::from_secs(2)));
+            assert!(wait_os_pid_dead(live_gc, Duration::from_secs(2)));
+            stop.store(true, Ordering::SeqCst);
+            srv_a.join().expect("join srv A");
+            srv_b.join().expect("join srv B");
+        }
+    }
+
+    #[test]
+    fn test_r2_bugbot_5110856942_barrier_keychain_holds_session_lock_and_serializes_cross_partition_auto_auth()
+    {
+        use crate::auth_state::{InMemoryPartitionedKeychain, PartitionedKeychainStore};
+        use std::sync::TryLockError;
+
+        struct BarrierKeychain {
+            inner: InMemoryPartitionedKeychain,
+            block_target_fp: String,
+            entered_tx: Mutex<Option<mpsc::Sender<()>>>,
+            release_rx: Mutex<Option<mpsc::Receiver<()>>>,
+            cross_partition_fp: String,
+            cross_get_hit_tx: Mutex<Option<mpsc::Sender<()>>>,
+        }
+
+        impl PartitionedKeychainStore for BarrierKeychain {
+            fn put_bundle(&self, bundle: PartitionedCredentialBundle) -> Result<(), SecurityError> {
+                if bundle.issuer_fingerprint == self.block_target_fp {
+                    if let Some(tx) = self.entered_tx.lock().expect("entered_tx").take() {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = self.release_rx.lock().expect("release_rx").take() {
+                        let _ = rx.recv_timeout(Duration::from_secs(5));
+                    }
+                }
+                self.inner.put_bundle(bundle)
+            }
+
+            fn get_bundle(
+                &self,
+                issuer_fingerprint: &str,
+            ) -> Result<Option<PartitionedCredentialBundle>, SecurityError> {
+                if issuer_fingerprint == self.cross_partition_fp {
+                    if let Some(tx) = self.cross_get_hit_tx.lock().expect("cross_hit_tx").take() {
+                        let _ = tx.send(());
+                    }
+                }
+                self.inner.get_bundle(issuer_fingerprint)
+            }
+
+            fn delete_bundle(&self, issuer_fingerprint: &str) -> Result<bool, SecurityError> {
+                self.inner.delete_bundle(issuer_fingerprint)
+            }
+
+            fn has_bundle(&self, issuer_fingerprint: &str) -> Result<bool, SecurityError> {
+                self.inner.has_bundle(issuer_fingerprint)
+            }
+        }
+
+        let tmp = TempDir::new().expect("tempdir");
+        let data_dir = tmp.path().join("plane1-runtime");
+        let ok_resp = {
+            let body = r#"{"ok":true,"executionMode":"byos_internal_self_use"}"#;
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            )
+            .into_bytes()
+        };
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind r2_barrier_kc");
+        let port = listener.local_addr().expect("addr").port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_c = Arc::clone(&stop);
+        let ok_c = ok_resp.clone();
+        let srv = thread::spawn(move || {
+            let _ = listener.set_nonblocking(true);
+            while !stop_c.load(Ordering::SeqCst) {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let _ = read_http_request_head(&mut stream);
+                    write_http_and_close(&mut stream, &ok_c);
+                } else {
+                    thread::sleep(Duration::from_millis(10));
+                }
+            }
+        });
+
+        let default_fp = compute_issuer_fingerprint("http://127.0.0.1:3000", "desktop-default-local");
+        let other_fp = compute_issuer_fingerprint("http://127.0.0.1:3000", "r2-cross-partition-b");
+        assert_ne!(default_fp, other_fp);
+
+        let (entered_tx, entered_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let (cross_hit_tx, cross_hit_rx) = mpsc::channel::<()>();
+
+        let barrier_kc = BarrierKeychain {
+            inner: InMemoryPartitionedKeychain::new(),
+            block_target_fp: other_fp.clone(),
+            entered_tx: Mutex::new(Some(entered_tx)),
+            release_rx: Mutex::new(Some(release_rx)),
+            cross_partition_fp: default_fp.clone(),
+            cross_get_hit_tx: Mutex::new(Some(cross_hit_tx)),
+        };
+        let auth_store = Arc::new(DesktopAuthStateStore::with_keychain(
+            tmp.path().join("auth-r2-barrier-kc"),
+            Box::new(barrier_kc),
+        ));
+        let coord = Arc::new(DesktopSessionCoordinator::with_components(
+            auth_store,
+            Arc::new(Plane1RuntimeManager::new()),
+            Arc::new(SseStreamRegistry::new()),
+            Arc::new(InFlightFetchRegistry::new()),
+            Arc::new(QuickDraftStore::new()),
+        ));
+
+        coord
+            .runtime()
+            .ensure_external_started(
+                &format!("http://127.0.0.1:{}", port),
+                "p1tok_r2_barrier_kc_0000000000000000",
+                Some("p1hcsec_r2_barrier_kc_11111111111111111"),
+            )
+            .expect("attach external");
+
+        // Seed default_fp as auto-auth eligible (Clean(1) + Keychain bundle) on a DIFFERENT partition
+        // from `other_fp` so only continuous `self.session` lock can serialize cross-partition auto-auth!
+        coord
+            .auth_store()
+            .keychain()
+            .put_bundle(PartitionedCredentialBundle {
+                issuer_fingerprint: default_fp.clone(),
+                tenant_id: "tenant_default_auto".to_string(),
+                actor_id: "actor_default_auto".to_string(),
+                principal_summary: "auto@local".to_string(),
+                bearer_assertion: "bearer_default_auto".to_string(),
+                policy_epoch: 1,
+                control_epoch: 1,
+            })
+            .expect("seed default_fp bundle");
+        coord
+            .auth_store()
+            .mark_session_active_dirty(&default_fp, 1, 100)
+            .expect("dirty default_fp");
+        coord
+            .auth_store()
+            .mark_clean_exit(&default_fp, 1, 200)
+            .expect("clean default_fp");
+
+        // Launch complete_native_sign_in for `other_fp` -> pauses at BarrierKeychain::put_bundle!
+        let c_sign = Arc::clone(&coord);
+        let d_sign = data_dir.clone();
+        let other_fp_c = other_fp.clone();
+        let t_sign = thread::spawn(move || {
+            c_sign.complete_native_sign_in(
+                PartitionedCredentialBundle {
+                    issuer_fingerprint: other_fp_c,
+                    tenant_id: "tenant_other_b".to_string(),
+                    actor_id: "actor_other_b".to_string(),
+                    principal_summary: "other-b@local".to_string(),
+                    bearer_assertion: "bearer_other_b".to_string(),
+                    policy_epoch: 2,
+                    control_epoch: 3,
+                },
+                &d_sign,
+            )
+        });
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("complete_native_sign_in reached BarrierKeychain::put_bundle");
+
+        // 1. Direct deterministic mutation-kill assertion: `self.session` MUST be held continuously!
+        assert!(
+            matches!(coord.session.try_lock(), Err(TryLockError::WouldBlock)),
+            "Bugbot #5110856942 violation: self.session lock MUST stay held across put_bundle"
+        );
+
+        // 2. Concurrent cross-partition `get_session_state` MUST block waiting on `self.session`
+        //    and MUST NOT read `default_fp` or complete while `put_bundle` is paused at the barrier!
+        let (auto_started_tx, auto_started_rx) = mpsc::channel::<()>();
+        let (auto_done_tx, auto_done_rx) = mpsc::channel::<Result<SanitizedSessionView, SecurityError>>();
+        let c_auto = Arc::clone(&coord);
+        let d_auto = data_dir.clone();
+        let t_auto = thread::spawn(move || {
+            let _ = auto_started_tx.send(());
+            let res = c_auto.get_session_state(&d_auto);
+            let _ = auto_done_tx.send(res);
+        });
+        auto_started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("cross-partition get_session_state thread started");
+        assert!(
+            auto_done_rx.recv_timeout(Duration::from_millis(120)).is_err(),
+            "Bugbot #5110856942 violation: cross-partition get_session_state MUST remain blocked until put_bundle releases self.session"
+        );
+        assert!(
+            cross_hit_rx.try_recv().is_err(),
+            "cross-partition auto-auth must NOT access default_fp Keychain while sign-in holds self.session"
+        );
+        assert!(matches!(coord.session.try_lock(), Err(TryLockError::WouldBlock)));
+
+        // 3. Release `put_bundle` barrier -> sign-in atomically registers `other_fp` & completes,
+        //    and serialized `get_session_state` observes `other_fp` (NEVER activating `default_fp`)!
+        let _ = release_tx.send(());
+        let view_b = t_sign
+            .join()
+            .expect("join sign-in")
+            .expect("complete_native_sign_in on other_fp must succeed");
+        assert!(view_b.authenticated && !view_b.locked);
+        assert_eq!(view_b.issuer_fingerprint.as_deref(), Some(other_fp.as_str()));
+
+        let auto_view = auto_done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("serialized get_session_state completed after sign-in released lock")
+            .expect("serialized get_session_state returned valid view");
+        t_auto.join().expect("join auto thread");
+        assert_eq!(
+            auto_view.issuer_fingerprint.as_deref(),
+            Some(other_fp.as_str()),
+            "serialized get_session_state must observe committed other_fp instead of activating default_fp"
+        );
+        assert!(
+            cross_hit_rx.try_recv().is_err(),
+            "default_fp auto-auth must never have run after other_fp atomically claimed session"
+        );
+        assert_eq!(
+            coord.auth_store().inspect_clean_exit_marker(&default_fp).expect("marker").0,
+            CleanExitInspectStatus::Clean,
+            "default_fp Clean marker must remain untouched"
+        );
+        {
+            let g = coord.session.lock().expect("lock");
+            assert!(g.authenticated && !g.locked);
+            assert_eq!(g.active_issuer_fingerprint.as_deref(), Some(other_fp.as_str()));
+            assert_eq!(g.startup_in_progress_generation, None);
+            assert_eq!(g.active_tenant_id.as_deref(), Some("tenant_other_b"));
+            assert_eq!(g.active_actor_id.as_deref(), Some("actor_other_b"));
+        }
+
+        stop.store(true, Ordering::SeqCst);
+        srv.join().expect("join srv r2_barrier_kc");
     }
 }

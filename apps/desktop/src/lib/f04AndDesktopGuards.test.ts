@@ -24,9 +24,11 @@ import {
 import {
   AUTHENTICATING_MAX_POLLS,
   AUTHENTICATING_POLL_DELAY_MS,
+  MANAGED_BOOT_AUTHENTICATING_MAX_POLLS,
   canTriggerRuntimeBootstrapRetry,
   classifyDesktopSessionView,
   classifyNativeRevokeError,
+  resolveAuthenticatingMaxPolls,
   startDesktopSessionBootPoll,
 } from './desktopSessionUi';
 import {
@@ -1082,6 +1084,176 @@ describe('R0-04b & Item 102 C5/C6: Persistent BYOS top bar, narrow-window re-log
       expect(classifyDesktopSessionView(authenticatingView, 170, 170).kind).toBe(
         'terminal_unauthenticated',
       );
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('E-R5-06 (PR-1b · S2-03 + S2-R2-04): locks managed boot 170x120ms (>=20s) budget, converges slow StrictMode double-mount, and fails closed on 171st poll', async () => {
+    expect(MANAGED_BOOT_AUTHENTICATING_MAX_POLLS).toBe(170);
+    expect(
+      MANAGED_BOOT_AUTHENTICATING_MAX_POLLS * AUTHENTICATING_POLL_DELAY_MS,
+    ).toBeGreaterThanOrEqual(20_000);
+    expect(resolveAuthenticatingMaxPolls()).toBe(AUTHENTICATING_MAX_POLLS);
+    expect(resolveAuthenticatingMaxPolls({ managedBoot: true })).toBe(
+      MANAGED_BOOT_AUTHENTICATING_MAX_POLLS,
+    );
+    expect(resolveAuthenticatingMaxPolls({ managedBoot: true, maxPolls: 90 })).toBe(90);
+    expect(resolveAuthenticatingMaxPolls({ managedBoot: true, maxPolls: 0 })).toBe(
+      MANAGED_BOOT_AUTHENTICATING_MAX_POLLS,
+    );
+    expect(resolveAuthenticatingMaxPolls({ maxPolls: -5 })).toBe(AUTHENTICATING_MAX_POLLS);
+
+    const authenticatingView: SanitizedSessionView = {
+      connected: false,
+      runtime_connected: false,
+      authenticated: false,
+      locked: false,
+      lock_reason: 'BOOT_AUTH_IN_PROGRESS',
+      session_generation: 4,
+      issuer_fingerprint: 'd'.repeat(64),
+      principal_summary: null,
+      execution_mode: 'byos_internal_self_use',
+      transport_mode: 'tauri_ipc_zero_credential',
+      api_base_url: null,
+      browser_target_url: null,
+      runtime_pid: null,
+      allowed_origins: ['tauri://localhost'],
+      clean_exit_state: 'authenticating',
+      pending_revoke_locked: false,
+    };
+    const authedView: SanitizedSessionView = {
+      ...authenticatingView,
+      connected: true,
+      runtime_connected: true,
+      authenticated: true,
+      lock_reason: null,
+      principal_summary: 'operator@local',
+      api_base_url: 'http://127.0.0.1:19642',
+      clean_exit_state: 'dirty',
+    };
+
+    vi.useFakeTimers();
+    try {
+      // 1. React dev StrictMode double-mount with slow 16.2s managed daemon spawn (135 polls > 55-poll window):
+      //    Mount 1 (gen=1) initiates boot and is cancelled on StrictMode cleanup; Mount 2 (gen=2) polls
+      //    with `managedBoot: true` (170x120ms=20.4s) and converges cleanly on poll 136 while Mount 1's
+      //    late resolution is discarded (exactly 1 mount, 0 premature timeouts)!
+      let currentGen = 1;
+      let resolveMount1!: (v: SanitizedSessionView) => void;
+      const mount1Promise = new Promise<SanitizedSessionView>((resolve) => {
+        resolveMount1 = resolve;
+      });
+      let mountedCount = 0;
+      let mountedView: SanitizedSessionView | null = null;
+      const mount1Failures: string[] = [];
+
+      const ctrl1 = startDesktopSessionBootPoll({
+        expectedGeneration: 1,
+        getCurrentGeneration: () => currentGen,
+        fetchSessionState: () => mount1Promise,
+        normalizeError: normalizeSecurityError,
+        onIssuerFingerprint: () => {},
+        onLoadingChange: () => {},
+        onAuthenticated: (v) => {
+          mountedCount += 1;
+          mountedView = v;
+        },
+        onTerminalFailure: (m) => mount1Failures.push(m),
+        managedBoot: true,
+      });
+
+      // StrictMode unmounts effect #1 and immediately mounts effect #2 with incremented generation
+      ctrl1.cancel();
+      currentGen = 2;
+
+      let mount2Calls = 0;
+      const mount2Failures: string[] = [];
+      let mount2Loading = true;
+      const ctrl2 = startDesktopSessionBootPoll({
+        expectedGeneration: 2,
+        getCurrentGeneration: () => currentGen,
+        fetchSessionState: async () => {
+          mount2Calls += 1;
+          return mount2Calls <= 135 ? authenticatingView : authedView;
+        },
+        normalizeError: normalizeSecurityError,
+        onIssuerFingerprint: () => {},
+        onLoadingChange: (l) => {
+          mount2Loading = l;
+        },
+        onAuthenticated: (v) => {
+          mountedCount += 1;
+          mountedView = v;
+        },
+        onTerminalFailure: (m) => mount2Failures.push(m),
+        managedBoot: true,
+      });
+
+      await vi.advanceTimersByTimeAsync(0);
+      expect(mount2Calls).toBe(1);
+      for (let i = 0; i < 134; i += 1) {
+        await vi.advanceTimersByTimeAsync(AUTHENTICATING_POLL_DELAY_MS);
+      }
+      expect(mount2Calls).toBe(135);
+      expect(mountedCount).toBe(0);
+      expect(mount2Failures).toEqual([]);
+      expect(mount2Loading).toBe(true);
+
+      // Slow spawn finishes on Mount 1 promise right before poll 136 -> Mount 1 MUST be discarded,
+      // and Mount 2's 136th poll converges cleanly!
+      resolveMount1(authedView);
+      await vi.advanceTimersByTimeAsync(AUTHENTICATING_POLL_DELAY_MS);
+      expect(mount2Calls).toBe(136);
+      expect(mountedCount).toBe(1);
+      expect(mountedView).toEqual(authedView);
+      expect(mount1Failures).toEqual([]);
+      expect(mount2Failures).toEqual([]);
+      expect(mount2Loading).toBe(false);
+      ctrl2.cancel();
+
+      // 2. Managed boot ceiling Fail-Closed: 170 authenticating retries -> 171st terminates cleanly!
+      let calls171 = 0;
+      let mounted171 = false;
+      const failures171: string[] = [];
+      let loading171 = true;
+      const ctrl171 = startDesktopSessionBootPoll({
+        expectedGeneration: 3,
+        getCurrentGeneration: () => 3,
+        fetchSessionState: async () => {
+          calls171 += 1;
+          return authenticatingView;
+        },
+        normalizeError: normalizeSecurityError,
+        onIssuerFingerprint: () => {},
+        onLoadingChange: (l) => {
+          loading171 = l;
+        },
+        onAuthenticated: () => {
+          mounted171 = true;
+        },
+        onTerminalFailure: (m) => failures171.push(m),
+        maxPolls: MANAGED_BOOT_AUTHENTICATING_MAX_POLLS,
+      });
+
+      await vi.advanceTimersByTimeAsync(0);
+      for (let i = 0; i < MANAGED_BOOT_AUTHENTICATING_MAX_POLLS - 1; i += 1) {
+        await vi.advanceTimersByTimeAsync(AUTHENTICATING_POLL_DELAY_MS);
+      }
+      expect(calls171).toBe(170);
+      expect(failures171).toEqual([]);
+      expect(mounted171).toBe(false);
+
+      await vi.advanceTimersByTimeAsync(AUTHENTICATING_POLL_DELAY_MS);
+      expect(calls171).toBe(171);
+      expect(mounted171).toBe(false);
+      expect(loading171).toBe(false);
+      expect(failures171).toHaveLength(1);
+      expect(failures171[0]).toContain('UNAUTHENTICATED');
+
+      await vi.advanceTimersByTimeAsync(AUTHENTICATING_POLL_DELAY_MS * 5);
+      expect(calls171).toBe(171);
+      ctrl171.cancel();
     } finally {
       vi.useRealTimers();
     }

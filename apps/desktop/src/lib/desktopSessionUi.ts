@@ -6,6 +6,22 @@ export const AUTHENTICATING_POLL_DELAY_MS = 120;
  * avoiding premature timeouts during legitimate slow startup or re-login handshakes.
  */
 export const AUTHENTICATING_MAX_POLLS = 55;
+/**
+ * PR-1b (S2-03 + S2-R2-04①): Cold-start managed Plane 1 daemon spawn polling budget:
+ * 170 × 120ms = 20400ms (> STARTUP_TIMEOUT_SECS(15s) + HEALTH_PROBE_TIMEOUT_MS(3s) = 18s),
+ * covering React dev StrictMode double-mount slow managed boot without premature timeout.
+ */
+export const MANAGED_BOOT_AUTHENTICATING_MAX_POLLS = 170;
+
+export function resolveAuthenticatingMaxPolls(options?: {
+  managedBoot?: boolean;
+  maxPolls?: number;
+}): number {
+  if (typeof options?.maxPolls === 'number' && Number.isInteger(options.maxPolls) && options.maxPolls > 0) {
+    return options.maxPolls;
+  }
+  return options?.managedBoot ? MANAGED_BOOT_AUTHENTICATING_MAX_POLLS : AUTHENTICATING_MAX_POLLS;
+}
 
 export interface RuntimeBootstrapRetryGuardState {
   plane1Loading: boolean;
@@ -148,12 +164,16 @@ export function startDesktopSessionBootPoll(options: {
   onLoadingChange: (loading: boolean) => void;
   onAuthenticated: (view: SanitizedSessionView) => void;
   onTerminalFailure: (message: string) => void;
+  managedBoot?: boolean;
   maxPolls?: number;
   pollDelayMs?: number;
   setTimer?: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>;
   clearTimer?: (handle: ReturnType<typeof setTimeout>) => void;
 }): DesktopSessionBootPollController {
-  const maxPolls = options.maxPolls ?? AUTHENTICATING_MAX_POLLS;
+  const maxPolls = resolveAuthenticatingMaxPolls({
+    managedBoot: options.managedBoot,
+    maxPolls: options.maxPolls,
+  });
   const pollDelayMs = options.pollDelayMs ?? AUTHENTICATING_POLL_DELAY_MS;
   const setTimer = options.setTimer ?? globalThis.setTimeout.bind(globalThis);
   const clearTimer = options.clearTimer ?? globalThis.clearTimeout.bind(globalThis);
