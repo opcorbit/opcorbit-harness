@@ -511,13 +511,21 @@ describe('Native Tauri 2 __TAURI_INTERNALS__ WebView bridge & fail-closed gate t
     expect(tauriProbe.reachable).toBe(false);
     expect(fetchSpy).not.toHaveBeenCalled();
 
-    // P2-04: normalizeSecurityError redacts Bearer & internal token prefixes
+    // P2-04: normalizeSecurityError redacts Bearer/token prefixes on structured errors AND
+    // converges unknown raw errors to a fixed sanitized code (zero dynamic fragment reflection!)
     const redacted = normalizeSecurityError({
       code: 'IPC_ERR',
       message: 'Failed with Bearer secret_jwt_123 and p1tok_abc999',
     });
     expect(redacted.message).not.toContain('secret_jwt_123');
     expect(redacted.message).not.toContain('p1tok_abc999');
+
+    const unknownNormalized = normalizeSecurityError(
+      new Error('RAW_UNTRUSTED_STACK_DETAIL_XYZ'),
+    );
+    expect(unknownNormalized.code).toBe('UNEXPECTED_RUNTIME_ERROR');
+    expect(unknownNormalized.message).toBe('UNEXPECTED_RUNTIME_ERROR');
+    expect(unknownNormalized.message).not.toContain('RAW_UNTRUSTED_STACK_DETAIL_XYZ');
 
     await expect(
       submitQuickDraft({ draftClientId: 'draft_001', bodyText: 'cross-window test' }),

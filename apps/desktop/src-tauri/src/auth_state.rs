@@ -78,24 +78,41 @@ fn sanitize_identifier(raw: &str, code: &'static str) -> Result<String, Security
     Ok(trimmed.to_string())
 }
 
-fn sanitize_reason_code(raw: &str) -> String {
-    let cleaned: String = raw
-        .trim()
-        .chars()
-        .take(64)
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
-                c.to_ascii_lowercase()
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    if cleaned.is_empty() {
-        "user_revoke".to_string()
-    } else {
-        cleaned
+/// Finite allowlisted revoke reason codes (P2-04: zero raw caller text persisted).
+pub const ALLOWED_REVOKE_REASON_CODES: &[&str] = &[
+    "user_stop_or_plan_only",
+    "emergency_revoke",
+    "session_expired",
+    "policy_revoked",
+    "operator_sign_out",
+    "other_revoke",
+];
+
+fn normalize_revoke_reason_code(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "user_stop_or_plan_only" => "user_stop_or_plan_only",
+        "emergency_revoke" => "emergency_revoke",
+        "session_expired" => "session_expired",
+        "policy_revoked" => "policy_revoked",
+        "operator_sign_out" => "operator_sign_out",
+        _ => "other_revoke",
     }
+}
+
+fn validate_safe_receipt_id(raw: &str) -> Result<&str, SecurityError> {
+    let trimmed = raw.trim();
+    if trimmed.len() < 6
+        || trimmed.len() > 128
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    {
+        return Err(SecurityError::new(
+            "INVALID_RECEIPT_ID",
+            "Server revoke/epoch-check receipt_id failed safe format validation",
+        ));
+    }
+    Ok(trimmed)
 }
 
 /// Partitioned Keychain service/account coordinates for macOS Keychain ACL isolation.
@@ -677,10 +694,50 @@ impl DesktopAuthStateStore {
         self.mark_session_active_dirty_unlocked(&fp, session_generation, now_ms)
     }
 
-    /// Flips `clean_exit_marker` to `Clean` ONLY when:
+    /// Atomically coordinates storing Keychain credentials and writing `clean_exit_marker = Dirty`
+    /// under the partition mutex, strictly failing closed if a `pending_revoke.json` lock exists
+    /// (P1-06 / Bugbot #5108749393).
+    pub fn store_credentials_and_mark_dirty(
+        &self,
+        bundle: PartitionedCredentialBundle,
+        session_generation: u64,
+        now_ms: u64,
+    ) -> Result<CleanExitMarkerRecord, SecurityError> {
+        let fp = validate_issuer_fingerprint(&bundle.issuer_fingerprint)?;
+        if session_generation == 0 {
+            return Err(SecurityError::new(
+                "INVALID_SESSION_GENERATION",
+                "session_generation must be >= 1",
+            ));
+        }
+        let pmutex = self.partition_mutex(&fp)?;
+        let _guard = pmutex.lock().map_err(|_| {
+            SecurityError::new("PARTITION_LOCK_POISONED", "Partition state mutex poisoned")
+        })?;
+
+        match self.inspect_pending_revoke_lock_unlocked(&fp) {
+            Ok(Some(_)) => {
+                return Err(SecurityError::new(
+                    "PENDING_REVOKE_LOCK_ACTIVE",
+                    "Cannot complete sign-in while pending_revoke.json lock is active",
+                ));
+            }
+            Err(corrupt) => return Err(corrupt),
+            Ok(None) => {}
+        }
+
+        let (_, existing_marker) = self.inspect_clean_exit_marker_unlocked(&fp)?;
+        let existing_gen = existing_marker.map(|m| m.session_generation).unwrap_or(0);
+        let effective_gen = session_generation.max(existing_gen.saturating_add(1));
+
+        self.keychain.put_bundle(bundle)?;
+        self.mark_session_active_dirty_unlocked(&fp, effective_gen, now_ms)
+    }
+
+    /// Flips `clean_exit_marker` to `Clean` ONLY when (P1-06):
     /// 1. No `pending_revoke.json` lock is active or corrupted; AND
-    /// 2. If a `Dirty` marker exists, `expected_session_generation` MUST match its active `session_generation`
-    ///    (prevents stale-generation late exit from erroneously flipping a newer session to `Clean`).
+    /// 2. Disk currently holds `Dirty(expected_session_generation)` (or idempotently `Clean(expected_session_generation)`).
+    ///    Refuses `Missing`, `Corrupted`, or any mismatched generation.
     pub fn mark_clean_exit(
         &self,
         issuer_fingerprint: &str,
@@ -711,14 +768,35 @@ impl DesktopAuthStateStore {
         }
 
         let (current_status, current_marker) = self.inspect_clean_exit_marker_unlocked(&fp)?;
-        if current_status == CleanExitInspectStatus::Dirty {
-            if let Some(existing) = current_marker {
+        match (current_status, current_marker) {
+            (CleanExitInspectStatus::Dirty, Some(existing)) => {
                 if existing.session_generation != expected_session_generation {
                     return Err(SecurityError::new(
                         "STALE_SESSION_GENERATION_EXIT",
                         "Session generation does not match active dirty marker owner",
                     ));
                 }
+            }
+            (CleanExitInspectStatus::Clean, Some(existing)) => {
+                if existing.session_generation == expected_session_generation {
+                    return Ok(existing);
+                }
+                return Err(SecurityError::new(
+                    "STALE_SESSION_GENERATION_EXIT",
+                    "Session generation does not match persisted clean marker owner",
+                ));
+            }
+            (CleanExitInspectStatus::Missing, _) => {
+                return Err(SecurityError::new(
+                    "CLEAN_EXIT_MARKER_MISSING",
+                    "Cannot mark clean exit without an active dirty session marker",
+                ));
+            }
+            _ => {
+                return Err(SecurityError::new(
+                    "CLEAN_EXIT_MARKER_CORRUPTED",
+                    "Cannot mark clean exit over corrupted clean_exit_marker",
+                ));
             }
         }
 
@@ -738,13 +816,12 @@ impl DesktopAuthStateStore {
     // 6-Breakpoint Revocation Write-Lock State Machine (`pending_revoke.json`)
     // -------------------------------------------------------------------------
 
-    /// Breakpoint 1 (Serialized & Idempotent):
-    /// - Writes `clean_exit_marker = Dirty` and atomically persists `pending_revoke.json` (`0600`)
-    ///   BEFORE clearing UI or deleting Keychain credentials.
-    /// - If an active lock already exists in this partition:
-    ///   - Matching `(tenant_id, actor_id)` -> idempotent recovery: preserves `revoke_operation_id`,
-    ///     NEVER regresses `phase`, NEVER lowers `target_control_epoch` (`max`), preserves `credentials_wiped`.
-    ///   - Conflicting `(tenant_id, actor_id)` -> rejects `REVOKE_LOCK_CONFLICT` without mutating existing lock.
+    /// Breakpoint 1 (Serialized, Conflict-First & Idempotent — P1-06 / Bugbot #5108749424):
+    /// - Checks existing `pending_revoke.json` conflict BEFORE mutating `clean_exit_marker.json`!
+    /// - Preserves monotonic `session_generation` (`max(existing, incoming)`).
+    /// - Matching `(tenant_id, actor_id)` -> idempotent recovery: preserves `revoke_operation_id`,
+    ///   NEVER regresses `phase`, NEVER lowers `target_control_epoch` (`max`), preserves `credentials_wiped`.
+    /// - Conflicting `(tenant_id, actor_id)` -> rejects `REVOKE_LOCK_CONFLICT` with zero disk mutation.
     #[allow(clippy::too_many_arguments)]
     pub fn begin_revoke_persist_lock(
         &self,
@@ -765,23 +842,31 @@ impl DesktopAuthStateStore {
         }
         let tenant = sanitize_identifier(tenant_id, "INVALID_REVOKE_CONTEXT")?;
         let actor = sanitize_identifier(actor_id, "INVALID_REVOKE_CONTEXT")?;
-        let reason_code = sanitize_reason_code(reason);
+        let reason_code = normalize_revoke_reason_code(reason).to_string();
 
         let pmutex = self.partition_mutex(&fp)?;
         let _guard = pmutex.lock().map_err(|_| {
             SecurityError::new("PARTITION_LOCK_POISONED", "Partition state mutex poisoned")
         })?;
 
-        self.mark_session_active_dirty_unlocked(&fp, session_generation.max(1), now_ms)?;
         let lock_path = self.pending_revoke_path(&fp)?;
-
-        if let Some(mut existing) = self.inspect_pending_revoke_lock_unlocked(&fp)? {
+        // Bugbot #5108749424: Check existing lock conflict BEFORE touching clean_exit_marker!
+        let existing_lock = self.inspect_pending_revoke_lock_unlocked(&fp)?;
+        if let Some(ref existing) = existing_lock {
             if existing.tenant_id != tenant || existing.actor_id != actor {
                 return Err(SecurityError::new(
                     "REVOKE_LOCK_CONFLICT",
                     "Existing active revoke lock belongs to a different tenant/actor scope",
                 ));
             }
+        }
+
+        let (_, existing_marker) = self.inspect_clean_exit_marker_unlocked(&fp)?;
+        let existing_gen = existing_marker.map(|m| m.session_generation).unwrap_or(0);
+        let monotonic_gen = session_generation.max(existing_gen).max(1);
+        self.mark_session_active_dirty_unlocked(&fp, monotonic_gen, now_ms)?;
+
+        if let Some(mut existing) = existing_lock {
             existing.target_control_epoch =
                 existing.target_control_epoch.max(target_control_epoch);
             existing.updated_at_ms = now_ms;
@@ -812,17 +897,24 @@ impl DesktopAuthStateStore {
         Ok(lock)
     }
 
-    /// Breakpoint 2 -> 3 (Serialized & Monotonic):
+    /// Breakpoint 2 -> 3 (Serialized, Operation-Bound & Monotonic — P1-06):
     /// Deletes Keychain slot for `issuer_fingerprint` ONLY, sets `credentials_wiped = true`,
     /// `old_bearer_retained = false`, and monotonically advances `LockPersisted -> CredentialsWiped`
     /// (NEVER regresses `PushRetryRequired` or `ReauthRequired`!).
     pub fn wipe_credentials_for_revoke(
         &self,
         issuer_fingerprint: &str,
-        expected_revoke_operation_id: Option<&str>,
+        expected_revoke_operation_id: &str,
         now_ms: u64,
     ) -> Result<PendingRevokeLock, SecurityError> {
         let fp = validate_issuer_fingerprint(issuer_fingerprint)?;
+        let expected_op = expected_revoke_operation_id.trim();
+        if expected_op.len() < 8 {
+            return Err(SecurityError::new(
+                "REVOKE_OPERATION_ID_MISMATCH",
+                "expected_revoke_operation_id is required",
+            ));
+        }
         let pmutex = self.partition_mutex(&fp)?;
         let _guard = pmutex.lock().map_err(|_| {
             SecurityError::new("PARTITION_LOCK_POISONED", "Partition state mutex poisoned")
@@ -837,13 +929,11 @@ impl DesktopAuthStateStore {
                 )
             })?;
 
-        if let Some(expected_op) = expected_revoke_operation_id {
-            if lock.revoke_operation_id != expected_op {
-                return Err(SecurityError::new(
-                    "REVOKE_OPERATION_ID_MISMATCH",
-                    "revoke_operation_id does not match active partition lock",
-                ));
-            }
+        if lock.revoke_operation_id != expected_op {
+            return Err(SecurityError::new(
+                "REVOKE_OPERATION_ID_MISMATCH",
+                "revoke_operation_id does not match active partition lock",
+            ));
         }
 
         let _ = self.keychain.delete_bundle(&fp)?;
@@ -859,17 +949,24 @@ impl DesktopAuthStateStore {
         Ok(lock)
     }
 
-    /// Breakpoint 4 & 5 (Serialized, Monotonic, Sanitized Diagnostics):
+    /// Breakpoint 4 & 5 (Serialized, Operation-Bound, Monotonic, Sanitized Diagnostics):
     /// Records non-success push outcome without persisting raw external detail strings.
     /// Ensures Keychain has ZERO residual old Bearer token.
     pub fn record_revoke_push_failure(
         &self,
         issuer_fingerprint: &str,
-        expected_revoke_operation_id: Option<&str>,
+        expected_revoke_operation_id: &str,
         outcome: RevokePushOutcome,
         now_ms: u64,
     ) -> Result<PendingRevokeLock, SecurityError> {
         let fp = validate_issuer_fingerprint(issuer_fingerprint)?;
+        let expected_op = expected_revoke_operation_id.trim();
+        if expected_op.len() < 8 {
+            return Err(SecurityError::new(
+                "REVOKE_OPERATION_ID_MISMATCH",
+                "expected_revoke_operation_id is required",
+            ));
+        }
         let pmutex = self.partition_mutex(&fp)?;
         let _guard = pmutex.lock().map_err(|_| {
             SecurityError::new("PARTITION_LOCK_POISONED", "Partition state mutex poisoned")
@@ -884,13 +981,11 @@ impl DesktopAuthStateStore {
                 )
             })?;
 
-        if let Some(expected_op) = expected_revoke_operation_id {
-            if lock.revoke_operation_id != expected_op {
-                return Err(SecurityError::new(
-                    "REVOKE_OPERATION_ID_MISMATCH",
-                    "revoke_operation_id does not match active partition lock",
-                ));
-            }
+        if lock.revoke_operation_id != expected_op {
+            return Err(SecurityError::new(
+                "REVOKE_OPERATION_ID_MISMATCH",
+                "revoke_operation_id does not match active partition lock",
+            ));
         }
 
         // Defensive guarantee: old bearer token must NEVER linger in Keychain once revoke started.
@@ -940,10 +1035,18 @@ impl DesktopAuthStateStore {
     pub fn try_unlock_revoke_lock(
         &self,
         target_issuer_fingerprint: &str,
+        expected_revoke_operation_id: &str,
         proof: &VerifiedRevokeProof,
     ) -> Result<(), SecurityError> {
         let target_fp = validate_issuer_fingerprint(target_issuer_fingerprint)?;
         let proof_fp = validate_issuer_fingerprint(&proof.issuer_fingerprint)?;
+        let expected_op = expected_revoke_operation_id.trim();
+        if expected_op.len() < 8 {
+            return Err(SecurityError::new(
+                "REVOKE_OPERATION_ID_MISMATCH",
+                "expected_revoke_operation_id is required",
+            ));
+        }
 
         let pmutex = self.partition_mutex(&target_fp)?;
         let _guard = pmutex.lock().map_err(|_| {
@@ -965,7 +1068,9 @@ impl DesktopAuthStateStore {
                 "Proof issuerFingerprint does not match target deployment partition",
             ));
         }
-        if proof.revoke_operation_id != lock.revoke_operation_id {
+        if lock.revoke_operation_id != expected_op
+            || proof.revoke_operation_id != lock.revoke_operation_id
+        {
             return Err(SecurityError::new(
                 "REVOKE_OPERATION_ID_MISMATCH",
                 "Proof revoke_operation_id does not match active partition lock",
@@ -998,11 +1103,27 @@ impl DesktopAuthStateStore {
                 ),
             ));
         }
-        if proof.receipt_id.trim().len() < 4 {
-            return Err(SecurityError::new(
-                "INVALID_RECEIPT_ID",
-                "Server revoke/epoch-check receipt_id must be non-empty",
-            ));
+        let receipt_id = validate_safe_receipt_id(&proof.receipt_id)?;
+        // P1-06: Explicit proof_kind dispatch verifying distinct server receipt contracts!
+        match proof.proof_kind {
+            RevokeProofKind::ServerRevokeReceipt => {
+                if !(receipt_id.starts_with("rcpt_server_revoke_")
+                    || receipt_id.starts_with("rcpt_revoke_"))
+                {
+                    return Err(SecurityError::new(
+                        "PROOF_KIND_RECEIPT_MISMATCH",
+                        "ServerRevokeReceipt requires a server revoke receipt_id prefix",
+                    ));
+                }
+            }
+            RevokeProofKind::EpochCheckReceipt => {
+                if !(receipt_id.starts_with("rcpt_epoch_") || receipt_id.starts_with("epoch_")) {
+                    return Err(SecurityError::new(
+                        "PROOF_KIND_RECEIPT_MISMATCH",
+                        "EpochCheckReceipt requires an epoch-check receipt_id prefix",
+                    ));
+                }
+            }
         }
         if proof.observed_control_epoch < lock.target_control_epoch {
             return Err(SecurityError::new(
@@ -1386,7 +1507,7 @@ mod tests {
                 .put_bundle(sample_bundle(&fp, "owner@alpha", "tok_secret_a"))
                 .expect("put bundle");
 
-            // 1. Missing marker -> fail-closed
+            // 1. Missing marker -> fail-closed AND cannot mark_clean_exit from Missing (P1-06)
             let missing = store
                 .evaluate_auto_auth_eligibility(&fp)
                 .expect("eval missing");
@@ -1398,9 +1519,20 @@ mod tests {
                     ..
                 }
             ));
+            assert_eq!(
+                store.mark_clean_exit(&fp, 1, 1_500).unwrap_err().code,
+                "CLEAN_EXIT_MARKER_MISSING"
+            );
 
-            // 2. Normal clean exit at generation 1 enables next startup auto-auth at generation 2
-            store.mark_clean_exit(&fp, 1, 2_000).expect("mark clean");
+            // 2. Active session writes Dirty(1), then normal clean exit flips Dirty(1) -> Clean(1)
+            store.mark_session_active_dirty(&fp, 1, 1_800).expect("mark dirty gen 1");
+            store.mark_clean_exit(&fp, 1, 2_000).expect("mark clean gen 1");
+            // Idempotent same-generation clean exit succeeds; different generation rejected!
+            store.mark_clean_exit(&fp, 1, 2_050).expect("idempotent clean gen 1");
+            assert_eq!(
+                store.mark_clean_exit(&fp, 2, 2_060).unwrap_err().code,
+                "STALE_SESSION_GENERATION_EXIT"
+            );
             assert_eq!(
                 store
                     .evaluate_auto_auth_eligibility(&fp)
@@ -1494,6 +1626,7 @@ mod tests {
             let tmp = TempDir::new().expect("tempdir");
             let store = DesktopAuthStateStore::new(tmp.path().to_path_buf());
             let fp = compute_issuer_fingerprint("http://127.0.0.1:3000", "deploy-revoked-exit");
+            store.mark_session_active_dirty(&fp, 1, 900).expect("initial dirty");
             store.mark_clean_exit(&fp, 1, 1_000).expect("initial clean");
             store
                 .begin_revoke_persist_lock(
@@ -1536,31 +1669,38 @@ mod tests {
                 .keychain()
                 .put_bundle(sample_bundle(&fp_b, "owner@beta", "tok_beta_intact"))
                 .expect("put B");
+            store.mark_session_active_dirty(&fp_a, 1, 900).expect("dirty A");
             store.mark_clean_exit(&fp_a, 1, 1_000).expect("clean A");
+            store.mark_session_active_dirty(&fp_b, 1, 900).expect("dirty B");
             store.mark_clean_exit(&fp_b, 1, 1_000).expect("clean B");
 
             // Guard: cannot wipe credentials before Breakpoint 1 lock is persisted
             assert_eq!(
                 store
-                    .wipe_credentials_for_revoke(&fp_a, None, 1_500)
+                    .wipe_credentials_for_revoke(&fp_a, "revop_nonexistent_1234", 1_500)
                     .unwrap_err()
                     .code,
                 "REVOKE_LOCK_NOT_PERSISTED"
             );
 
             // Breakpoint 1: persist pending_revoke.json BEFORE clearing UI / deleting Keychain
+            // P2-04: Arbitrary raw secret text in reason is coerced to finite allowlist `other_revoke`!
             let bp1 = store
                 .begin_revoke_persist_lock(
                     &fp_a,
                     "tenant_synth_001",
                     "owner_a",
                     5,
-                    "emergency_revoke",
-                    2,
+                    "Bearer_SECRET_RAW_REASON_DO_NOT_PERSIST",
+                    4,
                     2_000,
                 )
                 .expect("bp1 lock persisted");
             assert_eq!(bp1.phase, RevokeLockPhase::LockPersisted);
+            assert_eq!(bp1.reason_code, "other_revoke");
+            let raw_lock_disk = fs::read_to_string(store.pending_revoke_path(&fp_a).expect("path"))
+                .expect("read lock json");
+            assert!(!raw_lock_disk.contains("SECRET_RAW_REASON"));
             assert!(!bp1.credentials_wiped);
             assert!(store.keychain().has_bundle(&fp_a).expect("still present pre-wipe"));
 
@@ -1569,6 +1709,7 @@ mod tests {
                 store
                     .try_unlock_revoke_lock(
                         &fp_a,
+                        &bp1.revoke_operation_id,
                         &VerifiedRevokeProof {
                             revoke_operation_id: bp1.revoke_operation_id.clone(),
                             issuer_fingerprint: fp_a.clone(),
@@ -1578,7 +1719,7 @@ mod tests {
                             signature_verified: true,
                             server_http_status: 200,
                             observed_control_epoch: 5,
-                            receipt_id: "rcpt_too_early".to_string(),
+                            receipt_id: "rcpt_revoke_too_early".to_string(),
                             derived_locally: false,
                         },
                     )
@@ -1602,7 +1743,7 @@ mod tests {
 
             // Breakpoint 3: delete Keychain, crash BEFORE pushing /control/v1/revoke -> restart keeps lock & zero creds
             let bp3 = restarted_bp2
-                .wipe_credentials_for_revoke(&fp_a, Some(&bp1.revoke_operation_id), 3_000)
+                .wipe_credentials_for_revoke(&fp_a, &bp1.revoke_operation_id, 3_000)
                 .expect("bp3 wipe");
             assert_eq!(bp3.phase, RevokeLockPhase::CredentialsWiped);
             assert!(bp3.credentials_wiped);
@@ -1623,7 +1764,7 @@ mod tests {
             let bp4_timeout = restarted_bp3
                 .record_revoke_push_failure(
                     &fp_a,
-                    Some(&bp1.revoke_operation_id),
+                    &bp1.revoke_operation_id,
                     RevokePushOutcome::NetworkTimeout,
                     4_000,
                 )
@@ -1637,7 +1778,7 @@ mod tests {
             let bp4_5xx = restarted_bp3
                 .record_revoke_push_failure(
                     &fp_a,
-                    Some(&bp1.revoke_operation_id),
+                    &bp1.revoke_operation_id,
                     RevokePushOutcome::ServerError { status: 503 },
                     4_500,
                 )
@@ -1647,50 +1788,60 @@ mod tests {
 
             // Bugbot #5108560276: repeated wipe after PushRetryRequired MUST NOT regress phase!
             let repeat_wipe = restarted_bp3
-                .wipe_credentials_for_revoke(&fp_a, Some(&bp1.revoke_operation_id), 4_600)
+                .wipe_credentials_for_revoke(&fp_a, &bp1.revoke_operation_id, 4_600)
                 .expect("repeat wipe");
             assert_eq!(repeat_wipe.phase, RevokeLockPhase::PushRetryRequired);
             assert_eq!(repeat_wipe.last_attempt_status, Some(503));
 
-            // Breakpoint 5 (with pre-populated old credential slot!): 401/403 wipes old slot & moves to ReauthRequired
-            restarted_bp3
-                .keychain()
-                .put_bundle(sample_bundle(&fp_a, "owner@alpha", "tok_stale_residual"))
-                .expect("plant stale bearer slot");
-            assert!(restarted_bp3.keychain().has_bundle(&fp_a).expect("planted"));
-            let bp5_401 = restarted_bp3
-                .record_revoke_push_failure(
-                    &fp_a,
-                    Some(&bp1.revoke_operation_id),
-                    RevokePushOutcome::AuthRejected { status: 401 },
-                    5_000,
-                )
-                .expect("bp5 401");
-            assert_eq!(bp5_401.phase, RevokeLockPhase::ReauthRequired);
-            assert_eq!(bp5_401.last_attempt_status, Some(401));
-            assert!(!bp5_401.old_bearer_retained);
-            assert!(
-                !restarted_bp3.keychain().has_bundle(&fp_a).expect("wiped on 401"),
-                "Breakpoint 5 must confirm stale bearer slot is wiped"
-            );
+            // Breakpoint 5 (with pre-populated old credential slot!): BOTH 401 AND 403 wipe old slot & move to ReauthRequired!
+            for reject_status in [401u16, 403u16] {
+                restarted_bp3
+                    .keychain()
+                    .put_bundle(sample_bundle(&fp_a, "owner@alpha", "tok_stale_residual"))
+                    .expect("plant stale bearer slot");
+                assert!(restarted_bp3.keychain().has_bundle(&fp_a).expect("planted"));
+                let bp5 = restarted_bp3
+                    .record_revoke_push_failure(
+                        &fp_a,
+                        &bp1.revoke_operation_id,
+                        RevokePushOutcome::AuthRejected {
+                            status: reject_status,
+                        },
+                        5_000 + u64::from(reject_status),
+                    )
+                    .expect("bp5 auth rejected");
+                assert_eq!(bp5.phase, RevokeLockPhase::ReauthRequired);
+                assert_eq!(bp5.last_attempt_status, Some(reject_status));
+                assert!(!bp5.old_bearer_retained);
+                assert!(
+                    !restarted_bp3.keychain().has_bundle(&fp_a).expect("wiped"),
+                    "Breakpoint 5 ({}) must confirm stale bearer slot is wiped",
+                    reject_status
+                );
+            }
 
-            // Bugbot #5108560284: re-invoking begin_revoke_persist_lock with lower epoch MUST NOT regress phase or epoch!
+            // Bugbot #5108560284 + #5108749424:
+            // 1) Re-invoking begin_revoke_persist_lock with lower epoch AND lower session_generation MUST NOT regress phase, epoch, OR marker generation!
             let idempotent_retry = restarted_bp3
                 .begin_revoke_persist_lock(
                     &fp_a,
                     "tenant_synth_001",
                     "owner_a",
                     3, // lower than existing 5!
-                    "retry_revoke",
-                    3,
-                    5_100,
+                    "emergency_revoke",
+                    2, // lower than existing marker generation 4!
+                    5_500,
                 )
                 .expect("idempotent retry");
             assert_eq!(idempotent_retry.revoke_operation_id, bp1.revoke_operation_id);
             assert_eq!(idempotent_retry.phase, RevokeLockPhase::ReauthRequired);
             assert_eq!(idempotent_retry.target_control_epoch, 5);
+            let (_, marker_before_conflict) = restarted_bp3
+                .inspect_clean_exit_marker(&fp_a)
+                .expect("inspect marker");
+            assert_eq!(marker_before_conflict.as_ref().expect("marker").session_generation, 4);
 
-            // Conflicting tenant/actor cannot overwrite existing active lock!
+            // 2) Bugbot #5108749424: Conflicting tenant/actor MUST reject BEFORE touching clean_exit_marker!
             assert_eq!(
                 restarted_bp3
                     .begin_revoke_persist_lock(
@@ -1698,16 +1849,23 @@ mod tests {
                         "tenant_other",
                         "actor_other",
                         9,
-                        "conflict",
-                        3,
-                        5_150,
+                        "emergency_revoke",
+                        99,
+                        5_600,
                     )
                     .unwrap_err()
                     .code,
                 "REVOKE_LOCK_CONFLICT"
             );
+            let (_, marker_after_conflict) = restarted_bp3
+                .inspect_clean_exit_marker(&fp_a)
+                .expect("inspect marker after conflict");
+            assert_eq!(
+                marker_after_conflict, marker_before_conflict,
+                "Conflicting revoke lock attempt MUST NOT mutate clean_exit_marker.json"
+            );
 
-            // Breakpoint 6: All forged/mismatched/401/403/stale/unverified proofs MUST fail closed!
+            // Breakpoint 6: All forged/mismatched/401/403/stale/unverified/proof-kind-mismatch proofs MUST fail closed!
             let valid_epoch_proof = VerifiedRevokeProof {
                 revoke_operation_id: bp1.revoke_operation_id.clone(),
                 issuer_fingerprint: fp_a.clone(),
@@ -1726,6 +1884,7 @@ mod tests {
                 restarted_bp3
                     .try_unlock_revoke_lock(
                         &fp_a,
+                        &bp1.revoke_operation_id,
                         &VerifiedRevokeProof {
                             issuer_fingerprint: fp_b.clone(),
                             ..valid_epoch_proof.clone()
@@ -1740,6 +1899,7 @@ mod tests {
                 restarted_bp3
                     .try_unlock_revoke_lock(
                         &fp_a,
+                        &bp1.revoke_operation_id,
                         &VerifiedRevokeProof {
                             revoke_operation_id: "revop_wrong_operation_id".to_string(),
                             ..valid_epoch_proof.clone()
@@ -1754,6 +1914,7 @@ mod tests {
                 restarted_bp3
                     .try_unlock_revoke_lock(
                         &fp_a,
+                        &bp1.revoke_operation_id,
                         &VerifiedRevokeProof {
                             actor_id: "wrong_actor".to_string(),
                             ..valid_epoch_proof.clone()
@@ -1768,6 +1929,7 @@ mod tests {
                 restarted_bp3
                     .try_unlock_revoke_lock(
                         &fp_a,
+                        &bp1.revoke_operation_id,
                         &VerifiedRevokeProof {
                             derived_locally: true,
                             ..valid_epoch_proof.clone()
@@ -1782,6 +1944,7 @@ mod tests {
                 restarted_bp3
                     .try_unlock_revoke_lock(
                         &fp_a,
+                        &bp1.revoke_operation_id,
                         &VerifiedRevokeProof {
                             signature_verified: false,
                             ..valid_epoch_proof.clone()
@@ -1797,6 +1960,7 @@ mod tests {
                     restarted_bp3
                         .try_unlock_revoke_lock(
                             &fp_a,
+                            &bp1.revoke_operation_id,
                             &VerifiedRevokeProof {
                                 server_http_status: bad_status,
                                 ..valid_epoch_proof.clone()
@@ -1812,6 +1976,7 @@ mod tests {
                 restarted_bp3
                     .try_unlock_revoke_lock(
                         &fp_a,
+                        &bp1.revoke_operation_id,
                         &VerifiedRevokeProof {
                             observed_control_epoch: 4,
                             ..valid_epoch_proof.clone()
@@ -1821,10 +1986,26 @@ mod tests {
                     .code,
                 "INSUFFICIENT_CONTROL_EPOCH"
             );
+            // 6h) P1-06: proof_kind mismatch (EpochCheckReceipt supplied with ServerRevoke receipt prefix)
+            assert_eq!(
+                restarted_bp3
+                    .try_unlock_revoke_lock(
+                        &fp_a,
+                        &bp1.revoke_operation_id,
+                        &VerifiedRevokeProof {
+                            proof_kind: RevokeProofKind::EpochCheckReceipt,
+                            receipt_id: "rcpt_server_revoke_wrong_kind".to_string(),
+                            ..valid_epoch_proof.clone()
+                        },
+                    )
+                    .unwrap_err()
+                    .code,
+                "PROOF_KIND_RECEIPT_MISMATCH"
+            );
 
             // Positive unlock #1: Verified EpochCheckReceipt unlocks fp_a cleanly
             restarted_bp3
-                .try_unlock_revoke_lock(&fp_a, &valid_epoch_proof)
+                .try_unlock_revoke_lock(&fp_a, &bp1.revoke_operation_id, &valid_epoch_proof)
                 .expect("verified epoch-check proof unlocks fp_a");
             assert!(restarted_bp3
                 .inspect_pending_revoke_lock(&fp_a)
@@ -1838,19 +2019,20 @@ mod tests {
                     "tenant_synth_001",
                     "owner_a",
                     6,
-                    "server_revoke_positive",
+                    "emergency_revoke",
                     2,
                     6_000,
                 )
                 .expect("lock B");
             store
-                .wipe_credentials_for_revoke(&fp_b, Some(&lock_b.revoke_operation_id), 6_100)
+                .wipe_credentials_for_revoke(&fp_b, &lock_b.revoke_operation_id, 6_100)
                 .expect("wipe B");
             store
                 .try_unlock_revoke_lock(
                     &fp_b,
+                    &lock_b.revoke_operation_id,
                     &VerifiedRevokeProof {
-                        revoke_operation_id: lock_b.revoke_operation_id,
+                        revoke_operation_id: lock_b.revoke_operation_id.clone(),
                         issuer_fingerprint: fp_b.clone(),
                         tenant_id: "tenant_synth_001".to_string(),
                         actor_id: "owner_a".to_string(),

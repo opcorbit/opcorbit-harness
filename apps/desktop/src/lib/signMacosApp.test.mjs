@@ -1,6 +1,8 @@
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { describe, expect, it, vi } from 'vitest';
 import {
   E14_AD_HOC_STATUS,
@@ -14,8 +16,14 @@ import {
   NODE24_SIDECAR_REQUIRED_ENTITLEMENTS,
   buildInsideOutSigningPlan,
   executeSigningPlan,
+  parsePlistXmlFallback,
   validateEntitlementsFiles,
 } from '../../scripts/sign-macos-app.mjs';
+
+const SIGN_SCRIPT_PATH = path.resolve(
+  path.dirname(fileURLToPath(import.meta.url)),
+  '../../scripts/sign-macos-app.mjs',
+);
 
 describe('D0-4: Parameterized macOS inside-out signing & minimal entitlements (ADR-1 / T3 / P1-07 & P1-08)', () => {
   it('validates exact parsed dictionaries for main-app.entitlements.plist (zero JIT) and node24-sidecar.entitlements.plist (allow-jit ONLY)', () => {
@@ -62,9 +70,12 @@ describe('D0-4: Parameterized macOS inside-out signing & minimal entitlements (A
       fs.mkdirSync(path.dirname(helperPath), { recursive: true });
       fs.mkdirSync(path.dirname(mainBinPath), { recursive: true });
       fs.writeFileSync(nestedNode24, 'node24-stub');
+      fs.chmodSync(nestedNode24, 0o755);
       fs.writeFileSync(nestedDylib, 'dylib-stub');
       fs.writeFileSync(helperPath, 'helper-stub');
+      fs.chmodSync(helperPath, 0o755);
       fs.writeFileSync(mainBinPath, 'main-bin-stub');
+      fs.chmodSync(mainBinPath, 0o755);
       fs.writeFileSync(
         infoPlistPath,
         '<?xml version="1.0"?><plist version="1.0"><dict><key>CFBundleExecutable</key><string>opcorbit-desktop</string></dict></plist>',
@@ -134,12 +145,38 @@ describe('D0-4: Parameterized macOS inside-out signing & minimal entitlements (A
     }
   });
 
-  it('refuses verified=true when Node 24 sidecar is missing and keeps E14 separate from single codesign verify (P1-07)', () => {
+  it('ignores non-binary Resources/node24-sidecar.entitlements.plist, rejects unknown fallback XML plist value types, and returns CLI non-zero exit code when live signing fails (P1-07 / Bugbot #5108749412 & #5108749418)', () => {
+    // 1. Bugbot #5108749418: fallback XML parser rejects integer/array/dict/data/date value types
+    const validXml =
+      '<?xml version="1.0"?><!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd"><plist version="1.0"><dict><key>com.apple.security.cs.allow-jit</key><true/></dict></plist>';
+    expect(parsePlistXmlFallback(validXml)).toEqual({
+      'com.apple.security.cs.allow-jit': true,
+    });
+    for (const badVal of [
+      '<integer>1</integer>',
+      '<array><string>x</string></array>',
+      '<dict><key>k</key><true/></dict>',
+      '<data>AAAA</data>',
+      '<date>2026-01-01T00:00:00Z</date>',
+    ]) {
+      const badXml = `<?xml version="1.0"?><!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd"><plist version="1.0"><dict><key>com.apple.security.cs.allow-jit</key><true/><key>extra</key>${badVal}</dict></plist>`;
+      expect(() => parsePlistXmlFallback(badXml, 'bad.plist')).toThrow(/Unsupported plist value type/);
+    }
+
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'opcorbit-sign-empty-sidecar-'));
     try {
       const appPath = path.join(tmpDir, 'OpcOrbit Desktop.app');
       fs.mkdirSync(path.join(appPath, 'Contents', 'MacOS'), { recursive: true });
-      fs.writeFileSync(path.join(appPath, 'Contents', 'MacOS', 'opcorbit-desktop'), 'stub');
+      fs.mkdirSync(path.join(appPath, 'Contents', 'Resources'), { recursive: true });
+      const mainBin = path.join(appPath, 'Contents', 'MacOS', 'opcorbit-desktop');
+      fs.writeFileSync(mainBin, 'stub');
+      fs.chmodSync(mainBin, 0o755);
+
+      // P1-07: Planting a plist inside Contents/Resources MUST NOT be misclassified as a Node 24 binary!
+      fs.writeFileSync(
+        path.join(appPath, 'Contents', 'Resources', 'node24-sidecar.entitlements.plist'),
+        validXml,
+      );
 
       const certId = 'Developer ID Application: Example Corp (TEAMID1234)';
       const missingSidecarPlan = buildInsideOutSigningPlan({
@@ -157,16 +194,28 @@ describe('D0-4: Parameterized macOS inside-out signing & minimal entitlements (A
         expect(resMissing.failureCode).toBe('MISSING_NODE24_SIDECAR');
         expect(execMock).not.toHaveBeenCalled();
 
-        // Now add a real sidecar entry -> codesignVerified=true, yet E14 stays PENDING_E14_RESIGN_MATRIX!
-        const sidecarPath = path.join(appPath, 'Contents', 'Resources', 'sidecar', 'node');
+        // Bugbot #5108749412 / R2-P2-05: CLI live run on bundle without Node 24 sidecar MUST exit non-zero!
+        const cliRes = spawnSync(process.execPath, [SIGN_SCRIPT_PATH, '--app', appPath, '--json'], {
+          encoding: 'utf8',
+          env: { ...process.env, SIGNING_IDENTITY: '-' },
+        });
+        expect(cliRes.status).toBe(1);
+        const parsedCli = JSON.parse(cliRes.stdout);
+        expect(parsedCli.failureCode).toBe('MISSING_NODE24_SIDECAR');
+        expect(parsedCli.verified).toBe(false);
+
+        // Now add a real executable Node 24 binary under Contents/Helpers/node24 -> codesignVerified=true, yet E14 stays PENDING_E14_RESIGN_MATRIX!
+        const sidecarPath = path.join(appPath, 'Contents', 'Helpers', 'node24');
         fs.mkdirSync(path.dirname(sidecarPath), { recursive: true });
         fs.writeFileSync(sidecarPath, 'node-stub');
+        fs.chmodSync(sidecarPath, 0o755);
 
         const certPlan = buildInsideOutSigningPlan({
           appPath,
           signingIdentity: certId,
           dryRun: false,
         });
+        expect(certPlan.nodeSidecarCount).toBe(1);
         const resCert = executeSigningPlan(certPlan, { execImpl: execMock });
         expect(resCert.codesignVerified).toBe(true);
         expect(resCert.e14Status).toBe(E14_SINGLE_CERT_STATUS);

@@ -114,6 +114,7 @@ export interface DesktopApiFetchRequest {
   headers: Record<string, string>;
   body?: string | null;
   body_base64?: string | null;
+  client_request_id?: string | null;
   timeout_ms?: number;
 }
 
@@ -297,14 +298,28 @@ function sanitizeDiagnosticText(raw: string): string {
 
 export function normalizeSecurityError(err: unknown): SecurityCommandError {
   if (err && typeof err === 'object' && 'code' in err && 'message' in err) {
+    const rawCode = String((err as { code: unknown }).code).trim();
+    const safeCode = /^[A-Z0-9_]{2,64}$/.test(rawCode)
+      ? rawCode
+      : 'UNEXPECTED_RUNTIME_ERROR';
     return {
-      code: String((err as { code: unknown }).code),
-      message: sanitizeDiagnosticText(String((err as { message: unknown }).message)),
+      code: safeCode,
+      message:
+        safeCode === 'UNEXPECTED_RUNTIME_ERROR'
+          ? 'UNEXPECTED_RUNTIME_ERROR'
+          : sanitizeDiagnosticText(String((err as { message: unknown }).message)),
     };
   }
+  if (err instanceof Error && err.name === 'AbortError') {
+    return {
+      code: 'REQUEST_ABORTED',
+      message: 'REQUEST_ABORTED',
+    };
+  }
+  // P2-04: Never echo arbitrary raw unknown error text or dynamic fragments!
   return {
-    code: 'COMMAND_ERROR',
-    message: sanitizeDiagnosticText(err instanceof Error ? err.message : String(err)),
+    code: 'UNEXPECTED_RUNTIME_ERROR',
+    message: 'UNEXPECTED_RUNTIME_ERROR',
   };
 }
 
@@ -979,17 +994,24 @@ const MAX_IPC_CLIENT_BODY_BYTES = 4 * 1024 * 1024;
 
 let clientStreamSeq = 0;
 
-function createClientSseStreamId(): string {
+function createClientHexSuffix(): string {
   clientStreamSeq += 1;
   if (typeof globalThis.crypto?.getRandomValues === 'function') {
     const buf = new Uint8Array(8);
     globalThis.crypto.getRandomValues(buf);
-    const hex = Array.from(buf)
+    return Array.from(buf)
       .map((b) => b.toString(16).padStart(2, '0'))
       .join('');
-    return `sse_c_${hex}`;
   }
-  return `sse_c_${Date.now().toString(16)}_${clientStreamSeq.toString(16)}`;
+  return `${Date.now().toString(16)}_${clientStreamSeq.toString(16)}`;
+}
+
+function createClientSseStreamId(): string {
+  return `sse_c_${createClientHexSuffix()}`;
+}
+
+function createClientFetchRequestId(): string {
+  return `req_c_${createClientHexSuffix()}`;
 }
 
 function isRequestObject(input: RequestInfo | URL): input is Request {
@@ -1171,41 +1193,79 @@ function createAbortError(): Error {
   return err;
 }
 
+function createTimeoutError(): SecurityCommandError {
+  return {
+    code: 'IPC_FETCH_TIMEOUT',
+    message: 'Desktop IPC request exceeded caller deadline',
+  };
+}
+
 /**
- * Races an IPC invoke Promise against an optional `AbortSignal`, settling immediately on abort
- * and always removing the abort listener once settled (P1-02 / P1-03).
+ * Races an async Promise against BOTH an optional `AbortSignal` and an optional absolute
+ * `deadlineMs`, removing all listeners & timers immediately on settlement (P1-02 / P1-03).
  */
-function raceWithAbortSignal<T>(
+function raceWithAbortAndDeadline<T>(
   promise: Promise<T>,
   signal: AbortSignal | null | undefined,
+  deadlineMs: number | null,
   onAbort?: () => void,
+  onTimeout?: () => void,
 ): Promise<T> {
-  if (!signal) return promise;
-  if (signal.aborted) {
+  if (signal?.aborted) {
     onAbort?.();
     return Promise.reject(createAbortError());
   }
+  if (deadlineMs !== null && Date.now() >= deadlineMs) {
+    onTimeout?.();
+    return Promise.reject(createTimeoutError());
+  }
+  if (!signal && deadlineMs === null) {
+    return promise;
+  }
   return new Promise<T>((resolve, reject) => {
     let settled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+
+    const cleanup = () => {
+      if (timer !== null) {
+        globalThis.clearTimeout(timer);
+        timer = null;
+      }
+      signal?.removeEventListener('abort', handleAbort);
+    };
+
     const handleAbort = () => {
       if (settled) return;
       settled = true;
-      signal.removeEventListener('abort', handleAbort);
+      cleanup();
       onAbort?.();
       reject(createAbortError());
     };
-    signal.addEventListener('abort', handleAbort, { once: true });
+
+    signal?.addEventListener('abort', handleAbort, { once: true });
+
+    if (deadlineMs !== null) {
+      const remaining = Math.max(0, deadlineMs - Date.now());
+      timer = globalThis.setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        onTimeout?.();
+        reject(createTimeoutError());
+      }, remaining);
+    }
+
     promise.then(
       (value) => {
         if (settled) return;
         settled = true;
-        signal.removeEventListener('abort', handleAbort);
+        cleanup();
         resolve(value);
       },
       (err) => {
         if (settled) return;
         settled = true;
-        signal.removeEventListener('abort', handleAbort);
+        cleanup();
         reject(err);
       },
     );
@@ -1213,11 +1273,12 @@ function raceWithAbortSignal<T>(
 }
 
 /**
- * C3 Zero-Credential `fetchImpl` adapter for `HttpCockpitAdapter` & Desktop clients (ADR-2 / R2 P1-2):
- * - Inherits `Request` method/headers/body/signal when `input instanceof Request` (P2-03)
- * - Re-checks `signal?.aborted` after async body serialization before dispatching IPC (P1-02)
- * - Passes caller deadline (`timeout_ms`) and settles immediately on `AbortSignal` for REST & SSE (P1-02/P1-03)
- * - Enforces JS early SSE buffer cap, unified one-shot listener cleanup, and null-body handling for 204/205/304 (P1-04/P2-02)
+ * C3 Zero-Credential `fetchImpl` adapter for `HttpCockpitAdapter` & Desktop clients (Fix Round 2 hardened):
+ * - Computes end-to-end `deadlineMs` BEFORE async body serialization (P1-03)
+ * - Races slow Blob/Request serialization against BOTH `AbortSignal` & `deadlineMs` (P1-02 / P1-03)
+ * - Cancels single in-flight REST requests via existing `desktop_api_sse_close({ stream_id: req_c_* })` (P1-03)
+ * - Fixes R2-P1-10 early SSE overflow hang & abort listener leak via separate `earlyTerminalError`
+ * - Ensures late-open SSE after abort always closes live stream handle (P1-02)
  */
 export function createDesktopIpcFetchImpl(
   options?: DesktopIpcFetchOptions,
@@ -1233,18 +1294,33 @@ export function createDesktopIpcFetchImpl(
   return (async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
     const requestObj = isRequestObject(input) ? input : null;
     const signal = init?.signal ?? requestObj?.signal ?? undefined;
+    const deadlineMs =
+      defaultTimeoutMs !== undefined ? Date.now() + defaultTimeoutMs : null;
+
     if (signal?.aborted) {
       throw createAbortError();
+    }
+    if (deadlineMs !== null && Date.now() >= deadlineMs) {
+      throw createTimeoutError();
     }
 
     const method = (init?.method ?? requestObj?.method ?? 'GET').toUpperCase();
     const path = normalizeIpcPathFromFetchInput(input);
     const headers = sanitizeClientIpcHeaders(input, init);
-    const serializedBody = await serializeFetchBody(init?.body, requestObj);
+    // P1-02 / P1-03: Race async body serialization (e.g. slow Blob) against signal & total deadline!
+    const serializedBody = await raceWithAbortAndDeadline(
+      serializeFetchBody(init?.body, requestObj),
+      signal,
+      deadlineMs,
+    );
 
-    // P1-02: Re-check AbortSignal AFTER async body serialization and BEFORE dispatching IPC!
     if (signal?.aborted) {
       throw createAbortError();
+    }
+    const remainingTimeoutMs =
+      deadlineMs !== null ? Math.max(0, deadlineMs - Date.now()) : undefined;
+    if (remainingTimeoutMs !== undefined && remainingTimeoutMs <= 0) {
+      throw createTimeoutError();
     }
 
     const acceptHeader = headers.accept ?? '';
@@ -1257,7 +1333,10 @@ export function createDesktopIpcFetchImpl(
       let activeStreamId = clientStreamId;
       let closedOnRust = false;
       let cleanedUp = false;
+      let abortListenerAttached = false;
       let streamSettled = false;
+      let earlyEnded = false;
+      let earlyTerminalError: Error | null = null;
       let streamController: ReadableStreamDefaultController<Uint8Array> | null = null;
       const earlyQueue: DesktopSseChannelEvent[] = [];
       let earlyQueueBytes = 0;
@@ -1289,29 +1368,46 @@ export function createDesktopIpcFetchImpl(
       const cleanupOnce = () => {
         if (cleanedUp) return;
         cleanedUp = true;
-        signal?.removeEventListener('abort', onStreamAbort);
+        if (abortListenerAttached) {
+          abortListenerAttached = false;
+          signal?.removeEventListener('abort', onStreamAbort);
+        }
         channel.onmessage = null;
       };
 
       const dispatchEvent = (event: DesktopSseChannelEvent) => {
-        if (streamSettled) return;
+        if (streamSettled || earlyTerminalError !== null) return;
         if (!streamController) {
-          const approxBytes =
-            event.kind === 'chunk' ? Math.ceil((event.data_base64.length * 3) / 4) : 64;
+          if (event.kind === 'error') {
+            // R2-P1-10: Preserve early error separately so ReadableStream.start() errors immediately!
+            earlyTerminalError = new Error(
+              `${event.code}: ${sanitizeDiagnosticText(event.message)}`,
+            );
+            earlyQueue.length = 0;
+            earlyQueueBytes = 0;
+            cleanupOnce();
+            closeRustStreamOnce(activeStreamId);
+            return;
+          }
+          if (event.kind === 'end') {
+            earlyEnded = true;
+            earlyQueue.push(event);
+            cleanupOnce();
+            return;
+          }
+          const approxBytes = Math.ceil((event.data_base64.length * 3) / 4);
           if (
             earlyQueue.length >= MAX_JS_SSE_EARLY_QUEUE_EVENTS ||
             earlyQueueBytes + approxBytes > MAX_JS_SSE_EARLY_QUEUE_BYTES
           ) {
-            streamSettled = true;
+            // R2-P1-10: Record earlyTerminalError, clean up immediately, NEVER re-attach abort listener!
+            earlyTerminalError = new Error(
+              'SSE_EARLY_BUFFER_LIMIT_EXCEEDED: Early SSE event buffer exceeded safety limit',
+            );
+            earlyQueue.length = 0;
+            earlyQueueBytes = 0;
             cleanupOnce();
             closeRustStreamOnce(activeStreamId);
-            earlyQueue.length = 0;
-            earlyQueue.push({
-              kind: 'error',
-              stream_id: activeStreamId,
-              code: 'SSE_EARLY_BUFFER_LIMIT_EXCEEDED',
-              message: 'Early SSE event buffer exceeded safety limit',
-            });
             return;
           }
           earlyQueue.push(event);
@@ -1349,8 +1445,6 @@ export function createDesktopIpcFetchImpl(
         dispatchEvent(event);
       };
 
-      // P1-02: Dispatch open with pre-allocated client_stream_id and race against AbortSignal
-      // so aborting while waiting for headers rejects immediately & closes Rust stream once!
       const openPromise = runInvoke<DesktopApiSseOpenResponse>('desktop_api_sse_open', {
         request: {
           method: sseMethod,
@@ -1358,28 +1452,36 @@ export function createDesktopIpcFetchImpl(
           headers,
           ...serializedBody,
           client_stream_id: clientStreamId,
-          ...(defaultTimeoutMs !== undefined ? { timeout_ms: defaultTimeoutMs } : {}),
+          ...(remainingTimeoutMs !== undefined ? { timeout_ms: remainingTimeoutMs } : {}),
         },
         on_event: channel,
       });
 
+      const handlePreOpenCancel = () => {
+        cleanupOnce();
+        closeRustStreamOnce(clientStreamId);
+        // P1-02: If openPromise STILL resolves later (even with the SAME streamId),
+        // ALWAYS issue an idempotent close on the live opened stream handle so it can never leak!
+        void openPromise.then(
+          (lateOpened) => {
+            const lateId = lateOpened?.stream_id || clientStreamId;
+            void runInvoke<DesktopApiSseCloseReceipt>('desktop_api_sse_close', {
+              stream_id: lateId,
+            }).catch(() => {});
+          },
+          () => {},
+        );
+      };
+
       let opened: DesktopApiSseOpenResponse;
       try {
-        opened = await raceWithAbortSignal(openPromise, signal, () => {
-          cleanupOnce();
-          closeRustStreamOnce(clientStreamId);
-          // If late open resolves with a different server-assigned stream_id, ensure single cleanup
-          void openPromise.then(
-            (lateOpened) => {
-              if (lateOpened?.stream_id && lateOpened.stream_id !== clientStreamId) {
-                void runInvoke<DesktopApiSseCloseReceipt>('desktop_api_sse_close', {
-                  stream_id: lateOpened.stream_id,
-                }).catch(() => {});
-              }
-            },
-            () => {},
-          );
-        });
+        opened = await raceWithAbortAndDeadline(
+          openPromise,
+          signal,
+          deadlineMs,
+          handlePreOpenCancel,
+          handlePreOpenCancel,
+        );
       } catch (err) {
         cleanupOnce();
         throw err;
@@ -1392,7 +1494,6 @@ export function createDesktopIpcFetchImpl(
         throw createAbortError();
       }
 
-      // P2-02: Null-body statuses (204/205/304) must pass `null` to `new Response(...)` and release stream!
       const responseHeaders = new Headers(opened.headers);
       if (isNullBodyHttpStatus(opened.status)) {
         cleanupOnce();
@@ -1403,11 +1504,21 @@ export function createDesktopIpcFetchImpl(
         });
       }
 
-      signal?.addEventListener('abort', onStreamAbort, { once: true });
+      // R2-P1-10: NEVER attach abort listener if stream already terminated/cleaned up during open!
+      if (!cleanedUp && !streamSettled && earlyTerminalError === null && !earlyEnded && signal) {
+        abortListenerAttached = true;
+        signal.addEventListener('abort', onStreamAbort, { once: true });
+      }
 
       const bodyStream = new ReadableStream<Uint8Array>({
         start(controller) {
           streamController = controller;
+          if (earlyTerminalError !== null) {
+            streamSettled = true;
+            cleanupOnce();
+            controller.error(earlyTerminalError);
+            return;
+          }
           while (earlyQueue.length > 0 && !streamSettled) {
             const next = earlyQueue.shift();
             if (next) dispatchEvent(next);
@@ -1434,18 +1545,32 @@ export function createDesktopIpcFetchImpl(
       }
     }
 
-    // P1-03: Pass timeout_ms & race in-flight REST invoke with AbortSignal for immediate settlement!
+    // P1-03: Assign unique client_request_id, pass remaining timeout_ms, and cancel single Rust socket on abort/timeout!
+    const clientRequestId = createClientFetchRequestId();
+    const cancelRestOnRust = () => {
+      void runInvoke<DesktopApiSseCloseReceipt>('desktop_api_sse_close', {
+        stream_id: clientRequestId,
+      }).catch(() => {});
+    };
     const fetchPromise = runInvoke<DesktopApiFetchResponse>('desktop_api_fetch', {
       request: {
         method,
         path,
         headers,
         ...serializedBody,
-        ...(defaultTimeoutMs !== undefined ? { timeout_ms: defaultTimeoutMs } : {}),
+        client_request_id: clientRequestId,
+        ...(remainingTimeoutMs !== undefined ? { timeout_ms: remainingTimeoutMs } : {}),
       },
     });
-    const res = await raceWithAbortSignal(fetchPromise, signal);
+    const res = await raceWithAbortAndDeadline(
+      fetchPromise,
+      signal,
+      deadlineMs,
+      cancelRestOnRust,
+      cancelRestOnRust,
+    );
     if (signal?.aborted) {
+      cancelRestOnRust();
       throw createAbortError();
     }
     const responseHeaders = new Headers(res.headers);

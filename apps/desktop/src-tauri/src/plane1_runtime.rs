@@ -1,5 +1,5 @@
 use crate::auth_state::PartitionAuthStatusSummary;
-use crate::ipc_gateway::SanitizedSessionView;
+use crate::ipc_gateway::{parse_bounded_http_response, SanitizedSessionView};
 use crate::security::SecurityError;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -114,6 +114,14 @@ impl Plane1RuntimeManager {
             *lock_guard = Some(reason.into());
         }
         self.shutdown();
+    }
+
+    /// Controlled unlock callable ONLY by `DesktopSessionCoordinator` after verifying zero active
+    /// `pending_revoke.json` lock during fresh native sign-in (R2-P1-11).
+    pub(crate) fn unlock_for_new_session(&self) {
+        if let Ok(mut lock_guard) = self.session_lock_reason.lock() {
+            *lock_guard = None;
+        }
     }
 
     pub fn assert_session_unlocked(&self) -> Result<(), SecurityError> {
@@ -371,8 +379,29 @@ impl Plane1RuntimeManager {
     }
 
     /// Triggers an OS-level native blocking confirmation dialog outside WebView JS and,
-    /// ONLY if the human operator clicks confirm, mints a single-use 60s HMAC-SHA256
-    /// ticket bound to exact `(action, action_id, target, nonce, expiresAtMs)`.
+    /// ONLY if the human operator clicks confirm AND `post_verify_fn` confirms the session
+    /// generation is still active & unlocked, mints a single-use 60s HMAC-SHA256 ticket.
+    pub fn confirm_human_action_native_with_verify<V>(
+        &self,
+        action: &str,
+        action_id: &str,
+        summary: &str,
+        target: &str,
+        post_verify_fn: V,
+    ) -> Result<HumanConfirmTicketReceipt, SecurityError>
+    where
+        V: FnOnce() -> Result<(), SecurityError>,
+    {
+        self.confirm_human_action_with_prompt_and_verify(
+            action,
+            action_id,
+            summary,
+            target,
+            prompt_native_os_confirmation,
+            post_verify_fn,
+        )
+    }
+
     pub fn confirm_human_action_native(
         &self,
         action: &str,
@@ -380,15 +409,10 @@ impl Plane1RuntimeManager {
         summary: &str,
         target: &str,
     ) -> Result<HumanConfirmTicketReceipt, SecurityError> {
-        self.confirm_human_action_with_prompt(
-            action,
-            action_id,
-            summary,
-            target,
-            prompt_native_os_confirmation,
-        )
+        self.confirm_human_action_native_with_verify(action, action_id, summary, target, || Ok(()))
     }
 
+    #[cfg(test)]
     pub(crate) fn confirm_human_action_with_prompt<F>(
         &self,
         action: &str,
@@ -399,6 +423,29 @@ impl Plane1RuntimeManager {
     ) -> Result<HumanConfirmTicketReceipt, SecurityError>
     where
         F: FnOnce(&str, &str, &str, &str) -> Result<bool, SecurityError>,
+    {
+        self.confirm_human_action_with_prompt_and_verify(
+            action,
+            action_id,
+            summary,
+            target,
+            prompt_fn,
+            || Ok(()),
+        )
+    }
+
+    pub(crate) fn confirm_human_action_with_prompt_and_verify<F, V>(
+        &self,
+        action: &str,
+        action_id: &str,
+        summary: &str,
+        target: &str,
+        prompt_fn: F,
+        post_verify_fn: V,
+    ) -> Result<HumanConfirmTicketReceipt, SecurityError>
+    where
+        F: FnOnce(&str, &str, &str, &str) -> Result<bool, SecurityError>,
+        V: FnOnce() -> Result<(), SecurityError>,
     {
         let normalized_action = validate_confirm_action(action)?;
         let normalized_id = action_id.trim();
@@ -452,6 +499,10 @@ impl Plane1RuntimeManager {
                 "Operator cancelled or did not confirm the native OS confirmation dialog",
             ));
         }
+
+        // P0-02: Re-verify runtime lock AND coordinator session_generation AFTER blocking dialog returns!
+        self.assert_session_unlocked()?;
+        post_verify_fn()?;
 
         let issued_at_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -651,55 +702,6 @@ pub fn validate_loopback_runtime_url(raw: &str) -> Result<String, SecurityError>
     Ok(format!("http://{}:{}", host, port))
 }
 
-fn decode_chunked_body(raw: &[u8]) -> Result<Vec<u8>, SecurityError> {
-    let mut out = Vec::new();
-    let mut cursor = 0usize;
-    while cursor < raw.len() {
-        let Some(rel_end) = raw[cursor..].windows(2).position(|w| w == b"\r\n") else {
-            return Err(SecurityError::new(
-                "RUNTIME_MALFORMED_HEALTH_PAYLOAD",
-                "Malformed chunked transfer encoding in Plane 1 health response",
-            ));
-        };
-        let size_line = std::str::from_utf8(&raw[cursor..cursor + rel_end]).map_err(|_| {
-            SecurityError::new(
-                "RUNTIME_MALFORMED_HEALTH_PAYLOAD",
-                "Invalid UTF-8 chunk size header in Plane 1 health response",
-            )
-        })?;
-        let size_hex = size_line.split(';').next().unwrap_or("").trim();
-        let chunk_len = usize::from_str_radix(size_hex, 16).map_err(|_| {
-            SecurityError::new(
-                "RUNTIME_MALFORMED_HEALTH_PAYLOAD",
-                "Invalid hex chunk length in Plane 1 health response",
-            )
-        })?;
-        cursor += rel_end + 2;
-        if chunk_len == 0 {
-            return Ok(out);
-        }
-        if cursor.saturating_add(chunk_len + 2) > raw.len() {
-            return Err(SecurityError::new(
-                "RUNTIME_MALFORMED_HEALTH_PAYLOAD",
-                "Truncated chunk body in Plane 1 health response",
-            ));
-        }
-        out.extend_from_slice(&raw[cursor..cursor + chunk_len]);
-        cursor += chunk_len;
-        if &raw[cursor..cursor + 2] != b"\r\n" {
-            return Err(SecurityError::new(
-                "RUNTIME_MALFORMED_HEALTH_PAYLOAD",
-                "Missing CRLF chunk terminator in Plane 1 health response",
-            ));
-        }
-        cursor += 2;
-    }
-    Err(SecurityError::new(
-        "RUNTIME_MALFORMED_HEALTH_PAYLOAD",
-        "Unterminated chunked Plane 1 health response",
-    ))
-}
-
 fn validate_health_execution_mode(raw: Option<&serde_json::Value>) -> Result<String, SecurityError> {
     match raw {
         None | Some(serde_json::Value::Null) => Ok("byos_internal_self_use".to_string()),
@@ -711,35 +713,27 @@ fn validate_health_execution_mode(raw: Option<&serde_json::Value>) -> Result<Str
         {
             Ok(mode.clone())
         }
-        Some(other) => Err(SecurityError::new(
+        Some(_) => Err(SecurityError::new(
             "RUNTIME_MALFORMED_HEALTH_PAYLOAD",
-            format!(
-                "Plane 1 health payload contains invalid executionMode: {}",
-                other
-            ),
+            "Plane 1 health payload contains invalid executionMode",
         )),
     }
 }
 
 /// Zero-dependency loopback-only HTTP/1.1 health probe (`GET /api/plane1/health`).
-/// Connects directly to `127.0.0.1:<port>` (immune to DNS rebinding) and fails closed on
-/// unreachable port, non-200 status (e.g. HTTP 503), or malformed/non-ready JSON payload.
+/// Uses the shared bounded HTTP framing parser (P1-04) and emits sanitized diagnostics only (P2-04).
 pub fn probe_loopback_runtime_health(
     base_url: &str,
     session_token: &str,
     timeout: Duration,
 ) -> Result<RuntimeHealthSnapshot, SecurityError> {
     let (host, port) = parse_loopback_runtime_addr(base_url)?;
-    let normalized_url = format!("http://{}:{}", host, port);
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
 
-    let mut stream = TcpStream::connect_timeout(&addr, timeout).map_err(|err| {
+    let mut stream = TcpStream::connect_timeout(&addr, timeout).map_err(|_| {
         SecurityError::new(
             "RUNTIME_UNREACHABLE",
-            format!(
-                "Plane 1 loopback runtime at {} is unreachable: {}",
-                normalized_url, err
-            ),
+            "Plane 1 loopback runtime is unreachable",
         )
     })?;
     let _ = stream.set_read_timeout(Some(timeout));
@@ -751,119 +745,57 @@ pub fn probe_loopback_runtime_health(
         port,
         session_token.trim()
     );
-    stream.write_all(req.as_bytes()).map_err(|err| {
+    stream.write_all(req.as_bytes()).map_err(|_| {
         SecurityError::new(
             "RUNTIME_UNREACHABLE",
-            format!(
-                "Failed to write health probe request to {}: {}",
-                normalized_url, err
-            ),
+            "Failed to write health probe request to loopback runtime",
         )
     })?;
     let _ = stream.flush();
 
     let mut raw = Vec::new();
     let mut limited = stream.take((HEALTH_PROBE_MAX_BYTES + 1) as u64);
-    limited.read_to_end(&mut raw).map_err(|err| {
+    limited.read_to_end(&mut raw).map_err(|_| {
         SecurityError::new(
             "RUNTIME_UNREACHABLE",
-            format!(
-                "Failed to read health probe response from {}: {}",
-                normalized_url, err
-            ),
+            "Failed to read health probe response from loopback runtime",
         )
     })?;
     if raw.is_empty() {
         return Err(SecurityError::new(
             "RUNTIME_MALFORMED_HEALTH_PAYLOAD",
-            format!(
-                "Plane 1 health endpoint at {} closed connection with empty response",
-                normalized_url
-            ),
+            "Plane 1 health endpoint closed connection with empty response",
         ));
     }
     if raw.len() > HEALTH_PROBE_MAX_BYTES {
         return Err(SecurityError::new(
             "RUNTIME_MALFORMED_HEALTH_PAYLOAD",
-            format!(
-                "Plane 1 health response at {} exceeded {} bytes safety cap",
-                normalized_url, HEALTH_PROBE_MAX_BYTES
-            ),
+            "Plane 1 health response exceeded safety byte cap",
         ));
     }
 
-    let (header_bytes, body_raw) =
-        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
-            (&raw[..pos], &raw[pos + 4..])
-        } else if let Some(pos) = raw.windows(2).position(|w| w == b"\n\n") {
-            (&raw[..pos], &raw[pos + 2..])
-        } else {
-            return Err(SecurityError::new(
-                "RUNTIME_MALFORMED_HEALTH_PAYLOAD",
-                format!(
-                    "Plane 1 health response from {} missing HTTP header separator",
-                    normalized_url
-                ),
-            ));
-        };
-
-    let header_text = std::str::from_utf8(header_bytes).map_err(|_| {
-        SecurityError::new(
-            "RUNTIME_MALFORMED_HEALTH_PAYLOAD",
-            "Plane 1 health response headers are not valid UTF-8",
-        )
-    })?;
-    let mut lines = header_text.lines();
-    let status_line = lines.next().unwrap_or("");
-    let mut status_parts = status_line.split_whitespace();
-    let http_ver = status_parts.next().unwrap_or("");
-    let status_code: u16 = status_parts
-        .next()
-        .and_then(|code| code.parse::<u16>().ok())
-        .ok_or_else(|| {
+    let parsed_http =
+        parse_bounded_http_response(&raw, HEALTH_PROBE_MAX_BYTES, false).map_err(|_| {
             SecurityError::new(
                 "RUNTIME_MALFORMED_HEALTH_PAYLOAD",
-                format!("Malformed HTTP status line '{}'", status_line),
+                "Plane 1 health response failed bounded HTTP framing validation",
             )
         })?;
-    if !http_ver.starts_with("HTTP/1.") {
-        return Err(SecurityError::new(
-            "RUNTIME_MALFORMED_HEALTH_PAYLOAD",
-            format!("Unsupported HTTP version in health response '{}'", http_ver),
-        ));
-    }
-    if status_code != 200 {
+
+    if parsed_http.status != 200 {
         return Err(SecurityError::new(
             "RUNTIME_UNHEALTHY",
             format!(
-                "Plane 1 health endpoint at {} returned HTTP {} (fail-closed)",
-                normalized_url, status_code
+                "Plane 1 health endpoint returned HTTP {} (fail-closed)",
+                parsed_http.status
             ),
         ));
     }
 
-    let is_chunked = lines.any(|line| {
-        line.split_once(':')
-            .map(|(k, v)| {
-                k.trim().eq_ignore_ascii_case("transfer-encoding")
-                    && v.to_ascii_lowercase().contains("chunked")
-            })
-            .unwrap_or(false)
-    });
-
-    let decoded_body: Vec<u8> = if is_chunked {
-        decode_chunked_body(body_raw)?
-    } else {
-        body_raw.to_vec()
-    };
-
-    let parsed: serde_json::Value = serde_json::from_slice(&decoded_body).map_err(|err| {
+    let parsed: serde_json::Value = serde_json::from_slice(&parsed_http.body).map_err(|_| {
         SecurityError::new(
             "RUNTIME_MALFORMED_HEALTH_PAYLOAD",
-            format!(
-                "Plane 1 health endpoint at {} returned invalid JSON: {}",
-                normalized_url, err
-            ),
+            "Plane 1 health endpoint returned invalid JSON payload",
         )
     })?;
     let obj = parsed.as_object().ok_or_else(|| {
@@ -1700,7 +1632,7 @@ mod tests {
 
         // 2. HTTP 503 Service Unavailable -> RUNTIME_UNHEALTHY, state stays None
         let (port_503, rx_503, h_503) = spawn_scripted_http_server(vec![
-            "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: 31\r\nConnection: close\r\n\r\n{\"ok\":false,\"code\":\"DEGRADED\"}"
+            "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: 30\r\nConnection: close\r\n\r\n{\"ok\":false,\"code\":\"DEGRADED\"}"
                 .to_string(),
         ]);
         let err_503 = mgr
@@ -1719,11 +1651,16 @@ mod tests {
         assert!(seen_req.contains(&format!("x-opcorbit-session-token: {}", token)));
         h_503.join().expect("join 503 server");
 
-        // 3. Malformed payloads (non-JSON, ok=false, invalid executionMode) -> RUNTIME_MALFORMED_HEALTH_PAYLOAD
+        // 3. Malformed payloads (non-JSON, ok=false, invalid executionMode, short Content-Length,
+        //    incomplete chunked zero-terminator, and secret-bearing status line) -> RUNTIME_MALFORMED_HEALTH_PAYLOAD
+        //    with ZERO raw upstream text echoed (P1-04 + P2-04)!
         let malformed_bodies = [
             "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 18\r\nConnection: close\r\n\r\n<html>broken</html>".to_string(),
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 12\r\nConnection: close\r\n\r\n{\"ok\":false}".to_string(),
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 48\r\nConnection: close\r\n\r\n{\"ok\":true,\"executionMode\":\"untrusted_override\"}".to_string(),
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 55\r\nConnection: close\r\n\r\n{\"ok\":true,\"executionMode\":\"SECRET_UNTRUSTED_OVERRIDE\"}".to_string(),
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 99\r\nConnection: close\r\n\r\n{\"ok\":true}".to_string(),
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\nb\r\n{\"ok\":true}\r\n0\r\n".to_string(),
+            "SECRET_PROTO_LEAK 200 OK\r\nContent-Length: 11\r\n\r\n{\"ok\":true}".to_string(),
         ];
         for resp in malformed_bodies {
             let (port_bad, _rx, handle) = spawn_scripted_http_server(vec![resp]);
@@ -1736,6 +1673,8 @@ mod tests {
                 )
                 .expect_err("malformed health payload must fail closed");
             assert_eq!(err.code, "RUNTIME_MALFORMED_HEALTH_PAYLOAD");
+            assert!(!err.message.contains("SECRET_UNTRUSTED_OVERRIDE"));
+            assert!(!err.message.contains("SECRET_PROTO_LEAK"));
             assert!(mgr.state.lock().expect("lock").is_none());
             handle.join().expect("join malformed server");
         }

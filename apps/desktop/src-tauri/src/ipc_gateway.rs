@@ -14,7 +14,7 @@ use crate::plane1_runtime::{
 };
 use crate::security::{compute_sha256_hex, SecurityError};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -33,6 +33,8 @@ const MAX_SSE_SINGLE_CHUNK_BYTES: usize = 1024 * 1024; // 1 MiB per SSE chunk
 const MAX_SSE_PENDING_BUFFER_BYTES: usize = 2 * 1024 * 1024; // 2 MiB undecoded buffer cap
 const MAX_QUICK_DRAFT_BYTES: usize = 16_384;
 const IO_POLL_SLICE_MS: u64 = 100;
+const WRITE_CHUNK_BYTES: usize = 16_384;
+const MAX_TOMBSTONE_ENTRIES: usize = 512;
 
 const FORBIDDEN_OUTBOUND_HEADERS: &[&str] = &[
     "authorization",
@@ -90,6 +92,8 @@ pub struct DesktopApiFetchRequest {
     pub body: Option<String>,
     #[serde(default)]
     pub body_base64: Option<String>,
+    #[serde(default)]
+    pub client_request_id: Option<String>,
     #[serde(default)]
     pub timeout_ms: Option<u64>,
 }
@@ -434,6 +438,46 @@ pub fn validate_client_stream_id(raw: &str) -> Result<String, SecurityError> {
     Ok(raw.to_string())
 }
 
+pub fn validate_client_request_id(raw: &str) -> Result<String, SecurityError> {
+    if raw.len() < 8
+        || raw.len() > 96
+        || !raw.starts_with("req_")
+        || !raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    {
+        return Err(SecurityError::new(
+            "INVALID_REQUEST_ID",
+            "client_request_id must match ^req_[A-Za-z0-9_-]{4,92}$",
+        ));
+    }
+    Ok(raw.to_string())
+}
+
+pub fn resolve_client_request_id(raw: Option<&str>) -> Result<String, SecurityError> {
+    match raw {
+        Some(id) if !id.is_empty() => validate_client_request_id(id),
+        _ => {
+            let seq = FETCH_OP_SEQ.fetch_add(1, Ordering::Relaxed);
+            Ok(format!("req_auto_{}", seq))
+        }
+    }
+}
+
+pub fn resolve_client_stream_id(raw: Option<&str>) -> Result<String, SecurityError> {
+    match raw {
+        Some(id) if !id.is_empty() => validate_client_stream_id(id),
+        _ => Ok(format!("sse_{}", generate_csprng_hex(12)?)),
+    }
+}
+
+pub fn compute_ipc_deadline(timeout_ms: Option<u64>) -> Instant {
+    let clamped = timeout_ms
+        .unwrap_or(DEFAULT_IPC_FETCH_TIMEOUT_MS)
+        .clamp(MIN_IPC_FETCH_TIMEOUT_MS, MAX_IPC_FETCH_TIMEOUT_MS);
+    Instant::now() + Duration::from_millis(clamped)
+}
+
 pub fn sanitize_outbound_headers(
     raw_headers: &BTreeMap<String, String>,
 ) -> Result<BTreeMap<String, String>, SecurityError> {
@@ -573,9 +617,12 @@ fn parse_http_response_head(header_bytes: &[u8]) -> Result<ParsedResponseHead, S
     })
 }
 
-/// Strictly decodes a complete HTTP/1.1 chunked body using checked arithmetic.
+/// Strictly decodes a complete HTTP/1.1 chunked body using checked arithmetic and `max_body_bytes`.
 /// Rejects truncated streams lacking the terminal `0\r\n...\r\n` terminator.
-fn decode_complete_chunked_body(raw: &[u8]) -> Result<Vec<u8>, SecurityError> {
+fn decode_complete_chunked_body_bounded(
+    raw: &[u8],
+    max_body_bytes: usize,
+) -> Result<Vec<u8>, SecurityError> {
     let mut out = Vec::new();
     let mut cursor: usize = 0;
 
@@ -615,9 +662,7 @@ fn decode_complete_chunked_body(raw: &[u8]) -> Result<Vec<u8>, SecurityError> {
         if chunk_len == 0 {
             // Require terminal CRLF (empty trailer) or trailer section ending in \r\n\r\n
             let rest = raw.get(data_start..).unwrap_or(&[]);
-            if rest.starts_with(b"\r\n")
-                || rest.windows(4).any(|w| w == b"\r\n\r\n")
-            {
+            if rest.starts_with(b"\r\n") || rest.windows(4).any(|w| w == b"\r\n\r\n") {
                 return Ok(out);
             }
             return Err(SecurityError::new(
@@ -641,7 +686,7 @@ fn decode_complete_chunked_body(raw: &[u8]) -> Result<Vec<u8>, SecurityError> {
         let next_total = out.len().checked_add(chunk_len).ok_or_else(|| {
             SecurityError::new("IPC_RESPONSE_TOO_LARGE", "Decoded response size overflow")
         })?;
-        if next_total > MAX_IPC_RESPONSE_BYTES {
+        if next_total > max_body_bytes {
             return Err(SecurityError::new(
                 "IPC_RESPONSE_TOO_LARGE",
                 "Decoded upstream response exceeded safety cap",
@@ -663,19 +708,83 @@ fn decode_complete_chunked_body(raw: &[u8]) -> Result<Vec<u8>, SecurityError> {
     ))
 }
 
+/// Shared bounded HTTP/1.1 response parser used by BOTH `ipc_gateway` REST fetches AND
+/// `plane1_runtime` loopback health probes (P1-04 / P2-04).
+pub(crate) struct ParsedBoundedHttpResponse {
+    pub status: u16,
+    pub status_text: String,
+    pub raw_headers: BTreeMap<String, String>,
+    pub body: Vec<u8>,
+}
+
+pub(crate) fn parse_bounded_http_response(
+    raw: &[u8],
+    max_body_bytes: usize,
+    force_no_body: bool,
+) -> Result<ParsedBoundedHttpResponse, SecurityError> {
+    let Some(header_pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return Err(SecurityError::new(
+            "IPC_MALFORMED_UPSTREAM_RESPONSE",
+            "Upstream HTTP response missing header separator",
+        ));
+    };
+    let header_bytes = &raw[..header_pos];
+    let body_raw = &raw[header_pos + 4..];
+
+    let head = parse_http_response_head(header_bytes)?;
+    let no_body_status = force_no_body || matches!(head.status, 204 | 205 | 304);
+    let body = if no_body_status {
+        Vec::new()
+    } else if head.is_chunked {
+        decode_complete_chunked_body_bounded(body_raw, max_body_bytes)?
+    } else if let Some(declared_len) = head.content_length {
+        if declared_len > max_body_bytes {
+            return Err(SecurityError::new(
+                "IPC_RESPONSE_TOO_LARGE",
+                "Declared Content-Length exceeded safety cap",
+            ));
+        }
+        if body_raw.len() < declared_len {
+            return Err(SecurityError::new(
+                "RESPONSE_TRUNCATED",
+                "Upstream HTTP response ended before declared Content-Length",
+            ));
+        }
+        body_raw[..declared_len].to_vec()
+    } else {
+        if body_raw.len() > max_body_bytes {
+            return Err(SecurityError::new(
+                "IPC_RESPONSE_TOO_LARGE",
+                "Upstream response body exceeded safety cap",
+            ));
+        }
+        body_raw.to_vec()
+    };
+
+    Ok(ParsedBoundedHttpResponse {
+        status: head.status,
+        status_text: head.status_text,
+        raw_headers: head.raw_headers,
+        body,
+    })
+}
+
 // ---------------------------------------------------------------------------
-// In-Flight REST Registry (supports instant cancellation on revoke/exit & strict deadlines)
+// In-Flight REST Registry (synchronous pre-spawn reservation + per-ID & bulk cancel)
 // ---------------------------------------------------------------------------
 
 struct ActiveFetchHandle {
     cancelled: AtomicBool,
+    #[allow(dead_code)]
+    session_generation: u64,
     shutdown_stream: Mutex<Option<TcpStream>>,
 }
 
 impl ActiveFetchHandle {
-    fn new() -> Self {
+    fn new(session_generation: u64) -> Self {
         Self {
             cancelled: AtomicBool::new(false),
+            session_generation,
             shutdown_stream: Mutex::new(None),
         }
     }
@@ -699,8 +808,13 @@ impl ActiveFetchHandle {
     }
 }
 
+struct FetchRegistryInner {
+    active: HashMap<String, Arc<ActiveFetchHandle>>,
+    pre_cancelled: VecDeque<String>,
+}
+
 pub struct InFlightFetchRegistry {
-    active: Mutex<HashMap<u64, Arc<ActiveFetchHandle>>>,
+    inner: Mutex<FetchRegistryInner>,
 }
 
 impl Default for InFlightFetchRegistry {
@@ -709,37 +823,115 @@ impl Default for InFlightFetchRegistry {
     }
 }
 
+/// `'static + Send` RAII handle reserved synchronously BEFORE `spawn_blocking` (Bugbot #5108749388).
+pub struct ReservedFetchHandle {
+    registry: Arc<InFlightFetchRegistry>,
+    request_id: String,
+    handle: Arc<ActiveFetchHandle>,
+}
+
+impl std::fmt::Debug for ReservedFetchHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReservedFetchHandle")
+            .field("request_id", &self.request_id)
+            .finish()
+    }
+}
+
+impl Drop for ReservedFetchHandle {
+    fn drop(&mut self) {
+        self.registry.unregister(&self.request_id);
+    }
+}
+
 impl InFlightFetchRegistry {
     pub fn new() -> Self {
         Self {
-            active: Mutex::new(HashMap::new()),
+            inner: Mutex::new(FetchRegistryInner {
+                active: HashMap::new(),
+                pre_cancelled: VecDeque::new(),
+            }),
         }
     }
 
     pub fn active_count(&self) -> usize {
-        self.active.lock().map(|g| g.len()).unwrap_or(0)
+        self.inner.lock().map(|g| g.active.len()).unwrap_or(0)
     }
 
-    fn register(&self) -> Result<(u64, Arc<ActiveFetchHandle>), SecurityError> {
-        let id = FETCH_OP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let handle = Arc::new(ActiveFetchHandle::new());
-        let mut guard = self.active.lock().map_err(|_| {
+    /// Synchronously reserves a cancellable REST handle bound to `session_generation` BEFORE
+    /// spawning blocking network I/O. Honors any pre-arrival cancellation tombstone.
+    pub fn reserve_fetch(
+        self: &Arc<Self>,
+        request_id: String,
+        session_generation: u64,
+    ) -> Result<ReservedFetchHandle, SecurityError> {
+        let mut guard = self.inner.lock().map_err(|_| {
             SecurityError::new("FETCH_REGISTRY_POISONED", "In-flight fetch registry poisoned")
         })?;
-        guard.insert(id, Arc::clone(&handle));
-        Ok((id, handle))
+        if let Some(pos) = guard.pre_cancelled.iter().position(|id| id == &request_id) {
+            guard.pre_cancelled.remove(pos);
+            return Err(SecurityError::new(
+                "IPC_REQUEST_CANCELLED",
+                "Desktop IPC request was cancelled before dispatch",
+            ));
+        }
+        if guard.active.contains_key(&request_id) {
+            return Err(SecurityError::new(
+                "DUPLICATE_REQUEST_ID",
+                "Desktop IPC request_id is already active",
+            ));
+        }
+        let handle = Arc::new(ActiveFetchHandle::new(session_generation));
+        guard.active.insert(request_id.clone(), Arc::clone(&handle));
+        Ok(ReservedFetchHandle {
+            registry: Arc::clone(self),
+            request_id,
+            handle,
+        })
     }
 
-    fn unregister(&self, id: u64) {
-        if let Ok(mut guard) = self.active.lock() {
-            guard.remove(&id);
+    fn unregister(&self, request_id: &str) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.active.remove(request_id);
+        }
+    }
+
+    /// Cancels a single in-flight REST request by ID (or records bounded tombstone if close beat reserve).
+    pub fn cancel_request(&self, request_id: &str) -> Result<bool, SecurityError> {
+        let trimmed = request_id.trim();
+        let removed = {
+            let mut guard = self.inner.lock().map_err(|_| {
+                SecurityError::new("FETCH_REGISTRY_POISONED", "In-flight fetch registry poisoned")
+            })?;
+            if let Some(handle) = guard.active.remove(trimmed) {
+                Some(handle)
+            } else {
+                if trimmed.starts_with("req_")
+                    && !guard.pre_cancelled.iter().any(|id| id == trimmed)
+                {
+                    if guard.pre_cancelled.len() >= MAX_TOMBSTONE_ENTRIES {
+                        guard.pre_cancelled.pop_front();
+                    }
+                    guard.pre_cancelled.push_back(trimmed.to_string());
+                }
+                None
+            }
+        };
+        if let Some(handle) = removed {
+            handle.cancel();
+            Ok(true)
+        } else {
+            Ok(false)
         }
     }
 
     /// Cancels and shuts down ALL in-flight REST sockets immediately (called on revoke / exit).
     pub fn cancel_all(&self) -> usize {
-        let drained: Vec<Arc<ActiveFetchHandle>> = match self.active.lock() {
-            Ok(mut guard) => guard.drain().map(|(_, h)| h).collect(),
+        let drained: Vec<Arc<ActiveFetchHandle>> = match self.inner.lock() {
+            Ok(mut guard) => {
+                guard.pre_cancelled.clear();
+                guard.active.drain().map(|(_, h)| h).collect()
+            }
             Err(_) => return 0,
         };
         let count = drained.len();
@@ -747,17 +939,6 @@ impl InFlightFetchRegistry {
             handle.cancel();
         }
         count
-    }
-}
-
-struct FetchRegistrationGuard<'a> {
-    registry: &'a InFlightFetchRegistry,
-    id: u64,
-}
-
-impl<'a> Drop for FetchRegistrationGuard<'a> {
-    fn drop(&mut self) {
-        self.registry.unregister(self.id);
     }
 }
 
@@ -772,22 +953,116 @@ fn remaining_deadline(deadline: Instant, timeout_code: &'static str) -> Result<D
     Ok(deadline.saturating_duration_since(now))
 }
 
+fn write_all_with_deadline_and_cancel(
+    stream: &mut TcpStream,
+    wire: &[u8],
+    deadline: Instant,
+    cancelled: &AtomicBool,
+    cancel_code: &'static str,
+    timeout_code: &'static str,
+    write_err_code: &'static str,
+) -> Result<(), SecurityError> {
+    let mut written = 0usize;
+    while written < wire.len() {
+        if cancelled.load(Ordering::SeqCst) {
+            return Err(SecurityError::new(
+                cancel_code,
+                "Desktop IPC request was cancelled during write",
+            ));
+        }
+        let rem = remaining_deadline(deadline, timeout_code)?;
+        let slice_timeout = rem.min(Duration::from_millis(IO_POLL_SLICE_MS));
+        let _ = stream.set_write_timeout(Some(slice_timeout));
+        let end = (written + WRITE_CHUNK_BYTES).min(wire.len());
+        match stream.write(&wire[written..end]) {
+            Ok(0) => {
+                if cancelled.load(Ordering::SeqCst) {
+                    return Err(SecurityError::new(
+                        cancel_code,
+                        "Desktop IPC request was cancelled during write",
+                    ));
+                }
+                return Err(SecurityError::new(
+                    write_err_code,
+                    "Upstream closed socket before completing request write",
+                ));
+            }
+            Ok(n) => {
+                written += n;
+            }
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::Interrupted
+                ) =>
+            {
+                continue;
+            }
+            Err(_) => {
+                if cancelled.load(Ordering::SeqCst) {
+                    return Err(SecurityError::new(
+                        cancel_code,
+                        "Desktop IPC request was cancelled during write",
+                    ));
+                }
+                if Instant::now() >= deadline {
+                    return Err(SecurityError::new(
+                        timeout_code,
+                        "Desktop IPC write exceeded caller deadline",
+                    ));
+                }
+                return Err(SecurityError::new(
+                    write_err_code,
+                    "Failed to write IPC upstream request",
+                ));
+            }
+        }
+    }
+    let _ = stream.flush();
+    Ok(())
+}
+
 /// Executes a REST request over loopback HTTP/1.1 strictly inside Rust memory.
-/// Enforces caller total deadline across connect/write/read, supports cancellation via `registry`,
-/// validates `Content-Length` / chunked completeness, and strips all credential headers.
+/// Enforces caller total deadline from command entry across connect/write/read, supports single-request
+/// and bulk cancellation via `ReservedFetchHandle`, validates `Content-Length` / chunked completeness,
+/// and strips all credential headers.
 pub fn execute_ipc_fetch_against_runtime(
     creds: &ActiveRuntimeCredentials,
     req: &DesktopApiFetchRequest,
 ) -> Result<DesktopApiFetchResponse, SecurityError> {
-    let ephemeral = InFlightFetchRegistry::new();
+    let ephemeral = Arc::new(InFlightFetchRegistry::new());
     execute_ipc_fetch_with_registry(creds, req, &ephemeral)
 }
 
 pub fn execute_ipc_fetch_with_registry(
     creds: &ActiveRuntimeCredentials,
     req: &DesktopApiFetchRequest,
-    registry: &InFlightFetchRegistry,
+    registry: &Arc<InFlightFetchRegistry>,
 ) -> Result<DesktopApiFetchResponse, SecurityError> {
+    let deadline = compute_ipc_deadline(req.timeout_ms);
+    let request_id = resolve_client_request_id(req.client_request_id.as_deref())?;
+    let reserved = registry.reserve_fetch(request_id, 1)?;
+    execute_ipc_fetch_with_reserved_handle(creds, req, deadline, reserved)
+}
+
+pub fn execute_ipc_fetch_with_reserved_handle(
+    creds: &ActiveRuntimeCredentials,
+    req: &DesktopApiFetchRequest,
+    deadline: Instant,
+    reserved: ReservedFetchHandle,
+) -> Result<DesktopApiFetchResponse, SecurityError> {
+    let handle = Arc::clone(&reserved.handle);
+    let _guard = reserved;
+
+    if handle.cancelled.load(Ordering::SeqCst) {
+        return Err(SecurityError::new(
+            "IPC_REQUEST_CANCELLED",
+            "Desktop IPC request was cancelled before connecting",
+        ));
+    }
+
     let method = validate_ipc_method(
         &req.method,
         &["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"],
@@ -798,29 +1073,11 @@ pub fn execute_ipc_fetch_with_registry(
 
     let (host, port) = parse_loopback_runtime_addr(&creds.api_base_url)?;
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
-    let timeout_ms = req
-        .timeout_ms
-        .unwrap_or(DEFAULT_IPC_FETCH_TIMEOUT_MS)
-        .clamp(MIN_IPC_FETCH_TIMEOUT_MS, MAX_IPC_FETCH_TIMEOUT_MS);
-    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
-
-    let (fetch_id, handle) = registry.register()?;
-    let _reg_guard = FetchRegistrationGuard {
-        registry,
-        id: fetch_id,
-    };
-
-    if handle.cancelled.load(Ordering::SeqCst) {
-        return Err(SecurityError::new(
-            "IPC_FETCH_CANCELLED",
-            "Desktop IPC request was cancelled before connecting",
-        ));
-    }
 
     let connect_rem = remaining_deadline(deadline, "IPC_FETCH_TIMEOUT")?;
     let mut stream = TcpStream::connect_timeout(&addr, connect_rem).map_err(|_| {
         if handle.cancelled.load(Ordering::SeqCst) {
-            SecurityError::new("IPC_FETCH_CANCELLED", "Desktop IPC request was cancelled")
+            SecurityError::new("IPC_REQUEST_CANCELLED", "Desktop IPC request was cancelled")
         } else if Instant::now() >= deadline {
             SecurityError::new("IPC_FETCH_TIMEOUT", "Desktop IPC connect timed out")
         } else {
@@ -832,8 +1089,9 @@ pub fn execute_ipc_fetch_with_registry(
         handle.set_stream(cloned);
     }
     if handle.cancelled.load(Ordering::SeqCst) {
+        let _ = stream.shutdown(Shutdown::Both);
         return Err(SecurityError::new(
-            "IPC_FETCH_CANCELLED",
+            "IPC_REQUEST_CANCELLED",
             "Desktop IPC request was cancelled",
         ));
     }
@@ -863,18 +1121,15 @@ pub fn execute_ipc_fetch_with_registry(
     wire.extend_from_slice(b"\r\n");
     wire.extend_from_slice(&body_bytes);
 
-    let write_rem = remaining_deadline(deadline, "IPC_FETCH_TIMEOUT")?;
-    let _ = stream.set_write_timeout(Some(write_rem));
-    stream.write_all(&wire).map_err(|_| {
-        if handle.cancelled.load(Ordering::SeqCst) {
-            SecurityError::new("IPC_FETCH_CANCELLED", "Desktop IPC request was cancelled")
-        } else if Instant::now() >= deadline {
-            SecurityError::new("IPC_FETCH_TIMEOUT", "Desktop IPC write timed out")
-        } else {
-            SecurityError::new("IPC_UPSTREAM_WRITE_ERROR", "Failed to write IPC upstream request")
-        }
-    })?;
-    let _ = stream.flush();
+    write_all_with_deadline_and_cancel(
+        &mut stream,
+        &wire,
+        deadline,
+        &handle.cancelled,
+        "IPC_REQUEST_CANCELLED",
+        "IPC_FETCH_TIMEOUT",
+        "IPC_UPSTREAM_WRITE_ERROR",
+    )?;
 
     // Read full response while enforcing strict total deadline + cancellation + 8 MiB raw cap.
     let mut raw = Vec::new();
@@ -882,7 +1137,7 @@ pub fn execute_ipc_fetch_with_registry(
     loop {
         if handle.cancelled.load(Ordering::SeqCst) {
             return Err(SecurityError::new(
-                "IPC_FETCH_CANCELLED",
+                "IPC_REQUEST_CANCELLED",
                 "Desktop IPC request was cancelled",
             ));
         }
@@ -891,7 +1146,16 @@ pub fn execute_ipc_fetch_with_registry(
         let _ = stream.set_read_timeout(Some(slice_timeout));
 
         match stream.read(&mut scratch) {
-            Ok(0) => break,
+            Ok(0) => {
+                // P1-03: Check cancellation FIRST on EOF before parsing headers!
+                if handle.cancelled.load(Ordering::SeqCst) {
+                    return Err(SecurityError::new(
+                        "IPC_REQUEST_CANCELLED",
+                        "Desktop IPC request was cancelled",
+                    ));
+                }
+                break;
+            }
             Ok(n) => {
                 let next_len = raw.len().checked_add(n).ok_or_else(|| {
                     SecurityError::new("IPC_RESPONSE_TOO_LARGE", "Upstream response length overflow")
@@ -907,7 +1171,9 @@ pub fn execute_ipc_fetch_with_registry(
             Err(err)
                 if matches!(
                     err.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::Interrupted
                 ) =>
             {
                 continue;
@@ -915,7 +1181,7 @@ pub fn execute_ipc_fetch_with_registry(
             Err(_) => {
                 if handle.cancelled.load(Ordering::SeqCst) {
                     return Err(SecurityError::new(
-                        "IPC_FETCH_CANCELLED",
+                        "IPC_REQUEST_CANCELLED",
                         "Desktop IPC request was cancelled",
                     ));
                 }
@@ -933,38 +1199,19 @@ pub fn execute_ipc_fetch_with_registry(
         }
     }
 
-    let Some(header_pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+    if handle.cancelled.load(Ordering::SeqCst) {
         return Err(SecurityError::new(
-            "IPC_MALFORMED_UPSTREAM_RESPONSE",
-            "Upstream HTTP response missing header separator",
+            "IPC_REQUEST_CANCELLED",
+            "Desktop IPC request was cancelled",
         ));
-    };
-    let header_bytes = &raw[..header_pos];
-    let body_raw = &raw[header_pos + 4..];
+    }
 
-    let head = parse_http_response_head(header_bytes)?;
-    let no_body_status = method == "HEAD" || matches!(head.status, 204 | 205 | 304);
-    let decoded_body = if no_body_status {
-        Vec::new()
-    } else if head.is_chunked {
-        decode_complete_chunked_body(body_raw)?
-    } else if let Some(declared_len) = head.content_length {
-        if body_raw.len() < declared_len {
-            return Err(SecurityError::new(
-                "RESPONSE_TRUNCATED",
-                "Upstream HTTP response ended before declared Content-Length",
-            ));
-        }
-        body_raw[..declared_len].to_vec()
-    } else {
-        body_raw.to_vec()
-    };
-
+    let parsed = parse_bounded_http_response(&raw, MAX_IPC_RESPONSE_BYTES, method == "HEAD")?;
     Ok(DesktopApiFetchResponse {
-        status: head.status,
-        status_text: head.status_text,
-        headers: sanitize_inbound_headers(&head.raw_headers),
-        body_base64: base64_encode(&decoded_body),
+        status: parsed.status,
+        status_text: parsed.status_text,
+        headers: sanitize_inbound_headers(&parsed.raw_headers),
+        body_base64: base64_encode(&parsed.body),
     })
 }
 
@@ -1006,8 +1253,13 @@ impl ActiveSseStream {
     }
 }
 
+struct SseRegistryInner {
+    streams: HashMap<String, Arc<ActiveSseStream>>,
+    pre_closed: VecDeque<(String, u64)>,
+}
+
 pub struct SseStreamRegistry {
-    streams: Mutex<HashMap<String, Arc<ActiveSseStream>>>,
+    inner: Mutex<SseRegistryInner>,
 }
 
 impl Default for SseStreamRegistry {
@@ -1016,43 +1268,111 @@ impl Default for SseStreamRegistry {
     }
 }
 
+/// `'static + Send` RAII SSE reservation created synchronously BEFORE `spawn_blocking` (P1-02 / Bugbot #5108749388).
+pub struct ReservedSseStream {
+    registry: Arc<SseStreamRegistry>,
+    stream_id: String,
+    handle: Arc<ActiveSseStream>,
+    armed: bool,
+}
+
+impl ReservedSseStream {
+    pub fn stream_id(&self) -> &str {
+        &self.stream_id
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl std::fmt::Debug for ReservedSseStream {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReservedSseStream")
+            .field("stream_id", &self.stream_id)
+            .finish()
+    }
+}
+
+impl Drop for ReservedSseStream {
+    fn drop(&mut self) {
+        if self.armed {
+            self.registry.remove(&self.stream_id);
+        }
+    }
+}
+
 impl SseStreamRegistry {
     pub fn new() -> Self {
         Self {
-            streams: Mutex::new(HashMap::new()),
+            inner: Mutex::new(SseRegistryInner {
+                streams: HashMap::new(),
+                pre_closed: VecDeque::new(),
+            }),
         }
     }
 
     pub fn active_count(&self) -> usize {
-        self.streams.lock().map(|g| g.len()).unwrap_or(0)
+        self.inner.lock().map(|g| g.streams.len()).unwrap_or(0)
     }
 
-    fn insert_pre_connect(
-        &self,
+    /// P1-02 + Bugbot #5108749388: Synchronously reserves `stream_id` bound to `session_generation`
+    /// BEFORE `spawn_blocking`. If `close_stream` arrived earlier for the same `stream_id`,
+    /// consumes the tombstone and immediately fails with `IPC_SSE_CANCELLED` (0 connect, 0 chunks, 0 ends).
+    pub fn reserve_stream(
+        self: &Arc<Self>,
         stream_id: String,
-        handle: Arc<ActiveSseStream>,
-    ) -> Result<(), SecurityError> {
-        let mut guard = self.streams.lock().map_err(|_| {
+        session_generation: u64,
+    ) -> Result<ReservedSseStream, SecurityError> {
+        let mut guard = self.inner.lock().map_err(|_| {
             SecurityError::new("SSE_REGISTRY_POISONED", "SSE stream registry lock poisoned")
         })?;
-        if guard.contains_key(&stream_id) {
+        if let Some(pos) = guard
+            .pre_closed
+            .iter()
+            .position(|(id, gen)| id == &stream_id && (*gen == 0 || *gen == session_generation))
+        {
+            guard.pre_closed.remove(pos);
+            return Err(SecurityError::new(
+                "IPC_SSE_CANCELLED",
+                "SSE stream was closed before open registration",
+            ));
+        }
+        if guard.streams.contains_key(&stream_id) {
             return Err(SecurityError::new(
                 "DUPLICATE_STREAM_ID",
                 "SSE stream_id is already registered",
             ));
         }
-        guard.insert(stream_id, handle);
-        Ok(())
+        let handle = Arc::new(ActiveSseStream::new(session_generation));
+        guard
+            .streams
+            .insert(stream_id.clone(), Arc::clone(&handle));
+        Ok(ReservedSseStream {
+            registry: Arc::clone(self),
+            stream_id,
+            handle,
+            armed: true,
+        })
     }
 
     fn remove(&self, stream_id: &str) {
-        if let Ok(mut guard) = self.streams.lock() {
-            guard.remove(stream_id);
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.streams.remove(stream_id);
         }
     }
 
-    /// Idempotent close & reclaim of a single SSE stream (works even while waiting for headers!).
+    /// Idempotent close & reclaim of a single SSE stream (works both while waiting for headers
+    /// AND when `close` races ahead of `open` registration via bounded tombstone — P1-02!).
     pub fn close_stream(&self, stream_id: &str) -> Result<DesktopApiSseCloseReceipt, SecurityError> {
+        self.close_stream_with_generation(stream_id, 0)
+    }
+
+    pub fn close_stream_with_generation(
+        &self,
+        stream_id: &str,
+        session_generation: u64,
+    ) -> Result<DesktopApiSseCloseReceipt, SecurityError> {
         let trimmed = stream_id.trim();
         if trimmed.is_empty() || trimmed.len() > 128 {
             return Err(SecurityError::new(
@@ -1061,10 +1381,27 @@ impl SseStreamRegistry {
             ));
         }
         let removed = {
-            let mut guard = self.streams.lock().map_err(|_| {
+            let mut guard = self.inner.lock().map_err(|_| {
                 SecurityError::new("SSE_REGISTRY_POISONED", "SSE stream registry lock poisoned")
             })?;
-            guard.remove(trimmed)
+            if let Some(handle) = guard.streams.remove(trimmed) {
+                Some(handle)
+            } else {
+                if trimmed.starts_with("sse_")
+                    && !guard
+                        .pre_closed
+                        .iter()
+                        .any(|(id, g)| id == trimmed && *g == session_generation)
+                {
+                    if guard.pre_closed.len() >= MAX_TOMBSTONE_ENTRIES {
+                        guard.pre_closed.pop_front();
+                    }
+                    guard
+                        .pre_closed
+                        .push_back((trimmed.to_string(), session_generation));
+                }
+                None
+            }
         };
         if let Some(handle) = removed {
             handle.cancel();
@@ -1084,8 +1421,11 @@ impl SseStreamRegistry {
 
     /// Bulk-disconnect ALL active and connecting/header-waiting SSE streams immediately.
     pub fn close_all_streams(&self) -> usize {
-        let drained: Vec<Arc<ActiveSseStream>> = match self.streams.lock() {
-            Ok(mut guard) => guard.drain().map(|(_, h)| h).collect(),
+        let drained: Vec<Arc<ActiveSseStream>> = match self.inner.lock() {
+            Ok(mut guard) => {
+                guard.pre_closed.clear();
+                guard.streams.drain().map(|(_, h)| h).collect()
+            }
             Err(_) => return 0,
         };
         let count = drained.len();
@@ -1097,14 +1437,20 @@ impl SseStreamRegistry {
 
     /// Closes any stream bound to an older `session_generation`.
     pub fn close_stale_generation_streams(&self, active_generation: u64) -> usize {
-        let stale: Vec<Arc<ActiveSseStream>> = match self.streams.lock() {
+        let stale: Vec<Arc<ActiveSseStream>> = match self.inner.lock() {
             Ok(mut guard) => {
+                guard
+                    .pre_closed
+                    .retain(|(_, gen)| *gen == 0 || *gen == active_generation);
                 let keys: Vec<String> = guard
+                    .streams
                     .iter()
                     .filter(|(_, h)| h.session_generation != active_generation)
                     .map(|(k, _)| k.clone())
                     .collect();
-                keys.into_iter().filter_map(|k| guard.remove(&k)).collect()
+                keys.into_iter()
+                    .filter_map(|k| guard.streams.remove(&k))
+                    .collect()
             }
             Err(_) => return 0,
         };
@@ -1115,8 +1461,7 @@ impl SseStreamRegistry {
         count
     }
 
-    /// Opens an SSE stream (`GET` or `POST` with optional body) strictly inside Rust memory.
-    /// P1-02: Pre-registers the cancellable stream handle BEFORE TCP connect and header read!
+    /// Convenience wrapper that reserves & opens an SSE stream in one step.
     pub fn open_sse_stream_with_emitter<F>(
         self: &Arc<Self>,
         creds: &ActiveRuntimeCredentials,
@@ -1127,49 +1472,28 @@ impl SseStreamRegistry {
     where
         F: Fn(DesktopSseChannelEvent) -> Result<(), String> + Send + 'static,
     {
-        let method = validate_ipc_method(&req.method, &["GET", "POST"])?;
-        let path = validate_ipc_request_path(&req.path)?;
-        let mut outbound_headers = sanitize_outbound_headers(&req.headers)?;
-        outbound_headers
-            .entry("accept".to_string())
-            .or_insert_with(|| "text/event-stream".to_string());
-        let body_bytes = decode_request_body(req.body.as_deref(), req.body_base64.as_deref())?;
+        let open_deadline = compute_ipc_deadline(req.timeout_ms);
+        let stream_id = resolve_client_stream_id(req.client_stream_id.as_deref())?;
+        let reserved = self.reserve_stream(stream_id, session_generation)?;
+        self.open_sse_stream_with_reserved_handle(creds, req, open_deadline, reserved, emit)
+    }
 
-        let stream_id = match req.client_stream_id.as_deref() {
-            Some(cid) => validate_client_stream_id(cid)?,
-            None => format!("sse_{}", generate_csprng_hex(12)?),
-        };
-
-        let (host, port) = parse_loopback_runtime_addr(&creds.api_base_url)?;
-        let addr = SocketAddr::from(([127, 0, 0, 1], port));
-        let open_timeout_ms = req
-            .timeout_ms
-            .unwrap_or(DEFAULT_IPC_FETCH_TIMEOUT_MS)
-            .clamp(MIN_IPC_FETCH_TIMEOUT_MS, MAX_IPC_FETCH_TIMEOUT_MS);
-        let open_deadline = Instant::now() + Duration::from_millis(open_timeout_ms);
-
-        // P1-02: Register cancellable stream handle BEFORE TCP connect and header read!
-        let handle = Arc::new(ActiveSseStream::new(session_generation));
+    /// Opens an SSE stream (`GET` or `POST` with optional body) using a handle ALREADY reserved
+    /// synchronously under the session lock BEFORE `spawn_blocking` (P1-02 / Bugbot #5108749388).
+    pub fn open_sse_stream_with_reserved_handle<F>(
+        self: &Arc<Self>,
+        creds: &ActiveRuntimeCredentials,
+        req: &DesktopApiSseOpenRequest,
+        open_deadline: Instant,
+        mut reserved: ReservedSseStream,
+        emit: F,
+    ) -> Result<DesktopApiSseOpenResponse, SecurityError>
+    where
+        F: Fn(DesktopSseChannelEvent) -> Result<(), String> + Send + 'static,
+    {
+        let stream_id = reserved.stream_id.clone();
+        let handle = Arc::clone(&reserved.handle);
         let cancelled = Arc::clone(&handle.cancelled);
-        self.insert_pre_connect(stream_id.clone(), Arc::clone(&handle))?;
-
-        struct PreSpawnGuard<'a> {
-            registry: &'a SseStreamRegistry,
-            stream_id: String,
-            armed: bool,
-        }
-        impl<'a> Drop for PreSpawnGuard<'a> {
-            fn drop(&mut self) {
-                if self.armed {
-                    self.registry.remove(&self.stream_id);
-                }
-            }
-        }
-        let mut pre_spawn_guard = PreSpawnGuard {
-            registry: self,
-            stream_id: stream_id.clone(),
-            armed: true,
-        };
 
         if cancelled.load(Ordering::SeqCst) {
             return Err(SecurityError::new(
@@ -1178,6 +1502,17 @@ impl SseStreamRegistry {
             ));
         }
 
+        let method = validate_ipc_method(&req.method, &["GET", "POST"])?;
+        let path = validate_ipc_request_path(&req.path)?;
+        let mut outbound_headers = sanitize_outbound_headers(&req.headers)?;
+        outbound_headers
+            .entry("accept".to_string())
+            .or_insert_with(|| "text/event-stream".to_string());
+        let body_bytes = decode_request_body(req.body.as_deref(), req.body_base64.as_deref())?;
+
+        let (host, port) = parse_loopback_runtime_addr(&creds.api_base_url)?;
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+
         let connect_rem = remaining_deadline(open_deadline, "IPC_SSE_OPEN_TIMEOUT")?;
         let mut stream = TcpStream::connect_timeout(&addr, connect_rem).map_err(|_| {
             if cancelled.load(Ordering::SeqCst) {
@@ -1185,7 +1520,10 @@ impl SseStreamRegistry {
             } else if Instant::now() >= open_deadline {
                 SecurityError::new("IPC_SSE_OPEN_TIMEOUT", "SSE upstream connect timed out")
             } else {
-                SecurityError::new("IPC_SSE_UPSTREAM_UNREACHABLE", "SSE loopback upstream unreachable")
+                SecurityError::new(
+                    "IPC_SSE_UPSTREAM_UNREACHABLE",
+                    "SSE loopback upstream unreachable",
+                )
             }
         })?;
 
@@ -1227,16 +1565,15 @@ impl SseStreamRegistry {
         wire.extend_from_slice(b"\r\n");
         wire.extend_from_slice(&body_bytes);
 
-        let write_rem = remaining_deadline(open_deadline, "IPC_SSE_OPEN_TIMEOUT")?;
-        let _ = stream.set_write_timeout(Some(write_rem));
-        stream.write_all(&wire).map_err(|_| {
-            if cancelled.load(Ordering::SeqCst) {
-                SecurityError::new("IPC_SSE_CANCELLED", "SSE open cancelled during request write")
-            } else {
-                SecurityError::new("IPC_SSE_WRITE_ERROR", "Failed to write SSE open request")
-            }
-        })?;
-        let _ = stream.flush();
+        write_all_with_deadline_and_cancel(
+            &mut stream,
+            &wire,
+            open_deadline,
+            &cancelled,
+            "IPC_SSE_CANCELLED",
+            "IPC_SSE_OPEN_TIMEOUT",
+            "IPC_SSE_WRITE_ERROR",
+        )?;
 
         // Read response headers incrementally with short poll slices so close_stream / close_all_streams
         // immediately interrupts header waiting (P1-02).
@@ -1292,7 +1629,9 @@ impl SseStreamRegistry {
                 Err(err)
                     if matches!(
                         err.kind(),
-                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        std::io::ErrorKind::WouldBlock
+                            | std::io::ErrorKind::TimedOut
+                            | std::io::ErrorKind::Interrupted
                     ) =>
                 {
                     continue;
@@ -1317,7 +1656,7 @@ impl SseStreamRegistry {
         let head = parse_http_response_head(header_bytes)?;
         let sanitized_headers = sanitize_inbound_headers(&head.raw_headers);
 
-        // Null-body statuses (204/205/304) have no stream body; unregister immediately without spawning thread!
+        // Null-body statuses (204/205/304) have no stream body; drop reserved guard to unregister immediately!
         if matches!(head.status, 204 | 205 | 304) {
             let _ = stream.shutdown(Shutdown::Both);
             return Ok(DesktopApiSseOpenResponse {
@@ -1328,7 +1667,7 @@ impl SseStreamRegistry {
         }
 
         let _ = stream.set_read_timeout(Some(Duration::from_millis(IO_POLL_SLICE_MS)));
-        pre_spawn_guard.armed = false;
+        reserved.disarm();
 
         let registry_ref = Arc::clone(self);
         let sid = stream_id.clone();
@@ -1417,6 +1756,20 @@ fn pump_sse_body<F>(
                 });
                 return;
             }
+        }
+    } else if let Some(expected_len) = declared_content_length {
+        // P1-04: Strictly cap non-chunked SSE delivery at declared Content-Length (never emit surplus bytes!).
+        let take = initial_body.len().min(expected_len);
+        if take > 0 && !emit_payload(&initial_body[..take]) {
+            return;
+        }
+        non_chunked_received = take;
+        if non_chunked_received >= expected_len {
+            let _ = emit(DesktopSseChannelEvent::End {
+                stream_id: stream_id.to_string(),
+                reason: "eof".to_string(),
+            });
+            return;
         }
     } else if !initial_body.is_empty() {
         non_chunked_received = non_chunked_received.saturating_add(initial_body.len());
@@ -1511,6 +1864,20 @@ fn pump_sse_body<F>(
                             });
                             return;
                         }
+                    }
+                } else if let Some(expected_len) = declared_content_length {
+                    let remaining = expected_len.saturating_sub(non_chunked_received);
+                    let take = n.min(remaining);
+                    if take > 0 && !emit_payload(&read_buf[..take]) {
+                        return;
+                    }
+                    non_chunked_received = non_chunked_received.saturating_add(take);
+                    if non_chunked_received >= expected_len {
+                        let _ = emit(DesktopSseChannelEvent::End {
+                            stream_id: stream_id.to_string(),
+                            reason: "eof".to_string(),
+                        });
+                        return;
                     }
                 } else {
                     non_chunked_received = non_chunked_received.saturating_add(n);
@@ -1704,9 +2071,12 @@ impl QuickDraftStore {
         }
     }
 
+    /// P0-01: Always requires the authenticated active partition `active_issuer_fingerprint`
+    /// supplied by `DesktopSessionCoordinator` (zero fallback to all-zero placeholder partition!).
     pub fn submit(
         &self,
         req: &QuickDraftSubmissionRequest,
+        active_issuer_fingerprint: &str,
     ) -> Result<QuickDraftReceipt, SecurityError> {
         let client_id = req.draft_client_id.trim();
         if client_id.len() < 4
@@ -1721,10 +2091,24 @@ impl QuickDraftStore {
             ));
         }
 
-        let scope_fp = match req.issuer_fingerprint.as_deref() {
-            Some(fp) if !fp.is_empty() => validate_issuer_fingerprint(fp)?,
-            _ => "0000000000000000000000000000000000000000000000000000000000000000".to_string(),
-        };
+        let scope_fp = validate_issuer_fingerprint(active_issuer_fingerprint)?;
+        if scope_fp.bytes().all(|b| b == b'0') {
+            return Err(SecurityError::new(
+                "INVALID_ISSUER_FINGERPRINT",
+                "All-zero placeholder issuerFingerprint is rejected",
+            ));
+        }
+        if let Some(req_fp) = req.issuer_fingerprint.as_deref() {
+            if !req_fp.is_empty() {
+                let validated_req_fp = validate_issuer_fingerprint(req_fp)?;
+                if validated_req_fp != scope_fp {
+                    return Err(SecurityError::new(
+                        "ISSUER_PARTITION_MISMATCH",
+                        "Quick draft issuerFingerprint does not match active authenticated partition",
+                    ));
+                }
+            }
+        }
 
         let body = req.body_text.as_str();
         if body.trim().is_empty() {
@@ -1850,6 +2234,7 @@ mod tests {
                 headers: BTreeMap::new(),
                 body: None,
                 body_base64: None,
+                client_request_id: None,
                 timeout_ms: Some(2_000),
             },
         )
@@ -1885,6 +2270,7 @@ mod tests {
                 headers: BTreeMap::new(),
                 body: None,
                 body_base64: None,
+                client_request_id: None,
                 timeout_ms: Some(300),
             },
         )
@@ -2075,6 +2461,7 @@ mod tests {
                 headers: forged_headers,
                 body: None,
                 body_base64: None,
+                client_request_id: None,
                 timeout_ms: Some(2_000),
             },
         )
@@ -2157,5 +2544,197 @@ mod tests {
         assert!(reauth.locked);
         assert!(reauth.pending_revoke_locked);
         assert!(!reauth.credentials_exposed_to_webview);
+    }
+
+    #[test]
+    fn test_p1_02_p1_03_p1_04_preclose_tombstone_single_rest_cancel_sse_content_length_cap_and_draft_partition()
+    {
+        // 1. P1-02: close_stream arriving BEFORE open_sse_stream_with_emitter cancels cleanly (0 chunks, 0 ends, 0 active)
+        let registry = Arc::new(SseStreamRegistry::new());
+        let pre_receipt = registry
+            .close_stream_with_generation("sse_preclosed_race_001", 7)
+            .expect("pre-close");
+        assert!(pre_receipt.closed);
+        let dummy_creds = ActiveRuntimeCredentials {
+            api_base_url: "http://127.0.0.1:9".to_string(),
+            session_token: "p1tok_preclose_0000000000000000000000".to_string(),
+            bearer_assertion: None,
+        };
+        let (ev_tx, ev_rx) = mpsc::channel::<DesktopSseChannelEvent>();
+        let pre_open_err = registry
+            .open_sse_stream_with_emitter(
+                &dummy_creds,
+                &DesktopApiSseOpenRequest {
+                    method: "GET".to_string(),
+                    path: "/api/plane1/ip01/status-events".to_string(),
+                    headers: BTreeMap::new(),
+                    body: None,
+                    body_base64: None,
+                    client_stream_id: Some("sse_preclosed_race_001".to_string()),
+                    timeout_ms: Some(1_000),
+                },
+                7,
+                move |ev| {
+                    let _ = ev_tx.send(ev);
+                    Ok(())
+                },
+            )
+            .unwrap_err();
+        assert_eq!(pre_open_err.code, "IPC_SSE_CANCELLED");
+        assert_eq!(registry.active_count(), 0);
+        assert!(ev_rx.try_recv().is_err(), "pre-closed SSE must emit 0 Chunk / 0 End events");
+
+        // 2. P1-03: Single-request REST cancel_request returns IPC_REQUEST_CANCELLED (NEVER IPC_MALFORMED_UPSTREAM_RESPONSE)
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind rest cancel");
+        let port = listener.local_addr().expect("addr").port();
+        let (acc_tx, acc_rx) = mpsc::channel::<()>();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_c = Arc::clone(&stop);
+        let srv = thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let _ = acc_tx.send(());
+                while !stop_c.load(Ordering::SeqCst) {
+                    thread::sleep(Duration::from_millis(15));
+                }
+            }
+        });
+        let fetch_reg = Arc::new(InFlightFetchRegistry::new());
+        let fetch_reg_c = Arc::clone(&fetch_reg);
+        let rest_creds = ActiveRuntimeCredentials {
+            api_base_url: format!("http://127.0.0.1:{}", port),
+            session_token: "p1tok_rest_cancel_0000000000000000000".to_string(),
+            bearer_assertion: None,
+        };
+        let rest_thread = thread::spawn(move || {
+            execute_ipc_fetch_with_registry(
+                &rest_creds,
+                &DesktopApiFetchRequest {
+                    method: "POST".to_string(),
+                    path: "/api/plane1/execution-mode".to_string(),
+                    headers: BTreeMap::new(),
+                    body: Some(r#"{"executionMode":"byok"}"#.to_string()),
+                    body_base64: None,
+                    client_request_id: Some("req_single_cancel_001".to_string()),
+                    timeout_ms: Some(5_000),
+                },
+                &fetch_reg_c,
+            )
+        });
+        acc_rx.recv_timeout(Duration::from_secs(2)).expect("accepted");
+        assert_eq!(fetch_reg.active_count(), 1);
+        assert!(fetch_reg
+            .cancel_request("req_single_cancel_001")
+            .expect("cancel"));
+        let rest_err = rest_thread.join().expect("join rest").unwrap_err();
+        assert_eq!(rest_err.code, "IPC_REQUEST_CANCELLED");
+        assert_eq!(fetch_reg.active_count(), 0);
+        stop.store(true, Ordering::SeqCst);
+        srv.join().expect("join srv");
+
+        // 3. P1-04: Non-chunked SSE enforces exact Content-Length cap (0 surplus bytes emitted!)
+        let listener2 = TcpListener::bind(("127.0.0.1", 0)).expect("bind sse cl");
+        let port2 = listener2.local_addr().expect("addr2").port();
+        let srv2 = thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener2.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                // Declares Content-Length: 10 but writes 20 bytes on the wire!
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 10\r\nConnection: close\r\n\r\n0123456789SURPLUS_XX",
+                );
+                let _ = stream.flush();
+            }
+        });
+        let sse_creds = ActiveRuntimeCredentials {
+            api_base_url: format!("http://127.0.0.1:{}", port2),
+            session_token: "p1tok_sse_cl_cap_00000000000000000000".to_string(),
+            bearer_assertion: None,
+        };
+        let (cl_tx, cl_rx) = mpsc::channel::<DesktopSseChannelEvent>();
+        let _opened = registry
+            .open_sse_stream_with_emitter(
+                &sse_creds,
+                &DesktopApiSseOpenRequest {
+                    method: "GET".to_string(),
+                    path: "/api/plane1/ip01/status-events".to_string(),
+                    headers: BTreeMap::new(),
+                    body: None,
+                    body_base64: None,
+                    client_stream_id: None,
+                    timeout_ms: Some(2_000),
+                },
+                1,
+                move |ev| {
+                    let _ = cl_tx.send(ev);
+                    Ok(())
+                },
+            )
+            .expect("open cl sse");
+        let mut received_bytes = Vec::new();
+        let mut end_count = 0usize;
+        for _ in 0..5 {
+            match cl_rx.recv_timeout(Duration::from_secs(2)).expect("event") {
+                DesktopSseChannelEvent::Chunk { data_base64, .. } => {
+                    received_bytes.extend_from_slice(&base64_decode(&data_base64).expect("b64"));
+                }
+                DesktopSseChannelEvent::End { reason, .. } => {
+                    assert_eq!(reason, "eof");
+                    end_count += 1;
+                    break;
+                }
+                DesktopSseChannelEvent::Error { code, .. } => {
+                    panic!("Unexpected SSE error: {}", code);
+                }
+            }
+        }
+        assert_eq!(received_bytes, b"0123456789");
+        assert_eq!(end_count, 1);
+        srv2.join().expect("join srv2");
+
+        // 4. P0-01: QuickDraftStore rejects all-zero placeholder and cross-partition fingerprints
+        let draft_store = QuickDraftStore::new();
+        let valid_fp = compute_issuer_fingerprint("http://127.0.0.1:3000", "deploy-draft");
+        let other_fp = compute_issuer_fingerprint("http://127.0.0.1:3195", "deploy-other");
+        assert_eq!(
+            draft_store
+                .submit(
+                    &QuickDraftSubmissionRequest {
+                        draft_client_id: "draft_001".to_string(),
+                        body_text: "hello".to_string(),
+                        issuer_fingerprint: None,
+                    },
+                    &"0".repeat(64),
+                )
+                .unwrap_err()
+                .code,
+            "INVALID_ISSUER_FINGERPRINT"
+        );
+        assert_eq!(
+            draft_store
+                .submit(
+                    &QuickDraftSubmissionRequest {
+                        draft_client_id: "draft_001".to_string(),
+                        body_text: "hello".to_string(),
+                        issuer_fingerprint: Some(other_fp),
+                    },
+                    &valid_fp,
+                )
+                .unwrap_err()
+                .code,
+            "ISSUER_PARTITION_MISMATCH"
+        );
+        let ok_draft = draft_store
+            .submit(
+                &QuickDraftSubmissionRequest {
+                    draft_client_id: "draft_001".to_string(),
+                    body_text: "hello".to_string(),
+                    issuer_fingerprint: None,
+                },
+                &valid_fp,
+            )
+            .expect("authenticated partition draft succeeds");
+        assert!(ok_draft.accepted && !ok_draft.duplicate);
     }
 }

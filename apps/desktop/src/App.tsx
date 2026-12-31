@@ -263,7 +263,7 @@ export function App() {
   const [plane1Session, setPlane1Session] =
     useState<SanitizedSessionView | null>(null);
   const [lastKnownIssuerFingerprint, setLastKnownIssuerFingerprint] =
-    useState<string>('0'.repeat(64));
+    useState<string | null>(null);
   const [nativeAuthReceipt, setNativeAuthReceipt] =
     useState<NativeAuthSheetReceipt | null>(null);
   const [plane1Loading, setPlane1Loading] = useState<boolean>(true);
@@ -274,6 +274,12 @@ export function App() {
   const [plane1RetryNonce, setPlane1RetryNonce] = useState<number>(0);
 
   const tauriNativeMode = isTauriRuntime();
+  // P0-01: In Tauri Desktop runtime, business panels (including #f04-verify) require authenticated & unlocked session!
+  const isTauriAuthenticated =
+    !tauriNativeMode ||
+    Boolean(
+      plane1Session && plane1Session.authenticated && !plane1Session.locked,
+    );
 
   const plane1FetchImpl = useMemo<typeof fetch>(() => {
     if (
@@ -357,6 +363,8 @@ export function App() {
   const originGenRef = useRef<number>(1);
   const currentOriginRef = useRef<string>(ALLOWED_BACKEND_PRESETS[0].url);
   const channelGenRef = useRef<number>(1);
+  /** Monotonic desktop session view generation; bumped immediately on revoke to discard late startup responses (P0-02). */
+  const sessionViewGenerationRef = useRef<number>(1);
   /** Shared monotonic generation serializing login, modal-cancel, channel switch, revoke & signout (P1-02b). */
   const authChannelGenRef = useRef<number>(1);
   const loginPendingRef = useRef<boolean>(false);
@@ -492,16 +500,18 @@ export function App() {
 
   // Out-of-band Plane 1 sanitized session state via C3 zero-credential IPC;
   // P0-01 Hard Gate: ONLY mount business cockpit when `authenticated === true && !locked`!
+  // P0-02: Guards against late startup responses overtaking an in-flight/completed revoke via sessionViewGenerationRef.
   useEffect(() => {
     let cancelled = false;
+    const reqGen = ++sessionViewGenerationRef.current;
     setPlane1Loading(true);
     setPlane1Error(null);
     setCockpitHydrationError(null);
 
     void getDesktopSessionState()
       .then((view) => {
-        if (cancelled) return;
-        if (view.issuer_fingerprint) {
+        if (cancelled || sessionViewGenerationRef.current !== reqGen) return;
+        if (view.issuer_fingerprint && !/^0{64}$/.test(view.issuer_fingerprint)) {
           setLastKnownIssuerFingerprint(view.issuer_fingerprint);
         }
         if (!view.authenticated || view.locked) {
@@ -525,7 +535,7 @@ export function App() {
         setPlane1Loading(false);
       })
       .catch((err: unknown) => {
-        if (cancelled) return;
+        if (cancelled || sessionViewGenerationRef.current !== reqGen) return;
         const normalized = normalizeSecurityError(err);
         setPlane1Session(null);
         setPlane1Error(`${normalized.code}: ${normalized.message}`);
@@ -798,12 +808,19 @@ export function App() {
 
   const handleNativeAuthSheetTrigger = useCallback(
     async (mode: 'sign_in' | 'reauth_for_revoke' | 'unlock_check') => {
+      const targetFp =
+        plane1Session?.issuer_fingerprint ?? lastKnownIssuerFingerprint;
+      if (!targetFp || /^0{64}$/.test(targetFp)) {
+        setAuthBanner(
+          'UNAUTHENTICATED: 缺少有效部署分区 issuerFingerprint，请先刷新会话状态。',
+        );
+        return;
+      }
       setLoginPending(true);
       setAuthBanner(null);
       try {
         const receipt = await openNativeAuthSheet({
-          issuerFingerprint:
-            plane1Session?.issuer_fingerprint ?? lastKnownIssuerFingerprint,
+          issuerFingerprint: targetFp,
           mode,
         });
         setNativeAuthReceipt(receipt);
@@ -1070,40 +1087,59 @@ export function App() {
     setRevokeError(entryLockReason);
 
     try {
-      // P0-02: In Tauri runtime, ALWAYS drive ordered native revoke FIRST (persist partition lock ->
-      // cancel in-flight REST -> disconnect all SSE -> wipe credentials -> unmount cockpit synchronously)
-      // WITHOUT waiting on remote control-plane network!
+      // P0-02 + Bugbot #5108749371: In Tauri runtime, ALWAYS drive ordered native revoke FIRST
+      // using the active authenticated partition ONLY (NEVER send all-zero placeholder or Wave 0 synthetic actor/tenant).
+      // Bump sessionViewGenerationRef synchronously so any late startup getDesktopSessionState response is discarded!
       if (isTauriRuntime()) {
         const targetFp =
           plane1Session?.issuer_fingerprint ?? lastKnownIssuerFingerprint;
-        // Immediately unmount cockpit & clear frontend session view
+        if (
+          !targetFp ||
+          /^0{64}$/.test(targetFp) ||
+          (!plane1Session?.authenticated && !revokedCleared)
+        ) {
+          setRevokeError(
+            'UNAUTHENTICATED: 当前无已认证的桌面会话分区，已拒绝发起原生撤权。',
+          );
+          return;
+        }
+        // Synchronously invalidate any in-flight startup getDesktopSessionState() response & unmount cockpit!
+        sessionViewGenerationRef.current += 1;
+        setPlane1Loading(false);
         setPlane1Session(null);
         setPlane1Error('SESSION_LOCKED: 正在执行原生撤权并落盘分区写锁…');
         setRevokedCleared(true);
         setLoginPasscode('');
 
-        const nativeReceipt = await revokeDesktopSessionNative({
-          issuerFingerprint: targetFp,
-          tenantId: sessionState.actor?.tenantId ?? SYNTHETIC_TENANT.tenantId,
-          actorId: sessionState.actor?.actorId ?? loginActorId,
-          targetControlEpoch: releaseEpoch + 1,
-          reasonCode: 'user_stop_or_plan_only',
-        });
-        setNativeAuthReceipt(nativeReceipt);
-        setPlane1Session(null);
-        setPlane1Error(
-          `SESSION_LOCKED: 原生撤权已落盘分区锁（op=${nativeReceipt.revoke_operation_id ?? 'active'}，已断开 ${nativeReceipt.disconnected_sse_count} 条 SSE 流与 ${nativeReceipt.cancelled_fetch_count} 个在途请求）。`,
-        );
-        setSessionState(
-          createInitialDesktopSessionState(
-            executionMode,
-            policyEpoch,
-            releaseEpoch + 1,
-          ),
-        );
-        setAuthBanner(
-          `原生撤权已完成（locked=true，SSE 全断=${nativeReceipt.disconnected_sse_count}，旧凭据已销毁，需经原生认证单补推核验后方可解锁）。`,
-        );
+        try {
+          const nativeReceipt = await revokeDesktopSessionNative({
+            issuerFingerprint: targetFp,
+            targetControlEpoch: releaseEpoch + 1,
+            reasonCode: 'user_stop_or_plan_only',
+          });
+          setNativeAuthReceipt(nativeReceipt);
+          setPlane1Session(null);
+          setPlane1Error(
+            `SESSION_LOCKED: 原生撤权已落盘分区锁（op=${nativeReceipt.revoke_operation_id ?? 'active'}，已断开 ${nativeReceipt.disconnected_sse_count} 条 SSE 流与 ${nativeReceipt.cancelled_fetch_count} 个在途请求）。`,
+          );
+          setSessionState(
+            createInitialDesktopSessionState(
+              executionMode,
+              policyEpoch,
+              releaseEpoch + 1,
+            ),
+          );
+          setAuthBanner(
+            `原生撤权已完成（locked=true，SSE 全断=${nativeReceipt.disconnected_sse_count}，旧凭据已销毁，需经原生认证单补推核验后方可解锁）。`,
+          );
+        } catch (err) {
+          const normalized = normalizeSecurityError(err);
+          setPlane1Session(null);
+          setRevokedCleared(true);
+          const persistErrMsg = `原生撤权锁持久化失败（${normalized.code}）：在途流已断开且会话已锁定，请重试撤权或检查本地磁盘权限。`;
+          setPlane1Error(`SESSION_LOCKED: ${persistErrMsg}`);
+          setRevokeError(persistErrMsg);
+        }
         return;
       }
 
@@ -1856,7 +1892,10 @@ export function App() {
           <button
             type="button"
             className="btn danger"
-            disabled={revokePending}
+            disabled={
+              revokePending ||
+              (tauriNativeMode && !plane1Session?.authenticated && !revokedCleared)
+            }
             onClick={() => void handleRevokeClearAll()}
             data-testid="desktop-c01-revoke-btn"
           >
@@ -2046,26 +2085,48 @@ export function App() {
               </div>
               <div className="desktop-overlay-body">
                 {activeDrawer === 'f04' ? (
-                  <F04ArtifactPanel
-                    currentReleaseEpoch={releaseEpoch}
-                    policyEpoch={policyEpoch}
-                    serverUrl={activeOrigin}
-                    sessionToken={sessionState.sessionToken}
-                    sessionOrigin={sessionState.origin}
-                    authStatus={sessionState.status}
-                    backendReachable={backendStatus.reachable}
-                    revokedCleared={revokedCleared}
-                    lastFocusRestored={lastFocusRestored}
-                    autoRunVerify={autoRunF04}
-                    onOpenCommandPalette={openCommandPaletteModal}
-                    onVerificationUpdate={setF04StatusSummary}
-                    onAuthInvalidated={(reason) => {
-                      invalidateControlPlaneSession(reason);
-                    }}
-                    onServerEpochAdvance={(nextEpoch) => {
-                      setReleaseEpoch((prev) => Math.max(prev, nextEpoch));
-                    }}
-                  />
+                  isTauriAuthenticated ? (
+                    <F04ArtifactPanel
+                      currentReleaseEpoch={releaseEpoch}
+                      policyEpoch={policyEpoch}
+                      serverUrl={activeOrigin}
+                      sessionToken={sessionState.sessionToken}
+                      sessionOrigin={sessionState.origin}
+                      authStatus={sessionState.status}
+                      backendReachable={backendStatus.reachable}
+                      revokedCleared={revokedCleared}
+                      lastFocusRestored={lastFocusRestored}
+                      autoRunVerify={autoRunF04}
+                      onOpenCommandPalette={openCommandPaletteModal}
+                      onVerificationUpdate={setF04StatusSummary}
+                      onAuthInvalidated={(reason) => {
+                        invalidateControlPlaneSession(reason);
+                      }}
+                      onServerEpochAdvance={(nextEpoch) => {
+                        setReleaseEpoch((prev) => Math.max(prev, nextEpoch));
+                      }}
+                    />
+                  ) : (
+                    <div
+                      className="tile"
+                      data-testid="desktop-f04-auth-locked-gate"
+                      style={{ padding: 16 }}
+                    >
+                      <h3 style={{ marginTop: 0 }}>
+                        F04 工件核验已锁定（未通过原生会话认证）
+                      </h3>
+                      <p>
+                        Tauri 桌面模式下，空 Keychain、异常重启（dirty）或撤权锁定状态严禁挂载 F04 工件面板或调用工件读写 IPC。请先通过原生认证单完成认证。
+                      </p>
+                      <button
+                        type="button"
+                        className="btn primary"
+                        onClick={openReloginModal}
+                      >
+                        打开原生认证单
+                      </button>
+                    </div>
+                  )
                 ) : (
                   <F05CapabilitiesPanel
                     currentReleaseEpoch={releaseEpoch}

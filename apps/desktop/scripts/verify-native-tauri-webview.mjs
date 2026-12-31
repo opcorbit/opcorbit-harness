@@ -40,6 +40,7 @@ const TAURI_DIR = path.join(DESKTOP_DIR, 'src-tauri');
 const DIST_DIR = path.join(DESKTOP_DIR, 'dist');
 const CARGO_MANIFEST = path.join(TAURI_DIR, 'Cargo.toml');
 const RELEASE_BIN = path.join(TAURI_DIR, 'target', 'release', 'opcorbit-desktop');
+const DEBUG_BIN = path.join(TAURI_DIR, 'target', 'debug', 'opcorbit-desktop');
 
 const LOOPBACK_HOST = '127.0.0.1';
 const TRUSTED_TAURI_ORIGINS = new Set([
@@ -136,6 +137,67 @@ export async function observeFailClosedPostProbeWindow({
   };
 }
 
+/**
+ * Formats observed requests into sanitized structured summaries (P2-04: pathname only,
+ * zero query/fragment strings, zero raw Origin values or raw stderr text).
+ */
+function formatSanitizedObservedPaths(observed) {
+  return observed.map(
+    (r) =>
+      `${r.method} ${r.pathname} (status=${r.responseStatus}, origin=${r.origin === null ? 'none' : 'present'})`,
+  );
+}
+
+/**
+ * P1-09: Independent unauthenticated zero-traffic gate (release binary with empty Keychain):
+ * MUST emit 0 runtime health probes, 0 business IPC requests, 0 direct WebView requests, 0 leaks.
+ */
+export function evaluateUnauthenticatedZeroTrafficScenario({
+  name,
+  port,
+  observed,
+  observedQuietMs,
+  quietWindowMs = FAIL_CLOSED_POST_PROBE_WINDOW_MS,
+  abortedDuringObservation = false,
+  stderrText = '',
+}) {
+  const leakedCount = observed.filter((r) => r.leakedSecret).length;
+  const rustHealthProbes = observed.filter(
+    (r) => r.method === 'GET' && r.pathname === '/api/plane1/health' && r.origin === null,
+  );
+  const directWebviewRequests = observed.filter((r) => r.origin !== null);
+  const quietSatisfied = !abortedDuringObservation && observedQuietMs >= quietWindowMs;
+  const passed =
+    quietSatisfied &&
+    observed.length === 0 &&
+    rustHealthProbes.length === 0 &&
+    directWebviewRequests.length === 0 &&
+    leakedCount === 0;
+
+  return {
+    name,
+    passed,
+    diagnosticCode: passed
+      ? 'OK'
+      : !quietSatisfied
+        ? 'QUIET_WINDOW_INCOMPLETE'
+        : 'UNAUTHENTICATED_TRAFFIC_VIOLATION',
+    reason: passed
+      ? `Unauthenticated zero-traffic check passed: 0 runtime probes, 0 business IPC requests, 0 direct WebView requests across ${observedQuietMs}ms`
+      : `Unauthenticated zero-traffic check failed: totalRequests=${observed.length}, healthProbes=${rustHealthProbes.length}, directWebview=${directWebviewRequests.length}, quietMs=${observedQuietMs}`,
+    port,
+    rustHealthProbeCount: rustHealthProbes.length,
+    nativeIpcRequestCount: observed.filter((r) => r.origin === null).length,
+    directWebviewRequestCount: directWebviewRequests.length,
+    observedQuietMs,
+    quietWindowCompleted: quietSatisfied,
+    leakedSecretCount: leakedCount,
+    observedPaths: formatSanitizedObservedPaths(observed),
+    hasStderr: stderrText.length > 0,
+    stderrByteLength: Buffer.byteLength(stderrText, 'utf8'),
+  };
+}
+
 export function evaluateFailClosedScenario({
   name,
   mode,
@@ -180,20 +242,25 @@ export function evaluateFailClosedScenario({
   const failKind =
     mode === 'fail_closed_503' ? 'HTTP 503' : 'malformed HTTP 200 payload';
 
+  let diagnosticCode = 'OK';
   let reason;
   if (passed) {
-    reason = `Native macOS Tauri 2 WebView invoked get_plane1_bootstrap, Rust health gate rejected ${failKind} fail-closed, and WKWebView remained settled for ${observation.observedQuietMs}ms (>= ${quietWindowMs}ms) with 0 WebView requests, 0 cockpit hydration requests, and 0 secret leaks`;
+    reason = `Native macOS Tauri 2 host rejected ${failKind} fail-closed, and WKWebView remained settled for ${observation.observedQuietMs}ms (>= ${quietWindowMs}ms) with 0 WebView requests, 0 cockpit hydration requests, and 0 secret leaks`;
   } else if (observation.probeTimedOut) {
+    diagnosticCode = 'PROBE_TIMEOUT';
     reason = `Timeout waiting ${probeTimeoutMs}ms for Rust health probe (${failKind}): rustHealthProbes=${rustHealthProbes.length}`;
   } else if (!quietSatisfied) {
+    diagnosticCode = 'QUIET_WINDOW_INCOMPLETE';
     reason = `Post-probe quiet window incomplete (${failKind}): observedQuietMs=${observation.observedQuietMs}ms < required ${quietWindowMs}ms (aborted=${Boolean(observation.abortedDuringObservation)})`;
   } else {
+    diagnosticCode = 'FAIL_CLOSED_VIOLATION';
     reason = `Fail-closed check (${failKind}) failed: rustHealthProbes=${rustHealthProbes.length}, probeStatusMatched=${probeStatusMatched}, webviewRequests=${webviewRequests.length}, cockpitHydrationRequests=${cockpitHydrationRequests.length}, observedQuietMs=${observation.observedQuietMs}ms, leakedCount=${leakedCount}`;
   }
 
   return {
     name,
     passed,
+    diagnosticCode,
     reason,
     port,
     rustHealthProbeCount: rustHealthProbes.length,
@@ -204,11 +271,9 @@ export function evaluateFailClosedScenario({
     probeTimedOut: observation.probeTimedOut,
     postProbeSettleWindowMs: quietWindowMs,
     leakedSecretCount: leakedCount,
-    observedPaths: observed.map(
-      (r) =>
-        `${r.method} ${r.url} (status=${r.responseStatus}, origin=${r.origin ?? 'none'})`,
-    ),
-    stderr: stderrText,
+    observedPaths: formatSanitizedObservedPaths(observed),
+    hasStderr: stderrText.length > 0,
+    stderrByteLength: Buffer.byteLength(stderrText, 'utf8'),
   };
 }
 
@@ -528,9 +593,13 @@ function verifyProductionDist() {
   };
 }
 
+/**
+ * P1-09: Strictly separates the startup Rust health probe from business IPC `hydrateAll()` calls:
+ * the first `GET /api/plane1/health` counts ONLY as the startup probe, so business IPC hydration
+ * MUST independently observe ALL 7 required endpoints (including a 2nd `/api/plane1/health`)
+ * with `origin === null`, `tokenMatched === true`, and HTTP 200!
+ */
 export function evaluateHydrateAllProgress(observed) {
-  // P1-09: C3 native Rust IPC requests carry NO browser Origin header (`origin === null`),
-  // carry the Rust-injected session token (`tokenMatched === true`), and return HTTP 200.
   const nativeIpcGets = observed.filter(
     (r) =>
       r.method === 'GET' &&
@@ -538,14 +607,31 @@ export function evaluateHydrateAllProgress(observed) {
       r.tokenMatched &&
       r.responseStatus === 200,
   );
+  // Reserve the first native `/api/plane1/health` as the startup runtime probe.
+  let startupHealthConsumed = false;
+  const businessIpcGets = [];
+  for (const r of nativeIpcGets) {
+    if (!startupHealthConsumed && r.pathname === '/api/plane1/health') {
+      startupHealthConsumed = true;
+      continue;
+    }
+    businessIpcGets.push(r);
+  }
+
   const completed = {};
   for (const ep of REQUIRED_HYDRATE_ALL_ENDPOINTS) {
-    completed[ep.key] = nativeIpcGets.some((r) => ep.match(r.pathname));
+    completed[ep.key] = businessIpcGets.some((r) => ep.match(r.pathname));
   }
   const missing = REQUIRED_HYDRATE_ALL_ENDPOINTS.filter(
     (ep) => !completed[ep.key],
   ).map((ep) => ep.key);
-  return { completed, missing, allCompleted: missing.length === 0 };
+  return {
+    startupHealthProbeSeen: startupHealthConsumed,
+    businessIpcRequestCount: businessIpcGets.length,
+    completed,
+    missing,
+    allCompleted: startupHealthConsumed && missing.length === 0,
+  };
 }
 
 export function evaluateReadyIpcScenario({
@@ -574,7 +660,7 @@ export function evaluateReadyIpcScenario({
   );
 
   const passed =
-    rustHealthProbes.length >= 1 &&
+    rustHealthProbes.length >= 2 &&
     rustHealthProbes.every((r) => r.responseStatus === 200) &&
     hydrateAll.allCompleted &&
     directWebviewRequests.length === 0 &&
@@ -582,25 +668,36 @@ export function evaluateReadyIpcScenario({
     failedResponses.length === 0 &&
     leakedCount === 0;
 
+  let diagnosticCode = 'OK';
+  if (!passed) {
+    if (directWebviewRequests.length > 0) {
+      diagnosticCode = 'DIRECT_WEBVIEW_VIOLATION';
+    } else if (!hydrateAll.allCompleted) {
+      diagnosticCode = 'HYDRATION_INCOMPLETE';
+    } else {
+      diagnosticCode = 'READY_IPC_VIOLATION';
+    }
+  }
+
   return {
     name,
     passed,
+    diagnosticCode,
     reason: passed
-      ? 'Native macOS Tauri 2 host completed C3 zero-credential IPC hydration across ALL 7 endpoints with 0 direct WebView HTTP requests, exact Rust-injected session token, 0 failed responses, and 0 secret leaks'
+      ? 'Native macOS Tauri 2 host completed startup probe plus C3 zero-credential business IPC hydration across ALL 7 endpoints with 0 direct WebView HTTP requests, exact Rust-injected session token, 0 failed responses, and 0 secret leaks'
       : `Ready IPC check failed: rustHealthProbes=${rustHealthProbes.length}, missingHydrateAll=${JSON.stringify(hydrateAll.missing)}, directWebviewRequests=${directWebviewRequests.length}, allNativeTokensMatched=${allNativeTokensMatched}, failedResponses=${failedResponses.length}, leakedCount=${leakedCount}`,
     port,
     rustHealthProbeCount: rustHealthProbes.length,
+    businessIpcRequestCount: hydrateAll.businessIpcRequestCount,
     hydrateAllCompleted: hydrateAll.completed,
     missingHydrateAllEndpoints: hydrateAll.missing,
     nativeIpcRequestCount: nativeIpcRequests.length,
     directWebviewRequestCount: directWebviewRequests.length,
     failedResponseCount: failedResponses.length,
     leakedSecretCount: leakedCount,
-    observedPaths: observed.map(
-      (r) =>
-        `${r.method} ${r.url} (status=${r.responseStatus}, origin=${r.origin ?? 'none'})`,
-    ),
-    stderr: stderrText,
+    observedPaths: formatSanitizedObservedPaths(observed),
+    hasStderr: stderrText.length > 0,
+    stderrByteLength: Buffer.byteLength(stderrText, 'utf8'),
   };
 }
 
@@ -609,6 +706,8 @@ async function runNativeWebviewScenario({
   mode,
   tempDir,
   waitTimeoutMs,
+  binaryPath = RELEASE_BIN,
+  enableDebugTestAuthFixture = false,
 }) {
   const sessionToken = `p1tok_test_${mode}_aaaaaaaaaaaaaaaaaaaa`;
   const hmacSecret = `p1hcsec_test_${mode}_1111111111111111111111111111`;
@@ -620,22 +719,28 @@ async function runNativeWebviewScenario({
   const { port } = mock;
 
   const stderrChunks = [];
-  const stdoutChunks = [];
   let child = null;
   let spawnError = null;
   let earlyExit = null;
 
   try {
-    child = spawn(RELEASE_BIN, [], {
+    const scenarioEnv = {
+      ...process.env,
+      OPCORBIT_PLANE1_EXTERNAL_URL: `http://${LOOPBACK_HOST}:${port}`,
+      OPCORBIT_PLANE1_EXTERNAL_SESSION_TOKEN: sessionToken,
+      OPCORBIT_PLANE1_EXTERNAL_HUMAN_CONFIRM_HMAC_SECRET: hmacSecret,
+      OPCORBIT_START_VIEW: 'cockpit',
+    };
+    if (enableDebugTestAuthFixture) {
+      scenarioEnv.OPCORBIT_DESKTOP_TEST_AUTH_FIXTURE = '1';
+    } else {
+      delete scenarioEnv.OPCORBIT_DESKTOP_TEST_AUTH_FIXTURE;
+    }
+
+    child = spawn(binaryPath, [], {
       cwd: tempDir,
-      stdio: ['ignore', 'pipe', 'pipe'],
-      env: {
-        ...process.env,
-        OPCORBIT_PLANE1_EXTERNAL_URL: `http://${LOOPBACK_HOST}:${port}`,
-        OPCORBIT_PLANE1_EXTERNAL_SESSION_TOKEN: sessionToken,
-        OPCORBIT_PLANE1_EXTERNAL_HUMAN_CONFIRM_HMAC_SECRET: hmacSecret,
-        OPCORBIT_START_VIEW: 'cockpit',
-      },
+      stdio: ['ignore', 'ignore', 'pipe'],
+      env: scenarioEnv,
     });
     activeChildren.add(child);
     // Attach explicit error handler immediately so spawn failures never throw unhandled 'error' events.
@@ -645,11 +750,18 @@ async function runNativeWebviewScenario({
     child.once('exit', (code, signal) => {
       earlyExit = { code, signal };
     });
-    child.stdout?.on('data', (d) => stdoutChunks.push(d.toString('utf8')));
     child.stderr?.on('data', (d) => stderrChunks.push(d.toString('utf8')));
 
     let failClosedObservation = null;
-    if (mode === 'fail_closed_503' || mode === 'fail_closed_malformed_200') {
+    let unauthQuietMs = 0;
+    if (mode === 'unauthenticated_zero_traffic') {
+      const startedAt = Date.now();
+      const quietDeadline = startedAt + FAIL_CLOSED_POST_PROBE_WINDOW_MS;
+      while (!spawnError && !earlyExit && Date.now() < quietDeadline) {
+        await sleep(Math.min(100, Math.max(1, quietDeadline - Date.now())));
+      }
+      unauthQuietMs = Math.max(0, Date.now() - startedAt);
+    } else if (mode === 'fail_closed_503' || mode === 'fail_closed_malformed_200') {
       failClosedObservation = await observeFailClosedPostProbeWindow({
         getObserved: () => mock.observed,
         isAborted: () => Boolean(spawnError || earlyExit),
@@ -660,16 +772,8 @@ async function runNativeWebviewScenario({
       const deadline = Date.now() + waitTimeoutMs;
       while (Date.now() < deadline) {
         if (spawnError || earlyExit) break;
-        const sawRustHealthProbe = mock.observed.some(
-          (r) =>
-            r.method === 'GET' &&
-            r.pathname === '/api/plane1/health' &&
-            r.origin === null &&
-            r.tokenMatched &&
-            r.responseStatus === 200,
-        );
         const progress = evaluateHydrateAllProgress(mock.observed);
-        if (sawRustHealthProbe && progress.allCompleted) {
+        if (progress.allCompleted) {
           // Brief settle window to ensure no delayed rejection or error request arrives.
           await sleep(300);
           break;
@@ -679,17 +783,17 @@ async function runNativeWebviewScenario({
     }
 
     const stderrText = stderrChunks.join('').trim();
-    const stdoutText = stdoutChunks.join('').trim();
 
     if (spawnError) {
       return {
         name,
         passed: false,
-        reason: `Failed to spawn native Tauri binary: ${spawnError.message}`,
+        diagnosticCode: 'SPAWN_FAILED',
+        reason: 'Failed to spawn native Tauri binary',
         port,
         observedCount: mock.observed.length,
-        stdout: stdoutText,
-        stderr: stderrText,
+        hasStderr: stderrText.length > 0,
+        stderrByteLength: Buffer.byteLength(stderrText, 'utf8'),
       };
     }
 
@@ -697,16 +801,26 @@ async function runNativeWebviewScenario({
       return {
         name,
         passed: false,
-        reason: `Native Tauri binary exited unexpectedly (code=${earlyExit.code}, signal=${earlyExit.signal})`,
+        diagnosticCode: 'EARLY_EXIT',
+        reason: `Native Tauri binary exited unexpectedly (code=${earlyExit.code ?? 'null'}, signal=${earlyExit.signal ?? 'none'})`,
         port,
         observedCount: mock.observed.length,
-        observedPaths: mock.observed.map(
-          (r) =>
-            `${r.method} ${r.url} (status=${r.responseStatus}, origin=${r.origin ?? 'none'})`,
-        ),
-        stdout: stdoutText,
-        stderr: stderrText,
+        observedPaths: formatSanitizedObservedPaths(mock.observed),
+        hasStderr: stderrText.length > 0,
+        stderrByteLength: Buffer.byteLength(stderrText, 'utf8'),
       };
+    }
+
+    if (mode === 'unauthenticated_zero_traffic') {
+      return evaluateUnauthenticatedZeroTrafficScenario({
+        name,
+        port,
+        observed: mock.observed,
+        observedQuietMs: unauthQuietMs,
+        quietWindowMs: FAIL_CLOSED_POST_PROBE_WINDOW_MS,
+        abortedDuringObservation: Boolean(spawnError || earlyExit),
+        stderrText,
+      });
     }
 
     if (mode === 'fail_closed_503' || mode === 'fail_closed_malformed_200') {
@@ -785,8 +899,17 @@ async function main() {
         'tauri/custom-protocol',
       ]);
     }
-    if (!fs.existsSync(RELEASE_BIN)) {
-      throw new Error(`Expected Tauri release binary not found at ${RELEASE_BIN}`);
+    if (!SKIP_BUILD || !fs.existsSync(DEBUG_BIN)) {
+      runSyncOrThrow('cargo', [
+        'build',
+        '--manifest-path',
+        CARGO_MANIFEST,
+        '--features',
+        'tauri/custom-protocol',
+      ]);
+    }
+    if (!fs.existsSync(RELEASE_BIN) || !fs.existsSync(DEBUG_BIN)) {
+      throw new Error('Expected Tauri release/debug verification binaries not found');
     }
 
     if (process.platform !== 'darwin') {
@@ -796,36 +919,54 @@ async function main() {
     }
 
     console.log(
-      '\n==> Scenario A: Native WKWebView Fail-Closed HTTP 503 Gate (OS ephemeral port 0)',
+      '\n==> Scenario 0: Release Binary Unauthenticated Zero-Traffic Gate (Empty Keychain -> 0 probes, 0 IPC)',
+    );
+    const scenario0 = await runNativeWebviewScenario({
+      name: 'native_webview_unauthenticated_zero_traffic',
+      mode: 'unauthenticated_zero_traffic',
+      tempDir,
+      waitTimeoutMs: 4_000,
+      binaryPath: RELEASE_BIN,
+      enableDebugTestAuthFixture: false,
+    });
+
+    console.log(
+      '\n==> Scenario A: Native WKWebView Fail-Closed HTTP 503 Gate (Debug Test Fixture · OS ephemeral port 0)',
     );
     const scenarioA = await runNativeWebviewScenario({
       name: 'native_webview_fail_closed_503',
       mode: 'fail_closed_503',
       tempDir,
       waitTimeoutMs: 12_000,
+      binaryPath: DEBUG_BIN,
+      enableDebugTestAuthFixture: true,
     });
 
     console.log(
-      '\n==> Scenario B: Native WKWebView Fail-Closed Malformed 200 Payload Gate (OS ephemeral port 0)',
+      '\n==> Scenario B: Native WKWebView Fail-Closed Malformed 200 Payload Gate (Debug Test Fixture · OS ephemeral port 0)',
     );
     const scenarioB = await runNativeWebviewScenario({
       name: 'native_webview_fail_closed_malformed_200',
       mode: 'fail_closed_malformed_200',
       tempDir,
       waitTimeoutMs: 12_000,
+      binaryPath: DEBUG_BIN,
+      enableDebugTestAuthFixture: true,
     });
 
     console.log(
-      '\n==> Scenario C: Native WKWebView Ready IPC -> Full hydrateAll() Verification (OS ephemeral port 0)',
+      '\n==> Scenario C: Native WKWebView Ready IPC -> Full hydrateAll() Verification (Debug Test Fixture · OS ephemeral port 0)',
     );
     const scenarioC = await runNativeWebviewScenario({
       name: 'native_webview_ready_ipc_hydration',
       mode: 'ready_200',
       tempDir,
       waitTimeoutMs: 15_000,
+      binaryPath: DEBUG_BIN,
+      enableDebugTestAuthFixture: true,
     });
 
-    const scenarios = [scenarioA, scenarioB, scenarioC];
+    const scenarios = [scenario0, scenarioA, scenarioB, scenarioC];
     const summary = {
       ok: scenarios.every((s) => s.passed),
       platform: process.platform,
@@ -851,11 +992,8 @@ const IS_MAIN_MODULE =
   path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 
 if (IS_MAIN_MODULE) {
-  main().catch((err) => {
-    console.error(
-      'Native Tauri 2 WebView verification failed:',
-      err instanceof Error ? err.message : String(err),
-    );
+  main().catch(() => {
+    console.error('Native Tauri 2 WebView verification failed (diagnosticCode=SCRIPT_RUNTIME_ERROR)');
     process.exit(1);
   });
 }

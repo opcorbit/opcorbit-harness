@@ -360,6 +360,7 @@ describe('OpcOrbit Desktop F04/F05 bridge & governance guards', () => {
     });
     await Promise.resolve();
     await Promise.resolve();
+    await Promise.resolve();
     expect(openCalls.length).toBe(1);
     const preAllocatedId = openCalls[0]!.clientStreamId!;
     expect(preAllocatedId).toMatch(/^sse_c_/);
@@ -368,14 +369,157 @@ describe('OpcOrbit Desktop F04/F05 bridge & governance guards', () => {
     await expect(pendingHeaderWait).rejects.toThrow(/aborted/i);
     expect(closeCalls).toEqual([preAllocatedId]);
 
-    // Late resolution of open with same stream_id does NOT double-close
+    // P1-02: Late resolution of open with same stream_id STILL issues idempotent post-open close
+    // so an open that raced past the pre-open close can NEVER leak a live stream!
     delayedOpenResolvers[0]?.({
       stream_id: preAllocatedId,
       status: 200,
       headers: { 'content-type': 'text/event-stream' },
     });
     await Promise.resolve();
-    expect(closeCalls).toEqual([preAllocatedId]);
+    await Promise.resolve();
+    expect(closeCalls).toEqual([preAllocatedId, preAllocatedId]);
+  });
+
+  it('R2-P1-10 + P1-03: early SSE 256 events pass, 257th & >2MiB immediately error reader.read() with 0 abort listeners, slow Blob respects abort/timeout, and in-flight REST abort invokes desktop_api_sse_close(req_c_*)', async () => {
+    const closeCalls: string[] = [];
+    const restCalls: Array<Record<string, unknown>> = [];
+
+    // 1. R2-P1-10: 256 early events pass cleanly; 257th event AND >2 MiB immediately error reader.read() & attach 0 abort listeners!
+    for (const scenario of ['pass_256', 'overflow_257', 'overflow_2mib'] as const) {
+      let addedListeners = 0;
+      let removedListeners = 0;
+      const ctrl = new AbortController();
+      const origAdd = ctrl.signal.addEventListener.bind(ctrl.signal);
+      const origRemove = ctrl.signal.removeEventListener.bind(ctrl.signal);
+      ctrl.signal.addEventListener = ((...args: Parameters<typeof origAdd>) => {
+        addedListeners += 1;
+        return origAdd(...args);
+      }) as typeof origAdd;
+      ctrl.signal.removeEventListener = ((...args: Parameters<typeof origRemove>) => {
+        removedListeners += 1;
+        return origRemove(...args);
+      }) as typeof origRemove;
+
+      const invokeMock = vi.fn(async (cmd: string, args?: Record<string, unknown>) => {
+        if (cmd === 'desktop_api_sse_open') {
+          const req = args?.request as { client_stream_id: string };
+          const ch = args?.on_event as DesktopIpcChannelLike<DesktopSseChannelEvent>;
+          if (scenario === 'pass_256') {
+            for (let i = 0; i < 256; i += 1) {
+              ch.onmessage?.({
+                kind: 'chunk',
+                stream_id: req.client_stream_id,
+                data_base64: Buffer.from('a').toString('base64'),
+              });
+            }
+            ch.onmessage?.({ kind: 'end', stream_id: req.client_stream_id, reason: 'eof' });
+          } else if (scenario === 'overflow_257') {
+            for (let i = 0; i < 257; i += 1) {
+              ch.onmessage?.({
+                kind: 'chunk',
+                stream_id: req.client_stream_id,
+                data_base64: Buffer.from('a').toString('base64'),
+              });
+            }
+          } else {
+            // Single 2.1 MiB chunk exceeds 2 MiB early buffer cap
+            const big = Buffer.alloc(2 * 1024 * 1024 + 1024, 0x41).toString('base64');
+            ch.onmessage?.({
+              kind: 'chunk',
+              stream_id: req.client_stream_id,
+              data_base64: big,
+            });
+          }
+          return {
+            stream_id: req.client_stream_id,
+            status: 200,
+            headers: { 'content-type': 'text/event-stream' },
+          };
+        }
+        if (cmd === 'desktop_api_sse_close') {
+          closeCalls.push(String(args?.stream_id));
+          return { stream_id: String(args?.stream_id), closed: true, already_closed: false };
+        }
+        throw new Error(`Unexpected cmd ${cmd}`);
+      });
+
+      const ipcFetch = createDesktopIpcFetchImpl({
+        invokeImpl: invokeMock as unknown as <T>(
+          cmd: string,
+          args?: Record<string, unknown>,
+        ) => Promise<T>,
+        createChannelImpl: () => ({ onmessage: null }),
+      });
+
+      const res = await ipcFetch('/api/plane1/ip01/status-events', {
+        headers: { Accept: 'text/event-stream' },
+        signal: ctrl.signal,
+      });
+      const reader = res.body!.getReader();
+      if (scenario === 'pass_256') {
+        let count = 0;
+        while (true) {
+          const item = await reader.read();
+          if (item.done) break;
+          count += item.value.byteLength;
+        }
+        expect(count).toBe(256);
+      } else {
+        await expect(reader.read()).rejects.toThrow(/SSE_EARLY_BUFFER_LIMIT_EXCEEDED/);
+      }
+      // Net live abort listeners on signal MUST be 0 (no listener leak)!
+      expect(addedListeners - removedListeners).toBe(0);
+    }
+
+    // 2. P1-03: Slow Blob serialization aborts immediately with 0 IPC calls, AND in-flight REST abort
+    //    invokes desktop_api_sse_close({ stream_id: 'req_c_...' }) to cancel single Rust socket!
+    const restInvokeMock = vi.fn(async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === 'desktop_api_fetch') {
+        restCalls.push(args?.request as Record<string, unknown>);
+        return new Promise(() => {});
+      }
+      if (cmd === 'desktop_api_sse_close') {
+        closeCalls.push(String(args?.stream_id));
+        return { stream_id: String(args?.stream_id), closed: true, already_closed: false };
+      }
+      throw new Error(`Unexpected cmd ${cmd}`);
+    });
+    const restIpcFetch = createDesktopIpcFetchImpl({
+      invokeImpl: restInvokeMock as unknown as <T>(
+        cmd: string,
+        args?: Record<string, unknown>,
+      ) => Promise<T>,
+      defaultTimeoutMs: 5_000,
+    });
+
+    const slowBlob = new Blob(['x']);
+    slowBlob.arrayBuffer = () => new Promise<ArrayBuffer>(() => {});
+    const blobAbort = new AbortController();
+    const pendingBlob = restIpcFetch('/api/plane1/turns', {
+      method: 'POST',
+      body: slowBlob,
+      signal: blobAbort.signal,
+    });
+    blobAbort.abort();
+    await expect(pendingBlob).rejects.toThrow(/aborted/i);
+    expect(restCalls.length).toBe(0);
+
+    const restAbort = new AbortController();
+    const pendingRest = restIpcFetch('/api/plane1/execution-mode', {
+      method: 'POST',
+      body: JSON.stringify({ executionMode: 'byok' }),
+      signal: restAbort.signal,
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(restCalls.length).toBe(1);
+    const reqId = String(restCalls[0]?.client_request_id);
+    expect(reqId).toMatch(/^req_c_/);
+    restAbort.abort();
+    await expect(pendingRest).rejects.toThrow(/aborted/i);
+    expect(closeCalls).toContain(reqId);
   });
 
   it('P1-03 + P2-02 + P2-03: REST passes timeout_ms, aborts immediately, inherits Request body/signal, removes SSE abort listener on normal End, and handles 204/205/304 null bodies', async () => {
@@ -430,7 +574,7 @@ describe('OpcOrbit Desktop F04/F05 bridge & governance guards', () => {
       defaultTimeoutMs: 5_000,
     });
 
-    // 1. P1-03: In-flight REST passes timeout_ms=5000 and aborts immediately without waiting for invoke
+    // 1. P1-03: In-flight REST passes remaining timeout_ms (<= 5000) & client_request_id and aborts immediately
     const restAbort = new AbortController();
     const pendingRest = ipcFetch('/api/plane1/execution-mode', {
       method: 'POST',
@@ -438,9 +582,14 @@ describe('OpcOrbit Desktop F04/F05 bridge & governance guards', () => {
       signal: restAbort.signal,
     });
     await Promise.resolve();
-    expect(capturedRequests[0]?.timeout_ms).toBe(5_000);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(Number(capturedRequests[0]?.timeout_ms)).toBeGreaterThan(0);
+    expect(Number(capturedRequests[0]?.timeout_ms)).toBeLessThanOrEqual(5_000);
+    expect(String(capturedRequests[0]?.client_request_id)).toMatch(/^req_c_/);
     restAbort.abort();
     await expect(pendingRest).rejects.toThrow(/aborted/i);
+    expect(closeCalls).toContain(String(capturedRequests[0]?.client_request_id));
 
     // 2. P2-02: REST HTTP 205 returns null-body Response without TypeError
     restMode = 'status_205';
@@ -468,12 +617,13 @@ describe('OpcOrbit Desktop F04/F05 bridge & governance guards', () => {
     expect((lastReq.headers as Record<string, string>).authorization).toBeUndefined();
 
     // 4. P2-02: SSE HTTP 204 returns null-body Response and closes stream without throwing TypeError
+    const closeCallsBefore204 = closeCalls.length;
     const sse204 = await ipcFetch('/api/plane1/sse-204', {
       headers: { Accept: 'text/event-stream' },
     });
     expect(sse204.status).toBe(204);
     expect(sse204.body).toBeNull();
-    expect(closeCalls.length).toBe(1);
+    expect(closeCalls.length).toBe(closeCallsBefore204 + 1);
 
     // 5. P2-02: Normal SSE End removes abort listener so later signal.abort() triggers 0 extra closes!
     const endCtrl = new AbortController();

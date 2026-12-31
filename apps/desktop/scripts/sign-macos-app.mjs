@@ -65,6 +65,69 @@ export const E14_AD_HOC_STATUS = 'SKIPPED / PENDING_CERT';
 export const E14_SINGLE_CERT_STATUS = 'PENDING_E14_RESIGN_MATRIX';
 
 /**
+ * Strict XML Property List dictionary parser for non-darwin fallback & direct unit testing.
+ * Rejects ANY unsupported value type (`<integer>`, `<array>`, `<dict>`, `<data>`, `<date>`, etc.)
+ * rather than silently skipping it (Bugbot #5108749418).
+ */
+export function parsePlistXmlFallback(xmlRaw, label = 'entitlements.plist') {
+  const xml = String(xmlRaw).replace(/<!--[\s\S]*?-->/g, '');
+  if (
+    !xml.includes('<!DOCTYPE plist') ||
+    !xml.includes('<plist version="1.0">') ||
+    !xml.includes('<dict>')
+  ) {
+    throw new Error(`Invalid Apple plist XML structure in ${label}`);
+  }
+  const dictMatch = xml.match(/<dict>([\s\S]*)<\/dict>/);
+  if (!dictMatch) {
+    throw new Error(`Missing <dict> root element in ${label}`);
+  }
+  const body = dictMatch[1];
+  const dict = {};
+  let cursor = 0;
+
+  while (cursor < body.length) {
+    const rest = body.slice(cursor);
+    const wsMatch = rest.match(/^\s+/);
+    if (wsMatch) {
+      cursor += wsMatch[0].length;
+      continue;
+    }
+    const keyMatch = rest.match(/^<key>([^<]+)<\/key>\s*/);
+    if (!keyMatch) {
+      throw new Error(`Unexpected XML token in ${label} dictionary`);
+    }
+    const key = keyMatch[1].trim();
+    cursor += keyMatch[0].length;
+
+    const valRest = body.slice(cursor);
+    const boolTrue = valRest.match(/^<true\s*\/>/);
+    if (boolTrue) {
+      dict[key] = true;
+      cursor += boolTrue[0].length;
+      continue;
+    }
+    const boolFalse = valRest.match(/^<false\s*\/>/);
+    if (boolFalse) {
+      dict[key] = false;
+      cursor += boolFalse[0].length;
+      continue;
+    }
+    const strMatch = valRest.match(/^<string>([^<]*)<\/string>/);
+    if (strMatch) {
+      dict[key] = strMatch[1];
+      cursor += strMatch[0].length;
+      continue;
+    }
+    const badTag = valRest.match(/^<([A-Za-z0-9_-]+)/)?.[1] ?? 'unknown';
+    throw new Error(
+      `Unsupported plist value type '<${badTag}>' for key '${key}' in ${label}`,
+    );
+  }
+  return dict;
+}
+
+/**
  * Parses an Apple XML Property List into a plain dictionary.
  * On macOS (`darwin`), delegates to native `plutil -convert json -o -` for canonical parsing.
  */
@@ -88,22 +151,8 @@ export function parsePlistDictionary(plistPath) {
     return parsed;
   }
 
-  // Fallback XML parser for non-darwin environments (strips XML comments first).
-  const xml = fs.readFileSync(plistPath, 'utf8').replace(/<!--[\s\S]*?-->/g, '');
-  if (!xml.includes('<!DOCTYPE plist') || !xml.includes('<plist version="1.0">') || !xml.includes('<dict>')) {
-    throw new Error(`Invalid Apple plist XML structure in ${path.basename(plistPath)}`);
-  }
-  const dict = {};
-  const pairRe = /<key>([^<]+)<\/key>\s*(<true\s*\/>|<false\s*\/>|<string>([^<]*)<\/string>)/g;
-  let m;
-  while ((m = pairRe.exec(xml)) !== null) {
-    const key = m[1].trim();
-    const rawVal = m[2].trim();
-    if (rawVal.startsWith('<true')) dict[key] = true;
-    else if (rawVal.startsWith('<false')) dict[key] = false;
-    else dict[key] = m[3] ?? '';
-  }
-  return dict;
+  const xml = fs.readFileSync(plistPath, 'utf8');
+  return parsePlistXmlFallback(xml, path.basename(plistPath));
 }
 
 function assertExactEntitlementDict(label, actualDict, expectedDict) {
@@ -155,14 +204,94 @@ export function validateEntitlementsFiles({
   };
 }
 
-function isNodeSidecarTarget(relPosixPath) {
+const NON_BINARY_RESOURCE_EXTENSIONS = new Set([
+  '.plist',
+  '.json',
+  '.txt',
+  '.md',
+  '.js',
+  '.mjs',
+  '.cjs',
+  '.ts',
+  '.mts',
+  '.html',
+  '.css',
+  '.map',
+  '.svg',
+  '.png',
+  '.jpg',
+  '.jpeg',
+  '.icns',
+  '.strings',
+  '.xml',
+  '.yaml',
+  '.yml',
+]);
+
+const MACHO_MAGIC_NUMBERS = new Set([
+  0xfeedface,
+  0xcefaedfe,
+  0xfeedfacf,
+  0xcffaedfe,
+  0xcafebabe,
+  0xbebafeca,
+]);
+
+function hasExecutableBitOrMachOMagic(fullPath) {
+  try {
+    const st = fs.statSync(fullPath);
+    if (!st.isFile()) return false;
+    if ((st.mode & 0o111) !== 0) return true;
+    if (st.size < 4) return false;
+    const fd = fs.openSync(fullPath, 'r');
+    try {
+      const header = Buffer.alloc(4);
+      const read = fs.readSync(fd, header, 0, 4, 0);
+      if (read < 4) return false;
+      const magicBE = header.readUInt32BE(0);
+      const magicLE = header.readUInt32LE(0);
+      return MACHO_MAGIC_NUMBERS.has(magicBE) || MACHO_MAGIC_NUMBERS.has(magicLE);
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Strictly identifies executable Node 24 sidecar binaries (P1-07):
+ * - Excludes `Contents/Resources/**` and non-binary resource extensions (`.plist`, `.json`, `.mjs`, etc.);
+ * - Requires executable bundle directory (`Contents/MacOS/`, `Contents/Helpers/`, `Contents/Frameworks/` or `/Helpers/`);
+ * - Requires executable file mode bit or Mach-O binary magic header.
+ */
+function isNodeSidecarTarget(relPosixPath, fullPath) {
+  if (relPosixPath.startsWith('Contents/Resources/')) {
+    return false;
+  }
+  const inExecDir =
+    relPosixPath.startsWith('Contents/MacOS/') ||
+    relPosixPath.startsWith('Contents/Helpers/') ||
+    relPosixPath.startsWith('Contents/Frameworks/') ||
+    relPosixPath.includes('/Helpers/');
+  if (!inExecDir) {
+    return false;
+  }
   const base = path.posix.basename(relPosixPath).toLowerCase();
-  return (
+  const ext = path.posix.extname(base);
+  if (ext && NON_BINARY_RESOURCE_EXTENSIONS.has(ext)) {
+    return false;
+  }
+  const matchesName =
     base === 'node' ||
     base === 'node24' ||
-    base.startsWith('node-sidecar') ||
-    base.startsWith('node24-sidecar')
-  );
+    base === 'node-sidecar' ||
+    base === 'node24-sidecar' ||
+    /^node(?:24)?-sidecar-[a-z0-9._-]+$/.test(base);
+  if (!matchesName) {
+    return false;
+  }
+  return hasExecutableBitOrMachOMagic(fullPath);
 }
 
 function toPosixRelative(rootDir, targetPath) {
@@ -233,7 +362,7 @@ export function discoverBundleTargets(appBundlePath) {
         continue;
       }
 
-      if (isNodeSidecarTarget(relPosix)) {
+      if (isNodeSidecarTarget(relPosix, fullPath)) {
         discovered.push({
           path: fullPath,
           relPath: relPosix,
@@ -542,5 +671,9 @@ if (IS_MAIN_MODULE) {
     for (const step of result.steps) {
       console.log(`  [${step.stage}] ${step.command} ${step.args.join(' ')}`);
     }
+  }
+  // Bugbot #5108749412 / R2-P2-05: Non-dry-run failure MUST exit with non-zero code!
+  if (!dryRun && (result.failureCode || !result.verified)) {
+    process.exitCode = 1;
   }
 }

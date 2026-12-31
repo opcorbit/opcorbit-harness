@@ -688,20 +688,26 @@ describe('R0-04b & Item 102 C5/C6: Persistent BYOS top bar, narrow-window re-log
     expect(html).not.toContain('合成试点项目甲');
   });
 
-  it('P0-01 & P1-01: under Tauri runtime, unauthenticated cold start mounts 0 cockpit business shells and exposes 0 plaintext password inputs', () => {
+  it('P0-01 & P1-01: under Tauri runtime, unauthenticated cold start AND #f04-verify hash mount 0 cockpit/F04 business shells, disable revoke, and expose 0 plaintext password inputs', () => {
     const previousWindow = (globalThis as Record<string, unknown>).window;
     try {
+      const invokeSpy = vi.fn(async () => null);
       (globalThis as Record<string, unknown>).window = {
-        location: { origin: 'tauri://localhost', hash: '' },
+        location: { origin: 'tauri://localhost', hash: '#f04-verify' },
         __TAURI_INTERNALS__: {
-          invoke: async () => null,
+          invoke: invokeSpy,
         },
       };
       const html = renderToStaticMarkup(createElement(App));
       expect(html).toContain('data-testid="desktop-plane1-offline-state"');
+      expect(html).toContain('data-testid="desktop-f04-auth-locked-gate"');
       expect(html).not.toContain('data-testid="plane1-cockpit-shell"');
+      expect(html).not.toContain('执行本地与服务端双核验');
       expect(html).not.toContain('type="password"');
       expect(html).toContain('Tauri 2 原生宿主');
+      // Unauthenticated revoke button is disabled in Tauri mode
+      expect(html).toMatch(/<button[^>]*disabled=""[^>]*data-testid="desktop-c01-revoke-btn"/);
+      expect(invokeSpy).not.toHaveBeenCalled();
     } finally {
       if (previousWindow === undefined) {
         delete (globalThis as Record<string, unknown>).window;

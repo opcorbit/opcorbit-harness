@@ -4,6 +4,7 @@ import {
   evaluateFailClosedScenario,
   evaluateHydrateAllProgress,
   evaluateReadyIpcScenario,
+  evaluateUnauthenticatedZeroTrafficScenario,
   observeFailClosedPostProbeWindow,
 } from '../../scripts/verify-native-tauri-webview.mjs';
 
@@ -218,7 +219,7 @@ describe('verify-native-tauri-webview.mjs fail-closed post-probe quiet window ga
     expect(verdict.passed).toBe(false);
   });
 
-  it('P1-09: accepts C3 native Rust IPC 7/7 hydration with origin=null and 0 direct WebView HTTP requests, and rejects direct WebView Origin requests', () => {
+  it('P1-09 + P2-04: rejects single /health double-counting, accepts 1 startup + 7 business IPC requests, verifies unauthenticated zero-traffic scenario, and omits raw stderr/query strings', () => {
     const allSevenPaths = [
       '/api/plane1/health',
       '/api/plane1/bots',
@@ -228,32 +229,63 @@ describe('verify-native-tauri-webview.mjs fail-closed post-probe quiet window ga
       '/api/plane1/messages',
       '/api/plane1/browser-ops/cockpit-browser-main/preview',
     ];
-    const nativeObserved = allSevenPaths.map((pathname) => ({
+    // 1. Only 1 /api/plane1/health (consumed as startup probe) + 6 others MUST FAIL 7/7!
+    const singleHealthOnly = allSevenPaths.map((pathname) => ({
       method: 'GET',
-      url: pathname,
+      url: `${pathname}?secretToken=DO_NOT_ECHO`,
       pathname,
       origin: null,
       tokenMatched: true,
       leakedSecret: false,
       responseStatus: 200,
     }));
+    const insufficientProgress = evaluateHydrateAllProgress(singleHealthOnly);
+    expect(insufficientProgress.startupHealthProbeSeen).toBe(true);
+    expect(insufficientProgress.allCompleted).toBe(false);
+    expect(insufficientProgress.missing).toEqual(['health']);
 
-    const progress = evaluateHydrateAllProgress(nativeObserved);
+    const insufficientVerdict = evaluateReadyIpcScenario({
+      name: 'native_webview_ready_ipc_hydration',
+      port: 61996,
+      observed: singleHealthOnly,
+      stderrText: 'RAW_STDERR_SECRET_SHOULD_NOT_APPEAR',
+    });
+    expect(insufficientVerdict.passed).toBe(false);
+    expect(insufficientVerdict.diagnosticCode).toBe('HYDRATION_INCOMPLETE');
+    // P2-04: Raw stderr and URL query strings NEVER echoed in structured output!
+    expect(JSON.stringify(insufficientVerdict)).not.toContain('RAW_STDERR_SECRET');
+    expect(JSON.stringify(insufficientVerdict)).not.toContain('DO_NOT_ECHO');
+
+    // 2. Startup probe /health + ALL 7 business IPC endpoints (including business /health) -> PASS!
+    const fullObserved = [
+      {
+        method: 'GET',
+        url: '/api/plane1/health',
+        pathname: '/api/plane1/health',
+        origin: null,
+        tokenMatched: true,
+        leakedSecret: false,
+        responseStatus: 200,
+      },
+      ...singleHealthOnly,
+    ];
+    const progress = evaluateHydrateAllProgress(fullObserved);
     expect(progress.allCompleted).toBe(true);
     expect(progress.missing).toEqual([]);
+    expect(progress.businessIpcRequestCount).toBe(7);
 
     const readyVerdict = evaluateReadyIpcScenario({
       name: 'native_webview_ready_ipc_hydration',
       port: 61996,
-      observed: nativeObserved,
+      observed: fullObserved,
     });
     expect(readyVerdict.passed).toBe(true);
     expect(readyVerdict.directWebviewRequestCount).toBe(0);
-    expect(readyVerdict.nativeIpcRequestCount).toBe(7);
+    expect(readyVerdict.nativeIpcRequestCount).toBe(8);
 
-    // Any direct WebView HTTP request (origin !== null) MUST FAIL C3 zero-direct-WebView invariant!
+    // 3. Any direct WebView HTTP request (origin !== null) MUST FAIL C3 zero-direct-WebView invariant!
     const withDirectWebviewLeak = [
-      ...nativeObserved,
+      ...fullObserved,
       {
         method: 'GET',
         url: '/api/plane1/bots',
@@ -270,6 +302,36 @@ describe('verify-native-tauri-webview.mjs fail-closed post-probe quiet window ga
       observed: withDirectWebviewLeak,
     });
     expect(failedVerdict.passed).toBe(false);
+    expect(failedVerdict.diagnosticCode).toBe('DIRECT_WEBVIEW_VIOLATION');
     expect(failedVerdict.directWebviewRequestCount).toBe(1);
+
+    // 4. Unauthenticated zero-traffic scenario passes ONLY with 0 requests across quiet window
+    const unauthOk = evaluateUnauthenticatedZeroTrafficScenario({
+      name: 'native_webview_unauthenticated_zero_traffic',
+      port: 61995,
+      observed: [],
+      observedQuietMs: FAIL_CLOSED_POST_PROBE_WINDOW_MS,
+    });
+    expect(unauthOk.passed).toBe(true);
+    expect(unauthOk.diagnosticCode).toBe('OK');
+
+    const unauthFail = evaluateUnauthenticatedZeroTrafficScenario({
+      name: 'native_webview_unauthenticated_zero_traffic',
+      port: 61995,
+      observed: [
+        {
+          method: 'GET',
+          url: '/api/plane1/health',
+          pathname: '/api/plane1/health',
+          origin: null,
+          tokenMatched: true,
+          leakedSecret: false,
+          responseStatus: 200,
+        },
+      ],
+      observedQuietMs: FAIL_CLOSED_POST_PROBE_WINDOW_MS,
+    });
+    expect(unauthFail.passed).toBe(false);
+    expect(unauthFail.diagnosticCode).toBe('UNAUTHENTICATED_TRAFFIC_VIOLATION');
   });
 });
