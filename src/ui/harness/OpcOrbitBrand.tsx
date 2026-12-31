@@ -90,7 +90,7 @@ export function OpcOrbitMark({
 export function OpcOrbitLoader({
   size = 24,
   className,
-  label = 'OpcOrbit Loading',
+  label,
   decorative = false,
   active = true,
 }: OpcOrbitLoaderProps) {
@@ -122,7 +122,7 @@ export function OpcOrbitLoader({
       className={svgClassName}
       aria-hidden={decorative ? true : undefined}
       role={decorative ? undefined : 'status'}
-      aria-label={decorative ? undefined : label}
+      aria-label={decorative ? undefined : (label ?? 'OpcOrbit Loading')}
     >
       <defs>
         <mask id={maskId} maskUnits="userSpaceOnUse">

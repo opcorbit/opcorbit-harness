@@ -35,11 +35,12 @@ const ICNS_MAGIC = Buffer.from('icns', 'ascii');
 const ICO_MAGIC = Buffer.from([0x00, 0x00, 0x01, 0x00]);
 
 function parseVariant(argv) {
+  const args = argv[0] === '--' ? argv.slice(1) : argv;
   let variant = 'black';
-  for (let i = 0; i < argv.length; i += 1) {
-    const arg = argv[i];
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
     if (arg === '--variant') {
-      const next = argv[i + 1];
+      const next = args[i + 1];
       if (!next || next.startsWith('-')) throw new Error('Missing value for --variant');
       variant = next;
       i += 1;
@@ -84,21 +85,29 @@ if (!fs.existsSync(tauriCliJs)) {
 fs.mkdirSync(iconsDir, { recursive: true });
 const tmpOutDir = fs.mkdtempSync(path.join(os.tmpdir(), 'opcorbit-e4-icons-'));
 try {
-  execFileSync(process.execPath, [tauriCliJs, 'icon', masterSvgPath, '-o', tmpOutDir], {
-    cwd: desktopDir,
-    stdio: 'pipe',
-  });
+  try {
+    execFileSync(process.execPath, [tauriCliJs, 'icon', masterSvgPath, '-o', tmpOutDir], {
+      cwd: desktopDir,
+      stdio: 'pipe',
+    });
+  } catch (err) {
+    const stderr = err?.stderr ? String(err.stderr).trim() : '';
+    const detail = stderr || (err instanceof Error ? err.message : String(err));
+    throw new Error(`Tauri icon generation failed: ${detail}`);
+  }
   for (const file of REQUIRED_ICONS) {
     const src = path.join(tmpOutDir, file);
     if (!fs.existsSync(src)) throw new Error(`Missing Tauri icon output: ${file}`);
-    fs.copyFileSync(src, path.join(iconsDir, file));
+    verifyIcon(src, file);
+  }
+  for (const file of REQUIRED_ICONS) {
+    fs.copyFileSync(path.join(tmpOutDir, file), path.join(iconsDir, file));
   }
   for (const entry of fs.readdirSync(iconsDir)) {
     if (!PRESERVED_ENTRIES.has(entry)) {
       fs.rmSync(path.join(iconsDir, entry), { recursive: true, force: true });
     }
   }
-  for (const file of REQUIRED_ICONS) verifyIcon(path.join(iconsDir, file), file);
   console.log(`Generated OpcOrbit E4 (${variant}) icons (${REQUIRED_ICONS.join(', ')})`);
 } finally {
   fs.rmSync(tmpOutDir, { recursive: true, force: true });

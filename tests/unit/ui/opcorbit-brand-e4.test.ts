@@ -294,7 +294,25 @@ describe('OpcOrbit E4 B&W brand assets and shared harness components (PR-1)', ()
     expect(idleHtml).not.toContain('<clipPath');
     expect(idleHtml).not.toContain('role="status"');
     expect(idleHtml).toContain('role="img"');
+    expect(idleHtml).toContain('aria-label="OpcOrbit"');
+    expect(idleHtml).not.toContain('OpcOrbit Loading');
     expect(idleHtml).toMatch(/id="opcorbit-mark-[a-zA-Z0-9_-]+-mask"/);
+
+    const activeHtml = renderToStaticMarkup(createElement(OpcOrbitLoader, { active: true }));
+    expect(activeHtml).toContain('role="status"');
+    expect(activeHtml).toContain('aria-label="OpcOrbit Loading"');
+
+    const customActiveHtml = renderToStaticMarkup(
+      createElement(OpcOrbitLoader, { active: true, label: 'Syncing' }),
+    );
+    expect(customActiveHtml).toContain('role="status"');
+    expect(customActiveHtml).toContain('aria-label="Syncing"');
+
+    const customIdleHtml = renderToStaticMarkup(
+      createElement(OpcOrbitLoader, { active: false, label: 'Syncing' }),
+    );
+    expect(customIdleHtml).toContain('role="img"');
+    expect(customIdleHtml).toContain('aria-label="Syncing"');
   });
 
   it('NEG-03: enforces Tauri strict CSP compliance on components and pure vector mark.svg assets', () => {
@@ -421,7 +439,13 @@ describe('OpcOrbit E4 B&W brand assets and shared harness components (PR-1)', ()
     const decodedIc10 = decodeRgbaPng(ic10Png as Buffer);
     expect(decodedIc10.width).toBe(1024);
     expect(decodedIc10.height).toBe(1024);
-    expect(decodedIc10.rgba[3]).toBe(0);
-    expect(decodedIc10.rgba[(1024 * 1024 - 1) * 4 + 3]).toBe(0);
+    expect(decodedIc10.colorType).toBe(6);
+    const ic10AlphaAt = (x: number, y: number): number =>
+      decodedIc10.rgba[(y * decodedIc10.width + x) * 4 + 3] ?? -1;
+    expect(ic10AlphaAt(0, 0), 'ic10 top-left corner must be transparent').toBe(0);
+    expect(ic10AlphaAt(1023, 0), 'ic10 top-right corner must be transparent').toBe(0);
+    expect(ic10AlphaAt(0, 1023), 'ic10 bottom-left corner must be transparent').toBe(0);
+    expect(ic10AlphaAt(1023, 1023), 'ic10 bottom-right corner must be transparent').toBe(0);
+    expect(ic10AlphaAt(512, 512), 'ic10 center must be opaque').toBe(255);
   });
 });
