@@ -545,6 +545,7 @@ export function App() {
       getCurrentGeneration: () => sessionViewGenerationRef.current,
       fetchSessionState: getDesktopSessionState,
       normalizeError: normalizeSecurityError,
+      managedBoot: true,
       onIssuerFingerprint: (fp) => setLastKnownIssuerFingerprint(fp),
       onLoadingChange: (loading) => setPlane1Loading(loading),
       onAuthenticated: (view) => {

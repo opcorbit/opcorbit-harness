@@ -5795,4 +5795,326 @@ while :; do /bin/sleep 0.05; done
         stop.store(true, Ordering::SeqCst);
         srv.join().expect("join srv r2_barrier_kc");
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_pr1b_r1_p1_01_cross_generation_managed_spawn_no_revoke_isolates_gen3_from_gen2_timeout_and_ok()
+    {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let tmp = TempDir::new().expect("tempdir");
+        let data_dir = tmp.path().join("plane1-runtime");
+        let ok_resp = {
+            let body = r#"{"ok":true,"executionMode":"byos_internal_self_use"}"#;
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            )
+            .into_bytes()
+        };
+
+        // --- A. Gen 2 auto-auth parks in managed spawn -> concurrent Gen 3 complete_native_sign_in (NO revoke!)
+        //        independently spawns & succeeds BEFORE Gen 2 releases, and Gen 2 returning non-stale
+        //        RUNTIME_START_TIMEOUT MUST NOT poison or lock Gen 3! ---
+        {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind pr1b_r1_a");
+            let port = listener.local_addr().expect("addr").port();
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_c = Arc::clone(&stop);
+            let ok_c = ok_resp.clone();
+            let srv = thread::spawn(move || {
+                let _ = listener.set_nonblocking(true);
+                while !stop_c.load(Ordering::SeqCst) {
+                    if let Ok((mut s, _)) = listener.accept() {
+                        let _ = read_http_request_head(&mut s);
+                        write_http_and_close(&mut s, &ok_c);
+                    } else {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                }
+            });
+
+            let spawn_idx = Arc::new(AtomicUsize::new(0));
+            let spawn_idx_c = Arc::clone(&spawn_idx);
+            let live_pid_slot = Arc::new(Mutex::new(None::<(u32, u32)>));
+            let live_pid_slot_c = Arc::clone(&live_pid_slot);
+            let (g2_enter_tx, g2_enter_rx) = mpsc::channel::<()>();
+            let (g2_rel_tx, g2_rel_rx) = mpsc::channel::<()>();
+            let g2_rel_rx = Arc::new(Mutex::new(g2_rel_rx));
+            let tmp_root = tmp.path().to_path_buf();
+            let url = format!("http://127.0.0.1:{}", port);
+
+            let rt = Arc::new(Plane1RuntimeManager::with_managed_spawner_for_test(
+                move |_dir| {
+                    let n = spawn_idx_c.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        let _ = g2_enter_tx.send(());
+                        let _ = g2_rel_rx
+                            .lock()
+                            .expect("rel")
+                            .recv_timeout(Duration::from_secs(5));
+                        // Non-stale failure returned by superseded Gen 2 AFTER Gen 3 succeeded!
+                        return Err(SecurityError::new(
+                            "RUNTIME_START_TIMEOUT",
+                            "Gen 2 managed spawn timed out after being superseded",
+                        ));
+                    }
+                    let (child, pid, gc_pid, _t, _r) =
+                        spawn_test_pgroup_child(&tmp_root, "r1_p1_01_gen3_a", false);
+                    *live_pid_slot_c.lock().expect("pid") = Some((pid, gc_pid));
+                    Ok(plane1_runtime::ManagedSpawnLaunch {
+                        api_base_url: url.clone(),
+                        session_token: "p1tok_r1_p1_01_gen3_a_0000000000000".to_string(),
+                        human_confirm_hmac_secret:
+                            "p1hcsec_r1_p1_01_gen3_a_11111111111111111".to_string(),
+                        child,
+                        runtime_pid: Some(pid),
+                    })
+                },
+            ));
+            let coord = Arc::new(DesktopSessionCoordinator::with_components(
+                Arc::new(DesktopAuthStateStore::new(tmp.path().join("auth-r1-p1-01-a"))),
+                rt,
+                Arc::new(SseStreamRegistry::new()),
+                Arc::new(InFlightFetchRegistry::new()),
+                Arc::new(QuickDraftStore::new()),
+            ));
+            let default_fp =
+                compute_issuer_fingerprint("http://127.0.0.1:3000", "desktop-default-local");
+            coord
+                .auth_store()
+                .keychain()
+                .put_bundle(PartitionedCredentialBundle {
+                    issuer_fingerprint: default_fp.clone(),
+                    tenant_id: "tenant_auto_g2".to_string(),
+                    actor_id: "actor_auto_g2".to_string(),
+                    principal_summary: "g2@local".to_string(),
+                    bearer_assertion: "bearer_g2".to_string(),
+                    policy_epoch: 1,
+                    control_epoch: 1,
+                })
+                .expect("seed g2");
+            coord
+                .auth_store()
+                .mark_session_active_dirty(&default_fp, 1, 100)
+                .expect("dirty 1");
+            coord
+                .auth_store()
+                .mark_clean_exit(&default_fp, 1, 200)
+                .expect("clean 1");
+
+            // Start Gen 2 auto-auth -> parks inside managed spawn #0
+            let c_g2 = Arc::clone(&coord);
+            let d_g2 = data_dir.clone();
+            let t_g2 = thread::spawn(move || c_g2.get_session_state(&d_g2));
+            g2_enter_rx
+                .recv_timeout(Duration::from_secs(3))
+                .expect("Gen 2 auto-auth entered managed spawn");
+
+            // Concurrent Gen 3 sign-in (ZERO revoke!) MUST NOT coalesce into Gen 2's flight;
+            // it MUST independently spawn #1 and authenticate BEFORE Gen 2 releases its barrier!
+            let view_g3 = coord
+                .complete_native_sign_in(
+                    PartitionedCredentialBundle {
+                        issuer_fingerprint: default_fp,
+                        tenant_id: "tenant_signin_g3".to_string(),
+                        actor_id: "actor_signin_g3".to_string(),
+                        principal_summary: "g3@local".to_string(),
+                        bearer_assertion: "bearer_g3".to_string(),
+                        policy_epoch: 2,
+                        control_epoch: 2,
+                    },
+                    &data_dir,
+                )
+                .expect("PR1B-R1-P1-01: Gen 3 sign-in must independently spawn before Gen 2 finishes");
+            assert!(view_g3.authenticated && !view_g3.locked);
+            assert_eq!(spawn_idx.load(Ordering::SeqCst), 2);
+
+            // Release Gen 2 -> returns non-stale RUNTIME_START_TIMEOUT, MUST NOT poison/lock Gen 3!
+            let _ = g2_rel_tx.send(());
+            let g2_err = t_g2
+                .join()
+                .expect("join g2")
+                .expect_err("superseded Gen 2 timeout must return Err");
+            assert_eq!(g2_err.code, "RUNTIME_START_TIMEOUT");
+
+            let (live_creds, live_gen) = coord
+                .require_authenticated_credentials()
+                .expect("PR1B-R1-P1-01: Gen 3 must remain authenticated & unlocked after Gen 2 timeout");
+            assert_eq!(live_creds.bearer_assertion.as_deref(), Some("bearer_g3"));
+            assert_eq!(live_gen, view_g3.session_generation);
+            let (pid3, gc3) = live_pid_slot.lock().expect("pid").expect("pid3");
+            assert!(is_os_pid_alive(pid3), "Gen 3 managed daemon must remain alive");
+
+            coord.handle_app_exit();
+            assert!(wait_os_pid_dead(pid3, Duration::from_secs(2)));
+            assert!(wait_os_pid_dead(gc3, Duration::from_secs(2)));
+            stop.store(true, Ordering::SeqCst);
+            srv.join().expect("join srv a");
+        }
+
+        // --- B. Gen 2 sign-in parks in managed spawn with real child A -> concurrent Gen 3 sign-in (NO revoke!)
+        //        succeeds with child B BEFORE Gen 2 releases -> releasing Gen 2 reaps orphan child A (0 orphans)
+        //        and keeps Gen 3 + child B 100% healthy! ---
+        {
+            let listener_a = TcpListener::bind(("127.0.0.1", 0)).expect("bind pr1b_r1_ba");
+            let port_a = listener_a.local_addr().expect("addr").port();
+            let listener_b = TcpListener::bind(("127.0.0.1", 0)).expect("bind pr1b_r1_bb");
+            let port_b = listener_b.local_addr().expect("addr").port();
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_a = Arc::clone(&stop);
+            let stop_b = Arc::clone(&stop);
+            let ok_a = ok_resp.clone();
+            let ok_b = ok_resp.clone();
+            let srv_a = thread::spawn(move || {
+                let _ = listener_a.set_nonblocking(true);
+                while !stop_a.load(Ordering::SeqCst) {
+                    if let Ok((mut s, _)) = listener_a.accept() {
+                        let _ = read_http_request_head(&mut s);
+                        write_http_and_close(&mut s, &ok_a);
+                    } else {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                }
+            });
+            let srv_b = thread::spawn(move || {
+                let _ = listener_b.set_nonblocking(true);
+                while !stop_b.load(Ordering::SeqCst) {
+                    if let Ok((mut s, _)) = listener_b.accept() {
+                        let _ = read_http_request_head(&mut s);
+                        write_http_and_close(&mut s, &ok_b);
+                    } else {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                }
+            });
+
+            let spawn_idx = Arc::new(AtomicUsize::new(0));
+            let spawn_idx_c = Arc::clone(&spawn_idx);
+            let pids = Arc::new(Mutex::new(Vec::<(u32, u32)>::new()));
+            let pids_c = Arc::clone(&pids);
+            let (g2_enter_tx, g2_enter_rx) = mpsc::channel::<()>();
+            let (g2_rel_tx, g2_rel_rx) = mpsc::channel::<()>();
+            let g2_rel_rx = Arc::new(Mutex::new(g2_rel_rx));
+            let tmp_root = tmp.path().to_path_buf();
+            let url_a = format!("http://127.0.0.1:{}", port_a);
+            let url_b = format!("http://127.0.0.1:{}", port_b);
+            let url_b_c = url_b.clone();
+
+            let rt = Arc::new(Plane1RuntimeManager::with_managed_spawner_for_test(
+                move |_dir| {
+                    let n = spawn_idx_c.fetch_add(1, Ordering::SeqCst);
+                    let (child, pid, gc_pid, _t, _r) =
+                        spawn_test_pgroup_child(&tmp_root, &format!("r1_p1_01_b_{}", n), false);
+                    pids_c.lock().expect("pids").push((pid, gc_pid));
+                    if n == 0 {
+                        let _ = g2_enter_tx.send(());
+                        let _ = g2_rel_rx
+                            .lock()
+                            .expect("rel")
+                            .recv_timeout(Duration::from_secs(5));
+                        Ok(plane1_runtime::ManagedSpawnLaunch {
+                            api_base_url: url_a.clone(),
+                            session_token: "p1tok_r1_p1_01_ba_0000000000000000".to_string(),
+                            human_confirm_hmac_secret:
+                                "p1hcsec_r1_p1_01_ba_11111111111111111111".to_string(),
+                            child,
+                            runtime_pid: Some(pid),
+                        })
+                    } else {
+                        Ok(plane1_runtime::ManagedSpawnLaunch {
+                            api_base_url: url_b_c.clone(),
+                            session_token: "p1tok_r1_p1_01_bb_0000000000000000".to_string(),
+                            human_confirm_hmac_secret:
+                                "p1hcsec_r1_p1_01_bb_22222222222222222222".to_string(),
+                            child,
+                            runtime_pid: Some(pid),
+                        })
+                    }
+                },
+            ));
+            let coord = Arc::new(DesktopSessionCoordinator::with_components(
+                Arc::new(DesktopAuthStateStore::new(tmp.path().join("auth-r1-p1-01-b"))),
+                rt,
+                Arc::new(SseStreamRegistry::new()),
+                Arc::new(InFlightFetchRegistry::new()),
+                Arc::new(QuickDraftStore::new()),
+            ));
+            let fp = compute_issuer_fingerprint("http://127.0.0.1:3000", "r1-p1-01-b");
+
+            let c_g2 = Arc::clone(&coord);
+            let d_g2 = data_dir.clone();
+            let fp_c = fp.clone();
+            let t_g2 = thread::spawn(move || {
+                c_g2.complete_native_sign_in(
+                    PartitionedCredentialBundle {
+                        issuer_fingerprint: fp_c,
+                        tenant_id: "tenant_b".to_string(),
+                        actor_id: "actor_b".to_string(),
+                        principal_summary: "b-g2@local".to_string(),
+                        bearer_assertion: "bearer_b_g2".to_string(),
+                        policy_epoch: 1,
+                        control_epoch: 1,
+                    },
+                    &d_g2,
+                )
+            });
+            g2_enter_rx
+                .recv_timeout(Duration::from_secs(3))
+                .expect("Gen 2 sign-in parked in managed spawn");
+
+            // Concurrent Gen 3 sign-in (NO revoke!) completes independently BEFORE Gen 2 releases!
+            let view_g3 = coord
+                .complete_native_sign_in(
+                    PartitionedCredentialBundle {
+                        issuer_fingerprint: fp,
+                        tenant_id: "tenant_b".to_string(),
+                        actor_id: "actor_b".to_string(),
+                        principal_summary: "b-g3@local".to_string(),
+                        bearer_assertion: "bearer_b_g3".to_string(),
+                        policy_epoch: 2,
+                        control_epoch: 2,
+                    },
+                    &data_dir,
+                )
+                .expect("PR1B-R1-P1-01: Gen 3 sign-in must succeed independently");
+            assert!(view_g3.authenticated && !view_g3.locked);
+            assert_eq!(view_g3.api_base_url.as_deref(), Some(url_b.as_str()));
+            assert_eq!(spawn_idx.load(Ordering::SeqCst), 2);
+
+            // Release Gen 2 returning Ok(child_a) -> rejected fail-closed, child_a reaped out-of-lock (0 orphans)!
+            let _ = g2_rel_tx.send(());
+            let g2_err = t_g2
+                .join()
+                .expect("join g2")
+                .expect_err("superseded Gen 2 Ok(child) must fail closed");
+            assert_eq!(g2_err.code, "SESSION_REVOKED_OR_LOCKED");
+
+            let recorded = pids.lock().expect("pids").clone();
+            assert_eq!(recorded.len(), 2);
+            let ((pid_a, gc_a), (pid_b, gc_b)) = (recorded[0], recorded[1]);
+            assert!(
+                wait_os_pid_dead(pid_a, Duration::from_secs(2)),
+                "superseded Gen 2 orphan child A must be reaped out-of-lock"
+            );
+            assert!(
+                wait_os_pid_dead(gc_a, Duration::from_secs(2)),
+                "superseded Gen 2 orphan grandchild A must be reaped"
+            );
+            assert!(is_os_pid_alive(pid_b), "Gen 3 live child B must stay alive");
+            let (live_creds, _) = coord
+                .require_authenticated_credentials()
+                .expect("Gen 3 session remains authenticated");
+            assert_eq!(live_creds.api_base_url, url_b);
+            assert_eq!(live_creds.bearer_assertion.as_deref(), Some("bearer_b_g3"));
+
+            coord.handle_app_exit();
+            assert!(wait_os_pid_dead(pid_b, Duration::from_secs(2)));
+            assert!(wait_os_pid_dead(gc_b, Duration::from_secs(2)));
+            stop.store(true, Ordering::SeqCst);
+            srv_a.join().expect("join srv a");
+            srv_b.join().expect("join srv b");
+        }
+    }
 }

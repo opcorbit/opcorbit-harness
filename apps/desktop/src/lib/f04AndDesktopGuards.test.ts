@@ -1254,6 +1254,12 @@ describe('R0-04b & Item 102 C5/C6: Persistent BYOS top bar, narrow-window re-log
       await vi.advanceTimersByTimeAsync(AUTHENTICATING_POLL_DELAY_MS * 5);
       expect(calls171).toBe(171);
       ctrl171.cancel();
+
+      // 3. PR1B-R1-P1-02 / Grok P1-01 / Bugbot #5110997411: Production App.tsx boot poll MUST wire `managedBoot: true`!
+      const appSrc = fs.readFileSync(path.resolve(LIB_DIR, '../App.tsx'), 'utf8');
+      const bootCallMatch = appSrc.match(/startDesktopSessionBootPoll\(\{([\s\S]*?)\}\);/);
+      expect(bootCallMatch).not.toBeNull();
+      expect(bootCallMatch![1]).toMatch(/\bmanagedBoot:\s*true\b/);
     } finally {
       vi.useRealTimers();
     }

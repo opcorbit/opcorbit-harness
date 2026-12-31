@@ -119,6 +119,7 @@ enum RuntimeOwnership {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct ManagedSpawnKey {
     instance_before: u64,
+    handshake_generation: u64,
     canonical_data_dir: PathBuf,
 }
 
@@ -224,7 +225,8 @@ struct RuntimeManagerInner {
     next_attach_seq: u64,
     latest_attach_seq: u64,
     shutting_down: bool,
-    /// PR-1b (S2-15): Out-of-lock managed spawns deduplicated strictly by `(instance_before, canonical_data_dir)`.
+    /// PR-1b (S2-15 + Fix R1): Out-of-lock managed spawns deduplicated strictly by
+    /// `(instance_before, handshake_generation, canonical_data_dir)`.
     in_flight_spawns: HashMap<ManagedSpawnKey, Arc<ManagedSpawnFlight>>,
 }
 
@@ -389,11 +391,26 @@ impl Plane1RuntimeManager {
     }
 
     pub(crate) fn begin_session_handshake(&self, session_gen: u64) {
-        if let Ok(mut inner) = self.state.lock() {
-            inner.next_probe_seq = inner.next_probe_seq.saturating_add(1);
-            inner.min_valid_probe_seq = inner.next_probe_seq;
-            inner.active_handshake_session_generation = inner.active_handshake_session_generation.max(session_gen);
-        }
+        let drained = self
+            .state
+            .lock()
+            .ok()
+            .map(|mut inner| {
+                inner.next_probe_seq = inner.next_probe_seq.saturating_add(1);
+                inner.min_valid_probe_seq = inner.next_probe_seq;
+                if session_gen > inner.active_handshake_session_generation {
+                    inner.active_handshake_session_generation = session_gen;
+                    inner.drain_flights()
+                } else {
+                    Vec::new()
+                }
+            })
+            .unwrap_or_default();
+        notify_flights(
+            drained,
+            "STALE_RUNTIME_ATTACH",
+            "Superseded by newer session handshake generation",
+        );
     }
 
     pub(crate) fn unlock_for_new_session(&self) {
@@ -552,8 +569,8 @@ impl Plane1RuntimeManager {
         spawn_managed_plane1_server(dir)
     }
 
-    /// PR-1b (S2-02 + S2-09 + S2-15): Out-of-lock managed daemon startup deduplicated strictly by
-    /// `(instance_before, canonical_data_dir)` with bidirectional CAS publish and zero-orphan cleanup.
+    /// PR-1b (S2-02 + S2-09 + S2-15 + Fix R1): Out-of-lock managed daemon startup deduplicated strictly
+    /// by `(instance_before, handshake_generation, canonical_data_dir)` with bidirectional CAS publish.
     fn ensure_managed_started_single_flight(
         &self,
         data_dir: &Path,
@@ -581,6 +598,7 @@ impl Plane1RuntimeManager {
                 } else {
                     let key = ManagedSpawnKey {
                         instance_before: inner.runtime_instance_id,
+                        handshake_generation: inner.active_handshake_session_generation,
                         canonical_data_dir: canonical_data_dir.clone(),
                     };
                     if let Some(flight) = inner.in_flight_spawns.get(&key) {
@@ -621,26 +639,27 @@ impl Plane1RuntimeManager {
                         Ok(rt) => rt,
                         Err(err) => { leader_guard.outcome = Some(Err(err.clone())); return Err(err); }
                     };
-                    let (publish_res, drop_out_of_lock) = {
+                    let (publish_res, drop_out_of_lock, superseded_flights) = {
                         let mut inner = self.lock_state()?;
                         remove_matching_flight(&mut inner.in_flight_spawns, &key, &flight);
                         leader_guard.removed = true;
                         if let Err(lock_err) = self.check_runtime_mutation_guard(&inner, session_generation, "STALE_RUNTIME_ATTACH") {
-                            (Err(lock_err), Some(spawned))
+                            (Err(lock_err), Some(spawned), Vec::new())
                         } else if inner.runtime_instance_id != key.instance_before
                             || my_attach_seq < inner.latest_attach_seq
                         {
-                            (Err(SecurityError::new("STALE_RUNTIME_ATTACH", "Managed runtime spawn superseded while starting")), Some(spawned))
+                            (Err(SecurityError::new("STALE_RUNTIME_ATTACH", "Managed runtime spawn superseded while starting")), Some(spawned), Vec::new())
                         } else {
                             let view = build_sanitized_session_view(&spawned, auth_summary, authenticated, session_generation);
                             let replaced = inner.active.replace(spawned);
                             inner.advance_instance_and_invalidate_probes();
-                            (Ok((view, inner.runtime_instance_id)), replaced)
+                            (Ok((view, inner.runtime_instance_id)), replaced, inner.drain_flights())
                         }
                     };
-                    // Notify followers and drop any orphaned/replaced ManagedChildGuard strictly OUTSIDE lock!
+                    // Notify followers/superseded flights and drop any orphaned/replaced ManagedChildGuard OUTSIDE lock!
                     leader_guard.outcome = Some(publish_res.as_ref().map(|(_, id)| *id).map_err(Clone::clone));
                     drop(leader_guard);
+                    notify_flights(superseded_flights, "STALE_RUNTIME_ATTACH", "Managed runtime spawn superseded by published instance");
                     drop(drop_out_of_lock);
                     return publish_res.map(|(view, _)| view);
                 }
@@ -728,20 +747,24 @@ impl Plane1RuntimeManager {
         let health = match probe_loopback_runtime_health(&trimmed_url, &session_token, probe_timeout) {
             Ok(snapshot) => snapshot,
             Err(err) => {
-                let cleared = self.state.lock().ok().and_then(|mut inner| {
-                    if self
-                        .check_runtime_mutation_guard(&inner, session_generation, "STALE_RUNTIME_ATTACH")
-                        .is_ok()
-                        && inner.runtime_instance_id == instance_before
-                        && my_attach_seq >= inner.latest_attach_seq
-                    {
-                        let taken = inner.active.take();
-                        inner.advance_instance_and_invalidate_probes();
-                        taken
-                    } else {
-                        None
-                    }
-                });
+                let (cleared, aborted_flights) = self
+                    .state
+                    .lock()
+                    .ok()
+                    .and_then(|mut inner| {
+                        if self.check_runtime_mutation_guard(&inner, session_generation, "STALE_RUNTIME_ATTACH").is_ok()
+                            && inner.runtime_instance_id == instance_before
+                            && my_attach_seq >= inner.latest_attach_seq
+                        {
+                            let taken = inner.active.take();
+                            inner.advance_instance_and_invalidate_probes();
+                            Some((taken, inner.drain_flights()))
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or((None, Vec::new()));
+                notify_flights(aborted_flights, "STALE_RUNTIME_ATTACH", "Runtime instance advanced after external probe failure");
                 drop(cleared);
                 return Err(err);
             }
@@ -1727,8 +1750,11 @@ fn spawn_managed_plane1_server(data_dir: &Path) -> Result<ActiveRuntime, Securit
 
 #[cfg(unix)]
 fn send_pgid_signal(pgid: u32, sig: &str) -> bool {
+    if pgid == 0 {
+        return false;
+    }
     Command::new("/bin/kill")
-        .args([sig, &format!("-{}", pgid)])
+        .args([sig, "--", &format!("-{}", pgid)])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
@@ -3067,5 +3093,148 @@ while :; do /bin/sleep 0.05; done
             !envs.contains_key(OsStr::new("OPCORBIT_BYOS_LOCAL_CLI")),
             "S2-02: must not inject unconsumed OPCORBIT_BYOS_LOCAL_CLI"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_pr1b_r1_single_flight_leader_failure_panic_unwind_and_pgid_zero_guard() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // 1. PR1B-R1-P2-01: pgid == 0 must NEVER signal own process group
+        assert!(!send_pgid_signal(0, "-0"));
+
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let data_dir = tmp.path().join("sf-unwind");
+        let ok_body = r#"{"ok":true,"executionMode":"byos_internal_self_use"}"#;
+        let resp_ok = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            ok_body.len(),
+            ok_body
+        );
+
+        // 2. Leader returns Err -> clears `in_flight_spawns`, wakes Follower immediately, retry succeeds!
+        {
+            let (port, _rx, srv) = spawn_scripted_http_server(vec![resp_ok.clone()]);
+            let attempt = Arc::new(AtomicUsize::new(0));
+            let attempt_c = Arc::clone(&attempt);
+            let (enter_tx, enter_rx) = mpsc::channel::<()>();
+            let (rel_tx, rel_rx) = mpsc::channel::<()>();
+            let rel_rx = Arc::new(Mutex::new(rel_rx));
+            let url = format!("http://127.0.0.1:{}", port);
+
+            let mgr = Arc::new(Plane1RuntimeManager::with_managed_spawner_for_test(
+                move |_dir| {
+                    let n = attempt_c.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        let _ = enter_tx.send(());
+                        let _ = rel_rx.lock().expect("rel").recv_timeout(Duration::from_secs(3));
+                        return Err(SecurityError::new("RUNTIME_SPAWN_FAILED", "simulated spawn failure"));
+                    }
+                    let child = spawn_sleep_in_own_pgroup();
+                    let pid = child.pid().expect("pid");
+                    Ok(ManagedSpawnLaunch {
+                        api_base_url: url.clone(),
+                        session_token: "p1tok_sf_err_retry_00000000000000000".to_string(),
+                        human_confirm_hmac_secret:
+                            "p1hcsec_sf_err_retry_11111111111111111111".to_string(),
+                        child,
+                        runtime_pid: Some(pid),
+                    })
+                },
+            ));
+
+            let m1 = Arc::clone(&mgr);
+            let d1 = data_dir.clone();
+            let t1 = thread::spawn(move || m1.ensure_started(&d1));
+            enter_rx.recv_timeout(Duration::from_secs(2)).expect("leader entered");
+
+            let m2 = Arc::clone(&mgr);
+            let d2 = data_dir.clone();
+            let t2 = thread::spawn(move || m2.ensure_started(&d2));
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while mgr.in_flight_max_refcount_for_test() < 4 && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(10));
+            }
+            assert!(mgr.in_flight_max_refcount_for_test() >= 4);
+
+            let _ = rel_tx.send(());
+            assert_eq!(t1.join().expect("t1").unwrap_err().code, "RUNTIME_SPAWN_FAILED");
+            assert_eq!(t2.join().expect("t2").unwrap_err().code, "RUNTIME_SPAWN_FAILED");
+            assert!(
+                mgr.state.lock().expect("lock").in_flight_spawns.is_empty(),
+                "failed leader must clear in_flight_spawns"
+            );
+
+            // Subsequent retry launches cleanly and succeeds
+            let recovered = mgr.ensure_started(&data_dir).expect("retry after failed leader must succeed");
+            assert!(recovered.runtime_pid.is_some());
+            mgr.shutdown();
+            srv.join().expect("join srv err");
+        }
+
+        // 3. Leader panics (caught via catch_unwind) -> SingleFlightLeaderGuard clears map & wakes Follower with RUNTIME_SPAWN_ABORTED!
+        {
+            let (port, _rx, srv) = spawn_scripted_http_server(vec![resp_ok]);
+            let attempt = Arc::new(AtomicUsize::new(0));
+            let attempt_c = Arc::clone(&attempt);
+            let (enter_tx, enter_rx) = mpsc::channel::<()>();
+            let (rel_tx, rel_rx) = mpsc::channel::<()>();
+            let rel_rx = Arc::new(Mutex::new(rel_rx));
+            let url = format!("http://127.0.0.1:{}", port);
+
+            let mgr = Arc::new(Plane1RuntimeManager::with_managed_spawner_for_test(
+                move |_dir| {
+                    let n = attempt_c.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        let _ = enter_tx.send(());
+                        let _ = rel_rx.lock().expect("rel").recv_timeout(Duration::from_secs(3));
+                        panic!("simulated managed spawn panic");
+                    }
+                    let child = spawn_sleep_in_own_pgroup();
+                    let pid = child.pid().expect("pid");
+                    Ok(ManagedSpawnLaunch {
+                        api_base_url: url.clone(),
+                        session_token: "p1tok_sf_panic_retry_000000000000000".to_string(),
+                        human_confirm_hmac_secret:
+                            "p1hcsec_sf_panic_retry_111111111111111111".to_string(),
+                        child,
+                        runtime_pid: Some(pid),
+                    })
+                },
+            ));
+
+            let m1 = Arc::clone(&mgr);
+            let d1 = data_dir.clone();
+            let t1 = thread::spawn(move || {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| m1.ensure_started(&d1)))
+            });
+            enter_rx.recv_timeout(Duration::from_secs(2)).expect("leader entered");
+
+            let m2 = Arc::clone(&mgr);
+            let d2 = data_dir.clone();
+            let t2 = thread::spawn(move || m2.ensure_started(&d2));
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while mgr.in_flight_max_refcount_for_test() < 4 && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(10));
+            }
+            assert!(mgr.in_flight_max_refcount_for_test() >= 4);
+
+            let _ = rel_tx.send(());
+            assert!(t1.join().expect("t1").is_err(), "leader must panic cleanly inside catch_unwind");
+            let follower_err = t2
+                .join()
+                .expect("t2 must wake immediately on leader panic unwind")
+                .expect_err("follower must receive RUNTIME_SPAWN_ABORTED");
+            assert_eq!(follower_err.code, "RUNTIME_SPAWN_ABORTED");
+            assert!(
+                mgr.state.lock().expect("lock").in_flight_spawns.is_empty(),
+                "panicked leader guard must clear in_flight_spawns"
+            );
+
+            let recovered = mgr.ensure_started(&data_dir).expect("retry after panicked leader must succeed");
+            assert!(recovered.runtime_pid.is_some());
+            mgr.shutdown();
+            srv.join().expect("join srv panic");
+        }
     }
 }
