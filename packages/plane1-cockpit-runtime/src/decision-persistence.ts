@@ -28,8 +28,17 @@ import {
   type SubmitDecisionResult,
 } from '../../plane1-isolation-and-bots/src/decisions/index.js';
 
+export interface DecisionCardOption {
+  readonly id: string;
+  readonly label: string;
+  readonly description?: string;
+  readonly recommended?: boolean;
+  readonly destructive?: boolean;
+}
+
 export interface DecisionCardMetadata {
   readonly targetLabel?: string;
+  readonly options?: readonly DecisionCardOption[];
   readonly selectedOptionIds?: readonly string[];
   readonly rationale?: string | null;
   readonly confirmedStage1At?: string | null;
@@ -39,6 +48,7 @@ export interface DecisionCardMetadata {
 export interface PersistedDecisionRecord {
   readonly card: DecisionCard;
   readonly targetLabel?: string;
+  readonly options?: readonly DecisionCardOption[];
   readonly selectedOptionIds?: readonly string[];
   readonly rationale?: string | null;
   readonly confirmedStage1At?: string | null;
@@ -393,6 +403,7 @@ function cloneSnapshot(source: StoreSnapshot): StoreSnapshot {
   for (const [id, meta] of source.metadataById.entries()) {
     metadataById.set(id, {
       ...meta,
+      options: meta.options ? meta.options.map((opt) => ({ ...opt })) : undefined,
       selectedOptionIds: meta.selectedOptionIds
         ? [...meta.selectedOptionIds]
         : undefined,
@@ -493,6 +504,9 @@ export class FileBackedDecisionStore {
       orderedIds.push(rec.card.id);
       metadataById.set(rec.card.id, {
         targetLabel: rec.targetLabel,
+        options: Array.isArray(rec.options)
+          ? rec.options.map((opt) => ({ ...opt }))
+          : undefined,
         selectedOptionIds: rec.selectedOptionIds
           ? [...rec.selectedOptionIds]
           : undefined,
@@ -537,6 +551,7 @@ export class FileBackedDecisionStore {
       return {
         card,
         targetLabel: meta?.targetLabel,
+        options: meta?.options ? meta.options.map((opt) => ({ ...opt })) : undefined,
         selectedOptionIds: meta?.selectedOptionIds,
         rationale: meta?.rationale,
         confirmedStage1At: meta?.confirmedStage1At,
@@ -606,13 +621,19 @@ export class FileBackedDecisionStore {
   }
 
   createCard(
-    input: CreateDecisionCardInput & { readonly targetLabel?: string },
+    input: CreateDecisionCardInput & {
+      readonly targetLabel?: string;
+      readonly options?: readonly DecisionCardOption[];
+    },
   ): DecisionCard {
     return this.runCommitBeforePublish((shadow) => {
       const card = shadow.service.createCard(input);
       shadow.orderedIds.push(card.id);
       shadow.metadataById.set(card.id, {
         targetLabel: input.targetLabel,
+        options: input.options?.length
+          ? input.options.map((opt) => ({ ...opt }))
+          : undefined,
       });
       return card;
     });
@@ -627,6 +648,7 @@ export class FileBackedDecisionStore {
     if (!meta) return {};
     return {
       ...meta,
+      options: meta.options ? meta.options.map((opt) => ({ ...opt })) : undefined,
       selectedOptionIds: meta.selectedOptionIds
         ? [...meta.selectedOptionIds]
         : undefined,

@@ -491,6 +491,7 @@ async function launchIp01Host(
           host: '127.0.0.1', port: config.port, dataDir: config.identity.root,
           tenantId, defaultActorId: actorId, sessionToken: env.PLANE1_SESSION_TOKEN,
           allowedOrigins: parseAllowedOrigins(env.PLANE1_ALLOWED_ORIGINS),
+          enableWb30: env.OPCORBIT_UNIFIED_WORKSPACE === '1',
           runnerCoordinator: runner?.coordinator,
           ip01: { host, pool, projectId, reviewerTokens, runner },
         });
@@ -656,6 +657,7 @@ async function startLegacyHost(): Promise<void> {
     host: '127.0.0.1',
     port,
     dataDir,
+    enableWb30: process.env.OPCORBIT_UNIFIED_WORKSPACE === '1',
     sessionToken: process.env.PLANE1_SESSION_TOKEN || undefined,
     humanConfirmToken: process.env.PLANE1_HUMAN_CONFIRM_TOKEN || undefined,
     humanConfirmHmacSecret:

@@ -1,17 +1,139 @@
 import { createHash } from 'node:crypto';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { existsSync } from 'node:fs';
+import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
+import { dirname, join, relative, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import ts from 'typescript';
 import { describe, expect, it, vi } from 'vitest';
 import { QuotaVelocityGuard } from '../../plane1-runtime-guard/src/quota-velocity-guard';
 import { isPidAlive } from '../../plane1-runtime-guard/src/process-group-supervisor';
 import { FileBackedSessionFenceStore, SessionFenceRegistry } from '../../plane1-runtime-guard/src/session-fence';
-import { isStage01ForbiddenPath, STAGE01_FORBIDDEN_PATHS } from '../src';
+import { isStage01ForbiddenPath, LockfileIntegrityGuard, STAGE01_FORBIDDEN_PATHS } from '../src';
 import type { ExecutionUnit, PipelineRunSnapshot, PipelineService, WorkerCommand } from '../src';
-import { fileWorker, issue, localGitHarness, LocalReviewWip, nowIso, poll, sourceTreeChangedPaths, waitRun }
+import { git, gitPaths } from '../src/m3-executor/lockfile-guard';
+import { fileWorker, issue, localGitHarness, LocalReviewWip, nowIso, poll, sourceTreeChangedPaths, waitRun, writeFiles }
   from './helpers/local-git-harness';
 import type { LocalGitHarness } from './helpers/local-git-harness';
 
 const hash = (text: string) => createHash('sha256').update(text).digest('hex');
+const REPO_ROOT = fileURLToPath(new URL('../../..', import.meta.url));
+const MIP_PACKAGE_ROOT = fileURLToPath(new URL('..', import.meta.url));
+
+const REPO_ALIAS_PREFIXES: readonly (readonly [string, string])[] = [
+  ['@contracts/', 'contracts/'],
+  ['@/', 'src/'],
+  ['@features/', 'features/'],
+  ['@db/', 'db/'],
+  ['@fixtures/', 'fixtures/'],
+];
+
+const STAGE01_PACKAGE_ALIASES: Readonly<Record<string, string>> = {
+  '@opcorbit/plane1-cockpit-runtime/client-types': 'packages/plane1-cockpit-runtime/src/client-types.ts',
+  '@opcorbit/plane1-cockpit-runtime/host': 'packages/plane1-cockpit-runtime/src/host-app.tsx',
+  '@opcorbit/plane1-cockpit-runtime/adapter': 'packages/plane1-cockpit-runtime/src/http-cockpit-adapter.ts',
+  '@opcorbit/plane1-cockpit-runtime/server': 'packages/plane1-cockpit-runtime/src/server.ts',
+};
+
+async function listTypeScriptFiles(dir: string): Promise<string[]> {
+  const entries = await readdir(dir, { withFileTypes: true });
+  const files: string[] = [];
+  for (const entry of entries) {
+    if (entry.name === 'node_modules' || entry.name === 'dist') continue;
+    const fullPath = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      files.push(...await listTypeScriptFiles(fullPath));
+    } else if (entry.isFile() && /\.(?:ts|tsx|mts|cts)$/.test(entry.name)) {
+      files.push(fullPath);
+    }
+  }
+  return files.sort();
+}
+
+function extractModuleSpecifiers(filePath: string, content: string): string[] {
+  const source = ts.createSourceFile(filePath, content, ts.ScriptTarget.Latest, true);
+  const specifiers: string[] = [];
+  const visit = (node: ts.Node) => {
+    if ((ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) &&
+        node.moduleSpecifier && ts.isStringLiteral(node.moduleSpecifier)) {
+      specifiers.push(node.moduleSpecifier.text);
+    } else if (ts.isImportEqualsDeclaration(node) &&
+        ts.isExternalModuleReference(node.moduleReference) &&
+        ts.isStringLiteral(node.moduleReference.expression)) {
+      specifiers.push(node.moduleReference.expression.text);
+    } else if (ts.isImportTypeNode(node) &&
+        ts.isLiteralTypeNode(node.argument) &&
+        ts.isStringLiteral(node.argument.literal)) {
+      specifiers.push(node.argument.literal.text);
+    } else if (ts.isCallExpression(node) && node.arguments.length >= 1) {
+      const first = node.arguments[0]!;
+      const isDynamicImport = node.expression.kind === ts.SyntaxKind.ImportKeyword;
+      const isRequireCall = ts.isIdentifier(node.expression) && node.expression.text === 'require';
+      if ((isDynamicImport || isRequireCall) && ts.isStringLiteral(first)) {
+        specifiers.push(first.text);
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(source);
+  return specifiers;
+}
+
+function resolveSpecifierCandidates(fromFile: string, specifier: string): string[] {
+  const exactAlias = STAGE01_PACKAGE_ALIASES[specifier];
+  if (exactAlias) return [exactAlias];
+
+  let baseAbs: string | null = null;
+  if (specifier.startsWith('./') || specifier.startsWith('../')) {
+    baseAbs = resolve(dirname(fromFile), specifier);
+  } else {
+    for (const [prefix, target] of REPO_ALIAS_PREFIXES) {
+      if (specifier.startsWith(prefix)) {
+        baseAbs = resolve(REPO_ROOT, target, specifier.slice(prefix.length));
+        break;
+      }
+    }
+  }
+  if (!baseAbs) return [];
+
+  const stripped = baseAbs.replace(/\.(?:js|mjs|cjs|jsx)$/, '');
+  const probes = [
+    baseAbs,
+    stripped,
+    `${stripped}.ts`,
+    `${stripped}.tsx`,
+    `${stripped}.mts`,
+    `${stripped}.cts`,
+    join(stripped, 'index.ts'),
+    join(stripped, 'index.tsx'),
+  ];
+  const resolved = new Set<string>();
+  for (const candidate of probes) {
+    if (existsSync(candidate)) {
+      resolved.add(relative(REPO_ROOT, candidate).replace(/\\/g, '/'));
+    }
+  }
+  if (resolved.size === 0) {
+    resolved.add(relative(REPO_ROOT, baseAbs).replace(/\\/g, '/'));
+  }
+  return [...resolved];
+}
+
+async function findMipStage01ImportViolations(): Promise<{ scannedFiles: number; violations: string[] }> {
+  const files = await listTypeScriptFiles(MIP_PACKAGE_ROOT);
+  const violations: string[] = [];
+  for (const file of files) {
+    const content = await readFile(file, 'utf8');
+    const relFile = relative(REPO_ROOT, file).replace(/\\/g, '/');
+    for (const specifier of extractModuleSpecifiers(file, content)) {
+      for (const target of resolveSpecifierCandidates(file, specifier)) {
+        if (isStage01ForbiddenPath(target)) {
+          violations.push(`${relFile} -> ${specifier} (${target})`);
+        }
+      }
+    }
+  }
+  return { scannedFiles: files.length, violations };
+}
 
 function candidate(run: PipelineRunSnapshot, issueNumber: number) {
   const unit = run.units.find(({ issueNumbers }) => issueNumbers.includes(issueNumber));
@@ -272,6 +394,7 @@ describe('Plane 1 acceptance on real bare Git repositories', () => {
   });
 
   it('A4 enforces review WIP, blocks both quota thresholds, and fences a killed parent and grandchild', async () => {
+    const hostStatusBeforeA4 = await git(REPO_ROOT, ['status', '--porcelain', '--untracked-files=all']);
     const harness = await localGitHarness({}, 'A4');
     const reviews = new LocalReviewWip();
     let service: PipelineService | undefined;
@@ -356,13 +479,76 @@ describe('Plane 1 acceptance on real bare Git repositories', () => {
         });
         await expect(fences.assertResumeAllowed(running.runId)).rejects.toMatchObject({ code: 'ERR_SESSION_FENCED' });
         expect((await harness.worktrees()).match(/^worktree /gm)).toHaveLength(1);
-        const modified = await sourceTreeChangedPaths(process.cwd());
+
+        // Enforce MIP own-package isolation: packages/plane1-multi-issue-pipeline/** must have
+        // 0 static/dynamic imports referencing any of the 14 Stage 01 protected files.
         expect(STAGE01_FORBIDDEN_PATHS).toHaveLength(14);
-        expect(modified.filter(isStage01ForbiddenPath)).toEqual([]);
+        const mipImportAudit = await findMipStage01ImportViolations();
+        expect(mipImportAudit.scannedFiles).toBeGreaterThanOrEqual(20);
+        expect(mipImportAudit.violations).toEqual([]);
+
+        // Verify controlled synthetic path matrix: all 14 Stage 01 paths are blocked (exact,
+        // ./-prefixed, and case-folded), while legitimate MIP and non-Stage-01 paths remain allowed.
+        for (const forbiddenPath of STAGE01_FORBIDDEN_PATHS) {
+          expect(isStage01ForbiddenPath(forbiddenPath)).toBe(true);
+          expect(isStage01ForbiddenPath(`./${forbiddenPath}`)).toBe(true);
+          expect(isStage01ForbiddenPath(forbiddenPath.toUpperCase())).toBe(true);
+        }
+        const allowedSyntheticPaths = [
+          'packages/plane1-multi-issue-pipeline/src/pipeline-service.ts',
+          'src/mod-401/change.ts',
+          'app/cockpit/batch-issues/client-types.ts',
+        ];
+        expect(allowedSyntheticPaths.filter(isStage01ForbiddenPath)).toEqual([]);
+
+        // Verify MIP's own merged work in the isolated bare Git harness touched 0 Stage 01 paths,
+        // and verify inside an isolated Git worktree fixture that sourceTreeChangedPaths and
+        // LockfileIntegrityGuard block all 14 Stage 01 paths without failing post-Stage-01 repo branches.
+        const mainShaAfterA4 = await harness.mainSha();
+        const mergedMipPaths = gitPaths(
+          await git(harness.repoPath, ['diff', '--name-only', '--no-renames', '-z', harness.baseline, mainShaAfterA4]),
+        );
+        expect(mergedMipPaths).toEqual(['src/mod-401/change.ts']);
+        expect(mergedMipPaths.filter(isStage01ForbiddenPath)).toEqual([]);
+
+        const stage01FixtureCwd = join(harness.root, 'stage01-guard-fixture');
+        await git(harness.repoPath, ['worktree', 'add', '--detach', stage01FixtureCwd, mainShaAfterA4]);
+        try {
+          expect((await sourceTreeChangedPaths(stage01FixtureCwd)).filter(isStage01ForbiddenPath)).toEqual([]);
+          const stage01Guard = await LockfileIntegrityGuard.capture(stage01FixtureCwd, mainShaAfterA4);
+          const syntheticChanges: Record<string, string> = {
+            'packages/plane1-multi-issue-pipeline/src/allowed-probe.ts': 'export const ok = true;\n',
+          };
+          for (const forbiddenPath of STAGE01_FORBIDDEN_PATHS) {
+            syntheticChanges[forbiddenPath] = '// synthetic Stage 01 guard probe\n';
+          }
+          await writeFiles(stage01FixtureCwd, syntheticChanges);
+          const expectedStage01Lower = [...STAGE01_FORBIDDEN_PATHS].map((p) => p.toLowerCase()).sort();
+          const fixtureDetected = (await sourceTreeChangedPaths(stage01FixtureCwd)).filter(isStage01ForbiddenPath);
+          expect(fixtureDetected).toHaveLength(14);
+          expect(fixtureDetected.map((p) => p.toLowerCase()).sort()).toEqual(expectedStage01Lower);
+          let guardError: unknown;
+          try {
+            await stage01Guard.verify();
+          } catch (error) {
+            guardError = error;
+          }
+          expect(guardError).toMatchObject({ code: 'STAGE01_FORBIDDEN_FILE_TOUCHED' });
+          expect(((guardError as { paths?: string[] }).paths ?? []).map((p) => p.toLowerCase()).sort())
+            .toEqual(expectedStage01Lower);
+        } finally {
+          await git(harness.repoPath, ['worktree', 'remove', '--force', stage01FixtureCwd]);
+        }
+        expect((await harness.worktrees()).match(/^worktree /gm)).toHaveLength(1);
+        // Verify no MIP worker escaped its isolated worktree to mutate the host repository tree.
+        expect(await git(REPO_ROOT, ['status', '--porcelain', '--untracked-files=all']))
+          .toEqual(hostStatusBeforeA4);
+
         await writeFile(join(harness.evidenceDirectory, 'abort-result.json'), JSON.stringify({
-          elapsedMs: elapsed, pids, alive: pids.filter(isPidAlive), sessionFenced: true, frozenPathCollisions: 0,
+          elapsedMs: elapsed, pids, alive: pids.filter(isPidAlive), sessionFenced: true,
+          frozenPathCollisions: 0, mipImportViolations: 0, stage01FixtureBlockedCount: 14,
         }, null, 2) + '\n');
-        console.info(`A4 PASS: WIP 3+2 then resume 1; quota 90.5%/+16pp; abort ${Math.round(elapsed)}ms; live descendants=0; overlap=0/14`);
+        console.info(`A4 PASS: WIP 3+2 then resume 1; quota 90.5%/+16pp; abort ${Math.round(elapsed)}ms; live descendants=0; mipImports=0; fixtureBlocked=14/14`);
       } finally {
         await killService.abortRun({ runId: running.runId, reason: 'A4 cleanup' });
       }

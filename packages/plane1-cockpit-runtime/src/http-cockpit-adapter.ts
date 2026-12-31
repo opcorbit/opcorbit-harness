@@ -30,6 +30,41 @@ import {
   type Ip01Role,
   type Ip01View,
   PLANE1_SESSION_TOKEN_HEADER,
+  type CopyBotCmd,
+  type CopyBotResult,
+  type CreateArtifactCmd,
+  type CreateAttachmentCmd,
+  type CreateAttachmentResult,
+  type CreateBookmarkCmd,
+  type CreateBookmarkResult,
+  type CreateBotCmd,
+  type CreateBotPreviewCmd,
+  type CreateBotPreviewResult,
+  type CreateBotResult,
+  type CreateBranchCmd,
+  type CreateBranchResult,
+  type CreateConversationCmd,
+  type CreateConversationResult,
+  type CreatePlanTasksCmd,
+  type CreatePlanTasksResult,
+  type CreateTurnCmd,
+  type CreateTurnResult,
+  type DecisionReconcileResult,
+  type GetArtifactPlanResult,
+  type GetArtifactResult,
+  type GetAttachmentSelectionResult,
+  type GetBotOverviewResult,
+  type GetBotTemplatesResult,
+  type GetBotsResult,
+  type GetConversationResult,
+  type GetDecisionSourceResult,
+  type GetHomeResult,
+  type GetMessageEvidenceResult,
+  type GetPlanResult,
+  type Wb30ThreadConversationResult,
+  type Wb30ThreadRunResult,
+  type PauseBotCmd,
+  type PauseBotResult,
   type Plane1BrowserPreviewResponse,
   type Plane1ClientBotsResponse,
   type Plane1ClientDecisionsResponse,
@@ -42,6 +77,24 @@ import {
   type Plane1HumanConfirmProvider,
   type Plane1MessagesResponse,
   type Plane1WorktreesResponse,
+  type ResumeBotCmd,
+  type ResumeBotResult,
+  type SetDecisionDeferralCmd,
+  type SetDecisionDeferralResult,
+  type SetTaskCompletionCmd,
+  type SetTaskCompletionResult,
+  type StageContextCmd,
+  type StageContextResult,
+  type StopRunCmd,
+  type StopRunResult,
+  type Wb30AttachmentRange,
+  type Wb30ClientErrorCode,
+  type Wb30ClientResponse,
+  type Wb30OperationRecord,
+  type Wb30Receipt,
+  type Wb30Space,
+  type Wb30WireResponse,
+  type WorkspaceIndex,
 } from './client-types.ts';
 
 export interface HttpCockpitAdapterOptions {
@@ -903,6 +956,52 @@ export class HttpCockpitAdapter implements CockpitAdapter {
     return this.state;
   }
 
+  // Cold opening Today must never hydrate the first bot's private chat.
+  async hydrateWorkspace(): Promise<void> {
+    const access = this.accessGeneration;
+    const botsCurrent = this.beginRead('bots');
+    const decisionsCurrent = this.beginRead('decisions');
+    const [bots, cards] = await Promise.all([
+      this.fetchProjection<Plane1ClientBotsResponse>('/api/plane1/bots', true),
+      this.fetchProjection<Plane1ClientDecisionsResponse>('/api/plane1/decisions', true),
+    ]);
+    if (!bots || !cards || access !== this.accessGeneration) throw new Error('项目访问状态已变更');
+    if (botsCurrent()) this.publishBotCatalog(bots, true);
+    if (decisionsCurrent()) this.setState({ decisions: cards.decisions });
+  }
+
+  async workspaceIndex(): Promise<WorkspaceIndex> {
+    return this.privateIp01Request<WorkspaceIndex>('workspace');
+  }
+
+  async searchWorkspace(query: string): Promise<Array<Pick<CockpitMessage, 'id' | 'content' | 'timestamp'> & { botId: string; conversationId: string }>> {
+    type Hit = Pick<CockpitMessage, 'id' | 'content' | 'timestamp'> & { botId: string; conversationId: string };
+    return (await this.privateIp01Request<{ hits: Hit[] }>('workspace/search', { query })).hits;
+  }
+
+  // Reading history must not select a conversation or change the composer recipient.
+  async readThread(botId: string, conversationId?: string): Promise<Plane1MessagesResponse> {
+    const query = new URLSearchParams({ botId });
+    if (conversationId) query.set('conversationId', conversationId);
+    const data = await this.fetchProjection<Plane1MessagesResponse>('/api/plane1/messages?' + query, true);
+    if (!data || data.botId !== botId || (conversationId && data.sourceScope?.conversationId !== conversationId)) {
+      throw new Error('无法读取指定会话');
+    }
+    return data;
+  }
+
+  async selectThread(botId: string, conversationId?: string): Promise<void> {
+    const current = this.beginRead('messages');
+    const access = this.accessGeneration;
+    const data = await this.readThread(botId, conversationId);
+    if (!current() || access !== this.accessGeneration) throw new Error('会话已切换');
+    ++this.botSelectionVersion;
+    this.setState({
+      activeBotId: botId, messages: data.messages, sessions: data.sessions,
+      activeSourceScope: data.sourceScope, sourceLinksByMessageId: data.sourceLinksByMessageId, sourceTarget: null,
+    });
+  }
+
   async refreshQuota(): Promise<void> {
     return this.applyLatest(
       this.beginRead('quota'),
@@ -1278,7 +1377,7 @@ export class HttpCockpitAdapter implements CockpitAdapter {
   };
 
   onSubmitDecision = async (
-    payload: DecisionSubmitPayload,
+    payload: DecisionSubmitPayload & { readonly operationId?: string },
   ): Promise<DecisionSubmitResult> => {
     const currentItem = this.state.decisions.find(
       (d) => d.id === payload.decisionId,
@@ -1300,6 +1399,7 @@ export class HttpCockpitAdapter implements CockpitAdapter {
           expectedPolicyEpoch,
           doubleConfirm: payload.doubleConfirm,
           displayedNotice: payload.displayedNotice,
+          ...(payload.operationId ? { operationId: payload.operationId } : {}),
         },
       },
     );
@@ -1322,6 +1422,442 @@ export class HttpCockpitAdapter implements CockpitAdapter {
     }
 
     return res.data;
+  };
+
+  private async wb30Request<T>(
+    relativePath: string,
+    init?: {
+      readonly method?: 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE';
+      readonly body?: unknown;
+      readonly signal?: AbortSignal;
+    },
+  ): Promise<Wb30ClientResponse<T>> {
+    const method = init?.method ?? 'GET';
+    const normalizedPath = relativePath.startsWith('/') ? relativePath : `/${relativePath}`;
+    const fullPath = `/api/plane1/ip01/wb30${normalizedPath}`;
+    const isIndependentStop = method === 'POST' && /^\/runs\/[^/]+\/stop$/.test(normalizedPath.split('?')[0] ?? '');
+
+    if (this.ip01WritesBlocked && method !== 'GET' && !isIndependentStop) {
+      return {
+        ok: false,
+        status: 423,
+        code: 'LOCKED_PENDING_REVIEW',
+        message: '宿主待核，已暂停新增操作。',
+        retryable: false,
+        error: {
+          code: 'LOCKED_PENDING_REVIEW',
+          httpStatus: 423,
+          message: '宿主待核，已暂停新增操作。',
+          retryable: false,
+        },
+      };
+    }
+
+    const generation = this.accessGeneration;
+    let response: Response;
+    try {
+      response = await this.fetchImpl(`${this.baseUrl}${fullPath}`, {
+        method,
+        headers: this.buildHeaders(method !== 'GET'),
+        body: method !== 'GET' ? JSON.stringify(init?.body ?? {}) : undefined,
+        credentials: 'same-origin',
+        cache: 'no-store',
+        signal: init?.signal,
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : '网络请求失败，无法核实服务端结果。';
+      return {
+        ok: false,
+        status: 0,
+        code: 'NETWORK_ERROR',
+        message,
+        retryable: true,
+        error: {
+          code: 'NETWORK_ERROR',
+          httpStatus: 0,
+          message,
+          retryable: true,
+        },
+      };
+    }
+
+    let parsed: Wb30WireResponse<T> | Record<string, unknown> | null = null;
+    try {
+      parsed = (await response.json()) as Wb30WireResponse<T> | Record<string, unknown>;
+    } catch {
+      parsed = null;
+    }
+
+    const parsedCode =
+      parsed && typeof parsed === 'object' && typeof (parsed as { code?: unknown }).code === 'string'
+        ? ((parsed as { code: string }).code as Wb30ClientErrorCode | 'ACCESS_LOST' | 'IP01_READ_ONLY')
+        : undefined;
+
+    if (response.status === 401 || parsedCode === 'ACTOR_REVOKED' || parsedCode === 'ACCESS_LOST') {
+      this.recordDraftRevocation();
+      if (generation === this.accessGeneration) {
+        this.observeIp01Access(response.status);
+      }
+    } else if (response.status === 423) {
+      this.recordDraftRevocation();
+      if (generation === this.accessGeneration) {
+        this.observeIp01Access(423, parsed);
+      }
+    }
+
+    if (response.ok && parsed && typeof parsed === 'object' && (parsed as { ok?: unknown }).ok === true && 'data' in parsed) {
+      const wire = parsed as Extract<Wb30WireResponse<T>, { ok: true }>;
+      return {
+        ok: true,
+        status: response.status,
+        code: 'OK',
+        ...(wire.replayed !== undefined ? { replayed: wire.replayed } : {}),
+        data: wire.data,
+      };
+    }
+
+    const fallbackCode: Wb30ClientErrorCode =
+      response.status === 401
+        ? 'UNAUTHENTICATED'
+        : response.status === 403
+          ? 'FORBIDDEN'
+          : response.status === 404
+            ? 'NOT_FOUND'
+            : response.status === 409
+              ? 'REVISION_CONFLICT'
+              : response.status === 422
+                ? 'CAPABILITY_UNSUPPORTED'
+                : response.status === 423
+                  ? 'LOCKED_PENDING_REVIEW'
+                  : response.status === 400
+                    ? 'VALIDATION_ERROR'
+                    : 'HTTP_ERROR';
+
+    const wireError =
+      parsed && typeof parsed === 'object' && 'error' in parsed && parsed.error && typeof parsed.error === 'object'
+        ? (parsed.error as Record<string, unknown>)
+        : null;
+    const code = (
+      typeof wireError?.code === 'string'
+        ? wireError.code
+        : typeof parsedCode === 'string' && parsedCode !== 'ACCESS_LOST' && parsedCode !== 'IP01_READ_ONLY'
+          ? parsedCode
+          : fallbackCode
+    ) as Wb30ClientErrorCode;
+    const message =
+      typeof wireError?.message === 'string'
+        ? wireError.message
+        : parsed && typeof parsed === 'object' && typeof (parsed as { message?: unknown }).message === 'string'
+          ? (parsed as { message: string }).message
+          : `WB30 request failed (HTTP ${response.status})`;
+    const retryable =
+      typeof wireError?.retryable === 'boolean'
+        ? wireError.retryable
+        : parsed && typeof parsed === 'object' && typeof (parsed as { retryable?: unknown }).retryable === 'boolean'
+          ? (parsed as { retryable: boolean }).retryable
+          : false;
+
+    return {
+      ok: false,
+      status: response.status,
+      code,
+      message,
+      retryable,
+      error: {
+        code,
+        httpStatus: response.status,
+        message,
+        retryable,
+        ...(wireError?.details && typeof wireError.details === 'object'
+          ? { details: wireError.details as Readonly<Record<string, unknown>> }
+          : {}),
+        ...(typeof wireError?.currentRevision === 'string' || wireError?.currentRevision === null
+          ? { currentRevision: wireError.currentRevision as string | null }
+          : {}),
+        ...(typeof wireError?.operationId === 'string'
+          ? { operationId: wireError.operationId }
+          : {}),
+      },
+    };
+  }
+
+  /**
+   * Typed WB30 Wave A1-A4 client preserving exact HTTP statuses and distinct error codes
+   * (`409` variants are NEVER collapsed into one generic error).
+   */
+  readonly wb30 = {
+    // Core
+    getOperation: (operationId: string): Promise<Wb30ClientResponse<Wb30OperationRecord>> =>
+      this.wb30Request<Wb30OperationRecord>(`/operations/${encodeURIComponent(operationId)}`),
+
+    // Wave A1 · THREAD
+    createConversation: (cmd: CreateConversationCmd): Promise<Wb30ClientResponse<CreateConversationResult>> =>
+      this.wb30Request<CreateConversationResult>('/conversations', { method: 'POST', body: cmd }),
+
+    createTurn: (
+      conversationId: string,
+      cmd: CreateTurnCmd,
+    ): Promise<Wb30ClientResponse<CreateTurnResult>> =>
+      this.wb30Request<CreateTurnResult>(
+        `/conversations/${encodeURIComponent(conversationId)}/turns`,
+        { method: 'POST', body: cmd },
+      ),
+
+    getConversation: (
+      conversationId: string,
+      query?: Readonly<{ spaceKind?: 'personal' | 'project'; projectId?: string; botId?: string }>,
+    ): Promise<Wb30ClientResponse<Wb30ThreadConversationResult>> => {
+      const params = new URLSearchParams();
+      if (query?.spaceKind) params.set('spaceKind', query.spaceKind);
+      if (query?.projectId) params.set('projectId', query.projectId);
+      if (query?.botId) params.set('botId', query.botId);
+      const qs = params.toString();
+      return this.wb30Request<Wb30ThreadConversationResult>(
+        `/conversations/${encodeURIComponent(conversationId)}${qs ? `?${qs}` : ''}`,
+      );
+    },
+
+    createBranch: (
+      conversationId: string,
+      cmd: CreateBranchCmd,
+    ): Promise<Wb30ClientResponse<CreateBranchResult>> =>
+      this.wb30Request<CreateBranchResult>(
+        `/conversations/${encodeURIComponent(conversationId)}/branches`,
+        { method: 'POST', body: cmd },
+      ),
+
+    getRun: (runId: string): Promise<Wb30ClientResponse<Wb30ThreadRunResult>> =>
+      this.wb30Request<Wb30ThreadRunResult>(`/runs/${encodeURIComponent(runId)}`),
+
+    stopRun: (runId: string, cmd: StopRunCmd): Promise<Wb30ClientResponse<StopRunResult>> =>
+      this.wb30Request<StopRunResult>(`/runs/${encodeURIComponent(runId)}/stop`, {
+        method: 'POST',
+        body: cmd,
+      }),
+
+    // Wave A2 · HOME
+    getHome: (
+      query?: Readonly<{ day?: string; tz?: string }>,
+    ): Promise<Wb30ClientResponse<GetHomeResult>> => {
+      const params = new URLSearchParams();
+      if (query?.day) params.set('day', query.day);
+      if (query?.tz) params.set('tz', query.tz);
+      const qs = params.toString();
+      return this.wb30Request<GetHomeResult>(`/home${qs ? `?${qs}` : ''}`);
+    },
+
+    setTaskCompletion: (
+      taskId: string,
+      cmd: SetTaskCompletionCmd,
+    ): Promise<Wb30ClientResponse<SetTaskCompletionResult>> =>
+      this.wb30Request<SetTaskCompletionResult>(
+        `/tasks/${encodeURIComponent(taskId)}/completion`,
+        { method: 'POST', body: cmd },
+      ),
+
+    getDecisionSource: (decisionId: string): Promise<Wb30ClientResponse<GetDecisionSourceResult>> =>
+      this.wb30Request<GetDecisionSourceResult>(
+        `/decisions/${encodeURIComponent(decisionId)}/source`,
+      ),
+
+    setDecisionDeferral: (
+      decisionId: string,
+      cmd: SetDecisionDeferralCmd,
+    ): Promise<Wb30ClientResponse<SetDecisionDeferralResult>> =>
+      this.wb30Request<SetDecisionDeferralResult>(
+        `/decisions/${encodeURIComponent(decisionId)}/deferral`,
+        { method: 'POST', body: cmd },
+      ),
+
+    reconcileDecisionOperation: (
+      decisionId: string,
+      operationId: string,
+      query: Readonly<{ expectedVersion: number; selectedOptionIds: readonly string[] }>,
+    ): Promise<Wb30ClientResponse<DecisionReconcileResult>> => {
+      const params = new URLSearchParams({
+        expectedVersion: String(query.expectedVersion),
+        selectedOptionIds: query.selectedOptionIds.join(','),
+      });
+      return this.wb30Request<DecisionReconcileResult>(
+        `/decisions/${encodeURIComponent(decisionId)}/operations/${encodeURIComponent(operationId)}?${params.toString()}`,
+      );
+    },
+
+    // Wave A3 · EVIDENCE
+    createAttachment: (
+      cmd: CreateAttachmentCmd,
+    ): Promise<Wb30ClientResponse<CreateAttachmentResult>> =>
+      this.wb30Request<CreateAttachmentResult>('/attachments', { method: 'POST', body: cmd }),
+
+    getMessageEvidence: (
+      messageId: string,
+      query: Readonly<{
+        space: Wb30Space;
+        botId: string;
+        conversationId: string;
+        revision?: string;
+        sourceLinkKey?: string | null;
+      }>,
+    ): Promise<Wb30ClientResponse<GetMessageEvidenceResult>> => {
+      const params = new URLSearchParams({
+        spaceKind: query.space.kind,
+        botId: query.botId,
+        conversationId: query.conversationId,
+      });
+      if (query.space.kind === 'project') params.set('projectId', query.space.projectId);
+      if (query.revision) params.set('revision', query.revision);
+      if (query.sourceLinkKey) params.set('sourceLinkKey', query.sourceLinkKey);
+      return this.wb30Request<GetMessageEvidenceResult>(
+        `/messages/${encodeURIComponent(messageId)}/evidence?${params.toString()}`,
+      );
+    },
+
+    getAttachmentSelection: (
+      attachmentId: string,
+      query: Readonly<{
+        fileRevision: string;
+        sheet: string;
+        range: Wb30AttachmentRange;
+        space?: Wb30Space;
+      }>,
+    ): Promise<Wb30ClientResponse<GetAttachmentSelectionResult>> => {
+      const params = new URLSearchParams({
+        fileRevision: query.fileRevision,
+        sheet: query.sheet,
+      });
+      if (query.range.kind === 'rows') {
+        params.set('rangeKind', 'rows');
+        params.set('from', String(query.range.from));
+        params.set('to', String(query.range.to));
+      } else {
+        params.set('rangeKind', 'cells');
+        params.set('a1', query.range.a1);
+      }
+      if (query.space) {
+        params.set('spaceKind', query.space.kind);
+        if (query.space.kind === 'project') params.set('projectId', query.space.projectId);
+      }
+      return this.wb30Request<GetAttachmentSelectionResult>(
+        `/attachments/${encodeURIComponent(attachmentId)}/selection?${params.toString()}`,
+      );
+    },
+
+    stageContext: (cmd: StageContextCmd): Promise<Wb30ClientResponse<StageContextResult>> =>
+      this.wb30Request<StageContextResult>('/contexts', { method: 'POST', body: cmd }),
+
+    createBookmark: (cmd: CreateBookmarkCmd): Promise<Wb30ClientResponse<CreateBookmarkResult>> =>
+      this.wb30Request<CreateBookmarkResult>('/bookmarks', { method: 'POST', body: cmd }),
+
+    listBookmarks: (): Promise<
+      Wb30ClientResponse<Readonly<{ items: readonly unknown[]; validMessageIds: readonly string[] }>>
+    > =>
+      this.wb30Request<Readonly<{ items: readonly unknown[]; validMessageIds: readonly string[] }>>(
+        '/bookmarks',
+      ),
+
+    getBookmark: (bookmarkId: string): Promise<Wb30ClientResponse<unknown>> =>
+      this.wb30Request<unknown>(`/bookmarks/${encodeURIComponent(bookmarkId)}`),
+
+    createArtifact: (
+      cmd: CreateArtifactCmd,
+    ): Promise<Wb30ClientResponse<Readonly<GetArtifactResult & { receipt: Wb30Receipt }>>> =>
+      this.wb30Request<Readonly<GetArtifactResult & { receipt: Wb30Receipt }>>('/artifacts', {
+        method: 'POST',
+        body: cmd,
+      }),
+
+    getArtifact: (
+      artifactId: string,
+      revision?: string,
+    ): Promise<Wb30ClientResponse<GetArtifactResult>> => {
+      const qs = revision ? `?revision=${encodeURIComponent(revision)}` : '';
+      return this.wb30Request<GetArtifactResult>(
+        `/artifacts/${encodeURIComponent(artifactId)}${qs}`,
+      );
+    },
+
+    getArtifactPlan: (
+      artifactId: string,
+      revision?: string,
+    ): Promise<Wb30ClientResponse<GetArtifactPlanResult>> => {
+      const qs = revision ? `?revision=${encodeURIComponent(revision)}` : '';
+      return this.wb30Request<GetArtifactPlanResult>(
+        `/artifacts/${encodeURIComponent(artifactId)}/plan${qs}`,
+      );
+    },
+
+    createPlanTasks: (
+      planId: string,
+      cmd: CreatePlanTasksCmd,
+    ): Promise<Wb30ClientResponse<CreatePlanTasksResult>> =>
+      this.wb30Request<CreatePlanTasksResult>(
+        `/plans/${encodeURIComponent(planId)}/tasks`,
+        { method: 'POST', body: cmd },
+      ),
+
+    getPlan: (planId: string): Promise<Wb30ClientResponse<GetPlanResult>> =>
+      this.wb30Request<GetPlanResult>(`/plans/${encodeURIComponent(planId)}`),
+
+    // Wave A4 · DIRECTORY
+    listBots: (
+      query: Readonly<{ space: Wb30Space; query?: string }>,
+    ): Promise<Wb30ClientResponse<GetBotsResult>> => {
+      const params = new URLSearchParams({ space: query.space.kind });
+      if (query.space.kind === 'project') params.set('projectId', query.space.projectId);
+      if (query.query) params.set('query', query.query);
+      return this.wb30Request<GetBotsResult>(`/bots?${params.toString()}`);
+    },
+
+    listBotTemplates: (query?: string): Promise<Wb30ClientResponse<GetBotTemplatesResult>> => {
+      const qs = query ? `?query=${encodeURIComponent(query)}` : '';
+      return this.wb30Request<GetBotTemplatesResult>(`/bot-templates${qs}`);
+    },
+
+    getBotOverview: (
+      botId: string,
+      space?: Wb30Space,
+    ): Promise<Wb30ClientResponse<GetBotOverviewResult>> => {
+      const params = new URLSearchParams();
+      if (space) {
+        params.set('space', space.kind);
+        if (space.kind === 'project') params.set('projectId', space.projectId);
+      }
+      const qs = params.toString();
+      return this.wb30Request<GetBotOverviewResult>(
+        `/bots/${encodeURIComponent(botId)}/overview${qs ? `?${qs}` : ''}`,
+      );
+    },
+
+    createBotPreview: (
+      cmd: CreateBotPreviewCmd,
+      signal?: AbortSignal,
+    ): Promise<Wb30ClientResponse<CreateBotPreviewResult>> =>
+      this.wb30Request<CreateBotPreviewResult>('/bot-previews', {
+        method: 'POST',
+        body: cmd,
+        signal,
+      }),
+
+    createBot: (cmd: CreateBotCmd): Promise<Wb30ClientResponse<CreateBotResult>> =>
+      this.wb30Request<CreateBotResult>('/bots', { method: 'POST', body: cmd }),
+
+    pauseBot: (botId: string, cmd: PauseBotCmd): Promise<Wb30ClientResponse<PauseBotResult>> =>
+      this.wb30Request<PauseBotResult>(`/bots/${encodeURIComponent(botId)}/pause`, {
+        method: 'POST',
+        body: cmd,
+      }),
+
+    resumeBot: (botId: string, cmd: ResumeBotCmd): Promise<Wb30ClientResponse<ResumeBotResult>> =>
+      this.wb30Request<ResumeBotResult>(`/bots/${encodeURIComponent(botId)}/resume`, {
+        method: 'POST',
+        body: cmd,
+      }),
+
+    copyBot: (botId: string, cmd: CopyBotCmd): Promise<Wb30ClientResponse<CopyBotResult>> =>
+      this.wb30Request<CopyBotResult>(`/bots/${encodeURIComponent(botId)}/copy`, {
+        method: 'POST',
+        body: cmd,
+      }),
   };
 
   private async privateIp01Request<T>(route: string, body?: unknown, method?: 'PATCH'): Promise<T> {

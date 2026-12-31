@@ -37,6 +37,7 @@ export const IP01_INTERNAL_NOTICE =
   '内部自用模式（订阅客户端内部重试暂不可逐次拦截，对外交付客户前须补逐次拦截或切换企业 BYOK / N1X）';
 
 export const IP01_VIEWS = [
+  'story_review', 'today', 'project', 'bot_chat', 'history', 'favorites', 'drafts',
   'workspace', 'focus', 'diff', 'terminal', 'browser', 'needs_you', 'command_palette', 'preview_details', 'review_reports',
 ] as const;
 export type Ip01View = (typeof IP01_VIEWS)[number];
@@ -138,6 +139,14 @@ export interface Plane1ClientTurnSsePayload {
   readonly event: Plane1ClientStreamEvent;
 }
 
+export interface WorkspaceIndex {
+  projectId: string;
+  preferenceScope: string;
+  threads: Array<{ conversationId: string; botId: string; title: string; updatedAt: string }>;
+  work: Array<{ conversationId: string; botId: string; workItemId: string; title: string;
+    revision: number; originalMessageId: string; currentMessageId: string; updatedAt: string }>;
+}
+
 /**
  * Public non-sensitive bootstrap metadata embedded in `GET /` HTML.
  * Strictly NEVER contains `sessionToken` or `humanConfirmToken` (passed out-of-band
@@ -147,6 +156,7 @@ export interface Plane1HostBootstrapConfig {
   readonly apiBaseUrl: string;
   readonly ip01Reports?: boolean;
   readonly ip01Preview?: boolean;
+  readonly webWorkspace?: { readonly displayName: string; readonly projectName?: string };
   readonly executionMode: ExecutionMode;
   readonly initialBotId: string | null;
   readonly initialWorktreeId: string | null;
@@ -217,3 +227,161 @@ export interface Plane1EngineSwitchEvent {
   readonly model: string;
   readonly effort: EngineSelection['effort'];
 }
+
+// ---------------------------------------------------------------------------
+// WB30 Typed Client Response Envelope & Pure Contract Re-exports (Browser-Safe)
+// ---------------------------------------------------------------------------
+
+import type {
+  Wb30Error,
+  Wb30ErrorCode,
+} from './wb30/core/contracts.ts';
+
+export type Wb30ClientErrorCode = Wb30ErrorCode | 'NETWORK_ERROR' | 'HTTP_ERROR';
+
+export interface Wb30ClientError {
+  readonly code: Wb30ClientErrorCode;
+  readonly httpStatus: number;
+  readonly message: string;
+  readonly retryable: boolean;
+  readonly details?: Readonly<Record<string, unknown>>;
+  readonly currentRevision?: string | null;
+  readonly operationId?: string;
+}
+
+/**
+ * Explicit typed HTTP response envelope for `/api/plane1/ip01/wb30/**`.
+ * Always preserves exact HTTP status and distinct error codes (NEVER collapses
+ * 409 variants such as REVISION_CONFLICT / IDEMPOTENCY_PAYLOAD_MISMATCH /
+ * DECISION_RECEIPT_UNVERIFIED / OPERATION_PENDING into one error).
+ */
+export type Wb30ClientResponse<T> =
+  | {
+      readonly ok: true;
+      readonly status: number;
+      readonly code: 'OK';
+      readonly replayed?: boolean;
+      readonly data: T;
+    }
+  | {
+      readonly ok: false;
+      readonly status: number;
+      readonly code: Wb30ClientErrorCode;
+      readonly message: string;
+      readonly retryable: boolean;
+      readonly error: Wb30ClientError;
+    };
+
+export type Wb30WireResponse<T> =
+  | {
+      readonly ok: true;
+      readonly status: number;
+      readonly code: 'OK';
+      readonly replayed?: boolean;
+      readonly data: T;
+    }
+  | {
+      readonly ok: false;
+      readonly status: number;
+      readonly code: Wb30ErrorCode;
+      readonly message: string;
+      readonly retryable: boolean;
+      readonly error: Wb30Error;
+    };
+
+export type {
+  BotCapabilities,
+  BotLifecycleState,
+  BotRuntimeState,
+  CopyBotCmd,
+  CopyBotResult,
+  CreateArtifactCmd,
+  CreateAttachmentCmd,
+  CreateAttachmentResult,
+  CreateBookmarkCmd,
+  CreateBookmarkResult,
+  CreateBotCmd,
+  CreateBotPreviewCmd,
+  CreateBotPreviewResult,
+  CreateBotResult,
+  CreateBranchCmd,
+  CreateBranchResult,
+  CreateConversationCmd,
+  CreateConversationResult,
+  CreatePlanTasksCmd,
+  CreatePlanTasksResult,
+  CreateTurnCmd,
+  CreateTurnResult,
+  DecisionReconcileResult,
+  GetArtifactPlanResult,
+  GetArtifactResult,
+  GetAttachmentSelectionResult,
+  GetBotOverviewResult,
+  GetBotTemplatesResult,
+  GetBotsQuery,
+  GetBotsResult,
+  GetConversationResult,
+  GetDecisionSourceResult,
+  GetHomeQuery,
+  GetHomeResult,
+  GetMessageEvidenceResult,
+  GetPlanResult,
+  GetRunResult,
+  PauseBotCmd,
+  PauseBotResult,
+  ResumeBotCmd,
+  ResumeBotResult,
+  SetDecisionDeferralCmd,
+  SetDecisionDeferralResult,
+  SetTaskCompletionCmd,
+  SetTaskCompletionResult,
+  StageContextCmd,
+  StageContextResult,
+  StopRunCmd,
+  StopRunResult,
+  Wb30ActorContext,
+  Wb30ActorRole,
+  Wb30ArtifactLinkSummary,
+  Wb30ArtifactVisibility,
+  Wb30AttachmentRange,
+  Wb30AttachmentSelectionSpec,
+  Wb30BotConfigDraft,
+  Wb30BotOverviewConversation,
+  Wb30BotOverviewWork,
+  Wb30BotPreviewMode,
+  Wb30BotSummary,
+  Wb30BotTemplate,
+  Wb30BranchSummary,
+  Wb30Cmd,
+  Wb30ConversationMessage,
+  Wb30Error,
+  Wb30ErrorCode,
+  Wb30EvidenceCitation,
+  Wb30ExecutionChannel,
+  Wb30HomeBrief,
+  Wb30HomeDecisionItem,
+  Wb30HomeDecisionState,
+  Wb30HomeTaskItem,
+  Wb30KnowledgeContextRef,
+  Wb30MessageInput,
+  Wb30OperationRecord,
+  Wb30OperationState,
+  Wb30PlanTaskItemIntent,
+  Wb30PlanTaskItemOutcome,
+  Wb30PlanTaskPreview,
+  Wb30QuoteRef,
+  Wb30Receipt,
+  Wb30Ref,
+  Wb30RunState,
+  Wb30RunStep,
+  Wb30RunUsage,
+  Wb30SourceLink,
+  Wb30Space,
+  Wb30UnconfirmedSubmissionResolution,
+} from './wb30/core/contracts.ts';
+
+export type {
+  Wb30ConversationAttachmentSummary,
+  Wb30ThreadConversationResult,
+  Wb30ThreadRunResult,
+} from './wb30/thread/service.ts';
