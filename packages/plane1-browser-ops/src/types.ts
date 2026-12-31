@@ -536,35 +536,47 @@ export interface ProfileMetadata {
   lastOpenedAt: string | null;
 }
 
-export const CreateProfileInputSchema = z.object({
-  profileId: ProfileIdSchema,
-  label: z.string().min(1).max(120).optional(),
-  tenantId: z.string().min(1).max(128).optional(),
-});
+export const CreateProfileInputSchema = z
+  .object({
+    profileId: ProfileIdSchema,
+    label: z.string().min(1).max(120).optional(),
+    tenantId: z.string().min(1).max(128).optional(),
+  })
+  .strict();
 export type CreateProfileInput = z.infer<typeof CreateProfileInputSchema>;
 export interface CreateProfileSuccessResult { ok: true; action: 'createProfile'; profile: ProfileMetadata; profileDir: string; userDataDir: string; traceId?: string; }
 export type CreateProfileResult = CreateProfileSuccessResult | ProfileErrorResult;
 
-export const ListProfilesInputSchema = z.object({ tenantId: z.string().min(1).max(128).optional() });
+export const ListProfilesInputSchema = z
+  .object({
+    tenantId: z.string().min(1).max(128).optional(),
+  })
+  .strict();
 export type ListProfilesInput = z.infer<typeof ListProfilesInputSchema>;
 export interface ListProfilesSuccessResult { ok: true; action: 'listProfiles'; profileRootDir: string; profiles: ProfileMetadata[]; traceId?: string; }
 export type ListProfilesResult = ListProfilesSuccessResult | ProfileErrorResult;
 
-export const DeleteProfileInputSchema = z.object({ profileId: ProfileIdSchema });
+export const DeleteProfileInputSchema = z
+  .object({
+    profileId: ProfileIdSchema,
+  })
+  .strict();
 export type DeleteProfileInput = z.infer<typeof DeleteProfileInputSchema>;
 export interface DeleteProfileSuccessResult { ok: true; action: 'deleteProfile'; profileId: ProfileId; tenantId: string | null; deleted: true; traceId?: string; }
 export type DeleteProfileResult = DeleteProfileSuccessResult | ProfileErrorResult;
 
-export const OpenWithProfileInputSchema = z.object({
-  sessionId: SessionIdSchema,
-  profileId: ProfileIdSchema,
-  url: z.string().min(1).max(2048).optional(),
-  createIfMissing: z.boolean().optional(),
-  label: z.string().min(1).max(120).optional(),
-  tenantId: z.string().min(1).max(128).optional(),
-  waitUntil: WaitUntilSchema.optional(),
-  timeoutMs: z.number().int().min(100).max(60000).optional(),
-});
+export const OpenWithProfileInputSchema = z
+  .object({
+    sessionId: SessionIdSchema,
+    profileId: ProfileIdSchema,
+    url: z.string().min(1).max(2048).optional(),
+    createIfMissing: z.boolean().optional(),
+    label: z.string().min(1).max(120).optional(),
+    tenantId: z.string().min(1).max(128).optional(),
+    waitUntil: WaitUntilSchema.optional(),
+    timeoutMs: z.number().int().min(100).max(60000).optional(),
+  })
+  .strict();
 export type OpenWithProfileInput = z.infer<typeof OpenWithProfileInputSchema>;
 export interface OpenWithProfileSuccessResult {
   ok: true; action: 'openWithProfile'; sessionId: string; profileId: ProfileId;

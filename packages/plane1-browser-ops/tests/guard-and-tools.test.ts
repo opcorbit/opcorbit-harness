@@ -271,15 +271,39 @@ describe('BrowserActionGuard — URL policy, receipts, CAPTCHA & redaction', () 
 
     expect(compiled.get('browser_list_profiles')!({ tenantId: '' })).toBe(false);
     expect(() => validateBrowserOpsToolArgs('browser_list_profiles', { tenantId: '' })).toThrow();
-    expect(
-      compiled.get('browser_create_profile')!({ profileId: 'tenant-ok', extraProp: true }),
-    ).toBe(false);
+
+    // Unknown extra properties on all 4 profile tools MUST be rejected by BOTH Ajv 8 and Zod 4 (.strict())
+    const extraPropCases = [
+      ['browser_create_profile', { profileId: 'tenant-ok', extraProp: true }],
+      ['browser_list_profiles', { tenantId: 'corp-a', extraProp: true }],
+      ['browser_delete_profile', { profileId: 'tenant-ok', extraProp: true }],
+      [
+        'browser_open_with_profile',
+        { sessionId: 'sess-ok', profileId: 'tenant-ok', extraProp: true },
+      ],
+    ] as const;
+    for (const [toolName, payload] of extraPropCases) {
+      expect(compiled.get(toolName)!(payload), `Ajv should reject extraProp on ${toolName}`).toBe(
+        false,
+      );
+      expect(
+        () => validateBrowserOpsToolArgs(toolName, payload),
+        `Zod should reject extraProp on ${toolName}`,
+      ).toThrow();
+    }
+
     expect(
       compiled.get('browser_open_with_profile')!({
         sessionId: 'bad space',
         profileId: 'tenant-ok',
       }),
     ).toBe(false);
+    expect(() =>
+      validateBrowserOpsToolArgs('browser_open_with_profile', {
+        sessionId: 'bad space',
+        profileId: 'tenant-ok',
+      }),
+    ).toThrow();
   });
 
   it('formats drawer events as valid SSE chunks', () => {

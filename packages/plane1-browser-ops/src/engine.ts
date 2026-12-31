@@ -12,8 +12,10 @@ import {
   type Browser,
   type BrowserContext,
   type CDPSession,
+  type Frame,
   type Page,
   type Route,
+  type WebSocketRoute,
 } from 'playwright';
 import { BrowserOpsEventEmitter } from './events.ts';
 import {
@@ -96,6 +98,7 @@ const MAX_TRACE_ENTRIES_STORED = 200;
 interface FetchRequestPausedEvent {
   requestId: string;
   request: { url: string; method?: string };
+  frameId?: string;
   resourceType?: string;
   responseErrorReason?: string;
   responseStatusCode?: number;
@@ -113,6 +116,8 @@ interface ManagedSession {
   profileLockLease: ProfileLockLease | null;
   cdpSession: CDPSession | null;
   lastNavigationBlock: { url: string; reason: string } | null;
+  blockedFrameIds: Map<string, { url: string; reason: string }>;
+  blockedFrames: WeakMap<Frame, { url: string; reason: string }>;
   releasePersistentResources: () => Promise<void>;
   artifactDir: string;
   screenshotSeq: number;
@@ -134,6 +139,42 @@ interface ManagedSession {
 
 function makeTraceId(): string {
   return `trc_${crypto.randomUUID().replace(/-/g, '')}`;
+}
+
+function safeRequestFrame(req: { frame: () => Frame }): Frame | undefined {
+  try {
+    return req.frame();
+  } catch {
+    return undefined;
+  }
+}
+
+function extractRefreshHeaderUrl(
+  refreshHeader: string | undefined,
+  baseUrl: string,
+): { targetUrl: string } | { malformed: string } | null {
+  if (!refreshHeader) return null;
+  const trimmed = refreshHeader.trim();
+  if (!trimmed) return null;
+  const sepIdx = trimmed.search(/[;,]/);
+  if (sepIdx === -1) return null;
+  let rest = trimmed.slice(sepIdx + 1).trim();
+  if (!rest) return null;
+  if (/^url\s*=/i.test(rest)) {
+    rest = rest.replace(/^url\s*=/i, '').trim();
+  }
+  if (
+    (rest.startsWith('"') && rest.endsWith('"')) ||
+    (rest.startsWith("'") && rest.endsWith("'"))
+  ) {
+    rest = rest.slice(1, -1).trim();
+  }
+  if (!rest) return null;
+  try {
+    return { targetUrl: new URL(rest, baseUrl).toString() };
+  } catch {
+    return { malformed: rest };
+  }
 }
 
 function sanitizeFileSegment(input: string): string {
@@ -243,17 +284,114 @@ export class BrowserOpsEngine {
 
   private async resetPageToBlank(page: Page): Promise<void> {
     if (page.isClosed()) return;
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      if (page.isClosed() || page.url() === 'about:blank') return;
+      try {
+        await page.goto('about:blank', { waitUntil: 'commit', timeout: 3000 });
+        if (page.url() === 'about:blank') return;
+      } catch {
+        // Retry once a competing blocked navigation settles
+      }
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+  }
+
+  private async getPageMainFrameId(
+    context: BrowserContext,
+    page: Page,
+  ): Promise<string | null> {
+    if (page.isClosed()) return null;
+    let pageCdp: CDPSession | null = null;
     try {
-      await page.goto('about:blank', { waitUntil: 'commit', timeout: 3000 });
+      pageCdp = await context.newCDPSession(page);
+      const { frameTree } = (await pageCdp.send('Page.getFrameTree')) as {
+        frameTree?: { frame?: { id?: string } };
+      };
+      return frameTree?.frame?.id ?? null;
     } catch {
-      if (!page.isClosed()) {
-        await page.goto('about:blank', { waitUntil: 'commit', timeout: 3000 }).catch(() => undefined);
+      return null;
+    } finally {
+      if (pageCdp) {
+        await pageCdp.detach().catch(() => undefined);
       }
     }
   }
 
+  private classifyPostNavigationBlockError(
+    session: ManagedSession,
+    error: unknown,
+  ): { url: string; reason: string } | null {
+    const errMsg = error instanceof Error ? error.message : String(error);
+    const isBlockedByClient = errMsg.includes('ERR_BLOCKED_BY_CLIENT');
+    const isNavDestroyed =
+      errMsg.includes('Execution context was destroyed') ||
+      errMsg.includes('Cannot find context with specified id') ||
+      errMsg.includes('frame was detached');
+
+    if (!isBlockedByClient && !isNavDestroyed) {
+      return null;
+    }
+
+    const navBlock = this.consumeLastNavigationBlock(session);
+    const currentUrl = session.page.isClosed() ? '' : session.page.url();
+    const landedOnErrorPage = currentUrl.startsWith('chrome-error://');
+
+    if (isBlockedByClient || navBlock !== null || landedOnErrorPage) {
+      return {
+        url: navBlock?.url ?? (currentUrl || 'chrome-error://chromewebdata/'),
+        reason:
+          navBlock?.reason ??
+          'Secondary navigation blocked by URL policy (ERR_BLOCKED_BY_CLIENT)',
+      };
+    }
+    return null;
+  }
+
+  private async checkPostNavigationSecondaryBlock(
+    session: ManagedSession,
+    expectedUrl: string,
+    refreshHeader?: string,
+  ): Promise<{ url: string; reason: string } | null> {
+    const trailingBlock = this.consumeLastNavigationBlock(session);
+    if (trailingBlock) {
+      return trailingBlock;
+    }
+
+    const settledUrl = session.page.isClosed() ? '' : session.page.url();
+    if (settledUrl && settledUrl !== expectedUrl) {
+      const settledDecision = await this.guard.validateUrlWithDns(settledUrl);
+      if (!settledDecision.allowed) {
+        return {
+          url: settledUrl,
+          reason: `Secondary navigation blocked: ${settledDecision.reason}`,
+        };
+      }
+    }
+
+    const refreshTarget = extractRefreshHeaderUrl(refreshHeader, expectedUrl);
+    if (refreshTarget) {
+      if ('malformed' in refreshTarget) {
+        return {
+          url: refreshTarget.malformed,
+          reason: `Blocked malformed Refresh redirect header: "${refreshTarget.malformed}"`,
+        };
+      }
+      const refreshDecision = await this.guard.validateUrlWithDns(refreshTarget.targetUrl);
+      if (!refreshDecision.allowed) {
+        return {
+          url: refreshTarget.targetUrl,
+          reason: `Blocked Refresh redirect to "${refreshTarget.targetUrl}": ${refreshDecision.reason}`,
+        };
+      }
+    }
+
+    return null;
+  }
+
   private attachPopupGuard(session: ManagedSession, popup: Page): void {
     let closedByGuard = false;
+    let policyBlockInfo: { url: string; reason: string } | null = null;
+
     const closeBlockedPopup = (blockedUrl: string, reason: string): void => {
       if (closedByGuard) return;
       closedByGuard = true;
@@ -262,7 +400,7 @@ export class BrowserOpsEngine {
         type: 'action_blocked',
         url: blockedUrl,
         payload: {
-          action: 'openUrl',
+          action: session.isPersistent ? 'openWithProfile' : 'openUrl',
           code: 'POLICY_URL_BLOCKED',
           source: 'popup',
           reason,
@@ -273,25 +411,104 @@ export class BrowserOpsEngine {
       }
     };
 
+    const resolveRecordedPolicyBlock = async (): Promise<{ url: string; reason: string } | null> => {
+      if (policyBlockInfo) return policyBlockInfo;
+      const frameBlock = session.blockedFrames.get(popup.mainFrame());
+      if (frameBlock) {
+        policyBlockInfo = frameBlock;
+        return frameBlock;
+      }
+      if (popup.isClosed()) return null;
+      let pageCdp: CDPSession | null = null;
+      try {
+        pageCdp = await session.context.newCDPSession(popup);
+        if (session.blockedFrameIds.size > 0) {
+          const { frameTree } = (await pageCdp.send('Page.getFrameTree')) as {
+            frameTree?: { frame?: { id?: string } };
+          };
+          const popupFrameId = frameTree?.frame?.id;
+          if (popupFrameId) {
+            const cdpBlock = session.blockedFrameIds.get(popupFrameId);
+            if (cdpBlock) {
+              session.blockedFrameIds.delete(popupFrameId);
+              policyBlockInfo = cdpBlock;
+              return cdpBlock;
+            }
+          }
+        }
+        const navHistory = (await pageCdp.send('Page.getNavigationHistory')) as {
+          currentIndex?: number;
+          entries?: Array<{ url?: string }>;
+        };
+        const entries = navHistory.entries ?? [];
+        const currentEntry =
+          typeof navHistory.currentIndex === 'number'
+            ? entries[navHistory.currentIndex]
+            : entries[entries.length - 1];
+        const attemptedUrl = currentEntry?.url ?? '';
+        if (
+          attemptedUrl &&
+          attemptedUrl !== 'about:blank' &&
+          !attemptedUrl.startsWith('chrome-error://')
+        ) {
+          const decision = await this.guard.validateUrlWithDns(attemptedUrl);
+          if (!decision.allowed) {
+            const block = {
+              url: attemptedUrl,
+              reason: `Blocked popup URL "${attemptedUrl}": ${decision.reason}`,
+            };
+            policyBlockInfo = block;
+            return block;
+          }
+        }
+      } catch {
+        return null;
+      } finally {
+        if (pageCdp) {
+          await pageCdp.detach().catch(() => undefined);
+        }
+      }
+      return null;
+    };
+
     const checkPopupUrl = async (candidateUrl: string): Promise<void> => {
-      if (popup.isClosed() || candidateUrl === '' || candidateUrl === 'about:blank') {
+      if (
+        closedByGuard ||
+        popup.isClosed() ||
+        candidateUrl === '' ||
+        candidateUrl === 'about:blank'
+      ) {
         return;
       }
       if (candidateUrl.startsWith('chrome-error://')) {
-        closeBlockedPopup(candidateUrl, 'Blocked popup navigation landed on browser error page');
+        // Only classify chrome-error:// as a policy violation when this popup was
+        // genuinely blocked by our policy (never misclassify ordinary network errors
+        // like ERR_CONNECTION_REFUSED on an allowlisted domain).
+        const block = await resolveRecordedPolicyBlock();
+        if (block) {
+          closeBlockedPopup(block.url, block.reason);
+        }
         return;
       }
       const decision = await this.guard.validateUrlWithDns(candidateUrl);
       if (!decision.allowed) {
-        closeBlockedPopup(candidateUrl, `Blocked popup URL "${candidateUrl}": ${decision.reason}`);
+        const reason = `Blocked popup URL "${candidateUrl}": ${decision.reason}`;
+        policyBlockInfo = { url: candidateUrl, reason };
+        closeBlockedPopup(candidateUrl, reason);
       }
     };
 
     popup.on('requestfailed', (req) => {
-      if (req.isNavigationRequest() && req.frame() === popup.mainFrame()) {
+      const reqFrame = safeRequestFrame(req);
+      if (
+        req.isNavigationRequest() &&
+        (reqFrame === undefined || reqFrame === popup.mainFrame())
+      ) {
         const errText = req.failure()?.errorText ?? '';
         if (errText.includes('ERR_BLOCKED_BY_CLIENT')) {
-          closeBlockedPopup(req.url(), `Popup navigation blocked by policy (${errText})`);
+          const reason = `Popup navigation blocked by policy (${errText})`;
+          policyBlockInfo = { url: req.url(), reason };
+          closeBlockedPopup(req.url(), reason);
         }
       }
     });
@@ -306,9 +523,34 @@ export class BrowserOpsEngine {
   }
 
   private async installContextGuard(session: ManagedSession): Promise<void> {
-    const recordBlock = (blockedUrl: string, reason: string, resourceType?: string): void => {
-      if (resourceType === undefined || resourceType === 'Document') {
-        session.lastNavigationBlock = { url: blockedUrl, reason };
+    const recordBlock = (
+      blockedUrl: string,
+      reason: string,
+      options: {
+        resourceType?: string;
+        isMainFrame: boolean;
+        frameId?: string;
+        frame?: Frame;
+      },
+    ): void => {
+      const isDocument =
+        options.resourceType === undefined || options.resourceType === 'Document';
+      if (isDocument) {
+        if (options.isMainFrame) {
+          session.lastNavigationBlock = { url: blockedUrl, reason };
+        }
+        if (options.frameId) {
+          if (session.blockedFrameIds.size >= 200) {
+            const oldestKey = session.blockedFrameIds.keys().next().value;
+            if (oldestKey !== undefined) {
+              session.blockedFrameIds.delete(oldestKey);
+            }
+          }
+          session.blockedFrameIds.set(options.frameId, { url: blockedUrl, reason });
+        }
+        if (options.frame) {
+          session.blockedFrames.set(options.frame, { url: blockedUrl, reason });
+        }
       }
       this.events.publish({
         sessionId: session.sessionId,
@@ -317,7 +559,7 @@ export class BrowserOpsEngine {
         payload: {
           action: session.isPersistent ? 'openWithProfile' : 'openUrl',
           code: 'POLICY_URL_BLOCKED',
-          resourceType: resourceType ?? 'unknown',
+          resourceType: options.resourceType ?? 'unknown',
           reason,
         },
       });
@@ -325,6 +567,7 @@ export class BrowserOpsEngine {
 
     const browserRef = session.browser ?? session.context.browser();
     if (!this.cdpEndpointUrl && browserRef) {
+      const mainFrameId = await this.getPageMainFrameId(session.context, session.page);
       const cdp = await browserRef.newBrowserCDPSession();
       session.cdpSession = cdp;
       cdp.on('Fetch.requestPaused', (rawEvent: unknown) => {
@@ -332,6 +575,7 @@ export class BrowserOpsEngine {
           const event = rawEvent as FetchRequestPausedEvent;
           const { requestId } = event;
           const reqUrl = event.request?.url ?? '';
+          const isMainFrame = mainFrameId !== null && event.frameId === mainFrameId;
           try {
             if (event.responseErrorReason !== undefined) {
               await cdp
@@ -356,7 +600,11 @@ export class BrowserOpsEngine {
                     recordBlock(
                       header.value,
                       `Blocked malformed 3xx redirect Location header: "${header.value}"`,
-                      event.resourceType,
+                      {
+                        resourceType: event.resourceType,
+                        isMainFrame,
+                        frameId: event.frameId,
+                      },
                     );
                     await cdp
                       .send('Fetch.failRequest', { requestId, errorReason: 'BlockedByClient' })
@@ -368,7 +616,11 @@ export class BrowserOpsEngine {
                     recordBlock(
                       resolvedUrl,
                       `Blocked 3xx redirect to "${resolvedUrl}": ${decision.reason}`,
-                      event.resourceType,
+                      {
+                        resourceType: event.resourceType,
+                        isMainFrame,
+                        frameId: event.frameId,
+                      },
                     );
                     await cdp
                       .send('Fetch.failRequest', { requestId, errorReason: 'BlockedByClient' })
@@ -383,7 +635,11 @@ export class BrowserOpsEngine {
 
             const decision = await this.isUrlAllowedForResource(reqUrl, event.resourceType);
             if (!decision.allowed) {
-              recordBlock(reqUrl, decision.reason, event.resourceType);
+              recordBlock(reqUrl, decision.reason, {
+                resourceType: event.resourceType,
+                isMainFrame,
+                frameId: event.frameId,
+              });
               await cdp
                 .send('Fetch.failRequest', { requestId, errorReason: 'BlockedByClient' })
                 .catch(() => undefined);
@@ -394,7 +650,11 @@ export class BrowserOpsEngine {
             recordBlock(
               reqUrl,
               `CDP Fetch guard error: ${error instanceof Error ? error.message : String(error)}`,
-              event.resourceType,
+              {
+                resourceType: event.resourceType,
+                isMainFrame,
+                frameId: event.frameId,
+              },
             );
             await cdp
               .send('Fetch.failRequest', { requestId, errorReason: 'BlockedByClient' })
@@ -416,13 +676,80 @@ export class BrowserOpsEngine {
       const req = route.request();
       const reqUrl = req.url();
       const resType = req.resourceType() === 'document' ? 'Document' : req.resourceType();
-      const decision = await this.isUrlAllowedForResource(reqUrl, resType);
-      if (!decision.allowed) {
-        recordBlock(reqUrl, decision.reason, resType);
-        await route.abort('blockedbyclient');
-        return;
+      const reqFrame = safeRequestFrame(req);
+      const isMainFrame =
+        req.isNavigationRequest() &&
+        reqFrame !== undefined &&
+        reqFrame === session.page.mainFrame();
+      try {
+        const decision = await this.isUrlAllowedForResource(reqUrl, resType);
+        if (!decision.allowed) {
+          recordBlock(reqUrl, decision.reason, {
+            resourceType: resType,
+            isMainFrame,
+            frame: reqFrame,
+          });
+          await route.abort('blockedbyclient').catch(() => undefined);
+          return;
+        }
+        await route.continue().catch(() => undefined);
+      } catch (error) {
+        recordBlock(
+          reqUrl,
+          `Route guard error: ${error instanceof Error ? error.message : String(error)}`,
+          {
+            resourceType: resType,
+            isMainFrame,
+            frame: reqFrame,
+          },
+        );
+        await route.abort('blockedbyclient').catch(() => undefined);
       }
-      await route.continue();
+    });
+
+    // Block SSRF via WebSocket Upgrade (ws:// / wss:// bypasses HTTP route & CDP Fetch)
+    await session.context.routeWebSocket('**/*', async (ws: WebSocketRoute) => {
+      const wsUrl = ws.url();
+      const rejectWs = async (reason: string): Promise<void> => {
+        this.events.publish({
+          sessionId: session.sessionId,
+          type: 'action_blocked',
+          url: wsUrl,
+          payload: {
+            action: session.isPersistent ? 'openWithProfile' : 'openUrl',
+            code: 'POLICY_URL_BLOCKED',
+            source: 'websocket',
+            reason,
+          },
+        });
+        await ws
+          .close({ code: 1008, reason: 'Blocked by URL policy' })
+          .catch(() => undefined);
+      };
+
+      try {
+        let parsed: URL;
+        try {
+          parsed = new URL(wsUrl);
+        } catch {
+          await rejectWs(`Invalid WebSocket URL "${wsUrl}"`);
+          return;
+        }
+        if (parsed.protocol !== 'ws:' && parsed.protocol !== 'wss:') {
+          await rejectWs(`Unsupported WebSocket protocol "${parsed.protocol}"`);
+          return;
+        }
+        parsed.protocol = parsed.protocol === 'wss:' ? 'https:' : 'http:';
+        const decision = await this.guard.validateUrlWithDns(parsed.toString());
+        if (!decision.allowed) {
+          await rejectWs(`Blocked WebSocket "${wsUrl}": ${decision.reason}`);
+          return;
+        }
+        ws.connectToServer();
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error);
+        await rejectWs(`WebSocket guard error for "${wsUrl}": ${msg}`);
+      }
     });
 
     session.context.on('page', (popup) => {
@@ -546,10 +873,13 @@ export class BrowserOpsEngine {
       profileLockLease: params.profileLockLease,
       cdpSession: null,
       lastNavigationBlock: null,
+      blockedFrameIds: new Map(),
+      blockedFrames: new WeakMap(),
       releasePersistentResources: () => {
         if (!releasePromise) {
           releasePromise = (async () => {
             session.status = 'closed';
+            session.blockedFrameIds.clear();
             if (this.sessions.get(session.sessionId) === session) {
               this.sessions.delete(session.sessionId);
             }
@@ -604,11 +934,6 @@ export class BrowserOpsEngine {
     sessionId: string,
     traceId: string,
   ): Promise<{ session: ManagedSession } | { error: ProfileErrorResult }> {
-    const existing = this.sessions.get(sessionId);
-    if (existing && existing.status !== 'closed') {
-      return { session: existing };
-    }
-
     if (this.pendingSessionIds.has(sessionId)) {
       return {
         error: {
@@ -622,23 +947,41 @@ export class BrowserOpsEngine {
       };
     }
 
+    const existing = this.sessions.get(sessionId);
+    if (existing && existing.status !== 'closed') {
+      return { session: existing };
+    }
+
     this.pendingSessionIds.add(sessionId);
     let browser: Browser | null = null;
     let context: BrowserContext | null = null;
+    let createdSession: ManagedSession | null = null;
     let ownsBrowser = true;
     let sessionRegistered = false;
-    let cdpToDetach: CDPSession | null = null;
 
     try {
       const sessionArtifactDir = path.join(
         this.artifactRootDir,
         sanitizeFileSegment(sessionId),
       );
-      const disjoint = await assertDisjointPaths(sessionArtifactDir, this.profileRootDir);
-      if (!disjoint.ok) {
+      const [disjointSession, disjointRoot] = await Promise.all([
+        assertDisjointPaths(sessionArtifactDir, this.profileRootDir),
+        assertDisjointPaths(this.artifactRootDir, this.profileRootDir),
+      ]);
+      if (!disjointSession.ok) {
         return {
           error: {
-            ...disjoint,
+            ...disjointSession,
+            action: 'openUrl',
+            sessionId,
+            traceId,
+          },
+        };
+      }
+      if (!disjointRoot.ok) {
+        return {
+          error: {
+            ...disjointRoot,
             action: 'openUrl',
             sessionId,
             traceId,
@@ -684,9 +1027,9 @@ export class BrowserOpsEngine {
         profileLockLease: null,
         artifactDir: sessionArtifactDir,
       });
+      createdSession = session;
 
       await this.installContextGuard(session);
-      cdpToDetach = session.cdpSession;
       this.attachPageObservers(session);
       context.on('close', () => {
         void session.releasePersistentResources();
@@ -709,10 +1052,13 @@ export class BrowserOpsEngine {
     } finally {
       this.pendingSessionIds.delete(sessionId);
       if (!sessionRegistered) {
-        if (cdpToDetach) {
-          await cdpToDetach.detach().catch(() => undefined);
+        const cdp = createdSession?.cdpSession ?? null;
+        if (cdp && createdSession) {
+          createdSession.cdpSession = null;
+          await cdp.detach().catch(() => undefined);
         }
         if (context) {
+          await context.unrouteAll({ behavior: 'ignoreErrors' }).catch(() => undefined);
           await context.close().catch(() => undefined);
         }
         if (ownsBrowser && browser) {
@@ -1084,6 +1430,42 @@ export class BrowserOpsEngine {
       payload: { action: 'openUrl', waitUntil: input.waitUntil ?? 'domcontentloaded' },
     });
 
+    const blockOpenUrl = async (
+      blockedUrl: string,
+      blockedReason: string,
+      summaryPrefix: string,
+    ): Promise<PolicyBlockedResult> => {
+      await this.resetPageToBlank(session.page);
+      this.recordTrace(session, {
+        traceId,
+        action: 'openUrl',
+        status: 'blocked_policy',
+        durationMs: Date.now() - startedAt,
+        url: blockedUrl,
+        summary: `${summaryPrefix}: ${blockedReason}`,
+        redacted: false,
+      });
+      this.events.publish({
+        sessionId: input.sessionId,
+        type: 'action_blocked',
+        url: blockedUrl,
+        payload: {
+          action: 'openUrl',
+          code: 'POLICY_URL_BLOCKED',
+          reason: blockedReason,
+        },
+      });
+      return {
+        ok: false,
+        code: 'POLICY_URL_BLOCKED',
+        action: 'openUrl',
+        sessionId: input.sessionId,
+        targetUrl: blockedUrl,
+        reason: blockedReason,
+        traceId,
+      };
+    };
+
     let response;
     try {
       response = await session.page.goto(input.url, {
@@ -1092,41 +1474,17 @@ export class BrowserOpsEngine {
       });
     } catch (error) {
       const errMsg = error instanceof Error ? error.message : String(error);
-      const navBlock = this.consumeLastNavigationBlock(session);
-      if (navBlock || errMsg.includes('ERR_BLOCKED_BY_CLIENT')) {
-        const blockedUrl = navBlock?.url ?? input.url;
-        const blockedReason =
-          navBlock?.reason ??
-          'Navigation blocked by URL policy (ERR_BLOCKED_BY_CLIENT)';
-        await this.resetPageToBlank(session.page);
-        this.recordTrace(session, {
-          traceId,
-          action: 'openUrl',
-          status: 'blocked_policy',
-          durationMs: Date.now() - startedAt,
-          url: blockedUrl,
-          summary: `Blocked navigation/redirect: ${blockedReason}`,
-          redacted: false,
-        });
-        this.events.publish({
-          sessionId: input.sessionId,
-          type: 'action_blocked',
-          url: blockedUrl,
-          payload: {
-            action: 'openUrl',
-            code: 'POLICY_URL_BLOCKED',
-            reason: blockedReason,
-          },
-        });
-        return {
-          ok: false,
-          code: 'POLICY_URL_BLOCKED',
-          action: 'openUrl',
-          sessionId: input.sessionId,
-          targetUrl: blockedUrl,
-          reason: blockedReason,
-          traceId,
-        };
+      const isDirectPolicyBlock = errMsg.includes('ERR_BLOCKED_BY_CLIENT');
+      const isInterruptedByPolicyBlock =
+        errMsg.includes('interrupted by another navigation') &&
+        session.lastNavigationBlock !== null;
+      if (isDirectPolicyBlock || isInterruptedByPolicyBlock) {
+        const navBlock = this.consumeLastNavigationBlock(session);
+        return blockOpenUrl(
+          navBlock?.url ?? input.url,
+          navBlock?.reason ?? 'Navigation blocked by URL policy (ERR_BLOCKED_BY_CLIENT)',
+          'Blocked navigation/redirect',
+        );
       }
       throw error;
     }
@@ -1134,43 +1492,45 @@ export class BrowserOpsEngine {
     const finalUrl = session.page.url();
     const postDecision = await this.guard.validateUrlWithDns(finalUrl);
     if (!postDecision.allowed) {
-      await this.resetPageToBlank(session.page);
-      this.recordTrace(session, {
-        traceId,
-        action: 'openUrl',
-        status: 'blocked_policy',
-        durationMs: Date.now() - startedAt,
-        url: finalUrl,
-        summary: `Blocked post-redirect URL: ${postDecision.reason}`,
-        redacted: false,
-      });
-      this.events.publish({
-        sessionId: input.sessionId,
-        type: 'action_blocked',
-        url: finalUrl,
-        payload: {
-          action: 'openUrl',
-          code: 'POLICY_URL_BLOCKED',
-          reason: postDecision.reason,
-        },
-      });
-      return {
-        ok: false,
-        code: 'POLICY_URL_BLOCKED',
-        action: 'openUrl',
-        sessionId: input.sessionId,
-        targetUrl: finalUrl,
-        reason: `Redirect destination blocked: ${postDecision.reason}`,
-        traceId,
-      };
+      const navBlock = this.consumeLastNavigationBlock(session);
+      const blockedUrl =
+        finalUrl.startsWith('chrome-error://') && navBlock ? navBlock.url : finalUrl;
+      const blockedReason =
+        finalUrl.startsWith('chrome-error://') && navBlock
+          ? navBlock.reason
+          : `Redirect destination blocked: ${postDecision.reason}`;
+      return blockOpenUrl(blockedUrl, blockedReason, 'Blocked post-redirect URL');
     }
 
-    const captchaPause = await this.probeCaptcha(session, 'openUrl', traceId, startedAt);
-    if (captchaPause) {
-      return captchaPause;
+    let captchaPause: CaptchaHumanTakeoverResult | null;
+    let title: string;
+    try {
+      captchaPause = await this.probeCaptcha(session, 'openUrl', traceId, startedAt);
+      if (captchaPause) {
+        return captchaPause;
+      }
+      title = await session.page.title();
+    } catch (error) {
+      const blocked = this.classifyPostNavigationBlockError(session, error);
+      if (blocked) {
+        return blockOpenUrl(blocked.url, blocked.reason, 'Blocked secondary navigation');
+      }
+      throw error;
     }
 
-    const title = await session.page.title();
+    const postSecondaryBlock = await this.checkPostNavigationSecondaryBlock(
+      session,
+      finalUrl,
+      response?.headers()?.['refresh'],
+    );
+    if (postSecondaryBlock) {
+      return blockOpenUrl(
+        postSecondaryBlock.url,
+        postSecondaryBlock.reason,
+        'Blocked secondary navigation',
+      );
+    }
+
     session.status = 'active';
     session.pendingHumanConfirmation = null;
     const durationMs = Date.now() - startedAt;
@@ -2409,9 +2769,10 @@ export class BrowserOpsEngine {
     }
     const input = OpenWithProfileInputSchema.parse(rawInput);
 
+    // Synchronous pre-flight checks BEFORE the first await
     if (input.url !== undefined) {
-      const preDecision = await this.guard.validateUrlWithDns(input.url);
-      if (!preDecision.allowed) {
+      const syncDecision = this.guard.validateUrl(input.url);
+      if (!syncDecision.allowed) {
         this.events.publish({
           sessionId: input.sessionId,
           type: 'action_blocked',
@@ -2420,7 +2781,7 @@ export class BrowserOpsEngine {
             action: 'openWithProfile',
             code: 'POLICY_URL_BLOCKED',
             profileId: parsedId.profileId,
-            reason: preDecision.reason,
+            reason: syncDecision.reason,
           },
         });
         return {
@@ -2429,7 +2790,7 @@ export class BrowserOpsEngine {
           action: 'openWithProfile',
           sessionId: input.sessionId,
           targetUrl: input.url,
-          reason: preDecision.reason,
+          reason: syncDecision.reason,
           traceId,
         };
       }
@@ -2466,6 +2827,32 @@ export class BrowserOpsEngine {
     let sessionRegistered = false;
 
     try {
+      if (input.url !== undefined) {
+        const preDecision = await this.guard.validateUrlWithDns(input.url);
+        if (!preDecision.allowed) {
+          this.events.publish({
+            sessionId: input.sessionId,
+            type: 'action_blocked',
+            url: input.url,
+            payload: {
+              action: 'openWithProfile',
+              code: 'POLICY_URL_BLOCKED',
+              profileId: parsedId.profileId,
+              reason: preDecision.reason,
+            },
+          });
+          return {
+            ok: false,
+            code: 'POLICY_URL_BLOCKED',
+            action: 'openWithProfile',
+            sessionId: input.sessionId,
+            targetUrl: input.url,
+            reason: preDecision.reason,
+            traceId,
+          };
+        }
+      }
+
       const sessionArtifactDir = path.join(
         this.artifactRootDir,
         sanitizeFileSegment(input.sessionId),
@@ -2549,11 +2936,6 @@ export class BrowserOpsEngine {
 
       const existingPages = context.pages();
       const page = existingPages[0] ?? (await context.newPage());
-      for (const extraPage of existingPages.slice(1)) {
-        if (!extraPage.isClosed()) {
-          await extraPage.close().catch(() => undefined);
-        }
-      }
 
       const session = this.createManagedSession({
         sessionId: input.sessionId,
@@ -2569,56 +2951,112 @@ export class BrowserOpsEngine {
       createdSession = session;
       lease = null; // Ownership transferred to createdSession.releasePersistentResources
 
+      // Install CDP Fetch + route + WebSocket + popup guards BEFORE touching restored pages
       await this.installContextGuard(session);
       this.attachPageObservers(session);
       context.on('close', () => {
         void session.releasePersistentResources();
       });
 
+      for (const extraPage of existingPages.slice(1)) {
+        if (!extraPage.isClosed()) {
+          await extraPage.close().catch(() => undefined);
+        }
+      }
+
       if (page.url() !== 'about:blank') {
         await this.resetPageToBlank(page);
       }
 
-      const activeLease = session.profileLockLease;
-      if (!activeLease) {
+      const touchAndRegisterSession = async (): Promise<ProfileErrorResult | null> => {
+        if (sessionRegistered) return null;
+        const activeLease = session.profileLockLease;
+        if (!activeLease) {
+          return {
+            ok: false,
+            code: 'PROFILE_IN_USE',
+            message: `Profile "${parsedId.profileId}" lock lease was released before initialization completed`,
+            profileId: parsedId.profileId,
+            action: 'openWithProfile',
+            sessionId: input.sessionId,
+            traceId,
+          };
+        }
+        const touched = await this.profileManager.touchProfileOpened(activeLease);
+        if (!touched.ok) {
+          return {
+            ...touched,
+            action: 'openWithProfile',
+            sessionId: input.sessionId,
+            traceId,
+          };
+        }
+        this.sessions.set(input.sessionId, session);
+        sessionRegistered = true;
+        this.events.publish({
+          sessionId: input.sessionId,
+          type: 'session_opened',
+          url: 'about:blank',
+          payload: {
+            viewport: session.viewport,
+            mode: 'playwright_persistent',
+            profileId: parsedId.profileId,
+          },
+        });
+        return null;
+      };
+
+      const publishBlocked = (blockedUrl: string, blockedReason: string): PolicyBlockedResult => {
+        this.events.publish({
+          sessionId: input.sessionId,
+          type: 'action_blocked',
+          url: blockedUrl,
+          payload: {
+            action: 'openWithProfile',
+            code: 'POLICY_URL_BLOCKED',
+            profileId: parsedId.profileId,
+            reason: blockedReason,
+          },
+        });
         return {
           ok: false,
-          code: 'PROFILE_IN_USE',
-          message: `Profile "${parsedId.profileId}" lock lease was released before initialization completed`,
-          profileId: parsedId.profileId,
+          code: 'POLICY_URL_BLOCKED',
           action: 'openWithProfile',
           sessionId: input.sessionId,
+          targetUrl: blockedUrl,
+          reason: blockedReason,
           traceId,
         };
-      }
-      const touched = await this.profileManager.touchProfileOpened(activeLease);
-      if (!touched.ok) {
-        return {
-          ...touched,
-          action: 'openWithProfile',
-          sessionId: input.sessionId,
-          traceId,
-        };
-      }
-
-      this.sessions.set(input.sessionId, session);
-      sessionRegistered = true;
-
-      this.events.publish({
-        sessionId: input.sessionId,
-        type: 'session_opened',
-        url: 'about:blank',
-        payload: {
-          viewport: session.viewport,
-          mode: 'playwright_persistent',
-          profileId: parsedId.profileId,
-        },
-      });
+      };
 
       if (input.url === undefined) {
-        const durationMs = Date.now() - startedAt;
-        const currentUrl = session.page.url();
+        // Fail-closed if resetPageToBlank failed to restore about:blank and remaining URL is disallowed
+        const restoredUrl = session.page.url();
+        if (restoredUrl !== 'about:blank') {
+          const restoredDecision = await this.guard.validateUrlWithDns(restoredUrl);
+          if (!restoredDecision.allowed) {
+            return publishBlocked(
+              restoredUrl,
+              `Restored profile page could not be reset to about:blank and is blocked by URL policy: ${restoredDecision.reason}`,
+            );
+          }
+        }
+
         const title = await session.page.title();
+        const currentUrl = session.page.url();
+        if (currentUrl !== 'about:blank') {
+          const settledDecision = await this.guard.validateUrlWithDns(currentUrl);
+          if (!settledDecision.allowed) {
+            return publishBlocked(
+              currentUrl,
+              `Restored profile page URL is blocked by URL policy: ${settledDecision.reason}`,
+            );
+          }
+        }
+
+        const regErr = await touchAndRegisterSession();
+        if (regErr) return regErr;
+        const durationMs = Date.now() - startedAt;
         this.recordTrace(session, {
           traceId,
           action: 'openWithProfile',
@@ -2662,35 +3100,17 @@ export class BrowserOpsEngine {
         });
       } catch (error) {
         const errMsg = error instanceof Error ? error.message : String(error);
-        const navBlock = this.consumeLastNavigationBlock(session);
-        const blockedUrl = navBlock?.url ?? input.url;
-        const blockedReason =
-          navBlock?.reason ??
-          'Navigation blocked by URL policy (ERR_BLOCKED_BY_CLIENT)';
-        const isPolicyBlock =
-          navBlock !== null || errMsg.includes('ERR_BLOCKED_BY_CLIENT');
-        await this.closeSession({ sessionId: input.sessionId });
-        if (isPolicyBlock) {
-          this.events.publish({
-            sessionId: input.sessionId,
-            type: 'action_blocked',
-            url: blockedUrl,
-            payload: {
-              action: 'openWithProfile',
-              code: 'POLICY_URL_BLOCKED',
-              profileId: parsedId.profileId,
-              reason: blockedReason,
-            },
-          });
-          return {
-            ok: false,
-            code: 'POLICY_URL_BLOCKED',
-            action: 'openWithProfile',
-            sessionId: input.sessionId,
-            targetUrl: blockedUrl,
-            reason: blockedReason,
-            traceId,
-          };
+        const isDirectPolicyBlock = errMsg.includes('ERR_BLOCKED_BY_CLIENT');
+        const isInterruptedByPolicyBlock =
+          errMsg.includes('interrupted by another navigation') &&
+          session.lastNavigationBlock !== null;
+        if (isDirectPolicyBlock || isInterruptedByPolicyBlock) {
+          const navBlock = this.consumeLastNavigationBlock(session);
+          const blockedUrl = navBlock?.url ?? input.url;
+          const blockedReason =
+            navBlock?.reason ??
+            'Navigation blocked by URL policy (ERR_BLOCKED_BY_CLIENT)';
+          return publishBlocked(blockedUrl, blockedReason);
         }
         throw error;
       }
@@ -2698,27 +3118,14 @@ export class BrowserOpsEngine {
       const finalUrl = session.page.url();
       const postDecision = await this.guard.validateUrlWithDns(finalUrl);
       if (!postDecision.allowed) {
-        await this.closeSession({ sessionId: input.sessionId });
-        this.events.publish({
-          sessionId: input.sessionId,
-          type: 'action_blocked',
-          url: finalUrl,
-          payload: {
-            action: 'openWithProfile',
-            code: 'POLICY_URL_BLOCKED',
-            profileId: parsedId.profileId,
-            reason: postDecision.reason,
-          },
-        });
-        return {
-          ok: false,
-          code: 'POLICY_URL_BLOCKED',
-          action: 'openWithProfile',
-          sessionId: input.sessionId,
-          targetUrl: finalUrl,
-          reason: `Redirect destination blocked: ${postDecision.reason}`,
-          traceId,
-        };
+        const navBlock = this.consumeLastNavigationBlock(session);
+        const blockedUrl =
+          finalUrl.startsWith('chrome-error://') && navBlock ? navBlock.url : finalUrl;
+        const blockedReason =
+          finalUrl.startsWith('chrome-error://') && navBlock
+            ? navBlock.reason
+            : `Redirect destination blocked: ${postDecision.reason}`;
+        return publishBlocked(blockedUrl, blockedReason);
       }
 
       let captchaPause: CaptchaHumanTakeoverResult | null;
@@ -2731,13 +3138,31 @@ export class BrowserOpsEngine {
           startedAt,
         );
         if (captchaPause) {
+          // Keep session registered and locked for human CAPTCHA takeover
+          const regErr = await touchAndRegisterSession();
+          if (regErr) return regErr;
           return captchaPause;
         }
         title = await session.page.title();
       } catch (error) {
-        await this.closeSession({ sessionId: input.sessionId });
+        const blocked = this.classifyPostNavigationBlockError(session, error);
+        if (blocked) {
+          return publishBlocked(blocked.url, blocked.reason);
+        }
         throw error;
       }
+
+      const postSecondaryBlock = await this.checkPostNavigationSecondaryBlock(
+        session,
+        finalUrl,
+        response?.headers()?.['refresh'],
+      );
+      if (postSecondaryBlock) {
+        return publishBlocked(postSecondaryBlock.url, postSecondaryBlock.reason);
+      }
+
+      const regErr = await touchAndRegisterSession();
+      if (regErr) return regErr;
       session.status = 'active';
       session.pendingHumanConfirmation = null;
       const durationMs = Date.now() - startedAt;

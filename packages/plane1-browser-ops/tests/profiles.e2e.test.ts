@@ -4,8 +4,10 @@
  */
 
 import { execFileSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import type { BrowserContext } from 'playwright';
@@ -63,13 +65,32 @@ async function waitForCondition(
 describe('BrowserOpsEngine — Persistent Profiles, CDP 3xx SSRF & Popup Guards E2E (Real Playwright · Zero Mocks)', () => {
   let safeServer: StartedServer;
   let blockedServer: StartedServer;
+  let closedPort: number;
   let blockedHits = 0;
+  let blockedUpgradeHits = 0;
+  let safeUpgradeHits = 0;
+  const openSockets = new Set<net.Socket>();
+  const pendingTimers = new Set<ReturnType<typeof setTimeout>>();
 
   beforeAll(async () => {
+    // Allocate a guaranteed-closed loopback port for ERR_CONNECTION_REFUSED popup regression
+    const ephemeral = net.createServer();
+    await new Promise<void>((resolve) => ephemeral.listen(0, '127.0.0.1', () => resolve()));
+    const ephAddr = ephemeral.address();
+    if (!ephAddr || typeof ephAddr === 'string') {
+      throw new Error('Failed to allocate closed test port');
+    }
+    closedPort = ephAddr.port;
+    await new Promise<void>((resolve) => ephemeral.close(() => resolve()));
+
     blockedServer = await startServer((_req, res) => {
       blockedHits += 1;
       res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' });
       res.end('SECRET_BLOCKED_TARGET_REACHED');
+    });
+    blockedServer.server.on('upgrade', (_req, socket) => {
+      blockedUpgradeHits += 1;
+      socket.destroy();
     });
 
     safeServer = await startServer((req, res) => {
@@ -163,7 +184,7 @@ describe('BrowserOpsEngine — Persistent Profiles, CDP 3xx SSRF & Popup Guards 
         return;
       }
 
-      // Page opening direct blocked popup and 2-hop 302 blocked popup
+      // Page opening direct blocked popup, 2-hop 302 blocked popup, and allowlisted network-error popup
       if (pathname === '/popups') {
         res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
         res.end(`<!doctype html>
@@ -172,6 +193,106 @@ describe('BrowserOpsEngine — Persistent Profiles, CDP 3xx SSRF & Popup Guards 
 <body>
   <button id="open-direct-popup" type="button" onclick="window.open('http://blocked.opcorbit.test:${blockedServer.port}/popup-direct', '_blank')">Direct Popup</button>
   <button id="open-hop-popup" type="button" onclick="window.open('/blocked-hop1', '_blank')">Hop Popup</button>
+  <button id="open-refused-safe-popup" type="button" onclick="window.open('http://safe.opcorbit.test:${closedPort}/refused', '_blank')">Refused Safe Popup</button>
+</body>
+</html>`);
+        return;
+      }
+
+      // WebSocket SSRF probe page (blocked ws:// vs allowed ws://)
+      if (pathname === '/ws-probe') {
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+        res.end(`<!doctype html>
+<html>
+<head><title>WebSocket Guard Probe</title></head>
+<body>
+  <div id="blocked-ws-state">PENDING</div>
+  <div id="safe-ws-state">PENDING</div>
+  <script>
+    const badWs = new WebSocket('ws://blocked.opcorbit.test:${blockedServer.port}/ws-ssrf');
+    badWs.onopen = () => { document.getElementById('blocked-ws-state').textContent = 'OPEN'; };
+    badWs.onclose = (ev) => {
+      document.getElementById('blocked-ws-state').textContent = 'CLOSED:' + ev.code;
+    };
+
+    const okWs = new WebSocket('ws://safe.opcorbit.test:${safeServer.port}/ws-ok');
+    okWs.onopen = () => {
+      document.getElementById('safe-ws-state').textContent = 'OPEN';
+      okWs.close();
+    };
+    okWs.onerror = () => {
+      if (document.getElementById('safe-ws-state').textContent === 'PENDING') {
+        document.getElementById('safe-ws-state').textContent = 'ERROR';
+      }
+    };
+  </script>
+</body>
+</html>`);
+        return;
+      }
+
+      // Slow document for concurrency regression (openWithProfile vs concurrent openUrl)
+      if (pathname === '/slow-doc') {
+        const timer = setTimeout(() => {
+          pendingTimers.delete(timer);
+          if (!res.writableEnded) {
+            res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+            res.end('<!doctype html><html><head><title>Slow Doc Ready</title></head><body>SLOW_OK</body></html>');
+          }
+        }, 450);
+        pendingTimers.add(timer);
+        return;
+      }
+
+      // Slow image asset to trigger deterministic TimeoutError on waitUntil='load'
+      if (pathname === '/slow-asset') {
+        const timer = setTimeout(() => {
+          pendingTimers.delete(timer);
+          if (!res.writableEnded) {
+            res.writeHead(200, { 'content-type': 'text/plain' });
+            res.end('late');
+          }
+        }, 4000);
+        pendingTimers.add(timer);
+        return;
+      }
+
+      // Allowed page embedding a blocked <iframe> + slow image (PR3A2-N02 regression)
+      if (pathname === '/iframe-and-slow-img') {
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+        res.end(`<!doctype html>
+<html>
+<head><title>Iframe Plus Slow Img</title></head>
+<body>
+  <iframe src="http://blocked.opcorbit.test:${blockedServer.port}/bad-frame"></iframe>
+  <img src="/slow-asset" />
+</body>
+</html>`);
+        return;
+      }
+
+      // HTTP Refresh: 0 pointing to blocked host (PR3A2-G02 regression)
+      if (pathname === '/refresh-blocked') {
+        res.writeHead(200, {
+          'content-type': 'text/html; charset=utf-8',
+          refresh: `0; url=http://blocked.opcorbit.test:${blockedServer.port}/from-refresh`,
+        });
+        res.end('<!doctype html><html><head><title>Refresh Redirector</title></head><body>Refreshing...</body></html>');
+        return;
+      }
+
+      // HTML meta refresh + immediate JS redirect pointing to blocked host (exercises probeCaptcha race without HTTP Refresh header)
+      if (pathname === '/meta-refresh-blocked') {
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+        res.end(`<!doctype html>
+<html>
+<head>
+  <title>Meta Refresh Redirector</title>
+  <meta http-equiv="refresh" content="0;url=http://blocked.opcorbit.test:${blockedServer.port}/from-meta" />
+</head>
+<body>
+  Meta Refreshing...
+  <script>window.location.replace('http://blocked.opcorbit.test:${blockedServer.port}/from-meta');</script>
 </body>
 </html>`);
         return;
@@ -214,6 +335,33 @@ describe('BrowserOpsEngine — Persistent Profiles, CDP 3xx SSRF & Popup Guards 
       res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
       res.end('<!doctype html><html><head><title>Safe Home</title></head><body>OK</body></html>');
     });
+
+    // RFC 6455 WebSocket upgrade handler on safeServer to verify allowed ws:// reaches OPEN
+    const wsGuid = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
+    safeServer.server.on('upgrade', (req, socket) => {
+      safeUpgradeHits += 1;
+      const key = req.headers['sec-websocket-key'];
+      if (!key || Array.isArray(key)) {
+        socket.destroy();
+        return;
+      }
+      const sock = socket as net.Socket;
+      openSockets.add(sock);
+      sock.on('close', () => openSockets.delete(sock));
+      const accept = crypto
+        .createHash('sha1')
+        .update(`${key}${wsGuid}`)
+        .digest('base64');
+      sock.write(
+        [
+          'HTTP/1.1 101 Switching Protocols',
+          'Upgrade: websocket',
+          'Connection: Upgrade',
+          `Sec-WebSocket-Accept: ${accept}`,
+          '\r\n',
+        ].join('\r\n'),
+      );
+    });
   });
 
   afterEach(async () => {
@@ -232,6 +380,16 @@ describe('BrowserOpsEngine — Persistent Profiles, CDP 3xx SSRF & Popup Guards 
   });
 
   afterAll(async () => {
+    for (const timer of pendingTimers) {
+      clearTimeout(timer);
+    }
+    pendingTimers.clear();
+    for (const sock of openSockets) {
+      sock.destroy();
+    }
+    openSockets.clear();
+    safeServer.server.closeAllConnections?.();
+    blockedServer.server.closeAllConnections?.();
     await new Promise<void>((resolve) => safeServer.server.close(() => resolve()));
     await new Promise<void>((resolve) => blockedServer.server.close(() => resolve()));
   });
@@ -710,6 +868,398 @@ describe('BrowserOpsEngine — Persistent Profiles, CDP 3xx SSRF & Popup Guards 
     if (!replayed.ok) expect(replayed.code).toBe('INVALID_CONFIRMATION_RECEIPT');
 
     await engine.closeSession({ sessionId: 'sess-safe-hop', purgeArtifacts: true });
+    expect(blockedHits).toBe(0);
+  });
+
+  it('R1 Regression (PR3A2-G01/N03): blocks WebSocket SSRF with 0 upgrade hits while allowing allowlisted ws:// to reach OPEN', async () => {
+    blockedHits = 0;
+    blockedUpgradeHits = 0;
+    safeUpgradeHits = 0;
+    const baseDir = makeTempDir('opcorbit-e2e-r1-ws-');
+    const artifactDir = path.join(baseDir, 'browser-ops');
+    const events = new BrowserOpsEventEmitter();
+
+    const engine = new BrowserOpsEngine(
+      {
+        artifactDir,
+        headless: true,
+        launchArgs: [
+          '--host-resolver-rules=MAP safe.opcorbit.test 127.0.0.1, MAP blocked.opcorbit.test 127.0.0.1',
+        ],
+        policy: {
+          allowLocalhost: false,
+          allowedDomains: ['safe.opcorbit.test'],
+          dnsLookup: async (hostname) => {
+            if (hostname === 'safe.opcorbit.test') {
+              return [{ address: '93.184.216.34', family: 4 }];
+            }
+            return [{ address: '127.0.0.1', family: 4 }];
+          },
+        },
+      },
+      events,
+    );
+    enginesToCleanup.push(engine);
+
+    const opened = await engine.openWithProfile({
+      sessionId: 'sess-ws-guard',
+      profileId: 'tenant-ws',
+      createIfMissing: true,
+      url: `http://safe.opcorbit.test:${safeServer.port}/ws-probe`,
+    });
+    expect(opened.ok).toBe(true);
+
+    // Wait for both WebSocket probes in the page to settle
+    let excerpt = '';
+    const settled = await waitForCondition(() => {
+      return excerpt.includes('CLOSED:1008') && excerpt.includes('OPEN');
+    }, 50);
+    if (!settled) {
+      const deadline = Date.now() + 5000;
+      while (Date.now() < deadline) {
+        const snap = await engine.snapshot({ sessionId: 'sess-ws-guard' });
+        if (snap.ok) {
+          excerpt = snap.textExcerpt;
+          if (excerpt.includes('CLOSED:1008') && excerpt.includes('OPEN')) break;
+        }
+        await new Promise((r) => setTimeout(r, 80));
+      }
+    }
+
+    expect(excerpt).toContain('CLOSED:1008');
+    expect(excerpt).toContain('OPEN');
+    expect(blockedUpgradeHits).toBe(0);
+    expect(blockedHits).toBe(0);
+    expect(safeUpgradeHits).toBeGreaterThanOrEqual(1);
+
+    const wsBlockedEvents = events
+      .getRecentEvents('sess-ws-guard', 50)
+      .filter(
+        (ev) =>
+          ev.type === 'action_blocked' &&
+          ev.payload.code === 'POLICY_URL_BLOCKED' &&
+          ev.payload.source === 'websocket',
+      );
+    expect(wsBlockedEvents.length).toBeGreaterThanOrEqual(1);
+  });
+
+  it('R1 Regression (PR3A2-N01): cleans up context & lock if no-URL page.title() throws, and blocks concurrent openUrl during openWithProfile startup', async () => {
+    const baseDir = makeTempDir('opcorbit-e2e-r1-n01-');
+    const artifactDir = path.join(baseDir, 'browser-ops');
+    const events = new BrowserOpsEventEmitter();
+
+    class FailingTitleEngine extends BrowserOpsEngine {
+      launchedContext: BrowserContext | null = null;
+      failNextTitle = false;
+
+      protected override async launchPersistentBrowserContext(
+        realUserDataDir: string,
+      ): Promise<BrowserContext> {
+        const ctx = await super.launchPersistentBrowserContext(realUserDataDir);
+        this.launchedContext = ctx;
+        if (this.failNextTitle) {
+          this.failNextTitle = false;
+          const page = ctx.pages()[0];
+          if (page) {
+            page.title = () => Promise.reject(new Error('Simulated page.title failure'));
+          }
+        }
+        return ctx;
+      }
+    }
+
+    const engine = new FailingTitleEngine({ artifactDir, headless: true }, events);
+    enginesToCleanup.push(engine);
+
+    const created = await engine.createProfile({ profileId: 'tenant-n01' });
+    expect(created.ok).toBe(true);
+    if (!created.ok) throw new Error('expected created');
+
+    // (1) Fault during no-URL page.title() -> 0 active sessions, 0 .profile.lock, closed context, no bogus session_opened
+    engine.failNextTitle = true;
+    await expect(
+      engine.openWithProfile({
+        sessionId: 'sess-title-fail',
+        profileId: 'tenant-n01',
+      }),
+    ).rejects.toThrow('Simulated page.title failure');
+
+    expect(engine.getActiveSessionCount()).toBe(0);
+    expect(fs.existsSync(path.join(created.profileDir, '.profile.lock'))).toBe(false);
+    expect(engine.launchedContext?.browser()?.isConnected() ?? false).toBe(false);
+    expect(
+      events
+        .getRecentEvents('sess-title-fail', 20)
+        .filter((ev) => ev.type === 'session_opened'),
+    ).toHaveLength(0);
+
+    // (2) Concurrent openWithProfile(slowDoc) vs openUrl(sameSessionId) -> openUrl rejected with SESSION_ALREADY_ACTIVE without interrupting openWithProfile
+    const pOpenProfile = engine.openWithProfile({
+      sessionId: 'sess-race-n01',
+      profileId: 'tenant-n01',
+      url: `${safeServer.baseUrl}/slow-doc`,
+    });
+    // Slight delay so openWithProfile enters in-flight startup / page.goto before openUrl races
+    await new Promise((r) => setTimeout(r, 120));
+    const raceOpenUrl = await engine.openUrl({
+      sessionId: 'sess-race-n01',
+      url: `${safeServer.baseUrl}/`,
+    });
+    const openProfileRes = await pOpenProfile;
+
+    expect(raceOpenUrl.ok).toBe(false);
+    if (!raceOpenUrl.ok) {
+      expect(raceOpenUrl.code).toBe('SESSION_ALREADY_ACTIVE');
+    }
+    expect(openProfileRes.ok).toBe(true);
+    if (openProfileRes.ok) {
+      expect(openProfileRes.url).toContain('/slow-doc');
+      expect(openProfileRes.title).toBe('Slow Doc Ready');
+    }
+  });
+
+  it('R1 Regression (PR3A2-N02 & Bugbot #5112076023): blocked <iframe> does not poison TimeoutError into POLICY_URL_BLOCKED', async () => {
+    blockedHits = 0;
+    const baseDir = makeTempDir('opcorbit-e2e-r1-n02-');
+    const artifactDir = path.join(baseDir, 'browser-ops');
+
+    const engine = new BrowserOpsEngine({
+      artifactDir,
+      headless: true,
+      launchArgs: [
+        '--host-resolver-rules=MAP safe.opcorbit.test 127.0.0.1, MAP blocked.opcorbit.test 127.0.0.1',
+      ],
+      policy: {
+        allowLocalhost: false,
+        allowedDomains: ['safe.opcorbit.test'],
+        dnsLookup: async (hostname) => {
+          if (hostname === 'safe.opcorbit.test') {
+            return [{ address: '93.184.216.34', family: 4 }];
+          }
+          return [{ address: '127.0.0.1', family: 4 }];
+        },
+      },
+    });
+    enginesToCleanup.push(engine);
+
+    const created = await engine.createProfile({ profileId: 'tenant-n02' });
+    expect(created.ok).toBe(true);
+    if (!created.ok) throw new Error('expected created');
+
+    // Open persistent profile on allowed home first
+    const opened = await engine.openWithProfile({
+      sessionId: 'sess-n02',
+      profileId: 'tenant-n02',
+      url: `http://safe.opcorbit.test:${safeServer.port}/`,
+    });
+    expect(opened.ok).toBe(true);
+
+    // Navigate to allowed page containing blocked <iframe> + slow image -> MUST throw TimeoutError, NOT return POLICY_URL_BLOCKED
+    await expect(
+      engine.openUrl({
+        sessionId: 'sess-n02',
+        url: `http://safe.opcorbit.test:${safeServer.port}/iframe-and-slow-img`,
+        waitUntil: 'load',
+        timeoutMs: 600,
+      }),
+    ).rejects.toThrow(/Timeout/i);
+    expect(blockedHits).toBe(0);
+
+    // Same regression on fresh openWithProfile call -> throws TimeoutError AND cleans up session & lock
+    await engine.closeSession({ sessionId: 'sess-n02' });
+    await expect(
+      engine.openWithProfile({
+        sessionId: 'sess-n02-prof',
+        profileId: 'tenant-n02',
+        url: `http://safe.opcorbit.test:${safeServer.port}/iframe-and-slow-img`,
+        waitUntil: 'load',
+        timeoutMs: 600,
+      }),
+    ).rejects.toThrow(/Timeout/i);
+    expect(blockedHits).toBe(0);
+    expect(engine.getActiveSessionCount()).toBe(0);
+    expect(fs.existsSync(path.join(created.profileDir, '.profile.lock'))).toBe(false);
+  });
+
+  it('R1 Regression (PR3A2-G02): Refresh: 0 and meta-refresh to blocked host return structured POLICY_URL_BLOCKED with 0 hits and clean recovery', async () => {
+    blockedHits = 0;
+    const baseDir = makeTempDir('opcorbit-e2e-r1-g02-');
+    const artifactDir = path.join(baseDir, 'browser-ops');
+
+    const engine = new BrowserOpsEngine({
+      artifactDir,
+      headless: true,
+      launchArgs: [
+        '--host-resolver-rules=MAP safe.opcorbit.test 127.0.0.1, MAP blocked.opcorbit.test 127.0.0.1',
+      ],
+      policy: {
+        allowLocalhost: false,
+        allowedDomains: ['safe.opcorbit.test'],
+        dnsLookup: async (hostname) => {
+          if (hostname === 'safe.opcorbit.test') {
+            return [{ address: '93.184.216.34', family: 4 }];
+          }
+          return [{ address: '127.0.0.1', family: 4 }];
+        },
+      },
+    });
+    enginesToCleanup.push(engine);
+
+    const created = await engine.createProfile({ profileId: 'tenant-g02' });
+    expect(created.ok).toBe(true);
+    if (!created.ok) throw new Error('expected created');
+
+    // (1) openWithProfile hitting HTTP Refresh: 0 -> structured POLICY_URL_BLOCKED, 0 active sessions, 0 lock, 0 blockedHits
+    const profRefresh = await engine.openWithProfile({
+      sessionId: 'sess-g02-prof',
+      profileId: 'tenant-g02',
+      url: `http://safe.opcorbit.test:${safeServer.port}/refresh-blocked`,
+    });
+    expect(profRefresh.ok).toBe(false);
+    if (!profRefresh.ok) {
+      expect(profRefresh.code).toBe('POLICY_URL_BLOCKED');
+    }
+    expect(blockedHits).toBe(0);
+    expect(engine.getActiveSessionCount()).toBe(0);
+    expect(fs.existsSync(path.join(created.profileDir, '.profile.lock'))).toBe(false);
+
+    // (2) openUrl on an active persistent session hitting HTTP Refresh: 0 -> structured POLICY_URL_BLOCKED & reset to about:blank
+    const opened = await engine.openWithProfile({
+      sessionId: 'sess-g02-open',
+      profileId: 'tenant-g02',
+      url: `http://safe.opcorbit.test:${safeServer.port}/`,
+    });
+    expect(opened.ok).toBe(true);
+
+    const urlRefresh = await engine.openUrl({
+      sessionId: 'sess-g02-open',
+      url: `http://safe.opcorbit.test:${safeServer.port}/refresh-blocked`,
+    });
+    expect(urlRefresh.ok).toBe(false);
+    if (!urlRefresh.ok) {
+      expect(urlRefresh.code).toBe('POLICY_URL_BLOCKED');
+    }
+    expect(blockedHits).toBe(0);
+    const previewAfterRefresh = await engine.previewState({ sessionId: 'sess-g02-open' });
+    expect(previewAfterRefresh.ok).toBe(true);
+    if (previewAfterRefresh.ok) {
+      expect(previewAfterRefresh.url).toBe('about:blank');
+    }
+
+    // (3) HTML <meta http-equiv="refresh"> / JS redirect without HTTP Refresh header -> deterministically returns structured POLICY_URL_BLOCKED & resets to about:blank
+    const metaRefresh = await engine.openUrl({
+      sessionId: 'sess-g02-open',
+      url: `http://safe.opcorbit.test:${safeServer.port}/meta-refresh-blocked`,
+    });
+    expect(metaRefresh.ok).toBe(false);
+    if (!metaRefresh.ok) {
+      expect(metaRefresh.code).toBe('POLICY_URL_BLOCKED');
+    }
+    const previewMeta = await engine.previewState({ sessionId: 'sess-g02-open' });
+    expect(previewMeta.ok).toBe(true);
+    if (previewMeta.ok) {
+      expect(previewMeta.url).toBe('about:blank');
+    }
+    expect(blockedHits).toBe(0);
+  });
+
+  it('R1 Regression (CAPTCHA takeover, createIfMissing + lastOpenedAt, & Bugbot #5112076031 allowlisted network-error popup)', async () => {
+    blockedHits = 0;
+    const baseDir = makeTempDir('opcorbit-e2e-r1-captcha-popup-');
+    const artifactDir = path.join(baseDir, 'browser-ops');
+    const events = new BrowserOpsEventEmitter();
+
+    const engine = new BrowserOpsEngine(
+      {
+        artifactDir,
+        headless: true,
+        launchArgs: [
+          '--host-resolver-rules=MAP safe.opcorbit.test 127.0.0.1, MAP blocked.opcorbit.test 127.0.0.1',
+        ],
+        policy: {
+          allowLocalhost: false,
+          allowedDomains: ['safe.opcorbit.test'],
+          dnsLookup: async (hostname) => {
+            if (hostname === 'safe.opcorbit.test') {
+              return [{ address: '93.184.216.34', family: 4 }];
+            }
+            return [{ address: '127.0.0.1', family: 4 }];
+          },
+        },
+      },
+      events,
+    );
+    enginesToCleanup.push(engine);
+
+    // (1) openWithProfile({ createIfMissing: true, url: '.../captcha' }) creates profile, updates lastOpenedAt, and retains session & lock for human takeover
+    const captchaOpen = await engine.openWithProfile({
+      sessionId: 'sess-captcha-direct',
+      profileId: 'tenant-auto-captcha',
+      createIfMissing: true,
+      label: 'Auto Created Captcha Profile',
+      tenantId: 'corp-captcha',
+      url: `http://safe.opcorbit.test:${safeServer.port}/captcha`,
+    });
+    expect(captchaOpen.ok).toBe(false);
+    if (!captchaOpen.ok) {
+      expect(captchaOpen.code).toBe('CAPTCHA_HUMAN_TAKEOVER_REQUIRED');
+    }
+    expect(engine.getActiveSessionCount()).toBe(1);
+
+    const listed = await engine.listProfiles({ tenantId: 'corp-captcha' });
+    expect(listed.ok).toBe(true);
+    if (listed.ok) {
+      expect(listed.profiles).toHaveLength(1);
+      expect(listed.profiles[0]?.profileId).toBe('tenant-auto-captcha');
+      expect(listed.profiles[0]?.lastOpenedAt).not.toBeNull();
+    }
+
+    const preview = await engine.previewState({ sessionId: 'sess-captcha-direct' });
+    expect(preview.ok).toBe(true);
+    if (preview.ok) {
+      expect(preview.status).toBe('paused_captcha');
+      expect(preview.captchaPaused).toBe(true);
+      expect(preview.profileId).toBe('tenant-auto-captcha');
+    }
+
+    // Lock must remain held while paused for CAPTCHA takeover
+    const delWhileCaptcha = await engine.deleteProfile({ profileId: 'tenant-auto-captcha' });
+    expect(delWhileCaptcha.ok).toBe(false);
+    if (!delWhileCaptcha.ok) expect(delWhileCaptcha.code).toBe('PROFILE_IN_USE');
+
+    // (2) Bugbot #5112076031: allowlisted domain popup hitting ERR_CONNECTION_REFUSED is NOT closed/audited as POLICY_URL_BLOCKED
+    const popupPage = await engine.openUrl({
+      sessionId: 'sess-captcha-direct',
+      url: `http://safe.opcorbit.test:${safeServer.port}/popups`,
+    });
+    expect(popupPage.ok).toBe(true);
+
+    const eventsBeforeRefused = events
+      .getRecentEvents('sess-captcha-direct', 50)
+      .filter((ev) => ev.type === 'action_blocked' && ev.payload.source === 'popup').length;
+
+    const clickRefused = await engine.click({
+      sessionId: 'sess-captcha-direct',
+      selector: '#open-refused-safe-popup',
+    });
+    expect(clickRefused.ok).toBe(true);
+
+    // Give popup time to finish failing with ERR_CONNECTION_REFUSED and landing on chrome-error://
+    await new Promise((r) => setTimeout(r, 400));
+
+    const internalSessions = (
+      engine as unknown as { sessions: Map<string, { context: BrowserContext }> }
+    ).sessions;
+    const ctx = internalSessions.get('sess-captcha-direct')?.context;
+    expect(ctx).toBeDefined();
+    expect(ctx!.pages().length).toBe(2);
+
+    const eventsAfterRefused = events
+      .getRecentEvents('sess-captcha-direct', 50)
+      .filter((ev) => ev.type === 'action_blocked' && ev.payload.source === 'popup').length;
+    expect(eventsAfterRefused).toBe(eventsBeforeRefused);
+
+    await engine.closeSession({ sessionId: 'sess-captcha-direct', purgeArtifacts: true });
     expect(blockedHits).toBe(0);
   });
 });
