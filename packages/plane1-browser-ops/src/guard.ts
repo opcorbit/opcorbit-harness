@@ -16,6 +16,7 @@ import {
   type HumanConfirmationReceipt,
   HumanConfirmationReceiptSchema,
   REDACTED_VALUE,
+  type SensitiveFieldDescriptor,
 } from './types.ts';
 
 const ALLOWED_PROTOCOLS = new Set(['http:', 'https:']);
@@ -63,8 +64,139 @@ const IRREVERSIBLE_EN_KEYWORDS = [
   'revoke',
 ];
 
-const SENSITIVE_FIELD_PATTERN =
-  /password|passwd|pwd|passcode|secret|token|api[_-]?key|cvv|cvc|otp|pin|密码|口令|验证码/i;
+const SENSITIVE_LONG_TERM_PATTERN =
+  /password|passwd|passcode|secret|token|api[_ -]?key|cookie|set[_ -]?cookie|authorization|bearer|session[_ -]?id|csrf|xsrf|private[_ -]?key|access[_ -]?key|secret[_ -]?key|refresh[_ -]?token|auth[_ -]?code|totp|sms[_ -]?code|密码|口令|验证码|动态码|安全码|私钥|令牌/i;
+
+const SENSITIVE_SHORT_TERM_PATTERN =
+  /(?<![a-z])(?:pwd|cvv|cvc|otp|pin|jwt|mfa)(?![a-z])/i;
+
+const SENSITIVE_AUTOCOMPLETE_PATTERN =
+  /(?:^|[\s-])(?:current-password|new-password|password|one-time-code|cc-[a-z-]+)(?:$|[\s])/i;
+
+const SENSITIVE_URL_KEY_SOURCE =
+  'token|access[_-]?token|refresh[_-]?token|id[_-]?token|api[_-]?key|apikey|secret|password|passwd|pwd|code|otp|session|session[_-]?id|sid|auth|jwt|key|csrf|xsrf';
+const SENSITIVE_URL_PARAM_KEY_PATTERN = new RegExp(`^(?:${SENSITIVE_URL_KEY_SOURCE})$`, 'i');
+const FALLBACK_URL_PARAM_PATTERN = new RegExp(
+  `([?&#](?:${SENSITIVE_URL_KEY_SOURCE})=)[^&#\\s]+`,
+  'gi',
+);
+
+const URL_IN_TEXT_PATTERN = /\b(?:https?|wss?):\/\/(?:\[REDACTED\]|[^\s"'<>)\]])+/gi;
+const BEARER_TOKEN_PATTERN = /\b(Bearer\s+)(?:\[REDACTED\]|[A-Za-z0-9._~+/=-]{6,})/gi;
+const JWT_TOKEN_PATTERN = /\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\b/g;
+const SECRET_PREFIX_PATTERN =
+  /\b(?:(?:sk|pk|rk)-(?:live|test|proj)?-?[A-Za-z0-9_-]{6,}|(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{10,}|glpat-[A-Za-z0-9_-]{8,}|xox[baprs]-[A-Za-z0-9-]{8,}|(?:AKIA|ASIA)[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,})\b/g;
+const COOKIE_KV_PATTERN =
+  /\b(sessionid|connect\.sid|jsessionid|phpsessid|csrf_token|xsrf-token|auth_token|access_token|refresh_token|sid)=(?:\[REDACTED\]|[^\s;,'"&]+)/gi;
+const JSON_SECRET_KV_PATTERN =
+  /("(?:password|passwd|pwd|passcode|secret|token|access_token|refresh_token|api[_-]?key|otp|cookie|authorization|session[_-]?id|csrf|private[_-]?key)"\s*:\s*)"[^"]*"/gi;
+const INLINE_SECRET_KV_PATTERN =
+  /(?<![a-zA-Z0-9_])((?:password|passwd|pwd|passcode|secret|token|api[_-]?key|otp|验证码|口令|密码|令牌|动态码|私钥)\s*[:=：]\s*)(?:\[REDACTED\]|[^\s,;'"}\]&]+)/gi;
+
+function isSensitiveUrlParamKey(key: string): boolean {
+  const trimmed = key.trim();
+  return Boolean(trimmed) && (SENSITIVE_URL_PARAM_KEY_PATTERN.test(trimmed) || isSensitiveAttributeName(trimmed));
+}
+
+function redactQueryString(query: string): string {
+  if (!query) return '';
+  return query
+    .split('&')
+    .map((pair) => {
+      const eqIdx = pair.indexOf('=');
+      if (eqIdx === -1) return pair;
+      const rawKey = pair.slice(0, eqIdx);
+      let decodedKey = rawKey;
+      try {
+        decodedKey = decodeURIComponent(rawKey.replace(/\+/g, ' '));
+      } catch {
+        // Keep rawKey if percent-decoding fails
+      }
+      return isSensitiveUrlParamKey(decodedKey) ? `${rawKey}=${REDACTED_VALUE}` : pair;
+    })
+    .join('&');
+}
+
+function redactHashFragment(hash: string): string {
+  if (!hash || hash === '#') return hash;
+  const body = hash.slice(1);
+  const qIdx = body.indexOf('?');
+  if (qIdx !== -1) return `#${body.slice(0, qIdx)}?${redactQueryString(body.slice(qIdx + 1))}`;
+  return body.includes('=') ? `#${redactQueryString(body)}` : hash;
+}
+
+export function isSensitiveAttributeName(attrName: string): boolean {
+  if (!attrName) return false;
+  const normalized = attrName.trim().replace(/([a-z0-9])([A-Z])/g, '$1 $2');
+  return SENSITIVE_LONG_TERM_PATTERN.test(normalized) || SENSITIVE_SHORT_TERM_PATTERN.test(normalized);
+}
+
+export function isSensitiveFieldDescriptor(desc: SensitiveFieldDescriptor): boolean {
+  if ((desc.type?.trim().toLowerCase() ?? '') === 'password') return true;
+  const autocomplete = desc.autocomplete?.trim().toLowerCase() ?? '';
+  if (autocomplete && SENSITIVE_AUTOCOMPLETE_PATTERN.test(autocomplete)) return true;
+
+  for (const field of [desc.name, desc.id, desc.ariaLabel, desc.placeholder, desc.associatedLabel, desc.selector]) {
+    if (field && isSensitiveAttributeName(field)) return true;
+  }
+  if (desc.attributes) {
+    for (const [attrName, attrValue] of Object.entries(desc.attributes)) {
+      const lowerName = attrName.trim().toLowerCase();
+      if (
+        isSensitiveAttributeName(lowerName) ||
+        (lowerName === 'type' && attrValue.trim().toLowerCase() === 'password') ||
+        (lowerName === 'autocomplete' && SENSITIVE_AUTOCOMPLETE_PATTERN.test(attrValue.trim().toLowerCase()))
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+export function redactSensitiveUrl(rawUrl: string): string {
+  if (!rawUrl || rawUrl === 'about:blank') return rawUrl;
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return rawUrl.replace(FALLBACK_URL_PARAM_PATTERN, `$1${REDACTED_VALUE}`);
+  }
+  const hasUserInfo = parsed.username.length > 0 || parsed.password.length > 0;
+  const rawQuery = parsed.search.startsWith('?') ? parsed.search.slice(1) : '';
+  const redactedQuery = rawQuery ? `?${redactQueryString(rawQuery)}` : '';
+  const redactedHash = redactHashFragment(parsed.hash);
+  if (!hasUserInfo && redactedQuery === parsed.search && redactedHash === parsed.hash) {
+    return rawUrl;
+  }
+  const authority = parsed.host ? `//${hasUserInfo ? `${REDACTED_VALUE}@` : ''}${parsed.host}` : '';
+  return `${parsed.protocol}${authority}${parsed.pathname}${redactedQuery}${redactedHash}`;
+}
+
+export function redactSensitiveText(text: string, extraSecrets?: readonly string[]): string {
+  if (!text) return text;
+  let out = text;
+  if (extraSecrets && extraSecrets.length > 0) {
+    const uniqueSecrets = [...new Set(extraSecrets.filter((s) => s.length >= 4))].sort(
+      (a, b) => b.length - a.length,
+    );
+    for (const secret of uniqueSecrets) {
+      out = out.split(secret).join(REDACTED_VALUE);
+    }
+  }
+  out = out.replace(URL_IN_TEXT_PATTERN, (match) => {
+    const trailing = match.match(/[,;.]+$/)?.[0] ?? '';
+    const core = trailing ? match.slice(0, -trailing.length) : match;
+    return `${redactSensitiveUrl(core)}${trailing}`;
+  });
+  return out
+    .replace(BEARER_TOKEN_PATTERN, `$1${REDACTED_VALUE}`)
+    .replace(JWT_TOKEN_PATTERN, REDACTED_VALUE)
+    .replace(SECRET_PREFIX_PATTERN, REDACTED_VALUE)
+    .replace(COOKIE_KV_PATTERN, `$1=${REDACTED_VALUE}`)
+    .replace(JSON_SECRET_KV_PATTERN, `$1"${REDACTED_VALUE}"`)
+    .replace(INLINE_SECRET_KV_PATTERN, `$1${REDACTED_VALUE}`);
+}
 
 export interface UrlPolicyDecision {
   allowed: boolean;
@@ -904,27 +1036,36 @@ export class BrowserActionGuard {
     return { valid: true, reason: 'ok' };
   }
 
+  isSensitiveAttributeName(attrName: string): boolean {
+    return isSensitiveAttributeName(attrName);
+  }
+
+  isSensitiveFieldDescriptor(desc: SensitiveFieldDescriptor): boolean {
+    return isSensitiveFieldDescriptor(desc);
+  }
+
+  redactSensitiveUrl(rawUrl: string): string {
+    return redactSensitiveUrl(rawUrl);
+  }
+
+  redactSensitiveText(text: string, extraSecrets?: readonly string[]): string {
+    return redactSensitiveText(text, extraSecrets);
+  }
+
   isSensitiveInput(params: {
     selector: string;
     element?: Partial<ElementSemantics>;
     explicitSensitive?: boolean;
   }): boolean {
-    if (params.explicitSensitive) {
+    if (params.explicitSensitive || params.element?.isSensitiveInput) {
       return true;
     }
-    if (params.element?.isSensitiveInput) {
-      return true;
-    }
-    if (params.element?.type?.toLowerCase() === 'password') {
-      return true;
-    }
-    if (SENSITIVE_FIELD_PATTERN.test(params.selector)) {
-      return true;
-    }
-    if (params.element?.accessibleName && SENSITIVE_FIELD_PATTERN.test(params.element.accessibleName)) {
-      return true;
-    }
-    return false;
+    return isSensitiveFieldDescriptor({
+      tagName: params.element?.tagName,
+      type: params.element?.type,
+      ariaLabel: params.element?.accessibleName,
+      selector: params.selector,
+    });
   }
 
   redactValue(value: string, isSensitive: boolean): { value: string; redacted: boolean } {

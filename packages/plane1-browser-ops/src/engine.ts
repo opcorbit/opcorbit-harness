@@ -17,7 +17,10 @@ import {
   type Route,
   type WebSocketRoute,
 } from 'playwright';
-import { BrowserOpsEventEmitter } from './events.ts';
+import {
+  type BrowserOpsDrawerEvent,
+  BrowserOpsEventEmitter,
+} from './events.ts';
 import {
   BrowserActionGuard,
   computeInputValueSha256,
@@ -75,6 +78,7 @@ import {
   type ScreenshotResult,
   type ScreenshotViewportInput,
   ScreenshotViewportInputSchema,
+  type SensitiveFieldDescriptor,
   type SnapshotElement,
   type SnapshotInput,
   SnapshotInputSchema,
@@ -94,6 +98,9 @@ const DEFAULT_MAX_INLINE_PREVIEW_BYTES = 512 * 1024;
 const MAX_CONSOLE_ERRORS_STORED = 100;
 const MAX_NETWORK_FAILURES_STORED = 100;
 const MAX_TRACE_ENTRIES_STORED = 200;
+const MAX_KNOWN_SENSITIVE_VALUES = 64;
+const EVENT_URL_KEYS = new Set(['url', 'urlBefore', 'urlAfter', 'targetUrl']);
+const EVENT_TEXT_KEYS = new Set(['selector', 'reason', 'message', 'failureText', 'title']);
 
 interface FetchRequestPausedEvent {
   requestId: string;
@@ -127,6 +134,7 @@ interface ManagedSession {
   consoleErrors: ConsoleErrorEntry[];
   networkFailures: NetworkFailureEntry[];
   actionTrace: ActionTraceEntry[];
+  knownSensitiveValues: string[];
   pendingHumanConfirmation: {
     targetUrl: string;
     selector: string;
@@ -395,7 +403,7 @@ export class BrowserOpsEngine {
     const closeBlockedPopup = (blockedUrl: string, reason: string): void => {
       if (closedByGuard) return;
       closedByGuard = true;
-      this.events.publish({
+      this.publishRedactedEvent({
         sessionId: session.sessionId,
         type: 'action_blocked',
         url: blockedUrl,
@@ -552,7 +560,7 @@ export class BrowserOpsEngine {
           session.blockedFrames.set(options.frame, { url: blockedUrl, reason });
         }
       }
-      this.events.publish({
+      this.publishRedactedEvent({
         sessionId: session.sessionId,
         type: 'action_blocked',
         url: blockedUrl,
@@ -711,7 +719,7 @@ export class BrowserOpsEngine {
     await session.context.routeWebSocket('**/*', async (ws: WebSocketRoute) => {
       const wsUrl = ws.url();
       const rejectWs = async (reason: string): Promise<void> => {
-        this.events.publish({
+        this.publishRedactedEvent({
           sessionId: session.sessionId,
           type: 'action_blocked',
           url: wsUrl,
@@ -759,6 +767,50 @@ export class BrowserOpsEngine {
     });
   }
 
+  private rememberSensitiveValue(session: ManagedSession, rawValue: string): void {
+    if (rawValue.length < 4 || session.knownSensitiveValues.includes(rawValue)) return;
+    session.knownSensitiveValues.push(rawValue);
+    if (session.knownSensitiveValues.length > MAX_KNOWN_SENSITIVE_VALUES) {
+      session.knownSensitiveValues.shift();
+    }
+  }
+
+  private publishRedactedEvent(
+    event: Omit<BrowserOpsDrawerEvent, 'eventId' | 'timestamp'>,
+    session?: ManagedSession,
+  ): void {
+    const secrets = (session ?? this.sessions.get(event.sessionId))?.knownSensitiveValues;
+    const payload: Record<string, unknown> = {};
+    for (const [key, val] of Object.entries(event.payload)) {
+      if (typeof val === 'string') {
+        if (EVENT_URL_KEYS.has(key)) {
+          payload[key] = this.guard.redactSensitiveUrl(val);
+        } else if (EVENT_TEXT_KEYS.has(key)) {
+          payload[key] = this.guard.redactSensitiveText(val, secrets);
+        } else if (key === 'location') {
+          const lineIdx = val.lastIndexOf(':');
+          payload[key] =
+            lineIdx > 0 && /^\d+$/.test(val.slice(lineIdx + 1))
+              ? `${this.guard.redactSensitiveUrl(val.slice(0, lineIdx))}${val.slice(lineIdx)}`
+              : this.guard.redactSensitiveText(val, secrets);
+        } else {
+          payload[key] = val;
+        }
+      } else if (key === 'indicators' && Array.isArray(val)) {
+        payload[key] = val.map((item) =>
+          typeof item === 'string' ? this.guard.redactSensitiveText(item, secrets) : item,
+        );
+      } else {
+        payload[key] = val;
+      }
+    }
+    this.events.publish({
+      ...event,
+      url: this.guard.redactSensitiveUrl(event.url),
+      payload,
+    });
+  }
+
   private attachPageObservers(session: ManagedSession): void {
     const { sessionId, page } = session;
 
@@ -768,20 +820,13 @@ export class BrowserOpsEngine {
         const entry: ConsoleErrorEntry = {
           timestamp: new Date().toISOString(),
           type: 'console.error',
-          message: msg.text().slice(0, 500),
-          location: loc.url ? `${loc.url}:${loc.lineNumber}` : null,
+          message: this.guard.redactSensitiveText(msg.text(), session.knownSensitiveValues).slice(0, 500),
+          location: loc.url ? `${this.guard.redactSensitiveUrl(loc.url)}:${loc.lineNumber}` : null,
         };
         session.consoleErrors.push(entry);
-        if (session.consoleErrors.length > MAX_CONSOLE_ERRORS_STORED) {
-          session.consoleErrors.shift();
-        }
+        if (session.consoleErrors.length > MAX_CONSOLE_ERRORS_STORED) session.consoleErrors.shift();
         session.updatedAt = entry.timestamp;
-        this.events.publish({
-          sessionId,
-          type: 'console_error',
-          url: page.url(),
-          payload: { ...entry },
-        });
+        this.publishRedactedEvent({ sessionId, type: 'console_error', url: page.url(), payload: { ...entry } }, session);
       }
     });
 
@@ -789,63 +834,42 @@ export class BrowserOpsEngine {
       const entry: ConsoleErrorEntry = {
         timestamp: new Date().toISOString(),
         type: 'pageerror',
-        message: err.message.slice(0, 500),
+        message: this.guard.redactSensitiveText(err.message, session.knownSensitiveValues).slice(0, 500),
         location: null,
       };
       session.consoleErrors.push(entry);
-      if (session.consoleErrors.length > MAX_CONSOLE_ERRORS_STORED) {
-        session.consoleErrors.shift();
-      }
+      if (session.consoleErrors.length > MAX_CONSOLE_ERRORS_STORED) session.consoleErrors.shift();
       session.updatedAt = entry.timestamp;
-      this.events.publish({
-        sessionId,
-        type: 'console_error',
-        url: page.url(),
-        payload: { ...entry },
-      });
+      this.publishRedactedEvent({ sessionId, type: 'console_error', url: page.url(), payload: { ...entry } }, session);
     });
 
     page.on('requestfailed', (req) => {
       const entry: NetworkFailureEntry = {
         timestamp: new Date().toISOString(),
-        url: req.url().slice(0, 512),
+        url: this.guard.redactSensitiveUrl(req.url()).slice(0, 512),
         method: req.method(),
         status: null,
-        failureText: req.failure()?.errorText ?? 'request_failed',
+        failureText: this.guard.redactSensitiveText(req.failure()?.errorText ?? 'request_failed', session.knownSensitiveValues),
       };
       session.networkFailures.push(entry);
-      if (session.networkFailures.length > MAX_NETWORK_FAILURES_STORED) {
-        session.networkFailures.shift();
-      }
+      if (session.networkFailures.length > MAX_NETWORK_FAILURES_STORED) session.networkFailures.shift();
       session.updatedAt = entry.timestamp;
-      this.events.publish({
-        sessionId,
-        type: 'network_failure',
-        url: page.url(),
-        payload: { ...entry },
-      });
+      this.publishRedactedEvent({ sessionId, type: 'network_failure', url: page.url(), payload: { ...entry } }, session);
     });
 
     page.on('response', (res) => {
       if (res.status() >= 400) {
         const entry: NetworkFailureEntry = {
           timestamp: new Date().toISOString(),
-          url: res.url().slice(0, 512),
+          url: this.guard.redactSensitiveUrl(res.url()).slice(0, 512),
           method: res.request().method(),
           status: res.status(),
-          failureText: `HTTP ${res.status()} ${res.statusText()}`.trim(),
+          failureText: this.guard.redactSensitiveText(`HTTP ${res.status()} ${res.statusText()}`.trim(), session.knownSensitiveValues),
         };
         session.networkFailures.push(entry);
-        if (session.networkFailures.length > MAX_NETWORK_FAILURES_STORED) {
-          session.networkFailures.shift();
-        }
+        if (session.networkFailures.length > MAX_NETWORK_FAILURES_STORED) session.networkFailures.shift();
         session.updatedAt = entry.timestamp;
-        this.events.publish({
-          sessionId,
-          type: 'network_failure',
-          url: page.url(),
-          payload: { ...entry },
-        });
+        this.publishRedactedEvent({ sessionId, type: 'network_failure', url: page.url(), payload: { ...entry } }, session);
       }
     });
   }
@@ -880,6 +904,7 @@ export class BrowserOpsEngine {
           releasePromise = (async () => {
             session.status = 'closed';
             session.blockedFrameIds.clear();
+            session.knownSensitiveValues.length = 0;
             if (this.sessions.get(session.sessionId) === session) {
               this.sessions.delete(session.sessionId);
             }
@@ -905,6 +930,7 @@ export class BrowserOpsEngine {
       consoleErrors: [],
       networkFailures: [],
       actionTrace: [],
+      knownSensitiveValues: [],
       pendingHumanConfirmation: null,
       captchaPaused: false,
       updatedAt: new Date().toISOString(),
@@ -1037,7 +1063,7 @@ export class BrowserOpsEngine {
 
       this.sessions.set(sessionId, session);
       sessionRegistered = true;
-      this.events.publish({
+      this.publishRedactedEvent({
         sessionId,
         type: 'session_opened',
         url: 'about:blank',
@@ -1093,8 +1119,14 @@ export class BrowserOpsEngine {
     session: ManagedSession,
     entry: Omit<ActionTraceEntry, 'timestamp' | 'sessionId'>,
   ): ActionTraceEntry {
+    const secrets = session.knownSensitiveValues;
     const full: ActionTraceEntry = {
       ...entry,
+      url: this.guard.redactSensitiveUrl(entry.url),
+      ...(entry.selector !== undefined
+        ? { selector: this.guard.redactSensitiveText(entry.selector, secrets) }
+        : {}),
+      summary: this.guard.redactSensitiveText(entry.summary, secrets),
       sessionId: session.sessionId,
       timestamp: new Date().toISOString(),
     };
@@ -1139,7 +1171,7 @@ export class BrowserOpsEngine {
       byteLength: pngBuffer.byteLength,
       sha256,
       capturedAt: new Date().toISOString(),
-      url: session.page.url(),
+      url: this.guard.redactSensitiveUrl(session.page.url()),
       label: label ?? null,
       inlinePreview: {
         mimeType: 'image/png',
@@ -1153,7 +1185,7 @@ export class BrowserOpsEngine {
     session.latestScreenshot = artifact;
     session.updatedAt = artifact.capturedAt;
 
-    this.events.publish({
+    this.publishRedactedEvent({
       sessionId: session.sessionId,
       type: 'screenshot_captured',
       url: artifact.url,
@@ -1172,11 +1204,12 @@ export class BrowserOpsEngine {
     return artifact;
   }
 
-  private async probeCaptcha(
+  protected async probeCaptcha(
     session: ManagedSession,
     action: BrowserPrimitiveName,
     traceId: string,
     startedAt: number,
+    options: { captureScreenshot?: boolean } = {},
   ): Promise<CaptchaHumanTakeoverResult | null> {
     const probe: CaptchaPageProbeInput = await session.page.evaluate(() => {
       const captchaSelectors = [
@@ -1221,49 +1254,51 @@ export class BrowserOpsEngine {
 
     session.captchaPaused = true;
     session.status = 'paused_captcha';
-    const screenshot = await this.captureScreenshotArtifact(
-      session,
-      'viewport',
-      'captcha-pause',
-      false,
-    );
+    const captureScreenshot = options.captureScreenshot ?? true;
+    const screenshot = captureScreenshot
+      ? await this.captureScreenshotArtifact(session, 'viewport', 'captcha-pause', false)
+      : null;
 
     const message =
       'CAPTCHA or anti-bot human verification detected. Automation paused immediately; human takeover required (bypass forbidden).';
+    const redactedUrl = this.guard.redactSensitiveUrl(session.page.url());
 
     this.recordTrace(session, {
       traceId,
       action,
       status: 'paused_captcha',
       durationMs: Date.now() - startedAt,
-      url: session.page.url(),
+      url: redactedUrl,
       summary: `${message} [${result.indicators.join(', ')}]`,
       redacted: false,
       metadata: {
         indicatorCount: result.indicators.length,
-        screenshotSha256: screenshot.sha256,
+        screenshotSha256: screenshot ? screenshot.sha256 : null,
       },
     });
 
-    this.events.publish({
-      sessionId: session.sessionId,
-      type: 'captcha_detected',
-      url: session.page.url(),
-      payload: {
-        action,
-        indicators: result.indicators,
-        screenshotPath: screenshot.path,
-        screenshotSha256: screenshot.sha256,
-        message,
+    this.publishRedactedEvent(
+      {
+        sessionId: session.sessionId,
+        type: 'captcha_detected',
+        url: redactedUrl,
+        payload: {
+          action,
+          indicators: result.indicators,
+          screenshotPath: screenshot ? screenshot.path : null,
+          screenshotSha256: screenshot ? screenshot.sha256 : null,
+          message,
+        },
       },
-    });
+      session,
+    );
 
     return {
       ok: false,
       code: 'CAPTCHA_HUMAN_TAKEOVER_REQUIRED',
       action,
       sessionId: session.sessionId,
-      url: session.page.url(),
+      url: redactedUrl,
       indicators: result.indicators,
       message,
       preActionScreenshot: screenshot,
@@ -1279,7 +1314,7 @@ export class BrowserOpsEngine {
     const locator = page.locator(selector).first();
     await locator.waitFor({ state: 'attached', timeout: timeoutMs });
 
-    return locator.evaluate((el) => {
+    const raw = await locator.evaluate((el) => {
       const htmlEl = el as HTMLElement;
       const tagName = el.tagName.toLowerCase();
       const inputEl = el as HTMLInputElement;
@@ -1305,6 +1340,11 @@ export class BrowserOpsEngine {
         if (parentLabel) {
           associatedLabel = (parentLabel.textContent ?? '').replace(/\s+/g, ' ').trim();
         }
+      }
+
+      const attributes: Record<string, string> = {};
+      for (const attr of Array.from(el.attributes)) {
+        attributes[attr.name] = attr.value;
       }
 
       const valueForButton =
@@ -1353,25 +1393,35 @@ export class BrowserOpsEngine {
                         : 'textbox'
                   : tagName);
 
-      const isSensitiveInput =
-        (tagName === 'input' && (typeAttr ?? '').toLowerCase() === 'password') ||
-        autocompleteAttr.includes('password') ||
-        /password|passwd|pwd|secret|token|cvv|passcode|密码|口令/i.test(
-          `${nameAttr} ${idAttr} ${ariaLabel} ${associatedLabel}`,
-        );
-
       return {
-        tagName,
-        role: inferredRole,
-        type: typeAttr,
-        accessibleName,
-        textSnippet: textContent.slice(0, 160),
-        inForm: el.closest('form') !== null,
-        disabled,
-        visible,
-        isSensitiveInput,
+        semantics: {
+          tagName,
+          role: inferredRole,
+          type: typeAttr,
+          accessibleName,
+          textSnippet: textContent.slice(0, 160),
+          inForm: el.closest('form') !== null,
+          disabled,
+          visible,
+        },
+        desc: {
+          tagName,
+          type: typeAttr,
+          autocomplete: autocompleteAttr,
+          name: nameAttr,
+          id: idAttr,
+          ariaLabel,
+          placeholder: placeholderAttr,
+          associatedLabel,
+          attributes,
+        },
       };
     });
+
+    return {
+      ...raw.semantics,
+      isSensitiveInput: this.guard.isSensitiveFieldDescriptor({ ...raw.desc, selector }),
+    };
   }
 
   // =========================================================================
@@ -1396,7 +1446,7 @@ export class BrowserOpsEngine {
           redacted: false,
         });
       }
-      this.events.publish({
+      this.publishRedactedEvent({
         sessionId: input.sessionId,
         type: 'action_blocked',
         url: input.url,
@@ -1411,8 +1461,8 @@ export class BrowserOpsEngine {
         code: 'POLICY_URL_BLOCKED',
         action: 'openUrl',
         sessionId: input.sessionId,
-        targetUrl: input.url,
-        reason: policyDecision.reason,
+        targetUrl: this.guard.redactSensitiveUrl(input.url),
+        reason: this.guard.redactSensitiveText(policyDecision.reason),
         traceId,
       };
     }
@@ -1423,7 +1473,7 @@ export class BrowserOpsEngine {
     }
     const { session } = ensured;
     session.lastNavigationBlock = null;
-    this.events.publish({
+    this.publishRedactedEvent({
       sessionId: input.sessionId,
       type: 'action_started',
       url: input.url,
@@ -1435,24 +1485,29 @@ export class BrowserOpsEngine {
       blockedReason: string,
       summaryPrefix: string,
     ): Promise<PolicyBlockedResult> => {
+      const safeUrl = this.guard.redactSensitiveUrl(blockedUrl);
+      const safeReason = this.guard.redactSensitiveText(
+        blockedReason,
+        session.knownSensitiveValues,
+      );
       await this.resetPageToBlank(session.page);
       this.recordTrace(session, {
         traceId,
         action: 'openUrl',
         status: 'blocked_policy',
         durationMs: Date.now() - startedAt,
-        url: blockedUrl,
-        summary: `${summaryPrefix}: ${blockedReason}`,
+        url: safeUrl,
+        summary: `${summaryPrefix}: ${safeReason}`,
         redacted: false,
       });
-      this.events.publish({
+      this.publishRedactedEvent({
         sessionId: input.sessionId,
         type: 'action_blocked',
-        url: blockedUrl,
+        url: safeUrl,
         payload: {
           action: 'openUrl',
           code: 'POLICY_URL_BLOCKED',
-          reason: blockedReason,
+          reason: safeReason,
         },
       });
       return {
@@ -1460,8 +1515,8 @@ export class BrowserOpsEngine {
         code: 'POLICY_URL_BLOCKED',
         action: 'openUrl',
         sessionId: input.sessionId,
-        targetUrl: blockedUrl,
-        reason: blockedReason,
+        targetUrl: safeUrl,
+        reason: safeReason,
         traceId,
       };
     };
@@ -1535,30 +1590,33 @@ export class BrowserOpsEngine {
     session.pendingHumanConfirmation = null;
     const durationMs = Date.now() - startedAt;
 
+    const redactedFinalUrl = this.guard.redactSensitiveUrl(finalUrl);
+    const safeTitle = this.guard.redactSensitiveText(title, session.knownSensitiveValues);
+
     this.recordTrace(session, {
       traceId,
       action: 'openUrl',
       status: 'succeeded',
       durationMs,
-      url: finalUrl,
-      summary: `Opened ${finalUrl} (${title || 'untitled'})`,
+      url: redactedFinalUrl,
+      summary: `Opened ${redactedFinalUrl} (${safeTitle || 'untitled'})`,
       redacted: false,
       metadata: { httpStatus: response?.status() ?? null },
     });
 
-    this.events.publish({
+    this.publishRedactedEvent({
       sessionId: input.sessionId,
       type: 'navigation',
-      url: finalUrl,
-      payload: { title, httpStatus: response?.status() ?? null, durationMs },
+      url: redactedFinalUrl,
+      payload: { title: safeTitle, httpStatus: response?.status() ?? null, durationMs },
     });
 
     return {
       ok: true,
       action: 'openUrl',
       sessionId: input.sessionId,
-      url: finalUrl,
-      title,
+      url: redactedFinalUrl,
+      title: safeTitle,
       httpStatus: response?.status() ?? null,
       durationMs,
       traceId,
@@ -1607,8 +1665,8 @@ export class BrowserOpsEngine {
       );
       session.status = 'waiting_human_confirmation';
       session.pendingHumanConfirmation = {
-        targetUrl: urlBefore,
-        selector: input.selector,
+        targetUrl: this.guard.redactSensitiveUrl(urlBefore),
+        selector: this.guard.redactSensitiveText(input.selector, session.knownSensitiveValues),
         reason: evaluation.reason,
         requestedAt: new Date().toISOString(),
       };
@@ -1628,7 +1686,7 @@ export class BrowserOpsEngine {
         },
       });
 
-      this.events.publish({
+      this.publishRedactedEvent({
         sessionId: input.sessionId,
         type: 'human_confirmation_required',
         url: urlBefore,
@@ -1680,7 +1738,7 @@ export class BrowserOpsEngine {
         summary: `Rejected click: ${evaluation.reason}`,
         redacted: false,
       });
-      this.events.publish({
+      this.publishRedactedEvent({
         sessionId: input.sessionId,
         type: 'action_blocked',
         url: urlBefore,
@@ -1701,7 +1759,7 @@ export class BrowserOpsEngine {
       };
     }
 
-    this.events.publish({
+    this.publishRedactedEvent({
       sessionId: input.sessionId,
       type: 'action_started',
       url: urlBefore,
@@ -1721,8 +1779,8 @@ export class BrowserOpsEngine {
         code: 'POLICY_URL_BLOCKED',
         action: 'click',
         sessionId: input.sessionId,
-        targetUrl: urlAfter,
-        reason: `Click navigated to blocked URL: ${postUrlCheck.reason}`,
+        targetUrl: this.guard.redactSensitiveUrl(urlAfter),
+        reason: `Click navigated to blocked URL: ${this.guard.redactSensitiveText(postUrlCheck.reason)}`,
         traceId,
       };
     }
@@ -1747,7 +1805,7 @@ export class BrowserOpsEngine {
       },
     });
 
-    this.events.publish({
+    this.publishRedactedEvent({
       sessionId: input.sessionId,
       type: 'action_completed',
       url: urlAfter,
@@ -1766,8 +1824,8 @@ export class BrowserOpsEngine {
       action: 'click',
       sessionId: input.sessionId,
       selector: input.selector,
-      urlBefore,
-      urlAfter,
+      urlBefore: this.guard.redactSensitiveUrl(urlBefore),
+      urlAfter: this.guard.redactSensitiveUrl(urlAfter),
       confirmedByReceiptId: evaluation.confirmedByReceiptId,
       durationMs,
       traceId,
@@ -1823,6 +1881,9 @@ export class BrowserOpsEngine {
       element,
       explicitSensitive: input.sensitive,
     });
+    if (isSensitive) {
+      this.rememberSensitiveValue(session, input.value);
+    }
     const { value: loggedValue, redacted } = this.guard.redactValue(input.value, isSensitive);
 
     const inputSha256 = computeInputValueSha256(input.value);
@@ -1847,8 +1908,8 @@ export class BrowserOpsEngine {
       );
       session.status = 'waiting_human_confirmation';
       session.pendingHumanConfirmation = {
-        targetUrl: currentUrl,
-        selector: input.selector,
+        targetUrl: this.guard.redactSensitiveUrl(currentUrl),
+        selector: this.guard.redactSensitiveText(input.selector, session.knownSensitiveValues),
         reason: evaluation.reason,
         requestedAt: new Date().toISOString(),
       };
@@ -1888,7 +1949,7 @@ export class BrowserOpsEngine {
       };
     }
 
-    this.events.publish({
+    this.publishRedactedEvent({
       sessionId: input.sessionId,
       type: 'action_started',
       url: currentUrl,
@@ -1899,10 +1960,10 @@ export class BrowserOpsEngine {
       await session.page.locator(input.selector).first().fill(input.value, { timeout });
     } catch (err) {
       const rawMsg = err instanceof Error ? err.message : String(err);
-      const safeMsg = isSensitive
+      const scrubbed = isSensitive
         ? this.guard.scrubSensitiveText(rawMsg, [input.value])
         : rawMsg;
-      throw new Error(safeMsg);
+      throw new Error(this.guard.redactSensitiveText(scrubbed, session.knownSensitiveValues));
     }
     session.status = 'active';
     session.pendingHumanConfirmation = null;
@@ -1923,7 +1984,7 @@ export class BrowserOpsEngine {
       },
     });
 
-    this.events.publish({
+    this.publishRedactedEvent({
       sessionId: input.sessionId,
       type: 'action_completed',
       url: session.page.url(),
@@ -1998,6 +2059,9 @@ export class BrowserOpsEngine {
       element,
       explicitSensitive: input.sensitive,
     });
+    if (isSensitive) {
+      this.rememberSensitiveValue(session, input.text);
+    }
     const { value: loggedText, redacted } = this.guard.redactValue(input.text, isSensitive);
 
     const inputSha256 = computeInputValueSha256(input.text);
@@ -2022,8 +2086,8 @@ export class BrowserOpsEngine {
       );
       session.status = 'waiting_human_confirmation';
       session.pendingHumanConfirmation = {
-        targetUrl: currentUrl,
-        selector: input.selector,
+        targetUrl: this.guard.redactSensitiveUrl(currentUrl),
+        selector: this.guard.redactSensitiveText(input.selector, session.knownSensitiveValues),
         reason: evaluation.reason,
         requestedAt: new Date().toISOString(),
       };
@@ -2063,7 +2127,7 @@ export class BrowserOpsEngine {
       };
     }
 
-    this.events.publish({
+    this.publishRedactedEvent({
       sessionId: input.sessionId,
       type: 'action_started',
       url: currentUrl,
@@ -2076,10 +2140,10 @@ export class BrowserOpsEngine {
       await locator.pressSequentially(input.text, { delay: delayMs, timeout });
     } catch (err) {
       const rawMsg = err instanceof Error ? err.message : String(err);
-      const safeMsg = isSensitive
+      const scrubbed = isSensitive
         ? this.guard.scrubSensitiveText(rawMsg, [input.text])
         : rawMsg;
-      throw new Error(safeMsg);
+      throw new Error(this.guard.redactSensitiveText(scrubbed, session.knownSensitiveValues));
     }
     session.status = 'active';
     session.pendingHumanConfirmation = null;
@@ -2101,7 +2165,7 @@ export class BrowserOpsEngine {
       },
     });
 
-    this.events.publish({
+    this.publishRedactedEvent({
       sessionId: input.sessionId,
       type: 'action_completed',
       url: session.page.url(),
@@ -2163,8 +2227,8 @@ export class BrowserOpsEngine {
         code: 'POLICY_URL_BLOCKED',
         action: 'waitFor',
         sessionId: input.sessionId,
-        targetUrl: currentUrl,
-        reason: `Page transitioned to blocked URL during wait: ${postCheck.reason}`,
+        targetUrl: this.guard.redactSensitiveUrl(currentUrl),
+        reason: `Page transitioned to blocked URL during wait: ${this.guard.redactSensitiveText(postCheck.reason)}`,
         traceId,
       };
     }
@@ -2195,7 +2259,7 @@ export class BrowserOpsEngine {
       selector: input.selector ?? null,
       state: input.selector ? (input.state ?? 'visible') : null,
       loadState: input.loadState ?? null,
-      currentUrl,
+      currentUrl: this.guard.redactSensitiveUrl(currentUrl),
       durationMs,
       traceId,
     };
@@ -2221,13 +2285,9 @@ export class BrowserOpsEngine {
 
     const maxElements = input.maxElements ?? 80;
     const maxTextLength = input.maxTextLength ?? 120;
-    const redactedToken = REDACTED_VALUE;
 
     const extracted = await session.page.evaluate(
-      ({ limit, maxLen, redactedMarker }) => {
-        const sensitivePattern =
-          /password|passwd|pwd|passcode|secret|token|api[_-]?key|cvv|cvc|otp|pin|密码|口令|验证码/i;
-
+      ({ limit, maxLen }) => {
         const query = [
           'a[href]',
           'button',
@@ -2305,8 +2365,13 @@ export class BrowserOpsEngine {
           return segments.join(' > ') || tag;
         }
 
-        const elements: SnapshotElement[] = [];
-        for (let i = 0; i < uniqueElements.length && elements.length < limit; i += 1) {
+        const rawElements: Array<{
+          el: SnapshotElement;
+          desc: SensitiveFieldDescriptor;
+          isTextValue: boolean;
+        }> = [];
+
+        for (let i = 0; i < uniqueElements.length && rawElements.length < limit; i += 1) {
           const el = uniqueElements[i]!;
           const htmlEl = el as HTMLElement;
           const tagName = el.tagName.toLowerCase();
@@ -2326,6 +2391,11 @@ export class BrowserOpsEngine {
           if (!labelText) {
             const parentLbl = el.closest('label');
             if (parentLbl) labelText = (parentLbl.textContent ?? '').replace(/\s+/g, ' ').trim();
+          }
+
+          const attributes: Record<string, string> = {};
+          for (const attr of Array.from(el.attributes)) {
+            attributes[attr.name] = attr.value;
           }
 
           const rawText = (htmlEl.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
@@ -2364,48 +2434,52 @@ export class BrowserOpsEngine {
                             : 'textbox'
                       : tagName);
 
-          const isSensitive =
-            (tagName === 'input' && (typeAttr ?? '').toLowerCase() === 'password') ||
-            autocompleteAttr.includes('password') ||
-            sensitivePattern.test(`${nameAttr} ${idAttr} ${ariaLabel} ${labelText}`);
-
-          let value: string | null = null;
+          let rawValue: string | null = null;
+          let isTextValue = false;
           let checked: boolean | undefined;
           if (tagName === 'input') {
             const inputEl = el as HTMLInputElement;
             if (typeAttr === 'checkbox' || typeAttr === 'radio') {
               checked = inputEl.checked;
-              value = inputEl.value;
+              rawValue = inputEl.value;
             } else {
-              value = isSensitive
-                ? inputEl.value.length > 0
-                  ? redactedMarker
-                  : ''
-                : inputEl.value.slice(0, maxLen);
+              rawValue = inputEl.value;
+              isTextValue = true;
             }
           } else if (tagName === 'textarea') {
-            const taEl = el as HTMLTextAreaElement;
-            value = isSensitive
-              ? taEl.value.length > 0
-                ? redactedMarker
-                : ''
-              : taEl.value.slice(0, maxLen);
+            rawValue = (el as HTMLTextAreaElement).value;
+            isTextValue = true;
           } else if (tagName === 'select') {
-            const selEl = el as HTMLSelectElement;
-            value = selEl.value.slice(0, maxLen);
+            rawValue = (el as HTMLSelectElement).value;
           }
 
-          elements.push({
-            index: elements.length,
-            role,
-            tagName,
-            name: accessibleName,
-            selector: buildSelector(el),
-            visible,
-            disabled,
-            value,
-            ...(typeAttr ? { inputType: typeAttr } : {}),
-            ...(checked !== undefined ? { checked } : {}),
+          const selector = buildSelector(el);
+          rawElements.push({
+            el: {
+              index: rawElements.length,
+              role,
+              tagName,
+              name: accessibleName,
+              selector,
+              visible,
+              disabled,
+              value: rawValue,
+              ...(typeAttr ? { inputType: typeAttr } : {}),
+              ...(checked !== undefined ? { checked } : {}),
+            },
+            desc: {
+              tagName,
+              type: typeAttr,
+              autocomplete: autocompleteAttr,
+              name: nameAttr,
+              id: idAttr,
+              ariaLabel,
+              placeholder,
+              associatedLabel: labelText,
+              selector,
+              attributes,
+            },
+            isTextValue,
           });
         }
 
@@ -2417,23 +2491,49 @@ export class BrowserOpsEngine {
         return {
           title: document.title ?? '',
           url: window.location.href,
-          elements,
+          rawElements,
           totalInteractiveCount: uniqueElements.length,
-          truncated: uniqueElements.length > elements.length,
+          truncated: uniqueElements.length > rawElements.length,
           textExcerpt,
         };
       },
-      { limit: maxElements, maxLen: maxTextLength, redactedMarker: redactedToken },
+      { limit: maxElements, maxLen: maxTextLength },
     );
 
+    const elements: SnapshotElement[] = extracted.rawElements.map(({ el, desc, isTextValue }) => {
+      const isSensitive = isTextValue && this.guard.isSensitiveFieldDescriptor(desc);
+      let value = el.value;
+      if (value !== null) {
+        value = isSensitive
+          ? value.length > 0
+            ? REDACTED_VALUE
+            : ''
+          : this.guard.redactSensitiveText(value.slice(0, maxTextLength), session.knownSensitiveValues);
+      }
+      return {
+        ...el,
+        name: this.guard.redactSensitiveText(el.name, session.knownSensitiveValues),
+        value,
+      };
+    });
+
+    const redactedUrl = this.guard.redactSensitiveUrl(extracted.url);
+    const redactedTitle = this.guard.redactSensitiveText(
+      extracted.title,
+      session.knownSensitiveValues,
+    );
+    const redactedExcerpt = this.guard.redactSensitiveText(
+      extracted.textExcerpt,
+      session.knownSensitiveValues,
+    );
     const durationMs = Date.now() - startedAt;
     this.recordTrace(session, {
       traceId,
       action: 'snapshot',
       status: 'succeeded',
       durationMs,
-      url: extracted.url,
-      summary: `Captured snapshot (${extracted.elements.length}/${extracted.totalInteractiveCount} elements)`,
+      url: redactedUrl,
+      summary: `Captured snapshot (${elements.length}/${extracted.totalInteractiveCount} elements)`,
       redacted: false,
     });
 
@@ -2441,13 +2541,13 @@ export class BrowserOpsEngine {
       ok: true,
       action: 'snapshot',
       sessionId: input.sessionId,
-      url: extracted.url,
-      title: extracted.title,
-      elements: extracted.elements,
+      url: redactedUrl,
+      title: redactedTitle,
+      elements,
       totalInteractiveCount: extracted.totalInteractiveCount,
-      returnedCount: extracted.elements.length,
+      returnedCount: elements.length,
       truncated: extracted.truncated,
-      textExcerpt: extracted.textExcerpt,
+      textExcerpt: redactedExcerpt,
       durationMs,
       traceId,
     };
@@ -2555,8 +2655,11 @@ export class BrowserOpsEngine {
     }
     const { session } = resolved;
 
-    const url = session.page.url();
-    const title = await session.page.title().catch(() => '');
+    const url = this.guard.redactSensitiveUrl(session.page.url());
+    const title = this.guard.redactSensitiveText(
+      await session.page.title().catch(() => ''),
+      session.knownSensitiveValues,
+    );
 
     return {
       ok: true,
@@ -2646,10 +2749,11 @@ export class BrowserOpsEngine {
     session.consoleErrors.length = 0;
     session.networkFailures.length = 0;
     session.actionTrace.length = 0;
+    session.knownSensitiveValues.length = 0;
     session.latestScreenshot = null;
     session.pendingHumanConfirmation = null;
 
-    this.events.publish({
+    this.publishRedactedEvent({
       sessionId: input.sessionId,
       type: 'session_closed',
       url: lastUrl,
@@ -2692,7 +2796,7 @@ export class BrowserOpsEngine {
     if (!res.ok) {
       return { ...res, action: 'createProfile', traceId };
     }
-    this.events.publish({
+    this.publishRedactedEvent({
       sessionId: `profile:${res.profile.profileId}`,
       type: 'action_completed',
       url: 'about:blank',
@@ -2735,7 +2839,7 @@ export class BrowserOpsEngine {
     if (!res.ok) {
       return { ...res, action: 'deleteProfile', traceId };
     }
-    this.events.publish({
+    this.publishRedactedEvent({
       sessionId: `profile:${res.profileId}`,
       type: 'action_completed',
       url: 'about:blank',
@@ -2773,15 +2877,17 @@ export class BrowserOpsEngine {
     if (input.url !== undefined) {
       const syncDecision = this.guard.validateUrl(input.url);
       if (!syncDecision.allowed) {
-        this.events.publish({
+        const safeUrl = this.guard.redactSensitiveUrl(input.url);
+        const safeReason = this.guard.redactSensitiveText(syncDecision.reason);
+        this.publishRedactedEvent({
           sessionId: input.sessionId,
           type: 'action_blocked',
-          url: input.url,
+          url: safeUrl,
           payload: {
             action: 'openWithProfile',
             code: 'POLICY_URL_BLOCKED',
             profileId: parsedId.profileId,
-            reason: syncDecision.reason,
+            reason: safeReason,
           },
         });
         return {
@@ -2789,8 +2895,8 @@ export class BrowserOpsEngine {
           code: 'POLICY_URL_BLOCKED',
           action: 'openWithProfile',
           sessionId: input.sessionId,
-          targetUrl: input.url,
-          reason: syncDecision.reason,
+          targetUrl: safeUrl,
+          reason: safeReason,
           traceId,
         };
       }
@@ -2830,15 +2936,17 @@ export class BrowserOpsEngine {
       if (input.url !== undefined) {
         const preDecision = await this.guard.validateUrlWithDns(input.url);
         if (!preDecision.allowed) {
-          this.events.publish({
+          const safeUrl = this.guard.redactSensitiveUrl(input.url);
+          const safeReason = this.guard.redactSensitiveText(preDecision.reason);
+          this.publishRedactedEvent({
             sessionId: input.sessionId,
             type: 'action_blocked',
-            url: input.url,
+            url: safeUrl,
             payload: {
               action: 'openWithProfile',
               code: 'POLICY_URL_BLOCKED',
               profileId: parsedId.profileId,
-              reason: preDecision.reason,
+              reason: safeReason,
             },
           });
           return {
@@ -2846,8 +2954,8 @@ export class BrowserOpsEngine {
             code: 'POLICY_URL_BLOCKED',
             action: 'openWithProfile',
             sessionId: input.sessionId,
-            targetUrl: input.url,
-            reason: preDecision.reason,
+            targetUrl: safeUrl,
+            reason: safeReason,
             traceId,
           };
         }
@@ -2993,7 +3101,7 @@ export class BrowserOpsEngine {
         }
         this.sessions.set(input.sessionId, session);
         sessionRegistered = true;
-        this.events.publish({
+        this.publishRedactedEvent({
           sessionId: input.sessionId,
           type: 'session_opened',
           url: 'about:blank',
@@ -3007,15 +3115,20 @@ export class BrowserOpsEngine {
       };
 
       const publishBlocked = (blockedUrl: string, blockedReason: string): PolicyBlockedResult => {
-        this.events.publish({
+        const safeUrl = this.guard.redactSensitiveUrl(blockedUrl);
+        const safeReason = this.guard.redactSensitiveText(
+          blockedReason,
+          createdSession?.knownSensitiveValues,
+        );
+        this.publishRedactedEvent({
           sessionId: input.sessionId,
           type: 'action_blocked',
-          url: blockedUrl,
+          url: safeUrl,
           payload: {
             action: 'openWithProfile',
             code: 'POLICY_URL_BLOCKED',
             profileId: parsedId.profileId,
-            reason: blockedReason,
+            reason: safeReason,
           },
         });
         return {
@@ -3023,8 +3136,8 @@ export class BrowserOpsEngine {
           code: 'POLICY_URL_BLOCKED',
           action: 'openWithProfile',
           sessionId: input.sessionId,
-          targetUrl: blockedUrl,
-          reason: blockedReason,
+          targetUrl: safeUrl,
+          reason: safeReason,
           traceId,
         };
       };
@@ -3057,12 +3170,14 @@ export class BrowserOpsEngine {
         const regErr = await touchAndRegisterSession();
         if (regErr) return regErr;
         const durationMs = Date.now() - startedAt;
+        const redactedCurrentUrl = this.guard.redactSensitiveUrl(currentUrl);
+        const safeTitle = this.guard.redactSensitiveText(title, session.knownSensitiveValues);
         this.recordTrace(session, {
           traceId,
           action: 'openWithProfile',
           status: 'succeeded',
           durationMs,
-          url: currentUrl,
+          url: redactedCurrentUrl,
           summary: `Opened persistent profile "${parsedId.profileId}"`,
           redacted: false,
           metadata: { profileId: parsedId.profileId },
@@ -3072,8 +3187,8 @@ export class BrowserOpsEngine {
           action: 'openWithProfile',
           sessionId: input.sessionId,
           profileId: parsedId.profileId,
-          url: currentUrl,
-          title,
+          url: redactedCurrentUrl,
+          title: safeTitle,
           httpStatus: null,
           durationMs,
           traceId,
@@ -3081,7 +3196,7 @@ export class BrowserOpsEngine {
       }
 
       session.lastNavigationBlock = null;
-      this.events.publish({
+      this.publishRedactedEvent({
         sessionId: input.sessionId,
         type: 'action_started',
         url: input.url,
@@ -3167,13 +3282,16 @@ export class BrowserOpsEngine {
       session.pendingHumanConfirmation = null;
       const durationMs = Date.now() - startedAt;
 
+      const redactedFinalUrl = this.guard.redactSensitiveUrl(finalUrl);
+      const safeTitle = this.guard.redactSensitiveText(title, session.knownSensitiveValues);
+
       this.recordTrace(session, {
         traceId,
         action: 'openWithProfile',
         status: 'succeeded',
         durationMs,
-        url: finalUrl,
-        summary: `Opened persistent profile "${parsedId.profileId}" at ${finalUrl} (${title || 'untitled'})`,
+        url: redactedFinalUrl,
+        summary: `Opened persistent profile "${parsedId.profileId}" at ${redactedFinalUrl} (${safeTitle || 'untitled'})`,
         redacted: false,
         metadata: {
           profileId: parsedId.profileId,
@@ -3181,13 +3299,13 @@ export class BrowserOpsEngine {
         },
       });
 
-      this.events.publish({
+      this.publishRedactedEvent({
         sessionId: input.sessionId,
         type: 'navigation',
-        url: finalUrl,
+        url: redactedFinalUrl,
         payload: {
           profileId: parsedId.profileId,
-          title,
+          title: safeTitle,
           httpStatus: response?.status() ?? null,
           durationMs,
         },
@@ -3198,8 +3316,8 @@ export class BrowserOpsEngine {
         action: 'openWithProfile',
         sessionId: input.sessionId,
         profileId: parsedId.profileId,
-        url: finalUrl,
-        title,
+        url: redactedFinalUrl,
+        title: safeTitle,
         httpStatus: response?.status() ?? null,
         durationMs,
         traceId,
@@ -3264,7 +3382,7 @@ export class BrowserOpsEngine {
         ? `Blocked multiline CR/LF in ${params.action}("${params.selector}") inside an external form`
         : `Blocked CR/LF newline in ${params.action}("${params.selector}") without explicit allowMultiline=true`;
 
-    this.events.publish({
+    this.publishRedactedEvent({
       sessionId: params.sessionId,
       type: 'action_blocked',
       url: params.targetUrl,
@@ -3281,8 +3399,8 @@ export class BrowserOpsEngine {
       code: 'POLICY_INPUT_BLOCKED',
       action: params.action,
       sessionId: params.sessionId,
-      targetUrl: params.targetUrl,
-      reason,
+      targetUrl: this.guard.redactSensitiveUrl(params.targetUrl),
+      reason: this.guard.redactSensitiveText(reason),
       traceId: params.traceId,
     };
   }
