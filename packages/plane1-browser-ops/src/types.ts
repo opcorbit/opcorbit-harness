@@ -22,6 +22,7 @@ export const BrowserPrimitiveNameSchema = z.enum([
   'listProfiles',
   'deleteProfile',
   'openWithProfile',
+  'grabElement',
 ]);
 export type BrowserPrimitiveName = z.infer<typeof BrowserPrimitiveNameSchema>;
 
@@ -168,7 +169,7 @@ export interface InlinePreviewMetadata {
 export interface ScreenshotArtifact {
   path: string;
   fileName: string;
-  kind: 'viewport' | 'full_page';
+  kind: 'viewport' | 'full_page' | 'element_crop';
   mimeType: 'image/png';
   width: number;
   height: number;
@@ -597,3 +598,105 @@ export interface OpenWithProfileSuccessResult {
 }
 export type OpenWithProfileResult =
   | OpenWithProfileSuccessResult | ProfileErrorResult | PolicyBlockedResult | CaptchaHumanTakeoverResult;
+
+export const GrabElementInputSchema = z
+  .object({
+    sessionId: SessionIdSchema,
+    selector: z.string().min(1).max(512).optional(),
+    point: z
+      .object({
+        x: z.number().finite().min(0),
+        y: z.number().finite().min(0),
+      })
+      .strict()
+      .optional(),
+    focused: z.literal(true).optional(),
+    includeScreenshot: z.boolean().optional(),
+    includeInlineDataUri: z.boolean().optional(),
+    maxTextLength: z.number().int().min(16).max(2000).optional(),
+    maxAttributes: z.number().int().min(1).max(40).optional(),
+    timeoutMs: z.number().int().min(100).max(30_000).optional(),
+  })
+  .strict()
+  .superRefine((val, ctx) => {
+    const modeCount =
+      (val.selector !== undefined ? 1 : 0) +
+      (val.point !== undefined ? 1 : 0) +
+      (val.focused !== undefined ? 1 : 0);
+    if (modeCount !== 1) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'Exactly one of selector, point, or focused=true must be provided',
+      });
+    }
+  });
+export type GrabElementInput = z.infer<typeof GrabElementInputSchema>;
+
+export interface ElementBoundingBox {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface GrabbedElementAria {
+  role: string;
+  accessibleName: string;
+  label: string | null;
+  labelledBy: string | null;
+  describedBy: string | null;
+  valueText: string | null;
+}
+
+export interface GrabbedElementSummary {
+  tagName: string;
+  selector: string;
+  alternativeSelectors: string[];
+  matchedCount: number;
+  visible: boolean;
+  disabled: boolean;
+  isSensitive: boolean;
+  redacted: boolean;
+  text: string;
+  value: string | null;
+  aria: GrabbedElementAria;
+  attributes: Record<string, string>;
+  boundingBox: ElementBoundingBox | null;
+}
+
+export type GrabElementScreenshotSuppressedReason =
+  | 'SENSITIVE_ELEMENT_REDACTED'
+  | 'SENSITIVE_DESCENDANT_UNMASKABLE'
+  | 'ELEMENT_NOT_VISIBLE'
+  | 'ELEMENT_OUT_OF_VIEWPORT'
+  | 'DISABLED_BY_CALLER';
+
+export interface GrabElementSuccessResult {
+  ok: true;
+  action: 'grabElement';
+  sessionId: string;
+  mode: 'selector' | 'point' | 'focused';
+  url: string;
+  element: GrabbedElementSummary;
+  screenshot: ScreenshotArtifact | null;
+  screenshotSuppressedReason: GrabElementScreenshotSuppressedReason | null;
+  durationMs: number;
+  traceId: string;
+}
+
+export interface GrabElementErrorResult {
+  ok: false;
+  code: 'ELEMENT_NOT_FOUND' | 'INVALID_SELECTOR';
+  action: 'grabElement';
+  sessionId: string;
+  mode: 'selector' | 'point' | 'focused';
+  url: string;
+  reason: string;
+  traceId: string;
+}
+
+export type GrabElementResult =
+  | GrabElementSuccessResult
+  | GrabElementErrorResult
+  | PolicyBlockedResult
+  | CaptchaHumanTakeoverResult;

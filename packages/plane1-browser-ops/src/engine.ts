@@ -26,6 +26,7 @@ import {
   computeInputValueSha256,
   type CaptchaPageProbeInput,
 } from './guard.ts';
+import { executeGrabElement } from './grab.ts';
 import {
   assertDisjointPaths,
   BrowserProfileManager,
@@ -55,6 +56,9 @@ import {
   type FillInput,
   FillInputSchema,
   type FillResult,
+  type GrabElementInput,
+  GrabElementInputSchema,
+  type GrabElementResult,
   type ListProfilesInput,
   ListProfilesInputSchema,
   type ListProfilesResult,
@@ -2928,6 +2932,158 @@ export class BrowserOpsEngine {
       durationMs,
       traceId,
     };
+  }
+
+  // =========================================================================
+  // 6b. grabElement
+  // =========================================================================
+  async grabElement(rawInput: GrabElementInput): Promise<GrabElementResult> {
+    const input = GrabElementInputSchema.parse(rawInput);
+    const traceId = makeTraceId();
+    const startedAt = Date.now();
+    const resolved = this.getSessionOrBlocked(input.sessionId, 'grabElement', traceId);
+    if ('blocked' in resolved) {
+      return resolved.blocked;
+    }
+    const { session } = resolved;
+
+    const safeInputSelector =
+      input.selector !== undefined
+        ? this.guard.redactSensitiveText(input.selector, session.knownSensitiveValues)
+        : undefined;
+
+    // 1. Re-validate active page URL (SSRF / post-load DNS rebinding defense)
+    const currentUrl = session.page.url();
+    const urlDecision = await this.guard.validateUrlWithDns(currentUrl);
+    if (!urlDecision.allowed) {
+      const safeUrl = this.guard.redactSensitiveUrl(currentUrl);
+      const safeReason = this.guard.redactSensitiveText(
+        `Blocked grabElement on policy-violating URL: ${urlDecision.reason}`,
+        session.knownSensitiveValues,
+      );
+      await this.resetPageToBlank(session.page);
+      this.recordTrace(session, {
+        traceId,
+        action: 'grabElement',
+        status: 'blocked_policy',
+        durationMs: Date.now() - startedAt,
+        url: safeUrl,
+        selector: safeInputSelector,
+        summary: safeReason,
+        redacted: false,
+      });
+      this.publishRedactedEvent(
+        {
+          sessionId: input.sessionId,
+          type: 'action_blocked',
+          url: safeUrl,
+          payload: {
+            action: 'grabElement',
+            code: 'POLICY_URL_BLOCKED',
+            reason: safeReason,
+          },
+        },
+        session,
+      );
+      return {
+        ok: false,
+        code: 'POLICY_URL_BLOCKED',
+        action: 'grabElement',
+        sessionId: input.sessionId,
+        targetUrl: safeUrl,
+        reason: safeReason,
+        traceId,
+      };
+    }
+
+    // 2. Anti-CAPTCHA pause gate with mandatory zero-screenshot mode
+    const captchaPause = await this.probeCaptcha(
+      session,
+      'grabElement',
+      traceId,
+      startedAt,
+      { captureScreenshot: false },
+    );
+    if (captchaPause) {
+      return captchaPause;
+    }
+
+    // 3. Read-only 3-mode extraction + 6-plane redaction + fail-closed crop
+    let result: Awaited<ReturnType<typeof executeGrabElement>>;
+    try {
+      result = await executeGrabElement({
+        page: session.page,
+        guard: this.guard,
+        input,
+        knownSensitiveValues: session.knownSensitiveValues,
+        artifactDir: session.artifactDir,
+        nextScreenshotSeq: () => {
+          session.screenshotSeq += 1;
+          return session.screenshotSeq;
+        },
+        maxInlinePreviewBytes: this.maxInlinePreviewBytes,
+        timeoutMs: input.timeoutMs ?? this.defaultTimeoutMs,
+        traceId,
+        startedAt,
+      });
+    } catch (error) {
+      throw this.redactPlaywrightError(error, session);
+    }
+
+    const durationMs = Date.now() - startedAt;
+    if (!result.ok) {
+      this.recordTrace(session, {
+        traceId,
+        action: 'grabElement',
+        status: 'failed',
+        durationMs,
+        url: result.url,
+        selector: safeInputSelector,
+        summary: `grabElement (${result.mode}) failed [${result.code}]: ${result.reason}`,
+        redacted: false,
+      });
+      return result;
+    }
+
+    this.recordTrace(session, {
+      traceId,
+      action: 'grabElement',
+      status: 'succeeded',
+      durationMs,
+      url: result.url,
+      selector: result.element.selector,
+      summary: `Grabbed <${result.element.tagName}> via ${result.mode} (sensitive=${result.element.isSensitive}, redacted=${result.element.redacted})`,
+      redacted: result.element.redacted,
+      metadata: {
+        mode: result.mode,
+        matchedCount: result.element.matchedCount,
+        isSensitive: result.element.isSensitive,
+        screenshotSha256: result.screenshot ? result.screenshot.sha256 : null,
+        screenshotSuppressedReason: result.screenshotSuppressedReason,
+      },
+    });
+
+    this.publishRedactedEvent(
+      {
+        sessionId: input.sessionId,
+        type: 'action_completed',
+        url: result.url,
+        payload: {
+          action: 'grabElement',
+          mode: result.mode,
+          selector: result.element.selector,
+          tagName: result.element.tagName,
+          isSensitive: result.element.isSensitive,
+          redacted: result.element.redacted,
+          screenshotSha256: result.screenshot ? result.screenshot.sha256 : null,
+          screenshotSuppressedReason: result.screenshotSuppressedReason,
+          durationMs,
+        },
+      },
+      session,
+    );
+
+    return result;
   }
 
   // =========================================================================
