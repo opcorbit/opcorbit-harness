@@ -18,6 +18,7 @@ import type { prepareIp01Host } from './ip01-isolation.ts';
 import { Ip01LinkError, Ip01Reports } from './ip01-reports.ts';
 import { encodeIp01RecoveryKey } from './ip01-contracts.ts';
 import { PLANE1_SESSION_TOKEN_HEADER } from './client-types.ts';
+import type { Wb30ActorContext, Wb30Runtime } from './wb30/index.ts';
 
 export type Ip01Host = Awaited<ReturnType<typeof prepareIp01Host>>;
 export interface Ip01PreviewOptions {
@@ -64,6 +65,7 @@ export class Ip01Preview {
     dataDir: string,
     readonly decisions: FileBackedDecisionStore,
     private readonly botExists: (botId: string) => boolean,
+    private readonly wb30?: Wb30Runtime,
   ) {
     this.owner = { tenantId, actorId: ownerActorId, projectId: options.projectId, canManageInternalReports: true };
     this.reviewerTokens = Object.entries(options.reviewerTokens ?? {}).map(([actor, token]) => [actor, tokenDigest(token)]);
@@ -76,6 +78,13 @@ export class Ip01Preview {
   get host() { return this.options.host; }
 
   private get pool() { return this.options.pool; }
+
+  isReviewerToken(req: IncomingMessage): boolean {
+    const token = req.headers[PLANE1_SESSION_TOKEN_HEADER];
+    if (typeof token !== 'string' || token.length === 0) return false;
+    const candidate = tokenDigest(token);
+    return this.reviewerTokens.some(([, digest]) => timingSafeEqual(candidate, digest));
+  }
 
   async authorize(req: IncomingMessage, isOwner: boolean, reportsOnly: boolean): Promise<Principal | null> {
     const token = req.headers[PLANE1_SESSION_TOKEN_HEADER];
@@ -390,6 +399,120 @@ export class Ip01Preview {
         return send(result.status, result.data);
       }
       if (!actor.canManageInternalReports) return send(404, missing);
+      if (resource === 'wb30') {
+        if (!this.wb30) return send(404, missing);
+        const hostStatus = this.host.status();
+        const isIndependentWb30Stop =
+          method === 'POST' &&
+          parts.length === 3 &&
+          parts[0] === 'runs' &&
+          parts[2] === 'stop';
+        if (method !== 'GET' && !isIndependentWb30Stop && hostStatus.state !== 'ready') {
+          return send(423, blocked);
+        }
+        const wb30Actor: Wb30ActorContext = {
+          tenantId: actor.tenantId,
+          actorId: actor.actorId,
+          role: 'owner',
+          deploymentId: hostStatus.deploymentId,
+          bootGeneration: hostStatus.bootGeneration,
+          policyEpoch: this.decisions.getCurrentPolicyEpoch(),
+          controlEpoch: this.decisions.getCurrentControlEpoch(),
+        };
+        if (!this.wb30.host.isActorRevoked(wb30Actor.tenantId, wb30Actor.actorId)) {
+          const existingGrant = await this.wb30.host.authorizeActor(wb30Actor, {
+            kind: 'project',
+            projectId: actor.projectId,
+          });
+          if (!existingGrant.ok && existingGrant.error.code !== 'ACTOR_REVOKED') {
+            this.wb30.host.grantActor(wb30Actor, {
+              allowedProjectIds: [actor.projectId],
+            });
+          }
+        }
+        let body: unknown = undefined;
+        if (method && method !== 'GET' && method !== 'HEAD') {
+          try {
+            body = await ctx.readJson();
+          } catch {
+            return send(400, {
+              ok: false,
+              status: 400,
+              code: 'VALIDATION_ERROR',
+              message: 'Request body must be valid JSON object.',
+              retryable: false,
+              error: {
+                code: 'VALIDATION_ERROR',
+                httpStatus: 400,
+                message: 'Request body must be valid JSON object.',
+                retryable: false,
+              },
+            });
+          }
+        }
+        const result = await this.wb30.dispatch({
+          method: method ?? 'GET',
+          pathname: url.pathname,
+          query: url.searchParams,
+          body,
+          actor: wb30Actor,
+        });
+        if (result.ok) {
+          return send(result.httpStatus, {
+            ok: true,
+            status: result.httpStatus,
+            code: 'OK',
+            replayed: Boolean(result.replayed),
+            data: result.data,
+          });
+        }
+        return send(result.httpStatus, {
+          ok: false,
+          status: result.httpStatus,
+          code: result.error.code,
+          message: result.error.message,
+          retryable: result.error.retryable,
+          error: result.error,
+        });
+      }
+      // Keep private search text out of URLs. Reading a match never changes the active thread.
+      if (resource === 'workspace' && method === 'POST' && parts.length === 1 && parts[0] === 'search') {
+        const { query } = z.object({ query: z.string().trim().min(1).max(256) }).parse(await ctx.readJson());
+        const { rows } = await this.pool.query<{ botId: string }>(
+          `SELECT c.id AS "conversationId", c.bot_id AS "botId", m.id, m.created_at AS "timestamp",
+                  substring(m.content_text FROM greatest(1, strpos(lower(m.content_text), lower($4)) - 48)
+                            FOR 384) AS content
+             FROM conversations c JOIN conversation_messages m
+               ON c.tenant_id = m.tenant_id AND c.id = m.thread_id
+            WHERE c.tenant_id = $1 AND c.actor_id = $2 AND c.project_id = $3
+              AND strpos(lower(m.content_text), lower($4)) > 0
+            ORDER BY m.created_at DESC, m.id LIMIT 100`,
+          [actor.tenantId, actor.actorId, actor.projectId, query],
+        );
+        return send(200, { ok: true, hits: rows.filter((row) => this.botExists(row.botId)) });
+      }
+      if (resource === 'workspace' && method === 'GET' && !parts.length) {
+        // Only scoped headings and stable pointers. No message bodies or drafts on Today.
+        const scope = [actor.tenantId, actor.actorId, actor.projectId];
+        const { rows } = await this.pool.query<{
+          conversationId: string; botId: string; title: string; updatedAt: Date;
+          items: Array<{ workItemId: string; title: string; revision: number; originalMessageId: string; currentMessageId: string }>;
+        }>(`SELECT c.id AS "conversationId", c.bot_id AS "botId", c.title, c.updated_at AS "updatedAt",
+              COALESCE(w.state->'items', '[]'::jsonb) AS items
+           FROM conversations c LEFT JOIN ip01_conversation_work w
+             ON (w.tenant_id,w.actor_id,w.project_id,w.bot_id,w.conversation_id)
+              = (c.tenant_id,c.actor_id,c.project_id,c.bot_id,c.id)
+           WHERE c.tenant_id = $1 AND c.actor_id = $2 AND c.project_id = $3
+           ORDER BY c.updated_at DESC, c.id`, scope);
+        const visible = rows.filter((row) => this.botExists(row.botId));
+        return send(200, {
+          ok: true, projectId: actor.projectId, preferenceScope: JSON.stringify(scope),
+          threads: visible.map(({ items: _items, ...heading }) => heading),
+          work: visible.flatMap(({ conversationId, botId, updatedAt, items }) =>
+            items.map(({ workItemId, title, revision, originalMessageId, currentMessageId }) =>
+              ({ conversationId, botId, updatedAt, workItemId, title, revision, originalMessageId, currentMessageId }))),
+        });
+      }
       const isIndependentStop = resource === 'formal' && parts[1] === 'stop';
       const isLookup = resource === 'work' && (parts[0] === 'locate' || parts[0] === 'get');
       if (method !== 'GET' && !isIndependentStop && !isLookup && this.host.status().state !== 'ready') return send(423, blocked);

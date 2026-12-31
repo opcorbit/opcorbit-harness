@@ -9,7 +9,7 @@
 
 'use client';
 
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type ComponentType, type ReactNode } from 'react';
 import {
   Plane1CockpitShell,
   type CockpitThemeMode,
@@ -200,7 +200,8 @@ function visibleOwnerViews(host: HTMLElement): readonly [Ip01View, Ip01View | nu
     case 'right-drawer-tab-needs_you': drawer = 'needs_you'; break;
   }
   return [
-    host.querySelector('[data-focus-mode="true"]') ? 'focus' : 'workspace',
+    (host.querySelector<HTMLElement>('[data-workspace-view]')?.dataset.workspaceView as Ip01View | undefined) ??
+      (host.querySelector('[data-focus-mode="true"]') ? 'focus' : 'workspace'),
     host.querySelector('[data-testid="center-stage"] > details[open]') ? 'preview_details' : null,
     drawer,
     host.querySelector('[data-testid="command-palette"]') ? 'command_palette' : null,
@@ -224,6 +225,12 @@ function Ip01Gate({ children, ip01 }: { children: ReactNode; ip01: boolean }) {
 
 export interface Plane1ThinHostAppProps {
   readonly config: Plane1HostBootstrapConfig;
+  readonly ownerWorkspace?: ComponentType<{
+    adapter: HttpCockpitAdapter;
+    state: Plane1CockpitClientState;
+    profile: NonNullable<Plane1HostBootstrapConfig['webWorkspace']>;
+    readOnly?: boolean;
+  }>;
   /** Out-of-band session token injected by trusted host (Tauri IPC / Web BFF / test harness). */
   readonly sessionToken: string;
   readonly readSessionToken?: () => string | null;
@@ -253,6 +260,7 @@ export interface Plane1ThinHostAppProps {
 
 export function Plane1ThinHostApp({
   config,
+  ownerWorkspace: Workspace,
   sessionToken,
   readSessionToken,
   requestHumanConfirmToken,
@@ -408,7 +416,10 @@ export function Plane1ThinHostApp({
           setAccess(next);
           return;
         }
-        if (next.kind === 'owner') await adapter.hydrateAll({ healthChecked: true });
+        if (next.kind === 'owner') {
+          if (Workspace && config.webWorkspace) await adapter.hydrateWorkspace();
+          else await adapter.hydrateAll({ healthChecked: true });
+        }
         if (controller.signal.aborted || streamFailed) return;
         const hydrationRevocation = adapter.getState().lastRevocationReason;
         if (hydrationRevocation) {
@@ -418,7 +429,11 @@ export function Plane1ThinHostApp({
           return;
         }
         if (adapter.getState().ip01?.state === 'ready') {
-          await adapter.recordIp01View(next.kind === 'owner' ? 'workspace' : 'review_reports');
+          await adapter.recordIp01View(
+            next.kind === 'owner'
+              ? (Workspace && config.webWorkspace ? 'today' : 'workspace')
+              : 'review_reports',
+          );
         }
         if (controller.signal.aborted || streamFailed) return;
         const postViewRevocation = adapter.getState().lastRevocationReason;
@@ -460,7 +475,7 @@ export function Plane1ThinHostApp({
         activeAccessAbortRef.current = null;
       }
     };
-  }, [adapter, ip01Expected, readSessionToken, retry, showTopBanner]);
+  }, [Workspace, config.webWorkspace, adapter, ip01Expected, readSessionToken, retry, showTopBanner]);
 
   const isIp01Mode = ip01Expected || access.kind === 'owner' || access.kind === 'reviewer' ||
     access.kind === 'readonly' || ('ip01' in access && access.ip01) || Boolean(state.ip01);
@@ -536,7 +551,7 @@ export function Plane1ThinHostApp({
         });
       }
     });
-    observer.observe(host, { subtree: true, childList: true, attributes: true, attributeFilter: ['aria-selected', 'data-focus-mode', 'open'] });
+    observer.observe(host, { subtree: true, childList: true, attributes: true, attributeFilter: ['aria-selected', 'data-focus-mode', 'data-workspace-view', 'open'] });
     return () => { active = false; observer.disconnect(); };
   }, [access.kind, adapter, lostAccess, readonly]);
 
@@ -574,7 +589,9 @@ export function Plane1ThinHostApp({
   }
   if (access.kind === 'reviewer') return <Ip01Gate ip01><Ip01ReportPanel actions={adapter.ip01Actions} /></Ip01Gate>;
 
-  const shell = (
+  const shell = access.kind === 'owner' && Workspace && config.webWorkspace
+    ? <Workspace adapter={adapter} state={state} profile={config.webWorkspace} readOnly={readonly || lostAccess} />
+    : (
     <Plane1CockpitShell
       adapter={adapter}
       executionMode={state.executionMode}

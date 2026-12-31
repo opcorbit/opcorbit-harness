@@ -140,6 +140,12 @@ import { Ip01Preview, type Ip01PreviewOptions } from './ip01-preview.ts';
 import { IP01_INTERNAL_NOTICE, IP01_VIEWS, PLANE1_DISABLE_DEFAULT_SESSION_HEADER, type Ip01View } from './client-types.ts';
 import { checkIp01HostAccess, ip01HealthStatus, ip01ReadonlyBody, recordIp01DiagnosticProbe, type Ip01Host } from './ip01-isolation.ts';
 import {
+  createWb30Runtime,
+  type Wb30ActorContext,
+  type Wb30Runtime,
+  type Wb30RuntimeOptions,
+} from './wb30/index.ts';
+import {
   PLANE1_CSRF_HEADER,
   PLANE1_HUMAN_CONFIRM_TOKEN_HEADER,
   PLANE1_SESSION_TOKEN_HEADER,
@@ -267,6 +273,32 @@ export interface Plane1RuntimeServerAddress {
 
 export interface Plane1RuntimeServerOptions {
   readonly ip01?: Ip01PreviewOptions;
+  /**
+   * Explicit opt-in gate for WB30 Wave A1-A4 + Wave B1-B4 backend routes, default seeding,
+   * and `wb30-state.json` persistence. Defaults strictly to
+   * `process.env.OPCORBIT_UNIFIED_WORKSPACE === '1'` (OFF by default).
+   */
+  readonly enableWb30?: boolean;
+  /** Optional WB30 Wave A1-A4 + Wave B1-B4 runtime instance or creation options. */
+  readonly wb30?: Wb30Runtime | Wb30RuntimeOptions;
+  /**
+   * Optional atomic JSON snapshot file for persistent WB30 state across server restarts.
+   * Defaults to `<dataDir>/wb30-state.json` when a persistent `dataDir` is configured;
+   * pass `null` to force pure in-memory mode with zero filesystem writes.
+   */
+  readonly wb30StateFile?: string | null;
+  /** Default WB30 authorized projectId when running without IP01 options. */
+  readonly wb30ProjectId?: string;
+  /** Optional server-verified per-actor tokens mapped to Wb30ActorContext (used for multi-tenant/role HTTP tests). */
+  readonly wb30ActorTokens?: Readonly<
+    Record<
+      string,
+      Readonly<{
+        actor: Wb30ActorContext;
+        allowedProjectIds?: readonly string[];
+      }>
+    >
+  >;
   /** Bind host. Defaults strictly to `127.0.0.1` (loopback only). */
   readonly host?: string;
   /** Bind port. Use `0` for ephemeral port. Defaults to `0`. */
@@ -551,6 +583,18 @@ export class Plane1RuntimeServer {
 
   private executionMode: ExecutionMode;
   private readonly ip01?: Ip01Preview;
+  private readonly wb30Enabled: boolean;
+  private readonly wb30Runtime: Wb30Runtime | undefined;
+  private readonly wb30ProjectId: string;
+  private readonly wb30ActorTokens: ReadonlyArray<
+    readonly [
+      string,
+      Readonly<{
+        actor: Wb30ActorContext;
+        allowedProjectIds?: readonly string[];
+      }>,
+    ]
+  >;
   private readonly formalExecutorReady: {
     readonly byok: boolean;
     readonly n1x_vllm: boolean;
@@ -816,9 +860,97 @@ export class Plane1RuntimeServer {
           : path.join(this.dataDir, 'runner-dispatch-ledger'),
       });
 
+    this.wb30ProjectId = options.ip01?.projectId ?? options.wb30ProjectId ?? 'proj_default';
+    this.wb30ActorTokens = Object.entries(options.wb30ActorTokens ?? {});
+    this.wb30Enabled =
+      options.enableWb30 ?? process.env.OPCORBIT_UNIFIED_WORKSPACE === '1';
+    if (this.wb30Enabled) {
+      const isExistingWb30Runtime =
+        options.wb30 !== undefined &&
+        typeof (options.wb30 as Wb30Runtime).dispatch === 'function';
+      const resolvedWb30StateFile =
+        options.wb30StateFile === null
+          ? undefined
+          : options.wb30StateFile ??
+            (this.ownsTempDataDir ? undefined : path.join(this.dataDir, 'wb30-state.json'));
+      const wb30RuntimeOptions: Wb30RuntimeOptions | undefined = isExistingWb30Runtime
+        ? undefined
+        : {
+            ...(options.wb30 as Wb30RuntimeOptions | undefined),
+            ...(resolvedWb30StateFile && !(options.wb30 as Wb30RuntimeOptions | undefined)?.stateFile
+              ? { stateFile: resolvedWb30StateFile }
+              : {}),
+          };
+      const wb30Runtime = isExistingWb30Runtime
+        ? (options.wb30 as Wb30Runtime)
+        : createWb30Runtime(wb30RuntimeOptions);
+      this.wb30Runtime = wb30Runtime;
+
+      const ownerWb30Actor: Wb30ActorContext = {
+        tenantId: this.tenantId,
+        actorId: this.defaultActorId,
+        role: 'owner',
+        deploymentId: options.ip01 ? options.ip01.host.status().deploymentId : 'plane1-local',
+        bootGeneration: options.ip01 ? options.ip01.host.status().bootGeneration : 1,
+        policyEpoch: this.decisionStore.getCurrentPolicyEpoch(),
+        controlEpoch: this.decisionStore.getCurrentControlEpoch(),
+      };
+      if (
+        !isExistingWb30Runtime &&
+        !wb30Runtime.restoredFromSnapshot &&
+        !wb30Runtime.host.isActorRevoked(ownerWb30Actor.tenantId, ownerWb30Actor.actorId)
+      ) {
+        wb30Runtime.host.grantActor(ownerWb30Actor, {
+          allowedProjectIds: [this.wb30ProjectId],
+        });
+      }
+      for (const [, entry] of this.wb30ActorTokens) {
+        if (!wb30Runtime.host.isActorRevoked(entry.actor.tenantId, entry.actor.actorId)) {
+          wb30Runtime.host.grantActor(entry.actor, {
+            allowedProjectIds: entry.allowedProjectIds ?? [],
+          });
+        }
+      }
+      if (!isExistingWb30Runtime && !wb30Runtime.restoredFromSnapshot) {
+        const projectSpace = { kind: 'project' as const, projectId: this.wb30ProjectId };
+        const personalSpace = { kind: 'personal' as const };
+        const seededAt = wb30Runtime.host.clock.nowIso();
+        for (const ws of this.loadedWorkspaces) {
+          const defaultPrompt = `你是 ${ws.displayName}（${ws.slug}），严格基于已核对依据输出结论。`;
+          wb30Runtime.directoryStore.seedBot({
+            botId: ws.id,
+            tenantId: this.tenantId,
+            ownerActorId: this.defaultActorId,
+            space: projectSpace,
+            allowedSpaces: [projectSpace, personalSpace],
+            name: ws.displayName,
+            responsibility: ws.slug,
+            systemPrompt: defaultPrompt,
+            outputFormat: '结构化摘要',
+            lifecycle: 'active',
+            runtime: 'idle',
+            botRevision: 'botrev-1',
+            permissionRevision: 'perm-v1',
+            modelRevision: 'modelrev-1',
+            knowledgeRevision: 'kbrev-1',
+            policyEpoch: ownerWb30Actor.policyEpoch,
+            defaultModelId: 'gemini-4-neon',
+            sourceMode: 'seeded',
+            createdByActorId: this.defaultActorId,
+            createdAt: seededAt,
+            updatedAt: seededAt,
+          });
+        }
+        wb30Runtime.flushSnapshot();
+      }
+    } else {
+      this.wb30Runtime = undefined;
+    }
+
     if (options.ip01) {
       this.ip01 = new Ip01Preview(options.ip01, this.tenantId, this.defaultActorId, this.dataDir,
-        this.decisionStore, (botId) => this.loadedWorkspaces.some((bot) => bot.id === botId));
+        this.decisionStore, (botId) => this.loadedWorkspaces.some((bot) => bot.id === botId),
+        this.wb30Runtime);
     }
 
     // 8. Mobile Push Dispatcher + CommuteRemoteStore (F07 / C01 guarded)
@@ -1210,12 +1342,19 @@ export class Plane1RuntimeServer {
 
   private async mapDecisionCardToUiItem(card: DecisionCard): Promise<NeedsYouDecisionItem> {
     const meta = this.decisionStore.getMetadata(card.id);
+    const mapped = mapDecisionCardToNeedsYouItem(card, {
+      botName: this.resolveBotName(card.botId),
+      targetLabel: meta.targetLabel,
+      projection: await this.decisionProjection(card),
+    });
+    const visible = mapped.state !== 'access_lost';
+    const options =
+      visible && meta.options && meta.options.length > 0
+        ? meta.options.map((opt) => ({ ...opt }))
+        : mapped.options;
     return {
-      ...mapDecisionCardToNeedsYouItem(card, {
-        botName: this.resolveBotName(card.botId),
-        targetLabel: meta.targetLabel,
-        projection: await this.decisionProjection(card),
-      }),
+      ...mapped,
+      options,
       isRead: card.isRead,
       version: card.version,
       policyEpoch: card.policyEpoch,
@@ -1575,10 +1714,20 @@ export class Plane1RuntimeServer {
     res.end(body);
   }
 
+  getWb30Runtime(): Wb30Runtime | undefined {
+    return this.wb30Runtime;
+  }
+
   private assertIp01WriteAllowed(method: string, pathname: string, body?: unknown): void {
     if (!this.ip01 || !['POST', 'PUT', 'PATCH', 'DELETE'].includes(method)) return;
     if (method === 'POST') {
-      if (/^\/api\/plane1\/ip01\/(?:formal\/[^/]+\/stop|work\/(?:get|locate))$/.test(pathname)) return;
+      if (
+        /^\/api\/plane1\/ip01\/(?:formal\/[^/]+\/stop|work\/(?:get|locate)|workspace\/search|wb30\/runs\/[^/]+\/stop)$/.test(
+          pathname,
+        )
+      ) {
+        return;
+      }
       if (pathname === '/api/plane1/ip01/reports') {
         // This POST serves both read-only seat lookups and mutations. Bind the
         // exception to its decoded action before handing it to the report route.
@@ -1775,10 +1924,23 @@ export class Plane1RuntimeServer {
         const viewRequest = method === 'POST' && pathname === '/api/plane1/ip01/view';
         const statusRequest = method === 'GET' && pathname === '/api/plane1/ip01/status-events';
         const reportsOnly = pathname === '/api/plane1/ip01/reports';
-        const actor = await preview.authorize(req, isOwner, reportsOnly || viewRequest || statusRequest);
+        const wb30Request = pathname.startsWith('/api/plane1/ip01/wb30/');
+        if (wb30Request && !this.wb30Enabled) {
+          this.sendJson(res, 404, { ok: false, status: 404, code: 'IP01_NOT_FOUND', message: 'Not found.' });
+          return;
+        }
+        const actor = await preview.authorize(
+          req,
+          isOwner,
+          reportsOnly || viewRequest || statusRequest,
+        );
         if (!actor) {
           if (!host.recordEvent({ type: 'role_rejected', reason: isOwner ? 'forbidden' : 'unverified' })) {
             this.sendJson(res, 423, ip01ReadonlyBody(host));
+            return;
+          }
+          if (wb30Request && preview.isReviewerToken(req)) {
+            this.sendJson(res, 404, { ok: false, status: 404, code: 'IP01_NOT_FOUND', message: 'Not found.' });
             return;
           }
           this.sendJson(res, 401, { ok: false, code: 'ACCESS_LOST', message: '查看权限已失效。' });
@@ -1829,6 +1991,9 @@ export class Plane1RuntimeServer {
           this.sendJson(res, 405, { ok: false, code: 'IP01_OFFLINE_ONLY' });
           return;
         }
+      } else if (pathname.startsWith('/api/plane1/ip01/wb30/')) {
+        await this.handleNonIp01Wb30Request(req, res, method, parsedUrl);
+        return;
       } else if (!this.verifySessionToken(req, res)) {
         return;
       }
@@ -3643,6 +3808,13 @@ export class Plane1RuntimeServer {
       requiresDoubleConfirm?: boolean;
       confirmPhrase?: string;
       targetLabel?: string;
+      options?: ReadonlyArray<{
+        readonly id: string;
+        readonly label: string;
+        readonly description?: string;
+        readonly recommended?: boolean;
+        readonly destructive?: boolean;
+      }>;
     }>(req);
 
     if (!body.botId || !body.title || !body.summary) {
@@ -3666,6 +3838,7 @@ export class Plane1RuntimeServer {
         requiresDoubleConfirm: body.requiresDoubleConfirm,
         confirmPhrase: body.confirmPhrase,
         targetLabel: body.targetLabel,
+        options: body.options,
       });
       this.sendJson(res, 201, {
         ok: true,
@@ -3785,6 +3958,131 @@ export class Plane1RuntimeServer {
     else res.once('close', onClose);
   }
 
+  private async handleNonIp01Wb30Request(
+    req: IncomingMessage,
+    res: ServerResponse,
+    method: string,
+    parsedUrl: URL,
+  ): Promise<void> {
+    res.setHeader('Cache-Control', 'no-store');
+    const wb30Runtime = this.wb30Runtime;
+    if (!this.wb30Enabled || !wb30Runtime) {
+      this.sendJson(res, 404, {
+        ok: false,
+        status: 404,
+        code: 'NOT_FOUND',
+        message: 'Not found.',
+        retryable: false,
+        error: {
+          code: 'NOT_FOUND',
+          httpStatus: 404,
+          message: 'Not found.',
+          retryable: false,
+        },
+      });
+      return;
+    }
+    const token = req.headers[PLANE1_SESSION_TOKEN_HEADER];
+    let actor: Wb30ActorContext | null = null;
+    if (typeof token === 'string' && token.length > 0) {
+      for (const [registeredToken, entry] of this.wb30ActorTokens) {
+        if (constantTimeStringEqual(token, registeredToken)) {
+          actor = entry.actor;
+          break;
+        }
+      }
+      if (!actor && constantTimeStringEqual(token, this.sessionToken)) {
+        actor = {
+          tenantId: this.tenantId,
+          actorId: this.defaultActorId,
+          role: 'owner',
+          deploymentId: 'plane1-local',
+          bootGeneration: 1,
+          policyEpoch: this.decisionStore.getCurrentPolicyEpoch(),
+          controlEpoch: this.decisionStore.getCurrentControlEpoch(),
+        };
+        if (!wb30Runtime.host.isActorRevoked(actor.tenantId, actor.actorId)) {
+          const existingGrant = await wb30Runtime.host.authorizeActor(actor, {
+            kind: 'project',
+            projectId: this.wb30ProjectId,
+          });
+          if (!existingGrant.ok && existingGrant.error.code !== 'ACTOR_REVOKED') {
+            wb30Runtime.host.grantActor(actor, {
+              allowedProjectIds: [this.wb30ProjectId],
+            });
+          }
+        }
+      }
+    }
+
+    if (!actor) {
+      this.sendJson(res, 401, {
+        ok: false,
+        status: 401,
+        code: 'UNAUTHENTICATED',
+        message: 'Missing or invalid session token.',
+        retryable: false,
+        error: {
+          code: 'UNAUTHENTICATED',
+          httpStatus: 401,
+          message: 'Missing or invalid session token.',
+          retryable: false,
+        },
+      });
+      return;
+    }
+
+    let body: unknown = undefined;
+    if (method !== 'GET' && method !== 'HEAD') {
+      try {
+        body = await this.readJsonBody(req);
+      } catch {
+        this.sendJson(res, 400, {
+          ok: false,
+          status: 400,
+          code: 'VALIDATION_ERROR',
+          message: 'Request body must be a valid JSON object.',
+          retryable: false,
+          error: {
+            code: 'VALIDATION_ERROR',
+            httpStatus: 400,
+            message: 'Request body must be a valid JSON object.',
+            retryable: false,
+          },
+        });
+        return;
+      }
+    }
+
+    const result = await wb30Runtime.dispatch({
+      method,
+      pathname: parsedUrl.pathname,
+      query: parsedUrl.searchParams,
+      body,
+      actor,
+    });
+
+    if (result.ok) {
+      this.sendJson(res, result.httpStatus, {
+        ok: true,
+        status: result.httpStatus,
+        code: 'OK',
+        replayed: Boolean(result.replayed),
+        data: result.data,
+      });
+      return;
+    }
+
+    this.sendJson(res, result.httpStatus, {
+      ok: false,
+      status: result.httpStatus,
+      code: result.error.code,
+      message: result.error.message,
+      retryable: result.error.retryable,
+      error: result.error,
+    });
+  }
+
   private async handleSubmitDecision(
     cardId: string,
     req: IncomingMessage,
@@ -3792,6 +4090,7 @@ export class Plane1RuntimeServer {
   ): Promise<void> {
     const body = await this.readJsonBody<{
       actorId?: string;
+      operationId?: string;
       action?: DecisionIntent;
       displayedNotice?: string;
       reportBinding?: unknown;
@@ -3914,9 +4213,45 @@ export class Plane1RuntimeServer {
       const attempt = action === 'adopt_report' && this.ip01
         ? await this.ip01.verifyAdoption(card.botId, body.reportBinding, commit)
         : commit();
+      const wb30OperationId =
+        typeof body.operationId === 'string' && body.operationId.trim().length > 0
+          ? body.operationId.trim()
+          : undefined;
       if (attempt.outcome !== 'committed' || !attempt.decisionId) {
         const code = attempt.code ?? 'DECISION_RECEIPT_UNVERIFIED';
         const status = code === 'ACCESS_LOST' || code === 'DECISION_PERMISSION_DENIED' || code === 'DOUBLE_CONFIRM_REQUIRED' ? 403 : 409;
+        if (this.wb30Runtime && wb30OperationId && code !== 'DECISION_RECEIPT_UNVERIFIED') {
+          try {
+            const existingHomeDecision = await this.wb30Runtime.homeStore.getDecision(this.tenantId, card.id);
+            if (existingHomeDecision) {
+              const ownerActor: Wb30ActorContext = {
+                tenantId: this.tenantId,
+                actorId: this.defaultActorId,
+                role: 'owner',
+                deploymentId: this.ip01 ? this.ip01.host.status().deploymentId : 'plane1-local',
+                bootGeneration: this.ip01 ? this.ip01.host.status().bootGeneration : 1,
+                policyEpoch: this.decisionStore.getCurrentPolicyEpoch(),
+                controlEpoch: this.decisionStore.getCurrentControlEpoch(),
+              };
+              await this.wb30Runtime.home.recordDecisionSubmission(ownerActor, {
+                operationId: wb30OperationId,
+                space: existingHomeDecision.space,
+                expectedRevision: existingHomeDecision.revision,
+                expectedPolicyEpoch: body.expectedPolicyEpoch ?? card.policyEpoch,
+                decisionId: card.id,
+                expectedDecisionVersion: expectedVersion,
+                selectedOptionIds: body.selectedOptionIds ?? [action],
+                rejectWithError: {
+                  code: status === 403 ? 'FORBIDDEN' : 'REVISION_CONFLICT',
+                  message: `Decision submission rejected with ${code}.`,
+                  retryable: status !== 403,
+                },
+              });
+            }
+          } catch {
+            // Never mask legacy decision response behind optional WB30 bridge sync.
+          }
+        }
         this.sendJson(res, status, { ok: false, httpStatus: status, code, message: '请查询原决定。' });
         return;
       }
@@ -3924,6 +4259,33 @@ export class Plane1RuntimeServer {
       this.trackDecisionResponse(res, cardId, attempt.attemptId);
       const settled = this.decisionStore.getCard(card.id);
       await this.ip01?.formal.applyDecision(settled, attempt);
+      if (this.wb30Runtime && wb30OperationId) {
+        try {
+          const existingHomeDecision = await this.wb30Runtime.homeStore.getDecision(this.tenantId, card.id);
+          if (existingHomeDecision) {
+            const ownerActor: Wb30ActorContext = {
+              tenantId: this.tenantId,
+              actorId: this.defaultActorId,
+              role: 'owner',
+              deploymentId: this.ip01 ? this.ip01.host.status().deploymentId : 'plane1-local',
+              bootGeneration: this.ip01 ? this.ip01.host.status().bootGeneration : 1,
+              policyEpoch: this.decisionStore.getCurrentPolicyEpoch(),
+              controlEpoch: this.decisionStore.getCurrentControlEpoch(),
+            };
+            await this.wb30Runtime.home.recordDecisionSubmission(ownerActor, {
+              operationId: wb30OperationId,
+              space: existingHomeDecision.space,
+              expectedRevision: existingHomeDecision.revision,
+              expectedPolicyEpoch: body.expectedPolicyEpoch ?? card.policyEpoch,
+              decisionId: card.id,
+              expectedDecisionVersion: expectedVersion,
+              selectedOptionIds: body.selectedOptionIds ?? [action],
+            });
+          }
+        } catch {
+          // Never mask legacy decision response behind optional WB30 bridge sync.
+        }
+      }
       const uiResult = mapSubmitDecisionResultToUiResult(
         { card: settled, serverReceiptId: attempt.decisionId },
         await this.decisionProjection(settled),
