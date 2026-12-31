@@ -1052,5 +1052,93 @@ describe('createManagedAutomationDaemon & loadManagedAutomationDaemonConfig (P6 
       await whSettled.promise;
       expect(clockB.activeTimers).toBe(0);
     });
+
+    it('R2-S1-1 & Bugbot #5111640357: aborting start() during healthServer bind dispatches 0 jobs, releases fixed port for restart, and bounds stop() against hung health connections', async () => {
+      // Obtain a free ephemeral loopback port and release it to use as a deterministic fixed healthServer port
+      const probe = await occupyLoopbackPort();
+      const fixedHealthPort = probe.port;
+      await probe.close();
+
+      const baseMs = Date.now();
+      const clock = new SpyClock(baseMs);
+      let executedCount = 0;
+
+      const daemon = trackDaemon(
+        createManagedAutomationDaemon({
+          clock,
+          tickIntervalMs: 100,
+          cutoverReceiptSigningSecret: CUTOVER_KEY,
+          scheduler: { healthServer: { host: '127.0.0.1', port: fixedHealthPort } },
+          onExecuteScheduled: () => {
+            executedCount += 1;
+          },
+        }),
+      );
+
+      // Register & cut over a due one_shot job BEFORE start() so start() enters scheduler.start() immediately
+      // without suspending in syncLeaseJob, hitting startHealthServer() while stop() races!
+      await daemon.registerJob(
+        {
+          jobId: 'health-bind-race-job',
+          plane: PLANE1,
+          schedule: { kind: 'one_shot', runAt: new Date(baseMs).toISOString() },
+        },
+        {
+          initialOwnerPlane: 'ooh_plane1',
+          cutoverApprovalReceipt: createSignedCutoverReceipt(CUTOVER_KEY, {
+            jobId: 'health-bind-race-job',
+            approvedBy: 'ops-reviewer',
+            nowMs: baseMs,
+          }),
+        },
+      );
+
+      // Advance microtasks until scheduler.start() has entered startHealthServer() (scheduler.status === 'running'
+      // BEFORE daemon_started fires), then deterministically race stop({ drainTimeoutMs: 50 })!
+      const startP = daemon.start();
+      while (daemon.getHealthSnapshot().scheduler.status !== 'running') {
+        await Promise.resolve();
+      }
+      expect(daemon.getHealthSnapshot().status).toBe('starting');
+      expect(daemon.getSchedulerAuditEvents().some((e) => e.kind === 'daemon_started')).toBe(false);
+      const stopSnap = await daemon.stop({ drainTimeoutMs: 50 });
+      const startSnap = await startP;
+
+      expect(stopSnap.status).toBe('stopped');
+      expect(startSnap.status).toBe('stopped');
+      expect(daemon.getHealthSnapshot().status).toBe('stopped');
+      expect(daemon.getHealthSnapshot().startCount).toBe(0);
+      expect(daemon.getSchedulerAuditEvents().some((e) => e.kind === 'daemon_started')).toBe(true);
+      expect(daemon.getSchedulerAuditEvents().some((e) => e.kind === 'daemon_draining')).toBe(true);
+      expect(executedCount).toBe(0);
+      expect(clock.activeTimers).toBe(0);
+
+      // Subsequent start() on the SAME fixed healthServer port succeeds with zero EADDRINUSE and runs the due job cleanly
+      const restarted = await daemon.start();
+      expect(restarted.status).toBe('running');
+      expect(restarted.startCount).toBe(1);
+      expect(executedCount).toBe(1);
+
+      // Bugbot #5111640357: Open keep-alive client to /healthz must NOT hold stop() past drainTimeoutMs + 50
+      const keepAliveAgent = new http.Agent({ keepAlive: true, maxSockets: 1 });
+      const openReqStatus = await new Promise<number>((resolve, reject) => {
+        const req = http.get(
+          { host: '127.0.0.1', port: fixedHealthPort, path: '/healthz', agent: keepAliveAgent },
+          (res) => {
+            res.resume();
+            res.on('end', () => resolve(res.statusCode ?? 0));
+          },
+        );
+        req.on('error', reject);
+      });
+      expect(openReqStatus).toBe(200);
+
+      const t0 = Date.now();
+      const boundedStop = await daemon.stop({ drainTimeoutMs: 60 });
+      expect(Date.now() - t0).toBeLessThan(500);
+      expect(boundedStop.status).toBe('stopped');
+      keepAliveAgent.destroy();
+      expect(clock.activeTimers).toBe(0);
+    });
   });
 });

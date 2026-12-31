@@ -75,8 +75,7 @@ const parseSafeJson = (raw: string): Record<string, unknown> => {
 const envBool = (raw: string | undefined, f: string): boolean | undefined => {
   if (raw === undefined || raw === '') return undefined;
   const v = raw.trim().toLowerCase();
-  if (v === 'true' || v === '1') return true;
-  if (v === 'false' || v === '0') return false;
+  if (v === 'true' || v === '1') return true; if (v === 'false' || v === '0') return false;
   throw new ManagedDaemonConfigError(f, 'must be true, false, 1, or 0');
 };
 const envInt = (raw: string | undefined, f: string): number | undefined => {
@@ -112,10 +111,10 @@ const mergeDefined = (f: string, ...parts: readonly (Record<string, unknown> | u
   return out;
 };
 const mergeLayers = (...layers: readonly (Record<string, unknown> | undefined)[]): Record<string, unknown> => {
-  const merged = mergeDefined('config', ...layers);
-  merged.gateway = mergeDefined('gateway', ...layers.map((l) => optRec(l?.gateway, 'gateway')));
-  merged.scheduler = mergeDefined('scheduler', ...layers.map((l) => optRec(l?.scheduler, 'scheduler')));
-  return merged;
+  const m = mergeDefined('config', ...layers);
+  m.gateway = mergeDefined('gateway', ...layers.map((l) => optRec(l?.gateway, 'gateway')));
+  m.scheduler = mergeDefined('scheduler', ...layers.map((l) => optRec(l?.scheduler, 'scheduler')));
+  return m;
 };
 
 function validateConfig(raw: Record<string, unknown>, defaultEnabled: boolean): ManagedAutomationDaemonConfig {
@@ -123,32 +122,25 @@ function validateConfig(raw: Record<string, unknown>, defaultEnabled: boolean): 
   try { assertPlane1(def(raw.plane, PLANE1), 'managed-daemon'); } catch { throw new ManagedDaemonConfigError('plane', 'must be "plane1"'); }
   const holderIdRaw = def(raw.holderId, 'plane1-managed-daemon');
   if (typeof holderIdRaw !== 'string' || holderIdRaw.trim().length === 0) throw new ManagedDaemonConfigError('holderId', 'must be a non-empty string');
-  const rawGw = optRec(raw.gateway, 'gateway') ?? {};
-  const labels = rawGw.allowedGitHubIssueLabels;
+  const rawGw = optRec(raw.gateway, 'gateway') ?? {}; const labels = rawGw.allowedGitHubIssueLabels;
   if (labels !== undefined && (!Array.isArray(labels) || labels.some((l) => typeof l !== 'string' || l.trim().length === 0))) throw new ManagedDaemonConfigError('gateway.allowedGitHubIssueLabels', 'must be non-empty string array');
   const gateway = mergeDefined('gateway', {
-    enabled: checkBool(def(rawGw.enabled, false), 'gateway.enabled'), host: checkLoopback(def(rawGw.host, '127.0.0.1'), 'gateway.host'),
-    port: checkInt(def(rawGw.port, 0), 'gateway.port', 0, 65535), githubWebhookSecret: optStr(rawGw.githubWebhookSecret, 'gateway.githubWebhookSecret'),
-    allowedGitHubIssueLabels: labels !== undefined ? [...(labels as string[])] : undefined,
-    alertWebhookHmacSecret: optStr(rawGw.alertWebhookHmacSecret, 'gateway.alertWebhookHmacSecret'),
-    alertWebhookBearerToken: optStr(rawGw.alertWebhookBearerToken, 'gateway.alertWebhookBearerToken'),
+    enabled: checkBool(def(rawGw.enabled, false), 'gateway.enabled'), host: checkLoopback(def(rawGw.host, '127.0.0.1'), 'gateway.host'), port: checkInt(def(rawGw.port, 0), 'gateway.port', 0, 65535),
+    githubWebhookSecret: optStr(rawGw.githubWebhookSecret, 'gateway.githubWebhookSecret'), allowedGitHubIssueLabels: labels !== undefined ? [...(labels as string[])] : undefined,
+    alertWebhookHmacSecret: optStr(rawGw.alertWebhookHmacSecret, 'gateway.alertWebhookHmacSecret'), alertWebhookBearerToken: optStr(rawGw.alertWebhookBearerToken, 'gateway.alertWebhookBearerToken'),
     alertAuthMode: checkEnum(rawGw.alertAuthMode, ALERT_MODES, 'gateway.alertAuthMode'),
-    replayWindowMs: optInt(rawGw.replayWindowMs, 'gateway.replayWindowMs', 1_000),
-    dedupTtlMs: optInt(rawGw.dedupTtlMs, 'gateway.dedupTtlMs', 1_000), maxBodyBytes: optInt(rawGw.maxBodyBytes, 'gateway.maxBodyBytes', 1_024),
+    replayWindowMs: optInt(rawGw.replayWindowMs, 'gateway.replayWindowMs', 1_000), dedupTtlMs: optInt(rawGw.dedupTtlMs, 'gateway.dedupTtlMs', 1_000), maxBodyBytes: optInt(rawGw.maxBodyBytes, 'gateway.maxBodyBytes', 1_024),
   }) as unknown as ManagedGatewayConfig;
-  const rawSch = optRec(raw.scheduler, 'scheduler') ?? {};
-  const rawHs = optRec(rawSch.healthServer, 'scheduler.healthServer');
+  const rawSch = optRec(raw.scheduler, 'scheduler') ?? {}; const rawHs = optRec(rawSch.healthServer, 'scheduler.healthServer');
   const healthServer: HealthServerConfig | undefined = rawHs ? { host: checkLoopback(def(rawHs.host, '127.0.0.1'), 'scheduler.healthServer.host'), port: checkInt(rawHs.port, 'scheduler.healthServer.port', 0, 65535) } : undefined;
   const scheduler = mergeDefined('scheduler', {
     sleepDetectionThresholdMs: optInt(rawSch.sleepDetectionThresholdMs, 'scheduler.sleepDetectionThresholdMs', 1_000),
-    defaultMisfirePolicy: checkEnum(rawSch.defaultMisfirePolicy, MISFIRE_POLICIES, 'scheduler.defaultMisfirePolicy'),
-    defaultGraceWindowMs: optInt(rawSch.defaultGraceWindowMs, 'scheduler.defaultGraceWindowMs', 0), healthServer,
+    defaultMisfirePolicy: checkEnum(rawSch.defaultMisfirePolicy, MISFIRE_POLICIES, 'scheduler.defaultMisfirePolicy'), defaultGraceWindowMs: optInt(rawSch.defaultGraceWindowMs, 'scheduler.defaultGraceWindowMs', 0), healthServer,
   }) as ManagedSchedulerConfig;
   return {
     plane: PLANE1, enabled: checkBool(def(raw.enabled, defaultEnabled), 'enabled'), holderId: holderIdRaw.trim(),
     tickIntervalMs: checkInt(def(raw.tickIntervalMs, 15_000), 'tickIntervalMs', 100), drainTimeoutMs: checkInt(def(raw.drainTimeoutMs, 10_000), 'drainTimeoutMs', 0),
-    leaseTtlMs: checkInt(def(raw.leaseTtlMs, 60_000), 'leaseTtlMs', 1_000), installSignalHandlers: checkBool(def(raw.installSignalHandlers, false), 'installSignalHandlers'),
-    gateway, scheduler,
+    leaseTtlMs: checkInt(def(raw.leaseTtlMs, 60_000), 'leaseTtlMs', 1_000), installSignalHandlers: checkBool(def(raw.installSignalHandlers, false), 'installSignalHandlers'), gateway, scheduler,
   };
 }
 
@@ -159,9 +151,9 @@ export function loadManagedAutomationDaemonConfig(options: LoadManagedAutomation
     enabled: envBool(env.OPCORBIT_AUTOMATION_DAEMON_ENABLED, 'enabled'), holderId: env.OPCORBIT_AUTOMATION_HOLDER_ID === '' ? undefined : env.OPCORBIT_AUTOMATION_HOLDER_ID,
     tickIntervalMs: envInt(env.OPCORBIT_AUTOMATION_TICK_INTERVAL_MS, 'tickIntervalMs'), drainTimeoutMs: envInt(env.OPCORBIT_AUTOMATION_DRAIN_TIMEOUT_MS, 'drainTimeoutMs'), leaseTtlMs: envInt(env.OPCORBIT_AUTOMATION_LEASE_TTL_MS, 'leaseTtlMs'),
     gateway: {
-      enabled: envBool(env.OPCORBIT_AUTOMATION_GATEWAY_ENABLED, 'gateway.enabled'), host: env.OPCORBIT_AUTOMATION_GATEWAY_HOST || undefined,
-      port: envInt(env.OPCORBIT_AUTOMATION_GATEWAY_PORT, 'gateway.port'), githubWebhookSecret: env.OPCORBIT_AUTOMATION_GITHUB_WEBHOOK_SECRET || undefined,
-      alertWebhookHmacSecret: env.OPCORBIT_AUTOMATION_ALERT_HMAC_SECRET || undefined, alertWebhookBearerToken: env.OPCORBIT_AUTOMATION_ALERT_BEARER_TOKEN || undefined, alertAuthMode: env.OPCORBIT_AUTOMATION_ALERT_AUTH_MODE || undefined,
+      enabled: envBool(env.OPCORBIT_AUTOMATION_GATEWAY_ENABLED, 'gateway.enabled'), host: env.OPCORBIT_AUTOMATION_GATEWAY_HOST || undefined, port: envInt(env.OPCORBIT_AUTOMATION_GATEWAY_PORT, 'gateway.port'),
+      githubWebhookSecret: env.OPCORBIT_AUTOMATION_GITHUB_WEBHOOK_SECRET || undefined, alertWebhookHmacSecret: env.OPCORBIT_AUTOMATION_ALERT_HMAC_SECRET || undefined,
+      alertWebhookBearerToken: env.OPCORBIT_AUTOMATION_ALERT_BEARER_TOKEN || undefined, alertAuthMode: env.OPCORBIT_AUTOMATION_ALERT_AUTH_MODE || undefined,
     },
   };
   return validateConfig(mergeLayers(rawJson !== undefined ? parseSafeJson(rawJson) : undefined, envLayer, options.overrides as Record<string, unknown> | undefined), false);
@@ -177,28 +169,42 @@ export function createManagedAutomationDaemon(options: CreateManagedAutomationDa
   let status: ManagedDaemonLifecycleStatus = config.enabled ? 'stopped' : 'disabled';
   let startedAtMs: number | null = null; let stoppedAtMs: number | null = null; let startCount = 0; let stopCount = 0;
   let startPromise: Promise<ManagedDaemonHealthSnapshot> | null = null; let stopPromise: Promise<ManagedDaemonHealthSnapshot> | null = null;
-  let activeAttempt: { cancelled: boolean; schedulerEntered: boolean; drainTriggered: boolean } | null = null;
+  let activeAttempt: { cancelled: boolean; schedulerReady: boolean; drainTriggered: boolean; jobsPaused: boolean; earlyStop: Promise<void> | null } | null = null;
   let sigterm: (() => void) | null = null; let sigint: (() => void) | null = null;
   const getStatus = (): ManagedDaemonLifecycleStatus => status;
   const isStopping = (): boolean => status === 'draining' || status === 'stopped' || Boolean(activeAttempt?.cancelled);
+  const registeredJobs = new Map<string, { readonly job: ScheduledJobDefinition; readonly options?: ManagedJobRegistrationOptions }>();
+  const pendingRegisterIds = new Set<string>();
+  const userSchAudit = safeObserver(options.onSchedulerAuditEvent);
   const runtime = new Plane1AutomationRuntime({
     holderId: config.holderId, leaseCoordinator, leaseTtlMs: config.leaseTtlMs,
-    schedulerOptions: { clock, tickIntervalMs: config.tickIntervalMs, drainTimeoutMs: config.drainTimeoutMs, ...config.scheduler, onAuditEvent: safeObserver(options.onSchedulerAuditEvent), installSignalHandlers: false },
+    schedulerOptions: {
+      clock, tickIntervalMs: config.tickIntervalMs, drainTimeoutMs: config.drainTimeoutMs, ...config.scheduler, installSignalHandlers: false,
+      onAuditEvent: (ev) => {
+        if (ev.kind === 'daemon_started' && activeAttempt) {
+          activeAttempt.schedulerReady = true;
+          if (activeAttempt.cancelled && !activeAttempt.earlyStop) {
+            activeAttempt.jobsPaused = true; for (const id of registeredJobs.keys()) runtime.scheduler.setJobEnabled(id, false);
+            activeAttempt.earlyStop = runtime.scheduler.stop({ drainTimeoutMs: 50 }).catch(() => undefined);
+          }
+        }
+        userSchAudit?.(ev);
+      },
+    },
     ...(config.gateway.enabled ? { gatewayOptions: { ...config.gateway, clock, dedupStore: options.dedupStore, onAuditEvent: safeObserver(options.onGatewayAuditEvent) } } : {}),
     onExecuteScheduled: options.onExecuteScheduled ?? (() => {}), onLeaseOutcome: options.onLeaseOutcome,
     resolveWebhookJobId: (ev) => { if (isStopping()) throw new ManagedDaemonStateError('DAEMON_DRAINING', 'Rejecting webhook while draining'); return options.resolveWebhookJobId ? options.resolveWebhookJobId(ev) : `webhook:${ev.eventKind}`; },
     onExecuteWebhook: async (ev, ctx) => { if (isStopping()) throw new ManagedDaemonStateError('DAEMON_DRAINING', 'Rejecting webhook while draining'); if (options.onExecuteWebhook) await options.onExecuteWebhook(ev, ctx); },
   });
-  const registeredJobs = new Map<string, { readonly job: ScheduledJobDefinition; readonly options?: ManagedJobRegistrationOptions }>();
-  const pendingRegisterIds = new Set<string>();
   for (const { initialOwnerPlane, cutoverApprovalReceipt, ...jobDef } of options.jobs ?? []) {
     runtime.scheduler.registerJob(jobDef);
     registeredJobs.set(jobDef.jobId.trim(), { job: jobDef, options: { initialOwnerPlane, cutoverApprovalReceipt } });
   }
   const detachSignals = (): void => { if (sigterm) { process.off('SIGTERM', sigterm); sigterm = null; } if (sigint) { process.off('SIGINT', sigint); sigint = null; } };
   const attachSignals = (): void => { detachSignals(); sigterm = () => { void stop().catch(() => undefined); }; sigint = () => { void stop().catch(() => undefined); }; process.on('SIGTERM', sigterm); process.on('SIGINT', sigint); };
-  const rollbackStart = async (): Promise<void> => {
-    try { await runtime.scheduler.stop({ drainTimeoutMs: 50 }); } catch { /* isolate */ }
+  const rollbackStart = async (earlyStop?: Promise<void> | null): Promise<void> => {
+    try { if (earlyStop) await raceWithTimeout(earlyStop, 100); } catch { /* isolate */ }
+    try { await raceWithTimeout(runtime.scheduler.stop({ drainTimeoutMs: 50 }), 100); } catch { /* isolate */ }
     try { if (runtime.gateway) await raceWithTimeout(runtime.gateway.stop(), 50); } catch { /* isolate */ }
     try { detachSignals(); } catch { /* isolate */ }
   };
@@ -224,10 +230,9 @@ export function createManagedAutomationDaemon(options: CreateManagedAutomationDa
     });
   };
   const drainStop = async (overrideDrainMs?: number): Promise<ManagedDaemonHealthSnapshot> => {
-    const drainMs = overrideDrainMs ?? config.drainTimeoutMs; status = 'draining';
-    let gwErr: unknown;
+    const drainMs = overrideDrainMs ?? config.drainTimeoutMs; status = 'draining'; let gwErr: unknown;
     const gwStop = runtime.gateway ? raceWithTimeout(runtime.gateway.stop(), drainMs).catch((e: unknown) => { gwErr = e; }) : Promise.resolve();
-    try { await runtime.scheduler.stop({ drainTimeoutMs: drainMs }); }
+    try { await raceWithTimeout(runtime.scheduler.stop({ drainTimeoutMs: drainMs }), drainMs + 50); }
     finally { try { await gwStop; if (gwErr !== undefined) throw gwErr; } finally { detachSignals(); status = 'stopped'; stoppedAtMs = clock.now(); stopCount += 1; } }
     return getHealthSnapshot();
   };
@@ -237,21 +242,19 @@ export function createManagedAutomationDaemon(options: CreateManagedAutomationDa
     if (status === 'running') return getHealthSnapshot();
     if (status === 'starting' && startPromise) return startPromise;
     status = 'starting';
-    const attempt = { cancelled: false, schedulerEntered: false, drainTriggered: false };
+    const attempt = { cancelled: false, schedulerReady: false, drainTriggered: false, jobsPaused: false, earlyStop: null as Promise<void> | null };
     activeAttempt = attempt;
-    const abortStart = async (): Promise<ManagedDaemonHealthSnapshot> => { if (!attempt.drainTriggered) { await rollbackStart(); status = 'stopped'; } return getHealthSnapshot(); };
+    const restoreJobs = (): void => { if (!attempt.jobsPaused) return; attempt.jobsPaused = false; for (const [id, entry] of registeredJobs) runtime.scheduler.setJobEnabled(id, entry.job.enabled ?? true); };
+    const abortStart = async (): Promise<ManagedDaemonHealthSnapshot> => { if (!attempt.drainTriggered) { await rollbackStart(attempt.earlyStop); status = 'stopped'; } restoreJobs(); return getHealthSnapshot(); };
     startPromise = (async (): Promise<ManagedDaemonHealthSnapshot> => {
       try {
         for (const entry of registeredJobs.values()) { if (attempt.cancelled) return abortStart(); await syncLeaseJob(entry.job, entry.options); }
         if (attempt.cancelled) return abortStart();
-        await runtime.gateway?.start();
-        if (attempt.cancelled) return abortStart();
+        await runtime.gateway?.start(); if (attempt.cancelled) return abortStart();
         if (config.installSignalHandlers) attachSignals();
-        attempt.schedulerEntered = true;
-        await runtime.scheduler.start();
-        if (attempt.cancelled) return abortStart();
+        await runtime.scheduler.start(); if (attempt.cancelled) return abortStart();
         status = 'running'; startedAtMs = clock.now(); startCount += 1; return getHealthSnapshot();
-      } catch (err: unknown) { if (!attempt.drainTriggered) { await rollbackStart(); status = 'stopped'; } throw err; }
+      } catch (err: unknown) { if (!attempt.drainTriggered) { await rollbackStart(attempt.earlyStop); status = 'stopped'; } restoreJobs(); throw err; }
       finally { if (activeAttempt === attempt) { activeAttempt = null; startPromise = null; } }
     })();
     return startPromise;
@@ -260,10 +263,9 @@ export function createManagedAutomationDaemon(options: CreateManagedAutomationDa
     const ms = optInt(stopOptions?.drainTimeoutMs, 'drainTimeoutMs', 0);
     if (status === 'disabled' || status === 'stopped') return getHealthSnapshot();
     if (stopPromise) return stopPromise;
-    const attempt = status === 'starting' ? activeAttempt : null;
-    if (attempt) attempt.cancelled = true;
-    const waitStart = status === 'starting' && !attempt?.schedulerEntered ? startPromise : null;
-    if (attempt?.schedulerEntered) attempt.drainTriggered = true;
+    const attempt = status === 'starting' ? activeAttempt : null; if (attempt) attempt.cancelled = true;
+    const waitStart = status === 'starting' && !attempt?.schedulerReady ? startPromise : null;
+    if (attempt?.schedulerReady) attempt.drainTriggered = true;
     stopPromise = (async () => {
       try { if (waitStart) await waitStart.catch(() => undefined); return !waitStart || getStatus() === 'running' ? await drainStop(ms) : getHealthSnapshot(); }
       finally { stopPromise = null; }
@@ -271,8 +273,7 @@ export function createManagedAutomationDaemon(options: CreateManagedAutomationDa
     return stopPromise;
   };
   const registerJob = async (job: ScheduledJobDefinition, regOpts?: ManagedJobRegistrationOptions): Promise<void> => {
-    assertPlane1(job.plane, `registerJob(${job.jobId})`);
-    const jobId = job.jobId.trim();
+    assertPlane1(job.plane, `registerJob(${job.jobId})`); const jobId = job.jobId.trim();
     if (jobId.length === 0) throw new ManagedDaemonConfigError('jobId', 'must be a non-empty string');
     if (registeredJobs.has(jobId) || pendingRegisterIds.has(jobId)) throw new Error(`Duplicate jobId registered in managed daemon: "${jobId}"`);
     validateSchedule(job); pendingRegisterIds.add(jobId);
