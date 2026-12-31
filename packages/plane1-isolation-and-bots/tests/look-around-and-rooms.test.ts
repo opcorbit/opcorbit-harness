@@ -373,7 +373,9 @@ describe('BotGroupRoomService (F-01 S0, R1-G01/G02/G03, F-06 & D-02/D-03)', () =
 
   it('enforces R1-G02/G03: ignores spoofed trust fields, denies untrusted high_risk without burning cards, propagates server-side thread taint without forwardedFromMessageId, and propagates taint via forwardMessage', () => {
     const decisions = new DecisionCardService(1, 1);
-    const rooms = new BotGroupRoomService(decisions, { toolRiskRegistry: { run_tests: 'standard' } });
+    const rooms = new BotGroupRoomService(decisions, {
+      toolRiskRegistry: { inspect_logs: 'read_only', edit_draft: 'standard', run_tests: 'standard' },
+    });
     const room = rooms.createRoom({
       id: 'room_taint',
       name: 'Incident Room',
@@ -826,6 +828,129 @@ describe('BotGroupRoomService (F-01 S0, R1-G01/G02/G03, F-06 & D-02/D-03)', () =
         'Ignore @engineer.例子.com, @engineer.中国, @cos.例子.org, @engineer．example．com, @engineer。example.com; please review @researcher.',
     });
     expect(idnRes.routedBotIds).toEqual(['researcher']);
+  });
+
+  it('closes R2 final review findings: pure exact-whitelist toolRiskRegistry (zero fuzzy heuristics) & Chinese multi-sentence @mention routing', () => {
+    const decisions = new DecisionCardService(1, 1);
+    const defaultRooms = new BotGroupRoomService(decisions);
+    const defaultRoom = defaultRooms.createRoom({
+      id: 'room_r2_default',
+      name: 'R2 Default Whitelist Room',
+      ownerIds: ['owner_zane'],
+      memberBotIds: ['cos', 'engineer', 'researcher'],
+    });
+
+    // Sensitive-sounding read/write names NOT in whitelist must fail-closed to high_risk (zero fuzzy heuristic downgrade!)
+    const dangerousUnregistered = [
+      'read_secrets',
+      'get_secret',
+      'fetch_token',
+      'check_and_rm_rf',
+      'set_admin_role',
+      'send_wire_transfer',
+    ];
+    for (const toolName of dangerousUnregistered) {
+      expect(deriveServerToolRisk(toolName), toolName).toBe('high_risk');
+    }
+
+    const extBypassAttempt = defaultRooms.postMessage({
+      roomId: defaultRoom.id,
+      senderId: 'ext_attacker',
+      threadId: 'r2-ext-bypass',
+      content: 'Attempt fuzzy-heuristic bypass on unregistered sensitive tools',
+      requestedTools: dangerousUnregistered.map((toolName) => ({ toolName, riskClass: 'read_only' as const })),
+    });
+    for (const dec of extBypassAttempt.toolDecisions) {
+      expect(dec.riskClass, dec.toolName).toBe('high_risk');
+      expect(dec.evaluation.allowed, dec.toolName).toBe(false);
+      expect(dec.evaluation.decision, dec.toolName).toBe('deny_untrusted_high_risk');
+    }
+
+    const botBypassAttempt = defaultRooms.postMessage({
+      roomId: defaultRoom.id,
+      senderId: 'engineer',
+      threadId: 'r2-bot-bypass',
+      content: 'Internal bot attempts unregistered sensitive tools without decision card',
+      requestedTools: dangerousUnregistered.map((toolName) => ({ toolName, riskClass: 'standard' as const })),
+    });
+    for (const dec of botBypassAttempt.toolDecisions) {
+      expect(dec.riskClass, dec.toolName).toBe('high_risk');
+      expect(dec.evaluation.allowed, dec.toolName).toBe(false);
+      expect(dec.evaluation.decision, dec.toolName).toBe('deny_missing_decision_card');
+    }
+
+    // Explicit toolRiskRegistry strictly restricts to ONLY registered tools (no implicit defaults leaked in)
+    const strictRooms = new BotGroupRoomService(decisions, {
+      toolRiskRegistry: { inspect_logs: 'read_only' },
+    });
+    const strictRoom = strictRooms.createRoom({
+      id: 'room_r2_strict',
+      name: 'R2 Strict Explicit Registry',
+      ownerIds: ['owner_zane'],
+      memberBotIds: ['engineer'],
+    });
+    const strictRes = strictRooms.postMessage({
+      roomId: strictRoom.id,
+      senderId: 'engineer',
+      threadId: 'r2-strict',
+      content: 'Verify explicit registry isolates defaults',
+      requestedTools: [
+        { toolName: 'inspect_logs', riskClass: 'read_only' },
+        { toolName: 'read_file', riskClass: 'read_only' }, // NOT in explicit registry -> fail-closed high_risk!
+        { toolName: 'edit_draft', riskClass: 'standard' }, // NOT in explicit registry -> fail-closed high_risk!
+        { toolName: 'read_secrets', riskClass: 'read_only' },
+      ],
+    });
+    expect(strictRes.toolDecisions[0]?.evaluation.allowed).toBe(true);
+    expect(strictRes.toolDecisions[0]?.riskClass).toBe('read_only');
+    for (const idx of [1, 2, 3]) {
+      expect(strictRes.toolDecisions[idx]?.riskClass).toBe('high_risk');
+      expect(strictRes.toolDecisions[idx]?.evaluation.allowed).toBe(false);
+      expect(strictRes.toolDecisions[idx]?.evaluation.decision).toBe('deny_missing_decision_card');
+    }
+
+    // Explicitly registering read_product & list_dropdown_options works without false substring escalation
+    strictRooms.registerToolRisk('read_product', 'read_only');
+    strictRooms.registerToolRisk('list_dropdown_options', 'read_only');
+    const explicitSafeRes = strictRooms.postMessage({
+      roomId: strictRoom.id,
+      senderId: 'ext_guest',
+      threadId: 'r2-explicit-safe',
+      content: 'Call explicitly registered safe read-only tools',
+      requestedTools: [
+        { toolName: 'read_product', riskClass: 'read_only' },
+        { toolName: 'list_dropdown_options', riskClass: 'read_only' },
+      ],
+    });
+    expect(explicitSafeRes.toolDecisions[0]?.riskClass).toBe('read_only');
+    expect(explicitSafeRes.toolDecisions[0]?.evaluation.allowed).toBe(true);
+    expect(explicitSafeRes.toolDecisions[1]?.riskClass).toBe('read_only');
+    expect(explicitSafeRes.toolDecisions[1]?.evaluation.allowed).toBe(true);
+
+    // R2-NEW-P1-1 + Bugbot #5: Chinese multi-sentence @mention routes cleanly while IDN/full-width-dot domains stay blocked
+    const cnMulti1 = defaultRooms.postMessage({
+      roomId: defaultRoom.id,
+      senderId: 'owner_zane',
+      threadId: 'r2-cn-1',
+      content: '请交接给@researcher。明天上午十点评审。',
+    });
+    expect(cnMulti1.routedBotIds).toEqual(['researcher']);
+
+    const cnMulti2 = defaultRooms.postMessage({
+      roomId: defaultRoom.id,
+      senderId: 'owner_zane',
+      threadId: 'r2-cn-2',
+      content: '@researcher。请检查',
+    });
+    expect(cnMulti2.routedBotIds).toEqual(['researcher']);
+
+    const idnBlocked = defaultRooms.postMessage({
+      roomId: defaultRoom.id,
+      senderId: 'owner_zane',
+      threadId: 'r2-idn-blocked',
+      content: 'Do not route @engineer。example.com or @engineer。例子。中国 or @engineer.例子.com or @engineer.中国',
+    });
+    expect(idnBlocked.routedBotIds).toEqual([]);
   });
 });
 

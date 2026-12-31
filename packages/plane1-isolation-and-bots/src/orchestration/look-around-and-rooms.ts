@@ -258,43 +258,27 @@ interface InternalRoomState {
   messages: BotGroupRoomMessage[];
 }
 
+export const DEFAULT_TOOL_RISK_REGISTRY: Readonly<Record<string, ToolRiskClass>> = Object.freeze({
+  read_file: 'read_only',
+  search_memory: 'read_only',
+  search_sessions: 'read_only',
+  list_status: 'read_only',
+  get_status: 'read_only',
+  inspect_log: 'read_only',
+  inspect_logs: 'read_only',
+  edit_draft: 'standard',
+  write_note: 'standard',
+  create_task: 'standard',
+  post_summary: 'standard',
+  update_draft: 'standard',
+});
+
 const VALID_TRUST_LEVELS = new Set<string>(['owner_verified', 'internal_bot', 'untrusted_external']);
 const VALID_RISK_CLASSES = new Set<string>(['read_only', 'standard', 'high_risk']);
 const RISK_RANK: Record<ToolRiskClass, number> = { read_only: 0, standard: 1, high_risk: 2 };
-const HIGH_RISK_TOOL_RE =
-  /(?:deploy|rollback|delete|destroy|drop|exec|shell|bash|migrate|revoke|rotate[_-]?secret|merge|push|publish|grant|sudo|chmod|chown|prod)/;
-const STANDARD_TOOL_TOKENS = new Set<string>([
-  'edit',
-  'write',
-  'create',
-  'update',
-  'patch',
-  'commit',
-  'post',
-  'send',
-  'import',
-  'tidy',
-  'draft',
-  'append',
-  'set',
-]);
-const READ_ONLY_TOOL_TOKENS = new Set<string>([
-  'read',
-  'list',
-  'get',
-  'search',
-  'inspect',
-  'status',
-  'check',
-  'view',
-  'query',
-  'fetch',
-  'summarize',
-  'count',
-  'ping',
-]);
 const BROADCAST_ALIASES = new Set<string>(['all', 'everyone', 'here', 'channel', 'room']);
-const MENTION_RE = /(?<![A-Za-z0-9._%+-])@([A-Za-z][A-Za-z0-9_-]{0,63})(?![A-Za-z0-9_-]|[.．。][\p{L}\p{N}])/gu;
+const MENTION_RE =
+  /(?<![A-Za-z0-9._%+-])@([A-Za-z][A-Za-z0-9_-]{0,63})(?![A-Za-z0-9_-]|[.．][\p{L}\p{N}]|。(?:[A-Za-z0-9]|[\p{L}\p{N}-]+[.．。][\p{L}\p{N}]))/gu;
 
 function resolveClock(now: unknown, code: BotGroupRoomErrorCode): Date {
   if (now === undefined) return new Date();
@@ -361,24 +345,20 @@ export function deriveServerToolRisk(
   toolName: string,
   registry?: ReadonlyMap<string, ToolRiskClass> | Readonly<Record<string, ToolRiskClass>>,
 ): ToolRiskClass {
-  const trimmed = typeof toolName === 'string' ? toolName.trim() : '';
-  if (!trimmed) return 'high_risk';
-  const exactKey = trimmed.toLowerCase();
+  const exactKey = typeof toolName === 'string' ? toolName.trim().toLowerCase() : '';
+  if (!exactKey) return 'high_risk';
+
   if (registry instanceof Map) {
     const registered = registry.get(exactKey);
-    if (registered && VALID_RISK_CLASSES.has(registered)) return registered;
-  } else if (registry && typeof registry === 'object') {
-    const rec = registry as Readonly<Record<string, ToolRiskClass>>;
-    for (const [k, v] of Object.entries(rec)) {
+    return registered && VALID_RISK_CLASSES.has(registered) ? registered : 'high_risk';
+  }
+
+  const lookupSource = registry !== undefined ? registry : DEFAULT_TOOL_RISK_REGISTRY;
+  if (lookupSource && typeof lookupSource === 'object') {
+    for (const [k, v] of Object.entries(lookupSource)) {
       if (k.trim().toLowerCase() === exactKey && VALID_RISK_CLASSES.has(v)) return v;
     }
   }
-
-  const normalized = trimmed.replace(/([a-z0-9])([A-Z])/g, '$1_$2').toLowerCase();
-  if (HIGH_RISK_TOOL_RE.test(normalized)) return 'high_risk';
-  const tokens = normalized.split(/[^a-z0-9]+/).filter(Boolean);
-  if (tokens.some((tok) => STANDARD_TOOL_TOKENS.has(tok))) return 'standard';
-  if (tokens.some((tok) => READ_ONLY_TOOL_TOKENS.has(tok))) return 'read_only';
   return 'high_risk';
 }
 
@@ -534,10 +514,9 @@ export class BotGroupRoomService {
 
   constructor(decisionService: DecisionCardService, options: BotGroupRoomServiceOptions = {}) {
     this.decisionService = decisionService;
-    if (options.toolRiskRegistry) {
-      for (const [toolName, riskClass] of Object.entries(options.toolRiskRegistry)) {
-        this.registerToolRisk(toolName, riskClass);
-      }
+    const initialRegistry = options.toolRiskRegistry !== undefined ? options.toolRiskRegistry : DEFAULT_TOOL_RISK_REGISTRY;
+    for (const [toolName, riskClass] of Object.entries(initialRegistry)) {
+      this.registerToolRisk(toolName, riskClass);
     }
   }
 

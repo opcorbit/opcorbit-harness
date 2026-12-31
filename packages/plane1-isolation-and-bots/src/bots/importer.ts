@@ -188,14 +188,29 @@ function sanitizeRelativePathForSecrets(
   cache: Map<string, string>,
   recordHit: (scan: SecretScanResult) => void,
 ): string {
-  return relPosix
+  const joined = relPosix
     .split('/')
     .map((seg) => sanitizePathSegmentForSecrets(seg, cache, recordHit))
     .join('/');
+  const fullScan = scanSecrets(joined);
+  if (fullScan.hasSecrets) {
+    recordHit(fullScan);
+    return `redacted-${sha256Hex(relPosix).slice(0, 10)}`;
+  }
+  return joined;
 }
 
-function disambiguateRelativePath(relPosix: string, origRelPosix: string, usedFoldedPaths: Set<string>): string {
-  if (!usedFoldedPaths.has(foldPathKey(relPosix))) return relPosix;
+function disambiguateRelativePath(
+  relPosix: string,
+  origRelPosix: string,
+  usedFoldedPaths: ReadonlySet<string>,
+  blockedFoldedPrefixes: ReadonlySet<string> = new Set<string>(),
+): string {
+  const isBlocked = (p: string): boolean => {
+    const folded = foldPathKey(p);
+    return usedFoldedPaths.has(folded) || blockedFoldedPrefixes.has(folded);
+  };
+  if (!isBlocked(relPosix)) return relPosix;
   const slashIdx = relPosix.lastIndexOf('/');
   const dir = slashIdx >= 0 ? relPosix.slice(0, slashIdx + 1) : '';
   const base = slashIdx >= 0 ? relPosix.slice(slashIdx + 1) : relPosix;
@@ -204,7 +219,7 @@ function disambiguateRelativePath(relPosix: string, origRelPosix: string, usedFo
   const tag = sha256Hex(origRelPosix).slice(0, 6);
   let candidate = `${dir}${stem}-${tag}${ext}`;
   let suffix = 1;
-  while (usedFoldedPaths.has(foldPathKey(candidate))) {
+  while (isBlocked(candidate)) {
     candidate = `${dir}${stem}-${tag}-${suffix++}${ext}`;
   }
   return candidate;
@@ -397,6 +412,7 @@ export class BotImportService {
     const segmentSanitizeCache = new Map<string, string>();
     const usedFoldedEntryPaths = new Set<string>();
     const entries: BotImportEntry[] = [];
+    const entryOrigPaths: string[] = [];
     const skippedSymlinks: string[] = [];
     const skippedSpecialFiles: string[] = [];
     const skippedOversizedFiles: string[] = [];
@@ -481,6 +497,7 @@ export class BotImportService {
           const key = ruleId as SecretRuleId;
           byRuleCounts[key] = (byRuleCounts[key] ?? 0) + (count ?? 0);
         }
+        entryOrigPaths.push(relPosix);
         entries.push({
           relativePath: safeRelativePath,
           sourceBytes: fileBuf.byteLength,
@@ -495,6 +512,31 @@ export class BotImportService {
     };
 
     walk(sourceRootReal, '', 0);
+
+    // Post-walk pass: disambiguate any file whose folded path collides with another entry's folded directory prefix
+    const allFoldedDirPrefixes = new Set<string>();
+    for (const entry of entries) {
+      const segs = entry.relativePath.split('/');
+      let prefix = '';
+      for (let i = 0; i < segs.length - 1; i++) {
+        prefix = prefix ? `${prefix}/${segs[i]!}` : segs[i]!;
+        allFoldedDirPrefixes.add(foldPathKey(prefix));
+      }
+    }
+    const finalUsedFoldedPaths = new Set<string>();
+    for (let i = 0; i < entries.length; i++) {
+      const entry = entries[i]!;
+      const origPath = entryOrigPaths[i] ?? entry.relativePath;
+      const disambiguated = disambiguateRelativePath(
+        entry.relativePath,
+        origPath,
+        finalUsedFoldedPaths,
+        allFoldedDirPrefixes,
+      );
+      entry.relativePath = disambiguated;
+      finalUsedFoldedPaths.add(foldPathKey(disambiguated));
+    }
+
     const detectedSourceKind = detectSourceKind(topLevelMarkers);
 
     return {
@@ -570,10 +612,17 @@ export class BotImportService {
     ]) {
       for (const skippedPath of skippedList) {
         if (typeof skippedPath !== 'string') throw new BotImportError('INVALID_PLAN', 'Receipt skipped path entries must be strings.');
+        const fullSkipScan = scanSecrets(skippedPath);
+        if (fullSkipScan.hasSecrets) {
+          throw new BotImportError('UNREDACTED_SECRET_DETECTED', 'Plan receipt skipped path failed pre-write secret scan.', {
+            total: fullSkipScan.total,
+            byRule: fullSkipScan.byRule,
+          });
+        }
         for (const seg of skippedPath.split('/')) {
           const skipScan = scanPathSegmentForSecrets(seg);
           if (skipScan.hasSecrets) {
-            throw new BotImportError('UNREDACTED_SECRET_DETECTED', 'Plan receipt skipped path failed pre-write secret scan.', {
+            throw new BotImportError('UNREDACTED_SECRET_DETECTED', 'Plan receipt skipped path segment failed pre-write secret scan.', {
               total: skipScan.total,
               byRule: skipScan.byRule,
             });
@@ -679,6 +728,7 @@ export class BotImportService {
         `.import-staging.${plan.botSlug}.${process.pid}.${crypto.randomBytes(4).toString('hex')}`,
       );
       fs.mkdirSync(stagingDirAbs, { mode: 0o700 });
+      let committedFreshDir = false;
       try {
         const stagingRootReal = assertNonSymlinkContainedDir(destRootReal, stagingDirAbs, false)!;
         for (const op of validatedOps) {
@@ -708,8 +758,12 @@ export class BotImportService {
           throw new BotImportError('TARGET_ALREADY_EXISTS', `Destination bot directory appeared concurrently: ${plan.botSlug}`);
         }
         fs.renameSync(stagingRootReal, destBotDirAbs);
+        committedFreshDir = true;
         fsyncDirSafe(destRootReal);
       } catch (err) {
+        if (committedFreshDir) {
+          try { fs.rmSync(destBotDirAbs, { recursive: true, force: true }); } catch { /* ignore */ }
+        }
         try { fs.rmSync(stagingDirAbs, { recursive: true, force: true }); } catch { /* ignore */ }
         throw err;
       }
@@ -732,7 +786,7 @@ export class BotImportService {
             throw new BotImportError('PATH_OUTSIDE_ROOT', `Target mutated into symlink or non-file before write: ${op.relativePath}`);
           }
 
-          const backup = liveSt ? readExistingRegularFileNoFollow(finalTargetAbs) : null;
+          let backup = liveSt ? readExistingRegularFileNoFollow(finalTargetAbs) : null;
           const tmpAbs = path.join(curDir, makeTempFileName());
           let tmpCreated = false;
           try {
@@ -744,6 +798,9 @@ export class BotImportService {
                 throw new BotImportError('PATH_OUTSIDE_ROOT', `Target became symlink or non-file before rename: ${op.relativePath}`);
               }
               if (!overwrite) throw new BotImportError('TARGET_ALREADY_EXISTS', `Target appeared concurrently before rename: ${op.relativePath}`);
+              if (backup === null) {
+                backup = readExistingRegularFileNoFollow(finalTargetAbs);
+              }
             }
             fs.renameSync(tmpAbs, finalTargetAbs);
             tmpCreated = false;
@@ -757,7 +814,7 @@ export class BotImportService {
           }
 
           writtenFiles.push(op.relativePath);
-          if (op.existed) overwrittenFiles.push(op.relativePath);
+          if (op.existed || backup !== null) overwrittenFiles.push(op.relativePath);
           totalBytesWritten += Buffer.byteLength(op.content, 'utf8');
         }
         fsyncDirSafe(destBotDirReal);

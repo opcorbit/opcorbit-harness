@@ -555,4 +555,101 @@ describe('BotImportService (4-source detection, full-spectrum redaction, 0-FP & 
       }
     }
   });
+
+  it('closes R2 final review findings: concurrent overwrite rollback preserves concurrently appeared file, post-commit fsync failure rolls back fresh dir, and full-string skipped* URL credential is blocked in Phase 1', () => {
+    const svc = new BotImportService();
+    const realFsyncSync = fs.fsyncSync.bind(fs);
+
+    // 1. Grok DELTA-P1-2 + Bugbot #3: In incremental overwrite:true mode, aaa.md appears concurrently AFTER liveSt (null)
+    //    and BEFORE renameSync; then 2nd file zzz.md hits ENOSPC on fsyncSync -> rollback MUST restore CONCURRENT bytes (never unlink!)
+    const srcR2 = createTempDir('opcorbit-imp-r2-src-');
+    fs.writeFileSync(path.join(srcR2, 'aaa.md'), '# Incoming A\n', 'utf8');
+    fs.writeFileSync(path.join(srcR2, 'zzz.md'), '# Incoming Z\n', 'utf8');
+    const r2Plan = svc.scanAndPlan(srcR2, { botSlug: 'r2-bot' });
+
+    const targetConc = createTempDir('opcorbit-imp-r2-conc-');
+    const concBotDir = path.join(targetConc, 'r2-bot');
+    fs.mkdirSync(concBotDir, { recursive: true });
+    fs.writeFileSync(path.join(concBotDir, 'keep.md'), 'KEEP\n', 'utf8');
+
+    let concFileFsyncs = 0;
+    const concSpy = vi.spyOn(fs, 'fsyncSync').mockImplementation((fd: number) => {
+      if (fs.fstatSync(fd).isFile()) {
+        concFileFsyncs++;
+        if (concFileFsyncs === 1) {
+          // Inject concurrent file aaa.md right after liveSt saw null and before preRenameSt/renameSync!
+          fs.writeFileSync(path.join(concBotDir, 'aaa.md'), 'CONCURRENT\n', 'utf8');
+        } else if (concFileFsyncs === 2) {
+          throw Object.assign(new Error('Simulated ENOSPC on zzz.md'), { code: 'ENOSPC' });
+        }
+      }
+      return realFsyncSync(fd);
+    });
+    try {
+      expect(() => svc.applyPlan(r2Plan, targetConc, { overwrite: true })).toThrow(/ENOSPC/);
+    } finally {
+      concSpy.mockRestore();
+    }
+    expect(fs.readFileSync(path.join(concBotDir, 'aaa.md'), 'utf8')).toBe('CONCURRENT\n');
+    expect(fs.readFileSync(path.join(concBotDir, 'keep.md'), 'utf8')).toBe('KEEP\n');
+    expect(fs.existsSync(path.join(concBotDir, 'zzz.md'))).toBe(false);
+    expect(fs.readdirSync(concBotDir).filter((n) => n.startsWith('.import.tmp.'))).toHaveLength(0);
+
+    // 2. Bugbot #2: Fresh import fsyncDirSafe failure right AFTER staging rename cleans up committed destBotDir
+    const targetFreshFail = createTempDir('opcorbit-imp-r2-fresh-');
+    let failedPostCommitDirFsync = false;
+    const freshSpy = vi.spyOn(fs, 'fsyncSync').mockImplementation((fd: number) => {
+      if (fs.fstatSync(fd).isDirectory() && fs.existsSync(path.join(targetFreshFail, 'r2-bot')) && !failedPostCommitDirFsync) {
+        failedPostCommitDirFsync = true;
+        throw Object.assign(new Error('Simulated EIO on destRoot fsync after rename'), { code: 'EIO' });
+      }
+      return realFsyncSync(fd);
+    });
+    try {
+      expect(() => svc.applyPlan(r2Plan, targetFreshFail)).toThrow(/EIO/);
+    } finally {
+      freshSpy.mockRestore();
+    }
+    expect(failedPostCommitDirFsync).toBe(true);
+    expect(fs.readdirSync(targetFreshFail)).toHaveLength(0);
+
+    // 3. Neon G-P0-1 P2: Tampered receipt.skippedSymlinks containing URL with embedded user:pass@host rejected in Phase 1 with 0 writes
+    const targetSkipUrl = createTempDir('opcorbit-imp-r2-skipurl-');
+    const urlCred = `https://user:${['secret', 'Pass99'].join('')}@host.example.com/repo`;
+    const tamperedReceiptPlan = {
+      ...r2Plan,
+      receipt: {
+        ...r2Plan.receipt,
+        skippedSymlinks: [urlCred],
+      },
+    };
+    try {
+      svc.applyPlan(tamperedReceiptPlan, targetSkipUrl);
+      expect.unreachable();
+    } catch (err) {
+      expect(err).toBeInstanceOf(BotImportError);
+      expect((err as BotImportError).code).toBe('UNREDACTED_SECRET_DETECTED');
+    }
+    expect(fs.readdirSync(targetSkipUrl)).toHaveLength(0);
+
+    // 4. Bugbot #1: scanAndPlan disambiguates folded file-vs-directory-prefix collisions so applyPlan succeeds cleanly
+    const s = buildImportTestSecrets();
+    const secretDirSeg = s.openaiSk;
+    const redactedDirName = `redacted-${crypto.createHash('sha256').update(secretDirSeg, 'utf8').digest('hex').slice(0, 10)}`;
+    const srcDirCol = createTempDir('opcorbit-imp-r2-dircol-');
+    fs.mkdirSync(path.join(srcDirCol, secretDirSeg), { recursive: true });
+    fs.writeFileSync(path.join(srcDirCol, secretDirSeg, 'note.md'), '# Inside dir\n', 'utf8');
+    // File whose folded name equals the redacted directory prefix (works on both case-sensitive Linux & APFS)
+    fs.writeFileSync(path.join(srcDirCol, redactedDirName.toUpperCase()), '# File colliding with dir prefix\n', 'utf8');
+
+    const dirColPlan = svc.scanAndPlan(srcDirCol, { botSlug: 'dircol-bot' });
+    expect(dirColPlan.entries).toHaveLength(2);
+    expect(dirColPlan.entries.some((e) => e.relativePath === `${redactedDirName}/note.md`)).toBe(true);
+    const disambiguatedFile = dirColPlan.entries.find((e) => e.relativePath !== `${redactedDirName}/note.md`);
+    expect(disambiguatedFile?.relativePath).toMatch(new RegExp(`^${redactedDirName.toUpperCase()}-[0-9a-f]{6}$`));
+
+    const targetDirCol = createTempDir('opcorbit-imp-r2-dircol-dest-');
+    const dirColApplied = svc.applyPlan(dirColPlan, targetDirCol);
+    expect(dirColApplied.writtenFiles).toHaveLength(2);
+  });
 });
