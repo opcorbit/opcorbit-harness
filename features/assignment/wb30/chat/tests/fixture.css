@@ -1,0 +1,30 @@
+body { margin: 0; }
+.fixture { display: flex; height: 100dvh; color: #222632; font: 14px system-ui, 'WenQuanYi Zen Hei', sans-serif; }
+.fixture[data-theme='dark'] { color: #eef0f7; background: #161923; color-scheme: dark; }
+.fixture button { font: inherit; }
+.rail, .tree { flex: none; box-sizing: border-box; background: #f7f8fa; border-right: 1px solid #e5e8ef; }
+.fixture[data-theme='dark'] :is(.rail, .tree, .detail) { color: #eef0f7; background: #252b3b; border-color: #3b4663; }
+.rail { width: 64px; padding: 20px 10px 16px; display: flex; align-items: center; flex-direction: column; gap: 12px; }
+.rail > svg:first-child { margin-bottom: 16px; color: #111; }
+.rail button, .rail > span, .rail-bottom { display: grid; place-items: center; width: 42px; min-height: 40px; border-radius: 11px; border: 0; color: #565e70; background: transparent; }
+.rail-bottom { margin-top: auto; gap: 20px; }
+.rail-bottom small { display: grid; place-items: center; width: 32px; height: 32px; border-radius: 50%; color: #624caf; background: #eee8ff; }
+.tree { width: 240px; padding: 17px 14px; overflow-y: auto; }
+.tree strong { padding-inline: 10px; font-size: 18px; display: flex; justify-content: space-between; align-items: center; }
+.tree :is(button, .tree-item) { display: flex; align-items: center; gap: 9px; width: 100%; min-height: 41px; border: 0; border-radius: 10px; padding: 6px 10px; text-align: left; color: #41495c; background: transparent; box-sizing: border-box; }
+.tree .new { margin: 24px 0 16px; border: 1px solid #dbe0ed; background: #fff; }
+.tree h2 { margin: 24px 10px 5px; color: #565e70; font-size: 13px; }
+.tree small { margin-left: 10px; color: #68748b; }
+.tree-item small { margin-left: auto; }
+.tree-icon { display: grid; place-items: center; background: #e6edff; color: #455bc4; border-radius: 8px; width: 26px; height: 26px; }
+.tree-icon.violet { background: #eee8ff; color: #704bb7; }
+.tree-icon.green { background: #e2f4ed; color: #1f7867; }
+.tree-icon.orange { background: #ffedda; color: #a75415; }
+.tree .active, .rail .active { background: #e9ecff; color: #455bc4; }
+.main { flex: 1; min-width: 0; }
+.home { padding: 16px; }
+.detail { position: fixed; inset: 56px 0 0 auto; width: min(408px, 100%); border-left: 1px solid #e9ebf1; box-shadow: 0 0 18px #0002; background: #fff; z-index: 5; padding: 16px; box-sizing: border-box; }
+.detail button { margin: 5px; }
+@media (max-width: 760px) { .tree, .rail { display: none; } }
+
+.fixture[data-docked='true'] .detail { position: static; flex: 0 0 408px; }

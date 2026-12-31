@@ -1,0 +1,32 @@
+* { box-sizing: border-box; }
+body { margin: 0; font: 14px/1.55 Inter, system-ui, 'PingFang SC', 'Microsoft YaHei', sans-serif; }
+.fixture-shell { display: grid; grid-template: minmax(0, 1fr) / 64px 240px minmax(0, 1fr); height: 100dvh; }
+.fixture-shell > main { min-width: 0; min-height: 0; }
+.fixture-shell[data-byos] > main { display: grid; grid-template-rows: minmax(0, 1fr) auto; }
+.fixture-byos { padding: 10px 14px; color: #465068; background: #f2f4f8; border-top: 1px solid #d9deeb; }
+.fixture-rail { display: flex; align-items: center; flex-direction: column; gap: 30px; background: #f8f9fb; border-right: 1px solid #e4e7ee; padding: 19px 0 17px; color: #565e70; }
+.fixture-rail > svg { width: 20px; height: 20px; }
+.fixture-rail > svg:first-child { width: 28px; height: 28px; margin: 0 0 12px; color: #10131a; stroke-width: 3px; }
+.fixture-rail > .fixture-rail-selected { width: 42px; height: 42px; padding: 10px; margin: -10px 0; color: #4053ba; background: #e7eafa; border-radius: 12px; }
+.fixture-rail-spacer { flex: 1; }
+.fixture-avatar { background: #e9e2fe; color: #6549a9; border-radius: 50%; width: 32px; height: 32px; display: grid; place-items: center; margin-top: -10px; }
+.fixture-tree { background: #f5f6f8; border-right: 1px solid #e4e7ee; padding: 16px 14px; color: #465068; }
+.fixture-tree button { font: inherit; color: inherit; cursor: pointer; }
+.fixture-tree-title { font-size: 18px; font-weight: 650; color: #222632; display: flex; justify-content: space-between; align-items: center; padding: 0 10px; margin-bottom: 25px; }
+.fixture-new-chat, .fixture-directory { display: flex; align-items: center; gap: 8px; width: 100%; min-height: 40px; border-radius: 11px; background: #fdfdfd; border: 1px solid #d9deeb; padding: 0 12px; }
+.fixture-tree .fixture-directory { background: #e7eafb; border: 0; font-weight: 650; font-size: 13px; }
+.fixture-directory svg:last-child { margin-left: auto; }
+.fixture-tree-heading { padding: 0 10px; margin-top: 20px; margin-bottom: 5px; height: 25px; font-size: 13px; display: flex; align-items: center; gap: 6px; font-weight: 650; color: #565e70; }
+.fixture-tree-heading button { border: 0; background: transparent; margin-left: auto; padding: 2px; display: grid; place-items: center; }
+.fixture-tree-heading > svg:last-child, .fixture-navrow > small { margin-left: auto; }
+.fixture-navrow { display: flex; gap: 8px; align-items: center; padding: 0 10px; min-height: 42px; }
+.fixture-tree small { color: #68738c; }
+.fixture-tree > small { display: block; padding: 7px 10px 0; }
+.fixture-swatch { width: 25px; height: 25px; display: grid; place-items: center; border-radius: 9px; background: #eae6fe; color: #7354c4; }
+.fixture-swatch[data-color='1'] { background: #e5edfd; color: #365bc6; }
+.fixture-swatch[data-color='2'] { background: #def2ed; color: #197967; }
+.fixture-swatch[data-color='3'] { background: #ffedda; color: #ac570d; }
+@media (max-width: 720px) {
+  .fixture-shell { grid-template-columns: minmax(0, 1fr); }
+  .fixture-rail, .fixture-tree { display: none; }
+}

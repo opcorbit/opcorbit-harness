@@ -16,3 +16,4 @@ export * from './reconciliation';
 export * from './devices-recovery';
 export * from './extended-w3';
 export * from './specialized-w4';
+export type * from './capability-degrade';

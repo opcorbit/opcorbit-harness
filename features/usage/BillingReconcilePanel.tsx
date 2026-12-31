@@ -18,7 +18,7 @@ import type {
   ManualDegradeViewResult,
   MultiToolInventoryResult,
   QuotaDegradeEvaluationResult,
-} from '@/delegation/common/capability-degrade';
+} from '@contracts/capability-degrade';
 import type {
   CrossPeriodSplitAccountingResult,
   MonthlyUsageCoverageResult,
@@ -49,6 +49,7 @@ export interface BillingReconcilePanelData {
 }
 
 export interface BillingReconcilePanelProps {
+  initialTab?: BillingReconcileTabId;
   initialData: BillingReconcilePanelData;
 }
 
@@ -72,9 +73,10 @@ function makeIdempotencyKey(prefix: string): string {
 }
 
 export function BillingReconcilePanel({
+  initialTab = 'weekly',
   initialData,
 }: BillingReconcilePanelProps) {
-  const [activeTab, setActiveTab] = useState<BillingReconcileTabId>('weekly');
+  const [activeTab, setActiveTab] = useState<BillingReconcileTabId>(initialTab);
   const [weeklyReport, setWeeklyReport] =
     useState<WeeklySubscriptionReconcileResult | null>(initialData.weeklyReport);
   const [splitAccounting, setSplitAccounting] =

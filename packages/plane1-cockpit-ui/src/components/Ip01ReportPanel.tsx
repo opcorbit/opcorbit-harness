@@ -3,14 +3,15 @@
 import { useEffect, useState } from 'react';
 import type { Ip01CockpitActions, Ip01ReportAssignment, Ip01ReportView, Ip01MessageScope, CockpitMessage } from '../types';
 
-export function Ip01ReportPanel({ actions, readOnly = false, scope, messages = [] }: {
+export function Ip01ReportPanel({ actions, readOnly = false, scope, messages = [], initialSelection = '' }: {
+  initialSelection?: string;
   actions: Ip01CockpitActions;
   readOnly?: boolean;
   scope?: Ip01MessageScope | null;
   messages?: readonly CockpitMessage[];
 }) {
   const [reports, setReports] = useState<Ip01ReportAssignment[]>([]);
-  const [selection, select] = useState('');
+  const [selection, select] = useState(initialSelection);
   const [view, setView] = useState<Ip01ReportView>();
   const [rationale, setRationale] = useState('');
   const [verdict, setVerdict] = useState('approve');

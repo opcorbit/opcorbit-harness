@@ -1,0 +1,42 @@
+html, body, #app { margin: 0; height: 100%; }
+body { font-family: Inter, system-ui, "Noto Sans CJK SC", sans-serif; }
+.fixture { display: grid; grid-template-columns: 64px 240px minmax(0,1fr); height: 100%; color: #222632; }
+.fixture[data-dark] { color: #d5dbee; background: #1f2332; }
+.mock-rail, .mock-nav { border-right: 1px solid #e5e8ef; background: #f6f7f9; }
+.fixture[data-dark] .mock-rail, .fixture[data-dark] .mock-nav { background: #222637; border-color: #353c51; }
+.mock-rail { display: flex; flex-direction: column; align-items: center; gap: 27px; padding: 12px 0 16px; }
+.mock-rail svg { width: 20px; height: 20px; stroke-width: 1.6; }
+.mock-rail svg:nth-child(2) { width: 22px; height: 22px; border-radius: 11px; padding: 10px; background: #e8ebfe; color: #455bc4; }
+.mock-rail svg:nth-last-child(2) { margin-top: auto; }
+.mock-rail hr { width: 25px; border: 0; border-top: 1px solid #e5e8ef; margin: 0; }
+.mock-brand { font-size: 27px; }
+.mock-avatar, .mock-spark { display: grid; place-items: center; width: 32px; height: 32px; font-size: 14px; background: #e9e6ff; color: #6454bc; border-radius: 50%; }
+.mock-nav { padding: 14px; }
+.mock-nav > div, .mock-nav > button, .mock-capture { display: flex; align-items: center; gap: 10px; }
+.mock-nav > div { justify-content: space-between; padding: 2px 10px 24px; font-size: 18px; }
+.mock-nav svg, .mock-capture svg { width: 17px; height: 17px; stroke-width: 1.6; }
+.mock-nav button { font: inherit; font-size: 15px; cursor: pointer; color: inherit; width: 100%; height: 43px; padding: 0 12px; border: 0; border-radius: 10px; background: transparent; margin-bottom: 4px; }
+.mock-capture { border: 1px solid #dce1ee; padding: 10px 12px; border-radius: 10px; font-size: 14px; margin-bottom: 18px; background: #fdfdfe; color: #565e70; }
+.mock-nav button[data-active='true'], .mock-nav small { background: #e8ecfc; color: #384fb6; font-weight: 650; }
+.mock-nav small { margin-left: auto; border-radius: 8px; padding: 2px 7px; }
+.mock-nav button:nth-last-child(2) { margin-top: 14px; }
+.mock-sample { background: #f2f4fa; color: #677287; border-radius: 6px; padding: 4px 8px; font-size: 12px; }
+.fixture header svg { width: 16px; height: 16px; color: #677287; stroke-width: 1.6; }
+.mock-composer { border: 1px solid #cfd6eb; border-radius: 20px; padding: 13px 16px 10px; color: #565e70; box-shadow: 0 4px 14px #303d7910; }
+.mock-composer textarea { resize: none; box-sizing: border-box; width: 100%; height: 33px; color: inherit; background: transparent; border: 0; font: inherit; }
+.mock-composer textarea::placeholder { color: #687389; }
+.mock-compose-actions { display: flex; align-items: center; gap: 13px; font-size: 13px; }
+.mock-compose-actions svg { width: 15px; height: 15px; stroke-width: 1.55; vertical-align: middle; }
+.mock-compose-actions i { height: 16px; border-left: 1px solid #dce1ee; margin-inline: 6px; }
+.mock-spark { width: 22px; height: 22px; margin-inline-end: -8px; }
+.mock-model { margin-left: auto; }
+.mock-compose-actions button { border: 0; border-radius: 50%; width: 33px; height: 33px; color: #455bc4; background: #e7ebff; }
+.mock-composer-multiline textarea { display: block; height: clamp(151px, calc(39vh - 22px), 255px); margin-bottom: 4px; }
+.mock-composer-multiline .mock-compose-actions > span { margin-inline-end: auto; }
+.mock-composer-multiline .mock-context { width: auto; padding-inline: 8px; border-radius: 7px; }
+.mock-byos { margin: 5px 0 0; font-size: 12px; line-height: 1.4; overflow-wrap: anywhere; }
+.mock-source { position: fixed; z-index: 4; inset: 110px 18px auto auto; padding: 15px; border: 1px solid #cfd6eb; background: white; border-radius: 10px; }
+.mock-source button, .host-confirm button { min-height: 28px; margin: 4px; }
+.host-confirm { border: 1px dashed #cfd6eb; padding: 8px; margin-top: 12px; }
+@media (max-width: 900px) { .fixture { grid-template-columns: minmax(0,1fr); } .mock-rail, .mock-nav { display: none; } }
+@media (max-width: 420px) { .mock-compose-actions { gap: 7px; } .mock-model, .mock-compose-actions > i { display: none; } }

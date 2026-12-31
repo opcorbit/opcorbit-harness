@@ -58,8 +58,13 @@ export default async function CockpitPage() {
   }
 
   // Public non-secret bootstrap config ONLY (ZERO sessionToken / humanConfirmToken in HTML/RSC).
+  // Unified WB30 workspace is strictly opt-in (default OFF) so #16 legacy shell stays default.
   const bootstrapConfig: Plane1HostBootstrapConfig = {
     apiBaseUrl: '',
+    webWorkspace: process.env.OPCORBIT_UNIFIED_WORKSPACE === '1' ? {
+      displayName: process.env.OPCORBIT_WORKBENCH_NAME?.trim() || '我',
+      projectName: process.env.OPCORBIT_WORKBENCH_PROJECT?.trim() || undefined,
+    } : undefined,
     ip01Preview: process.env.OPCORBIT_IP01_PREVIEW === '1' || Boolean(process.env.IP01_DEPLOYMENT_ID?.trim()),
     executionMode: 'byos_internal_self_use',
     initialBotId: null,
