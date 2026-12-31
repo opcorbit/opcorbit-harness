@@ -55,6 +55,12 @@ describe('browser_grab_element — Real Playwright E2E (NEG-G1..NEG-G4, Zero Moc
   const synthR1SubstrTok = ['sub', 'tok', 'leak', '8844'].join('_');
   const synthR1Code = ['ORD', 'SECRET', '4455'].join('-');
   const synthR1Sid = ['SID', 'SECRET', '6677'].join('-');
+  const synthR2Before = ['sk', 'live', 'before', 'aaaa1111'].join('-');
+  const synthR2After = ['sk', 'live', 'afterx', 'aaaa1111'].join('-');
+  const synthR2Dc = ['sk', 'live', 'dcover', 'aaaa1111'].join('-');
+  const synthR2Osh = ['sk', 'live', 'oshdir', 'aaaa1111'].join('-');
+  const synthR2Closed = ['Closed', 'Overflow', 'Tok', '1111'].join('_');
+  const synthR2Nested = ['Nested', 'Closed', 'Tok', '2222'].join('_');
   const synthOtp = '847291';
   const synthCaptchaOtp = '619482';
 
@@ -307,6 +313,223 @@ describe('browser_grab_element — Real Playwright E2E (NEG-G1..NEG-G4, Zero Moc
     c1.innerHTML = '<input type="password" value="${synthPwd}" /><span>${synthR1Raw}</span>';
     const c2 = document.getElementById('overlap-closed-host').attachShadow({ mode: 'closed' });
     c2.innerHTML = '<span>${synthR1Raw}</span>';
+  </script>
+</body>
+</html>`);
+        return;
+      }
+
+      if (parsed.pathname === '/grab-r2-regression') {
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+        res.end(`<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <title>Grab R2 Regression Fixture</title>
+  <style>
+    body { margin: 0; padding: 20px; font-family: "Courier New", monospace; }
+    .lane { position: relative; width: 520px; height: 80px; margin: 16px 0; }
+    .target { width: 420px; height: 60px; padding: 8px; border: 1px solid #64748b; background: #f8fafc; box-sizing: border-box; }
+    #ov-before::before { content: "${synthR2Before}"; display: block; color: #111827; }
+    #ov-after::after { content: "${synthR2After}"; display: block; color: #111827; }
+    #ov-before-overflow::before { content: "${synthR2Before}"; white-space: nowrap; }
+    #ov-vis-hidden-pseudo { visibility: hidden; }
+    #ov-vis-hidden-pseudo::before { visibility: visible; content: "${synthR2Before}"; display: block; color: #111827; }
+    #plain-sub-before::before { content: "${synthR2Before}"; }
+  </style>
+</head>
+<body>
+  <!-- Clean negative control at top: must NOT be suppressed by distant ::before/::after secrets -->
+  <div class="lane">
+    <button id="r2-clean-btn" type="button" style="width: 180px; height: 40px;">Clean R2 Action</button>
+  </div>
+
+  <!-- 1a. Overflowing neighbor text (5px box outside clip, overflow:visible; white-space:nowrap crossing target) -->
+  <div class="lane">
+    <span id="ov-overflow-neighbor" style="position:absolute; left:0; top:20px; width:5px; height:20px; overflow:visible; white-space:nowrap;">${synthSkLive}</span>
+    <div id="ov-target-overflow" class="target" style="position:absolute; left:40px; top:10px;">Clean Overflow Target</div>
+  </div>
+
+  <!-- 1b. Overflowing neighbor inside sensitive ancestor (unpatterned raw secret) -->
+  <div class="lane">
+    <div id="api-secret-ov-wrap" style="position:absolute; left:0; top:20px; width:5px; height:20px; overflow:visible;">
+      <span id="ov-wrap-child" style="display:inline-block; width:5px; height:20px; overflow:visible; white-space:nowrap;">${synthR1Raw}</span>
+    </div>
+    <div id="ov-target-wrap" class="target" style="position:absolute; left:40px; top:10px;">Clean Wrapped Overflow Target</div>
+  </div>
+
+  <!-- 2a. Zero-height (height:0; overflow:visible) overlapping direct text -->
+  <div class="lane">
+    <div id="ov-target-zero-direct" class="target" style="position:absolute; left:20px; top:10px;">Clean Zero Height Target</div>
+    <div id="api-secret-ov-zero" style="position:absolute; left:100px; top:22px; height:0; overflow:visible;">${synthR1Raw}</div>
+  </div>
+
+  <!-- 2b. display:contents overlapping direct text (sensitive id) -->
+  <div class="lane">
+    <div id="ov-target-dc-id" class="target" style="position:absolute; left:20px; top:10px;">Clean DC Id Target</div>
+    <div style="position:absolute; left:80px; top:22px;"><span id="api-secret-ov-dc" style="display:contents;">${synthR1Raw}</span></div>
+  </div>
+
+  <!-- 2c. display:contents overlapping direct text (pattern-only, no sensitive id — Grok PR3B2-R2-G02) -->
+  <div class="lane">
+    <div id="ov-target-dc-pattern" class="target" style="position:absolute; left:20px; top:10px;">Clean DC Pattern Target</div>
+    <div id="dc-overlap-parent" style="position:absolute; left:80px; top:22px;"><div id="dc-overlap-contents" style="display:contents;">${synthR2Dc}</div></div>
+  </div>
+
+  <!-- 3. Overlapping <select><option> sensitive text -->
+  <div class="lane">
+    <div id="ov-target-select" class="target" style="position:absolute; left:20px; top:10px;">Clean Select Overlap Target</div>
+    <select id="ov-select" style="position:absolute; left:120px; top:18px; width:280px; font-family: monospace;">
+      <option id="ov-select-opt" value="prod" selected>${synthSkLive}</option>
+    </select>
+  </div>
+
+  <!-- 4a. Non-ancestor open shadowRoot direct text overlapping target -->
+  <div class="lane">
+    <div id="ov-target-osh" class="target" style="position:absolute; left:20px; top:10px;">Clean Open Shadow Target</div>
+    <div id="ov-osh-host" style="position:absolute; left:80px; top:22px; width:300px; height:24px;"></div>
+  </div>
+
+  <!-- 4b. Target ancestor open shadowRoot direct text overlapping slotted target -->
+  <div class="lane">
+    <div id="anc-osh-host" style="position:relative; width:440px; height:64px;">
+      <div id="anc-osh-target" class="target" style="margin-top:-18px;">Slotted Ancestor Target</div>
+    </div>
+  </div>
+
+  <!-- 5a. Non-descendant ::before pseudo-element secret overlapping target (Grok PR3B2-R2-G01) -->
+  <div class="lane">
+    <div id="before-target" class="target" style="position:absolute; left:20px; top:10px;">Safe Before Target</div>
+    <div id="ov-before" style="position:absolute; left:80px; top:20px; width:260px; height:24px;"></div>
+  </div>
+
+  <!-- 5b. Non-descendant ::after pseudo-element secret overlapping target (Grok PR3B2-R2-G01) -->
+  <div class="lane">
+    <div id="after-target" class="target" style="position:absolute; left:20px; top:10px;">Safe After Target</div>
+    <div id="ov-after" style="position:absolute; left:80px; top:20px; width:260px; height:24px;"></div>
+  </div>
+
+  <!-- 5c. Non-descendant ::before overflowing from 5px box outside clip -->
+  <div class="lane">
+    <div id="ov-before-overflow" style="position:absolute; left:0; top:20px; width:5px; height:20px; overflow:visible;"></div>
+    <div id="before-overflow-target" class="target" style="position:absolute; left:40px; top:10px;">Safe Before Overflow Target</div>
+  </div>
+
+  <!-- 5e. visibility:hidden element with visibility:visible ::before secret overlapping target -->
+  <div class="lane">
+    <div id="vis-hidden-pseudo-target" class="target" style="position:absolute; left:20px; top:10px;">Safe Vis Hidden Pseudo Target</div>
+    <div id="ov-vis-hidden-pseudo" style="position:absolute; left:80px; top:20px; width:260px; height:24px;"></div>
+  </div>
+
+  <!-- 5d. Subtree descendant ::before pseudo-element secret -->
+  <div id="sub-before-card" class="target" style="margin: 16px 0;">
+    <span id="plain-sub-before">Subtree Prefix</span>
+  </div>
+
+  <!-- 7. Refined container ancestor propagation (PR3B2-R2-03 + Bugbot #5112904604) -->
+  <section id="api-secret-sec" style="padding: 8px; border: 1px solid #cbd5e1; margin: 12px 0; width: 420px;">
+    <p id="sec-p">${synthR1Raw}</p>
+    <button id="r2-sec-copy-btn" type="button">Copy</button>
+  </section>
+
+  <table style="border-collapse: collapse; margin: 12px 0; width: 420px;">
+    <tbody>
+      <tr aria-label="API Secret">
+        <td id="sec-td" style="padding: 6px; border: 1px solid #cbd5e1;">${synthR1Raw}</td>
+      </tr>
+    </tbody>
+  </table>
+
+  <article id="api-secret-art" style="padding: 8px; border: 1px solid #cbd5e1; margin: 12px 0; width: 420px;">
+    <span id="sec-art-span">${synthR1Raw}</span>
+  </article>
+
+  <fieldset id="api-secret-fs" style="padding: 8px; margin: 12px 0; width: 420px;">
+    <p id="sec-fs-p">${synthR1Raw}</p>
+  </fieldset>
+
+  <dialog open id="api-secret-dlg" style="position: static; padding: 8px; margin: 12px 0; width: 420px;">
+    <p id="sec-dlg-p">${synthR1Raw}</p>
+  </dialog>
+
+  <section id="plain-sec-attr" data-secret="${synthDataSec}" style="padding: 8px; border: 1px solid #cbd5e1; margin: 12px 0; width: 420px;">
+    <p id="sec-attr-p">${synthR1Raw}</p>
+  </section>
+
+  <!-- Negative control: <form id="password-form"><button id="r2-ok-btn">Continue</button></form> -->
+  <form id="password-form" style="padding: 8px; border: 1px solid #cbd5e1; margin: 12px 0; width: 420px;">
+    <input id="r2-form-pwd" type="password" value="${synthPwd}" />
+    <button id="r2-ok-btn" type="button">Continue</button>
+  </form>
+
+  <script>
+    const ovOsh = document.getElementById('ov-osh-host').attachShadow({ mode: 'open' });
+    ovOsh.appendChild(document.createTextNode('${synthR2Osh}'));
+
+    const ancOsh = document.getElementById('anc-osh-host').attachShadow({ mode: 'open' });
+    ancOsh.appendChild(document.createTextNode('${synthR2Osh}'));
+    ancOsh.appendChild(document.createElement('slot'));
+  </script>
+</body>
+</html>`);
+        return;
+      }
+
+      if (parsed.pathname === '/grab-r2-closed-shadow') {
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+        res.end(`<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <title>Grab R2 Closed Shadow Fixture</title>
+  <style>
+    body { margin: 0; padding: 0; height: 2200px; font-family: "Courier New", monospace; }
+    .target { width: 400px; height: 60px; padding: 8px; border: 1px solid #64748b; background: #f8fafc; box-sizing: border-box; }
+  </style>
+</head>
+<body>
+  <!-- Negative control 1: clean target far from all closed shadow boxes & their overflowing children -->
+  <div id="far-clean-target" class="target" style="position:absolute; left:60px; top:20px;">Clean Far Target</div>
+
+  <!-- Negative control 2: native user-agent shadow input must never be false-suppressed -->
+  <input id="ua-text-input" type="text" value="Plain Native Input" style="position:absolute; left:60px; top:110px; width:260px; height:32px;" />
+
+  <!-- 6a. Closed shadow host outside clip, closed child position:absolute overflowing into clip -->
+  <div id="closed-escape-host" style="position:absolute; left:0; top:240px; width:10px; height:10px;"></div>
+  <div id="closed-escape-target" class="target" style="position:absolute; left:60px; top:230px;">Safe Closed Escape Target</div>
+
+  <!-- 6b. Nested closed-inside-closed shadow overflowing into clip -->
+  <div id="nested-closed-outer" style="position:absolute; left:0; top:380px; width:10px; height:10px;"></div>
+  <div id="nested-closed-target" class="target" style="position:absolute; left:60px; top:370px;">Safe Nested Closed Target</div>
+
+  <!-- 6c. Scrolled closed shadow overflow (scrollY = 600) -->
+  <div id="scrolled-closed-host" style="position:absolute; left:0; top:920px; width:10px; height:10px;"></div>
+  <div id="scrolled-closed-target" class="target" style="position:absolute; left:60px; top:910px;">Safe Scrolled Closed Target</div>
+
+  <!-- 6e. Closed shadow ::before pseudo-element escaping host box into clip -->
+  <div id="pseudo-closed-host" style="position:absolute; left:0; top:1120px; width:10px; height:10px;"></div>
+  <div id="pseudo-closed-target" class="target" style="position:absolute; left:60px; top:1110px;">Safe Pseudo Closed Target</div>
+
+  <!-- 6d. Distant non-intersecting closed shadow host (with display:none child + select) -->
+  <div id="distant-closed-host" style="position:absolute; left:60px; top:1600px; width:200px; height:40px;"></div>
+
+  <script>
+    const c1 = document.getElementById('closed-escape-host').attachShadow({ mode: 'closed' });
+    c1.innerHTML = '<span style="position:absolute; left:100px; top:15px; white-space:nowrap;">${synthR2Closed}</span>';
+
+    const cOuter = document.getElementById('nested-closed-outer').attachShadow({ mode: 'closed' });
+    cOuter.innerHTML = '<div id="inner-closed-host" style="position:absolute; left:0; top:0; width:6px; height:6px;"></div>';
+    const cInner = cOuter.getElementById('inner-closed-host').attachShadow({ mode: 'closed' });
+    cInner.innerHTML = '<span style="position:absolute; left:110px; top:18px; white-space:nowrap;">${synthR2Nested}</span>';
+
+    const cScroll = document.getElementById('scrolled-closed-host').attachShadow({ mode: 'closed' });
+    cScroll.innerHTML = '<span style="position:absolute; left:100px; top:15px; white-space:nowrap;">${synthR2Closed}</span>';
+
+    const cPseudo = document.getElementById('pseudo-closed-host').attachShadow({ mode: 'closed' });
+    cPseudo.innerHTML = '<style>#cp::before { content: "${synthR2Closed}"; position: absolute; left: 100px; top: 15px; white-space: nowrap; }</style><div id="cp"></div>';
+
+    const cDistant = document.getElementById('distant-closed-host').attachShadow({ mode: 'closed' });
+    cDistant.innerHTML = '<span>Distant Closed Content</span><div style="display:none;">Hidden Inside Closed</div><select><option>Opt A</option></select>';
   </script>
 </body>
 </html>`);
@@ -1313,6 +1536,288 @@ describe('browser_grab_element — Real Playwright E2E (NEG-G1..NEG-G4, Zero Moc
         '556677',
       ]) {
         expect(r1AuditBlob, `R1 regression must never leak ${secret}`).not.toContain(secret);
+      }
+    } finally {
+      unsub();
+      await engine.closeAllSessions({ purgeArtifacts: true });
+    }
+  });
+
+  it('R2 Regression (PR3B2-R2-01..03, R2-G01..G03, Bugbot #5112904604/#5112904610/#5112904619/#5112904628): closes overflowing/zero-height/display:contents/select/open-shadow/pseudo overlap bypasses, closed-shadow escape & nesting, and container ancestor propagation without breaking negative controls', async () => {
+    const events = new BrowserOpsEventEmitter();
+    const capturedEvents: BrowserOpsDrawerEvent[] = [];
+    const artDir = path.join(tmpDir, 'r2-regression');
+    const engine = new BrowserOpsEngine({ artifactDir: artDir, headless: true }, events);
+    const sessionId = 'sess-r2-reg';
+    const closedSessionId = 'sess-r2-closed';
+    const unsub = events.onSession(sessionId, (e) => capturedEvents.push(e));
+
+    try {
+      const openRes = await engine.openUrl({ sessionId, url: `${baseUrl}/grab-r2-regression` });
+      expect(openRes.ok).toBe(true);
+      const page = (
+        engine as unknown as { sessions: Map<string, { page: import('playwright').Page }> }
+      ).sessions.get(sessionId)!.page;
+
+      // Negative control: clean button at top is NOT false-suppressed by distant ::before/::after secrets
+      const cleanTop = await engine.grabElement({ sessionId, selector: '#r2-clean-btn' });
+      expect(cleanTop.ok).toBe(true);
+      if (!cleanTop.ok) throw new Error('cleanTop failed');
+      expect(cleanTop.element.isSensitive).toBe(false);
+      expect(cleanTop.element.redacted).toBe(false);
+      expect(cleanTop.screenshot).not.toBeNull();
+      expect(cleanTop.screenshotSuppressedReason).toBeNull();
+
+      // 1. Overflowing neighbor text (5px box outside clip crossing target, pattern & wrapped sensitive ancestor)
+      const ovOverflow = await engine.grabElement({ sessionId, selector: '#ov-target-overflow' });
+      expect(ovOverflow.ok).toBe(true);
+      if (!ovOverflow.ok) throw new Error('ovOverflow failed');
+      expect(ovOverflow.element.redacted).toBe(true);
+      expect(ovOverflow.screenshot).toBeNull();
+      expect(ovOverflow.screenshotSuppressedReason).toBe('SENSITIVE_DESCENDANT_UNMASKABLE');
+
+      const ovWrap = await engine.grabElement({ sessionId, selector: '#ov-target-wrap' });
+      expect(ovWrap.ok).toBe(true);
+      if (!ovWrap.ok) throw new Error('ovWrap failed');
+      expect(ovWrap.element.redacted).toBe(true);
+      expect(ovWrap.screenshot).toBeNull();
+      expect(ovWrap.screenshotSuppressedReason).toBe('SENSITIVE_DESCENDANT_UNMASKABLE');
+
+      // 2. Zero-height (height:0) & display:contents non-descendant direct text (id-sensitive & pattern-only)
+      const ovZeroDirect = await engine.grabElement({
+        sessionId,
+        selector: '#ov-target-zero-direct',
+      });
+      expect(ovZeroDirect.ok).toBe(true);
+      if (!ovZeroDirect.ok) throw new Error('ovZeroDirect failed');
+      expect(ovZeroDirect.element.redacted).toBe(true);
+      expect(ovZeroDirect.screenshot).toBeNull();
+      expect(ovZeroDirect.screenshotSuppressedReason).toBe('SENSITIVE_DESCENDANT_UNMASKABLE');
+
+      const ovDcId = await engine.grabElement({ sessionId, selector: '#ov-target-dc-id' });
+      expect(ovDcId.ok).toBe(true);
+      if (!ovDcId.ok) throw new Error('ovDcId failed');
+      expect(ovDcId.element.redacted).toBe(true);
+      expect(ovDcId.screenshot).toBeNull();
+      expect(ovDcId.screenshotSuppressedReason).toBe('SENSITIVE_DESCENDANT_UNMASKABLE');
+
+      const ovDcPat = await engine.grabElement({ sessionId, selector: '#ov-target-dc-pattern' });
+      expect(ovDcPat.ok).toBe(true);
+      if (!ovDcPat.ok) throw new Error('ovDcPat failed');
+      expect(ovDcPat.element.redacted).toBe(true);
+      expect(ovDcPat.screenshot).toBeNull();
+      expect(ovDcPat.screenshotSuppressedReason).toBe('SENSITIVE_DESCENDANT_UNMASKABLE');
+
+      // 3. Overlapping <select><option> sensitive text -> masked (equal-width mutation SHA locked) or suppressed
+      const ovSel1 = await engine.grabElement({ sessionId, selector: '#ov-target-select' });
+      expect(ovSel1.ok).toBe(true);
+      if (!ovSel1.ok) throw new Error('ovSel1 failed');
+      expect(ovSel1.element.redacted).toBe(true);
+      if (ovSel1.screenshot !== null) {
+        await page.evaluate((nextVal) => {
+          const opt = document.getElementById('ov-select-opt');
+          if (opt) opt.textContent = nextVal;
+        }, synthSkLiveAlt);
+        const ovSel2 = await engine.grabElement({ sessionId, selector: '#ov-target-select' });
+        expect(ovSel2.ok).toBe(true);
+        if (!ovSel2.ok) throw new Error('ovSel2 failed');
+        expect(ovSel2.screenshot?.sha256).toBe(ovSel1.screenshot.sha256);
+      } else {
+        expect(ovSel1.screenshotSuppressedReason).toBe('SENSITIVE_DESCENDANT_UNMASKABLE');
+      }
+
+      // 4. Open shadowRoot direct text overlap (both non-ancestor host and target ancestor host)
+      const ovOsh = await engine.grabElement({ sessionId, selector: '#ov-target-osh' });
+      expect(ovOsh.ok).toBe(true);
+      if (!ovOsh.ok) throw new Error('ovOsh failed');
+      expect(ovOsh.element.redacted).toBe(true);
+      expect(ovOsh.screenshot).toBeNull();
+      expect(ovOsh.screenshotSuppressedReason).toBe('SENSITIVE_DESCENDANT_UNMASKABLE');
+
+      const ancOsh = await engine.grabElement({ sessionId, selector: '#anc-osh-target' });
+      expect(ancOsh.ok).toBe(true);
+      if (!ancOsh.ok) throw new Error('ancOsh failed');
+      expect(ancOsh.element.redacted).toBe(true);
+      expect(ancOsh.screenshot).toBeNull();
+      expect(ancOsh.screenshotSuppressedReason).toBe('SENSITIVE_DESCENDANT_UNMASKABLE');
+
+      // 5. Non-descendant ::before / ::after pseudo-element secrets + overflowing ::before + subtree ::before
+      const beforeTarget = await engine.grabElement({ sessionId, selector: '#before-target' });
+      expect(beforeTarget.ok).toBe(true);
+      if (!beforeTarget.ok) throw new Error('beforeTarget failed');
+      expect(beforeTarget.element.redacted).toBe(true);
+      expect(beforeTarget.screenshot).toBeNull();
+      expect(beforeTarget.screenshotSuppressedReason).toBe('SENSITIVE_DESCENDANT_UNMASKABLE');
+
+      const afterTarget = await engine.grabElement({ sessionId, selector: '#after-target' });
+      expect(afterTarget.ok).toBe(true);
+      if (!afterTarget.ok) throw new Error('afterTarget failed');
+      expect(afterTarget.element.redacted).toBe(true);
+      expect(afterTarget.screenshot).toBeNull();
+      expect(afterTarget.screenshotSuppressedReason).toBe('SENSITIVE_DESCENDANT_UNMASKABLE');
+
+      const beforeOverflow = await engine.grabElement({
+        sessionId,
+        selector: '#before-overflow-target',
+      });
+      expect(beforeOverflow.ok).toBe(true);
+      if (!beforeOverflow.ok) throw new Error('beforeOverflow failed');
+      expect(beforeOverflow.element.redacted).toBe(true);
+      expect(beforeOverflow.screenshot).toBeNull();
+      expect(beforeOverflow.screenshotSuppressedReason).toBe('SENSITIVE_DESCENDANT_UNMASKABLE');
+
+      const visHiddenPseudo = await engine.grabElement({
+        sessionId,
+        selector: '#vis-hidden-pseudo-target',
+      });
+      expect(visHiddenPseudo.ok).toBe(true);
+      if (!visHiddenPseudo.ok) throw new Error('visHiddenPseudo failed');
+      expect(visHiddenPseudo.element.redacted).toBe(true);
+      expect(visHiddenPseudo.screenshot).toBeNull();
+      expect(visHiddenPseudo.screenshotSuppressedReason).toBe('SENSITIVE_DESCENDANT_UNMASKABLE');
+
+      const subBefore = await engine.grabElement({ sessionId, selector: '#sub-before-card' });
+      expect(subBefore.ok).toBe(true);
+      if (!subBefore.ok) throw new Error('subBefore failed');
+      expect(subBefore.element.redacted).toBe(true);
+      expect(subBefore.screenshot).toBeNull();
+      expect(subBefore.screenshotSuppressedReason).toBe('SENSITIVE_DESCENDANT_UNMASKABLE');
+
+      // 7. Container ancestor propagation (<section>, <tr>, <article>, <fieldset>, <dialog>, explicit data-secret) + button negative controls
+      for (const sel of [
+        '#sec-p',
+        '#sec-td',
+        '#sec-art-span',
+        '#sec-fs-p',
+        '#sec-dlg-p',
+        '#sec-attr-p',
+      ]) {
+        const res = await engine.grabElement({ sessionId, selector: sel });
+        expect(res.ok, `${sel} grab ok`).toBe(true);
+        if (!res.ok) throw new Error(`${sel} failed`);
+        expect(res.element.isSensitive, `${sel} isSensitive`).toBe(true);
+        expect(res.element.redacted, `${sel} redacted`).toBe(true);
+        expect(res.element.text, `${sel} text`).toBe(REDACTED_VALUE);
+        expect(res.screenshot, `${sel} screenshot`).toBeNull();
+        expect(res.screenshotSuppressedReason, `${sel} reason`).toBe('SENSITIVE_ELEMENT_REDACTED');
+      }
+
+      const r2OkBtn = await engine.grabElement({ sessionId, selector: '#r2-ok-btn' });
+      expect(r2OkBtn.ok).toBe(true);
+      if (!r2OkBtn.ok) throw new Error('r2OkBtn failed');
+      expect(r2OkBtn.element.isSensitive).toBe(false);
+      expect(r2OkBtn.element.redacted).toBe(false);
+      expect(r2OkBtn.element.text).toBe('Continue');
+      expect(r2OkBtn.screenshot).not.toBeNull();
+
+      const r2SecCopyBtn = await engine.grabElement({ sessionId, selector: '#r2-sec-copy-btn' });
+      expect(r2SecCopyBtn.ok).toBe(true);
+      if (!r2SecCopyBtn.ok) throw new Error('r2SecCopyBtn failed');
+      expect(r2SecCopyBtn.element.isSensitive).toBe(false);
+      expect(r2SecCopyBtn.element.redacted).toBe(false);
+      expect(r2SecCopyBtn.element.text).toBe('Copy');
+      expect(r2SecCopyBtn.screenshot).not.toBeNull();
+
+      // 6. Closed shadow DOM overflow escape, nested closed-inside-closed, scrolled overflow, plus far-away & user-agent negative controls
+      const openClosedRes = await engine.openUrl({
+        sessionId: closedSessionId,
+        url: `${baseUrl}/grab-r2-closed-shadow`,
+      });
+      expect(openClosedRes.ok).toBe(true);
+      const closedPage = (
+        engine as unknown as { sessions: Map<string, { page: import('playwright').Page }> }
+      ).sessions.get(closedSessionId)!.page;
+
+      const farClean = await engine.grabElement({
+        sessionId: closedSessionId,
+        selector: '#far-clean-target',
+      });
+      expect(farClean.ok).toBe(true);
+      if (!farClean.ok) throw new Error('farClean failed');
+      expect(farClean.element.redacted).toBe(false);
+      expect(farClean.screenshot).not.toBeNull();
+      expect(farClean.screenshotSuppressedReason).toBeNull();
+
+      const uaInput = await engine.grabElement({
+        sessionId: closedSessionId,
+        selector: '#ua-text-input',
+      });
+      expect(uaInput.ok).toBe(true);
+      if (!uaInput.ok) throw new Error('uaInput failed');
+      expect(uaInput.element.redacted).toBe(false);
+      expect(uaInput.screenshot).not.toBeNull();
+      expect(uaInput.screenshotSuppressedReason).toBeNull();
+
+      const closedEscape = await engine.grabElement({
+        sessionId: closedSessionId,
+        selector: '#closed-escape-target',
+      });
+      expect(closedEscape.ok).toBe(true);
+      if (!closedEscape.ok) throw new Error('closedEscape failed');
+      expect(closedEscape.screenshot).toBeNull();
+      expect(closedEscape.screenshotSuppressedReason).toBe('SENSITIVE_DESCENDANT_UNMASKABLE');
+
+      const nestedClosed = await engine.grabElement({
+        sessionId: closedSessionId,
+        selector: '#nested-closed-target',
+      });
+      expect(nestedClosed.ok).toBe(true);
+      if (!nestedClosed.ok) throw new Error('nestedClosed failed');
+      expect(nestedClosed.screenshot).toBeNull();
+      expect(nestedClosed.screenshotSuppressedReason).toBe('SENSITIVE_DESCENDANT_UNMASKABLE');
+
+      await closedPage.evaluate(() => window.scrollTo(0, 600));
+      const scrolledClosed = await engine.grabElement({
+        sessionId: closedSessionId,
+        selector: '#scrolled-closed-target',
+      });
+      expect(scrolledClosed.ok).toBe(true);
+      if (!scrolledClosed.ok) throw new Error('scrolledClosed failed');
+      expect(scrolledClosed.screenshot).toBeNull();
+      expect(scrolledClosed.screenshotSuppressedReason).toBe('SENSITIVE_DESCENDANT_UNMASKABLE');
+
+      const pseudoClosed = await engine.grabElement({
+        sessionId: closedSessionId,
+        selector: '#pseudo-closed-target',
+      });
+      expect(pseudoClosed.ok).toBe(true);
+      if (!pseudoClosed.ok) throw new Error('pseudoClosed failed');
+      expect(pseudoClosed.screenshot).toBeNull();
+      expect(pseudoClosed.screenshotSuppressedReason).toBe('SENSITIVE_DESCENDANT_UNMASKABLE');
+
+      const r2AuditBlob = JSON.stringify({
+        ovOverflow,
+        ovWrap,
+        ovZeroDirect,
+        ovDcId,
+        ovDcPat,
+        ovSel1,
+        ovOsh,
+        ancOsh,
+        beforeTarget,
+        afterTarget,
+        beforeOverflow,
+        subBefore,
+        closedEscape,
+        nestedClosed,
+        scrolledClosed,
+        capturedEvents,
+      });
+
+      for (const secret of [
+        synthSkLive,
+        synthSkLiveAlt,
+        synthR1Raw,
+        synthR2Before,
+        synthR2After,
+        synthR2Dc,
+        synthR2Osh,
+        synthR2Closed,
+        synthR2Nested,
+        synthDataSec,
+        synthPwd,
+      ]) {
+        expect(r2AuditBlob, `R2 regression must never leak ${secret}`).not.toContain(secret);
       }
     } finally {
       unsub();

@@ -58,27 +58,50 @@ const BLOCK_TEXT_TAGS = new Set([
   'button',
   'label',
 ]);
-const NON_PROPAGATING_CONTAINER_TAGS = new Set([
+const MAX_CLOSED_SHADOW_NODES_PER_HOST = 200;
+const MAX_CLOSED_SHADOW_TOTAL_NODES = 600;
+const MAX_SELECT_OPTIONS_SCAN = 500;
+const PAGE_LANDMARK_TAGS = new Set([
   'html',
   'body',
   'main',
-  'form',
-  'section',
-  'article',
   'nav',
   'aside',
   'header',
   'footer',
-  'fieldset',
-  'dialog',
   'table',
   'thead',
   'tbody',
   'tfoot',
-  'tr',
   'ul',
   'ol',
   'dl',
+]);
+const CONTENT_OR_FORM_CONTAINER_TAGS = new Set([
+  'section',
+  'article',
+  'tr',
+  'form',
+  'fieldset',
+  'dialog',
+]);
+const FORM_SHELL_TAGS = new Set(['form', 'fieldset', 'dialog']);
+const INTERACTIVE_TARGET_TAGS = new Set([
+  'button',
+  'a',
+  'summary',
+  'input',
+  'select',
+  'textarea',
+]);
+const INTERACTIVE_TARGET_ROLES = new Set(['button', 'link', 'menuitem', 'tab']);
+const CLOSED_SHADOW_SKIP_NODE_NAMES = new Set([
+  'STYLE',
+  'SCRIPT',
+  'NOSCRIPT',
+  'TEMPLATE',
+  'META',
+  'LINK',
 ]);
 const SRCDOC_SENSITIVE_HTML_PATTERN =
   /\b(?:type\s*=\s*['"]?password|autocomplete\s*=\s*['"]?(?:current-password|new-password|one-time-code|cc-[a-z-]+)|password|passwd|secret|token|apikey|api[_-]?key|otp|cvv|pin|ssn|cookie|bearer)\b/i;
@@ -132,11 +155,25 @@ interface RawSubtreeNode {
   display: string;
   rect: RawRect;
   directTextOverflowsBox: boolean;
+  pseudoContents: string[];
+  hasEscapingPseudo: boolean;
   ownerSelectLocator: string | null;
   ownerSelectRect: RawRect | null;
   isHiddenByVisibility: boolean;
   structuralLocator: string;
   children: RawSubtreeChild[];
+}
+
+interface RawSelectOptionInfo {
+  desc: SensitiveFieldDescriptor;
+  text: string;
+}
+
+interface RawOverlappingAncestorText {
+  text: string;
+  source: 'text' | 'shadowText' | 'pseudo';
+  desc: SensitiveFieldDescriptor;
+  ancestors: RawAncestorInfo[];
 }
 
 interface RawOverlappingNode {
@@ -145,14 +182,17 @@ interface RawOverlappingNode {
   ancestors: RawAncestorInfo[];
   display: string;
   rect: RawRect;
+  boxIntersectsClip: boolean;
   directTextOverflowsBox: boolean;
   hasNonEnclosedVisibleDescendant: boolean;
-  ownerSelectLocator: string | null;
-  ownerSelectRect: RawRect | null;
   liveValue: string | null;
   paintedPlaceholder: string | null;
   paintedAlt: string | null;
   directText: string;
+  shadowDirectText: string;
+  selectOptions: RawSelectOptionInfo[];
+  selectOptionsTruncated: boolean;
+  pseudoContents: string[];
   structuralLocator: string;
 }
 
@@ -186,6 +226,7 @@ interface RawGrabExtractionFound {
   labelledByRefs: RawAriaRefSummary[];
   describedByRefs: RawAriaRefSummary[];
   targetDesc: SensitiveFieldDescriptor;
+  targetPseudoContents: string[];
   ancestors: RawAncestorInfo[];
   attributes: Array<[string, string]>;
   hostChain: RawHostChainItem[];
@@ -195,7 +236,7 @@ interface RawGrabExtractionFound {
   subtreeTruncated: boolean;
   hasOverlappingOpaque: boolean;
   overlapScanTruncated: boolean;
-  overlappingAncestorTexts: string[];
+  overlappingAncestorTexts: RawOverlappingAncestorText[];
   overlappingNodes: RawOverlappingNode[];
   rect: RawRect;
   scrollX: number;
@@ -217,9 +258,14 @@ interface CdpDomNode {
   nodeId?: number;
   backendNodeId?: number;
   nodeType?: number;
+  nodeName?: string;
+  nodeValue?: string;
   shadowRootType?: string;
+  pseudoType?: string;
   children?: CdpDomNode[];
   shadowRoots?: CdpDomNode[];
+  pseudoElements?: CdpDomNode[];
+  contentDocument?: CdpDomNode;
 }
 
 export interface ExecuteGrabElementParams {
@@ -301,29 +347,89 @@ function hasSensitivePaintedAttribute(
   return false;
 }
 
+function hasExplicitSensitiveAttribute(
+  desc: SensitiveFieldDescriptor,
+  guard: BrowserActionGuard,
+): boolean {
+  if (!desc.attributes) return false;
+  for (const attrName of Object.keys(desc.attributes)) {
+    if (guard.isSensitiveAttributeName(attrName)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function hasSensitiveAncestor(
   ancestors: readonly RawAncestorInfo[],
   guard: BrowserActionGuard,
 ): boolean {
+  const selfDesc = ancestors[0]?.desc;
+  const selfTag = (selfDesc?.tagName ?? '').toLowerCase();
+  const selfRole = (selfDesc?.attributes?.role ?? '').toLowerCase();
+  let insideInteractiveControl =
+    INTERACTIVE_TARGET_TAGS.has(selfTag) || INTERACTIVE_TARGET_ROLES.has(selfRole);
+
   for (let i = 1; i < ancestors.length; i += 1) {
     const anc = ancestors[i]!;
     if (anc.isContentEditable && guard.isSensitiveFieldDescriptor(anc.desc)) {
       return true;
     }
     const tag = (anc.desc.tagName ?? '').toLowerCase();
-    if (NON_PROPAGATING_CONTAINER_TAGS.has(tag)) {
+    if (tag === 'html' || tag === 'body') {
       continue;
     }
-    if (anc.desc.attributes) {
-      for (const attrName of Object.keys(anc.desc.attributes)) {
-        if (guard.isSensitiveAttributeName(attrName)) {
-          return true;
-        }
+
+    const explicitAttr = hasExplicitSensitiveAttribute(anc.desc, guard);
+
+    if (PAGE_LANDMARK_TAGS.has(tag)) {
+      if (explicitAttr && !insideInteractiveControl) {
+        return true;
       }
+      continue;
     }
-    if (guard.isSensitiveFieldDescriptor(anc.desc)) {
+
+    if (CONTENT_OR_FORM_CONTAINER_TAGS.has(tag)) {
+      if (insideInteractiveControl) {
+        continue;
+      }
+      if (explicitAttr || guard.isSensitiveFieldDescriptor(anc.desc)) {
+        return true;
+      }
+      continue;
+    }
+
+    if (explicitAttr || guard.isSensitiveFieldDescriptor(anc.desc)) {
       return true;
     }
+
+    const ancRole = (anc.desc.attributes?.role ?? '').toLowerCase();
+    if (
+      tag === 'button' ||
+      tag === 'a' ||
+      tag === 'summary' ||
+      INTERACTIVE_TARGET_ROLES.has(ancRole)
+    ) {
+      insideInteractiveControl = true;
+    }
+  }
+  return false;
+}
+
+function hasSensitivePseudoText(
+  pseudoText: string,
+  guard: BrowserActionGuard,
+  knownSensitiveValues: readonly string[],
+): boolean {
+  if (!pseudoText) return false;
+  if (redactCssStyleUrls(pseudoText, guard, knownSensitiveValues) !== pseudoText) {
+    return true;
+  }
+  if (
+    RELATIVE_URL_WITH_PARAMS_PATTERN.test(pseudoText) &&
+    guard.redactSensitiveUrl(pseudoText) !== pseudoText
+  ) {
+    return true;
   }
   return false;
 }
@@ -524,7 +630,11 @@ function resolveSensitiveNodeMask(
     return false;
   }
 
-  if (node.directTextOverflowsBox || hasNonEnclosedVisibleDescendant(node, node.rect)) {
+  if (
+    node.directTextOverflowsBox ||
+    node.hasEscapingPseudo ||
+    hasNonEnclosedVisibleDescendant(node, node.rect)
+  ) {
     return false;
   }
 
@@ -577,6 +687,15 @@ function collectSafeSubtreeTextAndMasks(
         guard,
         knownSensitiveValues,
       );
+      const pseudoSensitive = node.pseudoContents.some((pt) =>
+        hasSensitivePseudoText(pt, guard, knownSensitiveValues),
+      );
+      if (pseudoSensitive) {
+        redacted = true;
+        if (collectMasks) {
+          hasUnmaskableSensitiveDescendant = true;
+        }
+      }
       if (descSensitive || liveValSensitive || paintedAttrSensitive) {
         redacted = true;
         if (!insideDirectTextMask) {
@@ -711,9 +830,29 @@ function resolveAriaRefsText(
   return { text: finalRedacted.slice(0, maxTextLength), redacted: anyRedacted };
 }
 
+function quadIntersectsClip(
+  quad: readonly number[],
+  scrollX: number,
+  scrollY: number,
+  clip: { left: number; top: number; right: number; bottom: number },
+): boolean {
+  if (quad.length < 8) return false;
+  const xs = [quad[0]!, quad[2]!, quad[4]!, quad[6]!];
+  const ys = [quad[1]!, quad[3]!, quad[5]!, quad[7]!];
+  const minX = Math.min(...xs) + scrollX;
+  const maxX = Math.max(...xs) + scrollX;
+  const minY = Math.min(...ys) + scrollY;
+  const maxY = Math.max(...ys) + scrollY;
+  if (maxX - minX < 0.5 && maxY - minY < 0.5) return false;
+  return minX < clip.right && maxX > clip.left && minY < clip.bottom && maxY > clip.top;
+}
+
 async function hasClosedShadowDomConflict(
   page: Page,
   clip: { left: number; top: number; right: number; bottom: number },
+  scrollX: number,
+  scrollY: number,
+  targetStructuralLocator: string,
 ): Promise<boolean> {
   let cdp: CDPSession | null = null;
   try {
@@ -726,20 +865,33 @@ async function hasClosedShadowDomConflict(
       return true;
     }
 
-    const closedHosts: number[] = [];
+    interface ClosedHostEntry {
+      hostBackendNodeId: number;
+      closedShadowRoots: CdpDomNode[];
+    }
+
+    const closedHosts: ClosedHostEntry[] = [];
     const collectClosedHosts = (node: CdpDomNode): void => {
       if (Array.isArray(node.shadowRoots)) {
-        let hasClosed = false;
+        const closedRoots: CdpDomNode[] = [];
         for (const sr of node.shadowRoots) {
           if (sr.shadowRootType === 'closed') {
-            hasClosed = true;
+            closedRoots.push(sr);
+            // Always recurse into closed shadow roots to discover nested closed shadow hosts
+            collectClosedHosts(sr);
           } else if (sr.shadowRootType === 'open') {
             collectClosedHosts(sr);
           }
         }
-        if (hasClosed && typeof node.backendNodeId === 'number') {
-          closedHosts.push(node.backendNodeId);
+        if (closedRoots.length > 0 && typeof node.backendNodeId === 'number') {
+          closedHosts.push({
+            hostBackendNodeId: node.backendNodeId,
+            closedShadowRoots: closedRoots,
+          });
         }
+      }
+      if (node.contentDocument && (node.nodeName ?? '').toUpperCase() !== 'IFRAME') {
+        collectClosedHosts(node.contentDocument);
       }
       if (Array.isArray(node.children)) {
         for (const child of node.children) {
@@ -753,8 +905,174 @@ async function hasClosedShadowDomConflict(
       return false;
     }
 
-    for (const backendNodeId of closedHosts) {
-      const resolved = (await cdp.send('DOM.resolveNode', { backendNodeId })) as {
+    const isElementDisplayNone = async (backendNodeId: number | undefined): Promise<boolean> => {
+      if (typeof backendNodeId !== 'number') return false;
+      try {
+        const res = (await cdp!.send('DOM.resolveNode', { backendNodeId })) as {
+          object?: { objectId?: string };
+        };
+        const objId = res?.object?.objectId;
+        if (!objId) return false;
+        const evalRes = (await cdp!.send('Runtime.callFunctionOn', {
+          objectId: objId,
+          returnByValue: true,
+          functionDeclaration: `function() {
+            if (!(this instanceof Element)) return false;
+            return window.getComputedStyle(this).display === 'none';
+          }`,
+        })) as { result?: { value?: boolean } };
+        return evalRes?.result?.value === true;
+      } catch {
+        return false;
+      }
+    };
+
+    const visitedSubtreeNodeIds = new Set<number>();
+    let totalVisitedNodes = 0;
+
+    const walkClosedSubtree = async (
+      node: CdpDomNode,
+      hostStrictlyClipped: boolean,
+      parentNodeName: string,
+      hostCounter: { count: number },
+    ): Promise<boolean> => {
+      const upperName = (node.nodeName ?? '').toUpperCase();
+      if (CLOSED_SHADOW_SKIP_NODE_NAMES.has(upperName)) {
+        return false;
+      }
+      if (typeof node.nodeId === 'number') {
+        if (visitedSubtreeNodeIds.has(node.nodeId)) {
+          return false;
+        }
+        visitedSubtreeNodeIds.add(node.nodeId);
+      }
+
+      hostCounter.count += 1;
+      totalVisitedNodes += 1;
+      if (
+        hostCounter.count > MAX_CLOSED_SHADOW_NODES_PER_HOST ||
+        totalVisitedNodes > MAX_CLOSED_SHADOW_TOTAL_NODES
+      ) {
+        return true;
+      }
+
+      if (node.pseudoType) {
+        if (typeof node.nodeId === 'number') {
+          try {
+            const bm = (await cdp!.send('DOM.getBoxModel', { nodeId: node.nodeId })) as {
+              model?: { border?: number[]; content?: number[] };
+            };
+            const quad = bm?.model?.border ?? bm?.model?.content;
+            if (Array.isArray(quad) && quadIntersectsClip(quad, scrollX, scrollY, clip)) {
+              return true;
+            }
+            return false;
+          } catch {
+            return !hostStrictlyClipped;
+          }
+        }
+        return !hostStrictlyClipped;
+      }
+
+      if (node.nodeType === 3) {
+        if (!(node.nodeValue ?? '').trim()) {
+          return false;
+        }
+        if (parentNodeName === 'OPTION' || parentNodeName === 'OPTGROUP') {
+          return false;
+        }
+        if (typeof node.nodeId === 'number') {
+          try {
+            const bm = (await cdp!.send('DOM.getBoxModel', { nodeId: node.nodeId })) as {
+              model?: { border?: number[]; content?: number[] };
+            };
+            const quad = bm?.model?.border ?? bm?.model?.content;
+            if (Array.isArray(quad) && quadIntersectsClip(quad, scrollX, scrollY, clip)) {
+              return true;
+            }
+            return false;
+          } catch {
+            if (parentNodeName === 'SLOT') {
+              return false;
+            }
+            return !hostStrictlyClipped;
+          }
+        }
+        return !hostStrictlyClipped;
+      }
+
+      if (node.nodeType === 1) {
+        if (upperName === 'OPTION' || upperName === 'OPTGROUP') {
+          return false;
+        }
+        let hasLayoutBox = false;
+        if (typeof node.nodeId === 'number') {
+          try {
+            const bm = (await cdp!.send('DOM.getBoxModel', { nodeId: node.nodeId })) as {
+              model?: { border?: number[]; content?: number[] };
+            };
+            hasLayoutBox = true;
+            const quad = bm?.model?.border ?? bm?.model?.content;
+            if (Array.isArray(quad) && quadIntersectsClip(quad, scrollX, scrollY, clip)) {
+              return true;
+            }
+          } catch {
+            if (await isElementDisplayNone(node.backendNodeId)) {
+              return false;
+            }
+          }
+        }
+
+        // Non-intersecting iframe/frame clips its contentDocument strictly to its own box
+        if (
+          (upperName === 'IFRAME' || upperName === 'FRAME') &&
+          hasLayoutBox
+        ) {
+          return false;
+        }
+      }
+
+      if (Array.isArray(node.pseudoElements)) {
+        for (const pseudo of node.pseudoElements) {
+          if (await walkClosedSubtree(pseudo, hostStrictlyClipped, upperName, hostCounter)) {
+            return true;
+          }
+        }
+      }
+
+      if (Array.isArray(node.shadowRoots)) {
+        for (const sr of node.shadowRoots) {
+          if (sr.shadowRootType === 'closed' || sr.shadowRootType === 'open') {
+            if (await walkClosedSubtree(sr, hostStrictlyClipped, upperName, hostCounter)) {
+              return true;
+            }
+          }
+        }
+      }
+
+      if (node.contentDocument) {
+        if (
+          await walkClosedSubtree(node.contentDocument, hostStrictlyClipped, upperName, hostCounter)
+        ) {
+          return true;
+        }
+      }
+
+      if (Array.isArray(node.children)) {
+        for (const child of node.children) {
+          if (await walkClosedSubtree(child, hostStrictlyClipped, upperName, hostCounter)) {
+            return true;
+          }
+        }
+      }
+
+      return false;
+    };
+
+    for (const entry of closedHosts) {
+      const resolved = (await cdp.send('DOM.resolveNode', {
+        backendNodeId: entry.hostBackendNodeId,
+      })) as {
         object?: { objectId?: string };
       };
       const objectId = resolved?.object?.objectId;
@@ -764,17 +1082,84 @@ async function hasClosedShadowDomConflict(
       const boxRes = (await cdp.send('Runtime.callFunctionOn', {
         objectId,
         returnByValue: true,
-        functionDeclaration: `function() {
-          if (!(this instanceof Element)) return { hidden: false, uncheckable: true };
-          const s = window.getComputedStyle(this);
-          if (s.display === 'none') return { hidden: true, uncheckable: false };
-          const r = this.getBoundingClientRect();
-          if (s.display === 'contents' || r.width < 1 || r.height < 1) {
-            return { hidden: false, uncheckable: true };
+        arguments: [{ value: targetStructuralLocator }],
+        functionDeclaration: `function(targetSel) {
+          if (!(this instanceof Element)) {
+            return { hidden: false, uncheckable: true, related: false, strictlyClipped: false };
           }
+          // Check display:none across parentElement and shadowRoot.host boundaries (never treat visibility:hidden as hidden)
+          let p = this;
+          while (p) {
+            if (window.getComputedStyle(p).display === 'none') {
+              return { hidden: true, uncheckable: false, related: false, strictlyClipped: false };
+            }
+            if (p.parentElement) {
+              p = p.parentElement;
+            } else {
+              const rn = p.getRootNode();
+              p = rn instanceof ShadowRoot ? rn.host : null;
+            }
+          }
+          let targetEl = null;
+          if (typeof targetSel === 'string' && targetSel.length > 0) {
+            try {
+              const segs = targetSel.split('>>').map(function(s) { return s.trim(); }).filter(Boolean);
+              let root = document;
+              for (let i = 0; i < segs.length; i += 1) {
+                const m = root.querySelector(segs[i]);
+                if (!m) { targetEl = null; break; }
+                if (i === segs.length - 1) {
+                  targetEl = m;
+                } else if (m.shadowRoot) {
+                  root = m.shadowRoot;
+                } else {
+                  targetEl = null;
+                  break;
+                }
+              }
+            } catch {
+              targetEl = null;
+            }
+          }
+          const isDescendantOrSelf = function(node, anc) {
+            let cur = node;
+            while (cur) {
+              if (cur === anc) return true;
+              if (cur.parentElement) {
+                cur = cur.parentElement;
+              } else {
+                const rn = cur.getRootNode();
+                cur = rn instanceof ShadowRoot ? rn.host : null;
+              }
+            }
+            return false;
+          };
+          if (
+            targetEl &&
+            (this === targetEl ||
+              isDescendantOrSelf(this, targetEl) ||
+              isDescendantOrSelf(targetEl, this))
+          ) {
+            return { hidden: false, uncheckable: false, related: true, strictlyClipped: false };
+          }
+          const s = window.getComputedStyle(this);
+          const r = this.getBoundingClientRect();
+          const containTokens = (s.contain || '').split(/\\s+/);
+          const strictlyClipped =
+            s.display !== 'contents' &&
+            r.width >= 1 &&
+            r.height >= 1 &&
+            (s.overflowX === 'hidden' || s.overflowX === 'clip') &&
+            (s.overflowY === 'hidden' || s.overflowY === 'clip') &&
+            (containTokens.includes('paint') ||
+              containTokens.includes('strict') ||
+              containTokens.includes('content'));
           return {
             hidden: false,
             uncheckable: false,
+            related: false,
+            strictlyClipped,
+            hasBox: s.display !== 'contents' && r.width >= 1 && r.height >= 1,
             left: r.left + window.scrollX,
             top: r.top + window.scrollY,
             right: r.right + window.scrollX,
@@ -786,6 +1171,9 @@ async function hasClosedShadowDomConflict(
           value?: {
             hidden?: boolean;
             uncheckable?: boolean;
+            related?: boolean;
+            strictlyClipped?: boolean;
+            hasBox?: boolean;
             left?: number;
             top?: number;
             right?: number;
@@ -796,8 +1184,9 @@ async function hasClosedShadowDomConflict(
       const v = boxRes?.result?.value;
       if (!v) return true;
       if (v.hidden) continue;
-      if (v.uncheckable) return true;
+      if (v.uncheckable || v.related) return true;
       if (
+        v.hasBox &&
         typeof v.left === 'number' &&
         typeof v.top === 'number' &&
         typeof v.right === 'number' &&
@@ -808,6 +1197,15 @@ async function hasClosedShadowDomConflict(
         v.bottom > clip.top
       ) {
         return true;
+      }
+      if (v.strictlyClipped) {
+        continue;
+      }
+      const hostCounter = { count: 0 };
+      for (const sr of entry.closedShadowRoots) {
+        if (await walkClosedSubtree(sr, false, '#SHADOW-ROOT', hostCounter)) {
+          return true;
+        }
       }
     }
     return false;
@@ -844,7 +1242,15 @@ export async function executeGrabElement(
   const includeInlineDataUri = input.includeInlineDataUri ?? false;
 
   const extracted: RawGrabExtraction = await page.evaluate(
-    ({ modeArg, selectorArg, pointArg, maxNodes, maxOverlapNodes, scanOverlapArg }) => {
+    ({
+      modeArg,
+      selectorArg,
+      pointArg,
+      maxNodes,
+      maxOverlapNodes,
+      maxSelectOptionsArg,
+      scanOverlapArg,
+    }) => {
       const SKIP_TAGS = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE']);
       const OPAQUE_TAG_NAMES = new Set(['IFRAME', 'FRAME', 'OBJECT', 'EMBED', 'CANVAS', 'VIDEO']);
       const FORM_CONTROL_TAGS = new Set(['INPUT', 'TEXTAREA', 'SELECT']);
@@ -892,6 +1298,69 @@ export async function executeGrabElement(
           }
         }
         return false;
+      }
+
+      function parseCssPseudoContent(raw: string): string {
+        const trimmed = raw.trim();
+        if (
+          !trimmed ||
+          trimmed === 'none' ||
+          trimmed === 'normal' ||
+          trimmed === '""' ||
+          trimmed === "''"
+        ) {
+          return '';
+        }
+        const tokens: string[] = [];
+        const tokenPattern =
+          /url\(\s*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^)]*)\s*\)|"((?:\\.|[^"\\])*)"|'((?:\\.|[^'\\])*)'/gi;
+        let m: RegExpExecArray | null = tokenPattern.exec(trimmed);
+        while (m !== null) {
+          if (m[1] !== undefined) {
+            tokens.push(m[1].replace(/\\(.)/g, '$1'));
+          } else if (m[2] !== undefined) {
+            tokens.push(m[2].replace(/\\(.)/g, '$1'));
+          } else {
+            tokens.push(m[0]);
+          }
+          m = tokenPattern.exec(trimmed);
+        }
+        return (tokens.length > 0 ? tokens.join('') : trimmed).trim();
+      }
+
+      function extractElementPseudoInfo(
+        el: Element,
+        elCs: CSSStyleDeclaration,
+        elBox: RawRect,
+      ): { pseudoContents: string[]; hasEscapingPseudo: boolean } {
+        const pseudoContents: string[] = [];
+        let hasEscapingPseudo = false;
+        const clipsBothAxes =
+          elCs.display !== 'contents' &&
+          (elCs.overflowX === 'hidden' || elCs.overflowX === 'clip') &&
+          (elCs.overflowY === 'hidden' || elCs.overflowY === 'clip');
+
+        for (const pseudoName of ['::before', '::after'] as const) {
+          const ps = window.getComputedStyle(el, pseudoName);
+          const parsed = parseCssPseudoContent(ps.content);
+          if (!parsed) continue;
+          if (ps.display === 'none' || ps.visibility === 'hidden' || Number(ps.opacity) === 0) {
+            continue;
+          }
+          pseudoContents.push(parsed);
+          if (
+            ps.position === 'absolute' ||
+            ps.position === 'fixed' ||
+            ps.transform !== 'none' ||
+            elCs.display === 'contents' ||
+            elBox.width < 1 ||
+            elBox.height < 1 ||
+            !clipsBothAxes
+          ) {
+            hasEscapingPseudo = true;
+          }
+        }
+        return { pseudoContents, hasEscapingPseudo };
       }
 
       function getPaintedPlaceholder(el: Element, liveValue: string | null): string | null {
@@ -1222,6 +1691,8 @@ export async function executeGrabElement(
           }
         }
 
+        const pseudoInfo = extractElementPseudoInfo(el, computed, box);
+
         return {
           tagName: tag,
           desc: extractDescriptor(el),
@@ -1232,6 +1703,8 @@ export async function executeGrabElement(
           display: computed.display.toLowerCase(),
           rect: box,
           directTextOverflowsBox: hasDirectTextOverflowingBox(el, computed, box),
+          pseudoContents: pseudoInfo.pseudoContents,
+          hasEscapingPseudo: pseudoInfo.hasEscapingPseudo,
           ownerSelectLocator,
           ownerSelectRect,
           isHiddenByVisibility: !isRoot && computed.visibility === 'hidden',
@@ -1276,6 +1749,8 @@ export async function executeGrabElement(
             display: computed.display.toLowerCase(),
             rect: { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 },
             directTextOverflowsBox: false,
+            pseudoContents: [],
+            hasEscapingPseudo: false,
             ownerSelectLocator: null,
             ownerSelectRect: null,
             isHiddenByVisibility: computed.visibility === 'hidden',
@@ -1464,7 +1939,7 @@ export async function executeGrabElement(
       // Scan non-descendant, non-ancestor visible elements overlapping the target clip rectangle
       let hasOverlappingOpaque = false;
       let overlapScanTruncated = false;
-      const overlappingAncestorTexts: string[] = [];
+      const overlappingAncestorTexts: RawOverlappingAncestorText[] = [];
       const overlappingNodes: RawOverlappingNode[] = [];
 
       const clipLeft = Math.max(0, rect.left + scrollX);
@@ -1491,6 +1966,279 @@ export async function executeGrabElement(
             ancCursor = rn instanceof ShadowRoot ? rn.host : null;
           }
         }
+
+        const collectIntersectingTextNodes = (
+          rootNode: Node,
+          ownerBox: RawRect | null,
+        ): { texts: string[]; overflowsOwnerBox: boolean } => {
+          const texts: string[] = [];
+          let overflowsOwnerBox = false;
+          for (const child of Array.from(rootNode.childNodes)) {
+            if (child.nodeType !== Node.TEXT_NODE) continue;
+            const txt = (child.nodeValue ?? '').replace(/\s+/g, ' ').trim();
+            if (!txt) continue;
+            try {
+              const range = document.createRange();
+              range.selectNodeContents(child);
+              const rawClientRects = Array.from(range.getClientRects());
+              const rects =
+                rawClientRects.length > 0 ? rawClientRects : [range.getBoundingClientRect()];
+              let anyIntersects = false;
+              for (const tr of rects) {
+                if (tr.width < 0.5 || tr.height < 0.5) continue;
+                const tLeft = tr.left + scrollX;
+                const tTop = tr.top + scrollY;
+                const tRight = tr.right + scrollX;
+                const tBottom = tr.bottom + scrollY;
+                if (
+                  tLeft < clipRight &&
+                  tRight > clipLeft &&
+                  tTop < clipBottom &&
+                  tBottom > clipTop
+                ) {
+                  anyIntersects = true;
+                  if (
+                    ownerBox === null ||
+                    ownerBox.width < 1 ||
+                    ownerBox.height < 1 ||
+                    tr.left < ownerBox.left - 2 ||
+                    tr.top < ownerBox.top - 2 ||
+                    tr.right > ownerBox.right + 2 ||
+                    tr.bottom > ownerBox.bottom + 2
+                  ) {
+                    overflowsOwnerBox = true;
+                  }
+                }
+              }
+              if (anyIntersects) {
+                texts.push(txt);
+              }
+            } catch {
+              // Ignore range errors on detached nodes
+            }
+          }
+          return { texts, overflowsOwnerBox };
+        };
+
+        const findContainingBlockRect = (el: Element, elCs: CSSStyleDeclaration, elRect: RawRect): RawRect => {
+          if (
+            elCs.display !== 'contents' &&
+            (elCs.position !== 'static' ||
+              elCs.transform !== 'none' ||
+              elCs.filter !== 'none' ||
+              elCs.contain.includes('layout') ||
+              elCs.contain.includes('paint'))
+          ) {
+            return elRect;
+          }
+          let cur: Element | null = el.parentElement;
+          while (cur) {
+            const pcs = window.getComputedStyle(cur);
+            if (
+              pcs.display !== 'contents' &&
+              (pcs.position !== 'static' ||
+                pcs.transform !== 'none' ||
+                pcs.filter !== 'none' ||
+                pcs.contain.includes('layout') ||
+                pcs.contain.includes('paint'))
+            ) {
+              return snapshotRect(cur);
+            }
+            if (cur.parentElement) {
+              cur = cur.parentElement;
+            } else {
+              const rn = cur.getRootNode();
+              cur = rn instanceof ShadowRoot ? rn.host : null;
+            }
+          }
+          return {
+            left: -scrollX,
+            top: -scrollY,
+            right: docWidth - scrollX,
+            bottom: docHeight - scrollY,
+            width: docWidth,
+            height: docHeight,
+          };
+        };
+
+        const findNearestBoxRect = (el: Element, elCs: CSSStyleDeclaration, elRect: RawRect): RawRect | null => {
+          if (elCs.display !== 'contents') {
+            return elRect;
+          }
+          let cur: Element | null = el.parentElement;
+          while (cur) {
+            const pcs = window.getComputedStyle(cur);
+            if (pcs.display !== 'contents') {
+              return snapshotRect(cur);
+            }
+            if (cur.parentElement) {
+              cur = cur.parentElement;
+            } else {
+              const rn = cur.getRootNode();
+              cur = rn instanceof ShadowRoot ? rn.host : null;
+            }
+          }
+          return null;
+        };
+
+        const extractOverlappingPseudoContents = (
+          el: Element,
+          elRect: RawRect,
+          elCs: CSSStyleDeclaration,
+          elIntersects: boolean,
+        ): string[] => {
+          const results: string[] = [];
+          const clipsBothAxes =
+            elCs.display !== 'contents' &&
+            (elCs.overflowX === 'hidden' || elCs.overflowX === 'clip') &&
+            (elCs.overflowY === 'hidden' || elCs.overflowY === 'clip');
+
+          for (const pseudoName of ['::before', '::after'] as const) {
+            const ps = window.getComputedStyle(el, pseudoName);
+            const parsed = parseCssPseudoContent(ps.content);
+            if (!parsed) continue;
+            if (ps.display === 'none' || ps.visibility === 'hidden' || Number(ps.opacity) === 0) {
+              continue;
+            }
+
+            let couldPaintIntoClip = false;
+            if (elIntersects) {
+              couldPaintIntoClip = true;
+            } else if (ps.transform !== 'none' || elCs.transform !== 'none') {
+              couldPaintIntoClip = true;
+            } else {
+              const fontSize = Math.max(parseFloat(ps.fontSize) || 16, 12);
+              const lineHeight = parseFloat(ps.lineHeight) || fontSize * 1.4;
+              const estW = Math.max(parseFloat(ps.width) || 0, parsed.length * fontSize * 1.1 + 24);
+              const estHFixed = Math.max(parseFloat(ps.height) || 0, lineHeight * 2 + 16);
+
+              const mL = parseFloat(ps.marginLeft) || 0;
+              const mT = parseFloat(ps.marginTop) || 0;
+
+              if (ps.position === 'fixed') {
+                const lVal = ps.left !== 'auto' ? parseFloat(ps.left) : NaN;
+                const rVal = ps.right !== 'auto' ? parseFloat(ps.right) : NaN;
+                const tVal = ps.top !== 'auto' ? parseFloat(ps.top) : NaN;
+                const bVal = ps.bottom !== 'auto' ? parseFloat(ps.bottom) : NaN;
+                const pLeft = !Number.isNaN(lVal)
+                  ? lVal + mL
+                  : !Number.isNaN(rVal)
+                    ? window.innerWidth - rVal - estW + mL
+                    : NaN;
+                const pTop = !Number.isNaN(tVal)
+                  ? tVal + mT
+                  : !Number.isNaN(bVal)
+                    ? window.innerHeight - bVal - estHFixed + mT
+                    : NaN;
+                if (Number.isNaN(pLeft) || Number.isNaN(pTop)) {
+                  couldPaintIntoClip = true;
+                } else {
+                  const pRight =
+                    !Number.isNaN(lVal) && !Number.isNaN(rVal)
+                      ? Math.max(pLeft + estW, window.innerWidth - rVal)
+                      : pLeft + estW;
+                  const pBottom =
+                    !Number.isNaN(tVal) && !Number.isNaN(bVal)
+                      ? Math.max(pTop + estHFixed, window.innerHeight - bVal)
+                      : pTop + estHFixed;
+                  if (
+                    pLeft + scrollX < clipRight &&
+                    pRight + scrollX > clipLeft &&
+                    pTop + scrollY < clipBottom &&
+                    pBottom + scrollY > clipTop
+                  ) {
+                    couldPaintIntoClip = true;
+                  }
+                }
+              } else if (ps.position === 'absolute') {
+                const cb = findContainingBlockRect(el, elCs, elRect);
+                const lVal = ps.left !== 'auto' ? parseFloat(ps.left) : NaN;
+                const rVal = ps.right !== 'auto' ? parseFloat(ps.right) : NaN;
+                const tVal = ps.top !== 'auto' ? parseFloat(ps.top) : NaN;
+                const bVal = ps.bottom !== 'auto' ? parseFloat(ps.bottom) : NaN;
+                const pLeft = !Number.isNaN(lVal)
+                  ? cb.left + lVal + mL
+                  : !Number.isNaN(rVal)
+                    ? cb.right - rVal - estW + mL
+                    : elRect.left + mL;
+                const pTop = !Number.isNaN(tVal)
+                  ? cb.top + tVal + mT
+                  : !Number.isNaN(bVal)
+                    ? cb.bottom - bVal - estHFixed + mT
+                    : elRect.top + mT;
+                const pRight =
+                  !Number.isNaN(lVal) && !Number.isNaN(rVal)
+                    ? Math.max(pLeft + estW, cb.right - rVal)
+                    : pLeft + estW;
+                const pBottom =
+                  !Number.isNaN(tVal) && !Number.isNaN(bVal)
+                    ? Math.max(pTop + estHFixed, cb.bottom - bVal)
+                    : pTop + estHFixed;
+                if (
+                  pLeft + scrollX < clipRight &&
+                  pRight + scrollX > clipLeft &&
+                  pTop + scrollY < clipBottom &&
+                  pBottom + scrollY > clipTop
+                ) {
+                  couldPaintIntoClip = true;
+                }
+              } else if (!clipsBothAxes) {
+                const anchor = findNearestBoxRect(el, elCs, elRect);
+                if (!anchor) {
+                  couldPaintIntoClip = true;
+                } else {
+                  const relDx =
+                    (ps.position === 'relative' ? parseFloat(ps.left) || 0 : 0) +
+                    (parseFloat(ps.marginLeft) || 0);
+                  const relDy =
+                    (ps.position === 'relative' ? parseFloat(ps.top) || 0 : 0) +
+                    (parseFloat(ps.marginTop) || 0);
+                  const canOverflowX =
+                    elCs.display === 'contents' ||
+                    (elCs.overflowX !== 'hidden' && elCs.overflowX !== 'clip');
+                  const canOverflowY =
+                    elCs.display === 'contents' ||
+                    (elCs.overflowY !== 'hidden' && elCs.overflowY !== 'clip');
+                  const estLines =
+                    ps.whiteSpace === 'nowrap' || ps.whiteSpace === 'pre'
+                      ? 1
+                      : Math.max(
+                          1,
+                          Math.min(
+                            4,
+                            Math.ceil(
+                              (parsed.length * fontSize * 0.75) /
+                                Math.max(anchor.width, fontSize * 8),
+                            ),
+                          ),
+                        );
+                  const estFlowH = Math.max(parseFloat(ps.height) || 0, estLines * lineHeight + 8);
+                  const pLeft = anchor.left + Math.min(0, relDx);
+                  const pRight =
+                    (canOverflowX ? Math.max(anchor.right, anchor.left + estW) : anchor.right) +
+                    Math.max(0, relDx);
+                  const pTop = anchor.top + Math.min(0, relDy);
+                  const pBottom =
+                    (canOverflowY ? Math.max(anchor.bottom, anchor.top + estFlowH) : anchor.bottom) +
+                    Math.max(0, relDy);
+                  if (
+                    pLeft + scrollX < clipRight &&
+                    pRight + scrollX > clipLeft &&
+                    pTop + scrollY < clipBottom &&
+                    pBottom + scrollY > clipTop
+                  ) {
+                    couldPaintIntoClip = true;
+                  }
+                }
+              }
+            }
+
+            if (couldPaintIntoClip) {
+              results.push(parsed);
+            }
+          }
+          return results;
+        };
 
         const hasEscapingVisibleDescendant = (rootEl: Element, outerBox: RawRect): boolean => {
           let subChecked = 0;
@@ -1539,32 +2287,44 @@ export async function executeGrabElement(
           }
 
           if (targetAncestorSet.has(el)) {
-            // Do not flag ancestor shells themselves, but check bare text nodes on ancestors that paint into clip
-            if (cs.visibility !== 'hidden' && Number(cs.opacity) !== 0) {
-              for (const child of Array.from(el.childNodes)) {
-                if (child.nodeType !== Node.TEXT_NODE) continue;
-                const txt = (child.nodeValue ?? '').replace(/\s+/g, ' ').trim();
-                if (!txt) continue;
-                try {
-                  const range = document.createRange();
-                  range.selectNodeContents(child);
-                  const tr = range.getBoundingClientRect();
-                  const tLeft = tr.left + scrollX;
-                  const tTop = tr.top + scrollY;
-                  const tRight = tr.right + scrollX;
-                  const tBottom = tr.bottom + scrollY;
-                  if (
-                    tr.width >= 1 &&
-                    tr.height >= 1 &&
-                    tLeft < clipRight &&
-                    tRight > clipLeft &&
-                    tTop < clipBottom &&
-                    tBottom > clipTop
-                  ) {
-                    overlappingAncestorTexts.push(txt);
+            // Do not flag ancestor shells themselves, but check bare text nodes on ancestors,
+            // open shadowRoot direct text nodes, and ancestor ::before/::after pseudo-elements.
+            if (Number(cs.opacity) !== 0) {
+              const ancEntries: Array<{ text: string; source: 'text' | 'shadowText' | 'pseudo' }> = [];
+              if (cs.visibility !== 'hidden') {
+                const elTextRes = collectIntersectingTextNodes(el, null);
+                for (const txt of elTextRes.texts) {
+                  ancEntries.push({ text: txt, source: 'text' });
+                }
+                if (el.shadowRoot) {
+                  const srTextRes = collectIntersectingTextNodes(el.shadowRoot, null);
+                  for (const txt of srTextRes.texts) {
+                    ancEntries.push({ text: txt, source: 'shadowText' });
                   }
-                } catch {
-                  // Ignore range errors
+                }
+              }
+              const ancRect = snapshotRect(el);
+              const ancIntersects =
+                ancRect.width >= 1 &&
+                ancRect.height >= 1 &&
+                ancRect.left + scrollX < clipRight &&
+                ancRect.right + scrollX > clipLeft &&
+                ancRect.top + scrollY < clipBottom &&
+                ancRect.bottom + scrollY > clipTop;
+              const ancPseudos = extractOverlappingPseudoContents(el, ancRect, cs, ancIntersects);
+              for (const txt of ancPseudos) {
+                ancEntries.push({ text: txt, source: 'pseudo' });
+              }
+              if (ancEntries.length > 0) {
+                const ancDesc = extractDescriptor(el);
+                const ancChain = collectAncestors(el);
+                for (const item of ancEntries) {
+                  overlappingAncestorTexts.push({
+                    text: item.text,
+                    source: item.source,
+                    desc: ancDesc,
+                    ancestors: ancChain,
+                  });
                 }
               }
             }
@@ -1601,42 +2361,108 @@ export async function executeGrabElement(
             return;
           }
 
-          if (intersects && cs.visibility !== 'hidden' && Number(cs.opacity) !== 0) {
-            const ovTag = el.tagName.toLowerCase();
-            const ovLiveVal = FORM_CONTROL_TAGS.has(el.tagName)
-              ? ((el as HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement).value ?? '')
-              : null;
-            const ovDirectText = Array.from(el.childNodes)
-              .filter((n) => n.nodeType === Node.TEXT_NODE)
-              .map((n) => n.nodeValue ?? '')
-              .join(' ')
-              .replace(/\s+/g, ' ')
-              .trim();
-            let ovOwnerSelectLocator: string | null = null;
-            let ovOwnerSelectRect: RawRect | null = null;
-            if (ovTag === 'option' || ovTag === 'optgroup') {
-              const sel = el.closest('select');
-              if (sel) {
-                ovOwnerSelectLocator = buildFullStructuralLocator(sel);
-                ovOwnerSelectRect = snapshotRect(sel);
+          if (Number(cs.opacity) !== 0) {
+            const isOwnVisible = cs.visibility !== 'hidden';
+            const ovDisplay = cs.display.toLowerCase();
+            const clipsBothAxes =
+              ovDisplay !== 'contents' &&
+              (cs.overflowX === 'hidden' || cs.overflowX === 'clip') &&
+              (cs.overflowY === 'hidden' || cs.overflowY === 'clip');
+
+            // Collect direct text nodes intersecting clip regardless of whether el's own box intersects
+            // (covers overflowing neighbors, height:0, display:contents, and tiny boxes).
+            const directTextRes =
+              isOwnVisible && (intersects || !clipsBothAxes)
+                ? collectIntersectingTextNodes(el, intersects ? r : null)
+                : { texts: [] as string[], overflowsOwnerBox: false };
+
+            // Collect open shadowRoot direct text nodes (previously missed because walkOverlap only visited .children).
+            const shadowTextRes =
+              isOwnVisible && el.shadowRoot
+                ? collectIntersectingTextNodes(el.shadowRoot, null)
+                : { texts: [] as string[], overflowsOwnerBox: false };
+
+            // ::before / ::after can override visibility:visible even on a visibility:hidden element
+            const pseudoContents = extractOverlappingPseudoContents(el, r, cs, intersects);
+
+            const hasUnboxedTextHit =
+              directTextRes.texts.length > 0 || shadowTextRes.texts.length > 0;
+
+            if ((isOwnVisible && intersects) || hasUnboxedTextHit || pseudoContents.length > 0) {
+              const ovTag = el.tagName.toLowerCase();
+              const ovLiveVal =
+                isOwnVisible && intersects && FORM_CONTROL_TAGS.has(el.tagName)
+                  ? ((el as HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement).value ?? '')
+                  : null;
+              const ovDirectText = isOwnVisible
+                ? intersects
+                  ? Array.from(el.childNodes)
+                      .filter((n) => n.nodeType === Node.TEXT_NODE)
+                      .map((n) => n.nodeValue ?? '')
+                      .join(' ')
+                      .replace(/\s+/g, ' ')
+                      .trim()
+                  : directTextRes.texts.join(' ').replace(/\s+/g, ' ').trim()
+                : '';
+              const ovShadowDirectText = shadowTextRes.texts
+                .join(' ')
+                .replace(/\s+/g, ' ')
+                .trim();
+
+              const selectOptions: RawSelectOptionInfo[] = [];
+              let selectOptionsTruncated = false;
+              if (isOwnVisible && intersects && el.tagName === 'SELECT') {
+                const optNodes = Array.from(el.querySelectorAll('option, optgroup'));
+                if (optNodes.length > maxSelectOptionsArg) {
+                  selectOptionsTruncated = true;
+                }
+                for (const opt of optNodes.slice(0, maxSelectOptionsArg)) {
+                  const optText = [
+                    opt.textContent ?? '',
+                    opt.getAttribute('label') ?? '',
+                    opt.getAttribute('value') ?? '',
+                  ]
+                    .join(' ')
+                    .replace(/\s+/g, ' ')
+                    .trim();
+                  selectOptions.push({
+                    desc: extractDescriptor(opt),
+                    text: optText,
+                  });
+                }
               }
+
+              const directTextOverflowsBox =
+                !isOwnVisible ||
+                !intersects ||
+                r.width < 1 ||
+                r.height < 1 ||
+                ovDisplay === 'contents' ||
+                shadowTextRes.texts.length > 0 ||
+                (!clipsBothAxes &&
+                  (directTextRes.overflowsOwnerBox || hasDirectTextOverflowingBox(el, cs, r)));
+
+              overlappingNodes.push({
+                tagName: ovTag,
+                desc: extractDescriptor(el),
+                ancestors: collectAncestors(el),
+                display: ovDisplay,
+                rect: r,
+                boxIntersectsClip: isOwnVisible && intersects,
+                directTextOverflowsBox,
+                hasNonEnclosedVisibleDescendant:
+                  isOwnVisible && intersects ? hasEscapingVisibleDescendant(el, r) : false,
+                liveValue: ovLiveVal,
+                paintedPlaceholder: isOwnVisible && intersects ? getPaintedPlaceholder(el, ovLiveVal) : null,
+                paintedAlt: isOwnVisible && intersects ? getPaintedAlt(el) : null,
+                directText: ovDirectText,
+                shadowDirectText: ovShadowDirectText,
+                selectOptions,
+                selectOptionsTruncated,
+                pseudoContents,
+                structuralLocator: buildFullStructuralLocator(el),
+              });
             }
-            overlappingNodes.push({
-              tagName: ovTag,
-              desc: extractDescriptor(el),
-              ancestors: collectAncestors(el),
-              display: cs.display.toLowerCase(),
-              rect: r,
-              directTextOverflowsBox: hasDirectTextOverflowingBox(el, cs, r),
-              hasNonEnclosedVisibleDescendant: hasEscapingVisibleDescendant(el, r),
-              ownerSelectLocator: ovOwnerSelectLocator,
-              ownerSelectRect: ovOwnerSelectRect,
-              liveValue: ovLiveVal,
-              paintedPlaceholder: getPaintedPlaceholder(el, ovLiveVal),
-              paintedAlt: getPaintedAlt(el),
-              directText: ovDirectText,
-              structuralLocator: buildFullStructuralLocator(el),
-            });
           }
 
           // Recurse into children even if parent didn't intersect (display:contents / position:absolute / overflow)
@@ -1678,6 +2504,7 @@ export async function executeGrabElement(
         labelledByRefs,
         describedByRefs,
         targetDesc: extractDescriptor(target),
+        targetPseudoContents: subtree.pseudoContents,
         ancestors: collectAncestors(target),
         attributes,
         hostChain,
@@ -1702,6 +2529,7 @@ export async function executeGrabElement(
       pointArg: input.point,
       maxNodes: MAX_SUBTREE_NODES,
       maxOverlapNodes: MAX_OVERLAP_SCAN_NODES,
+      maxSelectOptionsArg: MAX_SELECT_OPTIONS_SCAN,
       scanOverlapArg: includeScreenshot,
     },
   );
@@ -1738,13 +2566,17 @@ export async function executeGrabElement(
     guard,
     knownSensitiveValues,
   );
+  const targetPseudoHasSecret = extracted.targetPseudoContents.some((pt) =>
+    hasSensitivePseudoText(pt, guard, knownSensitiveValues),
+  );
 
   const targetIsSensitive =
     descriptorSensitive ||
     sensitiveAncestor ||
     directTextHasSecret ||
     liveValueHasSecret ||
-    paintedAttrHasSecret;
+    paintedAttrHasSecret ||
+    targetPseudoHasSecret;
 
   let anyRedacted = targetIsSensitive;
 
@@ -1915,19 +2747,58 @@ export async function executeGrabElement(
   };
 
   if (includeScreenshot && !targetIsSensitive) {
-    for (const ancText of extracted.overlappingAncestorTexts) {
-      if (guard.redactSensitiveText(ancText, knownSensitiveValues) !== ancText) {
+    const nonSensitiveOverlapTexts: string[] = [];
+
+    for (const ancEntry of extracted.overlappingAncestorTexts) {
+      const ancTag = (ancEntry.desc.tagName ?? '').toLowerCase();
+      const canFlagAncByDescriptor =
+        ancTag !== 'html' &&
+        ancTag !== 'body' &&
+        !FORM_SHELL_TAGS.has(ancTag) &&
+        !(
+          ancEntry.source === 'pseudo' &&
+          (PAGE_LANDMARK_TAGS.has(ancTag) || CONTENT_OR_FORM_CONTAINER_TAGS.has(ancTag))
+        );
+      const ancTextSensitive =
+        hasSensitivePseudoText(ancEntry.text, guard, knownSensitiveValues) ||
+        (canFlagAncByDescriptor &&
+          (hasExplicitSensitiveAttribute(ancEntry.desc, guard) ||
+            guard.isSensitiveFieldDescriptor(ancEntry.desc)));
+      if (ancTextSensitive) {
         hasUnmaskableOverlapSecret = true;
         anyRedacted = true;
         break;
       }
+      if (ancEntry.text) {
+        nonSensitiveOverlapTexts.push(ancEntry.text);
+      }
     }
 
-    const nonSensitiveOverlapTexts: string[] = [];
     for (const ov of extracted.overlappingNodes) {
+      const ovDescSensitive =
+        guard.isSensitiveFieldDescriptor(ov.desc) || hasSensitiveAncestor(ov.ancestors, guard);
+      const ovSelectOptionSensitive =
+        ov.selectOptionsTruncated ||
+        ov.selectOptions.some(
+          (opt) =>
+            guard.isSensitiveFieldDescriptor(opt.desc) ||
+            (opt.text.length > 0 &&
+              guard.redactSensitiveText(opt.text, knownSensitiveValues) !== opt.text),
+        );
+      const ovPseudoSensitive =
+        ov.pseudoContents.some((pt) => hasSensitivePseudoText(pt, guard, knownSensitiveValues)) ||
+        (ovDescSensitive && ov.pseudoContents.length > 0);
+      const ovShadowTextSensitive =
+        ov.shadowDirectText.length > 0 &&
+        (ovDescSensitive ||
+          guard.redactSensitiveText(ov.shadowDirectText, knownSensitiveValues) !==
+            ov.shadowDirectText);
+      const ovDirectTextSensitive =
+        ov.directText.length > 0 &&
+        guard.redactSensitiveText(ov.directText, knownSensitiveValues) !== ov.directText;
+
       const ovSensitive =
-        guard.isSensitiveFieldDescriptor(ov.desc) ||
-        hasSensitiveAncestor(ov.ancestors, guard) ||
+        ovDescSensitive ||
         (ov.liveValue !== null &&
           ov.liveValue.length > 0 &&
           guard.redactSensitiveText(ov.liveValue, knownSensitiveValues) !== ov.liveValue) ||
@@ -1937,31 +2808,30 @@ export async function executeGrabElement(
           guard,
           knownSensitiveValues,
         ) ||
-        (ov.directText.length > 0 &&
-          guard.redactSensitiveText(ov.directText, knownSensitiveValues) !== ov.directText);
+        ovDirectTextSensitive ||
+        ovShadowTextSensitive ||
+        ovSelectOptionSensitive ||
+        ovPseudoSensitive;
 
       if (!ovSensitive) {
         if (ov.directText) nonSensitiveOverlapTexts.push(ov.directText);
+        if (ov.shadowDirectText) nonSensitiveOverlapTexts.push(ov.shadowDirectText);
+        for (const pt of ov.pseudoContents) {
+          if (pt) nonSensitiveOverlapTexts.push(pt);
+        }
         continue;
       }
 
       anyRedacted = true;
-      if (ov.tagName === 'option' || ov.tagName === 'optgroup') {
-        if (
-          ov.ownerSelectLocator &&
-          ov.ownerSelectRect &&
-          ov.ownerSelectRect.width >= 1 &&
-          ov.ownerSelectRect.height >= 1
-        ) {
-          addOverlapMask(ov.ownerSelectLocator);
-        } else {
-          hasUnmaskableOverlapSecret = true;
-        }
-      } else if (
+      if (
+        !ov.boxIntersectsClip ||
         ov.display === 'contents' ||
         ov.rect.width < 1 ||
         ov.rect.height < 1 ||
         ov.directTextOverflowsBox ||
+        ov.shadowDirectText.length > 0 ||
+        ov.pseudoContents.length > 0 ||
+        ov.selectOptionsTruncated ||
         ov.hasNonEnclosedVisibleDescendant ||
         !ov.structuralLocator
       ) {
@@ -1971,9 +2841,13 @@ export async function executeGrabElement(
       }
     }
 
-    if (nonSensitiveOverlapTexts.length > 1) {
-      const joinedOv = nonSensitiveOverlapTexts.join('');
-      if (guard.redactSensitiveText(joinedOv, knownSensitiveValues) !== joinedOv) {
+    if (!hasUnmaskableOverlapSecret && nonSensitiveOverlapTexts.length > 1) {
+      const joinedTight = nonSensitiveOverlapTexts.join('');
+      const joinedSpace = nonSensitiveOverlapTexts.join(' ');
+      if (
+        guard.redactSensitiveText(joinedTight, knownSensitiveValues) !== joinedTight ||
+        guard.redactSensitiveText(joinedSpace, knownSensitiveValues) !== joinedSpace
+      ) {
         hasUnmaskableOverlapSecret = true;
         anyRedacted = true;
       }
@@ -2021,12 +2895,18 @@ export async function executeGrabElement(
     if (clipWidth < 1 || clipHeight < 1) {
       screenshotSuppressedReason = 'ELEMENT_OUT_OF_VIEWPORT';
     } else if (
-      await hasClosedShadowDomConflict(page, {
-        left: clipLeft,
-        top: clipTop,
-        right: clipRight,
-        bottom: clipBottom,
-      })
+      await hasClosedShadowDomConflict(
+        page,
+        {
+          left: clipLeft,
+          top: clipTop,
+          right: clipRight,
+          bottom: clipBottom,
+        },
+        extracted.scrollX,
+        extracted.scrollY,
+        extracted.subtree.structuralLocator,
+      )
     ) {
       screenshotSuppressedReason = 'SENSITIVE_DESCENDANT_UNMASKABLE';
     } else {
