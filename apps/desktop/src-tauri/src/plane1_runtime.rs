@@ -95,16 +95,10 @@ struct RuntimeManagerInner {
     runtime_instance_id: u64,
     next_probe_seq: u64,
     latest_completed_probe_seq: u64,
-    /// R5-01 (Bugbot #5109642343): Probes issued prior to `min_valid_probe_seq` (e.g. from an older
-    /// session generation on the same URL) MUST NEVER clear `active` or increment `runtime_instance_id`.
     min_valid_probe_seq: u64,
-    /// R5-01: Latest session generation that entered handshake; prevents older failed handshakes
-    /// from locking a newer generation's healthy runtime.
     active_handshake_session_generation: u64,
-    /// R5-03 (Bugbot #5109642348): Monotonic external attach ticket sequence for bidirectional CAS.
     next_attach_seq: u64,
     latest_attach_seq: u64,
-    /// R5-03: Permanently set on `APP_EXITING` so late in-flight probes can never re-publish runtime.
     shutting_down: bool,
 }
 
@@ -150,45 +144,41 @@ impl Plane1RuntimeManager {
         }
     }
 
-    fn ensure_runtime_accepting_mutations(
+    /// Checks shutdown, session lock, and superseded handshake generation under `self.state.lock()`.
+    fn check_runtime_mutation_guard(
         &self,
         inner: &RuntimeManagerInner,
+        session_generation: u64,
+        stale_code: &'static str,
     ) -> Result<(), SecurityError> {
         if inner.shutting_down {
-            return Err(SecurityError::new(
-                "SESSION_REVOKED_OR_LOCKED",
-                "Desktop runtime is shutting down",
-            ));
+            return Err(SecurityError::new("SESSION_REVOKED_OR_LOCKED", "Desktop runtime is shutting down"));
         }
-        self.assert_session_unlocked()
+        self.assert_session_unlocked()?;
+        if session_generation > 0 && session_generation < inner.active_handshake_session_generation {
+            return Err(SecurityError::new(stale_code, "Session generation superseded by newer handshake"));
+        }
+        Ok(())
     }
 
-    /// Locks the runtime fail-closed (optionally scoped to `expected_handshake_gen` so stale
-    /// failed handshakes never kill a newer generation's healthy runtime).
-    /// Lock order invariant: ALWAYS `self.state` -> `self.session_lock_reason`.
+    /// Locks runtime fail-closed (optionally scoped to `expected_handshake_gen`). Lock order: `state -> session_lock_reason`.
     fn lock_session_fail_closed_inner(&self, expected_handshake_gen: Option<u64>, reason: String) {
         let is_exiting = reason == "APP_EXITING";
-        let taken_child = {
-            if let Ok(mut inner) = self.state.lock() {
-                if let Some(exp_gen) = expected_handshake_gen {
-                    if inner.active_handshake_session_generation > exp_gen {
-                        return;
-                    }
-                }
-                if is_exiting {
-                    inner.shutting_down = true;
-                }
-                if let Ok(mut lock_guard) = self.session_lock_reason.lock() {
-                    if lock_guard.as_deref() != Some("APP_EXITING") {
-                        *lock_guard = Some(reason);
-                    }
-                }
-                inner.advance_instance_and_invalidate_probes();
-                inner.active.take().and_then(|mut a| a.child.take())
-            } else {
-                None
+        let taken_child = self.state.lock().ok().and_then(|mut inner| {
+            if expected_handshake_gen.is_some_and(|g| inner.active_handshake_session_generation > g) {
+                return None;
             }
-        };
+            if is_exiting {
+                inner.shutting_down = true;
+            }
+            if let Ok(mut lock_guard) = self.session_lock_reason.lock() {
+                if lock_guard.as_deref() != Some("APP_EXITING") {
+                    *lock_guard = Some(reason);
+                }
+            }
+            inner.advance_instance_and_invalidate_probes();
+            inner.active.take().and_then(|mut a| a.child.take())
+        });
         if let Some(mut child) = taken_child {
             kill_and_wait_child(&mut child);
         }
@@ -198,33 +188,24 @@ impl Plane1RuntimeManager {
         self.lock_session_fail_closed_inner(None, reason.into());
     }
 
-    pub(crate) fn lock_session_fail_closed_for_generation(
-        &self,
-        expected_handshake_gen: u64,
-        reason: impl Into<String>,
-    ) {
-        self.lock_session_fail_closed_inner(Some(expected_handshake_gen), reason.into());
+    pub(crate) fn lock_session_fail_closed_for_generation(&self, expected_gen: u64, reason: impl Into<String>) {
+        self.lock_session_fail_closed_inner(Some(expected_gen), reason.into());
     }
 
-    /// R5-01 (Bugbot #5109642343): Advances `min_valid_probe_seq` past prior probes & records `session_gen`.
     pub(crate) fn begin_session_handshake(&self, session_gen: u64) {
         if let Ok(mut inner) = self.state.lock() {
             inner.next_probe_seq = inner.next_probe_seq.saturating_add(1);
             inner.min_valid_probe_seq = inner.next_probe_seq;
-            if session_gen > inner.active_handshake_session_generation {
-                inner.active_handshake_session_generation = session_gen;
-            }
+            inner.active_handshake_session_generation = inner.active_handshake_session_generation.max(session_gen);
         }
     }
 
-    /// Controlled unlock callable ONLY by `DesktopSessionCoordinator`; permanently blocked after `APP_EXITING`.
     pub(crate) fn unlock_for_new_session(&self) {
         if let Ok(inner) = self.state.lock() {
-            if inner.shutting_down {
-                return;
-            }
-            if let Ok(mut lock_guard) = self.session_lock_reason.lock() {
-                *lock_guard = None;
+            if !inner.shutting_down {
+                if let Ok(mut lock_guard) = self.session_lock_reason.lock() {
+                    *lock_guard = None;
+                }
             }
         }
     }
@@ -288,6 +269,7 @@ impl Plane1RuntimeManager {
             let mut inner = self.state.lock().map_err(|_| {
                 SecurityError::new("RUNTIME_LOCK_POISONED", "Plane 1 runtime state lock poisoned")
             })?;
+            self.check_runtime_mutation_guard(&inner, session_generation, "STALE_RUNTIME_PROBE")?;
 
             if let Some(active) = inner.active.as_mut() {
                 if let Some(child) = active.child.as_mut() {
@@ -335,8 +317,8 @@ impl Plane1RuntimeManager {
                 SecurityError::new("RUNTIME_LOCK_POISONED", "Plane 1 runtime state lock poisoned")
             })?;
 
-            // If session was locked or app began exiting while probing, fail closed without mutating state
-            self.ensure_runtime_accepting_mutations(&inner)?;
+            // Fail closed if locked, exiting, or superseded while probing
+            self.check_runtime_mutation_guard(&inner, session_generation, "STALE_RUNTIME_PROBE")?;
 
             // Case 1: Runtime instance was replaced, cleared, or restarted while this probe was in flight!
             if inner.runtime_instance_id != probed_instance_id {
@@ -423,7 +405,7 @@ impl Plane1RuntimeManager {
         let mut inner = self.state.lock().map_err(|_| {
             SecurityError::new("RUNTIME_LOCK_POISONED", "Plane 1 runtime state lock poisoned")
         })?;
-        self.ensure_runtime_accepting_mutations(&inner)?;
+        self.check_runtime_mutation_guard(&inner, session_generation, "STALE_RUNTIME_PROBE")?;
         let spawned = spawn_managed_plane1_server(data_dir)?;
         let view = build_sanitized_session_view(
             &spawned,
@@ -506,7 +488,7 @@ impl Plane1RuntimeManager {
             let mut inner = self.state.lock().map_err(|_| {
                 SecurityError::new("RUNTIME_LOCK_POISONED", "Plane 1 runtime state lock poisoned")
             })?;
-            self.ensure_runtime_accepting_mutations(&inner)?;
+            self.check_runtime_mutation_guard(&inner, session_generation, "STALE_RUNTIME_ATTACH")?;
             inner.next_attach_seq = inner.next_attach_seq.saturating_add(1);
             let seq = inner.next_attach_seq;
             inner.latest_attach_seq = seq;
@@ -519,7 +501,13 @@ impl Plane1RuntimeManager {
             Ok(snapshot) => snapshot,
             Err(err) => {
                 if let Ok(mut inner) = self.state.lock() {
-                    if self.ensure_runtime_accepting_mutations(&inner).is_ok()
+                    if self
+                        .check_runtime_mutation_guard(
+                            &inner,
+                            session_generation,
+                            "STALE_RUNTIME_ATTACH",
+                        )
+                        .is_ok()
                         && inner.runtime_instance_id == instance_before
                         && my_attach_seq >= inner.latest_attach_seq
                     {
@@ -534,7 +522,7 @@ impl Plane1RuntimeManager {
         let mut inner = self.state.lock().map_err(|_| {
             SecurityError::new("RUNTIME_LOCK_POISONED", "Plane 1 runtime state lock poisoned")
         })?;
-        self.ensure_runtime_accepting_mutations(&inner)?;
+        self.check_runtime_mutation_guard(&inner, session_generation, "STALE_RUNTIME_ATTACH")?;
         if inner.runtime_instance_id != instance_before || my_attach_seq < inner.latest_attach_seq {
             return Err(SecurityError::new(
                 "STALE_RUNTIME_ATTACH",
@@ -2212,5 +2200,71 @@ mod tests {
             prod_src.contains("getrandom::fill"),
             "E-R5-07 violation: production code must call getrandom::fill"
         );
+    }
+
+    #[test]
+    fn test_r1_p1_01_superseded_session_generation_rejected_across_lock_window() {
+        let ok_body = r#"{"ok":true,"executionMode":"byos_internal_self_use"}"#;
+        let ok_resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            ok_body.len(),
+            ok_body
+        );
+        let err_503 =
+            "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: 12\r\nConnection: close\r\n\r\n{\"ok\":false}"
+                .to_string();
+        let (port_ok, _rx_ok, srv_ok) = spawn_scripted_http_server(vec![ok_resp.clone()]);
+        let (port_503, rx_503, srv_503) = spawn_scripted_http_server(vec![err_503]);
+
+        let mgr = Plane1RuntimeManager::new();
+        let url_ok = format!("http://127.0.0.1:{}", port_ok);
+        let tok_ok = "p1tok_r1_p1_01_ok_0000000000000000000";
+        mgr.ensure_external_started_with_timeout(
+            &url_ok,
+            tok_ok,
+            Some("p1hcsec_r1_p1_01_ok_111111111111111111"),
+            Duration::from_secs(2),
+        )
+        .expect("attach healthy runtime");
+        let inst_before = mgr.state.lock().expect("lock").runtime_instance_id;
+
+        // Newer handshake generation 2 starts!
+        mgr.begin_session_handshake(2);
+
+        // 1. Stale generation 1 calling ensure_started_with_auth_summary AFTER begin_session_handshake(2)
+        //    must be rejected immediately with STALE_RUNTIME_PROBE without touching inner.active or runtime_instance_id!
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let stale_probe = mgr
+            .ensure_started_with_auth_summary(tmp.path(), None, true, 1)
+            .expect_err("stale gen 1 probe must be rejected");
+        assert_eq!(stale_probe.code, "STALE_RUNTIME_PROBE");
+        assert_eq!(mgr.state.lock().expect("lock").runtime_instance_id, inst_before);
+        assert_eq!(mgr.active_credentials(None).expect("active intact").api_base_url, url_ok);
+
+        // 2. Stale generation 1 calling ensure_external_started_with_auth_summary against a 503 endpoint
+        //    must be rejected BEFORE issuing HTTP probe with STALE_RUNTIME_ATTACH without clearing active!
+        let stale_attach = mgr
+            .ensure_external_started_with_auth_summary(
+                &format!("http://127.0.0.1:{}", port_503),
+                "p1tok_r1_p1_01_bad_000000000000000000",
+                Some("p1hcsec_r1_p1_01_bad_22222222222222222"),
+                Duration::from_secs(1),
+                None,
+                true,
+                1,
+            )
+            .expect_err("stale gen 1 external attach must be rejected");
+        assert_eq!(stale_attach.code, "STALE_RUNTIME_ATTACH");
+        assert_eq!(mgr.state.lock().expect("lock").runtime_instance_id, inst_before);
+        assert_eq!(mgr.active_credentials(None).expect("active still intact").api_base_url, url_ok);
+        assert!(
+            rx_503.try_recv().is_err(),
+            "stale gen 1 attach must not even probe the 503 endpoint"
+        );
+
+        // Unblock scripted 503 server cleanly by connecting once
+        let _ = TcpStream::connect(("127.0.0.1", port_503));
+        srv_ok.join().expect("join srv_ok");
+        srv_503.join().expect("join srv_503");
     }
 }

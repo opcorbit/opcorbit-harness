@@ -81,6 +81,10 @@ struct HostSessionSnapshot {
     /// R3-P1-12: Tracks an in-progress startup auto-auth boot so overlapping get_session_state calls
     /// never misclassify this boot's Dirty marker as a prior crash!
     startup_in_progress_generation: Option<u64>,
+    /// R1 Grok P1-01 / Bugbot #5110604752 & #5110604762: Sticky monotonic exit flag (never cleared).
+    app_exiting: bool,
+    /// R1 Grok P1-01: Count of in-flight native revokes between session freeze and durable lock + wipe.
+    revoke_in_progress_count: usize,
 }
 
 impl Default for HostSessionSnapshot {
@@ -97,6 +101,20 @@ impl Default for HostSessionSnapshot {
             startup_lock_error: None,
             sign_in_in_progress: None,
             startup_in_progress_generation: None,
+            app_exiting: false,
+            revoke_in_progress_count: 0,
+        }
+    }
+}
+
+struct RevokeInProgressGuard<'a> {
+    session: &'a Mutex<HostSessionSnapshot>,
+}
+
+impl Drop for RevokeInProgressGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.session.lock() {
+            guard.revoke_in_progress_count = guard.revoke_in_progress_count.saturating_sub(1);
         }
     }
 }
@@ -105,10 +123,7 @@ impl Default for HostSessionSnapshot {
 /// - Owns the single shared partitioned `DesktopAuthStateStore`, `Plane1RuntimeManager`,
 ///   `SseStreamRegistry`, `InFlightFetchRegistry`, and `QuickDraftStore`.
 /// - Enforces fail-closed auth gating across ALL business commands (fetch, SSE, confirm, artifacts, quick drafts).
-/// - Performs auth verification + active handle reservation in ONE short critical section before `spawn_blocking`
-///   (eliminates Bugbot #5108749388 TOCTOU race).
-/// - Validates revoke scope against authoritative active session BEFORE mutating state, and ALWAYS cancels REST,
-///   closes all SSE, and locks runtime even if disk lock persistence fails (Bugbot #5108749371 & #5108749376).
+/// - Strict acyclic lock order: `sign_in_gate -> exit_persistence_gate -> session -> { partition_mutex, runtime.state -> runtime.session_lock_reason }`.
 pub struct DesktopSessionCoordinator {
     auth_store: Arc<DesktopAuthStateStore>,
     runtime: Arc<Plane1RuntimeManager>,
@@ -117,6 +132,7 @@ pub struct DesktopSessionCoordinator {
     quick_draft_store: Arc<QuickDraftStore>,
     session: Mutex<HostSessionSnapshot>,
     sign_in_gate: Mutex<()>,
+    exit_persistence_gate: Mutex<()>,
 }
 
 impl DesktopSessionCoordinator {
@@ -155,8 +171,11 @@ impl DesktopSessionCoordinator {
                 startup_lock_error: Some(reason_code.to_string()),
                 sign_in_in_progress: None,
                 startup_in_progress_generation: None,
+                app_exiting: false,
+                revoke_in_progress_count: 0,
             }),
             sign_in_gate: Mutex::new(()),
+            exit_persistence_gate: Mutex::new(()),
         }
     }
 
@@ -175,6 +194,7 @@ impl DesktopSessionCoordinator {
             quick_draft_store,
             session: Mutex::new(HostSessionSnapshot::default()),
             sign_in_gate: Mutex::new(()),
+            exit_persistence_gate: Mutex::new(()),
         }
     }
 
@@ -287,9 +307,27 @@ impl DesktopSessionCoordinator {
         Self::resolve_target_issuer_fingerprint_under_lock(&guard, None)
     }
 
+    fn is_session_blocked(g: &HostSessionSnapshot) -> bool {
+        g.startup_lock_error.is_some()
+            || g.locked
+            || g.app_exiting
+            || g.revoke_in_progress_count > 0
+    }
+
+    fn ensure_sign_in_admitted(g: &HostSessionSnapshot) -> Result<(), SecurityError> {
+        if let Some(ref startup_err) = g.startup_lock_error {
+            return Err(SecurityError::new(startup_err.clone(), "Desktop host locked due to startup directory error"));
+        }
+        if g.app_exiting {
+            return Err(SecurityError::new("APP_EXITING", "Desktop host is exiting; sign-in rejected"));
+        }
+        if g.revoke_in_progress_count > 0 {
+            return Err(SecurityError::new("PENDING_REVOKE_LOCK_ACTIVE", "Native revoke is in progress; sign-in rejected"));
+        }
+        Ok(())
+    }
+
     /// R5-01: Bounded handshake probe helper (up to `MAX_HANDSHAKE_PROBE_ATTEMPTS = 3`).
-    /// Re-verifies `expected_gen` & zero revoke lock before every attempt so concurrent
-    /// `STALE_RUNTIME_PROBE` / `STALE_RUNTIME_ATTACH` converges cleanly without mis-locking.
     fn probe_runtime_for_handshake(
         &self,
         data_dir: &Path,
@@ -300,19 +338,14 @@ impl DesktopSessionCoordinator {
         for attempt in 0..MAX_HANDSHAKE_PROBE_ATTEMPTS {
             {
                 let guard = self.session.lock().map_err(|_| {
-                    SecurityError::new(
-                        "SESSION_LOCK_POISONED",
-                        "Desktop session state mutex poisoned",
-                    )
+                    SecurityError::new("SESSION_LOCK_POISONED", "Desktop session state mutex poisoned")
                 })?;
-                let revoke_appeared = self
-                    .auth_store
-                    .inspect_pending_revoke_lock(target_fp)
-                    .map(|opt| opt.is_some())
-                    .unwrap_or(true);
+                let revoke_appeared = !matches!(
+                    self.auth_store.inspect_pending_revoke_lock(target_fp),
+                    Ok(None)
+                );
                 if guard.session_generation != expected_gen
-                    || guard.locked
-                    || guard.startup_lock_error.is_some()
+                    || Self::is_session_blocked(&guard)
                     || revoke_appeared
                 {
                     return Err(SecurityError::new(
@@ -336,14 +369,12 @@ impl DesktopSessionCoordinator {
                 true,
                 expected_gen,
             ) {
-                Ok(view) => {
-                    if view.locked || !view.authenticated {
-                        return Err(SecurityError::new(
-                            "SESSION_REVOKED_OR_LOCKED",
-                            "Runtime reported locked or unauthenticated state during handshake",
-                        ));
-                    }
-                    return Ok(view);
+                Ok(view) if !view.locked && view.authenticated => return Ok(view),
+                Ok(_) => {
+                    return Err(SecurityError::new(
+                        "SESSION_REVOKED_OR_LOCKED",
+                        "Runtime reported locked or unauthenticated state during handshake",
+                    ));
                 }
                 Err(err)
                     if matches!(
@@ -352,7 +383,6 @@ impl DesktopSessionCoordinator {
                     ) && attempt + 1 < MAX_HANDSHAKE_PROBE_ATTEMPTS =>
                 {
                     last_err = Some(err);
-                    continue;
                 }
                 Err(err) => {
                     last_err = Some(err);
@@ -361,10 +391,7 @@ impl DesktopSessionCoordinator {
             }
         }
         Err(last_err.unwrap_or_else(|| {
-            SecurityError::new(
-                "RUNTIME_UNHEALTHY",
-                "Runtime handshake probe failed after bounded retries",
-            )
+            SecurityError::new("RUNTIME_UNHEALTHY", "Runtime handshake probe failed")
         }))
     }
 
@@ -374,15 +401,13 @@ impl DesktopSessionCoordinator {
         }
         if g.sign_in_in_progress
             .as_ref()
-            .map(|p| p.generation == expected_gen)
-            .unwrap_or(false)
+            .is_some_and(|p| p.generation == expected_gen)
         {
             g.sign_in_in_progress = None;
         }
     }
 
-    /// R5-01: Single-exit handshake probe + generation-verified commit/fail-closed rollback
-    /// shared by both `complete_native_sign_in` and `get_session_state` startup auto-auth.
+    /// R5-01: Single-exit handshake probe + generation-verified commit/fail-closed rollback.
     fn finish_session_handshake(
         &self,
         data_dir: &Path,
@@ -396,7 +421,10 @@ impl DesktopSessionCoordinator {
                 let mut superseded = false;
                 if let Ok(mut g) = self.session.lock() {
                     Self::clear_in_progress_for_gen(&mut g, expected_gen);
-                    if g.session_generation == expected_gen {
+                    if g.session_generation == expected_gen
+                        && !g.app_exiting
+                        && g.revoke_in_progress_count == 0
+                    {
                         g.authenticated = false;
                         g.locked = true;
                         g.lock_reason = Some(err.code.clone());
@@ -410,10 +438,7 @@ impl DesktopSessionCoordinator {
                         .lock_session_fail_closed_for_generation(expected_gen, err.code.clone());
                 }
                 if superseded
-                    && matches!(
-                        err.code.as_str(),
-                        "STALE_RUNTIME_PROBE" | "STALE_RUNTIME_ATTACH"
-                    )
+                    && matches!(err.code.as_str(), "STALE_RUNTIME_PROBE" | "STALE_RUNTIME_ATTACH")
                 {
                     return Err(SecurityError::new(
                         "SESSION_REVOKED_OR_LOCKED",
@@ -432,8 +457,10 @@ impl DesktopSessionCoordinator {
             self.auth_store.inspect_pending_revoke_lock(target_fp),
             Ok(None)
         );
-        if g.session_generation != expected_gen || g.locked || revoke_appeared {
-            let same_gen = g.session_generation == expected_gen;
+        if g.session_generation != expected_gen || Self::is_session_blocked(&g) || revoke_appeared {
+            let same_gen = g.session_generation == expected_gen
+                && !g.app_exiting
+                && g.revoke_in_progress_count == 0;
             if same_gen {
                 g.authenticated = false;
                 g.locked = true;
@@ -443,10 +470,8 @@ impl DesktopSessionCoordinator {
             }
             drop(g);
             if same_gen {
-                self.runtime.lock_session_fail_closed_for_generation(
-                    expected_gen,
-                    "SESSION_REVOKED_OR_LOCKED",
-                );
+                self.runtime
+                    .lock_session_fail_closed_for_generation(expected_gen, "SESSION_REVOKED_OR_LOCKED");
             }
             return Err(SecurityError::new(
                 "SESSION_REVOKED_OR_LOCKED",
@@ -469,16 +494,15 @@ impl DesktopSessionCoordinator {
     ///    auth, lock, startup errors, in-flight handshakes, and `pending_revoke.json` — never returning
     ///    stale `authenticated = true` or leaking internal `STALE_RUNTIME_PROBE`.
     pub fn get_session_state(&self, data_dir: &Path) -> Result<SanitizedSessionView, SecurityError> {
-        for attempt in 0..MAX_SESSION_STATE_PROBE_ATTEMPTS {
+        let mut attempt = 0usize;
+        loop {
             let now_ms = now_epoch_ms();
             let mut guard = self.session.lock().map_err(|_| {
                 SecurityError::new("SESSION_LOCK_POISONED", "Desktop session state mutex poisoned")
             })?;
             let target_fp = Self::resolve_target_issuer_fingerprint_under_lock(&guard, None)?;
 
-            // Bugbot #5108560252 + #5108749403: If startup failed closed or already locked,
-            // NEVER call ensure_started or restart runtime!
-            if guard.startup_lock_error.is_some() || guard.locked {
+            if Self::is_session_blocked(&guard) {
                 let summary = if guard.startup_lock_error.is_none() {
                     self.auth_store.summarize_partition(&target_fp).ok()
                 } else {
@@ -556,10 +580,7 @@ impl DesktopSessionCoordinator {
                     Ok(None)
                 );
 
-                if current_guard.startup_lock_error.is_some()
-                    || current_guard.locked
-                    || revoke_locked_now
-                {
+                if Self::is_session_blocked(&current_guard) || revoke_locked_now {
                     if revoke_locked_now && current_guard.startup_lock_error.is_none() {
                         current_guard.authenticated = false;
                         current_guard.locked = true;
@@ -606,6 +627,7 @@ impl DesktopSessionCoordinator {
                         && current_guard.active_issuer_fingerprint.is_some()
                     {
                         if attempt + 1 < MAX_SESSION_STATE_PROBE_ATTEMPTS {
+                            attempt += 1;
                             continue;
                         }
                         return Ok(build_authenticating_session_view(
@@ -638,6 +660,7 @@ impl DesktopSessionCoordinator {
                     Ok(view) => {
                         if view.locked || !view.authenticated {
                             if attempt + 1 < MAX_SESSION_STATE_PROBE_ATTEMPTS {
+                                attempt += 1;
                                 continue;
                             }
                             let cur_summary =
@@ -661,6 +684,7 @@ impl DesktopSessionCoordinator {
                         ) =>
                     {
                         if attempt + 1 < MAX_SESSION_STATE_PROBE_ATTEMPTS {
+                            attempt += 1;
                             continue;
                         }
                         return Ok(build_authenticating_session_view(
@@ -745,15 +769,6 @@ impl DesktopSessionCoordinator {
                 }
             };
         }
-
-        let guard = self.session.lock().map_err(|_| {
-            SecurityError::new("SESSION_LOCK_POISONED", "Desktop session state mutex poisoned")
-        })?;
-        let target_fp = Self::resolve_target_issuer_fingerprint_under_lock(&guard, None)?;
-        Ok(build_authenticating_session_view(
-            target_fp,
-            guard.session_generation,
-        ))
     }
 
     /// Interactive native sign-in (R2-P1-11 + Bugbot #5108749393):
@@ -785,42 +800,36 @@ impl DesktopSessionCoordinator {
         let actor = bundle.actor_id.clone();
         let control_epoch = bundle.control_epoch.max(1);
 
-        let proposed_gen = {
-            let guard = self.session.lock().map_err(|_| {
-                SecurityError::new("SESSION_LOCK_POISONED", "Desktop session state mutex poisoned")
+        // R1 Grok P1-01 + Bugbot #5110604752/#5110604762: Hold `exit_persistence_gate` ONLY across
+        // millisecond disk/Keychain persistence & session registration (NEVER across HTTP probes).
+        let effective_gen = {
+            let _exit_gate = self.exit_persistence_gate.lock().map_err(|_| {
+                SecurityError::new("SESSION_LOCK_POISONED", "Exit persistence gate poisoned")
             })?;
-            if let Some(ref startup_err) = guard.startup_lock_error {
-                return Err(SecurityError::new(
-                    startup_err.clone(),
-                    "Desktop host is locked fail-closed due to startup directory error",
-                ));
-            }
-            if guard.lock_reason.as_deref() == Some("APP_EXITING") {
-                return Err(SecurityError::new(
-                    "APP_EXITING",
-                    "Desktop host is exiting; sign-in rejected",
-                ));
-            }
-            guard.session_generation.saturating_add(1).max(1)
-        };
 
-        // Atomically verify zero pending_revoke.json, persist Keychain slot, and write Dirty(effective_gen)
-        let dirty_marker = self
-            .auth_store
-            .store_credentials_and_mark_dirty(bundle, proposed_gen, now_ms)?;
-        let effective_gen = dirty_marker.session_generation;
+            let (proposed_gen, gen_before_store) = {
+                let guard = self.session.lock().map_err(|_| {
+                    SecurityError::new("SESSION_LOCK_POISONED", "Desktop session state mutex poisoned")
+                })?;
+                Self::ensure_sign_in_admitted(&guard)?;
+                (guard.session_generation.saturating_add(1).max(1), guard.session_generation)
+            };
 
-        // Reserve generation and publish `sign_in_in_progress` while keeping authenticated=false
-        // until handshake succeeds. P1-B: ONLY preserve prior authenticated identity if the session
-        // was ALREADY authenticated & unlocked before this re-login began!
-        {
+            let dirty_marker = self
+                .auth_store
+                .store_credentials_and_mark_dirty(bundle, proposed_gen, now_ms)?;
+            let effective_gen = dirty_marker.session_generation;
+
             let mut guard = self.session.lock().map_err(|_| {
                 SecurityError::new("SESSION_LOCK_POISONED", "Desktop session state mutex poisoned")
             })?;
-            if guard.lock_reason.as_deref() == Some("APP_EXITING") {
+            Self::ensure_sign_in_admitted(&guard)?;
+            if guard.session_generation != gen_before_store
+                || !matches!(self.auth_store.inspect_pending_revoke_lock(&fp), Ok(None))
+            {
                 return Err(SecurityError::new(
-                    "APP_EXITING",
-                    "Desktop host began exiting during sign-in",
+                    "PENDING_REVOKE_LOCK_ACTIVE",
+                    "Session changed or revoke lock appeared during sign-in persistence",
                 ));
             }
             let prior_authenticated_identity = if guard.authenticated && !guard.locked {
@@ -860,11 +869,10 @@ impl DesktopSessionCoordinator {
                 generation: effective_gen,
                 prior_authenticated_identity,
             });
-            // R5-01: Atomically invalidate prior-generation in-flight probes AND unlock runtime
-            // while holding `self.session` (strict lock order `session -> runtime.state -> lock_reason`).
             self.runtime.begin_session_handshake(effective_gen);
             self.runtime.unlock_for_new_session();
-        }
+            effective_gen
+        };
 
         self.finish_session_handshake(data_dir, &fp, effective_gen)
     }
@@ -879,7 +887,7 @@ impl DesktopSessionCoordinator {
                 "Desktop host is locked fail-closed due to startup directory error",
             ));
         }
-        if guard.locked {
+        if guard.locked || guard.app_exiting || guard.revoke_in_progress_count > 0 {
             return Err(SecurityError::new(
                 "SESSION_REVOKED_OR_LOCKED",
                 "Desktop session is locked fail-closed",
@@ -1170,10 +1178,17 @@ impl DesktopSessionCoordinator {
             guard.session_generation = guard.session_generation.saturating_add(1).max(1);
             guard.authenticated = false;
             guard.locked = true;
-            guard.lock_reason = Some("PENDING_REVOKE_LOCK_ACTIVE".to_string());
+            if !guard.app_exiting {
+                guard.lock_reason = Some("PENDING_REVOKE_LOCK_ACTIVE".to_string());
+            }
             guard.sign_in_in_progress = None;
             guard.startup_in_progress_generation = None;
+            guard.revoke_in_progress_count = guard.revoke_in_progress_count.saturating_add(1);
             (guard.session_generation, auth_tenant, auth_actor, effective_epoch)
+        };
+        // RAII guard ensures `revoke_in_progress_count` decrements ONLY after durable lock + wipe finish.
+        let _revoke_in_progress_guard = RevokeInProgressGuard {
+            session: &self.session,
         };
 
         let reason_code = req
@@ -1211,7 +1226,9 @@ impl DesktopSessionCoordinator {
                 if let Ok(mut guard) = self.session.lock() {
                     guard.authenticated = false;
                     guard.locked = true;
-                    guard.lock_reason = Some("REVOKE_LOCK_PERSIST_FAILED".to_string());
+                    if !guard.app_exiting {
+                        guard.lock_reason = Some("REVOKE_LOCK_PERSIST_FAILED".to_string());
+                    }
                 }
                 return Err(SecurityError::new(
                     "REVOKE_LOCK_PERSIST_FAILED",
@@ -1268,30 +1285,36 @@ impl DesktopSessionCoordinator {
     /// ONLY if the pre-exit snapshot was authenticated and unlocked, and permanently locks runtime with
     /// `APP_EXITING` so late `200` probes can never revive `inner.active` or `authenticated = true`.
     pub fn handle_app_exit(&self) {
-        let snapshot = self.session.lock().ok().map(|mut g| {
-            let snap = g.clone();
-            g.session_generation = g.session_generation.saturating_add(1).max(1);
-            g.authenticated = false;
-            g.locked = true;
-            g.lock_reason = Some("APP_EXITING".to_string());
-            g.sign_in_in_progress = None;
-            g.startup_in_progress_generation = None;
-            snap
-        });
+        {
+            let _exit_gate = self.exit_persistence_gate.lock();
+            let snapshot = self.session.lock().ok().map(|mut g| {
+                let snap = g.clone();
+                g.app_exiting = true;
+                g.session_generation = g.session_generation.saturating_add(1).max(1);
+                g.authenticated = false;
+                g.locked = true;
+                g.lock_reason = Some("APP_EXITING".to_string());
+                g.sign_in_in_progress = None;
+                g.startup_in_progress_generation = None;
+                snap
+            });
 
-        let _ = self.fetch_registry.cancel_all();
-        let _ = self.sse_registry.close_all_streams();
+            let _ = self.fetch_registry.cancel_all();
+            let _ = self.sse_registry.close_all_streams();
 
-        if let Some(snap) = snapshot {
-            if snap.startup_lock_error.is_none()
-                && snap.authenticated
-                && !snap.locked
-                && snap.session_generation > 0
-            {
-                if let Some(fp) = snap.active_issuer_fingerprint {
-                    let _ = self
-                        .auth_store
-                        .mark_clean_exit(&fp, snap.session_generation, now_epoch_ms());
+            if let Some(snap) = snapshot {
+                if snap.startup_lock_error.is_none()
+                    && snap.authenticated
+                    && !snap.locked
+                    && !snap.app_exiting
+                    && snap.revoke_in_progress_count == 0
+                    && snap.session_generation > 0
+                {
+                    if let Some(fp) = snap.active_issuer_fingerprint {
+                        let _ = self
+                            .auth_store
+                            .mark_clean_exit(&fp, snap.session_generation, now_epoch_ms());
+                    }
                 }
             }
         }
@@ -1351,47 +1374,20 @@ fn build_locked_session_view(
 ) -> SanitizedSessionView {
     build_disconnected_session_view(
         true,
-        guard
-            .startup_lock_error
-            .clone()
-            .or_else(|| guard.lock_reason.clone())
-            .or_else(|| summary.and_then(|s| s.lock_reason.clone())),
+        guard.startup_lock_error.clone().or_else(|| guard.lock_reason.clone()).or_else(|| summary.and_then(|s| s.lock_reason.clone())),
         guard.session_generation,
         issuer_fingerprint,
-        summary
-            .map(|s| s.clean_exit_status.as_str())
-            .unwrap_or("dirty"),
+        summary.map(|s| s.clean_exit_status.as_str()).unwrap_or("dirty"),
         summary.map(|s| s.pending_revoke_locked).unwrap_or(true),
     )
 }
 
-fn build_unauthenticated_session_view(
-    issuer_fingerprint: String,
-    session_generation: u64,
-    clean_exit_state: &str,
-) -> SanitizedSessionView {
-    build_disconnected_session_view(
-        false,
-        None,
-        session_generation,
-        Some(issuer_fingerprint),
-        clean_exit_state,
-        false,
-    )
+fn build_unauthenticated_session_view(issuer_fingerprint: String, session_generation: u64, clean_exit_state: &str) -> SanitizedSessionView {
+    build_disconnected_session_view(false, None, session_generation, Some(issuer_fingerprint), clean_exit_state, false)
 }
 
-fn build_authenticating_session_view(
-    issuer_fingerprint: String,
-    session_generation: u64,
-) -> SanitizedSessionView {
-    build_disconnected_session_view(
-        false,
-        Some("BOOT_AUTH_IN_PROGRESS".to_string()),
-        session_generation,
-        Some(issuer_fingerprint),
-        "authenticating",
-        false,
-    )
+fn build_authenticating_session_view(issuer_fingerprint: String, session_generation: u64) -> SanitizedSessionView {
+    build_disconnected_session_view(false, Some("BOOT_AUTH_IN_PROGRESS".to_string()), session_generation, Some(issuer_fingerprint), "authenticating", false)
 }
 
 #[cfg(any(test, debug_assertions))]
@@ -3868,6 +3864,90 @@ mod tests {
             srv1.join().expect("join srv1");
             srv2.join().expect("join srv2");
         }
+
+        // --- D. Gemini R1 P1-01: Cross-lock stale generation 1 probe after begin_session_handshake(2)
+        //        targeting a 503 endpoint MUST immediately return STALE_RUNTIME_PROBE without clearing
+        //        `inner.active` or bumping `runtime_instance_id`! ---
+        {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind r501d");
+            let port = listener.local_addr().expect("addr").port();
+            let ok_c = ok_resp.clone();
+            let err_c = err_503_resp.clone();
+            let srv = thread::spawn(move || {
+                // Req 0: attach -> 200; Req 1: Gen 2 valid probe -> 200 (stale Gen 1 must NOT even reach server!)
+                for idx in 0..2 {
+                    if let Ok((mut stream, _)) = listener.accept() {
+                        let _ = read_http_request_head(&mut stream);
+                        if idx == 0 {
+                            write_http_and_close(&mut stream, &ok_c);
+                        } else {
+                            write_http_and_close(&mut stream, &ok_c);
+                        }
+                    }
+                }
+                let _ = err_c;
+            });
+
+            // Also verify against a dedicated 503 endpoint directly attached before handshake(2)
+            let listener_503 = TcpListener::bind(("127.0.0.1", 0)).expect("bind r501d-503");
+            let port_503 = listener_503.local_addr().expect("addr").port();
+            let ok_c2 = ok_resp.clone();
+            let err_c2 = err_503_resp.clone();
+            let srv_503 = thread::spawn(move || {
+                // Req 0: initial attach -> 200; Req 1 (if ever hit by stale gen 1): 503!
+                for idx in 0..2 {
+                    if let Ok((mut stream, _)) = listener_503.accept() {
+                        let _ = read_http_request_head(&mut stream);
+                        if idx == 0 {
+                            write_http_and_close(&mut stream, &ok_c2);
+                        } else {
+                            write_http_and_close(&mut stream, &err_c2);
+                        }
+                    }
+                }
+            });
+
+            let coord = DesktopSessionCoordinator::new(tmp.path().join("auth-r501d"));
+            let url_503 = format!("http://127.0.0.1:{}", port_503);
+            coord
+                .runtime()
+                .ensure_external_started(
+                    &url_503,
+                    "p1tok_r501d_503_0000000000000000000",
+                    Some("p1hcsec_r501d_503_111111111111111111"),
+                )
+                .expect("attach 503 endpoint");
+
+            coord.runtime().begin_session_handshake(2);
+            let stale_err = coord
+                .runtime()
+                .ensure_started_with_auth_summary(&data_dir, None, true, 1)
+                .expect_err("R1 P1-01: stale generation 1 probe after begin_session_handshake(2) must fail closed");
+            assert_eq!(stale_err.code, "STALE_RUNTIME_PROBE");
+            assert_eq!(
+                coord.runtime().active_credentials(None).expect("inner.active must remain intact").api_base_url,
+                url_503
+            );
+
+            // Now swap to healthy port and verify Gen 2 probe succeeds cleanly
+            coord
+                .runtime()
+                .ensure_external_started(
+                    &format!("http://127.0.0.1:{}", port),
+                    "p1tok_r501d_ok_00000000000000000000",
+                    Some("p1hcsec_r501d_ok_2222222222222222222"),
+                )
+                .expect("attach healthy port");
+            let gen2_ok = coord
+                .runtime()
+                .ensure_started_with_auth_summary(&data_dir, None, true, 2)
+                .expect("Gen 2 probe must succeed");
+            assert!(gen2_ok.runtime_connected);
+
+            let _ = TcpStream::connect(("127.0.0.1", port_503));
+            srv.join().expect("join srv r501d");
+            srv_503.join().expect("join srv_503 r501d");
+        }
     }
 
     #[test]
@@ -4467,5 +4547,257 @@ mod tests {
             assert!(post.session_generation > snap_gen);
             srv.join().expect("join srv r504c");
         }
+    }
+
+    #[test]
+    fn test_r1_grok_p1_01_and_bugbot_5110604752_5110604762_revoke_freeze_and_sticky_app_exiting() {
+        let tmp = TempDir::new().expect("tempdir");
+        let data_dir = tmp.path().join("plane1-runtime");
+        let ok_resp = {
+            let body = r#"{"ok":true,"executionMode":"byos_internal_self_use"}"#;
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            )
+            .into_bytes()
+        };
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind r1_grok");
+        let port = listener.local_addr().expect("addr").port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_c = Arc::clone(&stop);
+        let ok_c = ok_resp.clone();
+        let srv = thread::spawn(move || {
+            let _ = listener.set_nonblocking(true);
+            while !stop_c.load(Ordering::SeqCst) {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let _ = read_http_request_head(&mut stream);
+                    write_http_and_close(&mut stream, &ok_c);
+                } else {
+                    thread::sleep(Duration::from_millis(10));
+                }
+            }
+        });
+
+        let url = format!("http://127.0.0.1:{}", port);
+
+        // --- 1. Grok R1 P1-01: While revoke is frozen in memory (`revoke_in_progress_count > 0`)
+        //        BEFORE `pending_revoke.json` lands on disk, `complete_native_sign_in` MUST reject
+        //        with `PENDING_REVOKE_LOCK_ACTIVE` and NEVER reopen `require_authenticated_session`! ---
+        {
+            let coord = DesktopSessionCoordinator::new(tmp.path().join("auth-r1-revoke-freeze"));
+            let fp = compute_issuer_fingerprint(&url, "r1-revoke-freeze");
+            coord
+                .runtime()
+                .ensure_external_started(
+                    &url,
+                    "p1tok_r1_freeze_0000000000000000000",
+                    Some("p1hcsec_r1_freeze_111111111111111111"),
+                )
+                .expect("attach");
+            coord
+                .complete_native_sign_in(
+                    PartitionedCredentialBundle {
+                        issuer_fingerprint: fp.clone(),
+                        tenant_id: "tenant_r1".to_string(),
+                        actor_id: "owner_r1".to_string(),
+                        principal_summary: "owner@r1".to_string(),
+                        bearer_assertion: "bearer_gen1".to_string(),
+                        policy_epoch: 1,
+                        control_epoch: 1,
+                    },
+                    &data_dir,
+                )
+                .expect("sign in gen1");
+
+            // Simulate exact revoke Step 1 freeze window before pending_revoke.json hits disk!
+            {
+                let mut g = coord.session.lock().expect("lock session");
+                g.session_generation = g.session_generation.saturating_add(1);
+                g.authenticated = false;
+                g.locked = true;
+                g.lock_reason = Some("PENDING_REVOKE_LOCK_ACTIVE".to_string());
+                g.revoke_in_progress_count += 1;
+            }
+            let freeze_guard = RevokeInProgressGuard {
+                session: &coord.session,
+            };
+            assert!(
+                coord
+                    .auth_store()
+                    .inspect_pending_revoke_lock(&fp)
+                    .expect("inspect")
+                    .is_none(),
+                "precondition: pending_revoke.json has NOT landed on disk yet"
+            );
+
+            let sign_in_err = coord
+                .complete_native_sign_in(
+                    PartitionedCredentialBundle {
+                        issuer_fingerprint: fp.clone(),
+                        tenant_id: "tenant_r1".to_string(),
+                        actor_id: "owner_r1".to_string(),
+                        principal_summary: "owner@r1".to_string(),
+                        bearer_assertion: "bearer_reopen_attempt".to_string(),
+                        policy_epoch: 2,
+                        control_epoch: 2,
+                    },
+                    &data_dir,
+                )
+                .expect_err("Grok P1-01: sign-in during revoke freeze MUST fail closed");
+            assert_eq!(sign_in_err.code, "PENDING_REVOKE_LOCK_ACTIVE");
+            assert_eq!(
+                coord.require_authenticated_session().unwrap_err().code,
+                "SESSION_REVOKED_OR_LOCKED"
+            );
+            assert_eq!(
+                coord
+                    .auth_store()
+                    .keychain()
+                    .get_bundle(&fp)
+                    .expect("get bundle")
+                    .expect("gen1 kept")
+                    .bearer_assertion,
+                "bearer_gen1",
+                "rejected sign-in must NOT overwrite existing Keychain bundle"
+            );
+
+            // Dropping RAII guard resets revoke_in_progress_count to 0
+            drop(freeze_guard);
+            assert_eq!(coord.session.lock().expect("lock").revoke_in_progress_count, 0);
+        }
+
+        // --- 2. Bugbot #5110604752 + #5110604762 + Grok R1 P1-01:
+        //        After `handle_app_exit()` writes `Clean(1)`, even if `execute_native_revoke` runs
+        //        (or `lock_reason` is overwritten to `PENDING_REVOKE_LOCK_ACTIVE`), `app_exiting`
+        //        remains sticky so `complete_native_sign_in` MUST reject with `APP_EXITING` and
+        //        NEVER overwrite persisted `Clean(1)` marker or existing Keychain credentials! ---
+        {
+            let coord = DesktopSessionCoordinator::new(tmp.path().join("auth-r1-sticky-exit"));
+            let fp = compute_issuer_fingerprint(&url, "r1-sticky-exit");
+            coord
+                .runtime()
+                .ensure_external_started(
+                    &url,
+                    "p1tok_r1_exit_000000000000000000000",
+                    Some("p1hcsec_r1_exit_11111111111111111111"),
+                )
+                .expect("attach");
+            let v1 = coord
+                .complete_native_sign_in(
+                    PartitionedCredentialBundle {
+                        issuer_fingerprint: fp.clone(),
+                        tenant_id: "tenant_exit".to_string(),
+                        actor_id: "owner_exit".to_string(),
+                        principal_summary: "owner@exit".to_string(),
+                        bearer_assertion: "bearer_clean_orig".to_string(),
+                        policy_epoch: 1,
+                        control_epoch: 1,
+                    },
+                    &data_dir,
+                )
+                .expect("sign in gen1");
+            let clean_gen = v1.session_generation;
+
+            coord.handle_app_exit();
+            let (status_after_exit, rec_after_exit) = coord
+                .auth_store()
+                .inspect_clean_exit_marker(&fp)
+                .expect("marker after exit");
+            assert_eq!(status_after_exit, CleanExitInspectStatus::Clean);
+            assert_eq!(rec_after_exit.expect("rec").session_generation, clean_gen);
+
+            // Subcase 2a: Even if `lock_reason` were overwritten to `PENDING_REVOKE_LOCK_ACTIVE`,
+            // sticky `app_exiting == true` blocks `complete_native_sign_in` with `APP_EXITING`
+            // BEFORE `store_credentials_and_mark_dirty`, preserving `Clean(clean_gen)` & original Keychain!
+            {
+                let mut g = coord.session.lock().expect("lock");
+                assert!(g.app_exiting);
+                g.lock_reason = Some("PENDING_REVOKE_LOCK_ACTIVE".to_string());
+            }
+            let err_clobbered = coord
+                .complete_native_sign_in(
+                    PartitionedCredentialBundle {
+                        issuer_fingerprint: fp.clone(),
+                        tenant_id: "tenant_exit".to_string(),
+                        actor_id: "owner_exit".to_string(),
+                        principal_summary: "owner@exit".to_string(),
+                        bearer_assertion: "bearer_post_exit_overwrite".to_string(),
+                        policy_epoch: 2,
+                        control_epoch: 2,
+                    },
+                    &data_dir,
+                )
+                .expect_err("sticky app_exiting must reject sign-in with APP_EXITING");
+            assert_eq!(err_clobbered.code, "APP_EXITING");
+            let (status_still_clean, rec_still_clean) = coord
+                .auth_store()
+                .inspect_clean_exit_marker(&fp)
+                .expect("marker still clean");
+            assert_eq!(
+                status_still_clean,
+                CleanExitInspectStatus::Clean,
+                "Bugbot #5110604752: rejected post-exit sign-in must NOT overwrite Clean marker"
+            );
+            assert_eq!(rec_still_clean.expect("rec").session_generation, clean_gen);
+            assert_eq!(
+                coord
+                    .auth_store()
+                    .keychain()
+                    .get_bundle(&fp)
+                    .expect("bundle")
+                    .expect("orig bundle preserved")
+                    .bearer_assertion,
+                "bearer_clean_orig",
+                "Bugbot #5110604752: rejected post-exit sign-in must NOT overwrite existing Keychain credentials"
+            );
+            assert_eq!(
+                coord.require_authenticated_session().unwrap_err().code,
+                "SESSION_REVOKED_OR_LOCKED"
+            );
+
+            // Subcase 2b: Overlay real `execute_native_revoke` after `handle_app_exit` ->
+            // `revoke_in_progress_count` returns to 0, `app_exiting` remains sticky `true`,
+            // and subsequent `complete_native_sign_in` STILL rejects with `APP_EXITING`!
+            let rev = coord
+                .execute_native_revoke(&NativeAuthSheetRequest {
+                    issuer_fingerprint: fp.clone(),
+                    mode: Some("revoke".to_string()),
+                    tenant_id: None,
+                    actor_id: None,
+                    target_control_epoch: Some(3),
+                    reason_code: Some("emergency_revoke".to_string()),
+                })
+                .expect("revoke after exit succeeds cleanly");
+            assert!(rev.locked && rev.pending_revoke_locked);
+            {
+                let g = coord.session.lock().expect("lock");
+                assert!(g.app_exiting, "execute_native_revoke must never clear app_exiting");
+                assert_eq!(g.revoke_in_progress_count, 0, "RAII guard must decrement to 0");
+            }
+            let err_after_exit_revoke = coord
+                .complete_native_sign_in(
+                    PartitionedCredentialBundle {
+                        issuer_fingerprint: fp,
+                        tenant_id: "tenant_exit".to_string(),
+                        actor_id: "owner_exit".to_string(),
+                        principal_summary: "owner@exit".to_string(),
+                        bearer_assertion: "bearer_after_exit_revoke".to_string(),
+                        policy_epoch: 3,
+                        control_epoch: 4,
+                    },
+                    &data_dir,
+                )
+                .expect_err("post-exit + revoke sign-in must still reject with APP_EXITING");
+            assert_eq!(err_after_exit_revoke.code, "APP_EXITING");
+            assert_eq!(
+                coord.require_authenticated_session().unwrap_err().code,
+                "SESSION_REVOKED_OR_LOCKED"
+            );
+        }
+
+        stop.store(true, Ordering::SeqCst);
+        srv.join().expect("join srv r1_grok");
     }
 }
