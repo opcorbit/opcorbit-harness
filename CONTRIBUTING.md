@@ -1,65 +1,37 @@
-# Contributing to OpcOrbit Harness (`CONTRIBUTING.md`)
+# Contributing to OpcOrbit Harness
 
-Thank you for your interest in contributing to **OpcOrbit Harness**. All contributions are licensed under the [Apache License 2.0](./LICENSE).
+All contributions are licensed under the [Apache License 2.0](LICENSE). Read [AGENTS.md](AGENTS.md) and [docs/engineering-os.md](docs/engineering-os.md) before editing.
 
-## 1. Environment & Toolchain Requirements
+## 1. Environment & Toolchain
 
-- **Node.js**: `24.x` (`>=24.0.0 <25.0.0`)
-- **Package Manager**: `pnpm@10.33.3` (NEVER use `pnpm 9` to generate or mutate `pnpm-lock.yaml`)
-- **PostgreSQL** (optional for live-DB test runs): `PostgreSQL 18` hardened with `scram-sha-256` (see [docs/setup/macos-local-setup.md](./docs/setup/macos-local-setup.md))
-- **Rust / Cargo** (optional for `apps/desktop/src-tauri/` changes): stable Rust toolchain
-- **Secret Scanner**: `gitleaks` (required before pushing)
+- **Node.js**: `24.x` (`>=24.0.0 <25.0.0`) · **pnpm**: `10.33.3` (never mutate `pnpm-lock.yaml` with `pnpm 9`).
+- **Optional**: PostgreSQL 18 (`scram-sha-256`, see [docs/setup/macos-local-setup.md](docs/setup/macos-local-setup.md)), stable Rust for `apps/desktop/src-tauri/`, and `gitleaks` for pre-push secret scanning.
+- Install dependencies with `pnpm install --frozen-lockfile` (and `pnpm --dir apps/desktop install --frozen-lockfile` when touching Desktop).
 
-Install workspace dependencies:
-```bash
-pnpm install --frozen-lockfile
-pnpm --dir apps/desktop install --frozen-lockfile
-pnpm --dir apps/mobile install --frozen-lockfile
-```
+## 2. Branching & Architecture Boundaries
 
-## 2. Branching & Architecture Conventions
+- **Worktree-Only**: Never commit directly to `main`; use one isolated branch/worktree per PR (`1 task = 1 branch = 1 PR`).
+- **UI Baseline**: Keep all UI work aligned with the sole **`WB1230`** baseline (`app/cockpit/` + `features/*/wb30/`).
+- **Dual-Plane Isolation**: Keep Plane 1 (`app/cockpit/`, `features/*/wb30/`, `packages/plane1-*`, `apps/desktop/`) strictly isolated from Plane 2 commercial code (`app/(auth,workspace,api/v1)/`, `src/`, `db/`, `contracts/`). Do not modify frozen `wb30/core/*` or `apps/mobile/`.
+- **Symlink Integrity**: Keep root `CLAUDE.md -> AGENTS.md` as a symbolic link.
 
-1. **Isolated Branches / Worktrees Only**: Never commit directly to `main`. Use one feature branch per pull request (`1 task = 1 branch = 1 PR`).
-2. **Read Specs Before Editing**: Start with [AGENTS.md](./AGENTS.md), [docs/index.md](./docs/index.md), and [docs/M0-SPEC.md](./docs/M0-SPEC.md).
-3. **Respect Directory Boundaries**: Keep web/backend changes inside the flat repository layout (`contracts/`, `db/`, `app/`, `src/`, `features/`, `eval/`, `tests/`); reserve `apps/desktop/` for Tauri 2 and `apps/mobile/` for React Native / Expo Router. Do not introduce Rust crates into the core TS harness outside `apps/desktop/src-tauri/`.
-4. **Preserve Symlinks**: Keep the root symlink `CLAUDE.md -> AGENTS.md` intact.
-
-## 3. Mandatory Verification Gates
-
-Every pull request MUST pass all applicable local gates with `0` errors and `0` failures before review:
+## 3. Mandatory Verification Gates (Mirrors [.github/workflows/ci.yml](.github/workflows/ci.yml))
 
 ```bash
-# 1. Documentation & 164-story registry integrity
 pnpm run check:docs
-
-# 2. TypeScript typecheck across all 3 workspaces
-pnpm run typecheck
-pnpm --dir apps/desktop exec tsc --noEmit
-pnpm --dir apps/mobile exec tsc --noEmit
-
-# 3. Automated test suites
-pnpm run test
-pnpm --dir apps/desktop run test
-pnpm --dir apps/mobile run test
-
-# Optional: Rust desktop security tests (if modifying apps/desktop/src-tauri)
-cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml
-
-# 4. Production Next.js build
-pnpm run build
-
-# 5. Mandatory zero-secret scan
-gitleaks detect --source . --redact
+pnpm run check:engineering-os
+node --test tests/engineering-os/check-engineering-os.test.mjs
+pnpm run verify:commercial-isolation
+pnpm run verify:desktop-boundary
+pnpm run typecheck && pnpm run typecheck:commercial
+pnpm run test:contracts && pnpm test
+pnpm --filter '@opcorbit/plane1-*' --workspace-concurrency=1 run test
+pnpm --filter '@opcorbit/plane1-*' --workspace-concurrency=1 run typecheck
+pnpm run test:time-travel
+pnpm run check:secrets
 ```
 
 ## 4. Zero-Secrets & Sanitization Policy
 
-Contributors MUST ensure commits and pull requests contain **zero** sensitive artifacts:
-- Never commit `.env` files (only `.env.example`), API keys, Bearer tokens, private certificates, or database credentials.
-- Never commit personal emails, real customer data, personal machine hostnames, local user home paths, private LAN/Tailscale IP literals, or UI screenshots containing personal context.
-- Use synthetic fixtures (`fixtures/v1/`), RFC 5737 documentation IPs (`198.51.100.x`, `203.0.113.x`), or loopback (`127.0.0.1`) in tests and documentation.
-- Do not invoke live paid LLM APIs in unit tests; keep unit and contract tests deterministic and offline-capable.
-
-## 5. License & Attribution
-
-By submitting a pull request, you agree that your contribution will be licensed under the **Apache License, Version 2.0** as stated in [LICENSE](./LICENSE).
+- Never commit `.env` files (only `.env.example`), API keys, Bearer tokens, private certificates, personal emails, local user paths, private LAN/Tailscale IPs, or personal screenshots.
+- Keep unit and contract tests offline-capable and deterministic using synthetic fixtures (`fixtures/v1/`) and loopback/RFC 5737 addresses.

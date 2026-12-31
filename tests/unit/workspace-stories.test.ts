@@ -1,23 +1,20 @@
 import { describe, expect, it } from 'vitest';
 import catalog from '../../app/cockpit/stories/catalog.json';
-import spec from '../../docs/feature-list.json';
 
 describe('Unified workspace review catalog', () => {
-  it('keeps every original story ID, title, group and mainline acceptance target', () => {
-    const source = [
-      ...spec.mainnetStories,
-      ...Object.entries(spec.nonMainnetScope.groups).flatMap(([group, rows]) =>
-        rows.map((row) => ({ ...row, group })),
-      ),
-    ].sort((a, b) => a.id.localeCompare(b.id));
-    expect(source).toHaveLength(164);
-    expect(catalog.map(({ id, title, group }) => ({ id, title, group }))).toEqual(
-      source.map(({ id, title, group }) => ({ id, title, group })),
-    );
+  it('keeps 164 unique US stories (102 mainnet + 62 extended) with non-empty titles and expected outcomes', () => {
+    expect(catalog).toHaveLength(164);
     expect(new Set(catalog.map((s) => s.id)).size).toBe(164);
-    expect(catalog.filter((s) => ['主体', '交接', '日常'].includes(s.group))).toHaveLength(102);
-    for (const row of spec.mainnetStories)
-      expect(catalog.find((s) => s.id === row.id)?.expected).toBe(row.acceptanceCriteria.expectedOutcome);
+
+    const mainnet = catalog.filter((s) => ['主体', '交接', '日常'].includes(s.group));
+    expect(mainnet).toHaveLength(102);
+    expect(catalog.length - mainnet.length).toBe(62);
+
+    for (const s of catalog) {
+      expect(s.id).toMatch(/^US-\d{3}$/);
+      expect(s.title.trim().length).toBeGreaterThan(0);
+      expect(s.expected.trim().length).toBeGreaterThan(0);
+    }
   });
   it('pairs every launch target with a standalone two-path rehearsal', () => {
     expect(new Set(catalog.map((s) => s.sample)).size).toBe(164);

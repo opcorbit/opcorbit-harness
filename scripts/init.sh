@@ -36,21 +36,21 @@ if [ -d "apps" ]; then
   done
 fi
 
-# 2. Verify required AI-native repo contracts exist & 102 US registry parses
+# 2. Verify thin governance entry docs & core code/schema contracts exist
 node -e "
 const fs = require('fs');
 const required = [
   'AGENTS.md',
-  'CLAUDE.md',
-  'DESIGN.md',
-  'docs/index.md',
-  'docs/ARCHITECTURE.md',
-  'docs/DECISIONS.md',
-  'docs/M0-SPEC.md',
-  'docs/PLANS.md',
-  'docs/feature-list.json',
-  'docs/ui-v6-open-interactions.md',
+  'README.md',
+  'CONTRIBUTING.md',
+  'SECURITY.md',
+  'BETS.md',
+  'docs/engineering-os.md',
+  'docs/setup/macos-local-setup.md',
+  'work/_templates/intent.md',
+  'work/_templates/spec.md',
   'contracts/index.ts',
+  'contracts/design-tokens.ts',
   'db/schema/index.ts',
   'db/migrations/0000_f0_init.sql',
   'db/pools.ts'
@@ -61,19 +61,15 @@ for (const f of required) {
     process.exit(1);
   }
 }
-const fl = JSON.parse(fs.readFileSync('docs/feature-list.json', 'utf8'));
-if (!Array.isArray(fl.mainnetStories) || fl.mainnetStories.length !== 102) {
-  console.error('[init] EXPECTED 102 mainnetStories, got:', fl.mainnetStories?.length);
-  process.exit(1);
-}
-console.log('[init] docs-ok: 102 mainnet US + 41+1 Archer role boundaries verified');
+console.log('[init] thin entry docs and core contracts verified');
 "
 
-# 3. Verify CLAUDE.md symlink resolves cleanly to AGENTS.md
-if [ ! -L "CLAUDE.md" ] || [ ! -e "CLAUDE.md" ]; then
-  echo "[init] ERROR: CLAUDE.md symlink is missing or broken" >&2
+# 3. Verify CLAUDE.md symlink resolves directly to AGENTS.md & Engineering OS gate passes
+if [ ! -L "CLAUDE.md" ] || [ ! -e "CLAUDE.md" ] || [ "$(readlink CLAUDE.md)" != "AGENTS.md" ]; then
+  echo "[init] ERROR: CLAUDE.md must be a symlink pointing directly to AGENTS.md" >&2
   exit 1
 fi
+node scripts/check-engineering-os.mjs
 
 # 4. Verify zero leaked secrets if gitleaks is installed
 if command -v gitleaks >/dev/null 2>&1; then

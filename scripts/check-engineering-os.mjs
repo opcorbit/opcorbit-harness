@@ -5,9 +5,7 @@ import ts from 'typescript';
 
 const coreDocs = [
   ['BETS.md', ''],
-  ['docs/engineering-os/README.md', 'docs/engineering-os'],
-  ['docs/engineering-os/lanes.md', 'docs/engineering-os'],
-  ['docs/engineering-os/seven-principles.md', 'docs/engineering-os'],
+  ['docs/engineering-os.md', ''],
   ['work/_templates/intent.md', 'work/_templates'],
   ['work/_templates/spec.md', 'work/_templates'],
 ];
@@ -15,11 +13,26 @@ const coreDocs = [
 const scanRoots = [
   'BETS.md',
   'AGENTS.md',
-  'docs/engineering-os',
+  'README.md',
+  'CONTRIBUTING.md',
+  'SECURITY.md',
+  'docs',
   'work',
-  'features/ai-os-proto',
   'app/cockpit/proto-ai-os',
 ];
+
+const markdownSkipDirs = new Set([
+  'node_modules',
+  '.git',
+  '.next',
+  'dist',
+  'out',
+  'coverage',
+  'target',
+  'build',
+]);
+const externalSchemeRegex = /^(?:https?:|mailto:|tel:|data:|javascript:)/i;
+const refDefRegex = /^ {0,3}\[([^\]]+)\]:[ \t]*(?:<([^>\n]+)>|(\S+))(?:[ \t]+(?:"[^"]*"|'[^']*'|\([^)]*\)))?[ \t]*$/;
 
 const intentSections = [
   ['Why', /^why(?:\s*(?:&|\/)\s*\S.*)?$/],
@@ -87,7 +100,7 @@ function markdownHeadings(lines) {
     if (heading) {
       const title = heading[2].trim();
       const label = title.replace(/^\d+[.)][ \t]+/, '').toLowerCase();
-      headings.push({ markdown: `${heading[1]} ${title}`, label, line: index + 1 });
+      headings.push({ markdown: `${heading[1]} ${title}`, title, label, line: index + 1 });
     }
   }
 
@@ -135,8 +148,8 @@ function checkAgents(root) {
   if (agents !== undefined) {
     const lines = physicalLines(agents);
     if (!agents.trim()) violations.push(issue('AGENTS.md', 1, 'Repository map is empty'));
-    if (lines.length > 150) {
-      violations.push(issue('AGENTS.md', 151, `${lines.length} lines exceed the 150-line limit`));
+    if (lines.length > 80) {
+      violations.push(issue('AGENTS.md', 81, `${lines.length} lines exceed the 80-line limit`));
     }
     if (claude !== undefined && claude !== agents) {
       let offset = 0;
@@ -145,7 +158,7 @@ function checkAgents(root) {
       violations.push(issue('CLAUDE.md', line, 'Contents must match AGENTS.md'));
     }
   }
-  return report('agents-thin-map', 'AGENTS.md fits within 150 lines and CLAUDE.md matches', violations);
+  return report('agents-thin-map', 'AGENTS.md fits within 80 lines and CLAUDE.md matches', violations);
 }
 
 function checkCoreDocs(root, allowMissingDocs) {
@@ -163,7 +176,7 @@ function checkCoreDocs(root, allowMissingDocs) {
     }
   }
   const reason = skipped ? `Present governance documents verified (${skipped} allowed to be absent)`
-    : 'All six governance documents exist';
+    : 'All four governance documents exist';
   return report('core-docs', reason, violations);
 }
 
@@ -1334,6 +1347,380 @@ function checkClockDeterminism(root) {
   );
 }
 
+function stripInlineCodeSpans(line) {
+  let out = '';
+  let i = 0;
+  while (i < line.length) {
+    if (line[i] === '\\' && i + 1 < line.length) {
+      out += line[i] + line[i + 1];
+      i += 2;
+      continue;
+    }
+    if (line[i] === '`') {
+      let tickCount = 1;
+      while (i + tickCount < line.length && line[i + tickCount] === '`') tickCount++;
+      let search = i + tickCount;
+      let closeIndex = -1;
+      while (search < line.length) {
+        const pos = line.indexOf('`', search);
+        if (pos === -1) break;
+        let run = 1;
+        while (pos + run < line.length && line[pos + run] === '`') run++;
+        if (run === tickCount) {
+          closeIndex = pos;
+          break;
+        }
+        search = pos + run;
+      }
+      if (closeIndex !== -1) {
+        out += ' '.repeat(closeIndex + tickCount - i);
+        i = closeIndex + tickCount;
+        continue;
+      }
+      out += '`'.repeat(tickCount);
+      i += tickCount;
+      continue;
+    }
+    out += line[i];
+    i++;
+  }
+  return out;
+}
+
+function visibleMarkdownLines(lines) {
+  const visibleLines = [];
+  let fence;
+  let inComment = false;
+
+  for (const [index, line] of lines.entries()) {
+    if (fence) {
+      const closing = /^ {0,3}(`{3,}|~{3,})[ \t]*$/.exec(line);
+      if (closing && closing[1][0] === fence[0] && closing[1].length >= fence.length) {
+        fence = undefined;
+      }
+      continue;
+    }
+
+    const commentEnd = inComment ? line.indexOf('-->') : -1;
+    if (inComment && commentEnd === -1) continue;
+    const text = line.slice(commentEnd === -1 ? 0 : commentEnd + 3);
+    const uncommented = text.replace(/<!--.*?-->/g, '');
+    const commentStart = uncommented.indexOf('<!--');
+    inComment = commentStart !== -1;
+    const visible = inComment ? uncommented.slice(0, commentStart) : uncommented;
+    const opening = /^ {0,3}(`{3,}|~{3,})/.exec(visible);
+    if (opening) {
+      fence = opening[1];
+      continue;
+    }
+
+    visibleLines.push({
+      lineNumber: index + 1,
+      raw: visible,
+      text: stripInlineCodeSpans(visible),
+    });
+  }
+
+  return visibleLines;
+}
+
+function extractInlineLinks(line) {
+  const links = [];
+  for (let i = 0; i < line.length - 1; i++) {
+    if (line[i] === '\\') {
+      i++;
+      continue;
+    }
+    if (line[i] !== ']' || line[i + 1] !== '(') continue;
+    if (line.lastIndexOf('[', i - 1) === -1) continue;
+
+    let p = i + 2;
+    while (p < line.length && (line[p] === ' ' || line[p] === '\t')) p++;
+    if (p >= line.length) continue;
+
+    let target = '';
+    let isAngle = false;
+    if (line[p] === '<') {
+      isAngle = true;
+      p++;
+      const start = p;
+      while (p < line.length && line[p] !== '>') {
+        if (line[p] === '\\' && p + 1 < line.length) {
+          p += 2;
+          continue;
+        }
+        p++;
+      }
+      if (p >= line.length || line[p] !== '>') continue;
+      target = line.slice(start, p).trim();
+      p++;
+    } else {
+      const start = p;
+      let depth = 0;
+      while (p < line.length) {
+        if (line[p] === '\\' && p + 1 < line.length) {
+          p += 2;
+          continue;
+        }
+        if (line[p] === '(') {
+          depth++;
+          p++;
+          continue;
+        }
+        if (line[p] === ')') {
+          if (depth === 0) break;
+          depth--;
+          p++;
+          continue;
+        }
+        if (line[p] === ' ' || line[p] === '\t') break;
+        p++;
+      }
+      target = line.slice(start, p).trim();
+    }
+
+    while (p < line.length && (line[p] === ' ' || line[p] === '\t')) p++;
+    if (p < line.length && (line[p] === '"' || line[p] === "'" || line[p] === '(')) {
+      const closeChar = line[p] === '(' ? ')' : line[p];
+      p++;
+      while (p < line.length && line[p] !== closeChar) {
+        if (line[p] === '\\' && p + 1 < line.length) {
+          p += 2;
+          continue;
+        }
+        p++;
+      }
+      if (p < line.length && line[p] === closeChar) {
+        p++;
+        while (p < line.length && (line[p] === ' ' || line[p] === '\t')) p++;
+      }
+    }
+
+    if (p < line.length && line[p] === ')' && target.length > 0) {
+      links.push({ target, isAngle });
+      i = p;
+    }
+  }
+  return links;
+}
+
+function stripHeadingInlineMarkdown(title) {
+  return title
+    .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+    .replace(/\[([^\]]+)\]\[[^\]]*\]/g, '$1')
+    .replace(/`([^`]+)`/g, '$1')
+    .replace(/\*\*([^*]+)\*\*/g, '$1')
+    .replace(/__([^_]+)__/g, '$1')
+    .replace(/\*([^*]+)\*/g, '$1')
+    .replace(/(?<![\p{L}\p{N}])_([^_]+)_(?![\p{L}\p{N}])/gu, '$1')
+    .replace(/~~([^~]+)~~/g, '$1')
+    .replace(/<[^>]+>/g, '');
+}
+
+function githubHeadingSlug(rawTitle) {
+  return stripHeadingInlineMarkdown(rawTitle)
+    .trim()
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N} _-]/gu, '')
+    .replace(/ /g, '-');
+}
+
+function checkMarkdownLinks(root) {
+  const violations = [];
+  const markdownFiles = [];
+  const headingSlugCache = new Map();
+
+  function getHeadingSlugs(filePath) {
+    let cached = headingSlugCache.get(filePath);
+    if (cached) return cached;
+    const content = readFileSync(filePath, 'utf8');
+    const headings = markdownHeadings(physicalLines(content));
+    const slugs = new Set();
+    const counts = new Map();
+    for (const heading of headings) {
+      const base = githubHeadingSlug(heading.title);
+      if (!base) continue;
+      const seen = counts.get(base) ?? 0;
+      counts.set(base, seen + 1);
+      slugs.add(seen === 0 ? base : `${base}-${seen}`);
+    }
+    headingSlugCache.set(filePath, slugs);
+    return slugs;
+  }
+
+  function collectMarkdown(relDir) {
+    const dirPath = relDir ? join(root, relDir) : root;
+    let entries;
+    try {
+      entries = readdirSync(dirPath, { withFileTypes: true }).sort((a, b) =>
+        a.name < b.name ? -1 : a.name > b.name ? 1 : 0,
+      );
+    } catch (error) {
+      violations.push(issue(relDir || '.', null, `Cannot scan markdown directory (${error.code ?? 'unknown error'})`));
+      return;
+    }
+
+    for (const entry of entries) {
+      const relPath = relDir ? `${relDir}/${entry.name}` : entry.name;
+      const fullPath = join(root, relPath);
+
+      if (entry.isDirectory()) {
+        if (markdownSkipDirs.has(entry.name)) continue;
+        collectMarkdown(relPath);
+        continue;
+      }
+      if (!entry.name.toLowerCase().endsWith('.md')) continue;
+
+      if (entry.isSymbolicLink()) {
+        if (relPath === 'CLAUDE.md') {
+          try {
+            const linkTarget = readlinkSync(fullPath, 'utf8');
+            const realTarget = realpathSync.native(fullPath);
+            if (linkTarget === 'AGENTS.md' && insideRoot(root, realTarget) && statSync(realTarget).isFile()) {
+              continue;
+            }
+          } catch {
+            // Fall through to report dangling/broken CLAUDE.md symlink
+          }
+        }
+        try {
+          const realTarget = realpathSync.native(fullPath);
+          if (!insideRoot(root, realTarget) || !statSync(realTarget).isFile()) {
+            violations.push(issue(relPath, null, 'Markdown symbolic link resolves outside the repository or not to a regular file'));
+            continue;
+          }
+          markdownFiles.push({ relPath, fullPath, readPath: realTarget });
+        } catch (error) {
+          violations.push(issue(relPath, null, `Broken markdown symbolic link (${error.code ?? 'unknown error'})`));
+        }
+        continue;
+      }
+
+      if (entry.isFile()) {
+        markdownFiles.push({ relPath, fullPath, readPath: fullPath });
+      }
+    }
+  }
+
+  function validateTarget(relPath, fullPath, lineNumber, rawTarget, isAngle) {
+    const target = rawTarget.trim();
+    if (!target || target.startsWith('#') || externalSchemeRegex.test(target)) return;
+    if (isAngle && relPath.startsWith('work/_templates/')) return;
+
+    const hashIdx = target.indexOf('#');
+    let pathPart = hashIdx === -1 ? target : target.slice(0, hashIdx);
+    let anchor = hashIdx === -1 ? null : target.slice(hashIdx + 1);
+    const queryIdx = pathPart.indexOf('?');
+    if (queryIdx !== -1) pathPart = pathPart.slice(0, queryIdx);
+    try {
+      pathPart = decodeURIComponent(pathPart);
+    } catch {
+      // Keep raw pathPart when malformed percent-encoding appears
+    }
+    if (anchor !== null) {
+      try {
+        anchor = decodeURIComponent(anchor);
+      } catch {
+        // Keep raw anchor
+      }
+    }
+    if (!pathPart) return;
+
+    if (pathPart.startsWith('/') || /^[A-Za-z]:[\\/]/.test(pathPart)) {
+      violations.push(issue(relPath, lineNumber, `Absolute markdown link path is not allowed: ${target}`));
+      return;
+    }
+
+    const resolved = resolve(dirname(fullPath), pathPart);
+    if (!insideRoot(root, resolved)) {
+      violations.push(issue(relPath, lineNumber, `Markdown link escapes repository root: ${target}`));
+      return;
+    }
+
+    let realTarget;
+    try {
+      realTarget = realpathSync.native(resolved);
+    } catch {
+      violations.push(issue(relPath, lineNumber, `Broken markdown link target: ${target}`));
+      return;
+    }
+    if (!insideRoot(root, realTarget)) {
+      violations.push(issue(relPath, lineNumber, `Markdown link target resolves outside the repository: ${target}`));
+      return;
+    }
+
+    let targetStat;
+    try {
+      targetStat = statSync(realTarget);
+    } catch {
+      violations.push(issue(relPath, lineNumber, `Broken markdown link target: ${target}`));
+      return;
+    }
+    if (!targetStat.isFile() && !targetStat.isDirectory()) {
+      violations.push(issue(relPath, lineNumber, `Markdown link target is not a file or directory: ${target}`));
+      return;
+    }
+
+    if (anchor && targetStat.isFile() && realTarget.toLowerCase().endsWith('.md')) {
+      const slugs = getHeadingSlugs(realTarget);
+      if (!slugs.has(anchor.toLowerCase())) {
+        violations.push(issue(relPath, lineNumber, `Broken markdown heading anchor: ${target}`));
+      }
+    }
+  }
+
+  collectMarkdown('');
+  let checkedLinks = 0;
+
+  for (const { relPath, fullPath, readPath } of markdownFiles) {
+    let content;
+    try {
+      content = readFileSync(readPath, 'utf8');
+    } catch (error) {
+      violations.push(issue(relPath, null, `Cannot read markdown file (${error.code ?? 'unknown error'})`));
+      continue;
+    }
+
+    const visibleLines = visibleMarkdownLines(physicalLines(content));
+    const refDefs = new Map();
+    const defLines = new Set();
+
+    for (const { lineNumber, raw } of visibleLines) {
+      const match = refDefRegex.exec(raw);
+      if (!match) continue;
+      defLines.add(lineNumber);
+      const label = match[1].trim().replace(/\s+/g, ' ').toLowerCase();
+      if (!refDefs.has(label)) {
+        refDefs.set(label, {
+          target: match[2] ?? match[3],
+          isAngle: match[2] !== undefined,
+          lineNumber,
+        });
+      }
+    }
+
+    for (const { lineNumber, text } of visibleLines) {
+      if (defLines.has(lineNumber)) continue;
+      for (const { target, isAngle } of extractInlineLinks(text)) {
+        checkedLinks++;
+        validateTarget(relPath, fullPath, lineNumber, target, isAngle);
+      }
+    }
+
+    for (const { target, isAngle, lineNumber } of refDefs.values()) {
+      checkedLinks++;
+      validateTarget(relPath, fullPath, lineNumber, target, isAngle);
+    }
+  }
+
+  return report(
+    'markdown-links',
+    `Verified ${markdownFiles.length} markdown file(s) and ${checkedLinks} link(s) with 0 dead links`,
+    violations,
+  );
+}
+
 function isIdentifierList(identifiers) {
   return Array.isArray(identifiers) &&
     identifiers.every((identifier) => typeof identifier === 'string' && identifier.trim());
@@ -1356,6 +1743,7 @@ export function runEngineeringOsCheck({ rootDir, allowMissingDocs = false, priva
     ...checkWork(root),
     checkLeaks(root, privateIdentifiers),
     checkClockDeterminism(root),
+    checkMarkdownLinks(root),
   ];
   const errorCount = checks.reduce((total, check) => total + check.violations.length, 0);
   return { ok: errorCount === 0, errorCount, checks };

@@ -21,141 +21,45 @@ const ROOT_DIR = path.resolve(
   '../..',
 );
 
-interface FeatureListDoc {
-  counts: {
-    totalTrackedStories: number;
-    mainnetStories: number;
-    nonMainnetStories: number;
-    v6OpenInteractionsMainnet: number;
-    archerWorkbenchRoles: number;
-    mainnetBatches: number;
-  };
-  integrationSteward: { role: string; exclusivePaths: string[] };
-  archerRoleOwnership: Array<{ role: string; exclusivePaths: string[] }>;
-  optionalPilotRoles: Array<{ role: string; exclusivePaths: string[] }>;
-  mainnetStories: Array<{
-    id: string;
-    title: string;
-    batch: string;
-    leadRole: string;
-    designStatus: string;
-    status: string;
-    tests: string[];
-    macScreenshots: string[];
-    iosScreenshots: string[];
-    evidence: unknown;
-  }>;
-  nonMainnetScope: {
-    groups: Record<
-      string,
-      Array<{
-        id: string;
-        tests: string[];
-        macScreenshots: string[];
-        iosScreenshots: string[];
-        evidence: unknown;
-      }>
-    >;
-  };
-}
-
 describe('F0 Repository Integrity, Fixtures, Drizzle & Client Runtime', () => {
-  describe('docs/feature-list.json & 41+1 Zero-Overlap Archer Ownership', () => {
-    const featureList = JSON.parse(
-      fs.readFileSync(path.join(ROOT_DIR, 'docs/feature-list.json'), 'utf8'),
-    ) as FeatureListDoc;
-
-    it('registers exactly 102 unique mainnet US + 62 isolated non-mainnet US (164 total) with tracking fields', () => {
-      expect(featureList.mainnetStories).toHaveLength(102);
-      expect(featureList.counts.mainnetStories).toBe(102);
-      expect(featureList.counts.nonMainnetStories).toBe(62);
-      expect(featureList.counts.totalTrackedStories).toBe(164);
-
-      const ids = featureList.mainnetStories.map((s) => s.id);
-      expect(new Set(ids).size).toBe(102);
-
-      for (const story of featureList.mainnetStories) {
-        expect(story.id).toMatch(/^US-\d{3}$/);
-        expect(story.title.length).toBeGreaterThan(0);
-        expect(story.batch.length).toBeGreaterThan(0);
-        expect(story.leadRole.length).toBeGreaterThan(0);
-        expect(['planned', 'in_progress', 'verified']).toContain(story.status);
-        expect(Array.isArray(story.tests)).toBe(true);
-        expect(Array.isArray(story.macScreenshots)).toBe(true);
-        expect(Array.isArray(story.iosScreenshots)).toBe(true);
-        expect('evidence' in story).toBe(true);
-        if (story.status === 'verified') {
-          expect(story.tests.length).toBeGreaterThan(0);
-          expect(story.macScreenshots.length).toBeGreaterThan(0);
-          expect(story.iosScreenshots.length).toBeGreaterThan(0);
-          expect(story.evidence).toBeTruthy();
-        }
-      }
-
-      const nonMainnetStories = Object.values(
-        featureList.nonMainnetScope.groups,
-      ).flatMap((arr) => arr);
-      expect(nonMainnetStories).toHaveLength(62);
-      for (const story of nonMainnetStories) {
-        expect(story.id).toMatch(/^US-\d{3}$/);
-        expect(Array.isArray(story.tests)).toBe(true);
-        expect(Array.isArray(story.macScreenshots)).toBe(true);
-        expect(Array.isArray(story.iosScreenshots)).toBe(true);
-        expect('evidence' in story).toBe(true);
-      }
-
-      const nonMainnetIds = nonMainnetStories.map((item) => item.id);
-      expect(new Set([...ids, ...nonMainnetIds]).size).toBe(164);
-    });
-
-    it('tracks exactly 36 V6 partial-interaction items matching docs/ui-v6-open-interactions.md', () => {
-      const partialStories = featureList.mainnetStories.filter(
-        (s) => s.designStatus === '部分',
-      );
-      expect(partialStories).toHaveLength(36);
-      expect(featureList.counts.v6OpenInteractionsMainnet).toBe(36);
-
-      const md = fs.readFileSync(
-        path.join(ROOT_DIR, 'docs/ui-v6-open-interactions.md'),
-        'utf8',
-      );
-      for (const s of partialStories) {
-        expect(md).toContain(`\`${s.id}\``);
-      }
-    });
-
-    it('enforces mutually exclusive non-overlapping directory prefixes across all 41+1 roles + Role I + optional pilots', () => {
-      // 41 original workbench roles + P-ctrl (+1) = 42
-      expect(featureList.archerRoleOwnership).toHaveLength(42);
-      expect(
-        featureList.archerRoleOwnership.some((r) => r.role === 'P-ctrl'),
-      ).toBe(true);
-
-      const allRoles = [
-        featureList.integrationSteward,
-        ...featureList.archerRoleOwnership,
-        ...featureList.optionalPilotRoles,
+  describe('Thin Governance Entry Docs & CLAUDE.md Symlink Integrity', () => {
+    it('maintains required thin entry docs, core contracts, true CLAUDE.md -> AGENTS.md symlink, and purges stale docs/reviews', () => {
+      const requiredEntries = [
+        'AGENTS.md',
+        'README.md',
+        'CONTRIBUTING.md',
+        'SECURITY.md',
+        'BETS.md',
+        'docs/engineering-os.md',
+        'docs/setup/macos-local-setup.md',
+        'work/_templates/intent.md',
+        'work/_templates/spec.md',
+        'contracts/index.ts',
+        'contracts/design-tokens.ts',
+        'contracts/identity.ts',
+        'db/schema/index.ts',
+        'db/migrations/0000_f0_init.sql',
+        'db/pools.ts',
       ];
+      for (const rel of requiredEntries) {
+        expect(
+          fs.existsSync(path.join(ROOT_DIR, rel)),
+          `Missing required entry: ${rel}`,
+        ).toBe(true);
+      }
 
-      const rolePaths = allRoles.flatMap((r) =>
-        r.exclusivePaths.map((p) => ({ role: r.role, path: p })),
+      const claudePath = path.join(ROOT_DIR, 'CLAUDE.md');
+      const claudeStat = fs.lstatSync(claudePath);
+      expect(claudeStat.isSymbolicLink()).toBe(true);
+      expect(fs.readlinkSync(claudePath)).toBe('AGENTS.md');
+      expect(fs.readFileSync(claudePath, 'utf8')).toBe(
+        fs.readFileSync(path.join(ROOT_DIR, 'AGENTS.md'), 'utf8'),
       );
 
-      for (let i = 0; i < rolePaths.length; i++) {
-        for (let j = i + 1; j < rolePaths.length; j++) {
-          const a = rolePaths[i]!;
-          const b = rolePaths[j]!;
-          if (a.role === b.role) continue;
-          const overlaps =
-            a.path === b.path ||
-            a.path.startsWith(b.path) ||
-            b.path.startsWith(a.path);
-          expect(
-            overlaps,
-            `Path overlap detected between ${a.role}:${a.path} and ${b.role}:${b.path}`,
-          ).toBe(false);
-        }
-      }
+      expect(fs.existsSync(path.join(ROOT_DIR, 'docs/reviews'))).toBe(false);
+      expect(fs.existsSync(path.join(ROOT_DIR, 'docs/feature-list.json'))).toBe(
+        false,
+      );
     });
   });
 

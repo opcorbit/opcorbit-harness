@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { fireEvent, render, screen } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import { ByosBoundaryBanner } from '../components/ByosBoundaryBanner';
@@ -93,9 +94,13 @@ describe('IP01 S04 decision states', () => {
 
 describe('IP01 S04 B5 banner', () => {
   it('matches the authoritative copy byte for byte and exposes both BYOS audit flags', () => {
-    const spec = readFileSync(resolve(process.cwd(), '../../docs/M0-SPEC.md'), 'utf8');
-    const section = spec.split('## 2. ')[1]?.split('## 3. ')[0];
-    const notice = section?.match(/> `(内部自用模式[^\n]+)`/)?.[1];
+    const identityContract = readFileSync(
+      resolve(dirname(fileURLToPath(import.meta.url)), '../../../../contracts/identity.ts'),
+      'utf8',
+    );
+    const notice = identityContract.match(
+      /INTERNAL_SELF_USE_NOTICE\s*=\s*\n?\s*'(内部自用模式[^']+)'/,
+    )?.[1];
     expect(notice).toBeTruthy();
     const { rerender } = render(<ByosBoundaryBanner executionMode="byos_internal_self_use" />);
     const banner = screen.getByRole('banner');
