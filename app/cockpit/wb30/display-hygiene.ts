@@ -58,10 +58,11 @@ export function formatBotDisplayMeta(
   rawName?: string | null,
   rawResponsibility?: string | null,
 ): { readonly name: string; readonly responsibility: string } {
+  const normalizedId = botId.trim();
   const nameText = rawName?.trim() ?? '';
   const respText = rawResponsibility?.trim() ?? '';
-  const hit = BUILTIN_BY_ID.get(botId) ?? BUILTIN_BY_NAME.get(nameText);
-  if (!hit) return { name: nameText || botId, responsibility: respText };
+  const hit = normalizedId ? BUILTIN_BY_ID.get(normalizedId) : BUILTIN_BY_NAME.get(nameText);
+  if (!hit) return { name: nameText || normalizedId, responsibility: respText };
   const [id, slug, tplName, tplDesc, zhName, zhResp] = hit;
   const useZhName = !nameText || nameText === id || nameText.toLowerCase() === slug || nameText === tplName;
   const useZhResp = !respText || respText === id || respText.toLowerCase() === slug || respText === tplName || respText === tplDesc;

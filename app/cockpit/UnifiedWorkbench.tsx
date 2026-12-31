@@ -2298,7 +2298,7 @@ export function UnifiedWorkbench({
           {wb30Home.brief.title ?? '今日晨报'} · {wb30Home.brief.revision} · 更新于 {dateTime(wb30Home.brief.updatedAt)}
         </p>
       ) : (
-        <p>部分接入 · 暂无可回读的项目晨报。可打开旧版独立演练。</p>
+        <p>{hasStoryOverlay ? '部分接入 · 暂无可回读的项目晨报。可打开旧版独立演练。' : '暂无可回读的项目晨报。'}</p>
       )}
       {hasStoryOverlay && <button onClick={() => launch('brief')}>打开晨晚报演练</button>}
     </div> },

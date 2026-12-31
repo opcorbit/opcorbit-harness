@@ -278,6 +278,7 @@ describe('E-DEC-01: UnifiedWorkbench dependency decoupling & URL sync / dead-cod
     expect(wbSource).not.toMatch(/from\s+['"]\.\/stories\/Workflow['"]/);
     expect(wbSource).toMatch(/storyOverlaySlot\?\.\(/);
     expect(wbSource).toMatch(/const hasStoryOverlay = Boolean\(storyOverlaySlot\)/);
+    expect(wbSource).toMatch(/hasStoryOverlay\s*\?\s*'部分接入 · 暂无可回读的项目晨报。可打开旧版独立演练。'\s*:\s*'暂无可回读的项目晨报。'/);
 
     // AST check: all 3 URL/Hash/History read-write sites are guarded by disableUrlSync + try/catch pushState
     const wbSf = ts.createSourceFile(
@@ -288,12 +289,15 @@ describe('E-DEC-01: UnifiedWorkbench dependency decoupling & URL sync / dead-cod
       ts.ScriptKind.TSX,
     );
     const hasDisableUrlSyncGuard = (block: ts.Block): boolean =>
-      block.statements.some(
-        (stmt) =>
-          ts.isIfStatement(stmt) &&
-          stmt.expression.getText(wbSf).includes('disableUrlSync') &&
-          stmt.thenStatement.getText(wbSf).includes('return'),
-      );
+      block.statements.some((stmt) => {
+        if (!ts.isIfStatement(stmt)) return false;
+        const exprText = stmt.expression.getText(wbSf);
+        return (
+          exprText.includes('disableUrlSync') &&
+          !/!\s*disableUrlSync\b/.test(exprText) &&
+          stmt.thenStatement.getText(wbSf).includes('return')
+        );
+      });
     let guardedHashEffect = false;
     let guardedAddressFn = false;
     let guardedSearchPopstateEffect = false;
@@ -406,10 +410,18 @@ describe('E-DEC-03: Pure display-hygiene & dual-enum runtime-projection (no botI
     expect(formatBotDisplayMeta('bot_engineer', 'Implementation & Verification Engineer', 'engineer').name).toBe('工程师');
     expect(formatBotDisplayMeta('bot_release', 'Release Gate & Audit Steward', 'release').name).toBe('发布专员');
 
-    // Negative controls: custom English bot & user-renamed built-in bot must stay untouched
+    // Negative controls: custom English bot (including colliding with built-in template name) & user-renamed built-in bot must stay untouched
     expect(formatBotDisplayMeta('bot_custom_1', 'Acme Analyst', 'Tracks weekly SaaS pricing')).toEqual({
       name: 'Acme Analyst',
       responsibility: 'Tracks weekly SaaS pricing',
+    });
+    expect(formatBotDisplayMeta('bot_custom_99', 'Chief of Staff Coordinator', 'Tracks weekly SaaS pricing')).toEqual({
+      name: 'Chief of Staff Coordinator',
+      responsibility: 'Tracks weekly SaaS pricing',
+    });
+    expect(formatBotDisplayMeta('', 'Chief of Staff Coordinator', 'cos')).toEqual({
+      name: '幕僚长',
+      responsibility: '统筹进度、重要决定与跨 Bot 协同',
     });
     expect(formatBotDisplayMeta('bot_cos', '北美渠道总管', '专注北美大客户')).toEqual({
       name: '北美渠道总管',
@@ -647,5 +659,185 @@ describe('E-DEC-03: Pure display-hygiene & dual-enum runtime-projection (no botI
         statusLabel: '运行中',
       },
     ]);
+  });
+
+  it('P1-01: never revives a terminal wb30Runs entry during stale isTurnRunning/activeRunId window', () => {
+    const projection = projectWorkbenchRuntime({
+      state: makeBaseState({
+        isTurnRunning: true,
+        activeRunId: 'run-done',
+        activeBotId: 'bot_cos',
+        activeSourceScope: {
+          projectId: 'wb30-opcorbit',
+          botId: 'bot_cos',
+          conversationId: 'conv-1',
+        },
+      }),
+      threads: [{ conversationId: 'conv-1', botId: 'bot_cos', title: '已完结对话' }],
+      wb30Runs: { 'run-done': makeRun('run-done', 'conv-1', 'bot_cos', 'completed') },
+      latestRunIdByConv: { 'conv-1': 'run-done' },
+    });
+    expect(getConversationRunIndicator(projection, 'conv-1')).toBe('idle');
+    expect(projection.activeTasks.some((t) => t.id === 'run:run-done')).toBe(false);
+    expect(projection.activeTasks).toEqual([]);
+  });
+
+  it('P1-02 / G-P1-02: reconciles same decisionId across state.decisions and wb30Home.decisions without leaking deferred or resolved items', () => {
+    const projection = projectWorkbenchRuntime({
+      state: makeBaseState({
+        decisions: [
+          {
+            id: 'dec-deferred-overlap',
+            botId: 'bot_cos',
+            botName: '幕僚长',
+            title: '暂缓决定',
+            summary: 'legacy 保留 read，wb30Home 已 deferred',
+            mode: 'single',
+            riskLevel: 'low',
+            state: 'read',
+            options: [],
+            createdAt: '2026-12-31T08:00:00.000Z',
+          },
+          {
+            id: 'dec-stale-home-overlap',
+            botId: 'bot_researcher',
+            botName: '研究员',
+            title: '已批准但 home 滞后',
+            summary: 'legacy 已 approved_persisted，home 仍滞后 pending',
+            mode: 'single',
+            riskLevel: 'low',
+            state: 'approved_persisted',
+            options: [],
+            createdAt: '2026-12-31T08:00:00.000Z',
+          },
+          {
+            id: 'dec-still-pending-overlap',
+            botId: 'bot_cos',
+            botName: '幕僚长',
+            title: '双源均待决定',
+            summary: 'legacy read + home pending',
+            mode: 'single',
+            riskLevel: 'low',
+            state: 'read',
+            options: [],
+            createdAt: '2026-12-31T08:00:00.000Z',
+          },
+        ],
+      }),
+      threads: [
+        { conversationId: 'conv-deferred', botId: 'bot_cos', title: '已暂缓会话' },
+        { conversationId: 'conv-approved-stale', botId: 'bot_researcher', title: '已批准滞后会话' },
+        { conversationId: 'conv-still-pending', botId: 'bot_cos', title: '双源均待决定会话' },
+      ],
+      wb30Home: {
+        decisions: [
+          {
+            decisionId: 'dec-deferred-overlap',
+            botId: 'bot_cos',
+            space: { kind: 'project', projectId: 'wb30-opcorbit' },
+            decisionVersion: 1,
+            revision: 'rev-2',
+            policyEpoch: 1,
+            title: '暂缓决定',
+            summary: '已暂缓',
+            state: 'pending',
+            unread: false,
+            deferred: true,
+            hasVerifiedOriginalSource: true,
+            updatedAt: '2026-12-31T08:10:00.000Z',
+          },
+          {
+            decisionId: 'dec-stale-home-overlap',
+            botId: 'bot_researcher',
+            space: { kind: 'project', projectId: 'wb30-opcorbit' },
+            decisionVersion: 1,
+            revision: 'rev-1',
+            policyEpoch: 1,
+            title: '已批准但 home 滞后',
+            summary: '滞后快照',
+            state: 'pending',
+            unread: true,
+            deferred: false,
+            hasVerifiedOriginalSource: true,
+            updatedAt: '2026-12-31T08:05:00.000Z',
+          },
+          {
+            decisionId: 'dec-still-pending-overlap',
+            botId: 'bot_cos',
+            space: { kind: 'project', projectId: 'wb30-opcorbit' },
+            decisionVersion: 1,
+            revision: 'rev-1',
+            policyEpoch: 1,
+            title: '双源均待决定',
+            summary: '等待确认',
+            state: 'pending',
+            unread: true,
+            deferred: false,
+            hasVerifiedOriginalSource: true,
+            updatedAt: '2026-12-31T08:05:00.000Z',
+          },
+        ],
+      },
+      decisionConversationMap: {
+        'dec-deferred-overlap': 'conv-deferred',
+        'dec-stale-home-overlap': 'conv-approved-stale',
+        'dec-still-pending-overlap': 'conv-still-pending',
+      },
+    });
+    expect(getConversationRunIndicator(projection, 'conv-deferred')).toBe('idle');
+    expect(getConversationRunIndicator(projection, 'conv-approved-stale')).toBe('idle');
+    expect(getConversationRunIndicator(projection, 'conv-still-pending')).toBe('needs_decision');
+  });
+
+  it('P1-03 / S2-01: strips blank IDs, deduplicates active tasks across duplicate wb30Runs/pre-SSE turns, and guards prototype keys', () => {
+    const dupRun = makeRun('run-dup', 'conv-dup', 'bot_cos', 'running');
+    const projection = projectWorkbenchRuntime({
+      state: makeBaseState({
+        isTurnRunning: true,
+        activeRunId: null,
+        activeBotId: 'bot_cos',
+        activeSourceScope: null,
+        bots: [
+          { id: 'bot_cos', name: '幕僚长', status: 'running', pendingNeedsYouCount: 0 },
+          { id: '   ', name: '空白幽灵', status: 'running', pendingNeedsYouCount: 0 },
+        ],
+      }),
+      threads: [
+        { conversationId: '', botId: 'bot_cos', title: '空会话' },
+        { conversationId: '   ', botId: 'bot_cos', title: '空白会话' },
+        { conversationId: 'conv-dup', botId: 'bot_cos', title: '正常去重会话' },
+      ],
+      wb30Runs: {
+        'run-dup': dupRun,
+        'alias-dup': dupRun,
+        'run-blank-id': makeRun('   ', 'conv-dup', 'bot_cos', 'running'),
+      },
+      latestRunIdByConv: {
+        '': 'run-dup',
+        '   ': 'run-dup',
+        ' conv-dup ': 'run-dup',
+      },
+    });
+
+    expect(Object.keys(projection.indicatorByConversationId)).toEqual(['conv-dup']);
+    expect(getConversationRunIndicator(projection, '')).toBe('idle');
+    expect(getConversationRunIndicator(projection, '   ')).toBe('idle');
+    expect(getConversationRunIndicator(projection, 'toString')).toBe('idle');
+    expect(getConversationRunIndicator(projection, 'constructor')).toBe('idle');
+    expect(getConversationRunIndicator(projection, 'conv-dup')).toBe('running');
+    expect(projection.activeTasks).toHaveLength(1);
+    expect(projection.activeTasks[0]?.id).toBe('run:run-dup');
+
+    // Blank-only turn state must not synthesize a blank-title task
+    const blankTurnProjection = projectWorkbenchRuntime({
+      state: makeBaseState({
+        isTurnRunning: true,
+        activeRunId: '   ',
+        activeBotId: '   ',
+        activeSourceScope: { projectId: 'wb30-opcorbit', botId: '  ', conversationId: '  ' },
+      }),
+    });
+    expect(blankTurnProjection.activeTasks).toEqual([]);
+    expect(blankTurnProjection.indicatorByConversationId).toEqual({});
   });
 });
