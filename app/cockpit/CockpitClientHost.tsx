@@ -9,7 +9,7 @@
 
 'use client';
 
-import { useCallback, useState } from 'react';
+import { useCallback } from 'react';
 import { Plane1ThinHostApp } from '@opcorbit/plane1-cockpit-runtime/host';
 import type {
   Plane1HostBootstrapConfig,
@@ -30,15 +30,17 @@ export interface CockpitClientHostProps {
 }
 
 export function CockpitClientHost({ config }: CockpitClientHostProps) {
-  const [hydrationError, setHydrationError] = useState<string | null>(null);
-  const [mountKey, setMountKey] = useState(0);
-
-  // Read optional out-of-band bridge token if host injected one; otherwise the same-origin
-  // loopback proxy `/api/plane1/*` attaches the server-side local runtime session token.
-  const sessionToken =
-    typeof window !== 'undefined'
-      ? (window.__OPCORBIT_PLANE1_HOST_BRIDGE__?.getSessionToken?.() ?? '')
-      : '';
+  // null permits the local proxy's default session. An injected bridge owns
+  // the identity even when its credential is temporarily empty.
+  const readSessionToken = useCallback((): string | null => {
+    const bridge = typeof window === 'undefined' ? undefined : window.__OPCORBIT_PLANE1_HOST_BRIDGE__;
+    if (bridge == null) return null;
+    try {
+      return bridge.getSessionToken?.() ?? '';
+    } catch {
+      return '';
+    }
+  }, []);
 
   // Independent high-risk human confirmation flow (strictly separated from sessionToken).
   const requestHumanConfirmToken = useCallback(
@@ -66,47 +68,13 @@ export function CockpitClientHost({ config }: CockpitClientHostProps) {
       }}
       data-testid="web-cockpit-host"
     >
-      {hydrationError && (
-        <div
-          role="alert"
-          data-testid="web-cockpit-runtime-offline-banner"
-          style={{
-            flexShrink: 0,
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            gap: 12,
-            padding: '8px 14px',
-            background: '#fef2f2',
-            color: '#991b1b',
-            borderBottom: '1px solid #fecaca',
-            fontSize: 12.5,
-          }}
-        >
-          <span>
-            本地 Plane 1 运行时未连通（禁止展示伪造样例数据）：{hydrationError}
-          </span>
-          <button
-            type="button"
-            className="p1-btn"
-            onClick={() => {
-              setHydrationError(null);
-              setMountKey((k) => k + 1);
-            }}
-          >
-            重试连接
-          </button>
-        </div>
-      )}
-
       <div style={{ flex: 1, minHeight: 0, display: 'flex' }}>
         <Plane1ThinHostApp
-          key={mountKey}
           config={config}
-          sessionToken={sessionToken}
+          sessionToken=""
+          readSessionToken={readSessionToken}
           requestHumanConfirmToken={requestHumanConfirmToken}
           initialTheme="light"
-          onHydrationError={setHydrationError}
         />
       </div>
     </div>

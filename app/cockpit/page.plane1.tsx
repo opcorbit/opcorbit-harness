@@ -42,22 +42,30 @@ export default async function CockpitPage() {
   if (!isExactLoopbackHost(host)) {
     notFound();
   }
-  if (forwardedHost && !isExactLoopbackHost(forwardedHost)) {
+  if (forwardedHost !== null && (!isExactLoopbackHost(forwardedHost) ||
+      forwardedHost.trim().toLowerCase() !== host?.trim().toLowerCase())) {
     notFound();
   }
 
-  const runtimeOrigin = (
-    process.env.PLANE1_RUNTIME_URL ?? 'http://127.0.0.1:4310'
-  ).replace(/\/+$/, '');
+  let targetUrl: string | null = null;
+  try {
+    const runtime = new URL(process.env.PLANE1_RUNTIME_URL ?? 'http://127.0.0.1:4310');
+    if (runtime.protocol === 'http:' && isExactLoopbackHost(runtime.host)) {
+      targetUrl = `${runtime.origin}/__local-browser-target?tag=web-cockpit-live`;
+    }
+  } catch {
+    // An invalid upstream is diagnosed by the same-origin health probe.
+  }
 
   // Public non-secret bootstrap config ONLY (ZERO sessionToken / humanConfirmToken in HTML/RSC).
   const bootstrapConfig: Plane1HostBootstrapConfig = {
     apiBaseUrl: '',
+    ip01Preview: process.env.OPCORBIT_IP01_PREVIEW === '1' || Boolean(process.env.IP01_DEPLOYMENT_ID?.trim()),
     executionMode: 'byos_internal_self_use',
     initialBotId: null,
     initialWorktreeId: null,
     initialBrowserSessionId: 'cockpit-browser-main',
-    initialBrowserTargetUrl: `${runtimeOrigin}/__local-browser-target?tag=web-cockpit-live`,
+    initialBrowserTargetUrl: targetUrl,
   };
 
   return <CockpitClientHost config={bootstrapConfig} />;

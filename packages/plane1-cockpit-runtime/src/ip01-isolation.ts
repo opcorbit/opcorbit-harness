@@ -8,7 +8,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { z } from 'zod';
-import { IP01_AUDIT_FILE, Ip01HostAudit, type Ip01AuditPlan } from './ip01-host-audit.ts';
+import { IP01_AUDIT_FILE, Ip01HostAudit, type Ip01AuditEvent, type Ip01AuditObserver, type Ip01AuditPlan,
+  type Ip01HostAuditExpectation, type Ip01HostEventInput, type Ip01IndependentCallTrace } from './ip01-host-audit.ts';
+import { IP01_INTERNAL_MODE, IP01_INTERNAL_NOTICE, type Ip01HealthStatus, type Ip01Role } from './client-types.ts';
 
 export const IP01_CHANNELS = Object.freeze(['offline-stub'] as const);
 export type Ip01Channel = (typeof IP01_CHANNELS)[number];
@@ -64,6 +66,7 @@ type ReadonlyReason =
   | 'host_stopped';
 
 export interface Ip01HostStatus {
+  readonly deploymentId: string;
   readonly state: 'ready' | 'readonly_pending_verification';
   readonly reason: ReadonlyReason | null;
   readonly bootGeneration: number;
@@ -80,7 +83,7 @@ function required(env: NodeJS.ProcessEnv, name: string): string {
   return value;
 }
 
-function resolvePersistentRoot(input: string): string {
+function resolvePersistentRoot(input: string, configuredTmpdir?: string): string {
   if (!path.isAbsolute(input)) throw new Error('IP01_ROOT must be an absolute persistent path');
   let root: string;
   try {
@@ -89,9 +92,9 @@ function resolvePersistentRoot(input: string): string {
   } catch {
     throw new Error('IP01_ROOT must be an existing persistent directory');
   }
-  const temporaryRoots = [os.tmpdir(), '/tmp', '/var/tmp', '/run', '/dev/shm'].flatMap((candidate) => {
+  const temporaryRoots = [configuredTmpdir, process.env.TMPDIR, os.tmpdir(), '/tmp', '/var/tmp', '/run', '/dev/shm'].flatMap((candidate) => {
     try {
-      return [fs.realpathSync(candidate)];
+      return candidate ? [fs.realpathSync(candidate)] : [];
     } catch {
       return [];
     }
@@ -121,7 +124,7 @@ export function readIp01Config(env: NodeJS.ProcessEnv, hostId = os.hostname()): 
     throw new Error('IP01_CHANNELS only allows offline-stub');
   }
 
-  const root = resolvePersistentRoot(required(env, 'IP01_ROOT'));
+  const root = resolvePersistentRoot(required(env, 'IP01_ROOT'), env.TMPDIR);
   const rawPort = required(env, 'PLANE1_PORT');
   const port = Number(rawPort);
   if (!/^[1-9]\d{0,4}$/.test(rawPort) || port > 65_535) {
@@ -145,6 +148,7 @@ export function readIp01Config(env: NodeJS.ProcessEnv, hostId = os.hostname()): 
 }
 
 class SecondHostError extends Error {}
+class WrongPgMajorError extends Error {}
 
 export async function verifyPostgresIp01Deployment(config: Ip01Config): Promise<Ip01PgLease> {
   const { Client } = await import('pg');
@@ -171,9 +175,14 @@ export async function verifyPostgresIp01Deployment(config: Ip01Config): Promise<
   };
   try {
     await client.connect();
-    const result = await client.query<{ pgIdentity: string }>(
-      `SELECT system_identifier::text || ':' || current_database() AS "pgIdentity" FROM pg_catalog.pg_control_system()`,
+    const result = await client.query<{ pgIdentity: string; serverVersionNum: number }>(
+      `SELECT system_identifier::text || ':' || current_database() AS "pgIdentity",
+        current_setting('server_version_num')::int AS "serverVersionNum" FROM pg_catalog.pg_control_system()`,
     );
+    const version = result.rows[0]?.serverVersionNum;
+    if (typeof version !== 'number' || !Number.isInteger(version) || version < 180000 || version >= 190000) {
+      throw new WrongPgMajorError('IP01 requires PostgreSQL 18');
+    }
     const pgIdentity = result.rows[0]?.pgIdentity ?? '';
     let nodes: readonly Ip01NodeIdentity[] = [];
     if (pgIdentity === config.identity.pgIdentity) {
@@ -261,7 +270,11 @@ function sameDeployment(previous: Manifest, identity: Ip01DeploymentIdentity): b
   return sameNode(previous.identity, identity) && previous.identity.pgIdentity === identity.pgIdentity;
 }
 
-export async function prepareIp01Host(config: Ip01Config, verify: Ip01PgVerifier = verifyPostgresIp01Deployment) {
+export async function prepareIp01Host(
+  config: Ip01Config,
+  verify: Ip01PgVerifier = verifyPostgresIp01Deployment,
+  observeAudit?: Ip01AuditObserver,
+) {
   const { identity } = config;
   const file = path.join(identity.root, deploymentFile);
   const attemptId = `boot-${randomUUID()}`;
@@ -272,6 +285,8 @@ export async function prepareIp01Host(config: Ip01Config, verify: Ip01PgVerifier
   let reason: ReadonlyReason | null = null;
   let stopped = false;
   let constructed = false;
+  let startRecorded = false;
+  let notifyStatus = () => {};
 
   const release = async () => {
     try {
@@ -299,7 +314,8 @@ export async function prepareIp01Host(config: Ip01Config, verify: Ip01PgVerifier
     }
     const auditPath = path.join(identity.root, IP01_AUDIT_FILE);
     const hadAudit = fs.existsSync(auditPath);
-    const audit = new Ip01HostAudit(identity.root, manifestOnDisk !== null);
+    const audit = new Ip01HostAudit(identity.root, manifestOnDisk !== null, () => notifyStatus());
+    if (observeAudit) audit.observeEvents(observeAudit);
     if (!manifestOnDisk && hadAudit && reason === null) {
       // Before an identity is registered the file can only contain read-only boots.
       // This detects deletion of the deployment marker after a successful boot.
@@ -316,12 +332,24 @@ export async function prepareIp01Host(config: Ip01Config, verify: Ip01PgVerifier
     if (reason === null) {
       try {
         postgres = await verify(config);
-        postgres.onLost?.(() => { reason ??= 'pg_unavailable'; });
+        postgres.onLost?.(() => {
+          if (reason !== null) return;
+          reason = 'pg_unavailable';
+          notifyStatus();
+          if (startRecorded) {
+            try {
+              audit.recordHostEvent(bootGeneration, randomUUID(), { type: 'readonly_entered', reason });
+            } catch {
+              // The audit has frozen. The lease loss remains the first cause.
+            }
+          }
+        });
         const { evidence } = postgres;
         if (evidence.pgIdentity !== identity.pgIdentity) reason = 'wrong_pg_identity';
         else if (evidence.nodes.length !== 1 || !sameNode(evidence.nodes[0], identity)) reason = 'node_identity_unverified';
       } catch (error) {
-        reason = error instanceof SecondHostError ? 'second_host' : 'pg_unavailable';
+        reason = error instanceof SecondHostError ? 'second_host'
+          : error instanceof WrongPgMajorError ? 'wrong_pg_identity' : 'pg_unavailable';
       }
     }
 
@@ -350,18 +378,41 @@ export async function prepareIp01Host(config: Ip01Config, verify: Ip01PgVerifier
         reason = 'deployment_identity_mismatch';
       }
     }
-    audit.recordStart(bootGeneration, attemptId, reason === null ? 'ready' : 'readonly_pending_verification', reason);
+    const canAppend = () => reason !== 'second_host' && (ownsRoot && reason === null ||
+      audit.inspect().records.every((record) => record.bootGeneration <= bootGeneration));
+    const startupAudit = Object.freeze({ attemptId, durableStart: audit.inspect().records.length });
+    if (canAppend()) {
+      try {
+        audit.recordStart(bootGeneration, attemptId, reason === null ? 'ready' : 'readonly_pending_verification', reason);
+        startRecorded = true;
+      } catch {
+        reason ??= 'audit_integrity_unverified';
+      }
+    }
     if (reason !== null) await release();
 
     const status = (): Ip01HostStatus => {
       const currentReason = stopped ? 'host_stopped' : reason ?? (audit.frozen ? 'audit_integrity_unverified' : null);
       return Object.freeze({
+        deploymentId: identity.deploymentId,
         state: currentReason === null ? 'ready' : 'readonly_pending_verification',
         reason: currentReason,
         bootGeneration,
         channels: IP01_CHANNELS,
       });
     };
+    const statusListeners = new Set<(value: Ip01HostStatus) => void>();
+    notifyStatus = () => {
+      const current = status();
+      for (const listener of statusListeners) {
+        try {
+          listener(current);
+        } catch {
+          statusListeners.delete(listener);
+        }
+      }
+    };
+
     const assertCanStart = () => {
       const { reason } = status();
       if (reason !== null) throw new Error(`IP01 readonly_pending_verification: ${reason}`);
@@ -372,12 +423,39 @@ export async function prepareIp01Host(config: Ip01Config, verify: Ip01PgVerifier
       return channel;
     };
 
+    const recordEvent = (event: Ip01HostEventInput, id: string = randomUUID()): boolean => {
+      if (!canAppend()) return false;
+      try {
+        audit.recordHostEvent(bootGeneration, id, event);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    let startupRefreshRecorded = false;
     return Object.freeze({
       status,
+      subscribeStatus(listener: (value: Ip01HostStatus) => void): () => void {
+        statusListeners.add(listener);
+        return () => { statusListeners.delete(listener); };
+      },
+      recordEvent,
+      recordStartupRefreshSuppressed(): void {
+        startupRefreshRecorded ||= recordEvent({ type: 'refresh_suppressed', phase: 'startup' }, attemptId);
+      },
       audit: Object.freeze({
+        startup: startupAudit,
         inspect: () => audit.inspect(),
+        observeEvents: (observer: Ip01AuditObserver) => audit.observeEvents(observer),
         records: () => audit.records(),
         report: (id: string) => audit.report(id),
+        verifyReconciliation: (
+          expected: readonly Ip01HostAuditExpectation[],
+          trace: readonly Ip01IndependentCallTrace[],
+          emitted: readonly Ip01AuditEvent[],
+          durableStart: number,
+        ) => canAppend() ? audit.verifyReconciliation(bootGeneration, randomUUID(), expected, trace, emitted, durableStart)
+          : ['audit_generation_unverified'],
       }),
       assertCanStart,
       assertChannel,
@@ -391,8 +469,9 @@ export async function prepareIp01Host(config: Ip01Config, verify: Ip01PgVerifier
       async stop() {
         if (stopped) return;
         stopped = true;
+        notifyStatus();
         try {
-          audit.recordStop(bootGeneration, attemptId);
+          if (startRecorded && canAppend()) audit.recordStop(bootGeneration, attemptId);
         } finally {
           await release();
         }
@@ -402,4 +481,72 @@ export async function prepareIp01Host(config: Ip01Config, verify: Ip01PgVerifier
     await release();
     throw error;
   }
+}
+
+
+export type Ip01Host = Awaited<ReturnType<typeof prepareIp01Host>>;
+
+export function ip01HealthStatus(host: Ip01Host): Ip01HealthStatus {
+  return {
+    ...host.status(), mode: IP01_INTERNAL_MODE, notice: IP01_INTERNAL_NOTICE,
+    retryInterceptionSupported: false, externalCustomerDeliveryBlocked: true,
+  };
+}
+
+export function recordIp01Readonly(host: Ip01Host, attemptId: string): void {
+  const { reason } = host.status();
+  if (reason) host.recordEvent({ type: 'readonly_entered', reason }, attemptId);
+}
+
+export function ip01ReadonlyBody(host: Ip01Host) {
+  return { ok: false, code: 'IP01_READ_ONLY', ip01: ip01HealthStatus(host) };
+}
+
+export function recordIp01DiagnosticProbe(host: Ip01Host, reconnect: boolean): string | undefined {
+  if (host.status().state === 'ready') return undefined;
+  const attemptId = randomUUID();
+  host.recordEvent({ type: reconnect ? 'reconnect_checked' : 'cold_open_handshake' }, attemptId);
+  recordIp01Readonly(host, attemptId);
+  return attemptId;
+}
+
+export type Ip01RoleCheckResult =
+  | Ip01Role
+  | { readonly role: Ip01Role; readonly actorId: string }
+  | 'unverified'
+  | 'forbidden'
+  | 'unavailable';
+
+export async function checkIp01HostAccess(
+  host: Ip01Host,
+  reconnect: boolean,
+  verifyRole: () => Promise<Ip01RoleCheckResult>,
+) {
+  const attemptId = randomUUID();
+  const unavailable = () => {
+    recordIp01Readonly(host, attemptId);
+    return { status: 423, body: { ...ip01ReadonlyBody(host), attemptId } };
+  };
+  if (!host.recordEvent({ type: reconnect ? 'reconnect_checked' : 'cold_open_handshake' }, attemptId) ||
+    host.status().state !== 'ready') return unavailable();
+
+  const verified = await verifyRole().catch(() => 'unavailable' as const);
+  if (host.status().state !== 'ready') return unavailable();
+  const role = typeof verified === 'object' ? verified.role : verified;
+  const actorId = typeof verified === 'object' && verified.actorId.trim().length > 0
+    ? verified.actorId.trim()
+    : undefined;
+  if (role !== 'owner' && role !== 'reviewer') {
+    if (!host.recordEvent({ type: 'role_rejected', reason: role }, attemptId)) return unavailable();
+    return {
+      status: role === 'unavailable' ? 503 : role === 'forbidden' ? 403 : 401,
+      body: { ok: false, code: 'ACCESS_LOST', attemptId },
+    };
+  }
+  if (!host.recordEvent({ type: 'role_verified', role }, attemptId)) return unavailable();
+  return { status: 200, body: {
+    ok: true, role, canManage: role === 'owner',
+    ...(actorId ? { actorId } : {}),
+    ip01: ip01HealthStatus(host), attemptId,
+  } };
 }
