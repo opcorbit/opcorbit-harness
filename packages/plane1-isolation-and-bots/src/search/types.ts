@@ -70,6 +70,9 @@ export interface CrossSessionSearchHit {
 export interface CrossSessionSearchResult {
   total: number;
   hits: CrossSessionSearchHit[];
+  degraded?: boolean;
+  source?: 'pg' | 'memory_fallback';
+  degradedReason?: string;
 }
 
 export interface SessionTraceTimeline {
@@ -80,6 +83,18 @@ export interface SessionTraceTimeline {
   toolTraceCount: number;
   screenshotCount: number;
   revocationEventCount: number;
+  degraded?: boolean;
+  source?: 'pg' | 'memory_fallback';
+  degradedReason?: string;
+}
+
+export interface PgCrossSessionSearchOptions {
+  maxQueryLength?: number;
+  maxTerms?: number;
+  fallbackService?: {
+    search(input: CrossSessionSearchQuery): CrossSessionSearchResult;
+    getSessionTimeline(sessionId: string): SessionTraceTimeline;
+  };
 }
 
 export interface ParameterizedSqlQuery {

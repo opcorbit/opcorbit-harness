@@ -6,7 +6,15 @@ import {
   CrossSessionSearchService,
   PgCrossSessionSearchAdapter,
 } from '../src/search/service.js';
-import { buildCrossSessionSearchSql, buildSessionTimelineSql } from '../src/search/sql-builder.js';
+import {
+  buildCrossSessionSearchSql,
+  buildSessionTimelineSql,
+  CrossSessionSearchError,
+  DEFAULT_MAX_QUERY_LENGTH,
+  DEFAULT_MAX_QUERY_TERMS,
+  MAX_FILTER_ARRAY_ITEMS,
+  MAX_OFFSET,
+} from '../src/search/sql-builder.js';
 import type { PgQueryable, SessionMessageRecord } from '../src/search/types.js';
 
 const testDir = path.dirname(fileURLToPath(import.meta.url));
@@ -190,6 +198,148 @@ describe('CrossSessionSearchService (In-Memory + PG18 Parameterized SQL)', () =>
     expect(pgRes.hits).toHaveLength(1);
     expect(pgRes.hits[0]?.score).toBe(0.75);
     expect(pgRes.hits[0]?.message.toolTrace).toHaveLength(1);
+  });
+
+  it('bounds oversized queries, strips NUL/control chars across all filters & timeline, caps array filters, and aligns tsParam when exceeding maxTerms', () => {
+    const hugeWords = Array.from({ length: 2000 }, (_, i) => `term${i % 30}\u0000\u0007`).join(' ');
+    const manyBots = Array.from({ length: 150 }, (_, i) => `bot_${i}\u0000`);
+    const manyRepos = Array.from({ length: 140 }, (_, i) => `org/repo_${i}\u0007`);
+
+    const built = buildCrossSessionSearchSql({
+      query: hugeWords,
+      botIds: manyBots,
+      repoSlugs: manyRepos,
+      sessionId: 'sess\u0000_alpha\u0001',
+      runId: 'run\u0000_1',
+      taskId: 'task\u0000_2',
+      role: 'assistant' as const,
+      limit: Number.NaN,
+      offset: Number.POSITIVE_INFINITY,
+    });
+
+    expect(built.text).toContain('COUNT(*) OVER()::int AS total_count');
+    // Zero NUL or C0 non-whitespace control chars anywhere in values
+    for (const v of built.values) {
+      const items = Array.isArray(v) ? v : [v];
+      for (const item of items) {
+        if (typeof item === 'string') {
+          expect(item).not.toMatch(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/);
+        }
+      }
+    }
+
+    // tsParam ($1) is bounded to <= 512 chars and <= 16 deduplicated terms
+    const tsParam = String(built.values[0]);
+    expect(tsParam.length).toBeLessThanOrEqual(DEFAULT_MAX_QUERY_LENGTH);
+    expect(tsParam.split(/\s+/).filter(Boolean).length).toBeLessThanOrEqual(DEFAULT_MAX_QUERY_TERMS);
+
+    // Array filters capped at <= 100
+    const arrays = built.values.filter((v): v is string[] => Array.isArray(v));
+    expect(arrays).toHaveLength(2);
+    expect(arrays[0]!.length).toBe(MAX_FILTER_ARRAY_ITEMS);
+    expect(arrays[1]!.length).toBe(MAX_FILTER_ARRAY_ITEMS);
+
+    // NaN limit -> 50, Infinity offset -> 0; huge offset clamped to MAX_OFFSET
+    expect(built.values.slice(-2)).toEqual([50, 0]);
+    const hugeOffset = buildCrossSessionSearchSql({ limit: -9, offset: 999_999 });
+    expect(hugeOffset.values.slice(-2)).toEqual([1, MAX_OFFSET]);
+
+    // buildSessionTimelineSql strips NUL/control chars
+    const tlSql = buildSessionTimelineSql('sess\u0000_beta\u0007');
+    expect(tlSql.values).toEqual(['sess_beta']);
+  });
+
+  it('validates time range & short-circuits empty/inverted ranges before db.query (never swallowed by fallback), parses PG18 bigint/numeric strings, and handles fallback vs fail-closed', async () => {
+    const fallback = new CrossSessionSearchService();
+    fallback.indexBatch(SAMPLE_MESSAGES);
+
+    let callCount = 0;
+    const okDb: PgQueryable = {
+      async query() {
+        callCount++;
+        return {
+          rows: [
+            {
+              id: 'msg_pg_str',
+              session_id: 'sess_alpha',
+              run_id: 'run_100',
+              task_id: 'task_101',
+              bot_id: 'bot_engineer',
+              repo_slug: 'opcorbit/harness-core',
+              role: 'assistant',
+              content: 'PG18 string numeric/bigint row',
+              tool_trace: [],
+              screenshot_refs: [],
+              revocation_events: [],
+              policy_epoch: '5',
+              occurred_at: '2026-12-28T09:00:10.000Z',
+              search_rank: '0.73',
+              total_count: '42',
+            } as unknown as Record<string, unknown>,
+          ] as never[],
+        };
+      },
+    };
+
+    const adapter = new PgCrossSessionSearchAdapter(okDb, { fallbackService: fallback });
+
+    // Invalid time range MUST throw INVALID_TIME_RANGE and MUST NOT be swallowed by fallback
+    await expect(adapter.search({ fromTime: 'not-a-timestamp' })).rejects.toSatisfy(
+      (err: unknown) => err instanceof CrossSessionSearchError && err.code === 'INVALID_TIME_RANGE',
+    );
+    expect(callCount).toBe(0);
+
+    // Inverted time range & explicit whitespace/NUL query short-circuit with 0 db.query calls
+    const inverted = await adapter.search({
+      fromTime: '2026-12-29T00:00:00.000Z',
+      toTime: '2026-12-28T00:00:00.000Z',
+    });
+    expect(inverted).toEqual({ total: 0, hits: [], source: 'pg', degraded: false });
+
+    const blankQuery = await adapter.search({ query: '   \u0000\u0007  ' });
+    expect(blankQuery).toEqual({ total: 0, hits: [], source: 'pg', degraded: false });
+    expect(callCount).toBe(0);
+
+    // query: undefined executes normally and parses stringified PG18 total_count ("42") and search_rank ("0.73")
+    const pgStrRes = await adapter.search({ query: undefined, botId: 'bot_engineer' });
+    expect(callCount).toBe(1);
+    expect(pgStrRes.total).toBe(42);
+    expect(pgStrRes.hits[0]?.score).toBe(0.73);
+    expect(pgStrRes.source).toBe('pg');
+    expect(pgStrRes.degraded).toBe(false);
+
+    // Failing DB degrades cleanly to fallbackService on both search() and getSessionTimeline()
+    const brokenDb: PgQueryable = {
+      async query() {
+        throw new Error('PG_CONN_RESET');
+      },
+    };
+    const degradedAdapter = new PgCrossSessionSearchAdapter(brokenDb, { fallbackService: fallback });
+    const fbSearch = await degradedAdapter.search({ query: '撤权\u0000', hasRevocations: true });
+    expect(fbSearch.source).toBe('memory_fallback');
+    expect(fbSearch.degraded).toBe(true);
+    expect(fbSearch.degradedReason).toContain('PG_CONN_RESET');
+    expect(fbSearch.total).toBe(1);
+    expect(fbSearch.hits[0]?.message.id).toBe('msg_02');
+
+    const fbTimeline = await degradedAdapter.getSessionTimeline('sess\u0000_alpha');
+    expect(fbTimeline.source).toBe('memory_fallback');
+    expect(fbTimeline.degraded).toBe(true);
+    expect(fbTimeline.messages.map((m) => m.id)).toEqual(['msg_01', 'msg_02']);
+
+    // Failing DB without fallbackService fails closed with PG_SEARCH_FAILED
+    const strictAdapter = new PgCrossSessionSearchAdapter(brokenDb);
+    await expect(strictAdapter.search({ query: 'GIN' })).rejects.toSatisfy(
+      (err: unknown) => err instanceof CrossSessionSearchError && err.code === 'PG_SEARCH_FAILED',
+    );
+    await expect(strictAdapter.getSessionTimeline('sess_alpha')).rejects.toSatisfy(
+      (err: unknown) => err instanceof CrossSessionSearchError && err.code === 'PG_SEARCH_FAILED',
+    );
+
+    // R1-G10 regression: in-memory CrossSessionSearchService keeps query: undefined full-set behavior and NaN/Infinity safety
+    const memAll = fallback.search({ query: undefined, limit: Number.NaN, offset: Number.POSITIVE_INFINITY });
+    expect(memAll.total).toBe(3);
+    expect(memAll.hits).toHaveLength(3);
   });
 });
 
