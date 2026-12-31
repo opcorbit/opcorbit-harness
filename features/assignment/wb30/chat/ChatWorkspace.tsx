@@ -179,11 +179,23 @@ function MessageRow({
   props: ChatWorkspaceProps;
 }) {
   const { source, role, result, citations = [], attachments = [] } = message;
-  const { access, bot, branchCallbackMode, onAskEvidence, onCreateBranch, onOpenDetail } = props;
+  const {
+    access,
+    bot,
+    branchCallbackMode,
+    desktopCompactActions = false,
+    onAskEvidence,
+    onCreateBranch,
+    onOpenDetail,
+    onOpenExecutionLog,
+    onSplitMessageTask,
+  } = props;
   const legacyBranch = onCreateBranch && usesBranchSource(onCreateBranch, branchCallbackMode) ? onCreateBranch : undefined;
   const text = textOf(message);
   const assistant = role === 'assistant';
   const safeActions = !message.streaming;
+  const isClientDraft = source.messageId.startsWith('client_');
+  const persistedAssistant = assistant && !isClientDraft;
   const quote = text.length > 240 ? `${text.slice(0, 239)}…` : text;
   return (
     <article className={styles.message} data-role={role} aria-label={accessibleName}>
@@ -240,7 +252,7 @@ function MessageRow({
         {safeActions && role !== 'system' && (
           <div className={styles.messageTools} aria-label="消息操作">
             {props.onCopy && text && <Tool icon={Copy} label="复制消息" onClick={() => props.onCopy?.(source, text)} />}
-            {props.onToggleBookmark && (
+            {props.onToggleBookmark && (!desktopCompactActions || !isClientDraft) && (
               <Tool icon={Star} label={message.bookmarked ? '取消个人收藏' : '个人收藏'} pressed={!!message.bookmarked}
                 onClick={() => props.onToggleBookmark?.(source, !message.bookmarked)} />
             )}
@@ -275,21 +287,56 @@ function MessageRow({
                 </div>
               </details>
             )}
-            {assistant && onOpenDetail && (citations.length > 0 || source.runId || source.turnId) && (
-              <>
-                <span className={styles.separator} aria-hidden="true" />
-                {citations.length > 0 ? (
-                  <button type="button" className={styles.sourceLink} onClick={(event) =>
-                    onOpenDetail({ kind: 'sources', source }, event.currentTarget)}>
-                    <BookOpen size={15} aria-hidden="true" /> {citations.length} 处依据 <ChevronRight size={12} aria-hidden="true" />
-                  </button>
-                ) : (
-                  <button type="button" className={styles.turnLink} onClick={(event) =>
-                    onOpenDetail({ kind: 'turn', source }, event.currentTarget)}>
-                    <Activity size={15} aria-hidden="true" /> 本轮详情 <ChevronRight size={12} aria-hidden="true" />
-                  </button>
-                )}
-              </>
+            {desktopCompactActions ? (
+              persistedAssistant && (onOpenDetail || onOpenExecutionLog || onSplitMessageTask) && (
+                <>
+                  <span className={styles.separator} aria-hidden="true" />
+                  {onOpenDetail && (
+                    citations.length > 0 ? (
+                      <button type="button" className={styles.sourceLink} onClick={(event) =>
+                        onOpenDetail({ kind: 'sources', source }, event.currentTarget)}>
+                        <BookOpen size={15} aria-hidden="true" /> {citations.length} 处依据 <ChevronRight size={12} aria-hidden="true" />
+                      </button>
+                    ) : (
+                      <button type="button" className={styles.turnLink} onClick={(event) =>
+                        onOpenDetail({ kind: 'sources', source }, event.currentTarget)}>
+                        <BookOpen size={15} aria-hidden="true" /> 本轮详情 <ChevronRight size={12} aria-hidden="true" />
+                      </button>
+                    )
+                  )}
+                  {(onOpenExecutionLog || onOpenDetail) && (
+                    <button type="button" className={styles.turnLink} onClick={(event) => {
+                      if (onOpenExecutionLog) onOpenExecutionLog(message, event.currentTarget);
+                      else onOpenDetail?.({ kind: 'turn', source }, event.currentTarget);
+                    }}>
+                      <Activity size={15} aria-hidden="true" /> 执行记录
+                    </button>
+                  )}
+                  {onSplitMessageTask && (
+                    <button type="button" className={styles.turnLink} onClick={(event) =>
+                      onSplitMessageTask(message, event.currentTarget)}>
+                      <ListChecks size={15} aria-hidden="true" /> 拆分任务
+                    </button>
+                  )}
+                </>
+              )
+            ) : (
+              assistant && onOpenDetail && (citations.length > 0 || source.runId || source.turnId) && (
+                <>
+                  <span className={styles.separator} aria-hidden="true" />
+                  {citations.length > 0 ? (
+                    <button type="button" className={styles.sourceLink} onClick={(event) =>
+                      onOpenDetail({ kind: 'sources', source }, event.currentTarget)}>
+                      <BookOpen size={15} aria-hidden="true" /> {citations.length} 处依据 <ChevronRight size={12} aria-hidden="true" />
+                    </button>
+                  ) : (
+                    <button type="button" className={styles.turnLink} onClick={(event) =>
+                      onOpenDetail({ kind: 'turn', source }, event.currentTarget)}>
+                      <Activity size={15} aria-hidden="true" /> 本轮详情 <ChevronRight size={12} aria-hidden="true" />
+                    </button>
+                  )}
+                </>
+              )
             )}
           </div>
         )}
@@ -329,6 +376,9 @@ export function ChatWorkspace(props: ChatWorkspaceProps): ReactElement {
   const channelPresentation = props.executionChannel
     ? describeExecutionChannel(props.executionChannel)
     : undefined;
+  const hideTopChannelBanner = Boolean(
+    props.suppressTopChannelBanner || (props.desktopCompactActions && props.composer),
+  );
 
   function handleSuggestionClick(suggestion: ChatSuggestion, trigger: HTMLButtonElement) {
     if (!needsSuggestionOverwriteConfirmation(props.draftText)) {
@@ -369,7 +419,7 @@ export function ChatWorkspace(props: ChatWorkspaceProps): ReactElement {
         </div>
       </header>
       {props.capabilityNote && <p className={styles.boundary}>{props.capabilityNote}</p>}
-      {channelPresentation && (
+      {channelPresentation && !hideTopChannelBanner && (
         <div
           className={`${styles.boundary} ${styles.channelSummary}`}
           data-testid="workspace-execution-channel"

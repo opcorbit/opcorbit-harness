@@ -282,6 +282,8 @@ interface ChatWorkspaceBaseProps {
   readonly theme?: ChatTheme;
   readonly sampleLabel?: string;
   readonly capabilityNote?: string;
+  readonly desktopCompactActions?: boolean;
+  readonly suppressTopChannelBanner?: boolean;
   /** F5: Current draft text for non-destructive suggestion protection when non-empty. */
   readonly draftText?: string;
   /** F6: Explicit separation of configured model label and actual execution channel. */
@@ -314,6 +316,8 @@ interface ChatWorkspaceBaseProps {
   readonly onCancelSaveResult?: (intentId: string) => void;
   readonly onCheckSaveResult?: (intentId: string) => void;
   readonly onSplitTasks?: (result: ChatResultRef, trigger: HTMLElement) => void;
+  readonly onOpenExecutionLog?: (message: ChatMessage, trigger: HTMLElement) => void;
+  readonly onSplitMessageTask?: (message: ChatMessage, trigger: HTMLElement) => void;
 }
 
 export type ChatWorkspaceProps = ChatWorkspaceBaseProps & (
@@ -336,6 +340,7 @@ export interface WorkComposerProps {
   readonly placeholder?: string;
   readonly maxLength?: number;
   readonly quotesSupported?: boolean;
+  readonly suppressPartialNotices?: boolean;
   readonly onDraftTextChange: (destination: ChatDestination, text: string) => void;
   readonly onSubmit?: (request: ChatSubmitRequest) => Promise<ChatSubmitResult>;
   readonly onChooseBot?: (destination: ChatDestination, trigger: HTMLElement) => void;

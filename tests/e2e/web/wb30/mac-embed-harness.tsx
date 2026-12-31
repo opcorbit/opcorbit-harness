@@ -35,9 +35,11 @@ import type { HttpCockpitAdapter } from '@opcorbit/plane1-cockpit-runtime/adapte
 export interface MacEmbedHarnessConfig {
   readonly chromeVariant: WorkbenchChromeVariant;
   readonly executionChannel: 'byos_internal_self_use' | 'byok' | 'offline-stub';
+  readonly fixturePreset?: 'default' | 'raw-ids-and-english-bots';
   readonly simulateIp01Offline?: boolean;
   readonly modelExecutionChannelOverride?: 'byos_internal_self_use' | 'byok' | 'offline-stub' | null;
   readonly omitBotOverview?: boolean;
+  readonly omitDirectory?: boolean;
   readonly theme?: 'light' | 'dark';
 }
 
@@ -54,6 +56,7 @@ function ok<T>(data: T): Promise<Wb30ClientResponse<T>> {
 }
 
 function createHarnessData(config: MacEmbedHarnessConfig) {
+  const isRawPreset = config.fixturePreset === 'raw-ids-and-english-bots';
   const isOfflineStub = config.executionChannel === 'offline-stub';
   const useIp01Offline = isOfflineStub && config.simulateIp01Offline !== false;
   const effectiveModelChannel =
@@ -62,17 +65,21 @@ function createHarnessData(config: MacEmbedHarnessConfig) {
       : config.executionChannel;
   const now = Date.now();
   const isoAt = (offsetMs: number) => new Date(now + offsetMs).toISOString();
-  const projectId = 'wb30-opcorbit';
+  const projectId = isRawPreset ? 'wb30-buycn' : 'wb30-opcorbit';
   const projectSpace: Wb30Space = { kind: 'project', projectId };
+  const opcorbitSpace: Wb30Space = { kind: 'project', projectId: 'wb30-opcorbit' };
+  const defaultProjectSpace: Wb30Space = { kind: 'project', projectId: 'proj_default' };
+  const customProjectSpace: Wb30Space = { kind: 'project', projectId: 'Acme Workspace' };
   const personalSpace: Wb30Space = { kind: 'personal' };
   const convId = 'conv-trial';
   const userMsgId = 'msg-user-1';
   const replyMsgId = 'msg-reply-1';
+  const plainReplyMsgId = 'msg-reply-2';
   const runId = 'run-trial-1';
 
   const index: WorkspaceIndex = {
     projectId,
-    preferenceScope: 'owner-zane',
+    preferenceScope: isRawPreset ? 'wb30-preview-owner' : 'owner-zane',
     threads: [
       { conversationId: convId, botId: 'bot_researcher', title: '首批试用方案', updatedAt: isoAt(-600_000) },
     ],
@@ -90,46 +97,118 @@ function createHarnessData(config: MacEmbedHarnessConfig) {
     ],
   };
 
-  const botSummaries: readonly Wb30BotSummary[] = [
-    {
-      botId: 'bot_cos',
-      name: '幕僚长',
-      responsibility: '统筹进度、重要决定与跨 Bot 协同',
-      space: projectSpace,
-      lifecycle: 'active',
-      runtime: 'idle',
-      capabilities: {
-        canStart: true,
-        canEdit: true,
-        canPause: true,
-        canResume: false,
-        canCopy: true,
-        unavailableReason: null,
-      },
-      botRevision: 'botrev-1',
-      policyEpoch: 1,
-      updatedAt: isoAt(-900_000),
-    },
-    {
-      botId: 'bot_researcher',
-      name: '研究员',
-      responsibility: '核查资料、整理依据与方案对比',
-      space: projectSpace,
-      lifecycle: 'active',
-      runtime: 'idle',
-      capabilities: {
-        canStart: true,
-        canEdit: true,
-        canPause: true,
-        canResume: false,
-        canCopy: true,
-        unavailableReason: null,
-      },
-      botRevision: 'botrev-2',
-      policyEpoch: 1,
-      updatedAt: isoAt(-600_000),
-    },
-  ];
+  const botCaps = {
+    canStart: true,
+    canEdit: true,
+    canPause: true,
+    canResume: false,
+    canCopy: true,
+    unavailableReason: null,
+  } as const;
+
+  const botSummaries: readonly Wb30BotSummary[] = isRawPreset
+    ? [
+        {
+          botId: 'bot_cos',
+          name: 'Chief of Staff Coordinator',
+          responsibility:
+            'Coordinates multi-bot runs, tracks DAG dependencies, routes Needs-you decision cards, and enforces blind-review dossier locks.',
+          space: projectSpace,
+          lifecycle: 'active',
+          runtime: 'idle',
+          capabilities: botCaps,
+          botRevision: 'botrev-1',
+          policyEpoch: 1,
+          updatedAt: isoAt(-900_000),
+        },
+        {
+          botId: 'bot_researcher',
+          name: 'Technical & Market Researcher',
+          responsibility:
+            'Performs read-only evidence synthesis, specification audits, and cross-session retrieval with verifiable citations.',
+          space: projectSpace,
+          lifecycle: 'active',
+          runtime: 'idle',
+          capabilities: botCaps,
+          botRevision: 'botrev-2',
+          policyEpoch: 1,
+          updatedAt: isoAt(-600_000),
+        },
+        {
+          botId: 'bot_intake',
+          name: 'Requirement Intake & Triage',
+          responsibility: 'intake',
+          space: projectSpace,
+          lifecycle: 'active',
+          runtime: 'idle',
+          capabilities: botCaps,
+          botRevision: 'botrev-3',
+          policyEpoch: 1,
+          updatedAt: isoAt(-500_000),
+        },
+        {
+          botId: 'bot_engineer',
+          name: 'Implementation & Verification Engineer',
+          responsibility: 'engineer',
+          space: projectSpace,
+          lifecycle: 'active',
+          runtime: 'idle',
+          capabilities: botCaps,
+          botRevision: 'botrev-4',
+          policyEpoch: 1,
+          updatedAt: isoAt(-400_000),
+        },
+        {
+          botId: 'bot_release',
+          name: 'Release Gate & Audit Steward',
+          responsibility: 'release',
+          space: projectSpace,
+          lifecycle: 'active',
+          runtime: 'idle',
+          capabilities: botCaps,
+          botRevision: 'botrev-5',
+          policyEpoch: 1,
+          updatedAt: isoAt(-300_000),
+        },
+        {
+          botId: 'bot_custom_99',
+          name: 'Acme Custom Analyst',
+          responsibility: 'Tracks weekly SaaS pricing',
+          space: projectSpace,
+          lifecycle: 'active',
+          runtime: 'idle',
+          capabilities: botCaps,
+          botRevision: 'botrev-99',
+          policyEpoch: 1,
+          updatedAt: isoAt(-200_000),
+        },
+      ]
+    : [
+        {
+          botId: 'bot_cos',
+          name: '幕僚长',
+          responsibility: '统筹进度、重要决定与跨 Bot 协同',
+          space: projectSpace,
+          lifecycle: 'active',
+          runtime: 'idle',
+          capabilities: botCaps,
+          botRevision: 'botrev-1',
+          policyEpoch: 1,
+          updatedAt: isoAt(-900_000),
+        },
+        {
+          botId: 'bot_researcher',
+          name: '研究员',
+          responsibility: '核查资料、整理依据与方案对比',
+          space: projectSpace,
+          lifecycle: 'active',
+          runtime: 'idle',
+          capabilities: botCaps,
+          botRevision: 'botrev-2',
+          policyEpoch: 1,
+          updatedAt: isoAt(-600_000),
+        },
+      ];
 
   const homeDto: GetHomeResult = {
     asOf: isoAt(0),
@@ -139,7 +218,7 @@ function createHarnessData(config: MacEmbedHarnessConfig) {
       reportId: 'rep-morning-1',
       revision: 'rev-1',
       updatedAt: isoAt(-1_800_000),
-      authorId: 'bot_cos',
+      authorId: isRawPreset ? 'operator_local' : 'bot_cos',
       title: '项目晨报',
     },
     unreadCount: 1,
@@ -186,7 +265,7 @@ function createHarnessData(config: MacEmbedHarnessConfig) {
       messageId: userMsgId,
       revision: 'rev-1',
     },
-    authorId: 'bot_researcher',
+    authorId: isRawPreset ? 'wb30-preview-owner' : 'bot_researcher',
     createdAt: isoAt(-900_000),
     text: '请整理首批试用客户推荐名单与核对依据。',
   };
@@ -202,7 +281,7 @@ function createHarnessData(config: MacEmbedHarnessConfig) {
       {
         ref: { space: projectSpace, botId: 'bot_researcher', conversationId: convId, messageId: userMsgId, revision: 'rev-1' },
         role: 'user',
-        authorId: 'owner-zane',
+        authorId: isRawPreset ? 'wb30-preview-owner' : 'owner-zane',
         text: '请整理首批试用客户推荐名单。',
         createdAt: isoAt(-900_000),
         requestId: 'req-1',
@@ -223,6 +302,22 @@ function createHarnessData(config: MacEmbedHarnessConfig) {
         contextRevision: null,
         quoteRefs: [],
       },
+      ...(isRawPreset
+        ? [
+            {
+              ref: { space: projectSpace, botId: 'bot_researcher', conversationId: convId, messageId: plainReplyMsgId, revision: 'rev-3' },
+              role: 'assistant' as const,
+              authorId: 'bot_researcher',
+              text: '普通补充回复：后续跟进节奏已按周同步，无成果卡与附件引用。',
+              createdAt: isoAt(-300_000),
+              requestId: 'req-2',
+              runId: null,
+              attachmentIds: [],
+              contextRevision: null,
+              quoteRefs: [],
+            },
+          ]
+        : []),
     ],
     sourceLinks: [
       {
@@ -283,7 +378,9 @@ function createHarnessData(config: MacEmbedHarnessConfig) {
     const bot = botSummaries.find((item) => item.botId === botId) ?? botSummaries[1]!;
     return {
       bot,
-      spaces: [projectSpace, personalSpace],
+      spaces: isRawPreset
+        ? [projectSpace, opcorbitSpace, defaultProjectSpace, customProjectSpace, personalSpace]
+        : [projectSpace, personalSpace],
       conversationsBySpace: [
         {
           space: projectSpace,
@@ -417,10 +514,19 @@ function createHarnessData(config: MacEmbedHarnessConfig) {
         }
       : undefined,
     executionMode: config.executionChannel === 'byok' ? 'byok' : 'byos_internal_self_use',
-    bots: [
-      { id: 'bot_cos', name: '幕僚长', status: 'idle', pendingNeedsYouCount: 0 },
-      { id: 'bot_researcher', name: '研究员', status: 'idle', pendingNeedsYouCount: 1 },
-    ],
+    bots: isRawPreset
+      ? [
+          { id: 'bot_cos', name: 'Chief of Staff Coordinator', roleLabel: 'cos', status: 'idle', pendingNeedsYouCount: 0 },
+          { id: 'bot_researcher', name: 'Technical & Market Researcher', roleLabel: 'researcher', status: 'idle', pendingNeedsYouCount: 1 },
+          { id: 'bot_intake', name: 'Requirement Intake & Triage', roleLabel: 'intake', status: 'idle', pendingNeedsYouCount: 0 },
+          { id: 'bot_engineer', name: 'Implementation & Verification Engineer', roleLabel: 'engineer', status: 'idle', pendingNeedsYouCount: 0 },
+          { id: 'bot_release', name: 'Release Gate & Audit Steward', roleLabel: 'release', status: 'idle', pendingNeedsYouCount: 0 },
+          { id: 'bot_custom_99', name: 'Acme Custom Analyst', roleLabel: 'Tracks weekly SaaS pricing', status: 'idle', pendingNeedsYouCount: 0 },
+        ]
+      : [
+          { id: 'bot_cos', name: '幕僚长', status: 'idle', pendingNeedsYouCount: 0 },
+          { id: 'bot_researcher', name: '研究员', status: 'idle', pendingNeedsYouCount: 1 },
+        ],
     activeBotId: 'bot_researcher',
     worktrees: [],
     activeWorktreeId: null,
@@ -455,7 +561,7 @@ function createHarnessData(config: MacEmbedHarnessConfig) {
         version: 1,
         policyEpoch: 1,
         isRead: false,
-        targetLabel: 'OpcOrbit',
+        targetLabel: isRawPreset ? 'wb30-buycn' : 'OpcOrbit',
         options: [
           { id: 'opt-approve', label: '批准执行', description: '按首批 6 家名单启动试用' },
         ],
@@ -520,7 +626,10 @@ function createHarnessData(config: MacEmbedHarnessConfig) {
       setDecisionDeferral: () => ok({ receipt: { receiptId: 'r-2', operationId: 'op-2', revision: 'rev-2', recordedAt: isoAt(0) }, decisionId: 'dec-1', deferred: true, until: null, decisionStatePreserved: true as const }),
       getDecisionSource: () => ok(decisionSource),
       reconcileDecisionOperation: () => ok({ status: 'pending' as const, operationId: 'op-1', decisionId: 'dec-1', currentDecisionVersion: 1, versionChanged: false, keepLocked: true as const, reason: 'pending' }),
-      listBots: () => ok(botsResult),
+      listBots: () =>
+        config.omitDirectory
+          ? Promise.resolve({ ok: false as const, status: 404, code: 'NOT_FOUND' as const, message: 'directory omitted', retryable: false, error: { code: 'NOT_FOUND' as const, httpStatus: 404, message: 'directory omitted', retryable: false } })
+          : ok(botsResult),
       listBotTemplates: () => ok(templatesResult),
       getBotOverview: (botId: string) =>
         config.omitBotOverview
@@ -534,7 +643,10 @@ function createHarnessData(config: MacEmbedHarnessConfig) {
       getBotKnowledge: (botId: string) => ok(botKnowledgeDto(botId)),
       getBotKnowledgeAudit: (botId: string) => ok(botKnowledgeAuditDto(botId)),
       getConversation: () => ok(conversationDto),
-      getMessageEvidence: () => ok(evidenceDto),
+      getMessageEvidence: (messageId: string) =>
+        messageId === replyMsgId
+          ? ok(evidenceDto)
+          : Promise.resolve({ ok: false as const, status: 404, code: 'NOT_FOUND' as const, message: 'no evidence', retryable: false, error: { code: 'NOT_FOUND' as const, httpStatus: 404, message: 'no evidence', retryable: false } }),
       getRun: () => ok(runDto),
       getOperation: () => Promise.resolve({ ok: false as const, status: 404, code: 'NOT_FOUND' as const, message: 'not found', retryable: false, error: { code: 'NOT_FOUND' as const, httpStatus: 404, message: 'not found', retryable: false } }),
       getArtifactPlan: () => Promise.resolve({ ok: false as const, status: 404, code: 'NOT_FOUND' as const, message: 'not found', retryable: false, error: { code: 'NOT_FOUND' as const, httpStatus: 404, message: 'not found', retryable: false } }),
@@ -544,7 +656,8 @@ function createHarnessData(config: MacEmbedHarnessConfig) {
       createTurn: () => ok({ receipt: { receiptId: 'r-t', operationId: 'op-t', revision: 'rev-3', recordedAt: isoAt(0) }, conversationId: convId, messageId: 'msg-user-2', runId, actualExecutionChannel: config.executionChannel, actualModelVersion: isOfflineStub ? 'offline-stub-v1' : 'gemini-4-neon' }),
       stopRun: () => ok({ receipt: { receiptId: 'r-s', operationId: 'op-s', revision: 'rev-3', recordedAt: isoAt(0) }, runId, state: 'stopped' as const, stopReceiptId: 'stop-1', alreadyTerminal: false }),
       stageContext: () => ok({ receipt: { receiptId: 'r-ctx', operationId: 'op-ctx', revision: 'rev-1', recordedAt: isoAt(0) }, contextRevision: 'ctx-1', conversationId: convId, messageIds: [], selections: [], knowledgeRefs: [], noTransfer: false }),
-      createBookmark: () => ok({ receipt: { receiptId: 'r-b', operationId: 'op-b', revision: 'rev-1', recordedAt: isoAt(0) }, bookmarkId: 'bmk-1', source: conversationDto.messages[1]!.ref, visibility: 'private_personal' as const }),
+      createBookmark: (input: { readonly source: typeof conversationDto.messages[number]['ref']; readonly targetMessageId: string }) =>
+        ok({ receipt: { receiptId: 'r-b', operationId: 'op-b', revision: 'rev-1', recordedAt: isoAt(0) }, bookmarkId: `bmk-${input.targetMessageId}`, source: input.source, visibility: 'private_personal' as const }),
       createArtifact: () => Promise.resolve({ ok: false as const, status: 400, code: 'BAD_REQUEST' as const, message: 'harness', retryable: false, error: { code: 'BAD_REQUEST' as const, httpStatus: 400, message: 'harness', retryable: false } }),
       createPlanTasks: () => Promise.resolve({ ok: false as const, status: 400, code: 'BAD_REQUEST' as const, message: 'harness', retryable: false, error: { code: 'BAD_REQUEST' as const, httpStatus: 400, message: 'harness', retryable: false } }),
       createBot: () => Promise.resolve({ ok: false as const, status: 400, code: 'BAD_REQUEST' as const, message: 'harness', retryable: false, error: { code: 'BAD_REQUEST' as const, httpStatus: 400, message: 'harness', retryable: false } }),
@@ -585,7 +698,10 @@ window.__wb30MacHarness = {
         key={renderSeq}
         adapter={adapter}
         state={state}
-        profile={{ displayName: 'Zane', projectName: 'OpcOrbit' }}
+        profile={{
+          displayName: 'Zane',
+          projectName: config.fixturePreset === 'raw-ids-and-english-bots' ? 'wb30-buycn' : 'OpcOrbit',
+        }}
         chromeVariant={config.chromeVariant}
         disableUrlSync
       />,
