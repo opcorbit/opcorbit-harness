@@ -1,5 +1,5 @@
 import { PLANE1, assertPlane1, systemClock, type AutomationPlane, type Clock } from '../types.js';
-import { assertSafeObject, canonicalizeJsonValue, deepCloneAndFreeze, sha256Hex, timingSafeEqualFixedHex } from './crypto-utils.js';
+import { canonicalizeJsonValue, deepCloneAndFreeze, sha256Hex, timingSafeEqualFixedHex } from './crypto-utils.js';
 
 export type DomesticDocProvider = 'feishu_doc' | 'feishu_bitable' | 'wecom_doc' | 'wecom_smartsheet';
 export type DocumentAccessMode = 'read_only_extract' | 'suggest_draft';
@@ -31,32 +31,35 @@ const computeSnapshotHash = (provider: DomesticDocProvider, docId: string, revis
 export function assertSuggestOnlyMode(mode: unknown): asserts mode is 'suggest_draft' { if (mode !== 'suggest_draft') throw new DocOverwriteForbiddenError(mode); }
 export async function extractReadOnlySnapshot(source: ReadOnlyDocSource, docId: string, clock: Clock = systemClock): Promise<ReadOnlyDocumentSnapshot> {
   if (!PROVIDERS.has(source.provider) || typeof docId !== 'string' || !docId.trim()) throw new DocSuggestValidationError('Invalid provider or docId');
-  const raw = await source.readDocument(docId);
-  try { assertSafeObject(raw); } catch (e) { throw new DocSuggestValidationError(e instanceof Error ? e.message : 'Unsafe document'); }
-  if (!isPlainObj(raw) || typeof raw.docId !== 'string' || raw.docId.trim() !== docId.trim() || typeof raw.revisionId !== 'string' || !raw.revisionId.trim() || typeof raw.title !== 'string' || !Array.isArray(raw.blocks)) throw new DocSuggestValidationError('Malformed domestic document');
-  if (raw.metadata !== undefined && !isPlainObj(raw.metadata)) throw new DocSuggestValidationError('Snapshot metadata must be a plain object');
-  const blocks = normalizeBlocks(raw.blocks), metadata = raw.metadata ?? {};
+  let doc: RawDomesticDocument;
+  try { doc = deepCloneAndFreeze(await source.readDocument(docId)); } catch (e) { throw new DocSuggestValidationError(e instanceof Error ? e.message : 'Unsafe document'); }
+  if (!isPlainObj(doc) || typeof doc.docId !== 'string' || doc.docId.trim() !== docId.trim() || typeof doc.revisionId !== 'string' || !doc.revisionId.trim() || typeof doc.title !== 'string' || !Array.isArray(doc.blocks)) throw new DocSuggestValidationError('Malformed domestic document');
+  if (doc.metadata !== undefined && !isPlainObj(doc.metadata)) throw new DocSuggestValidationError('Snapshot metadata must be a plain object');
+  const blocks = normalizeBlocks(doc.blocks), metadata = doc.metadata ?? {};
   let contentSha256: string;
-  try { contentSha256 = computeSnapshotHash(source.provider, raw.docId, raw.revisionId, raw.title, blocks, metadata); } catch (e) { throw new DocSuggestValidationError(e instanceof Error ? e.message : 'Invalid document payload'); }
-  return deepCloneAndFreeze({ plane: PLANE1, provider: source.provider, accessMode: 'read_only_extract' as const, provenance: 'untrusted_external' as const, trustLevel: 'data_only' as const, docId: raw.docId, revisionId: raw.revisionId, title: raw.title, blocks, metadata, extractedAtMs: clock.now(), contentSha256 });
+  try { contentSha256 = computeSnapshotHash(source.provider, doc.docId, doc.revisionId, doc.title, blocks, metadata); } catch (e) { throw new DocSuggestValidationError(e instanceof Error ? e.message : 'Invalid document payload'); }
+  return deepCloneAndFreeze({ plane: PLANE1, provider: source.provider, accessMode: 'read_only_extract' as const, provenance: 'untrusted_external' as const, trustLevel: 'data_only' as const, docId: doc.docId, revisionId: doc.revisionId, title: doc.title, blocks, metadata, extractedAtMs: clock.now(), contentSha256 });
 }
 export function createDocSuggestionDraft(input: CreateDocSuggestionDraftInput): DocSuggestionDraft {
-  const s = input?.snapshot; assertPlane1(s?.plane, 'createDocSuggestionDraft');
+  let s: ReadOnlyDocumentSnapshot, rawEdits: readonly DocSuggestionEdit[];
+  try { s = deepCloneAndFreeze(input?.snapshot); } catch (e) { throw new DocSuggestValidationError(e instanceof Error ? e.message : 'Invalid snapshot'); }
+  assertPlane1(s?.plane, 'createDocSuggestionDraft');
   assertSuggestOnlyMode(input.mode === undefined ? 'suggest_draft' : input.mode);
   if (!isPlainObj(s) || s.accessMode !== 'read_only_extract' || s.provenance !== 'untrusted_external' || s.trustLevel !== 'data_only' || !PROVIDERS.has(s.provider) || typeof s.docId !== 'string' || !s.docId.trim() || typeof s.revisionId !== 'string' || !s.revisionId.trim() || typeof s.title !== 'string' || !Array.isArray(s.blocks) || !isPlainObj(s.metadata) || typeof s.contentSha256 !== 'string') throw new DocSuggestValidationError('Invalid snapshot');
   let blocks: RawDomesticDocBlock[], expectedHash: string;
-  try { assertSafeObject(s); blocks = normalizeBlocks(s.blocks); expectedHash = computeSnapshotHash(s.provider, s.docId, s.revisionId, s.title, blocks, s.metadata); } catch (e) { throw new DocSuggestValidationError(e instanceof Error ? e.message : 'Invalid snapshot'); }
+  try { blocks = normalizeBlocks(s.blocks); expectedHash = computeSnapshotHash(s.provider, s.docId, s.revisionId, s.title, blocks, s.metadata); } catch (e) { throw new DocSuggestValidationError(e instanceof Error ? e.message : 'Invalid snapshot'); }
   if (!timingSafeEqualFixedHex(expectedHash, s.contentSha256, 64)) throw new DocSuggestValidationError('Snapshot contentSha256 mismatch');
-  if (typeof input.createdBy !== 'string' || !input.createdBy.trim() || typeof input.rationale !== 'string' || !input.rationale.trim() || !Array.isArray(input.proposedEdits) || input.proposedEdits.length === 0) throw new DocSuggestValidationError('createdBy, rationale, and non-empty proposedEdits required');
-  try { assertSafeObject(input.proposedEdits); } catch (e) { throw new DocSuggestValidationError(e instanceof Error ? e.message : 'Unsafe edits'); }
+  const createdBy = input.createdBy, rationale = input.rationale;
+  if (typeof createdBy !== 'string' || !createdBy.trim() || typeof rationale !== 'string' || !rationale.trim() || !Array.isArray(input.proposedEdits) || input.proposedEdits.length === 0) throw new DocSuggestValidationError('createdBy, rationale, and non-empty proposedEdits required');
+  try { rawEdits = deepCloneAndFreeze(input.proposedEdits); } catch (e) { throw new DocSuggestValidationError(e instanceof Error ? e.message : 'Unsafe edits'); }
   const blockMap = new Map(blocks.map((b) => [b.id, b])), edits: DocSuggestionEdit[] = [];
-  for (let i = 0; i < input.proposedEdits.length; i++) {
-    const e = i in input.proposedEdits ? input.proposedEdits[i] : undefined;
+  for (let i = 0; i < rawEdits.length; i++) {
+    const e = rawEdits[i];
     if (!e || !isPlainObj(e) || !ALLOWED_OPS.has(e.op)) throw new DocSuggestValidationError('Unsupported or malformed edit');
     const target = blockMap.get(e.targetId);
     if (!target || e.originalText !== target.text || typeof e.suggestedText !== 'string' || (e.fieldName !== undefined && (typeof e.fieldName !== 'string' || !e.fieldName.trim()))) throw new DocSuggestValidationError(`Invalid edit for ${String(e.targetId)}`);
     edits.push(e.fieldName !== undefined ? { op: e.op, targetId: e.targetId, originalText: e.originalText, suggestedText: e.suggestedText, fieldName: e.fieldName } : { op: e.op, targetId: e.targetId, originalText: e.originalText, suggestedText: e.suggestedText });
   }
-  const draftSha256 = sha256Hex(canonicalizeJsonValue({ provider: s.provider, docId: s.docId, baseRevisionId: s.revisionId, baseContentSha256: s.contentSha256, createdBy: input.createdBy, rationale: input.rationale, proposedEdits: edits }));
-  return deepCloneAndFreeze({ plane: PLANE1, provider: s.provider, docId: s.docId, mode: 'suggest_draft' as const, canOverwriteOriginal: false as const, requiresHumanReview: true as const, status: 'draft_pending_human_review' as const, baseRevisionId: s.revisionId, baseContentSha256: s.contentSha256, createdBy: input.createdBy, rationale: input.rationale, createdAtMs: (input.clock ?? systemClock).now(), proposedEdits: edits, draftSha256 });
+  const draftSha256 = sha256Hex(canonicalizeJsonValue({ provider: s.provider, docId: s.docId, baseRevisionId: s.revisionId, baseContentSha256: s.contentSha256, createdBy, rationale, proposedEdits: edits }));
+  return deepCloneAndFreeze({ plane: PLANE1, provider: s.provider, docId: s.docId, mode: 'suggest_draft' as const, canOverwriteOriginal: false as const, requiresHumanReview: true as const, status: 'draft_pending_human_review' as const, baseRevisionId: s.revisionId, baseContentSha256: s.contentSha256, createdBy, rationale, createdAtMs: (input.clock ?? systemClock).now(), proposedEdits: edits, draftSha256 });
 }

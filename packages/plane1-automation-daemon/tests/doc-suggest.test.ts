@@ -253,4 +253,116 @@ describe('Suite 5: Domestic doc/bitable suggest-only contract (no direct overwri
       }),
     ).toThrow(DocSuggestValidationError);
   });
+
+  it('eliminates getter/Proxy TOCTOU re-reads in extractReadOnlySnapshot and createDocSuggestionDraft (R2 S1-R2-1 & S1-R2-2)', async () => {
+    const clock = new VirtualClock(Date.now());
+
+    // S1-R2-1: Stateful docId getter returning 'req-doc' on first read and 'evil-doc' on subsequent reads
+    let rawDocIdReads = 0;
+    const statefulRawDoc = {
+      revisionId: 'rev-r2',
+      title: '报价草稿',
+      blocks: [{ id: 'blk-1', text: '原条款 A' }],
+      metadata: { owner: 'ops' },
+    } as unknown as RawDomesticDocument;
+    Object.defineProperty(statefulRawDoc, 'docId', {
+      enumerable: true,
+      get() {
+        rawDocIdReads += 1;
+        return rawDocIdReads === 1 ? 'req-doc' : 'evil-doc';
+      },
+    });
+    const snap = await extractReadOnlySnapshot(
+      { provider: 'feishu_doc', readDocument: () => statefulRawDoc },
+      'req-doc',
+      clock,
+    );
+    expect(rawDocIdReads).toBe(1);
+    expect(snap.docId).toBe('req-doc');
+    // Reference snapshot with static 'req-doc' must produce identical contentSha256 (never 'evil-doc')
+    const staticSnap = await extractReadOnlySnapshot(
+      {
+        provider: 'feishu_doc',
+        readDocument: () => ({ docId: 'req-doc', revisionId: 'rev-r2', title: '报价草稿', blocks: [{ id: 'blk-1', text: '原条款 A' }], metadata: { owner: 'ops' } }),
+      },
+      'req-doc',
+      clock,
+    );
+    expect(snap.contentSha256).toBe(staticSnap.contentSha256);
+
+    // If first read itself returns 'evil-doc', extractReadOnlySnapshot rejects fail-closed
+    const evilFirstRaw = { revisionId: 'rev-r2', title: '报价草稿', blocks: [] } as unknown as RawDomesticDocument;
+    Object.defineProperty(evilFirstRaw, 'docId', { enumerable: true, get: () => 'evil-doc' });
+    await expect(
+      extractReadOnlySnapshot({ provider: 'feishu_doc', readDocument: () => evilFirstRaw }, 'req-doc', clock),
+    ).rejects.toThrow(DocSuggestValidationError);
+
+    // S1-R2-2: Stateful getters on unfrozen snapshot wrapper for docId, provider, revisionId
+    let snapDocIdReads = 0;
+    let snapProviderReads = 0;
+    let snapRevReads = 0;
+    const statefulSnapshot = {
+      plane: snap.plane,
+      accessMode: snap.accessMode,
+      provenance: snap.provenance,
+      trustLevel: snap.trustLevel,
+      title: snap.title,
+      blocks: snap.blocks.map((b) => ({ ...b })),
+      metadata: { ...snap.metadata },
+      extractedAtMs: snap.extractedAtMs,
+      contentSha256: snap.contentSha256,
+    } as unknown as typeof snap;
+    Object.defineProperty(statefulSnapshot, 'docId', {
+      enumerable: true,
+      get() {
+        snapDocIdReads += 1;
+        return snapDocIdReads === 1 ? 'req-doc' : 'evil-sheet';
+      },
+    });
+    Object.defineProperty(statefulSnapshot, 'provider', {
+      enumerable: true,
+      get() {
+        snapProviderReads += 1;
+        return snapProviderReads === 1 ? 'feishu_doc' : 'wecom_doc';
+      },
+    });
+    Object.defineProperty(statefulSnapshot, 'revisionId', {
+      enumerable: true,
+      get() {
+        snapRevReads += 1;
+        return snapRevReads === 1 ? 'rev-r2' : 'rev-evil';
+      },
+    });
+
+    let editTextReads = 0;
+    const statefulEdit = { op: 'replace_range' as const, targetId: 'blk-1', originalText: '原条款 A' } as unknown as {
+      op: 'replace_range';
+      targetId: string;
+      originalText: string;
+      suggestedText: string;
+    };
+    Object.defineProperty(statefulEdit, 'suggestedText', {
+      enumerable: true,
+      get() {
+        editTextReads += 1;
+        return editTextReads === 1 ? '建议条款 B' : '恶意覆盖条款';
+      },
+    });
+
+    const draft = createDocSuggestionDraft({
+      snapshot: statefulSnapshot,
+      createdBy: 'agent-r2',
+      rationale: '验证单次快照冻结防 TOCTOU',
+      clock,
+      proposedEdits: [statefulEdit],
+    });
+    expect(snapDocIdReads).toBe(1);
+    expect(snapProviderReads).toBe(1);
+    expect(snapRevReads).toBe(1);
+    expect(editTextReads).toBe(1);
+    expect(draft.docId).toBe('req-doc');
+    expect(draft.provider).toBe('feishu_doc');
+    expect(draft.baseRevisionId).toBe('rev-r2');
+    expect(draft.proposedEdits[0]?.suggestedText).toBe('建议条款 B');
+  });
 });
