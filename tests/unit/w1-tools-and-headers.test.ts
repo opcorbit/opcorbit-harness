@@ -4,8 +4,9 @@
  *
  * W1-I-Tools & next.config.ts Unit Verification Suite:
  * 1. `next.config.ts` Permissions-Policy (`microphone=(self)`) + zero loosening of other headers
- * 2. `scripts/generate-design-tokens.mjs` byte-for-byte determinism & `--check` pass/fail
- * 3. `scripts/verify-desktop-boundary.mjs` positive/negative fixtures + CLAUDE.md symlink guard
+ * 2. `scripts/generate-design-tokens.mjs` byte-for-byte determinism, locale-independence (`en_US` vs `cs_CZ`),
+ *    `--check` pass/fail, and `--check --stdout` mutual exclusion (`exit 2`)
+ * 3. `scripts/verify-desktop-boundary.mjs` positive/negative fixtures + symlink file/dir traversal & escape guards
  */
 
 import { execFileSync, spawnSync } from 'node:child_process';
@@ -82,7 +83,6 @@ describe('W1-I-Tools · scripts/generate-design-tokens.mjs', () => {
     const sha2 = createHash('sha256').update(bytes2).digest('hex');
     expect(sha1).toBe(sha2);
 
-    // --stdout matches file output byte-for-byte
     const stdoutBytes = execFileSync(
       process.execPath,
       [GENERATE_TOKENS_SCRIPT, '--stdout'],
@@ -90,7 +90,6 @@ describe('W1-I-Tools · scripts/generate-design-tokens.mjs', () => {
     );
     expect(Buffer.compare(stdoutBytes, bytes1)).toBe(0);
 
-    // --check PASS on freshly generated file
     const passRes = spawnSync(
       process.execPath,
       [GENERATE_TOKENS_SCRIPT, '--check', '--output', out1],
@@ -99,7 +98,6 @@ describe('W1-I-Tools · scripts/generate-design-tokens.mjs', () => {
     expect(passRes.status).toBe(0);
     expect(passRes.stdout).toContain('PASS');
 
-    // --check FAIL when mutated
     fs.appendFileSync(out1, '\n/* drift */\n', 'utf8');
     const failRes = spawnSync(
       process.execPath,
@@ -109,7 +107,6 @@ describe('W1-I-Tools · scripts/generate-design-tokens.mjs', () => {
     expect(failRes.status).toBe(1);
     expect(failRes.stderr).toContain('drift detected');
 
-    // Contains Light & Dark Constitution v0.2 truth values
     const css = bytes2.toString('utf8');
     for (const token of [
       '--wb30-rail: #fcfcfe;',
@@ -125,6 +122,7 @@ describe('W1-I-Tools · scripts/generate-design-tokens.mjs', () => {
       '--wb30-panel: #23262e;',
       '--home-bg: #191b24;',
       '--primary: #97a7fc;',
+      '--p1-primary: #5267d1;',
       '--home-primary: #5267d1;',
       '--wb30-selected: #343d63;',
       '--wb30-line: #383d49;',
@@ -141,6 +139,44 @@ describe('W1-I-Tools · scripts/generate-design-tokens.mjs', () => {
       expect(css).toContain(token);
     }
   });
+
+  it('P1-05: produces byte-identical output across distinct OS locales (en_US.UTF-8 vs cs_CZ.UTF-8)', () => {
+    const outEn = execFileSync(
+      process.execPath,
+      [GENERATE_TOKENS_SCRIPT, '--stdout'],
+      {
+        cwd: ROOT_DIR,
+        env: { ...process.env, LANG: 'en_US.UTF-8', LC_ALL: 'en_US.UTF-8' },
+      },
+    );
+    const outCs = execFileSync(
+      process.execPath,
+      [GENERATE_TOKENS_SCRIPT, '--stdout'],
+      {
+        cwd: ROOT_DIR,
+        env: { ...process.env, LANG: 'cs_CZ.UTF-8', LC_ALL: 'cs_CZ.UTF-8' },
+      },
+    );
+    expect(Buffer.compare(outEn, outCs)).toBe(0);
+    expect(createHash('sha256').update(outEn).digest('hex')).toBe(
+      createHash('sha256').update(outCs).digest('hex'),
+    );
+  });
+
+  it('P2-02: rejects mutually exclusive --check and --stdout flags in both argument orders with exit 2', () => {
+    for (const args of [
+      ['--check', '--stdout'],
+      ['--stdout', '--check'],
+    ]) {
+      const res = spawnSync(
+        process.execPath,
+        [GENERATE_TOKENS_SCRIPT, ...args],
+        { cwd: ROOT_DIR, encoding: 'utf8' },
+      );
+      expect(res.status).toBe(2);
+      expect(res.stderr).toContain('mutually exclusive');
+    }
+  });
 });
 
 describe('W1-I-Tools · scripts/verify-desktop-boundary.mjs', () => {
@@ -150,6 +186,13 @@ describe('W1-I-Tools · scripts/verify-desktop-boundary.mjs', () => {
     fs.symlinkSync('AGENTS.md', path.join(tmp, 'CLAUDE.md'));
     fs.mkdirSync(path.join(tmp, 'app/cockpit'), { recursive: true });
     fs.mkdirSync(path.join(tmp, 'features/shell'), { recursive: true });
+    fs.mkdirSync(path.join(tmp, 'shared/helpers'), { recursive: true });
+    fs.mkdirSync(path.join(tmp, 'apps/desktop/src/lib'), { recursive: true });
+    fs.writeFileSync(
+      path.join(tmp, 'apps/desktop/src/lib/themeMode.ts'),
+      'export const desktopTheme = "system";\n',
+      'utf8',
+    );
     fs.writeFileSync(
       path.join(tmp, 'app/cockpit/clean.tsx'),
       'export const view = "clean"; // comment mentioning isMac and __TAURI__ is ignored\n',
@@ -180,7 +223,7 @@ describe('W1-I-Tools · scripts/verify-desktop-boundary.mjs', () => {
     expect(cleanRes.status).toBe(0);
   });
 
-  it('fails with exit 1 on isMac, navigator.platform, __TAURI__, __TAURI_INTERNALS__, apps/desktop reverse imports, and non-symlink CLAUDE.md', () => {
+  it('fails with exit 1 on platform sniffs, apps/desktop reverse imports, non-symlink CLAUDE.md, and Bugbot #5 symlink files/dirs', () => {
     const cases: Array<[string, (root: string) => void, string]> = [
       [
         'isMac identifier',
@@ -240,6 +283,56 @@ describe('W1-I-Tools · scripts/verify-desktop-boundary.mjs', () => {
         },
         'DESKTOP-BOUNDARY-CLAUDE-SYMLINK',
       ],
+      [
+        'Bugbot #5: symlink file pointing to in-repo file containing isMac',
+        (root) => {
+          fs.writeFileSync(
+            path.join(root, 'shared/helpers/sniff.ts'),
+            'export const isMac = true;\n',
+            'utf8',
+          );
+          fs.symlinkSync(
+            '../../shared/helpers/sniff.ts',
+            path.join(root, 'features/shell/linked-sniff.ts'),
+          );
+        },
+        'DESKTOP-BOUNDARY-PLATFORM-SNIFF',
+      ],
+      [
+        'Bugbot #5: symlink directory pointing to in-repo directory importing apps/desktop',
+        (root) => {
+          fs.writeFileSync(
+            path.join(root, 'shared/helpers/linked-import.ts'),
+            "import { desktopTheme } from '../../apps/desktop/src/lib/themeMode';\nexport const d = desktopTheme;\n",
+            'utf8',
+          );
+          fs.symlinkSync(
+            '../../shared/helpers',
+            path.join(root, 'app/cockpit/linked-dir'),
+          );
+        },
+        'DESKTOP-BOUNDARY-REVERSE-IMPORT',
+      ],
+      [
+        'Bugbot #5: symlink file pointing directly to apps/desktop/**',
+        (root) => {
+          fs.symlinkSync(
+            '../../apps/desktop/src/lib/themeMode.ts',
+            path.join(root, 'features/shell/direct-desktop-link.ts'),
+          );
+        },
+        'DESKTOP-BOUNDARY-REVERSE-IMPORT',
+      ],
+      [
+        'Bugbot #5: dangling symlink inside features/',
+        (root) => {
+          fs.symlinkSync(
+            '../../nonexistent/file.ts',
+            path.join(root, 'features/shell/dangling.ts'),
+          );
+        },
+        'DESKTOP-BOUNDARY-SYMLINK-ESCAPE',
+      ],
     ];
 
     for (const [label, mutate, expectedRule] of cases) {
@@ -258,7 +351,7 @@ describe('W1-I-Tools · scripts/verify-desktop-boundary.mjs', () => {
       expect(report.passed).toBe(false);
       expect(
         report.violations.some((v) => v.ruleId === expectedRule),
-        `Expected rule ${expectedRule} for ${label}`,
+        `Expected rule ${expectedRule} for ${label}, got: ${JSON.stringify(report.violations)}`,
       ).toBe(true);
     }
   });

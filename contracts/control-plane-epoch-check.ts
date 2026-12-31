@@ -3,16 +3,11 @@
  * SPDX-License-Identifier: Apache-2.0
  *
  * Out-of-Loop Control Plane `/control/v1/epoch-check` Shared Contract (Role I Exclusive).
- * Consumed identically by both self-hosted lightweight US-001 and external `src/control-plane/control-worker.ts`.
- * Enforces strict lowercase `tenanta:*` partition format, two 400 validation error contracts
- * aligned with `control-worker.ts`, and Ed25519 canonical signing/verification.
+ * 100% browser-bundleable & host-agnostic (ZERO `node:*` imports).
+ * Node.js Ed25519 sign/verify helpers live separately in `contracts/control-plane-epoch-check-node.ts`
+ * and are NEVER re-exported from `contracts/index.ts`.
  */
 
-import {
-  sign as cryptoSign,
-  verify as cryptoVerify,
-  type KeyLike,
-} from 'node:crypto';
 import { z } from 'zod';
 import { ControlEpochPartitionKeySchema } from './authorization';
 import {
@@ -26,6 +21,7 @@ import {
 export const CONTROL_EPOCH_CHECK_PATH = '/control/v1/epoch-check' as const;
 export const CONTROL_EPOCH_CHECK_SIGNING_DOMAIN =
   'opcorbit.control.epoch-check.v1' as const;
+export const CONTROL_EPOCH_CHECK_MAX_ERROR_MESSAGE_LEN = 300 as const;
 
 export const LowercaseOpportunityIdSchema = z
   .string()
@@ -70,7 +66,7 @@ export const ControlEpochCheckErrorResponseSchema = z
     ok: z.literal(false),
     status: z.literal(400),
     code: ControlEpochCheckValidationErrorCodeSchema,
-    message: z.string().min(1).max(300),
+    message: z.string().min(1).max(CONTROL_EPOCH_CHECK_MAX_ERROR_MESSAGE_LEN),
   })
   .strict();
 
@@ -166,6 +162,43 @@ export function formatControlPartitionKey(
   return `${tenantId}:${opportunityId ?? '*'}`;
 }
 
+const DEFAULT_ERROR_MESSAGES: Readonly<
+  Record<ControlEpochCheckValidationErrorCode, string>
+> = {
+  INVALID_EPOCH_CHECK_SCHEMA:
+    'Invalid control epoch-check request payload schema',
+  PARTITION_KEY_MISMATCH:
+    'partitionKey does not match "<tenantId>:<opportunityId|*>"',
+};
+
+function boundPublicErrorMessage(
+  code: ControlEpochCheckValidationErrorCode,
+  rawMessage?: string,
+): string {
+  const collapsed = (rawMessage ?? '').replace(/\s+/g, ' ').trim();
+  const base = collapsed.length > 0 ? collapsed : DEFAULT_ERROR_MESSAGES[code];
+  if (base.length <= CONTROL_EPOCH_CHECK_MAX_ERROR_MESSAGE_LEN) {
+    return base;
+  }
+  return `${base.slice(0, CONTROL_EPOCH_CHECK_MAX_ERROR_MESSAGE_LEN - 3)}...`;
+}
+
+/**
+ * Single authoritative 400 error factory for both validation error classes.
+ * Always bounds `message` to <= 300 chars and self-validates against `ControlEpochCheckErrorResponseSchema`.
+ */
+export function createControlEpochCheckErrorResponse(
+  code: ControlEpochCheckValidationErrorCode,
+  rawMessage?: string,
+): ControlEpochCheckErrorResponse {
+  return ControlEpochCheckErrorResponseSchema.parse({
+    ok: false,
+    status: 400,
+    code,
+    message: boundPublicErrorMessage(code, rawMessage),
+  });
+}
+
 export type ControlEpochCheckValidationResult =
   | { readonly ok: true; readonly data: ControlEpochCheckRequest }
   | { readonly ok: false; readonly error: ControlEpochCheckErrorResponse };
@@ -180,16 +213,17 @@ export function validateControlEpochCheckRequest(
 ): ControlEpochCheckValidationResult {
   const parsed = ControlEpochCheckRequestSchema.safeParse(raw);
   if (!parsed.success) {
+    const firstIssue = parsed.error.issues[0];
+    const message =
+      firstIssue?.code === 'unrecognized_keys'
+        ? `Unrecognized field(s) in control epoch-check request (${firstIssue.keys.length} unexpected key(s))`
+        : firstIssue?.message;
     return {
       ok: false,
-      error: {
-        ok: false,
-        status: 400,
-        code: 'INVALID_EPOCH_CHECK_SCHEMA',
-        message:
-          parsed.error.issues[0]?.message ??
-          'Invalid control epoch-check payload',
-      },
+      error: createControlEpochCheckErrorResponse(
+        'INVALID_EPOCH_CHECK_SCHEMA',
+        message,
+      ),
     };
   }
 
@@ -201,12 +235,10 @@ export function validateControlEpochCheckRequest(
   if (req.partitionKey !== expectedPartitionKey) {
     return {
       ok: false,
-      error: {
-        ok: false,
-        status: 400,
-        code: 'PARTITION_KEY_MISMATCH',
-        message: `partitionKey "${req.partitionKey}" must match "${expectedPartitionKey}"`,
-      },
+      error: createControlEpochCheckErrorResponse(
+        'PARTITION_KEY_MISMATCH',
+        `partitionKey "${req.partitionKey}" must match "${expectedPartitionKey}"`,
+      ),
     };
   }
 
@@ -214,12 +246,12 @@ export function validateControlEpochCheckRequest(
 }
 
 /**
- * Deterministic canonical UTF-8 payload serialization for Ed25519 signing/verification.
+ * Deterministic canonical UTF-8 payload string for Ed25519 signing/verification.
  * Fixed field order, unambiguous null sentinels, zero JSON key-order ambiguity.
  */
-export function serializeEpochCheckSigningPayload(
+export function serializeEpochCheckSigningPayloadString(
   payload: ControlEpochCheckUnsignedPayload,
-): Buffer {
+): string {
   const validated = ControlEpochCheckUnsignedPayloadSchema.parse(payload);
   const lines = [
     CONTROL_EPOCH_CHECK_SIGNING_DOMAIN,
@@ -242,62 +274,16 @@ export function serializeEpochCheckSigningPayload(
     `signatureAlg=${validated.signatureAlg}`,
     `keyId=${validated.keyId}`,
   ];
-  return Buffer.from(lines.join('\n'), 'utf8');
+  return lines.join('\n');
 }
 
-export function signControlEpochCheckResponse(
+const UTF8_ENCODER = new TextEncoder();
+
+/**
+ * Deterministic canonical UTF-8 bytes (`Uint8Array`) for cross-runtime Ed25519 signing/verification.
+ */
+export function serializeEpochCheckSigningPayload(
   payload: ControlEpochCheckUnsignedPayload,
-  ed25519PrivateKey: KeyLike,
-): ControlEpochCheckResponse {
-  const validated = ControlEpochCheckUnsignedPayloadSchema.parse(payload);
-  const canonicalBytes = serializeEpochCheckSigningPayload(validated);
-  const signature = cryptoSign(null, canonicalBytes, ed25519PrivateKey);
-  return ControlEpochCheckResponseSchema.parse({
-    ...validated,
-    signatureBase64Url: signature.toString('base64url'),
-  });
-}
-
-export function verifyControlEpochCheckResponseSignature(
-  response: unknown,
-  ed25519PublicKey: KeyLike,
-): { readonly ok: true; readonly data: ControlEpochCheckResponse } | {
-  readonly ok: false;
-  readonly reason: string;
-} {
-  const parsed = ControlEpochCheckResponseSchema.safeParse(response);
-  if (!parsed.success) {
-    return {
-      ok: false,
-      reason:
-        parsed.error.issues[0]?.message ??
-        'Invalid control epoch-check response schema',
-    };
-  }
-
-  const { signatureBase64Url, ...unsigned } = parsed.data;
-  const canonicalBytes = serializeEpochCheckSigningPayload(unsigned);
-  const sigBytes = Buffer.from(signatureBase64Url, 'base64url');
-  if (sigBytes.byteLength !== 64) {
-    return {
-      ok: false,
-      reason: 'Ed25519 signature must decode to exactly 64 bytes',
-    };
-  }
-
-  try {
-    const valid = cryptoVerify(null, canonicalBytes, ed25519PublicKey, sigBytes);
-    if (!valid) {
-      return { ok: false, reason: 'Ed25519 signature verification failed' };
-    }
-    return { ok: true, data: parsed.data };
-  } catch (err) {
-    return {
-      ok: false,
-      reason:
-        err instanceof Error
-          ? err.message
-          : 'Ed25519 signature verification error',
-    };
-  }
+): Uint8Array {
+  return UTF8_ENCODER.encode(serializeEpochCheckSigningPayloadString(payload));
 }

@@ -32,8 +32,13 @@ export interface CorePaletteTokens {
   readonly panel: string;
   readonly canvas: string;
   readonly surface: string;
+  /** Accent/link/focus brand token paired with `inverse` on solid Quiet v4 buttons or with `canvas` for text/icons. */
   readonly primary: string;
   readonly primaryHover: string;
+  readonly inverse: string;
+  /** Dedicated solid CTA button tokens (normal & hover) guaranteed >= 4.5:1 against `primaryInk` in both themes. */
+  readonly solidPrimary: string;
+  readonly solidPrimaryHover: string;
   readonly primaryInk: string;
   readonly selectedBg: string;
   readonly selectedInk: string;
@@ -69,6 +74,9 @@ export const LIGHT_PALETTE_TOKENS: CorePaletteTokens = {
   surface: '#ffffff',
   primary: '#455bc4',
   primaryHover: '#4357bf',
+  inverse: '#ffffff',
+  solidPrimary: '#455bc4',
+  solidPrimaryHover: '#4357bf',
   primaryInk: '#ffffff',
   selectedBg: '#e9edff',
   selectedInk: '#344ba9',
@@ -102,8 +110,13 @@ export const DARK_PALETTE_TOKENS: CorePaletteTokens = {
   panel: '#23262e',
   canvas: '#191b24',
   surface: '#1b202c',
+  // Constitution v0.2 dark accent (#97a7fc) paired with deep navy --inverse (#141933 => 7.5:1+)
   primary: '#97a7fc',
-  primaryHover: '#5267d1',
+  primaryHover: '#b0bdff',
+  inverse: '#141933',
+  // Constitution v0.2 dark solid CTA (#5267d1 normal => 4.98:1, #455bc4 hover => 6.14:1 with #ffffff)
+  solidPrimary: '#5267d1',
+  solidPrimaryHover: '#455bc4',
   primaryInk: '#ffffff',
   selectedBg: '#343d63',
   selectedInk: '#d8e0ff',
@@ -220,7 +233,7 @@ function buildSemanticCssVariables(
     isLight ? ROLE_BADGE_BY_KEY[key].lightBg : ROLE_BADGE_BY_KEY[key].darkBg;
 
   return {
-    // Quiet v4 root semantic tokens
+    // Quiet v4 root semantic tokens (`globals.css` pairs `--primary` / `--primaryHover` with `--inverse`)
     '--bg': isLight ? palette.surface : palette.canvas,
     '--fg': palette.textPrimary,
     '--chrome': palette.panel,
@@ -231,7 +244,7 @@ function buildSemanticCssVariables(
     '--line': palette.border,
     '--stroke': palette.borderStrong,
     '--primary': palette.primary,
-    '--inverse': palette.primaryInk,
+    '--inverse': palette.inverse,
     '--primaryHover': palette.primaryHover,
     '--sub': palette.textSecondary,
     '--mut': palette.textSubtle,
@@ -278,6 +291,7 @@ function buildSemanticCssVariables(
     '--wb30-muted': palette.textSecondary,
     '--wb30-subtle': palette.textSubtle,
     '--wb30-accent': palette.primary,
+    '--wb30-brand': palette.solidPrimary,
     '--wb30-selected': palette.selectedBg,
     '--wb30-badge': isLight ? '#e5eafa' : '#353f64',
     '--wb30-line': palette.border,
@@ -295,7 +309,7 @@ function buildSemanticCssVariables(
     '--wb30-pink': roleInk('release_specialist'),
     '--wb30-pink-bg': roleBg('release_specialist'),
 
-    // Unified --home-* tokens
+    // Unified --home-* tokens (`home.module.css` pairs `--home-primary` with `--home-on-primary`)
     '--home-bg': palette.canvas,
     '--home-card': palette.cardBg,
     '--home-highlight': palette.highlightBorder,
@@ -304,7 +318,7 @@ function buildSemanticCssVariables(
     '--home-subtle': palette.textSubtle,
     '--home-accent': palette.primary,
     '--home-accent-soft': palette.selectedBg,
-    '--home-primary': palette.primaryHover,
+    '--home-primary': isLight ? palette.solidPrimaryHover : palette.solidPrimary,
     '--home-on-primary': palette.primaryInk,
     '--home-border': palette.border,
     '--home-line': palette.border,
@@ -314,14 +328,14 @@ function buildSemanticCssVariables(
     '--home-green-bg': palette.goodBg,
     '--home-error': palette.bad,
 
-    // Unified --chat-* tokens
+    // Unified --chat-* tokens (`chat.module.css` pairs `--chat-primary` with `--chat-primary-text`)
     '--chat-bg': palette.canvas,
     '--chat-card': palette.surface,
     '--chat-text': palette.textPrimary,
     '--chat-muted': palette.textSecondary,
     '--chat-quiet': palette.textSubtle,
     '--chat-accent': palette.primary,
-    '--chat-primary': palette.primaryHover,
+    '--chat-primary': isLight ? palette.solidPrimaryHover : palette.solidPrimary,
     '--chat-primary-text': palette.primaryInk,
     '--chat-border': palette.border,
     '--chat-line': palette.border,
@@ -330,16 +344,17 @@ function buildSemanticCssVariables(
     '--chat-user-bg': palette.chatUserBg,
     '--chat-user-text': palette.chatUserText,
 
-    // Unified --p1-* tokens (mapped cleanly to Quiet v4 / Constitution v0.2)
+    // Unified --p1-* tokens (`plane1-cockpit.css` pairs `--p1-primary`/`--p1-primary-hover` with `--p1-primary-fg`)
     '--p1-bg': isLight ? palette.surface : palette.canvas,
     '--p1-surface': palette.panel,
     '--p1-panel': palette.surface,
     '--p1-fg': palette.textPrimary,
     '--p1-sub-fg': palette.textSecondary,
     '--p1-muted-fg': palette.textSubtle,
-    '--p1-primary': palette.primary,
+    '--p1-accent': palette.primary,
+    '--p1-primary': palette.solidPrimary,
     '--p1-primary-fg': palette.primaryInk,
-    '--p1-primary-hover': palette.primaryHover,
+    '--p1-primary-hover': palette.solidPrimaryHover,
     '--p1-border': palette.border,
     '--p1-border-strong': palette.borderStrong,
     '--p1-active': palette.selectedBg,
@@ -379,7 +394,7 @@ export const DARK_CSS_VARIABLES: CssVariableMap = buildSemanticCssVariables(
 );
 
 /**
- * Pure WCAG 2.1 relative luminance & contrast ratio helpers (zero DOM dependencies).
+ * Pure WCAG 2.1 relative luminance & exact unrounded contrast ratio helpers (zero DOM dependencies).
  */
 export function parseHexRgb(hex: string): readonly [number, number, number] {
   const normalized = hex.trim().replace(/^#/, '');
@@ -402,12 +417,15 @@ export function computeRelativeLuminance(hex: string): number {
   return 0.2126 * linearize(r) + 0.7152 * linearize(g) + 0.0722 * linearize(b);
 }
 
+/**
+ * Returns the exact unrounded WCAG 2.1 contrast ratio (never pre-rounded before threshold checks).
+ */
 export function computeContrastRatio(foregroundHex: string, backgroundHex: string): number {
   const l1 = computeRelativeLuminance(foregroundHex);
   const l2 = computeRelativeLuminance(backgroundHex);
   const lighter = Math.max(l1, l2);
   const darker = Math.min(l1, l2);
-  return Number(((lighter + 0.05) / (darker + 0.05)).toFixed(2));
+  return (lighter + 0.05) / (darker + 0.05);
 }
 
 export function meetsWcagAA(
@@ -419,8 +437,13 @@ export function meetsWcagAA(
   return computeContrastRatio(foregroundHex, backgroundHex) >= threshold;
 }
 
+function compareCodeUnits(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
 function renderDeclarations(vars: CssVariableMap, indent: string, colorScheme: ThemeMode): string {
-  const keys = Object.keys(vars).sort((a, b) => a.localeCompare(b));
+  // Locale-independent UTF-16 code-unit sort guarantees identical bytes across all LANG/LC_ALL environments
+  const keys = Object.keys(vars).sort(compareCodeUnits);
   const lines = keys.map((key) => `${indent}${key}: ${vars[key]};`);
   lines.push(`${indent}color-scheme: ${colorScheme};`);
   return lines.join('\n');
@@ -428,14 +451,14 @@ function renderDeclarations(vars: CssVariableMap, indent: string, colorScheme: T
 
 /**
  * Deterministic single-source CSS renderer used by `scripts/generate-design-tokens.mjs`.
- * Output is byte-for-byte identical across repeated invocations.
+ * Output is byte-for-byte identical across repeated invocations and across all OS locales.
  */
 export function renderDesignTokensCss(): string {
   return [
     '/*',
-    ` * GENERATED FILE — DO NOT EDIT DIRECTLY.`,
+    ' * GENERATED FILE — DO NOT EDIT DIRECTLY.',
     ` * Source: contracts/design-tokens.ts (${DESIGN_TOKENS_VERSION})`,
-    ` * Generator: node scripts/generate-design-tokens.mjs`,
+    ' * Generator: node scripts/generate-design-tokens.mjs',
     ' */',
     '',
     ':root {',

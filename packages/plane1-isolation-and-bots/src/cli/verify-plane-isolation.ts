@@ -6,10 +6,12 @@ import {
   DIRECTION1_FORBIDDEN_SYMLINK_TARGETS,
   DIRECTION2_FORBIDDEN_SYMLINK_TARGETS,
   DIRECTION3_FORBIDDEN_SYMLINK_TARGETS,
+  LEGACY_CROSS_LAYER_TEST_EXCEPTIONS,
   NON_DESKTOP_BOUNDARY_RULES,
   PLANE1_REVERSE_IMPORT_RULES,
   checkPackagesDirectoryNaming,
   checkSymlinkBoundaryEscapes,
+  normalizeToPosix,
   type BoundaryStructuralViolation,
   type ForbiddenImportRule,
 } from '../isolation/rules.js';
@@ -48,9 +50,10 @@ function printUsage(): string {
     '  --entry <file>         Entrypoint file for transitive import tracing (repeatable)',
     '  --package-json <file>  Additional package.json to scan (repeatable)',
     '  --tsconfig <file>      Explicit tsconfig.json path for paths/baseUrl resolution',
-    '  --profile <name>       Rule profile: commercial-strict (default) | wave1-packages | plane1-reverse | non-desktop',
-    '  --json                 Emit structured JSON report',
-    '  --help                 Show this help text',
+    '  --profile <name>               Rule profile: commercial-strict (default) | wave1-packages | plane1-reverse | non-desktop',
+    '  --allow-legacy-test-exceptions Apply explicit single-file audit exceptions for pre-existing cross-layer tests',
+    '  --json                         Emit structured JSON report',
+    '  --help                         Show this help text',
   ].join('\n');
 }
 
@@ -91,6 +94,7 @@ export function runVerifyPlaneIsolationCli(argv: readonly string[]): CliResult {
   let tsconfigPath: string | undefined;
   let profile: IsolationCliProfile = 'commercial-strict';
   let jsonMode = false;
+  let allowLegacyTestExceptions = false;
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
@@ -99,6 +103,10 @@ export function runVerifyPlaneIsolationCli(argv: readonly string[]): CliResult {
     }
     if (arg === '--json') {
       jsonMode = true;
+      continue;
+    }
+    if (arg === '--allow-legacy-test-exceptions') {
+      allowLegacyTestExceptions = true;
       continue;
     }
     if (
@@ -182,16 +190,46 @@ export function runVerifyPlaneIsolationCli(argv: readonly string[]): CliResult {
     packageJsonPaths,
     ...(tsconfigPath ? { tsconfigPath } : {}),
     rules,
-    followTransitive: profile === 'commercial-strict' || profile === 'wave1-packages',
+    // Transitive import graph traversal enabled across ALL 3 directions
+    followTransitive: true,
   };
 
   const verifier = new PlaneIsolationVerifier();
   const report = verifier.verify(options);
 
+  // Explicit single-file audit exceptions (only when opted in by repo CI; verifies every listed file still exists)
+  if (
+    allowLegacyTestExceptions &&
+    (profile === 'plane1-reverse' || profile === 'non-desktop')
+  ) {
+    const activeExceptions = LEGACY_CROSS_LAYER_TEST_EXCEPTIONS.filter(
+      (ex) => ex.profile === profile,
+    );
+    const allowedFiles = new Set<string>();
+    for (const ex of activeExceptions) {
+      const absEx = path.resolve(rootDir, ex.file);
+      if (!fs.existsSync(absEx)) {
+        return {
+          exitCode: 2,
+          stdout: '',
+          stderr: `[R4-01] Stale legacy cross-layer exception does not exist on disk: ${ex.file} (remove from LEGACY_CROSS_LAYER_TEST_EXCEPTIONS)\n`,
+        };
+      }
+      allowedFiles.add(normalizeToPosix(ex.file));
+    }
+    if (allowedFiles.size > 0) {
+      report.violations = report.violations.filter(
+        (v) => !allowedFiles.has(normalizeToPosix(v.file)),
+      );
+      report.passed = report.violations.length === 0;
+    }
+  }
+
   // Structural directory & bidirectional symlink boundary guards
-  const structuralViolations: BoundaryStructuralViolation[] = [];
+  const structuralViolations: BoundaryStructuralViolation[] = [
+    ...checkPackagesDirectoryNaming(rootDir),
+  ];
   if (profile === 'commercial-strict' || profile === 'wave1-packages') {
-    structuralViolations.push(...checkPackagesDirectoryNaming(rootDir));
     structuralViolations.push(
       ...checkSymlinkBoundaryEscapes(
         rootDir,
@@ -226,7 +264,10 @@ export function runVerifyPlaneIsolationCli(argv: readonly string[]): CliResult {
   if (structuralViolations.length > 0) {
     report.violations.push(...structuralViolations.map(toPlaneViolation));
     report.violations.sort(
-      (a, b) => a.file.localeCompare(b.file) || a.line - b.line || a.column - b.column,
+      (a, b) =>
+        (a.file < b.file ? -1 : a.file > b.file ? 1 : 0) ||
+        a.line - b.line ||
+        a.column - b.column,
     );
     report.passed = false;
   }

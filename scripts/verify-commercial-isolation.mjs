@@ -107,27 +107,12 @@ runStep('3/7 R4-01 Direction 1 --profile wave1-packages (--tsconfig tsconfig.jso
   'package.json',
 ]);
 
-// 4. R4-01 Direction 2: packages/plane1-* must NEVER reverse-import app/**, features/**, or apps/** (plus bidirectional symlinks)
+// 4. R4-01 Direction 2: ENTIRE packages/ tree (src, scripts, tests, top-level files, package.json, symlinks)
+//    must NEVER reverse-import app/**, features/**, or apps/** (with explicit 1-file legacy parity test audit list)
 const packagesDir = path.join(REPO_ROOT, 'packages');
-const plane1ScanArgs = [];
-const plane1PkgJsonArgs = [];
 if (fs.existsSync(packagesDir)) {
-  for (const entry of fs.readdirSync(packagesDir, { withFileTypes: true })) {
-    if (!entry.isDirectory() || !entry.name.startsWith('plane1-')) continue;
-    const pkgBase = path.join('packages', entry.name);
-    for (const sub of ['src', 'scripts']) {
-      if (fs.existsSync(path.join(REPO_ROOT, pkgBase, sub))) {
-        plane1ScanArgs.push('--scan', path.join(pkgBase, sub));
-      }
-    }
-    if (fs.existsSync(path.join(REPO_ROOT, pkgBase, 'package.json'))) {
-      plane1PkgJsonArgs.push('--package-json', path.join(pkgBase, 'package.json'));
-    }
-  }
-}
-if (plane1ScanArgs.length > 0) {
   runStep(
-    '4/7 R4-01 Direction 2 --profile plane1-reverse (packages/plane1-* -/-> app, features, apps)',
+    '4/7 R4-01 Direction 2 --profile plane1-reverse (full packages/** -/-> app, features, apps)',
     TSX_BIN,
     [
       R4_CLI,
@@ -137,15 +122,30 @@ if (plane1ScanArgs.length > 0) {
       'tsconfig.json',
       '--profile',
       'plane1-reverse',
-      ...plane1ScanArgs,
-      ...plane1PkgJsonArgs,
+      '--allow-legacy-test-exceptions',
+      '--scan',
+      'packages',
     ],
   );
 }
 
-// 5. R4-01 Direction 3: non-apps/desktop/** must NEVER import @tauri-apps/* or apps/desktop/** (plus bidirectional symlinks)
+// 5. R4-01 Direction 3: ALL non-apps/desktop/** managed directories must NEVER import @tauri-apps/* or apps/desktop/**
+const nonDesktopManagedDirs = [
+  'app',
+  'features',
+  'src',
+  'contracts',
+  'apps/mobile',
+  'packages',
+  'db',
+  'eval',
+  'fixtures',
+  'scripts',
+  'tests',
+].filter((rel) => fs.existsSync(path.join(REPO_ROOT, rel)));
+
 runStep(
-  '5/7 R4-01 Direction 3 --profile non-desktop (non-apps/desktop -/-> @tauri-apps/*, apps/desktop/**)',
+  '5/7 R4-01 Direction 3 --profile non-desktop (all non-apps/desktop managed trees -/-> @tauri-apps/*, apps/desktop/**)',
   TSX_BIN,
   [
     R4_CLI,
@@ -155,20 +155,10 @@ runStep(
     'tsconfig.json',
     '--profile',
     'non-desktop',
-    '--scan',
-    'app',
-    '--scan',
-    'features',
-    '--scan',
-    'src',
-    '--scan',
-    'contracts',
-    '--scan',
-    'apps/mobile',
-    ...plane1ScanArgs,
+    '--allow-legacy-test-exceptions',
+    ...nonDesktopManagedDirs.flatMap((dir) => ['--scan', dir]),
     '--package-json',
     'package.json',
-    ...plane1PkgJsonArgs,
   ],
 );
 

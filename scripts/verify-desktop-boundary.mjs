@@ -73,29 +73,175 @@ function getScriptKind(filePath) {
   return ts.ScriptKind.TS;
 }
 
-function collectProductionSources(dir, out) {
-  if (!fs.existsSync(dir)) return;
-  const stat = fs.lstatSync(dir);
-  if (stat.isSymbolicLink()) return;
-  if (stat.isFile()) {
-    const base = path.basename(dir);
-    if (!isTestFile(base) && SOURCE_EXTENSIONS.has(path.extname(base).toLowerCase())) {
-      out.push(path.resolve(dir));
+function isInsideRoot(realRoot, targetPath) {
+  const rel = path.relative(realRoot, targetPath);
+  return rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
+}
+
+function collectProductionSources(
+  dir,
+  realRoot,
+  out,
+  symlinkViolations,
+  visitedRealDirs,
+  visitedRealFiles,
+) {
+  if (!fs.existsSync(dir)) {
+    // Also detect dangling symlink directly at `dir`
+    try {
+      const lstat = fs.lstatSync(dir);
+      if (lstat.isSymbolicLink()) {
+        const rel = normalizeToPosix(path.relative(realRoot, dir));
+        symlinkViolations.push({
+          file: rel,
+          line: 1,
+          column: 1,
+          ruleId: 'DESKTOP-BOUNDARY-SYMLINK-ESCAPE',
+          token: fs.readlinkSync(dir, 'utf8'),
+          reason: 'Dangling symlink inside desktop-boundary scan root',
+          formatted: `${rel}:1 -> dangling symlink [DESKTOP-BOUNDARY-SYMLINK-ESCAPE]`,
+        });
+      }
+    } catch {
+      // Truly missing directory
     }
     return;
   }
+
+  const handleSymlink = (linkPath) => {
+    const relLink = normalizeToPosix(path.relative(realRoot, linkPath));
+    const rawTarget = fs.readlinkSync(linkPath, 'utf8');
+    const lexicalTarget = path.resolve(path.dirname(linkPath), rawTarget);
+    const relLexical = normalizeToPosix(path.relative(realRoot, lexicalTarget));
+
+    let realTarget;
+    try {
+      realTarget = fs.realpathSync(linkPath);
+    } catch {
+      symlinkViolations.push({
+        file: relLink,
+        line: 1,
+        column: 1,
+        ruleId: 'DESKTOP-BOUNDARY-SYMLINK-ESCAPE',
+        token: rawTarget,
+        reason: `Dangling symlink "${rawTarget}" inside shared UI/cockpit boundary`,
+        formatted: `${relLink}:1 -> ${rawTarget} [DESKTOP-BOUNDARY-SYMLINK-ESCAPE] (dangling symlink)`,
+      });
+      return;
+    }
+
+    if (!isInsideRoot(realRoot, realTarget)) {
+      symlinkViolations.push({
+        file: relLink,
+        line: 1,
+        column: 1,
+        ruleId: 'DESKTOP-BOUNDARY-SYMLINK-ESCAPE',
+        token: normalizeToPosix(realTarget),
+        reason: `Symlink escapes repository root (${normalizeToPosix(realTarget)})`,
+        formatted: `${relLink}:1 -> ${normalizeToPosix(realTarget)} [DESKTOP-BOUNDARY-SYMLINK-ESCAPE] (escapes repo root)`,
+      });
+      return;
+    }
+
+    const relReal = normalizeToPosix(path.relative(realRoot, realTarget));
+    if (
+      /^apps\/desktop(?:\/|$)/i.test(relReal) ||
+      /^apps\/desktop(?:\/|$)/i.test(relLexical)
+    ) {
+      symlinkViolations.push({
+        file: relLink,
+        line: 1,
+        column: 1,
+        ruleId: 'DESKTOP-BOUNDARY-REVERSE-IMPORT',
+        token: relReal,
+        reason: `Symlink targets apps/desktop/** (${relReal})`,
+        formatted: `${relLink}:1 -> ${relReal} [DESKTOP-BOUNDARY-REVERSE-IMPORT] (symlink to apps/desktop)`,
+      });
+      return;
+    }
+
+    // Valid in-repo symlink: MUST NOT skip! Follow with cycle guard and AST-scan all targets.
+    const targetStat = fs.statSync(realTarget);
+    if (targetStat.isDirectory()) {
+      if (visitedRealDirs.has(realTarget)) return;
+      visitedRealDirs.add(realTarget);
+      collectProductionSources(
+        realTarget,
+        realRoot,
+        out,
+        symlinkViolations,
+        visitedRealDirs,
+        visitedRealFiles,
+      );
+    } else if (targetStat.isFile()) {
+      const base = path.basename(realTarget);
+      if (
+        !isTestFile(base) &&
+        SOURCE_EXTENSIONS.has(path.extname(base).toLowerCase()) &&
+        !visitedRealFiles.has(realTarget)
+      ) {
+        visitedRealFiles.add(realTarget);
+        out.push({ absFile: realTarget, displayRelFile: relLink });
+      }
+    }
+  };
+
+  const stat = fs.lstatSync(dir);
+  if (stat.isSymbolicLink()) {
+    handleSymlink(dir);
+    return;
+  }
+  if (stat.isFile()) {
+    const realFile = fs.realpathSync(dir);
+    const base = path.basename(realFile);
+    if (
+      !isTestFile(base) &&
+      SOURCE_EXTENSIONS.has(path.extname(base).toLowerCase()) &&
+      !visitedRealFiles.has(realFile)
+    ) {
+      visitedRealFiles.add(realFile);
+      out.push({
+        absFile: realFile,
+        displayRelFile: normalizeToPosix(path.relative(realRoot, dir)),
+      });
+    }
+    return;
+  }
+
+  const realDir = fs.realpathSync(dir);
+  visitedRealDirs.add(realDir);
+
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-    if (entry.isSymbolicLink()) continue;
     const full = path.join(dir, entry.name);
+    if (entry.isSymbolicLink()) {
+      handleSymlink(full);
+      continue;
+    }
     if (entry.isDirectory()) {
       if (SKIP_DIRS.has(entry.name)) continue;
-      collectProductionSources(full, out);
+      const childReal = fs.realpathSync(full);
+      if (visitedRealDirs.has(childReal)) continue;
+      collectProductionSources(
+        full,
+        realRoot,
+        out,
+        symlinkViolations,
+        visitedRealDirs,
+        visitedRealFiles,
+      );
     } else if (entry.isFile()) {
       if (
         !isTestFile(entry.name) &&
         SOURCE_EXTENSIONS.has(path.extname(entry.name).toLowerCase())
       ) {
-        out.push(path.resolve(full));
+        const realFile = fs.realpathSync(full);
+        if (!visitedRealFiles.has(realFile)) {
+          visitedRealFiles.add(realFile);
+          out.push({
+            absFile: realFile,
+            displayRelFile: normalizeToPosix(path.relative(realRoot, full)),
+          });
+        }
       }
     }
   }
@@ -129,8 +275,9 @@ function isForbiddenDesktopSpecifier(specifier, fromFile, rootDir) {
   return null;
 }
 
-function scanSourceFile(rootDir, absFile) {
-  const relFile = normalizeToPosix(path.relative(rootDir, absFile));
+function scanSourceFile(rootDir, absFile, displayRelFile) {
+  const relFile =
+    displayRelFile ?? normalizeToPosix(path.relative(rootDir, absFile));
   const raw = fs.readFileSync(absFile, 'utf8');
   const sf = ts.createSourceFile(
     absFile,
@@ -334,16 +481,37 @@ function checkClaudeSymlink(rootDir) {
 }
 
 export function verifyDesktopBoundary(rootDir = DEFAULT_ROOT) {
-  const resolvedRoot = path.resolve(rootDir);
+  const resolvedRoot = fs.existsSync(rootDir)
+    ? fs.realpathSync(path.resolve(rootDir))
+    : path.resolve(rootDir);
   const files = [];
-  for (const relRoot of SCAN_ROOTS) {
-    collectProductionSources(path.join(resolvedRoot, relRoot), files);
-  }
-  files.sort();
+  const symlinkViolations = [];
+  const visitedRealDirs = new Set();
+  const visitedRealFiles = new Set();
 
-  const violations = [...checkClaudeSymlink(resolvedRoot)];
-  for (const file of files) {
-    violations.push(...scanSourceFile(resolvedRoot, file));
+  for (const relRoot of SCAN_ROOTS) {
+    collectProductionSources(
+      path.join(resolvedRoot, relRoot),
+      resolvedRoot,
+      files,
+      symlinkViolations,
+      visitedRealDirs,
+      visitedRealFiles,
+    );
+  }
+  files.sort((a, b) =>
+    a.displayRelFile < b.displayRelFile
+      ? -1
+      : a.displayRelFile > b.displayRelFile
+        ? 1
+        : 0,
+  );
+
+  const violations = [...checkClaudeSymlink(resolvedRoot), ...symlinkViolations];
+  for (const item of files) {
+    violations.push(
+      ...scanSourceFile(resolvedRoot, item.absFile, item.displayRelFile),
+    );
   }
 
   return {

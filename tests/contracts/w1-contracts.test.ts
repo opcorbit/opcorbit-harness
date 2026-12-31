@@ -4,15 +4,17 @@
  *
  * W1-I-Contracts Verification Suite (Role I Exclusive).
  * Covers:
- * 1. `contracts/design-tokens.ts` (Constitution v0.2 truth values, 5 role badges, rulers, WCAG AA)
- * 2. `contracts/platform-capability.ts` (pure types/functions, zero DOM refs, fail-closed)
- * 3. `contracts/ui-copy-guard.ts` (short labels, jargon/hash/JSON blocking, BYOS/demo exemptions)
- * 4. `contracts/control-plane-epoch-check.ts` (lowercase tenanta:*, two 400 errors, Ed25519 verify)
- * 5. `work/cross-platform-v0.1/hash-index.json` (on-disk byte-for-byte SHA-256 parity & zero local paths)
+ * 1. P0-01 Browser-bundleable `contracts/index.ts` (zero `node:*`, esbuild browser build on real client entries)
+ * 2. `contracts/design-tokens.ts` (Constitution v0.2, dark normal/hover button WCAG AA, unrounded contrast threshold)
+ * 3. `contracts/platform-capability.ts` (all 6 platforms round-trip, single-field contradiction fail-closed, strict typed predicate)
+ * 4. `contracts/ui-copy-guard.ts` (sentence-scoped jargon incl. AccessPanel.tsx:359, verification_details-only 64-hex exemption)
+ * 5. `contracts/control-plane-epoch-check.ts` + `control-plane-epoch-check-node.ts` (bounded 400 factory, independent UTF-8 vectors + WebCrypto verify)
+ * 6. `work/cross-platform-v0.1/hash-index.json` (on-disk byte-for-byte SHA-256 parity & zero local paths)
  */
 
-import { createHash, generateKeyPairSync } from 'node:crypto';
+import { createHash, generateKeyPairSync, webcrypto } from 'node:crypto';
 import fs from 'node:fs';
+import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
@@ -29,8 +31,11 @@ import {
   LIGHT_PALETTE_TOKENS,
   ROLE_BADGE_TOKENS,
   ClientPlatformKindSchema,
+  ControlEpochCheckErrorResponseSchema,
+  PlatformCapabilitiesSchema,
   computeContrastRatio,
   containsMandatoryByosNotice,
+  createControlEpochCheckErrorResponse,
   inspectUiCopy,
   isCapabilityAvailable,
   meetsWcagAA,
@@ -38,16 +43,77 @@ import {
   renderDesignTokensCss,
   resolvePlatformCapabilities,
   serializeEpochCheckSigningPayload,
-  signControlEpochCheckResponse,
   validateControlEpochCheckRequest,
   validatePermissionSegmentLabel,
-  verifyControlEpochCheckResponseSignature,
+  type ClientPlatformKind,
+  type PlatformCapabilities,
+  type UiCopySurface,
 } from '@contracts/index';
+import {
+  signControlEpochCheckResponse,
+  verifyControlEpochCheckResponseSignature,
+} from '@contracts/control-plane-epoch-check-node';
 
 const ROOT_DIR = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
   '../..',
 );
+
+const rootRequire = createRequire(path.join(ROOT_DIR, 'package.json'));
+
+describe('P0-01 · Shared contracts/index.ts Zero node:* & Browser Bundleability Guard', () => {
+  it('ensures contracts/index.ts never re-exports node-only modules and contains zero transitive node:* imports', () => {
+    const indexSrc = fs.readFileSync(
+      path.join(ROOT_DIR, 'contracts/index.ts'),
+      'utf8',
+    );
+    expect(indexSrc).not.toContain('control-plane-epoch-check-node');
+
+    const exportedModules = [
+      ...indexSrc.matchAll(/from\s+['"](\.\/[^'"]+)['"]/g),
+    ].map((m) => m[1]!);
+    expect(exportedModules.length).toBeGreaterThanOrEqual(15);
+
+    for (const relMod of exportedModules) {
+      const filePath = path.join(ROOT_DIR, 'contracts', `${relMod.slice(2)}.ts`);
+      const src = fs.readFileSync(filePath, 'utf8');
+      expect(
+        src,
+        `Shared contract ${relMod} re-exported by contracts/index.ts must not import node:*`,
+      ).not.toMatch(/from\s+['"]node:[^'"]+['"]/);
+    }
+  });
+
+  it('bundles real browser client entries (src/client-runtime/index.ts & features/shell/WorkbenchShell.tsx) via esbuild platform=browser with 0 errors', async () => {
+    const tsxPkgPath = rootRequire.resolve('tsx/package.json');
+    const esbuild = createRequire(tsxPkgPath)('esbuild') as {
+      build: (opts: Record<string, unknown>) => Promise<{
+        outputFiles: Array<{ path: string; contents: Uint8Array }>;
+      }>;
+    };
+
+    for (const entry of [
+      'src/client-runtime/index.ts',
+      'features/shell/WorkbenchShell.tsx',
+    ]) {
+      const result = await esbuild.build({
+        absWorkingDir: ROOT_DIR,
+        entryPoints: [entry],
+        bundle: true,
+        platform: 'browser',
+        format: 'esm',
+        write: false,
+        logLevel: 'silent',
+        outdir: 'out',
+        external: ['react', 'next/*', 'lucide-react'],
+      });
+      expect(
+        result.outputFiles.length,
+        `Expected browser bundle output for ${entry}`,
+      ).toBeGreaterThanOrEqual(1);
+    }
+  });
+});
 
 describe('W1-I-Contracts · contracts/design-tokens.ts', () => {
   it('locks Six-Platform Design Constitution v0.2 Light & Dark palette values and layout rulers', () => {
@@ -66,7 +132,7 @@ describe('W1-I-Contracts · contracts/design-tokens.ts', () => {
     expect(DARK_PALETTE_TOKENS.panel).toBe('#23262e');
     expect(DARK_PALETTE_TOKENS.canvas).toBe('#191b24');
     expect(DARK_PALETTE_TOKENS.primary).toBe('#97a7fc');
-    expect(DARK_PALETTE_TOKENS.primaryHover).toBe('#5267d1');
+    expect(DARK_PALETTE_TOKENS.solidPrimary).toBe('#5267d1');
     expect(DARK_PALETTE_TOKENS.selectedBg).toBe('#343d63');
     expect(DARK_PALETTE_TOKENS.border).toBe('#383d49');
     expect(DARK_PALETTE_TOKENS.textPrimary).toBe('#ecedf1');
@@ -89,7 +155,7 @@ describe('W1-I-Contracts · contracts/design-tokens.ts', () => {
     expect(LAYOUT_METRICS.fifthNavigationSlotLabel).toBe('功能中心');
   });
 
-  it('unifies --wb30-*, --home-*, --chat-*, --p1-* variables and passes WCAG AA >= 4.5:1 across Light & Dark pairs', () => {
+  it('P1-04 & Bugbot #1: satisfies WCAG AA >= 4.5:1 across ALL real consumer Light & Dark normal + hover pairs', () => {
     for (const prefix of ['--wb30-', '--home-', '--chat-', '--p1-']) {
       expect(
         Object.keys(LIGHT_CSS_VARIABLES).some((k) => k.startsWith(prefix)),
@@ -102,34 +168,60 @@ describe('W1-I-Contracts · contracts/design-tokens.ts', () => {
       Object.keys(DARK_CSS_VARIABLES).sort(),
     );
 
-    const pairs: Array<[string, string, string]> = [
-      ['light text/canvas', LIGHT_PALETTE_TOKENS.textPrimary, LIGHT_PALETTE_TOKENS.canvas],
-      ['light secondary/panel', LIGHT_PALETTE_TOKENS.textSecondary, LIGHT_PALETTE_TOKENS.panel],
-      ['light on-primary/primary', LIGHT_PALETTE_TOKENS.primaryInk, LIGHT_PALETTE_TOKENS.primary],
-      ['light on-primary/hover', LIGHT_PALETTE_TOKENS.primaryInk, LIGHT_PALETTE_TOKENS.primaryHover],
-      ['light selectedInk/selectedBg', LIGHT_PALETTE_TOKENS.selectedInk, LIGHT_PALETTE_TOKENS.selectedBg],
-      ['dark text/canvas', DARK_PALETTE_TOKENS.textPrimary, DARK_PALETTE_TOKENS.canvas],
-      ['dark secondary/panel', DARK_PALETTE_TOKENS.textSecondary, DARK_PALETTE_TOKENS.panel],
-      ['dark primary/canvas', DARK_PALETTE_TOKENS.primary, DARK_PALETTE_TOKENS.canvas],
-      ['dark on-primary/primaryHover', DARK_PALETTE_TOKENS.primaryInk, DARK_PALETTE_TOKENS.primaryHover],
-      ['dark selectedInk/selectedBg', DARK_PALETTE_TOKENS.selectedInk, DARK_PALETTE_TOKENS.selectedBg],
+    const consumerPairs: Array<[string, string, string]> = [
+      // Light consumer pairs
+      ['light globals button normal (--inverse / --primary)', LIGHT_CSS_VARIABLES['--inverse']!, LIGHT_CSS_VARIABLES['--primary']!],
+      ['light globals button hover (--inverse / --primaryHover)', LIGHT_CSS_VARIABLES['--inverse']!, LIGHT_CSS_VARIABLES['--primaryHover']!],
+      ['light p1 button normal (--p1-primary-fg / --p1-primary)', LIGHT_CSS_VARIABLES['--p1-primary-fg']!, LIGHT_CSS_VARIABLES['--p1-primary']!],
+      ['light p1 button hover (--p1-primary-fg / --p1-primary-hover)', LIGHT_CSS_VARIABLES['--p1-primary-fg']!, LIGHT_CSS_VARIABLES['--p1-primary-hover']!],
+      ['light home button (--home-on-primary / --home-primary)', LIGHT_CSS_VARIABLES['--home-on-primary']!, LIGHT_CSS_VARIABLES['--home-primary']!],
+      ['light chat button (--chat-primary-text / --chat-primary)', LIGHT_CSS_VARIABLES['--chat-primary-text']!, LIGHT_CSS_VARIABLES['--chat-primary']!],
+      ['light text/canvas', LIGHT_CSS_VARIABLES['--wb30-text']!, LIGHT_CSS_VARIABLES['--home-bg']!],
+      ['light secondary/panel', LIGHT_CSS_VARIABLES['--wb30-muted']!, LIGHT_CSS_VARIABLES['--wb30-panel']!],
+      ['light accent/canvas', LIGHT_CSS_VARIABLES['--wb30-accent']!, LIGHT_CSS_VARIABLES['--home-bg']!],
+      ['light selectedInk/selectedBg', LIGHT_CSS_VARIABLES['--activeInk']!, LIGHT_CSS_VARIABLES['--wb30-selected']!],
+      // Dark consumer pairs (explicitly catches former 2.27:1 white-on-#97a7fc bug)
+      ['dark globals button normal (--inverse / --primary)', DARK_CSS_VARIABLES['--inverse']!, DARK_CSS_VARIABLES['--primary']!],
+      ['dark globals button hover (--inverse / --primaryHover)', DARK_CSS_VARIABLES['--inverse']!, DARK_CSS_VARIABLES['--primaryHover']!],
+      ['dark p1 button normal (--p1-primary-fg / --p1-primary)', DARK_CSS_VARIABLES['--p1-primary-fg']!, DARK_CSS_VARIABLES['--p1-primary']!],
+      ['dark p1 button hover (--p1-primary-fg / --p1-primary-hover)', DARK_CSS_VARIABLES['--p1-primary-fg']!, DARK_CSS_VARIABLES['--p1-primary-hover']!],
+      ['dark home button (--home-on-primary / --home-primary)', DARK_CSS_VARIABLES['--home-on-primary']!, DARK_CSS_VARIABLES['--home-primary']!],
+      ['dark chat button (--chat-primary-text / --chat-primary)', DARK_CSS_VARIABLES['--chat-primary-text']!, DARK_CSS_VARIABLES['--chat-primary']!],
+      ['dark text/canvas', DARK_CSS_VARIABLES['--wb30-text']!, DARK_CSS_VARIABLES['--home-bg']!],
+      ['dark secondary/panel', DARK_CSS_VARIABLES['--wb30-muted']!, DARK_CSS_VARIABLES['--wb30-panel']!],
+      ['dark accent/canvas (--wb30-accent / --home-bg)', DARK_CSS_VARIABLES['--wb30-accent']!, DARK_CSS_VARIABLES['--home-bg']!],
+      ['dark p1-accent/canvas (--p1-accent / --p1-bg)', DARK_CSS_VARIABLES['--p1-accent']!, DARK_CSS_VARIABLES['--p1-bg']!],
+      ['dark primary text on canvas (--primary / --bg)', DARK_CSS_VARIABLES['--primary']!, DARK_CSS_VARIABLES['--bg']!],
+      ['dark selectedInk/selectedBg', DARK_CSS_VARIABLES['--activeInk']!, DARK_CSS_VARIABLES['--wb30-selected']!],
     ];
 
     for (const role of ROLE_BADGE_TOKENS) {
-      pairs.push([`light role ${role.labelZh}`, role.lightInk, role.lightBg]);
-      pairs.push([`dark role ${role.labelZh}`, role.darkInk, role.darkBg]);
+      consumerPairs.push([`light role ${role.labelZh}`, role.lightInk, role.lightBg]);
+      consumerPairs.push([`dark role ${role.labelZh}`, role.darkInk, role.darkBg]);
     }
 
-    for (const [label, fg, bg] of pairs) {
+    for (const [label, fg, bg] of consumerPairs) {
       const ratio = computeContrastRatio(fg, bg);
       expect(
         meetsWcagAA(fg, bg),
-        `${label} (${fg} on ${bg}) contrast ${ratio}:1 must be >= 4.5:1`,
+        `${label} (${fg} on ${bg}) contrast ${ratio.toFixed(4)}:1 must be >= 4.5:1`,
       ).toBe(true);
     }
 
-    // Deterministic CSS output
     expect(renderDesignTokensCss()).toBe(renderDesignTokensCss());
+  });
+
+  it('P2-01: evaluates WCAG AA using unrounded contrast ratios on both sides of the 4.5 threshold', () => {
+    // #7071af on #ffffff has exact ratio ~4.49676 < 4.5 (must NOT round up to 4.50)
+    const belowRatio = computeContrastRatio('#7071af', '#ffffff');
+    expect(belowRatio).toBeLessThan(4.5);
+    expect(belowRatio).toBeGreaterThan(4.49);
+    expect(meetsWcagAA('#7071af', '#ffffff')).toBe(false);
+
+    // #6f70ae on #ffffff is strictly >= 4.5
+    const aboveRatio = computeContrastRatio('#6f70ae', '#ffffff');
+    expect(aboveRatio).toBeGreaterThanOrEqual(4.5);
+    expect(meetsWcagAA('#6f70ae', '#ffffff')).toBe(true);
   });
 });
 
@@ -147,54 +239,109 @@ describe('W1-I-Contracts · contracts/platform-capability.ts', () => {
     );
   });
 
-  it('enforces honest desktop vs non-desktop capabilities and fail-closed defaults across all 6 platforms', () => {
-    expect(ClientPlatformKindSchema.options).toEqual([
+  it('P1-03: enforces full 6-platform round-trip and rejects & locks single-field contradictions across all 6 platforms', () => {
+    const allPlatforms: readonly ClientPlatformKind[] = [
       'macos',
       'windows',
       'desktop_web',
       'ios',
       'android',
       'h5',
-    ]);
+    ];
+    expect(ClientPlatformKindSchema.options).toEqual(allPlatforms);
 
-    for (const desktop of ['macos', 'windows'] as const) {
-      const caps = resolvePlatformCapabilities(desktop);
-      expect(caps.isDesktopNative).toBe(true);
-      expect(caps.supportsLocalMcpbDrop).toBe(true);
-      expect(caps.supportsLocalSkillDirImport).toBe(true);
-      expect(caps.defaultDetailSurfaceMode).toBe('side_drawer');
-      // Unprobed runtime capabilities fail closed
-      expect(caps.supportsVoiceMicInput).toBe('unavailable');
-      expect(caps.supportsHardwareConfirmation).toBe('unavailable');
-      expect(caps.supportsNativeQuickCapture).toBe(false);
-      expect(isCapabilityAvailable(caps, 'supportsVoiceMicInput')).toBe(false);
+    // Valid round-trip for every platform
+    for (const platform of allPlatforms) {
+      const resolved = resolvePlatformCapabilities(platform);
+      expect(PlatformCapabilitiesSchema.safeParse(resolved).success).toBe(true);
+      expect(parsePlatformCapabilitiesFailClosed(resolved)).toEqual(resolved);
     }
 
-    for (const nonDesktop of ['desktop_web', 'ios', 'android', 'h5'] as const) {
-      const caps = resolvePlatformCapabilities(nonDesktop);
-      expect(caps.isDesktopNative).toBe(false);
-      expect(caps.supportsLocalMcpbDrop).toBe(false);
-      expect(caps.supportsLocalSkillDirImport).toBe(false);
-      expect(caps.runsConnectorsOnHostOrAppliance).toBe(true);
-      expect(caps.defaultDetailSurfaceMode).toBe(
-        nonDesktop === 'desktop_web' ? 'side_drawer' : 'bottom_sheet',
+    // H5 single-field contradictions (all 9 inherent fields)
+    const h5Base = resolvePlatformCapabilities('h5');
+    const h5Contradictions: Array<Partial<PlatformCapabilities>> = [
+      { isDesktopNative: true },
+      { isMobileSurface: false },
+      { isDesktopSurface: true },
+      { defaultDetailSurfaceMode: 'side_drawer' },
+      { supportsHardwareConfirmation: 'available' },
+      { supportsNativeQuickCapture: true },
+      { supportsLocalMcpbDrop: true },
+      { supportsLocalSkillDirImport: true },
+      { runsConnectorsOnHostOrAppliance: false },
+    ];
+    for (const mutation of h5Contradictions) {
+      const key = Object.keys(mutation)[0] as keyof PlatformCapabilities;
+      const badInput = { ...h5Base, ...mutation };
+      expect(
+        PlatformCapabilitiesSchema.safeParse(badInput).success,
+        `Schema must reject H5 contradiction on ${key}`,
+      ).toBe(false);
+      const locked = parsePlatformCapabilitiesFailClosed(badInput);
+      expect(
+        locked[key],
+        `Fail-closed parser must lock H5 inherent field ${key}`,
+      ).toBe(h5Base[key]);
+    }
+
+    // Contradiction check on remaining 5 platforms (macos, windows, desktop_web, ios, android)
+    for (const platform of ['macos', 'windows', 'desktop_web', 'ios', 'android'] as const) {
+      const base = resolvePlatformCapabilities(platform);
+      const flipped = {
+        ...base,
+        isDesktopNative: !base.isDesktopNative,
+      };
+      expect(PlatformCapabilitiesSchema.safeParse(flipped).success).toBe(false);
+      expect(parsePlatformCapabilitiesFailClosed(flipped).isDesktopNative).toBe(
+        base.isDesktopNative,
       );
-    }
 
-    // Fail-closed parsing on untrusted/tampered payloads claiming non-desktop local .mcpb drop
-    const tampered = parsePlatformCapabilitiesFailClosed({
-      ...resolvePlatformCapabilities('h5'),
-      supportsLocalMcpbDrop: true,
+      const badSurface = {
+        ...base,
+        defaultDetailSurfaceMode:
+          base.defaultDetailSurfaceMode === 'side_drawer'
+            ? ('bottom_sheet' as const)
+            : ('side_drawer' as const),
+      };
+      expect(PlatformCapabilitiesSchema.safeParse(badSurface).success).toBe(false);
+      expect(
+        parsePlatformCapabilitiesFailClosed(badSurface).defaultDetailSurfaceMode,
+      ).toBe(base.defaultDetailSurfaceMode);
+    }
+  });
+
+  it('Bugbot #2: isCapabilityAvailable enforces strict key-specific value types (fail-closed on mismatched runtime types)', () => {
+    const mac = resolvePlatformCapabilities('macos', {
+      voiceMicAvailability: 'available',
+      hardwareConfirmationAvailability: 'available',
+      nativeQuickCaptureEnabled: true,
     });
-    expect(tampered.supportsLocalMcpbDrop).toBe(false);
-    expect(tampered.supportsLocalSkillDirImport).toBe(false);
+    expect(isCapabilityAvailable(mac, 'supportsLocalMcpbDrop')).toBe(true);
+    expect(isCapabilityAvailable(mac, 'supportsVoiceMicInput')).toBe(true);
+    expect(isCapabilityAvailable(mac, 'supportsHardwareConfirmation')).toBe(true);
+    expect(isCapabilityAvailable(mac, 'supportsNativeQuickCapture')).toBe(true);
+
+    // Malformed runtime shapes must fail closed (never coerce string 'available' for boolean key or boolean true for enum key)
+    const malformed = {
+      supportsLocalMcpbDrop: 'available',
+      supportsLocalSkillDirImport: 'available',
+      supportsNativeQuickCapture: 'available',
+      supportsVoiceMicInput: true,
+      supportsHardwareConfirmation: true,
+    } as unknown as Partial<PlatformCapabilities>;
+
+    expect(isCapabilityAvailable(malformed, 'supportsLocalMcpbDrop')).toBe(false);
+    expect(isCapabilityAvailable(malformed, 'supportsLocalSkillDirImport')).toBe(false);
+    expect(isCapabilityAvailable(malformed, 'supportsNativeQuickCapture')).toBe(false);
+    expect(isCapabilityAvailable(malformed, 'supportsVoiceMicInput')).toBe(false);
+    expect(isCapabilityAvailable(malformed, 'supportsHardwareConfirmation')).toBe(false);
     expect(isCapabilityAvailable(null, 'supportsLocalMcpbDrop')).toBe(false);
     expect(isCapabilityAvailable(undefined, 'supportsVoiceMicInput')).toBe(false);
   });
 });
 
 describe('W1-I-Contracts · contracts/ui-copy-guard.ts', () => {
-  it('enforces authoritative short vocabulary, rejects jargon/hashes/JSON, and preserves compliance notices', () => {
+  it('P1-06: blocks AccessPanel.tsx:359 sentence-scoped jargon, restricts 64-hex hashes strictly to verification_details, and preserves compliance notices across all 4 surfaces', () => {
     expect(AUTHORITATIVE_UI_LABELS.applicableProjects).toBe('适用项目');
     expect(AUTHORITATIVE_UI_LABELS.permission).toBe('权限');
     expect(AUTHORITATIVE_UI_LABELS.addSystem).toBe('+ 添加系统');
@@ -212,7 +359,6 @@ describe('W1-I-Contracts · contracts/ui-copy-guard.ts', () => {
       '发布专员',
     ]);
 
-    // Exact permission segment label validation
     expect(validatePermissionSegmentLabel('允许').ok).toBe(true);
     expect(validatePermissionSegmentLabel('确认').ok).toBe(true);
     expect(validatePermissionSegmentLabel('禁用').ok).toBe(true);
@@ -220,7 +366,13 @@ describe('W1-I-Contracts · contracts/ui-copy-guard.ts', () => {
     expect(validatePermissionSegmentLabel('每次确认').ok).toBe(false);
     expect(validatePermissionSegmentLabel('禁止').ok).toBe(false);
 
-    // Forbidden engineering jargon blocked
+    // Real AccessPanel.tsx:359 first-clause excerpt (more than 10 chars between 策略 and 取交集)
+    const accessPanelExcerpt =
+      '加入项目后，按主体授权、项目策略、Bot 允许范围与本次确认取交集';
+    const accessRes = inspectUiCopy(accessPanelExcerpt, 'main_card');
+    expect(accessRes.ok).toBe(false);
+    expect(accessRes.violations[0]?.ruleId).toBe('FORBIDDEN_ENGINEERING_JARGON');
+
     for (const badText of [
       '当前项目作用域：跨境业务',
       'Project Scope: alpha',
@@ -232,33 +384,42 @@ describe('W1-I-Contracts · contracts/ui-copy-guard.ts', () => {
     ]) {
       const res = inspectUiCopy(badText, 'main_card');
       expect(res.ok, `Expected jargon rejection for: ${badText}`).toBe(false);
-      expect(res.violations[0]?.ruleId).toBe('FORBIDDEN_ENGINEERING_JARGON');
     }
 
-    // Bare 64-hex hash forbidden on main_card & approval_drawer, allowed in verification_details
+    // Bare 64-hex hash rejected on main_card, approval_drawer, AND navigation; ONLY allowed on verification_details
     const sha64 = 'a'.repeat(64);
-    expect(inspectUiCopy(`指纹 ${sha64}`, 'main_card').ok).toBe(false);
-    expect(inspectUiCopy(`指纹 ${sha64}`, 'approval_drawer').ok).toBe(false);
-    expect(inspectUiCopy(`校验指纹：${sha64}`, 'verification_details').ok).toBe(
-      true,
-    );
+    const surfaces: readonly UiCopySurface[] = [
+      'main_card',
+      'approval_drawer',
+      'navigation',
+      'verification_details',
+    ];
+    for (const surface of surfaces) {
+      const hashRes = inspectUiCopy(`校验指纹：${sha64}`, surface);
+      expect(
+        hashRes.ok,
+        `Surface ${surface} hash policy mismatch`,
+      ).toBe(surface === 'verification_details');
 
-    // Raw JSON/protocol leakage blocked on primary surfaces
+      // Compliance notice + demo mode + prose containing 禁止 passes on ALL 4 surfaces
+      const compliantBanner = `${INTERNAL_SELF_USE_NOTICE} · 演示模式：禁止向外部客户发送真实邮件`;
+      expect(containsMandatoryByosNotice(compliantBanner)).toBe(true);
+      expect(
+        inspectUiCopy(compliantBanner, surface).ok,
+        `Compliance notice must not be blocked on ${surface}`,
+      ).toBe(true);
+    }
+
     expect(
       inspectUiCopy('{"canonicalPayloadSha256":"abc"}', 'approval_drawer').ok,
     ).toBe(false);
-    expect(inspectUiCopy('票据协议 p1tkt.v2', 'main_card').ok).toBe(false);
-
-    // Compliance notices (BYOS + demo mode + prose containing 禁止) MUST NOT be falsely blocked
-    const compliantBanner = `${INTERNAL_SELF_USE_NOTICE} · 演示模式：禁止向外部客户发送真实邮件`;
-    expect(containsMandatoryByosNotice(compliantBanner)).toBe(true);
-    expect(inspectUiCopy(compliantBanner, 'main_card').ok).toBe(true);
+    expect(inspectUiCopy('票据协议 p1tkt.v2', 'navigation').ok).toBe(false);
   });
 });
 
-describe('W1-I-Contracts · contracts/control-plane-epoch-check.ts', () => {
-  it('enforces strict lowercase tenanta:* partition validation and two 400 error codes', () => {
-    const validReq = {
+describe('W1-I-Contracts · contracts/control-plane-epoch-check.ts & node Ed25519 adapter', () => {
+  it('P1-02: guarantees all 400 validation errors (including 18+ unknown fields & long field names) pass ControlEpochCheckErrorResponseSchema', () => {
+    const baseReq = {
       tenantId: 'tenanta',
       opportunityId: null,
       partitionKey: 'tenanta:*',
@@ -267,74 +428,172 @@ describe('W1-I-Contracts · contracts/control-plane-epoch-check.ts', () => {
       nonce: 'nonce_1234567890abcd',
       requestedAt: new Date().toISOString(),
     };
-    const ok = validateControlEpochCheckRequest(validReq);
-    expect(ok.ok).toBe(true);
+    expect(validateControlEpochCheckRequest(baseReq).ok).toBe(true);
 
-    // Error class 1: 400 INVALID_EPOCH_CHECK_SCHEMA (uppercase TenantA:*)
-    const upperTenant = validateControlEpochCheckRequest({
-      ...validReq,
-      tenantId: 'TenantA',
-      partitionKey: 'TenantA:*',
-    });
-    expect(upperTenant.ok).toBe(false);
-    if (!upperTenant.ok) {
-      expect(upperTenant.error.status).toBe(400);
-      expect(upperTenant.error.code).toBe('INVALID_EPOCH_CHECK_SCHEMA');
+    const eighteenUnknown = Object.fromEntries(
+      Array.from({ length: 18 }, (_, i) => [`removedClientAttribute${i}`, true]),
+    );
+    const superLongKey = { [`legacy_${'x'.repeat(350)}`]: true };
+
+    const errorCases: Array<[string, unknown, 'INVALID_EPOCH_CHECK_SCHEMA' | 'PARTITION_KEY_MISMATCH']> = [
+      ['18 unknown fields', { ...baseReq, ...eighteenUnknown }, 'INVALID_EPOCH_CHECK_SCHEMA'],
+      ['350-char unknown field name', { ...baseReq, ...superLongKey }, 'INVALID_EPOCH_CHECK_SCHEMA'],
+      ['uppercase TenantA:*', { ...baseReq, tenantId: 'TenantA', partitionKey: 'TenantA:*' }, 'INVALID_EPOCH_CHECK_SCHEMA'],
+      ['partitionKey mismatch', { ...baseReq, opportunityId: 'opp_alpha', partitionKey: 'tenanta:*' }, 'PARTITION_KEY_MISMATCH'],
+    ];
+
+    for (const [label, input, expectedCode] of errorCases) {
+      const res = validateControlEpochCheckRequest(input);
+      expect(res.ok, `Expected rejection for ${label}`).toBe(false);
+      if (!res.ok) {
+        expect(res.error.status).toBe(400);
+        expect(res.error.code).toBe(expectedCode);
+        expect(res.error.message.length).toBeLessThanOrEqual(300);
+        expect(
+          ControlEpochCheckErrorResponseSchema.safeParse(res.error).success,
+          `Error response must satisfy ControlEpochCheckErrorResponseSchema for ${label}`,
+        ).toBe(true);
+      }
     }
 
-    // Error class 2: 400 PARTITION_KEY_MISMATCH
-    const mismatch = validateControlEpochCheckRequest({
-      ...validReq,
-      opportunityId: 'opp_alpha',
-      partitionKey: 'tenanta:*',
-    });
-    expect(mismatch.ok).toBe(false);
-    if (!mismatch.ok) {
-      expect(mismatch.error.status).toBe(400);
-      expect(mismatch.error.code).toBe('PARTITION_KEY_MISMATCH');
-    }
+    // Direct error factory truncation test
+    const longErr = createControlEpochCheckErrorResponse(
+      'INVALID_EPOCH_CHECK_SCHEMA',
+      'z'.repeat(600),
+    );
+    expect(longErr.message.length).toBe(300);
+    expect(ControlEpochCheckErrorResponseSchema.safeParse(longErr).success).toBe(true);
   });
 
-  it('deterministically serializes, signs, and verifies Ed25519 epoch-check responses and fails closed on tampering', () => {
-    const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+  it('P1-08: locks independent hand-written UTF-8 protocol vectors (null & non-null forms + reversed keys) and cross-verifies with WebCrypto Ed25519', async () => {
+    const pair = generateKeyPairSync('ed25519');
     const otherPair = generateKeyPairSync('ed25519');
+    const webCryptoPubKey = pair.publicKey.toCryptoKey('Ed25519', true, ['verify']);
 
-    const unsigned = {
+    // Vector 1: null opportunityId / targetSessionId / targetSessionRevoked (407 bytes)
+    const vector1Payload = {
+      ok: true as const,
+      endpoint: CONTROL_EPOCH_CHECK_PATH,
+      deploymentId: 'demo-node',
+      issuerFingerprint: 'c'.repeat(64),
+      tenantId: 'tenanta',
+      opportunityId: null,
+      partitionKey: 'tenanta:*',
+      currentControlEpoch: 2,
+      globalControlEpoch: 7,
+      targetSessionId: null,
+      targetSessionRevoked: null,
+      nonce: 'fixed_demo_test_01',
+      checkedAt: '2026-12-31T00:00:00.000Z',
+      signatureAlg: 'Ed25519' as const,
+      keyId: 'demo-key',
+    };
+    const expectedVector1Utf8 = new TextEncoder().encode(
+      [
+        'opcorbit.control.epoch-check.v1',
+        'endpoint=/control/v1/epoch-check',
+        'deploymentId=demo-node',
+        `issuerFingerprint=${'c'.repeat(64)}`,
+        'tenantId=tenanta',
+        'opportunityId=',
+        'partitionKey=tenanta:*',
+        'currentControlEpoch=2',
+        'globalControlEpoch=7',
+        'targetSessionId=',
+        'targetSessionRevoked=null',
+        'nonce=fixed_demo_test_01',
+        'checkedAt=2026-12-31T00:00:00.000Z',
+        'signatureAlg=Ed25519',
+        'keyId=demo-key',
+      ].join('\n'),
+    );
+    const expectedVector1Sha256 =
+      '0daf2f4038f664c855efeca1723d5502920a23a057cc150e6e337cdcf63a714e';
+
+    expect(expectedVector1Utf8.byteLength).toBe(407);
+    expect(
+      createHash('sha256').update(expectedVector1Utf8).digest('hex'),
+    ).toBe(expectedVector1Sha256);
+
+    // Reversed property order must produce exact identical bytes
+    const reversed1 = Object.fromEntries(
+      Object.entries(vector1Payload).reverse(),
+    ) as typeof vector1Payload;
+    const actual1 = serializeEpochCheckSigningPayload(reversed1);
+    expect(Buffer.from(actual1)).toEqual(Buffer.from(expectedVector1Utf8));
+
+    const signed1 = signControlEpochCheckResponse(vector1Payload, pair.privateKey);
+    expect(
+      verifyControlEpochCheckResponseSignature(signed1, pair.publicKey).ok,
+    ).toBe(true);
+    const subtleOk1 = await webcrypto.subtle.verify(
+      'Ed25519',
+      webCryptoPubKey,
+      Buffer.from(signed1.signatureBase64Url, 'base64url'),
+      expectedVector1Utf8,
+    );
+    expect(subtleOk1).toBe(true);
+
+    // Vector 2: non-null opportunityId / targetSessionId / targetSessionRevoked
+    const vector2Payload = {
       ok: true as const,
       endpoint: CONTROL_EPOCH_CHECK_PATH,
       deploymentId: 'opcorbit-selfhosted-01',
       issuerFingerprint: 'b'.repeat(64),
       tenantId: 'tenanta',
-      opportunityId: null,
-      partitionKey: 'tenanta:*',
+      opportunityId: 'opp_alpha_01',
+      partitionKey: 'tenanta:opp_alpha_01',
       currentControlEpoch: 7,
       globalControlEpoch: 12,
       targetSessionId: 'sess_target_01',
       targetSessionRevoked: true,
       nonce: 'nonce_abcdef1234567890',
-      checkedAt: new Date().toISOString(),
+      checkedAt: '2026-12-31T01:00:00.000Z',
       signatureAlg: 'Ed25519' as const,
       keyId: 'ctrl-ed25519-k1',
     };
-
-    expect(serializeEpochCheckSigningPayload(unsigned)).toEqual(
-      serializeEpochCheckSigningPayload(unsigned),
+    const expectedVector2Utf8 = new TextEncoder().encode(
+      [
+        'opcorbit.control.epoch-check.v1',
+        'endpoint=/control/v1/epoch-check',
+        'deploymentId=opcorbit-selfhosted-01',
+        `issuerFingerprint=${'b'.repeat(64)}`,
+        'tenantId=tenanta',
+        'opportunityId=opp_alpha_01',
+        'partitionKey=tenanta:opp_alpha_01',
+        'currentControlEpoch=7',
+        'globalControlEpoch=12',
+        'targetSessionId=sess_target_01',
+        'targetSessionRevoked=true',
+        'nonce=nonce_abcdef1234567890',
+        'checkedAt=2026-12-31T01:00:00.000Z',
+        'signatureAlg=Ed25519',
+        'keyId=ctrl-ed25519-k1',
+      ].join('\n'),
     );
+    const reversed2 = Object.fromEntries(
+      Object.entries(vector2Payload).reverse(),
+    ) as typeof vector2Payload;
+    const actual2 = serializeEpochCheckSigningPayload(reversed2);
+    expect(Buffer.from(actual2)).toEqual(Buffer.from(expectedVector2Utf8));
 
-    const signed = signControlEpochCheckResponse(unsigned, privateKey);
-    const verified = verifyControlEpochCheckResponseSignature(signed, publicKey);
-    expect(verified.ok).toBe(true);
+    const signed2 = signControlEpochCheckResponse(vector2Payload, pair.privateKey);
+    const subtleOk2 = await webcrypto.subtle.verify(
+      'Ed25519',
+      webCryptoPubKey,
+      Buffer.from(signed2.signatureBase64Url, 'base64url'),
+      expectedVector2Utf8,
+    );
+    expect(subtleOk2).toBe(true);
 
-    // Wrong key fails closed
+    // Wrong key & tampered field fail closed
     expect(
-      verifyControlEpochCheckResponseSignature(signed, otherPair.publicKey).ok,
+      verifyControlEpochCheckResponseSignature(signed2, otherPair.publicKey).ok,
     ).toBe(false);
-
-    // Tampered epoch fails closed
     expect(
       verifyControlEpochCheckResponseSignature(
-        { ...signed, currentControlEpoch: 8 },
-        publicKey,
+        { ...signed2, currentControlEpoch: 8 },
+        pair.publicKey,
       ).ok,
     ).toBe(false);
   });

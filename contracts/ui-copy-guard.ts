@@ -104,7 +104,7 @@ export const FORBIDDEN_UI_JARGON_RULES: readonly ForbiddenJargonRule[] = [
   },
   {
     id: 'jargon_tool_policy_intersection',
-    pattern: /工具级策略交集|工具级策略|策略[^\n。；]{0,10}取交集/g,
+    pattern: /工具级策略交集|工具级策略|策略[^。！？!?\n]*取交集/g,
     replacementHint: '请使用「权限」',
   },
   {
@@ -202,7 +202,7 @@ export function inspectUiCopy(
     }
   }
 
-  if (surface === 'main_card' || surface === 'approval_drawer') {
+  if (surface !== 'verification_details') {
     BARE_SHA256_HEX_PATTERN.lastIndex = 0;
     const hashMatch = BARE_SHA256_HEX_PATTERN.exec(scrubbed);
     if (hashMatch) {
@@ -210,7 +210,7 @@ export function inspectUiCopy(
         ruleId: 'BARE_SHA256_HASH_ON_PRIMARY_SURFACE',
         matched: hashMatch[0],
         message:
-          '主卡片与审批抽屉禁止裸露 64 位十六进制哈希，请移至可展开「核验详情」区域',
+          '除可展开「核验详情」区域外，主卡片、审批抽屉与导航均禁止裸露 64 位十六进制哈希',
       });
     }
 
@@ -221,7 +221,7 @@ export function inspectUiCopy(
         violations.push({
           ruleId: 'RAW_JSON_OR_PROTOCOL_BANNER',
           matched: protoMatch[0],
-          message: `主卡片与审批抽屉禁止暴露原始 JSON 字段或协议标识：「${protoMatch[0]}」`,
+          message: `非「核验详情」界面禁止暴露原始 JSON 字段或协议标识：「${protoMatch[0]}」`,
         });
       }
     }

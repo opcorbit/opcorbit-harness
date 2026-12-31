@@ -106,22 +106,23 @@ export const DEFAULT_FORBIDDEN_RULES: readonly ForbiddenImportRule[] = [
 
 /**
  * R4-01 Direction 2: Isolated `packages/plane1-*` packages must NEVER reverse-import
- * `app/**`, `features/**`, or `apps/**` (including relative paths, path aliases, or dynamic imports).
+ * repository-root `app/**`, `features/**`, or `apps/**` (including relative paths,
+ * path aliases, or dynamic imports), while allowing package-local subdirectories
+ * such as `./features/list` that resolve inside `packages/plane1-*`.
  */
 export const PLANE1_REVERSE_IMPORT_RULES: readonly ForbiddenImportRule[] = [
   {
     id: 'R4-01-DIR2-PLANE1-NO-APP-FEATURES-APPS',
     category: 'plane1_reverse_import',
     description:
-      'packages/plane1-* must not import app/**, features/**, or apps/** (R4-01 Direction 2).',
+      'packages/plane1-* must not import repo-root app/**, features/**, or apps/** (R4-01 Direction 2).',
     specifierPatterns: [
-      /^@features(?:\/|$)/i,
-      /(?:^|\/)(?:app|features|apps)(?:\/|$)/i,
+      /^@(?:features|app|apps)(?:\/|$)/i,
+      /^(?:app|features|apps)(?:\/|$)/i,
       /^__UNRESOLVED_DYNAMIC_CREATE_REQUIRE__$/,
     ],
     resolvedPathPatterns: [
       /^(?:app|features|apps)(?:\/|$)/i,
-      /(?:^|\/)(?:app|features|apps)(?:\/|$)/i,
     ],
   },
 ];
@@ -129,6 +130,10 @@ export const PLANE1_REVERSE_IMPORT_RULES: readonly ForbiddenImportRule[] = [
 /**
  * R4-01 Direction 3: Non-`apps/desktop/**` code must NEVER import `@tauri-apps/*`
  * or `apps/desktop/**`.
+ * Note: Unresolved dynamic local `createRequire` loaders pointing at `src/**` (e.g.,
+ * `scripts/start-byos-local.mjs`, `scripts/start-serving.mjs`) are NOT desktop leaks;
+ * any dynamic loader containing `@tauri-apps/*` or `apps/desktop` is still caught via
+ * embedded string literal extraction in `ast-scanner.ts`.
  */
 export const NON_DESKTOP_BOUNDARY_RULES: readonly ForbiddenImportRule[] = [
   {
@@ -139,14 +144,41 @@ export const NON_DESKTOP_BOUNDARY_RULES: readonly ForbiddenImportRule[] = [
     specifierPatterns: [
       /^@tauri-apps(?:\/|$)/i,
       /(?:^|\/)apps\/desktop(?:\/|$)/i,
-      /^__UNRESOLVED_DYNAMIC_CREATE_REQUIRE__$/,
     ],
     resolvedPathPatterns: [
       /^apps\/desktop(?:\/|$)/i,
-      /(?:^|\/)apps\/desktop(?:\/|$)/i,
     ],
   },
 ];
+
+export interface LegacyCrossLayerTestException {
+  readonly profile: 'plane1-reverse' | 'non-desktop';
+  readonly file: string;
+  readonly reason: string;
+  readonly migrationOwner: string;
+}
+
+/**
+ * Explicit single-file audit exceptions for pre-existing `origin/main@5a731c6f` cross-layer tests
+ * outside Gate 1 PR write scope (strictly individual files, NEVER whole directories; every entry
+ * is verified to exist on disk so stale exceptions fail closed).
+ */
+export const LEGACY_CROSS_LAYER_TEST_EXCEPTIONS: readonly LegacyCrossLayerTestException[] = [
+  {
+    profile: 'plane1-reverse',
+    file: 'packages/plane1-multi-issue-pipeline/tests/client-types-parity.test.ts',
+    reason:
+      'Pre-existing origin/main@5a731c6f compile-time type-parity test comparing plane1-multi-issue-pipeline against app/cockpit/batch-issues/client-types.ts.',
+    migrationOwner: 'Role I / plane1-multi-issue-pipeline parity test relocation',
+  },
+  {
+    profile: 'non-desktop',
+    file: 'tests/integration/w0-k1-cross-client-e2e.test.ts',
+    reason:
+      'Pre-existing origin/main@5a731c6f cross-client E2E importing apps/desktop/src/lib/{apiClient,tauriBridge} and mocking @tauri-apps/api/core; scheduled for migration in W2-H5-Edge.',
+    migrationOwner: 'W2-H5-Edge (work/cross-platform-v0.1/plan.md §5.2)',
+  },
+] as const;
 
 export const DIRECTION1_FORBIDDEN_SYMLINK_TARGETS: readonly RegExp[] = [
   /(?:^|\/)packages\/plane1-[^/]+(?:\/|$)/i,
@@ -201,9 +233,15 @@ export function matchForbiddenRule(
   return null;
 }
 
+function compareCodeUnits(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
 /**
  * R4-01 Direction 1 Extension (AGENTS.md:9):
- * Enumerates `packages/` and forbids any subdirectory or symlink not prefixed with `plane1-`.
+ * Enumerates `packages/` and forbids:
+ * 1. Any symbolic link package root under `packages/` (even if named `plane1-*`, prevents boundary bypass).
+ * 2. Any directory under `packages/` not prefixed with `plane1-`.
  */
 export function checkPackagesDirectoryNaming(
   rootDir: string,
@@ -222,9 +260,22 @@ export function checkPackagesDirectoryNaming(
   const violations: BoundaryStructuralViolation[] = [];
   for (const entry of fs.readdirSync(packagesDir, { withFileTypes: true })) {
     if (entry.name.startsWith('.')) continue;
-    if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
+    const relPath = normalizeToPosix(path.join('packages', entry.name));
+    if (entry.isSymbolicLink()) {
+      violations.push({
+        file: relPath,
+        line: 1,
+        column: 1,
+        specifier: relPath,
+        ruleId: 'R4-01-DIR1-PACKAGES-SYMLINK',
+        category: 'symlink_escape',
+        reason: `Symbolic link package root forbidden under packages/: "${entry.name}" (prevents R4-01 boundary bypass)`,
+        formatted: `${relPath}:1 -> ${relPath} [R4-01-DIR1-PACKAGES-SYMLINK] (symlink_escape)`,
+      });
+      continue;
+    }
+    if (!entry.isDirectory()) continue;
     if (!/^plane1-[a-z0-9._-]+$/i.test(entry.name)) {
-      const relPath = normalizeToPosix(path.join('packages', entry.name));
       violations.push({
         file: relPath,
         line: 1,
@@ -238,7 +289,7 @@ export function checkPackagesDirectoryNaming(
     }
   }
 
-  violations.sort((a, b) => a.file.localeCompare(b.file));
+  violations.sort((a, b) => compareCodeUnits(a.file, b.file));
   return violations;
 }
 
@@ -336,6 +387,6 @@ export function checkSymlinkBoundaryEscapes(
     walk(abs);
   }
 
-  violations.sort((a, b) => a.file.localeCompare(b.file));
+  violations.sort((a, b) => compareCodeUnits(a.file, b.file));
   return violations;
 }
