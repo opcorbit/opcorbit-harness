@@ -65,10 +65,10 @@ const IRREVERSIBLE_EN_KEYWORDS = [
 ];
 
 const SENSITIVE_LONG_TERM_PATTERN =
-  /password|passwd|passcode|secret|token|api[_ -]?key|cookie|set[_ -]?cookie|authorization|bearer|session[_ -]?id|csrf|xsrf|private[_ -]?key|access[_ -]?key|secret[_ -]?key|refresh[_ -]?token|auth[_ -]?code|totp|sms[_ -]?code|密码|口令|验证码|动态码|安全码|私钥|令牌/i;
+  /password|passwd|pwd|passcode|secret|token|api[_ -]?key|cvv|cvc|smsotp|loginotp|authotp|verification[_ -]?code|verify[_ -]?code|security[_ -]?code|enter\s+code|cookie|set[_ -]?cookie|authorization|bearer|session[_ -]?id|csrf|xsrf|private[_ -]?key|access[_ -]?key|secret[_ -]?key|refresh[_ -]?token|auth[_ -]?code|totp|sms[_ -]?code|密码|口令|验证码|动态码|安全码|私钥|令牌/i;
 
 const SENSITIVE_SHORT_TERM_PATTERN =
-  /(?<![a-z])(?:pwd|cvv|cvc|otp|pin|jwt|mfa)(?![a-z])/i;
+  /(?<![a-z])(?:otp|pin|jwt|mfa|sms)(?![a-z])/i;
 
 const SENSITIVE_AUTOCOMPLETE_PATTERN =
   /(?:^|[\s-])(?:current-password|new-password|password|one-time-code|cc-[a-z-]+)(?:$|[\s])/i;
@@ -76,22 +76,42 @@ const SENSITIVE_AUTOCOMPLETE_PATTERN =
 const SENSITIVE_URL_KEY_SOURCE =
   'token|access[_-]?token|refresh[_-]?token|id[_-]?token|api[_-]?key|apikey|secret|password|passwd|pwd|code|otp|session|session[_-]?id|sid|auth|jwt|key|csrf|xsrf';
 const SENSITIVE_URL_PARAM_KEY_PATTERN = new RegExp(`^(?:${SENSITIVE_URL_KEY_SOURCE})$`, 'i');
-const FALLBACK_URL_PARAM_PATTERN = new RegExp(
-  `([?&#](?:${SENSITIVE_URL_KEY_SOURCE})=)[^&#\\s]+`,
-  'gi',
-);
 
-const URL_IN_TEXT_PATTERN = /\b(?:https?|wss?):\/\/(?:\[REDACTED\]|[^\s"'<>)\]])+/gi;
+const URL_IN_TEXT_PATTERN =
+  /\b(?:https?|wss?):\/\/(?:\[REDACTED\]|\[[0-9a-fA-F:.]+\]|[^\s"'<>)\]])+/gi;
 const BEARER_TOKEN_PATTERN = /\b(Bearer\s+)(?:\[REDACTED\]|[A-Za-z0-9._~+/=-]{6,})/gi;
+const AUTH_HEADER_SCHEME_PATTERN =
+  /\b(Authorization\s*:\s*(?:Basic|Token|Bearer)\s+)(?:\[REDACTED\]|[^\s,;'"}\]]+)/gi;
 const JWT_TOKEN_PATTERN = /\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\b/g;
 const SECRET_PREFIX_PATTERN =
   /\b(?:(?:sk|pk|rk)-(?:live|test|proj)?-?[A-Za-z0-9_-]{6,}|(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{10,}|glpat-[A-Za-z0-9_-]{8,}|xox[baprs]-[A-Za-z0-9-]{8,}|(?:AKIA|ASIA)[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,})\b/g;
+const SET_COOKIE_HEADER_PATTERN =
+  /\b(Set-Cookie\s*:\s*[^=;\s,]+=)(?:"((?:\\.|[^"\\])*)"|'((?:\\.|[^'\\])*)'|(?:\[REDACTED\]|[^\s;,'"&]+))/gi;
 const COOKIE_KV_PATTERN =
-  /\b(sessionid|connect\.sid|jsessionid|phpsessid|csrf_token|xsrf-token|auth_token|access_token|refresh_token|sid)=(?:\[REDACTED\]|[^\s;,'"&]+)/gi;
-const JSON_SECRET_KV_PATTERN =
-  /("(?:password|passwd|pwd|passcode|secret|token|access_token|refresh_token|api[_-]?key|otp|cookie|authorization|session[_-]?id|csrf|private[_-]?key)"\s*:\s*)"[^"]*"/gi;
-const INLINE_SECRET_KV_PATTERN =
-  /(?<![a-zA-Z0-9_])((?:password|passwd|pwd|passcode|secret|token|api[_-]?key|otp|验证码|口令|密码|令牌|动态码|私钥)\s*[:=：]\s*)(?:\[REDACTED\]|[^\s,;'"}\]&]+)/gi;
+  /\b((?:session|sessionid|connect\.sid|jsessionid|phpsessid|csrf|csrf_token|xsrf|xsrf-token|auth_token|access_token|refresh_token|sid)=)(?:"((?:\\.|[^"\\])*)"|'((?:\\.|[^'\\])*)'|(?:\[REDACTED\]|[^\s;,'"&]+))/gi;
+
+const JSON_SECRET_KEY =
+  '(?:[a-z0-9_.-]{1,32}[_.-])?(?:password|passwd|pwd|passcode|secret|token|api[_-]?key|apikey|access[_-]?key|secret[_-]?key|private[_-]?key|otp|totp|cvv|cvc|pin|auth[_-]?code|sms[_-]?code|verify[_-]?code|verification[_-]?code|security[_-]?code|cookie|set[_-]?cookie|authorization|session[_-]?id|csrf|xsrf|jwt)';
+const JSON_DOUBLE_QUOTED_KV_PATTERN = new RegExp(
+  `("${JSON_SECRET_KEY}"\\s*:\\s*)"(?:\\\\.|[^"\\\\])*"`,
+  'gi',
+);
+const JSON_SINGLE_QUOTED_KV_PATTERN = new RegExp(
+  `('${JSON_SECRET_KEY}'\\s*:\\s*)'(?:\\\\.|[^'\\\\])*'`,
+  'gi',
+);
+const JSON_NUMERIC_SECRET_KV_PATTERN =
+  /(["'](?:[a-z0-9_.-]{1,32}[_.-])?(?:otp|totp|cvv|cvc|pin|passcode|auth[_-]?code|sms[_-]?code|verify[_-]?code|verification[_-]?code|security[_-]?code)["']\s*:\s*)\d{3,12}\b/gi;
+const JSON_NUMERIC_CODE_KV_PATTERN = /(["']code["']\s*:\s*)\d{4,12}\b/gi;
+
+const INLINE_SECRET_KEY =
+  '(?:[a-zA-Z0-9_.-]{1,32}[_-])?(?:password|passwd|pwd|passcode|secret|token|api[_-]?key|apikey|access[_-]?key|secret[_-]?key|private[_-]?key|otp|totp|session[_-]?id|csrf|xsrf|jwt|验证码|口令|密码|令牌|动态码|私钥)';
+const INLINE_SECRET_KV_PATTERN = new RegExp(
+  `(?<![a-zA-Z0-9_])(${INLINE_SECRET_KEY}\\s*[:=：]\\s*)(?:"((?:\\\\.|[^"\\\\])*)"|'((?:\\\\.|[^'\\\\])*)'|(?:\\[REDACTED\\]|[^\\s,;'"}\\]&]+))`,
+  'gi',
+);
+const NATURAL_OTP_PATTERN =
+  /((?:验证码|动态码|口令|安全码|\botp|\bone-time\s+code|\bverification\s+code)\s*(?:是|为|is)\s*)(?:\[REDACTED\]|\d{4,8}\b)/gi;
 
 function isSensitiveUrlParamKey(key: string): boolean {
   const trimmed = key.trim();
@@ -112,7 +132,15 @@ function redactQueryString(query: string): string {
       } catch {
         // Keep rawKey if percent-decoding fails
       }
-      return isSensitiveUrlParamKey(decodedKey) ? `${rawKey}=${REDACTED_VALUE}` : pair;
+      if (isSensitiveUrlParamKey(decodedKey)) {
+        return `${rawKey}=${REDACTED_VALUE}`;
+      }
+      const rawVal = pair.slice(eqIdx + 1);
+      const innerQ = rawVal.indexOf('?');
+      if (innerQ !== -1) {
+        return `${rawKey}=${rawVal.slice(0, innerQ)}?${redactQueryString(rawVal.slice(innerQ + 1))}`;
+      }
+      return pair;
     })
     .join('&');
 }
@@ -121,13 +149,45 @@ function redactHashFragment(hash: string): string {
   if (!hash || hash === '#') return hash;
   const body = hash.slice(1);
   const qIdx = body.indexOf('?');
-  if (qIdx !== -1) return `#${body.slice(0, qIdx)}?${redactQueryString(body.slice(qIdx + 1))}`;
-  return body.includes('=') ? `#${redactQueryString(body)}` : hash;
+  const eqIdx = body.indexOf('=');
+  if (qIdx !== -1 && (eqIdx === -1 || qIdx < eqIdx)) {
+    return `#${body.slice(0, qIdx)}?${redactQueryString(body.slice(qIdx + 1))}`;
+  }
+  return eqIdx !== -1 ? `#${redactQueryString(body)}` : hash;
+}
+
+function redactFallbackUrl(rawUrl: string): string {
+  const scrubbed = rawUrl.replace(
+    /^([a-z][a-z0-9+.-]*:\/\/)([^/?#\s@]+)@/i,
+    `$1${REDACTED_VALUE}@`,
+  );
+  const hashIdx = scrubbed.indexOf('#');
+  const beforeHash = hashIdx === -1 ? scrubbed : scrubbed.slice(0, hashIdx);
+  const hashPart = hashIdx === -1 ? '' : redactHashFragment(scrubbed.slice(hashIdx));
+  const qIdx = beforeHash.indexOf('?');
+  if (qIdx === -1) {
+    return `${beforeHash}${hashPart}`;
+  }
+  return `${beforeHash.slice(0, qIdx)}?${redactQueryString(beforeHash.slice(qIdx + 1))}${hashPart}`;
+}
+
+function replaceQuotedOrRawKv(
+  _match: string,
+  prefix: string,
+  dq?: string,
+  sq?: string,
+): string {
+  if (dq !== undefined) return `${prefix}"${REDACTED_VALUE}"`;
+  if (sq !== undefined) return `${prefix}'${REDACTED_VALUE}'`;
+  return `${prefix}${REDACTED_VALUE}`;
 }
 
 export function isSensitiveAttributeName(attrName: string): boolean {
   if (!attrName) return false;
-  const normalized = attrName.trim().replace(/([a-z0-9])([A-Z])/g, '$1 $2');
+  const normalized = attrName
+    .trim()
+    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2');
   return SENSITIVE_LONG_TERM_PATTERN.test(normalized) || SENSITIVE_SHORT_TERM_PATTERN.test(normalized);
 }
 
@@ -160,7 +220,7 @@ export function redactSensitiveUrl(rawUrl: string): string {
   try {
     parsed = new URL(rawUrl);
   } catch {
-    return rawUrl.replace(FALLBACK_URL_PARAM_PATTERN, `$1${REDACTED_VALUE}`);
+    return redactFallbackUrl(rawUrl);
   }
   const hasUserInfo = parsed.username.length > 0 || parsed.password.length > 0;
   const rawQuery = parsed.search.startsWith('?') ? parsed.search.slice(1) : '';
@@ -180,8 +240,12 @@ export function redactSensitiveText(text: string, extraSecrets?: readonly string
     const uniqueSecrets = [...new Set(extraSecrets.filter((s) => s.length >= 4))].sort(
       (a, b) => b.length - a.length,
     );
-    for (const secret of uniqueSecrets) {
-      out = out.split(secret).join(REDACTED_VALUE);
+    if (uniqueSecrets.length > 0) {
+      const extraPattern = new RegExp(
+        `\\[REDACTED\\]|${uniqueSecrets.map(escapeRegExp).join('|')}`,
+        'g',
+      );
+      out = out.replace(extraPattern, REDACTED_VALUE);
     }
   }
   out = out.replace(URL_IN_TEXT_PATTERN, (match) => {
@@ -190,12 +254,18 @@ export function redactSensitiveText(text: string, extraSecrets?: readonly string
     return `${redactSensitiveUrl(core)}${trailing}`;
   });
   return out
+    .replace(AUTH_HEADER_SCHEME_PATTERN, `$1${REDACTED_VALUE}`)
     .replace(BEARER_TOKEN_PATTERN, `$1${REDACTED_VALUE}`)
     .replace(JWT_TOKEN_PATTERN, REDACTED_VALUE)
     .replace(SECRET_PREFIX_PATTERN, REDACTED_VALUE)
-    .replace(COOKIE_KV_PATTERN, `$1=${REDACTED_VALUE}`)
-    .replace(JSON_SECRET_KV_PATTERN, `$1"${REDACTED_VALUE}"`)
-    .replace(INLINE_SECRET_KV_PATTERN, `$1${REDACTED_VALUE}`);
+    .replace(SET_COOKIE_HEADER_PATTERN, replaceQuotedOrRawKv)
+    .replace(COOKIE_KV_PATTERN, replaceQuotedOrRawKv)
+    .replace(JSON_DOUBLE_QUOTED_KV_PATTERN, `$1"${REDACTED_VALUE}"`)
+    .replace(JSON_SINGLE_QUOTED_KV_PATTERN, `$1'${REDACTED_VALUE}'`)
+    .replace(JSON_NUMERIC_SECRET_KV_PATTERN, `$1${REDACTED_VALUE}`)
+    .replace(JSON_NUMERIC_CODE_KV_PATTERN, `$1${REDACTED_VALUE}`)
+    .replace(INLINE_SECRET_KV_PATTERN, replaceQuotedOrRawKv)
+    .replace(NATURAL_OTP_PATTERN, `$1${REDACTED_VALUE}`);
 }
 
 export interface UrlPolicyDecision {
@@ -243,8 +313,9 @@ export interface CaptchaDetectionResult {
 }
 
 export function normalizeUrlForConfirmation(rawUrl: string): string {
+  const scrubbed = redactSensitiveUrl(rawUrl);
   try {
-    const parsed = new URL(rawUrl);
+    const parsed = new URL(scrubbed);
     // Preserve full normalized query parameters (canonical sorted order) to prevent cross-query receipt replay
     const sortedEntries = [...parsed.searchParams.entries()].sort(
       ([ak, av], [bk, bv]) => ak.localeCompare(bk) || av.localeCompare(bv),
@@ -255,7 +326,7 @@ export function normalizeUrlForConfirmation(rawUrl: string): string {
         : '';
     return `${parsed.protocol}//${parsed.host}${parsed.pathname}${canonicalQuery}`;
   } catch {
-    return rawUrl.trim();
+    return scrubbed.trim();
   }
 }
 
@@ -1103,7 +1174,7 @@ export class BrowserActionGuard {
         lower.includes('tcaptcha') ||
         lower.includes('captcha')
       ) {
-        indicators.push(`iframe:${src.slice(0, 120)}`);
+        indicators.push(`iframe:${redactSensitiveUrl(src).slice(0, 120)}`);
       }
     }
 

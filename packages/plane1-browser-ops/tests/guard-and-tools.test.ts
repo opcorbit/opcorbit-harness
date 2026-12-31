@@ -6,6 +6,7 @@
 import fs from 'node:fs';
 import http from 'node:http';
 import { createRequire } from 'node:module';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -911,6 +912,489 @@ describe('BrowserActionGuard — URL policy, receipts, CAPTCHA & redaction', () 
       }
     } finally {
       unsubscribe();
+      await engine.closeAllSessions({ purgeArtifacts: true });
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+      server.closeAllConnections?.();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it('PR-3b-1 R1 Regression (Unit): closes JSON escapes/numeric/single-quote, CSS quoted selectors, compound keys, Cookie/Set-Cookie, Basic auth, natural OTP, hash ?, IPv6 URL, and #loginpwd/OTPCode/SMS classification', () => {
+    const guard = new BrowserActionGuard();
+    const synthJwt = ['eyJhbGciOiJIUzI1NiJ9', 'eyJzdWIiOiJvcGNvcmJpdCJ9', 'c2lnbmF0dXJlNzg5'].join('.');
+    const synthBasic = Buffer.from(['ops-user', 'BasicPass999'].join(':')).toString('base64');
+
+    // 1. JSON escaped quotes, single quotes, numeric OTP/code/pin (without clobbering HTTP 404 or enum code)
+    const jsonEscaped = `{"password": "my\\"superSecret99", "client_secret": "oauthSec99", "id_token": "idTok99", "auth_token": "authTok99", "user": "alice"}`;
+    const redEscaped = guard.redactSensitiveText(jsonEscaped);
+    expect(redEscaped).toBe(
+      `{"password": "${REDACTED_VALUE}", "client_secret": "${REDACTED_VALUE}", "id_token": "${REDACTED_VALUE}", "auth_token": "${REDACTED_VALUE}", "user": "alice"}`,
+    );
+    expect(JSON.parse(redEscaped)).toEqual({
+      password: REDACTED_VALUE,
+      client_secret: REDACTED_VALUE,
+      id_token: REDACTED_VALUE,
+      auth_token: REDACTED_VALUE,
+      user: 'alice',
+    });
+
+    const singleQuotedObj = `{'password': 'my\\'SingleSecret99', 'user': 'alice'}`;
+    expect(guard.redactSensitiveText(singleQuotedObj)).toBe(
+      `{'password': '${REDACTED_VALUE}', 'user': 'alice'}`,
+    );
+
+    const numericJson = `{"otp": 847291, "code": 123456, "pin": 1234, "cvv": 987, "httpCode": 404, "status": "POLICY_URL_BLOCKED", "codeStr": "OK"}`;
+    const redNumeric = guard.redactSensitiveText(numericJson);
+    expect(redNumeric).not.toContain('847291');
+    expect(redNumeric).not.toContain('123456');
+    expect(redNumeric).not.toContain('1234');
+    expect(redNumeric).not.toContain('987');
+    expect(redNumeric).toContain('"httpCode": 404');
+    expect(redNumeric).toContain('"status": "POLICY_URL_BLOCKED"');
+
+    // 2. Quoted CSS attribute selectors, compound keys, Basic/Token auth, Cookie/Set-Cookie, natural OTP
+    const synthBtnTok = ['opaque', 'btn', 'tok', '999'].join('-');
+    const synthSqTok = ['single', 'quoted', 'tok', '999'].join('-');
+    const synthHeaderTok = ['tok', 'header', 'val', '999'].join('_');
+    const corpus = [
+      `button[data-token="${synthBtnTok}"]`,
+      `div[data-token='${synthSqTok}']`,
+      'password="myQuotedPass999"',
+      'client_secret=myOauthSecret999 db_password=myPgPass999 id_token=myIdTok999 session_id=mySess999',
+      `Authorization: Basic ${synthBasic}`,
+      `Authorization: Token ${synthHeaderTok}`,
+      'Cookie: session=CookieSessValue99; sessionid="QuotedSess999"; theme=light',
+      'Set-Cookie: session=SetCookieVal88; Path=/; HttpOnly',
+      '您的验证码为 847291，Your OTP is 654321, Your one-time code is 112233',
+    ].join('\n');
+    const redCorpus = guard.redactSensitiveText(corpus);
+    for (const leaked of [
+      synthBtnTok,
+      synthSqTok,
+      'myQuotedPass999',
+      'myOauthSecret999',
+      'myPgPass999',
+      'myIdTok999',
+      'mySess999',
+      synthBasic,
+      synthHeaderTok,
+      'CookieSessValue99',
+      'QuotedSess999',
+      'SetCookieVal88',
+      '847291',
+      '654321',
+      '112233',
+    ]) {
+      expect(redCorpus, `must redact ${leaked}`).not.toContain(leaked);
+    }
+    expect(redCorpus).toContain(`button[data-token="${REDACTED_VALUE}"]`);
+    expect(redCorpus).toContain(`div[data-token='${REDACTED_VALUE}']`);
+    expect(redCorpus).toContain('theme=light');
+    expect(guard.redactSensitiveText(redCorpus)).toBe(redCorpus);
+
+    // 3. extraSecrets must NOT corrupt [REDACTED] marker when a secret is a substring of [REDACTED]
+    expect(
+      redactSensitiveText('password=mySecret9999 and CTED', ['mySecret9999', 'CTED']),
+    ).toBe(`password=${REDACTED_VALUE} and ${REDACTED_VALUE}`);
+
+    // 4. OAuth2 hash fragment with '?' after '=', relative/malformed URLs, and IPv6 URLs in text
+    expect(
+      redactSensitiveUrl(
+        `https://portal.opcorbit.test/cb#access_token=${synthJwt}&next=/home?tab=1`,
+      ),
+    ).toBe(`https://portal.opcorbit.test/cb#access_token=${REDACTED_VALUE}&next=/home?tab=1`);
+    expect(
+      redactSensitiveUrl('/api/v1?x-api-key=MY_XAPI_999&auth_token=MY_AUTH_999&tab=1'),
+    ).toBe(`/api/v1?x-api-key=${REDACTED_VALUE}&auth_token=${REDACTED_VALUE}&tab=1`);
+    expect(
+      redactSensitiveUrl('https://alice:myTopPass999@bad host/app?token=abc&tab=1'),
+    ).toBe(`https://${REDACTED_VALUE}@bad host/app?token=${REDACTED_VALUE}&tab=1`);
+    expect(
+      redactSensitiveText('Failed at http://alice:myTopPass999@[::1]:8080/app?code=oauthCode999'),
+    ).toBe(`Failed at http://${REDACTED_VALUE}@[::1]:8080/app?code=${REDACTED_VALUE}`);
+
+    // 5. Backward-compat sensitive classification (#loginpwd, #paypwd, #cardcvv, #smsotp, all-caps acronyms, SMS input)
+    for (const sensitiveName of [
+      '#loginpwd',
+      '#paypwd',
+      '#cardcvv',
+      '#smsotp',
+      'OTPCode',
+      'PINCode',
+      'CVVField',
+      'MFACode',
+      'JWTAuth',
+      'userOTPCode',
+      'sms',
+      'verification_code',
+    ]) {
+      expect(
+        guard.isSensitiveInput({ selector: sensitiveName }),
+        `expected sensitive: ${sensitiveName}`,
+      ).toBe(true);
+    }
+    expect(
+      isSensitiveFieldDescriptor({
+        tagName: 'input',
+        type: 'tel',
+        id: 'sms',
+        name: 'sms',
+        placeholder: 'Enter code',
+      }),
+    ).toBe(true);
+    for (const safeName of ['shipping-address', 'spinner', 'opinion', 'project-name', 'items']) {
+      expect(isSensitiveAttributeName(safeName), `expected non-sensitive: ${safeName}`).toBe(false);
+    }
+
+    // 6. Linear-time ReDoS check on 50,000-char adversarial string
+    const adversarial = 'a_'.repeat(25_000);
+    const start = Date.now();
+    expect(redactSensitiveText(adversarial)).toBe(adversarial);
+    expect(Date.now() - start).toBeLessThan(250);
+  });
+
+  it('PR-3b-1 R1 Regression (Real Playwright E2E): hash ?, exception scrubbing, CAPTCHA indicators, receipt targetUrl, SMS OTP, knownSensitiveValues echo/FIFO/clear, and snapshot long JWT + contenteditable', async () => {
+    const synthJwt = [
+      'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9',
+      'eyJzdWIiOiJvcGNvcmJpdC10ZW5hbnQtMTIzNDU2Nzg5MCIsImVtYWlsIjoib3BlcmF0b3JAb3Bjb3JiaXQudGVzdCIsInJvbGUiOiJhZG1pbiJ9',
+      'c2lnbmF0dXJlLWxvbmd0ZXN0LTk4NzY1NDMyMTAxMjM0NTY3ODkw',
+    ].join('.');
+    expect(synthJwt.length).toBeGreaterThan(180);
+    const synthSelSecret = ['tok', 'selector', 'secret', '998877'].join('_');
+    const synthIframeTok = ['tok', 'iframe', 'captcha', '776655'].join('_');
+    const confirmationSecret = 'e2e-pr3b1-r1-confirmation-secret-32bytes';
+
+    // Allocate guaranteed-closed port for ERR_CONNECTION_REFUSED exception redaction test
+    const eph = net.createServer();
+    await new Promise<void>((resolve) => eph.listen(0, '127.0.0.1', () => resolve()));
+    const ephAddr = eph.address();
+    if (!ephAddr || typeof ephAddr === 'string') throw new Error('Failed to bind closed port');
+    const closedPort = ephAddr.port;
+    await new Promise<void>((resolve) => eph.close(() => resolve()));
+
+    const pendingTimers = new Set<ReturnType<typeof setTimeout>>();
+    const server = http.createServer((req, res) => {
+      const parsed = new URL(req.url ?? '/', 'http://127.0.0.1');
+      if (parsed.pathname === '/slow') {
+        const t = setTimeout(() => {
+          pendingTimers.delete(t);
+          if (!res.writableEnded) {
+            res.writeHead(200, { 'content-type': 'text/html' });
+            res.end('<html><body>late</body></html>');
+          }
+        }, 3000);
+        pendingTimers.add(t);
+        return;
+      }
+      if (parsed.pathname === '/captcha-iframe') {
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+        res.end(`<!doctype html>
+<html>
+<head><title>Captcha Iframe</title></head>
+<body>
+  <iframe src="https://challenges.cloudflare.com/turnstile/v0?token=${synthIframeTok}&sitekey=demo"></iframe>
+</body>
+</html>`);
+        return;
+      }
+      if (parsed.pathname === '/checkout') {
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+        res.end(`<!doctype html>
+<html>
+<head><title>Checkout</title></head>
+<body>
+  <form id="pay-form">
+    <button id="pay-submit-btn" type="submit">Pay &amp; Submit 确认下单</button>
+  </form>
+  <div id="state">UNPAID</div>
+  <script>
+    document.getElementById('pay-form').addEventListener('submit', (e) => {
+      e.preventDefault();
+      document.getElementById('state').textContent = 'PAID_OK';
+    });
+  </script>
+</body>
+</html>`);
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+      res.end(`<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8" /><title>R1 Redaction Fixture</title></head>
+<body>
+  <input id="sms" type="tel" name="sms" placeholder="Enter code" />
+  <input id="otp" autocomplete="one-time-code" type="text" />
+  <input id="notes" name="notes" type="text" />
+  <textarea id="long-notes" name="longNotes"></textarea>
+  <div id="secret-token" contenteditable="true">editableSecret999</div>
+  <div id="echo-box"></div>
+  <script>
+    console.error('Cookie: session=CookieSessValue99');
+    console.error('Set-Cookie: session=SetCookieVal88');
+    document.getElementById('notes').addEventListener('input', (e) => {
+      document.getElementById('echo-box').textContent = 'DOM_ECHO:' + e.target.value;
+    });
+  </script>
+</body>
+</html>`);
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+    const addr = server.address();
+    if (!addr || typeof addr === 'string') throw new Error('Failed to bind server');
+    const port = addr.port;
+    const baseUrl = `http://127.0.0.1:${port}`;
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'opcorbit-pr3b1-r1-e2e-'));
+    const events = new BrowserOpsEventEmitter();
+    const capturedEvents: BrowserOpsDrawerEvent[] = [];
+
+    const engine = new BrowserOpsEngine(
+      {
+        artifactDir: tmpDir,
+        headless: true,
+        launchArgs: ['--host-resolver-rules=MAP checkout.opcorbit.test 127.0.0.1'],
+        policy: {
+          allowLocalhost: true,
+          allowedDomains: ['checkout.opcorbit.test'],
+          confirmationSecret,
+          dnsLookup: async (hostname) => {
+            if (hostname === 'checkout.opcorbit.test') {
+              return [{ address: '93.184.216.34', family: 4 }];
+            }
+            return [{ address: '127.0.0.1', family: 4 }];
+          },
+        },
+      },
+      events,
+    );
+
+    const sessionId = 'sess-pr3b1-r1';
+    const unsubscribe = events.onSession(sessionId, (ev) => capturedEvents.push(ev));
+
+    try {
+      // (1) Hash fragment with '?' after '=' across all sinks
+      const hashOpen = await engine.openUrl({
+        sessionId,
+        url: `${baseUrl}/app#access_token=${synthJwt}&next=/home?tab=1`,
+      });
+      expect(hashOpen.ok).toBe(true);
+      if (!hashOpen.ok) throw new Error('hashOpen failed');
+      expect(hashOpen.url).toBe(`${baseUrl}/app#access_token=${REDACTED_VALUE}&next=/home?tab=1`);
+
+      const hashShot = await engine.screenshotViewport({ sessionId, label: 'hash-check' });
+      expect(hashShot.ok).toBe(true);
+      if (hashShot.ok) {
+        expect(hashShot.screenshot.url).toBe(
+          `${baseUrl}/app#access_token=${REDACTED_VALUE}&next=/home?tab=1`,
+        );
+      }
+
+      // (2) <input id="sms" type="tel" name="sms" placeholder="Enter code"> -> full pipeline [REDACTED]
+      const smsOtp = '192837';
+      const fillSms = await engine.fill({ sessionId, selector: '#sms', value: smsOtp });
+      expect(fillSms.ok).toBe(true);
+      if (!fillSms.ok) throw new Error('fillSms failed');
+      expect(fillSms.redacted).toBe(true);
+      expect(fillSms.loggedValue).toBe(REDACTED_VALUE);
+
+      // (3) knownSensitiveValues cross-field echo into non-sensitive #notes -> scrubbed in fill result, metadata, SSE action_completed, & textExcerpt
+      const otpSecret = '847291';
+      const fillOtp = await engine.fill({ sessionId, selector: '#otp', value: otpSecret });
+      expect(fillOtp.ok && fillOtp.redacted).toBe(true);
+
+      const fillEcho = await engine.fill({
+        sessionId,
+        selector: '#notes',
+        value: `echo-${otpSecret}-here`,
+      });
+      expect(fillEcho.ok).toBe(true);
+      if (!fillEcho.ok) throw new Error('fillEcho failed');
+      expect(fillEcho.loggedValue).toBe(`echo-${REDACTED_VALUE}-here`);
+
+      // (4) snapshot long JWT (> 180 chars > maxTextLength 120) in <textarea> + sensitive contenteditable
+      await engine.fill({
+        sessionId,
+        selector: '#long-notes',
+        value: `prefix ${synthJwt} suffix`,
+      });
+      const snap = await engine.snapshot({ sessionId, maxTextLength: 120 });
+      expect(snap.ok).toBe(true);
+      if (!snap.ok) throw new Error('snapshot failed');
+      const longNotesEl = snap.elements.find((e) => e.selector === '#long-notes');
+      expect(longNotesEl?.value).toBe(`prefix ${REDACTED_VALUE} suffix`);
+      const editableEl = snap.elements.find((e) => e.selector === '#secret-token');
+      expect(editableEl?.name).toBe(REDACTED_VALUE);
+      expect(JSON.stringify(snap)).not.toContain('editableSecret999');
+      expect(JSON.stringify(snap)).not.toContain(synthJwt.slice(0, 32));
+      expect(JSON.stringify(snap)).not.toContain(smsOtp);
+      expect(JSON.stringify(snap)).not.toContain(otpSecret);
+
+      // (5) Playwright exceptions: click sensitive selector timeout + openUrl timeout + connection refused -> preserve TimeoutError & 0 plaintext
+      let caughtSelErr: Error | null = null;
+      try {
+        await engine.click({
+          sessionId,
+          selector: `div[data-token="${synthSelSecret}"]`,
+          timeoutMs: 150,
+        });
+      } catch (err) {
+        caughtSelErr = err as Error;
+      }
+      expect(caughtSelErr).not.toBeNull();
+      expect(caughtSelErr?.name).toBe('TimeoutError');
+      expect(caughtSelErr?.message).toMatch(/Timeout/i);
+      expect(caughtSelErr?.message).not.toContain(synthSelSecret);
+      expect(caughtSelErr?.stack ?? '').not.toContain(synthSelSecret);
+
+      const errSessionId = 'sess-pr3b1-r1-err';
+      let caughtSlowErr: Error | null = null;
+      try {
+        await engine.openUrl({
+          sessionId: errSessionId,
+          url: `${baseUrl}/slow?access_token=${synthJwt}`,
+          timeoutMs: 150,
+        });
+      } catch (err) {
+        caughtSlowErr = err as Error;
+      }
+      expect(caughtSlowErr).not.toBeNull();
+      expect(caughtSlowErr?.name).toBe('TimeoutError');
+      expect(caughtSlowErr?.message).toMatch(/Timeout/i);
+      expect(caughtSlowErr?.message).not.toContain(synthJwt);
+      expect(caughtSlowErr?.stack ?? '').not.toContain(synthJwt);
+
+      let caughtRefusedErr: Error | null = null;
+      try {
+        await engine.openUrl({
+          sessionId: errSessionId,
+          url: `http://127.0.0.1:${closedPort}/fail?access_token=${synthJwt}`,
+          timeoutMs: 2000,
+        });
+      } catch (err) {
+        caughtRefusedErr = err as Error;
+      }
+      expect(caughtRefusedErr).not.toBeNull();
+      expect(caughtRefusedErr?.message).not.toContain(synthJwt);
+      await engine.closeSession({ sessionId: errSessionId, purgeArtifacts: true });
+
+      // (6) probeCaptcha default (captureScreenshot: true) -> indicators & preActionScreenshot.url & result.url all redacted
+      const captchaRes = await engine.openUrl({
+        sessionId,
+        url: `${baseUrl}/captcha-iframe?access_token=${synthJwt}&tab=verify`,
+      });
+      expect(captchaRes.ok).toBe(false);
+      if (captchaRes.ok || captchaRes.code !== 'CAPTCHA_HUMAN_TAKEOVER_REQUIRED') {
+        throw new Error(`Expected CAPTCHA_HUMAN_TAKEOVER_REQUIRED, got ${JSON.stringify(captchaRes)}`);
+      }
+      expect(captchaRes.url).toBe(`${baseUrl}/captcha-iframe?access_token=${REDACTED_VALUE}&tab=verify`);
+      expect(captchaRes.preActionScreenshot).not.toBeNull();
+      expect(captchaRes.preActionScreenshot?.url).toBe(
+        `${baseUrl}/captcha-iframe?access_token=${REDACTED_VALUE}&tab=verify`,
+      );
+      expect(JSON.stringify(captchaRes.indicators)).not.toContain(synthIframeTok);
+      expect(JSON.stringify(captchaRes.indicators)).toContain(`token=${REDACTED_VALUE}`);
+
+      // (7) NEEDS_HUMAN_CONFIRMATION & INVALID_CONFIRMATION_RECEIPT redact targetUrl while keeping HMAC verification working
+      const checkoutOpen = await engine.openUrl({
+        sessionId,
+        url: `http://checkout.opcorbit.test:${port}/checkout?access_token=${synthJwt}&order=1`,
+      });
+      expect(checkoutOpen.ok).toBe(true);
+
+      const needsConfirm = await engine.click({
+        sessionId,
+        selector: '#pay-submit-btn',
+      });
+      expect(needsConfirm.ok).toBe(false);
+      if (needsConfirm.ok || needsConfirm.code !== 'NEEDS_HUMAN_CONFIRMATION') {
+        throw new Error(`Expected NEEDS_HUMAN_CONFIRMATION, got ${JSON.stringify(needsConfirm)}`);
+      }
+      expect(needsConfirm.targetUrl).toBe(
+        `http://checkout.opcorbit.test:${port}/checkout?access_token=${REDACTED_VALUE}&order=1`,
+      );
+      expect(JSON.stringify(needsConfirm)).not.toContain(synthJwt);
+
+      // Invalid receipt -> INVALID_CONFIRMATION_RECEIPT.targetUrl redacted
+      const validReceipt = issueHumanConfirmationReceipt(confirmationSecret, {
+        sessionId,
+        action: 'click',
+        targetUrl: needsConfirm.requiredConfirmationPayload.targetUrl,
+        selector: needsConfirm.requiredConfirmationPayload.selector,
+        approvedBy: 'operator-r1',
+      });
+      const badReceiptRes = await engine.click({
+        sessionId,
+        selector: '#pay-submit-btn',
+        humanConfirmationReceipt: { ...validReceipt, signature: '0'.repeat(64) },
+      });
+      expect(badReceiptRes.ok).toBe(false);
+      if (badReceiptRes.ok || badReceiptRes.code !== 'INVALID_CONFIRMATION_RECEIPT') {
+        throw new Error(`Expected INVALID_CONFIRMATION_RECEIPT, got ${JSON.stringify(badReceiptRes)}`);
+      }
+      expect(badReceiptRes.targetUrl).not.toContain(synthJwt);
+      expect(badReceiptRes.targetUrl).toContain(`access_token=${REDACTED_VALUE}&order=1`);
+
+      // Valid receipt signed from requiredConfirmationPayload.targetUrl succeeds
+      const okConfirmed = await engine.click({
+        sessionId,
+        selector: '#pay-submit-btn',
+        humanConfirmationReceipt: validReceipt,
+      });
+      expect(okConfirmed.ok).toBe(true);
+
+      // (8) Assert zero plaintext across previewState & all captured SSE events
+      const preview = await engine.previewState({ sessionId });
+      expect(preview.ok).toBe(true);
+      const allSerialized = JSON.stringify({
+        hashOpen,
+        hashShot,
+        fillSms,
+        fillEcho,
+        snap,
+        captchaRes,
+        needsConfirm,
+        badReceiptRes,
+        preview,
+        capturedEvents,
+      });
+      for (const secret of [
+        synthJwt,
+        synthSelSecret,
+        synthIframeTok,
+        smsOtp,
+        otpSecret,
+        'CookieSessValue99',
+        'SetCookieVal88',
+        'editableSecret999',
+      ]) {
+        expect(allSerialized, `must never leak ${secret}`).not.toContain(secret);
+      }
+
+      // (9) Verify knownSensitiveValues FIFO-64 bound & closeSession zeroing
+      const internalSess = (
+        engine as unknown as {
+          sessions: Map<string, { knownSensitiveValues: string[] }>;
+        }
+      ).sessions.get(sessionId)!;
+      await engine.openUrl({ sessionId, url: `${baseUrl}/app` });
+      for (let i = 0; i < 66; i += 1) {
+        await engine.fill({
+          sessionId,
+          selector: '#otp',
+          value: `fifo-secret-${String(i).padStart(3, '0')}`,
+        });
+      }
+      expect(internalSess.knownSensitiveValues.length).toBe(64);
+      expect(internalSess.knownSensitiveValues).not.toContain('fifo-secret-000');
+      expect(internalSess.knownSensitiveValues).not.toContain('fifo-secret-001');
+      expect(internalSess.knownSensitiveValues).toContain('fifo-secret-065');
+
+      await engine.closeSession({ sessionId, purgeArtifacts: true });
+      expect(internalSess.knownSensitiveValues.length).toBe(0);
+    } finally {
+      unsubscribe();
+      for (const t of pendingTimers) clearTimeout(t);
+      pendingTimers.clear();
       await engine.closeAllSessions({ purgeArtifacts: true });
       fs.rmSync(tmpDir, { recursive: true, force: true });
       server.closeAllConnections?.();
