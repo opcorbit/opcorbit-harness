@@ -16,4 +16,8 @@ export * from './reconciliation';
 export * from './devices-recovery';
 export * from './extended-w3';
 export * from './specialized-w4';
+export * from './design-tokens';
+export * from './platform-capability';
+export * from './ui-copy-guard';
+export * from './control-plane-epoch-check';
 export type * from './capability-degrade';

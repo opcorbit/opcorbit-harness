@@ -37,6 +37,83 @@ const R4_CLI = path.join(
   'verify-plane-isolation.ts',
 );
 
+const SOURCE_FILE_EXTENSIONS = new Set([
+  '.ts',
+  '.tsx',
+  '.mts',
+  '.cts',
+  '.js',
+  '.jsx',
+  '.mjs',
+  '.cjs',
+]);
+
+const SKIP_TOP_LEVEL_DIRS = new Set([
+  '.git',
+  '.github',
+  '.next',
+  'node_modules',
+  'dist',
+  'build',
+  'out',
+  'coverage',
+  '.turbo',
+]);
+
+function compareCodeUnits(a, b) {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+/**
+ * Dynamically discovers ALL non-`apps/desktop/**` Direction 3 scan targets for a repository:
+ * - Every top-level source file (`instrumentation.ts`, `next.config.ts`, `drizzle.config.ts`,
+ *   `vitest.config.ts`, `playwright.config.ts`, etc.) as `--entry`
+ * - Every top-level managed directory (except `apps`, hidden/build dirs), plus every child
+ *   under `apps/*` except `apps/desktop` (automatically covers `apps/mobile` and future non-desktop apps).
+ */
+export function collectNonDesktopDirection3Targets(repoRoot = REPO_ROOT) {
+  const scanDirs = [];
+  const rootEntries = [];
+
+  for (const entry of fs.readdirSync(repoRoot, { withFileTypes: true })) {
+    if (entry.name.startsWith('.') || SKIP_TOP_LEVEL_DIRS.has(entry.name)) {
+      continue;
+    }
+
+    if (entry.name === 'apps' && entry.isDirectory()) {
+      const appsDir = path.join(repoRoot, 'apps');
+      for (const appEntry of fs.readdirSync(appsDir, { withFileTypes: true })) {
+        if (appEntry.name.startsWith('.') || appEntry.name === 'desktop') {
+          continue;
+        }
+        const rel = `apps/${appEntry.name}`;
+        if (appEntry.isDirectory()) {
+          scanDirs.push(rel);
+        } else if (
+          appEntry.isFile() &&
+          SOURCE_FILE_EXTENSIONS.has(path.extname(appEntry.name).toLowerCase())
+        ) {
+          rootEntries.push(rel);
+        }
+      }
+      continue;
+    }
+
+    if (entry.isDirectory()) {
+      scanDirs.push(entry.name);
+    } else if (
+      entry.isFile() &&
+      SOURCE_FILE_EXTENSIONS.has(path.extname(entry.name).toLowerCase())
+    ) {
+      rootEntries.push(entry.name);
+    }
+  }
+
+  scanDirs.sort(compareCodeUnits);
+  rootEntries.sort(compareCodeUnits);
+  return { scanDirs, rootEntries };
+}
+
 function runStep(label, bin, args, extraEnv = {}) {
   console.log(`[verify:commercial-isolation] ${label}`);
   execFileSync(bin, args, {
@@ -46,16 +123,17 @@ function runStep(label, bin, args, extraEnv = {}) {
   });
 }
 
+function runAllCommercialIsolationChecks() {
 // 1. Commercial-only TypeScript compilation
-runStep('1/5 tsc -p tsconfig.commercial.json --noEmit', TSC_BIN, [
+runStep('1/7 tsc -p tsconfig.commercial.json --noEmit', TSC_BIN, [
   '-p',
   'tsconfig.commercial.json',
   '--noEmit',
 ]);
 
-// 2. R4-01 commercial-strict scan on Plane 2 commercial targets + root package.json
+// 2. R4-01 Direction 1 (commercial-strict + packages/plane1-* naming + symlink guard)
 runStep(
-  '2/5 R4-01 --profile commercial-strict (--tsconfig tsconfig.commercial.json)',
+  '2/7 R4-01 Direction 1 --profile commercial-strict (--tsconfig tsconfig.commercial.json)',
   TSX_BIN,
   [
     R4_CLI,
@@ -78,8 +156,8 @@ runStep(
   ],
 );
 
-// 3. R4-01 wave1-packages scan across all Plane 2 commercial directories + root package.json
-runStep('3/5 R4-01 --profile wave1-packages (--tsconfig tsconfig.json)', TSX_BIN, [
+// 3. R4-01 Direction 1 (wave1-packages + packages/plane1-* naming + symlink guard)
+runStep('3/7 R4-01 Direction 1 --profile wave1-packages (--tsconfig tsconfig.json)', TSX_BIN, [
   R4_CLI,
   '--root',
   REPO_ROOT,
@@ -107,9 +185,56 @@ runStep('3/5 R4-01 --profile wave1-packages (--tsconfig tsconfig.json)', TSX_BIN
   'package.json',
 ]);
 
-// 4. Programmatic Next 16 production build-input isolation verification (P1-05 + P2-N1)
+// 4. R4-01 Direction 2: ENTIRE packages/ tree (src, scripts, tests, top-level files, package.json, symlinks)
+//    must NEVER reverse-import app/**, features/**, or apps/** (with explicit 1-file legacy parity test audit list)
+const packagesDir = path.join(REPO_ROOT, 'packages');
+if (fs.existsSync(packagesDir)) {
+  runStep(
+    '4/7 R4-01 Direction 2 --profile plane1-reverse (full packages/** -/-> app, features, apps)',
+    TSX_BIN,
+    [
+      R4_CLI,
+      '--root',
+      REPO_ROOT,
+      '--tsconfig',
+      'tsconfig.json',
+      '--profile',
+      'plane1-reverse',
+      '--allow-legacy-test-exceptions',
+      '--scan',
+      'packages',
+    ],
+  );
+}
+
+// 5. R4-01 Direction 3: ALL non-apps/desktop/** managed directories, future non-desktop apps/*,
+//    AND repository-root source files (instrumentation.ts, next.config.ts, etc.) must NEVER
+//    import @tauri-apps/*, apps/desktop/**, or unapproved dynamic createRequire loaders.
+const { scanDirs: nonDesktopManagedDirs, rootEntries: nonDesktopRootEntries } =
+  collectNonDesktopDirection3Targets(REPO_ROOT);
+
+runStep(
+  '5/7 R4-01 Direction 3 --profile non-desktop (all non-apps/desktop managed trees + root sources -/-> @tauri-apps/*, apps/desktop/**)',
+  TSX_BIN,
+  [
+    R4_CLI,
+    '--root',
+    REPO_ROOT,
+    '--tsconfig',
+    'tsconfig.json',
+    '--profile',
+    'non-desktop',
+    '--allow-legacy-test-exceptions',
+    ...nonDesktopManagedDirs.flatMap((dir) => ['--scan', dir]),
+    ...nonDesktopRootEntries.flatMap((entry) => ['--entry', entry]),
+    '--package-json',
+    'package.json',
+  ],
+);
+
+// 6. Programmatic Next 16 production build-input isolation verification (P1-05 + P2-N1)
 console.log(
-  '[verify:commercial-isolation] 4/5 Programmatic Next 16 loadConfig / loadJsConfig / findPageFile isolation check (root + alternate cwd)',
+  '[verify:commercial-isolation] 6/7 Programmatic Next 16 loadConfig / loadJsConfig / findPageFile isolation check (root + alternate cwd)',
 );
 const nextProbeScript = `
 const fs = require('node:fs');
@@ -193,9 +318,9 @@ execFileSync(process.execPath, ['-e', nextProbeScript, REPO_ROOT, 'default'], {
   env: defaultEnv,
 });
 
-// 5. Runtime defense-in-depth hard-404 execution check (+ commercial manifest check if present)
+// 7. Runtime defense-in-depth hard-404 execution check (+ commercial manifest check if present)
 console.log(
-  '[verify:commercial-isolation] 5/5 Executing runtime hard-404 guard under OPCORBIT_BUILD_PROFILE=commercial',
+  '[verify:commercial-isolation] 7/7 Executing runtime hard-404 guard under OPCORBIT_BUILD_PROFILE=commercial',
 );
 const runtime404Script = `
 import { NextRequest } from 'next/server';
@@ -324,3 +449,12 @@ void createRequire;
 console.log(
   '[verify:commercial-isolation] PASS: All commercial isolation, Next build-input & runtime hard-404 checks succeeded.',
 );
+}
+
+const isDirectExecution =
+  typeof process.argv[1] === 'string' &&
+  path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+
+if (isDirectExecution) {
+  runAllCommercialIsolationChecks();
+}

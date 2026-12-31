@@ -199,8 +199,41 @@ function matchTsconfigPathPattern(pattern: string, specifier: string): string | 
   return null;
 }
 
+function isInsideRoot(rootDir: string, absPath: string): boolean {
+  const rel = path.relative(rootDir, absPath);
+  return rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
+}
+
+function resolveRealPathOrAncestor(absPath: string): string | null {
+  try {
+    return fs.realpathSync(absPath);
+  } catch {
+    // Walk upward to the nearest existing ancestor so symlink trampolines pointing
+    // at non-existent leaf files (e.g. `../deskalias/src/missing`) are still resolved.
+    const trailingSegments: string[] = [];
+    let current = path.resolve(absPath);
+    while (true) {
+      const parent = path.dirname(current);
+      if (parent === current) {
+        return null;
+      }
+      trailingSegments.unshift(path.basename(current));
+      current = parent;
+      if (fs.existsSync(current)) {
+        try {
+          const realAncestor = fs.realpathSync(current);
+          return path.join(realAncestor, ...trailingSegments);
+        } catch {
+          return null;
+        }
+      }
+    }
+  }
+}
+
 function probeCandidateOnDisk(candidateBase: string): {
   resolvedPath: string;
+  realPath: string | null;
   existsOnDisk: boolean;
 } {
   const bases = [candidateBase];
@@ -216,12 +249,19 @@ function probeCandidateOnDisk(candidateBase: string): {
     for (const suffix of RESOLVE_CANDIDATE_SUFFIXES) {
       const probe = base + suffix;
       if (fs.existsSync(probe) && fs.statSync(probe).isFile()) {
-        return { resolvedPath: path.resolve(probe), existsOnDisk: true };
+        const resolvedPath = path.resolve(probe);
+        const realPath = resolveRealPathOrAncestor(resolvedPath);
+        return { resolvedPath, realPath, existsOnDisk: true };
       }
     }
   }
 
-  return { resolvedPath: candidateBase, existsOnDisk: false };
+  const resolvedPath = path.resolve(candidateBase);
+  return {
+    resolvedPath,
+    realPath: resolveRealPathOrAncestor(resolvedPath),
+    existsOnDisk: false,
+  };
 }
 
 function resolveLocalModules(
@@ -230,7 +270,7 @@ function resolveLocalModules(
   rootDir: string,
   pathAliases: Record<string, string>,
   tsconfigMappings: readonly TsconfigPathMapping[],
-): Array<{ resolvedPath: string; existsOnDisk: boolean }> {
+): Array<{ resolvedPath: string; realPath: string | null; existsOnDisk: boolean }> {
   const candidates: string[] = [];
 
   if (
@@ -316,6 +356,7 @@ export class PlaneIsolationVerifier {
 
   verify(options: PlaneIsolationOptions): PlaneIsolationReport {
     const rootDir = path.resolve(options.rootDir);
+    const realRootDir = fs.existsSync(rootDir) ? fs.realpathSync(rootDir) : rootDir;
     const rules = options.rules ?? this.rules;
     const followTransitive = options.followTransitive ?? true;
     const pathAliases = options.pathAliases ?? { '@/': 'src/' };
@@ -371,13 +412,17 @@ export class PlaneIsolationVerifier {
     const visited = new Set<string>();
 
     for (const entry of entryPointSet) {
+      const canonical = resolveRealPathOrAncestor(entry) ?? entry;
       queue.push({ file: entry, chain: [formatRelative(rootDir, entry)] });
       visited.add(entry);
+      visited.add(canonical);
     }
     for (const src of discoveredSources) {
-      if (!visited.has(src)) {
+      const canonical = resolveRealPathOrAncestor(src) ?? src;
+      if (!visited.has(src) && !visited.has(canonical)) {
         queue.push({ file: src, chain: [formatRelative(rootDir, src)] });
         visited.add(src);
+        visited.add(canonical);
       }
     }
 
@@ -385,9 +430,18 @@ export class PlaneIsolationVerifier {
     const seenViolationKeys = new Set<string>();
     let checkedSpecifiers = 0;
 
+    let scannedFilesCount = 0;
+    const processedFiles = new Set<string>();
+
     while (queue.length > 0) {
       const current = queue.shift()!;
-      const relFile = formatRelative(rootDir, current.file);
+      const canonicalCurrent = resolveRealPathOrAncestor(current.file) ?? current.file;
+      if (processedFiles.has(canonicalCurrent)) continue;
+      processedFiles.add(canonicalCurrent);
+      scannedFilesCount += 1;
+      const relFile = isInsideRoot(rootDir, current.file)
+        ? formatRelative(rootDir, current.file)
+        : formatRelative(realRootDir, current.file);
       const sourceText = fs.readFileSync(current.file, 'utf8');
       const extracted = extractModuleSpecifiers(current.file, sourceText);
 
@@ -402,16 +456,32 @@ export class PlaneIsolationVerifier {
         );
 
         let matchedRule = matchForbiddenRule(item.specifier, null, rules);
+        let escapedTarget: string | null = null;
         if (!matchedRule) {
           for (const candidate of resolvedList) {
             const relResolved = formatRelative(rootDir, candidate.resolvedPath);
             matchedRule = matchForbiddenRule(item.specifier, relResolved, rules);
             if (matchedRule) break;
+
+            if (candidate.realPath !== null) {
+              if (!isInsideRoot(realRootDir, candidate.realPath)) {
+                escapedTarget = normalizeToPosix(candidate.realPath);
+                break;
+              }
+              const relReal = formatRelative(realRootDir, candidate.realPath);
+              matchedRule = matchForbiddenRule(item.specifier, relReal, rules);
+              if (matchedRule) break;
+            }
           }
         }
 
-        if (matchedRule) {
-          const dedupeKey = `${relFile}:${item.line}:${item.column}:${item.specifier}:${matchedRule.id}`;
+        if (matchedRule || escapedTarget !== null) {
+          const ruleId = matchedRule ? matchedRule.id : 'R4-01-SYMLINK-ESCAPE';
+          const category = matchedRule ? matchedRule.category : 'symlink_escape';
+          const reason = matchedRule
+            ? matchedRule.description
+            : `Import resolves via symlink outside repository root (${escapedTarget})`;
+          const dedupeKey = `${relFile}:${item.line}:${item.column}:${item.specifier}:${ruleId}`;
           if (!seenViolationKeys.has(dedupeKey)) {
             seenViolationKeys.add(dedupeKey);
             const importChain = current.chain.length > 1 ? [...current.chain, item.specifier] : undefined;
@@ -421,11 +491,11 @@ export class PlaneIsolationVerifier {
               column: item.column,
               specifier: item.specifier,
               kind: item.kind,
-              ruleId: matchedRule.id,
-              category: matchedRule.category,
-              reason: matchedRule.description,
+              ruleId,
+              category,
+              reason,
               ...(importChain ? { importChain } : {}),
-              formatted: `${relFile}:${item.line} -> ${item.specifier} [${matchedRule.id}] (${item.kind})`,
+              formatted: `${relFile}:${item.line} -> ${item.specifier} [${ruleId}] (${item.kind})`,
             });
           }
           continue;
@@ -433,15 +503,19 @@ export class PlaneIsolationVerifier {
 
         if (followTransitive) {
           for (const candidate of resolvedList) {
+            const nextFile = candidate.realPath ?? candidate.resolvedPath;
             if (
               candidate.existsOnDisk &&
-              SOURCE_EXTENSIONS.has(path.extname(candidate.resolvedPath).toLowerCase()) &&
-              !visited.has(candidate.resolvedPath)
+              isInsideRoot(realRootDir, nextFile) &&
+              SOURCE_EXTENSIONS.has(path.extname(nextFile).toLowerCase()) &&
+              !visited.has(candidate.resolvedPath) &&
+              !visited.has(nextFile)
             ) {
               visited.add(candidate.resolvedPath);
+              visited.add(nextFile);
               queue.push({
-                file: candidate.resolvedPath,
-                chain: [...current.chain, formatRelative(rootDir, candidate.resolvedPath)],
+                file: nextFile,
+                chain: [...current.chain, formatRelative(realRootDir, nextFile)],
               });
             }
           }
@@ -528,7 +602,7 @@ export class PlaneIsolationVerifier {
     return {
       passed: violations.length === 0,
       rootDir: normalizeToPosix(rootDir),
-      scannedFiles: visited.size,
+      scannedFiles: scannedFilesCount,
       scannedPackageJsons: discoveredPackageJsons.size,
       checkedSpecifiers,
       violations,

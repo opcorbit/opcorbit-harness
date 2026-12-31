@@ -372,4 +372,98 @@ describe('R4-01 Plane 1 vs Plane 2 Compile-Time Physical Isolation Gate', () => 
       ),
     ).toBe(true);
   });
+
+  it('R4-01 three-direction CLI enforces packages/plane1-* prefix, symlink package roots, package-local subdirs, transitive leaks, and bidirectional symlinks', () => {
+    const root = createTempPlane2Tree();
+    fs.mkdirSync(path.join(root, 'packages', 'plane1-ok', 'src', 'features'), { recursive: true });
+    fs.mkdirSync(path.join(root, 'packages', 'unauthorized-pkg'), { recursive: true });
+    fs.mkdirSync(path.join(root, 'features', 'ui'), { recursive: true });
+    fs.mkdirSync(path.join(root, 'apps', 'desktop', 'src'), { recursive: true });
+
+    // Package-local ./features/local.ts MUST NOT false-positive (P2-03)
+    fs.writeFileSync(
+      path.join(root, 'packages', 'plane1-ok', 'src', 'features', 'local.ts'),
+      'export const localOnly = true;\n',
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(root, 'packages', 'plane1-ok', 'src', 'clean.ts'),
+      "import { localOnly } from './features/local';\nexport const ok = localOnly;\n",
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(root, 'apps', 'desktop', 'src', 'themeMode.ts'),
+      'export const theme = "system";\n',
+      'utf8',
+    );
+
+    // Symlinked package root named plane1-* MUST be rejected (Bugbot #4)
+    fs.symlinkSync(
+      '../features/ui',
+      path.join(root, 'packages', 'plane1-symlink-pkg'),
+    );
+
+    // Bidirectional symlinks across all 3 boundaries
+    fs.symlinkSync(
+      '../packages/plane1-ok/src/clean.ts',
+      path.join(root, 'plane2', 'link-to-plane1.ts'),
+    );
+    fs.symlinkSync(
+      '../../../features/ui/bad-tauri.ts',
+      path.join(root, 'packages', 'plane1-ok', 'src', 'link-to-features.ts'),
+    );
+    fs.symlinkSync(
+      '../../apps/desktop/src/themeMode.ts',
+      path.join(root, 'features', 'ui', 'link-to-desktop.ts'),
+    );
+
+    // Transitive helper imports (Bugbot #3)
+    fs.writeFileSync(
+      path.join(root, 'shared', 'rev-helper.ts'),
+      "import { x } from '../features/ui/bad-tauri';\nexport const h = x;\n",
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(root, 'features', 'ui', 'bad-tauri.ts'),
+      "import { invoke } from '@tauri-apps/api/core';\nexport const x = invoke;\n",
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(root, 'packages', 'plane1-ok', 'src', 'bad-rev.ts'),
+      "import { h } from '../../../shared/rev-helper';\nexport const y = h;\n",
+      'utf8',
+    );
+
+    const dir1 = runVerifyPlaneIsolationCli(['--root', root, '--profile', 'wave1-packages', '--scan', 'plane2']);
+    expect(dir1.exitCode).toBe(1);
+    expect(dir1.stderr).toContain('R4-01-DIR1-PACKAGES-PREFIX');
+    expect(dir1.stderr).toContain('R4-01-DIR1-PACKAGES-SYMLINK');
+    expect(dir1.stderr).toContain('R4-01-DIR1-SYMLINK-ESCAPE');
+
+    const dir2 = runVerifyPlaneIsolationCli([
+      '--root',
+      root,
+      '--profile',
+      'plane1-reverse',
+      '--scan',
+      'packages',
+    ]);
+    expect(dir2.exitCode).toBe(1);
+    expect(dir2.stderr).toContain('R4-01-DIR2-PLANE1-NO-APP-FEATURES-APPS');
+    expect(dir2.stderr).toContain('R4-01-DIR2-SYMLINK-ESCAPE');
+    expect(dir2.stderr).toContain('R4-01-DIR1-PACKAGES-SYMLINK');
+    expect(dir2.stderr).not.toContain('clean.ts');
+
+    const dir3 = runVerifyPlaneIsolationCli([
+      '--root',
+      root,
+      '--profile',
+      'non-desktop',
+      '--scan',
+      'features',
+    ]);
+    expect(dir3.exitCode).toBe(1);
+    expect(dir3.stderr).toContain('R4-01-DIR3-NO-TAURI-OR-DESKTOP');
+    expect(dir3.stderr).toContain('R4-01-DIR3-SYMLINK-ESCAPE');
+  });
 });
