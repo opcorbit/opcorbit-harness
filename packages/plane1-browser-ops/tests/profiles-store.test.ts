@@ -16,10 +16,12 @@ import {
   cleanupStaleChromiumSingletonLock,
   CreateProfileInputSchema,
   DeleteProfileInputSchema,
+  inspectChromiumSingletonLock,
   OpenWithProfileInputSchema,
   parseProfileId,
   ProfileIdSchema,
   resolveDefaultProfileRootDir,
+  type ProfileId,
 } from '../src/index.ts';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -354,27 +356,64 @@ describe('BrowserProfileManager — isolated persistent profile store & atomic l
       await mgr.releaseProfileLock(lockDeadSingleton.lease);
     }
 
-    // Live PID SingletonLock must be preserved and must NOT trigger PROFILE_PATH_UNSAFE
+    // Live PID SingletonLock must be preserved, not misclassified as PROFILE_PATH_UNSAFE, and block acquire/delete with PROFILE_IN_USE
     fs.symlinkSync(`${os.hostname()}-${process.pid}`, singletonLock);
+    expect(await inspectChromiumSingletonLock(createdChrome.userDataDir)).toBe('live');
+    expect((await mgr.verifyLiveUserDataDir(createdChrome.profile.profileId)).ok).toBe(true);
+    expect(await cleanupStaleChromiumSingletonLock(createdChrome.userDataDir)).toBe(false);
+
     const lockLiveSingleton = await mgr.acquireProfileLock('tenant-chrome', 'sess-chrome-2');
-    expect(lockLiveSingleton.ok).toBe(true);
-    if (lockLiveSingleton.ok) {
-      expect(fs.lstatSync(singletonLock).isSymbolicLink()).toBe(true);
-      await mgr.releaseProfileLock(lockLiveSingleton.lease);
-    }
+    expect(lockLiveSingleton.ok).toBe(false);
+    if (!lockLiveSingleton.ok) expect(lockLiveSingleton.code).toBe('PROFILE_IN_USE');
+    expect(fs.lstatSync(singletonLock).isSymbolicLink()).toBe(true);
+    expect(fs.existsSync(path.join(createdChrome.profileDir, '.profile.lock'))).toBe(false);
+
+    const deleteLiveSingleton = await mgr.deleteProfile({ profileId: 'tenant-chrome' });
+    expect(deleteLiveSingleton.ok).toBe(false);
+    if (!deleteLiveSingleton.ok) expect(deleteLiveSingleton.code).toBe('PROFILE_IN_USE');
+    expect(fs.existsSync(createdChrome.userDataDir)).toBe(true);
+    expect(fs.lstatSync(singletonLock).isSymbolicLink()).toBe(true);
+    expect(fs.existsSync(path.join(createdChrome.profileDir, '.profile.lock'))).toBe(false);
 
     // Different hostname SingletonLock must be preserved by cleanupStaleChromiumSingletonLock
     fs.unlinkSync(singletonLock);
     fs.symlinkSync(`remote-host.invalid-${deadPid}`, singletonLock);
+    expect(await inspectChromiumSingletonLock(createdChrome.userDataDir)).toBe('foreign');
     expect(await cleanupStaleChromiumSingletonLock(createdChrome.userDataDir)).toBe(false);
     expect(fs.lstatSync(singletonLock).isSymbolicLink()).toBe(true);
 
-    // (6) Symlink .profile.lock must fail closed as PROFILE_PATH_UNSAFE
+    // (6) Symlink .profile.lock (existing target & dangling) and symlink .profile.lock.reclaim must fail closed as PROFILE_PATH_UNSAFE
     const symlinkLockPath = path.join(createdChrome.profileDir, '.profile.lock');
     fs.symlinkSync(sentinelFile, symlinkLockPath);
     const lockOnSymlinkLock = await mgr.acquireProfileLock('tenant-chrome', 'sess-sym-lock');
     expect(lockOnSymlinkLock.ok).toBe(false);
     if (!lockOnSymlinkLock.ok) expect(lockOnSymlinkLock.code).toBe('PROFILE_PATH_UNSAFE');
+    fs.unlinkSync(symlinkLockPath);
+
+    fs.symlinkSync(path.join(baseDir, 'nonexistent-lock-target'), symlinkLockPath);
+    const lockOnDanglingLock = await mgr.acquireProfileLock('tenant-chrome', 'sess-dangling-lock');
+    expect(lockOnDanglingLock.ok).toBe(false);
+    if (!lockOnDanglingLock.ok) expect(lockOnDanglingLock.code).toBe('PROFILE_PATH_UNSAFE');
+    fs.unlinkSync(symlinkLockPath);
+
+    const reclaimSymlinkPath = path.join(createdChrome.profileDir, '.profile.lock.reclaim');
+    fs.writeFileSync(
+      symlinkLockPath,
+      JSON.stringify({
+        schemaVersion: 1,
+        pid: deadPid,
+        processInstanceId: crypto.randomUUID(),
+        lockId: crypto.randomUUID(),
+        sessionId: 'stale-for-reclaim-link',
+        acquiredAt: new Date().toISOString(),
+      }),
+      { mode: 0o600 },
+    );
+    fs.symlinkSync(sentinelFile, reclaimSymlinkPath);
+    const lockOnReclaimSymlink = await mgr.acquireProfileLock('tenant-chrome', 'sess-reclaim-link');
+    expect(lockOnReclaimSymlink.ok).toBe(false);
+    if (!lockOnReclaimSymlink.ok) expect(lockOnReclaimSymlink.code).toBe('PROFILE_PATH_UNSAFE');
+    fs.unlinkSync(reclaimSymlinkPath);
     fs.unlinkSync(symlinkLockPath);
   });
 
@@ -411,7 +450,7 @@ describe('BrowserProfileManager — isolated persistent profile store & atomic l
     expect(acquired.ok).toBe(true);
     if (!acquired.ok) throw new Error('expected acquireProfileLock success');
 
-    const touched = await mgr.touchProfileOpened(created.profile.profileId);
+    const touched = await mgr.touchProfileOpened(acquired.lease);
     expect(touched.ok).toBe(true);
     if (touched.ok) {
       expect(touched.profile.lastOpenedAt).not.toBeNull();
@@ -648,5 +687,259 @@ describe('BrowserProfileManager — isolated persistent profile store & atomic l
       expect(deleteShell.deleted).toBe(true);
     }
     expect(fs.existsSync(shellDir)).toBe(false);
+  });
+
+  it('R1-REG-1: cross-process deleteProfile on multi-file user-data vs concurrent OS acquireProfileLock yields 0 ENOTEMPTY and 0 leftovers', async () => {
+    const baseDir = makeTempDir('opcorbit-prof-r1-delrace-');
+    const rootDir = path.join(baseDir, 'profiles');
+    const mgr = new BrowserProfileManager(rootDir);
+
+    const hammerScript = `
+      import readline from 'node:readline';
+      import { BrowserProfileManager } from ${JSON.stringify(PROFILES_MODULE_URL)};
+
+      const rootDir = process.argv[1];
+      const profileId = process.argv[2];
+      const manager = new BrowserProfileManager(rootDir);
+      const rl = readline.createInterface({ input: process.stdin });
+
+      process.stdout.write('READY\\n');
+      rl.on('line', async (line) => {
+        if (line.trim() !== 'GO') return;
+        const codes = [];
+        for (let attempt = 0; attempt < 40; attempt += 1) {
+          const res = await manager.acquireProfileLock(profileId, 'hammer-' + attempt);
+          if (res.ok) {
+            codes.push('OK');
+            await manager.releaseProfileLock(res.lease);
+          } else {
+            codes.push(res.code);
+            if (res.code === 'PROFILE_NOT_FOUND') break;
+          }
+        }
+        process.stdout.write('DONE:' + JSON.stringify(codes) + '\\n');
+        rl.close();
+        process.exit(0);
+      });
+    `;
+
+    let deletedRounds = 0;
+    for (let round = 0; round < 8; round += 1) {
+      const profileId = `race-del-${round}`;
+      const created = await mgr.createProfile({ profileId });
+      expect(created.ok).toBe(true);
+      if (!created.ok) throw new Error('expected created profile');
+
+      const cacheDir = path.join(created.userDataDir, 'Default', 'Cache');
+      fs.mkdirSync(cacheDir, { recursive: true });
+      for (let f = 0; f < 150; f += 1) {
+        fs.writeFileSync(path.join(cacheDir, `blob-${f}.dat`), `payload-${f}`, 'utf8');
+      }
+
+      const child = spawn(
+        process.execPath,
+        ['--input-type=module', '-e', hammerScript, rootDir, profileId],
+        { stdio: ['pipe', 'pipe', 'pipe'] },
+      );
+
+      let stderr = '';
+      child.stderr.on('data', (chunk: Buffer) => { stderr += chunk.toString('utf8'); });
+
+      const readyPromise = new Promise<void>((resolve, reject) => {
+        let buf = '';
+        const onData = (chunk: Buffer) => {
+          buf += chunk.toString('utf8');
+          if (buf.includes('READY\n')) {
+            child.stdout.off('data', onData);
+            resolve();
+          }
+        };
+        child.stdout.on('data', onData);
+        child.on('error', reject);
+      });
+
+      const donePromise = new Promise<string[]>((resolve, reject) => {
+        let buf = '';
+        child.stdout.on('data', (chunk: Buffer) => {
+          buf += chunk.toString('utf8');
+          for (const line of buf.split('\n')) {
+            if (line.startsWith('DONE:')) {
+              resolve(JSON.parse(line.slice('DONE:'.length)) as string[]);
+            }
+          }
+        });
+        child.on('exit', (code) => {
+          if (code !== 0) reject(new Error(`hammer child exited ${code}: ${stderr}`));
+        });
+      });
+
+      await readyPromise;
+      const deletePromise = mgr.deleteProfile({ profileId });
+      child.stdin.write('GO\n');
+
+      const [delRes, childCodes] = await Promise.all([deletePromise, donePromise]);
+      if (delRes.ok) {
+        deletedRounds += 1;
+        expect(fs.existsSync(created.profileDir)).toBe(false);
+        expect(
+          fs.readdirSync(rootDir).filter((name) => name.startsWith('.deleting.')),
+        ).toEqual([]);
+        for (const code of childCodes) {
+          expect(['OK', 'PROFILE_IN_USE', 'PROFILE_NOT_FOUND']).toContain(code);
+        }
+      } else {
+        expect(delRes.code).toBe('PROFILE_IN_USE');
+        const cleanup = await mgr.deleteProfile({ profileId });
+        expect(cleanup.ok).toBe(true);
+      }
+    }
+
+    expect(deletedRounds).toBeGreaterThan(0);
+    expect(fs.readdirSync(rootDir)).toEqual([]);
+  });
+
+  it('R1-REG-2: self-heals 3-layer dead crash residue (.profile.lock + .reclaim + .reclaim.<gcHash>) under single, delete, and dual-OS race', async () => {
+    const baseDir = makeTempDir('opcorbit-prof-r1-3layer-');
+    const rootDir = path.join(baseDir, 'profiles');
+    const mgr = new BrowserProfileManager(rootDir);
+
+    const created = await mgr.createProfile({ profileId: 'tenant-3layer' });
+    expect(created.ok).toBe(true);
+    if (!created.ok) throw new Error('expected tenant-3layer');
+
+    const lockPath = path.join(created.profileDir, '.profile.lock');
+    const reclaimPath = path.join(created.profileDir, '.profile.lock.reclaim');
+
+    const deadPid1 = await getGuaranteedDeadPid();
+    const deadPid2 = await getGuaranteedDeadPid();
+    const deadPid3 = await getGuaranteedDeadPid();
+
+    const plantTripleStale = () => {
+      const reclaimLockId = crypto.randomUUID();
+      const gcHash = crypto.createHash('sha256').update(reclaimLockId).digest('hex').slice(0, 16);
+      const gcPath = path.join(created.profileDir, `.profile.lock.reclaim.${gcHash}`);
+
+      fs.writeFileSync(
+        lockPath,
+        JSON.stringify({
+          schemaVersion: 1,
+          pid: deadPid1,
+          processInstanceId: crypto.randomUUID(),
+          lockId: crypto.randomUUID(),
+          sessionId: 'crashed-primary',
+          acquiredAt: new Date().toISOString(),
+        }),
+        { mode: 0o600 },
+      );
+      fs.writeFileSync(
+        reclaimPath,
+        JSON.stringify({
+          schemaVersion: 1,
+          pid: deadPid2,
+          processInstanceId: crypto.randomUUID(),
+          lockId: reclaimLockId,
+          acquiredAt: new Date().toISOString(),
+        }),
+        { mode: 0o600 },
+      );
+      fs.writeFileSync(
+        gcPath,
+        JSON.stringify({
+          schemaVersion: 1,
+          pid: deadPid3,
+          processInstanceId: crypto.randomUUID(),
+          lockId: crypto.randomUUID(),
+          acquiredAt: new Date().toISOString(),
+        }),
+        { mode: 0o600 },
+      );
+    };
+
+    // Single-process acquire recovers cleanly
+    plantTripleStale();
+    const single = await mgr.acquireProfileLock('tenant-3layer', 'sess-3layer-single');
+    expect(single.ok).toBe(true);
+    if (single.ok) await mgr.releaseProfileLock(single.lease);
+    expect(fs.readdirSync(created.profileDir).filter((n) => n.startsWith('.profile.lock'))).toEqual([]);
+
+    // Dual OS process concurrent race recovers cleanly with exactly 1 winner
+    plantTripleStale();
+    const race = await runConcurrentOsProcessLockRace(rootDir, 'tenant-3layer', 2);
+    expect(race.filter((r) => r.ok)).toHaveLength(1);
+    expect(race.filter((r) => !r.ok && r.code === 'PROFILE_IN_USE')).toHaveLength(1);
+    expect(fs.readdirSync(created.profileDir).filter((n) => n.startsWith('.profile.lock'))).toEqual([]);
+
+    // deleteProfile also recovers cleanly from 3-layer dead residue
+    plantTripleStale();
+    const del = await mgr.deleteProfile({ profileId: 'tenant-3layer' });
+    expect(del.ok).toBe(true);
+    expect(fs.existsSync(created.profileDir)).toBe(false);
+  });
+
+  it('R1-REG-3..8: enforces exact-case child match, dangling-parent fail-closed, empty tenantId filter, and lease-bound touchProfileOpened', async () => {
+    const baseDir = makeTempDir('opcorbit-prof-r1-guards-');
+
+    // (R1-REG-3) Case-shadow directory Tenant-A/user-data must never be accepted or deleted as tenant-a
+    const caseRoot = path.join(baseDir, 'case-root');
+    fs.mkdirSync(path.join(caseRoot, 'Tenant-A', 'user-data'), { recursive: true, mode: 0o700 });
+    fs.writeFileSync(path.join(caseRoot, 'Tenant-A', 'user-data', 'keep.txt'), 'intact', 'utf8');
+    const caseMgr = new BrowserProfileManager(caseRoot);
+
+    const caseListed = await caseMgr.listProfiles();
+    expect(caseListed.ok && caseListed.profiles.length === 0).toBe(true);
+
+    const verifiedCase = await caseMgr.verifyLiveUserDataDir('tenant-a' as ProfileId);
+    expect(verifiedCase.ok).toBe(false);
+    if (!verifiedCase.ok) {
+      expect(verifiedCase.code).toBe(
+        process.platform === 'darwin' || process.platform === 'win32'
+          ? 'PROFILE_PATH_UNSAFE'
+          : 'PROFILE_NOT_FOUND',
+      );
+    }
+
+    const deletedCase = await caseMgr.deleteProfile({ profileId: 'tenant-a' });
+    expect(deletedCase.ok).toBe(false);
+    expect(fs.existsSync(path.join(caseRoot, 'Tenant-A', 'user-data', 'keep.txt'))).toBe(true);
+
+    // (R1-REG-4) Single-arg BrowserProfileManager with dangling parent symlink returns structured PROFILE_PATH_UNSAFE
+    const danglingParent = path.join(baseDir, 'dangling-parent');
+    fs.symlinkSync(path.join(baseDir, 'nonexistent-parent-target'), danglingParent);
+    const singleArgDanglingMgr = new BrowserProfileManager(path.join(danglingParent, 'profiles'));
+
+    const danglingCreate = await singleArgDanglingMgr.createProfile({ profileId: 'tenant-a' });
+    expect(danglingCreate.ok).toBe(false);
+    if (!danglingCreate.ok) expect(danglingCreate.code).toBe('PROFILE_PATH_UNSAFE');
+
+    const danglingList = await singleArgDanglingMgr.listProfiles();
+    expect(danglingList.ok).toBe(false);
+    if (!danglingList.ok) expect(danglingList.code).toBe('PROFILE_PATH_UNSAFE');
+
+    // (R1-REG-6) listProfiles({ tenantId: '' }) must NOT leak non-empty tenant profiles
+    const filterRoot = path.join(baseDir, 'filter-root');
+    const filterMgr = new BrowserProfileManager(filterRoot);
+    expect((await filterMgr.createProfile({ profileId: 'tenant-one', tenantId: 'corp-a' })).ok).toBe(true);
+    expect((await filterMgr.createProfile({ profileId: 'tenant-none' })).ok).toBe(true);
+
+    const emptyTenantFilter = await filterMgr.listProfiles({ tenantId: '' });
+    expect(emptyTenantFilter.ok).toBe(true);
+    if (emptyTenantFilter.ok) expect(emptyTenantFilter.profiles).toEqual([]);
+
+    const allTenants = await filterMgr.listProfiles();
+    expect(allTenants.ok && allTenants.profiles.length === 2).toBe(true);
+
+    // (R1-REG-7) touchProfileOpened requires active lock lease; rejected after release
+    const locked = await filterMgr.acquireProfileLock('tenant-one', 'sess-touch');
+    expect(locked.ok).toBe(true);
+    if (!locked.ok) throw new Error('expected lock');
+
+    const touchedWhileHeld = await filterMgr.touchProfileOpened(locked.lease);
+    expect(touchedWhileHeld.ok).toBe(true);
+    if (touchedWhileHeld.ok) expect(touchedWhileHeld.profile.lastOpenedAt).not.toBeNull();
+
+    await filterMgr.releaseProfileLock(locked.lease);
+    const touchedAfterRelease = await filterMgr.touchProfileOpened(locked.lease);
+    expect(touchedAfterRelease.ok).toBe(false);
+    if (!touchedAfterRelease.ok) expect(touchedAfterRelease.code).toBe('PROFILE_IN_USE');
   });
 });

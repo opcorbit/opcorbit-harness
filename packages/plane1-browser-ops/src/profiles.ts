@@ -72,6 +72,8 @@ export interface BrowserProfileManagerOptions {
   artifactRootDir?: string;
 }
 
+export type ChromiumSingletonLockState = 'none' | 'live' | 'stale' | 'foreign';
+
 function fail(code: ProfileErrorCode, message: string, profileId?: string): ProfileErrorResult {
   return profileId === undefined ? { ok: false, code, message } : { ok: false, code, message, profileId };
 }
@@ -93,9 +95,8 @@ function isSameOrAncestor(parent: string, child: string): boolean {
   return rel === '' || isWithinRelative(rel);
 }
 
-function isSingleChild(realParent: string, candidateReal: string): boolean {
-  const rel = path.relative(realParent, candidateReal);
-  return rel !== '' && isWithinRelative(rel) && !rel.includes(path.sep);
+function isExactChild(realParent: string, candidateReal: string, childName: string): boolean {
+  return path.relative(realParent, candidateReal) === childName;
 }
 
 function isProcessAlive(pid: number): boolean {
@@ -184,14 +185,20 @@ export async function assertDisjointPaths(
   return { ok: true, canonicalA: a.canonical, canonicalB: b.canonical };
 }
 
-export async function cleanupStaleChromiumSingletonLock(realUserDataDir: string): Promise<boolean> {
+export async function inspectChromiumSingletonLock(realUserDataDir: string): Promise<ChromiumSingletonLockState> {
   const lockPath = path.join(realUserDataDir, 'SingletonLock');
   const stat = await fsp.lstat(lockPath).catch(() => null);
-  if (!stat?.isSymbolicLink()) return false;
+  if (!stat?.isSymbolicLink()) return 'none';
   const match = /^(.+)-([1-9]\d*)$/.exec(await fsp.readlink(lockPath).catch(() => ''));
-  if (!match || match[1] !== os.hostname()) return false;
+  if (!match || match[1] !== os.hostname()) return 'foreign';
   const pid = Number(match[2]);
-  if (!Number.isSafeInteger(pid) || isProcessAlive(pid)) return false;
+  if (!Number.isSafeInteger(pid)) return 'foreign';
+  return isProcessAlive(pid) ? 'live' : 'stale';
+}
+
+export async function cleanupStaleChromiumSingletonLock(realUserDataDir: string): Promise<boolean> {
+  if ((await inspectChromiumSingletonLock(realUserDataDir)) !== 'stale') return false;
+  const lockPath = path.join(realUserDataDir, 'SingletonLock');
   await fsp.unlink(lockPath).catch((error) => {
     if (errCode(error) !== 'ENOENT') throw error;
   });
@@ -204,6 +211,10 @@ async function readJsonNoFollow<T>(
 ): Promise<{ status: 'ok'; data: T } | { status: 'missing' | 'corrupt' | 'unsafe' }> {
   let fh: fsp.FileHandle | undefined;
   try {
+    if (O_NOFOLLOW === 0) {
+      const linkStat = await fsp.lstat(filePath);
+      if (linkStat.isSymbolicLink() || !linkStat.isFile()) return { status: 'unsafe' };
+    }
     fh = await fsp.open(filePath, fs.constants.O_RDONLY | O_NOFOLLOW);
     if (!(await fh.stat()).isFile()) return { status: 'unsafe' };
     const parsed = schema.safeParse(JSON.parse(await fh.readFile('utf8')));
@@ -228,20 +239,27 @@ async function readMetaNoFollow(
 
 async function writeExclusive0600(filePath: string, content: string, readWrite: boolean): Promise<'created' | 'exists' | 'unsafe'> {
   let fh: fsp.FileHandle | undefined;
+  let opened = false;
+  let succeeded = false;
   const flags = fs.constants.O_CREAT | fs.constants.O_EXCL | (readWrite ? fs.constants.O_RDWR : fs.constants.O_WRONLY) | O_NOFOLLOW;
   try {
     fh = await fsp.open(filePath, flags, 0o600);
+    opened = true;
     await fh.chmod(0o600);
     await fh.writeFile(content, 'utf8');
     await fh.sync();
+    succeeded = true;
     return 'created';
   } catch (error) {
     const code = errCode(error);
-    if (code === 'EEXIST') return 'exists';
-    if (code === 'ELOOP' || code === 'EMLINK') return 'unsafe';
+    if (!opened && code === 'EEXIST') return 'exists';
+    if (!opened && (code === 'ELOOP' || code === 'EMLINK')) return 'unsafe';
     throw error;
   } finally {
     await fh?.close().catch(() => undefined);
+    if (opened && !succeeded) {
+      await fsp.unlink(filePath).catch(() => undefined);
+    }
   }
 }
 
@@ -283,8 +301,8 @@ async function inspectSafeChildDir(
       return fail('PROFILE_PATH_UNSAFE', `"${childName}" is a symlink or non-directory`, profileId);
     }
     const realDir = await fsp.realpath(dir);
-    if (!isSingleChild(realParent, realDir)) {
-      return fail('PROFILE_PATH_UNSAFE', `"${childName}" escaped parent directory`, profileId);
+    if (!isExactChild(realParent, realDir, childName)) {
+      return fail('PROFILE_PATH_UNSAFE', `"${childName}" did not resolve to exact child directory`, profileId);
     }
     return { ok: true, realDir };
   } catch (error) {
@@ -330,9 +348,15 @@ async function reclaimPrimaryLock(
     const gcHash = crypto.createHash('sha256').update(existing.data.lockId).digest('hex').slice(0, 16);
     const gcPath = path.join(realProfileDir, `${RECLAIM_LOCK_FILE}.${gcHash}`);
     const gc = await writeExclusive0600(gcPath, `${JSON.stringify(reclaimRecord)}\n`, true);
-    if (gc !== 'created') {
-      const gcUnsafe = gc === 'unsafe' || (await readJsonNoFollow(gcPath, LockRecordSchema)).status === 'unsafe';
-      return fail(gcUnsafe ? 'PROFILE_PATH_UNSAFE' : 'PROFILE_IN_USE', 'Stale reclaim cleanup active', profileId);
+    if (gc === 'unsafe') return fail('PROFILE_PATH_UNSAFE', 'Reclaim GC lock path is unsafe', profileId);
+    if (gc === 'exists') {
+      const gcExisting = await readJsonNoFollow(gcPath, LockRecordSchema);
+      if (gcExisting.status === 'unsafe') return fail('PROFILE_PATH_UNSAFE', 'Reclaim GC lock is unsafe', profileId);
+      if (gcExisting.status !== 'ok' || !isLockHolderDead(gcExisting.data, realProfileDir)) {
+        return fail('PROFILE_IN_USE', 'Stale reclaim cleanup active', profileId);
+      }
+      const swappedGc = await swapStaleLock(gcPath, gcExisting.data.lockId, reclaimRecord, profileId);
+      if (!swappedGc.ok) return swappedGc;
     }
     try {
       const swapped = await swapStaleLock(reclaimPath, existing.data.lockId, reclaimRecord, profileId);
@@ -363,24 +387,30 @@ export class BrowserProfileManager {
   }
 
   private async resolveRoot(create: boolean): Promise<{ ok: true; realRoot: string | null } | ProfileErrorResult> {
+    const canonicalRoot = await resolveCanonicalPath(this.profileRootDir);
+    if (!canonicalRoot.ok) return canonicalRoot;
     if (this.artifactRootDir) {
       const disjoint = await assertDisjointPaths(this.artifactRootDir, this.profileRootDir);
       if (!disjoint.ok) return disjoint;
     }
-    let stat = await fsp.lstat(this.profileRootDir).catch((err) => (errCode(err) === 'ENOENT' ? null : ('ERR' as const)));
-    if (stat === 'ERR' || (stat !== null && (stat.isSymbolicLink() || !stat.isDirectory()))) {
-      return fail('PROFILE_PATH_UNSAFE', 'profileRootDir must be a non-symlink directory');
-    }
-    if (stat === null) {
-      if (!create) return { ok: true, realRoot: null };
-      await fsp.mkdir(this.profileRootDir, { recursive: true, mode: 0o700 });
-      stat = await fsp.lstat(this.profileRootDir);
-      if (stat.isSymbolicLink() || !stat.isDirectory()) {
+    try {
+      let stat = await fsp.lstat(this.profileRootDir).catch((err) => (errCode(err) === 'ENOENT' ? null : ('ERR' as const)));
+      if (stat === 'ERR' || (stat !== null && (stat.isSymbolicLink() || !stat.isDirectory()))) {
         return fail('PROFILE_PATH_UNSAFE', 'profileRootDir must be a non-symlink directory');
       }
+      if (stat === null) {
+        if (!create) return { ok: true, realRoot: null };
+        await fsp.mkdir(this.profileRootDir, { recursive: true, mode: 0o700 });
+        stat = await fsp.lstat(this.profileRootDir);
+        if (stat.isSymbolicLink() || !stat.isDirectory()) {
+          return fail('PROFILE_PATH_UNSAFE', 'profileRootDir must be a non-symlink directory');
+        }
+      }
+      if (create) await fsp.chmod(this.profileRootDir, 0o700);
+      return { ok: true, realRoot: await fsp.realpath(this.profileRootDir) };
+    } catch (error) {
+      return fail('PROFILE_PATH_UNSAFE', `Failed to resolve profileRootDir: ${errCode(error) ?? 'error'}`);
     }
-    if (create) await fsp.chmod(this.profileRootDir, 0o700);
-    return { ok: true, realRoot: await fsp.realpath(this.profileRootDir) };
   }
 
   async ensureSafeRoot(): Promise<{ ok: true; realRoot: string } | ProfileErrorResult> {
@@ -403,7 +433,13 @@ export class BrowserProfileManager {
     const profileDir = await this.resolveProfileDir(parsed.profileId);
     if (!profileDir.ok) return profileDir;
     const userDataDir = await inspectSafeChildDir(profileDir.realProfileDir, 'user-data', 'PROFILE_PATH_UNSAFE', profileId);
-    if (!userDataDir.ok) return userDataDir;
+    if (!userDataDir.ok) {
+      if (userDataDir.code === 'PROFILE_PATH_UNSAFE') {
+        const dirStillExists = await fsp.lstat(profileDir.realProfileDir).then(() => true, (e) => errCode(e) !== 'ENOENT');
+        if (!dirStillExists) return fail('PROFILE_NOT_FOUND', `Profile "${profileId}" does not exist`, profileId);
+      }
+      return userDataDir;
+    }
     if (!isSameOrAncestor(profileDir.realRoot, userDataDir.realDir)) {
       return fail('PROFILE_PATH_UNSAFE', `Profile "${profileId}" user-data escaped root`, profileId);
     }
@@ -437,7 +473,11 @@ export class BrowserProfileManager {
       acquired = true;
       return { ok: true, lease: { profileId, realProfileDir, lockPath, lockId, sessionId } };
     } catch (error) {
-      return fail('PROFILE_PATH_UNSAFE', `Failed to acquire lock: ${errCode(error) ?? 'error'}`, profileId);
+      const code = errCode(error);
+      if (code === 'ENOENT') {
+        return fail('PROFILE_NOT_FOUND', `Profile "${profileId}" was deleted concurrently`, profileId);
+      }
+      return fail('PROFILE_PATH_UNSAFE', `Failed to acquire lock: ${code ?? 'error'}`, profileId);
     } finally {
       if (!acquired && processActiveLocks.get(realProfileDir) === lockId) {
         processActiveLocks.delete(realProfileDir);
@@ -451,33 +491,59 @@ export class BrowserProfileManager {
     const root = await this.ensureSafeRoot();
     if (!root.ok) return root;
     const dirPath = path.join(root.realRoot, parsed.profileId);
+    let createdDirPath: string | null = null;
     try {
       await fsp.mkdir(dirPath, { mode: 0o700 });
+      createdDirPath = dirPath;
     } catch (error) {
       const st = errCode(error) === 'EEXIST' ? await fsp.lstat(dirPath).catch(() => null) : null;
-      const alreadyDir = errCode(error) === 'EEXIST' && st !== null && !st.isSymbolicLink() && st.isDirectory();
-      return fail(alreadyDir ? 'PROFILE_ALREADY_EXISTS' : 'PROFILE_PATH_UNSAFE', `Profile "${parsed.profileId}" exists or is unsafe`, parsed.profileId);
+      const realExisting = st && !st.isSymbolicLink() && st.isDirectory() ? await fsp.realpath(dirPath).catch(() => null) : null;
+      const alreadyExactDir = realExisting !== null && isExactChild(root.realRoot, realExisting, parsed.profileId);
+      return fail(alreadyExactDir ? 'PROFILE_ALREADY_EXISTS' : 'PROFILE_PATH_UNSAFE', `Profile "${parsed.profileId}" exists or is unsafe`, parsed.profileId);
     }
-    const profileDir = await inspectSafeChildDir(root.realRoot, parsed.profileId, 'PROFILE_PATH_UNSAFE', parsed.profileId);
-    if (!profileDir.ok) return profileDir;
-    await fsp.chmod(profileDir.realDir, 0o700);
-    await fsp.mkdir(path.join(profileDir.realDir, 'user-data'), { mode: 0o700 });
-    const userDataDir = await inspectSafeChildDir(profileDir.realDir, 'user-data', 'PROFILE_PATH_UNSAFE', parsed.profileId);
-    if (!userDataDir.ok) return userDataDir;
-    await fsp.chmod(userDataDir.realDir, 0o700);
-    const now = new Date().toISOString();
-    const meta: ProfileMetadata = {
-      schemaVersion: 1,
-      profileId: parsed.profileId,
-      label: input.label ?? null,
-      tenantId: input.tenantId ?? null,
-      createdAt: now,
-      updatedAt: now,
-      lastOpenedAt: null,
+
+    const rollbackCreatedDir = async (): Promise<void> => {
+      if (!createdDirPath) return;
+      const st = await fsp.lstat(createdDirPath).catch(() => null);
+      if (st && !st.isSymbolicLink() && st.isDirectory()) {
+        await fsp.rm(createdDirPath, { recursive: true, force: true }).catch(() => undefined);
+      }
     };
-    const written = await writeMetaAtomic(profileDir.realDir, meta);
-    if (!written.ok) return written;
-    return { ok: true, action: 'createProfile', profile: meta, profileDir: profileDir.realDir, userDataDir: userDataDir.realDir };
+
+    try {
+      const profileDir = await inspectSafeChildDir(root.realRoot, parsed.profileId, 'PROFILE_PATH_UNSAFE', parsed.profileId);
+      if (!profileDir.ok) {
+        await rollbackCreatedDir();
+        return profileDir;
+      }
+      await fsp.chmod(profileDir.realDir, 0o700);
+      await fsp.mkdir(path.join(profileDir.realDir, 'user-data'), { mode: 0o700 });
+      const userDataDir = await inspectSafeChildDir(profileDir.realDir, 'user-data', 'PROFILE_PATH_UNSAFE', parsed.profileId);
+      if (!userDataDir.ok) {
+        await rollbackCreatedDir();
+        return userDataDir;
+      }
+      await fsp.chmod(userDataDir.realDir, 0o700);
+      const now = new Date().toISOString();
+      const meta: ProfileMetadata = {
+        schemaVersion: 1,
+        profileId: parsed.profileId,
+        label: input.label ?? null,
+        tenantId: input.tenantId ?? null,
+        createdAt: now,
+        updatedAt: now,
+        lastOpenedAt: null,
+      };
+      const written = await writeMetaAtomic(profileDir.realDir, meta);
+      if (!written.ok) {
+        await rollbackCreatedDir();
+        return written;
+      }
+      return { ok: true, action: 'createProfile', profile: meta, profileDir: profileDir.realDir, userDataDir: userDataDir.realDir };
+    } catch (error) {
+      await rollbackCreatedDir();
+      return fail('PROFILE_PATH_UNSAFE', `Failed to initialize profile "${parsed.profileId}": ${errCode(error) ?? 'error'}`, parsed.profileId);
+    }
   }
 
   async listProfiles(input?: ListProfilesInput): Promise<ListProfilesResult> {
@@ -492,7 +558,7 @@ export class BrowserProfileManager {
       const child = await inspectSafeChildDir(root.realRoot, parsed.profileId, 'PROFILE_PATH_UNSAFE', parsed.profileId);
       if (!child.ok) continue;
       const metaRes = await readMetaNoFollow(child.realDir, parsed.profileId);
-      if (metaRes.status === 'ok' && (!input?.tenantId || metaRes.meta.tenantId === input.tenantId)) {
+      if (metaRes.status === 'ok' && (input?.tenantId === undefined || metaRes.meta.tenantId === input.tenantId)) {
         profiles.push(metaRes.meta);
       }
     }
@@ -511,7 +577,13 @@ export class BrowserProfileManager {
     try {
       const recheck = await this.verifyLiveUserDataDir(parsed.profileId);
       if (!recheck.ok) return recheck;
-      await cleanupStaleChromiumSingletonLock(recheck.realUserDataDir);
+      const singletonState = await inspectChromiumSingletonLock(recheck.realUserDataDir);
+      if (singletonState === 'live') {
+        return fail('PROFILE_IN_USE', `Profile "${profileId}" has a live Chromium SingletonLock`, profileId);
+      }
+      if (singletonState === 'stale') {
+        await cleanupStaleChromiumSingletonLock(recheck.realUserDataDir);
+      }
       const metaRes = await readMetaNoFollow(recheck.realProfileDir, parsed.profileId);
       if (metaRes.status !== 'ok') {
         return fail(metaRes.status === 'missing' ? 'PROFILE_NOT_FOUND' : 'PROFILE_PATH_UNSAFE', `Profile "${profileId}" metadata is ${metaRes.status}`, profileId);
@@ -526,18 +598,39 @@ export class BrowserProfileManager {
   }
 
   async releaseProfileLock(lease: ProfileLockLease): Promise<void> {
-    if (processActiveLocks.get(lease.realProfileDir) === lease.lockId) {
-      processActiveLocks.delete(lease.realProfileDir);
+    try {
+      await unlinkIfLockMatches(lease.lockPath, lease.lockId);
+    } finally {
+      if (processActiveLocks.get(lease.realProfileDir) === lease.lockId) {
+        processActiveLocks.delete(lease.realProfileDir);
+      }
     }
-    await unlinkIfLockMatches(lease.lockPath, lease.lockId);
   }
 
-  async touchProfileOpened(profileId: ProfileId): Promise<{ ok: true; profile: ProfileMetadata } | ProfileErrorResult> {
-    const verified = await this.verifyLiveUserDataDir(profileId);
+  async touchProfileOpened(lease: ProfileLockLease): Promise<{ ok: true; profile: ProfileMetadata } | ProfileErrorResult> {
+    if (processActiveLocks.get(lease.realProfileDir) !== lease.lockId) {
+      return fail('PROFILE_IN_USE', `Profile "${lease.profileId}" requires an active lock lease`, lease.profileId);
+    }
+    const verified = await this.verifyLiveUserDataDir(lease.profileId);
     if (!verified.ok) return verified;
-    const metaRes = await readMetaNoFollow(verified.realProfileDir, profileId);
+    if (verified.realProfileDir !== lease.realProfileDir) {
+      return fail('PROFILE_PATH_UNSAFE', 'Profile directory does not match active lease', lease.profileId);
+    }
+    const diskLock = await readJsonNoFollow(lease.lockPath, LockRecordSchema);
+    if (diskLock.status === 'unsafe') {
+      return fail('PROFILE_PATH_UNSAFE', 'Primary lock file is unsafe', lease.profileId);
+    }
+    if (
+      diskLock.status !== 'ok' ||
+      diskLock.data.lockId !== lease.lockId ||
+      diskLock.data.pid !== process.pid ||
+      diskLock.data.processInstanceId !== CURRENT_PROCESS_INSTANCE_ID
+    ) {
+      return fail('PROFILE_IN_USE', `Profile "${lease.profileId}" lock lease is no longer active on disk`, lease.profileId);
+    }
+    const metaRes = await readMetaNoFollow(verified.realProfileDir, lease.profileId);
     if (metaRes.status !== 'ok') {
-      return fail(metaRes.status === 'missing' ? 'PROFILE_NOT_FOUND' : 'PROFILE_PATH_UNSAFE', `Profile "${profileId}" metadata is ${metaRes.status}`, profileId);
+      return fail(metaRes.status === 'missing' ? 'PROFILE_NOT_FOUND' : 'PROFILE_PATH_UNSAFE', `Profile "${lease.profileId}" metadata is ${metaRes.status}`, lease.profileId);
     }
     const now = new Date().toISOString();
     const updated: ProfileMetadata = { ...metaRes.meta, updatedAt: now, lastOpenedAt: now };
@@ -552,6 +645,7 @@ export class BrowserProfileManager {
     if (!safeDir.ok) return safeDir;
     const locked = await this.acquireDirLock(parsed.profileId, safeDir.realProfileDir, null);
     if (!locked.ok) return locked;
+    let renamed = false;
     try {
       const recheck = await this.resolveProfileDir(parsed.profileId);
       if (!recheck.ok) return recheck;
@@ -565,12 +659,18 @@ export class BrowserProfileManager {
       if (userDataStat !== null) {
         const userDataCheck = await inspectSafeChildDir(safeDir.realProfileDir, 'user-data', 'PROFILE_PATH_UNSAFE', parsed.profileId);
         if (!userDataCheck.ok) return userDataCheck;
+        if ((await inspectChromiumSingletonLock(userDataCheck.realDir)) === 'live') {
+          return fail('PROFILE_IN_USE', `Profile "${parsed.profileId}" has a live Chromium SingletonLock`, parsed.profileId);
+        }
       }
       const metaRes = await readMetaNoFollow(safeDir.realProfileDir, parsed.profileId);
       if (metaRes.status === 'unsafe') {
         return fail('PROFILE_PATH_UNSAFE', 'Refusing to delete profile with symlink meta.json', parsed.profileId);
       }
-      await fsp.rm(safeDir.realProfileDir, { recursive: true, force: false });
+      const tombstoneDir = path.join(safeDir.realRoot, `.deleting.${parsed.profileId}.${crypto.randomUUID()}`);
+      await fsp.rename(safeDir.realProfileDir, tombstoneDir);
+      renamed = true;
+      await fsp.rm(tombstoneDir, { recursive: true, force: true });
       return {
         ok: true,
         action: 'deleteProfile',
@@ -578,8 +678,16 @@ export class BrowserProfileManager {
         tenantId: metaRes.status === 'ok' ? metaRes.meta.tenantId : null,
         deleted: true,
       };
+    } catch (error) {
+      return fail('PROFILE_PATH_UNSAFE', `Failed to delete profile "${parsed.profileId}": ${errCode(error) ?? 'error'}`, parsed.profileId);
     } finally {
-      await this.releaseProfileLock(locked.lease);
+      if (renamed) {
+        if (processActiveLocks.get(locked.lease.realProfileDir) === locked.lease.lockId) {
+          processActiveLocks.delete(locked.lease.realProfileDir);
+        }
+      } else {
+        await this.releaseProfileLock(locked.lease);
+      }
     }
   }
 }

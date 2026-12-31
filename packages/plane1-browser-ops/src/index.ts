@@ -36,10 +36,12 @@ export {
   BrowserProfileManager,
   assertDisjointPaths,
   cleanupStaleChromiumSingletonLock,
+  inspectChromiumSingletonLock,
   parseProfileId,
   resolveDefaultProfileRootDir,
   type AcquireProfileLockResult,
   type BrowserProfileManagerOptions,
+  type ChromiumSingletonLockState,
   type ProfileLockLease,
   type VerifiedUserDataDirResult,
 } from './profiles.ts';
