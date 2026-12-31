@@ -279,6 +279,14 @@ describe('P1-1 & P1-2 · WB30 Opt-In Backend Gate & Anti-Egress Invariants', () 
     const seededBotRecord = await runtime1.directoryStore.getBot('tenant_plane1_local', firstBot.botId);
     expect(seededBotRecord).not.toBeNull();
     expect(Math.abs(Date.parse(seededBotRecord!.createdAt) - Date.now())).toBeLessThan(60_000);
+    const seededRole = await runtime1.roleStore.getRole('tenant_plane1_local', firstBot.botId);
+    const seededAccess = await runtime1.accessStore.getBotAccess('tenant_plane1_local', firstBot.botId);
+    const seededModel = await runtime1.modelStore.getBotModel('tenant_plane1_local', firstBot.botId);
+    const seededKnowledge = await runtime1.knowledgeStore.getBot('tenant_plane1_local', firstBot.botId);
+    expect(seededRole && Math.abs(Date.parse(seededRole.createdAt) - Date.now())).toBeLessThan(60_000);
+    expect(seededAccess && Math.abs(Date.parse(seededAccess.createdAt) - Date.now())).toBeLessThan(60_000);
+    expect(seededModel && Math.abs(Date.parse(seededModel.createdAt) - Date.now())).toBeLessThan(60_000);
+    expect(seededKnowledge && Math.abs(Date.parse(seededKnowledge.updatedAt) - Date.now())).toBeLessThan(60_000);
 
     // Verify GET /wb30/home day & asOf follow live Asia/Shanghai todayDateString().
     const homeRes = await fetch(`${addr1!.url}/api/plane1/ip01/wb30/home`, { headers });
@@ -696,16 +704,21 @@ describe.skipIf(!pgUrl)('P1-1 · IP01 Real PG18 Flag OFF & Reviewer 404 Isolatio
       text: ownerSecretMarker,
     });
 
-    const waveARoutes = [
+    const targetRoutes = [
       `/api/plane1/ip01/wb30/home?day=2026-12-31&tz=Asia%2FShanghai`,
       `/api/plane1/ip01/wb30/conversations/${encodeURIComponent(cid)}?spaceKind=project&projectId=${encodeURIComponent(projectId)}&botId=bot_cos`,
       `/api/plane1/ip01/wb30/decisions/${encodeURIComponent(decId)}/source`,
       `/api/plane1/ip01/wb30/bots?space=project&projectId=${encodeURIComponent(projectId)}`,
       `/api/plane1/ip01/wb30/bots/bot_cos/overview?space=project&projectId=${encodeURIComponent(projectId)}`,
+      `/api/plane1/ip01/wb30/bots/bot_cos/role?space=project&projectId=${encodeURIComponent(projectId)}`,
+      `/api/plane1/ip01/wb30/bots/bot_cos/access/audit?space=project&projectId=${encodeURIComponent(projectId)}`,
+      `/api/plane1/ip01/wb30/bots/bot_cos/model?space=project&projectId=${encodeURIComponent(projectId)}`,
+      `/api/plane1/ip01/wb30/bots/bot_cos/usage?from=2026-12-01&to=2026-12-31&space=project&projectId=${encodeURIComponent(projectId)}`,
+      `/api/plane1/ip01/wb30/bots/bot_cos/knowledge?space=project&projectId=${encodeURIComponent(projectId)}`,
     ];
 
-    // Reviewer MUST get 404 (or 403) on BOTH GET and POST across all Wave A endpoints with ZERO owner data leaked.
-    for (const route of waveARoutes) {
+    // Reviewer MUST get 404 (or 403) on BOTH GET and POST across all Wave A + Wave B1-B4 endpoints with ZERO owner data leaked.
+    for (const route of targetRoutes) {
       for (const method of ['GET', 'POST'] as const) {
         const res = await fetch(`${addrOn!.url}${route}`, {
           method,
@@ -740,8 +753,8 @@ describe.skipIf(!pgUrl)('P1-1 · IP01 Real PG18 Flag OFF & Reviewer 404 Isolatio
     );
     expect(reviewerAuth.ok).toBe(false);
 
-    // Owner MUST still receive 200 across all 5 Wave A endpoints.
-    for (const route of waveARoutes) {
+    // Owner MUST still receive 200 across all 10 Wave A + Wave B1-B4 endpoints.
+    for (const route of targetRoutes) {
       const res = await fetch(`${addrOn!.url}${route}`, {
         method: 'GET',
         headers: {
