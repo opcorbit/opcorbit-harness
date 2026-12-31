@@ -1,204 +1,105 @@
 #!/usr/bin/env node
 /**
- * Deterministically generate clean, minimal OpcOrbit brand icon assets
- * required by Tauri 2 bundling (`32x32.png`, `128x128.png`, `128x128@2x.png`,
- * `icon.icns`, `icon.ico`) into `apps/desktop/src-tauri/icons/`.
+ * Deterministically generate OpcOrbit E4 B&W Tauri 2 desktop icons
+ * (`32x32.png`, `128x128.png`, `128x128@2x.png`, `icon.icns`, `icon.ico`)
+ * from the locked self-contained master SVG in `src-tauri/icons/masters/`.
  */
 import { execFileSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import zlib from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const desktopRoot = path.resolve(__dirname, '..');
-const iconsDir = path.join(desktopRoot, 'src-tauri', 'icons');
-const tauriBin = path.join(desktopRoot, 'node_modules', '.bin', 'tauri');
+const desktopDir = path.resolve(__dirname, '..');
+const iconsDir = path.join(desktopDir, 'src-tauri', 'icons');
+const mastersDir = path.join(iconsDir, 'masters');
+const tauriCliJs = path.join(desktopDir, 'node_modules', '@tauri-apps', 'cli', 'tauri.js');
 
-const REQUIRED_ICONS = [
-  '32x32.png',
-  '128x128.png',
-  '128x128@2x.png',
-  'icon.icns',
-  'icon.ico',
-];
+const MASTER_VARIANTS = Object.freeze({
+  black: {
+    file: 'opcorbit-e4-appicon-black.svg',
+    sha256: '254595d70c873f85ee8820c0f7a613748bda82cdc922181e06538023c6d3ae10',
+  },
+  white: {
+    file: 'opcorbit-e4-appicon-white.svg',
+    sha256: '912e49a1d60a1fd24935fc84eb51a50657e23e51eaf414b2077fb30ef4e39b71',
+  },
+});
 
-function crc32(buf) {
-  let c = 0xffffffff;
-  for (let i = 0; i < buf.length; i++) {
-    c ^= buf[i];
-    for (let k = 0; k < 8; k++) {
-      c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+const REQUIRED_ICONS = ['32x32.png', '128x128.png', '128x128@2x.png', 'icon.icns', 'icon.ico'];
+const PRESERVED_ENTRIES = new Set([...REQUIRED_ICONS, 'masters']);
+const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+const ICNS_MAGIC = Buffer.from('icns', 'ascii');
+const ICO_MAGIC = Buffer.from([0x00, 0x00, 0x01, 0x00]);
+
+function parseVariant(argv) {
+  let variant = 'black';
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === '--variant') {
+      const next = argv[i + 1];
+      if (!next || next.startsWith('-')) throw new Error('Missing value for --variant');
+      variant = next;
+      i += 1;
+    } else if (arg.startsWith('--variant=')) {
+      variant = arg.slice('--variant='.length);
+    } else {
+      throw new Error(`Unknown argument: ${arg}`);
     }
   }
-  return (c ^ 0xffffffff) >>> 0;
-}
-
-function pngChunk(type, data) {
-  const typeBuf = Buffer.from(type, 'ascii');
-  const lenBuf = Buffer.alloc(4);
-  lenBuf.writeUInt32BE(data.length, 0);
-  const crcBuf = Buffer.alloc(4);
-  crcBuf.writeUInt32BE(crc32(Buffer.concat([typeBuf, data])), 0);
-  return Buffer.concat([lenBuf, typeBuf, data, crcBuf]);
-}
-
-function encodeRgbaPng(width, height, rgba) {
-  const stride = width * 4;
-  const raw = Buffer.alloc((stride + 1) * height);
-  for (let y = 0; y < height; y++) {
-    raw[y * (stride + 1)] = 0; // filter None
-    rgba.copy(raw, y * (stride + 1) + 1, y * stride, (y + 1) * stride);
+  if (!Object.prototype.hasOwnProperty.call(MASTER_VARIANTS, variant)) {
+    throw new Error(`Unsupported --variant "${variant}" (expected "black" or "white")`);
   }
-  const ihdr = Buffer.alloc(13);
-  ihdr.writeUInt32BE(width, 0);
-  ihdr.writeUInt32BE(height, 4);
-  ihdr[8] = 8; // bit depth
-  ihdr[9] = 6; // RGBA
-  ihdr[10] = 0;
-  ihdr[11] = 0;
-  ihdr[12] = 0;
-
-  const compressed = zlib.deflateSync(raw, { level: 9 });
-  return Buffer.concat([
-    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
-    pngChunk('IHDR', ihdr),
-    pngChunk('IDAT', compressed),
-    pngChunk('IEND', Buffer.alloc(0)),
-  ]);
+  return variant;
 }
 
-function smoothstep(edge0, edge1, x) {
-  const t = Math.max(0, Math.min(1, (x - edge0) / (edge1 - edge0)));
-  return t * t * (3 - 2 * t);
-}
-
-function roundedBoxSdf(px, py, bx, by, r) {
-  const qx = Math.abs(px) - bx + r;
-  const qy = Math.abs(py) - by + r;
-  return (
-    Math.hypot(Math.max(qx, 0), Math.max(qy, 0)) +
-    Math.min(Math.max(qx, qy), 0) -
-    r
-  );
-}
-
-/**
- * Renders a crisp 512x512 RGBA OpcOrbit brand icon matching public/mark.svg
- * (deep indigo rounded squircle + orbital ring + teal tilted orbit + center node + satellite).
- */
-function renderBrandPng(size = 512) {
-  const rgba = Buffer.alloc(size * size * 4);
-  const half = size / 2;
-  const scale = size / 180;
-  const theta = (28 * Math.PI) / 180;
-  const cosT = Math.cos(theta);
-  const sinT = Math.sin(theta);
-
-  const blend = (dst, sr, sg, sb, sa) => {
-    const a = sa;
-    const da = dst[3] / 255;
-    const outA = a + da * (1 - a);
-    if (outA <= 1e-6) return;
-    dst[0] = Math.round((sr * a + dst[0] * da * (1 - a)) / outA);
-    dst[1] = Math.round((sg * a + dst[1] * da * (1 - a)) / outA);
-    dst[2] = Math.round((sb * a + dst[2] * da * (1 - a)) / outA);
-    dst[3] = Math.round(outA * 255);
-  };
-
-  for (let y = 0; y < size; y++) {
-    for (let x = 0; x < size; x++) {
-      const px = (x + 0.5 - half) / scale;
-      const py = (y + 0.5 - half) / scale;
-      const pixel = [0, 0, 0, 0];
-
-      // Background rounded tile: 164x164 rx=40 (#1C254A)
-      const bgDist = roundedBoxSdf(px, py, 82, 82, 40);
-      const bgAlpha = 1 - smoothstep(-0.6, 0.6, bgDist);
-      if (bgAlpha > 0) {
-        blend(pixel, 0x1c, 0x25, 0x4a, bgAlpha);
-      }
-
-      // Main ring: r=52 stroke=11 (#A6B6FF)
-      const distCenter = Math.hypot(px, py);
-      const ringDist = Math.abs(distCenter - 52) - 5.5;
-      const ringAlpha = (1 - smoothstep(-0.6, 0.6, ringDist)) * bgAlpha;
-      if (ringAlpha > 0) {
-        blend(pixel, 0xa6, 0xb6, 0xff, ringAlpha);
-      }
-
-      // Tilted orbital ellipse: rx=68, ry=28, rotated -28deg, stroke=8 (#71B9B7)
-      const ex = px * cosT - py * sinT;
-      const ey = px * sinT + py * cosT;
-      const norm = Math.hypot(ex / 68, ey / 28);
-      const grad = Math.hypot(ex / (68 * 68), ey / (28 * 28)) || 1e-6;
-      const ellipseDist = Math.abs(norm - 1) / grad - 4.0;
-      const orbitAlpha = (1 - smoothstep(-0.6, 0.6, ellipseDist)) * bgAlpha;
-      if (orbitAlpha > 0) {
-        blend(pixel, 0x71, 0xb9, 0xb7, orbitAlpha);
-      }
-
-      // Center core: r=16 (#FFFFFF)
-      const coreDist = distCenter - 16;
-      const coreAlpha = (1 - smoothstep(-0.6, 0.6, coreDist)) * bgAlpha;
-      if (coreAlpha > 0) {
-        blend(pixel, 0xff, 0xff, 0xff, coreAlpha);
-      }
-
-      // Satellite node at (143 - 90 = 53, 61 - 90 = -29), r=9 (#FFFFFF)
-      const satDist = Math.hypot(px - 53, py + 29) - 9;
-      const satAlpha = (1 - smoothstep(-0.6, 0.6, satDist)) * bgAlpha;
-      if (satAlpha > 0) {
-        blend(pixel, 0xff, 0xff, 0xff, satAlpha);
-      }
-
-      const idx = (y * size + x) * 4;
-      rgba[idx] = pixel[0];
-      rgba[idx + 1] = pixel[1];
-      rgba[idx + 2] = pixel[2];
-      rgba[idx + 3] = pixel[3];
-    }
+function verifyIcon(filePath, fileName) {
+  const bytes = fs.readFileSync(filePath);
+  if (bytes.length <= 200) throw new Error(`Icon ${fileName} too small (${bytes.length} B)`);
+  if (fileName.endsWith('.png') && !bytes.subarray(0, 8).equals(PNG_MAGIC)) {
+    throw new Error(`Invalid PNG header for ${fileName}`);
   }
+  if (fileName.endsWith('.icns') && !bytes.subarray(0, 4).equals(ICNS_MAGIC)) {
+    throw new Error(`Invalid ICNS header for ${fileName}`);
+  }
+  if (fileName.endsWith('.ico') && !bytes.subarray(0, 4).equals(ICO_MAGIC)) {
+    throw new Error(`Invalid ICO header for ${fileName}`);
+  }
+}
 
-  return encodeRgbaPng(size, size, rgba);
+const variant = parseVariant(process.argv.slice(2));
+const { file: masterFile, sha256: expectedSha } = MASTER_VARIANTS[variant];
+const masterSvgPath = path.join(mastersDir, masterFile);
+if (!fs.existsSync(masterSvgPath)) throw new Error(`Master SVG missing: ${masterSvgPath}`);
+const actualSha = crypto.createHash('sha256').update(fs.readFileSync(masterSvgPath)).digest('hex');
+if (actualSha !== expectedSha) {
+  throw new Error(`Master SVG SHA-256 mismatch for ${masterFile}: ${actualSha} !== ${expectedSha}`);
+}
+if (!fs.existsSync(tauriCliJs)) {
+  throw new Error(`Tauri CLI not found at ${tauriCliJs}; install desktop dependencies first`);
 }
 
 fs.mkdirSync(iconsDir, { recursive: true });
-
-if (!fs.existsSync(tauriBin)) {
-  throw new Error(
-    `Tauri CLI not found at ${tauriBin}; run corepack pnpm@10.33.3 install first`,
-  );
-}
-
-const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'opcorbit-icons-'));
+const tmpOutDir = fs.mkdtempSync(path.join(os.tmpdir(), 'opcorbit-e4-icons-'));
 try {
-  const sourcePng = path.join(tmpDir, 'source.png');
-  const outDir = path.join(tmpDir, 'out');
-  fs.mkdirSync(outDir, { recursive: true });
-  fs.writeFileSync(sourcePng, renderBrandPng(512));
-
-  execFileSync(tauriBin, ['icon', sourcePng, '-o', outDir], { stdio: 'ignore' });
-
+  execFileSync(process.execPath, [tauriCliJs, 'icon', masterSvgPath, '-o', tmpOutDir], {
+    cwd: desktopDir,
+    stdio: 'pipe',
+  });
   for (const file of REQUIRED_ICONS) {
-    const src = path.join(outDir, file);
-    if (!fs.existsSync(src)) {
-      throw new Error(`Expected Tauri icon generator output missing: ${file}`);
-    }
+    const src = path.join(tmpOutDir, file);
+    if (!fs.existsSync(src)) throw new Error(`Missing Tauri icon output: ${file}`);
     fs.copyFileSync(src, path.join(iconsDir, file));
   }
-
-  // Remove any unused extra PNGs left over from previous builds so icons/ stays minimal
   for (const entry of fs.readdirSync(iconsDir)) {
-    if (!REQUIRED_ICONS.includes(entry)) {
-      fs.rmSync(path.join(iconsDir, entry), { force: true });
+    if (!PRESERVED_ENTRIES.has(entry)) {
+      fs.rmSync(path.join(iconsDir, entry), { recursive: true, force: true });
     }
   }
-
-  console.log(
-    `Generated minimal OpcOrbit Tauri icons (${REQUIRED_ICONS.join(', ')}) in ${iconsDir}`,
-  );
+  for (const file of REQUIRED_ICONS) verifyIcon(path.join(iconsDir, file), file);
+  console.log(`Generated OpcOrbit E4 (${variant}) icons (${REQUIRED_ICONS.join(', ')})`);
 } finally {
-  fs.rmSync(tmpDir, { recursive: true, force: true });
+  fs.rmSync(tmpOutDir, { recursive: true, force: true });
 }
