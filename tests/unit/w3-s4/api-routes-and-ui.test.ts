@@ -435,7 +435,7 @@ describe('Wave 3 Slot 4 — Authenticated /api/v1/{annotations,engineering-revie
           projectId: 'proj_synth_pilot_a',
           title: '含 GitHub Token 证据',
           workspaceId: 'ws_alpha',
-          repoSlug: 'opcorbit/opcorbit-harness',
+          repoSlug: 'zanehu-ai/opcorbit-harness',
           branchName: 'feat/x',
           commitSha: 'abcdef1',
           stage: 'modified',

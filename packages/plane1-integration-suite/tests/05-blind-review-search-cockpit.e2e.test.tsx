@@ -20,7 +20,7 @@ describe('Scenario 5 · W1-F × W1-E: Multi-Model Blind Review sha8 Lock + Cross
     const mismatchRun = engine.createRun({
       id: 'run_blind_mismatch',
       rootBotId: 'bot_coordinator',
-      repoSlug: 'opcorbit/opcorbit-harness',
+      repoSlug: 'zanehu-ai/opcorbit-harness',
       title: 'Wave 1 跨包安全盲审（错配拦截）',
       policyEpoch: 2,
       blindReviewRequired: true,
@@ -133,7 +133,7 @@ describe('Scenario 5 · W1-F × W1-E: Multi-Model Blind Review sha8 Lock + Cross
     const okRun = engine.createRun({
       id: 'run_blind_consistent',
       rootBotId: 'bot_coordinator',
-      repoSlug: 'opcorbit/opcorbit-harness',
+      repoSlug: 'zanehu-ai/opcorbit-harness',
       title: 'Wave 1 跨包安全盲审（全席一致）',
       policyEpoch: 3,
       blindReviewRequired: true,
@@ -195,7 +195,7 @@ describe('Scenario 5 · W1-F × W1-E: Multi-Model Blind Review sha8 Lock + Cross
         runId: okRun.id,
         taskId: okSeat1.id,
         botId: 'worker_agy',
-        repoSlug: 'opcorbit/opcorbit-harness',
+        repoSlug: 'zanehu-ai/opcorbit-harness',
         role: 'assistant',
         content: '完成 R4-01 物理隔离与 C01 进程组核验，dossierSha8 f00dbabe 一致。',
         toolTrace: [
@@ -227,7 +227,7 @@ describe('Scenario 5 · W1-F × W1-E: Multi-Model Blind Review sha8 Lock + Cross
         runId: okRun.id,
         taskId: okSeat3.id,
         botId: 'worker_grok',
-        repoSlug: 'opcorbit/opcorbit-harness',
+        repoSlug: 'zanehu-ai/opcorbit-harness',
         role: 'assistant',
         content: 'Grok 4.7 仅白名单放行核验通过，零第三方模型派发。',
         toolTrace: [],
@@ -250,7 +250,7 @@ describe('Scenario 5 · W1-F × W1-E: Multi-Model Blind Review sha8 Lock + Cross
     // Mixed CJK + English query + dimension filters
     const searchRes = searchService.search({
       query: '物理隔离 f00dbabe',
-      repoSlug: 'opcorbit/opcorbit-harness',
+      repoSlug: 'zanehu-ai/opcorbit-harness',
       botId: 'worker_agy',
       hasToolTrace: true,
       hasScreenshots: true,

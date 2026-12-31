@@ -1,11 +1,11 @@
 # Execution Plans (`docs/PLANS.md`)
 
-> Unified execution roadmap for `opcorbit/opcorbit-harness` (`v0.11` 102 mainnet US × `v1.10 RC8 bf35166e` + Round 2 Patch-1/2 + UI/UX V6 Quiet v4). Machine-verifiable per-story status lives in `docs/feature-list.json`.
+> Unified execution roadmap for `zanehu-ai/opcorbit-harness` (`v0.11` 102 mainnet US × `v1.10 RC8 bf35166e` + Round 2 Patch-1/2 + UI/UX V6 Quiet v4). Machine-verifiable per-story status lives in `docs/feature-list.json`.
 
 ## 1. Vertical Delivery Stages (Stage 1 → Stage 3)
 
 ### Stage 1 · Foundation + First Vertical Slice (`M0 → M1` · Batches `G0, F0, A1, R0, F1, K0`)
-- **`G0` (M0a · Completed/Absorbed)**: Canonical repository `opcorbit/opcorbit-harness@02742701` bootstrapped with `gitleaks = 0`; Role `J` provisions PG 18 (`scram-sha-256`) and multi-machine `Node 24 + pnpm@10.33.3` on `~/workspace/opcorbit/opcorbit-harness`.
+- **`G0` (M0a · Completed/Absorbed)**: Canonical repository `zanehu-ai/opcorbit-harness@02742701` bootstrapped with `gitleaks = 0`; Role `J` provisions PG 18 (`scram-sha-256`) and multi-machine `Node 24 + pnpm@10.33.3` on `~/workspace/zanehu-ai/opcorbit-harness`.
 - **`F0` (M0b · Current Freeze)**:
   - Flat zero-overlap directory cutover (remove empty `apps/` and `packages/`).
   - Role `I` freezes `docs/M0-SPEC.md`, `docs/feature-list.json` (102 mainnet US + 41+1 roles), `docs/ui-v6-open-interactions.md` (36 V6 items), `contracts/` (F0 + R0 pre-frozen + `Executor.run` IPC + RC8 stats), `db/` (Drizzle 0.45 schema, dual `app`/`ctrl` pools, `0000_f0_init.sql`), `fixtures/v1/` (synthetic dual-opportunity A/B), Quiet v4 tokens + `client-runtime` + `X3` V6 4-pane/mobile shell (`US-001, US-004`), and `tests/contracts/`.

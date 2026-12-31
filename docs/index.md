@@ -1,6 +1,6 @@
 # Documentation Index (`docs/index.md`)
 
-> Single table of contents for `opcorbit/opcorbit-harness`. Agents should navigate from here instead of blindly scanning the tree.
+> Single table of contents for `zanehu-ai/opcorbit-harness`. Agents should navigate from here instead of blindly scanning the tree.
 
 ## Core System of Record (F0 Frozen)
 - [M0-SPEC.md](./M0-SPEC.md) — Authoritative M0 specification: 102 mainnet US scope, BYOS Internal Self-Use First Mode mandate, all 8 RC8 upgrades + Round 2 Patch-1/Patch-2 + 6 P2s, and external reuse license boundaries.

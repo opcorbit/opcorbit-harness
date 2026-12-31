@@ -2,7 +2,7 @@
 
 > **Owner**: Role `J` (Environment & Local Infrastructure)  
 > **Host**: `macos-host` (Apple Silicon `arm64`, macOS)  
-> **Baseline**: `opcorbit/opcorbit-harness` Architecture v1.10 RC8 (`G01` / `C01` compliance)
+> **Baseline**: `zanehu-ai/opcorbit-harness` Architecture v1.10 RC8 (`G01` / `C01` compliance)
 
 ---
 

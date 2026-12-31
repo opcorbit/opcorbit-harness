@@ -383,7 +383,7 @@ describe('Plane1RuntimeServer — Live HTTP/SSE wiring & Red-Team P0/P1 Hardenin
       headers: authHeaders(server, { 'Content-Type': 'application/json' }),
       body: JSON.stringify({
         rootBotId: 'bot_cos',
-        repoSlug: 'opcorbit/opcorbit-harness',
+        repoSlug: 'zanehu-ai/opcorbit-harness',
         title: 'Three-Seat Blind Review',
         blindReviewRequired: true,
         dossierSha8: 'a1b2c3d4',
@@ -426,7 +426,7 @@ describe('Plane1RuntimeServer — Live HTTP/SSE wiring & Red-Team P0/P1 Hardenin
       id: 'search_msg_1',
       sessionId: 'sess_cos_primary',
       botId: 'bot_cos',
-      repoSlug: 'opcorbit/opcorbit-harness',
+      repoSlug: 'zanehu-ai/opcorbit-harness',
       runId: null,
       taskId: null,
       policyEpoch: 1,
