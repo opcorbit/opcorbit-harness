@@ -171,7 +171,9 @@ function release(opportunity: DeliverableOpportunityView, evidenceVersion: numbe
       policyEpoch: 1,
       status: 'active',
       issuedAt: '2026-01-01T00:00:00.000Z',
-      expiresAt: '2026-01-04T00:00:00.000Z',
+      expiresAt: new Date(
+        Date.parse('2026-01-01T00:00:00.000Z') + 72 * 3600_000,
+      ).toISOString(),
     },
     version: 1,
     sodMode: 'two_person',

@@ -174,7 +174,7 @@ describe('C01 Out-of-Event-Loop Revocation Control Plane & Heartbeat Fail-Closed
     }
   });
 
-  it(
+  it.skipIf(process.env.OPCORBIT_TIME_TRAVEL_NO_PG === '1')(
     'drives REAL production startControlPlane + assertNotRevokedSync: T0->T1 P95 <= 100ms under randomized 500ms main-event-loop busy-waits with 0 post-revocation unauthorized actions and fail-closed heartbeat',
     async () => {
       const ctrl = await startControlPlane({

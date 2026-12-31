@@ -17,8 +17,11 @@ import { Ip01DetachSessionManager, SqliteIp01DetachStore } from '../src/ip01-det
 import { RemoteRunnerServer } from '../../plane1-remote-and-push/src/runner/server.js';
 import { RemoteRunnerCoordinator } from '../../plane1-remote-and-push/src/runner/coordinator.js';
 
-const pgUrl = process.env.IP01_TEST_DATABASE_URL;
-if (process.env.CI && !pgUrl) throw new Error('IP01_TEST_DATABASE_URL is required in CI');
+const noPgTimeTravel = process.env.OPCORBIT_TIME_TRAVEL_NO_PG === '1';
+const pgUrl = noPgTimeTravel ? undefined : process.env.IP01_TEST_DATABASE_URL;
+if (process.env.CI && !pgUrl && !noPgTimeTravel) {
+  throw new Error('IP01_TEST_DATABASE_URL is required in CI');
+}
 
 describe.skipIf(!pgUrl)('IP01 · HTTP, durable work and two-store report recovery', () => {
   const schema = 'ip01_http_' + randomUUID().replaceAll('-', '');

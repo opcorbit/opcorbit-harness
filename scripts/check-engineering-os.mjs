@@ -1,6 +1,7 @@
 import { lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync, statSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import ts from 'typescript';
 
 const coreDocs = [
   ['BETS.md', ''],
@@ -34,6 +35,20 @@ const leakPatterns = [
   [/\/(?:Users|home)\/[A-Za-z0-9._-]+\/|[A-Z]:\\{1,2}Users\\{1,2}/i, 'Local absolute path'],
   [/(?<![A-Za-z0-9_])(?:sk-|ghp_|xoxb-)|BEGIN[ \t]+PRIVATE[ \t]+KEY/, 'Private credential prefix'],
 ];
+const clockIgnoredDirs = new Set(['node_modules', '.next', 'dist', 'coverage', '.git']);
+const clockCodeExts = new Set(['.ts', '.tsx', '.js', '.mjs', '.cjs']);
+const clockScanExts = new Set([...clockCodeExts, '.json']);
+const expiryFieldNames = new Set([
+  'expiresAt',
+  'grantExpiresAt',
+  'expires_at',
+  'grant_expires_at',
+  'leaseExpiresAt',
+  'lease_expires_at',
+  'validUntil',
+  'valid_until',
+]);
+const isoDateLiteralRegex = /^(\d{4})-\d{2}-\d{2}(?:[T ][\d:.+-Z]+)?$/;
 
 function physicalLines(content) {
   const lines = content.replace(/^\uFEFF/, '').split(/\r\n|\n|\r/);
@@ -291,6 +306,1034 @@ function checkLeaks(root, privateIdentifiers) {
   return report('public-repo-leaks', `Scanned ${files} file(s) and symbolic link(s)`, violations);
 }
 
+function scriptKindForExt(ext) {
+  switch (ext) {
+    case '.tsx':
+      return ts.ScriptKind.TSX;
+    case '.ts':
+      return ts.ScriptKind.TS;
+    default:
+      return ts.ScriptKind.JS;
+  }
+}
+
+function unwrapExpression(expr) {
+  let current = expr;
+  while (
+    ts.isParenthesizedExpression(current) ||
+    ts.isAsExpression(current) ||
+    ts.isSatisfiesExpression(current) ||
+    ts.isNonNullExpression(current) ||
+    ts.isTypeAssertionExpression(current)
+  ) {
+    current = current.expression;
+  }
+  return current;
+}
+
+function matchIsoStringNode(node) {
+  if (!ts.isStringLiteral(node) && !ts.isNoSubstitutionTemplateLiteral(node)) {
+    return null;
+  }
+  const match = isoDateLiteralRegex.exec(node.text.trim());
+  if (!match) return null;
+  return { literal: node.text, year: Number(match[1]) };
+}
+
+function extractHardcodedIsoLiteral(expr) {
+  const e = unwrapExpression(expr);
+  const direct = matchIsoStringNode(e);
+  if (direct) return direct;
+
+  // `new Date('2026-12-31T00:00:00.000Z')`
+  if (
+    ts.isNewExpression(e) &&
+    ts.isIdentifier(e.expression) &&
+    e.expression.text === 'Date' &&
+    e.arguments?.length === 1
+  ) {
+    return matchIsoStringNode(unwrapExpression(e.arguments[0]));
+  }
+
+  // `Date.parse('2026-12-31T00:00:00.000Z')`
+  if (
+    ts.isCallExpression(e) &&
+    ts.isPropertyAccessExpression(e.expression) &&
+    ts.isIdentifier(e.expression.expression) &&
+    e.expression.expression.text === 'Date' &&
+    e.expression.name.text === 'parse' &&
+    e.arguments.length === 1
+  ) {
+    return matchIsoStringNode(unwrapExpression(e.arguments[0]));
+  }
+
+  // `new Date('2026-12-31T00:00:00.000Z').toISOString()` / `.getTime()` / `.valueOf()`
+  if (
+    ts.isCallExpression(e) &&
+    ts.isPropertyAccessExpression(e.expression) &&
+    (e.expression.name.text === 'toISOString' ||
+      e.expression.name.text === 'getTime' ||
+      e.expression.name.text === 'valueOf') &&
+    e.arguments.length === 0
+  ) {
+    return extractHardcodedIsoLiteral(e.expression.expression);
+  }
+
+  return null;
+}
+
+function propertyNameText(nameNode) {
+  if (ts.isIdentifier(nameNode) || ts.isStringLiteral(nameNode) || ts.isNoSubstitutionTemplateLiteral(nameNode)) {
+    return nameNode.text;
+  }
+  return null;
+}
+
+function assignmentTargetField(leftNode) {
+  const left = unwrapExpression(leftNode);
+  if (ts.isIdentifier(left)) return left.text;
+  if (ts.isPropertyAccessExpression(left)) return left.name.text;
+  if (ts.isElementAccessExpression(left) && left.argumentExpression) {
+    const arg = unwrapExpression(left.argumentExpression);
+    if (ts.isStringLiteral(arg) || ts.isNoSubstitutionTemplateLiteral(arg)) {
+      return arg.text;
+    }
+  }
+  return null;
+}
+
+function rootCalleeName(expr) {
+  let current = unwrapExpression(expr);
+  while (ts.isCallExpression(current) || ts.isPropertyAccessExpression(current)) {
+    if (ts.isCallExpression(current)) {
+      current = unwrapExpression(current.expression);
+    } else {
+      current = unwrapExpression(current.expression);
+    }
+  }
+  return ts.isIdentifier(current) ? current.text : null;
+}
+
+function classifyClockCall(callExpr) {
+  const callee = unwrapExpression(callExpr.expression);
+  if (!ts.isPropertyAccessExpression(callee)) return null;
+  const method = callee.name.text;
+  const root = rootCalleeName(callee.expression);
+  if (root !== 'vi' && root !== 'jest') return null;
+
+  if (method === 'useFakeTimers') {
+    let fakesDate = true;
+    let pinsNow = false;
+    const firstArg = callExpr.arguments[0] ? unwrapExpression(callExpr.arguments[0]) : null;
+    if (firstArg && ts.isObjectLiteralExpression(firstArg)) {
+      for (const prop of firstArg.properties) {
+        if (!ts.isPropertyAssignment(prop) && !ts.isShorthandPropertyAssignment(prop)) {
+          continue;
+        }
+        const propName = propertyNameText(prop.name);
+        if (propName === 'now') {
+          pinsNow = true;
+        } else if (propName === 'toFake' && ts.isPropertyAssignment(prop)) {
+          const val = unwrapExpression(prop.initializer);
+          if (ts.isArrayLiteralExpression(val)) {
+            let hasSpread = false;
+            let includesDate = false;
+            for (const elem of val.elements) {
+              if (ts.isSpreadElement(elem)) {
+                hasSpread = true;
+              } else {
+                const unwrapped = unwrapExpression(elem);
+                if (
+                  (ts.isStringLiteral(unwrapped) || ts.isNoSubstitutionTemplateLiteral(unwrapped)) &&
+                  unwrapped.text === 'Date'
+                ) {
+                  includesDate = true;
+                }
+              }
+            }
+            if (!hasSpread && !includesDate) {
+              fakesDate = false;
+            }
+          }
+        }
+      }
+    }
+    return { kind: 'useFakeTimers', fakesDate, pinsNow: fakesDate && pinsNow };
+  }
+  if (method === 'setSystemTime') {
+    return { kind: 'setSystemTime' };
+  }
+  if (method === 'useRealTimers') {
+    return { kind: 'useRealTimers' };
+  }
+  return null;
+}
+
+function cloneClockState(state) {
+  return state ? { fakeTimers: state.fakeTimers, systemTime: state.systemTime } : null;
+}
+
+function joinClockStates(states) {
+  const reachable = states.filter((s) => s !== null && s !== undefined);
+  if (reachable.length === 0) {
+    return null;
+  }
+  return {
+    fakeTimers: reachable.every((s) => s.fakeTimers),
+    systemTime: reachable.every((s) => s.systemTime),
+  };
+}
+
+function sameClockState(a, b) {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return a.fakeTimers === b.fakeTimers && a.systemTime === b.systemTime;
+}
+
+function assignClockState(target, next) {
+  target.fakeTimers = next.fakeTimers;
+  target.systemTime = next.systemTime;
+}
+
+function mergeLabeledStateMaps(a, b) {
+  if (!a && !b) return null;
+  const out = new Map();
+  if (a) {
+    for (const [k, v] of a.entries()) {
+      out.set(k, cloneClockState(v));
+    }
+  }
+  if (b) {
+    for (const [k, v] of b.entries()) {
+      if (out.has(k)) {
+        out.set(k, joinClockStates([out.get(k), v]));
+      } else {
+        out.set(k, cloneClockState(v));
+      }
+    }
+  }
+  return out.size > 0 ? out : null;
+}
+
+function emptyFlow(normal = null) {
+  return {
+    normal: cloneClockState(normal),
+    breakOut: null,
+    continueOut: null,
+    returnOut: null,
+    throwOut: null,
+    labeledBreaks: null,
+    labeledContinues: null,
+  };
+}
+
+function allLabeledStates(map) {
+  return map ? [...map.values()] : [];
+}
+
+function isFunctionLikeNode(node) {
+  return (
+    ts.isFunctionDeclaration(node) ||
+    ts.isFunctionExpression(node) ||
+    ts.isArrowFunction(node) ||
+    ts.isMethodDeclaration(node) ||
+    ts.isGetAccessorDeclaration(node) ||
+    ts.isSetAccessorDeclaration(node)
+  );
+}
+
+function scanCodeAstForClockViolations(relFile, raw, ext, violations) {
+  const sourceFile = ts.createSourceFile(
+    relFile,
+    raw,
+    ts.ScriptTarget.Latest,
+    true,
+    scriptKindForExt(ext),
+  );
+
+  function recordIfViolation(field, valueExpr, state, record) {
+    if (!record || !state) return;
+    if (!field || !expiryFieldNames.has(field)) return;
+    if (state.fakeTimers && state.systemTime) return;
+    const hardcoded = extractHardcodedIsoLiteral(valueExpr);
+    if (!hardcoded || hardcoded.year <= 2020) return;
+    const { line } = sourceFile.getLineAndCharacterOfPosition(valueExpr.getStart(sourceFile));
+    violations.push(
+      issue(
+        relFile,
+        line + 1,
+        `Hardcoded ISO expiry/lease literal on "${field}" without active frozen clock; use a relative offset, vi.useFakeTimers()+setSystemTime() in scope, or <=2020 expired sentinel`,
+      ),
+    );
+  }
+
+  function applyStateFromCall(callExpr, state, throwSink) {
+    const effect = classifyClockCall(callExpr);
+    if (!effect) return;
+    if (effect.kind === 'useFakeTimers') {
+      if (effect.fakesDate) {
+        state.fakeTimers = true;
+        if (effect.pinsNow) state.systemTime = true;
+      }
+    } else if (effect.kind === 'setSystemTime') {
+      state.systemTime = true;
+    } else if (effect.kind === 'useRealTimers') {
+      state.fakeTimers = false;
+      state.systemTime = false;
+      if (throwSink) {
+        throwSink.state = joinClockStates([throwSink.state, state]);
+      }
+    }
+  }
+
+  function walkExpression(node, state, throwSink, suiteCtx, hookEntryState, record, checkedHooks) {
+    if (!node || !state) return;
+
+    if (isFunctionLikeNode(node)) {
+      analyzeFunctionBody(node, cloneClockState(state), hookEntryState, record);
+      return;
+    }
+
+    if (ts.isPropertyAssignment(node)) {
+      const field = propertyNameText(node.name);
+      recordIfViolation(field, node.initializer, state, record);
+      walkExpression(node.initializer, state, throwSink, suiteCtx, hookEntryState, record, checkedHooks);
+      return;
+    }
+
+    if (ts.isVariableDeclaration(node)) {
+      const field = ts.isIdentifier(node.name) ? node.name.text : null;
+      if (node.initializer) {
+        recordIfViolation(field, node.initializer, state, record);
+        walkExpression(node.initializer, state, throwSink, suiteCtx, hookEntryState, record, checkedHooks);
+      }
+      return;
+    }
+
+    if (ts.isBinaryExpression(node)) {
+      const op = node.operatorToken.kind;
+      if (op === ts.SyntaxKind.EqualsToken) {
+        const field = assignmentTargetField(node.left);
+        recordIfViolation(field, node.right, state, record);
+        walkExpression(node.left, state, throwSink, suiteCtx, hookEntryState, record, checkedHooks);
+        walkExpression(node.right, state, throwSink, suiteCtx, hookEntryState, record, checkedHooks);
+        return;
+      }
+      if (
+        op === ts.SyntaxKind.AmpersandAmpersandToken ||
+        op === ts.SyntaxKind.BarBarToken ||
+        op === ts.SyntaxKind.QuestionQuestionToken
+      ) {
+        walkExpression(node.left, state, throwSink, suiteCtx, hookEntryState, record, checkedHooks);
+        if (throwSink) {
+          throwSink.state = joinClockStates([throwSink.state, state]);
+        }
+        const rightState = cloneClockState(state);
+        walkExpression(node.right, rightState, throwSink, suiteCtx, hookEntryState, record, checkedHooks);
+        assignClockState(state, joinClockStates([state, rightState]));
+        return;
+      }
+    }
+
+    if (ts.isConditionalExpression(node)) {
+      walkExpression(node.condition, state, throwSink, suiteCtx, hookEntryState, record, checkedHooks);
+      if (throwSink) {
+        throwSink.state = joinClockStates([throwSink.state, state]);
+      }
+      const whenTrueState = cloneClockState(state);
+      const whenFalseState = cloneClockState(state);
+      walkExpression(node.whenTrue, whenTrueState, throwSink, suiteCtx, hookEntryState, record, checkedHooks);
+      walkExpression(node.whenFalse, whenFalseState, throwSink, suiteCtx, hookEntryState, record, checkedHooks);
+      assignClockState(state, joinClockStates([whenTrueState, whenFalseState]));
+      return;
+    }
+
+    if (ts.isCallExpression(node)) {
+      // Evaluate callee first so chained `vi.useFakeTimers().setSystemTime(...)` applies in order.
+      walkExpression(node.expression, state, throwSink, suiteCtx, hookEntryState, record, checkedHooks);
+      const calleeRoot = rootCalleeName(node.expression);
+      const isDescribe = calleeRoot === 'describe';
+      const isItOrTest = calleeRoot === 'it' || calleeRoot === 'test';
+      const isBeforeHook = calleeRoot === 'beforeEach' || calleeRoot === 'beforeAll';
+      const isAfterHook = calleeRoot === 'afterEach' || calleeRoot === 'afterAll';
+
+      for (const arg of node.arguments) {
+        if (isFunctionLikeNode(arg) && (isDescribe || isItOrTest || isBeforeHook || isAfterHook)) {
+          if (isDescribe) {
+            const parentCtx = suiteCtx ?? {
+              beforeAllState: { fakeTimers: false, systemTime: false },
+              beforeEachFns: [],
+              testEntryState: cloneClockState(hookEntryState),
+            };
+            analyzeSuiteCallback(arg, parentCtx, record);
+          } else if (isItOrTest) {
+            const entry = suiteCtx ? suiteCtx.testEntryState : hookEntryState;
+            analyzeFunctionBody(arg, cloneClockState(entry), entry, record);
+          } else if (isBeforeHook) {
+            if (!checkedHooks?.has(arg)) {
+              const entry = suiteCtx ? suiteCtx.testEntryState : hookEntryState;
+              analyzeFunctionBody(arg, cloneClockState(entry), entry, record);
+            }
+          } else if (isAfterHook) {
+            const unfrozen = { fakeTimers: false, systemTime: false };
+            analyzeFunctionBody(arg, unfrozen, unfrozen, record);
+          }
+        } else {
+          walkExpression(arg, state, throwSink, suiteCtx, hookEntryState, record, checkedHooks);
+        }
+      }
+
+      if (throwSink) {
+        throwSink.state = joinClockStates([throwSink.state, state]);
+      }
+      applyStateFromCall(node, state, throwSink);
+      return;
+    }
+
+    ts.forEachChild(node, (child) =>
+      walkExpression(child, state, throwSink, suiteCtx, hookEntryState, record, checkedHooks),
+    );
+  }
+
+  function analyzeFunctionBody(fnNode, localState, hookEntryState, record) {
+    if (!fnNode.body) return emptyFlow(localState);
+    if (ts.isBlock(fnNode.body)) {
+      return analyzeStatements(fnNode.body.statements, localState, null, hookEntryState, record, null);
+    }
+    const state = cloneClockState(localState);
+    const throwSink = { state: cloneClockState(state) };
+    walkExpression(fnNode.body, state, throwSink, null, hookEntryState, record, null);
+    return { ...emptyFlow(state), throwOut: throwSink.state };
+  }
+
+  function analyzeLoopStatement(stmt, entryState, suiteCtx, hookEntryState, record, checkedHooks, loopLabel) {
+    const state = cloneClockState(entryState);
+    const throwSink = { state: cloneClockState(state) };
+
+    const consumeContinue = (flow) => {
+      let cont = flow.continueOut;
+      let nextLabeledContinues = flow.labeledContinues;
+      if (loopLabel && nextLabeledContinues?.has(loopLabel)) {
+        cont = joinClockStates([cont, nextLabeledContinues.get(loopLabel)]);
+        nextLabeledContinues = new Map(nextLabeledContinues);
+        nextLabeledContinues.delete(loopLabel);
+        if (nextLabeledContinues.size === 0) nextLabeledContinues = null;
+      }
+      return { cont, labeledContinues: nextLabeledContinues };
+    };
+
+    const consumeBreak = (flow) => {
+      let brk = flow.breakOut;
+      let nextLabeledBreaks = flow.labeledBreaks;
+      if (loopLabel && nextLabeledBreaks?.has(loopLabel)) {
+        brk = joinClockStates([brk, nextLabeledBreaks.get(loopLabel)]);
+        nextLabeledBreaks = new Map(nextLabeledBreaks);
+        nextLabeledBreaks.delete(loopLabel);
+        if (nextLabeledBreaks.size === 0) nextLabeledBreaks = null;
+      }
+      return { brk, labeledBreaks: nextLabeledBreaks };
+    };
+
+    if (ts.isDoStatement(stmt)) {
+      // Pass 1 (silent) to reach fixed-point iteration entry state across continue/back-edge.
+      const pass1 = analyzeStatement(stmt.statement, cloneClockState(state), suiteCtx, hookEntryState, false, checkedHooks);
+      const { cont: cont1 } = consumeContinue(pass1);
+      const back1 = joinClockStates([pass1.normal, cont1]);
+      let iterEntry = cloneClockState(state);
+      if (back1) {
+        const condState1 = cloneClockState(back1);
+        walkExpression(stmt.expression, condState1, null, suiteCtx, hookEntryState, false, checkedHooks);
+        iterEntry = joinClockStates([state, condState1]);
+      }
+
+      // Final pass (recording violations).
+      const bodyFlow = analyzeStatement(stmt.statement, cloneClockState(iterEntry), suiteCtx, hookEntryState, record, checkedHooks);
+      const { cont, labeledContinues } = consumeContinue(bodyFlow);
+      const { brk, labeledBreaks } = consumeBreak(bodyFlow);
+      const back = joinClockStates([bodyFlow.normal, cont]);
+      let afterCond = null;
+      if (back) {
+        afterCond = cloneClockState(back);
+        walkExpression(stmt.expression, afterCond, throwSink, suiteCtx, hookEntryState, record, checkedHooks);
+      }
+      return {
+        normal: joinClockStates([brk, afterCond]),
+        breakOut: null,
+        continueOut: null,
+        returnOut: bodyFlow.returnOut,
+        throwOut: joinClockStates([throwSink.state, bodyFlow.throwOut]),
+        labeledBreaks,
+        labeledContinues,
+      };
+    }
+
+    // One-time loop setup (`for` initializer, `for-of`/`for-in` iterable expression).
+    if (ts.isForStatement(stmt) && stmt.initializer) {
+      walkExpression(stmt.initializer, state, throwSink, suiteCtx, hookEntryState, record, checkedHooks);
+    } else if (ts.isForOfStatement(stmt) || ts.isForInStatement(stmt)) {
+      walkExpression(stmt.expression, state, throwSink, suiteCtx, hookEntryState, record, checkedHooks);
+    }
+    const preLoop = cloneClockState(state);
+
+    const evalLoopHeader = (headState, rec, sink) => {
+      const s = cloneClockState(headState);
+      if (ts.isForStatement(stmt)) {
+        if (stmt.condition) {
+          walkExpression(stmt.condition, s, sink, suiteCtx, hookEntryState, rec, checkedHooks);
+        }
+      } else if (ts.isWhileStatement(stmt)) {
+        walkExpression(stmt.expression, s, sink, suiteCtx, hookEntryState, rec, checkedHooks);
+      } else if (ts.isForOfStatement(stmt) || ts.isForInStatement(stmt)) {
+        walkExpression(stmt.initializer, s, sink, suiteCtx, hookEntryState, rec, checkedHooks);
+      }
+      return s;
+    };
+
+    // Pass 1 (silent) to reach fixed-point iteration head state.
+    const bodyEntry1 = evalLoopHeader(preLoop, false, null);
+    const pass1 = analyzeStatement(stmt.statement, cloneClockState(bodyEntry1), suiteCtx, hookEntryState, false, checkedHooks);
+    const { cont: cont1 } = consumeContinue(pass1);
+    let back1 = joinClockStates([pass1.normal, cont1]);
+    if (back1 && ts.isForStatement(stmt) && stmt.incrementor) {
+      back1 = cloneClockState(back1);
+      walkExpression(stmt.incrementor, back1, null, suiteCtx, hookEntryState, false, checkedHooks);
+    }
+    const iterHead = joinClockStates([preLoop, back1]);
+
+    // Final pass (recording violations).
+    const bodyEntry = evalLoopHeader(iterHead, record, throwSink);
+    const bodyFlow = analyzeStatement(stmt.statement, cloneClockState(bodyEntry), suiteCtx, hookEntryState, record, checkedHooks);
+    const { cont, labeledContinues } = consumeContinue(bodyFlow);
+    const { brk, labeledBreaks } = consumeBreak(bodyFlow);
+    let back = joinClockStates([bodyFlow.normal, cont]);
+    if (back && ts.isForStatement(stmt) && stmt.incrementor) {
+      back = cloneClockState(back);
+      walkExpression(stmt.incrementor, back, throwSink, suiteCtx, hookEntryState, record, checkedHooks);
+    }
+
+    return {
+      normal: joinClockStates([bodyEntry, brk, back]),
+      breakOut: null,
+      continueOut: null,
+      returnOut: bodyFlow.returnOut,
+      throwOut: joinClockStates([throwSink.state, bodyFlow.throwOut]),
+      labeledBreaks,
+      labeledContinues,
+    };
+  }
+
+  function analyzeStatement(stmt, entryState, suiteCtx, hookEntryState, record, checkedHooks, activeLabel = null) {
+    if (ts.isFunctionDeclaration(stmt)) {
+      // Named helper functions inherit enclosing suite hook state, not sibling local freezes.
+      const helperEntry = suiteCtx ? suiteCtx.testEntryState : hookEntryState;
+      analyzeFunctionBody(stmt, cloneClockState(helperEntry), helperEntry, record);
+      return emptyFlow(entryState);
+    }
+
+    if (!entryState) {
+      return emptyFlow(null);
+    }
+
+    if (ts.isBlock(stmt)) {
+      return analyzeStatements(stmt.statements, entryState, suiteCtx, hookEntryState, record, checkedHooks);
+    }
+
+    if (ts.isLabeledStatement(stmt)) {
+      const labelName = stmt.label.text;
+      const inner = stmt.statement;
+      if (
+        ts.isForStatement(inner) ||
+        ts.isForOfStatement(inner) ||
+        ts.isForInStatement(inner) ||
+        ts.isWhileStatement(inner) ||
+        ts.isDoStatement(inner)
+      ) {
+        return analyzeLoopStatement(inner, entryState, suiteCtx, hookEntryState, record, checkedHooks, labelName);
+      }
+      const flow = analyzeStatement(inner, entryState, suiteCtx, hookEntryState, record, checkedHooks, labelName);
+      if (flow.labeledBreaks?.has(labelName)) {
+        const nextBreaks = new Map(flow.labeledBreaks);
+        const targetState = nextBreaks.get(labelName);
+        nextBreaks.delete(labelName);
+        return {
+          ...flow,
+          normal: joinClockStates([flow.normal, targetState]),
+          labeledBreaks: nextBreaks.size > 0 ? nextBreaks : null,
+        };
+      }
+      return flow;
+    }
+
+    if (ts.isReturnStatement(stmt)) {
+      const state = cloneClockState(entryState);
+      const throwSink = { state: cloneClockState(state) };
+      if (stmt.expression) {
+        walkExpression(stmt.expression, state, throwSink, suiteCtx, hookEntryState, record, checkedHooks);
+      }
+      return {
+        ...emptyFlow(null),
+        returnOut: state,
+        throwOut: throwSink.state,
+      };
+    }
+
+    if (ts.isThrowStatement(stmt)) {
+      const state = cloneClockState(entryState);
+      const throwSink = { state: cloneClockState(state) };
+      if (stmt.expression) {
+        walkExpression(stmt.expression, state, throwSink, suiteCtx, hookEntryState, record, checkedHooks);
+      }
+      return {
+        ...emptyFlow(null),
+        throwOut: joinClockStates([throwSink.state, state]),
+      };
+    }
+
+    if (ts.isBreakStatement(stmt)) {
+      const state = cloneClockState(entryState);
+      if (stmt.label) {
+        return {
+          ...emptyFlow(null),
+          labeledBreaks: new Map([[stmt.label.text, state]]),
+        };
+      }
+      return { ...emptyFlow(null), breakOut: state };
+    }
+
+    if (ts.isContinueStatement(stmt)) {
+      const state = cloneClockState(entryState);
+      if (stmt.label) {
+        return {
+          ...emptyFlow(null),
+          labeledContinues: new Map([[stmt.label.text, state]]),
+        };
+      }
+      return { ...emptyFlow(null), continueOut: state };
+    }
+
+    if (ts.isTryStatement(stmt)) {
+      const preTry = cloneClockState(entryState);
+      const tryFlow = analyzeStatements(
+        stmt.tryBlock.statements,
+        preTry,
+        suiteCtx,
+        hookEntryState,
+        record,
+        checkedHooks,
+      );
+      let merged = tryFlow;
+      if (stmt.catchClause) {
+        const catchEntry = joinClockStates([preTry, tryFlow.throwOut]);
+        const catchFlow = analyzeStatements(
+          stmt.catchClause.block.statements,
+          catchEntry,
+          suiteCtx,
+          hookEntryState,
+          record,
+          checkedHooks,
+        );
+        merged = {
+          normal: joinClockStates([tryFlow.normal, catchFlow.normal]),
+          breakOut: joinClockStates([tryFlow.breakOut, catchFlow.breakOut]),
+          continueOut: joinClockStates([tryFlow.continueOut, catchFlow.continueOut]),
+          returnOut: joinClockStates([tryFlow.returnOut, catchFlow.returnOut]),
+          throwOut: catchFlow.throwOut,
+          labeledBreaks: mergeLabeledStateMaps(tryFlow.labeledBreaks, catchFlow.labeledBreaks),
+          labeledContinues: mergeLabeledStateMaps(tryFlow.labeledContinues, catchFlow.labeledContinues),
+        };
+      }
+
+      if (stmt.finallyBlock) {
+        const conservativeEntry =
+          joinClockStates([
+            merged.normal,
+            merged.breakOut,
+            merged.continueOut,
+            merged.returnOut,
+            merged.throwOut,
+            ...allLabeledStates(merged.labeledBreaks),
+            ...allLabeledStates(merged.labeledContinues),
+          ]) ?? cloneClockState(preTry);
+        const finFlow = analyzeStatements(
+          stmt.finallyBlock.statements,
+          conservativeEntry,
+          suiteCtx,
+          hookEntryState,
+          record,
+          checkedHooks,
+        );
+
+        const applyFinally = (exitState) => {
+          if (!exitState) return null;
+          if (!finFlow.normal) return null;
+          if (sameClockState(exitState, conservativeEntry)) {
+            return cloneClockState(finFlow.normal);
+          }
+          const exact = analyzeStatements(
+            stmt.finallyBlock.statements,
+            exitState,
+            suiteCtx,
+            hookEntryState,
+            false,
+            checkedHooks,
+          );
+          return exact.normal;
+        };
+
+        const applyFinallyToMap = (map) => {
+          if (!map) return null;
+          const out = new Map();
+          for (const [k, v] of map.entries()) {
+            const next = applyFinally(v);
+            if (next) out.set(k, next);
+          }
+          return out.size > 0 ? out : null;
+        };
+
+        merged = {
+          normal: applyFinally(merged.normal),
+          breakOut: joinClockStates([applyFinally(merged.breakOut), finFlow.breakOut]),
+          continueOut: joinClockStates([applyFinally(merged.continueOut), finFlow.continueOut]),
+          returnOut: joinClockStates([applyFinally(merged.returnOut), finFlow.returnOut]),
+          throwOut: joinClockStates([applyFinally(merged.throwOut), finFlow.throwOut]),
+          labeledBreaks: mergeLabeledStateMaps(applyFinallyToMap(merged.labeledBreaks), finFlow.labeledBreaks),
+          labeledContinues: mergeLabeledStateMaps(applyFinallyToMap(merged.labeledContinues), finFlow.labeledContinues),
+        };
+      }
+
+      return merged;
+    }
+
+    if (ts.isIfStatement(stmt)) {
+      const condState = cloneClockState(entryState);
+      const throwSink = { state: cloneClockState(condState) };
+      walkExpression(stmt.expression, condState, throwSink, suiteCtx, hookEntryState, record, checkedHooks);
+      const thenFlow = analyzeStatement(
+        stmt.thenStatement,
+        cloneClockState(condState),
+        suiteCtx,
+        hookEntryState,
+        record,
+        checkedHooks,
+      );
+      const elseFlow = stmt.elseStatement
+        ? analyzeStatement(
+            stmt.elseStatement,
+            cloneClockState(condState),
+            suiteCtx,
+            hookEntryState,
+            record,
+            checkedHooks,
+          )
+        : emptyFlow(condState);
+      return {
+        normal: joinClockStates([thenFlow.normal, elseFlow.normal]),
+        breakOut: joinClockStates([thenFlow.breakOut, elseFlow.breakOut]),
+        continueOut: joinClockStates([thenFlow.continueOut, elseFlow.continueOut]),
+        returnOut: joinClockStates([thenFlow.returnOut, elseFlow.returnOut]),
+        throwOut: joinClockStates([throwSink.state, thenFlow.throwOut, elseFlow.throwOut]),
+        labeledBreaks: mergeLabeledStateMaps(thenFlow.labeledBreaks, elseFlow.labeledBreaks),
+        labeledContinues: mergeLabeledStateMaps(thenFlow.labeledContinues, elseFlow.labeledContinues),
+      };
+    }
+
+    if (ts.isSwitchStatement(stmt)) {
+      const discState = cloneClockState(entryState);
+      const throwSink = { state: cloneClockState(discState) };
+      walkExpression(stmt.expression, discState, throwSink, suiteCtx, hookEntryState, record, checkedHooks);
+      const switchEntry = cloneClockState(discState);
+
+      let fallthrough = null;
+      let hasDefault = false;
+      const breakStates = [];
+      const continueStates = [];
+      const returnStates = [];
+      const throwStates = [throwSink.state];
+      let labeledBreaks = null;
+      let labeledContinues = null;
+
+      for (const clause of stmt.caseBlock.clauses) {
+        if (ts.isDefaultClause(clause)) hasDefault = true;
+        if (ts.isCaseClause(clause)) {
+          walkExpression(clause.expression, cloneClockState(switchEntry), throwSink, suiteCtx, hookEntryState, record, checkedHooks);
+        }
+        const clauseEntry = joinClockStates([switchEntry, fallthrough]);
+        const clauseFlow = analyzeStatements(
+          clause.statements,
+          clauseEntry,
+          suiteCtx,
+          hookEntryState,
+          record,
+          checkedHooks,
+        );
+        if (clauseFlow.breakOut) breakStates.push(clauseFlow.breakOut);
+        if (clauseFlow.continueOut) continueStates.push(clauseFlow.continueOut);
+        if (clauseFlow.returnOut) returnStates.push(clauseFlow.returnOut);
+        if (clauseFlow.throwOut) throwStates.push(clauseFlow.throwOut);
+        labeledBreaks = mergeLabeledStateMaps(labeledBreaks, clauseFlow.labeledBreaks);
+        labeledContinues = mergeLabeledStateMaps(labeledContinues, clauseFlow.labeledContinues);
+        fallthrough = clauseFlow.normal;
+      }
+
+      const exitNormals = [...breakStates];
+      if (fallthrough) exitNormals.push(fallthrough);
+      if (!hasDefault) exitNormals.push(switchEntry);
+
+      return {
+        normal: joinClockStates(exitNormals),
+        breakOut: null,
+        continueOut: joinClockStates(continueStates),
+        returnOut: joinClockStates(returnStates),
+        throwOut: joinClockStates([...throwStates, throwSink.state]),
+        labeledBreaks,
+        labeledContinues,
+      };
+    }
+
+    if (
+      ts.isForStatement(stmt) ||
+      ts.isForOfStatement(stmt) ||
+      ts.isForInStatement(stmt) ||
+      ts.isWhileStatement(stmt) ||
+      ts.isDoStatement(stmt)
+    ) {
+      return analyzeLoopStatement(stmt, entryState, suiteCtx, hookEntryState, record, checkedHooks, activeLabel);
+    }
+
+    const state = cloneClockState(entryState);
+    const throwSink = { state: cloneClockState(state) };
+    walkExpression(stmt, state, throwSink, suiteCtx, hookEntryState, record, checkedHooks);
+    return {
+      ...emptyFlow(state),
+      throwOut: throwSink.state,
+    };
+  }
+
+  function analyzeStatements(statements, entryState, suiteCtx, hookEntryState, record, checkedHooks) {
+    let cur = cloneClockState(entryState);
+    let breakOut = null;
+    let continueOut = null;
+    let returnOut = null;
+    let throwOut = null;
+    let labeledBreaks = null;
+    let labeledContinues = null;
+
+    for (const stmt of statements) {
+      if (cur === null) {
+        if (ts.isFunctionDeclaration(stmt)) {
+          analyzeStatement(stmt, null, suiteCtx, hookEntryState, record, checkedHooks);
+        }
+        continue;
+      }
+      throwOut = joinClockStates([throwOut, cur]);
+      const res = analyzeStatement(stmt, cur, suiteCtx, hookEntryState, record, checkedHooks);
+      breakOut = joinClockStates([breakOut, res.breakOut]);
+      continueOut = joinClockStates([continueOut, res.continueOut]);
+      returnOut = joinClockStates([returnOut, res.returnOut]);
+      throwOut = joinClockStates([throwOut, res.throwOut]);
+      labeledBreaks = mergeLabeledStateMaps(labeledBreaks, res.labeledBreaks);
+      labeledContinues = mergeLabeledStateMaps(labeledContinues, res.labeledContinues);
+      cur = res.normal;
+    }
+
+    return {
+      normal: cur,
+      breakOut,
+      continueOut,
+      returnOut,
+      throwOut,
+      labeledBreaks,
+      labeledContinues,
+    };
+  }
+
+  function collectDirectSuiteHooks(statements, beforeAllFns, beforeEachFns, collectedSet) {
+    for (const stmt of statements) {
+      if (ts.isBlock(stmt)) {
+        collectDirectSuiteHooks(stmt.statements, beforeAllFns, beforeEachFns, collectedSet);
+        continue;
+      }
+      if (!ts.isExpressionStatement(stmt)) continue;
+      const expr = unwrapExpression(stmt.expression);
+      if (!ts.isCallExpression(expr)) continue;
+      const calleeRoot = rootCalleeName(expr.expression);
+      if (calleeRoot !== 'beforeAll' && calleeRoot !== 'beforeEach') continue;
+      for (const arg of expr.arguments) {
+        if (!isFunctionLikeNode(arg)) continue;
+        collectedSet.add(arg);
+        if (calleeRoot === 'beforeAll') {
+          beforeAllFns.push(arg);
+        } else {
+          beforeEachFns.push(arg);
+        }
+      }
+    }
+  }
+
+  function analyzeSuiteStatements(statements, parentSuiteCtx, record) {
+    const localBeforeAllFns = [];
+    const localBeforeEachFns = [];
+    const collectedHooks = new WeakSet();
+    collectDirectSuiteHooks(statements, localBeforeAllFns, localBeforeEachFns, collectedHooks);
+
+    // Phase 1a: run all `beforeAll` hooks in Vitest order (parent beforeAll already applied).
+    let suiteBeforeAllState = cloneClockState(parentSuiteCtx.beforeAllState);
+    for (const fnNode of localBeforeAllFns) {
+      const res = analyzeFunctionBody(fnNode, cloneClockState(suiteBeforeAllState), suiteBeforeAllState, record);
+      suiteBeforeAllState =
+        joinClockStates([res.normal, res.returnOut]) ?? { fakeTimers: false, systemTime: false };
+    }
+
+    // Phase 1b: compute effective test entry state by applying outer -> inner `beforeEach` hooks
+    // AFTER all `beforeAll` hooks (matching Vitest runtime hook order regardless of declaration position).
+    let suiteTestEntryState = cloneClockState(suiteBeforeAllState);
+    for (const fnNode of parentSuiteCtx.beforeEachFns) {
+      const res = analyzeFunctionBody(fnNode, cloneClockState(suiteTestEntryState), suiteTestEntryState, false);
+      suiteTestEntryState =
+        joinClockStates([res.normal, res.returnOut]) ?? { fakeTimers: false, systemTime: false };
+    }
+    for (const fnNode of localBeforeEachFns) {
+      const res = analyzeFunctionBody(fnNode, cloneClockState(suiteTestEntryState), suiteTestEntryState, record);
+      suiteTestEntryState =
+        joinClockStates([res.normal, res.returnOut]) ?? { fakeTimers: false, systemTime: false };
+    }
+
+    const currentSuiteCtx = {
+      beforeAllState: suiteBeforeAllState,
+      beforeEachFns: [...parentSuiteCtx.beforeEachFns, ...localBeforeEachFns],
+      testEntryState: suiteTestEntryState,
+    };
+
+    // Phase 2: analyze all statements, tests, nested describes, and top-level inline code.
+    analyzeStatements(
+      statements,
+      { fakeTimers: false, systemTime: false },
+      currentSuiteCtx,
+      suiteTestEntryState,
+      record,
+      collectedHooks,
+    );
+  }
+
+  function analyzeSuiteCallback(fnNode, parentSuiteCtx, record) {
+    if (!fnNode.body) return;
+    if (ts.isBlock(fnNode.body)) {
+      analyzeSuiteStatements(fnNode.body.statements, parentSuiteCtx, record);
+    } else {
+      const state = { fakeTimers: false, systemTime: false };
+      walkExpression(fnNode.body, state, null, parentSuiteCtx, parentSuiteCtx.testEntryState, record, null);
+    }
+  }
+
+  analyzeSuiteStatements(
+    sourceFile.statements,
+    {
+      beforeAllState: { fakeTimers: false, systemTime: false },
+      beforeEachFns: [],
+      testEntryState: { fakeTimers: false, systemTime: false },
+    },
+    true,
+  );
+}
+
+function scanJsonAstForClockViolations(relFile, raw, violations) {
+  const jsonFile = ts.parseJsonText(relFile, raw);
+  function visit(node) {
+    if (ts.isPropertyAssignment(node)) {
+      const field = propertyNameText(node.name);
+      if (field && expiryFieldNames.has(field)) {
+        const iso = matchIsoStringNode(unwrapExpression(node.initializer));
+        if (iso && iso.year > 2020 && iso.year < 2099) {
+          const { line } = jsonFile.getLineAndCharacterOfPosition(
+            node.initializer.getStart(jsonFile),
+          );
+          violations.push(
+            issue(
+              relFile,
+              line + 1,
+              `Hardcoded near-term ISO expiry/lease literal on "${field}" in JSON fixture; use <=2020 expired sentinel or >=2099 far-future sentinel`,
+            ),
+          );
+        }
+      }
+    }
+    ts.forEachChild(node, visit);
+  }
+  visit(jsonFile);
+}
+
+function clockScanRoots(root) {
+  const roots = ['tests', 'fixtures'];
+  for (const container of ['packages', 'apps']) {
+    const dirPath = join(root, container);
+    const stat = lstatSync(dirPath, { throwIfNoEntry: false });
+    if (!stat || !stat.isDirectory()) continue;
+    for (const entry of readdirSync(dirPath, { withFileTypes: true })) {
+      if (!entry.isDirectory() || clockIgnoredDirs.has(entry.name)) continue;
+      for (const sub of ['tests', 'src/__tests__']) {
+        const rel = `${container}/${entry.name}/${sub}`;
+        if (lstatSync(join(root, rel), { throwIfNoEntry: false })?.isDirectory()) {
+          roots.push(rel);
+        }
+      }
+    }
+  }
+  return roots.sort();
+}
+
+function checkClockDeterminism(root) {
+  const violations = [];
+  let scannedFiles = 0;
+
+  function scanFile(relFile, fullPath) {
+    const extMatch = /\.[^.]+$/.exec(relFile);
+    const ext = extMatch ? extMatch[0].toLowerCase() : '';
+    if (!clockScanExts.has(ext)) return;
+
+    const raw = readFileSync(fullPath, 'utf8');
+    scannedFiles++;
+    if (ext === '.json') {
+      scanJsonAstForClockViolations(relFile, raw, violations);
+      return;
+    }
+
+    scanCodeAstForClockViolations(relFile, raw, ext, violations);
+  }
+
+  function visit(relPath) {
+    const fullPath = join(root, relPath);
+    try {
+      const entry = lstatSync(fullPath, { throwIfNoEntry: false });
+      if (!entry || entry.isSymbolicLink()) return;
+      if (entry.isDirectory()) {
+        for (const name of readdirSync(fullPath).sort()) {
+          if (clockIgnoredDirs.has(name)) continue;
+          visit(`${relPath}/${name}`);
+        }
+        return;
+      }
+      if (entry.isFile()) {
+        const real = realpathSync.native(fullPath);
+        if (insideRoot(root, real)) scanFile(relPath, real);
+      }
+    } catch (error) {
+      violations.push(issue(relPath, null, `Cannot scan clock-determinism path (${error.code ?? 'unknown error'})`));
+    }
+  }
+
+  for (const relRoot of clockScanRoots(root)) {
+    if (lstatSync(join(root, relRoot), { throwIfNoEntry: false })) {
+      visit(relRoot);
+    }
+  }
+
+  return report(
+    'clock-determinism',
+    `Scanned ${scannedFiles} test/fixture file(s) with 0 hardcoded expiry/lease time bombs`,
+    violations,
+  );
+}
+
 function isIdentifierList(identifiers) {
   return Array.isArray(identifiers) &&
     identifiers.every((identifier) => typeof identifier === 'string' && identifier.trim());
@@ -312,6 +1355,7 @@ export function runEngineeringOsCheck({ rootDir, allowMissingDocs = false, priva
     checkCoreDocs(root, allowMissingDocs),
     ...checkWork(root),
     checkLeaks(root, privateIdentifiers),
+    checkClockDeterminism(root),
   ];
   const errorCount = checks.reduce((total, check) => total + check.violations.length, 0);
   return { ok: errorCount === 0, errorCount, checks };

@@ -173,9 +173,11 @@ describe('G01 OS Hard Sandbox & PostgreSQL 18 SCRAM-SHA-256 Isolation Suite (Q1 
     expect(runFrame.maxRetries).toBe(0);
   });
 
+  const noPgTimeTravel = process.env.OPCORBIT_TIME_TRAVEL_NO_PG === '1';
   const standalonePg = path.join(os.homedir(), '.config/opcorbit-harness/pg-dev.env');
-  const pgUrl = process.env.DATABASE_URL_TEST;
-  const checkStandalone = !process.env.CI && fs.existsSync(standalonePg);
+  const pgUrl = noPgTimeTravel ? undefined : process.env.DATABASE_URL_TEST;
+  const checkStandalone =
+    !noPgTimeTravel && !process.env.CI && fs.existsSync(standalonePg);
 
   it.skipIf(!pgUrl && !checkStandalone)('verifies live PostgreSQL 18 SCRAM and control-pool timeouts', async () => {
     if (checkStandalone) {

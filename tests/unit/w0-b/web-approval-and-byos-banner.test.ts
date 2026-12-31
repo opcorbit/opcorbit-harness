@@ -562,7 +562,9 @@ describe('W0-B Anti-Fake-Green Web Approval (R0-01) & Persistent BYOS Banner (R0
                   policyEpoch: 1,
                   status: 'active',
                   issuedAt: '2026-12-28T10:00:06.000Z',
-                  expiresAt: '2026-12-29T10:00:06.000Z',
+                  expiresAt: new Date(
+                    Date.parse('2026-12-28T10:00:06.000Z') + 24 * 3600_000,
+                  ).toISOString(),
                 },
                 version: 1,
                 serverReceiptId: 'rel_rcpt_fake001',

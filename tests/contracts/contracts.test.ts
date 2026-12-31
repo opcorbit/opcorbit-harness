@@ -497,7 +497,9 @@ describe('Frozen F0 + R0 + RC8 Contracts', () => {
         policyEpoch: 1,
         status: 'active' as const,
         issuedAt: '2026-12-27T10:00:00.000Z',
-        expiresAt: '2026-12-28T10:00:00.000Z',
+        expiresAt: new Date(
+          Date.parse('2026-12-27T10:00:00.000Z') + 24 * 3600_000,
+        ).toISOString(),
         invalidatedAt: null,
       };
 

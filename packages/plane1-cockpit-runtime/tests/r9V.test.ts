@@ -132,7 +132,19 @@ async function spawnRuntime(dataDir: string, urls: NodeUrls, signingKey: string)
     new URL('../src/server.ts', import.meta.url).href,
   ], {
     cwd: fileURLToPath(new URL('..', import.meta.url)),
-    env: { PATH: process.env.PATH, TMPDIR: os.tmpdir(), TSX_DISABLE_CACHE: '1' },
+    env: {
+      PATH: process.env.PATH,
+      TMPDIR: os.tmpdir(),
+      TSX_DISABLE_CACHE: '1',
+      ...(process.env.OPCORBIT_TIME_TRAVEL_DAYS
+        ? {
+            OPCORBIT_TIME_TRAVEL_DAYS: process.env.OPCORBIT_TIME_TRAVEL_DAYS,
+            ...(process.env.NODE_OPTIONS
+              ? { NODE_OPTIONS: process.env.NODE_OPTIONS }
+              : {}),
+          }
+        : {}),
+    },
     stdio: ['ignore', 'ignore', 'pipe', 'ipc'],
   });
   let stderr = '';

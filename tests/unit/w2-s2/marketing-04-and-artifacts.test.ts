@@ -246,6 +246,7 @@ describe('Role D4 & Role F: Stage 04 One-Pager Isolation (#11), Revision Loop, I
       ifMatchVersion: 1,
       revisionIntent: 'clarify_scope_boundary',
       requiresNewBusinessFacts: true,
+      now: '2026-12-28T05:13:00.000Z',
     });
     expect(newFactRedraft.ok).toBe(false);
     if (!newFactRedraft.ok) {
@@ -259,6 +260,7 @@ describe('Role D4 & Role F: Stage 04 One-Pager Isolation (#11), Revision Loop, I
       ifMatchVersion: 1,
       revisionIntent: 'clarify_scope_boundary',
       revisionNote: '已补充不含未实测性能与对外报价边界声明',
+      now: '2026-12-28T05:13:00.000Z',
     });
     expect(v2Res.ok).toBe(true);
     if (!v2Res.ok) return;
@@ -437,6 +439,63 @@ describe('Role D4 & Role F: Stage 04 One-Pager Isolation (#11), Revision Loop, I
     expect(reopenTamper.ok).toBe(true);
     if (reopenTamper.ok) {
       expect(reopenTamper.verification.verified).toBe(false);
+    }
+  });
+
+  it('US-035 fail-closed TTL: redraftDeliverableVersion strictly rejects once backing 72h release expires', () => {
+    const { deliverables, reviewerB, fields, release } = setupPipeline();
+
+    const v1Res = deliverables.generateBrandOnePager04({
+      actor: reviewerB,
+      draftId: 'drf_alpha_ttl_v1',
+      tenantId: release.tenantId,
+      projectId: release.projectId,
+      opportunityId: release.opportunityId,
+      releaseId: release.releaseId,
+      threeFieldValueDigest: computeThreeFieldValueDigest(fields),
+      approvedFields: fields,
+      evidenceVersion: release.evidenceVersion,
+      policyEpoch: release.policyEpoch,
+      rawOpportunitySourceAttached: false,
+      rawEvidenceExcerptsAttached: false,
+      stage04ReadOnlyBoundary: true,
+      requestedByActorId: reviewerB.actorId,
+      requestedAt: '2026-12-28T05:10:00.000Z',
+    });
+    expect(v1Res.ok).toBe(true);
+    if (!v1Res.ok) return;
+
+    const retRes = deliverables.returnForRevision({
+      actor: reviewerB,
+      payload: {
+        draftId: v1Res.draft.record.draftId,
+        releaseId: release.releaseId,
+        reviewerActorId: reviewerB.actorId,
+        returnReason: '补充边界说明',
+        requiredChanges: ['补充交付边界说明'],
+        invalidatesPriorApproval: true,
+        requiresFreshResign: true,
+        ifMatchVersion: 1,
+        returnedAt: '2026-12-28T05:12:00.000Z',
+      },
+    });
+    expect(retRes.ok).toBe(true);
+
+    // Backing release was issued at 2026-12-28T05:02:00.000Z with 72h TTL -> expires at 2026-12-31T05:02:00.000Z.
+    // Redrafting 1 minute after expiry MUST fail closed.
+    const expiredRedraft = deliverables.redraftDeliverableVersion({
+      actor: reviewerB,
+      previousDraftId: v1Res.draft.record.draftId,
+      ifMatchVersion: 1,
+      revisionIntent: 'clarify_scope_boundary',
+      revisionNote: '过期后尝试重起稿必须被阻断',
+      now: '2026-12-31T05:03:00.000Z',
+    });
+    expect(expiredRedraft.ok).toBe(false);
+    if (!expiredRedraft.ok) {
+      expect(expiredRedraft.status).toBe(409);
+      expect(expiredRedraft.code).toBe('FORGED_OR_INVALID_RELEASE');
+      expect(expiredRedraft.message).toContain('expired');
     }
   });
 });

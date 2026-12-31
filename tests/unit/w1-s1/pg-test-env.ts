@@ -3,12 +3,6 @@ import os from 'node:os';
 import path from 'node:path';
 import { Client } from 'pg';
 
-const DEFAULT_PG_DEV_ENV_PATH = path.join(
-  os.homedir(),
-  '.config',
-  'opcorbit-harness',
-  'pg-dev.env',
-);
 const W1_S1_SUITE_ADVISORY_LOCK_KEY = 815101;
 
 function parseEnvFile(filePath: string): Record<string, string> {
@@ -40,12 +34,22 @@ function parseEnvFile(filePath: string): Record<string, string> {
  * without logging or exporting credentials.
  */
 export function resolveTestDatabaseUrl(): string | null {
+  if (process.env.OPCORBIT_TIME_TRAVEL_NO_PG === '1') {
+    return null;
+  }
+
   const fromEnv = process.env.DATABASE_URL_TEST?.trim();
   if (fromEnv && fromEnv.length > 0) {
     return fromEnv;
   }
 
-  const parsed = parseEnvFile(DEFAULT_PG_DEV_ENV_PATH);
+  const pgDevEnvPath = path.join(
+    os.homedir(),
+    '.config',
+    'opcorbit-harness',
+    'pg-dev.env',
+  );
+  const parsed = parseEnvFile(pgDevEnvPath);
   const fromFile = parsed.DATABASE_URL_TEST?.trim();
   if (fromFile && fromFile.length > 0) {
     return fromFile;

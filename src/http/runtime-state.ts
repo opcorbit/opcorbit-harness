@@ -58,6 +58,7 @@ import {
   type AuthorizedProgressCounts,
 } from './sse-bus';
 import { ControlRevocationError } from '@/control-plane/epoch-memory';
+import { parseStrictUtcIsoTimestampMs } from '@/domain/releases';
 import {
   PgL0FastPathUnavailableError,
   createIntegratedRuntimeAdapters,
@@ -1668,13 +1669,19 @@ export class RuntimeState {
     return structuredClone(session);
   }
 
-  getActiveSession(sessionId: string): { session: Session; actor: Actor } | null {
+  getActiveSession(
+    sessionId: string,
+    now?: string,
+  ): { session: Session; actor: Actor } | null {
     const session = this.sessions.get(sessionId);
     if (!session) return null;
     if (session.revokedAt !== null || this.controlPlane.isSessionRevoked(sessionId)) {
       return null;
     }
-    if (Date.parse(session.expiresAt) <= Date.now()) {
+    const nowMs =
+      now !== undefined ? parseStrictUtcIsoTimestampMs(now) : Date.now();
+    const expiresAtMs = parseStrictUtcIsoTimestampMs(session.expiresAt);
+    if (nowMs === null || expiresAtMs === null || expiresAtMs <= nowMs) {
       return null;
     }
     const actor = this.actors.get(session.actorId);

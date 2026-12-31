@@ -68,7 +68,9 @@ describe('US-158 (D3a) Personal Automation Draft / Preview / Activate Separation
     it('enforces strict 4-stage separation: draft_saved -> dry_run_previewed -> activated -> paused', () => {
       const svc = new PersonalAutomationService();
       const baseNow = '2026-12-28T01:00:00.000Z';
-      const expiresAt = '2027-01-10T00:00:00.000Z';
+      const expiresAt = new Date(
+        Date.parse(baseNow) + 13 * 24 * 3600_000 - 3600_000,
+      ).toISOString();
 
       // Stage 1: Save draft NEVER activates execution
       const draft = svc.saveDraft({
@@ -298,7 +300,9 @@ describe('US-158 (D3a) Personal Automation Draft / Preview / Activate Separation
         cadence: { kind: 'interval_minutes', intervalMinutes: 60 },
         timezone: 'Asia/Shanghai',
         quietHours: { start: '22:00', end: '08:00' },
-        expiresAt: '2026-12-28T17:00:00.000Z', // 2026-12-29 01:00 Asia/Shanghai
+        expiresAt: new Date(
+          Date.parse('2026-12-28T12:00:00.000Z') + 5 * 3600_000,
+        ).toISOString(), // 2026-12-29 01:00 Asia/Shanghai
         maxRuns: 2,
         todoTemplate: { title: '更新仓配待办清单' },
         nowIso: '2026-12-28T12:00:00.000Z', // 20:00 Asia/Shanghai
@@ -327,7 +331,9 @@ describe('US-158 (D3a) Personal Automation Draft / Preview / Activate Separation
         ['proj_synth_pilot_a'],
         {
           maxRuns: 10,
-          expiresAt: '2026-12-28T16:30:00.000Z', // 00:30 Asia/Shanghai next day
+          expiresAt: new Date(
+            Date.parse('2026-12-28T12:30:00.000Z') + 4 * 3600_000,
+          ).toISOString(), // 00:30 Asia/Shanghai next day
           nowIso: '2026-12-28T12:30:00.000Z',
         },
       );
@@ -364,7 +370,9 @@ describe('US-158 (D3a) Personal Automation Draft / Preview / Activate Separation
           targetActionKind: 'internal_todo_only',
           timezone: 'Asia/Shanghai',
           quietHours: { start: '22:00', end: '08:00' },
-          expiresAt: '2026-12-28T16:30:00.000Z',
+          expiresAt: new Date(
+            Date.parse('2026-12-28T12:30:00.000Z') + 4 * 3600_000,
+          ).toISOString(),
           maxRuns: 10,
           nowIso: '2026-12-28T12:59:30.000Z',
         },
@@ -395,7 +403,9 @@ describe('US-158 (D3a) Personal Automation Draft / Preview / Activate Separation
         cadence: { kind: 'daily', hour: 10, minute: 0 },
         timezone: 'Asia/Shanghai',
         quietHours: { start: '22:00', end: '08:00' },
-        expiresAt: '2027-01-10T00:00:00.000Z',
+        expiresAt: new Date(
+          Date.parse('2026-12-28T01:00:00.000Z') + 13 * 24 * 3600_000 - 3600_000,
+        ).toISOString(),
         maxRuns: 1,
         todoTemplate: { title: '一次性检查待办' },
         nowIso: '2026-12-28T01:00:00.000Z',
@@ -418,7 +428,9 @@ describe('US-158 (D3a) Personal Automation Draft / Preview / Activate Separation
           targetActionKind: 'internal_todo_only',
           timezone: 'Asia/Shanghai',
           quietHours: { start: '22:00', end: '08:00' },
-          expiresAt: '2027-01-10T00:00:00.000Z',
+          expiresAt: new Date(
+            Date.parse('2026-12-28T01:00:00.000Z') + 13 * 24 * 3600_000 - 3600_000,
+          ).toISOString(),
           maxRuns: 1,
           nowIso: '2026-12-28T01:10:00.000Z',
         },
@@ -503,7 +515,9 @@ describe('US-158 (D3a) Personal Automation Draft / Preview / Activate Separation
         ownerActorId: 'approver_a',
         title: '合法草稿激活拦截测试',
         cadence: { kind: 'daily', hour: 9, minute: 0 },
-        expiresAt: '2027-01-10T00:00:00.000Z',
+        expiresAt: new Date(
+          Date.parse('2026-12-28T01:00:00.000Z') + 13 * 24 * 3600_000 - 3600_000,
+        ).toISOString(),
         maxRuns: 5,
         todoTemplate: { title: '内部待办' },
         nowIso: '2026-12-28T01:00:00.000Z',
@@ -533,7 +547,9 @@ describe('US-158 (D3a) Personal Automation Draft / Preview / Activate Separation
               targetActionKind: forbiddenKind,
               timezone: 'Asia/Shanghai',
               quietHours: { start: '22:00', end: '08:00' },
-              expiresAt: '2027-01-10T00:00:00.000Z',
+              expiresAt: new Date(
+                Date.parse('2026-12-28T01:00:00.000Z') + 13 * 24 * 3600_000 - 3600_000,
+              ).toISOString(),
               maxRuns: 5,
               nowIso: '2026-12-28T01:10:00.000Z',
             },
@@ -593,7 +609,9 @@ describe('US-158 (D3a) Personal Automation Draft / Preview / Activate Separation
 
       const cookieA = await loginCookie('approver_a');
       const cookieB = await loginCookie('reviewer_b');
-      const expiresAt = '2027-01-15T00:00:00.000Z';
+      const expiresAt = new Date(
+        Date.now() + 14 * 24 * 60 * 60 * 1000,
+      ).toISOString();
 
       // 2. Missing Idempotency-Key on POST -> 400 IDEMPOTENCY_KEY_REQUIRED
       const missingKeyRes = await createAutomationDraft(
@@ -921,7 +939,9 @@ describe('US-158 (D3a) Personal Automation Draft / Preview / Activate Separation
         cadence: { kind: 'daily', hour: 9, minute: 30 },
         timezone: 'Asia/Shanghai',
         quietHours: { start: '22:00', end: '08:00' },
-        expiresAt: '2027-01-10T00:00:00.000Z',
+        expiresAt: new Date(
+          Date.parse('2026-12-28T01:00:00.000Z') + 13 * 24 * 3600_000 - 3600_000,
+        ).toISOString(),
         maxRuns: 5,
         todoTemplate: { title: '检查昨日商机证据清单' },
         nowIso: '2026-12-28T01:00:00.000Z',
