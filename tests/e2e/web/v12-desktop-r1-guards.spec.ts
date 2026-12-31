@@ -197,18 +197,29 @@ test.describe('Desktop R1 Guards (P1-01, P1-02, P1-03, P2-01..P2-05)', () => {
       switch (pathname) {
         case '/api/plane1/health':
           if (state === 'unavailable') return route.fulfill({ status: 503, json: { ok: false } });
+          if (state === 'readonly') {
+            return route.fulfill({ json: {
+              ok: true,
+              plane: 'plane1',
+              executionMode: 'byos_internal_self_use',
+              ip01: {
+                deploymentId: 'preview-01',
+                state: 'readonly_pending_verification',
+                reason: 'audit_integrity_unverified',
+                bootGeneration: 1,
+                channels: ['offline-stub'],
+                mode: 'byos_internal_self_use',
+                notice: BYOS_54_CHAR_NOTICE,
+                retryInterceptionSupported: false,
+                externalCustomerDeliveryBlocked: true,
+              },
+            } });
+          }
           return route.fulfill({ json: {
             ok: true,
             wiredPackages: [],
             executionMode: state === 'missing-mode' ? undefined
               : state === 'invalid-mode' ? 'unrecognized' : 'byos_internal_self_use',
-            ip01: state === 'readonly' ? {
-              state: 'readonly_pending_verification',
-              reason: '宿主待核',
-              bootGeneration: 1,
-              channels: ['offline-stub'],
-              notice: BYOS_54_CHAR_NOTICE,
-            } : undefined,
           } });
         case '/api/plane1/bots': return route.fulfill({ json: { bots: [], engines: [] } });
         case '/api/plane1/worktrees': return route.fulfill({ json: { worktrees: [] } });
@@ -250,15 +261,66 @@ test.describe('Desktop R1 Guards (P1-01, P1-02, P1-03, P2-01..P2-05)', () => {
 
       state = 'readonly';
       await page.reload({ waitUntil: 'networkidle' });
-      await expect(page.getByTestId('composer-textarea')).toBeDisabled();
-      await expect(page.getByTestId('byos-boundary-notice-text')).toHaveText(BYOS_54_CHAR_NOTICE);
-      await expect(page.getByTestId('byos-boundary-banner')).toBeHidden();
+      await expect(page.getByRole('heading', { name: '只读待核' })).toBeVisible();
+      await expect(page.getByTestId('plane1-cockpit-shell')).toHaveCount(0);
+      await expect(page.getByTestId('composer-textarea')).toHaveCount(0);
+      await expect(page.getByTestId('ip01-gate-notice')).toHaveText(BYOS_54_CHAR_NOTICE);
+      await expect(page.getByTestId('ip01-gate-notice')).toBeHidden();
       await assertSingleVisibleByosNotice(page);
 
       await page.getByTestId('desktop-open-f04-btn').click();
       await expect(page.getByTestId('desktop-drawer-f04')).toBeVisible();
       await assertZeroByosOcclusion(page, 'desktop-drawer-f04');
     }
+  });
+
+  test('PR #16 P1: ordinary workspace preserves unsent composer draft across offline to online reconnect', async ({ page }) => {
+    await page.addInitScript((apiBaseUrl) => {
+      const w = window as unknown as Record<string, unknown>;
+      w.__OPCORBIT_PLANE1_BOOTSTRAP_CONFIG__ = { apiBaseUrl };
+      w.__OPCORBIT_PLANE1_HOST_BRIDGE__ = { getSessionToken: () => 'mock-session' };
+    }, desktopUrl);
+
+    let healthFails = false;
+    await page.route(`${desktopUrl}/api/plane1/**`, (route) => {
+      const pathname = new URL(route.request().url()).pathname;
+      if (pathname === '/api/plane1/health') {
+        if (healthFails) return route.fulfill({ status: 503, json: { ok: false } });
+        return route.fulfill({ json: { ok: true, wiredPackages: [], executionMode: 'byos_internal_self_use' } });
+      }
+      if (pathname === '/api/plane1/bots') return route.fulfill({ json: { bots: [], engines: [] } });
+      if (pathname === '/api/plane1/worktrees') return route.fulfill({ json: { worktrees: [] } });
+      if (pathname === '/api/plane1/quota') return route.fulfill({ json: { buckets: [] } });
+      if (pathname === '/api/plane1/decisions') return route.fulfill({ json: { decisions: [] } });
+      return route.fulfill({ json: { browserOps: {
+        currentUrl: null, pageTitle: 'idle', status: 'idle', screenshotUrl: null,
+        capturedAt: null, actionTrace: [], pendingIrreversibleAction: null,
+      } } });
+    });
+
+    await page.setViewportSize({ width: 1280, height: 820 });
+    await page.goto(desktopUrl, { waitUntil: 'networkidle' });
+    await expect(page.getByTestId('plane1-cockpit-shell')).toBeVisible();
+
+    const composer = page.getByTestId('composer-textarea');
+    await composer.fill('Unsent ordinary draft before offline-online toggle');
+    await expect(composer).toHaveValue('Unsent ordinary draft before offline-online toggle');
+
+    const rechecked = page.waitForResponse((res) => res.url().includes('/api/plane1/health?reconnect=1'));
+    await page.evaluate(() => {
+      window.dispatchEvent(new Event('offline'));
+      window.dispatchEvent(new Event('online'));
+    });
+    expect((await rechecked).status()).toBe(200);
+    await expect(page.getByTestId('plane1-cockpit-shell')).toBeVisible();
+    await expect(composer).toHaveValue('Unsent ordinary draft before offline-online toggle');
+
+    // Negative control: if health actually fails closed on reconnect, cockpit still unmounts safely.
+    healthFails = true;
+    const failed = page.waitForResponse((res) => res.url().includes('/api/plane1/health?reconnect=1'));
+    await page.evaluate(() => window.dispatchEvent(new Event('online')));
+    expect((await failed).status()).toBe(503);
+    await expect(page.getByTestId('plane1-cockpit-shell')).toHaveCount(0);
   });
 
   test('Issue #9: a standalone host gate keeps its error and skips the repeated notice', async ({ page }) => {

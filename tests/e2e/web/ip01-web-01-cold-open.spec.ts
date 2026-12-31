@@ -561,11 +561,12 @@ process.once('SIGTERM', () => {
     const coldWorkspace = defaultViews[0]!;
     independent.push(coldWorkspace);
     plan.push({ attemptId: coldWorkspace.attemptId, calls: [], events: [{ type: 'view_switched', view: 'workspace' }] });
+    let expectedWorkspaceViews = 2;
+    const narrowViewport = (page.viewportSize()?.width ?? 1440) < 1024;
     for (const [button, view] of [
       [page.getByTestId('header-toggle-diff-btn'), 'diff'],
-      [page.getByTestId('header-toggle-browser-btn'), 'browser'],
-      [page.getByTestId('header-toggle-needs-you-btn'), 'needs_you'],
-      [page.getByText('草稿、交办与今日核对', { exact: true }), 'preview_details'],
+      [page.getByTestId('right-drawer-tab-browser'), 'browser'],
+      [page.getByTestId('right-drawer-tab-needs_you'), 'needs_you'],
     ] as const) {
       const opened = await openObservation();
       const audited = page.waitForResponse((res) => res.url().endsWith(`${api}ip01/view`) &&
@@ -577,6 +578,29 @@ process.once('SIGTERM', () => {
       const { attemptId } = await response.json();
       independent.push(await sealObservation(opened, attemptId));
       plan.push({ attemptId, calls: [], events: [{ type: 'view_switched', view }] });
+    }
+    if (narrowViewport) {
+      // On 390px viewports, the open drawer overlays center stage; close it cleanly
+      // and reconcile the resulting `view_switched: workspace` audit event before clicking center stage.
+      const beforeCloseCount = defaultViews.length;
+      await page.getByTestId('right-drawer-close-btn').click();
+      await expect.poll(() => defaultViews).toHaveLength(beforeCloseCount + 1);
+      const closedDrawerWorkspace = defaultViews[beforeCloseCount]!;
+      independent.push(closedDrawerWorkspace);
+      plan.push({ attemptId: closedDrawerWorkspace.attemptId, calls: [], events: [{ type: 'view_switched', view: 'workspace' }] });
+      expectedWorkspaceViews += 1;
+    }
+    {
+      const opened = await openObservation();
+      const audited = page.waitForResponse((res) => res.url().endsWith(`${api}ip01/view`) &&
+        res.request().postDataJSON()?.view === 'preview_details');
+      await page.getByText('草稿、交办与今日核对', { exact: true }).click();
+      await expect(page.getByText(notice, { exact: true })).toBeVisible();
+      const response = await audited;
+      expect(response.status()).toBe(200);
+      const { attemptId } = await response.json();
+      independent.push(await sealObservation(opened, attemptId));
+      plan.push({ attemptId, calls: [], events: [{ type: 'view_switched', view: 'preview_details' }] });
     }
 
     const quotaWindow = await openObservation();
@@ -606,6 +630,10 @@ process.once('SIGTERM', () => {
       'observation_closed', 'group_verified',
     ] });
 
+    const ip01OwnerDraft = 'IP01 owner unsent draft across same-role reconnect';
+    await page.getByTestId('composer-textarea').fill(ip01OwnerDraft);
+    await expect(page.getByTestId('composer-textarea')).toHaveValue(ip01OwnerDraft);
+
     const reconnectWindow = await openObservation();
     const reconnect = page.waitForResponse((res) => res.url().endsWith(`${api}ip01/handshake?reconnect=1`));
     await page.evaluate(() => window.dispatchEvent(new Event('online')));
@@ -614,6 +642,7 @@ process.once('SIGTERM', () => {
     independent.push(await sealObservation(reconnectWindow, reconnected.attemptId));
     plan.push({ attemptId: reconnected.attemptId, calls: [], events: ['reconnect_checked', { type: 'role_verified', role: 'owner' }] });
     await expect(page.getByTestId('plane1-cockpit-shell')).toBeVisible();
+    await expect(page.getByTestId('composer-textarea')).toHaveValue(ip01OwnerDraft);
     await expect(page.getByText(notice, { exact: true })).toBeVisible();
 
     const raw = await readFile(path.join(root, IP01_AUDIT_FILE), 'utf8');
@@ -621,12 +650,12 @@ process.once('SIGTERM', () => {
     const emitted = await readEmissions();
     expect(emitted.filter(({ type }) => type === 'refresh_suppressed')).toEqual(
       expect.arrayContaining([expect.objectContaining({ phase: 'startup' }), expect.objectContaining({ phase: 'explicit' })]));
-    expect(emitted.slice(start).filter((entry) => entry.type === 'view_switched' && entry.view === 'workspace')).toHaveLength(2);
+    expect(emitted.slice(start).filter((entry) => entry.type === 'view_switched' && entry.view === 'workspace')).toHaveLength(expectedWorkspaceViews);
     expect(outbound).toEqual([]);
     expect(await readFile(trapLog, 'utf8')).toBe('');
     expect(await readFile(runtimeNetworkLog, 'utf8')).toBe('');
-    await expect.poll(() => defaultViews).toHaveLength(2);
-    const reconnectedWorkspace = defaultViews[1]!;
+    await expect.poll(() => defaultViews).toHaveLength(expectedWorkspaceViews);
+    const reconnectedWorkspace = defaultViews[expectedWorkspaceViews - 1]!;
     independent.push(reconnectedWorkspace);
     plan.push({ attemptId: reconnectedWorkspace.attemptId, calls: [],
       events: [{ type: 'view_switched', view: 'workspace' }] });

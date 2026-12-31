@@ -91,6 +91,8 @@ export interface Plane1CockpitShellProps {
   /** Hard-disables composer textarea, keyboard submit, queue flush, and submit button (e.g. during channel re-auth switch). */
   composerDisabled?: boolean;
   composerPlaceholder?: string;
+  initialComposerDraft?: string;
+  onComposerDraftChange?: (text: string) => void;
   /** Visible error alert rendered in the cockpit center stage with role="alert" (e.g. 404/409 server rejections). */
   errorMessage?: string | null;
   onDismissError?: () => void;
@@ -144,6 +146,8 @@ export function Plane1CockpitShell({
   isTurnRunning,
   composerDisabled = false,
   composerPlaceholder,
+  initialComposerDraft,
+  onComposerDraftChange,
   errorMessage = null,
   onDismissError,
   mentionFiles = [],
@@ -745,6 +749,8 @@ export function Plane1CockpitShell({
             escAbortArmed={escAbortArmed}
             disabled={composerDisabled || readOnlyPreview}
             placeholder={composerPlaceholder}
+            initialDraft={initialComposerDraft}
+            onDraftChange={onComposerDraftChange}
             mentionFiles={mentionFiles}
             slashCommands={slashCommands}
             queuedTurns={ip01 ? undefined : queuedTurns}

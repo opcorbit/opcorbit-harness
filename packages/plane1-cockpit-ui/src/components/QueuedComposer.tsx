@@ -38,6 +38,10 @@ export interface QueuedComposerProps {
   /** Optional controlled queue; if omitted, composer manages FIFO queue locally. */
   queuedTurns?: readonly QueuedTurnItem[];
   onQueueChange?: (nextQueue: QueuedTurnItem[]) => void;
+  /** Optional initial unsent draft (e.g. restored in-memory after same-identity IP01 reconnect). */
+  initialDraft?: string;
+  /** Optional observer notified whenever the unsent composer draft text changes. */
+  onDraftChange?: (text: string) => void;
   onSendMessage: (payload: ComposerSubmitPayload) => void | Promise<void>;
   /** Private text-only persistence. Bind the callback to the active draft scope. */
   onSaveDraft?: (draft: { text: string }) => void | Promise<void>;
@@ -88,12 +92,14 @@ export function QueuedComposer({
   slashCommands = [],
   queuedTurns: controlledQueue,
   onQueueChange,
+  initialDraft = '',
+  onDraftChange,
   onSendMessage,
   onSaveDraft,
   onAbortActiveTurn,
 }: QueuedComposerProps) {
-  const [draft, setDraft] = useState('');
-  const [cursorPos, setCursorPos] = useState(0);
+  const [draft, setDraft] = useState(initialDraft);
+  const [cursorPos, setCursorPos] = useState(initialDraft.length);
   const [attachments, setAttachments] = useState<ComposerAttachment[]>([]);
   const [internalQueue, setInternalQueue] = useState<QueuedTurnItem[]>([]);
   const [activeSuggestionIdx, setActiveSuggestionIdx] = useState(0);
@@ -106,6 +112,17 @@ export function QueuedComposer({
   const attachmentSeqRef = useRef(0);
   const objectUrlsRef = useRef<Set<string>>(new Set());
   const prevRunningRef = useRef(isTurnRunning);
+  const onDraftChangeRef = useRef(onDraftChange);
+  onDraftChangeRef.current = onDraftChange;
+  const didMountDraftRef = useRef(false);
+
+  useEffect(() => {
+    if (!didMountDraftRef.current) {
+      didMountDraftRef.current = true;
+      return;
+    }
+    onDraftChangeRef.current?.(draft);
+  }, [draft]);
 
   const queue = controlledQueue ?? internalQueue;
   const inputDisabled = disabled || draftSaveStatus === 'saving';

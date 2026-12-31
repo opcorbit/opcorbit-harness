@@ -76,6 +76,75 @@ export function evaluateIp01RoleLock(
   };
 }
 
+export interface Ip01ReconnectDraftScope {
+  readonly deploymentId: string;
+  readonly bootGeneration: number;
+  readonly role: Ip01Role;
+  readonly actorId?: string | null;
+  readonly projectId: string | null;
+  readonly botId: string | null;
+  readonly conversationId: string | null;
+}
+
+export interface Ip01ReconnectDraftSnapshot {
+  readonly scope: Ip01ReconnectDraftScope;
+  readonly text: string;
+}
+
+/**
+ * In ordinary (non-IP01) mode, keep the mounted `<Plane1CockpitShell>` alive across
+ * transient offline/online re-checks so unsent composer input is never wiped.
+ * Only fail closed when health actually fails or transitions into IP01/readonly.
+ */
+export function shouldPreserveOrdinaryShellOnReconnect(
+  previous: HostAccess,
+  ip01Expected: boolean,
+): boolean {
+  return previous.kind === 'ordinary' && !ip01Expected;
+}
+
+/**
+ * Strictly scopes in-memory IP01 draft restoration to the exact same verified
+ * deployment, boot generation, role, actor, project, bot, and conversation.
+ * Returns empty string on any mismatch so drafts never leak across roles,
+ * identities, scopes, revocations, or hard page reloads.
+ */
+export function resolveIp01ReconnectDraft(
+  snapshot: Ip01ReconnectDraftSnapshot | null,
+  nextScope: Ip01ReconnectDraftScope | null,
+): string {
+  if (!snapshot || !nextScope || snapshot.text.length === 0) return '';
+  if (
+    snapshot.scope.deploymentId !== nextScope.deploymentId ||
+    snapshot.scope.bootGeneration !== nextScope.bootGeneration ||
+    snapshot.scope.role !== nextScope.role ||
+    (snapshot.scope.actorId ?? null) !== (nextScope.actorId ?? null) ||
+    snapshot.scope.projectId !== nextScope.projectId ||
+    snapshot.scope.botId !== nextScope.botId ||
+    snapshot.scope.conversationId !== nextScope.conversationId
+  ) {
+    return '';
+  }
+  return snapshot.text;
+}
+
+function buildIp01DraftScope(
+  role: Ip01Role,
+  clientState: Plane1CockpitClientState,
+): Ip01ReconnectDraftScope | null {
+  const ip01 = clientState.ip01;
+  if (!ip01 || ip01.state !== 'ready') return null;
+  return {
+    deploymentId: ip01.deploymentId,
+    bootGeneration: ip01.bootGeneration,
+    role,
+    actorId: null,
+    projectId: clientState.activeSourceScope?.projectId ?? null,
+    botId: clientState.activeBotId,
+    conversationId: clientState.activeSourceScope?.conversationId ?? null,
+  };
+}
+
 function visibleOwnerViews(host: HTMLElement): readonly [Ip01View, Ip01View | null, Ip01View | null, Ip01View | null] {
   const tab = host.querySelector('[data-testid="right-context-drawer"] [role="tab"][aria-selected="true"]');
   let drawer: Ip01View | null = null;
@@ -174,6 +243,7 @@ export function Plane1ThinHostApp({
   const [retry, setRetry] = useState(0);
   const ownerHost = useRef<HTMLDivElement>(null);
   const lockedRole = useRef<Ip01Role | null>(null);
+  const ip01ReconnectDraftRef = useRef<Ip01ReconnectDraftSnapshot | null>(null);
   const [state, setState] = useState<Plane1CockpitClientState>(() =>
     adapter.getState(),
   );
@@ -215,10 +285,14 @@ export function Plane1ThinHostApp({
     const controller = new AbortController();
     let ip01 = ip01Expected;
     let streamFailed = false;
-    setAccess((previous) => ({
-      kind: 'waiting',
-      ip01: ip01 || ('ip01' in previous ? previous.ip01 : previous.kind !== 'ordinary'),
-    }));
+    setAccess((previous) =>
+      shouldPreserveOrdinaryShellOnReconnect(previous, ip01Expected)
+        ? previous
+        : {
+            kind: 'waiting',
+            ip01: ip01 || ('ip01' in previous ? previous.ip01 : previous.kind !== 'ordinary'),
+          },
+    );
     void (async () => {
       const next = await adapter.checkAccess({
         ip01Expected, reconnect: retry > 0, signal: controller.signal,
@@ -231,28 +305,39 @@ export function Plane1ThinHostApp({
       });
       if (controller.signal.aborted) return;
       if (next.kind === 'error') {
+        if (next.clearDraft) ip01ReconnectDraftRef.current = null;
         onHydrationErrorRef.current?.(next.message);
         setAccess(next);
         return;
       }
-      if (next.kind === 'ordinary') {
+      if (next.kind === 'readonly') {
+        ip01ReconnectDraftRef.current = null;
+        onHydrationErrorRef.current?.(null);
         setAccess(next);
+        return;
+      }
+      if (next.kind === 'ordinary') {
+        ip01ReconnectDraftRef.current = null;
+        setAccess((previous) => (previous.kind === 'ordinary' ? previous : next));
         await adapter.hydrateAll({ healthChecked: true });
       } else if (next.kind === 'owner' || next.kind === 'reviewer') {
         const roleLock = evaluateIp01RoleLock(lockedRole.current, next.kind);
         if (!roleLock.ok) {
+          ip01ReconnectDraftRef.current = null;
           const message = '会话角色已变化，请核对本机授权。';
           onHydrationErrorRef.current?.(message);
-          setAccess({ kind: 'error', ip01: true, message });
+          setAccess({ kind: 'error', ip01: true, message, clearDraft: true });
           return;
         }
         lockedRole.current = roleLock.nextLockedRole;
+        if (next.kind === 'reviewer') ip01ReconnectDraftRef.current = null;
         await adapter.watchIp01Status(controller.signal, () => {
           streamFailed = true;
           setAccess({ kind: 'error', ip01: true, message: '宿主状态流已断开，请重试连接。' });
         });
         if (controller.signal.aborted || streamFailed) return;
         if (adapter.getState().ip01?.state === 'readonly_pending_verification') {
+          ip01ReconnectDraftRef.current = null;
           setAccess(next);
           return;
         }
@@ -261,10 +346,17 @@ export function Plane1ThinHostApp({
         if (adapter.getState().ip01?.state === 'ready') {
           await adapter.recordIp01View(next.kind === 'owner' ? 'workspace' : 'review_reports');
         }
+        if (next.kind === 'owner') {
+          const restored = resolveIp01ReconnectDraft(
+            ip01ReconnectDraftRef.current,
+            buildIp01DraftScope('owner', adapter.getState()),
+          );
+          if (!restored) ip01ReconnectDraftRef.current = null;
+        }
       }
       if (controller.signal.aborted || streamFailed) return;
       onHydrationErrorRef.current?.(null);
-      setAccess(next);
+      setAccess((previous) => (previous.kind === 'ordinary' && next.kind === 'ordinary' ? previous : next));
     })().catch((error: unknown) => {
       if (controller.signal.aborted) return;
       const message = error instanceof Error ? error.message : '无法连接本地运行时。';
@@ -286,6 +378,11 @@ export function Plane1ThinHostApp({
 
   const readonly = access.kind === 'readonly' || state.ip01?.state === 'readonly_pending_verification';
   const lostAccess = needsNotice && Boolean(state.lastRevocationReason);
+  useEffect(() => {
+    if (readonly || lostAccess) {
+      ip01ReconnectDraftRef.current = null;
+    }
+  }, [readonly, lostAccess]);
   useEffect(() => {
     const host = ownerHost.current;
     if (access.kind !== 'owner' || readonly || lostAccess || !host) return;
@@ -381,6 +478,23 @@ export function Plane1ThinHostApp({
       composerPlaceholder={
         composerDisabled || composerBlockedReason
           ? (composerBlockedReason ?? '运行路径核验中，消息发送已冻结…')
+          : undefined
+      }
+      initialComposerDraft={
+        access.kind === 'owner'
+          ? resolveIp01ReconnectDraft(ip01ReconnectDraftRef.current, buildIp01DraftScope('owner', state))
+          : undefined
+      }
+      onComposerDraftChange={
+        access.kind === 'owner'
+          ? (text) => {
+              if (readonly || lostAccess || text.length === 0) {
+                ip01ReconnectDraftRef.current = null;
+                return;
+              }
+              const scope = buildIp01DraftScope('owner', adapter.getState());
+              ip01ReconnectDraftRef.current = scope ? { scope, text } : null;
+            }
           : undefined
       }
       errorMessage={state.errorMessage}

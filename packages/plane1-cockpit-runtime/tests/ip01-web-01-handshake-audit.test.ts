@@ -1110,4 +1110,68 @@ describe('Issue #10 Parts 1 & 3 forward-compat & role-lock lifecycle boundary', 
     const hostAppSource = fs.readFileSync(new URL('../src/host-app.tsx', import.meta.url), 'utf8');
     expect(hostAppSource).not.toMatch(/sessionStorage\.|localStorage\./);
   });
+
+  it('PR #16 P1: preserves ordinary shell across reconnect, restores IP01 draft only for exact scope, and clears draft on revocation/role mismatch', async () => {
+    const {
+      shouldPreserveOrdinaryShellOnReconnect,
+      resolveIp01ReconnectDraft,
+    } = await import('../src/host-app.tsx');
+
+    // Ordinary workspace stays mounted on offline->online reconnect unless IP01 is expected.
+    expect(shouldPreserveOrdinaryShellOnReconnect({ kind: 'ordinary' }, false)).toBe(true);
+    expect(shouldPreserveOrdinaryShellOnReconnect({ kind: 'ordinary' }, true)).toBe(false);
+    expect(shouldPreserveOrdinaryShellOnReconnect({ kind: 'owner' }, false)).toBe(false);
+    expect(shouldPreserveOrdinaryShellOnReconnect({ kind: 'reviewer' }, false)).toBe(false);
+    expect(shouldPreserveOrdinaryShellOnReconnect({ kind: 'waiting', ip01: false }, false)).toBe(false);
+    expect(shouldPreserveOrdinaryShellOnReconnect({ kind: 'error', ip01: false, message: 'err' }, false)).toBe(false);
+
+    // IP01 in-memory draft restores ONLY when deploymentId, bootGeneration, role, actorId, projectId, botId, conversationId all match.
+    const ownerScope = {
+      deploymentId: 'preview-01',
+      bootGeneration: 1,
+      role: 'owner' as const,
+      actorId: 'owner-1',
+      projectId: 'proj-1',
+      botId: 'bot_cos',
+      conversationId: 'conv-1',
+    };
+    const snapshot = { scope: ownerScope, text: 'unsent ip01 owner draft' };
+    expect(resolveIp01ReconnectDraft(snapshot, { ...ownerScope })).toBe('unsent ip01 owner draft');
+    // Negative controls: any role/identity/scope change MUST return empty string (zero leakage).
+    expect(resolveIp01ReconnectDraft(snapshot, { ...ownerScope, role: 'reviewer' })).toBe('');
+    expect(resolveIp01ReconnectDraft(snapshot, { ...ownerScope, deploymentId: 'preview-02' })).toBe('');
+    expect(resolveIp01ReconnectDraft(snapshot, { ...ownerScope, bootGeneration: 2 })).toBe('');
+    expect(resolveIp01ReconnectDraft(snapshot, { ...ownerScope, actorId: 'owner-2' })).toBe('');
+    expect(resolveIp01ReconnectDraft(snapshot, { ...ownerScope, projectId: 'proj-2' })).toBe('');
+    expect(resolveIp01ReconnectDraft(snapshot, { ...ownerScope, botId: 'bot_eng' })).toBe('');
+    expect(resolveIp01ReconnectDraft(snapshot, { ...ownerScope, conversationId: 'conv-2' })).toBe('');
+    expect(resolveIp01ReconnectDraft(null, ownerScope)).toBe('');
+    expect(resolveIp01ReconnectDraft(snapshot, null)).toBe('');
+
+    // Negative control on adapter: 401/403 revocation and lockedRole mismatch flag clearDraft: true,
+    // whereas transient 503 does not wipe draft prematurely.
+    const revoked = fixture({
+      [health]: Response.json(summary),
+      [handshake]: Response.json({ ok: false }, { status: 401 }),
+    });
+    await expect(revoked.adapter.checkAccess({ ip01Expected: true })).resolves.toMatchObject({
+      kind: 'error', ip01: true, clearDraft: true,
+    });
+
+    const roleMismatch = fixture({
+      [health]: Response.json(summary),
+      [handshake]: Response.json({ ok: true, role: 'owner', canManage: true, ip01 }),
+    });
+    await expect(roleMismatch.adapter.checkAccess({
+      ip01Expected: true, reconnect: true, lockedRole: 'reviewer',
+    })).resolves.toMatchObject({ kind: 'error', ip01: true, clearDraft: true });
+
+    const transient503 = fixture({
+      [health]: Response.json(summary),
+      [handshake]: Response.json({ ok: false }, { status: 503 }),
+    });
+    const transientResult = await transient503.adapter.checkAccess({ ip01Expected: true });
+    expect(transientResult).toMatchObject({ kind: 'error', ip01: true });
+    expect('clearDraft' in transientResult ? transientResult.clearDraft : undefined).toBeUndefined();
+  });
 });

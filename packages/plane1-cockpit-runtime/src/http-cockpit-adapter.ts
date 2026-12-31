@@ -64,7 +64,7 @@ export interface HttpCockpitAdapterOptions {
 export type Plane1HostAccess =
   | { kind: 'ordinary' | Ip01Role }
   | { kind: 'readonly'; status: Ip01HealthStatus | null }
-  | { kind: 'error'; ip01: boolean; message: string };
+  | { kind: 'error'; ip01: boolean; message: string; clearDraft?: boolean };
 
 function ordinaryHealthMode(
   health: Plane1ClientHealthResponse,
@@ -510,7 +510,12 @@ export class HttpCockpitAdapter implements CockpitAdapter {
     const timeout = AbortSignal.timeout(8000);
     const probe = { probe: true, signal: signal ? AbortSignal.any([signal, timeout]) : timeout };
     const modeVersion = this.executionModeVersion;
-    const error = (message: string): Plane1HostAccess => ({ kind: 'error', ip01: this.ip01Detected, message });
+    const error = (message: string, clearDraft = false): Plane1HostAccess => ({
+      kind: 'error',
+      ip01: this.ip01Detected,
+      message,
+      ...(clearDraft ? { clearDraft: true } : {}),
+    });
     const readonly = (candidate: unknown): Plane1HostAccess => {
       this.ip01WritesBlocked = true;
       const status = isIp01HealthStatus(candidate) && candidate.state === 'readonly_pending_verification' ? candidate
@@ -552,16 +557,17 @@ export class HttpCockpitAdapter implements CockpitAdapter {
       if (!isCurrent()) return error('核验已取消。');
       if (identity.status === 423) return readonly(identity.data?.ip01);
       if (!identity.ok || identity.data?.ok !== true) {
-        return error(identity.status === 401 || identity.status === 403
-          ? '身份或角色核验失败，请检查本机授权后重试。' : '无法核验内部预览身份，请重试连接。');
+        const revoked = identity.status === 401 || identity.status === 403;
+        return error(revoked
+          ? '身份或角色核验失败，请检查本机授权后重试。' : '无法核验内部预览身份，请重试连接。', revoked);
       }
       const { ip01, role, canManage } = identity.data;
       if (!isIp01HealthStatus(ip01) || ip01.state !== 'ready' || ip01.deploymentId !== status.deploymentId ||
           ip01.bootGeneration !== status.bootGeneration ||
           !((role === 'owner' && canManage === true) || (role === 'reviewer' && canManage === false))) {
-        return error('宿主或角色已变化，请重新核验。');
+        return error('宿主或角色已变化，请重新核验。', true);
       }
-      if (effectiveLockedRole && role !== effectiveLockedRole) return error('会话角色已变化，请核对本机授权。');
+      if (effectiveLockedRole && role !== effectiveLockedRole) return error('会话角色已变化，请核对本机授权。', true);
       this.lockedIp01Role ??= role;
       this.disableDefaultSession ||= role === 'reviewer';
       this.ip01WritesBlocked = false;
