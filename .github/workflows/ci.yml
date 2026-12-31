@@ -65,6 +65,11 @@ jobs:
       - run: pnpm run typecheck:commercial
       - run: pnpm run test:contracts
       - run: pnpm exec vitest run
+      - name: Run WB30 F1-F6 feature tests
+        run: |
+          pnpm exec tsx --test features/administration/wb30/directory/tests/mapping.test.ts features/assignment/wb30/chat/tests/submission.test.ts
+          pnpm exec vitest run --config features/today/wb30/tests/vitest.config.ts features/today/wb30/tests/f2-original-source.test.tsx
+          pnpm exec vitest run tests/unit/workspace-stories.test.ts
       - run: pnpm --filter '@opcorbit/plane1-*' --workspace-concurrency=1 run test
       - run: pnpm --filter '@opcorbit/plane1-*' --workspace-concurrency=1 run typecheck
       - name: Check Engineering OS

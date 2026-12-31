@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Ban,
@@ -16,6 +16,7 @@ import {
 import type {
   DecisionApprovalState,
   DecisionDoubleConfirmChallenge,
+  DecisionExecutionPermission,
   DecisionPersistenceReceipt,
   DecisionSubmitPayload,
   DecisionSubmitResult,
@@ -33,16 +34,104 @@ type DecisionCardState = DecisionApprovalState;
 export type Ip01NeedsYouDecisionItem = NeedsYouDecisionItem;
 export type Ip01DecisionUiResult = DecisionSubmitResult;
 
+export interface Wb30DecisionSubmitPayload extends DecisionSubmitPayload {
+  operationId?: string;
+}
+
+export interface DecisionPendingOperationHandle {
+  operationId: string;
+  decisionId: string;
+  botId: string;
+  expectedVersion?: number;
+  expectedPolicyEpoch?: number;
+  selectedOptionIds: string[];
+  submittedAt: string;
+}
+
+export interface DecisionReconcileRequest {
+  decisionId: string;
+  operationId: string;
+  botId: string;
+  expectedVersion?: number;
+  expectedPolicyEpoch?: number;
+  selectedOptionIds: readonly string[];
+}
+
+export type DecisionOperationReconcileResult =
+  | {
+      status: 'committed';
+      operationId: string;
+      decisionId: string;
+      decisionVersion?: number;
+      selectedOptionIds?: readonly string[];
+      state?: RecordedDecisionState;
+      executionPermission?: DecisionExecutionPermission;
+      receipt: DecisionPersistenceReceipt;
+    }
+  | {
+      status: 'rejected';
+      operationId: string;
+      decisionId: string;
+      decisionVersion?: number;
+      currentDecisionVersion?: number;
+      decisionStillAnswerable: boolean;
+      versionChanged: boolean;
+      canResetChallengeAndReconfirm?: boolean;
+      reason: string;
+      retryable?: boolean;
+    }
+  | {
+      status: 'pending' | 'unknown';
+      operationId: string;
+      decisionId: string;
+      currentDecisionVersion?: number;
+      versionChanged?: boolean;
+      keepLocked?: true;
+      reason?: string;
+    }
+  | {
+      status: 'revoked';
+      operationId: string;
+      decisionId: string;
+      reason: string;
+    }
+  | {
+      status: 'access_lost';
+      operationId: string;
+      decisionId: string;
+      reason?: string;
+    };
+
 export interface NeedsYouDecisionCardProps {
   decision: Ip01NeedsYouDecisionItem;
+  /** Optional actor identity scoping module-level pending handles (prevents A->B->A ghost drafts). */
+  actorId?: string;
   onMarkDecisionRead?: (decisionId: string) => void | Promise<void>;
   onInitiateDecisionConfirm?: (
     decisionId: string,
   ) => Promise<DecisionDoubleConfirmChallenge>;
   onSubmitDecision: (
-    payload: DecisionSubmitPayload,
+    payload: Wb30DecisionSubmitPayload,
   ) => Promise<Ip01DecisionUiResult>;
   onLookupDecision?: (decisionId: string) => Promise<Ip01DecisionUiResult>;
+  /**
+   * Optional WB30 A2 reconciliation callback backed by `GET /operations/:id` + original decision.
+   * A bare 409 `DECISION_RECEIPT_UNVERIFIED` NEVER unlocks `answer_pending` on its own;
+   * only a verified terminal `committed` or `rejected` response from this callback may settle it.
+   */
+  onReconcileDecisionOperation?: (
+    request: DecisionReconcileRequest,
+  ) => Promise<DecisionOperationReconcileResult>;
+  /** Optional host callback invoked when reconciliation reveals the card version changed. */
+  onRefreshDecision?: (decisionId: string) => void | Promise<void>;
+  /** Optional host-managed initial handle / observer for pending operation persistence. */
+  initialPendingOperation?: DecisionPendingOperationHandle | null;
+  onPendingOperationChange?: (
+    decisionId: string,
+    handle: DecisionPendingOperationHandle | null,
+  ) => void;
+  /** Optional verbatim notice (e.g. 54-char BYOS self-use banner) forwarded in submit payload. */
+  displayedNotice?: string;
   onSessionRevoked?: (reason: string) => void;
   compact?: boolean;
   readOnly?: boolean;
@@ -67,8 +156,16 @@ function isRecordedState(state: DecisionCardState | null): state is RecordedDeci
     state === 'report_adopted' || state === 'report_review_authorized' || state === 'deferred';
 }
 
-function requiresExecutionApproval(options: string[]): boolean {
+function requiresExecutionApproval(options: readonly string[]): boolean {
   return !options.some((id) => id === 'reject' || id === 'adopt_report' || id === 'review_report' || id === 'defer');
+}
+
+function inferCommittedStateFromOptions(options: readonly string[]): RecordedDecisionState {
+  if (options.includes('reject')) return 'rejected';
+  if (options.includes('adopt_report')) return 'report_adopted';
+  if (options.includes('review_report')) return 'report_review_authorized';
+  if (options.includes('defer')) return 'deferred';
+  return 'approved_persisted';
 }
 
 const RISK_LABELS = {
@@ -78,21 +175,117 @@ const RISK_LABELS = {
   critical: '关键高危',
 } as const;
 
+// ---------------------------------------------------------------------------
+// Pending Operation Handle Registry (survives cancel / unmount / remount)
+// ---------------------------------------------------------------------------
+
+const pendingDecisionOperationHandles = new Map<
+  string,
+  DecisionPendingOperationHandle
+>();
+let decisionOperationSequence = 0;
+
+function pendingHandleKey(
+  botId: string,
+  decisionId: string,
+  actorId = 'anonymous',
+): string {
+  const normalizedActor = actorId.trim() || 'anonymous';
+  return `${normalizedActor}\u0000${botId}\u0000${decisionId}`;
+}
+
+function mintStableDecisionOperationId(
+  decisionId: string,
+  expectedVersion: number | undefined,
+  expectedPolicyEpoch: number | undefined,
+  selectedOptionIds: readonly string[],
+): string {
+  decisionOperationSequence += 1;
+  const safeDec = decisionId.replace(/[^a-zA-Z0-9._:-]/g, '_').slice(0, 40);
+  const ver = typeof expectedVersion === 'number' ? expectedVersion : 0;
+  const epoch = typeof expectedPolicyEpoch === 'number' ? expectedPolicyEpoch : 0;
+  const optSig = [...selectedOptionIds]
+    .sort()
+    .join('-')
+    .replace(/[^a-zA-Z0-9._-]/g, '_')
+    .slice(0, 24);
+  return `decop_${safeDec}_v${ver}_e${epoch}_${optSig || 'opt'}_${Date.now()}_${decisionOperationSequence}`.slice(
+    0,
+    128,
+  );
+}
+
+/** Clears cached pending handles (used on session revocation or test teardown). */
+export function clearAllPendingDecisionOperationHandles(): void {
+  pendingDecisionOperationHandles.clear();
+}
+
+export function getPendingDecisionOperationHandle(
+  botId: string,
+  decisionId: string,
+  actorId = 'anonymous',
+): DecisionPendingOperationHandle | null {
+  return (
+    pendingDecisionOperationHandles.get(pendingHandleKey(botId, decisionId, actorId)) ??
+    null
+  );
+}
+
 export function NeedsYouDecisionCard(props: NeedsYouDecisionCardProps) {
-  return <DecisionCardContent key={props.decision.id} {...props} />;
+  return (
+    <DecisionCardContent
+      key={`${props.actorId ?? 'anonymous'}\u0000${props.decision.id}`}
+      {...props}
+    />
+  );
 }
 
 function DecisionCardContent({
   decision,
+  actorId = 'anonymous',
   onMarkDecisionRead,
   onInitiateDecisionConfirm,
   onSubmitDecision,
   onLookupDecision,
+  onReconcileDecisionOperation,
+  onRefreshDecision,
+  initialPendingOperation,
+  onPendingOperationChange,
+  displayedNotice,
   onSessionRevoked,
   compact = false,
   readOnly = false,
 }: NeedsYouDecisionCardProps) {
   const highRisk = isHighRiskDecision(decision.riskLevel);
+  const handleKey = pendingHandleKey(decision.botId, decision.id, actorId);
+
+  const authoritativeFromInitialProps =
+    decision.state === 'access_lost' ||
+    decision.state === 'revoked' ||
+    decision.executionPermission === 'revoked' ||
+    (isRecordedState(decision.state) && isValidPersistenceReceipt(decision.receipt));
+
+  const [pendingOperation, setPendingOperation] =
+    useState<DecisionPendingOperationHandle | null>(() => {
+      if (authoritativeFromInitialProps) {
+        pendingDecisionOperationHandles.delete(handleKey);
+        return null;
+      }
+      const restored =
+        initialPendingOperation ??
+        pendingDecisionOperationHandles.get(handleKey) ??
+        null;
+      if (
+        restored &&
+        restored.decisionId === decision.id &&
+        restored.botId === decision.botId
+      ) {
+        pendingDecisionOperationHandles.set(handleKey, restored);
+        return restored;
+      }
+      return null;
+    });
+
   const [markingRead, setMarkingRead] = useState(false);
   const [localRead, setLocalRead] = useState<boolean>(Boolean(decision.isRead));
   const [initiatingConfirm, setInitiatingConfirm] = useState(false);
@@ -101,29 +294,93 @@ function DecisionCardContent({
     useState<DecisionDoubleConfirmChallenge | null>(null);
   const [confirmPhraseInput, setConfirmPhraseInput] = useState('');
 
-  const [selectedIds, setSelectedIds] = useState<string[]>(
-    () => decision.selectedOptionIds ?? [],
-  );
+  const [selectedIds, setSelectedIds] = useState<string[]>(() => {
+    if (!authoritativeFromInitialProps && pendingOperation?.selectedOptionIds.length) {
+      return [...pendingOperation.selectedOptionIds];
+    }
+    return decision.selectedOptionIds ?? [];
+  });
   const [rationale, setRationale] = useState<string>(decision.note ?? '');
   const [stage1ConfirmedAt, setStage1ConfirmedAt] = useState<string | null>(
     null,
   );
-  const [localState, setLocalState] = useState<DecisionCardState | null>(
-    null,
+  const [localState, setLocalState] = useState<DecisionCardState | null>(() =>
+    !authoritativeFromInitialProps && pendingOperation ? 'answer_pending' : null,
   );
   const [localReceipt, setLocalReceipt] =
     useState<DecisionPersistenceReceipt | null>(null);
-  const [localError, setLocalError] = useState<string | null>(null);
+  const [localError, setLocalError] = useState<string | null>(() =>
+    !authoritativeFromInitialProps && pendingOperation
+      ? '存在未核实终态的提交，请先查询原决定核对，禁止重复提交。'
+      : null,
+  );
   const [localRevokedReason, setLocalRevokedReason] = useState<string | null>(
     null,
   );
   const [localExecutionRevoked, setLocalExecutionRevoked] = useState(false);
+
+  const prevVersionRef = useRef<number | undefined>(decision.version);
+
+  const persistPendingHandle = (next: DecisionPendingOperationHandle | null) => {
+    if (next) {
+      pendingDecisionOperationHandles.set(handleKey, next);
+    } else {
+      pendingDecisionOperationHandles.delete(handleKey);
+    }
+    setPendingOperation(next);
+    onPendingOperationChange?.(decision.id, next);
+  };
+
+  const resetChallengeState = () => {
+    setChallenge(null);
+    setStage1ConfirmedAt(null);
+    setConfirmPhraseInput('');
+  };
 
   useEffect(() => {
     if (decision.isRead) {
       setLocalRead(true);
     }
   }, [decision.isRead]);
+
+  // Clear cached pending handles whenever authoritative props settle or revoke the card.
+  useEffect(() => {
+    const settledByProps =
+      decision.state === 'access_lost' ||
+      decision.state === 'revoked' ||
+      decision.executionPermission === 'revoked' ||
+      (isRecordedState(decision.state) && isValidPersistenceReceipt(decision.receipt));
+    if (settledByProps && pendingOperation) {
+      pendingDecisionOperationHandles.delete(handleKey);
+      setPendingOperation(null);
+      onPendingOperationChange?.(decision.id, null);
+    }
+  }, [
+    decision.executionPermission,
+    decision.id,
+    decision.receipt,
+    decision.state,
+    handleKey,
+    onPendingOperationChange,
+    pendingOperation,
+  ]);
+
+  // If the server card version changes while not locked in answer_pending, clear stale challenge & options.
+  useEffect(() => {
+    const prevVersion = prevVersionRef.current;
+    prevVersionRef.current = decision.version;
+    if (
+      prevVersion !== undefined &&
+      decision.version !== undefined &&
+      prevVersion !== decision.version &&
+      !pendingOperation
+    ) {
+      setChallenge(null);
+      setStage1ConfirmedAt(null);
+      setConfirmPhraseInput('');
+      setSelectedIds(decision.selectedOptionIds ?? []);
+    }
+  }, [decision.selectedOptionIds, decision.version, pendingOperation]);
 
   const accessLost = decision.state === 'access_lost' || localState === 'access_lost';
   const authorityRevoked = decision.state === 'revoked' || decision.executionPermission === 'revoked';
@@ -147,7 +404,11 @@ function DecisionCardContent({
     decision.revokedReason ||
     '当前决定的执行许可已收回，提交操作已锁定。';
 
-  const applyResponse = (response: Ip01DecisionUiResult) => {
+  const applyResponse = (
+    response: Ip01DecisionUiResult,
+    source: 'submit' | 'lookup',
+    activeHandle?: DecisionPendingOperationHandle | null,
+  ): 'settled' | 'needs_reconcile' => {
     setLocalReceipt(null);
     setLocalError(null);
     if (response?.ok && isRecordedState(response.state) &&
@@ -156,40 +417,215 @@ function DecisionCardContent({
       setLocalState(response.state);
       setLocalReceipt(response.receipt);
       setLocalExecutionRevoked('executionPermission' in response && response.executionPermission === 'revoked');
-      return;
+      resetChallengeState();
+      persistPendingHandle(null);
+      return 'settled';
     }
     if (response && !response.ok) {
       const { code, httpStatus, message } = response;
       if (code === 'ACCESS_LOST' || code === 'UNAUTHENTICATED_CLEAR_SCREEN' || httpStatus === 401) {
         setLocalState('access_lost');
-        if (code === 'UNAUTHENTICATED_CLEAR_SCREEN' || httpStatus === 401) onSessionRevoked?.(message);
-        return;
+        resetChallengeState();
+        if (code === 'UNAUTHENTICATED_CLEAR_SCREEN' || httpStatus === 401) {
+          clearAllPendingDecisionOperationHandles();
+          setPendingOperation(null);
+          onPendingOperationChange?.(decision.id, null);
+          onSessionRevoked?.(message);
+        } else {
+          persistPendingHandle(null);
+        }
+        return 'settled';
       }
       if (code === 'DECISION_REVOKED' || code === 'CONTROL_EPOCH_STALE' ||
           code === 'STALE_CONTROL_EPOCH' || code === 'REVOKED' ||
           (response.revoked === true && code !== 'STALE_POLICY_EPOCH')) {
         setLocalState('revoked');
         setLocalRevokedReason(response.revokedReason ?? message);
-        if (code === 'CONTROL_EPOCH_STALE' || httpStatus === 401) onSessionRevoked?.(message);
-        return;
+        resetChallengeState();
+        persistPendingHandle(null);
+        if (code === 'CONTROL_EPOCH_STALE' || httpStatus === 401) {
+          clearAllPendingDecisionOperationHandles();
+          onSessionRevoked?.(message);
+        }
+        return 'settled';
       }
-      if (code === 'DECISION_PERMISSION_DENIED' || code === 'DOUBLE_CONFIRM_REQUIRED' ||
-          code === 'CONFLICT_PARAMS_OR_INVALIDATED') {
+      // On initial submit, explicit immediate rejection codes may return to read;
+      // on lookup of an already answer_pending operation, bare 409 MUST NEVER unlock without reconcile.
+      if (
+        source === 'submit' &&
+        (code === 'DECISION_PERMISSION_DENIED' ||
+          code === 'DOUBLE_CONFIRM_REQUIRED' ||
+          code === 'CONFLICT_PARAMS_OR_INVALIDATED')
+      ) {
         setLocalState('read');
         setLocalError(message);
-        return;
+        resetChallengeState();
+        persistPendingHandle(null);
+        return 'settled';
       }
+      if (source === 'lookup' && (httpStatus === 409 || code === 'DECISION_RECEIPT_UNVERIFIED')) {
+        if (activeHandle) {
+          persistPendingHandle(activeHandle);
+        }
+        setLocalState('answer_pending');
+        setLocalError('原决定回执暂未核实（409），保持答复待核，请核对提交终态。');
+        return 'needs_reconcile';
+      }
+    }
+    if (activeHandle) {
+      persistPendingHandle(activeHandle);
     }
     setLocalState('answer_pending');
     setLocalError('暂未取得可核对的答复，请查询原决定。');
+    return 'needs_reconcile';
+  };
+
+  const applyReconcileResult = (
+    reconciled: DecisionOperationReconcileResult,
+    handle: DecisionPendingOperationHandle,
+  ) => {
+    if (
+      reconciled.operationId !== handle.operationId ||
+      reconciled.decisionId !== decision.id
+    ) {
+      setLocalState('answer_pending');
+      setLocalError('核对回执与当前待核提交不匹配，保持答复待核。');
+      return;
+    }
+
+    if (reconciled.status === 'access_lost') {
+      setLocalState('access_lost');
+      resetChallengeState();
+      clearAllPendingDecisionOperationHandles();
+      setPendingOperation(null);
+      onPendingOperationChange?.(decision.id, null);
+      onSessionRevoked?.(reconciled.reason ?? '查看权限已失效。');
+      return;
+    }
+
+    if (reconciled.status === 'revoked') {
+      setLocalState('revoked');
+      setLocalRevokedReason(reconciled.reason);
+      resetChallengeState();
+      persistPendingHandle(null);
+      return;
+    }
+
+    if (reconciled.status === 'committed') {
+      if (!isValidPersistenceReceipt(reconciled.receipt)) {
+        setLocalState('answer_pending');
+        setLocalError('核对返回缺少有效服务端回执，保持答复待核。');
+        return;
+      }
+      const committedOptions =
+        reconciled.selectedOptionIds && reconciled.selectedOptionIds.length > 0
+          ? [...reconciled.selectedOptionIds]
+          : handle.selectedOptionIds;
+      const finalState: RecordedDecisionState =
+        reconciled.state && isRecordedState(reconciled.state)
+          ? reconciled.state
+          : inferCommittedStateFromOptions(committedOptions);
+      setSelectedIds(committedOptions);
+      setLocalState(finalState);
+      setLocalReceipt(reconciled.receipt);
+      setLocalExecutionRevoked(reconciled.executionPermission === 'revoked');
+      setLocalError(null);
+      resetChallengeState();
+      persistPendingHandle(null);
+      return;
+    }
+
+    if (reconciled.status === 'rejected') {
+      // Version changed on the original card: clear old challenge AND clear old options, trigger refresh, NEVER auto-submit.
+      if (reconciled.versionChanged) {
+        resetChallengeState();
+        setSelectedIds([]);
+        persistPendingHandle(null);
+        void onRefreshDecision?.(decision.id);
+        if (reconciled.decisionStillAnswerable) {
+          setLocalState('read');
+          setLocalError(
+            reconciled.reason
+              ? `原决定版本已变更，已清空旧选项，请重读后重新确认：${reconciled.reason}`
+              : '原决定版本已变更，已清空旧选项，请重读后重新确认。',
+          );
+        } else {
+          setLocalState('answer_pending');
+          setLocalError(
+            '原决定版本已变更且当前不可继续答复，请刷新查看最新状态。',
+          );
+        }
+        return;
+      }
+
+      // Terminal rejected + original card still answerable + same version:
+      // clear old challenge and return to `read` so the human may explicitly re-confirm.
+      if (
+        reconciled.decisionStillAnswerable &&
+        reconciled.canResetChallengeAndReconfirm !== false
+      ) {
+        resetChallengeState();
+        persistPendingHandle(null);
+        setLocalState('read');
+        setLocalError(
+          reconciled.reason
+            ? `原提交已被服务端拒绝，旧挑战已清理，可重新确认：${reconciled.reason}`
+            : '原提交已被服务端拒绝，旧挑战已清理，可重新确认。',
+        );
+        return;
+      }
+
+      // Rejected, but card is no longer answerable (e.g. already resolved/closed elsewhere).
+      resetChallengeState();
+      setSelectedIds([]);
+      persistPendingHandle(null);
+      void onRefreshDecision?.(decision.id);
+      setLocalState('answer_pending');
+      setLocalError(
+        reconciled.reason
+          ? `原决定当前不可继续答复：${reconciled.reason}`
+          : '原决定当前不可继续答复，请刷新查看最新状态。',
+      );
+      return;
+    }
+
+    // `pending` or `unknown`: MUST remain strictly locked in `answer_pending` and retain pending handle.
+    setLocalState('answer_pending');
+    setLocalError(
+      reconciled.status === 'pending'
+        ? '原提交仍在服务端处理中，保持答复待核，请稍后再次核对。'
+        : '暂未核实原提交终态，保持答复待核，禁止重复提交。',
+    );
   };
 
   const lookupOriginal = async () => {
-    if (!onLookupDecision || lookingUp || visualState !== 'answer_pending' || isRevoked) return;
+    const canLookup = Boolean(onLookupDecision);
+    const canReconcile = Boolean(onReconcileDecisionOperation && pendingOperation);
+    if ((!canLookup && !canReconcile) || lookingUp || visualState !== 'answer_pending' || isRevoked) {
+      return;
+    }
     setLookingUp(true);
     try {
-      applyResponse(await onLookupDecision(decision.id));
+      let shouldReconcile = true;
+      if (onLookupDecision) {
+        const lookupRes = await onLookupDecision(decision.id);
+        const outcome = applyResponse(lookupRes, 'lookup', pendingOperation);
+        shouldReconcile = outcome === 'needs_reconcile';
+      }
+
+      if (shouldReconcile && onReconcileDecisionOperation && pendingOperation) {
+        const reconciled = await onReconcileDecisionOperation({
+          decisionId: decision.id,
+          operationId: pendingOperation.operationId,
+          botId: decision.botId,
+          expectedVersion: pendingOperation.expectedVersion,
+          expectedPolicyEpoch: pendingOperation.expectedPolicyEpoch,
+          selectedOptionIds: [...pendingOperation.selectedOptionIds],
+        });
+        applyReconcileResult(reconciled, pendingOperation);
+      }
     } catch {
+      setLocalState('answer_pending');
       setLocalError('暂未取得可核对的答复，请稍后查询原决定。');
     } finally {
       setLookingUp(false);
@@ -270,19 +706,40 @@ function DecisionCardContent({
     const stage2Ms = Math.max(Date.now(), Number.isFinite(stage1Ms) ? stage1Ms + 1 : Date.now());
     const confirmedStage2At = new Date(stage2Ms).toISOString();
 
+    const expectedVersion = challenge?.version ?? decision.version;
+    const expectedPolicyEpoch = challenge?.policyEpoch ?? decision.policyEpoch;
+    const operationId = mintStableDecisionOperationId(
+      decision.id,
+      expectedVersion,
+      expectedPolicyEpoch,
+      selectedIds,
+    );
+    const submittedHandle: DecisionPendingOperationHandle = {
+      operationId,
+      decisionId: decision.id,
+      botId: decision.botId,
+      expectedVersion,
+      expectedPolicyEpoch,
+      selectedOptionIds: [...selectedIds],
+      submittedAt: confirmedStage2At,
+    };
+
     setLocalError(null);
     setLocalState('pending_verify');
     setLocalReceipt(null);
+    persistPendingHandle(submittedHandle);
 
-    const payload: DecisionSubmitPayload = {
+    const payload: Wb30DecisionSubmitPayload = {
+      operationId,
       decisionId: decision.id,
       botId: decision.botId,
       selectedOptionIds: [...selectedIds],
       rationale: rationale.trim() ? rationale.trim() : undefined,
       confirmedStage1At: stage1ConfirmedAt,
       confirmedStage2At,
-      expectedVersion: challenge?.version ?? decision.version,
-      expectedPolicyEpoch: challenge?.policyEpoch ?? decision.policyEpoch,
+      ...(displayedNotice !== undefined ? { displayedNotice } : {}),
+      expectedVersion,
+      expectedPolicyEpoch,
       ...(requiresPhraseMatch && challenge?.challengeToken
         ? {
             doubleConfirm: {
@@ -294,8 +751,9 @@ function DecisionCardContent({
     };
 
     try {
-      applyResponse(await onSubmitDecision(payload));
+      applyResponse(await onSubmitDecision(payload), 'submit', submittedHandle);
     } catch {
+      persistPendingHandle(submittedHandle);
       setLocalState('answer_pending');
       setLocalError('答复暂未收到，请查询原决定。');
     } finally {
@@ -334,12 +792,17 @@ function DecisionCardContent({
     );
   }
 
+  const canTriggerLookup = Boolean(
+    onLookupDecision || (onReconcileDecisionOperation && pendingOperation),
+  );
+
   return (
     <article
       className="p1-decision-card"
       data-testid={`decision-card-${decision.id}`}
       data-decision-state={visualState}
       data-risk-level={decision.riskLevel}
+      data-pending-operation-id={pendingOperation?.operationId}
       aria-label={`待拍板决策：${decision.title}`}
       style={{ minWidth: 0, overflowWrap: 'anywhere' }}
     >
@@ -503,12 +966,13 @@ function DecisionCardContent({
         </div>
       )}
 
-      {visualState === 'answer_pending' && onLookupDecision && !isRevoked && (
+      {visualState === 'answer_pending' && canTriggerLookup && !isRevoked && (
         <button
           type="button"
           className="p1-btn"
           disabled={lookingUp}
           onClick={() => { void lookupOriginal(); }}
+          data-testid={`decision-lookup-btn-${decision.id}`}
         >
           {lookingUp ? '查询中…' : '查询原决定'}
         </button>
@@ -634,9 +1098,7 @@ function DecisionCardContent({
                   className="p1-btn"
                   disabled={isPending}
                   onClick={() => {
-                    setStage1ConfirmedAt(null);
-                    setChallenge(null);
-                    setConfirmPhraseInput('');
+                    resetChallengeState();
                   }}
                 >
                   返回修改

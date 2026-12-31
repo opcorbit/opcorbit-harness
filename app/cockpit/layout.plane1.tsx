@@ -1,6 +1,8 @@
 import type { Metadata } from 'next';
 import type { ReactNode } from 'react';
 import '@opcorbit/plane1-cockpit-ui/styles.css';
+import './workbench.css';
+import './stories/stories.css';
 
 export const metadata: Metadata = {
   title: 'OpcOrbit Plane 1 驾驶舱 · 三区单焦点工作台',

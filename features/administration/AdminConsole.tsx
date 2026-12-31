@@ -48,6 +48,7 @@ import { KnowledgeSkillsPanel } from './KnowledgeSkillsPanel';
 import { PersonalAutomationPanel } from './PersonalAutomationPanel';
 
 export interface AdminConsoleProps {
+  initialTab?: AdminTab;
   initialData: AdminInitialData;
   hasLiveSession?: boolean;
 }
@@ -152,6 +153,7 @@ function createClientOperationId(prefix: string): string {
 }
 
 export function AdminConsole({
+  initialTab = 'my-bots',
   initialData,
   hasLiveSession = false,
 }: AdminConsoleProps) {
@@ -165,7 +167,7 @@ export function AdminConsole({
     localServiceRef.current = new AgentLifecycleService(repo);
   }
 
-  const [activeTab, setActiveTab] = useState<AdminTab>('my-bots');
+  const [activeTab, setActiveTab] = useState<AdminTab>(initialTab);
   const [bots, setBots] = useState<BotInstanceAggregate[]>(initialData.bots);
   const [selectedBotId, setSelectedBotId] = useState<string>(
     initialData.bots[0]?.bot.botId ?? '',

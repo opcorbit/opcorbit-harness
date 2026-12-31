@@ -59,6 +59,7 @@ export interface KnowledgeSkillsInitialData {
 }
 
 export interface KnowledgeSkillsPanelProps {
+  initialTab?: PanelTab;
   initialData?: KnowledgeSkillsInitialData;
   hasLiveSession?: boolean;
 }
@@ -130,6 +131,7 @@ const RECOMMENDATION_LABELS: Record<
 };
 
 export function KnowledgeSkillsPanel({
+  initialTab = 'knowledge-candidates',
   initialData,
   hasLiveSession = false,
 }: KnowledgeSkillsPanelProps) {
@@ -149,7 +151,7 @@ export function KnowledgeSkillsPanel({
     knowledgeServiceRef.current = getKnowledgeSkillsService();
   }
 
-  const [activeTab, setActiveTab] = useState<PanelTab>('knowledge-candidates');
+  const [activeTab, setActiveTab] = useState<PanelTab>(initialTab);
   const [notice, setNotice] = useState<{
     tone: 'good' | 'warn';
     message: string;

@@ -24,6 +24,7 @@ import type {
 import type { CaptureCategory } from '@/domain/daily/capture-priority-p6-opt';
 
 export interface SyntheticMailCapturePanelProps {
+  initialTab?: ActiveWorkspaceTab;
   operatorLabel?: string;
   projectLabel?: string;
 }
@@ -321,10 +322,11 @@ const CAPTURE_CATEGORY_LABELS: Record<CaptureCategory, string> = {
 };
 
 export function SyntheticMailCapturePanel({
+  initialTab = 'p7_mail',
   operatorLabel = '值守负责人',
   projectLabel = '合成试点项目甲',
 }: SyntheticMailCapturePanelProps) {
-  const [activeTab, setActiveTab] = useState<ActiveWorkspaceTab>('p7_mail');
+  const [activeTab, setActiveTab] = useState<ActiveWorkspaceTab>(initialTab);
   const [threads, setThreads] = useState<UiMailThread[]>(INITIAL_THREADS);
   const [draft, setDraft] = useState<UiMailDraft>(INITIAL_DRAFT);
   const [lockScreenMode, setLockScreenMode] = useState(false);

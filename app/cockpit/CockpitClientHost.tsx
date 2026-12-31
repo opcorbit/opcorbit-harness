@@ -11,6 +11,7 @@
 
 import { useCallback } from 'react';
 import { Plane1ThinHostApp } from '@opcorbit/plane1-cockpit-runtime/host';
+import { UnifiedWorkbench } from './UnifiedWorkbench';
 import type {
   Plane1HostBootstrapConfig,
   Plane1HostBridge,
@@ -71,6 +72,7 @@ export function CockpitClientHost({ config }: CockpitClientHostProps) {
       <div style={{ flex: 1, minHeight: 0, display: 'flex' }}>
         <Plane1ThinHostApp
           config={config}
+          ownerWorkspace={config.webWorkspace ? UnifiedWorkbench : undefined}
           sessionToken=""
           readSessionToken={readSessionToken}
           requestHumanConfirmToken={requestHumanConfirmToken}

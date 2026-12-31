@@ -2,8 +2,22 @@ import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import {
   ExtendedLifecycleOptRecordSchema,
-  type ExtendedLifecycleOptRecord,
 } from '@contracts/extended-w3';
+import type {
+  AffectedWorkDecision,
+  ClassifiedGrokEvent,
+  CorrelatedGrokGroup,
+  GrokEventRole,
+  GrokMeteringAttribution,
+  GrokSeparationResult,
+  InFlightActionExposure,
+  ManualDegradeViewResult,
+  MultiToolInventoryEntry,
+  MultiToolInventoryResult,
+  QuotaDegradeEvaluationResult,
+  ToolVersionArtifact,
+  ToolVersionComparisonRow,
+} from '@contracts/capability-degrade';
 import {
   ActorIdSchema,
   IsoTimestampSchema,
@@ -11,6 +25,22 @@ import {
   Sha256HexSchema,
   TenantIdSchema,
 } from '@contracts/identity';
+
+export type {
+  AffectedWorkDecision,
+  ClassifiedGrokEvent,
+  CorrelatedGrokGroup,
+  GrokEventRole,
+  GrokMeteringAttribution,
+  GrokSeparationResult,
+  InFlightActionExposure,
+  ManualDegradeViewResult,
+  MultiToolInventoryEntry,
+  MultiToolInventoryResult,
+  QuotaDegradeEvaluationResult,
+  ToolVersionArtifact,
+  ToolVersionComparisonRow,
+};
 
 export class CapabilityDegradeDomainError extends Error {
   readonly code: string;
@@ -85,74 +115,34 @@ export const GrokSeparationInputSchema = z.object({
   generatedAt: IsoTimestampSchema.optional(),
 });
 
-export type GrokEventRole = z.infer<typeof GrokEventRoleSchema>;
 export type GrokActivityRecord = z.infer<typeof GrokActivityRecordSchema>;
 export type GrokSeparationInput = z.input<typeof GrokSeparationInputSchema>;
 
-export type GrokMeteringAttribution =
-  | 'grok_bot_channel'
-  | 'grok_cli_channel'
-  | 'grok_api_direct'
-  | 'service_status_only';
-
-export interface ClassifiedGrokEvent {
-  eventId: string;
-  role: GrokEventRole;
-  displayName: string;
-  originApp: string;
-  receivingTool: string;
-  knownModel: string;
-  invocationType: 'bot_chat' | 'cli_invocation' | 'model_api_call' | 'connection_status';
-  meteringAttribution: GrokMeteringAttribution;
-  verifiableCorrelationId: string | null;
-  costKnown: boolean;
-  costCents: number | null;
-  currency: string;
-  mergedMirrorKeys: string[];
-  observedAt: string;
-}
-
-export interface CorrelatedGrokGroup {
-  verifiableCorrelationId: string;
-  rolesPresent: GrokEventRole[];
-  eventIds: string[];
-  originApps: string[];
-  receivingTools: string[];
-  knownModels: string[];
-  basis: 'verifiable_correlation_id';
-}
-
-export interface GrokSeparationResult {
-  usId: 'US-161';
-  runId: string;
-  tenantId: string;
-  projectId: string;
-  actorId: string;
-  syntheticOnly: true;
-  isolatedFromChannels: readonly ['byok', 'byos_internal_self_use', 'n1x_vllm'];
-  crossChannelInferenceForbidden: true;
-  zeroCrossInferenceByNameOrTime: true;
-  connectionEventsExcludedFromChatAndBilling: true;
-  mirrorsNeverInflateCount: true;
-  rawEventCount: number;
-  dedupedEventCount: number;
-  duplicateMirrorsCollapsed: number;
-  botChatCount: number;
-  cliInvocationCount: number;
-  apiCallCount: number;
-  billableEventCount: number;
-  serviceStatusEventCount: number;
-  knownGrokSpendCents: number;
-  unknownGrokCostCount: number;
-  botEvents: ClassifiedGrokEvent[];
-  cliEvents: ClassifiedGrokEvent[];
-  apiEvents: ClassifiedGrokEvent[];
-  serviceStatusEvents: ClassifiedGrokEvent[];
-  correlatedGroups: CorrelatedGrokGroup[];
-  uncorrelatedEvents: ClassifiedGrokEvent[];
-  l2Record: ExtendedLifecycleOptRecord;
-  generatedAt: string;
-}
+// Compile-time bidirectional assignability guards (zero runtime overhead):
+// ensure hand-authored shared contract types in `contracts/capability-degrade.ts`
+// never drift from the authoritative Zod schemas in this module.
+type AssertExactEqual<A, B> =
+  (<T>() => T extends A ? 1 : 2) extends (<T>() => T extends B ? 1 : 2)
+    ? true
+    : never;
+type _GrokEventRoleMatchesSchema = AssertExactEqual<
+  GrokEventRole,
+  z.infer<typeof GrokEventRoleSchema>
+>;
+type _ToolVersionArtifactMatchesSchema = AssertExactEqual<
+  ToolVersionArtifact,
+  z.infer<typeof ToolVersionArtifactSchema>
+>;
+type _InFlightActionExposureMatchesSchema = AssertExactEqual<
+  InFlightActionExposure,
+  z.infer<typeof InFlightActionExposureSchema>
+>;
+const _CAPABILITY_DEGRADE_SCHEMA_PARITY: readonly [
+  _GrokEventRoleMatchesSchema,
+  _ToolVersionArtifactMatchesSchema,
+  _InFlightActionExposureMatchesSchema,
+] = [true, true, true];
+void _CAPABILITY_DEGRADE_SCHEMA_PARITY;
 
 function classifyRoleMetadata(role: GrokEventRole): {
   invocationType: ClassifiedGrokEvent['invocationType'];
@@ -405,57 +395,12 @@ export const ManualToolEvidenceBackfillSchema = z.object({
 export type ExternalToolInventoryItemInput = z.input<
   typeof ExternalToolInventoryItemInputSchema
 >;
-export type ToolVersionArtifact = z.infer<typeof ToolVersionArtifactSchema>;
 export type BuildMultiToolInventoryInput = z.input<
   typeof BuildMultiToolInventoryInputSchema
 >;
 export type ManualToolEvidenceBackfill = z.infer<
   typeof ManualToolEvidenceBackfillSchema
 >;
-
-export interface MultiToolInventoryEntry {
-  toolId: string;
-  toolName: string;
-  vendor: string;
-  evidenceStatus: 'verified' | 'pending_verification';
-  evidenceDate: string | null;
-  sourceRef: string | null;
-  verifiableCapabilities: string[];
-  knownGaps: string[];
-  allowedNextSteps: string[];
-  connectionActivated: false;
-  manualBackfillAllowed: true;
-}
-
-export interface ToolVersionComparisonRow {
-  targetVersion: string;
-  claudeCodeReviews: ToolVersionArtifact[];
-  cursorChanges: ToolVersionArtifact[];
-  versionAligned: boolean;
-  mismatchReason: string | null;
-  countsAsUserUtterance: false;
-}
-
-export interface MultiToolInventoryResult {
-  usId: 'US-162';
-  inventoryId: string;
-  tenantId: string;
-  projectId: string;
-  actorId: string;
-  syntheticOnly: true;
-  inventoryOnly: true;
-  connectionsActivatedCount: 0;
-  executionCapabilitiesAddedCount: 0;
-  delegationsInitiated: 0;
-  externalChangesAndReviewsCountAsUserSpeech: false;
-  userUtteranceCountDelta: 0;
-  verifiedCount: number;
-  pendingVerificationCount: number;
-  entries: MultiToolInventoryEntry[];
-  versionComparisons: ToolVersionComparisonRow[];
-  l2Record: ExtendedLifecycleOptRecord;
-  generatedAt: string;
-}
 
 export function buildMultiToolCapabilityInventory(
   rawInput: BuildMultiToolInventoryInput,
@@ -715,79 +660,10 @@ export const EvaluateQuotaDegradeInputSchema = z.object({
 });
 
 export type SharedBucketAliasUsage = z.infer<typeof SharedBucketAliasUsageSchema>;
-export type InFlightActionExposure = z.infer<typeof InFlightActionExposureSchema>;
 export type UnsentActionCandidate = z.infer<typeof UnsentActionCandidateSchema>;
 export type EvaluateQuotaDegradeInput = z.input<
   typeof EvaluateQuotaDegradeInputSchema
 >;
-
-export interface AffectedWorkDecision {
-  actionId: string;
-  workItemId: string;
-  title: string;
-  essential: boolean;
-  disposition: 'held_manual_only' | 'blocked_quota_unknown' | 'eligible_normal_dispatch';
-  dispatched: boolean;
-  reason: string;
-  manualPathRequiresOriginalPermission: true;
-}
-
-export interface QuotaDegradeEvaluationResult {
-  usId: 'US-157';
-  evaluationId: string;
-  tenantId: string;
-  projectId: string;
-  actorId: string;
-  payerEntity: string;
-  billingCycle: string;
-  quotaBucketId: string;
-  currency: string;
-  syntheticOnly: true;
-  thresholdSource: string;
-  quotaUpdatedAt: string;
-  quotaKnown: boolean;
-  allAliasesMergedIntoSharedBucket: true;
-  mergedAliasIds: string[];
-  bucketLimitCents: number | null;
-  mergedConsumedCents: number;
-  inFlightExposureLockedCents: number;
-  knownRemainingCents: number | null;
-  remainingRatioPct: number | null;
-  mode: 'normal' | 'manual_degraded';
-  degradeTriggerReason:
-    | 'none'
-    | 'quota_unknown_fail_closed'
-    | 'near_quota_threshold_reached'
-    | 'manually_tightened';
-  quotaUnknownBlockedDependentActions: boolean;
-  unsentActionsDispatched: number;
-  unsentNonEssentialDispatched: number;
-  inFlightExposureRemainsLocked: true;
-  inFlightExposureReleasedPrematurely: false;
-  manualViewAutoRetriesTriggered: 0;
-  silentPathSwitchTriggered: false;
-  manualPathRequiresOriginalPermission: true;
-  inFlightLedger: InFlightActionExposure[];
-  affectedWorkItems: AffectedWorkDecision[];
-  l2Record: ExtendedLifecycleOptRecord;
-  evaluatedAt: string;
-}
-
-export interface ManualDegradeViewResult {
-  evaluationId: string;
-  quotaBucketId: string;
-  mode: 'normal' | 'manual_degraded';
-  thresholdSource: string;
-  knownRemainingCents: number | null;
-  quotaUpdatedAt: string;
-  inFlightExposureLockedCents: number;
-  heldManualActionCount: number;
-  autoRetriesTriggered: 0;
-  silentPathSwitchTriggered: false;
-  newCallsInitiated: 0;
-  viewedByActorId: string;
-  viewedAt: string;
-}
 
 export interface ManualPathExecutionResult {
   actionId: string;
