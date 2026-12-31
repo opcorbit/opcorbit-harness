@@ -1603,9 +1603,9 @@ function checkMarkdownLinks(root) {
     }
   }
 
-  function validateTarget(relPath, fullPath, lineNumber, rawTarget, isAngle) {
+  function validateTarget(relPath, fullPath, readPath, lineNumber, rawTarget, isAngle) {
     const target = rawTarget.trim();
-    if (!target || target.startsWith('#') || externalSchemeRegex.test(target)) return;
+    if (!target || externalSchemeRegex.test(target)) return;
     if (isAngle && relPath.startsWith('work/_templates/')) return;
 
     const hashIdx = target.indexOf('#');
@@ -1625,7 +1625,15 @@ function checkMarkdownLinks(root) {
         // Keep raw anchor
       }
     }
-    if (!pathPart) return;
+    if (!pathPart) {
+      if (anchor) {
+        const slugs = getHeadingSlugs(readPath);
+        if (!slugs.has(anchor.toLowerCase())) {
+          violations.push(issue(relPath, lineNumber, `Broken markdown heading anchor: ${target}`));
+        }
+      }
+      return;
+    }
 
     if (pathPart.startsWith('/') || /^[A-Za-z]:[\\/]/.test(pathPart)) {
       violations.push(issue(relPath, lineNumber, `Absolute markdown link path is not allowed: ${target}`));
@@ -1704,13 +1712,13 @@ function checkMarkdownLinks(root) {
       if (defLines.has(lineNumber)) continue;
       for (const { target, isAngle } of extractInlineLinks(text)) {
         checkedLinks++;
-        validateTarget(relPath, fullPath, lineNumber, target, isAngle);
+        validateTarget(relPath, fullPath, readPath, lineNumber, target, isAngle);
       }
     }
 
     for (const { target, isAngle, lineNumber } of refDefs.values()) {
       checkedLinks++;
-      validateTarget(relPath, fullPath, lineNumber, target, isAngle);
+      validateTarget(relPath, fullPath, readPath, lineNumber, target, isAngle);
     }
   }
 

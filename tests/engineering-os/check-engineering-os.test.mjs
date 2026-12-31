@@ -312,7 +312,7 @@ describe('engineering OS gate', { concurrency: 8 }, () => {
     assert.equal(check(root).errorCount, 0);
   });
 
-  test('markdown-links blocks missing files, bad heading anchors, broken reference links, absolute/escape paths, and dangling .md symlinks (NEG-1)', async (t) => {
+  test('markdown-links blocks missing files, bad heading anchors, same-page broken anchors, broken reference links, absolute/escape paths, and dangling .md symlinks (NEG-1)', async (t) => {
     const { root, write } = await fixture(t, { linked: true });
     await write('docs/guide.md', [
       '# Guide',
@@ -321,6 +321,7 @@ describe('engineering OS gate', { concurrency: 8 }, () => {
       '[ref-broken][dead]',
       '[abs](/etc/hosts)',
       '[escape](../../../outside.md)',
+      '[broken-self](#no-such-local-heading)',
       '',
       '[dead]: ./missing-ref.md "ref title"',
     ].join('\n') + '\n');
@@ -331,11 +332,12 @@ describe('engineering OS gate', { concurrency: 8 }, () => {
     expectFailure(report, 'markdown-links', 'docs/guide.md', 3, /heading anchor/i);
     expectFailure(report, 'markdown-links', 'docs/guide.md', 5, /absolute markdown link/i);
     expectFailure(report, 'markdown-links', 'docs/guide.md', 6, /escapes repository root/i);
-    expectFailure(report, 'markdown-links', 'docs/guide.md', 8, /broken markdown link/i);
+    expectFailure(report, 'markdown-links', 'docs/guide.md', 7, /heading anchor/i);
+    expectFailure(report, 'markdown-links', 'docs/guide.md', 9, /broken markdown link/i);
     expectFailure(report, 'markdown-links', 'docs/dangling.md', null, /broken markdown symbolic link/i);
   });
 
-  test('markdown-links accepts titles, angle-bracket spaced paths, Chinese/duplicate heading slugs, reference links, and ignores code/comments', async (t) => {
+  test('markdown-links accepts titles, angle-bracket spaced paths, Chinese/duplicate heading slugs, valid same-page anchors, reference links, and ignores code/comments', async (t) => {
     const { root, write } = await fixture(t, { linked: true });
     await write('docs/with spaces.md', [
       '# 5. Three `Elemental` **Skills**',
@@ -345,12 +347,15 @@ describe('engineering OS gate', { concurrency: 8 }, () => {
     ].join('\n') + '\n');
     await write('docs/valid.md', [
       '# Valid Links',
+      '## Actual Heading',
+      '## Actual Heading',
       '[with-dbl-title](../BETS.md "Bets doc")',
       "[with-sgl-title](../BETS.md 'Bets doc')",
       '[spaced](<with spaces.md#5-three-elemental-skills> "spaced")',
       '[zh](<with spaces.md#中文标题-test>)',
       '[dup](<with spaces.md#duplicate-heading-1>)',
       '[ref-ok][okref]',
+      '[valid-self](#actual-heading) [valid-self-dup](#actual-heading-1) [empty-hash](#)',
       '[external](https://example.com/missing) [mail](mailto:a@b.invalid) [same](#valid-links)',
       'Inline code `[not-a-link](./missing-inline.md)` is ignored.',
       '<!-- [comment-link](./missing-comment.md) -->',
