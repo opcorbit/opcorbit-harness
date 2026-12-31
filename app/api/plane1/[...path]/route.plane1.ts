@@ -28,6 +28,7 @@ export const dynamic = 'force-dynamic';
 const DEFAULT_RUNTIME_URL = 'http://127.0.0.1:4310';
 const SAFE_SEGMENT_PATTERN = /^[A-Za-z0-9._:-]{1,128}$/;
 const SESSION_TOKEN_HEADER = 'x-opcorbit-session-token';
+const DISABLE_DEFAULT_SESSION_HEADER = 'x-opcorbit-disable-default-session';
 const HUMAN_CONFIRM_HEADER = 'x-opcorbit-human-confirm-token';
 
 const LOOPBACK_HOST_PATTERNS: readonly RegExp[] = [
@@ -269,12 +270,11 @@ async function proxyPlane1Request(
 
   // Inject out-of-band server-side session token ONLY after Host + Origin + opt-in checks passed.
   // NEVER auto-inject humanConfirmToken: high-risk human confirmations must come explicitly from operator bridge!
-  const clientSessionToken = req.headers.get(SESSION_TOKEN_HEADER)?.trim();
-  const envSessionToken = process.env.PLANE1_SESSION_TOKEN?.trim();
-  const effectiveSessionToken =
-    clientSessionToken && clientSessionToken.length > 0
-      ? clientSessionToken
-      : envSessionToken;
+  const clientSessionToken = req.headers.get(SESSION_TOKEN_HEADER);
+  const defaultAllowed = clientSessionToken === null && !req.headers.has(DISABLE_DEFAULT_SESSION_HEADER);
+  const effectiveSessionToken = defaultAllowed
+    ? process.env.PLANE1_SESSION_TOKEN?.trim()
+    : clientSessionToken?.trim();
   if (effectiveSessionToken) {
     forwardHeaders.set(SESSION_TOKEN_HEADER, effectiveSessionToken);
   }
@@ -302,15 +302,14 @@ async function proxyPlane1Request(
           : undefined,
       signal: req.signal,
       cache: 'no-store',
+      redirect: 'error',
     });
-  } catch (err) {
+  } catch {
     return NextResponse.json(
       {
         ok: false,
         code: 'PLANE1_RUNTIME_UNREACHABLE',
-        message: `无法连接本地 Plane 1 运行时 (${upstream.origin})：${
-          err instanceof Error ? err.message : String(err)
-        }`,
+        message: '无法连接本地 Plane 1 运行时。',
       },
       { status: 503 },
     );

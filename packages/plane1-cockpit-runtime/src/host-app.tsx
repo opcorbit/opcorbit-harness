@@ -17,17 +17,55 @@ import {
   type ExecutionMode,
 } from '../../plane1-cockpit-ui/src/index';
 import { Ip01ReportPanel } from '../../plane1-cockpit-ui/src/components/Ip01ReportPanel';
-import { HttpCockpitAdapter } from './http-cockpit-adapter.ts';
-import type {
-  Plane1CockpitClientState,
-  Plane1HostBootstrapConfig,
-  Plane1HumanConfirmProvider,
+import { HttpCockpitAdapter, type Plane1HostAccess } from './http-cockpit-adapter.ts';
+import {
+  IP01_INTERNAL_NOTICE,
+  type Ip01Role,
+  type Ip01View,
+  type Plane1CockpitClientState,
+  type Plane1HostBootstrapConfig,
+  type Plane1HumanConfirmProvider,
 } from './client-types.ts';
+
+type HostAccess = Plane1HostAccess | { kind: 'waiting'; ip01: boolean };
+
+function visibleOwnerViews(host: HTMLElement): readonly [Ip01View, Ip01View | null, Ip01View | null, Ip01View | null] {
+  const tab = host.querySelector('[data-testid="right-context-drawer"] [role="tab"][aria-selected="true"]');
+  let drawer: Ip01View | null = null;
+  switch (tab?.getAttribute('data-testid')) {
+    case 'right-drawer-tab-diff': drawer = 'diff'; break;
+    case 'right-drawer-tab-terminal': drawer = 'terminal'; break;
+    case 'right-drawer-tab-browser': drawer = 'browser'; break;
+    case 'right-drawer-tab-needs_you': drawer = 'needs_you'; break;
+  }
+  return [
+    host.querySelector('[data-focus-mode="true"]') ? 'focus' : 'workspace',
+    host.querySelector('[data-testid="center-stage"] > details[open]') ? 'preview_details' : null,
+    drawer,
+    host.querySelector('[data-testid="command-palette"]') ? 'command_palette' : null,
+  ];
+}
+
+function Ip01Gate({ children, ip01 }: { children: ReactNode; ip01: boolean }) {
+  return (
+    <main style={{ width: '100%', minHeight: 0, overflowY: 'auto' }}>
+      {ip01 && (
+        <div data-testid="ip01-gate-notice" style={{
+          position: 'sticky', top: 0, background: '#fef3c7', color: '#78350f', padding: '8px 14px', zIndex: 1,
+        }}>
+          {IP01_INTERNAL_NOTICE}
+        </div>
+      )}
+      <div style={{ padding: '0 14px' }}>{children}</div>
+    </main>
+  );
+}
 
 export interface Plane1ThinHostAppProps {
   readonly config: Plane1HostBootstrapConfig;
   /** Out-of-band session token injected by trusted host (Tauri IPC / Web BFF / test harness). */
   readonly sessionToken: string;
+  readonly readSessionToken?: () => string | null;
   /**
    * Independent high-risk human confirmation provider (kept strictly separate from `sessionToken`).
    * In Tauri Desktop this invokes `confirm_human_action` IPC only when an operator confirms an
@@ -55,6 +93,7 @@ export interface Plane1ThinHostAppProps {
 export function Plane1ThinHostApp({
   config,
   sessionToken,
+  readSessionToken,
   requestHumanConfirmToken,
   adapter: externalAdapter,
   initialTheme = 'light',
@@ -83,7 +122,11 @@ export function Plane1ThinHostApp({
         defaultBrowserTargetUrl: config.initialBrowserTargetUrl,
       }),
   );
-  const [reportOnly, setReportOnly] = useState<boolean | null>(config.ip01Reports ? null : false);
+  const ip01Expected = Boolean(config.ip01Preview || config.ip01Reports);
+  const [access, setAccess] = useState<HostAccess>({ kind: 'waiting', ip01: ip01Expected });
+  const [retry, setRetry] = useState(0);
+  const ownerHost = useRef<HTMLDivElement>(null);
+  const lockedRole = useRef<Ip01Role | null>(null);
   const [state, setState] = useState<Plane1CockpitClientState>(() =>
     adapter.getState(),
   );
@@ -113,42 +156,103 @@ export function Plane1ThinHostApp({
     adapter.setSendingBlocked(blockedReason);
   }, [adapter, composerDisabled, composerBlockedReason]);
 
-  useEffect(() => {
-    if (!config.ip01Reports) return;
-    let active = true;
-    void adapter.ip01Actions.listReports().then(({ canManage }) => {
-      if (active) setReportOnly(!canManage);
-    }).catch(() => { if (active) setReportOnly(false); });
-    return () => { active = false; };
-  }, [adapter, config.ip01Reports]);
+  useEffect(() => adapter.subscribe((next) => {
+    setState(next);
+    if (next.executionMode !== lastObservedExecutionModeRef.current) {
+      lastObservedExecutionModeRef.current = next.executionMode;
+      onExecutionModeObservedRef.current?.(next.executionMode);
+    }
+  }), [adapter]);
 
   useEffect(() => {
-    if (reportOnly === null) return;
-    if (reportOnly) return adapter.subscribe(setState);
-    const notifyExecutionModeIfChanged = (mode: ExecutionMode) => {
-      if (mode !== lastObservedExecutionModeRef.current) {
-        lastObservedExecutionModeRef.current = mode;
-        onExecutionModeObservedRef.current?.(mode);
-      }
-    };
-    const unsubscribe = adapter.subscribe((next) => {
-      setState(next);
-      // Grok P2-1 / Codex P1-02c: Share one mode deduplication gate across subscription & hydrateAll promise
-      notifyExecutionModeIfChanged(next.executionMode);
-    });
-    void adapter
-      .hydrateAll()
-      .then((hydrated) => {
-        onHydrationErrorRef.current?.(null);
-        notifyExecutionModeIfChanged(hydrated.executionMode);
-      })
-      .catch((err: unknown) => {
-        const msg =
-          err instanceof Error ? err.message : '无法连接 Plane 1 本地运行时';
-        onHydrationErrorRef.current?.(msg);
+    const controller = new AbortController();
+    let ip01 = ip01Expected;
+    let streamFailed = false;
+    setAccess((previous) => ({
+      kind: 'waiting',
+      ip01: ip01 || ('ip01' in previous ? previous.ip01 : previous.kind !== 'ordinary'),
+    }));
+    void (async () => {
+      const next = await adapter.checkAccess({
+        ip01Expected, reconnect: retry > 0, signal: controller.signal,
+        sessionToken: readSessionToken?.(), lockedRole: lockedRole.current,
+        legacyDesktopBridge: !showTopBanner && !readSessionToken,
+        onIp01Detected: () => {
+          ip01 = true;
+          setAccess({ kind: 'waiting', ip01: true });
+        },
       });
-    return unsubscribe;
-  }, [adapter, reportOnly]);
+      if (controller.signal.aborted) return;
+      if (next.kind === 'error') {
+        onHydrationErrorRef.current?.(next.message);
+        setAccess(next);
+        return;
+      }
+      if (next.kind === 'ordinary') {
+        setAccess(next);
+        await adapter.hydrateAll({ healthChecked: true });
+      } else if (next.kind === 'owner' || next.kind === 'reviewer') {
+        lockedRole.current ??= next.kind;
+        await adapter.watchIp01Status(controller.signal, () => {
+          streamFailed = true;
+          setAccess({ kind: 'error', ip01: true, message: '宿主状态流已断开，请重试连接。' });
+        });
+        if (controller.signal.aborted || streamFailed) return;
+        if (adapter.getState().ip01?.state === 'readonly_pending_verification') {
+          setAccess(next);
+          return;
+        }
+        if (next.kind === 'owner') await adapter.hydrateAll({ healthChecked: true });
+        if (controller.signal.aborted || streamFailed) return;
+        if (adapter.getState().ip01?.state === 'ready') {
+          await adapter.recordIp01View(next.kind === 'owner' ? 'workspace' : 'review_reports');
+        }
+      }
+      if (controller.signal.aborted || streamFailed) return;
+      onHydrationErrorRef.current?.(null);
+      setAccess(next);
+    })().catch((error: unknown) => {
+      if (controller.signal.aborted) return;
+      const message = error instanceof Error ? error.message : '无法连接本地运行时。';
+      setAccess({ kind: 'error', ip01, message });
+      onHydrationErrorRef.current?.(message);
+    });
+    return () => controller.abort();
+  }, [adapter, ip01Expected, readSessionToken, retry, showTopBanner]);
+
+  const needsNotice = config.executionMode === 'byos_internal_self_use' || ip01Expected ||
+    access.kind === 'error' || access.kind === 'readonly' || access.kind === 'owner' || access.kind === 'reviewer' ||
+    ('ip01' in access && access.ip01) || Boolean(state.ip01);
+  useEffect(() => {
+    if (!needsNotice) return;
+    const reconnect = () => setRetry((value) => value + 1);
+    window.addEventListener('online', reconnect);
+    return () => window.removeEventListener('online', reconnect);
+  }, [needsNotice]);
+
+  const readonly = access.kind === 'readonly' || state.ip01?.state === 'readonly_pending_verification';
+  const lostAccess = needsNotice && Boolean(state.lastRevocationReason);
+  useEffect(() => {
+    const host = ownerHost.current;
+    if (access.kind !== 'owner' || readonly || lostAccess || !host) return;
+    let current = visibleOwnerViews(host);
+    let active = true;
+    let writing = Promise.resolve();
+    const observer = new MutationObserver(() => {
+      const next = visibleOwnerViews(host);
+      const changes = new Set(next.flatMap((view, index) => view === current[index] ? [] : [view ?? next[0]]));
+      current = next;
+      for (const view of changes) {
+        writing = writing.then(() => adapter.recordIp01View(view)).catch(() => {
+          if (!active) return;
+          active = false;
+          setAccess({ kind: 'error', ip01: true, message: '视图审计待核，请重试连接。' });
+        });
+      }
+    });
+    observer.observe(host, { subtree: true, childList: true, attributes: true, attributeFilter: ['aria-selected', 'data-focus-mode', 'open'] });
+    return () => { active = false; observer.disconnect(); };
+  }, [access.kind, adapter, lostAccess, readonly]);
 
   const toggleTheme = () => {
     const next: CockpitThemeMode = activeTheme === 'dark' ? 'light' : 'dark';
@@ -158,11 +262,33 @@ export function Plane1ThinHostApp({
     onThemeChange?.(next);
   };
 
-  if (reportOnly === null) return <p role="status">正在核验访问权限。</p>;
-  if (reportOnly) return <main>{state.lastRevocationReason
-    ? <p role="alert">{state.lastRevocationReason}</p> : <Ip01ReportPanel actions={adapter.ip01Actions} />}</main>;
+  const reconnect = <button type="button" className="p1-btn"
+    onClick={() => setRetry((value) => value + 1)}>重试连接</button>;
+  if (readonly) {
+    const status = access.kind === 'readonly' ? access.status : state.ip01;
+    return (
+      <Ip01Gate ip01>
+        <h2>只读待核</h2>
+        <p role="alert">核验原因：{status?.reason ?? 'runtime_reported_readonly'}</p>
+        {status && <p>部署：{status.deploymentId} · 启动代次：{status.bootGeneration} · {status.channels.join(', ')}</p>}
+        <p><a href={`${config.apiBaseUrl}/api/plane1/health`} target="_blank" rel="noreferrer">打开只读健康诊断</a></p>
+        <p>如需停止已运行的工作，请使用独立的本机停止控制路径 <code>POST /control/v1/ip01/detached-stop</code>。</p>
+        {reconnect}
+      </Ip01Gate>
+    );
+  }
+  if (access.kind === 'waiting') {
+    return <Ip01Gate ip01={needsNotice}><p role="status">正在核验本地运行时与访问权限。</p></Ip01Gate>;
+  }
+  if (access.kind === 'error' || lostAccess) {
+    return <Ip01Gate ip01={needsNotice}>
+      <p role="alert">{lostAccess ? state.lastRevocationReason : access.kind === 'error' ? access.message : null}</p>
+      {reconnect}
+    </Ip01Gate>;
+  }
+  if (access.kind === 'reviewer') return <Ip01Gate ip01><Ip01ReportPanel actions={adapter.ip01Actions} /></Ip01Gate>;
 
-  return (
+  const shell = (
     <Plane1CockpitShell
       adapter={adapter}
       executionMode={state.executionMode}
@@ -211,4 +337,7 @@ export function Plane1ThinHostApp({
       extraPaletteCommands={extraPaletteCommands}
     />
   );
+  return access.kind === 'owner'
+    ? <div ref={ownerHost} style={{ display: 'flex', flex: 1, minWidth: 0, minHeight: 0 }}>{shell}</div>
+    : shell;
 }

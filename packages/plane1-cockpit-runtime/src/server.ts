@@ -85,11 +85,10 @@ import {
   type DecisionIntent,
   type LoadedBotWorkspace,
 } from '../../plane1-isolation-and-bots/src/index.js';
-import {
-  InMemoryLeaseStore,
+import type {
+  AutomationLeaseRecord,
+  ManagedAutomationJob,
   SingleActiveLeaseCoordinator,
-  type AutomationLeaseRecord,
-  type ManagedAutomationJob,
 } from '../../plane1-automation-daemon/src/lease-coordinator.js';
 import {
   CommuteRemoteStore,
@@ -138,7 +137,8 @@ import {
 } from './decision-persistence.ts';
 import { Ip01LinkError } from './ip01-reports.ts';
 import { Ip01Preview, type Ip01PreviewOptions } from './ip01-preview.ts';
-import { IP01_INTERNAL_NOTICE } from './ip01-host-audit.ts';
+import { IP01_INTERNAL_NOTICE, IP01_VIEWS, PLANE1_DISABLE_DEFAULT_SESSION_HEADER, type Ip01View } from './client-types.ts';
+import { checkIp01HostAccess, ip01HealthStatus, ip01ReadonlyBody, recordIp01DiagnosticProbe, type Ip01Host } from './ip01-isolation.ts';
 import {
   PLANE1_CSRF_HEADER,
   PLANE1_HUMAN_CONFIRM_TOKEN_HEADER,
@@ -523,7 +523,28 @@ export class Plane1RuntimeServer {
   readonly searchService: CrossSessionSearchService;
   readonly decisionStore: FileBackedDecisionStore;
 
-  readonly leaseCoordinator: SingleActiveLeaseCoordinator;
+  private legacyLeaseCoordinator?: SingleActiveLeaseCoordinator;
+  private loadingLegacyLeaseCoordinator?: Promise<SingleActiveLeaseCoordinator>;
+  private readonly lazyLeaseCoordinator: Pick<SingleActiveLeaseCoordinator, keyof SingleActiveLeaseCoordinator> = {
+    registerJob: async (input) => (await this.loadLegacyLeaseCoordinator()).registerJob(input),
+    getJob: async (id) => (await this.loadLegacyLeaseCoordinator()).getJob(id),
+    getLease: async (id) => (await this.loadLegacyLeaseCoordinator()).getLease(id),
+    listRuns: async (id) => (await this.loadLegacyLeaseCoordinator()).listRuns(id),
+    listCutoverAudit: async (id) => (await this.loadLegacyLeaseCoordinator()).listCutoverAudit(id),
+    cutoverJobToPlane1: async (input) => (await this.loadLegacyLeaseCoordinator()).cutoverJobToPlane1(input),
+    rollbackJobToLegacy: async (input) => (await this.loadLegacyLeaseCoordinator()).rollbackJobToLegacy(input),
+    tryAcquireAndRun: async (input) => (await this.loadLegacyLeaseCoordinator()).tryAcquireAndRun(input),
+    renewLease: async (input) => (await this.loadLegacyLeaseCoordinator()).renewLease(input),
+    acknowledgeEvent: async (input) => (await this.loadLegacyLeaseCoordinator()).acknowledgeEvent(input),
+  };
+
+  get leaseCoordinator(): SingleActiveLeaseCoordinator {
+    if (this.ip01) throw new Error('Automation leases are unavailable in IP01');
+    // Legacy clients can register jobs before start(). The async public methods
+    // share the same coordinator that start() will use.
+    return this.legacyLeaseCoordinator ?? this.lazyLeaseCoordinator as SingleActiveLeaseCoordinator;
+  }
+
   readonly runnerCoordinator: RemoteRunnerCoordinator;
   readonly pushDispatcher: MobilePushDispatcher;
   readonly commuteStore: CommuteRemoteStore;
@@ -775,14 +796,12 @@ export class Plane1RuntimeServer {
       },
     );
 
-    // 6. Automation Daemon: SingleActiveLeaseCoordinator (read-only view + job registration)
-    this.leaseCoordinator =
-      options.leaseCoordinator ??
-      new SingleActiveLeaseCoordinator({
-        store: new InMemoryLeaseStore(),
-      });
-    for (const jobId of options.automationJobIds ?? []) {
-      this.trackedAutomationJobIds.add(jobId);
+    // Legacy cockpit automation views have their own coordinator. IP01 dispatch never uses it.
+    if (!options.ip01) {
+      this.legacyLeaseCoordinator = options.leaseCoordinator;
+      for (const jobId of options.automationJobIds ?? []) {
+        this.trackedAutomationJobIds.add(jobId);
+      }
     }
 
     // 7. Remote Runner Coordinator (Plane 1 only, containment policy enforced)
@@ -933,17 +952,44 @@ export class Plane1RuntimeServer {
     this.trackedAutomationJobIds.add(jobId);
   }
 
-  async start(): Promise<Plane1RuntimeServerAddress> {
+  private async loadLegacyLeaseCoordinator(): Promise<SingleActiveLeaseCoordinator> {
+    if (!this.ip01 && !this.legacyLeaseCoordinator) {
+      this.loadingLegacyLeaseCoordinator ??= (async () => {
+        const { SingleActiveLeaseCoordinator } = await import('../../plane1-automation-daemon/src/lease-coordinator.js');
+        this.legacyLeaseCoordinator = new SingleActiveLeaseCoordinator();
+        return this.legacyLeaseCoordinator;
+      })();
+      return this.loadingLegacyLeaseCoordinator;
+    }
+    if (!this.legacyLeaseCoordinator) throw new Error('Automation leases are unavailable in IP01');
+    return this.legacyLeaseCoordinator;
+  }
+
+  async start(): Promise<Plane1RuntimeServerAddress>;
+  async start(verifyStartup: (initialize: () => void) => boolean): Promise<Plane1RuntimeServerAddress | null>;
+  async start(verifyStartup?: (initialize: () => void) => boolean): Promise<Plane1RuntimeServerAddress | null> {
     if (this.server && this.boundAddress) {
       return this.boundAddress;
     }
 
-    // Perform an initial non-throwing quota collection so /api/plane1/quota has live data immediately
-    if (!this.ip01) await this.quotaGuard.refresh().catch(() => {});
+    if (!this.ip01) await this.loadLegacyLeaseCoordinator();
 
+    // Perform an initial non-throwing quota collection so /api/plane1/quota has live data immediately
+    if (this.ip01) this.ip01.host.recordStartupRefreshSuppressed();
+    else await this.quotaGuard.refresh().catch(() => {});
+
+    let startupVerified = verifyStartup === undefined;
     const srv = createServer((req, res) => {
+      if (!startupVerified) {
+        this.sendJson(res, 423, { ok: false, code: 'IP01_STARTUP_UNVERIFIED' });
+        return;
+      }
       void this.handleRequest(req, res).catch((err: unknown) => {
         if (!res.headersSent) {
+          if (this.ip01?.host.status().state === 'readonly_pending_verification') {
+            this.sendJson(res, 423, ip01ReadonlyBody(this.ip01.host));
+            return;
+          }
           this.sendJson(res, 500, {
             ok: false,
             code: 'ERR_INTERNAL_SERVER_ERROR',
@@ -963,6 +1009,20 @@ export class Plane1RuntimeServer {
       });
     });
 
+    if (verifyStartup) {
+      try {
+        startupVerified = verifyStartup(() => this.ip01?.formal.start());
+      } finally {
+        if (!startupVerified) {
+          await new Promise<void>((resolve) => {
+            srv.close(() => resolve());
+            srv.closeAllConnections();
+          });
+        }
+      }
+      if (!startupVerified) return null;
+    }
+
     const addr = srv.address() as AddressInfo;
     this.server = srv;
     this.boundAddress = {
@@ -970,7 +1030,7 @@ export class Plane1RuntimeServer {
       port: addr.port,
       url: `http://${this.host}:${addr.port}`,
     };
-    this.ip01?.formal.start();
+    if (!verifyStartup && this.ip01?.host.status().state === 'ready') this.ip01.formal.start();
     this.startParentWatchdog();
     return this.boundAddress;
   }
@@ -1497,7 +1557,7 @@ export class Plane1RuntimeServer {
       res.setHeader('Vary', 'Origin');
       res.setHeader(
         'Access-Control-Allow-Headers',
-        `Content-Type, Authorization, ${PLANE1_SESSION_TOKEN_HEADER}, ${PLANE1_CSRF_HEADER}, ${PLANE1_HUMAN_CONFIRM_TOKEN_HEADER}`,
+        `Content-Type, Authorization, ${PLANE1_SESSION_TOKEN_HEADER}, ${PLANE1_CSRF_HEADER}, ${PLANE1_HUMAN_CONFIRM_TOKEN_HEADER}, ${PLANE1_DISABLE_DEFAULT_SESSION_HEADER}`,
       );
       res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
     }
@@ -1515,6 +1575,41 @@ export class Plane1RuntimeServer {
     res.end(body);
   }
 
+  private assertIp01WriteAllowed(method: string, pathname: string, body?: unknown): void {
+    if (!this.ip01 || !['POST', 'PUT', 'PATCH', 'DELETE'].includes(method)) return;
+    if (method === 'POST') {
+      if (/^\/api\/plane1\/ip01\/(?:formal\/[^/]+\/stop|work\/(?:get|locate))$/.test(pathname)) return;
+      if (pathname === '/api/plane1/ip01/reports') {
+        // This POST serves both read-only seat lookups and mutations. Bind the
+        // exception to its decoded action before handing it to the report route.
+        if (body === undefined) return;
+        const action = (body as { action?: unknown }).action;
+        if (action === 'get' || action === 'seat') return;
+      }
+    }
+    this.ip01.host.assertCanStart();
+  }
+
+  private streamIp01Status(res: ServerResponse, host: Ip01Host): void {
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-store, no-transform',
+      'X-Accel-Buffering': 'no',
+    });
+    const publish = () => {
+      if (!res.writableEnded && !res.destroyed) {
+        res.write(`event: ip01_status\ndata: ${JSON.stringify(ip01HealthStatus(host))}\n\n`);
+      }
+    };
+    const unsubscribe = host.subscribeStatus(publish);
+    const heartbeat = setInterval(() => res.write(': heartbeat\n\n'), 15_000);
+    heartbeat.unref();
+    res.once('close', () => {
+      clearInterval(heartbeat);
+      unsubscribe();
+    });
+    publish();
+  }
+
   private async readJsonBody<T = Record<string, unknown>>(
     req: IncomingMessage,
   ): Promise<T> {
@@ -1529,13 +1624,12 @@ export class Plane1RuntimeServer {
       chunks.push(buf);
     }
     const raw = Buffer.concat(chunks).toString('utf8').trim();
-    if (!raw) {
-      return {} as T;
-    }
-    const parsed = JSON.parse(raw) as unknown;
+    const parsed = raw ? JSON.parse(raw) as unknown : {};
     if (typeof parsed !== 'object' || parsed === null) {
       throw new Error('JSON body must be an object');
     }
+    if (this.ip01) this.assertIp01WriteAllowed(req.method ?? 'GET',
+      new URL(req.url ?? '/', 'http://127.0.0.1').pathname, parsed);
     return parsed as T;
   }
 
@@ -1658,23 +1752,63 @@ export class Plane1RuntimeServer {
         }
       }
       if (this.ip01) {
+        const preview = this.ip01;
+        const host = preview.host;
+        const reconnect = parsedUrl.searchParams.get('reconnect') === '1';
         if (method === 'GET' && pathname === '/api/plane1/health') {
-          this.handleHealth(res);
+          this.handleHealth(res, recordIp01DiagnosticProbe(host, reconnect));
           return;
         }
         const token = req.headers[PLANE1_SESSION_TOKEN_HEADER];
         const isOwner = typeof token === 'string' && constantTimeStringEqual(token, this.sessionToken);
+        if (method === 'GET' && pathname === '/api/plane1/ip01/handshake') {
+          const result = await checkIp01HostAccess(host, reconnect, async () => {
+            const actor = await preview.authorize(req, isOwner, true);
+            return actor ? (actor.canManageInternalReports ? 'owner' : 'reviewer')
+              : isOwner ? 'forbidden' : 'unverified';
+          });
+          this.sendJson(res, result.status, result.body);
+          return;
+        }
+        this.assertIp01WriteAllowed(method, pathname);
+        const viewRequest = method === 'POST' && pathname === '/api/plane1/ip01/view';
+        const statusRequest = method === 'GET' && pathname === '/api/plane1/ip01/status-events';
         const reportsOnly = pathname === '/api/plane1/ip01/reports';
-        const actor = await this.ip01.authorize(req, isOwner, reportsOnly);
+        const actor = await preview.authorize(req, isOwner, reportsOnly || viewRequest || statusRequest);
         if (!actor) {
+          if (!host.recordEvent({ type: 'role_rejected', reason: isOwner ? 'forbidden' : 'unverified' })) {
+            this.sendJson(res, 423, ip01ReadonlyBody(host));
+            return;
+          }
           this.sendJson(res, 401, { ok: false, code: 'ACCESS_LOST', message: '查看权限已失效。' });
           return;
         }
+        this.assertIp01WriteAllowed(method, pathname);
+        if (statusRequest) {
+          this.streamIp01Status(res, host);
+          return;
+        }
+        if (viewRequest) {
+          const { view } = await this.readJsonBody<{ view?: Ip01View }>(req);
+          if (!view || !IP01_VIEWS.includes(view) ||
+              (!actor.canManageInternalReports && view !== 'review_reports')) {
+            this.sendJson(res, 403, { ok: false, code: 'IP01_VIEW_FORBIDDEN' });
+            return;
+          }
+          const attemptId = crypto.randomUUID();
+          if (host.status().state !== 'ready' || !host.recordEvent({ type: 'view_switched', view }, attemptId)) {
+            this.sendJson(res, 423, ip01ReadonlyBody(host));
+            return;
+          }
+          this.sendJson(res, 200, { ok: true, attemptId });
+          return;
+        }
         if (pathname.startsWith('/api/plane1/ip01/')) {
-          await this.ip01.route({
+          await preview.route({
             req, res, url: parsedUrl, actor,
             readJson: () => this.readJsonBody(req),
-            send: (status, body) => this.sendJson(res, status, body),
+            send: (status, body) => this.sendJson(res, status, status === 423
+              ? { ...(body as object), ...ip01ReadonlyBody(host) } : body),
           });
           return;
         }
@@ -1692,10 +1826,6 @@ export class Plane1RuntimeServer {
         const mobile = /^\/api\/plane1\/mobile\/commute(?:\/decision(?:\/[^/]+)?)?$/.test(pathname);
         if (!safeRead && !turn && !decisionRoute && !mobile) {
           this.sendJson(res, 405, { ok: false, code: 'IP01_OFFLINE_ONLY' });
-          return;
-        }
-        if (method !== 'GET' && !pathname.endsWith('/revoke') && this.ip01.host.status().state !== 'ready') {
-          this.sendJson(res, 423, { ok: false, code: 'IP01_READ_ONLY' });
           return;
         }
       } else if (!this.verifySessionToken(req, res)) {
@@ -1877,14 +2007,14 @@ export class Plane1RuntimeServer {
   }
 
   private async handleServeHostHtml(res: ServerResponse): Promise<void> {
-    const { worktrees } = await this.listAllTenantWorktrees();
+    const worktrees = this.ip01 ? [] : (await this.listAllTenantWorktrees()).worktrees;
     const activeWorktree = worktrees.find((w) => w.status === 'active') ?? null;
     // P0-1: STRICTLY NEVER embed sessionToken or humanConfirmToken in GET / HTML!
     const bootstrap: Plane1HostBootstrapConfig = {
       apiBaseUrl: this.boundAddress?.url ?? '',
       ip01Reports: Boolean(this.ip01),
       executionMode: this.executionMode,
-      initialBotId: this.loadedWorkspaces[0]?.id ?? null,
+      initialBotId: this.ip01 ? null : this.loadedWorkspaces[0]?.id ?? null,
       initialWorktreeId: activeWorktree?.id ?? null,
       initialBrowserSessionId: 'cockpit-browser-main',
       initialBrowserTargetUrl: this.boundAddress
@@ -1915,11 +2045,12 @@ export class Plane1RuntimeServer {
     res.end(html);
   }
 
-  private handleHealth(res: ServerResponse): void {
+  private handleHealth(res: ServerResponse, attemptId?: string): void {
     const epochs = this.byosBridge.getCurrentEpochs();
-    const payload: Plane1RuntimeHealthResponse = {
+    const payload: Plane1RuntimeHealthResponse & { attemptId?: string } = {
       ok: true,
-      ip01: this.ip01 ? { ...this.ip01.host.status(), notice: IP01_INTERNAL_NOTICE } : undefined,
+      ip01: this.ip01 ? ip01HealthStatus(this.ip01.host) : undefined,
+      attemptId,
       plane: 'plane1',
       executionMode: this.executionMode,
       formalExecutorReady: {
@@ -2018,13 +2149,25 @@ export class Plane1RuntimeServer {
     parsedUrl: URL,
     res: ServerResponse,
   ): Promise<void> {
-    if (!this.ip01 && parsedUrl.searchParams.get('refresh') === '1') {
-      await this.quotaGuard.refresh().catch(() => {});
+    let attemptId: string | undefined;
+    if (parsedUrl.searchParams.get('refresh') === '1') {
+      if (this.ip01) {
+        const host = this.ip01.host;
+        attemptId = crypto.randomUUID();
+        if (!host.recordEvent({ type: 'refresh_suppressed', phase: 'explicit' }, attemptId) ||
+            host.status().state !== 'ready') {
+          this.sendJson(res, 423, ip01ReadonlyBody(host));
+          return;
+        }
+      } else {
+        await this.quotaGuard.refresh().catch(() => {});
+      }
     }
     const snapshot = this.quotaGuard.getTrafficLightSnapshot();
     const serialBucket = this.serialMutex.getState('3p');
-    const payload: Plane1QuotaResponse = {
+    const payload: Plane1QuotaResponse & { attemptId?: string } = {
       ok: true,
+      attemptId,
       snapshot,
       serialBucket,
       buckets: this.ip01 ? [] : this.mapQuotaSnapshotToUiBuckets(snapshot),

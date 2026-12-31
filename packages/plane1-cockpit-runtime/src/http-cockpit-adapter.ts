@@ -22,7 +22,13 @@ import type {
 } from '../../plane1-cockpit-ui/src/index';
 import type { Ip01CockpitActions, Ip01DraftItem, Ip01FormalOperation, Ip01ReportAssignment, Ip01ReportView, Ip01SourcePointer, Ip01Work } from '../../plane1-cockpit-ui/src/types';
 import {
+  IP01_INTERNAL_MODE,
+  IP01_INTERNAL_NOTICE,
+  PLANE1_DISABLE_DEFAULT_SESSION_HEADER,
   PLANE1_HUMAN_CONFIRM_TOKEN_HEADER,
+  type Ip01HealthStatus,
+  type Ip01Role,
+  type Ip01View,
   PLANE1_SESSION_TOKEN_HEADER,
   type Plane1BrowserPreviewResponse,
   type Plane1ClientBotsResponse,
@@ -55,6 +61,58 @@ export interface HttpCockpitAdapterOptions {
   readonly fetchImpl?: typeof fetch;
 }
 
+export type Plane1HostAccess =
+  | { kind: 'ordinary' | Ip01Role }
+  | { kind: 'readonly'; status: Ip01HealthStatus | null }
+  | { kind: 'error'; ip01: boolean; message: string };
+
+function ordinaryHealthMode(
+  health: Plane1ClientHealthResponse,
+  requireRuntimeDetails: boolean,
+  legacyDesktopBridge: boolean,
+): ExecutionMode | undefined {
+  const mode: unknown = health.executionMode;
+  if (mode !== 'byos_internal_self_use' && mode !== 'byok' && mode !== 'n1x_vllm') return undefined;
+
+  // The authenticated Desktop bridge can expose the original named-package
+  // projection. Its distinct wire shape is never accepted through the Web BFF.
+  const legacyPackages = (health as Plane1ClientHealthResponse & { wiredPackages?: unknown }).wiredPackages;
+  if (legacyDesktopBridge && health.plane === undefined && health.formalExecutorReady === undefined &&
+      health.packagesWired === undefined && Array.isArray(legacyPackages) &&
+      legacyPackages.every((item) => typeof item === 'string')) return mode;
+
+  const readiness = health.formalExecutorReady;
+  if (health.plane !== 'plane1' || typeof readiness?.byok !== 'boolean' ||
+      typeof readiness.n1x_vllm !== 'boolean' || !Array.isArray(health.packagesWired) ||
+      !health.packagesWired.every((item) => typeof item === 'string')) return undefined;
+
+  // Desktop's local bridge also accepts the compact health projection. The
+  // formal Web BFF always forwards the runtime's complete health response.
+  if (requireRuntimeDetails && (
+    typeof health.host !== 'string' || !health.host.trim() ||
+    !Number.isSafeInteger(health.port) || health.port <= 0 || health.port > 65535 ||
+    ![health.policyEpoch, health.controlEpoch, health.activeRunCount, health.uptimeMs].every(
+      (value) => Number.isSafeInteger(value) && value >= 0,
+    ) ||
+    typeof health.serverTime !== 'string' || !Number.isFinite(Date.parse(health.serverTime))
+  )) return undefined;
+
+  return mode;
+}
+
+function isIp01HealthStatus(value: unknown): value is Ip01HealthStatus {
+  if (typeof value !== 'object' || value === null) return false;
+  const status = value as Partial<Ip01HealthStatus>;
+  return typeof status.deploymentId === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/.test(status.deploymentId) &&
+    typeof status.bootGeneration === 'number' && Number.isSafeInteger(status.bootGeneration) &&
+    Array.isArray(status.channels) && status.channels.length === 1 && status.channels[0] === 'offline-stub' &&
+    status.mode === IP01_INTERNAL_MODE && status.notice === IP01_INTERNAL_NOTICE &&
+    status.retryInterceptionSupported === false && status.externalCustomerDeliveryBlocked === true &&
+    ((status.state === 'ready' && status.bootGeneration > 0 && status.reason === null) ||
+      (status.state === 'readonly_pending_verification' && status.bootGeneration >= 0 &&
+        typeof status.reason === 'string' && /^[a-z_]+$/.test(status.reason)));
+}
+
 const DEFAULT_SINGLE_ACTIVE: SingleActiveOwnership = {
   active: false,
   ownerBotId: null,
@@ -79,13 +137,18 @@ type ReadRegion =
 
 export class HttpCockpitAdapter implements CockpitAdapter {
   private readonly baseUrl: string;
-  private readonly sessionToken: string;
+  private sessionToken: string;
+  private disableDefaultSession: boolean;
   private readonly requestHumanConfirmToken: Plane1HumanConfirmProvider | null;
   private readonly browserSessionId: string;
   private readonly defaultBrowserTargetUrl: string | null;
   private readonly fetchImpl: typeof fetch;
   private readonly listeners = new Set<Plane1CockpitStateListener>();
   private state: Plane1CockpitClientState;
+  private ip01Detected = false;
+  private ip01WritesBlocked = false;
+  private accessGeneration = 0;
+  private lastVerifiedIp01Status: Ip01HealthStatus | null = null;
   private activeStreamAbortController: AbortController | null = null;
   private activeScreenshotObjectUrl: string | null = null;
   private sendingBlockedReason: string | null = null;
@@ -110,6 +173,7 @@ export class HttpCockpitAdapter implements CockpitAdapter {
   constructor(options: HttpCockpitAdapterOptions) {
     this.baseUrl = options.baseUrl.replace(/\/+$/, '');
     this.sessionToken = options.sessionToken;
+    this.disableDefaultSession = options.sessionToken.length > 0;
     this.requestHumanConfirmToken = options.requestHumanConfirmToken ?? null;
     this.browserSessionId = options.browserSessionId ?? 'cockpit-browser-main';
     this.defaultBrowserTargetUrl = options.defaultBrowserTargetUrl ?? null;
@@ -299,8 +363,8 @@ export class HttpCockpitAdapter implements CockpitAdapter {
   ): Record<string, string> {
     const headers: Record<string, string> = {
       Accept: 'application/json',
-      // P0-1: ALL /api/plane1/* endpoints (GET and POST) require valid sessionToken
-      [PLANE1_SESSION_TOKEN_HEADER]: this.sessionToken,
+      ...(this.disableDefaultSession && { [PLANE1_DISABLE_DEFAULT_SESSION_HEADER]: '1' }),
+      ...(this.sessionToken && { [PLANE1_SESSION_TOKEN_HEADER]: this.sessionToken }),
       ...(extraHeaders ?? {}),
     };
     if (write) {
@@ -329,14 +393,11 @@ export class HttpCockpitAdapter implements CockpitAdapter {
       return { browserOps, candidateObjectUrl: null };
     }
     try {
-      const response = await this.fetchImpl(
-        `${this.baseUrl}${browserOps.screenshotUrl}`,
+      const response = await this.fetchRuntime(
+        browserOps.screenshotUrl,
         {
           method: 'GET',
-          headers: {
-            Accept: 'image/png',
-            [PLANE1_SESSION_TOKEN_HEADER]: this.sessionToken,
-          },
+          headers: this.buildHeaders(false, { Accept: 'image/png' }),
           credentials: 'same-origin',
         },
       );
@@ -363,23 +424,223 @@ export class HttpCockpitAdapter implements CockpitAdapter {
     }
   }
 
+  private async fetchRuntime(path: string, init: RequestInit, probe = false): Promise<Response> {
+    const method = init.method ?? 'GET';
+    if (this.ip01WritesBlocked && method !== 'GET' && method !== 'HEAD') {
+      return Response.json({ ok: false, code: 'IP01_READ_ONLY', ip01: this.state.ip01 }, { status: 423 });
+    }
+    const generation = this.accessGeneration;
+    const response = await this.fetchImpl(`${this.baseUrl}${path}`, init);
+    if (!probe && generation === this.accessGeneration) this.observeIp01Access(response.status);
+    return response;
+  }
+
   private async fetchJson<T>(
     pathWithQuery: string,
     init?: {
       readonly method?: 'GET' | 'POST' | 'PATCH';
       readonly body?: unknown;
       readonly extraHeaders?: Record<string, string>;
+      readonly signal?: AbortSignal;
+      readonly probe?: boolean;
     },
   ): Promise<{ status: number; ok: boolean; data: T }> {
     const method = init?.method ?? 'GET';
-    const response = await this.fetchImpl(`${this.baseUrl}${pathWithQuery}`, {
+    const generation = this.accessGeneration;
+    const response = await this.fetchRuntime(pathWithQuery, {
       method,
       headers: this.buildHeaders(method !== 'GET', init?.extraHeaders),
       body: method !== 'GET' ? JSON.stringify(init?.body ?? {}) : undefined,
       credentials: 'same-origin',
-    });
-    const data = (await response.json()) as T;
+      signal: init?.signal,
+      cache: 'no-store',
+    }, init?.probe);
+    let data: T;
+    try {
+      data = (await response.json()) as T;
+    } catch (error) {
+      if (response.status !== 423) throw error;
+      data = null as T;
+    }
+    if (!init?.probe && response.status === 423 && generation === this.accessGeneration && data) {
+      this.observeIp01Access(423, data);
+    }
     return { status: response.status, ok: response.ok, data };
+  }
+
+  private observeIp01Access(code: number, data?: unknown): void {
+    if (!this.ip01Detected && !this.state.ip01) return;
+    if (code === 401) {
+      this.ip01WritesBlocked = true;
+      this.onSessionRevoked('查看权限已失效。');
+    }
+    if (code !== 423) return;
+    this.ip01WritesBlocked = true;
+    const status = (data as { ip01?: unknown } | null)?.ip01;
+    if (isIp01HealthStatus(status) && status.state === 'readonly_pending_verification') {
+      this.setState({ ip01: status });
+    } else if (this.state.ip01?.state === 'ready') {
+      this.setState({
+        ip01: { ...this.state.ip01, state: 'readonly_pending_verification', reason: 'runtime_reported_readonly' },
+      });
+    }
+  }
+
+  async checkAccess({ ip01Expected, reconnect = false, signal, onIp01Detected, sessionToken, lockedRole, legacyDesktopBridge = false }: {
+    ip01Expected: boolean;
+    reconnect?: boolean;
+    signal?: AbortSignal;
+    onIp01Detected?: () => void;
+    sessionToken?: string | null;
+    lockedRole?: Ip01Role | null;
+    legacyDesktopBridge?: boolean;
+  }): Promise<Plane1HostAccess> {
+    const generation = ++this.accessGeneration;
+    const isCurrent = () => generation === this.accessGeneration && !signal?.aborted;
+    if (sessionToken !== undefined) {
+      this.sessionToken = sessionToken?.trim() ?? '';
+      this.disableDefaultSession ||= sessionToken !== null;
+    }
+    this.disableDefaultSession ||= lockedRole === 'reviewer';
+    this.ip01Detected ||= ip01Expected;
+    this.ip01WritesBlocked ||= this.ip01Detected;
+    const suffix = reconnect ? '?reconnect=1' : '';
+    const timeout = AbortSignal.timeout(8000);
+    const probe = { probe: true, signal: signal ? AbortSignal.any([signal, timeout]) : timeout };
+    const modeVersion = this.executionModeVersion;
+    const error = (message: string): Plane1HostAccess => ({ kind: 'error', ip01: this.ip01Detected, message });
+    const readonly = (candidate: unknown): Plane1HostAccess => {
+      this.ip01WritesBlocked = true;
+      const status = isIp01HealthStatus(candidate) && candidate.state === 'readonly_pending_verification' ? candidate
+        : this.lastVerifiedIp01Status && { ...this.lastVerifiedIp01Status,
+          state: 'readonly_pending_verification' as const, reason: 'runtime_reported_readonly' };
+      if (status) this.setState({ ip01: status });
+      return { kind: 'readonly', status };
+    };
+
+    try {
+      const health = await this.fetchJson<Plane1ClientHealthResponse>(`/api/plane1/health${suffix}`, probe);
+      if (!isCurrent()) return error('核验已取消。');
+      this.ip01Detected ||= health.data != null && Object.hasOwn(health.data, 'ip01');
+      if (this.ip01Detected) {
+        this.ip01WritesBlocked = true;
+        onIp01Detected?.();
+      }
+      if (health.status === 423) {
+        this.ip01Detected = true;
+        return readonly(health.data?.ip01);
+      }
+      if (health.status !== 200 || health.data?.ok !== true) {
+        return error(`无法核验本地运行时（HTTP ${health.status}）。`);
+      }
+      if (!this.ip01Detected) {
+        const web = this.baseUrl === '';
+        const executionMode = ordinaryHealthMode(health.data, web, !web && legacyDesktopBridge && Boolean(this.sessionToken));
+        if (!executionMode) return error('本地运行时健康信息缺失或无效，请重试连接。');
+        if (modeVersion === this.executionModeVersion) this.setState({ executionMode });
+        return { kind: 'ordinary' };
+      }
+      const status = health.data.ip01;
+      if (health.data.plane !== 'plane1' || !isIp01HealthStatus(status)) return error('本地运行时的内部预览状态待核。');
+      if (status.state === 'readonly_pending_verification') return readonly(status);
+      this.lastVerifiedIp01Status = status;
+      const identity = await this.fetchJson<{ ok?: boolean; role?: Ip01Role; canManage?: boolean; ip01?: unknown }>(
+        `/api/plane1/ip01/handshake${suffix}`, probe,
+      );
+      if (!isCurrent()) return error('核验已取消。');
+      if (identity.status === 423) return readonly(identity.data?.ip01);
+      if (!identity.ok || identity.data?.ok !== true) {
+        return error(identity.status === 401 || identity.status === 403
+          ? '身份或角色核验失败，请检查本机授权后重试。' : '无法核验内部预览身份，请重试连接。');
+      }
+      const { ip01, role, canManage } = identity.data;
+      if (!isIp01HealthStatus(ip01) || ip01.state !== 'ready' || ip01.deploymentId !== status.deploymentId ||
+          ip01.bootGeneration !== status.bootGeneration ||
+          !((role === 'owner' && canManage === true) || (role === 'reviewer' && canManage === false))) {
+        return error('宿主或角色已变化，请重新核验。');
+      }
+      if (lockedRole && role !== lockedRole) return error('会话角色已变化，请核对本机授权。');
+      this.disableDefaultSession ||= role === 'reviewer';
+      this.ip01WritesBlocked = false;
+      this.setState({ ip01, executionMode: ip01.mode, lastRevocationReason: null });
+      return { kind: role };
+    } catch {
+      return error('无法连接本地运行时，请重试连接。');
+    }
+  }
+
+  /** Wait for the initial status frame before opening the workspace, then follow the same stream. */
+  watchIp01Status(signal: AbortSignal, onDisconnect: () => void): Promise<void> {
+    const generation = this.accessGeneration;
+    const expected = this.state.ip01;
+    this.ip01WritesBlocked = true;
+    const controller = new AbortController();
+    const streamSignal = AbortSignal.any([signal, controller.signal]);
+    const timer = setTimeout(() => controller.abort(), 8000);
+
+    return new Promise((resolve, reject) => {
+      let initialized = false;
+      void (async () => {
+        const response = await this.fetchRuntime('/api/plane1/ip01/status-events', {
+          headers: this.buildHeaders(false, { Accept: 'text/event-stream' }),
+          cache: 'no-store', credentials: 'same-origin', signal: streamSignal,
+        });
+        if (response.status === 423) {
+          void response.json().then((data: unknown) => {
+            if (generation === this.accessGeneration && !signal.aborted) this.observeIp01Access(423, data);
+          }).catch(() => {});
+          resolve();
+          return;
+        }
+        if (!response.ok || !response.body || !response.headers.get('content-type')?.includes('text/event-stream')) {
+          throw new Error('无法连接宿主状态流，请重试连接。');
+        }
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder();
+        let pending = '';
+        try {
+          for (;;) {
+            const { done, value } = await reader.read();
+            if (done) throw new Error('宿主状态流已断开，请重试连接。');
+            pending += decoder.decode(value, { stream: true });
+            let boundary: number;
+            while ((boundary = pending.indexOf('\n\n')) !== -1) {
+              const frame = pending.slice(0, boundary);
+              pending = pending.slice(boundary + 2);
+              if (!frame.startsWith('event: ip01_status\ndata: ')) continue;
+              const status: unknown = JSON.parse(frame.slice('event: ip01_status\ndata: '.length));
+              if (signal.aborted || generation !== this.accessGeneration) throw new Error('宿主状态核验已取消。');
+              if (!isIp01HealthStatus(status) || status.deploymentId !== expected?.deploymentId ||
+                  status.bootGeneration !== expected.bootGeneration) throw new Error('宿主状态已变化，请重新核验。');
+              clearTimeout(timer);
+              if (status.state === 'readonly_pending_verification') {
+                this.observeIp01Access(423, { ip01: status });
+                resolve();
+                return;
+              }
+              if (!initialized && this.state.ip01?.state === 'ready') this.ip01WritesBlocked = false;
+              initialized = true;
+              resolve();
+            }
+          }
+        } finally {
+          void reader.cancel().catch(() => {});
+        }
+      })().catch((error: unknown) => {
+        if (!initialized) reject(error);
+        if (!signal.aborted && generation === this.accessGeneration) {
+          this.ip01WritesBlocked = true;
+          if (initialized) onDisconnect();
+        }
+      }).finally(() => clearTimeout(timer));
+    });
+  }
+
+  async recordIp01View(view: Ip01View): Promise<void> {
+    const result = await this.fetchJson<{ ok: boolean }>('/api/plane1/ip01/view', {
+      method: 'POST', body: { view }, signal: AbortSignal.timeout(8000),
+    });
+    if (!result.ok || !result.data?.ok) throw new Error('视图审计待核，请重试连接。');
   }
 
   private beginRead(region: ReadRegion): () => boolean {
@@ -388,7 +649,7 @@ export class HttpCockpitAdapter implements CockpitAdapter {
   }
 
   private async fetchProjection<T>(path: string, required = false): Promise<T | null> {
-    const response = await this.fetchJson<T>(path);
+    const response = await this.fetchJson<T>(path, this.ip01Detected ? { signal: AbortSignal.timeout(8000) } : undefined);
     if (response.ok) return response.data;
     if (required) throw new Error(`加载 ${path} 失败（HTTP ${response.status}）`);
     return null;
@@ -479,7 +740,7 @@ export class HttpCockpitAdapter implements CockpitAdapter {
    * Reserve each region before fetching. The catalog-dependent reads keep that
    * ownership even when they cannot resolve their target until the catalog arrives.
    */
-  async hydrateAll(): Promise<Plane1CockpitClientState> {
+  async hydrateAll({ healthChecked = false }: { healthChecked?: boolean } = {}): Promise<Plane1CockpitClientState> {
     const hydrationCurrent = this.beginRead('hydration');
     const botsCurrent = this.beginRead('bots');
     const worktreesCurrent = this.beginRead('worktrees');
@@ -488,6 +749,8 @@ export class HttpCockpitAdapter implements CockpitAdapter {
     const decisionsCurrent = this.beginRead('decisions');
     const quotaCurrent = this.beginRead('quota');
     const { activeBotId, activeWorktreeId } = this.state;
+    const generation = this.accessGeneration;
+    const sameAccess = () => generation === this.accessGeneration;
     const modeVersion = this.executionModeVersion;
     const errorVersion = this.errorMessageVersion;
     const bots = this.fetchProjection<Plane1ClientBotsResponse>('/api/plane1/bots', true)
@@ -502,39 +765,39 @@ export class HttpCockpitAdapter implements CockpitAdapter {
       });
 
     await Promise.all([
-      this.applyLatest(
+      healthChecked ? undefined : this.applyLatest(
         () => hydrationCurrent() && this.executionModeVersion === modeVersion,
         () => this.fetchProjection<Plane1ClientHealthResponse>('/api/plane1/health', true),
         (data) => this.setState({ executionMode: data.executionMode, ip01: data.ip01 }),
       ),
-      this.applyLatest(botsCurrent, () => bots, (data) => this.publishBotCatalog(data, true)),
-      this.applyLatest(worktreesCurrent, () => worktrees, (data) => this.setState({ worktrees: data.worktrees })),
+      this.applyLatest(() => botsCurrent() && sameAccess(), () => bots, (data) => this.publishBotCatalog(data, true)),
+      this.applyLatest(() => worktreesCurrent() && sameAccess(), () => worktrees, (data) => this.setState({ worktrees: data.worktrees })),
       this.applyLatest(
-        quotaCurrent,
+        () => quotaCurrent() && sameAccess(),
         () => this.fetchProjection<Plane1ClientQuotaResponse>('/api/plane1/quota', true),
         (data) => this.publishQuota(data),
       ),
       this.applyLatest(
-        decisionsCurrent,
+        () => decisionsCurrent() && sameAccess(),
         () => this.fetchProjection<Plane1ClientDecisionsResponse>('/api/plane1/decisions', true),
         (data) => this.setState({ decisions: data.decisions }),
       ),
       this.loadBrowserPreview(true),
       (async () => {
-        if (!messagesCurrent()) return;
+        if (!messagesCurrent() || !sameAccess()) return;
         // A newer catalog read owns the list, but an available default can
         // still bootstrap messages while that list refresh is pending.
         const botId = activeBotId ?? (await bots.then((catalog) =>
           this.state.bots[0]?.id ?? catalog?.bots[0]?.id,
         ));
-        if (botId) await this.loadMessages(botId, messagesCurrent, true);
+        if (botId && sameAccess()) await this.loadMessages(botId, () => messagesCurrent() && sameAccess(), true);
       })(),
       (async () => {
-        if (!diffCurrent()) return;
+        if (!diffCurrent() || !sameAccess()) return;
         const worktreeId = activeWorktreeId ?? (await worktrees.then((catalog) =>
           this.state.worktrees[0]?.id ?? catalog?.worktrees[0]?.id,
         ));
-        if (worktreeId) await this.loadDiff(worktreeId, diffCurrent, true);
+        if (worktreeId && sameAccess()) await this.loadDiff(worktreeId, () => diffCurrent() && sameAccess(), true);
       })(),
     ]);
     if (hydrationCurrent() && errorVersion === this.errorMessageVersion && this.state.errorMessage !== null) {
@@ -689,7 +952,7 @@ export class HttpCockpitAdapter implements CockpitAdapter {
   };
 
   onSendMessage = async (payload: ComposerSubmitPayload): Promise<void> => {
-    if (this.state.ip01?.state === 'readonly_pending_verification') return;
+    if (this.ip01WritesBlocked) return;
     if (this.sendingBlockedReason) {
       this.setState({ errorMessage: this.sendingBlockedReason });
       return;
@@ -723,6 +986,7 @@ export class HttpCockpitAdapter implements CockpitAdapter {
       streaming: true,
     };
 
+    const accessGeneration = this.accessGeneration;
     const streamController = new AbortController();
     this.activeStreamAbortController = streamController;
     const ownsStream = () => this.activeStreamAbortController === streamController;
@@ -733,7 +997,7 @@ export class HttpCockpitAdapter implements CockpitAdapter {
     });
 
     try {
-      const response = await this.fetchImpl(`${this.baseUrl}/api/plane1/turns`, {
+      const response = await this.fetchRuntime('/api/plane1/turns', {
         method: 'POST',
         headers: {
           ...this.buildHeaders(true),
@@ -757,9 +1021,10 @@ export class HttpCockpitAdapter implements CockpitAdapter {
         let errText = `HTTP ${response.status}`;
         try {
           const errJson = (await response.json()) as { message?: string };
+          if (accessGeneration === this.accessGeneration) this.observeIp01Access(response.status, errJson);
           if (errJson.message) errText = errJson.message;
         } catch {
-          // ignore
+          if (accessGeneration === this.accessGeneration) this.observeIp01Access(response.status);
         }
         if (ownsStream() && isSelectedBot()) {
           this.setState({
@@ -966,10 +1231,6 @@ export class HttpCockpitAdapter implements CockpitAdapter {
     const result = await this.fetchJson<T & { code?: string }>(`/api/plane1/ip01/${route}`,
       body === undefined ? undefined : { method: method ?? 'POST', body });
     if (!result.ok) {
-      if (result.status === 401) this.onSessionRevoked('查看权限已失效。');
-      if (result.status === 423 && this.state.ip01) {
-        this.setState({ ip01: { ...this.state.ip01, state: 'readonly_pending_verification' } });
-      }
       throw new Error(result.status === 401 || result.status === 404 ? '查看权限已失效。'
         : result.status === 409 || result.status === 412 ? '状态已变更或待核，请重新读取。' : '操作待核，请重试。');
     }

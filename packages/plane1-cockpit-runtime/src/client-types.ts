@@ -27,14 +27,34 @@ import type {
 } from '../../plane1-cockpit-ui/src/index';
 
 export const PLANE1_SESSION_TOKEN_HEADER = 'x-opcorbit-session-token' as const;
+export const PLANE1_DISABLE_DEFAULT_SESSION_HEADER = 'x-opcorbit-disable-default-session' as const;
 export const PLANE1_CSRF_HEADER = 'x-opcorbit-csrf' as const;
 export const PLANE1_HUMAN_CONFIRM_TOKEN_HEADER =
   'x-opcorbit-human-confirm-token' as const;
 
+export const IP01_INTERNAL_MODE = 'byos_internal_self_use';
+export const IP01_INTERNAL_NOTICE =
+  '内部自用模式（订阅客户端内部重试暂不可逐次拦截，对外交付客户前须补逐次拦截或切换企业 BYOK / N1X）';
+
+export const IP01_VIEWS = [
+  'workspace', 'focus', 'diff', 'terminal', 'browser', 'needs_you', 'command_palette', 'preview_details', 'review_reports',
+] as const;
+export type Ip01View = (typeof IP01_VIEWS)[number];
+
+export type Ip01Role = 'owner' | 'reviewer';
+
+export interface Ip01HealthStatus extends Ip01CockpitStatus {
+  readonly deploymentId: string;
+  readonly mode: typeof IP01_INTERNAL_MODE;
+  readonly notice: typeof IP01_INTERNAL_NOTICE;
+  readonly retryInterceptionSupported: false;
+  readonly externalCustomerDeliveryBlocked: true;
+}
+
 export interface Plane1ClientHealthResponse {
   readonly ok: true;
   readonly plane: 'plane1';
-  readonly ip01?: Ip01CockpitStatus;
+  readonly ip01?: Ip01HealthStatus;
   readonly executionMode: ExecutionMode;
   readonly formalExecutorReady?: {
     readonly byok: boolean;
@@ -126,6 +146,7 @@ export interface Plane1ClientTurnSsePayload {
 export interface Plane1HostBootstrapConfig {
   readonly apiBaseUrl: string;
   readonly ip01Reports?: boolean;
+  readonly ip01Preview?: boolean;
   readonly executionMode: ExecutionMode;
   readonly initialBotId: string | null;
   readonly initialWorktreeId: string | null;
@@ -164,7 +185,7 @@ export interface Plane1HumanConfirmBridge {
 }
 
 export interface Plane1CockpitClientState {
-  readonly ip01?: Ip01CockpitStatus;
+  readonly ip01?: Ip01HealthStatus;
   readonly sourceLinksByMessageId?: readonly [string, Ip01SourcePointer][];
   readonly activeSourceScope?: Ip01MessageScope | null;
   readonly sourceTarget?: Ip01SourcePointer | null;

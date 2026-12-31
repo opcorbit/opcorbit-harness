@@ -3,10 +3,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import { createServer } from 'node:net';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { Ip01AuditEvent } from '../src/ip01-host-audit.ts';
 import type { Ip01Config, Ip01PgEvidence } from '../src/ip01-isolation.ts';
 
 const roots: string[] = [];
@@ -257,6 +259,179 @@ describe('IP01 Step 01 host isolation', () => {
     expect(() => host.assertCanStart()).toThrow(/pg_unavailable/);
   });
 
+  it('audits a live role check and reconciles the prelisted events with emitted and disk evidence', async () => {
+    const env = environment();
+    const { host } = await boot(env);
+    const { checkIp01HostAccess } = await api();
+    const { IP01_AUDIT_FILE, reconcileIp01HostAudit, IP01_INTERNAL_NOTICE } =
+      await import('../src/ip01-host-audit.ts');
+    const emitted: Ip01AuditEvent[] = [];
+    const stopObserving = host.audit.observeEvents((record) => emitted.push(record));
+    const { status, body } = await checkIp01HostAccess(host, true, async () => 'reviewer');
+    stopObserving();
+    expect({ status, body }).toMatchObject({ status: 200, body: { role: 'reviewer', canManage: false } });
+    const { attemptId } = body;
+    const raw = fs.readFileSync(path.join(env.IP01_ROOT!, IP01_AUDIT_FILE), 'utf8');
+    const records: Ip01AuditEvent[] = raw.trimEnd().split('\n').map((line) => JSON.parse(line));
+    const durable = { complete: raw.endsWith('\n'), records: records.slice(1) };
+    expect(reconcileIp01HostAudit(
+      [{ attemptId, calls: [], events: ['reconnect_checked', 'role_verified'] }],
+      [{ attemptId, complete: true, calls: [] }], emitted, durable,
+    )).toEqual([]);
+    expect(emitted).toEqual([
+      expect.objectContaining({ type: 'reconnect_checked', attemptId, bootGeneration: 1, notice: IP01_INTERNAL_NOTICE }),
+      expect.objectContaining({ type: 'role_verified', role: 'reviewer', attemptId, bootGeneration: 1, notice: IP01_INTERNAL_NOTICE }),
+    ]);
+  });
+
+  it.each(['write', 'observer'])('freezes a real handshake on %s failure and keeps readback and stop available', async (fault) => {
+    const env = environment();
+    const { host } = await boot(env);
+    const { checkIp01HostAccess } = await api();
+    const unplug = host.audit.observeEvents((event) => {
+      if (event.type !== 'role_verified') return;
+      if (fault === 'observer') throw new Error('synthetic observer fault');
+      vi.spyOn(fs, 'writeSync').mockImplementationOnce(() => { throw new Error('synthetic audit EIO'); });
+    });
+    const attempt = await checkIp01HostAccess(host, false, async () => 'owner');
+    unplug();
+    vi.restoreAllMocks();
+    expect(attempt).toMatchObject({ status: 423, body: { ip01: { state: 'readonly_pending_verification',
+      reason: 'audit_integrity_unverified' } } });
+    expect(() => host.assertCanStart()).toThrow(/audit_integrity_unverified/);
+    const records = host.audit.records().filter((record) => record.attemptId === attempt.body.attemptId);
+    expect(records.map(({ type }) => type)).toEqual(['cold_open_handshake', 'host_frozen', 'readonly_entered']);
+    expect(records[1]).toMatchObject({ reason: fault === 'write' ? 'audit_write_failed' : 'observer_unavailable' });
+    await host.stop();
+    expect((await boot(env)).host.status()).toMatchObject({ state: 'readonly_pending_verification',
+      reason: 'audit_integrity_unverified' });
+  });
+
+  it('releases the independent stop path and persists the freeze if the stop audit cannot be written', async () => {
+    const env = environment();
+    const { host, release } = await boot(env);
+    const failure = vi.spyOn(fs, 'writeSync').mockImplementationOnce(() => { throw new Error('synthetic stop EIO'); });
+    await expect(host.stop()).rejects.toThrow(/audit_write_failed/);
+    failure.mockRestore();
+    expect(release).toHaveBeenCalledOnce();
+    expect((await boot(env)).host.status()).toMatchObject({ state: 'readonly_pending_verification',
+      reason: 'audit_integrity_unverified' });
+  });
+
+  it('P1-04 stays frozen after simultaneous EIO on stop, freeze marker and freeze journal', async () => {
+    const env = environment();
+    const { host, release } = await boot(env);
+    const fail = () => { throw Object.assign(new Error('synthetic EIO'), { code: 'EIO' }); };
+    const journal = vi.spyOn(fs, 'writeSync').mockImplementation(fail);
+    const marker = vi.spyOn(fs, 'writeFileSync').mockImplementation(fail);
+    await expect(host.stop()).rejects.toThrow(/audit_write_failed/);
+    expect(journal).toHaveBeenCalledTimes(2);
+    expect(marker).toHaveBeenCalledOnce();
+    vi.restoreAllMocks();
+    expect(release).toHaveBeenCalledOnce();
+    expect(host.audit.records().map(({ type }) => type)).toEqual(['host_start']);
+    expect(fs.existsSync(path.join(env.IP01_ROOT!, 'ip01-audit-frozen'))).toBe(false);
+    expect((await boot(env)).host.status()).toMatchObject({ state: 'readonly_pending_verification',
+      reason: 'audit_integrity_unverified', bootGeneration: 1 });
+  });
+
+  it('P1-06 rejects manifest rollback and never issues a duplicate ready generation', async () => {
+    const env = environment();
+    const first = (await boot(env)).host;
+    const manifest = path.join(env.IP01_ROOT!, 'ip01-deployment.json');
+    const backup = fs.readFileSync(manifest);
+    await first.stop();
+    const second = (await boot(env)).host;
+    expect(second.status()).toMatchObject({ state: 'ready', bootGeneration: 2 });
+    await second.stop();
+    fs.writeFileSync(manifest, backup);
+    const rolledBack = (await boot(env)).host;
+    expect(rolledBack.status().state).toBe('readonly_pending_verification');
+    expect(rolledBack.audit.records().flatMap((record) =>
+      record.type === 'host_start' && record.state === 'ready' ? [record.bootGeneration] : [])).toEqual([1, 2]);
+  });
+
+  it.each([170009, 190000])('P1-06 rejects PostgreSQL major mismatches before taking a lease (%i)', async (pgVersion) => {
+    const env = environment();
+    const { readIp01Config, prepareIp01Host } = await api();
+    const query = vi.fn(async () => ({ rows: [{ pgIdentity: env.IP01_PG, serverVersionNum: pgVersion }] }));
+    vi.doMock('pg', () => ({ Client: class {
+      connect = vi.fn(async () => {});
+      end = vi.fn(async () => {});
+      on = vi.fn();
+      query = query;
+    } }));
+    try {
+      const host = await prepareIp01Host(readIp01Config(env));
+      releases.push(() => host.stop());
+      expect(host.status()).toMatchObject({ state: 'readonly_pending_verification', reason: 'wrong_pg_identity' });
+      expect(query).toHaveBeenCalledOnce();
+    } finally {
+      vi.doUnmock('pg');
+    }
+  });
+
+  it('P1-06 rejects a persistent root located under a canonicalized custom TMPDIR', async () => {
+    const env = environment();
+    const real = path.join(env.IP01_ROOT!, 'temporary');
+    const alias = path.join(env.IP01_ROOT!, 'alias');
+    const hostDir = path.join(real, 'host-data');
+    fs.mkdirSync(hostDir, { recursive: true });
+    fs.symlinkSync(real, alias, 'dir');
+    const { readIp01Config } = await api();
+    expect(() => readIp01Config({ ...env, IP01_ROOT: hostDir, TMPDIR: alias })).toThrow(/temporary directory/);
+  });
+
+  it('P1-06 rejects repeated ready generations and out-of-sequence host events at recovery', async () => {
+    const { IP01_AUDIT_FILE } = await import('../src/ip01-host-audit.ts');
+    for (const defect of ['duplicate', 'future'] as const) {
+      const env = environment();
+      const { host } = await boot(env);
+      await host.stop();
+      const [start] = host.audit.records();
+      const added = defect === 'duplicate' ? { ...start, attemptId: 'duplicate-ready' }
+        : { ...start, type: 'role_verified', state: undefined, reason: undefined, role: 'owner',
+          attemptId: 'future-role', bootGeneration: 2 };
+      fs.appendFileSync(path.join(env.IP01_ROOT!, IP01_AUDIT_FILE), JSON.stringify(added) + '\n');
+      expect((await boot(env)).host.status()).toMatchObject({ state: 'readonly_pending_verification',
+        reason: 'audit_integrity_unverified', bootGeneration: 1 });
+    }
+  });
+
+  it('P1-05 and P2-02 freeze persistently when a real attempt has no independent observation seal', async () => {
+    const env = environment();
+    const { host } = await boot(env);
+    const { checkIp01HostAccess } = await api();
+    const emitted: Ip01AuditEvent[] = [];
+    const start = host.audit.records().length;
+    host.audit.observeEvents((event) => emitted.push(event));
+    const { body } = await checkIp01HostAccess(host, false, async () => 'owner');
+    const errors = host.audit.verifyReconciliation(
+      [{ attemptId: body.attemptId, calls: [], events: ['cold_open_handshake', { type: 'role_verified', role: 'owner' }] }],
+      [{ attemptId: body.attemptId, complete: false, calls: [] }], emitted, start,
+    );
+    expect(errors).toContain(`${body.attemptId}:trace_incomplete`);
+    expect(() => host.assertCanStart()).toThrow(/audit_integrity_unverified/);
+    await host.stop();
+    expect((await boot(env)).host.status()).toMatchObject({ state: 'readonly_pending_verification',
+      bootGeneration: 1, reason: 'audit_integrity_unverified' });
+  });
+
+  it('detects one missing or duplicate rejection inside an otherwise present attempt', async () => {
+    const { host } = await boot(environment());
+    const group = host.beginGroup({ attemptId: 'missing-one', expectedCalls: [], expectedRejections: ['first', 'second'] });
+    group.recorder.recordRejection('first');
+    group.observer.close();
+    expect(() => group.finish()).toThrow(/missing_rejection/);
+    expect(host.audit.report('missing-one')).toMatchObject({ integrity: 'failed', recordedRejections: ['first'] });
+
+    const duplicate = (await boot(environment())).host;
+    const replay = duplicate.beginGroup({ attemptId: 'duplicate', expectedCalls: [], expectedRejections: ['first'] });
+    replay.recorder.recordRejection('first');
+    expect(() => replay.recorder.recordRejection('first')).toThrow(/unexpected_rejection/);
+    expect(duplicate.status().state).toBe('readonly_pending_verification');
+  });
+
   it('runs the isolated launcher on loopback and exposes read-only status without a web shell or call path', async () => {
     const { startIp01Host } = await import('../scripts/start-host.ts');
     const probe = createServer();
@@ -320,6 +495,32 @@ describe('IP01 contracts and module boundary', () => {
     expect(() => parseIp01RecoveryKey('{"kind":"T7","readOnly":false}')).toThrow();
   });
 
+  it('keeps IP01 ready and its journal separate when the live gateway dispatch fails with EPIPE', async () => {
+    const { SignedInboundGateway } = await import('../../plane1-automation-daemon/src/gateway.ts');
+    const { checkIp01HostAccess } = await api();
+    const { host } = await boot(environment());
+    const before = host.audit.records();
+    const bearer = randomUUID();
+    const dispatch = vi.fn(() => { throw Object.assign(new Error('synthetic pipe failure'), { code: 'EPIPE' }); });
+    const gateway = new SignedInboundGateway({ port: 0, alertAuthMode: 'bearer', alertWebhookBearerToken: bearer,
+      onVerifiedEvent: dispatch });
+    const { baseUrl } = await gateway.start();
+    releases.push(() => gateway.stop());
+    const response = await fetch(`${baseUrl}/webhooks/alerts`, { method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${bearer}`,
+        'x-alert-timestamp': String(Math.floor(Date.now() / 1000)) },
+      body: JSON.stringify({ provider: 'flashduty', event_id: 'web01-gateway-test', severity: 'warning',
+        title: 'Synthetic dispatch failure' }),
+    });
+    expect(response.status).toBe(500);
+    expect(dispatch).toHaveBeenCalledOnce();
+    expect(gateway.getAuditEvents()).toContainEqual(expect.objectContaining({ reason: 'handler_execution_error' }));
+    expect(host.audit.records()).toEqual(before);
+    expect((await checkIp01HostAccess(host, false, async () => 'owner')).status).toBe(200);
+    expect(host.status().state).toBe('ready');
+    expect(dispatch).toHaveBeenCalledTimes(1);
+  });
+
   it('keeps the IP01 import graph free of the inbound automation daemon and probes and selects IP01 before legacy load', () => {
     const source = (file: string) => fs.readFileSync(new URL(file, import.meta.url), 'utf8');
     const launcher = source('../scripts/start-host.ts');
@@ -328,5 +529,9 @@ describe('IP01 contracts and module boundary', () => {
     expect(modules.join('\n')).not.toMatch(/node:child_process|\/server\.ts|quotaCliRunner|ByosDriver/);
     expect(launcher).toMatch(/await import\('\.\.\/src\/server\.ts'\)/);
     expect(launcher).toContain('prepareIp01Host');
+    const runtime = source('../src/server.ts');
+    expect(runtime).not.toMatch(/daemon-runtime|SignedInboundGateway|gateway\.ts|Plane1AutomationRuntime/);
+    expect(runtime).toMatch(/import type \{[\s\S]*?SingleActiveLeaseCoordinator,[\s\S]*?\} from '..\/..\/plane1-automation-daemon\/src\/lease-coordinator.js'/);
+    expect(runtime).toMatch(/if \(!this\.ip01 && !this\.legacyLeaseCoordinator\) \{[\s\S]*?await import/);
   });
 });

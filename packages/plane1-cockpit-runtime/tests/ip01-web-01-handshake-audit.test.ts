@@ -1,0 +1,668 @@
+/**
+ * Copyright 2026 OpcOrbit Contributors
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+import { execFile, execFileSync, spawnSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import fs from 'node:fs';
+import * as http from 'node:http';
+import * as https from 'node:https';
+import { createRequire } from 'node:module';
+import { createServer } from 'node:net';
+import { hostname } from 'node:os';
+import path from 'node:path';
+import { promisify } from 'node:util';
+import { Pool } from 'pg';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { HttpCockpitAdapter } from '../src/http-cockpit-adapter.ts';
+import { IP01_INTERNAL_NOTICE, type Ip01AuditEvent } from '../src/ip01-host-audit.ts';
+
+const notice = '内部自用模式（订阅客户端内部重试暂不可逐次拦截，对外交付客户前须补逐次拦截或切换企业 BYOK / N1X）';
+const ip01 = {
+  deploymentId: 'preview-01', bootGeneration: 1, state: 'ready', reason: null,
+  channels: ['offline-stub'], mode: 'byos_internal_self_use', notice,
+  retryInterceptionSupported: false, externalCustomerDeliveryBlocked: true,
+};
+const health = '/api/plane1/health';
+const handshake = '/api/plane1/ip01/handshake';
+const ordinaryHealth = {
+  ok: true, plane: 'plane1', executionMode: 'byos_internal_self_use',
+  formalExecutorReady: { byok: false, n1x_vllm: false }, packagesWired: ['runtime'],
+  host: '127.0.0.1', port: 4310, policyEpoch: 1, controlEpoch: 1, activeRunCount: 0, uptimeMs: 20,
+  serverTime: '2026-01-01T00:00:00.000Z',
+};
+const summary = { ...ordinaryHealth, ip01 };
+
+function fixture(responses: Record<string, Response | Promise<Response>>, baseUrl = 'http://127.0.0.1', sessionToken = '') {
+  const requested: string[] = [];
+  const fetchImpl = vi.fn<typeof fetch>(async (input) => {
+    const { pathname } = new URL(String(input), 'http://127.0.0.1');
+    requested.push(pathname);
+    const response = responses[pathname];
+    if (!response) throw new Error('unexpected request');
+    return response;
+  });
+  const adapter = new HttpCockpitAdapter({ baseUrl, sessionToken, fetchImpl });
+  return { adapter, requested, fetchImpl };
+}
+
+function deferredResponse() {
+  let resolve!: (value: Response) => void;
+  const promise = new Promise<Response>((done) => { resolve = done; });
+  return { promise, resolve };
+}
+
+afterEach(() => vi.restoreAllMocks());
+
+describe('IP01 Web cold-open handshake', () => {
+  it('validates host and then role without requesting business data while either is pending', async () => {
+    const host = deferredResponse();
+    const actor = deferredResponse();
+    const { adapter, requested } = fixture({ [health]: host.promise, [handshake]: actor.promise });
+    const result = adapter.checkAccess({ ip01Expected: true });
+    expect(requested).toEqual([health]);
+    host.resolve(Response.json(summary));
+    await vi.waitFor(() => expect(requested).toEqual([health, handshake]));
+    actor.resolve(Response.json({ ok: true, role: 'owner', canManage: true, ip01 }));
+    await expect(result).resolves.toMatchObject({ kind: 'owner' });
+    expect(requested).toEqual([health, handshake]);
+  });
+
+  it.each([401, 403, 503])('fails closed on identity HTTP %i', async (status) => {
+    const { adapter, requested } = fixture({
+      [health]: Response.json(summary),
+      [handshake]: Response.json({ ok: false }, { status }),
+    });
+    await expect(adapter.checkAccess({ ip01Expected: false })).resolves.toMatchObject({ kind: 'error', ip01: true });
+    expect(requested).toEqual([health, handshake]);
+  });
+
+  it.each(['health', 'role'] as const)('honors a readonly result from %s', async (stage) => {
+    const pending = { ...ip01, state: 'readonly_pending_verification', reason: 'audit_integrity_unverified' };
+    const readonly = Response.json({ ok: false, ip01: pending }, { status: 423 });
+    const { adapter, requested } = fixture({
+      [health]: stage === 'health' ? readonly : Response.json(summary),
+      [handshake]: readonly,
+    });
+    await expect(adapter.checkAccess({ ip01Expected: true })).resolves.toMatchObject({
+      kind: 'readonly', status: pending,
+    });
+    expect(requested).toEqual(stage === 'health' ? [health] : [health, handshake]);
+  });
+
+  it('treats a proxy 423 with no JSON body as read only', async () => {
+    const { adapter, requested } = fixture({
+      [health]: Response.json(summary), [handshake]: new Response(null, { status: 423 }),
+    });
+    await expect(adapter.checkAccess({ ip01Expected: true })).resolves.toMatchObject({
+      kind: 'readonly', status: { reason: 'runtime_reported_readonly', state: 'readonly_pending_verification' },
+    });
+    expect(requested).toEqual([health, handshake]);
+  });
+
+  it('ignores an obsolete denial after reconnect and rereads the out-of-band session', async () => {
+    const stale = deferredResponse();
+    const headers: string[] = [];
+    const fetchImpl = vi.fn<typeof fetch>(async (input, init) => {
+      const { pathname } = new URL(String(input));
+      if (pathname === health) return Response.json(summary);
+      if (pathname === handshake) {
+        headers.push(new Headers(init?.headers).get('x-opcorbit-session-token') ?? '');
+        return Response.json({ ok: true, role: 'owner', canManage: true, ip01 });
+      }
+      return stale.promise;
+    });
+    const adapter = new HttpCockpitAdapter({ baseUrl: 'http://127.0.0.1', sessionToken: '', fetchImpl });
+    expect((await adapter.checkAccess({ ip01Expected: true, sessionToken: 'synthetic-first' })).kind).toBe('owner');
+    const quota = adapter.refreshQuota();
+    expect((await adapter.checkAccess({ ip01Expected: true, reconnect: true, sessionToken: 'synthetic-retry' })).kind).toBe('owner');
+    stale.resolve(Response.json({ ok: false }, { status: 401 }));
+    await quota;
+    expect(headers).toEqual(['synthetic-first', 'synthetic-retry']);
+    expect(adapter.getState()).toMatchObject({ ip01: { state: 'ready' }, lastRevocationReason: null });
+  });
+
+  it('keeps an explicit external session empty and rejects a reviewer-to-owner role change', async () => {
+    const { adapter, fetchImpl, requested } = fixture({
+      [health]: Response.json(summary),
+      [handshake]: Response.json({ ok: true, role: 'owner', canManage: true, ip01 }),
+    });
+    const checked = await adapter.checkAccess({
+      ip01Expected: true, reconnect: true, sessionToken: '', lockedRole: 'reviewer',
+    });
+    expect(new Headers(fetchImpl.mock.calls.at(-1)?.[1]?.headers)
+      .get('x-opcorbit-disable-default-session')).toBe('1');
+    expect(checked).toMatchObject({ kind: 'error' });
+    expect(requested).toEqual([health, handshake]);
+  });
+
+  it('treats an empty 423 as an immediate write freeze for later write entry points', async () => {
+    const { adapter, requested } = fixture({
+      [health]: Response.json(summary),
+      [handshake]: Response.json({ ok: true, role: 'owner', canManage: true, ip01 }),
+      '/api/plane1/quota': new Response(null, { status: 423 }),
+    });
+    expect((await adapter.checkAccess({ ip01Expected: true })).kind).toBe('owner');
+    await adapter.refreshQuota();
+    expect(adapter.getState().ip01).toMatchObject({ state: 'readonly_pending_verification' });
+    await expect(adapter.ip01Actions.onSaveDraft('bot_cos', 'synthetic')).rejects.toThrow();
+    expect(requested).toEqual([health, handshake, '/api/plane1/quota']);
+  });
+
+  it('accepts only HTTP 200 as a positive health proof', async () => {
+    const { adapter, requested } = fixture({
+      [health]: Response.json({ ok: true, plane: 'plane1' }, { status: 201 }),
+    });
+    await expect(adapter.checkAccess({ ip01Expected: false })).resolves.toMatchObject({ kind: 'error' });
+    expect(requested).toEqual([health]);
+  });
+
+  it('detects IP01 without a bootstrap flag and restricts the reviewer', async () => {
+    const { adapter, requested } = fixture({
+      [health]: Response.json(summary),
+      [handshake]: Response.json({ ok: true, role: 'reviewer', canManage: false, ip01 }),
+    });
+    await expect(adapter.checkAccess({ ip01Expected: false })).resolves.toMatchObject({ kind: 'reviewer' });
+    expect(requested).toEqual([health, handshake]);
+    expect(IP01_INTERNAL_NOTICE).toBe(notice);
+  });
+
+  it.each([
+    { ok: true, plane: 'plane1' },
+    { ...ordinaryHealth, executionMode: undefined },
+    { ...ordinaryHealth, executionMode: 'unsupported' },
+    { ...ordinaryHealth, formalExecutorReady: undefined },
+    { ...ordinaryHealth, formalExecutorReady: { byok: false } },
+    { ...ordinaryHealth, packagesWired: undefined },
+    { ...ordinaryHealth, packagesWired: [42] },
+    { ...ordinaryHealth, controlEpoch: undefined },
+    { ...ordinaryHealth, port: 0 },
+    { ...ordinaryHealth, serverTime: 'invalid' },
+  ])('P1-01 rejects an incomplete ordinary Web health proof', async (body) => {
+    const { adapter, requested } = fixture({ [health]: Response.json(body) }, '');
+    await expect(adapter.checkAccess({ ip01Expected: false })).resolves.toMatchObject({ kind: 'error' });
+    expect(requested).toEqual([health]);
+  });
+
+  it('accepts a complete ordinary Web health proof and the compact Desktop contract', async () => {
+    const { adapter } = fixture({ [health]: Response.json(ordinaryHealth) }, '');
+    await expect(adapter.checkAccess({ ip01Expected: false })).resolves.toMatchObject({ kind: 'ordinary' });
+    const { ok, plane, executionMode, formalExecutorReady, packagesWired } = ordinaryHealth;
+    const compact = fixture({ [health]: Response.json({ ok, plane, executionMode, formalExecutorReady, packagesWired }) });
+    await expect(compact.adapter.checkAccess({ ip01Expected: false })).resolves.toMatchObject({ kind: 'ordinary' });
+  });
+
+  describe.each(['Web', 'Desktop'] as const)('P1-RI-01 %s health contract', (surface) => {
+    const desktop = surface === 'Desktop';
+    const modeFixture = (executionMode: unknown) => fixture({
+      [health]: Response.json(desktop
+        ? { ok: true, executionMode, wiredPackages: [] }
+        : { ...ordinaryHealth, executionMode }),
+    }, desktop ? 'http://127.0.0.1' : '', desktop ? 'synthetic' : '');
+    const options = { ip01Expected: false, legacyDesktopBridge: desktop };
+
+    it.each(['formal_byok', 'formal_n1x_vllm', 'unknown_fixture_mode', '', 42, null, undefined])(
+      'rejects the non-contract mode %s before business reads',
+      async (mode) => {
+        const { adapter, requested } = modeFixture(mode);
+        await expect(adapter.checkAccess(options)).resolves.toMatchObject({ kind: 'error' });
+        expect(requested).toEqual([health]);
+      },
+    );
+
+    it.each(['byok', 'n1x_vllm', 'byos_internal_self_use'])('accepts %s', async (mode) => {
+      const { adapter, requested } = modeFixture(mode);
+      await expect(adapter.checkAccess(options)).resolves.toMatchObject({ kind: 'ordinary' });
+      expect(requested).toEqual([health]);
+    });
+  });
+
+  it('keeps the original trusted Desktop projection out of the Web health gate', async () => {
+    const legacy = () => ({ [health]: Response.json({ ok: true, executionMode: 'byos_internal_self_use', wiredPackages: [] }) });
+    const desktop = fixture(legacy(), 'http://127.0.0.1', 'synthetic');
+    await expect(desktop.adapter.checkAccess({ ip01Expected: false, legacyDesktopBridge: true }))
+      .resolves.toMatchObject({ kind: 'ordinary' });
+    const web = fixture(legacy(), '', 'synthetic');
+    await expect(web.adapter.checkAccess({ ip01Expected: false, legacyDesktopBridge: true }))
+      .resolves.toMatchObject({ kind: 'error' });
+  });
+
+  it('requires IP01 once requested and leaves the ordinary host path available', async () => {
+    const ordinary = () => fixture({ [health]: Response.json({ ...summary, ip01: undefined }) });
+    await expect(ordinary().adapter.checkAccess({ ip01Expected: true })).resolves.toMatchObject({ kind: 'error', ip01: true });
+    await expect(ordinary().adapter.checkAccess({ ip01Expected: false })).resolves.toMatchObject({ kind: 'ordinary' });
+  });
+});
+
+describe('IP01 four-way event reconciliation', () => {
+  it('rejects global order inversions and mismatched expected role, reason and generation', async () => {
+    const { reconcileIp01HostAudit } = await import('../src/ip01-host-audit.ts');
+    const common = { bootGeneration: 2, mode: 'byos_internal_self_use' as const,
+      notice: IP01_INTERNAL_NOTICE, retryInterceptionSupported: false as const,
+      externalCustomerDeliveryBlocked: true as const, at: new Date(0).toISOString() } as const;
+    const a: Ip01AuditEvent = { ...common, attemptId: 'a', type: 'role_verified', role: 'reviewer' };
+    const b: Ip01AuditEvent = { ...common, attemptId: 'b', type: 'role_rejected', reason: 'forbidden' };
+    const valid = [
+      { attemptId: 'a', calls: [], events: [{ type: 'role_verified', role: 'reviewer', bootGeneration: 2 }] },
+      { attemptId: 'b', calls: [], events: [{ type: 'role_rejected', reason: 'forbidden' }] },
+    ] as const;
+    const trace = [{ attemptId: 'a', complete: true, calls: [] }, { attemptId: 'b', complete: true, calls: [] }];
+    expect(reconcileIp01HostAudit(valid, trace, [a, b], { complete: true, records: [a, b] })).toEqual([]);
+    expect(reconcileIp01HostAudit(valid, trace, [a, b], { complete: true, records: [b, a] }))
+      .toContain('durable_order_mismatch');
+    expect(reconcileIp01HostAudit(valid, trace, [b, a], { complete: true, records: [b, a] })).toEqual(
+      expect.arrayContaining(['emitted_order_mismatch', 'durable_order_mismatch']));
+    const wrong = [{ ...a, role: 'owner', bootGeneration: 1 }, { ...b, reason: 'unverified' }] as const;
+    expect(reconcileIp01HostAudit(valid, trace, wrong, { complete: true, records: wrong })).toEqual(
+      expect.arrayContaining(['a:payload_mismatch', 'b:payload_mismatch']));
+  });
+
+  it('requires external observer completion and catches missing and repeated rejection records', async () => {
+    const { reconcileIp01HostAudit } = await import('../src/ip01-host-audit.ts');
+    const attemptId = 'rejection-test';
+    const item: Ip01AuditEvent = { attemptId, type: 'channel_rejected' as const, reason: 'P1_CHANNEL_REJECTED',
+      bootGeneration: 1, mode: 'byos_internal_self_use' as const, notice: IP01_INTERNAL_NOTICE,
+      retryInterceptionSupported: false as const, externalCustomerDeliveryBlocked: true as const,
+      at: new Date(0).toISOString() };
+    const plan = [{ attemptId, calls: [], events: [item.type] }];
+    const trace = [{ attemptId, complete: true, calls: [] }];
+    expect(reconcileIp01HostAudit(plan, trace, [item], { records: [item], complete: true })).toEqual([]);
+    expect(reconcileIp01HostAudit(plan, [], [item], { records: [item], complete: true })).toContain('rejection-test:trace_incomplete');
+    expect(reconcileIp01HostAudit(plan, trace, [], { records: [], complete: true })).toContain('rejection-test:emission_mismatch');
+    expect(reconcileIp01HostAudit(plan, trace, [item], { records: [], complete: true })).toContain('rejection-test:durability_mismatch');
+    expect(reconcileIp01HostAudit(plan, trace, [item], { records: [item, item], complete: true })).toContain('rejection-test:durability_mismatch');
+    expect(reconcileIp01HostAudit(plan, trace, [item], { records: [item], complete: false })).toContain('durable_log_incomplete');
+  });
+});
+
+
+const startupRoots: string[] = [];
+const stops: (() => Promise<void>)[] = [];
+afterEach(async () => {
+  for (const stop of stops.splice(0).reverse()) await stop();
+  for (const root of startupRoots.splice(0)) fs.rmSync(root, { recursive: true, force: true });
+});
+
+async function startupFixture() {
+  const socket = createServer();
+  await new Promise<void>((resolve, reject) => {
+    socket.once('error', reject);
+    socket.listen(0, '127.0.0.1', resolve);
+  });
+  const addr = socket.address();
+  await new Promise<void>((resolve, reject) => socket.close((error) => error ? reject(error) : resolve()));
+  if (!addr || typeof addr === 'string') throw new Error('Expected loopback port');
+  const root = fs.mkdtempSync(path.join(process.cwd(), '.web01-start-'));
+  startupRoots.push(root);
+  const env = {
+    NODE_ENV: 'test', IP01_ROOT: root, IP01_DEPLOYMENT_ID: 'preview-01', IP01_NODE: 'test-node',
+    IP01_PG: '123:fake_db', IP01_PG_URL: 'postgresql://127.0.0.1/fake_db',
+    PLANE1_PORT: String(addr.port), PLANE1_RUNTIME_URL: `http://127.0.0.1:${addr.port}`,
+  } as const;
+  const { readIp01Config, prepareIp01Host, checkIp01HostAccess } = await import('../src/ip01-isolation.ts');
+  const config = readIp01Config(env);
+  const verifier: import('../src/ip01-isolation.ts').Ip01PgVerifier = async ({ identity }) => {
+    const { pgIdentity, ...node } = identity;
+    return { evidence: { pgIdentity, nodes: [node] }, release: async () => {} };
+  };
+  const { startIp01Host } = await import('../scripts/start-host.ts');
+  const { IP01_AUDIT_FILE } = await import('../src/ip01-host-audit.ts');
+  return {
+    env, config, verifier, prepareIp01Host, checkIp01HostAccess, startIp01Host,
+    journal: path.join(root, IP01_AUDIT_FILE),
+  };
+}
+
+const pgUrl = process.env.IP01_TEST_DATABASE_URL;
+const requireBuiltin = createRequire(import.meta.url);
+
+async function authenticatedStartupFixture() {
+  const fixture = await startupFixture();
+  const uri = new URL(pgUrl!);
+  if (uri.hostname !== '127.0.0.1') throw new Error('Expected disposable loopback PostgreSQL');
+  const database = `ip01_start_${randomUUID().replaceAll('-', '')}`;
+  const admin = new Pool({ connectionString: uri.href });
+  stops.push(() => admin.end());
+  await admin.query(`CREATE DATABASE "${database}"`);
+  stops.push(async () => { await admin.query(`DROP DATABASE "${database}" WITH (FORCE)`); });
+  uri.pathname = `/${database}`;
+  const app = new Pool({ connectionString: uri.href });
+  try {
+    const migrations = path.resolve(import.meta.dirname, '../../../db/migrations');
+    for (const name of fs.readdirSync(migrations).filter((file) => file.endsWith('.sql')).sort()) {
+      await app.query(fs.readFileSync(path.join(migrations, name), 'utf8'));
+    }
+    await app.query("INSERT INTO tenants (id, display_name) VALUES ('startup-tenant', 'Startup fixture')");
+    await app.query(`INSERT INTO users (id, tenant_id, display_name, role, allowed_project_ids)
+      VALUES ('startup-owner', 'startup-tenant', 'Startup owner', 'sme_owner', '["startup-project"]')`);
+    await app.query(`CREATE TABLE public.ip01_deployment_nodes
+      (deployment_id text, node_id text, host_id text, root_path text, runtime_url text)`);
+    const { IP01_DEPLOYMENT_ID, IP01_NODE, IP01_ROOT, PLANE1_RUNTIME_URL } = fixture.env;
+    await app.query('INSERT INTO public.ip01_deployment_nodes VALUES ($1,$2,$3,$4,$5)',
+      [IP01_DEPLOYMENT_ID, IP01_NODE, hostname(), IP01_ROOT, PLANE1_RUNTIME_URL]);
+    const { rows: [pg] } = await app.query<{ identity: string }>(
+      "SELECT system_identifier::text || ':' || current_database() AS identity FROM pg_catalog.pg_control_system()",
+    );
+    if (!pg?.identity) throw new Error('Missing test deployment database identity');
+    return { ...fixture, env: {
+      ...fixture.env, IP01_PG: pg.identity, IP01_PG_URL: uri.href, IP01_TENANT_ID: 'startup-tenant',
+      IP01_PROJECT_ID: 'startup-project', IP01_OWNER_ACTOR_ID: 'startup-owner', PLANE1_SESSION_TOKEN: randomUUID(),
+    } };
+  } finally {
+    await app.end();
+  }
+}
+
+type StartupResult = Awaited<ReturnType<typeof import('../scripts/start-host.ts').startIp01Host>>;
+
+async function assertStartupFreeze(start: () => Promise<StartupResult>, server: StartupResult) {
+  stops.push(server.stop);
+  const frozen = {
+    state: 'readonly_pending_verification', reason: 'audit_integrity_unverified', bootGeneration: 1,
+  };
+  expect(server.status()).toMatchObject(frozen);
+  expect(server.audit.records()).toContainEqual(expect.objectContaining({ type: 'host_frozen', reason: 'reconciliation_failed' }));
+  const read = async (url: string, route: string) => {
+    const response = await fetch(url + route, { headers: { connection: 'close' } });
+    expect(response.status).toBe(423);
+    expect(await response.json()).toMatchObject({ ip01: frozen });
+  };
+  await read(server.url, handshake);
+  await read(server.url, '/api/plane1/bots');
+  await server.stop();
+  const restarted = await start();
+  stops.push(restarted.stop);
+  expect(restarted.status()).toMatchObject(frozen);
+  await read(restarted.url, handshake);
+}
+
+async function failedHttpAttempt(transport: typeof http | typeof https, method: 'request' | 'get', port: number) {
+  return new Promise<string | undefined>((resolve, reject) => {
+    // The custom lookup never sends DNS off-host. The get cases try a closed loopback port.
+    const req = transport[method]({
+      hostname: 'startup-observation.invalid', port, agent: false,
+      lookup(_host, options, done) {
+        if (method === 'request') {
+          done(Object.assign(new Error('Synthetic offline DNS failure'), { code: 'ENOTFOUND' }), '', 4);
+        } else if (options.all) {
+          done(null, [{ address: '127.0.0.1', family: 4 }], 4);
+        } else {
+          done(null, '127.0.0.1', 4);
+        }
+      },
+    }, () => reject(new Error('The offline probe unexpectedly connected')));
+    req.once('error', (error: NodeJS.ErrnoException) => resolve(error.code));
+    if (method === 'request') req.end();
+  });
+}
+
+describe.skipIf(!pgUrl)('P1-05 authenticated listener boundary', () => {
+  it('opens with zero reconciliation findings and an owner handshake 200', async () => {
+    const { env, startIp01Host } = await authenticatedStartupFixture();
+    const emitted: Ip01AuditEvent[] = [];
+    const runnerUrl = 'http://startup-runner.invalid:4310';
+    const { Ip01FormalDispatch } = await import('../src/ip01-formal-dispatch.ts');
+    const actualStart = Ip01FormalDispatch.prototype.start;
+    const actualFetch = globalThis.fetch;
+    const contacted = vi.fn(() => new Response(null, { status: 503 }));
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) =>
+      String(input).startsWith(runnerUrl + '/') ? contacted() : actualFetch(input, init));
+    vi.spyOn(Ip01FormalDispatch.prototype, 'start').mockImplementation(function (this: InstanceType<typeof Ip01FormalDispatch>) {
+      actualStart.call(this);
+      expect(contacted).not.toHaveBeenCalled();
+    });
+    const server = await startIp01Host({
+      ...env, IP01_RUNNER_URL: runnerUrl, IP01_RUNNER_NODE_ID: 'startup-runner', IP01_RUNNER_SECRET: randomUUID(),
+      IP01_STOP_CONTROL_URL: env.PLANE1_RUNTIME_URL + '/control/v1/ip01/detached-stop', IP01_STOP_CONTROL_TOKEN: randomUUID(),
+    }, undefined, (event) => emitted.push(event));
+    stops.push(server.stop);
+    expect(server.status()).toMatchObject({ state: 'ready', bootGeneration: 1 });
+    await vi.waitFor(() => expect(contacted).toHaveBeenCalled());
+    expect(server.audit.records()).toEqual(emitted);
+    expect(emitted.map(({ type }) => type)).toEqual(['host_start', 'refresh_suppressed']);
+    const response = await fetch(server.url + handshake, {
+      headers: { 'x-opcorbit-session-token': env.PLANE1_SESSION_TOKEN, connection: 'close' },
+    });
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ role: 'owner' });
+  });
+
+  it.each(['runtime.start process', 'formal.start process'])('2B freezes an operation in %s before listening', async (where) => {
+    const { env, startIp01Host } = await authenticatedStartupFixture();
+    const { Plane1RuntimeServer } = await import('../src/server.ts');
+    const { Ip01FormalDispatch } = await import('../src/ip01-formal-dispatch.ts');
+    const formalStart = Ip01FormalDispatch.prototype.start;
+    const runtimeStart = Plane1RuntimeServer.prototype.start;
+    const injected = vi.fn();
+    const restore = where === 'formal.start process'
+      ? vi.spyOn(Ip01FormalDispatch.prototype, 'start').mockImplementation(function (this: InstanceType<typeof Ip01FormalDispatch>) {
+        injected();
+        execFileSync(process.execPath, ['-e', '']);
+        formalStart.call(this);
+      })
+      : vi.spyOn(Plane1RuntimeServer.prototype, 'start').mockImplementation(async function (
+        this: InstanceType<typeof Plane1RuntimeServer>, ...args: Parameters<typeof runtimeStart>
+      ) {
+        await promisify(execFile)(process.execPath, ['-e', '']);
+        injected();
+        return runtimeStart.apply(this, args);
+      });
+    const server = await startIp01Host(env);
+    restore.mockRestore();
+    expect(injected).toHaveBeenCalledOnce();
+    await assertStartupFreeze(() => startIp01Host(env), server);
+  });
+
+  it('2B verifies the startup journal before formal recovery can write', async () => {
+    const { env, startIp01Host } = await authenticatedStartupFixture();
+    const { Ip01FormalDispatch } = await import('../src/ip01-formal-dispatch.ts');
+    const initialize = vi.spyOn(Ip01FormalDispatch.prototype, 'start');
+    const server = await startIp01Host(env, undefined, (event) => {
+      if (event.type === 'host_start') {
+        vi.spyOn(fs, 'writeSync').mockImplementationOnce(((_fd: number, bytes: Buffer) => bytes.length) as typeof fs.writeSync);
+      }
+    });
+    expect(initialize).not.toHaveBeenCalled();
+    await assertStartupFreeze(() => startIp01Host(env), server);
+  });
+
+  it('2B keeps the business gate closed through the actual listening event', async () => {
+    const { env, startIp01Host } = await authenticatedStartupFixture();
+    const realListen = http.Server.prototype.listen;
+    const port = Number(env.PLANE1_PORT);
+    const injected = vi.fn();
+    const listen = vi.spyOn(http.Server.prototype, 'listen').mockImplementation(function (
+      this: http.Server, ...args: Parameters<typeof realListen>
+    ) {
+      if (args[0] === port) {
+        listen.mockRestore();
+        this.prependOnceListener('listening', () => {
+          execFileSync(process.execPath, ['-e', '']);
+          injected();
+        });
+      }
+      return Reflect.apply(realListen, this, args);
+    });
+    const server = await startIp01Host(env);
+    expect(injected).toHaveBeenCalledOnce();
+    await assertStartupFreeze(() => startIp01Host(env), server);
+  });
+});
+
+describe('P1-05 production startup and ordered reconciliation', () => {
+  it('matches the real launcher startup events before opening its listener', async () => {
+    const { env, verifier, startIp01Host } = await startupFixture();
+    const emitted: Ip01AuditEvent[] = [];
+    const server = await startIp01Host(env, verifier, (event) => emitted.push(event));
+    stops.push(server.stop);
+    expect(server).toMatchObject({ listening: true });
+    expect(server.status().state).toBe('ready');
+    expect(emitted.map(({ type }) => type)).toEqual(['host_start', 'refresh_suppressed']);
+    expect(server.audit.records()).toEqual(emitted);
+    expect(emitted[0]?.attemptId).toEqual(emitted[1]?.attemptId);
+  });
+
+  it.each(['missing', 'tampered'])('keeps the real launcher readonly when its startup record is %s', async (damage) => {
+    const { env, verifier, startIp01Host } = await startupFixture();
+    const write = fs.writeSync;
+    const server = await startIp01Host(env, verifier, (event) => {
+      if (event.type !== 'host_start') return;
+      vi.spyOn(fs, 'writeSync').mockImplementationOnce(((fd: number, bytes: Buffer) => {
+        if (damage === 'tampered') {
+          write(fd, Buffer.from(JSON.stringify({ ...event, state: 'readonly_pending_verification', reason: 'synthetic' }) + '\n'));
+        }
+        return bytes.length;
+      }) as typeof fs.writeSync);
+    });
+    stops.push(server.stop);
+    expect(server.status()).toMatchObject({ state: 'readonly_pending_verification', reason: 'audit_integrity_unverified' });
+    expect(server.audit.records()).toContainEqual(expect.objectContaining({ type: 'host_frozen', reason: 'reconciliation_failed' }));
+    const health = await fetch(server.url + '/api/plane1/health', { headers: { connection: 'close' } });
+    expect(await health.json()).toMatchObject({ ip01: { state: 'readonly_pending_verification' } });
+    await server.stop();
+    const restarted = await startIp01Host(env, verifier);
+    stops.push(restarted.stop);
+    expect(restarted.status()).toMatchObject({
+      state: 'readonly_pending_verification', reason: 'audit_integrity_unverified', bootGeneration: 1,
+    });
+  });
+
+  it('independently detects an actual synthetic process during the production startup window', async () => {
+    const { env, verifier, startIp01Host } = await startupFixture();
+    const server = await startIp01Host(env, async (config) => {
+      await promisify(execFile)(process.execPath, ['-e', '']);
+      return verifier(config);
+    });
+    stops.push(server.stop);
+    expect(server.status()).toMatchObject({ state: 'readonly_pending_verification', reason: 'audit_integrity_unverified' });
+    expect(server.audit.records()).toContainEqual(expect.objectContaining({ type: 'host_frozen', reason: 'reconciliation_failed' }));
+  });
+
+  it.each(['esm execFileSync', 'esm spawnSync', 'cjs execFileSync', 'cjs spawnSync', 'cjs execSync'])(
+    '2A freezes an actual synchronous subprocess through %s',
+    async (entry) => {
+      const { env, verifier, startIp01Host } = await startupFixture();
+      const builtin = requireBuiltin('node:child_process') as typeof import('node:child_process');
+      const originals = [builtin.execFileSync, builtin.spawnSync, builtin.execSync];
+      const server = await startIp01Host(env, async (config) => {
+        if (entry === 'esm execFileSync') execFileSync(process.execPath, ['-e', '']);
+        if (entry === 'esm spawnSync') expect(spawnSync(process.execPath, ['-e', '']).status).toBe(0);
+        if (entry === 'cjs execFileSync') builtin.execFileSync(process.execPath, ['-e', '']);
+        if (entry === 'cjs spawnSync') expect(builtin.spawnSync(process.execPath, ['-e', '']).status).toBe(0);
+        if (entry === 'cjs execSync') builtin.execSync('exit 0');
+        return verifier(config);
+      });
+      expect([builtin.execFileSync, builtin.spawnSync, builtin.execSync]).toEqual(originals);
+      await assertStartupFreeze(() => startIp01Host(env, verifier), server);
+    },
+  );
+
+  it.each(['ESM', 'CommonJS'])('2A detects a native %s synchronous call under tsx', async (projection) => {
+    const { env } = await startupFixture();
+    const entry = `
+      import assert from 'node:assert/strict';
+      import { execFileSync, spawnSync } from 'node:child_process';
+      import { createRequire } from 'node:module';
+      import { startIp01Host } from './scripts/start-host.ts';
+      const builtin = createRequire(import.meta.url)('node:child_process');
+      const originalSpawn = spawnSync;
+      const originalExec = builtin.execFileSync;
+      const native = process.binding('spawn_sync');
+      const originalBinding = Object.getOwnPropertyDescriptor(native, 'spawn');
+      const runtime = await startIp01Host(process.env, async ({ identity }) => {
+        if (process.env.WEB01_TEST_PROJECTION === 'ESM') {
+          assert.equal(spawnSync(process.execPath, ['-e', '']).status, 0);
+        } else {
+          originalExec(process.execPath, ['-e', '']);
+        }
+        const { pgIdentity, ...node } = identity;
+        return { evidence: { pgIdentity, nodes: [node] }, release: async () => {} };
+      });
+      try {
+        assert.equal(runtime.status().reason, 'audit_integrity_unverified');
+        assert.equal(runtime.status().bootGeneration, 1);
+        assert.equal(spawnSync, originalSpawn);
+        assert.equal(builtin.execFileSync, originalExec);
+        assert.equal(execFileSync, originalExec);
+        assert.deepEqual(Object.getOwnPropertyDescriptor(native, 'spawn'), originalBinding);
+      } finally {
+        await runtime.stop();
+      }
+    `;
+    await promisify(execFile)(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', entry], {
+      cwd: path.resolve(import.meta.dirname, '..'),
+      env: { ...process.env, ...env, WEB01_TEST_PROJECTION: projection },
+    });
+  });
+
+  it('keeps unrelated synchronous work and actual loopback HTTP outside the startup call ledger', async () => {
+    const { env, verifier, startIp01Host } = await startupFixture();
+    const loopback = http.createServer((_request, response) => response.end());
+    stops.push(() => new Promise<void>((resolve) => loopback.close(() => resolve())));
+    await new Promise<void>((resolve) => loopback.listen(0, '127.0.0.1', resolve));
+    const address = loopback.address();
+    if (!address || typeof address === 'string') throw new Error('Missing loopback fixture address');
+    let release!: () => void;
+    const wait = new Promise<void>((resolve) => { release = resolve; });
+    const starting = startIp01Host(env, async (config) => {
+      await wait;
+      await new Promise<void>((resolve, reject) => {
+        http.get(`http://127.0.0.1:${address.port}`, (response) => {
+          response.resume();
+          response.once('end', resolve);
+        }).once('error', reject);
+      });
+      return verifier(config);
+    });
+    const isolated = spawnSync(process.execPath, ['-e', '']);
+    release();
+    const server = await starting;
+    stops.push(server.stop);
+    expect(isolated.status).toBe(0);
+    expect(server.status()).toMatchObject({ state: 'ready' });
+    expect(server.audit.records().map(({ type }) => type)).toEqual(['host_start', 'refresh_suppressed']);
+  });
+
+  it.each([
+    { label: 'http.request', transport: http, method: 'request' }, { label: 'http.get', transport: http, method: 'get' },
+    { label: 'https.request', transport: https, method: 'request' }, { label: 'https.get', transport: https, method: 'get' },
+  ] as const)('2C freezes an offline non-loopback $label creation', async ({ transport, method }) => {
+    const { env, verifier, startIp01Host } = await startupFixture();
+    const server = await startIp01Host(env, async (config) => {
+      const code = await failedHttpAttempt(transport, method, Number(env.PLANE1_PORT));
+      expect(code).toBe(method === 'request' ? 'ENOTFOUND' : 'ECONNREFUSED');
+      return verifier(config);
+    });
+    await assertStartupFreeze(() => startIp01Host(env, verifier), server);
+  });
+
+  it('persistently freezes if both real event streams reverse the expected attempts', async () => {
+    const { config, verifier, journal, prepareIp01Host, checkIp01HostAccess } = await startupFixture();
+    const host = await prepareIp01Host(config, verifier);
+    stops.push(host.stop);
+    const before = fs.readFileSync(journal);
+    const open = host.audit.records().length;
+    const emitted: Ip01AuditEvent[] = [];
+    const unsubscribe = host.audit.observeEvents((event) => emitted.push(event));
+    const first = await checkIp01HostAccess(host, false, async () => 'owner');
+    const second = await checkIp01HostAccess(host, false, async () => 'reviewer');
+    unsubscribe();
+    const reversed = [...emitted.slice(2), ...emitted.slice(0, 2)];
+    fs.writeFileSync(journal, before);
+    for (const event of reversed) fs.appendFileSync(journal, JSON.stringify(event) + '\n');
+    const ids = [first.body.attemptId, second.body.attemptId];
+    const expected = ids.map((attemptId) => ({ attemptId, calls: [],
+      events: ['cold_open_handshake', 'role_verified'] as const }));
+    const trace = ids.map((attemptId) => ({ attemptId, complete: true, calls: [] }));
+    expect(host.audit.verifyReconciliation(expected, trace, reversed, open)).toEqual(
+      expect.arrayContaining(['emitted_order_mismatch', 'durable_order_mismatch']));
+    expect(() => host.assertCanStart()).toThrow(/audit_integrity_unverified/);
+    await host.stop();
+    const restarted = await prepareIp01Host(config, verifier);
+    stops.push(restarted.stop);
+    expect(restarted.status()).toMatchObject({
+      state: 'readonly_pending_verification', reason: 'audit_integrity_unverified', bootGeneration: 1,
+    });
+  });
+});

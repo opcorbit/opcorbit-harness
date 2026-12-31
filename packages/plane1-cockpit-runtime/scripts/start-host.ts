@@ -8,15 +8,21 @@
  * Never prints `sessionToken` or `humanConfirmToken` to stdout/stderr or HTML.
  */
 
+import { AsyncLocalStorage, createHook } from 'node:async_hooks';
+import { channel } from 'node:diagnostics_channel';
 import fs from 'node:fs';
-import { createServer, type Server } from 'node:http';
+import { createServer, type ClientRequest, type Server } from 'node:http';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import type { Pool } from 'pg';
 import type { Plane1RuntimeServer } from '../src/server.ts';
 import type { Ip01Runner } from '../src/ip01-formal-dispatch.ts';
-import { IP01_INTERNAL_MODE, IP01_INTERNAL_NOTICE } from '../src/ip01-host-audit.ts';
-import { isIp01HostRequested, prepareIp01Host, readIp01Config, type Ip01PgVerifier } from '../src/ip01-isolation.ts';
+import { IP01_INTERNAL_MODE } from '../src/client-types.ts';
+import type { Ip01AuditEvent, Ip01AuditObserver, Ip01IndependentCallTrace, Ip01ObservedCall } from '../src/ip01-host-audit.ts';
+import {
+  checkIp01HostAccess, ip01HealthStatus, ip01ReadonlyBody, isIp01HostRequested,
+  prepareIp01Host, readIp01Config, recordIp01DiagnosticProbe, type Ip01Config, type Ip01PgVerifier,
+} from '../src/ip01-isolation.ts';
 
 function parseAllowedOrigins(raw: string | undefined): string[] {
   if (!raw) {
@@ -33,66 +39,252 @@ function parseAllowedOrigins(raw: string | undefined): string[] {
     .filter((s) => s.length > 0);
 }
 
-export async function startIp01Host(env: NodeJS.ProcessEnv, verify?: Ip01PgVerifier) {
+const syncProcessObservers = new Set<() => void>();
+let restoreSyncSpawn: (() => void) | undefined;
+
+function observeSyncProcesses(observer: () => void): (() => void) | undefined {
+  if (syncProcessObservers.size === 0) {
+    // Node 24 routes all three sync APIs through this binding, including functions
+    // cached by CommonJS callers before the observation window was opened.
+    try {
+      const node = process as NodeJS.Process & { binding(name: 'spawn_sync'): object };
+      const binding = node.binding('spawn_sync');
+      const descriptor = Object.getOwnPropertyDescriptor(binding, 'spawn');
+      if (!descriptor || typeof descriptor.value !== 'function') return undefined;
+      const spawn = descriptor.value;
+      Object.defineProperty(binding, 'spawn', {
+        ...descriptor,
+        value(this: unknown, ...args: unknown[]) {
+          for (const observe of syncProcessObservers) observe();
+          return Reflect.apply(spawn, this, args);
+        },
+      });
+      restoreSyncSpawn = () => { Object.defineProperty(binding, 'spawn', descriptor); };
+    } catch {
+      // An unavailable observation primitive leaves the trace incomplete.
+      return undefined;
+    }
+  }
+  syncProcessObservers.add(observer);
+  return () => {
+    syncProcessObservers.delete(observer);
+    if (syncProcessObservers.size === 0) {
+      restoreSyncSpawn?.();
+      restoreSyncSpawn = undefined;
+    }
+  };
+}
+
+function observeIp01Startup() {
+  const scope = new AsyncLocalStorage<boolean>();
+  const calls: (Ip01ObservedCall & { target?: string })[] = [];
+  let open = true;
+  const observe = (channel: string, target?: string) => {
+    if (open && scope.getStore()) calls.push({ channel, callId: `startup-call-${calls.length + 1}`, target });
+  };
+  const processHook = createHook({
+    init(_id, type) {
+      if (type === 'PROCESSWRAP') observe('process');
+    },
+  }).enable();
+  const unobserveSyncProcesses = observeSyncProcesses(() => observe('process-sync'));
+  const undici = channel('undici:request:create');
+  const httpCreated = channel('http.client.request.created');
+  const httpStarted = channel('http.client.request.start');
+  const httpRequests = new WeakSet<ClientRequest>();
+  const loopback = ['127.0.0.1', 'localhost', '[::1]', '::1'];
+  const onUndici = (event: unknown) => {
+    if (!scope.getStore()) return;
+    const origin = (event as { request?: { origin?: string } })?.request?.origin;
+    try {
+      const host = origin ? new URL(origin).hostname : undefined;
+      if (!host || !loopback.includes(host)) observe('undici', host);
+    } catch {
+      observe('undici');
+    }
+  };
+  const onHttp = (event: unknown) => {
+    if (!scope.getStore()) return;
+    const request = (event as { request?: ClientRequest })?.request;
+    if (request) {
+      if (httpRequests.has(request)) return;
+      httpRequests.add(request);
+    }
+    const host = request?.host;
+    if (!host || !loopback.includes(host)) observe('http', host);
+  };
+  undici.subscribe(onUndici);
+  httpCreated.subscribe(onHttp);
+  httpStarted.subscribe(onHttp);
+  const close = () => {
+    if (!open) return;
+    open = false;
+    processHook.disable();
+    unobserveSyncProcesses?.();
+    undici.unsubscribe(onUndici);
+    httpCreated.unsubscribe(onHttp);
+    httpStarted.unsubscribe(onHttp);
+  };
+  const snapshot = (attemptId: string): Ip01IndependentCallTrace => ({
+    attemptId,
+    complete: open && scope.getStore() === true && unobserveSyncProcesses !== undefined,
+    calls: [...calls],
+  });
+  return {
+    run: <T>(callback: () => T) => scope.run(true, callback),
+    snapshot,
+    seal(attemptId: string): Ip01IndependentCallTrace {
+      const trace = snapshot(attemptId);
+      close();
+      return trace;
+    },
+    close,
+  };
+}
+
+export async function startIp01Host(
+  env: NodeJS.ProcessEnv,
+  verify?: Ip01PgVerifier,
+  observeAudit?: Ip01AuditObserver,
+) {
   if (env.OPCORBIT_BUILD_PROFILE === 'commercial') {
     throw new Error('The IP01 internal host is unavailable in the commercial profile');
   }
-  const config = readIp01Config(env);
-  const host = await prepareIp01Host(config, verify);
-  const createDiagnostics = () => createServer((req, res) => {
+  const observation = observeIp01Startup();
+  try {
+    return await observation.run(() => launchIp01Host(env, readIp01Config(env), verify, observeAudit, observation));
+  } finally {
+    observation.close();
+  }
+}
+
+async function launchIp01Host(
+  env: NodeJS.ProcessEnv,
+  config: Ip01Config,
+  verify: Ip01PgVerifier | undefined,
+  observeAudit: Ip01AuditObserver | undefined,
+  observation: ReturnType<typeof observeIp01Startup>,
+) {
+  const emitted: Ip01AuditEvent[] = [];
+  let collectStartup = true;
+  const host = await prepareIp01Host(config, verify, (event) => {
+    if (collectStartup) emitted.push(event);
+    observeAudit?.(event);
+  });
+  const verifyStartup = (initialize?: () => void) => {
+    const { attemptId, durableStart } = host.audit.startup;
     const status = host.status();
+    const expected = [{
+      attemptId, calls: [], events: [
+        { type: 'host_start', state: 'ready', reason: null, bootGeneration: status.bootGeneration },
+        { type: 'refresh_suppressed', phase: 'startup', bootGeneration: status.bootGeneration },
+      ],
+    }] as const;
+    const reconcile = (trace: Ip01IndependentCallTrace) =>
+      host.audit.verifyReconciliation(expected, [trace], emitted, durableStart).length === 0;
+
+    let preflightFailed = false;
+    if (status.state === 'ready') {
+      host.recordStartupRefreshSuppressed();
+      if (initialize && host.status().state === 'ready') {
+        preflightFailed = !reconcile(observation.snapshot(attemptId));
+        if (!preflightFailed && host.status().state === 'ready') initialize();
+      }
+    }
+    collectStartup = false;
+    const trace = observation.seal(attemptId);
+    if (preflightFailed || status.reason === 'second_host' ||
+        (host.status().state !== 'ready' && trace.complete && trace.calls.length === 0)) return false;
+    return reconcile(trace) && host.status().state === 'ready';
+  };
+  const createDiagnostics = () => createServer(async (req, res) => {
     const validHost = req.headers.host === new URL(config.identity.runtimeUrl).host;
-    const health = validHost && req.method === 'GET' && req.url === '/api/plane1/health';
-    const code = !validHost ? 400 : health ? 200 : req.method === 'GET' ? 404
-      : status.state === 'readonly_pending_verification' ? 423 : 405;
-    res.writeHead(code, {
-      'content-type': 'application/json; charset=utf-8',
-      'cache-control': 'no-store',
-      'x-content-type-options': 'nosniff',
-    });
-    res.end(JSON.stringify(health ? {
-      ...status,
-      mode: IP01_INTERNAL_MODE,
-      notice: IP01_INTERNAL_NOTICE,
-      retryInterceptionSupported: false,
-      externalCustomerDeliveryBlocked: true,
-    } : { ok: false }));
+    const send = (code: number, body: unknown) => {
+      res.writeHead(code, {
+        'content-type': 'application/json; charset=utf-8',
+        'cache-control': 'no-store',
+        'x-content-type-options': 'nosniff',
+      });
+      res.end(JSON.stringify(body));
+    };
+    if (!validHost) return send(400, { ok: false });
+    let url: URL;
+    try {
+      url = new URL(req.url ?? '/', config.identity.runtimeUrl);
+    } catch {
+      return send(400, { ok: false });
+    }
+    const reconnect = url.searchParams.get('reconnect') === '1';
+    if (req.method === 'GET' && url.pathname === '/api/plane1/health') {
+      const attemptId = recordIp01DiagnosticProbe(host, reconnect);
+      const ip01 = ip01HealthStatus(host);
+      return send(200, { ok: true, plane: 'plane1', executionMode: IP01_INTERNAL_MODE, ...ip01, ip01, attemptId });
+    }
+    if (req.method === 'GET' && url.pathname === '/api/plane1/ip01/handshake') {
+      const result = await checkIp01HostAccess(host, reconnect, async () => 'unavailable');
+      return send(result.status, result.body);
+    }
+    if (host.status().state === 'readonly_pending_verification' && url.pathname.startsWith('/api/plane1/')) {
+      return send(423, ip01ReadonlyBody(host));
+    }
+    return send(req.method === 'GET' ? 404 : 405, { ok: false });
   });
   let server: Server | undefined;
   let runtime: Plane1RuntimeServer | undefined;
   let pool: Pool | undefined;
   let listening = false;
+  let runner: Ip01Runner | undefined;
+  let releaseRunner!: (allowed: boolean) => void;
+  const runnerReady = new Promise<boolean>((resolve) => { releaseRunner = resolve; });
   try {
-    if (host.status().state === 'ready' && env.PLANE1_SESSION_TOKEN) {
-      const tenantId = env.IP01_TENANT_ID?.trim();
-      const projectId = env.IP01_PROJECT_ID?.trim();
-      const actorId = env.IP01_OWNER_ACTOR_ID?.trim();
-      if (!tenantId || !projectId || !actorId) throw new Error('IP01 authenticated preview requires tenant, project and owner IDs');
-      const options = host.construct(() => ({ tenantId, projectId, actorId }));
-      if (!options) throw new Error('IP01 host is no longer ready');
-      const { createAppPool } = await import('../../../db/pools.ts');
-      const { Plane1RuntimeServer } = await import('../src/server.ts');
-      const appUrl = new URL(env.IP01_APP_PG_URL ?? config.pgUrl);
-      const verifiedUrl = new URL(config.pgUrl);
-      if (appUrl.protocol !== verifiedUrl.protocol || appUrl.hostname !== verifiedUrl.hostname ||
-          (appUrl.port || '5432') !== (verifiedUrl.port || '5432') || appUrl.pathname !== verifiedUrl.pathname ||
-          appUrl.search || appUrl.hash) throw new Error('IP01 application pool must use the verified deployment database');
-      pool = createAppPool({ DATABASE_URL: appUrl.href });
-      const reviewerTokens = parseReviewerTokens(env.IP01_REVIEWER_TOKENS, actorId, env.PLANE1_SESSION_TOKEN);
-      const runner = await configureIp01Runner(env, options.projectId, config.identity.root);
-      await pool.query('SELECT 1 FROM ip01_drafts LIMIT 0');
-      await pool.query('SELECT 1 FROM ip01_internal_report_versions LIMIT 0');
-      runtime = new Plane1RuntimeServer({
-        host: '127.0.0.1', port: config.port, dataDir: config.identity.root,
-        tenantId, defaultActorId: actorId, sessionToken: env.PLANE1_SESSION_TOKEN,
-        allowedOrigins: parseAllowedOrigins(env.PLANE1_ALLOWED_ORIGINS),
-        runnerCoordinator: runner?.coordinator,
-        ip01: { host, pool, projectId, reviewerTokens, runner },
-      });
-      await runtime.start();
-      runner?.coordinator.startHeartbeatMonitor(1000);
-      listening = true;
-    } else if (host.status().reason !== 'second_host') {
+    try {
+      if (host.status().state === 'ready' && env.PLANE1_SESSION_TOKEN) {
+        const tenantId = env.IP01_TENANT_ID?.trim();
+        const projectId = env.IP01_PROJECT_ID?.trim();
+        const actorId = env.IP01_OWNER_ACTOR_ID?.trim();
+        if (!tenantId || !projectId || !actorId) throw new Error('IP01 authenticated preview requires tenant, project and owner IDs');
+        const options = host.construct(() => ({ tenantId, projectId, actorId }));
+        if (!options) throw new Error('IP01 host is no longer ready');
+        const { createAppPool } = await import('../../../db/pools.ts');
+        const { Plane1RuntimeServer } = await import('../src/server.ts');
+        const appUrl = new URL(env.IP01_APP_PG_URL ?? config.pgUrl);
+        const verifiedUrl = new URL(config.pgUrl);
+        if (appUrl.protocol !== verifiedUrl.protocol || appUrl.hostname !== verifiedUrl.hostname ||
+            (appUrl.port || '5432') !== (verifiedUrl.port || '5432') || appUrl.pathname !== verifiedUrl.pathname ||
+            appUrl.search || appUrl.hash) throw new Error('IP01 application pool must use the verified deployment database');
+        pool = createAppPool({ DATABASE_URL: appUrl.href });
+        const reviewerTokens = parseReviewerTokens(env.IP01_REVIEWER_TOKENS, actorId, env.PLANE1_SESSION_TOKEN);
+        runner = await configureIp01Runner(env, options.projectId, config.identity.root, runnerReady);
+        await pool.query('SELECT 1 FROM ip01_drafts LIMIT 0');
+        await pool.query('SELECT 1 FROM ip01_internal_report_versions LIMIT 0');
+        runtime = new Plane1RuntimeServer({
+          host: '127.0.0.1', port: config.port, dataDir: config.identity.root,
+          tenantId, defaultActorId: actorId, sessionToken: env.PLANE1_SESSION_TOKEN,
+          allowedOrigins: parseAllowedOrigins(env.PLANE1_ALLOWED_ORIGINS),
+          runnerCoordinator: runner?.coordinator,
+          ip01: { host, pool, projectId, reviewerTokens, runner },
+        });
+      }
+
+      if (runtime && host.status().state === 'ready') {
+        listening = (await runtime.start(verifyStartup)) !== null;
+      } else {
+        verifyStartup();
+      }
+    } catch (error) {
+      if (collectStartup) verifyStartup();
+      if (host.status().state !== 'readonly_pending_verification') throw error;
+    }
+    const runnerAllowed = listening && host.status().state === 'ready';
+    releaseRunner(runnerAllowed);
+    if (runnerAllowed) runner?.coordinator.startHeartbeatMonitor(1000);
+    if (!listening && host.status().reason !== 'second_host') {
+      if (runtime) {
+        await runtime.stop();
+        runtime = undefined;
+        await pool?.end();
+        pool = undefined;
+      }
       const listener = host.construct(createDiagnostics) ?? createDiagnostics();
       server = listener;
       await new Promise<void>((resolve, reject) => {
@@ -106,6 +298,7 @@ export async function startIp01Host(env: NodeJS.ProcessEnv, verify?: Ip01PgVerif
       listening = true;
     }
   } catch (error) {
+    releaseRunner(false);
     if ((error as NodeJS.ErrnoException).code !== 'EADDRINUSE' ||
       host.status().state !== 'readonly_pending_verification') {
       try {
@@ -121,6 +314,7 @@ export async function startIp01Host(env: NodeJS.ProcessEnv, verify?: Ip01PgVerif
     url: config.identity.runtimeUrl,
     listening,
     status: host.status,
+    audit: host.audit,
     async stop() {
       try {
         await runtime?.stop();
@@ -153,7 +347,9 @@ function parseReviewerTokens(raw: string | undefined, ownerId: string, ownerToke
   return Object.fromEntries(entries);
 }
 
-async function configureIp01Runner(env: NodeJS.ProcessEnv, projectId: string, root: string): Promise<Ip01Runner | undefined> {
+async function configureIp01Runner(
+  env: NodeJS.ProcessEnv, projectId: string, root: string, startupReady: Promise<boolean>,
+): Promise<Ip01Runner | undefined> {
   if (!env.IP01_RUNNER_URL) return undefined;
   const { IP01_RUNNER_NODE_ID: nodeId, IP01_RUNNER_SECRET: sharedSecret, IP01_STOP_CONTROL_URL, IP01_STOP_CONTROL_TOKEN } = env;
   const offlineNodeExecutable = env.IP01_RUNNER_NODE_EXECUTABLE ?? process.execPath;
@@ -167,7 +363,15 @@ async function configureIp01Runner(env: NodeJS.ProcessEnv, projectId: string, ro
     throw new Error('IP01 stop control requires a separate loopback ingress');
   }
   const { RemoteRunnerCoordinator } = await import('../../plane1-remote-and-push/src/runner/coordinator.js');
-  const coordinator = new RemoteRunnerCoordinator({ sharedSecret, dispatchLedgerDir: path.join(root, 'runner-dispatch-ledger') });
+  const coordinator = new RemoteRunnerCoordinator({
+    sharedSecret, dispatchLedgerDir: path.join(root, 'runner-dispatch-ledger'),
+    async fetchImpl(input, init) {
+      // Formal recovery can queue Runner reads synchronously. Release them only
+      // after the startup proof and listener have both succeeded.
+      if (!await startupReady) throw new Error('IP01 Runner startup verification failed');
+      return fetch(input, init);
+    },
+  });
   coordinator.registerNode({ nodeId, endpointUrl: env.IP01_RUNNER_URL, plane: 'plane1', role: 'plane1_mac_runner',
     platform: env.IP01_RUNNER_PLATFORM === 'darwin' ? 'darwin' : 'linux' });
 
