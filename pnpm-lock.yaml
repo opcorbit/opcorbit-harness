@@ -213,6 +213,8 @@ importers:
 
   packages/plane1-isolation-and-bots: {}
 
+  packages/plane1-multi-issue-pipeline: {}
+
   packages/plane1-remote-and-push:
     devDependencies:
       '@types/node':
