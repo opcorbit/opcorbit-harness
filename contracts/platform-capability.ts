@@ -152,6 +152,17 @@ export const PlatformCapabilitiesSchema = z
         message: `Web platform "${val.platform}" MUST keep supportsHardwareConfirmation="unsupported"`,
       });
     }
+    const expectedNotice = val.runsConnectorsOnHostOrAppliance
+      ? REMOTE_CONNECTOR_HOST_NOTICE_ZH
+      : LOCAL_CONNECTOR_HOST_NOTICE_ZH;
+    if (val.connectorExecutionHostNotice !== expectedNotice) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['connectorExecutionHostNotice'],
+        message:
+          'connectorExecutionHostNotice MUST match runsConnectorsOnHostOrAppliance execution topology',
+      });
+    }
   });
 
 export type PlatformCapabilities = z.infer<typeof PlatformCapabilitiesSchema>;
@@ -249,6 +260,9 @@ export function isCapabilityAvailable(
   key: QueryableCapabilityKey,
 ): boolean {
   if (!capabilities || typeof capabilities !== 'object') {
+    return false;
+  }
+  if (!Object.hasOwn(capabilities, key)) {
     return false;
   }
   const value: unknown = capabilities[key];

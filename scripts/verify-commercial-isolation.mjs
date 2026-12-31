@@ -37,6 +37,83 @@ const R4_CLI = path.join(
   'verify-plane-isolation.ts',
 );
 
+const SOURCE_FILE_EXTENSIONS = new Set([
+  '.ts',
+  '.tsx',
+  '.mts',
+  '.cts',
+  '.js',
+  '.jsx',
+  '.mjs',
+  '.cjs',
+]);
+
+const SKIP_TOP_LEVEL_DIRS = new Set([
+  '.git',
+  '.github',
+  '.next',
+  'node_modules',
+  'dist',
+  'build',
+  'out',
+  'coverage',
+  '.turbo',
+]);
+
+function compareCodeUnits(a, b) {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+/**
+ * Dynamically discovers ALL non-`apps/desktop/**` Direction 3 scan targets for a repository:
+ * - Every top-level source file (`instrumentation.ts`, `next.config.ts`, `drizzle.config.ts`,
+ *   `vitest.config.ts`, `playwright.config.ts`, etc.) as `--entry`
+ * - Every top-level managed directory (except `apps`, hidden/build dirs), plus every child
+ *   under `apps/*` except `apps/desktop` (automatically covers `apps/mobile` and future non-desktop apps).
+ */
+export function collectNonDesktopDirection3Targets(repoRoot = REPO_ROOT) {
+  const scanDirs = [];
+  const rootEntries = [];
+
+  for (const entry of fs.readdirSync(repoRoot, { withFileTypes: true })) {
+    if (entry.name.startsWith('.') || SKIP_TOP_LEVEL_DIRS.has(entry.name)) {
+      continue;
+    }
+
+    if (entry.name === 'apps' && entry.isDirectory()) {
+      const appsDir = path.join(repoRoot, 'apps');
+      for (const appEntry of fs.readdirSync(appsDir, { withFileTypes: true })) {
+        if (appEntry.name.startsWith('.') || appEntry.name === 'desktop') {
+          continue;
+        }
+        const rel = `apps/${appEntry.name}`;
+        if (appEntry.isDirectory()) {
+          scanDirs.push(rel);
+        } else if (
+          appEntry.isFile() &&
+          SOURCE_FILE_EXTENSIONS.has(path.extname(appEntry.name).toLowerCase())
+        ) {
+          rootEntries.push(rel);
+        }
+      }
+      continue;
+    }
+
+    if (entry.isDirectory()) {
+      scanDirs.push(entry.name);
+    } else if (
+      entry.isFile() &&
+      SOURCE_FILE_EXTENSIONS.has(path.extname(entry.name).toLowerCase())
+    ) {
+      rootEntries.push(entry.name);
+    }
+  }
+
+  scanDirs.sort(compareCodeUnits);
+  rootEntries.sort(compareCodeUnits);
+  return { scanDirs, rootEntries };
+}
+
 function runStep(label, bin, args, extraEnv = {}) {
   console.log(`[verify:commercial-isolation] ${label}`);
   execFileSync(bin, args, {
@@ -46,6 +123,7 @@ function runStep(label, bin, args, extraEnv = {}) {
   });
 }
 
+function runAllCommercialIsolationChecks() {
 // 1. Commercial-only TypeScript compilation
 runStep('1/7 tsc -p tsconfig.commercial.json --noEmit', TSC_BIN, [
   '-p',
@@ -129,23 +207,14 @@ if (fs.existsSync(packagesDir)) {
   );
 }
 
-// 5. R4-01 Direction 3: ALL non-apps/desktop/** managed directories must NEVER import @tauri-apps/* or apps/desktop/**
-const nonDesktopManagedDirs = [
-  'app',
-  'features',
-  'src',
-  'contracts',
-  'apps/mobile',
-  'packages',
-  'db',
-  'eval',
-  'fixtures',
-  'scripts',
-  'tests',
-].filter((rel) => fs.existsSync(path.join(REPO_ROOT, rel)));
+// 5. R4-01 Direction 3: ALL non-apps/desktop/** managed directories, future non-desktop apps/*,
+//    AND repository-root source files (instrumentation.ts, next.config.ts, etc.) must NEVER
+//    import @tauri-apps/*, apps/desktop/**, or unapproved dynamic createRequire loaders.
+const { scanDirs: nonDesktopManagedDirs, rootEntries: nonDesktopRootEntries } =
+  collectNonDesktopDirection3Targets(REPO_ROOT);
 
 runStep(
-  '5/7 R4-01 Direction 3 --profile non-desktop (all non-apps/desktop managed trees -/-> @tauri-apps/*, apps/desktop/**)',
+  '5/7 R4-01 Direction 3 --profile non-desktop (all non-apps/desktop managed trees + root sources -/-> @tauri-apps/*, apps/desktop/**)',
   TSX_BIN,
   [
     R4_CLI,
@@ -157,6 +226,7 @@ runStep(
     'non-desktop',
     '--allow-legacy-test-exceptions',
     ...nonDesktopManagedDirs.flatMap((dir) => ['--scan', dir]),
+    ...nonDesktopRootEntries.flatMap((entry) => ['--entry', entry]),
     '--package-json',
     'package.json',
   ],
@@ -379,3 +449,12 @@ void createRequire;
 console.log(
   '[verify:commercial-isolation] PASS: All commercial isolation, Next build-input & runtime hard-404 checks succeeded.',
 );
+}
+
+const isDirectExecution =
+  typeof process.argv[1] === 'string' &&
+  path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+
+if (isDirectExecution) {
+  runAllCommercialIsolationChecks();
+}

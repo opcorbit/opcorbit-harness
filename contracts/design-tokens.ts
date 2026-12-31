@@ -47,6 +47,8 @@ export interface CorePaletteTokens {
   readonly textPrimary: string;
   readonly textSecondary: string;
   readonly textSubtle: string;
+  /** Subtle background surface used by `background: var(--home-subtle)` (distinct from `textSubtle`). */
+  readonly subtleBg: string;
   readonly hover: string;
   readonly warn: string;
   readonly warnBg: string;
@@ -85,6 +87,7 @@ export const LIGHT_PALETTE_TOKENS: CorePaletteTokens = {
   textPrimary: '#222632',
   textSecondary: '#565e70',
   textSubtle: '#5c6578',
+  subtleBg: '#f5f6fa',
   hover: '#eff0f3',
   warn: '#885118',
   warnBg: '#fcf2df',
@@ -125,6 +128,7 @@ export const DARK_PALETTE_TOKENS: CorePaletteTokens = {
   textPrimary: '#ecedf1',
   textSecondary: '#b4bccf',
   textSubtle: '#9ea8be',
+  subtleBg: '#222635',
   hover: '#25272e',
   warn: '#f5bc87',
   warnBg: '#372b1e',
@@ -309,13 +313,14 @@ function buildSemanticCssVariables(
     '--wb30-pink': roleInk('release_specialist'),
     '--wb30-pink-bg': roleBg('release_specialist'),
 
-    // Unified --home-* tokens (`home.module.css` pairs `--home-primary` with `--home-on-primary`)
+    // Unified --home-* tokens (`home.module.css` uses `--home-subtle` strictly as a background surface)
     '--home-bg': palette.canvas,
     '--home-card': palette.cardBg,
     '--home-highlight': palette.highlightBorder,
     '--home-text': palette.textPrimary,
     '--home-muted': palette.textSecondary,
-    '--home-subtle': palette.textSubtle,
+    '--home-subtle': palette.subtleBg,
+    '--home-subtle-text': palette.textSubtle,
     '--home-accent': palette.primary,
     '--home-accent-soft': palette.selectedBg,
     '--home-primary': isLight ? palette.solidPrimaryHover : palette.solidPrimary,

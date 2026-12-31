@@ -247,6 +247,77 @@ function collectProductionSources(
   }
 }
 
+const RESOLVE_CANDIDATE_SUFFIXES = [
+  '',
+  '.ts',
+  '.tsx',
+  '.mts',
+  '.cts',
+  '.js',
+  '.jsx',
+  '.mjs',
+  '.cjs',
+  '/index.ts',
+  '/index.tsx',
+  '/index.mts',
+  '/index.js',
+  '/index.jsx',
+  '/index.mjs',
+];
+
+function resolveRealPathOrAncestor(absPath) {
+  try {
+    return fs.realpathSync(absPath);
+  } catch {
+    const trailing = [];
+    let current = path.resolve(absPath);
+    while (true) {
+      const parent = path.dirname(current);
+      if (parent === current) {
+        return null;
+      }
+      trailing.unshift(path.basename(current));
+      current = parent;
+      if (fs.existsSync(current)) {
+        try {
+          const realAncestor = fs.realpathSync(current);
+          return path.join(realAncestor, ...trailing);
+        } catch {
+          return null;
+        }
+      }
+    }
+  }
+}
+
+function collectCandidatePaths(candidateBase) {
+  const bases = [candidateBase];
+  if (candidateBase.endsWith('.js')) {
+    bases.push(
+      candidateBase.slice(0, -3) + '.ts',
+      candidateBase.slice(0, -3) + '.tsx',
+    );
+  } else if (candidateBase.endsWith('.mjs')) {
+    bases.push(candidateBase.slice(0, -4) + '.mts');
+  } else if (candidateBase.endsWith('.cjs')) {
+    bases.push(candidateBase.slice(0, -4) + '.cts');
+  }
+
+  const hits = [];
+  for (const base of bases) {
+    for (const suffix of RESOLVE_CANDIDATE_SUFFIXES) {
+      const probe = base + suffix;
+      if (fs.existsSync(probe)) {
+        hits.push(path.resolve(probe));
+      }
+    }
+  }
+  if (hits.length === 0) {
+    hits.push(path.resolve(candidateBase));
+  }
+  return hits;
+}
+
 function isForbiddenDesktopSpecifier(specifier, fromFile, rootDir) {
   const normalized = normalizeToPosix(specifier.trim());
   if (/^@tauri-apps(?:\/|$)/i.test(normalized)) {
@@ -262,14 +333,40 @@ function isForbiddenDesktopSpecifier(specifier, fromFile, rootDir) {
         'Shared web/cockpit/features code must not reverse-import apps/desktop/** (including themeMode.ts)',
     };
   }
-  if (normalized.startsWith('./') || normalized.startsWith('../')) {
-    const resolved = path.resolve(path.dirname(fromFile), normalized);
-    const rel = normalizeToPosix(path.relative(rootDir, resolved));
-    if (/^apps\/desktop(?:\/|$)/i.test(rel)) {
+  if (
+    normalized.startsWith('./') ||
+    normalized.startsWith('../') ||
+    normalized === '.' ||
+    normalized === '..'
+  ) {
+    const candidateBase = path.resolve(path.dirname(fromFile), normalized);
+    const lexicalRel = normalizeToPosix(path.relative(rootDir, candidateBase));
+    if (/^apps\/desktop(?:\/|$)/i.test(lexicalRel)) {
       return {
         ruleId: 'DESKTOP-BOUNDARY-REVERSE-IMPORT',
-        reason: `Relative import resolves into apps/desktop/** (${rel})`,
+        reason: `Relative import resolves into apps/desktop/** (${lexicalRel})`,
       };
+    }
+
+    // N-P1-01 + Bugbot 5109881762: resolve symlinks (including out-of-scan repo-root trampolines)
+    // via realpathSync so imports like `../deskalias/src/lib/themeMode` cannot bypass desktop boundary.
+    const candidates = collectCandidatePaths(candidateBase);
+    for (const candidate of candidates) {
+      const realTarget = resolveRealPathOrAncestor(candidate);
+      if (realTarget === null) continue;
+      if (!isInsideRoot(rootDir, realTarget)) {
+        return {
+          ruleId: 'DESKTOP-BOUNDARY-SYMLINK-ESCAPE',
+          reason: `Relative import escapes repository root via symlink (${normalizeToPosix(realTarget)})`,
+        };
+      }
+      const realRel = normalizeToPosix(path.relative(rootDir, realTarget));
+      if (/^apps\/desktop(?:\/|$)/i.test(realRel)) {
+        return {
+          ruleId: 'DESKTOP-BOUNDARY-REVERSE-IMPORT',
+          reason: `Relative import resolves via symlink into apps/desktop/** (${realRel})`,
+        };
+      }
     }
   }
   return null;

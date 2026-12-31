@@ -112,6 +112,7 @@ describe('W1-I-Tools · scripts/generate-design-tokens.mjs', () => {
       '--wb30-rail: #fcfcfe;',
       '--wb30-panel: #f7f8fa;',
       '--home-bg: #fdfdfe;',
+      '--home-subtle: #f5f6fa;',
       '--primary: #455bc4;',
       '--home-primary: #4357bf;',
       '--wb30-selected: #e9edff;',
@@ -121,6 +122,7 @@ describe('W1-I-Tools · scripts/generate-design-tokens.mjs', () => {
       '--wb30-rail: #1c1e24;',
       '--wb30-panel: #23262e;',
       '--home-bg: #191b24;',
+      '--home-subtle: #222635;',
       '--primary: #97a7fc;',
       '--p1-primary: #5267d1;',
       '--home-primary: #5267d1;',
@@ -329,6 +331,36 @@ describe('W1-I-Tools · scripts/verify-desktop-boundary.mjs', () => {
           fs.symlinkSync(
             '../../nonexistent/file.ts',
             path.join(root, 'features/shell/dangling.ts'),
+          );
+        },
+        'DESKTOP-BOUNDARY-SYMLINK-ESCAPE',
+      ],
+      [
+        'N-P1-01 db-trampoline: repo-root deskalias -> apps/desktop imported from features/t.ts',
+        (root) => {
+          fs.symlinkSync('apps/desktop', path.join(root, 'deskalias'));
+          fs.writeFileSync(
+            path.join(root, 'features/t.ts'),
+            "import { desktopTheme } from '../deskalias/src/lib/themeMode';\nexport const x = desktopTheme;\n",
+            'utf8',
+          );
+        },
+        'DESKTOP-BOUNDARY-REVERSE-IMPORT',
+      ],
+      [
+        'N-P1-01 outside-trampoline: repo-root extalias escaping repository root',
+        (root) => {
+          const outside = makeTempDir('opcorbit-outside-trampoline-');
+          fs.writeFileSync(
+            path.join(outside, 'secret.ts'),
+            'export const ext = 1;\n',
+            'utf8',
+          );
+          fs.symlinkSync(outside, path.join(root, 'extalias'));
+          fs.writeFileSync(
+            path.join(root, 'features/t.ts'),
+            "import { ext } from '../extalias/secret';\nexport const x = ext;\n",
+            'utf8',
           );
         },
         'DESKTOP-BOUNDARY-SYMLINK-ESCAPE',

@@ -14,6 +14,7 @@ import {
   normalizeToPosix,
   type BoundaryStructuralViolation,
   type ForbiddenImportRule,
+  type LegacyCrossLayerTestException,
 } from '../isolation/rules.js';
 import {
   PlaneIsolationVerifier,
@@ -197,7 +198,9 @@ export function runVerifyPlaneIsolationCli(argv: readonly string[]): CliResult {
   const verifier = new PlaneIsolationVerifier();
   const report = verifier.verify(options);
 
-  // Explicit single-file audit exceptions (only when opted in by repo CI; verifies every listed file still exists)
+  // Explicit exact-tuple `{ file, specifier, ruleId }` audit exceptions (only when opted in by repo CI):
+  // - Any new violation inside an exempted file still fails (`exit 1`).
+  // - Any missing file OR exception tuple that no longer reproduces fails closed (`exit 2`).
   if (
     allowLegacyTestExceptions &&
     (profile === 'plane1-reverse' || profile === 'non-desktop')
@@ -205,7 +208,10 @@ export function runVerifyPlaneIsolationCli(argv: readonly string[]): CliResult {
     const activeExceptions = LEGACY_CROSS_LAYER_TEST_EXCEPTIONS.filter(
       (ex) => ex.profile === profile,
     );
-    const allowedFiles = new Set<string>();
+    const makeTupleKey = (file: string, specifier: string, ruleId: string): string =>
+      `${normalizeToPosix(file)}\0${specifier}\0${ruleId}`;
+
+    const expectedTuples = new Map<string, LegacyCrossLayerTestException>();
     for (const ex of activeExceptions) {
       const absEx = path.resolve(rootDir, ex.file);
       if (!fs.existsSync(absEx)) {
@@ -215,17 +221,46 @@ export function runVerifyPlaneIsolationCli(argv: readonly string[]): CliResult {
           stderr: `[R4-01] Stale legacy cross-layer exception does not exist on disk: ${ex.file} (remove from LEGACY_CROSS_LAYER_TEST_EXCEPTIONS)\n`,
         };
       }
-      allowedFiles.add(normalizeToPosix(ex.file));
+      expectedTuples.set(makeTupleKey(ex.file, ex.specifier, ex.ruleId), ex);
     }
-    if (allowedFiles.size > 0) {
-      report.violations = report.violations.filter(
-        (v) => !allowedFiles.has(normalizeToPosix(v.file)),
-      );
-      report.passed = report.violations.length === 0;
+
+    const matchedKeys = new Set<string>();
+    const remainingViolations: PlaneIsolationViolation[] = [];
+    for (const v of report.violations) {
+      const key = makeTupleKey(v.file, v.specifier, v.ruleId);
+      if (expectedTuples.has(key)) {
+        matchedKeys.add(key);
+      } else {
+        remainingViolations.push(v);
+      }
     }
+
+    const staleTuples: LegacyCrossLayerTestException[] = [];
+    for (const [key, ex] of expectedTuples.entries()) {
+      if (!matchedKeys.has(key)) {
+        staleTuples.push(ex);
+      }
+    }
+    if (staleTuples.length > 0) {
+      const details = staleTuples
+        .map((ex) => `  - ${ex.file} -> ${ex.specifier} [${ex.ruleId}]`)
+        .join('\n');
+      return {
+        exitCode: 2,
+        stdout: '',
+        stderr:
+          `[R4-01] Stale legacy cross-layer exception(s) no longer match any violation (remove from LEGACY_CROSS_LAYER_TEST_EXCEPTIONS):\n${details}\n`,
+      };
+    }
+
+    report.violations = remainingViolations;
+    report.passed = report.violations.length === 0;
   }
 
-  // Structural directory & bidirectional symlink boundary guards
+  // Structural directory & repo-wide bidirectional symlink boundary guards
+  // Walks the entire worktree root (plus any explicit scanDirs) so top-level or out-of-scan
+  // trampoline symlinks (e.g. `deskalias -> apps/desktop`) are caught across all 3 directions.
+  const symlinkWalkTargets = [...new Set([rootDir, ...scanDirs])];
   const structuralViolations: BoundaryStructuralViolation[] = [
     ...checkPackagesDirectoryNaming(rootDir),
   ];
@@ -233,30 +268,33 @@ export function runVerifyPlaneIsolationCli(argv: readonly string[]): CliResult {
     structuralViolations.push(
       ...checkSymlinkBoundaryEscapes(
         rootDir,
-        scanDirs,
+        symlinkWalkTargets,
         DIRECTION1_FORBIDDEN_SYMLINK_TARGETS,
         'R4-01-DIR1-SYMLINK-ESCAPE',
         'R4-01 Direction 1 symlink boundary violation',
+        { skipRelativePrefixes: ['packages', 'apps/desktop'] },
       ),
     );
   } else if (profile === 'plane1-reverse') {
     structuralViolations.push(
       ...checkSymlinkBoundaryEscapes(
         rootDir,
-        scanDirs,
+        symlinkWalkTargets,
         DIRECTION2_FORBIDDEN_SYMLINK_TARGETS,
         'R4-01-DIR2-SYMLINK-ESCAPE',
         'R4-01 Direction 2 symlink boundary violation',
+        { skipRelativePrefixes: ['app', 'features', 'apps'] },
       ),
     );
   } else if (profile === 'non-desktop') {
     structuralViolations.push(
       ...checkSymlinkBoundaryEscapes(
         rootDir,
-        scanDirs,
+        symlinkWalkTargets,
         DIRECTION3_FORBIDDEN_SYMLINK_TARGETS,
         'R4-01-DIR3-SYMLINK-ESCAPE',
         'R4-01 Direction 3 symlink boundary violation',
+        { skipRelativePrefixes: ['apps/desktop'] },
       ),
     );
   }

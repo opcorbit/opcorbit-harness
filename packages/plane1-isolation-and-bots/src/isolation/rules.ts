@@ -128,22 +128,22 @@ export const PLANE1_REVERSE_IMPORT_RULES: readonly ForbiddenImportRule[] = [
 ];
 
 /**
- * R4-01 Direction 3: Non-`apps/desktop/**` code must NEVER import `@tauri-apps/*`
- * or `apps/desktop/**`.
- * Note: Unresolved dynamic local `createRequire` loaders pointing at `src/**` (e.g.,
- * `scripts/start-byos-local.mjs`, `scripts/start-serving.mjs`) are NOT desktop leaks;
- * any dynamic loader containing `@tauri-apps/*` or `apps/desktop` is still caught via
- * embedded string literal extraction in `ast-scanner.ts`.
+ * R4-01 Direction 3: Non-`apps/desktop/**` code must NEVER import `@tauri-apps/*`,
+ * `apps/desktop/**`, or unresolved dynamic `createRequire(...)` expressions that could
+ * resolve desktop modules at runtime (N-P2-01 + Bugbot 5109881742).
+ * Pre-existing local bootstrap loaders (`scripts/start-byos-local.mjs`, `scripts/start-serving.mjs`)
+ * are explicitly tracked as exact `{ file, specifier, ruleId }` audit tuples below.
  */
 export const NON_DESKTOP_BOUNDARY_RULES: readonly ForbiddenImportRule[] = [
   {
     id: 'R4-01-DIR3-NO-TAURI-OR-DESKTOP',
     category: 'desktop_boundary',
     description:
-      'Non-apps/desktop/** modules must not import @tauri-apps/* or apps/desktop/** (R4-01 Direction 3).',
+      'Non-apps/desktop/** modules must not import @tauri-apps/*, apps/desktop/**, or unresolved dynamic createRequire (R4-01 Direction 3).',
     specifierPatterns: [
       /^@tauri-apps(?:\/|$)/i,
       /(?:^|\/)apps\/desktop(?:\/|$)/i,
+      /^__UNRESOLVED_DYNAMIC_CREATE_REQUIRE__$/,
     ],
     resolvedPathPatterns: [
       /^apps\/desktop(?:\/|$)/i,
@@ -154,19 +154,26 @@ export const NON_DESKTOP_BOUNDARY_RULES: readonly ForbiddenImportRule[] = [
 export interface LegacyCrossLayerTestException {
   readonly profile: 'plane1-reverse' | 'non-desktop';
   readonly file: string;
+  readonly specifier: string;
+  readonly ruleId: string;
   readonly reason: string;
   readonly migrationOwner: string;
 }
 
 /**
- * Explicit single-file audit exceptions for pre-existing `origin/main@5a731c6f` cross-layer tests
- * outside Gate 1 PR write scope (strictly individual files, NEVER whole directories; every entry
- * is verified to exist on disk so stale exceptions fail closed).
+ * Explicit exact-tuple `{ profile, file, specifier, ruleId }` audit exceptions for pre-existing
+ * `origin/main@5a731c6f` cross-layer tests and dynamic local `createRequire` bootstrappers
+ * outside Gate 1 PR write scope.
+ * - Any NEW violation inside an exempted file fails immediately (`exit 1`).
+ * - Any listed exception whose file is removed or whose violation no longer reproduces fails
+ *   closed (`exit 2`) so stale exceptions can never linger.
  */
 export const LEGACY_CROSS_LAYER_TEST_EXCEPTIONS: readonly LegacyCrossLayerTestException[] = [
   {
     profile: 'plane1-reverse',
     file: 'packages/plane1-multi-issue-pipeline/tests/client-types-parity.test.ts',
+    specifier: '../../../app/cockpit/batch-issues/client-types.js',
+    ruleId: 'R4-01-DIR2-PLANE1-NO-APP-FEATURES-APPS',
     reason:
       'Pre-existing origin/main@5a731c6f compile-time type-parity test comparing plane1-multi-issue-pipeline against app/cockpit/batch-issues/client-types.ts.',
     migrationOwner: 'Role I / plane1-multi-issue-pipeline parity test relocation',
@@ -174,25 +181,57 @@ export const LEGACY_CROSS_LAYER_TEST_EXCEPTIONS: readonly LegacyCrossLayerTestEx
   {
     profile: 'non-desktop',
     file: 'tests/integration/w0-k1-cross-client-e2e.test.ts',
+    specifier: '../../apps/desktop/src/lib/apiClient',
+    ruleId: 'R4-01-DIR3-NO-TAURI-OR-DESKTOP',
     reason:
-      'Pre-existing origin/main@5a731c6f cross-client E2E importing apps/desktop/src/lib/{apiClient,tauriBridge} and mocking @tauri-apps/api/core; scheduled for migration in W2-H5-Edge.',
+      'Pre-existing origin/main@5a731c6f cross-client E2E importing apps/desktop/src/lib/apiClient; scheduled for migration in W2-H5-Edge.',
     migrationOwner: 'W2-H5-Edge (work/cross-platform-v0.1/plan.md §5.2)',
+  },
+  {
+    profile: 'non-desktop',
+    file: 'tests/integration/w0-k1-cross-client-e2e.test.ts',
+    specifier: '../../apps/desktop/src/lib/tauriBridge',
+    ruleId: 'R4-01-DIR3-NO-TAURI-OR-DESKTOP',
+    reason:
+      'Pre-existing origin/main@5a731c6f cross-client E2E importing apps/desktop/src/lib/tauriBridge; scheduled for migration in W2-H5-Edge.',
+    migrationOwner: 'W2-H5-Edge (work/cross-platform-v0.1/plan.md §5.2)',
+  },
+  {
+    profile: 'non-desktop',
+    file: 'scripts/start-byos-local.mjs',
+    specifier: '__UNRESOLVED_DYNAMIC_CREATE_REQUIRE__',
+    ruleId: 'R4-01-DIR3-NO-TAURI-OR-DESKTOP',
+    reason:
+      'Pre-existing origin/main@5a731c6f local BYOS bootstrapper loading src/delegation/common/local-cli.ts via createRequire(import.meta.url)(path.join(ROOT_DIR, ...)); verified zero desktop dependency.',
+    migrationOwner: 'Role I / scripts static loader refactor',
+  },
+  {
+    profile: 'non-desktop',
+    file: 'scripts/start-serving.mjs',
+    specifier: '__UNRESOLVED_DYNAMIC_CREATE_REQUIRE__',
+    ruleId: 'R4-01-DIR3-NO-TAURI-OR-DESKTOP',
+    reason:
+      'Pre-existing origin/main@5a731c6f local serving bootstrapper loading src/http/reverse-proxy.ts via createRequire(import.meta.url)(path.join(ROOT_DIR, ...)); verified zero desktop dependency.',
+    migrationOwner: 'Role I / scripts static loader refactor',
   },
 ] as const;
 
+/**
+ * Repo-root anchored forbidden symlink targets per R4-01 direction.
+ * Anchored to repository-root first segments so package-local symlinks (e.g.
+ * `packages/plane1-a/src/link -> ./features`) never false-positive.
+ */
 export const DIRECTION1_FORBIDDEN_SYMLINK_TARGETS: readonly RegExp[] = [
-  /(?:^|\/)packages\/plane1-[^/]+(?:\/|$)/i,
-  /(?:^|\/)apps\/desktop(?:\/|$)/i,
+  /^packages\/plane1-[^/]+(?:\/|$)/i,
+  /^apps\/desktop(?:\/|$)/i,
 ];
 
 export const DIRECTION2_FORBIDDEN_SYMLINK_TARGETS: readonly RegExp[] = [
   /^(?:app|features|apps)(?:\/|$)/i,
-  /(?:^|\/)(?:app|features|apps)(?:\/|$)/i,
 ];
 
 export const DIRECTION3_FORBIDDEN_SYMLINK_TARGETS: readonly RegExp[] = [
   /^apps\/desktop(?:\/|$)/i,
-  /(?:^|\/)apps\/desktop(?:\/|$)/i,
 ];
 
 const SYMLINK_SKIP_DIRS = new Set([
@@ -293,10 +332,20 @@ export function checkPackagesDirectoryNaming(
   return violations;
 }
 
+export interface SymlinkBoundaryScanOptions {
+  /**
+   * Repo-relative POSIX directory prefixes whose internal symlinks belong to the
+   * target zone itself (e.g. `apps/desktop` under Direction 3) and should not be
+   * flagged as boundary-crossing trampolines from outside zones.
+   */
+  readonly skipRelativePrefixes?: readonly string[];
+}
+
 /**
- * Bidirectional symlink escape guard across R4-01 boundaries.
- * Walks scan targets without blindly traversing symlinks; rejects any symlink
- * resolving outside `rootDir` or into a forbidden boundary directory.
+ * Bidirectional & repo-wide symlink escape guard across R4-01 boundaries.
+ * Walks scan targets (including repo root for trampoline symlinks) without blindly
+ * traversing symlinks; rejects any symlink resolving outside `rootDir` or into a
+ * forbidden repo-root-anchored boundary directory.
  */
 export function checkSymlinkBoundaryEscapes(
   rootDir: string,
@@ -304,15 +353,31 @@ export function checkSymlinkBoundaryEscapes(
   forbiddenTargetPatterns: readonly RegExp[],
   ruleId: string,
   reasonPrefix: string,
+  options: SymlinkBoundaryScanOptions = {},
 ): BoundaryStructuralViolation[] {
   const resolvedRoot = fs.existsSync(rootDir)
     ? fs.realpathSync(path.resolve(rootDir))
     : path.resolve(rootDir);
+  const skipPrefixes = (options.skipRelativePrefixes ?? []).map((p) =>
+    normalizeToPosix(p).replace(/^\/+|\/+$/g, ''),
+  );
   const violations: BoundaryStructuralViolation[] = [];
   const seen = new Set<string>();
 
+  const isSkippedZone = (relPosix: string): boolean => {
+    for (const prefix of skipPrefixes) {
+      if (relPosix === prefix || relPosix.startsWith(`${prefix}/`)) {
+        return true;
+      }
+    }
+    return false;
+  };
+
   const inspectLink = (absLinkPath: string): void => {
     const relLink = normalizeToPosix(path.relative(resolvedRoot, absLinkPath));
+    if (isSkippedZone(relLink)) {
+      return;
+    }
     const rawTarget = fs.readlinkSync(absLinkPath, 'utf8');
     const lexicalTarget = path.resolve(path.dirname(absLinkPath), rawTarget);
     let realTarget = lexicalTarget;
@@ -328,8 +393,10 @@ export function checkSymlinkBoundaryEscapes(
       relReal === '..' ||
       relReal.startsWith('../') ||
       path.isAbsolute(relReal);
+    // Match strictly against repo-root-relative targets (never raw relative segments)
+    // so package-local symlinks like `packages/plane1-a/src/link -> ./features` do not false-positive.
     const hitsForbidden = forbiddenTargetPatterns.some(
-      (pat) => pat.test(relReal) || pat.test(relLexical) || pat.test(normalizeToPosix(rawTarget)),
+      (pat) => pat.test(relReal) || pat.test(relLexical),
     );
 
     if (escapesRoot || hitsForbidden) {
@@ -366,6 +433,11 @@ export function checkSymlinkBoundaryEscapes(
     }
 
     if (!stat.isDirectory()) {
+      return;
+    }
+
+    const relDir = normalizeToPosix(path.relative(resolvedRoot, absTarget));
+    if (relDir && relDir !== '.' && isSkippedZone(relDir)) {
       return;
     }
 

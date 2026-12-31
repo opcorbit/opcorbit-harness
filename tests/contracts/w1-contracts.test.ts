@@ -29,6 +29,8 @@ import {
   LAYOUT_METRICS,
   LIGHT_CSS_VARIABLES,
   LIGHT_PALETTE_TOKENS,
+  LOCAL_CONNECTOR_HOST_NOTICE_ZH,
+  REMOTE_CONNECTOR_HOST_NOTICE_ZH,
   ROLE_BADGE_TOKENS,
   ClientPlatformKindSchema,
   ControlEpochCheckErrorResponseSchema,
@@ -211,6 +213,107 @@ describe('W1-I-Contracts · contracts/design-tokens.ts', () => {
     expect(renderDesignTokensCss()).toBe(renderDesignTokensCss());
   });
 
+  it('N-P1-02: mechanically extracts same-rule background+color CSS variable pairs across all 5 real consumer stylesheets and verifies unrounded WCAG AA >= 4.5:1 in both Light and Dark', () => {
+    expect(LIGHT_CSS_VARIABLES['--home-subtle']).toBe('#f5f6fa');
+    expect(DARK_CSS_VARIABLES['--home-subtle']).toBe('#222635');
+
+    const consumerCssFiles = [
+      'src/ui/theme/globals.css',
+      'packages/plane1-cockpit-ui/src/styles/plane1-cockpit.css',
+      'app/cockpit/workbench.css',
+      'features/today/wb30/home.module.css',
+      'features/assignment/wb30/chat/chat.module.css',
+    ];
+
+    const extractedPairs: Array<{
+      file: string;
+      selector: string;
+      fgVar: string;
+      bgVar: string;
+    }> = [];
+    const seen = new Set<string>();
+
+    for (const relPath of consumerCssFiles) {
+      const css = fs
+        .readFileSync(path.join(ROOT_DIR, relPath), 'utf8')
+        .replace(/\/\*[\s\S]*?\*\//g, '');
+      for (const match of css.matchAll(/([^{}@]+)\{([^{}]+)\}/g)) {
+        const selector = match[1]!.trim().replace(/\s+/g, ' ');
+        const declarations = match[2]!
+          .split(';')
+          .map((d) => d.trim())
+          .filter(Boolean);
+        let bgVar: string | null = null;
+        let fgVar: string | null = null;
+        for (const decl of declarations) {
+          const colonIdx = decl.indexOf(':');
+          if (colonIdx === -1) continue;
+          const prop = decl.slice(0, colonIdx).trim().toLowerCase();
+          const val = decl.slice(colonIdx + 1).trim();
+          if (prop === 'background' || prop === 'background-color') {
+            const varMatch = val.match(/^var\(\s*(--[a-zA-Z0-9_-]+)/);
+            if (varMatch) bgVar = varMatch[1]!;
+          } else if (prop === 'color') {
+            const varMatch = val.match(/^var\(\s*(--[a-zA-Z0-9_-]+)/);
+            if (varMatch) fgVar = varMatch[1]!;
+          }
+        }
+        if (
+          bgVar &&
+          fgVar &&
+          LIGHT_CSS_VARIABLES[bgVar]?.startsWith('#') &&
+          LIGHT_CSS_VARIABLES[fgVar]?.startsWith('#')
+        ) {
+          const key = `${relPath}|${fgVar}|${bgVar}`;
+          if (!seen.has(key)) {
+            seen.add(key);
+            extractedPairs.push({ file: relPath, selector, fgVar, bgVar });
+          }
+        }
+      }
+    }
+
+    // Must cover real consumer rules including `--home-subtle` background pairs
+    expect(extractedPairs.length).toBeGreaterThanOrEqual(35);
+    expect(
+      extractedPairs.some(
+        (p) => p.fgVar === '--home-muted' && p.bgVar === '--home-subtle',
+      ),
+    ).toBe(true);
+    expect(
+      extractedPairs.some(
+        (p) => p.fgVar === '--home-accent' && p.bgVar === '--home-subtle',
+      ),
+    ).toBe(true);
+
+    // Also include parent/child rule pair `.quote` (`--home-text` on `--home-subtle`)
+    extractedPairs.push({
+      file: 'features/today/wb30/home.module.css',
+      selector: '.quote strong',
+      fgVar: '--home-text',
+      bgVar: '--home-subtle',
+    });
+
+    for (const pair of extractedPairs) {
+      const lightFg = LIGHT_CSS_VARIABLES[pair.fgVar]!;
+      const lightBg = LIGHT_CSS_VARIABLES[pair.bgVar]!;
+      const darkFg = DARK_CSS_VARIABLES[pair.fgVar]!;
+      const darkBg = DARK_CSS_VARIABLES[pair.bgVar]!;
+
+      const lightRatio = computeContrastRatio(lightFg, lightBg);
+      const darkRatio = computeContrastRatio(darkFg, darkBg);
+
+      expect(
+        meetsWcagAA(lightFg, lightBg),
+        `Light consumer pair ${pair.file} (${pair.selector}): ${pair.fgVar}(${lightFg}) on ${pair.bgVar}(${lightBg}) = ${lightRatio.toFixed(4)}:1 < 4.5`,
+      ).toBe(true);
+      expect(
+        meetsWcagAA(darkFg, darkBg),
+        `Dark consumer pair ${pair.file} (${pair.selector}): ${pair.fgVar}(${darkFg}) on ${pair.bgVar}(${darkBg}) = ${darkRatio.toFixed(4)}:1 < 4.5`,
+      ).toBe(true);
+    }
+  });
+
   it('P2-01: evaluates WCAG AA using unrounded contrast ratios on both sides of the 4.5 threshold', () => {
     // #7071af on #ffffff has exact ratio ~4.49676 < 4.5 (must NOT round up to 4.50)
     const belowRatio = computeContrastRatio('#7071af', '#ffffff');
@@ -308,9 +411,32 @@ describe('W1-I-Contracts · contracts/platform-capability.ts', () => {
         parsePlatformCapabilitiesFailClosed(badSurface).defaultDetailSurfaceMode,
       ).toBe(base.defaultDetailSurfaceMode);
     }
+
+    // N-P2-03: connectorExecutionHostNotice MUST bind strictly to execution topology across ALL 6 platforms
+    for (const platform of allPlatforms) {
+      const base = resolvePlatformCapabilities(platform);
+      const oppositeNotice = base.runsConnectorsOnHostOrAppliance
+        ? LOCAL_CONNECTOR_HOST_NOTICE_ZH
+        : REMOTE_CONNECTOR_HOST_NOTICE_ZH;
+      for (const badNotice of [oppositeNotice, '连接器完全在本机运行']) {
+        const tampered = {
+          ...base,
+          connectorExecutionHostNotice: badNotice,
+        };
+        expect(
+          PlatformCapabilitiesSchema.safeParse(tampered).success,
+          `Schema must reject mismatched connectorExecutionHostNotice for ${platform}`,
+        ).toBe(false);
+        const locked = parsePlatformCapabilitiesFailClosed(tampered);
+        expect(
+          locked.connectorExecutionHostNotice,
+          `Fail-closed parser must lock connectorExecutionHostNotice for ${platform}`,
+        ).toBe(base.connectorExecutionHostNotice);
+      }
+    }
   });
 
-  it('Bugbot #2: isCapabilityAvailable enforces strict key-specific value types (fail-closed on mismatched runtime types)', () => {
+  it('Bugbot #2 & Omission: isCapabilityAvailable enforces strict key-specific own-property types (rejects prototype inheritance)', () => {
     const mac = resolvePlatformCapabilities('macos', {
       voiceMicAvailability: 'available',
       hardwareConfirmationAvailability: 'available',
@@ -337,6 +463,14 @@ describe('W1-I-Contracts · contracts/platform-capability.ts', () => {
     expect(isCapabilityAvailable(malformed, 'supportsHardwareConfirmation')).toBe(false);
     expect(isCapabilityAvailable(null, 'supportsLocalMcpbDrop')).toBe(false);
     expect(isCapabilityAvailable(undefined, 'supportsVoiceMicInput')).toBe(false);
+
+    // Inherited prototype properties MUST fail closed (`Object.hasOwn` guard)
+    const inherited = Object.create({
+      supportsLocalMcpbDrop: true,
+      supportsVoiceMicInput: 'available',
+    }) as Partial<PlatformCapabilities>;
+    expect(isCapabilityAvailable(inherited, 'supportsLocalMcpbDrop')).toBe(false);
+    expect(isCapabilityAvailable(inherited, 'supportsVoiceMicInput')).toBe(false);
   });
 });
 
