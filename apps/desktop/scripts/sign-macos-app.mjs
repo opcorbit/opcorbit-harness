@@ -3,20 +3,22 @@
  * Copyright 2026 OpcOrbit Contributors
  * SPDX-License-Identifier: Apache-2.0
  *
- * Parameterized Layer-by-Layer macOS Inside-Out Signing Script (ADR-1 / T3 Option 1).
+ * Parameterized Layer-by-Layer macOS Inside-Out Signing Script (ADR-1 / T3 Option 1 · Fix Round 1).
  *
- * Default `$0` Ad-Hoc Mode (`SIGNING_IDENTITY="-"`):
- *   - Runs `codesign --force --sign -` inside-out across nested dylibs/frameworks,
- *     the Node 24 Sidecar (with `node24-sidecar.entitlements.plist`), any helper binaries,
- *     and finally the main `.app` bundle (with `main-app.entitlements.plist`), followed by
- *     `codesign --verify --deep --strict --verbose=2`.
- *   - Explicitly reports `E14 = SKIPPED / PENDING_CERT` (never masquerades as passed).
- *
- * Official Apple Certificate Mode (`SIGNING_IDENTITY="Developer ID Application: ..."`):
- *   - Zero code rewrite: automatically adds `--options runtime --timestamp`.
- *
- * Usage:
- *   node apps/desktop/scripts/sign-macos-app.mjs --app <path/to/OpcOrbit Desktop.app> [--dry-run] [--json]
+ * Guarantees:
+ *   1. Exact entitlement dictionary validation via `plutil -convert json -o -` (macOS):
+ *      - `main-app.entitlements.plist` === `{ "com.apple.security.network.client": true }`
+ *      - `node24-sidecar.entitlements.plist` === `{ "com.apple.security.cs.allow-jit": true }`
+ *   2. True containment post-order traversal: every nested binary/dylib/sidecar inside any
+ *      ancestor `.framework` or bundle is signed strictly BEFORE its enclosing parent container,
+ *      with entitlements chosen by target role and the `.app` root always signed last before
+ *      `codesign --verify --deep --strict --verbose=2`.
+ *   3. Honest E14 separation:
+ *      - Default `$0` ad-hoc (`SIGNING_IDENTITY="-"`): `e14Status = "SKIPPED / PENDING_CERT"`
+ *      - Official certificate single-run (`SIGNING_IDENTITY="Developer ID Application: ..."`):
+ *        adds `--options runtime --timestamp`, requires >= 1 signed Node 24 sidecar binary,
+ *        and reports `codesignVerified` separately from `e14Status = "PENDING_E14_RESIGN_MATRIX"`
+ *        (never conflates single codesign verification with two-install Keychain ACL matrix E14).
  */
 
 import { spawnSync } from 'node:child_process';
@@ -36,6 +38,14 @@ export const NODE24_SIDECAR_ENTITLEMENTS_PATH = path.join(
   'node24-sidecar.entitlements.plist',
 );
 
+export const EXPECTED_MAIN_APP_ENTITLEMENTS = Object.freeze({
+  'com.apple.security.network.client': true,
+});
+
+export const EXPECTED_NODE24_SIDECAR_ENTITLEMENTS = Object.freeze({
+  'com.apple.security.cs.allow-jit': true,
+});
+
 export const MAIN_APP_FORBIDDEN_ENTITLEMENTS = Object.freeze([
   'com.apple.security.cs.allow-jit',
   'com.apple.security.cs.allow-unsigned-executable-memory',
@@ -47,83 +57,106 @@ export const NODE24_SIDECAR_REQUIRED_ENTITLEMENTS = Object.freeze([
 ]);
 
 export const NODE24_SIDECAR_FORBIDDEN_ENTITLEMENTS = Object.freeze([
+  'com.apple.security.cs.allow-unsigned-executable-memory',
   'com.apple.security.cs.disable-library-validation',
 ]);
 
 export const E14_AD_HOC_STATUS = 'SKIPPED / PENDING_CERT';
+export const E14_SINGLE_CERT_STATUS = 'PENDING_E14_RESIGN_MATRIX';
 
 /**
- * Extracts `<key>...</key>` entries from an Apple XML Property List.
+ * Parses an Apple XML Property List into a plain dictionary.
+ * On macOS (`darwin`), delegates to native `plutil -convert json -o -` for canonical parsing.
  */
-export function parsePlistKeys(plistXml) {
-  const keys = [];
-  const regex = /<key>([^<]+)<\/key>/g;
-  let match;
-  while ((match = regex.exec(plistXml)) !== null) {
-    keys.push(match[1].trim());
+export function parsePlistDictionary(plistPath) {
+  if (!fs.existsSync(plistPath)) {
+    throw new Error(`Missing entitlements plist: ${plistPath}`);
   }
-  return keys;
+  if (process.platform === 'darwin') {
+    const res = spawnSync('plutil', ['-convert', 'json', '-o', '-', plistPath], {
+      encoding: 'utf8',
+    });
+    if (res.error || res.status !== 0) {
+      throw new Error(
+        `plutil failed to parse plist '${path.basename(plistPath)}': ${res.stderr || res.error?.message || 'unknown error'}`,
+      );
+    }
+    const parsed = JSON.parse(res.stdout);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error(`Entitlements plist '${path.basename(plistPath)}' must be a dictionary`);
+    }
+    return parsed;
+  }
+
+  // Fallback XML parser for non-darwin environments (strips XML comments first).
+  const xml = fs.readFileSync(plistPath, 'utf8').replace(/<!--[\s\S]*?-->/g, '');
+  if (!xml.includes('<!DOCTYPE plist') || !xml.includes('<plist version="1.0">') || !xml.includes('<dict>')) {
+    throw new Error(`Invalid Apple plist XML structure in ${path.basename(plistPath)}`);
+  }
+  const dict = {};
+  const pairRe = /<key>([^<]+)<\/key>\s*(<true\s*\/>|<false\s*\/>|<string>([^<]*)<\/string>)/g;
+  let m;
+  while ((m = pairRe.exec(xml)) !== null) {
+    const key = m[1].trim();
+    const rawVal = m[2].trim();
+    if (rawVal.startsWith('<true')) dict[key] = true;
+    else if (rawVal.startsWith('<false')) dict[key] = false;
+    else dict[key] = m[3] ?? '';
+  }
+  return dict;
+}
+
+function assertExactEntitlementDict(label, actualDict, expectedDict) {
+  const actualKeys = Object.keys(actualDict).sort();
+  const expectedKeys = Object.keys(expectedDict).sort();
+  if (
+    actualKeys.length !== expectedKeys.length ||
+    actualKeys.some((k, idx) => k !== expectedKeys[idx])
+  ) {
+    throw new Error(
+      `Entitlements key set mismatch in ${label}: expected [${expectedKeys.join(', ')}], got [${actualKeys.join(', ')}]`,
+    );
+  }
+  for (const key of expectedKeys) {
+    if (actualDict[key] !== expectedDict[key]) {
+      throw new Error(
+        `Entitlements value mismatch for '${key}' in ${label}: expected ${JSON.stringify(expectedDict[key])}, got ${JSON.stringify(actualDict[key])}`,
+      );
+    }
+  }
 }
 
 /**
- * Validates both entitlements plists against ADR-1 / T3 Hardened Runtime invariants.
+ * Strictly validates both entitlements plists by parsed dictionary equality (P1-08).
  */
 export function validateEntitlementsFiles({
   mainEntitlementsPath = MAIN_APP_ENTITLEMENTS_PATH,
   sidecarEntitlementsPath = NODE24_SIDECAR_ENTITLEMENTS_PATH,
 } = {}) {
-  if (!fs.existsSync(mainEntitlementsPath)) {
-    throw new Error(`Missing main app entitlements plist: ${mainEntitlementsPath}`);
-  }
-  if (!fs.existsSync(sidecarEntitlementsPath)) {
-    throw new Error(`Missing Node 24 sidecar entitlements plist: ${sidecarEntitlementsPath}`);
-  }
+  const mainDict = parsePlistDictionary(mainEntitlementsPath);
+  const sidecarDict = parsePlistDictionary(sidecarEntitlementsPath);
 
-  const mainXml = fs.readFileSync(mainEntitlementsPath, 'utf8');
-  const sidecarXml = fs.readFileSync(sidecarEntitlementsPath, 'utf8');
-
-  for (const [label, xml] of [
-    ['main-app.entitlements.plist', mainXml],
-    ['node24-sidecar.entitlements.plist', sidecarXml],
-  ]) {
-    if (!xml.includes('<!DOCTYPE plist') || !xml.includes('<plist version="1.0">') || !xml.includes('<dict>')) {
-      throw new Error(`Invalid Apple plist XML structure in ${label}`);
-    }
-  }
-
-  const mainKeys = parsePlistKeys(mainXml);
-  const sidecarKeys = parsePlistKeys(sidecarXml);
-
-  for (const forbidden of MAIN_APP_FORBIDDEN_ENTITLEMENTS) {
-    if (mainKeys.includes(forbidden)) {
-      throw new Error(
-        `Hardened Runtime violation: main-app.entitlements.plist MUST NOT contain '${forbidden}'`,
-      );
-    }
-  }
-  for (const required of NODE24_SIDECAR_REQUIRED_ENTITLEMENTS) {
-    if (!sidecarKeys.includes(required)) {
-      throw new Error(
-        `Sidecar entitlement missing required V8 JIT key '${required}' in node24-sidecar.entitlements.plist`,
-      );
-    }
-  }
-  for (const forbidden of NODE24_SIDECAR_FORBIDDEN_ENTITLEMENTS) {
-    if (sidecarKeys.includes(forbidden)) {
-      throw new Error(
-        `Sidecar entitlement violation: node24-sidecar.entitlements.plist MUST NOT contain '${forbidden}'`,
-      );
-    }
-  }
+  assertExactEntitlementDict(
+    'main-app.entitlements.plist',
+    mainDict,
+    EXPECTED_MAIN_APP_ENTITLEMENTS,
+  );
+  assertExactEntitlementDict(
+    'node24-sidecar.entitlements.plist',
+    sidecarDict,
+    EXPECTED_NODE24_SIDECAR_ENTITLEMENTS,
+  );
 
   return {
-    mainKeys,
-    sidecarKeys,
+    mainEntitlements: mainDict,
+    sidecarEntitlements: sidecarDict,
+    mainKeys: Object.keys(mainDict).sort(),
+    sidecarKeys: Object.keys(sidecarDict).sort(),
   };
 }
 
-function isNodeSidecarTarget(relPath) {
-  const base = path.basename(relPath).toLowerCase();
+function isNodeSidecarTarget(relPosixPath) {
+  const base = path.posix.basename(relPosixPath).toLowerCase();
   return (
     base === 'node' ||
     base === 'node24' ||
@@ -132,20 +165,42 @@ function isNodeSidecarTarget(relPath) {
   );
 }
 
+function toPosixRelative(rootDir, targetPath) {
+  return path.relative(rootDir, targetPath).split(path.sep).join('/');
+}
+
 /**
- * Discovers signable Mach-O / framework targets inside a `.app` bundle directory.
+ * Compares two bundle-relative POSIX paths so that:
+ * 1. If A is strictly inside B (`A.startsWith(B + '/')`), A ALWAYS comes BEFORE B (post-order containment);
+ * 2. Otherwise, deeper paths come before shallower paths;
+ * 3. Tie-break deterministically by lexicographical POSIX path.
+ */
+export function compareContainmentPostOrder(relA, relB) {
+  if (relA === relB) return 0;
+  if (relA.startsWith(`${relB}/`)) return -1;
+  if (relB.startsWith(`${relA}/`)) return 1;
+  const depthDiff = relB.split('/').length - relA.split('/').length;
+  if (depthDiff !== 0) return depthDiff;
+  return relA.localeCompare(relB);
+}
+
+/**
+ * Discovers all signable targets inside a `.app` bundle and returns them in strict
+ * post-order containment order (P1-07): every descendant inside any `.framework` or
+ * nested bundle is guaranteed to precede its enclosing parent container.
  */
 export function discoverBundleTargets(appBundlePath) {
-  const nestedLibrariesAndFrameworks = [];
-  const nodeSidecars = [];
-  const helperBinaries = [];
-
+  const discovered = [];
   const contentsDir = path.join(appBundlePath, 'Contents');
   if (!fs.existsSync(contentsDir)) {
-    return { nestedLibrariesAndFrameworks, nodeSidecars, helperBinaries };
+    return {
+      orderedTargets: [],
+      nodeSidecars: [],
+      nestedLibrariesAndFrameworks: [],
+      helperBinaries: [],
+    };
   }
 
-  // Read CFBundleExecutable if Info.plist exists so main executable isn't double-listed as helper.
   let mainExecutableName = null;
   const infoPlistPath = path.join(contentsDir, 'Info.plist');
   if (fs.existsSync(infoPlistPath)) {
@@ -158,46 +213,63 @@ export function discoverBundleTargets(appBundlePath) {
     const entries = fs.readdirSync(dir, { withFileTypes: true });
     for (const entry of entries) {
       const fullPath = path.join(dir, entry.name);
-      const relPath = path.relative(appBundlePath, fullPath);
+      const relPosix = toPosixRelative(appBundlePath, fullPath);
       if (entry.isSymbolicLink()) continue;
 
       if (entry.isDirectory()) {
-        if (entry.name.endsWith('.framework')) {
-          // Walk inside framework first so nested dylibs sign before the enclosing .framework
-          walk(fullPath);
-          nestedLibrariesAndFrameworks.push(fullPath);
-        } else {
-          walk(fullPath);
+        // Post-order: descend into child entries FIRST, then register enclosing bundle/framework.
+        walk(fullPath);
+        if (
+          entry.name.endsWith('.framework') ||
+          entry.name.endsWith('.app') ||
+          entry.name.endsWith('.xpc')
+        ) {
+          discovered.push({
+            path: fullPath,
+            relPath: relPosix,
+            role: 'framework_or_bundle',
+          });
         }
         continue;
       }
 
-      if (entry.name.endsWith('.dylib') || entry.name.endsWith('.so')) {
-        nestedLibrariesAndFrameworks.push(fullPath);
-      } else if (isNodeSidecarTarget(relPath)) {
-        nodeSidecars.push(fullPath);
+      if (isNodeSidecarTarget(relPosix)) {
+        discovered.push({
+          path: fullPath,
+          relPath: relPosix,
+          role: 'node24_sidecar',
+        });
+      } else if (entry.name.endsWith('.dylib') || entry.name.endsWith('.so')) {
+        discovered.push({
+          path: fullPath,
+          relPath: relPosix,
+          role: 'nested_library',
+        });
       } else if (
-        relPath.startsWith(path.join('Contents', 'Helpers')) ||
-        (relPath.startsWith(path.join('Contents', 'MacOS')) &&
-          entry.name !== mainExecutableName)
+        relPosix.startsWith('Contents/Helpers/') ||
+        relPosix.includes('/Helpers/') ||
+        (relPosix.startsWith('Contents/MacOS/') && entry.name !== mainExecutableName)
       ) {
-        helperBinaries.push(fullPath);
+        discovered.push({
+          path: fullPath,
+          relPath: relPosix,
+          role: 'helper_binary',
+        });
       }
     }
   }
 
   walk(contentsDir);
+  discovered.sort((a, b) => compareContainmentPostOrder(a.relPath, b.relPath));
 
-  // Sort deepest path first inside each bucket for strict inside-out signing determinism.
-  const deepestFirst = (a, b) => {
-    const depthDiff = b.split(path.sep).length - a.split(path.sep).length;
-    return depthDiff !== 0 ? depthDiff : a.localeCompare(b);
+  return {
+    orderedTargets: discovered,
+    nodeSidecars: discovered.filter((t) => t.role === 'node24_sidecar').map((t) => t.path),
+    nestedLibrariesAndFrameworks: discovered
+      .filter((t) => t.role === 'nested_library' || t.role === 'framework_or_bundle')
+      .map((t) => t.path),
+    helperBinaries: discovered.filter((t) => t.role === 'helper_binary').map((t) => t.path),
   };
-  nestedLibrariesAndFrameworks.sort(deepestFirst);
-  nodeSidecars.sort(deepestFirst);
-  helperBinaries.sort(deepestFirst);
-
-  return { nestedLibrariesAndFrameworks, nodeSidecars, helperBinaries };
 }
 
 /**
@@ -221,13 +293,25 @@ export function buildCodesignArgs({
   return args;
 }
 
+function stageNameForRole(role) {
+  switch (role) {
+    case 'node24_sidecar':
+      return 'inner_node24_sidecar_jit';
+    case 'framework_or_bundle':
+      return 'inner_framework_or_bundle';
+    case 'nested_library':
+      return 'inner_nested_library';
+    default:
+      return 'inner_helper_binary';
+  }
+}
+
 /**
- * Builds the complete layer-by-layer inside-out signing plan:
- *   Stage 1: Nested `.dylib` / `.so` / `.framework` (deepest first)
- *   Stage 2: Node 24 Sidecar binary (`node24-sidecar.entitlements.plist`)
- *   Stage 3: Other helper binaries
- *   Stage 4: Main `.app` bundle (`main-app.entitlements.plist`)
- *   Stage 5: `codesign --verify --deep --strict --verbose=2 <appPath>`
+ * Builds the complete layer-by-layer containment post-order inside-out signing plan:
+ *   1. All inner targets in strict containment post-order (children BEFORE enclosing parents),
+ *      with Node 24 sidecar targets signed using `node24-sidecar.entitlements.plist`
+ *   2. Main `.app` bundle signed LAST with `main-app.entitlements.plist`
+ *   3. Final `codesign --verify --deep --strict --verbose=2 <appPath>`
  */
 export function buildInsideOutSigningPlan({
   appPath,
@@ -236,6 +320,7 @@ export function buildInsideOutSigningPlan({
   sidecarEntitlementsPath = NODE24_SIDECAR_ENTITLEMENTS_PATH,
   targets = null,
   dryRun = false,
+  requireNodeSidecar = !dryRun,
 }) {
   if (!appPath || typeof appPath !== 'string' || !appPath.trim()) {
     throw new Error('appPath is required to build an inside-out macOS signing plan');
@@ -248,54 +333,66 @@ export function buildInsideOutSigningPlan({
     sidecarEntitlementsPath,
   });
 
-  const discovered = targets ?? discoverBundleTargets(appPath);
+  let orderedTargets = [];
+  if (targets) {
+    if (Array.isArray(targets.orderedTargets)) {
+      orderedTargets = [...targets.orderedTargets];
+    } else {
+      for (const p of targets.nestedLibrariesAndFrameworks ?? []) {
+        orderedTargets.push({
+          path: p,
+          relPath: toPosixRelative(appPath, p),
+          role: p.endsWith('.framework') ? 'framework_or_bundle' : 'nested_library',
+        });
+      }
+      for (const p of targets.nodeSidecars ?? []) {
+        orderedTargets.push({
+          path: p,
+          relPath: toPosixRelative(appPath, p),
+          role: 'node24_sidecar',
+        });
+      }
+      for (const p of targets.helperBinaries ?? []) {
+        orderedTargets.push({
+          path: p,
+          relPath: toPosixRelative(appPath, p),
+          role: 'helper_binary',
+        });
+      }
+    }
+    orderedTargets.sort((a, b) => compareContainmentPostOrder(a.relPath, b.relPath));
+  } else {
+    orderedTargets = discoverBundleTargets(appPath).orderedTargets;
+  }
+
+  const nodeSidecarPaths = orderedTargets
+    .filter((t) => t.role === 'node24_sidecar')
+    .map((t) => t.path);
+
   const steps = [];
-
-  for (const libTarget of discovered.nestedLibrariesAndFrameworks ?? []) {
+  for (const item of orderedTargets) {
+    const entitlement =
+      item.role === 'node24_sidecar' ? sidecarEntitlementsPath : null;
     steps.push({
-      stage: '1_nested_libraries_and_frameworks',
-      target: libTarget,
-      entitlements: null,
+      stage: stageNameForRole(item.role),
+      role: item.role,
+      target: item.path,
+      relPath: item.relPath,
+      entitlements: entitlement,
       command: 'codesign',
       args: buildCodesignArgs({
         signingIdentity: normalizedIdentity,
-        targetPath: libTarget,
-        entitlementsPath: null,
-      }),
-    });
-  }
-
-  for (const sidecarTarget of discovered.nodeSidecars ?? []) {
-    steps.push({
-      stage: '2_node24_sidecar_jit',
-      target: sidecarTarget,
-      entitlements: sidecarEntitlementsPath,
-      command: 'codesign',
-      args: buildCodesignArgs({
-        signingIdentity: normalizedIdentity,
-        targetPath: sidecarTarget,
-        entitlementsPath: sidecarEntitlementsPath,
-      }),
-    });
-  }
-
-  for (const helperTarget of discovered.helperBinaries ?? []) {
-    steps.push({
-      stage: '3_helper_binaries',
-      target: helperTarget,
-      entitlements: null,
-      command: 'codesign',
-      args: buildCodesignArgs({
-        signingIdentity: normalizedIdentity,
-        targetPath: helperTarget,
-        entitlementsPath: null,
+        targetPath: item.path,
+        entitlementsPath: entitlement,
       }),
     });
   }
 
   steps.push({
-    stage: '4_main_app_bundle',
+    stage: 'main_app_bundle',
+    role: 'main_app',
     target: appPath,
+    relPath: '.',
     entitlements: mainEntitlementsPath,
     command: 'codesign',
     args: buildCodesignArgs({
@@ -306,8 +403,10 @@ export function buildInsideOutSigningPlan({
   });
 
   steps.push({
-    stage: '5_verify_deep_strict',
+    stage: 'verify_deep_strict',
+    role: 'verify',
     target: appPath,
+    relPath: '.',
     entitlements: null,
     command: 'codesign',
     args: ['--verify', '--deep', '--strict', '--verbose=2', appPath],
@@ -317,7 +416,7 @@ export function buildInsideOutSigningPlan({
     ? E14_AD_HOC_STATUS
     : dryRun
       ? 'DRY_RUN_NOT_VERIFIED'
-      : 'PENDING_LIVE_RESIGN_VERIFICATION';
+      : E14_SINGLE_CERT_STATUS;
 
   return {
     appPath,
@@ -325,6 +424,10 @@ export function buildInsideOutSigningPlan({
     mode: isAdHoc ? 'ad_hoc_zero_cost' : 'apple_certificate_hardened_runtime',
     isAdHoc,
     dryRun,
+    requireNodeSidecar,
+    nodeSidecarCount: nodeSidecarPaths.length,
+    nodeSidecars: nodeSidecarPaths,
+    codesignVerified: false,
     e14Status,
     entitlements: entitlementsCheck,
     steps,
@@ -337,6 +440,7 @@ export function executeSigningPlan(plan, { execImpl = spawnSync } = {}) {
       ...plan,
       executed: false,
       verified: false,
+      codesignVerified: false,
     };
   }
   if (process.platform !== 'darwin') {
@@ -344,6 +448,17 @@ export function executeSigningPlan(plan, { execImpl = spawnSync } = {}) {
   }
   if (!fs.existsSync(plan.appPath)) {
     throw new Error(`Target macOS .app bundle does not exist: ${plan.appPath}`);
+  }
+  // P1-07: Refuse to mark a live signing run verified when expected Node 24 sidecar is absent!
+  if (plan.requireNodeSidecar && plan.nodeSidecarCount === 0) {
+    return {
+      ...plan,
+      executed: false,
+      verified: false,
+      codesignVerified: false,
+      failureCode: 'MISSING_NODE24_SIDECAR',
+      e14Status: plan.isAdHoc ? E14_AD_HOC_STATUS : E14_SINGLE_CERT_STATUS,
+    };
   }
 
   for (const step of plan.steps) {
@@ -365,8 +480,9 @@ export function executeSigningPlan(plan, { execImpl = spawnSync } = {}) {
     ...plan,
     executed: true,
     verified: true,
-    // Even after ad-hoc codesign --verify passes, E14 MUST remain SKIPPED / PENDING_CERT!
-    e14Status: plan.isAdHoc ? E14_AD_HOC_STATUS : 'SIGNED_AND_VERIFIED_WITH_CERT',
+    codesignVerified: true,
+    // P1-07: Decouple single codesign verification from E14 two-install Keychain ACL matrix!
+    e14Status: plan.isAdHoc ? E14_AD_HOC_STATUS : E14_SINGLE_CERT_STATUS,
   };
 }
 
@@ -421,6 +537,7 @@ if (IS_MAIN_MODULE) {
   } else {
     console.log(`=== OpcOrbit macOS Inside-Out Signing (${result.mode}) ===`);
     console.log(`SIGNING_IDENTITY: ${result.signingIdentity}`);
+    console.log(`codesignVerified: ${result.codesignVerified}`);
     console.log(`E14 Status: ${result.e14Status}`);
     for (const step of result.steps) {
       console.log(`  [${step.stage}] ${step.command} ${step.args.join(' ')}`);

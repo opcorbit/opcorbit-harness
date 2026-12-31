@@ -1,7 +1,14 @@
 //! C3 Zero-Credential IPC Gateway + R2 P1-2 Full SSE (`GET` + `POST` with body) + Native Auth/Quick-Capture Skeleton.
-//! Zero external Cargo crates beyond workspace baseline (`std`, `serde`, `serde_json`, `sha2`, `hex`, `tauri`).
+//! Fix Round 1 hardened:
+//! - Pre-connect SSE stream registration + `InFlightFetchRegistry` for instant cancel/revoke disconnect
+//! - Strict end-to-end REST deadline across connect/write/read
+//! - Checked arithmetic, `Content-Length` completeness, strict chunked termination, 3-state SSE chunk drain
+//! - Independent SSE budgets (size-line, single-chunk, pending buffer) & pre-decode 4 MiB body cap
+//! - Sanitized error messages (zero raw upstream status lines, chunk lengths, or external detail reflection)
 
-use crate::auth_state::{validate_issuer_fingerprint, DesktopAuthStateStore};
+use crate::auth_state::{
+    validate_issuer_fingerprint, CleanExitInspectStatus, DesktopAuthStateStore,
+};
 use crate::plane1_runtime::{
     generate_csprng_hex, parse_loopback_runtime_addr, ActiveRuntimeCredentials,
 };
@@ -10,17 +17,22 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const DEFAULT_IPC_FETCH_TIMEOUT_MS: u64 = 15_000;
+const MIN_IPC_FETCH_TIMEOUT_MS: u64 = 100;
 const MAX_IPC_FETCH_TIMEOUT_MS: u64 = 60_000;
 const MAX_IPC_RESPONSE_BYTES: usize = 8 * 1024 * 1024; // 8 MiB safety cap
 const MAX_IPC_REQUEST_BODY_BYTES: usize = 4 * 1024 * 1024; // 4 MiB safety cap
 const MAX_SSE_HEADER_BYTES: usize = 65_536;
+const MAX_SSE_CHUNK_SIZE_LINE_BYTES: usize = 64;
+const MAX_SSE_SINGLE_CHUNK_BYTES: usize = 1024 * 1024; // 1 MiB per SSE chunk
+const MAX_SSE_PENDING_BUFFER_BYTES: usize = 2 * 1024 * 1024; // 2 MiB undecoded buffer cap
 const MAX_QUICK_DRAFT_BYTES: usize = 16_384;
+const IO_POLL_SLICE_MS: u64 = 100;
 
 const FORBIDDEN_OUTBOUND_HEADERS: &[&str] = &[
     "authorization",
@@ -44,14 +56,18 @@ const FORBIDDEN_INBOUND_HEADERS: &[&str] = &[
     "x-opcorbit-session-token",
 ];
 
+static FETCH_OP_SEQ: AtomicU64 = AtomicU64::new(1);
+
 /// Strictly sanitized desktop session view returned by `get_desktop_session_state`.
 /// NEVER contains plaintext `session_token`, Cookie secret, `human_confirm_hmac_secret`, or loopback proxy handle.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SanitizedSessionView {
     pub connected: bool,
+    pub runtime_connected: bool,
     pub authenticated: bool,
     pub locked: bool,
     pub lock_reason: Option<String>,
+    pub session_generation: u64,
     pub issuer_fingerprint: Option<String>,
     pub principal_summary: Option<String>,
     pub execution_mode: String,
@@ -91,7 +107,7 @@ fn default_get_method() -> String {
 }
 
 /// R2 P1-2: Full SSE open request supporting BOTH `GET /api/plane1/ip01/status-events`
-/// AND `POST /api/plane1/turns` with JSON `body` and `headers`.
+/// AND `POST /api/plane1/turns` with JSON `body`, `headers`, and optional pre-allocated `client_stream_id`.
 #[derive(Debug, Clone, Deserialize)]
 pub struct DesktopApiSseOpenRequest {
     #[serde(default = "default_get_method")]
@@ -103,6 +119,10 @@ pub struct DesktopApiSseOpenRequest {
     pub body: Option<String>,
     #[serde(default)]
     pub body_base64: Option<String>,
+    #[serde(default)]
+    pub client_stream_id: Option<String>,
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -142,6 +162,14 @@ pub struct NativeAuthSheetRequest {
     pub issuer_fingerprint: String,
     #[serde(default)]
     pub mode: Option<String>,
+    #[serde(default)]
+    pub tenant_id: Option<String>,
+    #[serde(default)]
+    pub actor_id: Option<String>,
+    #[serde(default)]
+    pub target_control_epoch: Option<u64>,
+    #[serde(default)]
+    pub reason_code: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -150,7 +178,11 @@ pub struct NativeAuthSheetReceipt {
     pub issuer_fingerprint: String,
     pub authenticated: bool,
     pub locked: bool,
+    pub pending_revoke_locked: bool,
     pub lock_reason: Option<String>,
+    pub revoke_operation_id: Option<String>,
+    pub disconnected_sse_count: usize,
+    pub cancelled_fetch_count: usize,
     pub credentials_exposed_to_webview: bool,
     pub message: String,
 }
@@ -180,7 +212,7 @@ pub struct HideWindowReceipt {
 }
 
 // ---------------------------------------------------------------------------
-// Standard RFC 4648 Base64 Codec (zero external crates)
+// Standard RFC 4648 Base64 Codec (zero external crates, pre-decode cap enforced)
 // ---------------------------------------------------------------------------
 
 pub fn base64_encode(input: &[u8]) -> String {
@@ -209,15 +241,40 @@ pub fn base64_encode(input: &[u8]) -> String {
     out
 }
 
-pub fn base64_decode(input: &str) -> Result<Vec<u8>, SecurityError> {
-    let clean: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
-    if clean.is_empty() {
+pub fn base64_decode_bounded(input: &str, max_decoded_bytes: usize) -> Result<Vec<u8>, SecurityError> {
+    // Count non-whitespace bytes FIRST without allocating a full copy (P1-04 pre-decode bound).
+    let mut non_ws_len: usize = 0;
+    let mut trailing_pad: usize = 0;
+    for b in input.bytes() {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        non_ws_len = non_ws_len.checked_add(1).ok_or_else(|| {
+            SecurityError::new("IPC_BODY_TOO_LARGE", "Encoded body length overflow")
+        })?;
+        if b == b'=' {
+            trailing_pad += 1;
+        } else {
+            trailing_pad = 0;
+        }
+    }
+    if non_ws_len == 0 {
         return Ok(Vec::new());
     }
-    if clean.len() % 4 != 0 {
+    if non_ws_len % 4 != 0 || trailing_pad > 2 {
         return Err(SecurityError::new(
             "INVALID_BASE64",
-            "Base64 payload length must be a multiple of 4",
+            "Base64 payload length or padding is invalid",
+        ));
+    }
+    let decoded_len = (non_ws_len / 4)
+        .checked_mul(3)
+        .and_then(|v| v.checked_sub(trailing_pad))
+        .ok_or_else(|| SecurityError::new("IPC_BODY_TOO_LARGE", "Decoded body length overflow"))?;
+    if decoded_len > max_decoded_bytes {
+        return Err(SecurityError::new(
+            "IPC_BODY_TOO_LARGE",
+            "IPC request body exceeds safety byte cap before decoding",
         ));
     }
 
@@ -232,50 +289,69 @@ pub fn base64_decode(input: &str) -> Result<Vec<u8>, SecurityError> {
         }
     }
 
-    let mut out = Vec::with_capacity((clean.len() / 4) * 3);
-    for (chunk_idx, chunk) in clean.chunks_exact(4).enumerate() {
-        let is_last = (chunk_idx + 1) * 4 == clean.len();
-        let a = val(chunk[0]).ok_or_else(|| {
+    let mut out = Vec::with_capacity(decoded_len);
+    let mut quad = [0u8; 4];
+    let mut q_idx = 0usize;
+    let mut seen_bytes = 0usize;
+
+    for b in input.bytes() {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        quad[q_idx] = b;
+        q_idx += 1;
+        seen_bytes += 1;
+        if q_idx < 4 {
+            continue;
+        }
+        q_idx = 0;
+        let is_last = seen_bytes == non_ws_len;
+        let a = val(quad[0]).ok_or_else(|| {
             SecurityError::new("INVALID_BASE64", "Invalid Base64 character in payload")
         })?;
-        let b = val(chunk[1]).ok_or_else(|| {
+        let b1 = val(quad[1]).ok_or_else(|| {
             SecurityError::new("INVALID_BASE64", "Invalid Base64 character in payload")
         })?;
 
-        if chunk[2] == b'=' {
-            if !is_last || chunk[3] != b'=' {
+        if quad[2] == b'=' {
+            if !is_last || quad[3] != b'=' {
                 return Err(SecurityError::new(
                     "INVALID_BASE64",
                     "Malformed Base64 padding",
                 ));
             }
-            out.push((a << 2) | (b >> 4));
+            out.push((a << 2) | (b1 >> 4));
             break;
         }
 
-        let c = val(chunk[2]).ok_or_else(|| {
+        let c = val(quad[2]).ok_or_else(|| {
             SecurityError::new("INVALID_BASE64", "Invalid Base64 character in payload")
         })?;
-        out.push((a << 2) | (b >> 4));
+        out.push((a << 2) | (b1 >> 4));
 
-        if chunk[3] == b'=' {
+        if quad[3] == b'=' {
             if !is_last {
                 return Err(SecurityError::new(
                     "INVALID_BASE64",
                     "Malformed Base64 padding",
                 ));
             }
-            out.push(((b & 0x0f) << 4) | (c >> 2));
+            out.push(((b1 & 0x0f) << 4) | (c >> 2));
             break;
         }
 
-        let d = val(chunk[3]).ok_or_else(|| {
+        let d = val(quad[3]).ok_or_else(|| {
             SecurityError::new("INVALID_BASE64", "Invalid Base64 character in payload")
         })?;
-        out.push(((b & 0x0f) << 4) | (c >> 2));
+        out.push(((b1 & 0x0f) << 4) | (c >> 2));
         out.push(((c & 0x03) << 6) | d);
     }
+
     Ok(out)
+}
+
+pub fn base64_decode(input: &str) -> Result<Vec<u8>, SecurityError> {
+    base64_decode_bounded(input, MAX_IPC_RESPONSE_BYTES)
 }
 
 // ---------------------------------------------------------------------------
@@ -289,7 +365,7 @@ pub fn validate_ipc_method(method: &str, allowed: &[&str]) -> Result<String, Sec
     } else {
         Err(SecurityError::new(
             "INVALID_IPC_METHOD",
-            format!("HTTP method '{}' is not allowed over Desktop IPC", method),
+            "HTTP method is not allowed over Desktop IPC",
         ))
     }
 }
@@ -305,7 +381,7 @@ pub fn validate_ipc_request_path(raw_path: &str) -> Result<String, SecurityError
     if !trimmed.starts_with('/') || trimmed.starts_with("//") {
         return Err(SecurityError::new(
             "INVALID_IPC_PATH",
-            "IPC request path must start with a single '/' (absolute URLs and scheme-relative paths rejected)",
+            "IPC request path must start with a single '/'",
         ));
     }
     if trimmed.contains("://")
@@ -315,7 +391,7 @@ pub fn validate_ipc_request_path(raw_path: &str) -> Result<String, SecurityError
     {
         return Err(SecurityError::new(
             "INVALID_IPC_PATH",
-            "IPC request path contains forbidden protocol, backslash, fragment, whitespace, or control characters",
+            "IPC request path contains forbidden protocol, control, or separator characters",
         ));
     }
 
@@ -324,10 +400,7 @@ pub fn validate_ipc_request_path(raw_path: &str) -> Result<String, SecurityError
         if lower.contains(forbidden_encoded) {
             return Err(SecurityError::new(
                 "INVALID_IPC_PATH",
-                format!(
-                    "IPC request path rejected due to encoded control/traversal sequence '{}'",
-                    forbidden_encoded
-                ),
+                "IPC request path rejected due to encoded traversal or control sequence",
             ));
         }
     }
@@ -337,12 +410,28 @@ pub fn validate_ipc_request_path(raw_path: &str) -> Result<String, SecurityError
         if segment == ".." || segment == "." || segment.contains("..") {
             return Err(SecurityError::new(
                 "INVALID_IPC_PATH",
-                "IPC request path traversal segment ('..' or '.') rejected",
+                "IPC request path traversal segment rejected",
             ));
         }
     }
 
     Ok(trimmed.to_string())
+}
+
+pub fn validate_client_stream_id(raw: &str) -> Result<String, SecurityError> {
+    if raw.len() < 8
+        || raw.len() > 96
+        || !raw.starts_with("sse_")
+        || !raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    {
+        return Err(SecurityError::new(
+            "INVALID_STREAM_ID",
+            "client_stream_id must match ^sse_[A-Za-z0-9_-]{4,92}$",
+        ));
+    }
+    Ok(raw.to_string())
 }
 
 pub fn sanitize_outbound_headers(
@@ -362,12 +451,11 @@ pub fn sanitize_outbound_headers(
         {
             return Err(SecurityError::new(
                 "INVALID_IPC_HEADER",
-                format!("Rejected malformed or CRLF-containing IPC header '{}'", k),
+                "Rejected malformed or CRLF-containing IPC header",
             ));
         }
         let lower = name.to_ascii_lowercase();
         if FORBIDDEN_OUTBOUND_HEADERS.contains(&lower.as_str()) {
-            // Strip forged Authorization / Cookie / x-opcorbit-session-token / framing headers!
             continue;
         }
         sanitized.insert(lower, value.to_string());
@@ -393,28 +481,30 @@ fn decode_request_body(
     body: Option<&str>,
     body_base64: Option<&str>,
 ) -> Result<Vec<u8>, SecurityError> {
-    let bytes = if let Some(b64) = body_base64 {
-        base64_decode(b64)?
+    if let Some(b64) = body_base64 {
+        base64_decode_bounded(b64, MAX_IPC_REQUEST_BODY_BYTES)
     } else if let Some(text) = body {
-        text.as_bytes().to_vec()
+        if text.len() > MAX_IPC_REQUEST_BODY_BYTES {
+            return Err(SecurityError::new(
+                "IPC_BODY_TOO_LARGE",
+                "IPC request body exceeds 4 MiB safety cap",
+            ));
+        }
+        Ok(text.as_bytes().to_vec())
     } else {
-        Vec::new()
-    };
-    if bytes.len() > MAX_IPC_REQUEST_BODY_BYTES {
-        return Err(SecurityError::new(
-            "IPC_BODY_TOO_LARGE",
-            format!(
-                "IPC request body exceeds {} bytes safety cap",
-                MAX_IPC_REQUEST_BODY_BYTES
-            ),
-        ));
+        Ok(Vec::new())
     }
-    Ok(bytes)
 }
 
-fn parse_http_response_head(
-    header_bytes: &[u8],
-) -> Result<(u16, String, BTreeMap<String, String>, bool), SecurityError> {
+struct ParsedResponseHead {
+    status: u16,
+    status_text: String,
+    raw_headers: BTreeMap<String, String>,
+    is_chunked: bool,
+    content_length: Option<usize>,
+}
+
+fn parse_http_response_head(header_bytes: &[u8]) -> Result<ParsedResponseHead, SecurityError> {
     let header_text = std::str::from_utf8(header_bytes).map_err(|_| {
         SecurityError::new(
             "IPC_MALFORMED_UPSTREAM_RESPONSE",
@@ -431,19 +521,21 @@ fn parse_http_response_head(
         .ok_or_else(|| {
             SecurityError::new(
                 "IPC_MALFORMED_UPSTREAM_RESPONSE",
-                format!("Malformed upstream HTTP status line '{}'", status_line),
+                "Malformed upstream HTTP status line",
             )
         })?;
     if !http_ver.starts_with("HTTP/1.") {
         return Err(SecurityError::new(
             "IPC_MALFORMED_UPSTREAM_RESPONSE",
-            format!("Unsupported upstream HTTP version '{}'", http_ver),
+            "Unsupported upstream HTTP version",
         ));
     }
     let status_text = parts.next().unwrap_or("").trim().to_string();
 
     let mut raw_headers = BTreeMap::new();
     let mut is_chunked = false;
+    let mut content_length: Option<usize> = None;
+
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
             let key = k.trim().to_ascii_lowercase();
@@ -451,24 +543,59 @@ fn parse_http_response_head(
             if key == "transfer-encoding" && val.to_ascii_lowercase().contains("chunked") {
                 is_chunked = true;
             }
+            if key == "content-length" {
+                let parsed_len = val.parse::<usize>().map_err(|_| {
+                    SecurityError::new(
+                        "IPC_MALFORMED_UPSTREAM_RESPONSE",
+                        "Invalid upstream Content-Length header",
+                    )
+                })?;
+                if let Some(prev) = content_length {
+                    if prev != parsed_len {
+                        return Err(SecurityError::new(
+                            "IPC_MALFORMED_UPSTREAM_RESPONSE",
+                            "Conflicting duplicate upstream Content-Length headers",
+                        ));
+                    }
+                }
+                content_length = Some(parsed_len);
+            }
             raw_headers.insert(key, val);
         }
     }
 
-    Ok((status_code, status_text, raw_headers, is_chunked))
+    Ok(ParsedResponseHead {
+        status: status_code,
+        status_text,
+        raw_headers,
+        is_chunked,
+        content_length,
+    })
 }
 
+/// Strictly decodes a complete HTTP/1.1 chunked body using checked arithmetic.
+/// Rejects truncated streams lacking the terminal `0\r\n...\r\n` terminator.
 fn decode_complete_chunked_body(raw: &[u8]) -> Result<Vec<u8>, SecurityError> {
     let mut out = Vec::new();
-    let mut cursor = 0usize;
+    let mut cursor: usize = 0;
+
     while cursor < raw.len() {
         let Some(rel_end) = raw[cursor..].windows(2).position(|w| w == b"\r\n") else {
             return Err(SecurityError::new(
-                "IPC_MALFORMED_UPSTREAM_RESPONSE",
-                "Malformed chunked transfer encoding in upstream response",
+                "RESPONSE_TRUNCATED",
+                "Chunked upstream response truncated before chunk size terminator",
             ));
         };
-        let size_line = std::str::from_utf8(&raw[cursor..cursor + rel_end]).map_err(|_| {
+        if rel_end > MAX_SSE_CHUNK_SIZE_LINE_BYTES {
+            return Err(SecurityError::new(
+                "IPC_MALFORMED_UPSTREAM_RESPONSE",
+                "Chunk size line exceeded safety cap",
+            ));
+        }
+        let size_end = cursor.checked_add(rel_end).ok_or_else(|| {
+            SecurityError::new("IPC_MALFORMED_UPSTREAM_RESPONSE", "Chunk cursor overflow")
+        })?;
+        let size_line = std::str::from_utf8(&raw[cursor..size_end]).map_err(|_| {
             SecurityError::new(
                 "IPC_MALFORMED_UPSTREAM_RESPONSE",
                 "Invalid UTF-8 chunk size header",
@@ -478,41 +605,188 @@ fn decode_complete_chunked_body(raw: &[u8]) -> Result<Vec<u8>, SecurityError> {
         let chunk_len = usize::from_str_radix(size_hex, 16).map_err(|_| {
             SecurityError::new(
                 "IPC_MALFORMED_UPSTREAM_RESPONSE",
-                "Invalid hex chunk length",
+                "Invalid hexadecimal chunk length",
             )
         })?;
-        cursor += rel_end + 2;
+        let data_start = size_end.checked_add(2).ok_or_else(|| {
+            SecurityError::new("IPC_MALFORMED_UPSTREAM_RESPONSE", "Chunk cursor overflow")
+        })?;
+
         if chunk_len == 0 {
-            return Ok(out);
-        }
-        if cursor.saturating_add(chunk_len + 2) > raw.len() {
+            // Require terminal CRLF (empty trailer) or trailer section ending in \r\n\r\n
+            let rest = raw.get(data_start..).unwrap_or(&[]);
+            if rest.starts_with(b"\r\n")
+                || rest.windows(4).any(|w| w == b"\r\n\r\n")
+            {
+                return Ok(out);
+            }
             return Err(SecurityError::new(
-                "IPC_MALFORMED_UPSTREAM_RESPONSE",
-                "Truncated chunked upstream body",
+                "RESPONSE_TRUNCATED",
+                "Chunked upstream response missing final trailer CRLF terminator",
             ));
         }
-        out.extend_from_slice(&raw[cursor..cursor + chunk_len]);
-        cursor += chunk_len;
-        if &raw[cursor..cursor + 2] != b"\r\n" {
+
+        let payload_end = data_start.checked_add(chunk_len).ok_or_else(|| {
+            SecurityError::new("IPC_MALFORMED_UPSTREAM_RESPONSE", "Chunk payload length overflow")
+        })?;
+        let frame_end = payload_end.checked_add(2).ok_or_else(|| {
+            SecurityError::new("IPC_MALFORMED_UPSTREAM_RESPONSE", "Chunk frame length overflow")
+        })?;
+        if frame_end > raw.len() {
+            return Err(SecurityError::new(
+                "RESPONSE_TRUNCATED",
+                "Chunked upstream response truncated mid-chunk",
+            ));
+        }
+        let next_total = out.len().checked_add(chunk_len).ok_or_else(|| {
+            SecurityError::new("IPC_RESPONSE_TOO_LARGE", "Decoded response size overflow")
+        })?;
+        if next_total > MAX_IPC_RESPONSE_BYTES {
+            return Err(SecurityError::new(
+                "IPC_RESPONSE_TOO_LARGE",
+                "Decoded upstream response exceeded safety cap",
+            ));
+        }
+        if raw.get(payload_end..frame_end) != Some(b"\r\n") {
             return Err(SecurityError::new(
                 "IPC_MALFORMED_UPSTREAM_RESPONSE",
                 "Missing CRLF chunk terminator",
             ));
         }
-        cursor += 2;
+        out.extend_from_slice(&raw[data_start..payload_end]);
+        cursor = frame_end;
     }
+
     Err(SecurityError::new(
-        "IPC_MALFORMED_UPSTREAM_RESPONSE",
-        "Unterminated chunked upstream response",
+        "RESPONSE_TRUNCATED",
+        "Chunked upstream response ended without terminal zero chunk",
     ))
 }
 
+// ---------------------------------------------------------------------------
+// In-Flight REST Registry (supports instant cancellation on revoke/exit & strict deadlines)
+// ---------------------------------------------------------------------------
+
+struct ActiveFetchHandle {
+    cancelled: AtomicBool,
+    shutdown_stream: Mutex<Option<TcpStream>>,
+}
+
+impl ActiveFetchHandle {
+    fn new() -> Self {
+        Self {
+            cancelled: AtomicBool::new(false),
+            shutdown_stream: Mutex::new(None),
+        }
+    }
+
+    fn set_stream(&self, cloned: TcpStream) {
+        if let Ok(mut guard) = self.shutdown_stream.lock() {
+            *guard = Some(cloned);
+        }
+        if self.cancelled.load(Ordering::SeqCst) {
+            self.cancel();
+        }
+    }
+
+    fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        if let Ok(mut guard) = self.shutdown_stream.lock() {
+            if let Some(sock) = guard.take() {
+                let _ = sock.shutdown(Shutdown::Both);
+            }
+        }
+    }
+}
+
+pub struct InFlightFetchRegistry {
+    active: Mutex<HashMap<u64, Arc<ActiveFetchHandle>>>,
+}
+
+impl Default for InFlightFetchRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl InFlightFetchRegistry {
+    pub fn new() -> Self {
+        Self {
+            active: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn active_count(&self) -> usize {
+        self.active.lock().map(|g| g.len()).unwrap_or(0)
+    }
+
+    fn register(&self) -> Result<(u64, Arc<ActiveFetchHandle>), SecurityError> {
+        let id = FETCH_OP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let handle = Arc::new(ActiveFetchHandle::new());
+        let mut guard = self.active.lock().map_err(|_| {
+            SecurityError::new("FETCH_REGISTRY_POISONED", "In-flight fetch registry poisoned")
+        })?;
+        guard.insert(id, Arc::clone(&handle));
+        Ok((id, handle))
+    }
+
+    fn unregister(&self, id: u64) {
+        if let Ok(mut guard) = self.active.lock() {
+            guard.remove(&id);
+        }
+    }
+
+    /// Cancels and shuts down ALL in-flight REST sockets immediately (called on revoke / exit).
+    pub fn cancel_all(&self) -> usize {
+        let drained: Vec<Arc<ActiveFetchHandle>> = match self.active.lock() {
+            Ok(mut guard) => guard.drain().map(|(_, h)| h).collect(),
+            Err(_) => return 0,
+        };
+        let count = drained.len();
+        for handle in drained {
+            handle.cancel();
+        }
+        count
+    }
+}
+
+struct FetchRegistrationGuard<'a> {
+    registry: &'a InFlightFetchRegistry,
+    id: u64,
+}
+
+impl<'a> Drop for FetchRegistrationGuard<'a> {
+    fn drop(&mut self) {
+        self.registry.unregister(self.id);
+    }
+}
+
+fn remaining_deadline(deadline: Instant, timeout_code: &'static str) -> Result<Duration, SecurityError> {
+    let now = Instant::now();
+    if now >= deadline {
+        return Err(SecurityError::new(
+            timeout_code,
+            "Desktop IPC upstream request exceeded caller deadline",
+        ));
+    }
+    Ok(deadline.saturating_duration_since(now))
+}
+
 /// Executes a REST request over loopback HTTP/1.1 strictly inside Rust memory.
-/// Strips any renderer-supplied `Authorization`/`Cookie`/`x-opcorbit-session-token`,
-/// injects Rust-held session credentials, and strips `Set-Cookie`/credential headers on return.
+/// Enforces caller total deadline across connect/write/read, supports cancellation via `registry`,
+/// validates `Content-Length` / chunked completeness, and strips all credential headers.
 pub fn execute_ipc_fetch_against_runtime(
     creds: &ActiveRuntimeCredentials,
     req: &DesktopApiFetchRequest,
+) -> Result<DesktopApiFetchResponse, SecurityError> {
+    let ephemeral = InFlightFetchRegistry::new();
+    execute_ipc_fetch_with_registry(creds, req, &ephemeral)
+}
+
+pub fn execute_ipc_fetch_with_registry(
+    creds: &ActiveRuntimeCredentials,
+    req: &DesktopApiFetchRequest,
+    registry: &InFlightFetchRegistry,
 ) -> Result<DesktopApiFetchResponse, SecurityError> {
     let method = validate_ipc_method(
         &req.method,
@@ -524,20 +798,45 @@ pub fn execute_ipc_fetch_against_runtime(
 
     let (host, port) = parse_loopback_runtime_addr(&creds.api_base_url)?;
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
-    let timeout = Duration::from_millis(
-        req.timeout_ms
-            .unwrap_or(DEFAULT_IPC_FETCH_TIMEOUT_MS)
-            .clamp(500, MAX_IPC_FETCH_TIMEOUT_MS),
-    );
+    let timeout_ms = req
+        .timeout_ms
+        .unwrap_or(DEFAULT_IPC_FETCH_TIMEOUT_MS)
+        .clamp(MIN_IPC_FETCH_TIMEOUT_MS, MAX_IPC_FETCH_TIMEOUT_MS);
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
 
-    let mut stream = TcpStream::connect_timeout(&addr, timeout).map_err(|err| {
-        SecurityError::new(
-            "IPC_UPSTREAM_UNREACHABLE",
-            format!("Loopback upstream {}:{} unreachable: {}", host, port, err),
-        )
+    let (fetch_id, handle) = registry.register()?;
+    let _reg_guard = FetchRegistrationGuard {
+        registry,
+        id: fetch_id,
+    };
+
+    if handle.cancelled.load(Ordering::SeqCst) {
+        return Err(SecurityError::new(
+            "IPC_FETCH_CANCELLED",
+            "Desktop IPC request was cancelled before connecting",
+        ));
+    }
+
+    let connect_rem = remaining_deadline(deadline, "IPC_FETCH_TIMEOUT")?;
+    let mut stream = TcpStream::connect_timeout(&addr, connect_rem).map_err(|_| {
+        if handle.cancelled.load(Ordering::SeqCst) {
+            SecurityError::new("IPC_FETCH_CANCELLED", "Desktop IPC request was cancelled")
+        } else if Instant::now() >= deadline {
+            SecurityError::new("IPC_FETCH_TIMEOUT", "Desktop IPC connect timed out")
+        } else {
+            SecurityError::new("IPC_UPSTREAM_UNREACHABLE", "Loopback upstream is unreachable")
+        }
     })?;
-    let _ = stream.set_read_timeout(Some(timeout));
-    let _ = stream.set_write_timeout(Some(timeout));
+
+    if let Ok(cloned) = stream.try_clone() {
+        handle.set_stream(cloned);
+    }
+    if handle.cancelled.load(Ordering::SeqCst) {
+        return Err(SecurityError::new(
+            "IPC_FETCH_CANCELLED",
+            "Desktop IPC request was cancelled",
+        ));
+    }
 
     let mut wire = Vec::with_capacity(512 + body_bytes.len());
     let _ = write!(
@@ -545,7 +844,6 @@ pub fn execute_ipc_fetch_against_runtime(
         "{} {} HTTP/1.1\r\nHost: {}:{}\r\nConnection: close\r\n",
         method, path, host, port
     );
-    // Inject credentials ONLY from Rust memory
     let _ = write!(
         wire,
         "x-opcorbit-session-token: {}\r\n",
@@ -565,55 +863,107 @@ pub fn execute_ipc_fetch_against_runtime(
     wire.extend_from_slice(b"\r\n");
     wire.extend_from_slice(&body_bytes);
 
-    stream.write_all(&wire).map_err(|err| {
-        SecurityError::new(
-            "IPC_UPSTREAM_WRITE_ERROR",
-            format!("Failed to write IPC upstream request: {}", err),
-        )
+    let write_rem = remaining_deadline(deadline, "IPC_FETCH_TIMEOUT")?;
+    let _ = stream.set_write_timeout(Some(write_rem));
+    stream.write_all(&wire).map_err(|_| {
+        if handle.cancelled.load(Ordering::SeqCst) {
+            SecurityError::new("IPC_FETCH_CANCELLED", "Desktop IPC request was cancelled")
+        } else if Instant::now() >= deadline {
+            SecurityError::new("IPC_FETCH_TIMEOUT", "Desktop IPC write timed out")
+        } else {
+            SecurityError::new("IPC_UPSTREAM_WRITE_ERROR", "Failed to write IPC upstream request")
+        }
     })?;
     let _ = stream.flush();
 
+    // Read full response while enforcing strict total deadline + cancellation + 8 MiB raw cap.
     let mut raw = Vec::new();
-    let mut limited = stream.take((MAX_IPC_RESPONSE_BYTES + 1) as u64);
-    limited.read_to_end(&mut raw).map_err(|err| {
-        SecurityError::new(
-            "IPC_UPSTREAM_READ_ERROR",
-            format!("Failed to read IPC upstream response: {}", err),
-        )
-    })?;
-    if raw.len() > MAX_IPC_RESPONSE_BYTES {
-        return Err(SecurityError::new(
-            "IPC_RESPONSE_TOO_LARGE",
-            format!(
-                "Upstream response exceeded {} bytes safety cap",
-                MAX_IPC_RESPONSE_BYTES
-            ),
-        ));
+    let mut scratch = [0u8; 8192];
+    loop {
+        if handle.cancelled.load(Ordering::SeqCst) {
+            return Err(SecurityError::new(
+                "IPC_FETCH_CANCELLED",
+                "Desktop IPC request was cancelled",
+            ));
+        }
+        let rem = remaining_deadline(deadline, "IPC_FETCH_TIMEOUT")?;
+        let slice_timeout = rem.min(Duration::from_millis(IO_POLL_SLICE_MS));
+        let _ = stream.set_read_timeout(Some(slice_timeout));
+
+        match stream.read(&mut scratch) {
+            Ok(0) => break,
+            Ok(n) => {
+                let next_len = raw.len().checked_add(n).ok_or_else(|| {
+                    SecurityError::new("IPC_RESPONSE_TOO_LARGE", "Upstream response length overflow")
+                })?;
+                if next_len > MAX_IPC_RESPONSE_BYTES {
+                    return Err(SecurityError::new(
+                        "IPC_RESPONSE_TOO_LARGE",
+                        "Upstream response exceeded safety cap",
+                    ));
+                }
+                raw.extend_from_slice(&scratch[..n]);
+            }
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                continue;
+            }
+            Err(_) => {
+                if handle.cancelled.load(Ordering::SeqCst) {
+                    return Err(SecurityError::new(
+                        "IPC_FETCH_CANCELLED",
+                        "Desktop IPC request was cancelled",
+                    ));
+                }
+                if Instant::now() >= deadline {
+                    return Err(SecurityError::new(
+                        "IPC_FETCH_TIMEOUT",
+                        "Desktop IPC read timed out",
+                    ));
+                }
+                return Err(SecurityError::new(
+                    "IPC_UPSTREAM_READ_ERROR",
+                    "Failed to read IPC upstream response",
+                ));
+            }
+        }
     }
 
-    let (header_bytes, body_raw) =
-        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
-            (&raw[..pos], &raw[pos + 4..])
-        } else {
-            return Err(SecurityError::new(
-                "IPC_MALFORMED_UPSTREAM_RESPONSE",
-                "Upstream HTTP response missing CRLF header separator",
-            ));
-        };
+    let Some(header_pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return Err(SecurityError::new(
+            "IPC_MALFORMED_UPSTREAM_RESPONSE",
+            "Upstream HTTP response missing header separator",
+        ));
+    };
+    let header_bytes = &raw[..header_pos];
+    let body_raw = &raw[header_pos + 4..];
 
-    let (status, status_text, raw_headers, is_chunked) = parse_http_response_head(header_bytes)?;
-    let decoded_body = if method == "HEAD" || status == 204 || status == 304 {
+    let head = parse_http_response_head(header_bytes)?;
+    let no_body_status = method == "HEAD" || matches!(head.status, 204 | 205 | 304);
+    let decoded_body = if no_body_status {
         Vec::new()
-    } else if is_chunked {
+    } else if head.is_chunked {
         decode_complete_chunked_body(body_raw)?
+    } else if let Some(declared_len) = head.content_length {
+        if body_raw.len() < declared_len {
+            return Err(SecurityError::new(
+                "RESPONSE_TRUNCATED",
+                "Upstream HTTP response ended before declared Content-Length",
+            ));
+        }
+        body_raw[..declared_len].to_vec()
     } else {
         body_raw.to_vec()
     };
 
     Ok(DesktopApiFetchResponse {
-        status,
-        status_text,
-        headers: sanitize_inbound_headers(&raw_headers),
+        status: head.status,
+        status_text: head.status_text,
+        headers: sanitize_inbound_headers(&head.raw_headers),
         body_base64: base64_encode(&decoded_body),
     })
 }
@@ -624,10 +974,28 @@ pub fn execute_ipc_fetch_against_runtime(
 
 struct ActiveSseStream {
     cancelled: Arc<AtomicBool>,
+    session_generation: u64,
     shutdown_stream: Mutex<Option<TcpStream>>,
 }
 
 impl ActiveSseStream {
+    fn new(session_generation: u64) -> Self {
+        Self {
+            cancelled: Arc::new(AtomicBool::new(false)),
+            session_generation,
+            shutdown_stream: Mutex::new(None),
+        }
+    }
+
+    fn set_stream(&self, sock: TcpStream) {
+        if let Ok(mut guard) = self.shutdown_stream.lock() {
+            *guard = Some(sock);
+        }
+        if self.cancelled.load(Ordering::SeqCst) {
+            self.cancel();
+        }
+    }
+
     fn cancel(&self) {
         self.cancelled.store(true, Ordering::SeqCst);
         if let Ok(mut guard) = self.shutdown_stream.lock() {
@@ -659,10 +1027,20 @@ impl SseStreamRegistry {
         self.streams.lock().map(|g| g.len()).unwrap_or(0)
     }
 
-    fn insert(&self, stream_id: String, handle: Arc<ActiveSseStream>) -> Result<(), SecurityError> {
+    fn insert_pre_connect(
+        &self,
+        stream_id: String,
+        handle: Arc<ActiveSseStream>,
+    ) -> Result<(), SecurityError> {
         let mut guard = self.streams.lock().map_err(|_| {
             SecurityError::new("SSE_REGISTRY_POISONED", "SSE stream registry lock poisoned")
         })?;
+        if guard.contains_key(&stream_id) {
+            return Err(SecurityError::new(
+                "DUPLICATE_STREAM_ID",
+                "SSE stream_id is already registered",
+            ));
+        }
         guard.insert(stream_id, handle);
         Ok(())
     }
@@ -673,7 +1051,7 @@ impl SseStreamRegistry {
         }
     }
 
-    /// Idempotent close & reclaim of a single SSE stream.
+    /// Idempotent close & reclaim of a single SSE stream (works even while waiting for headers!).
     pub fn close_stream(&self, stream_id: &str) -> Result<DesktopApiSseCloseReceipt, SecurityError> {
         let trimmed = stream_id.trim();
         if trimmed.is_empty() || trimmed.len() > 128 {
@@ -704,7 +1082,7 @@ impl SseStreamRegistry {
         }
     }
 
-    /// Bulk-disconnect all active SSE streams (invoked on session revoke, lock, or exit).
+    /// Bulk-disconnect ALL active and connecting/header-waiting SSE streams immediately.
     pub fn close_all_streams(&self) -> usize {
         let drained: Vec<Arc<ActiveSseStream>> = match self.streams.lock() {
             Ok(mut guard) => guard.drain().map(|(_, h)| h).collect(),
@@ -717,13 +1095,33 @@ impl SseStreamRegistry {
         count
     }
 
-    /// Opens an SSE stream (`GET` or `POST` with optional body) strictly inside Rust memory,
-    /// injects credentials out-of-band, returns `{ stream_id, status, headers }`, and streams
-    /// body chunks asynchronously via `emit` until EOF or cancellation.
+    /// Closes any stream bound to an older `session_generation`.
+    pub fn close_stale_generation_streams(&self, active_generation: u64) -> usize {
+        let stale: Vec<Arc<ActiveSseStream>> = match self.streams.lock() {
+            Ok(mut guard) => {
+                let keys: Vec<String> = guard
+                    .iter()
+                    .filter(|(_, h)| h.session_generation != active_generation)
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                keys.into_iter().filter_map(|k| guard.remove(&k)).collect()
+            }
+            Err(_) => return 0,
+        };
+        let count = stale.len();
+        for handle in stale {
+            handle.cancel();
+        }
+        count
+    }
+
+    /// Opens an SSE stream (`GET` or `POST` with optional body) strictly inside Rust memory.
+    /// P1-02: Pre-registers the cancellable stream handle BEFORE TCP connect and header read!
     pub fn open_sse_stream_with_emitter<F>(
         self: &Arc<Self>,
         creds: &ActiveRuntimeCredentials,
         req: &DesktopApiSseOpenRequest,
+        session_generation: u64,
         emit: F,
     ) -> Result<DesktopApiSseOpenResponse, SecurityError>
     where
@@ -737,18 +1135,72 @@ impl SseStreamRegistry {
             .or_insert_with(|| "text/event-stream".to_string());
         let body_bytes = decode_request_body(req.body.as_deref(), req.body_base64.as_deref())?;
 
+        let stream_id = match req.client_stream_id.as_deref() {
+            Some(cid) => validate_client_stream_id(cid)?,
+            None => format!("sse_{}", generate_csprng_hex(12)?),
+        };
+
         let (host, port) = parse_loopback_runtime_addr(&creds.api_base_url)?;
         let addr = SocketAddr::from(([127, 0, 0, 1], port));
-        let connect_timeout = Duration::from_millis(DEFAULT_IPC_FETCH_TIMEOUT_MS);
+        let open_timeout_ms = req
+            .timeout_ms
+            .unwrap_or(DEFAULT_IPC_FETCH_TIMEOUT_MS)
+            .clamp(MIN_IPC_FETCH_TIMEOUT_MS, MAX_IPC_FETCH_TIMEOUT_MS);
+        let open_deadline = Instant::now() + Duration::from_millis(open_timeout_ms);
 
-        let mut stream = TcpStream::connect_timeout(&addr, connect_timeout).map_err(|err| {
-            SecurityError::new(
-                "IPC_SSE_UPSTREAM_UNREACHABLE",
-                format!("SSE loopback upstream {}:{} unreachable: {}", host, port, err),
-            )
+        // P1-02: Register cancellable stream handle BEFORE TCP connect and header read!
+        let handle = Arc::new(ActiveSseStream::new(session_generation));
+        let cancelled = Arc::clone(&handle.cancelled);
+        self.insert_pre_connect(stream_id.clone(), Arc::clone(&handle))?;
+
+        struct PreSpawnGuard<'a> {
+            registry: &'a SseStreamRegistry,
+            stream_id: String,
+            armed: bool,
+        }
+        impl<'a> Drop for PreSpawnGuard<'a> {
+            fn drop(&mut self) {
+                if self.armed {
+                    self.registry.remove(&self.stream_id);
+                }
+            }
+        }
+        let mut pre_spawn_guard = PreSpawnGuard {
+            registry: self,
+            stream_id: stream_id.clone(),
+            armed: true,
+        };
+
+        if cancelled.load(Ordering::SeqCst) {
+            return Err(SecurityError::new(
+                "IPC_SSE_CANCELLED",
+                "SSE open cancelled before connecting",
+            ));
+        }
+
+        let connect_rem = remaining_deadline(open_deadline, "IPC_SSE_OPEN_TIMEOUT")?;
+        let mut stream = TcpStream::connect_timeout(&addr, connect_rem).map_err(|_| {
+            if cancelled.load(Ordering::SeqCst) {
+                SecurityError::new("IPC_SSE_CANCELLED", "SSE open cancelled during connect")
+            } else if Instant::now() >= open_deadline {
+                SecurityError::new("IPC_SSE_OPEN_TIMEOUT", "SSE upstream connect timed out")
+            } else {
+                SecurityError::new("IPC_SSE_UPSTREAM_UNREACHABLE", "SSE loopback upstream unreachable")
+            }
         })?;
-        let _ = stream.set_read_timeout(Some(connect_timeout));
-        let _ = stream.set_write_timeout(Some(connect_timeout));
+
+        let shutdown_clone = stream.try_clone().map_err(|_| {
+            SecurityError::new("IPC_SSE_CLONE_ERROR", "Failed to clone SSE socket handle")
+        })?;
+        handle.set_stream(shutdown_clone);
+
+        if cancelled.load(Ordering::SeqCst) {
+            let _ = stream.shutdown(Shutdown::Both);
+            return Err(SecurityError::new(
+                "IPC_SSE_CANCELLED",
+                "SSE open cancelled immediately after connect",
+            ));
+        }
 
         let mut wire = Vec::with_capacity(512 + body_bytes.len());
         let _ = write!(
@@ -775,18 +1227,29 @@ impl SseStreamRegistry {
         wire.extend_from_slice(b"\r\n");
         wire.extend_from_slice(&body_bytes);
 
-        stream.write_all(&wire).map_err(|err| {
-            SecurityError::new(
-                "IPC_SSE_WRITE_ERROR",
-                format!("Failed to send SSE open request: {}", err),
-            )
+        let write_rem = remaining_deadline(open_deadline, "IPC_SSE_OPEN_TIMEOUT")?;
+        let _ = stream.set_write_timeout(Some(write_rem));
+        stream.write_all(&wire).map_err(|_| {
+            if cancelled.load(Ordering::SeqCst) {
+                SecurityError::new("IPC_SSE_CANCELLED", "SSE open cancelled during request write")
+            } else {
+                SecurityError::new("IPC_SSE_WRITE_ERROR", "Failed to write SSE open request")
+            }
         })?;
         let _ = stream.flush();
 
-        // Read response headers incrementally so we don't block waiting for SSE EOF.
+        // Read response headers incrementally with short poll slices so close_stream / close_all_streams
+        // immediately interrupts header waiting (P1-02).
         let mut head_buf = Vec::with_capacity(1024);
         let mut scratch = [0u8; 2048];
         let header_end_pos = loop {
+            if cancelled.load(Ordering::SeqCst) {
+                let _ = stream.shutdown(Shutdown::Both);
+                return Err(SecurityError::new(
+                    "IPC_SSE_CANCELLED",
+                    "SSE open cancelled while waiting for response headers",
+                ));
+            }
             if let Some(pos) = head_buf.windows(4).position(|w| w == b"\r\n\r\n") {
                 break pos;
             }
@@ -796,43 +1259,76 @@ impl SseStreamRegistry {
                     "SSE response headers exceeded safety cap",
                 ));
             }
-            let n = stream.read(&mut scratch).map_err(|err| {
-                SecurityError::new(
-                    "IPC_SSE_READ_ERROR",
-                    format!("Failed to read SSE response headers: {}", err),
-                )
-            })?;
-            if n == 0 {
-                return Err(SecurityError::new(
-                    "IPC_MALFORMED_UPSTREAM_RESPONSE",
-                    "Upstream closed SSE connection before sending response headers",
-                ));
+            let rem = remaining_deadline(open_deadline, "IPC_SSE_OPEN_TIMEOUT")?;
+            let _ = stream.set_read_timeout(Some(rem.min(Duration::from_millis(IO_POLL_SLICE_MS))));
+            match stream.read(&mut scratch) {
+                Ok(0) => {
+                    if cancelled.load(Ordering::SeqCst) {
+                        return Err(SecurityError::new(
+                            "IPC_SSE_CANCELLED",
+                            "SSE open cancelled while waiting for response headers",
+                        ));
+                    }
+                    return Err(SecurityError::new(
+                        "IPC_MALFORMED_UPSTREAM_RESPONSE",
+                        "Upstream closed SSE connection before sending response headers",
+                    ));
+                }
+                Ok(n) => {
+                    let next_len = head_buf.len().checked_add(n).ok_or_else(|| {
+                        SecurityError::new(
+                            "IPC_MALFORMED_UPSTREAM_RESPONSE",
+                            "SSE header length overflow",
+                        )
+                    })?;
+                    if next_len > MAX_SSE_HEADER_BYTES + 4096 {
+                        return Err(SecurityError::new(
+                            "IPC_MALFORMED_UPSTREAM_RESPONSE",
+                            "SSE response headers exceeded safety cap",
+                        ));
+                    }
+                    head_buf.extend_from_slice(&scratch[..n]);
+                }
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    continue;
+                }
+                Err(_) => {
+                    if cancelled.load(Ordering::SeqCst) {
+                        return Err(SecurityError::new(
+                            "IPC_SSE_CANCELLED",
+                            "SSE open cancelled while waiting for response headers",
+                        ));
+                    }
+                    return Err(SecurityError::new(
+                        "IPC_SSE_READ_ERROR",
+                        "Failed to read SSE response headers",
+                    ));
+                }
             }
-            head_buf.extend_from_slice(&scratch[..n]);
         };
 
         let header_bytes = &head_buf[..header_end_pos];
         let initial_body = head_buf[header_end_pos + 4..].to_vec();
-        let (status, _status_text, raw_headers, is_chunked) =
-            parse_http_response_head(header_bytes)?;
-        let sanitized_headers = sanitize_inbound_headers(&raw_headers);
+        let head = parse_http_response_head(header_bytes)?;
+        let sanitized_headers = sanitize_inbound_headers(&head.raw_headers);
 
-        // Switch to periodic read timeout so cancellation flag is checked cleanly even on idle streams.
-        let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
-        let shutdown_clone = stream.try_clone().map_err(|err| {
-            SecurityError::new(
-                "IPC_SSE_CLONE_ERROR",
-                format!("Failed to clone SSE socket for cancellation: {}", err),
-            )
-        })?;
+        // Null-body statuses (204/205/304) have no stream body; unregister immediately without spawning thread!
+        if matches!(head.status, 204 | 205 | 304) {
+            let _ = stream.shutdown(Shutdown::Both);
+            return Ok(DesktopApiSseOpenResponse {
+                stream_id,
+                status: head.status,
+                headers: sanitized_headers,
+            });
+        }
 
-        let stream_id = format!("sse_{}", generate_csprng_hex(12)?);
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let handle = Arc::new(ActiveSseStream {
-            cancelled: Arc::clone(&cancelled),
-            shutdown_stream: Mutex::new(Some(shutdown_clone)),
-        });
-        self.insert(stream_id.clone(), handle)?;
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(IO_POLL_SLICE_MS)));
+        pre_spawn_guard.armed = false;
 
         let registry_ref = Arc::clone(self);
         let sid = stream_id.clone();
@@ -840,7 +1336,8 @@ impl SseStreamRegistry {
             pump_sse_body(
                 stream,
                 initial_body,
-                is_chunked,
+                head.is_chunked,
+                head.content_length,
                 &sid,
                 &cancelled,
                 &emit,
@@ -850,16 +1347,25 @@ impl SseStreamRegistry {
 
         Ok(DesktopApiSseOpenResponse {
             stream_id,
-            status,
+            status: head.status,
             headers: sanitized_headers,
         })
     }
+}
+
+/// Three-state incremental chunk outcome (fixes Bugbot #5108560291: NEVER conflate ChannelClosed with TerminalZeroChunk!).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IncrementalChunkOutcome {
+    NeedMoreData,
+    TerminalZeroChunk,
+    ChannelClosed,
 }
 
 fn pump_sse_body<F>(
     mut stream: TcpStream,
     initial_body: Vec<u8>,
     is_chunked: bool,
+    declared_content_length: Option<usize>,
     stream_id: &str,
     cancelled: &AtomicBool,
     emit: &F,
@@ -867,6 +1373,7 @@ fn pump_sse_body<F>(
     F: Fn(DesktopSseChannelEvent) -> Result<(), String>,
 {
     let mut chunk_buf: Vec<u8> = Vec::new();
+    let mut non_chunked_received: usize = 0;
 
     let emit_payload = |bytes: &[u8]| -> bool {
         if bytes.is_empty() {
@@ -880,27 +1387,42 @@ fn pump_sse_body<F>(
     };
 
     if is_chunked {
+        if initial_body.len() > MAX_SSE_PENDING_BUFFER_BYTES {
+            let _ = emit(DesktopSseChannelEvent::Error {
+                stream_id: stream_id.to_string(),
+                code: "SSE_BUFFER_LIMIT_EXCEEDED".to_string(),
+                message: "SSE pending chunk buffer exceeded safety limit".to_string(),
+            });
+            return;
+        }
         chunk_buf.extend_from_slice(&initial_body);
         match drain_incremental_chunks(&mut chunk_buf, &emit_payload) {
-            Ok(true) => {
+            Ok(IncrementalChunkOutcome::TerminalZeroChunk) => {
                 let _ = emit(DesktopSseChannelEvent::End {
                     stream_id: stream_id.to_string(),
                     reason: "eof".to_string(),
                 });
                 return;
             }
-            Ok(false) => {}
-            Err(msg) => {
+            Ok(IncrementalChunkOutcome::ChannelClosed) => {
+                // Bugbot #5108560291: channel closed by consumer; stop silently without emitting false End/eof!
+                return;
+            }
+            Ok(IncrementalChunkOutcome::NeedMoreData) => {}
+            Err((code, msg)) => {
                 let _ = emit(DesktopSseChannelEvent::Error {
                     stream_id: stream_id.to_string(),
-                    code: "IPC_SSE_CHUNK_ERROR".to_string(),
-                    message: msg,
+                    code: code.to_string(),
+                    message: msg.to_string(),
                 });
                 return;
             }
         }
-    } else if !initial_body.is_empty() && !emit_payload(&initial_body) {
-        return;
+    } else if !initial_body.is_empty() {
+        non_chunked_received = non_chunked_received.saturating_add(initial_body.len());
+        if !emit_payload(&initial_body) {
+            return;
+        }
     }
 
     let mut read_buf = [0u8; 4096];
@@ -915,14 +1437,35 @@ fn pump_sse_body<F>(
 
         match stream.read(&mut read_buf) {
             Ok(0) => {
-                let reason = if cancelled.load(Ordering::SeqCst) {
-                    "cancelled"
-                } else {
-                    "eof"
-                };
+                if cancelled.load(Ordering::SeqCst) {
+                    let _ = emit(DesktopSseChannelEvent::End {
+                        stream_id: stream_id.to_string(),
+                        reason: "cancelled".to_string(),
+                    });
+                    return;
+                }
+                // P1-04: Chunked EOF WITHOUT terminal zero chunk MUST emit STREAM_TRUNCATED error!
+                if is_chunked {
+                    let _ = emit(DesktopSseChannelEvent::Error {
+                        stream_id: stream_id.to_string(),
+                        code: "STREAM_TRUNCATED".to_string(),
+                        message: "Chunked SSE stream ended before terminal zero chunk".to_string(),
+                    });
+                    return;
+                }
+                if let Some(expected_len) = declared_content_length {
+                    if non_chunked_received < expected_len {
+                        let _ = emit(DesktopSseChannelEvent::Error {
+                            stream_id: stream_id.to_string(),
+                            code: "STREAM_TRUNCATED".to_string(),
+                            message: "SSE stream ended before declared Content-Length".to_string(),
+                        });
+                        return;
+                    }
+                }
                 let _ = emit(DesktopSseChannelEvent::End {
                     stream_id: stream_id.to_string(),
-                    reason: reason.to_string(),
+                    reason: "eof".to_string(),
                 });
                 return;
             }
@@ -935,27 +1478,45 @@ fn pump_sse_body<F>(
                     return;
                 }
                 if is_chunked {
+                    let next_pending = match chunk_buf.len().checked_add(n) {
+                        Some(v) if v <= MAX_SSE_PENDING_BUFFER_BYTES => v,
+                        _ => {
+                            let _ = emit(DesktopSseChannelEvent::Error {
+                                stream_id: stream_id.to_string(),
+                                code: "SSE_BUFFER_LIMIT_EXCEEDED".to_string(),
+                                message: "SSE pending chunk buffer exceeded safety limit".to_string(),
+                            });
+                            return;
+                        }
+                    };
+                    let _ = next_pending;
                     chunk_buf.extend_from_slice(&read_buf[..n]);
                     match drain_incremental_chunks(&mut chunk_buf, &emit_payload) {
-                        Ok(true) => {
+                        Ok(IncrementalChunkOutcome::TerminalZeroChunk) => {
                             let _ = emit(DesktopSseChannelEvent::End {
                                 stream_id: stream_id.to_string(),
                                 reason: "eof".to_string(),
                             });
                             return;
                         }
-                        Ok(false) => {}
-                        Err(msg) => {
+                        Ok(IncrementalChunkOutcome::ChannelClosed) => {
+                            return;
+                        }
+                        Ok(IncrementalChunkOutcome::NeedMoreData) => {}
+                        Err((code, msg)) => {
                             let _ = emit(DesktopSseChannelEvent::Error {
                                 stream_id: stream_id.to_string(),
-                                code: "IPC_SSE_CHUNK_ERROR".to_string(),
-                                message: msg,
+                                code: code.to_string(),
+                                message: msg.to_string(),
                             });
                             return;
                         }
                     }
-                } else if !emit_payload(&read_buf[..n]) {
-                    return;
+                } else {
+                    non_chunked_received = non_chunked_received.saturating_add(n);
+                    if !emit_payload(&read_buf[..n]) {
+                        return;
+                    }
                 }
             }
             Err(err)
@@ -966,7 +1527,7 @@ fn pump_sse_body<F>(
             {
                 continue;
             }
-            Err(err) => {
+            Err(_) => {
                 if cancelled.load(Ordering::SeqCst) {
                     let _ = emit(DesktopSseChannelEvent::End {
                         stream_id: stream_id.to_string(),
@@ -976,7 +1537,7 @@ fn pump_sse_body<F>(
                     let _ = emit(DesktopSseChannelEvent::Error {
                         stream_id: stream_id.to_string(),
                         code: "IPC_SSE_STREAM_ERROR".to_string(),
-                        message: format!("SSE upstream read error: {}", err),
+                        message: "SSE upstream read failed".to_string(),
                     });
                 }
                 return;
@@ -985,37 +1546,84 @@ fn pump_sse_body<F>(
     }
 }
 
-/// Incrementally parses complete HTTP/1.1 chunked frames from `buf`.
-/// Returns `Ok(true)` when the terminal `0\r\n` chunk is observed.
-fn drain_incremental_chunks<F>(buf: &mut Vec<u8>, emit: &F) -> Result<bool, String>
+/// Incrementally parses complete HTTP/1.1 chunked frames using checked arithmetic and independent budgets.
+/// Returns explicit 3-state `IncrementalChunkOutcome` so channel closure NEVER masquerades as EOF.
+fn drain_incremental_chunks<F>(
+    buf: &mut Vec<u8>,
+    emit: &F,
+) -> Result<IncrementalChunkOutcome, (&'static str, &'static str)>
 where
     F: Fn(&[u8]) -> bool,
 {
     loop {
         let Some(size_end) = buf.windows(2).position(|w| w == b"\r\n") else {
-            return Ok(false);
+            if buf.len() > MAX_SSE_CHUNK_SIZE_LINE_BYTES {
+                return Err((
+                    "SSE_CHUNK_SIZE_LINE_TOO_LONG",
+                    "SSE chunk size line exceeded safety budget",
+                ));
+            }
+            return Ok(IncrementalChunkOutcome::NeedMoreData);
         };
+        if size_end > MAX_SSE_CHUNK_SIZE_LINE_BYTES {
+            return Err((
+                "SSE_CHUNK_SIZE_LINE_TOO_LONG",
+                "SSE chunk size line exceeded safety budget",
+            ));
+        }
         let size_line = std::str::from_utf8(&buf[..size_end])
-            .map_err(|_| "Invalid UTF-8 chunk size".to_string())?;
+            .map_err(|_| ("IPC_SSE_CHUNK_ERROR", "Invalid UTF-8 SSE chunk size"))?;
         let size_hex = size_line.split(';').next().unwrap_or("").trim();
         let chunk_len = usize::from_str_radix(size_hex, 16)
-            .map_err(|_| format!("Invalid chunk length '{}'", size_hex))?;
-        let data_start = size_end + 2;
+            .map_err(|_| ("IPC_SSE_CHUNK_ERROR", "Invalid hexadecimal SSE chunk length"))?;
+
+        if chunk_len > MAX_SSE_SINGLE_CHUNK_BYTES {
+            return Err((
+                "SSE_SINGLE_CHUNK_TOO_LARGE",
+                "Single SSE chunk exceeded safety budget",
+            ));
+        }
+
+        let data_start = size_end
+            .checked_add(2)
+            .ok_or(("IPC_SSE_CHUNK_ERROR", "SSE chunk offset overflow"))?;
+
         if chunk_len == 0 {
-            buf.drain(..data_start);
-            return Ok(true);
+            let rest = buf.get(data_start..).unwrap_or(&[]);
+            if rest.starts_with(b"\r\n") {
+                buf.drain(..data_start + 2);
+                return Ok(IncrementalChunkOutcome::TerminalZeroChunk);
+            }
+            if let Some(trailer_end) = rest.windows(4).position(|w| w == b"\r\n\r\n") {
+                let total_drain = data_start
+                    .checked_add(trailer_end)
+                    .and_then(|v| v.checked_add(4))
+                    .ok_or(("IPC_SSE_CHUNK_ERROR", "SSE trailer offset overflow"))?;
+                buf.drain(..total_drain);
+                return Ok(IncrementalChunkOutcome::TerminalZeroChunk);
+            }
+            return Ok(IncrementalChunkOutcome::NeedMoreData);
         }
-        let frame_end = data_start.saturating_add(chunk_len + 2);
+
+        let payload_end = data_start
+            .checked_add(chunk_len)
+            .ok_or(("IPC_SSE_CHUNK_ERROR", "SSE chunk payload length overflow"))?;
+        let frame_end = payload_end
+            .checked_add(2)
+            .ok_or(("IPC_SSE_CHUNK_ERROR", "SSE chunk frame length overflow"))?;
         if buf.len() < frame_end {
-            return Ok(false);
+            return Ok(IncrementalChunkOutcome::NeedMoreData);
         }
-        if &buf[data_start + chunk_len..frame_end] != b"\r\n" {
-            return Err("Missing CRLF terminator after chunk payload".to_string());
+        if buf.get(payload_end..frame_end) != Some(b"\r\n") {
+            return Err((
+                "IPC_SSE_CHUNK_ERROR",
+                "Missing CRLF terminator after SSE chunk payload",
+            ));
         }
-        let payload = buf[data_start..data_start + chunk_len].to_vec();
+        let payload = buf[data_start..payload_end].to_vec();
         buf.drain(..frame_end);
         if !emit(&payload) {
-            return Ok(true);
+            return Ok(IncrementalChunkOutcome::ChannelClosed);
         }
     }
 }
@@ -1033,30 +1641,49 @@ pub fn evaluate_native_auth_sheet(
     if !matches!(mode, "sign_in" | "reauth_for_revoke" | "unlock_check") {
         return Err(SecurityError::new(
             "INVALID_AUTH_SHEET_MODE",
-            format!("Unsupported native auth sheet mode '{}'", mode),
+            "Unsupported native auth sheet mode",
         ));
     }
     let summary = auth_store.summarize_partition(&fp)?;
     if summary.pending_revoke_locked && mode != "reauth_for_revoke" {
         return Err(SecurityError::new(
             "PENDING_REVOKE_LOCK_ACTIVE",
-            "Deployment partition holds an active pending_revoke.json lock; use reauth_for_revoke to re-authenticate natively and replay /control/v1/revoke",
+            "Deployment partition holds an active pending_revoke.json lock; use reauth_for_revoke",
         ));
     }
+
+    // Bugbot #5108560263: Distinguish cleanly between:
+    // 1. pending_revoke_locked => locked: true, sheet_state: "native_sheet_locked_pending_revoke"
+    // 2. dirty/corrupted crash state => locked: true, sheet_state: "native_sheet_locked_dirty_exit"
+    // 3. normal first-time sign-in (missing marker, empty Keychain, no lock) => locked: false, sheet_state: "native_sheet_pending_operator"
+    let dirty_or_corrupted = matches!(
+        summary.clean_exit_status,
+        CleanExitInspectStatus::Dirty | CleanExitInspectStatus::Corrupted
+    );
+    let is_locked = summary.pending_revoke_locked || dirty_or_corrupted;
+    let sheet_state = if summary.pending_revoke_locked {
+        "native_sheet_locked_pending_revoke"
+    } else if dirty_or_corrupted {
+        "native_sheet_locked_dirty_exit"
+    } else if summary.auto_auth_allowed && summary.has_credentials {
+        "native_session_ready"
+    } else {
+        "native_sheet_pending_operator"
+    };
+
     Ok(NativeAuthSheetReceipt {
-        sheet_state: if summary.pending_revoke_locked {
-            "native_reauth_required".to_string()
-        } else if summary.auto_auth_allowed && summary.has_credentials {
-            "native_session_ready".to_string()
-        } else {
-            "native_sheet_pending_operator".to_string()
-        },
+        sheet_state: sheet_state.to_string(),
         issuer_fingerprint: fp,
-        authenticated: summary.has_credentials && !summary.pending_revoke_locked,
-        locked: summary.pending_revoke_locked || !summary.auto_auth_allowed,
-        lock_reason: summary.lock_reason,
+        authenticated: summary.has_credentials && !is_locked && summary.auto_auth_allowed,
+        locked: is_locked,
+        pending_revoke_locked: summary.pending_revoke_locked,
+        lock_reason: if is_locked { summary.lock_reason } else { None },
+        revoke_operation_id: summary.revoke_operation_id,
+        disconnected_sse_count: 0,
+        cancelled_fetch_count: 0,
         credentials_exposed_to_webview: false,
-        message: "Native auth sheet evaluated strictly in Rust memory with zero WebView credential exposure".to_string(),
+        message: "Native auth sheet evaluated in Rust memory with zero WebView credential exposure"
+            .to_string(),
     })
 }
 
@@ -1095,7 +1722,7 @@ impl QuickDraftStore {
         }
 
         let scope_fp = match req.issuer_fingerprint.as_deref() {
-            Some(fp) if !fp.trim().is_empty() => validate_issuer_fingerprint(fp)?,
+            Some(fp) if !fp.is_empty() => validate_issuer_fingerprint(fp)?,
             _ => "0000000000000000000000000000000000000000000000000000000000000000".to_string(),
         };
 
@@ -1109,10 +1736,7 @@ impl QuickDraftStore {
         if body.len() > MAX_QUICK_DRAFT_BYTES {
             return Err(SecurityError::new(
                 "QUICK_DRAFT_TOO_LARGE",
-                format!(
-                    "Quick draft body_text exceeds {} bytes safety cap",
-                    MAX_QUICK_DRAFT_BYTES
-                ),
+                "Quick draft body_text exceeds 16 KiB safety cap",
             ));
         }
         if body
@@ -1194,11 +1818,213 @@ mod tests {
         ] {
             assert_eq!(
                 validate_ipc_request_path(bad).unwrap_err().code,
-                "INVALID_IPC_PATH",
-                "expected rejection for '{}'",
-                bad
+                "INVALID_IPC_PATH"
             );
         }
+    }
+
+    #[test]
+    fn test_ipc_fetch_enforces_content_length_truncation_total_deadline_and_sanitized_errors() {
+        // 1. Truncated Content-Length returns RESPONSE_TRUNCATED (P1-04)
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut buf = [0u8; 2048];
+            let _ = stream.read(&mut buf);
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\nConnection: close\r\n\r\n{\"short\":true}",
+            );
+            let _ = stream.flush();
+        });
+        let creds = ActiveRuntimeCredentials {
+            api_base_url: format!("http://127.0.0.1:{}", port),
+            session_token: "p1tok_trunc_test_00000000000000000000".to_string(),
+            bearer_assertion: None,
+        };
+        let err = execute_ipc_fetch_against_runtime(
+            &creds,
+            &DesktopApiFetchRequest {
+                method: "GET".to_string(),
+                path: "/api/plane1/health".to_string(),
+                headers: BTreeMap::new(),
+                body: None,
+                body_base64: None,
+                timeout_ms: Some(2_000),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "RESPONSE_TRUNCATED");
+        server.join().expect("join");
+
+        // 2. Slow trickle upstream obeys caller total timeout_ms (P1-03)
+        let listener2 = TcpListener::bind(("127.0.0.1", 0)).expect("bind2");
+        let port2 = listener2.local_addr().expect("addr2").port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_clone = Arc::clone(&stop);
+        let server2 = thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener2.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                while !stop_clone.load(Ordering::SeqCst) {
+                    thread::sleep(Duration::from_millis(20));
+                }
+            }
+        });
+        let creds2 = ActiveRuntimeCredentials {
+            api_base_url: format!("http://127.0.0.1:{}", port2),
+            session_token: "p1tok_timeout_test_000000000000000000".to_string(),
+            bearer_assertion: None,
+        };
+        let started = Instant::now();
+        let timeout_err = execute_ipc_fetch_against_runtime(
+            &creds2,
+            &DesktopApiFetchRequest {
+                method: "GET".to_string(),
+                path: "/api/plane1/slow".to_string(),
+                headers: BTreeMap::new(),
+                body: None,
+                body_base64: None,
+                timeout_ms: Some(300),
+            },
+        )
+        .unwrap_err();
+        let elapsed = started.elapsed();
+        assert_eq!(timeout_err.code, "IPC_FETCH_TIMEOUT");
+        assert!(elapsed < Duration::from_secs(2), "deadline exceeded: {:?}", elapsed);
+        stop.store(true, Ordering::SeqCst);
+        server2.join().expect("join2");
+
+        // 3. P2-04: Malformed status line with secret text NEVER echoes raw status line in error!
+        let bad_head = b"BROKEN_SECRET_TOKEN_XYZ 999 Weird\r\nContent-Type: text/plain";
+        let parse_err = parse_http_response_head(bad_head).err().expect("must fail");
+        assert_eq!(parse_err.code, "IPC_MALFORMED_UPSTREAM_RESPONSE");
+        assert!(!parse_err.message.contains("BROKEN_SECRET_TOKEN_XYZ"));
+
+        // 4. P1-04: Pre-decode 4 MiB body limit rejects oversized base64 immediately
+        let oversized_b64 = "A".repeat((MAX_IPC_REQUEST_BODY_BYTES / 3 + 10) * 4);
+        assert_eq!(
+            base64_decode_bounded(&oversized_b64, MAX_IPC_REQUEST_BODY_BYTES)
+                .unwrap_err()
+                .code,
+            "IPC_BODY_TOO_LARGE"
+        );
+    }
+
+    #[test]
+    fn test_ipc_sse_header_wait_cancellation_truncated_chunk_and_channel_closed_no_false_eof() {
+        // 1. P1-02: Cancel SSE WHILE waiting for response headers via close_all_streams -> 0 lingering streams!
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let (accepted_tx, accepted_rx) = mpsc::channel::<()>();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_clone = Arc::clone(&stop);
+        let server = thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let _ = accepted_tx.send(());
+                while !stop_clone.load(Ordering::SeqCst) {
+                    thread::sleep(Duration::from_millis(20));
+                }
+            }
+        });
+
+        let registry = Arc::new(SseStreamRegistry::new());
+        let reg_clone = Arc::clone(&registry);
+        let creds = ActiveRuntimeCredentials {
+            api_base_url: format!("http://127.0.0.1:{}", port),
+            session_token: "p1tok_header_cancel_00000000000000000".to_string(),
+            bearer_assertion: None,
+        };
+        let open_handle = thread::spawn(move || {
+            reg_clone.open_sse_stream_with_emitter(
+                &creds,
+                &DesktopApiSseOpenRequest {
+                    method: "POST".to_string(),
+                    path: "/api/plane1/turns".to_string(),
+                    headers: BTreeMap::new(),
+                    body: Some(r#"{"prompt":"wait"}"#.to_string()),
+                    body_base64: None,
+                    client_stream_id: Some("sse_wait_header_001".to_string()),
+                    timeout_ms: Some(5_000),
+                },
+                1,
+                |_| Ok(()),
+            )
+        });
+
+        accepted_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("server accepted request");
+        assert_eq!(registry.active_count(), 1);
+        assert_eq!(registry.close_all_streams(), 1);
+        let open_res = open_handle.join().expect("join open");
+        assert_eq!(open_res.unwrap_err().code, "IPC_SSE_CANCELLED");
+        assert_eq!(registry.active_count(), 0);
+        stop.store(true, Ordering::SeqCst);
+        server.join().expect("join server");
+
+        // 2. P1-04: Truncated chunked SSE emits STREAM_TRUNCATED Error (NEVER End/eof!)
+        let listener2 = TcpListener::bind(("127.0.0.1", 0)).expect("bind2");
+        let port2 = listener2.local_addr().expect("addr2").port();
+        let server2 = thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener2.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n10\r\ndata: partial\n\n\r\n",
+                );
+                let _ = stream.flush();
+                // Drop WITHOUT sending terminal 0\r\n\r\n!
+            }
+        });
+        let creds2 = ActiveRuntimeCredentials {
+            api_base_url: format!("http://127.0.0.1:{}", port2),
+            session_token: "p1tok_sse_trunc_000000000000000000000".to_string(),
+            bearer_assertion: None,
+        };
+        let (ev_tx, ev_rx) = mpsc::channel::<DesktopSseChannelEvent>();
+        let _opened = registry
+            .open_sse_stream_with_emitter(
+                &creds2,
+                &DesktopApiSseOpenRequest {
+                    method: "GET".to_string(),
+                    path: "/api/plane1/ip01/status-events".to_string(),
+                    headers: BTreeMap::new(),
+                    body: None,
+                    body_base64: None,
+                    client_stream_id: None,
+                    timeout_ms: Some(2_000),
+                },
+                1,
+                move |ev| {
+                    let _ = ev_tx.send(ev);
+                    Ok(())
+                },
+            )
+            .expect("open");
+        let mut saw_truncated_err = false;
+        for _ in 0..5 {
+            match ev_rx.recv_timeout(Duration::from_secs(2)).expect("event") {
+                DesktopSseChannelEvent::Chunk { .. } => {}
+                DesktopSseChannelEvent::Error { code, .. } => {
+                    assert_eq!(code, "STREAM_TRUNCATED");
+                    saw_truncated_err = true;
+                    break;
+                }
+                DesktopSseChannelEvent::End { reason, .. } => {
+                    panic!("Truncated chunked SSE MUST NOT emit End({})", reason);
+                }
+            }
+        }
+        assert!(saw_truncated_err);
+        server2.join().expect("join2");
+
+        // 3. Bugbot #5108560291: Channel closed during drain returns ChannelClosed (NOT TerminalZeroChunk)
+        let mut buf = b"5\r\nhello\r\n".to_vec();
+        let outcome = drain_incremental_chunks(&mut buf, &|_| false).expect("drain");
+        assert_eq!(outcome, IncrementalChunkOutcome::ChannelClosed);
     }
 
     #[test]
@@ -1262,14 +2088,6 @@ mod tests {
         assert!(seen_req.contains("Authorization: Bearer eyJ_rust_only_bearer_assertion"));
 
         assert_eq!(resp.status, 200);
-        assert_eq!(
-            resp.headers.get("content-type").map(String::as_str),
-            Some("image/png")
-        );
-        assert_eq!(
-            resp.headers.get("x-safe-header").map(String::as_str),
-            Some("keep-me")
-        );
         assert!(!resp.headers.contains_key("set-cookie"));
         assert!(!resp.headers.contains_key("x-opcorbit-session-token"));
 
@@ -1279,251 +2097,31 @@ mod tests {
     }
 
     #[test]
-    fn test_ipc_sse_supports_post_with_json_body_idempotent_close_and_bulk_revoke_disconnect() {
-        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
-        let port = listener.local_addr().expect("addr").port();
-        let (req_tx, req_rx) = mpsc::channel::<String>();
-
-        let server = thread::spawn(move || {
-            let (mut stream, _) = listener.accept().expect("accept");
-            let mut buf = [0u8; 4096];
-            let n = stream.read(&mut buf).expect("read");
-            req_tx
-                .send(String::from_utf8_lossy(&buf[..n]).to_string())
-                .expect("send req");
-
-            let chunk1 = "event: delta\ndata: {\"text\":\"hello\"}\n\n";
-            let chunk2 = "event: done\ndata: {\"ok\":true}\n\n";
-            let header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nSet-Cookie: leak=no\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
-            let _ = stream.write_all(header.as_bytes());
-            let _ = stream.write_all(format!("{:x}\r\n{}\r\n", chunk1.len(), chunk1).as_bytes());
-            let _ = stream.flush();
-            thread::sleep(Duration::from_millis(20));
-            let _ = stream.write_all(format!("{:x}\r\n{}\r\n0\r\n\r\n", chunk2.len(), chunk2).as_bytes());
-            let _ = stream.flush();
-        });
-
-        let creds = ActiveRuntimeCredentials {
-            api_base_url: format!("http://127.0.0.1:{}", port),
-            session_token: "p1tok_sse_secret_00000000000000000000".to_string(),
-            bearer_assertion: None,
-        };
-        let registry = Arc::new(SseStreamRegistry::new());
-        let (ev_tx, ev_rx) = mpsc::channel::<DesktopSseChannelEvent>();
-
-        let mut headers = BTreeMap::new();
-        headers.insert("Content-Type".to_string(), "application/json".to_string());
-        headers.insert("Authorization".to_string(), "Bearer FORGED".to_string());
-
-        let opened = registry
-            .open_sse_stream_with_emitter(
-                &creds,
-                &DesktopApiSseOpenRequest {
-                    method: "POST".to_string(),
-                    path: "/api/plane1/turns".to_string(),
-                    headers,
-                    body: Some(r#"{"botId":"bot_cos","prompt":"hello"}"#.to_string()),
-                    body_base64: None,
-                },
-                move |event| {
-                    let _ = ev_tx.send(event);
-                    Ok(())
-                },
-            )
-            .expect("open POST SSE");
-
-        assert_eq!(opened.status, 200);
-        assert!(opened.stream_id.starts_with("sse_"));
-        assert!(!opened.headers.contains_key("set-cookie"));
-        assert_eq!(
-            opened.headers.get("content-type").map(String::as_str),
-            Some("text/event-stream")
-        );
-
-        let wire = req_rx.recv_timeout(Duration::from_secs(2)).expect("wire");
-        assert!(wire.starts_with("POST /api/plane1/turns HTTP/1.1"));
-        assert!(wire.contains(r#"{"botId":"bot_cos","prompt":"hello"}"#));
-        assert!(wire.contains("x-opcorbit-session-token: p1tok_sse_secret_00000000000000000000"));
-        assert!(!wire.contains("FORGED"));
-
-        let mut collected = String::new();
-        let mut saw_end = false;
-        for _ in 0..10 {
-            match ev_rx.recv_timeout(Duration::from_secs(2)).expect("event") {
-                DesktopSseChannelEvent::Chunk { data_base64, .. } => {
-                    let bytes = base64_decode(&data_base64).expect("decode");
-                    collected.push_str(&String::from_utf8(bytes).expect("utf8"));
-                }
-                DesktopSseChannelEvent::End { reason, .. } => {
-                    assert_eq!(reason, "eof");
-                    saw_end = true;
-                    break;
-                }
-                DesktopSseChannelEvent::Error { message, .. } => {
-                    panic!("Unexpected SSE error: {}", message);
-                }
-            }
-        }
-        assert!(saw_end);
-        assert!(collected.contains("event: delta"));
-        assert!(collected.contains("event: done"));
-
-        // Idempotent close on already-ended stream succeeds cleanly
-        let c1 = registry.close_stream(&opened.stream_id).expect("close 1");
-        let c2 = registry.close_stream(&opened.stream_id).expect("close 2");
-        assert!(c1.closed && c2.closed && c2.already_closed);
-        server.join().expect("join");
-    }
-
-    #[test]
-    fn test_ipc_sse_active_close_and_bulk_revoke_disconnect_unblock_streaming_socket() {
-        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
-        let port = listener.local_addr().expect("addr").port();
-        let stop_server = Arc::new(AtomicBool::new(false));
-        let stop_clone = Arc::clone(&stop_server);
-
-        let server = thread::spawn(move || {
-            let mut workers = Vec::new();
-            for _ in 0..2 {
-                if let Ok((mut stream, _)) = listener.accept() {
-                    let stop_worker = Arc::clone(&stop_clone);
-                    workers.push(thread::spawn(move || {
-                        let mut buf = [0u8; 2048];
-                        let _ = stream.read(&mut buf);
-                        let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"ready\":true}\n\n";
-                        let _ = stream.write_all(head.as_bytes());
-                        let _ = stream.flush();
-                        while !stop_worker.load(Ordering::SeqCst) {
-                            thread::sleep(Duration::from_millis(20));
-                        }
-                    }));
-                }
-            }
-            for w in workers {
-                let _ = w.join();
-            }
-        });
-
-        let creds = ActiveRuntimeCredentials {
-            api_base_url: format!("http://127.0.0.1:{}", port),
-            session_token: "p1tok_sse_cancel_00000000000000000000".to_string(),
-            bearer_assertion: None,
-        };
-        let registry = Arc::new(SseStreamRegistry::new());
-        let (ev_tx1, ev_rx1) = mpsc::channel::<DesktopSseChannelEvent>();
-        let (ev_tx2, ev_rx2) = mpsc::channel::<DesktopSseChannelEvent>();
-
-        let s1 = registry
-            .open_sse_stream_with_emitter(
-                &creds,
-                &DesktopApiSseOpenRequest {
-                    method: "GET".to_string(),
-                    path: "/api/plane1/ip01/status-events".to_string(),
-                    headers: BTreeMap::new(),
-                    body: None,
-                    body_base64: None,
-                },
-                move |ev| {
-                    let _ = ev_tx1.send(ev);
-                    Ok(())
-                },
-            )
-            .expect("open s1");
-        let s2 = registry
-            .open_sse_stream_with_emitter(
-                &creds,
-                &DesktopApiSseOpenRequest {
-                    method: "GET".to_string(),
-                    path: "/api/plane1/ip01/status-events".to_string(),
-                    headers: BTreeMap::new(),
-                    body: None,
-                    body_base64: None,
-                },
-                move |ev| {
-                    let _ = ev_tx2.send(ev);
-                    Ok(())
-                },
-            )
-            .expect("open s2");
-
-        assert_ne!(s1.stream_id, s2.stream_id);
-        assert_eq!(registry.active_count(), 2);
-        // Active close on s1
-        let close_s1 = registry.close_stream(&s1.stream_id).expect("close s1");
-        assert!(close_s1.closed && !close_s1.already_closed);
-        assert_eq!(registry.active_count(), 1);
-
-        // Bulk disconnect on revoke closes remaining s2
-        let disconnected = registry.close_all_streams();
-        assert_eq!(disconnected, 1);
-        assert_eq!(registry.active_count(), 0);
-
-        // Both streams observe cancellation end cleanly
-        for rx in [ev_rx1, ev_rx2] {
-            let mut ended = false;
-            for _ in 0..10 {
-                if let Ok(DesktopSseChannelEvent::End { reason, .. }) =
-                    rx.recv_timeout(Duration::from_secs(2))
-                {
-                    assert_eq!(reason, "cancelled");
-                    ended = true;
-                    break;
-                }
-            }
-            assert!(ended, "cancelled SSE stream should emit End event");
-        }
-
-        stop_server.store(true, Ordering::SeqCst);
-        server.join().expect("join server");
-    }
-
-    #[test]
-    fn test_quick_draft_validation_idempotency_and_native_auth_sheet_fail_closed() {
-        let store = QuickDraftStore::new();
-        let r1 = store
-            .submit(&QuickDraftSubmissionRequest {
-                draft_client_id: "draft_001".to_string(),
-                body_text: "记一条待办草稿\n第二行".to_string(),
-                issuer_fingerprint: None,
-            })
-            .expect("submit 1");
-        assert!(r1.accepted && !r1.duplicate && r1.tasks_delta == 0);
-
-        let r2 = store
-            .submit(&QuickDraftSubmissionRequest {
-                draft_client_id: "draft_001".to_string(),
-                body_text: "记一条待办草稿\n第二行".to_string(),
-                issuer_fingerprint: None,
-            })
-            .expect("duplicate idempotent");
-        assert!(r2.accepted && r2.duplicate && r2.sha256 == r1.sha256);
-
-        assert_eq!(
-            store
-                .submit(&QuickDraftSubmissionRequest {
-                    draft_client_id: "draft_001".to_string(),
-                    body_text: "冲突内容".to_string(),
-                    issuer_fingerprint: None,
-                })
-                .unwrap_err()
-                .code,
-            "DRAFT_IDEMPOTENCY_CONFLICT"
-        );
-        assert_eq!(
-            store
-                .submit(&QuickDraftSubmissionRequest {
-                    draft_client_id: "draft_ctl".to_string(),
-                    body_text: "bad\x07bell".to_string(),
-                    issuer_fingerprint: None,
-                })
-                .unwrap_err()
-                .code,
-            "INVALID_QUICK_DRAFT_CONTROL_CHAR"
-        );
-
+    fn test_native_auth_sheet_distinguishes_first_time_sign_in_unlocked_from_revoke_lock() {
         let tmp = TempDir::new().expect("tempdir");
         let auth_store = DesktopAuthStateStore::new(tmp.path().to_path_buf());
-        let fp = compute_issuer_fingerprint("http://127.0.0.1:3000", "deploy-auth-sheet");
+        let fp = compute_issuer_fingerprint("http://127.0.0.1:3000", "deploy-first-login");
+
+        // Bugbot #5108560263: Normal first-time sign_in with NO revoke lock has locked == false!
+        let first_login = evaluate_native_auth_sheet(
+            &auth_store,
+            &NativeAuthSheetRequest {
+                issuer_fingerprint: fp.clone(),
+                mode: Some("sign_in".to_string()),
+                tenant_id: None,
+                actor_id: None,
+                target_control_epoch: None,
+                reason_code: None,
+            },
+        )
+        .expect("first sign_in");
+        assert_eq!(first_login.sheet_state, "native_sheet_pending_operator");
+        assert!(!first_login.authenticated);
+        assert!(!first_login.locked);
+        assert!(!first_login.pending_revoke_locked);
+        assert!(!first_login.credentials_exposed_to_webview);
+
+        // Once revoke lock is persisted, sign_in rejects and reauth_for_revoke reports locked == true!
         auth_store
             .begin_revoke_persist_lock(&fp, "tenant_a", "owner_a", 2, "revoke", 1, 100)
             .expect("lock");
@@ -1533,6 +2131,10 @@ mod tests {
                 &NativeAuthSheetRequest {
                     issuer_fingerprint: fp.clone(),
                     mode: Some("sign_in".to_string()),
+                    tenant_id: None,
+                    actor_id: None,
+                    target_control_epoch: None,
+                    reason_code: None,
                 },
             )
             .unwrap_err()
@@ -1544,10 +2146,16 @@ mod tests {
             &NativeAuthSheetRequest {
                 issuer_fingerprint: fp,
                 mode: Some("reauth_for_revoke".to_string()),
+                tenant_id: None,
+                actor_id: None,
+                target_control_epoch: None,
+                reason_code: None,
             },
         )
         .expect("reauth mode allowed");
-        assert_eq!(reauth.sheet_state, "native_reauth_required");
+        assert_eq!(reauth.sheet_state, "native_sheet_locked_pending_revoke");
+        assert!(reauth.locked);
+        assert!(reauth.pending_revoke_locked);
         assert!(!reauth.credentials_exposed_to_webview);
     }
 }

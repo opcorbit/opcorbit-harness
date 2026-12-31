@@ -687,4 +687,27 @@ describe('R0-04b & Item 102 C5/C6: Persistent BYOS top bar, narrow-window re-log
     expect(html).not.toContain('AssistantPane');
     expect(html).not.toContain('合成试点项目甲');
   });
+
+  it('P0-01 & P1-01: under Tauri runtime, unauthenticated cold start mounts 0 cockpit business shells and exposes 0 plaintext password inputs', () => {
+    const previousWindow = (globalThis as Record<string, unknown>).window;
+    try {
+      (globalThis as Record<string, unknown>).window = {
+        location: { origin: 'tauri://localhost', hash: '' },
+        __TAURI_INTERNALS__: {
+          invoke: async () => null,
+        },
+      };
+      const html = renderToStaticMarkup(createElement(App));
+      expect(html).toContain('data-testid="desktop-plane1-offline-state"');
+      expect(html).not.toContain('data-testid="plane1-cockpit-shell"');
+      expect(html).not.toContain('type="password"');
+      expect(html).toContain('Tauri 2 原生宿主');
+    } finally {
+      if (previousWindow === undefined) {
+        delete (globalThis as Record<string, unknown>).window;
+      } else {
+        (globalThis as Record<string, unknown>).window = previousWindow;
+      }
+    }
+  });
 });

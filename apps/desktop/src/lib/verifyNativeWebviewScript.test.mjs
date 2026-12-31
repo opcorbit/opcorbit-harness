@@ -2,6 +2,8 @@ import { describe, expect, it } from 'vitest';
 import {
   FAIL_CLOSED_POST_PROBE_WINDOW_MS,
   evaluateFailClosedScenario,
+  evaluateHydrateAllProgress,
+  evaluateReadyIpcScenario,
   observeFailClosedPostProbeWindow,
 } from '../../scripts/verify-native-tauri-webview.mjs';
 
@@ -214,5 +216,60 @@ describe('verify-native-tauri-webview.mjs fail-closed post-probe quiet window ga
     expect(observation.quietWindowCompleted).toBe(false);
     expect(observation.observedQuietMs).toBeLessThan(FAIL_CLOSED_POST_PROBE_WINDOW_MS);
     expect(verdict.passed).toBe(false);
+  });
+
+  it('P1-09: accepts C3 native Rust IPC 7/7 hydration with origin=null and 0 direct WebView HTTP requests, and rejects direct WebView Origin requests', () => {
+    const allSevenPaths = [
+      '/api/plane1/health',
+      '/api/plane1/bots',
+      '/api/plane1/worktrees',
+      '/api/plane1/quota',
+      '/api/plane1/decisions',
+      '/api/plane1/messages',
+      '/api/plane1/browser-ops/cockpit-browser-main/preview',
+    ];
+    const nativeObserved = allSevenPaths.map((pathname) => ({
+      method: 'GET',
+      url: pathname,
+      pathname,
+      origin: null,
+      tokenMatched: true,
+      leakedSecret: false,
+      responseStatus: 200,
+    }));
+
+    const progress = evaluateHydrateAllProgress(nativeObserved);
+    expect(progress.allCompleted).toBe(true);
+    expect(progress.missing).toEqual([]);
+
+    const readyVerdict = evaluateReadyIpcScenario({
+      name: 'native_webview_ready_ipc_hydration',
+      port: 61996,
+      observed: nativeObserved,
+    });
+    expect(readyVerdict.passed).toBe(true);
+    expect(readyVerdict.directWebviewRequestCount).toBe(0);
+    expect(readyVerdict.nativeIpcRequestCount).toBe(7);
+
+    // Any direct WebView HTTP request (origin !== null) MUST FAIL C3 zero-direct-WebView invariant!
+    const withDirectWebviewLeak = [
+      ...nativeObserved,
+      {
+        method: 'GET',
+        url: '/api/plane1/bots',
+        pathname: '/api/plane1/bots',
+        origin: 'tauri://localhost',
+        tokenMatched: true,
+        leakedSecret: false,
+        responseStatus: 200,
+      },
+    ];
+    const failedVerdict = evaluateReadyIpcScenario({
+      name: 'native_webview_ready_ipc_hydration',
+      port: 61996,
+      observed: withDirectWebviewLeak,
+    });
+    expect(failedVerdict.passed).toBe(false);
+    expect(failedVerdict.directWebviewRequestCount).toBe(1);
   });
 });

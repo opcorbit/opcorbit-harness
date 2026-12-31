@@ -129,15 +129,48 @@ impl Plane1RuntimeManager {
         Ok(())
     }
 
+    /// Returns sanitized view for a started runtime ONLY when paired with explicit host auth state.
+    /// Never implies `authenticated = true` on runtime reachability alone!
     pub fn ensure_started(&self, data_dir: &Path) -> Result<SanitizedSessionView, SecurityError> {
-        self.ensure_started_with_auth_summary(data_dir, None)
+        self.ensure_started_with_auth_summary(data_dir, None, false, 0)
     }
 
     pub fn ensure_started_with_auth_summary(
         &self,
         data_dir: &Path,
         auth_summary: Option<&PartitionAuthStatusSummary>,
+        authenticated: bool,
+        session_generation: u64,
     ) -> Result<SanitizedSessionView, SecurityError> {
+        // Bugbot #5108560252: NEVER restart or probe runtime when session is locked fail-closed!
+        if let Err(lock_err) = self.assert_session_unlocked() {
+            return Ok(SanitizedSessionView {
+                connected: false,
+                runtime_connected: false,
+                authenticated: false,
+                locked: true,
+                lock_reason: Some(lock_err.code),
+                session_generation,
+                issuer_fingerprint: auth_summary.map(|s| s.issuer_fingerprint.clone()),
+                principal_summary: None,
+                execution_mode: "byos_internal_self_use".to_string(),
+                transport_mode: "tauri_ipc_zero_credential".to_string(),
+                api_base_url: None,
+                browser_target_url: None,
+                runtime_pid: None,
+                allowed_origins: PLANE1_ALLOWED_ORIGINS
+                    .iter()
+                    .map(|s| (*s).to_string())
+                    .collect(),
+                clean_exit_state: auth_summary
+                    .map(|s| s.clean_exit_status.as_str().to_string())
+                    .unwrap_or_else(|| "dirty".to_string()),
+                pending_revoke_locked: auth_summary
+                    .map(|s| s.pending_revoke_locked)
+                    .unwrap_or(true),
+            });
+        }
+
         let mut guard = self.state.lock().map_err(|_| {
             SecurityError::new("RUNTIME_LOCK_POISONED", "Plane 1 runtime state lock poisoned")
         })?;
@@ -146,7 +179,12 @@ impl Plane1RuntimeManager {
             if let Some(child) = active.child.as_mut() {
                 match child.try_wait() {
                     Ok(None) => {
-                        return Ok(build_sanitized_session_view(active, auth_summary));
+                        return Ok(build_sanitized_session_view(
+                            active,
+                            auth_summary,
+                            authenticated,
+                            session_generation,
+                        ));
                     }
                     Ok(Some(_)) | Err(_) => {
                         kill_and_wait_child(child);
@@ -162,7 +200,12 @@ impl Plane1RuntimeManager {
                 ) {
                     Ok(health) => {
                         active.execution_mode = health.execution_mode;
-                        return Ok(build_sanitized_session_view(active, auth_summary));
+                        return Ok(build_sanitized_session_view(
+                            active,
+                            auth_summary,
+                            authenticated,
+                            session_generation,
+                        ));
                     }
                     Err(err) => {
                         *guard = None;
@@ -189,11 +232,18 @@ impl Plane1RuntimeManager {
                 ext_hmac.as_deref(),
                 Duration::from_millis(HEALTH_PROBE_TIMEOUT_MS),
                 auth_summary,
+                authenticated,
+                session_generation,
             );
         }
 
         let spawned = spawn_managed_plane1_server(data_dir)?;
-        let view = build_sanitized_session_view(&spawned, auth_summary);
+        let view = build_sanitized_session_view(
+            &spawned,
+            auth_summary,
+            authenticated,
+            session_generation,
+        );
         *guard = Some(spawned);
         Ok(view)
     }
@@ -225,9 +275,12 @@ impl Plane1RuntimeManager {
             human_confirm_hmac_secret_raw,
             probe_timeout,
             None,
+            false,
+            0,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn ensure_external_started_with_auth_summary(
         &self,
         external_url: &str,
@@ -235,7 +288,10 @@ impl Plane1RuntimeManager {
         human_confirm_hmac_secret_raw: Option<&str>,
         probe_timeout: Duration,
         auth_summary: Option<&PartitionAuthStatusSummary>,
+        authenticated: bool,
+        session_generation: u64,
     ) -> Result<SanitizedSessionView, SecurityError> {
+        self.assert_session_unlocked()?;
         let mut guard = self.state.lock().map_err(|_| {
             SecurityError::new("RUNTIME_LOCK_POISONED", "Plane 1 runtime state lock poisoned")
         })?;
@@ -282,7 +338,12 @@ impl Plane1RuntimeManager {
             child: None,
             runtime_pid: None,
         };
-        let view = build_sanitized_session_view(&active, auth_summary);
+        let view = build_sanitized_session_view(
+            &active,
+            auth_summary,
+            authenticated,
+            session_generation,
+        );
         *guard = Some(active);
         Ok(view)
     }
@@ -437,33 +498,37 @@ impl Drop for Plane1RuntimeManager {
 fn build_sanitized_session_view(
     active: &ActiveRuntime,
     auth_summary: Option<&PartitionAuthStatusSummary>,
+    authenticated: bool,
+    session_generation: u64,
 ) -> SanitizedSessionView {
-    let locked = auth_summary
+    let pending_revoke_locked = auth_summary
         .map(|s| s.pending_revoke_locked)
         .unwrap_or(false);
     let clean_exit_state = auth_summary
         .map(|s| s.clean_exit_status.as_str().to_string())
-        .unwrap_or_else(|| "clean".to_string());
-    let pending_revoke_locked = auth_summary
-        .map(|s| s.pending_revoke_locked)
-        .unwrap_or(false);
-    let lock_reason = auth_summary.and_then(|s| {
-        if s.pending_revoke_locked {
-            s.lock_reason.clone()
-        } else {
-            None
-        }
-    });
+        .unwrap_or_else(|| "missing".to_string());
+    let dirty_or_corrupted = matches!(clean_exit_state.as_str(), "dirty" | "corrupted");
+    let locked = pending_revoke_locked || (!authenticated && dirty_or_corrupted);
+    let effective_authenticated = authenticated && !locked;
+    let lock_reason = if locked {
+        auth_summary.and_then(|s| s.lock_reason.clone())
+    } else {
+        None
+    };
 
     SanitizedSessionView {
-        connected: !locked,
-        authenticated: !locked,
+        connected: effective_authenticated,
+        runtime_connected: true,
+        authenticated: effective_authenticated,
         locked,
         lock_reason,
+        session_generation,
         issuer_fingerprint: auth_summary.map(|s| s.issuer_fingerprint.clone()),
-        principal_summary: auth_summary
-            .and_then(|s| s.principal_summary.clone())
-            .or_else(|| Some("desktop-rust-managed-session".to_string())),
+        principal_summary: if effective_authenticated {
+            auth_summary.and_then(|s| s.principal_summary.clone())
+        } else {
+            None
+        },
         execution_mode: active.execution_mode.clone(),
         transport_mode: "tauri_ipc_zero_credential".to_string(),
         api_base_url: Some(active.api_base_url.clone()),
@@ -1351,7 +1416,7 @@ mod tests {
             child: None,
             runtime_pid: Some(4242),
         };
-        let view = build_sanitized_session_view(&active, None);
+        let view = build_sanitized_session_view(&active, None, false, 0);
         let serialized = serde_json::to_string(&view).expect("serialize sanitized view");
         assert!(
             !serialized.contains(&active.session_token),
@@ -1367,7 +1432,11 @@ mod tests {
         );
         assert!(!serialized.contains("human_confirm"));
         assert_eq!(view.transport_mode, "tauri_ipc_zero_credential");
-        assert!(view.connected);
+        // P0-01: Without verified auth summary, runtime_connected may be true but authenticated MUST be false!
+        assert!(view.runtime_connected);
+        assert!(!view.authenticated);
+        assert!(!view.connected);
+        assert_eq!(view.clean_exit_state, "missing");
     }
 
     #[test]

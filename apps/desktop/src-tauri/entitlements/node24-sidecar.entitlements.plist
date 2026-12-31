@@ -2,17 +2,17 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <!--
-  OpcOrbit Node 24 Sidecar Minimal V8 JIT Entitlements (ADR-1 / T3)
+  OpcOrbit Node 24 Sidecar Minimal V8 JIT Entitlements (ADR-1 / T3 / P1-08)
   Applied ONLY to the embedded Node 24 Sidecar binary during inside-out macOS codesigning.
   NEVER applied to the main Tauri host binary (main-app.entitlements.plist).
-  STRICT INVARIANT: ZERO com.apple.security.cs.disable-library-validation.
+  STRICT INVARIANTS:
+    - ONLY com.apple.security.cs.allow-jit = true (minimal MAP_JIT exception)
+    - ZERO com.apple.security.cs.allow-unsigned-executable-memory
+    - ZERO com.apple.security.cs.disable-library-validation
 -->
 <dict>
-  <!-- Required by V8 MAP_JIT code generation under macOS Hardened Runtime -->
+  <!-- Minimal V8 MAP_JIT exception required by Node 24 under macOS Hardened Runtime -->
   <key>com.apple.security.cs.allow-jit</key>
-  <true/>
-  <!-- Required by Node 24 V8 / WebAssembly executable pages under macOS Hardened Runtime -->
-  <key>com.apple.security.cs.allow-unsigned-executable-memory</key>
   <true/>
 </dict>
 </plist>

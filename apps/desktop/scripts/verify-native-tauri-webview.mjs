@@ -528,22 +528,80 @@ function verifyProductionDist() {
   };
 }
 
-function evaluateHydrateAllProgress(observed) {
-  const webviewGets = observed.filter(
+export function evaluateHydrateAllProgress(observed) {
+  // P1-09: C3 native Rust IPC requests carry NO browser Origin header (`origin === null`),
+  // carry the Rust-injected session token (`tokenMatched === true`), and return HTTP 200.
+  const nativeIpcGets = observed.filter(
     (r) =>
       r.method === 'GET' &&
-      r.origin === 'tauri://localhost' &&
+      r.origin === null &&
       r.tokenMatched &&
       r.responseStatus === 200,
   );
   const completed = {};
   for (const ep of REQUIRED_HYDRATE_ALL_ENDPOINTS) {
-    completed[ep.key] = webviewGets.some((r) => ep.match(r.pathname));
+    completed[ep.key] = nativeIpcGets.some((r) => ep.match(r.pathname));
   }
   const missing = REQUIRED_HYDRATE_ALL_ENDPOINTS.filter(
     (ep) => !completed[ep.key],
   ).map((ep) => ep.key);
   return { completed, missing, allCompleted: missing.length === 0 };
+}
+
+export function evaluateReadyIpcScenario({
+  name,
+  port,
+  observed,
+  stderrText = '',
+}) {
+  const leakedCount = observed.filter((r) => r.leakedSecret).length;
+  const rustHealthProbes = observed.filter(
+    (r) =>
+      r.method === 'GET' &&
+      r.pathname === '/api/plane1/health' &&
+      r.origin === null &&
+      r.tokenMatched,
+  );
+  const hydrateAll = evaluateHydrateAllProgress(observed);
+  // C3 zero-direct-WebView invariant: WebView MUST NOT issue direct loopback HTTP calls with browser Origin!
+  const directWebviewRequests = observed.filter((r) => r.origin !== null);
+  const nativeIpcRequests = observed.filter((r) => r.origin === null);
+  const allNativeTokensMatched =
+    nativeIpcRequests.length > 0 &&
+    nativeIpcRequests.every((r) => r.tokenMatched);
+  const failedResponses = observed.filter(
+    (r) => r.responseStatus !== 200 && r.responseStatus !== 204,
+  );
+
+  const passed =
+    rustHealthProbes.length >= 1 &&
+    rustHealthProbes.every((r) => r.responseStatus === 200) &&
+    hydrateAll.allCompleted &&
+    directWebviewRequests.length === 0 &&
+    allNativeTokensMatched &&
+    failedResponses.length === 0 &&
+    leakedCount === 0;
+
+  return {
+    name,
+    passed,
+    reason: passed
+      ? 'Native macOS Tauri 2 host completed C3 zero-credential IPC hydration across ALL 7 endpoints with 0 direct WebView HTTP requests, exact Rust-injected session token, 0 failed responses, and 0 secret leaks'
+      : `Ready IPC check failed: rustHealthProbes=${rustHealthProbes.length}, missingHydrateAll=${JSON.stringify(hydrateAll.missing)}, directWebviewRequests=${directWebviewRequests.length}, allNativeTokensMatched=${allNativeTokensMatched}, failedResponses=${failedResponses.length}, leakedCount=${leakedCount}`,
+    port,
+    rustHealthProbeCount: rustHealthProbes.length,
+    hydrateAllCompleted: hydrateAll.completed,
+    missingHydrateAllEndpoints: hydrateAll.missing,
+    nativeIpcRequestCount: nativeIpcRequests.length,
+    directWebviewRequestCount: directWebviewRequests.length,
+    failedResponseCount: failedResponses.length,
+    leakedSecretCount: leakedCount,
+    observedPaths: observed.map(
+      (r) =>
+        `${r.method} ${r.url} (status=${r.responseStatus}, origin=${r.origin ?? 'none'})`,
+    ),
+    stderr: stderrText,
+  };
 }
 
 async function runNativeWebviewScenario({
@@ -664,61 +722,12 @@ async function runNativeWebviewScenario({
       });
     }
 
-    const leakedCount = mock.observed.filter((r) => r.leakedSecret).length;
-    const rustHealthProbes = mock.observed.filter(
-      (r) =>
-        r.method === 'GET' &&
-        r.pathname === '/api/plane1/health' &&
-        r.origin === null &&
-        r.tokenMatched,
-    );
-
-    const hydrateAll = evaluateHydrateAllProgress(mock.observed);
-    const webviewRequests = mock.observed.filter(
-      (r) => r.method === 'GET' && r.origin !== null,
-    );
-    const failedResponses = mock.observed.filter(
-      (r) => r.responseStatus !== 200 && r.responseStatus !== 204,
-    );
-    const allWebviewOriginsExact =
-      webviewRequests.length > 0 &&
-      webviewRequests.every((r) => r.origin === 'tauri://localhost');
-    const allWebviewTokensMatched =
-      webviewRequests.length > 0 &&
-      webviewRequests.every((r) => r.tokenMatched);
-
-    const passed =
-      rustHealthProbes.length >= 1 &&
-      rustHealthProbes.every((r) => r.responseStatus === 200) &&
-      hydrateAll.allCompleted &&
-      allWebviewOriginsExact &&
-      allWebviewTokensMatched &&
-      failedResponses.length === 0 &&
-      leakedCount === 0;
-
-    return {
+    return evaluateReadyIpcScenario({
       name,
-      passed,
-      reason: passed
-        ? 'Native macOS Tauri 2 WKWebView completed end-to-end IPC bootstrap and ALL 7 hydrateAll() endpoints with exact Origin: tauri://localhost, exact session token, 0 failed responses, and 0 HMAC secret leaks'
-        : `Ready check failed: rustHealthProbes=${rustHealthProbes.length}, missingHydrateAll=${JSON.stringify(hydrateAll.missing)}, allWebviewOriginsExact=${allWebviewOriginsExact}, allWebviewTokensMatched=${allWebviewTokensMatched}, failedResponses=${failedResponses.length}, leakedCount=${leakedCount}`,
       port,
-      rustHealthProbeCount: rustHealthProbes.length,
-      hydrateAllCompleted: hydrateAll.completed,
-      missingHydrateAllEndpoints: hydrateAll.missing,
-      webviewGetCount: webviewRequests.length,
-      failedResponseCount: failedResponses.length,
-      webviewOrigins: [...new Set(webviewRequests.map((r) => r.origin))],
-      webviewUserAgents: [
-        ...new Set(webviewRequests.map((r) => r.userAgent).filter(Boolean)),
-      ],
-      leakedSecretCount: leakedCount,
-      observedPaths: mock.observed.map(
-        (r) =>
-          `${r.method} ${r.url} (status=${r.responseStatus}, origin=${r.origin ?? 'none'})`,
-      ),
-      stderr: stderrText,
-    };
+      observed: mock.observed,
+      stderrText,
+    });
   } finally {
     await terminateChildCleanly(child);
     await mock.close();

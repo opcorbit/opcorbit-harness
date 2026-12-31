@@ -91,9 +91,11 @@ export interface SecurityCommandError {
  */
 export interface SanitizedSessionView {
   connected: boolean;
+  runtime_connected: boolean;
   authenticated: boolean;
   locked: boolean;
   lock_reason: string | null;
+  session_generation: number;
   issuer_fingerprint: string | null;
   principal_summary: string | null;
   execution_mode: string;
@@ -128,6 +130,8 @@ export interface DesktopApiSseOpenRequest {
   headers: Record<string, string>;
   body?: string | null;
   body_base64?: string | null;
+  client_stream_id?: string | null;
+  timeout_ms?: number;
 }
 
 export interface DesktopApiSseOpenResponse {
@@ -149,7 +153,11 @@ export type DesktopSseChannelEvent =
 
 export interface NativeAuthSheetRequest {
   issuerFingerprint: string;
-  mode?: 'sign_in' | 'reauth_for_revoke' | 'unlock_check';
+  mode?: 'sign_in' | 'reauth_for_revoke' | 'unlock_check' | 'revoke';
+  tenantId?: string;
+  actorId?: string;
+  targetControlEpoch?: number;
+  reasonCode?: string;
 }
 
 export interface NativeAuthSheetReceipt {
@@ -157,7 +165,11 @@ export interface NativeAuthSheetReceipt {
   issuer_fingerprint: string;
   authenticated: boolean;
   locked: boolean;
+  pending_revoke_locked: boolean;
   lock_reason: string | null;
+  revoke_operation_id: string | null;
+  disconnected_sse_count: number;
+  cancelled_fetch_count: number;
   credentials_exposed_to_webview: boolean;
   message: string;
 }
@@ -275,16 +287,24 @@ export async function computeSha256Hex(content: string): Promise<string> {
   return computeSha256HexBytes(new TextEncoder().encode(content));
 }
 
+function sanitizeDiagnosticText(raw: string): string {
+  return raw
+    .replace(/Bearer\s+[A-Za-z0-9._~+/-]+=*/gi, 'Bearer [REDACTED]')
+    .replace(/\b(?:p1tok|p1hcsec|sess)_[A-Za-z0-9._-]+/g, '[REDACTED_SECRET]')
+    .replace(/[\r\n\0]+/g, ' ')
+    .slice(0, 512);
+}
+
 export function normalizeSecurityError(err: unknown): SecurityCommandError {
   if (err && typeof err === 'object' && 'code' in err && 'message' in err) {
     return {
       code: String((err as { code: unknown }).code),
-      message: String((err as { message: unknown }).message),
+      message: sanitizeDiagnosticText(String((err as { message: unknown }).message)),
     };
   }
   return {
     code: 'COMMAND_ERROR',
-    message: err instanceof Error ? err.message : String(err),
+    message: sanitizeDiagnosticText(err instanceof Error ? err.message : String(err)),
   };
 }
 
@@ -299,6 +319,15 @@ export async function probeBackendHealth(
     return {
       reachable: false,
       statusText: validation.reason,
+      checkedAt,
+    };
+  }
+
+  // P1-01: In Tauri Desktop runtime, WebView JS MUST NEVER attach Bearer credentials directly.
+  if (isTauriRuntime()) {
+    return {
+      reachable: false,
+      statusText: 'Tauri 桌面模式由 Rust 原生 IPC 托管认证与健康状态（WebView 零 Bearer 直连）',
       checkedAt,
     };
   }
@@ -846,9 +875,19 @@ function validateSanitizedSessionView(raw: unknown): SanitizedSessionView {
 
   return {
     connected: rec.connected === true,
+    runtime_connected:
+      typeof rec.runtime_connected === 'boolean'
+        ? rec.runtime_connected
+        : rec.connected === true,
     authenticated: rec.authenticated === true,
     locked: rec.locked === true,
     lock_reason: typeof rec.lock_reason === 'string' ? rec.lock_reason : null,
+    session_generation:
+      typeof rec.session_generation === 'number' &&
+      Number.isInteger(rec.session_generation) &&
+      rec.session_generation >= 0
+        ? rec.session_generation
+        : 0,
     issuer_fingerprint:
       typeof rec.issuer_fingerprint === 'string' ? rec.issuer_fingerprint : null,
     principal_summary:
@@ -891,9 +930,11 @@ export async function getDesktopSessionState(): Promise<SanitizedSessionView> {
       }
       return {
         connected: true,
+        runtime_connected: true,
         authenticated: true,
         locked: false,
         lock_reason: null,
+        session_generation: 1,
         issuer_fingerprint: null,
         principal_summary: 'browser-preview-session',
         execution_mode: cfg.executionMode ?? 'byos_internal_self_use',
@@ -929,6 +970,40 @@ export interface DesktopIpcChannelLike<T> {
 export interface DesktopIpcFetchOptions {
   invokeImpl?: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
   createChannelImpl?: () => DesktopIpcChannelLike<DesktopSseChannelEvent>;
+  defaultTimeoutMs?: number;
+}
+
+const MAX_JS_SSE_EARLY_QUEUE_EVENTS = 256;
+const MAX_JS_SSE_EARLY_QUEUE_BYTES = 2 * 1024 * 1024;
+const MAX_IPC_CLIENT_BODY_BYTES = 4 * 1024 * 1024;
+
+let clientStreamSeq = 0;
+
+function createClientSseStreamId(): string {
+  clientStreamSeq += 1;
+  if (typeof globalThis.crypto?.getRandomValues === 'function') {
+    const buf = new Uint8Array(8);
+    globalThis.crypto.getRandomValues(buf);
+    const hex = Array.from(buf)
+      .map((b) => b.toString(16).padStart(2, '0'))
+      .join('');
+    return `sse_c_${hex}`;
+  }
+  return `sse_c_${Date.now().toString(16)}_${clientStreamSeq.toString(16)}`;
+}
+
+function isRequestObject(input: RequestInfo | URL): input is Request {
+  return (
+    typeof input === 'object' &&
+    input !== null &&
+    !(input instanceof URL) &&
+    'url' in input &&
+    typeof (input as Request).url === 'string'
+  );
+}
+
+function isNullBodyHttpStatus(status: number): boolean {
+  return status === 204 || status === 205 || status === 304;
 }
 
 function normalizeIpcPathFromFetchInput(input: RequestInfo | URL): string {
@@ -954,14 +1029,14 @@ function normalizeIpcPathFromFetchInput(input: RequestInfo | URL): string {
     } catch {
       throw {
         code: 'INVALID_IPC_PATH',
-        message: `Invalid URL '${trimmed}' passed to desktop IPC fetch`,
+        message: 'Invalid URL passed to desktop IPC fetch',
       } satisfies SecurityCommandError;
     }
     const originCheck = validateBackendUrl(parsed.origin);
     if (!originCheck.ok) {
       throw {
         code: 'INVALID_IPC_PATH',
-        message: `Desktop IPC fetch rejected non-loopback origin '${parsed.origin}'`,
+        message: 'Desktop IPC fetch rejected non-loopback origin',
       } satisfies SecurityCommandError;
     }
     relativePath = `${parsed.pathname}${parsed.search}`;
@@ -976,7 +1051,7 @@ function normalizeIpcPathFromFetchInput(input: RequestInfo | URL): string {
   ) {
     throw {
       code: 'INVALID_IPC_PATH',
-      message: `Desktop IPC fetch rejected unsafe path '${relativePath}'`,
+      message: 'Desktop IPC fetch rejected unsafe request path',
     } satisfies SecurityCommandError;
   }
   return relativePath;
@@ -986,9 +1061,7 @@ function sanitizeClientIpcHeaders(
   input: RequestInfo | URL,
   init?: RequestInit,
 ): Record<string, string> {
-  const merged = new Headers(
-    typeof input === 'object' && !(input instanceof URL) ? input.headers : undefined,
-  );
+  const merged = new Headers(isRequestObject(input) ? input.headers : undefined);
   if (init?.headers) {
     const override = new Headers(init.headers);
     override.forEach((value, key) => {
@@ -1009,21 +1082,67 @@ function sanitizeClientIpcHeaders(
 
 async function serializeFetchBody(
   body: BodyInit | null | undefined,
+  requestObj: Request | null,
 ): Promise<{ body?: string; body_base64?: string }> {
+  // P2-03: If caller passed a `Request` without overriding `init.body`, inherit its body!
+  if (body === undefined && requestObj && requestObj.body !== null) {
+    const buf = await requestObj.clone().arrayBuffer();
+    if (buf.byteLength > MAX_IPC_CLIENT_BODY_BYTES) {
+      throw {
+        code: 'IPC_BODY_TOO_LARGE',
+        message: 'Request body exceeds 4 MiB safety cap',
+      } satisfies SecurityCommandError;
+    }
+    return buf.byteLength === 0
+      ? {}
+      : { body_base64: encodeBytesToBase64(new Uint8Array(buf)) };
+  }
   if (body == null) return {};
   if (typeof body === 'string') {
+    const encodedLen = new TextEncoder().encode(body).byteLength;
+    if (encodedLen > MAX_IPC_CLIENT_BODY_BYTES) {
+      throw {
+        code: 'IPC_BODY_TOO_LARGE',
+        message: 'Request body exceeds 4 MiB safety cap',
+      } satisfies SecurityCommandError;
+    }
     return { body };
   }
   if (body instanceof URLSearchParams) {
-    return { body: body.toString() };
+    const serialized = body.toString();
+    if (new TextEncoder().encode(serialized).byteLength > MAX_IPC_CLIENT_BODY_BYTES) {
+      throw {
+        code: 'IPC_BODY_TOO_LARGE',
+        message: 'Request body exceeds 4 MiB safety cap',
+      } satisfies SecurityCommandError;
+    }
+    return { body: serialized };
   }
   if (body instanceof Uint8Array) {
+    if (body.byteLength > MAX_IPC_CLIENT_BODY_BYTES) {
+      throw {
+        code: 'IPC_BODY_TOO_LARGE',
+        message: 'Request body exceeds 4 MiB safety cap',
+      } satisfies SecurityCommandError;
+    }
     return { body_base64: encodeBytesToBase64(body) };
   }
   if (body instanceof ArrayBuffer) {
+    if (body.byteLength > MAX_IPC_CLIENT_BODY_BYTES) {
+      throw {
+        code: 'IPC_BODY_TOO_LARGE',
+        message: 'Request body exceeds 4 MiB safety cap',
+      } satisfies SecurityCommandError;
+    }
     return { body_base64: encodeBytesToBase64(new Uint8Array(body)) };
   }
   if (ArrayBuffer.isView(body)) {
+    if (body.byteLength > MAX_IPC_CLIENT_BODY_BYTES) {
+      throw {
+        code: 'IPC_BODY_TOO_LARGE',
+        message: 'Request body exceeds 4 MiB safety cap',
+      } satisfies SecurityCommandError;
+    }
     return {
       body_base64: encodeBytesToBase64(
         new Uint8Array(body.buffer, body.byteOffset, body.byteLength),
@@ -1031,6 +1150,12 @@ async function serializeFetchBody(
     };
   }
   if (typeof Blob !== 'undefined' && body instanceof Blob) {
+    if (body.size > MAX_IPC_CLIENT_BODY_BYTES) {
+      throw {
+        code: 'IPC_BODY_TOO_LARGE',
+        message: 'Request body exceeds 4 MiB safety cap',
+      } satisfies SecurityCommandError;
+    }
     const buf = await body.arrayBuffer();
     return { body_base64: encodeBytesToBase64(new Uint8Array(buf)) };
   }
@@ -1047,12 +1172,52 @@ function createAbortError(): Error {
 }
 
 /**
+ * Races an IPC invoke Promise against an optional `AbortSignal`, settling immediately on abort
+ * and always removing the abort listener once settled (P1-02 / P1-03).
+ */
+function raceWithAbortSignal<T>(
+  promise: Promise<T>,
+  signal: AbortSignal | null | undefined,
+  onAbort?: () => void,
+): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    onAbort?.();
+    return Promise.reject(createAbortError());
+  }
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const handleAbort = () => {
+      if (settled) return;
+      settled = true;
+      signal.removeEventListener('abort', handleAbort);
+      onAbort?.();
+      reject(createAbortError());
+    };
+    signal.addEventListener('abort', handleAbort, { once: true });
+    promise.then(
+      (value) => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener('abort', handleAbort);
+        resolve(value);
+      },
+      (err) => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener('abort', handleAbort);
+        reject(err);
+      },
+    );
+  });
+}
+
+/**
  * C3 Zero-Credential `fetchImpl` adapter for `HttpCockpitAdapter` & Desktop clients (ADR-2 / R2 P1-2):
- * - REST calls route through `desktop_api_fetch` (supports `.json()`, `.text()`, and binary `.blob()`)
- * - SSE calls (`Accept: text/event-stream`, both `GET` and `POST` with JSON `body`) route through
- *   `desktop_api_sse_open` + `tauri::ipc::Channel` -> `ReadableStream` for `response.body.getReader()`,
- *   binding `init.signal` (`AbortSignal`) and stream cancel to `desktop_api_sse_close`.
- * - Strictly strips all credential headers in JS; Rust memory injects outbound auth.
+ * - Inherits `Request` method/headers/body/signal when `input instanceof Request` (P2-03)
+ * - Re-checks `signal?.aborted` after async body serialization before dispatching IPC (P1-02)
+ * - Passes caller deadline (`timeout_ms`) and settles immediately on `AbortSignal` for REST & SSE (P1-02/P1-03)
+ * - Enforces JS early SSE buffer cap, unified one-shot listener cleanup, and null-body handling for 204/205/304 (P1-04/P2-02)
  */
 export function createDesktopIpcFetchImpl(
   options?: DesktopIpcFetchOptions,
@@ -1063,46 +1228,94 @@ export function createDesktopIpcFetchImpl(
   const createChannel =
     options?.createChannelImpl ??
     (() => new Channel<DesktopSseChannelEvent>() as DesktopIpcChannelLike<DesktopSseChannelEvent>);
+  const defaultTimeoutMs = options?.defaultTimeoutMs;
 
   return (async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
-    const signal = init?.signal;
+    const requestObj = isRequestObject(input) ? input : null;
+    const signal = init?.signal ?? requestObj?.signal ?? undefined;
     if (signal?.aborted) {
       throw createAbortError();
     }
 
-    const requestObj =
-      typeof input === 'object' && !(input instanceof URL) ? input : null;
     const method = (init?.method ?? requestObj?.method ?? 'GET').toUpperCase();
     const path = normalizeIpcPathFromFetchInput(input);
     const headers = sanitizeClientIpcHeaders(input, init);
-    const serializedBody = await serializeFetchBody(init?.body);
+    const serializedBody = await serializeFetchBody(init?.body, requestObj);
+
+    // P1-02: Re-check AbortSignal AFTER async body serialization and BEFORE dispatching IPC!
+    if (signal?.aborted) {
+      throw createAbortError();
+    }
+
     const acceptHeader = headers.accept ?? '';
     const isSse = acceptHeader.toLowerCase().includes('text/event-stream');
 
     if (isSse) {
       const sseMethod: 'GET' | 'POST' = method === 'POST' ? 'POST' : 'GET';
+      const clientStreamId = createClientSseStreamId();
       const channel = createChannel();
-      let streamId: string | null = null;
+      let activeStreamId = clientStreamId;
       let closedOnRust = false;
+      let cleanedUp = false;
       let streamSettled = false;
       let streamController: ReadableStreamDefaultController<Uint8Array> | null = null;
       const earlyQueue: DesktopSseChannelEvent[] = [];
+      let earlyQueueBytes = 0;
 
-      const closeRustStreamOnce = () => {
-        if (closedOnRust || !streamId) return;
+      const closeRustStreamOnce = (targetId = activeStreamId) => {
+        if (closedOnRust || !targetId) return;
         closedOnRust = true;
-        const targetStreamId = streamId;
         void runInvoke<DesktopApiSseCloseReceipt>('desktop_api_sse_close', {
-          stream_id: targetStreamId,
+          stream_id: targetId,
         }).catch(() => {
           // Best-effort idempotent cleanup
         });
       };
 
+      const onStreamAbort = () => {
+        cleanupOnce();
+        closeRustStreamOnce(activeStreamId);
+        if (!streamSettled && streamController) {
+          streamSettled = true;
+          try {
+            streamController.error(createAbortError());
+          } catch {
+            // Stream already closed/errored
+          }
+        }
+      };
+
+      // P2-02: Unified one-shot cleanup across End, Error, open failure, cancel, and Response errors!
+      const cleanupOnce = () => {
+        if (cleanedUp) return;
+        cleanedUp = true;
+        signal?.removeEventListener('abort', onStreamAbort);
+        channel.onmessage = null;
+      };
+
       const dispatchEvent = (event: DesktopSseChannelEvent) => {
         if (streamSettled) return;
         if (!streamController) {
+          const approxBytes =
+            event.kind === 'chunk' ? Math.ceil((event.data_base64.length * 3) / 4) : 64;
+          if (
+            earlyQueue.length >= MAX_JS_SSE_EARLY_QUEUE_EVENTS ||
+            earlyQueueBytes + approxBytes > MAX_JS_SSE_EARLY_QUEUE_BYTES
+          ) {
+            streamSettled = true;
+            cleanupOnce();
+            closeRustStreamOnce(activeStreamId);
+            earlyQueue.length = 0;
+            earlyQueue.push({
+              kind: 'error',
+              stream_id: activeStreamId,
+              code: 'SSE_EARLY_BUFFER_LIMIT_EXCEEDED',
+              message: 'Early SSE event buffer exceeded safety limit',
+            });
+            return;
+          }
           earlyQueue.push(event);
+          earlyQueueBytes += approxBytes;
           return;
         }
         if (event.kind === 'chunk') {
@@ -1112,6 +1325,7 @@ export function createDesktopIpcFetchImpl(
           }
         } else if (event.kind === 'end') {
           streamSettled = true;
+          cleanupOnce();
           try {
             streamController.close();
           } catch {
@@ -1119,9 +1333,11 @@ export function createDesktopIpcFetchImpl(
           }
         } else if (event.kind === 'error') {
           streamSettled = true;
+          cleanupOnce();
+          closeRustStreamOnce(activeStreamId);
           try {
             streamController.error(
-              new Error(`${event.code}: ${event.message}`),
+              new Error(`${event.code}: ${sanitizeDiagnosticText(event.message)}`),
             );
           } catch {
             // Stream already errored/closed
@@ -1133,37 +1349,61 @@ export function createDesktopIpcFetchImpl(
         dispatchEvent(event);
       };
 
-      let abortedDuringOpen = false;
-      const onAbort = () => {
-        abortedDuringOpen = true;
-        closeRustStreamOnce();
-        if (!streamSettled && streamController) {
-          streamSettled = true;
-          try {
-            streamController.error(createAbortError());
-          } catch {
-            // ignore
-          }
-        }
-      };
-      signal?.addEventListener('abort', onAbort, { once: true });
-
-      const opened = await runInvoke<DesktopApiSseOpenResponse>('desktop_api_sse_open', {
+      // P1-02: Dispatch open with pre-allocated client_stream_id and race against AbortSignal
+      // so aborting while waiting for headers rejects immediately & closes Rust stream once!
+      const openPromise = runInvoke<DesktopApiSseOpenResponse>('desktop_api_sse_open', {
         request: {
           method: sseMethod,
           path,
           headers,
           ...serializedBody,
+          client_stream_id: clientStreamId,
+          ...(defaultTimeoutMs !== undefined ? { timeout_ms: defaultTimeoutMs } : {}),
         },
         on_event: channel,
       });
 
-      streamId = opened.stream_id;
-      if (abortedDuringOpen || signal?.aborted) {
-        signal?.removeEventListener('abort', onAbort);
-        closeRustStreamOnce();
+      let opened: DesktopApiSseOpenResponse;
+      try {
+        opened = await raceWithAbortSignal(openPromise, signal, () => {
+          cleanupOnce();
+          closeRustStreamOnce(clientStreamId);
+          // If late open resolves with a different server-assigned stream_id, ensure single cleanup
+          void openPromise.then(
+            (lateOpened) => {
+              if (lateOpened?.stream_id && lateOpened.stream_id !== clientStreamId) {
+                void runInvoke<DesktopApiSseCloseReceipt>('desktop_api_sse_close', {
+                  stream_id: lateOpened.stream_id,
+                }).catch(() => {});
+              }
+            },
+            () => {},
+          );
+        });
+      } catch (err) {
+        cleanupOnce();
+        throw err;
+      }
+
+      activeStreamId = opened.stream_id || clientStreamId;
+      if (signal?.aborted) {
+        cleanupOnce();
+        closeRustStreamOnce(activeStreamId);
         throw createAbortError();
       }
+
+      // P2-02: Null-body statuses (204/205/304) must pass `null` to `new Response(...)` and release stream!
+      const responseHeaders = new Headers(opened.headers);
+      if (isNullBodyHttpStatus(opened.status)) {
+        cleanupOnce();
+        closeRustStreamOnce(activeStreamId);
+        return new Response(null, {
+          status: opened.status,
+          headers: responseHeaders,
+        });
+      }
+
+      signal?.addEventListener('abort', onStreamAbort, { once: true });
 
       const bodyStream = new ReadableStream<Uint8Array>({
         start(controller) {
@@ -1172,35 +1412,45 @@ export function createDesktopIpcFetchImpl(
             const next = earlyQueue.shift();
             if (next) dispatchEvent(next);
           }
+          earlyQueueBytes = 0;
         },
         cancel() {
-          signal?.removeEventListener('abort', onAbort);
           streamSettled = true;
-          closeRustStreamOnce();
+          cleanupOnce();
+          closeRustStreamOnce(activeStreamId);
         },
       });
 
-      const responseHeaders = new Headers(opened.headers);
-      return new Response(bodyStream, {
-        status: opened.status,
-        headers: responseHeaders,
-      });
+      try {
+        return new Response(bodyStream, {
+          status: opened.status,
+          headers: responseHeaders,
+        });
+      } catch (err) {
+        streamSettled = true;
+        cleanupOnce();
+        closeRustStreamOnce(activeStreamId);
+        throw err;
+      }
     }
 
-    const res = await runInvoke<DesktopApiFetchResponse>('desktop_api_fetch', {
+    // P1-03: Pass timeout_ms & race in-flight REST invoke with AbortSignal for immediate settlement!
+    const fetchPromise = runInvoke<DesktopApiFetchResponse>('desktop_api_fetch', {
       request: {
         method,
         path,
         headers,
         ...serializedBody,
+        ...(defaultTimeoutMs !== undefined ? { timeout_ms: defaultTimeoutMs } : {}),
       },
     });
+    const res = await raceWithAbortSignal(fetchPromise, signal);
     if (signal?.aborted) {
       throw createAbortError();
     }
     const responseHeaders = new Headers(res.headers);
     const bytes = decodeBase64ToBytes(res.body_base64);
-    const noBodyStatus = res.status === 204 || res.status === 304 || method === 'HEAD';
+    const noBodyStatus = isNullBodyHttpStatus(res.status) || method === 'HEAD';
     const bodyCopy = new Uint8Array(bytes.byteLength);
     bodyCopy.set(bytes);
     return new Response(noBodyStatus ? null : bodyCopy.buffer, {
@@ -1230,6 +1480,12 @@ export async function openNativeAuthSheet(
       request: {
         issuer_fingerprint: input.issuerFingerprint,
         mode: input.mode ?? 'sign_in',
+        ...(input.tenantId ? { tenant_id: input.tenantId } : {}),
+        ...(input.actorId ? { actor_id: input.actorId } : {}),
+        ...(input.targetControlEpoch !== undefined
+          ? { target_control_epoch: input.targetControlEpoch }
+          : {}),
+        ...(input.reasonCode ? { reason_code: input.reasonCode } : {}),
       },
     });
   }
@@ -1237,6 +1493,28 @@ export async function openNativeAuthSheet(
     code: 'NATIVE_AUTH_SHEET_UNAVAILABLE',
     message: '原生认证单仅在 Tauri 桌面宿主中可用。',
   } satisfies SecurityCommandError;
+}
+
+/**
+ * P0-02: Invokes native Rust revoke cascade via the existing `open_native_auth_sheet` command
+ * (`mode: 'revoke'`) — preserves exact ADR-5 9+2 command matrix while persisting partition lock,
+ * cancelling in-flight REST, disconnecting all SSE streams, and wiping credentials.
+ */
+export async function revokeDesktopSessionNative(input: {
+  issuerFingerprint: string;
+  tenantId?: string;
+  actorId?: string;
+  targetControlEpoch?: number;
+  reasonCode?: string;
+}): Promise<NativeAuthSheetReceipt> {
+  return openNativeAuthSheet({
+    issuerFingerprint: input.issuerFingerprint,
+    mode: 'revoke',
+    tenantId: input.tenantId,
+    actorId: input.actorId,
+    targetControlEpoch: input.targetControlEpoch,
+    reasonCode: input.reasonCode ?? 'user_stop_or_plan_only',
+  });
 }
 
 export async function submitQuickDraft(

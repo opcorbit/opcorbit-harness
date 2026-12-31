@@ -10,6 +10,7 @@ import {
   openNativeAuthSheet,
   probeBackendHealth,
   reopenAndVerifyArtifact,
+  revokeDesktopSessionNative,
   saveVerifiedArtifact,
   submitQuickDraft,
   validateBackendUrl,
@@ -175,9 +176,11 @@ describe('Native Tauri 2 __TAURI_INTERNALS__ WebView bridge & fail-closed gate t
   it('validates native getDesktopSessionState IPC response and fails closed on unreachable, 503, malformed, non-loopback, or credential-leaking payloads', async () => {
     const validView: SanitizedSessionView = {
       connected: true,
+      runtime_connected: true,
       authenticated: true,
       locked: false,
       lock_reason: null,
+      session_generation: 2,
       issuer_fingerprint: 'a'.repeat(64),
       principal_summary: 'owner@local',
       execution_mode: 'byos_internal_self_use',
@@ -191,7 +194,7 @@ describe('Native Tauri 2 __TAURI_INTERNALS__ WebView bridge & fail-closed gate t
         'http://127.0.0.1:*',
         'http://localhost:*',
       ],
-      clean_exit_state: 'clean',
+      clean_exit_state: 'dirty',
       pending_revoke_locked: false,
     };
 
@@ -425,12 +428,32 @@ describe('Native Tauri 2 __TAURI_INTERNALS__ WebView bridge & fail-closed gate t
     const mock = installMockTauriWindow(async (cmd, args) => {
       if (cmd === 'inspect_capabilities') return auditReport;
       if (cmd === 'open_native_auth_sheet') {
+        const req = args?.request as { mode?: string; issuer_fingerprint?: string };
+        if (req?.mode === 'revoke') {
+          return {
+            sheet_state: 'native_sheet_locked_pending_revoke',
+            issuer_fingerprint: req.issuer_fingerprint ?? 'b'.repeat(64),
+            authenticated: false,
+            locked: true,
+            pending_revoke_locked: true,
+            lock_reason: 'PENDING_REVOKE_LOCK_ACTIVE',
+            revoke_operation_id: 'revop_test_001',
+            disconnected_sse_count: 2,
+            cancelled_fetch_count: 1,
+            credentials_exposed_to_webview: false,
+            message: 'revoked',
+          };
+        }
         return {
           sheet_state: 'native_sheet_pending_operator',
-          issuer_fingerprint: 'b'.repeat(64),
+          issuer_fingerprint: req?.issuer_fingerprint ?? 'b'.repeat(64),
           authenticated: false,
           locked: false,
+          pending_revoke_locked: false,
           lock_reason: null,
+          revoke_operation_id: null,
+          disconnected_sse_count: 0,
+          cancelled_fetch_count: 0,
           credentials_exposed_to_webview: false,
           message: 'ok',
         };
@@ -465,6 +488,36 @@ describe('Native Tauri 2 __TAURI_INTERNALS__ WebView bridge & fail-closed gate t
 
     const sheet = await openNativeAuthSheet({ issuerFingerprint: 'b'.repeat(64) });
     expect(sheet.credentials_exposed_to_webview).toBe(false);
+    expect(sheet.locked).toBe(false);
+
+    const revoked = await revokeDesktopSessionNative({
+      issuerFingerprint: 'b'.repeat(64),
+      tenantId: 'tenant_synth_001',
+      actorId: 'owner_a',
+      targetControlEpoch: 4,
+    });
+    expect(revoked.locked).toBe(true);
+    expect(revoked.pending_revoke_locked).toBe(true);
+    expect(revoked.disconnected_sse_count).toBe(2);
+    expect(revoked.cancelled_fetch_count).toBe(1);
+    expect(revoked.credentials_exposed_to_webview).toBe(false);
+
+    // P1-01: In Tauri runtime, probeBackendHealth never leaks JS Bearer over loopback fetch
+    const fetchSpy = vi.fn();
+    vi.stubGlobal('fetch', fetchSpy);
+    const tauriProbe = await probeBackendHealth('http://127.0.0.1:3000', 'sess_secret_bearer', {
+      sessionOrigin: 'http://127.0.0.1:3000',
+    });
+    expect(tauriProbe.reachable).toBe(false);
+    expect(fetchSpy).not.toHaveBeenCalled();
+
+    // P2-04: normalizeSecurityError redacts Bearer & internal token prefixes
+    const redacted = normalizeSecurityError({
+      code: 'IPC_ERR',
+      message: 'Failed with Bearer secret_jwt_123 and p1tok_abc999',
+    });
+    expect(redacted.message).not.toContain('secret_jwt_123');
+    expect(redacted.message).not.toContain('p1tok_abc999');
 
     await expect(
       submitQuickDraft({ draftClientId: 'draft_001', bodyText: 'cross-window test' }),

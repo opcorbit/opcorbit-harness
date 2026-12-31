@@ -4,6 +4,9 @@ import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import {
   E14_AD_HOC_STATUS,
+  E14_SINGLE_CERT_STATUS,
+  EXPECTED_MAIN_APP_ENTITLEMENTS,
+  EXPECTED_NODE24_SIDECAR_ENTITLEMENTS,
   MAIN_APP_ENTITLEMENTS_PATH,
   MAIN_APP_FORBIDDEN_ENTITLEMENTS,
   NODE24_SIDECAR_ENTITLEMENTS_PATH,
@@ -14,9 +17,12 @@ import {
   validateEntitlementsFiles,
 } from '../../scripts/sign-macos-app.mjs';
 
-describe('D0-4: Parameterized macOS inside-out signing & dual entitlements (ADR-1 / T3)', () => {
-  it('validates main-app.entitlements.plist (zero JIT) and node24-sidecar.entitlements.plist (minimal V8 JIT)', () => {
+describe('D0-4: Parameterized macOS inside-out signing & minimal entitlements (ADR-1 / T3 / P1-07 & P1-08)', () => {
+  it('validates exact parsed dictionaries for main-app.entitlements.plist (zero JIT) and node24-sidecar.entitlements.plist (allow-jit ONLY)', () => {
     const result = validateEntitlementsFiles();
+    expect(result.mainEntitlements).toEqual(EXPECTED_MAIN_APP_ENTITLEMENTS);
+    expect(result.sidecarEntitlements).toEqual(EXPECTED_NODE24_SIDECAR_ENTITLEMENTS);
+
     for (const forbidden of MAIN_APP_FORBIDDEN_ENTITLEMENTS) {
       expect(result.mainKeys).not.toContain(forbidden);
     }
@@ -28,23 +34,35 @@ describe('D0-4: Parameterized macOS inside-out signing & dual entitlements (ADR-
     }
   });
 
-  it('builds strict inside-out order in $0 ad-hoc mode and honestly reports E14 = SKIPPED / PENDING_CERT', () => {
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'opcorbit-sign-test-'));
+  it('orders nested Contents/Frameworks/Test.framework/Versions/A/Helpers/node24 strictly BEFORE Test.framework, main .app, and verify (P1-07)', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'opcorbit-sign-nested-'));
     try {
       const appPath = path.join(tmpDir, 'OpcOrbit Desktop.app');
-      const dylibPath = path.join(appPath, 'Contents', 'Frameworks', 'Sub.framework', 'libinner.dylib');
-      const frameworkPath = path.join(appPath, 'Contents', 'Frameworks', 'Sub.framework');
-      const nodeSidecarPath = path.join(appPath, 'Contents', 'Resources', 'sidecar', 'node');
+      const frameworkPath = path.join(appPath, 'Contents', 'Frameworks', 'Test.framework');
+      const nestedNode24 = path.join(
+        frameworkPath,
+        'Versions',
+        'A',
+        'Helpers',
+        'node24',
+      );
+      const nestedDylib = path.join(
+        frameworkPath,
+        'Versions',
+        'A',
+        'Libraries',
+        'libinner.dylib',
+      );
       const helperPath = path.join(appPath, 'Contents', 'Helpers', 'egress-helper');
       const mainBinPath = path.join(appPath, 'Contents', 'MacOS', 'opcorbit-desktop');
       const infoPlistPath = path.join(appPath, 'Contents', 'Info.plist');
 
-      fs.mkdirSync(path.dirname(dylibPath), { recursive: true });
-      fs.mkdirSync(path.dirname(nodeSidecarPath), { recursive: true });
+      fs.mkdirSync(path.dirname(nestedNode24), { recursive: true });
+      fs.mkdirSync(path.dirname(nestedDylib), { recursive: true });
       fs.mkdirSync(path.dirname(helperPath), { recursive: true });
       fs.mkdirSync(path.dirname(mainBinPath), { recursive: true });
-      fs.writeFileSync(dylibPath, 'dylib-stub');
-      fs.writeFileSync(nodeSidecarPath, 'node-sidecar-stub');
+      fs.writeFileSync(nestedNode24, 'node24-stub');
+      fs.writeFileSync(nestedDylib, 'dylib-stub');
       fs.writeFileSync(helperPath, 'helper-stub');
       fs.writeFileSync(mainBinPath, 'main-bin-stub');
       fs.writeFileSync(
@@ -52,113 +70,118 @@ describe('D0-4: Parameterized macOS inside-out signing & dual entitlements (ADR-
         '<?xml version="1.0"?><plist version="1.0"><dict><key>CFBundleExecutable</key><string>opcorbit-desktop</string></dict></plist>',
       );
 
-      const adHocPlan = buildInsideOutSigningPlan({
-        appPath,
-        signingIdentity: '-',
-        dryRun: true,
-      });
+      for (const identity of ['-', 'Developer ID Application: Example Corp (TEAMID1234)']) {
+        const plan = buildInsideOutSigningPlan({
+          appPath,
+          signingIdentity: identity,
+          dryRun: true,
+        });
+        const targets = plan.steps.map((s) => s.target);
+        const nodeIdx = targets.indexOf(nestedNode24);
+        const dylibIdx = targets.indexOf(nestedDylib);
+        const fwIdx = targets.indexOf(frameworkPath);
+        const appSignIdx = plan.steps.findIndex((s) => s.stage === 'main_app_bundle');
+        const verifyIdx = plan.steps.findIndex((s) => s.stage === 'verify_deep_strict');
 
-      expect(adHocPlan.isAdHoc).toBe(true);
-      expect(adHocPlan.mode).toBe('ad_hoc_zero_cost');
-      expect(adHocPlan.e14Status).toBe(E14_AD_HOC_STATUS);
-      expect(adHocPlan.e14Status).toBe('SKIPPED / PENDING_CERT');
+        expect(nodeIdx).toBeGreaterThanOrEqual(0);
+        expect(dylibIdx).toBeGreaterThanOrEqual(0);
+        expect(fwIdx).toBeGreaterThan(nodeIdx);
+        expect(fwIdx).toBeGreaterThan(dylibIdx);
+        expect(appSignIdx).toBeGreaterThan(fwIdx);
+        expect(verifyIdx).toBeGreaterThan(appSignIdx);
 
-      // Verify exact inside-out stage order:
-      // libinner.dylib -> Sub.framework -> node24 sidecar -> helper -> main .app -> codesign --verify
-      expect(adHocPlan.steps.map((s) => s.target)).toEqual([
-        dylibPath,
-        frameworkPath,
-        nodeSidecarPath,
-        helperPath,
-        appPath,
-        appPath,
-      ]);
-      expect(adHocPlan.steps.map((s) => s.stage)).toEqual([
-        '1_nested_libraries_and_frameworks',
-        '1_nested_libraries_and_frameworks',
-        '2_node24_sidecar_jit',
-        '3_helper_binaries',
-        '4_main_app_bundle',
-        '5_verify_deep_strict',
-      ]);
+        // Node 24 sidecar gets node24-sidecar.entitlements.plist; main app gets main-app.entitlements.plist
+        expect(plan.steps[nodeIdx]?.entitlements).toBe(NODE24_SIDECAR_ENTITLEMENTS_PATH);
+        expect(plan.steps[appSignIdx]?.entitlements).toBe(MAIN_APP_ENTITLEMENTS_PATH);
 
-      // Ad-hoc uses --force --sign - (NO --options runtime / --timestamp)
-      const sidecarStep = adHocPlan.steps[2];
-      expect(sidecarStep.entitlements).toBe(NODE24_SIDECAR_ENTITLEMENTS_PATH);
-      expect(sidecarStep.args).toEqual([
-        '--force',
-        '--sign',
-        '-',
-        '--entitlements',
-        NODE24_SIDECAR_ENTITLEMENTS_PATH,
-        nodeSidecarPath,
-      ]);
-
-      const mainStep = adHocPlan.steps[4];
-      expect(mainStep.entitlements).toBe(MAIN_APP_ENTITLEMENTS_PATH);
-      expect(mainStep.args).toEqual([
-        '--force',
-        '--sign',
-        '-',
-        '--entitlements',
-        MAIN_APP_ENTITLEMENTS_PATH,
-        appPath,
-      ]);
-
-      const verifyStep = adHocPlan.steps[5];
-      expect(verifyStep.args).toEqual([
-        '--verify',
-        '--deep',
-        '--strict',
-        '--verbose=2',
-        appPath,
-      ]);
-
-      // Even if execution runs in ad-hoc mode, E14 MUST remain SKIPPED / PENDING_CERT!
-      const execMock = vi.fn(() => ({ status: 0 }));
-      const liveAdHocPlan = buildInsideOutSigningPlan({
-        appPath,
-        signingIdentity: '-',
-        dryRun: false,
-      });
-      if (process.platform === 'darwin') {
-        const executed = executeSigningPlan(liveAdHocPlan, { execImpl: execMock });
-        expect(executed.verified).toBe(true);
-        expect(executed.e14Status).toBe('SKIPPED / PENDING_CERT');
-        expect(execMock).toHaveBeenCalledTimes(6);
+        if (identity === '-') {
+          expect(plan.e14Status).toBe(E14_AD_HOC_STATUS);
+          expect(plan.steps[nodeIdx]?.args).toEqual([
+            '--force',
+            '--sign',
+            '-',
+            '--entitlements',
+            NODE24_SIDECAR_ENTITLEMENTS_PATH,
+            nestedNode24,
+          ]);
+        } else {
+          expect(plan.steps[nodeIdx]?.args).toEqual([
+            '--force',
+            '--options',
+            'runtime',
+            '--timestamp',
+            '--sign',
+            identity,
+            '--entitlements',
+            NODE24_SIDECAR_ENTITLEMENTS_PATH,
+            nestedNode24,
+          ]);
+          expect(plan.steps[appSignIdx]?.args).toEqual([
+            '--force',
+            '--options',
+            'runtime',
+            '--timestamp',
+            '--sign',
+            identity,
+            '--entitlements',
+            MAIN_APP_ENTITLEMENTS_PATH,
+            appPath,
+          ]);
+        }
       }
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 
-      // Switching SIGNING_IDENTITY to official Developer ID automatically adds --options runtime --timestamp
+  it('refuses verified=true when Node 24 sidecar is missing and keeps E14 separate from single codesign verify (P1-07)', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'opcorbit-sign-empty-sidecar-'));
+    try {
+      const appPath = path.join(tmpDir, 'OpcOrbit Desktop.app');
+      fs.mkdirSync(path.join(appPath, 'Contents', 'MacOS'), { recursive: true });
+      fs.writeFileSync(path.join(appPath, 'Contents', 'MacOS', 'opcorbit-desktop'), 'stub');
+
       const certId = 'Developer ID Application: Example Corp (TEAMID1234)';
-      const certPlan = buildInsideOutSigningPlan({
+      const missingSidecarPlan = buildInsideOutSigningPlan({
         appPath,
         signingIdentity: certId,
-        dryRun: true,
+        dryRun: false,
       });
-      expect(certPlan.isAdHoc).toBe(false);
-      expect(certPlan.mode).toBe('apple_certificate_hardened_runtime');
-      expect(certPlan.steps[2].args).toEqual([
-        '--force',
-        '--options',
-        'runtime',
-        '--timestamp',
-        '--sign',
-        certId,
-        '--entitlements',
-        NODE24_SIDECAR_ENTITLEMENTS_PATH,
-        nodeSidecarPath,
-      ]);
-      expect(certPlan.steps[4].args).toEqual([
-        '--force',
-        '--options',
-        'runtime',
-        '--timestamp',
-        '--sign',
-        certId,
-        '--entitlements',
-        MAIN_APP_ENTITLEMENTS_PATH,
-        appPath,
-      ]);
+      expect(missingSidecarPlan.nodeSidecarCount).toBe(0);
+
+      const execMock = vi.fn(() => ({ status: 0 }));
+      if (process.platform === 'darwin') {
+        const resMissing = executeSigningPlan(missingSidecarPlan, { execImpl: execMock });
+        expect(resMissing.verified).toBe(false);
+        expect(resMissing.codesignVerified).toBe(false);
+        expect(resMissing.failureCode).toBe('MISSING_NODE24_SIDECAR');
+        expect(execMock).not.toHaveBeenCalled();
+
+        // Now add a real sidecar entry -> codesignVerified=true, yet E14 stays PENDING_E14_RESIGN_MATRIX!
+        const sidecarPath = path.join(appPath, 'Contents', 'Resources', 'sidecar', 'node');
+        fs.mkdirSync(path.dirname(sidecarPath), { recursive: true });
+        fs.writeFileSync(sidecarPath, 'node-stub');
+
+        const certPlan = buildInsideOutSigningPlan({
+          appPath,
+          signingIdentity: certId,
+          dryRun: false,
+        });
+        const resCert = executeSigningPlan(certPlan, { execImpl: execMock });
+        expect(resCert.codesignVerified).toBe(true);
+        expect(resCert.e14Status).toBe(E14_SINGLE_CERT_STATUS);
+        expect(resCert.e14Status).not.toBe('SIGNED_AND_VERIFIED_WITH_CERT');
+
+        // Ad-hoc live run keeps E14 = SKIPPED / PENDING_CERT
+        const adHocPlan = buildInsideOutSigningPlan({
+          appPath,
+          signingIdentity: '-',
+          dryRun: false,
+        });
+        const resAdHoc = executeSigningPlan(adHocPlan, { execImpl: execMock });
+        expect(resAdHoc.codesignVerified).toBe(true);
+        expect(resAdHoc.e14Status).toBe(E14_AD_HOC_STATUS);
+      }
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
