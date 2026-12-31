@@ -93,7 +93,7 @@ export function Overview({ bot, data, host, go, leave }: {
               </div>
             ) : <Row icon={<UserRound size={17} />} title={locationLabel}
               detail={authorizedLocations.map((location) => location.label).join('、') || emptyLocationLabel} onClick={() => go('access')} />}
-            <Row icon={<Layers size={17} />} title="默认模型" detail={data.defaultModel ?? (desktopCopy ? '未配置默认模型' : '部分接入 · 待宿主提供')}
+            <Row icon={<Layers size={17} />} title="默认模型" detail={data.defaultModel ?? (desktopCopy ? '未单独指定（随工作区默认）' : '部分接入 · 待宿主提供')}
               onClick={() => go('model')} />
             <Row icon={<Library size={17} />} title="可用知识" detail={data.knowledge ?? (desktopCopy ? '在知识页查看' : '部分接入 · 待宿主提供')}
               onClick={() => go('knowledge')} />

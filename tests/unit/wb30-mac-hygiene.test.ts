@@ -14,7 +14,7 @@ import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
 import { INTERNAL_SELF_USE_NOTICE } from '../../contracts/identity';
-import { containsMandatoryByosNotice, inspectUiCopy } from '../../contracts/ui-copy-guard';
+import { inspectUiCopy } from '../../contracts/ui-copy-guard';
 import { WorkComposer } from '../../features/assignment/wb30/chat/WorkComposer';
 import { createChatSubmissionGate } from '../../features/assignment/wb30/chat/submission';
 import type { ChatDestination } from '../../features/assignment/wb30/chat/types';
@@ -250,6 +250,7 @@ describe('E-T1-01 (unit): single-component SSR desktop copy hygiene & Web zero r
     );
     expect(inspectUiCopy(desktopEmptyLocText, 'main_card').ok).toBe(true);
     expect(desktopEmptyLocText).toContain('暂无适用项目');
+    expect(desktopEmptyLocText).toContain('未单独指定（随工作区默认）');
     expect(desktopEmptyLocText).not.toContain('可用位置');
     expect(desktopEmptyLocText).not.toContain('部分接入');
 
@@ -322,9 +323,10 @@ describe('E-T1-01 (unit): single-component SSR desktop copy hygiene & Web zero r
     expect(desktopNavText).toContain('固定功能暂不可用');
     expect(desktopNavText).not.toContain('部分接入');
     expect(desktopNavHtml).toContain('data-testid="byos-status-capsule"');
+    expect(desktopNavHtml).toContain('aria-label="内部自用模式"');
     expect(desktopNavHtml).toContain('aria-expanded="false"');
     expect(desktopNavHtml).toContain('aria-haspopup="dialog"');
-    expect(containsMandatoryByosNotice(desktopNavHtml)).toBe(true);
+    expect(desktopNavHtml).not.toContain('title="内部自用模式');
 
     // Web default preserves original partial-access status prefix and omits capsule
     const webNavHtml = renderToStaticMarkup(
@@ -386,5 +388,10 @@ describe('E-T1-02 (unit): WCAG AA >= 4.5:1 BYOS capsule/popover contrast & Unifi
     expect(wbSource).toMatch(/suppressPartialNotices=\{isDesktop\}/);
     expect(wbSource).toMatch(/desktopCopyMode=\{isDesktop\}/);
     expect(wbSource).toMatch(/if\s*\(\(!isDesktop\s*\|\|\s*dtoIsOfflineStub\)\s*&&\s*dto\.connectionId\s*!==\s*'conn-offline-stub'\)/);
+    // R1 guards: B11 never borrows chat/workspace channel when executionChannel is null,
+    // desktop drafting discloses local synthetic generation, and fallback overview never invents defaultModel
+    expect(wbSource).toMatch(/dto\.connectionId === 'conn-offline-stub' \|\| dto\.executionChannel == null \? 'offline-stub' : dto\.executionChannel/);
+    expect(wbSource).toContain('本地合成配置草稿（不消耗模型额度）');
+    expect(wbSource).not.toMatch(/defaultModel:\s*state\.engineSelection\.model/);
   });
 });

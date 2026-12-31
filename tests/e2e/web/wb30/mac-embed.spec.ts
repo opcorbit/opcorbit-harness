@@ -19,7 +19,10 @@ const BUNDLE_DIR = path.resolve(OUTPUT_DIR, 'bundle');
 
 interface HarnessRenderConfig {
   readonly chromeVariant: 'desktop' | 'web';
-  readonly executionChannel: 'byos_internal_self_use' | 'offline-stub';
+  readonly executionChannel: 'byos_internal_self_use' | 'byok' | 'offline-stub';
+  readonly simulateIp01Offline?: boolean;
+  readonly modelExecutionChannelOverride?: 'byos_internal_self_use' | 'byok' | 'offline-stub' | null;
+  readonly omitBotOverview?: boolean;
   readonly theme?: 'light' | 'dark';
 }
 
@@ -233,12 +236,106 @@ test('E-T1-02 (desktop Portal/fixed BYOS capsule): zero clipping in 1440x900 & 9
     await page.getByRole('heading', { name: '工作概览' }).click();
     await expect(popover).toHaveCount(0);
 
-    // Verify hover also opens the capsule popover and moving away closes it
+    // Verify hover while composer is focused closes on Escape WITHOUT stealing focus (#5111191758)
+    const composerInput = page.getByRole('textbox', { name: '消息' });
+    await composerInput.focus();
+    await expect(composerInput).toBeFocused();
+    await capsule.hover();
+    await expect(popover).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(popover).toHaveCount(0);
+    await expect(composerInput).toBeFocused();
+
+    // Move pointer away then re-hover to verify hover-open + hover-away close
+    await page.getByRole('heading', { name: '工作概览' }).hover();
     await capsule.hover();
     await expect(popover).toBeVisible();
     await page.getByRole('heading', { name: '工作概览' }).hover();
     await expect(popover).toHaveCount(0);
   }
+});
+
+test('E-T1-01 (non-IP01 desktop + WB30 offline-stub): cold H01, historical C03, post-send H01, and B11 null channel stay honest (no false green)', async ({ page }) => {
+  await mountWorkbench(page, {
+    chromeVariant: 'desktop',
+    executionChannel: 'offline-stub',
+    simulateIp01Offline: false,
+    modelExecutionChannelOverride: null,
+    theme: 'light',
+  });
+
+  // Cold-open H01 must prefetch target bot model and honestly show single 离线模拟 banner
+  await expect(page.locator('[data-testid="composer-execution-channel"]')).toHaveCount(1);
+  await expect(page.locator('[data-testid="composer-execution-channel"]')).toContainText('离线模拟');
+  expect(inspectUiCopy(await readVisibleSurfaceText(page), 'main_card')).toEqual({ ok: true, surface: 'main_card', violations: [] });
+
+  // Cold-open historical C03 must prefetch latestRunId via getRun and show single 离线模拟 banner
+  await page.getByRole('navigation', { name: '主导航' }).getByRole('button', { name: '对话' }).click();
+  await page.getByRole('button', { name: '首批试用方案', exact: true }).click();
+  await expect(page.getByRole('heading', { name: '首批试用方案' })).toBeVisible();
+  await expect(page.locator('[data-testid="workspace-execution-channel"]')).toHaveCount(0);
+  await expect(page.locator('[data-testid="composer-execution-channel"]')).toHaveCount(1);
+  await expect(page.locator('[data-testid="composer-execution-channel"]')).toContainText('离线模拟');
+
+  // Send a turn in C03, then switch back to H01: must STILL honestly show 离线模拟
+  const composerInput = page.getByRole('textbox', { name: '消息' });
+  await composerInput.fill('请复核首批 6 家名单');
+  await page.getByRole('button', { name: '发送' }).click();
+  await expect(composerInput).toHaveValue('');
+  await page.getByRole('navigation', { name: '主导航' }).getByRole('button', { name: '首页', exact: true }).click();
+  await expect(page.getByRole('heading', { name: '工作概览' })).toBeVisible();
+  await expect(page.locator('[data-testid="composer-execution-channel"]')).toHaveCount(1);
+  await expect(page.locator('[data-testid="composer-execution-channel"]')).toContainText('离线模拟');
+
+  // B11 with executionChannel: null + conn-offline-stub must NEVER borrow chat/workspace channel
+  await page.getByRole('navigation', { name: '主导航' }).getByRole('button', { name: '对话' }).click();
+  await page.getByRole('button', { name: '查看全部 Bot' }).click();
+  await page.getByRole('button', { name: '查看 研究员 概览' }).click();
+  await page.getByRole('tab', { name: '模型与用量' }).click();
+  const b11Text = await readVisibleSurfaceText(page);
+  expect(inspectUiCopy(b11Text, 'main_card')).toEqual({ ok: true, surface: 'main_card', violations: [] });
+  expect(b11Text).toContain('离线模拟');
+  expect(b11Text).not.toContain('BYOS 内部自用通道');
+  expect(b11Text).not.toContain('部分接入');
+});
+
+test('E-T1-01 (desktop BYOK + G-P1-01 honest CreateBot draft + #5111191750 fallback overview)', async ({ page }) => {
+  await mountWorkbench(page, {
+    chromeVariant: 'desktop',
+    executionChannel: 'byok',
+    omitBotOverview: true,
+    theme: 'light',
+  });
+
+  // Real BYOK hides simulated banner on H01
+  const h01Text = await readVisibleSurfaceText(page);
+  expect(inspectUiCopy(h01Text, 'main_card')).toEqual({ ok: true, surface: 'main_card', violations: [] });
+  expect(h01Text).not.toContain('离线模拟');
+  await expect(page.locator('[data-testid="composer-execution-channel"]')).toHaveCount(0);
+
+  // B06 -> CreateBotDialog honestly discloses local synthetic draft generation (G-P1-01)
+  await page.getByRole('navigation', { name: '主导航' }).getByRole('button', { name: '对话' }).click();
+  await page.getByRole('button', { name: '查看全部 Bot' }).click();
+  await page.getByRole('main').getByRole('button', { name: '新建 Bot' }).click();
+  await expect(page.getByText('本地合成配置草稿（不消耗模型额度）')).toBeVisible();
+  const dialogText = await readVisibleSurfaceText(page);
+  expect(inspectUiCopy(dialogText, 'main_card')).toEqual({ ok: true, surface: 'main_card', violations: [] });
+  await page.keyboard.press('Escape');
+
+  // B08 fallback overview (omitBotOverview: true) must NOT invent state.engineSelection.model as defaultModel (#5111191750)
+  await page.getByRole('button', { name: '查看 研究员 概览' }).click();
+  await expect(page.getByText('适用项目', { exact: true })).toBeVisible();
+  await expect(page.getByText('未单独指定（随工作区默认）', { exact: true })).toBeVisible();
+  const b08Text = await readVisibleSurfaceText(page);
+  expect(inspectUiCopy(b08Text, 'main_card')).toEqual({ ok: true, surface: 'main_card', violations: [] });
+  expect(b08Text).not.toContain('gemini-4-neon');
+  expect(b08Text).not.toContain('可用位置');
+  expect(b08Text).not.toContain('部分接入');
+
+  // B11 under real BYOK shows 企业 BYOK 通道 with 0 离线模拟
+  await page.getByRole('tab', { name: '模型与用量' }).click();
+  await expect(page.getByText('企业 BYOK 通道')).toBeVisible();
+  expect(await readVisibleSurfaceText(page)).not.toContain('离线模拟');
 });
 
 test('E-T1-01/02 (web chrome zero regression): keeps .wb30-notice, attachment notice, and 可用位置 unchanged', async ({ page }) => {

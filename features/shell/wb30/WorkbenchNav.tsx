@@ -252,9 +252,18 @@ export function WorkbenchNav({
     if (!capsuleOpen) return;
     const onKeyDown = (event: globalThis.KeyboardEvent) => {
       if (event.key !== 'Escape') return;
-      event.preventDefault();
-      event.stopPropagation();
-      closeCapsule(true);
+      const active = document.activeElement;
+      const focusInsideCapsule = Boolean(
+        active && (capsuleBtnRef.current?.contains(active) || capsulePopoverRef.current?.contains(active)),
+      );
+      if (capsulePinned || focusInsideCapsule) {
+        event.preventDefault();
+        event.stopPropagation();
+        closeCapsule(true);
+        return;
+      }
+      clearHoverTimer();
+      setCapsuleHovered(false);
     };
     const onPointerDown = (event: PointerEvent) => {
       const target = event.target as Node | null;
@@ -264,7 +273,7 @@ export function WorkbenchNav({
     document.addEventListener('keydown', onKeyDown, true);
     document.addEventListener('pointerdown', onPointerDown, true);
     return () => { document.removeEventListener('keydown', onKeyDown, true); document.removeEventListener('pointerdown', onPointerDown, true); };
-  }, [capsuleOpen, closeCapsule]);
+  }, [capsuleOpen, capsulePinned, closeCapsule, clearHoverTimer]);
 
   const enterCapsuleHover = () => { clearHoverTimer(); setCapsuleHovered(true); };
   const leaveCapsuleHover = () => {
@@ -614,7 +623,7 @@ export function WorkbenchNav({
             <button ref={capsuleBtnRef} type="button" className={styles.byosCapsule}
               data-testid={byosNoticeCapsule.testId ?? 'byos-status-capsule'}
               aria-label={byosNoticeCapsule.label} aria-haspopup="dialog" aria-expanded={capsuleOpen}
-              aria-controls={capsuleOpen ? capsulePopoverId : undefined} title={byosNoticeCapsule.fullNotice}
+              aria-controls={capsuleOpen ? capsulePopoverId : undefined}
               onMouseEnter={enterCapsuleHover} onMouseLeave={leaveCapsuleHover}
               onClick={() => (capsulePinned ? closeCapsule(false) : setCapsulePinned(true))}>
               <ShieldCheck aria-hidden="true" size={12} strokeWidth={1.9} /><span>自用</span>

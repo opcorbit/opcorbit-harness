@@ -34,7 +34,10 @@ import type { HttpCockpitAdapter } from '@opcorbit/plane1-cockpit-runtime/adapte
 
 export interface MacEmbedHarnessConfig {
   readonly chromeVariant: WorkbenchChromeVariant;
-  readonly executionChannel: 'byos_internal_self_use' | 'offline-stub';
+  readonly executionChannel: 'byos_internal_self_use' | 'byok' | 'offline-stub';
+  readonly simulateIp01Offline?: boolean;
+  readonly modelExecutionChannelOverride?: 'byos_internal_self_use' | 'byok' | 'offline-stub' | null;
+  readonly omitBotOverview?: boolean;
   readonly theme?: 'light' | 'dark';
 }
 
@@ -52,6 +55,11 @@ function ok<T>(data: T): Promise<Wb30ClientResponse<T>> {
 
 function createHarnessData(config: MacEmbedHarnessConfig) {
   const isOfflineStub = config.executionChannel === 'offline-stub';
+  const useIp01Offline = isOfflineStub && config.simulateIp01Offline !== false;
+  const effectiveModelChannel =
+    config.modelExecutionChannelOverride !== undefined
+      ? config.modelExecutionChannelOverride
+      : config.executionChannel;
   const now = Date.now();
   const isoAt = (offsetMs: number) => new Date(now + offsetMs).toISOString();
   const projectId = 'wb30-opcorbit';
@@ -352,10 +360,14 @@ function createHarnessData(config: MacEmbedHarnessConfig) {
     botId,
     modelRevision: 'modelrev-1',
     defaultModelId: 'gemini-4-neon',
-    connectionId: isOfflineStub ? 'conn-offline-stub' : 'conn-byos-local',
+    connectionId: isOfflineStub
+      ? 'conn-offline-stub'
+      : config.executionChannel === 'byok'
+        ? 'conn-byok-prod'
+        : 'conn-byos-local',
     connectionStatus: 'available',
     connectionStatusReason: null,
-    executionChannel: config.executionChannel,
+    executionChannel: effectiveModelChannel,
     budgetCents: 5000,
     currency: 'CNY',
     billingOwner: 'owner_personal',
@@ -391,7 +403,7 @@ function createHarnessData(config: MacEmbedHarnessConfig) {
   });
 
   const state: Plane1CockpitClientState = {
-    ip01: isOfflineStub
+    ip01: useIp01Offline
       ? {
           deploymentId: 'wb30-harness-offline',
           bootGeneration: 1,
@@ -404,7 +416,7 @@ function createHarnessData(config: MacEmbedHarnessConfig) {
           externalCustomerDeliveryBlocked: true,
         }
       : undefined,
-    executionMode: 'byos_internal_self_use',
+    executionMode: config.executionChannel === 'byok' ? 'byok' : 'byos_internal_self_use',
     bots: [
       { id: 'bot_cos', name: '幕僚长', status: 'idle', pendingNeedsYouCount: 0 },
       { id: 'bot_researcher', name: '研究员', status: 'idle', pendingNeedsYouCount: 1 },
@@ -510,7 +522,10 @@ function createHarnessData(config: MacEmbedHarnessConfig) {
       reconcileDecisionOperation: () => ok({ status: 'pending' as const, operationId: 'op-1', decisionId: 'dec-1', currentDecisionVersion: 1, versionChanged: false, keepLocked: true as const, reason: 'pending' }),
       listBots: () => ok(botsResult),
       listBotTemplates: () => ok(templatesResult),
-      getBotOverview: (botId: string) => ok(botOverviewDto(botId)),
+      getBotOverview: (botId: string) =>
+        config.omitBotOverview
+          ? Promise.resolve({ ok: false as const, status: 404, code: 'NOT_FOUND' as const, message: 'overview omitted', retryable: false, error: { code: 'NOT_FOUND' as const, httpStatus: 404, message: 'overview omitted', retryable: false } })
+          : ok(botOverviewDto(botId)),
       getBotRole: (botId: string) => ok(botRoleDto(botId)),
       getBotAccess: (botId: string) => ok(botAccessDto(botId)),
       getBotAccessAudit: (botId: string) => ok(botAccessAuditDto(botId)),

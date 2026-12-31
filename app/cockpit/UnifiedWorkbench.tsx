@@ -325,6 +325,9 @@ function Avatar({ id }: { id: string }) {
     </span>
   );
 }
+const resolveModelDtoChannel = (dto: Pick<ModelConfigResult, 'connectionId' | 'executionChannel'>) =>
+  dto.connectionId === 'conn-offline-stub' || dto.executionChannel == null ? 'offline-stub' : dto.executionChannel;
+
 export function UnifiedWorkbench({
   adapter, state, profile, readOnly: hostReadOnly, chromeVariant = 'web', storyOverlaySlot, disableUrlSync = false,
 }: UnifiedWorkbenchProps) {
@@ -594,13 +597,24 @@ export function UnifiedWorkbench({
   const currentPolicyEpoch = state.decisions[0]?.policyEpoch ?? wb30Recipient?.policyEpoch ?? 1;
   const makeWb30OperationId = (prefix: string) =>
     `${prefix}_${globalThis.crypto.randomUUID().replace(/-/g, '').slice(0, 20)}`;
+  const prefetchedModelsRef = useRef<{ adapter: HttpCockpitAdapter; keys: Set<string> }>({ adapter, keys: new Set() });
+  const prefetchedRunsRef = useRef<{ adapter: HttpCockpitAdapter; ids: Set<string> }>({ adapter, ids: new Set() });
+  if (prefetchedModelsRef.current.adapter !== adapter) prefetchedModelsRef.current = { adapter, keys: new Set() };
+  if (prefetchedRunsRef.current.adapter !== adapter) prefetchedRunsRef.current = { adapter, ids: new Set() };
   const activeChannelMeta = threadId ? latestChannelByConv[threadId] : undefined;
-  const latestThreadRun = threadId && latestRunIdByConv[threadId] ? wb30Runs[latestRunIdByConv[threadId]] : undefined;
+  const latestThreadRunId = threadId ? latestRunIdByConv[threadId] : undefined;
+  const latestThreadRun = latestThreadRunId ? wb30Runs[latestThreadRunId] : undefined;
+  const targetBotModelRead = target ? wb30BotModels[target] : undefined;
+  const targetBotModelChannel =
+    targetBotModelRead?.status === 'ready' ? resolveModelDtoChannel(targetBotModelRead.value) : undefined;
   const ip01OfflineOnly = Boolean(
     state.ip01 && (!state.ip01.channels?.length || state.ip01.channels.every((ch) => ch === 'offline-stub')),
   );
   const actualExecutionChannel =
-    activeChannelMeta?.channel ?? latestThreadRun?.actualExecutionChannel ?? (ip01OfflineOnly ? 'offline-stub' : state.executionMode);
+    activeChannelMeta?.channel ??
+    latestThreadRun?.actualExecutionChannel ??
+    targetBotModelChannel ??
+    (ip01OfflineOnly ? 'offline-stub' : state.executionMode);
   const isOfflineStubChannel = actualExecutionChannel === 'offline-stub';
   const executionChannel: ChatExecutionChannelInfo = {
     configuredModelId: state.engineSelection.model,
@@ -608,6 +622,29 @@ export function UnifiedWorkbench({
     actualModelVersion:
       activeChannelMeta?.modelVersion ?? latestThreadRun?.actualModelVersion ?? (isOfflineStubChannel ? 'offline-stub-v1' : undefined),
   };
+  useEffect(() => {
+    if (!isDesktop || state.ip01 || !index || !target || wb30BotModels[target]) return;
+    const projectId = index.projectId;
+    const key = `${projectId ?? ''}:${target}:${revision}`;
+    if (prefetchedModelsRef.current.keys.has(key)) return;
+    prefetchedModelsRef.current.keys.add(key);
+    let live = true, settled = false;
+    void adapter.wb30.getBotModel(target, projectId ? { kind: 'project', projectId } : undefined).then((res) => {
+      settled = true;
+      if (live) setWb30BotModels((prev) => ({ ...prev, [target]: res.ok ? { status: 'ready', value: res.data } : { status: 'error', message: res.message } }));
+    });
+    return () => { live = false; if (!settled) prefetchedModelsRef.current.keys.delete(key); };
+  }, [adapter, isDesktop, state.ip01, index, target, revision, wb30BotModels]);
+  useEffect(() => {
+    if (!latestThreadRunId || wb30Runs[latestThreadRunId] || prefetchedRunsRef.current.ids.has(latestThreadRunId)) return;
+    prefetchedRunsRef.current.ids.add(latestThreadRunId);
+    let live = true, settled = false;
+    void adapter.wb30.getRun(latestThreadRunId).then((res) => {
+      settled = true;
+      if (live && res.ok) setWb30Runs((prev) => ({ ...prev, [latestThreadRunId]: res.data }));
+    });
+    return () => { live = false; if (!settled) prefetchedRunsRef.current.ids.delete(latestThreadRunId); };
+  }, [adapter, latestThreadRunId, wb30Runs]);
   useEffect(() => {
     if (target && bots.some((b) => b.id === target)) return;
     if (target) {
@@ -3412,8 +3449,8 @@ export function UnifiedWorkbench({
   const rawProfileModelRead = profileBotId ? wb30BotModels[profileBotId] : undefined;
   const rawProfileUsageRead = profileBotId ? wb30BotUsages[profileBotId] : undefined;
   const profileModelActualChannel = rawProfileModelRead?.status === 'ready'
-    ? (rawProfileModelRead.value.executionChannel ?? (isOfflineStubChannel ? 'offline-stub' : actualExecutionChannel))
-    : actualExecutionChannel;
+    ? resolveModelDtoChannel(rawProfileModelRead.value)
+    : undefined;
   const profileModelIsOfflineStub = profileModelActualChannel === 'offline-stub';
   const profileModelRead: ProfileRead<ProfileModelWithRuntime> = !rawProfileModelRead
     ? { status: 'loading' }
@@ -3421,7 +3458,7 @@ export function UnifiedWorkbench({
       ? rawProfileModelRead
       : (() => {
           const dto = rawProfileModelRead.value;
-          const dtoActualChannel = dto.executionChannel ?? (isOfflineStubChannel ? 'offline-stub' : actualExecutionChannel);
+          const dtoActualChannel = resolveModelDtoChannel(dto);
           const dtoIsOfflineStub = dtoActualChannel === 'offline-stub';
           const defaultModels: readonly ProfileOption[] = [
             { id: 'gemini-4-neon', label: 'Gemini 4 Neon' },
@@ -4518,8 +4555,8 @@ export function UnifiedWorkbench({
                     return { ok: true, value: toDirectoryBot(res.data.bot) };
                   }}
                   drafting={{
-                    label: isDesktop && !isOfflineStubChannel
-                      ? '根据描述生成配置草稿'
+                    label: isDesktop
+                      ? '本地合成配置草稿（不消耗模型额度）'
                       : '离线合成草稿 · 记 1 笔合成用量（0 真实模型调用）',
                     billing: { kind: 'local' },
                     onGenerate: async ({ operationId, description, projectId: reqProjectId, space: reqSpace, signal }) => {
@@ -4587,12 +4624,13 @@ export function UnifiedWorkbench({
                               icon: item.icon && profileSuggestionIcons[item.icon],
                             })) : [],
                           ...(isDesktop ? {
-                            defaultModel: state.engineSelection.model || '默认模型',
                             knowledge: desktopOverviewKnowledge,
                             permissions: desktopOverviewPermissions,
                           } : {}),
                         } }
-                      : unavailableSetting('当前项目活动暂不可读取。')}
+                      : isDesktop
+                        ? { status: failed ? 'error' : 'loading', message: '当前项目活动暂不可读取。' }
+                        : unavailableSetting('当前项目活动暂不可读取。')}
                   role={profileRoleRead}
                   access={profileAccessRead}
                   model={profileModelRead}
