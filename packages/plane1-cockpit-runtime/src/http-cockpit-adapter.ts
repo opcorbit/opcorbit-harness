@@ -30,6 +30,11 @@ import {
   type Ip01Role,
   type Ip01View,
   PLANE1_SESSION_TOKEN_HEADER,
+  type AccessAuditResult,
+  type AccessPatchResult,
+  type AccessViewResult,
+  type BotUsageResult,
+  type ConfirmBotPreferenceCmd,
   type CopyBotCmd,
   type CopyBotResult,
   type CreateArtifactCmd,
@@ -38,9 +43,13 @@ import {
   type CreateBookmarkCmd,
   type CreateBookmarkResult,
   type CreateBotCmd,
+  type CreateBotPreferenceCmd,
+  type CreateBotPreferenceResult,
   type CreateBotPreviewCmd,
   type CreateBotPreviewResult,
   type CreateBotResult,
+  type CreateBotTrialInput,
+  type CreateBotTrialViewResult,
   type CreateBranchCmd,
   type CreateBranchResult,
   type CreateConversationCmd,
@@ -53,7 +62,10 @@ import {
   type GetArtifactPlanResult,
   type GetArtifactResult,
   type GetAttachmentSelectionResult,
+  type GetBotKnowledgeProjectionResult,
   type GetBotOverviewResult,
+  type GetBotPreferenceAuditResult,
+  type GetBotRoleViewResult,
   type GetBotTemplatesResult,
   type GetBotsResult,
   type GetConversationResult,
@@ -61,8 +73,15 @@ import {
   type GetHomeResult,
   type GetMessageEvidenceResult,
   type GetPlanResult,
+  type ModelConfigResult,
   type Wb30ThreadConversationResult,
-  type Wb30ThreadRunResult,
+  type PatchBotAccessCmd,
+  type PatchBotKnowledgeCmd,
+  type PatchBotKnowledgeResult,
+  type PatchBotModelCmd,
+  type PatchBotModelResult,
+  type PatchBotRoleInput,
+  type PatchBotRoleViewResult,
   type PauseBotCmd,
   type PauseBotResult,
   type Plane1BrowserPreviewResponse,
@@ -79,6 +98,7 @@ import {
   type Plane1WorktreesResponse,
   type ResumeBotCmd,
   type ResumeBotResult,
+  type RevokeBotPreferenceCmd,
   type SetDecisionDeferralCmd,
   type SetDecisionDeferralResult,
   type SetTaskCompletionCmd,
@@ -87,12 +107,14 @@ import {
   type StageContextResult,
   type StopRunCmd,
   type StopRunResult,
+  type UpdateBotPreferenceStateResult,
   type Wb30AttachmentRange,
   type Wb30ClientErrorCode,
   type Wb30ClientResponse,
   type Wb30OperationRecord,
   type Wb30Receipt,
   type Wb30Space,
+  type Wb30ThreadRunResult,
   type Wb30WireResponse,
   type WorkspaceIndex,
 } from './client-types.ts';
@@ -1858,6 +1880,199 @@ export class HttpCockpitAdapter implements CockpitAdapter {
         method: 'POST',
         body: cmd,
       }),
+
+    // Wave B1 · ROLE (B09)
+    getBotRole: (
+      botId: string,
+      space?: Wb30Space,
+    ): Promise<Wb30ClientResponse<GetBotRoleViewResult>> => {
+      const params = new URLSearchParams();
+      if (space) {
+        params.set('space', space.kind);
+        if (space.kind === 'project') params.set('projectId', space.projectId);
+      }
+      const qs = params.toString();
+      return this.wb30Request<GetBotRoleViewResult>(
+        `/bots/${encodeURIComponent(botId)}/role${qs ? `?${qs}` : ''}`,
+      );
+    },
+
+    patchBotRole: (
+      botId: string,
+      cmd: PatchBotRoleInput,
+    ): Promise<Wb30ClientResponse<PatchBotRoleViewResult>> =>
+      this.wb30Request<PatchBotRoleViewResult>(
+        `/bots/${encodeURIComponent(botId)}/role`,
+        { method: 'PATCH', body: cmd },
+      ),
+
+    createBotTrial: (
+      botId: string,
+      cmd: CreateBotTrialInput,
+      signal?: AbortSignal,
+    ): Promise<Wb30ClientResponse<CreateBotTrialViewResult>> =>
+      this.wb30Request<CreateBotTrialViewResult>(
+        `/bots/${encodeURIComponent(botId)}/trials`,
+        { method: 'POST', body: cmd, signal },
+      ),
+
+    // Wave B2 · ACCESS (B10)
+    getBotAccess: (
+      botId: string,
+      space?: Wb30Space,
+    ): Promise<Wb30ClientResponse<AccessViewResult>> => {
+      const params = new URLSearchParams();
+      if (space) {
+        params.set('space', space.kind);
+        if (space.kind === 'project') params.set('projectId', space.projectId);
+      }
+      const qs = params.toString();
+      return this.wb30Request<AccessViewResult>(
+        `/bots/${encodeURIComponent(botId)}/access${qs ? `?${qs}` : ''}`,
+      );
+    },
+
+    patchBotAccess: (
+      botId: string,
+      cmd: PatchBotAccessCmd,
+    ): Promise<Wb30ClientResponse<AccessPatchResult>> =>
+      this.wb30Request<AccessPatchResult>(
+        `/bots/${encodeURIComponent(botId)}/access`,
+        { method: 'PATCH', body: cmd },
+      ),
+
+    getBotAccessAudit: (
+      botId: string,
+      space?: Wb30Space,
+    ): Promise<Wb30ClientResponse<AccessAuditResult>> => {
+      const params = new URLSearchParams();
+      if (space) {
+        params.set('space', space.kind);
+        if (space.kind === 'project') params.set('projectId', space.projectId);
+      }
+      const qs = params.toString();
+      return this.wb30Request<AccessAuditResult>(
+        `/bots/${encodeURIComponent(botId)}/access/audit${qs ? `?${qs}` : ''}`,
+      );
+    },
+
+    // Wave B3 · MODEL (B11)
+    getBotModel: (
+      botId: string,
+      space?: Wb30Space,
+    ): Promise<Wb30ClientResponse<ModelConfigResult>> => {
+      const params = new URLSearchParams();
+      if (space) {
+        params.set('space', space.kind);
+        if (space.kind === 'project') params.set('projectId', space.projectId);
+      }
+      const qs = params.toString();
+      return this.wb30Request<ModelConfigResult>(
+        `/bots/${encodeURIComponent(botId)}/model${qs ? `?${qs}` : ''}`,
+      );
+    },
+
+    patchBotModel: (
+      botId: string,
+      cmd: PatchBotModelCmd,
+    ): Promise<Wb30ClientResponse<PatchBotModelResult>> =>
+      this.wb30Request<PatchBotModelResult>(
+        `/bots/${encodeURIComponent(botId)}/model`,
+        { method: 'PATCH', body: cmd },
+      ),
+
+    getBotUsage: (
+      botId: string,
+      query: Readonly<{ from: string; to: string; space?: Wb30Space }>,
+    ): Promise<Wb30ClientResponse<BotUsageResult>> => {
+      const params = new URLSearchParams({
+        from: query.from,
+        to: query.to,
+      });
+      if (query.space) {
+        params.set('space', query.space.kind);
+        if (query.space.kind === 'project') {
+          params.set('projectId', query.space.projectId);
+        }
+      }
+      return this.wb30Request<BotUsageResult>(
+        `/bots/${encodeURIComponent(botId)}/usage?${params.toString()}`,
+      );
+    },
+
+    // Wave B4 · KNOWLEDGE (B12)
+    getBotKnowledge: (
+      botId: string,
+      space?: Wb30Space,
+    ): Promise<Wb30ClientResponse<GetBotKnowledgeProjectionResult>> => {
+      const params = new URLSearchParams();
+      if (space) {
+        params.set('space', space.kind);
+        if (space.kind === 'project') params.set('projectId', space.projectId);
+      }
+      const qs = params.toString();
+      return this.wb30Request<GetBotKnowledgeProjectionResult>(
+        `/bots/${encodeURIComponent(botId)}/knowledge${qs ? `?${qs}` : ''}`,
+      );
+    },
+
+    getBotKnowledgeAudit: (
+      botId: string,
+      query?: Readonly<{ space?: Wb30Space; preferenceId?: string }>,
+    ): Promise<Wb30ClientResponse<GetBotPreferenceAuditResult>> => {
+      const params = new URLSearchParams();
+      if (query?.space) {
+        params.set('space', query.space.kind);
+        if (query.space.kind === 'project') {
+          params.set('projectId', query.space.projectId);
+        }
+      }
+      if (query?.preferenceId) {
+        params.set('preferenceId', query.preferenceId);
+      }
+      const qs = params.toString();
+      return this.wb30Request<GetBotPreferenceAuditResult>(
+        `/bots/${encodeURIComponent(botId)}/knowledge/audit${qs ? `?${qs}` : ''}`,
+      );
+    },
+
+    patchBotKnowledge: (
+      botId: string,
+      cmd: PatchBotKnowledgeCmd,
+    ): Promise<Wb30ClientResponse<PatchBotKnowledgeResult>> =>
+      this.wb30Request<PatchBotKnowledgeResult>(
+        `/bots/${encodeURIComponent(botId)}/knowledge`,
+        { method: 'PATCH', body: cmd },
+      ),
+
+    createBotPreference: (
+      botId: string,
+      cmd: CreateBotPreferenceCmd,
+    ): Promise<Wb30ClientResponse<CreateBotPreferenceResult>> =>
+      this.wb30Request<CreateBotPreferenceResult>(
+        `/bots/${encodeURIComponent(botId)}/preferences`,
+        { method: 'POST', body: cmd },
+      ),
+
+    confirmBotPreference: (
+      botId: string,
+      preferenceId: string,
+      cmd: ConfirmBotPreferenceCmd,
+    ): Promise<Wb30ClientResponse<UpdateBotPreferenceStateResult>> =>
+      this.wb30Request<UpdateBotPreferenceStateResult>(
+        `/bots/${encodeURIComponent(botId)}/preferences/${encodeURIComponent(preferenceId)}/confirm`,
+        { method: 'POST', body: cmd },
+      ),
+
+    revokeBotPreference: (
+      botId: string,
+      preferenceId: string,
+      cmd: RevokeBotPreferenceCmd,
+    ): Promise<Wb30ClientResponse<UpdateBotPreferenceStateResult>> =>
+      this.wb30Request<UpdateBotPreferenceStateResult>(
+        `/bots/${encodeURIComponent(botId)}/preferences/${encodeURIComponent(preferenceId)}/revoke`,
+        { method: 'POST', body: cmd },
+      ),
   };
 
   private async privateIp01Request<T>(route: string, body?: unknown, method?: 'PATCH'): Promise<T> {

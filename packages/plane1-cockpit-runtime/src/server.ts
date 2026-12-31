@@ -915,6 +915,53 @@ export class Plane1RuntimeServer {
         const projectSpace = { kind: 'project' as const, projectId: this.wb30ProjectId };
         const personalSpace = { kind: 'personal' as const };
         const seededAt = wb30Runtime.host.clock.nowIso();
+        wb30Runtime.accessStore.setSubjectPolicy({
+          tenantId: this.tenantId,
+          actorId: this.defaultActorId,
+          toolModes: {
+            attachment: 'allow',
+            web: 'allow',
+            write: 'allow',
+            send: 'deny',
+          },
+        });
+        for (const space of [projectSpace, personalSpace]) {
+          wb30Runtime.accessStore.setProjectPolicy({
+            tenantId: this.tenantId,
+            space,
+            toolModes: {
+              attachment: 'allow',
+              web: 'allow',
+              write: 'allow',
+              send: 'deny',
+            },
+          });
+        }
+        wb30Runtime.modelStore.seedConnection({
+          tenantId: this.tenantId,
+          connectionId: 'conn-offline-stub',
+          label: '本地离线模拟连接',
+          status: 'available',
+          executionChannel: 'offline-stub',
+          supportedModelIds: ['gemini-4-neon', 'gpt-6.3-astra', 'claude-opus-5.5', 'offline-stub-default'],
+          allowedBillingOwners: ['owner_personal', 'team_project'],
+          supportedCurrencies: ['CNY', 'USD'],
+          updatedAt: seededAt,
+        });
+        wb30Runtime.modelStore.seedOwnerBudget({
+          tenantId: this.tenantId,
+          billingOwner: 'owner_personal',
+          currency: 'CNY',
+          limitCents: 50_000,
+          updatedAt: seededAt,
+        });
+        wb30Runtime.modelStore.seedOwnerBudget({
+          tenantId: this.tenantId,
+          billingOwner: 'team_project',
+          currency: 'CNY',
+          limitCents: 200_000,
+          updatedAt: seededAt,
+        });
         for (const ws of this.loadedWorkspaces) {
           const defaultPrompt = `你是 ${ws.displayName}（${ws.slug}），严格基于已核对依据输出结论。`;
           wb30Runtime.directoryStore.seedBot({
@@ -938,6 +985,72 @@ export class Plane1RuntimeServer {
             sourceMode: 'seeded',
             createdByActorId: this.defaultActorId,
             createdAt: seededAt,
+            updatedAt: seededAt,
+          });
+          wb30Runtime.roleStore.seedRole({
+            botId: ws.id,
+            tenantId: this.tenantId,
+            ownerActorId: this.defaultActorId,
+            space: projectSpace,
+            allowedSpaces: [projectSpace, personalSpace],
+            botVersion: 1,
+            botRevision: 'botrev-1',
+            name: ws.displayName,
+            description: ws.slug,
+            instruction: defaultPrompt,
+            roleLabel: ws.slug,
+            policyEpoch: ownerWb30Actor.policyEpoch,
+            createdByActorId: this.defaultActorId,
+            createdAt: seededAt,
+            updatedAt: seededAt,
+          });
+          wb30Runtime.accessStore.seedBotAccess({
+            botId: ws.id,
+            tenantId: this.tenantId,
+            ownerActorId: this.defaultActorId,
+            permissionVersion: 1,
+            permissionRevision: 'perm-v1',
+            policyEpoch: ownerWb30Actor.policyEpoch,
+            skills: [
+              { skillId: 'verify', label: '资料核查', description: '核对选定资料，附上出处。', enabled: true, editable: true },
+              { skillId: 'compare', label: '方案对比', description: '整理差异、风险和待确认项。', enabled: true, editable: true },
+            ],
+            tools: [
+              { toolId: 'attachment', label: '读取附件', description: '只读取当前会话中选择的材料。', mode: 'allow', ceilingMode: 'allow', requiresWriteRole: false },
+              { toolId: 'web', label: '联网查证', description: '使用获准的搜索工具。', mode: 'confirm', ceilingMode: 'allow', requiresWriteRole: false },
+              { toolId: 'write', label: '写入项目文件', description: '仅限已加入的项目。', mode: 'allow', ceilingMode: 'allow', requiresWriteRole: true },
+              { toolId: 'send', label: '对外发送', description: '包括邮件和邀请。', mode: 'deny', ceilingMode: 'deny', requiresWriteRole: true },
+            ],
+            locations: [projectSpace, personalSpace],
+            createdAt: seededAt,
+            updatedAt: seededAt,
+          });
+          wb30Runtime.modelStore.seedBotModel({
+            botId: ws.id,
+            tenantId: this.tenantId,
+            ownerActorId: this.defaultActorId,
+            space: projectSpace,
+            allowedSpaces: [projectSpace, personalSpace],
+            modelVersion: 1,
+            modelRevision: 'modelrev-1',
+            policyEpoch: ownerWb30Actor.policyEpoch,
+            defaultModelId: 'gemini-4-neon',
+            connectionId: 'conn-offline-stub',
+            budgetCents: 5_000,
+            currency: 'CNY',
+            billingOwner: 'owner_personal',
+            unavailablePolicyId: 'ask',
+            createdAt: seededAt,
+            updatedAt: seededAt,
+          });
+          wb30Runtime.knowledgeStore.seedBot({
+            tenantId: this.tenantId,
+            botId: ws.id,
+            ownerActorId: this.defaultActorId,
+            allowedSpaces: [projectSpace, personalSpace],
+            knowledgeVersion: 1,
+            knowledgeRevision: 'kbrev-1',
+            policyEpoch: ownerWb30Actor.policyEpoch,
             updatedAt: seededAt,
           });
         }

@@ -2,14 +2,18 @@
  * Copyright 2026 OpcOrbit Contributors
  * SPDX-License-Identifier: Apache-2.0
  *
- * Unified OOH-WB1230-BE-IA Backend Facade, Collision-Safe Route Assembly & Persistent Snapshot Runtime.
+ * Unified OOH-WB1230-BE-IB Backend Facade, Cross-Slice Port Assembly & Persistent Snapshot Runtime.
  *
- * Assembles Wave A slices strictly in Codex dependency order without circular imports:
+ * Assembles Wave A + Wave B slices strictly in acyclic order without circular imports:
  *   A4 (`BotPolicyPort`) -> A1 (`ThreadService` / `ThreadReadPort`)
  *     -> A3 (`EvidenceService` / `ContextManifestPort`) -> A2 (`HomeService`)
+ *     -> B1 (`RoleService` / `BotRoleSnapshotReadPort`)
+ *     -> B2 (`AccessService` / `evaluateEffectiveToolAccess`)
+ *     -> B3 (`ModelService` / `ModelBudgetAndLedgerPort`)
+ *     -> B4 (`KnowledgeService` / `KnowledgeRefPort`)
  *
- * Registers all 4 domain route sets + `GET /api/plane1/ip01/wb30/operations/:id`
- * (32 collision-free routes total) onto a single `Wb30RouterRegistry`, with optional
+ * Registers all 8 domain route sets + `GET /api/plane1/ip01/wb30/operations/:id`
+ * (47 collision-free routes total) onto a single `Wb30RouterRegistry`, with optional
  * atomic write-to-disk snapshot persistence (`stateFile`) for full process-restart readback.
  */
 
@@ -21,6 +25,7 @@ import {
   WB30_ROUTE_PREFIX,
   createInMemoryWb30CoreHost,
   lookupOperation,
+  sha256Hex,
   wb30Err,
   wb30Ok,
   type BotPolicyPort,
@@ -38,6 +43,7 @@ import {
   type Wb30RouteMatch,
   type Wb30RouteSpec,
   type Wb30RouterRegistry,
+  type Wb30Space,
   type Wb30TransactionContext,
 } from './core/index.ts';
 import {
@@ -50,6 +56,9 @@ import {
 import {
   createThreadService,
   registerThreadRoutes,
+  type ThreadBotRoleSnapshotPort,
+  type ThreadModelBudgetPort,
+  type ThreadToolAccessPort,
   type Wb30ThreadService,
   type Wb30ThreadSnapshot,
 } from './thread/index.ts';
@@ -66,12 +75,44 @@ import {
   registerHomeRoutes,
   type HomeService,
 } from './home/index.ts';
+import {
+  InMemoryRoleStore,
+  createRoleService,
+  registerRoleRoutes,
+  type BotRoleSnapshotReadPort,
+  type RoleService,
+} from './role/index.ts';
+import {
+  InMemoryAccessStore,
+  createAccessService,
+  registerAccessRoutes,
+  type AccessService,
+} from './access/index.ts';
+import {
+  InMemoryModelStore,
+  createModelService,
+  registerModelRoutes,
+  type ModelBudgetAndLedgerPort,
+  type ModelService,
+  type ModelServicePorts,
+} from './model/index.ts';
+import {
+  InMemoryKnowledgeStore,
+  createKnowledgeService,
+  registerKnowledgeRoutes,
+  type KnowledgeService,
+  type KnowledgeSourceReadPort,
+} from './knowledge/index.ts';
 
 export const WB30_ASSEMBLY_ORDER = Object.freeze([
   'directory',
   'thread',
   'evidence',
   'home',
+  'role',
+  'access',
+  'model',
+  'knowledge',
 ] as const);
 
 export const WB30_OPERATIONS_ROUTE = `${WB30_ROUTE_PREFIX}/operations/:id` as const;
@@ -86,11 +127,15 @@ const ALLOWED_HTTP_METHODS: ReadonlySet<string> = new Set<Wb30HttpMethod>([
 
 const FORBIDDEN_KEY_SET: ReadonlySet<string> = new Set<string>(WB30_FORBIDDEN_KEYS);
 
-const DEFAULT_EMPTY_KNOWLEDGE_PORT: KnowledgeRefPort = Object.freeze({
-  async listConfirmedKnowledge() {
-    return wb30Ok(Object.freeze([]));
-  },
-});
+const DEFAULT_ESTIMATED_RUN_COST_CENTS = 10;
+
+export interface Wb30RunCostEstimateInput {
+  readonly botId: string;
+  readonly space: Wb30Space;
+  readonly budgetCents: number | null;
+  readonly currency: string;
+  readonly billingOwner: string;
+}
 
 export interface Wb30RuntimeOptions {
   readonly host?: InMemoryWb30CoreHost;
@@ -111,6 +156,10 @@ export interface Wb30RuntimeOptions {
   readonly seedDefaultTemplates?: boolean;
   readonly onRevokeBotDelegations?: DirectoryServicePorts['onRevokeBotDelegations'];
   readonly verifyResumeAuthorization?: DirectoryServicePorts['verifyResumeAuthorization'];
+  readonly beforeBudgetReserveCommit?: ModelServicePorts['beforeBudgetReserveCommit'];
+  /** Optional default per-run estimated budget reservation in minor units (default: 10). */
+  readonly defaultEstimatedRunCostCents?: number;
+  readonly estimateRunCostCents?: (input: Wb30RunCostEstimateInput) => number;
 }
 
 export interface Wb30DispatchRequest {
@@ -130,6 +179,10 @@ export interface Wb30Runtime {
   readonly restoredFromSnapshot: boolean;
   readonly directoryStore: InMemoryDirectoryStore;
   readonly homeStore: InMemoryHomeStore;
+  readonly roleStore: InMemoryRoleStore;
+  readonly accessStore: InMemoryAccessStore;
+  readonly modelStore: InMemoryModelStore;
+  readonly knowledgeStore: InMemoryKnowledgeStore;
   /** Wave A4: Directory & BotPolicyPort */
   readonly directory: DirectoryService;
   readonly botPolicyPort: BotPolicyPort;
@@ -141,6 +194,17 @@ export interface Wb30Runtime {
   readonly contextManifestPort: ContextManifestPort;
   /** Wave A2: Home & 409 Decision Reconciliation */
   readonly home: HomeService;
+  /** Wave B1: Role & BotRoleSnapshotReadPort */
+  readonly role: RoleService;
+  readonly roleSnapshotPort: BotRoleSnapshotReadPort;
+  /** Wave B2: Access & Real-Time Intersection Evaluator */
+  readonly access: AccessService;
+  /** Wave B3: Model, Atomic Budget Reservation & Unique Usage Ledger */
+  readonly model: ModelService;
+  readonly modelBudgetAndLedgerPort: ModelBudgetAndLedgerPort;
+  /** Wave B4: Knowledge & Confirmed KnowledgeRefPort */
+  readonly knowledge: KnowledgeService;
+  readonly knowledgeRefPort: KnowledgeRefPort;
 
   matchRoute(method: string, pathname: string): Wb30RouteMatch | null;
   listRoutes(): readonly Wb30RouteSpec<unknown>[];
@@ -203,10 +267,10 @@ function atomicWriteUtf8File(filePath: string, content: string, seq: number): vo
 }
 
 /**
- * Instantiates the complete Wave A1-A4 WB30 runtime strictly in Codex order:
- *   A4 (Directory / BotPolicyPort) -> A1 (Thread / ThreadReadPort)
- *     -> A3 (Evidence / ContextManifestPort) -> A2 (Home)
- * and registers all domain routes + `GET /api/plane1/ip01/wb30/operations/:id`.
+ * Instantiates the complete Wave A1-A4 + Wave B1-B4 WB30 runtime strictly in acyclic order:
+ *   A4 (Directory) -> A1 (Thread) -> A3 (Evidence) -> A2 (Home)
+ *     -> B1 (Role) -> B2 (Access) -> B3 (Model) -> B4 (Knowledge)
+ * and registers all 47 collision-free routes onto a single `Wb30RouterRegistry`.
  */
 export function createWb30Runtime(options?: Wb30RuntimeOptions): Wb30Runtime {
   const stateFile = options?.stateFile ? path.resolve(options.stateFile) : null;
@@ -239,7 +303,8 @@ export function createWb30Runtime(options?: Wb30RuntimeOptions): Wb30Runtime {
 
   // Re-entrant transaction runner via AsyncLocalStorage:
   // - Separate concurrent requests serialize strictly via `host.transactionRunner`.
-  // - Nested calls on the same async call chain join the active outer tx atomically.
+  // - Cross-slice calls on the same async call chain join the active outer tx atomically
+  //   with zero deadlock and shared rollback.
   // - Outermost commit atomically flushes `stateFile` when persistent storage is enabled.
   const activeTxStorage = new AsyncLocalStorage<Wb30TransactionContext>();
   const reentrantTransactionRunner: TransactionRunnerPort = {
@@ -281,8 +346,41 @@ export function createWb30Runtime(options?: Wb30RuntimeOptions): Wb30Runtime {
     verifyResumeAuthorization: options?.verifyResumeAuthorization,
   });
 
-  // Late-bound A3 reference used strictly at call time so module assembly remains acyclic (A4 -> A1 -> A3 -> A2).
+  // Late-bound cross-slice delegates (strictly call-time so assembly stays acyclic).
   let evidenceRef: EvidenceService | null = null;
+  let roleRef: RoleService | null = null;
+  let accessRef: AccessService | null = null;
+  let modelRef: ModelService | null = null;
+  let knowledgeRef: KnowledgeService | null = null;
+
+  const accessStore = new InMemoryAccessStore({ clock: host.clock });
+  const restoredAccess = host.getRestoredSliceSnapshot(accessStore.name);
+  if (restoredAccess !== undefined) {
+    accessStore.restoreSnapshot(restoredAccess);
+  }
+  host.registerTransactionalSlice(accessStore);
+
+  const modelStore = new InMemoryModelStore({ clock: host.clock });
+  const restoredModel = host.getRestoredSliceSnapshot(modelStore.name);
+  if (restoredModel !== undefined) {
+    modelStore.restoreSnapshot(restoredModel);
+  }
+  host.registerTransactionalSlice(modelStore);
+
+  const roleStore = new InMemoryRoleStore({ clock: host.clock });
+  const restoredRole = host.getRestoredSliceSnapshot(roleStore.name);
+  if (restoredRole !== undefined) {
+    roleStore.restoreSnapshot(restoredRole);
+  }
+  host.registerTransactionalSlice(roleStore);
+
+  const knowledgeStore = new InMemoryKnowledgeStore({ clock: host.clock });
+  const restoredKnowledge = host.getRestoredSliceSnapshot(knowledgeStore.name);
+  if (restoredKnowledge !== undefined) {
+    knowledgeStore.restoreSnapshot(restoredKnowledge);
+  }
+  host.registerTransactionalSlice(knowledgeStore);
+
   const contextManifestDelegate: ContextManifestPort = Object.freeze<ContextManifestPort>({
     async resolveContextManifest(actor, input) {
       if (!evidenceRef) {
@@ -292,6 +390,149 @@ export function createWb30Runtime(options?: Wb30RuntimeOptions): Wb30Runtime {
         );
       }
       return evidenceRef.resolveContextManifest(actor, input);
+    },
+  });
+
+  const roleSnapshotDelegate: ThreadBotRoleSnapshotPort =
+    Object.freeze<ThreadBotRoleSnapshotPort>({
+      async getCurrentRoleSnapshot(actor, input) {
+        if (!roleRef) {
+          return wb30Err('NOT_FOUND', 'Role snapshot port is not initialized.');
+        }
+        return roleRef.roleSnapshotPort.getCurrentRoleSnapshot(actor, input);
+      },
+    });
+
+  const threadToolAccessDelegate: ThreadToolAccessPort =
+    Object.freeze<ThreadToolAccessPort>({
+      async evaluateToolAccess(ctx, botId, toolId) {
+        if (!accessRef) {
+          return wb30Ok(undefined);
+        }
+        const existingAccess = await accessStore.getBotAccess(ctx.actor.tenantId, botId);
+        const existingDirBot = await directoryStore.getBot(ctx.actor.tenantId, botId);
+        const hasPolicy =
+          existingAccess !== null ||
+          existingDirBot === null ||
+          (await accessStore.getSubjectPolicy(ctx.actor.tenantId, ctx.actor.actorId, ctx.space)) !== null ||
+          (await accessStore.getProjectPolicy(ctx.actor.tenantId, ctx.space)) !== null;
+        if (!hasPolicy) {
+          return wb30Ok(undefined);
+        }
+        return accessRef.evaluateEffectiveToolAccess(ctx, botId, toolId);
+      },
+    });
+
+  const defaultEstimatedCost =
+    options?.defaultEstimatedRunCostCents ?? DEFAULT_ESTIMATED_RUN_COST_CENTS;
+
+  const threadModelBudgetDelegate: ThreadModelBudgetPort =
+    Object.freeze<ThreadModelBudgetPort>({
+      async reserveForRun(actor, input) {
+      if (!modelRef) {
+        return wb30Ok(null);
+      }
+      const existingModel = await modelStore.getBotModel(actor.tenantId, input.botId);
+      if (!existingModel) {
+        // Gracefully skip budget reservation only when bot has no model partition record
+        // (preserves standalone Wave A tests that seed directoryStore only).
+        return wb30Ok(null);
+      }
+      const estimatedCostCents = options?.estimateRunCostCents
+        ? options.estimateRunCostCents({
+            botId: existingModel.botId,
+            space: input.space,
+            budgetCents: existingModel.budgetCents,
+            currency: existingModel.currency,
+            billingOwner: existingModel.billingOwner,
+          })
+        : defaultEstimatedCost;
+
+      const reserveOpId = `op_rsv_${sha256Hex(`${input.operationId}:${input.requestId}`).slice(0, 24)}`;
+      const reserveRes = await modelRef.reserveBudget(actor, {
+        operationId: reserveOpId,
+        space: input.space,
+        expectedRevision: input.modelRevision,
+        expectedPolicyEpoch: input.expectedPolicyEpoch,
+        botId: input.botId,
+        runId: input.runId,
+        requestId: input.requestId,
+        estimatedCostCents,
+        currency: existingModel.currency,
+        actualExecutionChannel: input.actualExecutionChannel,
+        actualModelVersion: input.actualModelVersion,
+        billingOwner: existingModel.billingOwner,
+        conversationId: input.conversationId,
+      });
+      if (!reserveRes.ok) {
+        return reserveRes;
+      }
+      return wb30Ok(
+        Object.freeze({
+          modelRevisionSnapshot: reserveRes.data.snapshot.modelRevisionSnapshot,
+          configuredModelId: reserveRes.data.snapshot.configuredModelId,
+          connectionId: reserveRes.data.snapshot.connectionId,
+          billingOwner: reserveRes.data.snapshot.billingOwner,
+          currency: reserveRes.data.reservation.currency,
+        }),
+      );
+    },
+
+    async recordInitialUsage(actor, input) {
+      if (!modelRef) return;
+      const usageOpId = `op_usg_${sha256Hex(`${input.operationId}:${input.requestId}`).slice(0, 24)}`;
+      await modelRef.recordUsageFromRun(actor, {
+        operationId: usageOpId,
+        space: input.space,
+        expectedRevision: null,
+        expectedPolicyEpoch: input.expectedPolicyEpoch,
+        botId: input.botId,
+        runId: input.runId,
+        requestId: input.requestId,
+        receiptId: `init_${input.requestId}`,
+        conversationId: input.conversationId,
+        modelRevisionSnapshot: input.modelRevisionSnapshot,
+        configuredModelId: input.configuredModelId,
+        actualExecutionChannel: input.actualExecutionChannel,
+        actualModelVersion: input.actualModelVersion,
+        connectionId: input.connectionId,
+        billingOwner: input.billingOwner,
+        inputTokens: null,
+        outputTokens: null,
+        totalTokens: null,
+        costCents: null,
+        currency: null,
+        runState: 'active',
+      });
+    },
+
+    async settleOnTerminal(actor, input) {
+      if (!modelRef || input.usage.state !== 'confirmed') return;
+      const existingResv = await modelStore.getBudgetReservationByRequest(
+        actor.tenantId,
+        input.requestId,
+      );
+      if (!existingResv || existingResv.state === 'released') {
+        return;
+      }
+      const settleOpId = `op_stl_${sha256Hex(`${input.operationId}:${input.requestId}:${input.usage.receiptId}`).slice(0, 24)}`;
+      await modelRef.settleBudget(actor, {
+        operationId: settleOpId,
+        space: input.space,
+        expectedRevision: null,
+        expectedPolicyEpoch: input.expectedPolicyEpoch,
+        botId: input.botId,
+        runId: input.runId,
+        requestId: input.requestId,
+        settlementReceiptId: input.usage.receiptId,
+        inputTokens: input.usage.inputTokens,
+        outputTokens: input.usage.outputTokens,
+        totalTokens: input.usage.totalTokens,
+        actualCostCents: input.usage.costCents,
+        currency: input.usage.currency,
+        conversationId: input.conversationId,
+        runState: input.runState,
+      });
     },
   });
 
@@ -309,6 +550,9 @@ export function createWb30Runtime(options?: Wb30RuntimeOptions): Wb30Runtime {
     botPolicy: directory.botPolicyPort,
     contextManifest: contextManifestDelegate,
     offlineExecutor: host.executor,
+    roleSnapshotPort: roleSnapshotDelegate,
+    toolAccessPort: threadToolAccessDelegate,
+    modelBudgetPort: threadModelBudgetDelegate,
     getConversationContextMetadata: async (actor, input) => {
       if (!evidenceRef) {
         return Object.freeze({
@@ -322,6 +566,65 @@ export function createWb30Runtime(options?: Wb30RuntimeOptions): Wb30Runtime {
     initialSnapshot: restoredThread,
   });
 
+  // B4 -> A3 KnowledgeRefPort delegate
+  const knowledgeRefDelegate: KnowledgeRefPort = Object.freeze<KnowledgeRefPort>({
+    async listConfirmedKnowledge(actor, input) {
+      if (options?.knowledgeRefPort) {
+        return options.knowledgeRefPort.listConfirmedKnowledge(actor, input);
+      }
+      if (!knowledgeRef) {
+        return wb30Ok(Object.freeze([]));
+      }
+      return knowledgeRef.knowledgeRefPort.listConfirmedKnowledge(actor, input);
+    },
+  });
+
+  // B2 -> A3 ProjectAccessPort wiring (real-time 4-layer intersection + immutable denial audit)
+  const wiredProjectAccessPort: ProjectAccessPort = Object.freeze<ProjectAccessPort>({
+    async canWriteProject(actor, input) {
+      if (options?.projectAccessPort?.canWriteProject) {
+        const customCheck = await options.projectAccessPort.canWriteProject(actor, input);
+        if (!customCheck.ok) {
+          return customCheck;
+        }
+      }
+      if (!accessRef || !input.botId) {
+        return wb30Ok(undefined);
+      }
+      const targetSpace: Wb30Space = Object.freeze({
+        kind: 'project',
+        projectId: input.projectId,
+      });
+      const existingAccess = await accessStore.getBotAccess(actor.tenantId, input.botId);
+      const existingDirBot = await directoryStore.getBot(actor.tenantId, input.botId);
+      const hasPolicy =
+        existingAccess !== null ||
+        existingDirBot === null ||
+        (await accessStore.getSubjectPolicy(actor.tenantId, actor.actorId, targetSpace)) !== null ||
+        (await accessStore.getProjectPolicy(actor.tenantId, targetSpace)) !== null;
+      if (!hasPolicy) {
+        return wb30Ok(undefined);
+      }
+      const toolId = existingAccess?.tools.some((t) => t.toolId === 'artifact_save')
+        ? 'artifact_save'
+        : 'write';
+      const decision = await accessRef.evaluateEffectiveToolAccess(
+        {
+          actor,
+          space: targetSpace,
+          actionName: input.action,
+          targetResourceId: input.projectId,
+        },
+        input.botId,
+        toolId,
+      );
+      if (!decision.ok) {
+        return decision;
+      }
+      return wb30Ok(undefined);
+    },
+  });
+
   // 3. Wave A3 · EVIDENCE (`EvidenceService` & `ContextManifestPort`)
   const restoredEvidence = host.getRestoredSliceSnapshot('wb30-evidence');
   const evidence = createEvidenceService({
@@ -332,8 +635,8 @@ export function createWb30Runtime(options?: Wb30RuntimeOptions): Wb30Runtime {
     clock: host.clock,
     transactionRunner: reentrantTransactionRunner,
     threadReadPort: thread.readPort,
-    knowledgeRefPort: options?.knowledgeRefPort ?? DEFAULT_EMPTY_KNOWLEDGE_PORT,
-    projectAccessPort: options?.projectAccessPort,
+    knowledgeRefPort: knowledgeRefDelegate,
+    projectAccessPort: wiredProjectAccessPort,
     workItemCreator: options?.workItemCreator,
     attachmentTransferAllowed: options?.attachmentTransferAllowed ?? true,
     registerTransactionalSlice: (slice) => host.registerTransactionalSlice(slice),
@@ -358,7 +661,156 @@ export function createWb30Runtime(options?: Wb30RuntimeOptions): Wb30Runtime {
     threadReadPort: thread.readPort,
   });
 
-  // Register core operation terminal-state lookup + all 4 Wave A slices onto the single registry.
+  // 5. Wave B1 · ROLE (`RoleService` & `BotRoleSnapshotReadPort`)
+  const role = createRoleService({
+    authorize,
+    operationStore: host.operationStore,
+    auditStore: host.auditStore,
+    outboxStore: host.outboxStore,
+    clock: host.clock,
+    transactionRunner: reentrantTransactionRunner,
+    executor: host.executor,
+    store: roleStore,
+    botPolicyPort: directory.botPolicyPort,
+    onRoleRevisionCommitted: async (snapshot) => {
+      // Partitioned sync: update ONLY role-owned fields on directory read model
+      // (NEVER touches permissionRevision, modelRevision, or knowledgeRevision).
+      const dirBot = await directoryStore.getBot(snapshot.tenantId, snapshot.botId);
+      if (!dirBot) return;
+      await directoryStore.saveBot(
+        Object.freeze({
+          ...dirBot,
+          botVersion: snapshot.version,
+          botRevision: snapshot.botRevision,
+          name: snapshot.name,
+          responsibility: snapshot.description || dirBot.responsibility,
+          systemPrompt: snapshot.instruction,
+          updatedAt: snapshot.createdAt,
+        }),
+      );
+    },
+  });
+  roleRef = role;
+
+  // 6. Wave B2 · ACCESS (`AccessService` & `evaluateEffectiveToolAccess`)
+  const access = createAccessService({
+    authorize,
+    operationStore: host.operationStore,
+    auditStore: host.auditStore,
+    outboxStore: host.outboxStore,
+    clock: host.clock,
+    transactionRunner: reentrantTransactionRunner,
+    store: accessStore,
+    botPolicyPort: directory.botPolicyPort,
+  });
+  accessRef = access;
+
+  // 7. Wave B3 · MODEL (`ModelService` & `ModelBudgetAndLedgerPort`)
+  const rawModel = createModelService({
+    authorize,
+    operationStore: host.operationStore,
+    auditStore: host.auditStore,
+    outboxStore: host.outboxStore,
+    clock: host.clock,
+    transactionRunner: reentrantTransactionRunner,
+    store: modelStore,
+    beforeBudgetReserveCommit: options?.beforeBudgetReserveCommit,
+    onModelRevisionUpdated: async (actor, update) => {
+      // Partitioned sync: update ONLY modelRevision + defaultModelId on directory read model
+      // (NEVER touches botRevision, permissionRevision, or knowledgeRevision).
+      const dirBot = await directoryStore.getBot(actor.tenantId, update.botId);
+      if (!dirBot) return;
+      await directoryStore.saveBot(
+        Object.freeze({
+          ...dirBot,
+          modelRevision: update.modelRevision,
+          defaultModelId: update.defaultModelId,
+          updatedAt: host.clock.nowIso(),
+        }),
+      );
+    },
+  });
+
+  // Consistent lock ordering wrapper: always acquires `reentrantTransactionRunner` BEFORE
+  // `model`'s per-billingOwner mutex so concurrent `thread` + `model` calls cannot AB-BA deadlock.
+  const model: ModelService = Object.freeze<ModelService>({
+    store: rawModel.store,
+    get budgetAndLedgerPort(): ModelBudgetAndLedgerPort {
+      return model;
+    },
+    getBotModel: (actor, input) => rawModel.getBotModel(actor, input),
+    getBotUsage: (actor, query) => rawModel.getBotUsage(actor, query),
+    getRunModelSnapshot: (actor, input) => rawModel.getRunModelSnapshot(actor, input),
+    getBillingOwnerBudgetSummary: (actor, input) =>
+      rawModel.getBillingOwnerBudgetSummary(actor, input),
+    patchBotModel: (actor, cmd) =>
+      reentrantTransactionRunner.runInTransaction(() => rawModel.patchBotModel(actor, cmd)),
+    reserveBudget: (actor, cmd) =>
+      reentrantTransactionRunner.runInTransaction(() => rawModel.reserveBudget(actor, cmd)),
+    settleBudget: (actor, cmd) =>
+      reentrantTransactionRunner.runInTransaction(() => rawModel.settleBudget(actor, cmd)),
+    releaseBudget: (actor, cmd) =>
+      reentrantTransactionRunner.runInTransaction(() => rawModel.releaseBudget(actor, cmd)),
+    recordUsageFromRun: (actor, cmd) =>
+      reentrantTransactionRunner.runInTransaction(() => rawModel.recordUsageFromRun(actor, cmd)),
+    reconcileLateReceipt: (actor, cmd) =>
+      reentrantTransactionRunner.runInTransaction(() =>
+        rawModel.reconcileLateReceipt(actor, cmd),
+      ),
+  });
+  modelRef = model;
+
+  // 8. Wave B4 · KNOWLEDGE (`KnowledgeService` & `KnowledgeRefPort`)
+  // Composite source reader: respects seeded catalog overrides/denials first, then verifies
+  // real Wave A1 thread messages via `thread.readPort`.
+  const compositeSourceReadPort: KnowledgeSourceReadPort =
+    Object.freeze<KnowledgeSourceReadPort>({
+      async verifySourceReadable(actor, input) {
+      const seededCheck = await knowledgeStore.verifySourceReadable(actor, input);
+      if (seededCheck.ok || seededCheck.error.code !== 'NOT_FOUND') {
+        return seededCheck;
+      }
+      const msgRes = await thread.readPort.getMessageByRef(actor, input.sourceRef);
+      if (!msgRes.ok) {
+        return msgRes;
+      }
+      if (msgRes.data.ref.revision !== input.sourceVersion) {
+        return wb30Err(
+          'REVISION_CONFLICT',
+          `Source version "${input.sourceVersion}" does not match current revision "${msgRes.data.ref.revision}".`,
+          { currentRevision: msgRes.data.ref.revision },
+        );
+      }
+      const title =
+        msgRes.data.text.replace(/\s+/g, ' ').trim().slice(0, 60) ||
+        `消息 ${msgRes.data.ref.messageId}`;
+      return wb30Ok(
+        Object.freeze({
+          sourceRef: msgRes.data.ref,
+          sourceVersion: input.sourceVersion,
+          title,
+        }),
+        200,
+      );
+    },
+  });
+
+  const knowledge = createKnowledgeService({
+    authorize,
+    operationStore: host.operationStore,
+    auditStore: host.auditStore,
+    outboxStore: host.outboxStore,
+    clock: host.clock,
+    transactionRunner: reentrantTransactionRunner,
+    store: knowledgeStore,
+    libraryAclPort: knowledgeStore,
+    sourceReadPort: compositeSourceReadPort,
+    threadReadPort: thread.readPort,
+    botPolicyPort: directory.botPolicyPort,
+  });
+  knowledgeRef = knowledge;
+
+  // Register core operation lookup + all 8 Wave A + Wave B domain route sets onto ONE registry.
   const router = host.router;
   if (!router.has('GET', WB30_OPERATIONS_ROUTE)) {
     router.register({
@@ -383,8 +835,257 @@ export function createWb30Runtime(options?: Wb30RuntimeOptions): Wb30Runtime {
   registerThreadRoutes(router, thread);
   registerEvidenceRoutes(router, evidence);
   registerHomeRoutes(router, home);
+  registerRoleRoutes(router, role);
+  registerAccessRoutes(router, access);
+  registerModelRoutes(router, model);
+  registerKnowledgeRoutes(router, knowledge);
 
   persistenceArmed = true;
+
+  async function syncPostDispatchPartitions(
+    matched: Wb30RouteMatch,
+    actor: Wb30ActorContext,
+    result: Wb30Result<unknown>,
+  ): Promise<void> {
+    if (!result.ok || result.replayed) return;
+
+    const { slice, method, pattern } = matched.spec;
+
+    // Sync Wave A4 newly created bot into Wave B1-B4 partitions so B09-B12 tabs work immediately.
+    if (slice === 'directory' && method === 'POST' && pattern === `${WB30_ROUTE_PREFIX}/bots`) {
+      const created = result.data as { bot?: { botId: string; space: Wb30Space } };
+      const botId = created?.bot?.botId;
+      if (!botId) return;
+      await reentrantTransactionRunner.runInTransaction(async () => {
+        const dirBot = await directoryStore.getBot(actor.tenantId, botId);
+        if (!dirBot) return;
+        if (!(await roleStore.getRole(actor.tenantId, botId))) {
+          roleStore.seedRole({
+            botId,
+            tenantId: actor.tenantId,
+            ownerActorId: dirBot.ownerActorId,
+            space: dirBot.space,
+            allowedSpaces: dirBot.allowedSpaces,
+            botVersion: dirBot.botVersion,
+            botRevision: dirBot.botRevision,
+            name: dirBot.name,
+            description: dirBot.responsibility,
+            instruction: dirBot.systemPrompt || `你是 ${dirBot.name}。`,
+            roleLabel: dirBot.responsibility || dirBot.name,
+            policyEpoch: dirBot.policyEpoch,
+            createdByActorId: dirBot.createdByActorId,
+            createdAt: dirBot.createdAt,
+            updatedAt: dirBot.updatedAt,
+          });
+        }
+        if (!(await accessStore.getBotAccess(actor.tenantId, botId))) {
+          accessStore.seedBotAccess({
+            botId,
+            tenantId: actor.tenantId,
+            ownerActorId: dirBot.ownerActorId,
+            permissionVersion: 1,
+            permissionRevision: dirBot.permissionRevision,
+            policyEpoch: dirBot.policyEpoch,
+            skills: [
+              { skillId: 'verify', label: '资料核查', description: '核对选定资料，附上出处。', enabled: true, editable: true },
+              { skillId: 'compare', label: '方案对比', description: '整理差异、风险和待确认项。', enabled: false, editable: true },
+            ],
+            tools: [
+              { toolId: 'attachment', label: '读取附件', description: '只读取当前会话中选择的材料。', mode: 'allow', ceilingMode: 'allow', requiresWriteRole: false },
+              { toolId: 'web', label: '联网查证', description: '使用获准的搜索工具。', mode: 'confirm', ceilingMode: 'allow', requiresWriteRole: false },
+              { toolId: 'write', label: '写入项目文件', description: '仅限已加入的项目。', mode: 'confirm', ceilingMode: 'allow', requiresWriteRole: true },
+              { toolId: 'send', label: '对外发送', description: '包括邮件和邀请。', mode: 'deny', ceilingMode: 'deny', requiresWriteRole: true },
+            ],
+            locations: dirBot.allowedSpaces,
+            createdAt: dirBot.createdAt,
+            updatedAt: dirBot.updatedAt,
+          });
+        }
+        if (!(await modelStore.getBotModel(actor.tenantId, botId))) {
+          const conns = await modelStore.listConnections(actor.tenantId);
+          let defaultConn = conns.find((c) => c.status === 'available');
+          if (!defaultConn) {
+            defaultConn = modelStore.seedConnection({
+              tenantId: actor.tenantId,
+              connectionId: 'conn-offline-stub',
+              label: '本地离线模拟连接',
+              status: 'available',
+              executionChannel: 'offline-stub',
+              supportedModelIds: [dirBot.defaultModelId, 'gemini-4-neon', 'offline-stub-default'],
+              allowedBillingOwners: ['owner_personal', 'team_project'],
+              supportedCurrencies: ['CNY', 'USD'],
+              updatedAt: host.clock.nowIso(),
+            });
+          }
+          modelStore.seedBotModel({
+            botId,
+            tenantId: actor.tenantId,
+            ownerActorId: dirBot.ownerActorId,
+            space: dirBot.space,
+            allowedSpaces: dirBot.allowedSpaces,
+            modelVersion: 1,
+            modelRevision: dirBot.modelRevision,
+            policyEpoch: dirBot.policyEpoch,
+            defaultModelId: defaultConn.supportedModelIds.includes(dirBot.defaultModelId)
+              ? dirBot.defaultModelId
+              : (defaultConn.supportedModelIds[0] ?? 'offline-stub-default'),
+            connectionId: defaultConn.connectionId,
+            budgetCents: 5_000,
+            currency: defaultConn.supportedCurrencies[0] ?? 'CNY',
+            billingOwner: defaultConn.allowedBillingOwners[0] ?? 'owner_personal',
+            unavailablePolicyId: 'ask',
+            createdAt: dirBot.createdAt,
+            updatedAt: dirBot.updatedAt,
+          });
+        }
+        if (!(await knowledgeStore.getBot(actor.tenantId, botId))) {
+          knowledgeStore.seedBot({
+            tenantId: actor.tenantId,
+            botId,
+            ownerActorId: dirBot.ownerActorId,
+            allowedSpaces: dirBot.allowedSpaces,
+            knowledgeVersion: 1,
+            knowledgeRevision: dirBot.knowledgeRevision,
+            policyEpoch: dirBot.policyEpoch,
+            updatedAt: dirBot.updatedAt,
+          });
+        }
+      });
+      return;
+    }
+
+    // Sync Wave A4 structure-only bot copy with STRICT 0 copied grants / 0 copied memories.
+    if (
+      slice === 'directory' &&
+      method === 'POST' &&
+      pattern === `${WB30_ROUTE_PREFIX}/bots/:id/copy`
+    ) {
+      const copied = result.data as { bot?: { botId: string } };
+      const targetBotId = copied?.bot?.botId;
+      const sourceBotId = matched.params.id;
+      if (!targetBotId || !sourceBotId) return;
+      await reentrantTransactionRunner.runInTransaction(async () => {
+        const dirBot = await directoryStore.getBot(actor.tenantId, targetBotId);
+        if (!dirBot) return;
+        if (!(await roleStore.getRole(actor.tenantId, targetBotId))) {
+          roleStore.seedRole({
+            botId: targetBotId,
+            tenantId: actor.tenantId,
+            ownerActorId: dirBot.ownerActorId,
+            space: dirBot.space,
+            allowedSpaces: dirBot.allowedSpaces,
+            botVersion: dirBot.botVersion,
+            botRevision: dirBot.botRevision,
+            name: dirBot.name,
+            description: dirBot.responsibility,
+            instruction: dirBot.systemPrompt || `你是 ${dirBot.name}。`,
+            roleLabel: dirBot.responsibility || dirBot.name,
+            policyEpoch: dirBot.policyEpoch,
+            createdByActorId: dirBot.createdByActorId,
+            createdAt: dirBot.createdAt,
+            updatedAt: dirBot.updatedAt,
+          });
+        }
+        if (await accessStore.getBotAccess(actor.tenantId, sourceBotId)) {
+          await access.copyBotAccessStructureOnly(actor, {
+            sourceBotId,
+            targetBotId,
+            targetOwnerActorId: dirBot.ownerActorId,
+          });
+        }
+        if (!(await modelStore.getBotModel(actor.tenantId, targetBotId))) {
+          const conns = await modelStore.listConnections(actor.tenantId);
+          const defaultConn =
+            conns.find((c) => c.status === 'available') ??
+            modelStore.seedConnection({
+              tenantId: actor.tenantId,
+              connectionId: 'conn-offline-stub',
+              label: '本地离线模拟连接',
+              status: 'available',
+              executionChannel: 'offline-stub',
+              supportedModelIds: [dirBot.defaultModelId, 'gemini-4-neon', 'offline-stub-default'],
+              allowedBillingOwners: ['owner_personal', 'team_project'],
+              supportedCurrencies: ['CNY', 'USD'],
+              updatedAt: host.clock.nowIso(),
+            });
+          modelStore.seedBotModel({
+            botId: targetBotId,
+            tenantId: actor.tenantId,
+            ownerActorId: dirBot.ownerActorId,
+            space: dirBot.space,
+            allowedSpaces: dirBot.allowedSpaces,
+            modelVersion: 1,
+            modelRevision: dirBot.modelRevision,
+            policyEpoch: dirBot.policyEpoch,
+            defaultModelId: defaultConn.supportedModelIds.includes(dirBot.defaultModelId)
+              ? dirBot.defaultModelId
+              : (defaultConn.supportedModelIds[0] ?? 'offline-stub-default'),
+            connectionId: defaultConn.connectionId,
+            budgetCents: 5_000,
+            currency: defaultConn.supportedCurrencies[0] ?? 'CNY',
+            billingOwner: defaultConn.allowedBillingOwners[0] ?? 'owner_personal',
+            unavailablePolicyId: 'ask',
+            createdAt: dirBot.createdAt,
+            updatedAt: dirBot.updatedAt,
+          });
+        }
+        if (!(await knowledgeStore.getBot(actor.tenantId, targetBotId))) {
+          knowledgeStore.seedBot({
+            tenantId: actor.tenantId,
+            botId: targetBotId,
+            ownerActorId: dirBot.ownerActorId,
+            allowedSpaces: dirBot.allowedSpaces,
+            knowledgeVersion: 1,
+            knowledgeRevision: dirBot.knowledgeRevision,
+            policyEpoch: dirBot.policyEpoch,
+            updatedAt: dirBot.updatedAt,
+          });
+        }
+      });
+      return;
+    }
+
+    // Partitioned directory overview sync for B2 permissionRevision
+    if (
+      slice === 'access' &&
+      method === 'PATCH' &&
+      pattern === `${WB30_ROUTE_PREFIX}/bots/:id/access`
+    ) {
+      const patched = result.data as { botId?: string; permissionRevision?: string };
+      if (patched?.botId && patched?.permissionRevision) {
+        await reentrantTransactionRunner.runInTransaction(async () => {
+          const dirBot = await directoryStore.getBot(actor.tenantId, patched.botId!);
+          if (!dirBot) return;
+          await directoryStore.saveBot(
+            Object.freeze({
+              ...dirBot,
+              permissionRevision: patched.permissionRevision!,
+              updatedAt: host.clock.nowIso(),
+            }),
+          );
+        });
+      }
+      return;
+    }
+
+    // Partitioned directory overview sync for B4 knowledgeRevision
+    if (slice === 'knowledge' && method !== 'GET') {
+      const updated = result.data as { botId?: string; knowledgeRevision?: string };
+      if (updated?.botId && updated?.knowledgeRevision) {
+        await reentrantTransactionRunner.runInTransaction(async () => {
+          const dirBot = await directoryStore.getBot(actor.tenantId, updated.botId!);
+          if (!dirBot) return;
+          await directoryStore.saveBot(
+            Object.freeze({
+              ...dirBot,
+              knowledgeRevision: updated.knowledgeRevision!,
+              updatedAt: host.clock.nowIso(),
+            }),
+          );
+        });
+      }
+    }
+  }
 
   function matchRoute(method: string, pathname: string): Wb30RouteMatch | null {
     const upper = method.toUpperCase();
@@ -427,6 +1128,8 @@ export function createWb30Runtime(options?: Wb30RuntimeOptions): Wb30Runtime {
       actor: request.actor,
     });
 
+    await syncPostDispatchPartitions(matched, request.actor, result);
+
     if (stateFile && upper !== 'GET') {
       flushSnapshot();
     }
@@ -442,6 +1145,10 @@ export function createWb30Runtime(options?: Wb30RuntimeOptions): Wb30Runtime {
     restoredFromSnapshot,
     directoryStore,
     homeStore,
+    roleStore,
+    accessStore,
+    modelStore,
+    knowledgeStore,
     directory,
     botPolicyPort: directory.botPolicyPort,
     thread,
@@ -449,6 +1156,13 @@ export function createWb30Runtime(options?: Wb30RuntimeOptions): Wb30Runtime {
     evidence,
     contextManifestPort: evidence.contextManifestPort,
     home,
+    role,
+    roleSnapshotPort: role.roleSnapshotPort,
+    access,
+    model,
+    modelBudgetAndLedgerPort: model.budgetAndLedgerPort,
+    knowledge,
+    knowledgeRefPort: knowledge.knowledgeRefPort,
     matchRoute,
     listRoutes: () => router.list(),
     dispatch,
@@ -523,3 +1237,96 @@ export {
   type StoredHomeTaskRecord,
   type StoredUnreadUpdateRecord,
 } from './home/index.ts';
+export {
+  InMemoryRoleStore,
+  WB30_ROLE_DEFAULT_TRIAL_DISCLOSURE,
+  WB30_ROLE_ROUTES,
+  WB30_ROLE_TRIAL_ISOLATION,
+  createRoleService,
+  registerRoleRoutes,
+  type BotRoleDraftInput,
+  type BotRoleRecord,
+  type BotRoleRevisionRecord,
+  type BotRoleRevisionSnapshot,
+  type BotRoleSnapshotReadPort,
+  type BotTrialRecord,
+  type CreateBotTrialInput,
+  type CreateBotTrialViewResult,
+  type GetBotRoleInput,
+  type GetBotRoleViewResult,
+  type PatchBotRoleInput,
+  type PatchBotRoleViewResult,
+  type RoleRevisionHistoryEntry,
+  type RoleService,
+  type RoleServicePorts,
+  type RoleStorePort,
+  type SeedBotRoleInput,
+} from './role/index.ts';
+export {
+  InMemoryAccessStore,
+  WB30_ACCESS_ROUTES,
+  WB30_TOOL_ACCESS_MODES,
+  createAccessService,
+  evaluateEffectiveToolAccess,
+  registerAccessRoutes,
+  type AccessAuditEntryView,
+  type AccessAuditResult,
+  type AccessEvaluationCallContext,
+  type AccessPatchResult,
+  type AccessService,
+  type AccessServicePorts,
+  type AccessSkillView,
+  type AccessStorePort,
+  type AccessToolView,
+  type AccessViewResult,
+  type CopyBotAccessResult,
+  type EffectiveToolAccessDecision,
+  type SeedBotAccessInput,
+  type SeedProjectPolicyInput,
+  type SeedSubjectPolicyInput,
+} from './access/index.ts';
+export {
+  ALLOWED_UNAVAILABLE_POLICIES,
+  InMemoryModelStore,
+  MODEL_CONNECTION_STATUSES,
+  MODEL_EXECUTION_CHANNELS,
+  WB30_MODEL_ROUTES,
+  createModelService,
+  registerModelRoutes,
+  type BillingOwnerBudgetSummary,
+  type BotUsageLedgerEntry,
+  type BotUsageResult,
+  type BudgetReservationRecord,
+  type ModelBudgetAndLedgerPort,
+  type ModelConfigResult,
+  type ModelConnectionDescriptor,
+  type ModelConnectionStatus,
+  type ModelService,
+  type ModelServicePorts,
+  type ModelStorePort,
+  type RunModelSnapshot,
+  type SeedBotModelInput,
+  type SeedConnectionInput,
+  type SeedOwnerBudgetInput,
+  type SeedRunSnapshotInput,
+  type SeedUsageLedgerInput,
+} from './model/index.ts';
+export {
+  InMemoryKnowledgeStore,
+  WB30_KNOWLEDGE_ROUTES,
+  createKnowledgeRefPort,
+  createKnowledgeService,
+  registerKnowledgeRoutes,
+  type BotKnowledgeLinkRecord,
+  type BotPreferenceAuditRecord,
+  type GetBotKnowledgeProjectionResult,
+  type GetBotPreferenceAuditResult,
+  type KnowledgeLibraryAclPort,
+  type KnowledgeService,
+  type KnowledgeServicePorts,
+  type KnowledgeSourceReadPort,
+  type KnowledgeStorePort,
+  type SeedKnowledgeBotInput,
+  type SeedKnowledgeLibraryInput,
+  type SeedKnowledgeSourceInput,
+} from './knowledge/index.ts';

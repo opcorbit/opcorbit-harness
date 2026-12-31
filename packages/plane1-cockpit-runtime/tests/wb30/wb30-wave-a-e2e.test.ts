@@ -40,13 +40,7 @@ import {
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
-const WAVE_A_SCHEMA_SQL_PATHS = [
-  'core',
-  'directory',
-  'thread',
-  'evidence',
-  'home',
-].map((slice) => path.resolve(__dirname, `../../src/wb30/${slice}/schema.sql`));
+const MIGRATIONS_SQL_PATH = path.resolve(__dirname, '../../src/wb30/migrations.sql');
 
 const PROJECT_ID = 'proj_buycn';
 const PROJECT_SPACE = Object.freeze({ kind: 'project' as const, projectId: PROJECT_ID });
@@ -199,25 +193,43 @@ async function startWb30TestServer(options?: {
 }
 
 describe('OOH-WB1230-BE-IA · Wave A1-A4 End-to-End HTTP Integration', () => {
-  it('verifies acyclic assembly order A4->A1->A3->A2, 32 collision-free routes, append-only migrations.sql, and legacy #14/#16 compatibility', async () => {
+  it('verifies acyclic assembly order A4->A1->A3->A2->B1->B2->B3->B4, 47 collision-free routes, append-only migrations.sql, and legacy #14/#16 compatibility', async () => {
     const { addr, runtime } = await startWb30TestServer();
 
-    expect(runtime.assemblyOrder).toEqual(['directory', 'thread', 'evidence', 'home']);
-    expect(WB30_ASSEMBLY_ORDER).toEqual(['directory', 'thread', 'evidence', 'home']);
+    expect(runtime.assemblyOrder).toEqual([
+      'directory',
+      'thread',
+      'evidence',
+      'home',
+      'role',
+      'access',
+      'model',
+      'knowledge',
+    ]);
+    expect(WB30_ASSEMBLY_ORDER).toEqual([
+      'directory',
+      'thread',
+      'evidence',
+      'home',
+      'role',
+      'access',
+      'model',
+      'knowledge',
+    ]);
     const routes = runtime.listRoutes();
-    // 1 core operations + 8 directory + 6 thread + 12 evidence + 5 home = 32 routes
-    expect(routes).toHaveLength(32);
+    // 1 core + 8 directory + 6 thread + 12 evidence + 5 home + 3 role + 3 access + 3 model + 6 knowledge = 47 routes
+    expect(routes).toHaveLength(47);
     expect(routes.some((r) => r.method === 'GET' && r.pattern === '/api/plane1/ip01/wb30/operations/:id')).toBe(true);
 
-    // Static DDL audit on Wave A slice schema.sql files (combined migrations.sql lands in PR1b)
-    const sqlText = WAVE_A_SCHEMA_SQL_PATHS.map((p) => fs.readFileSync(p, 'utf8')).join('\n');
+    // Static DDL audit on combined migrations.sql
+    const sqlText = fs.readFileSync(MIGRATIONS_SQL_PATH, 'utf8');
     const sqlNoComments = sqlText.replace(/--[^\n]*/g, '');
     expect(sqlNoComments).not.toMatch(/\b(DROP|ALTER|TRUNCATE|DELETE)\b/i);
     const createdTables = [...sqlNoComments.matchAll(/CREATE\s+TABLE\s+IF\s+NOT\s+EXISTS\s+([a-z0-9_]+)/gi)].map(
       (m) => m[1],
     );
-    expect(createdTables).toHaveLength(21);
-    expect(new Set(createdTables).size).toBe(21);
+    expect(createdTables).toHaveLength(33);
+    expect(new Set(createdTables).size).toBe(33);
 
     // Legacy /api/plane1/health and /api/plane1/bots stay 100% intact
     const healthRes = await fetch(`${addr.url}/api/plane1/health`, {
