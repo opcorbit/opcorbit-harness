@@ -197,6 +197,24 @@ describe('D0-4: Parameterized macOS inside-out signing & minimal entitlements (A
       fs.writeFileSync(fakeTruncatedMachO, Buffer.from([0xcf, 0xfa, 0xed, 0xfe]));
       fs.chmodSync(fakeTruncatedMachO, 0o644);
 
+      // P1-E: 0755 28-byte fake Fat32 Mach-O header with 1 all-zero arch entry (offset=0, size=0) MUST be rejected!
+      const fakeZeroSliceFat = path.join(appPath, 'Contents', 'MacOS', 'node24-sidecar');
+      const zeroFatBuf = Buffer.alloc(28, 0);
+      zeroFatBuf.writeUInt32BE(0xcafebabe, 0); // FAT_MAGIC
+      zeroFatBuf.writeUInt32BE(1, 4); // nfat_arch = 1 (all-zero arch entry)
+      fs.writeFileSync(fakeZeroSliceFat, zeroFatBuf);
+      fs.chmodSync(fakeZeroSliceFat, 0o755);
+
+      // P1-E: 0755 Fat32 header pointing to non-Mach-O payload bytes MUST also be rejected!
+      const fakeBadPayloadFat = path.join(appPath, 'Contents', 'Helpers', 'node-sidecar');
+      const badPayloadFatBuf = Buffer.alloc(64, 0);
+      badPayloadFatBuf.writeUInt32BE(0xcafebabe, 0);
+      badPayloadFatBuf.writeUInt32BE(1, 4);
+      badPayloadFatBuf.writeUInt32BE(28, 8 + 8); // offset = 28
+      badPayloadFatBuf.writeUInt32BE(36, 8 + 12); // size = 36 (all zeros -> NOT MH_EXECUTE!)
+      fs.writeFileSync(fakeBadPayloadFat, badPayloadFatBuf);
+      fs.chmodSync(fakeBadPayloadFat, 0o755);
+
       const certId = 'Developer ID Application: Example Corp (TEAMID1234)';
       const missingSidecarPlan = buildInsideOutSigningPlan({
         appPath,
@@ -208,6 +226,8 @@ describe('D0-4: Parameterized macOS inside-out signing & minimal entitlements (A
       // Remove fake text script & stub before checking real Mach-O binary below
       fs.rmSync(fakeTextScript);
       fs.rmSync(fakeTruncatedMachO);
+      fs.rmSync(fakeZeroSliceFat);
+      fs.rmSync(fakeBadPayloadFat);
 
       const execMock = vi.fn(() => ({ status: 0 }));
       if (process.platform === 'darwin') {
@@ -227,11 +247,20 @@ describe('D0-4: Parameterized macOS inside-out signing & minimal entitlements (A
         expect(parsedCli.failureCode).toBe('MISSING_NODE24_SIDECAR');
         expect(parsedCli.verified).toBe(false);
 
-        // Now add a real executable Mach-O64 Node 24 binary under Contents/Helpers/node24 -> codesignVerified=true, yet E14 stays PENDING_E14_RESIGN_MATRIX!
-        const sidecarPath = path.join(appPath, 'Contents', 'Helpers', 'node24');
-        fs.mkdirSync(path.dirname(sidecarPath), { recursive: true });
-        fs.writeFileSync(sidecarPath, createValidMachO64ExecFixture());
-        fs.chmodSync(sidecarPath, 0o755);
+        // Positive control for P1-E: Valid Universal Fat32 Mach-O binary containing a real 64-bit MH_EXECUTE slice!
+        const validFatPath = path.join(appPath, 'Contents', 'Helpers', 'node24');
+        fs.mkdirSync(path.dirname(validFatPath), { recursive: true });
+        const thinExec = createValidMachO64ExecFixture();
+        const validFatBuf = Buffer.alloc(64 + thinExec.length, 0);
+        validFatBuf.writeUInt32BE(0xcafebabe, 0);
+        validFatBuf.writeUInt32BE(1, 4);
+        validFatBuf.writeUInt32BE(0x0100000c, 8); // CPU_TYPE_ARM64
+        validFatBuf.writeUInt32BE(0, 12);
+        validFatBuf.writeUInt32BE(64, 16); // offset = 64 (>= headerEnd 28)
+        validFatBuf.writeUInt32BE(thinExec.length, 20); // size = 64
+        thinExec.copy(validFatBuf, 64);
+        fs.writeFileSync(validFatPath, validFatBuf);
+        fs.chmodSync(validFatPath, 0o755);
 
         const certPlan = buildInsideOutSigningPlan({
           appPath,

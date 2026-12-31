@@ -901,9 +901,10 @@ function validateSanitizedSessionView(raw: unknown): SanitizedSessionView {
   if (typeof rec.api_base_url === 'string' && rec.api_base_url.trim().length > 0) {
     const urlCheck = validateBackendUrl(rec.api_base_url);
     if (!urlCheck.ok) {
+      // P2-D: Always emit static sanitized message without echoing input/normalized origin!
       throw {
         code: 'INVALID_RUNTIME_ORIGIN',
-        message: urlCheck.reason,
+        message: 'INVALID_RUNTIME_ORIGIN',
       } satisfies SecurityCommandError;
     }
     normalizedApiBase = urlCheck.normalized;
@@ -997,9 +998,10 @@ export async function getDesktopSessionState(): Promise<SanitizedSessionView> {
     if (cfg?.apiBaseUrl) {
       const check = validateBackendUrl(cfg.apiBaseUrl);
       if (!check.ok) {
+        // P2-D: Always emit static sanitized message without echoing input/normalized origin!
         throw {
           code: 'INVALID_RUNTIME_ORIGIN',
-          message: check.reason,
+          message: 'INVALID_RUNTIME_ORIGIN',
         } satisfies SecurityCommandError;
       }
       return {

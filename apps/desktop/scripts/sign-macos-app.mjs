@@ -231,10 +231,35 @@ const NON_BINARY_RESOURCE_EXTENSIONS = new Set([
 const MIN_MACHO_HEADER_BYTES = 28;
 const MH_EXECUTE = 2;
 
+function isThinMachOExecutableHeader(header, bytesRead) {
+  if (bytesRead < MIN_MACHO_HEADER_BYTES) return false;
+  const magicBE = header.readUInt32BE(0);
+  const magicLE = header.readUInt32LE(0);
+
+  // Thin 64-bit Mach-O (`MH_MAGIC_64` / `MH_CIGAM_64`, requires >= 32 bytes and MH_EXECUTE)
+  if (magicLE === 0xfeedfacf) {
+    return bytesRead >= 32 && header.readUInt32LE(12) === MH_EXECUTE;
+  }
+  if (magicBE === 0xfeedfacf) {
+    return bytesRead >= 32 && header.readUInt32BE(12) === MH_EXECUTE;
+  }
+  // Thin 32-bit Mach-O (`MH_MAGIC` / `MH_CIGAM`, requires >= 28 bytes and MH_EXECUTE)
+  if (magicLE === 0xfeedface) {
+    return header.readUInt32LE(12) === MH_EXECUTE;
+  }
+  if (magicBE === 0xfeedface) {
+    return header.readUInt32BE(12) === MH_EXECUTE;
+  }
+  return false;
+}
+
 /**
- * P1-07: Strictly requires BOTH executable permission bit AND a valid Mach-O / Fat binary header
- * (>= 28 bytes for thin 32-bit, >= 32 bytes for thin 64-bit with MH_EXECUTE filetype, or valid Fat header).
- * Rejects executable text scripts (0755) AND truncated 4-byte Mach-O magic stubs (0644/0755)!
+ * P1-07 + P1-E: Strictly requires BOTH executable permission bit AND a valid Mach-O / Fat binary:
+ * - Thin 32-bit/64-bit Mach-O: valid header length & `filetype === MH_EXECUTE (2)`;
+ * - Universal Fat32 (`0xcafebabe`/`0xbebafeca`) & Fat64 (`0xcafebabf`/`0xbfbafeca`):
+ *   valid `1 <= nfat_arch <= 16`, full arch table fits in file, AND EVERY slice validates
+ *   `size >= 28`, `offset >= headerEnd`, `offset + size <= fileSize`, and a thin `MH_EXECUTE` header
+ *   at `offset` (>= 1 valid slice, 0 zero-length/out-of-bounds/non-executable slices)!
  */
 function isExecutableMachOBinary(fullPath) {
   try {
@@ -248,29 +273,83 @@ function isExecutableMachOBinary(fullPath) {
       const read = fs.readSync(fd, header, 0, Math.min(32, st.size), 0);
       if (read < MIN_MACHO_HEADER_BYTES) return false;
 
+      if (isThinMachOExecutableHeader(header, read)) {
+        return true;
+      }
+
       const magicBE = header.readUInt32BE(0);
       const magicLE = header.readUInt32LE(0);
+      const isFat32BE = magicBE === 0xcafebabe;
+      const isFat32LE = magicLE === 0xcafebabe;
+      const isFat64BE = magicBE === 0xcafebabf;
+      const isFat64LE = magicLE === 0xcafebabf;
+      if (!isFat32BE && !isFat32LE && !isFat64BE && !isFat64LE) {
+        return false;
+      }
 
-      // Thin 64-bit Mach-O (requires >= 32-byte header and MH_EXECUTE filetype)
-      if (magicLE === 0xfeedfacf) {
-        return read >= 32 && header.readUInt32LE(12) === MH_EXECUTE;
+      const isBigEndian = isFat32BE || isFat64BE;
+      const isFat64 = isFat64BE || isFat64LE;
+      const entrySize = isFat64 ? 32 : 20;
+      const nfatArch = isBigEndian ? header.readUInt32BE(4) : header.readUInt32LE(4);
+      if (nfatArch < 1 || nfatArch > 16) {
+        return false;
       }
-      if (magicBE === 0xfeedfacf) {
-        return read >= 32 && header.readUInt32BE(12) === MH_EXECUTE;
+      const archTableBytes = nfatArch * entrySize;
+      const headerEnd = 8 + archTableBytes;
+      if (st.size < headerEnd) {
+        return false;
       }
-      // Thin 32-bit Mach-O (requires >= 28-byte header and MH_EXECUTE filetype)
-      if (magicLE === 0xfeedface) {
-        return header.readUInt32LE(12) === MH_EXECUTE;
+
+      const archTable = Buffer.alloc(archTableBytes);
+      const archRead = fs.readSync(fd, archTable, 0, archTableBytes, 8);
+      if (archRead !== archTableBytes) {
+        return false;
       }
-      if (magicBE === 0xfeedface) {
-        return header.readUInt32BE(12) === MH_EXECUTE;
+
+      const sliceHeader = Buffer.alloc(32);
+      for (let i = 0; i < nfatArch; i += 1) {
+        const base = i * entrySize;
+        let sliceOffset;
+        let sliceSize;
+        if (isFat64) {
+          const offsetBig = isBigEndian
+            ? archTable.readBigUInt64BE(base + 8)
+            : archTable.readBigUInt64LE(base + 8);
+          const sizeBig = isBigEndian
+            ? archTable.readBigUInt64BE(base + 16)
+            : archTable.readBigUInt64LE(base + 16);
+          if (
+            offsetBig > BigInt(Number.MAX_SAFE_INTEGER) ||
+            sizeBig > BigInt(Number.MAX_SAFE_INTEGER)
+          ) {
+            return false;
+          }
+          sliceOffset = Number(offsetBig);
+          sliceSize = Number(sizeBig);
+        } else {
+          sliceOffset = isBigEndian
+            ? archTable.readUInt32BE(base + 8)
+            : archTable.readUInt32LE(base + 8);
+          sliceSize = isBigEndian
+            ? archTable.readUInt32BE(base + 12)
+            : archTable.readUInt32LE(base + 12);
+        }
+
+        if (
+          sliceSize < MIN_MACHO_HEADER_BYTES ||
+          sliceOffset < headerEnd ||
+          sliceOffset + sliceSize > st.size
+        ) {
+          return false;
+        }
+        const toRead = Math.min(32, sliceSize);
+        sliceHeader.fill(0);
+        const sliceRead = fs.readSync(fd, sliceHeader, 0, toRead, sliceOffset);
+        if (!isThinMachOExecutableHeader(sliceHeader, sliceRead)) {
+          return false;
+        }
       }
-      // Universal Fat Mach-O binary (`0xcafebabe` big-endian header: 8-byte header + nfat_arch * 20 bytes)
-      if (magicBE === 0xcafebabe) {
-        const nfatArch = header.readUInt32BE(4);
-        return nfatArch >= 1 && nfatArch <= 16 && st.size >= 8 + nfatArch * 20;
-      }
-      return false;
+      return true;
     } finally {
       fs.closeSync(fd);
     }

@@ -16,9 +16,16 @@ import {
 import {
   clearPreviewArtifactVaultForTest,
   computeSha256Hex,
+  normalizeSecurityError,
   saveVerifiedArtifact,
   tamperPreviewArtifactBytesForTest,
+  type SanitizedSessionView,
 } from './tauriBridge';
+import {
+  classifyDesktopSessionView,
+  classifyNativeRevokeError,
+  startDesktopSessionBootPoll,
+} from './desktopSessionUi';
 import {
   applyThemePreferenceToDocument,
   computeWcagContrastRatio,
@@ -705,8 +712,9 @@ describe('R0-04b & Item 102 C5/C6: Persistent BYOS top bar, narrow-window re-log
       expect(html).not.toContain('执行本地与服务端双核验');
       expect(html).not.toContain('type="password"');
       expect(html).toContain('Tauri 2 原生宿主');
-      // Unauthenticated revoke button is disabled in Tauri mode
+      // Unauthenticated revoke button is disabled in Tauri mode, and retry button is disabled while loading (P2-A)
       expect(html).toMatch(/<button[^>]*disabled=""[^>]*data-testid="desktop-c01-revoke-btn"/);
+      expect(html).toMatch(/<button[^>]*disabled=""[^>]*data-testid="desktop-retry-bootstrap-btn"/);
       expect(invokeSpy).not.toHaveBeenCalled();
     } finally {
       if (previousWindow === undefined) {
@@ -715,5 +723,125 @@ describe('R0-04b & Item 102 C5/C6: Persistent BYOS top bar, narrow-window re-log
         (globalThis as Record<string, unknown>).window = previousWindow;
       }
     }
+  });
+
+  it('P2-A + Bugbot #5109416163 + P2-B: retries authenticating view until authenticated, cancels late poll on revoke, and clears in-progress revoke copy on admission refusal', async () => {
+    const baseView: SanitizedSessionView = {
+      connected: false,
+      runtime_connected: false,
+      authenticated: false,
+      locked: false,
+      lock_reason: 'BOOT_AUTH_IN_PROGRESS',
+      session_generation: 2,
+      issuer_fingerprint: 'a'.repeat(64),
+      principal_summary: null,
+      execution_mode: 'byos_internal_self_use',
+      transport_mode: 'tauri_ipc_zero_credential',
+      api_base_url: null,
+      browser_target_url: null,
+      runtime_pid: null,
+      allowed_origins: ['tauri://localhost'],
+      clean_exit_state: 'authenticating',
+      pending_revoke_locked: false,
+    };
+    const authedView: SanitizedSessionView = {
+      ...baseView,
+      connected: true,
+      runtime_connected: true,
+      authenticated: true,
+      lock_reason: null,
+      principal_summary: 'owner@local',
+      api_base_url: 'http://127.0.0.1:19640',
+      clean_exit_state: 'dirty',
+    };
+
+    // 1. P2-A: authenticating view schedules retry (NOT terminal UNAUTHENTICATED), then resolves authenticated!
+    expect(classifyDesktopSessionView(baseView, 0).kind).toBe('authenticating_retry');
+    vi.useFakeTimers();
+    try {
+      let currentGen = 1;
+      const loadingHistory: boolean[] = [];
+      const terminalFailures: string[] = [];
+      let authedResult: SanitizedSessionView | null = null;
+      let calls = 0;
+
+      const ctrl = startDesktopSessionBootPoll({
+        expectedGeneration: 1,
+        getCurrentGeneration: () => currentGen,
+        fetchSessionState: async () => {
+          calls += 1;
+          return calls === 1 ? baseView : authedView;
+        },
+        normalizeError: normalizeSecurityError,
+        onIssuerFingerprint: () => {},
+        onLoadingChange: (l) => loadingHistory.push(l),
+        onAuthenticated: (v) => {
+          authedResult = v;
+        },
+        onTerminalFailure: (m) => terminalFailures.push(m),
+      });
+
+      await vi.advanceTimersByTimeAsync(0);
+      expect(calls).toBe(1);
+      expect(terminalFailures).toEqual([]);
+      expect(authedResult).toBeNull();
+      expect(loadingHistory).toEqual([true]);
+
+      await vi.advanceTimersByTimeAsync(120);
+      expect(calls).toBe(2);
+      expect(terminalFailures).toEqual([]);
+      expect(authedResult).toEqual(authedView);
+      expect(loadingHistory).toEqual([true, false]);
+      ctrl.cancel();
+
+      // 2. P2-A + P0-02: Revoke bumping generation during authenticating backoff cancels retry and NEVER mounts cockpit!
+      let gen2 = 5;
+      let revokeAuthedMounted = false;
+      let revokeCalls = 0;
+      const ctrl2 = startDesktopSessionBootPoll({
+        expectedGeneration: 5,
+        getCurrentGeneration: () => gen2,
+        fetchSessionState: async () => {
+          revokeCalls += 1;
+          return revokeCalls === 1 ? baseView : authedView;
+        },
+        normalizeError: normalizeSecurityError,
+        onIssuerFingerprint: () => {},
+        onLoadingChange: () => {},
+        onAuthenticated: () => {
+          revokeAuthedMounted = true;
+        },
+        onTerminalFailure: () => {},
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(revokeCalls).toBe(1);
+      // Simulate revoke bumping sessionViewGenerationRef before timer fires
+      gen2 = 6;
+      await vi.advanceTimersByTimeAsync(240);
+      expect(revokeCalls).toBe(1);
+      expect(revokeAuthedMounted).toBe(false);
+      ctrl2.cancel();
+    } finally {
+      vi.useRealTimers();
+    }
+
+    // 3. P2-B: Admission rejections clear "正在执行原生撤权…" and request authoritative state refresh;
+    //    disk persistence failure stays locked without clearing lock!
+    for (const refusalCode of [
+      'INVALID_TARGET_CONTROL_EPOCH',
+      'REVOKE_SCOPE_MISMATCH',
+      'REVOKE_TARGET_MISMATCH',
+      'REVOKE_LOCK_CONFLICT',
+      'UNAUTHENTICATED',
+    ]) {
+      const plan = classifyNativeRevokeError(refusalCode);
+      expect(plan.refreshAuthoritativeState).toBe(true);
+      expect(plan.panelError).not.toContain('正在执行原生撤权');
+      expect(plan.bannerMessage).toContain(refusalCode);
+    }
+    const persistFail = classifyNativeRevokeError('REVOKE_LOCK_PERSIST_FAILED');
+    expect(persistFail.refreshAuthoritativeState).toBe(false);
+    expect(persistFail.panelError).toContain('SESSION_LOCKED');
+    expect(persistFail.panelError).toContain('REVOKE_LOCK_PERSIST_FAILED');
   });
 });

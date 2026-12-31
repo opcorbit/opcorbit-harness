@@ -228,7 +228,7 @@ describe('Native Tauri 2 __TAURI_INTERNALS__ WebView bridge & fail-closed gate t
         case 'malformed_null':
           return null;
         case 'non_loopback':
-          return { ...validView, api_base_url: 'https://evil.example.com' };
+          return { ...validView, api_base_url: 'https://evil-marker-xyz.example.com' };
         case 'bad_mode':
           return { ...validView, execution_mode: 'untrusted_mode' };
         case 'leaked_session_token':
@@ -279,9 +279,26 @@ describe('Native Tauri 2 __TAURI_INTERNALS__ WebView bridge & fail-closed gate t
     });
 
     mode = 'non_loopback';
-    await expect(getDesktopSessionState()).rejects.toMatchObject({
+    // P2-D: Both the directly thrown INVALID_RUNTIME_ORIGIN error AND normalizeSecurityError(err)
+    // MUST use a static sanitized message and NEVER echo the raw or normalized origin!
+    let nonLoopbackErr: unknown = null;
+    try {
+      await getDesktopSessionState();
+    } catch (err) {
+      nonLoopbackErr = err;
+    }
+    expect(nonLoopbackErr).toMatchObject({
       code: 'INVALID_RUNTIME_ORIGIN',
+      message: 'INVALID_RUNTIME_ORIGIN',
     });
+    expect(String((nonLoopbackErr as { message?: unknown })?.message ?? '')).not.toContain(
+      'evil-marker-xyz',
+    );
+    expect(normalizeSecurityError(nonLoopbackErr)).toEqual({
+      code: 'INVALID_RUNTIME_ORIGIN',
+      message: 'INVALID_RUNTIME_ORIGIN',
+    });
+    expect(normalizeSecurityError(nonLoopbackErr).message).not.toContain('evil-marker-xyz');
 
     mode = 'bad_mode';
     await expect(getDesktopSessionState()).rejects.toMatchObject({

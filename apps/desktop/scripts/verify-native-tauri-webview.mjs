@@ -209,28 +209,33 @@ export function evaluateFailClosedScenario({
   stderrText = '',
 }) {
   const leakedCount = observed.filter((r) => r.leakedSecret).length;
+  const expectedHealthStatus = mode === 'fail_closed_503' ? 503 : 200;
+  // P2-C: ONLY the single first matching startup probe is exempt; ANY other request (duplicate health,
+  // unmatched token GET /api/plane1/health, any other path/method, or any WebView request) fails closed!
+  const firstValidStartupProbeIdx = observed.findIndex(
+    (r) =>
+      r.method === 'GET' &&
+      r.pathname === '/api/plane1/health' &&
+      r.origin === null &&
+      r.tokenMatched === true &&
+      (r.requestRole === undefined || r.requestRole === 'startup_probe') &&
+      r.responseStatus === expectedHealthStatus,
+  );
   const rustHealthProbes = observed.filter(
     (r) =>
       r.method === 'GET' &&
       r.pathname === '/api/plane1/health' &&
       r.origin === null &&
-      r.tokenMatched &&
+      r.tokenMatched === true &&
       (r.requestRole === undefined || r.requestRole === 'startup_probe'),
   );
-  const expectedHealthStatus = mode === 'fail_closed_503' ? 503 : 200;
   const webviewRequests = observed.filter((r) => r.origin !== null);
-  // P1-09b: Fail-closed quiet window blocks ALL extra business HTTP methods (GET/POST/PUT/PATCH/DELETE),
-  // not just GET requests!
-  const cockpitHydrationRequests = observed.filter(
-    (r) =>
-      r.requestRole === 'business_ipc' ||
-      (r.pathname !== '/api/plane1/health' &&
-        r.pathname.startsWith('/api/plane1/')) ||
-      (r.pathname === '/api/plane1/health' && r.method !== 'GET'),
-  );
-  const probeStatusMatched =
-    rustHealthProbes.length >= 1 &&
-    rustHealthProbes.every((r) => r.responseStatus === expectedHealthStatus);
+  const extraRequests =
+    firstValidStartupProbeIdx >= 0
+      ? observed.filter((_, idx) => idx !== firstValidStartupProbeIdx)
+      : observed;
+  const cockpitHydrationRequests = extraRequests;
+  const probeStatusMatched = firstValidStartupProbeIdx >= 0;
   const quietSatisfied =
     !observation.probeTimedOut &&
     !observation.abortedDuringObservation &&
@@ -241,7 +246,7 @@ export function evaluateFailClosedScenario({
     quietSatisfied &&
     probeStatusMatched &&
     webviewRequests.length === 0 &&
-    cockpitHydrationRequests.length === 0 &&
+    extraRequests.length === 0 &&
     leakedCount === 0;
   const failKind =
     mode === 'fail_closed_503' ? 'HTTP 503' : 'malformed HTTP 200 payload';
@@ -666,15 +671,21 @@ export function evaluateHydrateAllProgress(observed) {
   const missing = REQUIRED_HYDRATE_ALL_ENDPOINTS.filter(
     (ep) => !completed[ep.key],
   ).map((ep) => ep.key);
+  const unmatchedTokenCount = observed.filter((r) => !r.tokenMatched).length;
+  const directWebviewCount = observed.filter((r) => r.origin !== null).length;
   return {
     startupHealthProbeSeen,
     businessBeforeStartupProbe,
     businessIpcRequestCount: businessIpcGets.length,
+    unmatchedTokenCount,
+    directWebviewCount,
     completed,
     missing,
     allCompleted:
       startupHealthProbeSeen &&
       !businessBeforeStartupProbe &&
+      unmatchedTokenCount === 0 &&
+      directWebviewCount === 0 &&
       missing.length === 0,
   };
 }

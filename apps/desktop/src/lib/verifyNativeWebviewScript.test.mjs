@@ -298,6 +298,50 @@ describe('verify-native-tauri-webview.mjs fail-closed post-probe quiet window ga
     expect(failClosedPostVerdict.passed).toBe(false);
     expect(failClosedPostVerdict.hydrationRequestCount).toBe(1);
 
+    // 3b. P2-C: Fail-closed quiet window rejects ANY 2nd request, including unmatched OR duplicate GET /api/plane1/health!
+    const unmatchedHealthAfter503 = [
+      mkRec('/api/plane1/health', 'startup_probe', 'GET', 503),
+      {
+        ...mkRec('/api/plane1/health', 'startup_probe', 'GET', 503),
+        tokenMatched: false,
+      },
+    ];
+    expect(
+      evaluateFailClosedScenario({
+        name: 'native_webview_fail_closed_503',
+        mode: 'fail_closed_503',
+        port: 61996,
+        observed: unmatchedHealthAfter503,
+        observation: {
+          probeTimedOut: false,
+          firstProbeAtMs: 0,
+          observedQuietMs: FAIL_CLOSED_POST_PROBE_WINDOW_MS,
+          quietWindowCompleted: true,
+          abortedDuringObservation: false,
+        },
+      }).passed,
+    ).toBe(false);
+
+    const duplicateHealthAfter503 = [
+      mkRec('/api/plane1/health', 'startup_probe', 'GET', 503),
+      mkRec('/api/plane1/health', 'startup_probe', 'GET', 503),
+    ];
+    expect(
+      evaluateFailClosedScenario({
+        name: 'native_webview_fail_closed_503',
+        mode: 'fail_closed_503',
+        port: 61996,
+        observed: duplicateHealthAfter503,
+        observation: {
+          probeTimedOut: false,
+          firstProbeAtMs: 0,
+          observedQuietMs: FAIL_CLOSED_POST_PROBE_WINDOW_MS,
+          quietWindowCompleted: true,
+          abortedDuringObservation: false,
+        },
+      }).passed,
+    ).toBe(false);
+
     // 4. Positive control: 1 startup_probe /health followed by ALL 7 business_ipc endpoints -> PASS!
     const fullObserved = [
       mkRec('/api/plane1/health', 'startup_probe'),
@@ -309,6 +353,23 @@ describe('verify-native-tauri-webview.mjs fail-closed post-probe quiet window ga
     expect(progress.businessBeforeStartupProbe).toBe(false);
     expect(progress.missing).toEqual([]);
     expect(progress.businessIpcRequestCount).toBe(7);
+
+    // 4b. P2-C: Extra unmatched-token health request fails BOTH evaluateHydrateAllProgress and evaluateReadyIpcScenario!
+    const withUnmatchedHealth = [
+      ...fullObserved,
+      {
+        ...mkRec('/api/plane1/health', 'startup_probe', 'GET', 200),
+        tokenMatched: false,
+      },
+    ];
+    expect(evaluateHydrateAllProgress(withUnmatchedHealth).allCompleted).toBe(false);
+    expect(
+      evaluateReadyIpcScenario({
+        name: 'native_webview_ready_ipc_hydration',
+        port: 61996,
+        observed: withUnmatchedHealth,
+      }).passed,
+    ).toBe(false);
 
     const readyVerdict = evaluateReadyIpcScenario({
       name: 'native_webview_ready_ipc_hydration',

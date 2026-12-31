@@ -50,6 +50,10 @@ import {
   type SanitizedSessionView,
 } from './lib/tauriBridge';
 import {
+  classifyNativeRevokeError,
+  startDesktopSessionBootPoll,
+} from './lib/desktopSessionUi';
+import {
   applyThemePreferenceToDocument,
   cycleThemePreference,
   detectSystemDarkMode,
@@ -500,30 +504,22 @@ export function App() {
 
   // Out-of-band Plane 1 sanitized session state via C3 zero-credential IPC;
   // P0-01 Hard Gate: ONLY mount business cockpit when `authenticated === true && !locked`!
-  // P0-02: Guards against late startup responses overtaking an in-flight/completed revoke via sessionViewGenerationRef.
+  // P0-02 + P2-A + Bugbot #5109416163: Handles `authenticating` loading state with bounded backoff
+  // polling while discarding late responses whenever `sessionViewGenerationRef` advances on revoke!
   useEffect(() => {
-    let cancelled = false;
     const reqGen = ++sessionViewGenerationRef.current;
     setPlane1Loading(true);
     setPlane1Error(null);
     setCockpitHydrationError(null);
 
-    void getDesktopSessionState()
-      .then((view) => {
-        if (cancelled || sessionViewGenerationRef.current !== reqGen) return;
-        if (view.issuer_fingerprint && !/^0{64}$/.test(view.issuer_fingerprint)) {
-          setLastKnownIssuerFingerprint(view.issuer_fingerprint);
-        }
-        if (!view.authenticated || view.locked) {
-          setPlane1Session(null);
-          setPlane1Error(
-            view.locked
-              ? `SESSION_LOCKED: ${view.lock_reason ?? '桌面会话已按 Fail-Closed 锁定'}（clean_exit=${view.clean_exit_state}）`
-              : `UNAUTHENTICATED: 请先通过 macOS 原生认证单完成身份认证（clean_exit=${view.clean_exit_state}，业务组件 0 挂载）`,
-          );
-          setPlane1Loading(false);
-          return;
-        }
+    const controller = startDesktopSessionBootPoll({
+      expectedGeneration: reqGen,
+      getCurrentGeneration: () => sessionViewGenerationRef.current,
+      fetchSessionState: getDesktopSessionState,
+      normalizeError: normalizeSecurityError,
+      onIssuerFingerprint: (fp) => setLastKnownIssuerFingerprint(fp),
+      onLoadingChange: (loading) => setPlane1Loading(loading),
+      onAuthenticated: (view) => {
         setPlane1Session(view);
         if (
           view.execution_mode === 'byos_internal_self_use' ||
@@ -532,18 +528,15 @@ export function App() {
         ) {
           setExecutionMode(view.execution_mode);
         }
-        setPlane1Loading(false);
-      })
-      .catch((err: unknown) => {
-        if (cancelled || sessionViewGenerationRef.current !== reqGen) return;
-        const normalized = normalizeSecurityError(err);
+      },
+      onTerminalFailure: (message) => {
         setPlane1Session(null);
-        setPlane1Error(`${normalized.code}: ${normalized.message}`);
-        setPlane1Loading(false);
-      });
+        setPlane1Error(message);
+      },
+    });
 
     return () => {
-      cancelled = true;
+      controller.cancel();
     };
   }, [plane1RetryNonce]);
 
@@ -1134,34 +1127,18 @@ export function App() {
           );
         } catch (err) {
           const normalized = normalizeSecurityError(err);
-          // P0-02: Distinguish persistence error from validation/conflict/auth rejections!
-          if (normalized.code === 'REVOKE_LOCK_PERSIST_FAILED') {
+          // P0-02 + P2-B: Distinguish persistence failure from admission/validation rejections!
+          // Admission rejections clear the in-progress "正在执行原生撤权…" copy and re-query
+          // authoritative desktop session state rather than staying stuck or restoring stale cache.
+          const plan = classifyNativeRevokeError(normalized.code);
+          setRevokeError(plan.bannerMessage);
+          setPlane1Error(plan.panelError);
+          if (plan.refreshAuthoritativeState) {
+            setRevokedCleared(false);
+            setPlane1RetryNonce((n) => n + 1);
+          } else {
             setPlane1Session(null);
             setRevokedCleared(true);
-            const persistErrMsg =
-              '原生撤权锁持久化失败（REVOKE_LOCK_PERSIST_FAILED）：在途流已断开且会话已锁定，请重试撤权或检查本地磁盘权限。';
-            setPlane1Error(`SESSION_LOCKED: ${persistErrMsg}`);
-            setRevokeError(persistErrMsg);
-          } else if (normalized.code === 'REVOKE_LOCK_CONFLICT') {
-            const conflictMsg =
-              '原生撤权被拒绝（REVOKE_LOCK_CONFLICT）：该部署分区已存在其他主体的未决撤权锁，原锁保持未改动。';
-            setPlane1Error(`SESSION_LOCKED: ${conflictMsg}`);
-            setRevokeError(conflictMsg);
-          } else if (normalized.code === 'INVALID_TARGET_CONTROL_EPOCH') {
-            const epochMsg =
-              '原生撤权参数无效（INVALID_TARGET_CONTROL_EPOCH）：目标控制代次必须为正整数，会话状态未改动。';
-            setRevokeError(epochMsg);
-          } else if (
-            normalized.code === 'UNAUTHENTICATED' ||
-            normalized.code === 'REVOKE_TARGET_MISMATCH' ||
-            normalized.code === 'REVOKE_SCOPE_MISMATCH'
-          ) {
-            const authMsg = `原生撤权未获准入（${normalized.code}）：请先确认当前已认证桌面会话分区。`;
-            setRevokeError(authMsg);
-          } else {
-            const genericMsg = `原生撤权未完成（${normalized.code}）：请重试或通过原生认证单核验会话状态。`;
-            setPlane1Error(`SESSION_LOCKED: ${genericMsg}`);
-            setRevokeError(genericMsg);
           }
         }
         return;
@@ -2028,7 +2005,12 @@ export function App() {
                   <button
                     type="button"
                     className="btn primary"
-                    onClick={() => setPlane1RetryNonce((n) => n + 1)}
+                    disabled={plane1Loading}
+                    onClick={() => {
+                      if (!plane1Loading) {
+                        setPlane1RetryNonce((n) => n + 1);
+                      }
+                    }}
                     data-testid="desktop-retry-bootstrap-btn"
                   >
                     <RefreshCw size={13} aria-hidden="true" />
