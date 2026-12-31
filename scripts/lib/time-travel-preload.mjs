@@ -25,12 +25,85 @@
  */
 
 import { syncBuiltinESMExports } from 'node:module';
+import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import workerThreads from 'node:worker_threads';
 
 const DAY_MS = 86_400_000;
 const STATE_SYMBOL = Symbol.for('opcorbit.timeTravelState');
 const PRELOAD_PATH = fileURLToPath(import.meta.url);
+const INITIAL_CWD = process.cwd();
+
+// Strict Worker-allowed Node CLI flags that are safe to forward from `process.execArgv`
+// when a caller omits `options.execArgv`. Process-level V8/debug/eval flags such as
+// `--max-old-space-size`, `--max-semi-space-size`, `--expose-gc`, `--prof`, `-e`, etc.
+// are intentionally excluded because Node 24 rejects them in explicit Worker `execArgv`
+// (`ERR_WORKER_INVALID_EXEC_ARGV`).
+const WORKER_SAFE_VALUE_FLAGS = new Set([
+  '-r',
+  '--require',
+  '--import',
+  '--loader',
+  '--experimental-loader',
+  '-C',
+  '--conditions',
+  '--unhandled-rejections',
+  '--disable-warning',
+  '--dns-result-order',
+  '--input-type',
+  '--redirect-warnings',
+]);
+
+const WORKER_SAFE_BOOL_FLAGS = new Set([
+  '--enable-source-maps',
+  '--no-warnings',
+  '--trace-warnings',
+  '--no-deprecation',
+  '--throw-deprecation',
+  '--trace-deprecation',
+  '--trace-uncaught',
+  '--pending-deprecation',
+  '--preserve-symlinks',
+  '--preserve-symlinks-main',
+  '--no-addons',
+  '--experimental-strip-types',
+  '--no-experimental-strip-types',
+  '--experimental-transform-types',
+  '--no-experimental-transform-types',
+  '--experimental-vm-modules',
+  '--experimental-detect-module',
+  '--no-experimental-detect-module',
+  '--experimental-require-module',
+  '--no-experimental-require-module',
+  '--experimental-import-meta-resolve',
+]);
+
+const SKIPPED_VALUE_FLAGS = new Set([
+  '-e',
+  '--eval',
+  '-p',
+  '--print',
+  '--max-old-space-size',
+  '--max-semi-space-size',
+  '--max-http-header-size',
+  '--inspect-port',
+  '--cpu-prof-dir',
+  '--cpu-prof-name',
+  '--cpu-prof-interval',
+  '--heap-prof-dir',
+  '--heap-prof-name',
+  '--heap-prof-interval',
+  '--title',
+  '--diagnostic-dir',
+  '--report-dir',
+  '--report-filename',
+  '--report-signal',
+  '--test-name-pattern',
+  '--test-reporter',
+  '--test-reporter-destination',
+  '--test-shard',
+  '--watch-path',
+]);
 
 function applyShiftedDateToGlobal(days, offsetMs) {
   const sym = Symbol.for('opcorbit.timeTravelState');
@@ -126,29 +199,115 @@ function applyShiftedDateToGlobal(days, offsetMs) {
   return state;
 }
 
+function isPreloadSpecifier(specifier) {
+  if (typeof specifier !== 'string' || specifier.length === 0) {
+    return false;
+  }
+  if (specifier === PRELOAD_PATH) {
+    return true;
+  }
+  try {
+    if (specifier.startsWith('file://')) {
+      return fileURLToPath(specifier) === PRELOAD_PATH;
+    }
+    return (
+      path.resolve(specifier) === PRELOAD_PATH ||
+      path.resolve(INITIAL_CWD, specifier) === PRELOAD_PATH
+    );
+  } catch {
+    return false;
+  }
+}
+
 function hasPreloadRequireFlag(execArgv) {
   for (let i = 0; i < execArgv.length; i++) {
     const arg = execArgv[i];
-    if ((arg === '--require' || arg === '-r') && execArgv[i + 1] === PRELOAD_PATH) {
+    if ((arg === '--require' || arg === '-r') && isPreloadSpecifier(execArgv[i + 1])) {
       return true;
     }
-    if (arg === `--require=${PRELOAD_PATH}` || arg === `-r=${PRELOAD_PATH}`) {
+    if (arg.startsWith('--require=') && isPreloadSpecifier(arg.slice('--require='.length))) {
+      return true;
+    }
+    if (arg.startsWith('-r=') && isPreloadSpecifier(arg.slice('-r='.length))) {
       return true;
     }
   }
   return false;
 }
 
+function extractWorkerSafeInheritedExecArgv(argv) {
+  const safe = [];
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (typeof arg !== 'string' || !arg.startsWith('-')) {
+      continue;
+    }
+
+    const eqIdx = arg.indexOf('=');
+    if (eqIdx !== -1) {
+      const flag = arg.slice(0, eqIdx);
+      const val = arg.slice(eqIdx + 1);
+      if (!WORKER_SAFE_VALUE_FLAGS.has(flag)) {
+        continue;
+      }
+      // Deduplicate our own preload (injected once as `--require PRELOAD_PATH` below).
+      if (
+        (flag === '--import' || flag === '--require' || flag === '-r') &&
+        isPreloadSpecifier(val)
+      ) {
+        continue;
+      }
+      safe.push(arg);
+      continue;
+    }
+
+    if (WORKER_SAFE_BOOL_FLAGS.has(arg)) {
+      safe.push(arg);
+      continue;
+    }
+
+    if (WORKER_SAFE_VALUE_FLAGS.has(arg)) {
+      const nextVal = argv[i + 1];
+      if (nextVal !== undefined) {
+        i++;
+        if (
+          (arg === '--import' || arg === '--require' || arg === '-r') &&
+          isPreloadSpecifier(nextVal)
+        ) {
+          continue;
+        }
+        safe.push(arg, nextVal);
+      }
+      continue;
+    }
+
+    if (SKIPPED_VALUE_FLAGS.has(arg)) {
+      // Consume paired value of skipped process-level flags (e.g. `--max-old-space-size 512`, `-e code`).
+      if (i + 1 < argv.length) {
+        i++;
+      }
+    }
+  }
+  return safe;
+}
+
 function buildTimeTravelWorkerOptions(options, days) {
   const nextOptions = options ? { ...options } : {};
-  const baseExecArgv = Array.isArray(nextOptions.execArgv)
-    ? [...nextOptions.execArgv]
-    : [...process.execArgv];
-
-  if (!hasPreloadRequireFlag(baseExecArgv)) {
-    baseExecArgv.push('--require', PRELOAD_PATH);
+  if (options && options.execArgv !== undefined) {
+    if (Array.isArray(options.execArgv)) {
+      const explicitExecArgv = [...options.execArgv];
+      if (!hasPreloadRequireFlag(explicitExecArgv)) {
+        explicitExecArgv.push('--require', PRELOAD_PATH);
+      }
+      nextOptions.execArgv = explicitExecArgv;
+    }
+  } else {
+    const inheritedExecArgv = extractWorkerSafeInheritedExecArgv(process.execArgv);
+    if (!hasPreloadRequireFlag(inheritedExecArgv)) {
+      inheritedExecArgv.push('--require', PRELOAD_PATH);
+    }
+    nextOptions.execArgv = inheritedExecArgv;
   }
-  nextOptions.execArgv = baseExecArgv;
 
   if (
     nextOptions.env &&

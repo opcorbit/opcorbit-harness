@@ -552,6 +552,187 @@ describe('engineering OS gate', { concurrency: 8 }, () => {
       0,
     );
   });
+
+  test('clock-determinism AST guard models CFG exits (break/return/throw/switch-fallthrough/try-catch/loops/short-circuit) and two-phase beforeAll->beforeEach hook ordering', async (t) => {
+    const { root, write } = await fixture(t);
+    const expiryKey = 'expires' + 'At';
+    const bombIso = '2026-12-31T00:00:00.000Z';
+
+    // 1. do { if (!vi.isFakeTimers()) break; vi.useFakeTimers({ now: 0 }); } while (false) -> MUST fail
+    await write('tests/unit/cfg-do-break.test.ts', [
+      "it('break skips the freeze', () => {",
+      '  do {',
+      '    if (!vi.isFakeTimers()) break;',
+      '    vi.useFakeTimers({ now: 0 });',
+      '  } while (false);',
+      `  const ${expiryKey} = '${bombIso}';`,
+      `  void ${expiryKey};`,
+      '});',
+      '',
+    ].join('\n'));
+
+    // 2. switch fallthrough + switch early break -> MUST fail
+    await write('tests/unit/cfg-switch.test.ts', [
+      "it('restored case falls through', () => {",
+      '  vi.useFakeTimers({ now: 0 });',
+      '  switch (vi.isFakeTimers()) {',
+      '    case true:',
+      '      vi.useRealTimers();',
+      '    default: {',
+      `      const ${expiryKey} = '${bombIso}';`,
+      `      void ${expiryKey};`,
+      '      break;',
+      '    }',
+      '  }',
+      '});',
+      "it('switch early break after restore', () => {",
+      '  vi.useFakeTimers({ now: 0 });',
+      '  switch (vi.isFakeTimers()) {',
+      '    case true:',
+      '      vi.useRealTimers();',
+      '      if (Math.random() > 0.5) break;',
+      '      vi.useFakeTimers({ now: 0 });',
+      '      break;',
+      '    default:',
+      '      break;',
+      '  }',
+      `  const ${expiryKey} = '${bombIso}';`,
+      `  void ${expiryKey};`,
+      '});',
+      '',
+    ].join('\n'));
+
+    // 3. try/catch: restore+throw into catch, and restore+mayThrow+refreeze with empty catch -> MUST fail
+    await write('tests/unit/cfg-try-catch.test.ts', [
+      "it('try restores and throws into catch', () => {",
+      '  vi.useFakeTimers({ now: 0 });',
+      '  try {',
+      '    vi.useRealTimers();',
+      "    throw new Error('boom');",
+      '  } catch {',
+      `    const ${expiryKey} = '${bombIso}';`,
+      `    void ${expiryKey};`,
+      '  }',
+      '});',
+      "it('try restores before throwable call then refreezes with empty catch', () => {",
+      '  vi.useFakeTimers({ now: 0 });',
+      '  const mayThrow = () => { throw new Error("boom"); };',
+      '  try {',
+      '    vi.useRealTimers();',
+      '    mayThrow();',
+      '    vi.useFakeTimers({ now: 0 });',
+      '  } catch {}',
+      `  const ${expiryKey} = '${bombIso}';`,
+      `  void ${expiryKey};`,
+      '});',
+      '',
+    ].join('\n'));
+
+    // 4. Late-declared beforeEach and beforeAll restoring timers AFTER it() -> MUST fail
+    await write('tests/unit/hooks-late-before-each.test.ts', [
+      'beforeEach(() => { vi.useFakeTimers({ now: 0 }); });',
+      "it('uses both beforeEach hooks', () => {",
+      `  const ${expiryKey} = '${bombIso}';`,
+      `  void ${expiryKey};`,
+      '});',
+      'beforeEach(() => { vi.useRealTimers(); });',
+      '',
+    ].join('\n'));
+    await write('tests/unit/hooks-late-before-all.test.ts', [
+      'beforeAll(() => { vi.useFakeTimers({ now: 0 }); });',
+      "it('uses both beforeAll hooks', () => {",
+      `  const ${expiryKey} = '${bombIso}';`,
+      `  void ${expiryKey};`,
+      '});',
+      'beforeAll(() => { vi.useRealTimers(); });',
+      '',
+    ].join('\n'));
+
+    // 5. Phase order: beforeEach(restore) declared BEFORE beforeAll(freeze) -> beforeAll runs first, then beforeEach restores -> MUST fail
+    await write('tests/unit/hooks-phase-order.test.ts', [
+      'beforeEach(() => { vi.useRealTimers(); });',
+      'beforeAll(() => { vi.useFakeTimers({ now: 0 }); });',
+      "it('runs beforeAll then beforeEach so it is unfrozen', () => {",
+      `  const ${expiryKey} = '${bombIso}';`,
+      `  void ${expiryKey};`,
+      '});',
+      '',
+    ].join('\n'));
+
+    // 6. for-of restore+break+refreeze AND short-circuit/ternary conditional freezes -> MUST fail
+    await write('tests/unit/cfg-loop-and-shortcircuit.test.ts', [
+      "it('for-of restores and breaks before refreeze', () => {",
+      '  vi.useFakeTimers({ now: 0 });',
+      '  for (const item of [true, false]) {',
+      '    vi.useRealTimers();',
+      '    if (item) break;',
+      '    vi.useFakeTimers({ now: 0 });',
+      '  }',
+      `  const ${expiryKey} = '${bombIso}';`,
+      `  void ${expiryKey};`,
+      '});',
+      "it('short-circuit freeze is not unconditional', () => {",
+      '  const cond = false;',
+      '  cond && vi.useFakeTimers({ now: 0 });',
+      `  const ${expiryKey} = '${bombIso}';`,
+      `  void ${expiryKey};`,
+      '});',
+      "it('ternary single-branch freeze is not unconditional', () => {",
+      '  const cond = false;',
+      '  cond ? vi.useFakeTimers({ now: 0 }) : undefined;',
+      `  const ${expiryKey} = '${bombIso}';`,
+      `  void ${expiryKey};`,
+      '});',
+      '',
+    ].join('\n'));
+
+    // 7. Positive control: early return after restore does NOT dilute reachable frozen path -> MUST PASS (0 violations)
+    await write('tests/unit/cfg-early-return-safe.test.ts', [
+      "it('returned restore branch cannot reach expiry literal', () => {",
+      '  const abort = false;',
+      '  vi.useFakeTimers({ now: 0 });',
+      '  if (abort) {',
+      '    vi.useRealTimers();',
+      '    return;',
+      '  }',
+      `  const ${expiryKey} = '${bombIso}';`,
+      `  void ${expiryKey};`,
+      '});',
+      "it('finally re-freeze remains safe', () => {",
+      '  try {',
+      '    vi.useRealTimers();',
+      '  } finally {',
+      '    vi.useFakeTimers({ now: 0 });',
+      '  }',
+      `  const ${expiryKey} = '${bombIso}';`,
+      `  void ${expiryKey};`,
+      '});',
+      '',
+    ].join('\n'));
+
+    const report = await jsonResult(root, 1);
+    const clockCheck = report.checks.find((c) => c.rule === 'clock-determinism');
+    assert.ok(clockCheck);
+
+    expectFailure(report, 'clock-determinism', 'tests/unit/cfg-do-break.test.ts', 6, /expiresAt/);
+    expectFailure(report, 'clock-determinism', 'tests/unit/cfg-switch.test.ts', 7, /expiresAt/);
+    expectFailure(report, 'clock-determinism', 'tests/unit/cfg-switch.test.ts', 24, /expiresAt/);
+    expectFailure(report, 'clock-determinism', 'tests/unit/cfg-try-catch.test.ts', 7, /expiresAt/);
+    expectFailure(report, 'clock-determinism', 'tests/unit/cfg-try-catch.test.ts', 19, /expiresAt/);
+    expectFailure(report, 'clock-determinism', 'tests/unit/hooks-late-before-each.test.ts', 3, /expiresAt/);
+    expectFailure(report, 'clock-determinism', 'tests/unit/hooks-late-before-all.test.ts', 3, /expiresAt/);
+    expectFailure(report, 'clock-determinism', 'tests/unit/hooks-phase-order.test.ts', 4, /expiresAt/);
+    expectFailure(report, 'clock-determinism', 'tests/unit/cfg-loop-and-shortcircuit.test.ts', 8, /expiresAt/);
+    expectFailure(report, 'clock-determinism', 'tests/unit/cfg-loop-and-shortcircuit.test.ts', 14, /expiresAt/);
+    expectFailure(report, 'clock-determinism', 'tests/unit/cfg-loop-and-shortcircuit.test.ts', 20, /expiresAt/);
+
+    // Positive controls MUST produce 0 violations
+    assert.equal(
+      clockCheck.violations.filter((v) => v.file === 'tests/unit/cfg-early-return-safe.test.ts').length,
+      0,
+      JSON.stringify(clockCheck.violations),
+    );
+  });
 });
 
 const baselineRoot = process.env.ENGINEERING_OS_BASELINE_ROOT;

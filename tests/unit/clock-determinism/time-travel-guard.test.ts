@@ -311,6 +311,188 @@ describe('Clock determinism & +400d time-travel preload guard', () => {
     expect(JSON.parse(stdout)).toEqual({ ok: true });
   });
 
+  it('omitted execArgv filters process-level flags (e.g. --max-old-space-size) across all 4 Node 24 matrices for both eval Workers and C01 startControlPlane while preserving explicit execArgv validation', () => {
+    const preloadUrl = `file://${PRELOAD_PATH}`;
+    const evalProbe = `
+      const { Worker } = require('node:worker_threads');
+      const state = globalThis[Symbol.for('opcorbit.timeTravelState')];
+      const realNow = state.realNow();
+      const explicitEmpty = process.env.TEST_EXPLICIT_EMPTY_EXEC_ARGV === '1';
+
+      function runEvalWorker(opts) {
+        const snapshot = opts ? JSON.stringify(opts) : null;
+        return new Promise((resolve, reject) => {
+          const w = new Worker(
+            'const { parentPort } = require("node:worker_threads"); parentPort.postMessage({ now: Date.now(), execArgv: process.execArgv });',
+            opts,
+          );
+          if (opts && JSON.stringify(opts) !== snapshot) {
+            reject(new Error('Caller Worker options mutated'));
+            return;
+          }
+          w.once('message', resolve);
+          w.once('error', reject);
+        });
+      }
+
+      (async () => {
+        const opts = explicitEmpty ? { eval: true, execArgv: [] } : { eval: true };
+        const res = await runEvalWorker(opts);
+        const deltaDays = (res.now - realNow) / 86400000;
+        if (deltaDays < 399 || deltaDays > 401) {
+          throw new Error('Worker deltaDays out of range: ' + deltaDays);
+        }
+        const preloadCount = res.execArgv.filter((arg) => arg.includes('time-travel-preload.mjs')).length;
+        if (preloadCount !== 1) {
+          throw new Error('Expected preload injected once in execArgv, got ' + preloadCount + ': ' + JSON.stringify(res.execArgv));
+        }
+
+        // Control: explicit invalid execArgv from caller MUST still fail with ERR_WORKER_INVALID_EXEC_ARGV
+        let invalidCode = null;
+        try {
+          await runEvalWorker({ eval: true, execArgv: ['--max-old-space-size=512'] });
+        } catch (err) {
+          invalidCode = err && err.code ? err.code : String(err);
+        }
+        if (invalidCode !== 'ERR_WORKER_INVALID_EXEC_ARGV') {
+          throw new Error('Expected ERR_WORKER_INVALID_EXEC_ARGV for explicit invalid execArgv, got: ' + invalidCode);
+        }
+
+        console.log(JSON.stringify({ ok: true, deltaDays: Math.round(deltaDays), preloadCount, invalidCode }));
+      })().catch((err) => {
+        console.error(err);
+        process.exit(1);
+      });
+    `;
+
+    const c01Probe = `
+      const { startControlPlane, readHeartbeatMsSync } = require('./src/control-plane/index.ts');
+      const state = globalThis[Symbol.for('opcorbit.timeTravelState')];
+      const realNow = state.realNow();
+      (async () => {
+        const ctrl = await startControlPlane({
+          bindHost: '127.0.0.1',
+          bindPort: 0,
+          heartbeatIntervalMs: 40,
+        });
+        try {
+          const hbMs = readHeartbeatMsSync(ctrl.view);
+          const deltaDays = (hbMs - realNow) / 86400000;
+          if (deltaDays < 399 || deltaDays > 401) {
+            throw new Error('C01 heartbeat not shifted by +400d: ' + deltaDays);
+          }
+          console.log(JSON.stringify({ ok: true, deltaDays: Math.round(deltaDays), port: ctrl.port }));
+        } finally {
+          await ctrl.stop();
+        }
+      })().catch((err) => {
+        console.error(err);
+        process.exit(1);
+      });
+    `;
+
+    const baseEnv: NodeJS.ProcessEnv = { ...process.env, OPCORBIT_TIME_TRAVEL_DAYS: '400' };
+    delete baseEnv.NODE_OPTIONS;
+
+    const evalMatrix: Array<{
+      name: string;
+      cliArgs: string[];
+      env: NodeJS.ProcessEnv;
+    }> = [
+      {
+        name: 'default-omit-execArgv',
+        cliArgs: ['--import', PRELOAD_PATH, '-e', evalProbe],
+        env: { ...baseEnv },
+      },
+      {
+        name: 'cli-max-old-space-omit-execArgv',
+        cliArgs: [
+          '--max-old-space-size=512',
+          '--max-semi-space-size=32',
+          '--max-http-header-size',
+          '16384',
+          '--no-warnings',
+          '--import',
+          PRELOAD_PATH,
+          '-e',
+          evalProbe,
+        ],
+        env: { ...baseEnv },
+      },
+      {
+        name: 'cli-max-old-space-explicit-empty-execArgv',
+        cliArgs: ['--max-old-space-size=512', '--import', PRELOAD_PATH, '-e', evalProbe],
+        env: { ...baseEnv, TEST_EXPLICIT_EMPTY_EXEC_ARGV: '1' },
+      },
+      {
+        name: 'node-options-max-old-space-omit-execArgv',
+        cliArgs: ['-e', evalProbe],
+        env: {
+          ...baseEnv,
+          NODE_OPTIONS: `--max-old-space-size=4096 --import ${preloadUrl}`,
+        },
+      },
+    ];
+
+    for (const row of evalMatrix) {
+      const out = execFileSync(process.execPath, row.cliArgs, {
+        cwd: process.cwd(),
+        encoding: 'utf8',
+        env: row.env,
+      }).trim();
+      const parsed = JSON.parse(out) as {
+        ok: boolean;
+        deltaDays: number;
+        preloadCount: number;
+        invalidCode: string;
+      };
+      expect(parsed.ok, row.name).toBe(true);
+      expect(parsed.deltaDays, row.name).toBeGreaterThanOrEqual(399);
+      expect(parsed.deltaDays, row.name).toBeLessThanOrEqual(401);
+      expect(parsed.preloadCount, row.name).toBe(1);
+      expect(parsed.invalidCode, row.name).toBe('ERR_WORKER_INVALID_EXEC_ARGV');
+    }
+
+    // Real C01 startControlPlane (which omits execArgv internally) under default, CLI --max-old-space-size=512, and NODE_OPTIONS
+    const c01Matrix: Array<{
+      name: string;
+      cliArgs: string[];
+      env: NodeJS.ProcessEnv;
+    }> = [
+      {
+        name: 'c01-default-omit-execArgv',
+        cliArgs: ['--import', 'tsx', '--import', PRELOAD_PATH, '-e', c01Probe],
+        env: { ...baseEnv },
+      },
+      {
+        name: 'c01-cli-max-old-space-omit-execArgv',
+        cliArgs: ['--max-old-space-size=512', '--import', 'tsx', '--import', PRELOAD_PATH, '-e', c01Probe],
+        env: { ...baseEnv },
+      },
+      {
+        name: 'c01-node-options-max-old-space-omit-execArgv',
+        cliArgs: ['--import', 'tsx', '-e', c01Probe],
+        env: {
+          ...baseEnv,
+          NODE_OPTIONS: `--max-old-space-size=4096 --import ${preloadUrl}`,
+        },
+      },
+    ];
+
+    for (const row of c01Matrix) {
+      const out = execFileSync(process.execPath, row.cliArgs, {
+        cwd: process.cwd(),
+        encoding: 'utf8',
+        env: row.env,
+      }).trim();
+      const parsed = JSON.parse(out) as { ok: boolean; deltaDays: number; port: number };
+      expect(parsed.ok, row.name).toBe(true);
+      expect(parsed.deltaDays, row.name).toBeGreaterThanOrEqual(399);
+      expect(parsed.deltaDays, row.name).toBeLessThanOrEqual(401);
+      expect(parsed.port, row.name).toBeGreaterThan(0);
+    }
+  }, 30_000);
+
   it('Vitest vi.useFakeTimers() + vi.setSystemTime() overrides clock and vi.useRealTimers() restores the active clock (including +400d ShiftedDate and Date.constructor)', async () => {
     const state = (globalThis as Record<symbol, TimeTravelState | undefined>)[
       TIME_TRAVEL_STATE_SYMBOL
