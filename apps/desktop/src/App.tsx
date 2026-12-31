@@ -50,6 +50,7 @@ import {
   type SanitizedSessionView,
 } from './lib/tauriBridge';
 import {
+  canTriggerRuntimeBootstrapRetry,
   classifyNativeRevokeError,
   startDesktopSessionBootPoll,
 } from './lib/desktopSessionUi';
@@ -253,6 +254,29 @@ function parseInitialDrawer(): {
     return { drawer: 'f05', autoRunF04: false, autoRunF05: hash === 'f05-audit' };
   }
   return { drawer: 'none', autoRunF04: false, autoRunF05: false };
+}
+
+export function DesktopRetryBootstrapButton({
+  plane1Loading,
+  revokePending,
+  onRetry,
+}: {
+  plane1Loading: boolean;
+  revokePending: boolean;
+  onRetry: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      className="btn primary"
+      disabled={!canTriggerRuntimeBootstrapRetry({ plane1Loading, revokePending })}
+      onClick={onRetry}
+      data-testid="desktop-retry-bootstrap-btn"
+    >
+      <RefreshCw size={13} aria-hidden="true" />
+      <span>重新拉起本地运行时</span>
+    </button>
+  );
 }
 
 export function App() {
@@ -507,6 +531,10 @@ export function App() {
   // P0-02 + P2-A + Bugbot #5109416163: Handles `authenticating` loading state with bounded backoff
   // polling while discarding late responses whenever `sessionViewGenerationRef` advances on revoke!
   useEffect(() => {
+    // R5-04: Never launch a desktop session boot/poll while native C01 revoke is in progress.
+    if (revokePendingRef.current) {
+      return;
+    }
     const reqGen = ++sessionViewGenerationRef.current;
     setPlane1Loading(true);
     setPlane1Error(null);
@@ -1110,6 +1138,9 @@ export function App() {
             targetControlEpoch: releaseEpoch + 1,
             reasonCode: 'user_stop_or_plan_only',
           });
+          // R5-04: Invalidate any late session-state read after revoke finishes and settle loading.
+          sessionViewGenerationRef.current += 1;
+          setPlane1Loading(false);
           setNativeAuthReceipt(nativeReceipt);
           setPlane1Session(null);
           setPlane1Error(
@@ -1137,6 +1168,8 @@ export function App() {
             setRevokedCleared(false);
             setPlane1RetryNonce((n) => n + 1);
           } else {
+            sessionViewGenerationRef.current += 1;
+            setPlane1Loading(false);
             setPlane1Session(null);
             setRevokedCleared(true);
           }
@@ -1225,6 +1258,8 @@ export function App() {
         `控制面撤权已落盘（P${result.nextPolicyEpoch} / E${result.newControlEpoch}，command=${result.commandId}），旧会话与内存 Bearer 令牌已清零，请重新认证。`,
       );
     } finally {
+      // S2-14: MUST stay strictly synchronous (zero `await`) so `revokePendingRef.current`
+      // clears before React commits `setPlane1RetryNonce((n) => n + 1)` and runs the boot effect.
       if (revokeOpRef.current === revokeOpId) {
         revokePendingRef.current = false;
         setRevokePending(false);
@@ -2002,20 +2037,18 @@ export function App() {
                       '未能获取本地 Plane 1 运行时引导信息；桌面壳严格禁止回退至离线样例卡片或断线合成助手对话。')}
                 </p>
                 <div className="h wrap" style={{ gap: 8 }}>
-                  <button
-                    type="button"
-                    className="btn primary"
-                    disabled={plane1Loading}
-                    onClick={() => {
-                      if (!plane1Loading) {
+                  <DesktopRetryBootstrapButton
+                    plane1Loading={plane1Loading}
+                    revokePending={revokePending}
+                    onRetry={() => {
+                      if (
+                        !revokePendingRef.current &&
+                        canTriggerRuntimeBootstrapRetry({ plane1Loading, revokePending })
+                      ) {
                         setPlane1RetryNonce((n) => n + 1);
                       }
                     }}
-                    data-testid="desktop-retry-bootstrap-btn"
-                  >
-                    <RefreshCw size={13} aria-hidden="true" />
-                    <span>重新拉起本地运行时</span>
-                  </button>
+                  />
                   <button
                     type="button"
                     className="btn"
