@@ -342,7 +342,7 @@ describe('W3-S1 Authenticated REST API Routes (/api/v1/{outcomes,reminders,migra
           requiresIndependentApproval: false,
           grantApprovalEpoch: 1,
           currentApprovalEpoch: 1,
-          grantExpiresAt: '2026-12-31T00:00:00.000Z',
+          grantExpiresAt: '2099-12-31T00:00:00.000Z',
         }),
       }),
     );
@@ -367,7 +367,7 @@ describe('W3-S1 Authenticated REST API Routes (/api/v1/{outcomes,reminders,migra
           requiresIndependentApproval: true,
           grantApprovalEpoch: 1,
           currentApprovalEpoch: 1,
-          grantExpiresAt: '2026-12-31T00:00:00.000Z',
+          grantExpiresAt: '2099-12-31T00:00:00.000Z',
         }),
       }),
     );
