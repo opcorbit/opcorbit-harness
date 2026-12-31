@@ -326,6 +326,31 @@ SQL
 REVOKE CREATE ON SCHEMA public FROM PUBLIC;
 GRANT USAGE, CREATE ON SCHEMA public TO "${PG_APP_USER}";
 GRANT USAGE ON SCHEMA public TO "${PG_CTRL_USER}";
+
+DO \$\$
+DECLARE
+  v_tbl TEXT;
+  v_tables CONSTANT TEXT[] := ARRAY[
+    'audit_events',
+    'wb30_audit',
+    'wb30_bot_access_audit',
+    'wb30_bot_preference_audit'
+  ];
+BEGIN
+  FOREACH v_tbl IN ARRAY v_tables LOOP
+    IF to_regclass(format('public.%I', v_tbl)) IS NOT NULL THEN
+      EXECUTE format(
+        'REVOKE UPDATE, DELETE, TRUNCATE ON TABLE public.%I FROM PUBLIC, %I, %I',
+        v_tbl, '${PG_APP_USER}', '${PG_CTRL_USER}'
+      );
+      EXECUTE format(
+        'GRANT SELECT, INSERT ON TABLE public.%I TO %I',
+        v_tbl, '${PG_APP_USER}'
+      );
+    END IF;
+  END LOOP;
+END
+\$\$;
 SQL
 done
 
@@ -367,3 +392,4 @@ echo "[pg-bootstrap] OK: PostgreSQL 18 hardened on ${PGHOST}:${PGPORT} (PGDATA=$
 echo "[pg-bootstrap] Roles: ${PG_ADMIN_USER} (admin), ${PG_APP_USER} (app), ${PG_CTRL_USER} (ctrl: lock_timeout=150ms, statement_timeout=500ms)"
 echo "[pg-bootstrap] Databases: ${PG_DB_DEV}, ${PG_DB_TEST} (owner=${PG_APP_USER})"
 echo "[pg-bootstrap] Auth: pg_hba.conf locked to scram-sha-256 only; credentials in ${ENV_FILE} (chmod 600)"
+echo "[pg-bootstrap] Audit ACL (D12): least-privilege enforced on audit_events, wb30_audit, wb30_bot_access_audit, wb30_bot_preference_audit (${PG_APP_USER}=SELECT,INSERT only)"
