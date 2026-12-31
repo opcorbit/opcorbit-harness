@@ -511,14 +511,24 @@ describe('Native Tauri 2 __TAURI_INTERNALS__ WebView bridge & fail-closed gate t
     expect(tauriProbe.reachable).toBe(false);
     expect(fetchSpy).not.toHaveBeenCalled();
 
-    // P2-04: normalizeSecurityError redacts Bearer/token prefixes on structured errors AND
-    // converges unknown raw errors to a fixed sanitized code (zero dynamic fragment reflection!)
-    const redacted = normalizeSecurityError({
-      code: 'IPC_ERR',
-      message: 'Failed with Bearer secret_jwt_123 and p1tok_abc999',
+    // P2-04: normalizeSecurityError maps ONLY known allowlisted codes to fixed static messages,
+    // and converges unknown structured codes + raw Errors to UNEXPECTED_RUNTIME_ERROR (0 dynamic reflection!)
+    const knownSanitized = normalizeSecurityError({
+      code: 'INVALID_SESSION_VIEW',
+      message: 'Failed with Bearer secret_jwt_123 and MARKER_DYNAMIC_EXEC_MODE',
     });
-    expect(redacted.message).not.toContain('secret_jwt_123');
-    expect(redacted.message).not.toContain('p1tok_abc999');
+    expect(knownSanitized.code).toBe('INVALID_SESSION_VIEW');
+    expect(knownSanitized.message).toBe('INVALID_SESSION_VIEW');
+    expect(knownSanitized.message).not.toContain('secret_jwt_123');
+    expect(knownSanitized.message).not.toContain('MARKER_DYNAMIC_EXEC_MODE');
+
+    const unknownCodeSanitized = normalizeSecurityError({
+      code: 'NOT_IN_REGISTRY',
+      message: 'RAW_STRUCTURED_MARKER_ABC',
+    });
+    expect(unknownCodeSanitized.code).toBe('UNEXPECTED_RUNTIME_ERROR');
+    expect(unknownCodeSanitized.message).toBe('UNEXPECTED_RUNTIME_ERROR');
+    expect(unknownCodeSanitized.message).not.toContain('RAW_STRUCTURED_MARKER_ABC');
 
     const unknownNormalized = normalizeSecurityError(
       new Error('RAW_UNTRUSTED_STACK_DETAIL_XYZ'),

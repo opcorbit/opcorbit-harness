@@ -522,6 +522,152 @@ describe('OpcOrbit Desktop F04/F05 bridge & governance guards', () => {
     expect(closeCalls).toContain(reqId);
   });
 
+  it('R3-P2-07 + R3-P2-08: accepts exact 2,097,152-byte early SSE buffer, rejects 2,097,153 bytes, and invokes no-op on late Tauri Channel messages without TypeError', async () => {
+    const closeCalls: string[] = [];
+
+    // 1. R3-P2-07: Two 1,048,576-byte chunks (= exact 2 MiB = 2,097,152 bytes with Base64 `=` padding!) MUST PASS,
+    //    while 2,097,153 bytes MUST reject with SSE_EARLY_BUFFER_LIMIT_EXCEEDED!
+    const exactHalfMiB = Buffer.alloc(1_048_576, 0x42).toString('base64');
+    // 1,048,576 % 3 === 1 -> Base64 ends with '==' (which naive ceil(len*3/4) overcounted by +2 bytes each!)
+    expect(exactHalfMiB.endsWith('==')).toBe(true);
+
+    for (const mode of ['exact_2mib', '2mib_plus_1'] as const) {
+      const invokeMock = vi.fn(async (cmd: string, args?: Record<string, unknown>) => {
+        if (cmd === 'desktop_api_sse_open') {
+          const req = args?.request as { client_stream_id: string };
+          const ch = args?.on_event as DesktopIpcChannelLike<DesktopSseChannelEvent>;
+          ch.onmessage?.({
+            kind: 'chunk',
+            stream_id: req.client_stream_id,
+            data_base64: exactHalfMiB,
+          });
+          ch.onmessage?.({
+            kind: 'chunk',
+            stream_id: req.client_stream_id,
+            data_base64: exactHalfMiB,
+          });
+          if (mode === '2mib_plus_1') {
+            ch.onmessage?.({
+              kind: 'chunk',
+              stream_id: req.client_stream_id,
+              data_base64: Buffer.from('X').toString('base64'),
+            });
+          } else {
+            ch.onmessage?.({ kind: 'end', stream_id: req.client_stream_id, reason: 'eof' });
+          }
+          return {
+            stream_id: req.client_stream_id,
+            status: 200,
+            headers: { 'content-type': 'text/event-stream' },
+          };
+        }
+        if (cmd === 'desktop_api_sse_close') {
+          closeCalls.push(String(args?.stream_id));
+          return { stream_id: String(args?.stream_id), closed: true, already_closed: false };
+        }
+        throw new Error(`Unexpected cmd ${cmd}`);
+      });
+
+      const ipcFetch = createDesktopIpcFetchImpl({
+        invokeImpl: invokeMock as unknown as <T>(
+          cmd: string,
+          args?: Record<string, unknown>,
+        ) => Promise<T>,
+        createChannelImpl: () => ({ onmessage: null }),
+      });
+
+      const res = await ipcFetch('/api/plane1/ip01/status-events', {
+        headers: { Accept: 'text/event-stream' },
+      });
+      const reader = res.body!.getReader();
+      if (mode === 'exact_2mib') {
+        let total = 0;
+        while (true) {
+          const item = await reader.read();
+          if (item.done) break;
+          total += item.value.byteLength;
+        }
+        expect(total).toBe(2_097_152);
+      } else {
+        await expect(reader.read()).rejects.toThrow(/SSE_EARLY_BUFFER_LIMIT_EXCEEDED/);
+      }
+    }
+
+    // 2. R3-P2-08: Channel modeled after @tauri-apps/api (`onmessage.call(...)`) receives late events
+    //    after 257-event overflow (258th event) AND after abort -> ZERO TypeError!
+    const createdChannels: Array<DesktopIpcChannelLike<DesktopSseChannelEvent>> = [];
+    const dispatchLikeTauriChannel = (
+      ch: DesktopIpcChannelLike<DesktopSseChannelEvent>,
+      ev: DesktopSseChannelEvent,
+    ) => {
+      // Mirrors @tauri-apps/api/core.js: directly calls `onmessage.call(null, ev)` without null check!
+      (ch.onmessage as unknown as (e: DesktopSseChannelEvent) => void).call(null, ev);
+    };
+
+    const invokeLateMock = vi.fn(async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === 'desktop_api_sse_open') {
+        const req = args?.request as { client_stream_id: string; path: string };
+        const ch = args?.on_event as DesktopIpcChannelLike<DesktopSseChannelEvent>;
+        if (req.path === '/api/plane1/overflow-258') {
+          for (let i = 0; i < 258; i += 1) {
+            dispatchLikeTauriChannel(ch, {
+              kind: 'chunk',
+              stream_id: req.client_stream_id,
+              data_base64: Buffer.from('z').toString('base64'),
+            });
+          }
+        }
+        return {
+          stream_id: req.client_stream_id,
+          status: 200,
+          headers: { 'content-type': 'text/event-stream' },
+        };
+      }
+      if (cmd === 'desktop_api_sse_close') {
+        return { stream_id: String(args?.stream_id), closed: true, already_closed: false };
+      }
+      throw new Error(`Unexpected cmd ${cmd}`);
+    });
+
+    const ipcFetchLate = createDesktopIpcFetchImpl({
+      invokeImpl: invokeLateMock as unknown as <T>(
+        cmd: string,
+        args?: Record<string, unknown>,
+      ) => Promise<T>,
+      createChannelImpl: () => {
+        const ch: DesktopIpcChannelLike<DesktopSseChannelEvent> = { onmessage: () => {} };
+        createdChannels.push(ch);
+        return ch;
+      },
+    });
+
+    // Overflow at 257 -> 258th event calls cleaned-up no-op handler with 0 TypeError!
+    const overflowRes = await ipcFetchLate('/api/plane1/overflow-258', {
+      headers: { Accept: 'text/event-stream' },
+    });
+    expect(typeof createdChannels[0]?.onmessage).toBe('function');
+    await expect(overflowRes.body!.getReader().read()).rejects.toThrow(
+      /SSE_EARLY_BUFFER_LIMIT_EXCEEDED/,
+    );
+
+    // Abort active stream -> late event delivered afterwards triggers 0 TypeError!
+    const abortCtrl = new AbortController();
+    const liveRes = await ipcFetchLate('/api/plane1/live-abort', {
+      headers: { Accept: 'text/event-stream' },
+      signal: abortCtrl.signal,
+    });
+    const liveReader = liveRes.body!.getReader();
+    abortCtrl.abort();
+    await expect(liveReader.read()).rejects.toThrow(/aborted/i);
+    expect(() =>
+      dispatchLikeTauriChannel(createdChannels[1]!, {
+        kind: 'chunk',
+        stream_id: 'late',
+        data_base64: Buffer.from('late').toString('base64'),
+      }),
+    ).not.toThrow();
+  });
+
   it('P1-03 + P2-02 + P2-03: REST passes timeout_ms, aborts immediately, inherits Request body/signal, removes SSE abort listener on normal End, and handles 204/205/304 null bodies', async () => {
     const capturedRequests: Array<Record<string, unknown>> = [];
     const closeCalls: string[] = [];

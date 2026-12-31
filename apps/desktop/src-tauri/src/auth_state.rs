@@ -694,9 +694,12 @@ impl DesktopAuthStateStore {
         self.mark_session_active_dirty_unlocked(&fp, session_generation, now_ms)
     }
 
-    /// Atomically coordinates storing Keychain credentials and writing `clean_exit_marker = Dirty`
+    /// Atomically coordinates writing `clean_exit_marker = Dirty` BEFORE storing Keychain credentials
     /// under the partition mutex, strictly failing closed if a `pending_revoke.json` lock exists
-    /// (P1-06 / Bugbot #5108749393).
+    /// (P1-06 / Bugbot #5109216762).
+    /// - If persisting `Dirty` fails, Keychain slot is NEVER written so an older `Clean` marker can
+    ///   never pair with newly stored credentials.
+    /// - If storing Keychain credentials fails, `Dirty` is already durable on disk so auto-auth stays blocked.
     pub fn store_credentials_and_mark_dirty(
         &self,
         bundle: PartitionedCredentialBundle,
@@ -730,8 +733,10 @@ impl DesktopAuthStateStore {
         let existing_gen = existing_marker.map(|m| m.session_generation).unwrap_or(0);
         let effective_gen = session_generation.max(existing_gen.saturating_add(1));
 
+        // Bugbot #5109216762: Persist Dirty(effective_gen) FIRST before publishing credentials!
+        let dirty_record = self.mark_session_active_dirty_unlocked(&fp, effective_gen, now_ms)?;
         self.keychain.put_bundle(bundle)?;
-        self.mark_session_active_dirty_unlocked(&fp, effective_gen, now_ms)
+        Ok(dirty_record)
     }
 
     /// Flips `clean_exit_marker` to `Clean` ONLY when (P1-06):
@@ -1492,6 +1497,52 @@ mod tests {
                 .code,
             "SYMLINK_REJECTED"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_p1_06_dirty_write_failure_keeps_keychain_empty_so_old_clean_never_becomes_eligible() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDir::new().expect("tempdir");
+        let store = DesktopAuthStateStore::new(tmp.path().to_path_buf());
+        let fp = compute_issuer_fingerprint("http://127.0.0.1:3000", "deploy-readonly-dirty");
+
+        // Prepare Clean(8) on disk with EMPTY Keychain slot
+        store
+            .mark_session_active_dirty(&fp, 8, 1_000)
+            .expect("dirty 8");
+        store.mark_clean_exit(&fp, 8, 1_100).expect("clean 8");
+        assert!(!store.keychain().has_bundle(&fp).expect("empty slot"));
+
+        // Make partition directory read-only so Dirty(9) write fails with IO_ERROR
+        let part_dir = store.partition_dir(&fp).expect("part dir");
+        fs::set_permissions(&part_dir, fs::Permissions::from_mode(0o500)).expect("chmod 0500");
+
+        let write_res = store.store_credentials_and_mark_dirty(
+            sample_bundle(&fp, "owner@ro", "tok_should_not_be_published"),
+            9,
+            2_000,
+        );
+
+        // Always restore directory permissions before assertions so TempDir cleans up cleanly
+        fs::set_permissions(&part_dir, fs::Permissions::from_mode(0o700)).expect("chmod 0700");
+
+        assert_eq!(write_res.unwrap_err().code, "IO_ERROR");
+        assert!(
+            !store.keychain().has_bundle(&fp).expect("still empty"),
+            "Bugbot #5109216762: Keychain slot MUST remain empty when Dirty write fails"
+        );
+        // Old Clean(8) + empty slot MUST stay Blocked (NEVER Eligible!)
+        assert!(matches!(
+            store
+                .evaluate_auto_auth_eligibility(&fp)
+                .expect("eval after restore"),
+            AutoAuthEligibility::Blocked {
+                code: "KEYCHAIN_CREDENTIALS_MISSING",
+                ..
+            }
+        ));
     }
 
     mod clean_exit_marker {

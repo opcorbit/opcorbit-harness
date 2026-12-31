@@ -214,15 +214,19 @@ export function evaluateFailClosedScenario({
       r.method === 'GET' &&
       r.pathname === '/api/plane1/health' &&
       r.origin === null &&
-      r.tokenMatched,
+      r.tokenMatched &&
+      (r.requestRole === undefined || r.requestRole === 'startup_probe'),
   );
   const expectedHealthStatus = mode === 'fail_closed_503' ? 503 : 200;
   const webviewRequests = observed.filter((r) => r.origin !== null);
+  // P1-09b: Fail-closed quiet window blocks ALL extra business HTTP methods (GET/POST/PUT/PATCH/DELETE),
+  // not just GET requests!
   const cockpitHydrationRequests = observed.filter(
     (r) =>
-      r.method === 'GET' &&
-      r.pathname !== '/api/plane1/health' &&
-      r.pathname.startsWith('/api/plane1/'),
+      r.requestRole === 'business_ipc' ||
+      (r.pathname !== '/api/plane1/health' &&
+        r.pathname.startsWith('/api/plane1/')) ||
+      (r.pathname === '/api/plane1/health' && r.method !== 'GET'),
   );
   const probeStatusMatched =
     rustHealthProbes.length >= 1 &&
@@ -377,6 +381,18 @@ function createIsolatedMockRuntime({
 
       const pathname = new URL(url, `http://${LOOPBACK_HOST}:${boundPort || 1}`).pathname;
 
+      const hasBusinessIpcAssertion =
+        req.headers['x-opcorbit-ipc-channel'] === 'business_ipc' ||
+        (typeof req.headers.authorization === 'string' &&
+          req.headers.authorization.startsWith('Bearer '));
+      // P1-09b: Record ONLY the safe boolean-derived role string (NEVER record any credential value!)
+      const requestRole =
+        origin !== null
+          ? 'direct_webview'
+          : hasBusinessIpcAssertion
+            ? 'business_ipc'
+            : 'startup_probe';
+
       const record = {
         timestamp: new Date().toISOString(),
         observedAtMs: Date.now(),
@@ -385,6 +401,7 @@ function createIsolatedMockRuntime({
         pathname,
         origin,
         userAgent,
+        requestRole,
         tokenMatched: tokenHeader === expectedToken,
         leakedSecret,
         responseStatus: 0,
@@ -594,29 +611,53 @@ function verifyProductionDist() {
 }
 
 /**
- * P1-09: Strictly separates the startup Rust health probe from business IPC `hydrateAll()` calls:
- * the first `GET /api/plane1/health` counts ONLY as the startup probe, so business IPC hydration
- * MUST independently observe ALL 7 required endpoints (including a 2nd `/api/plane1/health`)
- * with `origin === null`, `tokenMatched === true`, and HTTP 200!
+ * P1-09b: Strictly separates `startup_probe` from `business_ipc` by request role AND arrival order:
+ * 1. Requires >= 1 `startup_probe` `GET /api/plane1/health` (`origin === null`, `tokenMatched`, HTTP 200);
+ * 2. Requires ALL `business_ipc` requests to arrive STRICTLY AFTER the first startup health probe;
+ * 3. Requires `business_ipc` GET requests (`origin === null`, `tokenMatched`, HTTP 200) to independently
+ *    cover ALL 7 required `hydrateAll()` endpoints (including `business_ipc` `/api/plane1/health`) —
+ *    repeated `startup_probe` `/health` calls can NEVER substitute for business `/health`!
  */
 export function evaluateHydrateAllProgress(observed) {
-  const nativeIpcGets = observed.filter(
+  const startupProbeIdx = observed.findIndex(
     (r) =>
+      r.method === 'GET' &&
+      r.pathname === '/api/plane1/health' &&
+      r.origin === null &&
+      r.tokenMatched &&
+      r.responseStatus === 200 &&
+      r.requestRole === 'startup_probe',
+  );
+  const startupHealthProbeSeen = startupProbeIdx >= 0;
+  const startupProbeAtMs =
+    startupHealthProbeSeen && typeof observed[startupProbeIdx]?.observedAtMs === 'number'
+      ? observed[startupProbeIdx].observedAtMs
+      : null;
+
+  const firstBusinessIdx = observed.findIndex((r) => r.requestRole === 'business_ipc');
+  const firstBusinessAtMs =
+    firstBusinessIdx >= 0 && typeof observed[firstBusinessIdx]?.observedAtMs === 'number'
+      ? observed[firstBusinessIdx].observedAtMs
+      : null;
+
+  const businessBeforeStartupProbe =
+    firstBusinessIdx >= 0 &&
+    (!startupHealthProbeSeen ||
+      firstBusinessIdx < startupProbeIdx ||
+      (startupProbeAtMs !== null &&
+        firstBusinessAtMs !== null &&
+        firstBusinessAtMs < startupProbeAtMs));
+
+  const businessIpcGets = observed.filter(
+    (r, idx) =>
+      startupHealthProbeSeen &&
+      idx > startupProbeIdx &&
       r.method === 'GET' &&
       r.origin === null &&
       r.tokenMatched &&
-      r.responseStatus === 200,
+      r.responseStatus === 200 &&
+      r.requestRole === 'business_ipc',
   );
-  // Reserve the first native `/api/plane1/health` as the startup runtime probe.
-  let startupHealthConsumed = false;
-  const businessIpcGets = [];
-  for (const r of nativeIpcGets) {
-    if (!startupHealthConsumed && r.pathname === '/api/plane1/health') {
-      startupHealthConsumed = true;
-      continue;
-    }
-    businessIpcGets.push(r);
-  }
 
   const completed = {};
   for (const ep of REQUIRED_HYDRATE_ALL_ENDPOINTS) {
@@ -626,11 +667,15 @@ export function evaluateHydrateAllProgress(observed) {
     (ep) => !completed[ep.key],
   ).map((ep) => ep.key);
   return {
-    startupHealthProbeSeen: startupHealthConsumed,
+    startupHealthProbeSeen,
+    businessBeforeStartupProbe,
     businessIpcRequestCount: businessIpcGets.length,
     completed,
     missing,
-    allCompleted: startupHealthConsumed && missing.length === 0,
+    allCompleted:
+      startupHealthProbeSeen &&
+      !businessBeforeStartupProbe &&
+      missing.length === 0,
   };
 }
 
@@ -646,7 +691,8 @@ export function evaluateReadyIpcScenario({
       r.method === 'GET' &&
       r.pathname === '/api/plane1/health' &&
       r.origin === null &&
-      r.tokenMatched,
+      r.tokenMatched &&
+      r.requestRole === 'startup_probe',
   );
   const hydrateAll = evaluateHydrateAllProgress(observed);
   // C3 zero-direct-WebView invariant: WebView MUST NOT issue direct loopback HTTP calls with browser Origin!
@@ -660,9 +706,10 @@ export function evaluateReadyIpcScenario({
   );
 
   const passed =
-    rustHealthProbes.length >= 2 &&
+    rustHealthProbes.length >= 1 &&
     rustHealthProbes.every((r) => r.responseStatus === 200) &&
     hydrateAll.allCompleted &&
+    !hydrateAll.businessBeforeStartupProbe &&
     directWebviewRequests.length === 0 &&
     allNativeTokensMatched &&
     failedResponses.length === 0 &&
@@ -672,6 +719,8 @@ export function evaluateReadyIpcScenario({
   if (!passed) {
     if (directWebviewRequests.length > 0) {
       diagnosticCode = 'DIRECT_WEBVIEW_VIOLATION';
+    } else if (hydrateAll.businessBeforeStartupProbe) {
+      diagnosticCode = 'BUSINESS_BEFORE_STARTUP_PROBE';
     } else if (!hydrateAll.allCompleted) {
       diagnosticCode = 'HYDRATION_INCOMPLETE';
     } else {
@@ -684,10 +733,11 @@ export function evaluateReadyIpcScenario({
     passed,
     diagnosticCode,
     reason: passed
-      ? 'Native macOS Tauri 2 host completed startup probe plus C3 zero-credential business IPC hydration across ALL 7 endpoints with 0 direct WebView HTTP requests, exact Rust-injected session token, 0 failed responses, and 0 secret leaks'
-      : `Ready IPC check failed: rustHealthProbes=${rustHealthProbes.length}, missingHydrateAll=${JSON.stringify(hydrateAll.missing)}, directWebviewRequests=${directWebviewRequests.length}, allNativeTokensMatched=${allNativeTokensMatched}, failedResponses=${failedResponses.length}, leakedCount=${leakedCount}`,
+      ? 'Native macOS Tauri 2 host completed startup probe followed by C3 zero-credential business IPC hydration across ALL 7 endpoints with 0 direct WebView HTTP requests, exact Rust-injected session token, 0 failed responses, and 0 secret leaks'
+      : `Ready IPC check failed: rustHealthProbes=${rustHealthProbes.length}, businessBeforeStartupProbe=${hydrateAll.businessBeforeStartupProbe}, missingHydrateAll=${JSON.stringify(hydrateAll.missing)}, directWebviewRequests=${directWebviewRequests.length}, allNativeTokensMatched=${allNativeTokensMatched}, failedResponses=${failedResponses.length}, leakedCount=${leakedCount}`,
     port,
     rustHealthProbeCount: rustHealthProbes.length,
+    businessBeforeStartupProbe: hydrateAll.businessBeforeStartupProbe,
     businessIpcRequestCount: hydrateAll.businessIpcRequestCount,
     hydrateAllCompleted: hydrateAll.completed,
     missingHydrateAllEndpoints: hydrateAll.missing,
@@ -723,6 +773,7 @@ async function runNativeWebviewScenario({
   let spawnError = null;
   let earlyExit = null;
 
+  let scenarioAuthDir = null;
   try {
     const scenarioEnv = {
       ...process.env,
@@ -732,9 +783,13 @@ async function runNativeWebviewScenario({
       OPCORBIT_START_VIEW: 'cockpit',
     };
     if (enableDebugTestAuthFixture) {
+      // P1-09a: Bind an exclusive per-scenario isolated temp auth state directory!
+      scenarioAuthDir = fs.mkdtempSync(path.join(tempDir, `auth-${mode}-`));
       scenarioEnv.OPCORBIT_DESKTOP_TEST_AUTH_FIXTURE = '1';
+      scenarioEnv.OPCORBIT_DESKTOP_TEST_AUTH_STATE_DIR = scenarioAuthDir;
     } else {
       delete scenarioEnv.OPCORBIT_DESKTOP_TEST_AUTH_FIXTURE;
+      delete scenarioEnv.OPCORBIT_DESKTOP_TEST_AUTH_STATE_DIR;
     }
 
     child = spawn(binaryPath, [], {
@@ -845,6 +900,13 @@ async function runNativeWebviewScenario({
   } finally {
     await terminateChildCleanly(child);
     await mock.close();
+    if (scenarioAuthDir) {
+      try {
+        fs.rmSync(scenarioAuthDir, { recursive: true, force: true });
+      } catch {
+        // ignore cleanup errors
+      }
+    }
   }
 }
 

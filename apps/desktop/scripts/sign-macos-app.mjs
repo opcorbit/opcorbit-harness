@@ -228,29 +228,49 @@ const NON_BINARY_RESOURCE_EXTENSIONS = new Set([
   '.yml',
 ]);
 
-const MACHO_MAGIC_NUMBERS = new Set([
-  0xfeedface,
-  0xcefaedfe,
-  0xfeedfacf,
-  0xcffaedfe,
-  0xcafebabe,
-  0xbebafeca,
-]);
+const MIN_MACHO_HEADER_BYTES = 28;
+const MH_EXECUTE = 2;
 
-function hasExecutableBitOrMachOMagic(fullPath) {
+/**
+ * P1-07: Strictly requires BOTH executable permission bit AND a valid Mach-O / Fat binary header
+ * (>= 28 bytes for thin 32-bit, >= 32 bytes for thin 64-bit with MH_EXECUTE filetype, or valid Fat header).
+ * Rejects executable text scripts (0755) AND truncated 4-byte Mach-O magic stubs (0644/0755)!
+ */
+function isExecutableMachOBinary(fullPath) {
   try {
     const st = fs.statSync(fullPath);
     if (!st.isFile()) return false;
-    if ((st.mode & 0o111) !== 0) return true;
-    if (st.size < 4) return false;
+    if ((st.mode & 0o111) === 0) return false;
+    if (st.size < MIN_MACHO_HEADER_BYTES) return false;
     const fd = fs.openSync(fullPath, 'r');
     try {
-      const header = Buffer.alloc(4);
-      const read = fs.readSync(fd, header, 0, 4, 0);
-      if (read < 4) return false;
+      const header = Buffer.alloc(32);
+      const read = fs.readSync(fd, header, 0, Math.min(32, st.size), 0);
+      if (read < MIN_MACHO_HEADER_BYTES) return false;
+
       const magicBE = header.readUInt32BE(0);
       const magicLE = header.readUInt32LE(0);
-      return MACHO_MAGIC_NUMBERS.has(magicBE) || MACHO_MAGIC_NUMBERS.has(magicLE);
+
+      // Thin 64-bit Mach-O (requires >= 32-byte header and MH_EXECUTE filetype)
+      if (magicLE === 0xfeedfacf) {
+        return read >= 32 && header.readUInt32LE(12) === MH_EXECUTE;
+      }
+      if (magicBE === 0xfeedfacf) {
+        return read >= 32 && header.readUInt32BE(12) === MH_EXECUTE;
+      }
+      // Thin 32-bit Mach-O (requires >= 28-byte header and MH_EXECUTE filetype)
+      if (magicLE === 0xfeedface) {
+        return header.readUInt32LE(12) === MH_EXECUTE;
+      }
+      if (magicBE === 0xfeedface) {
+        return header.readUInt32BE(12) === MH_EXECUTE;
+      }
+      // Universal Fat Mach-O binary (`0xcafebabe` big-endian header: 8-byte header + nfat_arch * 20 bytes)
+      if (magicBE === 0xcafebabe) {
+        const nfatArch = header.readUInt32BE(4);
+        return nfatArch >= 1 && nfatArch <= 16 && st.size >= 8 + nfatArch * 20;
+      }
+      return false;
     } finally {
       fs.closeSync(fd);
     }
@@ -263,7 +283,7 @@ function hasExecutableBitOrMachOMagic(fullPath) {
  * Strictly identifies executable Node 24 sidecar binaries (P1-07):
  * - Excludes `Contents/Resources/**` and non-binary resource extensions (`.plist`, `.json`, `.mjs`, etc.);
  * - Requires executable bundle directory (`Contents/MacOS/`, `Contents/Helpers/`, `Contents/Frameworks/` or `/Helpers/`);
- * - Requires executable file mode bit or Mach-O binary magic header.
+ * - Requires BOTH executable file mode bit AND valid Mach-O executable header!
  */
 function isNodeSidecarTarget(relPosixPath, fullPath) {
   if (relPosixPath.startsWith('Contents/Resources/')) {
@@ -291,7 +311,7 @@ function isNodeSidecarTarget(relPosixPath, fullPath) {
   if (!matchesName) {
     return false;
   }
-  return hasExecutableBitOrMachOMagic(fullPath);
+  return isExecutableMachOBinary(fullPath);
 }
 
 function toPosixRelative(rootDir, targetPath) {

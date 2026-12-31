@@ -296,18 +296,77 @@ function sanitizeDiagnosticText(raw: string): string {
     .slice(0, 512);
 }
 
+/**
+ * P2-04: Explicit allowlist of known security/runtime error codes mapped to static sanitized messages.
+ * Any code NOT in this registry (and any dynamic `message` fragment) is converged to fixed
+ * `UNEXPECTED_RUNTIME_ERROR` so untrusted strings are NEVER echoed to the UI!
+ */
+const KNOWN_SECURITY_ERROR_MESSAGES: Record<string, string> = {
+  PATH_TRAVERSAL_REJECTED: 'PATH_TRAVERSAL_REJECTED',
+  STALE_DRAFT_REJECTED: 'STALE_DRAFT_REJECTED',
+  DIGEST_MISMATCH: 'DIGEST_MISMATCH',
+  BINDING_METADATA_MISSING: 'BINDING_METADATA_MISSING',
+  BINDING_MISMATCH: 'BINDING_MISMATCH',
+  ARTIFACT_NOT_FOUND: 'ARTIFACT_NOT_FOUND',
+  INVALID_FILENAME: 'INVALID_FILENAME',
+  INVALID_ARTIFACT_ID: 'INVALID_ARTIFACT_ID',
+  INVALID_RELEASE_ID: 'INVALID_RELEASE_ID',
+  INVALID_EPOCH: 'INVALID_EPOCH',
+  INVALID_RECEIPT_ID: 'INVALID_RECEIPT_ID',
+  INVALID_DIGEST_FORMAT: 'INVALID_DIGEST_FORMAT',
+  INVALID_BOUND_ORIGIN: 'INVALID_BOUND_ORIGIN',
+  EMPTY_ARTIFACT: 'EMPTY_ARTIFACT',
+  UNAUTHORIZED_WINDOW: 'UNAUTHORIZED_WINDOW',
+  UNAUTHORIZED_ORIGIN: 'UNAUTHORIZED_ORIGIN',
+  UNAUTHORIZED_COMMAND: 'UNAUTHORIZED_COMMAND',
+  UNAUTHORIZED_WINDOW_COMMAND: 'UNAUTHORIZED_WINDOW_COMMAND',
+  UNAUTHENTICATED: 'UNAUTHENTICATED',
+  SESSION_REVOKED_OR_LOCKED: 'SESSION_REVOKED_OR_LOCKED',
+  SESSION_CREDENTIALS_MISSING: 'SESSION_CREDENTIALS_MISSING',
+  PENDING_REVOKE_LOCK_ACTIVE: 'PENDING_REVOKE_LOCK_ACTIVE',
+  REVOKE_LOCK_CONFLICT: 'REVOKE_LOCK_CONFLICT',
+  REVOKE_LOCK_PERSIST_FAILED: 'REVOKE_LOCK_PERSIST_FAILED',
+  REVOKE_TARGET_MISMATCH: 'REVOKE_TARGET_MISMATCH',
+  REVOKE_SCOPE_MISMATCH: 'REVOKE_SCOPE_MISMATCH',
+  INVALID_TARGET_CONTROL_EPOCH: 'INVALID_TARGET_CONTROL_EPOCH',
+  INVALID_ISSUER_FINGERPRINT: 'INVALID_ISSUER_FINGERPRINT',
+  INVALID_SESSION_VIEW: 'INVALID_SESSION_VIEW',
+  CREDENTIAL_LEAK_BLOCKED: 'CREDENTIAL_LEAK_BLOCKED',
+  INVALID_RUNTIME_ORIGIN: 'INVALID_RUNTIME_ORIGIN',
+  RUNTIME_INVALID_LOOPBACK_URL: 'RUNTIME_INVALID_LOOPBACK_URL',
+  RUNTIME_UNREACHABLE: 'RUNTIME_UNREACHABLE',
+  RUNTIME_UNHEALTHY: 'RUNTIME_UNHEALTHY',
+  RUNTIME_MALFORMED_HEALTH_PAYLOAD: 'RUNTIME_MALFORMED_HEALTH_PAYLOAD',
+  PLANE1_RUNTIME_UNAVAILABLE: 'PLANE1_RUNTIME_UNAVAILABLE',
+  HUMAN_CONFIRMATION_DECLINED: 'HUMAN_CONFIRMATION_DECLINED',
+  INVALID_HUMAN_CONFIRM_RECEIPT: 'INVALID_HUMAN_CONFIRM_RECEIPT',
+  IPC_FETCH_TIMEOUT: 'IPC_FETCH_TIMEOUT',
+  IPC_REQUEST_CANCELLED: 'IPC_REQUEST_CANCELLED',
+  IPC_SSE_CANCELLED: 'IPC_SSE_CANCELLED',
+  IPC_SSE_OPEN_TIMEOUT: 'IPC_SSE_OPEN_TIMEOUT',
+  IPC_BODY_TOO_LARGE: 'IPC_BODY_TOO_LARGE',
+  INVALID_IPC_PATH: 'INVALID_IPC_PATH',
+  RESPONSE_TRUNCATED: 'RESPONSE_TRUNCATED',
+  STREAM_TRUNCATED: 'STREAM_TRUNCATED',
+  SSE_EARLY_BUFFER_LIMIT_EXCEEDED: 'SSE_EARLY_BUFFER_LIMIT_EXCEEDED',
+  NATIVE_AUTH_SHEET_UNAVAILABLE: 'NATIVE_AUTH_SHEET_UNAVAILABLE',
+  QUICK_CAPTURE_UNAVAILABLE: 'QUICK_CAPTURE_UNAVAILABLE',
+  REQUEST_ABORTED: 'REQUEST_ABORTED',
+  IO_ERROR: 'IO_ERROR',
+};
+
 export function normalizeSecurityError(err: unknown): SecurityCommandError {
-  if (err && typeof err === 'object' && 'code' in err && 'message' in err) {
+  if (err && typeof err === 'object' && 'code' in err) {
     const rawCode = String((err as { code: unknown }).code).trim();
-    const safeCode = /^[A-Z0-9_]{2,64}$/.test(rawCode)
-      ? rawCode
-      : 'UNEXPECTED_RUNTIME_ERROR';
+    if (Object.prototype.hasOwnProperty.call(KNOWN_SECURITY_ERROR_MESSAGES, rawCode)) {
+      return {
+        code: rawCode,
+        message: KNOWN_SECURITY_ERROR_MESSAGES[rawCode]!,
+      };
+    }
     return {
-      code: safeCode,
-      message:
-        safeCode === 'UNEXPECTED_RUNTIME_ERROR'
-          ? 'UNEXPECTED_RUNTIME_ERROR'
-          : sanitizeDiagnosticText(String((err as { message: unknown }).message)),
+      code: 'UNEXPECTED_RUNTIME_ERROR',
+      message: 'UNEXPECTED_RUNTIME_ERROR',
     };
   }
   if (err instanceof Error && err.name === 'AbortError') {
@@ -855,7 +914,7 @@ function validateSanitizedSessionView(raw: unknown): SanitizedSessionView {
   if (!ALLOWED_BOOTSTRAP_EXECUTION_MODES.has(executionMode)) {
     throw {
       code: 'INVALID_SESSION_VIEW',
-      message: `Native get_desktop_session_state returned unsupported execution_mode '${executionMode}'`,
+      message: 'Native get_desktop_session_state returned unsupported execution_mode',
     } satisfies SecurityCommandError;
   }
 
@@ -874,7 +933,7 @@ function validateSanitizedSessionView(raw: unknown): SanitizedSessionView {
     if (normalizedApiBase && parsedOrigin !== normalizedApiBase) {
       throw {
         code: 'INVALID_SESSION_VIEW',
-        message: `Native browser_target_url origin '${parsedOrigin}' does not match loopback runtime '${normalizedApiBase}'`,
+        message: 'Native browser_target_url origin does not match loopback runtime',
       } satisfies SecurityCommandError;
     }
     browserTargetUrl = rawTarget;
@@ -991,6 +1050,23 @@ export interface DesktopIpcFetchOptions {
 const MAX_JS_SSE_EARLY_QUEUE_EVENTS = 256;
 const MAX_JS_SSE_EARLY_QUEUE_BYTES = 2 * 1024 * 1024;
 const MAX_IPC_CLIENT_BODY_BYTES = 4 * 1024 * 1024;
+const NOOP_SSE_CHANNEL_HANDLER = (_event: DesktopSseChannelEvent): void => {};
+
+/**
+ * R3-P2-07: Exact decoded byte length of a Base64 string subtracting `=` / `==` padding
+ * so exactly 2,097,152 bytes (2 MiB) is accepted and 2,097,153 bytes is rejected!
+ */
+function exactBase64DecodedByteLength(b64: string): number {
+  const clean = b64.replace(/\s+/g, '');
+  if (clean.length === 0) return 0;
+  let padding = 0;
+  if (clean.endsWith('==')) {
+    padding = 2;
+  } else if (clean.endsWith('=')) {
+    padding = 1;
+  }
+  return Math.max(0, Math.floor((clean.length * 3) / 4) - padding);
+}
 
 let clientStreamSeq = 0;
 
@@ -1364,7 +1440,8 @@ export function createDesktopIpcFetchImpl(
         }
       };
 
-      // P2-02: Unified one-shot cleanup across End, Error, open failure, cancel, and Response errors!
+      // P2-02 + R3-P2-08: Unified one-shot cleanup across End, Error, open failure, cancel, and Response errors.
+      // Assign a no-op handler instead of `null` so `@tauri-apps/api` Channel `onmessage.call(...)` never throws TypeError on late events!
       const cleanupOnce = () => {
         if (cleanedUp) return;
         cleanedUp = true;
@@ -1372,7 +1449,7 @@ export function createDesktopIpcFetchImpl(
           abortListenerAttached = false;
           signal?.removeEventListener('abort', onStreamAbort);
         }
-        channel.onmessage = null;
+        channel.onmessage = NOOP_SSE_CHANNEL_HANDLER;
       };
 
       const dispatchEvent = (event: DesktopSseChannelEvent) => {
@@ -1395,10 +1472,10 @@ export function createDesktopIpcFetchImpl(
             cleanupOnce();
             return;
           }
-          const approxBytes = Math.ceil((event.data_base64.length * 3) / 4);
+          const decodedBytes = exactBase64DecodedByteLength(event.data_base64);
           if (
             earlyQueue.length >= MAX_JS_SSE_EARLY_QUEUE_EVENTS ||
-            earlyQueueBytes + approxBytes > MAX_JS_SSE_EARLY_QUEUE_BYTES
+            earlyQueueBytes + decodedBytes > MAX_JS_SSE_EARLY_QUEUE_BYTES
           ) {
             // R2-P1-10: Record earlyTerminalError, clean up immediately, NEVER re-attach abort listener!
             earlyTerminalError = new Error(
@@ -1411,7 +1488,7 @@ export function createDesktopIpcFetchImpl(
             return;
           }
           earlyQueue.push(event);
-          earlyQueueBytes += approxBytes;
+          earlyQueueBytes += decodedBytes;
           return;
         }
         if (event.kind === 'chunk') {

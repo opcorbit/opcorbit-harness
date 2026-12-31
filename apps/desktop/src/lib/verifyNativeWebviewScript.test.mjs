@@ -219,9 +219,8 @@ describe('verify-native-tauri-webview.mjs fail-closed post-probe quiet window ga
     expect(verdict.passed).toBe(false);
   });
 
-  it('P1-09 + P2-04: rejects single /health double-counting, accepts 1 startup + 7 business IPC requests, verifies unauthenticated zero-traffic scenario, and omits raw stderr/query strings', () => {
-    const allSevenPaths = [
-      '/api/plane1/health',
+  it('P1-09b + P2-04: distinguishes startup_probe vs business_ipc /health, rejects out-of-order business requests and post-503 POST traffic, and omits raw stderr/query strings', () => {
+    const nonHealthPaths = [
       '/api/plane1/bots',
       '/api/plane1/worktrees',
       '/api/plane1/quota',
@@ -229,17 +228,24 @@ describe('verify-native-tauri-webview.mjs fail-closed post-probe quiet window ga
       '/api/plane1/messages',
       '/api/plane1/browser-ops/cockpit-browser-main/preview',
     ];
-    // 1. Only 1 /api/plane1/health (consumed as startup probe) + 6 others MUST FAIL 7/7!
-    const singleHealthOnly = allSevenPaths.map((pathname) => ({
-      method: 'GET',
+    const mkRec = (pathname, requestRole, method = 'GET', responseStatus = 200) => ({
+      method,
       url: `${pathname}?secretToken=DO_NOT_ECHO`,
       pathname,
       origin: null,
+      requestRole,
       tokenMatched: true,
       leakedSecret: false,
-      responseStatus: 200,
-    }));
-    const insufficientProgress = evaluateHydrateAllProgress(singleHealthOnly);
+      responseStatus,
+    });
+
+    // 1. Two startup_probe /health + 6 non-health business_ipc MUST FAIL (0 business /health!)
+    const twoProbesOnly = [
+      mkRec('/api/plane1/health', 'startup_probe'),
+      mkRec('/api/plane1/health', 'startup_probe'),
+      ...nonHealthPaths.map((p) => mkRec(p, 'business_ipc')),
+    ];
+    const insufficientProgress = evaluateHydrateAllProgress(twoProbesOnly);
     expect(insufficientProgress.startupHealthProbeSeen).toBe(true);
     expect(insufficientProgress.allCompleted).toBe(false);
     expect(insufficientProgress.missing).toEqual(['health']);
@@ -247,7 +253,7 @@ describe('verify-native-tauri-webview.mjs fail-closed post-probe quiet window ga
     const insufficientVerdict = evaluateReadyIpcScenario({
       name: 'native_webview_ready_ipc_hydration',
       port: 61996,
-      observed: singleHealthOnly,
+      observed: twoProbesOnly,
       stderrText: 'RAW_STDERR_SECRET_SHOULD_NOT_APPEAR',
     });
     expect(insufficientVerdict.passed).toBe(false);
@@ -256,21 +262,51 @@ describe('verify-native-tauri-webview.mjs fail-closed post-probe quiet window ga
     expect(JSON.stringify(insufficientVerdict)).not.toContain('RAW_STDERR_SECRET');
     expect(JSON.stringify(insufficientVerdict)).not.toContain('DO_NOT_ECHO');
 
-    // 2. Startup probe /health + ALL 7 business IPC endpoints (including business /health) -> PASS!
-    const fullObserved = [
-      {
-        method: 'GET',
-        url: '/api/plane1/health',
-        pathname: '/api/plane1/health',
-        origin: null,
-        tokenMatched: true,
-        leakedSecret: false,
-        responseStatus: 200,
+    // 2. Business IPC arriving BEFORE startup_probe MUST FAIL!
+    const businessBeforeProbe = [
+      mkRec('/api/plane1/bots', 'business_ipc'),
+      mkRec('/api/plane1/health', 'startup_probe'),
+      mkRec('/api/plane1/health', 'business_ipc'),
+      ...nonHealthPaths.map((p) => mkRec(p, 'business_ipc')),
+    ];
+    const outOfOrderVerdict = evaluateReadyIpcScenario({
+      name: 'native_webview_ready_ipc_hydration',
+      port: 61996,
+      observed: businessBeforeProbe,
+    });
+    expect(outOfOrderVerdict.passed).toBe(false);
+    expect(outOfOrderVerdict.diagnosticCode).toBe('BUSINESS_BEFORE_STARTUP_PROBE');
+
+    // 3. Fail-closed 503 probe + 1 extra POST business request MUST FAIL (all HTTP methods blocked!)
+    const postAfter503 = [
+      mkRec('/api/plane1/health', 'startup_probe', 'GET', 503),
+      mkRec('/api/plane1/turns', 'business_ipc', 'POST', 200),
+    ];
+    const failClosedPostVerdict = evaluateFailClosedScenario({
+      name: 'native_webview_fail_closed_503',
+      mode: 'fail_closed_503',
+      port: 61996,
+      observed: postAfter503,
+      observation: {
+        probeTimedOut: false,
+        firstProbeAtMs: 0,
+        observedQuietMs: FAIL_CLOSED_POST_PROBE_WINDOW_MS,
+        quietWindowCompleted: true,
+        abortedDuringObservation: false,
       },
-      ...singleHealthOnly,
+    });
+    expect(failClosedPostVerdict.passed).toBe(false);
+    expect(failClosedPostVerdict.hydrationRequestCount).toBe(1);
+
+    // 4. Positive control: 1 startup_probe /health followed by ALL 7 business_ipc endpoints -> PASS!
+    const fullObserved = [
+      mkRec('/api/plane1/health', 'startup_probe'),
+      mkRec('/api/plane1/health', 'business_ipc'),
+      ...nonHealthPaths.map((p) => mkRec(p, 'business_ipc')),
     ];
     const progress = evaluateHydrateAllProgress(fullObserved);
     expect(progress.allCompleted).toBe(true);
+    expect(progress.businessBeforeStartupProbe).toBe(false);
     expect(progress.missing).toEqual([]);
     expect(progress.businessIpcRequestCount).toBe(7);
 
@@ -283,7 +319,7 @@ describe('verify-native-tauri-webview.mjs fail-closed post-probe quiet window ga
     expect(readyVerdict.directWebviewRequestCount).toBe(0);
     expect(readyVerdict.nativeIpcRequestCount).toBe(8);
 
-    // 3. Any direct WebView HTTP request (origin !== null) MUST FAIL C3 zero-direct-WebView invariant!
+    // 5. Any direct WebView HTTP request (origin !== null) MUST FAIL C3 zero-direct-WebView invariant!
     const withDirectWebviewLeak = [
       ...fullObserved,
       {
@@ -291,6 +327,7 @@ describe('verify-native-tauri-webview.mjs fail-closed post-probe quiet window ga
         url: '/api/plane1/bots',
         pathname: '/api/plane1/bots',
         origin: 'tauri://localhost',
+        requestRole: 'direct_webview',
         tokenMatched: true,
         leakedSecret: false,
         responseStatus: 200,
@@ -305,7 +342,7 @@ describe('verify-native-tauri-webview.mjs fail-closed post-probe quiet window ga
     expect(failedVerdict.diagnosticCode).toBe('DIRECT_WEBVIEW_VIOLATION');
     expect(failedVerdict.directWebviewRequestCount).toBe(1);
 
-    // 4. Unauthenticated zero-traffic scenario passes ONLY with 0 requests across quiet window
+    // 6. Unauthenticated zero-traffic scenario passes ONLY with 0 requests across quiet window
     const unauthOk = evaluateUnauthenticatedZeroTrafficScenario({
       name: 'native_webview_unauthenticated_zero_traffic',
       port: 61995,
@@ -318,17 +355,7 @@ describe('verify-native-tauri-webview.mjs fail-closed post-probe quiet window ga
     const unauthFail = evaluateUnauthenticatedZeroTrafficScenario({
       name: 'native_webview_unauthenticated_zero_traffic',
       port: 61995,
-      observed: [
-        {
-          method: 'GET',
-          url: '/api/plane1/health',
-          pathname: '/api/plane1/health',
-          origin: null,
-          tokenMatched: true,
-          leakedSecret: false,
-          responseStatus: 200,
-        },
-      ],
+      observed: [mkRec('/api/plane1/health', 'startup_probe')],
       observedQuietMs: FAIL_CLOSED_POST_PROBE_WINDOW_MS,
     });
     expect(unauthFail.passed).toBe(false);

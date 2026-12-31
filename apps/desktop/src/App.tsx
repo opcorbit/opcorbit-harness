@@ -1134,11 +1134,35 @@ export function App() {
           );
         } catch (err) {
           const normalized = normalizeSecurityError(err);
-          setPlane1Session(null);
-          setRevokedCleared(true);
-          const persistErrMsg = `原生撤权锁持久化失败（${normalized.code}）：在途流已断开且会话已锁定，请重试撤权或检查本地磁盘权限。`;
-          setPlane1Error(`SESSION_LOCKED: ${persistErrMsg}`);
-          setRevokeError(persistErrMsg);
+          // P0-02: Distinguish persistence error from validation/conflict/auth rejections!
+          if (normalized.code === 'REVOKE_LOCK_PERSIST_FAILED') {
+            setPlane1Session(null);
+            setRevokedCleared(true);
+            const persistErrMsg =
+              '原生撤权锁持久化失败（REVOKE_LOCK_PERSIST_FAILED）：在途流已断开且会话已锁定，请重试撤权或检查本地磁盘权限。';
+            setPlane1Error(`SESSION_LOCKED: ${persistErrMsg}`);
+            setRevokeError(persistErrMsg);
+          } else if (normalized.code === 'REVOKE_LOCK_CONFLICT') {
+            const conflictMsg =
+              '原生撤权被拒绝（REVOKE_LOCK_CONFLICT）：该部署分区已存在其他主体的未决撤权锁，原锁保持未改动。';
+            setPlane1Error(`SESSION_LOCKED: ${conflictMsg}`);
+            setRevokeError(conflictMsg);
+          } else if (normalized.code === 'INVALID_TARGET_CONTROL_EPOCH') {
+            const epochMsg =
+              '原生撤权参数无效（INVALID_TARGET_CONTROL_EPOCH）：目标控制代次必须为正整数，会话状态未改动。';
+            setRevokeError(epochMsg);
+          } else if (
+            normalized.code === 'UNAUTHENTICATED' ||
+            normalized.code === 'REVOKE_TARGET_MISMATCH' ||
+            normalized.code === 'REVOKE_SCOPE_MISMATCH'
+          ) {
+            const authMsg = `原生撤权未获准入（${normalized.code}）：请先确认当前已认证桌面会话分区。`;
+            setRevokeError(authMsg);
+          } else {
+            const genericMsg = `原生撤权未完成（${normalized.code}）：请重试或通过原生认证单核验会话状态。`;
+            setPlane1Error(`SESSION_LOCKED: ${genericMsg}`);
+            setRevokeError(genericMsg);
+          }
         }
         return;
       }

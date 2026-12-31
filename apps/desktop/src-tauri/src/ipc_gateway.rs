@@ -23,7 +23,6 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const DEFAULT_IPC_FETCH_TIMEOUT_MS: u64 = 15_000;
-const MIN_IPC_FETCH_TIMEOUT_MS: u64 = 100;
 const MAX_IPC_FETCH_TIMEOUT_MS: u64 = 60_000;
 const MAX_IPC_RESPONSE_BYTES: usize = 8 * 1024 * 1024; // 8 MiB safety cap
 const MAX_IPC_REQUEST_BODY_BYTES: usize = 4 * 1024 * 1024; // 4 MiB safety cap
@@ -41,6 +40,7 @@ const FORBIDDEN_OUTBOUND_HEADERS: &[&str] = &[
     "cookie",
     "proxy-authorization",
     "x-opcorbit-session-token",
+    "x-opcorbit-ipc-channel",
     "host",
     "connection",
     "content-length",
@@ -59,6 +59,7 @@ const FORBIDDEN_INBOUND_HEADERS: &[&str] = &[
 ];
 
 static FETCH_OP_SEQ: AtomicU64 = AtomicU64::new(1);
+static HANDLE_INSTANCE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Strictly sanitized desktop session view returned by `get_desktop_session_state`.
 /// NEVER contains plaintext `session_token`, Cookie secret, `human_confirm_hmac_secret`, or loopback proxy handle.
@@ -471,11 +472,23 @@ pub fn resolve_client_stream_id(raw: Option<&str>) -> Result<String, SecurityErr
     }
 }
 
-pub fn compute_ipc_deadline(timeout_ms: Option<u64>) -> Instant {
-    let clamped = timeout_ms
-        .unwrap_or(DEFAULT_IPC_FETCH_TIMEOUT_MS)
-        .clamp(MIN_IPC_FETCH_TIMEOUT_MS, MAX_IPC_FETCH_TIMEOUT_MS);
-    Instant::now() + Duration::from_millis(clamped)
+/// Computes caller IPC deadline (P1-03):
+/// - `None` uses `DEFAULT_IPC_FETCH_TIMEOUT_MS`;
+/// - Explicit `Some(0)` immediately returns timeout error;
+/// - Explicit `Some(ms)` (`ms >= 1`) clamps ONLY the upper cap (`MAX_IPC_FETCH_TIMEOUT_MS`) and
+///   NEVER inflates `< 100ms` remaining budgets!
+pub fn compute_ipc_deadline(
+    timeout_ms: Option<u64>,
+    timeout_code: &'static str,
+) -> Result<Instant, SecurityError> {
+    match timeout_ms {
+        None => Ok(Instant::now() + Duration::from_millis(DEFAULT_IPC_FETCH_TIMEOUT_MS)),
+        Some(0) => Err(SecurityError::new(
+            timeout_code,
+            "Desktop IPC request received zero remaining timeout budget",
+        )),
+        Some(ms) => Ok(Instant::now() + Duration::from_millis(ms.min(MAX_IPC_FETCH_TIMEOUT_MS))),
+    }
 }
 
 pub fn sanitize_outbound_headers(
@@ -774,6 +787,7 @@ pub(crate) fn parse_bounded_http_response(
 // ---------------------------------------------------------------------------
 
 struct ActiveFetchHandle {
+    instance_id: u64,
     cancelled: AtomicBool,
     #[allow(dead_code)]
     session_generation: u64,
@@ -783,6 +797,7 @@ struct ActiveFetchHandle {
 impl ActiveFetchHandle {
     fn new(session_generation: u64) -> Self {
         Self {
+            instance_id: HANDLE_INSTANCE_SEQ.fetch_add(1, Ordering::Relaxed),
             cancelled: AtomicBool::new(false),
             session_generation,
             shutdown_stream: Mutex::new(None),
@@ -824,9 +839,11 @@ impl Default for InFlightFetchRegistry {
 }
 
 /// `'static + Send` RAII handle reserved synchronously BEFORE `spawn_blocking` (Bugbot #5108749388).
+/// Unregister is guarded by `instance_id` so a stale Drop never evicts a newer handle reusing the same ID (R3-P2-06 / Bugbot #5109216759).
 pub struct ReservedFetchHandle {
     registry: Arc<InFlightFetchRegistry>,
     request_id: String,
+    instance_id: u64,
     handle: Arc<ActiveFetchHandle>,
 }
 
@@ -834,13 +851,14 @@ impl std::fmt::Debug for ReservedFetchHandle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ReservedFetchHandle")
             .field("request_id", &self.request_id)
+            .field("instance_id", &self.instance_id)
             .finish()
     }
 }
 
 impl Drop for ReservedFetchHandle {
     fn drop(&mut self) {
-        self.registry.unregister(&self.request_id);
+        self.registry.unregister(&self.request_id, self.instance_id);
     }
 }
 
@@ -882,17 +900,26 @@ impl InFlightFetchRegistry {
             ));
         }
         let handle = Arc::new(ActiveFetchHandle::new(session_generation));
+        let instance_id = handle.instance_id;
         guard.active.insert(request_id.clone(), Arc::clone(&handle));
         Ok(ReservedFetchHandle {
             registry: Arc::clone(self),
             request_id,
+            instance_id,
             handle,
         })
     }
 
-    fn unregister(&self, request_id: &str) {
+    fn unregister(&self, request_id: &str, expected_instance_id: u64) {
         if let Ok(mut guard) = self.inner.lock() {
-            guard.active.remove(request_id);
+            let matches = guard
+                .active
+                .get(request_id)
+                .map(|existing| existing.instance_id == expected_instance_id)
+                .unwrap_or(false);
+            if matches {
+                guard.active.remove(request_id);
+            }
         }
     }
 
@@ -1041,7 +1068,7 @@ pub fn execute_ipc_fetch_with_registry(
     req: &DesktopApiFetchRequest,
     registry: &Arc<InFlightFetchRegistry>,
 ) -> Result<DesktopApiFetchResponse, SecurityError> {
-    let deadline = compute_ipc_deadline(req.timeout_ms);
+    let deadline = compute_ipc_deadline(req.timeout_ms, "IPC_FETCH_TIMEOUT")?;
     let request_id = resolve_client_request_id(req.client_request_id.as_deref())?;
     let reserved = registry.reserve_fetch(request_id, 1)?;
     execute_ipc_fetch_with_reserved_handle(creds, req, deadline, reserved)
@@ -1104,7 +1131,7 @@ pub fn execute_ipc_fetch_with_reserved_handle(
     );
     let _ = write!(
         wire,
-        "x-opcorbit-session-token: {}\r\n",
+        "x-opcorbit-session-token: {}\r\nx-opcorbit-ipc-channel: business_ipc\r\n",
         creds.session_token.trim()
     );
     if let Some(ref bearer) = creds.bearer_assertion {
@@ -1220,6 +1247,7 @@ pub fn execute_ipc_fetch_with_reserved_handle(
 // ---------------------------------------------------------------------------
 
 struct ActiveSseStream {
+    instance_id: u64,
     cancelled: Arc<AtomicBool>,
     session_generation: u64,
     shutdown_stream: Mutex<Option<TcpStream>>,
@@ -1228,6 +1256,7 @@ struct ActiveSseStream {
 impl ActiveSseStream {
     fn new(session_generation: u64) -> Self {
         Self {
+            instance_id: HANDLE_INSTANCE_SEQ.fetch_add(1, Ordering::Relaxed),
             cancelled: Arc::new(AtomicBool::new(false)),
             session_generation,
             shutdown_stream: Mutex::new(None),
@@ -1269,9 +1298,11 @@ impl Default for SseStreamRegistry {
 }
 
 /// `'static + Send` RAII SSE reservation created synchronously BEFORE `spawn_blocking` (P1-02 / Bugbot #5108749388).
+/// Unregister is guarded by `instance_id` so stale Drop never removes a newer stream reusing the same ID (R3-P2-06 / Bugbot #5109216759).
 pub struct ReservedSseStream {
     registry: Arc<SseStreamRegistry>,
     stream_id: String,
+    instance_id: u64,
     handle: Arc<ActiveSseStream>,
     armed: bool,
 }
@@ -1290,6 +1321,7 @@ impl std::fmt::Debug for ReservedSseStream {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ReservedSseStream")
             .field("stream_id", &self.stream_id)
+            .field("instance_id", &self.instance_id)
             .finish()
     }
 }
@@ -1297,7 +1329,7 @@ impl std::fmt::Debug for ReservedSseStream {
 impl Drop for ReservedSseStream {
     fn drop(&mut self) {
         if self.armed {
-            self.registry.remove(&self.stream_id);
+            self.registry.remove(&self.stream_id, self.instance_id);
         }
     }
 }
@@ -1345,20 +1377,29 @@ impl SseStreamRegistry {
             ));
         }
         let handle = Arc::new(ActiveSseStream::new(session_generation));
+        let instance_id = handle.instance_id;
         guard
             .streams
             .insert(stream_id.clone(), Arc::clone(&handle));
         Ok(ReservedSseStream {
             registry: Arc::clone(self),
             stream_id,
+            instance_id,
             handle,
             armed: true,
         })
     }
 
-    fn remove(&self, stream_id: &str) {
+    fn remove(&self, stream_id: &str, expected_instance_id: u64) {
         if let Ok(mut guard) = self.inner.lock() {
-            guard.streams.remove(stream_id);
+            let matches = guard
+                .streams
+                .get(stream_id)
+                .map(|existing| existing.instance_id == expected_instance_id)
+                .unwrap_or(false);
+            if matches {
+                guard.streams.remove(stream_id);
+            }
         }
     }
 
@@ -1472,7 +1513,7 @@ impl SseStreamRegistry {
     where
         F: Fn(DesktopSseChannelEvent) -> Result<(), String> + Send + 'static,
     {
-        let open_deadline = compute_ipc_deadline(req.timeout_ms);
+        let open_deadline = compute_ipc_deadline(req.timeout_ms, "IPC_SSE_OPEN_TIMEOUT")?;
         let stream_id = resolve_client_stream_id(req.client_stream_id.as_deref())?;
         let reserved = self.reserve_stream(stream_id, session_generation)?;
         self.open_sse_stream_with_reserved_handle(creds, req, open_deadline, reserved, emit)
@@ -1548,7 +1589,7 @@ impl SseStreamRegistry {
         );
         let _ = write!(
             wire,
-            "x-opcorbit-session-token: {}\r\n",
+            "x-opcorbit-session-token: {}\r\nx-opcorbit-ipc-channel: business_ipc\r\n",
             creds.session_token.trim()
         );
         if let Some(ref bearer) = creds.bearer_assertion {
@@ -1667,6 +1708,7 @@ impl SseStreamRegistry {
         }
 
         let _ = stream.set_read_timeout(Some(Duration::from_millis(IO_POLL_SLICE_MS)));
+        let instance_id = reserved.instance_id;
         reserved.disarm();
 
         let registry_ref = Arc::clone(self);
@@ -1681,7 +1723,7 @@ impl SseStreamRegistry {
                 &cancelled,
                 &emit,
             );
-            registry_ref.remove(&sid);
+            registry_ref.remove(&sid, instance_id);
         });
 
         Ok(DesktopApiSseOpenResponse {
@@ -2736,5 +2778,97 @@ mod tests {
             )
             .expect("authenticated partition draft succeeds");
         assert!(ok_draft.accepted && !ok_draft.duplicate);
+    }
+
+    #[test]
+    fn test_p1_03_explicit_sub_100ms_and_zero_timeout_not_inflated_and_r3_p2_06_instance_id_guarded_drop()
+    {
+        // 1. P1-03: Explicit Some(0) fails immediately; Some(20) against 60ms delay returns IPC_FETCH_TIMEOUT (NEVER inflated to 100ms!)
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind slow 60ms");
+        let port = listener.local_addr().expect("addr").port();
+        let srv = thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                thread::sleep(Duration::from_millis(75));
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}",
+                );
+                let _ = stream.flush();
+            }
+        });
+        let creds = ActiveRuntimeCredentials {
+            api_base_url: format!("http://127.0.0.1:{}", port),
+            session_token: "p1tok_sub100ms_0000000000000000000000".to_string(),
+            bearer_assertion: Some("bearer_sub100ms".to_string()),
+        };
+
+        assert_eq!(
+            execute_ipc_fetch_against_runtime(
+                &creds,
+                &DesktopApiFetchRequest {
+                    method: "GET".to_string(),
+                    path: "/api/plane1/health".to_string(),
+                    headers: BTreeMap::new(),
+                    body: None,
+                    body_base64: None,
+                    client_request_id: None,
+                    timeout_ms: Some(0),
+                },
+            )
+            .unwrap_err()
+            .code,
+            "IPC_FETCH_TIMEOUT"
+        );
+
+        let err_20ms = execute_ipc_fetch_against_runtime(
+            &creds,
+            &DesktopApiFetchRequest {
+                method: "GET".to_string(),
+                path: "/api/plane1/health".to_string(),
+                headers: BTreeMap::new(),
+                body: None,
+                body_base64: None,
+                client_request_id: None,
+                timeout_ms: Some(20),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err_20ms.code, "IPC_FETCH_TIMEOUT");
+        srv.join().expect("join slow 60ms");
+
+        // 2. R3-P2-06 + Bugbot #5109216759: Dropping Gen 1 handle MUST NOT evict Gen 2 handle reusing same ID!
+        let fetch_reg = Arc::new(InFlightFetchRegistry::new());
+        let sse_reg = Arc::new(SseStreamRegistry::new());
+
+        let f_gen1 = fetch_reg
+            .reserve_fetch("req_reuse_id_001".to_string(), 1)
+            .expect("reserve f1");
+        let s_gen1 = sse_reg
+            .reserve_stream("sse_reuse_id_001".to_string(), 1)
+            .expect("reserve s1");
+        assert_eq!(fetch_reg.cancel_all(), 1);
+        assert_eq!(sse_reg.close_all_streams(), 1);
+
+        let f_gen2 = fetch_reg
+            .reserve_fetch("req_reuse_id_001".to_string(), 2)
+            .expect("reserve f2");
+        let s_gen2 = sse_reg
+            .reserve_stream("sse_reuse_id_001".to_string(), 2)
+            .expect("reserve s2");
+        assert_eq!(fetch_reg.active_count(), 1);
+        assert_eq!(sse_reg.active_count(), 1);
+
+        // Drop stale Gen 1 guards -> Gen 2 MUST remain registered!
+        drop(f_gen1);
+        drop(s_gen1);
+        assert_eq!(fetch_reg.active_count(), 1);
+        assert_eq!(sse_reg.active_count(), 1);
+        assert_eq!(fetch_reg.cancel_all(), 1);
+        assert_eq!(sse_reg.close_all_streams(), 1);
+        drop(f_gen2);
+        drop(s_gen2);
+        assert_eq!(fetch_reg.active_count(), 0);
+        assert_eq!(sse_reg.active_count(), 0);
     }
 }

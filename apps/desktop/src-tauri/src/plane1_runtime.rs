@@ -179,34 +179,53 @@ impl Plane1RuntimeManager {
             });
         }
 
-        let mut guard = self.state.lock().map_err(|_| {
-            SecurityError::new("RUNTIME_LOCK_POISONED", "Plane 1 runtime state lock poisoned")
-        })?;
+        let external_probe_target: Option<(String, String)> = {
+            let mut guard = self.state.lock().map_err(|_| {
+                SecurityError::new("RUNTIME_LOCK_POISONED", "Plane 1 runtime state lock poisoned")
+            })?;
 
-        if let Some(active) = guard.as_mut() {
-            if let Some(child) = active.child.as_mut() {
-                match child.try_wait() {
-                    Ok(None) => {
-                        return Ok(build_sanitized_session_view(
-                            active,
-                            auth_summary,
-                            authenticated,
-                            session_generation,
-                        ));
+            if let Some(active) = guard.as_mut() {
+                if let Some(child) = active.child.as_mut() {
+                    match child.try_wait() {
+                        Ok(None) => {
+                            return Ok(build_sanitized_session_view(
+                                active,
+                                auth_summary,
+                                authenticated,
+                                session_generation,
+                            ));
+                        }
+                        Ok(Some(_)) | Err(_) => {
+                            kill_and_wait_child(child);
+                            *guard = None;
+                            None
+                        }
                     }
-                    Ok(Some(_)) | Err(_) => {
-                        kill_and_wait_child(child);
-                        *guard = None;
-                    }
+                } else {
+                    Some((active.api_base_url.clone(), active.session_token.clone()))
                 }
             } else {
-                // Re-verify external loopback runtime health fail-closed before returning sanitized state.
-                match probe_loopback_runtime_health(
-                    &active.api_base_url,
-                    &active.session_token,
-                    Duration::from_millis(HEALTH_PROBE_TIMEOUT_MS),
-                ) {
-                    Ok(health) => {
+                None
+            }
+        };
+
+        // Re-verify external loopback runtime health OUTSIDE `self.state` mutex so a concurrent
+        // `lock_session_fail_closed()` / `shutdown()` is NEVER blocked by a slow health probe!
+        if let Some((probe_url, probe_token)) = external_probe_target {
+            match probe_loopback_runtime_health(
+                &probe_url,
+                &probe_token,
+                Duration::from_millis(HEALTH_PROBE_TIMEOUT_MS),
+            ) {
+                Ok(health) => {
+                    self.assert_session_unlocked()?;
+                    let mut guard = self.state.lock().map_err(|_| {
+                        SecurityError::new(
+                            "RUNTIME_LOCK_POISONED",
+                            "Plane 1 runtime state lock poisoned",
+                        )
+                    })?;
+                    if let Some(active) = guard.as_mut() {
                         active.execution_mode = health.execution_mode;
                         return Ok(build_sanitized_session_view(
                             active,
@@ -215,13 +234,23 @@ impl Plane1RuntimeManager {
                             session_generation,
                         ));
                     }
-                    Err(err) => {
+                    return Err(SecurityError::new(
+                        "SESSION_REVOKED_OR_LOCKED",
+                        "Runtime state was cleared during health verification",
+                    ));
+                }
+                Err(err) => {
+                    if let Ok(mut guard) = self.state.lock() {
                         *guard = None;
-                        return Err(err);
                     }
+                    return Err(err);
                 }
             }
         }
+
+        let mut guard = self.state.lock().map_err(|_| {
+            SecurityError::new("RUNTIME_LOCK_POISONED", "Plane 1 runtime state lock poisoned")
+        })?;
 
         // Optional external pre-started loopback runtime (strictly loopback validated + health-gated)
         if let Ok(external_url) = std::env::var("OPCORBIT_PLANE1_EXTERNAL_URL") {
@@ -601,16 +630,14 @@ pub fn validate_confirm_action(action: &str) -> Result<&'static str, SecurityErr
     match action.trim() {
         "browser_irreversible" => Ok("browser_irreversible"),
         "pr_merge" => Ok("pr_merge"),
-        other => Err(SecurityError::new(
+        _ => Err(SecurityError::new(
             "INVALID_CONFIRM_ACTION",
-            format!(
-                "Unsupported high-risk action '{}' (allowed: browser_irreversible, pr_merge)",
-                other
-            ),
+            "Unsupported high-risk action (allowed: browser_irreversible, pr_merge)",
         )),
     }
 }
 
+/// Validates loopback runtime origin strictly without echoing raw untrusted URL strings (P2-04).
 pub fn parse_loopback_runtime_addr(raw: &str) -> Result<(String, u16), SecurityError> {
     let trimmed = raw.trim();
     if trimmed.is_empty()
@@ -618,22 +645,16 @@ pub fn parse_loopback_runtime_addr(raw: &str) -> Result<(String, u16), SecurityE
         || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
     {
         return Err(SecurityError::new(
-            "INVALID_RUNTIME_ORIGIN",
-            format!(
-                "Plane 1 runtime URL '{}' must bind loopback http://127.0.0.1:<port> or http://localhost:<port>",
-                trimmed
-            ),
+            "RUNTIME_INVALID_LOOPBACK_URL",
+            "Plane 1 runtime URL must bind loopback http://127.0.0.1:<port> or http://localhost:<port>",
         ));
     }
 
     let without_slash = trimmed.strip_suffix('/').unwrap_or(trimmed);
     if without_slash.len() < 7 || !without_slash[..7].eq_ignore_ascii_case("http://") {
         return Err(SecurityError::new(
-            "INVALID_RUNTIME_ORIGIN",
-            format!(
-                "Plane 1 runtime URL '{}' must bind loopback http://127.0.0.1:<port> or http://localhost:<port>",
-                trimmed
-            ),
+            "RUNTIME_INVALID_LOOPBACK_URL",
+            "Plane 1 runtime URL must bind loopback http://127.0.0.1:<port> or http://localhost:<port>",
         ));
     }
 
@@ -644,21 +665,15 @@ pub fn parse_loopback_runtime_addr(raw: &str) -> Result<(String, u16), SecurityE
         || authority.contains('@')
     {
         return Err(SecurityError::new(
-            "INVALID_RUNTIME_ORIGIN",
-            format!(
-                "Plane 1 runtime URL '{}' must not include credentials, paths, query, or fragment",
-                trimmed
-            ),
+            "RUNTIME_INVALID_LOOPBACK_URL",
+            "Plane 1 runtime URL must not include credentials, paths, query, or fragment",
         ));
     }
 
     let (host_raw, port_str) = authority.split_once(':').ok_or_else(|| {
         SecurityError::new(
-            "INVALID_RUNTIME_ORIGIN",
-            format!(
-                "Plane 1 runtime URL '{}' must bind loopback http://127.0.0.1:<port> or http://localhost:<port>",
-                trimmed
-            ),
+            "RUNTIME_INVALID_LOOPBACK_URL",
+            "Plane 1 runtime URL must specify an explicit loopback port",
         )
     })?;
 
@@ -668,29 +683,26 @@ pub fn parse_loopback_runtime_addr(raw: &str) -> Result<(String, u16), SecurityE
         "localhost".to_string()
     } else {
         return Err(SecurityError::new(
-            "INVALID_RUNTIME_ORIGIN",
-            format!(
-                "Plane 1 runtime URL '{}' must bind loopback http://127.0.0.1:<port> or http://localhost:<port>",
-                trimmed
-            ),
+            "RUNTIME_INVALID_LOOPBACK_URL",
+            "Plane 1 runtime URL host must be 127.0.0.1 or localhost",
         ));
     };
 
     if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
         return Err(SecurityError::new(
-            "INVALID_RUNTIME_ORIGIN",
-            format!("Invalid loopback port in Plane 1 runtime URL '{}'", trimmed),
+            "RUNTIME_INVALID_LOOPBACK_URL",
+            "Plane 1 runtime URL contains an invalid loopback port",
         ));
     }
     let port: u16 = port_str.parse().map_err(|_| {
         SecurityError::new(
-            "INVALID_RUNTIME_ORIGIN",
-            format!("Invalid loopback port in Plane 1 runtime URL '{}'", trimmed),
+            "RUNTIME_INVALID_LOOPBACK_URL",
+            "Plane 1 runtime URL contains an out-of-range loopback port",
         )
     })?;
     if port == 0 {
         return Err(SecurityError::new(
-            "INVALID_RUNTIME_ORIGIN",
+            "RUNTIME_INVALID_LOOPBACK_URL",
             "Plane 1 runtime URL port must be >= 1",
         ));
     }
@@ -1500,10 +1512,12 @@ mod tests {
             "http://[::1]:19630",
             "http://0.0.0.0:19630",
         ] {
+            let err = validate_loopback_runtime_url(bad)
+                .expect_err("expected loopback rejection");
+            assert_eq!(err.code, "RUNTIME_INVALID_LOOPBACK_URL");
             assert!(
-                validate_loopback_runtime_url(bad).is_err(),
-                "expected loopback rejection for '{}'",
-                bad
+                !err.message.contains(bad) && !err.message.contains("evil.example.com") && !err.message.contains("pass"),
+                "P2-04: URL validation error must not echo raw untrusted URL input"
             );
         }
     }

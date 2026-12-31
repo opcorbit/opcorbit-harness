@@ -25,6 +25,16 @@ const SIGN_SCRIPT_PATH = path.resolve(
   '../../scripts/sign-macos-app.mjs',
 );
 
+/** Builds a valid 32-byte 64-bit Mach-O MH_EXECUTE header (little-endian ARM64/x86_64). */
+function createValidMachO64ExecFixture() {
+  const buf = Buffer.alloc(64, 0);
+  buf.writeUInt32LE(0xfeedfacf, 0); // MH_MAGIC_64
+  buf.writeUInt32LE(0x0100000c, 4); // CPU_TYPE_ARM64
+  buf.writeUInt32LE(0x00000000, 8); // CPU_SUBTYPE_ARM64_ALL
+  buf.writeUInt32LE(2, 12); // MH_EXECUTE
+  return buf;
+}
+
 describe('D0-4: Parameterized macOS inside-out signing & minimal entitlements (ADR-1 / T3 / P1-07 & P1-08)', () => {
   it('validates exact parsed dictionaries for main-app.entitlements.plist (zero JIT) and node24-sidecar.entitlements.plist (allow-jit ONLY)', () => {
     const result = validateEntitlementsFiles();
@@ -69,12 +79,12 @@ describe('D0-4: Parameterized macOS inside-out signing & minimal entitlements (A
       fs.mkdirSync(path.dirname(nestedDylib), { recursive: true });
       fs.mkdirSync(path.dirname(helperPath), { recursive: true });
       fs.mkdirSync(path.dirname(mainBinPath), { recursive: true });
-      fs.writeFileSync(nestedNode24, 'node24-stub');
+      fs.writeFileSync(nestedNode24, createValidMachO64ExecFixture());
       fs.chmodSync(nestedNode24, 0o755);
       fs.writeFileSync(nestedDylib, 'dylib-stub');
       fs.writeFileSync(helperPath, 'helper-stub');
       fs.chmodSync(helperPath, 0o755);
-      fs.writeFileSync(mainBinPath, 'main-bin-stub');
+      fs.writeFileSync(mainBinPath, createValidMachO64ExecFixture());
       fs.chmodSync(mainBinPath, 0o755);
       fs.writeFileSync(
         infoPlistPath,
@@ -172,11 +182,20 @@ describe('D0-4: Parameterized macOS inside-out signing & minimal entitlements (A
       fs.writeFileSync(mainBin, 'stub');
       fs.chmodSync(mainBin, 0o755);
 
-      // P1-07: Planting a plist inside Contents/Resources MUST NOT be misclassified as a Node 24 binary!
+      // P1-07: Planting a plist inside Contents/Resources, an executable 0755 text script, OR a 0644 4-byte Mach-O stub
+      // MUST NOT be misclassified as a valid Node 24 Mach-O executable!
       fs.writeFileSync(
         path.join(appPath, 'Contents', 'Resources', 'node24-sidecar.entitlements.plist'),
         validXml,
       );
+      const fakeTextScript = path.join(appPath, 'Contents', 'Helpers', 'node24');
+      fs.mkdirSync(path.dirname(fakeTextScript), { recursive: true });
+      fs.writeFileSync(fakeTextScript, '#!/bin/sh\necho fake-node\n');
+      fs.chmodSync(fakeTextScript, 0o755);
+
+      const fakeTruncatedMachO = path.join(appPath, 'Contents', 'MacOS', 'node');
+      fs.writeFileSync(fakeTruncatedMachO, Buffer.from([0xcf, 0xfa, 0xed, 0xfe]));
+      fs.chmodSync(fakeTruncatedMachO, 0o644);
 
       const certId = 'Developer ID Application: Example Corp (TEAMID1234)';
       const missingSidecarPlan = buildInsideOutSigningPlan({
@@ -185,6 +204,10 @@ describe('D0-4: Parameterized macOS inside-out signing & minimal entitlements (A
         dryRun: false,
       });
       expect(missingSidecarPlan.nodeSidecarCount).toBe(0);
+
+      // Remove fake text script & stub before checking real Mach-O binary below
+      fs.rmSync(fakeTextScript);
+      fs.rmSync(fakeTruncatedMachO);
 
       const execMock = vi.fn(() => ({ status: 0 }));
       if (process.platform === 'darwin') {
@@ -204,10 +227,10 @@ describe('D0-4: Parameterized macOS inside-out signing & minimal entitlements (A
         expect(parsedCli.failureCode).toBe('MISSING_NODE24_SIDECAR');
         expect(parsedCli.verified).toBe(false);
 
-        // Now add a real executable Node 24 binary under Contents/Helpers/node24 -> codesignVerified=true, yet E14 stays PENDING_E14_RESIGN_MATRIX!
+        // Now add a real executable Mach-O64 Node 24 binary under Contents/Helpers/node24 -> codesignVerified=true, yet E14 stays PENDING_E14_RESIGN_MATRIX!
         const sidecarPath = path.join(appPath, 'Contents', 'Helpers', 'node24');
         fs.mkdirSync(path.dirname(sidecarPath), { recursive: true });
-        fs.writeFileSync(sidecarPath, 'node-stub');
+        fs.writeFileSync(sidecarPath, createValidMachO64ExecFixture());
         fs.chmodSync(sidecarPath, 0o755);
 
         const certPlan = buildInsideOutSigningPlan({
