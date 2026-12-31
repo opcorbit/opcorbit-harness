@@ -126,8 +126,8 @@ export {
 
 export {
   assertSafeObject, canonicalizeJsonValue, decryptFeishuAes256Cbc, decryptWeComAes256Cbc,
-  deepCloneAndFreeze, extractWeComEncryptField, parseInboundTimestampMs, safeJsonParse,
-  timingSafeEqualFixedHex, timingSafeEqualUtf8,
+  deepCloneAndFreeze, extractWeComEncryptField, parseInboundTimestampMs, parseWeComXmlFields,
+  safeJsonParse, timingSafeEqualFixedHex, timingSafeEqualUtf8,
 } from './connectors/crypto-utils.js';
 export * from './connectors/feishu-wecom.js';
 export * from './connectors/doc-suggest.js';

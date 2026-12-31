@@ -196,5 +196,61 @@ describe('Suite 5: Domestic doc/bitable suggest-only contract (no direct overwri
         proposedEdits: [],
       }),
     ).toThrow(DocSuggestValidationError);
+
+    // BigInt mode safely throws DocOverwriteForbiddenError (no JSON.stringify crash)
+    expect(() => assertSuggestOnlyMode(1n as unknown)).toThrow(DocOverwriteForbiddenError);
+
+    // Mismatched raw.docId and non-plain metadata rejected fail-closed in extractReadOnlySnapshot
+    await expect(
+      extractReadOnlySnapshot(
+        {
+          provider: 'feishu_doc',
+          readDocument: () => ({ docId: 'other-doc', revisionId: 'rev-1', title: 't', blocks: [] }),
+        },
+        'requested-doc',
+        clock,
+      ),
+    ).rejects.toThrow(DocSuggestValidationError);
+
+    for (const badMeta of [null, ['arr'], 'str', new Date(1000)]) {
+      await expect(
+        extractReadOnlySnapshot(
+          {
+            provider: 'feishu_doc',
+            readDocument: () => ({ docId: 'doc-m', revisionId: 'rev-1', title: 't', blocks: [], metadata: badMeta as unknown as Record<string, unknown> }),
+          },
+          'doc-m',
+          clock,
+        ),
+      ).rejects.toThrow(DocSuggestValidationError);
+    }
+
+    // Forged/tampered snapshot contentSha256 or provenance/blocks mismatch rejected in createDocSuggestionDraft
+    expect(() =>
+      createDocSuggestionDraft({
+        snapshot: { ...snapshot, contentSha256: '0'.repeat(64) },
+        createdBy: 'agent',
+        rationale: 'forged hash',
+        proposedEdits: [{ op: 'replace_range', targetId: 'row-1', originalText: '进行中', suggestedText: '已完成' }],
+      }),
+    ).toThrow(DocSuggestValidationError);
+
+    expect(() =>
+      createDocSuggestionDraft({
+        snapshot: { ...snapshot, blocks: [{ id: 'row-1', text: '被篡改原稿' }] },
+        createdBy: 'agent',
+        rationale: 'tampered blocks against original hash',
+        proposedEdits: [{ op: 'replace_range', targetId: 'row-1', originalText: '被篡改原稿', suggestedText: '已完成' }],
+      }),
+    ).toThrow(DocSuggestValidationError);
+
+    expect(() =>
+      createDocSuggestionDraft({
+        snapshot,
+        createdBy: 'agent',
+        rationale: 'null edit item',
+        proposedEdits: [null as unknown as { op: 'replace_range'; targetId: string; originalText: string; suggestedText: string }],
+      }),
+    ).toThrow(DocSuggestValidationError);
   });
 });

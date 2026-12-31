@@ -5,7 +5,8 @@ const UTF8_DECODER = new TextDecoder('utf-8', { fatal: true });
 const B64_RE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
 const WECOM_KEY_RE = /^[A-Za-z0-9+/]{43}$/;
 const assertOwnKeysSafe = (o: object): void => { for (const k of Object.getOwnPropertyNames(o)) if (FORBIDDEN_KEYS.has(k)) throw new Error(`Forbidden key: ${k}`); };
-
+const assertPlainObj = (o: object): void => { const p = Object.getPrototypeOf(o); if (p !== Object.prototype && p !== null) throw new Error('Non-plain object unsupported'); };
+const mapDense = <T>(arr: readonly unknown[], fn: (x: unknown) => T): T[] => { const out: T[] = []; for (let i = 0; i < arr.length; i++) { if (!(i in arr)) throw new Error('Sparse array unsupported'); out.push(fn(arr[i])); } return out; };
 export const sha256Hex = (data: string | Buffer): string => crypto.createHash('sha256').update(data).digest('hex');
 export const parseInboundTimestampMs = (raw: string): number | null => typeof raw !== 'string' ? null : /^\d{10}$/.test(raw) ? Number(raw) * 1000 : /^\d{13}$/.test(raw) ? Number(raw) : null;
 export function timingSafeEqualFixedHex(expectedHex: string, actualHex: string, len: 40 | 64): boolean {
@@ -30,8 +31,8 @@ export function canonicalizeJsonValue(val: unknown, stack: WeakSet<object> = new
   if (typeof val !== 'object' || stack.has(val)) throw new Error('Unsupported or cyclic value');
   assertOwnKeysSafe(val); stack.add(val);
   try {
-    if (Array.isArray(val)) return `[${val.map((x) => canonicalizeJsonValue(x, stack)).join(',')}]`;
-    const rec = val as Record<string, unknown>;
+    if (Array.isArray(val)) return `[${mapDense(val, (x) => canonicalizeJsonValue(x, stack)).join(',')}]`;
+    assertPlainObj(val); const rec = val as Record<string, unknown>;
     return `{${Object.keys(rec).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)).map((k) => `${JSON.stringify(k)}:${canonicalizeJsonValue(rec[k], stack)}`).join(',')}}`;
   } finally { stack.delete(val); }
 }
@@ -40,8 +41,8 @@ export function deepCloneAndFreeze<T>(val: T, stack: WeakSet<object> = new WeakS
   if (stack.has(val)) throw new Error('Cyclic object');
   assertOwnKeysSafe(val); stack.add(val);
   try {
-    if (Array.isArray(val)) return Object.freeze(val.map((x) => deepCloneAndFreeze(x, stack))) as unknown as T;
-    const out: Record<string, unknown> = {};
+    if (Array.isArray(val)) return Object.freeze(mapDense(val, (x) => deepCloneAndFreeze(x, stack))) as unknown as T;
+    assertPlainObj(val); const out: Record<string, unknown> = {};
     for (const k of Object.keys(val as Record<string, unknown>)) out[k] = deepCloneAndFreeze((val as Record<string, unknown>)[k], stack);
     return Object.freeze(out) as T;
   } finally { stack.delete(val); }
@@ -72,13 +73,18 @@ export function decryptWeComAes256Cbc(encodingAesKey: string, receiveId: string,
   if (20 + msgLen > body.length || !timingSafeEqualUtf8(receiveId, UTF8_DECODER.decode(body.subarray(20 + msgLen)))) throw new Error('WeCom frame invalid');
   return UTF8_DECODER.decode(body.subarray(20, 20 + msgLen));
 }
-export function extractXmlTag(xml: string, tag: string): string | null {
-  const m = new RegExp(`<${tag}>([\\s\\S]*?)<\\/${tag}>`).exec(xml); if (!m || m[1] === undefined) return null;
-  const cd = /^\s*<!\[CDATA\[([\s\S]*?)\]\]>\s*$/.exec(m[1]);
-  return cd ? (cd[1] !== undefined && !cd[1].includes(']]>') ? cd[1] : null) : m[1].includes('<') || m[1].includes('>') ? null : m[1].trim();
+export function parseWeComXmlFields(xml: string): Map<string, string> | null {
+  const outer = typeof xml === 'string' ? /^\s*<xml>([\s\S]*)<\/xml>\s*$/.exec(xml) : null;
+  if (!outer || outer[1] === undefined) return null;
+  const body = outer[1], fields = new Map<string, string>(), re = /\s*<([A-Za-z0-9_]+)>(?:\s*<!\[CDATA\[([\s\S]*?)\]\]>\s*|([^<]*))<\/\1>/y;
+  for (let pos = 0; pos < body.length; ) {
+    re.lastIndex = pos; const m = re.exec(body); if (!m || !m[1]) return /^\s*$/.test(body.slice(pos)) ? fields : null;
+    if (fields.has(m[1])) return null; fields.set(m[1], m[2] !== undefined ? m[2] : (m[3] ?? '').trim()); pos = re.lastIndex;
+  }
+  return fields;
 }
 export function extractWeComEncryptField(rawBody: string): string | null {
   const s = typeof rawBody === 'string' ? rawBody.trim() : ''; if (!s) return null;
   if (s.startsWith('{')) { try { const o = safeJsonParse(s), e = o && typeof o === 'object' && !Array.isArray(o) ? (o as Record<string, unknown>).encrypt : null; return typeof e === 'string' && e.trim() ? e.trim() : null; } catch { return null; } }
-  return (s.match(/<Encrypt\b/gi) ?? []).length === 1 && (s.match(/<\/Encrypt>/gi) ?? []).length === 1 ? (extractXmlTag(s, 'Encrypt')?.trim() || null) : null;
+  return parseWeComXmlFields(s)?.get('Encrypt')?.trim() || null;
 }
