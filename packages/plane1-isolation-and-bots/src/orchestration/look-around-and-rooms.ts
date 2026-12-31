@@ -17,6 +17,7 @@ export type ToolPolicyDecision =
   | 'deny_card_binding_mismatch'
   | 'deny_card_already_consumed'
   | 'deny_card_not_approved'
+  | 'deny_card_approver_not_owner'
   | 'deny_card_revoked'
   | 'deny_card_missing_receipt'
   | 'deny_stale_policy_epoch'
@@ -50,6 +51,7 @@ export type BotGroupRoomErrorCode =
   | 'SOURCE_MESSAGE_NOT_FOUND'
   | 'OWNER_REQUIRED_FOR_TAINT_CLEAR'
   | 'OWNER_REQUIRED_FOR_CARD_BINDING'
+  | 'MEMBER_NOT_IN_ROOM'
   | 'INVALID_CARD_BINDING'
   | 'CARD_ALREADY_BOUND'
   | 'CARD_NOT_FOUND'
@@ -229,6 +231,10 @@ export interface BotGroupRoomMessageResult {
   toolDecisions: BotGroupRoomToolDecision[];
 }
 
+export interface BotGroupRoomServiceOptions {
+  toolRiskRegistry?: Readonly<Record<string, ToolRiskClass>>;
+}
+
 export interface BotGroupRoomApprovalSummary {
   roomId: string;
   totalAttached: number;
@@ -254,8 +260,41 @@ interface InternalRoomState {
 
 const VALID_TRUST_LEVELS = new Set<string>(['owner_verified', 'internal_bot', 'untrusted_external']);
 const VALID_RISK_CLASSES = new Set<string>(['read_only', 'standard', 'high_risk']);
+const RISK_RANK: Record<ToolRiskClass, number> = { read_only: 0, standard: 1, high_risk: 2 };
+const HIGH_RISK_TOOL_RE =
+  /(?:deploy|rollback|delete|destroy|drop|exec|shell|bash|migrate|revoke|rotate[_-]?secret|merge|push|publish|grant|sudo|chmod|chown|prod)/;
+const STANDARD_TOOL_TOKENS = new Set<string>([
+  'edit',
+  'write',
+  'create',
+  'update',
+  'patch',
+  'commit',
+  'post',
+  'send',
+  'import',
+  'tidy',
+  'draft',
+  'append',
+  'set',
+]);
+const READ_ONLY_TOOL_TOKENS = new Set<string>([
+  'read',
+  'list',
+  'get',
+  'search',
+  'inspect',
+  'status',
+  'check',
+  'view',
+  'query',
+  'fetch',
+  'summarize',
+  'count',
+  'ping',
+]);
 const BROADCAST_ALIASES = new Set<string>(['all', 'everyone', 'here', 'channel', 'room']);
-const MENTION_RE = /(?<![A-Za-z0-9._%+-])@([A-Za-z][A-Za-z0-9_-]{0,63})(?![A-Za-z0-9_-]|\.[A-Za-z0-9])/g;
+const MENTION_RE = /(?<![A-Za-z0-9._%+-])@([A-Za-z][A-Za-z0-9_-]{0,63})(?![A-Za-z0-9_-]|[.．。][\p{L}\p{N}])/gu;
 
 function resolveClock(now: unknown, code: BotGroupRoomErrorCode): Date {
   if (now === undefined) return new Date();
@@ -312,6 +351,35 @@ function hasCompleteDoubleConfirm(card: DecisionCard): boolean {
     card.secondConfirmPhrase.trim().length > 0 &&
     card.secondConfirmPhrase === card.expectedConfirmPhrase
   );
+}
+
+function maxToolRisk(a: ToolRiskClass, b: ToolRiskClass): ToolRiskClass {
+  return RISK_RANK[a] >= RISK_RANK[b] ? a : b;
+}
+
+export function deriveServerToolRisk(
+  toolName: string,
+  registry?: ReadonlyMap<string, ToolRiskClass> | Readonly<Record<string, ToolRiskClass>>,
+): ToolRiskClass {
+  const trimmed = typeof toolName === 'string' ? toolName.trim() : '';
+  if (!trimmed) return 'high_risk';
+  const exactKey = trimmed.toLowerCase();
+  if (registry instanceof Map) {
+    const registered = registry.get(exactKey);
+    if (registered && VALID_RISK_CLASSES.has(registered)) return registered;
+  } else if (registry && typeof registry === 'object') {
+    const rec = registry as Readonly<Record<string, ToolRiskClass>>;
+    for (const [k, v] of Object.entries(rec)) {
+      if (k.trim().toLowerCase() === exactKey && VALID_RISK_CLASSES.has(v)) return v;
+    }
+  }
+
+  const normalized = trimmed.replace(/([a-z0-9])([A-Z])/g, '$1_$2').toLowerCase();
+  if (HIGH_RISK_TOOL_RE.test(normalized)) return 'high_risk';
+  const tokens = normalized.split(/[^a-z0-9]+/).filter(Boolean);
+  if (tokens.some((tok) => STANDARD_TOOL_TOKENS.has(tok))) return 'standard';
+  if (tokens.some((tok) => READ_ONLY_TOOL_TOKENS.has(tok))) return 'read_only';
+  return 'high_risk';
 }
 
 export function evaluateToolExecutionPolicy(input: EvaluateToolPolicyInput): ToolPolicyEvaluation {
@@ -389,7 +457,7 @@ export class LookAroundMonitor {
 
     for (const probe of this.probes) {
       const lastProbeMs = this.lastTriggeredByProbe.get(probe.id);
-      if (lastProbeMs !== undefined && nowMs - lastProbeMs < probe.cooldownMs) {
+      if (probe.cooldownMs > 0 && lastProbeMs !== undefined && nowMs - lastProbeMs < probe.cooldownMs) {
         skippedByCooldownProbeIds.push(probe.id);
         continue;
       }
@@ -435,8 +503,10 @@ export class LookAroundMonitor {
               : 'notify_only';
 
         seenFingerprints.add(fingerprint);
-        const nextUntil = nowMs + probe.cooldownMs;
-        this.fingerprintCooldownUntil.set(fingerprint, fpCooldownUntil !== undefined ? Math.max(fpCooldownUntil, nextUntil) : nextUntil);
+        if (probe.cooldownMs > 0) {
+          const nextUntil = nowMs + probe.cooldownMs;
+          this.fingerprintCooldownUntil.set(fingerprint, fpCooldownUntil !== undefined ? Math.max(fpCooldownUntil, nextUntil) : nextUntil);
+        }
         findings.push({
           probeId: probe.id,
           fingerprint,
@@ -456,13 +526,27 @@ export class LookAroundMonitor {
 
 export class BotGroupRoomService {
   private readonly decisionService: DecisionCardService;
+  private readonly toolRiskRegistry = new Map<string, ToolRiskClass>();
   private readonly rooms = new Map<string, InternalRoomState>();
   private readonly messagesById = new Map<string, BotGroupRoomMessage>();
   private readonly cardBindings = new Map<string, BotGroupRoomCardBinding>();
   private readonly consumedCardIds = new Set<string>();
 
-  constructor(decisionService: DecisionCardService) {
+  constructor(decisionService: DecisionCardService, options: BotGroupRoomServiceOptions = {}) {
     this.decisionService = decisionService;
+    if (options.toolRiskRegistry) {
+      for (const [toolName, riskClass] of Object.entries(options.toolRiskRegistry)) {
+        this.registerToolRisk(toolName, riskClass);
+      }
+    }
+  }
+
+  registerToolRisk(toolName: string, riskClass: ToolRiskClass): void {
+    const cleanName = assertNonEmptyId(toolName, 'INVALID_ROOM_CONFIG', 'toolName').toLowerCase();
+    if (typeof riskClass !== 'string' || !VALID_RISK_CLASSES.has(riskClass)) {
+      throw new BotGroupRoomError('INVALID_ROOM_CONFIG', `Invalid tool riskClass for "${cleanName}": ${String(riskClass)}`);
+    }
+    this.toolRiskRegistry.set(cleanName, riskClass);
   }
 
   createRoom(input: CreateBotGroupRoomInput): BotGroupRoomSnapshot {
@@ -535,6 +619,9 @@ export class BotGroupRoomService {
     const cleanCardId = assertNonEmptyId(cardId, 'INVALID_CARD_BINDING', 'cardId');
     const boundBotId = assertNonEmptyId(binding?.boundBotId, 'INVALID_CARD_BINDING', 'boundBotId');
     const boundToolName = assertNonEmptyId(binding?.boundToolName, 'INVALID_CARD_BINDING', 'boundToolName');
+    if (!room.memberBotIds.has(boundBotId)) {
+      throw new BotGroupRoomError('MEMBER_NOT_IN_ROOM', `Bot "${boundBotId}" is not a registered memberBot of room "${room.id}".`);
+    }
     if (this.cardBindings.has(cleanCardId)) {
       throw new BotGroupRoomError('CARD_ALREADY_BOUND', `Decision card "${cleanCardId}" is already immutably bound.`);
     }
@@ -689,8 +776,10 @@ export class BotGroupRoomService {
       } else if (card.status === 'pending_verify' || card.status === 'read') pendingVerifyCount++;
       else if (card.status === 'approved_persisted') {
         const hasReceipt = card.serverReceiptId !== null && card.serverReceiptId.trim().length > 0;
-        const doubleConfirmOk = !card.requiresDoubleConfirm || hasCompleteDoubleConfirm(card);
-        if (hasReceipt && doubleConfirmOk) approvedValidCount++;
+        const approvedByOwner = card.decidedBy !== null && room.ownerIds.has(card.decidedBy);
+        const needsDoubleConfirm = card.requiresDoubleConfirm || card.riskLevel === 'high_irreversible';
+        const doubleConfirmOk = !needsDoubleConfirm || hasCompleteDoubleConfirm(card);
+        if (hasReceipt && approvedByOwner && doubleConfirmOk) approvedValidCount++;
         else staleOrRevokedCount++;
       } else staleOrRevokedCount++;
     }
@@ -799,7 +888,10 @@ export class BotGroupRoomService {
       };
     }
 
-    const riskClass = rawRisk as ToolRiskClass;
+    const callerRiskClass = rawRisk as ToolRiskClass;
+    const serverDerivedRisk = deriveServerToolRisk(toolName, this.toolRiskRegistry);
+    const riskClass = maxToolRisk(serverDerivedRisk, callerRiskClass);
+
     if (riskClass !== 'high_risk' || effectiveTrustLevel === 'untrusted_external') {
       return {
         toolName,
@@ -832,7 +924,7 @@ export class BotGroupRoomService {
       expectedBotId = targetBotId;
     }
 
-    // 11 hard live checks before consuming card globally
+    // Live server-side high-risk approval checks before consuming card globally
     const binding = this.cardBindings.get(cardId);
     if (!binding || binding.roomId !== room.id || binding.boundBotId !== expectedBotId || binding.boundToolName !== toolName) {
       return deny('deny_card_binding_mismatch', 'Decision card is not bound to this room, bot, and tool.');
@@ -852,6 +944,9 @@ export class BotGroupRoomService {
     if (card.status === 'revoked' || card.revokedAt !== null) return deny('deny_card_revoked', `Decision card "${cardId}" has been revoked.`);
     if (card.status !== 'approved_persisted') return deny('deny_card_not_approved', `Decision card "${cardId}" status is "${card.status}".`);
     if (card.serverReceiptId === null || card.serverReceiptId.trim().length === 0) return deny('deny_card_missing_receipt', `Decision card "${cardId}" lacks serverReceiptId.`);
+    if (card.decidedBy === null || !room.ownerIds.has(card.decidedBy)) {
+      return deny('deny_card_approver_not_owner', `Decision card "${cardId}" approver is not a verified owner of room "${room.id}".`);
+    }
     if (card.policyEpoch !== this.decisionService.getCurrentPolicyEpoch()) return deny('deny_stale_policy_epoch', `Decision card policyEpoch (${card.policyEpoch}) is stale.`);
     if (card.controlEpoch !== this.decisionService.getCurrentControlEpoch()) return deny('deny_stale_control_epoch', `Decision card controlEpoch (${card.controlEpoch}) is stale.`);
     if (card.riskLevel !== 'high_irreversible') return deny('deny_card_risk_mismatch', `Decision card riskLevel "${card.riskLevel}" cannot unlock high_risk tools.`);

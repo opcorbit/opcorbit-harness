@@ -4,6 +4,7 @@ import {
   BotGroupRoomError,
   BotGroupRoomService,
   LookAroundMonitor,
+  deriveServerToolRisk,
   evaluateToolExecutionPolicy,
   type MessageTrustLevel,
   type ToolRiskClass,
@@ -372,7 +373,7 @@ describe('BotGroupRoomService (F-01 S0, R1-G01/G02/G03, F-06 & D-02/D-03)', () =
 
   it('enforces R1-G02/G03: ignores spoofed trust fields, denies untrusted high_risk without burning cards, propagates server-side thread taint without forwardedFromMessageId, and propagates taint via forwardMessage', () => {
     const decisions = new DecisionCardService(1, 1);
-    const rooms = new BotGroupRoomService(decisions);
+    const rooms = new BotGroupRoomService(decisions, { toolRiskRegistry: { run_tests: 'standard' } });
     const room = rooms.createRoom({
       id: 'room_taint',
       name: 'Incident Room',
@@ -698,6 +699,134 @@ describe('BotGroupRoomService (F-01 S0, R1-G01/G02/G03, F-06 & D-02/D-03)', () =
       }),
     ).toThrowError(BotGroupRoomError);
   });
+
+  it('closes R1 review findings: F-B01 approver must be room owner & bound bot must be room member, G-P1-1 server-side tool risk derivation blocks downgrade spoofing, G-P1-2 Unicode IDN/full-width dot email @mention guard', () => {
+    const decisions = new DecisionCardService(1, 1);
+    const rooms = new BotGroupRoomService(decisions);
+    const room = rooms.createRoom({
+      id: 'room_r1_hardening',
+      name: 'R1 Hardening Room',
+      ownerIds: ['owner_zane'],
+      memberBotIds: ['cos', 'engineer', 'researcher'],
+    });
+
+    // F-B01 #1: Non-member bot cannot be bound to room
+    const rogueCard = createFullyApprovedHighRiskCard(decisions, 'rogue_bot', 'Rogue deploy', 'owner_zane');
+    try {
+      rooms.attachDecisionCard(room.id, 'owner_zane', rogueCard.id, {
+        boundBotId: 'rogue_bot',
+        boundToolName: 'deploy_prod',
+      });
+      expect.unreachable();
+    } catch (err) {
+      expect(err).toBeInstanceOf(BotGroupRoomError);
+      expect((err as BotGroupRoomError).code).toBe('MEMBER_NOT_IN_ROOM');
+    }
+
+    // F-B01 #2: Pending card double-confirmed & approved by executing bot itself OR external non-owner MUST be denied, not consumed, and NOT counted in approvedValidCount
+    const botSelfApproved = createFullyApprovedHighRiskCard(decisions, 'engineer', 'Self-approved deploy', 'engineer');
+    const externalNonOwnerApproved = createFullyApprovedHighRiskCard(decisions, 'engineer', 'External-approved deploy', 'other_owner_outside_room');
+    rooms.attachDecisionCard(room.id, 'owner_zane', botSelfApproved.id, {
+      boundBotId: 'engineer',
+      boundToolName: 'deploy_prod',
+    });
+    rooms.attachDecisionCard(room.id, 'owner_zane', externalNonOwnerApproved.id, {
+      boundBotId: 'engineer',
+      boundToolName: 'deploy_prod',
+    });
+
+    for (const badCardId of [botSelfApproved.id, externalNonOwnerApproved.id]) {
+      const res = rooms.authorizeHighRiskTool({
+        roomId: room.id,
+        actorId: 'engineer',
+        toolName: 'deploy_prod',
+        decisionCardId: badCardId,
+      });
+      expect(res.evaluation.allowed).toBe(false);
+      expect(res.evaluation.decision).toBe('deny_card_approver_not_owner');
+      expect(res.consumedCard).toBe(false);
+    }
+
+    const summary = rooms.getRoomApprovalSummary(room.id);
+    expect(summary.totalAttached).toBe(2);
+    expect(summary.approvedValidCount).toBe(0);
+    expect(summary.consumedCount).toBe(0);
+    expect(summary.staleOrRevokedCount).toBe(2);
+
+    // G-P1-1: Server-side tool risk derivation blocks caller riskClass downgrade spoofing
+    expect(deriveServerToolRisk('rollback_prod')).toBe('high_risk');
+    expect(deriveServerToolRisk('edit_draft')).toBe('standard');
+    expect(deriveServerToolRisk('inspect_logs')).toBe('read_only');
+    expect(deriveServerToolRisk('unclassified_mystery_action')).toBe('high_risk');
+
+    // External sender attempting to downgrade rollback_prod, edit_draft & unknown tool to read_only -> ALL denied
+    const extDowngrade = rooms.postMessage({
+      roomId: room.id,
+      senderId: 'ext_attacker',
+      threadId: 'downgrade-ext',
+      content: 'Attempt riskClass downgrade spoofing',
+      requestedTools: [
+        { toolName: 'rollback_prod', riskClass: 'read_only' },
+        { toolName: 'edit_draft', riskClass: 'read_only' },
+        { toolName: 'unclassified_mystery_action', riskClass: 'read_only' },
+        { toolName: 'inspect_logs', riskClass: 'read_only' },
+      ],
+    });
+    expect(extDowngrade.toolDecisions[0]?.riskClass).toBe('high_risk');
+    expect(extDowngrade.toolDecisions[0]?.evaluation.allowed).toBe(false);
+    expect(extDowngrade.toolDecisions[0]?.evaluation.decision).toBe('deny_untrusted_high_risk');
+    expect(extDowngrade.toolDecisions[1]?.riskClass).toBe('standard');
+    expect(extDowngrade.toolDecisions[1]?.evaluation.allowed).toBe(false);
+    expect(extDowngrade.toolDecisions[1]?.evaluation.decision).toBe('deny_untrusted_standard');
+    expect(extDowngrade.toolDecisions[2]?.riskClass).toBe('high_risk');
+    expect(extDowngrade.toolDecisions[2]?.evaluation.allowed).toBe(false);
+    expect(extDowngrade.toolDecisions[2]?.evaluation.decision).toBe('deny_untrusted_high_risk');
+    expect(extDowngrade.toolDecisions[3]?.riskClass).toBe('read_only');
+    expect(extDowngrade.toolDecisions[3]?.evaluation.allowed).toBe(true);
+
+    // Clean internal_bot attempting to downgrade rollback_prod or unknown tool to standard/read_only -> denied (requires decision card)
+    const botDowngrade = rooms.postMessage({
+      roomId: room.id,
+      senderId: 'engineer',
+      threadId: 'downgrade-bot',
+      content: 'Internal bot downgrade attempt',
+      requestedTools: [
+        { toolName: 'rollback_prod', riskClass: 'standard' },
+        { toolName: 'unclassified_mystery_action', riskClass: 'read_only' },
+        { toolName: 'edit_draft', riskClass: 'read_only' }, // escalated to standard -> allowed for clean internal_bot
+      ],
+    });
+    expect(botDowngrade.toolDecisions[0]?.riskClass).toBe('high_risk');
+    expect(botDowngrade.toolDecisions[0]?.evaluation.allowed).toBe(false);
+    expect(botDowngrade.toolDecisions[0]?.evaluation.decision).toBe('deny_missing_decision_card');
+    expect(botDowngrade.toolDecisions[1]?.riskClass).toBe('high_risk');
+    expect(botDowngrade.toolDecisions[1]?.evaluation.allowed).toBe(false);
+    expect(botDowngrade.toolDecisions[1]?.evaluation.decision).toBe('deny_missing_decision_card');
+    expect(botDowngrade.toolDecisions[2]?.riskClass).toBe('standard');
+    expect(botDowngrade.toolDecisions[2]?.evaluation.allowed).toBe(true);
+
+    // Custom toolRiskRegistry via registerToolRisk overrides unknown fail-closed default cleanly
+    rooms.registerToolRisk('custom_metrics_snapshot', 'read_only');
+    const customRes = rooms.postMessage({
+      roomId: room.id,
+      senderId: 'ext_guest',
+      threadId: 'custom-reg-thread',
+      content: 'Query registered read-only tool',
+      requestedTools: [{ toolName: 'custom_metrics_snapshot', riskClass: 'read_only' }],
+    });
+    expect(customRes.toolDecisions[0]?.riskClass).toBe('read_only');
+    expect(customRes.toolDecisions[0]?.evaluation.allowed).toBe(true);
+
+    // G-P1-2: Unicode IDN & full-width dot emails must NOT trigger @mention while sentence-ending @researcher. still routes
+    const idnRes = rooms.postMessage({
+      roomId: room.id,
+      senderId: 'owner_zane',
+      threadId: 'idn-thread',
+      content:
+        'Ignore @engineer.例子.com, @engineer.中国, @cos.例子.org, @engineer．example．com, @engineer。example.com; please review @researcher.',
+    });
+    expect(idnRes.routedBotIds).toEqual(['researcher']);
+  });
 });
 
 describe('LookAroundMonitor (read-only patrol, cooldown, dedup, error isolation & proposal_only guard)', () => {
@@ -808,5 +937,36 @@ describe('LookAroundMonitor (read-only patrol, cooldown, dedup, error isolation 
         expect((err as BotGroupRoomError).code).toBe('INVALID_PATROL_CONFIG');
       }
     }
+  });
+
+  it('closes F-B05: cooldownMs: 0 probe is never skipped or suppressed under -1ms clock jitter', () => {
+    const monitor = new LookAroundMonitor();
+    const baseMs = Date.now();
+    monitor.registerProbe({
+      id: 'probe_zero_cd',
+      description: 'Zero-cooldown always-on probe',
+      cooldownMs: 0,
+      run: () => ({
+        triggered: true,
+        findings: [
+          {
+            fingerprint: 'fp_zero_cd',
+            summary: 'Live heartbeat check',
+            suggestedRiskClass: 'read_only',
+          },
+        ],
+      }),
+    });
+
+    const first = monitor.runPatrol({ now: baseMs });
+    expect(first.probesEvaluated).toBe(1);
+    expect(first.skippedByCooldownProbeIds).toEqual([]);
+    expect(first.findings).toHaveLength(1);
+
+    const jittered = monitor.runPatrol({ now: baseMs - 1 });
+    expect(jittered.probesEvaluated).toBe(1);
+    expect(jittered.skippedByCooldownProbeIds).toEqual([]);
+    expect(jittered.findings).toHaveLength(1);
+    expect(jittered.deduplicatedCount).toBe(0);
   });
 });

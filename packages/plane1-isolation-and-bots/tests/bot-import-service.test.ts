@@ -327,21 +327,64 @@ describe('BotImportService (4-source detection, full-spectrum redaction, 0-FP & 
     ).toThrowError(BotImportError);
     expect(fs.readdirSync(targetMeta)).toHaveLength(0);
 
-    // 6. Simulated ENOSPC during fsyncSync leaves zero leftover temp files
+    // 6. G-P1-4 + F-B04: Multi-file ENOSPC on the 2nd file's real fsyncSync (after .import.tmp. is created on disk)
+    //    rolls back completely: 0 files, 0 target bot dir, 0 .import-staging.*, 0 .import.tmp.* leftovers
     const targetEnospc = createTempDir('opcorbit-imp-enospc-');
-    const fsyncSpy = vi.spyOn(fs, 'fsyncSync').mockImplementationOnce(() => {
-      throw Object.assign(new Error('Simulated ENOSPC'), { code: 'ENOSPC' });
+    const realFsyncSync = fs.fsyncSync.bind(fs);
+    let fileFsyncCount = 0;
+    let observedTmpOnDisk = false;
+    const fsyncSpy = vi.spyOn(fs, 'fsyncSync').mockImplementation((fd: number) => {
+      if (fs.fstatSync(fd).isFile()) {
+        fileFsyncCount++;
+        if (fileFsyncCount === 2) {
+          const stagingDirs = fs.readdirSync(targetEnospc).filter((n) => n.startsWith('.import-staging.'));
+          if (stagingDirs.length === 1) {
+            const stagedEntries = fs.readdirSync(path.join(targetEnospc, stagingDirs[0]!));
+            observedTmpOnDisk = stagedEntries.some((n) => n.startsWith('.import.tmp.'));
+          }
+          throw Object.assign(new Error('Simulated ENOSPC on 2nd file fsync'), { code: 'ENOSPC' });
+        }
+      }
+      return realFsyncSync(fd);
     });
     try {
       expect(() => svc.applyPlan(basePlan, targetEnospc)).toThrow(/ENOSPC/);
     } finally {
       fsyncSpy.mockRestore();
     }
-    const enospcBotDir = path.join(targetEnospc, 'phase-bot');
-    const leftovers = fs.existsSync(enospcBotDir)
-      ? fs.readdirSync(enospcBotDir).filter((name) => name.includes('.import.tmp.'))
-      : [];
-    expect(leftovers).toHaveLength(0);
+    expect(fileFsyncCount).toBe(2);
+    expect(observedTmpOnDisk).toBe(true);
+    expect(fs.readdirSync(targetEnospc)).toHaveLength(0);
+
+    // 7. G-P1-4 incremental/overwrite rollback: existing bot dir with a-clean.md (overwritten) + b-clean.md; 2nd file fsync ENOSPC restores a-clean.md byte-for-byte & preserves b-clean.md
+    const targetIncEnospc = createTempDir('opcorbit-imp-inc-enospc-');
+    const incBotDir = path.join(targetIncEnospc, 'phase-bot');
+    fs.mkdirSync(incBotDir, { recursive: true });
+    fs.writeFileSync(path.join(incBotDir, 'a-clean.md'), 'PRE_EXISTING_A\n', 'utf8');
+    fs.writeFileSync(path.join(incBotDir, 'b-clean.md'), 'PRE_EXISTING_B\n', 'utf8');
+    let incFileFsyncCount = 0;
+    let incObservedTmp = false;
+    const incFsyncSpy = vi.spyOn(fs, 'fsyncSync').mockImplementation((fd: number) => {
+      if (fs.fstatSync(fd).isFile()) {
+        incFileFsyncCount++;
+        if (incFileFsyncCount === 2) {
+          incObservedTmp = fs.readdirSync(incBotDir).some((n) => n.startsWith('.import.tmp.'));
+          throw Object.assign(new Error('Simulated ENOSPC during incremental 2nd file'), { code: 'ENOSPC' });
+        }
+      }
+      return realFsyncSync(fd);
+    });
+    try {
+      expect(() => svc.applyPlan(basePlan, targetIncEnospc, { overwrite: true })).toThrow(/ENOSPC/);
+    } finally {
+      incFsyncSpy.mockRestore();
+    }
+    // 1st file fsync (a-clean.md write) + 2nd file fsync (b-clean.md ENOSPC) + 3rd file fsync (atomic rollback restore of a-clean.md)
+    expect(incFileFsyncCount).toBe(3);
+    expect(incObservedTmp).toBe(true);
+    expect(fs.readdirSync(incBotDir).sort()).toEqual(['a-clean.md', 'b-clean.md']);
+    expect(fs.readFileSync(path.join(incBotDir, 'a-clean.md'), 'utf8')).toBe('PRE_EXISTING_A\n');
+    expect(fs.readFileSync(path.join(incBotDir, 'b-clean.md'), 'utf8')).toBe('PRE_EXISTING_B\n');
   });
 
   it('keeps sourceDir 100% read-only and guards against source symlink root, symlink cycles, external symlinks, oversized >1MiB files, NUL binaries, and maxFiles cap', () => {
@@ -400,5 +443,116 @@ describe('BotImportService (4-source detection, full-spectrum redaction, 0-FP & 
     expect(capped.entries).toHaveLength(1);
     expect(capped.receipt.truncatedByFileLimit).toBe(true);
     expect(capped.sourceKind).toBe('orca');
+  });
+
+  it('closes R1 review findings: G-P0-1 path/botSlug/receipt secret redaction, F-B02+G-P1-3 case & NFC collisions, and F-B03 legal ..notes.md', () => {
+    const svc = new BotImportService();
+    const s = buildImportTestSecrets();
+
+    // G-P0-1: Secret-named source dir, secret filenames, secret nested dir, secret symlink & secret oversized file
+    const parentSecretDir = createTempDir('opcorbit-imp-gp0-parent-');
+    const secretSourceDir = path.join(parentSecretDir, s.openaiSk);
+    fs.mkdirSync(secretSourceDir, { recursive: true });
+    fs.mkdirSync(path.join(secretSourceDir, s.openaiSk), { recursive: true });
+    fs.writeFileSync(path.join(secretSourceDir, `${s.openaiSk}.md`), '# Secret filename\n', 'utf8');
+    fs.writeFileSync(path.join(secretSourceDir, `${s.googleKey}.txt`), '# Google key filename\n', 'utf8');
+    fs.writeFileSync(path.join(secretSourceDir, s.openaiSk, 'note.md'), '# Nested under secret dir\n', 'utf8');
+    // F-B03: legal '..notes.md' must scan and apply without false PATH_OUTSIDE_ROOT
+    fs.writeFileSync(path.join(secretSourceDir, '..notes.md'), '# Double-dot prefix file is legal\n', 'utf8');
+
+    const outsideTarget = path.join(parentSecretDir, 'outside.txt');
+    fs.writeFileSync(outsideTarget, 'outside\n', 'utf8');
+    fs.symlinkSync(outsideTarget, path.join(secretSourceDir, `${s.ghpToken}.link`));
+    fs.writeFileSync(path.join(secretSourceDir, `${s.stripeLiveSk}.log`), Buffer.alloc(1_048_576 + 64, 0x42));
+
+    // Explicit secret botSlug rejected fail-closed
+    try {
+      svc.scanAndPlan(secretSourceDir, { botSlug: s.openaiSk.toLowerCase() });
+      expect.unreachable();
+    } catch (err) {
+      expect(err).toBeInstanceOf(BotImportError);
+      expect((err as BotImportError).code).toBe('UNREDACTED_SECRET_DETECTED');
+    }
+
+    // Derived botSlug + all entry relativePaths + skipped* receipt entries have 0 raw secret fragments
+    const plan = svc.scanAndPlan(secretSourceDir);
+    expect(plan.botSlug).toMatch(/^imported-bot-[0-9a-f]{8}$/);
+    expect(plan.entries.some((e) => e.relativePath === '..notes.md')).toBe(true);
+    expect(plan.receipt.skippedSymlinks).toHaveLength(1);
+    expect(plan.receipt.skippedOversizedFiles).toHaveLength(1);
+    expect(plan.receipt.totalSecretsRedacted).toBeGreaterThanOrEqual(5);
+
+    const planJson = JSON.stringify(plan);
+    const receiptJson = JSON.stringify(plan.receipt);
+    for (const secretStr of [s.openaiSk, s.googleKey, s.ghpToken, s.stripeLiveSk]) {
+      expect(planJson, `plan leaked ${secretStr}`).not.toContain(secretStr);
+      expect(receiptJson, `receipt leaked ${secretStr}`).not.toContain(secretStr);
+    }
+
+    // Applying sanitized plan materializes '..notes.md' and redacted paths cleanly with 0 leaked path names on disk
+    const targetGp0 = createTempDir('opcorbit-imp-gp0-dest-');
+    const applied = svc.applyPlan(plan, targetGp0);
+    expect(applied.writtenFiles).toContain('..notes.md');
+    expect(fs.readFileSync(path.join(targetGp0, plan.botSlug, '..notes.md'), 'utf8')).toBe(
+      '# Double-dot prefix file is legal\n',
+    );
+    expect(JSON.stringify(applied)).not.toContain(s.openaiSk);
+    expect(JSON.stringify(applied)).not.toContain(s.googleKey);
+
+    // Tampered plan.botSlug or entry.relativePath carrying secrets rejected in Phase 1 with 0 writes
+    const targetTamper = createTempDir('opcorbit-imp-gp0-tamper-');
+    for (const badPlan of [
+      { ...plan, botSlug: s.openaiSk.toLowerCase() },
+      {
+        ...plan,
+        entries: [
+          { ...plan.entries[0]! },
+          { ...plan.entries[1]!, relativePath: `${s.googleKey}.txt` },
+        ],
+      },
+      {
+        ...plan,
+        entries: [
+          { ...plan.entries[0]! },
+          { ...plan.entries[1]!, relativePath: `${s.openaiSk}/nested.md` },
+        ],
+      },
+    ]) {
+      try {
+        svc.applyPlan(badPlan, targetTamper);
+        expect.unreachable();
+      } catch (err) {
+        expect((err as BotImportError).code).toBe('UNREDACTED_SECRET_DETECTED');
+      }
+    }
+    expect(fs.readdirSync(targetTamper)).toHaveLength(0);
+
+    // F-B02 + G-P1-3: Case collisions, Unicode NFC/NFD collisions & case-folded dir-file collisions rejected in Phase 1 (both overwrite:false and overwrite:true) with 0 writes
+    const collisionCases: Array<[string, string]> = [
+      ['SOUL.md', 'soul.md'],
+      ['caf\u00e9.md', 'cafe\u0301.md'],
+      ['Memory', 'memory/note.md'],
+    ];
+    for (const [p1, p2] of collisionCases) {
+      for (const overwrite of [false, true]) {
+        const targetCol = createTempDir('opcorbit-imp-col-');
+        const collidingPlan = {
+          ...plan,
+          botSlug: 'col-bot',
+          entries: [
+            { ...plan.entries[0]!, relativePath: p1, sanitizedContent: '# One\n' },
+            { ...plan.entries[0]!, relativePath: p2, sanitizedContent: '# Two\n' },
+          ],
+        };
+        try {
+          svc.applyPlan(collidingPlan, targetCol, { overwrite });
+          expect.unreachable();
+        } catch (err) {
+          expect(err).toBeInstanceOf(BotImportError);
+          expect((err as BotImportError).code).toBe('DUPLICATE_TARGET_PATH');
+        }
+        expect(fs.readdirSync(targetCol)).toHaveLength(0);
+      }
+    }
   });
 });

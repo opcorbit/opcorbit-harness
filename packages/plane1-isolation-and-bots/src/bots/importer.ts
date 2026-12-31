@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { redactSecrets, scanSecrets, type SecretRuleId } from './secret-redactor.js';
+import { redactSecrets, scanSecrets, type SecretRuleId, type SecretScanResult } from './secret-redactor.js';
 
 export type BotImportSourceKind = 'openclaw' | 'hermes' | 'orca' | 'local_draft';
 
@@ -90,6 +90,11 @@ const DEFAULT_MAX_FILE_BYTES = 1_048_576;
 const MAX_DIR_DEPTH = 32;
 const BOT_SLUG_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 const VALID_SOURCE_KINDS = new Set<string>(['openclaw', 'hermes', 'orca', 'local_draft']);
+const SAFE_EXT_RE = /^(\.[A-Za-z0-9]{1,8})$/;
+const EMBEDDED_PREFIX_BOUNDARY_RE = new RegExp(
+  `([A-Za-z0-9_-])[-_.](?=(?:${['sk[-_]', 'gh[pousr]_', 'github_pat_', `${'AI'}za`, `${'AK'}IA`, 'xox[baprs]-', 'eyJ'].join('|')}))`,
+  'g',
+);
 
 function sha256Hex(content: string): string {
   return crypto.createHash('sha256').update(content, 'utf8').digest('hex');
@@ -97,6 +102,14 @@ function sha256Hex(content: string): string {
 
 function compareCodeUnits(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function foldPathKey(relPosix: string): string {
+  return relPosix.normalize('NFC').toLowerCase();
+}
+
+function makeTempFileName(): string {
+  return `.import.tmp.${process.pid}.${crypto.randomBytes(6).toString('hex')}`;
 }
 
 function resolveClock(now: unknown): Date {
@@ -114,12 +127,103 @@ function resolveClock(now: unknown): Date {
 
 function isPathWithinRoot(rootReal: string, candidateReal: string): boolean {
   const rel = path.relative(rootReal, candidateReal);
-  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+  return rel === '' || (rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
 }
 
-function deriveBotSlug(dirPath: string): string {
-  const base = path.basename(dirPath).toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^[^a-z0-9]+|[-_]+$/g, '');
+function extractSafeExtension(segment: string): string {
+  const dotIdx = segment.lastIndexOf('.');
+  if (dotIdx <= 0) return '';
+  const ext = segment.slice(dotIdx);
+  return SAFE_EXT_RE.test(ext) ? ext : '';
+}
+
+function scanPathSegmentForSecrets(segment: string): SecretScanResult {
+  const direct = scanSecrets(segment);
+  if (direct.hasSecrets) return direct;
+
+  const candidates = new Set<string>();
+  const lastDot = segment.lastIndexOf('.');
+  if (lastDot > 0) candidates.add(segment.slice(0, lastDot));
+  const firstDot = segment.indexOf('.');
+  if (firstDot > 0) candidates.add(segment.slice(0, firstDot));
+
+  const expandedDirect = segment.replace(EMBEDDED_PREFIX_BOUNDARY_RE, '$1 ');
+  if (expandedDirect !== segment) candidates.add(expandedDirect);
+
+  for (const base of [...candidates]) {
+    const exp = base.replace(EMBEDDED_PREFIX_BOUNDARY_RE, '$1 ');
+    if (exp !== base) candidates.add(exp);
+  }
+
+  for (const candidate of candidates) {
+    const scan = scanSecrets(candidate);
+    if (scan.hasSecrets) return scan;
+  }
+  return direct;
+}
+
+function sanitizePathSegmentForSecrets(
+  segment: string,
+  cache: Map<string, string>,
+  recordHit: (scan: SecretScanResult) => void,
+): string {
+  const cached = cache.get(segment);
+  if (cached !== undefined) return cached;
+
+  const scan = scanPathSegmentForSecrets(segment);
+  if (!scan.hasSecrets) {
+    cache.set(segment, segment);
+    return segment;
+  }
+
+  recordHit(scan);
+  const safeExt = extractSafeExtension(segment);
+  const replacement = `redacted-${sha256Hex(segment).slice(0, 10)}${safeExt}`;
+  cache.set(segment, replacement);
+  return replacement;
+}
+
+function sanitizeRelativePathForSecrets(
+  relPosix: string,
+  cache: Map<string, string>,
+  recordHit: (scan: SecretScanResult) => void,
+): string {
+  return relPosix
+    .split('/')
+    .map((seg) => sanitizePathSegmentForSecrets(seg, cache, recordHit))
+    .join('/');
+}
+
+function disambiguateRelativePath(relPosix: string, origRelPosix: string, usedFoldedPaths: Set<string>): string {
+  if (!usedFoldedPaths.has(foldPathKey(relPosix))) return relPosix;
+  const slashIdx = relPosix.lastIndexOf('/');
+  const dir = slashIdx >= 0 ? relPosix.slice(0, slashIdx + 1) : '';
+  const base = slashIdx >= 0 ? relPosix.slice(slashIdx + 1) : relPosix;
+  const ext = extractSafeExtension(base);
+  const stem = ext ? base.slice(0, -ext.length) : base;
+  const tag = sha256Hex(origRelPosix).slice(0, 6);
+  let candidate = `${dir}${stem}-${tag}${ext}`;
+  let suffix = 1;
+  while (usedFoldedPaths.has(foldPathKey(candidate))) {
+    candidate = `${dir}${stem}-${tag}-${suffix++}${ext}`;
+  }
+  return candidate;
+}
+
+function deriveBotSlug(dirPath: string, recordHit: (scan: SecretScanResult) => void): string {
+  const rawBase = path.basename(dirPath);
+  const baseScan = scanPathSegmentForSecrets(rawBase);
+  if (baseScan.hasSecrets) {
+    recordHit(baseScan);
+    return `imported-bot-${sha256Hex(rawBase).slice(0, 8)}`;
+  }
+  const base = rawBase.toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^[^a-z0-9]+|[-_]+$/g, '');
   const candidate = (base || 'imported-bot').slice(0, 64);
+  const slugScan = scanPathSegmentForSecrets(candidate);
+  if (slugScan.hasSecrets) {
+    recordHit(slugScan);
+    return `imported-bot-${sha256Hex(rawBase).slice(0, 8)}`;
+  }
   return BOT_SLUG_RE.test(candidate) ? candidate : `bot-${sha256Hex(dirPath).slice(0, 12)}`;
 }
 
@@ -178,19 +282,21 @@ function assertNonSymlinkContainedDir(rootReal: string, dirAbs: string, allowMis
   return real;
 }
 
-function ensureNonSymlinkDir(rootReal: string, dirAbs: string): string {
+function ensureNonSymlinkDir(rootReal: string, dirAbs: string, createdDirs?: string[]): string {
   if (!fs.lstatSync(dirAbs, { throwIfNoEntry: false })) {
     fs.mkdirSync(dirAbs);
+    createdDirs?.push(dirAbs);
     fsyncDirSafe(path.dirname(dirAbs));
   }
   return assertNonSymlinkContainedDir(rootReal, dirAbs, false)!;
 }
 
-function writeExclusiveFsyncFile(filePath: string, content: string): void {
-  const fd = fs.openSync(filePath, 'wx', 0o600);
+function writeExclusiveFsyncFile(filePath: string, content: string | Buffer, mode = 0o600): void {
+  const fd = fs.openSync(filePath, 'wx', mode);
   let closed = false;
   try {
-    fs.writeFileSync(fd, content, 'utf8');
+    if (typeof content === 'string') fs.writeFileSync(fd, content, 'utf8');
+    else fs.writeFileSync(fd, content);
     fs.fsyncSync(fd);
     fs.closeSync(fd);
     closed = true;
@@ -218,6 +324,20 @@ function fsyncDirSafe(dirPath: string): void {
   }
 }
 
+function readExistingRegularFileNoFollow(fileAbs: string): { content: Buffer; mode: number } {
+  const openFlags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0);
+  const fd = fs.openSync(fileAbs, openFlags);
+  try {
+    const st = fs.fstatSync(fd);
+    if (!st.isFile()) {
+      throw new BotImportError('PATH_OUTSIDE_ROOT', `Existing target is not a regular file: ${path.basename(fileAbs)}`);
+    }
+    return { content: fs.readFileSync(fd), mode: st.mode & 0o777 };
+  } finally {
+    try { fs.closeSync(fd); } catch { /* ignore */ }
+  }
+}
+
 export class BotImportService {
   scanAndPlan(sourceDir: string, options: BotImportScanOptions = {}): BotImportPlan {
     if (typeof sourceDir !== 'string' || sourceDir.trim().length === 0 || sourceDir.includes('\0')) {
@@ -240,9 +360,31 @@ export class BotImportService {
     }
     const sourceRootReal = fs.realpathSync(sourceAbs);
 
-    const botSlug = options.botSlug !== undefined ? options.botSlug : deriveBotSlug(sourceRootReal);
-    if (typeof botSlug !== 'string' || !BOT_SLUG_RE.test(botSlug)) {
-      throw new BotImportError('INVALID_BOT_SLUG', `Invalid botSlug: ${String(botSlug)}`);
+    const byRuleCounts: Partial<Record<SecretRuleId, number>> = {};
+    let totalSecretsRedacted = 0;
+    const recordSecretHit = (scan: SecretScanResult): void => {
+      totalSecretsRedacted += scan.total;
+      for (const [ruleId, count] of Object.entries(scan.byRule)) {
+        const key = ruleId as SecretRuleId;
+        byRuleCounts[key] = (byRuleCounts[key] ?? 0) + (count ?? 0);
+      }
+    };
+
+    let botSlug: string;
+    if (options.botSlug !== undefined) {
+      if (typeof options.botSlug !== 'string') throw new BotImportError('INVALID_BOT_SLUG', 'botSlug must be a string.');
+      const slugScan = scanPathSegmentForSecrets(options.botSlug);
+      if (slugScan.hasSecrets) {
+        throw new BotImportError('UNREDACTED_SECRET_DETECTED', 'Explicit botSlug contains an unredacted secret.', {
+          total: slugScan.total,
+          byRule: slugScan.byRule,
+        });
+      }
+      if (!BOT_SLUG_RE.test(options.botSlug)) throw new BotImportError('INVALID_BOT_SLUG', `Invalid botSlug: ${options.botSlug}`);
+      botSlug = options.botSlug;
+    } else {
+      botSlug = deriveBotSlug(sourceRootReal, recordSecretHit);
+      if (!BOT_SLUG_RE.test(botSlug)) throw new BotImportError('INVALID_BOT_SLUG', `Invalid derived botSlug: ${botSlug}`);
     }
 
     const topLevelMarkers = new Set<string>();
@@ -252,17 +394,21 @@ export class BotImportService {
     }
 
     const visitedDirs = new Set<string>([sourceRootReal]);
+    const segmentSanitizeCache = new Map<string, string>();
+    const usedFoldedEntryPaths = new Set<string>();
     const entries: BotImportEntry[] = [];
-    const byRuleCounts: Partial<Record<SecretRuleId, number>> = {};
     const skippedSymlinks: string[] = [];
     const skippedSpecialFiles: string[] = [];
     const skippedOversizedFiles: string[] = [];
     const skippedBinaryFiles: string[] = [];
-    let totalSecretsRedacted = 0;
     let truncatedByFileLimit = false;
     let totalEntriesVisited = 0;
     const maxEntriesVisited = Math.max(maxFiles * 10, 2_000);
-    const openFlags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0);
+    const openFlags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0);
+
+    const recordSkipped = (bucket: string[], relPosix: string): void => {
+      bucket.push(sanitizeRelativePathForSecrets(relPosix, segmentSanitizeCache, recordSecretHit));
+    };
 
     const walk = (dirReal: string, relPrefix: string, depth: number): void => {
       if (depth > MAX_DIR_DEPTH) { truncatedByFileLimit = true; return; }
@@ -270,40 +416,42 @@ export class BotImportService {
         if (truncatedByFileLimit) return;
         if (++totalEntriesVisited > maxEntriesVisited) { truncatedByFileLimit = true; return; }
         const relPosix = relPrefix ? `${relPrefix}/${name}` : name;
-        if (name.includes('\\') || name.includes('\0')) { skippedSpecialFiles.push(relPosix); continue; }
+        if (name.includes('\\') || name.includes('\0')) { recordSkipped(skippedSpecialFiles, relPosix); continue; }
 
         const entryAbs = path.join(dirReal, name);
         const st = fs.lstatSync(entryAbs, { throwIfNoEntry: false });
         if (!st) continue;
-        if (st.isSymbolicLink()) { skippedSymlinks.push(relPosix); continue; }
+        if (st.isSymbolicLink()) { recordSkipped(skippedSymlinks, relPosix); continue; }
 
         if (st.isDirectory()) {
           const childReal = fs.realpathSync(entryAbs);
-          if (!isPathWithinRoot(sourceRootReal, childReal)) { skippedSymlinks.push(relPosix); continue; }
+          if (!isPathWithinRoot(sourceRootReal, childReal)) { recordSkipped(skippedSymlinks, relPosix); continue; }
           if (visitedDirs.has(childReal)) continue;
           visitedDirs.add(childReal);
           walk(childReal, relPosix, depth + 1);
           continue;
         }
-        if (!st.isFile()) { skippedSpecialFiles.push(relPosix); continue; }
+        if (!st.isFile()) { recordSkipped(skippedSpecialFiles, relPosix); continue; }
         if (entries.length >= maxFiles) { truncatedByFileLimit = true; return; }
 
         let fd: number | null = null;
         try {
           fd = fs.openSync(entryAbs, openFlags);
         } catch (err) {
-          if ((err as NodeJS.ErrnoException | null)?.code === 'ELOOP') { skippedSymlinks.push(relPosix); continue; }
+          const code = (err as NodeJS.ErrnoException | null)?.code;
+          if (code === 'ELOOP') { recordSkipped(skippedSymlinks, relPosix); continue; }
+          if (code === 'ENXIO') { recordSkipped(skippedSpecialFiles, relPosix); continue; }
           throw err;
         }
 
         let fileBuf: Buffer | null = null;
         try {
           const fst = fs.fstatSync(fd);
-          if (!fst.isFile()) { skippedSpecialFiles.push(relPosix); continue; }
-          if (fst.size > maxFileBytes) { skippedOversizedFiles.push(relPosix); continue; }
-          if (!isPathWithinRoot(sourceRootReal, fs.realpathSync(entryAbs))) { skippedSymlinks.push(relPosix); continue; }
+          if (!fst.isFile()) { recordSkipped(skippedSpecialFiles, relPosix); continue; }
+          if (fst.size > maxFileBytes) { recordSkipped(skippedOversizedFiles, relPosix); continue; }
+          if (!isPathWithinRoot(sourceRootReal, fs.realpathSync(entryAbs))) { recordSkipped(skippedSymlinks, relPosix); continue; }
           const readRes = readFdBounded(fd, maxFileBytes);
-          if (readRes.oversized) { skippedOversizedFiles.push(relPosix); continue; }
+          if (readRes.oversized) { recordSkipped(skippedOversizedFiles, relPosix); continue; }
           fileBuf = readRes.buffer;
         } finally {
           if (fd !== null) {
@@ -311,14 +459,18 @@ export class BotImportService {
           }
         }
 
-        if (fileBuf.includes(0)) { skippedBinaryFiles.push(relPosix); continue; }
+        if (fileBuf.includes(0)) { recordSkipped(skippedBinaryFiles, relPosix); continue; }
+
+        const sanitizedRelBase = sanitizeRelativePathForSecrets(relPosix, segmentSanitizeCache, recordSecretHit);
+        const safeRelativePath = disambiguateRelativePath(sanitizedRelBase, relPosix, usedFoldedEntryPaths);
+        usedFoldedEntryPaths.add(foldPathKey(safeRelativePath));
 
         const rawText = fileBuf.toString('utf8');
         const redaction = redactSecrets(rawText);
         const verification = scanSecrets(redaction.redactedText);
         if (verification.total > 0) {
-          throw new BotImportError('UNREDACTED_SECRET_DETECTED', `Post-redaction verification failed for "${relPosix}".`, {
-            relativePath: relPosix,
+          throw new BotImportError('UNREDACTED_SECRET_DETECTED', `Post-redaction verification failed for "${safeRelativePath}".`, {
+            relativePath: safeRelativePath,
             total: verification.total,
             byRule: verification.byRule,
           });
@@ -330,7 +482,7 @@ export class BotImportService {
           byRuleCounts[key] = (byRuleCounts[key] ?? 0) + (count ?? 0);
         }
         entries.push({
-          relativePath: relPosix,
+          relativePath: safeRelativePath,
           sourceBytes: fileBuf.byteLength,
           sanitizedBytes: Buffer.byteLength(redaction.redactedText, 'utf8'),
           sourceSha256: sha256Hex(rawText),
@@ -380,24 +532,63 @@ export class BotImportService {
     }
     const destRootReal = fs.realpathSync(destRootAbs);
 
-    if (!plan || typeof plan !== 'object' || !Array.isArray(plan.entries) || !plan.receipt) {
-      throw new BotImportError('INVALID_PLAN', 'Import plan is malformed.');
+    if (
+      !plan ||
+      typeof plan !== 'object' ||
+      !Array.isArray(plan.entries) ||
+      !plan.receipt ||
+      typeof plan.receipt !== 'object' ||
+      !Array.isArray(plan.receipt.skippedSymlinks) ||
+      !Array.isArray(plan.receipt.skippedSpecialFiles) ||
+      !Array.isArray(plan.receipt.skippedOversizedFiles) ||
+      !Array.isArray(plan.receipt.skippedBinaryFiles)
+    ) {
+      throw new BotImportError('INVALID_PLAN', 'Import plan or receipt arrays are malformed.');
     }
-    if (typeof plan.botSlug !== 'string' || !BOT_SLUG_RE.test(plan.botSlug)) {
+    if (typeof plan.botSlug !== 'string') {
       throw new BotImportError('INVALID_BOT_SLUG', `Invalid botSlug in plan: ${String(plan.botSlug)}`);
+    }
+    const slugSecretScan = scanPathSegmentForSecrets(plan.botSlug);
+    if (slugSecretScan.hasSecrets) {
+      throw new BotImportError('UNREDACTED_SECRET_DETECTED', 'Plan botSlug failed pre-write secret scan.', {
+        total: slugSecretScan.total,
+        byRule: slugSecretScan.byRule,
+      });
+    }
+    if (!BOT_SLUG_RE.test(plan.botSlug)) {
+      throw new BotImportError('INVALID_BOT_SLUG', `Invalid botSlug in plan: ${plan.botSlug}`);
     }
     if (!VALID_SOURCE_KINDS.has(plan.sourceKind)) throw new BotImportError('INVALID_PLAN', `Invalid sourceKind: ${String(plan.sourceKind)}`);
     if (plan.receipt.plaintextLeakCheckPassed !== true) {
       throw new BotImportError('PLAN_SECURITY_CHECK_FAILED', 'Plan has not passed plaintext leak verification.');
     }
+    for (const skippedList of [
+      plan.receipt.skippedSymlinks,
+      plan.receipt.skippedSpecialFiles,
+      plan.receipt.skippedOversizedFiles,
+      plan.receipt.skippedBinaryFiles,
+    ]) {
+      for (const skippedPath of skippedList) {
+        if (typeof skippedPath !== 'string') throw new BotImportError('INVALID_PLAN', 'Receipt skipped path entries must be strings.');
+        for (const seg of skippedPath.split('/')) {
+          const skipScan = scanPathSegmentForSecrets(seg);
+          if (skipScan.hasSecrets) {
+            throw new BotImportError('UNREDACTED_SECRET_DETECTED', 'Plan receipt skipped path failed pre-write secret scan.', {
+              total: skipScan.total,
+              byRule: skipScan.byRule,
+            });
+          }
+        }
+      }
+    }
 
     const destBotDirAbs = path.join(destRootReal, plan.botSlug);
     if (!isPathWithinRoot(destRootReal, destBotDirAbs)) throw new BotImportError('PATH_OUTSIDE_ROOT', 'Destination bot directory escapes root.');
-    assertNonSymlinkContainedDir(destRootReal, destBotDirAbs, true);
+    const destBotDirExisted = assertNonSymlinkContainedDir(destRootReal, destBotDirAbs, true) !== null;
 
     const validatedOps: Array<{ relativePath: string; segments: string[]; content: string; existed: boolean }> = [];
-    const seenRelPaths = new Set<string>();
-    const requiredDirPrefixes = new Set<string>();
+    const seenFoldedPaths = new Set<string>();
+    const requiredFoldedDirPrefixes = new Set<string>();
 
     for (const entry of plan.entries) {
       if (!entry || typeof entry !== 'object' || typeof entry.sanitizedContent !== 'string') {
@@ -405,13 +596,34 @@ export class BotImportService {
       }
       const segments = parseStrictRelativePath(entry.relativePath);
       const normalizedRel = segments.join('/');
-      if (seenRelPaths.has(normalizedRel)) throw new BotImportError('DUPLICATE_TARGET_PATH', `Duplicate relativePath: ${normalizedRel}`);
-      seenRelPaths.add(normalizedRel);
+
+      const fullPathScan = scanSecrets(normalizedRel);
+      if (fullPathScan.hasSecrets) {
+        throw new BotImportError('UNREDACTED_SECRET_DETECTED', 'Plan entry relativePath failed pre-write secret scan.', {
+          total: fullPathScan.total,
+          byRule: fullPathScan.byRule,
+        });
+      }
+      for (const seg of segments) {
+        const segScan = scanPathSegmentForSecrets(seg);
+        if (segScan.hasSecrets) {
+          throw new BotImportError('UNREDACTED_SECRET_DETECTED', 'Plan entry path segment failed pre-write secret scan.', {
+            total: segScan.total,
+            byRule: segScan.byRule,
+          });
+        }
+      }
+
+      const foldedRel = foldPathKey(normalizedRel);
+      if (seenFoldedPaths.has(foldedRel)) {
+        throw new BotImportError('DUPLICATE_TARGET_PATH', `Duplicate or case/NFC colliding relativePath: ${normalizedRel}`);
+      }
+      seenFoldedPaths.add(foldedRel);
 
       let prefix = '';
       for (let i = 0; i < segments.length - 1; i++) {
         prefix = prefix ? `${prefix}/${segments[i]!}` : segments[i]!;
-        requiredDirPrefixes.add(prefix);
+        requiredFoldedDirPrefixes.add(foldPathKey(prefix));
       }
 
       const targetAbs = path.resolve(destBotDirAbs, ...segments);
@@ -449,55 +661,132 @@ export class BotImportService {
       validatedOps.push({ relativePath: normalizedRel, segments, content: entry.sanitizedContent, existed });
     }
 
-    for (const relPath of seenRelPaths) {
-      if (requiredDirPrefixes.has(relPath)) throw new BotImportError('DUPLICATE_TARGET_PATH', `Path conflicts with directory prefix: ${relPath}`);
+    for (const foldedRel of seenFoldedPaths) {
+      if (requiredFoldedDirPrefixes.has(foldedRel)) {
+        throw new BotImportError('DUPLICATE_TARGET_PATH', `Path conflicts with directory prefix: ${foldedRel}`);
+      }
     }
 
-    // Phase 2: Atomic disk writes (only after 100% Phase 1 pass)
-    const destBotDirReal = ensureNonSymlinkDir(destRootReal, destBotDirAbs);
+    // Phase 2: Transactional atomic disk writes (only after 100% Phase 1 pass)
     const writtenFiles: string[] = [];
     const overwrittenFiles: string[] = [];
     let totalBytesWritten = 0;
 
-    for (const op of validatedOps) {
-      let curDir = destBotDirReal;
-      for (let i = 0; i < op.segments.length - 1; i++) {
-        curDir = ensureNonSymlinkDir(destRootReal, path.join(curDir, op.segments[i]!));
-      }
-
-      const finalTargetAbs = path.join(curDir, op.segments[op.segments.length - 1]!);
-      const liveSt = fs.lstatSync(finalTargetAbs, { throwIfNoEntry: false });
-      if (liveSt && (liveSt.isSymbolicLink() || !liveSt.isFile())) {
-        throw new BotImportError('PATH_OUTSIDE_ROOT', `Target mutated into symlink or non-file before write: ${op.relativePath}`);
-      }
-
-      const tmpAbs = path.join(curDir, `.${path.basename(finalTargetAbs)}.import.tmp.${process.pid}.${crypto.randomBytes(4).toString('hex')}`);
-      let tmpCreated = false;
+    if (!destBotDirExisted) {
+      // Fresh bot import: stage everything in a sibling directory and commit with a single atomic rename.
+      const stagingDirAbs = path.join(
+        destRootReal,
+        `.import-staging.${plan.botSlug}.${process.pid}.${crypto.randomBytes(4).toString('hex')}`,
+      );
+      fs.mkdirSync(stagingDirAbs, { mode: 0o700 });
       try {
-        writeExclusiveFsyncFile(tmpAbs, op.content);
-        tmpCreated = true;
-        const preRenameSt = fs.lstatSync(finalTargetAbs, { throwIfNoEntry: false });
-        if (preRenameSt) {
-          if (preRenameSt.isSymbolicLink() || !preRenameSt.isFile()) {
-            throw new BotImportError('PATH_OUTSIDE_ROOT', `Target became symlink or non-file before rename: ${op.relativePath}`);
+        const stagingRootReal = assertNonSymlinkContainedDir(destRootReal, stagingDirAbs, false)!;
+        for (const op of validatedOps) {
+          let curDir = stagingRootReal;
+          for (let i = 0; i < op.segments.length - 1; i++) {
+            curDir = ensureNonSymlinkDir(stagingRootReal, path.join(curDir, op.segments[i]!));
           }
-          if (!overwrite) throw new BotImportError('TARGET_ALREADY_EXISTS', `Target appeared concurrently before rename: ${op.relativePath}`);
+          const finalStagedAbs = path.join(curDir, op.segments[op.segments.length - 1]!);
+          const tmpAbs = path.join(curDir, makeTempFileName());
+          let tmpCreated = false;
+          try {
+            writeExclusiveFsyncFile(tmpAbs, op.content);
+            tmpCreated = true;
+            fs.renameSync(tmpAbs, finalStagedAbs);
+            tmpCreated = false;
+            fsyncDirSafe(curDir);
+          } finally {
+            if (tmpCreated) {
+              try { fs.unlinkSync(tmpAbs); } catch { /* ignore */ }
+            }
+          }
+          writtenFiles.push(op.relativePath);
+          totalBytesWritten += Buffer.byteLength(op.content, 'utf8');
         }
-        fs.renameSync(tmpAbs, finalTargetAbs);
-        tmpCreated = false;
-        fsyncDirSafe(curDir);
-      } finally {
-        if (tmpCreated) {
-          try { fs.unlinkSync(tmpAbs); } catch { /* ignore */ }
+        fsyncDirSafe(stagingRootReal);
+        if (fs.lstatSync(destBotDirAbs, { throwIfNoEntry: false })) {
+          throw new BotImportError('TARGET_ALREADY_EXISTS', `Destination bot directory appeared concurrently: ${plan.botSlug}`);
         }
+        fs.renameSync(stagingRootReal, destBotDirAbs);
+        fsyncDirSafe(destRootReal);
+      } catch (err) {
+        try { fs.rmSync(stagingDirAbs, { recursive: true, force: true }); } catch { /* ignore */ }
+        throw err;
       }
+    } else {
+      // Incremental / overwrite import into existing bot directory with full reverse rollback on any failure.
+      const destBotDirReal = assertNonSymlinkContainedDir(destRootReal, destBotDirAbs, false)!;
+      const createdDirs: string[] = [];
+      const createdFiles: string[] = [];
+      const replacedBackups: Array<{ targetAbs: string; parentDir: string; content: Buffer; mode: number }> = [];
 
-      writtenFiles.push(op.relativePath);
-      if (op.existed) overwrittenFiles.push(op.relativePath);
-      totalBytesWritten += Buffer.byteLength(op.content, 'utf8');
+      try {
+        for (const op of validatedOps) {
+          let curDir = destBotDirReal;
+          for (let i = 0; i < op.segments.length - 1; i++) {
+            curDir = ensureNonSymlinkDir(destRootReal, path.join(curDir, op.segments[i]!), createdDirs);
+          }
+          const finalTargetAbs = path.join(curDir, op.segments[op.segments.length - 1]!);
+          const liveSt = fs.lstatSync(finalTargetAbs, { throwIfNoEntry: false });
+          if (liveSt && (liveSt.isSymbolicLink() || !liveSt.isFile())) {
+            throw new BotImportError('PATH_OUTSIDE_ROOT', `Target mutated into symlink or non-file before write: ${op.relativePath}`);
+          }
+
+          const backup = liveSt ? readExistingRegularFileNoFollow(finalTargetAbs) : null;
+          const tmpAbs = path.join(curDir, makeTempFileName());
+          let tmpCreated = false;
+          try {
+            writeExclusiveFsyncFile(tmpAbs, op.content);
+            tmpCreated = true;
+            const preRenameSt = fs.lstatSync(finalTargetAbs, { throwIfNoEntry: false });
+            if (preRenameSt) {
+              if (preRenameSt.isSymbolicLink() || !preRenameSt.isFile()) {
+                throw new BotImportError('PATH_OUTSIDE_ROOT', `Target became symlink or non-file before rename: ${op.relativePath}`);
+              }
+              if (!overwrite) throw new BotImportError('TARGET_ALREADY_EXISTS', `Target appeared concurrently before rename: ${op.relativePath}`);
+            }
+            fs.renameSync(tmpAbs, finalTargetAbs);
+            tmpCreated = false;
+            if (backup) replacedBackups.push({ targetAbs: finalTargetAbs, parentDir: curDir, content: backup.content, mode: backup.mode });
+            else createdFiles.push(finalTargetAbs);
+            fsyncDirSafe(curDir);
+          } finally {
+            if (tmpCreated) {
+              try { fs.unlinkSync(tmpAbs); } catch { /* ignore */ }
+            }
+          }
+
+          writtenFiles.push(op.relativePath);
+          if (op.existed) overwrittenFiles.push(op.relativePath);
+          totalBytesWritten += Buffer.byteLength(op.content, 'utf8');
+        }
+        fsyncDirSafe(destBotDirReal);
+      } catch (err) {
+        for (let i = createdFiles.length - 1; i >= 0; i--) {
+          try { fs.unlinkSync(createdFiles[i]!); } catch { /* ignore */ }
+        }
+        for (let i = replacedBackups.length - 1; i >= 0; i--) {
+          const bk = replacedBackups[i]!;
+          const restoreTmp = path.join(bk.parentDir, makeTempFileName());
+          try {
+            try {
+              writeExclusiveFsyncFile(restoreTmp, bk.content, bk.mode);
+            } catch {
+              fs.writeFileSync(restoreTmp, bk.content, { flag: 'wx', mode: bk.mode });
+            }
+            fs.renameSync(restoreTmp, bk.targetAbs);
+            try { fsyncDirSafe(bk.parentDir); } catch { /* ignore */ }
+          } catch {
+            try { fs.unlinkSync(restoreTmp); } catch { /* ignore */ }
+          }
+        }
+        for (let i = createdDirs.length - 1; i >= 0; i--) {
+          try { fs.rmdirSync(createdDirs[i]!); } catch { /* ignore */ }
+        }
+        throw err;
+      }
     }
 
-    fsyncDirSafe(destBotDirReal);
     return {
       botSlug: plan.botSlug,
       sourceKind: plan.sourceKind,
