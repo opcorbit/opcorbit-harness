@@ -1,3 +1,5 @@
+use crate::auth_state::PartitionAuthStatusSummary;
+use crate::ipc_gateway::SanitizedSessionView;
 use crate::security::SecurityError;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -33,14 +35,13 @@ pub struct RuntimeHealthSnapshot {
     pub execution_mode: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Plane1BootstrapPayload {
+/// Strictly Rust-internal credentials snapshot used ONLY by Rust IPC gateway (`desktop_api_fetch`
+/// and `desktop_api_sse_open`). Intentionally NOT `Serialize` so it can never cross into WebView JS.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveRuntimeCredentials {
     pub api_base_url: String,
     pub session_token: String,
-    pub execution_mode: String,
-    pub browser_target_url: String,
-    pub runtime_pid: Option<u32>,
-    pub allowed_origins: Vec<String>,
+    pub bearer_assertion: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -90,6 +91,7 @@ struct ActiveRuntime {
 
 pub struct Plane1RuntimeManager {
     state: Mutex<Option<ActiveRuntime>>,
+    session_lock_reason: Mutex<Option<String>>,
 }
 
 impl Default for Plane1RuntimeManager {
@@ -102,10 +104,40 @@ impl Plane1RuntimeManager {
     pub fn new() -> Self {
         Self {
             state: Mutex::new(None),
+            session_lock_reason: Mutex::new(None),
         }
     }
 
-    pub fn ensure_started(&self, data_dir: &Path) -> Result<Plane1BootstrapPayload, SecurityError> {
+    /// Locks the runtime session fail-closed (e.g. on revoke/dirty state), wiping in-memory credentials.
+    pub fn lock_session_fail_closed(&self, reason: impl Into<String>) {
+        if let Ok(mut lock_guard) = self.session_lock_reason.lock() {
+            *lock_guard = Some(reason.into());
+        }
+        self.shutdown();
+    }
+
+    pub fn assert_session_unlocked(&self) -> Result<(), SecurityError> {
+        let guard = self.session_lock_reason.lock().map_err(|_| {
+            SecurityError::new("RUNTIME_LOCK_POISONED", "Session lock state poisoned")
+        })?;
+        if let Some(ref reason) = *guard {
+            return Err(SecurityError::new(
+                "SESSION_REVOKED_OR_LOCKED",
+                format!("Desktop session is locked fail-closed: {}", reason),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn ensure_started(&self, data_dir: &Path) -> Result<SanitizedSessionView, SecurityError> {
+        self.ensure_started_with_auth_summary(data_dir, None)
+    }
+
+    pub fn ensure_started_with_auth_summary(
+        &self,
+        data_dir: &Path,
+        auth_summary: Option<&PartitionAuthStatusSummary>,
+    ) -> Result<SanitizedSessionView, SecurityError> {
         let mut guard = self.state.lock().map_err(|_| {
             SecurityError::new("RUNTIME_LOCK_POISONED", "Plane 1 runtime state lock poisoned")
         })?;
@@ -114,7 +146,7 @@ impl Plane1RuntimeManager {
             if let Some(child) = active.child.as_mut() {
                 match child.try_wait() {
                     Ok(None) => {
-                        return Ok(build_bootstrap_payload(active));
+                        return Ok(build_sanitized_session_view(active, auth_summary));
                     }
                     Ok(Some(_)) | Err(_) => {
                         kill_and_wait_child(child);
@@ -122,7 +154,7 @@ impl Plane1RuntimeManager {
                     }
                 }
             } else {
-                // Re-verify external loopback runtime health fail-closed before returning cached credentials.
+                // Re-verify external loopback runtime health fail-closed before returning sanitized state.
                 match probe_loopback_runtime_health(
                     &active.api_base_url,
                     &active.session_token,
@@ -130,7 +162,7 @@ impl Plane1RuntimeManager {
                 ) {
                     Ok(health) => {
                         active.execution_mode = health.execution_mode;
-                        return Ok(build_bootstrap_payload(active));
+                        return Ok(build_sanitized_session_view(active, auth_summary));
                     }
                     Err(err) => {
                         *guard = None;
@@ -151,17 +183,19 @@ impl Plane1RuntimeManager {
                 })?;
             let ext_hmac = std::env::var("OPCORBIT_PLANE1_EXTERNAL_HUMAN_CONFIRM_HMAC_SECRET").ok();
             drop(guard);
-            return self.ensure_external_started(
+            return self.ensure_external_started_with_auth_summary(
                 &external_url,
                 &ext_session,
                 ext_hmac.as_deref(),
+                Duration::from_millis(HEALTH_PROBE_TIMEOUT_MS),
+                auth_summary,
             );
         }
 
         let spawned = spawn_managed_plane1_server(data_dir)?;
-        let payload = build_bootstrap_payload(&spawned);
+        let view = build_sanitized_session_view(&spawned, auth_summary);
         *guard = Some(spawned);
-        Ok(payload)
+        Ok(view)
     }
 
     pub fn ensure_external_started(
@@ -169,7 +203,7 @@ impl Plane1RuntimeManager {
         external_url: &str,
         session_token_raw: &str,
         human_confirm_hmac_secret_raw: Option<&str>,
-    ) -> Result<Plane1BootstrapPayload, SecurityError> {
+    ) -> Result<SanitizedSessionView, SecurityError> {
         self.ensure_external_started_with_timeout(
             external_url,
             session_token_raw,
@@ -184,7 +218,24 @@ impl Plane1RuntimeManager {
         session_token_raw: &str,
         human_confirm_hmac_secret_raw: Option<&str>,
         probe_timeout: Duration,
-    ) -> Result<Plane1BootstrapPayload, SecurityError> {
+    ) -> Result<SanitizedSessionView, SecurityError> {
+        self.ensure_external_started_with_auth_summary(
+            external_url,
+            session_token_raw,
+            human_confirm_hmac_secret_raw,
+            probe_timeout,
+            None,
+        )
+    }
+
+    fn ensure_external_started_with_auth_summary(
+        &self,
+        external_url: &str,
+        session_token_raw: &str,
+        human_confirm_hmac_secret_raw: Option<&str>,
+        probe_timeout: Duration,
+        auth_summary: Option<&PartitionAuthStatusSummary>,
+    ) -> Result<SanitizedSessionView, SecurityError> {
         let mut guard = self.state.lock().map_err(|_| {
             SecurityError::new("RUNTIME_LOCK_POISONED", "Plane 1 runtime state lock poisoned")
         })?;
@@ -212,7 +263,7 @@ impl Plane1RuntimeManager {
             ));
         }
 
-        // Fail-closed loopback health gate: never cache or hand out bootstrap payload until
+        // Fail-closed loopback health gate: never cache or hand out sanitized session state until
         // GET /api/plane1/health returns HTTP 200 with valid JSON {"ok": true, ...}.
         let health = match probe_loopback_runtime_health(&trimmed_url, &session_token, probe_timeout)
         {
@@ -231,9 +282,31 @@ impl Plane1RuntimeManager {
             child: None,
             runtime_pid: None,
         };
-        let payload = build_bootstrap_payload(&active);
+        let view = build_sanitized_session_view(&active, auth_summary);
         *guard = Some(active);
-        Ok(payload)
+        Ok(view)
+    }
+
+    /// Snapshots active loopback runtime credentials strictly inside Rust memory for C3 IPC gateway.
+    pub fn active_credentials(
+        &self,
+        bearer_assertion: Option<String>,
+    ) -> Result<ActiveRuntimeCredentials, SecurityError> {
+        self.assert_session_unlocked()?;
+        let guard = self.state.lock().map_err(|_| {
+            SecurityError::new("RUNTIME_LOCK_POISONED", "Plane 1 runtime state lock poisoned")
+        })?;
+        let active = guard.as_ref().ok_or_else(|| {
+            SecurityError::new(
+                "RUNTIME_NOT_STARTED",
+                "Plane 1 runtime server must be started via get_desktop_session_state before IPC calls",
+            )
+        })?;
+        Ok(ActiveRuntimeCredentials {
+            api_base_url: active.api_base_url.clone(),
+            session_token: active.session_token.clone(),
+            bearer_assertion,
+        })
     }
 
     /// Triggers an OS-level native blocking confirmation dialog outside WebView JS and,
@@ -290,8 +363,9 @@ impl Plane1RuntimeManager {
             ));
         }
 
-        // Verify runtime is active & snapshot the out-of-band HMAC secret BEFORE blocking on OS dialog
+        // Verify runtime is unlocked, active & snapshot the out-of-band HMAC secret BEFORE blocking on OS dialog
         // (do NOT hold Mutex across the blocking native OS confirmation dialog).
+        self.assert_session_unlocked()?;
         let signing_secret = {
             let guard = self.state.lock().map_err(|_| {
                 SecurityError::new("RUNTIME_LOCK_POISONED", "Plane 1 runtime state lock poisoned")
@@ -360,20 +434,50 @@ impl Drop for Plane1RuntimeManager {
     }
 }
 
-fn build_bootstrap_payload(active: &ActiveRuntime) -> Plane1BootstrapPayload {
-    Plane1BootstrapPayload {
-        api_base_url: active.api_base_url.clone(),
-        session_token: active.session_token.clone(),
+fn build_sanitized_session_view(
+    active: &ActiveRuntime,
+    auth_summary: Option<&PartitionAuthStatusSummary>,
+) -> SanitizedSessionView {
+    let locked = auth_summary
+        .map(|s| s.pending_revoke_locked)
+        .unwrap_or(false);
+    let clean_exit_state = auth_summary
+        .map(|s| s.clean_exit_status.as_str().to_string())
+        .unwrap_or_else(|| "clean".to_string());
+    let pending_revoke_locked = auth_summary
+        .map(|s| s.pending_revoke_locked)
+        .unwrap_or(false);
+    let lock_reason = auth_summary.and_then(|s| {
+        if s.pending_revoke_locked {
+            s.lock_reason.clone()
+        } else {
+            None
+        }
+    });
+
+    SanitizedSessionView {
+        connected: !locked,
+        authenticated: !locked,
+        locked,
+        lock_reason,
+        issuer_fingerprint: auth_summary.map(|s| s.issuer_fingerprint.clone()),
+        principal_summary: auth_summary
+            .and_then(|s| s.principal_summary.clone())
+            .or_else(|| Some("desktop-rust-managed-session".to_string())),
         execution_mode: active.execution_mode.clone(),
-        browser_target_url: format!(
+        transport_mode: "tauri_ipc_zero_credential".to_string(),
+        api_base_url: Some(active.api_base_url.clone()),
+        browser_target_url: Some(format!(
             "{}/__local-browser-target?tag=desktop-live",
             active.api_base_url
-        ),
+        )),
         runtime_pid: active.runtime_pid,
         allowed_origins: PLANE1_ALLOWED_ORIGINS
             .iter()
             .map(|s| (*s).to_string())
             .collect(),
+        clean_exit_state,
+        pending_revoke_locked,
     }
 }
 
@@ -1237,7 +1341,7 @@ mod tests {
     }
 
     #[test]
-    fn test_bootstrap_payload_never_exposes_hmac_secret() {
+    fn test_sanitized_session_view_never_exposes_session_token_or_hmac_secret() {
         let active = ActiveRuntime {
             api_base_url: "http://127.0.0.1:49152".to_string(),
             session_token: "p1tok_session_secret_value_0000000000000000000000".to_string(),
@@ -1247,14 +1351,23 @@ mod tests {
             child: None,
             runtime_pid: Some(4242),
         };
-        let payload = build_bootstrap_payload(&active);
-        let serialized = serde_json::to_string(&payload).expect("serialize bootstrap");
-        assert!(serialized.contains(&active.session_token));
+        let view = build_sanitized_session_view(&active, None);
+        let serialized = serde_json::to_string(&view).expect("serialize sanitized view");
+        assert!(
+            !serialized.contains(&active.session_token),
+            "C3 violation: plaintext session_token MUST NEVER appear in SanitizedSessionView"
+        );
+        assert!(
+            !serialized.contains("session_token"),
+            "C3 violation: session_token field MUST NOT exist in SanitizedSessionView"
+        );
         assert!(
             !serialized.contains(&active.human_confirm_hmac_secret),
-            "human_confirm_hmac_secret MUST NEVER appear in get_plane1_bootstrap payload"
+            "human_confirm_hmac_secret MUST NEVER appear in SanitizedSessionView"
         );
         assert!(!serialized.contains("human_confirm"));
+        assert_eq!(view.transport_mode, "tauri_ipc_zero_credential");
+        assert!(view.connected);
     }
 
     #[test]
@@ -1332,6 +1445,25 @@ mod tests {
         let signing_input = format!("{}.{}.{}", parts[0], parts[1], parts[2]);
         let expected_sig = hmac_sha256_hex(test_secret.as_bytes(), signing_input.as_bytes());
         assert_eq!(parts[3], expected_sig);
+
+        // 4. Locked session fails closed BEFORE running OS dialog or returning credentials
+        mgr.lock_session_fail_closed("pending_revoke_active");
+        assert_eq!(
+            mgr.active_credentials(None).unwrap_err().code,
+            "SESSION_REVOKED_OR_LOCKED"
+        );
+        assert_eq!(
+            mgr.confirm_human_action_with_prompt(
+                "browser_irreversible",
+                "act_locked_1",
+                "Blocked when locked",
+                "http://127.0.0.1:49153/page3",
+                |_a, _id, _s, _t| panic!("OS prompt must not run when session is locked"),
+            )
+            .unwrap_err()
+            .code,
+            "SESSION_REVOKED_OR_LOCKED"
+        );
     }
 
     #[test]
@@ -1575,10 +1707,13 @@ mod tests {
                 Duration::from_millis(1000),
             )
             .expect("initial external start should succeed");
-        assert_eq!(initial.api_base_url, format!("http://localhost:{}", port));
-        assert_eq!(initial.session_token, token);
+        assert_eq!(
+            initial.api_base_url.as_deref(),
+            Some(format!("http://localhost:{}", port).as_str())
+        );
         assert_eq!(initial.execution_mode, "byos_internal_self_use");
         let serialized = serde_json::to_string(&initial).expect("serialize");
+        assert!(!serialized.contains(token));
         assert!(!serialized.contains(hmac));
         let first_req = rx.recv_timeout(Duration::from_secs(1)).expect("first req");
         assert!(first_req.contains(&format!("x-opcorbit-session-token: {}", token)));
@@ -1587,10 +1722,14 @@ mod tests {
         let reused = mgr
             .ensure_started(tmp.path())
             .expect("healthy cached external runtime reuse via ensure_started should succeed");
-        assert_eq!(reused.api_base_url, format!("http://localhost:{}", port));
-        assert_eq!(reused.session_token, token);
+        assert_eq!(
+            reused.api_base_url.as_deref(),
+            Some(format!("http://localhost:{}", port).as_str())
+        );
         assert_eq!(reused.execution_mode, "byok");
-        assert!(!serde_json::to_string(&reused).expect("serialize").contains(hmac));
+        let reused_json = serde_json::to_string(&reused).expect("serialize");
+        assert!(!reused_json.contains(token));
+        assert!(!reused_json.contains(hmac));
         let second_req = rx.recv_timeout(Duration::from_secs(1)).expect("second req");
         assert!(second_req.starts_with("GET /api/plane1/health HTTP/1.1"));
         assert!(second_req.contains(&format!("x-opcorbit-session-token: {}", token)));

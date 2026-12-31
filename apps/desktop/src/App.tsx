@@ -15,6 +15,7 @@ import {
   Zap,
 } from 'lucide-react';
 import type { CommandPaletteActionItem } from '@opcorbit/plane1-cockpit-ui';
+import { HttpCockpitAdapter } from '@opcorbit/plane1-cockpit-runtime/adapter';
 import { Plane1ThinHostApp } from '@opcorbit/plane1-cockpit-runtime/host';
 import type {
   Plane1HostBootstrapConfig,
@@ -37,12 +38,13 @@ import {
 import {
   ALLOWED_BACKEND_PRESETS,
   confirmHumanAction,
-  getPlane1Bootstrap,
+  createDesktopIpcFetchImpl,
+  getDesktopSessionState,
   isTauriRuntime,
   normalizeSecurityError,
   probeBackendHealth,
   validateBackendUrl,
-  type Plane1BootstrapPayload,
+  type SanitizedSessionView,
 } from './lib/tauriBridge';
 import {
   applyThemePreferenceToDocument,
@@ -85,6 +87,7 @@ async function fetchLocalPlane1JsonWithTimeout(
   url: string,
   init: RequestInit,
   parentSignal: AbortSignal,
+  fetchImpl: typeof fetch,
   timeoutMs = LOCAL_PLANE1_FETCH_TIMEOUT_MS,
 ): Promise<LocalPlane1JsonResult> {
   const ctrl = new AbortController();
@@ -100,7 +103,7 @@ async function fetchLocalPlane1JsonWithTimeout(
     parentSignal.addEventListener('abort', onParentAbort, { once: true });
   }
   try {
-    const res = await fetch(url, { ...init, signal: ctrl.signal });
+    const res = await fetchImpl(url, { ...init, signal: ctrl.signal });
     const rawText = await res.text();
     let data: Record<string, unknown> = {};
     let parsedOk = false;
@@ -171,23 +174,29 @@ type LocalPlane1ModeProbeResult =
     };
 
 async function readLocalPlane1ExecutionMode(
-  bootstrap: Plane1BootstrapPayload,
+  session: SanitizedSessionView,
+  fetchImpl: typeof fetch,
   parentSignal: AbortSignal,
 ): Promise<LocalPlane1ModeProbeResult> {
-  const headers = {
+  const basePrefix =
+    session.transport_mode === 'tauri_ipc_zero_credential'
+      ? ''
+      : (session.api_base_url ?? '');
+  const headers: Record<string, string> = {
     Accept: 'application/json',
-    'x-opcorbit-session-token': bootstrap.session_token,
   };
   let probeRes = await fetchLocalPlane1JsonWithTimeout(
-    `${bootstrap.api_base_url}/api/plane1/execution-mode`,
+    `${basePrefix}/api/plane1/execution-mode`,
     { method: 'GET', headers },
     parentSignal,
+    fetchImpl,
   );
   if (!probeRes.ok && probeRes.status === 404) {
     probeRes = await fetchLocalPlane1JsonWithTimeout(
-      `${bootstrap.api_base_url}/api/plane1/health`,
+      `${basePrefix}/api/plane1/health`,
       { method: 'GET', headers },
       parentSignal,
+      fetchImpl,
     );
   }
   if (!probeRes.ok) {
@@ -247,15 +256,25 @@ export function App() {
   const [autoRunF04, setAutoRunF04] = useState(initialDrawer.autoRunF04);
   const [autoRunF05, setAutoRunF05] = useState(initialDrawer.autoRunF05);
 
-  // Plane 1 Managed Loopback Runtime Bootstrap State (Zero Synthetic Fallback)
-  const [plane1Bootstrap, setPlane1Bootstrap] =
-    useState<Plane1BootstrapPayload | null>(null);
+  // Plane 1 Managed Loopback Runtime C3 Zero-Credential Session View (Zero Synthetic Fallback)
+  const [plane1Session, setPlane1Session] =
+    useState<SanitizedSessionView | null>(null);
   const [plane1Loading, setPlane1Loading] = useState<boolean>(true);
   const [plane1Error, setPlane1Error] = useState<string | null>(null);
   const [cockpitHydrationError, setCockpitHydrationError] = useState<
     string | null
   >(null);
   const [plane1RetryNonce, setPlane1RetryNonce] = useState<number>(0);
+
+  const plane1FetchImpl = useMemo<typeof fetch>(() => {
+    if (
+      isTauriRuntime() ||
+      plane1Session?.transport_mode === 'tauri_ipc_zero_credential'
+    ) {
+      return createDesktopIpcFetchImpl();
+    }
+    return globalThis.fetch.bind(globalThis);
+  }, [plane1Session?.transport_mode]);
 
   // Wave 0 Governance, BYOS Mode, Theme & F04/F05/C01 Session Guards
   const [executionMode, setExecutionMode] = useState<ExecutionMode>(
@@ -459,30 +478,39 @@ export function App() {
     return () => window.removeEventListener('hashchange', onHashChange);
   }, []);
 
-  // Out-of-band Plane 1 bootstrap via Tauri IPC (or test bridge); zero synthetic fallback
+  // Out-of-band Plane 1 sanitized session state via C3 zero-credential IPC; zero synthetic fallback
   useEffect(() => {
     let cancelled = false;
     setPlane1Loading(true);
     setPlane1Error(null);
     setCockpitHydrationError(null);
 
-    void getPlane1Bootstrap()
-      .then((payload) => {
+    void getDesktopSessionState()
+      .then((view) => {
         if (cancelled) return;
-        setPlane1Bootstrap(payload);
+        if (!view.connected || view.locked) {
+          setPlane1Session(null);
+          setPlane1Error(
+            view.lock_reason ??
+              `SESSION_LOCKED: 本地桌面会话处于锁定状态（clean_exit=${view.clean_exit_state}）`,
+          );
+          setPlane1Loading(false);
+          return;
+        }
+        setPlane1Session(view);
         if (
-          payload.execution_mode === 'byos_internal_self_use' ||
-          payload.execution_mode === 'byok' ||
-          payload.execution_mode === 'n1x_vllm'
+          view.execution_mode === 'byos_internal_self_use' ||
+          view.execution_mode === 'byok' ||
+          view.execution_mode === 'n1x_vllm'
         ) {
-          setExecutionMode(payload.execution_mode);
+          setExecutionMode(view.execution_mode);
         }
         setPlane1Loading(false);
       })
       .catch((err: unknown) => {
         if (cancelled) return;
         const normalized = normalizeSecurityError(err);
-        setPlane1Bootstrap(null);
+        setPlane1Session(null);
         setPlane1Error(`${normalized.code}: ${normalized.message}`);
         setPlane1Loading(false);
       });
@@ -792,9 +820,10 @@ export function App() {
       // 3) Re-read local executionMode AFTER login returns and verify postLocalMode === serverMode
       //    under the same unbroken authChannelGenRef before unlocking!
       let authoritativeLoginMode: ExecutionMode = executionMode;
-      if (plane1Bootstrap) {
+      if (plane1Session) {
         const localProbe = await readLocalPlane1ExecutionMode(
-          plane1Bootstrap,
+          plane1Session,
+          plane1FetchImpl,
           abortCtrl.signal,
         );
         if (!isLoginStillCurrent()) {
@@ -860,10 +889,11 @@ export function App() {
         verifiedServerMode = snap.executionMode;
       }
 
-      // Post-login local mode re-verification when local bootstrap is connected
-      if (plane1Bootstrap) {
+      // Post-login local mode re-verification when local runtime session is connected
+      if (plane1Session) {
         const postLocalProbe = await readLocalPlane1ExecutionMode(
-          plane1Bootstrap,
+          plane1Session,
+          plane1FetchImpl,
           abortCtrl.signal,
         );
         if (!isLoginStillCurrent()) {
@@ -1138,12 +1168,12 @@ export function App() {
       // lock & session wipe. Never delays locking, never transmits a wiped Wave 0 Bearer token,
       // and never alters lock/session state — only appends local diagnostic context to revokeError.
       const launchNonBlockingLocalDiagnostic = (lockedReason: string) => {
-        if (!plane1Bootstrap) return;
+        if (!plane1Session) return;
         const diagGen = authChannelGenRef.current;
         diagAbortRef.current?.abort();
         const diagCtrl = new AbortController();
         diagAbortRef.current = diagCtrl;
-        void readLocalPlane1ExecutionMode(plane1Bootstrap, diagCtrl.signal)
+        void readLocalPlane1ExecutionMode(plane1Session, plane1FetchImpl, diagCtrl.signal)
           .then((localDiag) => {
             if (
               diagCtrl.signal.aborted ||
@@ -1173,8 +1203,8 @@ export function App() {
                 timeoutMs: LOCAL_PLANE1_FETCH_TIMEOUT_MS,
               })
             : Promise.resolve(null),
-          plane1Bootstrap
-            ? readLocalPlane1ExecutionMode(plane1Bootstrap, abortCtrl.signal)
+          plane1Session
+            ? readLocalPlane1ExecutionMode(plane1Session, plane1FetchImpl, abortCtrl.signal)
             : Promise.resolve(null),
         ]);
         return { wave0Snap, localSnap };
@@ -1235,7 +1265,7 @@ export function App() {
           postCheck.wave0Snap?.ok === true &&
           postCheck.wave0Snap.executionMode === rollbackToMode;
         const localMatches =
-          !plane1Bootstrap ||
+          !plane1Session ||
           (postCheck.localSnap?.ok === true &&
             postCheck.localSnap.executionMode === rollbackToMode);
         if (wave0Matches && localMatches) {
@@ -1256,7 +1286,7 @@ export function App() {
       // P1-02: Zero-Split-Brain Gate — BEFORE touching Wave 0 authoritative session,
       // require BOTH local Plane 1 runtime connectivity AND side-effect-free formal executor readiness!
       if (targetMode !== 'byos_internal_self_use') {
-        if (!plane1Bootstrap) {
+        if (!plane1Session) {
           if (isSwitchStillCurrent()) {
             setRevokeError(
               `拒绝切换至 ${targetMode}：本地 Plane 1 运行时未连通，无法核验正式执行器就绪态；未改动控制面会话，继续保持 54 字 BYOS 自用模式。`,
@@ -1278,7 +1308,8 @@ export function App() {
 
         // Side-effect-free read-only readiness probe (5s timeout) BEFORE mutating Wave 0!
         const probe = await readLocalPlane1ExecutionMode(
-          plane1Bootstrap,
+          plane1Session,
+          plane1FetchImpl,
           abortCtrl.signal,
         );
         if (!isSwitchStillCurrent()) return;
@@ -1346,18 +1377,22 @@ export function App() {
       //   * Case A (both == targetMode): 0 rollbacks, adopt targetMode & unlock;
       //   * Case B (local == previousMode): compensate Wave 0 (unlock ONLY on explicit 2xx + dual readback; unknown fails closed);
       //   * Case C (readback failed or modes diverge): fail-closed wipe & lock!
-      if (plane1Bootstrap) {
+      if (plane1Session) {
+        const localBasePrefix =
+          plane1Session.transport_mode === 'tauri_ipc_zero_credential'
+            ? ''
+            : (plane1Session.api_base_url ?? '');
         const localRes = await fetchLocalPlane1JsonWithTimeout(
-          `${plane1Bootstrap.api_base_url}/api/plane1/execution-mode`,
+          `${localBasePrefix}/api/plane1/execution-mode`,
           {
             method: 'POST',
             headers: {
               'Content-Type': 'application/json',
-              'x-opcorbit-session-token': plane1Bootstrap.session_token,
             },
             body: JSON.stringify({ executionMode: targetMode }),
           },
           abortCtrl.signal,
+          plane1FetchImpl,
         );
         if (!isSwitchStillCurrent()) return;
 
@@ -1510,21 +1545,40 @@ export function App() {
   );
 
   const bootstrapConfig = useMemo<Plane1HostBootstrapConfig | null>(() => {
-    if (!plane1Bootstrap) return null;
+    if (!plane1Session || !plane1Session.connected) return null;
     const initialMode: ExecutionMode =
-      plane1Bootstrap.execution_mode === 'byok' ||
-      plane1Bootstrap.execution_mode === 'n1x_vllm'
-        ? plane1Bootstrap.execution_mode
+      plane1Session.execution_mode === 'byok' ||
+      plane1Session.execution_mode === 'n1x_vllm'
+        ? plane1Session.execution_mode
         : 'byos_internal_self_use';
     return {
-      apiBaseUrl: plane1Bootstrap.api_base_url,
+      apiBaseUrl:
+        plane1Session.transport_mode === 'tauri_ipc_zero_credential'
+          ? ''
+          : (plane1Session.api_base_url ?? ''),
       executionMode: initialMode,
       initialBotId: null,
       initialWorktreeId: null,
       initialBrowserSessionId: 'cockpit-browser-main',
-      initialBrowserTargetUrl: plane1Bootstrap.browser_target_url,
+      initialBrowserTargetUrl: plane1Session.browser_target_url ?? '',
     };
-  }, [plane1Bootstrap]);
+  }, [plane1Session]);
+
+  const plane1Adapter = useMemo<HttpCockpitAdapter | null>(() => {
+    if (!bootstrapConfig || !plane1Session) return null;
+    return new HttpCockpitAdapter({
+      baseUrl: bootstrapConfig.apiBaseUrl,
+      // C3 zero-credential guarantee: WebView JS holds ZERO session_token; Rust IPC injects credentials.
+      sessionToken: '',
+      fetchImpl: plane1FetchImpl,
+      requestHumanConfirmToken,
+      initialExecutionMode: bootstrapConfig.executionMode,
+      initialBotId: bootstrapConfig.initialBotId,
+      initialWorktreeId: bootstrapConfig.initialWorktreeId,
+      browserSessionId: bootstrapConfig.initialBrowserSessionId,
+      defaultBrowserTargetUrl: bootstrapConfig.initialBrowserTargetUrl,
+    });
+  }, [bootstrapConfig, plane1Session, plane1FetchImpl, requestHumanConfirmToken]);
 
   const extraPaletteCommands = useMemo<CommandPaletteActionItem[]>(
     () => [
@@ -1610,17 +1664,17 @@ export function App() {
             OpcOrbit Desktop · Plane 1
           </span>
           <span
-            className={`chip ${plane1Bootstrap && !cockpitHydrationError ? 'tone-good' : 'tone-warn'}`}
+            className={`chip ${plane1Session && !cockpitHydrationError ? 'tone-good' : 'tone-warn'}`}
             data-testid="desktop-runtime-status-chip"
           >
-            {plane1Bootstrap && !cockpitHydrationError ? (
+            {plane1Session && !cockpitHydrationError ? (
               <Wifi size={12} aria-hidden="true" />
             ) : (
               <WifiOff size={12} aria-hidden="true" />
             )}
             <span>
-              {plane1Bootstrap
-                ? `本地运行时 ${plane1Bootstrap.api_base_url}`
+              {plane1Session
+                ? `本地运行时 ${plane1Session.api_base_url ?? 'IPC 零凭据网关'}`
                 : plane1Loading
                   ? '正在拉起 127.0.0.1:0 运行时…'
                   : '本地运行时未连通'}
@@ -1768,11 +1822,12 @@ export function App() {
           ref={cockpitStageRef}
           data-testid="desktop-stage-scroll"
         >
-          {bootstrapConfig && plane1Bootstrap ? (
+          {bootstrapConfig && plane1Session && plane1Adapter ? (
             <Plane1ThinHostApp
-              key={`${plane1Bootstrap.api_base_url}:${plane1RetryNonce}`}
+              key={`${plane1Session.api_base_url ?? 'ipc'}:${plane1RetryNonce}`}
               config={bootstrapConfig}
-              sessionToken={plane1Bootstrap.session_token}
+              sessionToken=""
+              adapter={plane1Adapter}
               requestHumanConfirmToken={requestHumanConfirmToken}
               showTopBanner={false}
               theme={resolvedTheme}

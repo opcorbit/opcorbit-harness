@@ -1,4 +1,4 @@
-import { invoke } from '@tauri-apps/api/core';
+import { Channel, invoke } from '@tauri-apps/api/core';
 
 export interface SavedArtifactReceipt {
   filename: string;
@@ -55,13 +55,21 @@ export interface BlockedCapabilityItem {
   rationale: string;
 }
 
+export interface WindowCommandMatrixEntry {
+  window: string;
+  capability_id: string;
+  allowed_commands: string[];
+}
+
 export interface CapabilityAuditReport {
   app_identifier: string;
   capability_id: string;
+  capability_ids?: string[];
   caller_window: string;
   caller_origin: string;
   allowed_windows: string[];
   allowed_commands: string[];
+  window_command_matrix?: WindowCommandMatrixEntry[];
   blocked_capabilities: BlockedCapabilityItem[];
   sandbox_exports_dir: string;
   csp_policy: string;
@@ -77,13 +85,101 @@ export interface SecurityCommandError {
   message: string;
 }
 
-export interface Plane1BootstrapPayload {
-  api_base_url: string;
-  session_token: string;
+/**
+ * C3 Zero-Credential Sanitized Session View returned by `get_desktop_session_state`.
+ * Strictly NEVER contains plaintext `session_token`, Cookie secret, HMAC secret, or loopback proxy handle.
+ */
+export interface SanitizedSessionView {
+  connected: boolean;
+  authenticated: boolean;
+  locked: boolean;
+  lock_reason: string | null;
+  issuer_fingerprint: string | null;
+  principal_summary: string | null;
   execution_mode: string;
-  browser_target_url: string;
+  transport_mode: string;
+  api_base_url: string | null;
+  browser_target_url: string | null;
   runtime_pid: number | null;
   allowed_origins: string[];
+  clean_exit_state: string;
+  pending_revoke_locked: boolean;
+}
+
+export interface DesktopApiFetchRequest {
+  method: string;
+  path: string;
+  headers: Record<string, string>;
+  body?: string | null;
+  body_base64?: string | null;
+  timeout_ms?: number;
+}
+
+export interface DesktopApiFetchResponse {
+  status: number;
+  status_text: string;
+  headers: Record<string, string>;
+  body_base64: string;
+}
+
+export interface DesktopApiSseOpenRequest {
+  method: 'GET' | 'POST';
+  path: string;
+  headers: Record<string, string>;
+  body?: string | null;
+  body_base64?: string | null;
+}
+
+export interface DesktopApiSseOpenResponse {
+  stream_id: string;
+  status: number;
+  headers: Record<string, string>;
+}
+
+export interface DesktopApiSseCloseReceipt {
+  stream_id: string;
+  closed: boolean;
+  already_closed: boolean;
+}
+
+export type DesktopSseChannelEvent =
+  | { kind: 'chunk'; stream_id: string; data_base64: string }
+  | { kind: 'end'; stream_id: string; reason: string }
+  | { kind: 'error'; stream_id: string; code: string; message: string };
+
+export interface NativeAuthSheetRequest {
+  issuerFingerprint: string;
+  mode?: 'sign_in' | 'reauth_for_revoke' | 'unlock_check';
+}
+
+export interface NativeAuthSheetReceipt {
+  sheet_state: string;
+  issuer_fingerprint: string;
+  authenticated: boolean;
+  locked: boolean;
+  lock_reason: string | null;
+  credentials_exposed_to_webview: boolean;
+  message: string;
+}
+
+export interface QuickDraftSubmissionRequest {
+  draftClientId: string;
+  bodyText: string;
+  issuerFingerprint?: string | null;
+}
+
+export interface QuickDraftReceipt {
+  draft_client_id: string;
+  accepted: boolean;
+  duplicate: boolean;
+  byte_length: number;
+  sha256: string;
+  tasks_delta: number;
+}
+
+export interface HideWindowReceipt {
+  window: string;
+  hidden: boolean;
 }
 
 export interface HumanConfirmActionInput {
@@ -549,15 +645,42 @@ export async function inspectCapabilities(): Promise<CapabilityAuditReport> {
   return {
     app_identifier: 'com.opcorbit.harness.desktop',
     capability_id: 'opcorbit-minimal-main (browser-preview-fallback)',
+    capability_ids: ['opcorbit-minimal-main', 'opcorbit-quick-capture'],
     caller_window: 'main',
     caller_origin: typeof window !== 'undefined' ? window.location.origin : 'http://127.0.0.1:1420',
-    allowed_windows: ['main'],
+    allowed_windows: ['main', 'quick-capture'],
     allowed_commands: [
       'save_verified_artifact',
       'reopen_and_verify_artifact',
       'inspect_capabilities',
-      'get_plane1_bootstrap',
+      'get_desktop_session_state',
+      'desktop_api_fetch',
+      'desktop_api_sse_open',
+      'desktop_api_sse_close',
       'confirm_human_action',
+      'open_native_auth_sheet',
+    ],
+    window_command_matrix: [
+      {
+        window: 'main',
+        capability_id: 'opcorbit-minimal-main',
+        allowed_commands: [
+          'save_verified_artifact',
+          'reopen_and_verify_artifact',
+          'inspect_capabilities',
+          'get_desktop_session_state',
+          'desktop_api_fetch',
+          'desktop_api_sse_open',
+          'desktop_api_sse_close',
+          'confirm_human_action',
+          'open_native_auth_sheet',
+        ],
+      },
+      {
+        window: 'quick-capture',
+        capability_id: 'opcorbit-quick-capture',
+        allowed_commands: ['submit_quick_draft', 'hide_quick_capture'],
+      },
     ],
     blocked_capabilities: [
       {
@@ -611,75 +734,106 @@ const ALLOWED_BOOTSTRAP_EXECUTION_MODES = new Set([
   'n1x_vllm',
 ]);
 
-function validateNativeBootstrapPayload(raw: unknown): Plane1BootstrapPayload {
+const FORBIDDEN_SESSION_VIEW_SECRET_KEYS = [
+  'session_token',
+  'sessionToken',
+  'human_confirm_hmac_secret',
+  'humanConfirmHmacSecret',
+  'human_confirm_token',
+  'humanConfirmToken',
+  'cookie',
+  'authorization',
+  'bearer_assertion',
+  'proxy_handle',
+  'proxyHandle',
+] as const;
+
+const FORBIDDEN_IPC_REQUEST_HEADERS = new Set([
+  'authorization',
+  'cookie',
+  'proxy-authorization',
+  'x-opcorbit-session-token',
+]);
+
+function encodeBytesToBase64(bytes: Uint8Array): string {
+  if (bytes.byteLength === 0) return '';
+  let binary = '';
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.byteLength; i += chunkSize) {
+    const slice = bytes.subarray(i, Math.min(i + chunkSize, bytes.byteLength));
+    binary += String.fromCharCode(...slice);
+  }
+  return globalThis.btoa(binary);
+}
+
+function decodeBase64ToBytes(b64: string): Uint8Array {
+  const clean = b64.trim();
+  if (!clean) return new Uint8Array(0);
+  const binary = globalThis.atob(clean);
+  const out = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) {
+    out[i] = binary.charCodeAt(i);
+  }
+  return out;
+}
+
+function validateSanitizedSessionView(raw: unknown): SanitizedSessionView {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     throw {
-      code: 'INVALID_BOOTSTRAP_PAYLOAD',
-      message: 'Native get_plane1_bootstrap returned an empty or non-object payload',
+      code: 'INVALID_SESSION_VIEW',
+      message: 'Native get_desktop_session_state returned an empty or non-object payload',
     } satisfies SecurityCommandError;
   }
   const rec = raw as Record<string, unknown>;
-  if (
-    'human_confirm_hmac_secret' in rec ||
-    'human_confirm_token' in rec ||
-    'humanConfirmHmacSecret' in rec
-  ) {
-    throw {
-      code: 'BOOTSTRAP_SECRET_LEAK_BLOCKED',
-      message:
-        'Native get_plane1_bootstrap payload unexpectedly contained human confirmation secret material',
-    } satisfies SecurityCommandError;
+  for (const forbidden of FORBIDDEN_SESSION_VIEW_SECRET_KEYS) {
+    if (forbidden in rec && rec[forbidden] !== undefined) {
+      throw {
+        code: 'CREDENTIAL_LEAK_BLOCKED',
+        message: `C3 violation: get_desktop_session_state unexpectedly contained secret field '${forbidden}'`,
+      } satisfies SecurityCommandError;
+    }
   }
 
-  const rawApiBase = typeof rec.api_base_url === 'string' ? rec.api_base_url : '';
-  const urlCheck = validateBackendUrl(rawApiBase);
-  if (!urlCheck.ok) {
-    throw {
-      code: 'INVALID_RUNTIME_ORIGIN',
-      message: urlCheck.reason,
-    } satisfies SecurityCommandError;
-  }
-
-  const sessionToken =
-    typeof rec.session_token === 'string' ? rec.session_token.trim() : '';
-  if (sessionToken.length === 0) {
-    throw {
-      code: 'INVALID_BOOTSTRAP_PAYLOAD',
-      message: 'Native get_plane1_bootstrap returned an empty session_token',
-    } satisfies SecurityCommandError;
+  let normalizedApiBase: string | null = null;
+  if (typeof rec.api_base_url === 'string' && rec.api_base_url.trim().length > 0) {
+    const urlCheck = validateBackendUrl(rec.api_base_url);
+    if (!urlCheck.ok) {
+      throw {
+        code: 'INVALID_RUNTIME_ORIGIN',
+        message: urlCheck.reason,
+      } satisfies SecurityCommandError;
+    }
+    normalizedApiBase = urlCheck.normalized;
   }
 
   const executionMode =
     typeof rec.execution_mode === 'string' ? rec.execution_mode.trim() : '';
   if (!ALLOWED_BOOTSTRAP_EXECUTION_MODES.has(executionMode)) {
     throw {
-      code: 'INVALID_BOOTSTRAP_PAYLOAD',
-      message: `Native get_plane1_bootstrap returned unsupported execution_mode '${executionMode}'`,
+      code: 'INVALID_SESSION_VIEW',
+      message: `Native get_desktop_session_state returned unsupported execution_mode '${executionMode}'`,
     } satisfies SecurityCommandError;
   }
 
-  const rawBrowserTarget =
-    typeof rec.browser_target_url === 'string' ? rec.browser_target_url.trim() : '';
-  if (rawBrowserTarget.length === 0) {
-    throw {
-      code: 'INVALID_BOOTSTRAP_PAYLOAD',
-      message: 'Native get_plane1_bootstrap returned an empty browser_target_url',
-    } satisfies SecurityCommandError;
-  }
-  let browserTargetOrigin = '';
-  try {
-    browserTargetOrigin = new URL(rawBrowserTarget).origin;
-  } catch {
-    throw {
-      code: 'INVALID_BOOTSTRAP_PAYLOAD',
-      message: 'Native get_plane1_bootstrap returned an invalid browser_target_url',
-    } satisfies SecurityCommandError;
-  }
-  if (browserTargetOrigin !== urlCheck.normalized) {
-    throw {
-      code: 'INVALID_BOOTSTRAP_PAYLOAD',
-      message: `Native browser_target_url origin '${browserTargetOrigin}' does not match loopback runtime '${urlCheck.normalized}'`,
-    } satisfies SecurityCommandError;
+  let browserTargetUrl: string | null = null;
+  if (typeof rec.browser_target_url === 'string' && rec.browser_target_url.trim().length > 0) {
+    const rawTarget = rec.browser_target_url.trim();
+    let parsedOrigin = '';
+    try {
+      parsedOrigin = new URL(rawTarget).origin;
+    } catch {
+      throw {
+        code: 'INVALID_SESSION_VIEW',
+        message: 'Native get_desktop_session_state returned an invalid browser_target_url',
+      } satisfies SecurityCommandError;
+    }
+    if (normalizedApiBase && parsedOrigin !== normalizedApiBase) {
+      throw {
+        code: 'INVALID_SESSION_VIEW',
+        message: `Native browser_target_url origin '${parsedOrigin}' does not match loopback runtime '${normalizedApiBase}'`,
+      } satisfies SecurityCommandError;
+    }
+    browserTargetUrl = rawTarget;
   }
 
   const allowedOrigins = Array.isArray(rec.allowed_origins)
@@ -691,13 +845,423 @@ function validateNativeBootstrapPayload(raw: unknown): Plane1BootstrapPayload {
       : null;
 
   return {
-    api_base_url: urlCheck.normalized,
-    session_token: sessionToken,
+    connected: rec.connected === true,
+    authenticated: rec.authenticated === true,
+    locked: rec.locked === true,
+    lock_reason: typeof rec.lock_reason === 'string' ? rec.lock_reason : null,
+    issuer_fingerprint:
+      typeof rec.issuer_fingerprint === 'string' ? rec.issuer_fingerprint : null,
+    principal_summary:
+      typeof rec.principal_summary === 'string' ? rec.principal_summary : null,
     execution_mode: executionMode,
-    browser_target_url: rawBrowserTarget,
+    transport_mode:
+      typeof rec.transport_mode === 'string' && rec.transport_mode.trim().length > 0
+        ? rec.transport_mode.trim()
+        : 'tauri_ipc_zero_credential',
+    api_base_url: normalizedApiBase,
+    browser_target_url: browserTargetUrl,
     runtime_pid: runtimePid,
     allowed_origins: allowedOrigins,
+    clean_exit_state:
+      typeof rec.clean_exit_state === 'string' ? rec.clean_exit_state : 'missing',
+    pending_revoke_locked: rec.pending_revoke_locked === true,
   };
+}
+
+/**
+ * Fetches C3 sanitized desktop session state (`get_desktop_session_state`).
+ * Strictly NEVER exposes plaintext `session_token`, Cookie secret, or loopback proxy handle.
+ */
+export async function getDesktopSessionState(): Promise<SanitizedSessionView> {
+  if (isTauriRuntime()) {
+    const raw = await invoke<unknown>('get_desktop_session_state');
+    return validateSanitizedSessionView(raw);
+  }
+
+  if (typeof window !== 'undefined') {
+    const w = window as unknown as DesktopPreviewWindowBridges;
+    const cfg = w.__OPCORBIT_PLANE1_BOOTSTRAP_CONFIG__;
+    if (cfg?.apiBaseUrl) {
+      const check = validateBackendUrl(cfg.apiBaseUrl);
+      if (!check.ok) {
+        throw {
+          code: 'INVALID_RUNTIME_ORIGIN',
+          message: check.reason,
+        } satisfies SecurityCommandError;
+      }
+      return {
+        connected: true,
+        authenticated: true,
+        locked: false,
+        lock_reason: null,
+        issuer_fingerprint: null,
+        principal_summary: 'browser-preview-session',
+        execution_mode: cfg.executionMode ?? 'byos_internal_self_use',
+        transport_mode: 'browser_preview_bridge',
+        api_base_url: check.normalized,
+        browser_target_url:
+          cfg.browserTargetUrl ??
+          `${check.normalized}/__local-browser-target?tag=desktop-live`,
+        runtime_pid: null,
+        allowed_origins: [
+          'tauri://localhost',
+          'http://tauri.localhost',
+          'http://127.0.0.1:*',
+          'http://localhost:*',
+        ],
+        clean_exit_state: 'clean',
+        pending_revoke_locked: false,
+      };
+    }
+  }
+
+  throw {
+    code: 'PLANE1_RUNTIME_UNAVAILABLE',
+    message:
+      '未检测到 Tauri 托管的本地 Plane 1 运行时或带外主机桥接（拒绝回退至样例数据）。',
+  } satisfies SecurityCommandError;
+}
+
+export interface DesktopIpcChannelLike<T> {
+  onmessage: ((message: T) => void) | null;
+}
+
+export interface DesktopIpcFetchOptions {
+  invokeImpl?: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
+  createChannelImpl?: () => DesktopIpcChannelLike<DesktopSseChannelEvent>;
+}
+
+function normalizeIpcPathFromFetchInput(input: RequestInfo | URL): string {
+  const raw =
+    typeof input === 'string'
+      ? input
+      : input instanceof URL
+        ? input.toString()
+        : input.url;
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    throw {
+      code: 'INVALID_IPC_PATH',
+      message: 'IPC fetch input URL cannot be empty',
+    } satisfies SecurityCommandError;
+  }
+
+  let relativePath = trimmed;
+  if (/^https?:\/\//i.test(trimmed)) {
+    let parsed: URL;
+    try {
+      parsed = new URL(trimmed);
+    } catch {
+      throw {
+        code: 'INVALID_IPC_PATH',
+        message: `Invalid URL '${trimmed}' passed to desktop IPC fetch`,
+      } satisfies SecurityCommandError;
+    }
+    const originCheck = validateBackendUrl(parsed.origin);
+    if (!originCheck.ok) {
+      throw {
+        code: 'INVALID_IPC_PATH',
+        message: `Desktop IPC fetch rejected non-loopback origin '${parsed.origin}'`,
+      } satisfies SecurityCommandError;
+    }
+    relativePath = `${parsed.pathname}${parsed.search}`;
+  }
+
+  if (
+    !relativePath.startsWith('/') ||
+    relativePath.startsWith('//') ||
+    relativePath.includes('://') ||
+    relativePath.includes('..') ||
+    /[\r\n\0\\]/.test(relativePath)
+  ) {
+    throw {
+      code: 'INVALID_IPC_PATH',
+      message: `Desktop IPC fetch rejected unsafe path '${relativePath}'`,
+    } satisfies SecurityCommandError;
+  }
+  return relativePath;
+}
+
+function sanitizeClientIpcHeaders(
+  input: RequestInfo | URL,
+  init?: RequestInit,
+): Record<string, string> {
+  const merged = new Headers(
+    typeof input === 'object' && !(input instanceof URL) ? input.headers : undefined,
+  );
+  if (init?.headers) {
+    const override = new Headers(init.headers);
+    override.forEach((value, key) => {
+      merged.set(key, value);
+    });
+  }
+  const clean: Record<string, string> = {};
+  merged.forEach((value, key) => {
+    const lower = key.toLowerCase();
+    // C3 zero-credential guarantee: NEVER forward Authorization/Cookie/session tokens from WebView JS!
+    if (FORBIDDEN_IPC_REQUEST_HEADERS.has(lower)) {
+      return;
+    }
+    clean[lower] = value;
+  });
+  return clean;
+}
+
+async function serializeFetchBody(
+  body: BodyInit | null | undefined,
+): Promise<{ body?: string; body_base64?: string }> {
+  if (body == null) return {};
+  if (typeof body === 'string') {
+    return { body };
+  }
+  if (body instanceof URLSearchParams) {
+    return { body: body.toString() };
+  }
+  if (body instanceof Uint8Array) {
+    return { body_base64: encodeBytesToBase64(body) };
+  }
+  if (body instanceof ArrayBuffer) {
+    return { body_base64: encodeBytesToBase64(new Uint8Array(body)) };
+  }
+  if (ArrayBuffer.isView(body)) {
+    return {
+      body_base64: encodeBytesToBase64(
+        new Uint8Array(body.buffer, body.byteOffset, body.byteLength),
+      ),
+    };
+  }
+  if (typeof Blob !== 'undefined' && body instanceof Blob) {
+    const buf = await body.arrayBuffer();
+    return { body_base64: encodeBytesToBase64(new Uint8Array(buf)) };
+  }
+  throw {
+    code: 'UNSUPPORTED_IPC_BODY',
+    message: 'Unsupported request body type for desktop IPC fetch',
+  } satisfies SecurityCommandError;
+}
+
+function createAbortError(): Error {
+  const err = new Error('The desktop IPC request was aborted');
+  err.name = 'AbortError';
+  return err;
+}
+
+/**
+ * C3 Zero-Credential `fetchImpl` adapter for `HttpCockpitAdapter` & Desktop clients (ADR-2 / R2 P1-2):
+ * - REST calls route through `desktop_api_fetch` (supports `.json()`, `.text()`, and binary `.blob()`)
+ * - SSE calls (`Accept: text/event-stream`, both `GET` and `POST` with JSON `body`) route through
+ *   `desktop_api_sse_open` + `tauri::ipc::Channel` -> `ReadableStream` for `response.body.getReader()`,
+ *   binding `init.signal` (`AbortSignal`) and stream cancel to `desktop_api_sse_close`.
+ * - Strictly strips all credential headers in JS; Rust memory injects outbound auth.
+ */
+export function createDesktopIpcFetchImpl(
+  options?: DesktopIpcFetchOptions,
+): typeof fetch {
+  const runInvoke =
+    options?.invokeImpl ??
+    (<T>(cmd: string, args?: Record<string, unknown>) => invoke<T>(cmd, args));
+  const createChannel =
+    options?.createChannelImpl ??
+    (() => new Channel<DesktopSseChannelEvent>() as DesktopIpcChannelLike<DesktopSseChannelEvent>);
+
+  return (async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+    const signal = init?.signal;
+    if (signal?.aborted) {
+      throw createAbortError();
+    }
+
+    const requestObj =
+      typeof input === 'object' && !(input instanceof URL) ? input : null;
+    const method = (init?.method ?? requestObj?.method ?? 'GET').toUpperCase();
+    const path = normalizeIpcPathFromFetchInput(input);
+    const headers = sanitizeClientIpcHeaders(input, init);
+    const serializedBody = await serializeFetchBody(init?.body);
+    const acceptHeader = headers.accept ?? '';
+    const isSse = acceptHeader.toLowerCase().includes('text/event-stream');
+
+    if (isSse) {
+      const sseMethod: 'GET' | 'POST' = method === 'POST' ? 'POST' : 'GET';
+      const channel = createChannel();
+      let streamId: string | null = null;
+      let closedOnRust = false;
+      let streamSettled = false;
+      let streamController: ReadableStreamDefaultController<Uint8Array> | null = null;
+      const earlyQueue: DesktopSseChannelEvent[] = [];
+
+      const closeRustStreamOnce = () => {
+        if (closedOnRust || !streamId) return;
+        closedOnRust = true;
+        const targetStreamId = streamId;
+        void runInvoke<DesktopApiSseCloseReceipt>('desktop_api_sse_close', {
+          stream_id: targetStreamId,
+        }).catch(() => {
+          // Best-effort idempotent cleanup
+        });
+      };
+
+      const dispatchEvent = (event: DesktopSseChannelEvent) => {
+        if (streamSettled) return;
+        if (!streamController) {
+          earlyQueue.push(event);
+          return;
+        }
+        if (event.kind === 'chunk') {
+          const bytes = decodeBase64ToBytes(event.data_base64);
+          if (bytes.byteLength > 0) {
+            streamController.enqueue(bytes);
+          }
+        } else if (event.kind === 'end') {
+          streamSettled = true;
+          try {
+            streamController.close();
+          } catch {
+            // Stream already closed
+          }
+        } else if (event.kind === 'error') {
+          streamSettled = true;
+          try {
+            streamController.error(
+              new Error(`${event.code}: ${event.message}`),
+            );
+          } catch {
+            // Stream already errored/closed
+          }
+        }
+      };
+
+      channel.onmessage = (event) => {
+        dispatchEvent(event);
+      };
+
+      let abortedDuringOpen = false;
+      const onAbort = () => {
+        abortedDuringOpen = true;
+        closeRustStreamOnce();
+        if (!streamSettled && streamController) {
+          streamSettled = true;
+          try {
+            streamController.error(createAbortError());
+          } catch {
+            // ignore
+          }
+        }
+      };
+      signal?.addEventListener('abort', onAbort, { once: true });
+
+      const opened = await runInvoke<DesktopApiSseOpenResponse>('desktop_api_sse_open', {
+        request: {
+          method: sseMethod,
+          path,
+          headers,
+          ...serializedBody,
+        },
+        on_event: channel,
+      });
+
+      streamId = opened.stream_id;
+      if (abortedDuringOpen || signal?.aborted) {
+        signal?.removeEventListener('abort', onAbort);
+        closeRustStreamOnce();
+        throw createAbortError();
+      }
+
+      const bodyStream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          streamController = controller;
+          while (earlyQueue.length > 0 && !streamSettled) {
+            const next = earlyQueue.shift();
+            if (next) dispatchEvent(next);
+          }
+        },
+        cancel() {
+          signal?.removeEventListener('abort', onAbort);
+          streamSettled = true;
+          closeRustStreamOnce();
+        },
+      });
+
+      const responseHeaders = new Headers(opened.headers);
+      return new Response(bodyStream, {
+        status: opened.status,
+        headers: responseHeaders,
+      });
+    }
+
+    const res = await runInvoke<DesktopApiFetchResponse>('desktop_api_fetch', {
+      request: {
+        method,
+        path,
+        headers,
+        ...serializedBody,
+      },
+    });
+    if (signal?.aborted) {
+      throw createAbortError();
+    }
+    const responseHeaders = new Headers(res.headers);
+    const bytes = decodeBase64ToBytes(res.body_base64);
+    const noBodyStatus = res.status === 204 || res.status === 304 || method === 'HEAD';
+    const bodyCopy = new Uint8Array(bytes.byteLength);
+    bodyCopy.set(bytes);
+    return new Response(noBodyStatus ? null : bodyCopy.buffer, {
+      status: res.status,
+      statusText: res.status_text,
+      headers: responseHeaders,
+    });
+  }) as unknown as typeof fetch;
+}
+
+export async function closeDesktopSseStream(
+  streamId: string,
+): Promise<DesktopApiSseCloseReceipt> {
+  if (isTauriRuntime()) {
+    return invoke<DesktopApiSseCloseReceipt>('desktop_api_sse_close', {
+      stream_id: streamId,
+    });
+  }
+  return { stream_id: streamId, closed: true, already_closed: true };
+}
+
+export async function openNativeAuthSheet(
+  input: NativeAuthSheetRequest,
+): Promise<NativeAuthSheetReceipt> {
+  if (isTauriRuntime()) {
+    return invoke<NativeAuthSheetReceipt>('open_native_auth_sheet', {
+      request: {
+        issuer_fingerprint: input.issuerFingerprint,
+        mode: input.mode ?? 'sign_in',
+      },
+    });
+  }
+  throw {
+    code: 'NATIVE_AUTH_SHEET_UNAVAILABLE',
+    message: '原生认证单仅在 Tauri 桌面宿主中可用。',
+  } satisfies SecurityCommandError;
+}
+
+export async function submitQuickDraft(
+  input: QuickDraftSubmissionRequest,
+): Promise<QuickDraftReceipt> {
+  if (isTauriRuntime()) {
+    return invoke<QuickDraftReceipt>('submit_quick_draft', {
+      request: {
+        draft_client_id: input.draftClientId,
+        body_text: input.bodyText,
+        issuer_fingerprint: input.issuerFingerprint ?? null,
+      },
+    });
+  }
+  throw {
+    code: 'QUICK_CAPTURE_UNAVAILABLE',
+    message: '快记草稿命令仅在 Tauri quick-capture 窗口中可用。',
+  } satisfies SecurityCommandError;
+}
+
+export async function hideQuickCapture(): Promise<HideWindowReceipt> {
+  if (isTauriRuntime()) {
+    return invoke<HideWindowReceipt>('hide_quick_capture');
+  }
+  return { window: 'quick-capture', hidden: true };
 }
 
 function validateNativeConfirmReceipt(
@@ -745,53 +1309,6 @@ function validateNativeConfirmReceipt(
     issued_at_ms: issuedAtMs,
     expires_at_ms: expiresAtMs,
   };
-}
-
-/**
- * Fetches out-of-band Plane 1 loopback bootstrap (`api_base_url` + `session_token` ONLY).
- * Strictly NEVER returns `human_confirm_token` and NEVER reads secrets from URL or static HTML.
- */
-export async function getPlane1Bootstrap(): Promise<Plane1BootstrapPayload> {
-  if (isTauriRuntime()) {
-    const raw = await invoke<unknown>('get_plane1_bootstrap');
-    return validateNativeBootstrapPayload(raw);
-  }
-
-  if (typeof window !== 'undefined') {
-    const w = window as unknown as DesktopPreviewWindowBridges;
-    const cfg = w.__OPCORBIT_PLANE1_BOOTSTRAP_CONFIG__;
-    const token = w.__OPCORBIT_PLANE1_HOST_BRIDGE__?.getSessionToken?.()?.trim() ?? '';
-    if (cfg?.apiBaseUrl && token.length > 0) {
-      const check = validateBackendUrl(cfg.apiBaseUrl);
-      if (!check.ok) {
-        throw {
-          code: 'INVALID_RUNTIME_ORIGIN',
-          message: check.reason,
-        } satisfies SecurityCommandError;
-      }
-      return {
-        api_base_url: check.normalized,
-        session_token: token,
-        execution_mode: cfg.executionMode ?? 'byos_internal_self_use',
-        browser_target_url:
-          cfg.browserTargetUrl ??
-          `${check.normalized}/__local-browser-target?tag=desktop-live`,
-        runtime_pid: null,
-        allowed_origins: [
-          'tauri://localhost',
-          'http://tauri.localhost',
-          'http://127.0.0.1:*',
-          'http://localhost:*',
-        ],
-      };
-    }
-  }
-
-  throw {
-    code: 'PLANE1_RUNTIME_UNAVAILABLE',
-    message:
-      '未检测到 Tauri 托管的本地 Plane 1 运行时或带外主机桥接（拒绝回退至样例数据）。',
-  } satisfies SecurityCommandError;
 }
 
 /**

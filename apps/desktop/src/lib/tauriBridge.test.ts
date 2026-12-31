@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   F04_DEFAULT_FILENAME,
   INTERNAL_SELF_USE_NOTICE,
@@ -10,11 +10,14 @@ import {
   CONVERGED_DESKTOP_CSP,
   clearPreviewArtifactVaultForTest,
   computeSha256Hex,
+  createDesktopIpcFetchImpl,
   dropPreviewArtifactBindingForTest,
   reopenAndVerifyArtifact,
   saveVerifiedArtifact,
   tamperPreviewArtifactBytesForTest,
   validateBackendUrl,
+  type DesktopIpcChannelLike,
+  type DesktopSseChannelEvent,
 } from './tauriBridge';
 
 describe('OpcOrbit Desktop F04/F05 bridge & governance guards', () => {
@@ -141,5 +144,169 @@ describe('OpcOrbit Desktop F04/F05 bridge & governance guards', () => {
         }
       }
     }
+    // D0-5 ADR-4 guard: child-src 'none' and frame-src 'none' strictly intact in D0
+    expect(CONVERGED_DESKTOP_CSP).toContain("child-src 'none'");
+    expect(CONVERGED_DESKTOP_CSP).toContain("frame-src 'none'");
+    expect(CONVERGED_DESKTOP_CSP).not.toContain('opcorbit-card:');
+  });
+
+  it('C3 zero-credential IPC fetchImpl strips client auth headers and preserves binary response.blob()', async () => {
+    const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0xfe]);
+    const pngBase64 = Buffer.from(pngBytes).toString('base64');
+
+    const invokeMock = vi.fn(async (cmd: string, args?: Record<string, unknown>) => {
+      expect(cmd).toBe('desktop_api_fetch');
+      const req = args?.request as {
+        method: string;
+        path: string;
+        headers: Record<string, string>;
+      };
+      expect(req.method).toBe('GET');
+      expect(req.path).toBe('/api/plane1/browser-ops/sess1/screenshot?v=2');
+      // C3 guarantee: zero plaintext credentials or handles ever cross IPC from JS
+      expect(req.headers.authorization).toBeUndefined();
+      expect(req.headers.cookie).toBeUndefined();
+      expect(req.headers['x-opcorbit-session-token']).toBeUndefined();
+      expect(req.headers.accept).toBe('image/png');
+      return {
+        status: 200,
+        status_text: 'OK',
+        headers: { 'content-type': 'image/png' },
+        body_base64: pngBase64,
+      };
+    });
+
+    const ipcFetch = createDesktopIpcFetchImpl({
+      invokeImpl: invokeMock as unknown as <T>(
+        cmd: string,
+        args?: Record<string, unknown>,
+      ) => Promise<T>,
+    });
+
+    const response = await ipcFetch(
+      'http://127.0.0.1:49152/api/plane1/browser-ops/sess1/screenshot?v=2',
+      {
+        method: 'GET',
+        headers: {
+          Accept: 'image/png',
+          Authorization: 'Bearer FORGED_JS_TOKEN',
+          Cookie: 'opcorbit_session=FORGED',
+          'x-opcorbit-session-token': 'FORGED_TOK',
+        },
+      },
+    );
+
+    expect(response.status).toBe(200);
+    const blob = await response.blob();
+    expect(blob.type).toBe('image/png');
+    const actualBytes = new Uint8Array(await blob.arrayBuffer());
+    expect(Array.from(actualBytes)).toEqual(Array.from(pngBytes));
+
+    // Rejects non-loopback external URLs and path traversal fail-closed before invoke
+    await expect(ipcFetch('https://evil.example.com/api/plane1/health')).rejects.toMatchObject({
+      code: 'INVALID_IPC_PATH',
+    });
+    await expect(ipcFetch('/api/plane1/../../etc/passwd')).rejects.toMatchObject({
+      code: 'INVALID_IPC_PATH',
+    });
+    expect(invokeMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('R2 P1-2 IPC fetchImpl streams POST SSE with JSON body via Channel into response.body.getReader() and triggers desktop_api_sse_close on AbortSignal', async () => {
+    const channels: Array<DesktopIpcChannelLike<DesktopSseChannelEvent>> = [];
+    const closedStreamIds: string[] = [];
+
+    const invokeMock = vi.fn(async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === 'desktop_api_sse_open') {
+        const req = args?.request as {
+          method: string;
+          path: string;
+          headers: Record<string, string>;
+          body?: string;
+        };
+        const ch = args?.on_event as DesktopIpcChannelLike<DesktopSseChannelEvent>;
+        expect(req.method).toBe('POST');
+        expect(req.path).toBe('/api/plane1/turns');
+        expect(req.body).toBe(JSON.stringify({ botId: 'bot_cos', prompt: 'hello sse' }));
+        expect(req.headers.authorization).toBeUndefined();
+        expect(req.headers['x-opcorbit-session-token']).toBeUndefined();
+
+        // Push initial chunk immediately to prove early buffering + streaming read
+        queueMicrotask(() => {
+          ch.onmessage?.({
+            kind: 'chunk',
+            stream_id: 'sse_post_turn_001',
+            data_base64: Buffer.from('event: delta\ndata: {"token":"hi"}\n\n', 'utf8').toString(
+              'base64',
+            ),
+          });
+        });
+
+        return {
+          stream_id: 'sse_post_turn_001',
+          status: 200,
+          headers: { 'content-type': 'text/event-stream; charset=utf-8' },
+        };
+      }
+      if (cmd === 'desktop_api_sse_close') {
+        closedStreamIds.push(String(args?.stream_id));
+        return {
+          stream_id: String(args?.stream_id),
+          closed: true,
+          already_closed: false,
+        };
+      }
+      throw new Error(`Unexpected IPC command: ${cmd}`);
+    });
+
+    const ipcFetch = createDesktopIpcFetchImpl({
+      invokeImpl: invokeMock as unknown as <T>(
+        cmd: string,
+        args?: Record<string, unknown>,
+      ) => Promise<T>,
+      createChannelImpl: () => {
+        const ch: DesktopIpcChannelLike<DesktopSseChannelEvent> = { onmessage: null };
+        channels.push(ch);
+        return ch;
+      },
+    });
+
+    const abortController = new AbortController();
+    const res = await ipcFetch('/api/plane1/turns', {
+      method: 'POST',
+      headers: {
+        Accept: 'text/event-stream',
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer MUST_BE_STRIPPED',
+      },
+      body: JSON.stringify({ botId: 'bot_cos', prompt: 'hello sse' }),
+      signal: abortController.signal,
+    });
+
+    expect(res.status).toBe(200);
+    expect(res.headers.get('content-type')).toContain('text/event-stream');
+    const reader = res.body!.getReader();
+    const first = await reader.read();
+    expect(first.done).toBe(false);
+    expect(new TextDecoder().decode(first.value)).toBe('event: delta\ndata: {"token":"hi"}\n\n');
+
+    // Push second chunk and verify streaming continuity
+    channels[0]!.onmessage?.({
+      kind: 'chunk',
+      stream_id: 'sse_post_turn_001',
+      data_base64: Buffer.from('event: delta\ndata: {"token":" world"}\n\n', 'utf8').toString(
+        'base64',
+      ),
+    });
+    const second = await reader.read();
+    expect(second.done).toBe(false);
+    expect(new TextDecoder().decode(second.value)).toBe(
+      'event: delta\ndata: {"token":" world"}\n\n',
+    );
+
+    // AbortSignal MUST invoke desktop_api_sse_close with exact stream_id (once!)
+    abortController.abort();
+    await expect(reader.read()).rejects.toThrow(/aborted/i);
+    expect(closedStreamIds).toEqual(['sse_post_turn_001']);
   });
 });
