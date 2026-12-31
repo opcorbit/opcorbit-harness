@@ -800,38 +800,24 @@ impl DesktopSessionCoordinator {
         let actor = bundle.actor_id.clone();
         let control_epoch = bundle.control_epoch.max(1);
 
-        // R1 Grok P1-01 + Bugbot #5110604752/#5110604762: Hold `exit_persistence_gate` ONLY across
-        // millisecond disk/Keychain persistence & session registration (NEVER across HTTP probes).
+        // R1 Grok P1-01 + Bugbot #5110604752/#5110604762/#5110856942: Hold `_exit_gate` + `self.session`
+        // continuously across admission, `store_credentials_and_mark_dirty`, generation advance, and
+        // `startup_in_progress_generation = None` (strict acyclic order L0->L1->L2->L3a/L3b->L4;
+        // released BEFORE any HTTP probe in `finish_session_handshake`).
         let effective_gen = {
             let _exit_gate = self.exit_persistence_gate.lock().map_err(|_| {
                 SecurityError::new("SESSION_LOCK_POISONED", "Exit persistence gate poisoned")
             })?;
-
-            let (proposed_gen, gen_before_store) = {
-                let guard = self.session.lock().map_err(|_| {
-                    SecurityError::new("SESSION_LOCK_POISONED", "Desktop session state mutex poisoned")
-                })?;
-                Self::ensure_sign_in_admitted(&guard)?;
-                (guard.session_generation.saturating_add(1).max(1), guard.session_generation)
-            };
-
+            let mut guard = self.session.lock().map_err(|_| {
+                SecurityError::new("SESSION_LOCK_POISONED", "Desktop session state mutex poisoned")
+            })?;
+            Self::ensure_sign_in_admitted(&guard)?;
+            let proposed_gen = guard.session_generation.saturating_add(1).max(1);
             let dirty_marker = self
                 .auth_store
                 .store_credentials_and_mark_dirty(bundle, proposed_gen, now_ms)?;
             let effective_gen = dirty_marker.session_generation;
 
-            let mut guard = self.session.lock().map_err(|_| {
-                SecurityError::new("SESSION_LOCK_POISONED", "Desktop session state mutex poisoned")
-            })?;
-            Self::ensure_sign_in_admitted(&guard)?;
-            if guard.session_generation != gen_before_store
-                || !matches!(self.auth_store.inspect_pending_revoke_lock(&fp), Ok(None))
-            {
-                return Err(SecurityError::new(
-                    "PENDING_REVOKE_LOCK_ACTIVE",
-                    "Session changed or revoke lock appeared during sign-in persistence",
-                ));
-            }
             let prior_authenticated_identity = if guard.authenticated && !guard.locked {
                 match (
                     guard.active_issuer_fingerprint.clone(),
@@ -4799,5 +4785,187 @@ mod tests {
 
         stop.store(true, Ordering::SeqCst);
         srv.join().expect("join srv r1_grok");
+    }
+
+    #[test]
+    fn test_r2_bugbot_5110856942_concurrent_signin_supersedes_in_flight_auto_auth_with_consistent_identity()
+    {
+        let tmp = TempDir::new().expect("tempdir");
+        let data_dir = tmp.path().join("plane1-runtime");
+        let ok_resp = {
+            let body = r#"{"ok":true,"executionMode":"byos_internal_self_use"}"#;
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            )
+            .into_bytes()
+        };
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind r2_5110856942");
+        let port = listener.local_addr().expect("addr").port();
+        let (auto_hit_tx, auto_hit_rx) = mpsc::channel::<()>();
+        let (auto_rel_tx, auto_rel_rx) = mpsc::channel::<()>();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_c = Arc::clone(&stop);
+        let ok_c = ok_resp.clone();
+        let srv = thread::spawn(move || {
+            let mut workers = Vec::new();
+            let mut req_idx = 0usize;
+            let mut rel_rx_opt = Some(auto_rel_rx);
+            let _ = listener.set_nonblocking(true);
+            while !stop_c.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let idx = req_idx;
+                        req_idx += 1;
+                        let ok_w = ok_c.clone();
+                        if idx == 1 {
+                            // Req 1: auto-auth Gen 2 probe -> hold on barrier until sign-in B completes!
+                            let hit_tx = auto_hit_tx.clone();
+                            let rel_rx = rel_rx_opt.take().expect("auto_rel_rx");
+                            workers.push(thread::spawn(move || {
+                                let _ = read_http_request_head(&mut stream);
+                                let _ = hit_tx.send(());
+                                let _ = rel_rx.recv_timeout(Duration::from_secs(3));
+                                write_http_and_close(&mut stream, &ok_w);
+                            }));
+                        } else {
+                            workers.push(thread::spawn(move || {
+                                let _ = read_http_request_head(&mut stream);
+                                write_http_and_close(&mut stream, &ok_w);
+                            }));
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+            for w in workers {
+                let _ = w.join();
+            }
+        });
+
+        let coord = Arc::new(DesktopSessionCoordinator::new(
+            tmp.path().join("auth-r2-5110856942"),
+        ));
+        let default_fp =
+            compute_issuer_fingerprint("http://127.0.0.1:3000", "desktop-default-local");
+        coord
+            .runtime()
+            .ensure_external_started(
+                &format!("http://127.0.0.1:{}", port),
+                "p1tok_r2_5110856942_000000000000000",
+                Some("p1hcsec_r2_5110856942_111111111111111"),
+            )
+            .expect("attach");
+
+        // Seed Clean(1) + old Keychain bundle A so get_session_state enters auto-auth (Gen 2)
+        coord
+            .auth_store()
+            .keychain()
+            .put_bundle(PartitionedCredentialBundle {
+                issuer_fingerprint: default_fp.clone(),
+                tenant_id: "tenant_old_a".to_string(),
+                actor_id: "actor_old_a".to_string(),
+                principal_summary: "old-a@local".to_string(),
+                bearer_assertion: "bearer_old_a".to_string(),
+                policy_epoch: 1,
+                control_epoch: 1,
+            })
+            .expect("seed old bundle A");
+        coord
+            .auth_store()
+            .mark_session_active_dirty(&default_fp, 1, 100)
+            .expect("dirty 1");
+        coord
+            .auth_store()
+            .mark_clean_exit(&default_fp, 1, 200)
+            .expect("clean 1");
+
+        // Start in-flight auto-auth (Gen 2, old credentials A) and wait until it hits probe barrier
+        let c_auto = Arc::clone(&coord);
+        let d_auto = data_dir.clone();
+        let t_auto = thread::spawn(move || c_auto.get_session_state(&d_auto));
+        auto_hit_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("auto-auth probe hit barrier");
+        {
+            let g = coord.session.lock().expect("lock");
+            assert_eq!(g.startup_in_progress_generation, Some(2));
+            assert_eq!(g.active_tenant_id.as_deref(), Some("tenant_old_a"));
+            assert_eq!(g.active_actor_id.as_deref(), Some("actor_old_a"));
+        }
+
+        // Concurrently execute complete_native_sign_in with new credentials B while auto-auth is in flight!
+        let view_b = coord
+            .complete_native_sign_in(
+                PartitionedCredentialBundle {
+                    issuer_fingerprint: default_fp.clone(),
+                    tenant_id: "tenant_new_b".to_string(),
+                    actor_id: "actor_new_b".to_string(),
+                    principal_summary: "new-b@local".to_string(),
+                    bearer_assertion: "bearer_new_b".to_string(),
+                    policy_epoch: 3,
+                    control_epoch: 5,
+                },
+                &data_dir,
+            )
+            .expect("Bugbot #5110856942: concurrent sign-in B must atomically supersede auto-auth A");
+        assert!(view_b.authenticated && !view_b.locked);
+        assert!(view_b.session_generation >= 3);
+        assert_eq!(view_b.principal_summary.as_deref(), Some("new-b@local"));
+        {
+            let g = coord.session.lock().expect("lock");
+            assert_eq!(g.startup_in_progress_generation, None);
+            assert!(g.sign_in_in_progress.is_none());
+            assert!(g.authenticated && !g.locked);
+            assert_eq!(g.active_tenant_id.as_deref(), Some("tenant_new_b"));
+            assert_eq!(g.active_actor_id.as_deref(), Some("actor_new_b"));
+            assert_eq!(g.active_control_epoch, 5);
+        }
+
+        // Release old auto-auth Gen 2 with HTTP 200 -> MUST fail closed and NEVER overwrite B!
+        let _ = auto_rel_tx.send(());
+        let auto_err = t_auto
+            .join()
+            .expect("join superseded auto-auth")
+            .expect_err("superseded auto-auth Gen 2 must not commit over sign-in B");
+        assert_eq!(auto_err.code, "SESSION_REVOKED_OR_LOCKED");
+
+        // Final authoritative session identity & Keychain credentials MUST 100% match new bundle B!
+        {
+            let g = coord.session.lock().expect("lock");
+            assert!(g.authenticated && !g.locked);
+            assert_eq!(g.session_generation, view_b.session_generation);
+            assert_eq!(g.startup_in_progress_generation, None);
+            assert_eq!(g.active_tenant_id.as_deref(), Some("tenant_new_b"));
+            assert_eq!(g.active_actor_id.as_deref(), Some("actor_new_b"));
+            assert_eq!(g.active_control_epoch, 5);
+        }
+        let stored_b = coord
+            .auth_store()
+            .keychain()
+            .get_bundle(&default_fp)
+            .expect("read keychain")
+            .expect("bundle B present");
+        assert_eq!(stored_b.tenant_id, "tenant_new_b");
+        assert_eq!(stored_b.actor_id, "actor_new_b");
+        assert_eq!(stored_b.bearer_assertion, "bearer_new_b");
+
+        let (live_creds, live_gen) = coord
+            .require_authenticated_credentials()
+            .expect("session B credentials live");
+        assert_eq!(live_creds.bearer_assertion.as_deref(), Some("bearer_new_b"));
+        assert_eq!(live_gen, view_b.session_generation);
+
+        let final_view = coord.get_session_state(&data_dir).expect("final session state");
+        assert!(final_view.authenticated && !final_view.locked);
+        assert_eq!(final_view.principal_summary.as_deref(), Some("new-b@local"));
+
+        stop.store(true, Ordering::SeqCst);
+        srv.join().expect("join srv r2_5110856942");
     }
 }
