@@ -1,10 +1,36 @@
 #!/usr/bin/env node
 import fs from 'node:fs';
 import path from 'node:path';
-import { DEFAULT_FORBIDDEN_RULES } from '../isolation/rules.js';
-import { PlaneIsolationVerifier, type PlaneIsolationOptions } from '../isolation/verifier.js';
+import {
+  DEFAULT_FORBIDDEN_RULES,
+  DIRECTION1_FORBIDDEN_SYMLINK_TARGETS,
+  DIRECTION2_FORBIDDEN_SYMLINK_TARGETS,
+  DIRECTION3_FORBIDDEN_SYMLINK_TARGETS,
+  NON_DESKTOP_BOUNDARY_RULES,
+  PLANE1_REVERSE_IMPORT_RULES,
+  checkPackagesDirectoryNaming,
+  checkSymlinkBoundaryEscapes,
+  type BoundaryStructuralViolation,
+  type ForbiddenImportRule,
+} from '../isolation/rules.js';
+import {
+  PlaneIsolationVerifier,
+  type PlaneIsolationOptions,
+  type PlaneIsolationViolation,
+} from '../isolation/verifier.js';
 
-export type IsolationCliProfile = 'commercial-strict' | 'wave1-packages';
+export type IsolationCliProfile =
+  | 'commercial-strict'
+  | 'wave1-packages'
+  | 'plane1-reverse'
+  | 'non-desktop';
+
+const VALID_PROFILES: ReadonlySet<IsolationCliProfile> = new Set([
+  'commercial-strict',
+  'wave1-packages',
+  'plane1-reverse',
+  'non-desktop',
+]);
 
 export interface CliResult {
   exitCode: number;
@@ -18,14 +44,43 @@ function printUsage(): string {
     '',
     'Options:',
     '  --root <dir>           Root directory for path normalization (default: cwd)',
-    '  --scan <dir>           Plane 2 directory to scan recursively (repeatable)',
-    '  --entry <file>         Plane 2 entrypoint file for transitive import tracing (repeatable)',
+    '  --scan <dir>           Directory to scan recursively (repeatable)',
+    '  --entry <file>         Entrypoint file for transitive import tracing (repeatable)',
     '  --package-json <file>  Additional package.json to scan (repeatable)',
     '  --tsconfig <file>      Explicit tsconfig.json path for paths/baseUrl resolution',
-    '  --profile <name>       Rule profile: commercial-strict (default) | wave1-packages',
+    '  --profile <name>       Rule profile: commercial-strict (default) | wave1-packages | plane1-reverse | non-desktop',
     '  --json                 Emit structured JSON report',
     '  --help                 Show this help text',
   ].join('\n');
+}
+
+function selectRulesForProfile(
+  profile: IsolationCliProfile,
+): readonly ForbiddenImportRule[] {
+  switch (profile) {
+    case 'commercial-strict':
+      return DEFAULT_FORBIDDEN_RULES;
+    case 'wave1-packages':
+      return DEFAULT_FORBIDDEN_RULES.filter((r) => r.id !== 'R4-01-BYOS-DRIVER');
+    case 'plane1-reverse':
+      return PLANE1_REVERSE_IMPORT_RULES;
+    case 'non-desktop':
+      return NON_DESKTOP_BOUNDARY_RULES;
+  }
+}
+
+function toPlaneViolation(v: BoundaryStructuralViolation): PlaneIsolationViolation {
+  return {
+    file: v.file,
+    line: v.line,
+    column: v.column,
+    specifier: v.specifier,
+    kind: 'reference',
+    ruleId: v.ruleId,
+    category: v.category,
+    reason: v.reason,
+    formatted: v.formatted,
+  };
 }
 
 export function runVerifyPlaneIsolationCli(argv: readonly string[]): CliResult {
@@ -65,14 +120,14 @@ export function runVerifyPlaneIsolationCli(argv: readonly string[]): CliResult {
       else if (arg === '--package-json') packageJsonPaths.push(next);
       else if (arg === '--tsconfig') tsconfigPath = next;
       else if (arg === '--profile') {
-        if (next !== 'commercial-strict' && next !== 'wave1-packages') {
+        if (!VALID_PROFILES.has(next as IsolationCliProfile)) {
           return {
             exitCode: 2,
             stdout: '',
-            stderr: `[R4-01] Unknown profile "${next}" (expected commercial-strict or wave1-packages)\n`,
+            stderr: `[R4-01] Unknown profile "${next}" (expected commercial-strict, wave1-packages, plane1-reverse, or non-desktop)\n`,
           };
         }
-        profile = next;
+        profile = next as IsolationCliProfile;
       }
       continue;
     }
@@ -119,11 +174,7 @@ export function runVerifyPlaneIsolationCli(argv: readonly string[]): CliResult {
     }
   }
 
-  const rules =
-    profile === 'wave1-packages'
-      ? DEFAULT_FORBIDDEN_RULES.filter((r) => r.id !== 'R4-01-BYOS-DRIVER')
-      : DEFAULT_FORBIDDEN_RULES;
-
+  const rules = selectRulesForProfile(profile);
   const options: PlaneIsolationOptions = {
     rootDir,
     scanDirs,
@@ -131,11 +182,54 @@ export function runVerifyPlaneIsolationCli(argv: readonly string[]): CliResult {
     packageJsonPaths,
     ...(tsconfigPath ? { tsconfigPath } : {}),
     rules,
-    followTransitive: true,
+    followTransitive: profile === 'commercial-strict' || profile === 'wave1-packages',
   };
 
   const verifier = new PlaneIsolationVerifier();
   const report = verifier.verify(options);
+
+  // Structural directory & bidirectional symlink boundary guards
+  const structuralViolations: BoundaryStructuralViolation[] = [];
+  if (profile === 'commercial-strict' || profile === 'wave1-packages') {
+    structuralViolations.push(...checkPackagesDirectoryNaming(rootDir));
+    structuralViolations.push(
+      ...checkSymlinkBoundaryEscapes(
+        rootDir,
+        scanDirs,
+        DIRECTION1_FORBIDDEN_SYMLINK_TARGETS,
+        'R4-01-DIR1-SYMLINK-ESCAPE',
+        'R4-01 Direction 1 symlink boundary violation',
+      ),
+    );
+  } else if (profile === 'plane1-reverse') {
+    structuralViolations.push(
+      ...checkSymlinkBoundaryEscapes(
+        rootDir,
+        scanDirs,
+        DIRECTION2_FORBIDDEN_SYMLINK_TARGETS,
+        'R4-01-DIR2-SYMLINK-ESCAPE',
+        'R4-01 Direction 2 symlink boundary violation',
+      ),
+    );
+  } else if (profile === 'non-desktop') {
+    structuralViolations.push(
+      ...checkSymlinkBoundaryEscapes(
+        rootDir,
+        scanDirs,
+        DIRECTION3_FORBIDDEN_SYMLINK_TARGETS,
+        'R4-01-DIR3-SYMLINK-ESCAPE',
+        'R4-01 Direction 3 symlink boundary violation',
+      ),
+    );
+  }
+
+  if (structuralViolations.length > 0) {
+    report.violations.push(...structuralViolations.map(toPlaneViolation));
+    report.violations.sort(
+      (a, b) => a.file.localeCompare(b.file) || a.line - b.line || a.column - b.column,
+    );
+    report.passed = false;
+  }
 
   if (jsonMode) {
     return {
@@ -149,7 +243,7 @@ export function runVerifyPlaneIsolationCli(argv: readonly string[]): CliResult {
     return {
       exitCode: 0,
       stdout:
-        `[R4-01 PASS] Plane 2 isolation verified: ` +
+        `[R4-01 PASS] Isolation verified (profile=${profile}): ` +
         `${report.scannedFiles} source file(s), ${report.scannedPackageJsons} package.json(s), ` +
         `${report.checkedSpecifiers} specifier(s), 0 violations.\n`,
       stderr: '',
@@ -157,7 +251,7 @@ export function runVerifyPlaneIsolationCli(argv: readonly string[]): CliResult {
   }
 
   const lines = [
-    `[R4-01 FAIL] Plane 2 isolation violated (${report.violations.length} finding(s)):`,
+    `[R4-01 FAIL] Isolation violated (profile=${profile}, ${report.violations.length} finding(s)):`,
     ...report.violations.map((v) => {
       const chainSuffix = v.importChain ? ` (chain: ${v.importChain.join(' -> ')})` : '';
       return `  - ${v.formatted}${chainSuffix}`;

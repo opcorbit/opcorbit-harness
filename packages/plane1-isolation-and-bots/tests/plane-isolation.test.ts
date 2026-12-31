@@ -372,4 +372,49 @@ describe('R4-01 Plane 1 vs Plane 2 Compile-Time Physical Isolation Gate', () => 
       ),
     ).toBe(true);
   });
+
+  it('R4-01 three-direction CLI enforces packages/plane1-* prefix, plane1-reverse, non-desktop, and bidirectional symlinks', () => {
+    const root = createTempPlane2Tree();
+    fs.mkdirSync(path.join(root, 'packages', 'plane1-ok', 'src'), { recursive: true });
+    fs.mkdirSync(path.join(root, 'packages', 'unauthorized-pkg'), { recursive: true });
+    fs.mkdirSync(path.join(root, 'features', 'ui'), { recursive: true });
+    fs.mkdirSync(path.join(root, 'apps', 'desktop', 'src'), { recursive: true });
+
+    fs.writeFileSync(
+      path.join(root, 'features', 'ui', 'bad-tauri.ts'),
+      "import { invoke } from '@tauri-apps/api/core';\nexport const x = invoke;\n",
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(root, 'packages', 'plane1-ok', 'src', 'bad-rev.ts'),
+      "import { x } from '../../../features/ui/bad-tauri';\nexport const y = x;\n",
+      'utf8',
+    );
+
+    const dir1 = runVerifyPlaneIsolationCli(['--root', root, '--profile', 'wave1-packages', '--scan', 'plane2']);
+    expect(dir1.exitCode).toBe(1);
+    expect(dir1.stderr).toContain('R4-01-DIR1-PACKAGES-PREFIX');
+
+    const dir2 = runVerifyPlaneIsolationCli([
+      '--root',
+      root,
+      '--profile',
+      'plane1-reverse',
+      '--scan',
+      'packages/plane1-ok/src',
+    ]);
+    expect(dir2.exitCode).toBe(1);
+    expect(dir2.stderr).toContain('R4-01-DIR2-PLANE1-NO-APP-FEATURES-APPS');
+
+    const dir3 = runVerifyPlaneIsolationCli([
+      '--root',
+      root,
+      '--profile',
+      'non-desktop',
+      '--scan',
+      'features',
+    ]);
+    expect(dir3.exitCode).toBe(1);
+    expect(dir3.stderr).toContain('R4-01-DIR3-NO-TAURI-OR-DESKTOP');
+  });
 });

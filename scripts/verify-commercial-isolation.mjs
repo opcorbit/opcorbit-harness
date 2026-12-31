@@ -47,15 +47,15 @@ function runStep(label, bin, args, extraEnv = {}) {
 }
 
 // 1. Commercial-only TypeScript compilation
-runStep('1/5 tsc -p tsconfig.commercial.json --noEmit', TSC_BIN, [
+runStep('1/7 tsc -p tsconfig.commercial.json --noEmit', TSC_BIN, [
   '-p',
   'tsconfig.commercial.json',
   '--noEmit',
 ]);
 
-// 2. R4-01 commercial-strict scan on Plane 2 commercial targets + root package.json
+// 2. R4-01 Direction 1 (commercial-strict + packages/plane1-* naming + symlink guard)
 runStep(
-  '2/5 R4-01 --profile commercial-strict (--tsconfig tsconfig.commercial.json)',
+  '2/7 R4-01 Direction 1 --profile commercial-strict (--tsconfig tsconfig.commercial.json)',
   TSX_BIN,
   [
     R4_CLI,
@@ -78,8 +78,8 @@ runStep(
   ],
 );
 
-// 3. R4-01 wave1-packages scan across all Plane 2 commercial directories + root package.json
-runStep('3/5 R4-01 --profile wave1-packages (--tsconfig tsconfig.json)', TSX_BIN, [
+// 3. R4-01 Direction 1 (wave1-packages + packages/plane1-* naming + symlink guard)
+runStep('3/7 R4-01 Direction 1 --profile wave1-packages (--tsconfig tsconfig.json)', TSX_BIN, [
   R4_CLI,
   '--root',
   REPO_ROOT,
@@ -107,9 +107,74 @@ runStep('3/5 R4-01 --profile wave1-packages (--tsconfig tsconfig.json)', TSX_BIN
   'package.json',
 ]);
 
-// 4. Programmatic Next 16 production build-input isolation verification (P1-05 + P2-N1)
+// 4. R4-01 Direction 2: packages/plane1-* must NEVER reverse-import app/**, features/**, or apps/** (plus bidirectional symlinks)
+const packagesDir = path.join(REPO_ROOT, 'packages');
+const plane1ScanArgs = [];
+const plane1PkgJsonArgs = [];
+if (fs.existsSync(packagesDir)) {
+  for (const entry of fs.readdirSync(packagesDir, { withFileTypes: true })) {
+    if (!entry.isDirectory() || !entry.name.startsWith('plane1-')) continue;
+    const pkgBase = path.join('packages', entry.name);
+    for (const sub of ['src', 'scripts']) {
+      if (fs.existsSync(path.join(REPO_ROOT, pkgBase, sub))) {
+        plane1ScanArgs.push('--scan', path.join(pkgBase, sub));
+      }
+    }
+    if (fs.existsSync(path.join(REPO_ROOT, pkgBase, 'package.json'))) {
+      plane1PkgJsonArgs.push('--package-json', path.join(pkgBase, 'package.json'));
+    }
+  }
+}
+if (plane1ScanArgs.length > 0) {
+  runStep(
+    '4/7 R4-01 Direction 2 --profile plane1-reverse (packages/plane1-* -/-> app, features, apps)',
+    TSX_BIN,
+    [
+      R4_CLI,
+      '--root',
+      REPO_ROOT,
+      '--tsconfig',
+      'tsconfig.json',
+      '--profile',
+      'plane1-reverse',
+      ...plane1ScanArgs,
+      ...plane1PkgJsonArgs,
+    ],
+  );
+}
+
+// 5. R4-01 Direction 3: non-apps/desktop/** must NEVER import @tauri-apps/* or apps/desktop/** (plus bidirectional symlinks)
+runStep(
+  '5/7 R4-01 Direction 3 --profile non-desktop (non-apps/desktop -/-> @tauri-apps/*, apps/desktop/**)',
+  TSX_BIN,
+  [
+    R4_CLI,
+    '--root',
+    REPO_ROOT,
+    '--tsconfig',
+    'tsconfig.json',
+    '--profile',
+    'non-desktop',
+    '--scan',
+    'app',
+    '--scan',
+    'features',
+    '--scan',
+    'src',
+    '--scan',
+    'contracts',
+    '--scan',
+    'apps/mobile',
+    ...plane1ScanArgs,
+    '--package-json',
+    'package.json',
+    ...plane1PkgJsonArgs,
+  ],
+);
+
+// 6. Programmatic Next 16 production build-input isolation verification (P1-05 + P2-N1)
 console.log(
-  '[verify:commercial-isolation] 4/5 Programmatic Next 16 loadConfig / loadJsConfig / findPageFile isolation check (root + alternate cwd)',
+  '[verify:commercial-isolation] 6/7 Programmatic Next 16 loadConfig / loadJsConfig / findPageFile isolation check (root + alternate cwd)',
 );
 const nextProbeScript = `
 const fs = require('node:fs');
@@ -193,9 +258,9 @@ execFileSync(process.execPath, ['-e', nextProbeScript, REPO_ROOT, 'default'], {
   env: defaultEnv,
 });
 
-// 5. Runtime defense-in-depth hard-404 execution check (+ commercial manifest check if present)
+// 7. Runtime defense-in-depth hard-404 execution check (+ commercial manifest check if present)
 console.log(
-  '[verify:commercial-isolation] 5/5 Executing runtime hard-404 guard under OPCORBIT_BUILD_PROFILE=commercial',
+  '[verify:commercial-isolation] 7/7 Executing runtime hard-404 guard under OPCORBIT_BUILD_PROFILE=commercial',
 );
 const runtime404Script = `
 import { NextRequest } from 'next/server';

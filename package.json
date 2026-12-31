@@ -18,6 +18,8 @@
     "typecheck": "tsc --noEmit",
     "typecheck:commercial": "tsc -p tsconfig.commercial.json --noEmit",
     "verify:commercial-isolation": "node scripts/verify-commercial-isolation.mjs",
+    "verify:desktop-boundary": "node scripts/verify-desktop-boundary.mjs",
+    "generate:design-tokens": "node scripts/generate-design-tokens.mjs",
     "test": "vitest run",
     "test:contracts": "vitest run tests/contracts",
     "test:time-travel": "node scripts/test-time-travel.mjs",
