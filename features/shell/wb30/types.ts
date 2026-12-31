@@ -102,6 +102,12 @@ export type NavDataSource =
   | 'search-types' | 'search-filters'
   | 'pinned-projects' | 'mine-projects' | 'shared-projects' | 'pinned-apps' | 'app-categories';
 
+export interface WorkbenchByosNoticeCapsule {
+  readonly label: string;
+  readonly fullNotice: string;
+  readonly testId?: string;
+}
+
 export interface WorkbenchNavProps {
   readonly activeSection: NavSection;
   readonly selection?: WorkbenchNavSelection;
@@ -117,6 +123,10 @@ export interface WorkbenchNavProps {
   readonly unavailable?: Readonly<Partial<Record<WorkbenchNavTarget['kind'] | NavSection, string>>>;
   /** Place the host's current limitation next to the relevant tree. */
   readonly notices?: Readonly<Partial<Record<NavSection, string>>>;
+  /** Bottom-left compact BYOS notice capsule (desktop chrome). */
+  readonly byosNoticeCapsule?: WorkbenchByosNoticeCapsule;
+  /** Suppresses "部分接入 · " prefix on missing data sections (desktop chrome). */
+  readonly suppressPartialNotices?: boolean;
   readonly onNavigate: (target: WorkbenchNavTarget) => void;
   readonly onCollapsedChange: (collapsed: boolean) => void;
   readonly onRetry?: (source: NavDataSource) => void;
