@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { scaffoldDefaultBotFleet } from '../src/bots/loader.js';
 import { MemoryTidyUpError, MemoryTidyUpService } from '../src/bots/memory-tidy-up.js';
 import { redactSecrets, scanSecrets } from '../src/bots/secret-redactor.js';
@@ -150,6 +150,114 @@ describe('secret-redactor (Zero-FN + D-01 Zero-FP)', () => {
     expect(Date.now() - t0).toBeLessThan(500);
     expect(res.redactedText).toBe('[REDACTED:PEM_PRIVATE_KEY]');
     expect(scanSecrets(res.redactedText).total).toBe(0);
+  });
+
+  it('closes R1 redactor regressions: U+0130 PEM offset, escaped/mixed quotes, AWS_SECRET_ACCESS_KEY, URL empty-user/@-in-pass/single-token, percent-encoded query keys, bare key exemptions, trailing-dot entropy, and public PEM exemption', () => {
+    const s = buildSyntheticSecrets();
+
+    // Neon F-01 (P0): U+0130 ('İstanbul') expands UTF-16 length under toLowerCase(); must still detect full & truncated PEM
+    const turkishPrefix = 'Note from \u0130stanbul ops center:\n';
+    const fullAfterI = redactSecrets(`${turkishPrefix}${s.rsaPem}\ndone`);
+    expect(fullAfterI.byRule.PEM_PRIVATE_KEY).toBe(1);
+    expect(fullAfterI.redactedText).toContain('[REDACTED:PEM_PRIVATE_KEY]');
+    expect(fullAfterI.redactedText).not.toContain('MIIEpAIBAAKCAQEA');
+    expect(scanSecrets(fullAfterI.redactedText).total).toBe(0);
+
+    const truncAfterI = redactSecrets(`${turkishPrefix}${s.rawTruncatedPem}`);
+    expect(truncAfterI.byRule.PEM_PRIVATE_KEY).toBe(1);
+    expect(truncAfterI.redactedText).not.toContain('still-secret-tail');
+    expect(scanSecrets(truncAfterI.redactedText).total).toBe(0);
+
+    // Neon F-02 + Bugbot #5: JSON escaped quotes (long & short prefix) remain valid JSON with zero suffix leak; mixed quotes caught
+    const jsonEscLong = `{"password": "${['12345678', '\\"', 'my-corp-db-password'].join('')}"}`;
+    const resEscLong = redactSecrets(jsonEscLong);
+    expect(resEscLong.redactedText).not.toContain('my-corp-db-password');
+    expect(JSON.parse(resEscLong.redactedText)).toEqual({ password: '[REDACTED:CREDENTIAL_ASSIGNMENT]' });
+    expect(scanSecrets(resEscLong.redactedText).total).toBe(0);
+
+    const jsonEscShort = `{"password": "${['ab', '\\"', 'my-corp-db-password'].join('')}"}`;
+    const resEscShort = redactSecrets(jsonEscShort);
+    expect(resEscShort.redactedText).not.toContain('my-corp-db-password');
+    expect(JSON.parse(resEscShort.redactedText)).toEqual({ password: '[REDACTED:CREDENTIAL_ASSIGNMENT]' });
+
+    const mixedDq = `password = "${["my'sec", "ret'value"].join('')}"`;
+    const mixedSq = `password = '${['my"sec', 'ret"value'].join('')}'`;
+    const unquotedAmp = `password=${['mySecret', '&', 'Pass#2026'].join('')}`;
+    for (const sample of [mixedDq, mixedSq, unquotedAmp]) {
+      const r = redactSecrets(sample);
+      expect(r.byRule.CREDENTIAL_ASSIGNMENT).toBe(1);
+      expect(r.redactedText).toContain('[REDACTED:CREDENTIAL_ASSIGNMENT]');
+      expect(scanSecrets(r.redactedText).total).toBe(0);
+    }
+
+    // Grok G-R1-01: AWS_SECRET_ACCESS_KEY with '/' and '+' + benign bare token/secret doc values
+    const awsSecretVal = ['wJalrXUtnFEMI', '/', 'K7MDENG', '/', 'bPxRfiCY', '+', 'EXAMPLEKEY'].join('');
+    const awsAssign = redactSecrets(`${['AWS', '_SECRET_ACCESS_KEY'].join('')}=${awsSecretVal}`);
+    expect(awsAssign.byRule.CREDENTIAL_ASSIGNMENT).toBe(1);
+    expect(awsAssign.redactedText).not.toContain('K7MDENG');
+    expect(scanSecrets(awsAssign.redactedText).total).toBe(0);
+
+    expect(scanSecrets('token: placeholder\nsecret: disabled\ntoken = undefined\nsecret = optional').total).toBe(0);
+
+    // Neon F-03 + Bugbot #6/#7 + Grok G-R1-05: empty user, '@' inside password, single-token userinfo & 0-FP non-creds
+    const redisEmptyUser = `redis://:${['supersecret', 'pass'].join('')}@redis.internal:6379/0`;
+    const httpsEmptyUser = `https://:${['mySecret', 'Pass99'].join('')}@api.example.com/v1`;
+    const atInPass = `https://alice:${['p@ssW0rd', 'Value'].join('')}@db.example.com/v1`;
+    const singleTokUrl = `https://${['secretToken', '123456'].join('')}@github.com/org/repo.git`;
+
+    const rRedis = redactSecrets(redisEmptyUser);
+    expect(rRedis.redactedText).toBe('redis://:[REDACTED:URL_EMBEDDED_CREDENTIAL]@redis.internal:6379/0');
+    expect(scanSecrets(rRedis.redactedText).total).toBe(0);
+
+    const rHttpsEmpty = redactSecrets(httpsEmptyUser);
+    expect(rHttpsEmpty.redactedText).toBe('https://:[REDACTED:URL_EMBEDDED_CREDENTIAL]@api.example.com/v1');
+    expect(scanSecrets(rHttpsEmpty.redactedText).total).toBe(0);
+
+    const rAtPass = redactSecrets(atInPass);
+    expect(rAtPass.redactedText).toBe('https://alice:[REDACTED:URL_EMBEDDED_CREDENTIAL]@db.example.com/v1');
+    expect(rAtPass.redactedText).not.toContain('ssW0rdValue');
+    expect(scanSecrets(rAtPass.redactedText).total).toBe(0);
+
+    const rSingleTok = redactSecrets(singleTokUrl);
+    expect(rSingleTok.redactedText).toBe('https://[REDACTED:URL_EMBEDDED_CREDENTIAL]@github.com/org/repo.git');
+    expect(scanSecrets(rSingleTok.redactedText).total).toBe(0);
+
+    const nonCredUrls = [
+      'https://host:8080/foo@bar',
+      'file:///a:b@c',
+      'mailto:alice@example.com',
+      'https://git@github.com/org/repo',
+      'https://developer@example.com/repo',
+      'https://example.com,alice@example.com',
+    ].join('\n');
+    expect(scanSecrets(nonCredUrls).total).toBe(0);
+
+    // Grok G-R1-02 + Bugbot #4: percent-encoded query keys caught, benign ?key=overview 0 FP
+    const pctUrl = `https://api.example.com/v1?api%5Fkey=${['short', 'sek'].join('')}&%74oken=${['abc', '12345'].join('')}&key=overview`;
+    const rPct = redactSecrets(pctUrl);
+    expect(rPct.byRule.URL_SENSITIVE_PARAM).toBe(2);
+    expect(rPct.redactedText).toContain('api%5Fkey=[REDACTED:URL_SENSITIVE_PARAM]');
+    expect(rPct.redactedText).toContain('%74oken=[REDACTED:URL_SENSITIVE_PARAM]');
+    expect(rPct.redactedText).toContain('&key=overview');
+    expect(scanSecrets(rPct.redactedText).total).toBe(0);
+    expect(scanSecrets('https://docs.example.com/guide?key=overview&tab=docs').total).toBe(0);
+
+    // Neon F-08 + Grok G-R1-07: sentence-ending bare high-entropy token caught; PUBLIC KEY & CERTIFICATE 0 FP
+    const sentenceEnd = `- Use backup key ${s.standaloneHighEntropy}.`;
+    const rEnd = redactSecrets(sentenceEnd);
+    expect(rEnd.byRule.HIGH_ENTROPY_TOKEN).toBe(1);
+    expect(rEnd.redactedText).toBe('- Use backup key [REDACTED:HIGH_ENTROPY_TOKEN].');
+    expect(scanSecrets(rEnd.redactedText).total).toBe(0);
+
+    const pubPem = [
+      `${'-'.repeat(5)}BEGIN PUBLIC KEY${'-'.repeat(5)}`,
+      'MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA9xK2mP7qR4tV8wZ1cN5j',
+      `${'-'.repeat(5)}END PUBLIC KEY${'-'.repeat(5)}`,
+      `${'-'.repeat(5)}BEGIN CERTIFICATE${'-'.repeat(5)}`,
+      'MIIDXTCCAkWgAwIBAgIJALa8xK2mP7qR4tV8wZ1cN5jL3yF6bH0dS8uQ9wE2rT5y',
+      `${'-'.repeat(5)}END CERTIFICATE${'-'.repeat(5)}`,
+    ].join('\n');
+    expect(scanSecrets(pubPem).total).toBe(0);
   });
 });
 
@@ -367,5 +475,109 @@ describe('MemoryTidyUpService (R1-G04, F-04, Atomic Archive & D-01)', () => {
     const archives = fs.readdirSync(path.join(root, 'researcher', 'memory', 'archive'));
     expect(archives.length).toBeGreaterThanOrEqual(2);
     expect(fs.readFileSync(memoryPath, 'utf8')).toBe('# MEMORY\n\n- Duplicate line\n');
+  });
+
+  it('closes R1 tidy-up regressions: indented fenced tag isolation, prose expires 0-FP, unclosed list fence, renewal/core dedup, null clock rejection, concurrent modification guard, and write failure zero residue', () => {
+    const root = createTempDir('opcorbit-tidy-r1-');
+    scaffoldDefaultBotFleet(root);
+
+    const baseNow = new Date();
+    const yesterdayStr = formatUtcDateOffset(baseNow, -1);
+    const tomorrowStr = formatUtcDateOffset(baseNow, 1);
+    const nextWeekStr = formatUtcDateOffset(baseNow, 7);
+
+    // 1. Indented code block tags ignored (F-04/Bugbot #8), prose expires ignored (G-R1-03/Bugbot #3),
+    //    unclosed list fence does not swallow next top-level entry (Bugbot #2), renewal dedup & core priority (F-05)
+    const engPath = path.join(root, 'engineer', 'MEMORY.md');
+    fs.writeFileSync(
+      engPath,
+      [
+        '# MEMORY — Engineer',
+        '',
+        '- Policy: cert expires: 2020-01-01 is forbidden.',
+        `- Expired note with fake core inside code block (expires: ${yesterdayStr})`,
+        '  ```md',
+        '  - [CORE] fake tag inside indented code',
+        '  ```',
+        '- Core doc showing expiry syntax in code',
+        '  ```md',
+        `  - sample (expires: ${yesterdayStr})`,
+        '  ```',
+        '- Broken entry with unclosed fence',
+        '  ```ts',
+        '  const broken = true;',
+        `- Independent expired entry after unclosed fence (expires: ${yesterdayStr})`,
+        '- Core invariant never overwritten',
+        `- Core invariant never overwritten (expires: ${nextWeekStr})`,
+        `- Sprint reminder (expires: ${tomorrowStr})`,
+        `- Sprint reminder (expires: ${nextWeekStr})`,
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const svc = new MemoryTidyUpService(root);
+    const r = svc.tidyUpBotMemory('engineer', { now: baseNow });
+    // Prose expires kept intact
+    expect(r.tidiedContent).toContain('- Policy: cert expires: 2020-01-01 is forbidden.');
+    // Expired entry whose only [CORE] was inside indented code block IS pruned
+    expect(r.tidiedContent).not.toContain('Expired note with fake core inside code block');
+    // Core doc whose only expires was inside indented code block IS preserved
+    expect(r.tidiedContent).toContain('- Core doc showing expiry syntax in code');
+    // Entry after unclosed list fence was NOT swallowed and was independently expired
+    expect(r.tidiedContent).toContain('- Broken entry with unclosed fence');
+    expect(r.tidiedContent).not.toContain('Independent expired entry after unclosed fence');
+    // Core-protected invariant beats expiring duplicate; renewed sprint reminder keeps later expiry
+    expect(r.tidiedContent).toContain('- Core invariant never overwritten\n');
+    expect(r.tidiedContent).not.toContain(`- Core invariant never overwritten (expires: ${nextWeekStr})`);
+    expect(r.tidiedContent).toContain(`- Sprint reminder (expires: ${nextWeekStr})`);
+    expect(r.tidiedContent).not.toContain(`- Sprint reminder (expires: ${tomorrowStr})`);
+
+    // 2. Grok G-R1-11: now: null or boolean rejected as INVALID_CLOCK
+    for (const badClock of [null, true, {}]) {
+      try {
+        svc.tidyUpBotMemory('cos', { now: badClock as unknown as Date });
+        expect.unreachable();
+      } catch (err) {
+        expect(err).toBeInstanceOf(MemoryTidyUpError);
+        expect((err as MemoryTidyUpError).code).toBe('INVALID_CLOCK');
+      }
+    }
+
+    // 3. Bugbot #10: concurrent modification between read and rename aborts with CONCURRENT_MODIFICATION, preserves appended memory & cleans tmp
+    const cosPath = path.join(root, 'cos', 'MEMORY.md');
+    fs.writeFileSync(cosPath, '# MEMORY\n\n- Dup\n- Dup\n', 'utf8');
+    const concurrentAppend = '\n- Concurrently appended critical memory\n';
+    try {
+      svc.tidyUpBotMemory('cos', {
+        now: baseNow,
+        beforeRenameHook: (_tmp, target) => {
+          fs.appendFileSync(target, concurrentAppend, 'utf8');
+        },
+      });
+      expect.unreachable();
+    } catch (err) {
+      expect(err).toBeInstanceOf(MemoryTidyUpError);
+      expect((err as MemoryTidyUpError).code).toBe('CONCURRENT_MODIFICATION');
+    }
+    expect(fs.readFileSync(cosPath, 'utf8')).toContain('Concurrently appended critical memory');
+    expect(fs.readdirSync(path.join(root, 'cos')).filter((f) => f.startsWith('.MEMORY.md.tmp.'))).toHaveLength(0);
+
+    // 4. Neon F-06 + Grok G-R1-04 + Bugbot #9: write/fsync failure leaves zero half-written archive or temp files
+    const intakePath = path.join(root, 'intake', 'MEMORY.md');
+    const intakeBefore = '# MEMORY\n\n- Dup A\n- Dup A\n';
+    fs.writeFileSync(intakePath, intakeBefore, 'utf8');
+    const fsyncSpy = vi.spyOn(fs, 'fsyncSync').mockImplementationOnce(() => {
+      throw Object.assign(new Error('Simulated ENOSPC'), { code: 'ENOSPC' });
+    });
+    try {
+      expect(() => svc.tidyUpBotMemory('intake', { now: baseNow })).toThrow(/ENOSPC/);
+    } finally {
+      fsyncSpy.mockRestore();
+    }
+    const intakeArchiveDir = path.join(root, 'intake', 'memory', 'archive');
+    expect(fs.existsSync(intakeArchiveDir) ? fs.readdirSync(intakeArchiveDir) : []).toHaveLength(0);
+    expect(fs.readdirSync(path.join(root, 'intake')).filter((f) => f.startsWith('.MEMORY.md.tmp.'))).toHaveLength(0);
+    expect(fs.readFileSync(intakePath, 'utf8')).toBe(intakeBefore);
   });
 });

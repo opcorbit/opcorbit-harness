@@ -327,6 +327,16 @@ describe('CrossSessionSearchService (In-Memory + PG18 Parameterized SQL)', () =>
     expect(fbTimeline.degraded).toBe(true);
     expect(fbTimeline.messages.map((m) => m.id)).toEqual(['msg_01', 'msg_02']);
 
+    // Neon F-07: control-char-only ID filter on degraded fallback returns 0 hits (matching PG WHERE col = '')
+    const fbControlSession = await degradedAdapter.search({ sessionId: '\u0000' });
+    expect(fbControlSession).toEqual({
+      total: 0,
+      hits: [],
+      source: 'memory_fallback',
+      degraded: true,
+      degradedReason: 'PG_CONN_RESET',
+    });
+
     // Failing DB without fallbackService fails closed with PG_SEARCH_FAILED
     const strictAdapter = new PgCrossSessionSearchAdapter(brokenDb);
     await expect(strictAdapter.search({ query: 'GIN' })).rejects.toSatisfy(

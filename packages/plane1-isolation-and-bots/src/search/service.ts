@@ -295,6 +295,18 @@ export class PgCrossSessionSearchAdapter {
     } catch (err) {
       const reason = err instanceof Error ? err.message : String(err);
       if (this.options.fallbackService) {
+        const cleanSessionId = input.sessionId ? stripControlChars(input.sessionId) : undefined;
+        const cleanRunId = input.runId ? stripControlChars(input.runId) : undefined;
+        const cleanTaskId = input.taskId ? stripControlChars(input.taskId) : undefined;
+        const cleanRole = input.role ? stripControlChars(input.role) : undefined;
+        if (
+          (input.sessionId && cleanSessionId === '') ||
+          (input.runId && cleanRunId === '') ||
+          (input.taskId && cleanTaskId === '') ||
+          (input.role && cleanRole === '')
+        ) {
+          return { total: 0, hits: [], source: 'memory_fallback', degraded: true, degradedReason: reason };
+        }
         const cleanList = (single?: string, list?: readonly string[]): string[] | undefined => {
           const merged = [...(single ? [single] : []), ...(list ?? [])];
           return merged.length > 0 ? [...new Set(merged.map(stripControlChars))].slice(0, MAX_FILTER_ARRAY_ITEMS) : undefined;
@@ -306,10 +318,10 @@ export class PgCrossSessionSearchAdapter {
           botIds: cleanList(input.botId, input.botIds),
           repoSlug: undefined,
           repoSlugs: cleanList(input.repoSlug, input.repoSlugs),
-          sessionId: input.sessionId ? stripControlChars(input.sessionId) : undefined,
-          runId: input.runId ? stripControlChars(input.runId) : undefined,
-          taskId: input.taskId ? stripControlChars(input.taskId) : undefined,
-          role: input.role ? (stripControlChars(input.role) as SessionMessageRole) : undefined,
+          sessionId: cleanSessionId,
+          runId: cleanRunId,
+          taskId: cleanTaskId,
+          role: cleanRole as SessionMessageRole | undefined,
           limit: clampInt(input.limit, 50, 1, 200),
           offset: clampInt(input.offset, 0, 0, MAX_OFFSET),
         });

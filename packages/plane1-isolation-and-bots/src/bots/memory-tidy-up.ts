@@ -8,7 +8,8 @@ type TidyErrorCode =
   | 'PATH_OUTSIDE_ROOT'
   | 'MEMORY_FILE_MISSING'
   | 'SENSITIVE_CONTENT_DETECTED'
-  | 'INVALID_OPTIONS';
+  | 'INVALID_OPTIONS'
+  | 'CONCURRENT_MODIFICATION';
 
 export class MemoryTidyUpError extends Error {
   readonly code: TidyErrorCode;
@@ -77,12 +78,27 @@ type MarkdownBlock = { kind: 'verbatim'; lines: string[] } | ParsedEntry;
 
 const FENCE_OPEN_RE = /^ {0,3}(`{3,}|~{3,})/;
 const CORE_TAG_RE = /\[(?:CORE|PIN)\]|<!--\s*core\s*-->/i;
-const EXPIRES_TAG_RE = /(?:\[|\(|<!--)?\s*\bexpires\s*:\s*([^\s\])>]+)\s*(?:\]|\)|-->)?/i;
+const STRUCTURED_EXPIRES_RES: readonly RegExp[] = [
+  /\[\s*expires\s*:\s*([^\]]+?)\s*\]/i,
+  /\(\s*expires\s*:\s*([^)]+?)\s*\)/i,
+  /<!--\s*expires\s*:\s*([^\r\n]+?)\s*-->/i,
+  /(?:^|[;·|]\s*)\bexpires\s*:\s*(\S+)\s*$/i,
+];
 const ISO_DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
 const LEADING_DATE_RE = /^\[?(\d{4}-\d{2}-\d{2})\]?(?:\s*[-:|—]\s*|\s+)/;
 
 function sha256Hex(content: string): string {
   return crypto.createHash('sha256').update(content, 'utf8').digest('hex');
+}
+
+function resolveClock(now: unknown): Date {
+  if (now === undefined) return new Date();
+  if (!(now instanceof Date) && typeof now !== 'string' && typeof now !== 'number') {
+    throw new MemoryTidyUpError('INVALID_CLOCK', 'Clock timestamp must be a Date, string, or number.');
+  }
+  const d = now instanceof Date ? new Date(now.getTime()) : new Date(now);
+  if (Number.isNaN(d.getTime())) throw new MemoryTidyUpError('INVALID_CLOCK', 'Invalid clock timestamp.');
+  return d;
 }
 
 function assertNonSymlinkContained(rootReal: string, targetAbs: string, kind: 'dir' | 'file', allowMissing = false): string | null {
@@ -129,11 +145,18 @@ function parseStrictUtcDate(raw: string, endOfDay: boolean): number | null {
 
 function writeExclusiveFsyncFile(filePath: string, content: string): void {
   const fd = fs.openSync(filePath, 'wx', 0o600);
+  let closed = false;
   try {
     fs.writeFileSync(fd, content, 'utf8');
     fs.fsyncSync(fd);
-  } finally {
     fs.closeSync(fd);
+    closed = true;
+  } catch (err) {
+    if (!closed) {
+      try { fs.closeSync(fd); } catch { /* ignore */ }
+    }
+    try { fs.unlinkSync(filePath); } catch { /* ignore */ }
+    throw err;
   }
 }
 
@@ -157,18 +180,75 @@ function isClosingFence(line: string, fence: string): boolean {
   return Boolean(m && m[1]?.[0] === fence[0] && (m[1]?.length ?? 0) >= fence.length);
 }
 
+function hasClosingFenceAhead(lines: string[], fromIdx: number, fence: string): boolean {
+  for (let j = fromIdx; j < lines.length; j++) {
+    const cur = lines[j] ?? '';
+    if (isClosingFence(cur, fence)) return true;
+    if (/^(?:[-*] +|#{1,6} )/.test(cur)) return false;
+  }
+  return false;
+}
+
+function classifyEntryLines(lines: string[]): { proseLines: string[]; keyLines: string[] } {
+  const proseLines: string[] = [];
+  const keyLines: string[] = [];
+  let fence: string | null = null;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i] ?? '';
+    if (fence) {
+      keyLines.push(line.replace(/\s+/g, ' ').trim().toLowerCase());
+      if (isClosingFence(line, fence)) fence = null;
+      continue;
+    }
+    const open = i > 0 ? /^[ \t]+(`{3,}|~{3,})/.exec(line)?.[1] : undefined;
+    if (open && hasClosingFenceAhead(lines, i + 1, open)) {
+      fence = open;
+      keyLines.push(line.replace(/\s+/g, ' ').trim().toLowerCase());
+      continue;
+    }
+    proseLines.push(line);
+    if (i > 0) {
+      const cleaned = stripStructuredExpiry(line).replace(/\s+/g, ' ').trim().toLowerCase();
+      if (cleaned) keyLines.push(cleaned);
+    }
+  }
+  return { proseLines, keyLines };
+}
+
+function extractStructuredExpiry(proseLines: string[]): string | null {
+  for (const rawLine of proseLines) {
+    const line = rawLine.trim();
+    for (const re of STRUCTURED_EXPIRES_RES) {
+      const m = re.exec(line);
+      if (m?.[1]) return m[1].trim();
+    }
+  }
+  return null;
+}
+
+function stripStructuredExpiry(line: string): string {
+  let out = line;
+  for (const re of STRUCTURED_EXPIRES_RES) {
+    out = out.replace(new RegExp(re.source, 'gi'), '');
+  }
+  return out;
+}
+
 function buildEntry(lines: string[], order: number): ParsedEntry {
-  const text = lines.join('\n');
-  const isExplicitCore = CORE_TAG_RE.test(text);
-  const exp = EXPIRES_TAG_RE.exec(text);
-  const expiresEndMs = exp ? parseStrictUtcDate((exp[1] ?? '').replace(/[,;.]+$/, ''), true) : null;
-  const expiryState: 'none' | 'valid' | 'invalid' = !exp ? 'none' : expiresEndMs !== null ? 'valid' : 'invalid';
-  const body0 = (lines[0] ?? '').replace(/^[-*]\s+/, '').replace(new RegExp(CORE_TAG_RE.source, 'gi'), '').trim();
+  const { proseLines, keyLines } = classifyEntryLines(lines);
+  const proseText = proseLines.join('\n');
+  const isExplicitCore = CORE_TAG_RE.test(proseText);
+  const rawExpiry = extractStructuredExpiry(proseLines);
+  const expiresEndMs = rawExpiry !== null ? parseStrictUtcDate(rawExpiry.replace(/[,;.]+$/, ''), true) : null;
+  const expiryState: 'none' | 'valid' | 'invalid' =
+    rawExpiry === null ? 'none' : expiresEndMs !== null ? 'valid' : 'invalid';
+
+  const body0 = stripStructuredExpiry(
+    (lines[0] ?? '').replace(/^[-*]\s+/, '').replace(new RegExp(CORE_TAG_RE.source, 'gi'), ''),
+  ).trim();
   const lead = LEADING_DATE_RE.exec(body0);
-  const key = [
-    body0.replace(LEADING_DATE_RE, '').replace(/\s+/g, ' ').trim().toLowerCase(),
-    ...lines.slice(1).map((l) => l.replace(/\s+/g, ' ').trim().toLowerCase()),
-  ].join('\n');
+  const key = [body0.replace(LEADING_DATE_RE, '').replace(/\s+/g, ' ').trim().toLowerCase(), ...keyLines].join('\n');
+
   return {
     kind: 'entry',
     lines,
@@ -211,7 +291,8 @@ function parseMarkdownBlocks(raw: string): { blocks: MarkdownBlock[]; hadTrailin
           if (isClosingFence(next, innerFence)) innerFence = null;
         } else if (/^[ \t]+\S/.test(next)) {
           buf.push(next);
-          innerFence = /^[ \t]+(`{3,}|~{3,})/.exec(next)?.[1] ?? null;
+          const open = /^[ \t]+(`{3,}|~{3,})/.exec(next)?.[1] ?? null;
+          innerFence = open && hasClosingFenceAhead(lines, i + 1, open) ? open : null;
         } else break;
       }
       blocks.push(buildEntry(buf, order++));
@@ -223,16 +304,18 @@ function parseMarkdownBlocks(raw: string): { blocks: MarkdownBlock[]; hadTrailin
   return { blocks, hadTrailingNewline };
 }
 
-function shouldReplaceDuplicate(prev: ParsedEntry, next: ParsedEntry, nowMs: number): boolean {
-  if (next.isExplicitCore !== prev.isExplicitCore) return next.isExplicitCore;
-  const prevExp = !prev.isExplicitCore && prev.expiresEndMs !== null && nowMs > prev.expiresEndMs;
-  const nextExp = !next.isExplicitCore && next.expiresEndMs !== null && nowMs > next.expiresEndMs;
+function shouldReplaceDuplicate(existing: ParsedEntry, candidate: ParsedEntry, nowMs: number): boolean {
+  if (existing.isCoreProtected && !candidate.isCoreProtected) return false;
+  if (!existing.isCoreProtected && candidate.isCoreProtected) return true;
+  if (candidate.isExplicitCore !== existing.isExplicitCore) return candidate.isExplicitCore;
+  const prevExp = !existing.isExplicitCore && existing.expiresEndMs !== null && nowMs > existing.expiresEndMs;
+  const nextExp = !candidate.isExplicitCore && candidate.expiresEndMs !== null && nowMs > candidate.expiresEndMs;
   if (nextExp !== prevExp) return !nextExp;
-  if (prev.leadingDateMs !== null && next.leadingDateMs !== null && next.leadingDateMs !== prev.leadingDateMs) {
-    return next.leadingDateMs > prev.leadingDateMs;
+  if (existing.expiresEndMs !== null && candidate.expiresEndMs !== null && candidate.expiresEndMs !== existing.expiresEndMs) {
+    return candidate.expiresEndMs > existing.expiresEndMs;
   }
-  if (prev.expiresEndMs !== null && next.expiresEndMs !== null && next.expiresEndMs !== prev.expiresEndMs) {
-    return next.expiresEndMs > prev.expiresEndMs;
+  if (existing.leadingDateMs !== null && candidate.leadingDateMs !== null && candidate.leadingDateMs !== existing.leadingDateMs) {
+    return candidate.leadingDateMs > existing.leadingDateMs;
   }
   return true;
 }
@@ -250,8 +333,7 @@ export class MemoryTidyUpService {
   }
 
   tidyUpBotMemory(homeDirRel: string, options: MemoryTidyUpOptions = {}): MemoryTidyUpResult {
-    const now = options.now === undefined ? new Date() : options.now instanceof Date ? new Date(options.now.getTime()) : new Date(options.now);
-    if (Number.isNaN(now.getTime())) throw new MemoryTidyUpError('INVALID_CLOCK', 'Invalid clock timestamp.');
+    const now = resolveClock(options.now);
     if (options.maxEntries !== undefined && (!Number.isInteger(options.maxEntries) || options.maxEntries < 1)) {
       throw new MemoryTidyUpError('INVALID_OPTIONS', 'maxEntries must be a positive integer.');
     }
@@ -352,7 +434,16 @@ export class MemoryTidyUpService {
         writeExclusiveFsyncFile(tmpAbs, tidiedContent);
         tmpCreated = true;
         options.beforeRenameHook?.(tmpAbs, memoryAbs);
-        fs.renameSync(tmpAbs, memoryAbs);
+        const verifiedLiveAbs = assertNonSymlinkContained(botsRootReal, path.join(botDirReal, 'MEMORY.md'), 'file')!;
+        const liveSha256 = sha256Hex(fs.readFileSync(verifiedLiveAbs, 'utf8'));
+        if (liveSha256 !== beforeSha256) {
+          throw new MemoryTidyUpError(
+            'CONCURRENT_MODIFICATION',
+            'MEMORY.md changed concurrently during tidy-up; aborting atomic replace.',
+            { expectedSha256: beforeSha256, actualSha256: liveSha256 },
+          );
+        }
+        fs.renameSync(tmpAbs, verifiedLiveAbs);
         tmpCreated = false;
         fsyncDirSafe(botDirReal);
       } finally {
