@@ -91,8 +91,12 @@ export interface SessionTraceTimeline {
 export interface PgCrossSessionSearchOptions {
   maxQueryLength?: number;
   maxTerms?: number;
+  /** Session IDs authorized by the caller's tenant/workspace policy. Omit only for a single scope. */
+  allowedSessionIds?: readonly string[];
   fallbackService?: {
     search(input: CrossSessionSearchQuery): CrossSessionSearchResult;
+    /** Apply the authorized session scope before counting or paginating. */
+    searchInSessions?(input: CrossSessionSearchQuery, allowedSessionIds: ReadonlySet<string>): CrossSessionSearchResult;
     getSessionTimeline(sessionId: string): SessionTraceTimeline;
   };
 }

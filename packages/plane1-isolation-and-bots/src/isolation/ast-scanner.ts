@@ -16,10 +16,13 @@ export interface ExtractedSpecifier {
   kind: ExtractedImportKind;
   line: number;
   column: number;
+  fileReference?: true;
+  unresolved?: true;
 }
 
 export const UNRESOLVED_DYNAMIC_CREATE_REQUIRE_SENTINEL =
   '__UNRESOLVED_DYNAMIC_CREATE_REQUIRE__' as const;
+export const UNRESOLVED_MODULE_LOAD_SENTINEL = '__UNRESOLVED_MODULE_LOAD__' as const;
 
 const NODE_MODULE_SPECIFIERS = new Set(['module', 'node:module']);
 const MAX_INLINE_EVAL_DEPTH = 2;
@@ -110,6 +113,23 @@ function resolveStringExpression(
     }
   }
   return null;
+}
+
+function getFileUrlModuleArgument(
+  expression: ts.Expression,
+  pathToFileUrlBindings: ReadonlySet<string>,
+  requireAliases: ReadonlySet<string>,
+): ts.Expression | undefined {
+  if (!ts.isPropertyAccessExpression(expression) || expression.name.text !== 'href') return;
+  const toFileUrl = unwrapExpression(expression.expression);
+  if (!ts.isCallExpression(toFileUrl) || !ts.isIdentifier(toFileUrl.expression) ||
+      !pathToFileUrlBindings.has(toFileUrl.expression.text) || !toFileUrl.arguments[0]) return;
+  const resolve = unwrapExpression(toFileUrl.arguments[0]);
+  if (!ts.isCallExpression(resolve) || !ts.isPropertyAccessExpression(resolve.expression)) return;
+  const { expression: receiver, name } = resolve.expression;
+  if (name.text !== 'resolve' || !ts.isIdentifier(receiver) ||
+      (receiver.text !== 'require' && !requireAliases.has(receiver.text))) return;
+  return resolve.arguments[0];
 }
 
 function collectEmbeddedStringLiterals(
@@ -250,12 +270,14 @@ function extractInternal(
   const createRequireFns = new Set<string>(['createRequire']);
   const moduleNamespaces = new Set<string>();
   const requireAliases = new Set<string>();
+  const pathToFileUrlBindings = new Set<string>();
 
   for (const ref of sourceFile.referencedFiles) {
     const { line, column } = getLineCol(sourceFile, ref.pos);
     results.push({
       specifier: ref.fileName,
       kind: 'reference',
+      fileReference: true,
       line,
       column,
     });
@@ -300,6 +322,12 @@ function extractInternal(
                 addToSet(createRequireFns, el.name.text);
               }
             }
+          }
+        }
+        const urlImports = node.importClause?.namedBindings;
+        if ((modSpec === 'node:url' || modSpec === 'url') && urlImports && ts.isNamedImports(urlImports)) {
+          for (const el of urlImports.elements) {
+            if ((el.propertyName ?? el.name).text === 'pathToFileURL') addToSet(pathToFileUrlBindings, el.name.text);
           }
         }
       } else if (ts.isVariableDeclaration(node) && node.initializer) {
@@ -408,6 +436,30 @@ function extractInternal(
     });
   };
 
+  const inspectLoader = (argument: ts.Expression, kind: 'dynamic_import' | 'require' | 'create_require'): void => {
+    const expression = unwrapExpression(argument);
+    if (ts.isConditionalExpression(expression)) {
+      inspectLoader(expression.whenTrue, kind);
+      inspectLoader(expression.whenFalse, kind);
+      return;
+    }
+    const { line, column } = getLineCol(sourceFile, argument.getStart(sourceFile));
+    const urlModule = kind === 'dynamic_import'
+      ? getFileUrlModuleArgument(expression, pathToFileUrlBindings, requireAliases)
+      : undefined;
+    const specifier = resolveStringExpression(urlModule ?? expression, constStrings);
+    if (specifier !== null && (kind === 'create_require' || !specifier.includes('${*}'))) {
+      results.push({ specifier, kind, line, column });
+    } else if (kind === 'create_require') {
+      const embedded: string[] = [];
+      collectEmbeddedStringLiterals(argument, constStrings, embedded);
+      for (const literal of embedded) results.push({ specifier: literal, kind, line, column });
+      results.push({ specifier: UNRESOLVED_DYNAMIC_CREATE_REQUIRE_SENTINEL, kind, line, column });
+    } else {
+      results.push({ specifier: specifier ?? UNRESOLVED_MODULE_LOAD_SENTINEL, kind, line, column, unresolved: true });
+    }
+  };
+
   // Pass 2: extract all static, dynamic, aliased createRequire, and eval/Function specifiers
   const visit = (node: ts.Node): void => {
     if (ts.isImportDeclaration(node) && ts.isStringLiteral(node.moduleSpecifier)) {
@@ -470,16 +522,7 @@ function extractInternal(
       const callee = unwrapExpression(node.expression);
 
       if (callee.kind === ts.SyntaxKind.ImportKeyword && arg0) {
-        const val = resolveStringExpression(arg0, constStrings);
-        if (val !== null) {
-          const { line, column } = getLineCol(sourceFile, arg0.getStart(sourceFile));
-          results.push({
-            specifier: val,
-            kind: 'dynamic_import',
-            line,
-            column,
-          });
-        }
+        inspectLoader(arg0, 'dynamic_import');
       } else if (
         arg0 &&
         ((ts.isIdentifier(callee) && callee.text === 'require') ||
@@ -488,16 +531,7 @@ function extractInternal(
             callee.expression.text === 'require' &&
             callee.name.text === 'resolve'))
       ) {
-        const val = resolveStringExpression(arg0, constStrings);
-        if (val !== null) {
-          const { line, column } = getLineCol(sourceFile, arg0.getStart(sourceFile));
-          results.push({
-            specifier: val,
-            kind: 'require',
-            line,
-            column,
-          });
-        }
+        inspectLoader(arg0, 'require');
       } else if (
         arg0 &&
         ((ts.isIdentifier(callee) && requireAliases.has(callee.text)) ||
@@ -507,34 +541,7 @@ function extractInternal(
             callee.name.text === 'resolve') ||
           isCreateRequireFactoryCall(callee, createRequireFns, moduleNamespaces, constStrings))
       ) {
-        const { line, column } = getLineCol(sourceFile, arg0.getStart(sourceFile));
-        const val = resolveStringExpression(arg0, constStrings);
-        if (val !== null) {
-          results.push({
-            specifier: val,
-            kind: 'create_require',
-            line,
-            column,
-          });
-        } else {
-          // Capture any embedded string literals AND flag non-statically-evaluable createRequire calls
-          const embedded: string[] = [];
-          collectEmbeddedStringLiterals(arg0, constStrings, embedded);
-          for (const lit of embedded) {
-            results.push({
-              specifier: lit,
-              kind: 'create_require',
-              line,
-              column,
-            });
-          }
-          results.push({
-            specifier: UNRESOLVED_DYNAMIC_CREATE_REQUIRE_SENTINEL,
-            kind: 'create_require',
-            line,
-            column,
-          });
-        }
+        inspectLoader(arg0, 'create_require');
       } else if (isEvalOrFunctionCallee(callee)) {
         for (const arg of node.arguments) {
           const code = resolveStringExpression(arg, constStrings);

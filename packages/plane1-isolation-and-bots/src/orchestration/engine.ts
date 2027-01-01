@@ -72,6 +72,8 @@ const TERMINAL_DISPATCH_STATUSES = new Set([
   'cancelled',
 ]);
 
+const BLOCKING_DEPENDENCY_STATUSES = new Set(['failed', 'cancelled', 'blind_review_rejected']);
+
 function normalizeSha8(value: string | null | undefined, fieldName: string): string | null {
   if (value === undefined || value === null) return null;
   const trimmed = value.trim().toLowerCase();
@@ -175,11 +177,45 @@ export class OrchestrationEngine {
     return run.dossierSha8 ?? this.blindReviewDossierByRun.get(run.id) ?? null;
   }
 
+  private getPrerequisiteStatus(dependsOnTaskIds: readonly string[]): 'ready' | 'blocked' | 'pending' {
+    const dependencies = dependsOnTaskIds.map((id) => this.tasks.get(id)!);
+    if (dependencies.some(({ status }) => BLOCKING_DEPENDENCY_STATUSES.has(status))) return 'blocked';
+    return dependencies.every(({ status }) => status === 'succeeded') ? 'ready' : 'pending';
+  }
+
+  cancelRun(runId: string): OrchestrationRun {
+    const run = this.runs.get(runId);
+    if (!run) throw new OrchestrationError('RUN_NOT_FOUND', `Run not found: ${runId}`);
+    if (run.status === 'cancelled') return { ...run };
+    if (run.status === 'completed' || run.status === 'failed') {
+      throw new OrchestrationError('RUN_ALREADY_SETTLED', `Run ${runId} is already ${run.status}.`);
+    }
+
+    const now = new Date().toISOString();
+    for (const dispatch of this.dispatches.values()) {
+      if (dispatch.runId !== runId || TERMINAL_DISPATCH_STATUSES.has(dispatch.status)) continue;
+      dispatch.status = 'cancelled';
+      dispatch.settledAt = now;
+    }
+    for (const task of this.tasks.values()) {
+      if (task.runId !== runId || TERMINAL_TASK_STATUSES.has(task.status)) continue;
+      task.status = 'cancelled';
+      task.mergeAllowed = false;
+      task.terminalAt = now;
+      task.updatedAt = now;
+    }
+    run.status = 'cancelled';
+    run.completedAt = now;
+    run.updatedAt = now;
+    return { ...run };
+  }
+
   createTask(input: CreateTaskInput): OrchestrationTask {
     const run = this.runs.get(input.runId);
     if (!run) {
       throw new OrchestrationError('RUN_NOT_FOUND', `Run not found: ${input.runId}`);
     }
+    if (run.status === 'cancelled') throw new OrchestrationError('RUN_CANCELLED', `Run ${run.id} is cancelled.`);
     const id = input.id ?? makeId('task');
     if (this.tasks.has(id)) {
       throw new OrchestrationError('DUPLICATE_TASK', `Task already exists: ${id}`);
@@ -224,9 +260,6 @@ export class OrchestrationEngine {
       assertBlindReviewDossierMatch(run.id, this.getLockedBlindReviewDossier(run), expectedDossierSha8);
     }
 
-    const allDepsSatisfied = dependsOnTaskIds.every(
-      (depId) => this.tasks.get(depId)?.status === 'succeeded',
-    );
     const now = new Date().toISOString();
 
     const task: OrchestrationTask = {
@@ -237,7 +270,7 @@ export class OrchestrationEngine {
       title: input.title,
       taskKind,
       dependsOnTaskIds,
-      status: allDepsSatisfied ? 'ready' : 'pending',
+      status: this.getPrerequisiteStatus(dependsOnTaskIds),
       expectedDossierSha8,
       receivedDossierSha8: null,
       dossierMatchStatus: expectedDossierSha8 ? 'pending' : 'not_applicable',
@@ -279,6 +312,7 @@ export class OrchestrationEngine {
     if (!run) {
       throw new OrchestrationError('RUN_NOT_FOUND', `Run not found: ${runId}`);
     }
+    if (run.status === 'cancelled') throw new OrchestrationError('RUN_CANCELLED', `Run ${runId} is cancelled.`);
     if (assignments.length === 0) {
       throw new OrchestrationError('EMPTY_DISPATCH_BATCH', 'At least one assignment is required.');
     }
@@ -380,6 +414,7 @@ export class OrchestrationEngine {
     if (!run) {
       throw new OrchestrationError('RUN_NOT_FOUND', `Run not found: ${runId}`);
     }
+    if (run.status === 'cancelled') throw new OrchestrationError('RUN_CANCELLED', `Run ${runId} is cancelled.`);
 
     const task = this.tasks.get(assignment.taskId);
     if (!task || task.runId !== runId) {
@@ -526,28 +561,16 @@ export class OrchestrationEngine {
       task.updatedAt = now;
     }
 
-    // Recompute downstream DAG tasks within the run
+    // Keep a blocked task blocked while its failed prerequisite is being retried.
     const newlyReadyTaskIds: string[] = [];
     for (const candidate of this.tasks.values()) {
       if (candidate.runId !== run.id) continue;
-      const recheckBlockedTask =
-        candidate.status === 'blocked' &&
-        task.status === 'succeeded' &&
-        candidate.dependsOnTaskIds.includes(task.id);
-      if (candidate.status !== 'pending' && !recheckBlockedTask) continue;
-      if (task.status !== 'succeeded' && candidate.dependsOnTaskIds.includes(task.id)) {
-        candidate.status = 'blocked';
-        candidate.updatedAt = now;
-        continue;
-      }
-      const allDepsDone = candidate.dependsOnTaskIds.every(
-        (depId) => this.tasks.get(depId)?.status === 'succeeded',
-      );
-      if (allDepsDone) {
-        candidate.status = 'ready';
-        candidate.updatedAt = now;
-        newlyReadyTaskIds.push(candidate.id);
-      }
+      if (candidate.status !== 'pending' && candidate.status !== 'blocked') continue;
+      const status = this.getPrerequisiteStatus(candidate.dependsOnTaskIds);
+      if (status === 'pending' || status === candidate.status) continue;
+      candidate.status = status;
+      candidate.updatedAt = now;
+      if (status === 'ready') newlyReadyTaskIds.push(candidate.id);
     }
 
     // Recompute run status
@@ -608,6 +631,13 @@ export class OrchestrationEngine {
 
     const existing = this.mailboxByRequestId.get(requestId);
     if (existing) {
+      if (
+        existing.fromBotId !== input.fromBotId || existing.toBotId !== input.toBotId ||
+        existing.runId !== (input.runId ?? null) || existing.taskId !== (input.taskId ?? null) ||
+        existing.messageType !== input.messageType || existing.inReplyToId !== (input.inReplyToId ?? null)
+      ) {
+        throw new OrchestrationError('MAILBOX_REQUEST_CONFLICT', 'Request ID already belongs to a different delivery.');
+      }
       return {
         message: { ...existing, payload: { ...existing.payload } },
         deduplicated: true,

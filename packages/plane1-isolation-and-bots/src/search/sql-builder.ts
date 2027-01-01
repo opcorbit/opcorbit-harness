@@ -49,7 +49,7 @@ function clampPositiveInt(value: number | undefined, fallback: number): number {
 }
 
 function sanitizeArrayFilter(single: string | undefined, list: readonly string[] | undefined): string[] {
-  const merged = [...(single ? [single] : []), ...(list ?? [])];
+  const merged = [...(single !== undefined ? [single] : []), ...(list ?? [])];
   if (merged.length === 0) return [];
   const unique = new Set<string>();
   for (const item of merged) {
@@ -66,7 +66,7 @@ function sanitizeArrayFilter(single: string | undefined, list: readonly string[]
  */
 export function buildCrossSessionSearchSql(
   input: CrossSessionSearchQuery,
-  options: Pick<PgCrossSessionSearchOptions, 'maxQueryLength' | 'maxTerms'> = {},
+  options: Pick<PgCrossSessionSearchOptions, 'maxQueryLength' | 'maxTerms' | 'allowedSessionIds'> = {},
 ): ParameterizedSqlQuery {
   const values: unknown[] = [];
   const whereClauses: string[] = [];
@@ -77,6 +77,10 @@ export function buildCrossSessionSearchSql(
     values.push(val);
     return `$${values.length}`;
   };
+
+  if (options.allowedSessionIds !== undefined) {
+    whereClauses.push(`session_id = ANY(${pushParam([...options.allowedSessionIds])}::text[])`);
+  }
 
   let rankExpr = '1.0::double precision';
   const sanitizedQuery = sanitizeText(input.query ?? '').trim().slice(0, maxQueryLength).trim();
@@ -105,6 +109,8 @@ export function buildCrossSessionSearchSql(
       );
     }
     whereClauses.push(`(${termClauses.join(' AND ')})`);
+  } else if (input.query !== undefined) {
+    whereClauses.push('FALSE');
   }
 
   const botIds = sanitizeArrayFilter(input.botId, input.botIds);
@@ -117,10 +123,10 @@ export function buildCrossSessionSearchSql(
     whereClauses.push(`repo_slug = ANY(${pushParam(repoSlugs)}::text[])`);
   }
 
-  if (input.sessionId) whereClauses.push(`session_id = ${pushParam(sanitizeText(input.sessionId))}`);
-  if (input.runId) whereClauses.push(`run_id = ${pushParam(sanitizeText(input.runId))}`);
-  if (input.taskId) whereClauses.push(`task_id = ${pushParam(sanitizeText(input.taskId))}`);
-  if (input.role) whereClauses.push(`role = ${pushParam(sanitizeText(input.role))}`);
+  if (input.sessionId !== undefined) whereClauses.push(`session_id = ${pushParam(sanitizeText(input.sessionId))}`);
+  if (input.runId !== undefined) whereClauses.push(`run_id = ${pushParam(sanitizeText(input.runId))}`);
+  if (input.taskId !== undefined) whereClauses.push(`task_id = ${pushParam(sanitizeText(input.taskId))}`);
+  if (input.role !== undefined) whereClauses.push(`role = ${pushParam(sanitizeText(input.role))}`);
   if (input.fromTime !== undefined) {
     whereClauses.push(`occurred_at >= ${pushParam(toIsoTimestamp(input.fromTime, 'fromTime'))}::timestamptz`);
   }

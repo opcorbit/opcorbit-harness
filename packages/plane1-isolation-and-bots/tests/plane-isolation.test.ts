@@ -467,3 +467,71 @@ describe('R4-01 Plane 1 vs Plane 2 Compile-Time Physical Isolation Gate', () => 
     expect(dir3.stderr).toContain('R4-01-DIR3-SYMLINK-ESCAPE');
   });
 });
+
+describe('Module syntax and reference boundaries', () => {
+  it('follows bare triple-slash file references transitively without treating prose comments as imports', () => {
+    const root = createTempPlane2Tree();
+    const entry = 'plane2/src/api/index.ts';
+    const helper = 'plane2/src/api/support.d.ts';
+    fs.writeFileSync(path.join(root, entry), [
+      '/// <reference path="support.d.ts" />',
+      '// import("@opcorbit/plane1-comment")',
+      'export const note = "require() documentation";',
+    ].join('\n'));
+    fs.writeFileSync(path.join(root, helper), 'export type Demo = import("@opcorbit/plane1-fixture").Demo;');
+
+    const report = new PlaneIsolationVerifier().verify({ rootDir: root, entryPoints: [entry] });
+    expect(report.violations).toEqual([expect.objectContaining({
+      file: helper, line: 1, kind: 'import_type', specifier: '@opcorbit/plane1-fixture',
+      importChain: [entry, helper, '@opcorbit/plane1-fixture'],
+    })]);
+  });
+
+  it('checks every finite dynamic import branch and recognizes comments between loader tokens', () => {
+    const root = createTempPlane2Tree();
+    const entry = 'plane2/src/api/index.ts';
+    fs.writeFileSync(path.join(root, entry), [
+      'declare const featureEnabled: boolean;',
+      'void import /* loader */ (featureEnabled ? "./safe.js" : "@opcorbit/plane1-fixture");',
+      'require /* loader */ ("@opcorbit/plane1-other-fixture");',
+      '// require("@opcorbit/plane1-comment");',
+    ].join('\n'));
+    const report = new PlaneIsolationVerifier().verify({ rootDir: root, entryPoints: [entry] });
+    expect(report.violations).toEqual([
+      expect.objectContaining({ file: entry, line: 2, kind: 'dynamic_import', specifier: '@opcorbit/plane1-fixture' }),
+      expect.objectContaining({ file: entry, line: 3, kind: 'require', specifier: '@opcorbit/plane1-other-fixture' }),
+    ]);
+  });
+});
+
+it('fails the commercial profile when a loader target cannot be determined statically', () => {
+  const root = createTempPlane2Tree();
+  const entry = 'plane2/src/api/index.ts';
+  fs.writeFileSync(path.join(root, entry), [
+    'declare const target: string;',
+    'void import(target);',
+    'require(target);',
+  ].join('\n'));
+  const report = new PlaneIsolationVerifier().verify({ rootDir: root, entryPoints: [entry] });
+  expect(report.violations).toEqual([
+    expect.objectContaining({ file: entry, line: 2, kind: 'dynamic_import' }),
+    expect.objectContaining({ file: entry, line: 3, kind: 'require' }),
+  ]);
+});
+
+it('checks the fixed module name when a resolved path is converted to a file URL', () => {
+  const root = createTempPlane2Tree();
+  const entry = 'plane2/src/api/index.ts';
+  fs.writeFileSync(path.join(root, entry), [
+    'import { createRequire } from "node:module";',
+    'import { pathToFileURL as toUrl } from "node:url";',
+    'const resolveFromHere = createRequire(import.meta.url);',
+    'void import(toUrl(resolveFromHere.resolve("vitest")).href);',
+    'void import(toUrl(resolveFromHere.resolve("@opcorbit/plane1-fixture")).href);',
+  ].join('\n'));
+  const report = new PlaneIsolationVerifier().verify({ rootDir: root, entryPoints: [entry] });
+  expect(report.violations.map(({ line, kind, specifier }) => ({ line, kind, specifier }))).toEqual([
+    { line: 5, kind: 'dynamic_import', specifier: '@opcorbit/plane1-fixture' },
+    { line: 5, kind: 'create_require', specifier: '@opcorbit/plane1-fixture' },
+  ]);
+});

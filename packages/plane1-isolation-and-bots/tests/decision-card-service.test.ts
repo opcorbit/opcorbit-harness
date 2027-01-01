@@ -189,3 +189,69 @@ describe('DecisionCardService (Needs-You State Machine & Revocation Guards)', ()
     ).toThrowError(StalePolicyEpochError);
   });
 });
+
+describe('Decision approval and settlement boundaries', () => {
+  it('blocks approval with unresolved P0 findings even after a valid challenge', () => {
+    const service = new DecisionCardService();
+    const input = { id: 'p0-card', botId: 'engineer', title: 'Review', summary: 'Open P0', riskLevel: 'high_irreversible' as const, unresolvedP0Count: 1 };
+    const card = service.createCard(input);
+    const challenge = service.initiateDoubleConfirm(card.id);
+    const attempt = {
+      cardId: card.id, actorId: 'reviewer', expectedVersion: card.version, expectedPolicyEpoch: card.policyEpoch,
+      doubleConfirm: {
+        firstConfirmToken: challenge.firstConfirmToken,
+        secondConfirmPhrase: challenge.expectedConfirmPhrase,
+      },
+    };
+    const before = service.getCard(card.id);
+    for (const intent of ['approve', 'adopt_report', 'review_report', 'defer'] as const) {
+      expect(() => service.submitDecision({ ...attempt, action: 'approve', intent })).toThrowError(
+        expect.objectContaining({ code: 'UNRESOLVED_P0' }),
+      );
+      expect(service.getCard(card.id)).toEqual(before);
+    }
+    expect(service.submitDecision({ ...attempt, action: 'reject' }).card.status).toBe('rejected');
+  });
+
+  it('preserves the settled decision receipt on revocation and rejects any second decision', () => {
+    const service = new DecisionCardService();
+    const card = service.createCard({ botId: 'engineer', title: 'Review', summary: 'Clean review' });
+    const attempt = { cardId: card.id, actorId: 'reviewer', expectedPolicyEpoch: card.policyEpoch };
+    const approved = service.submitDecision({ ...attempt, action: 'approve', expectedVersion: card.version });
+    for (const expectedVersion of [card.version, approved.card.version]) {
+      expect(() => service.submitDecision({ ...attempt, expectedVersion, action: 'reject' })).toThrowError(
+        expect.objectContaining({ code: 'CARD_ALREADY_DECIDED' }),
+      );
+    }
+    const revocation = { cardId: card.id, actorId: 'owner', reason: 'Authorization withdrawn' };
+    const revoked = service.revokeCard(revocation);
+    expect(revoked).toMatchObject({
+      status: 'revoked', serverReceiptId: approved.serverReceiptId,
+      decidedBy: approved.card.decidedBy, decidedAt: approved.card.decidedAt, revokedAt: expect.any(String),
+    });
+    expect(service.revokeCard({ ...revocation, reason: 'Duplicate request' })).toEqual(revoked);
+    expect(() => service.submitDecision({ ...attempt, action: 'approve', expectedVersion: revoked.version })).toThrowError(DecisionRevokedError);
+    expect(service.getCard(card.id)).toEqual(revoked);
+  });
+
+  it('requires explicit approval and a current challenge for an irreversible card', () => {
+    const service = new DecisionCardService();
+    const input = { botId: 'engineer', title: 'Review', summary: 'Clean review', riskLevel: 'high_irreversible' as const, requiresDoubleConfirm: false, recommended: true };
+    const card = service.createCard(input);
+    expect(card).toMatchObject({ status: 'pending_verify', requiresDoubleConfirm: true, serverReceiptId: null, decidedAt: null });
+    expect(card).not.toHaveProperty('recommended');
+    const first = service.initiateDoubleConfirm(card.id);
+    const latest = service.initiateDoubleConfirm(card.id);
+    const approval = {
+      cardId: card.id, actorId: 'reviewer', action: 'approve' as const,
+      expectedPolicyEpoch: card.policyEpoch, expectedVersion: card.version,
+    };
+    expect(() => service.submitDecision({ ...approval, doubleConfirm: {
+      firstConfirmToken: first.firstConfirmToken, secondConfirmPhrase: first.expectedConfirmPhrase,
+    } })).toThrowError(DoubleConfirmRequiredError);
+    expect(() => service.submitDecision({ ...approval, expectedVersion: Number.NaN })).toThrowError(OptimisticLockError);
+    expect(service.submitDecision({ ...approval, doubleConfirm: {
+      firstConfirmToken: latest.firstConfirmToken, secondConfirmPhrase: latest.expectedConfirmPhrase,
+    } }).card.status).toBe('approved_persisted');
+  });
+});

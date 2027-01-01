@@ -15,6 +15,7 @@ export interface DecisionCard {
   title: string;
   summary: string;
   riskLevel: DecisionRiskLevel;
+  unresolvedP0Count?: number;
   requiresDoubleConfirm: boolean;
   expectedConfirmPhrase: string | null;
   status: DecisionCardStatus;
@@ -45,6 +46,8 @@ export interface CreateDecisionCardInput {
   title: string;
   summary: string;
   riskLevel?: DecisionRiskLevel;
+  /** Outstanding P0 findings recorded by the review that created this card. */
+  unresolvedP0Count?: number;
   requiresDoubleConfirm?: boolean;
   confirmPhrase?: string;
 }

@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import ts from 'typescript';
-import { extractModuleSpecifiers, type ExtractedImportKind } from './ast-scanner.js';
+import { extractModuleSpecifiers, UNRESOLVED_MODULE_LOAD_SENTINEL, type ExtractedImportKind } from './ast-scanner.js';
 import {
   DEFAULT_FORBIDDEN_RULES,
   matchForbiddenRule,
@@ -270,10 +270,13 @@ function resolveLocalModules(
   rootDir: string,
   pathAliases: Record<string, string>,
   tsconfigMappings: readonly TsconfigPathMapping[],
+  fileReference: boolean,
 ): Array<{ resolvedPath: string; realPath: string | null; existsOnDisk: boolean }> {
   const candidates: string[] = [];
 
-  if (
+  if (fileReference) {
+    candidates.push(path.resolve(path.dirname(fromFile), normalizeToPosix(specifier)));
+  } else if (
     specifier.startsWith('./') ||
     specifier.startsWith('../') ||
     specifier === '.' ||
@@ -453,6 +456,7 @@ export class PlaneIsolationVerifier {
           rootDir,
           pathAliases,
           tsconfigMappings,
+          item.fileReference === true,
         );
 
         let matchedRule = matchForbiddenRule(item.specifier, null, rules);
@@ -475,6 +479,9 @@ export class PlaneIsolationVerifier {
           }
         }
 
+        if (!matchedRule && escapedTarget === null && item.unresolved) {
+          matchedRule = matchForbiddenRule(UNRESOLVED_MODULE_LOAD_SENTINEL, null, rules);
+        }
         if (matchedRule || escapedTarget !== null) {
           const ruleId = matchedRule ? matchedRule.id : 'R4-01-SYMLINK-ESCAPE';
           const category = matchedRule ? matchedRule.category : 'symlink_escape';

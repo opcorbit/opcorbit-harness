@@ -36,6 +36,13 @@ export interface BoundaryStructuralViolation {
 
 export const DEFAULT_FORBIDDEN_RULES: readonly ForbiddenImportRule[] = [
   {
+    id: 'R4-01-UNRESOLVED-MODULE-LOAD',
+    category: 'plane1_package',
+    description: 'Commercial module loaders must have statically identifiable targets.',
+    specifierPatterns: [/^__UNRESOLVED_MODULE_LOAD__$/],
+    resolvedPathPatterns: [],
+  },
+  {
     id: 'R4-01-PLANE1-PKG',
     category: 'plane1_package',
     description: 'Plane 2 commercial build must not reference any @opcorbit/plane1-* or packages/plane1-* module.',

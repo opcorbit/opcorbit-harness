@@ -240,3 +240,87 @@ describe('OrchestrationEngine (Parallel Dispatch, Blind Review Lock, Mailbox Ded
     expect(wakes).toHaveLength(3);
   });
 });
+
+describe('Orchestration failure, cancellation and replay boundaries', () => {
+  function createRun() {
+    const engine = new OrchestrationEngine();
+    const run = engine.createRun({ id: 'run', rootBotId: 'root', repoSlug: 'org/repo', title: 'Workflow' });
+    return { engine, run, runId: run.id };
+  }
+
+  it('blocks late direct dependents and releases the unready DAG in dependency order after retry', () => {
+    const { engine, runId } = createRun();
+    const add = (id: string, ...dependsOnTaskIds: string[]) =>
+      engine.createTask({ id, runId, title: id, dependsOnTaskIds });
+    add('build');
+    add('review', 'build');
+    add('publish', 'review');
+    const dispatch = (taskId: string) => engine.dispatchParallel(runId, [{ taskId, workerBotId: 'worker' }])[0]!;
+    const settle = (dispatchId: string, outcome: 'succeeded' | 'failed') =>
+      engine.completeDispatch({ dispatchId, outcome, summary: outcome });
+    const first = dispatch('build');
+    settle(first.id, 'failed');
+    expect(add('audit', 'build', 'publish').status).toBe('blocked');
+    expect(engine.getTask('review').status).toBe('blocked');
+    expect(engine.getTask('publish').status).toBe('pending');
+    expect(engine.listReadyTasks(runId)).toEqual([]);
+
+    const retry = engine.retryFailedTask(runId, { taskId: 'build', workerBotId: 'worker' }, first.id);
+    expect(() => settle(first.id, 'succeeded')).toThrowError(expect.objectContaining({ code: 'DISPATCH_ALREADY_SETTLED' }));
+    expect(settle(retry.id, 'succeeded').newlyReadyTaskIds).toEqual(['review']);
+    expect(engine.getTask('publish').status).toBe('pending');
+    expect(settle(dispatch('review').id, 'succeeded').newlyReadyTaskIds).toEqual(['publish']);
+    expect(settle(dispatch('publish').id, 'succeeded').newlyReadyTaskIds).toEqual(['audit']);
+    expect(settle(dispatch('audit').id, 'succeeded').run.status).toBe('completed');
+  });
+
+  it('cancels pending and active work once and rejects new work, retries and late receipts', () => {
+    const { engine, runId } = createRun();
+    for (const id of ['completed', 'failed', 'active', 'ready', 'dependent']) {
+      engine.createTask({ id, runId, title: id, dependsOnTaskIds: id === 'dependent' ? ['active'] : [] });
+    }
+    const [done, failed, active] = engine.dispatchParallel(runId, ['completed', 'failed', 'active'].map((taskId) => ({ taskId, workerBotId: 'worker' })));
+    engine.completeDispatch({ dispatchId: done!.id, outcome: 'succeeded', summary: 'done' });
+    engine.completeDispatch({ dispatchId: failed!.id, outcome: 'failed', summary: 'fail' });
+    const wakes = engine.getWakeLog();
+    const cancelled = engine.cancelRun(runId);
+    expect(cancelled).toMatchObject({ status: 'cancelled', completedAt: expect.any(String) });
+    expect(engine.cancelRun(runId)).toEqual(cancelled);
+    expect(engine.listTasksForRun(runId).map(({ status }) => status)).toEqual(['succeeded', 'failed', 'cancelled', 'cancelled', 'cancelled']);
+    expect(engine.getTask('active')).toMatchObject({ mergeAllowed: false, terminalAt: cancelled.completedAt });
+    expect(() => engine.createTask({ id: 'late', runId, title: 'Late' })).toThrowError(expect.objectContaining({ code: 'RUN_CANCELLED' }));
+    expect(() => engine.retryFailedTask(runId, { taskId: 'failed', workerBotId: 'worker' }, failed!.id)).toThrowError(expect.objectContaining({ code: 'RUN_CANCELLED' }));
+    expect(() => engine.completeDispatch({ dispatchId: active!.id, outcome: 'succeeded', summary: 'late' }))
+      .toThrowError(expect.objectContaining({ code: 'DISPATCH_ALREADY_SETTLED' }));
+    expect(engine.getRun(runId)).toEqual(cancelled);
+    expect(engine.getWakeLog()).toEqual(wakes);
+  });
+
+  it('rejects invalid edges and never lets changes to returned dependencies alter the graph', () => {
+    const { engine, runId } = createRun();
+    const task = { id: 'first', runId, title: 'First' };
+    expect(() => engine.createTask({ ...task, dependsOnTaskIds: ['first'] })).toThrowError(expect.objectContaining({ code: 'DAG_CYCLE' }));
+    expect(() => engine.createTask({ ...task, dependsOnTaskIds: ['second'] })).toThrowError(expect.objectContaining({ code: 'INVALID_DEPENDENCY' }));
+    engine.createTask(task);
+    const next = engine.createTask({ id: 'second', runId, title: 'Second', dependsOnTaskIds: ['first'] });
+    next.dependsOnTaskIds.push('second');
+    const foreign = engine.createRun({ rootBotId: 'other-root', repoSlug: 'org/other', title: 'Other' });
+    expect(() => engine.createTask({ runId: foreign.id, title: 'Cross-run', dependsOnTaskIds: ['first'] }))
+      .toThrowError(expect.objectContaining({ code: 'INVALID_DEPENDENCY' }));
+    expect(engine.getTask(next.id).dependsOnTaskIds).toEqual(['first']);
+  });
+
+  it('rejects mailbox request IDs reused on another route without exposing or replaying the first delivery', () => {
+    const { engine, runId } = createRun();
+    const input = { requestId: 'mail-request', fromBotId: 'worker', toBotId: 'root', runId, messageType: 'question' as const, subject: 'Question', body: 'Review needed' };
+    const first = engine.sendMailboxMessage(input);
+    expect(engine.sendMailboxMessage({ ...input, requestId: ' mail-request ' })).toEqual({
+      message: first.message, deduplicated: true, wokeRecipient: false,
+    });
+    for (const changed of [{ fromBotId: 'other' }, { toBotId: 'other' }, { runId: 'other' }]) {
+      expect(() => engine.sendMailboxMessage({ ...input, ...changed })).toThrowError(expect.objectContaining({ code: 'MAILBOX_REQUEST_CONFLICT' }));
+    }
+    expect(engine.getWakeLog()).toHaveLength(1);
+    expect(engine.listMailboxForBot('other')).toEqual([]);
+  });
+});
