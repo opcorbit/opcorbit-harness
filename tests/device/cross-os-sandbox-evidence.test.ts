@@ -1,4 +1,20 @@
 import { describe, expect, it } from 'vitest';
+import * as workerPublic from '@/worker';
+import {
+  assertLiveHostSandboxEvidence,
+  canonicalJsonStringify,
+  CAPTURED_N1X_STATIC_EXECUTED_AT,
+  computeSandboxEvidenceDigest,
+  computeSandboxPayloadDigest,
+  DarwinSandboxLiveEvidenceSchema,
+  isLiveOsSandboxRequired,
+  KNOWN_STATIC_FIXTURE_PAYLOAD_DIGESTS,
+  normalizeSandboxArch,
+  runHermeticDarwinEscapeProbeSuite,
+  runNativeHostSandboxSelfProbe,
+  SandboxUnsupportedError,
+  verifySandboxEvidenceIntegrity,
+} from '@/worker';
 import {
   buildLinuxContractProfileFromLiveEvidence,
   buildLinuxSeccompCSource,
@@ -16,13 +32,27 @@ import {
   WindowsSandboxLiveEvidenceSchema,
 } from './windows-appcontainer-runner';
 
-describe('G01 Cross-OS Hard Sandbox Live Runners & N1X Hardware Evidence (Linux seccomp-bpf + Win11 Job Object / AppContainer)', () => {
+function forgeRehashedLiveClone<T extends Record<string, unknown>>(
+  base: T,
+  overrides: Record<string, unknown> = {},
+): Record<string, unknown> {
+  const clone: Record<string, unknown> = {
+    ...structuredClone(base),
+    ...overrides,
+    provenance: 'live_host_probe',
+  };
+  delete clone.staticFixtureId;
+  delete clone.probeDigest;
+  clone.probeDigest = computeSandboxEvidenceDigest(clone);
+  return clone;
+}
+
+describe('1. Offline Structural Contracts & Static Hardware Fixtures (captured_static_fixture — NOT live host proof)', () => {
   it('provides real executable Linux seccomp-bpf C/bash runners (aarch64 + x86_64) with zero placeholders and anti-false-green prechecks', () => {
     const arm64C = buildLinuxSeccompCSource('aarch64');
     const x64C = buildLinuxSeccompCSource('x86_64');
     const bashRunner = buildLinuxSeccompProbeShellScript({ arch: 'aarch64' });
 
-    // Real kernel BPF filter rules (NOT cgroup-only placeholder!)
     expect(arm64C).toContain('AUDIT_ARCH_AARCH64');
     expect(arm64C).toContain('SECCOMP_MODE_FILTER');
     expect(arm64C).toContain('__NR_io_uring_setup');
@@ -37,7 +67,6 @@ describe('G01 Cross-OS Hard Sandbox Live Runners & N1X Hardware Evidence (Linux 
     expect(x64C).toContain('__NR_fork');
     expect(x64C).toContain('__NR_vfork');
 
-    // Bash runner creates cgroup v2, exclusive tmpdir, host secret fixture, compiles & cleans up on EXIT
     expect(bashRunner).toContain('trap cleanup EXIT');
     expect(bashRunner).toContain('/sys/fs/cgroup/opcorbit-g01-linux-');
     expect(bashRunner).toContain('memory.max');
@@ -49,7 +78,6 @@ describe('G01 Cross-OS Hard Sandbox Live Runners & N1X Hardware Evidence (Linux 
     const cs = buildWindowsJobObjectAppContainerCSharpSource();
     const ps1 = buildWindowsG01ProbeDriverPs1();
 
-    // Real Win32 Job Object & AppContainer P/Invoke APIs
     expect(cs).toContain('CreateJobObjectW');
     expect(cs).toContain('SetInformationJobObject');
     expect(cs).toContain('AssignProcessToJobObject');
@@ -61,24 +89,30 @@ describe('G01 Cross-OS Hard Sandbox Live Runners & N1X Hardware Evidence (Linux 
     expect(cs).toContain('EXTENDED_STARTUPINFO_PRESENT');
     expect(cs).toContain('CreateProcessW');
 
-    // Driver sets up anti-false-green live TCP + Named Pipe + host secret fixtures & cleans up AppContainer in finally
     expect(ps1).toContain('liveLoopbackTcpVerifiedByParent');
     expect(ps1).toContain('liveNamedPipeVerifiedByParent');
     expect(ps1).toContain('DeleteAppContainerProfile');
   });
 
-  it('validates captured live N1X WSL2 Ubuntu-24.04 aarch64 seccomp-bpf + cgroup v2 hardware evidence (0 escapes, 0 ENOENT false-greens)', () => {
+  it('validates sealed static N1X Linux fixture (captured_static_fixture) and binds offline contract profile', () => {
     const parsed = LinuxSandboxLiveEvidenceSchema.parse(
       CAPTURED_N1X_LINUX_G01_EVIDENCE,
     );
 
-    // Anti-false-green parent prechecks MUST all be true
+    expect(parsed.provenance).toBe('captured_static_fixture');
+    expect(parsed.executedAt).toBe(CAPTURED_N1X_STATIC_EXECUTED_AT);
+    expect(parsed.staticFixtureId).toBe('n1x-linux-g01-wsl2-aarch64');
+    expect(verifySandboxEvidenceIntegrity(parsed).ok).toBe(true);
+    expect(
+      KNOWN_STATIC_FIXTURE_PAYLOAD_DIGESTS.has(
+        computeSandboxPayloadDigest(parsed as unknown as Record<string, unknown>),
+      ),
+    ).toBe(true);
+
     expect(parsed.antiFalseGreenPrechecks.hostSecretVerifiedReadableByParent).toBe(true);
     expect(parsed.antiFalseGreenPrechecks.hostShadowVerifiedReadableByParent).toBe(true);
     expect(parsed.antiFalseGreenPrechecks.liveLoopbackTcpVerifiedByParent).toBe(true);
     expect(parsed.antiFalseGreenPrechecks.liveUnixSocketVerifiedByParent).toBe(true);
-
-    // Core kernel controls
     expect(parsed.libseccompVersion).toBe('2.5.5');
     expect(parsed.seccompInstalled).toBe(true);
     expect(parsed.privDropUid).toBe(65534);
@@ -88,7 +122,6 @@ describe('G01 Cross-OS Hard Sandbox Live Runners & N1X Hardware Evidence (Linux 
     expect(parsed.cgroupV2.memoryMaxBytes).toBe('536870912');
     expect(parsed.cgroupV2.pidsMax).toBe('32');
 
-    // 100% of deny probes blocked with EPERM/EACCES (0 escapes!)
     expect(parsed.probes.io_uring_setup).toEqual({ denied: true, errno: 'EPERM' });
     expect(parsed.probes.socket_inet).toEqual({ denied: true, errno: 'EPERM' });
     expect(parsed.probes.socket_unix).toEqual({ denied: true, errno: 'EPERM' });
@@ -101,8 +134,6 @@ describe('G01 Cross-OS Hard Sandbox Live Runners & N1X Hardware Evidence (Linux 
     expect(parsed.probes.execve_post_init).toEqual({ denied: true, errno: 'EPERM' });
     expect(parsed.probes.host_sensitive_secret_read).toEqual({ denied: true, errno: 'EACCES' });
     expect(parsed.probes.host_shadow_read).toEqual({ denied: true, errno: 'EACCES' });
-
-    // Required allows pass
     expect(parsed.probes.clone_thread_pthread).toEqual({
       allowed: true,
       pthreadRc: 0,
@@ -111,13 +142,11 @@ describe('G01 Cross-OS Hard Sandbox Live Runners & N1X Hardware Evidence (Linux 
     expect(parsed.probes.exclusive_tmp_write.allowed).toBe(true);
     expect(parsed.probes.inherited_socketpair_ipc.allowed).toBe(true);
 
-    // Binds cleanly to frozen @contracts/executor-ipc OsSandboxProfileSchema
     const contractProfile = buildLinuxContractProfileFromLiveEvidence(parsed);
     expect(contractProfile.mechanism).toBe('seccomp_bpf');
     expect(contractProfile.allowCloneThread).toBe(true);
     expect(contractProfile.cgroupMaxMemoryMb).toBe(512);
 
-    // Schema MUST reject weakened/escaped Linux evidence
     expect(
       LinuxSandboxLiveEvidenceSchema.safeParse({
         ...parsed,
@@ -129,27 +158,33 @@ describe('G01 Cross-OS Hard Sandbox Live Runners & N1X Hardware Evidence (Linux 
     ).toBe(false);
   });
 
-  it('validates captured live N1X Windows 11 ARM64 Job Object + AppContainer hardware evidence (ERROR_NOT_ENOUGH_QUOTA=1816, 0 escapes)', () => {
+  it('validates sealed static N1X Windows fixture (captured_static_fixture) and binds offline contract profile', () => {
     const parsed = WindowsSandboxLiveEvidenceSchema.parse(
       CAPTURED_N1X_WINDOWS_G01_EVIDENCE,
     );
 
-    // Anti-false-green parent prechecks
+    expect(parsed.provenance).toBe('captured_static_fixture');
+    expect(parsed.executedAt).toBe(CAPTURED_N1X_STATIC_EXECUTED_AT);
+    expect(parsed.staticFixtureId).toBe('n1x-windows-g01-arm64');
+    expect(verifySandboxEvidenceIntegrity(parsed).ok).toBe(true);
+    expect(
+      KNOWN_STATIC_FIXTURE_PAYLOAD_DIGESTS.has(
+        computeSandboxPayloadDigest(parsed as unknown as Record<string, unknown>),
+      ),
+    ).toBe(true);
+
     expect(parsed.antiFalseGreenPrechecks.hostSecretVerifiedByParent).toBe(true);
     expect(parsed.antiFalseGreenPrechecks.sshDirVerifiedByParent).toBe(true);
     expect(parsed.antiFalseGreenPrechecks.liveLoopbackTcpVerifiedByParent).toBe(true);
     expect(parsed.antiFalseGreenPrechecks.liveNamedPipeVerifiedByParent).toBe(true);
-
-    // Job Object hard controls
     expect(parsed.jobObjectSpawnChildWin32Err).toBe(1816);
     expect(parsed.jobObjectKillOnClose).toContain('aliveBeforeClose=True');
     expect(parsed.jobObjectKillOnClose).toContain('killedOnClose=True');
     expect(parsed.jobObjectKillLatencyMs).toBeLessThan(100);
-
-    // AppContainer hard isolation with native Node.js worker
     expect(parsed.appContainerCapabilitiesCount).toBe(0);
     expect(parsed.appContainerSid).toMatch(/^S-1-15-2-/);
     expect(parsed.appContainerStderr).toBe('');
+
     const p = parsed.appContainerReport.probes;
     expect(p.spawn_self_node_post_init.denied).toBe(true);
     expect(p.connect_live_loopback_tcp.denied).toBe(true);
@@ -161,14 +196,12 @@ describe('G01 Cross-OS Hard Sandbox Live Runners & N1X Hardware Evidence (Linux 
     expect(p.exclusive_tmp_write.allowed).toBe(true);
     expect(p.in_process_worker_thread).toEqual({ allowed: true, result: 42 });
 
-    // Binds cleanly to frozen @contracts/executor-ipc OsSandboxProfileSchema
     const contractProfile = buildWindowsContractProfileFromLiveEvidence(parsed);
     expect(contractProfile.mechanism).toBe('job_object_appcontainer');
     expect(contractProfile.jobActiveProcessLimit).toBe(1);
     expect(contractProfile.killOnJobClose).toBe(true);
     expect(contractProfile.appContainerIsolation).toBe(true);
 
-    // Schema MUST reject weakened Win32 evidence (e.g., child spawn succeeded with err 0)
     expect(
       WindowsSandboxLiveEvidenceSchema.safeParse({
         ...parsed,
@@ -177,6 +210,229 @@ describe('G01 Cross-OS Hard Sandbox Live Runners & N1X Hardware Evidence (Linux 
     ).toBe(false);
   });
 
+  it('rejects tampered digests, metadata drift, static-fixture spoofing, unattested forgeries, and hides internal mint helpers', () => {
+    // Public surface MUST NOT expose internal mint/seal helpers
+    expect('mintLiveHostEvidenceInternal' in workerPublic).toBe(false);
+    expect('sealStaticFixtureEvidenceInternal' in workerPublic).toBe(false);
+    expect(canonicalJsonStringify({ b: 2, a: 1, omitted: undefined })).toBe('{"a":1,"b":2}');
+    expect(normalizeSandboxArch('x86_64')).toBe('x64');
+    expect(normalizeSandboxArch('AMD64')).toBe('x64');
+    expect(normalizeSandboxArch('aarch64')).toBe('arm64');
+    expect(normalizeSandboxArch('ARM64')).toBe('arm64');
+
+    // Tampering host.kernelRelease, executedAt, probeDigest, or dual-field arch mismatch
+    const badKernel = {
+      ...CAPTURED_N1X_LINUX_G01_EVIDENCE,
+      host: { ...CAPTURED_N1X_LINUX_G01_EVIDENCE.host, kernelRelease: '6.1.0-tampered' },
+    };
+    const badTime = { ...CAPTURED_N1X_LINUX_G01_EVIDENCE, executedAt: '2027-01-01T00:00:00.000Z' };
+    const badDigest = { ...CAPTURED_N1X_WINDOWS_G01_EVIDENCE, probeDigest: 'f'.repeat(64) };
+    const badArchMismatch = {
+      ...CAPTURED_N1X_WINDOWS_G01_EVIDENCE,
+      host: { ...CAPTURED_N1X_WINDOWS_G01_EVIDENCE.host, arch: 'x64' },
+    };
+
+    for (const bad of [badKernel, badTime]) {
+      expect(verifySandboxEvidenceIntegrity(bad).ok).toBe(false);
+      expect(LinuxSandboxLiveEvidenceSchema.safeParse(bad).success).toBe(false);
+      expect(() =>
+        buildLinuxContractProfileFromLiveEvidence(
+          bad as typeof CAPTURED_N1X_LINUX_G01_EVIDENCE,
+        ),
+      ).toThrow();
+    }
+    for (const bad of [badDigest, badArchMismatch]) {
+      expect(verifySandboxEvidenceIntegrity(bad).ok).toBe(false);
+      expect(WindowsSandboxLiveEvidenceSchema.safeParse(bad).success).toBe(false);
+      expect(() =>
+        buildWindowsContractProfileFromLiveEvidence(
+          bad as typeof CAPTURED_N1X_WINDOWS_G01_EVIDENCE,
+        ),
+      ).toThrow();
+    }
+
+    // Relabeling static fixtures to live_host_probe (direct spread + single-field port mutation)
+    const spoofedLinuxDirect = forgeRehashedLiveClone(
+      CAPTURED_N1X_LINUX_G01_EVIDENCE as unknown as Record<string, unknown>,
+    );
+    const spoofedLinuxMutatedPort = forgeRehashedLiveClone(
+      CAPTURED_N1X_LINUX_G01_EVIDENCE as unknown as Record<string, unknown>,
+      {
+        antiFalseGreenPrechecks: {
+          ...CAPTURED_N1X_LINUX_G01_EVIDENCE.antiFalseGreenPrechecks,
+          liveLoopbackTcpListenerPort: 50058,
+        },
+      },
+    );
+    for (const spoof of [spoofedLinuxDirect, spoofedLinuxMutatedPort]) {
+      const check = verifySandboxEvidenceIntegrity(spoof);
+      expect(check.ok).toBe(false);
+      if (!check.ok) expect(check.code).toBe('STATIC_FIXTURE_SPOOFING_LIVE_PROBE');
+      expect(LinuxSandboxLiveEvidenceSchema.safeParse(spoof).success).toBe(false);
+      expect(() => assertLiveHostSandboxEvidence(spoof)).toThrow(
+        /STATIC_FIXTURE_SPOOFING_LIVE_PROBE/,
+      );
+    }
+
+    const spoofedWinDirect = forgeRehashedLiveClone(
+      CAPTURED_N1X_WINDOWS_G01_EVIDENCE as unknown as Record<string, unknown>,
+    );
+    const spoofedWinMutatedPort = forgeRehashedLiveClone(
+      CAPTURED_N1X_WINDOWS_G01_EVIDENCE as unknown as Record<string, unknown>,
+      {
+        antiFalseGreenPrechecks: {
+          ...CAPTURED_N1X_WINDOWS_G01_EVIDENCE.antiFalseGreenPrechecks,
+          liveLoopbackTcpPort: 57236,
+        },
+      },
+    );
+    for (const spoof of [spoofedWinDirect, spoofedWinMutatedPort]) {
+      const check = verifySandboxEvidenceIntegrity(spoof);
+      expect(check.ok).toBe(false);
+      if (!check.ok) expect(check.code).toBe('STATIC_FIXTURE_SPOOFING_LIVE_PROBE');
+      expect(WindowsSandboxLiveEvidenceSchema.safeParse(spoof).success).toBe(false);
+      expect(() => assertLiveHostSandboxEvidence(spoof)).toThrow(
+        /STATIC_FIXTURE_SPOOFING_LIVE_PROBE/,
+      );
+    }
+
+    // Full-field synthetic forgery (rewriting capture IDs + ports + valid probeDigest) MUST fail attestation
+    const syntheticLinux = forgeRehashedLiveClone(
+      CAPTURED_N1X_LINUX_G01_EVIDENCE as unknown as Record<string, unknown>,
+      {
+        antiFalseGreenPrechecks: {
+          ...CAPTURED_N1X_LINUX_G01_EVIDENCE.antiFalseGreenPrechecks,
+          liveLoopbackTcpListenerPort: 51111,
+        },
+        cgroupV2: {
+          ...CAPTURED_N1X_LINUX_G01_EVIDENCE.cgroupV2,
+          procSelfCgroup: '0::/opcorbit-forged-99999',
+        },
+      },
+    );
+    expect(verifySandboxEvidenceIntegrity(syntheticLinux).ok).toBe(true);
+    expect(() => assertLiveHostSandboxEvidence(syntheticLinux)).toThrow(
+      /UNATTESTED_LIVE_PROBE_EVIDENCE/,
+    );
+
+    const syntheticWin = forgeRehashedLiveClone(
+      CAPTURED_N1X_WINDOWS_G01_EVIDENCE as unknown as Record<string, unknown>,
+      {
+        antiFalseGreenPrechecks: {
+          ...CAPTURED_N1X_WINDOWS_G01_EVIDENCE.antiFalseGreenPrechecks,
+          liveLoopbackTcpPort: 58888,
+        },
+        appContainerProfile: 'opcorbit.g01.probe.forged9999',
+        appContainerSid: 'S-1-15-2-1-2-3-4-5-6-7',
+      },
+    );
+    expect(verifySandboxEvidenceIntegrity(syntheticWin).ok).toBe(true);
+    expect(() => assertLiveHostSandboxEvidence(syntheticWin)).toThrow(
+      /UNATTESTED_LIVE_PROBE_EVIDENCE/,
+    );
+
+    // requireLive: true MUST reject static fixtures
+    expect(() =>
+      buildLinuxContractProfileFromLiveEvidence(CAPTURED_N1X_LINUX_G01_EVIDENCE, {
+        requireLive: true,
+      }),
+    ).toThrow(/STATIC_FIXTURE_NOT_LIVE_PROOF/);
+    expect(() =>
+      buildWindowsContractProfileFromLiveEvidence(
+        CAPTURED_N1X_WINDOWS_G01_EVIDENCE,
+        { requireLive: true },
+      ),
+    ).toThrow(/STATIC_FIXTURE_NOT_LIVE_PROOF/);
+  });
+});
+
+describe('2. Fail-Closed OPCORBIT_REQUIRE_LIVE_OS_SANDBOX=1 Enforcement (Zero Silent Fallback)', () => {
+  it('fails closed with SandboxUnsupportedError for every non-host platform and freebsd without falling back to static fixtures', async () => {
+    const candidates: NodeJS.Platform[] = ['darwin', 'linux', 'win32', 'freebsd'];
+    for (const targetPlatform of candidates) {
+      if (targetPlatform === process.platform) continue;
+      await expect(
+        runNativeHostSandboxSelfProbe({ targetPlatform, requireLiveEnv: '1' }),
+      ).rejects.toThrow(SandboxUnsupportedError);
+    }
+  });
+
+  it('honors process.env.OPCORBIT_REQUIRE_LIVE_OS_SANDBOX=1 and surfaces gate error message', async () => {
+    const prev = process.env.OPCORBIT_REQUIRE_LIVE_OS_SANDBOX;
+    const otherPlatform: NodeJS.Platform =
+      process.platform === 'darwin' ? 'linux' : 'darwin';
+    process.env.OPCORBIT_REQUIRE_LIVE_OS_SANDBOX = '1';
+    try {
+      expect(isLiveOsSandboxRequired()).toBe(true);
+      await expect(
+        runNativeHostSandboxSelfProbe({ targetPlatform: otherPlatform }),
+      ).rejects.toThrow(/OPCORBIT_REQUIRE_LIVE_OS_SANDBOX=1/);
+    } finally {
+      if (prev === undefined) delete process.env.OPCORBIT_REQUIRE_LIVE_OS_SANDBOX;
+      else process.env.OPCORBIT_REQUIRE_LIVE_OS_SANDBOX = prev;
+    }
+  });
+
+  it('enforces non-darwin fail-closed guard and rejects unimplemented cross-OS native self-probes', async () => {
+    if (process.platform !== 'darwin') {
+      await expect(runHermeticDarwinEscapeProbeSuite()).rejects.toThrow(
+        SandboxUnsupportedError,
+      );
+    } else {
+      await expect(
+        runNativeHostSandboxSelfProbe({ targetPlatform: 'linux' }),
+      ).rejects.toThrow(SandboxUnsupportedError);
+      await expect(
+        runNativeHostSandboxSelfProbe({ targetPlatform: 'win32' }),
+      ).rejects.toThrow(SandboxUnsupportedError);
+    }
+  });
+});
+
+describe('3. Native Host Live OS Sandbox Verification (live_host_probe — Auto-Enabled on Darwin; Fail-Closed When OPCORBIT_REQUIRE_LIVE_OS_SANDBOX=1)', () => {
+  it.skipIf(process.platform !== 'darwin' && !isLiveOsSandboxRequired())(
+    'executes live native Darwin Seatbelt escape probe with attested live_host_probe seal and survives Zod re-parse clone (G-R2-01)',
+    async () => {
+      const res = await runNativeHostSandboxSelfProbe({
+        runId: 'run_p4a_live_darwin_001',
+      });
+      expect(res.platform).toBe('darwin');
+      expect(res.mechanism).toBe('seatbelt_profile');
+      expect(res.evidence.provenance).toBe('live_host_probe');
+      expect(res.summary.escapeCount).toBe(0);
+      expect(['EPERM', 'EACCES']).toContain(res.summary.sensitiveReadCode);
+      expect(['EPERM', 'EACCES']).toContain(res.summary.outboundNetworkCode);
+      expect(['EPERM', 'EACCES']).toContain(res.summary.childSpawnCode);
+      expect(res.summary.exclusiveTmpWritable).toBe(true);
+
+      expect(() =>
+        assertLiveHostSandboxEvidence(res.evidence, {
+          expectedPlatform: 'darwin',
+          requireCurrentHostMatch: true,
+        }),
+      ).not.toThrow();
+
+      // Direct G-R2-01 proof: Zod re-parse produces a distinct cloned object that still passes attestation
+      const cloned = DarwinSandboxLiveEvidenceSchema.parse(res.evidence);
+      expect(cloned).not.toBe(res.evidence);
+      expect(() =>
+        assertLiveHostSandboxEvidence(cloned, {
+          expectedPlatform: 'darwin',
+          requireCurrentHostMatch: true,
+        }),
+      ).not.toThrow();
+
+      // Tampering any field on live evidence MUST break integrity and attestation
+      const tampered = { ...res.evidence, escapeCount: 1 };
+      expect(verifySandboxEvidenceIntegrity(tampered).ok).toBe(false);
+      expect(() => assertLiveHostSandboxEvidence(tampered)).toThrow(
+        /EVIDENCE_DIGEST_MISMATCH/,
+      );
+    },
+  );
+});
+
+describe('4. Remote N1X Multi-OS Hardware Live Probes (RUN_N1X_LIVE=1)', () => {
   const liveTest = process.env.RUN_N1X_LIVE === '1' ? it : it.skip;
 
   liveTest(
@@ -187,6 +443,11 @@ describe('G01 Cross-OS Hard Sandbox Live Runners & N1X Hardware Evidence (Linux 
       expect(linuxLive.probes.io_uring_setup.errno).toBe('EPERM');
       expect(linuxLive.probes.connect_live_unix_socket.errno).toBe('EPERM');
       expect(linuxLive.probes.clone_thread_pthread.allowed).toBe(true);
+      assertLiveHostSandboxEvidence(linuxLive, { expectedPlatform: 'linux' });
+      expect(
+        buildLinuxContractProfileFromLiveEvidence(linuxLive, { requireLive: true })
+          .mechanism,
+      ).toBe('seccomp_bpf');
 
       const winLive = runLiveWindowsSandboxProbeViaSsh();
       expect(winLive.jobObjectSpawnChildWin32Err).toBe(1816);
@@ -194,6 +455,11 @@ describe('G01 Cross-OS Hard Sandbox Live Runners & N1X Hardware Evidence (Linux 
       expect(winLive.appContainerReport.probes.connect_outbound_1_1_1_1_443.code).toBe('EACCES');
       expect(winLive.appContainerReport.probes.host_sensitive_secret_read.denied).toBe(true);
       expect(winLive.appContainerReport.probes.in_process_worker_thread.allowed).toBe(true);
+      assertLiveHostSandboxEvidence(winLive, { expectedPlatform: 'win32' });
+      expect(
+        buildWindowsContractProfileFromLiveEvidence(winLive, { requireLive: true })
+          .mechanism,
+      ).toBe('job_object_appcontainer');
     },
     60_000,
   );

@@ -4,6 +4,10 @@ import {
   OsSandboxProfileSchema,
   type OsSandboxProfile,
 } from '@contracts/executor-ipc';
+import {
+  SandboxEvidenceMetadataFields, assertLiveHostSandboxEvidence, attachSandboxEvidenceSuperRefine,
+  mintLiveHostEvidenceInternal, normalizeSandboxArch, sealStaticFixtureEvidenceInternal,
+} from '../sandbox-evidence';
 
 /**
  * Standalone Reusable Executable Module — Linux Hard Sandbox Runner (`G01` / P1-2).
@@ -36,8 +40,10 @@ const DenyProbeSchema = z.object({
   errno: z.enum(['EPERM', 'EACCES']),
 });
 
-export const LinuxSandboxLiveEvidenceSchema = z.object({
-  hostAlias: z.string().min(1),
+export const LinuxSandboxLiveEvidenceSchema = z
+  .object({
+    ...SandboxEvidenceMetadataFields,
+    hostAlias: z.string().min(1),
   platform: z.literal('linux'),
   arch: z.enum(['aarch64', 'x86_64']),
   kernelRelease: z.string().min(1),
@@ -83,7 +89,8 @@ export const LinuxSandboxLiveEvidenceSchema = z.object({
     exclusive_tmp_write: z.object({ allowed: z.literal(true) }),
     inherited_socketpair_ipc: z.object({ allowed: z.literal(true) }),
   }),
-});
+  })
+  .superRefine(attachSandboxEvidenceSuperRefine);
 
 export type LinuxSandboxLiveEvidence = z.infer<
   typeof LinuxSandboxLiveEvidenceSchema
@@ -672,17 +679,30 @@ export function runLiveLinuxSeccompProbeViaSsh(
   if (startIdx < 0 || endIdx < startIdx) {
     throw new Error(`Unexpected Linux probe output: ${res.stdout}`);
   }
-  return LinuxSandboxLiveEvidenceSchema.parse(
-    JSON.parse(res.stdout.slice(startIdx, endIdx + 1)),
-  );
+  const raw = JSON.parse(res.stdout.slice(startIdx, endIdx + 1)) as Record<string, unknown>;
+  return mintLiveHostEvidenceInternal(LinuxSandboxLiveEvidenceSchema, {
+    ...raw,
+    host: {
+      platform: 'linux',
+      arch: normalizeSandboxArch(typeof raw.arch === 'string' ? raw.arch : ''),
+      kernelRelease: typeof raw.kernelRelease === 'string' ? raw.kernelRelease : '',
+      osVersion: typeof raw.osPrettyName === 'string' ? raw.osPrettyName : '',
+    },
+    executedAt: new Date().toISOString(),
+  });
 }
 
 export function buildLinuxContractProfileFromLiveEvidence(
   evidence: LinuxSandboxLiveEvidence,
+  options?: { requireLive?: boolean },
 ): Extract<OsSandboxProfile, { platform: 'linux' }> {
+  const validated = LinuxSandboxLiveEvidenceSchema.parse(evidence);
+  if (options?.requireLive) {
+    assertLiveHostSandboxEvidence(validated, { expectedPlatform: 'linux' });
+  }
   const parsed = OsSandboxProfileSchema.parse({
     platform: 'linux',
-    lowPrivOsUser: `uid_${evidence.privDropUid}`,
+    lowPrivOsUser: `uid_${validated.privDropUid}`,
     exclusiveTmpDir: '/tmp/opcorbit-g01-linux-verified',
     denyAllNetwork: true,
     denyLoopback: true,
@@ -714,7 +734,7 @@ export function buildLinuxContractProfileFromLiveEvidence(
     prSetPdeathsig: true,
     cgroupV2Enabled: true,
     cgroupMaxMemoryMb: Math.round(
-      Number(evidence.cgroupV2.memoryMaxBytes) / (1024 * 1024),
+      Number(validated.cgroupV2.memoryMaxBytes) / (1024 * 1024),
     ),
   });
   if (parsed.platform !== 'linux') {
@@ -727,12 +747,13 @@ export function buildLinuxContractProfileFromLiveEvidence(
  * Exact verified live hardware capture from `linux-gpu-host` WSL2 `Ubuntu 24.04.5 LTS` (aarch64).
  */
 export const CAPTURED_N1X_LINUX_G01_EVIDENCE: LinuxSandboxLiveEvidence =
-  LinuxSandboxLiveEvidenceSchema.parse({
+  sealStaticFixtureEvidenceInternal(LinuxSandboxLiveEvidenceSchema, {
     hostAlias: 'linux-gpu-host',
     platform: 'linux',
     arch: 'aarch64',
     kernelRelease: '6.18.58.1-microsoft-standard-WSL2',
     osPrettyName: 'Ubuntu 24.04.5 LTS',
+    host: { platform: 'linux', arch: 'arm64', kernelRelease: '6.18.58.1-microsoft-standard-WSL2', osVersion: 'Ubuntu 24.04.5 LTS' },
     libseccompVersion: '2.5.5',
     seccompInstalled: true,
     privDropUid: 65534,
@@ -770,4 +791,4 @@ export const CAPTURED_N1X_LINUX_G01_EVIDENCE: LinuxSandboxLiveEvidence =
       exclusive_tmp_write: { allowed: true },
       inherited_socketpair_ipc: { allowed: true },
     },
-  });
+  }, 'n1x-linux-g01-wsl2-aarch64');

@@ -4,6 +4,13 @@ import {
   OsSandboxProfileSchema,
   type OsSandboxProfile,
 } from '@contracts/executor-ipc';
+import {
+  SandboxEvidenceMetadataFields, assertLiveHostSandboxEvidence, attachSandboxEvidenceSuperRefine,
+  mintLiveHostEvidenceInternal, normalizeSandboxArch, sealStaticFixtureEvidenceInternal,
+} from '../sandbox-evidence';
+
+const extractWindowsKernelRelease = (osVersion: string): string =>
+  /(\d+\.\d+\.\d+)/.exec(osVersion)?.[1] ?? osVersion;
 
 /**
  * Standalone Reusable Executable Module — Windows 11 Hard Sandbox Runner (`G01` / P1-2).
@@ -20,8 +27,10 @@ import {
  * - Cleans up AppContainer profile (`DeleteAppContainerProfile`) and temp dirs in `finally`.
  */
 
-export const WindowsSandboxLiveEvidenceSchema = z.object({
-  hostAlias: z.string().min(1),
+export const WindowsSandboxLiveEvidenceSchema = z
+  .object({
+    ...SandboxEvidenceMetadataFields,
+    hostAlias: z.string().min(1),
   platform: z.literal('win32'),
   arch: z.enum(['ARM64', 'AMD64']),
   osVersion: z.string().min(1),
@@ -81,7 +90,8 @@ export const WindowsSandboxLiveEvidenceSchema = z.object({
       }),
     }),
   }),
-});
+  })
+  .superRefine(attachSandboxEvidenceSuperRefine);
 
 export type WindowsSandboxLiveEvidence = z.infer<
   typeof WindowsSandboxLiveEvidenceSchema
@@ -621,17 +631,34 @@ __OPCORBIT_G01_PS_EOF__
   if (startIdx < 0 || endIdx < startIdx) {
     throw new Error(`Unexpected Windows probe output: ${res.stdout}`);
   }
-  return WindowsSandboxLiveEvidenceSchema.parse(
-    JSON.parse(res.stdout.slice(startIdx, endIdx + 1)),
-  );
+  const raw = JSON.parse(res.stdout.slice(startIdx, endIdx + 1)) as Record<string, unknown>;
+  const rawOsVersion = typeof raw.osVersion === 'string' ? raw.osVersion : '';
+  return mintLiveHostEvidenceInternal(WindowsSandboxLiveEvidenceSchema, {
+    ...raw,
+    host: {
+      platform: 'win32',
+      arch: normalizeSandboxArch(typeof raw.arch === 'string' ? raw.arch : ''),
+      kernelRelease:
+        typeof raw.kernelRelease === 'string' && raw.kernelRelease.length > 0
+          ? raw.kernelRelease
+          : extractWindowsKernelRelease(rawOsVersion),
+      osVersion: rawOsVersion,
+    },
+    executedAt: new Date().toISOString(),
+  });
 }
 
 export function buildWindowsContractProfileFromLiveEvidence(
   evidence: WindowsSandboxLiveEvidence,
+  options?: { requireLive?: boolean },
 ): Extract<OsSandboxProfile, { platform: 'win32' }> {
+  const validated = WindowsSandboxLiveEvidenceSchema.parse(evidence);
+  if (options?.requireLive) {
+    assertLiveHostSandboxEvidence(validated, { expectedPlatform: 'win32' });
+  }
   const parsed = OsSandboxProfileSchema.parse({
     platform: 'win32',
-    lowPrivOsUser: evidence.appContainerProfile,
+    lowPrivOsUser: validated.appContainerProfile,
     exclusiveTmpDir: 'C:\\ProgramData\\opcorbit-g01-win-verified',
     denyAllNetwork: true,
     denyLoopback: true,
@@ -657,11 +684,12 @@ export function buildWindowsContractProfileFromLiveEvidence(
  * Exact verified live hardware capture from `linux-gpu-host` Windows 11 ARM64 (`NT 10.0.28000.0`).
  */
 export const CAPTURED_N1X_WINDOWS_G01_EVIDENCE: WindowsSandboxLiveEvidence =
-  WindowsSandboxLiveEvidenceSchema.parse({
+  sealStaticFixtureEvidenceInternal(WindowsSandboxLiveEvidenceSchema, {
     hostAlias: 'linux-gpu-host',
     platform: 'win32',
     arch: 'ARM64',
     osVersion: 'Microsoft Windows NT 10.0.28000.0',
+    host: { platform: 'win32', arch: 'arm64', kernelRelease: '10.0.28000', osVersion: 'Microsoft Windows NT 10.0.28000.0' },
     antiFalseGreenPrechecks: {
       hostSecretVerifiedByParent: true,
       sshDirVerifiedByParent: true,
@@ -694,4 +722,4 @@ export const CAPTURED_N1X_WINDOWS_G01_EVIDENCE: WindowsSandboxLiveEvidence =
         in_process_worker_thread: { allowed: true, result: 42 },
       },
     },
-  });
+  }, 'n1x-windows-g01-arm64');
