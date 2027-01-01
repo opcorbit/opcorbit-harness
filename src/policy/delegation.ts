@@ -5,7 +5,6 @@ import {
   AuthorizationDestinationSchema,
   AuthorizationPurposeSchema,
   EpochSchema,
-  IsoTimestampSchema,
   ProjectIdSchema,
   TenantIdSchema,
   UniformNotFoundErrorSchema,
@@ -14,6 +13,7 @@ import {
 import { z } from 'zod';
 import {
   MAX_DELEGATION_DEPTH,
+  getScopeNotBeforeMs,
   isRootScopeGranter,
   narrowEffectiveScope,
   type AuthorizationDestination,
@@ -21,6 +21,7 @@ import {
   type EffectiveAuthorizationScope,
 } from './intersection';
 import { isPolicyFieldName, isPolicyIdentifier } from './policy-names';
+import { parseClockMs, PolicyTimestampSchema } from './timestamps';
 
 export const DELEGATION_TOKEN_PREFIX = 'opcdel.v1' as const;
 
@@ -41,8 +42,8 @@ export const ScopedDelegationTokenPayloadSchema = z.object({
   policyEpoch: EpochSchema,
   controlEpoch: EpochSchema,
   inheritsCreatorPrivileges: z.literal(false),
-  issuedAt: IsoTimestampSchema,
-  expiresAt: IsoTimestampSchema,
+  issuedAt: PolicyTimestampSchema,
+  expiresAt: PolicyTimestampSchema,
 });
 
 export type ScopedDelegationTokenPayload = z.infer<
@@ -179,6 +180,12 @@ export function mintDelegationToken(
   if (grantCount < 1 || grantCount > MAX_DELEGATION_DEPTH) {
     throw new Error('Delegation depth is outside the allowed range');
   }
+  const nowMs = parseClockMs(input.now);
+  if (!Number.isFinite(nowMs)) throw new Error('Invalid delegation clock timestamp');
+  const notBeforeMs = getScopeNotBeforeMs(effectiveScope);
+  if (notBeforeMs !== undefined && nowMs < notBeforeMs) {
+    throw new Error('Cannot mint delegation token: GRANT_NOT_YET_VALID');
+  }
   if (parentToken === undefined && ('parentToken' in input || grantCount !== 1 ||
     !isRootScopeGranter(effectiveScope, input.granterActorId))) {
     throw new Error('Delegation requires a parent token or an evaluated root grant issued by the granter');
@@ -188,12 +195,7 @@ export function mintDelegationToken(
   }
 
   const secret = requireSigningSecret(input.signingSecret);
-  const nowDate =
-    input.now instanceof Date
-      ? input.now
-      : input.now
-        ? new Date(input.now)
-        : new Date();
+  const nowDate = new Date(nowMs);
   const issuedAt = nowDate.toISOString();
 
   const narrowed = narrowEffectiveScope(
@@ -381,12 +383,7 @@ export function verifyDelegationToken(
   }
 
   const payload = parsed.data;
-  const nowMs =
-    context.now instanceof Date
-      ? context.now.getTime()
-      : context.now === undefined
-        ? Date.now()
-        : IsoTimestampSchema.safeParse(context.now).success ? Date.parse(context.now) : NaN;
+  const nowMs = parseClockMs(context.now);
   if (!Number.isFinite(nowMs) || nowMs >= Date.parse(payload.expiresAt)) {
     return {
       valid: false,

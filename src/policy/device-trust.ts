@@ -1,11 +1,12 @@
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
-import { IsoTimestampSchema, Sha256HexSchema } from '@contracts/identity';
+import { Sha256HexSchema } from '@contracts/identity';
 import {
   DeviceTrustSessionSchema,
   DualDeviceReviewConflictSchema,
   type DeviceTrustSession,
   type DualDeviceReviewConflict,
 } from '@contracts/devices-recovery';
+import { parseTimestampMs, PolicyTimestampSchema } from './timestamps';
 
 /**
  * Wave 2 Slot 4 — F06 Controlled Device Trust & F08 Concurrent Dual-Device Review/Revocation Policy
@@ -256,7 +257,7 @@ function constantTimeDigestEquals(aHex: string, bHex: string): boolean {
 }
 
 function nowIso(now?: string): string {
-  return now ?? new Date().toISOString();
+  return now === undefined ? new Date().toISOString() : PolicyTimestampSchema.parse(now);
 }
 
 function makeId(prefix: string): string {
@@ -420,8 +421,8 @@ export class DeviceTrustPolicyService {
         controlEpochAtRevoke: row.controlEpochAtRevoke,
         deepLinksRejectedAfterUnbind: true,
         clientCacheClearedOnUnbind: true,
-        boundAt: row.boundAt,
-        unboundAt: row.unboundAt,
+        boundAt: PolicyTimestampSchema.parse(row.boundAt),
+        unboundAt: row.unboundAt === null ? null : PolicyTimestampSchema.parse(row.unboundAt),
       });
       const existing = this.devicesById.get(row.deviceTrustId);
       if (existing && isDeviceRevoked(existing.session) && !isDeviceRevoked(session)) continue;
@@ -864,9 +865,8 @@ export class DeviceTrustPolicyService {
       );
     }
 
-    const nowMs = params.now === undefined ? Date.now() :
-      IsoTimestampSchema.safeParse(params.now).success ? Date.parse(params.now) : NaN;
-    const boundMs = Date.parse(rec.session.boundAt);
+    const nowMs = params.now === undefined ? Date.now() : parseTimestampMs(params.now);
+    const boundMs = parseTimestampMs(rec.session.boundAt);
     if (!Number.isFinite(nowMs) || !Number.isFinite(boundMs) ||
       nowMs < boundMs || nowMs - boundMs >= DEVICE_TRUST_TTL_MS) {
       return deny('Device trust binding is expired or outside its validity window');
@@ -1130,8 +1130,6 @@ export class DeviceTrustPolicyService {
     if (!DEVICE_DECISION_ACTIONS.includes(input.action)) {
       throw new DeviceTrustPolicyError('INVALID_DEVICE_DECISION_ACTION', 'Unknown device decision action');
     }
-    const ts = nowIso(input.now);
-
     // 1. F06 device trust enforcement
     if (input.deviceTrustId) {
       const check = this.verifyDeviceAccess({
@@ -1156,6 +1154,7 @@ export class DeviceTrustPolicyService {
       }
     }
 
+    const ts = nowIso(input.now);
     // 2. OperationId / Idempotency-Key deduplication (US-102 duplicate clicks)
     const opScopeKey = `${input.tenantId}::${input.resourceType}::${input.resourceId}::${input.idempotencyKey ?? input.operationId}`;
     const paramsHash = sha256Hex(

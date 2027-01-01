@@ -4,7 +4,6 @@ import {
   AuthorizationGrantSchema,
   AuthorizationPurposeSchema,
   EpochSchema,
-  IsoTimestampSchema,
   ProjectIdSchema,
   TenantIdSchema,
   type Actor,
@@ -12,6 +11,13 @@ import {
 } from '@contracts/index';
 import type { z } from 'zod';
 import { isPolicyFieldName } from './policy-names';
+import { parseClockMs, parseTimestampMs, PolicyTimestampSchema } from './timestamps';
+
+const PolicyGrantSchema = AuthorizationGrantSchema.extend({
+  issuedAt: PolicyTimestampSchema,
+  expiresAt: PolicyTimestampSchema,
+  revokedAt: PolicyTimestampSchema.nullable(),
+});
 
 export type AuthorizationPurpose = z.infer<typeof AuthorizationPurposeSchema>;
 export type AuthorizationDestination = z.infer<
@@ -88,6 +94,12 @@ export interface EffectiveAuthorizationScope {
 
 // Keep root authority tied to the evaluated scope, including its grant provenance.
 const rootScopeGranters = new WeakMap<EffectiveAuthorizationScope, string>();
+const scopeNotBeforeMs = new WeakMap<EffectiveAuthorizationScope, number>();
+
+export function getScopeNotBeforeMs(scope: EffectiveAuthorizationScope): number | undefined {
+  return scopeNotBeforeMs.get(scope);
+}
+
 export function isRootScopeGranter(scope: EffectiveAuthorizationScope, actorId: string): boolean {
   return typeof actorId === 'string' && rootScopeGranters.get(scope) === actorId;
 }
@@ -117,17 +129,6 @@ function deny(
   };
 }
 
-function parseTimestampMs(value: Date | string): number {
-  if (!(value instanceof Date)) {
-    return IsoTimestampSchema.safeParse(value).success ? Date.parse(value) : NaN;
-  }
-  try {
-    return Date.prototype.getTime.call(value);
-  } catch {
-    return NaN;
-  }
-}
-
 function validFieldList(fields: unknown): fields is readonly string[] {
   if (!Array.isArray(fields)) return false;
   for (let i = 0; i < fields.length; i++) {
@@ -154,7 +155,7 @@ export function computeAuthorizationIntersection(
   }
   const request = { __proto__: null, ...input.request };
   const actor = { __proto__: null, ...input.actor };
-  const nowMs = parseTimestampMs(input.now ?? new Date());
+  const nowMs = parseClockMs(input.now);
   if (!Number.isFinite(nowMs)) {
     return deny('GRANT_EXPIRED', 'Invalid evaluation clock timestamp', [
       'expiresAt',
@@ -262,6 +263,7 @@ export function computeAuthorizationIntersection(
 
   let previousGrant: AuthorizationGrant | undefined;
   let intersectedFields: Set<string> | null = null;
+  let effectiveNotBeforeMs = Number.NEGATIVE_INFINITY;
   let minExpiresAtMs = Number.POSITIVE_INFINITY;
   let minExpiresAtIso = '';
   let minControlEpoch = Number.POSITIVE_INFINITY;
@@ -284,7 +286,7 @@ export function computeAuthorizationIntersection(
       );
     }
 
-    const parsed = AuthorizationGrantSchema.safeParse(rawGrant);
+    const parsed = PolicyGrantSchema.safeParse(rawGrant);
     if (!parsed.success) {
       return deny(
         'INVALID_GRANT_SCHEMA',
@@ -422,6 +424,7 @@ export function computeAuthorizationIntersection(
     }
     previousGrant = grant;
 
+    effectiveNotBeforeMs = Math.max(effectiveNotBeforeMs, issuedAtMs);
     if (expiresAtMs < minExpiresAtMs) {
       minExpiresAtMs = expiresAtMs;
       minExpiresAtIso = grant.expiresAt;
@@ -491,6 +494,7 @@ export function computeAuthorizationIntersection(
     expiresAt: minExpiresAtIso,
     grantIds,
   };
+  scopeNotBeforeMs.set(effectiveScope, effectiveNotBeforeMs);
   if (grantIds.length === 1) {
     Object.freeze(effectiveScope.allowedFields);
     Object.freeze(effectiveScope.grantIds);
@@ -517,13 +521,23 @@ export function narrowEffectiveScope(
   if (parent.inheritsCreatorPrivileges !== false) {
     return deny('BOT_CREATOR_INHERITANCE_FORBIDDEN', 'Parent scope forbids creator privilege inheritance', ['inheritsCreatorPrivileges']);
   }
-  const nowMs = parseTimestampMs(now);
+  const nowMs = parseClockMs(now);
   const parentExpMs = parseTimestampMs(parent.expiresAt);
   const childExpMs = parseTimestampMs(narrowing.expiresAt);
   if (!Number.isFinite(nowMs) || !Number.isFinite(parentExpMs) || !Number.isFinite(childExpMs)) {
     return deny('GRANT_EXPIRED', 'Invalid narrowed expiresAt timestamp', [
       'expiresAt',
     ]);
+  }
+  const notBeforeMs = getScopeNotBeforeMs(parent);
+  if (notBeforeMs === undefined) {
+    return deny('INVALID_GRANT_SCHEMA', 'Parent scope lacks evaluated grant timestamps', ['issuedAt']);
+  }
+  if (parentExpMs <= notBeforeMs || childExpMs <= notBeforeMs) {
+    return deny('GRANT_EXPIRED', 'Scope has an empty validity window', ['issuedAt', 'expiresAt']);
+  }
+  if (nowMs < notBeforeMs) {
+    return deny('GRANT_NOT_YET_VALID', 'Parent scope is not yet valid', ['issuedAt']);
   }
   if (childExpMs <= nowMs) {
     return deny('GRANT_EXPIRED', 'Narrowed expiresAt is already expired', [
@@ -580,15 +594,14 @@ export function narrowEffectiveScope(
     );
   }
 
-  return {
-    allowed: true,
-    effectiveScope: {
-      ...parent,
-      grantIds: [...parent.grantIds],
-      opportunityId: effectiveOpportunityId,
-      allowedFields: [...new Set(narrowing.allowedFields)].sort(),
-      expiresAt: narrowing.expiresAt,
-      inheritsCreatorPrivileges: false,
-    },
+  const effectiveScope: EffectiveAuthorizationScope = {
+    ...parent,
+    grantIds: [...parent.grantIds],
+    opportunityId: effectiveOpportunityId,
+    allowedFields: [...new Set(narrowing.allowedFields)].sort(),
+    expiresAt: narrowing.expiresAt,
+    inheritsCreatorPrivileges: false,
   };
+  scopeNotBeforeMs.set(effectiveScope, notBeforeMs);
+  return { allowed: true, effectiveScope };
 }

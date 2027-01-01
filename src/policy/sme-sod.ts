@@ -1,10 +1,10 @@
 import {
   ActorIdSchema,
-  IsoTimestampSchema,
   SmeSeparationOfDutiesSchema,
   type SmeSeparationOfDuties,
 } from '@contracts/index';
 import { isPolicyIdentifier } from './policy-names';
+import { parseTimestampMs, PolicyTimestampSchema } from './timestamps';
 
 export interface ConfirmationStepRecord {
   confirmationId: string;
@@ -127,8 +127,10 @@ export function evaluateSmeSeparationOfDuties(
     };
   }
 
-  const t1 = Date.parse(stage1Confirmation.confirmedAt);
-  const t2 = Date.parse(stage2Confirmation.confirmedAt);
+  const confirmationStage1At = PolicyTimestampSchema.safeParse(stage1Confirmation.confirmedAt).data;
+  const confirmationStage2At = PolicyTimestampSchema.safeParse(stage2Confirmation.confirmedAt).data;
+  const t1 = confirmationStage1At === undefined ? NaN : Date.parse(confirmationStage1At);
+  const t2 = confirmationStage2At === undefined ? NaN : Date.parse(confirmationStage2At);
   const minSep = Math.max(1, input.minConfirmationSeparationMs ?? 1);
   if (!Number.isFinite(t1) || !Number.isFinite(t2) || !Number.isFinite(minSep) || t2 - t1 < minSep) {
     return {
@@ -155,13 +157,12 @@ export function evaluateSmeSeparationOfDuties(
   }
 
   if (approvalContext !== undefined) {
-    const now = approvalContext?.now ?? new Date().toISOString();
+    const nowMs = approvalContext?.now === undefined ? Date.now() : parseTimestampMs(approvalContext.now);
+    const expiresMs = parseTimestampMs(approvalContext?.expiresAt);
     if (!approvalContext ||
       !ActorIdSchema.safeParse(approvalContext.approverPrincipalId).success ||
       !ActorIdSchema.safeParse(approvalContext.reviewerPrincipalId).success ||
-      !IsoTimestampSchema.safeParse(approvalContext.expiresAt).success ||
-      !IsoTimestampSchema.safeParse(now).success ||
-      t2 > Date.parse(now) || Date.parse(now) >= Date.parse(approvalContext.expiresAt)) {
+      !Number.isFinite(nowMs) || !Number.isFinite(expiresMs) || t2 > nowMs || nowMs >= expiresMs) {
       return { allowed: false, code: 'INVALID_APPROVAL_CONTEXT', message: 'Approval context must identify both principals and be current' };
     }
   }
@@ -189,7 +190,8 @@ export function evaluateSmeSeparationOfDuties(
       };
     }
 
-    const optInMs = Date.parse(input.singlePersonModeOptInAt);
+    const singlePersonModeOptInAt = PolicyTimestampSchema.safeParse(input.singlePersonModeOptInAt).data;
+    const optInMs = singlePersonModeOptInAt === undefined ? NaN : Date.parse(singlePersonModeOptInAt);
     if (!Number.isFinite(optInMs) || optInMs > t1) {
       return {
         allowed: false,
@@ -204,9 +206,9 @@ export function evaluateSmeSeparationOfDuties(
       reviewerActorId: input.reviewerActorId,
       smeSinglePersonMode: true,
       selfReviewMarker: true,
-      singlePersonModeOptInAt: input.singlePersonModeOptInAt,
-      confirmationStage1At: stage1Confirmation.confirmedAt,
-      confirmationStage2At: stage2Confirmation.confirmedAt,
+      singlePersonModeOptInAt,
+      confirmationStage1At,
+      confirmationStage2At,
     });
 
     if (!parsed.success) {
@@ -239,8 +241,8 @@ export function evaluateSmeSeparationOfDuties(
     smeSinglePersonMode: false,
     selfReviewMarker: false,
     singlePersonModeOptInAt: null,
-    confirmationStage1At: stage1Confirmation.confirmedAt,
-    confirmationStage2At: stage2Confirmation.confirmedAt,
+    confirmationStage1At,
+    confirmationStage2At,
   });
 
   if (!parsed.success) {

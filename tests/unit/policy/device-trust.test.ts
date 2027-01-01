@@ -32,6 +32,20 @@ function device() {
 }
 
 describe('trusted device access', () => {
+  it('checks device clocks before rollover and accepts an equivalent offset', () => {
+    const service = new DeviceTrustPolicyService();
+    const staged = service.stageEnrollDevice({ ...ENROLLMENT, now: '2026-03-02T19:00:00+08:00' });
+    service.publishEnrolledDevice(staged);
+    const access = {
+      deviceTrustId: staged.session.deviceTrustId,
+      deviceToken: staged.deviceToken,
+      vector: 'api_request' as const,
+    };
+    expect(service.verifyDeviceAccess({ ...access, now: '2026-03-02T07:00:00-05:00' }).allowed).toBe(true);
+    expect(service.verifyDeviceAccess({ ...access, now: '2026-02-30T12:00:00Z' }))
+      .toMatchObject({ allowed: false, httpStatus: 401, clearClientCache: true });
+  });
+
   it('rejects invalid clocks, pre-binding requests and the exact expiry boundary', () => {
     const { service, access } = device();
     expect(service.verifyDeviceAccess({ ...access, now: BOUND })).toMatchObject({ allowed: true });
