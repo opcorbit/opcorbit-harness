@@ -317,13 +317,14 @@ export function createWb30Runtime(options?: Wb30RuntimeOptions): Wb30Runtime {
   //   zero uncommitted/intermediate snapshots can ever be published.
   const activeTxStorage = new AsyncLocalStorage<Wb30TransactionContext>();
   const requestSignalStorage = new AsyncLocalStorage<AbortSignal | undefined>();
+  const rawHostTxRunner = host.transactionRunner;
   const reentrantTransactionRunner: TransactionRunnerPort = {
     async runInTransaction<T>(fn: (tx: Wb30TransactionContext) => Promise<T>): Promise<T> {
       const existing = activeTxStorage.getStore();
       if (existing) {
         return fn(existing);
       }
-      return host.transactionRunner.runInTransaction(async (tx) => {
+      return rawHostTxRunner.runInTransaction(async (tx) => {
         const outcome = await activeTxStorage.run(tx, () => fn(tx));
         if (persistenceArmed && stateFile) {
           flushSnapshot();
@@ -332,6 +333,12 @@ export function createWb30Runtime(options?: Wb30RuntimeOptions): Wb30Runtime {
       });
     },
   };
+  // Proxy exposed host.transactionRunner through reentrantTransactionRunner so callers
+  // using runtime.host.transactionRunner share activeTxStorage without txQueue self-deadlock.
+  const exposedHost: InMemoryWb30CoreHost = Object.freeze({
+    ...host,
+    transactionRunner: reentrantTransactionRunner,
+  });
 
   // Serialize out-of-transaction denial audits through the same outermost tx boundary so
   // concurrent reads/rejections can never flush another request's uncommitted pending state.
@@ -657,8 +664,7 @@ export function createWb30Runtime(options?: Wb30RuntimeOptions): Wb30Runtime {
         r.actualExecutionChannel === 'byos_internal_self_use' &&
         (r.state === 'running' ||
           r.state === 'stopping' ||
-          (r.state === 'failed' &&
-            r.failureReason === 'runtime_restarted_before_completion' &&
+          ((r.state === 'failed' || r.state === 'stopped' || r.state === 'stop_failed') &&
             r.usage.state === 'pending')),
     ),
   );
@@ -674,6 +680,7 @@ export function createWb30Runtime(options?: Wb30RuntimeOptions): Wb30Runtime {
     offlineExecutor: host.executor,
     liveExecutor: options?.liveExecutor,
     runOutsideTransaction: (fn) => activeTxStorage.exit(fn),
+    isInActiveTransaction: () => activeTxStorage.getStore() !== undefined,
     getRequestSignal: () => requestSignalStorage.getStore(),
     roleSnapshotPort: roleSnapshotDelegate,
     toolAccessPort: threadToolAccessDelegate,
@@ -971,15 +978,14 @@ export function createWb30Runtime(options?: Wb30RuntimeOptions): Wb30Runtime {
   registerModelRoutes(router, model);
   registerKnowledgeRoutes(router, knowledge);
 
-  // PR58-C-09/G-01 & Bugbot #5114776318: Cross-slice cold-start convergence AFTER both
-  // thread & model slices restored; also heals partially converged legacy snapshots.
+  // PR58-C-09/G-01 & R2 #4: Cross-slice cold-start convergence AFTER both thread & model
+  // slices restored; heals ALL non-completed terminal live runs with lingering reservations/snapshots.
   const coldStartStrandedRuns = thread
     .captureSnapshot()
     .runs.filter(
       (r) =>
         r.actualExecutionChannel === 'byos_internal_self_use' &&
-        r.state === 'failed' &&
-        r.failureReason === 'runtime_restarted_before_completion',
+        (r.state === 'failed' || r.state === 'stopped' || r.state === 'stop_failed'),
     )
     .map((r) =>
       Object.freeze({
@@ -987,7 +993,7 @@ export function createWb30Runtime(options?: Wb30RuntimeOptions): Wb30Runtime {
         botId: r.botId,
         runId: r.runId,
         requestId: r.requestId,
-        runState: 'failed' as const,
+        runState: (r.state === 'stopped' ? 'stopped' : 'failed') as 'failed' | 'stopped',
       }),
     );
   const convergedModelCount = model.convergeStrandedRunReservationsSync(coldStartStrandedRuns);
@@ -1048,12 +1054,21 @@ export function createWb30Runtime(options?: Wb30RuntimeOptions): Wb30Runtime {
     });
   }
 
+  function needsPostDispatchPartitionSync(matched: Wb30RouteMatch): boolean {
+    const { slice, method, pattern } = matched.spec;
+    return (
+      (slice === 'directory' && method === 'POST' && (pattern === `${WB30_ROUTE_PREFIX}/bots` || pattern === `${WB30_ROUTE_PREFIX}/bots/:id/copy`)) ||
+      (slice === 'access' && method === 'PATCH' && pattern === `${WB30_ROUTE_PREFIX}/bots/:id/access`) ||
+      (slice === 'knowledge' && method !== 'GET')
+    );
+  }
+
   async function syncPostDispatchPartitions(
     matched: Wb30RouteMatch,
     actor: Wb30ActorContext,
     result: Wb30Result<unknown>,
   ): Promise<void> {
-    if (!result.ok || result.replayed) return;
+    if (!result.ok) return;
 
     const { slice, method, pattern } = matched.spec;
 
@@ -1186,7 +1201,10 @@ export function createWb30Runtime(options?: Wb30RuntimeOptions): Wb30Runtime {
             updatedAt: dirBot.updatedAt,
           });
         }
-        if (await accessStore.getBotAccess(actor.tenantId, sourceBotId)) {
+        if (
+          !(await accessStore.getBotAccess(actor.tenantId, targetBotId)) &&
+          (await accessStore.getBotAccess(actor.tenantId, sourceBotId))
+        ) {
           await access.copyBotAccessStructureOnly(actor, {
             sourceBotId,
             targetBotId,
@@ -1239,6 +1257,8 @@ export function createWb30Runtime(options?: Wb30RuntimeOptions): Wb30Runtime {
       });
       return;
     }
+
+    if (result.replayed) return;
 
     // Partitioned directory overview sync for B2 permissionRevision
     if (
@@ -1314,21 +1334,28 @@ export function createWb30Runtime(options?: Wb30RuntimeOptions): Wb30Runtime {
       return queryResult;
     }
 
-    const result = await requestSignalStorage.run(request.signal, () =>
+    const runHandler = () =>
       matched.spec.handler({
         method: upper as Wb30HttpMethod, pathname: request.pathname, params: matched.params,
         query: queryResult.data, body: request.body, actor: request.actor,
-      }),
+      });
+
+    // Bugbot #5114979176: Keep bot create/copy + downstream partition seeding atomic inside ONE
+    // outermost transaction so flushSnapshot() failure rolls back both together cleanly.
+    return requestSignalStorage.run(request.signal, () =>
+      needsPostDispatchPartitionSync(matched)
+        ? reentrantTransactionRunner.runInTransaction(async () => {
+            const result = await runHandler();
+            await syncPostDispatchPartitions(matched, request.actor, result);
+            return result;
+          })
+        : runHandler(),
     );
-
-    await syncPostDispatchPartitions(matched, request.actor, result);
-
-    return result;
   }
 
   return Object.freeze<Wb30Runtime>({
     assemblyOrder: WB30_ASSEMBLY_ORDER,
-    host,
+    host: exposedHost,
     router,
     stateFile,
     restoredFromSnapshot,

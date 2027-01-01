@@ -26,6 +26,7 @@ import {
   isValidWb30Identifier,
   parseRef,
   parseSpace,
+  sanitizeWb30AuditMetadata,
   sha256Hex,
   wb30Err,
   wb30Ok,
@@ -290,7 +291,7 @@ export interface Wb30LiveExecutorPort {
     reason: string,
     callbacks: Readonly<{ onStopped(input: Wb30LiveRunStoppedInput): Promise<void> }>,
   ): Promise<Wb30Result<Readonly<{
-    state: 'stopping' | 'stopped' | 'stop_failed';
+    state: 'stopping' | 'stopped' | 'stop_failed' | 'completed' | 'failed';
     stopReceiptId?: string | null; endedAt?: string | null; failureReason?: string | null;
   }>>>;
 }
@@ -414,6 +415,7 @@ export interface Wb30ThreadServicePorts {
   readonly offlineExecutor: OfflineExecutorPort;
   readonly liveExecutor?: Wb30LiveExecutorPort;
   readonly runOutsideTransaction?: <T>(fn: () => T) => T;
+  readonly isInActiveTransaction?: () => boolean;
   readonly getRequestSignal?: () => AbortSignal | undefined;
   readonly roleSnapshotPort?: ThreadBotRoleSnapshotPort;
   readonly toolAccessPort?: ThreadToolAccessPort;
@@ -800,18 +802,13 @@ export function createThreadService(ports: Wb30ThreadServicePorts): Wb30ThreadSe
     });
   }
 
-  // R2-N-03 + PR58-C-09/G-06: One-shot cold-start convergence strictly AFTER initialSnapshot &
-  // registerTransactionalSlice restore; restoreSnapshot stays pure for tx rollbacks.
+  // R2-N-03 + PR58-C-09/G-06 + R2 #4: One-shot cold-start convergence strictly AFTER
+  // initialSnapshot & registerTransactionalSlice restore; restoreSnapshot stays pure for tx rollbacks.
   const convergeStrandedLiveRunsOnColdStart = (): void => {
     const nowIso = ports.clock.nowIso();
     for (const [runId, run] of runs.entries()) {
       if (run.actualExecutionChannel !== 'byos_internal_self_use') continue;
-      const isStrandedActive = run.state === 'running' || run.state === 'stopping';
-      const isPartiallyConverged =
-        run.state === 'failed' &&
-        run.failureReason === 'runtime_restarted_before_completion' &&
-        run.usage.state === 'pending';
-      if (isStrandedActive || isPartiallyConverged) {
+      if (run.state === 'running' || run.state === 'stopping') {
         const nextVersionSeq = run.versionSeq + 1;
         const convergedUsage: Wb30RunUsage =
           run.usage.state === 'confirmed'
@@ -821,6 +818,19 @@ export function createThreadService(ports: Wb30ThreadServicePorts): Wb30ThreadSe
           ...run, revision: `run-rev-${nextVersionSeq}`, versionSeq: nextVersionSeq, state: 'failed',
           stopReceiptId: null, failureReason: 'runtime_restarted_before_completion',
           usage: convergedUsage, endedAt: run.endedAt ?? nowIso, updatedAt: nowIso,
+        }));
+      } else if (
+        (run.state === 'failed' || run.state === 'stopped' || run.state === 'stop_failed') &&
+        run.usage.state === 'pending'
+      ) {
+        const nextVersionSeq = run.versionSeq + 1;
+        const fallback =
+          run.state === 'stopped' ? 'run_stopped' : run.state === 'stop_failed' ? 'live_stop_failed' : 'live_execution_failed';
+        const reason = sanitizeLiveFailureReason(run.failureReason, fallback);
+        runs.set(runId, Object.freeze({
+          ...run, revision: `run-rev-${nextVersionSeq}`, versionSeq: nextVersionSeq,
+          usage: Object.freeze({ state: 'unavailable', reason }),
+          endedAt: run.endedAt ?? nowIso, updatedAt: nowIso,
         }));
       }
     }
@@ -1136,6 +1146,7 @@ export function createThreadService(ports: Wb30ThreadServicePorts): Wb30ThreadSe
     runTx: (
       prepared: Wb30LivePreparedRun | null,
       setLaunchMeta: (meta: Wb30LiveRunLaunchMeta | null) => void,
+      inOuterTx: boolean,
     ) => Promise<Wb30Result<T>>,
   ): Promise<Wb30Result<T>> {
     // PR58-C-05: Per-key singleflight outside txQueue prevents same-op races & poisoned replays.
@@ -1145,6 +1156,7 @@ export function createThreadService(ports: Wb30ThreadServicePorts): Wb30ThreadSe
       if (precheck.kind === 'reject') return precheck.result;
       const prepared = precheck.kind === 'prepared' ? precheck.prepared : null;
       const pending: { meta: Wb30LiveRunLaunchMeta | null } = { meta: null };
+      const inOuterTx = ports.isInActiveTransaction?.() === true;
       let handedOff = false;
       let released = false;
       const safeReleaseUnused = async (reason: string): Promise<void> => {
@@ -1157,13 +1169,39 @@ export function createThreadService(ports: Wb30ThreadServicePorts): Wb30ThreadSe
         }
       };
       try {
-        const result = await runTx(prepared, (meta) => { pending.meta = meta; });
+        const result = await runTx(prepared, (meta) => { pending.meta = meta; }, inOuterTx);
         if (result.ok && !result.replayed && prepared !== null && pending.meta !== null) {
           handedOff = await launchCommittedLiveRun(actor, prepared, pending.meta, safeReleaseUnused);
         }
         return result;
       } catch (err) {
         if (err instanceof LiveTxRollbackError) {
+          // R2 #2B: Preserve denied audit record AFTER atomic tx rollback removes any reservation.
+          if (
+            !err.result.ok &&
+            (err.result.httpStatus === 403 ||
+              err.result.error.code === 'ACTOR_REVOKED' ||
+              err.result.error.code === 'FORBIDDEN')
+          ) {
+            const nowIso = ports.clock.nowIso();
+            const action =
+              precheckInput.kind === 'conversation'
+                ? 'wb30.thread.conversation.create'
+                : 'wb30.thread.turn.create';
+            try {
+              await ports.auditStore.append(Object.freeze({
+                auditId: `aud_${sha256Hex(`${actor.tenantId}:${actor.actorId}:${precheckInput.cmd.operationId}:${action}:denied:${nowIso}:rb`).slice(0, 24)}`,
+                tenantId: actor.tenantId, actorId: actor.actorId, actorRole: actor.role,
+                deploymentId: actor.deploymentId, bootGeneration: actor.bootGeneration,
+                policyEpoch: actor.policyEpoch, controlEpoch: actor.controlEpoch,
+                operationId: precheckInput.cmd.operationId, action, space: precheckInput.cmd.space,
+                resourceId: precheckInput.conversationId ?? null, revision: null, outcome: 'denied',
+                errorCode: err.result.error.code,
+                metadata: sanitizeWb30AuditMetadata({ botId: precheckInput.botId }),
+                createdAt: nowIso,
+              }));
+            } catch { /* never mask 403 denial behind auxiliary audit failure */ }
+          }
           return err.result;
         }
         throw err;
@@ -1173,10 +1211,31 @@ export function createThreadService(ports: Wb30ThreadServicePorts): Wb30ThreadSe
     });
   }
 
+  async function abortOrReleaseStage3(
+    actor: Wb30ActorContext,
+    errResult: Wb30Result<never>,
+    inOuterTx: boolean,
+    releaseInfo: Readonly<{
+      requestId: string; runId: string; botId: string; reason: string;
+      space: Wb30Space; expectedPolicyEpoch: number;
+    }> | null,
+  ): Promise<Wb30Result<never>> {
+    // R2 #1: Outermost tx throws sentinel for host rollback; nested tx releases & returns rejection cleanly.
+    if (!inOuterTx) throw new LiveTxRollbackError(errResult);
+    if (releaseInfo !== null) {
+      const rel = await ports.modelBudgetPort?.releaseOnFailure?.(actor, {
+        ...releaseInfo, runState: 'failed', systemScoped: true,
+      });
+      if (rel && !rel.ok) throw new Error(`nested_release_failed:${rel.error.code}`);
+    }
+    return errResult;
+  }
+
   async function initExecutionForTx(
     actor: Wb30ActorContext,
     p: Readonly<{
       prepared: Wb30LivePreparedRun | null; reservedBudget: ThreadReservedBudgetInfo | null;
+      inOuterTx: boolean;
       effectiveConfiguredModelId: string; effectiveModelRevision: string; parsedCmd: Wb30Cmd;
       space: Wb30Space; botId: string; conversationId: string; messageId: string; runId: string;
       requestId: string; ref: Wb30Ref; promptText: string; contextMessageIds: readonly string[];
@@ -1186,11 +1245,12 @@ export function createThreadService(ports: Wb30ThreadServicePorts): Wb30ThreadSe
   ) {
     if (p.prepared !== null) {
       if (p.reservedBudget === null) {
-        // PR58-C-06 & Omission Slot #5: Prepared live runs require a real B3 budget partition/reservation.
-        throw new LiveTxRollbackError(
+        return abortOrReleaseStage3(
+          actor,
           wb30Err('CAPABILITY_UNSUPPORTED', 'Model budget partition is missing for live BYOS bot.', {
             details: { reason: 'model_partition_missing' },
           }),
+          p.inOuterTx, null,
         );
       }
       const mismatch =
@@ -1198,11 +1258,13 @@ export function createThreadService(ports: Wb30ThreadServicePorts): Wb30ThreadSe
         p.reservedBudget.configuredModelId !== p.prepared.configuredModelId ||
         (p.reservedBudget.executionChannel !== undefined && p.reservedBudget.executionChannel !== 'byos_internal_self_use');
       if (mismatch) {
-        // PR58-C-06: Throw rollback sentinel so host atomically reverts the just-created reservation!
-        throw new LiveTxRollbackError(
+        return abortOrReleaseStage3(
+          actor,
           wb30Err('REVISION_CONFLICT', 'Model or connection binding changed concurrently; retry with the updated modelRevision.', {
             retryable: true, currentRevision: p.effectiveModelRevision,
           }),
+          p.inOuterTx,
+          { requestId: p.requestId, runId: p.runId, botId: p.botId, reason: 'model_binding_changed_before_commit', space: p.space, expectedPolicyEpoch: p.parsedCmd.expectedPolicyEpoch },
         );
       }
       const connectionId = p.reservedBudget.connectionId;
@@ -1229,13 +1291,15 @@ export function createThreadService(ports: Wb30ThreadServicePorts): Wb30ThreadSe
     }
 
     if (p.reservedBudget?.executionChannel === 'byos_internal_self_use') {
-      // PR58-C-06: Throw rollback sentinel so host atomically reverts reservation (zero orphan!).
-      throw new LiveTxRollbackError(
+      return abortOrReleaseStage3(
+        actor,
         ports.liveExecutor
           ? wb30Err('REVISION_CONFLICT', 'Bot execution channel changed to live BYOS concurrently; retry the request.', {
               retryable: true, currentRevision: p.effectiveModelRevision,
             })
           : liveDisabledErr(),
+        p.inOuterTx,
+        { requestId: p.requestId, runId: p.runId, botId: p.botId, reason: ports.liveExecutor ? 'channel_switched_to_live_byos' : 'live_byos_executor_disabled', space: p.space, expectedPolicyEpoch: p.parsedCmd.expectedPolicyEpoch },
       );
     }
 
@@ -1479,7 +1543,7 @@ export function createThreadService(ports: Wb30ThreadServicePorts): Wb30ThreadSe
         promptText: cmd.firstMessage.text, quoteRefs: cmd.firstMessage.quoteRefs,
         contextRevision: cmd.firstMessage.contextRevision, contextConversationId: cmd.draftId,
       },
-      (prepared, setLaunchMeta) => executeIdempotentCommand({
+      (prepared, setLaunchMeta, inOuterTx) => executeIdempotentCommand({
       actor,
       action: 'wb30.thread.conversation.create',
       cmd: extractCmdEnvelope(cmd),
@@ -1741,7 +1805,7 @@ export function createThreadService(ports: Wb30ThreadServicePorts): Wb30ThreadSe
 
         // 5. Commit live BYOS run (pump launches post-tx) or launch offline executor.
         const initRes = await initExecutionForTx(actor, {
-          prepared, reservedBudget, effectiveConfiguredModelId, effectiveModelRevision, parsedCmd,
+          prepared, reservedBudget, inOuterTx, effectiveConfiguredModelId, effectiveModelRevision, parsedCmd,
           space: parsedCmd.space, botId: cmd.botId, conversationId, messageId, runId, requestId,
           ref: userMessageRef, promptText: cmd.firstMessage.text, contextMessageIds,
           contextSelections, knowledgeRefs, noTransfer, nowIso,
@@ -1774,7 +1838,11 @@ export function createThreadService(ports: Wb30ThreadServicePorts): Wb30ThreadSe
             billingOwner: reservedBudget.billingOwner,
           });
           if (usageRes && !usageRes.ok) {
-            throw new LiveTxRollbackError(usageRes);
+            await abortOrReleaseStage3(actor, usageRes, inOuterTx, {
+              requestId, runId, botId: cmd.botId, reason: 'live_execution_failed',
+              space: parsedCmd.space, expectedPolicyEpoch: parsedCmd.expectedPolicyEpoch,
+            });
+            return { ok: false, error: usageRes.error, persistRejection: true };
           }
         }
 
@@ -1919,7 +1987,7 @@ export function createThreadService(ports: Wb30ThreadServicePorts): Wb30ThreadSe
         quoteRefs: cmd.message.quoteRefs, contextRevision: cmd.message.contextRevision,
         contextConversationId: cmd.conversationId,
       },
-      (prepared, setLaunchMeta) => executeIdempotentCommand({
+      (prepared, setLaunchMeta, inOuterTx) => executeIdempotentCommand({
       actor,
       action: 'wb30.thread.turn.create',
       cmd: extractCmdEnvelope(cmd),
@@ -2270,7 +2338,7 @@ export function createThreadService(ports: Wb30ThreadServicePorts): Wb30ThreadSe
         }
 
         const initRes = await initExecutionForTx(actor, {
-          prepared, reservedBudget, effectiveConfiguredModelId, effectiveModelRevision, parsedCmd,
+          prepared, reservedBudget, inOuterTx, effectiveConfiguredModelId, effectiveModelRevision, parsedCmd,
           space: existing.space, botId: existing.botId, conversationId: existing.conversationId,
           messageId, runId, requestId, ref: messageRef, promptText: cmd.message.text,
           contextMessageIds, contextSelections, knowledgeRefs, noTransfer, nowIso,
@@ -2302,7 +2370,14 @@ export function createThreadService(ports: Wb30ThreadServicePorts): Wb30ThreadSe
             billingOwner: reservedBudget.billingOwner,
           });
           if (usageRes && !usageRes.ok) {
-            throw new LiveTxRollbackError(usageRes);
+            await abortOrReleaseStage3(actor, usageRes, inOuterTx, {
+              requestId, runId, botId: cmd.botId, reason: 'live_execution_failed',
+              space: parsedCmd.space, expectedPolicyEpoch: parsedCmd.expectedPolicyEpoch,
+            });
+            return {
+              ok: false, error: usageRes.error, persistRejection: true,
+              resourceId: existing.conversationId, revision: existing.revision,
+            };
           }
         }
 
@@ -3124,29 +3199,33 @@ export function createThreadService(ports: Wb30ThreadServicePorts): Wb30ThreadSe
       },
     });
 
-    // R2-N-05 + PR58-C-11/C-12: Trigger liveExecutor.requestStop strictly OUTSIDE stopRun tx
-    // with bound (tenantId, runId, requestId) callback and sanitized failure reasons.
+    // R2-N-05 + PR58-C-11/C-12 + R2 #3/#6: Trigger liveExecutor.requestStop strictly OUTSIDE
+    // stopRun tx with isolated onStopped persistence errors and natural completed/failed passthrough.
     if (result.ok && !result.replayed && pendingStop.req !== null && ports.liveExecutor) {
       const { runId, requestId, reason } = pendingStop.req;
       const expected: LiveRunIdentity = Object.freeze({ tenantId: actor.tenantId, runId, requestId });
-      const onStopped = (input: Wb30LiveRunStoppedInput): Promise<void> =>
-        finalizeStoppedLiveRun(actor, expected, input);
+      let stopCallbackInvoked = false;
+      const onStopped = async (input: Wb30LiveRunStoppedInput): Promise<void> => {
+        if (input.runId === expected.runId) stopCallbackInvoked = true;
+        await finalizeStoppedLiveRun(actor, expected, input);
+      };
+      const safeOnStopped = async (input: Wb30LiveRunStoppedInput): Promise<void> => {
+        try { await onStopped(input); } catch { /* ENOSPC on confirmed stop must not overwrite to stop_failed */ }
+      };
       const finalizeStopError = async (): Promise<void> => {
         try {
-          await onStopped({
+          await finalizeStoppedLiveRun(actor, expected, {
             runId, stopReceiptId: null, endedAt: ports.clock.nowIso(),
             failed: true, failureReason: 'live_stop_failed',
           });
-        } catch {
-          // Never emit unhandledRejection if fallback stop_failed persistence throws.
-        }
+        } catch { /* never emit unhandledRejection */ }
       };
       try {
         const stopRes = await runOutsideTx(() => ports.liveExecutor!.requestStop(runId, reason, { onStopped }));
         if (!stopRes.ok) {
-          await finalizeStopError();
+          if (!stopCallbackInvoked) await finalizeStopError();
         } else if (stopRes.data.state === 'stopped' || stopRes.data.state === 'stop_failed') {
-          await onStopped({
+          await safeOnStopped({
             runId, stopReceiptId: stopRes.data.stopReceiptId ?? null, endedAt: stopRes.data.endedAt ?? ports.clock.nowIso(),
             failed: stopRes.data.state === 'stop_failed',
             failureReason: stopRes.data.state === 'stop_failed'
@@ -3155,7 +3234,7 @@ export function createThreadService(ports: Wb30ThreadServicePorts): Wb30ThreadSe
           });
         }
       } catch {
-        await finalizeStopError();
+        if (!stopCallbackInvoked) await finalizeStopError();
       }
     }
     return result;

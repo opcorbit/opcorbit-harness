@@ -86,7 +86,7 @@ type StopHook = (
 ) => Promise<
   Wb30Result<
     Readonly<{
-      state: 'stopping' | 'stopped' | 'stop_failed';
+      state: 'stopping' | 'stopped' | 'stop_failed' | 'completed' | 'failed';
       stopReceiptId?: string | null;
       endedAt?: string | null;
       failureReason?: string | null;
@@ -2895,5 +2895,499 @@ describe('PR-2B-2 · WB30 ThreadService two-phase live executor, R2-N-01..05 & c
     expect(liveCConvAfter.ok && liveCConvAfter.data.messages.length === 1).toBe(true);
     const liveCRunAfter = await runtime.thread.getRun(owner, liveC.runId);
     expect(liveCRunAfter.ok && liveCRunAfter.data.state === 'running').toBe(true);
+  });
+
+  it('Fix Round 2 #1 (Bugbot #5114979176): keeps POST /bots & /copy atomic with downstream partition sync across ENOSPC and backfills missing partitions idempotently on replay', async () => {
+    const dataDir = await mkdtemp(path.join(os.tmpdir(), 'opcorbit-pr2b2-r2-bugbot-'));
+    tempDirs.push(dataDir);
+    const stateFile = path.join(dataDir, 'wb30-state.json');
+
+    let failRenameOnce = false;
+    const realRenameSync = fs.renameSync.bind(fs);
+    vi.spyOn(fs, 'renameSync').mockImplementation((oldPath, newPath) => {
+      if (String(newPath) === stateFile && failRenameOnce) {
+        failRenameOnce = false;
+        throw Object.assign(new Error('ENOSPC: no space left on device'), { code: 'ENOSPC' });
+      }
+      return realRenameSync(oldPath, newPath);
+    });
+
+    const runtime = createWb30Runtime({ stateFile });
+    const owner = makeActor();
+    runtime.host.grantActor(owner, { allowedProjectIds: ['proj-live-a'] });
+
+    // 1. POST /wb30/bots hits ENOSPC on first flushSnapshot -> rolls back bot + partitions atomically;
+    //    retrying with the EXACT SAME operationId creates bot + all 4 downstream partitions!
+    const createBotBody = {
+      operationId: 'op-r2-create-bot-enospc',
+      space: PROJECT_A,
+      expectedRevision: null,
+      expectedPolicyEpoch: owner.policyEpoch,
+      mode: 'blank',
+      config: {
+        name: 'Atomic Bot R2',
+        responsibility: 'Verify atomic partition sync',
+        systemPrompt: 'Atomic prompt.',
+        outputFormat: 'Markdown',
+      },
+    };
+    failRenameOnce = true;
+    await expect(
+      runtime.dispatch({
+        method: 'POST',
+        pathname: `${WB30_ROUTE_PREFIX}/bots`,
+        actor: owner,
+        body: createBotBody,
+      }),
+    ).rejects.toThrow('ENOSPC');
+    const opAfterCreateFail = await runtime.lookupOperation(owner, 'op-r2-create-bot-enospc');
+    expect(opAfterCreateFail.ok && opAfterCreateFail.data.state === 'unknown').toBe(true);
+
+    const createRetry = await runtime.dispatch({
+      method: 'POST',
+      pathname: `${WB30_ROUTE_PREFIX}/bots`,
+      actor: owner,
+      body: createBotBody,
+    });
+    expect(createRetry.ok).toBe(true);
+    if (!createRetry.ok) throw new Error(JSON.stringify(createRetry));
+    const createdBot = (createRetry.data as { bot: { botId: string; botRevision: string } }).bot;
+    const createdBotId = createdBot.botId;
+    expect(await runtime.roleStore.getRole(TENANT_MAIN, createdBotId)).not.toBeNull();
+    expect(await runtime.accessStore.getBotAccess(TENANT_MAIN, createdBotId)).not.toBeNull();
+    expect(await runtime.modelStore.getBotModel(TENANT_MAIN, createdBotId)).not.toBeNull();
+    expect(await runtime.knowledgeStore.getBot(TENANT_MAIN, createdBotId)).not.toBeNull();
+
+    // 2. POST /wb30/bots/:id/copy hits ENOSPC -> rolls back atomically; retry populates all 4 partitions!
+    const copyBotBody = {
+      operationId: 'op-r2-copy-bot-enospc',
+      space: PROJECT_A,
+      expectedRevision: createdBot.botRevision,
+      expectedPolicyEpoch: owner.policyEpoch,
+      sourceBotId: createdBotId,
+      targetSpace: { ...PROJECT_A },
+      name: 'Atomic Bot R2 Copy',
+      inheritance: 'structure_only',
+    };
+    failRenameOnce = true;
+    await expect(
+      runtime.dispatch({
+        method: 'POST',
+        pathname: `${WB30_ROUTE_PREFIX}/bots/${createdBotId}/copy`,
+        actor: owner,
+        body: copyBotBody,
+      }),
+    ).rejects.toThrow('ENOSPC');
+    const opAfterCopyFail = await runtime.lookupOperation(owner, 'op-r2-copy-bot-enospc');
+    expect(opAfterCopyFail.ok && opAfterCopyFail.data.state === 'unknown').toBe(true);
+
+    const copyRetry = await runtime.dispatch({
+      method: 'POST',
+      pathname: `${WB30_ROUTE_PREFIX}/bots/${createdBotId}/copy`,
+      actor: owner,
+      body: copyBotBody,
+    });
+    expect(copyRetry.ok).toBe(true);
+    if (!copyRetry.ok) throw new Error(JSON.stringify(copyRetry));
+    const copiedBotId = (copyRetry.data as { bot: { botId: string } }).bot.botId;
+    expect(await runtime.roleStore.getRole(TENANT_MAIN, copiedBotId)).not.toBeNull();
+    expect(await runtime.accessStore.getBotAccess(TENANT_MAIN, copiedBotId)).not.toBeNull();
+    expect(await runtime.modelStore.getBotModel(TENANT_MAIN, copiedBotId)).not.toBeNull();
+    expect(await runtime.knowledgeStore.getBot(TENANT_MAIN, copiedBotId)).not.toBeNull();
+
+    // 3. Replay backfill safety net: direct directory.createBot without partitions followed by
+    //    replayed dispatch POST /bots idempotently backfills all 4 missing partitions!
+    const directBody = {
+      operationId: 'op-r2-direct-bot-replay-backfill',
+      space: PROJECT_A,
+      expectedRevision: null,
+      expectedPolicyEpoch: owner.policyEpoch,
+      mode: 'blank' as const,
+      config: {
+        name: 'Backfill Replay Bot',
+        responsibility: 'Replay backfill test',
+        systemPrompt: 'Backfill prompt.',
+        outputFormat: 'Plain',
+      },
+    };
+    const directRes = await runtime.directory.createBot(owner, directBody);
+    expect(directRes.ok).toBe(true);
+    if (!directRes.ok) throw new Error(JSON.stringify(directRes));
+    const directBotId = directRes.data.bot.botId;
+    expect(await runtime.roleStore.getRole(TENANT_MAIN, directBotId)).toBeNull();
+    expect(await runtime.modelStore.getBotModel(TENANT_MAIN, directBotId)).toBeNull();
+
+    const replayBackfill = await runtime.dispatch({
+      method: 'POST',
+      pathname: `${WB30_ROUTE_PREFIX}/bots`,
+      actor: owner,
+      body: directBody,
+    });
+    expect(replayBackfill.ok && replayBackfill.replayed === true).toBe(true);
+    expect(await runtime.roleStore.getRole(TENANT_MAIN, directBotId)).not.toBeNull();
+    expect(await runtime.accessStore.getBotAccess(TENANT_MAIN, directBotId)).not.toBeNull();
+    expect(await runtime.modelStore.getBotModel(TENANT_MAIN, directBotId)).not.toBeNull();
+    expect(await runtime.knowledgeStore.getBot(TENANT_MAIN, directBotId)).not.toBeNull();
+  });
+
+  it('Fix Round 2 #2 & #3: handles nested tx binding conflict without pending op/orphan reservation, prevents host.transactionRunner deadlock on readonly audit, and preserves denied audit on Stage 3 revocation rollback', async () => {
+    const live = new ControlledLiveExecutorHarness();
+    let onReserveHook: (() => void) | null = null;
+    const runtime = createWb30Runtime({
+      liveExecutor: live,
+      estimateRunCostCents: () => 7,
+      beforeBudgetReserveCommit: async () => {
+        if (onReserveHook) onReserveHook();
+      },
+    });
+    const owner = makeActor();
+    const readonlyActor = makeActor({ actorId: 'actor-ro-r2', role: 'readonly' });
+    seedLiveAndStubBots(runtime, owner);
+    runtime.host.grantActor(readonlyActor, { allowedProjectIds: ['proj-live-a'] });
+
+    // 1. Nested reentrant tx calling createConversation with Stage 3 binding conflict ->
+    //    returns 409 REVISION_CONFLICT, op-nested is rejected (NEVER pending), 7-cent reservation
+    //    is released (NEVER reserved), and retrying op-nested returns 409 REVISION_CONFLICT!
+    const relBeforeNested = live.releasedPrepared.length;
+    live.onPrepare = async () => {
+      const cur = await runtime.modelStore.getBotModel(TENANT_MAIN, 'bot-live');
+      runtime.modelStore.seedBotModel({
+        ...cur!,
+        modelVersion: 1,
+        modelRevision: 'modelrev-1',
+        connectionId: 'conn-byos-grok',
+        defaultModelId: 'grok-4.7',
+      });
+      return null;
+    };
+    const nestedBody = {
+      operationId: 'op-nested-r2-conflict',
+      space: PROJECT_A,
+      expectedRevision: null,
+      expectedPolicyEpoch: 1,
+      botId: 'bot-live',
+      draftId: 'draft-nested-r2',
+      modelRevision: 'modelrev-1',
+      firstMessage: { text: 'Nested binding conflict', attachmentIds: [], quoteRefs: [] },
+    };
+    const nestedRes = await runtime.host.transactionRunner.runInTransaction(async () =>
+      runtime.thread.createConversation(owner, nestedBody),
+    );
+    live.onPrepare = undefined;
+    expect(nestedRes.ok).toBe(false);
+    if (!nestedRes.ok) {
+      expect(nestedRes.httpStatus).toBe(409);
+      expect(nestedRes.error.code).toBe('REVISION_CONFLICT');
+    }
+    expect(live.releasedPrepared.length).toBe(relBeforeNested + 1);
+    const opNested = await runtime.lookupOperation(owner, 'op-nested-r2-conflict');
+    expect(opNested.ok && opNested.data.state === 'rejected').toBe(true);
+    const resvsAfterNested = await runtime.modelStore.listBudgetReservationsByOwner(TENANT_MAIN, 'owner-live', 'CNY');
+    expect(resvsAfterNested.every((r) => r.state === 'released')).toBe(true);
+
+    // Retry op-nested MUST return 409 REVISION_CONFLICT (NEVER 409 OPERATION_PENDING).
+    const retryNested = await runtime.thread.createConversation(owner, nestedBody);
+    expect(retryNested.ok).toBe(false);
+    if (!retryNested.ok) {
+      expect(retryNested.httpStatus).toBe(409);
+      expect(retryNested.error.code).toBe('REVISION_CONFLICT');
+    }
+
+    // 2. Direct runtime.host.transactionRunner.runInTransaction executing readonly write ->
+    //    MUST NOT deadlock and MUST record READ_ONLY_ROLE denied audit!
+    const roNestedRes = await runtime.host.transactionRunner.runInTransaction(async () =>
+      runtime.dispatch({
+        method: 'POST',
+        pathname: `${WB30_ROUTE_PREFIX}/conversations`,
+        actor: readonlyActor,
+        body: {
+          operationId: 'op-r2-ro-inside-host-tx',
+          space: PROJECT_A,
+          expectedRevision: null,
+          expectedPolicyEpoch: readonlyActor.policyEpoch,
+          botId: 'bot-live',
+          draftId: 'draft-ro-host-tx',
+          modelRevision: 'modelrev-1',
+          firstMessage: { text: 'Readonly inside host tx', attachmentIds: [], quoteRefs: [] },
+        },
+      }),
+    );
+    expect(roNestedRes.ok).toBe(false);
+    if (!roNestedRes.ok) {
+      expect(roNestedRes.httpStatus).toBe(403);
+      expect(roNestedRes.error.code).toBe('READ_ONLY_ROLE');
+    }
+    const roAudits = await runtime.host.auditStore.listByTenant(TENANT_MAIN, {
+      operationId: 'op-r2-ro-inside-host-tx',
+    });
+    expect(roAudits.some((a) => a.outcome === 'denied' && a.errorCode === 'READ_ONLY_ROLE')).toBe(true);
+
+    // 3. Stage 3 revocation triggering LiveTxRollbackError -> rolls back 7-cent reservation
+    //    AND preserves a denied ACTOR_REVOKED audit record in auditStore!
+    const revokable = makeActor({ actorId: 'actor-r2-rollback-audit' });
+    runtime.host.grantActor(revokable, { allowedProjectIds: ['proj-live-a'] });
+    const curModel = await runtime.modelStore.getBotModel(TENANT_MAIN, 'bot-live');
+    runtime.modelStore.seedBotModel({
+      ...curModel!,
+      modelVersion: 1,
+      modelRevision: 'modelrev-1',
+      connectionId: 'conn-byos-agy',
+      defaultModelId: 'gemini-4-neon',
+    });
+    onReserveHook = () => {
+      runtime.host.revokeActor(TENANT_MAIN, revokable.actorId, 'revoked_for_audit_preservation_test');
+    };
+    const revokedRollback = await runtime.dispatch({
+      method: 'POST',
+      pathname: `${WB30_ROUTE_PREFIX}/conversations`,
+      actor: revokable,
+      body: {
+        operationId: 'op-r2-stage3-revoked-audit',
+        space: PROJECT_A,
+        expectedRevision: null,
+        expectedPolicyEpoch: revokable.policyEpoch,
+        botId: 'bot-live',
+        draftId: 'draft-r2-revoked-audit',
+        modelRevision: 'modelrev-1',
+        firstMessage: { text: 'Revoked mid Stage 3', attachmentIds: [], quoteRefs: [] },
+      },
+    });
+    onReserveHook = null;
+    expect(revokedRollback.ok).toBe(false);
+    if (!revokedRollback.ok) {
+      expect(revokedRollback.httpStatus).toBe(403);
+      expect(revokedRollback.error.code).toBe('ACTOR_REVOKED');
+    }
+    const activeResvs = (
+      await runtime.modelStore.listBudgetReservationsByOwner(TENANT_MAIN, 'owner-live', 'CNY')
+    ).filter((r) => r.state === 'reserved');
+    expect(activeResvs).toHaveLength(0);
+    const revokedAudits = await runtime.host.auditStore.listByTenant(TENANT_MAIN, {
+      operationId: 'op-r2-stage3-revoked-audit',
+    });
+    expect(revokedAudits.some((a) => a.outcome === 'denied' && a.errorCode === 'ACTOR_REVOKED')).toBe(true);
+  });
+
+  it('Fix Round 2 #4, #5 & #6: isolates onStopped ENOSPC from stop_failed, heals R1 legacy failed/stopped snapshots on cold restart, and accepts natural completed/failed from requestStop', async () => {
+    const dataDir = await mkdtemp(path.join(os.tmpdir(), 'opcorbit-pr2b2-r2-stop-cold-'));
+    tempDirs.push(dataDir);
+    const stateFile = path.join(dataDir, 'wb30-state.json');
+
+    let failRenameOnce = false;
+    const realRenameSync = fs.renameSync.bind(fs);
+    vi.spyOn(fs, 'renameSync').mockImplementation((oldPath, newPath) => {
+      if (String(newPath) === stateFile && failRenameOnce) {
+        failRenameOnce = false;
+        throw Object.assign(new Error('ENOSPC: no space left on device'), { code: 'ENOSPC' });
+      }
+      return realRenameSync(oldPath, newPath);
+    });
+
+    const live = new ControlledLiveExecutorHarness();
+    const runtime = createWb30Runtime({
+      stateFile,
+      liveExecutor: live,
+      estimateRunCostCents: () => 7,
+    });
+    const owner = makeActor();
+    seedLiveAndStubBots(runtime, owner);
+
+    const startConv = async (opId: string) => {
+      const res = await runtime.dispatch({
+        method: 'POST',
+        pathname: `${WB30_ROUTE_PREFIX}/conversations`,
+        actor: owner,
+        body: {
+          operationId: opId,
+          space: PROJECT_A,
+          expectedRevision: null,
+          expectedPolicyEpoch: 1,
+          botId: 'bot-live',
+          draftId: `draft-${opId}`,
+          modelRevision: 'modelrev-1',
+          firstMessage: { text: opId, attachmentIds: [], quoteRefs: [] },
+        },
+      });
+      if (!res.ok) throw new Error(JSON.stringify(res));
+      return res.data as CreateConversationResult;
+    };
+
+    // 1. Fix Round 2 #4: requestStop confirms stop via callbacks.onStopped, and onStopped hits ENOSPC ->
+    //    MUST NOT overwrite run state to stop_failed!
+    const runStopEnospc = await startConv('op-r2-stop-enospc');
+    let retryStoppedCb!: () => Promise<void>;
+    live.onStop = async (runId, _reason, callbacks) => {
+      const payload = {
+        runId,
+        stopReceiptId: 'stop_rcpt_after_enospc',
+        endedAt: runtime.host.clock.nowIso(),
+      };
+      retryStoppedCb = () => callbacks.onStopped(payload);
+      failRenameOnce = true;
+      await callbacks.onStopped(payload);
+      return wb30Ok({ state: 'stopped' as const, stopReceiptId: payload.stopReceiptId, endedAt: payload.endedAt });
+    };
+    const stopEnospcRes = await runtime.dispatch({
+      method: 'POST',
+      pathname: `${WB30_ROUTE_PREFIX}/runs/${runStopEnospc.runId}/stop`,
+      actor: owner,
+      body: {
+        operationId: 'op-r2-stop-enospc-cmd',
+        space: PROJECT_A,
+        expectedRevision: 'run-rev-1',
+        expectedPolicyEpoch: 1,
+        reason: 'user_cancelled',
+      },
+    });
+    expect(stopEnospcRes.ok && stopEnospcRes.httpStatus === 202).toBe(true);
+    const runAfterEnospc = await runtime.thread.getRun(owner, runStopEnospc.runId);
+    expect(runAfterEnospc.ok).toBe(true);
+    if (runAfterEnospc.ok) {
+      expect(runAfterEnospc.data.state).toBe('stopping');
+      expect(runAfterEnospc.data.state).not.toBe('stop_failed');
+    }
+    // Once disk recovers, retrying onStopped persists stopped cleanly with original receipt.
+    await retryStoppedCb();
+    const runRecoveredStop = await runtime.thread.getRun(owner, runStopEnospc.runId);
+    expect(runRecoveredStop.ok && runRecoveredStop.data.state === 'stopped').toBe(true);
+    if (runRecoveredStop.ok) {
+      expect(runRecoveredStop.data.stopReceiptId).toBe('stop_rcpt_after_enospc');
+    }
+
+    // 2. Fix Round 2 #6: requestStop returning { state: 'completed', stopReceiptId: null } MUST NOT
+    //    overwrite run to stop_failed; natural completion callback still succeeds cleanly!
+    const runNaturalComp = await startConv('op-r2-stop-natural-complete');
+    live.onStop = async () => wb30Ok({ state: 'completed' as const, stopReceiptId: null });
+    const stopNaturalRes = await runtime.dispatch({
+      method: 'POST',
+      pathname: `${WB30_ROUTE_PREFIX}/runs/${runNaturalComp.runId}/stop`,
+      actor: owner,
+      body: {
+        operationId: 'op-r2-stop-natural-cmd',
+        space: PROJECT_A,
+        expectedRevision: 'run-rev-1',
+        expectedPolicyEpoch: 1,
+        reason: 'user_cancelled',
+      },
+    });
+    expect(stopNaturalRes.ok && stopNaturalRes.httpStatus === 202).toBe(true);
+    const runBeforeNaturalCb = await runtime.thread.getRun(owner, runNaturalComp.runId);
+    expect(runBeforeNaturalCb.ok && runBeforeNaturalCb.data.state === 'stopping').toBe(true);
+    await live.launchedRuns.get(runNaturalComp.runId)!.callbacks.onComplete({
+      runId: runNaturalComp.runId,
+      finalText: 'NATURAL_COMPLETION_PRESERVED',
+      usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
+    });
+    const runAfterNaturalCb = await runtime.thread.getRun(owner, runNaturalComp.runId);
+    expect(runAfterNaturalCb.ok && runAfterNaturalCb.data.state === 'completed').toBe(true);
+
+    // 3. Fix Round 2 #5: Legacy R1 snapshot with state='failed' + failureReason='upstream_stream_eof'
+    //    + usage='pending' + reservation='reserved'(7) + snapshot='active' (AND legacy 'stopped')
+    //    heals completely on cold restart and reclaims budget pool!
+    vi.restoreAllMocks();
+    const legacyDir = await mkdtemp(path.join(os.tmpdir(), 'opcorbit-pr2b2-r2-legacy-'));
+    tempDirs.push(legacyDir);
+    const legacyFile = path.join(legacyDir, 'wb30-state.json');
+    const liveLegacy = new ControlledLiveExecutorHarness();
+    const rtLegacy = createWb30Runtime({
+      stateFile: legacyFile,
+      liveExecutor: liveLegacy,
+      estimateRunCostCents: () => 7,
+    });
+    seedLiveAndStubBots(rtLegacy, owner);
+    const mkLegacy = async (opId: string) => {
+      const r = await rtLegacy.dispatch({
+        method: 'POST',
+        pathname: `${WB30_ROUTE_PREFIX}/conversations`,
+        actor: owner,
+        body: {
+          operationId: opId,
+          space: PROJECT_A,
+          expectedRevision: null,
+          expectedPolicyEpoch: 1,
+          botId: 'bot-live',
+          draftId: `draft-${opId}`,
+          modelRevision: 'modelrev-1',
+          firstMessage: { text: opId, attachmentIds: [], quoteRefs: [] },
+        },
+      });
+      if (!r.ok) throw new Error(JSON.stringify(r));
+      return r.data as CreateConversationResult;
+    };
+    // Budget is 20 cents -> 2 legacy 7-cent runs hold 14 cents (leaving 6 < 7).
+    const legacyFailed = await mkLegacy('op-r2-legacy-failed');
+    const legacyStopped = await mkLegacy('op-r2-legacy-stopped');
+    const rawLegacy = JSON.parse(fs.readFileSync(legacyFile, 'utf8')) as {
+      slices: {
+        'wb30-thread': {
+          runs: Array<{
+            runId: string;
+            state: string;
+            failureReason: string | null;
+            endedAt: string | null;
+            stopReceiptId: string | null;
+            usage: { state: string; reason?: string };
+          }>;
+        };
+      };
+    };
+    const rf = rawLegacy.slices['wb30-thread'].runs.find((r) => r.runId === legacyFailed.runId)!;
+    rf.state = 'failed';
+    rf.failureReason = 'upstream_stream_eof';
+    rf.endedAt = rtLegacy.host.clock.nowIso();
+    rf.usage = { state: 'pending', reason: 'awaiting_live_byos_completion' };
+    const rs = rawLegacy.slices['wb30-thread'].runs.find((r) => r.runId === legacyStopped.runId)!;
+    rs.state = 'stopped';
+    rs.stopReceiptId = 'stop_legacy_rcpt';
+    rs.endedAt = rtLegacy.host.clock.nowIso();
+    rs.usage = { state: 'pending', reason: 'awaiting_live_byos_completion' };
+    fs.writeFileSync(legacyFile, JSON.stringify(rawLegacy), 'utf8');
+
+    const liveAfterUpgrade = new ControlledLiveExecutorHarness();
+    const upgraded = createWb30Runtime({
+      stateFile: legacyFile,
+      liveExecutor: liveAfterUpgrade,
+      estimateRunCostCents: () => 7,
+    });
+    const fAfter = await upgraded.thread.getRun(owner, legacyFailed.runId);
+    expect(fAfter.ok).toBe(true);
+    if (fAfter.ok) {
+      expect(fAfter.data.state).toBe('failed');
+      expect(fAfter.data.failureReason).toBe('upstream_stream_eof');
+      expect(fAfter.data.usage).toEqual({ state: 'unavailable', reason: 'upstream_stream_eof' });
+    }
+    expect((await upgraded.modelStore.getBudgetReservationByRequest(TENANT_MAIN, legacyFailed.requestId))?.state).toBe('released');
+    const fSnap = await upgraded.modelStore.getRunSnapshot(TENANT_MAIN, legacyFailed.runId);
+    expect(fSnap?.runState).toBe('failed');
+    expect(fSnap?.finalizedAt).not.toBeNull();
+
+    const sAfter = await upgraded.thread.getRun(owner, legacyStopped.runId);
+    expect(sAfter.ok).toBe(true);
+    if (sAfter.ok) {
+      expect(sAfter.data.state).toBe('stopped');
+      expect(sAfter.data.usage).toEqual({ state: 'unavailable', reason: 'run_stopped' });
+    }
+    expect((await upgraded.modelStore.getBudgetReservationByRequest(TENANT_MAIN, legacyStopped.requestId))?.state).toBe('released');
+    const sSnap = await upgraded.modelStore.getRunSnapshot(TENANT_MAIN, legacyStopped.runId);
+    expect(sSnap?.runState).toBe('stopped');
+    expect(sSnap?.finalizedAt).not.toBeNull();
+
+    // Budget pool reclaimed -> a brand new 7-cent run succeeds!
+    const postUpgrade = await upgraded.dispatch({
+      method: 'POST',
+      pathname: `${WB30_ROUTE_PREFIX}/conversations`,
+      actor: owner,
+      body: {
+        operationId: 'op-r2-post-upgrade-7cent',
+        space: PROJECT_A,
+        expectedRevision: null,
+        expectedPolicyEpoch: 1,
+        botId: 'bot-live',
+        draftId: 'draft-r2-post-upgrade',
+        modelRevision: 'modelrev-1',
+        firstMessage: { text: 'Budget reclaimed from R1 legacy snapshot', attachmentIds: [], quoteRefs: [] },
+      },
+    });
+    expect(postUpgrade.ok).toBe(true);
   });
 });

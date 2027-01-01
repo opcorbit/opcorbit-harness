@@ -2913,7 +2913,7 @@ export function createModelService(ports: ModelServicePorts): ModelService {
         target &&
         runSnap.requestId === target.requestId &&
         runSnap.botId === target.botId &&
-        runSnap.runState === 'active'
+        (runSnap.runState === 'active' || runSnap.finalizedAt === null)
       ) {
         changed += 1;
         return buildFinalizedRunSnapshot(runSnap, target.runState, now);
