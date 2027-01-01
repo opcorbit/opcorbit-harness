@@ -251,7 +251,7 @@ use tempfile::TempDir;
                     confirm_os_dialog: Box::new(|_| unreachable!()),
                     verify_session_active: Box::new(|| Ok(())),
                     verify_codesign: Box::new(|_, _| Ok(())),
-                    rename_bundle: None,
+                    atomic_swap_override: None,
                     on_prepare_exit: Box::new(|| {}),
                     relaunch_app: Box::new(|_| Ok(())),
                     exit_process: Box::new(|_| {}),
@@ -537,7 +537,7 @@ use tempfile::TempDir;
                     confirm_os_dialog: Box::new(|_| Ok(true)),
                     verify_session_active: Box::new(|| Ok(())),
                     verify_codesign: Box::new(|_, _| Ok(())),
-                    rename_bundle: None,
+                    atomic_swap_override: None,
                     on_prepare_exit: Box::new(|| {}),
                     relaunch_app: Box::new(|_| Ok(())),
                     exit_process: Box::new(|_| {}),
@@ -948,7 +948,7 @@ use tempfile::TempDir;
                     confirm_os_dialog: Box::new(|_| Ok(true)),
                     verify_session_active: Box::new(|| Ok(())),
                     verify_codesign: Box::new(|_, _| Ok(())),
-                    rename_bundle: None,
+                    atomic_swap_override: None,
                     on_prepare_exit: Box::new(|| {}),
                     relaunch_app: Box::new(|_| Ok(())),
                     exit_process: Box::new(|_| {}),
@@ -972,7 +972,7 @@ use tempfile::TempDir;
                     confirm_os_dialog: Box::new(|_| Ok(false)),
                     verify_session_active: Box::new(|| Ok(())),
                     verify_codesign: Box::new(|_, _| Ok(())),
-                    rename_bundle: None,
+                    atomic_swap_override: None,
                     on_prepare_exit: Box::new(|| {}),
                     relaunch_app: Box::new(|_| Ok(())),
                     exit_process: Box::new(|_| {}),
@@ -1014,7 +1014,7 @@ use tempfile::TempDir;
                         }
                     }),
                     verify_codesign: Box::new(|_, _| Ok(())),
-                    rename_bundle: None,
+                    atomic_swap_override: None,
                     on_prepare_exit: Box::new(|| {}),
                     relaunch_app: Box::new(|_| Ok(())),
                     exit_process: Box::new(|_| {}),
@@ -1035,7 +1035,7 @@ use tempfile::TempDir;
                     confirm_os_dialog: Box::new(|_| Ok(true)),
                     verify_session_active: Box::new(|| Ok(())),
                     verify_codesign: Box::new(|_, _| Ok(())),
-                    rename_bundle: None,
+                    atomic_swap_override: None,
                     on_prepare_exit: Box::new(|| {}),
                     relaunch_app: Box::new(|_| Ok(())),
                     exit_process: Box::new(|_| {}),
@@ -1065,7 +1065,7 @@ use tempfile::TempDir;
                     confirm_os_dialog: Box::new(|_| Ok(true)),
                     verify_session_active: Box::new(|| Ok(())),
                     verify_codesign: Box::new(|_, _| Ok(())),
-                    rename_bundle: None,
+                    atomic_swap_override: None,
                     on_prepare_exit: Box::new(|| {}),
                     relaunch_app: Box::new(|_| Ok(())),
                     exit_process: Box::new(|_| {}),
@@ -1103,9 +1103,9 @@ use tempfile::TempDir;
                     }
                 }),
                 verify_codesign: Box::new(|p, tid| verify_candidate_app_codesign(p, tid)),
-                rename_bundle: Some(Box::new(move |from, to| {
+                atomic_swap_override: Some(Box::new(move |staged, current| {
                     rename_calls_clone.fetch_add(1, Ordering::SeqCst);
-                    fs::rename(from, to)
+                    atomic_swap_app_bundle(staged, current)
                 })),
                 on_prepare_exit: Box::new(|| {}),
                 relaunch_app: Box::new(|_| Ok(())),
@@ -1398,14 +1398,23 @@ use tempfile::TempDir;
             fs::set_permissions(&ro_parent, fs::Permissions::from_mode(0o755)).unwrap();
         }
 
-        // 6. PR-B-P1-04: Atomic swap tests:
-        //    (a) Two-step step-2 fail with clean rollback -> `UPDATE_SWAP_ROLLED_BACK`
-        //    (b) Two-step DOUBLE failure (step-2 err + rollback err) -> `UPDATE_ROLLBACK_FAILED_BACKUP_PRESERVED`
-        //        with `tx.json` recording `rollback_failed` + protected backup preserved across sweeps!
-        //    (c) Real macOS single-syscall `renamex_np(RENAME_SWAP)` -> atomic swap with 0 leftover backups!
+        // 6. Option A (`e4648`): Pure macOS single-syscall atomic `renamex_np(RENAME_SWAP)` +
+        //    Fail-Closed `UPDATE_VOLUME_REQUIRES_ATOMIC_SWAP` on unsupported volumes (`ENOTSUP` / `EINVAL`)!
+        assert_eq!(
+            map_macos_rename_swap_errno(Some(libc::ENOTSUP)).code,
+            "UPDATE_VOLUME_REQUIRES_ATOMIC_SWAP"
+        );
+        assert_eq!(
+            map_macos_rename_swap_errno(Some(libc::EINVAL)).code,
+            "UPDATE_VOLUME_REQUIRES_ATOMIC_SWAP"
+        );
+        assert_eq!(
+            map_macos_rename_swap_errno(Some(libc::EACCES)).code,
+            "UPDATE_SWAP_FAILED"
+        );
+
         let swap_root = tmp.path().join("swap_test");
         fs::create_dir_all(&swap_root).unwrap();
-        let swap_ws = ensure_updater_workspace_dir(&swap_root).unwrap();
         let cur_app = swap_root.join("OpcOrbit Desktop.app");
         let new_app = swap_root.join("staged_new.app");
         fs::create_dir_all(&cur_app).unwrap();
@@ -1413,102 +1422,24 @@ use tempfile::TempDir;
         fs::write(cur_app.join("ver.txt"), "old-0.1.0").unwrap();
         fs::write(new_app.join("ver.txt"), "new-0.2.0").unwrap();
 
-        let mut step = 0usize;
-        let mut step2_fail = |from: &Path, to: &Path| {
-            step += 1;
-            if step == 2 {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    "simulated step-2 rename failure",
-                ));
-            }
-            fs::rename(from, to)
-        };
-        let swap_err = atomic_swap_app_bundle_transactional(
-            &swap_ws,
-            &cur_app,
-            &new_app,
-            Some("stage-test"),
-            "0.2.0",
-            Some(&mut step2_fail),
-        )
-        .unwrap_err();
-        assert_eq!(swap_err.code, "UPDATE_SWAP_ROLLED_BACK");
-        assert_eq!(
-            fs::read_to_string(cur_app.join("ver.txt")).unwrap(),
-            "old-0.1.0",
-            "Clean rollback MUST restore previous .app verbatim"
-        );
-
-        // (b) Double failure: step 1 succeeds, step 2 fails, rollback ALSO fails ->
-        //     MUST return UPDATE_ROLLBACK_FAILED_BACKUP_PRESERVED and preserve backup across sweep!
-        let dbl_root = tmp.path().join("double_fail_test");
-        fs::create_dir_all(&dbl_root).unwrap();
-        let dbl_ws = ensure_updater_workspace_dir(&dbl_root).unwrap();
-        let dbl_cur = dbl_root.join("OpcOrbit Desktop.app");
-        let dbl_new = dbl_root.join("staged_new.app");
-        fs::create_dir_all(&dbl_cur).unwrap();
-        fs::create_dir_all(&dbl_new).unwrap();
-        fs::write(dbl_cur.join("ver.txt"), "precious-0.1.0").unwrap();
-        fs::write(dbl_new.join("ver.txt"), "new-0.2.0").unwrap();
-
-        let mut dbl_step = 0usize;
-        let mut double_fail = |from: &Path, to: &Path| {
-            dbl_step += 1;
-            if dbl_step == 1 {
-                return fs::rename(from, to);
-            }
-            Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                "simulated step-2 and rollback failure",
-            ))
-        };
-        let dbl_err = atomic_swap_app_bundle_transactional(
-            &dbl_ws,
-            &dbl_cur,
-            &dbl_new,
-            Some("stage-dbl"),
-            "0.2.0",
-            Some(&mut double_fail),
-        )
-        .unwrap_err();
-        assert_eq!(dbl_err.code, "UPDATE_ROLLBACK_FAILED_BACKUP_PRESERVED");
-        let tx_after_dbl = read_tx_record(&dbl_ws).expect("tx.json persisted on rollback failure");
-        assert_eq!(tx_after_dbl.state, UpdaterTxState::RollbackFailed);
-        let protected_backup_name = tx_after_dbl
-            .backup_name
-            .expect("backup_name recorded in tx.json");
-        let protected_backup_path = dbl_root.join(&protected_backup_name);
-        assert_eq!(
-            fs::read_to_string(protected_backup_path.join("ver.txt")).unwrap(),
-            "precious-0.1.0"
-        );
-        // Subsequent idle sweep MUST preserve BOTH the rollback_failed backup AND tx.json!
-        let _ = sweep_owned_workspace_dirs(&dbl_root);
-        assert!(
-            protected_backup_path.join("ver.txt").exists(),
-            "Protected rollback_failed backup must NEVER be swept"
-        );
-        assert_eq!(
-            read_tx_record(&dbl_ws).expect("tx.json preserved").state,
-            UpdaterTxState::RollbackFailed
-        );
-
-        // (c) Real macOS single-syscall atomic RENAME_SWAP (custom_rename_fn = None) -> 0 backups!
-        atomic_swap_app_bundle_transactional(&swap_ws, &cur_app, &new_app, None, "0.2.0", None)
+        atomic_swap_app_bundle(&new_app, &cur_app)
             .expect("real macOS RENAME_SWAP atomic swap succeeds");
         assert_eq!(
             fs::read_to_string(cur_app.join("ver.txt")).unwrap(),
             "new-0.2.0"
         );
-        let remaining_backups = fs::read_dir(&swap_root)
-            .unwrap()
-            .filter_map(Result::ok)
-            .filter(|e| e.file_name().to_string_lossy().starts_with(UPDATER_BACKUP_PREFIX))
-            .count();
-        assert_eq!(remaining_backups, 0, "Zero backup bundle left after atomic swap");
+        assert_eq!(
+            fs::read_to_string(new_app.join("ver.txt")).unwrap(),
+            "old-0.1.0",
+            "Displaced old bundle now resides at staged path (cleaned up on StagingGuard drop)"
+        );
 
-        // End-to-end confirm_install_and_relaunch with open -n failing -> STILL calls handle_app_exit & exit(0)!
+        // End-to-end confirm_install_and_relaunch tests:
+        // (a) Simulated `ENOTSUP` -> Fail-Closed `UPDATE_VOLUME_REQUIRES_ATOMIC_SWAP`,
+        //     original `.app` 100% unchanged, 0 staging leftovers, 0 backup dirs in parent!
+        // (b) Real macOS `renamex_np(RENAME_SWAP)` end-to-end -> new v0.2.0 replaces current `.app`,
+        //     displaced old bundle removed with staging subdir, 0 leftovers/backups in parent,
+        //     and even if `open -n` fails it STILL calls `handle_app_exit` & `exit(0)`!
         let kp = crate::updater::macos_security::native::TestEcdsaP256KeyPair::generate();
         let (good_zip, good_sha) = build_valid_signed_app_zip("0.2.0");
         let e2e_manifest = sign_manifest_for_test(
@@ -1576,9 +1507,67 @@ use tempfile::TempDir;
                 patch: 0,
             }),
         );
+
+        // (a) Simulated ENOTSUP on unsupported volume
+        let enotsup_dir = tmp.path().join("enotsup_apps");
+        let enotsup_app = enotsup_dir.join("OpcOrbit Desktop.app");
+        fs::create_dir_all(enotsup_app.join("Contents").join("MacOS")).unwrap();
+        fs::write(enotsup_app.join("Contents").join("original.txt"), "v0.1.0-intact").unwrap();
+
+        let enotsup_snap = e2e_mgr.check_for_updates(8, None, || Ok(())).unwrap();
+        let enotsup_tok = enotsup_snap.pending_update.unwrap().pending_token;
+        let enotsup_app_hook = enotsup_app.clone();
+        let enotsup_err = e2e_mgr
+            .confirm_install_and_relaunch(
+                8,
+                &enotsup_tok,
+                UpdaterInstallHooks {
+                    resolve_app_bundle: Box::new(move || Ok(enotsup_app_hook.clone())),
+                    confirm_os_dialog: Box::new(|_| Ok(true)),
+                    verify_session_active: Box::new(|| Ok(())),
+                    verify_codesign: Box::new(|p, _| {
+                        crate::updater::macos_security::native::verify_candidate_app_codesign_macos_for_test(p, None, None)
+                    }),
+                    atomic_swap_override: Some(Box::new(|_, _| {
+                        Err(map_macos_rename_swap_errno(Some(libc::ENOTSUP)))
+                    })),
+                    on_prepare_exit: Box::new(|| {}),
+                    relaunch_app: Box::new(|_| Ok(())),
+                    exit_process: Box::new(|_| {}),
+                    max_artifact_bytes: MAX_ARTIFACT_BYTES,
+                    max_uncompressed_bytes: DEFAULT_MAX_UNCOMPRESSED_BYTES,
+                },
+            )
+            .unwrap_err();
+        assert_eq!(enotsup_err.code, "UPDATE_VOLUME_REQUIRES_ATOMIC_SWAP");
+        assert_eq!(
+            fs::read_to_string(enotsup_app.join("Contents").join("original.txt")).unwrap(),
+            "v0.1.0-intact",
+            "ENOTSUP fail-closed MUST leave original .app 100% untouched"
+        );
+        let enotsup_parent_names: Vec<String> = fs::read_dir(&enotsup_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            enotsup_parent_names.len(),
+            2,
+            "ENOTSUP MUST leave zero backup/leftover entries in parent dir: {:?}",
+            enotsup_parent_names
+        );
+        let enotsup_stage_leftovers = fs::read_dir(enotsup_dir.join(UPDATER_WORKSPACE_DIR_NAME))
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().starts_with(UPDATER_STAGE_SUBDIR_PREFIX))
+            .count();
+        assert_eq!(enotsup_stage_leftovers, 0, "Staging dir cleaned on ENOTSUP");
+
+        // (b) Native macOS RENAME_SWAP end-to-end with open -n failing -> new version live, 0 backups, exit(0)!
         let e2e_dir = tmp.path().join("e2e_apps");
         let e2e_app = e2e_dir.join("OpcOrbit Desktop.app");
         fs::create_dir_all(e2e_app.join("Contents").join("MacOS")).unwrap();
+        fs::write(e2e_app.join("Contents").join("old-marker.txt"), "v0.1.0-old").unwrap();
 
         let snap = e2e_mgr.check_for_updates(9, None, || Ok(())).unwrap();
         let tok = snap.pending_update.unwrap().pending_token;
@@ -1598,7 +1587,7 @@ use tempfile::TempDir;
                     verify_codesign: Box::new(|p, _| {
                         crate::updater::macos_security::native::verify_candidate_app_codesign_macos_for_test(p, None, None)
                     }),
-                    rename_bundle: None,
+                    atomic_swap_override: None,
                     on_prepare_exit: Box::new(move || {
                         pe.store(true, Ordering::SeqCst);
                     }),
@@ -1616,6 +1605,34 @@ use tempfile::TempDir;
         assert_eq!(final_snap.state, UpdaterStateKind::Relaunching);
         assert!(prepared_exit.load(Ordering::SeqCst));
         assert_eq!(*exited_code.lock().unwrap(), Some(0));
+        // New v0.2.0 bundle replaced current `.app`; old marker is gone; 0 backup/leftover files!
+        assert!(!e2e_app.join("Contents").join("old-marker.txt").exists());
+        let installed_plist = fs::read_to_string(e2e_app.join("Contents").join("Info.plist")).unwrap();
+        assert!(installed_plist.contains("<string>0.2.0</string>"));
+        let mut e2e_parent_names: Vec<String> = fs::read_dir(&e2e_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        e2e_parent_names.sort();
+        assert_eq!(
+            e2e_parent_names,
+            vec![
+                UPDATER_WORKSPACE_DIR_NAME.to_string(),
+                "OpcOrbit Desktop.app".to_string()
+            ],
+            "Zero backup or leftover files in parent dir after native RENAME_SWAP"
+        );
+        let e2e_ws_entries: Vec<String> = fs::read_dir(e2e_dir.join(UPDATER_WORKSPACE_DIR_NAME))
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            e2e_ws_entries,
+            vec![UPDATER_LOCK_FILE_NAME.to_string()],
+            "Displaced old bundle & staging subdir removed cleanly, zero tx.json created"
+        );
     }
 
     // ------------------------------------------------------------------------
@@ -1703,4 +1720,49 @@ use tempfile::TempDir;
         );
         assert!(legit_app.exists());
         assert!(outside.join("keep.txt").exists());
+    }
+
+    // ------------------------------------------------------------------------
+    // PR-B-R2-S2-01: Pre-existing non-0700 (e.g. 0755) workspace directory MUST be
+    // rejected Fail-Closed with `UPDATE_WORKSPACE_PERMISSIONS_INVALID` by BOTH
+    // workspace reuse (`ensure_updater_workspace_dir`) AND sweep (`sweep_owned_workspace_dirs`)!
+    // ------------------------------------------------------------------------
+    #[cfg(unix)]
+    #[test]
+    fn test_pr_b_r2_s2_01_non_0700_workspace_rejected_fail_closed_on_reuse_and_sweep() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDir::new().unwrap();
+        let ws_dir = tmp.path().join(UPDATER_WORKSPACE_DIR_NAME);
+        let stage_inside = ws_dir.join("stage-do-not-touch");
+        fs::create_dir_all(&stage_inside).unwrap();
+        fs::write(stage_inside.join("marker.txt"), "intact").unwrap();
+
+        // Set pre-existing workspace directory to world/group-readable 0755
+        fs::set_permissions(&ws_dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // 1. Workspace reuse MUST fail closed with UPDATE_WORKSPACE_PERMISSIONS_INVALID
+        let reuse_err = ensure_updater_workspace_dir(tmp.path()).unwrap_err();
+        assert_eq!(reuse_err.code, "UPDATE_WORKSPACE_PERMISSIONS_INVALID");
+
+        // 2. Sweep MUST ALSO fail closed with UPDATE_WORKSPACE_PERMISSIONS_INVALID & delete 0 files
+        let sweep_err = sweep_owned_workspace_dirs(tmp.path()).unwrap_err();
+        assert_eq!(sweep_err.code, "UPDATE_WORKSPACE_PERMISSIONS_INVALID");
+        assert!(
+            stage_inside.join("marker.txt").exists(),
+            "Rejected non-0700 workspace must NOT be mutated during sweep"
+        );
+
+        // 3. Direct validate_owned_workspace_dir rejects 0755 and accepts strict 0700
+        let canon_parent = fs::canonicalize(tmp.path()).unwrap();
+        assert_eq!(
+            validate_owned_workspace_dir(&canon_parent, &ws_dir)
+                .unwrap_err()
+                .code,
+            "UPDATE_WORKSPACE_PERMISSIONS_INVALID"
+        );
+        fs::set_permissions(&ws_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(validate_owned_workspace_dir(&canon_parent, &ws_dir).is_ok());
+        assert_eq!(sweep_owned_workspace_dirs(tmp.path()).unwrap(), 1);
+        assert!(!stage_inside.exists());
     }

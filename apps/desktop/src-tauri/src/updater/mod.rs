@@ -25,11 +25,12 @@
 //!   `SecCodeCopyDesignatedRequirement`, `SecStaticCodeCheckValidityWithErrors` with
 //!   `kSecCSCheckAllArchitectures | kSecCSCheckNestedCode | kSecCSStrictValidate`) blocking
 //!   formal -> ad-hoc downgrade (`R2-S2-01`).
-//! - Single-flight `install_in_progress`, consume-on-claim CSPRNG `pending_token`, same-volume
-//!   staging dir inside `current_app.parent()` (eliminates `EXDEV`), native OS confirmation
-//!   (`CFUserNotificationDisplayAlert`, default Cancel), pre-rename revocation re-check (`G-S2-06`),
-//!   atomic double `rename` with rollback + backup cleanup, idempotent `handle_app_exit()`, and
-//!   unconditional `app.exit(0)` even if `/usr/bin/open -n` fails (zero zombie state).
+//! - Single-flight `install_in_progress`, consume-on-claim CSPRNG `pending_token`, isolated
+//!   app-owned `.opcorbit-desktop-updater-ws` (strict `0700`, non-symlink, `flock`), native OS
+//!   confirmation (`CFUserNotificationDisplayAlert`, default Cancel), pre-swap revocation re-check
+//!   (`G-S2-06`), pure single-syscall macOS `renamex_np(RENAME_SWAP)` atomic exchange (Fail-Closed
+//!   `UPDATE_VOLUME_REQUIRES_ATOMIC_SWAP` on unsupported volumes), idempotent `handle_app_exit()`,
+//!   and unconditional `app.exit(0)` even if `/usr/bin/open -n` fails (zero zombie state).
 
 use crate::security::{SecurityError, APP_IDENTIFIER};
 use serde::{Deserialize, Serialize};
@@ -53,9 +54,7 @@ pub const MAX_RELEASE_NOTES_CHARS: usize = 2_048;
 
 pub const UPDATER_WORKSPACE_DIR_NAME: &str = ".opcorbit-desktop-updater-ws";
 pub const UPDATER_LOCK_FILE_NAME: &str = ".lock";
-pub const UPDATER_TX_FILE_NAME: &str = "tx.json";
 pub const UPDATER_STAGE_SUBDIR_PREFIX: &str = "stage-";
-pub const UPDATER_BACKUP_PREFIX: &str = ".OpcOrbit-Desktop.backup-";
 
 pub const NOT_CONFIGURED_MESSAGE: &str = "未配置发布公钥（Fail-Closed 默认关闭）";
 
@@ -234,12 +233,13 @@ pub use manifest::{
     SignedUpdateManifest, UrlValidationPolicy, VersionCompareDecision,
 };
 pub use swap::{
-    atomic_swap_app_bundle_transactional, check_parent_dir_writable, ensure_updater_workspace_dir,
+    atomic_swap_app_bundle, check_parent_dir_writable, ensure_updater_workspace_dir,
     extract_verified_zip_with_ditto, post_extract_verify_app_bundle,
-    prompt_native_os_update_confirmation, read_tx_record, resolve_app_bundle_from_exe_path,
-    sweep_owned_workspace_dirs, write_tx_record_atomic, StagingGuard, UpdaterFsLockGuard,
-    UpdaterTxRecord, UpdaterTxState,
+    prompt_native_os_update_confirmation, resolve_app_bundle_from_exe_path,
+    sweep_owned_workspace_dirs, validate_owned_workspace_dir, StagingGuard, UpdaterFsLockGuard,
 };
+#[cfg(target_os = "macos")]
+pub use swap::map_macos_rename_swap_errno;
 pub use transport::{default_updater_transport, StreamDownloadReceipt, UpdaterTransport};
 
 #[cfg(test)]
@@ -320,8 +320,9 @@ pub struct UpdaterInstallHooks<'a> {
     pub confirm_os_dialog: Box<dyn Fn(&SignedUpdateManifest) -> Result<bool, SecurityError> + 'a>,
     pub verify_session_active: Box<dyn Fn() -> Result<(), SecurityError> + 'a>,
     pub verify_codesign: Box<dyn Fn(&Path, Option<&str>) -> Result<(), SecurityError> + 'a>,
-    /// `None` uses native macOS `renamex_np(RENAME_SWAP)` with transactional two-step fallback.
-    pub rename_bundle: Option<Box<dyn FnMut(&Path, &Path) -> std::io::Result<()> + 'a>>,
+    /// Test-only hook for simulating `renamex_np(RENAME_SWAP)` errors (e.g. `ENOTSUP`) or counting swaps.
+    #[cfg(test)]
+    pub atomic_swap_override: Option<Box<dyn FnMut(&Path, &Path) -> Result<(), SecurityError> + 'a>>,
     pub on_prepare_exit: Box<dyn Fn() + 'a>,
     pub relaunch_app: Box<dyn Fn(&Path) -> Result<(), SecurityError> + 'a>,
     pub exit_process: Box<dyn Fn(i32) + 'a>,
@@ -449,7 +450,7 @@ impl UpdaterManager {
         if !can_sweep {
             return 0;
         }
-        let cleaned = sweep_owned_workspace_dirs(parent_dir);
+        let cleaned = sweep_owned_workspace_dirs(parent_dir).unwrap_or(0);
         if cleaned > 0 {
             if let Ok(mut g) = self.state.lock() {
                 g.last_cleaned_stale_dirs = g.last_cleaned_stale_dirs.saturating_add(cleaned);
@@ -640,7 +641,7 @@ impl UpdaterManager {
         &self,
         admitted_session_generation: u64,
         pending_token: &str,
-        mut hooks: UpdaterInstallHooks<'_>,
+        #[allow(unused_mut)] mut hooks: UpdaterInstallHooks<'_>,
     ) -> Result<UpdaterStatusSnapshot, SecurityError> {
         let UpdaterProvisioning::Configured(cfg) = &self.provisioning else {
             return Err(SecurityError::new(
@@ -730,17 +731,6 @@ impl UpdaterManager {
         })?;
 
         let staging_guard = StagingGuard::create_in_workspace(&ws_dir)?;
-        write_tx_record_atomic(
-            &ws_dir,
-            &UpdaterTxRecord {
-                schema_version: 1,
-                state: UpdaterTxState::Staging,
-                stage_subdir: Some(staging_guard.subdir_name().to_string()),
-                backup_name: None,
-                target_version: Some(claimed.manifest.version.clone()),
-                updated_at_ms: now_unix_ms(),
-            },
-        )?;
         let staged_zip = staging_guard.path().join("update.zip");
         let extract_dir = staging_guard.path().join("extracted");
 
@@ -780,20 +770,21 @@ impl UpdaterManager {
         // 8. Running-`.app` trust-anchor `codesign` verification (`P0-03`, `R2-S2-01`)
         (hooks.verify_codesign)(&staged_app, cfg.require_team_id.as_deref())?;
 
-        // 9. Pre-rename revocation re-check (`G-S2-06`): abort cleanly with 0 rename if revoked!
+        // 9. Pre-swap revocation re-check (`G-S2-06`): ZERO intermediate journal I/O before atomic swap!
         (hooks.verify_session_active)()?;
 
-        // 10. Atomic same-volume swap (`renamex_np(RENAME_SWAP)` -> transactional two-step fallback)
-        atomic_swap_app_bundle_transactional(
-            &ws_dir,
-            &current_app,
-            &staged_app,
-            Some(staging_guard.subdir_name()),
-            &claimed.manifest.version,
-            hooks.rename_bundle.as_deref_mut(),
-        )?;
+        // 10. Pure single-syscall macOS atomic swap (`renamex_np(RENAME_SWAP)`).
+        //     Displaced old `.app` moves into `staged_app` inside `staging_guard` and is removed on drop!
+        #[cfg(test)]
+        if let Some(ref mut swap_fn) = hooks.atomic_swap_override {
+            swap_fn(&staged_app, &current_app)?;
+        } else {
+            atomic_swap_app_bundle(&staged_app, &current_app)?;
+        }
+        #[cfg(not(test))]
+        atomic_swap_app_bundle(&staged_app, &current_app)?;
 
-        // Drop staging dir BEFORE releasing `_fs_lock` so workspace is spotless
+        // Drop staging dir (including displaced old bundle) BEFORE releasing `_fs_lock` so workspace is spotless
         drop(staging_guard);
         drop(_fs_lock);
 

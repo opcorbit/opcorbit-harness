@@ -2023,7 +2023,8 @@ impl DesktopSessionCoordinator {
                         self.verify_session_generation_active(session_gen)
                     }),
                     verify_codesign: Box::new(verify_candidate_app_codesign),
-                    rename_bundle: None,
+                    #[cfg(test)]
+                    atomic_swap_override: None,
                     on_prepare_exit: Box::new(|| self.handle_app_exit()),
                     relaunch_app: Box::new(default_relaunch_macos_app),
                     exit_process: exit_fn,

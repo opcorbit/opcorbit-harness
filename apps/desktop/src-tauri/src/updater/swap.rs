@@ -1,6 +1,5 @@
 use super::*;
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 #[cfg(unix)]
@@ -381,28 +380,54 @@ pub fn check_parent_dir_writable(parent_dir: &Path) -> Result<(), SecurityError>
     Ok(())
 }
 
-/// Persistent transaction state recorded inside `.opcorbit-desktop-updater-ws/tx.json`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum UpdaterTxState {
-    Staging,
-    Swapping,
-    Committed,
-    RollbackFailed,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct UpdaterTxRecord {
-    pub schema_version: u32,
-    pub state: UpdaterTxState,
-    pub stage_subdir: Option<String>,
-    pub backup_name: Option<String>,
-    pub target_version: Option<String>,
-    pub updated_at_ms: u64,
+/// Unified directory validation helper shared by workspace creation, reuse, AND sweep
+/// (`PR-B-R2-S2-01`):
+/// - Inspects `ws_dir` via `symlink_metadata` (never follows symlinks; must be real directory).
+/// - On Unix, enforces strict `0700` permissions (`mode & 0o777 == 0o700`), rejecting group/world-
+///   accessible directories (e.g. `0755`) Fail-Closed with `UPDATE_WORKSPACE_PERMISSIONS_INVALID`.
+/// - Verifies canonical parent equals `canonical_app_parent`.
+pub fn validate_owned_workspace_dir(
+    canonical_app_parent: &Path,
+    ws_dir: &Path,
+) -> Result<PathBuf, SecurityError> {
+    let meta = fs::symlink_metadata(ws_dir).map_err(|_| {
+        SecurityError::new(
+            "UPDATER_WORKSPACE_INVALID",
+            "Unable to inspect updater workspace directory metadata",
+        )
+    })?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return Err(SecurityError::new(
+            "UPDATER_WORKSPACE_INVALID",
+            "Updater workspace path is a symlink or non-directory (fail-closed)",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        if (meta.mode() & 0o777) != 0o700 {
+            return Err(SecurityError::new(
+                "UPDATE_WORKSPACE_PERMISSIONS_INVALID",
+                "Updater workspace directory permissions must be strictly 0700 (fail-closed)",
+            ));
+        }
+    }
+    let canon_ws = fs::canonicalize(ws_dir).map_err(|_| {
+        SecurityError::new(
+            "UPDATER_WORKSPACE_INVALID",
+            "Unable to canonicalize updater workspace directory",
+        )
+    })?;
+    if canon_ws.parent() != Some(canonical_app_parent) {
+        return Err(SecurityError::new(
+            "UPDATER_WORKSPACE_INVALID",
+            "Updater workspace resolved outside app installation parent directory",
+        ));
+    }
+    Ok(canon_ws)
 }
 
 /// Ensures the app-owned same-volume workspace directory `.opcorbit-desktop-updater-ws`
-/// exists directly under canonical `parent_dir` (mode `0700`, strictly non-symlink).
+/// exists directly under canonical `parent_dir` (strictly non-symlink, mode `0700`).
 pub fn ensure_updater_workspace_dir(parent_dir: &Path) -> Result<PathBuf, SecurityError> {
     let canonical_parent = fs::canonicalize(parent_dir).map_err(|_| {
         SecurityError::new(
@@ -412,27 +437,7 @@ pub fn ensure_updater_workspace_dir(parent_dir: &Path) -> Result<PathBuf, Securi
     })?;
     let ws_dir = canonical_parent.join(UPDATER_WORKSPACE_DIR_NAME);
     match fs::symlink_metadata(&ws_dir) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-                return Err(SecurityError::new(
-                    "UPDATER_WORKSPACE_INVALID",
-                    "Updater workspace path is a symlink or non-directory (fail-closed)",
-                ));
-            }
-            let canon_ws = fs::canonicalize(&ws_dir).map_err(|_| {
-                SecurityError::new(
-                    "UPDATER_WORKSPACE_INVALID",
-                    "Unable to canonicalize updater workspace directory",
-                )
-            })?;
-            if canon_ws.parent() != Some(canonical_parent.as_path()) {
-                return Err(SecurityError::new(
-                    "UPDATER_WORKSPACE_INVALID",
-                    "Updater workspace resolved outside app installation parent directory",
-                ));
-            }
-            Ok(canon_ws)
-        }
+        Ok(_) => validate_owned_workspace_dir(&canonical_parent, &ws_dir),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             let mut builder = fs::DirBuilder::new();
             #[cfg(unix)]
@@ -449,19 +454,7 @@ pub fn ensure_updater_workspace_dir(parent_dir: &Path) -> Result<PathBuf, Securi
                     "Unable to create app-owned updater workspace directory",
                 )
             })?;
-            let meta = fs::symlink_metadata(&ws_dir).map_err(|_| {
-                SecurityError::new(
-                    "UPDATER_WORKSPACE_INVALID",
-                    "Unable to verify newly created updater workspace directory",
-                )
-            })?;
-            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-                return Err(SecurityError::new(
-                    "UPDATER_WORKSPACE_INVALID",
-                    "Newly created updater workspace is not a real directory",
-                ));
-            }
-            Ok(ws_dir)
+            validate_owned_workspace_dir(&canonical_parent, &ws_dir)
         }
         Err(_) => Err(SecurityError::new(
             "UPDATER_WORKSPACE_INVALID",
@@ -488,6 +481,13 @@ impl UpdaterFsLockGuard {
             return Err(SecurityError::new(
                 "UPDATER_WORKSPACE_INVALID",
                 "Updater workspace directory is not a real directory",
+            ));
+        }
+        #[cfg(unix)]
+        if (ws_meta.mode() & 0o777) != 0o700 {
+            return Err(SecurityError::new(
+                "UPDATE_WORKSPACE_PERMISSIONS_INVALID",
+                "Updater workspace directory permissions must be strictly 0700 (fail-closed)",
             ));
         }
         let lock_path = ws_dir.join(UPDATER_LOCK_FILE_NAME);
@@ -523,51 +523,12 @@ impl UpdaterFsLockGuard {
     }
 }
 
-pub fn read_tx_record(ws_dir: &Path) -> Option<UpdaterTxRecord> {
-    let tx_path = ws_dir.join(UPDATER_TX_FILE_NAME);
-    let meta = fs::symlink_metadata(&tx_path).ok()?;
-    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-        return None;
-    }
-    let bytes = fs::read(&tx_path).ok()?;
-    serde_json::from_slice(&bytes).ok()
-}
-
-pub fn write_tx_record_atomic(ws_dir: &Path, record: &UpdaterTxRecord) -> Result<(), SecurityError> {
-    let encoded = serde_json::to_vec_pretty(record).map_err(|_| {
-        SecurityError::new("UPDATER_IO_ERROR", "Failed serializing updater tx.json record")
-    })?;
-    let tmp_name = format!("{}.tmp-{}", UPDATER_TX_FILE_NAME, generate_csprng_hex(6)?);
-    let tmp_path = ws_dir.join(&tmp_name);
-    let final_path = ws_dir.join(UPDATER_TX_FILE_NAME);
-    let mut opts = OpenOptions::new();
-    opts.create_new(true).write(true);
-    #[cfg(unix)]
-    opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-    let mut f = opts.open(&tmp_path).map_err(|_| {
-        SecurityError::new("UPDATER_IO_ERROR", "Failed creating updater tx.json temp file")
-    })?;
-    if f.write_all(&encoded).is_err() || f.sync_all().is_err() {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(SecurityError::new(
-            "UPDATER_IO_ERROR",
-            "Failed writing updater tx.json record",
-        ));
-    }
-    drop(f);
-    fs::rename(&tmp_path, &final_path).map_err(|_| {
-        let _ = fs::remove_file(&tmp_path);
-        SecurityError::new("UPDATER_IO_ERROR", "Failed committing updater tx.json record")
-    })?;
-    Ok(())
-}
-
 /// Same-filesystem staging subdir strictly inside `.opcorbit-desktop-updater-ws/stage-<csprng>/`
 /// (eliminates `EXDEV` errno 18 while keeping `current_app.parent()` clean of unowned sibling scans).
-/// Unconditionally unlinks the owned staging subdir on drop.
+/// Unconditionally unlinks the owned staging subdir (including any displaced old `.app` after
+/// atomic `RENAME_SWAP`) on drop.
 pub struct StagingGuard {
     dir: PathBuf,
-    subdir_name: String,
 }
 
 impl StagingGuard {
@@ -590,15 +551,11 @@ impl StagingGuard {
                 "Unable to create same-volume staging subdir inside updater workspace",
             )
         })?;
-        Ok(Self { dir, subdir_name })
+        Ok(Self { dir })
     }
 
     pub fn path(&self) -> &Path {
         &self.dir
-    }
-
-    pub fn subdir_name(&self) -> &str {
-        &self.subdir_name
     }
 }
 
@@ -608,30 +565,42 @@ impl Drop for StagingGuard {
     }
 }
 
-/// App-owned workspace orphan sweep (`PR-B-P0-01` + `PR-B-P1-03`):
-/// - NEVER touches ANY sibling directory in `parent_dir` (e.g. `staging-client/`, `staging-12345/`,
-///   or any backup directory in `parent_dir`).
-/// - If `.opcorbit-desktop-updater-ws` does not exist yet, returns `0` with ZERO filesystem writes.
+/// App-owned workspace orphan sweep (`PR-B-P0-01` + `PR-B-P1-03` + `PR-B-R2-S2-01`):
+/// - NEVER touches ANY sibling directory in `parent_dir` (e.g. `staging-client/`, `staging-12345/`).
+/// - If `.opcorbit-desktop-updater-ws` does not exist yet, returns `Ok(0)` with ZERO filesystem writes.
+/// - Validates the workspace via unified `validate_owned_workspace_dir` (rejecting symlinks,
+///   escaped parents, or non-`0700` permissions Fail-Closed with `UPDATE_WORKSPACE_PERMISSIONS_INVALID`).
 /// - Acquires non-blocking cross-process `flock(LOCK_EX | LOCK_NB)` on `.lock`; if busy in this
-///   or another process, skips immediately with `0` deletions (preserving active staging!).
-/// - Deletes ONLY non-symlink `stage-*` subdirs strictly inside `.opcorbit-desktop-updater-ws/`,
-///   and NEVER removes or overwrites `tx.json` or any backup marked `rollback_failed`.
-pub fn sweep_owned_workspace_dirs(parent_dir: &Path) -> u64 {
-    let ws_dir = parent_dir.join(UPDATER_WORKSPACE_DIR_NAME);
-    let Ok(ws_meta) = fs::symlink_metadata(&ws_dir) else {
-        return 0;
+///   or another process, skips immediately with `Ok(0)` (preserving active staging!).
+/// - Deletes ONLY non-symlink `stage-*` subdirs strictly inside `.opcorbit-desktop-updater-ws/`.
+pub fn sweep_owned_workspace_dirs(parent_dir: &Path) -> Result<u64, SecurityError> {
+    let Ok(canonical_parent) = fs::canonicalize(parent_dir) else {
+        return Ok(0);
     };
-    if ws_meta.file_type().is_symlink() || !ws_meta.file_type().is_dir() {
-        return 0;
+    let ws_dir = canonical_parent.join(UPDATER_WORKSPACE_DIR_NAME);
+    match fs::symlink_metadata(&ws_dir) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(_) => {
+            return Err(SecurityError::new(
+                "UPDATER_WORKSPACE_INVALID",
+                "Unable to inspect updater workspace directory metadata during sweep",
+            ));
+        }
+        Ok(_) => {}
     }
-    let Ok(Some(_fs_lock)) = UpdaterFsLockGuard::try_acquire(&ws_dir) else {
+
+    let canon_ws = validate_owned_workspace_dir(&canonical_parent, &ws_dir)?;
+    let Some(_fs_lock) = UpdaterFsLockGuard::try_acquire(&canon_ws)? else {
         // Busy in another process or active install -> skip immediately without touching anything!
-        return 0;
+        return Ok(0);
     };
 
-    let Ok(read_dir) = fs::read_dir(&ws_dir) else {
-        return 0;
-    };
+    let read_dir = fs::read_dir(&canon_ws).map_err(|_| {
+        SecurityError::new(
+            "UPDATER_WORKSPACE_INVALID",
+            "Unable to read updater workspace directory during sweep",
+        )
+    })?;
     let mut cleaned = 0u64;
     for entry_res in read_dir {
         let Ok(entry) = entry_res else {
@@ -655,187 +624,70 @@ pub fn sweep_owned_workspace_dirs(parent_dir: &Path) -> u64 {
             cleaned = cleaned.saturating_add(1);
         }
     }
-    cleaned
+    Ok(cleaned)
 }
 
-/// Single-syscall macOS same-volume atomic directory exchange (`libc::renamex_np(..., RENAME_SWAP)`).
-/// Returns `Ok(true)` when swapped atomically (old bundle is now at `staged_app`),
-/// `Ok(false)` when filesystem returns `ENOTSUP`/`EINVAL` (caller falls back to transactional two-step),
-/// or `Err(e)` when swap failed with `current_app` untouched.
+/// Maps `libc::renamex_np(..., RENAME_SWAP)` errno to a Fail-Closed `SecurityError`.
+/// Volumes that do not support `RENAME_SWAP` (`ENOTSUP` / `EINVAL`) fail closed with
+/// `UPDATE_VOLUME_REQUIRES_ATOMIC_SWAP` leaving the existing `.app` untouched.
 #[cfg(target_os = "macos")]
-pub fn try_macos_atomic_rename_swap(
+pub fn map_macos_rename_swap_errno(errno: Option<i32>) -> SecurityError {
+    match errno {
+        Some(libc::ENOTSUP) | Some(libc::EINVAL) => SecurityError::new(
+            "UPDATE_VOLUME_REQUIRES_ATOMIC_SWAP",
+            "App installation volume does not support atomic swap (RENAME_SWAP); move the app to an APFS or HFS+ volume such as /Applications and retry",
+        ),
+        _ => SecurityError::new(
+            "UPDATE_SWAP_FAILED",
+            "Atomic macOS RENAME_SWAP failed; existing app bundle was not modified",
+        ),
+    }
+}
+
+/// Pure single-syscall macOS same-volume atomic directory exchange (`libc::renamex_np(..., RENAME_SWAP)`):
+/// - On `rc == 0`, the verified update is now live at `current_app`, and the displaced previous `.app`
+///   now resides at `staged_app` inside the owned staging subdir (cleaned up when `StagingGuard` drops).
+/// - On `ENOTSUP` / `EINVAL` (non-APFS/HFS+ volume), fails closed with
+///   `UPDATE_VOLUME_REQUIRES_ATOMIC_SWAP`: original `.app` is NEVER moved and ZERO backups are created.
+/// - On any other error, fails closed with `UPDATE_SWAP_FAILED` leaving original `.app` untouched.
+#[cfg(target_os = "macos")]
+pub fn atomic_swap_app_bundle(
     staged_app: &Path,
     current_app: &Path,
-) -> Result<bool, std::io::Error> {
+) -> Result<(), SecurityError> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
-    let staged_c = CString::new(staged_app.as_os_str().as_bytes())
-        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL in staged path"))?;
+    let staged_c = CString::new(staged_app.as_os_str().as_bytes()).map_err(|_| {
+        SecurityError::new(
+            "UPDATE_SWAP_FAILED",
+            "Staged app bundle path contains NUL byte",
+        )
+    })?;
     let current_c = CString::new(current_app.as_os_str().as_bytes()).map_err(|_| {
-        std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL in current path")
+        SecurityError::new(
+            "UPDATE_SWAP_FAILED",
+            "Current app bundle path contains NUL byte",
+        )
     })?;
     // SAFETY: Both CStrings are valid NUL-terminated filesystem paths on the same volume.
     let rc = unsafe { libc::renamex_np(staged_c.as_ptr(), current_c.as_ptr(), libc::RENAME_SWAP) };
     if rc == 0 {
-        return Ok(true);
+        return Ok(());
     }
-    let err = std::io::Error::last_os_error();
-    match err.raw_os_error() {
-        Some(libc::ENOTSUP) | Some(libc::EINVAL) => Ok(false),
-        _ => Err(err),
-    }
+    Err(map_macos_rename_swap_errno(
+        std::io::Error::last_os_error().raw_os_error(),
+    ))
 }
 
-/// Transactional same-volume bundle swap (`PR-B-P1-04`):
-/// - When `custom_rename_fn` is `None` on macOS, tries single-syscall `renamex_np(RENAME_SWAP)` first;
-///   on `ENOTSUP`/`EINVAL` falls back to two-step rename with `tx.json` journaling.
-/// - On step-2 failure, attempts rollback `backup -> current`:
-///   - Clean rollback returns `UPDATE_SWAP_ROLLED_BACK`.
-///   - Rollback failure NEVER discards error: persists `state = rollback_failed` + protected `backup_name`
-///     in `tx.json` (hard-protected from sweep) and returns `UPDATE_ROLLBACK_FAILED_BACKUP_PRESERVED`.
-pub fn atomic_swap_app_bundle_transactional(
-    ws_dir: &Path,
-    current_app: &Path,
-    staged_app: &Path,
-    stage_subdir: Option<&str>,
-    target_version: &str,
-    custom_rename_fn: Option<&mut (dyn FnMut(&Path, &Path) -> std::io::Result<()> + '_)>,
+#[cfg(not(target_os = "macos"))]
+pub fn atomic_swap_app_bundle(
+    _staged_app: &Path,
+    _current_app: &Path,
 ) -> Result<(), SecurityError> {
-    let parent_dir = current_app.parent().ok_or_else(|| {
-        SecurityError::new(
-            "UPDATER_REQUIRES_APP_BUNDLE",
-            "Current app bundle has no parent directory",
-        )
-    })?;
-
-    // Prefer single-syscall macOS RENAME_SWAP when using default OS filesystem swap
-    #[cfg(target_os = "macos")]
-    if custom_rename_fn.is_none() {
-        match try_macos_atomic_rename_swap(staged_app, current_app) {
-            Ok(true) => {
-                // `staged_app` now holds the previous bundle inside our workspace staging dir.
-                let _ = write_tx_record_atomic(
-                    ws_dir,
-                    &UpdaterTxRecord {
-                        schema_version: 1,
-                        state: UpdaterTxState::Committed,
-                        stage_subdir: None,
-                        backup_name: None,
-                        target_version: Some(target_version.to_string()),
-                        updated_at_ms: now_unix_ms(),
-                    },
-                );
-                let _ = fs::remove_dir_all(staged_app);
-                return Ok(());
-            }
-            Ok(false) => {
-                // Volume does not support RENAME_SWAP -> fall through to transactional two-step rename
-            }
-            Err(_) => {
-                return Err(SecurityError::new(
-                    "UPDATE_SWAP_FAILED",
-                    "Atomic macOS RENAME_SWAP failed; existing app bundle was not modified",
-                ));
-            }
-        }
-    }
-
-    let suffix = generate_csprng_hex(8)?;
-    let backup_name = format!("{}{}", UPDATER_BACKUP_PREFIX, suffix);
-    let backup_path = parent_dir.join(&backup_name);
-
-    // Journal Swapping + backup_name BEFORE step-1 rename so backup identity is durable!
-    write_tx_record_atomic(
-        ws_dir,
-        &UpdaterTxRecord {
-            schema_version: 1,
-            state: UpdaterTxState::Swapping,
-            stage_subdir: stage_subdir.map(ToOwned::to_owned),
-            backup_name: Some(backup_name.clone()),
-            target_version: Some(target_version.to_string()),
-            updated_at_ms: now_unix_ms(),
-        },
-    )?;
-
-    let mut default_rename = |from: &Path, to: &Path| fs::rename(from, to);
-    let rename_fn: &mut dyn FnMut(&Path, &Path) -> std::io::Result<()> = match custom_rename_fn {
-        Some(f) => f,
-        None => &mut default_rename,
-    };
-
-    // Step 1: Move running app to same-volume backup path
-    if rename_fn(current_app, &backup_path).is_err() {
-        let _ = write_tx_record_atomic(
-            ws_dir,
-            &UpdaterTxRecord {
-                schema_version: 1,
-                state: UpdaterTxState::Committed,
-                stage_subdir: None,
-                backup_name: None,
-                target_version: Some(target_version.to_string()),
-                updated_at_ms: now_unix_ms(),
-            },
-        );
-        return Err(SecurityError::new(
-            "UPDATE_SWAP_FAILED",
-            "Failed moving current app bundle to same-volume backup path",
-        ));
-    }
-
-    // Step 2: Move verified staged app into target location; NEVER discard rollback errors!
-    if rename_fn(staged_app, current_app).is_err() {
-        match rename_fn(&backup_path, current_app) {
-            Ok(()) => {
-                let _ = write_tx_record_atomic(
-                    ws_dir,
-                    &UpdaterTxRecord {
-                        schema_version: 1,
-                        state: UpdaterTxState::Committed,
-                        stage_subdir: None,
-                        backup_name: None,
-                        target_version: Some(target_version.to_string()),
-                        updated_at_ms: now_unix_ms(),
-                    },
-                );
-                return Err(SecurityError::new(
-                    "UPDATE_SWAP_ROLLED_BACK",
-                    "Failed moving verified update into place; cleanly rolled back to previous app bundle",
-                ));
-            }
-            Err(_) => {
-                let _ = write_tx_record_atomic(
-                    ws_dir,
-                    &UpdaterTxRecord {
-                        schema_version: 1,
-                        state: UpdaterTxState::RollbackFailed,
-                        stage_subdir: stage_subdir.map(ToOwned::to_owned),
-                        backup_name: Some(backup_name),
-                        target_version: Some(target_version.to_string()),
-                        updated_at_ms: now_unix_ms(),
-                    },
-                );
-                return Err(SecurityError::new(
-                    "UPDATE_ROLLBACK_FAILED_BACKUP_PRESERVED",
-                    "Update swap and rollback both failed; previous app bundle is preserved in protected backup",
-                ));
-            }
-        }
-    }
-
-    // Step 3: Commit tx.json & best-effort remove backup bundle so Spotlight never indexes duplicates
-    let _ = write_tx_record_atomic(
-        ws_dir,
-        &UpdaterTxRecord {
-            schema_version: 1,
-            state: UpdaterTxState::Committed,
-            stage_subdir: None,
-            backup_name: None,
-            target_version: Some(target_version.to_string()),
-            updated_at_ms: now_unix_ms(),
-        },
-    );
-    let _ = fs::remove_dir_all(&backup_path);
-    Ok(())
+    Err(SecurityError::new(
+        "UPDATER_PLATFORM_UNSUPPORTED",
+        "Atomic .app bundle swap via RENAME_SWAP is only supported on macOS",
+    ))
 }
 
 // ============================================================================

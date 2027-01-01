@@ -14,6 +14,7 @@ import {
   desktopRuntimeHygiene,
   desktopUpdaterAction,
   dropPreviewArtifactBindingForTest,
+  normalizeSecurityError,
   reopenAndVerifyArtifact,
   saveVerifiedArtifact,
   tamperPreviewArtifactBytesForTest,
@@ -1263,6 +1264,45 @@ describe('OpcOrbit Desktop F04/F05 bridge & governance guards', () => {
       await expect(desktopUpdaterAction({ action: 'get_status' })).rejects.toMatchObject({
         code: 'PATH_LEAK_BLOCKED',
       });
+
+      // 3. Option A error mapping: maps UPDATE_VOLUME_REQUIRES_ATOMIC_SWAP,
+      //    UPDATE_WORKSPACE_PERMISSIONS_INVALID, UPDATE_SWAP_FAILED cleanly without echoing raw OS text,
+      //    and drops obsolete two-step rollback codes.
+      const volErr = normalizeSecurityError({
+        code: 'UPDATE_VOLUME_REQUIRES_ATOMIC_SWAP',
+        message: 'raw os errno=45 /Volumes/FAT32/secret',
+      });
+      expect(volErr.code).toBe('UPDATE_VOLUME_REQUIRES_ATOMIC_SWAP');
+      expect(volErr.message).not.toContain('errno=45');
+      expect(volErr.message).not.toContain('/Volumes/');
+
+      const permErr = normalizeSecurityError({
+        code: 'UPDATE_WORKSPACE_PERMISSIONS_INVALID',
+        message: 'raw mode 0755 at /Users/alice/.opcorbit-desktop-updater-ws',
+      });
+      expect(permErr).toEqual({
+        code: 'UPDATE_WORKSPACE_PERMISSIONS_INVALID',
+        message: 'UPDATE_WORKSPACE_PERMISSIONS_INVALID',
+      });
+
+      const swapErr = normalizeSecurityError({
+        code: 'UPDATE_SWAP_FAILED',
+        message: 'raw errno=13 /Users/alice',
+      });
+      expect(swapErr).toEqual({
+        code: 'UPDATE_SWAP_FAILED',
+        message: 'UPDATE_SWAP_FAILED',
+      });
+
+      expect(
+        normalizeSecurityError({ code: 'UPDATE_SWAP_ROLLED_BACK', message: 'obsolete' }).code,
+      ).toBe('UNEXPECTED_RUNTIME_ERROR');
+      expect(
+        normalizeSecurityError({
+          code: 'UPDATE_ROLLBACK_FAILED_BACKUP_PRESERVED',
+          message: 'obsolete',
+        }).code,
+      ).toBe('UNEXPECTED_RUNTIME_ERROR');
     } finally {
       if (previousWindow === undefined) {
         delete (globalThis as Record<string, unknown>).window;

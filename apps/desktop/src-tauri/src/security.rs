@@ -2026,6 +2026,270 @@ mod tests {
         );
     }
 
+    /// PR-B-P1-01 + Bugbot #5114865409: Strips `//` comment lines and ONLY the single
+    /// immediately following item/field annotated by `#[cfg(test)]` — terminating properly on
+    /// balanced `{ ... }`, top-level `;`, OR top-level `,` for `#[cfg(test)]` struct/enum/literal
+    /// fields so subsequent production fields and `impl` headers are NEVER skipped.
+    fn strip_comments_and_tests(src: &str) -> String {
+        fn is_item_declaration_start(line: &str) -> bool {
+            let mut rest = line.trim_start();
+            loop {
+                if let Some(after) = rest.strip_prefix("pub(") {
+                    if let Some(close_idx) = after.find(')') {
+                        rest = after[close_idx + 1..].trim_start();
+                        continue;
+                    }
+                }
+                let mut matched = false;
+                for prefix in ["pub ", "async ", "unsafe ", "const ", "default "] {
+                    if let Some(after) = rest.strip_prefix(prefix) {
+                        rest = after.trim_start();
+                        matched = true;
+                        break;
+                    }
+                }
+                if !matched {
+                    break;
+                }
+            }
+            rest.starts_with("fn ")
+                || rest.starts_with("mod ")
+                || rest.starts_with("impl ")
+                || rest.starts_with("impl<")
+                || rest.starts_with("struct ")
+                || rest.starts_with("enum ")
+                || rest.starts_with("trait ")
+                || rest.starts_with("union ")
+                || rest.starts_with("type ")
+                || rest.starts_with("const ")
+                || rest.starts_with("static ")
+                || rest.starts_with("use ")
+                || rest.starts_with("extern ")
+        }
+
+        fn strip_inline_comment_outside_strings(line: &str) -> &str {
+            let bytes = line.as_bytes();
+            let mut in_str = false;
+            let mut escape = false;
+            let mut i = 0;
+            while i < bytes.len() {
+                let b = bytes[i];
+                if escape {
+                    escape = false;
+                    i += 1;
+                    continue;
+                }
+                if in_str {
+                    if b == b'\\' {
+                        escape = true;
+                    } else if b == b'"' {
+                        in_str = false;
+                    }
+                    i += 1;
+                    continue;
+                }
+                if b == b'"' {
+                    in_str = true;
+                    i += 1;
+                    continue;
+                }
+                if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                    return &line[..i];
+                }
+                i += 1;
+            }
+            line
+        }
+
+        let mut out = String::with_capacity(src.len());
+        let mut lines = src.lines().peekable();
+        while let Some(line) = lines.next() {
+            let trimmed = line.trim_start();
+            if trimmed.starts_with("//") {
+                continue;
+            }
+            if trimmed == "#[cfg(test)]" {
+                let mut brace_depth: i32 = 0;
+                let mut paren_depth: i32 = 0;
+                let mut bracket_depth: i32 = 0;
+                let mut saw_open_brace = false;
+                let mut is_item_decl: Option<bool> = None;
+
+                while let Some(&peek_line) = lines.peek() {
+                    let peek_trim = peek_line.trim();
+                    if !saw_open_brace && is_item_decl == Some(false) && peek_trim.starts_with('}') {
+                        // Last field inside struct/literal without trailing comma -> do not eat `}`!
+                        break;
+                    }
+                    let item_line = lines.next().unwrap();
+                    let code_part = strip_inline_comment_outside_strings(item_line);
+                    let t = code_part.trim();
+                    if t.is_empty() {
+                        continue;
+                    }
+                    if !saw_open_brace && t.starts_with("#[") {
+                        continue;
+                    }
+                    let decl = *is_item_decl.get_or_insert_with(|| is_item_declaration_start(t));
+
+                    let mut in_str = false;
+                    let mut escape = false;
+                    let chars: Vec<char> = code_part.chars().collect();
+                    let mut idx = 0;
+                    while idx < chars.len() {
+                        let ch = chars[idx];
+                        if escape {
+                            escape = false;
+                            idx += 1;
+                            continue;
+                        }
+                        if in_str {
+                            if ch == '\\' {
+                                escape = true;
+                            } else if ch == '"' {
+                                in_str = false;
+                            }
+                            idx += 1;
+                            continue;
+                        }
+                        if ch == '"' {
+                            in_str = true;
+                            idx += 1;
+                            continue;
+                        }
+                        // Skip char literals `'{'` / `'\n'` without confusing lifetimes `'a`
+                        if ch == '\'' {
+                            if idx + 2 < chars.len() && chars[idx + 1] != '\'' && chars[idx + 2] == '\''
+                            {
+                                idx += 3;
+                                continue;
+                            }
+                            if idx + 3 < chars.len() && chars[idx + 1] == '\\' && chars[idx + 3] == '\''
+                            {
+                                idx += 4;
+                                continue;
+                            }
+                        }
+                        match ch {
+                            '{' => {
+                                brace_depth += 1;
+                                saw_open_brace = true;
+                            }
+                            '}' => brace_depth -= 1,
+                            '(' => paren_depth += 1,
+                            ')' => paren_depth -= 1,
+                            '[' => bracket_depth += 1,
+                            ']' => bracket_depth -= 1,
+                            _ => {}
+                        }
+                        idx += 1;
+                    }
+
+                    if saw_open_brace && brace_depth <= 0 {
+                        break;
+                    }
+                    if !saw_open_brace
+                        && brace_depth == 0
+                        && paren_depth == 0
+                        && bracket_depth == 0
+                    {
+                        if t.ends_with(';') || (!decl && t.ends_with(',')) {
+                            break;
+                        }
+                    }
+                }
+                continue;
+            }
+            out.push_str(line);
+            out.push('\n');
+        }
+        out
+    }
+
+    #[test]
+    fn test_bugbot_5114865409_strip_comments_and_tests_preserves_following_fields_and_impls() {
+        let synthetic = r#"
+pub struct Demo {
+    #[cfg(test)]
+    test_hook: Option<fn(u32, u32)>,
+    pub prod_field: String,
+    #[cfg(test)]
+    test_last_no_comma: usize
+}
+
+impl Default for Demo {
+    fn default() -> Self {
+        Self {
+            #[cfg(test)]
+            test_hook: None,
+            prod_field: String::from("live"),
+            #[cfg(test)]
+            test_last_no_comma: 0,
+        }
+    }
+}
+
+impl Demo {
+    #[cfg(test)]
+    pub(crate) fn helper_with_where<F>(
+        &self,
+        cb: F,
+    ) -> bool
+    where
+        F: Fn(u32, u32) -> bool,
+    {
+        cb(1, 2)
+    }
+
+    pub fn prod_after_test_fn(&self) -> &str {
+        &self.prod_field
+    }
+}
+"#;
+        let stripped = strip_comments_and_tests(synthetic);
+        assert!(!stripped.contains("test_hook"));
+        assert!(!stripped.contains("test_last_no_comma"));
+        assert!(!stripped.contains("helper_with_where"));
+        assert!(
+            stripped.contains("pub prod_field: String,"),
+            "Immediately following production struct field MUST be preserved"
+        );
+        assert!(
+            stripped.contains("impl Default for Demo {"),
+            "Following impl Default header MUST be preserved"
+        );
+        assert!(
+            stripped.contains("prod_field: String::from(\"live\"),"),
+            "Following struct-literal production field MUST be preserved"
+        );
+        assert!(
+            stripped.contains("pub fn prod_after_test_fn(&self) -> &str"),
+            "Following production fn after multi-line where-clause #[cfg(test)] fn MUST be preserved"
+        );
+
+        // Also verify directly against real `plane1_runtime.rs` (lines 605-629)!
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let runtime_src = fs::read_to_string(manifest_dir.join("src/plane1_runtime.rs"))
+            .expect("read plane1_runtime.rs");
+        let runtime_stripped = strip_comments_and_tests(&runtime_src);
+        assert!(
+            !runtime_stripped.contains("managed_spawner"),
+            "#[cfg(test)] managed_spawner field/init should be stripped"
+        );
+        assert!(
+            runtime_stripped.contains("impl Default for Plane1RuntimeManager {"),
+            "Bugbot #5114865409: impl Default for Plane1RuntimeManager MUST NOT be skipped!"
+        );
+        assert!(
+            runtime_stripped.contains("impl Plane1RuntimeManager {"),
+            "Bugbot #5114865409: impl Plane1RuntimeManager MUST NOT be skipped!"
+        );
+        assert!(
+            runtime_stripped.contains("pub fn new() -> Self {"),
+            "Bugbot #5114865409: Plane1RuntimeManager::new() MUST NOT be skipped!"
+        );
+    }
+
     #[test]
     fn test_e_w4a_01_and_e_w4a_07_static_guards_for_async_hygiene_zero_ub_and_zero_ps() {
         let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -2050,64 +2314,6 @@ mod tests {
             "desktop_runtime_hygiene must not be declared as sync fn"
         );
 
-        // PR-B-P1-01 (4+2 Guardrail #2): Strip ONLY balanced `#[cfg(test)]` items/modules instead
-        // of blindly truncating the entire file at the first `#[cfg(test)]` attribute!
-        let strip_comments_and_tests = |src: &str| -> String {
-            let mut out = String::with_capacity(src.len());
-            let mut lines = src.lines().peekable();
-            while let Some(line) = lines.next() {
-                let trimmed = line.trim_start();
-                if trimmed.starts_with("//") {
-                    continue;
-                }
-                if trimmed == "#[cfg(test)]" {
-                    // Skip the single immediately following attribute-annotated item (`fn`, `mod`, `impl`, etc.)
-                    let mut brace_depth: i32 = 0;
-                    let mut saw_open_brace = false;
-                    while let Some(item_line) = lines.next() {
-                        let t = item_line.trim();
-                        if !saw_open_brace && t.starts_with("#[") {
-                            continue;
-                        }
-                        if !saw_open_brace && t.ends_with(';') && !t.contains('{') {
-                            break;
-                        }
-                        let mut in_str = false;
-                        let mut escape = false;
-                        for ch in item_line.chars() {
-                            if escape {
-                                escape = false;
-                                continue;
-                            }
-                            if ch == '\\' && in_str {
-                                escape = true;
-                                continue;
-                            }
-                            if ch == '"' {
-                                in_str = !in_str;
-                                continue;
-                            }
-                            if !in_str {
-                                if ch == '{' {
-                                    brace_depth += 1;
-                                    saw_open_brace = true;
-                                } else if ch == '}' {
-                                    brace_depth -= 1;
-                                }
-                            }
-                        }
-                        if saw_open_brace && brace_depth <= 0 {
-                            break;
-                        }
-                    }
-                    continue;
-                }
-                out.push_str(line);
-                out.push('\n');
-            }
-            out
-        };
-
         let ps_bin = ["/bin/", "ps"].concat();
         let ps_cmd = ["Command::new(", "\"ps\""].concat();
         let ub_probe = ["acceptsFirstMouse:", " ptr::null"].concat();
@@ -2131,6 +2337,12 @@ mod tests {
                         required_fn
                     );
                 }
+            }
+            if name == "plane1_runtime.rs" {
+                assert!(
+                    code_only.contains("impl Default for Plane1RuntimeManager {"),
+                    "Bugbot #5114865409 regression: plane1_runtime.rs scan dropped impl Default"
+                );
             }
             assert!(
                 !code_only.contains(&ps_bin) && !code_only.contains(&ps_cmd),
@@ -2226,22 +2438,26 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
 
-        // E-W4B-01: Zero bypass stubs, zero embedded private keys, zero TLS challenge relaxation, zero /bin/sh
+        // E-W4B-01 + Option A: Zero bypass stubs, zero embedded private keys, zero TLS challenge relaxation,
+        // zero /bin/sh, and zero tx.json two-step fallback journal in production updater code
         for forbidden_prod in [
             "skip_verify",
             "BEGIN PRIVATE KEY",
             "BEGIN EC PRIVATE KEY",
             "didReceiveChallenge",
             "/bin/sh",
+            "tx.json",
+            "UPDATE_SWAP_ROLLED_BACK",
+            "UPDATE_ROLLBACK_FAILED_BACKUP_PRESERVED",
         ] {
             assert!(
                 !prod_code_no_comments.contains(forbidden_prod),
-                "updater.rs production code must NEVER contain '{}'",
+                "updater production code must NEVER contain '{}'",
                 forbidden_prod
             );
         }
 
-        // Required P1-04 / R2-P1-01 / R2-S2-01 security primitives present in production code
+        // Required P1-04 / R2-P1-01 / R2-S2-01 / Option A security primitives present in production code
         for required_prod in [
             "option_env!(\"OPCORBIT_UPDATER_PUBKEY_HEX\")",
             "option_env!(\"OPCORBIT_UPDATER_MANIFEST_URL\")",
@@ -2256,6 +2472,9 @@ mod tests {
             "K_SEC_CS_CHECK_NESTED_CODE",
             "inflateInit2_",
             "kSecKeyAlgorithmECDSASignatureMessageX962SHA256",
+            "RENAME_SWAP",
+            "UPDATE_VOLUME_REQUIRES_ATOMIC_SWAP",
+            "UPDATE_WORKSPACE_PERMISSIONS_INVALID",
         ] {
             assert!(
                 prod_code_no_comments.contains(required_prod),
