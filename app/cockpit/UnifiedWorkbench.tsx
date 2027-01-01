@@ -370,7 +370,7 @@ export function UnifiedWorkbench({
   const homeReqSeqRef = useRef(0);
   const committedHomeSeqRef = useRef(0);
   const runtimeRetryInFlightRef = useRef(false);
-  const retryQueuedRef = useRef(false);
+  const autoRetryQueuedRef = useRef(false);
   const retryQueuedHostRetryRef = useRef(false);
   const [wb30NetworkDisconnected, setWb30NetworkDisconnected] = useState(false);
   const [verifiedConnected, setVerifiedConnected] = useState(() => !isDesktop || runtimeHealth === 'connected');
@@ -432,8 +432,6 @@ export function UnifiedWorkbench({
     index: WorkspaceIndex;
     reports: Report[];
   }>();
-  const workspaceReadRef = useRef(workspaceRead);
-  useLayoutEffect(() => { workspaceReadRef.current = workspaceRead; }, [workspaceRead]);
   const [threadRead, setThreadRead] = useState<{
     key: string;
     adapter: HttpCockpitAdapter;
@@ -733,14 +731,18 @@ export function UnifiedWorkbench({
   }
   useLayoutEffect(() => {
     runtimeHealthRef.current = runtimeHealth;
-    if (isDesktop && committedHealthRef.current !== runtimeHealth && runtimeHealth !== 'connected') networkTripSeqRef.current += 1;
+    if (isDesktop && committedHealthRef.current !== runtimeHealth && runtimeHealth !== 'connected') {
+      networkTripSeqRef.current += 1;
+      // Only a fresh disconnect can queue another generation after a failed read.
+      if (runtimeHealth === 'disconnected' && runtimeRetryInFlightRef.current) autoRetryQueuedRef.current = true;
+    }
     committedHealthRef.current = runtimeHealth;
   }, [isDesktop, runtimeHealth]);
   useLayoutEffect(() => {
     if (activeAdapterRef.current === adapter && adapterEpochRef.current === adapterEpoch) return;
     activeAdapterRef.current = adapter; adapterEpochRef.current = adapterEpoch;
     networkTripSeqRef.current += 1; committedHomeSeqRef.current = 0;
-    runtimeRetryInFlightRef.current = false; retryQueuedRef.current = false; retryQueuedHostRetryRef.current = false;
+    runtimeRetryInFlightRef.current = false; autoRetryQueuedRef.current = false; retryQueuedHostRetryRef.current = false;
     prefetchedModelsRef.current = { adapter, keys: new Set() };
     prefetchedRunsRef.current = { adapter, keys: new Set() };
     prefetchedDecisionSourcesRef.current = { adapter, keys: new Set() };
@@ -1005,9 +1007,9 @@ export function UnifiedWorkbench({
   async function verifyRuntimeConnection(invokeHostRetry: boolean): Promise<void> {
     if (!isDesktop) return;
     const reqAdapter = activeAdapterRef.current, reqEpoch = adapterEpochRef.current;
+    const manualRetryQueuedRef = retryQueuedHostRetryRef;
     if (runtimeRetryInFlightRef.current) {
-      retryQueuedRef.current = true;
-      retryQueuedHostRetryRef.current = retryQueuedHostRetryRef.current || invokeHostRetry;
+      if (invokeHostRetry) manualRetryQueuedRef.current = true;
       return;
     }
     runtimeRetryInFlightRef.current = true;
@@ -1015,37 +1017,37 @@ export function UnifiedWorkbench({
       if (invokeHostRetry) await onRetryRuntime?.();
       if (!isCurrentEpoch(reqAdapter, reqEpoch)) return;
       const seq = networkTripSeqRef.current, tTripSeq = transportTripSeqRef.current;
+      autoRetryQueuedRef.current = false; // This read covers the host transition up to this sample.
       const idxData = await reqAdapter.workspaceIndex();
       if (!isCurrentEpoch(reqAdapter, reqEpoch)) return;
       const hSeq = ++homeReqSeqRef.current;
       const homeRes = await reqAdapter.wb30.getHome({ day: agenda.today, tz: 'Asia/Shanghai' });
       if (!isCurrentEpoch(reqAdapter, reqEpoch)) return;
       observeWb30(homeRes, reqAdapter, reqEpoch);
-      if (idxData && homeRes.ok && networkTripSeqRef.current === seq && runtimeHealthRef.current === 'connected' && !retryQueuedRef.current) {
+      if (idxData && homeRes.ok && networkTripSeqRef.current === seq && runtimeHealthRef.current === 'connected' && !manualRetryQueuedRef.current) {
         commitWb30Home(reqAdapter, reqEpoch, hSeq, seq, homeRes.data);
         setWb30NetworkDisconnected(false);
         setVerifiedConnected(true);
         setAutoReadbackPending(false);
         reload((r) => r + 1);
       } else if (idxData && homeRes.ok && runtimeHealthRef.current === 'connected' && networkTripSeqRef.current !== seq && transportTripSeqRef.current === tTripSeq) {
-        retryQueuedRef.current = true;
-      } else if (!retryQueuedRef.current) {
+        autoRetryQueuedRef.current = true;
+      } else if (!manualRetryQueuedRef.current) {
         setAutoReadbackPending(false);
       }
     } catch (err) {
       if (isCurrentEpoch(reqAdapter, reqEpoch)) {
         if (isNetworkFailureError(err)) tripNetworkDisconnect();
-        else if (!retryQueuedRef.current) setAutoReadbackPending(false);
+        else if (!manualRetryQueuedRef.current) setAutoReadbackPending(false);
       }
     } finally {
       if (isCurrentEpoch(reqAdapter, reqEpoch)) {
         runtimeRetryInFlightRef.current = false;
-        if (retryQueuedRef.current) {
-          const nextHostRetry = retryQueuedHostRetryRef.current;
-          retryQueuedRef.current = false;
-          retryQueuedHostRetryRef.current = false;
-          if (runtimeHealthRef.current === 'connected' || nextHostRetry) void verifyRuntimeConnection(nextHostRetry);
-        }
+        const manual = manualRetryQueuedRef.current;
+        const auto = autoRetryQueuedRef.current && runtimeHealthRef.current === 'connected';
+        manualRetryQueuedRef.current = false;
+        autoRetryQueuedRef.current = false;
+        if (manual || auto) void verifyRuntimeConnection(manual);
       }
     }
   }
@@ -1085,14 +1087,10 @@ export function UnifiedWorkbench({
       })
       .catch((err: unknown) => {
         if (!live || !isCurrentEpoch(reqAdapter, reqEpoch)) return;
-        if (isDesktop && isNetworkFailureError(err)) {
-          tripNetworkDisconnect();
-          const committed = workspaceReadRef.current;
-          if (committed?.adapter === reqAdapter && committed.binding === accessBinding) return;
-        }
         setFailed(true);
         setWorkspaceRead(undefined);
         show(undefined);
+        if (isDesktop && isNetworkFailureError(err)) tripNetworkDisconnect();
       });
     return () => {
       live = false;

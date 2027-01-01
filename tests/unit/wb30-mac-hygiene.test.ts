@@ -1130,12 +1130,13 @@ describe('E-T4-03 / PR-2b-3b (unit): standalone HomeWorkspace activeTasksLoading
     expect(wbSource).toContain('function theme() {\n    if (writeLocked) return;');
 
     // e4866 / R2-delta guards: cross-epoch clearCommittedDraft (#5115228277), post-onRetryRuntime seq + transportTripSeqRef (#5115228275),
-    // passive workspaceIndex transient network preservation (S1-04), and native showModal contraction (NEW S1-01)
+    // fail-closed passive workspace reads (e4965), and native showModal contraction (NEW S1-01)
     expect(wbSource).toContain('draft.text === submittedDraftText');
     expect(wbSource).toContain('if (!sameEpoch) { clearCommittedDraft(); return confirmed; }');
     expect(wbSource).toContain('transportTripSeqRef');
     expect(wbSource).toContain('const seq = networkTripSeqRef.current, tTripSeq = transportTripSeqRef.current;');
-    expect(wbSource).toContain('committed?.adapter === reqAdapter && committed.binding === accessBinding');
+    expect(wbSource).not.toContain('workspaceReadRef');
+    expect(wbSource).toContain('setFailed(true);\n        setWorkspaceRead(undefined);\n        show(undefined);');
     expect(wbSource).toContain('access={writeLocked ? \'read-only\' : \'manage\'}');
     expect(wbSource).toContain('agenda.draft.kind === \'plan\' && !writeLocked');
 

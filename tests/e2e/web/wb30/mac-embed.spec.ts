@@ -31,6 +31,7 @@ interface HarnessRenderConfig {
   readonly withTopStatusBar?: boolean;
   readonly runtimeHealth?: 'connected' | 'reconnecting' | 'disconnected';
   readonly customTitle?: string;
+  readonly httpWorkspaceReads?: boolean;
   readonly emptyThreads?: boolean;
   readonly evidenceFactText?: string;
   readonly omitEvidence?: boolean;
@@ -48,6 +49,7 @@ interface HarnessRenderConfig {
 interface HarnessStats {
   readonly adapterIndex: number;
   readonly workspaceIndexCalls: number;
+  readonly revocationEpoch: number;
   readonly getHomeCalls: number;
   readonly getRunCalls: number;
   readonly getDecisionSourceCalls: number;
@@ -89,7 +91,7 @@ interface HarnessFaultPatch {
   readonly failReadThread?: boolean;
   readonly failBotModelNetwork?: boolean;
   readonly failWorkspaceIndex?: 'network' | 'forbidden-403' | 'not-found-404' | null;
-  readonly retryTransitionMode?: 'none' | 'reconnecting-to-connected' | 'reconnecting-to-connected-async';
+  readonly retryTransitionMode?: 'none' | 'sync' | 'promise' | 'reconnecting-to-connected' | 'reconnecting-to-connected-async';
 }
 
 interface MacHarnessApi {
@@ -98,7 +100,7 @@ interface MacHarnessApi {
   switchAdapter: (c: HarnessRenderConfig) => void;
   setFaults: (patch: HarnessFaultPatch, adapterIndex?: number) => void;
   updateDecisionVersion: (version: number, failDecisionSource503?: boolean) => void;
-  resolveHeldHome: (mode?: 'ok' | 'snapshot' | '503' | 'network', adapterIndex?: number) => number;
+  resolveHeldHome: (mode?: 'ok' | 'snapshot' | '503' | 'network' | 'error', adapterIndex?: number) => number;
   resolveHeldRun: (mode?: 'ok-running' | 'ok-completed' | 'network' | '503', adapterIndex?: number) => number;
   resolveHeldTurn: (mode?: 'ok' | 'network' | 'throw-network' | 'throw-error', adapterIndex?: number) => number;
   resolveHeldConversation: (mode?: 'ok' | 'network' | 'throw-network' | 'throw-error', adapterIndex?: number) => number;
@@ -2649,7 +2651,152 @@ test('E-T4-03 R2 (Bugbot #5115228275: onRetryRuntime reconnecting->connected nev
   await expect(page.getByRole('button', { name: '发送' })).toBeDisabled();
 });
 
-test('E-T4-03 R2 (STILL_OPEN S1-04: passive workspaceIndex transient network failure preserves loaded workspace; 403 & adapter switch still clear)', async ({ page }) => {
+const indexTitleA = '甲方索引独有标题';
+const indexTitleB = '乙方索引独有标题';
+
+async function verifyThenFailPassiveRead(page: Page, failure: 'reports' | 'workspace', change?: 'actor' | 'project') {
+  const late = Promise.withResolvers<import('@playwright/test').Route>();
+  let indexes = 0, reports = 0;
+  await page.route(/\/api\/plane1\/ip01\/(workspace|reports)$/, async (route) => {
+    const isIndex = route.request().url().endsWith('/workspace');
+    // Mount reads both, verification reads only the index, then reload reads both.
+    const passive = isIndex ? ++indexes === 3 : ++reports === 2;
+    if (passive && isIndex === (failure === 'workspace')) return route.abort('connectionclosed');
+    if (passive && !change) return late.resolve(route);
+    if (!isIndex) return route.fulfill({ json: { reports: [] } });
+    const next = indexes > 1 && change;
+    const projectId = next === 'project' ? 'projectB' : 'projectA';
+    await route.fulfill({ json: {
+      projectId, preferenceScope: JSON.stringify(['tenant', next === 'actor' ? 'actorB' : 'actorA', projectId]),
+      threads: [{ conversationId: next ? 'threadB' : 'threadA', botId: 'bot_researcher',
+        title: next ? indexTitleB : indexTitleA, updatedAt: new Date().toISOString() }],
+      work: [],
+    } });
+  });
+  await mountWorkbench(page, { chromeVariant: 'desktop', executionChannel: 'byos_internal_self_use', httpWorkspaceReads: true });
+  await page.getByRole('navigation', { name: '主导航' }).getByRole('button', { name: '项目' }).click();
+  const project = page.getByTestId('workspace-project');
+  await project.getByRole('button', { name: '项目对话记录' }).click();
+  await expect(project.getByText(indexTitleA)).toBeVisible();
+  await page.evaluate(() => (window as unknown as { __wb30MacHarness: MacHarnessApi }).__wb30MacHarness.setRuntimeHealth('disconnected'));
+  const banner = page.getByTestId('runtime-health-banner');
+  await expect(banner).toBeVisible();
+  await page.evaluate(() => (window as unknown as { __wb30MacHarness: MacHarnessApi }).__wb30MacHarness.setRuntimeHealth('connected'));
+  await expect.poll(() => [indexes, reports]).toEqual([3, 2]);
+  await expect(banner).toHaveAttribute('data-runtime-health', 'disconnected');
+  expect(await getHarnessStats(page)).toMatchObject({ adapterIndex: 0, revocationEpoch: 0, getHomeCalls: 2 });
+  return { late };
+}
+
+async function expectClearedProject(page: Page) {
+  await expect(page.getByText(indexTitleA)).toHaveCount(0);
+  await expect(page.getByTestId('workspace-project')).toHaveCount(0);
+  await expect(page.getByText('读取失败。')).toBeVisible();
+  await expect(page.getByTestId('runtime-health-banner')).toHaveAttribute('data-runtime-health', 'disconnected');
+  await expect(page.getByRole('textbox', { name: '消息' })).toHaveJSProperty('readOnly', true);
+  await expect(page.getByRole('button', { name: '发送' })).toBeDisabled();
+}
+
+for (const failure of ['reports', 'workspace'] as const) {
+  for (const status of [401, 403]) {
+    test(`e4965 S1-A: ${failure} disconnects before concurrent HTTP ${status}`, async ({ page }) => {
+      const { late } = await verifyThenFailPassiveRead(page, failure);
+      const beforeRevocation = await page.getByText(indexTitleA).count();
+      await (await late.promise).fulfill({ status, json: { code: 'ACCESS_REVOKED' } });
+      await expect.poll(async () => (await getHarnessStats(page)).revocationEpoch).toBe(1);
+      expect(beforeRevocation).toBe(0);
+      await expectClearedProject(page);
+    });
+  }
+}
+
+for (const change of ['actor', 'project'] as const) {
+  test(`e4965 S1-B: same adapter verifies a new ${change} before passive index disconnects`, async ({ page }) => {
+    await verifyThenFailPassiveRead(page, 'workspace', change);
+    await expectClearedProject(page);
+    await expect(page.getByText(indexTitleB)).toHaveCount(0);
+    await page.getByRole('button', { name: '重试连接' }).click();
+    await expect(page.getByTestId('workspace-project').getByText(indexTitleB)).toBeVisible();
+    await expect(page.getByText(indexTitleA)).toHaveCount(0);
+    expect(await getHarnessStats(page)).toMatchObject({ adapterIndex: 0, revocationEpoch: 0 });
+  });
+}
+
+async function startHeldRetry(page: Page, mode: HarnessFaultPatch['retryTransitionMode']) {
+  await mountWorkbench(page, { chromeVariant: 'desktop', executionChannel: 'byos_internal_self_use' });
+  await page.getByRole('navigation', { name: '主导航' }).getByRole('button', { name: '对话' }).click();
+  await page.getByRole('button', { name: '首批试用方案', exact: true }).click();
+  await page.getByRole('textbox', { name: '消息' }).fill('核验失败后再次手动重试');
+  await page.evaluate((retryTransitionMode) => {
+    const api = (window as unknown as { __wb30MacHarness: MacHarnessApi }).__wb30MacHarness;
+    api.setFaults({ retryTransitionMode, holdGetHome: true });
+    api.setRuntimeHealth('disconnected');
+  }, mode);
+  await page.getByRole('button', { name: '重试连接' }).click();
+  await expect.poll(async () => (await getHarnessStats(page)).heldHomeCount).toBe(1);
+  // Allow the delayed host transition (15 + 30 ms) and its connected effect to commit.
+  await page.waitForTimeout(125);
+  expect(await getHarnessStats(page)).toMatchObject({ getHomeCalls: 2, retryRuntimeCalls: 1 });
+}
+
+for (const mode of ['reconnecting-to-connected', 'reconnecting-to-connected-async'] as const) {
+  for (const error of ['503', 'network', 'error'] as const) {
+    test(`e4965 retry: ${mode} stops on ${error} and immediately accepts a second click`, async ({ page }) => {
+      await startHeldRetry(page, mode);
+      await page.evaluate((failure) => (window as unknown as { __wb30MacHarness: MacHarnessApi }).__wb30MacHarness.resolveHeldHome(failure), error);
+      await page.waitForTimeout(150);
+      expect(await getHarnessStats(page)).toMatchObject({ getHomeCalls: 2, retryRuntimeCalls: 1, heldHomeCount: 0 });
+      await expect(page.getByTestId('runtime-health-banner')).toHaveAttribute('data-runtime-health', 'disconnected');
+      await expect(page.getByRole('button', { name: '发送' })).toBeDisabled();
+      await page.evaluate(() => (window as unknown as { __wb30MacHarness: MacHarnessApi }).__wb30MacHarness.setFaults({
+        holdGetHome: false, retryTransitionMode: 'none',
+      }));
+      await page.getByRole('button', { name: '重试连接' }).click();
+      expect((await getHarnessStats(page)).retryRuntimeCalls).toBe(2);
+      await expect(page.getByTestId('runtime-health-banner')).toHaveCount(0);
+      await expect(page.getByRole('textbox', { name: '消息' })).toHaveValue('核验失败后再次手动重试');
+      await expect(page.getByRole('button', { name: '发送' })).toBeEnabled();
+    });
+  }
+}
+
+for (const mode of ['sync', 'promise'] as const) {
+  test(`e4965 retry: ${mode} host unlocks only after healthy readback`, async ({ page }) => {
+    await startHeldRetry(page, mode);
+    await expect(page.getByRole('button', { name: '发送' })).toBeDisabled();
+    await page.evaluate(() => {
+      const api = (window as unknown as { __wb30MacHarness: MacHarnessApi }).__wb30MacHarness;
+      api.setFaults({ holdGetHome: false });
+      api.resolveHeldHome('ok');
+    });
+    await expect(page.getByTestId('runtime-health-banner')).toHaveCount(0);
+    await expect(page.getByRole('button', { name: '发送' })).toBeEnabled();
+  });
+}
+
+for (const next of ['manual', 'disconnect-reconnect'] as const) {
+  test(`e4965 retry: pending ${next} survives a failed earlier read`, async ({ page }) => {
+    await startHeldRetry(page, 'reconnecting-to-connected');
+    if (next === 'manual') {
+      await page.getByRole('button', { name: '重试连接' }).click();
+    } else {
+      await page.evaluate(() => (window as unknown as { __wb30MacHarness: MacHarnessApi }).__wb30MacHarness.setRuntimeHealth('disconnected'));
+      await expect(page.getByTestId('runtime-health-banner')).toHaveAttribute('data-runtime-health', 'disconnected');
+      await page.evaluate(() => (window as unknown as { __wb30MacHarness: MacHarnessApi }).__wb30MacHarness.setRuntimeHealth('connected'));
+      await expect(page.getByTestId('runtime-health-banner')).toHaveAttribute('data-runtime-health', 'reconnecting');
+    }
+    await page.evaluate(() => {
+      const api = (window as unknown as { __wb30MacHarness: MacHarnessApi }).__wb30MacHarness;
+      api.setFaults({ holdGetHome: false, retryTransitionMode: 'none' });
+      api.resolveHeldHome('503');
+    });
+    await expect(page.getByTestId('runtime-health-banner')).toHaveCount(0);
+    await expect(page.getByRole('button', { name: '发送' })).toBeEnabled();
+    expect(await getHarnessStats(page)).toMatchObject({ retryRuntimeCalls: next === 'manual' ? 2 : 1, getHomeCalls: 4 });
+  });
+}
+
+test('E-T4-03 R2 (e4965: passive workspaceIndex network failure clears index; draft recovers; 403 & adapter switch still clear)', async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 });
 
   // 1) Codex R2 §2 sequence: loaded workspace -> disconnect -> verify workspaceIndex 200 + getHome 200 -> reload passive workspaceIndex throws TypeError
@@ -2680,13 +2827,10 @@ test('E-T4-03 R2 (STILL_OPEN S1-04: passive workspaceIndex transient network fai
     api.setFaults({ failWorkspaceIndex: 'network' });
     api.resolveHeldHome('snapshot');
   });
-  // Passive reload workspaceIndex fired and threw TypeError -> banner appears, writes locked, YET workspace stays loaded & draft preserved!
+  // Fail closed on the passive read. The local draft becomes available again after a healthy read.
   await expect.poll(async () => (await getHarnessStats(page)).workspaceIndexCalls).toBeGreaterThan(idxCallsBefore);
   await expect(page.getByTestId('runtime-health-banner')).toBeVisible();
-  await expect(page.getByRole('heading', { name: '首批试用方案' })).toBeVisible();
-  await expect(page.getByText('建议选 4 家老客户和 2 家新客户参与首批试用')).toBeVisible();
-  await expect(page.getByText('读取失败。')).toHaveCount(0);
-  await expect(page.getByRole('textbox', { name: '消息' })).toHaveValue('瞬时刷新断网保留工作区草稿');
+  await expect(page.getByRole('textbox', { name: '消息' })).toHaveJSProperty('readOnly', true);
   await expect(page.getByRole('button', { name: '发送' })).toBeDisabled();
 
   // Clear network fault and click Retry -> recovers cleanly
@@ -2695,6 +2839,10 @@ test('E-T4-03 R2 (STILL_OPEN S1-04: passive workspaceIndex transient network fai
   });
   await page.getByTestId('runtime-health-banner').getByRole('button', { name: '重试连接' }).click();
   await expect(page.getByTestId('runtime-health-banner')).toHaveCount(0);
+  await expect(page.getByRole('heading', { name: '首批试用方案' })).toBeVisible();
+  await expect(page.getByText('建议选 4 家老客户和 2 家新客户参与首批试用')).toBeVisible();
+  await expect(page.getByText('读取失败。')).toHaveCount(0);
+  await expect(page.getByRole('textbox', { name: '消息' })).toHaveValue('瞬时刷新断网保留工作区草稿');
   await expect(page.getByRole('button', { name: '发送' })).toBeEnabled();
 
   // 2) Security isolation negative control: 403 revocation on passive workspaceIndex MUST clear loaded workspace (no stale data!)

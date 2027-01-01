@@ -30,7 +30,7 @@ import {
   type Wb30ThreadConversationResult,
   type WorkspaceIndex,
 } from '@opcorbit/plane1-cockpit-runtime/client-types';
-import type { HttpCockpitAdapter } from '@opcorbit/plane1-cockpit-runtime/adapter';
+import { HttpCockpitAdapter } from '@opcorbit/plane1-cockpit-runtime/adapter';
 
 export interface MacEmbedHarnessConfig {
   readonly chromeVariant: WorkbenchChromeVariant;
@@ -46,6 +46,7 @@ export interface MacEmbedHarnessConfig {
   readonly withTopStatusBar?: boolean;
   readonly runtimeHealth?: WorkbenchRuntimeHealth;
   readonly customTitle?: string;
+  readonly httpWorkspaceReads?: boolean;
   readonly emptyThreads?: boolean;
   readonly evidenceFactText?: string;
   readonly omitEvidence?: boolean;
@@ -63,6 +64,7 @@ export interface MacEmbedHarnessConfig {
 export interface MacEmbedHarnessStats {
   readonly adapterIndex: number;
   readonly workspaceIndexCalls: number;
+  readonly revocationEpoch: number;
   readonly getHomeCalls: number;
   readonly getRunCalls: number;
   readonly getDecisionSourceCalls: number;
@@ -104,7 +106,7 @@ export interface MacEmbedFaultPatch {
   readonly failReadThread?: boolean;
   readonly failBotModelNetwork?: boolean;
   readonly failWorkspaceIndex?: 'network' | 'forbidden-403' | 'not-found-404' | null;
-  readonly retryTransitionMode?: 'none' | 'reconnecting-to-connected' | 'reconnecting-to-connected-async';
+  readonly retryTransitionMode?: 'none' | 'sync' | 'promise' | 'reconnecting-to-connected' | 'reconnecting-to-connected-async';
 }
 
 declare global {
@@ -115,7 +117,7 @@ declare global {
       switchAdapter: (config: MacEmbedHarnessConfig) => void;
       setFaults: (patch: MacEmbedFaultPatch, adapterIndex?: number) => void;
       updateDecisionVersion: (version: number, failDecisionSource503?: boolean) => void;
-      resolveHeldHome: (mode?: 'ok' | 'snapshot' | '503' | 'network', adapterIndex?: number) => number;
+      resolveHeldHome: (mode?: 'ok' | 'snapshot' | '503' | 'network' | 'error', adapterIndex?: number) => number;
       resolveHeldRun: (mode?: 'ok-running' | 'ok-completed' | 'network' | '503', adapterIndex?: number) => number;
       resolveHeldTurn: (mode?: 'ok' | 'network' | 'throw-network' | 'throw-error', adapterIndex?: number) => number;
       resolveHeldConversation: (mode?: 'ok' | 'network' | 'throw-network' | 'throw-error', adapterIndex?: number) => number;
@@ -726,11 +728,12 @@ function createHarnessData(config: MacEmbedHarnessConfig) {
     failReadThread: false,
     failBotModelNetwork: Boolean(config.failBotModelNetwork),
     failWorkspaceIndex: config.failWorkspaceIndex ?? null,
-    retryTransitionMode: 'none' as 'none' | 'reconnecting-to-connected' | 'reconnecting-to-connected-async',
+    retryTransitionMode: 'none' as 'none' | 'sync' | 'promise' | 'reconnecting-to-connected' | 'reconnecting-to-connected-async',
     decisionVersion: config.decisionVersion ?? 1,
   };
   const counters = {
     workspaceIndexCalls: 0,
+    revocationEpoch: 0,
     getHomeCalls: 0,
     getRunCalls: 0,
     getDecisionSourceCalls: 0,
@@ -746,7 +749,7 @@ function createHarnessData(config: MacEmbedHarnessConfig) {
     markDecisionReadCalls: 0,
     retryRuntimeCalls: 0,
   };
-  const heldHomes: Array<{ resolve: (res: Wb30ClientResponse<GetHomeResult>) => void; snapshot?: GetHomeResult }> = [];
+  const heldHomes: Array<{ resolve: (res: Wb30ClientResponse<GetHomeResult>) => void; reject: (error: Error) => void; snapshot?: GetHomeResult }> = [];
   const heldRuns: Array<(res: Wb30ClientResponse<GetRunResult>) => void> = [];
   const heldTurns: Array<{ resolve: (res: Wb30ClientResponse<unknown>) => void; reject: (err: unknown) => void; operationId: string }> = [];
   const heldConvs: Array<{ resolve: (res: Wb30ClientResponse<unknown>) => void; reject: (err: unknown) => void; operationId: string }> = [];
@@ -777,11 +780,16 @@ function createHarnessData(config: MacEmbedHarnessConfig) {
   };
   const templatesResult: GetBotTemplatesResult = { items: [] };
 
+  // Exercise the non-IP01 HTTP read paths and the real revocation notification.
+  const httpReads = config.httpWorkspaceReads
+    ? new HttpCockpitAdapter({ baseUrl: location.origin, sessionToken: '' }) : undefined;
+  httpReads?.subscribeDraftRevocation((epoch) => { counters.revocationEpoch = epoch; });
   const adapterStub = {
     getState: () => state,
     hydrateWorkspace: async () => undefined,
     workspaceIndex: async () => {
       counters.workspaceIndexCalls += 1;
+      if (httpReads) return httpReads.workspaceIndex();
       if (faults.failWorkspaceIndex === 'network') throw new TypeError('Failed to fetch');
       if (faults.failWorkspaceIndex === 'forbidden-403') throw Object.assign(new Error('加载 /api/plane1/ip01/workspace 失败（HTTP 403）'), { status: 403, code: 'FORBIDDEN' });
       if (faults.failWorkspaceIndex === 'not-found-404') throw Object.assign(new Error('查看权限已失效。'), { status: 404, code: 'NOT_FOUND' });
@@ -816,7 +824,7 @@ function createHarnessData(config: MacEmbedHarnessConfig) {
     onSubmitDecision: async () => ({ ok: true, status: 'approved_persisted' }),
     onLookupDecision: async () => state.decisions[0] ?? null,
     ip01Actions: {
-      listReports: async () => ({ reports: [] }),
+      listReports: async () => httpReads ? httpReads.ip01Actions.listReports() : { reports: [] },
       listDrafts: async () => [],
       onSaveDraft: async () => undefined,
       editDraft: async () => undefined,
@@ -828,13 +836,13 @@ function createHarnessData(config: MacEmbedHarnessConfig) {
         if (faults.holdNextGetHomeSnapshot) {
           faults.holdNextGetHomeSnapshot = false;
           const snapshot = structuredClone(currentHomeDto());
-          return new Promise<Wb30ClientResponse<GetHomeResult>>((resolve) => {
-            heldHomes.push({ resolve, snapshot });
+          return new Promise<Wb30ClientResponse<GetHomeResult>>((resolve, reject) => {
+            heldHomes.push({ resolve, reject, snapshot });
           });
         }
         if (faults.holdGetHome) {
-          return new Promise<Wb30ClientResponse<GetHomeResult>>((resolve) => {
-            heldHomes.push({ resolve });
+          return new Promise<Wb30ClientResponse<GetHomeResult>>((resolve, reject) => {
+            heldHomes.push({ resolve, reject });
           });
         }
         if (faults.failHomeNetwork) return Promise.resolve(errResp(0, 'NETWORK_ERROR', 'injected home network error'));
@@ -1092,9 +1100,17 @@ function paint(session: HarnessSession) {
       }}
       chromeVariant={session.config.chromeVariant}
       runtimeHealth={session.runtimeHealth}
-      onRetryRuntime={async () => {
+      onRetryRuntime={session.faults.retryTransitionMode === 'sync' ? () => {
         session.counters.retryRuntimeCalls += 1;
-        if (session.faults.retryTransitionMode === 'reconnecting-to-connected') {
+        session.runtimeHealth = 'connected';
+        paint(session);
+      } : async () => {
+        session.counters.retryRuntimeCalls += 1;
+        if (session.faults.retryTransitionMode === 'promise') {
+          await Promise.resolve();
+          session.runtimeHealth = 'connected';
+          paint(session);
+        } else if (session.faults.retryTransitionMode === 'reconnecting-to-connected') {
           session.runtimeHealth = 'reconnecting';
           paint(session);
           await new Promise((r) => setTimeout(r, 30));
@@ -1182,7 +1198,8 @@ window.__wb30MacHarness = {
     const s = resolveSession(adapterIndex);
     const entry = s.heldHomes.shift();
     if (!entry) return 0;
-    if (mode === 'network') entry.resolve(s.errResp(0, 'NETWORK_ERROR', 'held home network error'));
+    if (mode === 'error') entry.reject(new Error('held home read failed'));
+    else if (mode === 'network') entry.resolve(s.errResp(0, 'NETWORK_ERROR', 'held home network error'));
     else if (mode === '503') entry.resolve(s.errResp(503, 'HTTP_ERROR', 'INTERNAL_ERROR'));
     else if (mode === 'snapshot' && entry.snapshot) entry.resolve({ ok: true, status: 200, code: 'OK', data: entry.snapshot });
     else entry.resolve({ ok: true, status: 200, code: 'OK', data: s.currentHomeDto() });
