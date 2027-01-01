@@ -1108,7 +1108,7 @@ export class HttpCockpitAdapter implements CockpitAdapter {
     const response = await this.fetchRuntime('/api/plane1/wb30/runs/' + encodeURIComponent(runId) + '/events', {
       method: 'GET', headers: this.buildHeaders(false, { Accept: 'text/event-stream' }), signal, credentials: 'same-origin',
     });
-    const mime = response.headers.get('content-type')?.split(';')[0]?.trim();
+    const mime = response.headers.get('content-type')?.split(';')[0]?.trim().toLowerCase();
     if (!response.ok || mime !== 'text/event-stream' || !response.body) {
       const body = !response.ok && response.status !== 401 && mime === 'application/json'
         ? await response.json().catch(() => null) : null;

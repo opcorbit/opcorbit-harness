@@ -801,3 +801,179 @@ it.each(['failed', 'stop_failed', 'stopped', 'completed'])('E07 terminal replay 
     expect(f.log.filter(r => r.url.includes('/runs/') && r.url.endsWith('/events'))).toHaveLength(1);
   } finally { replay.release(); await f.close(); }
 }, 20000);
+
+const conversationRead = (r: RequestLog) => r.method === 'GET' && /\/conversations\/[^/?]+\?/.test(r.url);
+async function quick(page: Page, title: string) {
+  await page.keyboard.press('Control+k');
+  await page.getByRole('combobox', { name: '搜索会话、Bot 或视图' }).fill(title);
+  await page.getByRole('option').filter({ hasText: title }).first().click();
+}
+
+it('R1-01 personal drafts and titles stay out of the project after a reload', async () => {
+  const f = await fixture({});
+  try {
+    const page = await f.open();
+    await profile(page);
+    await bind(page, 'conn-byos-grok', 'grok-4.7');
+    await newChat(page);
+    await send(page, '个人标题哨兵');
+    await complete(page, f, 1);
+    await page.reload();
+    await reopen(page);
+    await replies(page).first().waitFor();
+    await area(page).fill('个人草稿哨兵');
+    await page.getByRole('navigation', { name: '主导航' }).getByRole('button', { name: '项目', exact: true }).click();
+    for (const name of ['工作动态', '搜索记录']) {
+      await button(page, name).click();
+      await page.locator('#detail').waitFor();
+      expect(await page.locator('#detail').innerText()).not.toMatch(/个人(标题|草稿)哨兵/);
+      await page.keyboard.press('Escape');
+      await page.locator('#detail').waitFor({ state: 'hidden' });
+    }
+    expect(await area(page).inputValue()).toBe('');
+    await send(page, '项目新消息');
+    await expect.poll(() => f.writes().length).toBe(2);
+    expect(f.writes()[1]!.url).toMatch(/\/conversations$/);
+    expect(f.writes()[1]!.body.space).toEqual({ kind: 'project', projectId: 'proj_default' });
+    await expect.poll(() => f.spawns()).toBe(2);
+    f.release(2);
+    await reopen(page);
+    expect(await area(page).inputValue()).toBe('个人草稿哨兵');
+  } finally { await f.close(); }
+}, 35000);
+
+it.each([403, 404])('R1-02 cached personal and cold project links require exactly one scoped read on %i', async status => {
+  const options: Scenario = {};
+  const f = await fixture(options);
+  try {
+    const page = await f.open();
+    await profile(page);
+    await bind(page, 'conn-byos-grok', 'grok-4.7');
+    await newChat(page);
+    await send(page, '个人授权示例');
+    await complete(page, f, 1);
+    await pickSpace(page);
+    await send(page, '项目授权示例');
+    await complete(page, f, 2);
+    await profile(page);
+    for (const project of [false, true]) {
+      if (project) {
+        options.intercept = undefined;
+        await page.reload();
+        await page.locator('.wb30-workbench').waitFor();
+        await profile(page);
+      }
+      const title = project ? '项目授权示例' : '个人授权示例';
+      const start = f.log.length;
+      options.intercept = (r, res) => r.url.includes('/conversations/') && json(res, status, { ok: false });
+      await quick(page, title);
+      await page.getByText('对话不可用，请核实权限和空间。', { exact: true }).waitFor();
+      expect(await recent(page).isVisible()).toBe(true);
+      const reads = f.log.slice(start).filter(r => r.url.includes('/conversations/'));
+      expect(reads).toHaveLength(1);
+      const params = new URL(reads[0]!.url, f.origin).searchParams;
+      expect(params.get('botId')).toBe('bot_cos');
+      expect(params.get('spaceKind')).toBe(project ? 'project' : 'personal');
+      expect(params.get('projectId')).toBe(project ? 'proj_default' : null);
+      if (!project) {
+        await page.keyboard.press('Control+k');
+        await page.getByRole('combobox', { name: '搜索会话、Bot 或视图' }).fill(title);
+        expect(await page.getByRole('option').filter({ hasText: title }).count()).toBe(0);
+        await page.keyboard.press('Escape');
+      }
+    }
+  } finally { await f.close(); }
+}, 40000);
+
+it.each([[false, false], [true, false], [false, true]])(
+  'R1-04 committed but unread remains recoverable without another POST, turn=%s late=%s', async (turn, late) => {
+  const options: Scenario = {};
+  const f = await fixture(options);
+  try {
+    const page = await f.open(true);
+    await profile(page);
+    await bind(page, 'conn-byos-grok', 'grok-4.7');
+    await newChat(page);
+    if (turn) {
+      await send(page, '已确认首轮');
+      await complete(page, f, 1);
+    }
+    const before = f.writes().length;
+    await send(page, '核实落库');
+    await button(page, '检查对话记录').waitFor();
+    let rejected = false;
+    options.intercept = (r, res) => conversationRead(r) && !rejected && (rejected = json(res, 503, { ok: false }));
+    await button(page, '检查对话记录').click();
+    await page.getByText(/已提交，对话待读取/).first().waitFor();
+    expect(await page.getByText(/已同步对话记录/).count()).toBe(0);
+    await expect.poll(() => rejected).toBe(true);
+    const url = f.log.filter(conversationRead).at(-1)!.url;
+    if (late) {
+      await button(page, '重新读取').click();
+      await page.locator('article[data-role="user"]').filter({ hasText: '核实落库' }).waitFor();
+      await page.getByText(/回复待核实/).first().waitFor();
+    }
+    f.release(before + 1);
+    // Wait for the isolated service to persist the assistant before testing the next UI read.
+    await expect.poll(async () => {
+      const result = await (await fetch(f.origin + url)).json();
+      return result.data.messages.filter((m: { role: string }) => m.role === 'assistant').length;
+    }).toBe(before + 1);
+    const start = f.log.length;
+    await button(page, '重新读取').click();
+    await page.locator('article[data-role="user"]').filter({ hasText: '核实落库' }).waitFor();
+    await replies(page).filter({ hasText: prefix(before + 1) + '，核对完毕。' }).waitFor();
+    expect(await page.getByText(/已提交，对话待读取|回复待核实/).count()).toBe(0);
+    const reads = f.log.slice(start).filter(conversationRead);
+    expect(reads.length).toBeGreaterThan(0);
+    expect(reads.every(r => r.url.includes('spaceKind=personal') && r.url.includes('botId=bot_cos'))).toBe(true);
+    expect(f.writes()).toHaveLength(before + 1);
+  } finally { await f.close(); }
+}, 30000);
+
+it.each(['503', 'late', 'missing'])('R1-03 terminal read recovery follows the newest applied reply (%s)', async fault => {
+  const options: Scenario = {};
+  const f = await fixture(options);
+  const release = barrier(), started = barrier(), delivered = barrier();
+  try {
+    const page = await f.open();
+    await profile(page);
+    await bind(page, 'conn-byos-grok', 'grok-4.7');
+    await newChat(page);
+    await send(page, '终态重读示例');
+    await replies(page).filter({ hasText: prefix(1) }).waitFor();
+    const url = f.log.find(conversationRead)!.url;
+    const old = await (await fetch(f.origin + url)).json();
+    expect(old.data.revision).toBe('rev-1');
+    options.intercept = async (r, res) => {
+      if (r.url !== url) return false;
+      options.intercept = undefined;
+      started.release();
+      if (fault === 'late') await release.wait;
+      res.on('finish', delivered.release);
+      return fault === '503' ? json(res, 503, { ok: false }) : json(res, 200, old);
+    };
+    f.release(1);
+    await started.wait;
+    const pending = page.getByText(/回复待核实|尚未取得回复正文/).first();
+    if (fault === 'late') {
+      await quick(page, '终态重读示例');
+      await replies(page).filter({ hasText: '核对完毕' }).waitFor();
+      release.release();
+      await delivered.wait;
+      await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+    } else {
+      await pending.waitFor();
+      if (fault === '503') await button(page, '重新读取').click();
+      else await quick(page, '终态重读示例');
+    }
+    await replies(page).filter({ hasText: '核对完毕' }).waitFor();
+    expect(await pending.count()).toBe(0);
+    expect(await replies(page).count()).toBe(1);
+    expect(f.writes()).toHaveLength(1);
+    expect(f.log.filter(r => r.url.includes('/runs/') && r.url.endsWith('/events'))).toHaveLength(1);
+    await send(page, '第二轮');
+    await complete(page, f, 2);
+    expect(f.writes()[1]!.body.expectedRevision).toBe('rev-2');
+  } finally { release.release(); await f.close(); }
+}, 30000);

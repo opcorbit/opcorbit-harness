@@ -122,3 +122,14 @@ console.log(JSON.stringify({type:'result',result:'fixture',model:'grok-4.7',usag
     rmSync(dataDir, { recursive: true, force: true });
   }
 });
+
+it('R1 MIME accepts mixed case streams and JSON revocation responses', async () => {
+  const adapter = make(async () => new Response(frame('run_completed', { state: 'completed' }),
+    { headers: { 'Content-Type': 'Text/Event-Stream; charset=utf-8' } }));
+  expect(await adapter.watchWb30Run(runId, new AbortController().signal, vi.fn())).toBe('completed');
+  const denied = make(async () => Response.json({ error: { code: 'ACCESS_LOST' } },
+    { status: 409, headers: { 'Content-Type': 'Application/JSON; charset=UTF-8' } }));
+  const revoke = vi.spyOn(denied, 'onSessionRevoked');
+  await expect(denied.watchWb30Run(runId, new AbortController().signal, vi.fn())).rejects.toThrow();
+  expect(revoke).toHaveBeenCalledOnce();
+});

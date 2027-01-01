@@ -550,7 +550,9 @@ export function UnifiedWorkbench({
   };
   const [accepted, setAccepted] = useState<Record<string, Accepted>>({});
   const reads = useRef(new Map<string, number>());
-  const settled = useRef(new Set<string>());
+  const [terminalReads, setTerminalReads] = useState<Record<string, 'reading' | 'checked' | 'failed'>>({});
+  type Recovery = { dest: ChatDestination; id: string; revision: string; reading?: boolean };
+  const [recoveries, setRecoveries] = useState<Record<string, Recovery | undefined>>({});
   const minRevision = useRef(new Map<string, string>());
   const [partial, setPartial] = useState<{ key: string; text: string }>();
   const [gate] = useState(() =>
@@ -600,7 +602,7 @@ export function UnifiedWorkbench({
       state.bots.find((b) => isAvailableBot(b))?.id ??
       '',
   );
-  const [threadId, setThreadId] = useState<string>();
+  const [selectedThreadId, setThreadId] = useState<string>();
   const stream = useRef<HTMLDivElement>(null);
   const chatRegion = useRef<HTMLDivElement>(null);
   const input = useRef<HTMLTextAreaElement>(null);
@@ -675,6 +677,9 @@ export function UnifiedWorkbench({
     range.kind === 'rows' ? `${sheet} ${range.from}–${range.to}` : `${sheet} ${range.a1}`;
   const recipient = bots.find((b) => b.id === target);
   const wb30Recipient = wb30BotFor(target);
+  const selectedScope = selectedThreadId ? (wb30Conversations[selectedThreadId] ?? accepted[selectedThreadId])?.space : undefined;
+  const threadId = page !== 'projects' || (index?.projectId && projectOf(selectedScope) === index.projectId)
+    ? selectedThreadId : undefined;
   const activeWb30Conversation = threadId ? wb30Conversations[threadId] : undefined;
   const wb30ThreadSummaries = Object.values(wb30Conversations).map(
     ({ conversationId, botId, title, updatedAt, space }) => ({ conversationId, botId, title, updatedAt, space }),
@@ -735,7 +740,7 @@ export function UnifiedWorkbench({
   useLayoutEffect(() => {
     if (isDesktop) return adapter.subscribeDraftRevocation?.(() => setInputs({}));
   }, [adapter, isDesktop]);
-  const readyToSend = isDispatchableBot(recipient, wb30Recipient) && canEditDraft;
+  const readyToSend = isDispatchableBot(recipient, wb30Recipient) && canEditDraft && (page !== 'projects' || !!index?.projectId);
   const currentPolicyEpoch = state.decisions[0]?.policyEpoch ?? wb30Recipient?.policyEpoch ?? 1;
   const makeWb30OperationId = (prefix: string) =>
     `${prefix}_${globalThis.crypto.randomUUID().replace(/-/g, '').slice(0, 20)}`;
@@ -1972,7 +1977,7 @@ export function UnifiedWorkbench({
   }
 
   function chat(id: string, thread?: Thread & { space?: Wb30Space }, updateUrl = true, messageId?: string,
-    verified?: Wb30ThreadConversationResult) {
+    verified?: Wb30ThreadConversationResult): void {
     if (!thread) {
       startNew(id, updateUrl);
       return;
@@ -1985,7 +1990,11 @@ export function UnifiedWorkbench({
     );
     if (!bots.some((b) => b.id === canonicalBotId) && !wb30BotMap.has(canonicalBotId)) return;
     if (!knownThread && !wb30Conversations[thread.conversationId] && thread !== verified) return;
-    const convSpace = wb30Conversations[thread.conversationId]?.space ?? knownThread?.space ?? thread.space;
+    if (!verified && ordinary && (thread.space || currentProject)) {
+      return openConversationItem({ botId: canonicalBotId, conversationId: thread.conversationId,
+        space: thread.space, projectId: thread.space ? undefined : currentProject, messageId }, undefined, updateUrl);
+    }
+    const convSpace = verified?.space ?? wb30Conversations[thread.conversationId]?.space ?? knownThread?.space ?? thread.space;
     choose(canonicalBotId);
     setThreadId(thread.conversationId);
     setMessageTarget(messageId);
@@ -2064,7 +2073,9 @@ export function UnifiedWorkbench({
         setNotice('无法读取此项目入口。');
       } else if (wb === 'chat' && bot) {
         const thread = threads.find((item) => item.botId === bot && item.conversationId === params.get('thread'));
-        if (thread) chat(bot, thread, false, params.get('message') || undefined);
+        if (thread && projectId) openConversationItem({ botId: bot, conversationId: thread.conversationId,
+          projectId, messageId: params.get('message') || undefined }, undefined, false);
+        else if (thread) chat(bot, thread, false, params.get('message') || undefined);
         else {
           navigateHome('overview', undefined, false);
           setNotice('此对话不在当前项目授权索引中。');
@@ -2097,28 +2108,39 @@ export function UnifiedWorkbench({
   const loadedThread = currentProject && targetThread && threadRead?.key === inputKey &&
     threadRead.adapter === adapter && threadRead.binding === accessBinding && matchesThread(threadRead.data.sourceScope, currentProject, targetThread) ? threadRead.data : undefined;
   async function readConversation(id: string, botId: string, space?: Wb30Space, valid = () => true,
-    entry?: BotUsageResult['entries'][number]) {
+    entry?: BotUsageResult['entries'][number], committedRevision?: string) {
     const generation = reads.current;
     const seq = (generation.get(id) ?? 0) + 1;
     generation.set(id, seq);
-    const get = (scoped: boolean) => runWb30(adapter, adapterEpoch, () => adapter.wb30.getConversation(id,
-      scoped ? { botId, spaceKind: space?.kind, projectId: projectOf(space) } : undefined));
-    let res = await get(true);
-    if (!space && res && !res.ok && [403, 404].includes(res.status) && valid() && !adapter.getState().lastRevocationReason) {
-      res = await get(false);
+    let res = await runWb30(adapter, adapterEpoch, () => adapter.wb30.getConversation(id,
+      { botId, spaceKind: space?.kind, projectId: projectOf(space) }));
+    if (!ordinary && !space && res && !res.ok && [403, 404].includes(res.status) && valid() &&
+      !adapter.getState().lastRevocationReason && generation === reads.current) {
+      res = await runWb30(adapter, adapterEpoch, () => adapter.wb30.getConversation(id));
     }
-    if (!res?.ok || !valid() || adapter.getState().lastRevocationReason || reads.current !== generation) return;
+    if (!valid() || adapter.getState().lastRevocationReason || reads.current !== generation ||
+      seq <= (generation.get('denied:' + id) ?? 0)) return;
+    if (!res?.ok) {
+      if (space && res && [403, 404].includes(res.status) && generation.get(id) === seq) {
+        generation.set('denied:' + id, seq);
+        setWb30Conversations(({ [id]: removed, ...rest }) => rest);
+        setAccepted(({ [id]: removed, ...rest }) => rest);
+        if (threadId === id) setThreadFailed(true);
+      }
+      return;
+    }
     const conv = res.data;
     if (conv.conversationId !== id) return;
     if (space && (conv.botId !== botId || conv.space.kind !== space.kind || projectOf(space) !== projectOf(conv.space))) return;
     if (entry && !conv.messages.some(m => m.requestId === entry.requestId && m.runId === entry.runId)) return;
-    const latest = reads.current.get(id) === seq;
+    if (committedRevision && (!(version(conv.revision) >= version(committedRevision)) ||
+      !conv.messages.some(m => m.role === 'user' && m.ref.revision === committedRevision))) return;
     const floor = minRevision.current.get(id);
-    if (floor && (version(conv.revision) < version(floor) || (!latest && !Number.isFinite(version(conv.revision))))) return;
-    setWb30Conversations(prev => {
-      const difference = version(conv.revision) - version(prev[id]?.revision);
-      return (Number.isNaN(difference) ? !latest : difference < 0) ? prev : { ...prev, [id]: conv };
-    });
+    if (floor && version(conv.revision) < version(floor)) return;
+    if (generation.get(id) !== seq && (!Number.isFinite(version(conv.revision)) ||
+      (floor && !(version(conv.revision) > version(floor))))) return;
+    minRevision.current.set(id, conv.revision);
+    setWb30Conversations(prev => ({ ...prev, [id]: conv }));
     return conv;
   }
 
@@ -2150,21 +2172,31 @@ export function UnifiedWorkbench({
   }, [adapter, streamKey]);
   const finished = [...users, latestThreadRunId].filter(id => id && terminal(wb30Runs[id]) &&
     wb30Runs[id]?.actualExecutionChannel === 'byos_internal_self_use').join('|');
+  const finishedIds = finished ? [...new Set(finished.split('|'))] : [];
+  const pending = finishedIds.filter(id => !answered.has(id) && (terminalReads[id] === 'failed' ||
+    (terminalReads[id] === 'checked' && wb30Runs[id]?.state === 'completed')));
+  // Lost POST responses suspend polling. Keep a scoped read available until the reply arrives.
+  if (ordinary && wb30NetworkDisconnected && activeWb30Conversation && latestThreadRunId &&
+    !answered.has(latestThreadRunId) && !terminal(latestThreadRun)) pending.push(latestThreadRunId);
+  async function verifyReplies(ids: string[]) {
+    if (!threadId) return;
+    const generation = reads.current;
+    const mark = (value: 'reading' | 'checked' | 'failed') =>
+      setTerminalReads(prev => ({ ...prev, ...Object.fromEntries(ids.map(id => [id, value])) }));
+    mark('reading');
+    const conv = await readConversation(threadId, target, activeSpace);
+    if (generation !== reads.current || !isCurrentEpoch(adapter, adapterEpoch)) return;
+    mark(conv ? 'checked' : 'failed');
+    if (!conv || projection.current.viewKey !== viewKey) return;
+    if (ids.some(id => ['failed', 'stop_failed'].includes(wb30Runs[id]?.state ?? ''))) setNotice('运行失败，请查看运行记录。');
+    else if (ids.some(id => wb30Runs[id]?.state === 'stopped')) setNotice('运行已停止。');
+  }
   useEffect(() => {
     if (!liveChat || !finished || !threadId) return;
-    const fresh = finished.split('|').filter(id => !settled.current.has(id));
+    const fresh = finishedIds.filter(id => !terminalReads[id]);
     if (!fresh.length) return;
-    fresh.forEach(id => settled.current.add(id));
     void readUsage(target, activeSpace);
-    void readConversation(threadId, target, activeSpace).then(conv => {
-      if (!isCurrentEpoch(adapter, adapterEpoch) || projection.current.viewKey !== viewKey) return;
-      if (!conv) setNotice('回复待核实，请重新读取。');
-      else if (fresh.some(id => ['failed', 'stop_failed'].includes(wb30Runs[id]!.state))) setNotice('运行失败，请查看运行记录。');
-      else if (fresh.some(id => wb30Runs[id]?.state === 'stopped')) setNotice('运行已停止。');
-      else if (fresh.some(id => !conv.messages.some(m => m.role === 'assistant' && m.runId === id))) {
-        setNotice('尚未取得回复正文，请重新读取。');
-      }
-    });
+    void verifyReplies(fresh);
   }, [adapter, liveChat, threadId, finished]);
 
   const seen = new Set<string>();
@@ -2197,7 +2229,8 @@ export function UnifiedWorkbench({
     const knownConv = wb30Conversations[convId] ?? receipt;
     const hintBotId = knownConv?.botId ?? targetThread?.botId ?? target;
     void (async () => {
-      const conv = await readConversation(convId, hintBotId, knownConv?.space, () => active);
+      const space = knownConv?.space ?? (ordinary && currentProject ? { kind: 'project', projectId: currentProject } : undefined);
+      const conv = await readConversation(convId, hintBotId, space, () => active);
       if (!active || !isCurrentEpoch(reqAdapter, reqEpoch)) return;
       if (conv) {
         if (conv.botId !== target && (wb30BotMap.has(conv.botId) || bots.some((b) => b.id === conv.botId))) {
@@ -2205,7 +2238,7 @@ export function UnifiedWorkbench({
         }
         return;
       }
-      if (knownConv || !currentProject || !targetThread) {
+      if (knownConv || ordinary || !currentProject || !targetThread) {
         if (active && isCurrentEpoch(reqAdapter, reqEpoch)) setThreadFailed(true);
         return;
       }
@@ -2419,7 +2452,9 @@ export function UnifiedWorkbench({
         if (!sameEpoch) { clearCommittedDraft(); return confirmed; }
         if (!adapter.getState().lastRevocationReason) {
           const acceptedTurn = { ...result.data, botId: target, space: submitSpace };
-          minRevision.current.set(conversationId, receipt.revision);
+          if (!(version(minRevision.current.get(conversationId)) > version(receipt.revision))) {
+            minRevision.current.set(conversationId, receipt.revision);
+          }
           setAccepted(prev => version(prev[conversationId]?.receipt.revision) > version(receipt.revision)
             ? prev : { ...prev, [conversationId]: acceptedTurn });
           await readConversation(conversationId, target, submitSpace);
@@ -2498,24 +2533,25 @@ export function UnifiedWorkbench({
   }
 
   function openConversationItem(ref: { botId: string; conversationId: string; projectId?: string; messageId?: string; space?: Wb30Space },
-    entry?: BotUsageResult['entries'][number]) {
+    entry?: BotUsageResult['entries'][number], updateUrl = true): void {
+    if (ref.projectId && ref.space && projectOf(ref.space) !== ref.projectId) {
+      return setNotice('对话不可用，请核实权限和空间。');
+    }
     const canonicalBotId = resolveCanonicalBotId(ref.botId);
     const thread = threads.find(
       (t) =>
         t.conversationId === ref.conversationId &&
         (t.botId === canonicalBotId || resolveCanonicalBotId(t.botId) === canonicalBotId),
     );
-    if (thread && !entry) {
-      chat(canonicalBotId, thread, true, ref.messageId);
-      return;
-    }
-    const space = ref.space ?? (ref.projectId ? { kind: 'project', projectId: ref.projectId } : undefined);
+    const space = ref.space ?? (ref.projectId ? { kind: 'project', projectId: ref.projectId } :
+      thread?.space ?? (ordinary && thread && currentProject ? { kind: 'project', projectId: currentProject } : undefined));
+    if (!space && thread && !entry) return chat(canonicalBotId, thread, updateUrl, ref.messageId);
     const selection = ++selectionSeq.current;
     const valid = () => selectionSeq.current === selection && projection.current.viewKey === viewKey;
     void readConversation(ref.conversationId, canonicalBotId, space, valid, entry).then(conv => {
       if (!valid()) return;
       if (!conv) return setNotice('对话不可用，请核实权限和空间。');
-      chat(conv.botId, conv, true, ref.messageId, conv);
+      chat(conv.botId, conv, updateUrl, ref.messageId, conv);
     });
   }
 
@@ -3049,7 +3085,8 @@ export function UnifiedWorkbench({
   useLayoutEffect(() => () => { selectionSeq.current++; }, [adapter, viewKey, usageProject]);
   useLayoutEffect(() => {
     reads.current = new Map();
-    settled.current.clear();
+    setTerminalReads({});
+    setRecoveries({});
     minRevision.current.clear();
     setWb30BotUsages({});
   }, [adapter, accessBinding, scope]);
@@ -4247,7 +4284,7 @@ export function UnifiedWorkbench({
         {rows(searchResults, !query && searchType === 'messages' ? '输入关键词搜索原话。' : '没有找到匹配的记录。')}
       </>
     ),
-    history: <>{rows([...recent, ...results, ...chats], '暂无工作动态。')}</>,
+    history: <>{rows([...recent, ...results, ...(page === 'projects' ? projectChats : chats)], '暂无工作动态。')}</>,
     bots: (
       <>
         <div className="flow-actions">
@@ -4405,14 +4442,33 @@ export function UnifiedWorkbench({
     });
   }
 
+  const recovery = recoveries[inputKey];
+  const awaitingBody = !!recovery || pending.length > 0 ||
+    finishedIds.some(id => !answered.has(id) && terminalReads[id] === 'reading');
+  async function recoverCommitted(item: Recovery) {
+    const { dest, id, revision } = item;
+    const generation = reads.current;
+    const attempt = { ...item, reading: true };
+    setRecoveries(prev => ({ ...prev, [dest.draftId]: attempt }));
+    const conv = await readConversation(id, dest.botId, dest.space, undefined, undefined, revision);
+    if (generation !== reads.current || adapter.getState().lastRevocationReason) return;
+    setRecoveries(prev => prev[dest.draftId] !== attempt ? prev :
+      { ...prev, [dest.draftId]: conv ? undefined : { ...item, reading: false } });
+    if (conv && projection.current.viewKey === viewKey) {
+      chat(conv.botId, conv, true, undefined, conv);
+      setNotice('服务端已核实该请求落库，已同步对话记录。');
+    }
+  }
   const composer = (
     <WorkComposer
-    bot={chatBot} destination={destination} theme={appearance} access={access} inputRef={input}
+    bot={chatBot} destination={destination} theme={appearance} inputRef={input}
+    access={awaitingBody && access.canWrite
+      ? { ...access, canWrite: false, reason: '请先重新读取对话，再继续发送。' } : access}
     draft={{ text: typed, revision: String(inputs[inputKey]?.revision ?? 0), attachments: [], quotes: [] }}
     gate={gate} modelLabel={state.engineSelection.model} executionChannel={executionChannel}
     suppressPartialNotices={isDesktop}
     onDraftTextChange={(_, value) => text(value)}
-    onSubmit={readyToSend && (!threadId || loadedThread || activeWb30Conversation) ? submit : undefined}
+    onSubmit={readyToSend && !awaitingBody && (!threadId || loadedThread || activeWb30Conversation) ? submit : undefined}
     onChooseBot={(_, trigger) => show('bots', trigger)}
     onChooseSpace={(_, trigger) => show('space', trigger)}
     onChooseModel={(_, trigger) => show('model', trigger)}
@@ -4432,6 +4488,7 @@ export function UnifiedWorkbench({
           return;
         }
         const op = res.data;
+        if (op.operationId !== ctx.operationId) return;
         if (op.state === 'committed') {
           gate.resolveUnconfirmed(dest, {
             operationId: op.operationId,
@@ -4439,12 +4496,7 @@ export function UnifiedWorkbench({
             resourceId: op.resourceId,
             revision: op.revision,
           });
-          if (op.resourceId.startsWith('conv_')) {
-            const conv = await readConversation(op.resourceId, dest.botId, dest.space);
-            if (conv && projection.current.viewKey === viewKey) chat(conv.botId, conv, true, undefined, conv);
-          }
-          rerenderThread((value) => value + 1);
-          setNotice('服务端已核实该请求落库，已同步对话记录。');
+          await recoverCommitted({ dest, id: dest.conversationId ?? op.resourceId, revision: op.revision });
         } else if (op.state === 'rejected') {
           gate.resolveUnconfirmed(dest, {
             operationId: op.operationId,
@@ -5453,7 +5505,14 @@ export function UnifiedWorkbench({
                 <button onClick={() => launch('manage')}>旧版 Bot 配置 · 独立演练</button>
               </div>
             )}
-            {!homeSurface && (page === 'chat' || page === 'projects') && <div className="wb30-composer">{composer}</div>}
+            {!homeSurface && (page === 'chat' || (page === 'projects' && currentProject)) && <div className="wb30-composer">
+              {(recovery || pending.length > 0) && <div role="status">
+                {recovery ? '已提交，对话待读取' : wb30NetworkDisconnected || pending.some(id => terminalReads[id] === 'failed')
+                  ? '回复待核实' : '尚未取得回复正文'}
+                <button disabled={recovery?.reading || !!state.lastRevocationReason} onClick={() => recovery ? recoverCommitted(recovery) : verifyReplies(pending)}>重新读取</button>
+              </div>}
+              {composer}
+            </div>}
           </div>
           {turnProps && <div className="wb30-drawer" data-overlay={isDrawerOverlay ? 'true' : undefined}><TurnDrawer {...turnProps} /></div>}
           {panel && <div className="orbit wb30-legacy-panel" data-theme={appearance}>
