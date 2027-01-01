@@ -16,13 +16,38 @@ tauri-build = { version = "2", features = [] }
 [dependencies]
 getrandom = "0.3"
 hex = "0.4"
+semver = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 tauri = { version = "2", features = [] }
+url = "2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
 libc = "0.2"
+objc2 = { version = "0.6", features = ["exception"] }
+objc2-foundation = { version = "0.3", default-features = false, features = [
+  "std",
+  "block2",
+  "NSBundle",
+  "NSData",
+  "NSDate",
+  "NSDictionary",
+  "NSError",
+  "NSHTTPCookieStorage",
+  "NSLocale",
+  "NSNotification",
+  "NSObject",
+  "NSOperation",
+  "NSProcessInfo",
+  "NSString",
+  "NSURL",
+  "NSURLCache",
+  "NSURLRequest",
+  "NSURLResponse",
+  "NSURLSession",
+] }
 
 [dev-dependencies]
 tempfile = "3"

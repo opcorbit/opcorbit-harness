@@ -15,6 +15,10 @@ import {
   runGuardedHygieneAction,
 } from '../App';
 import {
+  UpdaterStatusModal,
+  runGuardedUpdaterAction,
+} from '../components/UpdaterStatusModal';
+import {
   F04_DEFAULT_FILENAME,
   INTERNAL_SELF_USE_NOTICE,
 } from '../data/syntheticFixtures';
@@ -1514,5 +1518,219 @@ describe('R0-04b & Item 102 C5/C6: Persistent BYOS top bar, narrow-window re-log
     expect(appSrc).toMatch(
       /handleRunHygieneAction[\s\S]*?const expectedViewGen = sessionViewGenerationRef\.current;[\s\S]*?runGuardedHygieneAction\(/,
     );
+  });
+
+  it('W4 PR-b (E-W4B-01 + E-W4B-06 + E-W4B-08): UpdaterStatusModal unmounts when unauthenticated, keeps z-index < 100 below 54-char BYOS banner, displays Fail-Closed default-off or verified CTA, and blocks C01 stale resurrection', async () => {
+    const viewGenRef = { current: 1 };
+
+    // 1. Unauthenticated App & UpdaterStatusModal MUST NOT render pill or modal
+    const unauthAppHtml = renderToStaticMarkup(createElement(App));
+    expect(unauthAppHtml).not.toContain('data-testid="desktop-updater-pill"');
+    expect(unauthAppHtml).not.toContain('data-testid="desktop-updater-modal"');
+    expect(unauthAppHtml).toContain(INTERNAL_SELF_USE_NOTICE);
+
+    const unauthModalHtml = renderToStaticMarkup(
+      createElement(UpdaterStatusModal, {
+        isAuthenticated: false,
+        sessionViewGenerationRef: viewGenRef,
+        initialOpen: true,
+      }),
+    );
+    expect(unauthModalHtml).toBe('');
+
+    // 2. Authenticated unconfigured modal displays verbatim Fail-Closed copy, z-index < 100, and NO install CTA
+    const unconfiguredHtml = renderToStaticMarkup(
+      createElement(UpdaterStatusModal, {
+        isAuthenticated: true,
+        sessionViewGenerationRef: viewGenRef,
+        initialOpen: true,
+        initialSnapshot: {
+          configured: false,
+          state: 'not_configured',
+          current_version: '0.1.0',
+          update_available: false,
+          reason_code: 'UPDATER_NOT_CONFIGURED',
+          message: '未配置发布公钥（Fail-Closed 默认关闭）',
+          pending_update: null,
+          checked_at_ms: null,
+          cleaned_stale_staging_dirs: 0,
+        },
+      }),
+    );
+    expect(unconfiguredHtml).toContain('data-testid="desktop-updater-pill"');
+    expect(unconfiguredHtml).toContain('data-testid="desktop-updater-modal"');
+    expect(unconfiguredHtml).toContain('未配置发布公钥（Fail-Closed 默认关闭）');
+    expect(unconfiguredHtml).toContain('z-index:80');
+    expect(unconfiguredHtml).not.toContain('data-testid="desktop-updater-confirm-btn"');
+    expect(unconfiguredHtml).not.toContain('/Users/');
+
+    // 3. Authenticated verified update modal renders version, release notes, SHA-256 prefix & human CTA
+    const availableHtml = renderToStaticMarkup(
+      createElement(UpdaterStatusModal, {
+        isAuthenticated: true,
+        sessionViewGenerationRef: viewGenRef,
+        initialOpen: true,
+        initialSnapshot: {
+          configured: true,
+          state: 'update_available',
+          current_version: '0.1.0',
+          update_available: true,
+          reason_code: null,
+          message: '发现已验真新版本 v0.2.0',
+          pending_update: {
+            channel: 'stable',
+            version: '0.2.0',
+            pub_date: '2027-01-01T12:00:00Z',
+            min_os_version: '13.0',
+            arch: 'aarch64',
+            artifact_sha256_prefix: '0123456789abcdef',
+            artifact_sha256: '0123456789abcdef'.repeat(4),
+            artifact_size_bytes: 12 * 1024 * 1024,
+            release_notes: 'Security hardening release v0.2.0',
+            pending_token: 'test-placeholder',
+          },
+          checked_at_ms: 1_700_000_000_000,
+          cleaned_stale_staging_dirs: 0,
+        },
+      }),
+    );
+    expect(availableHtml).toContain('v0.2.0');
+    expect(availableHtml).toContain('0123456789abcdef');
+    expect(availableHtml).toContain('Security hardening release v0.2.0');
+    expect(availableHtml).toContain('data-testid="desktop-updater-confirm-btn"');
+
+    // 4. Fail-Closed sessionViewGenerationRef guard discards late updater resolve/reject after C01 revoke
+    let currentGen = 20;
+    let resolveUpdater!: (snap: import('./tauriBridge').UpdaterStatusSnapshot) => void;
+    const inflight = new Promise<import('./tauriBridge').UpdaterStatusSnapshot>((r) => {
+      resolveUpdater = r;
+    });
+    const snapshots: unknown[] = [];
+    const errors: Array<string | null> = [];
+    const loadings: boolean[] = [];
+
+    const running = runGuardedUpdaterAction({
+      action: { action: 'check' },
+      expectedViewGen: currentGen,
+      getCurrentViewGen: () => currentGen,
+      runUpdaterAction: () => inflight,
+      setLoading: (l) => loadings.push(l),
+      setConfirming: () => {},
+      setError: (e) => errors.push(e),
+      setSnapshot: (s) => snapshots.push(s),
+    });
+
+    // Simulate C01 revoke incrementing sessionViewGenerationRef before IPC resolves
+    currentGen = 21;
+    resolveUpdater({
+      configured: true,
+      state: 'up_to_date',
+      current_version: '0.1.0',
+      update_available: false,
+      reason_code: null,
+      message: 'ok',
+      pending_update: null,
+      checked_at_ms: 1_700_000_000_000,
+      cleaned_stale_staging_dirs: 0,
+    });
+    await running;
+
+    expect(snapshots).toEqual([]);
+    expect(errors).toEqual([null]);
+    expect(loadings).toEqual([true]);
+
+    // 4b. PR-B-S2-01 + Option A + PR-B-R3-P1-01: Install failures (UPDATE_NETWORK_ERROR,
+    //     UPDATE_VOLUME_REQUIRES_ATOMIC_SWAP, UPDATE_WORKSPACE_PERMISSIONS_INVALID) clear stale
+    //     pending card without leaking raw OS/internal text; user cancel retains retry card!
+    let clearedCount = 0;
+    const errList: Array<string | null> = [];
+    await runGuardedUpdaterAction({
+      action: { action: 'confirm_install_and_relaunch', pending_token: 'test-placeholder' },
+      expectedViewGen: 21,
+      getCurrentViewGen: () => 21,
+      runUpdaterAction: async () => {
+        throw {
+          code: 'UPDATE_NETWORK_ERROR',
+          message: 'raw network drop /Users/hidden/net',
+        };
+      },
+      setLoading: () => {},
+      setConfirming: () => {},
+      setError: (e) => errList.push(e),
+      setSnapshot: () => {},
+      onClearPendingOnInstallFailure: () => {
+        clearedCount += 1;
+      },
+    });
+    expect(clearedCount).toBe(1);
+    expect(errList.at(-1)).toBe('UPDATE_NETWORK_ERROR: UPDATE_NETWORK_ERROR');
+    expect(errList.at(-1)).not.toContain('/Users/hidden/net');
+
+    await runGuardedUpdaterAction({
+      action: { action: 'confirm_install_and_relaunch', pending_token: 'test-placeholder' },
+      expectedViewGen: 21,
+      getCurrentViewGen: () => 21,
+      runUpdaterAction: async () => {
+        throw {
+          code: 'UPDATE_VOLUME_REQUIRES_ATOMIC_SWAP',
+          message: 'raw errno=45 /Users/hidden/path',
+        };
+      },
+      setLoading: () => {},
+      setConfirming: () => {},
+      setError: (e) => errList.push(e),
+      setSnapshot: () => {},
+      onClearPendingOnInstallFailure: () => {
+        clearedCount += 1;
+      },
+    });
+    expect(clearedCount).toBe(2);
+    expect(errList.at(-1)).toContain('UPDATE_VOLUME_REQUIRES_ATOMIC_SWAP');
+    expect(errList.at(-1)).not.toContain('/Users/hidden/path');
+
+    await runGuardedUpdaterAction({
+      action: { action: 'confirm_install_and_relaunch', pending_token: 'test-placeholder' },
+      expectedViewGen: 21,
+      getCurrentViewGen: () => 21,
+      runUpdaterAction: async () => {
+        throw {
+          code: 'UPDATE_WORKSPACE_PERMISSIONS_INVALID',
+          message: 'raw mode 0755 /Users/hidden/ws',
+        };
+      },
+      setLoading: () => {},
+      setConfirming: () => {},
+      setError: (e) => errList.push(e),
+      setSnapshot: () => {},
+      onClearPendingOnInstallFailure: () => {
+        clearedCount += 1;
+      },
+    });
+    expect(clearedCount).toBe(3);
+    expect(errList.at(-1)).toBe(
+      'UPDATE_WORKSPACE_PERMISSIONS_INVALID: UPDATE_WORKSPACE_PERMISSIONS_INVALID',
+    );
+
+    await runGuardedUpdaterAction({
+      action: { action: 'confirm_install_and_relaunch', pending_token: 'test-placeholder' },
+      expectedViewGen: 21,
+      getCurrentViewGen: () => 21,
+      runUpdaterAction: async () => {
+        throw { code: 'UPDATE_USER_CANCELLED', message: 'cancelled' };
+      },
+      setLoading: () => {},
+      setConfirming: () => {},
+      setError: (e) => errList.push(e),
+      setSnapshot: () => {},
+      onClearPendingOnInstallFailure: () => {
+        clearedCount += 1;
+      },
+    });
+    expect(clearedCount).toBe(3); // User cancel MUST preserve pending card for retry!
+
+    // 5. Verify App.tsx mounts UpdaterStatusModal minimally (anti-collision with PR-2c)
+    const appSrc = fs.readFileSync(path.resolve(LIB_DIR, '../App.tsx'), 'utf8');
+    expect(appSrc).toContain("from './components/UpdaterStatusModal'");
+    expect(appSrc).toContain('<UpdaterStatusModal');
   });
 });

@@ -73,6 +73,7 @@ import {
 import { F04ArtifactPanel } from './components/F04ArtifactPanel';
 import { F05CapabilitiesPanel } from './components/F05CapabilitiesPanel';
 import { InternalSelfUseBanner } from './components/InternalSelfUseBanner';
+import { UpdaterStatusModal } from './components/UpdaterStatusModal';
 
 const LOCAL_PLANE1_FETCH_TIMEOUT_MS = 5000;
 export const MANAGED_RUNTIME_WAKE_GRACE_MS = 21_000;
@@ -2275,6 +2276,10 @@ export function App() {
               </span>
             </button>
           )}
+          <UpdaterStatusModal
+            isAuthenticated={isTauriAuthenticated && isRuntimeSessionAuthenticated}
+            sessionViewGenerationRef={sessionViewGenerationRef}
+          />
         </div>
 
         <div className="h wrap" style={{ gap: 6 }}>

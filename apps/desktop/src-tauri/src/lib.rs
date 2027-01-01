@@ -3,6 +3,7 @@ pub mod ipc_gateway;
 pub mod plane1_runtime;
 pub mod runtime_hygiene;
 pub mod security;
+pub mod updater;
 
 use auth_state::{
     compute_issuer_fingerprint, validate_issuer_fingerprint, AutoAuthEligibility,
@@ -31,6 +32,12 @@ use security::{
     inspect_capabilities_manifest, reopen_and_verify_artifact_in_dir,
     save_verified_artifact_in_dir, validate_caller_context_for_command, CapabilityAuditReport,
     SavedArtifactReceipt, SecurityError, VerifiedReopenReceipt,
+};
+use updater::{
+    default_relaunch_macos_app, prompt_native_os_update_confirmation,
+    resolve_app_bundle_from_exe_path, verify_candidate_app_codesign, UpdaterAction,
+    UpdaterInstallHooks, UpdaterManager, UpdaterStatusSnapshot, DEFAULT_MAX_UNCOMPRESSED_BYTES,
+    MAX_ARTIFACT_BYTES,
 };
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
@@ -192,6 +199,7 @@ pub struct DesktopSessionCoordinator {
     sse_registry: Arc<SseStreamRegistry>,
     fetch_registry: Arc<InFlightFetchRegistry>,
     quick_draft_store: Arc<QuickDraftStore>,
+    updater: Arc<UpdaterManager>,
     session: Mutex<HostSessionSnapshot>,
     sign_in_gate: Mutex<()>,
     exit_persistence_gate: Mutex<()>,
@@ -235,6 +243,7 @@ impl DesktopSessionCoordinator {
             sse_registry,
             fetch_registry,
             quick_draft_store: Arc::new(QuickDraftStore::new()),
+            updater: Arc::new(UpdaterManager::from_compile_time_env()),
             session: Mutex::new(HostSessionSnapshot {
                 active_issuer_fingerprint: None,
                 session_generation: 0,
@@ -274,6 +283,7 @@ impl DesktopSessionCoordinator {
             sse_registry,
             fetch_registry,
             quick_draft_store,
+            updater: Arc::new(UpdaterManager::from_compile_time_env()),
             session: Mutex::new(HostSessionSnapshot::default()),
             sign_in_gate: Mutex::new(()),
             exit_persistence_gate: Mutex::new(()),
@@ -467,6 +477,10 @@ impl DesktopSessionCoordinator {
 
     pub fn runtime(&self) -> &Arc<Plane1RuntimeManager> {
         &self.runtime
+    }
+
+    pub fn updater(&self) -> &Arc<UpdaterManager> {
+        &self.updater
     }
 
     pub fn sse_registry(&self) -> &Arc<SseStreamRegistry> {
@@ -1860,10 +1874,11 @@ impl DesktopSessionCoordinator {
         );
 
         // Step 3 (Bugbot #5108749376): UNCONDITIONALLY cancel ALL in-flight REST, disconnect ALL SSE,
-        // and lock runtime EVEN IF lock persistence returned a disk/IO error!
+        // clear pending updater token, and lock runtime EVEN IF lock persistence returned a disk/IO error!
         let cancelled_fetch_count = self.fetch_registry.cancel_all();
         let disconnected_sse_count = self.sse_registry.close_all_streams();
         let _ = self.sse_registry.close_stale_generation_streams(next_gen);
+        self.updater.clear_pending_token();
         self.runtime
             .lock_session_fail_closed("PENDING_REVOKE_LOCK_ACTIVE");
 
@@ -1971,7 +1986,55 @@ impl DesktopSessionCoordinator {
                 }
             }
         }
+        self.updater.clear_pending_token();
         self.runtime.lock_session_fail_closed("APP_EXITING");
+    }
+
+    /// W4 PR-b: Authenticated auto-updater state machine entry point (`GetStatus`, `Check`,
+    /// `ConfirmInstallAndRelaunch`). Strictly outside `session` lock during blocking I/O/dialog.
+    pub fn handle_updater_action(
+        &self,
+        action: UpdaterAction,
+        stale_sweep_parent: Option<&Path>,
+        exit_fn: Box<dyn Fn(i32) + '_>,
+    ) -> Result<UpdaterStatusSnapshot, SecurityError> {
+        let (_fp, session_gen) = self.require_authenticated_session()?;
+        match action {
+            // PR-B-P0-01 / PR-B-P1-03: GetStatus is strictly 100% read-only (zero filesystem sweep!)
+            UpdaterAction::GetStatus => self.updater.get_status(session_gen),
+            UpdaterAction::Check => self.updater.check_for_updates(
+                session_gen,
+                stale_sweep_parent,
+                || self.verify_session_generation_active(session_gen),
+            ),
+            UpdaterAction::ConfirmInstallAndRelaunch { pending_token } => {
+                let hooks = UpdaterInstallHooks {
+                    resolve_app_bundle: Box::new(|| {
+                        let exe = std::env::current_exe().map_err(|_| {
+                            SecurityError::new(
+                                "UPDATER_REQUIRES_APP_BUNDLE",
+                                "Unable to resolve current executable path",
+                            )
+                        })?;
+                        resolve_app_bundle_from_exe_path(&exe)
+                    }),
+                    confirm_os_dialog: Box::new(prompt_native_os_update_confirmation),
+                    verify_session_active: Box::new(move || {
+                        self.verify_session_generation_active(session_gen)
+                    }),
+                    verify_codesign: Box::new(verify_candidate_app_codesign),
+                    #[cfg(test)]
+                    atomic_swap_override: None,
+                    on_prepare_exit: Box::new(|| self.handle_app_exit()),
+                    relaunch_app: Box::new(default_relaunch_macos_app),
+                    exit_process: exit_fn,
+                    max_artifact_bytes: MAX_ARTIFACT_BYTES,
+                    max_uncompressed_bytes: DEFAULT_MAX_UNCOMPRESSED_BYTES,
+                };
+                self.updater
+                    .confirm_install_and_relaunch(session_gen, &pending_token, hooks)
+            }
+        }
     }
 }
 
@@ -2430,6 +2493,41 @@ async fn desktop_runtime_hygiene(
     })?
 }
 
+/// W4 PR-b Verified Auto-Updater IPC (`main` window ONLY · 11+2 matrix):
+/// - Fail-Closed default-off when release pubkey / manifest URL are unconfigured at compile time.
+/// - Requires authenticated unlocked session (`UNAUTHENTICATED` / `SESSION_REVOKED_OR_LOCKED`).
+/// - Executes ALL blocking dialog / NSURLSession / ZIP / ditto / codesign / swap / exit strictly
+///   inside `spawn_blocking` (never blocks Tauri main thread).
+#[tauri::command(rename_all = "snake_case")]
+async fn desktop_updater_action(
+    app: AppHandle,
+    window: WebviewWindow,
+    coordinator: State<'_, Arc<DesktopSessionCoordinator>>,
+    request: UpdaterAction,
+) -> Result<UpdaterStatusSnapshot, SecurityError> {
+    verify_caller_context_for_command(&window, "desktop_updater_action")?;
+    let coord = Arc::clone(coordinator.inner());
+    let app_for_exit = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let stale_parent = std::env::current_exe()
+            .ok()
+            .and_then(|exe| resolve_app_bundle_from_exe_path(&exe).ok())
+            .and_then(|bundle| bundle.parent().map(Path::to_path_buf));
+        coord.handle_updater_action(
+            request,
+            stale_parent.as_deref(),
+            Box::new(move |code| app_for_exit.exit(code)),
+        )
+    })
+    .await
+    .map_err(|_| {
+        SecurityError::new(
+            "UPDATER_TASK_JOIN_ERROR",
+            "Failed to join desktop_updater_action task",
+        )
+    })?
+}
+
 /// Rust-native authentication & revoke sheet IPC (`main` window only · P0-01/P0-02):
 /// Uses the single shared `DesktopSessionCoordinator` (zero per-call ephemeral store);
 /// `mode = "revoke"` drives ordered validate -> freeze -> persist lock -> cancel REST/SSE -> wipe creds.
@@ -2510,6 +2608,17 @@ pub fn run() {
                 )),
             };
             coordinator.start_idle_watchdog(Duration::from_secs(30));
+            // W4 PR-b (`PR-B-P0-01` + `PR-B-P1-03`): ONLY sweep app-owned `.opcorbit-desktop-updater-ws`
+            // when configured AND non-blocking cross-process flock succeeds; ZERO fs touch when unconfigured!
+            if coordinator.updater().is_configured() {
+                if let Ok(exe) = std::env::current_exe() {
+                    if let Ok(bundle) = resolve_app_bundle_from_exe_path(&exe) {
+                        if let Some(parent) = bundle.parent() {
+                            let _ = coordinator.updater().sweep_stale_staging_if_idle(parent);
+                        }
+                    }
+                }
+            }
             app.manage(coordinator);
 
             // Optional static view selection for deterministic F04/F05/cockpit local verification.
@@ -2529,7 +2638,7 @@ pub fn run() {
             }
             Ok(())
         })
-        // Strictly minimal F05/ADR-5 2D-gated command set (EXACT 10 main + 2 quick-capture = 12 commands):
+        // Strictly minimal F05/ADR-5 2D-gated command set (EXACT 11 main + 2 quick-capture = 13 commands):
         // NO legacy get_plane1_bootstrap, NO arbitrary shell, NO unrestricted fs plugins.
         .invoke_handler(tauri::generate_handler![
             save_verified_artifact,
@@ -2542,6 +2651,7 @@ pub fn run() {
             confirm_human_action,
             open_native_auth_sheet,
             desktop_runtime_hygiene,
+            desktop_updater_action,
             submit_quick_draft,
             hide_quick_capture
         ])
@@ -2619,13 +2729,14 @@ mod tests {
                 "confirm_human_action",
                 "open_native_auth_sheet",
                 "desktop_runtime_hygiene",
+                "desktop_updater_action",
             ]
         );
         assert_eq!(
             QUICK_CAPTURE_WINDOW_ALLOWED_COMMANDS,
             &["submit_quick_draft", "hide_quick_capture"]
         );
-        assert_eq!(ALLOWED_COMMANDS.len(), 12);
+        assert_eq!(ALLOWED_COMMANDS.len(), 13);
 
         for cmd in ALLOWED_COMMANDS {
             assert!(validate_command_allowed(cmd).is_ok());
@@ -8277,5 +8388,143 @@ while :; do /bin/sleep 0.05; done
 
         stop_srv.store(true, Ordering::SeqCst);
         srv.join().expect("join srv");
+    }
+
+    #[test]
+    fn test_e_w4b_01_and_e_w4b_06_coordinator_updater_auth_gate_unconfigured_and_revoke_clearing() {
+        let tmp = TempDir::new().expect("tempdir");
+        let coord = DesktopSessionCoordinator::new(tmp.path().join("auth-w4b"));
+
+        // 1. Unauthenticated session MUST reject updater actions fail-closed (`UNAUTHENTICATED`)
+        assert_eq!(
+            coord
+                .handle_updater_action(UpdaterAction::GetStatus, None, Box::new(|_| {}))
+                .unwrap_err()
+                .code,
+            "UNAUTHENTICATED"
+        );
+        assert_eq!(
+            coord
+                .handle_updater_action(UpdaterAction::Check, None, Box::new(|_| {}))
+                .unwrap_err()
+                .code,
+            "UNAUTHENTICATED"
+        );
+        assert_eq!(
+            coord
+                .handle_updater_action(
+                    UpdaterAction::ConfirmInstallAndRelaunch {
+                        pending_token: "upd_tok_none".to_string(),
+                    },
+                    None,
+                    Box::new(|_| {}),
+                )
+                .unwrap_err()
+                .code,
+            "UNAUTHENTICATED"
+        );
+
+        // 2. Authenticate session against a live loopback health stub
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind health");
+        let port = listener.local_addr().unwrap().port();
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let stop_c = Arc::clone(&stop_flag);
+        listener.set_nonblocking(true).unwrap();
+        let srv = thread::spawn(move || {
+            while !stop_c.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = read_http_request_head(&mut stream);
+                        let body = r#"{"ok":true,"status":"ok","executionMode":"byos_internal_self_use"}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        write_http_and_close(&mut stream, resp.as_bytes());
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let fp = compute_issuer_fingerprint("http://127.0.0.1:3000", "w4b-coord");
+        let external_url = format!("http://127.0.0.1:{}", port);
+        coord
+            .runtime()
+            .ensure_external_started(&external_url, "p1tok_w4b_test_0123456789", None)
+            .expect("attach external");
+        coord
+            .complete_native_sign_in(
+                PartitionedCredentialBundle {
+                    issuer_fingerprint: fp.clone(),
+                    tenant_id: "tenant_w4b".to_string(),
+                    actor_id: "actor_w4b".to_string(),
+                    principal_summary: "owner@local".to_string(),
+                    bearer_assertion: "bearer_w4b_coord".to_string(),
+                    policy_epoch: 1,
+                    control_epoch: 1,
+                },
+                &tmp.path().join("plane1-w4b"),
+            )
+            .expect("sign in");
+
+        // 3. Default unconfigured build: Check & GetStatus return UPDATER_NOT_CONFIGURED (update_available=false);
+        //    ConfirmInstallAndRelaunch hard-rejects UPDATER_NOT_CONFIGURED!
+        let st = coord
+            .handle_updater_action(UpdaterAction::GetStatus, None, Box::new(|_| {}))
+            .expect("get_status");
+        assert!(!st.configured);
+        assert!(!st.update_available);
+        assert_eq!(st.reason_code.as_deref(), Some("UPDATER_NOT_CONFIGURED"));
+
+        let ck = coord
+            .handle_updater_action(UpdaterAction::Check, None, Box::new(|_| {}))
+            .expect("check");
+        assert!(!ck.configured);
+        assert!(!ck.update_available);
+        assert_eq!(ck.reason_code.as_deref(), Some("UPDATER_NOT_CONFIGURED"));
+
+        let inst_err = coord
+            .handle_updater_action(
+                UpdaterAction::ConfirmInstallAndRelaunch {
+                    pending_token: "upd_tok_any".to_string(),
+                },
+                None,
+                Box::new(|_| {}),
+            )
+            .unwrap_err();
+        assert_eq!(inst_err.code, "UPDATER_NOT_CONFIGURED");
+
+        // 4. Native revoke locks coordinator -> ALL updater actions hard-reject SESSION_REVOKED_OR_LOCKED!
+        let revoke_req = NativeAuthSheetRequest {
+            mode: Some("revoke".to_string()),
+            issuer_fingerprint: fp,
+            tenant_id: Some("tenant_w4b".to_string()),
+            actor_id: Some("actor_w4b".to_string()),
+            target_control_epoch: Some(2),
+            reason_code: Some("w4b_revoke_test".to_string()),
+        };
+        coord.execute_native_revoke(&revoke_req).expect("revoke");
+        assert_eq!(
+            coord
+                .handle_updater_action(UpdaterAction::GetStatus, None, Box::new(|_| {}))
+                .unwrap_err()
+                .code,
+            "SESSION_REVOKED_OR_LOCKED"
+        );
+        assert_eq!(
+            coord
+                .handle_updater_action(UpdaterAction::Check, None, Box::new(|_| {}))
+                .unwrap_err()
+                .code,
+            "SESSION_REVOKED_OR_LOCKED"
+        );
+
+        stop_flag.store(true, Ordering::SeqCst);
+        let _ = srv.join();
     }
 }

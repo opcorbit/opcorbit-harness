@@ -4,6 +4,7 @@ import {
   computeSha256Hex,
   confirmHumanAction,
   desktopRuntimeHygiene,
+  desktopUpdaterAction,
   getDesktopSessionState,
   inspectCapabilities,
   isTauriRuntime,
@@ -19,6 +20,7 @@ import {
   type HumanConfirmTicketReceipt,
   type RuntimeHygieneSnapshot,
   type SanitizedSessionView,
+  type UpdaterStatusSnapshot,
 } from './tauriBridge';
 
 type MockInvokeFn = (
@@ -434,6 +436,7 @@ describe('Native Tauri 2 __TAURI_INTERNALS__ WebView bridge & fail-closed gate t
         'confirm_human_action',
         'open_native_auth_sheet',
         'desktop_runtime_hygiene',
+        'desktop_updater_action',
       ],
       blocked_capabilities: [],
       sandbox_exports_dir: '/sandbox/exports',
@@ -543,6 +546,26 @@ describe('Native Tauri 2 __TAURI_INTERNALS__ WebView bridge & fail-closed gate t
           refreshed_session_view: null,
         } satisfies RuntimeHygieneSnapshot;
       }
+      if (cmd === 'desktop_updater_action') {
+        const req = args?.request as { action?: string };
+        if (req?.action === 'confirm_install_and_relaunch') {
+          throw {
+            code: 'UPDATER_NOT_CONFIGURED',
+            message: '未配置发布公钥（Fail-Closed 默认关闭）',
+          };
+        }
+        return {
+          configured: false,
+          state: 'not_configured',
+          current_version: '0.1.0',
+          update_available: false,
+          reason_code: 'UPDATER_NOT_CONFIGURED',
+          message: '未配置发布公钥（Fail-Closed 默认关闭）',
+          pending_update: null,
+          checked_at_ms: null,
+          cleaned_stale_staging_dirs: 0,
+        } satisfies UpdaterStatusSnapshot;
+      }
       throw new Error(`Unexpected command ${cmd}`);
     });
     restoreWindow = mock.restore;
@@ -550,9 +573,21 @@ describe('Native Tauri 2 __TAURI_INTERNALS__ WebView bridge & fail-closed gate t
     const inspected = await inspectCapabilities();
     expect(inspected.caller_window).toBe('main');
     expect(inspected.caller_origin).toBe('tauri://localhost/');
-    expect(inspected.allowed_commands).toHaveLength(10);
+    expect(inspected.allowed_commands).toHaveLength(11);
     expect(inspected.allowed_commands).toContain('desktop_runtime_hygiene');
+    expect(inspected.allowed_commands).toContain('desktop_updater_action');
     expect(inspected.allowed_commands).not.toContain('get_plane1_bootstrap');
+
+    const updaterStatus = await desktopUpdaterAction({ action: 'get_status' });
+    expect(updaterStatus.configured).toBe(false);
+    expect(updaterStatus.update_available).toBe(false);
+    expect(updaterStatus.reason_code).toBe('UPDATER_NOT_CONFIGURED');
+    await expect(
+      desktopUpdaterAction({
+        action: 'confirm_install_and_relaunch',
+        pending_token: 'upd_tok_fake',
+      }),
+    ).rejects.toMatchObject({ code: 'UPDATER_NOT_CONFIGURED' });
 
     const hygieneSnap = await desktopRuntimeHygiene({ action: 'inspect' });
     expect(hygieneSnap.accept_first_mouse_enabled).toBe(true);
