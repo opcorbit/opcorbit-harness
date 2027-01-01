@@ -1,6 +1,7 @@
-import { spawnSync } from 'node:child_process';
+import { spawnSync, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import { Duplex } from 'node:stream';
 import { z } from 'zod';
 import {
   OsSandboxProfileSchema,
@@ -36,6 +37,91 @@ export interface LinuxSandboxRunnerOptions {
   maxPids?: number;
   lowPrivUid?: number;
   lowPrivGid?: number;
+}
+
+type Delegation = { directory: string; group: string } | null;
+const unsupported = (message: string) => new SandboxUnsupportedError('linux', message);
+const read = (file: string) => fs.readFileSync(file, 'utf8').trimEnd();
+const membership = (text: string) => text.split('\n').find(line => line.startsWith('0::'))?.slice(3);
+
+function writable(directory: string) {
+  try {
+    fs.accessSync(directory, fs.constants.W_OK | fs.constants.X_OK);
+    return true;
+  } catch (error) {
+    if (['EACCES', 'EROFS'].includes((error as NodeJS.ErrnoException).code ?? '')) return false;
+    throw error;
+  }
+}
+
+// A service may live in a populated child of its delegated subtree. Check its ancestors
+// up to the mount root. Never change the parent's controllers or move the host.
+export function linuxDelegation(uid: number, cgroups: string, mounts: string,
+  canWrite = writable, controllers = (dir: string) => read(path.join(dir, 'cgroup.subtree_control')),
+): Delegation {
+  const current = membership(cgroups);
+  let required = uid === 0;
+  const decode = (s: string) => s.replace(/\\([0-7]{3})/g, (_, octal) => String.fromCharCode(parseInt(octal, 8)));
+  for (const line of mounts.split('\n').filter(line => line.includes(' - cgroup2 '))) {
+    const fields = line.split(' ');
+    const root = decode(fields[3]!);
+    const mount = decode(fields[4]!);
+    if (!current?.startsWith('/') || path.normalize(current) !== current) throw unsupported('Invalid cgroup membership');
+    const relative = path.relative(root, current);
+    if (relative.startsWith('..')) continue;
+    let directory = path.join(mount, relative);
+    for (;;) {
+      if (canWrite(directory)) {
+        required = true;
+        const enabled = controllers(directory).split(/\s+/);
+        if (enabled.includes('memory') && enabled.includes('pids')) {
+          return { directory, group: path.join(root, path.relative(mount, directory)) };
+        }
+      }
+      if (directory === mount) break;
+      directory = path.dirname(directory);
+    }
+  }
+  if (required) throw unsupported('No usable cgroup v2 delegation with memory and pids');
+  return null;
+}
+
+export async function waitForLinuxCgroupReady(child: ChildProcess, deadline: number, signal?: AbortSignal) {
+  const gate = child.stdio.at(6);
+  if (!(gate instanceof Duplex)) throw unsupported('Missing cgroup gate');
+  const missing = () => unsupported('Missing cgroup ready byte');
+  const timeout = () => new Error('Controlled tool timeout');
+  const check = () => {
+    signal?.throwIfAborted();
+    if (gate.destroyed || gate.readableEnded || child.exitCode !== null || child.signalCode !== null) throw missing();
+    if (performance.now() >= deadline) throw timeout();
+  };
+
+  check();
+  let cleanup: (() => void) | undefined;
+  const ready = await new Promise<Buffer>((resolve, reject) => {
+    const onExit = () => reject(missing());
+    const onAbort = () => reject(signal?.reason);
+    const timer = setTimeout(() => reject(timeout()), deadline - performance.now());
+    cleanup = () => {
+      clearTimeout(timer);
+      child.off('exit', onExit);
+      gate.off('end', onExit);
+      gate.off('close', onExit);
+      gate.off('error', reject);
+      gate.off('data', resolve);
+      signal?.removeEventListener('abort', onAbort);
+    };
+    child.once('exit', onExit);
+    gate.once('end', onExit);
+    gate.once('close', onExit);
+    gate.once('error', reject);
+    signal?.addEventListener('abort', onAbort, { once: true });
+    gate.once('data', resolve);
+  }).finally(() => cleanup?.());
+  check();
+  if (!ready.equals(Buffer.from('R'))) throw unsupported('Invalid cgroup ready byte');
+  return gate;
 }
 
 const DenyProbeSchema = z.object({
@@ -147,12 +233,7 @@ export type LinuxUnprivilegedSandboxLiveEvidence = z.infer<
   typeof LinuxUnprivilegedSandboxLiveEvidenceSchema
 >;
 
-function buildLinuxSeccompCommonPreambleC(arch: SupportedLinuxArch, extraHeaders = ''): string {
-  const auditArch = arch === 'aarch64' ? 'AUDIT_ARCH_AARCH64' : 'AUDIT_ARCH_X86_64';
-  const x86LegacyForkRules =
-    arch === 'x86_64'
-      ? `    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_fork, 19, 0),\n    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_vfork, 18, 0),\n`
-      : '';
+function linuxHeaders(extraHeaders: string): string {
   return `#define _GNU_SOURCE
 #include <arpa/inet.h>
 ${extraHeaders}#include <errno.h>
@@ -177,6 +258,16 @@ ${extraHeaders}#include <errno.h>
 #include <sys/utsname.h>
 #include <sys/wait.h>
 #include <unistd.h>
+`;
+}
+
+function buildLinuxSeccompCommonPreambleC(arch: SupportedLinuxArch, extraHeaders = ''): string {
+  const auditArch = arch === 'aarch64' ? 'AUDIT_ARCH_AARCH64' : 'AUDIT_ARCH_X86_64';
+  const x86LegacyForkRules =
+    arch === 'x86_64'
+      ? `    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_fork, 19, 0),\n    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_vfork, 18, 0),\n`
+      : '';
+  return `${linuxHeaders(extraHeaders)}
 
 static const char *errno_name(int e) {
   switch (e) {
@@ -471,14 +562,7 @@ int main(int argc, char **argv) {
 `;
 }
 
-/**
- * Generates the unprivileged Linux Landlock ABI >= 3 (`LANDLOCK_ACCESS_FS_TRUNCATE`) + `seccomp-bpf`
- * C probe source (zero `setuid`, zero `cgroup`, zero `/etc/shadow`, zero `dlopen`, zero `__NR_open`).
- */
-export function buildUnprivilegedLinuxSeccompCSource(
-  arch: SupportedLinuxArch = 'x86_64',
-): string {
-  const landlockHeader = `#if defined(__has_include)
+const landlockHeader = `#if defined(__has_include)
 #  if __has_include(<linux/landlock.h>)
 #    include <linux/landlock.h>
 #    define OPCORBIT_HAVE_LANDLOCK_H 1
@@ -491,10 +575,27 @@ export function buildUnprivilegedLinuxSeccompCSource(
 #  define LANDLOCK_ACCESS_FS_TRUNCATE (1ULL << 14)
 #endif
 `;
-  return `${buildLinuxSeccompCommonPreambleC(arch, landlockHeader)}
+
+const landlockInstaller = `
+#if defined(OPCORBIT_HAVE_LANDLOCK_H) && defined(__NR_landlock_create_ruleset) && defined(__NR_landlock_add_rule) && defined(__NR_landlock_restrict_self)
+static const uint64_t landlock_handled =
+    LANDLOCK_ACCESS_FS_EXECUTE | LANDLOCK_ACCESS_FS_WRITE_FILE | LANDLOCK_ACCESS_FS_READ_FILE |
+    LANDLOCK_ACCESS_FS_READ_DIR | LANDLOCK_ACCESS_FS_REMOVE_DIR | LANDLOCK_ACCESS_FS_REMOVE_FILE |
+    LANDLOCK_ACCESS_FS_MAKE_CHAR | LANDLOCK_ACCESS_FS_MAKE_DIR | LANDLOCK_ACCESS_FS_MAKE_REG |
+    LANDLOCK_ACCESS_FS_MAKE_SOCK | LANDLOCK_ACCESS_FS_MAKE_FIFO | LANDLOCK_ACCESS_FS_MAKE_BLOCK |
+    LANDLOCK_ACCESS_FS_MAKE_SYM | LANDLOCK_ACCESS_FS_TRUNCATE;
+static const uint64_t landlock_allowed =
+    LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_WRITE_FILE | LANDLOCK_ACCESS_FS_READ_DIR |
+    LANDLOCK_ACCESS_FS_MAKE_REG | LANDLOCK_ACCESS_FS_REMOVE_FILE | LANDLOCK_ACCESS_FS_TRUNCATE;
+
+static long landlock_abi(void) {
+  return syscall(__NR_landlock_create_ruleset, NULL, 0, LANDLOCK_CREATE_RULESET_VERSION);
+}
+#endif
+
 static int install_landlock_unprivileged(int excl_dir_fd, int *abi_out) {
 #if defined(OPCORBIT_HAVE_LANDLOCK_H) && defined(__NR_landlock_create_ruleset) && defined(__NR_landlock_add_rule) && defined(__NR_landlock_restrict_self)
-  long abi = syscall(__NR_landlock_create_ruleset, NULL, 0, LANDLOCK_CREATE_RULESET_VERSION);
+  long abi = landlock_abi();
   if (abi < 3) {
     fprintf(stderr, "FAIL-CLOSED: Landlock ABI >= 3 required for TRUNCATE (got %ld, errno=%d)\\n", abi, errno);
     return -10;
@@ -502,19 +603,12 @@ static int install_landlock_unprivileged(int excl_dir_fd, int *abi_out) {
   *abi_out = (int)abi;
   struct landlock_ruleset_attr attr;
   memset(&attr, 0, sizeof(attr));
-  attr.handled_access_fs =
-    LANDLOCK_ACCESS_FS_EXECUTE | LANDLOCK_ACCESS_FS_WRITE_FILE | LANDLOCK_ACCESS_FS_READ_FILE |
-    LANDLOCK_ACCESS_FS_READ_DIR | LANDLOCK_ACCESS_FS_REMOVE_DIR | LANDLOCK_ACCESS_FS_REMOVE_FILE |
-    LANDLOCK_ACCESS_FS_MAKE_CHAR | LANDLOCK_ACCESS_FS_MAKE_DIR | LANDLOCK_ACCESS_FS_MAKE_REG |
-    LANDLOCK_ACCESS_FS_MAKE_SOCK | LANDLOCK_ACCESS_FS_MAKE_FIFO | LANDLOCK_ACCESS_FS_MAKE_BLOCK |
-    LANDLOCK_ACCESS_FS_MAKE_SYM | LANDLOCK_ACCESS_FS_TRUNCATE;
+  attr.handled_access_fs = landlock_handled;
   int rfd = (int)syscall(__NR_landlock_create_ruleset, &attr, sizeof(attr), 0);
   if (rfd < 0) return -11;
   struct landlock_path_beneath_attr pb;
   memset(&pb, 0, sizeof(pb));
-  pb.allowed_access =
-    LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_WRITE_FILE | LANDLOCK_ACCESS_FS_READ_DIR |
-    LANDLOCK_ACCESS_FS_MAKE_REG | LANDLOCK_ACCESS_FS_REMOVE_FILE | LANDLOCK_ACCESS_FS_TRUNCATE;
+  pb.allowed_access = landlock_allowed;
   pb.parent_fd = excl_dir_fd;
   if (syscall(__NR_landlock_add_rule, rfd, LANDLOCK_RULE_PATH_BENEATH, &pb, 0) != 0) { close(rfd); return -12; }
   if (syscall(__NR_landlock_restrict_self, rfd, 0) != 0) { close(rfd); return -13; }
@@ -526,6 +620,20 @@ static int install_landlock_unprivileged(int excl_dir_fd, int *abi_out) {
   return -10;
 #endif
 }
+`;
+
+export function linuxLandlockPreamble() {
+  return linuxHeaders(landlockHeader) + landlockInstaller;
+}
+
+/**
+ * Generates the unprivileged Linux Landlock ABI >= 3 (`LANDLOCK_ACCESS_FS_TRUNCATE`) + `seccomp-bpf`
+ * C probe source (zero `setuid`, zero `cgroup`, zero `/etc/shadow`, zero `dlopen`, zero `__NR_open`).
+ */
+export function buildUnprivilegedLinuxSeccompCSource(
+  arch: SupportedLinuxArch = 'x86_64',
+): string {
+  return `${buildLinuxSeccompCommonPreambleC(arch, landlockHeader)}${landlockInstaller}
 
 int main(int argc, char **argv) {
   if (argc < 5) {

@@ -16,7 +16,8 @@ import {
   readExactPartitionBucketSync,
   type ControlEpochMemoryView,
 } from '@/control-plane/epoch-memory';
-import { controlledToolSource, prepareControlledTool } from './controlled-tool';
+import { claimControlledTicket, controlledToolSource, prepareControlledTool } from './controlled-tool';
+import { linuxControlledTool } from './os-runners/linux-controlled-tool';
 import {
   EXECUTOR_IPC_VERSION,
   ExecutorRunRequestFrameSchema,
@@ -107,6 +108,7 @@ export interface RunInOsSandboxResult {
   resultFrame: ExecutorRunResultFrame;
   taskOutput: unknown;
   sandboxProfile: OsSandboxProfile;
+  sandboxProfileDigest?: string;
   exclusiveTmpDir: string;
   tmpDirCleaned: boolean;
   exitCode: number | null;
@@ -452,7 +454,7 @@ function buildSanitizedChildEnv(
 
 function isControlledTask(task: object, platform: string) {
   const kind = !types.isProxy(task) && Object.getOwnPropertyDescriptor(task, 'kind')?.value;
-  if (kind === 'controlled_tool' && platform === 'darwin') return true;
+  if (kind === 'controlled_tool' && (platform === 'darwin' || platform === 'linux')) return true;
   if (!['echo', 'write_tmp_verify', 'escape_probe', 'sleep_until_revoked'].includes(kind)) {
     throw new SandboxUnsupportedError(platform, 'Unsupported sandbox task');
   }
@@ -514,39 +516,41 @@ export async function runInOsSandbox(
     hostLaunchDir = path.resolve(fs.mkdtempSync(path.join(baseTmpDir, 'opcorbit-launch-')));
     fs.chmodSync(hostLaunchDir, 0o700);
     const childScriptPath = path.join(hostLaunchDir, 'worker.mjs');
-    const source = controlled ? controlledToolSource : buildSandboxedChildRunnerSource();
-    fs.writeFileSync(childScriptPath, source, { mode: 0o444, flag: 'wx' });
-
-    const sandboxSpec = buildSandboxProfileSpec({
-      platform: process.platform,
-      exclusiveTmpDir,
-      lowPrivOsUser: options.lowPrivOsUser,
-      readableEntryPaths: [childScriptPath],
-      extraDeniedReadPaths: options.extraDeniedReadPaths,
-      homeDir,
-    });
-    const launch = { options, exclusiveTmpDir, hostLaunchDir, timeoutMs };
-    if (sandboxSpec.platform === 'linux') {
-      return await runInLinuxSeccompSandbox({ ...launch, sandboxSpec });
-    }
-    if (sandboxSpec.platform === 'win32') {
-      return await runInWindowsAppContainerSandbox({ ...launch, sandboxSpec });
-    }
-
     const seatbeltProfilePath = path.join(hostLaunchDir, 'seatbelt.sb');
-    fs.writeFileSync(seatbeltProfilePath, sandboxSpec.seatbeltProfileText, { mode: 0o400, flag: 'wx' });
-    if (controlled) assert(authorization?.tickets instanceof TicketEgressGuard);
-    const tool = controlled && prepareControlledTool(options, sandboxSpec.profile, timeoutMs);
-    const request = tool ? null : legacyStart(options, sandboxSpec.profile, timeoutMs);
+    if (controlled) assert(authorization?.tickets instanceof TicketEgressGuard, 'Missing or reused ticket');
+    const linuxRequest = controlled && process.platform === 'linux'
+      ? linuxControlledTool.authorize(options, timeoutMs) : undefined;
+    let darwin;
+    if (!linuxRequest) {
+      const source = controlled ? controlledToolSource : buildSandboxedChildRunnerSource();
+      fs.writeFileSync(childScriptPath, source, { mode: 0o444, flag: 'wx' });
+      const spec = buildSandboxProfileSpec({
+        platform: process.platform,
+        exclusiveTmpDir,
+        lowPrivOsUser: options.lowPrivOsUser,
+        readableEntryPaths: [childScriptPath],
+        extraDeniedReadPaths: options.extraDeniedReadPaths,
+        homeDir,
+      });
+      const launch = { options, exclusiveTmpDir, hostLaunchDir, timeoutMs };
+      if (spec.platform === 'linux') return await runInLinuxSeccompSandbox({ ...launch, sandboxSpec: spec });
+      if (spec.platform === 'win32') return await runInWindowsAppContainerSandbox({ ...launch, sandboxSpec: spec });
+      darwin = spec;
+      fs.writeFileSync(seatbeltProfilePath, darwin.seatbeltProfileText, { mode: 0o400, flag: 'wx' });
+    }
 
+    const darwinTool = controlled && darwin ? prepareControlledTool(options, darwin.profile, timeoutMs) : undefined;
+    const permit = linuxRequest ?? darwinTool;
     let check: (() => void) | undefined;
-    if (tool) {
+    if (permit) {
       assert(authorization?.memory?.buffer instanceof SharedArrayBuffer);
       const { buffer, bucketCount } = authorization.memory;
       assert(Number.isSafeInteger(bucketCount) && bucketCount >= 16);
       const memory = attachControlEpochMemory(buffer, bucketCount);
-      const profileDigest = sha256HexUtf8(fs.readFileSync(seatbeltProfilePath, 'utf8'));
-      assert(profileDigest === sandboxSpec.profile.seatbeltProfileDigest);
+      if (darwin) {
+        const profileDigest = sha256HexUtf8(fs.readFileSync(seatbeltProfilePath, 'utf8'));
+        assert(profileDigest === darwin.profile.seatbeltProfileDigest);
+      }
 
       // Freeze both public epochs. A higher watermark on one partition can mask a revoke on the other.
       const { opportunityId, expectedTenantEpoch, expectedOpportunityEpoch } = authorization;
@@ -574,7 +578,7 @@ export async function runInOsSandbox(
         if (opportunity) {
           assertExactPartitionNotRevokedSync(memory, opportunity.partition, opportunity.bucket);
         }
-        tool.check();
+        permit.check();
       };
 
       // Sample first so a concurrent bump cannot hide an inflated baseline.
@@ -589,27 +593,37 @@ export async function runInOsSandbox(
     }
 
     // P1-1: Resolve low-privilege OS user honestly and apply uid/gid drop ONLY when host supports it
-    const { canDropPrivilege, targetUid, targetGid, hostUid } =
-      resolveLowPrivUserPlan(options.lowPrivOsUser);
-    const dropRequired =
+    const requestedOsUser = linuxRequest && process.getuid?.() === 0
+      ? options.lowPrivOsUser ?? process.env.OPCORBIT_SANDBOX_OS_USER ?? 'nobody'
+      : options.lowPrivOsUser;
+    const { canDropPrivilege, targetUid, targetGid, hostUid, lowPrivOsUser } = resolveLowPrivUserPlan(requestedOsUser);
+    const dropRequired = (linuxRequest && hostUid === 0) ||
       options.requireLowPrivUser === true || process.env.OPCORBIT_REQUIRE_SANDBOX_PRIV_DROP === '1';
-    if (tool && dropRequired && !canDropPrivilege) {
-      throw new SandboxUnsupportedError('darwin', 'Sandbox privilege drop required');
+    if (permit && dropRequired && !canDropPrivilege) {
+      throw new SandboxUnsupportedError(process.platform, 'Sandbox privilege drop required');
     }
+    check?.();
+    const linux = linuxRequest && await linuxControlledTool.prepareLinuxLaunch(
+      hostLaunchDir, exclusiveTmpDir, lowPrivOsUser, deadline, abortSignal,
+    );
+    const tool = linux ? linuxRequest!.bind(linux) : darwinTool;
+    const sandboxProfile = linux?.profile ?? darwin!.profile;
+    const request = tool ? null : legacyStart(options, sandboxProfile, timeoutMs);
     if (canDropPrivilege) {
       fs.chownSync(exclusiveTmpDir, targetUid!, targetGid!);
       fs.chmodSync(hostLaunchDir, 0o755);
-      fs.chmodSync(seatbeltProfilePath, 0o444);
+      if (linux) fs.chownSync(linux.sentinel, targetUid!, targetGid!);
+      else fs.chmodSync(seatbeltProfilePath, 0o444);
     }
 
-    // User resolution can run id(1). Recheck immediately before launching the worker.
+    // Recheck after identity resolution and any asynchronous compilation, before spawning.
     check?.();
     const child = spawn(
-      sandboxSpec.sandboxExecPath,
-      ['-f', seatbeltProfilePath, sandboxSpec.nodeRealPath, childScriptPath],
+      linux?.binary ?? darwin!.sandboxExecPath,
+      linux?.args ?? ['-f', seatbeltProfilePath, darwin!.nodeRealPath, childScriptPath],
       {
-        stdio: Array(tool ? 6 : 5).fill('pipe'),
-        env: buildSanitizedChildEnv(exclusiveTmpDir, homeDir),
+        stdio: Array(linux?.attach ? 7 : tool ? 6 : 5).fill('pipe'),
+        env: linux?.env ?? buildSanitizedChildEnv(exclusiveTmpDir, homeDir),
         cwd: exclusiveTmpDir,
         ...(canDropPrivilege ? { uid: targetUid!, gid: targetGid! } : {}),
       },
@@ -747,6 +761,7 @@ export async function runInOsSandbox(
     let childUid = canDropPrivilege ? targetUid : hostUid;
     try {
       const output = tool ? tool.read(dataOut).catch(fail) : null;
+      if (linux?.attach) await linux.attach(child, guard);
       options.onControlReady?.(controlHandle);
       if (tool && output) {
         assert(fd5 instanceof Writable);
@@ -779,12 +794,18 @@ export async function runInOsSandbox(
       clearTimeout(killTimer);
       abortSignal?.removeEventListener('abort', onAbort);
       ipc.closeChannels();
+      try {
+        linux?.cleanup();
+      } catch (cleanupError) {
+        if (!protocolError) throw cleanupError;
+      }
     }
 
     if (protocolError) throw protocolError;
     if (tool) {
       guard();
       assert(resultFrame && finalPongReceived && child.exitCode === 0 && !child.signalCode);
+      linux?.verify();
     } else if (
       taskOutput && typeof taskOutput === 'object' &&
       'uid' in taskOutput && typeof taskOutput.uid === 'number'
@@ -818,7 +839,8 @@ export async function runInOsSandbox(
         finishedAt: new Date().toISOString(),
       },
       taskOutput: taskOutput ?? null,
-      sandboxProfile: sandboxSpec.profile,
+      sandboxProfile,
+      ...(linux && { sandboxProfileDigest: linux.digest }),
       exclusiveTmpDir,
       tmpDirCleaned: !fs.existsSync(exclusiveTmpDir),
       exitCode: child.exitCode,
@@ -1322,7 +1344,9 @@ export function buildLinuxTaskExecutionScript(params: {
   startFrameJson: string;
   taskEnvelopeJson: string;
 }): string {
-  isControlledTask(JSON.parse(params.taskEnvelopeJson).payload, 'linux');
+  if (isControlledTask(JSON.parse(params.taskEnvelopeJson).payload, 'linux')) {
+    throw new SandboxUnsupportedError('linux', 'Unsupported sandbox task');
+  }
   const auditArch =
     params.arch === 'aarch64' ? 'AUDIT_ARCH_AARCH64' : 'AUDIT_ARCH_X86_64';
   const x86LegacyForkRules =
@@ -1645,7 +1669,11 @@ export async function runInLinuxSeccompSandbox(params: {
     params;
   const arch = process.arch === 'arm64' ? 'aarch64' : 'x86_64';
 
-  isControlledTask(options.task, 'linux');
+  if (isControlledTask(options.task, 'linux')) {
+    // A failed attempt through the legacy entry also spends the one-shot dispatch permit.
+    claimControlledTicket(options);
+    throw new SandboxUnsupportedError('linux', 'Controlled tasks require async IPC');
+  }
   const startFrame = legacyStart(options, sandboxSpec.profile, timeoutMs);
 
   const childScriptPath = path.join(

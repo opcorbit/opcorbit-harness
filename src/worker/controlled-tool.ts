@@ -72,18 +72,26 @@ function plain(value: unknown, depth = 0): void {
   }
 }
 
-const dispatched = new WeakSet<object>();
 const digest = (v: unknown) => sha256Hex(canonical(v));
 const line = (v: unknown) => encodeNdjsonFrame(v, canonical);
 
+// Linux and Darwin share one dispatch permit per consumed ticket, including failed attempts.
+const dispatched = new WeakSet<object>();
+export function claimControlledTicket(options: RunInOsSandboxOptions) {
+  const task = options.task;
+  assert(!types.isProxy(task), 'Proxy tasks are not allowed');
+  const ticketId = Object.getOwnPropertyDescriptor(task, 'ticketId')?.value;
+  const ticket = options.authorization?.tickets.getTicket(ticketId);
+  assert(ticket && ticket.status === 'consumed' && !dispatched.has(ticket), 'Missing or reused ticket');
+  dispatched.add(ticket);
+  return ticket;
+}
+
 export function prepareControlledTool(options: RunInOsSandboxOptions, sandbox: OsSandboxProfile, timeoutMs: number) {
+  const ticket = claimControlledTicket(options);
   const auth = options.authorization!;
   const { tickets } = auth;
   const taskInput = options.task;
-  assert(!types.isProxy(taskInput), 'Proxy tasks are not allowed');
-  const ticket = tickets.getTicket(Object.getOwnPropertyDescriptor(taskInput, 'ticketId')?.value);
-  assert(ticket && ticket.status === 'consumed' && !dispatched.has(ticket), 'Missing or reused ticket');
-  dispatched.add(ticket);
   plain(taskInput);
   const task = Object.freeze(tools.parse(taskInput));
   const { op, args, snapshot, step, index, ticketId, callId, operationId, canonicalArgsSha256 } = task;

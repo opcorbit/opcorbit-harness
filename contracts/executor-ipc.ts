@@ -30,7 +30,7 @@ const BaseSandboxFields = {
 /**
  * G01 / P0-01 Per-Run OS Hard Sandbox Contract across darwin / linux / win32.
  */
-export const OsSandboxProfileSchema = z.discriminatedUnion('platform', [
+const PlatformSandboxProfileSchema = z.discriminatedUnion('platform', [
   z.object({
     platform: z.literal('darwin'),
     ...BaseSandboxFields,
@@ -74,6 +74,28 @@ export const OsSandboxProfileSchema = z.discriminatedUnion('platform', [
     killOnJobClose: z.literal(true),
     appContainerIsolation: z.literal(true),
   }),
+]);
+
+export const OsSandboxProfileSchema = z.union([
+  PlatformSandboxProfileSchema,
+  z.strictObject({
+    ...BaseSandboxFields,
+    platform: z.literal('linux'),
+    mechanism: z.literal('landlock_seccomp_bpf'),
+    cgroupV2Enabled: z.literal(false),
+    cgroupMaxMemoryMb: z.never().optional(),
+    allowCloneThread: z.literal(true),
+    prSetPdeathsig: z.literal(true),
+    noNewPrivs: z.literal(true),
+    landlockTruncateHandled: z.literal(true),
+    seccompInstalled: z.literal(true),
+    landlockAbi: z.number().int().min(3),
+    rlimitAsBytes: z.number().int().positive(),
+    rlimitNproc: z.number().int().positive(),
+    deniedSyscalls: z.array(z.string().min(2)).min(4).refine(
+      names => ['io_uring_setup', 'fork', 'vfork', 'execve'].every(name => names.includes(name)),
+    ),
+  }).refine(profile => !Object.hasOwn(profile, 'cgroupMaxMemoryMb')),
 ]);
 
 /**
