@@ -160,14 +160,13 @@ class Db {
   readonly tx: Tx = Object.freeze({ txId: randomUUID() });
   readonly locks = new Set<string>();
   private rank = -1;
-  lockSnapshot() {
-    const { rank, last } = this;
-    const held = new Set(this.locks);
-    return () => {
-      this.rank = rank;
-      this.last = last;
-      for (const key of this.locks) if (!held.has(key)) this.locks.delete(key);
-    };
+  private acquire(name: string) {
+    return this.client.query('SELECT pg_advisory_xact_lock(hashtextextended($1,0))', [name]);
+  }
+  async restoreLocks(from: number) {
+    // PostgreSQL releases xact locks first acquired inside an aborted subtransaction.
+    // Retain the ordering frontier and reacquire that suffix in its original lock order.
+    for (const name of [...this.locks].slice(from)) await this.acquire(name);
   }
   private last = '';
   busy = false;
@@ -189,7 +188,7 @@ class Db {
     for (const name of names) {
       if (this.locks.has(name)) continue;
       invariant(rank > this.rank || (rank === this.rank && Buffer.compare(Buffer.from(name), Buffer.from(this.last)) > 0));
-      await this.client.query('SELECT pg_advisory_xact_lock(hashtextextended($1,0))', [name]);
+      await this.acquire(name);
       this.rank = rank;
       this.last = name;
       this.locks.add(name);
@@ -210,20 +209,29 @@ class Db {
   }
 
   async policy(space: Wb30Space) {
+    requireOk(await this.checkPolicy(space, true));
+  }
+
+  // Operation lookup can reject stale grants before reserving anything. The
+  // authoritative write check still locks policy rows after the entity lock.
+  async checkPolicy(space: Wb30Space, lock: boolean): Promise<Wb30Result<void>> {
     const { actor, authority } = this.scope;
     const key = wb30SpaceKey(space);
     const args = [actor.tenantId, actor.actorId, key];
-    await this.lock('policy', [actor.actorId, key]);
-    await this.lock('project', [key]);
+    if (lock) {
+      await this.lock('policy', [actor.actorId, key]);
+      await this.lock('project', [key]);
+    }
+    const share = lock ? 'FOR SHARE' : '';
     const subjects = await this.client.query<{ policy_epoch: string }>(
       `SELECT policy_epoch FROM wb30_subject_policies
       WHERE tenant_id=$1 AND actor_id=$2 AND (space_key=$3 OR space_key IS NULL)
-      ORDER BY space_key COLLATE "C" NULLS FIRST FOR SHARE`,
+      ORDER BY space_key COLLATE "C" NULLS FIRST ${share}`,
       args,
     );
     const policies = await this.client.query<{ policy_epoch: string }>(
       `SELECT policy_epoch FROM wb30_project_policies
-      WHERE tenant_id=$1 AND space_key=$2 FOR SHARE`,
+      WHERE tenant_id=$1 AND space_key=$2 ${share}`,
       [actor.tenantId, key],
     );
     if (
@@ -231,8 +239,8 @@ class Db {
       !policies.rowCount ||
       [...subjects.rows, ...policies.rows].some((row) => epochFromSql(row.policy_epoch, 0) !== actor.policyEpoch)
     )
-      requireOk(wb30Err('FORBIDDEN', 'Current policy required.'));
-    requireOk(await authority.authorize(actor, space));
+      return wb30Err('FORBIDDEN', 'Current policy required.');
+    return authority.authorize(actor, space);
   }
 
   async finish(value: unknown) {
@@ -283,7 +291,7 @@ export async function businessEffect<T>(tx: Tx, fn: () => Promise<Wb30Result<T>>
   const db = contexts.get(tx);
   invariant(db && db === current.getStore() && db.writable && db.pending && !db.pending.final);
   const snapshot = { ...db.pending };
-  const restoreLocks = db.lockSnapshot();
+  const priorLocks = db.locks.size;
   const name = db.depth++ === 0 ? 'wb30_effect' : 'wb30_effect_' + db.depth;
   await db.client.query('SAVEPOINT ' + name);
   try {
@@ -309,7 +317,7 @@ export async function businessEffect<T>(tx: Tx, fn: () => Promise<Wb30Result<T>>
     }
     if (!result.ok) {
       await db.client.query('ROLLBACK TO SAVEPOINT ' + name);
-      restoreLocks();
+      await db.restoreLocks(priorLocks);
       db.pending = snapshot;
     }
     await db.client.query('RELEASE SAVEPOINT ' + name);

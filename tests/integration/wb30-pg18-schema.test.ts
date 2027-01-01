@@ -3,6 +3,7 @@ import * as cloud from '../../src/cloud-protocol';
 import { epochFromSql, epochToSql } from '../../packages/plane1-cockpit-runtime/src/wb30/pg/transaction.ts';
 import {
   apply,
+  assertAuditImmutable,
   authenticate,
   digest,
   high,
@@ -125,8 +126,7 @@ describe.skipIf(isTimeTravelNoPg)('live PG18', () => {
           await expect(apply(c, sql, schema), change).rejects.toMatchObject({ code: '42P07' });
         }
         await apply(c, sql, schema);
-        for (const statement of ['UPDATE wb30_audit SET control_epoch=1', 'DELETE FROM wb30_audit', 'TRUNCATE wb30_audit'])
-          await expect(c.query(statement)).rejects.toMatchObject({ code: '23514' });
+        await assertAuditImmutable(c, 'UPDATE wb30_audit SET control_epoch=1');
       } finally {
         c.release();
       }

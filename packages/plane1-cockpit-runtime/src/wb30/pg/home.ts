@@ -118,7 +118,7 @@ async function decisions(db: Db, tenant: string, id: string | null) {
   if (locked && id && op) {
     const key = op.type === 'wb30_decision' ? id : deferralId(op.actorId, id);
     await db.entity(op.type, id, key);
-    await db.policy(op.space);
+    if (!(await db.checkPolicy(op.space, true)).ok) return [];
     await db.lock('decision', [id]);
   }
   const { rows } = await db.client.query(
@@ -265,7 +265,7 @@ async function tasks(db: Db, t: string, id: string | null) {
   const lock = !!(id && op?.type === 'wb30_task' && !op.final);
   if (lock && id && op) {
     await db.entity(op.type, id);
-    await db.policy(op.space);
+    if (!(await db.checkPolicy(op.space, true)).ok) return [];
     await db.lock('task', [id]);
   }
   const { rows } = await db.client.query(
@@ -532,22 +532,25 @@ export function homeStore(scope: PgScope, thread: ThreadReadPort): HomeStorePort
           messageId: r.message_id,
           revision: r.message_revision,
         });
-        const live = await thread.getMessageByRef(scope.actor, ref);
         const createdAt = timestamp.parse(r.message_created_at);
-        if (
-          !live.ok ||
-          live.data.authorId !== r.author_id ||
-          live.data.text !== r.message_text ||
-          live.data.createdAt !== createdAt
-        )
-          return null;
+        if (r.verified) {
+          const live = await thread.getMessageByRef(scope.actor, ref);
+          if (
+            !live.ok ||
+            live.data.authorId !== r.author_id ||
+            live.data.text !== r.message_text ||
+            live.data.createdAt !== createdAt
+          )
+            return null;
+        }
         return {
           tenantId: t,
           decisionId: id,
           decisionVersion: version,
           verified: r.verified === true && !!r.verified_at && r.verification_reason === null,
-          verifiedAt: timestamp.nullable().parse(r.verified_at),
+          verifiedAt: r.verified ? timestamp.parse(r.verified_at) : null,
           verificationReason: r.verification_reason,
+          isSummaryFallback: !r.verified && r.verification_reason === 'summary_cannot_masquerade_as_original_request',
           originalSource: ref,
           authorId: r.author_id,
           createdAt,
@@ -559,7 +562,8 @@ export function homeStore(scope: PgScope, thread: ThreadReadPort): HomeStorePort
         scope.check(t);
         const { rows } = await db.client.query(
           `SELECT update_id,space_key,owner_actor_id,title,unread_by_actor_ids,updated_at
-        FROM wb30_unread_updates WHERE tenant_id=$1 AND owner_actor_id=$2 ORDER BY updated_at DESC,update_id`,
+        FROM wb30_unread_updates WHERE tenant_id=$1 AND (space_key<>'personal' OR owner_actor_id=$2)
+        ORDER BY updated_at DESC,update_id`,
           [t, scope.actor.actorId],
         );
         const items = [];

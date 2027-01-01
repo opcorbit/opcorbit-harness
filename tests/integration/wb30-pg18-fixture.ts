@@ -48,6 +48,49 @@ export function poolFor(schema: string) {
   return createAppPool({ DATABASE_URL: testUrl() }, { options: '-c search_path=' + schema });
 }
 
+// 0007 revokes writes for opcorbit_app. Other owners (including CI superusers)
+// reach the append-only trigger if the command is allowed by the ACL.
+export async function assertAuditImmutable(client: PoolClient, update: string) {
+  const privileges = async () =>
+    (
+      await client.query(`SELECT current_user AS role, current_setting('is_superuser') = 'on' AS superuser,
+        has_table_privilege('wb30_audit','UPDATE') AS update_allowed,
+        has_table_privilege('wb30_audit','DELETE') AS delete_allowed,
+        has_table_privilege('wb30_audit','TRUNCATE') AS truncate_allowed`)
+    ).rows[0];
+  const before = await privileges();
+  const mutations = [
+    [update, before.update_allowed],
+    ['DELETE FROM wb30_audit', before.delete_allowed],
+    ['TRUNCATE wb30_audit', before.truncate_allowed],
+  ] as const;
+  const size = async () => (await client.query('SELECT count(*) AS n FROM wb30_audit')).rows[0].n;
+  const original = await size();
+  assert.ok(Number(original) > 0);
+  for (const [sql, allowed] of mutations) {
+    if (before.role === 'opcorbit_app' && !before.superuser) assert.equal(allowed, false);
+    if (before.superuser) assert.equal(allowed, true);
+    await assert.rejects(client.query(sql), { code: allowed ? '23514' : '42501' });
+  }
+  if (mutations.some(([, allowed]) => !allowed)) {
+    // Exercise the trigger too, without retaining any privilege after the test.
+    await client.query('BEGIN');
+    try {
+      await client.query('GRANT UPDATE, DELETE, TRUNCATE ON wb30_audit TO CURRENT_USER');
+      for (const [sql] of mutations) {
+        await client.query('SAVEPOINT check_trigger');
+        await assert.rejects(client.query(sql), { code: '23514' });
+        await client.query('ROLLBACK TO SAVEPOINT check_trigger');
+        await client.query('RELEASE SAVEPOINT check_trigger');
+      }
+    } finally {
+      await client.query('ROLLBACK');
+    }
+    assert.deepEqual(await privileges(), before);
+  }
+  assert.equal(await size(), original);
+}
+
 export function migrations() {
   const root = fileURLToPath(new URL('../../db/migrations/', import.meta.url));
   const files = readdirSync(root)
@@ -114,7 +157,14 @@ export function issuer() {
   return { keys, tenantId: id(), deploymentId, origin, keyId: id(), projectId: id() };
 }
 
-export function identity(root = issuer(), role: Role = 'owner', epoch = high, actorId = id(), deviceId = id()) {
+export function identity(
+  root = issuer(),
+  role: Role = 'owner',
+  epoch = high,
+  actorId = id(),
+  deviceId = id(),
+  controlEpoch = epoch,
+) {
   const { tenantId, deploymentId, projectId, origin, keyId } = root;
   const issuerFingerprint = cloud.computeIssuerFingerprint(origin, deploymentId);
   const device = generateKeyPairSync('ed25519');
@@ -138,11 +188,11 @@ export function identity(root = issuer(), role: Role = 'owner', epoch = high, ac
     ...base,
     sessionId: id(),
     policyEpoch: epoch,
-    controlEpoch: epoch,
+    controlEpoch,
     issuedAt: clock.nowIso(),
     expiresAt: new Date(Date.now() + 3600_000).toISOString(),
   };
-  const local = { issuerFingerprint, deviceId, tenantId, policyEpoch: epoch, controlEpoch: epoch };
+  const local = { issuerFingerprint, deviceId, tenantId, policyEpoch: epoch, controlEpoch };
   const signed = { protocolVersion: 1, issuerFingerprint, tenantId, keyId, signatureAlg: 'Ed25519' } as const;
   const nonce = id();
   const proof = {
@@ -151,7 +201,7 @@ export function identity(root = issuer(), role: Role = 'owner', epoch = high, ac
     deviceId,
     nonce,
     observedPolicyEpoch: epoch,
-    observedControlEpoch: epoch,
+    observedControlEpoch: controlEpoch,
     derivedLocally: false,
     serverHttpStatus: 200,
     checkedAt: clock.nowIso(),
@@ -163,12 +213,12 @@ export function identity(root = issuer(), role: Role = 'owner', epoch = high, ac
     targetDeviceId: deviceId,
     reasonCode: 'emergency_revoke',
     policyEpoch: epoch,
-    controlEpoch: epoch,
+    controlEpoch,
     requireScreenClear: true,
     issuedAt: clock.nowIso(),
   } as const;
   const signature = (bytes: Buffer) => sign(null, bytes, root.keys.privateKey).toString('base64url');
-  const actor = { actorId, tenantId, role, deploymentId, bootGeneration: 1, policyEpoch: epoch, controlEpoch: epoch };
+  const actor = { actorId, tenantId, role, deploymentId, bootGeneration: 1, policyEpoch: epoch, controlEpoch };
   return {
     actor,
     origin,

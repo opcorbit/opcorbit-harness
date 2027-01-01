@@ -1,4 +1,5 @@
 import { readlinkSync, readdirSync, readFileSync } from 'node:fs';
+import type { PoolClient } from 'pg';
 import { describe, expect, it } from 'vitest';
 import { evaluateOfflineReconnectGate, evaluateRevokeBroadcast } from '../../src/cloud-protocol';
 import { ip01Transaction } from '../../packages/plane1-cockpit-runtime/src/ip01-conversations.ts';
@@ -8,6 +9,7 @@ import { wb30Err } from '../../packages/plane1-cockpit-runtime/src/wb30/core/con
 import type { Wb30TransactionContext } from '../../packages/plane1-cockpit-runtime/src/wb30/core/ports.ts';
 import { businessEffect, PgUnavailable } from '../../packages/plane1-cockpit-runtime/src/wb30/pg/transaction.ts';
 import {
+  assertAuditImmutable,
   authenticate,
   authorityFor,
   clock,
@@ -108,8 +110,12 @@ describe.skipIf(isTimeTravelNoPg)('live PG18', () => {
         await pool.query('DROP TRIGGER fail ON ' + table + '; DROP FUNCTION reject_write()');
         success(await run());
       }
-      for (const sql of ['UPDATE wb30_audit SET revision=NULL', 'DELETE FROM wb30_audit', 'TRUNCATE wb30_audit'])
-        await expect(pool.query(sql)).rejects.toMatchObject({ code: '23514' });
+      const client = await pool.connect();
+      try {
+        await assertAuditImmutable(client, 'UPDATE wb30_audit SET revision=NULL');
+      } finally {
+        client.release();
+      }
     }));
 
   it('EVAL-15 savepoint rolls back a completed inner write and cleans only nonpersistent rejected reservations', () =>
@@ -144,7 +150,19 @@ describe.skipIf(isTimeTravelNoPg)('live PG18', () => {
         code: '23001',
       });
       for (const persistRejection of [false, true]) {
-        const ports = await open(pool, p, id());
+        let backend: PoolClient;
+        const ports = await open(pool, p, id(), (db, fn) =>
+          ip01Transaction(db, (client) => {
+            backend = client;
+            return fn(client);
+          }),
+        );
+        const held = async () =>
+          (
+            await backend.query(
+              "SELECT classid,objid FROM pg_locks WHERE pid=pg_backend_pid() AND locktype='advisory' AND granted ORDER BY 1,2",
+            )
+          ).rows;
         const command = cmd(p, 'rev-1');
         const result = await executeIdempotentCommand({
           ...ports,
@@ -154,6 +172,8 @@ describe.skipIf(isTimeTravelNoPg)('live PG18', () => {
           action: 'wb30.thread.turn.create',
           payload: { conversationId: c },
           execute: async (tx) => {
+            const prior = await held();
+            let acquired: Awaited<ReturnType<typeof held>> = [];
             const result = await businessEffect(tx, async () => {
               const write = await ports.thread.append(
                 { ...command, conversationId: c, expectedRevision: 'rev-1' },
@@ -161,8 +181,11 @@ describe.skipIf(isTimeTravelNoPg)('live PG18', () => {
                 tx,
               );
               expect(write.ok).toBe(true);
+              acquired = await held();
+              expect(acquired.length).toBeGreaterThan(prior.length);
               return wb30Err('REVISION_CONFLICT', 'Late business conflict');
             });
+            expect(await held()).toEqual(acquired);
             if (result.ok) throw Error('Expected a discriminated rejection');
             return { ...result, persistRejection };
           },

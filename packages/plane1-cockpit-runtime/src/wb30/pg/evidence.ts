@@ -239,12 +239,12 @@ async function selection(
 
 async function latest(db: Db, space: Wb30Space, bot: string, c: string) {
   const { actor } = db.scope;
-  if (!(await db.scope.visible(space, actor.actorId))) return null;
+  if (!(await db.scope.authority.authorize(actor, space)).ok) return null;
   const {
     rows: [row],
   } = await db.client.query<{ context_revision: string }>(
     `SELECT context_revision FROM wb30_contexts
-    WHERE tenant_id=$1 AND actor_id=$2 AND space_kind=$3 AND space_project_id IS NOT DISTINCT FROM $4
+    WHERE tenant_id=$1 AND (space_kind='project' OR actor_id=$2) AND space_kind=$3 AND space_project_id IS NOT DISTINCT FROM $4
       AND bot_id=$5 AND conversation_id=$6 ORDER BY created_at DESC,context_revision COLLATE "C" DESC LIMIT 1`,
     [actor.tenantId, actor.actorId, space.kind, projectOf(space), bot, c],
   );
@@ -382,11 +382,12 @@ export function evidenceStore(scope: PgScope, thread: ThreadReadPort): EvidenceP
         scope.read(undefined, async (db) => {
           scope.assertActor(actor);
           const { space, botId, conversationId, contextRevision } = input;
+          if (!(await scope.authority.authorize(actor, space)).ok) return denied();
           const {
             rows: [row],
           } = await db.client.query(
             `SELECT message_ids_json,selections_json,knowledge_refs_json,no_transfer,created_at
-        FROM wb30_contexts WHERE tenant_id=$1 AND actor_id=$2 AND context_revision=$3 AND space_kind=$4
+        FROM wb30_contexts WHERE tenant_id=$1 AND (space_kind='project' OR actor_id=$2) AND context_revision=$3 AND space_kind=$4
           AND space_project_id IS NOT DISTINCT FROM $5 AND bot_id=$6 AND conversation_id=$7`,
             [actor.tenantId, actor.actorId, contextRevision, space.kind, projectOf(space), botId, conversationId],
           );

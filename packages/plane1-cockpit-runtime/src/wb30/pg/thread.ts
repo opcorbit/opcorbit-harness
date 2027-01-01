@@ -190,22 +190,34 @@ async function policy(db: Db, space: Wb30Space, botId: string) {
 }
 
 async function messages(db: Db, id: string, botId: string, space: Wb30Space): Promise<Message[]> {
-  // Parent message IDs are globally unique in 0006. Branches project precisely the selected
-  // originals rather than creating a second physical message with the same primary key.
+  // 0006 gives each message one physical home. Walk the authorized branch chain and
+  // require the ID to have been selected on every intervening edge. Older ancestors
+  // precede their descendants' local appends, independent of selection input order.
   const { rows } = await db.client.query(
-    `WITH selected AS (
-    SELECT m.*,false AS inherited FROM wb30_messages m
-      WHERE m.tenant_id=$1 AND m.conversation_id=$2 AND m.bot_id=$3
-    UNION ALL
-    SELECT m.*,true FROM wb30_branches b JOIN wb30_conversations p
-      ON p.tenant_id=b.tenant_id AND p.conversation_id=b.parent_conversation_id AND p.bot_id=b.bot_id
-      AND p.space_kind=b.space_kind AND p.space_project_id IS NOT DISTINCT FROM b.space_project_id
-      JOIN wb30_messages m ON m.tenant_id=p.tenant_id AND m.conversation_id=p.conversation_id AND m.bot_id=p.bot_id
-      WHERE b.tenant_id=$1 AND b.conversation_id=$2 AND b.bot_id=$3 AND b.selected_message_ids_json ? m.message_id
-        AND (p.space_kind='project' OR p.owner_actor_id=$6))
-    SELECT message_id,revision,seq,role,author_id,text_body,created_at,request_id,run_id,source_link_key,
-      source_message_id,attachment_ids_json,context_revision,quote_refs_json,inherited FROM selected
-      WHERE space_kind=$4 AND space_project_id IS NOT DISTINCT FROM $5 ORDER BY inherited DESC,seq`,
+    `WITH RECURSIVE lineage(conversation_id,parent_conversation_id,depth,selected) AS (
+      SELECT c.conversation_id,c.parent_conversation_id,0,NULL::jsonb
+      FROM wb30_conversations c
+      WHERE c.tenant_id=$1 AND c.conversation_id=$2 AND c.bot_id=$3
+        AND c.space_kind=$4 AND c.space_project_id IS NOT DISTINCT FROM $5
+        AND (c.space_kind='project' OR c.owner_actor_id=$6)
+      UNION ALL
+      SELECT p.conversation_id,p.parent_conversation_id,l.depth+1,b.selected_message_ids_json
+      FROM lineage l JOIN wb30_branches b ON b.conversation_id=l.conversation_id
+        AND b.parent_conversation_id=l.parent_conversation_id AND b.tenant_id=$1 AND b.bot_id=$3
+        AND b.space_kind=$4 AND b.space_project_id IS NOT DISTINCT FROM $5
+        AND (b.space_kind='project' OR b.owner_actor_id=$6)
+      JOIN wb30_conversations p ON p.tenant_id=b.tenant_id AND p.conversation_id=b.parent_conversation_id
+        AND p.bot_id=b.bot_id AND p.space_kind=b.space_kind AND p.space_project_id IS NOT DISTINCT FROM b.space_project_id
+        AND (p.space_kind='project' OR p.owner_actor_id=$6)
+    ) CYCLE conversation_id SET cyclic USING path
+    SELECT m.message_id,m.revision,m.seq,m.role,m.author_id,m.text_body,m.created_at,m.request_id,m.run_id,m.source_link_key,
+      m.source_message_id,m.attachment_ids_json,m.context_revision,m.quote_refs_json,l.depth>0 AS inherited
+    FROM lineage l JOIN wb30_messages m ON m.conversation_id=l.conversation_id AND m.tenant_id=$1 AND m.bot_id=$3
+      AND m.space_kind=$4 AND m.space_project_id IS NOT DISTINCT FROM $5
+    WHERE EXISTS (SELECT FROM lineage WHERE parent_conversation_id IS NULL)
+      AND NOT EXISTS (SELECT FROM lineage edge WHERE edge.depth BETWEEN 1 AND l.depth
+        AND NOT (edge.selected ? m.message_id))
+    ORDER BY l.depth DESC,m.seq`,
     [db.scope.actor.tenantId, id, botId, space.kind, projectOf(space), db.scope.actor.actorId],
   );
   const ids = new Set(rows.map((r) => r.message_id));

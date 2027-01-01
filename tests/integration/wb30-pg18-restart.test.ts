@@ -2,6 +2,10 @@ import { createHash } from 'node:crypto';
 import type { Pool } from 'pg';
 import { describe, expect, it } from 'vitest';
 import { evaluateRevokeBroadcast } from '../../src/cloud-protocol';
+import {
+  executeIdempotentCommand,
+  lookupOperation,
+} from '../../packages/plane1-cockpit-runtime/src/wb30/core/idempotency.ts';
 import type { ContextManifestSnapshot } from '../../packages/plane1-cockpit-runtime/src/wb30/core/ports.ts';
 import { deferralId, recordedOptions, decisionSourceValues } from '../../packages/plane1-cockpit-runtime/src/wb30/pg/home.ts';
 import {
@@ -113,12 +117,12 @@ async function evidence(pool: Pool, p: Identity) {
     noTransfer: false,
     createdAt: clock.nowIso(),
   };
-  const stage = async (input: ContextManifestSnapshot, operationId = id()) => {
-    const next = await open(pool, p, id());
-    const command = cmd(p, null, operationId);
+  const stage = async (input: ContextManifestSnapshot, operationId = id(), member = p, expected: string | null = null) => {
+    const next = await open(pool, member, id());
+    const command = cmd(member, expected, operationId);
     return execute(
       next,
-      p,
+      member,
       command,
       'wb30.evidence.context.stage',
       input,
@@ -191,6 +195,129 @@ describe.skipIf(isTimeTravelNoPg)('live PG18', () => {
       expect(revoke).toMatchObject({ ok: true, data: { action: 'revoke_and_clear_screen' } });
       if (revoke.ok) Object.assign(p.local, { lastAppliedRevokeOperationId: revoke.data.appliedRevokeOperationId });
       await expect(existing.thread.archive(change)).rejects.toThrow();
+    }));
+
+  it('EVAL-02 frozen Home and raw commands return structured binding conflicts, even on an advanced epoch', () =>
+    isolated(async (pool) => {
+      const root = issuer(),
+        p = identity(root),
+        key = id(),
+        taskId = id();
+      const { tenantId, actorId } = p.actor;
+      await seed(pool, p);
+      await pool.query(
+        `INSERT INTO wb30_tasks(tenant_id,task_id,title,space_kind,space_project_id,owner_actor_id,revision)
+        VALUES($1,$2,'Prepare','project',$3,$4,'rev-1')`,
+        [tenantId, taskId, p.projectId, actorId],
+      );
+      const request = { ...cmd(p, 'rev-1'), taskId, done: true };
+      const home = (await open(pool, p, key)).homeService;
+      const first = success(await home.setTaskCompletion(p.actor, request));
+      expect(await home.setTaskCompletion(p.actor, request)).toMatchObject({ ok: true, replayed: true, data: first });
+      const differentIssuer = identity(
+        { ...issuer(), tenantId, projectId: p.projectId },
+        'owner',
+        high,
+        actorId,
+        p.session.deviceId,
+      );
+      const advancedControl = identity(root, 'owner', high, actorId, p.session.deviceId, high + 1);
+      const mismatch = { ok: false, httpStatus: 409, error: { code: 'IDEMPOTENCY_PAYLOAD_MISMATCH' } };
+      const check = async (who: Identity, k: string, input: typeof request) => {
+        const ports = await open(pool, who, k);
+        await expect(ports.homeService.setTaskCompletion(who.actor, input)).resolves.toMatchObject(mismatch);
+        const { taskId, done, ...command } = input;
+        await expect(
+          executeIdempotentCommand({
+            ...ports,
+            actor: who.actor,
+            clock,
+            action: 'wb30.home.task.completion',
+            cmd: command,
+            payload: { taskId, done },
+            execute: async () => {
+              throw Error('Rejected replay reached the business write');
+            },
+          }),
+        ).resolves.toMatchObject(mismatch);
+      };
+      await check(p, id(), request);
+      await check(p, key, { ...request, operationId: id() });
+      await check(p, key, { ...request, done: false });
+      await check(identity(root, 'owner', high, actorId), key, request);
+      await check(differentIssuer, key, request);
+      await check(advancedControl, key, request);
+      await check(identity(root, 'owner', high, actorId, p.session.deviceId, high - 1), key, request);
+      const foreignRead = await open(pool, differentIssuer);
+      expect(
+        success(
+          await lookupOperation({
+            ...foreignRead,
+            actor: differentIssuer.actor,
+            operationId: request.operationId,
+            clock,
+          }),
+        ),
+      ).toMatchObject({ state: 'unknown' });
+      // Keep the original command hash identical. Only the signed session policy and current grants advance.
+      for (const table of ['subject_policies', 'project_policies'])
+        await pool.query('UPDATE wb30_' + table + ' SET policy_epoch=policy_epoch+1');
+      await check(identity(root, 'owner', high + 1, actorId, p.session.deviceId, high), key, request);
+      expect((await pool.query('SELECT outcome FROM wb30_audit')).rows).toEqual([{ outcome: 'committed' }]);
+      await expect(home.setTaskCompletion(p.actor, request)).resolves.toMatchObject({
+        ok: false,
+        httpStatus: 403,
+        error: { code: 'FORBIDDEN' },
+      });
+      expect((await pool.query('SELECT outcome,error_code FROM wb30_audit ORDER BY outcome')).rows).toEqual([
+        { outcome: 'committed', error_code: null },
+        { outcome: 'denied', error_code: 'FORBIDDEN' },
+      ]);
+      for (const table of ['operations', 'sync_mutations', 'outbox', 'outbox_refs'])
+        expect((await pool.query('SELECT FROM wb30_' + table)).rowCount, table).toBe(1);
+      expect((await pool.query('SELECT version,done FROM wb30_tasks')).rows).toEqual([{ version: 2, done: true }]);
+    }));
+
+  it('EVAL-02 denies a stale global policy in the frozen Home task and decision paths', () =>
+    isolated(async (pool) => {
+      const p = identity(),
+        bot = await seed(pool, p);
+      const decisionId = await decision(pool, p, bot);
+      await pool.query(
+        `INSERT INTO wb30_subject_policies(tenant_id,actor_id,space_key,tool_modes,policy_epoch)
+        VALUES($1,$2,NULL,'{}',$3)`,
+        [p.actor.tenantId, p.actor.actorId, high + 1],
+      );
+      const denied = { ok: false, httpStatus: 403, error: { code: 'FORBIDDEN' } };
+      const task = await open(pool, p, id());
+      const command = cmd(p, 'rev-1'),
+        payload = { taskId: id(), done: true };
+      await expect(task.homeService.setTaskCompletion(p.actor, { ...command, ...payload })).resolves.toMatchObject(denied);
+      await expect(
+        executeIdempotentCommand({
+          ...task,
+          actor: p.actor,
+          clock,
+          action: 'wb30.home.task.completion',
+          cmd: command,
+          payload,
+          execute: async () => {
+            throw Error('Stale policy reached the business write');
+          },
+        }),
+      ).resolves.toMatchObject(denied);
+      const decisions = (await open(pool, p, id())).homeService;
+      await expect(
+        decisions.recordDecisionSubmission(p.actor, {
+          ...cmd(p, 'dec-rev-1'),
+          decisionId,
+          expectedDecisionVersion: 1,
+          selectedOptionIds: ['review'],
+        }),
+      ).resolves.toMatchObject(denied);
+      expect((await pool.query('SELECT decision_version FROM wb30_home_decisions')).rows).toEqual([{ decision_version: 1 }]);
+      for (const table of ['operations', 'sync_mutations', 'decision_bindings', 'outbox'])
+        expect((await pool.query('SELECT FROM wb30_' + table)).rowCount).toBe(0);
     }));
 
   it('EVAL-03 same-key race commits once and outbox recovers arbitrary IDs in each actor partition', () =>
@@ -330,6 +457,131 @@ describe.skipIf(isTimeTravelNoPg)('live PG18', () => {
       ).toEqual([{ entity_version: '1' }, { entity_version: '2' }]);
     }));
 
+  it('EVAL-05 nested branches project selected ancestor and parent messages in order with exact child refs', () =>
+    isolated(async (pool, schema) => {
+      const root = issuer(),
+        p = identity(root),
+        q = identity(root, 'member');
+      const bot = await seed(pool, p);
+      await seed(pool, q);
+      const first = await start(pool, p, bot);
+      const c0 = first.conversationId;
+      success(await append(pool, p, bot, c0));
+      const reader = (await open(pool, q)).thread;
+      const [excluded, inherited] = (await reader.byId(c0, p.space))!.messages;
+      const fork = async (source: typeof first.message, ids: string[], parentRevision: string) => {
+        const ports = await open(pool, q, id()),
+          command = cmd(q, parentRevision);
+        const branch = {
+          tenantId: q.actor.tenantId,
+          ownerActorId: q.actor.actorId,
+          branchId: id(),
+          conversationId: id(),
+          parentConversationId: source.ref.conversationId,
+          botId: bot,
+          space: q.space,
+          label: 'Follow-up',
+          sourceRef: { ...source.ref, space: { ...q.space } },
+          sourceVersion: parentRevision,
+          selectedMessageIds: ids,
+          createdAt: clock.nowIso(),
+        };
+        const result = await execute(
+          ports,
+          q,
+          command,
+          'wb30.thread.branch.create',
+          branch,
+          branch.conversationId,
+          'rev-1',
+          (tx) => ports.thread.saveBranch(branch, command, tx),
+        );
+        return { result, id: branch.conversationId };
+      };
+      const m = inherited!.ref.messageId;
+      const c1 = await fork(inherited!, [m], 'rev-2');
+      success(c1.result);
+      success(await append(pool, q, bot, c1.id));
+      const [projected, local] = (await reader.byId(c1.id, q.space))!.messages;
+      expect(projected!.ref).toMatchObject({ revision: 'rev-1', conversationId: c1.id, messageId: m });
+      const localId = local!.ref.messageId;
+      const c2 = await fork(projected!, [localId, m], 'rev-2');
+      success(c2.result);
+      const history = (await cold(schema, job(q, bot, 'read', c2.id))).conv!.messages;
+      const ref = { ...projected!.ref, conversationId: c2.id };
+      expect(history).toMatchObject([
+        { seq: 1, ref, authorId: p.actor.actorId, text: inherited!.text },
+        { seq: 2, ref: { conversationId: c2.id, messageId: localId, revision: 'rev-1' }, authorId: q.actor.actorId },
+      ]);
+      expect(success(await reader.getMessageByRef(q.actor, ref))).toMatchObject({ ref, text: inherited!.text });
+      const read = (messageIds: string[]) => reader.getMessagesByIds(q.actor, { ...ref, messageIds });
+      expect(success(await read([localId, m])).map((x) => x.ref.messageId)).toEqual([localId, m]);
+      expect(await read([excluded!.ref.messageId])).toMatchObject({ httpStatus: 404 });
+      expect((await fork(history[0]!, [m, excluded!.ref.messageId], 'rev-1')).result).toMatchObject({ httpStatus: 404 });
+      expect((await pool.query('SELECT FROM wb30_messages')).rowCount).toBe(3);
+      // A corrupt descendant selection must not resurrect a message omitted by an intermediate branch.
+      await pool.query(
+        `UPDATE wb30_branches SET selected_message_ids_json=selected_message_ids_json||to_jsonb($1::text)
+        WHERE conversation_id=$2`,
+        [excluded!.ref.messageId, c2.id],
+      );
+      expect(await read([excluded!.ref.messageId])).toMatchObject({ httpStatus: 404 });
+      await pool.query('UPDATE wb30_conversations SET space_project_id=$1 WHERE conversation_id=$2', [id(), c0]);
+      expect(await read([m])).toMatchObject({ httpStatus: 404 });
+      // Corrupt both parent pointers, creating a C2 -> C1 -> C2 cycle.
+      for (const table of ['conversations', 'branches'])
+        await pool.query('UPDATE wb30_' + table + ' SET parent_conversation_id=$1 WHERE conversation_id=$2', [c2.id, c1.id]);
+      expect(await read([m])).toMatchObject({ httpStatus: 404 });
+    }));
+
+  it('EVAL-06 shares a project context CAS head across authorized members and rechecks access', () =>
+    isolated(async (pool) => {
+      const root = issuer(),
+        p = identity(root),
+        q = identity(root, 'member');
+      await seed(pool, q);
+      const f = await evidence(pool, p),
+        { manifest, botId, conversationId } = f;
+      success(await f.stage(manifest));
+      const member = (await open(pool, q)).evidence;
+      expect(await member.latest(q.space, botId, conversationId)).toEqual(manifest.contextRevision);
+      expect(success(await member.resolveContextManifest(q.actor, manifest))).toEqual(manifest);
+      expect(success(await member.materializeContextForExecution(q.actor, manifest))).toMatchObject({
+        manifest,
+        selectedRowMarkers: ['row', 'one', 'two', 'three'],
+        messages: [{ ref: f.message.ref }],
+      });
+      const next = { ...manifest, contextRevision: id(), createdAt: clock.nowIso() };
+      success(await f.stage(next, id(), q, manifest.contextRevision));
+      expect(await (await open(pool, p)).evidence.latest(p.space, botId, conversationId)).toBe(next.contextRevision);
+      expect(await f.stage({ ...next, contextRevision: id() }, id(), p, manifest.contextRevision)).toMatchObject({
+        httpStatus: 409,
+        error: { code: 'REVISION_CONFLICT', currentRevision: next.contextRevision },
+      });
+      await pool.query("UPDATE users SET allowed_project_ids='[]' WHERE id=$1", [q.actor.actorId]);
+      expect(await member.latest(q.space, botId, conversationId)).toBeNull();
+      expect(await member.resolveContextManifest(q.actor, manifest)).toMatchObject({ httpStatus: 403 });
+      expect(await member.materializeContextForExecution(q.actor, next)).toMatchObject({ httpStatus: 403 });
+      expect(await f.stage({ ...next, contextRevision: id() }, id(), q, next.contextRevision)).toMatchObject({
+        httpStatus: 403,
+      });
+      expect((await pool.query('SELECT FROM wb30_contexts')).rowCount).toBe(2);
+    }));
+
+  it('EVAL-06 keeps personal context heads and manifests private even within the same tenant', () =>
+    isolated(async (pool) => {
+      const root = issuer(),
+        p = { ...identity(root), space: { kind: 'personal' } as const };
+      const other = { ...identity(root, 'member'), space: p.space };
+      await seed(pool, other);
+      const f = await evidence(pool, p);
+      success(await f.stage(f.manifest));
+      const reader = (await open(pool, other)).evidence;
+      expect(await reader.latest(other.space, f.botId, f.conversationId)).toBeNull();
+      expect(await reader.resolveContextManifest(other.actor, f.manifest)).toMatchObject({ httpStatus: 404 });
+      expect(await reader.materializeContextForExecution(other.actor, f.manifest)).toMatchObject({ httpStatus: 404 });
+    }));
+
   it('EVAL-06 materializes only selected rows and cells, rechecking exact messages and knowledge', () =>
     isolated(async (pool, schema) => {
       const p = identity(),
@@ -406,6 +658,35 @@ describe.skipIf(isTimeTravelNoPg)('live PG18', () => {
       await expect(pool.query("UPDATE wb30_contexts SET selections_json='[{}]'")).rejects.toMatchObject({ code: '23514' });
       await pool.query('DELETE FROM wb30_bot_knowledge_links');
       expect(await port.resolveContextManifest(p.actor, empty)).toMatchObject({ httpStatus: 403 });
+    }));
+
+  it('EVAL-08 Home counts other members’ project updates but excludes private and revoked spaces', () =>
+    isolated(async (pool) => {
+      const root = issuer(),
+        p = identity(root),
+        q = identity(root, 'member');
+      await seed(pool, p);
+      await seed(pool, q);
+      const t = p.actor.tenantId,
+        shared = id();
+      for (const [update, space] of [
+        [shared, 'project:' + p.projectId],
+        [id(), 'personal'],
+        [id(), 'project:' + id()],
+      ])
+        await pool.query(`INSERT INTO wb30_unread_updates VALUES($1,$2,$3,$4,'Review',ARRAY[$4,$5],now())`, [
+          t,
+          update,
+          space,
+          p.actor.actorId,
+          q.actor.actorId,
+        ]);
+      const { home, homeService } = await open(pool, q);
+      expect(await home.listUnreadUpdatesByTenant(t)).toMatchObject([{ updateId: shared, ownerActorId: p.actor.actorId }]);
+      expect(success(await homeService.getHome(q.actor)).unreadCount).toBe(1);
+      await pool.query("UPDATE users SET allowed_project_ids='[]' WHERE id=$1", [q.actor.actorId]);
+      expect(await home.listUnreadUpdatesByTenant(t)).toEqual([]);
+      expect(success(await homeService.getHome(q.actor)).unreadCount).toBe(0);
     }));
 
   it('EVAL-08 cold Home decisions hydrate committed receipts, options and actor-local deferrals', () =>
@@ -487,6 +768,18 @@ describe.skipIf(isTimeTravelNoPg)('live PG18', () => {
       };
       const wrong = (await open(pool, q)).homeService;
       expect(success(await wrong.reconcileDecisionOperation(q.actor, reconcile))).toMatchObject({ keepLocked: true });
+      const otherIssuer = identity(
+        { ...issuer(), tenantId: t, projectId: p.projectId },
+        'owner',
+        high,
+        p.actor.actorId,
+        p.session.deviceId,
+      );
+      const foreign = (await open(pool, otherIssuer)).homeService;
+      expect(success(await foreign.reconcileDecisionOperation(otherIssuer.actor, reconcile))).toMatchObject({
+        status: 'unknown',
+        keepLocked: true,
+      });
       expect(
         success(
           await reader.homeService.reconcileDecisionOperation(p.actor, {
@@ -590,15 +883,29 @@ describe.skipIf(isTimeTravelNoPg)('live PG18', () => {
       };
       expect(decisionSourceValues({ ...original, originalSource: null })).toBeNull();
       for (const [change, reason] of [
-        [{ isSummaryFallback: true }, 'summary_cannot_masquerade_as_original_request'],
-        [{ isolatedSessionIdOnly: id() }, 'isolated_session_id_is_not_verified_source'],
+        [
+          { isSummaryFallback: true, text: 'Summary of an order awaiting review' },
+          'summary_cannot_masquerade_as_original_request',
+        ],
+        [
+          { isolatedSessionIdOnly: id(), originalSource: { ...message.ref, messageId: id() } },
+          'isolated_session_id_is_not_verified_source',
+        ],
         [{}, 'original_source_not_server_verified'],
       ] as const) {
         await saveSource(decisionSourceValues({ ...original, ...change }));
+        const source = await read.home.getDecisionSource(t, d, 1);
+        expect(source).toMatchObject({ verified: false, verifiedAt: null, verificationReason: reason });
+        if ('isSummaryFallback' in change) expect(source).toMatchObject({ isSummaryFallback: true, text: change.text });
         expect(success(await read.homeService.getDecisionSource(p.actor, d))).toMatchObject({ reason });
         await pool.query('DELETE FROM wb30_decision_sources WHERE tenant_id=$1', [t]);
       }
       await saveSource(decisionSourceValues({ ...original, verified: true, verifiedAt: clock.nowIso() }));
       expect(success(await read.homeService.getDecisionSource(p.actor, d))).toMatchObject({ status: 'verified' });
+      await pool.query("UPDATE wb30_messages SET text_body='Changed after verification' WHERE message_id=$1", [
+        message.ref.messageId,
+      ]);
+      expect(await read.home.getDecisionSource(t, d, 1)).toBeNull();
+      expect(success(await read.homeService.getDecisionSource(p.actor, d))).toMatchObject({ status: 'unavailable' });
     }));
 });

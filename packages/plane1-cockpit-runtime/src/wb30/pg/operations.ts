@@ -1,10 +1,18 @@
 import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
-import type { Wb30Cmd, Wb30Receipt, Wb30Result } from '../core/contracts.ts';
-import { WB30_ERROR_HTTP_STATUS, wb30Err, type Wb30OutboxEvent } from '../core/contracts.ts';
+import type { Wb30Cmd, Wb30Error, Wb30Receipt, Wb30Result } from '../core/contracts.ts';
+import { WB30_ERROR_HTTP_STATUS, wb30Err, wb30Ok, type Wb30OutboxEvent } from '../core/contracts.ts';
 import { sha256Hex } from '../core/schema.ts';
 import { executeIdempotentCommand, sanitizeWb30AuditMetadata } from '../core/idempotency.ts';
-import type { AuditPort, OperationStorePort, OutboxPort, StoredOperationEntry, StoredOperationKey } from '../core/ports.ts';
+import type {
+  AuditPort,
+  OperationBeginInput,
+  OperationBeginResult,
+  OperationStorePort,
+  OutboxPort,
+  StoredOperationEntry,
+  StoredOperationKey,
+} from '../core/ports.ts';
 import {
   answer,
   businessEffect,
@@ -286,27 +294,78 @@ async function publish(db: Db, key: StoredOperationKey, update: Parameters<Opera
   op.final = 'committed';
 }
 
+// The frozen begin port has two outcomes. Feed resolveExistingEntry a rejection
+// for this request only. Never persist it or disclose the other binding's data.
+function refused(input: OperationBeginInput, error: Wb30Error): OperationBeginResult {
+  return {
+    status: 'existing',
+    entry: {
+      tenantId: input.tenantId,
+      actorId: input.actorId,
+      operationId: input.operationId,
+      action: input.action,
+      space: input.space,
+      payloadSha256: input.payloadSha256,
+      createdAt: input.createdAt,
+      updatedAt: input.updatedAt,
+      state: 'rejected',
+      resourceId: null,
+      revision: null,
+      receipt: null,
+      responseData: null,
+      httpStatus: error.httpStatus,
+      errorCode: error.code,
+      errorMessage: error.message,
+      retryable: error.retryable,
+    },
+  };
+}
+
 function operations(scope: PgScope, recheck: (db: Db, entry: StoredOperationEntry) => Promise<void>): OperationStorePort {
   const read = async (db: Db, key: StoredOperationKey, lock = false) => {
     const entry = await find(db, key, lock);
+    if (entry && !lock && scope.key !== undefined && entry.action.startsWith('wb30.home.'))
+      requireOk(await db.checkPolicy(entry.space, false));
     if (entry?.state === 'committed') await recheck(db, entry);
     return entry;
   };
+  const existing = async (db: Db, input: OperationBeginInput): Promise<OperationBeginResult | null> => {
+    const result = await answer(async () => {
+      requireOk(
+        input.action.startsWith('wb30.home.')
+          ? await db.checkPolicy(input.space, false)
+          : await scope.authority.authorize(scope.actor, input.space),
+      );
+      return wb30Ok(await read(db, input, true));
+    });
+    if (!result.ok) return refused(input, result.error);
+    return result.data ? { status: 'existing', entry: result.data } : null;
+  };
   return {
-    get: (key, tx) => scope.read(tx, (db) => read(db, key)),
+    get: (key, tx) =>
+      scope.read(tx, async (db) => {
+        // get has no request envelope. Hide inaccessible entries from lookupOperation.
+        // For a write, the frozen executor continues into tryBegin, which checks both
+        // bindings under lock and can return the exact error for that envelope.
+        const result = await answer(async () => wb30Ok(await read(db, key)));
+        return result.ok ? result.data : null;
+      }),
     tryBegin: (input, tx) =>
       scope.write(tx, async (db) => {
         const { actorId, tenantId, operationId, space, action } = input;
-        scope.check(tenantId, actorId);
+        if (tenantId !== scope.actor.tenantId || actorId !== scope.actor.actorId) {
+          const denied = wb30Err('FORBIDDEN', 'Identity mismatch.');
+          invariant(!denied.ok);
+          return refused(input, denied.error);
+        }
         const type = entityType(action);
         invariant(type && !db.pending && scope.key);
         const ids = tuple(input);
         const { issuerFingerprint, deviceId } = scope.session;
         await db.lock('operation', [actorId, operationId]);
         await db.lock('sync', [issuerFingerprint, scope.key]);
-        requireOk(await scope.authority.authorize(scope.actor, space));
-        const existing = await read(db, input, true);
-        if (existing) return { status: 'existing' as const, entry: existing };
+        const prior = await existing(db, input);
+        if (prior) return prior;
         const { client } = db;
         await client.query('SAVEPOINT wb30_acquire');
         const parent = await client.query(
@@ -337,15 +396,17 @@ function operations(scope: PgScope, recheck: (db: Db, entry: StoredOperationEntr
         if (!sync || sync.rowCount !== 1) {
           await client.query('ROLLBACK TO SAVEPOINT wb30_acquire');
           await client.query('RELEASE SAVEPOINT wb30_acquire');
-          const winner = await read(db, input, true);
+          const winner = await existing(db, input);
           invariant(winner);
-          return { status: 'existing' as const, entry: winner };
+          return winner;
         }
+        const acquired = await answer(async () => wb30Ok(await find(db, input)));
+        if (!acquired.ok) await client.query('ROLLBACK TO SAVEPOINT wb30_acquire');
         await client.query('RELEASE SAVEPOINT wb30_acquire');
+        if (!acquired.ok) return refused(input, acquired.error);
         db.pending = { ...input, type };
-        const entry = await find(db, input);
-        invariant(entry);
-        return { status: 'acquired' as const, entry };
+        invariant(acquired.data);
+        return { status: 'acquired' as const, entry: acquired.data };
       }),
     markCommitted: (key, update, tx) =>
       scope.write(tx, async (db) => {
