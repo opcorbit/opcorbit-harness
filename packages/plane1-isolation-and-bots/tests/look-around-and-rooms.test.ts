@@ -952,6 +952,154 @@ describe('BotGroupRoomService (F-01 S0, R1-G01/G02/G03, F-06 & D-02/D-03)', () =
     });
     expect(idnBlocked.routedBotIds).toEqual([]);
   });
+
+  it('closes item:174 edge #3: routes 3+ Chinese sentences and digit/ASCII-leading 2nd sentences after CJK full stop while keeping emails and IDN domains blocked', () => {
+    const decisions = new DecisionCardService(1, 1);
+    const rooms = new BotGroupRoomService(decisions);
+    const room = rooms.createRoom({
+      id: 'room_mention_edges',
+      name: 'Mention Edge Room',
+      ownerIds: ['owner_zane'],
+      memberBotIds: ['cos', 'engineer', 'researcher'],
+    });
+
+    const routeCases: Array<[string, string, string[]]> = [
+      ['3 Chinese sentences', '@researcher。请检查。谢谢', ['researcher']],
+      ['4 Chinese sentences', '@researcher。请检查。明天同步。谢谢', ['researcher']],
+      ['2nd sentence digit hours', '@researcher。2小时后同步', ['researcher']],
+      ['2nd sentence digit year', '@researcher。2027年Q1计划', ['researcher']],
+      ['2nd sentence PR #44', '@researcher。PR #44 已合入', ['researcher']],
+      ['2nd sentence API', '@researcher。API 需要复核', ['researcher']],
+      ['3rd sentence uppercase API', '@researcher。请检查。API 已更新', ['researcher']],
+      ['3rd sentence uppercase AI', '@researcher。请检查。AI 已就绪', ['researcher']],
+      ['2nd sentence semver v2.0', '@researcher。v2.0 已发布', ['researcher']],
+      ['multi-mention 3+ sentences + digit', '@researcher。请找@engineer。2小时后同步。谢谢', ['researcher', 'engineer']],
+      ['multi-mention PR & API', '请同步给@cos。PR #44 已合入。@researcher。API 需要复核', ['cos', 'researcher']],
+    ];
+
+    for (const [idx, [name, content, expected]] of routeCases.entries()) {
+      const res = rooms.postMessage({ roomId: room.id, senderId: 'owner_zane', threadId: `mention-pos-${idx}`, content });
+      expect(res.routedBotIds, name).toEqual(expected);
+    }
+
+    const blocked = [
+      'Contact user@example.com, dev@sub.domain.co.uk, foo@bar.io, alice@researcher.example.com',
+      'Ignore @engineer.example.com, @engineer.sub.domain.co.uk, @cos.bar.io, @researcher.例子.com, @researcher.中国',
+      'Ignore @engineer．example．com, @engineer。example.com, @engineer。sub.domain.co.uk, @engineer。例子。中国, @engineer。example。com',
+    ];
+    for (const [idx, content] of blocked.entries()) {
+      const res = rooms.postMessage({ roomId: room.id, senderId: 'owner_zane', threadId: `mention-neg-${idx}`, content });
+      expect(res.routedBotIds, content).toEqual([]);
+      expect(res.deliveries, content).toEqual([]);
+    }
+  });
+
+  it('closes R1 F-04: blocks uppercase/new-gTLD/punycode/4-level/IDN-shop domains after CJK full stop while routing filenames, frameworks, numbered items, 3rd-sentence common words & passes 50k ReDoS check', () => {
+    const decisions = new DecisionCardService(1, 1);
+    const rooms = new BotGroupRoomService(decisions);
+    const room = rooms.createRoom({
+      id: 'room_mention_r1_f04',
+      name: 'Mention R1 F04 Room',
+      ownerIds: ['owner_zane'],
+      memberBotIds: ['cos', 'engineer', 'researcher'],
+    });
+
+    const mustBlockDomains = [
+      '@engineer。example。COM',
+      '@engineer。EXAMPLE。ORG',
+      '@engineer。foo。IO',
+      '@engineer。foo。online',
+      '@engineer。example。online',
+      '@engineer。foo。shop',
+      '@cos。bar。site',
+      '@engineer。foo。cloud',
+      '@engineer。foo。tech',
+      '@engineer。example。xn--fiqs8s',
+      '@engineer。a。b。c。d。com',
+      '@engineer。例子。商店',
+    ];
+    for (const [idx, content] of mustBlockDomains.entries()) {
+      const res = rooms.postMessage({ roomId: room.id, senderId: 'owner_zane', threadId: `f04-blk-${idx}`, content });
+      expect(res.routedBotIds, content).toEqual([]);
+      expect(res.deliveries, content).toEqual([]);
+    }
+
+    const mustRouteSentences: Array<[string, string[]]> = [
+      ['@researcher。README.md 请看一下', ['researcher']],
+      ['@researcher。请查看README.md', ['researcher']],
+      ['@researcher。请看README.md', ['researcher']],
+      ['@researcher。package.json 已更新', ['researcher']],
+      ['@engineer。帮我改一下package.json', ['engineer']],
+      ['@engineer。secret-redactor.ts有bug', ['engineer']],
+      ['@cos。请更新AGENTS.md规范', ['cos']],
+      ['@researcher。CHANGELOG.md 已更新', ['researcher']],
+      ['@researcher。tsconfig.json', ['researcher']],
+      ['@researcher。v2.0.md', ['researcher']],
+      ['@researcher。node.js 升级', ['researcher']],
+      ['@engineer。Next.js构建失败了', ['engineer']],
+      ['@researcher。1.请检查', ['researcher']],
+      ['@researcher。请找@engineer。README.md', ['researcher', 'engineer']],
+      ['@researcher。请检查。ai 已就绪', ['researcher']],
+      ['@engineer。请检查。app 崩溃了', ['engineer']],
+      ['@engineer。请重启。dev 环境挂了', ['engineer']],
+      ['@researcher。请检查。测试', ['researcher']],
+      ['@researcher。请检查。测试。谢谢', ['researcher']],
+      ['@researcher。请检查。测试，通过后再发', ['researcher']],
+      ['@researcher。请检查。公司', ['researcher']],
+      ['@researcher。请检查。机构', ['researcher']],
+    ];
+    for (const [idx, [content, expected]] of mustRouteSentences.entries()) {
+      const res = rooms.postMessage({ roomId: room.id, senderId: 'owner_zane', threadId: `f04-pos-${idx}`, content });
+      expect(res.routedBotIds, content).toEqual(expected);
+    }
+
+    // 50k ReDoS linear-time bound check
+    const bigMentionInput = `@researcher。${'a.'.repeat(12_500)}${'b。'.repeat(12_500)}谢谢`;
+    const t0 = Date.now();
+    const bigRes = rooms.postMessage({ roomId: room.id, senderId: 'owner_zane', threadId: 'f04-redos', content: bigMentionInput });
+    expect(Date.now() - t0).toBeLessThan(500);
+    expect(bigRes.routedBotIds).toEqual(['researcher']);
+  });
+
+  it('closes R2-5: blocks CJK IDN domains with trailing punctuation/brackets and ASCII-label + CJK-TLD while preserving Chinese multi-sentence routing', () => {
+    const decisions = new DecisionCardService(1, 1);
+    const rooms = new BotGroupRoomService(decisions);
+    const room = rooms.createRoom({
+      id: 'room_mention_r2_5',
+      name: 'Mention R2-5 Room',
+      ownerIds: ['owner_zane'],
+      memberBotIds: ['cos', 'engineer', 'researcher'],
+    });
+
+    const mustBlockR2 = [
+      '@engineer。例子。中国。',
+      '@engineer。例子。中国，请看',
+      '@engineer。例子。商店。',
+      '(@engineer。例子。中国）',
+      '（@engineer。例子。中国）',
+      '@engineer。example。中国',
+      '@engineer。EXAMPLE。中国',
+    ];
+    for (const [idx, content] of mustBlockR2.entries()) {
+      const res = rooms.postMessage({ roomId: room.id, senderId: 'owner_zane', threadId: `r2-5-blk-${idx}`, content });
+      expect(res.routedBotIds, content).toEqual([]);
+      expect(res.deliveries, content).toEqual([]);
+    }
+
+    const mustRouteR2: Array<[string, string[]]> = [
+      ['@researcher。请检查。谢谢', ['researcher']],
+      ['@researcher。请检查。测试', ['researcher']],
+      ['@researcher。请检查。测试。谢谢', ['researcher']],
+      ['@researcher。请检查。测试，通过后再发', ['researcher']],
+      ['@researcher。请检查。公司', ['researcher']],
+      ['@researcher。请检查。机构', ['researcher']],
+      ['@researcher。明天同步。公司已批准', ['researcher']],
+    ];
+    for (const [idx, [content, expected]] of mustRouteR2.entries()) {
+      const res = rooms.postMessage({ roomId: room.id, senderId: 'owner_zane', threadId: `r2-5-pos-${idx}`, content });
+      expect(res.routedBotIds, content).toEqual(expected);
+    }
+  });
 });
 
 describe('LookAroundMonitor (read-only patrol, cooldown, dedup, error isolation & proposal_only guard)', () => {

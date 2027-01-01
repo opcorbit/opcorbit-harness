@@ -307,6 +307,263 @@ describe('secret-redactor (Zero-FN + D-01 Zero-FP)', () => {
     expect(rHighKey.redactedText).toBe('https://api.example.com/v1?key=[REDACTED:URL_SENSITIVE_PARAM]');
     expect(scanSecrets(rHighKey.redactedText).total).toBe(0);
   });
+
+  it('closes item:174 edge #1: catches unquoted credentials adjacent to CJK punctuation/hanzi and mixed CJK+ASCII credentials while keeping Chinese docs 0-FP', () => {
+    const dbPass = ['MyDbPass', '2026'].join('');
+    const prodKey = ['myProdKey', '1234'].join('');
+    const prodSec = ['ProdSecret', '9876'].join('');
+    const cjkCredCases: Array<[string, string, string, string?]> = [
+      ['unquoted password + CJK comma', `password=${dbPass}，请轮换`, dbPass, 'password=[REDACTED:CREDENTIAL_ASSIGNMENT]，请轮换'],
+      ['unquoted api_key + CJK period', `api_key=${prodKey}。请尽快轮换`, prodKey, 'api_key=[REDACTED:CREDENTIAL_ASSIGNMENT]。请尽快轮换'],
+      ['unquoted bare secret + hanzi', `secret=${prodSec}请轮换`, prodSec],
+      ['unquoted password + leading hanzi', `password=测试${dbPass}`, dbPass],
+      ['quoted password mixing ASCII & CJK', `password="${dbPass}中文"`, dbPass],
+      ['quoted bare secret mixing ASCII & CJK', `secret="${prodSec}中文"`, prodSec],
+      ['quoted api_key mixing ASCII & CJK punct', `api_key="${prodKey}。请轮换"`, prodKey],
+      ['unquoted password + full-width parens', `password=${dbPass}（临时）`, dbPass, 'password=[REDACTED:CREDENTIAL_ASSIGNMENT]（临时）'],
+    ];
+
+    for (const [name, input, rawFragment, expectedText] of cjkCredCases) {
+      const scan = scanSecrets(input);
+      expect(scan.hasSecrets, name).toBe(true);
+      expect(scan.byRule.CREDENTIAL_ASSIGNMENT, name).toBe(1);
+      const res = redactSecrets(input);
+      expect(res.changed, name).toBe(true);
+      expect(res.redactedText, name).not.toContain(rawFragment);
+      expect(res.redactedText, name).toContain('[REDACTED:CREDENTIAL_ASSIGNMENT]');
+      if (expectedText !== undefined) expect(res.redactedText, name).toBe(expectedText);
+      expect(scanSecrets(res.redactedText).total, `${name} idempotent`).toBe(0);
+    }
+
+    const safeChineseDocs = [
+      'password: 你的密码',
+      'token: 请填写环境变量',
+      'api_key: 请填写你的密钥',
+      'api_key: 请配置OPENAI_API_KEY',
+      'token: 请配置process.env.API_TOKEN',
+      'password: 长度至少12位',
+      'token: 仅支持OAuth2协议',
+      '- 规范 secret: 严禁明文写入记忆文件',
+      '- 预算控制 token: 单次上限不超过四万字',
+    ].join('\n');
+    expect(scanSecrets(safeChineseDocs).total).toBe(0);
+    expect(redactSecrets(safeChineseDocs).redactedText).toBe(safeChineseDocs);
+  });
+
+  it('closes item:174 edge #2: catches strong credentials immediately followed by parenthetical annotations while keeping parenthetical placeholders and function calls 0-FP', () => {
+    const dbPass = ['MyDbPass', '2026'].join('');
+    const prodKey = ['myProdKey', '1234'].join('');
+    const ghpShort = ['ghp', '_', 'abc1234567890'].join('');
+    const symPass = ['SuperSecret', '!99'].join('');
+    const alphaKey = ['mySuper', 'SecretKey'].join('');
+    const parenCredCases: Array<[string, string, string, string]> = [
+      ['api_key + expiry paren', `api_key=${prodKey}(expires: 2027-01-01)`, prodKey, 'api_key=[REDACTED:CREDENTIAL_ASSIGNMENT](expires: 2027-01-01)'],
+      ['password + prod paren', `password=${dbPass}(prod)`, dbPass, 'password=[REDACTED:CREDENTIAL_ASSIGNMENT](prod)'],
+      ['token ghp prefix + temp paren', `token=${ghpShort}(temp)`, ghpShort, 'token=[REDACTED:CREDENTIAL_ASSIGNMENT](temp)'],
+      ['password with symbols + temp paren', `password=${symPass}(temp)`, symPass, 'password=[REDACTED:CREDENTIAL_ASSIGNMENT](temp)'],
+      ['pure-alpha api_key + colon paren', `api_key=${alphaKey}(expires: 2027-01-01)`, alphaKey, 'api_key=[REDACTED:CREDENTIAL_ASSIGNMENT](expires: 2027-01-01)'],
+      ['password + Chinese paren', `password=${dbPass}(临时)`, dbPass, 'password=[REDACTED:CREDENTIAL_ASSIGNMENT](临时)'],
+    ];
+
+    for (const [name, input, rawFragment, expectedText] of parenCredCases) {
+      const scan = scanSecrets(input);
+      expect(scan.hasSecrets, name).toBe(true);
+      expect(scan.byRule.CREDENTIAL_ASSIGNMENT, name).toBe(1);
+      const res = redactSecrets(input);
+      expect(res.changed, name).toBe(true);
+      expect(res.redactedText, name).not.toContain(rawFragment);
+      expect(res.redactedText, name).toBe(expectedText);
+      expect(scanSecrets(res.redactedText).total, `${name} idempotent`).toBe(0);
+    }
+
+    const safeParenAndCalls = [
+      'password: (unset)',
+      'api_key: (optional)',
+      'token: (see README)',
+      'password=(placeholder)',
+      'password="(unset)"',
+      'api_key="(optional)"',
+      'token="(see README)"',
+      'password="(placeholder)"',
+      'const password = getDbPassword();',
+      'const token = getAccessToken();',
+      "const api_key = config.getApiKey('openai');",
+      "const secret = vault.fetchSecret({ env: 'prod' });",
+    ].join('\n');
+    expect(scanSecrets(safeParenAndCalls).total).toBe(0);
+    expect(redactSecrets(safeParenAndCalls).redactedText).toBe(safeParenAndCalls);
+  });
+
+  it('closes R1 F-01/F-02/F-03: full-width alnum, CJK brackets, hanzi boundaries, tech-doc/code-call 0-FP, paren annotations, strict see-placeholder & 50k ReDoS linear bound', () => {
+    const dbPass = ['MyDbPass', '2026'].join('');
+    const prodKey = ['myProdKey', '1234'].join('');
+    const prodSec = ['ProdSecret', '9876'].join('');
+    const skMixed = `${['sk', '_live_'].join('')}abc12345.def67890`;
+    const ghpMixed = `${['ghp', '_'].join('')}short12345.extra`;
+
+    // F-01 + F-02 + F-03 positive cases (MUST detect & redact with 0 residue + idempotent rescan)
+    const mustRedact: Array<[string, string, string[], string?]> = [
+      // F-01: full-width digits/letters
+      ['fw digits bare', 'password=MyDbPass２０２６', ['MyDbPass', '２０２６'], 'password=[REDACTED:CREDENTIAL_ASSIGNMENT]'],
+      ['fw digits + CJK comma', 'password=MyDbPass２０２６，请轮换', ['MyDbPass', '２０２６'], 'password=[REDACTED:CREDENTIAL_ASSIGNMENT]，请轮换'],
+      ['fw digits + paren', 'api_key=myProdKey１２３４(prod)', ['myProdKey', '１２３４'], 'api_key=[REDACTED:CREDENTIAL_ASSIGNMENT](prod)'],
+      ['fw letters + digits', 'password=ＭｙＤｂＰａｓｓ2026，请轮换', ['ＭｙＤｂＰａｓｓ', '2026'], 'password=[REDACTED:CREDENTIAL_ASSIGNMENT]，请轮换'],
+      // F-01: CJK bracket wrapped
+      ['CJK lenticular bracket', `password=【${dbPass}】`, [dbPass], 'password=【[REDACTED:CREDENTIAL_ASSIGNMENT]】'],
+      ['CJK corner bracket', `api_key=「${prodKey}」`, [prodKey], 'api_key=「[REDACTED:CREDENTIAL_ASSIGNMENT]」'],
+      ['CJK full-width paren', `password=（${dbPass}）`, [dbPass], 'password=（[REDACTED:CREDENTIAL_ASSIGNMENT]）'],
+      ['CJK angle bracket', `password=《${dbPass}》`, [dbPass], 'password=《[REDACTED:CREDENTIAL_ASSIGNMENT]》'],
+      // F-01: ASCII leading glued to hanzi (preserve trailing Chinese)
+      ['ASCII alpha glued to hanzi', 'password=CorrectHorseBattery请妥善保管', ['CorrectHorseBattery'], 'password=[REDACTED:CREDENTIAL_ASSIGNMENT]请妥善保管'],
+      ['ASCII hyphen glued to hanzi', 'password=my-super-secret-key请轮换', ['my-super-secret-key'], 'password=[REDACTED:CREDENTIAL_ASSIGNMENT]请轮换'],
+      ['ASCII dotted glued to hanzi', 'password=Pass2026.Secret99请轮换', ['Pass2026.Secret99'], 'password=[REDACTED:CREDENTIAL_ASSIGNMENT]请轮换'],
+      ['bare secret glued to hanzi keeps Chinese', `secret=${prodSec}请轮换`, [prodSec], 'secret=[REDACTED:CREDENTIAL_ASSIGNMENT]请轮换'],
+      // F-02: mixed CJK quoted strong credentials
+      ['quoted sk_live dotted + CJK', `token="${skMixed}中文"`, ['abc12345.def67890']],
+      ['quoted ghp dotted + CJK', `token="${ghpMixed}中文"`, ['short12345.extra']],
+      ['quoted dotted cred + CJK', 'password="Pass2026.Secret99中文"', ['Pass2026.Secret99']],
+      ['quoted semicolon cred + CJK', 'password="Ab12;Cd34中文"', ['Ab12;Cd34']],
+      ['quoted paren cred + CJK', 'password="MyPass1(2026)临时"', ['MyPass1(2026)']],
+      ['quoted camelCase cred + CJK', 'password="mySuperSecretKey中文"', ['mySuperSecretKey']],
+      ['quoted api_key camelCase + CJK punct', 'api_key="mySuperSecretKey。请轮换"', ['mySuperSecretKey']],
+      // F-03: pure-alpha strong credentials + paren annotations & see-bypass
+      ['pure-alpha + (prod)', 'password=mySuperSecretKey(prod)', ['mySuperSecretKey'], 'password=[REDACTED:CREDENTIAL_ASSIGNMENT](prod)'],
+      ['pure-alpha + (temp)', 'api_key=mySuperSecretKey(temp)', ['mySuperSecretKey'], 'api_key=[REDACTED:CREDENTIAL_ASSIGNMENT](temp)'],
+      ['pure-alpha + (staging)', 'password=mySuperSecretKey(staging)', ['mySuperSecretKey'], 'password=[REDACTED:CREDENTIAL_ASSIGNMENT](staging)'],
+      ['bare secret pure-alpha + (old)', 'secret=mySuperSecretKey(old)', ['mySuperSecretKey'], 'secret=[REDACTED:CREDENTIAL_ASSIGNMENT](old)'],
+      ['pure-alpha + (expires date)', 'api_key=mySuperSecretKey(expires 2027-01-01)', ['mySuperSecretKey'], 'api_key=[REDACTED:CREDENTIAL_ASSIGNMENT](expires 2027-01-01)'],
+      ['pure-alpha + (do not share)', 'password=mySuperSecretKey(do not share)', ['mySuperSecretKey'], 'password=[REDACTED:CREDENTIAL_ASSIGNMENT](do not share)'],
+      ['pure-alpha + (expires quoted)', 'api_key=mySuperSecretKey(expires: "2027-01-01")', ['mySuperSecretKey'], 'api_key=[REDACTED:CREDENTIAL_ASSIGNMENT](expires: "2027-01-01")'],
+      ['quoted see + secret must not bypass', `password="(see ${dbPass})"`, [dbPass]],
+    ];
+
+    for (const [name, input, fragments, expectedText] of mustRedact) {
+      const scan = scanSecrets(input);
+      expect(scan.hasSecrets, name).toBe(true);
+      const res = redactSecrets(input);
+      expect(res.changed, name).toBe(true);
+      for (const frag of fragments) {
+        expect(res.redactedText, `${name} leaked ${frag}`).not.toContain(frag);
+      }
+      if (expectedText !== undefined) expect(res.redactedText, name).toBe(expectedText);
+      expect(scanSecrets(res.redactedText).total, `${name} idempotent`).toBe(0);
+    }
+
+    // F-01 + F-02 + F-03 negative cases (MUST stay 0-FP)
+    const safeR1Corpus = [
+      // F-01 CJK bracket placeholders
+      'password=（unset）',
+      'password=（可选）',
+      'api_key=（optional）',
+      'token=（placeholder）',
+      'password=（see README）',
+      // F-02 English quoted docs with spaces
+      'token: "Supports OAuth2.0 protocol"',
+      'secret: "See docs/R4-01 for rotation policy"',
+      'secret: "Encrypted with AES-256-GCM at rest"',
+      'token: "Max context for gpt-4o-mini is 128k"',
+      // F-02 Chinese technical docs
+      'token: 仅支持OAuth2.0协议',
+      'password: 必须使用AES-256-GCM加密',
+      'password: 采用argon2id哈希存储',
+      'api_key: 仅限gpt-4o-mini模型使用',
+      'token: 参见docs/R4-01文档',
+      'api_key: 存放于/etc/opcorbit/keys.env',
+      'password: 符合ISO27001合规要求',
+      'token: 关联item:174修复单',
+      'token: 使用HMAC-SHA256签名',
+      'password: 支持Windows10系统',
+      // F-03 Code function calls (digit identifiers, syntax args, CJK args/comments)
+      'const token = getOAuth2Token();',
+      'const api_key = getApiKeyV2();',
+      'const password = getPass2();',
+      'const password = db2.getPassword();',
+      'const access_token = auth.getOAuth2Token();',
+      'const api_key = client.v2.getKey("openai");',
+      'const password = pbkdf2Sync(raw, salt);',
+      'const password = argon2Hash(raw);',
+      'const secret_key = sha256Hash(input);',
+      'const api_key = getApiKey(isProd ? prodName : devName);',
+      'const password = getDbPassword(buf[0:16]);',
+      'const api_key = loadApiKey(Env::Prod);',
+      'const password = getDbPassword(/* 生产库 */);',
+      'const api_key = fetchApiKey(`https://vault.internal/key`);',
+      'const password = getDbPassword(用户);',
+      'const api_key = config.getApiKey(生产);',
+      'password = loadSecret(env: prod)',
+      'const password = customHelper(foo, bar);',
+    ];
+    for (const line of safeR1Corpus) {
+      expect(scanSecrets(line).total, `FP on: ${line}`).toBe(0);
+      expect(redactSecrets(line).redactedText, `mutated: ${line}`).toBe(line);
+    }
+
+    // 50k ReDoS linear-time bound check
+    const bigCredInput = `password=${'a'.repeat(25_000)}(${'x'.repeat(25_000)}\nsecret=测试${'a'.repeat(50_000)}`;
+    const t0 = Date.now();
+    redactSecrets(bigCredInput);
+    expect(Date.now() - t0).toBeLessThan(500);
+  });
+
+  it('closes R2-1..R2-4: tight TECH_PATH/TECH_REF, full unquoted CJK-embedded credentials, apostrophe paren fail-closed, and digit/member-chain call tightening', () => {
+    const dbPass = ['MyDbPass', '2026'].join('');
+    const prodKey = ['myProdKey', '1234'].join('');
+
+    const mustRedactR2: Array<[string, string, string[], string?]> = [
+      // R2-1: TECH_PATH_RE & TECH_REF_RE must never swallow strong credentials
+      ['R2-1 docs/ cred prose', `password: 请保存docs/${dbPass}到保险库`, [dbPass]],
+      ['R2-1 quoted docs/ + CJK', `password="docs/${dbPass}中文"`, [dbPass]],
+      ['R2-1 quoted src/ + CJK punct', `api_key="src/${prodKey}。请轮换"`, [prodKey]],
+      ['R2-1 /etc/ cred prose', `password: 使用/etc/opcorbit/${dbPass}登录`, [dbPass]],
+      ['R2-1 ticket: cred', `password: 见ticket:${dbPass}即可`, [dbPass]],
+      ['R2-1 item: cred', `password: 见item:${dbPass}即可`, [dbPass]],
+      // R2-2: unquoted CJK-embedded credentials must redact in full (0 tail leak)
+      ['R2-2 ASCII+CJK+ASCII tail', `password=${dbPass}中文ExtraSecret99`, [dbPass, 'ExtraSecret99'], 'password=[REDACTED:CREDENTIAL_ASSIGNMENT]'],
+      ['R2-2 short prefix + CJK + cred', `password=Abc12中文${dbPass}`, ['Abc12', dbPass], 'password=[REDACTED:CREDENTIAL_ASSIGNMENT]'],
+      ['R2-2 api_key short prefix + CJK + cred', `api_key=abc12中文${prodKey}`, ['abc12', prodKey], 'api_key=[REDACTED:CREDENTIAL_ASSIGNMENT]'],
+      // R2-3: English apostrophe inside parenthetical note must not fail-open
+      ['R2-3 password dont share', "password=mySuperSecretKey(don't share)", ['mySuperSecretKey'], "password=[REDACTED:CREDENTIAL_ASSIGNMENT](don't share)"],
+      ['R2-3 api_key dont share', "api_key=mySuperSecretKey(don't share)", ['mySuperSecretKey'], "api_key=[REDACTED:CREDENTIAL_ASSIGNMENT](don't share)"],
+      ['R2-3 bare secret dont share', "secret=mySuperSecretKey(don't share)", ['mySuperSecretKey'], "secret=[REDACTED:CREDENTIAL_ASSIGNMENT](don't share)"],
+      ['R2-3 prod - dont share', "password=mySuperSecretKey(prod - don't share)", ['mySuperSecretKey'], "password=[REDACTED:CREDENTIAL_ASSIGNMENT](prod - don't share)"],
+      ['R2-3 note its temporary', "password=mySuperSecretKey(note: it's temporary)", ['mySuperSecretKey'], "password=[REDACTED:CREDENTIAL_ASSIGNMENT](note: it's temporary)"],
+      ['R2-3 dotted cred dont share', "password=Pass2026.Secret99(don't share)", ['Pass2026.Secret99'], "password=[REDACTED:CREDENTIAL_ASSIGNMENT](don't share)"],
+      ['R2-3 verb-prefix digit cred dont share', "password=getSecret2026(don't share)", ['getSecret2026'], "password=[REDACTED:CREDENTIAL_ASSIGNMENT](don't share)"],
+      // R2-4: member-chain & verb-prefix digit credentials with parenthetical notes
+      ['R2-4 dotted + CJK paren', 'password=Pass2026.Secret99(仅内部)', ['Pass2026.Secret99'], 'password=[REDACTED:CREDENTIAL_ASSIGNMENT](仅内部)'],
+      ['R2-4 dotted + CJK colon paren', 'password=Pass2026.Secret99(备注：生产库)', ['Pass2026.Secret99'], 'password=[REDACTED:CREDENTIAL_ASSIGNMENT](备注：生产库)'],
+      ['R2-4 dotted + env paren', 'password=Pass2026.Secret99(env: us-east-1)', ['Pass2026.Secret99'], 'password=[REDACTED:CREDENTIAL_ASSIGNMENT](env: us-east-1)'],
+      ['R2-4 dotted + db1 paren', 'password=Pass2026.Secret99(db1)', ['Pass2026.Secret99'], 'password=[REDACTED:CREDENTIAL_ASSIGNMENT](db1)'],
+      ['R2-4 loadPass9999 + CJK', 'password=loadPass9999(临时)', ['loadPass9999'], 'password=[REDACTED:CREDENTIAL_ASSIGNMENT](临时)'],
+      ['R2-4 makePass2026 + old', 'password=makePass2026(old)', ['makePass2026'], 'password=[REDACTED:CREDENTIAL_ASSIGNMENT](old)'],
+      ['R2-4 readKey1234 + temp', 'password=readKey1234(temp)', ['readKey1234'], 'password=[REDACTED:CREDENTIAL_ASSIGNMENT](temp)'],
+    ];
+
+    for (const [name, input, fragments, expectedText] of mustRedactR2) {
+      const scan = scanSecrets(input);
+      expect(scan.hasSecrets, name).toBe(true);
+      const res = redactSecrets(input);
+      expect(res.changed, name).toBe(true);
+      for (const frag of fragments) {
+        expect(res.redactedText, `${name} leaked ${frag}`).not.toContain(frag);
+      }
+      if (expectedText !== undefined) expect(res.redactedText, name).toBe(expectedText);
+      expect(scanSecrets(res.redactedText).total, `${name} idempotent`).toBe(0);
+    }
+
+    const safeR2Docs = [
+      'token: 参见docs/R4-01文档',
+      'api_key: 存放于/etc/opcorbit/keys.env',
+      'token: 参见config/v2/auth.ts说明',
+      'token: 关联item:174修复单',
+      'token: 参见RFC-7519规范',
+      'token: 关联CVE-2026-12345漏洞',
+    ];
+    for (const line of safeR2Docs) {
+      expect(scanSecrets(line).total, `FP on: ${line}`).toBe(0);
+      expect(redactSecrets(line).redactedText, `mutated: ${line}`).toBe(line);
+    }
+  });
 });
 
 describe('MemoryTidyUpService (R1-G04, F-04, Atomic Archive & D-01)', () => {
