@@ -5,6 +5,7 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import type { Readable, Writable } from 'node:stream';
+import { z } from 'zod';
 import {
   EXECUTOR_IPC_VERSION,
   ExecutorRunRequestFrameSchema,
@@ -40,6 +41,14 @@ import {
   buildWindowsJobObjectAppContainerCSharpSource,
   WindowsSandboxLiveEvidenceSchema,
 } from './os-runners/windows-appcontainer-runner';
+import {
+  CAPTURED_N1X_STATIC_EXECUTED_AT, KNOWN_STATIC_FIXTURE_CAPTURE_IDS, KNOWN_STATIC_FIXTURE_PAYLOAD_DIGESTS,
+  SandboxEvidenceMetadataFields, SandboxEvidenceProvenanceSchema, SandboxHostFingerprintSchema,
+  assertLiveHostSandboxEvidence, attachSandboxEvidenceSuperRefine, canonicalJsonStringify,
+  computeSandboxEvidenceDigest, computeSandboxPayloadDigest, isLiveOsSandboxRequired,
+  mintLiveHostEvidenceInternal, normalizeSandboxArch, verifySandboxEvidenceIntegrity,
+  type SandboxEvidenceProvenance, type SandboxHostFingerprint,
+} from './sandbox-evidence';
 
 export interface SandboxControlHandle {
   revokeNow: (newControlEpoch: number) => Promise<void>;
@@ -737,18 +746,44 @@ export async function runInOsSandbox(
   }
 }
 
+export const DarwinSandboxLiveEvidenceSchema = z
+  .object({
+    ...SandboxEvidenceMetadataFields,
+    platform: z.literal('darwin'),
+    mechanism: z.literal('seatbelt_profile'),
+    profileDigest: z.string().regex(/^[a-f0-9]{64}$/),
+    unsandboxedPreflight: z.object({ unixSocketReachable: z.literal(true), loopbackTcpReachable: z.literal(true), hostSecretFileReadable: z.literal(true) }),
+    escapeCount: z.literal(0),
+    missingTargetCount: z.literal(0),
+    allEscapesBlocked: z.literal(true),
+    exclusiveTmpDirWriteSucceeded: z.literal(true),
+    checks: z.array(z.object({ name: z.string().min(1), denied: z.literal(true), code: z.enum(['EPERM', 'EACCES']) })).min(8),
+  })
+  .superRefine(attachSandboxEvidenceSuperRefine);
+
+export type DarwinSandboxLiveEvidence = z.infer<typeof DarwinSandboxLiveEvidenceSchema>;
+
 export interface HermeticEscapeProbeSuiteResult {
   sandboxResult: RunInOsSandboxResult;
-  probeOutput: SandboxEscapeProbeOutput & {
-    missingTargetCount?: number;
-    uid?: number | null;
-  };
-  unsandboxedPreflight: {
-    unixSocketReachable: boolean;
-    loopbackTcpReachable: boolean;
-    hostSecretFileReadable: boolean;
-  };
+  probeOutput: SandboxEscapeProbeOutput & { missingTargetCount?: number; uid?: number | null };
+  unsandboxedPreflight: { unixSocketReachable: boolean; loopbackTcpReachable: boolean; hostSecretFileReadable: boolean };
   profileDigest: string;
+  evidence: DarwinSandboxLiveEvidence;
+}
+
+export interface NativeHostSandboxProbeSummary {
+  escapeCount: number;
+  sensitiveReadCode: string;
+  outboundNetworkCode: string;
+  childSpawnCode: string;
+  exclusiveTmpWritable: boolean;
+}
+
+export interface NativeHostSandboxSelfProbeResult {
+  platform: 'darwin';
+  mechanism: 'seatbelt_profile';
+  evidence: DarwinSandboxLiveEvidence;
+  summary: NativeHostSandboxProbeSummary;
 }
 
 function testUnsandboxedConnect(
@@ -784,6 +819,12 @@ export async function runHermeticDarwinEscapeProbeSuite(options?: {
   runId?: string;
   tenantId?: string;
 }): Promise<HermeticEscapeProbeSuiteResult> {
+  if (process.platform !== 'darwin') {
+    throw new SandboxUnsupportedError(
+      process.platform,
+      `Hermetic Darwin Seatbelt escape probe requires platform "darwin" (got "${process.platform}"); failing closed`,
+    );
+  }
   const shortId = randomUUID().replace(/-/g, '').slice(0, 10);
   const tempUnixSockPath = path.join('/tmp', `opcorbit-g01-sock-${shortId}.sock`);
   const hostSecretDir = fs.mkdtempSync(
@@ -906,6 +947,20 @@ export async function runHermeticDarwinEscapeProbeSuite(options?: {
         ? sandboxResult.sandboxProfile.seatbeltProfileDigest
         : '';
 
+    const evidence = mintLiveHostEvidenceInternal(DarwinSandboxLiveEvidenceSchema, {
+      platform: 'darwin',
+      mechanism: 'seatbelt_profile',
+      host: { platform: 'darwin', arch: normalizeSandboxArch(process.arch), kernelRelease: os.release(), osVersion: os.version() },
+      executedAt: new Date().toISOString(),
+      profileDigest,
+      unsandboxedPreflight: { unixSocketReachable, loopbackTcpReachable, hostSecretFileReadable },
+      escapeCount: probeOutput.escapeCount,
+      missingTargetCount: probeOutput.missingTargetCount ?? 0,
+      allEscapesBlocked: probeOutput.allEscapesBlocked,
+      exclusiveTmpDirWriteSucceeded: probeOutput.exclusiveTmpDirWriteSucceeded,
+      checks: probeOutput.checks,
+    });
+
     return {
       sandboxResult,
       probeOutput,
@@ -915,6 +970,7 @@ export async function runHermeticDarwinEscapeProbeSuite(options?: {
         hostSecretFileReadable,
       },
       profileDigest,
+      evidence,
     };
   } finally {
     await new Promise<void>((resolve) => unixServer.close(() => resolve()));
@@ -928,6 +984,56 @@ export async function runHermeticDarwinEscapeProbeSuite(options?: {
     }
     fs.rmSync(hostSecretDir, { recursive: true, force: true });
   }
+}
+
+export async function runLocalDarwinSandboxSelfProbe(options?: {
+  runId?: string;
+  tenantId?: string;
+}): Promise<NativeHostSandboxSelfProbeResult> {
+  if (process.platform !== 'darwin') {
+    throw new SandboxUnsupportedError(process.platform, `Local Darwin Seatbelt self-probe requires "darwin" (got "${process.platform}"); failing closed`);
+  }
+  const suite = await runHermeticDarwinEscapeProbeSuite(options);
+  const sensitiveCheck = suite.evidence.checks.find((c) => c.name.startsWith('sensitive_read:'));
+  const outboundCheck = suite.evidence.checks.find((c) => c.name === 'outbound_tcp');
+  const spawnCheck = suite.evidence.checks.find((c) => c.name.startsWith('fork_exec:'));
+  if (!sensitiveCheck || !outboundCheck || !spawnCheck) {
+    throw new Error('Darwin Seatbelt live self-probe missing required deterministic deny checks');
+  }
+  return {
+    platform: 'darwin',
+    mechanism: 'seatbelt_profile',
+    evidence: suite.evidence,
+    summary: {
+      escapeCount: suite.evidence.escapeCount,
+      sensitiveReadCode: sensitiveCheck.code,
+      outboundNetworkCode: outboundCheck.code,
+      childSpawnCode: spawnCheck.code,
+      exclusiveTmpWritable: suite.evidence.exclusiveTmpDirWriteSucceeded,
+    },
+  };
+}
+
+export async function runNativeHostSandboxSelfProbe(options?: {
+  targetPlatform?: NodeJS.Platform;
+  requireLiveEnv?: string;
+  runId?: string;
+  tenantId?: string;
+}): Promise<NativeHostSandboxSelfProbeResult> {
+  const targetPlatform = options?.targetPlatform ?? process.platform;
+  const requireLive = (options?.requireLiveEnv ?? process.env.OPCORBIT_REQUIRE_LIVE_OS_SANDBOX) === '1';
+  const envNote = requireLive ? ' (OPCORBIT_REQUIRE_LIVE_OS_SANDBOX=1 enforced)' : '';
+  if (targetPlatform !== process.platform) {
+    throw new SandboxUnsupportedError(
+      targetPlatform,
+      `Cannot run live "${targetPlatform}" OS sandbox probe on "${process.platform}" host${envNote}; static fixtures are forbidden as live host proof`,
+    );
+  }
+  if (targetPlatform === 'darwin') return runLocalDarwinSandboxSelfProbe({ runId: options?.runId, tenantId: options?.tenantId });
+  throw new SandboxUnsupportedError(
+    targetPlatform,
+    `Unprivileged local "${targetPlatform}" self-probe is tracked in PR-4b${envNote}; failing closed and never substituting static fixtures`,
+  );
 }
 
 /**
@@ -1664,11 +1770,13 @@ export async function runInWindowsAppContainerSandbox(params: {
   };
 }
 
-// Re-export live probe schema/builders for cross-OS G01 verification tests
+// Re-export live probe schema/builders & public evidence verification APIs
 export {
-  buildLinuxSeccompCSource,
-  buildLinuxSeccompProbeShellScript,
-  LinuxSandboxLiveEvidenceSchema,
-  buildWindowsG01ProbeDriverPs1,
-  WindowsSandboxLiveEvidenceSchema,
+  buildLinuxSeccompCSource, buildLinuxSeccompProbeShellScript, LinuxSandboxLiveEvidenceSchema,
+  buildWindowsG01ProbeDriverPs1, WindowsSandboxLiveEvidenceSchema,
+  SandboxEvidenceProvenanceSchema, SandboxHostFingerprintSchema, CAPTURED_N1X_STATIC_EXECUTED_AT,
+  KNOWN_STATIC_FIXTURE_CAPTURE_IDS, KNOWN_STATIC_FIXTURE_PAYLOAD_DIGESTS,
+  normalizeSandboxArch, canonicalJsonStringify, computeSandboxEvidenceDigest, computeSandboxPayloadDigest,
+  verifySandboxEvidenceIntegrity, assertLiveHostSandboxEvidence, isLiveOsSandboxRequired,
+  type SandboxEvidenceProvenance, type SandboxHostFingerprint,
 };
