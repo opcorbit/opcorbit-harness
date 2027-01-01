@@ -19,7 +19,7 @@ export const DEFAULT_NONCE_TTL_MS = 120_000;
 export const DEFAULT_NONCE_MAX_ENTRIES = 50_000;
 
 const NONCE_PATTERN = /^[A-Za-z0-9_-]{16,128}$/;
-const HEX_SHA256_PATTERN = /^[0-9a-f]{64}$/i;
+const HEX_SHA256_PATTERN = /^[0-9a-f]{64}$/;
 
 export function computeBodySha256Hex(rawBody: Buffer | Uint8Array | string = ''): string {
   return createHash('sha256').update(rawBody).digest('hex');
@@ -115,28 +115,18 @@ export class NonceReplayGuard {
         this.seen.delete(nonce);
       }
     }
-    if (this.seen.size > this.maxEntries) {
-      const overflow = this.seen.size - this.maxEntries;
-      let removed = 0;
-      for (const nonce of this.seen.keys()) {
-        this.seen.delete(nonce);
-        removed += 1;
-        if (removed >= overflow) break;
-      }
-    }
   }
 
   /**
    * Returns true if the nonce has not been seen before (and records it atomically);
-   * returns false if it is a replay within the TTL window.
+   * Rejects replays and refuses new entries when the cache is full.
    */
-  consume(nonce: string, nowMs = Date.now()): boolean {
+  consume(nonce: string, nowMs = Date.now(), expiresAfterMs = nowMs): boolean {
     this.prune(nowMs);
-    const existingExpiry = this.seen.get(nonce);
-    if (existingExpiry !== undefined && existingExpiry > nowMs) {
+    if (this.seen.has(nonce) || this.seen.size >= this.maxEntries) {
       return false;
     }
-    this.seen.set(nonce, nowMs + this.ttlMs);
+    this.seen.set(nonce, Math.max(nowMs + this.ttlMs, expiresAfterMs));
     return true;
   }
 
@@ -165,17 +155,15 @@ export type RunnerAuthVerificationResult =
 function readSingleHeader(
   headers: IncomingHttpHeaders | Record<string, string | string[] | undefined>,
   name: string,
-): string | null {
-  const raw = headers[name] ?? headers[name.toLowerCase()];
-  if (typeof raw === 'string') {
-    const trimmed = raw.trim();
-    return trimmed.length > 0 ? trimmed : null;
-  }
-  if (Array.isArray(raw) && raw.length === 1 && typeof raw[0] === 'string') {
-    const trimmed = raw[0].trim();
-    return trimmed.length > 0 ? trimmed : null;
-  }
-  return null;
+): string | null | undefined {
+  const matches = Object.entries(headers).filter(([key]) => key.toLowerCase() === name);
+  if (matches.length > 1) return null;
+  const raw = matches[0]?.[1];
+  if (raw === undefined) return undefined;
+  const value = Array.isArray(raw) && raw.length === 1 ? raw[0] : raw;
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  return trimmed && !trimmed.includes(',') ? trimmed : null;
 }
 
 export function verifyRunnerRequest(params: {
@@ -191,13 +179,13 @@ export function verifyRunnerRequest(params: {
   const timestampRaw = readSingleHeader(params.headers, RUNNER_HEADER_TIMESTAMP);
   const nonce = readSingleHeader(params.headers, RUNNER_HEADER_NONCE);
   const signature = readSingleHeader(params.headers, RUNNER_HEADER_SIGNATURE);
-  const keyId = readSingleHeader(params.headers, RUNNER_HEADER_KEY_ID) ?? 'default';
+  const keyId = readSingleHeader(params.headers, RUNNER_HEADER_KEY_ID);
 
-  if (!timestampRaw || !nonce || !signature) {
+  if (!timestampRaw || !nonce || !signature || keyId === null) {
     return {
       ok: false,
       code: ERR_RUNNER_AUTH_MISSING_HEADERS,
-      message: 'Missing required HMAC authentication headers (timestamp, nonce, signature).',
+      message: 'Missing or ambiguous runner HMAC authentication headers.',
     };
   }
 
@@ -246,7 +234,7 @@ export function verifyRunnerRequest(params: {
   });
 
   const expectedBuf = Buffer.from(expectedHex, 'hex');
-  const providedBuf = Buffer.from(signature.toLowerCase(), 'hex');
+  const providedBuf = Buffer.from(signature, 'hex');
 
   if (
     expectedBuf.length !== providedBuf.length ||
@@ -261,11 +249,12 @@ export function verifyRunnerRequest(params: {
 
   // Only consume nonce after signature validation succeeds so forged requests cannot pollute replay state,
   // while any replay of a valid signed request is deterministically rejected with 401.
-  if (!params.replayGuard.consume(nonce, nowMs)) {
+  // The skew boundary is inclusive. Keep the reservation for that last millisecond.
+  if (!params.replayGuard.consume(nonce, nowMs, timestampMs + maxSkewMs + 1)) {
     return {
       ok: false,
       code: ERR_RUNNER_AUTH_NONCE_REPLAY,
-      message: 'Replayed runner authentication nonce rejected.',
+      message: 'Runner authentication nonce rejected (replay or cache capacity).',
     };
   }
 
@@ -273,6 +262,6 @@ export function verifyRunnerRequest(params: {
     ok: true,
     timestampMs,
     nonce,
-    keyId,
+    keyId: keyId ?? 'default',
   };
 }

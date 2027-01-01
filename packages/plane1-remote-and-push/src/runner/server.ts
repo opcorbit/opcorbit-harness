@@ -660,7 +660,7 @@ export class RemoteRunnerServer {
       method,
       pathWithQuery,
       rawBody,
-      headers: req.headers,
+      headers: req.headersDistinct,
       replayGuard: this.replayGuard,
       nowMs: this.now(),
       maxSkewMs: this.maxSkewMs,

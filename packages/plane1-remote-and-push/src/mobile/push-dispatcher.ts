@@ -168,10 +168,10 @@ export class MobilePushDispatcher {
       actorId,
       deviceId,
     });
-    if (registration.controlEpoch < revokedFloor) {
+    if (registration.controlEpoch <= revokedFloor) {
       throw new PushDispatcherError(
         ERR_PUSH_TOKEN_STALE_CONTROL_EPOCH,
-        `Refused stale push token registration for device "${deviceId}": controlEpoch ${registration.controlEpoch} < revoked floor ${revokedFloor}.`,
+        `Refused push token registration at controlEpoch ${registration.controlEpoch} with revocation through epoch ${revokedFloor}.`,
       );
     }
 

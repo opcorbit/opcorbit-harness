@@ -11,7 +11,7 @@ function isValidEntityId(entityId: string): boolean {
 function assertValidEntityId(entityId: string, label: string): string {
   const trimmed = entityId.trim();
   if (!isValidEntityId(trimmed)) {
-    throw new Error(`Invalid ${label} for deep link: "${entityId}"`);
+    throw new Error(`Invalid ${label} for deep link.`);
   }
   return trimmed;
 }
