@@ -9,9 +9,11 @@ const repoRoot = path.resolve(desktopRoot, '../..');
 export default defineConfig({
   plugins: [react()],
   clearScreen: false,
+  define: { __WB30_WEB_PREVIEW__: 'false' },
   resolve: {
     dedupe: ['react', 'react-dom', 'lucide-react'],
     alias: [
+      { find: '@features', replacement: path.resolve(repoRoot, 'features') },
       {
         find: 'react',
         replacement: path.resolve(desktopRoot, 'node_modules/react'),
@@ -71,7 +73,7 @@ export default defineConfig({
   },
   envPrefix: ['VITE_', 'TAURI_ENV_'],
   build: {
-    target: 'safari15',
+    target: 'safari17',
     minify: 'esbuild',
     sourcemap: false,
     outDir: 'dist',

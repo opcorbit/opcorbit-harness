@@ -7,11 +7,16 @@ import {
   type DesktopSpeechEvent,
 } from '../lib/tauriBridge';
 
+const workForm = '.wb30-workbench form[aria-label="消息输入"]';
+const inputSelector = `${workForm} textarea[aria-label="消息"], textarea[data-testid="composer-textarea"]`;
+const modalSelector = 'dialog[open], [role="dialog"][aria-modal="true"]';
+
 export function injectTranscriptIntoComposer(doc: Document, text: string): boolean {
-  const area = doc.querySelector<HTMLTextAreaElement>('textarea[data-testid="composer-textarea"]');
+  const area = doc.querySelector<HTMLTextAreaElement>(inputSelector);
   const view = doc.defaultView;
   const words = text.trim();
-  if (!view || !area || !words || area.disabled || area.readOnly || !area.isConnected) return false;
+  if (!view || !area || !words || area.disabled || area.readOnly || !area.isConnected ||
+      area.closest('[inert]') || doc.querySelector(modalSelector)) return false;
   const set = Object.getOwnPropertyDescriptor(view.HTMLTextAreaElement.prototype, 'value')?.set;
   if (!set) return false;
   const next = area.value + (area.value && !/\s$/u.test(area.value) ? ' ' : '') + words;
@@ -45,6 +50,7 @@ export function SpeechDictationBridge({
 
 function DictationPanel({ sessionViewGenerationRef }: { sessionViewGenerationRef: RefObject<number> }) {
   const [phase, setPhase] = useState<Phase>('checking');
+  const [obscured, setObscured] = useState(false);
   const [preview, setPreview] = useState('');
   const [hint, setHint] = useState('');
   const [draft, setDraft] = useState('');
@@ -59,14 +65,16 @@ function DictationPanel({ sessionViewGenerationRef }: { sessionViewGenerationRef
     if (!panel || !workspace) return;
     let composer: Element | null = null;
     const position = () => {
-      const bottom = workspace.getBoundingClientRect().bottom;
+      const { bottom, right } = workspace.getBoundingClientRect();
       const edge = composer?.getBoundingClientRect();
+      panel.style.right = `${edge ? Math.max(16, right - edge.right) : 16}px`;
       const clearance = edge?.height ? bottom - edge.top + 10 : 16;
       panel.style.bottom = `${Math.max(16, Math.min(clearance, workspace.clientHeight - panel.offsetHeight))}px`;
     };
     const resize = new ResizeObserver(position);
     const attach = () => {
-      const next = workspace.querySelector('[data-testid="queued-composer"]');
+      const next = workspace.querySelector(`${workForm}, [data-testid="queued-composer"]`);
+      setObscured(!next || Boolean(next.closest('[inert]') || document.querySelector(modalSelector)));
       if (composer === next) return;
       if (composer) resize.unobserve(composer);
       composer = next;
@@ -74,7 +82,7 @@ function DictationPanel({ sessionViewGenerationRef }: { sessionViewGenerationRef
       position();
     };
     const mounts = new MutationObserver(attach);
-    mounts.observe(workspace, { subtree: true, childList: true });
+    mounts.observe(document.body, { subtree: true, childList: true, attributes: true, attributeFilter: ['inert', 'open', 'aria-modal'] });
     resize.observe(workspace);
     resize.observe(panel);
     attach();
@@ -86,6 +94,7 @@ function DictationPanel({ sessionViewGenerationRef }: { sessionViewGenerationRef
     let disposed = false;
     let unlisten: (() => void) | undefined;
     let active: number | null = null;
+    let target: Element | null = null;
     let starting = false;
     let stopping = false;
     // The native recognition callback may beat the invoke receipt.
@@ -119,7 +128,10 @@ function DictationPanel({ sessionViewGenerationRef }: { sessionViewGenerationRef
         return;
       }
       idle(event.hint);
-      if (event.kind === 'final') append(event.text);
+      if (event.kind === 'final') {
+        if (target && target === document.querySelector(inputSelector)) append(event.text);
+        else setDraft(event.text);
+      }
     }
 
     async function toggle() {
@@ -141,6 +153,7 @@ function DictationPanel({ sessionViewGenerationRef }: { sessionViewGenerationRef
         return;
       }
       starting = true;
+      target = document.querySelector(inputSelector);
       early = undefined;
       setPhase('starting');
       nativePending.current = true;
@@ -203,12 +216,17 @@ function DictationPanel({ sessionViewGenerationRef }: { sessionViewGenerationRef
     };
   }, [sessionViewGenerationRef]);
 
+  // A modal can open while the OS permission sheet or Start receipt is pending.
+  useEffect(() => {
+    if (obscured && phase === 'listening') controls.current?.toggle();
+  }, [obscured, phase]);
+
   const listening = phase === 'listening';
   const busy = phase === 'checking' || phase === 'starting' || phase === 'stopping';
   const label = listening ? '停止听写' : phase === 'starting' ? '正在准备' : phase === 'stopping' ? '正在停止' : '听写';
   return (
     <aside ref={bar} aria-label="本机听写" data-testid="speech-dictation"
-      style={{ position: 'absolute', right: 16, bottom: 16, zIndex: 35, display: 'flex',
+      style={{ position: 'absolute', right: 16, bottom: 16, zIndex: 35, display: 'flex', visibility: obscured ? 'hidden' : 'visible',
         flexDirection: 'column', alignItems: 'flex-end', gap: 6, maxWidth: 'min(340px, 90%)' }}>
       {(draft || preview || hint || listening) && (
         <div role="status" style={{ background: 'var(--bg)', color: 'var(--sub)', padding: '9px 12px',

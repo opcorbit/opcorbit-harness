@@ -188,6 +188,9 @@ export type UnifiedWorkbenchProps = {
   platformCapabilities?: WorkbenchPlatformCapabilities & { readonly overlayTitleBar?: boolean };
   desktopChrome?: DesktopChromeConfig;
   runtimeHealth?: WorkbenchRuntimeHealth;
+  theme?: 'light' | 'dark';
+  onThemeChange?: (theme: 'light' | 'dark') => void;
+  statusSlot?: (className: string) => ReactNode;
   onRetryRuntime?: () => void | Promise<void>;
   storyOverlaySlot?: (props: StoryOverlaySlotProps) => ReactNode;
   disableUrlSync?: boolean;
@@ -348,7 +351,7 @@ function isNetworkFailureError(err: unknown): boolean {
 }
 
 export function UnifiedWorkbench({
-  desktopChrome, platformCapabilities,
+  desktopChrome, platformCapabilities, theme: hostTheme, onThemeChange, statusSlot,
   adapter, state, profile, readOnly: hostReadOnly, chromeVariant = 'web', runtimeHealth = 'connected', onRetryRuntime, storyOverlaySlot, disableUrlSync = false,
 }: UnifiedWorkbenchProps) {
   const isDesktop = chromeVariant === 'desktop';
@@ -552,7 +555,8 @@ export function UnifiedWorkbench({
   const [searchError, setSearchError] = useState(false);
   const [expanded, expand] = useState(true);
   const handledLegacyHash = useRef('');
-  const [dark, setDark] = useState(false);
+  const [localDark, setDark] = useState(false);
+  const dark = hostTheme ? hostTheme === 'dark' : localDark;
   const [notice, setNotice] = useState('');
   const [busy, setBusy] = useState(false);
   const [drafts, setDrafts] = useState<Array<Draft & { botId: string }>>();
@@ -1105,11 +1109,11 @@ export function UnifiedWorkbench({
       };
       setStars(read('stars'));
       setLater(read('later'));
-      setDark(localStorage.getItem('orbit-theme') === 'dark');
+      if (!hostTheme) setDark(localStorage.getItem('orbit-theme') === 'dark');
     } catch {
       setNotice('浏览器偏好读取失败');
     }
-  }, [scope, index]);
+  }, [scope, index, hostTheme]);
   useEffect(() => {
     if (!notice) return;
     const timer = setTimeout(() => setNotice(''), 4800);
@@ -1373,6 +1377,7 @@ export function UnifiedWorkbench({
   }
   function theme() {
     if (writeLocked) return;
+    if (hostTheme) return onThemeChange?.(dark ? 'light' : 'dark');
     setDark(!dark);
     try {
       localStorage.setItem('orbit-theme', dark ? 'light' : 'dark');
@@ -4583,6 +4588,7 @@ export function UnifiedWorkbench({
           search: '按文字搜索当前项目。',
         }}
         suppressPartialNotices={isDesktop}
+        statusSlot={statusSlot}
         byosNoticeCapsule={isDesktop ? {
           label: '内部自用模式',
           fullNotice: IP01_INTERNAL_NOTICE,
