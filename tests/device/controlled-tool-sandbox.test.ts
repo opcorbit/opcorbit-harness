@@ -14,10 +14,13 @@ import {
   assertExactPartitionNotRevokedSync, createControlEpochMemory, publicEpochToInternalBucket, publishRevocationEpochAtomic,
   setControlHealthSync, writeHeartbeatSync, CONTROL_HEALTH_OK,
 } from '@/control-plane/epoch-memory';
+import { prepareControlledTool } from '@/worker/controlled-tool';
 import { linuxControlledTool } from '@/worker/os-runners/linux-controlled-tool';
 import { linuxDelegation, waitForLinuxCgroupReady } from '@/worker/os-runners/linux-seccomp-runner';
-import { buildLinuxSandboxSpec } from '@/worker/sandbox-profiles';
-import { runInOsSandbox, type RunInOsSandboxOptions, type SandboxControlHandle } from '@/worker/sandbox-runner';
+import { buildDarwinSandboxSpec, buildLinuxSandboxSpec, SandboxUnsupportedError } from '@/worker/sandbox-profiles';
+import {
+  runInLinuxSeccompSandbox, runInOsSandbox, type RunInOsSandboxOptions, type SandboxControlHandle,
+} from '@/worker/sandbox-runner';
 
 const scope = {
   tenantId: 'tenant_test', actorId: 'actor_test', conversationId: 'conv_test',
@@ -32,6 +35,7 @@ function request(
   op = 'quote_line_total', raw = {}, rows: unknown[] = [], args = raw,
   setup: {
     n1x?: boolean;
+    issueOnly?: boolean;
     memory?: ReturnType<typeof createControlEpochMemory>;
     expectedTenantEpoch?: number;
     expectedOpportunityEpoch?: number | null;
@@ -69,13 +73,15 @@ function request(
       canonicalArgsSha256, rejectedInjections: [],
     },
   });
-  tickets.consumeTicket({
-    ...binding, args: raw,
-    checkRevocationSync() {
-      checkPartitions();
-      return { revoked: false, currentControlEpoch: context.controlEpoch };
-    },
-  });
+  if (!setup.issueOnly) {
+    tickets.consumeTicket({
+      ...binding, args: raw,
+      checkRevocationSync() {
+        checkPartitions();
+        return { revoked: false, currentControlEpoch: context.controlEpoch };
+      },
+    });
+  }
   const task = {
     kind: 'controlled_tool', op, args, rawArgs, canonicalArgsSha256,
     ticketId: binding.ticketId, callId: binding.callId, operationId: binding.operationId,
@@ -431,6 +437,37 @@ const ordinary = {
 };
 
 describe('O02/O04 profile and capability boundaries', () => {
+  it.each(['absent authority', 'missing', 'issued', 'reused'])('rejects Linux authorization for %s', async state => {
+    const r = request('quote_line_total', line, [], line, { issueOnly: state === 'issued' });
+    if (state === 'absent authority') delete r.options.authorization;
+    if (state === 'missing') r.task.ticketId = 'absent';
+    if (state === 'reused') linuxControlledTool.authorize(r.options, 5000);
+    const attempt = preflight('linux', r.options);
+    await expect(attempt).rejects.not.toBeInstanceOf(SandboxUnsupportedError);
+    await expect(attempt).rejects.toThrow(/Missing or reused ticket/);
+    await expect(attempt).rejects.toMatchObject({ code: 'ERR_ASSERTION' });
+  });
+
+  it('spends the Darwin permit on a rejected legacy Linux dispatch', async () => {
+    const { options } = quote();
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'controlled-dispatch-'));
+    try {
+      const sandboxSpec = buildLinuxSandboxSpec({ exclusiveTmpDir: root });
+      await expect(runInLinuxSeccompSandbox({
+        options, sandboxSpec, exclusiveTmpDir: root, hostLaunchDir: root, timeoutMs: 5000,
+      })).rejects.toMatchObject({ code: 'SANDBOX_UNSUPPORTED', platform: 'linux' });
+      expect(fs.readdirSync(root)).toEqual([]);
+      if (process.platform === 'darwin') {
+        await expect(runInOsSandbox(options)).rejects.toThrow(/Missing or reused ticket/);
+      } else {
+        const { profile } = buildDarwinSandboxSpec({ exclusiveTmpDir: root });
+        expect(() => prepareControlledTool(options, profile, 5000)).toThrow(/Missing or reused ticket/);
+      }
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it('rejects an object in the operation slot without invoking caller code', () => {
     const r = quote();
     let calls = 0;
@@ -484,17 +521,23 @@ describe('O02/O04 profile and capability boundaries', () => {
     expect(() => linuxDelegation(1000, '0::/../example', mounts, () => true)).toThrow(/membership/);
   });
 
-  it('rejects Windows before creating any files', async () => {
-    const r = quote();
-    r.options.baseTmpDir = path.join(os.tmpdir(), 'not-a-sandbox-base-' + randomBytes(8).toString('hex'));
+  // Only exercise routing and pre-launch rejection here. Native device tests run on the actual OS.
+  async function preflight(platform: 'linux' | 'win32', options: RunInOsSandboxOptions) {
+    if (platform === process.platform) return runInOsSandbox(options);
     const descriptor = Object.getOwnPropertyDescriptor(process, 'platform')!;
     try {
-      Object.defineProperty(process, 'platform', { value: 'win32' });
-      await expect(runInOsSandbox(r.options)).rejects.toMatchObject({ code: 'SANDBOX_UNSUPPORTED', platform: 'win32' });
-      expect(fs.existsSync(r.options.baseTmpDir)).toBe(false);
+      Object.defineProperty(process, 'platform', { value: platform });
+      return await runInOsSandbox(options);
     } finally {
       Object.defineProperty(process, 'platform', descriptor);
     }
+  }
+
+  it('rejects Windows before creating any files', async () => {
+    const r = quote();
+    r.options.baseTmpDir = path.join(os.tmpdir(), 'not-a-sandbox-base-' + randomBytes(8).toString('hex'));
+    await expect(preflight('win32', r.options)).rejects.toMatchObject({ code: 'SANDBOX_UNSUPPORTED', platform: 'win32' });
+    expect(fs.existsSync(r.options.baseTmpDir)).toBe(false);
   });
 });
 
@@ -568,6 +611,20 @@ int main(void) {
 });
 
 describe.runIf(linux)('O03 native Linux lifecycle', () => {
+  it('preserves launch diagnostics and gives an elapsed deadline priority', async () => {
+    const absent = path.join(os.tmpdir(), 'absent-launch-' + randomBytes(8).toString('hex'));
+    const prepare = (ms: number) =>
+      linuxControlledTool.prepareLinuxLaunch(absent, absent, 'nobody', performance.now() + ms);
+    const failed = prepare(5000);
+    await expect(failed).rejects.toMatchObject({
+      code: 'SANDBOX_UNSUPPORTED', cause: { code: 'ENOENT' }, message: expect.stringContaining('ENOENT'),
+    });
+    await expect(failed).rejects.not.toThrow(absent);
+    const expired = prepare(-1);
+    await expect(expired).rejects.toThrow(/Controlled tool timeout/);
+    await expect(expired).rejects.not.toBeInstanceOf(SandboxUnsupportedError);
+  });
+
   it.each([1, 512, 'utf8'] as const)('I05 places the digest before the large input in %s chunks', async size => {
     const r = request('opportunity_evidence_read', opportunity, receipts(16, 64));
     let length = 0;

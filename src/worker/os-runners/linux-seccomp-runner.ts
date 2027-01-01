@@ -98,30 +98,30 @@ export async function waitForLinuxCgroupReady(child: ChildProcess, deadline: num
   };
 
   check();
-  const { promise, resolve, reject } = Promise.withResolvers<Buffer>();
-  const onExit = () => reject(missing());
-  const onAbort = () => reject(signal?.reason);
-  const timer = setTimeout(() => reject(timeout()), deadline - performance.now());
-  try {
+  let cleanup: (() => void) | undefined;
+  const ready = await new Promise<Buffer>((resolve, reject) => {
+    const onExit = () => reject(missing());
+    const onAbort = () => reject(signal?.reason);
+    const timer = setTimeout(() => reject(timeout()), deadline - performance.now());
+    cleanup = () => {
+      clearTimeout(timer);
+      child.off('exit', onExit);
+      gate.off('end', onExit);
+      gate.off('close', onExit);
+      gate.off('error', reject);
+      gate.off('data', resolve);
+      signal?.removeEventListener('abort', onAbort);
+    };
     child.once('exit', onExit);
     gate.once('end', onExit);
     gate.once('close', onExit);
     gate.once('error', reject);
     signal?.addEventListener('abort', onAbort, { once: true });
     gate.once('data', resolve);
-    const ready = await promise;
-    check();
-    if (!ready.equals(Buffer.from('R'))) throw unsupported('Invalid cgroup ready byte');
-    return gate;
-  } finally {
-    clearTimeout(timer);
-    child.off('exit', onExit);
-    gate.off('end', onExit);
-    gate.off('close', onExit);
-    gate.off('error', reject);
-    gate.off('data', resolve);
-    signal?.removeEventListener('abort', onAbort);
-  }
+  }).finally(() => cleanup?.());
+  check();
+  if (!ready.equals(Buffer.from('R'))) throw unsupported('Invalid cgroup ready byte');
+  return gate;
 }
 
 const DenyProbeSchema = z.object({

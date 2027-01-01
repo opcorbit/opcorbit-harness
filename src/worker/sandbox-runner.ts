@@ -16,7 +16,7 @@ import {
   readExactPartitionBucketSync,
   type ControlEpochMemoryView,
 } from '@/control-plane/epoch-memory';
-import { controlledToolSource, prepareControlledTool } from './controlled-tool';
+import { claimControlledTicket, controlledToolSource, prepareControlledTool } from './controlled-tool';
 import { linuxControlledTool } from './os-runners/linux-controlled-tool';
 import {
   EXECUTOR_IPC_VERSION,
@@ -517,7 +517,7 @@ export async function runInOsSandbox(
     fs.chmodSync(hostLaunchDir, 0o700);
     const childScriptPath = path.join(hostLaunchDir, 'worker.mjs');
     const seatbeltProfilePath = path.join(hostLaunchDir, 'seatbelt.sb');
-    if (controlled) assert(authorization?.tickets instanceof TicketEgressGuard);
+    if (controlled) assert(authorization?.tickets instanceof TicketEgressGuard, 'Missing or reused ticket');
     const linuxRequest = controlled && process.platform === 'linux'
       ? linuxControlledTool.authorize(options, timeoutMs) : undefined;
     let darwin;
@@ -593,8 +593,10 @@ export async function runInOsSandbox(
     }
 
     // P1-1: Resolve low-privilege OS user honestly and apply uid/gid drop ONLY when host supports it
-    const { canDropPrivilege, targetUid, targetGid, hostUid, lowPrivOsUser } =
-      resolveLowPrivUserPlan(options.lowPrivOsUser ?? (linuxRequest && process.getuid?.() === 0 ? 'nobody' : undefined));
+    const requestedOsUser = linuxRequest && process.getuid?.() === 0
+      ? options.lowPrivOsUser ?? process.env.OPCORBIT_SANDBOX_OS_USER ?? 'nobody'
+      : options.lowPrivOsUser;
+    const { canDropPrivilege, targetUid, targetGid, hostUid, lowPrivOsUser } = resolveLowPrivUserPlan(requestedOsUser);
     const dropRequired = (linuxRequest && hostUid === 0) ||
       options.requireLowPrivUser === true || process.env.OPCORBIT_REQUIRE_SANDBOX_PRIV_DROP === '1';
     if (permit && dropRequired && !canDropPrivilege) {
@@ -792,7 +794,11 @@ export async function runInOsSandbox(
       clearTimeout(killTimer);
       abortSignal?.removeEventListener('abort', onAbort);
       ipc.closeChannels();
-      linux?.cleanup();
+      try {
+        linux?.cleanup();
+      } catch (cleanupError) {
+        if (!protocolError) throw cleanupError;
+      }
     }
 
     if (protocolError) throw protocolError;
@@ -1665,7 +1671,7 @@ export async function runInLinuxSeccompSandbox(params: {
 
   if (isControlledTask(options.task, 'linux')) {
     // A failed attempt through the legacy entry also spends the one-shot dispatch permit.
-    linuxControlledTool.claim(options);
+    claimControlledTicket(options);
     throw new SandboxUnsupportedError('linux', 'Controlled tasks require async IPC');
   }
   const startFrame = legacyStart(options, sandboxSpec.profile, timeoutMs);

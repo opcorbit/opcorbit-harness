@@ -178,7 +178,7 @@ describe.runIf(process.platform === 'darwin')('Darwin controlled tool', () => {
   });
 });
 
-it.each(['linux', 'win32'])('I04 refuses %s before preparing a legacy task', async platform => {
+it.each(['linux', 'win32'])('I04 refuses the legacy %s entry and rejects a subsequent dispatch', async platform => {
   const { options } = quote();
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'controlled-refusal-'));
   options.baseTmpDir = root;
@@ -189,7 +189,9 @@ it.each(['linux', 'win32'])('I04 refuses %s before preparing a legacy task', asy
     const original = Object.getOwnPropertyDescriptor(process, 'platform')!;
     try {
       Object.defineProperty(process, 'platform', { value: platform });
-      await expect(runInOsSandbox(options)).rejects.toMatchObject(unsupported);
+      const attempt = runInOsSandbox(options);
+      if (platform === 'win32') await expect(attempt).rejects.toMatchObject(unsupported);
+      else await expect(attempt).rejects.toThrow(/Missing or reused ticket/);
     } finally {
       Object.defineProperty(process, 'platform', original);
     }

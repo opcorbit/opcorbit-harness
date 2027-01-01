@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFile, type ChildProcess } from 'node:child_process';
+import { execFile, type ChildProcess, type ExecFileException } from 'node:child_process';
 import { randomUUID, timingSafeEqual } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -17,6 +17,7 @@ import { OpportunityIdSchema } from '@contracts/opportunity';
 import {
   assertNoNestedToolSwap, canonicalizeJson, parseStrictJson, sha256Hex, verifyCanonicalArgsMatch,
 } from '@/ai/provider-api/raw-validator';
+import { claimControlledTicket } from '../controlled-tool';
 import { encodeNdjsonFrame, MAX_IPC_FRAME_BYTES } from '../ipc-host';
 import type { RunInOsSandboxOptions } from '../sandbox-runner';
 import { SandboxUnsupportedError } from '../sandbox-profiles';
@@ -317,7 +318,7 @@ static void finish(Sha s, char out[65]) {
     unsigned char byte = bits >> shift;
     update(&s, &byte, 1);
   }
-  for (int i = 0; i < 8; ++i) sprintf(out + 8*i, "%08x", s.h[i]);
+  for (int i = 0; i < 8; ++i) snprintf(out + 8*i, 9, "%08x", s.h[i]);
 }
 
 static void digest(const void *data, size_t n, char out[65]) {
@@ -728,9 +729,10 @@ async function prepareLinuxLaunch(
   const sentinel = path.join(launch, 'sentinel');
   const options = () => ({
     cwd: launch, env: { ...env, TMPDIR: launch }, signal: abortSignal, killSignal: 'SIGKILL' as const,
-    timeout: Math.max(1, Math.floor(deadline - performance.now())), maxBuffer: 16384,
+    timeout: Math.max(1, Math.ceil(deadline - performance.now())), maxBuffer: 16384,
   });
   let probe;
+  let stage = compiled ? 'worker installation' : 'gcc compilation';
   try {
     if (!compiled) {
       const file = binary + '.c';
@@ -741,12 +743,19 @@ async function prepareLinuxLaunch(
       fs.unlinkSync(file);
     } else fs.writeFileSync(binary, compiled, { mode: 0o500, flag: 'wx' });
     fs.chmodSync(binary, 0o555);
+    stage = 'Landlock probe';
     const { stdout } = await execute(binary, ['--probe'], options());
     probe = measured.parse(JSON.parse(stdout));
-  } catch {
+  } catch (cause) {
     abortSignal?.throwIfAborted();
-    assert(performance.now() < deadline, 'Controlled tool timeout');
-    throw unsupported('Linux controlled tools require gcc, UAPI headers and Landlock ABI >= 3');
+    const failure: ExecFileException = cause instanceof Error ? cause : new Error('Unknown launch failure');
+    const timedOut = failure.killed && failure.signal === 'SIGKILL' && failure.code === null;
+    if (timedOut || performance.now() >= deadline) throw new Error('Controlled tool timeout', { cause });
+    const detail = failure.code ?? failure.signal ?? failure.name;
+    const error = unsupported(`Linux controlled tools require gcc, UAPI headers and Landlock ABI >= 3 (${stage}, ${detail})`);
+    // Retain compiler stderr and paths for local diagnostics without copying them into the public message.
+    Object.defineProperty(error, 'cause', { value: cause });
+    throw error;
   }
 
   const [abi, handled, allowed, rules, addressSpace, processes] = probe;
@@ -804,7 +813,6 @@ async function prepareLinuxLaunch(
 
 // Bind the consumed ticket and copy all caller-owned data before asynchronous compilation.
 // Only the measured Linux policy and its digest are deferred until the probe has returned.
-const dispatched = new WeakSet<object>();
 const id = z.string().min(1).max(128);
 const price = z.int().min(0).max(1_000_000_000);
 const qty = z.int().min(1).max(100_000);
@@ -857,19 +865,8 @@ function inspect(value: unknown, depth = 0): void {
   }
 }
 
-function claim(options: RunInOsSandboxOptions) {
-  assert(!types.isProxy(options.task));
-  const ticketId = Object.getOwnPropertyDescriptor(options.task, 'ticketId')?.value;
-  const ticket = options.authorization?.tickets.getTicket(ticketId);
-  if (!ticket || ticket.status !== 'consumed' || dispatched.has(ticket)) {
-    throw unsupported('Missing or reused ticket');
-  }
-  dispatched.add(ticket);
-  return ticket;
-}
-
 function authorize(options: RunInOsSandboxOptions, timeoutMs: number) {
-  const ticket = claim(options);
+  const ticket = claimControlledTicket(options);
   const auth = options.authorization;
   const input = options.task;
   assert(auth && input.kind === 'controlled_tool');
@@ -979,5 +976,5 @@ function authorize(options: RunInOsSandboxOptions, timeoutMs: number) {
 }
 
 export const linuxControlledTool = Object.freeze({
-  claim, authorize, prepareLinuxLaunch, buildLinuxControlledTool, verifyLeaf,
+  authorize, prepareLinuxLaunch, buildLinuxControlledTool, verifyLeaf,
 });
