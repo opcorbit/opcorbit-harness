@@ -398,6 +398,7 @@ export interface PreviewStateSuccessResult {
   ok: true;
   action: 'previewState';
   sessionId: string;
+  profileId?: string | null;
   status: 'active' | 'waiting_human_confirmation' | 'paused_captcha' | 'closed';
   url: string;
   title: string;
@@ -467,6 +468,8 @@ export interface BrowserOpsPolicyConfig {
 export interface BrowserOpsEngineOptions {
   /** Directory where PNG screenshots are written. Defaults to os.tmpdir()/opcorbit-browser-ops. */
   artifactDir?: string;
+  /** Optional persistent profile root directory. Defaults to sibling <artifactDir>-profiles. */
+  profileRootDir?: string;
   /** Default viewport dimensions. Defaults to 1280x800. */
   viewport?: { width: number; height: number };
   /** Headless Chromium flag. Defaults to true. */
@@ -488,3 +491,79 @@ export interface BrowserOpsEngineOptions {
   /** Default action timeout in milliseconds. Defaults to 15000. */
   defaultTimeoutMs?: number;
 }
+
+declare const PROFILE_ID_BRAND: unique symbol;
+export type ProfileId = string & { readonly [PROFILE_ID_BRAND]: 'ProfileId' };
+
+const RESERVED_PROFILE_NAMES = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$/;
+
+export const ProfileIdSchema = z
+  .string()
+  .regex(/^[a-z0-9][a-z0-9_-]{0,63}$/, 'profileId must match /^[a-z0-9][a-z0-9_-]{0,63}$/')
+  .refine((v) => !RESERVED_PROFILE_NAMES.test(v), 'profileId must not be a reserved device name');
+
+export type ProfileErrorCode =
+  | 'PROFILE_INVALID_ID'
+  | 'PROFILE_PATH_UNSAFE'
+  | 'PROFILE_NOT_FOUND'
+  | 'PROFILE_ALREADY_EXISTS'
+  | 'PROFILE_IN_USE'
+  | 'PROFILE_UNSUPPORTED_IN_CDP_MODE'
+  | 'SESSION_ALREADY_ACTIVE';
+
+export interface ProfileErrorResult {
+  ok: false;
+  code: ProfileErrorCode;
+  message: string;
+  profileId?: string;
+  sessionId?: string;
+  traceId?: string;
+  action?: 'createProfile' | 'listProfiles' | 'deleteProfile' | 'openWithProfile';
+}
+
+export interface ProfileMetadata {
+  schemaVersion: 1;
+  profileId: ProfileId;
+  label: string | null;
+  tenantId: string | null;
+  createdAt: string;
+  updatedAt: string;
+  lastOpenedAt: string | null;
+}
+
+export const CreateProfileInputSchema = z.object({
+  profileId: ProfileIdSchema,
+  label: z.string().min(1).max(120).optional(),
+  tenantId: z.string().min(1).max(128).optional(),
+});
+export type CreateProfileInput = z.infer<typeof CreateProfileInputSchema>;
+export interface CreateProfileSuccessResult { ok: true; action: 'createProfile'; profile: ProfileMetadata; profileDir: string; userDataDir: string; traceId?: string; }
+export type CreateProfileResult = CreateProfileSuccessResult | ProfileErrorResult;
+
+export const ListProfilesInputSchema = z.object({ tenantId: z.string().min(1).max(128).optional() });
+export type ListProfilesInput = z.infer<typeof ListProfilesInputSchema>;
+export interface ListProfilesSuccessResult { ok: true; action: 'listProfiles'; profileRootDir: string; profiles: ProfileMetadata[]; traceId?: string; }
+export type ListProfilesResult = ListProfilesSuccessResult | ProfileErrorResult;
+
+export const DeleteProfileInputSchema = z.object({ profileId: ProfileIdSchema });
+export type DeleteProfileInput = z.infer<typeof DeleteProfileInputSchema>;
+export interface DeleteProfileSuccessResult { ok: true; action: 'deleteProfile'; profileId: ProfileId; tenantId: string | null; deleted: true; traceId?: string; }
+export type DeleteProfileResult = DeleteProfileSuccessResult | ProfileErrorResult;
+
+export const OpenWithProfileInputSchema = z.object({
+  sessionId: SessionIdSchema,
+  profileId: ProfileIdSchema,
+  url: z.string().min(1).max(2048).optional(),
+  createIfMissing: z.boolean().optional(),
+  label: z.string().min(1).max(120).optional(),
+  tenantId: z.string().min(1).max(128).optional(),
+  waitUntil: WaitUntilSchema.optional(),
+  timeoutMs: z.number().int().min(100).max(60000).optional(),
+});
+export type OpenWithProfileInput = z.infer<typeof OpenWithProfileInputSchema>;
+export interface OpenWithProfileSuccessResult {
+  ok: true; action: 'openWithProfile'; sessionId: string; profileId: ProfileId;
+  url: string; title: string; httpStatus: number | null; durationMs: number; traceId: string;
+}
+export type OpenWithProfileResult =
+  | OpenWithProfileSuccessResult | ProfileErrorResult | PolicyBlockedResult | CaptchaHumanTakeoverResult;
