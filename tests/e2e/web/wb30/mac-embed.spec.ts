@@ -28,6 +28,7 @@ interface HarnessRenderConfig {
   readonly omitBotOverview?: boolean;
   readonly omitDirectory?: boolean;
   readonly theme?: 'light' | 'dark';
+  readonly withTopStatusBar?: boolean;
 }
 
 const MIME_BY_EXT: Readonly<Record<string, string>> = {
@@ -845,4 +846,318 @@ test('E-T2-01 (R1->R2 failed run reload recovery & mid-flight cancellation · #5
   await expect(chatNav.getByRole('button', { name: '首批试用方案', exact: true }).locator('[data-run-indicator="running"]')).toBeVisible();
   await page.getByRole('navigation', { name: '主导航' }).getByRole('button', { name: '首页', exact: true }).click();
   await expect(page.getByTestId('home-active-tasks').getByRole('button', { name: /首批试用方案/ })).toBeVisible();
+});
+
+test('E-T4-01 (desktop Cmd+K quick-switcher, Cmd+Backslash collapse, IME/<dialog open>/BotProfile leave guards, Web zero regression)', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await mountWorkbench(page, {
+    chromeVariant: 'desktop',
+    executionChannel: 'byos_internal_self_use',
+    fixturePreset: 'raw-ids-and-english-bots',
+    runtimePreset: 'live-status-and-tasks',
+    theme: 'light',
+  });
+
+  const mainEl = page.locator('main.wb30-main');
+  const navPanel = page.locator('aside[aria-labelledby]').first();
+  const workbenchEl = page.locator('.wb30-workbench');
+  const composerInput = page.getByRole('textbox', { name: '消息' });
+
+  // Negative control 1: <dialog open> blocks both Meta+K and Meta+Backslash
+  await page.evaluate(() => {
+    const dlg = document.createElement('dialog');
+    dlg.id = 'test-modal-guard';
+    dlg.setAttribute('open', '');
+    dlg.textContent = 'Modal guard';
+    document.body.appendChild(dlg);
+  });
+  await page.keyboard.press('Meta+k');
+  await expect(page.getByTestId('wb30-quick-switcher')).toHaveCount(0);
+  await page.keyboard.press('Meta+Backslash');
+  await expect(workbenchEl).not.toHaveAttribute('data-nav-collapsed', 'true');
+  await expect(navPanel).toBeVisible();
+  await page.evaluate(() => document.getElementById('test-modal-guard')?.remove());
+
+  // Negative control 2: IME composition (compositionstart & isComposing: true) blocks Meta+K and Meta+Backslash
+  await composerInput.focus();
+  await composerInput.evaluate((el) => el.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true })));
+  await page.keyboard.press('Meta+k');
+  await expect(page.getByTestId('wb30-quick-switcher')).toHaveCount(0);
+  await page.keyboard.press('Meta+Backslash');
+  await expect(workbenchEl).not.toHaveAttribute('data-nav-collapsed', 'true');
+  await composerInput.evaluate((el) => el.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true })));
+  await page.evaluate(() => {
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', metaKey: true, isComposing: true, bubbles: true }));
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: '\\', code: 'Backslash', metaKey: true, isComposing: true, bubbles: true }));
+  });
+  await expect(page.getByTestId('wb30-quick-switcher')).toHaveCount(0);
+  await expect(workbenchEl).not.toHaveAttribute('data-nav-collapsed', 'true');
+
+  // Cmd+\ collapses 240px secondary nav and grows main width by ~240px, then expands back
+  const beforeMainWidth = (await mainEl.boundingBox())!.width;
+  await page.keyboard.press('Meta+Backslash');
+  await expect(workbenchEl).toHaveAttribute('data-nav-collapsed', 'true');
+  await expect(navPanel).toBeHidden();
+  const collapsedMainWidth = (await mainEl.boundingBox())!.width;
+  expect(collapsedMainWidth - beforeMainWidth).toBeGreaterThanOrEqual(235);
+  expect(collapsedMainWidth - beforeMainWidth).toBeLessThanOrEqual(245);
+
+  await page.keyboard.press('Meta+Backslash');
+  await expect(workbenchEl).not.toHaveAttribute('data-nav-collapsed', 'true');
+  await expect(navPanel).toBeVisible();
+  expect(Math.abs((await mainEl.boundingBox())!.width - beforeMainWidth)).toBeLessThanOrEqual(2);
+
+  // Cmd+K opens centered quick-switcher (role=dialog, aria-modal=true, display-hygiene clean, combobox aria-activedescendant) and Esc restores focus
+  await composerInput.focus();
+  await expect(composerInput).toBeFocused();
+  await page.keyboard.press('Meta+k');
+  const switcher = page.getByTestId('wb30-quick-switcher');
+  await expect(switcher).toBeVisible();
+  await expect(switcher).toHaveAttribute('role', 'dialog');
+  await expect(switcher).toHaveAttribute('aria-modal', 'true');
+  const switcherInput = switcher.getByRole('combobox', { name: '搜索会话、Bot 或视图' });
+  await expect(switcherInput).toHaveAttribute('aria-controls', 'wb30-cmdk-listbox');
+  await expect(switcherInput).toHaveAttribute('aria-activedescendant', 'wb30-cmdk-opt-0');
+  const switcherText = await switcher.innerText();
+  expect(inspectUiCopy(switcherText, 'main_card')).toEqual({ ok: true, surface: 'main_card', violations: [] });
+  expectNoInternalLeaks(switcherText);
+
+  // Codex R2 S2 / S2-01: starting from H01 (NOT item 0 首批试用方案), focusing close button and pressing Enter closes switcher without navigating to item 0
+  const closeBtn = switcher.getByRole('button', { name: '关闭快速切换' });
+  await closeBtn.focus();
+  await expect(closeBtn).toBeFocused();
+  await page.keyboard.press('Enter');
+  await expect(switcher).toHaveCount(0);
+  await expect(page.getByRole('heading', { name: '工作概览' })).toBeVisible();
+  await expect(composerInput).toBeFocused();
+
+  // Cmd+K + ArrowDown updates aria-activedescendant -> Enter navigates to second conversation (定价复核讨论)
+  await page.keyboard.press('Meta+k');
+  await expect(switcher).toBeVisible();
+  await page.keyboard.press('ArrowDown');
+  await expect(switcherInput).toHaveAttribute('aria-activedescendant', 'wb30-cmdk-opt-1');
+  await page.keyboard.press('Enter');
+  await expect(switcher).toHaveCount(0);
+  await expect(page.getByRole('heading', { name: '定价复核讨论' })).toBeVisible();
+
+  // Close-button Enter guard from second thread (定价复核讨论) also stays put instead of jumping to item 0 (首批试用方案)
+  await page.keyboard.press('Meta+k');
+  await expect(switcher).toBeVisible();
+  await switcher.getByRole('button', { name: '关闭快速切换' }).focus();
+  await page.keyboard.press('Enter');
+  await expect(switcher).toHaveCount(0);
+  await expect(page.getByRole('heading', { name: '定价复核讨论' })).toBeVisible();
+
+  // Esc closes switcher and restores focus cleanly
+  await page.keyboard.press('Meta+k');
+  await expect(switcher).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(switcher).toHaveCount(0);
+
+  // Bugbot #5114677716: Cmd+K respects dirty BotProfile leave guard and never silently discards unsaved edits
+  await page.getByRole('button', { name: '查看全部 Bot' }).click();
+  await page.getByRole('button', { name: '查看 研究员 概览' }).click();
+  await page.getByRole('tab', { name: '角色与指令' }).click();
+  const roleInstructions = page.getByRole('textbox', { name: '工作指令' });
+  await roleInstructions.fill('未保存的指令草稿内容');
+
+  await page.keyboard.press('Meta+k');
+  await expect(switcher).toBeVisible();
+  await switcherInput.fill('工作概览');
+  await page.keyboard.press('Enter');
+  await expect(switcher).toHaveCount(0);
+  const leaveDialog = page.getByRole('dialog', { name: '放弃未保存的修改？' });
+  await expect(leaveDialog).toBeVisible();
+  await leaveDialog.getByRole('button', { name: '继续编辑' }).click();
+  await expect(leaveDialog).toHaveCount(0);
+  await expect(roleInstructions).toHaveValue('未保存的指令草稿内容');
+
+  await page.keyboard.press('Meta+k');
+  await expect(switcher).toBeVisible();
+  await switcherInput.fill('首批试用方案');
+  await page.keyboard.press('Enter');
+  await expect(leaveDialog).toBeVisible();
+  await leaveDialog.getByRole('button', { name: '放弃并离开' }).click();
+  await expect(page.getByRole('heading', { name: '首批试用方案' })).toBeVisible();
+
+  // Web chrome zero regression: Meta+\ does not collapse nav, Meta+K opens legacy search panel
+  await mountWorkbench(page, {
+    chromeVariant: 'web',
+    executionChannel: 'offline-stub',
+    theme: 'light',
+  });
+  await page.keyboard.press('Meta+Backslash');
+  await expect(page.locator('.wb30-workbench')).not.toHaveAttribute('data-nav-collapsed', 'true');
+  await page.keyboard.press('Meta+k');
+  await expect(page.getByTestId('wb30-quick-switcher')).toHaveCount(0);
+  await expect(page.locator('.wb30-legacy-panel')).toBeVisible();
+});
+
+test('E-T4-02 (980x640 dual-drawer overlay for H02 & C03 TurnDrawer): main >= 520px, zero overflow, Tab trap, modal Cmd+K/Cmd+\\ block, Esc & backdrop focus restore', async ({ page }) => {
+  await page.setViewportSize({ width: 980, height: 640 });
+  await mountWorkbench(page, {
+    chromeVariant: 'desktop',
+    executionChannel: 'byos_internal_self_use',
+    fixturePreset: 'raw-ids-and-english-bots',
+    theme: 'light',
+  });
+
+  const workbenchEl = page.locator('.wb30-workbench');
+  // 1) H02 Decision Drawer overlay in HomeWorkspace
+  const openDecisionBtn = page.getByRole('button', { name: /查看并决定/ });
+  await openDecisionBtn.click();
+  const homeDialog = page.locator('aside[role="dialog"][aria-modal="true"]');
+  await expect(homeDialog).toBeVisible();
+  await expect(page.locator('[data-drawer-mode="overlay"]')).toHaveCount(1);
+  await expect(page.getByTestId('home-drawer-backdrop')).toBeVisible();
+  expect(inspectUiCopy(await readVisibleSurfaceText(page), 'main_card')).toEqual({ ok: true, surface: 'main_card', violations: [] });
+
+  // Main column MUST stay visible with width >= 520px (never display: none) and zero horizontal overflow
+  const homeGeom = await page.evaluate(() => {
+    const today = document.querySelector<HTMLElement>('[data-testid="workspace-today"]');
+    const mainCol = today?.parentElement;
+    const rect = mainCol?.getBoundingClientRect();
+    return {
+      display: mainCol ? getComputedStyle(mainCol).display : 'none',
+      width: rect?.width ?? 0,
+      mainOverflow: mainCol ? mainCol.scrollWidth <= mainCol.clientWidth + 1 : false,
+      docOverflow: document.documentElement.scrollWidth <= window.innerWidth,
+    };
+  });
+  expect(homeGeom.display).not.toBe('none');
+  expect(homeGeom.width).toBeGreaterThanOrEqual(520);
+  expect(homeGeom.mainOverflow).toBe(true);
+  expect(homeGeom.docOverflow).toBe(true);
+
+  // Modal H02 overlay blocks Cmd+K and Cmd+\ penetration and preserves focus inside drawer
+  await page.keyboard.press('Meta+k');
+  await expect(page.getByTestId('wb30-quick-switcher')).toHaveCount(0);
+  await page.keyboard.press('Meta+Backslash');
+  await expect(workbenchEl).not.toHaveAttribute('data-nav-collapsed', 'true');
+  expect(await homeDialog.evaluate((el) => el.contains(document.activeElement))).toBe(true);
+
+  // Tab & Shift+Tab trap focus strictly inside H02 overlay dialog
+  for (let i = 0; i < 12; i += 1) {
+    await page.keyboard.press('Tab');
+    expect(await homeDialog.evaluate((el) => el.contains(document.activeElement))).toBe(true);
+  }
+  for (let i = 0; i < 12; i += 1) {
+    await page.keyboard.press('Shift+Tab');
+    expect(await homeDialog.evaluate((el) => el.contains(document.activeElement))).toBe(true);
+  }
+
+  // Esc closes H02 drawer and restores exact focus to trigger button
+  await page.keyboard.press('Escape');
+  await expect(homeDialog).toHaveCount(0);
+  await expect(openDecisionBtn).toBeFocused();
+
+  // Backdrop click also closes and restores focus
+  await openDecisionBtn.click();
+  await expect(homeDialog).toBeVisible();
+  await page.getByTestId('home-drawer-backdrop').click({ position: { x: 20, y: 120 } });
+  await expect(homeDialog).toHaveCount(0);
+  await expect(openDecisionBtn).toBeFocused();
+
+  // 2) C03 TurnDrawer overlay at 980x640
+  await page.getByRole('navigation', { name: '主导航' }).getByRole('button', { name: '对话' }).click();
+  await page.getByRole('button', { name: '首批试用方案', exact: true }).click();
+  await expect(page.getByRole('heading', { name: '首批试用方案' })).toBeVisible();
+
+  const citedTrigger = page.locator('article[data-role="assistant"]').first().getByRole('button', { name: /1\s*处依据/ });
+  await citedTrigger.click();
+
+  const turnDialog = page.locator('.wb30-drawer aside[role="dialog"][aria-modal="true"]');
+  await expect(turnDialog).toBeVisible();
+  await expect(page.getByTestId('turn-drawer-backdrop')).toBeVisible();
+
+  const chatGeom = await page.evaluate(() => {
+    const chat = document.querySelector<HTMLElement>('[data-testid="workspace-chat"]');
+    const rect = chat?.getBoundingClientRect();
+    return {
+      display: chat ? getComputedStyle(chat).display : 'none',
+      width: rect?.width ?? 0,
+      chatOverflow: chat ? chat.scrollWidth <= chat.clientWidth + 1 : false,
+      docOverflow: document.documentElement.scrollWidth <= window.innerWidth,
+    };
+  });
+  expect(chatGeom.display).not.toBe('none');
+  expect(chatGeom.width).toBeGreaterThanOrEqual(520);
+  expect(chatGeom.chatOverflow).toBe(true);
+  expect(chatGeom.docOverflow).toBe(true);
+
+  // Modal TurnDrawer overlay blocks Cmd+K and Cmd+\ penetration and preserves focus inside drawer
+  await page.keyboard.press('Meta+k');
+  await expect(page.getByTestId('wb30-quick-switcher')).toHaveCount(0);
+  await page.keyboard.press('Meta+Backslash');
+  await expect(workbenchEl).not.toHaveAttribute('data-nav-collapsed', 'true');
+  expect(await turnDialog.evaluate((el) => el.contains(document.activeElement))).toBe(true);
+
+  // Tab & Shift+Tab trap focus strictly inside TurnDrawer overlay dialog
+  for (let i = 0; i < 12; i += 1) {
+    await page.keyboard.press('Tab');
+    expect(await turnDialog.evaluate((el) => el.contains(document.activeElement))).toBe(true);
+  }
+  for (let i = 0; i < 12; i += 1) {
+    await page.keyboard.press('Shift+Tab');
+    expect(await turnDialog.evaluate((el) => el.contains(document.activeElement))).toBe(true);
+  }
+
+  // Esc closes TurnDrawer and restores exact focus to citedTrigger
+  await page.keyboard.press('Escape');
+  await expect(turnDialog).toHaveCount(0);
+  await expect(citedTrigger).toBeFocused();
+
+  // Backdrop click on TurnDrawer also closes and restores focus
+  const runTrigger = page.locator('article[data-role="assistant"]').first().getByRole('button', { name: '执行记录' });
+  await runTrigger.click();
+  await expect(turnDialog).toBeVisible();
+  await page.getByTestId('turn-drawer-backdrop').click({ position: { x: 20, y: 120 } });
+  await expect(turnDialog).toHaveCount(0);
+  await expect(runTrigger).toBeFocused();
+
+  // Web chrome zero regression at 980x640: does not activate desktop overlay mode
+  await mountWorkbench(page, {
+    chromeVariant: 'web',
+    executionChannel: 'offline-stub',
+    theme: 'light',
+  });
+  await page.getByRole('button', { name: /查看并决定/ }).click();
+  await expect(page.getByTestId('home-drawer-backdrop')).toHaveCount(0);
+  await expect(page.locator('[data-drawer-mode="overlay"]')).toHaveCount(0);
+});
+
+test('E-T4-03-A (height: 100% under 40px status bar): zero bottom composer clipping & zero double scrollbars on H01 and C03', async ({ page }) => {
+  await page.setViewportSize({ width: 980, height: 640 });
+  await mountWorkbench(page, {
+    chromeVariant: 'desktop',
+    executionChannel: 'byos_internal_self_use',
+    withTopStatusBar: true,
+    theme: 'light',
+  });
+
+  const assertZeroClip = async () => {
+    const geom = await page.evaluate(() => {
+      const wb = document.querySelector<HTMLElement>('.wb30-workbench');
+      const textarea = document.querySelector<HTMLElement>('textarea[aria-label="消息"]');
+      const sendBtn = document.querySelector<HTMLElement>('button[type="submit"][aria-label="发送"]');
+      return {
+        wbHeight: wb?.getBoundingClientRect().height ?? 0,
+        wbBottom: wb?.getBoundingClientRect().bottom ?? 9999,
+        textareaBottom: textarea?.getBoundingClientRect().bottom ?? 9999,
+        sendBottom: sendBtn?.getBoundingClientRect().bottom ?? 9999,
+        docScrollHeight: document.documentElement.scrollHeight,
+        viewportHeight: window.innerHeight,
+      };
+    });
+    expect(geom.wbHeight).toBeLessThanOrEqual(600.5);
+    expect(geom.wbBottom).toBeLessThanOrEqual(geom.viewportHeight + 0.5);
+    expect(geom.textareaBottom).toBeLessThanOrEqual(geom.viewportHeight);
+    expect(geom.sendBottom).toBeLessThanOrEqual(geom.viewportHeight);
+    expect(geom.docScrollHeight).toBeLessThanOrEqual(geom.viewportHeight);
+  };
+  await assertZeroClip();
+  await page.getByRole('navigation', { name: '主导航' }).getByRole('button', { name: '对话' }).click();
+  await page.getByRole('button', { name: '首批试用方案', exact: true }).click();
+  await expect(page.getByRole('heading', { name: '首批试用方案' })).toBeVisible();
+  await assertZeroClip();
 });

@@ -26,6 +26,8 @@ import type { BotProfileProps, ProfileBot, ProfileOverview } from '../../feature
 import { WorkbenchNav } from '../../features/shell/wb30/WorkbenchNav';
 import { HomeWorkspace } from '../../features/today/wb30/HomeWorkspace';
 import type { HomeWorkItem, HomeWorkspaceProps } from '../../features/today/wb30/types';
+import { TurnDrawer } from '../../features/assignment/wb30/turn/TurnDrawer';
+import type { TurnDrawerProps } from '../../features/assignment/wb30/turn/types';
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(TEST_DIR, '../..');
@@ -852,5 +854,105 @@ describe('E-T2-01 (unit): sidebar run indicators, H01 dual-column active tasks, 
     const activeBranch = /if\s*\(ref\.id\.startsWith\('active:'\)\)\s*\{[\s\S]*?return;\s*\}/.exec(wbSource)?.[0] ?? '';
     expect(activeBranch.length).toBeGreaterThan(0);
     expect(activeBranch).not.toContain('startNew(');
+  });
+});
+
+describe('E-T4-01/02/03-A (unit): standalone TurnDrawer & HomeWorkspace overlay SSR, desktop fallback copy, height:100% & zero platform sniffing', () => {
+  const sampleTurnProps: TurnDrawerProps = {
+    mode: 'source',
+    turn: { projectId: 'wb30-opcorbit', botId: 'bot_researcher', conversationId: 'conv-1', messageId: 'msg-1', revision: 'rev-1' },
+    identity: { botName: '研究员', spaceLabel: 'OpcOrbit' },
+    evidence: { state: 'empty', reason: '当前消息暂无附件依据。' },
+    run: { state: 'empty', reason: '暂无执行记录。' },
+    onTabChange: () => {},
+    onClose: () => {},
+  };
+
+  it('TurnDrawer renders dialog overlay & backdrop only when overlayMode=true and keeps Web default unchanged', () => {
+    const overlayHtml = renderToStaticMarkup(createElement(TurnDrawer, { ...sampleTurnProps, overlayMode: true }));
+    expect(inspectUiCopy(visibleText(overlayHtml), 'main_card')).toEqual({ ok: true, surface: 'main_card', violations: [] });
+    expect(overlayHtml).toContain('data-drawer-mode="overlay"');
+    expect(overlayHtml).toContain('data-testid="turn-drawer-backdrop"');
+    expect(overlayHtml).toContain('role="dialog"');
+    expect(overlayHtml).toContain('aria-modal="true"');
+
+    const webHtml = renderToStaticMarkup(createElement(TurnDrawer, sampleTurnProps));
+    expect(webHtml).not.toContain('data-drawer-mode="overlay"');
+    expect(webHtml).not.toContain('data-testid="turn-drawer-backdrop"');
+    expect(webHtml).not.toContain('role="dialog"');
+  });
+
+  it('HomeWorkspace renders overlay dialog + desktop fallback copy cleanly while preserving Web default L550 notice', () => {
+    const decisionRef = { id: 'dec-1', botId: 'bot_researcher', projectId: 'wb30-opcorbit', revision: 1, policyEpoch: 1 };
+    const sharedProps: HomeWorkspaceProps = {
+      theme: 'light',
+      page: 'overview',
+      onNavigate: () => {},
+      displayName: 'Zane',
+      localHour: 10,
+      today: '2026-12-30',
+      inbox: {
+        status: 'ready',
+        data: [{ kind: 'decision', ...decisionRef, title: '批准试用', summary: '需要决定', state: 'pending' }],
+      },
+      agenda: { status: 'ready', data: [] },
+      continuations: { status: 'ready', data: [] },
+      favorites: { status: 'ready', data: [] },
+      recent: { status: 'ready', data: [] },
+      panel: {
+        kind: 'decision',
+        decision: decisionRef,
+        content: { status: 'ready', data: { evidence: [], options: [{ id: 'opt-1', label: '批准' }] } },
+      },
+      onOpenDecision: () => {},
+      onOpenItem: () => {},
+      onClosePanel: () => {},
+    };
+
+    const desktopHtml = renderToStaticMarkup(
+      createElement(HomeWorkspace, { ...sharedProps, drawerOverlay: true, suppressPartialNotices: true }),
+    );
+    const desktopText = visibleText(desktopHtml);
+    expect(inspectUiCopy(desktopText, 'main_card')).toEqual({ ok: true, surface: 'main_card', violations: [] });
+    expect(desktopText).not.toContain('部分接入');
+    expect(desktopHtml).toContain('data-drawer-mode="overlay"');
+    expect(desktopHtml).toContain('data-testid="home-drawer-backdrop"');
+    expect(desktopHtml).toContain('role="dialog"');
+    expect(desktopHtml).toContain('aria-modal="true"');
+
+    const webHtml = renderToStaticMarkup(createElement(HomeWorkspace, sharedProps));
+    expect(webHtml).not.toContain('data-drawer-mode="overlay"');
+    expect(webHtml).not.toContain('data-testid="home-drawer-backdrop"');
+    expect(visibleText(webHtml)).toContain('部分接入：可查看详情，确认请在宿主原决定中处理。');
+  });
+
+  it('guards desktop height:100%, overlay CSS, Cmd+K modal/leave guards, and zero platform sniffing in PR-2b-3a files', () => {
+    const wbCss = fs.readFileSync(path.join(REPO_ROOT, 'app/cockpit/workbench.css'), 'utf8');
+    const homeCss = fs.readFileSync(path.join(REPO_ROOT, 'features/today/wb30/home.module.css'), 'utf8');
+    expect(wbCss).toMatch(/\.wb30-workbench\[data-chrome='desktop'\]\s*\{[^}]*height:\s*100%;[^}]*min-height:\s*0;/);
+    expect(homeCss).toContain(".layout[data-panel='open']:not([data-drawer-mode='overlay']) .main { display: none; }");
+
+    // Static guards: modal drawer blocks Cmd+K/Cmd+\ penetration, Cmd+K respects profileLeaveGuardRef (#5114677716) & aria-activedescendant (#5114677722)
+    const wbSource = fs.readFileSync(path.join(REPO_ROOT, 'app/cockpit/UnifiedWorkbench.tsx'), 'utf8');
+    expect(wbSource).toContain('[role="dialog"][aria-modal="true"]');
+    expect(wbSource).toContain('guardProfileLeave');
+    expect(wbSource).toContain('aria-activedescendant');
+
+    const touchedProdFiles = [
+      'app/cockpit/UnifiedWorkbench.tsx',
+      'app/cockpit/workbench.css',
+      'features/assignment/wb30/turn/types.ts',
+      'features/assignment/wb30/turn/TurnDrawer.tsx',
+      'features/assignment/wb30/turn/TurnDrawer.module.css',
+      'features/today/wb30/types.ts',
+      'features/today/wb30/HomeWorkspace.tsx',
+      'features/today/wb30/home.module.css',
+    ];
+    for (const rel of touchedProdFiles) {
+      const content = fs.readFileSync(path.join(REPO_ROOT, rel), 'utf8');
+      expect(content, `${rel} must not contain platform sniffing`).not.toMatch(
+        /\bisMac\b|navigator\.platform|__TAURI__|__TAURI_INTERNALS__|@tauri-apps|apps\/desktop/,
+      );
+    }
   });
 });

@@ -43,6 +43,7 @@ export interface MacEmbedHarnessConfig {
   readonly omitBotOverview?: boolean;
   readonly omitDirectory?: boolean;
   readonly theme?: 'light' | 'dark';
+  readonly withTopStatusBar?: boolean;
 }
 
 declare global {
@@ -838,7 +839,7 @@ window.__wb30MacHarness = {
     localStorage.setItem('orbit-theme', config.theme === 'dark' ? 'dark' : 'light');
     const { adapter, state } = createHarnessData(config);
     renderSeq += 1;
-    root.render(
+    const wb = (
       <UnifiedWorkbench
         key={renderSeq}
         adapter={adapter}
@@ -849,7 +850,19 @@ window.__wb30MacHarness = {
         }}
         chromeVariant={config.chromeVariant}
         disableUrlSync
-      />,
+      />
+    );
+    root.render(
+      config.withTopStatusBar ? (
+        <div style={{ display: 'flex', flexDirection: 'column', width: '100vw', height: '100vh', overflow: 'hidden' }}>
+          <div data-testid="host-top-status-bar" style={{ height: '40px', flex: '0 0 40px', boxSizing: 'border-box' }}>
+            Desktop Status Bar
+          </div>
+          <div data-testid="host-wb-wrapper" style={{ height: 'calc(100vh - 40px)', minHeight: 0, overflow: 'hidden' }}>
+            {wb}
+          </div>
+        </div>
+      ) : wb,
     );
   },
 };

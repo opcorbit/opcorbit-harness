@@ -464,6 +464,12 @@ p.soft { white-space: pre-line; }
   white-space: nowrap;
 }
 
+.overlayHost { position: absolute; inset: 0; z-index: var(--turn-drawer-z-index, 25); display: flex; justify-content: flex-end; min-width: 0; min-height: 0; overflow: hidden; }
+.backdrop { position: absolute; inset: 0; background: rgb(16 24 40 / 32%); }
+.overlayHost:is([data-theme='dark'], [data-theme='dark'] *) .backdrop { background: rgb(0 0 0 / 52%); }
+.drawer[data-overlay='true'] { position: relative; z-index: 1; flex: 0 1 408px; width: min(408px, calc(100% - 24px)); max-width: 100%; box-shadow: -8px 0 28px rgb(16 24 40 / 22%); }
+.drawer[data-overlay='true'][data-expanded='true'] { flex-basis: min(640px, calc(100% - 24px)); width: min(640px, calc(100% - 24px)); }
+
 @media (max-width: 600px) {
   .drawer, .drawer[data-expanded='true'] {
     --pad: 16px;
