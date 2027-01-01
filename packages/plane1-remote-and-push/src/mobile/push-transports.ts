@@ -1,6 +1,8 @@
 import { createHash } from 'node:crypto';
+import { assertValidEntityId, parseCommuteDeepLink } from './deep-link';
 import type {
   PushDeliveryPayload,
+  PushEventType,
   PushProviderKind,
   PushTransport,
   PushTransportReceipt,
@@ -24,10 +26,67 @@ export interface ExpoPushWireMessage {
   data: PushDeliveryPayload['data'];
 }
 
+const VALID_PUSH_EVENT_TYPES = new Set<string>([
+  'needs_you_created',
+  'worker_done',
+  'worker_failed',
+]);
+const CONTROL_CHAR_PATTERN = /[\u0000-\u001F\u007F]/;
+
+function readOwnProperty(record: object, key: string): unknown {
+  return Object.hasOwn(record, key)
+    ? (record as Record<string, unknown>)[key]
+    : undefined;
+}
+
 function pushWireData(data: PushDeliveryPayload['data']): PushDeliveryPayload['data'] {
-  const { eventType, deepLink, controlEpoch, cardId, sessionId, dispatchId } = data;
+  if (typeof data !== 'object' || data === null) {
+    throw new Error('Invalid push wire data.');
+  }
+
+  const rawEventType = readOwnProperty(data, 'eventType');
+  if (typeof rawEventType !== 'string' || !VALID_PUSH_EVENT_TYPES.has(rawEventType)) {
+    throw new Error('Invalid eventType in push wire data.');
+  }
+
+  const rawDeepLink = readOwnProperty(data, 'deepLink');
+  if (
+    typeof rawDeepLink !== 'string' ||
+    rawDeepLink.length === 0 ||
+    CONTROL_CHAR_PATTERN.test(rawDeepLink)
+  ) {
+    throw new Error('Invalid deepLink in push wire data.');
+  }
+  const parsedDeepLink = parseCommuteDeepLink(rawDeepLink);
+  if (!parsedDeepLink.ok || parsedDeepLink.url !== rawDeepLink) {
+    throw new Error('Invalid deepLink in push wire data.');
+  }
+
+  const rawControlEpoch = readOwnProperty(data, 'controlEpoch');
+  if (
+    typeof rawControlEpoch !== 'number' ||
+    !Number.isSafeInteger(rawControlEpoch) ||
+    rawControlEpoch < 1
+  ) {
+    throw new Error('Invalid controlEpoch in push wire data.');
+  }
+
+  const rawCardId = readOwnProperty(data, 'cardId');
+  const cardId =
+    rawCardId === undefined ? undefined : assertValidEntityId(rawCardId, 'cardId');
+
+  const rawSessionId = readOwnProperty(data, 'sessionId');
+  const sessionId =
+    rawSessionId === undefined ? undefined : assertValidEntityId(rawSessionId, 'sessionId');
+
+  const rawDispatchId = readOwnProperty(data, 'dispatchId');
+  const dispatchId =
+    rawDispatchId === undefined ? undefined : assertValidEntityId(rawDispatchId, 'dispatchId');
+
   return {
-    eventType, deepLink, controlEpoch,
+    eventType: rawEventType as PushEventType,
+    deepLink: parsedDeepLink.url,
+    controlEpoch: rawControlEpoch,
     ...(cardId !== undefined ? { cardId } : {}),
     ...(sessionId !== undefined ? { sessionId } : {}),
     ...(dispatchId !== undefined ? { dispatchId } : {}),

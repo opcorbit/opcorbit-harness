@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import {
+  assertValidEntityId,
   buildNeedsYouDeepLink,
   buildRunDeepLink,
   buildSessionDeepLink,
@@ -291,36 +292,56 @@ export class MobilePushDispatcher {
     sessionId?: string;
     dispatchId?: string;
   } {
+    const optionalEntityId = (
+      value: string | undefined,
+      label: string,
+    ): string | undefined =>
+      value === undefined ? undefined : assertValidEntityId(value, label);
+
     switch (event.type) {
-      case 'needs_you_created':
+      case 'needs_you_created': {
+        const cardId = assertValidEntityId(event.cardId, 'cardId');
+        const sessionId = optionalEntityId(event.sessionId, 'sessionId');
         return {
-          deepLink: buildNeedsYouDeepLink(event.cardId),
-          entityId: event.cardId,
-          cardId: event.cardId,
-          sessionId: event.sessionId,
+          deepLink: buildNeedsYouDeepLink(cardId),
+          entityId: cardId,
+          cardId,
+          ...(sessionId !== undefined ? { sessionId } : {}),
         };
-      case 'worker_done':
-        if (event.routeTarget === 'session' && event.sessionId) {
+      }
+      case 'worker_done': {
+        const dispatchId = assertValidEntityId(event.dispatchId, 'dispatchId');
+        const sessionId = optionalEntityId(event.sessionId, 'sessionId');
+        if (event.routeTarget === 'session' && sessionId !== undefined) {
           return {
-            deepLink: buildSessionDeepLink(event.sessionId),
-            entityId: event.sessionId,
-            sessionId: event.sessionId,
-            dispatchId: event.dispatchId,
+            deepLink: buildSessionDeepLink(sessionId),
+            entityId: sessionId,
+            sessionId,
+            dispatchId,
           };
         }
         return {
-          deepLink: buildRunDeepLink(event.dispatchId),
-          entityId: event.dispatchId,
-          dispatchId: event.dispatchId,
-          sessionId: event.sessionId,
+          deepLink: buildRunDeepLink(dispatchId),
+          entityId: dispatchId,
+          dispatchId,
+          ...(sessionId !== undefined ? { sessionId } : {}),
         };
-      case 'worker_failed':
+      }
+      case 'worker_failed': {
+        const dispatchId = assertValidEntityId(event.dispatchId, 'dispatchId');
+        const sessionId = optionalEntityId(event.sessionId, 'sessionId');
         return {
-          deepLink: buildRunDeepLink(event.dispatchId),
-          entityId: event.dispatchId,
-          dispatchId: event.dispatchId,
-          sessionId: event.sessionId,
+          deepLink: buildRunDeepLink(dispatchId),
+          entityId: dispatchId,
+          dispatchId,
+          ...(sessionId !== undefined ? { sessionId } : {}),
         };
+      }
+      default:
+        throw new PushDispatcherError(
+          ERR_PUSH_TOKEN_INVALID,
+          'Invalid push event type.',
+        );
     }
   }
 
@@ -333,6 +354,17 @@ export class MobilePushDispatcher {
   }
 
   async dispatchEvent(event: PushTriggerEvent): Promise<PushDispatchReport> {
+    if (
+      typeof event.controlEpoch !== 'number' ||
+      !Number.isSafeInteger(event.controlEpoch) ||
+      event.controlEpoch < 1
+    ) {
+      throw new PushDispatcherError(
+        ERR_PUSH_TOKEN_INVALID,
+        'Push event dispatch requires a positive safe integer controlEpoch.',
+      );
+    }
+
     const nowMs = this.now();
     this.pruneDedupeCache(nowMs);
 
@@ -362,7 +394,7 @@ export class MobilePushDispatcher {
       });
 
       // Enforce C01 revocation & stale-epoch rejection before sending
-      if (token.controlEpoch < revokedFloor || token.controlEpoch < event.controlEpoch) {
+      if (token.controlEpoch <= revokedFloor || token.controlEpoch < event.controlEpoch) {
         if (isCurrentRegistration) this.tokensByDevice.delete(token.deviceId);
         skippedRevokedCount += 1;
         continue;
