@@ -1538,7 +1538,12 @@ describe('PR-2B-1 · WB30 B3 availableConnections, cachedInputTokens/actualModel
     expect(copiedModelB.data.connectionId).toBe('conn-project-b');
 
     // 3. When conn-offline-stub is operator-disabled and NO connection is allowed in PERSONAL_SPACE,
-    //    creating a bot in PERSONAL_SPACE MUST NOT overwrite/resurrect conn-offline-stub.
+    //    both B07 createBot AND copyBot into PERSONAL_SPACE MUST:
+    //    (a) never overwrite/resurrect conn-offline-stub;
+    //    (b) unconditionally seed the model partition with connectionId = 'conn-unassigned' so
+    //        GET /model (200 unavailable/connection_not_found/executionChannel=null) & GET /usage (200) work;
+    //    (c) Fail-Closed with 422 CAPABILITY_UNSUPPORTED (connection_unavailable) on POST /conversations once active;
+    //    (d) recover cleanly via PATCH /model (200) once an authorized connection is later registered.
     runtime.modelStore.setConnectionStatus(
       TENANT_MAIN,
       'conn-offline-stub',
@@ -1557,13 +1562,37 @@ describe('PR-2B-1 · WB30 B3 availableConnections, cachedInputTokens/actualModel
         mode: 'blank',
         config: {
           name: 'Personal Bot No Conn',
-          responsibility: 'Verify disabled stub is not resurrected',
+          responsibility: 'Verify disabled stub is not resurrected and model partition stays fail-closed',
           systemPrompt: 'Personal prompt.',
           outputFormat: 'concise',
         },
       },
     });
     expect(createPersonal.ok).toBe(true);
+    if (!createPersonal.ok) throw new Error('expected createPersonal ok');
+    const createdPersonalBot = (
+      createPersonal.data as { bot: { botId: string; botRevision: string } }
+    ).bot;
+
+    const copyPersonal = await runtime.dispatch({
+      method: 'POST',
+      pathname: `${WB30_ROUTE_PREFIX}/bots/${botA.botId}/copy`,
+      actor: owner,
+      body: {
+        operationId: 'op-b07-space-copy-personal',
+        space: PROJECT_A,
+        expectedRevision: botA.botRevision,
+        expectedPolicyEpoch: owner.policyEpoch,
+        targetSpace: PERSONAL_SPACE,
+        name: 'Copied Personal Bot No Conn',
+        inheritance: 'structure_only',
+      },
+    });
+    expect(copyPersonal.ok).toBe(true);
+    if (!copyPersonal.ok) throw new Error('expected copyPersonal ok');
+    const copiedPersonalBot = (copyPersonal.data as { bot: { botId: string } }).bot;
+
+    // Disabled & restricted conn-offline-stub MUST stay untouched.
     const stubAfter = await runtime.modelStore.getConnection(
       TENANT_MAIN,
       'conn-offline-stub',
@@ -1571,6 +1600,133 @@ describe('PR-2B-1 · WB30 B3 availableConnections, cachedInputTokens/actualModel
     expect(stubAfter?.status).toBe('unavailable');
     expect(stubAfter?.unavailableReason).toBe('operator_disabled');
     expect(stubAfter?.allowedSpaces).toEqual([PROJECT_A]);
+
+    const personalWindow = relativeUsageWindow();
+    for (const [label, targetBotId] of [
+      ['created', createdPersonalBot.botId],
+      ['copied', copiedPersonalBot.botId],
+    ] as const) {
+      // (b) GET /model & GET /usage MUST return 200 (never 404 bricking!)
+      const getModelRes = await runtime.dispatch({
+        method: 'GET',
+        pathname: `${WB30_ROUTE_PREFIX}/bots/${targetBotId}/model`,
+        query: { space: 'personal' },
+        actor: owner,
+      });
+      expect(getModelRes.ok).toBe(true);
+      if (!getModelRes.ok) throw new Error(`expected ${label} GET /model ok`);
+      expect(getModelRes.httpStatus).toBe(200);
+      const modelDto = getModelRes.data as ModelConfigResult;
+      expect(modelDto.connectionId).toBe('conn-unassigned');
+      expect(modelDto.connectionStatus).toBe('unavailable');
+      expect(modelDto.connectionStatusReason).toBe('connection_not_found');
+      expect(modelDto.executionChannel).toBeNull();
+      expect(modelDto.availableConnections).toEqual([]);
+      expect(modelDto.billingOwner).toBe('owner_personal');
+
+      const getUsageRes = await runtime.dispatch({
+        method: 'GET',
+        pathname: `${WB30_ROUTE_PREFIX}/bots/${targetBotId}/usage`,
+        query: {
+          from: personalWindow.from,
+          to: personalWindow.to,
+          space: 'personal',
+        },
+        actor: owner,
+      });
+      expect(getUsageRes.ok).toBe(true);
+      if (getUsageRes.ok) {
+        expect(getUsageRes.httpStatus).toBe(200);
+      }
+
+      // (c) Activate bot and send POST /conversations -> MUST Fail-Closed 422 (never 201 Fail-Open!).
+      const dirRec = await runtime.directoryStore.getBot(TENANT_MAIN, targetBotId);
+      expect(dirRec).not.toBeNull();
+      await runtime.directoryStore.saveBot(
+        Object.freeze({
+          ...dirRec!,
+          lifecycle: 'active',
+          runtime: 'idle',
+        }),
+      );
+      const blockedConv = await runtime.dispatch({
+        method: 'POST',
+        pathname: `${WB30_ROUTE_PREFIX}/conversations`,
+        actor: owner,
+        body: {
+          operationId: `op-unassigned-conv-${label}`,
+          space: PERSONAL_SPACE,
+          expectedRevision: null,
+          expectedPolicyEpoch: owner.policyEpoch,
+          botId: targetBotId,
+          draftId: `draft-unassigned-${label}`,
+          firstMessage: {
+            text: `Fail-closed check for ${label} unassigned bot`,
+            attachmentIds: [],
+            quoteRefs: [],
+          },
+          modelRevision: modelDto.modelRevision,
+        },
+      });
+      expect(blockedConv.ok).toBe(false);
+      if (!blockedConv.ok) {
+        expect(blockedConv.httpStatus).toBe(422);
+        expect(blockedConv.error.code).toBe('CAPABILITY_UNSUPPORTED');
+        expect(blockedConv.error.details?.reason).toBe('connection_unavailable');
+        expect(blockedConv.error.details?.silentFallbackBlocked).toBe(true);
+      }
+    }
+
+    // (d) Once operator registers an authorized connection for PERSONAL_SPACE, PATCH /model recovers both bots to 200!
+    runtime.modelStore.seedConnection({
+      tenantId: TENANT_MAIN,
+      connectionId: 'conn-personal-stub',
+      label: 'Personal Stub',
+      status: 'available',
+      executionChannel: 'offline-stub',
+      supportedModelIds: ['gemini-4-neon', 'offline-stub-default'],
+      allowedBillingOwners: ['owner_personal'],
+      supportedCurrencies: ['CNY'],
+      allowedSpaces: [PERSONAL_SPACE],
+    });
+
+    for (const [label, targetBotId] of [
+      ['created', createdPersonalBot.botId],
+      ['copied', copiedPersonalBot.botId],
+    ] as const) {
+      const recoverPatch = await runtime.dispatch({
+        method: 'PATCH',
+        pathname: `${WB30_ROUTE_PREFIX}/bots/${targetBotId}/model`,
+        actor: owner,
+        body: {
+          operationId: `op-recover-personal-${label}`,
+          space: PERSONAL_SPACE,
+          expectedRevision: 'modelrev-1',
+          expectedPolicyEpoch: owner.policyEpoch,
+          expectedModelRevision: 'modelrev-1',
+          defaultModelId: 'offline-stub-default',
+          connectionId: 'conn-personal-stub',
+          budgetCents: 3_000,
+          currency: 'CNY',
+          billingOwner: 'owner_personal',
+          unavailablePolicyId: 'ask',
+        },
+      });
+      expect(recoverPatch.ok).toBe(true);
+      if (recoverPatch.ok) {
+        expect(recoverPatch.httpStatus).toBe(200);
+      }
+      const afterRecover = await runtime.model.getBotModel(owner, {
+        botId: targetBotId,
+        space: PERSONAL_SPACE,
+      });
+      expect(afterRecover.ok).toBe(true);
+      if (afterRecover.ok) {
+        expect(afterRecover.data.connectionId).toBe('conn-personal-stub');
+        expect(afterRecover.data.connectionStatus).toBe('available');
+        expect(afterRecover.data.modelRevision).toBe('modelrev-2');
+      }
+    }
   });
 
   it('respects custom estimateRunCostCents callback over zero-cent BYOS default and fails closed (422) when BYOS connection is unavailable (PR49-G-01/N-05)', async () => {

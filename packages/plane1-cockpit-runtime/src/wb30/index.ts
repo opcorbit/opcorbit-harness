@@ -130,6 +130,7 @@ const ALLOWED_HTTP_METHODS: ReadonlySet<string> = new Set<Wb30HttpMethod>([
 const FORBIDDEN_KEY_SET: ReadonlySet<string> = new Set<string>(WB30_FORBIDDEN_KEYS);
 
 const DEFAULT_ESTIMATED_RUN_COST_CENTS = 10;
+const UNASSIGNED_BOT_CONNECTION_ID = 'conn-unassigned';
 
 export interface Wb30RunCostEstimateInput {
   readonly botId: string;
@@ -969,28 +970,30 @@ export function createWb30Runtime(options?: Wb30RuntimeOptions): Wb30Runtime {
             dirBot.space,
             dirBot.defaultModelId,
           );
-          if (defaultConn) {
-            modelStore.seedBotModel({
-              botId,
-              tenantId: actor.tenantId,
-              ownerActorId: dirBot.ownerActorId,
-              space: dirBot.space,
-              allowedSpaces: dirBot.allowedSpaces,
-              modelVersion: 1,
-              modelRevision: dirBot.modelRevision,
-              policyEpoch: dirBot.policyEpoch,
-              defaultModelId: defaultConn.supportedModelIds.includes(dirBot.defaultModelId)
+          modelStore.seedBotModel({
+            botId,
+            tenantId: actor.tenantId,
+            ownerActorId: dirBot.ownerActorId,
+            space: dirBot.space,
+            allowedSpaces: dirBot.allowedSpaces,
+            modelVersion: 1,
+            modelRevision: dirBot.modelRevision,
+            policyEpoch: dirBot.policyEpoch,
+            defaultModelId: defaultConn
+              ? defaultConn.supportedModelIds.includes(dirBot.defaultModelId)
                 ? dirBot.defaultModelId
-                : (defaultConn.supportedModelIds[0] ?? 'offline-stub-default'),
-              connectionId: defaultConn.connectionId,
-              budgetCents: 5_000,
-              currency: defaultConn.supportedCurrencies[0] ?? 'CNY',
-              billingOwner: defaultConn.allowedBillingOwners[0] ?? 'owner_personal',
-              unavailablePolicyId: 'ask',
-              createdAt: dirBot.createdAt,
-              updatedAt: dirBot.updatedAt,
-            });
-          }
+                : (defaultConn.supportedModelIds[0] ?? 'offline-stub-default')
+              : dirBot.defaultModelId || 'offline-stub-default',
+            connectionId: defaultConn?.connectionId ?? UNASSIGNED_BOT_CONNECTION_ID,
+            budgetCents: 5_000,
+            currency: defaultConn?.supportedCurrencies[0] ?? 'CNY',
+            billingOwner:
+              defaultConn?.allowedBillingOwners[0] ??
+              (dirBot.space.kind === 'personal' ? 'owner_personal' : 'team_project'),
+            unavailablePolicyId: 'ask',
+            createdAt: dirBot.createdAt,
+            updatedAt: dirBot.updatedAt,
+          });
         }
         if (!(await knowledgeStore.getBot(actor.tenantId, botId))) {
           knowledgeStore.seedBot({
@@ -1053,28 +1056,30 @@ export function createWb30Runtime(options?: Wb30RuntimeOptions): Wb30Runtime {
             dirBot.space,
             dirBot.defaultModelId,
           );
-          if (defaultConn) {
-            modelStore.seedBotModel({
-              botId: targetBotId,
-              tenantId: actor.tenantId,
-              ownerActorId: dirBot.ownerActorId,
-              space: dirBot.space,
-              allowedSpaces: dirBot.allowedSpaces,
-              modelVersion: 1,
-              modelRevision: dirBot.modelRevision,
-              policyEpoch: dirBot.policyEpoch,
-              defaultModelId: defaultConn.supportedModelIds.includes(dirBot.defaultModelId)
+          modelStore.seedBotModel({
+            botId: targetBotId,
+            tenantId: actor.tenantId,
+            ownerActorId: dirBot.ownerActorId,
+            space: dirBot.space,
+            allowedSpaces: dirBot.allowedSpaces,
+            modelVersion: 1,
+            modelRevision: dirBot.modelRevision,
+            policyEpoch: dirBot.policyEpoch,
+            defaultModelId: defaultConn
+              ? defaultConn.supportedModelIds.includes(dirBot.defaultModelId)
                 ? dirBot.defaultModelId
-                : (defaultConn.supportedModelIds[0] ?? 'offline-stub-default'),
-              connectionId: defaultConn.connectionId,
-              budgetCents: 5_000,
-              currency: defaultConn.supportedCurrencies[0] ?? 'CNY',
-              billingOwner: defaultConn.allowedBillingOwners[0] ?? 'owner_personal',
-              unavailablePolicyId: 'ask',
-              createdAt: dirBot.createdAt,
-              updatedAt: dirBot.updatedAt,
-            });
-          }
+                : (defaultConn.supportedModelIds[0] ?? 'offline-stub-default')
+              : dirBot.defaultModelId || 'offline-stub-default',
+            connectionId: defaultConn?.connectionId ?? UNASSIGNED_BOT_CONNECTION_ID,
+            budgetCents: 5_000,
+            currency: defaultConn?.supportedCurrencies[0] ?? 'CNY',
+            billingOwner:
+              defaultConn?.allowedBillingOwners[0] ??
+              (dirBot.space.kind === 'personal' ? 'owner_personal' : 'team_project'),
+            unavailablePolicyId: 'ask',
+            createdAt: dirBot.createdAt,
+            updatedAt: dirBot.updatedAt,
+          });
         }
         if (!(await knowledgeStore.getBot(actor.tenantId, targetBotId))) {
           knowledgeStore.seedBot({
