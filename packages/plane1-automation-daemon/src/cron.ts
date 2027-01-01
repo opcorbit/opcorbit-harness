@@ -377,6 +377,17 @@ export function matchesCronAt(
 }
 
 const MINUTE_MS = 60_000;
+const DAY_MS = 24 * 60 * MINUTE_MS;
+
+function isRepeatedWallClockMinute(parts: ZonedDateTimeParts, utcMs: number, timeZone: string): boolean {
+  const asUtc = (local: ZonedDateTimeParts): number =>
+    Date.UTC(local.year, local.month - 1, local.day, local.hour, local.minute);
+  const previousDay = getZonedDateTimeParts(utcMs - DAY_MS, timeZone);
+  // Derive the offset change so folds of any duration use the first UTC occurrence.
+  const rollbackMs = asUtc(previousDay) + DAY_MS - asUtc(parts);
+  return rollbackMs > 0
+    && getZonedDateTimeParts(utcMs - rollbackMs, timeZone).wallClockKey === parts.wallClockKey;
+}
 
 /**
  * Enumerates all exact minute-boundary UTC timestamps strictly within `(afterMs, upToMs]`
@@ -405,7 +416,6 @@ export function enumerateCronSlots(
     FIXED_OFFSET_MS_BY_TZ,
     timeZone,
   );
-  const seenWallClockKeys = isFixedOffset ? null : new Set<string>();
   const results: number[] = [];
 
   let cursorMs = startMinuteMs;
@@ -448,13 +458,8 @@ export function enumerateCronSlots(
       continue;
     }
 
-    if (parsed.minutes.has(parts.minute)) {
-      if (seenWallClockKeys === null) {
-        results.push(cursorMs);
-      } else if (!seenWallClockKeys.has(parts.wallClockKey)) {
-        seenWallClockKeys.add(parts.wallClockKey);
-        results.push(cursorMs);
-      }
+    if (parsed.minutes.has(parts.minute) && (isFixedOffset || !isRepeatedWallClockMinute(parts, cursorMs, timeZone))) {
+      results.push(cursorMs);
       if (results.length >= maxSlots) {
         break;
       }
@@ -536,19 +541,7 @@ export function findLatestCronSlot(
       continue;
     }
 
-    if (parsed.minutes.has(parts.minute)) {
-      // For DST fall-back repeated wall-clock minutes, prefer the first UTC
-      // occurrence within the window so backward and forward evaluation agree.
-      if (!isFixedOffset) {
-        const oneHourEarlierMs = cursorMs - 60 * MINUTE_MS;
-        if (
-          oneHourEarlierMs >= startMinuteMs &&
-          getZonedDateTimeParts(oneHourEarlierMs, timeZone).wallClockKey ===
-            parts.wallClockKey
-        ) {
-          return oneHourEarlierMs;
-        }
-      }
+    if (parsed.minutes.has(parts.minute) && (isFixedOffset || !isRepeatedWallClockMinute(parts, cursorMs, timeZone))) {
       return cursorMs;
     }
 
@@ -627,17 +620,15 @@ function countCronSlotsExact(
     return { count, sampleSlots };
   }
 
-  const seenWallClockKeys = new Set<string>();
   let count = 0;
   for (let cursorMs = startMinuteMs; cursorMs <= endMinuteMs; cursorMs += MINUTE_MS) {
     const parts = getZonedDateTimeParts(cursorMs, timeZone);
     if (!matchesCronParts(parsed, parts)) {
       continue;
     }
-    if (seenWallClockKeys.has(parts.wallClockKey)) {
+    if (isRepeatedWallClockMinute(parts, cursorMs, timeZone)) {
       continue;
     }
-    seenWallClockKeys.add(parts.wallClockKey);
     count += 1;
     if (sampleSlots.length < maxSampleSlots) {
       sampleSlots.push(cursorMs);
