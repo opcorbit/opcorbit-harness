@@ -1,6 +1,7 @@
 pub mod auth_state;
 pub mod ipc_gateway;
 pub mod plane1_runtime;
+pub mod runtime_hygiene;
 pub mod security;
 
 use auth_state::{
@@ -17,8 +18,14 @@ use ipc_gateway::{
     SseStreamRegistry,
 };
 use plane1_runtime::{
-    ActiveRuntimeCredentials, HumanConfirmTicketReceipt, Plane1RuntimeManager,
-    PLANE1_ALLOWED_ORIGINS,
+    ActiveRuntimeCredentials, CredentialsOrWake, HibernateCheckOutcome, HumanConfirmTicketReceipt,
+    OwnedHumanConfirmInFlightGuard, Plane1RuntimeManager, PLANE1_ALLOWED_ORIGINS,
+};
+use runtime_hygiene::{
+    inspect_scoped_cache, query_process_memory_bytes, run_scoped_cache_cleanup,
+    CacheCleanupPolicy, CacheCleanupReport, RuntimeHygieneAction, RuntimeHygieneSnapshot,
+    RuntimeLifecyclePhase, CACHE_SCOPE_LABEL, CACHE_SUBDIR_NAME, DEFAULT_CACHE_MAX_BYTES,
+    DEFAULT_CACHE_TTL_SECS,
 };
 use security::{
     inspect_capabilities_manifest, reopen_and_verify_artifact_in_dir,
@@ -26,8 +33,8 @@ use security::{
     SavedArtifactReceipt, SecurityError, VerifiedReopenReceipt,
 };
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::ipc::Channel;
 use tauri::{AppHandle, Manager, RunEvent, State, WebviewWindow};
 
@@ -119,11 +126,66 @@ impl Drop for RevokeInProgressGuard<'_> {
     }
 }
 
-/// Shared Desktop Host Coordinator (Fix Round 2 hardened):
+/// W4 PR-a (`P1-03`): Synchronous pre-`spawn_blocking` authorization + reservation outcome for
+/// REST fetch and SSE open. Always reserves `H` (`ReservedFetchHandle` / `ReservedSseStream`)
+/// synchronously under `session` BEFORE `spawn_blocking` (preserving Bugbot `#5108749388`).
+pub enum AuthorizedDispatch<H> {
+    Ready {
+        creds: ActiveRuntimeCredentials,
+        reserved: H,
+    },
+    NeedsWake {
+        canonical_data_dir: PathBuf,
+        captured_gen: u64,
+        issuer_fingerprint: String,
+        bearer_assertion: String,
+        reserved: H,
+    },
+}
+
+impl<H: std::fmt::Debug> std::fmt::Debug for AuthorizedDispatch<H> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Ready { reserved, .. } => f
+                .debug_struct("AuthorizedDispatch::Ready")
+                .field("creds", &"[REDACTED]")
+                .field("reserved", reserved)
+                .finish(),
+            Self::NeedsWake {
+                captured_gen,
+                reserved,
+                ..
+            } => f
+                .debug_struct("AuthorizedDispatch::NeedsWake")
+                .field("captured_gen", captured_gen)
+                .field("bearer_assertion", &"[REDACTED]")
+                .field("reserved", reserved)
+                .finish(),
+        }
+    }
+}
+
+/// W4 PR-a (`P1-02`): Pre-`spawn_blocking` admission outcome for `confirm_human_action`, holding
+/// an `OwnedHumanConfirmInFlightGuard` so the idle watchdog never hibernates across wake or dialog.
+pub enum AuthorizedHumanConfirmDispatch {
+    Ready {
+        admitted_gen: u64,
+        confirm_guard: OwnedHumanConfirmInFlightGuard,
+    },
+    NeedsWake {
+        canonical_data_dir: PathBuf,
+        admitted_gen: u64,
+        issuer_fingerprint: String,
+        bearer_assertion: String,
+        confirm_guard: OwnedHumanConfirmInFlightGuard,
+    },
+}
+
+/// Shared Desktop Host Coordinator (Fix Round 2 + W4 PR-a hardened):
 /// - Owns the single shared partitioned `DesktopAuthStateStore`, `Plane1RuntimeManager`,
 ///   `SseStreamRegistry`, `InFlightFetchRegistry`, and `QuickDraftStore`.
-/// - Enforces fail-closed auth gating across ALL business commands (fetch, SSE, confirm, artifacts, quick drafts).
-/// - Strict acyclic lock order: `sign_in_gate -> exit_persistence_gate -> session -> { partition_mutex, runtime.state -> runtime.session_lock_reason }`.
+/// - Enforces fail-closed auth gating across ALL business commands (fetch, SSE, confirm, artifacts, quick drafts, runtime hygiene).
+/// - Strict acyclic lock order: `sign_in_gate -> exit_persistence_gate -> session -> { partition_mutex, runtime.state -> runtime.session_lock_reason -> (fetch_registry | sse_registry) }` (with leaf `watchdog_handle -> watchdog_stop` strictly outside all business locks).
 pub struct DesktopSessionCoordinator {
     auth_store: Arc<DesktopAuthStateStore>,
     runtime: Arc<Plane1RuntimeManager>,
@@ -133,6 +195,15 @@ pub struct DesktopSessionCoordinator {
     session: Mutex<HostSessionSnapshot>,
     sign_in_gate: Mutex<()>,
     exit_persistence_gate: Mutex<()>,
+    last_cache_cleanup: Mutex<Option<CacheCleanupReport>>,
+    watchdog_stop: Arc<(Mutex<bool>, Condvar)>,
+    watchdog_handle: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl Drop for DesktopSessionCoordinator {
+    fn drop(&mut self) {
+        self.stop_idle_watchdog();
+    }
 }
 
 impl DesktopSessionCoordinator {
@@ -151,13 +222,18 @@ impl DesktopSessionCoordinator {
     pub fn new_fail_closed(reason_code: &'static str) -> Self {
         let runtime = Arc::new(Plane1RuntimeManager::new());
         runtime.lock_session_fail_closed(reason_code);
+        let sse_registry = Arc::new(SseStreamRegistry::new());
+        let fetch_registry = Arc::new(InFlightFetchRegistry::new());
+        let activity_hook = runtime.activity_notifier();
+        fetch_registry.bind_activity_hook(Arc::clone(&activity_hook));
+        sse_registry.bind_activity_hook(activity_hook);
         Self {
             auth_store: Arc::new(DesktopAuthStateStore::new(PathBuf::from(
                 "/nonexistent-fail-closed-auth-state",
             ))),
             runtime,
-            sse_registry: Arc::new(SseStreamRegistry::new()),
-            fetch_registry: Arc::new(InFlightFetchRegistry::new()),
+            sse_registry,
+            fetch_registry,
             quick_draft_store: Arc::new(QuickDraftStore::new()),
             session: Mutex::new(HostSessionSnapshot {
                 active_issuer_fingerprint: None,
@@ -176,6 +252,9 @@ impl DesktopSessionCoordinator {
             }),
             sign_in_gate: Mutex::new(()),
             exit_persistence_gate: Mutex::new(()),
+            last_cache_cleanup: Mutex::new(None),
+            watchdog_stop: Arc::new((Mutex::new(false), Condvar::new())),
+            watchdog_handle: Mutex::new(None),
         }
     }
 
@@ -186,6 +265,9 @@ impl DesktopSessionCoordinator {
         fetch_registry: Arc<InFlightFetchRegistry>,
         quick_draft_store: Arc<QuickDraftStore>,
     ) -> Self {
+        let activity_hook = runtime.activity_notifier();
+        fetch_registry.bind_activity_hook(Arc::clone(&activity_hook));
+        sse_registry.bind_activity_hook(activity_hook);
         Self {
             auth_store,
             runtime,
@@ -195,7 +277,131 @@ impl DesktopSessionCoordinator {
             session: Mutex::new(HostSessionSnapshot::default()),
             sign_in_gate: Mutex::new(()),
             exit_persistence_gate: Mutex::new(()),
+            last_cache_cleanup: Mutex::new(None),
+            watchdog_stop: Arc::new((Mutex::new(false), Condvar::new())),
+            watchdog_handle: Mutex::new(None),
         }
+    }
+
+    /// Starts the idle hibernation watchdog backed by `Weak<Self>` + `Arc<(Mutex<bool>, Condvar)>`
+    /// (`PR-A-P1-02`):
+    /// - Holds ONLY `Weak<Self>` while sleeping so `DesktopSessionCoordinator::drop` stays reachable.
+    /// - Idempotent: ignores duplicate calls while an active watchdog thread is still running,
+    ///   and refuses to spawn once `stop_idle_watchdog()` / `handle_app_exit()` has fired.
+    /// - Stores `JoinHandle` in leaf mutex `watchdog_handle` so `stop_idle_watchdog()` joins any
+    ///   in-flight `-TERM -> -KILL` reap cleanly before process exit.
+    pub fn start_idle_watchdog(self: &Arc<Self>, poll_interval: Duration) {
+        let mut handle_slot = match self.watchdog_handle.lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        if let Some(existing) = handle_slot.as_ref() {
+            if !existing.is_finished() {
+                return;
+            }
+        }
+        let (stop_lock, _) = &*self.watchdog_stop;
+        let already_stopped = match stop_lock.lock() {
+            Ok(g) => *g,
+            Err(e) => *e.into_inner(),
+        };
+        if already_stopped {
+            return;
+        }
+        if let Some(stale) = handle_slot.take() {
+            if stale.thread().id() != std::thread::current().id() {
+                let _ = stale.join();
+            }
+        }
+
+        let weak_coord = Arc::downgrade(self);
+        let stop_pair = Arc::clone(&self.watchdog_stop);
+        if let Ok(join_handle) = std::thread::Builder::new()
+            .name("opcorbit-idle-watchdog".to_string())
+            .spawn(move || {
+                let (lock, cvar) = &*stop_pair;
+                let mut guard = match lock.lock() {
+                    Ok(g) => g,
+                    Err(_) => return,
+                };
+                while !*guard {
+                    let (next_guard, wait_res) = match cvar.wait_timeout(guard, poll_interval) {
+                        Ok(res) => res,
+                        Err(_) => return,
+                    };
+                    guard = next_guard;
+                    if *guard {
+                        break;
+                    }
+                    if wait_res.timed_out() {
+                        drop(guard);
+                        let Some(coord) = weak_coord.upgrade() else {
+                            break;
+                        };
+                        let _ = coord.maybe_hibernate_if_idle();
+                        // Drop upgraded strong Arc BEFORE re-entering Condvar wait so
+                        // `DesktopSessionCoordinator::drop` remains reachable during sleep!
+                        drop(coord);
+                        guard = match lock.lock() {
+                            Ok(g) => g,
+                            Err(_) => return,
+                        };
+                    }
+                }
+            })
+        {
+            *handle_slot = Some(join_handle);
+        }
+    }
+
+    pub fn stop_idle_watchdog(&self) {
+        let handle = {
+            let mut handle_slot = match self.watchdog_handle.lock() {
+                Ok(g) => g,
+                Err(e) => e.into_inner(),
+            };
+            let (lock, cvar) = &*self.watchdog_stop;
+            match lock.lock() {
+                Ok(mut stopped) => {
+                    *stopped = true;
+                    cvar.notify_all();
+                }
+                Err(e) => {
+                    *e.into_inner() = true;
+                    cvar.notify_all();
+                }
+            }
+            handle_slot.take()
+        };
+        if let Some(join_handle) = handle {
+            // Skip self-join if the final strong `Arc` dropped on the watchdog thread itself.
+            if join_handle.thread().id() != std::thread::current().id() {
+                let _ = join_handle.join();
+            }
+        }
+    }
+
+    /// Evaluates 30m idle managed hibernation strictly obeying acyclic lock order:
+    /// `session -> runtime.state -> runtime.session_lock_reason -> (fetch_registry | sse_registry)`.
+    /// Drops `ReapBarrierGuard` (and underlying `ManagedChildGuard`) strictly OUTSIDE ALL LOCKS!
+    pub fn maybe_hibernate_if_idle(&self) -> HibernateCheckOutcome {
+        let (outcome, reap_guard) = {
+            let Ok(guard) = self.session.lock() else {
+                return HibernateCheckOutcome::SkippedLockedOrExiting;
+            };
+            if Self::is_session_blocked(&guard)
+                || !guard.authenticated
+                || guard.sign_in_in_progress.is_some()
+                || guard.startup_in_progress_generation.is_some()
+            {
+                return HibernateCheckOutcome::SkippedLockedOrExiting;
+            }
+            self.runtime
+                .try_begin_hibernate_if_idle(&self.fetch_registry, &self.sse_registry)
+        };
+        // Both `runtime.state` and `session` locks are dropped BEFORE reaping the managed child!
+        drop(reap_guard);
+        outcome
     }
 
     /// P1-09a + P1-D: Debug/test-ONLY opt-in fixture hook for `verify-native-tauri-webview.mjs` Scenarios A/B/C.
@@ -965,38 +1171,493 @@ impl DesktopSessionCoordinator {
         Ok((creds, session_gen))
     }
 
-    /// Bugbot #5108749388: Verifies auth/generation AND synchronously reserves the REST handle
-    /// in `InFlightFetchRegistry` inside ONE short critical section BEFORE `spawn_blocking`!
+    /// Bugbot #5108749388 + W4 PR-a (`P1-03`): Verifies auth/generation AND synchronously reserves
+    /// the REST handle in `InFlightFetchRegistry` inside ONE short critical section BEFORE
+    /// `spawn_blocking` — even when the managed runtime is `Hibernated` (`AuthorizedDispatch::NeedsWake`).
     pub fn authorize_and_reserve_fetch(
         &self,
         client_request_id: Option<&str>,
-    ) -> Result<(ActiveRuntimeCredentials, ReservedFetchHandle), SecurityError> {
+    ) -> Result<AuthorizedDispatch<ReservedFetchHandle>, SecurityError> {
         let request_id = resolve_client_request_id(client_request_id)?;
         let guard = self.session.lock().map_err(|_| {
             SecurityError::new("SESSION_LOCK_POISONED", "Desktop session state mutex poisoned")
         })?;
-        let (_active_fp, session_gen, bundle) =
+        let (active_fp, session_gen, bundle) =
             self.verify_authenticated_under_session_lock(&guard)?;
-        let creds = self.runtime.active_credentials(Some(bundle.bearer_assertion))?;
-        let reserved = self.fetch_registry.reserve_fetch(request_id, session_gen)?;
-        Ok((creds, reserved))
+        self.runtime.touch_activity();
+        match self
+            .runtime
+            .credentials_or_hibernated_dir(Some(bundle.bearer_assertion.clone()))?
+        {
+            CredentialsOrWake::Active(creds) => {
+                let reserved = self.fetch_registry.reserve_fetch(request_id, session_gen)?;
+                Ok(AuthorizedDispatch::Ready { creds, reserved })
+            }
+            CredentialsOrWake::Hibernated(canonical_data_dir) => {
+                let reserved = self.fetch_registry.reserve_fetch(request_id, session_gen)?;
+                Ok(AuthorizedDispatch::NeedsWake {
+                    canonical_data_dir,
+                    captured_gen: session_gen,
+                    issuer_fingerprint: active_fp,
+                    bearer_assertion: bundle.bearer_assertion,
+                    reserved,
+                })
+            }
+        }
     }
 
-    /// Bugbot #5108749388 + P1-02: Verifies auth/generation AND synchronously reserves the SSE handle
-    /// in `SseStreamRegistry` inside ONE short critical section BEFORE `spawn_blocking`!
+    /// Bugbot #5108749388 + P1-02 + W4 PR-a (`P1-03`): Verifies auth/generation AND synchronously
+    /// reserves the SSE handle in `SseStreamRegistry` inside ONE short critical section BEFORE
+    /// `spawn_blocking` — even when the managed runtime is `Hibernated` (`AuthorizedDispatch::NeedsWake`).
     pub fn authorize_and_reserve_sse(
         &self,
         client_stream_id: Option<&str>,
-    ) -> Result<(ActiveRuntimeCredentials, ReservedSseStream), SecurityError> {
+    ) -> Result<AuthorizedDispatch<ReservedSseStream>, SecurityError> {
         let stream_id = resolve_client_stream_id(client_stream_id)?;
         let guard = self.session.lock().map_err(|_| {
             SecurityError::new("SESSION_LOCK_POISONED", "Desktop session state mutex poisoned")
         })?;
-        let (_active_fp, session_gen, bundle) =
+        let (active_fp, session_gen, bundle) =
             self.verify_authenticated_under_session_lock(&guard)?;
-        let creds = self.runtime.active_credentials(Some(bundle.bearer_assertion))?;
-        let reserved = self.sse_registry.reserve_stream(stream_id, session_gen)?;
-        Ok((creds, reserved))
+        self.runtime.touch_activity();
+        match self
+            .runtime
+            .credentials_or_hibernated_dir(Some(bundle.bearer_assertion.clone()))?
+        {
+            CredentialsOrWake::Active(creds) => {
+                let reserved = self.sse_registry.reserve_stream(stream_id, session_gen)?;
+                Ok(AuthorizedDispatch::Ready { creds, reserved })
+            }
+            CredentialsOrWake::Hibernated(canonical_data_dir) => {
+                let reserved = self.sse_registry.reserve_stream(stream_id, session_gen)?;
+                Ok(AuthorizedDispatch::NeedsWake {
+                    canonical_data_dir,
+                    captured_gen: session_gen,
+                    issuer_fingerprint: active_fp,
+                    bearer_assertion: bundle.bearer_assertion,
+                    reserved,
+                })
+            }
+        }
+    }
+
+    /// Wakes a hibernated managed runtime via the single-flight + reap-barrier bridge,
+    /// re-verifying `captured_gen` & zero pending revoke lock before returning fresh credentials.
+    fn wake_managed_runtime_for_dispatch<F>(
+        &self,
+        canonical_data_dir: &Path,
+        issuer_fingerprint: &str,
+        captured_gen: u64,
+        bearer_assertion: String,
+        mut abort_check: F,
+    ) -> Result<(ActiveRuntimeCredentials, SanitizedSessionView), SecurityError>
+    where
+        F: FnMut() -> Result<(), SecurityError>,
+    {
+        abort_check()?;
+        self.verify_session_generation_active(captured_gen)?;
+        let summary = self.auth_store.summarize_partition(issuer_fingerprint)?;
+        if summary.pending_revoke_locked {
+            return Err(SecurityError::new(
+                "SESSION_REVOKED_OR_LOCKED",
+                "Pending revoke lock active while waking managed runtime",
+            ));
+        }
+
+        let view = self.runtime.wake_managed_runtime_with_abort(
+            canonical_data_dir,
+            Some(&summary),
+            true,
+            captured_gen,
+            || {
+                abort_check()?;
+                self.verify_session_generation_active(captured_gen)
+            },
+        )?;
+        abort_check()?;
+        self.verify_session_generation_active(captured_gen)?;
+        if view.locked || !view.authenticated {
+            return Err(SecurityError::new(
+                "SESSION_REVOKED_OR_LOCKED",
+                "Runtime reported locked or unauthenticated state after wake",
+            ));
+        }
+        let creds = self.runtime.active_credentials(Some(bearer_assertion))?;
+        Ok((creds, view))
+    }
+
+    /// Executes a synchronously reserved REST fetch, waking a hibernated managed runtime under
+    /// its own `STARTUP_TIMEOUT_SECS` budget and starting the HTTP I/O `deadline` AFTER wake (`P1-03`).
+    pub fn execute_authorized_fetch(
+        &self,
+        dispatch: AuthorizedDispatch<ReservedFetchHandle>,
+        request: &DesktopApiFetchRequest,
+        entry_deadline: Instant,
+    ) -> Result<DesktopApiFetchResponse, SecurityError> {
+        match dispatch {
+            AuthorizedDispatch::Ready { creds, reserved } => {
+                execute_ipc_fetch_with_reserved_handle(&creds, request, entry_deadline, reserved)
+            }
+            AuthorizedDispatch::NeedsWake {
+                canonical_data_dir,
+                captured_gen,
+                issuer_fingerprint,
+                bearer_assertion,
+                reserved,
+            } => {
+                if reserved.is_cancelled() {
+                    return Err(SecurityError::new(
+                        "IPC_REQUEST_CANCELLED",
+                        "Desktop IPC request was cancelled before managed runtime wake",
+                    ));
+                }
+                let (creds, _view) = self.wake_managed_runtime_for_dispatch(
+                    &canonical_data_dir,
+                    &issuer_fingerprint,
+                    captured_gen,
+                    bearer_assertion,
+                    || {
+                        if reserved.is_cancelled() {
+                            Err(SecurityError::new(
+                                "IPC_REQUEST_CANCELLED",
+                                "Desktop IPC request was cancelled while waking managed runtime",
+                            ))
+                        } else {
+                            Ok(())
+                        }
+                    },
+                )?;
+                if reserved.is_cancelled() {
+                    return Err(SecurityError::new(
+                        "IPC_REQUEST_CANCELLED",
+                        "Desktop IPC request was cancelled after managed runtime wake",
+                    ));
+                }
+                self.verify_session_generation_active(captured_gen)?;
+                // P1-03: Start HTTP I/O deadline STRICTLY AFTER wake completes!
+                let io_deadline = compute_ipc_deadline(request.timeout_ms, "IPC_FETCH_TIMEOUT")?;
+                execute_ipc_fetch_with_reserved_handle(&creds, request, io_deadline, reserved)
+            }
+        }
+    }
+
+    /// Executes a synchronously reserved SSE open, waking a hibernated managed runtime under
+    /// its own `STARTUP_TIMEOUT_SECS` budget and starting the SSE header `deadline` AFTER wake (`P1-03`).
+    pub fn execute_authorized_sse_open<F>(
+        &self,
+        dispatch: AuthorizedDispatch<ReservedSseStream>,
+        request: &DesktopApiSseOpenRequest,
+        entry_open_deadline: Instant,
+        emit: F,
+    ) -> Result<DesktopApiSseOpenResponse, SecurityError>
+    where
+        F: Fn(DesktopSseChannelEvent) -> Result<(), String> + Send + 'static,
+    {
+        match dispatch {
+            AuthorizedDispatch::Ready { creds, reserved } => {
+                self.sse_registry.open_sse_stream_with_reserved_handle(
+                    &creds,
+                    request,
+                    entry_open_deadline,
+                    reserved,
+                    emit,
+                )
+            }
+            AuthorizedDispatch::NeedsWake {
+                canonical_data_dir,
+                captured_gen,
+                issuer_fingerprint,
+                bearer_assertion,
+                reserved,
+            } => {
+                if reserved.is_cancelled() {
+                    return Err(SecurityError::new(
+                        "IPC_SSE_CANCELLED",
+                        "SSE open cancelled before managed runtime wake",
+                    ));
+                }
+                let (creds, _view) = self.wake_managed_runtime_for_dispatch(
+                    &canonical_data_dir,
+                    &issuer_fingerprint,
+                    captured_gen,
+                    bearer_assertion,
+                    || {
+                        if reserved.is_cancelled() {
+                            Err(SecurityError::new(
+                                "IPC_SSE_CANCELLED",
+                                "SSE open cancelled while waking managed runtime",
+                            ))
+                        } else {
+                            Ok(())
+                        }
+                    },
+                )?;
+                if reserved.is_cancelled() {
+                    return Err(SecurityError::new(
+                        "IPC_SSE_CANCELLED",
+                        "SSE open cancelled after managed runtime wake",
+                    ));
+                }
+                self.verify_session_generation_active(captured_gen)?;
+                // P1-03: Start SSE open deadline STRICTLY AFTER wake completes!
+                let open_deadline =
+                    compute_ipc_deadline(request.timeout_ms, "IPC_SSE_OPEN_TIMEOUT")?;
+                self.sse_registry.open_sse_stream_with_reserved_handle(
+                    &creds,
+                    request,
+                    open_deadline,
+                    reserved,
+                    emit,
+                )
+            }
+        }
+    }
+
+    /// W4 PR-a (`P1-02`): Synchronously acquires `OwnedHumanConfirmInFlightGuard` (wait-free)
+    /// BEFORE `spawn_blocking` and determines whether `confirm_human_action` needs to wake a
+    /// hibernated managed runtime first.
+    pub fn authorize_human_confirm_dispatch(
+        &self,
+    ) -> Result<AuthorizedHumanConfirmDispatch, SecurityError> {
+        let confirm_guard = self.runtime.acquire_human_confirm_guard();
+        let guard = self.session.lock().map_err(|_| {
+            SecurityError::new("SESSION_LOCK_POISONED", "Desktop session state mutex poisoned")
+        })?;
+        let (active_fp, admitted_gen, bundle) =
+            self.verify_authenticated_under_session_lock(&guard)?;
+        match self
+            .runtime
+            .credentials_or_hibernated_dir(Some(bundle.bearer_assertion.clone()))?
+        {
+            CredentialsOrWake::Active(_) => Ok(AuthorizedHumanConfirmDispatch::Ready {
+                admitted_gen,
+                confirm_guard,
+            }),
+            CredentialsOrWake::Hibernated(canonical_data_dir) => {
+                Ok(AuthorizedHumanConfirmDispatch::NeedsWake {
+                    canonical_data_dir,
+                    admitted_gen,
+                    issuer_fingerprint: active_fp,
+                    bearer_assertion: bundle.bearer_assertion,
+                    confirm_guard,
+                })
+            }
+        }
+    }
+
+    /// Executes native OS human confirmation with automatic managed wake when `Hibernated`,
+    /// hibernation blocking via `OwnedHumanConfirmInFlightGuard`, and post-dialog verification
+    /// of both `session_generation` and `runtime_instance_id` (`P1-02`).
+    pub fn execute_authorized_human_confirm_native(
+        self: &Arc<Self>,
+        dispatch: AuthorizedHumanConfirmDispatch,
+        action: &str,
+        action_id: &str,
+        summary: &str,
+        target: &str,
+    ) -> Result<HumanConfirmTicketReceipt, SecurityError> {
+        let (admitted_gen, confirm_guard) = match dispatch {
+            AuthorizedHumanConfirmDispatch::Ready {
+                admitted_gen,
+                confirm_guard,
+            } => (admitted_gen, confirm_guard),
+            AuthorizedHumanConfirmDispatch::NeedsWake {
+                canonical_data_dir,
+                admitted_gen,
+                issuer_fingerprint,
+                bearer_assertion,
+                confirm_guard,
+            } => {
+                let _ = self.wake_managed_runtime_for_dispatch(
+                    &canonical_data_dir,
+                    &issuer_fingerprint,
+                    admitted_gen,
+                    bearer_assertion,
+                    || Ok(()),
+                )?;
+                (admitted_gen, confirm_guard)
+            }
+        };
+        let coord = Arc::clone(self);
+        self.runtime.confirm_human_action_native_with_verify_guarded(
+            action,
+            action_id,
+            summary,
+            target,
+            confirm_guard,
+            move || coord.verify_session_generation_active(admitted_gen),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn confirm_human_action_with_prompt_for_test<F>(
+        self: &Arc<Self>,
+        action: &str,
+        action_id: &str,
+        summary: &str,
+        target: &str,
+        prompt_fn: F,
+    ) -> Result<HumanConfirmTicketReceipt, SecurityError>
+    where
+        F: FnOnce(&str, &str, &str, &str) -> Result<bool, SecurityError>,
+    {
+        let dispatch = self.authorize_human_confirm_dispatch()?;
+        let (admitted_gen, confirm_guard) = match dispatch {
+            AuthorizedHumanConfirmDispatch::Ready {
+                admitted_gen,
+                confirm_guard,
+            } => (admitted_gen, confirm_guard),
+            AuthorizedHumanConfirmDispatch::NeedsWake {
+                canonical_data_dir,
+                admitted_gen,
+                issuer_fingerprint,
+                bearer_assertion,
+                confirm_guard,
+            } => {
+                let _ = self.wake_managed_runtime_for_dispatch(
+                    &canonical_data_dir,
+                    &issuer_fingerprint,
+                    admitted_gen,
+                    bearer_assertion,
+                    || Ok(()),
+                )?;
+                (admitted_gen, confirm_guard)
+            }
+        };
+        let coord = Arc::clone(self);
+        self.runtime.confirm_human_action_with_prompt_and_verify_guarded(
+            action,
+            action_id,
+            summary,
+            target,
+            confirm_guard,
+            prompt_fn,
+            move || coord.verify_session_generation_active(admitted_gen),
+        )
+    }
+
+    /// Unified authenticated runtime hygiene handler (`Inspect` / `RunCacheCleanup` / `WakeManagedRuntime`).
+    /// Passive `Inspect` NEVER calls `touch_activity()` and NEVER wakes a hibernated runtime.
+    pub fn handle_runtime_hygiene(
+        &self,
+        action: RuntimeHygieneAction,
+        cache_root: &Path,
+        forbidden_cache_dirs: &[PathBuf],
+        data_dir: &Path,
+        accept_first_mouse_enabled: bool,
+    ) -> Result<RuntimeHygieneSnapshot, SecurityError> {
+        let (active_fp, session_gen) = self.require_authenticated_session()?;
+        let mut refreshed_session_view: Option<SanitizedSessionView> = None;
+
+        match action {
+            RuntimeHygieneAction::Inspect => {
+                // Passive read-only inspection: MUST NOT call `touch_activity()` and MUST NOT wake!
+                // PR-A-S2-01: When authenticated & unlocked with an active runtime, include sanitized
+                // metadata so clicking the Hygiene pill refreshes topbar port/PID after an auto-wake.
+                if let Ok(summary) = self.auth_store.summarize_partition(&active_fp) {
+                    if !summary.pending_revoke_locked
+                        && self.verify_session_generation_active(session_gen).is_ok()
+                    {
+                        if let Some(view) = self.runtime.snapshot_active_session_view(
+                            Some(&summary),
+                            true,
+                            session_gen,
+                        ) {
+                            if !view.locked && view.authenticated {
+                                refreshed_session_view = Some(view);
+                            }
+                        }
+                    }
+                }
+            }
+            RuntimeHygieneAction::RunCacheCleanup => {
+                self.runtime.touch_activity();
+                let report = run_scoped_cache_cleanup(
+                    cache_root,
+                    forbidden_cache_dirs,
+                    &CacheCleanupPolicy::default(),
+                    SystemTime::now(),
+                )?;
+                if let Ok(mut slot) = self.last_cache_cleanup.lock() {
+                    *slot = Some(report);
+                }
+            }
+            RuntimeHygieneAction::WakeManagedRuntime => {
+                self.runtime.touch_activity();
+                let diag_before = self.runtime.diagnostics_snapshot();
+                let summary = self.auth_store.summarize_partition(&active_fp)?;
+                if summary.pending_revoke_locked {
+                    return Err(SecurityError::new(
+                        "SESSION_REVOKED_OR_LOCKED",
+                        "Pending revoke lock active",
+                    ));
+                }
+                if diag_before.lifecycle_phase == RuntimeLifecyclePhase::RunningExternal {
+                    refreshed_session_view = self.runtime.snapshot_active_session_view(
+                        Some(&summary),
+                        true,
+                        session_gen,
+                    );
+                } else {
+                    let view = self.runtime.wake_managed_runtime_with_abort(
+                        data_dir,
+                        Some(&summary),
+                        true,
+                        session_gen,
+                        || self.verify_session_generation_active(session_gen),
+                    )?;
+                    self.verify_session_generation_active(session_gen)?;
+                    if view.locked || !view.authenticated {
+                        return Err(SecurityError::new(
+                            "SESSION_REVOKED_OR_LOCKED",
+                            "Runtime reported locked or unauthenticated state after wake",
+                        ));
+                    }
+                    refreshed_session_view = Some(view);
+                }
+            }
+        }
+
+        let cache_usage = inspect_scoped_cache(cache_root, forbidden_cache_dirs)?;
+        let diag = self.runtime.diagnostics_snapshot();
+        let host_pid = std::process::id();
+        let host_mem = query_process_memory_bytes(host_pid);
+        let managed_mem = diag
+            .managed_runtime_pid
+            .and_then(query_process_memory_bytes);
+        let last_cleanup = self
+            .last_cache_cleanup
+            .lock()
+            .ok()
+            .and_then(|g| g.clone());
+
+        Ok(RuntimeHygieneSnapshot {
+            lifecycle_phase: diag.lifecycle_phase,
+            runtime_ownership: diag.runtime_ownership,
+            accept_first_mouse_enabled,
+            idle_timeout_secs: diag.idle_timeout_secs,
+            idle_elapsed_secs: diag.idle_elapsed_secs,
+            hibernation_count: diag.hibernation_count,
+            wake_count: diag.wake_count,
+            last_hibernated_at_ms: diag.last_hibernated_at_ms,
+            last_woke_at_ms: diag.last_woke_at_ms,
+            active_fetch_count: self.fetch_registry.active_count(),
+            active_sse_count: self.sse_registry.active_count(),
+            in_flight_human_confirms: diag.in_flight_human_confirms,
+            host_pid,
+            managed_runtime_pid: diag.managed_runtime_pid,
+            host_rss_bytes: host_mem.map(|m| m.rss_bytes),
+            host_phys_footprint_bytes: host_mem.map(|m| m.phys_footprint_bytes),
+            managed_rss_bytes: managed_mem.map(|m| m.rss_bytes),
+            managed_phys_footprint_bytes: managed_mem.map(|m| m.phys_footprint_bytes),
+            cache_scope: CACHE_SCOPE_LABEL.to_string(),
+            cache_bytes: cache_usage.total_bytes,
+            cache_files: cache_usage.file_count,
+            cache_max_bytes: DEFAULT_CACHE_MAX_BYTES,
+            cache_ttl_secs: DEFAULT_CACHE_TTL_SECS,
+            last_cleanup,
+            refreshed_session_view,
+        })
     }
 
     /// Closes either a single in-flight REST request (`req_*`) or an SSE stream (`sse_*`)
@@ -1276,6 +1937,7 @@ impl DesktopSessionCoordinator {
     /// ONLY if the pre-exit snapshot was authenticated and unlocked, and permanently locks runtime with
     /// `APP_EXITING` so late `200` probes can never revive `inner.active` or `authenticated = true`.
     pub fn handle_app_exit(&self) {
+        self.stop_idle_watchdog();
         {
             let _exit_gate = self.exit_persistence_gate.lock();
             let snapshot = self.session.lock().ok().map(|mut g| {
@@ -1325,6 +1987,25 @@ fn resolve_plane1_data_dir(app: &AppHandle) -> Result<PathBuf, SecurityError> {
         SecurityError::new("IO_ERROR", "Unable to resolve sandbox app_data_dir")
     })?;
     Ok(app_data.join("plane1-runtime"))
+}
+
+fn resolve_scoped_cache_root(app: &AppHandle) -> Result<PathBuf, SecurityError> {
+    let app_cache = app.path().app_cache_dir().map_err(|_| {
+        SecurityError::new("IO_ERROR", "Unable to resolve sandbox app_cache_dir")
+    })?;
+    Ok(app_cache.join(CACHE_SUBDIR_NAME))
+}
+
+fn resolve_forbidden_cache_dirs(app: &AppHandle) -> Result<Vec<PathBuf>, SecurityError> {
+    let app_data = app.path().app_data_dir().map_err(|_| {
+        SecurityError::new("IO_ERROR", "Unable to resolve sandbox app_data_dir")
+    })?;
+    Ok(vec![
+        app_data.clone(),
+        app_data.join("auth-state"),
+        app_data.join("plane1-runtime"),
+        app_data.join("exports"),
+    ])
 }
 
 fn build_disconnected_session_view(
@@ -1610,8 +2291,8 @@ async fn get_desktop_session_state(
 }
 
 /// C3 Zero-Credential REST IPC Gateway (`main` window only):
-/// Computes deadline at entry (P1-03), atomically verifies auth + reserves cancellable handle BEFORE
-/// `spawn_blocking` (Bugbot #5108749388).
+/// Computes entry deadline (P1-03), atomically verifies auth + reserves cancellable handle BEFORE
+/// `spawn_blocking` (Bugbot #5108749388), and wakes hibernated managed runtime on independent startup budget.
 #[tauri::command(rename_all = "snake_case")]
 async fn desktop_api_fetch(
     window: WebviewWindow,
@@ -1619,11 +2300,12 @@ async fn desktop_api_fetch(
     request: DesktopApiFetchRequest,
 ) -> Result<DesktopApiFetchResponse, SecurityError> {
     verify_caller_context_for_command(&window, "desktop_api_fetch")?;
-    let deadline = compute_ipc_deadline(request.timeout_ms, "IPC_FETCH_TIMEOUT")?;
-    let (creds, reserved) =
+    let entry_deadline = compute_ipc_deadline(request.timeout_ms, "IPC_FETCH_TIMEOUT")?;
+    let dispatch =
         coordinator.authorize_and_reserve_fetch(request.client_request_id.as_deref())?;
+    let coord = Arc::clone(coordinator.inner());
     tauri::async_runtime::spawn_blocking(move || {
-        execute_ipc_fetch_with_reserved_handle(&creds, &request, deadline, reserved)
+        coord.execute_authorized_fetch(dispatch, &request, entry_deadline)
     })
     .await
     .map_err(|_| {
@@ -1634,8 +2316,9 @@ async fn desktop_api_fetch(
     })?
 }
 
-/// C3 Zero-Credential SSE Open IPC (`main` window only · R2 P1-2 + P1-02):
-/// Computes deadline at entry, atomically verifies auth + reserves stream handle BEFORE `spawn_blocking`!
+/// C3 Zero-Credential SSE Open IPC (`main` window only · R2 P1-2 + P1-02 + W4 PR-a P1-03):
+/// Computes entry deadline, atomically verifies auth + reserves stream handle BEFORE `spawn_blocking`,
+/// and wakes hibernated managed runtime on independent startup budget before starting header I/O deadline.
 #[tauri::command(rename_all = "snake_case")]
 async fn desktop_api_sse_open(
     window: WebviewWindow,
@@ -1644,16 +2327,15 @@ async fn desktop_api_sse_open(
     on_event: Channel<DesktopSseChannelEvent>,
 ) -> Result<DesktopApiSseOpenResponse, SecurityError> {
     verify_caller_context_for_command(&window, "desktop_api_sse_open")?;
-    let open_deadline = compute_ipc_deadline(request.timeout_ms, "IPC_SSE_OPEN_TIMEOUT")?;
-    let (creds, reserved) =
+    let entry_open_deadline = compute_ipc_deadline(request.timeout_ms, "IPC_SSE_OPEN_TIMEOUT")?;
+    let dispatch =
         coordinator.authorize_and_reserve_sse(request.client_stream_id.as_deref())?;
-    let registry = Arc::clone(coordinator.sse_registry());
+    let coord = Arc::clone(coordinator.inner());
     tauri::async_runtime::spawn_blocking(move || {
-        registry.open_sse_stream_with_reserved_handle(
-            &creds,
+        coord.execute_authorized_sse_open(
+            dispatch,
             &request,
-            open_deadline,
-            reserved,
+            entry_open_deadline,
             move |event| on_event.send(event).map_err(|err| err.to_string()),
         )
     })
@@ -1677,9 +2359,10 @@ fn desktop_api_sse_close(
     coordinator.close_stream_or_request(&stream_id)
 }
 
-/// Independent high-risk human confirmation IPC (`main` window only · P0-02):
-/// Verifies authenticated & unlocked session BEFORE dialog AND re-verifies `session_generation`
-/// AFTER blocking OS dialog returns before minting HMAC ticket!
+/// Independent high-risk human confirmation IPC (`main` window only · P0-02 + W4 PR-a P1-02):
+/// Synchronously guards against idle hibernation, wakes hibernated managed runtime if needed,
+/// verifies authenticated & unlocked session BEFORE dialog, AND re-verifies `session_generation`
+/// plus `runtime_instance_id` AFTER blocking OS dialog returns before minting HMAC ticket!
 #[tauri::command(rename_all = "snake_case")]
 async fn confirm_human_action(
     window: WebviewWindow,
@@ -1690,19 +2373,59 @@ async fn confirm_human_action(
     target: String,
 ) -> Result<HumanConfirmTicketReceipt, SecurityError> {
     verify_caller_context_for_command(&window, "confirm_human_action")?;
-    let (_creds, admitted_gen) = coordinator.require_authenticated_credentials()?;
+    let dispatch = coordinator.authorize_human_confirm_dispatch()?;
     let coord = Arc::clone(coordinator.inner());
-    let mgr = Arc::clone(coordinator.runtime());
     tauri::async_runtime::spawn_blocking(move || {
-        mgr.confirm_human_action_native_with_verify(&action, &action_id, &summary, &target, move || {
-            coord.verify_session_generation_active(admitted_gen)
-        })
+        coord.execute_authorized_human_confirm_native(
+            dispatch, &action, &action_id, &summary, &target,
+        )
     })
     .await
     .map_err(|_| {
         SecurityError::new(
             "CONFIRM_TASK_JOIN_ERROR",
             "Failed to join native confirmation dialog task",
+        )
+    })?
+}
+
+/// W4 PR-a Runtime Hygiene & Diagnostics IPC (`main` window ONLY · 10+2 matrix):
+/// - Reads `acceptFirstMouse` strictly from `app.config().app.windows` (zero `with_webview`, zero UB).
+/// - Requires authenticated unlocked session (`UNAUTHENTICATED` / `SESSION_REVOKED_OR_LOCKED` otherwise).
+/// - Executes all disk cleanup / RSS diagnostics / managed wake strictly inside `spawn_blocking`.
+#[tauri::command(rename_all = "snake_case")]
+async fn desktop_runtime_hygiene(
+    app: AppHandle,
+    window: WebviewWindow,
+    coordinator: State<'_, Arc<DesktopSessionCoordinator>>,
+    request: RuntimeHygieneAction,
+) -> Result<RuntimeHygieneSnapshot, SecurityError> {
+    verify_caller_context_for_command(&window, "desktop_runtime_hygiene")?;
+    let accept_first_mouse_enabled = app
+        .config()
+        .app
+        .windows
+        .iter()
+        .find(|w| w.label == "main")
+        .is_some_and(|w| w.accept_first_mouse);
+    let cache_root = resolve_scoped_cache_root(&app)?;
+    let forbidden_cache_dirs = resolve_forbidden_cache_dirs(&app)?;
+    let data_dir = resolve_plane1_data_dir(&app)?;
+    let coord = Arc::clone(coordinator.inner());
+    tauri::async_runtime::spawn_blocking(move || {
+        coord.handle_runtime_hygiene(
+            request,
+            &cache_root,
+            &forbidden_cache_dirs,
+            &data_dir,
+            accept_first_mouse_enabled,
+        )
+    })
+    .await
+    .map_err(|_| {
+        SecurityError::new(
+            "HYGIENE_TASK_JOIN_ERROR",
+            "Failed to join desktop_runtime_hygiene task",
         )
     })?
 }
@@ -1786,6 +2509,7 @@ pub fn run() {
                     "APP_DATA_DIR_UNAVAILABLE",
                 )),
             };
+            coordinator.start_idle_watchdog(Duration::from_secs(30));
             app.manage(coordinator);
 
             // Optional static view selection for deterministic F04/F05/cockpit local verification.
@@ -1805,7 +2529,7 @@ pub fn run() {
             }
             Ok(())
         })
-        // Strictly minimal F05/ADR-5 2D-gated command set (EXACT 9 main + 2 quick-capture = 11 commands):
+        // Strictly minimal F05/ADR-5 2D-gated command set (EXACT 10 main + 2 quick-capture = 12 commands):
         // NO legacy get_plane1_bootstrap, NO arbitrary shell, NO unrestricted fs plugins.
         .invoke_handler(tauri::generate_handler![
             save_verified_artifact,
@@ -1817,6 +2541,7 @@ pub fn run() {
             desktop_api_sse_close,
             confirm_human_action,
             open_native_auth_sheet,
+            desktop_runtime_hygiene,
             submit_quick_draft,
             hide_quick_capture
         ])
@@ -1893,13 +2618,14 @@ mod tests {
                 "desktop_api_sse_close",
                 "confirm_human_action",
                 "open_native_auth_sheet",
+                "desktop_runtime_hygiene",
             ]
         );
         assert_eq!(
             QUICK_CAPTURE_WINDOW_ALLOWED_COMMANDS,
             &["submit_quick_draft", "hide_quick_capture"]
         );
-        assert_eq!(ALLOWED_COMMANDS.len(), 11);
+        assert_eq!(ALLOWED_COMMANDS.len(), 12);
 
         for cmd in ALLOWED_COMMANDS {
             assert!(validate_command_allowed(cmd).is_ok());
@@ -2427,9 +3153,13 @@ mod tests {
         let (_, admitted_gen) = coord.require_authenticated_credentials().expect("admitted");
         let coord_mid = Arc::clone(&coord);
         // Plant an active SSE stream AND simulate disk persistence failure (directory blocking pending_revoke.json)
-        let (creds, reserved_sse) = coord
+        let (creds, reserved_sse) = match coord
             .authorize_and_reserve_sse(Some("sse_persist_err_001"))
-            .expect("reserve sse");
+            .expect("reserve sse")
+        {
+            AuthorizedDispatch::Ready { creds, reserved } => (creds, reserved),
+            AuthorizedDispatch::NeedsWake { .. } => panic!("expected Ready SSE dispatch"),
+        };
         let _opened = coord
             .sse_registry()
             .open_sse_stream_with_reserved_handle(
@@ -6116,5 +6846,1436 @@ while :; do /bin/sleep 0.05; done
             srv_a.join().expect("join srv a");
             srv_b.join().expect("join srv b");
         }
+    }
+
+    // =========================================================================
+    // W4 PR-a Immutable Negative Evals (`E-W4A-02` .. `E-W4A-08` + `R2-S2-01`)
+    // =========================================================================
+
+    struct TestAtomicClock {
+        ms: Arc<std::sync::atomic::AtomicU64>,
+    }
+
+    impl TestAtomicClock {
+        fn new(initial: u64) -> (Arc<Self>, Arc<std::sync::atomic::AtomicU64>) {
+            let ms = Arc::new(std::sync::atomic::AtomicU64::new(initial));
+            (Arc::new(Self { ms: Arc::clone(&ms) }), ms)
+        }
+    }
+
+    impl plane1_runtime::MonotonicClock for TestAtomicClock {
+        fn elapsed_ms(&self) -> u64 {
+            self.ms.load(Ordering::Acquire)
+        }
+    }
+
+    fn spawn_ok_plane1_mock_server() -> (u16, Arc<AtomicBool>, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind mock server");
+        let port = listener.local_addr().expect("addr").port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_c = Arc::clone(&stop);
+        let handle = thread::spawn(move || {
+            let _ = listener.set_nonblocking(true);
+            let mut workers = Vec::new();
+            while !stop_c.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let stop_w = Arc::clone(&stop_c);
+                        workers.push(thread::spawn(move || {
+                            let req = read_http_request_head(&mut stream);
+                            if req.starts_with("GET /api/plane1/health") {
+                                let body =
+                                    r#"{"ok":true,"executionMode":"byos_internal_self_use"}"#;
+                                let resp = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                    body.len(),
+                                    body
+                                );
+                                write_http_and_close(&mut stream, resp.as_bytes());
+                            } else if req.starts_with("GET /api/plane1/ip01/status-events") {
+                                let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"ok\":true}\n\n";
+                                let _ = stream.write_all(head.as_bytes());
+                                let _ = stream.flush();
+                                while !stop_w.load(Ordering::SeqCst) {
+                                    thread::sleep(Duration::from_millis(15));
+                                }
+                                let _ = stream.shutdown(Shutdown::Write);
+                            } else {
+                                let body = r#"{"ok":true,"woken":true}"#;
+                                let resp = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                    body.len(),
+                                    body
+                                );
+                                write_http_and_close(&mut stream, resp.as_bytes());
+                            }
+                        }));
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+            for w in workers {
+                let _ = w.join();
+            }
+        });
+        (port, stop, handle)
+    }
+
+    #[cfg(unix)]
+    fn spawn_slow_sigterm_pgroup_child(delay_secs: &str) -> (plane1_runtime::ManagedChildGuard, u32) {
+        use std::os::unix::process::CommandExt;
+        let script = format!(
+            "trap 'sleep {}; exit 0' TERM; while true; do sleep 1; done",
+            delay_secs
+        );
+        let mut cmd = std::process::Command::new("/bin/sh");
+        cmd.args(["-c", &script])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        cmd.process_group(0);
+        let child = cmd.spawn().expect("spawn slow-sigterm child");
+        let pid = child.id();
+        // Give /bin/sh brief moment to install the TERM trap before returning
+        thread::sleep(Duration::from_millis(40));
+        (plane1_runtime::ManagedChildGuard::new(child), pid)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_e_w4a_02_idle_hibernation_reaps_managed_and_never_kills_external() {
+        let tmp = TempDir::new().expect("tempdir");
+        let data_dir = tmp.path().join("plane1-runtime");
+        let (port, stop_srv, srv) = spawn_ok_plane1_mock_server();
+        let url = format!("http://127.0.0.1:{}", port);
+
+        // Part A: Managed runtime hibernates cleanly once idle >= threshold, reaping process group
+        let (clock, clock_ms) = TestAtomicClock::new(1_000);
+        let pids = Arc::new(Mutex::new(Vec::<(u32, u32)>::new()));
+        let pids_c = Arc::clone(&pids);
+        let tmp_root = tmp.path().to_path_buf();
+        let url_c = url.clone();
+        let rt_managed = Arc::new(Plane1RuntimeManager::with_clock_and_spawner_for_test(
+            clock,
+            50,
+            2_500,
+            move |_dir| {
+                let (child, pid, gc_pid, _t, _r) =
+                    spawn_test_pgroup_child(&tmp_root, "e_w4a_02_managed", false);
+                pids_c.lock().expect("pids").push((pid, gc_pid));
+                Ok(plane1_runtime::ManagedSpawnLaunch {
+                    api_base_url: url_c.clone(),
+                    session_token: plane1_runtime::generate_csprng_secret("p1tok", 24)
+                        .expect("tok"),
+                    human_confirm_hmac_secret: plane1_runtime::generate_csprng_secret("p1hcsec", 32)
+                        .expect("hmac"),
+                    child,
+                    runtime_pid: Some(pid),
+                })
+            },
+        ));
+        let coord_managed = Arc::new(DesktopSessionCoordinator::with_components(
+            Arc::new(DesktopAuthStateStore::new(tmp.path().join("auth-e-w4a-02-m"))),
+            rt_managed,
+            Arc::new(SseStreamRegistry::new()),
+            Arc::new(InFlightFetchRegistry::new()),
+            Arc::new(QuickDraftStore::new()),
+        ));
+        let fp = compute_issuer_fingerprint("http://127.0.0.1:3000", "w4a-02-managed");
+        let view = coord_managed
+            .complete_native_sign_in(
+                PartitionedCredentialBundle {
+                    issuer_fingerprint: fp,
+                    tenant_id: "tenant_w4a".to_string(),
+                    actor_id: "actor_w4a".to_string(),
+                    principal_summary: "w4a@local".to_string(),
+                    bearer_assertion: "bearer_w4a_02".to_string(),
+                    policy_epoch: 1,
+                    control_epoch: 1,
+                },
+                &data_dir,
+            )
+            .expect("sign in managed");
+        assert!(view.authenticated);
+        assert_eq!(
+            coord_managed.runtime().diagnostics_snapshot().lifecycle_phase,
+            RuntimeLifecyclePhase::RunningManaged
+        );
+
+        // Before idle threshold -> SkippedNotIdleYet
+        clock_ms.store(1_030, Ordering::Release);
+        assert!(matches!(
+            coord_managed.maybe_hibernate_if_idle(),
+            HibernateCheckOutcome::SkippedNotIdleYet { .. }
+        ));
+        let (pid_m, gc_m) = pids.lock().expect("pids")[0];
+        assert!(is_os_pid_alive(pid_m));
+
+        // Past idle threshold -> Hibernated + child & grandchild fully reaped
+        clock_ms.store(1_060, Ordering::Release);
+        let outcome = coord_managed.maybe_hibernate_if_idle();
+        assert!(matches!(outcome, HibernateCheckOutcome::Hibernated { .. }));
+        assert!(wait_os_pid_dead(pid_m, Duration::from_secs(2)));
+        assert!(wait_os_pid_dead(gc_m, Duration::from_secs(2)));
+        let diag = coord_managed.runtime().diagnostics_snapshot();
+        assert_eq!(diag.lifecycle_phase, RuntimeLifecyclePhase::Hibernated);
+        assert_eq!(diag.hibernation_count, 1);
+
+        // Part B: External runtime NEVER hibernates and external server remains reachable
+        let (ext_clock, ext_clock_ms) = TestAtomicClock::new(1_000);
+        let rt_ext = Arc::new(Plane1RuntimeManager::with_clock_and_spawner_for_test(
+            ext_clock,
+            50,
+            2_500,
+            |_dir| panic!("external test must not spawn managed child"),
+        ));
+        let ext_token = "p1tok_external_e_w4a_02_keepalive_000000000000";
+        rt_ext
+            .ensure_external_started(&url, ext_token, None)
+            .expect("attach external");
+        let coord_ext = Arc::new(DesktopSessionCoordinator::with_components(
+            Arc::new(DesktopAuthStateStore::new(tmp.path().join("auth-e-w4a-02-e"))),
+            rt_ext,
+            Arc::new(SseStreamRegistry::new()),
+            Arc::new(InFlightFetchRegistry::new()),
+            Arc::new(QuickDraftStore::new()),
+        ));
+        let fp_e = compute_issuer_fingerprint("http://127.0.0.1:3000", "w4a-02-external");
+        coord_ext
+            .complete_native_sign_in(
+                PartitionedCredentialBundle {
+                    issuer_fingerprint: fp_e,
+                    tenant_id: "tenant_w4a".to_string(),
+                    actor_id: "actor_w4a".to_string(),
+                    principal_summary: "w4a-ext@local".to_string(),
+                    bearer_assertion: "bearer_w4a_ext".to_string(),
+                    policy_epoch: 1,
+                    control_epoch: 1,
+                },
+                &data_dir,
+            )
+            .expect("sign in external");
+        ext_clock_ms.store(90_000, Ordering::Release);
+        assert_eq!(
+            coord_ext.maybe_hibernate_if_idle(),
+            HibernateCheckOutcome::SkippedExternal
+        );
+        assert_eq!(
+            coord_ext.runtime().diagnostics_snapshot().lifecycle_phase,
+            RuntimeLifecyclePhase::RunningExternal
+        );
+        plane1_runtime::probe_loopback_runtime_health(
+            &url,
+            ext_token,
+            Duration::from_secs(2),
+        )
+        .expect("external runtime must remain healthy after idle check");
+
+        coord_managed.handle_app_exit();
+        coord_ext.handle_app_exit();
+        stop_srv.store(true, Ordering::SeqCst);
+        srv.join().expect("join srv");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_e_w4a_03_active_traffic_blocks_hibernation_passive_inspect_does_not_reset_clock_and_zero_abba_deadlock()
+    {
+        let tmp = TempDir::new().expect("tempdir");
+        let data_dir = tmp.path().join("plane1-runtime");
+        let cache_root = tmp.path().join("app-cache").join(CACHE_SUBDIR_NAME);
+        let forbidden = vec![tmp.path().join("auth-e-w4a-03"), data_dir.clone()];
+        let (port, stop_srv, srv) = spawn_ok_plane1_mock_server();
+        let url = format!("http://127.0.0.1:{}", port);
+
+        let (clock, clock_ms) = TestAtomicClock::new(1_000);
+        let pids = Arc::new(Mutex::new(Vec::<(u32, u32)>::new()));
+        let pids_c = Arc::clone(&pids);
+        let tmp_root = tmp.path().to_path_buf();
+        let url_c = url.clone();
+        let rt = Arc::new(Plane1RuntimeManager::with_clock_and_spawner_for_test(
+            clock,
+            50,
+            2_500,
+            move |_dir| {
+                let (child, pid, gc_pid, _t, _r) =
+                    spawn_test_pgroup_child(&tmp_root, "e_w4a_03", false);
+                pids_c.lock().expect("pids").push((pid, gc_pid));
+                Ok(plane1_runtime::ManagedSpawnLaunch {
+                    api_base_url: url_c.clone(),
+                    session_token: plane1_runtime::generate_csprng_secret("p1tok", 24)
+                        .expect("tok"),
+                    human_confirm_hmac_secret: plane1_runtime::generate_csprng_secret("p1hcsec", 32)
+                        .expect("hmac"),
+                    child,
+                    runtime_pid: Some(pid),
+                })
+            },
+        ));
+        let coord = Arc::new(DesktopSessionCoordinator::with_components(
+            Arc::new(DesktopAuthStateStore::new(tmp.path().join("auth-e-w4a-03"))),
+            rt,
+            Arc::new(SseStreamRegistry::new()),
+            Arc::new(InFlightFetchRegistry::new()),
+            Arc::new(QuickDraftStore::new()),
+        ));
+        let fp = compute_issuer_fingerprint("http://127.0.0.1:3000", "w4a-03");
+        coord
+            .complete_native_sign_in(
+                PartitionedCredentialBundle {
+                    issuer_fingerprint: fp,
+                    tenant_id: "tenant_w4a".to_string(),
+                    actor_id: "actor_w4a".to_string(),
+                    principal_summary: "w4a03@local".to_string(),
+                    bearer_assertion: "bearer_w4a_03".to_string(),
+                    policy_epoch: 1,
+                    control_epoch: 1,
+                },
+                &data_dir,
+            )
+            .expect("sign in");
+
+        // 1. Active fetch blocks hibernation even past idle threshold
+        let fetch_dispatch = coord
+            .authorize_and_reserve_fetch(Some("req_block_hib_1"))
+            .expect("reserve fetch");
+        clock_ms.store(1_500, Ordering::Release);
+        assert_eq!(
+            coord.maybe_hibernate_if_idle(),
+            HibernateCheckOutcome::BlockedByActiveTraffic {
+                active_fetches: 1,
+                active_sse: 0
+            }
+        );
+        drop(fetch_dispatch); // Drop unregisters fetch & updates wait-free activity timestamp to 1_500!
+
+        // 2. Active SSE blocks hibernation even past idle threshold
+        let sse_dispatch = coord
+            .authorize_and_reserve_sse(Some("sse_block_hib_1"))
+            .expect("reserve sse");
+        clock_ms.store(2_000, Ordering::Release);
+        assert_eq!(
+            coord.maybe_hibernate_if_idle(),
+            HibernateCheckOutcome::BlockedByActiveTraffic {
+                active_fetches: 0,
+                active_sse: 1
+            }
+        );
+        drop(sse_dispatch); // Drop unregisters SSE & updates activity timestamp to 2_000!
+
+        // 3. Concurrent multi-threaded stress: watchdog vs rapid fetch/SSE reserve+drop & touch_activity (0 AB-BA deadlock!)
+        coord.runtime().set_idle_timeout_ms_for_test(10_000);
+        let stress_done = Arc::new(AtomicBool::new(false));
+        let mut handles = Vec::new();
+        for tid in 0..2 {
+            let c = Arc::clone(&coord);
+            handles.push(thread::spawn(move || {
+                for i in 0..150 {
+                    let id = format!("req_stress_{}_{}", tid, i);
+                    if let Ok(d) = c.authorize_and_reserve_fetch(Some(&id)) {
+                        c.runtime().touch_activity();
+                        drop(d);
+                    }
+                }
+            }));
+        }
+        for tid in 0..2 {
+            let c = Arc::clone(&coord);
+            handles.push(thread::spawn(move || {
+                for i in 0..150 {
+                    let id = format!("sse_stress_{}_{}", tid, i);
+                    if let Ok(d) = c.authorize_and_reserve_sse(Some(&id)) {
+                        c.runtime().touch_activity();
+                        drop(d);
+                    }
+                }
+            }));
+        }
+        let c_wd = Arc::clone(&coord);
+        let done_c = Arc::clone(&stress_done);
+        let wd_handle = thread::spawn(move || {
+            while !done_c.load(Ordering::Acquire) {
+                let _ = c_wd.maybe_hibernate_if_idle();
+                let _ = c_wd.runtime().diagnostics_snapshot();
+            }
+        });
+        for h in handles {
+            h.join().expect("stress worker must complete without AB-BA deadlock");
+        }
+        stress_done.store(true, Ordering::Release);
+        wd_handle.join().expect("watchdog stress thread must complete");
+
+        // 4. Passive Inspect MUST NOT reset idle timer -> hibernation fires on schedule!
+        //    PR-A-S2-01: When active & unlocked, Inspect also populates sanitized refreshed_session_view
+        //    WITHOUT calling touch_activity(), and returns None once hibernated WITHOUT waking!
+        coord.runtime().set_idle_timeout_ms_for_test(50);
+        clock_ms.store(3_000, Ordering::Release);
+        coord.runtime().touch_activity();
+        for step in [3_020, 3_040, 3_055] {
+            clock_ms.store(step, Ordering::Release);
+            let snap = coord
+                .handle_runtime_hygiene(
+                    RuntimeHygieneAction::Inspect,
+                    &cache_root,
+                    &forbidden,
+                    &data_dir,
+                    true,
+                )
+                .expect("passive inspect");
+            assert_eq!(snap.lifecycle_phase, RuntimeLifecyclePhase::RunningManaged);
+            let refreshed = snap
+                .refreshed_session_view
+                .as_ref()
+                .expect("active Inspect must populate sanitized refreshed_session_view (PR-A-S2-01)");
+            assert!(refreshed.authenticated && !refreshed.locked);
+            assert_eq!(refreshed.api_base_url.as_deref(), Some(url.as_str()));
+        }
+        assert!(
+            coord.runtime().idle_elapsed_ms() >= 55,
+            "Passive Inspect must NEVER reset last_activity_elapsed_ms"
+        );
+        assert!(matches!(
+            coord.maybe_hibernate_if_idle(),
+            HibernateCheckOutcome::Hibernated { .. }
+        ));
+        let hibernated_inspect = coord
+            .handle_runtime_hygiene(
+                RuntimeHygieneAction::Inspect,
+                &cache_root,
+                &forbidden,
+                &data_dir,
+                true,
+            )
+            .expect("passive inspect while hibernated");
+        assert_eq!(
+            hibernated_inspect.lifecycle_phase,
+            RuntimeLifecyclePhase::Hibernated
+        );
+        assert!(
+            hibernated_inspect.refreshed_session_view.is_none(),
+            "Inspect while Hibernated must return refreshed_session_view=None and NEVER wake"
+        );
+
+        coord.handle_app_exit();
+        stop_srv.store(true, Ordering::SeqCst);
+        srv.join().expect("join srv");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_e_w4a_04_slow_reap_barrier_serializes_wake_independent_budget_and_r2_s2_01_fail_closed()
+    {
+        use std::sync::atomic::AtomicUsize;
+
+        let tmp = TempDir::new().expect("tempdir");
+        let data_dir = tmp.path().join("plane1-runtime");
+        std::fs::create_dir_all(&data_dir).expect("data_dir");
+        let persisted_marker = data_dir.join("wb30-state.json");
+        std::fs::write(&persisted_marker, r#"{"persisted":true}"#).expect("write persisted state");
+        let cache_root = tmp.path().join("app-cache").join(CACHE_SUBDIR_NAME);
+        let forbidden = vec![tmp.path().join("auth-e-w4a-04"), data_dir.clone()];
+
+        let (port, stop_srv, srv) = spawn_ok_plane1_mock_server();
+        let url = format!("http://127.0.0.1:{}", port);
+
+        // Also spin up a 503 unhealthy server for fake-health Fail-Closed test
+        let bad_listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind 503");
+        let bad_port = bad_listener.local_addr().expect("addr").port();
+        let stop_bad = Arc::new(AtomicBool::new(false));
+        let stop_bad_c = Arc::clone(&stop_bad);
+        let bad_srv = thread::spawn(move || {
+            let _ = bad_listener.set_nonblocking(true);
+            while !stop_bad_c.load(Ordering::SeqCst) {
+                if let Ok((mut s, _)) = bad_listener.accept() {
+                    let _ = read_http_request_head(&mut s);
+                    let resp = b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                    write_http_and_close(&mut s, resp);
+                } else {
+                    thread::sleep(Duration::from_millis(10));
+                }
+            }
+        });
+
+        let (clock, clock_ms) = TestAtomicClock::new(1_000);
+        let spawn_count = Arc::new(AtomicUsize::new(0));
+        let spawn_count_c = Arc::clone(&spawn_count);
+        let old_pid_slot = Arc::new(Mutex::new(0u32));
+        let old_pid_slot_c = Arc::clone(&old_pid_slot);
+        let old_pid_dead_on_respawn = Arc::new(AtomicBool::new(false));
+        let old_pid_dead_on_respawn_c = Arc::clone(&old_pid_dead_on_respawn);
+        let tmp_root = tmp.path().to_path_buf();
+        let url_c = url.clone();
+        let bad_url = format!("http://127.0.0.1:{}", bad_port);
+
+        let rt = Arc::new(Plane1RuntimeManager::with_clock_and_spawner_for_test(
+            clock,
+            50,
+            2_500,
+            move |_dir| {
+                let n = spawn_count_c.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    // Initial child traps SIGTERM and delays 400ms before exiting!
+                    let (child, pid) = spawn_slow_sigterm_pgroup_child("0.4");
+                    *old_pid_slot_c.lock().expect("old pid") = pid;
+                    return Ok(plane1_runtime::ManagedSpawnLaunch {
+                        api_base_url: url_c.clone(),
+                        session_token: plane1_runtime::generate_csprng_secret("p1tok", 24)
+                            .expect("tok1"),
+                        human_confirm_hmac_secret: plane1_runtime::generate_csprng_secret(
+                            "p1hcsec", 32,
+                        )
+                        .expect("hmac1"),
+                        child,
+                        runtime_pid: Some(pid),
+                    });
+                }
+                if n == 1 {
+                    // G-P1-01 assertion: At the exact moment wake child #2 spawns, old_pid MUST ALREADY be ESRCH!
+                    let prev_pid = *old_pid_slot_c.lock().expect("old pid");
+                    #[cfg(target_os = "macos")]
+                    {
+                        let rc = unsafe { libc::kill(prev_pid as libc::pid_t, 0) };
+                        let errno = std::io::Error::last_os_error().raw_os_error();
+                        assert_eq!(rc, -1, "old PID {} must already be reaped before respawn", prev_pid);
+                        assert_eq!(
+                            errno,
+                            Some(libc::ESRCH),
+                            "kill(old_pid, 0) must return ESRCH before respawn"
+                        );
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    assert!(!is_os_pid_alive(prev_pid));
+                    old_pid_dead_on_respawn_c.store(true, Ordering::Release);
+
+                    // P1-03: Simulate 350ms cold start (> 200ms HTTP request timeout_ms!)
+                    thread::sleep(Duration::from_millis(350));
+                    let (child, pid, _gc, _t, _r) =
+                        spawn_test_pgroup_child(&tmp_root, "e_w4a_04_woken", false);
+                    return Ok(plane1_runtime::ManagedSpawnLaunch {
+                        api_base_url: url_c.clone(),
+                        session_token: plane1_runtime::generate_csprng_secret("p1tok", 24)
+                            .expect("tok2"),
+                        human_confirm_hmac_secret: plane1_runtime::generate_csprng_secret(
+                            "p1hcsec", 32,
+                        )
+                        .expect("hmac2"),
+                        child,
+                        runtime_pid: Some(pid),
+                    });
+                }
+                // Spawn #2: Fake health 503 -> Fail-Closed!
+                let (child, pid, _gc, _t, _r) =
+                    spawn_test_pgroup_child(&tmp_root, "e_w4a_04_bad503", false);
+                Ok(plane1_runtime::ManagedSpawnLaunch {
+                    api_base_url: bad_url.clone(),
+                    session_token: plane1_runtime::generate_csprng_secret("p1tok", 24)
+                        .expect("tok3"),
+                    human_confirm_hmac_secret: plane1_runtime::generate_csprng_secret("p1hcsec", 32)
+                        .expect("hmac3"),
+                    child,
+                    runtime_pid: Some(pid),
+                })
+            },
+        ));
+        let coord = Arc::new(DesktopSessionCoordinator::with_components(
+            Arc::new(DesktopAuthStateStore::new(tmp.path().join("auth-e-w4a-04"))),
+            rt,
+            Arc::new(SseStreamRegistry::new()),
+            Arc::new(InFlightFetchRegistry::new()),
+            Arc::new(QuickDraftStore::new()),
+        ));
+        let fp = compute_issuer_fingerprint("http://127.0.0.1:3000", "w4a-04");
+        coord
+            .complete_native_sign_in(
+                PartitionedCredentialBundle {
+                    issuer_fingerprint: fp,
+                    tenant_id: "tenant_w4a".to_string(),
+                    actor_id: "actor_w4a".to_string(),
+                    principal_summary: "w4a04@local".to_string(),
+                    bearer_assertion: "bearer_w4a_04".to_string(),
+                    policy_epoch: 1,
+                    control_epoch: 1,
+                },
+                &data_dir,
+            )
+            .expect("sign in");
+        let tok_before = coord
+            .runtime()
+            .active_session_token_for_test()
+            .expect("initial token");
+
+        // Trigger slow hibernation on background thread, then immediately launch concurrent fetch + WakeManagedRuntime!
+        clock_ms.store(2_000, Ordering::Release);
+        let c_hib = Arc::clone(&coord);
+        let hib_thread = thread::spawn(move || c_hib.maybe_hibernate_if_idle());
+
+        // Wait briefly until hibernation has entered `Hibernated/Hibernating` (while 400ms reap is still active!)
+        let wait_start = Instant::now();
+        while !coord.runtime().is_hibernated_for_test()
+            && wait_start.elapsed() < Duration::from_secs(2)
+        {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(coord.runtime().is_hibernated_for_test());
+
+        // Overlapping wake: short HTTP timeout_ms=200ms (< 350ms wake!) + concurrent WakeManagedRuntime
+        let c_fetch = Arc::clone(&coord);
+        let fetch_thread = thread::spawn(move || {
+            let req = DesktopApiFetchRequest {
+                method: "GET".to_string(),
+                path: "/api/plane1/tasks".to_string(),
+                headers: BTreeMap::new(),
+                body: None,
+                body_base64: None,
+                client_request_id: Some("req_w4a_04_wake".to_string()),
+                timeout_ms: Some(200),
+            };
+            let entry_deadline = compute_ipc_deadline(req.timeout_ms, "IPC_FETCH_TIMEOUT")?;
+            let dispatch = c_fetch.authorize_and_reserve_fetch(req.client_request_id.as_deref())?;
+            assert!(matches!(dispatch, AuthorizedDispatch::NeedsWake { .. }));
+            c_fetch.execute_authorized_fetch(dispatch, &req, entry_deadline)
+        });
+        let c_wake = Arc::clone(&coord);
+        let cr_c = cache_root.clone();
+        let fb_c = forbidden.clone();
+        let dd_c = data_dir.clone();
+        let wake_thread = thread::spawn(move || {
+            c_wake.handle_runtime_hygiene(
+                RuntimeHygieneAction::WakeManagedRuntime,
+                &cr_c,
+                &fb_c,
+                &dd_c,
+                true,
+            )
+        });
+
+        let hib_outcome = hib_thread.join().expect("join hib");
+        assert!(matches!(hib_outcome, HibernateCheckOutcome::Hibernated { .. }));
+        let fetch_res = fetch_thread
+            .join()
+            .expect("join fetch")
+            .expect("P1-03: HTTP request with 200ms I/O timeout must succeed after 350ms wake");
+        assert_eq!(fetch_res.status, 200);
+        let wake_snap = wake_thread
+            .join()
+            .expect("join wake")
+            .expect("concurrent WakeManagedRuntime must coalesce cleanly");
+        assert_eq!(wake_snap.lifecycle_phase, RuntimeLifecyclePhase::RunningManaged);
+        assert!(wake_snap.refreshed_session_view.is_some());
+        assert!(old_pid_dead_on_respawn.load(Ordering::Acquire));
+        assert_eq!(
+            spawn_count.load(Ordering::SeqCst),
+            2,
+            "Concurrent fetch + wake MUST coalesce into a single respawn (0 dual-alive)"
+        );
+        let tok_after = coord
+            .runtime()
+            .active_session_token_for_test()
+            .expect("new token");
+        assert_ne!(tok_after, tok_before, "Wake must mint fresh CSPRNG session_token");
+        assert_eq!(
+            std::fs::read_to_string(&persisted_marker).expect("persisted state intact"),
+            r#"{"persisted":true}"#
+        );
+
+        // Part B: Fake health 503 fails closed on wake
+        clock_ms.store(3_000, Ordering::Release);
+        assert!(matches!(
+            coord.maybe_hibernate_if_idle(),
+            HibernateCheckOutcome::Hibernated { .. }
+        ));
+        let bad_req = DesktopApiFetchRequest {
+            method: "GET".to_string(),
+            path: "/api/plane1/tasks".to_string(),
+            headers: BTreeMap::new(),
+            body: None,
+            body_base64: None,
+            client_request_id: Some("req_w4a_04_bad503".to_string()),
+            timeout_ms: Some(1_000),
+        };
+        let bad_dispatch = coord
+            .authorize_and_reserve_fetch(bad_req.client_request_id.as_deref())
+            .expect("reserve bad503");
+        let bad_err = coord
+            .execute_authorized_fetch(
+                bad_dispatch,
+                &bad_req,
+                compute_ipc_deadline(bad_req.timeout_ms, "IPC_FETCH_TIMEOUT").expect("dl"),
+            )
+            .expect_err("503 health must fail closed");
+        assert_eq!(bad_err.code, "RUNTIME_UNHEALTHY");
+        assert!(coord.runtime().is_hibernated_for_test());
+
+        // Part C (R2-S2-01): ReapBarrier timeout rejects spawn Fail-Closed (`RUNTIME_REAP_TIMEOUT`) with 0 spawn!
+        let canonical_dir = std::fs::canonicalize(&data_dir).expect("canonical data dir");
+        coord.runtime().set_reap_barrier_timeout_ms_for_test(120);
+        let stuck_barrier = coord.runtime().inject_reap_barrier_for_test(canonical_dir);
+        let spawns_before_timeout = spawn_count.load(Ordering::SeqCst);
+        let timeout_err = coord
+            .handle_runtime_hygiene(
+                RuntimeHygieneAction::WakeManagedRuntime,
+                &cache_root,
+                &forbidden,
+                &data_dir,
+                true,
+            )
+            .expect_err("R2-S2-01: stuck reap barrier must reject spawn Fail-Closed");
+        assert_eq!(timeout_err.code, "RUNTIME_REAP_TIMEOUT");
+        assert_eq!(
+            spawn_count.load(Ordering::SeqCst),
+            spawns_before_timeout,
+            "R2-S2-01: MUST NEVER spawn a second managed child when reap barrier timed out"
+        );
+        stuck_barrier.signal_done();
+
+        coord.handle_app_exit();
+        stop_srv.store(true, Ordering::SeqCst);
+        stop_bad.store(true, Ordering::SeqCst);
+        srv.join().expect("join srv");
+        bad_srv.join().expect("join bad srv");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_e_w4a_05_locked_revoked_exiting_never_wakes_and_mid_wake_revoke_counts_cancelled_handles_zero_orphans()
+    {
+        use std::sync::atomic::AtomicUsize;
+
+        let tmp = TempDir::new().expect("tempdir");
+        let data_dir = tmp.path().join("plane1-runtime");
+        let cache_root = tmp.path().join("app-cache").join(CACHE_SUBDIR_NAME);
+        let forbidden = vec![tmp.path().join("auth-e-w4a-05"), data_dir.clone()];
+        let (port, stop_srv, srv) = spawn_ok_plane1_mock_server();
+        let url = format!("http://127.0.0.1:{}", port);
+
+        // Scenario 1: Mid-wake concurrent revoke counts cancelled fetch + SSE handles & reaps orphan child!
+        let (clock, clock_ms) = TestAtomicClock::new(1_000);
+        let spawn_count = Arc::new(AtomicUsize::new(0));
+        let spawn_count_c = Arc::clone(&spawn_count);
+        let (wake_enter_tx, wake_enter_rx) = mpsc::channel::<()>();
+        let (wake_rel_tx, wake_rel_rx) = mpsc::channel::<()>();
+        let wake_rel_rx = Arc::new(Mutex::new(wake_rel_rx));
+        let orphan_pids = Arc::new(Mutex::new(None::<(u32, u32)>));
+        let orphan_pids_c = Arc::clone(&orphan_pids);
+        let tmp_root = tmp.path().to_path_buf();
+        let url_c = url.clone();
+
+        let rt = Arc::new(Plane1RuntimeManager::with_clock_and_spawner_for_test(
+            clock,
+            50,
+            2_500,
+            move |_dir| {
+                let n = spawn_count_c.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    let (child, pid, _gc, _t, _r) =
+                        spawn_test_pgroup_child(&tmp_root, "e_w4a_05_init", false);
+                    return Ok(plane1_runtime::ManagedSpawnLaunch {
+                        api_base_url: url_c.clone(),
+                        session_token: plane1_runtime::generate_csprng_secret("p1tok", 24)
+                            .expect("tok"),
+                        human_confirm_hmac_secret: plane1_runtime::generate_csprng_secret(
+                            "p1hcsec", 32,
+                        )
+                        .expect("hmac"),
+                        child,
+                        runtime_pid: Some(pid),
+                    });
+                }
+                let _ = wake_enter_tx.send(());
+                let _ = wake_rel_rx
+                    .lock()
+                    .expect("rel")
+                    .recv_timeout(Duration::from_secs(5));
+                let (child, pid, gc_pid, _t, _r) =
+                    spawn_test_pgroup_child(&tmp_root, "e_w4a_05_orphan", false);
+                *orphan_pids_c.lock().expect("orphan") = Some((pid, gc_pid));
+                Ok(plane1_runtime::ManagedSpawnLaunch {
+                    api_base_url: url_c.clone(),
+                    session_token: plane1_runtime::generate_csprng_secret("p1tok", 24)
+                        .expect("tok2"),
+                    human_confirm_hmac_secret: plane1_runtime::generate_csprng_secret(
+                        "p1hcsec", 32,
+                    )
+                    .expect("hmac2"),
+                    child,
+                    runtime_pid: Some(pid),
+                })
+            },
+        ));
+        let coord = Arc::new(DesktopSessionCoordinator::with_components(
+            Arc::new(DesktopAuthStateStore::new(tmp.path().join("auth-e-w4a-05"))),
+            rt,
+            Arc::new(SseStreamRegistry::new()),
+            Arc::new(InFlightFetchRegistry::new()),
+            Arc::new(QuickDraftStore::new()),
+        ));
+        let fp = compute_issuer_fingerprint("http://127.0.0.1:3000", "w4a-05");
+        coord
+            .complete_native_sign_in(
+                PartitionedCredentialBundle {
+                    issuer_fingerprint: fp.clone(),
+                    tenant_id: "tenant_w4a".to_string(),
+                    actor_id: "actor_w4a".to_string(),
+                    principal_summary: "w4a05@local".to_string(),
+                    bearer_assertion: "bearer_w4a_05".to_string(),
+                    policy_epoch: 1,
+                    control_epoch: 1,
+                },
+                &data_dir,
+            )
+            .expect("sign in");
+
+        // Hibernate managed runtime
+        clock_ms.store(2_000, Ordering::Release);
+        assert!(matches!(
+            coord.maybe_hibernate_if_idle(),
+            HibernateCheckOutcome::Hibernated { .. }
+        ));
+
+        // Synchronously reserve BOTH 1 fetch AND 1 SSE BEFORE spawn_blocking (Bugbot #5108749388!)
+        let fetch_dispatch = coord
+            .authorize_and_reserve_fetch(Some("req_mid_wake_revoke"))
+            .expect("reserve fetch");
+        let sse_dispatch = coord
+            .authorize_and_reserve_sse(Some("sse_mid_wake_revoke"))
+            .expect("reserve sse");
+        assert!(matches!(fetch_dispatch, AuthorizedDispatch::NeedsWake { .. }));
+        assert!(matches!(sse_dispatch, AuthorizedDispatch::NeedsWake { .. }));
+        assert_eq!(coord.fetch_registry().active_count(), 1);
+        assert_eq!(coord.sse_registry().active_count(), 1);
+
+        let c_fetch = Arc::clone(&coord);
+        let fetch_thread = thread::spawn(move || {
+            let req = DesktopApiFetchRequest {
+                method: "GET".to_string(),
+                path: "/api/plane1/tasks".to_string(),
+                headers: BTreeMap::new(),
+                body: None,
+                body_base64: None,
+                client_request_id: Some("req_mid_wake_revoke".to_string()),
+                timeout_ms: Some(2_000),
+            };
+            c_fetch.execute_authorized_fetch(
+                fetch_dispatch,
+                &req,
+                compute_ipc_deadline(req.timeout_ms, "IPC_FETCH_TIMEOUT").expect("dl"),
+            )
+        });
+        wake_enter_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("fetch wake parked at spawn hook barrier");
+
+        // Revoke completes BEFORE barrier releases and counts BOTH reserved handles!
+        let rev = coord
+            .execute_native_revoke(&NativeAuthSheetRequest {
+                issuer_fingerprint: fp.clone(),
+                mode: Some("revoke".to_string()),
+                tenant_id: None,
+                actor_id: None,
+                target_control_epoch: Some(2),
+                reason_code: Some("emergency_revoke".to_string()),
+            })
+            .expect("revoke must complete while wake is parked");
+        assert!(rev.locked);
+        assert_eq!(rev.cancelled_fetch_count, 1);
+        assert_eq!(rev.disconnected_sse_count, 1);
+
+        // Release spawn barrier -> wake fails closed AND orphan child is reaped cleanly!
+        let _ = wake_rel_tx.send(());
+        let fetch_err = fetch_thread
+            .join()
+            .expect("join fetch")
+            .expect_err("mid-wake revoke must fail fetch");
+        assert!(matches!(
+            fetch_err.code.as_str(),
+            "SESSION_REVOKED_OR_LOCKED" | "IPC_REQUEST_CANCELLED"
+        ));
+        drop(sse_dispatch);
+        let (orphan_pid, orphan_gc) = orphan_pids.lock().expect("orphan").expect("spawned");
+        assert!(wait_os_pid_dead(orphan_pid, Duration::from_secs(2)));
+        assert!(wait_os_pid_dead(orphan_gc, Duration::from_secs(2)));
+
+        // Subsequent requests after revoke NEVER spawn!
+        let spawns_after_revoke = spawn_count.load(Ordering::SeqCst);
+        assert_eq!(
+            coord.authorize_and_reserve_fetch(None).unwrap_err().code,
+            "SESSION_REVOKED_OR_LOCKED"
+        );
+        assert_eq!(
+            coord
+                .handle_runtime_hygiene(
+                    RuntimeHygieneAction::WakeManagedRuntime,
+                    &cache_root,
+                    &forbidden,
+                    &data_dir,
+                    true,
+                )
+                .unwrap_err()
+                .code,
+            "SESSION_REVOKED_OR_LOCKED"
+        );
+        assert_eq!(spawn_count.load(Ordering::SeqCst), spawns_after_revoke);
+
+        // Scenario 2: APP_EXITING never wakes & watchdog stops instantaneously
+        let (clock2, clock2_ms) = TestAtomicClock::new(1_000);
+        let exit_spawns = Arc::new(AtomicUsize::new(0));
+        let exit_spawns_c = Arc::clone(&exit_spawns);
+        let tmp_root2 = tmp.path().to_path_buf();
+        let url_c2 = url.clone();
+        let rt2 = Arc::new(Plane1RuntimeManager::with_clock_and_spawner_for_test(
+            clock2,
+            50,
+            2_500,
+            move |_dir| {
+                exit_spawns_c.fetch_add(1, Ordering::SeqCst);
+                let (child, pid, _gc, _t, _r) =
+                    spawn_test_pgroup_child(&tmp_root2, "e_w4a_05_exit", false);
+                Ok(plane1_runtime::ManagedSpawnLaunch {
+                    api_base_url: url_c2.clone(),
+                    session_token: plane1_runtime::generate_csprng_secret("p1tok", 24)
+                        .expect("tok"),
+                    human_confirm_hmac_secret: plane1_runtime::generate_csprng_secret(
+                        "p1hcsec", 32,
+                    )
+                    .expect("hmac"),
+                    child,
+                    runtime_pid: Some(pid),
+                })
+            },
+        ));
+        let coord2 = Arc::new(DesktopSessionCoordinator::with_components(
+            Arc::new(DesktopAuthStateStore::new(tmp.path().join("auth-e-w4a-05-exit"))),
+            rt2,
+            Arc::new(SseStreamRegistry::new()),
+            Arc::new(InFlightFetchRegistry::new()),
+            Arc::new(QuickDraftStore::new()),
+        ));
+        coord2.start_idle_watchdog(Duration::from_secs(30));
+        let fp2 = compute_issuer_fingerprint("http://127.0.0.1:3000", "w4a-05-exit");
+        coord2
+            .complete_native_sign_in(
+                PartitionedCredentialBundle {
+                    issuer_fingerprint: fp2,
+                    tenant_id: "tenant_w4a".to_string(),
+                    actor_id: "actor_w4a".to_string(),
+                    principal_summary: "w4a05e@local".to_string(),
+                    bearer_assertion: "bearer_w4a_05e".to_string(),
+                    policy_epoch: 1,
+                    control_epoch: 1,
+                },
+                &data_dir,
+            )
+            .expect("sign in exit");
+        clock2_ms.store(2_000, Ordering::Release);
+        assert!(matches!(
+            coord2.maybe_hibernate_if_idle(),
+            HibernateCheckOutcome::Hibernated { .. }
+        ));
+        coord2.handle_app_exit();
+        assert_eq!(
+            coord2.authorize_and_reserve_fetch(None).unwrap_err().code,
+            "SESSION_REVOKED_OR_LOCKED"
+        );
+        assert_eq!(exit_spawns.load(Ordering::SeqCst), 1, "APP_EXITING must trigger 0 spawns");
+
+        stop_srv.store(true, Ordering::SeqCst);
+        srv.join().expect("join srv");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_e_w4a_07_runtime_hygiene_auth_window_isolation_and_zero_secret_path_leak() {
+        let tmp = TempDir::new().expect("tempdir");
+        let data_dir = tmp.path().join("plane1-runtime");
+        let cache_root = tmp.path().join("app-cache").join(CACHE_SUBDIR_NAME);
+        let forbidden = vec![tmp.path().join("auth-e-w4a-07"), data_dir.clone()];
+        let (port, stop_srv, srv) = spawn_ok_plane1_mock_server();
+        let url = format!("http://127.0.0.1:{}", port);
+
+        // 1. quick-capture window MUST be blocked from invoking desktop_runtime_hygiene
+        assert_eq!(
+            validate_caller_context_for_command(
+                "quick-capture",
+                "tauri://localhost/",
+                "desktop_runtime_hygiene",
+                false
+            )
+            .unwrap_err()
+            .code,
+            "UNAUTHORIZED_WINDOW_COMMAND"
+        );
+        assert!(validate_caller_context_for_command(
+            "main",
+            "tauri://localhost/",
+            "desktop_runtime_hygiene",
+            false
+        )
+        .is_ok());
+
+        // 2. Unauthenticated session MUST return UNAUTHENTICATED
+        let (clock, _clock_ms) = TestAtomicClock::new(1_000);
+        let tmp_root = tmp.path().to_path_buf();
+        let url_c = url.clone();
+        let rt = Arc::new(Plane1RuntimeManager::with_clock_and_spawner_for_test(
+            clock,
+            1_800_000,
+            2_500,
+            move |_dir| {
+                let (child, pid, _gc, _t, _r) =
+                    spawn_test_pgroup_child(&tmp_root, "e_w4a_07", false);
+                Ok(plane1_runtime::ManagedSpawnLaunch {
+                    api_base_url: url_c.clone(),
+                    session_token: "p1tok_secret_never_leak_hygiene_0000000000".to_string(),
+                    human_confirm_hmac_secret:
+                        "p1hcsec_secret_never_leak_hygiene_1111111111111111".to_string(),
+                    child,
+                    runtime_pid: Some(pid),
+                })
+            },
+        ));
+        let coord = Arc::new(DesktopSessionCoordinator::with_components(
+            Arc::new(DesktopAuthStateStore::new(tmp.path().join("auth-e-w4a-07"))),
+            rt,
+            Arc::new(SseStreamRegistry::new()),
+            Arc::new(InFlightFetchRegistry::new()),
+            Arc::new(QuickDraftStore::new()),
+        ));
+        assert_eq!(
+            coord
+                .handle_runtime_hygiene(
+                    RuntimeHygieneAction::Inspect,
+                    &cache_root,
+                    &forbidden,
+                    &data_dir,
+                    true,
+                )
+                .unwrap_err()
+                .code,
+            "UNAUTHENTICATED"
+        );
+
+        // 3. Authenticated Inspect & RunCacheCleanup -> sanitized JSON + macOS host_rss_bytes > 0
+        let fp = compute_issuer_fingerprint("http://127.0.0.1:3000", "w4a-07");
+        coord
+            .complete_native_sign_in(
+                PartitionedCredentialBundle {
+                    issuer_fingerprint: fp,
+                    tenant_id: "tenant_w4a".to_string(),
+                    actor_id: "actor_w4a".to_string(),
+                    principal_summary: "w4a07@local".to_string(),
+                    bearer_assertion: "bearer_secret_never_leak_w4a07".to_string(),
+                    policy_epoch: 1,
+                    control_epoch: 1,
+                },
+                &data_dir,
+            )
+            .expect("sign in");
+        let snap = coord
+            .handle_runtime_hygiene(
+                RuntimeHygieneAction::RunCacheCleanup,
+                &cache_root,
+                &forbidden,
+                &data_dir,
+                true,
+            )
+            .expect("hygiene cleanup");
+        assert!(snap.accept_first_mouse_enabled);
+        assert_eq!(snap.lifecycle_phase, RuntimeLifecyclePhase::RunningManaged);
+        assert_eq!(snap.cache_scope, CACHE_SCOPE_LABEL);
+        assert!(snap.last_cleanup.is_some());
+        #[cfg(target_os = "macos")]
+        {
+            assert!(snap.host_rss_bytes.unwrap_or(0) > 0, "host_rss_bytes > 0 on macOS");
+        }
+        let json = serde_json::to_string(&snap).expect("serialize");
+        let lower = json.to_ascii_lowercase();
+        for forbidden_tok in [
+            "/users/",
+            "session_token",
+            "p1tok_secret",
+            "p1hcsec_secret",
+            "bearer_secret",
+            "bearer",
+            "hmac",
+        ] {
+            assert!(
+                !lower.contains(forbidden_tok),
+                "RuntimeHygieneSnapshot JSON must not contain '{}'",
+                forbidden_tok
+            );
+        }
+
+        coord.handle_app_exit();
+        stop_srv.store(true, Ordering::SeqCst);
+        srv.join().expect("join srv");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_e_w4a_08_confirm_human_action_wakes_hibernated_blocks_hibernation_and_rejects_instance_change()
+    {
+        let tmp = TempDir::new().expect("tempdir");
+        let data_dir = tmp.path().join("plane1-runtime");
+        let (port, stop_srv, srv) = spawn_ok_plane1_mock_server();
+        let url = format!("http://127.0.0.1:{}", port);
+
+        let (clock, clock_ms) = TestAtomicClock::new(1_000);
+        let spawn_seq = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let spawn_seq_c = Arc::clone(&spawn_seq);
+        let tmp_root = tmp.path().to_path_buf();
+        let url_c = url.clone();
+        let rt = Arc::new(Plane1RuntimeManager::with_clock_and_spawner_for_test(
+            clock,
+            50,
+            2_500,
+            move |_dir| {
+                let tag = format!("e_w4a_08_{}", spawn_seq_c.fetch_add(1, Ordering::SeqCst));
+                let (child, pid, _gc, _t, _r) = spawn_test_pgroup_child(&tmp_root, &tag, false);
+                Ok(plane1_runtime::ManagedSpawnLaunch {
+                    api_base_url: url_c.clone(),
+                    session_token: plane1_runtime::generate_csprng_secret("p1tok", 24)
+                        .expect("tok"),
+                    human_confirm_hmac_secret: plane1_runtime::generate_csprng_secret(
+                        "p1hcsec", 32,
+                    )
+                    .expect("hmac"),
+                    child,
+                    runtime_pid: Some(pid),
+                })
+            },
+        ));
+        let coord = Arc::new(DesktopSessionCoordinator::with_components(
+            Arc::new(DesktopAuthStateStore::new(tmp.path().join("auth-e-w4a-08"))),
+            rt,
+            Arc::new(SseStreamRegistry::new()),
+            Arc::new(InFlightFetchRegistry::new()),
+            Arc::new(QuickDraftStore::new()),
+        ));
+        let fp = compute_issuer_fingerprint("http://127.0.0.1:3000", "w4a-08");
+        coord
+            .complete_native_sign_in(
+                PartitionedCredentialBundle {
+                    issuer_fingerprint: fp,
+                    tenant_id: "tenant_w4a".to_string(),
+                    actor_id: "actor_w4a".to_string(),
+                    principal_summary: "w4a08@local".to_string(),
+                    bearer_assertion: "bearer_w4a_08".to_string(),
+                    policy_epoch: 1,
+                    control_epoch: 1,
+                },
+                &data_dir,
+            )
+            .expect("sign in");
+        let secret_1 = coord
+            .runtime()
+            .active_hmac_secret_for_test()
+            .expect("secret 1");
+
+        // 1. Hibernate managed runtime -> confirm_human_action wakes automatically and signs with NEW instance secret!
+        clock_ms.store(2_000, Ordering::Release);
+        assert!(matches!(
+            coord.maybe_hibernate_if_idle(),
+            HibernateCheckOutcome::Hibernated { .. }
+        ));
+        let receipt = coord
+            .confirm_human_action_with_prompt_for_test(
+                "browser_irreversible",
+                "act_wake_confirm_1",
+                "Approve after wake",
+                "http://127.0.0.1:3000/op",
+                |_, _, _, _| Ok(true),
+            )
+            .expect("confirm_human_action must wake hibernated runtime and mint ticket");
+        let secret_2 = coord
+            .runtime()
+            .active_hmac_secret_for_test()
+            .expect("secret 2");
+        assert_ne!(secret_2, secret_1, "Woken runtime must rotate HMAC secret");
+        let parts: Vec<&str> = receipt.human_confirm_ticket.split('.').collect();
+        assert_eq!(parts.len(), 4);
+        let signing_input = format!("{}.{}.{}", parts[0], parts[1], parts[2]);
+        assert_eq!(
+            parts[3],
+            plane1_runtime::hmac_sha256_hex(secret_2.as_bytes(), signing_input.as_bytes()),
+            "Ticket signature must match the NEW woken instance HMAC secret"
+        );
+
+        // 2. While OS dialog blocks on sync barrier, watchdog returns BlockedByHumanConfirm and NEVER kills runtime!
+        let (dlg_enter_tx, dlg_enter_rx) = mpsc::channel::<()>();
+        let (dlg_rel_tx, dlg_rel_rx) = mpsc::channel::<()>();
+        let c_dlg = Arc::clone(&coord);
+        let dlg_thread = thread::spawn(move || {
+            c_dlg.confirm_human_action_with_prompt_for_test(
+                "pr_merge",
+                "act_block_hib_confirm",
+                "Hold dialog open",
+                "http://127.0.0.1:3000/pr",
+                move |_, _, _, _| {
+                    let _ = dlg_enter_tx.send(());
+                    let _ = dlg_rel_rx.recv_timeout(Duration::from_secs(5));
+                    Ok(true)
+                },
+            )
+        });
+        dlg_enter_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("dialog entered");
+        let id_before_wd = coord.runtime().runtime_instance_id_for_test();
+        clock_ms.store(9_000, Ordering::Release);
+        assert_eq!(
+            coord.maybe_hibernate_if_idle(),
+            HibernateCheckOutcome::BlockedByHumanConfirm {
+                in_flight_human_confirms: 1
+            }
+        );
+        assert_eq!(coord.runtime().runtime_instance_id_for_test(), id_before_wd);
+        let _ = dlg_rel_tx.send(());
+        let ok_receipt = dlg_thread
+            .join()
+            .expect("join dlg")
+            .expect("ticket must succeed once dialog closes");
+        assert!(ok_receipt.approved);
+
+        // 3. While OS dialog blocks on sync barrier, external replacement changes runtime_instance_id -> RUNTIME_INSTANCE_CHANGED!
+        let (chg_enter_tx, chg_enter_rx) = mpsc::channel::<()>();
+        let (chg_rel_tx, chg_rel_rx) = mpsc::channel::<()>();
+        let c_chg = Arc::clone(&coord);
+        let chg_thread = thread::spawn(move || {
+            c_chg.confirm_human_action_with_prompt_for_test(
+                "pr_merge",
+                "act_stale_instance",
+                "Instance changes mid-dialog",
+                "http://127.0.0.1:3000/pr2",
+                move |_, _, _, _| {
+                    let _ = chg_enter_tx.send(());
+                    let _ = chg_rel_rx.recv_timeout(Duration::from_secs(5));
+                    Ok(true)
+                },
+            )
+        });
+        chg_enter_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("chg dialog entered");
+        // Replace active runtime externally while dialog is open (rotates HMAC secret & bumps runtime_instance_id)
+        coord
+            .runtime()
+            .ensure_external_started(
+                &url,
+                "p1tok_replaced_instance_during_dialog_000000",
+                Some("p1hcsec_replaced_secret_during_dialog_111111111111"),
+            )
+            .expect("replace active runtime");
+        let _ = chg_rel_tx.send(());
+        let chg_err = chg_thread
+            .join()
+            .expect("join chg")
+            .expect_err("runtime instance change during OS dialog MUST fail closed");
+        assert_eq!(chg_err.code, "RUNTIME_INSTANCE_CHANGED");
+
+        coord.handle_app_exit();
+        stop_srv.store(true, Ordering::SeqCst);
+        srv.join().expect("join srv");
+    }
+
+    #[test]
+    fn test_pr_a_p1_02_watchdog_weak_arc_allows_drop_and_is_idempotent() {
+        struct DropSentinel(Arc<AtomicBool>);
+        impl Drop for DropSentinel {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        let tmp = TempDir::new().expect("tempdir");
+        let (clock, _clock_ms) = TestAtomicClock::new(1_000);
+        let dropped_flag = Arc::new(AtomicBool::new(false));
+        let sentinel = DropSentinel(Arc::clone(&dropped_flag));
+        let rt = Arc::new(Plane1RuntimeManager::with_clock_and_spawner_for_test(
+            clock,
+            1_800_000,
+            2_500,
+            move |_dir| {
+                let _keep = &sentinel;
+                Err(SecurityError::new("UNUSED", "unused spawner"))
+            },
+        ));
+        let coord = Arc::new(DesktopSessionCoordinator::with_components(
+            Arc::new(DesktopAuthStateStore::new(tmp.path().join("auth-wd-drop"))),
+            rt,
+            Arc::new(SseStreamRegistry::new()),
+            Arc::new(InFlightFetchRegistry::new()),
+            Arc::new(QuickDraftStore::new()),
+        ));
+
+        // Start watchdog twice -> idempotent (single thread, zero duplicate spawn) & ONLY Weak ref held!
+        coord.start_idle_watchdog(Duration::from_secs(30));
+        let first_tid = coord
+            .watchdog_handle
+            .lock()
+            .expect("watchdog_handle")
+            .as_ref()
+            .expect("watchdog started")
+            .thread()
+            .id();
+        coord.start_idle_watchdog(Duration::from_secs(30));
+        let second_tid = coord
+            .watchdog_handle
+            .lock()
+            .expect("watchdog_handle")
+            .as_ref()
+            .expect("watchdog still present")
+            .thread()
+            .id();
+        assert_eq!(first_tid, second_tid, "start_idle_watchdog must be idempotent");
+        assert_eq!(
+            Arc::strong_count(&coord),
+            1,
+            "Watchdog thread must hold ONLY Weak<DesktopSessionCoordinator>, never strong Arc"
+        );
+
+        // Drop Arc<DesktopSessionCoordinator> directly WITHOUT calling handle_app_exit():
+        // Drop MUST run immediately, wake the 30s Condvar sleep, and join the watchdog thread!
+        let drop_start = std::time::Instant::now();
+        drop(coord);
+        let elapsed = drop_start.elapsed();
+        assert!(
+            dropped_flag.load(Ordering::Acquire),
+            "DesktopSessionCoordinator::drop MUST run when final strong Arc drops (zero Arc cycle)"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "Drop must wake and join sleeping watchdog promptly, took {:?}",
+            elapsed
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_pr_a_p1_02_handle_app_exit_joins_watchdog_mid_reap_until_child_esrch() {
+        use std::os::unix::process::CommandExt;
+
+        let tmp = TempDir::new().expect("tempdir");
+        let data_dir = tmp.path().join("plane1-runtime");
+        let (port, stop_srv, srv) = spawn_ok_plane1_mock_server();
+        let url = format!("http://127.0.0.1:{}", port);
+
+        let (clock, clock_ms) = TestAtomicClock::new(1_000);
+        let spawned_pid = Arc::new(Mutex::new(0u32));
+        let spawned_pid_c = Arc::clone(&spawned_pid);
+        let url_c = url.clone();
+        let rt = Arc::new(Plane1RuntimeManager::with_clock_and_spawner_for_test(
+            clock,
+            50,
+            2_500,
+            move |_dir| {
+                // Ignore SIGTERM so kill_and_wait_child_pgid exercises the full 1500ms -TERM -> -KILL reap window!
+                let mut cmd = std::process::Command::new("/bin/sh");
+                cmd.args(["-c", "trap '' TERM; while true; do sleep 1; done"])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null());
+                cmd.process_group(0);
+                let child = cmd.spawn().expect("spawn term-ignoring child");
+                let pid = child.id();
+                thread::sleep(Duration::from_millis(40));
+                *spawned_pid_c.lock().expect("pid") = pid;
+                Ok(plane1_runtime::ManagedSpawnLaunch {
+                    api_base_url: url_c.clone(),
+                    session_token: plane1_runtime::generate_csprng_secret("p1tok", 24)
+                        .expect("tok"),
+                    human_confirm_hmac_secret: plane1_runtime::generate_csprng_secret(
+                        "p1hcsec", 32,
+                    )
+                    .expect("hmac"),
+                    child: plane1_runtime::ManagedChildGuard::new(child),
+                    runtime_pid: Some(pid),
+                })
+            },
+        ));
+        let coord = Arc::new(DesktopSessionCoordinator::with_components(
+            Arc::new(DesktopAuthStateStore::new(tmp.path().join("auth-wd-exit-join"))),
+            rt,
+            Arc::new(SseStreamRegistry::new()),
+            Arc::new(InFlightFetchRegistry::new()),
+            Arc::new(QuickDraftStore::new()),
+        ));
+        let fp = compute_issuer_fingerprint("http://127.0.0.1:3000", "wd-exit-join");
+        coord
+            .complete_native_sign_in(
+                PartitionedCredentialBundle {
+                    issuer_fingerprint: fp,
+                    tenant_id: "tenant_w4a".to_string(),
+                    actor_id: "actor_w4a".to_string(),
+                    principal_summary: "wdjoin@local".to_string(),
+                    bearer_assertion: "bearer_wd_join".to_string(),
+                    policy_epoch: 1,
+                    control_epoch: 1,
+                },
+                &data_dir,
+            )
+            .expect("sign in");
+        let old_pid = *spawned_pid.lock().expect("pid");
+        assert!(old_pid > 0 && is_os_pid_alive(old_pid));
+
+        // Start fast-polling watchdog and advance clock past idle threshold to trigger mid-reap window.
+        coord.start_idle_watchdog(Duration::from_millis(15));
+        clock_ms.store(2_000, Ordering::Release);
+
+        // Wait deterministically until watchdog has taken active child and entered `Hibernating` (mid-reap).
+        let wait_start = std::time::Instant::now();
+        let mut caught_mid_reap = false;
+        while wait_start.elapsed() < Duration::from_secs(3) {
+            if coord.runtime().diagnostics_snapshot().lifecycle_phase
+                == RuntimeLifecyclePhase::Hibernating
+            {
+                caught_mid_reap = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            caught_mid_reap,
+            "Watchdog must enter Hibernating mid-reap phase for slow/TERM-ignoring managed child"
+        );
+        assert!(
+            is_os_pid_alive(old_pid),
+            "Managed child PID {} must still be alive mid-reap before handle_app_exit()",
+            old_pid
+        );
+
+        // Call handle_app_exit() mid-reap: MUST join watchdog until -TERM -> -KILL finishes and PID is ESRCH!
+        let exit_start = std::time::Instant::now();
+        coord.handle_app_exit();
+        let exit_elapsed = exit_start.elapsed();
+        assert!(
+            exit_elapsed >= Duration::from_millis(200),
+            "handle_app_exit() must block joining watchdog mid-reap instead of returning immediately ({:?})",
+            exit_elapsed
+        );
+
+        // Immediately upon return (ZERO extra sleep), child PGID must be completely reaped (ESRCH)!
+        #[cfg(target_os = "macos")]
+        {
+            let rc = unsafe { libc::kill(old_pid as libc::pid_t, 0) };
+            let errno = std::io::Error::last_os_error().raw_os_error();
+            assert_eq!(
+                rc, -1,
+                "Old managed PID {} must be fully reaped before handle_app_exit() returns",
+                old_pid
+            );
+            assert_eq!(
+                errno,
+                Some(libc::ESRCH),
+                "kill(old_pid, 0) must return ESRCH immediately after handle_app_exit()"
+            );
+        }
+        #[cfg(not(target_os = "macos"))]
+        assert!(!is_os_pid_alive(old_pid));
+
+        stop_srv.store(true, Ordering::SeqCst);
+        srv.join().expect("join srv");
     }
 }

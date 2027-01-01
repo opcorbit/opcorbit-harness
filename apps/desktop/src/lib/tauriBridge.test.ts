@@ -11,6 +11,7 @@ import {
   clearPreviewArtifactVaultForTest,
   computeSha256Hex,
   createDesktopIpcFetchImpl,
+  desktopRuntimeHygiene,
   dropPreviewArtifactBindingForTest,
   reopenAndVerifyArtifact,
   saveVerifiedArtifact,
@@ -786,5 +787,416 @@ describe('OpcOrbit Desktop F04/F05 bridge & governance guards', () => {
     endCtrl.abort();
     await Promise.resolve();
     expect(closeCalls.length).toBe(closeCountBeforeAbort);
+  });
+
+  it('W4 PR-a (E-W4A-04 / P1-03): wakeGraceMs prevents 5s JS false-timeout during 6s cold wake while capping Rust timeout_ms <= 5000ms and preserving instant AbortSignal', async () => {
+    vi.useFakeTimers();
+    try {
+      const capturedRestReqs: Array<Record<string, unknown>> = [];
+      const capturedSseReqs: Array<Record<string, unknown>> = [];
+      const closeCalls: string[] = [];
+
+      const invokeMock = vi.fn(async (cmd: string, args?: Record<string, unknown>) => {
+        if (cmd === 'desktop_api_fetch') {
+          const req = args?.request as Record<string, unknown>;
+          capturedRestReqs.push(req);
+          if (req.path === '/api/plane1/cold-wake-6s') {
+            return new Promise((resolve) => {
+              setTimeout(() => {
+                resolve({
+                  status: 200,
+                  status_text: 'OK',
+                  headers: { 'content-type': 'application/json' },
+                  body_base64: Buffer.from('{"woken":true}').toString('base64'),
+                });
+              }, 6_000);
+            });
+          }
+          return new Promise(() => {});
+        }
+        if (cmd === 'desktop_api_sse_open') {
+          const req = args?.request as Record<string, unknown>;
+          capturedSseReqs.push(req);
+          return new Promise((resolve) => {
+            setTimeout(() => {
+              resolve({
+                stream_id: String(req.client_stream_id),
+                status: 200,
+                headers: { 'content-type': 'text/event-stream' },
+              });
+            }, 6_000);
+          });
+        }
+        if (cmd === 'desktop_api_sse_close') {
+          closeCalls.push(String(args?.stream_id));
+          return { stream_id: String(args?.stream_id), closed: true, already_closed: false };
+        }
+        throw new Error(`Unexpected command ${cmd}`);
+      });
+
+      const ipcFetch = createDesktopIpcFetchImpl({
+        invokeImpl: invokeMock as unknown as <T>(
+          cmd: string,
+          args?: Record<string, unknown>,
+        ) => Promise<T>,
+        createChannelImpl: () => ({ onmessage: null }),
+        defaultTimeoutMs: 5_000,
+        wakeGraceMs: 15_000,
+      });
+
+      // 1. 6s cold wake REST request succeeds without JS 5s IPC_FETCH_TIMEOUT, while Rust request.timeout_ms <= 5000!
+      const wakeRestPromise = ipcFetch('/api/plane1/cold-wake-6s', { method: 'GET' });
+      await vi.advanceTimersByTimeAsync(5_500);
+      expect(capturedRestReqs.length).toBe(1);
+      expect(Number(capturedRestReqs[0]?.timeout_ms)).toBeGreaterThan(0);
+      expect(Number(capturedRestReqs[0]?.timeout_ms)).toBeLessThanOrEqual(5_000);
+      expect(closeCalls.length).toBe(0);
+
+      await vi.advanceTimersByTimeAsync(600);
+      const wakeRes = await wakeRestPromise;
+      expect(wakeRes.status).toBe(200);
+      expect(await wakeRes.json()).toEqual({ woken: true });
+
+      // 2. 6s cold wake SSE open ALSO survives past 5s and succeeds at 6s!
+      const wakeSsePromise = ipcFetch('/api/plane1/ip01/status-events', {
+        headers: { Accept: 'text/event-stream' },
+      });
+      await vi.advanceTimersByTimeAsync(6_100);
+      const wakeSseRes = await wakeSsePromise;
+      expect(wakeSseRes.status).toBe(200);
+      expect(Number(capturedSseReqs[0]?.timeout_ms)).toBeLessThanOrEqual(5_000);
+      await wakeSseRes.body!.cancel();
+
+      // 3. Explicit caller AbortSignal STILL aborts instantaneously (at t=50ms, NOT waiting 20s)!
+      const abortCtrl = new AbortController();
+      const abortPromise = ipcFetch('/api/plane1/hang-forever', {
+        method: 'GET',
+        signal: abortCtrl.signal,
+      });
+      const abortAssertion = expect(abortPromise).rejects.toThrow(/aborted/i);
+      await vi.advanceTimersByTimeAsync(50);
+      const reqId = String(capturedRestReqs[1]?.client_request_id);
+      abortCtrl.abort();
+      await abortAssertion;
+      expect(closeCalls).toContain(reqId);
+
+      // 4. Hang exceeding full 20,000ms (5000 + 15000) DOES timeout with IPC_FETCH_TIMEOUT & cancels on Rust!
+      const hangPromise = ipcFetch('/api/plane1/hang-forever', { method: 'GET' });
+      const hangAssertion = expect(hangPromise).rejects.toMatchObject({
+        code: 'IPC_FETCH_TIMEOUT',
+      });
+      await vi.advanceTimersByTimeAsync(19_900);
+      const hangReqId = String(capturedRestReqs[2]?.client_request_id);
+      expect(closeCalls).not.toContain(hangReqId);
+      await vi.advanceTimersByTimeAsync(200);
+      await hangAssertion;
+      expect(closeCalls).toContain(hangReqId);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('W4 PR-a (G-PRA-P1-01 + Bugbot #5114470336): defers GET /api/plane1/health 8s TimeoutError probe across 10s cold wake up to 26s ceiling while preserving instant explicit AbortError and non-health behavior', async () => {
+    vi.useFakeTimers();
+    try {
+      const capturedReqs: Array<Record<string, unknown>> = [];
+      const closeCalls: string[] = [];
+
+      const invokeMock = vi.fn(async (cmd: string, args?: Record<string, unknown>) => {
+        if (cmd === 'desktop_api_fetch') {
+          const req = args?.request as Record<string, unknown>;
+          capturedReqs.push(req);
+          if (String(req.path).startsWith('/api/plane1/health')) {
+            return new Promise((resolve) => {
+              setTimeout(() => {
+                resolve({
+                  status: 200,
+                  status_text: 'OK',
+                  headers: { 'content-type': 'application/json' },
+                  body_base64: Buffer.from('{"ok":true,"executionMode":"byos_internal_self_use"}').toString('base64'),
+                });
+              }, 10_000);
+            });
+          }
+          return new Promise(() => {});
+        }
+        if (cmd === 'desktop_api_sse_close') {
+          closeCalls.push(String(args?.stream_id));
+          return { stream_id: String(args?.stream_id), closed: true, already_closed: false };
+        }
+        throw new Error(`Unexpected command ${cmd}`);
+      });
+
+      const ipcFetch = createDesktopIpcFetchImpl({
+        invokeImpl: invokeMock as unknown as <T>(
+          cmd: string,
+          args?: Record<string, unknown>,
+        ) => Promise<T>,
+        createChannelImpl: () => ({ onmessage: null }),
+        defaultTimeoutMs: 5_000,
+        wakeGraceMs: 21_000,
+        deferHealthTimeoutSignalDuringWake: true,
+      });
+
+      // (a) GET /api/plane1/health?reconnect=1 with simulated 8s TimeoutError (matching AbortSignal.timeout(8000))
+      //     survives past 8s and resolves 200 at 10s without cancelling Rust wake IPC!
+      const timeoutCtrl = new AbortController();
+      const timeoutTimer = setTimeout(() => {
+        timeoutCtrl.abort(new DOMException('The operation was aborted due to timeout', 'TimeoutError'));
+      }, 8_000);
+      const userCtrl = new AbortController();
+      const combinedProbeSignal = AbortSignal.any([userCtrl.signal, timeoutCtrl.signal]);
+
+      const healthPromise = ipcFetch('/api/plane1/health?reconnect=1', {
+        method: 'GET',
+        signal: combinedProbeSignal,
+      });
+
+      await vi.advanceTimersByTimeAsync(8_500);
+      expect(combinedProbeSignal.aborted).toBe(true);
+      expect((combinedProbeSignal.reason as { name?: string })?.name).toBe('TimeoutError');
+      expect(capturedReqs.length).toBe(1);
+      expect(Number(capturedReqs[0]?.timeout_ms)).toBeGreaterThan(0);
+      expect(Number(capturedReqs[0]?.timeout_ms)).toBeLessThanOrEqual(5_000);
+      expect(closeCalls).toEqual([]);
+
+      await vi.advanceTimersByTimeAsync(1_600);
+      clearTimeout(timeoutTimer);
+      const healthRes = await healthPromise;
+      expect(healthRes.status).toBe(200);
+      expect(await healthRes.json()).toEqual({
+        ok: true,
+        executionMode: 'byos_internal_self_use',
+      });
+      expect(closeCalls).toEqual([]);
+
+      // (b) Explicit AbortController.abort() (AbortError) on the EXACT SAME GET /api/plane1/health
+      //     still cancels instantaneously and calls desktop_api_sse_close!
+      const explicitAbortCtrl = new AbortController();
+      const abortedHealthPromise = ipcFetch('/api/plane1/health', {
+        method: 'GET',
+        signal: explicitAbortCtrl.signal,
+      });
+      const abortedHealthAssertion = expect(abortedHealthPromise).rejects.toThrow(/aborted/i);
+      await vi.advanceTimersByTimeAsync(50);
+      const abortedReqId = String(capturedReqs[1]?.client_request_id);
+      explicitAbortCtrl.abort();
+      await abortedHealthAssertion;
+      expect(closeCalls).toContain(abortedReqId);
+
+      // (c) Non-health request (/api/plane1/tasks) with TimeoutError STILL aborts immediately at 8s!
+      const nonHealthTimeoutCtrl = new AbortController();
+      setTimeout(() => {
+        nonHealthTimeoutCtrl.abort(new DOMException('timeout', 'TimeoutError'));
+      }, 8_000);
+      const nonHealthPromise = ipcFetch('/api/plane1/tasks', {
+        method: 'GET',
+        signal: nonHealthTimeoutCtrl.signal,
+      });
+      const nonHealthAssertion = expect(nonHealthPromise).rejects.toThrow(/aborted/i);
+      await vi.advanceTimersByTimeAsync(8_100);
+      const nonHealthReqId = String(capturedReqs[2]?.client_request_id);
+      await nonHealthAssertion;
+      expect(closeCalls).toContain(nonHealthReqId);
+
+      // (d) With deferHealthTimeoutSignalDuringWake: false (default), GET /api/plane1/health preserves original abort behavior!
+      const defaultFetch = createDesktopIpcFetchImpl({
+        invokeImpl: invokeMock as unknown as <T>(
+          cmd: string,
+          args?: Record<string, unknown>,
+        ) => Promise<T>,
+        createChannelImpl: () => ({ onmessage: null }),
+        defaultTimeoutMs: 5_000,
+        wakeGraceMs: 21_000,
+        deferHealthTimeoutSignalDuringWake: false,
+      });
+      const defaultTimeoutCtrl = new AbortController();
+      setTimeout(() => {
+        defaultTimeoutCtrl.abort(new DOMException('timeout', 'TimeoutError'));
+      }, 8_000);
+      const defaultHealthPromise = defaultFetch('/api/plane1/health', {
+        method: 'GET',
+        signal: defaultTimeoutCtrl.signal,
+      });
+      const defaultHealthAssertion = expect(defaultHealthPromise).rejects.toThrow(/aborted/i);
+      await vi.advanceTimersByTimeAsync(8_100);
+      const defaultReqId = String(capturedReqs[3]?.client_request_id);
+      await defaultHealthAssertion;
+      expect(closeCalls).toContain(defaultReqId);
+
+      // (e) Bounded 26,000ms (5000 + 21000) ceiling STILL rejects hanging health wake with IPC_FETCH_TIMEOUT!
+      const hangInvokeMock = vi.fn(async (cmd: string, args?: Record<string, unknown>) => {
+        if (cmd === 'desktop_api_fetch') {
+          capturedReqs.push(args?.request as Record<string, unknown>);
+          return new Promise(() => {});
+        }
+        if (cmd === 'desktop_api_sse_close') {
+          closeCalls.push(String(args?.stream_id));
+          return { stream_id: String(args?.stream_id), closed: true, already_closed: false };
+        }
+        throw new Error(`Unexpected command ${cmd}`);
+      });
+      const hangHealthFetch = createDesktopIpcFetchImpl({
+        invokeImpl: hangInvokeMock as unknown as <T>(
+          cmd: string,
+          args?: Record<string, unknown>,
+        ) => Promise<T>,
+        createChannelImpl: () => ({ onmessage: null }),
+        defaultTimeoutMs: 5_000,
+        wakeGraceMs: 21_000,
+        deferHealthTimeoutSignalDuringWake: true,
+      });
+      const hangTimeoutCtrl = new AbortController();
+      setTimeout(() => {
+        hangTimeoutCtrl.abort(new DOMException('timeout', 'TimeoutError'));
+      }, 8_000);
+      const hangHealthPromise = hangHealthFetch('/api/plane1/health', {
+        method: 'GET',
+        signal: hangTimeoutCtrl.signal,
+      });
+      const hangHealthAssertion = expect(hangHealthPromise).rejects.toMatchObject({
+        code: 'IPC_FETCH_TIMEOUT',
+      });
+      await vi.advanceTimersByTimeAsync(25_900);
+      const hangHealthReqId = String(capturedReqs[4]?.client_request_id);
+      expect(closeCalls).not.toContain(hangHealthReqId);
+      await vi.advanceTimersByTimeAsync(200);
+      await hangHealthAssertion;
+      expect(closeCalls).toContain(hangHealthReqId);
+    } finally {
+      vi.useRealTimers();
+    }
+
+    // (f) Real-timer check against native WHATWG AbortSignal.timeout(...) + AbortSignal.any(...)!
+    const realCloseCalls: string[] = [];
+    const realInvokeMock = vi.fn(async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === 'desktop_api_fetch') {
+        return new Promise((resolve) => {
+          setTimeout(() => {
+            resolve({
+              status: 200,
+              status_text: 'OK',
+              headers: { 'content-type': 'application/json' },
+              body_base64: Buffer.from('{"ok":true}').toString('base64'),
+            });
+          }, 90);
+        });
+      }
+      if (cmd === 'desktop_api_sse_close') {
+        realCloseCalls.push(String(args?.stream_id));
+        return { stream_id: String(args?.stream_id), closed: true, already_closed: false };
+      }
+      throw new Error(`Unexpected command ${cmd}`);
+    });
+    const realHealthFetch = createDesktopIpcFetchImpl({
+      invokeImpl: realInvokeMock as unknown as <T>(
+        cmd: string,
+        args?: Record<string, unknown>,
+      ) => Promise<T>,
+      createChannelImpl: () => ({ onmessage: null }),
+      defaultTimeoutMs: 60,
+      wakeGraceMs: 400,
+      deferHealthTimeoutSignalDuringWake: true,
+    });
+    const realUserCtrl = new AbortController();
+    const nativeProbeSignal = AbortSignal.any([
+      realUserCtrl.signal,
+      AbortSignal.timeout(30),
+    ]);
+    const realRes = await realHealthFetch('/api/plane1/health?reconnect=1', {
+      method: 'GET',
+      signal: nativeProbeSignal,
+    });
+    expect(nativeProbeSignal.aborted).toBe(true);
+    expect((nativeProbeSignal.reason as { name?: string })?.name).toBe('TimeoutError');
+    expect(realRes.status).toBe(200);
+    expect(realCloseCalls).toEqual([]);
+  });
+
+  it('W4 PR-a (PR-A-S2-02): desktopRuntimeHygiene validates non-null refreshed_session_view via validateSanitizedSessionView', async () => {
+    const previousWindow = (globalThis as Record<string, unknown>).window;
+    let payload: Record<string, unknown> = {};
+    (globalThis as Record<string, unknown>).window = {
+      location: { origin: 'tauri://localhost' },
+      __TAURI_INTERNALS__: {
+        invoke: vi.fn(async (cmd: string) => {
+          if (cmd === 'desktop_runtime_hygiene') {
+            return payload;
+          }
+          throw new Error(`Unexpected command ${cmd}`);
+        }),
+      },
+    };
+    try {
+      const baseSnap = {
+        lifecycle_phase: 'running_managed',
+        runtime_ownership: 'managed',
+        accept_first_mouse_enabled: true,
+        idle_timeout_secs: 1800,
+        idle_elapsed_secs: 5,
+        hibernation_count: 1,
+        wake_count: 1,
+        last_hibernated_at_ms: 1_700_000_000_000,
+        last_woke_at_ms: 1_700_000_010_000,
+        active_fetch_count: 0,
+        active_sse_count: 0,
+        in_flight_human_confirms: 0,
+        host_pid: 4242,
+        managed_runtime_pid: 4343,
+        host_rss_bytes: 50_000_000,
+        host_phys_footprint_bytes: 40_000_000,
+        managed_rss_bytes: 30_000_000,
+        managed_phys_footprint_bytes: 20_000_000,
+        cache_scope: 'app_cache/opcorbit-cache',
+        cache_bytes: 0,
+        cache_files: 0,
+        cache_max_bytes: 256 * 1024 * 1024,
+        cache_ttl_secs: 604800,
+        last_cleanup: null,
+      };
+
+      // Valid refreshed_session_view passes sanitization cleanly
+      payload = {
+        ...baseSnap,
+        refreshed_session_view: {
+          connected: true,
+          runtime_connected: true,
+          authenticated: true,
+          locked: false,
+          lock_reason: null,
+          session_generation: 3,
+          issuer_fingerprint: 'a'.repeat(64),
+          principal_summary: 'owner@local',
+          execution_mode: 'byos_internal_self_use',
+          transport_mode: 'tauri_ipc_zero_credential',
+          api_base_url: 'http://127.0.0.1:49999/',
+          browser_target_url: 'http://127.0.0.1:49999/__local-browser-target?tag=desktop-live',
+          runtime_pid: 4343,
+          allowed_origins: ['tauri://localhost'],
+          clean_exit_state: 'dirty',
+          pending_revoke_locked: false,
+        },
+      };
+      const validSnap = await desktopRuntimeHygiene({ action: 'inspect' });
+      expect(validSnap.refreshed_session_view?.api_base_url).toBe('http://127.0.0.1:49999');
+
+      // Leaked session_token inside refreshed_session_view MUST throw CREDENTIAL_LEAK_BLOCKED!
+      payload = {
+        ...baseSnap,
+        refreshed_session_view: {
+          ...(payload.refreshed_session_view as Record<string, unknown>),
+          session_token: 'test-placeholder',
+        },
+      };
+      await expect(desktopRuntimeHygiene({ action: 'inspect' })).rejects.toMatchObject({
+        code: 'CREDENTIAL_LEAK_BLOCKED',
+      });
+    } finally {
+      if (previousWindow === undefined) {
+        delete (globalThis as Record<string, unknown>).window;
+      } else {
+        (globalThis as Record<string, unknown>).window = previousWindow;
+      }
+    }
   });
 });

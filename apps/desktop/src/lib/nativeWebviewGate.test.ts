@@ -3,6 +3,7 @@ import {
   clearPreviewArtifactVaultForTest,
   computeSha256Hex,
   confirmHumanAction,
+  desktopRuntimeHygiene,
   getDesktopSessionState,
   inspectCapabilities,
   isTauriRuntime,
@@ -16,6 +17,7 @@ import {
   validateBackendUrl,
   type CapabilityAuditReport,
   type HumanConfirmTicketReceipt,
+  type RuntimeHygieneSnapshot,
   type SanitizedSessionView,
 } from './tauriBridge';
 
@@ -431,6 +433,7 @@ describe('Native Tauri 2 __TAURI_INTERNALS__ WebView bridge & fail-closed gate t
         'desktop_api_sse_close',
         'confirm_human_action',
         'open_native_auth_sheet',
+        'desktop_runtime_hygiene',
       ],
       blocked_capabilities: [],
       sandbox_exports_dir: '/sandbox/exports',
@@ -494,6 +497,52 @@ describe('Native Tauri 2 __TAURI_INTERNALS__ WebView bridge & fail-closed gate t
           message: 'Persisted original_release_epoch (1) < current_release_epoch (2)',
         };
       }
+      if (cmd === 'desktop_runtime_hygiene') {
+        const req = args?.request as { action?: string };
+        return {
+          lifecycle_phase: 'running_managed',
+          runtime_ownership: 'managed',
+          accept_first_mouse_enabled: true,
+          idle_timeout_secs: 1800,
+          idle_elapsed_secs: 15,
+          hibernation_count: 0,
+          wake_count: 0,
+          last_hibernated_at_ms: null,
+          last_woke_at_ms: null,
+          active_fetch_count: 0,
+          active_sse_count: 0,
+          in_flight_human_confirms: 0,
+          host_pid: 1234,
+          managed_runtime_pid: 5678,
+          host_rss_bytes: 64 * 1024 * 1024,
+          host_phys_footprint_bytes: 48 * 1024 * 1024,
+          managed_rss_bytes: 32 * 1024 * 1024,
+          managed_phys_footprint_bytes: 24 * 1024 * 1024,
+          cache_scope: 'app_cache/opcorbit-cache',
+          cache_bytes: 1024,
+          cache_files: 1,
+          cache_max_bytes: 256 * 1024 * 1024,
+          cache_ttl_secs: 604800,
+          last_cleanup:
+            req?.action === 'run_cache_cleanup'
+              ? {
+                  cache_scope: 'app_cache/opcorbit-cache',
+                  deleted_files: 1,
+                  deleted_bytes: 1024,
+                  deleted_empty_dirs: 0,
+                  remaining_files: 0,
+                  remaining_bytes: 0,
+                  skipped_symlinks: 0,
+                  skipped_protected: 0,
+                  failed_entries: 0,
+                  ttl_secs: 604800,
+                  max_bytes: 256 * 1024 * 1024,
+                  ran_at_ms: 1700000000000,
+                }
+              : null,
+          refreshed_session_view: null,
+        } satisfies RuntimeHygieneSnapshot;
+      }
       throw new Error(`Unexpected command ${cmd}`);
     });
     restoreWindow = mock.restore;
@@ -501,7 +550,15 @@ describe('Native Tauri 2 __TAURI_INTERNALS__ WebView bridge & fail-closed gate t
     const inspected = await inspectCapabilities();
     expect(inspected.caller_window).toBe('main');
     expect(inspected.caller_origin).toBe('tauri://localhost/');
+    expect(inspected.allowed_commands).toHaveLength(10);
+    expect(inspected.allowed_commands).toContain('desktop_runtime_hygiene');
     expect(inspected.allowed_commands).not.toContain('get_plane1_bootstrap');
+
+    const hygieneSnap = await desktopRuntimeHygiene({ action: 'inspect' });
+    expect(hygieneSnap.accept_first_mouse_enabled).toBe(true);
+    expect(hygieneSnap.cache_scope).toBe('app_cache/opcorbit-cache');
+    const cleanedSnap = await desktopRuntimeHygiene({ action: 'run_cache_cleanup' });
+    expect(cleanedSnap.last_cleanup?.deleted_files).toBe(1);
 
     const sheet = await openNativeAuthSheet({ issuerFingerprint: 'b'.repeat(64) });
     expect(sheet.credentials_exposed_to_webview).toBe(false);

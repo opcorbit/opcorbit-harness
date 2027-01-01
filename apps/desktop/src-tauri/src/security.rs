@@ -24,6 +24,7 @@ pub const MAIN_WINDOW_ALLOWED_COMMANDS: &[&str] = &[
     "desktop_api_sse_close",
     "confirm_human_action",
     "open_native_auth_sheet",
+    "desktop_runtime_hygiene",
 ];
 pub const QUICK_CAPTURE_WINDOW_ALLOWED_COMMANDS: &[&str] = &[
     "submit_quick_draft",
@@ -39,6 +40,7 @@ pub const ALLOWED_COMMANDS: &[&str] = &[
     "desktop_api_sse_close",
     "confirm_human_action",
     "open_native_auth_sheet",
+    "desktop_runtime_hygiene",
     "submit_quick_draft",
     "hide_quick_capture",
 ];
@@ -424,9 +426,9 @@ pub fn validate_command_allowed(command_name: &str) -> Result<(), SecurityError>
     }
 }
 
-/// 2D Window-Command Authorization Matrix (ADR-5 / §3.4):
+/// 2D Window-Command Authorization Matrix (ADR-5 / §3.4 / W4 PR-a):
 /// Enforces exact `(window.label, origin, command_name)` triple on every `#[tauri::command]`.
-/// - `main`: strictly the 9 main-window commands
+/// - `main`: strictly the 10 main-window commands
 /// - `quick-capture`: strictly `submit_quick_draft` and `hide_quick_capture`
 /// - Rejects cross-window privilege escalation (`UNAUTHORIZED_WINDOW_COMMAND`), unknown commands
 ///   (`UNAUTHORIZED_COMMAND`), unlisted windows (`UNAUTHORIZED_WINDOW`), and untrusted origins (`UNAUTHORIZED_ORIGIN`).
@@ -1166,7 +1168,7 @@ pub fn inspect_capabilities_manifest(
             BlockedCapabilityItem {
                 capability: "window:cross-window-escalation".to_string(),
                 status: "DENIED".to_string(),
-                rationale: "二维窗口-命令鉴权矩阵：main 仅限 9 命令，quick-capture 仅限 submit_quick_draft/hide_quick_capture，拒绝跨窗越权与未授权窗口".to_string(),
+                rationale: "二维窗口-命令鉴权矩阵：main 仅限 10 命令，quick-capture 仅限 submit_quick_draft/hide_quick_capture，拒绝跨窗越权与未授权窗口".to_string(),
             },
             BlockedCapabilityItem {
                 capability: "remote-untrusted-origin".to_string(),
@@ -1677,10 +1679,10 @@ mod tests {
 
     #[test]
     fn test_2d_window_command_matrix_and_cross_window_escalation_blocked() {
-        assert_eq!(MAIN_WINDOW_ALLOWED_COMMANDS.len(), 9);
+        assert_eq!(MAIN_WINDOW_ALLOWED_COMMANDS.len(), 10);
         assert_eq!(QUICK_CAPTURE_WINDOW_ALLOWED_COMMANDS.len(), 2);
 
-        // All 9 main commands allowed from main on trusted release & debug origins
+        // All 10 main commands allowed from main on trusted release & debug origins
         for cmd in MAIN_WINDOW_ALLOWED_COMMANDS {
             assert!(
                 validate_caller_context_for_command("main", "tauri://localhost/", cmd, false)
@@ -1805,10 +1807,10 @@ mod tests {
             ]
         );
         assert_eq!(report.allowed_windows, vec!["main", "quick-capture"]);
-        assert_eq!(report.allowed_commands.len(), 9);
+        assert_eq!(report.allowed_commands.len(), 10);
         assert_eq!(report.window_command_matrix.len(), 2);
         assert_eq!(report.window_command_matrix[0].window, "main");
-        assert_eq!(report.window_command_matrix[0].allowed_commands.len(), 9);
+        assert_eq!(report.window_command_matrix[0].allowed_commands.len(), 10);
         assert_eq!(report.window_command_matrix[1].window, "quick-capture");
         assert_eq!(report.window_command_matrix[1].allowed_commands.len(), 2);
 
@@ -2007,5 +2009,88 @@ mod tests {
                 assert_eq!(&bytes[0..4], &[0x00, 0x00, 0x01, 0x00]);
             }
         }
+
+        // W4 PR-a (E-W4A-01 / P0-01): `main` window MUST explicitly set `"acceptFirstMouse": true`
+        let main_window = conf_json["app"]["windows"]
+            .as_array()
+            .expect("app.windows array")
+            .iter()
+            .find(|w| w["label"].as_str() == Some("main"))
+            .expect("main window config required");
+        assert_eq!(
+            main_window["acceptFirstMouse"].as_bool(),
+            Some(true),
+            "tauri.conf.json main window must explicitly set acceptFirstMouse: true"
+        );
+    }
+
+    #[test]
+    fn test_e_w4a_01_and_e_w4a_07_static_guards_for_async_hygiene_zero_ub_and_zero_ps() {
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let lib_src = fs::read_to_string(manifest_dir.join("src/lib.rs")).expect("read lib.rs");
+        let hygiene_src = fs::read_to_string(manifest_dir.join("src/runtime_hygiene.rs"))
+            .expect("read runtime_hygiene.rs");
+        let runtime_src = fs::read_to_string(manifest_dir.join("src/plane1_runtime.rs"))
+            .expect("read plane1_runtime.rs");
+
+        assert!(
+            lib_src.contains("async fn desktop_runtime_hygiene("),
+            "desktop_runtime_hygiene MUST be an async fn (P0-01)"
+        );
+        assert!(
+            !lib_src.contains("fn desktop_runtime_hygiene(")
+                || lib_src.contains("async fn desktop_runtime_hygiene("),
+            "desktop_runtime_hygiene must not be synchronous"
+        );
+        let non_async_decl = "\nfn desktop_runtime_hygiene(";
+        assert!(
+            !lib_src.contains(non_async_decl),
+            "desktop_runtime_hygiene must not be declared as sync fn"
+        );
+
+        let strip_comments_and_tests = |src: &str| -> String {
+            let prod = src.split("#[cfg(test)]").next().unwrap_or(src);
+            prod.lines()
+                .filter(|line| !line.trim_start().starts_with("//"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        let ps_bin = ["/bin/", "ps"].concat();
+        let ps_cmd = ["Command::new(", "\"ps\""].concat();
+        let ub_probe = ["acceptsFirstMouse:", " ptr::null"].concat();
+        for (name, src) in [
+            ("lib.rs", &lib_src),
+            ("runtime_hygiene.rs", &hygiene_src),
+            ("plane1_runtime.rs", &runtime_src),
+        ] {
+            let code_only = strip_comments_and_tests(src);
+            assert!(
+                !code_only.contains(&ps_bin) && !code_only.contains(&ps_cmd),
+                "{} must NEVER spawn /bin/ps or Command::new(\"ps\")",
+                name
+            );
+            assert!(
+                !code_only.contains(&ub_probe) && !code_only.contains("with_webview"),
+                "{} must NEVER use with_webview or null-NSEvent acceptsFirstMouse UB probe (P0-01)",
+                name
+            );
+        }
+
+        // Capabilities files MUST remain strictly minimal (zero Gate 0 D0 relaxation)
+        let default_cap: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(manifest_dir.join("capabilities/default.json")).expect("default cap"),
+        )
+        .expect("parse default cap");
+        assert_eq!(default_cap["permissions"], serde_json::json!(["core:default"]));
+        let qc_cap: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(manifest_dir.join("capabilities/quick-capture.json"))
+                .expect("quick-capture cap"),
+        )
+        .expect("parse quick-capture cap");
+        assert_eq!(
+            qc_cap["permissions"],
+            serde_json::json!(["core:window:allow-hide"])
+        );
     }
 }

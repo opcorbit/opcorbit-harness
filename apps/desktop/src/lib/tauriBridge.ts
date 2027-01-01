@@ -212,6 +212,63 @@ export interface HumanConfirmTicketReceipt {
   expires_at_ms: number;
 }
 
+export type RuntimeHygieneAction =
+  | { action: 'inspect' }
+  | { action: 'run_cache_cleanup' }
+  | { action: 'wake_managed_runtime' };
+
+export type RuntimeLifecyclePhase =
+  | 'stopped'
+  | 'running_managed'
+  | 'running_external'
+  | 'hibernating'
+  | 'hibernated'
+  | 'waking'
+  | 'locked';
+
+export interface CacheCleanupReport {
+  cache_scope: string;
+  deleted_files: number;
+  deleted_bytes: number;
+  deleted_empty_dirs: number;
+  remaining_files: number;
+  remaining_bytes: number;
+  skipped_symlinks: number;
+  skipped_protected: number;
+  failed_entries: number;
+  ttl_secs: number;
+  max_bytes: number;
+  ran_at_ms: number;
+}
+
+export interface RuntimeHygieneSnapshot {
+  lifecycle_phase: RuntimeLifecyclePhase;
+  runtime_ownership: string;
+  accept_first_mouse_enabled: boolean;
+  idle_timeout_secs: number;
+  idle_elapsed_secs: number;
+  hibernation_count: number;
+  wake_count: number;
+  last_hibernated_at_ms: number | null;
+  last_woke_at_ms: number | null;
+  active_fetch_count: number;
+  active_sse_count: number;
+  in_flight_human_confirms: number;
+  host_pid: number;
+  managed_runtime_pid: number | null;
+  host_rss_bytes: number | null;
+  host_phys_footprint_bytes: number | null;
+  managed_rss_bytes: number | null;
+  managed_phys_footprint_bytes: number | null;
+  cache_scope: string;
+  cache_bytes: number;
+  cache_files: number;
+  cache_max_bytes: number;
+  cache_ttl_secs: number;
+  last_cleanup: CacheCleanupReport | null;
+  refreshed_session_view: SanitizedSessionView | null;
+}
+
 export const CONVERGED_DESKTOP_CSP =
   "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' blob:; font-src 'self'; connect-src 'self' http://127.0.0.1:* http://localhost:*; object-src 'none'; media-src 'none'; frame-src 'none'; child-src 'none'; worker-src 'none'; manifest-src 'self'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'" as const;
 
@@ -351,6 +408,14 @@ const KNOWN_SECURITY_ERROR_MESSAGES: Record<string, string> = {
   SSE_EARLY_BUFFER_LIMIT_EXCEEDED: 'SSE_EARLY_BUFFER_LIMIT_EXCEEDED',
   NATIVE_AUTH_SHEET_UNAVAILABLE: 'NATIVE_AUTH_SHEET_UNAVAILABLE',
   QUICK_CAPTURE_UNAVAILABLE: 'QUICK_CAPTURE_UNAVAILABLE',
+  RUNTIME_REAP_TIMEOUT: 'RUNTIME_REAP_TIMEOUT',
+  RUNTIME_INSTANCE_CHANGED: 'RUNTIME_INSTANCE_CHANGED',
+  RUNTIME_NOT_STARTED: 'RUNTIME_NOT_STARTED',
+  CACHE_ROOT_SYMLINK_REJECTED: 'CACHE_ROOT_SYMLINK_REJECTED',
+  CACHE_ROOT_OVERLAP_FORBIDDEN: 'CACHE_ROOT_OVERLAP_FORBIDDEN',
+  CACHE_ROOT_INVALID: 'CACHE_ROOT_INVALID',
+  HYGIENE_UNAVAILABLE: 'HYGIENE_UNAVAILABLE',
+  HYGIENE_TASK_JOIN_ERROR: 'HYGIENE_TASK_JOIN_ERROR',
   REQUEST_ABORTED: 'REQUEST_ABORTED',
   IO_ERROR: 'IO_ERROR',
 };
@@ -1047,6 +1112,21 @@ export interface DesktopIpcFetchOptions {
   invokeImpl?: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
   createChannelImpl?: () => DesktopIpcChannelLike<DesktopSseChannelEvent>;
   defaultTimeoutMs?: number;
+  /**
+   * W4 PR-a (`P1-03`): Additional JS-side grace window (ms, default 0) for cold-waking a
+   * hibernated managed Plane 1 process. Rust `request.timeout_ms` stays bounded by
+   * `defaultTimeoutMs` (hot-path I/O cap), while the JS `raceWithAbortAndDeadline` ceiling is
+   * `defaultTimeoutMs + wakeGraceMs`. Explicit caller `AbortSignal` still aborts instantaneously.
+   */
+  wakeGraceMs?: number;
+  /**
+   * W4 PR-a (`G-PRA-P1-01`): When `true` and `wakeGraceMs > 0`, defers caller `TimeoutError`
+   * aborts (e.g. `AbortSignal.timeout(8000)` from `checkAccess` on `GET /api/plane1/health`)
+   * to the bounded `defaultTimeoutMs + wakeGraceMs` JS ceiling while preserving instantaneous
+   * cancellation for explicit non-`TimeoutError` aborts (`AbortError`, unmount, custom cancel).
+   * Defaults to `false`.
+   */
+  deferHealthTimeoutSignalDuringWake?: boolean;
 }
 
 const MAX_JS_SSE_EARLY_QUEUE_EVENTS = 256;
@@ -1278,6 +1358,25 @@ function createTimeoutError(): SecurityCommandError {
   };
 }
 
+function isPlane1HealthProbeRequest(method: string, normalizedPath: string): boolean {
+  if (method !== 'GET') return false;
+  const pathname = normalizedPath.split('?', 1)[0] ?? normalizedPath;
+  return pathname === '/api/plane1/health';
+}
+
+function isTimeoutAbortSignal(signal: AbortSignal | null | undefined): boolean {
+  if (!signal?.aborted) return false;
+  const reason = signal.reason as { name?: unknown } | null | undefined;
+  return typeof reason === 'object' && reason !== null && reason.name === 'TimeoutError';
+}
+
+function isEffectivelyAborted(
+  signal: AbortSignal | null | undefined,
+  deferTimeoutSignal: boolean,
+): boolean {
+  return Boolean(signal?.aborted) && !(deferTimeoutSignal && isTimeoutAbortSignal(signal));
+}
+
 /**
  * Races an async Promise against BOTH an optional `AbortSignal` and an optional absolute
  * `deadlineMs`, removing all listeners & timers immediately on settlement (P1-02 / P1-03).
@@ -1288,8 +1387,9 @@ function raceWithAbortAndDeadline<T>(
   deadlineMs: number | null,
   onAbort?: () => void,
   onTimeout?: () => void,
+  deferTimeoutSignal = false,
 ): Promise<T> {
-  if (signal?.aborted) {
+  if (isEffectivelyAborted(signal, deferTimeoutSignal)) {
     onAbort?.();
     return Promise.reject(createAbortError());
   }
@@ -1297,7 +1397,8 @@ function raceWithAbortAndDeadline<T>(
     onTimeout?.();
     return Promise.reject(createTimeoutError());
   }
-  if (!signal && deadlineMs === null) {
+  const activeSignal = signal && !signal.aborted ? signal : null;
+  if (!activeSignal && deadlineMs === null) {
     return promise;
   }
   return new Promise<T>((resolve, reject) => {
@@ -1309,18 +1410,23 @@ function raceWithAbortAndDeadline<T>(
         globalThis.clearTimeout(timer);
         timer = null;
       }
-      signal?.removeEventListener('abort', handleAbort);
+      activeSignal?.removeEventListener('abort', handleAbort);
     };
 
     const handleAbort = () => {
       if (settled) return;
+      if (deferTimeoutSignal && isTimeoutAbortSignal(activeSignal)) {
+        // G-PRA-P1-01: Defer caller `TimeoutError` (e.g. checkAccess 8s health probe) to
+        // `jsDeadlineMs` (`defaultTimeoutMs + wakeGraceMs`) during managed cold wake.
+        return;
+      }
       settled = true;
       cleanup();
       onAbort?.();
       reject(createAbortError());
     };
 
-    signal?.addEventListener('abort', handleAbort, { once: true });
+    activeSignal?.addEventListener('abort', handleAbort, { once: true });
 
     if (deadlineMs !== null) {
       const remaining = Math.max(0, deadlineMs - Date.now());
@@ -1368,41 +1474,66 @@ export function createDesktopIpcFetchImpl(
     options?.createChannelImpl ??
     (() => new Channel<DesktopSseChannelEvent>() as DesktopIpcChannelLike<DesktopSseChannelEvent>);
   const defaultTimeoutMs = options?.defaultTimeoutMs;
+  const wakeGraceMs =
+    typeof options?.wakeGraceMs === 'number' &&
+    Number.isFinite(options.wakeGraceMs) &&
+    options.wakeGraceMs > 0
+      ? options.wakeGraceMs
+      : 0;
+  const deferHealthTimeoutSignalDuringWake =
+    options?.deferHealthTimeoutSignalDuringWake === true;
 
   return (async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
     const requestObj = isRequestObject(input) ? input : null;
     const signal = init?.signal ?? requestObj?.signal ?? undefined;
-    const deadlineMs =
+    const ioDeadlineMs =
       defaultTimeoutMs !== undefined ? Date.now() + defaultTimeoutMs : null;
+    const jsDeadlineMs =
+      ioDeadlineMs !== null ? ioDeadlineMs + wakeGraceMs : null;
 
-    if (signal?.aborted) {
+    if (signal?.aborted && !isTimeoutAbortSignal(signal)) {
       throw createAbortError();
     }
-    if (deadlineMs !== null && Date.now() >= deadlineMs) {
+    if (ioDeadlineMs !== null && Date.now() >= ioDeadlineMs) {
       throw createTimeoutError();
     }
 
     const method = (init?.method ?? requestObj?.method ?? 'GET').toUpperCase();
     const path = normalizeIpcPathFromFetchInput(input);
     const headers = sanitizeClientIpcHeaders(input, init);
-    // P1-02 / P1-03: Race async body serialization (e.g. slow Blob) against signal & total deadline!
+    const acceptHeader = headers.accept ?? '';
+    const isSse = acceptHeader.toLowerCase().includes('text/event-stream');
+    const shouldDeferTimeoutSignal =
+      !isSse &&
+      deferHealthTimeoutSignalDuringWake &&
+      wakeGraceMs > 0 &&
+      jsDeadlineMs !== null &&
+      isPlane1HealthProbeRequest(method, path);
+
+    if (isEffectivelyAborted(signal, shouldDeferTimeoutSignal)) {
+      throw createAbortError();
+    }
+
+    // P1-02 / P1-03: Race async body serialization (e.g. slow Blob) against signal & I/O deadline!
     const serializedBody = await raceWithAbortAndDeadline(
       serializeFetchBody(init?.body, requestObj),
       signal,
-      deadlineMs,
+      ioDeadlineMs,
+      undefined,
+      undefined,
+      shouldDeferTimeoutSignal,
     );
 
-    if (signal?.aborted) {
+    if (isEffectivelyAborted(signal, shouldDeferTimeoutSignal)) {
       throw createAbortError();
     }
+    // Keep Rust hot-path `request.timeout_ms` bounded by `defaultTimeoutMs` (<= 5s);
+    // Rust applies its own independent STARTUP_TIMEOUT_SECS (15s) budget if managed wake is needed.
     const remainingTimeoutMs =
-      deadlineMs !== null ? Math.max(0, deadlineMs - Date.now()) : undefined;
+      ioDeadlineMs !== null ? Math.max(0, ioDeadlineMs - Date.now()) : undefined;
     if (remainingTimeoutMs !== undefined && remainingTimeoutMs <= 0) {
       throw createTimeoutError();
     }
-
-    const acceptHeader = headers.accept ?? '';
-    const isSse = acceptHeader.toLowerCase().includes('text/event-stream');
 
     if (isSse) {
       const sseMethod: 'GET' | 'POST' = method === 'POST' ? 'POST' : 'GET';
@@ -1557,7 +1688,7 @@ export function createDesktopIpcFetchImpl(
         opened = await raceWithAbortAndDeadline(
           openPromise,
           signal,
-          deadlineMs,
+          jsDeadlineMs,
           handlePreOpenCancel,
           handlePreOpenCancel,
         );
@@ -1644,11 +1775,12 @@ export function createDesktopIpcFetchImpl(
     const res = await raceWithAbortAndDeadline(
       fetchPromise,
       signal,
-      deadlineMs,
+      jsDeadlineMs,
       cancelRestOnRust,
       cancelRestOnRust,
+      shouldDeferTimeoutSignal,
     );
-    if (signal?.aborted) {
+    if (isEffectivelyAborted(signal, shouldDeferTimeoutSignal)) {
       cancelRestOnRust();
       throw createAbortError();
     }
@@ -1744,6 +1876,36 @@ export async function hideQuickCapture(): Promise<HideWindowReceipt> {
     return invoke<HideWindowReceipt>('hide_quick_capture');
   }
   return { window: 'quick-capture', hidden: true };
+}
+
+/**
+ * W4 PR-a: Unified authenticated runtime hygiene IPC (`main` window only · 10+2 matrix).
+ * - `inspect`: passive read-only diagnostics (does NOT reset idle timer).
+ * - `run_cache_cleanup`: scoped `app_cache/opcorbit-cache` TTL + capacity cleanup.
+ * - `wake_managed_runtime`: single-flight wake of hibernated managed Plane 1 runtime.
+ */
+export async function desktopRuntimeHygiene(
+  action: RuntimeHygieneAction = { action: 'inspect' },
+): Promise<RuntimeHygieneSnapshot> {
+  if (isTauriRuntime()) {
+    const snap = await invoke<RuntimeHygieneSnapshot>('desktop_runtime_hygiene', {
+      request: action,
+    });
+    // PR-A-S2-02: Enforce symmetrical C3 secret-key & origin sanitization on refreshed session view!
+    if (snap && snap.refreshed_session_view != null) {
+      return {
+        ...snap,
+        refreshed_session_view: validateSanitizedSessionView(
+          snap.refreshed_session_view,
+        ),
+      };
+    }
+    return snap;
+  }
+  throw {
+    code: 'HYGIENE_UNAVAILABLE',
+    message: '运行时体检、缓存清理与唤醒控制仅在 Tauri 桌面宿主中可用。',
+  } satisfies SecurityCommandError;
 }
 
 function validateNativeConfirmReceipt(
