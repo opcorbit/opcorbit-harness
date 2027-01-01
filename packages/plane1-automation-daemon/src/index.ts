@@ -131,3 +131,15 @@ export {
 } from './connectors/crypto-utils.js';
 export * from './connectors/feishu-wecom.js';
 export * from './connectors/doc-suggest.js';
+
+export {
+  ManagedDaemonConfigError, ManagedDaemonStateError,
+  createManagedAutomationDaemon, loadManagedAutomationDaemonConfig,
+  type CreateManagedAutomationDaemonOptions, type LoadManagedAutomationDaemonConfigOptions,
+  type ManagedAutomationDaemon, type ManagedAutomationDaemonConfig,
+  type ManagedAutomationDaemonConfigInput, type ManagedDaemonHealthSnapshot,
+  type ManagedDaemonLifecycleStatus, type ManagedDaemonStateErrorReason,
+  type ManagedGatewayConfig, type ManagedGatewayConfigInput,
+  type ManagedInitialJobDefinition, type ManagedJobRegistrationOptions,
+  type ManagedSchedulerConfig, type ManagedSchedulerConfigInput,
+} from './managed-daemon.js';
