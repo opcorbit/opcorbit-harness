@@ -1,3 +1,4 @@
+import { addAbortListener } from 'node:events';
 import { basename, delimiter, isAbsolute, sep } from 'node:path';
 import {
   DriverCircuitBreaker,
@@ -22,7 +23,9 @@ import {
   DefaultProcessGroupController,
   assertNoNulBytes,
   assertSessionFenceActive,
+  pendingGroupExits,
   probeBinaryVersion,
+  validatedAbortSignal,
 } from './process-runner';
 import { assertCliVersionSupported } from './semver-pin';
 import type {
@@ -84,6 +87,10 @@ export type RegistryTurnOutcome =
  * and `BucketConcurrencyLock` without silent downgrade.
  */
 export class ByosDriverRegistry {
+  private readonly activeTurns = new Map<string, {
+    controller: AbortController;
+    cancel: (reason: string) => Promise<AbortTurnResult>;
+  }>();
   private readonly drivers = new Map<ByosDriverId, ByosDriver>();
   private readonly circuitBreaker: DriverCircuitBreaker;
   private readonly processGroupController: ProcessGroupController;
@@ -158,7 +165,10 @@ export class ByosDriverRegistry {
     options?: ProbeCapabilitiesOptions,
   ): Promise<DriverHealthCheckResult> {
     const driver = this.get(driverId);
-    const raw = await driver.healthCheck(options);
+    const { abortSignal, ...probeOptions } = options ?? {};
+    const raw = await driver.healthCheck({
+      ...probeOptions, abortSignal: validatedAbortSignal(abortSignal, driverId),
+    });
     if (raw.versionRaw && !raw.versionSupported) {
       this.circuitBreaker.recordFailure(driverId, {
         failureKind: 'unsupported_cli_version',
@@ -232,15 +242,35 @@ export class ByosDriverRegistry {
   async abortTurn(
     driverId: ByosDriverId,
     runId: string,
-    reason?: string,
+    reason = 'caller_requested_abort',
   ): Promise<AbortTurnResult> {
-    return this.get(driverId).abortTurn(runId, reason);
+    const turn = this.activeTurns.get(`${driverId}:${runId}`);
+    return turn ? turn.cancel(reason) : this.get(driverId).abortTurn(runId, reason);
   }
 
   async abortAll(reason = 'registry_abort_all'): Promise<void> {
-    if (this.processGroupController.terminateAll) {
-      await this.processGroupController.terminateAll(reason);
-    }
+    let hasFirstError = false;
+    let firstError: unknown;
+    const captureFirstError = (error: unknown) => {
+      if (!hasFirstError) {
+        hasFirstError = true;
+        firstError = error;
+      }
+    };
+    // Queue sync throws alongside already-rejected cancellation promises.
+    const invokeSafely = (start: () => Promise<unknown> | undefined): Promise<unknown> => {
+      try {
+        return Promise.resolve(start());
+      } catch (error) {
+        return Promise.reject(error);
+      }
+    };
+    const tasks = [
+      ...Array.from(this.activeTurns.values(), (turn) => () => turn.cancel(reason)),
+      () => this.processGroupController.terminateAll?.(reason),
+    ];
+    await Promise.allSettled(tasks.map((start) => invokeSafely(start).catch(captureFirstError)));
+    if (hasFirstError) throw firstError;
   }
 
   private async collectOutcome(
@@ -312,8 +342,8 @@ export class ByosDriverRegistry {
     }
   }
 
-  private assertCircuitAllowsExecution(driverId: ByosDriverId): void {
-    const gate = this.circuitBreaker.canExecute(driverId);
+  private assertCircuitAllowsExecution(driverId: ByosDriverId, generation?: symbol) {
+    const gate = this.circuitBreaker.canExecute(driverId, generation);
     if (!gate.allowed) {
       assertExplicitFallbackNotice(gate.decision);
       throw new ByosDriverError(
@@ -332,6 +362,7 @@ export class ByosDriverRegistry {
         },
       );
     }
+    return gate;
   }
 
   private async verifyDefaultDriverVersion(
@@ -374,7 +405,9 @@ export class ByosDriverRegistry {
       }
     }
 
-    const probe = await probeBinaryVersion({ driverId, binaryPath: probePath, sourceEnv });
+    const probe = await probeBinaryVersion({
+      driverId, binaryPath: probePath, sourceEnv, abortSignal: request.abortSignal,
+    });
     assertTurnActive();
     if (!probe.available) {
       throw new ByosDriverError(
@@ -396,25 +429,86 @@ export class ByosDriverRegistry {
     resumeSessionId: string | undefined,
   ): AsyncGenerator<ByosStreamEvent> {
     const driver = this.get(driverId);
-    this.assertCircuitAllowsExecution(driverId);
-    const binaryPath = defaultDriverBinaries.get(driver);
-
-    const enrichedRequest: ByosTurnRequest = {
-      ...request,
-      sourceEnv: binaryPath === undefined
-        ? request.sourceEnv
-        : { ...(request.sourceEnv ?? process.env) },
-      processGroupController:
-        request.processGroupController ?? this.processGroupController,
-      sessionFence: request.sessionFence ?? this.defaultSessionFence,
-      bucketLock: request.bucketLock ?? this.bucketLock,
+    const { runId, abortSignal: callerSignal, ...requestOptions } = request;
+    const turnKey = `${driverId}:${runId}`;
+    if (this.activeTurns.has(turnKey)) {
+      throw new ByosDriverError('ERR_RUN_ALREADY_ACTIVE', `Turn "${turnKey}" is already active`, {
+        driverId, httpStatus: 409,
+      });
+    }
+    const caller = validatedAbortSignal(callerSignal, driverId);
+    const controller = new AbortController();
+    const effectiveSignal = caller ? AbortSignal.any([caller, controller.signal]) : controller.signal;
+    const { generation } = this.assertCircuitAllowsExecution(driverId);
+    let subscription: ReturnType<typeof addAbortListener> | undefined;
+    let cancellation: Promise<AbortTurnResult> | undefined;
+    let released = false;
+    const finishRelease = () => {
+      subscription?.[Symbol.dispose]();
+      if (this.activeTurns.get(turnKey)?.controller !== controller) return;
+      this.activeTurns.delete(turnKey);
+      this.circuitBreaker.releaseHalfOpenProbe(driverId, generation);
+    };
+    const releaseExecution = () => {
+      if (released) return;
+      released = true;
+      const pending: Promise<void>[] = [];
+      for (const signal of new Set([effectiveSignal, controller.signal])) {
+        const entries = pendingGroupExits.get(signal);
+        if (!entries) continue;
+        pendingGroupExits.delete(signal);
+        for (const entry of entries) {
+          if (!entry.isGone()) pending.push(entry.waitUntilGone());
+        }
+      }
+      if (!pending.length) return finishRelease();
+      void Promise.all(pending).then(finishRelease).catch(() => {});
     };
 
-    let completedCleanly = false;
+    // A consumer can stop pulling at any yield. Cancellation must settle its
+    // own lease without waiting for the iterator to resume or call return().
+    const cancel = (reason: string): Promise<AbortTurnResult> => {
+      if (cancellation) return cancellation;
+      cancellation = driver.abortTurn(runId, reason).then((result) => {
+        return result.aborted ? result : {
+          driverId, runId, aborted: true, reason, abortedAt: new Date().toISOString(),
+        };
+      }).finally(releaseExecution);
+      controller.abort(reason); // Also interrupts a pending version or resume probe.
+      return cancellation;
+    };
+    this.activeTurns.set(turnKey, { controller, cancel });
+    let executionStarted = false;
     try {
+      if (caller?.aborted) {
+        controller.abort(caller.reason);
+      } else if (caller) {
+        subscription = addAbortListener(caller, () => {
+          void cancel('abort_signal').catch(() => {});
+        });
+      }
+
+      const binaryPath = defaultDriverBinaries.get(driver);
+      const enrichedRequest: ByosTurnRequest = {
+        ...requestOptions,
+        runId,
+        abortSignal: effectiveSignal,
+        sourceEnv: binaryPath === undefined
+          ? requestOptions.sourceEnv
+          : { ...(requestOptions.sourceEnv ?? process.env) },
+        processGroupController:
+          requestOptions.processGroupController ?? this.processGroupController,
+        sessionFence: requestOptions.sessionFence ?? this.defaultSessionFence,
+        bucketLock: requestOptions.bucketLock ?? this.bucketLock,
+      };
+
+      executionStarted = true;
+      let completedCleanly = false;
       if (binaryPath !== undefined) {
+        // Reject Grok overrides before even the version probe can spawn.
+        if (driver instanceof GrokByosDriver) driver.validateTurnOptions(enrichedRequest, resumeSessionId);
         await this.verifyDefaultDriverVersion(driver, binaryPath, enrichedRequest);
-        this.assertCircuitAllowsExecution(driverId);
+        this.assertCircuitAllowsExecution(driverId, generation);
       }
       const stream =
         resumeSessionId !== undefined
@@ -430,12 +524,14 @@ export class ByosDriverRegistry {
         }
         yield event;
       }
-      if (completedCleanly) {
+      if (!released && completedCleanly && this.circuitBreaker.isCurrentExecution(driverId, generation)) {
         this.circuitBreaker.recordSuccess(driverId);
       }
     } catch (err) {
+      if (!executionStarted || released) throw err;
       const classified = classifyContractFailure(err);
       if (
+        this.circuitBreaker.isCurrentExecution(driverId, generation) &&
         classified.isContractFailure &&
         classified.failureKind &&
         classified.errorCode
@@ -469,6 +565,17 @@ export class ByosDriverRegistry {
         }
       }
       throw err;
+    } finally {
+      // A pending next() can observe the abort error before the process has exited.
+      if (cancellation) {
+        await cancellation.catch(() => {});
+      } else {
+        // A normal protocol failure must not race the next turn using the same runId.
+        for (const entry of pendingGroupExits.get(effectiveSignal) ?? []) {
+          if (entry.defaultCleanup && !entry.isGone()) await entry.defaultCleanup;
+        }
+      }
+      releaseExecution();
     }
   }
 }

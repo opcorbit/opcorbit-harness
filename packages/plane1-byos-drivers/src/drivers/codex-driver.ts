@@ -3,6 +3,7 @@ import path from 'node:path';
 import { ByosDriverError, assertValidReasoningEffort } from '../errors';
 import { NdjsonLineFramer } from '../ndjson-framer';
 import {
+  ActiveAbortHandlers,
   AsyncEventQueue,
   DefaultProcessGroupController,
   assertNoNulBytes,
@@ -10,6 +11,7 @@ import {
   probeBinaryVersion,
   scrubDriverEnvironment,
   spawnManagedSubprocess,
+  validatedAbortSignal,
 } from '../process-runner';
 import {
   DEFAULT_CLI_VERSION_SPECS,
@@ -497,11 +499,11 @@ export function parseCodexJsonlFrame(line: string): ParsedCodexFrame {
   let raw: unknown;
   try {
     raw = JSON.parse(line);
-  } catch (err) {
+  } catch {
     throw new ByosDriverError(
       'ERR_PROTOCOL_MALFORMED_JSON',
-      `Malformed JSONL line from codex: ${line.slice(0, 120)}`,
-      { driverId: 'codex', httpStatus: 502, cause: err },
+      'Malformed JSONL line from codex',
+      { driverId: 'codex', httpStatus: 502 },
     );
   }
 
@@ -726,10 +728,7 @@ export class CodexByosDriver implements ByosDriver {
   private readonly maxLineBytes?: number;
   private readonly processGroupController: ProcessGroupController;
   private readonly worktreeVerifier: WorktreeVerifier;
-  private readonly activeAbortHandlers = new Map<
-    string,
-    (reason: string) => Promise<void>
-  >();
+  private readonly activeAbortHandlers = new ActiveAbortHandlers();
   private resumeSandboxSupportCache: boolean | null = null;
 
   constructor(options?: CodexDriverOptions) {
@@ -754,6 +753,7 @@ export class CodexByosDriver implements ByosDriver {
       args: ['--version'],
       timeoutMs: options?.timeoutMs ?? 5_000,
       sourceEnv: options?.sourceEnv,
+      abortSignal: validatedAbortSignal(options?.abortSignal, 'codex'),
     });
 
     const versionRaw = probe.available
@@ -817,8 +817,7 @@ export class CodexByosDriver implements ByosDriver {
     runId: string,
     reason = 'caller_requested_abort',
   ): Promise<AbortTurnResult> {
-    const handler = this.activeAbortHandlers.get(runId);
-    if (!handler) {
+    if (!await this.activeAbortHandlers.abort(runId, reason)) {
       return {
         driverId: 'codex',
         runId,
@@ -827,7 +826,6 @@ export class CodexByosDriver implements ByosDriver {
         abortedAt: new Date().toISOString(),
       };
     }
-    await handler(reason);
     return {
       driverId: 'codex',
       runId,
@@ -849,6 +847,7 @@ export class CodexByosDriver implements ByosDriver {
     request: ByosTurnRequest,
     resumeSessionId: string | undefined,
   ): AsyncGenerator<ByosStreamEvent> {
+    const abortSignal = validatedAbortSignal(request.abortSignal, 'codex');
     assertNoNulBytes(request.prompt, 'codex prompt', 'codex');
     assertSessionFenceActive('codex', request.sessionFence);
 
@@ -886,6 +885,7 @@ export class CodexByosDriver implements ByosDriver {
         sandboxMode,
         verifiedCwd,
         request.sourceEnv,
+        abortSignal,
       );
     }
 
@@ -948,7 +948,7 @@ export class CodexByosDriver implements ByosDriver {
       env,
       sessionId: resumeSessionId,
       timeoutMs,
-      abortSignal: request.abortSignal,
+      abortSignal,
       sessionFence: request.sessionFence,
       processGroupController: controller,
       onFatalInterrupt: (err) => {
@@ -957,7 +957,7 @@ export class CodexByosDriver implements ByosDriver {
     });
     terminateFn = proc.terminate;
 
-    this.activeAbortHandlers.set(request.runId, async (reason: string) => {
+    const unregister = this.activeAbortHandlers.register(request.runId, async (reason: string) => {
       const err = new ByosDriverError(
         'ERR_PROCESS_ABORTED',
         `codex turn "${request.runId}" aborted (${reason})`,
@@ -1181,7 +1181,7 @@ export class CodexByosDriver implements ByosDriver {
 
     proc.child.once('error', (err) => {
       proc.cleanup();
-      this.activeAbortHandlers.delete(request.runId);
+      unregister();
       failOnce(
         new ByosDriverError(
           'ERR_PROCESS_SPAWN_FAILED',
@@ -1193,7 +1193,7 @@ export class CodexByosDriver implements ByosDriver {
 
     proc.child.once('close', (code) => {
       proc.cleanup();
-      this.activeAbortHandlers.delete(request.runId);
+      unregister();
       if (settled) return;
 
       try {
@@ -1272,7 +1272,7 @@ export class CodexByosDriver implements ByosDriver {
         yield event;
       }
     } finally {
-      this.activeAbortHandlers.delete(request.runId);
+      unregister();
     }
   }
 
@@ -1285,6 +1285,7 @@ export class CodexByosDriver implements ByosDriver {
     sandboxMode: CodexSandboxMode,
     verifiedCwd: string,
     sourceEnv?: Readonly<Record<string, string | undefined>>,
+    abortSignal?: AbortSignal,
   ): Promise<void> {
     if (this.resumeSandboxSupportCache === true) {
       return;
@@ -1303,6 +1304,7 @@ export class CodexByosDriver implements ByosDriver {
       ],
       timeoutMs: 5_000,
       sourceEnv,
+      abortSignal,
     });
     if (!probe.available || probe.exitCode !== 0) {
       this.resumeSandboxSupportCache = false;
@@ -1316,7 +1318,6 @@ export class CodexByosDriver implements ByosDriver {
             binaryPath: this.binaryPath,
             sandboxMode,
             exitCode: probe.exitCode,
-            stderr: probe.stderr.slice(0, 200),
           },
         },
       );

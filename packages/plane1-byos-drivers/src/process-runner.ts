@@ -135,21 +135,12 @@ export function scrubDriverEnvironment(
 function sendProcessGroupSignal(pgid: number, signal: NodeJS.Signals): boolean {
   if (!Number.isInteger(pgid) || pgid <= 0) return false;
   try {
-    if (process.platform !== 'win32') {
-      process.kill(-pgid, signal);
-    } else {
-      process.kill(pgid, signal);
-    }
+    process.kill(process.platform === 'win32' ? pgid : -pgid, signal);
     return true;
   } catch (err) {
-    const code = (err as NodeJS.ErrnoException)?.code;
-    if (code === 'ESRCH') return false;
-    try {
-      process.kill(pgid, signal);
-      return true;
-    } catch {
-      return false;
-    }
+    if ((err as NodeJS.ErrnoException)?.code === 'ESRCH') return false;
+    // A refused group signal must never turn into a leader-only kill.
+    throw err;
   }
 }
 
@@ -173,7 +164,7 @@ async function terminateProcessGroupWithGrace(
   graceMs = 150,
 ): Promise<void> {
   if (!isProcessGroupAlive(pgid)) return;
-  sendProcessGroupSignal(pgid, signal);
+  if (!sendProcessGroupSignal(pgid, signal)) return;
 
   const deadline = Date.now() + Math.max(20, graceMs);
   while (Date.now() < deadline) {
@@ -191,7 +182,7 @@ async function terminateProcessGroupWithGrace(
  * does not inject a custom `ProcessGroupController`.
  */
 export class DefaultProcessGroupController implements ProcessGroupController {
-  private readonly handlesByRunId = new Map<string, ProcessGroupHandle>();
+  private readonly handles = new Set<ProcessGroupHandle>();
 
   registerProcess(params: {
     readonly pid: number;
@@ -200,36 +191,87 @@ export class DefaultProcessGroupController implements ProcessGroupController {
     readonly runId: string;
     readonly sessionId?: string;
   }): ProcessGroupHandle {
+    let termination: Promise<void> | undefined;
     const handle: ProcessGroupHandle = {
       pid: params.pid,
       pgid: params.pgid,
       driverId: params.driverId,
       runId: params.runId,
       terminate: async (signal = 'SIGTERM', graceMs = 150) => {
-        try {
-          await terminateProcessGroupWithGrace(params.pgid, signal, graceMs);
-        } finally {
-          this.handlesByRunId.delete(params.runId);
-        }
+        if (!this.handles.has(handle)) return;
+        termination ??= terminateProcessGroupWithGrace(params.pgid, signal, graceMs)
+          .catch(async (error) => {
+            // Darwin may briefly report EPERM while an exiting child awaits reaping.
+            if (process.platform === 'darwin' && error?.code === 'EPERM') {
+              await new Promise<void>((resolve) => setTimeout(resolve, 25));
+              if (!isProcessGroupAlive(params.pgid)) return;
+            }
+            termination = undefined; // Keep the handle available for a shutdown retry.
+            throw error;
+          })
+          .then(() => { this.handles.delete(handle); });
+        await termination;
       },
     };
-    this.handlesByRunId.set(params.runId, handle);
+    this.handles.add(handle);
     return handle;
   }
 
+  unregisterProcess(handle: ProcessGroupHandle): void {
+    this.handles.delete(handle);
+  }
+
   async terminateRun(runId: string, _reason: string): Promise<void> {
-    const handle = this.handlesByRunId.get(runId);
-    if (!handle) return;
-    await handle.terminate('SIGTERM', 150);
+    const matches = [...this.handles].filter((handle) => handle.runId === runId);
+    await Promise.all(matches.map((handle) => handle.terminate('SIGTERM', 150)));
   }
 
   async terminateAll(_reason: string): Promise<void> {
-    const handles = Array.from(this.handlesByRunId.values());
-    await Promise.all(handles.map((h) => h.terminate('SIGTERM', 150)));
+    await Promise.all([...this.handles].map((handle) => handle.terminate('SIGTERM', 150)));
   }
 
   getActiveCount(): number {
-    return this.handlesByRunId.size;
+    return this.handles.size;
+  }
+}
+
+// Driver instances may also be used directly, without registry admission control.
+export class ActiveAbortHandlers {
+  private readonly registrations = new Set<ManagedRunRegistration>();
+
+  get size(): number {
+    return this.registrations.size;
+  }
+
+  register(runId: string, abort: ManagedRunRegistration['abort']): () => void {
+    const registration = { runId, abort };
+    this.registrations.add(registration);
+    return () => this.registrations.delete(registration);
+  }
+
+  async abort(runId: string, reason: string): Promise<boolean> {
+    const matches = [...this.registrations].filter((item) => item.runId === runId);
+    await Promise.all(matches.map((item) => item.abort(reason)));
+    return matches.length > 0;
+  }
+}
+
+export function validatedAbortSignal(signal: AbortSignal | undefined, driverId: ByosDriverId) {
+  if (signal === undefined) return undefined;
+  try {
+    // A spread copy can carry Node's internal symbols and pass the getter alone.
+    if (!(signal instanceof AbortSignal) ||
+        typeof signal.addEventListener !== 'function' ||
+        typeof signal.removeEventListener !== 'function') {
+      throw new TypeError('Invalid AbortSignal');
+    }
+    AbortSignal.any([signal]);
+    Reflect.get(AbortSignal.prototype, 'aborted', signal);
+    return signal;
+  } catch {
+    throw new ByosDriverError('ERR_INVALID_ABORT_SIGNAL', 'Expected a native AbortSignal', {
+      driverId, httpStatus: 422,
+    });
   }
 }
 
@@ -250,8 +292,17 @@ export async function probeBinaryVersion(params: {
   readonly binaryPath: string;
   readonly args?: readonly string[];
   readonly timeoutMs?: number;
+  readonly abortSignal?: AbortSignal;
   readonly sourceEnv?: Readonly<Record<string, string | undefined>>;
 }): Promise<BinaryProbeResult> {
+  const abortSignal = validatedAbortSignal(params.abortSignal, params.driverId);
+  const abortError = () => new ByosDriverError(
+    'ERR_PROCESS_ABORTED',
+    `Version probe for "${params.driverId}" aborted`,
+    { driverId: params.driverId, httpStatus: 409 },
+  );
+  if (abortSignal?.aborted) throw abortError();
+
   assertNoNulBytes(params.binaryPath, 'binaryPath', params.driverId);
   const args = params.args ? [...params.args] : ['--version'];
   for (const arg of args) {
@@ -260,7 +311,7 @@ export async function probeBinaryVersion(params: {
   const timeoutMs = params.timeoutMs ?? 5_000;
   const { env } = scrubDriverEnvironment(params.sourceEnv ?? process.env);
 
-  return new Promise<BinaryProbeResult>((resolve) => {
+  return new Promise<BinaryProbeResult>((resolve, reject) => {
     let settled = false;
     let stdout = '';
     let stderr = '';
@@ -286,17 +337,24 @@ export async function probeBinaryVersion(params: {
     }
 
     const pgid = child.pid ?? 0;
-    const finish = (result: BinaryProbeResult) => {
+    const finish = (result: BinaryProbeResult | ByosDriverError) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      resolve(result);
+      abortSignal?.removeEventListener('abort', onAbort);
+      if (result instanceof ByosDriverError) reject(result);
+      else resolve(result);
     };
 
+    const terminateProbe = () => {
+      if (pgid > 0) void terminateProcessGroupWithGrace(pgid, 'SIGTERM', 100).catch(() => {});
+    };
+    const onAbort = () => {
+      terminateProbe();
+      finish(abortError());
+    };
     const timer = setTimeout(() => {
-      if (pgid > 0) {
-        void terminateProcessGroupWithGrace(pgid, 'SIGTERM', 100);
-      }
+      terminateProbe();
       finish({
         available: false,
         exitCode: null,
@@ -337,6 +395,9 @@ export async function probeBinaryVersion(params: {
         errorMessage: code === 0 ? null : `Exited with code ${String(code)}`,
       });
     });
+
+    abortSignal?.addEventListener('abort', onAbort, { once: true });
+    if (abortSignal?.aborted) onAbort();
   });
 }
 
@@ -453,6 +514,14 @@ export interface ManagedRunRegistration {
   readonly abort: (reason: string) => Promise<void>;
 }
 
+interface TrackedGroup {
+  isGone(): boolean;
+  waitUntilGone(): Promise<void>;
+  defaultCleanup?: Promise<void>;
+}
+
+export const pendingGroupExits = new WeakMap<AbortSignal, Set<TrackedGroup>>();
+
 /**
  * Spawns a real child process (`shell: false`, isolated POSIX process group) wired to
  * timeout, AbortSignal, SessionFence, and ProcessGroupController.
@@ -484,7 +553,8 @@ export function spawnManagedSubprocess(params: {
   }
   assertSessionFenceActive(params.driverId, params.sessionFence);
 
-  if (params.abortSignal?.aborted) {
+  const abortSignal = validatedAbortSignal(params.abortSignal, params.driverId);
+  if (abortSignal?.aborted) {
     throw new ByosDriverError(
       'ERR_PROCESS_ABORTED',
       `Execution aborted before spawning "${params.driverId}"`,
@@ -513,9 +583,15 @@ export function spawnManagedSubprocess(params: {
   }
 
   const pid = child.pid ?? 0;
+  let didClose = false;
+  const closed = new Promise<void>((resolve) => child.once('close', () => {
+    didClose = true;
+    resolve();
+  }));
+  const groups = params.processGroupController;
   const groupHandle =
     pid > 0
-      ? params.processGroupController.registerProcess({
+      ? groups.registerProcess({
           pid,
           pgid: pid,
           driverId: params.driverId,
@@ -524,19 +600,76 @@ export function spawnManagedSubprocess(params: {
         })
       : null;
 
-  let terminated = false;
+  if (groupHandle && groups instanceof DefaultProcessGroupController) {
+    child.once('close', () => {
+      // A CLI may leave descendants behind even after its own stdio closes.
+      if (isProcessGroupAlive(groupHandle.pgid)) void groupHandle.terminate().catch(() => {});
+      else groups.unregisterProcess(groupHandle);
+    });
+  }
+
+  let termination: Promise<void> | undefined;
   let cleaned = false;
 
-  const terminate = async (reason: string): Promise<void> => {
-    if (terminated) return;
-    terminated = true;
+  const trackTermination = (signal: AbortSignal) => {
+    let entries = pendingGroupExits.get(signal);
+    if (!entries) {
+      entries = new Set();
+      pendingGroupExits.set(signal, entries);
+    }
+    const entry: TrackedGroup = {
+      isGone: () => didClose && !isProcessGroupAlive(pid),
+      async waitUntilGone() {
+        await closed;
+        while (isProcessGroupAlive(pid)) {
+          await new Promise<void>((resolve) => setTimeout(resolve, 25).unref());
+        }
+      },
+    };
+    entries.add(entry);
+    void closed.then(() => {
+      if (entry.isGone()) entries.delete(entry);
+    });
+    return entry;
+  };
+
+  const terminate = (reason: string) => {
+    if (!termination) {
+      // Fence and abort hooks can end the stream before the controller settles.
+      const entry = abortSignal && pid > 0 ? trackTermination(abortSignal) : undefined;
+      termination = terminateOnce(reason);
+      if (entry && groups instanceof DefaultProcessGroupController) {
+        // Protocol errors trigger fire-and-forget termination. Join close only on success.
+        entry.defaultCleanup = termination.then(() => closed, () => {});
+      }
+      // Some interrupt hooks are fire-and-forget. Awaiting callers still get the original rejection.
+      void termination.catch(() => {});
+    }
+    return termination;
+  };
+  const terminateOnce = async (reason: string): Promise<void> => {
     try {
       params.onBeforeTerminate?.(reason);
     } catch {
       // best-effort pre-terminate hook (e.g. ACP session/cancel)
     }
     if (groupHandle) {
-      await groupHandle.terminate('SIGTERM', 150);
+      try {
+        await groupHandle.terminate('SIGTERM', 150);
+      } catch (error) {
+        // A controller may fail before signaling or after killing the child.
+        // On permission denial the owner needs the rejection to retry at shutdown.
+        if (isProcessGroupAlive(pid)) {
+          if ((error as NodeJS.ErrnoException | null)?.code === 'EPERM') throw error;
+          try {
+            await terminateProcessGroupWithGrace(pid);
+          } catch (fallbackError) {
+            if (isProcessGroupAlive(pid)) throw fallbackError;
+          }
+        }
+        await closed;
+        throw error;
+      }
     } else if (pid > 0) {
       await terminateProcessGroupWithGrace(pid, 'SIGTERM', 150);
     } else {
@@ -576,7 +709,7 @@ export function spawnManagedSubprocess(params: {
     params.onFatalInterrupt(err);
     void terminate('abort_signal');
   };
-  params.abortSignal?.addEventListener('abort', onAbort, { once: true });
+  abortSignal?.addEventListener('abort', onAbort, { once: true });
 
   const unsubscribeFence = params.sessionFence?.onRevoke?.((snapshot) => {
     const err = new ByosDriverError(
@@ -615,9 +748,11 @@ export function spawnManagedSubprocess(params: {
     cleaned = true;
     clearTimeout(timeoutTimer);
     if (fencePollTimer) clearInterval(fencePollTimer);
-    params.abortSignal?.removeEventListener('abort', onAbort);
+    abortSignal?.removeEventListener('abort', onAbort);
     unsubscribeFence?.();
   };
+
+  if (abortSignal?.aborted) onAbort();
 
   return { child, startedAtMs, terminate, cleanup };
 }

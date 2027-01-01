@@ -6,33 +6,32 @@ export const DEFAULT_CLI_VERSION_SPECS: Readonly<
 > = Object.freeze({
   agy: Object.freeze({
     driverId: 'agy',
-    supportedVersionRange: '>=1.6.0 <2.0.0',
+    supportedVersionRange: '>=1.6.0 <2.0.0-0',
     pinnedBaseline: '1.6.4',
     supportedProtocols: Object.freeze(['stream-json', 'acp'] as const),
     acpProtocolVersion: 1,
   }),
   codex: Object.freeze({
     driverId: 'codex',
-    supportedVersionRange: '>=0.100.0-0 <1.0.0',
+    supportedVersionRange: '>=0.100.0-0 <1.0.0-0',
     pinnedBaseline: '0.180.0-alpha.5.1',
     supportedProtocols: Object.freeze(['jsonl'] as const),
   }),
   grok: Object.freeze({
     driverId: 'grok',
-    supportedVersionRange: '>=1.0.100 <2.0.0 || >=2.0.0 <3.0.0',
+    supportedVersionRange: '>=1.0.100 <2.0.0-0 || >=2.0.0 <3.0.0-0',
     pinnedBaseline: '2.0.25',
     supportedProtocols: Object.freeze(['stream-json'] as const),
   }),
 });
 
 const SEMVER_CORE_REGEX =
-  /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/;
+  /^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
 
 const DRIVER_VERSION_LINE_PATTERNS: Readonly<Record<ByosDriverId, RegExp>> = {
-  agy: /^(?:agy\s+)?v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)\b/,
-  codex:
-    /^codex(?:-cli)?\s+v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)\b/,
-  grok: /^grok(?:-cli)?\s+v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)\b/,
+  agy: /^(?:agy\s+)?v?([0-9]\S*)/,
+  codex: /^codex(?:-cli)?\s+v?([0-9]\S*)/,
+  grok: /^grok(?:-cli)?\s+v?([0-9]\S*)/,
 };
 
 export function parseSemver(raw: string): ParsedSemver | null {
@@ -51,9 +50,16 @@ export function parseSemver(raw: string): ParsedSemver | null {
   ) {
     return null;
   }
-  const prerelease: (string | number)[] = match[4]
-    ? match[4].split('.').map((part) => (/^\d+$/.test(part) ? Number.parseInt(part, 10) : part))
-    : [];
+  const prerelease: (string | number)[] = [];
+  for (const part of match[4]?.split('.') ?? []) {
+    if (!/^\d+$/.test(part)) {
+      prerelease.push(part);
+      continue;
+    }
+    const number = Number(part);
+    if (!Number.isSafeInteger(number) || String(number) !== part) return null;
+    prerelease.push(number);
+  }
   return {
     major,
     minor,
@@ -187,7 +193,6 @@ export function assertCliVersionSupported(
         httpStatus: 503,
         details: {
           driverId,
-          rawVersionOutput: rawVersionOutput.trim().slice(0, 120),
           supportedVersionRange: versionSpec.supportedVersionRange,
         },
       },

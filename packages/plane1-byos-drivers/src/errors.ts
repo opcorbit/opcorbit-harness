@@ -40,6 +40,8 @@ export type ByosDriverErrorCode =
   | 'ERR_SILENT_DOWNGRADE_FORBIDDEN'
   // Runtime Guard & Input Safety Errors
   | 'ERR_SESSION_FENCE_REVOKED'
+  | 'ERR_RUN_ALREADY_ACTIVE'
+  | 'ERR_INVALID_ABORT_SIGNAL'
   | 'ERR_INVALID_INPUT_NUL_BYTE'
   | 'ERR_REASONING_EFFORT_INVALID'
   | 'ERR_DRIVER_NOT_REGISTERED';
@@ -55,6 +57,72 @@ export interface ByosDriverErrorOptions {
   cause?: unknown;
 }
 
+const CREDENTIAL_KEY = String.raw`(?<![\w-])(?:[\w-]*(?:api[_-]?key|(?:auth|access|refresh)[_-]?token|passw(?:or)?d|secret|private[_-]?key)|(?:[\w-]*[_-])?(?:token|key|credentials?))`;
+// Stderr excerpts can end before a closing quote.
+const CREDENTIAL_VALUE = String.raw`(?:"(?:\\[^\r\n]|[^"\\\r\n])*(?:"|\\?(?=[\r\n]|$))|'(?:\\[^\r\n]|[^'\\\r\n])*(?:'|\\?(?=[\r\n]|$))|[^\s"',;}]+)`;
+const AUTH_CREDENTIAL = String.raw`(?:Digest[ \t]+[^\r\n]+|(?:Bearer|Basic)[ \t]+${CREDENTIAL_VALUE})`;
+const STANDALONE_CREDENTIAL_KEY = String.raw`(?<![A-Za-z0-9_])(?:api[_-]?key|private[_-]?key|(?:auth|access|refresh)[_-]token|credentials?)`;
+const CREDENTIAL_ARGUMENT = new RegExp(
+  String.raw`(${CREDENTIAL_KEY}["']?[ \t]*[:=][ \t]*|(?:(?=--)${CREDENTIAL_KEY}|${STANDALONE_CREDENTIAL_KEY})[ \t]+)(?:${AUTH_CREDENTIAL}|${CREDENTIAL_VALUE})`,
+  'gi',
+);
+const STANDALONE_AUTH_CREDENTIAL = new RegExp(String.raw`\b${AUTH_CREDENTIAL}`, 'gi');
+
+export function redactDriverDiagnostic(message: string): string {
+  return message
+    .replace(/(\bauthorization["']?[ \t]*[:=][ \t]*)[^\r\n]*/gi, '$1[REDACTED]')
+    .replace(CREDENTIAL_ARGUMENT, '$1[REDACTED]')
+    .replace(STANDALONE_AUTH_CREDENTIAL, '[REDACTED]');
+}
+
+const MAX_CAUSE_DEPTH = 4;
+const MAX_AGGREGATE_ERRORS = 16;
+
+// Keep clean Error identity. Only ancestors are cycles, not shared siblings.
+function sanitizeCause(value: unknown, depth = 0, seen = new Set<Error>()): unknown {
+  if (value === undefined || value === null || typeof value === 'boolean' ||
+      typeof value === 'number' || typeof value === 'bigint') return value;
+  if (typeof value === 'string') return redactDriverDiagnostic(value);
+  if (!(value instanceof Error)) return redactDriverDiagnostic(String(value));
+  if (depth >= MAX_CAUSE_DEPTH || seen.has(value)) return '[REDACTED]';
+
+  seen.add(value);
+  const { name, message, stack, cause } = value;
+  const safeName = redactDriverDiagnostic(name);
+  const safeMessage = redactDriverDiagnostic(message);
+  const safeStack = typeof stack === 'string' ? redactDriverDiagnostic(stack) : undefined;
+  const safeCause = cause === undefined ? undefined : sanitizeCause(cause, depth + 1, seen);
+  const errors = (value as Error & { errors?: unknown }).errors;
+  let safeErrors: unknown[] | undefined;
+  let errorsChanged = false;
+  if (Array.isArray(errors)) {
+    safeErrors = [];
+    for (let i = 0; i < Math.min(errors.length, MAX_AGGREGATE_ERRORS); i++) {
+      const original = errors[i];
+      const safe = sanitizeCause(original, depth + 1, seen);
+      safeErrors.push(safe);
+      if (!Object.is(safe, original)) errorsChanged = true;
+    }
+    if (errors.length > MAX_AGGREGATE_ERRORS) {
+      safeErrors.push('[REDACTED]');
+      errorsChanged = true;
+    }
+  }
+  seen.delete(value);
+
+  if (!errorsChanged && safeName === name && safeMessage === message &&
+      safeStack === stack && Object.is(safeCause, cause)) return value;
+
+  const options = 'cause' in value ? { cause: safeCause } : undefined;
+  const copy = value instanceof AggregateError
+    ? new AggregateError(safeErrors ?? [], safeMessage, options)
+    : new Error(safeMessage, options);
+  if (safeErrors && !(value instanceof AggregateError)) Object.assign(copy, { errors: safeErrors });
+  copy.name = safeName;
+  copy.stack = safeStack;
+  return copy;
+}
+
 export class ByosDriverError extends Error {
   readonly code: ByosDriverErrorCode;
   readonly driverId?: ByosDriverId;
@@ -68,7 +136,15 @@ export class ByosDriverError extends Error {
     message: string,
     options?: ByosDriverErrorOptions,
   ) {
-    super(message, options?.cause !== undefined ? { cause: options.cause } : undefined);
+    let cause = options?.cause;
+    if (cause !== undefined) {
+      try {
+        cause = sanitizeCause(cause);
+      } catch {
+        cause = 'Cause could not be formatted';
+      }
+    }
+    super(redactDriverDiagnostic(message), cause === undefined ? undefined : { cause });
     this.name = 'ByosDriverError';
     this.code = code;
     this.driverId = options?.driverId;
@@ -174,9 +250,11 @@ function defaultHttpStatusForCode(code: ByosDriverErrorCode): ByosHttpStatus {
       return 404;
     case 'ERR_CHANNEL_POLICY_EPOCH_STALE':
     case 'ERR_SESSION_FENCE_REVOKED':
+    case 'ERR_RUN_ALREADY_ACTIVE':
     case 'ERR_PROCESS_ABORTED':
     case 'ERR_AGY_BUCKET_LOCK_REQUIRED':
       return 409;
+    case 'ERR_INVALID_ABORT_SIGNAL':
     case 'ERR_INVALID_INPUT_NUL_BYTE':
     case 'ERR_REASONING_EFFORT_INVALID':
     case 'ERR_CODEX_INVALID_CWD':
