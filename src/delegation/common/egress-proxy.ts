@@ -238,6 +238,8 @@ export function isBlockedEgressIpAddress(rawIp: string): boolean {
 
   // 100::/64 (RFC6666 discard-only)
   if (h0 === 0x0100 && h1 === 0 && h2 === 0 && h3 === 0) return true;
+  // 64:ff9b:1::/48 is reserved for local-use IPv4/IPv6 translation.
+  if (h0 === 0x0064 && h1 === 0xff9b && h2 === 1) return true;
   // 2001:2::/48 (RFC5180 IPv6 benchmarking)
   if (h0 === 0x2001 && h1 === 0x0002 && h2 === 0x0000) return true;
   // 2001:db8::/32 (RFC3849 documentation)
@@ -347,26 +349,23 @@ export function parseValidatedUpstreamProxyUrl(
     }
     return null;
   };
+  const input = raw.trim();
+  // WHATWG URL parsing can erase userinfo, normalize paths, and rewrite legacy IPv4 forms.
+  const authority = /^https?:\/\/(\[[a-f\d:.]+\]|[a-z\d.-]+)(?::\d{1,5})?\/?$/i.exec(input);
+  if (!authority) return fail('Expected an HTTP(S) upstream proxy URL with only a host and optional port');
+
   try {
-    const parsed = new URL(raw.trim());
+    const parsed = new URL(input);
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
       return fail(`Unsupported upstream proxy scheme: ${parsed.protocol}`);
     }
-    if (parsed.username || parsed.password) {
-      return fail('Upstream proxy URL MUST NOT contain embedded credentials');
+    const ipv6 = parsed.hostname.startsWith('[');
+    if (!ipv6 && parsed.hostname !== authority[1]!.toLowerCase()) {
+      return fail('Upstream proxy host must use its canonical spelling');
     }
-    if (parsed.search || parsed.hash) {
-      return fail('Upstream proxy URL MUST NOT contain query or fragment');
-    }
-    if (parsed.pathname && parsed.pathname !== '/') {
-      return fail('Upstream proxy URL MUST NOT contain non-root path');
-    }
-    const host = parsed.hostname.toLowerCase();
-    if (!host) {
-      return fail('Upstream proxy URL missing host');
-    }
+    const host = ipv6 ? parsed.hostname.slice(1, -1) : parsed.hostname;
     if (!isApprovedUpstreamProxyHost(host, options?.approvedHosts)) {
-      return fail(`Upstream proxy host "${host}" is not in approved loopback/allowlist endpoints`);
+      return fail('Upstream proxy host is not in approved loopback/allowlist endpoints');
     }
     const port = parsed.port
       ? Number.parseInt(parsed.port, 10)

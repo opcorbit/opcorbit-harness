@@ -602,14 +602,10 @@ export function scrubByosEnvironment(
   env.TMP = isolatedTmpDir;
 
   if (extraSafeEnv) {
-    const SAFE_EXTRA_OPCORBIT_KEYS = new Set(['OPCORBIT_BYOS_RUN_ID']);
     for (const [key, val] of Object.entries(extraSafeEnv)) {
-      if (
-        explicitStripSet.has(key) ||
-        (!SAFE_EXTRA_OPCORBIT_KEYS.has(key) && SENSITIVE_ENV_KEY_PATTERN.test(key))
-      ) {
+      if (key !== 'CODEX_HOME' && key !== 'OPCORBIT_BYOS_RUN_ID') {
         throw new ByosPolicyViolationError(
-          `Refusing to inject sensitive key "${key}" into scrubbed BYOS environment`,
+          'BYOS_ENV_OVERRIDE_FORBIDDEN: Unsupported override for scrubbed BYOS environment',
         );
       }
       env[key] = val;

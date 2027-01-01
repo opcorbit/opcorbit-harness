@@ -3,6 +3,7 @@ import { INTERNAL_SELF_USE_NOTICE } from '@contracts/identity';
 import {
   buildCodexExecArgs,
   createCliOutputStreamParser,
+  normalizeOfficialCliVersion,
   verifyOfficialCliAdmission,
 } from '../common/local-cli';
 import {
@@ -125,23 +126,28 @@ export class CodexDelegationAdapter {
         prompt: '',
         timeoutMs: 5_000,
       });
+      const version = res.exitCode === 0
+        ? normalizeOfficialCliVersion('codex', res.stdout.trim() || res.stderr)
+        : null;
       return {
         client: 'codex',
         binaryPath,
-        available: res.exitCode === 0,
-        versionOutput: res.stdout.trim() || res.stderr.trim(),
+        available: version !== null,
+        versionOutput: version ?? (res.exitCode === 0
+          ? 'VERSION_FORMAT_UNRECOGNIZED'
+          : 'VERSION_PROBE_FAILED'),
         probeExitCode: res.exitCode,
         probedAt,
         retryInterceptionGuaranteed: false,
         isolatedWorkspaceSupported: true,
         internalSelfUseNotice: INTERNAL_SELF_USE_NOTICE,
       };
-    } catch (err) {
+    } catch {
       return {
         client: 'codex',
         binaryPath,
         available: false,
-        versionOutput: err instanceof Error ? err.message : String(err),
+        versionOutput: 'VERSION_PROBE_FAILED',
         probeExitCode: -1,
         probedAt,
         retryInterceptionGuaranteed: false,

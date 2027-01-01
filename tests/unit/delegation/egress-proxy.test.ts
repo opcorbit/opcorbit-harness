@@ -1,0 +1,87 @@
+import http from 'node:http';
+import { once } from 'node:events';
+import type { AddressInfo } from 'node:net';
+import { describe, expect, it, vi } from 'vitest';
+import {
+  InvalidUpstreamProxyConfigError,
+  isAllowedProviderConnectTarget,
+  isBlockedEgressIpAddress,
+  parseValidatedUpstreamProxyUrl,
+  startControlledByosEgressProxy,
+} from '@/delegation/common/egress-proxy';
+
+describe('provider egress policy', () => {
+  it.each([
+    '0.5.0.1', '10.1.2.3', '100.64.0.1', '100.127.255.254',
+    '127.1.2.3', '169.254.0.1', '172.16.0.1', '172.31.255.254',
+    '192.168.0.1', '::1', 'fc00::1', 'fd00::1', 'fe80::1',
+    '::ffff:127.0.0.1', '::FFFF:7F00:1', '0:0:0:0:0:ffff:a9fe:1',
+    '64:ff9b:1::1',
+  ])('blocks address %s', (address) => {
+    expect(isBlockedEgressIpAddress(address)).toBe(true);
+  });
+
+  it.each(['100.63.255.254', '100.128.0.1', '172.15.255.254', '172.32.0.1', '2606:4700::1'])(
+    'accepts address %s at the IP classification layer',
+    (address) => expect(isBlockedEgressIpAddress(address)).toBe(false),
+  );
+
+  it.each([
+    '2130706433:443', '0177.0.0.1:443', '[::ffff:7f00:1]:443',
+    'user@api.openai.com:443', 'https://api.openai.com:443', 'api.openai.com:80',
+  ])('denies non-provider authority %s', (authority) => {
+    expect(isAllowedProviderConnectTarget('codex', authority).allowed).toBe(false);
+  });
+
+  it.each([
+    'http://2130706433:8080', 'http://0177.0.0.1:8080', 'http://@localhost:8080',
+    'https:localhost:8080', 'ftp://localhost:8080', 'https://localhost:8080/?',
+    'https://localhost:8080/#', 'https://localhost:8080/config/..',
+  ])('rejects upstream proxy URL %s before dialing', (url) => {
+    expect(parseValidatedUpstreamProxyUrl(url)).toBeNull();
+    expect(() => parseValidatedUpstreamProxyUrl(url, { strict: true }))
+      .toThrow(InvalidUpstreamProxyConfigError);
+  });
+
+  it('preserves HTTPS and returns a dialable IPv6 loopback host', () => {
+    expect(parseValidatedUpstreamProxyUrl('https://[::1]:8443/', { strict: true }))
+      .toEqual({ protocol: 'https:', host: '::1', port: 8443 });
+  });
+
+  it('denies upstream CONNECT redirects without resolving their Location', async () => {
+    const upstream = http.createServer();
+    const lookupFn = vi.fn(async () => [{ address: '1.1.1.1', family: 4 }]);
+    upstream.on('connect', (_req, socket) => {
+      socket.end('HTTP/1.1 302 Found\r\nLocation: http://redirect.invalid/\r\n\r\n');
+    });
+    upstream.listen(0, '127.0.0.1');
+    await once(upstream, 'listening');
+
+    try {
+      const proxy = await startControlledByosEgressProxy({
+        client: 'codex',
+        upstreamProxyUrl: `http://127.0.0.1:${(upstream.address() as AddressInfo).port}`,
+        lookupFn,
+      });
+      try {
+        const request = http.request({
+          host: '127.0.0.1',
+          port: proxy.port,
+          method: 'CONNECT',
+          path: 'api.openai.com:443',
+        });
+        const response = once(request, 'connect');
+        request.end();
+        const [reply, socket] = await response;
+        socket.destroy();
+        expect(reply.statusCode).toBe(502);
+        expect(lookupFn.mock.calls).toEqual([['api.openai.com']]);
+        expect(proxy.getStats()).toMatchObject({ allowedCount: 0, deniedCount: 1 });
+      } finally {
+        await proxy.close();
+      }
+    } finally {
+      await new Promise<void>((resolve) => upstream.close(() => resolve()));
+    }
+  });
+});

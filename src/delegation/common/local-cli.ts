@@ -10,6 +10,7 @@ import {
 } from '@/worker/sandbox-profiles';
 import {
   ByosOutputLimitError,
+  ByosPolicyViolationError,
   assertNoNulBytes,
   cleanupIsolatedByosWorkspace,
   createIsolatedByosWorkspace,
@@ -638,6 +639,9 @@ export function buildAgyExecArgs(params: {
     Math.min(300, Math.round(params.timeoutSeconds ?? 60)),
   );
   const effort = params.effort ?? 'low';
+  if (effort !== 'none' && effort !== 'low' && effort !== 'medium' && effort !== 'high') {
+    throw new ByosPolicyViolationError('BYOS_CLI_EFFORT_INVALID: Unsupported agy effort');
+  }
   const args = [
     '--input-format',
     'stream-json',

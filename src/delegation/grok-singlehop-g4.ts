@@ -270,7 +270,7 @@ export class GrokSingleHopG4Adapter {
     }
 
     // Strict G4 / RC3 boundary checks (fail closed)
-    if (input.callbackAllowed === true || (input.callbackUrl && input.callbackUrl.trim().length > 0)) {
+    if (input.callbackAllowed === true || input.callbackUrl !== undefined) {
       throw new GrokSingleHopG4Error(
         'CALLBACK_FORBIDDEN',
         'CALLBACK_FORBIDDEN: Controlled single-hop Q&A strictly enforces callbackAllowed=false (US-153)',
@@ -289,7 +289,7 @@ export class GrokSingleHopG4Adapter {
     if (
       input.allowReDispatch === true ||
       (input.hopCount !== undefined && input.hopCount !== 1) ||
-      (input.chainedTargetBot && input.chainedTargetBot.trim().length > 0)
+      input.chainedTargetBot !== undefined
     ) {
       throw new GrokSingleHopG4Error(
         'RE_DISPATCH_FORBIDDEN',
@@ -298,11 +298,10 @@ export class GrokSingleHopG4Adapter {
       );
     }
 
-    const targetBot = input.targetBot ?? 'grok_bot';
-    if (targetBot !== 'grok_bot') {
+    if (input.targetBot !== undefined && input.targetBot !== 'grok_bot') {
       throw new GrokSingleHopG4Error(
         'INVALID_TARGET_BOT',
-        `INVALID_TARGET_BOT: Single-hop Q&A only targets "grok_bot" (received "${targetBot}")`,
+        'INVALID_TARGET_BOT: Single-hop Q&A only targets "grok_bot"',
         422,
       );
     }
@@ -406,7 +405,7 @@ export class GrokSingleHopG4Adapter {
       );
     }
 
-    if (input.responderBot && input.responderBot !== 'grok_bot') {
+    if (input.responderBot !== undefined && input.responderBot !== 'grok_bot') {
       throw new GrokSingleHopG4Error(
         'INVALID_TARGET_BOT',
         `Only "grok_bot" can accept this single-hop question (received "${input.responderBot}")`,
@@ -466,7 +465,7 @@ export class GrokSingleHopG4Adapter {
     IsoTimestampSchema.parse(now);
 
     // 1. Guard against callback / 5th execution path / re-dispatch inside incoming answer
-    if (input.callbackUrl && input.callbackUrl.trim().length > 0) {
+    if (input.callbackUrl !== undefined) {
       const event = this.recordIsolatedEvent({
         tenantId: rec.tenantId,
         projectId: rec.projectId,
@@ -479,7 +478,7 @@ export class GrokSingleHopG4Adapter {
         receivedAttemptId: input.responseAttemptId ?? null,
         consumedActiveDelegation: false,
         contractSnapshot: null,
-        detail: `Incoming answer attempted forbidden callback "${input.callbackUrl}"`,
+        detail: 'Incoming answer supplied a forbidden callback URL',
         recordedAt: now,
       });
       throw new GrokSingleHopG4Error(
@@ -514,7 +513,7 @@ export class GrokSingleHopG4Adapter {
       );
     }
 
-    if (input.reDispatchTargetBot && input.reDispatchTargetBot.trim().length > 0) {
+    if (input.reDispatchTargetBot !== undefined) {
       const event = this.recordIsolatedEvent({
         tenantId: rec.tenantId,
         projectId: rec.projectId,

@@ -764,15 +764,17 @@ export function evaluateNearQuotaManualDegrade(
   // Once tightened / near-quota / quota-unknown -> unsent non-essential actions = 0 dispatched!
   // Under quota_unknown_fail_closed -> ALL quota-dependent actions blocked (0 dispatched)!
   const affectedWorkItems: AffectedWorkDecision[] = input.unsentActions.map((act) => {
-    if (!isQuotaKnown && act.requiresQuota) {
+    if (!isQuotaKnown) {
       return {
         actionId: act.actionId,
         workItemId: act.workItemId,
         title: act.title,
         essential: act.essential,
-        disposition: 'blocked_quota_unknown',
+        disposition: act.requiresQuota ? 'blocked_quota_unknown' : 'held_manual_only',
         dispatched: false,
-        reason: '共享额度未知，按 fail-closed 阻断依赖额度的未发调用',
+        reason: act.requiresQuota
+          ? '共享额度未知，按 fail-closed 阻断依赖额度的未发调用'
+          : '共享额度未知，其他未发动作转为手动待审',
         manualPathRequiresOriginalPermission: true,
       };
     }
@@ -872,11 +874,12 @@ export function evaluateNearQuotaManualDegrade(
 export function inspectManualDegradeView(
   evaluation: QuotaDegradeEvaluationResult,
   actorId: string,
-): ManualDegradeViewResult {
+): ManualDegradeViewResult & Pick<QuotaDegradeEvaluationResult, 'degradeTriggerReason'> {
   return {
     evaluationId: evaluation.evaluationId,
     quotaBucketId: evaluation.quotaBucketId,
     mode: evaluation.mode,
+    degradeTriggerReason: evaluation.degradeTriggerReason,
     thresholdSource: evaluation.thresholdSource,
     knownRemainingCents: evaluation.knownRemainingCents,
     quotaUpdatedAt: evaluation.quotaUpdatedAt,
@@ -923,6 +926,13 @@ export function executeManualDegradedAction(params: {
       'ACTION_NOT_FOUND',
       `Action "${params.actionId}" not found in degraded work queue`,
       404,
+    );
+  }
+  if (target.disposition !== 'held_manual_only') {
+    throw new CapabilityDegradeDomainError(
+      'MANUAL_ACTION_NOT_ELIGIBLE',
+      `Action "${params.actionId}" is not held for manual execution: ${target.reason}`,
+      403,
     );
   }
   return {
