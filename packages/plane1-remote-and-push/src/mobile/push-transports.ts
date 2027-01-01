@@ -1,5 +1,8 @@
+import { createHash } from 'node:crypto';
+import { assertValidEntityId, parseCommuteDeepLink } from './deep-link';
 import type {
   PushDeliveryPayload,
+  PushEventType,
   PushProviderKind,
   PushTransport,
   PushTransportReceipt,
@@ -23,6 +26,73 @@ export interface ExpoPushWireMessage {
   data: PushDeliveryPayload['data'];
 }
 
+const VALID_PUSH_EVENT_TYPES = new Set<string>([
+  'needs_you_created',
+  'worker_done',
+  'worker_failed',
+]);
+const CONTROL_CHAR_PATTERN = /[\u0000-\u001F\u007F]/;
+
+function readOwnProperty(record: object, key: string): unknown {
+  return Object.hasOwn(record, key)
+    ? (record as Record<string, unknown>)[key]
+    : undefined;
+}
+
+function pushWireData(data: PushDeliveryPayload['data']): PushDeliveryPayload['data'] {
+  if (typeof data !== 'object' || data === null) {
+    throw new Error('Invalid push wire data.');
+  }
+
+  const rawEventType = readOwnProperty(data, 'eventType');
+  if (typeof rawEventType !== 'string' || !VALID_PUSH_EVENT_TYPES.has(rawEventType)) {
+    throw new Error('Invalid eventType in push wire data.');
+  }
+
+  const rawDeepLink = readOwnProperty(data, 'deepLink');
+  if (
+    typeof rawDeepLink !== 'string' ||
+    rawDeepLink.length === 0 ||
+    CONTROL_CHAR_PATTERN.test(rawDeepLink)
+  ) {
+    throw new Error('Invalid deepLink in push wire data.');
+  }
+  const parsedDeepLink = parseCommuteDeepLink(rawDeepLink);
+  if (!parsedDeepLink.ok || parsedDeepLink.url !== rawDeepLink) {
+    throw new Error('Invalid deepLink in push wire data.');
+  }
+
+  const rawControlEpoch = readOwnProperty(data, 'controlEpoch');
+  if (
+    typeof rawControlEpoch !== 'number' ||
+    !Number.isSafeInteger(rawControlEpoch) ||
+    rawControlEpoch < 1
+  ) {
+    throw new Error('Invalid controlEpoch in push wire data.');
+  }
+
+  const rawCardId = readOwnProperty(data, 'cardId');
+  const cardId =
+    rawCardId === undefined ? undefined : assertValidEntityId(rawCardId, 'cardId');
+
+  const rawSessionId = readOwnProperty(data, 'sessionId');
+  const sessionId =
+    rawSessionId === undefined ? undefined : assertValidEntityId(rawSessionId, 'sessionId');
+
+  const rawDispatchId = readOwnProperty(data, 'dispatchId');
+  const dispatchId =
+    rawDispatchId === undefined ? undefined : assertValidEntityId(rawDispatchId, 'dispatchId');
+
+  return {
+    eventType: rawEventType as PushEventType,
+    deepLink: parsedDeepLink.url,
+    controlEpoch: rawControlEpoch,
+    ...(cardId !== undefined ? { cardId } : {}),
+    ...(sessionId !== undefined ? { sessionId } : {}),
+    ...(dispatchId !== undefined ? { dispatchId } : {}),
+  };
+}
+
 export function buildExpoPushWireMessage(
   payload: PushDeliveryPayload,
 ): ExpoPushWireMessage {
@@ -35,7 +105,7 @@ export function buildExpoPushWireMessage(
     mutableContent: true,
     categoryId: payload.category,
     ...(typeof payload.badge === 'number' ? { badge: payload.badge } : {}),
-    data: payload.data,
+    data: pushWireData(payload.data),
   };
 }
 
@@ -98,10 +168,7 @@ export class ExpoPushTransport implements PushTransport {
           provider: 'expo',
           receiptId: null,
           statusCode: response.status,
-          errorMessage:
-            typeof ticket?.message === 'string'
-              ? ticket.message
-              : `Expo push failed with HTTP ${response.status}`,
+          errorMessage: `Expo push rejected (HTTP ${response.status})`,
           tokenInvalidated,
         };
       }
@@ -116,13 +183,12 @@ export class ExpoPushTransport implements PushTransport {
         receiptId,
         statusCode: response.status,
       };
-    } catch (err) {
+    } catch {
       return {
         ok: false,
         provider: 'expo',
         receiptId: null,
-        errorMessage:
-          err instanceof Error ? err.message : 'Expo push network error',
+        errorMessage: 'Expo push network error',
       };
     }
   }
@@ -164,6 +230,14 @@ export interface ApnsPushTransportOptions {
   sender: ApnsRequestSender;
 }
 
+function opaqueApnsRequestId(id: string): string {
+  const digest = createHash('sha256').update(id).digest();
+  digest.writeUInt8((digest.readUInt8(6) & 0x0f) | 0x80, 6);
+  digest.writeUInt8((digest.readUInt8(8) & 0x3f) | 0x80, 8);
+  const hex = digest.toString('hex', 0, 16);
+  return [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20), hex.slice(20)].join('-');
+}
+
 export function buildApnsWireRequest(
   payload: PushDeliveryPayload,
   topic: string,
@@ -174,8 +248,8 @@ export function buildApnsWireRequest(
       'apns-topic': topic,
       'apns-push-type': 'alert',
       'apns-priority': '10',
-      'apns-collapse-id': payload.collapseId.slice(0, 64),
-      'apns-id': payload.idempotencyKey,
+      'apns-collapse-id': createHash('sha256').update(payload.collapseId).digest('hex'),
+      'apns-id': opaqueApnsRequestId(payload.idempotencyKey),
     },
     body: {
       aps: {
@@ -189,7 +263,7 @@ export function buildApnsWireRequest(
         category: payload.category,
         'thread-id': `opcorbit.${payload.category}`,
       },
-      opcorbit: payload.data,
+      opcorbit: pushWireData(payload.data),
     },
   };
 }
@@ -231,16 +305,15 @@ export class ApnsPushTransport implements PushTransport {
         provider: 'apns',
         receiptId: null,
         statusCode: res.statusCode,
-        errorMessage: res.reason ?? `APNs rejected push (HTTP ${res.statusCode})`,
+        errorMessage: `APNs rejected push (HTTP ${res.statusCode})`,
         tokenInvalidated,
       };
-    } catch (err) {
+    } catch {
       return {
         ok: false,
         provider: 'apns',
         receiptId: null,
-        errorMessage:
-          err instanceof Error ? err.message : 'APNs transport error',
+        errorMessage: 'APNs transport error',
       };
     }
   }

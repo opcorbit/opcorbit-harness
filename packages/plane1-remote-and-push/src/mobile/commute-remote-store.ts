@@ -323,15 +323,6 @@ export class CommuteRemoteStore {
       throw new Error('authenticateSession requires a non-empty server-signed sessionToken');
     }
 
-    this.sessionEpoch += 1;
-    this.sessionToken = token;
-    this.pendingDecisionCards = new Set();
-    this.authoritativeCards.clear();
-    const scopeChanged =
-      this.snapshot.actorId !== params.actorId ||
-      this.snapshot.tenantId !== params.tenantId ||
-      this.snapshot.deviceId !== params.deviceId;
-
     if (params.pushRegistration && this.pushDispatcher) {
       this.pushDispatcher.registerDeviceToken({
         deviceId: params.deviceId,
@@ -343,6 +334,15 @@ export class CommuteRemoteStore {
         appBundleId: params.pushRegistration.appBundleId,
       });
     }
+
+    this.sessionEpoch += 1;
+    this.sessionToken = token;
+    this.pendingDecisionCards = new Set();
+    this.authoritativeCards.clear();
+    const scopeChanged =
+      this.snapshot.actorId !== params.actorId ||
+      this.snapshot.tenantId !== params.tenantId ||
+      this.snapshot.deviceId !== params.deviceId;
 
     const baseGuard = createInitialCommuteOfflineGuardState(
       params.serverVersion ?? 1,
@@ -967,6 +967,7 @@ export class CommuteRemoteStore {
       this.snapshot.controlEpoch + 1,
       newControlEpoch ?? this.snapshot.controlEpoch + 1,
     );
+    const revokedControlEpoch = Math.max(1, bumpedEpoch - 1);
 
     // Clear Bearer session token and advance session epoch immediately
     this.sessionToken = null;
@@ -975,12 +976,14 @@ export class CommuteRemoteStore {
     this.authoritativeCards.clear();
 
     // Immediately trigger push token revocation on bound dispatcher and/or custom callback
+    // Revoke strictly through `revokedControlEpoch` (bumpedEpoch - 1) so stale epoch tokens
+    // are purged & blocked while re-authentication at the new server epoch `bumpedEpoch` succeeds.
     let revocationReceipt: PushTokenRevocationReceipt | null = null;
     const scope = {
       tenantId: prevTenantId,
       actorId: prevActorId,
       deviceId: prevDeviceId,
-      newControlEpoch: bumpedEpoch,
+      newControlEpoch: revokedControlEpoch,
       reason,
     };
 

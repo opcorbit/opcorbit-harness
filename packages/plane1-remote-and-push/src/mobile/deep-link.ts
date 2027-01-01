@@ -8,10 +8,13 @@ function isValidEntityId(entityId: string): boolean {
   return entityId !== '.' && !entityId.includes('..') && SAFE_IDENTIFIER_PATTERN.test(entityId);
 }
 
-function assertValidEntityId(entityId: string, label: string): string {
-  const trimmed = entityId.trim();
+export function assertValidEntityId(entityId: unknown, label: string): string {
+  if (typeof entityId !== 'string') {
+    throw new Error(`Invalid ${label} for deep link.`);
+  }
+  const trimmed = entityId.replace(/^ +| +$/g, '');
   if (!isValidEntityId(trimmed)) {
-    throw new Error(`Invalid ${label} for deep link: "${entityId}"`);
+    throw new Error(`Invalid ${label} for deep link.`);
   }
   return trimmed;
 }
