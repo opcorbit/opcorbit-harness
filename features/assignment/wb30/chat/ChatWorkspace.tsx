@@ -1,5 +1,6 @@
 'use client';
 
+import { OpcOrbitLoader } from '../../../../src/ui/harness/OpcOrbitBrand';
 import {
   Activity, BookOpen, ChevronDown, ChevronRight, Columns2, Copy, Ellipsis, FileSearch, FileText,
   GitBranch, ListChecks, PanelRight, Quote, Search, ShieldCheck, Star, Table2, type LucideIcon,
@@ -245,7 +246,9 @@ function MessageRow({
                 })}
               </p>
             ))}
-            {message.streaming && <span className={styles.status} role="status">正在回复…</span>}
+            {message.streaming && <span className={styles.status} role="status">
+              <OpcOrbitLoader size={18} decorative className="e4Loader" />正在回复…
+            </span>}
           </div>
         )}
         {result && <ResultCard result={result} message={message} props={props} />}

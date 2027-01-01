@@ -1,3 +1,4 @@
+import { OpcOrbitLoader } from '../../../src/ui/harness/OpcOrbitBrand';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
@@ -594,7 +595,7 @@ export function DesktopRetryBootstrapButton({
       onClick={onRetry}
       data-testid="desktop-retry-bootstrap-btn"
     >
-      <RefreshCw size={13} aria-hidden="true" />
+      {plane1Loading ? <OpcOrbitLoader size={16} decorative className="e4Loader" /> : <RefreshCw size={13} aria-hidden="true" />}
       <span>重新拉起本地运行时</span>
     </button>
   );
@@ -2204,7 +2205,9 @@ export function App() {
               className={`chip ${runtimeReady ? 'tone-good' : 'tone-warn'}`}
               data-testid="desktop-runtime-status-chip"
             >
-              <ConnectionIcon size={12} aria-hidden="true" />
+              {!plane1Session && plane1Loading
+                ? <OpcOrbitLoader size={16} decorative className="e4Loader" />
+                : <ConnectionIcon size={12} aria-hidden="true" />}
               <span>
                 {plane1Session
                   ? `本地运行时 ${plane1Session.api_base_url ?? 'IPC 零凭据网关'}`
@@ -2403,28 +2406,31 @@ export function App() {
           data-testid="desktop-stage-scroll"
         >
           {bootstrapConfig && plane1Session && client && plane1HostMountKey ? (
-            <DesktopWorkbenchHost
-              key={plane1HostMountKey}
-              config={bootstrapConfig}
-              {...client}
-              theme={resolvedTheme}
-              onThemeChange={setThemePreference}
-              onAccessLost={handleAccessLost}
-              onMounted={setWorkbenchMounted}
-              expanded={governanceOpen}
-              onToggle={toggleGovernance}
-              switchingChannel={switchingChannel}
-              governance={<>{modeControls}{renderGovernanceControls()}</>}
-              composerBlockedReason={
-                channelSplitLockReason ??
-                (switchingChannel
-                  ? '正在核验运行路径切换授权，已暂时冻结消息发送。'
-                  : null)
-              }
-              executionMode={executionMode}
-              onExecutionModeObserved={observeExecutionMode}
-              onHydrationError={setCockpitHydrationError}
-            />
+            <>
+              <DesktopWorkbenchHost
+                key={plane1HostMountKey}
+                config={bootstrapConfig}
+                {...client}
+                theme={resolvedTheme}
+                onThemeChange={setThemePreference}
+                onAccessLost={handleAccessLost}
+                onMounted={setWorkbenchMounted}
+                expanded={governanceOpen}
+                onToggle={toggleGovernance}
+                switchingChannel={switchingChannel}
+                governance={<>{modeControls}{renderGovernanceControls()}</>}
+                composerBlockedReason={
+                  channelSplitLockReason ??
+                  (switchingChannel
+                    ? '正在核验运行路径切换授权，已暂时冻结消息发送。'
+                    : null)
+                }
+                executionMode={executionMode}
+                onExecutionModeObserved={observeExecutionMode}
+                onHydrationError={setCockpitHydrationError}
+              />
+              <span className="e4Gate" aria-hidden="true"><OpcOrbitLoader size={48} decorative /></span>
+            </>
           ) : (
             <div
               className="desktop-plane1-empty-state"
@@ -2432,7 +2438,9 @@ export function App() {
             >
               <div className="tile" style={{ maxWidth: 560, width: '100%' }}>
                 <div className="h" style={{ marginBottom: 8 }}>
-                  <ShieldAlert size={18} aria-hidden="true" />
+                  {plane1Loading
+                    ? <OpcOrbitLoader size={48} decorative className="e4Loader" />
+                    : <ShieldAlert size={18} aria-hidden="true" />}
                   <h2>
                     {plane1Loading
                       ? '正在安全拉起本地 Plane 1 运行时（127.0.0.1:0）…'
@@ -2499,6 +2507,7 @@ export function App() {
             data-testid="channel-switch-freeze-overlay"
           >
             <div className="tile" style={{ padding: '12px 18px' }}>
+              <OpcOrbitLoader size={48} decorative className="e4Loader" />
               正在核验运行路径切换授权，已暂时冻结消息发送…
             </div>
           </div>

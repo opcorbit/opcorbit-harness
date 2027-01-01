@@ -1,5 +1,6 @@
 'use client';
 
+import { OpcOrbitLoader } from '../../../../src/ui/harness/OpcOrbitBrand';
 import {
   ArrowUp, AtSign, ChevronDown, Folder, Layers, Paperclip, Plus, Quote, ShieldCheck, Slash, UserRound, X,
 } from 'lucide-react';
@@ -187,7 +188,11 @@ export function WorkComposer({
               </span>
             )}
             <button type="submit" className={styles.send} disabled={!canSend} aria-label={sending ? '发送中' : '发送'}
-              title={sending ? '发送中' : '发送'}><ArrowUp size={19} aria-hidden="true" /></button>
+              title={sending ? '发送中' : '发送'}>
+              {sending && access.canWrite && !invalidAttachments
+                ? <OpcOrbitLoader size={16} decorative className="e4Loader" />
+                : <ArrowUp size={19} aria-hidden="true" />}
+            </button>
           </div>
         </div>
       </form>

@@ -1,5 +1,6 @@
-import { ArrowUpRight, Circle, CircleCheck, CircleX, Loader, Square } from 'lucide-react';
-import { useEffect, useRef, useState } from 'react';
+import { OpcOrbitLoader, OpcOrbitMark } from '../../../../src/ui/harness/OpcOrbitBrand';
+import { ArrowUpRight, Circle, CircleCheck, CircleX, Square } from 'lucide-react';
+import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
 import type { KeyboardEvent } from 'react';
 import { Body, Footer, Identity, LoadState, Paragraph } from './DrawerParts';
 import { attachmentRef, hasExplicitTurnTarget, matchesExplicitTurnTarget, resolveExplicitTarget, turnKey, turnRef } from './scope';
@@ -51,7 +52,7 @@ export function TurnDetailsPanel({ props, tab, id }: {
       <div id={`${id}-pane-${runTab}`} role="tabpanel" aria-labelledby={`${id}-tab-${runTab}`}
         hidden={tab === 'evidence'} tabIndex={tab === 'evidence' ? -1 : 0} className={styles.tabPanel}>
         <RunPanel key={JSON.stringify([turnKey(props.turn), props.runId])}
-          props={props} usageOnly={runTab === 'usage'} />
+          props={props} visible={tab !== 'evidence'} usageOnly={runTab === 'usage'} />
       </div>
       <div id={`${id}-pane-${inactiveRunTab}`} role="tabpanel" aria-labelledby={`${id}-tab-${inactiveRunTab}`} hidden />
     </>
@@ -127,7 +128,7 @@ const runLabels: Record<RunStatus['state'], string> = {
   failed: '执行失败', 'stop-failed': '停止待核', stopped: '已停止',
 };
 
-const stepIcons = { done: CircleCheck, running: Loader, pending: Circle, failed: CircleX };
+const stepIcons = { done: CircleCheck, pending: Circle, failed: CircleX };
 const stepLabels = { done: '已完成', running: '进行中', pending: '等待', failed: '失败' };
 
 function formatElapsed(elapsedMs: number | undefined) {
@@ -136,7 +137,43 @@ function formatElapsed(elapsedMs: number | undefined) {
   return seconds < 60 ? `${seconds} 秒` : `${Math.floor(seconds / 60)} 分 ${seconds % 60} 秒`;
 }
 
-function RunPanel({ props, usageOnly }: {
+const motionQuery = '(prefers-reduced-motion: reduce)';
+
+function subscribeMotion(notify: () => void) {
+  const media = window.matchMedia?.(motionQuery);
+  media?.addEventListener?.('change', notify);
+  return () => media?.removeEventListener?.('change', notify);
+}
+
+function RunBrandSlot({ active, visible }: { active: boolean; visible: boolean }) {
+  const reduce = useSyncExternalStore(subscribeMotion,
+    () => window.matchMedia?.(motionQuery).matches ?? true, () => true);
+  const [retain, setRetain] = useState(active);
+  useLayoutEffect(() => {
+    if (active) setRetain(true);
+    else if (reduce || !visible) setRetain(false);
+  }, [active, reduce, visible]);
+
+  const exiting = !active && retain && !reduce && visible;
+  return (
+    <span className="e4RunSlot">
+      {!active && <OpcOrbitMark key="rest" size={18} className={exiting ? 'e4Settle' : undefined} />}
+      {(active || exiting) && (
+        <span key="orbit" aria-hidden="true" className={exiting ? 'e4Orbit e4Exit' : 'e4Orbit'}
+          onAnimationEnd={(event) => {
+            if (exiting && event.target === event.currentTarget && event.animationName === 'e4RunOut') {
+              setRetain(false);
+            }
+          }}>
+          <OpcOrbitLoader size={18} decorative />
+        </span>
+      )}
+    </span>
+  );
+}
+
+function RunPanel({ props, usageOnly, visible }: {
+  readonly visible: boolean;
   readonly props: TurnDetails;
   readonly usageOnly: boolean;
 }) {
@@ -161,10 +198,11 @@ function RunPanel({ props, usageOnly }: {
         )} />
     </Body>;
   }
-  return <RunRecordPanel props={props} run={run.value} runRef={runRef} usageOnly={usageOnly} />;
+  return <RunRecordPanel props={props} run={run.value} runRef={runRef} usageOnly={usageOnly} visible={visible} />;
 }
 
-function RunRecordPanel({ props, run, runRef, usageOnly }: {
+function RunRecordPanel({ props, run, runRef, usageOnly, visible }: {
+  readonly visible: boolean;
   readonly props: TurnDetails;
   readonly run: RunRecord;
   readonly runRef: RunRef;
@@ -185,6 +223,11 @@ function RunRecordPanel({ props, run, runRef, usageOnly }: {
   const state = unconfirmedStop ? 'stopping' : runState;
   const actionable = state === 'running' || state === 'waiting-input' || state === 'stop-failed';
   const pending = state === 'stopping' || (actionable && stopProgress !== 'idle');
+  const active = visible && state === 'running' && !pending;
+  // WebKit can under-size the icon's flex basis and split even a short bot name.
+  // Keep longer names and multi-part labels wrappable so the badge stays in view.
+  const { botName, timeLabel, spaceLabel } = props.identity;
+  const shortNameOnly = !timeLabel && !spaceLabel && botName.length <= 8;
   const elapsed = formatElapsed(run.elapsedMs);
   const stop = props.onRequestStop;
 
@@ -212,20 +255,27 @@ function RunRecordPanel({ props, run, runRef, usageOnly }: {
   return (
     <>
       <Body>
-        <Identity identity={props.identity}>
-          <span className={styles.badge} role="status"
-            data-tone={state === 'completed' || state === 'stopped' ? 'success' : 'active'}>
-            {pending ? '停止中' : runLabels[state]}{elapsed && ` · ${elapsed}`}
-          </span>
-        </Identity>
+        <div className={shortNameOnly ? 'cut' : undefined}>
+          <Identity identity={props.identity}>
+            <span className={styles.headerActions}>
+              <RunBrandSlot active={active} visible={visible} />
+              <span className={styles.badge} role="status"
+                data-tone={state === 'completed' || state === 'stopped' ? 'success' : 'active'}>
+                {pending ? '停止中' : runLabels[state]}{elapsed && ` · ${elapsed}`}
+              </span>
+            </span>
+          </Identity>
+        </div>
         {!usageOnly && <section className={styles.section}>
           <h3>{run.title}</h3>
           <Paragraph tone="muted" className={styles.caption}>{run.scopeLabel}</Paragraph>
           {run.steps.length ? <ol className={styles.steps}>
             {run.steps.map((step) => {
-              const Icon = stepIcons[step.status];
+              const Icon = step.status === 'running' ? Circle : stepIcons[step.status];
               return <li key={step.id} data-step={step.status}>
-                <Icon size={17} aria-hidden />
+                {active && step.status === 'running'
+                  ? <OpcOrbitLoader size={16} decorative className="e4Step" />
+                  : <Icon size={17} aria-hidden />}
                 <div>
                   <strong><span className={styles.srOnly}>{stepLabels[step.status]} · </span>{step.title}</strong>
                   {step.detail && <Paragraph tone="muted" className={styles.caption}>{step.detail}</Paragraph>}

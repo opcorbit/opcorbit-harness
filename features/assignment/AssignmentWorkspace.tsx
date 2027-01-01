@@ -1,5 +1,6 @@
 'use client';
 
+import { OpcOrbitLoader } from '@/ui/harness/OpcOrbitBrand';
 import Link from 'next/link';
 import {
   useCallback,
@@ -1980,6 +1981,7 @@ export function AssignmentWorkspace({
                 >
                   <div className="between wrap" style={{ gap: 8 }}>
                     <Badge tone="warn">
+                      <OpcOrbitLoader size={18} decorative className="e4Loader" />
                       BYOS 内部自用 · {draft.byosClient} 官方 CLI 实时流式输出中…
                     </Badge>
                     <small className="mono">sandbox: official_cli_byos</small>
@@ -2062,7 +2064,9 @@ export function AssignmentWorkspace({
                   }
                   data-testid="assistant-send-btn"
                 >
-                  <Send size={14} aria-hidden="true" />
+                  {!revoked && sending
+                    ? <OpcOrbitLoader size={16} decorative className="e4Loader" />
+                    : <Send size={14} aria-hidden="true" />}
                   <span>{sending ? '执行中...' : '发送本轮指令'}</span>
                 </Button>
               </div>
