@@ -3,13 +3,37 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
-import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { z } from 'zod';
+import {
+  acquireExternalLifecycleLock,
+  clearPendingPrimaryRelease,
+  createLockRecord,
+  drainPendingLifecycleRelease,
+  drainPendingPrimaryRelease,
+  drainPendingTempCleanups,
+  errCode,
+  type ExternalLifecycleLockHandle,
+  getExternalLifecycleLockPath,
+  getProcessIdentity,
+  inspectProfileLockHelpers,
+  isLockHolderDead,
+  isProcessAlive,
+  LockRecordSchema,
+  PRIMARY_LOCK_FILE,
+  type ProfileLockLease,
+  readJsonNoFollow,
+  reclaimPrimaryLock,
+  recordPendingPrimaryRelease,
+  releaseExternalLifecycleLock,
+  sweepDeadOrphanLockHelpers,
+  unlinkOwnedLockFile,
+  writeLockFileExclusive,
+  writeTempFile0600,
+} from './profile-lock-primitives.ts';
 import {
   type CreateProfileInput,
   type CreateProfileResult,
@@ -24,26 +48,12 @@ import {
   type ProfileMetadata,
 } from './types.ts';
 
-let cachedProcessInstanceId: string | null = null;
+export type { ProfileLockLease };
+
 const processActiveLocks = new Map<string, string>();
 const inFlightLeaseReleases = new Map<string, Promise<void>>();
 const inFlightLeaseTouches = new Map<string, Set<Promise<unknown>>>();
-const O_NOFOLLOW = fs.constants.O_NOFOLLOW ?? 0;
 const CASE_INSENSITIVE_FS = process.platform === 'darwin' || process.platform === 'win32';
-const PRIMARY_LOCK_FILE = '.profile.lock';
-const RECLAIM_LOCK_FILE = '.profile.lock.reclaim';
-const LOCK_TEMP_PREFIX = '.profile.lock.tmp.';
-const LOCK_TEMP_RE = /^\.profile\.lock\.tmp\.([1-9]\d*)\.[0-9a-f]+$/;
-const MAX_RECLAIM_GC_CHAIN_DEPTH = 32;
-
-const LockRecordSchema = z.object({
-  schemaVersion: z.literal(1),
-  pid: z.number().int().positive(),
-  processInstanceId: z.string().min(1),
-  lockId: z.string().min(1),
-  sessionId: z.string().nullable().optional(),
-  acquiredAt: z.string(),
-});
 
 const MetaRecordSchema = z.object({
   schemaVersion: z.literal(1),
@@ -54,16 +64,6 @@ const MetaRecordSchema = z.object({
   updatedAt: z.string(),
   lastOpenedAt: z.string().nullable(),
 });
-
-type ProfileLockRecord = z.infer<typeof LockRecordSchema>;
-
-export interface ProfileLockLease {
-  profileId: ProfileId;
-  realProfileDir: string;
-  lockPath: string;
-  lockId: string;
-  sessionId: string | null;
-}
 
 export type AcquireProfileLockResult =
   | { ok: true; lease: ProfileLockLease; realProfileDir: string; realUserDataDir: string; meta: ProfileMetadata }
@@ -84,12 +84,6 @@ function fail(code: ProfileErrorCode, message: string, profileId?: string): Prof
   return profileId === undefined ? { ok: false, code, message } : { ok: false, code, message, profileId };
 }
 
-function errCode(error: unknown): string | undefined {
-  return typeof error === 'object' && error !== null && 'code' in error
-    ? String((error as { code?: unknown }).code)
-    : undefined;
-}
-
 function isWithinRelative(rel: string): boolean {
   return rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
 }
@@ -105,66 +99,15 @@ function isExactChild(realParent: string, candidateReal: string, childName: stri
   return path.relative(realParent, candidateReal) === childName;
 }
 
-function isProcessAlive(pid: number): boolean {
-  if (!Number.isInteger(pid) || pid <= 0) return true;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return errCode(error) !== 'ESRCH';
-  }
+function leaseReleaseKey(lockPath: string, lockId: string): string {
+  return `${lockPath}\0${lockId}`;
 }
 
-function getProcessInstanceId(): string {
-  if (cachedProcessInstanceId !== null) return cachedProcessInstanceId;
-  try {
-    if (process.platform === 'linux') {
-      const stat = fs.readFileSync('/proc/self/stat', 'utf8');
-      const closeIdx = stat.lastIndexOf(')');
-      if (closeIdx !== -1) {
-        const fields = stat.slice(closeIdx + 1).trim().split(/\s+/);
-        const startTime = fields[19];
-        if (startTime && /^\d+$/.test(startTime)) {
-          cachedProcessInstanceId = `linux:${process.pid}:${startTime}`;
-          return cachedProcessInstanceId;
-        }
-      }
-    } else if (process.platform === 'darwin') {
-      const lstart = execFileSync('ps', ['-o', 'lstart=', '-p', String(process.pid)], {
-        encoding: 'utf8',
-        stdio: ['ignore', 'pipe', 'ignore'],
-      }).trim();
-      if (lstart.length > 0) {
-        cachedProcessInstanceId = `darwin:${process.pid}:${process.ppid}:${lstart}`;
-        return cachedProcessInstanceId;
-      }
-    }
-  } catch {
-    // Fall back to per-isolate identity when OS process birth metadata is unavailable.
-  }
-  cachedProcessInstanceId = `fallback:${process.pid}:${crypto.randomUUID()}`;
-  return cachedProcessInstanceId;
-}
-
-function isLockHolderDead(record: ProfileLockRecord, realProfileDir: string): boolean {
-  if (record.pid === process.pid) {
-    return (
-      record.processInstanceId !== getProcessInstanceId() &&
-      processActiveLocks.get(realProfileDir) !== record.lockId
-    );
-  }
-  return !isProcessAlive(record.pid);
-}
-
-function createLockRecord(lockId: string, sessionId?: string | null): ProfileLockRecord {
-  return {
-    schemaVersion: 1,
-    pid: process.pid,
-    processInstanceId: getProcessInstanceId(),
-    lockId,
-    ...(sessionId !== undefined ? { sessionId } : {}),
-    acquiredAt: new Date().toISOString(),
-  };
+function isLeaseActiveForTouch(lease: ProfileLockLease): boolean {
+  return (
+    processActiveLocks.get(lease.realProfileDir) === lease.lockId &&
+    !inFlightLeaseReleases.has(leaseReleaseKey(lease.lockPath, lease.lockId))
+  );
 }
 
 export function parseProfileId(
@@ -242,29 +185,6 @@ export async function cleanupStaleChromiumSingletonLock(realUserDataDir: string)
   return true;
 }
 
-async function readJsonNoFollow<T>(
-  filePath: string,
-  schema: z.ZodType<T>,
-): Promise<{ status: 'ok'; data: T } | { status: 'missing' | 'corrupt' | 'unsafe' }> {
-  let fh: fsp.FileHandle | undefined;
-  try {
-    if (O_NOFOLLOW === 0) {
-      const linkStat = await fsp.lstat(filePath);
-      if (linkStat.isSymbolicLink() || !linkStat.isFile()) return { status: 'unsafe' };
-    }
-    fh = await fsp.open(filePath, fs.constants.O_RDONLY | O_NOFOLLOW);
-    if (!(await fh.stat()).isFile()) return { status: 'unsafe' };
-    const parsed = schema.safeParse(JSON.parse(await fh.readFile('utf8')));
-    return parsed.success ? { status: 'ok', data: parsed.data } : { status: 'corrupt' };
-  } catch (error) {
-    const code = errCode(error);
-    if (code === 'ELOOP' || code === 'EMLINK') return { status: 'unsafe' };
-    return code === 'ENOENT' ? { status: 'missing' } : { status: 'corrupt' };
-  } finally {
-    await fh?.close().catch(() => undefined);
-  }
-}
-
 async function readMetaNoFollow(
   realProfileDir: string,
   expectedId: ProfileId,
@@ -272,97 +192,6 @@ async function readMetaNoFollow(
   const res = await readJsonNoFollow(path.join(realProfileDir, 'meta.json'), MetaRecordSchema);
   if (res.status !== 'ok') return res;
   return res.data.profileId === expectedId ? { status: 'ok', meta: res.data as ProfileMetadata } : { status: 'corrupt' };
-}
-
-async function writeTempFile0600(filePath: string, content: string): Promise<'created' | 'exists' | 'unsafe'> {
-  let fh: fsp.FileHandle | undefined;
-  let opened = false;
-  let succeeded = false;
-  const flags = fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY | O_NOFOLLOW;
-  try {
-    fh = await fsp.open(filePath, flags, 0o600);
-    opened = true;
-    await fh.chmod(0o600);
-    await fh.writeFile(content, 'utf8');
-    await fh.sync();
-    await fh.close();
-    fh = undefined;
-    succeeded = true;
-    return 'created';
-  } catch (error) {
-    const code = errCode(error);
-    if (!opened && code === 'EEXIST') return 'exists';
-    if (!opened && (code === 'ELOOP' || code === 'EMLINK')) return 'unsafe';
-    throw error;
-  } finally {
-    await fh?.close().catch(() => undefined);
-    if (opened && !succeeded) {
-      await fsp.unlink(filePath).catch(() => undefined);
-    }
-  }
-}
-
-async function writeLockFileExclusive(targetPath: string, content: string): Promise<'created' | 'exists' | 'unsafe'> {
-  const tmpPath = path.join(
-    path.dirname(targetPath),
-    `${LOCK_TEMP_PREFIX}${process.pid}.${crypto.randomBytes(12).toString('hex')}`,
-  );
-  const staged = await writeTempFile0600(tmpPath, content);
-  if (staged !== 'created') return staged;
-  try {
-    await fsp.link(tmpPath, targetPath);
-    return 'created';
-  } catch (error) {
-    const code = errCode(error);
-    if (code === 'EEXIST') return 'exists';
-    if (code === 'ELOOP' || code === 'EMLINK') return 'unsafe';
-    throw error;
-  } finally {
-    await fsp.unlink(tmpPath).catch(() => undefined);
-  }
-}
-
-async function unlinkIfLockMatches(filePath: string, expectedLockId: string): Promise<void> {
-  const current = await readJsonNoFollow(filePath, LockRecordSchema);
-  if (current.status === 'ok' && current.data.lockId === expectedLockId) {
-    await fsp.unlink(filePath).catch(() => undefined);
-  }
-}
-
-async function unlinkOwnedLockFile(filePath: string, expectedLockId: string): Promise<void> {
-  let fh: fsp.FileHandle | undefined;
-  let raw: string;
-  try {
-    if (O_NOFOLLOW === 0) {
-      const linkStat = await fsp.lstat(filePath);
-      if (linkStat.isSymbolicLink() || !linkStat.isFile()) return;
-    }
-    fh = await fsp.open(filePath, fs.constants.O_RDONLY | O_NOFOLLOW);
-    if (!(await fh.stat()).isFile()) return;
-    raw = await fh.readFile('utf8');
-  } catch (error) {
-    const code = errCode(error);
-    if (code === 'ENOENT' || code === 'ELOOP' || code === 'EMLINK') return;
-    throw error;
-  } finally {
-    await fh?.close().catch(() => undefined);
-  }
-
-  let parsedLockId: string | null = null;
-  try {
-    const parsed = LockRecordSchema.safeParse(JSON.parse(raw));
-    if (parsed.success) parsedLockId = parsed.data.lockId;
-  } catch {
-    return;
-  }
-  if (parsedLockId !== expectedLockId) return;
-
-  try {
-    await fsp.unlink(filePath);
-  } catch (error) {
-    if (errCode(error) === 'ENOENT') return;
-    throw error;
-  }
 }
 
 async function writeMetaAtomic(
@@ -413,22 +242,6 @@ async function inspectSafeChildDir(
   }
 }
 
-function leaseReleaseKey(lockPath: string, lockId: string): string {
-  return `${lockPath}\0${lockId}`;
-}
-
-function isLeaseActiveForTouch(lease: ProfileLockLease): boolean {
-  return (
-    processActiveLocks.get(lease.realProfileDir) === lease.lockId &&
-    !inFlightLeaseReleases.has(leaseReleaseKey(lease.lockPath, lease.lockId))
-  );
-}
-
-function getReclaimGcSlotPath(realProfileDir: string, gcHash: string, slot: number): string {
-  const baseName = `${RECLAIM_LOCK_FILE}.${gcHash}`;
-  return path.join(realProfileDir, slot === 0 ? baseName : `${baseName}.${slot}`);
-}
-
 async function classifyExistingProfilePath(
   realRoot: string,
   profileId: ProfileId,
@@ -438,184 +251,6 @@ async function classifyExistingProfilePath(
   const realExisting = st && !st.isSymbolicLink() && st.isDirectory() ? await fsp.realpath(dirPath).catch(() => null) : null;
   const alreadyExactDir = realExisting !== null && isExactChild(realRoot, realExisting, profileId);
   return fail(alreadyExactDir ? 'PROFILE_ALREADY_EXISTS' : 'PROFILE_PATH_UNSAFE', `Profile "${profileId}" exists or is unsafe`, profileId);
-}
-
-function classifyLockHelperName(name: string): 'reclaim' | 'temp' | null {
-  if (name === RECLAIM_LOCK_FILE || name.startsWith(`${RECLAIM_LOCK_FILE}.`)) return 'reclaim';
-  if (name.startsWith(LOCK_TEMP_PREFIX)) return 'temp';
-  return null;
-}
-
-async function inspectProfileLockHelpers(realProfileDir: string, profileId: ProfileId): Promise<{ ok: true } | ProfileErrorResult> {
-  for (const entryName of await fsp.readdir(realProfileDir)) {
-    const kind = classifyLockHelperName(entryName);
-    if (!kind) continue;
-    const entryPath = path.join(realProfileDir, entryName);
-    const st = await fsp.lstat(entryPath).catch((err) => (errCode(err) === 'ENOENT' ? null : ('ERR' as const)));
-    if (st === null) continue;
-    if (st === 'ERR' || st.isSymbolicLink() || !st.isFile()) {
-      return fail('PROFILE_IN_USE', `Profile "${profileId}" has unsafe lock helper "${entryName}"`, profileId);
-    }
-    if (kind === 'reclaim') {
-      const parsed = await readJsonNoFollow(entryPath, LockRecordSchema);
-      if (parsed.status === 'missing') continue;
-      if (parsed.status !== 'ok' || !isLockHolderDead(parsed.data, realProfileDir)) {
-        return fail('PROFILE_IN_USE', `Profile "${profileId}" has active or unreadable reclaim helper`, profileId);
-      }
-    } else {
-      const match = LOCK_TEMP_RE.exec(entryName);
-      const pid = match ? Number(match[1]) : Number.NaN;
-      if (!Number.isSafeInteger(pid) || isProcessAlive(pid)) {
-        return fail('PROFILE_IN_USE', `Profile "${profileId}" has active or unparseable temp lock helper`, profileId);
-      }
-    }
-  }
-  return { ok: true };
-}
-
-async function sweepDeadOrphanLockHelpers(realProfileDir: string): Promise<void> {
-  const entries = await fsp.readdir(realProfileDir).catch(() => null);
-  if (!entries) return;
-  for (const entryName of entries) {
-    const kind = classifyLockHelperName(entryName);
-    if (!kind) continue;
-    const entryPath = path.join(realProfileDir, entryName);
-    const st = await fsp.lstat(entryPath).catch(() => null);
-    if (!st || st.isSymbolicLink() || !st.isFile()) continue;
-    if (kind === 'reclaim') {
-      const parsed = await readJsonNoFollow(entryPath, LockRecordSchema);
-      if (parsed.status === 'ok' && isLockHolderDead(parsed.data, realProfileDir)) {
-        await unlinkIfLockMatches(entryPath, parsed.data.lockId);
-      }
-    } else {
-      const match = LOCK_TEMP_RE.exec(entryName);
-      const pid = match ? Number(match[1]) : Number.NaN;
-      if (Number.isSafeInteger(pid) && pid !== process.pid && !isProcessAlive(pid)) {
-        await fsp.unlink(entryPath).catch(() => undefined);
-      }
-    }
-  }
-}
-
-async function swapStaleLock(
-  filePath: string,
-  expectedLockId: string,
-  nextRecord: ProfileLockRecord,
-  profileId: ProfileId,
-): Promise<{ ok: true } | ProfileErrorResult> {
-  const current = await readJsonNoFollow(filePath, LockRecordSchema);
-  if (current.status !== 'ok' || current.data.lockId !== expectedLockId) {
-    return fail(current.status === 'unsafe' ? 'PROFILE_PATH_UNSAFE' : 'PROFILE_IN_USE', 'Lock changed or unsafe', profileId);
-  }
-  try {
-    await fsp.unlink(filePath);
-  } catch (error) {
-    if (errCode(error) === 'ENOENT') {
-      return fail('PROFILE_IN_USE', 'Lock disappeared concurrently', profileId);
-    }
-    throw error;
-  }
-  const created = await writeLockFileExclusive(filePath, `${JSON.stringify(nextRecord)}\n`);
-  if (created === 'created') return { ok: true };
-  return fail(created === 'unsafe' ? 'PROFILE_PATH_UNSAFE' : 'PROFILE_IN_USE', 'Lock race lost or unsafe', profileId);
-}
-
-async function claimReclaimGcSlot(
-  profileId: ProfileId,
-  realProfileDir: string,
-  gcHash: string,
-  gcRecord: ProfileLockRecord,
-): Promise<
-  | { ok: true; claimedGcPath: string; deadGcSlots: Array<{ path: string; lockId: string }> }
-  | ProfileErrorResult
-> {
-  const gcContent = `${JSON.stringify(gcRecord)}\n`;
-  const deadGcSlots: Array<{ path: string; lockId: string }> = [];
-
-  for (let slot = 0; slot < MAX_RECLAIM_GC_CHAIN_DEPTH; slot += 1) {
-    const slotPath = getReclaimGcSlotPath(realProfileDir, gcHash, slot);
-    const created = await writeLockFileExclusive(slotPath, gcContent);
-    if (created === 'created') return { ok: true, claimedGcPath: slotPath, deadGcSlots };
-    if (created === 'unsafe') return fail('PROFILE_PATH_UNSAFE', 'Reclaim GC lock path is unsafe', profileId);
-
-    const linkStat = await fsp.lstat(slotPath).catch((error) => (errCode(error) === 'ENOENT' ? null : ('ERR' as const)));
-    if (linkStat === 'ERR') return fail('PROFILE_PATH_UNSAFE', 'Cannot inspect reclaim GC lock slot', profileId);
-    if (linkStat === null) return fail('PROFILE_IN_USE', 'Reclaim GC lock slot changed concurrently', profileId);
-    if (linkStat.isSymbolicLink() || !linkStat.isFile()) {
-      return fail('PROFILE_PATH_UNSAFE', 'Reclaim GC lock slot is a symlink or non-file', profileId);
-    }
-
-    const existing = await readJsonNoFollow(slotPath, LockRecordSchema);
-    if (existing.status === 'unsafe') return fail('PROFILE_PATH_UNSAFE', 'Reclaim GC lock slot is unsafe', profileId);
-    if (existing.status !== 'ok' || !isLockHolderDead(existing.data, realProfileDir)) {
-      return fail('PROFILE_IN_USE', 'Stale reclaim cleanup active or corrupt', profileId);
-    }
-    deadGcSlots.push({ path: slotPath, lockId: existing.data.lockId });
-  }
-
-  return fail('PROFILE_IN_USE', 'Reclaim GC slot chain depth exceeded', profileId);
-}
-
-async function reclaimPrimaryLock(
-  profileId: ProfileId,
-  realProfileDir: string,
-  lockPath: string,
-  stalePrimaryLockId: string,
-  primaryRecord: ProfileLockRecord,
-): Promise<{ ok: true } | ProfileErrorResult> {
-  const reclaimPath = path.join(realProfileDir, RECLAIM_LOCK_FILE);
-  const reclaimRecord = createLockRecord(crypto.randomUUID());
-  const reclaimContent = `${JSON.stringify(reclaimRecord)}\n`;
-  const rc = await writeLockFileExclusive(reclaimPath, reclaimContent);
-  if (rc === 'unsafe') return fail('PROFILE_PATH_UNSAFE', 'Reclaim lock path is unsafe', profileId);
-
-  let holdingReclaimLock = rc === 'created';
-  try {
-    if (rc === 'exists') {
-      const existing = await readJsonNoFollow(reclaimPath, LockRecordSchema);
-      if (existing.status !== 'ok' || !isLockHolderDead(existing.data, realProfileDir)) {
-        return fail(existing.status === 'unsafe' ? 'PROFILE_PATH_UNSAFE' : 'PROFILE_IN_USE', 'Reclaim lock active or unsafe', profileId);
-      }
-      const deadReclaimLockId = existing.data.lockId;
-      const gcHash = crypto.createHash('sha256').update(deadReclaimLockId).digest('hex').slice(0, 16);
-      const gcRecord = createLockRecord(crypto.randomUUID());
-      const gcClaim = await claimReclaimGcSlot(profileId, realProfileDir, gcHash, gcRecord);
-      if (!gcClaim.ok) return gcClaim;
-
-      let retiredDeadReclaim = false;
-      try {
-        const recheckReclaim = await readJsonNoFollow(reclaimPath, LockRecordSchema);
-        if (recheckReclaim.status === 'unsafe') return fail('PROFILE_PATH_UNSAFE', 'Reclaim lock became unsafe', profileId);
-        if (recheckReclaim.status !== 'ok' || recheckReclaim.data.lockId !== deadReclaimLockId) {
-          return fail('PROFILE_IN_USE', 'Stale reclaim lock already retired', profileId);
-        }
-        try {
-          await fsp.unlink(reclaimPath);
-        } catch (error) {
-          if (errCode(error) === 'ENOENT') return fail('PROFILE_IN_USE', 'Stale reclaim lock disappeared concurrently', profileId);
-          throw error;
-        }
-        retiredDeadReclaim = true;
-
-        const createdReclaim = await writeLockFileExclusive(reclaimPath, reclaimContent);
-        if (createdReclaim !== 'created') {
-          return fail(createdReclaim === 'unsafe' ? 'PROFILE_PATH_UNSAFE' : 'PROFILE_IN_USE', 'Reclaim lock race lost or unsafe', profileId);
-        }
-        holdingReclaimLock = true;
-      } finally {
-        if (retiredDeadReclaim) {
-          for (const deadSlot of gcClaim.deadGcSlots) await unlinkIfLockMatches(deadSlot.path, deadSlot.lockId);
-        }
-        await unlinkIfLockMatches(gcClaim.claimedGcPath, gcRecord.lockId);
-      }
-    }
-
-    return await swapStaleLock(lockPath, stalePrimaryLockId, primaryRecord, profileId);
-  } finally {
-    if (holdingReclaimLock) {
-      await unlinkIfLockMatches(reclaimPath, reclaimRecord.lockId);
-    }
-  }
 }
 
 export class BrowserProfileManager {
@@ -691,11 +326,39 @@ export class BrowserProfileManager {
     return { ok: true, realRoot: profileDir.realRoot, realProfileDir: profileDir.realProfileDir, realUserDataDir: userDataDir.realDir };
   }
 
+  private async drainPendingForProfile(
+    profileId: ProfileId,
+    realRoot: string,
+    realProfileDir?: string,
+  ): Promise<{ ok: true } | ProfileErrorResult> {
+    await drainPendingTempCleanups(realRoot);
+    if (realProfileDir) await drainPendingTempCleanups(realProfileDir);
+
+    const lifecyclePath = getExternalLifecycleLockPath(realRoot, profileId);
+    const drainedLifecycle = await drainPendingLifecycleRelease(lifecyclePath);
+    if (!drainedLifecycle.ok) {
+      return fail('PROFILE_PATH_UNSAFE', `Pending lifecycle lock release failed: ${drainedLifecycle.code}`, profileId);
+    }
+    if (realProfileDir) {
+      const primaryPath = path.join(realProfileDir, PRIMARY_LOCK_FILE);
+      const drainedPrimary = await drainPendingPrimaryRelease(primaryPath, (lease) => this.releaseProfileLock(lease));
+      if (!drainedPrimary.ok) {
+        return fail('PROFILE_PATH_UNSAFE', `Pending profile lock release failed: ${drainedPrimary.code}`, profileId);
+      }
+    }
+    return { ok: true };
+  }
+
   private async acquireDirLock(
     profileId: ProfileId,
+    realRoot: string,
     realProfileDir: string,
     sessionId: string | null,
+    alreadyHoldingLifecycleLock: boolean,
   ): Promise<{ ok: true; lease: ProfileLockLease } | ProfileErrorResult> {
+    const drained = await this.drainPendingForProfile(profileId, realRoot, realProfileDir);
+    if (!drained.ok) return drained;
+
     if (processActiveLocks.has(realProfileDir)) {
       return fail('PROFILE_IN_USE', `Profile "${profileId}" is already locked in this process`, profileId);
     }
@@ -704,16 +367,79 @@ export class BrowserProfileManager {
     const record = createLockRecord(lockId, sessionId);
     processActiveLocks.set(realProfileDir, lockId);
     let acquired = false;
+    let preserveActiveLockForPendingRelease = false;
     try {
-      const first = await writeLockFileExclusive(lockPath, `${JSON.stringify(record)}\n`);
+      if (!alreadyHoldingLifecycleLock) {
+        const opLockState = await readJsonNoFollow(getExternalLifecycleLockPath(realRoot, profileId), LockRecordSchema);
+        if (opLockState.status === 'unsafe') {
+          return fail('PROFILE_PATH_UNSAFE', 'Lifecycle lock path is unsafe', profileId);
+        }
+        if (opLockState.status === 'ok' && !isLockHolderDead(opLockState.data)) {
+          return fail('PROFILE_IN_USE', `Profile "${profileId}" lifecycle operation is in progress`, profileId);
+        }
+      }
+      const preStat = await fsp.lstat(lockPath).catch((err) => (errCode(err) === 'ENOENT' ? null : ('ERR' as const)));
+      let first: 'created' | 'exists' | 'unsafe';
+      if (preStat === 'ERR') {
+        return fail('PROFILE_PATH_UNSAFE', 'Cannot inspect primary lock path', profileId);
+      }
+      if (preStat !== null) {
+        if (preStat.isSymbolicLink() || !preStat.isFile()) {
+          return fail('PROFILE_PATH_UNSAFE', 'Primary lock path is unsafe', profileId);
+        }
+        const preExisting = await readJsonNoFollow(lockPath, LockRecordSchema);
+        if (preExisting.status === 'unsafe') {
+          return fail('PROFILE_PATH_UNSAFE', 'Primary lock path is unsafe', profileId);
+        }
+        if (preExisting.status === 'corrupt' || (preExisting.status === 'ok' && !isLockHolderDead(preExisting.data, lockId))) {
+          return fail('PROFILE_IN_USE', `Profile "${profileId}" is in use`, profileId);
+        }
+        first = preExisting.status === 'ok' ? 'exists' : await writeLockFileExclusive(lockPath, `${JSON.stringify(record)}\n`);
+      } else {
+        first = await writeLockFileExclusive(lockPath, `${JSON.stringify(record)}\n`);
+      }
       if (first === 'unsafe') return fail('PROFILE_PATH_UNSAFE', 'Primary lock path is unsafe', profileId);
       if (first === 'exists') {
         const existing = await readJsonNoFollow(lockPath, LockRecordSchema);
-        if (existing.status !== 'ok' || !isLockHolderDead(existing.data, realProfileDir)) {
+        if (existing.status !== 'ok' || !isLockHolderDead(existing.data, lockId)) {
           return fail(existing.status === 'unsafe' ? 'PROFILE_PATH_UNSAFE' : 'PROFILE_IN_USE', `Profile "${profileId}" is in use`, profileId);
         }
-        const reclaimed = await reclaimPrimaryLock(profileId, realProfileDir, lockPath, existing.data.lockId, record);
-        if (!reclaimed.ok) return reclaimed;
+        const stalePrimaryLockId = existing.data.lockId;
+        let lifecycle: ExternalLifecycleLockHandle | null = null;
+        if (!alreadyHoldingLifecycleLock) {
+          const opLock = await acquireExternalLifecycleLock(realRoot, profileId, fail);
+          if (!opLock.ok) return opLock;
+          lifecycle = opLock.handle;
+        }
+        let lifecycleReleaseErr: unknown = null;
+        try {
+          const recheckPrimary = await readJsonNoFollow(lockPath, LockRecordSchema);
+          if (recheckPrimary.status === 'unsafe') return fail('PROFILE_PATH_UNSAFE', 'Primary lock became unsafe', profileId);
+          if (recheckPrimary.status !== 'ok' || recheckPrimary.data.lockId !== stalePrimaryLockId) {
+            return fail('PROFILE_IN_USE', `Profile "${profileId}" lock changed concurrently`, profileId);
+          }
+          const reclaimed = await reclaimPrimaryLock(profileId, realProfileDir, lockPath, stalePrimaryLockId, record, lockId, fail);
+          if (!reclaimed.ok) return reclaimed;
+        } finally {
+          if (lifecycle) {
+            try {
+              await releaseExternalLifecycleLock(lifecycle);
+            } catch (err) {
+              lifecycleReleaseErr = err;
+            }
+          }
+        }
+        if (lifecycleReleaseErr !== null) {
+          // Primary lock was already acquired; release P cleanly (or record pending) and surface lifecycle I/O error.
+          const tentativeLease: ProfileLockLease = { profileId, realProfileDir, lockPath, lockId, sessionId };
+          try {
+            await this.releaseProfileLock(tentativeLease);
+          } catch {
+            recordPendingPrimaryRelease(tentativeLease);
+            preserveActiveLockForPendingRelease = true;
+          }
+          return fail('PROFILE_PATH_UNSAFE', `Failed to release lifecycle lock: ${errCode(lifecycleReleaseErr) ?? 'error'}`, profileId);
+        }
       }
       acquired = true;
       return { ok: true, lease: { profileId, realProfileDir, lockPath, lockId, sessionId } };
@@ -724,7 +450,7 @@ export class BrowserProfileManager {
       }
       return fail('PROFILE_PATH_UNSAFE', `Failed to acquire lock: ${code ?? 'error'}`, profileId);
     } finally {
-      if (!acquired && processActiveLocks.get(realProfileDir) === lockId) {
+      if (!acquired && !preserveActiveLockForPendingRelease && processActiveLocks.get(realProfileDir) === lockId) {
         processActiveLocks.delete(realProfileDir);
       }
     }
@@ -735,6 +461,9 @@ export class BrowserProfileManager {
     if (!parsed.ok) return parsed;
     const root = await this.ensureSafeRoot();
     if (!root.ok) return root;
+    const drained = await this.drainPendingForProfile(parsed.profileId, root.realRoot);
+    if (!drained.ok) return drained;
+
     const dirPath = path.join(root.realRoot, parsed.profileId);
     const preStat = await fsp.lstat(dirPath).catch((err) => (errCode(err) === 'ENOENT' ? null : ('ERR' as const)));
     if (preStat === 'ERR') return fail('PROFILE_PATH_UNSAFE', `Cannot inspect "${parsed.profileId}"`, parsed.profileId);
@@ -743,6 +472,7 @@ export class BrowserProfileManager {
     const stagingPath = path.join(root.realRoot, `.creating-${parsed.profileId}-${crypto.randomBytes(12).toString('hex')}`);
     let stagingCreated = false;
     let published = false;
+    let lifecycle: ExternalLifecycleLockHandle | null = null;
     try {
       await fsp.mkdir(stagingPath, { mode: 0o700 });
       stagingCreated = true;
@@ -763,6 +493,10 @@ export class BrowserProfileManager {
       const written = await writeMetaAtomic(stagingPath, meta);
       if (!written.ok) return written;
 
+      const opLock = await acquireExternalLifecycleLock(root.realRoot, parsed.profileId, fail);
+      if (!opLock.ok) return opLock;
+      lifecycle = opLock.handle;
+
       const beforePublish = await fsp.lstat(dirPath).catch((err) => (errCode(err) === 'ENOENT' ? null : ('ERR' as const)));
       if (beforePublish === 'ERR') return fail('PROFILE_PATH_UNSAFE', `Cannot inspect "${parsed.profileId}"`, parsed.profileId);
       if (beforePublish !== null) return await classifyExistingProfilePath(root.realRoot, parsed.profileId, dirPath);
@@ -782,6 +516,9 @@ export class BrowserProfileManager {
       }
       return fail('PROFILE_PATH_UNSAFE', `Failed to initialize profile "${parsed.profileId}": ${code ?? 'error'}`, parsed.profileId);
     } finally {
+      if (lifecycle) {
+        await releaseExternalLifecycleLock(lifecycle).catch(() => undefined);
+      }
       if (stagingCreated && !published) {
         await fsp.rm(stagingPath, { recursive: true, force: true }).catch(() => undefined);
       }
@@ -794,7 +531,7 @@ export class BrowserProfileManager {
     if (!root.realRoot) return { ok: true, action: 'listProfiles', profileRootDir: this.profileRootDir, profiles: [] };
     const profiles: ProfileMetadata[] = [];
     for (const entry of await fsp.readdir(root.realRoot, { withFileTypes: true })) {
-      if (entry.isSymbolicLink() || !entry.isDirectory()) continue;
+      if (entry.isSymbolicLink() || !entry.isDirectory() || entry.name.startsWith('.')) continue;
       const parsed = parseProfileId(entry.name);
       if (!parsed.ok) continue;
       const child = await inspectSafeChildDir(root.realRoot, parsed.profileId, 'PROFILE_PATH_UNSAFE', parsed.profileId);
@@ -813,31 +550,59 @@ export class BrowserProfileManager {
     if (!parsed.ok) return parsed;
     const verified = await this.verifyLiveUserDataDir(parsed.profileId);
     if (!verified.ok) return verified;
-    const locked = await this.acquireDirLock(parsed.profileId, verified.realProfileDir, sessionId ?? null);
+    const locked = await this.acquireDirLock(parsed.profileId, verified.realRoot, verified.realProfileDir, sessionId ?? null, false);
     if (!locked.ok) return locked;
     let completed = false;
+    let outcome: AcquireProfileLockResult;
     try {
       const recheck = await this.verifyLiveUserDataDir(parsed.profileId);
-      if (!recheck.ok) return recheck;
-      const singletonState = await inspectChromiumSingletonLock(recheck.realUserDataDir);
-      if (singletonState === 'live') {
-        return fail('PROFILE_IN_USE', `Profile "${profileId}" has a live Chromium SingletonLock`, profileId);
+      if (!recheck.ok) {
+        outcome = recheck;
+      } else {
+        const singletonState = await inspectChromiumSingletonLock(recheck.realUserDataDir);
+        if (singletonState === 'live') {
+          outcome = fail('PROFILE_IN_USE', `Profile "${profileId}" has a live Chromium SingletonLock`, profileId);
+        } else {
+          if (singletonState === 'stale') {
+            await cleanupStaleChromiumSingletonLock(recheck.realUserDataDir);
+          }
+          const metaRes = await readMetaNoFollow(recheck.realProfileDir, parsed.profileId);
+          if (metaRes.status !== 'ok') {
+            outcome = fail(
+              metaRes.status === 'missing' ? 'PROFILE_NOT_FOUND' : 'PROFILE_PATH_UNSAFE',
+              `Profile "${profileId}" metadata is ${metaRes.status}`,
+              profileId,
+            );
+          } else {
+            await sweepDeadOrphanLockHelpers(recheck.realProfileDir, recheck.realRoot, parsed.profileId, locked.lease.lockId);
+            completed = true;
+            outcome = {
+              ok: true,
+              lease: locked.lease,
+              realProfileDir: recheck.realProfileDir,
+              realUserDataDir: recheck.realUserDataDir,
+              meta: metaRes.meta,
+            };
+          }
+        }
       }
-      if (singletonState === 'stale') {
-        await cleanupStaleChromiumSingletonLock(recheck.realUserDataDir);
-      }
-      const metaRes = await readMetaNoFollow(recheck.realProfileDir, parsed.profileId);
-      if (metaRes.status !== 'ok') {
-        return fail(metaRes.status === 'missing' ? 'PROFILE_NOT_FOUND' : 'PROFILE_PATH_UNSAFE', `Profile "${profileId}" metadata is ${metaRes.status}`, profileId);
-      }
-      await sweepDeadOrphanLockHelpers(recheck.realProfileDir);
-      completed = true;
-      return { ok: true, lease: locked.lease, realProfileDir: recheck.realProfileDir, realUserDataDir: recheck.realUserDataDir, meta: metaRes.meta };
     } catch (error) {
-      return fail('PROFILE_PATH_UNSAFE', `Profile lock verification failed: ${errCode(error) ?? 'error'}`, profileId);
-    } finally {
-      if (!completed) await this.releaseProfileLock(locked.lease).catch(() => undefined);
+      outcome = fail('PROFILE_PATH_UNSAFE', `Profile lock verification failed: ${errCode(error) ?? 'error'}`, profileId);
     }
+
+    if (!completed) {
+      try {
+        await this.releaseProfileLock(locked.lease);
+      } catch (releaseErr) {
+        recordPendingPrimaryRelease(locked.lease);
+        return fail(
+          'PROFILE_PATH_UNSAFE',
+          `Failed to release lock during acquire abort (${errCode(releaseErr) ?? 'error'}): queued for retry`,
+          profileId,
+        );
+      }
+    }
+    return outcome;
   }
 
   releaseProfileLock(lease: ProfileLockLease): Promise<void> {
@@ -845,6 +610,7 @@ export class BrowserProfileManager {
     const inFlight = inFlightLeaseReleases.get(releaseKey);
     if (inFlight) return inFlight;
     if (processActiveLocks.get(lease.realProfileDir) !== lease.lockId) {
+      clearPendingPrimaryRelease(lease.lockPath, lease.lockId);
       return Promise.resolve();
     }
 
@@ -860,8 +626,11 @@ export class BrowserProfileManager {
         await unlinkOwnedLockFile(lease.lockPath, lease.lockId);
         completed = true;
       } finally {
-        if (completed && processActiveLocks.get(lease.realProfileDir) === lease.lockId) {
-          processActiveLocks.delete(lease.realProfileDir);
+        if (completed) {
+          if (processActiveLocks.get(lease.realProfileDir) === lease.lockId) {
+            processActiveLocks.delete(lease.realProfileDir);
+          }
+          clearPendingPrimaryRelease(lease.lockPath, lease.lockId);
         }
         inFlightLeaseReleases.delete(releaseKey);
       }
@@ -903,7 +672,7 @@ export class BrowserProfileManager {
           diskLock.status !== 'ok' ||
           diskLock.data.lockId !== lease.lockId ||
           diskLock.data.pid !== process.pid ||
-          diskLock.data.processInstanceId !== getProcessInstanceId()
+          diskLock.data.processInstanceId !== getProcessIdentity().id
         ) {
           return fail('PROFILE_IN_USE', `Profile "${lease.profileId}" lock lease is no longer active on disk`, lease.profileId);
         }
@@ -932,53 +701,117 @@ export class BrowserProfileManager {
     if (!parsed.ok) return parsed;
     const safeDir = await this.resolveProfileDir(parsed.profileId);
     if (!safeDir.ok) return safeDir;
-    const locked = await this.acquireDirLock(parsed.profileId, safeDir.realProfileDir, null);
-    if (!locked.ok) return locked;
+
+    const drained = await this.drainPendingForProfile(parsed.profileId, safeDir.realRoot, safeDir.realProfileDir);
+    if (!drained.ok) return drained;
+
+    const opLock = await acquireExternalLifecycleLock(safeDir.realRoot, parsed.profileId, fail);
+    if (!opLock.ok) return opLock;
+    const lifecycle = opLock.handle;
+
+    let locked: { ok: true; lease: ProfileLockLease } | ProfileErrorResult | null = null;
     let renamed = false;
+    let tombstoneDir: string | null = null;
+    let lifecycleReleased = false;
+    let outcome: DeleteProfileResult;
+
     try {
-      const recheck = await this.resolveProfileDir(parsed.profileId);
-      if (!recheck.ok) return recheck;
-      if (recheck.realProfileDir !== safeDir.realProfileDir) {
-        return fail('PROFILE_PATH_UNSAFE', 'Profile directory changed during delete', parsed.profileId);
-      }
-      const userDataStat = await fsp
-        .lstat(path.join(safeDir.realProfileDir, 'user-data'))
-        .catch((err) => (errCode(err) === 'ENOENT' ? null : ('ERR' as const)));
-      if (userDataStat === 'ERR') return fail('PROFILE_PATH_UNSAFE', 'Cannot inspect user-data during delete', parsed.profileId);
-      if (userDataStat !== null) {
-        const userDataCheck = await inspectSafeChildDir(safeDir.realProfileDir, 'user-data', 'PROFILE_PATH_UNSAFE', parsed.profileId);
-        if (!userDataCheck.ok) return userDataCheck;
-        if ((await inspectChromiumSingletonLock(userDataCheck.realDir)) === 'live') {
-          return fail('PROFILE_IN_USE', `Profile "${parsed.profileId}" has a live Chromium SingletonLock`, parsed.profileId);
-        }
-      }
-      const metaRes = await readMetaNoFollow(safeDir.realProfileDir, parsed.profileId);
-      if (metaRes.status === 'unsafe') {
-        return fail('PROFILE_PATH_UNSAFE', 'Refusing to delete profile with symlink meta.json', parsed.profileId);
-      }
-      const helperFence = await inspectProfileLockHelpers(safeDir.realProfileDir, parsed.profileId);
-      if (!helperFence.ok) return helperFence;
-      const tombstoneDir = path.join(safeDir.realRoot, `.deleting.${parsed.profileId}.${crypto.randomUUID()}`);
-      await fsp.rename(safeDir.realProfileDir, tombstoneDir);
-      renamed = true;
-      await fsp.rm(tombstoneDir, { recursive: true, force: true });
-      return {
-        ok: true,
-        action: 'deleteProfile',
-        profileId: parsed.profileId,
-        tenantId: metaRes.status === 'ok' ? metaRes.meta.tenantId : null,
-        deleted: true,
-      };
-    } catch (error) {
-      return fail('PROFILE_PATH_UNSAFE', `Failed to delete profile "${parsed.profileId}": ${errCode(error) ?? 'error'}`, parsed.profileId);
-    } finally {
-      if (renamed) {
-        if (processActiveLocks.get(locked.lease.realProfileDir) === locked.lease.lockId) {
-          processActiveLocks.delete(locked.lease.realProfileDir);
-        }
+      const recheckBeforeLock = await this.resolveProfileDir(parsed.profileId);
+      if (!recheckBeforeLock.ok) {
+        outcome = recheckBeforeLock;
+      } else if (recheckBeforeLock.realProfileDir !== safeDir.realProfileDir) {
+        outcome = fail('PROFILE_PATH_UNSAFE', 'Profile directory changed before delete lock', parsed.profileId);
       } else {
-        await this.releaseProfileLock(locked.lease).catch(() => undefined);
+        locked = await this.acquireDirLock(parsed.profileId, safeDir.realRoot, safeDir.realProfileDir, null, true);
+        if (!locked.ok) {
+          outcome = locked;
+        } else {
+          const recheck = await this.resolveProfileDir(parsed.profileId);
+          if (!recheck.ok) {
+            outcome = recheck;
+          } else if (recheck.realProfileDir !== safeDir.realProfileDir) {
+            outcome = fail('PROFILE_PATH_UNSAFE', 'Profile directory changed during delete', parsed.profileId);
+          } else {
+            const userDataStat = await fsp
+              .lstat(path.join(safeDir.realProfileDir, 'user-data'))
+              .catch((err) => (errCode(err) === 'ENOENT' ? null : ('ERR' as const)));
+            if (userDataStat === 'ERR') {
+              outcome = fail('PROFILE_PATH_UNSAFE', 'Cannot inspect user-data during delete', parsed.profileId);
+            } else {
+              let singletonLive = false;
+              let userDataErr: ProfileErrorResult | null = null;
+              if (userDataStat !== null) {
+                const userDataCheck = await inspectSafeChildDir(safeDir.realProfileDir, 'user-data', 'PROFILE_PATH_UNSAFE', parsed.profileId);
+                if (!userDataCheck.ok) {
+                  userDataErr = userDataCheck;
+                } else if ((await inspectChromiumSingletonLock(userDataCheck.realDir)) === 'live') {
+                  singletonLive = true;
+                }
+              }
+              if (userDataErr) {
+                outcome = userDataErr;
+              } else if (singletonLive) {
+                outcome = fail('PROFILE_IN_USE', `Profile "${parsed.profileId}" has a live Chromium SingletonLock`, parsed.profileId);
+              } else {
+                const metaRes = await readMetaNoFollow(safeDir.realProfileDir, parsed.profileId);
+                if (metaRes.status === 'unsafe') {
+                  outcome = fail('PROFILE_PATH_UNSAFE', 'Refusing to delete profile with symlink meta.json', parsed.profileId);
+                } else {
+                  const helperFence = await inspectProfileLockHelpers(safeDir.realProfileDir, parsed.profileId, locked.lease.lockId, fail);
+                  if (!helperFence.ok) {
+                    outcome = helperFence;
+                  } else {
+                    tombstoneDir = path.join(safeDir.realRoot, `.deleting.${parsed.profileId}.${crypto.randomUUID()}`);
+                    await fsp.rename(safeDir.realProfileDir, tombstoneDir);
+                    renamed = true;
+                    if (processActiveLocks.get(locked.lease.realProfileDir) === locked.lease.lockId) {
+                      processActiveLocks.delete(locked.lease.realProfileDir);
+                    }
+                    clearPendingPrimaryRelease(locked.lease.lockPath, locked.lease.lockId);
+                    await releaseExternalLifecycleLock(lifecycle);
+                    lifecycleReleased = true;
+                    await fsp.rm(tombstoneDir, { recursive: true, force: true });
+                    outcome = {
+                      ok: true,
+                      action: 'deleteProfile',
+                      profileId: parsed.profileId,
+                      tenantId: metaRes.status === 'ok' ? metaRes.meta.tenantId : null,
+                      deleted: true,
+                    };
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    } catch (error) {
+      outcome = fail('PROFILE_PATH_UNSAFE', `Failed to delete profile "${parsed.profileId}": ${errCode(error) ?? 'error'}`, parsed.profileId);
+    }
+
+    let cleanupErr: unknown = null;
+    if (!renamed && locked && locked.ok) {
+      try {
+        await this.releaseProfileLock(locked.lease);
+      } catch (releaseErr) {
+        recordPendingPrimaryRelease(locked.lease);
+        cleanupErr = releaseErr;
       }
     }
+    if (!lifecycleReleased) {
+      try {
+        await releaseExternalLifecycleLock(lifecycle);
+      } catch (lcErr) {
+        cleanupErr ??= lcErr;
+      }
+    }
+    if (cleanupErr !== null && !renamed) {
+      return fail(
+        'PROFILE_PATH_UNSAFE',
+        `Failed to release lock during delete abort (${errCode(cleanupErr) ?? 'error'}): queued for retry`,
+        parsed.profileId,
+      );
+    }
+    return outcome;
   }
 }
