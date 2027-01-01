@@ -1,8 +1,17 @@
-import { buildCrossSessionSearchSql, buildSessionTimelineSql } from './sql-builder.js';
+import {
+  buildCrossSessionSearchSql,
+  buildSessionTimelineSql,
+  CrossSessionSearchError,
+  DEFAULT_MAX_QUERY_LENGTH,
+  DEFAULT_MAX_QUERY_TERMS,
+  MAX_FILTER_ARRAY_ITEMS,
+  MAX_OFFSET,
+} from './sql-builder.js';
 import type {
   CrossSessionSearchHit,
   CrossSessionSearchQuery,
   CrossSessionSearchResult,
+  PgCrossSessionSearchOptions,
   PgQueryable,
   RevocationEventEntry,
   ScreenshotRef,
@@ -11,6 +20,27 @@ import type {
   SessionTraceTimeline,
   ToolTraceEntry,
 } from './types.js';
+
+const CONTROL_CHARS_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g;
+
+function stripControlChars(value: string): string {
+  return value.replace(CONTROL_CHARS_RE, '');
+}
+
+function clampInt(value: number | undefined, fallback: number, min: number, max: number): number {
+  return value !== undefined && Number.isFinite(value) ? Math.max(min, Math.min(max, Math.floor(value))) : fallback;
+}
+
+function parseFiniteNumber(value: unknown, fallback: number): number {
+  const n = typeof value === 'number' ? value : typeof value === 'string' && value.trim() !== '' ? Number(value) : NaN;
+  return Number.isFinite(n) ? n : fallback;
+}
+
+function parseStrictEpochMs(value: string | Date, field: 'fromTime' | 'toTime'): number {
+  const ms = value instanceof Date ? value.getTime() : Date.parse(value);
+  if (!Number.isFinite(ms)) throw new CrossSessionSearchError('INVALID_TIME_RANGE', `Invalid ${field} timestamp.`);
+  return ms;
+}
 
 function toEpochMs(value: string | Date): number {
   return value instanceof Date ? value.getTime() : Date.parse(value);
@@ -161,8 +191,8 @@ export class CrossSessionSearchService {
         a.message.id.localeCompare(b.message.id),
     );
 
-    const offset = Math.max(0, Math.floor(input.offset ?? 0));
-    const limit = Math.max(1, Math.min(200, Math.floor(input.limit ?? 50)));
+    const offset = clampInt(input.offset, 0, 0, MAX_OFFSET);
+    const limit = clampInt(input.limit, 50, 1, 200);
 
     return {
       total: matched.length,
@@ -190,7 +220,8 @@ interface RawSessionMessageRow extends Record<string, unknown> {
   revocation_events: RevocationEventEntry[];
   policy_epoch: string | number;
   occurred_at: string | Date;
-  search_rank?: number;
+  search_rank?: number | string;
+  total_count?: number | string;
 }
 
 function mapPgRow(row: RawSessionMessageRow): SessionMessageRecord {
@@ -217,29 +248,102 @@ function mapPgRow(row: RawSessionMessageRow): SessionMessageRecord {
  */
 export class PgCrossSessionSearchAdapter {
   private readonly db: PgQueryable;
+  private readonly options: PgCrossSessionSearchOptions;
 
-  constructor(db: PgQueryable) {
+  constructor(db: PgQueryable, options: PgCrossSessionSearchOptions = {}) {
     this.db = db;
+    this.options = options;
   }
 
   async search(input: CrossSessionSearchQuery): Promise<CrossSessionSearchResult> {
-    const sql = buildCrossSessionSearchSql(input);
-    const { rows } = await this.db.query<RawSessionMessageRow>(sql.text, sql.values);
-    const terms = (input.query?.trim() ?? '').toLowerCase().split(/\s+/).filter(Boolean);
-    const hits: CrossSessionSearchHit[] = rows.map((row) => ({
-      message: mapPgRow(row),
-      score: typeof row.search_rank === 'number' ? row.search_rank : 1,
-      matchedTerms: terms,
-    }));
-    return {
-      total: hits.length,
-      hits,
-    };
+    const fromMs = input.fromTime !== undefined ? parseStrictEpochMs(input.fromTime, 'fromTime') : null;
+    const toMs = input.toTime !== undefined ? parseStrictEpochMs(input.toTime, 'toTime') : null;
+    if (fromMs !== null && toMs !== null && fromMs > toMs) {
+      return { total: 0, hits: [], source: 'pg', degraded: false };
+    }
+
+    const maxQueryLength = clampInt(this.options.maxQueryLength, DEFAULT_MAX_QUERY_LENGTH, 1, Number.MAX_SAFE_INTEGER);
+    const maxTerms = clampInt(this.options.maxTerms, DEFAULT_MAX_QUERY_TERMS, 1, Number.MAX_SAFE_INTEGER);
+
+    const sanitizedQuery =
+      input.query !== undefined ? stripControlChars(input.query).trim().slice(0, maxQueryLength).trim() : undefined;
+    if (input.query !== undefined && sanitizedQuery === '') {
+      return { total: 0, hits: [], source: 'pg', degraded: false };
+    }
+
+    const terms: string[] = [];
+    if (sanitizedQuery) {
+      const seen = new Set<string>();
+      for (const term of sanitizedQuery.toLowerCase().split(/\s+/).filter(Boolean)) {
+        if (seen.has(term)) continue;
+        seen.add(term);
+        terms.push(term);
+        if (terms.length >= maxTerms) break;
+      }
+    }
+
+    const sql = buildCrossSessionSearchSql(input, { maxQueryLength, maxTerms });
+    try {
+      const { rows } = await this.db.query<RawSessionMessageRow>(sql.text, sql.values);
+      const hits: CrossSessionSearchHit[] = rows.map((row) => ({
+        message: mapPgRow(row),
+        score: parseFiniteNumber(row.search_rank, 1),
+        matchedTerms: terms,
+      }));
+      const total = rows.length > 0 ? parseFiniteNumber(rows[0]?.total_count, hits.length) : 0;
+      return { total, hits, source: 'pg', degraded: false };
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      if (this.options.fallbackService) {
+        const cleanSessionId = input.sessionId ? stripControlChars(input.sessionId) : undefined;
+        const cleanRunId = input.runId ? stripControlChars(input.runId) : undefined;
+        const cleanTaskId = input.taskId ? stripControlChars(input.taskId) : undefined;
+        const cleanRole = input.role ? stripControlChars(input.role) : undefined;
+        if (
+          (input.sessionId && cleanSessionId === '') ||
+          (input.runId && cleanRunId === '') ||
+          (input.taskId && cleanTaskId === '') ||
+          (input.role && cleanRole === '')
+        ) {
+          return { total: 0, hits: [], source: 'memory_fallback', degraded: true, degradedReason: reason };
+        }
+        const cleanList = (single?: string, list?: readonly string[]): string[] | undefined => {
+          const merged = [...(single ? [single] : []), ...(list ?? [])];
+          return merged.length > 0 ? [...new Set(merged.map(stripControlChars))].slice(0, MAX_FILTER_ARRAY_ITEMS) : undefined;
+        };
+        const fb = this.options.fallbackService.search({
+          ...input,
+          query: sanitizedQuery !== undefined ? terms.join(' ') : undefined,
+          botId: undefined,
+          botIds: cleanList(input.botId, input.botIds),
+          repoSlug: undefined,
+          repoSlugs: cleanList(input.repoSlug, input.repoSlugs),
+          sessionId: cleanSessionId,
+          runId: cleanRunId,
+          taskId: cleanTaskId,
+          role: cleanRole as SessionMessageRole | undefined,
+          limit: clampInt(input.limit, 50, 1, 200),
+          offset: clampInt(input.offset, 0, 0, MAX_OFFSET),
+        });
+        return { ...fb, source: 'memory_fallback', degraded: true, degradedReason: reason };
+      }
+      throw new CrossSessionSearchError('PG_SEARCH_FAILED', `PostgreSQL cross-session search failed: ${reason}`);
+    }
   }
 
   async getSessionTimeline(sessionId: string): Promise<SessionTraceTimeline> {
-    const sql = buildSessionTimelineSql(sessionId);
-    const { rows } = await this.db.query<RawSessionMessageRow>(sql.text, sql.values);
-    return computeTimeline(sessionId, rows.map(mapPgRow));
+    const cleanSessionId = stripControlChars(sessionId);
+    const sql = buildSessionTimelineSql(cleanSessionId);
+    try {
+      const { rows } = await this.db.query<RawSessionMessageRow>(sql.text, sql.values);
+      return { ...computeTimeline(cleanSessionId, rows.map(mapPgRow)), source: 'pg', degraded: false };
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      if (this.options.fallbackService) {
+        const fb = this.options.fallbackService.getSessionTimeline(cleanSessionId);
+        return { ...fb, source: 'memory_fallback', degraded: true, degradedReason: reason };
+      }
+      throw new CrossSessionSearchError('PG_SEARCH_FAILED', `PostgreSQL session timeline failed: ${reason}`);
+    }
   }
 }
