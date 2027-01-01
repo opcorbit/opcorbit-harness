@@ -15,6 +15,7 @@ import {
   CloudRoleScopeSchema,
   computeIssuerFingerprint,
   createDefaultCloudProtocolBridge,
+  createNonceTrackingSyncEnvelopeValidator,
   decodeStrictBase64Url,
   defaultRoleScopesForDevice,
   DeviceIdSchema,
@@ -57,7 +58,7 @@ const TENANT_ID = 'tenant_acme_01';
 const ACTOR_ID = 'actor_owner_01';
 const DEVICE_ID = 'dev_mac_studio_01';
 const OTHER_DEVICE_ID = 'dev_iphone_16_02';
-const KEY_ID = 'k_tenant_2027_v1';
+const KEY_ID = 'key-0001';
 
 const ISSUER_KEYPAIR = generateKeyPairSync('ed25519');
 const WRONG_KEYPAIR = generateKeyPairSync('ed25519');
@@ -117,7 +118,7 @@ function makeEncryptedEnvelope(overrides: Record<string, unknown> = {}): Record<
     entityId: 'opp_2027_001',
     entityVersion: 3,
     policyEpoch: 5,
-    idempotencyKey: 'idem_sync_0001_v3',
+    idempotencyKey: 'idem-0001',
   };
   const mergedMeta = { ...baseMeta, ...overrides } as Parameters<typeof buildCanonicalSyncAad>[0];
   const aad = typeof overrides.aad === 'string' ? overrides.aad : buildCanonicalSyncAad(mergedMeta);
@@ -156,7 +157,7 @@ function makeSignedRevokeBroadcast(
     issuedAt: isoFromNow(nowMs, -1_000),
     requireScreenClear: true as const,
     signatureAlg: 'Ed25519' as const,
-    keyId: 'issuer_ed25519_v1',
+    keyId: 'sig-0001',
     ...overrides,
   };
   const payload = serializeCloudRevokeBroadcastSigningPayload(
@@ -184,7 +185,7 @@ function makeSignedReconnectProof(
     serverHttpStatus: 200 as const,
     checkedAt: isoFromNow(nowMs, -5_000),
     signatureAlg: 'Ed25519' as const,
-    keyId: 'issuer_ed25519_v1',
+    keyId: 'sig-0001',
     ...overrides,
   };
   const payload = serializeReconnectEpochProofSigningPayload(
@@ -400,11 +401,11 @@ describe('EVAL-02 · DeviceTrustRegistration, ROLE_MAX_SCOPES & CloudAuthSession
 
     // Forbidden credential keys
     for (const key of ['bearerToken', 'apiKey', 'access_token']) {
-      const res = validateCloudAuthSession(makeSession(now, { [key]: 'dummy-secret-value' }), { nowMs: now });
+      const res = validateCloudAuthSession(makeSession(now, { [key]: 'sec-0001' }), { nowMs: now });
       expect(res.ok).toBe(false);
       if (!res.ok) {
         expect(res.code).toBe('FORBIDDEN_PLAINTEXT_FIELD');
-        expect(res.message).not.toContain('dummy-secret-value');
+        expect(res.message).not.toContain('sec-0001');
       }
     }
 
@@ -460,9 +461,9 @@ describe('EVAL-02 · DeviceTrustRegistration, ROLE_MAX_SCOPES & CloudAuthSession
 describe('EVAL-03 · E2EE plaintext defense (incl. R2 0x00/0xFF hardening) & length-prefixed canonical AAD', () => {
   it('blocks forbidden plaintext/secret keys at top level & nested, and enforces max nesting depth', () => {
     for (const [k, v] of [
-      ['apiKey', 'test-key-placeholder'],
-      ['api_key', 'test-key-placeholder'],
-      ['secret', 'dummy-secret-value'],
+      ['apiKey', 'key-0000'],
+      ['api_key', 'key-0000'],
+      ['secret', 'sec-0001'],
       ['bodyText', 'synthetic-plaintext-body'],
       ['prompt', 'synthetic-prompt-value'],
     ] as const) {
@@ -565,8 +566,8 @@ describe('EVAL-03 · E2EE plaintext defense (incl. R2 0x00/0xFF hardening) & len
     // Pipe injection rejected in strict identifiers
     for (const badOverride of [
       { entityId: 'opp|injected' },
-      { keyId: 'key|injected' },
-      { idempotencyKey: 'idem_012|injected' },
+      { keyId: 'key|0001' },
+      { idempotencyKey: 'idem|0001' },
     ]) {
       expect(validateEncryptedSyncEnvelope(makeEncryptedEnvelope(badOverride)).ok).toBe(false);
     }
@@ -622,6 +623,40 @@ describe('EVAL-04 · Strong AEAD algorithms, canonical base64url, and real AES-2
     );
     expect(xchachaRes.ok).toBe(true);
   });
+
+  it.each(ALLOWED_E2EE_ALGORITHMS)('rejects %s nonce reuse per key in the offline bridge', (algorithm) => {
+    const bridge = new LocalOfflineCloudBridge();
+    const nonce = Buffer.alloc(algorithm === 'AES-256-GCM' ? 12 : 24, 1).toString('base64url');
+    const ciphertext = Buffer.alloc(32, 0xff).toString('base64url');
+    const changedCiphertext = Buffer.alloc(32, 0xfe).toString('base64url');
+    const first = makeEncryptedEnvelope({ algorithm, nonce, ciphertext });
+    const changed = { algorithm, nonce, ciphertext: changedCiphertext, entityVersion: 4, idempotencyKey: 'idem-0002' };
+    const second = makeEncryptedEnvelope(changed);
+    expect(second.aad).not.toBe(first.aad);
+    expect(validateEncryptedSyncEnvelope(second).ok).toBe(true);
+    expect(bridge.pushSyncEnvelope({ ...first, aad: 'AAAA' })).toMatchObject({ ok: false, code: 'AAD_BINDING_MISMATCH' });
+    expect(bridge.pushSyncEnvelope(first)).toMatchObject({ ok: true });
+
+    for (const replay of [first, second]) {
+      const result = bridge.pushSyncEnvelope(replay);
+      expect(result).toMatchObject({ ok: false, code: 'NONCE_REUSE_DETECTED' });
+      expect(JSON.stringify(result)).not.toContain(nonce);
+      expect(JSON.stringify(result)).not.toContain(String(replay.ciphertext));
+    }
+
+    expect(bridge.pushSyncEnvelope(makeEncryptedEnvelope({ ...changed, keyId: 'key-0002' }))).toMatchObject({ ok: true });
+    const freshNonce = Buffer.alloc(algorithm === 'AES-256-GCM' ? 12 : 24, 2).toString('base64url');
+    expect(bridge.pushSyncEnvelope(makeEncryptedEnvelope({ ...changed, nonce: freshNonce }))).toMatchObject({ ok: true });
+  });
+
+  it('rejects new nonce pairs at capacity and retains replay detection', () => {
+    const validate = createNonceTrackingSyncEnvelopeValidator(1);
+    const first = makeEncryptedEnvelope();
+    const next = makeEncryptedEnvelope({ keyId: 'key-0002' });
+    expect(validate(first)).toMatchObject({ ok: true });
+    expect(validate(next)).toMatchObject({ ok: false, code: 'NONCE_TRACKING_CAPACITY_EXCEEDED' });
+    expect(validate(first)).toMatchObject({ ok: false, code: 'NONCE_REUSE_DETECTED' });
+  });
 });
 
 describe('EVAL-05 · C01 Revoke Broadcast (offline Ed25519 + 2D lattice + targetDeviceId) & ServerReconnectEpochProof', () => {
@@ -643,7 +678,7 @@ describe('EVAL-05 · C01 Revoke Broadcast (offline Ed25519 + 2D lattice + target
     expect(evaluateRevokeBroadcast(makeSignedRevokeBroadcast(now, { reasonCode: 'device_unbound_or_lost' }), local, { issuerPublicKey: ISSUER_KEYPAIR.publicKey }).ok).toBe(false);
 
     // Cross-tenant partitionKey & invalid localState
-    expect(evaluateRevokeBroadcast(makeSignedRevokeBroadcast(now, { partitionKey: 'other_tenant:*' }), local, { issuerPublicKey: ISSUER_KEYPAIR.publicKey })).toMatchObject({ ok: false, code: 'INVALID_PARTITION_KEY' });
+    expect(evaluateRevokeBroadcast(makeSignedRevokeBroadcast(now, { partitionKey: 't000:*' }), local, { issuerPublicKey: ISSUER_KEYPAIR.publicKey })).toMatchObject({ ok: false, code: 'INVALID_PARTITION_KEY' });
     expect(evaluateRevokeBroadcast(validBroadcast, { ...local, policyEpoch: Number.NaN }, { issuerPublicKey: ISSUER_KEYPAIR.publicKey })).toMatchObject({ ok: false, code: 'INVALID_LOCAL_STATE' });
     expect(evaluateRevokeBroadcast(validBroadcast, new Map(), { issuerPublicKey: ISSUER_KEYPAIR.publicKey })).toMatchObject({ ok: false, code: 'INVALID_LOCAL_STATE' });
 
@@ -739,7 +774,7 @@ describe('EVAL-05 · C01 Revoke Broadcast (offline Ed25519 + 2D lattice + target
     expect(() =>
       serializeCloudRevokeBroadcastSigningPayload({
         ...(validBroadcast as Omit<CloudRevokeBroadcast, 'signature'>),
-        keyId: 'bad\nkey',
+        keyId: 'key\n0001',
       }),
     ).toThrow(/INVALID_SIGNING_FIELD/);
 
@@ -825,7 +860,7 @@ describe('EVAL-06 · RedactedPushPayload 9-field strict allowlist & zero free-te
       ['body', 'synthetic-plaintext-body'],
       ['bodyText', 'synthetic-plaintext-body'],
       ['preview', 'secret-preview-snippet'],
-      ['apiKey', 'test-key-placeholder'],
+      ['apiKey', 'key-0000'],
     ] as const) {
       const res = validateRedactedPushPayload(makeRedactedPush(now, { [extraKey]: secretVal }));
       expect(res.ok).toBe(false);
@@ -843,6 +878,40 @@ describe('EVAL-06 · RedactedPushPayload 9-field strict allowlist & zero free-te
     expect(validateRedactedPushPayload(makeRedactedPush(now, { badgeCount: 1.5 })).ok).toBe(false);
     expect(validateRedactedPushPayload(makeRedactedPush(now, { badgeCount: -1 })).ok).toBe(false);
     expect(validateRedactedPushPayload(makeRedactedPush(now, { badgeCount: 10000 })).ok).toBe(false);
+  });
+
+  it('rejects credential-shaped push strings and control characters without echoing them', () => {
+    const now = Date.now();
+    const bridge = new LocalOfflineCloudBridge();
+    const credentials = [
+      ['ghp', 'ab12'.repeat(9)].join('_'),
+      ['github', 'pat', 'ab12'.repeat(9)].join('_'),
+      ['sk', 'ab12'.repeat(8)].join('-'),
+      ['sk', 'ant', 'ab12'.repeat(8)].join('-'),
+      ['Bearer', 'ab12'.repeat(8)].join(' '),
+      ['AKIA', 'AB12'.repeat(4)].join(''),
+      ['-----BEGIN', 'PRIVATE', 'KEY-----'].join(' '),
+    ];
+    const controlCharacters = [0, 9, 10, 13, 31, 127].map((code) => `device-abc123${String.fromCharCode(code)}`);
+    for (const field of ['pushId', 'tenantId', 'targetDeviceId', 'eventType', 'sentAt']) {
+      for (const value of [...credentials, ...controlCharacters]) {
+        const input = makeRedactedPush(now, { [field]: value });
+        expect(RedactedPushPayloadSchema.safeParse(input).success).toBe(false);
+        for (const result of [validateRedactedPushPayload(input), bridge.prepareRedactedPush(input)]) {
+          expect(result).toMatchObject({ ok: false, code: 'PUSH_ALLOWLIST_VIOLATION' });
+          expect(JSON.stringify(result)).not.toContain(JSON.stringify(value).slice(1, -1));
+        }
+      }
+    }
+    for (const field of ['spaceId', 'approvalId']) {
+      expect(bridge.prepareRedactedPush(makeRedactedPush(now, { [field]: credentials[0] })))
+        .toMatchObject({ ok: false, code: 'PUSH_ALLOWLIST_VIOLATION' });
+    }
+    for (const targetDeviceId of [DEVICE_ID, 'ios-commute-02', 'device-abc123']) {
+      const input = makeRedactedPush(now, { targetDeviceId });
+      expect(validateRedactedPushPayload(input)).toMatchObject({ ok: true, data: input });
+      expect(bridge.prepareRedactedPush(input)).toMatchObject({ ok: true, data: input });
+    }
   });
 });
 
@@ -901,7 +970,7 @@ describe('EVAL-07 · LocalOfflineCloudBridge zero-network, fail-closed trust roo
       expect(trustedBridge.prepareRedactedPush(makeRedactedPush(now))).toMatchObject({ ok: true, mode: 'local_offline', persistedLocallyOnly: true });
 
       // Still rejects invalid payloads offline
-      expect(trustedBridge.pushSyncEnvelope(makeEncryptedEnvelope({ apiKey: 'test-key-placeholder' }))).toMatchObject({
+      expect(trustedBridge.pushSyncEnvelope(makeEncryptedEnvelope({ apiKey: 'key-0000' }))).toMatchObject({
         ok: false,
         mode: 'local_offline',
         code: 'FORBIDDEN_PLAINTEXT_FIELD',
@@ -990,13 +1059,13 @@ describe('EVAL-08 · Static compile-time guarantees & full public export coverag
     // @ts-expect-error ForbidPlaintextKeys must block bodyText on EncryptedSyncEnvelope
     const _badEnvBody: EncryptedSyncEnvelope = { ...validEnv, bodyText: 'nope' };
     // @ts-expect-error ForbidPlaintextKeys must block apiKey on EncryptedSyncEnvelope
-    const _badEnvKey: EncryptedSyncEnvelope = { ...validEnv, apiKey: 'test-key-placeholder' };
+    const _badEnvKey: EncryptedSyncEnvelope = { ...validEnv, apiKey: 'key-0000' };
     // @ts-expect-error Weak algorithm 'none' must be unrepresentable at compile time
     const _badEnvAlg: EncryptedSyncEnvelope = { ...validEnv, algorithm: 'none' };
     // @ts-expect-error Free-text title must be rejected on RedactedPushPayload
     const _badPushTitle: RedactedPushPayload = { ...validPush, title: 'forbidden' };
     // @ts-expect-error ForbidPlaintextKeys must block bearerToken on CloudAuthSession
-    const _badSessionToken: CloudAuthSession = { ...validSession, bearerToken: 'dummy-secret-value' };
+    const _badSessionToken: CloudAuthSession = { ...validSession, bearerToken: 'sec-0001' };
     // @ts-expect-error derivedLocally must be literal false on ServerReconnectEpochProof
     const _badProofLocal: ServerReconnectEpochProof['derivedLocally'] = true;
     // @ts-expect-error requireScreenClear must be literal true on CloudRevokeBroadcast
