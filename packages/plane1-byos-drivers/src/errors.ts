@@ -55,6 +55,13 @@ export interface ByosDriverErrorOptions {
   cause?: unknown;
 }
 
+function redactDriverDiagnostic(message: string): string {
+  return message
+    .replace(/(\bauthorization["']?\s*[:=][ \t]*)[^\r\n]*/gi, '$1[REDACTED]')
+    .replace(/(\bbearer[ \t]+)[\w.~+/=-]+/gi, '$1[REDACTED]')
+    .replace(/((?<![\w-])[\w-]*(?:api[_-]?key|(?:auth|access|refresh)[_-]?token|passw(?:or)?d|secret|private[_-]?key)["']?[ \t]*[:=][ \t]*)(?:"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|[^\s,;}]+)/gi, '$1[REDACTED]');
+}
+
 export class ByosDriverError extends Error {
   readonly code: ByosDriverErrorCode;
   readonly driverId?: ByosDriverId;
@@ -68,7 +75,7 @@ export class ByosDriverError extends Error {
     message: string,
     options?: ByosDriverErrorOptions,
   ) {
-    super(message, options?.cause !== undefined ? { cause: options.cause } : undefined);
+    super(redactDriverDiagnostic(message), options?.cause !== undefined ? { cause: options.cause } : undefined);
     this.name = 'ByosDriverError';
     this.code = code;
     this.driverId = options?.driverId;

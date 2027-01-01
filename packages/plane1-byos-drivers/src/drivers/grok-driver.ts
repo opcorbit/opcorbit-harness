@@ -360,11 +360,11 @@ export function parseGrokStreamJsonFrame(line: string): ParsedGrokFrame {
   let raw: unknown;
   try {
     raw = JSON.parse(line);
-  } catch (err) {
+  } catch {
     throw new ByosDriverError(
       'ERR_PROTOCOL_MALFORMED_JSON',
-      `Malformed NDJSON line from grok stream-json: ${line.slice(0, 120)}`,
-      { driverId: 'grok', httpStatus: 502, cause: err },
+      'Malformed NDJSON line from grok stream-json',
+      { driverId: 'grok', httpStatus: 502 },
     );
   }
 
@@ -534,6 +534,12 @@ export function parseGrokStreamJsonFrame(line: string): ParsedGrokFrame {
     };
   }
 
+  const modelCandidates = collectModelCandidates(obj);
+  const reportedModel = {
+    reportedModelId: modelCandidates?.[0],
+    reportedModelCandidates: modelCandidates,
+  };
+
   if (type === 'tool_call') {
     const subtype = typeof obj.subtype === 'string' ? obj.subtype : 'started';
     const callId =
@@ -556,6 +562,7 @@ export function parseGrokStreamJsonFrame(line: string): ParsedGrokFrame {
       return {
         kind: 'tool_result',
         sessionId,
+        ...reportedModel,
         callId,
         toolName,
         output: toolObj.result ?? toolObj.output,
@@ -565,6 +572,7 @@ export function parseGrokStreamJsonFrame(line: string): ParsedGrokFrame {
     return {
       kind: 'tool_call',
       sessionId,
+      ...reportedModel,
       callId,
       toolName,
       input: toolObj.arguments ?? toolObj.input,
@@ -575,6 +583,7 @@ export function parseGrokStreamJsonFrame(line: string): ParsedGrokFrame {
     return {
       kind: 'tool_result',
       sessionId,
+      ...reportedModel,
       callId:
         typeof obj.call_id === 'string'
           ? obj.call_id
@@ -595,6 +604,7 @@ export function parseGrokStreamJsonFrame(line: string): ParsedGrokFrame {
       return {
         kind: 'error',
         sessionId,
+        ...reportedModel,
         errorMessage:
           typeof obj.error === 'string'
             ? obj.error
@@ -603,12 +613,10 @@ export function parseGrokStreamJsonFrame(line: string): ParsedGrokFrame {
               : 'grok stream-json returned terminal error result',
       };
     }
-    const modelCandidates = collectModelCandidates(obj);
     return {
       kind: 'result',
       sessionId,
-      reportedModelId: modelCandidates?.[0],
-      reportedModelCandidates: modelCandidates,
+      ...reportedModel,
       finalText: typeof obj.result === 'string' ? obj.result : undefined,
       usage: readGrokUsage(obj.usage),
     };
@@ -622,6 +630,7 @@ export function parseGrokStreamJsonFrame(line: string): ParsedGrokFrame {
     return {
       kind: 'error',
       sessionId,
+      ...reportedModel,
       errorMessage:
         typeof errObj?.message === 'string'
           ? errObj.message
@@ -700,6 +709,7 @@ export class GrokByosDriver implements ByosDriver {
       args: ['--version'],
       timeoutMs: options?.timeoutMs ?? 5_000,
       sourceEnv: options?.sourceEnv,
+      abortSignal: options?.abortSignal,
     });
 
     const versionRaw = probe.available

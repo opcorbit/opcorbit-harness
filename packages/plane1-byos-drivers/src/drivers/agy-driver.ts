@@ -316,11 +316,11 @@ export function parseAgyStreamJsonFrame(line: string): ParsedAgyStreamFrame {
   let raw: unknown;
   try {
     raw = JSON.parse(line);
-  } catch (err) {
+  } catch {
     throw new ByosDriverError(
       'ERR_PROTOCOL_MALFORMED_JSON',
-      `Malformed NDJSON line from agy stream-json: ${line.slice(0, 120)}`,
-      { driverId: 'agy', httpStatus: 502, cause: err },
+      'Malformed NDJSON line from agy stream-json',
+      { driverId: 'agy', httpStatus: 502 },
     );
   }
 
@@ -554,6 +554,7 @@ export class AgyByosDriver implements ByosDriver {
       args: ['--version'],
       timeoutMs: options?.timeoutMs ?? 5_000,
       sourceEnv: options?.sourceEnv,
+      abortSignal: options?.abortSignal,
     });
 
     const versionRaw = probe.available
@@ -1237,11 +1238,11 @@ export class AgyByosDriver implements ByosDriver {
       let msg: unknown;
       try {
         msg = JSON.parse(line);
-      } catch (err) {
+      } catch {
         throw new ByosDriverError(
           'ERR_PROTOCOL_MALFORMED_JSON',
-          `Malformed JSON-RPC line from agy ACP: ${line.slice(0, 120)}`,
-          { driverId: 'agy', httpStatus: 502, cause: err },
+          'Malformed JSON-RPC line from agy ACP',
+          { driverId: 'agy', httpStatus: 502 },
         );
       }
 

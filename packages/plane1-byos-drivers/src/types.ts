@@ -391,6 +391,7 @@ export interface ByosResumeTurnRequest extends ByosTurnRequest {
 }
 
 export interface ProbeCapabilitiesOptions {
+  readonly abortSignal?: AbortSignal;
   readonly timeoutMs?: number;
   readonly sourceEnv?: Readonly<Record<string, string | undefined>>;
 }
