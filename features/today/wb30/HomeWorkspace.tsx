@@ -349,7 +349,24 @@ function Overview({ props }: { props: HomeWorkspaceProps }) {
               )}
             </div>
             <Resource value={activeTasks} retry={props.onRetry && (() => props.onRetry?.('activeTasks'))}>
-              {items => <WorkRows items={items} open={props.onOpenItem} emptyMessage="当前无后台运行中任务" />}
+              {items => items.length === 0 && props.activeTasksLoading ? (
+                <p className={styles.message} role="status">正在同步后台任务状态…</p>
+              ) : items.length === 0 && props.activeTasksError ? (
+                <div className={styles.message}>
+                  <ActionError>{props.activeTasksError}</ActionError>
+                  {props.onRetry && <button className={styles.link} onClick={() => props.onRetry?.('activeTasks')}>重试</button>}
+                </div>
+              ) : (
+                <>
+                  <WorkRows items={items} open={props.onOpenItem} emptyMessage="当前无后台运行中任务" />
+                  {items.length > 0 && props.activeTasksError && (
+                    <div className={styles.split}>
+                      <ActionError>部分任务或状态同步失败，可重试刷新。</ActionError>
+                      {props.onRetry && <button className={styles.link} onClick={() => props.onRetry?.('activeTasks')}>重试</button>}
+                    </div>
+                  )}
+                </>
+              )}
             </Resource>
           </section>
         </div>

@@ -29,6 +29,83 @@ interface HarnessRenderConfig {
   readonly omitDirectory?: boolean;
   readonly theme?: 'light' | 'dark';
   readonly withTopStatusBar?: boolean;
+  readonly runtimeHealth?: 'connected' | 'reconnecting' | 'disconnected';
+  readonly customTitle?: string;
+  readonly httpWorkspaceReads?: boolean;
+  readonly emptyThreads?: boolean;
+  readonly evidenceFactText?: string;
+  readonly omitEvidence?: boolean;
+  readonly failWorkspaceIndex?: 'network' | 'forbidden-403' | 'not-found-404';
+  readonly failBotModelNetwork?: boolean;
+  readonly failRunFast?: boolean;
+  readonly dualRunPartialFail?: boolean;
+  readonly failDecisionSource503?: boolean;
+  readonly decisionVersion?: number;
+  readonly holdGetHome?: boolean;
+  readonly trackRunWithoutLiveTurn?: boolean;
+  readonly completedRunOnEmpty?: boolean;
+}
+
+interface HarnessStats {
+  readonly adapterIndex: number;
+  readonly workspaceIndexCalls: number;
+  readonly revocationEpoch: number;
+  readonly getHomeCalls: number;
+  readonly getRunCalls: number;
+  readonly getDecisionSourceCalls: number;
+  readonly createTurnCalls: number;
+  readonly createConversationCalls: number;
+  readonly createTurnOpIds: readonly string[];
+  readonly createConversationOpIds: readonly string[];
+  readonly createBotCalls: number;
+  readonly createBotPreviewCalls: number;
+  readonly createBookmarkCalls: number;
+  readonly abortedPreviewCalls: number;
+  readonly abortedTrialCalls: number;
+  readonly markDecisionReadCalls: number;
+  readonly retryRuntimeCalls: number;
+  readonly heldHomeCount: number;
+  readonly heldRunCount: number;
+  readonly heldTurnCount: number;
+  readonly heldConvCount: number;
+  readonly heldGetConvCount: number;
+}
+
+interface HarnessFaultPatch {
+  readonly failHome503?: boolean;
+  readonly failHomeNetwork?: boolean;
+  readonly failHomeHttp503NetworkCode?: boolean;
+  readonly failDecisionSource503?: boolean;
+  readonly failRun503?: boolean;
+  readonly failRunNetwork?: boolean;
+  readonly failRunHttp503NetworkCode?: boolean;
+  readonly holdGetHome?: boolean;
+  readonly holdNextGetHomeSnapshot?: boolean;
+  readonly holdNextGetRun?: boolean;
+  readonly holdCreateTurn?: boolean;
+  readonly holdCreateConversation?: boolean;
+  readonly holdNextGetConversation?: boolean;
+  readonly holdBotPreview?: boolean;
+  readonly holdBotTrial?: boolean;
+  readonly failConversationNetwork?: boolean;
+  readonly failReadThread?: boolean;
+  readonly failBotModelNetwork?: boolean;
+  readonly failWorkspaceIndex?: 'network' | 'forbidden-403' | 'not-found-404' | null;
+  readonly retryTransitionMode?: 'none' | 'sync' | 'promise' | 'reconnecting-to-connected' | 'reconnecting-to-connected-async';
+}
+
+interface MacHarnessApi {
+  render: (c: HarnessRenderConfig) => void;
+  setRuntimeHealth: (h: 'connected' | 'reconnecting' | 'disconnected') => void;
+  switchAdapter: (c: HarnessRenderConfig) => void;
+  setFaults: (patch: HarnessFaultPatch, adapterIndex?: number) => void;
+  updateDecisionVersion: (version: number, failDecisionSource503?: boolean) => void;
+  resolveHeldHome: (mode?: 'ok' | 'snapshot' | '503' | 'network' | 'error', adapterIndex?: number) => number;
+  resolveHeldRun: (mode?: 'ok-running' | 'ok-completed' | 'network' | '503', adapterIndex?: number) => number;
+  resolveHeldTurn: (mode?: 'ok' | 'network' | 'throw-network' | 'throw-error', adapterIndex?: number) => number;
+  resolveHeldConversation: (mode?: 'ok' | 'network' | 'throw-network' | 'throw-error', adapterIndex?: number) => number;
+  resolveHeldGetConversation: (mode?: 'ok' | 'network', adapterIndex?: number) => number;
+  getStats: (adapterIndex?: number) => HarnessStats;
 }
 
 const MIME_BY_EXT: Readonly<Record<string, string>> = {
@@ -1416,4 +1493,1506 @@ test('E-T4-04 · 700×640 responsive navigation clears traffic lights without a 
   await page.getByRole('button', { name: '展开本轮详情' }).click();
   await page.setViewportSize({ width: 440, height: 640 });
   expect((await title.boundingBox())!.x).toBe(96);
+});
+
+async function getHarnessStats(page: Page, adapterIndex?: number): Promise<HarnessStats> {
+  return page.evaluate((idx) => {
+    const win = window as unknown as { __wb30MacHarness: MacHarnessApi };
+    return win.__wb30MacHarness.getStats(idx);
+  }, adapterIndex);
+}
+
+test('E-T4-03 (disconnect write-lock matrix): light/dark banner contrast >= 4.5:1, draft preserved, NETWORK_ERROR vs 403/404, S1-01/S1-02/S1-03 & polling pause', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+
+  // 1) Light & dark runtime-health banner contrast >= 4.5:1, copy hygiene, draft preservation & send lock
+  for (const theme of ['light', 'dark'] as const) {
+    await mountWorkbench(page, {
+      chromeVariant: 'desktop',
+      executionChannel: 'byos_internal_self_use',
+      runtimePreset: 'live-status-and-tasks',
+      theme,
+    });
+    const composer = page.getByRole('textbox', { name: '消息' });
+    await composer.fill('重要断线保留草稿');
+    await page.evaluate(() => {
+      (window as unknown as { __wb30MacHarness: MacHarnessApi }).__wb30MacHarness.setRuntimeHealth('disconnected');
+    });
+    const banner = page.getByTestId('runtime-health-banner');
+    await expect(banner).toBeVisible();
+    await expect(banner).toHaveAttribute('data-runtime-health', 'disconnected');
+    const bannerText = await banner.innerText();
+    expect(bannerText).toContain('本地运行时连接已断开，写入操作已暂停，未发送草稿已保留。');
+    expect(inspectUiCopy(bannerText, 'main_card')).toEqual({ ok: true, surface: 'main_card', violations: [] });
+    await expect(composer).toHaveValue('重要断线保留草稿');
+    await expect(page.getByRole('button', { name: '发送' })).toBeDisabled();
+
+    // Computed contrast >= 4.5:1 for both banner text and retry button
+    const colors = await banner.evaluate((el) => {
+      const s = getComputedStyle(el);
+      const btn = el.querySelector('button')!;
+      const bs = getComputedStyle(btn);
+      return {
+        textFg: s.color,
+        textBg: s.backgroundColor,
+        btnFg: bs.color,
+        btnBg: bs.backgroundColor,
+      };
+    });
+    expect(rgbContrastRatio(colors.textFg, colors.textBg)).toBeGreaterThanOrEqual(4.5);
+    expect(rgbContrastRatio(colors.btnFg, colors.btnBg)).toBeGreaterThanOrEqual(4.5);
+    expect((await getHarnessStats(page)).createTurnCalls).toBe(0);
+  }
+
+  // 2) Disconnected pauses 4s run polling (0 polling calls over 4.25s while locked)
+  const beforePollCalls = (await getHarnessStats(page)).getRunCalls;
+  await page.waitForTimeout(4250);
+  expect((await getHarnessStats(page)).getRunCalls).toBe(beforePollCalls);
+
+  // 3) Bugbot #5114535025: getBotModel NETWORK_ERROR trips disconnect write-lock
+  await mountWorkbench(page, {
+    chromeVariant: 'desktop',
+    executionChannel: 'byos_internal_self_use',
+    failBotModelNetwork: true,
+    theme: 'light',
+  });
+  await expect(page.getByTestId('runtime-health-banner')).toBeVisible();
+  await expect(page.getByRole('button', { name: '发送' })).toBeDisabled();
+
+  // 4) Bugbot #5114677713: workspaceIndex 403/404 MUST NOT trip disconnect banner, whereas TypeError network error MUST trip it
+  for (const kind of ['forbidden-403', 'not-found-404'] as const) {
+    await page.goto(baseUrl, { waitUntil: 'domcontentloaded' });
+    await page.evaluate((k) => {
+      (window as unknown as { __wb30MacHarness: MacHarnessApi }).__wb30MacHarness.render({
+        chromeVariant: 'desktop',
+        executionChannel: 'byos_internal_self_use',
+        failWorkspaceIndex: k,
+        theme: 'light',
+      });
+    }, kind);
+    await expect(page.getByRole('alert', { name: /工作区读取失败/ }).first()).toBeVisible();
+    await expect(page.getByTestId('runtime-health-banner')).toHaveCount(0);
+  }
+  await page.goto(baseUrl, { waitUntil: 'domcontentloaded' });
+  await page.evaluate(() => {
+    (window as unknown as { __wb30MacHarness: MacHarnessApi }).__wb30MacHarness.render({
+      chromeVariant: 'desktop',
+      executionChannel: 'byos_internal_self_use',
+      failWorkspaceIndex: 'network',
+      theme: 'light',
+    });
+  });
+  await expect(page.getByTestId('runtime-health-banner')).toBeVisible();
+
+  // 5) Gemini S1-01 (detail NeedsYouDecisionCard hides 标为已读) & Gemini S1-02 (project star/follow/AgendaRows blocked, 0 localStorage writes, 0 NoteEditor on reconnect)
+  await mountWorkbench(page, {
+    chromeVariant: 'desktop',
+    executionChannel: 'byos_internal_self_use',
+    theme: 'light',
+  });
+  // Save a local follow-up first while connected
+  await page.getByRole('navigation', { name: '主导航' }).getByRole('button', { name: '项目' }).click();
+  await expect(page.getByTestId('workspace-project')).toBeVisible();
+  await page.getByRole('button', { name: '跟进', exact: true }).click();
+  await page.getByRole('button', { name: '添加跟进' }).click();
+  const noteDialog = page.locator('dialog.note-editor');
+  await expect(noteDialog).toBeVisible();
+  await noteDialog.getByRole('textbox', { name: '下一步' }).fill('跟进已保存项');
+  await noteDialog.getByRole('button', { name: '保存跟进' }).click();
+  await expect(noteDialog).toHaveCount(0);
+  await expect(page.getByText('跟进已保存项')).toBeVisible();
+
+  // Instrument localStorage.setItem & snapshot storage, then disconnect
+  const beforeStorage = await page.evaluate(() => {
+    const win = window as unknown as { __setItemCalls: number };
+    win.__setItemCalls = 0;
+    const orig = Storage.prototype.setItem;
+    Storage.prototype.setItem = function patchedSetItem(k: string, v: string) {
+      win.__setItemCalls += 1;
+      return orig.call(this, k, v);
+    };
+    return JSON.stringify(localStorage);
+  });
+  await page.evaluate(() => {
+    (window as unknown as { __wb30MacHarness: MacHarnessApi }).__wb30MacHarness.setRuntimeHealth('disconnected');
+  });
+  await expect(page.getByTestId('runtime-health-banner')).toBeVisible();
+  await expect(page.getByRole('button', { name: '添加跟进' })).toBeDisabled();
+
+  // Trigger AgendaRows toggle & edit callbacks via DOM click while disconnected
+  await page.evaluate(() => {
+    document.querySelector<HTMLButtonElement>('.agenda-check')?.click();
+    document.querySelector<HTMLButtonElement>('.agenda-title')?.click();
+  });
+
+  // Switch to 近期工作 -> check star disabled & detail panel decision has 0 标为已读 + 安排跟进 disabled (S1-01 & S1-02)
+  await page.getByRole('button', { name: '近期工作', exact: true }).click();
+  await expect(page.getByTestId('workspace-project').getByRole('button', { name: '收藏' }).first()).toBeDisabled();
+  await page.getByTestId('workspace-project').getByRole('button', { name: /批准首批试用名单/ }).click();
+  const detailPanel = page.locator('.wb30-legacy-panel');
+  await expect(detailPanel).toBeVisible();
+  await expect(detailPanel.getByRole('button', { name: '安排跟进' })).toBeDisabled();
+  await expect(detailPanel.getByRole('button', { name: '标为已读' })).toHaveCount(0);
+  expect((await getHarnessStats(page)).markDecisionReadCalls).toBe(0);
+
+  // Verify 0 localStorage.setItem calls and identical snapshot, and reconnecting opens 0 NoteEditor dialogs
+  const storageCheck = await page.evaluate(() => {
+    const win = window as unknown as { __setItemCalls: number };
+    return { calls: win.__setItemCalls, snapshot: JSON.stringify(localStorage) };
+  });
+  expect(storageCheck.calls).toBe(0);
+  expect(storageCheck.snapshot).toBe(beforeStorage);
+
+  await page.evaluate(() => {
+    (window as unknown as { __wb30MacHarness: MacHarnessApi }).__wb30MacHarness.setRuntimeHealth('connected');
+  });
+  await expect(page.getByTestId('runtime-health-banner')).toHaveCount(0);
+  await expect(page.locator('dialog.note-editor')).toHaveCount(0);
+
+  // 6) Gemini S1-03 + Bugbot #5114677707: disconnected Home -> 对话 opens historical thread read-only (or Bot Directory when empty); connected/Web keeps 新建对话
+  await mountWorkbench(page, {
+    chromeVariant: 'desktop',
+    executionChannel: 'byos_internal_self_use',
+    theme: 'light',
+  });
+  await page.evaluate(() => {
+    (window as unknown as { __wb30MacHarness: MacHarnessApi }).__wb30MacHarness.setRuntimeHealth('disconnected');
+  });
+  await expect(page.getByTestId('runtime-health-banner')).toBeVisible();
+  await page.getByRole('navigation', { name: '主导航' }).getByRole('button', { name: '对话' }).click();
+  await expect(page.getByRole('heading', { name: '首批试用方案' })).toBeVisible();
+  await expect(page.getByRole('button', { name: '发送' })).toBeDisabled();
+  expect((await getHarnessStats(page)).createConversationCalls).toBe(0);
+
+  // Empty threads while disconnected falls back to 我的 Bot directory without creating a conversation
+  await mountWorkbench(page, {
+    chromeVariant: 'desktop',
+    executionChannel: 'byos_internal_self_use',
+    emptyThreads: true,
+    theme: 'light',
+  });
+  await page.evaluate(() => {
+    (window as unknown as { __wb30MacHarness: MacHarnessApi }).__wb30MacHarness.setRuntimeHealth('disconnected');
+  });
+  await expect(page.getByTestId('runtime-health-banner')).toBeVisible();
+  await page.getByRole('navigation', { name: '主导航' }).getByRole('button', { name: '对话' }).click();
+  await expect(page.getByRole('heading', { level: 1, name: '我的 Bot' })).toBeVisible();
+  expect((await getHarnessStats(page)).createConversationCalls).toBe(0);
+
+  // Connected desktop & Web keep exact original 新建对话 behavior (#5114677707)
+  for (const variant of ['desktop', 'web'] as const) {
+    await mountWorkbench(page, {
+      chromeVariant: variant,
+      executionChannel: variant === 'desktop' ? 'byos_internal_self_use' : 'offline-stub',
+      theme: 'light',
+    });
+    await page.getByRole('navigation', { name: '主导航' }).getByRole('button', { name: '对话' }).click();
+    await expect(page.getByRole('heading', { name: '新建对话' })).toBeVisible();
+  }
+});
+
+test('E-T4-03 (G-S1-01 stale getHome, Codex §3.1 host-flap seq guard, Bugbot #5114677718 queued host retry)', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+
+  // 1) G-S1-01: slow pre-disconnect passive getHome arriving after NETWORK_ERROR MUST NOT clear disconnect lock
+  await mountWorkbench(page, {
+    chromeVariant: 'desktop',
+    executionChannel: 'byos_internal_self_use',
+    holdGetHome: true,
+    failBotModelNetwork: true,
+    theme: 'light',
+  });
+  await expect(page.getByTestId('runtime-health-banner')).toBeVisible();
+  await expect.poll(async () => (await getHarnessStats(page)).heldHomeCount).toBeGreaterThanOrEqual(1);
+  // Release slow pre-disconnect getHome with ok -> passive getHome MUST NOT unlock!
+  await page.evaluate(() => {
+    const api = (window as unknown as { __wb30MacHarness: MacHarnessApi }).__wb30MacHarness;
+    api.setFaults({ holdGetHome: false, failBotModelNetwork: false });
+    api.resolveHeldHome('ok');
+  });
+  await expect(page.getByTestId('runtime-health-banner')).toBeVisible();
+  await expect(page.getByRole('button', { name: '发送' })).toBeDisabled();
+  expect((await getHarnessStats(page)).createTurnCalls).toBe(0);
+
+  // 2) Codex §3.1: host disconnected -> connected (hold round-1) -> disconnected -> connected (round-2 returns 503):
+  // releasing round-1 ok MUST NOT unlock while round-2 fails!
+  await mountWorkbench(page, {
+    chromeVariant: 'desktop',
+    executionChannel: 'byos_internal_self_use',
+    theme: 'light',
+  });
+  await page.getByRole('navigation', { name: '主导航' }).getByRole('button', { name: '对话' }).click();
+  await page.getByRole('button', { name: '首批试用方案', exact: true }).click();
+  await expect(page.getByRole('heading', { name: '首批试用方案' })).toBeVisible();
+  await page.getByRole('textbox', { name: '消息' }).fill('验证连续断连门禁');
+
+  await page.evaluate(() => {
+    const api = (window as unknown as { __wb30MacHarness: MacHarnessApi }).__wb30MacHarness;
+    api.setFaults({ holdGetHome: true });
+    api.setRuntimeHealth('disconnected');
+  });
+  await expect(page.getByTestId('runtime-health-banner')).toBeVisible();
+
+  // First reconnect -> round 1 in-flight & held
+  await page.evaluate(() => {
+    (window as unknown as { __wb30MacHarness: MacHarnessApi }).__wb30MacHarness.setRuntimeHealth('connected');
+  });
+  await expect.poll(async () => (await getHarnessStats(page)).heldHomeCount).toBe(1);
+
+  // Second disconnect -> increments networkTripSeqRef, then second reconnect queues round 2 which will fail with 503
+  await page.evaluate(() => {
+    const api = (window as unknown as { __wb30MacHarness: MacHarnessApi }).__wb30MacHarness;
+    api.setRuntimeHealth('disconnected');
+  });
+  await page.evaluate(() => {
+    const api = (window as unknown as { __wb30MacHarness: MacHarnessApi }).__wb30MacHarness;
+    api.setFaults({ holdGetHome: false, failHome503: true });
+    api.setRuntimeHealth('connected');
+  });
+  // Release round-1 ok -> stale seq + queued round-2 fails 503 -> MUST stay locked!
+  await page.evaluate(() => {
+    (window as unknown as { __wb30MacHarness: MacHarnessApi }).__wb30MacHarness.resolveHeldHome('ok');
+  });
+  await expect.poll(async () => (await getHarnessStats(page)).getHomeCalls).toBeGreaterThanOrEqual(3);
+  await expect(page.getByTestId('runtime-health-banner')).toBeVisible();
+  await expect(page.getByRole('button', { name: '发送' })).toBeDisabled();
+  expect((await getHarnessStats(page)).createTurnCalls).toBe(0);
+
+  // Recovering home & clicking 重试连接 now unlocks and allows send
+  await page.evaluate(() => {
+    (window as unknown as { __wb30MacHarness: MacHarnessApi }).__wb30MacHarness.setFaults({ failHome503: false });
+  });
+  await page.getByTestId('runtime-health-banner').getByRole('button', { name: '重试连接' }).click();
+  await expect(page.getByTestId('runtime-health-banner')).toHaveCount(0);
+  await expect(page.getByRole('button', { name: '发送' })).toBeEnabled();
+
+  // 3) Bugbot #5114677718: clicking 重试连接 while auto-readback (invokeHostRetry=false) is in-flight MUST preserve & invoke onRetryRuntime
+  await page.evaluate(() => {
+    const api = (window as unknown as { __wb30MacHarness: MacHarnessApi }).__wb30MacHarness;
+    api.setFaults({ holdGetHome: true });
+    api.setRuntimeHealth('disconnected');
+  });
+  await expect(page.getByTestId('runtime-health-banner')).toBeVisible();
+  const retryBefore = (await getHarnessStats(page)).retryRuntimeCalls;
+  await page.evaluate(() => {
+    (window as unknown as { __wb30MacHarness: MacHarnessApi }).__wb30MacHarness.setRuntimeHealth('connected');
+  });
+  await expect.poll(async () => (await getHarnessStats(page)).heldHomeCount).toBe(1);
+  // Manual click while round-1 is held -> queues host retry
+  await page.getByTestId('runtime-health-banner').getByRole('button', { name: '重试连接' }).click();
+  // Release round-1 & allow queued round-2 to proceed -> MUST call onRetryRuntime!
+  await page.evaluate(() => {
+    const api = (window as unknown as { __wb30MacHarness: MacHarnessApi }).__wb30MacHarness;
+    api.setFaults({ holdGetHome: false });
+    api.resolveHeldHome('ok');
+  });
+  await expect.poll(async () => (await getHarnessStats(page)).retryRuntimeCalls).toBeGreaterThan(retryBefore);
+  await expect(page.getByTestId('runtime-health-banner')).toHaveCount(0);
+});
+
+test('E-T4-03 (keep-mounted adapter switch isolation: NEW S1-01, NEW S1-02, Codex §3.3 stale run & wb30Evidence)', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+
+  // 1) NEW S1-01 (host disconnected -> keep-mounted switchAdapter with holdGetHome: true stays locked until new readback finishes)
+  await mountWorkbench(page, {
+    chromeVariant: 'desktop',
+    executionChannel: 'byos_internal_self_use',
+    theme: 'light',
+  });
+  await page.getByRole('navigation', { name: '主导航' }).getByRole('button', { name: '对话' }).click();
+  await page.getByRole('button', { name: '首批试用方案', exact: true }).click();
+  await expect(page.getByRole('heading', { name: '首批试用方案' })).toBeVisible();
+  await page.getByRole('textbox', { name: '消息' }).fill('跨适配器未核验草稿');
+  await page.evaluate(() => {
+    (window as unknown as { __wb30MacHarness: MacHarnessApi }).__wb30MacHarness.setRuntimeHealth('disconnected');
+  });
+  await expect(page.getByTestId('runtime-health-banner')).toBeVisible();
+
+  await page.evaluate(() => {
+    (window as unknown as { __wb30MacHarness: MacHarnessApi }).__wb30MacHarness.switchAdapter({
+      chromeVariant: 'desktop',
+      executionChannel: 'byos_internal_self_use',
+      runtimeHealth: 'connected',
+      customTitle: '新适配器会话',
+      holdGetHome: true,
+      theme: 'light',
+    });
+  });
+  await expect(page.getByRole('heading', { name: '新适配器会话' })).toBeVisible();
+  await expect.poll(async () => (await getHarnessStats(page, 1)).heldHomeCount).toBe(1);
+  // Before resolveHeldHome(): banner STILL visible, send STILL disabled, createTurnCalls === 0!
+  await expect(page.getByTestId('runtime-health-banner')).toBeVisible();
+  await expect(page.getByRole('button', { name: '发送' })).toBeDisabled();
+  expect((await getHarnessStats(page, 1)).createTurnCalls).toBe(0);
+
+  // Release new adapter's getHome -> unlocks and sends cleanly
+  await page.evaluate(() => {
+    const api = (window as unknown as { __wb30MacHarness: MacHarnessApi }).__wb30MacHarness;
+    api.setFaults({ holdGetHome: false }, 1);
+    api.resolveHeldHome('ok', 1);
+  });
+  await expect(page.getByTestId('runtime-health-banner')).toHaveCount(0);
+  await expect(page.getByRole('button', { name: '发送' })).toBeEnabled();
+  await page.getByRole('button', { name: '发送' }).click();
+  await expect.poll(async () => (await getHarnessStats(page, 1)).createTurnCalls).toBe(1);
+
+  // 1b) NEW S1-01 variant 2: A trips via NETWORK_ERROR while host stays connected -> switchAdapter to B with holdGetHome: true stays locked until B's readback succeeds
+  await mountWorkbench(page, {
+    chromeVariant: 'desktop',
+    executionChannel: 'byos_internal_self_use',
+    failBotModelNetwork: true,
+    theme: 'light',
+  });
+  await expect(page.getByTestId('runtime-health-banner')).toBeVisible();
+  await page.evaluate(() => {
+    (window as unknown as { __wb30MacHarness: MacHarnessApi }).__wb30MacHarness.switchAdapter({
+      chromeVariant: 'desktop',
+      executionChannel: 'byos_internal_self_use',
+      runtimeHealth: 'connected',
+      customTitle: '断网切换会话',
+      holdGetHome: true,
+      theme: 'light',
+    });
+  });
+  await expect.poll(async () => (await getHarnessStats(page, 1)).heldHomeCount).toBe(1);
+  await expect(page.getByTestId('runtime-health-banner')).toBeVisible();
+  await expect(page.getByRole('button', { name: '发送' })).toBeDisabled();
+  expect((await getHarnessStats(page, 1)).createTurnCalls).toBe(0);
+  await page.evaluate(() => {
+    const api = (window as unknown as { __wb30MacHarness: MacHarnessApi }).__wb30MacHarness;
+    api.setFaults({ holdGetHome: false }, 1);
+    api.resolveHeldHome('ok', 1);
+  });
+  await expect(page.getByTestId('runtime-health-banner')).toHaveCount(0);
+
+  // 2) NEW S1-02 (stale adapter A onRefreshRun NETWORK_ERROR MUST NOT lock healthy B; positive control on current B DOES lock)
+  await mountWorkbench(page, {
+    chromeVariant: 'desktop',
+    executionChannel: 'byos_internal_self_use',
+    runtimePreset: 'live-status-and-tasks',
+    theme: 'light',
+  });
+  await page.getByRole('navigation', { name: '主导航' }).getByRole('button', { name: '对话' }).click();
+  await page.getByRole('button', { name: '首批试用方案', exact: true }).click();
+  await page.locator('article[data-role="assistant"]').first().getByRole('button', { name: '执行记录' }).click();
+  const drawer = page.locator('.wb30-drawer');
+  await expect(drawer.getByRole('button', { name: '停止本轮' })).toBeVisible();
+  await drawer.getByRole('button', { name: '停止本轮' }).click();
+  await expect(drawer.getByRole('button', { name: '重新读取本轮' })).toBeVisible();
+  await page.evaluate(() => {
+    (window as unknown as { __wb30MacHarness: MacHarnessApi }).__wb30MacHarness.setFaults({ holdNextGetRun: true }, 0);
+  });
+  await drawer.getByRole('button', { name: '重新读取本轮' }).click();
+  await expect.poll(async () => (await getHarnessStats(page, 0)).heldRunCount).toBe(1);
+  await drawer.getByRole('button', { name: '关闭本轮详情' }).click();
+  await page.getByRole('navigation', { name: '主导航' }).getByRole('button', { name: '首页', exact: true }).click();
+
+  // Keep-mounted switch to healthy adapter B
+  await page.evaluate(() => {
+    (window as unknown as { __wb30MacHarness: MacHarnessApi }).__wb30MacHarness.switchAdapter({
+      chromeVariant: 'desktop',
+      executionChannel: 'byos_internal_self_use',
+      runtimePreset: 'empty-tasks',
+      completedRunOnEmpty: true,
+      customTitle: '乙会话',
+      theme: 'light',
+    });
+  });
+  await expect(page.getByTestId('home-active-tasks')).toContainText('当前无后台运行中任务');
+  await page.getByRole('navigation', { name: '主导航' }).getByRole('button', { name: '对话' }).click();
+  await page.getByRole('button', { name: '乙会话', exact: true }).click();
+  await expect(page.getByRole('heading', { name: '乙会话' })).toBeVisible();
+  await page.getByRole('textbox', { name: '消息' }).fill('健康新工作区草稿');
+  await expect(page.getByRole('button', { name: '发送' })).toBeEnabled();
+
+  // Release stale adapter A's held onRefreshRun with NETWORK_ERROR -> B MUST stay unlocked!
+  await page.evaluate(() => {
+    (window as unknown as { __wb30MacHarness: MacHarnessApi }).__wb30MacHarness.resolveHeldRun('network', 0);
+  });
+  await page.waitForTimeout(150);
+  await expect(page.getByTestId('runtime-health-banner')).toHaveCount(0);
+  await expect(page.getByRole('button', { name: '发送' })).toBeEnabled();
+
+  // Positive control: current adapter's own onRefreshRun returning NETWORK_ERROR MUST lock writes
+  await mountWorkbench(page, {
+    chromeVariant: 'desktop',
+    executionChannel: 'byos_internal_self_use',
+    runtimePreset: 'live-status-and-tasks',
+    theme: 'light',
+  });
+  await page.getByRole('navigation', { name: '主导航' }).getByRole('button', { name: '对话' }).click();
+  await page.getByRole('button', { name: '首批试用方案', exact: true }).click();
+  await page.getByRole('textbox', { name: '消息' }).fill('正向对照草稿');
+  await expect(page.getByRole('button', { name: '发送' })).toBeEnabled();
+  await page.locator('article[data-role="assistant"]').first().getByRole('button', { name: '执行记录' }).click();
+  await drawer.getByRole('button', { name: '停止本轮' }).click();
+  await expect(drawer.getByRole('button', { name: '重新读取本轮' })).toBeVisible();
+  await page.evaluate(() => {
+    (window as unknown as { __wb30MacHarness: MacHarnessApi }).__wb30MacHarness.setFaults({ failRunNetwork: true }, 0);
+  });
+  await drawer.getByRole('button', { name: '重新读取本轮' }).click();
+  await expect(page.getByTestId('runtime-health-banner')).toBeVisible();
+  await expect(page.getByRole('button', { name: '发送' })).toBeDisabled();
+  await expect(page.getByRole('textbox', { name: '消息' })).toHaveValue('正向对照草稿');
+
+  // 3) Codex §3.3: stale adapter A onRefreshRun returning ok-running MUST NOT pollute B's activeTasks, AND A's wb30Evidence MUST NOT leak to B
+  await mountWorkbench(page, {
+    chromeVariant: 'desktop',
+    executionChannel: 'byos_internal_self_use',
+    runtimePreset: 'live-status-and-tasks',
+    evidenceFactText: 'A专属测试依据文字-9876',
+    theme: 'light',
+  });
+  await page.getByRole('navigation', { name: '主导航' }).getByRole('button', { name: '对话' }).click();
+  await page.getByRole('button', { name: '首批试用方案', exact: true }).click();
+  await page.locator('article[data-role="assistant"]').first().getByRole('button', { name: /1\s*处依据/ }).click();
+  await expect(drawer).toContainText('A专属测试依据文字-9876');
+  await drawer.getByRole('tab', { name: '执行记录' }).click();
+  await drawer.getByRole('button', { name: '停止本轮' }).click();
+  await page.evaluate(() => {
+    (window as unknown as { __wb30MacHarness: MacHarnessApi }).__wb30MacHarness.setFaults({ holdNextGetRun: true }, 0);
+  });
+  await drawer.getByRole('button', { name: '重新读取本轮' }).click();
+  await expect.poll(async () => (await getHarnessStats(page, 0)).heldRunCount).toBe(1);
+  await drawer.getByRole('button', { name: '关闭本轮详情' }).click();
+  await page.getByRole('navigation', { name: '主导航' }).getByRole('button', { name: '首页', exact: true }).click();
+
+  await page.evaluate(() => {
+    (window as unknown as { __wb30MacHarness: MacHarnessApi }).__wb30MacHarness.switchAdapter({
+      chromeVariant: 'desktop',
+      executionChannel: 'byos_internal_self_use',
+      runtimePreset: 'empty-tasks',
+      completedRunOnEmpty: true,
+      omitEvidence: true,
+      customTitle: '乙会话',
+      theme: 'light',
+    });
+  });
+  await expect.poll(async () => (await getHarnessStats(page, 1)).getRunCalls).toBe(1);
+  await expect(page.getByTestId('home-active-tasks')).toContainText('当前无后台运行中任务');
+
+  // Release stale adapter A's running response -> B stays empty with getRunCalls === 1!
+  await page.evaluate(() => {
+    (window as unknown as { __wb30MacHarness: MacHarnessApi }).__wb30MacHarness.resolveHeldRun('ok-running', 0);
+  });
+  await page.waitForTimeout(150);
+  expect((await getHarnessStats(page, 1)).getRunCalls).toBe(1);
+  await expect(page.getByTestId('home-active-tasks')).toContainText('当前无后台运行中任务');
+  await expect(page.getByTestId('home-active-tasks')).not.toContainText('乙会话');
+
+  // Open B's conversation -> 回答依据 MUST NOT leak A's exclusive evidence text
+  await page.getByRole('navigation', { name: '主导航' }).getByRole('button', { name: '对话' }).click();
+  await page.getByRole('button', { name: '乙会话', exact: true }).click();
+  await page.locator('article[data-role="assistant"]').first().getByRole('button', { name: /1\s*处依据|本轮详情/ }).click();
+  await expect(drawer).not.toContainText('A专属测试依据文字-9876');
+});
+
+test('E-T4-03 (reactive activeTasksLoading/Error, Codex §3.2 versioned decision error & Bugbot #5114801229 Cmd+K Tab+Arrow)', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+
+  // 1) NEW-R2-01: 0ms microtask fast-failing getRun exits syncing state in <= 500ms, shows error & retry, and never loops
+  const t0 = Date.now();
+  await mountWorkbench(page, {
+    chromeVariant: 'desktop',
+    executionChannel: 'byos_internal_self_use',
+    failRunFast: true,
+    trackRunWithoutLiveTurn: true,
+    theme: 'light',
+  });
+  const tasksSection = page.getByTestId('home-active-tasks');
+  await expect(tasksSection).toContainText('后台任务状态同步失败，请重试。', { timeout: 500 });
+  expect(Date.now() - t0).toBeLessThanOrEqual(5000);
+  await expect(tasksSection).not.toContainText('正在同步后台任务状态…');
+  await expect(tasksSection.getByRole('button', { name: '重试' })).toBeVisible();
+  expect(inspectUiCopy(await tasksSection.innerText(), 'main_card')).toEqual({ ok: true, surface: 'main_card', violations: [] });
+  const fastFailRunCount = (await getHarnessStats(page)).getRunCalls;
+  await page.waitForTimeout(400);
+  expect((await getHarnessStats(page)).getRunCalls).toBe(fastFailRunCount);
+
+  // 2) G-S1-02: dual-run partial failure (run-trial-1 running + run-dec-b fails 503) displays running task + compact partial error + Retry
+  await mountWorkbench(page, {
+    chromeVariant: 'desktop',
+    executionChannel: 'byos_internal_self_use',
+    runtimePreset: 'live-status-and-tasks',
+    dualRunPartialFail: true,
+    failRunFast: true,
+    theme: 'light',
+  });
+  await page.getByRole('navigation', { name: '主导航' }).getByRole('button', { name: '对话' }).click();
+  await page.getByRole('button', { name: '定价复核讨论', exact: true }).click();
+  await expect(page.getByRole('heading', { name: '定价复核讨论' })).toBeVisible();
+  await page.getByRole('navigation', { name: '主导航' }).getByRole('button', { name: '首页', exact: true }).click();
+  await expect(tasksSection).toContainText('首批试用方案');
+  await expect(tasksSection).toContainText('部分任务或状态同步失败，可重试刷新。');
+  await expect(tasksSection.getByRole('button', { name: '重试' })).toBeVisible();
+  expect(inspectUiCopy(await tasksSection.innerText(), 'main_card')).toEqual({ ok: true, surface: 'main_card', violations: [] });
+
+  // 3) G-S1-03: standalone getDecisionSource 503 failure shows retry & clicking Retry recovers needs_decision indicator
+  await mountWorkbench(page, {
+    chromeVariant: 'desktop',
+    executionChannel: 'byos_internal_self_use',
+    runtimePreset: 'live-status-and-tasks',
+    failDecisionSource503: true,
+    theme: 'light',
+  });
+  await expect(tasksSection).toContainText('部分任务或状态同步失败，可重试刷新。');
+  await expect(tasksSection.getByRole('button', { name: '重试' })).toBeVisible();
+  await page.evaluate(() => {
+    (window as unknown as { __wb30MacHarness: MacHarnessApi }).__wb30MacHarness.setFaults({ failDecisionSource503: false });
+  });
+  await tasksSection.getByRole('button', { name: '重试' }).click();
+  await expect(tasksSection).not.toContainText('部分任务或状态同步失败，可重试刷新。');
+  await page.getByRole('navigation', { name: '主导航' }).getByRole('button', { name: '对话' }).click();
+  const chatNav = page.getByRole('navigation', { name: '对话导航' });
+  await expect(chatNav.getByRole('button', { name: '定价复核讨论', exact: true }).locator('[data-run-indicator="needs_decision"]')).toBeVisible();
+
+  // 4) Codex §3.2: dec-1 v1 cached -> upgraded to v2 where v2 getDecisionSource returns 503 MUST NOT be masked by v1 cache
+  await page.getByRole('navigation', { name: '主导航' }).getByRole('button', { name: '首页', exact: true }).click();
+  await page.evaluate(() => {
+    const api = (window as unknown as { __wb30MacHarness: MacHarnessApi }).__wb30MacHarness;
+    api.updateDecisionVersion(2, true);
+    api.setRuntimeHealth('disconnected');
+  });
+  await expect(page.getByTestId('runtime-health-banner')).toBeVisible();
+  await page.evaluate(() => {
+    (window as unknown as { __wb30MacHarness: MacHarnessApi }).__wb30MacHarness.setRuntimeHealth('connected');
+  });
+  await expect(page.getByTestId('runtime-health-banner')).toHaveCount(0);
+  await expect(tasksSection).toContainText('首批试用方案');
+  await expect(tasksSection).toContainText('部分任务或状态同步失败，可重试刷新。');
+  await expect(tasksSection.getByRole('button', { name: '重试' })).toBeVisible();
+  // Recover v2 decision source & click Retry -> error disappears and needs_decision indicator returns
+  await page.evaluate(() => {
+    (window as unknown as { __wb30MacHarness: MacHarnessApi }).__wb30MacHarness.setFaults({ failDecisionSource503: false });
+  });
+  await tasksSection.getByRole('button', { name: '重试' }).click();
+  await expect(tasksSection).not.toContainText('部分任务或状态同步失败，可重试刷新。');
+  await page.getByRole('navigation', { name: '主导航' }).getByRole('button', { name: '对话' }).click();
+  await expect(chatNav.getByRole('button', { name: '定价复核讨论', exact: true }).locator('[data-run-indicator="needs_decision"]')).toBeVisible();
+
+  // 5) Bugbot #5114801229: Cmd+K Tab onto result option button -> ArrowDown -> Enter stays 100% synced with highlighted option
+  await page.getByRole('navigation', { name: '主导航' }).getByRole('button', { name: '首页', exact: true }).click();
+  await page.keyboard.press('Meta+k');
+  const switcher = page.getByTestId('wb30-quick-switcher');
+  await expect(switcher).toBeVisible();
+  const opt0 = switcher.locator('#wb30-cmdk-opt-0');
+  await opt0.focus();
+  await expect(opt0).toBeFocused();
+  await expect(opt0).toHaveAttribute('aria-selected', 'true');
+  await page.keyboard.press('ArrowDown');
+  await expect(switcher.locator('#wb30-cmdk-opt-1')).toHaveAttribute('aria-selected', 'true');
+  await page.keyboard.press('Enter');
+  await expect(switcher).toHaveCount(0);
+  await expect(page.getByRole('heading', { name: '定价复核讨论' })).toBeVisible();
+});
+
+test('E-T4-03 R2 (Codex S1-01 + Bugbot #5115020491: cross-epoch & thrown writes stay unconfirmed/confirmed with 0 duplicate operationId)', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+
+  // 1A) Existing conversation createTurn held on A -> switch to healthy B -> release A with network error:
+  // MUST keep unconfirmed + 检查对话记录 (never rejected/cancelled), 0 lock on B, 0 second operationId!
+  await mountWorkbench(page, {
+    chromeVariant: 'desktop',
+    executionChannel: 'byos_internal_self_use',
+    theme: 'light',
+  });
+  await page.getByRole('navigation', { name: '主导航' }).getByRole('button', { name: '对话' }).click();
+  await page.getByRole('button', { name: '首批试用方案', exact: true }).click();
+  await expect(page.getByRole('heading', { name: '首批试用方案' })).toBeVisible();
+  await page.evaluate(() => {
+    (window as unknown as { __wb30MacHarness: MacHarnessApi }).__wb30MacHarness.setFaults({ holdCreateTurn: true }, 0);
+  });
+  await page.getByRole('textbox', { name: '消息' }).fill('不可重发续聊草稿');
+  await page.getByRole('button', { name: '发送' }).click();
+  await expect.poll(async () => (await getHarnessStats(page, 0)).heldTurnCount).toBe(1);
+
+  await page.evaluate(() => {
+    (window as unknown as { __wb30MacHarness: MacHarnessApi }).__wb30MacHarness.switchAdapter({
+      chromeVariant: 'desktop',
+      executionChannel: 'byos_internal_self_use',
+      runtimeHealth: 'connected',
+      theme: 'light',
+    });
+  });
+  await expect.poll(async () => (await getHarnessStats(page, 1)).getHomeCalls).toBeGreaterThanOrEqual(1);
+  await page.evaluate(() => {
+    (window as unknown as { __wb30MacHarness: MacHarnessApi }).__wb30MacHarness.resolveHeldTurn('network', 0);
+  });
+  await expect(page.getByTestId('runtime-health-banner')).toHaveCount(0);
+  await expect(page.getByRole('button', { name: '检查对话记录' })).toBeVisible();
+  await expect(page.getByText('操作已取消')).toHaveCount(0);
+  await expect(page.getByRole('button', { name: '发送' })).toBeDisabled();
+  await page.getByRole('textbox', { name: '消息' }).press('Enter');
+  const turnStatsA = await getHarnessStats(page, 0);
+  const turnStatsB = await getHarnessStats(page, 1);
+  expect(turnStatsA.createTurnCalls + turnStatsB.createTurnCalls).toBe(1);
+  expect(new Set([...turnStatsA.createTurnOpIds, ...turnStatsB.createTurnOpIds]).size).toBe(1);
+
+  // 1B) New conversation createConversation held on A -> switch to healthy B -> release A with network error
+  await mountWorkbench(page, {
+    chromeVariant: 'desktop',
+    executionChannel: 'byos_internal_self_use',
+    theme: 'light',
+  });
+  await page.getByRole('navigation', { name: '主导航' }).getByRole('button', { name: '对话' }).click();
+  await expect(page.getByRole('heading', { name: '新建对话' })).toBeVisible();
+  await page.evaluate(() => {
+    (window as unknown as { __wb30MacHarness: MacHarnessApi }).__wb30MacHarness.setFaults({ holdCreateConversation: true }, 0);
+  });
+  await page.getByRole('textbox', { name: '消息' }).fill('不可重发新会话草稿');
+  await page.getByRole('button', { name: '发送' }).click();
+  await expect.poll(async () => (await getHarnessStats(page, 0)).heldConvCount).toBe(1);
+
+  await page.evaluate(() => {
+    (window as unknown as { __wb30MacHarness: MacHarnessApi }).__wb30MacHarness.switchAdapter({
+      chromeVariant: 'desktop',
+      executionChannel: 'byos_internal_self_use',
+      runtimeHealth: 'connected',
+      theme: 'light',
+    });
+  });
+  await expect.poll(async () => (await getHarnessStats(page, 1)).getHomeCalls).toBeGreaterThanOrEqual(1);
+  await page.evaluate(() => {
+    (window as unknown as { __wb30MacHarness: MacHarnessApi }).__wb30MacHarness.resolveHeldConversation('network', 0);
+  });
+  await expect(page.getByTestId('runtime-health-banner')).toHaveCount(0);
+  await expect(page.getByRole('button', { name: '检查对话记录' })).toBeVisible();
+  await expect(page.getByText('操作已取消')).toHaveCount(0);
+  await expect(page.getByRole('button', { name: '发送' })).toBeDisabled();
+  const convStatsA = await getHarnessStats(page, 0);
+  const convStatsB = await getHarnessStats(page, 1);
+  expect(convStatsA.createConversationCalls + convStatsB.createConversationCalls).toBe(1);
+  expect(new Set([...convStatsA.createConversationOpIds, ...convStatsB.createConversationOpIds]).size).toBe(1);
+
+  // 1C) Bugbot #5115020491: same-adapter thrown non-network Error & thrown TypeError BOTH stay unconfirmed (never rejected)
+  await mountWorkbench(page, {
+    chromeVariant: 'desktop',
+    executionChannel: 'byos_internal_self_use',
+    theme: 'light',
+  });
+  await page.getByRole('navigation', { name: '主导航' }).getByRole('button', { name: '对话' }).click();
+  await page.getByRole('button', { name: '首批试用方案', exact: true }).click();
+  await page.evaluate(() => {
+    (window as unknown as { __wb30MacHarness: MacHarnessApi }).__wb30MacHarness.setFaults({ holdCreateTurn: true }, 0);
+  });
+  await page.getByRole('textbox', { name: '消息' }).fill('抛错待核对草稿');
+  await page.getByRole('button', { name: '发送' }).click();
+  await expect.poll(async () => (await getHarnessStats(page, 0)).heldTurnCount).toBe(1);
+  await page.evaluate(() => {
+    (window as unknown as { __wb30MacHarness: MacHarnessApi }).__wb30MacHarness.resolveHeldTurn('throw-error', 0);
+  });
+  await expect(page.getByTestId('runtime-health-banner')).toHaveCount(0);
+  await expect(page.getByRole('button', { name: '检查对话记录' })).toBeVisible();
+  await expect(page.getByText('操作已取消')).toHaveCount(0);
+  await expect(page.getByRole('button', { name: '发送' })).toBeDisabled();
+
+  // Thrown TypeError trips disconnect banner AND stays unconfirmed even after reconnect
+  await mountWorkbench(page, {
+    chromeVariant: 'desktop',
+    executionChannel: 'byos_internal_self_use',
+    theme: 'light',
+  });
+  await page.getByRole('navigation', { name: '主导航' }).getByRole('button', { name: '对话' }).click();
+  await page.getByRole('button', { name: '首批试用方案', exact: true }).click();
+  await page.evaluate(() => {
+    (window as unknown as { __wb30MacHarness: MacHarnessApi }).__wb30MacHarness.setFaults({ holdCreateTurn: true }, 0);
+  });
+  await page.getByRole('textbox', { name: '消息' }).fill('断网抛错待核对草稿');
+  await page.getByRole('button', { name: '发送' }).click();
+  await expect.poll(async () => (await getHarnessStats(page, 0)).heldTurnCount).toBe(1);
+  await page.evaluate(() => {
+    (window as unknown as { __wb30MacHarness: MacHarnessApi }).__wb30MacHarness.resolveHeldTurn('throw-network', 0);
+  });
+  await expect(page.getByTestId('runtime-health-banner')).toBeVisible();
+  await expect(page.getByRole('button', { name: '检查对话记录' })).toBeVisible();
+  await page.getByTestId('runtime-health-banner').getByRole('button', { name: '重试连接' }).click();
+  await expect(page.getByTestId('runtime-health-banner')).toHaveCount(0);
+  await expect(page.getByRole('button', { name: '检查对话记录' })).toBeVisible();
+  await expect(page.getByRole('button', { name: '发送' })).toBeDisabled();
+
+  // 1D) Bugbot #5115228277 (createTurn & createConversation, unedited + edited cross-epoch confirmed):
+  // 1D-1) createTurn ok:true with cross-epoch held getConversation readback, unedited -> clears committed draft, 0 resend!
+  await mountWorkbench(page, {
+    chromeVariant: 'desktop',
+    executionChannel: 'byos_internal_self_use',
+    theme: 'light',
+  });
+  await page.getByRole('navigation', { name: '主导航' }).getByRole('button', { name: '对话' }).click();
+  await page.getByRole('button', { name: '首批试用方案', exact: true }).click();
+  await expect(page.getByRole('heading', { name: '首批试用方案' })).toBeVisible();
+  await page.evaluate(() => {
+    (window as unknown as { __wb30MacHarness: MacHarnessApi }).__wb30MacHarness.setFaults({ holdNextGetConversation: true }, 0);
+  });
+  await page.getByRole('textbox', { name: '消息' }).fill('已受理仅回读跨代草稿');
+  await page.getByRole('button', { name: '发送' }).click();
+  await expect.poll(async () => (await getHarnessStats(page, 0)).heldGetConvCount).toBe(1);
+
+  await page.evaluate(() => {
+    (window as unknown as { __wb30MacHarness: MacHarnessApi }).__wb30MacHarness.switchAdapter({
+      chromeVariant: 'desktop',
+      executionChannel: 'byos_internal_self_use',
+      runtimeHealth: 'connected',
+      theme: 'light',
+    });
+  });
+  await expect.poll(async () => (await getHarnessStats(page, 1)).getHomeCalls).toBeGreaterThanOrEqual(1);
+  await page.evaluate(() => {
+    (window as unknown as { __wb30MacHarness: MacHarnessApi }).__wb30MacHarness.resolveHeldGetConversation('ok', 0);
+  });
+  await expect(page.getByTestId('runtime-health-banner')).toHaveCount(0);
+  await expect(page.getByText('操作已取消')).toHaveCount(0);
+  await expect(page.getByRole('textbox', { name: '消息' })).toHaveValue('');
+  await expect(page.getByRole('button', { name: '发送' })).toBeDisabled();
+  const committedA = await getHarnessStats(page, 0);
+  const committedB = await getHarnessStats(page, 1);
+  expect(committedA.createTurnCalls + committedB.createTurnCalls).toBe(1);
+  expect(new Set([...committedA.createTurnOpIds, ...committedB.createTurnOpIds]).size).toBe(1);
+
+  // 1D-2) createTurn cross-epoch ok:true when user EDITED draft in B -> MUST preserve B edit & allow send!
+  await mountWorkbench(page, {
+    chromeVariant: 'desktop',
+    executionChannel: 'byos_internal_self_use',
+    theme: 'light',
+  });
+  await page.getByRole('navigation', { name: '主导航' }).getByRole('button', { name: '对话' }).click();
+  await page.getByRole('button', { name: '首批试用方案', exact: true }).click();
+  await page.evaluate(() => {
+    (window as unknown as { __wb30MacHarness: MacHarnessApi }).__wb30MacHarness.setFaults({ holdCreateTurn: true }, 0);
+  });
+  await page.getByRole('textbox', { name: '消息' }).fill('A 原始续聊草稿');
+  await page.getByRole('button', { name: '发送' }).click();
+  await expect.poll(async () => (await getHarnessStats(page, 0)).heldTurnCount).toBe(1);
+  await page.evaluate(() => {
+    (window as unknown as { __wb30MacHarness: MacHarnessApi }).__wb30MacHarness.switchAdapter({
+      chromeVariant: 'desktop',
+      executionChannel: 'byos_internal_self_use',
+      runtimeHealth: 'connected',
+      theme: 'light',
+    });
+  });
+  await expect.poll(async () => (await getHarnessStats(page, 1)).getHomeCalls).toBeGreaterThanOrEqual(1);
+  await page.getByRole('textbox', { name: '消息' }).fill('B 编辑后的新续聊');
+  await page.evaluate(() => {
+    (window as unknown as { __wb30MacHarness: MacHarnessApi }).__wb30MacHarness.resolveHeldTurn('ok', 0);
+  });
+  await expect(page.getByRole('textbox', { name: '消息' })).toHaveValue('B 编辑后的新续聊');
+  await expect(page.getByRole('button', { name: '发送' })).toBeEnabled();
+  await page.getByRole('button', { name: '发送' }).click();
+  await expect.poll(async () => (await getHarnessStats(page, 1)).createTurnCalls).toBe(1);
+
+  // 1D-3) createConversation cross-epoch ok:true, unedited -> clears committed draft so destination/revision change never resends!
+  await mountWorkbench(page, {
+    chromeVariant: 'desktop',
+    executionChannel: 'byos_internal_self_use',
+    theme: 'light',
+  });
+  await page.getByRole('navigation', { name: '主导航' }).getByRole('button', { name: '对话' }).click();
+  await expect(page.getByRole('heading', { name: '新建对话' })).toBeVisible();
+  await page.evaluate(() => {
+    (window as unknown as { __wb30MacHarness: MacHarnessApi }).__wb30MacHarness.setFaults({ holdCreateConversation: true }, 0);
+  });
+  await page.getByRole('textbox', { name: '消息' }).fill('A 新会话待清空草稿');
+  await page.getByRole('button', { name: '发送' }).click();
+  await expect.poll(async () => (await getHarnessStats(page, 0)).heldConvCount).toBe(1);
+  await page.evaluate(() => {
+    (window as unknown as { __wb30MacHarness: MacHarnessApi }).__wb30MacHarness.switchAdapter({
+      chromeVariant: 'desktop',
+      executionChannel: 'byos_internal_self_use',
+      runtimeHealth: 'connected',
+      theme: 'light',
+    });
+  });
+  await expect.poll(async () => (await getHarnessStats(page, 1)).getHomeCalls).toBeGreaterThanOrEqual(1);
+  await page.evaluate(() => {
+    (window as unknown as { __wb30MacHarness: MacHarnessApi }).__wb30MacHarness.resolveHeldConversation('ok', 0);
+  });
+  await expect(page.getByRole('textbox', { name: '消息' })).toHaveValue('');
+  await expect(page.getByRole('button', { name: '发送' })).toBeDisabled();
+  const newConvA = await getHarnessStats(page, 0);
+  const newConvB = await getHarnessStats(page, 1);
+  expect(newConvA.createConversationCalls + newConvB.createConversationCalls).toBe(1);
+
+  // 1D-4) createConversation cross-epoch ok:true, EDITED in B -> preserves B edit & allows send!
+  await mountWorkbench(page, {
+    chromeVariant: 'desktop',
+    executionChannel: 'byos_internal_self_use',
+    theme: 'light',
+  });
+  await page.getByRole('navigation', { name: '主导航' }).getByRole('button', { name: '对话' }).click();
+  await expect(page.getByRole('heading', { name: '新建对话' })).toBeVisible();
+  await page.evaluate(() => {
+    (window as unknown as { __wb30MacHarness: MacHarnessApi }).__wb30MacHarness.setFaults({ holdCreateConversation: true }, 0);
+  });
+  await page.getByRole('textbox', { name: '消息' }).fill('A 新会话原稿');
+  await page.getByRole('button', { name: '发送' }).click();
+  await expect.poll(async () => (await getHarnessStats(page, 0)).heldConvCount).toBe(1);
+  await page.evaluate(() => {
+    (window as unknown as { __wb30MacHarness: MacHarnessApi }).__wb30MacHarness.switchAdapter({
+      chromeVariant: 'desktop',
+      executionChannel: 'byos_internal_self_use',
+      runtimeHealth: 'connected',
+      theme: 'light',
+    });
+  });
+  await expect.poll(async () => (await getHarnessStats(page, 1)).getHomeCalls).toBeGreaterThanOrEqual(1);
+  await page.getByRole('textbox', { name: '消息' }).fill('B 新会话改写稿');
+  await page.evaluate(() => {
+    (window as unknown as { __wb30MacHarness: MacHarnessApi }).__wb30MacHarness.resolveHeldConversation('ok', 0);
+  });
+  await expect(page.getByRole('textbox', { name: '消息' })).toHaveValue('B 新会话改写稿');
+  await expect(page.getByRole('button', { name: '发送' })).toBeEnabled();
+  await page.getByRole('button', { name: '发送' }).click();
+  await expect.poll(async () => (await getHarnessStats(page, 1)).createConversationCalls).toBe(1);
+});
+
+test('E-T4-03 R2 (Codex S1-02: frozen v1 getHome after setTaskCompletion & setDecisionDeferral never masks v2 decision error)', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+
+  for (const writePath of ['task-toggle', 'decision-defer'] as const) {
+    await mountWorkbench(page, {
+      chromeVariant: 'desktop',
+      executionChannel: 'byos_internal_self_use',
+      runtimePreset: 'live-status-and-tasks',
+      trackRunWithoutLiveTurn: true,
+      theme: 'light',
+    });
+    const tasksSection = page.getByTestId('home-active-tasks');
+    const chatNav = page.getByRole('navigation', { name: '对话导航' });
+    await page.getByRole('navigation', { name: '主导航' }).getByRole('button', { name: '对话' }).click();
+    await expect(chatNav.getByRole('button', { name: '定价复核讨论', exact: true }).locator('[data-run-indicator="needs_decision"]')).toBeVisible();
+    await page.getByRole('navigation', { name: '主导航' }).getByRole('button', { name: '首页', exact: true }).click();
+
+    // Arm snapshot freeze for the post-write getHome, then trigger task completion or decision deferral
+    await page.evaluate(() => {
+      (window as unknown as { __wb30MacHarness: MacHarnessApi }).__wb30MacHarness.setFaults({ holdNextGetHomeSnapshot: true });
+    });
+    if (writePath === 'task-toggle') {
+      await page.getByRole('checkbox', { name: /确认首批 6 家试用客户清单/ }).click();
+    } else {
+      await page.getByRole('button', { name: '稍后处理' }).click();
+    }
+    await expect.poll(async () => (await getHarnessStats(page)).heldHomeCount).toBe(1);
+
+    // Disconnect + upgrade dec-1 to v2 with source 503 -> reconnect -> v2 error & retry visible, indicator idle
+    await page.evaluate(() => {
+      const api = (window as unknown as { __wb30MacHarness: MacHarnessApi }).__wb30MacHarness;
+      api.setRuntimeHealth('disconnected');
+    });
+    await expect(page.getByTestId('runtime-health-banner')).toBeVisible();
+    await page.evaluate(() => {
+      const api = (window as unknown as { __wb30MacHarness: MacHarnessApi }).__wb30MacHarness;
+      api.updateDecisionVersion(2, true);
+      api.setRuntimeHealth('connected');
+    });
+    await expect(page.getByTestId('runtime-health-banner')).toHaveCount(0);
+    await expect(tasksSection).toContainText('部分任务或状态同步失败，可重试刷新。');
+    await expect(tasksSection.getByRole('button', { name: '重试' })).toBeVisible();
+
+    // Release the stale frozen v1 snapshot -> MUST NOT overwrite v2 home or hide the v2 error/retry or fake needs_decision!
+    await page.evaluate(() => {
+      (window as unknown as { __wb30MacHarness: MacHarnessApi }).__wb30MacHarness.resolveHeldHome('snapshot');
+    });
+    await page.waitForTimeout(150);
+    await expect(tasksSection).toContainText('部分任务或状态同步失败，可重试刷新。');
+    await expect(tasksSection.getByRole('button', { name: '重试' })).toBeVisible();
+    await page.getByRole('navigation', { name: '主导航' }).getByRole('button', { name: '对话' }).click();
+    await expect(chatNav.getByRole('button', { name: '定价复核讨论', exact: true }).locator('[data-run-indicator="needs_decision"]')).toHaveCount(0);
+
+    // Recover v2 source & click Retry -> error clears and needs_decision returns
+    await page.getByRole('navigation', { name: '主导航' }).getByRole('button', { name: '首页', exact: true }).click();
+    await page.evaluate(() => {
+      (window as unknown as { __wb30MacHarness: MacHarnessApi }).__wb30MacHarness.setFaults({ failDecisionSource503: false });
+    });
+    await tasksSection.getByRole('button', { name: '重试' }).click();
+    await expect(tasksSection).not.toContainText('部分任务或状态同步失败，可重试刷新。');
+    await page.getByRole('navigation', { name: '主导航' }).getByRole('button', { name: '对话' }).click();
+    await expect(chatNav.getByRole('button', { name: '定价复核讨论', exact: true }).locator('[data-run-indicator="needs_decision"]')).toBeVisible();
+  }
+});
+
+test('E-T4-03 R2 (Codex S1-03 + Bugbot #5115020488: explicit AbortSignal cancel & HTTP 503 NETWORK_ERROR never lock workbench)', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+
+  // 3A) Cancel CreateBotDialog preview generation (signal.aborted -> status: 0 / NETWORK_ERROR) MUST NOT lock workbench
+  await mountWorkbench(page, {
+    chromeVariant: 'desktop',
+    executionChannel: 'byos_internal_self_use',
+    theme: 'light',
+  });
+  await page.evaluate(() => {
+    (window as unknown as { __wb30MacHarness: MacHarnessApi }).__wb30MacHarness.setFaults({ holdBotPreview: true });
+  });
+  await page.getByRole('navigation', { name: '主导航' }).getByRole('button', { name: '对话' }).click();
+  await page.getByRole('button', { name: '查看全部 Bot' }).click();
+  await expect(page.getByRole('heading', { level: 1, name: '我的 Bot' })).toBeVisible();
+  await page.locator('main').getByRole('button', { name: '新建 Bot' }).click();
+  const createDialog = page.getByRole('dialog', { name: '新建 Bot' });
+  await createDialog.locator('textarea').fill('帮我核对每周竞品报价变化');
+  await createDialog.getByRole('button', { name: '生成配置草稿' }).click();
+  await createDialog.getByRole('button', { name: '取消' }).click();
+  await expect.poll(async () => (await getHarnessStats(page)).abortedPreviewCalls).toBe(1);
+  await expect(page.getByTestId('runtime-health-banner')).toHaveCount(0);
+
+  // 3B) Cancel BotProfile RolePanel trial (signal.aborted -> status: 0 / NETWORK_ERROR) MUST NOT lock workbench
+  await page.evaluate(() => {
+    (window as unknown as { __wb30MacHarness: MacHarnessApi }).__wb30MacHarness.setFaults({ holdBotTrial: true });
+  });
+  await page.getByRole('button', { name: '查看 研究员 概览' }).click();
+  await page.getByRole('tab', { name: '角色与指令' }).click();
+  await page.getByRole('textbox', { name: '试聊消息' }).fill('测试主动取消试聊');
+  await page.getByRole('button', { name: '预览试聊确认' }).click();
+  await page.getByRole('button', { name: '开始试聊' }).click();
+  await page.getByRole('button', { name: '取消等待' }).click();
+  await expect.poll(async () => (await getHarnessStats(page)).abortedTrialCalls).toBe(1);
+  await expect(page.getByTestId('runtime-health-banner')).toHaveCount(0);
+
+  // 3C) Bugbot #5115020488: HTTP status 503 with code NETWORK_ERROR on getHome & getRun MUST NOT lock desktop writes
+  await page.getByRole('navigation', { name: '主导航' }).getByRole('button', { name: '首页', exact: true }).click();
+  await page.evaluate(() => {
+    (window as unknown as { __wb30MacHarness: MacHarnessApi }).__wb30MacHarness.render({
+      chromeVariant: 'desktop',
+      executionChannel: 'byos_internal_self_use',
+      runtimePreset: 'live-status-and-tasks',
+      trackRunWithoutLiveTurn: true,
+      theme: 'light',
+    });
+    (window as unknown as { __wb30MacHarness: MacHarnessApi }).__wb30MacHarness.setFaults({
+      failHomeHttp503NetworkCode: true,
+      failRunHttp503NetworkCode: true,
+    });
+  });
+  await expect(page.getByText('加载失败，暂时无法读取待决定与收件箱，请重试。')).toBeVisible();
+  await expect(page.getByTestId('runtime-health-banner')).toHaveCount(0);
+  await expect(page.getByRole('textbox', { name: '消息' })).not.toHaveAttribute('readonly', '');
+});
+
+test('E-T4-03 R2 (Owner e4866 contraction + NEW S1-01: disconnect closes native showModal dialogs so 503 retry is 100% clickable & keyboard-reachable while chat draft stays preserved)', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+
+  // 4A) Open NoteEditor -> disconnect -> connected + getHome 503:
+  // 0 dialog:modal intercepts, elementFromPoint hits Retry BUTTON, real click unlocks, 0 writes while locked, chat draft preserved!
+  await mountWorkbench(page, {
+    chromeVariant: 'desktop',
+    executionChannel: 'byos_internal_self_use',
+    theme: 'light',
+  });
+  await page.getByRole('textbox', { name: '消息' }).fill('跨断线503保留主草稿');
+  await page.getByRole('navigation', { name: '主导航' }).getByRole('button', { name: '项目' }).click();
+  await page.getByRole('button', { name: '跟进', exact: true }).click();
+  await page.getByRole('button', { name: '添加跟进' }).click();
+  const noteDialog = page.locator('dialog.note-editor');
+  await expect(noteDialog).toBeVisible();
+  await noteDialog.getByRole('textbox', { name: '下一步' }).fill('跟进草稿-e4866');
+  await noteDialog.locator('input[type="date"]').fill('2027-02-10');
+
+  await page.evaluate(() => {
+    const win = window as unknown as { __noteSetItemCalls: number };
+    win.__noteSetItemCalls = 0;
+    const orig = Storage.prototype.setItem;
+    Storage.prototype.setItem = function patched(k: string, v: string) {
+      win.__noteSetItemCalls += 1;
+      return orig.call(this, k, v);
+    };
+    const api = (window as unknown as { __wb30MacHarness: MacHarnessApi }).__wb30MacHarness;
+    api.setRuntimeHealth('disconnected');
+  });
+  await expect(page.getByTestId('runtime-health-banner')).toBeVisible();
+  await expect(page.locator('dialog:modal')).toHaveCount(0);
+
+  await page.evaluate(() => {
+    const api = (window as unknown as { __wb30MacHarness: MacHarnessApi }).__wb30MacHarness;
+    api.setFaults({ holdNextGetHomeSnapshot: true });
+    api.setRuntimeHealth('connected');
+  });
+  await expect.poll(async () => (await getHarnessStats(page)).heldHomeCount).toBe(1);
+  await page.evaluate(() => {
+    (window as unknown as { __wb30MacHarness: MacHarnessApi }).__wb30MacHarness.resolveHeldHome('503');
+  });
+  await expect(page.getByTestId('runtime-health-banner')).toBeVisible();
+  await expect(page.locator('dialog:modal')).toHaveCount(0);
+
+  const retryBtn = page.getByTestId('runtime-health-banner').getByRole('button', { name: '重试连接' });
+  const hitTagA = await retryBtn.evaluate((el) => {
+    const r = el.getBoundingClientRect();
+    return document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2)?.tagName;
+  });
+  expect(hitTagA).toBe('BUTTON');
+  const retriesBeforeA = (await getHarnessStats(page)).retryRuntimeCalls;
+  await retryBtn.click();
+  await expect.poll(async () => (await getHarnessStats(page)).retryRuntimeCalls).toBe(retriesBeforeA + 1);
+  await expect(page.getByTestId('runtime-health-banner')).toHaveCount(0);
+  await expect(page.locator('dialog:modal')).toHaveCount(0);
+  expect(await page.evaluate(() => (window as unknown as { __noteSetItemCalls: number }).__noteSetItemCalls)).toBe(0);
+  await page.getByRole('navigation', { name: '主导航' }).getByRole('button', { name: '首页', exact: true }).click();
+  await expect(page.getByRole('textbox', { name: '消息' })).toHaveValue('跨断线503保留主草稿');
+
+  // 4B) Open CreateBotDialog -> disconnect -> connected + getHome 503:
+  // 0 dialog:modal intercepts, elementFromPoint hits BUTTON, keyboard Tab+Enter activates Retry and unlocks with 0 bot writes!
+  await mountWorkbench(page, {
+    chromeVariant: 'desktop',
+    executionChannel: 'byos_internal_self_use',
+    theme: 'light',
+  });
+  await page.getByRole('textbox', { name: '消息' }).fill('新建Bot弹窗503保主草稿');
+  await page.getByRole('navigation', { name: '主导航' }).getByRole('button', { name: '对话' }).click();
+  await page.getByRole('button', { name: '查看全部 Bot' }).click();
+  await expect(page.getByRole('heading', { level: 1, name: '我的 Bot' })).toBeVisible();
+  await page.locator('main').getByRole('button', { name: '新建 Bot' }).click();
+  const createDialog = page.getByRole('dialog', { name: '新建 Bot' });
+  await createDialog.locator('textarea').fill('新建Bot描述-e4866');
+
+  await page.evaluate(() => {
+    const api = (window as unknown as { __wb30MacHarness: MacHarnessApi }).__wb30MacHarness;
+    api.setRuntimeHealth('disconnected');
+  });
+  await expect(page.getByTestId('runtime-health-banner')).toBeVisible();
+  await expect(page.locator('dialog:modal')).toHaveCount(0);
+  await expect(page.locator('main').getByRole('button', { name: '新建 Bot' })).toBeDisabled();
+
+  await page.evaluate(() => {
+    const api = (window as unknown as { __wb30MacHarness: MacHarnessApi }).__wb30MacHarness;
+    api.setFaults({ holdNextGetHomeSnapshot: true });
+    api.setRuntimeHealth('connected');
+  });
+  await expect.poll(async () => (await getHarnessStats(page)).heldHomeCount).toBe(1);
+  await page.evaluate(() => {
+    (window as unknown as { __wb30MacHarness: MacHarnessApi }).__wb30MacHarness.resolveHeldHome('503');
+  });
+  await expect(page.getByTestId('runtime-health-banner')).toBeVisible();
+  await expect(page.locator('dialog:modal')).toHaveCount(0);
+
+  const retryBtnB = page.getByTestId('runtime-health-banner').getByRole('button', { name: '重试连接' });
+  const hitTagB = await retryBtnB.evaluate((el) => {
+    const r = el.getBoundingClientRect();
+    return document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2)?.tagName;
+  });
+  expect(hitTagB).toBe('BUTTON');
+  // Keyboard Tab navigation reaches 重试连接 and Enter triggers retry cleanly
+  await page.locator('main').focus().catch(() => {});
+  let reachedByTab = false;
+  for (let i = 0; i < 30; i += 1) {
+    await page.keyboard.press('Tab');
+    if (await retryBtnB.evaluate((el) => document.activeElement === el)) {
+      reachedByTab = true;
+      break;
+    }
+  }
+  expect(reachedByTab).toBe(true);
+  const retriesBeforeB = (await getHarnessStats(page)).retryRuntimeCalls;
+  await page.keyboard.press('Enter');
+  await expect.poll(async () => (await getHarnessStats(page)).retryRuntimeCalls).toBe(retriesBeforeB + 1);
+  await expect(page.getByTestId('runtime-health-banner')).toHaveCount(0);
+  await expect(page.locator('dialog:modal')).toHaveCount(0);
+  expect((await getHarnessStats(page)).createBotCalls).toBe(0);
+  expect((await getHarnessStats(page)).createBotPreviewCalls).toBe(0);
+  await page.getByRole('navigation', { name: '主导航' }).getByRole('button', { name: '首页', exact: true }).click();
+  await expect(page.getByRole('textbox', { name: '消息' })).toHaveValue('新建Bot弹窗503保主草稿');
+});
+
+test('E-T4-03 R2 (Bugbot #5115228275: onRetryRuntime reconnecting->connected never self-cancels verification; real mid-flight disconnect stays locked)', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+
+  // Mode 1: onRetryRuntime transitions disconnected -> reconnecting -> connected before resolving
+  await mountWorkbench(page, {
+    chromeVariant: 'desktop',
+    executionChannel: 'byos_internal_self_use',
+    theme: 'light',
+  });
+  await page.getByRole('navigation', { name: '主导航' }).getByRole('button', { name: '对话' }).click();
+  await page.getByRole('button', { name: '首批试用方案', exact: true }).click();
+  await page.getByRole('textbox', { name: '消息' }).fill('宿主重连过渡验证');
+  await page.evaluate(() => {
+    const api = (window as unknown as { __wb30MacHarness: MacHarnessApi }).__wb30MacHarness;
+    api.setFaults({ retryTransitionMode: 'reconnecting-to-connected' });
+    api.setRuntimeHealth('disconnected');
+  });
+  await expect(page.getByTestId('runtime-health-banner')).toBeVisible();
+  await page.getByTestId('runtime-health-banner').getByRole('button', { name: '重试连接' }).click();
+  await expect(page.getByTestId('runtime-health-banner')).toHaveCount(0);
+  await expect(page.getByRole('button', { name: '发送' })).toBeEnabled();
+  const homeAfterMode1 = (await getHarnessStats(page)).getHomeCalls;
+  await page.waitForTimeout(250);
+  expect((await getHarnessStats(page)).getHomeCalls).toBe(homeAfterMode1);
+
+  // Mode 2: onRetryRuntime returns early while reconnecting -> connected commits mid-flight during held getHome
+  await page.evaluate(() => {
+    const api = (window as unknown as { __wb30MacHarness: MacHarnessApi }).__wb30MacHarness;
+    api.setFaults({ retryTransitionMode: 'reconnecting-to-connected-async', holdNextGetHomeSnapshot: true });
+    api.setRuntimeHealth('disconnected');
+  });
+  await expect(page.getByTestId('runtime-health-banner')).toBeVisible();
+  await page.getByTestId('runtime-health-banner').getByRole('button', { name: '重试连接' }).click();
+  await expect.poll(async () => (await getHarnessStats(page)).heldHomeCount).toBe(1);
+  // Wait for async reconnecting -> connected to commit while round 1 is held, then release round 1
+  await page.waitForTimeout(100);
+  await page.evaluate(() => {
+    (window as unknown as { __wb30MacHarness: MacHarnessApi }).__wb30MacHarness.resolveHeldHome('snapshot');
+  });
+  await expect(page.getByTestId('runtime-health-banner')).toHaveCount(0);
+  await expect(page.getByRole('button', { name: '发送' })).toBeEnabled();
+
+  // Negative control: real mid-flight disconnect that stays disconnected MUST NOT unlock
+  await page.evaluate(() => {
+    const api = (window as unknown as { __wb30MacHarness: MacHarnessApi }).__wb30MacHarness;
+    api.setFaults({ retryTransitionMode: 'none', holdGetHome: true });
+    api.setRuntimeHealth('disconnected');
+  });
+  await page.evaluate(() => {
+    (window as unknown as { __wb30MacHarness: MacHarnessApi }).__wb30MacHarness.setRuntimeHealth('connected');
+  });
+  await expect.poll(async () => (await getHarnessStats(page)).heldHomeCount).toBe(1);
+  await page.evaluate(() => {
+    const api = (window as unknown as { __wb30MacHarness: MacHarnessApi }).__wb30MacHarness;
+    api.setFaults({ holdGetHome: false });
+    api.setRuntimeHealth('disconnected');
+    api.resolveHeldHome('ok');
+  });
+  await expect(page.getByTestId('runtime-health-banner')).toBeVisible();
+  await expect(page.getByRole('button', { name: '发送' })).toBeDisabled();
+});
+
+const indexTitleA = '甲方索引独有标题';
+const indexTitleB = '乙方索引独有标题';
+
+async function verifyThenFailPassiveRead(page: Page, failure: 'reports' | 'workspace', change?: 'actor' | 'project') {
+  const late = Promise.withResolvers<import('@playwright/test').Route>();
+  let indexes = 0, reports = 0;
+  await page.route(/\/api\/plane1\/ip01\/(workspace|reports)$/, async (route) => {
+    const isIndex = route.request().url().endsWith('/workspace');
+    // Mount reads both, verification reads only the index, then reload reads both.
+    const passive = isIndex ? ++indexes === 3 : ++reports === 2;
+    if (passive && isIndex === (failure === 'workspace')) return route.abort('connectionclosed');
+    if (passive && !change) return late.resolve(route);
+    if (!isIndex) return route.fulfill({ json: { reports: [] } });
+    const next = indexes > 1 && change;
+    const projectId = next === 'project' ? 'projectB' : 'projectA';
+    await route.fulfill({ json: {
+      projectId, preferenceScope: JSON.stringify(['tenant', next === 'actor' ? 'actorB' : 'actorA', projectId]),
+      threads: [{ conversationId: next ? 'threadB' : 'threadA', botId: 'bot_researcher',
+        title: next ? indexTitleB : indexTitleA, updatedAt: new Date().toISOString() }],
+      work: [],
+    } });
+  });
+  await mountWorkbench(page, { chromeVariant: 'desktop', executionChannel: 'byos_internal_self_use', httpWorkspaceReads: true });
+  await page.getByRole('navigation', { name: '主导航' }).getByRole('button', { name: '项目' }).click();
+  const project = page.getByTestId('workspace-project');
+  await project.getByRole('button', { name: '项目对话记录' }).click();
+  await expect(project.getByText(indexTitleA)).toBeVisible();
+  await page.evaluate(() => (window as unknown as { __wb30MacHarness: MacHarnessApi }).__wb30MacHarness.setRuntimeHealth('disconnected'));
+  const banner = page.getByTestId('runtime-health-banner');
+  await expect(banner).toBeVisible();
+  await page.evaluate(() => (window as unknown as { __wb30MacHarness: MacHarnessApi }).__wb30MacHarness.setRuntimeHealth('connected'));
+  await expect.poll(() => [indexes, reports]).toEqual([3, 2]);
+  await expect(banner).toHaveAttribute('data-runtime-health', 'disconnected');
+  expect(await getHarnessStats(page)).toMatchObject({ adapterIndex: 0, revocationEpoch: 0, getHomeCalls: 2 });
+  return { late };
+}
+
+async function expectClearedProject(page: Page) {
+  await expect(page.getByText(indexTitleA)).toHaveCount(0);
+  await expect(page.getByTestId('workspace-project')).toHaveCount(0);
+  await expect(page.getByText('读取失败。')).toBeVisible();
+  await expect(page.getByTestId('runtime-health-banner')).toHaveAttribute('data-runtime-health', 'disconnected');
+  await expect(page.getByRole('textbox', { name: '消息' })).toHaveJSProperty('readOnly', true);
+  await expect(page.getByRole('button', { name: '发送' })).toBeDisabled();
+}
+
+for (const failure of ['reports', 'workspace'] as const) {
+  for (const status of [401, 403]) {
+    test(`e4965 S1-A: ${failure} disconnects before concurrent HTTP ${status}`, async ({ page }) => {
+      const { late } = await verifyThenFailPassiveRead(page, failure);
+      const beforeRevocation = await page.getByText(indexTitleA).count();
+      await (await late.promise).fulfill({ status, json: { code: 'ACCESS_REVOKED' } });
+      await expect.poll(async () => (await getHarnessStats(page)).revocationEpoch).toBe(1);
+      expect(beforeRevocation).toBe(0);
+      await expectClearedProject(page);
+    });
+  }
+}
+
+for (const change of ['actor', 'project'] as const) {
+  test(`e4965 S1-B: same adapter verifies a new ${change} before passive index disconnects`, async ({ page }) => {
+    await verifyThenFailPassiveRead(page, 'workspace', change);
+    await expectClearedProject(page);
+    await expect(page.getByText(indexTitleB)).toHaveCount(0);
+    await page.getByRole('button', { name: '重试连接' }).click();
+    await expect(page.getByTestId('workspace-project').getByText(indexTitleB)).toBeVisible();
+    await expect(page.getByText(indexTitleA)).toHaveCount(0);
+    expect(await getHarnessStats(page)).toMatchObject({ adapterIndex: 0, revocationEpoch: 0 });
+  });
+}
+
+async function startHeldRetry(page: Page, mode: HarnessFaultPatch['retryTransitionMode']) {
+  await mountWorkbench(page, { chromeVariant: 'desktop', executionChannel: 'byos_internal_self_use' });
+  await page.getByRole('navigation', { name: '主导航' }).getByRole('button', { name: '对话' }).click();
+  await page.getByRole('button', { name: '首批试用方案', exact: true }).click();
+  await page.getByRole('textbox', { name: '消息' }).fill('核验失败后再次手动重试');
+  await page.evaluate((retryTransitionMode) => {
+    const api = (window as unknown as { __wb30MacHarness: MacHarnessApi }).__wb30MacHarness;
+    api.setFaults({ retryTransitionMode, holdGetHome: true });
+    api.setRuntimeHealth('disconnected');
+  }, mode);
+  await page.getByRole('button', { name: '重试连接' }).click();
+  await expect.poll(async () => (await getHarnessStats(page)).heldHomeCount).toBe(1);
+  // Allow the delayed host transition (15 + 30 ms) and its connected effect to commit.
+  await page.waitForTimeout(125);
+  expect(await getHarnessStats(page)).toMatchObject({ getHomeCalls: 2, retryRuntimeCalls: 1 });
+}
+
+for (const mode of ['reconnecting-to-connected', 'reconnecting-to-connected-async'] as const) {
+  for (const error of ['503', 'network', 'error'] as const) {
+    test(`e4965 retry: ${mode} stops on ${error} and immediately accepts a second click`, async ({ page }) => {
+      await startHeldRetry(page, mode);
+      await page.evaluate((failure) => (window as unknown as { __wb30MacHarness: MacHarnessApi }).__wb30MacHarness.resolveHeldHome(failure), error);
+      await page.waitForTimeout(150);
+      expect(await getHarnessStats(page)).toMatchObject({ getHomeCalls: 2, retryRuntimeCalls: 1, heldHomeCount: 0 });
+      await expect(page.getByTestId('runtime-health-banner')).toHaveAttribute('data-runtime-health', 'disconnected');
+      await expect(page.getByRole('button', { name: '发送' })).toBeDisabled();
+      await page.evaluate(() => (window as unknown as { __wb30MacHarness: MacHarnessApi }).__wb30MacHarness.setFaults({
+        holdGetHome: false, retryTransitionMode: 'none',
+      }));
+      await page.getByRole('button', { name: '重试连接' }).click();
+      expect((await getHarnessStats(page)).retryRuntimeCalls).toBe(2);
+      await expect(page.getByTestId('runtime-health-banner')).toHaveCount(0);
+      await expect(page.getByRole('textbox', { name: '消息' })).toHaveValue('核验失败后再次手动重试');
+      await expect(page.getByRole('button', { name: '发送' })).toBeEnabled();
+    });
+  }
+}
+
+for (const mode of ['sync', 'promise'] as const) {
+  test(`e4965 retry: ${mode} host unlocks only after healthy readback`, async ({ page }) => {
+    await startHeldRetry(page, mode);
+    await expect(page.getByRole('button', { name: '发送' })).toBeDisabled();
+    await page.evaluate(() => {
+      const api = (window as unknown as { __wb30MacHarness: MacHarnessApi }).__wb30MacHarness;
+      api.setFaults({ holdGetHome: false });
+      api.resolveHeldHome('ok');
+    });
+    await expect(page.getByTestId('runtime-health-banner')).toHaveCount(0);
+    await expect(page.getByRole('button', { name: '发送' })).toBeEnabled();
+  });
+}
+
+for (const next of ['manual', 'disconnect-reconnect'] as const) {
+  test(`e4965 retry: pending ${next} survives a failed earlier read`, async ({ page }) => {
+    await startHeldRetry(page, 'reconnecting-to-connected');
+    if (next === 'manual') {
+      await page.getByRole('button', { name: '重试连接' }).click();
+    } else {
+      await page.evaluate(() => (window as unknown as { __wb30MacHarness: MacHarnessApi }).__wb30MacHarness.setRuntimeHealth('disconnected'));
+      await expect(page.getByTestId('runtime-health-banner')).toHaveAttribute('data-runtime-health', 'disconnected');
+      await page.evaluate(() => (window as unknown as { __wb30MacHarness: MacHarnessApi }).__wb30MacHarness.setRuntimeHealth('connected'));
+      await expect(page.getByTestId('runtime-health-banner')).toHaveAttribute('data-runtime-health', 'reconnecting');
+    }
+    await page.evaluate(() => {
+      const api = (window as unknown as { __wb30MacHarness: MacHarnessApi }).__wb30MacHarness;
+      api.setFaults({ holdGetHome: false, retryTransitionMode: 'none' });
+      api.resolveHeldHome('503');
+    });
+    await expect(page.getByTestId('runtime-health-banner')).toHaveCount(0);
+    await expect(page.getByRole('button', { name: '发送' })).toBeEnabled();
+    expect(await getHarnessStats(page)).toMatchObject({ retryRuntimeCalls: next === 'manual' ? 2 : 1, getHomeCalls: 4 });
+  });
+}
+
+test('E-T4-03 R2 (e4965: passive workspaceIndex network failure clears index; draft recovers; 403 & adapter switch still clear)', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+
+  // 1) Codex R2 §2 sequence: loaded workspace -> disconnect -> verify workspaceIndex 200 + getHome 200 -> reload passive workspaceIndex throws TypeError
+  await mountWorkbench(page, {
+    chromeVariant: 'desktop',
+    executionChannel: 'byos_internal_self_use',
+    theme: 'light',
+  });
+  await page.getByRole('navigation', { name: '主导航' }).getByRole('button', { name: '对话' }).click();
+  await page.getByRole('button', { name: '首批试用方案', exact: true }).click();
+  await expect(page.getByRole('heading', { name: '首批试用方案' })).toBeVisible();
+  await page.getByRole('textbox', { name: '消息' }).fill('瞬时刷新断网保留工作区草稿');
+
+  await page.evaluate(() => {
+    const api = (window as unknown as { __wb30MacHarness: MacHarnessApi }).__wb30MacHarness;
+    api.setRuntimeHealth('disconnected');
+  });
+  await expect(page.getByTestId('runtime-health-banner')).toBeVisible();
+  await page.evaluate(() => {
+    const api = (window as unknown as { __wb30MacHarness: MacHarnessApi }).__wb30MacHarness;
+    api.setFaults({ holdNextGetHomeSnapshot: true });
+    api.setRuntimeHealth('connected');
+  });
+  await expect.poll(async () => (await getHarnessStats(page)).heldHomeCount).toBe(1);
+  const idxCallsBefore = (await getHarnessStats(page)).workspaceIndexCalls;
+  await page.evaluate(() => {
+    const api = (window as unknown as { __wb30MacHarness: MacHarnessApi }).__wb30MacHarness;
+    api.setFaults({ failWorkspaceIndex: 'network' });
+    api.resolveHeldHome('snapshot');
+  });
+  // Fail closed on the passive read. The local draft becomes available again after a healthy read.
+  await expect.poll(async () => (await getHarnessStats(page)).workspaceIndexCalls).toBeGreaterThan(idxCallsBefore);
+  await expect(page.getByTestId('runtime-health-banner')).toBeVisible();
+  await expect(page.getByRole('textbox', { name: '消息' })).toHaveJSProperty('readOnly', true);
+  await expect(page.getByRole('button', { name: '发送' })).toBeDisabled();
+
+  // Clear network fault and click Retry -> recovers cleanly
+  await page.evaluate(() => {
+    (window as unknown as { __wb30MacHarness: MacHarnessApi }).__wb30MacHarness.setFaults({ failWorkspaceIndex: null });
+  });
+  await page.getByTestId('runtime-health-banner').getByRole('button', { name: '重试连接' }).click();
+  await expect(page.getByTestId('runtime-health-banner')).toHaveCount(0);
+  await expect(page.getByRole('heading', { name: '首批试用方案' })).toBeVisible();
+  await expect(page.getByText('建议选 4 家老客户和 2 家新客户参与首批试用')).toBeVisible();
+  await expect(page.getByText('读取失败。')).toHaveCount(0);
+  await expect(page.getByRole('textbox', { name: '消息' })).toHaveValue('瞬时刷新断网保留工作区草稿');
+  await expect(page.getByRole('button', { name: '发送' })).toBeEnabled();
+
+  // 2) Security isolation negative control: 403 revocation on passive workspaceIndex MUST clear loaded workspace (no stale data!)
+  await page.getByRole('navigation', { name: '主导航' }).getByRole('button', { name: '项目' }).click();
+  await expect(page.getByTestId('workspace-project')).toBeVisible();
+  await page.evaluate(() => {
+    const api = (window as unknown as { __wb30MacHarness: MacHarnessApi }).__wb30MacHarness;
+    api.setFaults({ failWorkspaceIndex: 'forbidden-403', holdNextGetHomeSnapshot: false });
+    api.setRuntimeHealth('disconnected');
+  });
+  await expect(page.getByTestId('runtime-health-banner')).toBeVisible();
+  // First let verify fail with 403 on workspaceIndex? No, simulate passive reload via healthy verify then 403 on reload:
+  await page.evaluate(() => {
+    const api = (window as unknown as { __wb30MacHarness: MacHarnessApi }).__wb30MacHarness;
+    api.setFaults({ failWorkspaceIndex: null, holdNextGetHomeSnapshot: true });
+    api.setRuntimeHealth('connected');
+  });
+  await expect.poll(async () => (await getHarnessStats(page)).heldHomeCount).toBe(1);
+  await page.evaluate(() => {
+    const api = (window as unknown as { __wb30MacHarness: MacHarnessApi }).__wb30MacHarness;
+    api.setFaults({ failWorkspaceIndex: 'forbidden-403' });
+    api.resolveHeldHome('snapshot');
+  });
+  await expect(page.getByText('读取失败。')).toBeVisible();
+  await expect(page.getByTestId('runtime-health-banner')).toHaveCount(0);
+
+  // 3) Security isolation negative control: switching adapter A -> B with network failure on B MUST NOT retain A's workspaceRead
+  await mountWorkbench(page, {
+    chromeVariant: 'desktop',
+    executionChannel: 'byos_internal_self_use',
+    customTitle: '旧工作区独有标题',
+    theme: 'light',
+  });
+  await page.getByRole('navigation', { name: '主导航' }).getByRole('button', { name: '对话' }).click();
+  await page.getByRole('button', { name: '旧工作区独有标题', exact: true }).click();
+  await expect(page.getByRole('heading', { name: '旧工作区独有标题' })).toBeVisible();
+  await page.evaluate(() => {
+    (window as unknown as { __wb30MacHarness: MacHarnessApi }).__wb30MacHarness.switchAdapter({
+      chromeVariant: 'desktop',
+      executionChannel: 'byos_internal_self_use',
+      failWorkspaceIndex: 'network',
+      theme: 'light',
+    });
+  });
+  await expect(page.getByTestId('runtime-health-banner')).toBeVisible();
+  await expect(page.getByRole('heading', { name: '旧工作区独有标题' })).toHaveCount(0);
+});
+
+test('E-T4-03 R2 (Codex S1-05, S2-02, Grok G-S1-01, Bugbot #5115020487 & PR #59 collapsed banner inset)', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+
+  // 5A) Codex S1-05: open suggestion overwrite confirmation -> disconnect -> Replace & Append MUST NOT mutate read-only draft
+  for (const actionLabel of ['替换当前草稿', '追加到草稿末尾'] as const) {
+    await mountWorkbench(page, {
+      chromeVariant: 'desktop',
+      executionChannel: 'byos_internal_self_use',
+      theme: 'light',
+    });
+    await page.getByRole('navigation', { name: '主导航' }).getByRole('button', { name: '对话' }).click();
+    await expect(page.getByRole('heading', { name: '新建对话' })).toBeVisible();
+    const box = page.getByRole('textbox', { name: '消息' });
+    await box.fill('不可丢失的原始草稿-123456789');
+    await page.getByRole('button', { name: /核查一份资料/ }).click();
+    await expect(page.getByTestId('suggestion-draft-guard')).toBeVisible();
+
+    await page.evaluate(() => {
+      (window as unknown as { __wb30MacHarness: MacHarnessApi }).__wb30MacHarness.setRuntimeHealth('disconnected');
+    });
+    await expect(page.getByTestId('runtime-health-banner')).toBeVisible();
+    await page.getByTestId('suggestion-draft-guard').getByRole('button', { name: actionLabel }).click();
+    await expect(box).toHaveValue('不可丢失的原始草稿-123456789');
+
+    await page.evaluate(() => {
+      (window as unknown as { __wb30MacHarness: MacHarnessApi }).__wb30MacHarness.setRuntimeHealth('connected');
+    });
+    await expect(page.getByTestId('runtime-health-banner')).toHaveCount(0);
+    await expect(box).toHaveValue('不可丢失的原始草稿-123456789');
+  }
+
+  // 5B) Grok G-S1-01: disconnect disables theme toggle and keeps localStorage.setItem('orbit-theme') === 0
+  await mountWorkbench(page, {
+    chromeVariant: 'desktop',
+    executionChannel: 'byos_internal_self_use',
+    theme: 'light',
+  });
+  await page.evaluate(() => {
+    const win = window as unknown as { __themeSetCalls: number };
+    win.__themeSetCalls = 0;
+    const orig = Storage.prototype.setItem;
+    Storage.prototype.setItem = function patched(k: string, v: string) {
+      if (k === 'orbit-theme') win.__themeSetCalls += 1;
+      return orig.call(this, k, v);
+    };
+    (window as unknown as { __wb30MacHarness: MacHarnessApi }).__wb30MacHarness.setRuntimeHealth('disconnected');
+  });
+  await expect(page.getByTestId('runtime-health-banner')).toBeVisible();
+  await page.getByRole('button', { name: '设置与主题' }).click();
+  const themeBtn = page.getByRole('button', { name: /切换(深色|浅色)主题/ });
+  await expect(themeBtn).toBeDisabled();
+  await themeBtn.evaluate((el) => (el as HTMLButtonElement).click());
+  expect(await page.evaluate(() => (window as unknown as { __themeSetCalls: number }).__themeSetCalls)).toBe(0);
+  expect(await page.evaluate(() => localStorage.getItem('orbit-theme'))).toBe('light');
+
+  // 5E) PR #59 collapsed-nav banner inset clears macOS traffic-light safe zone (>= 84px)
+  await page.getByRole('button', { name: '关闭' }).click();
+  await page.keyboard.press('Meta+\\');
+  const bannerBox = await page.getByTestId('runtime-health-banner').boundingBox();
+  expect(bannerBox).not.toBeNull();
+  expect(bannerBox!.x).toBeGreaterThanOrEqual(84);
+  await page.keyboard.press('Meta+\\');
+
+  // 5C) Codex S2-02: bookmark button omitted when writeLocked
+  await page.evaluate(() => {
+    (window as unknown as { __wb30MacHarness: MacHarnessApi }).__wb30MacHarness.setRuntimeHealth('connected');
+  });
+  await expect(page.getByTestId('runtime-health-banner')).toHaveCount(0);
+  await page.getByRole('navigation', { name: '主导航' }).getByRole('button', { name: '对话' }).click();
+  await page.getByRole('button', { name: '首批试用方案', exact: true }).click();
+  await expect(page.getByRole('button', { name: '个人收藏' })).toHaveCount(2);
+  await page.evaluate(() => {
+    (window as unknown as { __wb30MacHarness: MacHarnessApi }).__wb30MacHarness.setRuntimeHealth('disconnected');
+  });
+  await expect(page.getByTestId('runtime-health-banner')).toBeVisible();
+  await expect(page.getByRole('button', { name: '个人收藏' })).toHaveCount(0);
+  expect((await getHarnessStats(page)).createBookmarkCalls).toBe(0);
+
+  // 5D) Bugbot #5115020487: failed conversation during network disconnect automatically reloads on runtime recovery
+  await mountWorkbench(page, {
+    chromeVariant: 'desktop',
+    executionChannel: 'byos_internal_self_use',
+    theme: 'light',
+  });
+  await page.evaluate(() => {
+    (window as unknown as { __wb30MacHarness: MacHarnessApi }).__wb30MacHarness.setFaults({
+      failConversationNetwork: true,
+      failReadThread: true,
+    });
+  });
+  await page.getByRole('navigation', { name: '主导航' }).getByRole('button', { name: '对话' }).click();
+  await page.getByRole('button', { name: '首批试用方案', exact: true }).click();
+  await expect(page.getByTestId('runtime-health-banner')).toBeVisible();
+  await expect(page.getByText('无法读取此会话。请复核项目范围后重试。')).toBeVisible();
+
+  await page.evaluate(() => {
+    (window as unknown as { __wb30MacHarness: MacHarnessApi }).__wb30MacHarness.setFaults({
+      failConversationNetwork: false,
+      failReadThread: false,
+    });
+  });
+  await page.getByTestId('runtime-health-banner').getByRole('button', { name: '重试连接' }).click();
+  await expect(page.getByTestId('runtime-health-banner')).toHaveCount(0);
+  await expect(page.getByText('建议选 4 家老客户和 2 家新客户参与首批试用')).toBeVisible();
 });
