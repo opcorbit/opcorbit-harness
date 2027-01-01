@@ -64,21 +64,40 @@ const KNOWN_SECRET_PREFIX_RE = new RegExp(
   `^(?:${['sk[-_]', 'gh[pousr]_', 'github_pat_', `${'AI'}za`, `${'AK'}IA`, 'xox[baprs]-', 'eyJ'].join('|')})`,
 );
 
-const CRED_ASSIGN_RE =
-  /(?<![A-Za-z0-9])([A-Za-z0-9]+(?:_[A-Za-z0-9]+)*_(?:token|secret|password|passwd|api_key|secret_key|access_key|private_key)|aws[_-]?secret[_-]?access[_-]?key|secret[_-]?access[_-]?key|api[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|secret[_-]?key|client[_-]?secret|private[_-]?key|password|passwd|token|secret)(['"]?\s*[:=]\s*)(?:"((?:\\[\s\S]|[^"\\\r\n])+)"|'((?:\\[\s\S]|[^'\\\r\n])+)'|(\[REDACTED:[A-Z0-9_]+\](?=$|[\s'",;{}()&#\u3000-\u303f\uff00-\uffef])|[^\s'",;{}()\u3000-\u303f\uff00-\uffef]{8,}))/gi;
+const CJK_PUNCT_CHARS = '\\u3000-\\u3002\\u3008-\\u3011\\u3014-\\u3015\\uff01\\uff08\\uff09\\uff0c\\uff0e\\uff1a\\uff1b\\uff1f\\u2018\\u2019\\u201c\\u201d';
+const CRED_ASSIGN_RE = new RegExp(
+  `(?<![A-Za-z0-9])([A-Za-z0-9]+(?:_[A-Za-z0-9]+)*_(?:token|secret|password|passwd|api_key|secret_key|access_key|private_key)|aws[_-]?secret[_-]?access[_-]?key|secret[_-]?access[_-]?key|api[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|secret[_-]?key|client[_-]?secret|private[_-]?key|password|passwd|token|secret)(['"]?\\s*[:=]\\s*)(?:"((?:\\\\[\\s\\S]|[^"\\\\\\r\\n])+)"|'((?:\\\\[\\s\\S]|[^'\\\\\\r\\n])+)'|【([^】\\r\\n]+)】|「([^」\\r\\n]+)」|（([^）\\r\\n]+)）|《([^》\\r\\n]+)》|(\\[REDACTED:[A-Z0-9_]+\\](?=$|[\\s'",;{}()&#${CJK_PUNCT_CHARS}\\u4e00-\\u9fff])|[^\\s'",;{}()${CJK_PUNCT_CHARS}\\u4e00-\\u9fff]{8,}|[\\u4e00-\\u9fff][^\\s'",;{}()${CJK_PUNCT_CHARS}]{7,}))`,
+  'gi',
+);
 const BARE_CRED_KEY_RE = /^(?:token|secret)$/i;
 const BENIGN_CRED_VALUE_RE =
   /^(?:true|false|null|none|undefined|empty|disabled|enabled|optional|required|example|placeholder|redacted)$/i;
-const BENIGN_PAREN_PLACEHOLDER_RE =
-  /^\((?:unset|optional|required|none|null|empty|placeholder|redacted|example|disabled|enabled|not\s+set|see\s+[^)\r\n]{1,40})\)$/i;
+const BENIGN_DOC_REF_WORDS =
+  '(?:README(?:\\.md)?|docs?|documentation|wiki|vault|1Password|env|\\.env|config|above|below|link|url|notes?|section|guide)';
+const BENIGN_PAREN_PLACEHOLDER_RE = new RegExp(
+  `^\\((?:unset|optional|required|none|null|empty|placeholder|redacted|example|disabled|enabled|not\\s+set|see\\s+${BENIGN_DOC_REF_WORDS})\\)$`,
+  'i',
+);
+const BENIGN_INNER_PLACEHOLDER_RE = new RegExp(`^(?:unset|not\\s+set|see\\s+${BENIGN_DOC_REF_WORDS})$`, 'i');
 const CJK_RE = /[\u4e00-\u9fff]/;
+const FULLWIDTH_ALNUM_RE = /[\uff10-\uff19\uff21-\uff3a\uff41-\uff5a]/g;
+const CJK_SEG_SPLIT_RE = /[\s\u3000-\u303f\u4e00-\u9fff\uff00-\uffef\u2018-\u201f\u2026]+/;
 const PRINTABLE_ASCII_ONLY_RE = /^[\x21-\x7e]+$/;
-const ASCII_CRED_SEGMENT_RE = /[\x21\x23-\x26\x2a\x2b\x2d-\x3a\x3c-\x7a\x7c\x7e]{8,}/g;
 const ALPHA_WORD_OR_HYPHEN_RE = /^[A-Za-z][A-Za-z_-]*$/;
 const UPPER_SNAKE_RE = /^[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+$/;
 const CODE_CHAIN_REF_RE = /^[A-Za-z_$][A-Za-z0-9_$]*(?:\.[A-Za-z_$][A-Za-z0-9_$]*)+$/;
-const FUNC_CALL_IDENT_RE = /^[A-Za-z_$][A-Za-z_$]*(?:\.[A-Za-z_$][A-Za-z_$]*)*$/;
-const NON_CODE_PAREN_NOTE_RE = /^\((?:[^(){}'"\r\n]*:[^(){}'"\r\n]*|[^()'"\r\n]*[\u4e00-\u9fff][^()'"\r\n]*)\)/;
+const FUNC_CALL_IDENT_RE = /^[A-Za-z_$][A-Za-z0-9_$]*(?:\.[A-Za-z_$][A-Za-z0-9_$]*)*$/;
+const CODE_FUNC_VERB_RE =
+  /^(?:get|fetch|load|read|create|build|derive|compute|generate|resolve|parse|decrypt|encrypt|hash|make|find|lookup|select|extract|obtain|acquire|pbkdf2|argon2|sha\d+|hmac|scrypt|bcrypt)(?:[A-Z0-9_]|$)/;
+const PAREN_EMPTY_OR_BLOCK_COMMENT_RE = /^\(\s*(?:\/\*[^*\r\n]*\*\/\s*)?\)/;
+const EXPLICIT_ROTATE_EXPIRY_NOTE_RE = /\b(?:expir\w*|rotat\w*|do\s+not\s+share|don'?t\s+share)\b|过期|请轮换|勿泄/i;
+const CRED_PAREN_ANNOTATION_RE =
+  /^(?:prod|production|staging|stage|dev|development|test|testing|temp|temporary|old|new|legacy|backup|primary|secondary|readonly|read-only|expir\w*|rotat\w*|valid\b|note\b|todo\b|deprecated|do\s+not\s+share|don'?t\s+share|临时|生产|测试|旧|备用|过期|请轮换|勿泄|注意)(?:[\s:=-].*)?$/i;
+const TECH_PATH_RE =
+  /^(?:(?:\/|\.{1,2}\/)(?:[a-z0-9_.-]+\/)+[a-z0-9_.-]+|(?:docs|src|app|apps|packages|config|configs|etc|var|opt|tmp|home|usr|scripts|tests|db|work|lib|bin)\/(?:[A-Za-z0-9_.-]+\/)*[A-Za-z0-9_.-]+|(?:[a-z0-9_-]+\/)+[a-z0-9_.-]+\.(?:env|ts|tsx|js|mjs|cjs|json|ya?ml|toml|md|txt|conf|cfg|ini|pem|key|crt|sql|sh|py))$/i;
+const TECH_REF_RE = /^(?:item|issue|pr|bug|cve|rfc|eip|adr|rc|sprint|phase|step|task|ticket)[#:-][A-Za-z0-9._-]{1,16}$/i;
+const TECH_TERM_RE =
+  /^(?:oauth2(?:\.\d+)?|openid\d*|tls1\.[0-3]|ssl\d(?:\.\d)?|http[23]|https|grpc|aes-(?:128|192|256)(?:-(?:gcm|cbc|ctr|ccm|ecb))?|chacha20(?:-poly1305)?|hmac-sha(?:1|224|256|384|512)|sha(?:1|224|256|384|512)|blake2[bs]?|blake3|argon2(?:id?|d)?|scrypt|bcrypt|pbkdf2|ed25519|x25519|curve25519|secp256[kr]1|rsa(?:2048|3072|4096)|ecdsa|base64(?:url)?|base32|utf-?(?:8|16|32)|iso\d{4,5}(?:-\d+)?|soc2|pci-?dss|gdpr|hipaa|fips\d{3}(?:-\d+)?|nist\d*|windows\d{1,2}|macos\d{1,2}|ubuntu\d{2}(?:\.\d{2})?|debian\d{1,2}|linux\d*|centos\d*|alpine\d*|node\d{1,2}|python\d(?:\.\d{1,2})?|postgres(?:ql)?\d{1,2}|mysql\d(?:\.\d)?|redis\d(?:\.\d)?|sqlite\d|gpt-[345][a-z0-9.-]*|claude-[a-z0-9.-]+|gemini-[a-z0-9.-]+|llama-?[234][a-z0-9.-]*|qwen[0-9.-]*|deepseek-[a-z0-9.-]+|grok-[0-9.-]+|o[134]-(?:mini|preview|pro))$/i;
 const ENV_CODE_REF_RE = /^(?:process\.env|import\.meta\.env)\.[A-Za-z0-9_$.]+$/;
 const BARE_URL_KEY_EXEMPT_RE = /^(?:[A-Za-z]+(?:-[A-Za-z]+)*|[a-z]+\d{4})$/;
 
@@ -141,67 +160,159 @@ function isSensitiveBareKeyValue(rawVal: string): boolean {
   return classes >= 3 && digits >= 3 && shannonEntropy(val) >= 4.2;
 }
 
-function hasStrongAsciiSecretSegment(val: string): boolean {
-  const segments = val.match(ASCII_CRED_SEGMENT_RE);
-  if (!segments) return false;
+function normalizeFullWidthAlnum(value: string): string {
+  return value.replace(FULLWIDTH_ALNUM_RE, (ch) => ch.normalize('NFKC'));
+}
+
+function extractSameLineParenInner(sourceText: string, valEndIdx: number): string | null {
+  if (sourceText[valEndIdx] !== '(') return null;
+  const maxEnd = Math.min(sourceText.length, valEndIdx + 240);
+  let depth = 0;
+  let quote: string | null = null;
+  for (let i = valEndIdx; i < maxEnd; i++) {
+    const ch = sourceText[i]!;
+    if (ch === '\r' || ch === '\n') return null;
+    if (quote) {
+      if (ch === '\\') {
+        i++;
+      } else if (ch === quote) {
+        quote = null;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === '`') {
+      quote = ch;
+    } else if (ch === '(') {
+      depth++;
+    } else if (ch === ')') {
+      depth--;
+      if (depth === 0) return sourceText.slice(valEndIdx + 1, i).trim();
+    }
+  }
+  return null;
+}
+
+function hasStrongAsciiSecretSegment(val: string, keyName: string, isQuoted: boolean): boolean {
+  const normalized = normalizeFullWidthAlnum(val);
+  const segments = normalized.split(CJK_SEG_SPLIT_RE);
   for (const seg of segments) {
+    if (seg.length < 8 || !/[\x21-\x7e]/.test(seg)) continue;
+    // Priority 1: known provider secret prefixes always win over any exemption
+    if (KNOWN_SECRET_PREFIX_RE.test(seg) || PROVIDER_KEY_TEST_RE.test(seg)) return true;
+    // Priority 2: clean technical-doc & code exemptions
     if (
       REDACTED_RE.test(seg) ||
       BENIGN_CRED_VALUE_RE.test(seg) ||
+      BENIGN_PAREN_PLACEHOLDER_RE.test(seg) ||
       ENV_CODE_REF_RE.test(seg) ||
-      CODE_CHAIN_REF_RE.test(seg) ||
-      ALPHA_WORD_OR_HYPHEN_RE.test(seg) ||
       UPPER_SNAKE_RE.test(seg) ||
-      /^https?:\/\//i.test(seg)
+      /^https?:\/\//i.test(seg) ||
+      (!isQuoted && CODE_CHAIN_REF_RE.test(seg) && !/\d/.test(seg)) ||
+      TECH_PATH_RE.test(seg) ||
+      TECH_REF_RE.test(seg) ||
+      TECH_TERM_RE.test(seg)
     ) {
       continue;
     }
-    if (KNOWN_SECRET_PREFIX_RE.test(seg) || PROVIDER_KEY_TEST_RE.test(seg)) return true;
-    if (/\d/.test(seg) && /[A-Za-z]/.test(seg)) return true;
-    if (/[A-Za-z]/.test(seg) && /[^A-Za-z0-9]/.test(seg) && shannonEntropy(seg) >= 3.5) return true;
+    // Priority 3: strong credential classification
+    const digits = seg.match(/\d/g)?.length ?? 0;
+    const hasLower = /[a-z]/.test(seg);
+    const hasUpper = /[A-Z]/.test(seg);
+    const hasSymbol = /[^A-Za-z0-9]/.test(seg);
+    const classes = Number(hasLower) + Number(hasUpper) + Number(digits > 0) + Number(hasSymbol);
+    if (classes >= 3) return true;
+    if (digits >= 2 && (hasLower || hasUpper) && shannonEntropy(seg) >= 2.8) return true;
+    if (isQuoted && !BARE_CRED_KEY_RE.test(keyName) && seg.length >= 10 && hasLower && hasUpper && /^[A-Za-z]+$/.test(seg)) {
+      return true;
+    }
+    if (isQuoted && (hasLower || hasUpper) && hasSymbol && shannonEntropy(seg) >= 3.5) return true;
   }
   return false;
 }
 
-function isLikelyCodeFunctionCall(val: string, sourceText: string, valEndIdx: number): boolean {
+function isLikelyCodeFunctionCall(val: string, sourceText: string, matchStartIdx: number, valEndIdx: number): boolean {
   if (sourceText[valEndIdx] !== '(') return false;
-  if (KNOWN_SECRET_PREFIX_RE.test(val) || !FUNC_CALL_IDENT_RE.test(val)) return false;
-  return !NON_CODE_PAREN_NOTE_RE.test(sourceText.slice(valEndIdx, valEndIdx + 120));
+  if (val !== normalizeFullWidthAlnum(val)) return false;
+  if (KNOWN_SECRET_PREFIX_RE.test(val) || PROVIDER_KEY_TEST_RE.test(val) || !FUNC_CALL_IDENT_RE.test(val)) return false;
+
+  const tail = sourceText.slice(valEndIdx, valEndIdx + 240);
+  if (PAREN_EMPTY_OR_BLOCK_COMMENT_RE.test(tail)) return true;
+
+  const inner = extractSameLineParenInner(sourceText, valEndIdx);
+  const hasExplicitNote = inner !== null && EXPLICIT_ROTATE_EXPIRY_NOTE_RE.test(inner);
+  const lastSeg = val.includes('.') ? val.slice(val.lastIndexOf('.') + 1) : val;
+
+  if (val.includes('.')) {
+    if (hasExplicitNote) return false;
+    if (inner !== null && CRED_PAREN_ANNOTATION_RE.test(inner) && !CODE_FUNC_VERB_RE.test(lastSeg)) return false;
+    return true;
+  }
+  if (CODE_FUNC_VERB_RE.test(val)) return !hasExplicitNote;
+
+  if (/\d/.test(val)) return false;
+  if (inner !== null && (CRED_PAREN_ANNOTATION_RE.test(inner) || hasExplicitNote)) return false;
+
+  const lineStart = sourceText.lastIndexOf('\n', matchStartIdx - 1) + 1;
+  const isCodeDeclLine = /(?:^|[;\s])(?:const|let|var|return)\s+$/.test(sourceText.slice(lineStart, matchStartIdx));
+  if (!isCodeDeclLine && inner !== null) {
+    if (CJK_RE.test(inner) && !/['"`]/.test(inner)) return false;
+    if (inner.includes(':') && !/[?{'"`[]|::/.test(inner)) return false;
+  }
+  return true;
 }
 
 function shouldRedactCredentialAssignment(
   keyName: string,
   val: string,
   isQuoted: boolean,
+  isCjkBracket: boolean,
   sourceText: string,
+  matchStartIdx: number,
   valEndIdx: number,
 ): boolean {
+  const normVal = normalizeFullWidthAlnum(val);
   if (
-    val.length < 8 ||
-    REDACTED_RE.test(val) ||
-    BENIGN_CRED_VALUE_RE.test(val) ||
-    BENIGN_PAREN_PLACEHOLDER_RE.test(val)
+    normVal.length < 8 ||
+    REDACTED_RE.test(normVal) ||
+    BENIGN_CRED_VALUE_RE.test(normVal) ||
+    BENIGN_PAREN_PLACEHOLDER_RE.test(normVal) ||
+    (isCjkBracket && BENIGN_INNER_PLACEHOLDER_RE.test(normVal))
   ) {
     return false;
   }
-  if (!/[\x21-\x7e]/.test(val)) return false;
-  if (CJK_RE.test(val)) return hasStrongAsciiSecretSegment(val);
+  if (!/[\x21-\x7e]/.test(normVal)) return false;
+  if (CJK_RE.test(val)) return hasStrongAsciiSecretSegment(val, keyName, isQuoted);
   if (
     !isQuoted &&
-    (ENV_CODE_REF_RE.test(val) || val.includes('()') || isLikelyCodeFunctionCall(val, sourceText, valEndIdx))
+    (ENV_CODE_REF_RE.test(normVal) ||
+      normVal.includes('()') ||
+      isLikelyCodeFunctionCall(val, sourceText, matchStartIdx, valEndIdx))
   ) {
     return false;
   }
 
   if (!BARE_CRED_KEY_RE.test(keyName)) return true;
 
-  if (!PRINTABLE_ASCII_ONLY_RE.test(val)) return hasStrongAsciiSecretSegment(val);
-  if (val.startsWith('process.env.') || val.startsWith('import.meta.env.') || val.includes('()')) return false;
-  if (!isQuoted && CODE_CHAIN_REF_RE.test(val)) return false;
-  if (ALPHA_WORD_OR_HYPHEN_RE.test(val)) return false;
-  if (KNOWN_SECRET_PREFIX_RE.test(val) || PROVIDER_KEY_TEST_RE.test(val)) return true;
-  if (/\d/.test(val) && /[A-Za-z]/.test(val)) return true;
-  return /[A-Za-z]/.test(val) && /[^A-Za-z0-9]/.test(val) && shannonEntropy(val) >= 3.5;
+  if (!PRINTABLE_ASCII_ONLY_RE.test(normVal)) {
+    if (/\s/.test(normVal)) {
+      return normVal.split(/\s+/).some((tok) => KNOWN_SECRET_PREFIX_RE.test(tok) || PROVIDER_KEY_TEST_RE.test(tok));
+    }
+    return hasStrongAsciiSecretSegment(val, keyName, isQuoted);
+  }
+  if (normVal.startsWith('process.env.') || normVal.startsWith('import.meta.env.') || normVal.includes('()')) return false;
+  if (!isQuoted && CODE_CHAIN_REF_RE.test(normVal)) return false;
+  if (ALPHA_WORD_OR_HYPHEN_RE.test(normVal)) {
+    if (!isQuoted && sourceText[valEndIdx] === '(') {
+      const inner = extractSameLineParenInner(sourceText, valEndIdx);
+      if (inner !== null && CRED_PAREN_ANNOTATION_RE.test(inner) && normVal.length >= 10 && /[a-z]/.test(normVal) && /[A-Z]/.test(normVal)) {
+        return true;
+      }
+    }
+    return false;
+  }
+  if (KNOWN_SECRET_PREFIX_RE.test(normVal) || PROVIDER_KEY_TEST_RE.test(normVal)) return true;
+  if (/\d/.test(normVal) && /[A-Za-z]/.test(normVal)) return true;
+  return /[A-Za-z]/.test(normVal) && /[^A-Za-z0-9]/.test(normVal) && shannonEntropy(normVal) >= 3.5;
 }
 
 function findPublicPemRanges(text: string): Array<{ start: number; end: number }> {
@@ -387,16 +498,36 @@ export function redactSecrets(input: string): SecretRedactionResult {
       sep: string,
       dqVal: string | undefined,
       sqVal: string | undefined,
+      b1Val: string | undefined,
+      b2Val: string | undefined,
+      b3Val: string | undefined,
+      b4Val: string | undefined,
       uVal: string | undefined,
       off: number,
       source: string,
     ) => {
-      const val = dqVal ?? sqVal ?? uVal ?? '';
-      const quote = dqVal !== undefined ? '"' : sqVal !== undefined ? "'" : '';
-      const valStart = off + keyName.length + sep.length + quote.length;
-      if (!shouldRedactCredentialAssignment(keyName, val, quote !== '', source, valStart + val.length)) return full;
+      const val = dqVal ?? sqVal ?? b1Val ?? b2Val ?? b3Val ?? b4Val ?? uVal ?? '';
+      const [openWrap, closeWrap] =
+        dqVal !== undefined
+          ? ['"', '"']
+          : sqVal !== undefined
+            ? ["'", "'"]
+            : b1Val !== undefined
+              ? ['【', '】']
+              : b2Val !== undefined
+                ? ['「', '」']
+                : b3Val !== undefined
+                  ? ['（', '）']
+                  : b4Val !== undefined
+                    ? ['《', '》']
+                    : ['', ''];
+      const isCjkBracket = b1Val !== undefined || b2Val !== undefined || b3Val !== undefined || b4Val !== undefined;
+      const valStart = off + keyName.length + sep.length + openWrap.length;
+      if (!shouldRedactCredentialAssignment(keyName, val, openWrap !== '', isCjkBracket, source, off, valStart + val.length)) {
+        return full;
+      }
       hit('CREDENTIAL_ASSIGNMENT', valStart, valStart + val.length);
-      return `${keyName}${sep}${quote}[REDACTED:CREDENTIAL_ASSIGNMENT]${quote}`;
+      return `${keyName}${sep}${openWrap}[REDACTED:CREDENTIAL_ASSIGNMENT]${closeWrap}`;
     },
   );
   const publicPemRanges = findPublicPemRanges(text);
