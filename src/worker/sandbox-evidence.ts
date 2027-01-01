@@ -34,24 +34,33 @@ const PRIVATE_STATIC_PAYLOAD_DIGESTS = new Set<string>([
   '61b1a15ae93260005a13f6d7a5235aa3380bf617d3c8577492b5edae10c49f55',
 ]);
 
+type Es2025SetOps<T> = {
+  union: (o: unknown) => Set<T>; intersection: (o: unknown) => Set<T>;
+  difference: (o: unknown) => Set<T>; symmetricDifference: (o: unknown) => Set<T>;
+  isSubsetOf: (o: unknown) => boolean; isSupersetOf: (o: unknown) => boolean; isDisjointFrom: (o: unknown) => boolean;
+};
+
 function createFrozenReadonlySet<T>(backing: Set<T>): ReadonlySet<T> {
-  const view: ReadonlySet<T> = {
+  const ops = backing as unknown as Es2025SetOps<T>;
+  const frozen: ReadonlySet<T> = Object.freeze({
     get size() { return backing.size; },
     has: (v: T) => backing.has(v),
     entries: () => backing.entries(),
     keys: () => backing.keys(),
     values: () => backing.values(),
     [Symbol.iterator]: () => backing[Symbol.iterator](),
-    forEach(cb, thisArg) { backing.forEach((v) => cb.call(thisArg, v, v, view)); },
-    union: <U>(o: ReadonlySetLike<U>) => backing.union(o),
-    intersection: <U>(o: ReadonlySetLike<U>) => backing.intersection(o),
-    difference: <U>(o: ReadonlySetLike<U>) => backing.difference(o),
-    symmetricDifference: <U>(o: ReadonlySetLike<U>) => backing.symmetricDifference(o),
-    isSubsetOf: (o: ReadonlySetLike<unknown>) => backing.isSubsetOf(o),
-    isSupersetOf: (o: ReadonlySetLike<unknown>) => backing.isSupersetOf(o),
-    isDisjointFrom: (o: ReadonlySetLike<unknown>) => backing.isDisjointFrom(o),
-  };
-  return Object.freeze(view);
+    forEach(cb: (v: T, v2: T, s: ReadonlySet<T>) => void, thisArg?: unknown) {
+      backing.forEach((v) => cb.call(thisArg, v, v, frozen));
+    },
+    union: (o: unknown) => ops.union(o),
+    intersection: (o: unknown) => ops.intersection(o),
+    difference: (o: unknown) => ops.difference(o),
+    symmetricDifference: (o: unknown) => ops.symmetricDifference(o),
+    isSubsetOf: (o: unknown) => ops.isSubsetOf(o),
+    isSupersetOf: (o: unknown) => ops.isSupersetOf(o),
+    isDisjointFrom: (o: unknown) => ops.isDisjointFrom(o),
+  }) as unknown as ReadonlySet<T>;
+  return frozen;
 }
 
 export const KNOWN_STATIC_FIXTURE_CAPTURE_IDS: ReadonlySet<string> = createFrozenReadonlySet(PRIVATE_STATIC_CAPTURE_IDS);
