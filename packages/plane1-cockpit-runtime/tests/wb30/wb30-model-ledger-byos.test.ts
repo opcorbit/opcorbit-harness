@@ -23,11 +23,23 @@ import { afterEach, describe, expect, it } from 'vitest';
 import {
   WB30_ROUTE_PREFIX,
   createWb30Runtime,
+  wb30Ok,
+  type Wb30LiveExecutorPort,
   type BotUsageResult,
   type ModelConfigResult,
   type Wb30ActorContext,
   type Wb30Space,
 } from '../../src/wb30/index.ts';
+
+const liveExecutor: Wb30LiveExecutorPort = {
+  async prepareRun({ connectionId, configuredModelId, operationId }) {
+    return wb30Ok({ preparedId: operationId, connectionId, configuredModelId,
+      executionChannel: 'byos_internal_self_use' as const, releaseUnused() {} });
+  },
+  launchPreparedRun() {},
+  getRun: () => null,
+  requestStop: async () => wb30Ok({ state: 'stopping' as const }),
+};
 
 const TENANT_MAIN = 'tenant-pr2b1-main';
 const TENANT_FOREIGN = 'tenant-pr2b1-foreign';
@@ -669,7 +681,7 @@ describe('PR-2B-1 · WB30 B3 availableConnections, cachedInputTokens/actualModel
   });
 
   it('supports zero-cent BYOS budget reservation across 5 rounds with tiny budgetCents=10, records unknownCostRequestIds, and defaults reserveForRun to 0 cents for byos_internal_self_use', async () => {
-    const runtime = createWb30Runtime();
+    const runtime = createWb30Runtime({ liveExecutor });
     const owner = makeActor({ actorId: 'actor-byos-zero', role: 'owner' });
     runtime.host.grantActor(owner, { allowedProjectIds: ['proj-alpha'] });
 
@@ -863,23 +875,23 @@ describe('PR-2B-1 · WB30 B3 availableConnections, cachedInputTokens/actualModel
       );
       expect(resv).not.toBeNull();
       expect(resv?.reservedCents).toBe(0);
-      // Wave 1 ThreadService still executes via offlineExecutor: all 4 views MUST agree 100% (0 split!).
-      expect(resv?.actualExecutionChannel).toBe('offline-stub');
-      expect(resv?.actualModelVersion).toBe('offline-stub-v1');
+      // Live execution: all 4 views MUST agree 100% (0 split!).
+      expect(resv?.actualExecutionChannel).toBe('byos_internal_self_use');
+      expect(resv?.actualModelVersion).toBe('gemini-4-neon');
 
       const snap = await runtime.modelStore.getRunSnapshot(
         TENANT_MAIN,
         convData.runId,
       );
-      expect(snap?.actualExecutionChannel).toBe('offline-stub');
-      expect(snap?.actualModelVersion).toBe('offline-stub-v1');
+      expect(snap?.actualExecutionChannel).toBe('byos_internal_self_use');
+      expect(snap?.actualModelVersion).toBe('gemini-4-neon');
 
       const ledgerEntry = await runtime.modelStore.getUsageEntryByRequest(
         TENANT_MAIN,
         convData.requestId,
       );
-      expect(ledgerEntry?.actualExecutionChannel).toBe('offline-stub');
-      expect(ledgerEntry?.actualModelVersion).toBe('offline-stub-v1');
+      expect(ledgerEntry?.actualExecutionChannel).toBe('byos_internal_self_use');
+      expect(ledgerEntry?.actualModelVersion).toBe('gemini-4-neon');
 
       const runRes = await runtime.dispatch({
         method: 'GET',
@@ -889,7 +901,7 @@ describe('PR-2B-1 · WB30 B3 availableConnections, cachedInputTokens/actualModel
       expect(runRes.ok).toBe(true);
       if (runRes.ok) {
         const runView = runRes.data as { actualExecutionChannel: string };
-        expect(runView.actualExecutionChannel).toBe('offline-stub');
+        expect(runView.actualExecutionChannel).toBe('byos_internal_self_use');
       }
     }
 
@@ -909,8 +921,8 @@ describe('PR-2B-1 · WB30 B3 availableConnections, cachedInputTokens/actualModel
       const body = byosE2eUsage.data as BotUsageResult;
       expect(body.entries).toHaveLength(3);
       for (const entry of body.entries) {
-        expect(entry.actualExecutionChannel).toBe('offline-stub');
-        expect(entry.actualModelVersion).toBe('offline-stub-v1');
+        expect(entry.actualExecutionChannel).toBe('byos_internal_self_use');
+        expect(entry.actualModelVersion).toBe('gemini-4-neon');
       }
     }
 
@@ -1731,6 +1743,7 @@ describe('PR-2B-1 · WB30 B3 availableConnections, cachedInputTokens/actualModel
 
   it('respects custom estimateRunCostCents callback over zero-cent BYOS default and fails closed (422) when BYOS connection is unavailable (PR49-G-01/N-05)', async () => {
     const customRuntime = createWb30Runtime({
+      liveExecutor,
       estimateRunCostCents: () => 7,
     });
     const owner = makeActor({ actorId: 'actor-custom-est', role: 'owner' });
@@ -1817,7 +1830,8 @@ describe('PR-2B-1 · WB30 B3 availableConnections, cachedInputTokens/actualModel
         data.requestId,
       );
       expect(resv?.reservedCents).toBe(7);
-      expect(resv?.actualExecutionChannel).toBe('offline-stub');
+      expect(resv?.actualExecutionChannel).toBe('byos_internal_self_use');
+      expect(resv?.actualModelVersion).toBe('gemini-4-neon');
     }
 
     // Marking conn-byos-agy unavailable MUST Fail-Closed with 422 CAPABILITY_UNSUPPORTED.
