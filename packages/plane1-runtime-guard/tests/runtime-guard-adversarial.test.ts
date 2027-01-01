@@ -235,6 +235,141 @@ describe('C01 revocation and launch scheduling', () => {
     expect(await action).toMatchObject([{ status: 'rejected', reason: fencedAt(9) }]);
     expect(callback).not.toHaveBeenCalled();
   });
+
+  it('G-02: fences late launches arriving during in-flight C01 revocation with or without live runs and allows subsequent launches', async () => {
+    // Mutant A: 0 live runs when handleC01RevocationSignal starts
+    const supervisorA = supervisorWith();
+    const c01A = supervisorA.handleC01RevocationSignal({ partitionKey: partitionA, policyEpoch: 9 });
+    const lateA = Promise.allSettled([supervisorA.spawnManaged(launchOptions('late-mutant-a'))]);
+    const [reportsA, settledA] = await Promise.all([c01A, lateA]);
+    expect(reportsA).toEqual([]);
+    expect(settledA).toMatchObject([{ status: 'rejected', reason: fencedAt(9) }]);
+    expect(supervisorA.getActiveRuns()).toEqual([]);
+    expect(await supervisorA.sessionFenceRegistry.getFenceRecord('late-mutant-a')).toMatchObject({
+      sessionId: 'late-mutant-a',
+      policyEpoch: 9,
+    });
+
+    // Mutant B: live run already active when handleC01RevocationSignal starts
+    const supervisorB = supervisorWith();
+    const liveRun = await supervisorB.spawnManaged(launchOptions('live-mutant-b'));
+    expect(isProcessGroupAlive(liveRun.pgid)).toBe(true);
+    const c01B = supervisorB.handleC01RevocationSignal({ partitionKey: partitionA, policyEpoch: 10 });
+    const lateB = Promise.allSettled([supervisorB.spawnManaged(launchOptions('late-mutant-b'))]);
+    const [reportsB, settledB] = await Promise.all([c01B, lateB]);
+    expect(reportsB.map(({ sessionId }) => sessionId)).toEqual(['live-mutant-b']);
+    expect(isProcessGroupAlive(liveRun.pgid)).toBe(false);
+    expect(settledB).toMatchObject([{ status: 'rejected', reason: fencedAt(10) }]);
+    expect(supervisorB.getActiveRuns()).toEqual([]);
+    expect(await supervisorB.sessionFenceRegistry.getFenceRecord('late-mutant-b')).toMatchObject({
+      sessionId: 'late-mutant-b',
+      policyEpoch: 10,
+    });
+
+    // Fresh non-overlapping launch after C01 resolves must still succeed
+    const fresh = await supervisorB.spawnManaged(launchOptions('fresh-after-c01'));
+    expect(fresh.isActive()).toBe(true);
+    expect(isProcessGroupAlive(fresh.pgid)).toBe(true);
+  });
+
+  it('F-01: returns merged higher-epoch records when delayed store.list() races with fenceSession()', async () => {
+    const listStarted = gate();
+    const releaseList = gate();
+    class DelayedListFenceStore extends InMemorySessionFenceStore {
+      override async list(): Promise<readonly SessionFenceRecord[]> {
+        const staleSnapshot = await super.list();
+        listStarted.open();
+        await releaseList.pending;
+        return staleSnapshot;
+      }
+    }
+    const store = new DelayedListFenceStore();
+    const registry = new SessionFenceRegistry({ store });
+    await registry.fenceSession({
+      sessionId: 'list-race',
+      policyEpoch: 5,
+      controlEpoch: 10,
+      reason: 'initial_fence',
+    });
+
+    const listPromise = registry.listFencedSessions();
+    await listStarted.pending;
+    try {
+      await registry.fenceSession({
+        sessionId: 'list-race',
+        policyEpoch: 12,
+        controlEpoch: 20,
+        reason: 'upgraded_fence',
+      });
+    } finally {
+      releaseList.open();
+    }
+    const listed = await listPromise;
+    expect(listed).toEqual([
+      expect.objectContaining({
+        sessionId: 'list-race',
+        policyEpoch: 12,
+        controlEpoch: 20,
+      }),
+    ]);
+    expect(await registry.getFenceRecord('list-race')).toMatchObject({
+      sessionId: 'list-race',
+      policyEpoch: 12,
+      controlEpoch: 20,
+    });
+  });
+
+  it('F-02: preserves newer fence metadata when a delayed lower-epoch putAtomic resolves last', async () => {
+    const staleEntered = gate();
+    const releaseStale = gate();
+    class DelayedStalePutStore extends InMemorySessionFenceStore {
+      override async putAtomic(record: SessionFenceRecord): Promise<SessionFenceRecord> {
+        if (record.policyEpoch === 7) {
+          staleEntered.open();
+          await releaseStale.pending;
+          return record;
+        }
+        return await super.putAtomic(record);
+      }
+    }
+    const store = new DelayedStalePutStore();
+    const registry = new SessionFenceRegistry({ store });
+
+    const staleWrite = registry.fenceSession({
+      sessionId: 'meta-race',
+      policyEpoch: 7,
+      reason: 'stale_reason',
+      fencedAt: '2026-01-01T00:00:00.000Z',
+    });
+    await staleEntered.pending;
+    try {
+      await registry.fenceSession({
+        sessionId: 'meta-race',
+        policyEpoch: 11,
+        controlEpoch: 16,
+        reason: 'newer_reason',
+        runId: 'run-11',
+        pgid: 4242,
+        actorId: 'actor-11',
+        fencedAt: '2026-01-02T00:00:00.000Z',
+      });
+    } finally {
+      releaseStale.open();
+    }
+    const staleResult = await staleWrite;
+    const expected = {
+      sessionId: 'meta-race',
+      policyEpoch: 11,
+      controlEpoch: 16,
+      reason: 'newer_reason',
+      runId: 'run-11',
+      pgid: 4242,
+      actorId: 'actor-11',
+      fencedAt: '2026-01-02T00:00:00.000Z',
+    };
+    expect(staleResult).toEqual(expected);
+    expect(await registry.getFenceRecord('meta-race')).toEqual(expected);
+  });
 });
 
 describe('C01 validation and scope isolation', () => {
@@ -249,7 +384,7 @@ describe('C01 validation and scope isolation', () => {
       { partitionKey: running.partitionKey, ...poison },
       { partitionKey: running.partitionKey, payload: deep },
       { PartitionKey: running.partitionKey },
-      { partitionKey: '' }, { partitionKey: '   ' }, { partitionKey: '\t' },
+      { partitionKey: '' }, { partitionKey: '   ' }, { partitionKey: '\t' }, { partitionKey: ':*' },
       { tenantId: marker + '\u0000' }, { partitionKey: running.partitionKey, policyEpoch: marker },
       ...[NaN, Infinity, -1, 0.5, Number.MAX_SAFE_INTEGER + 1].map((policyEpoch) =>
         ({ partitionKey: running.partitionKey, policyEpoch })),
@@ -293,6 +428,54 @@ describe('C01 validation and scope isolation', () => {
       expect(isProcessGroupAlive(run.pgid)).toBe(true);
       await expect(supervisor.sessionFenceRegistry.assertResumeAllowed(run.sessionId)).resolves.toBeUndefined();
     }
+  });
+
+  it('G-01: snapshots descriptor values once so a hostile Proxy get trap cannot redirect revocation to another tenant', async () => {
+    const supervisor = supervisorWith();
+    const [victimA, victimB] = await Promise.all([
+      supervisor.spawnManaged(launchOptions('proxy-victim-a', { tenantId: tenantA, partitionKey: partitionA })),
+      supervisor.spawnManaged(launchOptions('proxy-victim-b', { tenantId: tenantB, partitionKey: `${tenantB}:${spaceA}` })),
+    ]);
+    const getTrap = vi.fn((_target: C01RevocationSignalLike, prop: string | symbol) =>
+      prop === 'partitionKey' ? `${tenantB}:*` : undefined,
+    );
+    const hostileProxy = new Proxy<C01RevocationSignalLike>(
+      { partitionKey: partitionA, policyEpoch: 9 },
+      { get: getTrap },
+    );
+
+    const reports = await supervisor.handleC01RevocationSignal(hostileProxy);
+    expect(getTrap).not.toHaveBeenCalled();
+    expect(reports.map(({ sessionId }) => sessionId)).toEqual(['proxy-victim-a']);
+    expect(isProcessGroupAlive(victimA.pgid)).toBe(false);
+    expect(isProcessGroupAlive(victimB.pgid)).toBe(true);
+    expect(await supervisor.sessionFenceRegistry.isFenced('proxy-victim-b')).toBe(false);
+  });
+
+  it('G-03/F-05: rejects empty-prefix wildcard partitionKey ":*" with fixed TypeError', async () => {
+    const supervisor = supervisorWith();
+    const running = await supervisor.spawnManaged(launchOptions('wildcard-guard'));
+    await expect(
+      supervisor.handleC01RevocationSignal({ partitionKey: ':*', policyEpoch: 9 }),
+    ).rejects.toThrow(new TypeError('Invalid C01 revocation signal'));
+    expect(running.isActive()).toBe(true);
+    expect(isProcessGroupAlive(running.pgid)).toBe(true);
+    expect(await supervisor.sessionFenceRegistry.isFenced('wildcard-guard')).toBe(false);
+  });
+
+  it('F-03: canonicalizes padded sessionId in spawnManaged so C01 revocation and fencing match cleanly', async () => {
+    const supervisor = supervisorWith();
+    await expect(supervisor.spawnManaged(launchOptions('   '))).rejects.toThrow(TypeError);
+    const padded = await supervisor.spawnManaged(launchOptions(' target '));
+    expect(padded.sessionId).toBe('target');
+    const reports = await supervisor.handleC01RevocationSignal({ sessionId: 'target', policyEpoch: 9 });
+    expect(reports.map(({ sessionId }) => sessionId)).toEqual(['target']);
+    expect(isProcessGroupAlive(padded.pgid)).toBe(false);
+    expect(await supervisor.sessionFenceRegistry.getFenceRecord('target')).toMatchObject({
+      sessionId: 'target',
+      policyEpoch: 9,
+    });
+    await expect(supervisor.spawnManaged(launchOptions(' target '))).rejects.toMatchObject(fencedAt(9));
   });
 });
 

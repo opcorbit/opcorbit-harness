@@ -228,11 +228,21 @@ export class SessionFenceRegistry {
 
   private remember(record: SessionFenceRecord): SessionFenceRecord {
     const current = this.localCache.get(record.sessionId);
-    const controlEpoch = Math.max(record.controlEpoch ?? 0, current?.controlEpoch ?? 0);
-    const merged = {
-      ...record,
+    const currentControl = current?.controlEpoch ?? -1;
+    const recordControl = record.controlEpoch ?? -1;
+    const currentWins =
+      current !== undefined &&
+      (current.policyEpoch > record.policyEpoch ||
+        (current.policyEpoch === record.policyEpoch && currentControl > recordControl));
+    const base = currentWins ? current : record;
+    const hasControlEpoch =
+      record.controlEpoch !== undefined || current?.controlEpoch !== undefined;
+    const merged: SessionFenceRecord = {
+      ...base,
       policyEpoch: Math.max(record.policyEpoch, current?.policyEpoch ?? 0),
-      ...(record.controlEpoch !== undefined || current?.controlEpoch !== undefined ? { controlEpoch } : {}),
+      ...(hasControlEpoch
+        ? { controlEpoch: Math.max(record.controlEpoch ?? 0, current?.controlEpoch ?? 0) }
+        : {}),
     };
     this.localCache.set(record.sessionId, merged);
     return merged;
@@ -367,10 +377,8 @@ export class SessionFenceRegistry {
 
   async listFencedSessions(): Promise<readonly SessionFenceRecord[]> {
     const list = await this.store.list();
-    for (const rec of list) {
-      this.remember(rec);
-    }
+    const merged = list.map((rec) => this.remember(rec));
     this.hydrated = true;
-    return list;
+    return merged;
   }
 }

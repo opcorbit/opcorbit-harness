@@ -566,6 +566,108 @@ interface InternalManagedEntry {
   releaseResources: (reason: string) => boolean;
 }
 
+interface ValidatedC01Revocation {
+  readonly runId?: string;
+  readonly sessionId?: string;
+  readonly tenantId?: string;
+  readonly partitionKey?: string;
+  readonly policyEpoch?: number;
+  readonly controlEpoch?: number;
+  readonly reason: string;
+}
+
+type PendingLaunch = SpawnManagedProcessOptions & {
+  readonly runId: string;
+  readonly sessionId: string;
+};
+
+const C01_SCOPE_FIELDS = ['runId', 'sessionId', 'tenantId', 'partitionKey'] as const;
+const C01_EPOCH_FIELDS = ['policyEpoch', 'controlEpoch'] as const;
+const C01_ALLOWED_FIELDS = new Set<string>([
+  ...C01_SCOPE_FIELDS,
+  ...C01_EPOCH_FIELDS,
+  'reason',
+]);
+
+function validateC01RevocationSignal(
+  signal: C01RevocationSignalLike,
+): ValidatedC01Revocation {
+  if (!signal || typeof signal !== 'object' || Object.getPrototypeOf(signal) !== Object.prototype) {
+    throw new TypeError('Invalid C01 revocation signal');
+  }
+  const snapshot: Record<string, unknown> = Object.create(null);
+  for (const field of Reflect.ownKeys(signal)) {
+    if (typeof field !== 'string' || !C01_ALLOWED_FIELDS.has(field)) {
+      throw new TypeError('Invalid C01 revocation signal');
+    }
+    const desc = Object.getOwnPropertyDescriptor(signal, field);
+    if (!desc || !Object.hasOwn(desc, 'value')) {
+      throw new TypeError('Invalid C01 revocation signal');
+    }
+    snapshot[field] = desc.value;
+  }
+  if (!C01_SCOPE_FIELDS.some((field) => snapshot[field] !== undefined)) {
+    throw new TypeError('Invalid C01 revocation signal');
+  }
+  for (const field of C01_SCOPE_FIELDS) {
+    const value = snapshot[field];
+    if (
+      value !== undefined &&
+      (typeof value !== 'string' || value.length === 0 || /\s|[\x00-\x1f\x7f]/u.test(value))
+    ) {
+      throw new TypeError('Invalid C01 revocation signal');
+    }
+  }
+  if (
+    typeof snapshot.partitionKey === 'string' &&
+    snapshot.partitionKey.endsWith(':*') &&
+    snapshot.partitionKey.length <= 2
+  ) {
+    throw new TypeError('Invalid C01 revocation signal');
+  }
+  for (const field of C01_EPOCH_FIELDS) {
+    const value = snapshot[field];
+    if (value !== undefined && (!Number.isSafeInteger(value) || (value as number) < 0)) {
+      throw new TypeError('Invalid C01 revocation signal');
+    }
+  }
+  if (snapshot.reason !== undefined && typeof snapshot.reason !== 'string') {
+    throw new TypeError('Invalid C01 revocation signal');
+  }
+  return {
+    runId: snapshot.runId as string | undefined,
+    sessionId: snapshot.sessionId as string | undefined,
+    tenantId: snapshot.tenantId as string | undefined,
+    partitionKey: snapshot.partitionKey as string | undefined,
+    policyEpoch: snapshot.policyEpoch as number | undefined,
+    controlEpoch: snapshot.controlEpoch as number | undefined,
+    reason: (snapshot.reason as string | undefined) ?? 'c01_revocation',
+  };
+}
+
+function matchesC01Revocation(
+  target: Pick<SpawnManagedProcessOptions, (typeof C01_SCOPE_FIELDS)[number]>,
+  revocation: ValidatedC01Revocation,
+): boolean {
+  if (revocation.runId && target.runId !== revocation.runId) return false;
+  if (revocation.sessionId && target.sessionId !== revocation.sessionId) return false;
+  if (revocation.tenantId && target.tenantId !== revocation.tenantId) return false;
+  if (revocation.partitionKey) {
+    if (revocation.partitionKey.endsWith(':*')) {
+      const prefix = revocation.partitionKey.slice(0, -2);
+      if (
+        target.tenantId !== prefix &&
+        !(target.partitionKey?.startsWith(`${prefix}:`) ?? false)
+      ) {
+        return false;
+      }
+    } else if (target.partitionKey !== revocation.partitionKey) {
+      return false;
+    }
+  }
+  return true;
+}
+
 /**
  * R1-05b C01 POSIX Process Group Supervisor (`ProcessGroupSupervisor`).
  *
@@ -585,7 +687,8 @@ export class ProcessGroupSupervisor {
   private readonly defaultPollIntervalMs: number;
   private readonly auditSink?: GuardAuditSink;
   private readonly entries = new Map<string, InternalManagedEntry>();
-  private readonly pendingLaunches = new Set<SpawnManagedProcessOptions>();
+  private readonly pendingLaunches = new Set<PendingLaunch>();
+  private readonly activeRevocations = new Set<ValidatedC01Revocation>();
 
   constructor(options: ProcessGroupSupervisorOptions = {}) {
     this.sessionFenceRegistry =
@@ -603,6 +706,44 @@ export class ProcessGroupSupervisor {
     this.auditSink = options.auditSink;
   }
 
+  private findMatchingActiveRevocations(
+    target: Pick<SpawnManagedProcessOptions, (typeof C01_SCOPE_FIELDS)[number]>,
+  ): ValidatedC01Revocation[] {
+    const matched: ValidatedC01Revocation[] = [];
+    for (const revocation of this.activeRevocations) {
+      if (matchesC01Revocation(target, revocation)) {
+        matched.push(revocation);
+      }
+    }
+    return matched;
+  }
+
+  private async fencePendingIfActiveRevocation(pending: PendingLaunch): Promise<void> {
+    const matched = this.findMatchingActiveRevocations(pending);
+    if (matched.length === 0) return;
+    let maxPolicyEpoch = pending.policyEpoch;
+    let hasControlEpoch = pending.controlEpoch !== undefined;
+    let maxControlEpoch = pending.controlEpoch ?? 0;
+    let reason = matched[0]!.reason;
+    for (const revocation of matched) {
+      if (revocation.policyEpoch !== undefined) {
+        maxPolicyEpoch = Math.max(maxPolicyEpoch, revocation.policyEpoch);
+      }
+      if (revocation.controlEpoch !== undefined) {
+        hasControlEpoch = true;
+        maxControlEpoch = Math.max(maxControlEpoch, revocation.controlEpoch);
+      }
+      reason = revocation.reason;
+    }
+    await this.sessionFenceRegistry.fenceSession({
+      sessionId: pending.sessionId,
+      runId: pending.runId,
+      policyEpoch: maxPolicyEpoch,
+      ...(hasControlEpoch ? { controlEpoch: maxControlEpoch } : {}),
+      reason,
+    });
+  }
+
   /**
    * Spawns a BYOS subprocess in its own detached POSIX process group (`detached: true`).
    * If `isResume` is true (or even on fresh launch of an already-fenced sessionId),
@@ -611,14 +752,28 @@ export class ProcessGroupSupervisor {
   async spawnManaged(
     options: SpawnManagedProcessOptions,
   ): Promise<ManagedSubprocessHandle> {
+    const sessionId = typeof options.sessionId === 'string' ? options.sessionId.trim() : '';
+    if (!sessionId) {
+      throw new TypeError('sessionId must be a non-empty string');
+    }
     const runId = options.runId ?? `run_${randomUUID()}`;
     const fenceToken = `${runId}:${randomUUID()}`;
 
     // Always block resuming (or re-entering) any permanently fenced sessionId
-    const pending = { ...options, runId };
+    const pending: PendingLaunch = { ...options, runId, sessionId };
     this.pendingLaunches.add(pending);
     try {
-      await this.sessionFenceRegistry.assertResumeAllowed(options.sessionId);
+      this.sessionFenceRegistry.assertResumeAllowedSync(sessionId);
+      if (this.findMatchingActiveRevocations(pending).length > 0) {
+        await this.fencePendingIfActiveRevocation(pending);
+        this.sessionFenceRegistry.assertResumeAllowedSync(sessionId);
+      }
+      await this.sessionFenceRegistry.assertResumeAllowed(sessionId);
+      this.sessionFenceRegistry.assertResumeAllowedSync(sessionId);
+      if (this.findMatchingActiveRevocations(pending).length > 0) {
+        await this.fencePendingIfActiveRevocation(pending);
+        this.sessionFenceRegistry.assertResumeAllowedSync(sessionId);
+      }
     } finally {
       this.pendingLaunches.delete(pending);
     }
@@ -628,7 +783,6 @@ export class ProcessGroupSupervisor {
       ...(options.env ?? process.env),
       [OPCORBIT_GUARD_FENCE_ENV_KEY]: fenceToken,
     };
-    this.sessionFenceRegistry.assertResumeAllowedSync(options.sessionId);
     const child = spawn(options.command, args, {
       cwd: options.cwd,
       env: spawnEnv,
@@ -737,7 +891,7 @@ export class ProcessGroupSupervisor {
       const effectiveControlEpoch = termOpts?.controlEpoch === undefined
         ? options.controlEpoch : Math.max(options.controlEpoch ?? 0, termOpts.controlEpoch);
       const fence = () => this.sessionFenceRegistry.fenceSession({
-        sessionId: options.sessionId, policyEpoch: effectivePolicyEpoch,
+        sessionId, policyEpoch: effectivePolicyEpoch,
         controlEpoch: effectiveControlEpoch, reason, runId, pgid,
       });
       if (entry.terminatingPromise) {
@@ -765,7 +919,7 @@ export class ProcessGroupSupervisor {
 
         const report: ProcessGroupTerminationReport = {
           ...rawReport,
-          sessionId: options.sessionId,
+          sessionId,
           runId,
           fencedRecord,
         };
@@ -783,7 +937,7 @@ export class ProcessGroupSupervisor {
             action: 'process_group_terminated',
             severity: 'critical',
             reason,
-            sessionId: options.sessionId,
+            sessionId,
             runId,
             policyEpoch: fencedRecord.policyEpoch,
             controlEpoch: fencedRecord.controlEpoch,
@@ -806,7 +960,7 @@ export class ProcessGroupSupervisor {
 
     const handle: ManagedSubprocessHandle = {
       runId,
-      sessionId: options.sessionId,
+      sessionId,
       pid,
       pgid,
       fenceToken,
@@ -832,7 +986,7 @@ export class ProcessGroupSupervisor {
       ? this.permissionEnforcer.createStreamGuard(
           {
             config: options.permissionConfig,
-            sessionId: options.sessionId,
+            sessionId,
             runId,
           },
           (err) => {
@@ -887,7 +1041,7 @@ export class ProcessGroupSupervisor {
             .then((rawReport) => {
               entry.terminationReport = {
                 ...rawReport,
-                sessionId: options.sessionId,
+                sessionId,
                 runId,
                 fencedRecord: null,
               };
@@ -962,59 +1116,71 @@ export class ProcessGroupSupervisor {
   async handleC01RevocationSignal(
     signal: C01RevocationSignalLike,
   ): Promise<readonly ProcessGroupTerminationReport[]> {
-    const scopeFields = ['runId', 'sessionId', 'tenantId', 'partitionKey'] as const;
-    const epochFields = ['policyEpoch', 'controlEpoch'] as const;
-    const allowedFields: readonly string[] = [...scopeFields, ...epochFields, 'reason'];
-    if (!signal || typeof signal !== 'object' || Object.getPrototypeOf(signal) !== Object.prototype ||
-        Reflect.ownKeys(signal).some((field) => typeof field !== 'string' || !allowedFields.includes(field) ||
-          !Object.hasOwn(Object.getOwnPropertyDescriptor(signal, field)!, 'value')) ||
-        !scopeFields.some((field) => Object.hasOwn(signal, field) && signal[field] !== undefined) ||
-        scopeFields.some((field) => signal[field] !== undefined &&
-          (typeof signal[field] !== 'string' || !signal[field] || /\s|[\x00-\x1f\x7f]/u.test(signal[field]))) ||
-        epochFields.some((field) => signal[field] !== undefined &&
-          (!Number.isSafeInteger(signal[field]) || signal[field] < 0)) ||
-        (signal.reason !== undefined && typeof signal.reason !== 'string')) {
-      throw new TypeError('Invalid C01 revocation signal');
-    }
-    const matches = (h: Pick<SpawnManagedProcessOptions, (typeof scopeFields)[number]>) => {
-      if (signal.runId && h.runId !== signal.runId) return false;
-      if (signal.sessionId && h.sessionId !== signal.sessionId) return false;
-      if (signal.tenantId && h.tenantId !== signal.tenantId) return false;
-      if (signal.partitionKey) {
-        if (signal.partitionKey.endsWith(':*')) {
-          const prefix = signal.partitionKey.slice(0, -2);
-          if (
-            h.tenantId !== prefix &&
-            !(h.partitionKey?.startsWith(`${prefix}:`) ?? false)
-          ) {
-            return false;
-          }
-        } else if (h.partitionKey !== signal.partitionKey) {
-          return false;
-        }
-      }
-      return true;
-    };
+    const validated = validateC01RevocationSignal(signal);
+    const handledEntries = new Set<InternalManagedEntry>();
+    const handledPending = new Set<PendingLaunch>();
+    const allReports: ProcessGroupTerminationReport[] = [];
 
-    const terminations = [...this.entries.values()]
-      .filter((entry) => entry.active && matches(entry.handle))
-      .map((entry) =>
-        entry.handle.terminate({
-          reason: signal.reason ?? 'c01_revocation',
-          policyEpoch: signal.policyEpoch,
-          controlEpoch: signal.controlEpoch,
-        }),
-      );
-    const pendingFences = [...this.pendingLaunches].filter(matches).map((pending) =>
-      this.sessionFenceRegistry.fenceSession({
-        sessionId: pending.sessionId, runId: pending.runId,
-        policyEpoch: Math.max(pending.policyEpoch, signal.policyEpoch ?? 0),
-        controlEpoch: signal.controlEpoch === undefined ? pending.controlEpoch
-          : Math.max(pending.controlEpoch ?? 0, signal.controlEpoch),
-        reason: signal.reason ?? 'c01_revocation',
-      }));
-    const [reports] = await Promise.all([Promise.all(terminations), Promise.all(pendingFences)]);
-    return reports;
+    this.activeRevocations.add(validated);
+    try {
+      let pass = 0;
+      while (true) {
+        const newTerminations: Promise<ProcessGroupTerminationReport>[] = [];
+        for (const entry of this.entries.values()) {
+          if (
+            entry.active &&
+            !handledEntries.has(entry) &&
+            matchesC01Revocation(entry.handle, validated)
+          ) {
+            handledEntries.add(entry);
+            newTerminations.push(
+              entry.handle.terminate({
+                reason: validated.reason,
+                policyEpoch: validated.policyEpoch,
+                controlEpoch: validated.controlEpoch,
+              }),
+            );
+          }
+        }
+
+        const newPendingFences: Promise<SessionFenceRecord>[] = [];
+        for (const pending of this.pendingLaunches) {
+          if (!handledPending.has(pending) && matchesC01Revocation(pending, validated)) {
+            handledPending.add(pending);
+            newPendingFences.push(
+              this.sessionFenceRegistry.fenceSession({
+                sessionId: pending.sessionId,
+                runId: pending.runId,
+                policyEpoch: Math.max(pending.policyEpoch, validated.policyEpoch ?? 0),
+                ...(validated.controlEpoch !== undefined || pending.controlEpoch !== undefined
+                  ? {
+                      controlEpoch:
+                        validated.controlEpoch === undefined
+                          ? pending.controlEpoch
+                          : Math.max(pending.controlEpoch ?? 0, validated.controlEpoch),
+                    }
+                  : {}),
+                reason: validated.reason,
+              }),
+            );
+          }
+        }
+
+        if (pass > 0 && newTerminations.length === 0 && newPendingFences.length === 0) {
+          break;
+        }
+
+        const [reports] = await Promise.all([
+          Promise.all(newTerminations),
+          Promise.all(newPendingFences),
+        ]);
+        allReports.push(...reports);
+        pass++;
+      }
+    } finally {
+      this.activeRevocations.delete(validated);
+    }
+    return allReports;
   }
 
   /**
