@@ -93,6 +93,7 @@ import {
   createModelService,
   registerModelRoutes,
   type ModelBudgetAndLedgerPort,
+  type ModelConnectionDescriptor,
   type ModelService,
   type ModelServicePorts,
 } from './model/index.ts';
@@ -438,6 +439,13 @@ export function createWb30Runtime(options?: Wb30RuntimeOptions): Wb30Runtime {
         // (preserves standalone Wave A tests that seed directoryStore only).
         return wb30Ok(null);
       }
+      const connection = await modelStore.getConnection(
+        actor.tenantId,
+        existingModel.connectionId,
+      );
+      const isByosInternalSelfUse =
+        connection !== null &&
+        connection.executionChannel === 'byos_internal_self_use';
       const estimatedCostCents = options?.estimateRunCostCents
         ? options.estimateRunCostCents({
             botId: existingModel.botId,
@@ -446,7 +454,15 @@ export function createWb30Runtime(options?: Wb30RuntimeOptions): Wb30Runtime {
             currency: existingModel.currency,
             billingOwner: existingModel.billingOwner,
           })
-        : defaultEstimatedCost;
+        : isByosInternalSelfUse
+          ? 0
+          : defaultEstimatedCost;
+      const actualExecutionChannel = isByosInternalSelfUse
+        ? 'byos_internal_self_use'
+        : input.actualExecutionChannel;
+      const actualModelVersion = isByosInternalSelfUse
+        ? existingModel.defaultModelId
+        : input.actualModelVersion;
 
       const reserveOpId = `op_rsv_${sha256Hex(`${input.operationId}:${input.requestId}`).slice(0, 24)}`;
       const reserveRes = await modelRef.reserveBudget(actor, {
@@ -459,8 +475,8 @@ export function createWb30Runtime(options?: Wb30RuntimeOptions): Wb30Runtime {
         requestId: input.requestId,
         estimatedCostCents,
         currency: existingModel.currency,
-        actualExecutionChannel: input.actualExecutionChannel,
-        actualModelVersion: input.actualModelVersion,
+        actualExecutionChannel,
+        actualModelVersion,
         billingOwner: existingModel.billingOwner,
         conversationId: input.conversationId,
       });
@@ -842,6 +858,16 @@ export function createWb30Runtime(options?: Wb30RuntimeOptions): Wb30Runtime {
 
   persistenceArmed = true;
 
+  function selectDefaultBotConnection(
+    conns: readonly ModelConnectionDescriptor[],
+  ): ModelConnectionDescriptor | undefined {
+    return (
+      conns.find(
+        (c) => c.connectionId === 'conn-offline-stub' && c.status === 'available',
+      ) ?? conns.find((c) => c.status === 'available')
+    );
+  }
+
   async function syncPostDispatchPartitions(
     matched: Wb30RouteMatch,
     actor: Wb30ActorContext,
@@ -903,7 +929,7 @@ export function createWb30Runtime(options?: Wb30RuntimeOptions): Wb30Runtime {
         }
         if (!(await modelStore.getBotModel(actor.tenantId, botId))) {
           const conns = await modelStore.listConnections(actor.tenantId);
-          let defaultConn = conns.find((c) => c.status === 'available');
+          let defaultConn = selectDefaultBotConnection(conns);
           if (!defaultConn) {
             defaultConn = modelStore.seedConnection({
               tenantId: actor.tenantId,
@@ -996,7 +1022,7 @@ export function createWb30Runtime(options?: Wb30RuntimeOptions): Wb30Runtime {
         if (!(await modelStore.getBotModel(actor.tenantId, targetBotId))) {
           const conns = await modelStore.listConnections(actor.tenantId);
           const defaultConn =
-            conns.find((c) => c.status === 'available') ??
+            selectDefaultBotConnection(conns) ??
             modelStore.seedConnection({
               tenantId: actor.tenantId,
               connectionId: 'conn-offline-stub',
