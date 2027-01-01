@@ -2407,6 +2407,75 @@ describe('browser_grab_element — Real Playwright E2E (NEG-G1..NEG-G4, Zero Moc
     });
   });
 
+  it('R2-F01/F02 parses body attributes and stylesheet URLs without fetching or executing srcdoc', async () => {
+    await withProbePage('inert-document', async (page, grab) => {
+      // Use an inert host so only the extractor parses the document.
+      await page.setContent('<div id="probe">Preview</div>');
+      const url = '/hit?view=1&%74oken=sample-value';
+      const clear = '<style>@import "/hit.css";body{background:url(/hit)}</style>' +
+        '<link rel="stylesheet" href="/hit"><img src="/hit"><iframe src="/hit"></iframe>' +
+        '<script>window.probeRan=true</script>';
+      const requests: string[] = [];
+      page.on('request', (request) => requests.push(request.url()));
+      const received = (req: http.IncomingMessage) => requests.push(req.url ?? '');
+      server.on('request', received);
+      try {
+        for (const srcdoc of [
+          `<body/background="${url.replace('&', '&amp;')}">hi</body>`,
+          `<style>body{background:url('${url}')}</style>`,
+          `<style>@import "${url}";</style>`,
+          `<template><style>@import '${url}';</style></template>`,
+          `<iframe srcdoc="&lt;style&gt;@import '${url}';&lt;/style&gt;"></iframe>`, clear,
+        ]) {
+          await page.locator('#probe').evaluate((el, html) => el.setAttribute('srcdoc', html), srcdoc);
+          expect.soft(await grab('probe'), srcdoc).toMatchObject({
+            ok: true, element: { redacted: srcdoc !== clear, attributes: { srcdoc: srcdoc === clear ? clear : REDACTED_VALUE } },
+          });
+        }
+        expect(await page.evaluate(() => 'probeRan' in window)).toBe(false);
+        expect(requests).toEqual([]);
+      } finally {
+        server.off('request', received);
+      }
+    });
+  });
+
+  it('R2-N01 joins visible descendant carriers with external text and preserves clean crops', async () => {
+    await withProbePage('nested-carriers', async (page, grab) => {
+      const prefix = synthR4NegInd.slice(0, 3);
+      const suffix = synthR4NegInd.slice(3);
+      const carriers = [
+        `<img alt="${prefix}">`, `<input placeholder="${prefix}">`, `<input value="${prefix}">`,
+        '<span class="before"></span>', '<span class="after"></span>',
+      ];
+      const controls = [
+        '<input value="hello">', `<input style="visibility:hidden" value="${prefix}">`,
+        '<span style="opacity:0"><span class="before"></span></span>',
+        `<img style="display:none" alt="${prefix}">`,
+        `<input style="position:absolute;left:260px" placeholder="${prefix}">`,
+        '<div style="content-visibility:hidden"><span class="after"></span></div>',
+      ];
+      const samples = [...carriers, ...controls];
+      await page.setContent(`<style>
+        section {position:relative;height:48px;font:14px/24px monospace}
+        section > div {width:220px;height:32px}
+        section > span {position:absolute;left:30px;top:0}
+        .before::before, .after::after {content:"${prefix}"}
+      </style><section><div id="masked-child"><input type="password" value="${prefix}"></div>
+        <span>${suffix}</span></section>${samples.map((html, index) =>
+        `<section><div id="wrap-${index}"><div>${html}</div></div><span>${suffix}</span></section>`,
+      ).join('')}`);
+      expect(await grab('masked-child')).toMatchObject({
+        ok: true, element: { redacted: true }, screenshot: { kind: 'element_crop' },
+      });
+      for (const [index, html] of samples.entries()) {
+        expect.soft(await grab(`wrap-${index}`), html).toMatchObject(index < carriers.length ? {
+          ok: true, element: { redacted: true }, screenshot: null, screenshotSuppressedReason: 'SENSITIVE_DESCENDANT_UNMASKABLE',
+        } : { ok: true, element: { redacted: false }, screenshot: { kind: 'element_crop' } });
+      }
+    });
+  });
+
   it('PR3A2-R2-N01: document WebSocket routing leaves the DedicatedWorker constructor native', async () => {
     const browser = await chromium.launch({ headless: true });
     try {

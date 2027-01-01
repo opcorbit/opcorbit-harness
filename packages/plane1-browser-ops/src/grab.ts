@@ -162,6 +162,7 @@ interface RawSubtreeNode {
   ownerSelectLocator: string | null;
   ownerSelectRect: RawRect | null;
   isHiddenByVisibility: boolean;
+  paintSuppressed?: boolean;
   structuralLocator: string;
   children: RawSubtreeChild[];
 }
@@ -704,6 +705,7 @@ function collectSafeSubtreeTextAndMasks(
   guard: BrowserActionGuard,
   knownSensitiveValues: readonly string[],
   collectMasks: boolean,
+  paintedParts?: Set<string>,
 ): {
   text: string;
   redacted: boolean;
@@ -792,6 +794,18 @@ function collectSafeSubtreeTextAndMasks(
           }
           localDirectTextMask = true;
         }
+      }
+      if (paintedParts && !localDirectTextMask && !pseudoSensitive && !node.paintSuppressed) {
+        const { rect } = node;
+        const clip = rootNode.rect;
+        if (!node.isHiddenByVisibility && rect.width > 0 && rect.height > 0 &&
+            rect.left < clip.right && rect.right > clip.left && rect.top < clip.bottom && rect.bottom > clip.top) {
+          for (const part of [node.liveValue, node.paintedPlaceholder, node.paintedAlt]) {
+            if (part?.trim()) paintedParts.add(part);
+          }
+        }
+        // A visible pseudo can paint outside a zero-box or visibility:hidden host.
+        for (const part of node.pseudoContents) if (part.trim()) paintedParts.add(part);
       }
     }
 
@@ -1742,10 +1756,12 @@ export async function executeGrabElement(
         };
       }
 
-      function buildSubtree(el: Element, isRoot: boolean): RawSubtreeNode {
+      function buildSubtree(el: Element, isRoot: boolean, ancestorSuppressed = false): RawSubtreeNode {
         nodeCount += 1;
         targetSubtreeSet.add(el);
         const computed = window.getComputedStyle(el);
+        const paintSuppressed = ancestorSuppressed || Number(computed.opacity) === 0 ||
+          computed.contentVisibility === 'hidden';
         const tag = el.tagName.toLowerCase();
         const box = snapshotRect(el);
         let liveValue: string | null = null;
@@ -1790,7 +1806,7 @@ export async function executeGrabElement(
                 }
                 children.push({
                   kind: 'element',
-                  node: buildSubtree(childEl, false),
+                  node: buildSubtree(childEl, false, paintSuppressed),
                 });
               }
             }
@@ -1820,6 +1836,7 @@ export async function executeGrabElement(
           ownerSelectLocator,
           ownerSelectRect,
           isHiddenByVisibility: !isRoot && computed.visibility === 'hidden',
+          paintSuppressed,
           structuralLocator: buildFullStructuralLocator(el),
           children,
         };
@@ -2035,18 +2052,22 @@ export async function executeGrabElement(
         attr.name,
         attr.value,
       ]);
-      // Keep every parse inside inert template content. Null means the scan was incomplete.
+      // Parse complete inert documents so root attributes survive HTML error recovery.
       function collectSrcdocUrls(html: string): string[] | null {
         const urls: string[] = [];
+        function scanCss(css: string): void {
+          for (const match of css.matchAll(/url\(\s*(?:"([^"]*)"|'([^']*)'|([^)]*))\s*\)/gi)) {
+            urls.push((match[1] ?? match[2] ?? match[3]!).trim());
+          }
+          for (const match of css.matchAll(/@import\s*(?:"([^"]*)"|'([^']*)')/gi)) {
+            urls.push((match[1] ?? match[2]!).trim());
+          }
+        }
         function scan(input: string | DocumentFragment, depth: number): boolean {
           if (depth > 4) return false;
-          if (typeof input === 'string') {
-            const template = document.createElement('template');
-            // Fragment parsing drops the body tag, including its background attribute.
-            template.innerHTML = input.replace(/<body(?=\s)/gi, '<div');
-            input = template.content;
-          }
-          for (const el of input.querySelectorAll('*')) {
+          const root = typeof input === 'string' ? new DOMParser().parseFromString(input, 'text/html') : input;
+          for (const el of root.querySelectorAll('*')) {
+            if (el.localName === 'style' && el.textContent) scanCss(el.textContent);
             for (const { name, value } of el.attributes) {
               if (name === 'srcdoc' && !scan(value, depth + 1)) return false;
               if (name === 'ping') {
@@ -2059,9 +2080,7 @@ export async function executeGrabElement(
                   if (url) urls.push(url);
                 }
               } else if (name === 'style') {
-                for (const match of value.matchAll(/url\(\s*(?:"([^"]*)"|'([^']*)'|([^)]*))\s*\)/gi)) {
-                  urls.push((match[1] ?? match[2] ?? match[3]!).trim());
-                }
+                scanCss(value);
               }
             }
             if (el instanceof HTMLTemplateElement && !scan(el.content, depth + 1)) return false;
@@ -2893,17 +2912,20 @@ export async function executeGrabElement(
     text = REDACTED_VALUE;
     anyRedacted = true;
   } else {
+    const paintedParts = new Set<string>();
     const subtreeResult = collectSafeSubtreeTextAndMasks(
       extracted.subtree,
       guard,
       knownSensitiveValues,
       true,
+      includeScreenshot ? paintedParts : undefined,
     );
     if (subtreeResult.redacted) anyRedacted = true;
-    targetOverlapParts = [
-      subtreeResult.text, extracted.liveValue, extracted.paintedPlaceholder, extracted.paintedAlt,
-      ...extracted.targetPseudoContents,
-    ].filter((part): part is string => !!part?.trim());
+    for (const part of [subtreeResult.text, extracted.liveValue, extracted.paintedPlaceholder,
+      extracted.paintedAlt, ...extracted.targetPseudoContents]) {
+      if (part?.trim()) paintedParts.add(part);
+    }
+    targetOverlapParts = [...paintedParts];
     text = subtreeResult.text.slice(0, maxTextLength);
     maskSelectors = subtreeResult.maskSelectors;
     hasUnmaskedJoinedSecret = subtreeResult.hasUnmaskedJoinedSecret;
