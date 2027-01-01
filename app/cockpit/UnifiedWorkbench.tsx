@@ -335,11 +335,12 @@ function Avatar({ id }: { id: string }) {
 }
 const resolveModelDtoChannel = (dto: Pick<ModelConfigResult, 'connectionId' | 'executionChannel'>) =>
   dto.connectionId === 'conn-offline-stub' || dto.executionChannel == null ? 'offline-stub' : dto.executionChannel;
+const maxVer = (a?: number, b?: number) => (a !== undefined && b !== undefined ? Math.max(a, b) : (a ?? b));
 function isNetworkFailureError(err: unknown): boolean {
   if (!err || typeof err !== 'object') return false;
   const e = err as { name?: unknown; code?: unknown; status?: unknown; httpStatus?: unknown; message?: unknown; revoked?: unknown };
   const st = typeof e.status === 'number' ? e.status : typeof e.httpStatus === 'number' ? e.httpStatus : undefined;
-  if (e.revoked === true || (st !== undefined && st >= 400)) return false;
+  if (e.name === 'AbortError' || e.revoked === true || (st !== undefined && st >= 400)) return false;
   if (e.code === 'NETWORK_ERROR' || st === 0) return true;
   if (err instanceof TypeError || e.name === 'NetworkError' || e.name === 'TimeoutError') return true;
   return typeof e.message === 'string' && !/HTTP\s*[45]\d\d/i.test(e.message) &&
@@ -359,11 +360,14 @@ export function UnifiedWorkbench({
   const isDrawerOverlay = useMediaMatch(drawerOverlayQuery, subDrawerOverlay) && isDesktop;
   const hasStoryOverlay = Boolean(storyOverlaySlot);
   const [cacheAdapter, setCacheAdapter] = useState(adapter);
+  const [adapterEpoch, setAdapterEpoch] = useState(0);
   const activeAdapterRef = useRef(adapter);
   const adapterEpochRef = useRef(0);
   const runtimeHealthRef = useRef<WorkbenchRuntimeHealth>(runtimeHealth);
-  runtimeHealthRef.current = runtimeHealth;
+  const committedHealthRef = useRef<WorkbenchRuntimeHealth>(runtimeHealth);
   const networkTripSeqRef = useRef(0);
+  const homeReqSeqRef = useRef(0);
+  const committedHomeSeqRef = useRef(0);
   const runtimeRetryInFlightRef = useRef(false);
   const retryQueuedRef = useRef(false);
   const retryQueuedHostRetryRef = useRef(false);
@@ -383,31 +387,31 @@ export function UnifiedWorkbench({
     setVerifiedConnected(false);
     setAutoReadbackPending(false);
   };
-  function observeWb30<T>(res: Wb30ClientResponse<T>, reqAdapter = activeAdapterRef.current, reqEpoch = adapterEpochRef.current): Wb30ClientResponse<T> {
-    if (isDesktop && isCurrentEpoch(reqAdapter, reqEpoch) && !res.ok && (res.code === 'NETWORK_ERROR' || res.status === 0)) {
+  function observeWb30<T>(res: Wb30ClientResponse<T>, reqAdapter = activeAdapterRef.current, reqEpoch = adapterEpochRef.current, signal?: AbortSignal): Wb30ClientResponse<T> {
+    if (isDesktop && !signal?.aborted && isCurrentEpoch(reqAdapter, reqEpoch) && !res.ok && res.status === 0) {
       tripNetworkDisconnect();
     }
     return res;
   }
   async function runWb30<T>(
-    reqAdapter: HttpCockpitAdapter, reqEpoch: number, call: () => Promise<Wb30ClientResponse<T>>,
+    reqAdapter: HttpCockpitAdapter, reqEpoch: number, call: () => Promise<Wb30ClientResponse<T>>, signal?: AbortSignal,
   ): Promise<Wb30ClientResponse<T> | undefined> {
     const reqSeq = networkTripSeqRef.current;
     try {
       const res = await call();
       if (!isCurrentEpoch(reqAdapter, reqEpoch)) return undefined;
-      if (networkTripSeqRef.current === reqSeq) observeWb30(res, reqAdapter, reqEpoch);
+      if (networkTripSeqRef.current === reqSeq) observeWb30(res, reqAdapter, reqEpoch, signal);
       return res;
     } catch (err) {
-      if (isCurrentEpoch(reqAdapter, reqEpoch) && networkTripSeqRef.current === reqSeq && isNetworkFailureError(err)) {
+      if (!signal?.aborted && isCurrentEpoch(reqAdapter, reqEpoch) && networkTripSeqRef.current === reqSeq && isNetworkFailureError(err)) {
         tripNetworkDisconnect();
       }
       return undefined;
     }
   }
-  const runCurrentWb30 = <T,>(call: (a: HttpCockpitAdapter) => Promise<Wb30ClientResponse<T>>) => {
+  const runCurrentWb30 = <T,>(call: (a: HttpCockpitAdapter) => Promise<Wb30ClientResponse<T>>, signal?: AbortSignal) => {
     const a = activeAdapterRef.current, e = adapterEpochRef.current;
-    return runWb30(a, e, () => call(a));
+    return runWb30(a, e, () => call(a), signal);
   };
   const [quickSwitchOpen, setQuickSwitchOpen] = useState(false);
   const [quickQuery, setQuickQuery] = useState('');
@@ -706,29 +710,10 @@ export function UnifiedWorkbench({
   const wasLockedOrUnverified = isDesktop && (prevRuntimeHealth !== 'connected' || runtimeHealth !== 'connected' || wb30NetworkDisconnected || !verifiedConnected);
   if (prevRuntimeHealth !== runtimeHealth) {
     setPrevRuntimeHealth(runtimeHealth);
-    if (isDesktop) {
-      if (runtimeHealth !== 'connected') {
-        networkTripSeqRef.current += 1;
-        setVerifiedConnected(false);
-        setAutoReadbackPending(false);
-      } else {
-        setVerifiedConnected(false);
-        setAutoReadbackPending(true);
-      }
-    }
+    if (isDesktop) { setVerifiedConnected(false); setAutoReadbackPending(runtimeHealth === 'connected'); }
   }
   if (cacheAdapter !== adapter) {
-    setCacheAdapter(adapter);
-    activeAdapterRef.current = adapter;
-    adapterEpochRef.current += 1;
-    networkTripSeqRef.current += 1;
-    runtimeRetryInFlightRef.current = false;
-    retryQueuedRef.current = false;
-    retryQueuedHostRetryRef.current = false;
-    prefetchedModelsRef.current = { adapter, keys: new Set() };
-    prefetchedRunsRef.current = { adapter, keys: new Set() };
-    prefetchedDecisionSourcesRef.current = { adapter, keys: new Set() };
-    latestPlanRevisionRef.current = {};
+    setCacheAdapter(adapter); setAdapterEpoch((e) => e + 1);
     setWorkspaceRead(undefined); setThreadRead(undefined); setFailed(false); setThreadFailed(false);
     setWb30Home(undefined); setWb30HomeError(false); setWb30Directory(undefined); setWb30Conversations({});
     setWb30DecisionSources({}); setWb30Runs({}); setWb30Evidence({}); setWb30Plans({});
@@ -737,13 +722,26 @@ export function UnifiedWorkbench({
     setWb30BotAccessAudits({}); setWb30BotUsages({}); setWb30BotKnowledge({}); setWb30BotKnowledgeAudits({});
     setRetainedPlanDraftsByConv({}); setResultSave(undefined); setSavedResultsByKey({});
     setPreviewResult(undefined); setResultSaveErrorAlert(''); setStagedContextRevisions({});
-    setDrafts(undefined); setThreadMsgs(undefined); setMatches([]);
+    setDrafts(undefined); setThreadMsgs(undefined); setMatches([]); setCreateRequest(null);
     setInFlightRunFetches(0); setFailedRunSync(new Set()); setFailedDecisionSync({});
     setWb30NetworkDisconnected(false);
-    if (wasLockedOrUnverified) { setVerifiedConnected(false); setAutoReadbackPending(runtimeHealth === 'connected'); }
-    else { setVerifiedConnected(true); setAutoReadbackPending(false); }
+    setVerifiedConnected(!wasLockedOrUnverified); setAutoReadbackPending(wasLockedOrUnverified && runtimeHealth === 'connected');
   }
-  useEffect(() => { if (runtimeWriteLocked) agenda.edit(undefined); }, [runtimeWriteLocked]);
+  useLayoutEffect(() => {
+    runtimeHealthRef.current = runtimeHealth;
+    if (isDesktop && committedHealthRef.current !== runtimeHealth && runtimeHealth !== 'connected') networkTripSeqRef.current += 1;
+    committedHealthRef.current = runtimeHealth;
+  }, [isDesktop, runtimeHealth]);
+  useLayoutEffect(() => {
+    if (activeAdapterRef.current === adapter && adapterEpochRef.current === adapterEpoch) return;
+    activeAdapterRef.current = adapter; adapterEpochRef.current = adapterEpoch;
+    networkTripSeqRef.current += 1; committedHomeSeqRef.current = 0;
+    runtimeRetryInFlightRef.current = false; retryQueuedRef.current = false; retryQueuedHostRetryRef.current = false;
+    prefetchedModelsRef.current = { adapter, keys: new Set() };
+    prefetchedRunsRef.current = { adapter, keys: new Set() };
+    prefetchedDecisionSourcesRef.current = { adapter, keys: new Set() };
+    latestPlanRevisionRef.current = {}; agenda.edit(undefined);
+  }, [adapter, adapterEpoch]);
   const activeChannelMeta = threadId ? latestChannelByConv[threadId] : undefined;
   const latestThreadRunId = threadId ? latestRunIdByConv[threadId] : undefined;
   const latestThreadRun = latestThreadRunId ? wb30Runs[latestThreadRunId] : undefined;
@@ -869,8 +867,9 @@ export function UnifiedWorkbench({
           if (item.deferred || (item.state !== 'pending' && item.state !== 'needs_evidence') || !item.hasVerifiedOriginalSource) continue;
           const legacy = state.decisions.find((d) => d.id === item.decisionId);
           if (legacy && legacy.state !== 'read' && legacy.state !== 'answer_pending') continue;
+          const expectedVersion = maxVer(item.decisionVersion, legacy?.version);
           seen.add(item.decisionId);
-          list.push({ id: item.decisionId, expectedVersion: item.decisionVersion, key: `${item.decisionId}:v${item.decisionVersion}:${revision}` });
+          list.push({ id: item.decisionId, expectedVersion, key: `${item.decisionId}:v${expectedVersion ?? 0}:${revision}` });
         }
         for (const card of state.decisions) {
           if (seen.has(card.id) || homeById.has(card.id) || (card.state !== 'read' && card.state !== 'answer_pending')) continue;
@@ -992,6 +991,12 @@ export function UnifiedWorkbench({
     (kind === 'stars' ? setStars : setLater)(next);
     return true;
   }
+  const commitWb30Home = (reqAdapter: HttpCockpitAdapter, reqEpoch: number, hSeq: number, tSeq: number, home: GetHomeResult) => {
+    if (isCurrentEpoch(reqAdapter, reqEpoch) && tSeq === networkTripSeqRef.current && hSeq >= committedHomeSeqRef.current) {
+      committedHomeSeqRef.current = hSeq;
+      setWb30Home(home); setWb30HomeError(false);
+    }
+  };
   async function verifyRuntimeConnection(invokeHostRetry: boolean): Promise<void> {
     if (!isDesktop) return;
     const reqAdapter = activeAdapterRef.current, reqEpoch = adapterEpochRef.current;
@@ -1007,12 +1012,12 @@ export function UnifiedWorkbench({
       if (!isCurrentEpoch(reqAdapter, reqEpoch)) return;
       const idxData = await reqAdapter.workspaceIndex();
       if (!isCurrentEpoch(reqAdapter, reqEpoch)) return;
+      const hSeq = ++homeReqSeqRef.current;
       const homeRes = await reqAdapter.wb30.getHome({ day: agenda.today, tz: 'Asia/Shanghai' });
       if (!isCurrentEpoch(reqAdapter, reqEpoch)) return;
       observeWb30(homeRes, reqAdapter, reqEpoch);
       if (idxData && homeRes.ok && networkTripSeqRef.current === seq && runtimeHealthRef.current === 'connected' && !retryQueuedRef.current) {
-        setWb30Home(homeRes.data);
-        setWb30HomeError(false);
+        commitWb30Home(reqAdapter, reqEpoch, hSeq, seq, homeRes.data);
         setWb30NetworkDisconnected(false);
         setVerifiedConnected(true);
         setAutoReadbackPending(false);
@@ -1041,7 +1046,7 @@ export function UnifiedWorkbench({
     if (isDesktop && autoReadbackPending && runtimeHealth === 'connected' && !verifiedConnected) {
       void verifyRuntimeConnection(false);
     }
-  }, [isDesktop, autoReadbackPending, runtimeHealth, verifiedConnected, adapter]);
+  }, [isDesktop, autoReadbackPending, runtimeHealth, verifiedConnected, adapter, adapterEpoch]);
   useEffect(() => {
     let live = true;
     const reqAdapter = adapter, reqEpoch = adapterEpochRef.current;
@@ -1057,6 +1062,7 @@ export function UnifiedWorkbench({
         setFailed(false);
         if (isDesktop && runtimeHealthRef.current !== 'connected') return;
         const space: Wb30Space = { kind: 'project', projectId: data.projectId };
+        const hSeq = ++homeReqSeqRef.current, tSeq = networkTripSeqRef.current;
         void Promise.all([
           skipPassiveHome ? Promise.resolve(undefined) : runWb30(reqAdapter, reqEpoch, () => reqAdapter.wb30.getHome({ day: agenda.today, tz: 'Asia/Shanghai' })),
           runWb30(reqAdapter, reqEpoch, () => reqAdapter.wb30.listBots({ space })),
@@ -1064,8 +1070,8 @@ export function UnifiedWorkbench({
         ]).then(([homeRes, botsRes, tplRes]) => {
           if (!live || !isCurrentEpoch(reqAdapter, reqEpoch)) return;
           if (homeRes) {
-            if (homeRes.ok) { setWb30Home(homeRes.data); setWb30HomeError(false); }
-            else setWb30HomeError(true);
+            if (homeRes.ok) commitWb30Home(reqAdapter, reqEpoch, hSeq, tSeq, homeRes.data);
+            else if (tSeq === networkTripSeqRef.current && hSeq >= committedHomeSeqRef.current) setWb30HomeError(true);
           }
           if (botsRes?.ok && tplRes?.ok) setWb30Directory({ bots: botsRes.data, templates: tplRes.data });
         });
@@ -1351,11 +1357,13 @@ export function UnifiedWorkbench({
     });
   }
   function insert(value: string) {
+    if (writeLocked || !canEditDraft) return;
     text((typed ? typed + '\n' : '') + value);
     show(undefined);
     requestAnimationFrame(() => input.current?.focus());
   }
   function theme() {
+    if (writeLocked) return;
     setDark(!dark);
     try {
       localStorage.setItem('orbit-theme', dark ? 'light' : 'dark');
@@ -2111,6 +2119,13 @@ export function UnifiedWorkbench({
     })();
     return () => { active = false; };
   }, [adapter, threadId, targetThread?.conversationId, targetThread?.botId, currentProject, inputKey, threadReadVersion, accessBinding]);
+  const prevThreadLockRef = useRef(runtimeWriteLocked);
+  useEffect(() => {
+    if (prevThreadLockRef.current && !runtimeWriteLocked && (threadFailed || (threadId && !wb30Conversations[threadId] && !loadedThread))) {
+      rerenderThread((v) => v + 1);
+    }
+    prevThreadLockRef.current = runtimeWriteLocked;
+  }, [runtimeWriteLocked, threadFailed, threadId]);
 
   // Preload message evidence citations for assistant replies in the active WB30 conversation
   useEffect(() => {
@@ -2234,12 +2249,13 @@ export function UnifiedWorkbench({
     lock.current = true;
     setBusy(true);
     let attempted = false;
+    const writeReqSeq = networkTripSeqRef.current;
     dispatchTarget.current = inputKey;
     try {
       // C01: Independent new conversation B != A via Wave A1 `POST /wb30/conversations`
       if (!original) {
         attempted = true;
-        const created = await runWb30(reqAdapter, reqEpoch, () => reqAdapter.wb30.createConversation({
+        const created = await reqAdapter.wb30.createConversation({
           operationId: request.operationId,
           space: submitSpace,
           expectedRevision: null,
@@ -2253,44 +2269,45 @@ export function UnifiedWorkbench({
             quoteRefs: [],
           },
           modelRevision,
-        }));
-        if (!created) return { status: 'rejected', operationId: request.operationId, message: '工作区已切换，操作已取消。' };
+        });
+        const sameEpoch = isCurrentEpoch(reqAdapter, reqEpoch);
+        if (sameEpoch && networkTripSeqRef.current === writeReqSeq) observeWb30(created, reqAdapter, reqEpoch);
         if (!created.ok) {
-          if (created.code === 'NETWORK_ERROR' || created.code === 'OPERATION_PENDING' || created.status === 0) {
+          if (!sameEpoch || created.code === 'NETWORK_ERROR' || created.code === 'OPERATION_PENDING' || created.status === 0) {
             return {
               status: 'unconfirmed',
               operationId: request.operationId,
               message: '未取得可核对的新会话回执。草稿已保留并锁定，请点击「检查对话记录」按原请求号核实。',
             };
           }
-          return {
-            status: 'rejected',
-            operationId: request.operationId,
-            message: formatRejectedMessage(created.message),
-          };
+          return { status: 'rejected', operationId: request.operationId, message: formatRejectedMessage(created.message) };
         }
+        const confirmed: ChatSubmitResult = {
+          status: 'confirmed',
+          requestId: request.requestId,
+          operationId: request.operationId,
+          resourceId: created.data.conversationId,
+          revision: created.data.receipt.revision,
+          userMessage: {
+            ...(submitProjectId ? { projectId: submitProjectId } : {}),
+            botId: request.destination.botId,
+            conversationId: created.data.conversationId,
+            messageId: created.data.messageId,
+            runId: created.data.runId,
+          },
+        };
+        if (!sameEpoch) return confirmed;
         const readback = await runWb30(reqAdapter, reqEpoch, () => reqAdapter.wb30.getConversation(created.data.conversationId, {
           spaceKind: submitSpace.kind,
           ...(submitSpace.kind === 'project' ? { projectId: submitSpace.projectId } : {}),
           botId: request.destination.botId,
         }));
-        if (!isCurrentEpoch(reqAdapter, reqEpoch)) return { status: 'rejected', operationId: request.operationId, message: '工作区已切换，操作已取消。' };
-        if (readback?.ok) {
-          setWb30Conversations((prev) => ({
-            ...prev,
-            [readback.data.conversationId]: readback.data,
-          }));
-        }
-        setLatestRunIdByConv((prev) => ({
-          ...prev,
-          [created.data.conversationId]: created.data.runId,
-        }));
+        if (!isCurrentEpoch(reqAdapter, reqEpoch)) return confirmed;
+        if (readback?.ok) setWb30Conversations((prev) => ({ ...prev, [readback.data.conversationId]: readback.data }));
+        setLatestRunIdByConv((prev) => ({ ...prev, [created.data.conversationId]: created.data.runId }));
         setLatestChannelByConv((prev) => ({
           ...prev,
-          [created.data.conversationId]: {
-            channel: created.data.actualExecutionChannel,
-            modelVersion: created.data.actualModelVersion,
-          },
+          [created.data.conversationId]: { channel: created.data.actualExecutionChannel, modelVersion: created.data.actualModelVersion },
         }));
         setThreadId(created.data.conversationId);
         address({
@@ -2305,20 +2322,7 @@ export function UnifiedWorkbench({
             ? { ...old, [inputKey]: { revision: (draft?.revision ?? 0) + 1, text: '' } }
             : old;
         });
-        return {
-          status: 'confirmed',
-          requestId: request.requestId,
-          operationId: request.operationId,
-          resourceId: created.data.conversationId,
-          revision: created.data.receipt.revision,
-          userMessage: {
-            ...(submitProjectId ? { projectId: submitProjectId } : {}),
-            botId: request.destination.botId,
-            conversationId: created.data.conversationId,
-            messageId: created.data.messageId,
-            runId: created.data.runId,
-          },
-        };
+        return confirmed;
       }
 
       // Existing WB30 conversation turn via Wave A1 `POST /wb30/conversations/:cid/turns`
@@ -2326,7 +2330,7 @@ export function UnifiedWorkbench({
         attempted = true;
         const turnSpace = wb30Conv.space;
         const turnProjectId = turnSpace.kind === 'project' ? turnSpace.projectId : undefined;
-        const turnRes = await runWb30(reqAdapter, reqEpoch, () => reqAdapter.wb30.createTurn(original.conversationId, {
+        const turnRes = await reqAdapter.wb30.createTurn(original.conversationId, {
           operationId: request.operationId,
           space: turnSpace,
           expectedRevision: wb30Conv.revision,
@@ -2341,52 +2345,20 @@ export function UnifiedWorkbench({
             quoteRefs: [],
           },
           modelRevision,
-        }));
-        if (!turnRes) return { status: 'rejected', operationId: request.operationId, message: '工作区已切换，操作已取消。' };
+        });
+        const sameEpoch = isCurrentEpoch(reqAdapter, reqEpoch);
+        if (sameEpoch && networkTripSeqRef.current === writeReqSeq) observeWb30(turnRes, reqAdapter, reqEpoch);
         if (!turnRes.ok) {
-          if (turnRes.code === 'NETWORK_ERROR' || turnRes.code === 'OPERATION_PENDING' || turnRes.status === 0) {
+          if (!sameEpoch || turnRes.code === 'NETWORK_ERROR' || turnRes.code === 'OPERATION_PENDING' || turnRes.status === 0) {
             return {
               status: 'unconfirmed',
               operationId: request.operationId,
               message: '未取得可核对的消息回执。请点击「检查对话记录」按原请求号核实，草稿已保留。',
             };
           }
-          return {
-            status: 'rejected',
-            operationId: request.operationId,
-            message: formatRejectedMessage(turnRes.message),
-          };
+          return { status: 'rejected', operationId: request.operationId, message: formatRejectedMessage(turnRes.message) };
         }
-        const refreshed = await runWb30(reqAdapter, reqEpoch, () => reqAdapter.wb30.getConversation(original.conversationId, {
-          spaceKind: turnSpace.kind,
-          ...(turnSpace.kind === 'project' ? { projectId: turnSpace.projectId } : {}),
-          botId: wb30Conv.botId,
-        }));
-        if (!isCurrentEpoch(reqAdapter, reqEpoch)) return { status: 'rejected', operationId: request.operationId, message: '工作区已切换，操作已取消。' };
-        if (refreshed?.ok) {
-          setWb30Conversations((prev) => ({
-            ...prev,
-            [refreshed.data.conversationId]: refreshed.data,
-          }));
-        }
-        setLatestRunIdByConv((prev) => ({
-          ...prev,
-          [original.conversationId]: turnRes.data.runId,
-        }));
-        setLatestChannelByConv((prev) => ({
-          ...prev,
-          [original.conversationId]: {
-            channel: turnRes.data.actualExecutionChannel,
-            modelVersion: turnRes.data.actualModelVersion,
-          },
-        }));
-        setInputs((old) => {
-          const draft = old[inputKey];
-          return String(draft?.revision ?? 0) === request.draftRevision
-            ? { ...old, [inputKey]: { revision: (draft?.revision ?? 0) + 1, text: '' } }
-            : old;
-        });
-        return {
+        const confirmed: ChatSubmitResult = {
           status: 'confirmed',
           requestId: request.requestId,
           operationId: request.operationId,
@@ -2400,6 +2372,26 @@ export function UnifiedWorkbench({
             runId: turnRes.data.runId,
           },
         };
+        if (!sameEpoch) return confirmed;
+        const refreshed = await runWb30(reqAdapter, reqEpoch, () => reqAdapter.wb30.getConversation(original.conversationId, {
+          spaceKind: turnSpace.kind,
+          ...(turnSpace.kind === 'project' ? { projectId: turnSpace.projectId } : {}),
+          botId: wb30Conv.botId,
+        }));
+        if (!isCurrentEpoch(reqAdapter, reqEpoch)) return confirmed;
+        if (refreshed?.ok) setWb30Conversations((prev) => ({ ...prev, [refreshed.data.conversationId]: refreshed.data }));
+        setLatestRunIdByConv((prev) => ({ ...prev, [original.conversationId]: turnRes.data.runId }));
+        setLatestChannelByConv((prev) => ({
+          ...prev,
+          [original.conversationId]: { channel: turnRes.data.actualExecutionChannel, modelVersion: turnRes.data.actualModelVersion },
+        }));
+        setInputs((old) => {
+          const draft = old[inputKey];
+          return String(draft?.revision ?? 0) === request.draftRevision
+            ? { ...old, [inputKey]: { revision: (draft?.revision ?? 0) + 1, text: '' } }
+            : old;
+        });
+        return confirmed;
       }
 
       // Legacy IP01 existing conversation path (retained for backward compatibility)
@@ -2436,7 +2428,10 @@ export function UnifiedWorkbench({
           projectId, botId: original.botId, conversationId: original.conversationId, messageId: userMessage.id,
         } };
       }
-    } catch {
+    } catch (err) {
+      if (isCurrentEpoch(reqAdapter, reqEpoch) && networkTripSeqRef.current === writeReqSeq && isNetworkFailureError(err)) {
+        tripNetworkDisconnect();
+      }
       if (!attempted) return { status: 'rejected', operationId: request.operationId, message: '发送失败：未能复核这个会话，草稿已保留。' };
     } finally {
       dispatchTarget.current = undefined;
@@ -2915,7 +2910,7 @@ export function UnifiedWorkbench({
   ];
   const decisionConversationMap: Record<string, string> = {};
   for (const [decisionId, source] of Object.entries(wb30DecisionSources)) {
-    const expectedVersion = wb30HomeDecisionMap.get(decisionId)?.decisionVersion ?? state.decisions.find((d) => d.id === decisionId)?.version;
+    const expectedVersion = maxVer(wb30HomeDecisionMap.get(decisionId)?.decisionVersion, state.decisions.find((d) => d.id === decisionId)?.version);
     const verified = verifiedDecisionOriginalSource(source, expectedVersion, currentProject);
     if (verified) decisionConversationMap[decisionId] = verified.originalSource.conversationId;
   }
@@ -4263,7 +4258,7 @@ export function UnifiedWorkbench({
           {tool('billing', Receipt)}
           {tool('manage', SlidersHorizontal, '旧版 Bot 配置 · 独立演练')}
         </div>}
-        <button className="ghost" onClick={theme}>
+        <button className="ghost" disabled={writeLocked} onClick={theme}>
           切换{dark ? '浅色' : '深色'}主题
         </button>
       </>
@@ -4603,7 +4598,7 @@ export function UnifiedWorkbench({
               role="alert"
               data-testid="runtime-health-banner"
               data-runtime-health={isReconnecting ? 'reconnecting' : 'disconnected'}
-              style={{ ...bannerStyle, flex: '0 0 auto', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px', padding: '8px 16px', fontSize: '13px', lineHeight: 1.4 }}
+              style={{ ...bannerStyle, marginInlineStart: overlayTitleBar && !expanded ? 'var(--wb30-header-inset)' : undefined, flex: '0 0 auto', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px', padding: '8px 16px', fontSize: '13px', lineHeight: 1.4 }}
             >
               <span>{isReconnecting ? '正在重新连接本地运行时，恢复核验前写入保持锁定。' : '本地运行时连接已断开，写入操作已暂停，未发送草稿已保留。'}</span>
               <button type="button" onClick={() => void verifyRuntimeConnection(true)}
@@ -4685,8 +4680,9 @@ export function UnifiedWorkbench({
                         deferred,
                       }));
                       if (!res || !res.ok) throw new Error(res?.message ?? '工作区已切换');
+                      const hSeq = ++homeReqSeqRef.current, tSeq = networkTripSeqRef.current;
                       const refreshed = await runWb30(reqAdapter, reqEpoch, () => reqAdapter.wb30.getHome({ day: agenda.today, tz: 'Asia/Shanghai' }));
-                      if (refreshed?.ok && isCurrentEpoch(reqAdapter, reqEpoch)) setWb30Home(refreshed.data);
+                      if (refreshed?.ok) commitWb30Home(reqAdapter, reqEpoch, hSeq, tSeq, refreshed.data);
                       return;
                     }
                     if (later.includes(entry.key) !== deferred && !toggle(entry.key, 'later')) throw Error();
@@ -4706,8 +4702,9 @@ export function UnifiedWorkbench({
                         done,
                       }));
                       if (!res || !res.ok) throw new Error(res?.message ?? '工作区已切换');
+                      const hSeq = ++homeReqSeqRef.current, tSeq = networkTripSeqRef.current;
                       const refreshed = await runWb30(reqAdapter, reqEpoch, () => reqAdapter.wb30.getHome({ day: agenda.today, tz: 'Asia/Shanghai' }));
-                      if (refreshed?.ok && isCurrentEpoch(reqAdapter, reqEpoch)) setWb30Home(refreshed.data);
+                      if (refreshed?.ok) commitWb30Home(reqAdapter, reqEpoch, hSeq, tSeq, refreshed.data);
                       return;
                     }
                     const note = plans.find((item) => 'note:' + item.id === ref.id);
@@ -4759,7 +4756,8 @@ export function UnifiedWorkbench({
                             ? '已接入独立会话、依据追溯、停止回执与上下文选区；执行通道为离线模拟。'
                             : '可查看项目会话；当前 Bot 不可发起工作或处于只读状态，发送已关闭。') :
                             '已接入独立新会话创建（离线模拟通道）；发送后将生成独立会话，绝不投递到既有会话。'}
-                      onFillSuggestion={(_, suggestion, mode?: ChatSuggestionApplyMode) => {
+                      onFillSuggestion={(dest, suggestion, mode?: ChatSuggestionApplyMode) => {
+                        if (writeLocked || !canEditDraft || dest.draftId !== inputKey) return;
                         text(applySuggestionToDraftText(typed, suggestion.text, mode ?? 'replace'));
                         input.current?.focus();
                       }}
@@ -4894,8 +4892,8 @@ export function UnifiedWorkbench({
                       onCopy={(ref, value) => {
                         if (sameMessage(ref)) void navigator.clipboard.writeText(value).then(() => setNotice('已复制')).catch(showError);
                       }}
-                      onToggleBookmark={(ref, bookmarked) => {
-                        if (writeLocked || !sameMessage(ref) || ref.messageId.startsWith('client_')) return;
+                      onToggleBookmark={writeLocked ? undefined : (ref, bookmarked) => {
+                        if (!sameMessage(ref) || ref.messageId.startsWith('client_')) return;
                         const reqAdapter = activeAdapterRef.current, reqEpoch = adapterEpochRef.current;
                         const wb30Msg = activeWb30Conversation?.messages.find((m) => m.ref.messageId === ref.messageId);
                         if (bookmarked && wb30Msg) {
@@ -4945,7 +4943,7 @@ export function UnifiedWorkbench({
               ) : page === 'bots' ? (
                 <BotDirectory
                   overlayTitleBar={overlayTitleBar}
-                  accessKey={agendaScope} access={writeLocked ? 'read-only' : 'manage'} availability="connected"
+                  accessKey={agendaScope} access={readOnly || (writeLocked && !createRequest) ? 'read-only' : 'manage'} availability="connected"
                   catalogNotice={isDesktop ? undefined : '当前项目 Bot · 已接入目录创建、启停与结构复制'}
                   internalSelfUseNotice={isDesktop ? undefined : IP01_INTERNAL_NOTICE}
                   bots={failed ? { state: 'error' } : !index ? { state: 'loading' } : wb30DirectoryView ? wb30DirectoryView.bots : {
@@ -4982,7 +4980,7 @@ export function UnifiedWorkbench({
                   onOpenBot={(bot) => navigateProfile(bot.botId)}
                   onOpenSettings={(bot) => navigateProfile(bot.botId, 'role')}
                   onStartConversation={(bot) => {
-                    if (isAvailableBot(bots.find((b) => b.id === bot.botId), wb30BotFor(bot.botId))) {
+                    if (!writeLocked && isAvailableBot(bots.find((b) => b.id === bot.botId), wb30BotFor(bot.botId))) {
                       startNew(bot.botId);
                     }
                   }}
@@ -4991,7 +4989,8 @@ export function UnifiedWorkbench({
                     reload((value) => value + 1);
                   }}
                   onRetryTemplates={() => { void refreshWb30Directory(); }}
-    onSave={writeLocked || !currentProject ? undefined : async (saveInput) => {
+    onSave={readOnly || (writeLocked && !createRequest) || !currentProject ? undefined : async (saveInput) => {
+                    if (writeLocked) { setNotice('本地运行时连接已断开，写入操作已暂停。'); return { ok: false, code: 'forbidden' }; }
                     const space: Wb30Space = saveInput.space ?? { kind: 'project', projectId: saveInput.projectId ?? currentProject };
                     const res = await runCurrentWb30((a) => a.wb30.createBot({
                       operationId: saveInput.operationId, space, expectedRevision: null, expectedPolicyEpoch: currentPolicyEpoch,
@@ -5064,7 +5063,7 @@ export function UnifiedWorkbench({
                       const res = await runCurrentWb30((a) => a.wb30.createBotPreview({
                         operationId, space, expectedRevision: null, expectedPolicyEpoch: currentPolicyEpoch,
                         mode: 'description', description, requestOfflineConfigGeneration: true,
-                      }, signal));
+                      }, signal), signal);
                       if (!res) return { ok: false, code: 'failed' };
                       if (!res.ok) return mapWb30DirFailure(res);
                       return { ok: true, value: mapWb30BotPreview(res.data) };
@@ -5188,7 +5187,7 @@ export function UnifiedWorkbench({
                         isolation: 'profile-trial-only',
                       },
                       trialInput.signal,
-                    ));
+                    ), trialInput.signal);
                     if (!res) return { status: 'failed', message: '工作区已切换，操作已取消。' };
                     if (!res.ok) {
                       return {
@@ -5463,8 +5462,8 @@ export function UnifiedWorkbench({
           });
         },
       })}
-      {index && !failed && agenda.draft && agenda.draft.kind === 'plan' && !writeLocked && (
-        <NoteEditor draft={agenda.draft} save={agenda.save} close={() => agenda.edit(undefined)} />
+      {index && !failed && agenda.draft && agenda.draft.kind === 'plan' && !readOnly && (
+        <NoteEditor draft={agenda.draft} save={writeLocked ? () => { setNotice('本地运行时连接已断开，写入操作已暂停。'); return false; } : agenda.save} close={() => agenda.edit(undefined)} />
       )}
       {isDesktop && quickSwitchOpen && (
         <div className="wb30-cmdk-backdrop" data-testid="wb30-quick-switcher-backdrop"

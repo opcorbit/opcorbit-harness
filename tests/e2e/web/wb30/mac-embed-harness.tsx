@@ -67,20 +67,40 @@ export interface MacEmbedHarnessStats {
   readonly getDecisionSourceCalls: number;
   readonly createTurnCalls: number;
   readonly createConversationCalls: number;
+  readonly createTurnOpIds: readonly string[];
+  readonly createConversationOpIds: readonly string[];
+  readonly createBotCalls: number;
+  readonly createBotPreviewCalls: number;
+  readonly createBookmarkCalls: number;
+  readonly abortedPreviewCalls: number;
+  readonly abortedTrialCalls: number;
   readonly markDecisionReadCalls: number;
   readonly retryRuntimeCalls: number;
   readonly heldHomeCount: number;
   readonly heldRunCount: number;
+  readonly heldTurnCount: number;
+  readonly heldConvCount: number;
+  readonly heldGetConvCount: number;
 }
 
 export interface MacEmbedFaultPatch {
   readonly failHome503?: boolean;
   readonly failHomeNetwork?: boolean;
+  readonly failHomeHttp503NetworkCode?: boolean;
   readonly failDecisionSource503?: boolean;
   readonly failRun503?: boolean;
   readonly failRunNetwork?: boolean;
+  readonly failRunHttp503NetworkCode?: boolean;
   readonly holdGetHome?: boolean;
+  readonly holdNextGetHomeSnapshot?: boolean;
   readonly holdNextGetRun?: boolean;
+  readonly holdCreateTurn?: boolean;
+  readonly holdCreateConversation?: boolean;
+  readonly holdNextGetConversation?: boolean;
+  readonly holdBotPreview?: boolean;
+  readonly holdBotTrial?: boolean;
+  readonly failConversationNetwork?: boolean;
+  readonly failReadThread?: boolean;
   readonly failBotModelNetwork?: boolean;
   readonly failWorkspaceIndex?: 'network' | 'forbidden-403' | 'not-found-404' | null;
 }
@@ -93,8 +113,11 @@ declare global {
       switchAdapter: (config: MacEmbedHarnessConfig) => void;
       setFaults: (patch: MacEmbedFaultPatch, adapterIndex?: number) => void;
       updateDecisionVersion: (version: number, failDecisionSource503?: boolean) => void;
-      resolveHeldHome: (mode?: 'ok' | '503' | 'network', adapterIndex?: number) => number;
+      resolveHeldHome: (mode?: 'ok' | 'snapshot' | '503' | 'network', adapterIndex?: number) => number;
       resolveHeldRun: (mode?: 'ok-running' | 'ok-completed' | 'network' | '503', adapterIndex?: number) => number;
+      resolveHeldTurn: (mode?: 'ok' | 'network' | 'throw-network' | 'throw-error', adapterIndex?: number) => number;
+      resolveHeldConversation: (mode?: 'ok' | 'network' | 'throw-network' | 'throw-error', adapterIndex?: number) => number;
+      resolveHeldGetConversation: (mode?: 'ok' | 'network', adapterIndex?: number) => number;
       getStats: (adapterIndex?: number) => MacEmbedHarnessStats;
     };
   }
@@ -684,11 +707,21 @@ function createHarnessData(config: MacEmbedHarnessConfig) {
   const faults = {
     failHome503: false,
     failHomeNetwork: false,
+    failHomeHttp503NetworkCode: false,
     failDecisionSource503: Boolean(config.failDecisionSource503),
     failRun503: Boolean(config.failRunFast),
     failRunNetwork: false,
+    failRunHttp503NetworkCode: false,
     holdGetHome: Boolean(config.holdGetHome),
+    holdNextGetHomeSnapshot: false,
     holdNextGetRun: false,
+    holdCreateTurn: false,
+    holdCreateConversation: false,
+    holdNextGetConversation: false,
+    holdBotPreview: false,
+    holdBotTrial: false,
+    failConversationNetwork: false,
+    failReadThread: false,
     failBotModelNetwork: Boolean(config.failBotModelNetwork),
     failWorkspaceIndex: config.failWorkspaceIndex ?? null,
     decisionVersion: config.decisionVersion ?? 1,
@@ -699,11 +732,21 @@ function createHarnessData(config: MacEmbedHarnessConfig) {
     getDecisionSourceCalls: 0,
     createTurnCalls: 0,
     createConversationCalls: 0,
+    createTurnOpIds: [] as string[],
+    createConversationOpIds: [] as string[],
+    createBotCalls: 0,
+    createBotPreviewCalls: 0,
+    createBookmarkCalls: 0,
+    abortedPreviewCalls: 0,
+    abortedTrialCalls: 0,
     markDecisionReadCalls: 0,
     retryRuntimeCalls: 0,
   };
-  const heldHomes: Array<(res: Wb30ClientResponse<GetHomeResult>) => void> = [];
+  const heldHomes: Array<{ resolve: (res: Wb30ClientResponse<GetHomeResult>) => void; snapshot?: GetHomeResult }> = [];
   const heldRuns: Array<(res: Wb30ClientResponse<GetRunResult>) => void> = [];
+  const heldTurns: Array<{ resolve: (res: Wb30ClientResponse<unknown>) => void; reject: (err: unknown) => void; operationId: string }> = [];
+  const heldConvs: Array<{ resolve: (res: Wb30ClientResponse<unknown>) => void; reject: (err: unknown) => void; operationId: string }> = [];
+  const heldGetConvs: Array<{ resolve: (res: Wb30ClientResponse<Wb30ThreadConversationResult>) => void; conv: Wb30ThreadConversationResult }> = [];
   const errResp = (status: number, code: 'NETWORK_ERROR' | 'HTTP_ERROR', message: string) => ({
     ok: false as const,
     status,
@@ -739,19 +782,22 @@ function createHarnessData(config: MacEmbedHarnessConfig) {
       if (faults.failWorkspaceIndex === 'not-found-404') throw Object.assign(new Error('查看权限已失效。'), { status: 404, code: 'NOT_FOUND' });
       return index;
     },
-    readThread: async (botId: string, conversationId: string) => ({
-      ok: true as const,
-      botId,
-      messages: conversationDto.messages.map((m) => ({
-        id: m.ref.messageId,
-        role: m.role,
-        content: m.text,
-        timestamp: m.createdAt,
-      })),
-      sessions: [],
-      sourceScope: { projectId, botId, conversationId },
-      sourceLinksByMessageId: [],
-    }),
+    readThread: async (botId: string, conversationId: string) => {
+      if (faults.failReadThread) throw new TypeError('Failed to fetch');
+      return {
+        ok: true as const,
+        botId,
+        messages: conversationDto.messages.map((m) => ({
+          id: m.ref.messageId,
+          role: m.role,
+          content: m.text,
+          timestamp: m.createdAt,
+        })),
+        sessions: [],
+        sourceScope: { projectId, botId, conversationId },
+        sourceLinksByMessageId: [],
+      };
+    },
     selectThread: async () => undefined,
     searchWorkspace: async () => [],
     refreshDecisions: async () => undefined,
@@ -774,12 +820,20 @@ function createHarnessData(config: MacEmbedHarnessConfig) {
     wb30: {
       getHome: () => {
         counters.getHomeCalls += 1;
+        if (faults.holdNextGetHomeSnapshot) {
+          faults.holdNextGetHomeSnapshot = false;
+          const snapshot = structuredClone(currentHomeDto());
+          return new Promise<Wb30ClientResponse<GetHomeResult>>((resolve) => {
+            heldHomes.push({ resolve, snapshot });
+          });
+        }
         if (faults.holdGetHome) {
           return new Promise<Wb30ClientResponse<GetHomeResult>>((resolve) => {
-            heldHomes.push(resolve);
+            heldHomes.push({ resolve });
           });
         }
         if (faults.failHomeNetwork) return Promise.resolve(errResp(0, 'NETWORK_ERROR', 'injected home network error'));
+        if (faults.failHomeHttp503NetworkCode) return Promise.resolve(errResp(503, 'NETWORK_ERROR', 'http 503 with network error code'));
         if (faults.failHome503) return Promise.resolve(errResp(503, 'HTTP_ERROR', 'INTERNAL_ERROR'));
         if (isDelayedRecoveryPreset) {
           homeFetchAttempts += 1;
@@ -844,38 +898,38 @@ function createHarnessData(config: MacEmbedHarnessConfig) {
       getBotKnowledge: (botId: string) => ok(botKnowledgeDto(botId)),
       getBotKnowledgeAudit: (botId: string) => ok(botKnowledgeAuditDto(botId)),
       getConversation: (requestedConvId: string) => {
-        if (requestedConvId === convDecId) {
-          return ok({
-            ...conversationDto,
-            conversationId: convDecId,
-            title: '定价复核讨论',
-            messages: [
-              {
-                ref: { space: projectSpace, botId: 'bot_researcher', conversationId: convDecId, messageId: 'msg-dec-1', revision: 'rev-1' },
-                role: 'user',
-                authorId: 'owner-zane',
-                text: '请复核定价档位并提交决定。',
-                createdAt: isoAt(-400_000),
-                requestId: 'req-dec-1',
-                runId: isMidflightCancelPreset || config.dualRunPartialFail ? decRunId : null,
-                attachmentIds: [],
-                contextRevision: null,
-                quoteRefs: [],
-              },
-            ],
-            sourceLinks: [],
+        if (faults.failConversationNetwork) return Promise.resolve(errResp(0, 'NETWORK_ERROR', 'injected conversation network error'));
+        const resolvedConv: Wb30ThreadConversationResult = requestedConvId === convDecId
+          ? {
+              ...conversationDto,
+              conversationId: convDecId,
+              title: '定价复核讨论',
+              messages: [
+                {
+                  ref: { space: projectSpace, botId: 'bot_researcher', conversationId: convDecId, messageId: 'msg-dec-1', revision: 'rev-1' },
+                  role: 'user',
+                  authorId: 'owner-zane',
+                  text: '请复核定价档位并提交决定。',
+                  createdAt: isoAt(-400_000),
+                  requestId: 'req-dec-1',
+                  runId: isMidflightCancelPreset || config.dualRunPartialFail ? decRunId : null,
+                  attachmentIds: [],
+                  contextRevision: null,
+                  quoteRefs: [],
+                },
+              ],
+              sourceLinks: [],
+            }
+          : requestedConvId === convIdleId
+            ? { ...conversationDto, conversationId: convIdleId, title: '历史归档讨论', messages: [], sourceLinks: [] }
+            : conversationDto;
+        if (faults.holdNextGetConversation) {
+          faults.holdNextGetConversation = false;
+          return new Promise<Wb30ClientResponse<Wb30ThreadConversationResult>>((resolve) => {
+            heldGetConvs.push({ resolve, conv: resolvedConv });
           });
         }
-        if (requestedConvId === convIdleId) {
-          return ok({
-            ...conversationDto,
-            conversationId: convIdleId,
-            title: '历史归档讨论',
-            messages: [],
-            sourceLinks: [],
-          });
-        }
-        return ok(conversationDto);
+        return ok(resolvedConv);
       },
       getMessageEvidence: (messageId: string) =>
         !config.omitEvidence && messageId === replyMsgId
@@ -890,6 +944,7 @@ function createHarnessData(config: MacEmbedHarnessConfig) {
           });
         }
         if (faults.failRunNetwork) return errResp(0, 'NETWORK_ERROR', 'injected run network error');
+        if (faults.failRunHttp503NetworkCode) return errResp(503, 'NETWORK_ERROR', 'http 503 run network code');
         if (requestedRunId === decRunId && config.dualRunPartialFail) {
           return faults.failRun503 ? errResp(503, 'HTTP_ERROR', 'INTERNAL_ERROR') : ok({ ...decRunDto, state: 'running', endedAt: null });
         }
@@ -921,27 +976,67 @@ function createHarnessData(config: MacEmbedHarnessConfig) {
       getArtifactPlan: () => Promise.resolve({ ok: false as const, status: 404, code: 'NOT_FOUND' as const, message: 'not found', retryable: false, error: { code: 'NOT_FOUND' as const, httpStatus: 404, message: 'not found', retryable: false } }),
       getPlan: () => Promise.resolve({ ok: false as const, status: 404, code: 'NOT_FOUND' as const, message: 'not found', retryable: false, error: { code: 'NOT_FOUND' as const, httpStatus: 404, message: 'not found', retryable: false } }),
       getAttachmentSelection: () => ok({ available: false as const, attachmentId: 'att-1', fileRevision: '1', sheet: '客户清单', range: { kind: 'rows' as const, from: 2, to: 7 }, reason: 'harness_only' }),
-      createConversation: () => {
+      createConversation: (input?: { readonly operationId?: string }) => {
         counters.createConversationCalls += 1;
-        return ok({ receipt: { receiptId: 'r-c', operationId: 'op-c', revision: 'rev-1', recordedAt: isoAt(0) }, conversationId: convId, messageId: userMsgId, runId, actualExecutionChannel: config.executionChannel, actualModelVersion: isOfflineStub ? 'offline-stub-v1' : 'gemini-4-neon' });
+        const opId = input?.operationId ?? 'op-c';
+        counters.createConversationOpIds.push(opId);
+        if (faults.holdCreateConversation) {
+          return new Promise((resolve, reject) => { heldConvs.push({ resolve, reject, operationId: opId }); });
+        }
+        return ok({ receipt: { receiptId: 'r-c', operationId: opId, revision: 'rev-1', recordedAt: isoAt(0) }, conversationId: convId, messageId: userMsgId, runId, actualExecutionChannel: config.executionChannel, actualModelVersion: isOfflineStub ? 'offline-stub-v1' : 'gemini-4-neon' });
       },
-      createTurn: () => {
+      createTurn: (_cid?: string, input?: { readonly operationId?: string }) => {
         counters.createTurnCalls += 1;
-        return ok({ receipt: { receiptId: 'r-t', operationId: 'op-t', revision: 'rev-3', recordedAt: isoAt(0) }, conversationId: convId, messageId: 'msg-user-2', runId, actualExecutionChannel: config.executionChannel, actualModelVersion: isOfflineStub ? 'offline-stub-v1' : 'gemini-4-neon' });
+        const opId = input?.operationId ?? 'op-t';
+        counters.createTurnOpIds.push(opId);
+        if (faults.holdCreateTurn) {
+          return new Promise((resolve, reject) => { heldTurns.push({ resolve, reject, operationId: opId }); });
+        }
+        return ok({ receipt: { receiptId: 'r-t', operationId: opId, revision: 'rev-3', recordedAt: isoAt(0) }, conversationId: convId, messageId: 'msg-user-2', runId, actualExecutionChannel: config.executionChannel, actualModelVersion: isOfflineStub ? 'offline-stub-v1' : 'gemini-4-neon' });
       },
       stopRun: () => ok({ receipt: { receiptId: 'r-s', operationId: 'op-s', revision: 'rev-3', recordedAt: isoAt(0) }, runId, state: 'stopped' as const, stopReceiptId: 'stop-1', alreadyTerminal: false }),
       stageContext: () => ok({ receipt: { receiptId: 'r-ctx', operationId: 'op-ctx', revision: 'rev-1', recordedAt: isoAt(0) }, contextRevision: 'ctx-1', conversationId: convId, messageIds: [], selections: [], knowledgeRefs: [], noTransfer: false }),
-      createBookmark: (input: { readonly source: typeof conversationDto.messages[number]['ref']; readonly targetMessageId: string }) =>
-        ok({ receipt: { receiptId: 'r-b', operationId: 'op-b', revision: 'rev-1', recordedAt: isoAt(0) }, bookmarkId: `bmk-${input.targetMessageId}`, source: input.source, visibility: 'private_personal' as const }),
+      createBookmark: (input: { readonly source: typeof conversationDto.messages[number]['ref']; readonly targetMessageId: string }) => {
+        counters.createBookmarkCalls += 1;
+        return ok({ receipt: { receiptId: 'r-b', operationId: 'op-b', revision: 'rev-1', recordedAt: isoAt(0) }, bookmarkId: `bmk-${input.targetMessageId}`, source: input.source, visibility: 'private_personal' as const });
+      },
       createArtifact: () => Promise.resolve({ ok: false as const, status: 400, code: 'BAD_REQUEST' as const, message: 'harness', retryable: false, error: { code: 'BAD_REQUEST' as const, httpStatus: 400, message: 'harness', retryable: false } }),
       createPlanTasks: () => Promise.resolve({ ok: false as const, status: 400, code: 'BAD_REQUEST' as const, message: 'harness', retryable: false, error: { code: 'BAD_REQUEST' as const, httpStatus: 400, message: 'harness', retryable: false } }),
-      createBot: () => Promise.resolve({ ok: false as const, status: 400, code: 'BAD_REQUEST' as const, message: 'harness', retryable: false, error: { code: 'BAD_REQUEST' as const, httpStatus: 400, message: 'harness', retryable: false } }),
-      createBotPreview: () => Promise.resolve({ ok: false as const, status: 400, code: 'BAD_REQUEST' as const, message: 'harness', retryable: false, error: { code: 'BAD_REQUEST' as const, httpStatus: 400, message: 'harness', retryable: false } }),
+      createBot: () => {
+        counters.createBotCalls += 1;
+        return Promise.resolve({ ok: false as const, status: 400, code: 'BAD_REQUEST' as const, message: 'harness', retryable: false, error: { code: 'BAD_REQUEST' as const, httpStatus: 400, message: 'harness', retryable: false } });
+      },
+      createBotPreview: (_input?: unknown, signal?: AbortSignal) => {
+        counters.createBotPreviewCalls += 1;
+        if (faults.holdBotPreview) {
+          return new Promise((resolve) => {
+            const onAbort = () => {
+              counters.abortedPreviewCalls += 1;
+              resolve(errResp(0, 'NETWORK_ERROR', 'signal is aborted without reason'));
+            };
+            if (signal?.aborted) { onAbort(); return; }
+            signal?.addEventListener('abort', onAbort, { once: true });
+          });
+        }
+        return Promise.resolve({ ok: false as const, status: 400, code: 'BAD_REQUEST' as const, message: 'harness', retryable: false, error: { code: 'BAD_REQUEST' as const, httpStatus: 400, message: 'harness', retryable: false } });
+      },
       pauseBot: () => Promise.resolve({ ok: false as const, status: 400, code: 'BAD_REQUEST' as const, message: 'harness', retryable: false, error: { code: 'BAD_REQUEST' as const, httpStatus: 400, message: 'harness', retryable: false } }),
       resumeBot: () => Promise.resolve({ ok: false as const, status: 400, code: 'BAD_REQUEST' as const, message: 'harness', retryable: false, error: { code: 'BAD_REQUEST' as const, httpStatus: 400, message: 'harness', retryable: false } }),
       copyBot: () => Promise.resolve({ ok: false as const, status: 400, code: 'BAD_REQUEST' as const, message: 'harness', retryable: false, error: { code: 'BAD_REQUEST' as const, httpStatus: 400, message: 'harness', retryable: false } }),
       patchBotRole: () => Promise.resolve({ ok: false as const, status: 400, code: 'BAD_REQUEST' as const, message: 'harness', retryable: false, error: { code: 'BAD_REQUEST' as const, httpStatus: 400, message: 'harness', retryable: false } }),
-      createBotTrial: () => Promise.resolve({ ok: false as const, status: 400, code: 'BAD_REQUEST' as const, message: 'harness', retryable: false, error: { code: 'BAD_REQUEST' as const, httpStatus: 400, message: 'harness', retryable: false } }),
+      createBotTrial: (_botId?: string, _input?: unknown, signal?: AbortSignal) => {
+        if (faults.holdBotTrial) {
+          return new Promise((resolve) => {
+            const onAbort = () => {
+              counters.abortedTrialCalls += 1;
+              resolve(errResp(0, 'NETWORK_ERROR', 'signal is aborted without reason'));
+            };
+            if (signal?.aborted) { onAbort(); return; }
+            signal?.addEventListener('abort', onAbort, { once: true });
+          });
+        }
+        return Promise.resolve({ ok: false as const, status: 400, code: 'BAD_REQUEST' as const, message: 'harness', retryable: false, error: { code: 'BAD_REQUEST' as const, httpStatus: 400, message: 'harness', retryable: false } });
+      },
       patchBotAccess: () => Promise.resolve({ ok: false as const, status: 400, code: 'BAD_REQUEST' as const, message: 'harness', retryable: false, error: { code: 'BAD_REQUEST' as const, httpStatus: 400, message: 'harness', retryable: false } }),
       patchBotModel: () => Promise.resolve({ ok: false as const, status: 400, code: 'BAD_REQUEST' as const, message: 'harness', retryable: false, error: { code: 'BAD_REQUEST' as const, httpStatus: 400, message: 'harness', retryable: false } }),
       createBotPreference: () => Promise.resolve({ ok: false as const, status: 400, code: 'BAD_REQUEST' as const, message: 'harness', retryable: false, error: { code: 'BAD_REQUEST' as const, httpStatus: 400, message: 'harness', retryable: false } }),
@@ -958,8 +1053,15 @@ function createHarnessData(config: MacEmbedHarnessConfig) {
     counters,
     heldHomes,
     heldRuns,
+    heldTurns,
+    heldConvs,
+    heldGetConvs,
     currentHomeDto,
     runDto,
+    convId,
+    userMsgId,
+    runId,
+    isOfflineStub,
     errResp,
   };
 }
@@ -1056,11 +1158,12 @@ window.__wb30MacHarness = {
   },
   resolveHeldHome(mode = 'ok', adapterIndex) {
     const s = resolveSession(adapterIndex);
-    const fn = s.heldHomes.shift();
-    if (!fn) return 0;
-    if (mode === 'network') fn(s.errResp(0, 'NETWORK_ERROR', 'held home network error'));
-    else if (mode === '503') fn(s.errResp(503, 'HTTP_ERROR', 'INTERNAL_ERROR'));
-    else fn({ ok: true, status: 200, code: 'OK', data: s.currentHomeDto() });
+    const entry = s.heldHomes.shift();
+    if (!entry) return 0;
+    if (mode === 'network') entry.resolve(s.errResp(0, 'NETWORK_ERROR', 'held home network error'));
+    else if (mode === '503') entry.resolve(s.errResp(503, 'HTTP_ERROR', 'INTERNAL_ERROR'));
+    else if (mode === 'snapshot' && entry.snapshot) entry.resolve({ ok: true, status: 200, code: 'OK', data: entry.snapshot });
+    else entry.resolve({ ok: true, status: 200, code: 'OK', data: s.currentHomeDto() });
     return 1;
   },
   resolveHeldRun(mode = 'ok-running', adapterIndex) {
@@ -1073,14 +1176,47 @@ window.__wb30MacHarness = {
     else fn({ ok: true, status: 200, code: 'OK', data: { ...s.runDto, state: 'running', endedAt: null } });
     return 1;
   },
+  resolveHeldTurn(mode = 'ok', adapterIndex) {
+    const s = resolveSession(adapterIndex);
+    const entry = s.heldTurns.shift();
+    if (!entry) return 0;
+    if (mode === 'throw-network') entry.reject(new TypeError('Failed to fetch'));
+    else if (mode === 'throw-error') entry.reject(new Error('unexpected client parse failure'));
+    else if (mode === 'network') entry.resolve(s.errResp(0, 'NETWORK_ERROR', 'held turn network error'));
+    else entry.resolve({ ok: true, status: 200, code: 'OK', data: { receipt: { receiptId: 'r-t', operationId: entry.operationId, revision: 'rev-3', recordedAt: new Date().toISOString() }, conversationId: s.convId, messageId: 'msg-user-2', runId: s.runId, actualExecutionChannel: s.config.executionChannel, actualModelVersion: s.isOfflineStub ? 'offline-stub-v1' : 'gemini-4-neon' } });
+    return 1;
+  },
+  resolveHeldConversation(mode = 'ok', adapterIndex) {
+    const s = resolveSession(adapterIndex);
+    const entry = s.heldConvs.shift();
+    if (!entry) return 0;
+    if (mode === 'throw-network') entry.reject(new TypeError('Failed to fetch'));
+    else if (mode === 'throw-error') entry.reject(new Error('unexpected client parse failure'));
+    else if (mode === 'network') entry.resolve(s.errResp(0, 'NETWORK_ERROR', 'held conv network error'));
+    else entry.resolve({ ok: true, status: 200, code: 'OK', data: { receipt: { receiptId: 'r-c', operationId: entry.operationId, revision: 'rev-1', recordedAt: new Date().toISOString() }, conversationId: s.convId, messageId: s.userMsgId, runId: s.runId, actualExecutionChannel: s.config.executionChannel, actualModelVersion: s.isOfflineStub ? 'offline-stub-v1' : 'gemini-4-neon' } });
+    return 1;
+  },
+  resolveHeldGetConversation(mode = 'ok', adapterIndex) {
+    const s = resolveSession(adapterIndex);
+    const entry = s.heldGetConvs.shift();
+    if (!entry) return 0;
+    if (mode === 'network') entry.resolve(s.errResp(0, 'NETWORK_ERROR', 'held getConv network error'));
+    else entry.resolve({ ok: true, status: 200, code: 'OK', data: entry.conv });
+    return 1;
+  },
   getStats(adapterIndex) {
     const idx = adapterIndex ?? sessions.length - 1;
     const s = resolveSession(idx);
     return {
       adapterIndex: idx,
       ...s.counters,
+      createTurnOpIds: [...s.counters.createTurnOpIds],
+      createConversationOpIds: [...s.counters.createConversationOpIds],
       heldHomeCount: s.heldHomes.length,
       heldRunCount: s.heldRuns.length,
+      heldTurnCount: s.heldTurns.length,
+      heldConvCount: s.heldConvs.length,
+      heldGetConvCount: s.heldGetConvs.length,
     };
   },
 };

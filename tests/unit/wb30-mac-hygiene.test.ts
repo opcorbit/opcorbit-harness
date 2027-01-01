@@ -1114,9 +1114,20 @@ describe('E-T4-03 / PR-2b-3b (unit): standalone HomeWorkspace activeTasksLoading
     expect(wbSource).toContain('adapterEpochRef');
     expect(wbSource).toContain('isCurrentEpoch');
     expect(wbSource).toContain('networkTripSeqRef');
+    expect(wbSource).toContain('homeReqSeqRef');
+    expect(wbSource).toContain('committedHomeSeqRef');
+    expect(wbSource).toContain('commitWb30Home');
     expect(wbSource).toContain('retryQueuedHostRetryRef');
     expect(wbSource).toContain('isNetworkFailureError');
     expect(wbSource).toContain('verifiedDecisionOriginalSource(wb30DecisionSources[item.id], item.expectedVersion, currentProject)');
+
+    // R2 structural guards: strict status===0 & AbortSignal bypass, layout-effect ref sync, suggestion/theme/bookmark/inset guards
+    expect(wbSource).toContain('!signal?.aborted && isCurrentEpoch(reqAdapter, reqEpoch) && !res.ok && res.status === 0');
+    expect(wbSource).not.toContain('adapterEpochRef.current += 1');
+    expect(wbSource).toContain("marginInlineStart: overlayTitleBar && !expanded ? 'var(--wb30-header-inset)' : undefined");
+    expect(wbSource).toContain('onToggleBookmark={writeLocked ? undefined :');
+    expect(wbSource).toContain('if (writeLocked || !canEditDraft || dest.draftId !== inputKey) return;');
+    expect(wbSource).toContain('function theme() {\n    if (writeLocked) return;');
 
     // Both NeedsYouDecisionCard call sites gate onMarkDecisionRead by writeLocked (Gemini S1-01)
     const markReadMatches = wbSource.match(/onMarkDecisionRead=\{writeLocked \? undefined : adapter\.onMarkDecisionRead\}/g) ?? [];
