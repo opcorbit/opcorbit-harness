@@ -51,8 +51,10 @@ pub const DEFAULT_MAX_UNCOMPRESSED_BYTES: u64 = 1024 * 1024 * 1024; // 1 GiB
 pub const MAX_HTTP_REDIRECTS: usize = 3;
 pub const MAX_RELEASE_NOTES_CHARS: usize = 2_048;
 
-pub const UPDATER_STAGING_PREFIX: &str = ".opcorbit-update-stage-";
-pub const UPDATER_LEGACY_STAGING_PREFIX: &str = "staging-";
+pub const UPDATER_WORKSPACE_DIR_NAME: &str = ".opcorbit-desktop-updater-ws";
+pub const UPDATER_LOCK_FILE_NAME: &str = ".lock";
+pub const UPDATER_TX_FILE_NAME: &str = "tx.json";
+pub const UPDATER_STAGE_SUBDIR_PREFIX: &str = "stage-";
 pub const UPDATER_BACKUP_PREFIX: &str = ".OpcOrbit-Desktop.backup-";
 
 pub const NOT_CONFIGURED_MESSAGE: &str = "未配置发布公钥（Fail-Closed 默认关闭）";
@@ -232,10 +234,11 @@ pub use manifest::{
     SignedUpdateManifest, UrlValidationPolicy, VersionCompareDecision,
 };
 pub use swap::{
-    atomic_swap_app_bundle_with_rename, check_parent_dir_writable,
+    atomic_swap_app_bundle_transactional, check_parent_dir_writable, ensure_updater_workspace_dir,
     extract_verified_zip_with_ditto, post_extract_verify_app_bundle,
-    prompt_native_os_update_confirmation, resolve_app_bundle_from_exe_path,
-    sweep_stale_staging_dirs, StagingGuard,
+    prompt_native_os_update_confirmation, read_tx_record, resolve_app_bundle_from_exe_path,
+    sweep_owned_workspace_dirs, write_tx_record_atomic, StagingGuard, UpdaterFsLockGuard,
+    UpdaterTxRecord, UpdaterTxState,
 };
 pub use transport::{default_updater_transport, StreamDownloadReceipt, UpdaterTransport};
 
@@ -281,10 +284,13 @@ struct UpdaterInnerState {
     last_checked_at_ms: Option<u64>,
     last_state: Option<UpdaterStateKind>,
     last_cleaned_stale_dirs: u64,
+    revoke_clear_seq: u64,
 }
 
 struct InstallFlightGuard<'a> {
     state: &'a Mutex<UpdaterInnerState>,
+    claimed_revoke_seq: u64,
+    completed_relaunch: bool,
     restore_pending: Option<PendingVerifiedUpdate>,
 }
 
@@ -293,8 +299,15 @@ impl Drop for InstallFlightGuard<'_> {
         if let Ok(mut guard) = self.state.lock() {
             guard.install_in_progress = false;
             if let Some(pending) = self.restore_pending.take() {
-                guard.pending = Some(pending);
-                guard.last_state = Some(UpdaterStateKind::UpdateAvailable);
+                if guard.revoke_clear_seq == self.claimed_revoke_seq && guard.pending.is_none() {
+                    guard.pending = Some(pending);
+                    guard.last_state = Some(UpdaterStateKind::UpdateAvailable);
+                } else {
+                    guard.last_state = Some(UpdaterStateKind::Idle);
+                }
+            } else if !self.completed_relaunch {
+                // PR-B-S2-01: Never leave last_state stuck at `Installing` on error/abort!
+                guard.last_state = Some(UpdaterStateKind::Idle);
             }
         }
     }
@@ -307,7 +320,8 @@ pub struct UpdaterInstallHooks<'a> {
     pub confirm_os_dialog: Box<dyn Fn(&SignedUpdateManifest) -> Result<bool, SecurityError> + 'a>,
     pub verify_session_active: Box<dyn Fn() -> Result<(), SecurityError> + 'a>,
     pub verify_codesign: Box<dyn Fn(&Path, Option<&str>) -> Result<(), SecurityError> + 'a>,
-    pub rename_bundle: Box<dyn FnMut(&Path, &Path) -> std::io::Result<()> + 'a>,
+    /// `None` uses native macOS `renamex_np(RENAME_SWAP)` with transactional two-step fallback.
+    pub rename_bundle: Option<Box<dyn FnMut(&Path, &Path) -> std::io::Result<()> + 'a>>,
     pub on_prepare_exit: Box<dyn Fn() + 'a>,
     pub relaunch_app: Box<dyn Fn(&Path) -> Result<(), SecurityError> + 'a>,
     pub exit_process: Box<dyn Fn(i32) + 'a>,
@@ -405,18 +419,28 @@ impl UpdaterManager {
         }
     }
 
+    pub fn is_configured(&self) -> bool {
+        matches!(self.provisioning, UpdaterProvisioning::Configured(_))
+    }
+
     /// Clears any cached pending update token on session revoke/exit (strictly leaf lock).
     pub fn clear_pending_token(&self) {
         if let Ok(mut guard) = self.state.lock() {
             guard.pending = None;
+            guard.revoke_clear_seq = guard.revoke_clear_seq.saturating_add(1);
             if guard.last_state == Some(UpdaterStateKind::UpdateAvailable) {
                 guard.last_state = Some(UpdaterStateKind::Idle);
             }
         }
     }
 
-    /// Sweeps stale staging/backup directories under `parent_dir` ONLY when `!install_in_progress`.
+    /// Sweeps ONLY app-owned `stage-*` subdirs strictly inside `.opcorbit-desktop-updater-ws`
+    /// when configured, locally idle, AND non-blocking cross-process `flock` succeeds (`PR-B-P0-01`, `PR-B-P1-03`).
+    /// Performs ZERO filesystem operations when `UpdaterProvisioning::Unconfigured`!
     pub fn sweep_stale_staging_if_idle(&self, parent_dir: &Path) -> u64 {
+        if !self.is_configured() {
+            return 0;
+        }
         let can_sweep = self
             .state
             .lock()
@@ -425,7 +449,7 @@ impl UpdaterManager {
         if !can_sweep {
             return 0;
         }
-        let cleaned = sweep_stale_staging_dirs(parent_dir);
+        let cleaned = sweep_owned_workspace_dirs(parent_dir);
         if cleaned > 0 {
             if let Ok(mut g) = self.state.lock() {
                 g.last_cleaned_stale_dirs = g.last_cleaned_stale_dirs.saturating_add(cleaned);
@@ -434,16 +458,13 @@ impl UpdaterManager {
         cleaned
     }
 
+    /// 100% read-only status inspection (NEVER performs any filesystem sweep or mutation!).
     pub fn get_status(
         &self,
         session_generation: u64,
-        stale_sweep_parent: Option<&Path>,
     ) -> Result<UpdaterStatusSnapshot, SecurityError> {
-        let cleaned = stale_sweep_parent
-            .map(|p| self.sweep_stale_staging_if_idle(p))
-            .unwrap_or(0);
         let UpdaterProvisioning::Configured(_) = &self.provisioning else {
-            return Ok(self.unconfigured_snapshot(cleaned));
+            return Ok(self.unconfigured_snapshot(0));
         };
 
         let mut guard = self.state.lock().map_err(|_| {
@@ -499,12 +520,13 @@ impl UpdaterManager {
     where
         F: Fn() -> Result<(), SecurityError>,
     {
-        let cleaned = stale_sweep_parent
+        // PR-B-P0-01: When Unconfigured, return immediately with ZERO filesystem sweep/touch!
+        let UpdaterProvisioning::Configured(cfg) = &self.provisioning else {
+            return Ok(self.unconfigured_snapshot(0));
+        };
+        let _cleaned = stale_sweep_parent
             .map(|p| self.sweep_stale_staging_if_idle(p))
             .unwrap_or(0);
-        let UpdaterProvisioning::Configured(cfg) = &self.provisioning else {
-            return Ok(self.unconfigured_snapshot(cleaned));
-        };
 
         // Ensure no install is concurrently mutating state
         {
@@ -552,6 +574,13 @@ impl UpdaterManager {
                 let mut guard = self.state.lock().map_err(|_| {
                     SecurityError::new("UPDATER_LOCK_POISONED", "Updater state mutex poisoned")
                 })?;
+                // G-PRB-S2-05: Re-check install_in_progress before publishing post-network state!
+                if guard.install_in_progress {
+                    return Err(SecurityError::new(
+                        "UPDATE_ALREADY_IN_PROGRESS",
+                        "An update installation started while checking for updates",
+                    ));
+                }
                 guard.pending = None;
                 guard.last_checked_at_ms = Some(checked_at);
                 guard.last_state = Some(UpdaterStateKind::UpToDate);
@@ -579,6 +608,13 @@ impl UpdaterManager {
                 let mut guard = self.state.lock().map_err(|_| {
                     SecurityError::new("UPDATER_LOCK_POISONED", "Updater state mutex poisoned")
                 })?;
+                // G-PRB-S2-05: Re-check install_in_progress before storing new pending token!
+                if guard.install_in_progress {
+                    return Err(SecurityError::new(
+                        "UPDATE_ALREADY_IN_PROGRESS",
+                        "An update installation started while checking for updates",
+                    ));
+                }
                 guard.pending = Some(pending);
                 guard.last_checked_at_ms = Some(checked_at);
                 guard.last_state = Some(UpdaterStateKind::UpdateAvailable);
@@ -621,7 +657,7 @@ impl UpdaterManager {
         }
 
         // Single-flight gate + atomic consume-on-claim inside short mutex section (`P1-06`).
-        let claimed = {
+        let (claimed, claimed_revoke_seq) = {
             let mut guard = self.state.lock().map_err(|_| {
                 SecurityError::new("UPDATER_LOCK_POISONED", "Updater state mutex poisoned")
             })?;
@@ -651,11 +687,13 @@ impl UpdaterManager {
             let taken = guard.pending.take().unwrap();
             guard.install_in_progress = true;
             guard.last_state = Some(UpdaterStateKind::Installing);
-            taken
+            (taken, guard.revoke_clear_seq)
         };
 
         let mut flight_guard = InstallFlightGuard {
             state: &self.state,
+            claimed_revoke_seq,
+            completed_relaunch: false,
             restore_pending: None,
         };
 
@@ -682,8 +720,27 @@ impl UpdaterManager {
             ));
         }
 
-        // 3. Create same-volume staging dir inside `current_app.parent()` (eliminates EXDEV!)
-        let staging_guard = StagingGuard::create_in_parent(parent_dir)?;
+        // 3. Acquire cross-process flock inside app-owned `.opcorbit-desktop-updater-ws` BEFORE staging!
+        let ws_dir = ensure_updater_workspace_dir(parent_dir)?;
+        let _fs_lock = UpdaterFsLockGuard::try_acquire(&ws_dir)?.ok_or_else(|| {
+            SecurityError::new(
+                "UPDATE_ALREADY_IN_PROGRESS",
+                "Another process holds the updater workspace lock for this installation directory",
+            )
+        })?;
+
+        let staging_guard = StagingGuard::create_in_workspace(&ws_dir)?;
+        write_tx_record_atomic(
+            &ws_dir,
+            &UpdaterTxRecord {
+                schema_version: 1,
+                state: UpdaterTxState::Staging,
+                stage_subdir: Some(staging_guard.subdir_name().to_string()),
+                backup_name: None,
+                target_version: Some(claimed.manifest.version.clone()),
+                updated_at_ms: now_unix_ms(),
+            },
+        )?;
         let staged_zip = staging_guard.path().join("update.zip");
         let extract_dir = staging_guard.path().join("extracted");
 
@@ -726,15 +783,22 @@ impl UpdaterManager {
         // 9. Pre-rename revocation re-check (`G-S2-06`): abort cleanly with 0 rename if revoked!
         (hooks.verify_session_active)()?;
 
-        // 10. Atomic same-volume double `rename` with rollback + backup cleanup (`P1-06`)
-        atomic_swap_app_bundle_with_rename(&current_app, &staged_app, |from, to| {
-            (hooks.rename_bundle)(from, to)
-        })?;
+        // 10. Atomic same-volume swap (`renamex_np(RENAME_SWAP)` -> transactional two-step fallback)
+        atomic_swap_app_bundle_transactional(
+            &ws_dir,
+            &current_app,
+            &staged_app,
+            Some(staging_guard.subdir_name()),
+            &claimed.manifest.version,
+            hooks.rename_bundle.as_deref_mut(),
+        )?;
 
-        // Drop staging dir cleanly before relaunch/exit
+        // Drop staging dir BEFORE releasing `_fs_lock` so workspace is spotless
         drop(staging_guard);
+        drop(_fs_lock);
 
         // Update state to Relaunching before handing off to exit
+        flight_guard.completed_relaunch = true;
         if let Ok(mut g) = self.state.lock() {
             g.last_state = Some(UpdaterStateKind::Relaunching);
         }
@@ -766,4 +830,3 @@ impl UpdaterManager {
         })
     }
 }
-

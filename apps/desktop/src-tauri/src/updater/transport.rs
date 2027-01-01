@@ -110,17 +110,19 @@ mod macos_url_session {
                 _error: Option<&NSError>,
             ) {
                 let shared = &self.ivars().shared;
-                if let Ok(mut guard) = shared.inner.lock() {
-                    if !guard.done {
-                        if guard.terminal_error.is_none() {
-                            guard.terminal_error = Some(SecurityError::new(
-                                "UPDATE_NETWORK_ERROR",
-                                "NSURLSession invalidated before download completed",
-                            ));
-                        }
-                        guard.done = true;
-                        shared.cvar.notify_all();
+                let mut guard = shared
+                    .inner
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if !guard.done {
+                    if guard.terminal_error.is_none() {
+                        guard.terminal_error = Some(SecurityError::new(
+                            "UPDATE_NETWORK_ERROR",
+                            "NSURLSession invalidated before download completed",
+                        ));
                     }
+                    guard.done = true;
+                    shared.cvar.notify_all();
                 }
             }
         }
@@ -191,24 +193,26 @@ mod macos_url_session {
                 error: Option<&NSError>,
             ) {
                 let shared = &self.ivars().shared;
-                if let Ok(mut guard) = shared.inner.lock() {
-                    if guard.terminal_error.is_none() {
-                        if let Some(ns_err) = error {
-                            let code = ns_err.code();
-                            guard.terminal_error = Some(SecurityError::new(
-                                "UPDATE_NETWORK_ERROR",
-                                format!("Update download failed (NSError code {})", code),
-                            ));
-                        } else if let Err(_) = guard.sink.flush() {
-                            guard.terminal_error = Some(SecurityError::new(
-                                "UPDATE_IO_ERROR",
-                                "Failed to flush downloaded update bytes",
-                            ));
-                        }
+                let mut guard = shared
+                    .inner
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if guard.terminal_error.is_none() {
+                    if let Some(ns_err) = error {
+                        let code = ns_err.code();
+                        guard.terminal_error = Some(SecurityError::new(
+                            "UPDATE_NETWORK_ERROR",
+                            format!("Update download failed (NSError code {})", code),
+                        ));
+                    } else if let Err(_) = guard.sink.flush() {
+                        guard.terminal_error = Some(SecurityError::new(
+                            "UPDATE_IO_ERROR",
+                            "Failed to flush downloaded update bytes",
+                        ));
                     }
-                    guard.done = true;
-                    shared.cvar.notify_all();
                 }
+                guard.done = true;
+                shared.cvar.notify_all();
             }
         }
 
@@ -524,4 +528,3 @@ pub fn default_updater_transport() -> Arc<dyn UpdaterTransport> {
         Arc::new(UnsupportedTransport)
     }
 }
-

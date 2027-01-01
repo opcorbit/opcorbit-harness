@@ -714,6 +714,13 @@ pub fn preflight_verify_zip_archive(
             ));
         }
         let lfh_flags = read_u16_le(&lfh, 6);
+        // G-PRB-S2-12: Reject LFH encryption bit independently of Central Directory flags.
+        if lfh_flags & 0x0001 != 0 {
+            return Err(SecurityError::new(
+                "UPDATE_ARCHIVE_BOMB_OR_INVALID",
+                "Encrypted ZIP local file header entries are rejected",
+            ));
+        }
         let lfh_method = read_u16_le(&lfh, 8);
         let lfh_crc32 = read_u32_le(&lfh, 14);
         let lfh_comp_size = read_u32_le(&lfh, 18) as u64;
@@ -891,4 +898,3 @@ pub fn preflight_verify_zip_archive(
         symlink_count: symlink_paths.len(),
     })
 }
-

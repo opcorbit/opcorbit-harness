@@ -101,23 +101,22 @@ use tempfile::TempDir;
         mut manifest: SignedUpdateManifest,
         policy: &UrlValidationPolicy,
     ) -> SignedUpdateManifest {
-        // Compute exact 10-line injective canonical string directly to sign
+        // Exact Plan v2 (`adef61ea:L39`) 10-line injective canonical string (`PR-B-P1-02`)
         let canonical = format!(
-            "{header}\nchannel={channel}\nversion={version}\npub_date={pub_date}\nmin_os_version={min_os_version}\nbundle_id={bundle_id}\narch={arch}\nartifact_url={artifact_url}\nartifact_sha256={artifact_sha256}\nartifact_size_bytes={artifact_size_bytes}\n",
+            "{header}\nbundle_id={bundle_id}\narch={arch}\nchannel={channel}\nversion={version}\npub_date={pub_date}\nmin_os_version={min_os_version}\nartifact_url={artifact_url}\nartifact_sha256={artifact_sha256}\nartifact_size_bytes={artifact_size_bytes}\n",
             header = UPDATER_CANONICAL_HEADER,
+            bundle_id = manifest.bundle_id,
+            arch = manifest.arch,
             channel = manifest.channel,
             version = manifest.version,
             pub_date = manifest.pub_date,
             min_os_version = manifest.min_os_version,
-            bundle_id = manifest.bundle_id,
-            arch = manifest.arch,
             artifact_url = manifest.artifact_url,
             artifact_sha256 = manifest.artifact_sha256,
             artifact_size_bytes = manifest.artifact_size_bytes,
         );
         let sig_der = kp.sign_der(canonical.as_bytes());
         manifest.signature_b64 = base64_encode(&sig_der);
-        // Sanity check that our signed manifest passes policy when expected
         let _ = policy;
         manifest
     }
@@ -209,8 +208,19 @@ use tempfile::TempDir;
     // ------------------------------------------------------------------------
     #[test]
     fn test_e_w4b_01_unconfigured_fail_closed_default_off() {
+        let tmp = TempDir::new().unwrap();
+        let sibling_user_dir = tmp.path().join("staging-client");
+        fs::create_dir_all(&sibling_user_dir).unwrap();
+        fs::write(sibling_user_dir.join("work.txt"), "keep").unwrap();
+
         let mgr = UpdaterManager::from_compile_time_env();
-        let status = mgr.get_status(1, None).expect("get_status unconfigured");
+        assert!(!mgr.is_configured());
+        // PR-B-P0-01: Unconfigured sweep/status/check MUST perform ZERO filesystem deletion or workspace creation!
+        assert_eq!(mgr.sweep_stale_staging_if_idle(tmp.path()), 0);
+        assert!(sibling_user_dir.join("work.txt").exists());
+        assert!(!tmp.path().join(UPDATER_WORKSPACE_DIR_NAME).exists());
+
+        let status = mgr.get_status(1).expect("get_status unconfigured");
         assert!(!status.configured);
         assert_eq!(status.state, UpdaterStateKind::NotConfigured);
         assert!(!status.update_available);
@@ -221,7 +231,7 @@ use tempfile::TempDir;
         assert!(status.message.contains("未配置发布公钥"));
 
         let checked = mgr
-            .check_for_updates(1, None, || Ok(()))
+            .check_for_updates(1, Some(tmp.path()), || Ok(()))
             .expect("check unconfigured");
         assert!(!checked.configured);
         assert!(!checked.update_available);
@@ -229,6 +239,8 @@ use tempfile::TempDir;
             checked.reason_code.as_deref(),
             Some("UPDATER_NOT_CONFIGURED")
         );
+        assert!(sibling_user_dir.join("work.txt").exists());
+        assert!(!tmp.path().join(UPDATER_WORKSPACE_DIR_NAME).exists());
 
         let err = mgr
             .confirm_install_and_relaunch(
@@ -239,7 +251,7 @@ use tempfile::TempDir;
                     confirm_os_dialog: Box::new(|_| unreachable!()),
                     verify_session_active: Box::new(|| Ok(())),
                     verify_codesign: Box::new(|_, _| Ok(())),
-                    rename_bundle: Box::new(|_, _| Ok(())),
+                    rename_bundle: None,
                     on_prepare_exit: Box::new(|| {}),
                     relaunch_app: Box::new(|_| Ok(())),
                     exit_process: Box::new(|_| {}),
@@ -249,6 +261,63 @@ use tempfile::TempDir;
             )
             .unwrap_err();
         assert_eq!(err.code, "UPDATER_NOT_CONFIGURED");
+    }
+
+    // PR-B-P1-02: Independent fixed wire-format byte vector & SHA-256 lock matching Plan v2 (`adef61ea:L39`)
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_pr_b_p1_02_canonical_payload_fixed_plan_v2_wire_vector_interop() {
+        const EXPECTED_PLAN_V2_WIRE: &str = concat!(
+            "OPCORBIT-DESKTOP-UPDATE-V1\n",
+            "bundle_id=com.opcorbit.harness.desktop\n",
+            "arch=aarch64\n",
+            "channel=stable\n",
+            "version=0.2.0\n",
+            "pub_date=2027-01-01T12:00:00Z\n",
+            "min_os_version=13.0\n",
+            "artifact_url=https://updates.opcorbit.ai/releases/v0.2.0/OpcOrbit.zip\n",
+            "artifact_sha256=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n",
+            "artifact_size_bytes=1024\n"
+        );
+        const EXPECTED_WIRE_SHA256: &str =
+            "3da2cc6b4bab31a7b15cf063bb2c82cec13077f35dd73f6b6095327c86f6d69f";
+
+        assert_eq!(EXPECTED_PLAN_V2_WIRE.len(), 334);
+        assert_eq!(
+            hex::encode(Sha256::digest(EXPECTED_PLAN_V2_WIRE.as_bytes())),
+            EXPECTED_WIRE_SHA256
+        );
+
+        // Sign the independent publisher wire vector directly (NOT via production formatter!)
+        let kp = crate::updater::macos_security::native::TestEcdsaP256KeyPair::generate();
+        let publisher_sig = kp.sign_der(EXPECTED_PLAN_V2_WIRE.as_bytes());
+        let manifest = SignedUpdateManifest {
+            channel: "stable".to_string(),
+            version: "0.2.0".to_string(),
+            pub_date: "2027-01-01T12:00:00Z".to_string(),
+            min_os_version: "13.0".to_string(),
+            bundle_id: UPDATER_BUNDLE_ID.to_string(),
+            arch: "aarch64".to_string(),
+            artifact_url: "https://updates.opcorbit.ai/releases/v0.2.0/OpcOrbit.zip".to_string(),
+            artifact_sha256: "a".repeat(64),
+            artifact_size_bytes: 1024,
+            signature_alg: UPDATER_SIGNATURE_ALG.to_string(),
+            signature_b64: base64_encode(&publisher_sig),
+            release_notes: None,
+        };
+        let policy = UrlValidationPolicy::ReleaseStrict {
+            allowed_hosts: vec!["updates.opcorbit.ai".to_string()],
+        };
+        let (canonical, _, _, sig_der) =
+            build_canonical_manifest_payload(&manifest, &policy, "aarch64")
+                .expect("client parses publisher manifest");
+        assert_eq!(canonical, EXPECTED_PLAN_V2_WIRE);
+        assert_eq!(
+            hex::encode(Sha256::digest(canonical.as_bytes())),
+            EXPECTED_WIRE_SHA256
+        );
+        verify_ecdsa_p256_signature(&kp.pubkey_x963, canonical.as_bytes(), &sig_der)
+            .expect("client MUST verify signature created by independent Plan v2 publisher");
     }
 
     // ------------------------------------------------------------------------
@@ -468,7 +537,7 @@ use tempfile::TempDir;
                     confirm_os_dialog: Box::new(|_| Ok(true)),
                     verify_session_active: Box::new(|| Ok(())),
                     verify_codesign: Box::new(|_, _| Ok(())),
-                    rename_bundle: Box::new(|_, _| Ok(())),
+                    rename_bundle: None,
                     on_prepare_exit: Box::new(|| {}),
                     relaunch_app: Box::new(|_| Ok(())),
                     exit_process: Box::new(|_| {}),
@@ -479,17 +548,23 @@ use tempfile::TempDir;
             .unwrap_err();
         let _ = server.join();
         assert_eq!(err.code, "UPDATE_SHA256_MISMATCH");
-        // Existing .app untouched & StagingGuard left 0 staging dirs!
+        // PR-B-S2-01: After install failure, GetStatus MUST reset to Idle (NOT stuck at Installing)!
+        let after_fail = mgr.get_status(7).expect("get_status after fail");
+        assert_eq!(after_fail.state, UpdaterStateKind::Idle);
+        assert!(!after_fail.update_available);
+        assert!(after_fail.pending_update.is_none());
+        // Existing .app untouched & StagingGuard left 0 stage-* subdirs inside workspace!
         assert_eq!(
             fs::read_to_string(current_app.join("Contents").join("marker.txt")).unwrap(),
             "v0.1.0-intact"
         );
-        let leftover_staging = fs::read_dir(tmp.path())
+        let ws_dir = tmp.path().join(UPDATER_WORKSPACE_DIR_NAME);
+        let leftover_staging = fs::read_dir(&ws_dir)
             .unwrap()
             .filter_map(Result::ok)
-            .filter(|e| e.file_name().to_string_lossy().starts_with(UPDATER_STAGING_PREFIX))
+            .filter(|e| e.file_name().to_string_lossy().starts_with(UPDATER_STAGE_SUBDIR_PREFIX))
             .count();
-        assert_eq!(leftover_staging, 0, "StagingGuard must leave 0 staging files");
+        assert_eq!(leftover_staging, 0, "StagingGuard must leave 0 stage-* dirs");
 
         // Part B: Chunked (no Content-Length) stream exceeding max_bytes aborts mid-stream!
         let chunk_listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -731,6 +806,37 @@ use tempfile::TempDir;
             .unwrap(),
             VersionCompareDecision::UpgradeAvailable
         );
+        // PR-B-P1-05: SemVer 2.0.0 build metadata MUST NOT affect precedence (cmp_precedence)
+        assert_eq!(
+            evaluate_version_and_os_gates(
+                "0.1.0",
+                &Version::parse("0.1.0+build.2").unwrap(),
+                parse_os_version_triplet("13.0").unwrap(),
+                host_os
+            )
+            .unwrap(),
+            VersionCompareDecision::UpToDate
+        );
+        assert_eq!(
+            evaluate_version_and_os_gates(
+                "0.1.0+build.1",
+                &Version::parse("0.1.0+build.2").unwrap(),
+                parse_os_version_triplet("13.0").unwrap(),
+                host_os
+            )
+            .unwrap(),
+            VersionCompareDecision::UpToDate
+        );
+        assert_eq!(
+            evaluate_version_and_os_gates(
+                "0.1.0",
+                &Version::parse("0.1.1+build.1").unwrap(),
+                parse_os_version_triplet("13.0").unwrap(),
+                host_os
+            )
+            .unwrap(),
+            VersionCompareDecision::UpgradeAvailable
+        );
     }
 
     // ------------------------------------------------------------------------
@@ -842,7 +948,7 @@ use tempfile::TempDir;
                     confirm_os_dialog: Box::new(|_| Ok(true)),
                     verify_session_active: Box::new(|| Ok(())),
                     verify_codesign: Box::new(|_, _| Ok(())),
-                    rename_bundle: Box::new(|_, _| Ok(())),
+                    rename_bundle: None,
                     on_prepare_exit: Box::new(|| {}),
                     relaunch_app: Box::new(|_| Ok(())),
                     exit_process: Box::new(|_| {}),
@@ -866,7 +972,7 @@ use tempfile::TempDir;
                     confirm_os_dialog: Box::new(|_| Ok(false)),
                     verify_session_active: Box::new(|| Ok(())),
                     verify_codesign: Box::new(|_, _| Ok(())),
-                    rename_bundle: Box::new(|_, _| Ok(())),
+                    rename_bundle: None,
                     on_prepare_exit: Box::new(|| {}),
                     relaunch_app: Box::new(|_| Ok(())),
                     exit_process: Box::new(|_| {}),
@@ -908,7 +1014,7 @@ use tempfile::TempDir;
                         }
                     }),
                     verify_codesign: Box::new(|_, _| Ok(())),
-                    rename_bundle: Box::new(|_, _| Ok(())),
+                    rename_bundle: None,
                     on_prepare_exit: Box::new(|| {}),
                     relaunch_app: Box::new(|_| Ok(())),
                     exit_process: Box::new(|_| {}),
@@ -929,7 +1035,7 @@ use tempfile::TempDir;
                     confirm_os_dialog: Box::new(|_| Ok(true)),
                     verify_session_active: Box::new(|| Ok(())),
                     verify_codesign: Box::new(|_, _| Ok(())),
-                    rename_bundle: Box::new(|_, _| Ok(())),
+                    rename_bundle: None,
                     on_prepare_exit: Box::new(|| {}),
                     relaunch_app: Box::new(|_| Ok(())),
                     exit_process: Box::new(|_| {}),
@@ -959,7 +1065,7 @@ use tempfile::TempDir;
                     confirm_os_dialog: Box::new(|_| Ok(true)),
                     verify_session_active: Box::new(|| Ok(())),
                     verify_codesign: Box::new(|_, _| Ok(())),
-                    rename_bundle: Box::new(|_, _| Ok(())),
+                    rename_bundle: None,
                     on_prepare_exit: Box::new(|| {}),
                     relaunch_app: Box::new(|_| Ok(())),
                     exit_process: Box::new(|_| {}),
@@ -972,7 +1078,7 @@ use tempfile::TempDir;
             "UPDATE_TOKEN_INVALID"
         );
 
-        // 4. Revocation AFTER download completes, right BEFORE atomic fs::rename (`G-S2-06`)!
+        // 4. Revocation AFTER download completes, right BEFORE atomic swap (`G-S2-06`)!
         let checked2 = mgr.check_for_updates(4, None, || Ok(())).unwrap();
         let token2 = checked2.pending_update.unwrap().pending_token;
         let revoked_during_dl = Arc::new(AtomicBool::new(false));
@@ -997,10 +1103,10 @@ use tempfile::TempDir;
                     }
                 }),
                 verify_codesign: Box::new(|p, tid| verify_candidate_app_codesign(p, tid)),
-                rename_bundle: Box::new(move |from, to| {
+                rename_bundle: Some(Box::new(move |from, to| {
                     rename_calls_clone.fetch_add(1, Ordering::SeqCst);
                     fs::rename(from, to)
-                }),
+                })),
                 on_prepare_exit: Box::new(|| {}),
                 relaunch_app: Box::new(|_| Ok(())),
                 exit_process: Box::new(|_| {}),
@@ -1014,10 +1120,11 @@ use tempfile::TempDir;
             fs::read_to_string(current_app.join("Contents").join("marker.txt")).unwrap(),
             "v0.1.0"
         );
-        let leftover = fs::read_dir(tmp.path())
+        let ws_dir = tmp.path().join(UPDATER_WORKSPACE_DIR_NAME);
+        let leftover = fs::read_dir(&ws_dir)
             .unwrap()
             .filter_map(Result::ok)
-            .filter(|e| e.file_name().to_string_lossy().starts_with(UPDATER_STAGING_PREFIX))
+            .filter(|e| e.file_name().to_string_lossy().starts_with(UPDATER_STAGE_SUBDIR_PREFIX))
             .count();
         assert_eq!(leftover, 0, "Staging dir must be cleaned on pre-rename abort");
     }
@@ -1112,7 +1219,63 @@ use tempfile::TempDir;
             "UPDATE_ARCHIVE_SIZE_MISMATCH"
         );
 
-        // 3. Declared uncompressed_size > cap, AppleDouble `._*`, `__MACOSX/`, `..`, FIFO mode
+        // 3. PR-B-S2-02 + G-PRB-S2-12: Declared uncompressed_size > cap, `__MACOSX/`, AppleDouble `._*`, `..`, FIFO, LFH encrypted
+        let declared_huge_zip = build_raw_zip(&[RawZipEntrySpec {
+            name: "OpcOrbit.app/Contents/huge.bin".to_string(),
+            method: 0,
+            compressed: b"x".to_vec(),
+            declared_uncomp_size: 2 * 1024 * 1024, // exceeds 512 KiB test cap!
+            crc32: crc32_ieee(b"x"),
+            unix_mode: 0o100644,
+            lfh_uncomp_override: None,
+        }]);
+        let declared_huge_path = tmp.path().join("declared_huge.zip");
+        fs::write(&declared_huge_path, &declared_huge_zip).unwrap();
+        assert_eq!(
+            preflight_verify_zip_archive(&declared_huge_path, 512 * 1024)
+                .unwrap_err()
+                .code,
+            "UPDATE_ARCHIVE_TOO_LARGE"
+        );
+
+        let macosx_zip = build_raw_zip(&[RawZipEntrySpec {
+            name: "__MACOSX/OpcOrbit.app/Contents/Info.plist".to_string(),
+            method: 0,
+            compressed: b"x".to_vec(),
+            declared_uncomp_size: 1,
+            crc32: crc32_ieee(b"x"),
+            unix_mode: 0o100644,
+            lfh_uncomp_override: None,
+        }]);
+        let macosx_path = tmp.path().join("macosx.zip");
+        fs::write(&macosx_path, &macosx_zip).unwrap();
+        assert_eq!(
+            preflight_verify_zip_archive(&macosx_path, DEFAULT_MAX_UNCOMPRESSED_BYTES)
+                .unwrap_err()
+                .code,
+            "UPDATE_ARCHIVE_BOMB_OR_INVALID"
+        );
+
+        let mut lfh_enc_zip = build_raw_zip(&[RawZipEntrySpec {
+            name: "OpcOrbit.app/Contents/enc.txt".to_string(),
+            method: 0,
+            compressed: b"x".to_vec(),
+            declared_uncomp_size: 1,
+            crc32: crc32_ieee(b"x"),
+            unix_mode: 0o100644,
+            lfh_uncomp_override: None,
+        }]);
+        // Set LFH bit 0 (encrypted) while keeping CD flags == 0 (`G-PRB-S2-12`)
+        lfh_enc_zip[6] |= 0x01;
+        let lfh_enc_path = tmp.path().join("lfh_enc.zip");
+        fs::write(&lfh_enc_path, &lfh_enc_zip).unwrap();
+        assert_eq!(
+            preflight_verify_zip_archive(&lfh_enc_path, DEFAULT_MAX_UNCOMPRESSED_BYTES)
+                .unwrap_err()
+                .code,
+            "UPDATE_ARCHIVE_BOMB_OR_INVALID"
+        );
+
         let apple_double_zip = build_raw_zip(&[RawZipEntrySpec {
             name: "OpcOrbit.app/Contents/._Info.plist".to_string(),
             method: 0,
@@ -1184,14 +1347,14 @@ use tempfile::TempDir;
         .expect("valid extracted app passes post-extract walk + Info.plist");
 
         // Ad-hoc running anchor -> passes strict Security.framework validation
-        crate::updater::macos_security::native::verify_candidate_app_codesign_macos(&staged_app, None, Some(None))
+        crate::updater::macos_security::native::verify_candidate_app_codesign_macos_for_test(&staged_app, None, None)
             .expect("ad-hoc signed candidate passes ad-hoc anchor");
         // Formal TeamID running anchor -> MUST reject ad-hoc candidate as downgrade!
         assert_eq!(
-            crate::updater::macos_security::native::verify_candidate_app_codesign_macos(
+            crate::updater::macos_security::native::verify_candidate_app_codesign_macos_for_test(
                 &staged_app,
                 None,
-                Some(Some("TEAM123456")),
+                Some("TEAM123456"),
             )
             .unwrap_err()
             .code,
@@ -1201,7 +1364,7 @@ use tempfile::TempDir;
         fs::write(staged_app.join("Contents").join("MacOS").join("opcorbit-desktop"), b"corrupt")
             .unwrap();
         assert_eq!(
-            crate::updater::macos_security::native::verify_candidate_app_codesign_macos(&staged_app, None, Some(None))
+            crate::updater::macos_security::native::verify_candidate_app_codesign_macos_for_test(&staged_app, None, None)
                 .unwrap_err()
                 .code,
             "UPDATE_CODESIGN_INVALID"
@@ -1235,10 +1398,14 @@ use tempfile::TempDir;
             fs::set_permissions(&ro_parent, fs::Permissions::from_mode(0o755)).unwrap();
         }
 
-        // 6. Atomic double rename: step-2 failure rolls back backup -> current_app;
-        //    success deletes backup completely; open -n failure STILL exits cleanly!
+        // 6. PR-B-P1-04: Atomic swap tests:
+        //    (a) Two-step step-2 fail with clean rollback -> `UPDATE_SWAP_ROLLED_BACK`
+        //    (b) Two-step DOUBLE failure (step-2 err + rollback err) -> `UPDATE_ROLLBACK_FAILED_BACKUP_PRESERVED`
+        //        with `tx.json` recording `rollback_failed` + protected backup preserved across sweeps!
+        //    (c) Real macOS single-syscall `renamex_np(RENAME_SWAP)` -> atomic swap with 0 leftover backups!
         let swap_root = tmp.path().join("swap_test");
         fs::create_dir_all(&swap_root).unwrap();
+        let swap_ws = ensure_updater_workspace_dir(&swap_root).unwrap();
         let cur_app = swap_root.join("OpcOrbit Desktop.app");
         let new_app = swap_root.join("staged_new.app");
         fs::create_dir_all(&cur_app).unwrap();
@@ -1247,7 +1414,7 @@ use tempfile::TempDir;
         fs::write(new_app.join("ver.txt"), "new-0.2.0").unwrap();
 
         let mut step = 0usize;
-        let swap_err = atomic_swap_app_bundle_with_rename(&cur_app, &new_app, |from, to| {
+        let mut step2_fail = |from: &Path, to: &Path| {
             step += 1;
             if step == 2 {
                 return Err(std::io::Error::new(
@@ -1256,18 +1423,80 @@ use tempfile::TempDir;
                 ));
             }
             fs::rename(from, to)
-        })
+        };
+        let swap_err = atomic_swap_app_bundle_transactional(
+            &swap_ws,
+            &cur_app,
+            &new_app,
+            Some("stage-test"),
+            "0.2.0",
+            Some(&mut step2_fail),
+        )
         .unwrap_err();
-        assert_eq!(swap_err.code, "UPDATE_SWAP_FAILED");
+        assert_eq!(swap_err.code, "UPDATE_SWAP_ROLLED_BACK");
         assert_eq!(
             fs::read_to_string(cur_app.join("ver.txt")).unwrap(),
             "old-0.1.0",
-            "Rollback MUST restore previous .app verbatim"
+            "Clean rollback MUST restore previous .app verbatim"
         );
 
-        // Now perform real successful swap -> backup MUST be removed!
-        atomic_swap_app_bundle_with_rename(&cur_app, &new_app, |from, to| fs::rename(from, to))
-            .expect("atomic swap succeeds");
+        // (b) Double failure: step 1 succeeds, step 2 fails, rollback ALSO fails ->
+        //     MUST return UPDATE_ROLLBACK_FAILED_BACKUP_PRESERVED and preserve backup across sweep!
+        let dbl_root = tmp.path().join("double_fail_test");
+        fs::create_dir_all(&dbl_root).unwrap();
+        let dbl_ws = ensure_updater_workspace_dir(&dbl_root).unwrap();
+        let dbl_cur = dbl_root.join("OpcOrbit Desktop.app");
+        let dbl_new = dbl_root.join("staged_new.app");
+        fs::create_dir_all(&dbl_cur).unwrap();
+        fs::create_dir_all(&dbl_new).unwrap();
+        fs::write(dbl_cur.join("ver.txt"), "precious-0.1.0").unwrap();
+        fs::write(dbl_new.join("ver.txt"), "new-0.2.0").unwrap();
+
+        let mut dbl_step = 0usize;
+        let mut double_fail = |from: &Path, to: &Path| {
+            dbl_step += 1;
+            if dbl_step == 1 {
+                return fs::rename(from, to);
+            }
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "simulated step-2 and rollback failure",
+            ))
+        };
+        let dbl_err = atomic_swap_app_bundle_transactional(
+            &dbl_ws,
+            &dbl_cur,
+            &dbl_new,
+            Some("stage-dbl"),
+            "0.2.0",
+            Some(&mut double_fail),
+        )
+        .unwrap_err();
+        assert_eq!(dbl_err.code, "UPDATE_ROLLBACK_FAILED_BACKUP_PRESERVED");
+        let tx_after_dbl = read_tx_record(&dbl_ws).expect("tx.json persisted on rollback failure");
+        assert_eq!(tx_after_dbl.state, UpdaterTxState::RollbackFailed);
+        let protected_backup_name = tx_after_dbl
+            .backup_name
+            .expect("backup_name recorded in tx.json");
+        let protected_backup_path = dbl_root.join(&protected_backup_name);
+        assert_eq!(
+            fs::read_to_string(protected_backup_path.join("ver.txt")).unwrap(),
+            "precious-0.1.0"
+        );
+        // Subsequent idle sweep MUST preserve BOTH the rollback_failed backup AND tx.json!
+        let _ = sweep_owned_workspace_dirs(&dbl_root);
+        assert!(
+            protected_backup_path.join("ver.txt").exists(),
+            "Protected rollback_failed backup must NEVER be swept"
+        );
+        assert_eq!(
+            read_tx_record(&dbl_ws).expect("tx.json preserved").state,
+            UpdaterTxState::RollbackFailed
+        );
+
+        // (c) Real macOS single-syscall atomic RENAME_SWAP (custom_rename_fn = None) -> 0 backups!
+        atomic_swap_app_bundle_transactional(&swap_ws, &cur_app, &new_app, None, "0.2.0", None)
+            .expect("real macOS RENAME_SWAP atomic swap succeeds");
         assert_eq!(
             fs::read_to_string(cur_app.join("ver.txt")).unwrap(),
             "new-0.2.0"
@@ -1277,7 +1506,7 @@ use tempfile::TempDir;
             .filter_map(Result::ok)
             .filter(|e| e.file_name().to_string_lossy().starts_with(UPDATER_BACKUP_PREFIX))
             .count();
-        assert_eq!(remaining_backups, 0, "Backup bundle must be removed after swap");
+        assert_eq!(remaining_backups, 0, "Zero backup bundle left after atomic swap");
 
         // End-to-end confirm_install_and_relaunch with open -n failing -> STILL calls handle_app_exit & exit(0)!
         let kp = crate::updater::macos_security::native::TestEcdsaP256KeyPair::generate();
@@ -1367,9 +1596,9 @@ use tempfile::TempDir;
                     confirm_os_dialog: Box::new(|_| Ok(true)),
                     verify_session_active: Box::new(|| Ok(())),
                     verify_codesign: Box::new(|p, _| {
-                        crate::updater::macos_security::native::verify_candidate_app_codesign_macos(p, None, Some(None))
+                        crate::updater::macos_security::native::verify_candidate_app_codesign_macos_for_test(p, None, None)
                     }),
-                    rename_bundle: Box::new(|from, to| fs::rename(from, to)),
+                    rename_bundle: None,
                     on_prepare_exit: Box::new(move || {
                         pe.store(true, Ordering::SeqCst);
                     }),
@@ -1390,31 +1619,88 @@ use tempfile::TempDir;
     }
 
     // ------------------------------------------------------------------------
-    // E-W4B-08 (Rust half): Stale staging/backup sweep never follows symlinks or touches unrelated dirs
+    // E-W4B-08 + PR-B-P0-01 + PR-B-P1-03: Isolated workspace sweep, sibling dir protection
+    // (`staging-client/`, `staging-12345/`), and two-manager cross-process flock protection!
     // ------------------------------------------------------------------------
+    #[cfg(target_os = "macos")]
     #[test]
-    fn test_e_w4b_08_stale_staging_sweep_only_cleans_orphaned_dirs() {
+    fn test_e_w4b_08_owned_workspace_sweep_preserves_siblings_and_cross_instance_active_staging() {
         let tmp = TempDir::new().unwrap();
-        let stale_new = tmp.path().join(".opcorbit-update-stage-deadbeef");
-        let stale_legacy = tmp.path().join("staging-12345");
-        let stale_backup = tmp.path().join(".OpcOrbit-Desktop.backup-abcd");
+        // Unrelated user sibling directories in `current_app.parent()` MUST NEVER be touched!
+        let sibling_client = tmp.path().join("staging-client");
+        let sibling_12345 = tmp.path().join("staging-12345");
         let legit_app = tmp.path().join("OpcOrbit Desktop.app");
         let outside = tmp.path().join("outside_victim");
-        fs::create_dir_all(&stale_new).unwrap();
-        fs::create_dir_all(&stale_legacy).unwrap();
-        fs::create_dir_all(&stale_backup).unwrap();
+        fs::create_dir_all(&sibling_client).unwrap();
+        fs::create_dir_all(&sibling_12345).unwrap();
         fs::create_dir_all(&legit_app).unwrap();
         fs::create_dir_all(&outside).unwrap();
+        fs::write(sibling_client.join("important.txt"), "user-data").unwrap();
+        fs::write(sibling_12345.join("notes.txt"), "user-data").unwrap();
         fs::write(outside.join("keep.txt"), "precious").unwrap();
 
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(&outside, tmp.path().join("staging-symlink-trap")).unwrap();
+        // 1. Unconfigured manager startup/check/status MUST perform 0 deletions & 0 workspace writes
+        let unconf_mgr = UpdaterManager::from_compile_time_env();
+        assert_eq!(unconf_mgr.sweep_stale_staging_if_idle(tmp.path()), 0);
+        assert!(sibling_client.join("important.txt").exists());
+        assert!(sibling_12345.join("notes.txt").exists());
+        assert!(!tmp.path().join(UPDATER_WORKSPACE_DIR_NAME).exists());
 
-        let cleaned = sweep_stale_staging_dirs(tmp.path());
-        assert_eq!(cleaned, 3);
-        assert!(!stale_new.exists());
-        assert!(!stale_legacy.exists());
-        assert!(!stale_backup.exists());
-        assert!(legit_app.exists(), "Legit app directory must never be touched");
-        assert!(outside.join("keep.txt").exists(), "Symlink target must never be deleted");
+        // 2. Two independent configured UpdaterManager instances sharing the same parent dir:
+        //    Manager A acquires cross-process flock and creates active `stage-*` inside workspace ->
+        //    Manager B runs startup/idle sweep -> MUST skip (0 deleted) and preserve Manager A's stage!
+        let kp = crate::updater::macos_security::native::TestEcdsaP256KeyPair::generate();
+        let make_cfg_mgr = || {
+            UpdaterManager::for_test(
+                UpdaterProvisioning::for_test(PinnedUpdateConfig {
+                    pubkey_uncompressed_x963: kp.pubkey_x963,
+                    manifest_url: "https://updates.opcorbit.ai/manifest.json".to_string(),
+                    allowed_hosts: vec!["updates.opcorbit.ai".to_string()],
+                    require_team_id: None,
+                }),
+                default_updater_transport(),
+                None,
+                "0.1.0",
+                std::env::consts::ARCH,
+                None,
+            )
+        };
+        let _mgr_a = make_cfg_mgr();
+        let mgr_b = make_cfg_mgr();
+
+        let ws_dir = ensure_updater_workspace_dir(tmp.path()).unwrap();
+        let lock_a = UpdaterFsLockGuard::try_acquire(&ws_dir)
+            .expect("lock_a acquire")
+            .expect("lock_a obtained");
+        let active_stage_a = ws_dir.join("stage-active-instance-a");
+        fs::create_dir_all(&active_stage_a).unwrap();
+        fs::write(active_stage_a.join("update.zip"), b"in-progress").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, ws_dir.join("stage-symlink-trap")).unwrap();
+
+        // While Manager A holds flock, Manager B MUST NOT delete Manager A's active staging!
+        assert_eq!(mgr_b.sweep_stale_staging_if_idle(tmp.path()), 0);
+        assert!(
+            active_stage_a.join("update.zip").exists(),
+            "PR-B-P1-03: Manager B sweep must NEVER delete Manager A active staging while flock held"
+        );
+        assert!(sibling_client.join("important.txt").exists());
+        assert!(sibling_12345.join("notes.txt").exists());
+
+        // Simulate Manager A crash releasing OS flock while leaving orphaned `stage-*` inside workspace:
+        drop(lock_a);
+        let cleaned = mgr_b.sweep_stale_staging_if_idle(tmp.path());
+        assert_eq!(cleaned, 1, "Only owned orphaned stage-* inside workspace should be swept");
+        assert!(!active_stage_a.exists());
+        // Sibling dirs, legit app, and symlink target MUST stay 100% intact!
+        assert!(
+            sibling_client.join("important.txt").exists(),
+            "PR-B-P0-01: Unowned sibling staging-client/ must NEVER be deleted"
+        );
+        assert!(
+            sibling_12345.join("notes.txt").exists(),
+            "PR-B-P0-01: Unowned sibling staging-12345/ must NEVER be deleted"
+        );
+        assert!(legit_app.exists());
+        assert!(outside.join("keep.txt").exists());
     }

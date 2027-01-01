@@ -483,33 +483,6 @@ impl DesktopSessionCoordinator {
         &self.updater
     }
 
-    #[cfg(test)]
-    pub fn with_updater(
-        auth_store: Arc<DesktopAuthStateStore>,
-        runtime: Arc<Plane1RuntimeManager>,
-        updater: Arc<UpdaterManager>,
-    ) -> Self {
-        let sse_registry = Arc::new(SseStreamRegistry::new());
-        let fetch_registry = Arc::new(InFlightFetchRegistry::new());
-        let activity_hook = runtime.activity_notifier();
-        fetch_registry.bind_activity_hook(Arc::clone(&activity_hook));
-        sse_registry.bind_activity_hook(activity_hook);
-        Self {
-            auth_store,
-            runtime,
-            sse_registry,
-            fetch_registry,
-            quick_draft_store: Arc::new(QuickDraftStore::new()),
-            updater,
-            session: Mutex::new(HostSessionSnapshot::default()),
-            sign_in_gate: Mutex::new(()),
-            exit_persistence_gate: Mutex::new(()),
-            last_cache_cleanup: Mutex::new(None),
-            watchdog_stop: Arc::new((Mutex::new(false), Condvar::new())),
-            watchdog_handle: Mutex::new(None),
-        }
-    }
-
     pub fn sse_registry(&self) -> &Arc<SseStreamRegistry> {
         &self.sse_registry
     }
@@ -2027,7 +2000,8 @@ impl DesktopSessionCoordinator {
     ) -> Result<UpdaterStatusSnapshot, SecurityError> {
         let (_fp, session_gen) = self.require_authenticated_session()?;
         match action {
-            UpdaterAction::GetStatus => self.updater.get_status(session_gen, stale_sweep_parent),
+            // PR-B-P0-01 / PR-B-P1-03: GetStatus is strictly 100% read-only (zero filesystem sweep!)
+            UpdaterAction::GetStatus => self.updater.get_status(session_gen),
             UpdaterAction::Check => self.updater.check_for_updates(
                 session_gen,
                 stale_sweep_parent,
@@ -2049,7 +2023,7 @@ impl DesktopSessionCoordinator {
                         self.verify_session_generation_active(session_gen)
                     }),
                     verify_codesign: Box::new(verify_candidate_app_codesign),
-                    rename_bundle: Box::new(|from, to| std::fs::rename(from, to)),
+                    rename_bundle: None,
                     on_prepare_exit: Box::new(|| self.handle_app_exit()),
                     relaunch_app: Box::new(default_relaunch_macos_app),
                     exit_process: exit_fn,
@@ -2633,11 +2607,14 @@ pub fn run() {
                 )),
             };
             coordinator.start_idle_watchdog(Duration::from_secs(30));
-            // W4 PR-b (`P2-02`): Best-effort sweep of orphaned updater staging/backup dirs from prior SIGKILL
-            if let Ok(exe) = std::env::current_exe() {
-                if let Ok(bundle) = resolve_app_bundle_from_exe_path(&exe) {
-                    if let Some(parent) = bundle.parent() {
-                        let _ = coordinator.updater().sweep_stale_staging_if_idle(parent);
+            // W4 PR-b (`PR-B-P0-01` + `PR-B-P1-03`): ONLY sweep app-owned `.opcorbit-desktop-updater-ws`
+            // when configured AND non-blocking cross-process flock succeeds; ZERO fs touch when unconfigured!
+            if coordinator.updater().is_configured() {
+                if let Ok(exe) = std::env::current_exe() {
+                    if let Ok(bundle) = resolve_app_bundle_from_exe_path(&exe) {
+                        if let Some(parent) = bundle.parent() {
+                            let _ = coordinator.updater().sweep_stale_staging_if_idle(parent);
+                        }
                     }
                 }
             }

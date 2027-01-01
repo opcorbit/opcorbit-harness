@@ -2050,12 +2050,62 @@ mod tests {
             "desktop_runtime_hygiene must not be declared as sync fn"
         );
 
+        // PR-B-P1-01 (4+2 Guardrail #2): Strip ONLY balanced `#[cfg(test)]` items/modules instead
+        // of blindly truncating the entire file at the first `#[cfg(test)]` attribute!
         let strip_comments_and_tests = |src: &str| -> String {
-            let prod = src.split("#[cfg(test)]").next().unwrap_or(src);
-            prod.lines()
-                .filter(|line| !line.trim_start().starts_with("//"))
-                .collect::<Vec<_>>()
-                .join("\n")
+            let mut out = String::with_capacity(src.len());
+            let mut lines = src.lines().peekable();
+            while let Some(line) = lines.next() {
+                let trimmed = line.trim_start();
+                if trimmed.starts_with("//") {
+                    continue;
+                }
+                if trimmed == "#[cfg(test)]" {
+                    // Skip the single immediately following attribute-annotated item (`fn`, `mod`, `impl`, etc.)
+                    let mut brace_depth: i32 = 0;
+                    let mut saw_open_brace = false;
+                    while let Some(item_line) = lines.next() {
+                        let t = item_line.trim();
+                        if !saw_open_brace && t.starts_with("#[") {
+                            continue;
+                        }
+                        if !saw_open_brace && t.ends_with(';') && !t.contains('{') {
+                            break;
+                        }
+                        let mut in_str = false;
+                        let mut escape = false;
+                        for ch in item_line.chars() {
+                            if escape {
+                                escape = false;
+                                continue;
+                            }
+                            if ch == '\\' && in_str {
+                                escape = true;
+                                continue;
+                            }
+                            if ch == '"' {
+                                in_str = !in_str;
+                                continue;
+                            }
+                            if !in_str {
+                                if ch == '{' {
+                                    brace_depth += 1;
+                                    saw_open_brace = true;
+                                } else if ch == '}' {
+                                    brace_depth -= 1;
+                                }
+                            }
+                        }
+                        if saw_open_brace && brace_depth <= 0 {
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                out.push_str(line);
+                out.push('\n');
+            }
+            out
         };
 
         let ps_bin = ["/bin/", "ps"].concat();
@@ -2067,6 +2117,21 @@ mod tests {
             ("plane1_runtime.rs", &runtime_src),
         ] {
             let code_only = strip_comments_and_tests(src);
+            if name == "lib.rs" {
+                // PR-B-P1-01: Mechanically verify production coverage of lib.rs never contracts!
+                for required_fn in [
+                    "fn require_authenticated_session(",
+                    "fn verify_session_generation_active(",
+                    "fn execute_authorized_fetch(",
+                    "async fn desktop_updater_action(",
+                ] {
+                    assert!(
+                        code_only.contains(required_fn),
+                        "PR-B-P1-01 regression: lib.rs production scan dropped '{}'",
+                        required_fn
+                    );
+                }
+            }
             assert!(
                 !code_only.contains(&ps_bin) && !code_only.contains(&ps_cmd),
                 "{} must NEVER spawn /bin/ps or Command::new(\"ps\")",

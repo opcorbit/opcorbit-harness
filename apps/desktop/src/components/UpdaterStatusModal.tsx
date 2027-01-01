@@ -16,6 +16,8 @@ export interface GuardedUpdaterActionParams {
   setConfirming: (confirming: boolean) => void;
   setError: (err: string | null) => void;
   setSnapshot: (snap: UpdaterStatusSnapshot) => void;
+  /** PR-B-S2-01: Clears stale pending token card on non-cancel install failure. */
+  onClearPendingOnInstallFailure?: () => void;
 }
 
 /**
@@ -32,6 +34,7 @@ export async function runGuardedUpdaterAction({
   setConfirming,
   setError,
   setSnapshot,
+  onClearPendingOnInstallFailure,
 }: GuardedUpdaterActionParams): Promise<void> {
   const isInstall = action.action === 'confirm_install_and_relaunch';
   if (isInstall) {
@@ -52,6 +55,11 @@ export async function runGuardedUpdaterAction({
     }
     const normalized = normalizeSecurityError(err);
     setError(`${normalized.code}: ${normalized.message}`);
+    // PR-B-S2-01: On install failure (anything except explicit user Cancel), the backend
+    // consumed the single-use pending_token -> clear stale pending card so user re-checks cleanly.
+    if (isInstall && normalized.code !== 'UPDATE_USER_CANCELLED') {
+      onClearPendingOnInstallFailure?.();
+    }
   } finally {
     if (getCurrentViewGen() === expectedViewGen) {
       if (isInstall) {
@@ -154,6 +162,18 @@ export function UpdaterStatusModal({
         setConfirming,
         setError,
         setSnapshot,
+        onClearPendingOnInstallFailure: () => {
+          setSnapshot((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  state: prev.configured ? 'idle' : 'not_configured',
+                  update_available: false,
+                  pending_update: null,
+                }
+              : prev,
+          );
+        },
       });
     },
     [isAuthenticated, runUpdaterActionImpl, sessionViewGenerationRef],

@@ -480,14 +480,14 @@ pub fn build_canonical_manifest_payload(
     validate_der_ecdsa_signature_structure(&sig_der)?;
 
     let canonical = format!(
-        "{header}\nchannel={channel}\nversion={version}\npub_date={pub_date}\nmin_os_version={min_os_version}\nbundle_id={bundle_id}\narch={arch}\nartifact_url={artifact_url}\nartifact_sha256={artifact_sha256}\nartifact_size_bytes={artifact_size_bytes}\n",
+        "{header}\nbundle_id={bundle_id}\narch={arch}\nchannel={channel}\nversion={version}\npub_date={pub_date}\nmin_os_version={min_os_version}\nartifact_url={artifact_url}\nartifact_sha256={artifact_sha256}\nartifact_size_bytes={artifact_size_bytes}\n",
         header = UPDATER_CANONICAL_HEADER,
+        bundle_id = manifest.bundle_id,
+        arch = manifest.arch,
         channel = manifest.channel,
         version = manifest.version,
         pub_date = manifest.pub_date,
         min_os_version = manifest.min_os_version,
-        bundle_id = manifest.bundle_id,
-        arch = manifest.arch,
         artifact_url = manifest.artifact_url,
         artifact_sha256 = manifest.artifact_sha256,
         artifact_size_bytes = manifest.artifact_size_bytes,
@@ -514,14 +514,18 @@ pub fn evaluate_version_and_os_gates(
             "Current application version is not valid SemVer",
         )
     })?;
-    if candidate_version < &current {
-        return Err(SecurityError::new(
-            "UPDATE_DOWNGRADE_REJECTED",
-            "Update candidate version is lower than the currently running version",
-        ));
-    }
-    if candidate_version == &current {
-        return Ok(VersionCompareDecision::UpToDate);
+    // PR-B-P1-05: Strict SemVer 2.0.0 precedence comparison (build metadata ignored per §10).
+    match candidate_version.cmp_precedence(&current) {
+        std::cmp::Ordering::Less => {
+            return Err(SecurityError::new(
+                "UPDATE_DOWNGRADE_REJECTED",
+                "Update candidate version is lower than the currently running version",
+            ));
+        }
+        std::cmp::Ordering::Equal => {
+            return Ok(VersionCompareDecision::UpToDate);
+        }
+        std::cmp::Ordering::Greater => {}
     }
     if current_os_version < min_os_version {
         return Err(SecurityError::new(
@@ -550,4 +554,3 @@ pub fn current_macos_version() -> OsVersionTriplet {
         patch: 0,
     }
 }
-

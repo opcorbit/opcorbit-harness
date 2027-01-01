@@ -317,10 +317,12 @@ pub(crate) mod native {
         }
     }
 
-    pub fn verify_candidate_app_codesign_macos(
+    fn verify_candidate_app_codesign_with_anchor(
         candidate_app_path: &Path,
         pinned_team_id: Option<&str>,
-        override_running_team_id_for_test: Option<Option<&str>>,
+        running_team_id: Option<String>,
+        running_req: Option<CfOwned>,
+        require_running_dr: bool,
     ) -> Result<(), SecurityError> {
         use std::os::unix::ffi::OsStrExt;
 
@@ -331,35 +333,6 @@ pub(crate) mod native {
                 "Candidate app bundle path is empty",
             ));
         }
-
-        let (running_team_id, running_req) = if let Some(test_team) = override_running_team_id_for_test {
-            (test_team.map(ToOwned::to_owned), None)
-        } else {
-            let mut self_code: SecCodeRef = ptr::null();
-            let self_status = unsafe { SecCodeCopySelf(K_SEC_CS_DEFAULT_FLAGS, &mut self_code) };
-            if self_status != 0 || self_code.is_null() {
-                return Err(SecurityError::new(
-                    "UPDATE_CODESIGN_ANCHOR_UNAVAILABLE",
-                    "Failed to inspect running app code signature trust anchor",
-                ));
-            }
-            let self_guard = CfOwned(self_code);
-            let team_id = extract_team_identifier(self_guard.0);
-            let mut req_ref: SecRequirementRef = ptr::null();
-            let req_status = unsafe {
-                SecCodeCopyDesignatedRequirement(
-                    self_guard.0,
-                    K_SEC_CS_DEFAULT_FLAGS,
-                    &mut req_ref,
-                )
-            };
-            let req_guard = if req_status == 0 && !req_ref.is_null() {
-                Some(CfOwned(req_ref))
-            } else {
-                None
-            };
-            (team_id, req_guard)
-        };
 
         let cf_url = CfOwned(unsafe {
             CFURLCreateFromFileSystemRepresentation(
@@ -392,10 +365,7 @@ pub(crate) mod native {
         let expected_team_id = pinned_team_id.or(running_team_id.as_deref());
         // Fail-closed: when running as a formally signed app in production, Designated Requirement
         // MUST be available so candidate is validated against the running trust anchor!
-        if override_running_team_id_for_test.is_none()
-            && running_team_id.is_some()
-            && running_req.is_none()
-        {
+        if require_running_dr && running_team_id.is_some() && running_req.is_none() {
             return Err(SecurityError::new(
                 "UPDATE_CODESIGN_ANCHOR_UNAVAILABLE",
                 "Failed to extract designated requirement from formally signed running app",
@@ -439,6 +409,57 @@ pub(crate) mod native {
             cand_team_id.as_deref(),
             validity_status == 0,
             expected_team_id.is_none() || validity_status == 0,
+        )
+    }
+
+    pub fn verify_candidate_app_codesign_macos(
+        candidate_app_path: &Path,
+        pinned_team_id: Option<&str>,
+    ) -> Result<(), SecurityError> {
+        let mut self_code: SecCodeRef = ptr::null();
+        let self_status = unsafe { SecCodeCopySelf(K_SEC_CS_DEFAULT_FLAGS, &mut self_code) };
+        if self_status != 0 || self_code.is_null() {
+            return Err(SecurityError::new(
+                "UPDATE_CODESIGN_ANCHOR_UNAVAILABLE",
+                "Failed to inspect running app code signature trust anchor",
+            ));
+        }
+        let self_guard = CfOwned(self_code);
+        let team_id = extract_team_identifier(self_guard.0);
+        let mut req_ref: SecRequirementRef = ptr::null();
+        let req_status = unsafe {
+            SecCodeCopyDesignatedRequirement(
+                self_guard.0,
+                K_SEC_CS_DEFAULT_FLAGS,
+                &mut req_ref,
+            )
+        };
+        let req_guard = if req_status == 0 && !req_ref.is_null() {
+            Some(CfOwned(req_ref))
+        } else {
+            None
+        };
+        verify_candidate_app_codesign_with_anchor(
+            candidate_app_path,
+            pinned_team_id,
+            team_id,
+            req_guard,
+            true,
+        )
+    }
+
+    #[cfg(test)]
+    pub fn verify_candidate_app_codesign_macos_for_test(
+        candidate_app_path: &Path,
+        pinned_team_id: Option<&str>,
+        running_team_id: Option<&str>,
+    ) -> Result<(), SecurityError> {
+        verify_candidate_app_codesign_with_anchor(
+            candidate_app_path,
+            pinned_team_id,
+            running_team_id.map(ToOwned::to_owned),
+            None,
+            false,
         )
     }
 
@@ -583,11 +604,7 @@ pub fn verify_candidate_app_codesign(
 ) -> Result<(), SecurityError> {
     #[cfg(target_os = "macos")]
     {
-        native::verify_candidate_app_codesign_macos(
-            candidate_app_path,
-            pinned_team_id,
-            None,
-        )
+        native::verify_candidate_app_codesign_macos(candidate_app_path, pinned_team_id)
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -598,4 +615,3 @@ pub fn verify_candidate_app_codesign(
         ))
     }
 }
-
