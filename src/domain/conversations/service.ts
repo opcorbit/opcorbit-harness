@@ -64,10 +64,8 @@ import {
   verifyOfficialCliAdmission,
   type VerifiedBinaryFileIdentity,
 } from '@/delegation/common/local-cli';
-import {
-  runInOsSandbox,
-  runInOsSandboxSync,
-} from '@/worker/sandbox-runner';
+import { runInOsSandbox, runInOsSandboxSync } from '@/worker/sandbox-runner';
+import { executeFormalToolLoop, type FormalToolLoopConfig } from './formal-tool-loop';
 
 export type ByosClientKind = 'agy' | 'codex';
 
@@ -102,6 +100,7 @@ export interface ConversationTurnReceipt {
   rawCaptureSha256?: string | null;
   canonicalArgsSha256?: string | null;
   ticketId?: string | null;
+  consumedTicketIds?: string[]; executedToolNames?: string[]; toolLoopSteps?: number; stepRawCaptureSha256s?: string[];
   sandboxMechanism?: string | null;
   sandboxProfileName?: string | null;
   sandboxProfileDigest?: string | null;
@@ -112,6 +111,7 @@ export interface ConversationTurnReceipt {
 export interface ConversationExecutionConfig {
   ticketGuard?: TicketEgressGuard;
   checkRevocationSync?: SyncRevocationChecker;
+  formalToolLoop?: FormalToolLoopConfig;
   byok?: {
     endpointUrl: string;
     apiKey: string;
@@ -388,6 +388,7 @@ export interface AppendTurnInput {
   stagedBaseThread?: ConversationThread;
   /** Attempt 5d Fix 1 (Codex R8 R7-1a): Synchronous pre-transport guard invoked right after final turn_attempted audit wait and immediately before external model transport (0 awaits in between). */
   assertBeforeExternalTransport?: () => void;
+  excludeHistoryMessageIds?: readonly string[];
 }
 
 export interface AppendTurnResult {
@@ -1704,6 +1705,16 @@ export class ConversationService {
 
     const runId = makeShortId('run');
     const operationId = makeShortId('op');
+    if (this.executionConfig.formalToolLoop?.enabled === true && (thread.executionMode === 'byok' || thread.executionMode === 'n1x_vllm')) {
+      const failEvt = this.buildAuditEvent({
+        conversationId: thread.conversationId, tenantId: thread.tenantId, actorId: thread.actorId, executionMode: thread.executionMode,
+        byosClient: thread.byosClient, selectedModelId: thread.selectedModelId, modePolicy: structuredClone(thread.modePolicy),
+        policyEpoch, controlEpoch, action: 'turn_failed', modelCallsExecuted: 0, upstreamInvocationStarted: false, businessCommitted: false,
+        recordedAt: now, runId, operationId, terminalStatus: 'failed', requestedModelId: thread.selectedModelId,
+      });
+      this.recordAuditEvent(thread, failEvt);
+      throw new ConversationDomainError('ASYNC_TOOL_LOOP_REQUIRED', 'ASYNC_TOOL_LOOP_REQUIRED: Sync appendTurn is disabled when formalToolLoop is enabled', 400, { runId, auditEventId: failEvt.auditEventId, terminalStatus: 'failed' });
+    }
 
     if (thread.executionMode === 'byok') {
       const byokCfg = this.executionConfig.byok;
@@ -2073,54 +2084,42 @@ export class ConversationService {
       return false;
     };
 
+    const persistFormalTerminalAuditAsync = async (
+      attemptStartMs: number,
+      kind: 'aborted' | 'revoked' | 'failed' | 'timed_out',
+      facts?: { upstreamInvocationStarted?: boolean; ticketId?: string | null; modelCallsExecuted?: number; pushToThread?: boolean },
+    ): Promise<string | null> => {
+      const invoked = Boolean(facts?.upstreamInvocationStarted);
+      const actions = { revoked: 'turn_revoked', aborted: 'turn_aborted', failed: 'turn_failed', timed_out: 'turn_timed_out' } as const;
+      const evt = this.buildAuditEvent({
+        conversationId: thread.conversationId, tenantId: thread.tenantId, actorId: thread.actorId, executionMode: frozen.executionMode,
+        byosClient: frozen.byosClient, selectedModelId: frozen.selectedModelId, modePolicy: frozen.modePolicy, policyEpoch, controlEpoch,
+        action: actions[kind], modelCallsExecuted: facts?.modelCallsExecuted ?? (invoked ? 1 : 0), upstreamInvocationStarted: invoked,
+        businessCommitted: false, ticketId: facts?.ticketId ?? null, recordedAt: new Date().toISOString(), runId, operationId,
+        terminalStatus: kind, requestedModelId: frozen.selectedModelId, durationMs: Date.now() - attemptStartMs,
+      });
+      try {
+        await this.recordAuditEventAsync(thread, evt, facts?.pushToThread ?? true);
+        return evt.auditEventId;
+      } catch (persistErr) {
+        this.executionConfig.onPendingTerminalAudit?.(evt, persistErr instanceof Error ? persistErr.message : String(persistErr));
+        return null;
+      }
+    };
+
     const recordFormalTerminalAsync = async (
       attemptStartMs: number,
       mode: 'byok' | 'n1x_vllm',
       kind: 'aborted' | 'revoked',
-      facts?: {
-        upstreamInvocationStarted?: boolean;
-        ticketId?: string | null;
-      },
+      facts?: { upstreamInvocationStarted?: boolean; ticketId?: string | null },
     ): Promise<never> => {
-      const invoked = Boolean(facts?.upstreamInvocationStarted);
-      const evt = this.buildAuditEvent({
-        conversationId: thread.conversationId,
-        tenantId: thread.tenantId,
-        actorId: thread.actorId,
-        executionMode: frozen.executionMode,
-        byosClient: frozen.byosClient,
-        selectedModelId: frozen.selectedModelId,
-        modePolicy: frozen.modePolicy,
-        policyEpoch,
-        controlEpoch,
-        action: kind === 'revoked' ? 'turn_revoked' : 'turn_aborted',
-        modelCallsExecuted: invoked ? 1 : 0,
-        upstreamInvocationStarted: invoked,
-        businessCommitted: false,
-        ticketId: facts?.ticketId ?? null,
-        recordedAt: new Date().toISOString(),
-        runId,
-        operationId,
-        terminalStatus: kind,
-        requestedModelId: frozen.selectedModelId,
-        durationMs: Date.now() - attemptStartMs,
+      const persistedAuditId = await persistFormalTerminalAuditAsync(attemptStartMs, kind, {
+        ...facts,
+        pushToThread: this.executionConfig.formalToolLoop?.enabled === true ? !input.stageOnly : true,
       });
-      let persistedAuditId: string | null = evt.auditEventId;
-      try {
-        await this.recordAuditEventAsync(thread, evt);
-      } catch (persistErr) {
-        // P2-1: Queue unpersisted terminal audit for retry/reconciliation and preserve revocation/abort!
-        persistedAuditId = null;
-        this.executionConfig.onPendingTerminalAudit?.(
-          evt,
-          persistErr instanceof Error ? persistErr.message : String(persistErr),
-        );
-      }
       throw new ConversationDomainError(
         kind === 'revoked' ? 'CONTROL_EPOCH_REVOKED' : 'TURN_ABORTED',
-        kind === 'revoked'
-          ? `${mode} turn terminated by C01 revocation or access change`
-          : `${mode} turn aborted by client cancellation`,
+        kind === 'revoked' ? `${mode} turn terminated by C01 revocation or access change` : `${mode} turn aborted by client cancellation`,
         409,
         { runId, auditEventId: persistedAuditId, terminalStatus: kind },
       );
@@ -2212,6 +2211,34 @@ export class ConversationService {
         const preRev = checkRevocationSync();
         if (preRev.revoked || preRev.heartbeatExpired) {
           await recordFormalTerminalAsync(attemptStartedAt, 'byok', 'revoked');
+        }
+      }
+      if (this.executionConfig.formalToolLoop?.enabled === true) {
+        const { excludeAllTrackedOperations, ...loopCommit } = await executeFormalToolLoop({
+          thread, expectedVersion: frozen.expectedVersion, selectedModelId: frozen.selectedModelId, content: input.content,
+          excludeHistoryMessageIds: input.excludeHistoryMessageIds, runId: runId!, executionId, operationId, targetResourceId,
+          policyEpoch, controlEpoch, config: this.executionConfig.formalToolLoop,
+          endpointUrl: endpointUrl ?? 'https://byok.configured.invalid/v1/chat/completions',
+          apiKey: apiKey ?? 'configured-via-injected-transport', byokTransport: transport, ticketGuard: this.ticketGuard,
+          checkRevocationSync, abortSignal: input.abortSignal, assertBeforeExternalTransport: input.assertBeforeExternalTransport,
+          onOutputDelta: input.onOutputDelta,
+          persistTerminalAudit: (kind, facts) => persistFormalTerminalAuditAsync(attemptStartedAt, kind, { ...facts, pushToThread: !input.stageOnly }),
+        });
+        try {
+          return await this.commitTurnResultAsync({
+            ...loopCommit, thread, frozen, content: input.content, runId, operationId, zeroCall: false, policyEpoch, controlEpoch, now,
+            durationMs: Date.now() - attemptStartedAt, boundRevocationCheckSync: checkRevocationSync, abortSignal: input.abortSignal,
+            sessionId: input.sessionId ?? null, stageOnly: input.stageOnly, stagedAuditEvents,
+          });
+        } catch (commitErr) {
+          if (commitErr instanceof ConversationDomainError && (commitErr.code === 'CONTROL_EPOCH_REVOKED' || commitErr.code === 'TURN_ABORTED')) {
+            if (commitErr.terminalStatus === 'completed') throw commitErr;
+            excludeAllTrackedOperations();
+            const kind = commitErr.code === 'CONTROL_EPOCH_REVOKED' ? 'revoked' : 'aborted';
+            const auditEventId = await persistFormalTerminalAuditAsync(attemptStartedAt, kind, { upstreamInvocationStarted: true, modelCallsExecuted: loopCommit.modelCallsExecuted, ticketId: loopCommit.ticketId, pushToThread: !input.stageOnly });
+            throw new ConversationDomainError(commitErr.code, commitErr.message, 409, { runId, auditEventId, terminalStatus: kind });
+          }
+          throw commitErr;
         }
       }
       input.assertBeforeExternalTransport?.();
@@ -2404,6 +2431,10 @@ export class ConversationService {
 
     if (frozen.executionMode === 'n1x_vllm') {
       const attemptStartedAt = preAttempt?.attemptStartedAt ?? Date.now();
+      if (this.executionConfig.formalToolLoop?.enabled === true) {
+        const auditEventId = await persistFormalTerminalAuditAsync(attemptStartedAt, 'failed', { upstreamInvocationStarted: false, modelCallsExecuted: 0, pushToThread: !input.stageOnly });
+        throw new ConversationDomainError('N1X_FORMAL_LOOP_NOT_WIRED', 'N1X_FORMAL_LOOP_NOT_WIRED: N1X formal multi-step tool loop is not wired in Stage 1 PR-0a', 503, { runId, auditEventId, terminalStatus: 'failed' });
+      }
       let n1xUpstreamInvoked = false;
       let n1xTicketId: string | null = null;
       const endpointUrl =
@@ -3555,6 +3586,7 @@ export class ConversationService {
     runId: string | null;
     operationId?: string | null;
     zeroCall: boolean;
+    modelCallsExecuted?: number;
     policyEpoch: number;
     controlEpoch: number;
     now: string;
@@ -3571,6 +3603,7 @@ export class ConversationService {
     rawCaptureSha256?: string | null;
     canonicalArgsSha256?: string | null;
     ticketId?: string | null;
+    consumedTicketIds?: string[]; executedToolNames?: string[]; toolLoopSteps?: number; stepRawCaptureSha256s?: string[];
     sandboxMechanism?: string | null;
     sandboxProfileName?: string | null;
     sandboxProfileDigest?: string | null;
@@ -3581,7 +3614,7 @@ export class ConversationService {
     const { thread, auditEvent, userMessage, assistantMessage, receipt, now, zeroCall } = built;
     thread.policyEpoch = params.policyEpoch;
     thread.controlEpoch = params.controlEpoch;
-    if (!zeroCall) thread.modelCallCount += 1;
+    if (!zeroCall) thread.modelCallCount += receipt.modelCallsExecuted;
     thread.messages.push(userMessage, assistantMessage);
     this.recordAuditEvent(thread, auditEvent);
     thread.version += 1;
@@ -3694,7 +3727,7 @@ export class ConversationService {
     targetThread.auditEvents.push(auditEvent);
     targetThread.policyEpoch = params.policyEpoch;
     targetThread.controlEpoch = params.controlEpoch;
-    if (!zeroCall) targetThread.modelCallCount += 1;
+    if (!zeroCall) targetThread.modelCallCount += receipt.modelCallsExecuted;
     targetThread.messages.push(userMessage, assistantMessage);
     targetThread.version += 1;
     targetThread.updatedAt = now;
@@ -3724,6 +3757,7 @@ export class ConversationService {
     runId: string | null;
     operationId?: string | null;
     zeroCall: boolean;
+    modelCallsExecuted?: number;
     policyEpoch: number;
     controlEpoch: number;
     now: string;
@@ -3740,6 +3774,7 @@ export class ConversationService {
     rawCaptureSha256?: string | null;
     canonicalArgsSha256?: string | null;
     ticketId?: string | null;
+    consumedTicketIds?: string[]; executedToolNames?: string[]; toolLoopSteps?: number; stepRawCaptureSha256s?: string[];
     sandboxMechanism?: string | null;
     sandboxProfileName?: string | null;
     sandboxProfileDigest?: string | null;
@@ -3778,7 +3813,7 @@ export class ConversationService {
       );
     }
 
-    const modelCallsExecuted = zeroCall ? 0 : 1;
+    const modelCallsExecuted = params.modelCallsExecuted ?? (zeroCall ? 0 : 1);
     const isByos = effectiveMode === 'byos_internal_self_use';
     const turnId = makeShortId('turn');
     const resolvedCliProvider =
@@ -3825,6 +3860,7 @@ export class ConversationService {
       rawCaptureSha256: params.rawCaptureSha256 ?? null,
       canonicalArgsSha256: params.canonicalArgsSha256 ?? null,
       ticketId: params.ticketId ?? null,
+      ...(params.consumedTicketIds !== undefined ? { consumedTicketIds: params.consumedTicketIds, executedToolNames: params.executedToolNames, toolLoopSteps: params.toolLoopSteps, stepRawCaptureSha256s: params.stepRawCaptureSha256s } : {}),
       sandboxMechanism: params.sandboxMechanism ?? null,
       sandboxProfileName: params.sandboxProfileName ?? null,
       sandboxProfileDigest: params.sandboxProfileDigest ?? null,
