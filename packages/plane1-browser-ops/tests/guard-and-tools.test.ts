@@ -2011,6 +2011,22 @@ it('redacts relative URL and CSS-escaped values under neutral selector attribute
   expect(redactSelectorForAudit('[data-route="/preview?view=1"]', guard)).toBe('[data-route="/preview?view=1"]');
 });
 
+it('R1-F03 redacts quoted CSS continuations without leaking the trailing fragment', () => {
+  const guard = new BrowserActionGuard();
+  for (const quote of ['"', "'"]) {
+    for (const newline of ['\n', '\r\n']) {
+      const escape = '\\' + newline;
+      const audit = (name: string, value: string) =>
+        redactSelectorForAudit(`[data-${name}=${quote}${value}${quote}]`, guard, ['sample-marker']);
+      for (const value of [`sample${escape}-marker`, ['sk', 'live', `ab${escape}cdef12`].join('-')]) {
+        expect.soft(audit('probe', value)).toBe(`[data-probe=${quote}${REDACTED_VALUE}${quote}]`);
+      }
+      expect.soft(audit('token', `abc${escape}def`)).toBe(`[data-token=${quote}${REDACTED_VALUE}${quote}]`);
+      expect(audit('probe', `safe${escape}text`)).toBe(`[data-probe=${quote}safe${escape}text${quote}]`);
+    }
+  }
+});
+
 it('PR3A2-R2-N01: the bundled CDP Network and Fetch command types expose no WebSocket interception command', () => {
   type Command = Parameters<CDPSession['send']>[0];
   expectTypeOf<Extract<Command, 'Fetch.enable' | 'Network.enable'>>()
