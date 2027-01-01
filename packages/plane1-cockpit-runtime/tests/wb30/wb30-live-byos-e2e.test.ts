@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import { randomUUID } from 'node:crypto';
 import { copyFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
@@ -29,6 +30,21 @@ const patch = (connectionId: string, defaultModelId: string, revision = 'modelre
   budgetCents: 10, billingOwner: 'owner_personal', currency: 'CNY', unavailablePolicyId: 'ask',
 });
 const wait = { interval: 10, timeout: 4000 };
+
+function barrier() {
+  let release!: () => void;
+  const ready = new Promise<void>(resolve => { release = resolve; });
+  return { ready, release };
+}
+
+async function bounded<T>(work: Promise<T>, ms: number) {
+  let timeout: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([work, new Promise<never>((_, reject) => {
+      timeout = setTimeout(() => reject(new Error('Barrier still held after ' + ms + ' ms')), ms);
+    })]);
+  } finally { clearTimeout(timeout); }
+}
 
 // Only the CLI protocol peer and its quota readings are fixtures. A file barrier keeps
 // the driver alive until HTTP subscribers have received headers, without racing a timer.
@@ -125,7 +141,7 @@ async function fixture(options: Plane1RuntimeServerOptions = {}) {
   const runtime = server.getWb30Runtime()!;
   const request = (path: string, body?: object, token = server.sessionToken, signal?: AbortSignal) =>
     fetch(url + (path.startsWith('/api/') ? '' : WB30_ROUTE_PREFIX) + path, {
-      method: !body ? 'GET' : path.endsWith('/model') || path.endsWith('/role') ? 'PATCH' : 'POST',
+      method: !body ? 'GET' : /\/(model|role)\/*$/.test(path) ? 'PATCH' : 'POST',
       headers: { ...(token && { [PLANE1_SESSION_TOKEN_HEADER]: token }), 'Content-Type': 'application/json', origin: url },
       body: body && JSON.stringify(body), signal: signal ?? AbortSignal.timeout(8000),
     });
@@ -242,6 +258,11 @@ it('E2-03/04 streams both drivers, commits before EOF, persists usage and disabl
   const current = await cold.model();
   expect(current.connectionId).toBe(grok);
   await cold.close();
+  const formal = await fixture({ dataDir: f.dataDir, executionMode: 'byok' });
+  expect(await formal.model()).toMatchObject({ connectionId: grok, connectionStatus: 'unavailable', connectionStatusReason: 'live_byos_disabled' });
+  expect((await formal.model()).availableConnections?.map(c => c.connectionId)).toEqual([stub]);
+  expect((await formal.request('/conversations', create(current.modelRevision))).status).toBe(422);
+  await formal.close();
   const disabled = await fixture({ dataDir: f.dataDir, wb30EnableLiveByos: false });
   expect(await disabled.model()).toMatchObject({ connectionId: grok, connectionStatus: 'unavailable', connectionStatusReason: 'live_byos_disabled' });
   expect((await disabled.request('/conversations', create(current.modelRevision))).status).toBe(422);
@@ -259,7 +280,11 @@ it('E2-04 gates each stream by tenant, project, personal ownership and revocatio
     const denial = await f.events(runId, token, status);
     expect(await denial.text()).not.toContain('run_state');
   }
-  const readers = await Promise.all([undefined, 'member', 'reviewer', 'readonly'].map(token => f.events(runId, token)));
+  const encodedId = runId.replace(/^r/, '%72');
+  expect(encodedId).not.toBe(runId);
+  await f.events('%ZZ', 'member', 400);
+  await f.events('%2572' + runId.slice(1), 'member', 400);
+  const readers = await Promise.all([undefined, 'member', 'reviewer', 'readonly'].map(token => f.events(token === 'member' ? encodedId : runId, token)));
   await readers.pop()!.body!.cancel();
   await vi.waitFor(() => expect(f.spawns()).toHaveLength(1), wait);
   const offline = await f.data<CreateConversationResult>('/conversations', { ...create('modelrev-1'), botId: 'bot_engineer' }, 201);
@@ -267,6 +292,7 @@ it('E2-04 gates each stream by tenant, project, personal ownership and revocatio
   await f.events(offline.runId, 'member', 404);
   f.mode('go');
   for (const stream of readers) expect((await frames(stream)).at(-1)?.type).toBe('run_completed');
+  expect(await frames(await f.events(encodedId))).toEqual([expect.objectContaining({ runId, type: 'run_completed' })]);
   const privateRun = await f.start(revision, personal);
   expect((await frames(await f.events(privateRun.runId))).at(-1)?.type).toBe('run_completed');
   for (const token of ['member', 'reviewer', 'readonly', 'foreign']) await f.events(privateRun.runId, token, 404);
@@ -344,8 +370,8 @@ it('E2-05 refuses Codex and foreign Grok models on B11 without masking access er
   ] as const) {
     const path = '/bots/bot_cos/model';
     expect(await (await f.request(path, body, 'reviewer')).json()).toMatchObject({ code: 'READ_ONLY_ROLE' });
-    for (let i = 0; i < 2; i++) {
-      const res = await f.request(path, body);
+    for (const suffix of ['', '/', '']) {
+      const res = await f.request(path + suffix, body);
       expect(res.status).toBe(status);
       expect(await res.json()).toMatchObject({ error: { details } });
     }
@@ -403,12 +429,17 @@ it('E2-05 aborts only the disconnected POST while two requests share the initial
   expect(f.runtime.modelStore.getBudgetReservationCount()).toBe(0);
   expect(await f.data('/operations/' + body.operationId)).toMatchObject({ state: 'unknown' });
   const started = performance.now();
-  await f.data('/bots/bot_engineer/role', { ...cmd(), expectedRevision: 'botrev-1', expectedBotRevision: 'botrev-1',
-    draft: { name: 'Updated', description: 'Test', instruction: 'Review.', roleLabel: 'Reviewer' } });
-  expect(performance.now() - started).toBeLessThan(50);
-  release();
+  try {
+    const updated = f.data('/bots/bot_engineer/role', { ...cmd(), expectedRevision: 'botrev-1', expectedBotRevision: 'botrev-1',
+      draft: { name: 'Updated', description: 'Test', instruction: 'Review.', roleLabel: 'Reviewer' } });
+    // A loaded CI host may take more than 50 ms. Verify ordering while quota is still blocked.
+    expect(await bounded(Promise.race([updated.then(() => 'patch'), gate.then(() => 'quota')]), 2000)).toBe('patch');
+    expect(performance.now() - started).toBeLessThan(2000);
+    expect(f.spawns()).toEqual([]);
+  } finally { release(); }
   const next = await sibling;
   expect((await frames(await f.events(next.runId))).at(-1)?.type).toBe('run_completed');
+  expect(prepare.mock.calls[1]![0].requestSignal!.aborted).toBe(false);
   expect(f.spawns()).toEqual([opus]);
 
   // A disconnected peer cannot read its HTTP status. Exercise the wire adapter separately
@@ -419,6 +450,13 @@ it('E2-05 aborts only the disconnected POST while two requests share the initial
   const res = await transport.request('/runs/transport');
   expect(res.status).toBe(499);
   expect(await res.json()).toMatchObject({ error: cancelled.error });
+  for (const status of [403, 409, 502]) {
+    const upstream = wb30Err('CAPABILITY_UNSUPPORTED', 'upstream', { details: { upstreamHttpStatus: status } });
+    if (!upstream.ok) rejection = upstream;
+    const mapped = await transport.request('/runs/transport');
+    expect(mapped.status).toBe(status);
+    expect(await mapped.json()).toMatchObject({ status: 422, error: { httpStatus: 422, details: { upstreamHttpStatus: status } } });
+  }
   const other = wb30Err('FORBIDDEN', 'refused', { details: { upstreamHttpStatus: 418 } });
   if (!other.ok) rejection = other;
   expect((await transport.request('/runs/transport')).status).toBe(403);
@@ -492,6 +530,7 @@ it('E2-06 closes active HTTP streams and reaps all tree PIDs within 200 ms on no
   expect(performance.now() - begin).toBeLessThan(200);
   expectReaped(f, runId);
   for (const events of await Promise.all(readers)) expect(events[0]?.type).toBe('run_state');
+  await expect(f.server.start()).rejects.toThrow('ERR_PLANE1_RUNTIME_STOPPED');
 });
 
 it('E2-05/07 uses only the two live quota sources by default and fails closed on either missing reading', async () => {
@@ -507,7 +546,156 @@ it('E2-05/07 uses only the two live quota sources by default and fails closed on
   const current = await f.model();
   f.server.setExecutionMode('byok');
   expect((await f.model()).availableConnections?.map(c => c.connectionId)).toEqual([stub]);
-  expect((await f.request('/conversations', create(current.modelRevision))).status).toBe(422);
+  expect((await f.request('/conversations', create(current.modelRevision))).status).toBe(409);
   await f.events('hidden', undefined, 404);
   expect(f.spawns()).toEqual([]);
+});
+
+it.each([undefined, true])('E2-05 blocks a missing live collector with policy %s, including an empty collector list', async policy => {
+  for (const [quotaCollectors, connection, model] of [
+    [[collector('agy')], grok, xai], [[collector('grok')], agy, gemini], [[], grok, xai],
+  ] as const) {
+    const f = await fixture({ quotaCollectors, failClosedOnMissingTelemetry: policy });
+    await blocked(f, await f.bind(connection, model), 429, 'ERR_QUOTA_BLOCKED', { decision: { decision: 'block_no_bucket_telemetry' } });
+    expect(f.runtime.modelStore.getBudgetReservationCount()).toBe(0);
+    expect(f.spawns()).toEqual([]);
+    await f.close();
+  }
+});
+
+it('E2-05 respects an explicit opt-out of missing telemetry checks without disabling the hard cap', async () => {
+  const f = await fixture({ quotaCollectors: [collector('agy', 90)], failClosedOnMissingTelemetry: false });
+  await blocked(f, await f.bind(agy, gemini), 429, 'ERR_QUOTA_BLOCKED', { decision: { decision: 'block_hard_cap' } });
+  const { runId } = await f.start(await f.bind(grok, xai));
+  expect((await frames(await f.events(runId))).at(-1)?.type).toBe('run_completed');
+  expect(f.spawns()).toEqual([xai]);
+});
+
+it('E2-05 keeps explicit strict policy on legacy Codex even without a Codex collector', async () => {
+  const checked: string[] = [];
+  const f = await fixture({ quotaCollectors: undefined, failClosedOnMissingTelemetry: true, quotaCliRunner: async binary => {
+    checked.push(binary);
+    return { stdout: '', stderr: '', exitCode: 1, timedOut: false };
+  } });
+  const res = await f.request('/api/plane1/turns', { botId, driverId: 'codex', model: 'gpt-6.3-astra', prompt: 'strict' });
+  expect(res.status).toBe(429);
+  expect(await res.json()).toMatchObject({ code: 'ERR_QUOTA_BLOCKED', decision: { decision: 'block_no_bucket_telemetry' } });
+  expect(checked.sort()).toEqual(['agy', 'grok']);
+  expect(f.spawns()).toEqual([]);
+});
+
+it('E2-05 rejects live binding and turns in formal mode without consuming their operation IDs', async () => {
+  const f = await fixture();
+  const revision = await f.bind(grok, xai);
+  const first = create(revision), path = '/bots/bot_cos/model';
+  const configure = patch(agy, gemini, revision);
+  const prepare = vi.spyOn(ByosBackedExecutor.prototype, 'prepareRun');
+  f.server.setExecutionMode('byok');
+  expect(await (await f.request('/api/plane1/health')).json()).toMatchObject({ wb30LiveByosEnabled: false });
+  expect((await f.request(path, configure, '')).status).toBe(401);
+  async function denied(target: string, body: { operationId: string }) {
+    const res = await f.request(target, body);
+    expect(res.status).toBe(409);
+    expect(await res.json()).toMatchObject({ error: { details: { upstreamCode: 'ERR_FORMAL_EXECUTOR_UNAVAILABLE', upstreamHttpStatus: 409 } } });
+    expect(await f.data('/operations/' + body.operationId)).toMatchObject({ state: 'unknown' });
+  }
+  for (const route of [path, path + '/']) {
+    expect((await f.data<ModelConfigResult>(route)).availableConnections?.map(c => c.connectionId)).toEqual([stub]);
+    await denied(route, configure);
+    await denied('/conversations', first);
+  }
+  expect(prepare).toHaveBeenCalledTimes(2);
+  expect(f.runtime.modelStore.getBudgetReservationCount()).toBe(0);
+  expect(f.spawns()).toEqual([]);
+  expect((await f.request('/conversations', create(revision), 'reviewer')).status).toBe(403);
+  const stale = await f.request('/conversations', create('modelrev-1'));
+  expect(stale.status).toBe(409);
+  expect(await stale.json()).toMatchObject({ error: { code: 'REVISION_CONFLICT', currentRevision: revision } });
+  expect(prepare).toHaveBeenCalledTimes(2);
+
+  expect((await f.request('/api/plane1/execution-mode', { executionMode: 'byos_internal_self_use' })).status).toBe(200);
+  const run = await f.data<CreateConversationResult>('/conversations', first, 201);
+  expect((await frames(await f.events(run.runId))).at(-1)?.type).toBe('run_completed');
+  const next = { ...cmd(), expectedRevision: (await f.conversation(run.conversationId)).revision, botId, modelRevision: revision, message };
+  const turns = '/conversations/' + run.conversationId + '/turns';
+  f.server.setExecutionMode('n1x_vllm');
+  const replay = await f.request('/conversations', first);
+  expect(await replay.json()).toMatchObject({ ok: true, replayed: true, data: { runId: run.runId } });
+  await denied(turns, next);
+  expect(f.spawns()).toEqual([xai]);
+  f.server.setExecutionMode('byos_internal_self_use');
+  const second = await f.data<CreateConversationResult>(turns, next, 201);
+  expect((await frames(await f.events(second.runId))).at(-1)?.type).toBe('run_completed');
+  await f.data(path, configure);
+  expect((await f.model()).connectionId).toBe(agy);
+  expect(f.spawns()).toEqual([xai, xai]);
+});
+
+it.each(['commit', 'rollback'])('E2-05 keeps the mode projection independent of a concurrent model %s', async outcome => {
+  const f = await fixture();
+  await f.bind(grok, xai);
+  const { modelStore, host } = f.runtime;
+  const before = (await modelStore.getBotModel(tenantId, botId))!;
+  const entered = barrier(), resume = barrier();
+  const pending = host.transactionRunner.runInTransaction(async () => {
+    await modelStore.saveBotModel({ ...before, budgetCents: 77 });
+    entered.release();
+    await resume.ready;
+    if (outcome === 'rollback') throw new Error('cancel model transaction');
+  });
+  await entered.ready;
+  try {
+    f.server.setExecutionMode('byok');
+    expect(await modelStore.getConnection(tenantId, grok)).toMatchObject({ status: 'available' });
+  } finally {
+    resume.release();
+    if (outcome === 'rollback') await expect(pending).rejects.toThrow('cancel model transaction');
+    else await pending;
+  }
+  const current = await f.model();
+  expect(current.budgetCents).toBe(outcome === 'commit' ? 77 : before.budgetCents);
+  expect(current.availableConnections?.map(c => c.connectionId)).toEqual([stub]);
+  expect((await modelStore.listConnections(tenantId)).map(c => c.connectionId)).toEqual([agy, grok, stub]);
+  f.server.setExecutionMode('byos_internal_self_use');
+  expect((await f.model()).availableConnections?.map(c => c.connectionId)).toEqual([agy, grok, stub]);
+});
+
+it('E2-06 closes the listener and reaps the tree before a blocked terminal transaction times out, then recovers on disk', async () => {
+  const f = await fixture();
+  const { host, port } = f.server.getAddress()!;
+  const { runId, requestId, stream } = await tree(f, await f.bind(agy, opus));
+  const reader = frames(stream);
+  const disk = () => readFileSync(f.runtime.stateFile!, 'utf8');
+  const original = disk();
+  const entered = barrier(), resume = barrier();
+  const runner = f.runtime.host.transactionRunner;
+  const held = runner.runInTransaction(async () => { entered.release(); await resume.ready; });
+  await entered.ready;
+  const shutdown = f.server.stop();
+  try {
+    expect(f.server.getAddress()).toBeNull();
+    await expect(bounded(shutdown, 1500)).rejects.toThrow('ERR_WB30_SHUTDOWN_PERSISTENCE_TIMEOUT');
+    expect(f.server.getAddress()).toBeNull();
+    expectReaped(f, runId);
+    expect((await reader)[0]?.type).toBe('run_state');
+    const listener = createServer();
+    await new Promise<void>((resolve, reject) => {
+      listener.once('error', reject).listen(port, host, () => listener.close(() => resolve()));
+    });
+    expect(disk()).toBe(original);
+  } finally {
+    resume.release();
+    await held;
+    await shutdown.catch(() => {});
+    servers.delete(f.server);
+  }
+  // Drain the queued terminal callback and any failure fallback before opening the same file.
+  await runner.runInTransaction(async () => {});
+  await runner.runInTransaction(async () => {});
+  expect(disk()).toBe(original);
+  const cold = await fixture({ dataDir: f.dataDir });
+  expect(await cold.run(runId)).toMatchObject({ state: 'failed', failureReason: 'runtime_restarted_before_completion' });
+  expect(await cold.runtime.modelStore.getBudgetReservationByRequest(tenantId, requestId)).toMatchObject({ state: 'released' });
+  expect(await frames(await cold.events(runId))).toMatchObject([{ type: 'run_failed' }]);
+  expect(cold.spawns()).toEqual([opus]);
 });

@@ -146,8 +146,10 @@ import { IP01_INTERNAL_NOTICE, IP01_VIEWS, PLANE1_DISABLE_DEFAULT_SESSION_HEADER
 import { checkIp01HostAccess, ip01HealthStatus, ip01ReadonlyBody, recordIp01DiagnosticProbe, type Ip01Host } from './ip01-isolation.ts';
 import { ByosBackedExecutor } from './wb30-byos-executor.ts';
 import {
+  createInMemoryWb30CoreHost,
   createWb30Runtime,
   wb30Err,
+  type ModelConfigResult,
   type Wb30ActorContext,
   type Wb30Result,
   type Wb30Runtime,
@@ -624,6 +626,7 @@ export class Plane1RuntimeServer {
   private readonly wb30Enabled: boolean;
   private readonly wb30Runtime: Wb30Runtime | undefined;
   private readonly wb30LiveExecutor?: ByosBackedExecutor;
+  private wb30PersistenceClosed = false;
   private readonly wb30EventStreams = new Set<ServerResponse>();
   private readonly wb30ProjectId: string;
   private readonly wb30ActorTokens: ReadonlyArray<
@@ -949,9 +952,8 @@ export class Plane1RuntimeServer {
             const family = providerFamily === '3p' ? '3p' : driverId === 'agy' ? 'gemini' : 'grok';
             await this.initialSourceQuota(driverId, family);
           },
-          failClosedMissingTelemetrySources: new Set(
-            (['agy', 'grok'] as const).filter(source => this.shouldFailClosedForSource(source)),
-          ),
+          // A missing collector is itself missing telemetry. Only an explicit opt-out relaxes WB30.
+          failClosedMissingTelemetrySources: new Set(this.failClosedOnMissingTelemetry === false ? [] : ['agy', 'grok']),
         });
       }
       const resolvedWb30StateFile =
@@ -968,11 +970,11 @@ export class Plane1RuntimeServer {
               ? { stateFile: resolvedWb30StateFile }
               : {}),
           };
-      const wb30Runtime = isExistingWb30Runtime
-        ? (options.wb30 as Wb30Runtime)
-        : createWb30Runtime(wb30RuntimeOptions);
+      const wb30Runtime = wb30RuntimeOptions
+        ? this.createHostedWb30Runtime(wb30RuntimeOptions)
+        : (options.wb30 as Wb30Runtime);
       this.wb30Runtime = wb30Runtime;
-      if (!isExistingWb30Runtime) this.syncLiveByosConnections(wb30Runtime, Boolean(options.ip01));
+      if (!isExistingWb30Runtime) this.initializeLiveByosConnections(wb30Runtime, Boolean(options.ip01));
 
       const ownerWb30Actor: Wb30ActorContext = {
         tenantId: this.tenantId,
@@ -1278,9 +1280,8 @@ export class Plane1RuntimeServer {
   }
 
   setExecutionMode(mode: ExecutionMode): void {
-    if (this.executionMode === mode) return;
+    // Catalog visibility is an HTTP projection. Never replace a transactional model snapshot here.
     this.executionMode = mode;
-    if (this.wb30LiveExecutor && this.wb30Runtime) this.syncLiveByosConnections(this.wb30Runtime, false);
   }
 
   private get wb30FormalMode(): boolean {
@@ -1291,19 +1292,36 @@ export class Plane1RuntimeServer {
     return Boolean(this.wb30LiveExecutor) && !this.wb30FormalMode && !this.stopped;
   }
 
-  private syncLiveByosConnections(runtime: Wb30Runtime, ip01: boolean): void {
+  private createHostedWb30Runtime(options: Wb30RuntimeOptions): Wb30Runtime {
+    if (!options.liveExecutor || !options.stateFile) return createWb30Runtime(options);
+    const snapshot = options.snapshot ?? (fs.existsSync(options.stateFile) ? fs.readFileSync(options.stateFile, 'utf8') : undefined);
+    const host = options.host ?? createInMemoryWb30CoreHost({ ...options, snapshot });
+    // Serialization is the last synchronous step before atomic publication, inside the rollback
+    // boundary. A callback still queued after shutdown must never overwrite a cold successor's file.
+    return createWb30Runtime({
+      ...options, snapshot,
+      host: {
+        ...host,
+        serializeSnapshot: () => {
+          if (this.wb30PersistenceClosed) throw new Error('ERR_WB30_PERSISTENCE_CLOSED');
+          return host.serializeSnapshot();
+        },
+      },
+    });
+  }
+
+  private initializeLiveByosConnections(runtime: Wb30Runtime, ip01: boolean): void {
     const { modelStore } = runtime;
-    const isolated = ip01 || this.wb30FormalMode;
     const drivers = [
       { connectionId: 'conn-byos-agy', label: 'Agy CLI', supportedModelIds: ['gemini-4-neon', 'claude-opus-5-5'] },
       { connectionId: 'conn-byos-grok', label: 'Grok CLI', supportedModelIds: ['grok-4.7'] },
     ];
     // A snapshot is never an opt-in. Keep old bindings for readback but never silently reroute them.
-    if (runtime.restoredFromSnapshot || isolated) {
+    if (runtime.restoredFromSnapshot || ip01 || this.wb30FormalMode) {
       const snapshot = modelStore.captureSnapshot();
       const connections = snapshot.connections.filter(c => {
         if (c.executionChannel !== 'byos_internal_self_use' && !c.connectionId.startsWith('conn-byos-')) return true;
-        return !isolated && c.tenantId === this.tenantId && drivers.some(d => d.connectionId === c.connectionId);
+        return !ip01 && c.tenantId === this.tenantId && drivers.some(d => d.connectionId === c.connectionId);
       });
       if (connections.length !== snapshot.connections.length) modelStore.restoreSnapshot({ ...snapshot, connections });
       if (!this.wb30LiveByosEnabled) {
@@ -1344,11 +1362,11 @@ export class Plane1RuntimeServer {
   async start(): Promise<Plane1RuntimeServerAddress>;
   async start(verifyStartup: (initialize: () => void) => boolean): Promise<Plane1RuntimeServerAddress | null>;
   async start(verifyStartup?: (initialize: () => void) => boolean): Promise<Plane1RuntimeServerAddress | null> {
+    if (this.stopped) throw new Error('ERR_PLANE1_RUNTIME_STOPPED');
     if (this.server && this.boundAddress) {
       return this.boundAddress;
     }
 
-    this.stopped = false;
     if (!this.ip01) await this.loadLegacyLeaseCoordinator();
 
     // Non-IP01 initial quota refresh runs asynchronously after listen so start() never stalls
@@ -1507,9 +1525,8 @@ export class Plane1RuntimeServer {
   }
 
   private shouldFailClosedForSource(sourceCli: QuotaSourceCli): boolean {
-    if (this.ip01 || !this.quotaCollectors.some((c) => c.sourceCli === sourceCli)) return false;
     if (this.failClosedOnMissingTelemetry !== undefined) return this.failClosedOnMissingTelemetry;
-    return sourceCli === 'agy' || sourceCli === 'grok';
+    return sourceCli !== 'codex' && this.quotaCollectors.some(c => c.sourceCli === sourceCli);
   }
 
   // Both HTTP paths join the same initial collection. Cancelling one waiter never aborts the shared refresh.
@@ -1612,9 +1629,17 @@ export class Plane1RuntimeServer {
     if (this.quotaRefreshTimer) { clearInterval(this.quotaRefreshTimer); this.quotaRefreshTimer = null; }
     this.quotaRefreshAbortController?.abort('server_shutdown');
     this.quotaRefreshAbortController = null;
+    const srv = this.server;
+    this.server = null;
+    this.boundAddress = null;
+    const httpClosed = srv && new Promise<void>((resolve) => {
+      srv.close(() => resolve());
+      if (this.ip01 || this.wb30LiveExecutor) srv.closeAllConnections();
+    });
     let shutdownError: unknown;
-    try { await this.wb30LiveExecutor?.shutdownAll(); }
-    catch (error) { shutdownError = error; } // Still close the listener and run legacy cleanup.
+    const shutdown = this.wb30LiveExecutor?.shutdownAll()
+      .catch(error => { shutdownError = error; })
+      .finally(() => { this.wb30PersistenceClosed = true; });
     if (this.inFlightCollectorBySource.size > 0) {
       let settleTimer: NodeJS.Timeout | null = null;
       const settle = new Promise<void>((r) => { settleTimer = setTimeout(r, DEFAULT_QUOTA_STOP_SETTLE_MS); settleTimer.unref(); });
@@ -1622,6 +1647,7 @@ export class Plane1RuntimeServer {
       if (settleTimer) clearTimeout(settleTimer);
       this.inFlightCollectorBySource.clear();
     }
+    await shutdown;
     await this.ip01?.formal.stop();
     // Abort any active turns & terminate managed child process groups
     for (const active of this.activeRunAbortControllers.values()) {
@@ -1643,15 +1669,7 @@ export class Plane1RuntimeServer {
     // Stop runner heartbeat monitor if active
     this.runnerCoordinator.stopHeartbeatMonitor();
 
-    if (this.server) {
-      const srv = this.server;
-      this.server = null;
-      this.boundAddress = null;
-      await new Promise<void>((resolve) => {
-        srv.close(() => resolve());
-        if (this.ip01 || this.wb30LiveExecutor) srv.closeAllConnections();
-      });
-    }
+    await httpClosed;
 
     if (this.ownsTempDataDir && fs.existsSync(this.dataDir)) {
       fs.rmSync(this.dataDir, { recursive: true, force: true });
@@ -4633,17 +4651,20 @@ export class Plane1RuntimeServer {
     res: ServerResponse,
     method: string,
     parsedUrl: URL,
-    eventRunId?: string,
+    rawRunId?: string,
   ): Promise<void> {
     res.setHeader('Cache-Control', 'no-store');
     const runtime = this.wb30Runtime;
     const notFound = () => this.sendWb30Result(res, wb30Err('NOT_FOUND', 'Not found.'));
-    if (!runtime || (eventRunId && !this.wb30LiveByosEnabled)) return notFound();
+    if (!runtime || (rawRunId && !this.wb30LiveByosEnabled)) return notFound();
     const actor = await this.resolveWb30HttpActor(req, runtime);
     if (!actor) {
       return this.sendWb30Result(res, wb30Err('UNAUTHENTICATED', 'Missing or invalid session token.'));
     }
-    if (eventRunId) {
+    if (rawRunId) {
+      let eventRunId: string;
+      try { eventRunId = decodeURIComponent(rawRunId); }
+      catch { return this.sendWb30Result(res, wb30Err('VALIDATION_ERROR', 'Invalid runId encoding.')); }
       const run = await runtime.thread.getRun(actor, eventRunId);
       if (!run.ok) return this.sendWb30Result(res, run);
       if (!this.wb30LiveByosEnabled || !this.wb30LiveExecutor ||
@@ -4667,21 +4688,34 @@ export class Plane1RuntimeServer {
       }
     }
 
+    const pathname = parsedUrl.pathname.replace(/\/+$/, '');
+    const modelRoute = /\/bots\/[^/]+\/model$/.test(pathname);
+    if (modelRoute && method === 'PATCH' && this.wb30FormalMode &&
+        typeof body?.connectionId === 'string' && body.connectionId.startsWith('conn-byos-')) {
+      return this.sendWb30Result(res, wb30Err('REVISION_CONFLICT', 'ERR_FORMAL_EXECUTOR_UNAVAILABLE', {
+        details: { upstreamHttpStatus: 409, upstreamCode: 'ERR_FORMAL_EXECUTOR_UNAVAILABLE' },
+      }));
+    }
     // On Node 24 the request stream may already be destroyed after a successful JSON read.
     const ac = new AbortController();
     const onClose = () => {
-      if (!res.writableEnded || res.destroyed || Boolean(res.socket?.destroyed)) ac.abort('client_disconnected');
+      if (!res.writableEnded) ac.abort('client_disconnected');
     };
     res.once('close', onClose);
     try {
       if (this.isResponseDisconnected(res)) return;
       const result = await runtime.dispatch({
-        method, pathname: parsedUrl.pathname, query: parsedUrl.searchParams, body, actor, signal: ac.signal,
+        method, pathname: modelRoute ? pathname : parsedUrl.pathname, query: parsedUrl.searchParams, body, actor, signal: ac.signal,
       });
       if (this.isResponseDisconnected(res)) return;
+      if (result.ok && modelRoute && method === 'GET' && this.wb30FormalMode) {
+        const data = result.data as ModelConfigResult;
+        const availableConnections = data.availableConnections?.filter(c => !c.connectionId.startsWith('conn-byos-'));
+        return this.sendWb30Result(res, { ...result, data: { ...data, availableConnections } });
+      }
       // Model validation precedes execution. Translate only these specific B11 denials AFTER
       // authorization, revision checks and audit. Core replays preserve the message but omit details.
-      if (!result.ok && this.wb30LiveByosEnabled && method === 'PATCH' && /\/bots\/[^/]+\/model$/.test(parsedUrl.pathname)) {
+      if (!result.ok && this.wb30LiveByosEnabled && method === 'PATCH' && modelRoute) {
         const { code, details, message, operationId } = result.error;
         if (body?.connectionId === 'conn-byos-codex' && code === 'NOT_FOUND' &&
             (details?.reason === 'connection_not_found' || message === 'Connection "conn-byos-codex" was not found.')) {
@@ -4710,7 +4744,7 @@ export class Plane1RuntimeServer {
       return;
     }
     const upstream = result.error.details?.upstreamHttpStatus;
-    const status = upstream === 429 || upstream === 503 || upstream === 499 ? upstream : result.httpStatus;
+    const status = typeof upstream === 'number' && [403, 409, 429, 499, 502, 503].includes(upstream) ? upstream : result.httpStatus;
     this.sendJson(res, status, {
       ok: false, status: result.httpStatus, code: result.error.code, message: result.error.message,
       retryable: result.error.retryable, error: result.error,

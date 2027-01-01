@@ -29,6 +29,7 @@ export interface ByosBackedExecutorOptions {
   resolveCwd: (input: Pick<Wb30LiveRunLaunchMeta, 'tenantId' | 'botId' | 'space'>) => string;
   waitForSourceQuota?: (input: Source & { signal?: AbortSignal }) => Promise<void>;
   failClosedMissingTelemetrySources?: ReadonlySet<Source['driverId']>;
+  shutdownPersistenceTimeoutMs?: number;
   clock?: { nowMs(): number; nowIso(): string };
 }
 export type Wb30SseTerminalFallback = Pick<Wb30LiveExecutorObservation, 'state' | 'stopReceiptId' | 'failureReason' | 'endedAt'>;
@@ -46,6 +47,8 @@ type ActiveRunState = Ticket & RunGroups & {
   controller: AbortController; clients: Set<ServerResponse>;
   accumulatedText: string; accumulatedReasoning: string; reportedModelId: string | null; usage?: ByosUsageSummary;
   terminationKind?: 'complete' | 'stop' | 'fail'; finalizing?: Promise<void>; done?: Promise<void>;
+  reaping?: Promise<boolean>;
+  persistenceFailed?: boolean;
 };
 
 const channel = 'byos_internal_self_use';
@@ -158,7 +161,10 @@ export class ByosBackedExecutor implements Wb30LiveExecutorPort {
         usage: { state: 'pending', reason: 'awaiting_live_byos_completion' } },
     };
     this.active.set(runId, run);
-    run.done = this.pump(run).catch(() => { console.error('WB30 terminal callback failed', runId); });
+    run.done = this.pump(run).catch(() => {
+      run.persistenceFailed = true;
+      console.error('WB30 terminal callback failed', runId);
+    });
   }
 
   private dispatch(run: ActiveRunState) {
@@ -299,10 +305,9 @@ export class ByosBackedExecutor implements Wb30LiveExecutorPort {
     this.finish(run, { state: 'completed', endedAt });
   }
 
-  private async terminate(run: ActiveRunState, reason: string, stop?: StopCallbacks) {
-    run.terminationKind = stop ? 'stop' : 'fail';
+  private async reapProcessGroups(run: ActiveRunState, reason: string) {
     const { byosBridge, byosRegistry } = this.options;
-    const { runId, callbacks } = run.meta;
+    const { runId } = run.meta;
     const pgid = this.resolveRunProcessHandles(runId, run)[0]?.pgid;
     const fence = byosBridge.sessionFenceRegistry.fenceSession({ sessionId: run.fenceKey, runId, reason, pgid, ...byosBridge.getCurrentEpochs() });
     // Claim the driver's kill promise before its fire-and-forget abort hook can drop an EPERM rejection.
@@ -318,7 +323,14 @@ export class ByosBackedExecutor implements Wb30LiveExecutorPort {
       const results = await Promise.allSettled([...stopping, ...kills]);
       if (results.some(r => r.status === 'rejected')) failed = true;
     } while (groups.length !== this.resolveRunProcessHandles(runId, run).length);
-    failed ||= groups.some(p => isProcessGroupAlive(p.pgid));
+    return failed || groups.some(p => isProcessGroupAlive(p.pgid));
+  }
+
+  private async terminate(run: ActiveRunState, reason: string, stop?: StopCallbacks) {
+    run.terminationKind = stop ? 'stop' : 'fail';
+    const { runId, callbacks } = run.meta;
+    run.reaping = this.reapProcessGroups(run, reason);
+    const failed = await run.reaping;
     const endedAt = this.clock.nowIso();
     if (stop) {
       const stopReceiptId = failed ? null : `stop_${randomUUID()}`, failureReason = failed ? 'ERR_STOP_FAILED' : null;
@@ -405,7 +417,12 @@ export class ByosBackedExecutor implements Wb30LiveExecutorPort {
     const runs = [...this.active.values()];
     for (const run of runs) this.close(run);
     for (const run of runs) if (!run.terminationKind) void this.requestStop(run.meta.runId, 'shutdown', run.meta.callbacks);
-    await Promise.all(runs.map(run => run.done));
+    // Only shutdown may release after physical exit but before publication. Normal stop still
+    // holds its lease through the receipt. Never race a timeout against a live process group.
+    await Promise.all(runs.map(async run => {
+      await run.reaping;
+      this.retainSurvivors(run.meta.runId, run);
+    }));
     // A bridge handle memoizes its first attempt. Retry surviving groups through the POSIX guard directly.
     const held = await Promise.all([...this.survivingGroups].map(async ([id, run]) => {
       const live = this.resolveRunProcessHandles(id, run).filter(p => isProcessGroupAlive(p.pgid));
@@ -413,5 +430,14 @@ export class ByosBackedExecutor implements Wb30LiveExecutorPort {
       return this.retainSurvivors(id, run);
     }));
     if (held.some(Boolean)) throw new Error('ERR_STOP_FAILED');
+    if (!runs.length) return;
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      await Promise.race([Promise.all(runs.map(run => run.done)), new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error('ERR_WB30_SHUTDOWN_PERSISTENCE_TIMEOUT')),
+          this.options.shutdownPersistenceTimeoutMs ?? 100);
+      })]);
+      if (runs.some(run => run.persistenceFailed)) throw new Error('ERR_WB30_SHUTDOWN_PERSISTENCE_FAILED');
+    } finally { clearTimeout(timer); }
   }
 }
