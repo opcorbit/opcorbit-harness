@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import { assertSafeRepoSlug } from '../../plane1-git-worktree/src/validation';
 import type { ProcessGroupTerminationReport } from '../../plane1-runtime-guard/src/process-group-supervisor';
@@ -123,9 +124,12 @@ function compile(batchId: string, { items, scopeSlug }: BusinessBatchRequest, cl
 type FinalRun = Pick<PipelineRunSnapshot, 'runId' | 'status' | 'units' | 'peakActiveWorkers' | 'abortReason' | 'error'>;
 type Progress = { startedAtMs?: number; finishedAtMs?: number; output?: Output };
 type Trigger = { triggerKind: BusinessBatchAbortTriggerKind; reason: string; triggeredAt: string; abortStartedPerfMs: number };
+// A concurrent command must never consume its sibling's termination evidence.
+const confirmKill = new AsyncLocalStorage<() => void>();
 
 function decisionCard(batchId: string, request: BusinessBatchRequest, plan: BatchExecutionPlan, progress: Progress[],
-  final: FinalRun, trigger: Trigger | undefined, abortReports: ProcessGroupTerminationReport[], clock: () => number): BusinessBatchDecisionCard {
+  final: FinalRun, trigger: Trigger | undefined, abortReports: ProcessGroupTerminationReport[], clock: () => number,
+  unconfirmedTermination = false): BusinessBatchDecisionCard {
   const { runId, peakActiveWorkers } = final;
   const aborted = final.status === 'aborted';
   const triggerKind = trigger?.triggerKind ?? 'human_abort';
@@ -161,7 +165,7 @@ function decisionCard(batchId: string, request: BusinessBatchRequest, plan: Batc
       receiptId: 'abort-' + randomUUID(), batchId, runId, fencedRunId: runId, triggerKind, frozenTaskIds,
       reason: trigger?.reason ?? final.abortReason ?? triggerKind, triggeredAt: trigger?.triggeredAt ?? new Date(clock()).toISOString(),
       terminatedProcessGroups: [...new Set(abortReports.map(r => r.pgid))],
-      zeroOrphansConfirmed: abortReports.every(r => r.confirmedZeroOrphans),
+      zeroOrphansConfirmed: !unconfirmedTermination && abortReports.every(r => r.confirmedZeroOrphans),
       terminationDurationMs: Math.max(0, duration, ...abortReports.map(r => r.durationMs)),
     } } : {}),
   };
@@ -193,7 +197,7 @@ export function createBusinessBatchTaskAdapter(deps: BusinessBatchTaskAdapterDep
       const plan = compile(batchId, request, clock);
       const progress: Progress[] = request.items.map(() => ({}));
       const abortReports: ProcessGroupTerminationReport[] = [];
-      let trigger: Trigger | undefined;
+      let trigger: Trigger | undefined, unconfirmedTermination = false, inFlight = 0;
       function markAbort(triggerKind: BusinessBatchAbortTriggerKind, reason: string) {
         trigger ??= { triggerKind, reason, triggeredAt: new Date(clock()).toISOString(), abortStartedPerfMs: performance.now() };
       }
@@ -214,20 +218,34 @@ export function createBusinessBatchTaskAdapter(deps: BusinessBatchTaskAdapterDep
         maxConcurrency, workerTimeoutMs, freezeOnUnitFailure: true, abortOnQuotaBreach: true,
         onQuotaBreach: e => markAbort(e.triggerKind, e.reason),
         onTerminationReport: report => {
-          if (trigger && report.reason !== 'natural_exit_orphan_sweep' && report.reason !== 'worker_timeout') abortReports.push(report);
+          if (!trigger || report.reason === 'natural_exit_orphan_sweep' || report.reason === 'worker_timeout') return;
+          abortReports.push(report);
+          if (report.confirmedZeroOrphans) confirmKill.getStore()?.();
         },
         async unitExecutor(ctx) {
           const i = ctx.unit.issueNumbers[0]! - 1, detail = progress[i]!;
           detail.startedAtMs = clock();
+          const runCommand: typeof ctx.runSupervisedCommand = async (...args) => {
+            let confirmed = false;
+            inFlight++;
+            try {
+              const out = await confirmKill.run(() => { confirmed = true; }, ctx.runSupervisedCommand, ...args);
+              unconfirmedTermination ||= out.terminationReport?.confirmedZeroOrphans === false;
+              confirmed ||= out.terminationReport?.confirmedZeroOrphans === true;
+              return out;
+            } finally {
+              inFlight--;
+              if (!confirmed && (trigger || ctx.signal.aborted)) unconfirmedTermination = true;
+            }
+          };
           try {
             const { executor, taskId } = request.items[i]!;
             if (executor.kind === 'handler') {
               const { slotIndex, port, tmpDir } = ctx.slot;
               detail.output = await executor.run({ batchId, runId: ctx.runId, taskId, conflictDomains: ctx.unit.conflictDomains,
-                signal: ctx.signal, slot: { slotIndex, port, tmpDir }, runCommand: ctx.runSupervisedCommand });
+                signal: ctx.signal, slot: { slotIndex, port, tmpDir }, runCommand });
             } else {
-              const { exitCode, signal, stdout, stderr, stdoutTruncated, stderrTruncated } =
-                await ctx.runSupervisedCommand(executor.command, executor.cwd);
+              const { exitCode, signal, stdout, stderr, stdoutTruncated, stderrTruncated } = await runCommand(executor.command, executor.cwd);
               if (exitCode !== 0 || signal !== null) throw new Error(`Worker exit code ${exitCode}, signal ${signal}`);
               detail.output = executor.parseOutput ? executor.parseOutput(stdout) : { exitCode, stdout, stderr, stdoutTruncated, stderrTruncated };
             }
@@ -235,36 +253,32 @@ export function createBusinessBatchTaskAdapter(deps: BusinessBatchTaskAdapterDep
         },
       });
       const settled = Promise.withResolvers<boolean>();
-      let runId: string | undefined, abortPromise: Promise<PipelineRunSnapshot> | undefined, aborted = false;
+      let runId: string | undefined, abortPromise: Promise<unknown> | undefined, aborted = false, fenceCommitted = false;
       const abort = (reason: string) => {
         markAbort('human_abort', reason);
-        if (runId && !abortPromise) {
-          abortPromise = pool.abortRun(runId, trigger!.reason);
-          void abortPromise.catch(() => {}); // observe early rejection while waitForRun drains workers
-        }
+        if (runId) abortPromise ??= pool.abortRun(runId, trigger!.reason).catch(() => {});
         return settled.promise;
       };
       const onAbort = () => { void abort(signalReason()); };
       activeBatches.set(batchId, abort);
       signal?.addEventListener('abort', onAbort, { once: true });
       try {
-        const started = await pool.start(plan);
-        runId = started.runId;
+        runId = (await pool.start(plan)).runId;
         if (trigger?.triggerKind === 'human_abort') abort(trigger.reason);
         const finalSnapshot = await pool.waitForRun(runId);
-        const confirmed = await abortPromise?.catch(() => {});
+        await abortPromise;
         aborted = finalSnapshot.status === 'aborted';
-        // The pool drains even on a failed fence write. A quota or external abort has no successful
-        // adapter-initiated fence promise, so require an idempotent commit before issuing the receipt.
-        if (aborted && (!confirmed || trigger?.triggerKind !== 'human_abort')) {
+        // A repeated pool abort can return a snapshot even if the first fence write failed.
+        if (aborted) {
           const reason = finalSnapshot.abortReason ?? trigger?.reason ?? 'human_abort';
           await sessionFenceRegistry.fenceSession({ sessionId: runId, runId, policyEpoch: 1, reason });
+          fenceCommitted = true;
         }
-        return decisionCard(batchId, request, plan, progress, finalSnapshot, trigger, abortReports, clock);
+        return decisionCard(batchId, request, plan, progress, finalSnapshot, trigger, abortReports, clock, unconfirmedTermination || inFlight > 0);
       } finally {
         signal?.removeEventListener('abort', onAbort);
         activeBatches.delete(batchId);
-        settled.resolve(aborted);
+        settled.resolve(aborted && fenceCommitted);
       }
     },
   };

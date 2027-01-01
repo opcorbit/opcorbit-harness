@@ -4,7 +4,7 @@ import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { afterEach, describe, expect, it } from 'vitest';
-import { isPidAlive } from '../../plane1-runtime-guard/src/process-group-supervisor';
+import { isPidAlive, ProcessGroupKillSlaError } from '../../plane1-runtime-guard/src/process-group-supervisor';
 import { FileBackedSessionFenceStore, SessionFenceRegistry } from '../../plane1-runtime-guard/src/session-fence';
 import type { SessionFenceRecord } from '../../plane1-runtime-guard/src/session-fence';
 import type { QuotaBucketReading } from '../../plane1-runtime-guard/src/types';
@@ -216,6 +216,131 @@ describe('SME business batch adapter', () => {
     runtimes.push(rt);
     await expect(rt.batchAdapter.executeBatch({ title, items: [task('A')] }))
       .rejects.toMatchObject({ code: expect.stringMatching(/EEXIST|ENOTDIR/) });
+  });
+
+  it.each(['external then abortBatch', 'external then signal', 'abortBatch alone'])(
+    'R2 fence: %s cannot certify an uncommitted run', async mode => {
+      const owner = runtime(), file = join(owner.stateDirectory, 'occupied');
+      await writeFile(file, 'not a directory');
+      const reopen = () => new SessionFenceRegistry({ store: new FileBackedSessionFenceStore(join(file, 'fences.json')) });
+      const rt = runtime({ sessionFenceRegistry: reopen() });
+      let pool: ParallelPool;
+      const adapter = createBusinessBatchTaskAdapter({ ...rt, createUnitPool: opts => (pool = rt.createUnitPool(opts)) });
+      const entered = Promise.withResolvers<string>(), controller = new AbortController();
+      const pending = adapter.executeBatch({ title, batchId: 'broken', signal: controller.signal,
+        items: [task('A', ['a'], { kind: 'handler', run: async ctx => {
+          entered.resolve(ctx.runId);
+          await new Promise<void>(resolve => ctx.signal.addEventListener('abort', () => resolve(), { once: true }));
+          return {};
+        } })] });
+      const runId = await entered.promise;
+      const external = mode.startsWith('external') ? pool!.abortRun(runId, 'external') : undefined;
+      if (mode.endsWith('signal')) controller.abort('operator');
+      const [execution, cancellation, first] = await Promise.allSettled([pending, adapter.abortBatch('broken'), external]);
+      const diskFailure = { status: 'rejected', reason: { code: expect.stringMatching(/EEXIST|ENOTDIR/) } };
+      if (external) expect(first).toMatchObject(diskFailure);
+      expect(pool!.getRun(runId)?.status).toBe('aborted');
+      expect(rt.sessionFenceRegistry.isFencedSync(runId)).toBe(true);
+      await expect(reopen().assertResumeAllowed(runId)).resolves.toBeUndefined();
+      expect(execution).toMatchObject(diskFailure);
+      expect(cancellation).toEqual({ status: 'fulfilled', value: false });
+    },
+  );
+
+  it('R2 dispose: signals every active batch before yielding to listRuns', async () => {
+    const rt = runtime(), controller = new AbortController();
+    const entered = [Promise.withResolvers<AbortSignal>(), Promise.withResolvers<AbortSignal>()];
+    const batches = entered.map(ready => rt.batchAdapter.executeBatch({ title, signal: controller.signal,
+      items: [task('A', ['a'], { kind: 'handler', run: async ctx => {
+        ready.resolve(ctx.signal);
+        await new Promise<void>(resolve => ctx.signal.addEventListener('abort', () => resolve(), { once: true }));
+        return {};
+      } })] }));
+    const signals = await Promise.all(entered.map(e => e.promise));
+    const disposing = rt.dispose();
+    const immediatelyAborted = signals.map(s => s.aborted);
+    controller.abort('late abort');
+    await disposing;
+    expect(immediatelyAborted).toEqual([true, true]);
+    for (const card of await Promise.all(batches)) {
+      expect(card.abortReceipt).toMatchObject({ reason: 'runtime_disposed', zeroOrphansConfirmed: true });
+    }
+  });
+
+  it('R2 dispose: rejects re-entry from synchronous abort listeners', async () => {
+    const rt = runtime(), entered = Promise.withResolvers<void>();
+    const reentry = Promise.withResolvers<BusinessBatchDecisionCard>();
+    const outcome = Promise.allSettled([reentry.promise]);
+    const pending = rt.batchAdapter.executeBatch({ title, items: [task('A', ['a'], { kind: 'handler', run: async ctx => {
+      entered.resolve();
+      await new Promise<void>(resolve => ctx.signal.addEventListener('abort', () => {
+        reentry.resolve(rt.batchAdapter.executeBatch({ title, items: [task('B')], signal: AbortSignal.abort() }));
+        resolve();
+      }, { once: true }));
+      return {};
+    } })] });
+    await entered.promise;
+    await Promise.all([rt.dispose(), pending]);
+    expect(await outcome).toMatchObject([{ status: 'rejected', reason: { message: 'MIP runtime disposed' } }]);
+    expect(existsSync(rt.stateDirectory)).toBe(false);
+  });
+
+  it.each(['command', 'handler', 'negative report'] as const)(
+    'R2 termination: %s without positive kill evidence cannot confirm zero orphans', async mode => {
+      const rt = runtime(), entered = Promise.withResolvers<void>();
+      const adapter = createBusinessBatchTaskAdapter({ ...rt, createUnitPool: opts => rt.createUnitPool({
+        ...opts, unitExecutor: ctx => opts.unitExecutor({ ...ctx, runSupervisedCommand: async () => {
+          entered.resolve();
+          await new Promise<void>(resolve => ctx.signal.addEventListener('abort', () => resolve(), { once: true }));
+          if (mode !== 'negative report') throw new ProcessGroupKillSlaError(12345, 4001, 4000);
+          return { exitCode: null, signal: 'SIGKILL', stdout: '', stderr: '', stdoutTruncated: false, stderrTruncated: false,
+            terminationReport: { runId: ctx.runId, sessionId: ctx.runId, pgid: 12345, reason: 'operator',
+              sigtermSentAtMs: Date.now(), sigkillSentAtMs: Date.now(), escalatedToSigkill: true,
+              confirmedZeroOrphans: false, durationMs: 4001, withinSla: false, fencedRecord: null } };
+        } }),
+      }) });
+      const executor: BusinessBatchItemExecutor = mode === 'handler' ? { kind: 'handler', run: async ctx => {
+        await ctx.runCommand(node('process.exit(0)'));
+        return {};
+      } } : shortCommand;
+      const pending = adapter.executeBatch({ title, batchId: 'unconfirmed', items: [task('A', ['a'], executor)] });
+      await entered.promise;
+      expect(await adapter.abortBatch('unconfirmed', 'operator')).toBe(true);
+      const card = await pending;
+      expect(card.status).toBe('aborted_by_human');
+      expect(card.abortReceipt).toMatchObject({ zeroOrphansConfirmed: false, terminatedProcessGroups: [] });
+      await assertFenced(rt, card.runId);
+      assertDigest(card);
+    },
+  );
+
+  it('R2 termination: a real kill report cannot cover a sibling command with a missing report', async () => {
+    const rt = runtime(), marker = join(rt.stateDirectory, 'live.pid');
+    const reported = Promise.withResolvers<void>();
+    const adapter = createBusinessBatchTaskAdapter({ ...rt, createUnitPool: opts => rt.createUnitPool({
+      ...opts, onTerminationReport: report => {
+        opts.onTerminationReport?.(report);
+        reported.resolve();
+      },
+      unitExecutor: ctx => opts.unitExecutor({ ...ctx, runSupervisedCommand: async (command, cwd) => {
+        if (command.command !== 'fault') return ctx.runSupervisedCommand(command, cwd);
+        await reported.promise;
+        throw new ProcessGroupKillSlaError(12345, 4001, 4000);
+      } }),
+    }) });
+    const pending = adapter.executeBatch({ title, batchId: 'mixed', items: [task('A', ['a'], {
+      kind: 'handler', run: async ctx => {
+        const live = node(`require('node:fs').writeFileSync(${JSON.stringify(marker)}, String(process.pid)); setInterval(() => {}, 1000)`);
+        await Promise.allSettled([ctx.runCommand({ command: 'fault' }), ctx.runCommand(live)]);
+        return {};
+      },
+    })] });
+    const pid = await poll(async () => Number(await readFile(marker, 'utf8').catch(() => '')), n => n > 1);
+    expect(isPidAlive(pid)).toBe(true);
+    expect(await adapter.abortBatch('mixed')).toBe(true);
+    const card = await pending;
+    expect(isPidAlive(pid)).toBe(false);
+    expect(card.abortReceipt).toMatchObject({ terminatedProcessGroups: [pid], zeroOrphansConfirmed: false });
   });
 
   it('E5: records early cancellation for every starting batch and rejects active ID reuse', async () => {

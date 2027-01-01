@@ -98,7 +98,7 @@ export function createDefaultMipRuntime(options: DefaultMipRuntimeOptions = {}):
       mergeQueue: { evidenceDirectory: options.evidenceDirectory ?? join(stateDirectory, 'evidence'), gateCommands: options.gateCommands ?? [] },
     });
     const unitPools = new Set<ParallelPool>();
-    let disposed: Promise<void> | undefined;
+    let disposed: Promise<void> | undefined, closing = false;
     const createUnitPool = (poolOpts: DefaultMipUnitPoolOptions) => {
       const defined = Object.fromEntries(Object.entries(poolOpts).filter(([, v]) => v !== undefined)) as DefaultMipUnitPoolOptions;
       const cap = defined.hardCapPercent !== undefined ? Math.min(assertQuotaLimit(defined.hardCapPercent, DEFAULT_HARD_CAP_PERCENT, 'hardCapPercent'), hardCapPercent) : hardCapPercent;
@@ -114,7 +114,7 @@ export function createDefaultMipRuntime(options: DefaultMipRuntimeOptions = {}):
     return {
       service, quotaGuard, supervisor, sessionFenceRegistry, verifier, stateDirectory,
       batchAdapter: { ...batchAdapter, async executeBatch(request) {
-        if (disposed) throw new Error('MIP runtime disposed');
+        if (closing) throw new Error('MIP runtime disposed');
         return batchAdapter.executeBatch(request);
       } },
       getQuotaStatus: (nowMs) => quotaGuard.getTrafficLightSnapshot(nowMs),
@@ -126,9 +126,9 @@ export function createDefaultMipRuntime(options: DefaultMipRuntimeOptions = {}):
         unitPools.add(pool); return pool;
       },
       dispose: () => (disposed ??= (async () => {
+        closing = true; const batchAbort = batchAdapter.abortAllBatches('runtime_disposed');
         const runs = await service.listRuns();
-        await Promise.allSettled([
-          batchAdapter.abortAllBatches('runtime_disposed'),
+        await Promise.allSettled([batchAbort,
           ...runs.filter((r) => r.status === 'running' || r.status === 'paused' || r.status === 'aborted').map((r) => service.abortRun({ runId: r.runId, reason: 'runtime_disposed' })),
           ...[...unitPools].map((pool) => pool.abortAllRuns('runtime_disposed')),
         ]);
