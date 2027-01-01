@@ -10,7 +10,7 @@ import {
 } from './wb30/display-hygiene';
 import { projectWorkbenchRuntime } from './wb30/runtime-projection';
 import { useAgenda, AgendaRows, NoteEditor, type Note } from './stories/Agenda';
-import { useEffect, useId, useRef, useState, useLayoutEffect, useSyncExternalStore, type ReactNode } from 'react';
+import { useEffect, useId, useRef, useState, useLayoutEffect, useSyncExternalStore, type CSSProperties, type ReactNode } from 'react';
 import {
   Activity,
   ArrowLeft,
@@ -185,7 +185,7 @@ export type UnifiedWorkbenchProps = {
   profile: NonNullable<Plane1HostBootstrapConfig['webWorkspace']>;
   readOnly?: boolean;
   chromeVariant?: WorkbenchChromeVariant;
-  platformCapabilities?: WorkbenchPlatformCapabilities;
+  platformCapabilities?: WorkbenchPlatformCapabilities & { readonly overlayTitleBar?: boolean };
   desktopChrome?: DesktopChromeConfig;
   runtimeHealth?: WorkbenchRuntimeHealth;
   storyOverlaySlot?: (props: StoryOverlaySlotProps) => ReactNode;
@@ -307,15 +307,18 @@ function Tool({
   click,
   extra = '',
   size = 17,
+  overlayTitleBar,
 }: {
   title: string;
   icon: LucideIcon;
   click: () => void;
   extra?: string;
   size?: number;
+  overlayTitleBar?: boolean;
 }) {
   return (
-    <button className={'ib ' + extra} title={title} aria-label={title} onClick={click}>
+    <button className={'ib ' + extra} title={title} aria-label={title} onClick={click}
+      data-tauri-drag-region={overlayTitleBar ? 'false' : undefined}>
       <Icon icon={icon} size={size} />
     </button>
   );
@@ -331,9 +334,15 @@ const resolveModelDtoChannel = (dto: Pick<ModelConfigResult, 'connectionId' | 'e
   dto.connectionId === 'conn-offline-stub' || dto.executionChannel == null ? 'offline-stub' : dto.executionChannel;
 
 export function UnifiedWorkbench({
+  desktopChrome, platformCapabilities,
   adapter, state, profile, readOnly: hostReadOnly, chromeVariant = 'web', storyOverlaySlot, disableUrlSync = false,
 }: UnifiedWorkbenchProps) {
   const isDesktop = chromeVariant === 'desktop';
+  const overlayTitleBar = isDesktop && (desktopChrome?.overlayTitleBar ?? platformCapabilities?.overlayTitleBar ?? true);
+  const trafficLightInsets = overlayTitleBar && desktopChrome ? {
+    '--wb30-traffic-light-left': desktopChrome.trafficLightInsetLeftPx > 84 ? desktopChrome.trafficLightInsetLeftPx + 'px' : undefined,
+    '--wb30-traffic-light-top': desktopChrome.trafficLightTopPx > 44 ? desktopChrome.trafficLightTopPx + 'px' : undefined,
+  } as CSSProperties : undefined;
   const isDrawerOverlay = useMediaMatch(drawerOverlayQuery, subDrawerOverlay) && isDesktop;
   const hasStoryOverlay = Boolean(storyOverlaySlot);
   const [quickSwitchOpen, setQuickSwitchOpen] = useState(false);
@@ -891,7 +900,7 @@ export function UnifiedWorkbench({
     setQuickSwitchOpen(false);
     if (restoreFocus) { const prev = quickSwitchReturnFocus.current; requestAnimationFrame(() => prev?.isConnected && prev.focus()); }
   };
-  useEffect(() => { if (quickSwitchOpen) quickSwitchInputRef.current?.focus(); }, [quickSwitchOpen]);
+  useLayoutEffect(() => { if (quickSwitchOpen) quickSwitchInputRef.current?.focus(); }, [quickSwitchOpen]);
   useEffect(() => {
     const onCompStart = () => { composingRef.current = true; }, onCompEnd = () => { composingRef.current = false; };
     const key = (e: KeyboardEvent) => {
@@ -4277,8 +4286,10 @@ export function UnifiedWorkbench({
   }, [quickSwitchOpen, activeQuickIndex, quickItems.length]);
   return (
     <div className="wb30-workbench" data-theme={appearance} data-chrome={chromeVariant}
+      data-overlay-titlebar={overlayTitleBar ? 'true' : undefined} style={trafficLightInsets}
       data-nav-collapsed={isDesktop && !expanded ? 'true' : undefined} data-workspace-view={view}>
       <WorkbenchNav
+        overlayTitleBar={overlayTitleBar}
         activeSection={activeSection} selection={navSelection} theme={appearance}
         collapsed={!expanded} onCollapsedChange={(value) => expand(!value)}
         onNavigate={navTarget} onRetry={() => reload((value) => value + 1)}
@@ -4359,12 +4370,14 @@ export function UnifiedWorkbench({
           testId: 'byos-status-capsule',
         } : undefined}
       />
-      <main className="wb30-main" aria-label={pages[page]}>
+      {/* A closing drawer may still try to restore focus on the next frame. */}
+      <main className="wb30-main" aria-label={pages[page]} inert={isDesktop && quickSwitchOpen}>
         <div className="wb30-content">
           <div className="wb30-left" inert={Boolean(turnProps || panel) && narrowPanel}>
             <div className="wb30-primary">
               {homeSurface ? (
                 <HomeWorkspace
+                  overlayTitleBar={overlayTitleBar}
                   theme={appearance} page={homePage} inboxFilter={inboxFilter} taskFilter={taskFilter}
                   onNavigate={navigateHome} displayName={profile.displayName} today={agenda.today}
                   localHour={stamp.current.getHours()} dateLabel={stamp.current.toLocaleDateString('zh-CN', {
@@ -4482,6 +4495,7 @@ export function UnifiedWorkbench({
                   )}
                   <div ref={chatRegion} className="wb30-chat-region" data-testid="workspace-chat">
                     <ChatWorkspace
+                      overlayTitleBar={overlayTitleBar}
                       title={threadId ? targetThread?.title ?? activeWb30Conversation?.title ?? '对话' : '新建对话'}
                       bot={chatBot} destination={destination} thread={chatThread} access={access} theme={appearance}
                       draftText={typed}
@@ -4682,6 +4696,7 @@ export function UnifiedWorkbench({
                 </>
               ) : page === 'bots' ? (
                 <BotDirectory
+                  overlayTitleBar={overlayTitleBar}
                   accessKey={agendaScope} access={readOnly ? 'read-only' : 'manage'} availability="connected"
                   catalogNotice={isDesktop ? undefined : '当前项目 Bot · 已接入目录创建、启停与结构复制'}
                   internalSelfUseNotice={isDesktop ? undefined : IP01_INTERNAL_NOTICE}
@@ -4827,6 +4842,7 @@ export function UnifiedWorkbench({
                 />
               ) : page === 'profile' ? (
                 <BotProfile
+                  overlayTitleBar={overlayTitleBar}
                   contextId={agendaScope} mode="connected" readOnly={readOnly} desktopCopyMode={isDesktop}
                   registerLeaveGuard={(guard) => {
                     profileLeaveGuardRef.current = guard;
@@ -5141,12 +5157,12 @@ export function UnifiedWorkbench({
                 />
               ) : (
                 <div className="orbit wb30-legacy-main" data-theme={appearance}>
-                  <header className="top spread">
+                  <header className="top spread wb30-bar" data-tauri-drag-region={overlayTitleBar ? 'deep' : undefined}>
                     <b>{pages[page]}</b>
                     <div className="flex">
-                      <Tool title="搜索记录" icon={Search} click={() => show('search')} />
-                      <Tool title="工作动态" icon={History} click={() => show('history')} />
-                      <Tool title="事项与交付" icon={PanelRight} click={() => show('advanced')} />
+                      <Tool overlayTitleBar={overlayTitleBar} title="搜索记录" icon={Search} click={() => show('search')} />
+                      <Tool overlayTitleBar={overlayTitleBar} title="工作动态" icon={History} click={() => show('history')} />
+                      <Tool overlayTitleBar={overlayTitleBar} title="事项与交付" icon={PanelRight} click={() => show('advanced')} />
                     </div>
                   </header>
                   <div id="stream" ref={stream}>
@@ -5166,9 +5182,9 @@ export function UnifiedWorkbench({
           {turnProps && <div className="wb30-drawer" data-overlay={isDrawerOverlay ? 'true' : undefined}><TurnDrawer {...turnProps} /></div>}
           {panel && <div className="orbit wb30-legacy-panel" data-theme={appearance}>
             <aside id="detail" aria-label={panels[panel]}>
-              <header className="top spread">
+              <header className="top spread wb30-bar" data-tauri-drag-region={overlayTitleBar ? 'deep' : undefined}>
                 <b>{panels[panel]}</b>
-                <Tool title="关闭" icon={X} click={closePanel} />
+                <Tool overlayTitleBar={overlayTitleBar} title="关闭" icon={X} click={closePanel} />
               </header>
               <div className="read" key={panel + (selected?.key ?? '')}>{body[panel]}</div>
               {panel === 'detail' && selected?.thread && threadMsgs && (

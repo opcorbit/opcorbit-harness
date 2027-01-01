@@ -4,7 +4,7 @@ import {
   ArrowLeft, ArrowRight, ArrowUpRight, CalendarDays, ChevronRight, CircleHelp, Clock,
   Expand, FileText, Folder, Info, Loader, MessageCircle, Minimize2, Sparkles, Table2, X,
 } from 'lucide-react';
-import { useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
+import { Children, cloneElement, isValidElement, useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
 import type {
   HomeAgendaItem, HomeDecisionDetail, HomeDecisionOriginal, HomeDecisionSummary, HomeInboxFilter,
   HomeInboxItem, HomePage, HomePanel, HomeResource, HomeTaskFilter, HomeVerifiedOriginalSource,
@@ -595,7 +595,8 @@ function DecisionBody({ panel, summary, detail, props }: {
   );
 }
 
-function DetailPanel({ panel, props, overlay }: { panel: HomePanel; props: HomeWorkspaceProps; overlay: boolean }) {
+function DetailPanel({ panel, props, overlay }: { panel: HomePanel; props: Parameters<typeof HomeWorkspace>[0]; overlay: boolean }) {
+  const replacesHeader = props.overlayTitleBar && panel.expanded && !overlay;
   const titleId = useId();
   const closeBtnRef = useRef<HTMLButtonElement>(null);
   const summary = panel.kind === 'decision' && props.inbox.status === 'ready'
@@ -623,14 +624,16 @@ function DetailPanel({ panel, props, overlay }: { panel: HomePanel; props: HomeW
       {overlay && <div className={styles.backdrop} data-testid="home-drawer-backdrop" aria-hidden="true" onClick={props.onClosePanel} />}
       <aside className={styles.panel} aria-labelledby={titleId}
         role={overlay ? 'dialog' : undefined} aria-modal={overlay || undefined} onKeyDown={overlay ? handleKeyDown : undefined}>
-        <div className={styles.panelHeader}>
+        <div className={styles.panelHeader} data-tauri-drag-region={replacesHeader ? 'deep' : undefined}>
           <h2 id={titleId} tabIndex={-1} data-home-panel-title>{panel.kind === 'brief' ? '晨报' : '查看并决定'}</h2>
           <div className={styles.panelTools}>
             {props.onTogglePanelExpanded && <button className={styles.iconButton}
+              data-tauri-drag-region={replacesHeader ? 'false' : undefined}
               aria-label={panel.expanded ? '还原右栏' : '展开右栏'} onClick={props.onTogglePanelExpanded}>
               {panel.expanded ? <Minimize2 /> : <Expand />}
             </button>}
-            <button ref={closeBtnRef} className={styles.iconButton} aria-label="关闭右栏" onClick={props.onClosePanel}><X /></button>
+            <button ref={closeBtnRef} className={styles.iconButton} aria-label="关闭右栏"
+              data-tauri-drag-region={replacesHeader ? 'false' : undefined} onClick={props.onClosePanel}><X /></button>
           </div>
         </div>
         {panel.kind === 'brief' ? (
@@ -659,12 +662,24 @@ function DetailPanel({ panel, props, overlay }: { panel: HomePanel; props: HomeW
   );
 }
 
-export function HomeWorkspace(props: HomeWorkspaceProps) {
+// Host actions can be nested in a toolbar or fragment. Keep the slot SSR-safe.
+function excludeHeaderActions(children: ReactNode): ReactNode {
+  return Children.map(children, child => {
+    if (!isValidElement<{ children?: ReactNode; role?: string; 'data-tauri-drag-region'?: string }>(child)) return child;
+    if (child.props.role === 'button' || (typeof child.type === 'string' &&
+        ['button', 'input', 'a', 'select', 'textarea', 'summary'].includes(child.type))) {
+      return cloneElement(child, { 'data-tauri-drag-region': 'false' });
+    }
+    return child.props.children == null ? child : cloneElement(child, {}, excludeHeaderActions(child.props.children));
+  });
+}
+
+export function HomeWorkspace(props: HomeWorkspaceProps & { readonly overlayTitleBar?: boolean }) {
   const panel = props.panel, overlay = Boolean(props.drawerOverlay && panel);
   const deferredInFlight = useRef(new Set<string>()), panelTriggerRef = useRef<HTMLElement | null>(null);
   const captureTrigger = (trigger?: HTMLElement) => (panelTriggerRef.current = trigger ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null));
   const setDeferred = props.onSetDeferred;
-  const controls: HomeWorkspaceProps = {
+  const controls: typeof props = {
     ...props,
     onOpenBrief: props.onOpenBrief && (t => props.onOpenBrief?.(captureTrigger(t) ?? undefined)),
     onOpenDecision: (d, t) => props.onOpenDecision(d, captureTrigger(t) ?? undefined),
@@ -685,9 +700,11 @@ export function HomeWorkspace(props: HomeWorkspaceProps) {
     <div className={styles.root} data-theme={props.theme ?? 'light'}>
       <div className={styles.layout} data-panel={panel ? (panel.expanded ? 'expanded' : 'open') : undefined} data-drawer-mode={overlay ? 'overlay' : undefined}>
         <div className={styles.main}>
-          <header className={styles.header}>
+          <header className={styles.header} data-tauri-drag-region={props.overlayTitleBar ? 'deep' : undefined}>
             <div className={styles.headerTitle}><h2>{pageTitles[props.page]}</h2>{props.dateLabel && <span>{props.dateLabel}</span>}</div>
-            {props.headerActions && <div className={styles.headerActions}>{props.headerActions}</div>}
+            {props.headerActions && <div className={styles.headerActions} data-tauri-drag-region={props.overlayTitleBar ? 'false' : undefined}>
+              {props.overlayTitleBar ? excludeHeaderActions(props.headerActions) : props.headerActions}
+            </div>}
           </header>
           <div className={styles.scroll} data-testid="workspace-today">
             <div className={styles.content}>{props.page === 'overview' ? <Overview props={controls} /> : <Secondary props={controls} />}</div>

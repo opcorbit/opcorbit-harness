@@ -1161,3 +1161,259 @@ test('E-T4-03-A (height: 100% under 40px status bar): zero bottom composer clipp
   await expect(page.getByRole('heading', { name: '首批试用方案' })).toBeVisible();
   await assertZeroClip();
 });
+
+const shotDir = path.join(OUTPUT_DIR, 'shots');
+const secondaryHeader = 'nav[aria-label="主导航"] + :is(aside, dialog)[aria-labelledby] > header';
+const primaryHeader = '.wb30-primary header';
+const interactive = 'button, a, input, select, textarea, summary, [role="button"], [aria-haspopup], [contenteditable="true"]';
+
+async function measureOverlay(page: Page, secondaryHidden: boolean, actionCount: number) {
+  const secondary = page.locator(secondaryHeader);
+  const primary = page.locator(primaryHeader);
+  await expect(page.locator('.wb30-workbench')).toHaveAttribute('data-overlay-titlebar', 'true');
+  await expect(primary).toBeVisible();
+  if (secondaryHidden) await expect(secondary).toBeHidden();
+  else await expect(secondary).toBeVisible();
+  for (const [header, count] of [[secondary, 1], [primary, actionCount]] as const) {
+    await expect(header).toHaveAttribute('data-tauri-drag-region', 'deep');
+    const controls = header.locator(interactive);
+    await expect(controls).toHaveCount(count);
+    for (const control of await controls.all()) await expect(control).toHaveAttribute('data-tauri-drag-region', 'false');
+  }
+
+  const geometry = await page.evaluate(({ interactive, secondaryHeader, primaryHeader }) => {
+    const rail = document.querySelector('nav[aria-label="主导航"]')!;
+    const [brand, firstNav] = rail.querySelectorAll('button');
+    const main = document.querySelector('main.wb30-main')!;
+    const title = document.querySelector(primaryHeader)!.firstElementChild!;
+    const navTitle = document.querySelector(secondaryHeader)!.firstElementChild!;
+    const candidates = document.querySelectorAll([
+      interactive, 'h1, h2, h3, h4, h5, h6, [role="heading"]', 'header > *', 'header svg',
+      'nav[aria-label="主导航"] span', '.wb30-decision-return-banner',
+    ].join(', '));
+    const collisions = [];
+    let checked = 0;
+    for (const node of candidates) {
+      const rect = node.getBoundingClientRect();
+      if (!rect.width || !rect.height || getComputedStyle(node).visibility === 'hidden') continue;
+      checked++;
+      const dx = Math.max(0, Math.min(84, rect.right) - Math.max(14, rect.left));
+      const dy = Math.max(0, Math.min(38, rect.bottom) - Math.max(14, rect.top));
+      if (dx * dy > 0) collisions.push({ tag: node.tagName, x: rect.x, y: rect.y, area: dx * dy });
+    }
+    return {
+      railWidth: rail.getBoundingClientRect().width, brandTop: brand!.getBoundingClientRect().top,
+      firstNavTop: firstNav!.getBoundingClientRect().top, mainLeft: main.getBoundingClientRect().left,
+      titleLeft: title.getBoundingClientRect().left,
+      navTitleLeft: navTitle.getClientRects().length ? navTitle.getBoundingClientRect().left : null,
+      checked, collisions,
+    };
+  }, { interactive, secondaryHeader, primaryHeader });
+  expect(geometry.railWidth).toBe(64);
+  expect(geometry.brandTop).toBeGreaterThanOrEqual(44);
+  expect(geometry.firstNavTop).toBeGreaterThanOrEqual(44);
+  expect(geometry.mainLeft).toBe(secondaryHidden ? 64 : 304);
+  expect(geometry.titleLeft).toBeGreaterThanOrEqual(96);
+  if (secondaryHidden) expect(geometry.navTitleLeft).toBeNull();
+  else expect(geometry.navTitleLeft).toBeGreaterThanOrEqual(96);
+  expect(geometry.collisions).toEqual([]);
+  return geometry;
+}
+
+for (const [width, height, theme] of [[1440, 900, 'light'], [1440, 900, 'dark'], [980, 640, 'light']] as const) {
+  test(`E-T4-04 / E-SHOT-01 · desktop headers, traffic lights & captures ${width}×${height} ${theme}`, async ({ page }) => {
+    await page.setViewportSize({ width, height });
+    await mountWorkbench(page, {
+      chromeVariant: 'desktop', executionChannel: 'byos_internal_self_use', theme,
+      fixturePreset: 'raw-ids-and-english-bots', runtimePreset: 'live-status-and-tasks',
+    });
+    const root = page.locator('.wb30-workbench');
+    await expect(root).toHaveAttribute('data-theme', theme);
+    const rail = page.getByRole('navigation', { name: '主导航' });
+    const records: Record<string, Awaited<ReturnType<typeof measureOverlay>>> = {};
+    const size = width === 980 ? '980x640' : '1440';
+    fs.mkdirSync(shotDir, { recursive: true });
+
+    async function capture(view: string, collapsed = false) {
+      const text = await readVisibleSurfaceText(page);
+      expectNoInternalLeaks(text);
+      expect(inspectUiCopy(text, 'main_card').violations).toEqual([]);
+      await page.mouse.move(width - 1, height - 1);
+      await page.screenshot({
+        path: path.join(shotDir, `${view}-${theme}-${size}${collapsed ? '-collapsed' : ''}.png`),
+        animations: 'disabled', caret: 'hide',
+      });
+    }
+
+    async function checkBoth(view: string, actions: number) {
+      records[view] = await measureOverlay(page, false, actions);
+      if (width === 1440 && view !== 'projects') await capture(view);
+      await page.keyboard.press('Meta+Backslash');
+      await expect(root).toHaveAttribute('data-nav-collapsed', 'true');
+      records[view + '-collapsed'] = await measureOverlay(page, true, actions);
+      if (width === 980 && (view === 'h01' || view === 'c03')) await capture(view, true);
+      await page.keyboard.press('Meta+Backslash');
+      await expect(page.locator(secondaryHeader)).toBeVisible();
+    }
+
+    await expect(page.getByTestId('home-active-tasks')).toContainText('运行中');
+    await checkBoth('h01', 2);
+    // Collapse before opening H02 because the narrow modal owns keyboard input.
+    for (const collapsed of [false, true]) {
+      if (collapsed) await page.keyboard.press('Meta+Backslash');
+      await page.getByRole('button', { name: /查看并决定/ }).click();
+      await expect(page.getByText('请整理首批试用客户推荐名单与核对依据。')).toBeVisible();
+      records[collapsed ? 'h02-collapsed' : 'h02'] = await measureOverlay(page, collapsed, 2);
+      if (!collapsed && (width === 980 || theme === 'dark')) await capture('h02');
+      if (width === 1440) {
+        await page.getByRole('button', { name: '展开右栏' }).click();
+        const title = page.locator('[data-home-panel-title]');
+        await expect(page.locator(primaryHeader)).toBeHidden();
+        await expect(title.locator('..')).toHaveAttribute('data-tauri-drag-region', 'deep');
+        expect((await title.boundingBox())!.x).toBeGreaterThanOrEqual(96);
+        await expect(page.getByRole('button', { name: '还原右栏' })).toHaveAttribute('data-tauri-drag-region', 'false');
+        await expect(page.getByRole('button', { name: '关闭右栏' })).toHaveAttribute('data-tauri-drag-region', 'false');
+      }
+      await page.getByRole('button', { name: '关闭右栏' }).click();
+      if (collapsed) await page.keyboard.press('Meta+Backslash');
+    }
+
+    await rail.getByRole('button', { name: '对话' }).click();
+    await page.getByRole('button', { name: '首批试用方案', exact: true }).click();
+    await expect(page.getByRole('heading', { name: '首批试用方案' })).toBeVisible();
+    await expect(page.locator('article[data-role="assistant"]').first()).toBeVisible();
+    await checkBoth('c03', 4);
+    const searchTrigger = page.locator(primaryHeader).locator('button[aria-label="搜索对话"]');
+    await searchTrigger.click();
+    const searchHeader = page.locator('.wb30-legacy-panel .wb30-bar');
+    await expect(searchHeader).toContainText('搜索对话和资料');
+    await expect(searchHeader).toHaveAttribute('data-tauri-drag-region', 'deep');
+    const close = searchHeader.getByRole('button', { name: '关闭' });
+    await expect(close).toHaveAttribute('data-tauri-drag-region', 'false');
+    await close.click();
+    await expect(searchHeader).toHaveCount(0);
+    // A panel's deferred focus restoration must not steal Enter from the next modal.
+    await page.keyboard.press('Meta+k');
+    const closeSwitcher = page.getByRole('button', { name: '关闭快速切换' });
+    await closeSwitcher.focus();
+    await searchTrigger.evaluate(el => (el as HTMLElement).focus());
+    expect(await closeSwitcher.evaluate(el => document.activeElement === el)).toBe(true);
+    await page.keyboard.press('Enter');
+    await expect(page.getByTestId('wb30-quick-switcher')).toHaveCount(0);
+    await page.getByRole('button', { name: '查看全部 Bot' }).click();
+    await expect(page.getByRole('heading', { level: 1, name: '我的 Bot' })).toBeVisible();
+    await expect(page.getByRole('searchbox', { name: '搜索名称或职责' })).toHaveAttribute('data-tauri-drag-region', 'false');
+    await expect(page.locator('.wb30-primary').getByRole('button', { name: '新建 Bot', exact: true })).toHaveAttribute('data-tauri-drag-region', 'false');
+    const book = page.locator('.wb30-primary [data-icon="book"]').first();
+    await expect(book).toHaveCSS('color', theme === 'dark' ? 'rgb(191, 208, 255)' : 'rgb(55, 89, 191)');
+    await expect(book).toHaveCSS('background-color', theme === 'dark' ? 'rgb(51, 68, 114)' : 'rgb(230, 238, 255)');
+    await checkBoth('b06', 0);
+    await page.getByRole('button', { name: '查看 研究员 概览' }).click();
+    await expect(page.getByText('适用项目', { exact: true })).toBeVisible();
+    await checkBoth('b08', 1);
+    await page.locator(primaryHeader).getByRole('button', { name: '全部 Bot' }).click();
+    await expect(page.getByRole('heading', { level: 1, name: '我的 Bot' })).toBeVisible();
+    await rail.getByRole('button', { name: '项目', exact: true }).click();
+    await expect(page.locator('.wb30-primary .wb30-bar > b')).toHaveText('项目');
+    await checkBoth('projects', 3);
+
+    fs.writeFileSync(path.join(shotDir, `geometry-${theme}-${size}.json`), JSON.stringify(records, null, 2));
+  });
+}
+
+test('E-T4-04 · default Web omits drag regions and keeps the original rail and header spacing', async ({ page }) => {
+  // Intentionally omit chromeVariant to exercise the workbench default.
+  await page.goto(baseUrl);
+  await page.evaluate(() => {
+    const host = window as unknown as { __wb30MacHarness: { render(config: Pick<HarnessRenderConfig, 'executionChannel'>): void } };
+    host.__wb30MacHarness.render({ executionChannel: 'byos_internal_self_use' });
+  });
+  await expect(page.locator('.wb30-workbench')).toHaveAttribute('data-chrome', 'web');
+  const rail = page.getByRole('navigation', { name: '主导航' });
+  await expect(rail).toHaveCSS('padding-top', '12px');
+  await expect(page.locator(secondaryHeader)).toHaveCSS('padding-inline-start', '24px');
+  const assertWeb = async () => {
+    await expect(page.locator(primaryHeader)).toBeVisible();
+    await expect(page.locator('[data-overlay-titlebar], [data-tauri-drag-region]')).toHaveCount(0);
+  };
+  await assertWeb();
+  await rail.getByRole('button', { name: '对话' }).click();
+  await page.getByRole('button', { name: '首批试用方案', exact: true }).click();
+  await expect(page.getByRole('heading', { name: '首批试用方案' })).toBeVisible();
+  await assertWeb();
+  await page.getByRole('button', { name: '查看全部 Bot' }).click();
+  await expect(page.getByRole('heading', { level: 1, name: '我的 Bot' })).toBeVisible();
+  await assertWeb();
+  await page.getByRole('button', { name: '查看 研究员 概览' }).click();
+  await expect(page.getByRole('tab', { name: '概览' })).toBeVisible();
+  await assertWeb();
+  await rail.getByRole('button', { name: '项目', exact: true }).click();
+  await expect(page.locator('.wb30-primary .wb30-bar > b')).toHaveText('项目');
+  await assertWeb();
+});
+
+test('E-T4-04 · collapsed TurnDrawer keeps right alignment and clears the traffic lights', async ({ page }) => {
+  await mountWorkbench(page, {
+    chromeVariant: 'desktop', executionChannel: 'byos_internal_self_use', fixturePreset: 'raw-ids-and-english-bots',
+  });
+  await page.getByRole('navigation', { name: '主导航' }).getByRole('button', { name: '对话' }).click();
+  await page.getByRole('button', { name: '首批试用方案', exact: true }).click();
+  await page.keyboard.press('Meta+Backslash');
+  const root = page.locator('.wb30-workbench');
+  await expect(root).toHaveAttribute('data-nav-collapsed', 'true');
+  await page.locator('article[data-role="assistant"]').first().getByRole('button', { name: /1\s*处依据/ }).click();
+  const drawer = page.locator('.wb30-drawer aside');
+  const title = drawer.getByRole('heading', { name: '本轮详情' });
+  await expect(title).toBeVisible();
+  for (const width of [1440, 1120, 980]) {
+    await page.setViewportSize({ width, height: width === 1440 ? 900 : 640 });
+    if (width <= 1120) await expect(drawer).toHaveAttribute('data-overlay', 'true');
+    expect(await drawer.boundingBox()).toMatchObject({ x: width - 408, width: 408 });
+    await expect(drawer.locator('header')).toHaveCSS('padding-inline-start', '22px');
+  }
+
+  for (const width of [480, 440]) {
+    await page.setViewportSize({ width, height: 640 });
+    expect((await title.boundingBox())!.x).toBe(96);
+  }
+  await root.evaluate((el) => el.style.setProperty('--wb30-traffic-light-left', '108px'));
+  expect((await title.boundingBox())!.x).toBe(120);
+
+  // Expand before shrinking: below 601px the expanded drawer is fixed at x=0.
+  await page.setViewportSize({ width: 980, height: 640 });
+  await drawer.getByRole('button', { name: '展开本轮详情' }).click();
+  await expect(drawer).toHaveAttribute('data-expanded', 'true');
+  for (const width of [660, 440]) {
+    await page.setViewportSize({ width, height: 640 });
+    expect((await title.boundingBox())!.x).toBe(120);
+  }
+});
+
+test('E-T4-04 · 700×640 responsive navigation clears traffic lights without a manual collapse', async ({ page }) => {
+  await page.setViewportSize({ width: 700, height: 640 });
+  await mountWorkbench(page, {
+    chromeVariant: 'desktop', executionChannel: 'byos_internal_self_use', fixturePreset: 'raw-ids-and-english-bots',
+  });
+  const root = page.locator('.wb30-workbench');
+  await expect(root).not.toHaveAttribute('data-nav-collapsed', 'true');
+  await expect(page.getByRole('button', { name: '打开二级导航' })).toHaveAttribute('aria-expanded', 'false');
+  await measureOverlay(page, true, 2);
+
+  await page.getByRole('button', { name: /查看并决定/ }).click();
+  await page.getByRole('button', { name: '定位到项目原话' }).click();
+  const banner = page.getByRole('region', { name: '来自决定抽屉' });
+  await expect(banner).toBeVisible();
+  expect((await banner.boundingBox())!.x).toBe(96);
+
+  await page.locator('article[data-role="assistant"]').first().getByRole('button', { name: /1\s*处依据/ }).click();
+  const title = page.locator('.wb30-drawer aside > header h2');
+  await expect(title).toBeVisible();
+  await page.setViewportSize({ width: 440, height: 640 });
+  await expect(root).not.toHaveAttribute('data-nav-collapsed', 'true');
+  expect((await title.boundingBox())!.x).toBe(96);
+
+  await page.setViewportSize({ width: 700, height: 640 });
+  await page.getByRole('button', { name: '展开本轮详情' }).click();
+  await page.setViewportSize({ width: 440, height: 640 });
+  expect((await title.boundingBox())!.x).toBe(96);
+});

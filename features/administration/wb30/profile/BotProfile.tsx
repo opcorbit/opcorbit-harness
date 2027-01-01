@@ -36,6 +36,7 @@ type DraftState = { [Key in keyof SettingsDrafts]?: { value: SettingsDrafts[Key]
 
 type BotProfileHostProps = BotProfileProps & {
   readonly desktopCopyMode?: boolean;
+  readonly overlayTitleBar?: boolean;
 };
 
 export function BotProfile(props: BotProfileHostProps) {
@@ -151,10 +152,11 @@ function ProfilePage({ host, bot }: { host: BotProfileHostProps; bot: ProfileBot
           : '当前 Bot 暂不可发起新对话');
   return (
     <div className={styles.root}>
-      <header className={styles.topbar}>
+      <header className={styles.topbar} data-tauri-drag-region={host.overlayTitleBar ? 'deep' : undefined}>
         <div className={styles.breadcrumb}>
           {back
-            ? <button className={styles.textButton} onClick={() => requestLeave(back)}><ArrowLeft size={16} />全部 Bot</button>
+            ? <button className={styles.textButton} data-tauri-drag-region={host.overlayTitleBar ? 'false' : undefined}
+                onClick={() => requestLeave(back)}><ArrowLeft size={16} />全部 Bot</button>
             : <span>全部 Bot</span>}
           <ChevronRight size={14} aria-hidden="true" />
           <strong>{bot.name}</strong>

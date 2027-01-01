@@ -2700,7 +2700,68 @@
   font: 14px/1.5 -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Microsoft YaHei', sans-serif;
 }
 .wb30-workbench[data-chrome='desktop'] { height: 100%; min-height: 0; }
+.wb30-workbench[data-overlay-titlebar='true'] {
+  --wb30-header-inset: max(24px, calc(var(--wb30-traffic-light-left, 84px) - 64px + 12px));
+  /* The right-aligned drawer already clears 100vw - 100% of the viewport. */
+  --wb30-drawer-clearance: calc(var(--wb30-traffic-light-left, 84px) + 12px - (100vw - 100%));
+}
+.wb30-workbench[data-overlay-titlebar='true'][data-nav-collapsed='true'] .wb30-primary [data-tauri-drag-region='deep'] {
+  padding-inline-start: var(--wb30-header-inset);
+}
+.wb30-workbench[data-overlay-titlebar='true'][data-nav-collapsed='true'] .wb30-decision-return-banner {
+  margin-inline-start: var(--wb30-header-inset);
+}
+.wb30-workbench[data-overlay-titlebar='true'][data-nav-collapsed='true'] .wb30-drawer[data-overlay='true'] aside > header {
+  padding-inline-start: max(var(--pad), var(--wb30-drawer-clearance));
+}
+@media (max-width: 767px) {
+  /* WorkbenchNav switches to a dialog without changing the saved collapse state. */
+  .wb30-workbench[data-overlay-titlebar='true'] .wb30-primary [data-tauri-drag-region='deep'] {
+    padding-inline-start: var(--wb30-header-inset);
+  }
+  .wb30-workbench[data-overlay-titlebar='true'] .wb30-decision-return-banner {
+    margin-inline-start: var(--wb30-header-inset);
+  }
+  .wb30-workbench[data-overlay-titlebar='true'] .wb30-drawer[data-overlay='true'] aside > header {
+    padding-inline-start: max(var(--pad), var(--wb30-drawer-clearance));
+  }
+}
+@media (max-width: 600px) {
+  /* An expanded drawer becomes fixed at the viewport origin on resize. */
+  .wb30-workbench[data-overlay-titlebar='true'] .wb30-drawer[data-overlay='true'] aside[data-expanded='true'] > header {
+    padding-inline-start: calc(var(--wb30-traffic-light-left, 84px) + 12px);
+  }
+}
+
+/* Static palette for embedded WebViews, including the directory's generic Bot icon. */
+.wb30-workbench[data-theme='system'],
+.wb30-workbench[data-theme='light'] {
+  --wb30-bot-ink: #365bc6;
+  --wb30-bot-bg: #e5edfd;
+  --wb30-sparkles-ink: #6249b1;
+  --wb30-sparkles-bg: #eee9ff;
+  --wb30-book-ink: #3759bf;
+  --wb30-book-bg: #e6eeff;
+  --wb30-panel-ink: #20796d;
+  --wb30-panel-bg: #e1f4ed;
+  --wb30-code-ink: #a3530f;
+  --wb30-code-bg: #fff0df;
+  --wb30-megaphone-ink: #af416b;
+  --wb30-megaphone-bg: #f9e5ee;
+}
 .wb30-workbench[data-theme='dark'] {
+  --wb30-bot-ink: #adc4fa;
+  --wb30-bot-bg: #29344d;
+  --wb30-sparkles-ink: #d8c9ff;
+  --wb30-sparkles-bg: #473861;
+  --wb30-book-ink: #bfd0ff;
+  --wb30-book-bg: #334472;
+  --wb30-panel-ink: #a5e6d3;
+  --wb30-panel-bg: #234c45;
+  --wb30-code-ink: #ffd3a8;
+  --wb30-code-bg: #573e2d;
+  --wb30-megaphone-ink: #edb3cb;
+  --wb30-megaphone-bg: #42303d;
   --wb30-bg: #1b1c1f;
   --wb30-text: #f3f4fa;
   --wb30-muted: #c4c8d0;
@@ -2710,29 +2771,49 @@
   --wb30-focus: #97a7fc;
   color-scheme: dark;
 }
+@media (prefers-color-scheme: dark) {
+  .wb30-workbench[data-theme='system'] {
+    --wb30-bot-ink: #adc4fa;
+    --wb30-bot-bg: #29344d;
+    --wb30-sparkles-ink: #d8c9ff;
+    --wb30-sparkles-bg: #473861;
+    --wb30-book-ink: #bfd0ff;
+    --wb30-book-bg: #334472;
+    --wb30-panel-ink: #a5e6d3;
+    --wb30-panel-bg: #234c45;
+    --wb30-code-ink: #ffd3a8;
+    --wb30-code-bg: #573e2d;
+    --wb30-megaphone-ink: #edb3cb;
+    --wb30-megaphone-bg: #42303d;
+  }
+}
 .wb30-workbench p {
   color: inherit;
 }
 /* Normalize the four modules' Bot badges without changing their sizing or controls. */
-.wb30-workbench span:is([data-tone], [data-icon]):has(> svg.lucide-sparkles) {
-  --wb30-bot-ink: light-dark(#6249b1, #d8c9ff);
-  --wb30-bot-bg: light-dark(#eee9ff, #473861);
+.wb30-workbench span:is([data-icon='sparkles'], [data-tone]:has(> svg.lucide-sparkles)) {
+  --wb30-bot-ink: var(--wb30-sparkles-ink);
+  --wb30-bot-bg: var(--wb30-sparkles-bg);
 }
-.wb30-workbench span:is([data-tone], [data-icon]):has(> svg.lucide-book-open) {
-  --wb30-bot-ink: light-dark(#3759bf, #bfd0ff);
-  --wb30-bot-bg: light-dark(#e6eeff, #334472);
+.wb30-workbench span:is([data-icon='book'], [data-tone]:has(> svg.lucide-book-open)) {
+  --wb30-bot-ink: var(--wb30-book-ink);
+  --wb30-bot-bg: var(--wb30-book-bg);
 }
-.wb30-workbench span:is([data-tone], [data-icon]):has(> svg:is(.lucide-panel-top, .lucide-panels-top-left)) {
-  --wb30-bot-ink: light-dark(#20796d, #a5e6d3);
-  --wb30-bot-bg: light-dark(#e1f4ed, #234c45);
+.wb30-workbench span:is([data-icon='panel'], [data-tone]:has(> svg:is(.lucide-panel-top, .lucide-panels-top-left))) {
+  --wb30-bot-ink: var(--wb30-panel-ink);
+  --wb30-bot-bg: var(--wb30-panel-bg);
 }
-.wb30-workbench span:is([data-tone], [data-icon]):has(> svg.lucide-code-xml) {
-  --wb30-bot-ink: light-dark(#a3530f, #ffd3a8);
-  --wb30-bot-bg: light-dark(#fff0df, #573e2d);
+.wb30-workbench span:is([data-icon='code'], [data-tone]:has(> svg.lucide-code-xml)) {
+  --wb30-bot-ink: var(--wb30-code-ink);
+  --wb30-bot-bg: var(--wb30-code-bg);
 }
-.wb30-workbench span:is([data-tone], [data-icon]):has(> svg:is(
+.wb30-workbench span[data-icon='megaphone'] {
+  --wb30-bot-ink: var(--wb30-megaphone-ink);
+  --wb30-bot-bg: var(--wb30-megaphone-bg);
+}
+.wb30-workbench span:is([data-icon], [data-tone]:has(> svg:is(
   .lucide-sparkles, .lucide-book-open, .lucide-panel-top, .lucide-panels-top-left, .lucide-code-xml
-)) {
+))) {
   color: var(--wb30-bot-ink);
   background: var(--wb30-bot-bg);
 }

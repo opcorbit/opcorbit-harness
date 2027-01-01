@@ -2,7 +2,7 @@
 
 import {
   Activity, BookOpen, ChevronDown, ChevronRight, Columns2, Copy, Ellipsis, FileSearch, FileText,
-  GitBranch, ListChecks, PanelRight, Quote, Search, ShieldCheck, Star, Table2,
+  GitBranch, ListChecks, PanelRight, Quote, Search, ShieldCheck, Star, Table2, type LucideIcon,
 } from 'lucide-react';
 import { useId, useState, type ReactElement } from 'react';
 import {
@@ -354,12 +354,13 @@ interface PendingSuggestionPrompt {
 }
 
 export function ChatWorkspace(props: WorkspaceWithoutBranch & {
+  readonly overlayTitleBar?: boolean;
   readonly branchCallbackMode?: 'source';
   readonly onCreateBranch?: ChatBranchFromSource;
 }): ReactElement;
-export function ChatWorkspace(props: ChatWorkspaceProps): ReactElement;
-export function ChatWorkspace(props: ChatWorkspaceProps): ReactElement {
-  const { access, bot, destination, thread } = props;
+export function ChatWorkspace(props: ChatWorkspaceProps & { readonly overlayTitleBar?: boolean }): ReactElement;
+export function ChatWorkspace(props: ChatWorkspaceProps & { readonly overlayTitleBar?: boolean }): ReactElement {
+  const { access, bot, destination, thread, overlayTitleBar } = props;
   const scopeKey = chatDestinationKey(destination);
   const [pendingSuggestion, setPendingSuggestion] = useState<PendingSuggestionPrompt | null>(null);
   const activeGuard =
@@ -395,14 +396,26 @@ export function ChatWorkspace(props: ChatWorkspaceProps): ReactElement {
     trigger?.focus();
   }
 
+  // The shared message Tool does not forward DOM attributes to its button.
+  function headerTool(Icon: LucideIcon, label: string, action: ChatWorkspaceProps['onSearch']) {
+    return action && (
+      <button type="button" className={styles.tool} title={label} aria-label={label}
+        data-tauri-drag-region={overlayTitleBar ? 'false' : undefined}
+        onClick={(event) => action(destination, event.currentTarget)}>
+        <Icon size={16} aria-hidden="true" />
+      </button>
+    );
+  }
+
   return (
     <section className={styles.workspace} {...themeProps(props.theme)} aria-label="对话工作区">
-      <header className={styles.header}>
+      <header className={styles.header} data-tauri-drag-region={overlayTitleBar ? 'deep' : undefined}>
         <div className={styles.headerIdentity}>
           <h1 title={props.title}>{props.title}</h1>
           <span className={styles.separator} aria-hidden="true" />
           {props.onChooseBot ? (
             <button type="button" className={styles.picker} aria-label={`收件人 ${bot.label}`}
+              data-tauri-drag-region={overlayTitleBar ? 'false' : undefined}
               onClick={(event) => props.onChooseBot?.(destination, event.currentTarget)}>
               <BotBadge bot={bot} size="small" /><span>{bot.label}</span><ChevronDown size={12} aria-hidden="true" />
             </button>
@@ -411,11 +424,9 @@ export function ChatWorkspace(props: ChatWorkspaceProps): ReactElement {
         </div>
         <div className={styles.headerTools}>
           {props.sampleLabel && <span className={styles.sample}>{props.sampleLabel}</span>}
-          {props.onSearch && <Tool icon={Search} label="搜索对话" onClick={(trigger) => props.onSearch?.(destination, trigger)} />}
-          {props.onToggleDetails && <Tool icon={PanelRight} label="对话详情" onClick={(trigger) => props.onToggleDetails?.(destination, trigger)} />}
-          {props.onOpenConversationActions && (
-            <Tool icon={Ellipsis} label="更多对话操作" onClick={(trigger) => props.onOpenConversationActions?.(destination, trigger)} />
-          )}
+          {headerTool(Search, '搜索对话', props.onSearch)}
+          {headerTool(PanelRight, '对话详情', props.onToggleDetails)}
+          {headerTool(Ellipsis, '更多对话操作', props.onOpenConversationActions)}
         </div>
       </header>
       {props.capabilityNote && <p className={styles.boundary}>{props.capabilityNote}</p>}
