@@ -188,6 +188,10 @@ export type UnifiedWorkbenchProps = {
   platformCapabilities?: WorkbenchPlatformCapabilities & { readonly overlayTitleBar?: boolean };
   desktopChrome?: DesktopChromeConfig;
   runtimeHealth?: WorkbenchRuntimeHealth;
+  theme?: 'light' | 'dark';
+  onThemeChange?: (theme: 'light' | 'dark') => void;
+  composerBlockedReason?: string | null;
+  statusSlot?: (className: string) => ReactNode;
   onRetryRuntime?: () => void | Promise<void>;
   storyOverlaySlot?: (props: StoryOverlaySlotProps) => ReactNode;
   disableUrlSync?: boolean;
@@ -348,7 +352,7 @@ function isNetworkFailureError(err: unknown): boolean {
 }
 
 export function UnifiedWorkbench({
-  desktopChrome, platformCapabilities,
+  desktopChrome, platformCapabilities, theme: hostTheme, onThemeChange, statusSlot, composerBlockedReason,
   adapter, state, profile, readOnly: hostReadOnly, chromeVariant = 'web', runtimeHealth = 'connected', onRetryRuntime, storyOverlaySlot, disableUrlSync = false,
 }: UnifiedWorkbenchProps) {
   const isDesktop = chromeVariant === 'desktop';
@@ -552,7 +556,8 @@ export function UnifiedWorkbench({
   const [searchError, setSearchError] = useState(false);
   const [expanded, expand] = useState(true);
   const handledLegacyHash = useRef('');
-  const [dark, setDark] = useState(false);
+  const [localDark, setDark] = useState(false);
+  const dark = hostTheme ? hostTheme === 'dark' : localDark;
   const [notice, setNotice] = useState('');
   const [busy, setBusy] = useState(false);
   const [drafts, setDrafts] = useState<Array<Draft & { botId: string }>>();
@@ -700,8 +705,12 @@ export function UnifiedWorkbench({
   const saved = agenda.notes.filter((n) => n.kind === 'result');
   const readOnly = Boolean(hostReadOnly) || state.ip01?.state === 'readonly_pending_verification' || Boolean(state.lastRevocationReason);
   const runtimeWriteLocked = isDesktop && (runtimeHealth === 'disconnected' || runtimeHealth === 'reconnecting' || wb30NetworkDisconnected || !verifiedConnected);
-  const writeLocked = readOnly || runtimeWriteLocked;
+  // A temporary channel lock must not change accessBinding or the draft key.
+  const writeLocked = readOnly || runtimeWriteLocked || Boolean(composerBlockedReason);
   const canEditDraft = Boolean(!writeLocked && index && !failed && isAvailableBot(recipient, wb30Recipient));
+  useLayoutEffect(() => {
+    if (isDesktop) return adapter.subscribeDraftRevocation?.(() => setInputs({}));
+  }, [adapter, isDesktop]);
   const readyToSend = isDispatchableBot(recipient, wb30Recipient) && canEditDraft;
   const currentPolicyEpoch = state.decisions[0]?.policyEpoch ?? wb30Recipient?.policyEpoch ?? 1;
   const makeWb30OperationId = (prefix: string) =>
@@ -1105,11 +1114,11 @@ export function UnifiedWorkbench({
       };
       setStars(read('stars'));
       setLater(read('later'));
-      setDark(localStorage.getItem('orbit-theme') === 'dark');
+      if (!hostTheme) setDark(localStorage.getItem('orbit-theme') === 'dark');
     } catch {
       setNotice('浏览器偏好读取失败');
     }
-  }, [scope, index]);
+  }, [scope, index, hostTheme]);
   useEffect(() => {
     if (!notice) return;
     const timer = setTimeout(() => setNotice(''), 4800);
@@ -1373,6 +1382,7 @@ export function UnifiedWorkbench({
   }
   function theme() {
     if (writeLocked) return;
+    if (hostTheme) return onThemeChange?.(dark ? 'light' : 'dark');
     setDark(!dark);
     try {
       localStorage.setItem('orbit-theme', dark ? 'light' : 'dark');
@@ -1862,8 +1872,8 @@ export function UnifiedWorkbench({
       ? (runtimeHealth === 'reconnecting' || autoReadbackPending
           ? '正在重新连接本地运行时，恢复核验前暂停发送，草稿已保留。'
           : '本地运行时已断开，发送已暂停，草稿已保留。')
-      : readOnly ? '当前工作区为只读。' : recipient && !isAvailableBot(recipient, wb30Recipient)
-        ? '当前 Bot 不可发起工作。' : '请先选择可用的 Bot 与项目。',
+      : composerBlockedReason || (readOnly ? '当前工作区为只读。' : recipient && !isAvailableBot(recipient, wb30Recipient)
+        ? '当前 Bot 不可发起工作。' : '请先选择可用的 Bot 与项目。'),
   };
   const projection = useRef({ index, scope, adapter, readOnly, writeLocked });
   useLayoutEffect(() => {
@@ -4583,6 +4593,7 @@ export function UnifiedWorkbench({
           search: '按文字搜索当前项目。',
         }}
         suppressPartialNotices={isDesktop}
+        statusSlot={statusSlot}
         byosNoticeCapsule={isDesktop ? {
           label: '内部自用模式',
           fullNotice: IP01_INTERNAL_NOTICE,

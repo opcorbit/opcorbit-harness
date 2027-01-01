@@ -30,7 +30,12 @@ const BUILTIN_BOTS: readonly BuiltinBotTuple[] = [
 
 const BUILTIN_BY_ID = new Map(BUILTIN_BOTS.map((row) => [row[0], row]));
 const BUILTIN_BY_NAME = new Map(BUILTIN_BOTS.map((row) => [row[2], row]));
-const INTERNAL_OWNER_IDS = new Set(['wb30-preview-owner', 'operator_local']);
+// Web preview has a fixed owner. Embedded builds use the verified workspace scope.
+declare const __WB30_WEB_PREVIEW__: boolean | undefined;
+const INTERNAL_OWNER_IDS = new Set(['operator_local']);
+if (typeof __WB30_WEB_PREVIEW__ === 'undefined' || __WB30_WEB_PREVIEW__) {
+  INTERNAL_OWNER_IDS.add('wb30-preview-owner');
+}
 const KNOWN_PROJECTS: Readonly<Record<string, string>> = {
   'wb30-buycn': 'BuyCN',
   'wb30-opcorbit': 'OpcOrbit',

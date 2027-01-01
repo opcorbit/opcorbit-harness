@@ -214,8 +214,8 @@ const isClientSnapshot = () => true;
 export function WorkbenchNav({
   activeSection, selection, collapsed, theme = 'system', account, home, chat, search, projects, apps,
   unavailable, notices, byosNoticeCapsule, suppressPartialNotices = false,
-  onNavigate, onCollapsedChange, onRetry, overlayTitleBar,
-}: WorkbenchNavProps & { readonly overlayTitleBar?: boolean }) {
+  onNavigate, onCollapsedChange, onRetry, overlayTitleBar, statusSlot,
+}: WorkbenchNavProps & { readonly overlayTitleBar?: boolean; statusSlot?: (className: string) => ReactNode }) {
   const id = useId();
   const narrow = useSyncExternalStore(subscribeToNarrow, getNarrow, desktopOnServer);
   const isClient = useSyncExternalStore(subscribeNoop, isClientSnapshot, desktopOnServer);
@@ -640,7 +640,7 @@ export function WorkbenchNav({
               (account?.label ? Array.from(account.label.trim())[0] : '') ||
               <Icon icon={UserRound} size={17} />}</span>
           </IconButton>
-          {byosNoticeCapsule && (
+          {statusSlot ? statusSlot(styles.byosCapsule!) : byosNoticeCapsule && (
             <button ref={capsuleBtnRef} type="button" className={styles.byosCapsule}
               data-testid={byosNoticeCapsule.testId ?? 'byos-status-capsule'}
               aria-label={byosNoticeCapsule.label} aria-haspopup="dialog" aria-expanded={capsuleOpen}

@@ -7,11 +7,21 @@ import {
   type DesktopSpeechEvent,
 } from '../lib/tauriBridge';
 
+const workForm = '.wb30-workbench form[aria-label="消息输入"]';
+const inputSelector = `${workForm} textarea[aria-label="消息"], textarea[data-testid="composer-textarea"]`;
+const overlays = 'dialog[open], [role="dialog"][aria-modal="true"], .wb30-drawer, .wb30-legacy-panel, [data-desktop-blocking-overlay="true"]';
+function composerTarget(doc: Document) {
+  const area = doc.querySelector<HTMLTextAreaElement>(inputSelector);
+  // The legacy queued composer can hold a manual transcript while temporarily disabled.
+  return !area || area.readOnly || (area.disabled && area.closest(workForm)) || area.closest('[inert]') ||
+    doc.querySelector(overlays) ? null : area;
+}
+
 export function injectTranscriptIntoComposer(doc: Document, text: string): boolean {
-  const area = doc.querySelector<HTMLTextAreaElement>('textarea[data-testid="composer-textarea"]');
+  const area = composerTarget(doc);
   const view = doc.defaultView;
   const words = text.trim();
-  if (!view || !area || !words || area.disabled || area.readOnly || !area.isConnected) return false;
+  if (!view || !area || !words || area.disabled || !area.isConnected) return false;
   const set = Object.getOwnPropertyDescriptor(view.HTMLTextAreaElement.prototype, 'value')?.set;
   if (!set) return false;
   const next = area.value + (area.value && !/\s$/u.test(area.value) ? ' ' : '') + words;
@@ -45,11 +55,12 @@ export function SpeechDictationBridge({
 
 function DictationPanel({ sessionViewGenerationRef }: { sessionViewGenerationRef: RefObject<number> }) {
   const [phase, setPhase] = useState<Phase>('checking');
+  const [obscured, setObscured] = useState(false);
   const [preview, setPreview] = useState('');
   const [hint, setHint] = useState('');
   const [draft, setDraft] = useState('');
   const nativePending = useRef(false);
-  const controls = useRef<{ toggle: () => void; append: (text: string) => void } | null>(null);
+  const controls = useRef<{ toggle: () => void; interrupt: () => void; append: (text: string) => void } | null>(null);
   const bar = useRef<HTMLElement>(null);
 
   // The composer mounts asynchronously and grows with queued turns and attachments.
@@ -59,14 +70,17 @@ function DictationPanel({ sessionViewGenerationRef }: { sessionViewGenerationRef
     if (!panel || !workspace) return;
     let composer: Element | null = null;
     const position = () => {
-      const bottom = workspace.getBoundingClientRect().bottom;
+      const { bottom, right } = workspace.getBoundingClientRect();
       const edge = composer?.getBoundingClientRect();
+      panel.style.right = `${edge ? Math.max(16, right - edge.right) : 16}px`;
       const clearance = edge?.height ? bottom - edge.top + 10 : 16;
       panel.style.bottom = `${Math.max(16, Math.min(clearance, workspace.clientHeight - panel.offsetHeight))}px`;
     };
     const resize = new ResizeObserver(position);
     const attach = () => {
-      const next = workspace.querySelector('[data-testid="queued-composer"]');
+      const next = workspace.querySelector(`${workForm}, [data-testid="queued-composer"]`);
+      setObscured(!composerTarget(document));
+      controls.current?.interrupt();
       if (composer === next) return;
       if (composer) resize.unobserve(composer);
       composer = next;
@@ -74,7 +88,7 @@ function DictationPanel({ sessionViewGenerationRef }: { sessionViewGenerationRef
       position();
     };
     const mounts = new MutationObserver(attach);
-    mounts.observe(workspace, { subtree: true, childList: true });
+    mounts.observe(document.body, { subtree: true, childList: true, attributes: true, attributeFilter: ['inert', 'open', 'aria-modal', 'readonly', 'disabled', 'data-desktop-blocking-overlay', 'class'] });
     resize.observe(workspace);
     resize.observe(panel);
     attach();
@@ -86,6 +100,7 @@ function DictationPanel({ sessionViewGenerationRef }: { sessionViewGenerationRef
     let disposed = false;
     let unlisten: (() => void) | undefined;
     let active: number | null = null;
+    let target: Element | null = null;
     let starting = false;
     let stopping = false;
     // The native recognition callback may beat the invoke receipt.
@@ -119,7 +134,17 @@ function DictationPanel({ sessionViewGenerationRef }: { sessionViewGenerationRef
         return;
       }
       idle(event.hint);
-      if (event.kind === 'final') append(event.text);
+      if (event.kind === 'final' && target) {
+        if (target === composerTarget(document)) append(event.text);
+        else setDraft(event.text);
+      }
+    }
+
+    function interrupt() {
+      if (!target || target === composerTarget(document)) return;
+      target = null;
+      if (starting) void desktopSpeechAction({ action: 'stop' });
+      else if (active !== null && !stopping) void toggle();
     }
 
     async function toggle() {
@@ -140,18 +165,21 @@ function DictationPanel({ sessionViewGenerationRef }: { sessionViewGenerationRef
         idle(status?.state === 'degraded' ? status.hint : '听写已中断，可继续打字。');
         return;
       }
+      target = composerTarget(document);
+      if (!target) return;
       starting = true;
       early = undefined;
       setPhase('starting');
       nativePending.current = true;
       const status = await desktopSpeechAction({ action: 'start', user_initiated: true });
-      if (!current()) {
+      starting = false;
+      if (!current() || !target || target !== composerTarget(document)) {
         if (status.state === 'listening' || status.state === 'requesting_permission') {
           await stopIfStillActive(status.session_id);
         }
+        if (current()) idle();
         return;
       }
-      starting = false;
       if (status.state === 'listening' || status.state === 'requesting_permission') {
         active = status.session_id;
         setPhase('listening');
@@ -179,7 +207,7 @@ function DictationPanel({ sessionViewGenerationRef }: { sessionViewGenerationRef
       if (!current()) return off();
       unlisten = off;
       idle(status.state === 'degraded' ? status.hint : '');
-      controls.current = { toggle, append };
+      controls.current = { toggle, append, interrupt };
     }
 
     if (isTauriRuntime()) {
@@ -208,7 +236,7 @@ function DictationPanel({ sessionViewGenerationRef }: { sessionViewGenerationRef
   const label = listening ? '停止听写' : phase === 'starting' ? '正在准备' : phase === 'stopping' ? '正在停止' : '听写';
   return (
     <aside ref={bar} aria-label="本机听写" data-testid="speech-dictation"
-      style={{ position: 'absolute', right: 16, bottom: 16, zIndex: 35, display: 'flex',
+      style={{ position: 'absolute', right: 16, bottom: 16, zIndex: 35, display: 'flex', visibility: obscured ? 'hidden' : 'visible',
         flexDirection: 'column', alignItems: 'flex-end', gap: 6, maxWidth: 'min(340px, 90%)' }}>
       {(draft || preview || hint || listening) && (
         <div role="status" style={{ background: 'var(--bg)', color: 'var(--sub)', padding: '9px 12px',
