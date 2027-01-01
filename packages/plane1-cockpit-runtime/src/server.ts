@@ -48,8 +48,12 @@ import {
   SerialBucketMutex,
   SessionFenceRegistry,
   type CliCommandRunner,
+  type DispatchGuardDecision,
+  type QuotaBucketStatusSnapshot,
+  type QuotaCollectionResult,
   type QuotaCollector,
   type QuotaProviderFamily,
+  type QuotaSourceCli,
   type QuotaTrafficLightSnapshot,
 } from '../../plane1-runtime-guard/src/index.ts';
 import {
@@ -181,6 +185,9 @@ const HOST_ENTRY_PATH = path.resolve(__dirname, 'host-entry.tsx');
 const DEFAULT_MAX_BODY_BYTES = 1_048_576;
 const DEFAULT_MAX_USED_RUN_IDS = 10_000;
 const DEFAULT_USED_RUN_ID_TTL_MS = 24 * 60 * 60 * 1_000;
+const DEFAULT_QUOTA_COLLECTOR_TIMEOUT_MS = 10_000;
+const DEFAULT_QUOTA_REFRESH_INTERVAL_MS = 60_000;
+const DEFAULT_QUOTA_STOP_SETTLE_MS = 80;
 const RUN_ID_PATTERN = /^[A-Za-z0-9._:-]{3,128}$/;
 const VALID_BYOS_DRIVER_IDS: ReadonlySet<string> = new Set<ByosDriverId>([
   'agy',
@@ -285,6 +292,14 @@ export interface Plane1RuntimeServerAddress {
   readonly url: string;
 }
 
+export interface Plane1QuotaRefreshStatus {
+  state: 'idle' | 'refreshing' | 'ready' | 'degraded';
+  refreshing: boolean;
+  stale: boolean;
+  lastCompletedAt: string | null;
+  collectorErrors: Partial<Record<QuotaSourceCli, string>>;
+}
+
 export interface Plane1RuntimeServerOptions {
   readonly ip01?: Ip01PreviewOptions;
   /**
@@ -347,6 +362,9 @@ export interface Plane1RuntimeServerOptions {
   readonly quotaCollectors?: readonly QuotaCollector[];
   /** Optional CLI command runner for default quota collectors. */
   readonly quotaCliRunner?: CliCommandRunner;
+  readonly quotaCollectorTimeoutMs?: number;
+  readonly quotaRefreshIntervalMs?: number;
+  readonly failClosedOnMissingTelemetry?: boolean;
   /** Optional custom BYOS driver options (e.g. custom binary paths for real subprocess E2E). */
   readonly byosDrivers?: {
     readonly agy?: Partial<AgyDriverOptions>;
@@ -620,6 +638,19 @@ export class Plane1RuntimeServer {
   private readonly onParentDead: (() => void) | null;
   private parentWatchdogTimer: ReturnType<typeof setInterval> | null = null;
   private parentShutdownTriggered = false;
+  private readonly quotaCollectors: readonly QuotaCollector[];
+  private readonly quotaCollectorTimeoutMs: number;
+  private readonly quotaRefreshIntervalMs: number;
+  private readonly failClosedOnMissingTelemetry: boolean | undefined;
+  private readonly inFlightCollectorBySource = new Map<QuotaSourceCli, Promise<void>>();
+  private readonly latestCollectorState = new Map<
+    QuotaSourceCli,
+    { status: QuotaCollectionResult['status']; error: string | null; collectedAt: string }
+  >();
+  private quotaRefreshTimer: NodeJS.Timeout | null = null;
+  private quotaRefreshAbortController: AbortController | null = null;
+  private lastQuotaRefreshCompletedAt: string | null = null;
+  private stopped = false;
   private readonly startedAtMs = Date.now();
   private readonly serveHostApp: boolean;
   private readonly extraAllowedOrigins: Set<string>;
@@ -720,20 +751,24 @@ export class Plane1RuntimeServer {
     // 1. Runtime Guard: QuotaVelocityGuard + SerialBucketMutex + SessionFenceRegistry
     this.serialMutex = new SerialBucketMutex();
     this.sessionFenceRegistry = new SessionFenceRegistry();
-    const collectors: readonly QuotaCollector[] = options.ip01 ? [] : options.quotaCollectors ?? [
-      new AgyCliQuotaCollector({
-        runner: options.quotaCliRunner,
-        timeoutMs: 1_500,
-      }),
-      new CodexCliQuotaCollector({
-        runner: options.quotaCliRunner,
-        timeoutMs: 1_500,
-      }),
-      new GrokCliQuotaCollector({
-        runner: options.quotaCliRunner,
-        timeoutMs: 1_500,
-      }),
-    ];
+    this.quotaCollectorTimeoutMs =
+      typeof options.quotaCollectorTimeoutMs === 'number' && Number.isFinite(options.quotaCollectorTimeoutMs) && options.quotaCollectorTimeoutMs > 0
+        ? Math.floor(options.quotaCollectorTimeoutMs)
+        : DEFAULT_QUOTA_COLLECTOR_TIMEOUT_MS;
+    this.quotaRefreshIntervalMs =
+      typeof options.quotaRefreshIntervalMs === 'number' && Number.isFinite(options.quotaRefreshIntervalMs)
+        ? Math.floor(options.quotaRefreshIntervalMs)
+        : DEFAULT_QUOTA_REFRESH_INTERVAL_MS;
+    this.failClosedOnMissingTelemetry = options.failClosedOnMissingTelemetry;
+    const collectorCfg = { runner: options.quotaCliRunner, timeoutMs: this.quotaCollectorTimeoutMs };
+    const collectors: readonly QuotaCollector[] = options.ip01
+      ? []
+      : options.quotaCollectors ?? [
+          new AgyCliQuotaCollector(collectorCfg),
+          new CodexCliQuotaCollector(collectorCfg),
+          new GrokCliQuotaCollector(collectorCfg),
+        ];
+    this.quotaCollectors = collectors;
     this.quotaGuard = new QuotaVelocityGuard({
       collectors,
       serialMutex: this.serialMutex,
@@ -1231,11 +1266,11 @@ export class Plane1RuntimeServer {
       return this.boundAddress;
     }
 
+    this.stopped = false;
     if (!this.ip01) await this.loadLegacyLeaseCoordinator();
 
-    // Perform an initial non-throwing quota collection so /api/plane1/quota has live data immediately
+    // Non-IP01 initial quota refresh runs asynchronously after listen so start() never stalls
     if (this.ip01) this.ip01.host.recordStartupRefreshSuppressed();
-    else await this.quotaGuard.refresh().catch(() => {});
 
     let startupVerified = verifyStartup === undefined;
     const srv = createServer((req, res) => {
@@ -1290,8 +1325,146 @@ export class Plane1RuntimeServer {
       url: `http://${this.host}:${addr.port}`,
     };
     if (!verifyStartup && this.ip01?.host.status().state === 'ready') this.ip01.formal.start();
+    if (!this.ip01 && this.quotaCollectors.length > 0) {
+      this.quotaRefreshAbortController = new AbortController();
+      void this.triggerQuotaRefresh();
+      this.startQuotaRefreshTimer();
+    }
     this.startParentWatchdog();
     return this.boundAddress;
+  }
+
+  private startQuotaRefreshTimer(): void {
+    if (this.ip01 || this.quotaCollectors.length === 0 || this.quotaRefreshIntervalMs <= 0 || this.quotaRefreshTimer) return;
+    this.quotaRefreshTimer = setInterval(() => {
+      if (!this.stopped) void this.triggerQuotaRefresh();
+    }, this.quotaRefreshIntervalMs);
+    this.quotaRefreshTimer.unref();
+  }
+
+  private triggerQuotaRefresh(sources?: readonly QuotaSourceCli[]): Promise<void> {
+    if (this.stopped || this.ip01 || this.quotaCollectors.length === 0) return Promise.resolve();
+    const targets = sources ? this.quotaCollectors.filter((c) => sources.includes(c.sourceCli)) : this.quotaCollectors;
+    if (targets.length === 0) return Promise.resolve();
+    if (!this.quotaRefreshAbortController || this.quotaRefreshAbortController.signal.aborted) {
+      this.quotaRefreshAbortController = new AbortController();
+    }
+    const abortSignal = this.quotaRefreshAbortController.signal;
+    const tasks: Promise<void>[] = [];
+    for (const collector of targets) {
+      const sourceCli = collector.sourceCli;
+      const existing = this.inFlightCollectorBySource.get(sourceCli);
+      if (existing) { tasks.push(existing); continue; }
+      let task!: Promise<void>;
+      task = (async () => {
+        const startedAt = Date.now();
+        let result: QuotaCollectionResult;
+        try {
+          result = await collector.collect({ timeoutMs: this.quotaCollectorTimeoutMs, signal: abortSignal });
+        } catch (err) {
+          result = {
+            sourceCli, collectedAt: new Date().toISOString(), status: 'degraded', buckets: [],
+            latencyMs: Math.max(0, Date.now() - startedAt),
+            degradedReason: err instanceof Error ? err.message : String(err),
+          };
+        }
+        if (this.stopped || abortSignal.aborted) return;
+        this.quotaGuard.ingestCollectionResult(result);
+        this.latestCollectorState.set(sourceCli, {
+          status: result.status,
+          error: result.status === 'ok' ? null : (result.degradedReason ?? `collector_${result.status}`),
+          collectedAt: result.collectedAt || new Date().toISOString(),
+        });
+        this.lastQuotaRefreshCompletedAt = new Date().toISOString();
+      })().finally(() => {
+        if (this.inFlightCollectorBySource.get(sourceCli) === task) this.inFlightCollectorBySource.delete(sourceCli);
+      });
+      this.inFlightCollectorBySource.set(sourceCli, task);
+      tasks.push(task);
+    }
+    return Promise.all(tasks).then(() => undefined);
+  }
+
+  private getLatestCollectorHealth(sourceCli: QuotaSourceCli, snapshot: QuotaTrafficLightSnapshot) {
+    const latest = this.latestCollectorState.get(sourceCli);
+    if (latest) return latest;
+    const snap = snapshot.collectors.find((c) => c.sourceCli === sourceCli);
+    return snap
+      ? { status: snap.status, error: snap.status === 'ok' ? null : (snap.degradedReason ?? `collector_${snap.status}`), collectedAt: snap.collectedAt }
+      : null;
+  }
+
+  private isQuotaCacheExpired(): boolean {
+    if (this.ip01 || this.quotaCollectors.length === 0) return false;
+    const ttl = this.quotaRefreshIntervalMs > 0 ? this.quotaRefreshIntervalMs : DEFAULT_QUOTA_REFRESH_INTERVAL_MS;
+    const lastMs = this.lastQuotaRefreshCompletedAt ? Date.parse(this.lastQuotaRefreshCompletedAt) : Number.NaN;
+    return Number.isNaN(lastMs) || Date.now() - lastMs >= ttl;
+  }
+
+  private buildQuotaRefreshStatus(snapshot: QuotaTrafficLightSnapshot): Plane1QuotaRefreshStatus {
+    const refreshing = this.inFlightCollectorBySource.size > 0;
+    const sources = new Set<QuotaSourceCli>([
+      ...this.quotaCollectors.map((c) => c.sourceCli),
+      ...this.latestCollectorState.keys(),
+      ...snapshot.collectors.map((c) => c.sourceCli),
+    ]);
+    const collectorErrors: Partial<Record<QuotaSourceCli, string>> = {};
+    let hasError = false;
+    for (const sourceCli of sources) {
+      const health = this.getLatestCollectorHealth(sourceCli, snapshot);
+      if (health && health.status !== 'ok') {
+        hasError = true;
+        collectorErrors[sourceCli] = health.error ?? `collector_${health.status}`;
+      }
+    }
+    const state: Plane1QuotaRefreshStatus['state'] = refreshing
+      ? 'refreshing'
+      : hasError ? 'degraded'
+        : this.lastQuotaRefreshCompletedAt !== null || snapshot.buckets.length > 0 ? 'ready' : 'idle';
+    return { state, refreshing, stale: hasError || this.isQuotaCacheExpired(), lastCompletedAt: this.lastQuotaRefreshCompletedAt, collectorErrors };
+  }
+
+  private shouldFailClosedForSource(sourceCli: QuotaSourceCli): boolean {
+    if (this.ip01 || !this.quotaCollectors.some((c) => c.sourceCli === sourceCli)) return false;
+    if (this.failClosedOnMissingTelemetry !== undefined) return this.failClosedOnMissingTelemetry;
+    return sourceCli === 'agy' || sourceCli === 'grok';
+  }
+
+  private isResponseDisconnected(res: ServerResponse): boolean {
+    return res.destroyed || res.writableEnded || Boolean(res.socket?.destroyed);
+  }
+
+  private async waitForQuotaWithCancel(
+    promise: Promise<void>,
+    res: ServerResponse,
+  ): Promise<'completed' | 'disconnected' | 'stopped'> {
+    if (this.stopped) return 'stopped';
+    if (this.isResponseDisconnected(res)) return 'disconnected';
+    const abortSignal = this.quotaRefreshAbortController?.signal;
+    if (abortSignal?.aborted) return 'stopped';
+    let settled = false;
+    let onResClose: (() => void) | null = null;
+    let onAbort: (() => void) | null = null;
+    try {
+      return await new Promise<'completed' | 'disconnected' | 'stopped'>((resolve) => {
+        const finish = (outcome: 'completed' | 'disconnected' | 'stopped') => {
+          if (!settled) { settled = true; resolve(outcome); }
+        };
+        onResClose = () => { if (!res.writableEnded) finish('disconnected'); };
+        res.once('close', onResClose);
+        if (abortSignal) {
+          onAbort = () => finish('stopped');
+          abortSignal.addEventListener('abort', onAbort, { once: true });
+        }
+        void promise.then(
+          () => finish(this.stopped || abortSignal?.aborted ? 'stopped' : this.isResponseDisconnected(res) ? 'disconnected' : 'completed'),
+          () => finish(this.stopped ? 'stopped' : 'completed'),
+        );
+      });
+    } finally {
+      if (onResClose) res.off('close', onResClose);
+      if (abortSignal && onAbort) abortSignal.removeEventListener('abort', onAbort);
+    }
   }
 
   private startParentWatchdog(): void {
@@ -1336,7 +1509,18 @@ export class Plane1RuntimeServer {
   }
 
   async stop(): Promise<void> {
+    this.stopped = true;
     this.stopParentWatchdog();
+    if (this.quotaRefreshTimer) { clearInterval(this.quotaRefreshTimer); this.quotaRefreshTimer = null; }
+    this.quotaRefreshAbortController?.abort('server_shutdown');
+    this.quotaRefreshAbortController = null;
+    if (this.inFlightCollectorBySource.size > 0) {
+      let settleTimer: NodeJS.Timeout | null = null;
+      const settle = new Promise<void>((r) => { settleTimer = setTimeout(r, DEFAULT_QUOTA_STOP_SETTLE_MS); settleTimer.unref(); });
+      await Promise.race([Promise.allSettled(this.inFlightCollectorBySource.values()).then(() => undefined), settle]).catch(() => {});
+      if (settleTimer) clearTimeout(settleTimer);
+      this.inFlightCollectorBySource.clear();
+    }
     await this.ip01?.formal.stop();
     // Abort any active turns & terminate managed child process groups
     for (const active of this.activeRunAbortControllers.values()) {
@@ -2368,55 +2552,57 @@ export class Plane1RuntimeServer {
     this.sendJson(res, 200, payload);
   }
 
-  private mapQuotaSnapshotToUiBuckets(
-    snapshot: QuotaTrafficLightSnapshot,
-  ): QuotaBucketItem[] {
+  private mapQuotaSnapshotToUiBuckets(snapshot: QuotaTrafficLightSnapshot): QuotaBucketItem[] {
     const serialState = this.serialMutex.getState('3p');
-    const findBucket = (family: QuotaProviderFamily) =>
-      snapshot.buckets.find((b) => b.providerFamily === family);
-
-    const agyGoogle = findBucket('gemini');
-    const agy3p = findBucket('3p');
-    const codex = findBucket('codex');
-    const grok = findBucket('grok');
+    const rank = (light: QuotaBucketStatusSnapshot['light']) => (light === 'red' ? 3 : light === 'yellow' ? 2 : 1);
+    const findWorstBucket = (family: QuotaProviderFamily): QuotaBucketStatusSnapshot | undefined =>
+      snapshot.buckets.reduce<QuotaBucketStatusSnapshot | undefined>((worst, b) => {
+        if (b.providerFamily !== family) return worst;
+        if (!worst) return b;
+        const d = rank(b.light) - rank(worst.light);
+        return d > 0 || (d === 0 && b.usedPercent > worst.usedPercent) ? b : worst;
+      }, undefined);
 
     const mapOne = (
       channel: QuotaBucketItem['channel'],
       label: string,
-      source: ReturnType<typeof findBucket>,
+      expectedSourceCli: QuotaSourceCli,
+      source: QuotaBucketStatusSnapshot | undefined,
       extra?: Partial<QuotaBucketItem>,
     ): QuotaBucketItem => {
+      const health = this.getLatestCollectorHealth(source?.sourceCli ?? expectedSourceCli, snapshot);
       if (!source) {
-        return {
-          channel,
-          label,
-          usedPercent: 0,
-          velocityExcessPp: 0,
-          status: 'amber',
-          detail: '等待 CLI 原生配额遥测采集',
-          ...extra,
-        };
+        const detail = health && health.status !== 'ok'
+          ? `stale · ${health.status}: ${health.error ?? 'telemetry unavailable'}`
+          : '等待 CLI 原生配额遥测采集';
+        return { channel, label, usedPercent: 0, velocityExcessPp: 0, status: 'amber', detail, ...extra };
+      }
+      let status = mapTrafficLightToUi(source.light);
+      let detail = `${source.sourceCli} (${source.window})`;
+      if (health && health.status !== 'ok') {
+        if (status === 'green') status = 'amber';
+        detail = `${detail} · stale · ${health.status}: ${health.error ?? `collector_${health.status}`}`;
       }
       return {
         channel,
         label,
         usedPercent: source.usedPercent,
         velocityExcessPp: source.velocityExcessPp,
-        status: mapTrafficLightToUi(source.light),
+        status,
         resetHint: source.resetAt ?? undefined,
-        detail: `${source.sourceCli} (${source.window})`,
+        detail,
         ...extra,
       };
     };
 
     return [
-      mapOne('agy_gemini', 'agy Gemini', agyGoogle),
-      mapOne('agy_3p_serial', 'agy 3p (串行)', agy3p, {
+      mapOne('agy_gemini', 'agy Gemini', 'agy', findWorstBucket('gemini')),
+      mapOne('agy_3p_serial', 'agy 3p (串行)', 'agy', findWorstBucket('3p'), {
         serialSlotBusy: serialState.locked,
         serialSlotHolder: serialState.holderId,
       }),
-      mapOne('codex', 'Codex', codex),
-      mapOne('grok', 'Grok 4.7', grok),
+      mapOne('codex', 'Codex', 'codex', findWorstBucket('codex')),
+      mapOne('grok', 'Grok 4.7', 'grok', findWorstBucket('grok')),
     ];
   }
 
@@ -2438,10 +2624,7 @@ export class Plane1RuntimeServer {
     };
   }
 
-  private async handleGetQuota(
-    parsedUrl: URL,
-    res: ServerResponse,
-  ): Promise<void> {
+  private async handleGetQuota(parsedUrl: URL, res: ServerResponse): Promise<void> {
     let attemptId: string | undefined;
     if (parsedUrl.searchParams.get('refresh') === '1') {
       if (this.ip01) {
@@ -2453,18 +2636,28 @@ export class Plane1RuntimeServer {
           return;
         }
       } else {
-        await this.quotaGuard.refresh().catch(() => {});
+        const refreshPromise = this.triggerQuotaRefresh();
+        if (parsedUrl.searchParams.get('async') !== '1') {
+          await this.waitForQuotaWithCancel(refreshPromise, res);
+          if (this.isResponseDisconnected(res)) return;
+          if (this.stopped) {
+            this.sendJson(res, 503, { ok: false, code: 'ERR_SERVER_STOPPING', message: 'Plane 1 runtime server is stopping.' });
+            return;
+          }
+        }
       }
+    } else if (this.isQuotaCacheExpired()) {
+      void this.triggerQuotaRefresh();
     }
     const snapshot = this.quotaGuard.getTrafficLightSnapshot();
-    const serialBucket = this.serialMutex.getState('3p');
-    const payload: Plane1QuotaResponse & { attemptId?: string } = {
+    const payload: Plane1QuotaResponse & { attemptId?: string; quotaRefresh?: Plane1QuotaRefreshStatus } = {
       ok: true,
       attemptId,
       snapshot,
-      serialBucket,
+      serialBucket: this.serialMutex.getState('3p'),
       buckets: this.ip01 ? [] : this.mapQuotaSnapshotToUiBuckets(snapshot),
       singleActiveOwnership: this.getSingleActiveOwnership(),
+      quotaRefresh: this.buildQuotaRefreshStatus(snapshot),
     };
     this.sendJson(res, 200, payload);
   }
@@ -2759,10 +2952,55 @@ export class Plane1RuntimeServer {
     } else {
       runId = `run_${crypto.randomUUID()}`;
     }
-    this.recordUsedRunId(runId);
 
     const sessionId = body.sessionId ?? `sess_${body.botId}_primary`;
+    const sourceCli: QuotaSourceCli = driverId;
     const providerFamily = resolveProviderFamily(driverId, body.model);
+    const hasFamilyBucket = () =>
+      this.quotaGuard.getTrafficLightSnapshot().buckets.some((b) => b.providerFamily === providerFamily);
+
+    // Wait for single-source initial quota ONLY when target family has 0 cached buckets
+    let waitOutcome: 'completed' | 'disconnected' | 'stopped' = 'completed';
+    if (this.quotaCollectors.some((c) => c.sourceCli === sourceCli) && !hasFamilyBucket()) {
+      let inFlight = this.inFlightCollectorBySource.get(sourceCli);
+      if (!inFlight && !this.latestCollectorState.has(sourceCli)) {
+        void this.triggerQuotaRefresh([sourceCli]);
+        inFlight = this.inFlightCollectorBySource.get(sourceCli);
+      }
+      if (inFlight) waitOutcome = await this.waitForQuotaWithCancel(inFlight, res);
+    }
+
+    // R2-N-01: Synchronous re-checks after await using res/socket state (never req.destroyed)
+    if (waitOutcome === 'disconnected' || this.isResponseDisconnected(res)) return;
+    if (waitOutcome === 'stopped' || this.stopped) {
+      this.sendJson(res, 503, { ok: false, code: 'ERR_SERVER_STOPPING', message: 'Plane 1 runtime server is stopping.' });
+      return;
+    }
+    if (this.executionMode !== 'byos_internal_self_use') {
+      this.sendJson(res, 409, {
+        ok: false, code: 'ERR_FORMAL_EXECUTOR_UNAVAILABLE', executionMode: this.executionMode,
+        message: `Execution mode "${this.executionMode}" cannot dispatch via local BYOS subscription drivers; configure and enable a formal ${this.executionMode} executor first.`,
+      });
+      return;
+    }
+    if (this.activeRunAbortControllers.has(runId) || this.hasUsedRunId(runId)) {
+      this.sendJson(res, 409, { ok: false, code: 'ERR_RUN_ID_CONFLICT', message: `runId "${runId}" is already active or previously used.` });
+      return;
+    }
+    if (this.shouldFailClosedForSource(sourceCli) && !hasFamilyBucket()) {
+      const snapshot = this.quotaGuard.getTrafficLightSnapshot();
+      const health = this.getLatestCollectorHealth(sourceCli, snapshot);
+      const humanReason = `${sourceCli} (${providerFamily}) 缺少实时配额遥测${health?.error ? `（${health.status}: ${health.error}）` : ''}，按 fail-closed 策略拦截派单（严禁静默降档）。`;
+      const decision: DispatchGuardDecision = {
+        allowed: false, decision: 'block_no_bucket_telemetry', providerFamily,
+        evaluatedBuckets: [], breachedBuckets: [], humanReason,
+        silentDowngradePermitted: false, overflowSuggestion: null, trafficLight: snapshot,
+      };
+      this.sendJson(res, 429, { ok: false, code: 'ERR_QUOTA_BLOCKED', decision, message: humanReason });
+      return;
+    }
+
+    this.recordUsedRunId(runId);
 
     // Resolve cwd from active worktree or dataDir
     let cwd = this.dataDir;
