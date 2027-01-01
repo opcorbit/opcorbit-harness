@@ -646,4 +646,76 @@ describe('real Git worktree isolation and recovery', () => {
     expect(await gitWorktreePaths()).toEqual([repo.rootPath, realTarget].sort());
     expect(await repository.listWorktreesByRepo(repo.id)).toEqual([recreated]);
   });
+
+  it.each(['worktree list', 'status'] as const)(
+    'serializes cross-directory branch creation behind removal paused at git %s',
+    async (stage) => {
+      const slotA = await create({ branchName: 'review/one', worktreeName: 'slot-a' });
+      const slotBPath = path.join(worktreeRoot, 'slot-b');
+      const stageReady = signal();
+      const stageRelease = signal();
+      let pausedOnce = false;
+      let stageReleased = false;
+      let createEnteredGitWhilePaused = false;
+
+      beforeGit = async (args) => {
+        const matchesStage =
+          stage === 'worktree list'
+            ? args.includes('worktree') && args.includes('list')
+            : args.includes('status');
+        if (!pausedOnce && matchesStage) {
+          pausedOnce = true;
+          stageReady.resolve();
+          await stageRelease.promise;
+          return;
+        }
+        if (
+          !stageReleased &&
+          (args.includes('show-ref') || (args.includes('worktree') && args.includes('add')))
+        ) {
+          createEnteredGitWhilePaused = true;
+        }
+      };
+
+      const removal = manager.removeWorktree({
+        worktreePath: slotA.worktreePath,
+        deleteBranch: false,
+      });
+      let recreation: ReturnType<typeof create>;
+      try {
+        await Promise.race([
+          stageReady.promise,
+          removal.then(() => {
+            throw new Error(`Removal did not reach git ${stage} boundary`);
+          }),
+        ]);
+        recreation = create({ branchName: 'review/one', worktreeName: 'slot-b' });
+        for (let i = 0; i < 8; i += 1) {
+          await fs.realpath(worktreeRoot);
+        }
+      } finally {
+        stageReleased = true;
+        stageRelease.resolve();
+      }
+
+      const [removed, recreated] = await Promise.all([removal, recreation]);
+      expect(createEnteredGitWhilePaused).toBe(false);
+      expect(removed).toMatchObject({
+        worktreePath: slotA.worktreePath,
+        removed: true,
+        branchDeleted: false,
+      });
+      expect(recreated).toMatchObject({
+        worktreePath: slotBPath,
+        branchName: 'review/one',
+        status: 'active',
+        headSha: slotA.headSha,
+      });
+      expect(await repository.getWorktreeById(slotA.id)).toMatchObject({ status: 'removed' });
+      expect(await repository.listWorktreesByRepo(repo.id)).toEqual([recreated]);
+      expect(await gitWorktreePaths()).toEqual([repo.rootPath, slotBPath].sort());
+      expect(await branches()).toEqual(['refs/heads/main', 'refs/heads/review/one']);
+      expect(await git(slotBPath, 'branch', '--show-current')).toBe('review/one\n');
+    },
+  );
 });
