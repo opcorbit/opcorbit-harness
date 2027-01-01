@@ -34,7 +34,16 @@ export interface BoundaryStructuralViolation {
   formatted: string;
 }
 
+const unresolvedModuleLoadRule: ForbiddenImportRule = {
+  id: 'R4-01-UNRESOLVED-MODULE-LOAD',
+  category: 'plane1_package',
+  description: 'Module loaders within this boundary must have statically identifiable targets.',
+  specifierPatterns: [/^__UNRESOLVED_MODULE_LOAD__$/],
+  resolvedPathPatterns: [],
+};
+
 export const DEFAULT_FORBIDDEN_RULES: readonly ForbiddenImportRule[] = [
+  unresolvedModuleLoadRule,
   {
     id: 'R4-01-PLANE1-PKG',
     category: 'plane1_package',
@@ -111,6 +120,7 @@ export const DEFAULT_FORBIDDEN_RULES: readonly ForbiddenImportRule[] = [
  * such as `./features/list` that resolve inside `packages/plane1-*`.
  */
 export const PLANE1_REVERSE_IMPORT_RULES: readonly ForbiddenImportRule[] = [
+  unresolvedModuleLoadRule,
   {
     id: 'R4-01-DIR2-PLANE1-NO-APP-FEATURES-APPS',
     category: 'plane1_reverse_import',
@@ -135,6 +145,7 @@ export const PLANE1_REVERSE_IMPORT_RULES: readonly ForbiddenImportRule[] = [
  * are explicitly tracked as exact `{ file, specifier, ruleId }` audit tuples below.
  */
 export const NON_DESKTOP_BOUNDARY_RULES: readonly ForbiddenImportRule[] = [
+  unresolvedModuleLoadRule,
   {
     id: 'R4-01-DIR3-NO-TAURI-OR-DESKTOP',
     category: 'desktop_boundary',

@@ -1,7 +1,13 @@
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import ts from 'typescript';
-import { extractModuleSpecifiers, type ExtractedImportKind } from './ast-scanner.js';
+import {
+  extractModuleSpecifiers,
+  UNRESOLVED_MODULE_LOAD_SENTINEL,
+  type ExtractedImportKind,
+  type ExtractedSpecifier,
+} from './ast-scanner.js';
 import {
   DEFAULT_FORBIDDEN_RULES,
   matchForbiddenRule,
@@ -81,6 +87,9 @@ const RESOLVE_CANDIDATE_SUFFIXES = [
   '.tsx',
   '.mts',
   '.cts',
+  '.d.ts',
+  '.d.mts',
+  '.d.cts',
   '.js',
   '.jsx',
   '.mjs',
@@ -88,10 +97,55 @@ const RESOLVE_CANDIDATE_SUFFIXES = [
   '/index.ts',
   '/index.tsx',
   '/index.mts',
+  '/index.cts',
+  '/index.d.ts',
+  '/index.d.mts',
+  '/index.d.cts',
   '/index.js',
   '/index.jsx',
   '/index.mjs',
 ];
+
+// Reviewed Direction 2/3 targets from the unchanged 4455ce24 sources. The source
+// digest and call position prevent a new or changed loader from inheriting a review.
+// The empty target list is reserved for the MIP CLI's operator-supplied config module.
+const auditedDynamicLoads = new Map<string, {
+  digest: string;
+  targets: Readonly<Record<string, readonly string[]>>;
+}>([
+  ['packages/plane1-multi-issue-pipeline/src/cli/mip-cli.ts', {
+    digest: '176d264dfd67c7f945d80f1e2b18968c3ac8182f3fbff385e005b78a68a4bc9b',
+    targets: { '90:26': ['../default-runtime.js', '../pipeline-service.js'], '115:72': [] },
+  }],
+  ['scripts/generate-design-tokens.mjs', {
+    digest: 'e00e09f4b73f8b26049c95e0e92738b1e13cf32db986d1fbfed2a88c2ba47095',
+    targets: { '84:28': ['../contracts/design-tokens.ts'] },
+  }],
+  ['tests/faults/sw-negatives.test.ts', {
+    digest: 'df6f987423abd4d27fcd9602410f6afd4226b0cdf4c5cdfd0cf97a4e7d96909d',
+    targets: { '370:35': ['../../src/commands/index.ts', '../../src/dispatch/index.ts', '../../src/ai/metering/index.ts'] },
+  }],
+  ['tests/isolation/cross-opportunity.test.ts', {
+    digest: 'd334dea32019f3f9ccead19ea117090cf076f0dc24c680950535036f0fd2129c',
+    targets: { '252:31': ['../../src/policy/index.ts'] },
+  }],
+  ['tests/support/wb30-fixtures/runtime-loader.ts', {
+    digest: 'd971f5644120018a29665f206175ed7ad0ca47007962ffd267e6d0e639847530',
+    targets: { '64:29': ['../../../packages/plane1-cockpit-runtime/src/server.ts'] },
+  }],
+  ['tests/unit/v12/commercial-nft-adapter.test.ts', {
+    digest: '962b67bd35e2ef581c70a0b5773e881c5eac4fe02dc7ce181fe1bb6432374135',
+    targets: { '40:24': ['../../../scripts/commercial-nft-adapter.mjs'] },
+  }],
+  ['tests/unit/w1-s3/byos-local-cli-sandbox.test.ts', {
+    digest: 'c99c0a15b24664fac250e9b5934847c2c16d6c772b263b26b76fe3650388a5e9',
+    targets: {
+      '1200:7': ['../../../scripts/start-byos-local.mjs'],
+      '1229:7': ['../../../scripts/start-serving.mjs'],
+      '3322:7': ['../../../scripts/start-byos-local.mjs'],
+    },
+  }],
+]);
 
 function formatRelative(rootDir: string, absPath: string): string {
   const rel = path.relative(rootDir, absPath);
@@ -270,10 +324,13 @@ function resolveLocalModules(
   rootDir: string,
   pathAliases: Record<string, string>,
   tsconfigMappings: readonly TsconfigPathMapping[],
+  fileReference: boolean,
 ): Array<{ resolvedPath: string; realPath: string | null; existsOnDisk: boolean }> {
   const candidates: string[] = [];
 
-  if (
+  if (fileReference) {
+    candidates.push(path.resolve(path.dirname(fromFile), normalizeToPosix(specifier)));
+  } else if (
     specifier.startsWith('./') ||
     specifier.startsWith('../') ||
     specifier === '.' ||
@@ -358,6 +415,9 @@ export class PlaneIsolationVerifier {
     const rootDir = path.resolve(options.rootDir);
     const realRootDir = fs.existsSync(rootDir) ? fs.realpathSync(rootDir) : rootDir;
     const rules = options.rules ?? this.rules;
+    const isReverseOrNonDesktop = !rules.some((rule) => rule.id === 'R4-01-PLANE1-PKG') && rules.some((rule) =>
+      rule.id === 'R4-01-DIR2-PLANE1-NO-APP-FEATURES-APPS' || rule.id === 'R4-01-DIR3-NO-TAURI-OR-DESKTOP',
+    );
     const followTransitive = options.followTransitive ?? true;
     const pathAliases = options.pathAliases ?? { '@/': 'src/' };
 
@@ -443,7 +503,20 @@ export class PlaneIsolationVerifier {
         ? formatRelative(rootDir, current.file)
         : formatRelative(realRootDir, current.file);
       const sourceText = fs.readFileSync(current.file, 'utf8');
-      const extracted = extractModuleSpecifiers(current.file, sourceText);
+      const reviewed = isReverseOrNonDesktop && formatRelative(realRootDir, canonicalCurrent) === relFile
+        ? auditedDynamicLoads.get(relFile)
+        : undefined;
+      const targets = reviewed && createHash('sha256').update(sourceText).digest('hex') === reviewed.digest
+        ? reviewed.targets
+        : undefined;
+      const extracted = extractModuleSpecifiers(current.file, sourceText).flatMap<ExtractedSpecifier>((item) => {
+        const known = item.kind === 'dynamic_import' && item.specifier === UNRESOLVED_MODULE_LOAD_SENTINEL
+          ? targets?.[`${item.line}:${item.column}`]
+          : undefined;
+        return known === undefined ? [item] : known.map((specifier) => ({
+          kind: item.kind, line: item.line, column: item.column, specifier,
+        }));
+      });
 
       for (const item of extracted) {
         checkedSpecifiers += 1;
@@ -453,6 +526,7 @@ export class PlaneIsolationVerifier {
           rootDir,
           pathAliases,
           tsconfigMappings,
+          item.fileReference === true,
         );
 
         let matchedRule = matchForbiddenRule(item.specifier, null, rules);
@@ -475,6 +549,9 @@ export class PlaneIsolationVerifier {
           }
         }
 
+        if (!matchedRule && escapedTarget === null && item.unresolved) {
+          matchedRule = matchForbiddenRule(UNRESOLVED_MODULE_LOAD_SENTINEL, null, rules);
+        }
         if (matchedRule || escapedTarget !== null) {
           const ruleId = matchedRule ? matchedRule.id : 'R4-01-SYMLINK-ESCAPE';
           const category = matchedRule ? matchedRule.category : 'symlink_escape';

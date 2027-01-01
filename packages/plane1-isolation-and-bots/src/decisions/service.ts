@@ -136,6 +136,10 @@ export class DecisionCardService {
     }
 
     const riskLevel = input.riskLevel ?? 'standard';
+    const unresolvedP0Count = input.unresolvedP0Count ?? 0;
+    if (!Number.isSafeInteger(unresolvedP0Count) || unresolvedP0Count < 0) {
+      throw new DecisionCardError('INVALID_P0_COUNT', 'unresolvedP0Count must be a non-negative safe integer.');
+    }
     const requiresDoubleConfirm =
       riskLevel === 'high_irreversible' ? true : (input.requiresDoubleConfirm ?? false);
     const expectedConfirmPhrase = requiresDoubleConfirm
@@ -151,6 +155,7 @@ export class DecisionCardService {
       title: input.title,
       summary: input.summary,
       riskLevel,
+      ...(unresolvedP0Count > 0 ? { unresolvedP0Count } : {}),
       requiresDoubleConfirm,
       expectedConfirmPhrase,
       status: 'pending_verify',
@@ -309,6 +314,9 @@ export class DecisionCardService {
       (intent === 'reject') !== (input.action === 'reject')
     ) {
       throw new DecisionCardError('INVALID_DECISION_ACTION', 'Invalid decision action or intent.');
+    }
+    if (input.action === 'approve' && (card.unresolvedP0Count ?? 0) > 0) {
+      throw new DecisionCardError('UNRESOLVED_P0', `Decision card ${card.id} has unresolved P0 findings.`);
     }
 
     const now = new Date().toISOString();

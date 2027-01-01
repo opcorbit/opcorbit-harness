@@ -6,6 +6,7 @@ import {
   DEFAULT_MAX_QUERY_TERMS,
   MAX_FILTER_ARRAY_ITEMS,
   MAX_OFFSET,
+  normalizeAllowedSessionIds,
 } from './sql-builder.js';
 import type {
   CrossSessionSearchHit,
@@ -40,10 +41,6 @@ function parseStrictEpochMs(value: string | Date, field: 'fromTime' | 'toTime'):
   const ms = value instanceof Date ? value.getTime() : Date.parse(value);
   if (!Number.isFinite(ms)) throw new CrossSessionSearchError('INVALID_TIME_RANGE', `Invalid ${field} timestamp.`);
   return ms;
-}
-
-function toEpochMs(value: string | Date): number {
-  return value instanceof Date ? value.getTime() : Date.parse(value);
 }
 
 function buildSearchableText(msg: SessionMessageRecord): string {
@@ -116,17 +113,23 @@ export class CrossSessionSearchService {
   }
 
   search(input: CrossSessionSearchQuery): CrossSessionSearchResult {
+    return this.searchInSessions(input);
+  }
+
+  searchInSessions(input: CrossSessionSearchQuery, allowedSessionIds?: ReadonlySet<string>): CrossSessionSearchResult {
     const botFilter = new Set([
-      ...(input.botId ? [input.botId] : []),
+      ...(input.botId !== undefined ? [input.botId] : []),
       ...(input.botIds ?? []),
     ]);
     const repoFilter = new Set([
-      ...(input.repoSlug ? [input.repoSlug] : []),
+      ...(input.repoSlug !== undefined ? [input.repoSlug] : []),
       ...(input.repoSlugs ?? []),
     ]);
-    const fromMs = input.fromTime !== undefined ? toEpochMs(input.fromTime) : null;
-    const toMs = input.toTime !== undefined ? toEpochMs(input.toTime) : null;
-    const queryTerms = (input.query?.trim() ?? '')
+    const fromMs = input.fromTime !== undefined ? parseStrictEpochMs(input.fromTime, 'fromTime') : null;
+    const toMs = input.toTime !== undefined ? parseStrictEpochMs(input.toTime, 'toTime') : null;
+    const query = input.query === undefined ? undefined : stripControlChars(input.query).trim();
+    if (query === '') return { total: 0, hits: [] };
+    const queryTerms = (query ?? '')
       .toLowerCase()
       .split(/\s+/)
       .filter(Boolean);
@@ -134,12 +137,13 @@ export class CrossSessionSearchService {
     const matched: CrossSessionSearchHit[] = [];
 
     for (const record of this.records.values()) {
+      if (allowedSessionIds !== undefined && !allowedSessionIds.has(record.sessionId)) continue;
       if (botFilter.size > 0 && !botFilter.has(record.botId)) continue;
       if (repoFilter.size > 0 && !repoFilter.has(record.repoSlug)) continue;
-      if (input.sessionId && record.sessionId !== input.sessionId) continue;
-      if (input.runId && record.runId !== input.runId) continue;
-      if (input.taskId && record.taskId !== input.taskId) continue;
-      if (input.role && record.role !== input.role) continue;
+      if (input.sessionId !== undefined && record.sessionId !== input.sessionId) continue;
+      if (input.runId !== undefined && record.runId !== input.runId) continue;
+      if (input.taskId !== undefined && record.taskId !== input.taskId) continue;
+      if (input.role !== undefined && record.role !== input.role) continue;
 
       const occurredMs = Date.parse(record.occurredAt);
       if (fromMs !== null && occurredMs < fromMs) continue;
@@ -249,10 +253,14 @@ function mapPgRow(row: RawSessionMessageRow): SessionMessageRecord {
 export class PgCrossSessionSearchAdapter {
   private readonly db: PgQueryable;
   private readonly options: PgCrossSessionSearchOptions;
+  private readonly allowedSessionIds?: ReadonlySet<string>;
 
   constructor(db: PgQueryable, options: PgCrossSessionSearchOptions = {}) {
     this.db = db;
     this.options = options;
+    if (options.allowedSessionIds !== undefined) {
+      this.allowedSessionIds = new Set(normalizeAllowedSessionIds(options.allowedSessionIds));
+    }
   }
 
   async search(input: CrossSessionSearchQuery): Promise<CrossSessionSearchResult> {
@@ -282,7 +290,10 @@ export class PgCrossSessionSearchAdapter {
       }
     }
 
-    const sql = buildCrossSessionSearchSql(input, { maxQueryLength, maxTerms });
+    const sql = buildCrossSessionSearchSql(input, {
+      maxQueryLength, maxTerms,
+      allowedSessionIds: this.allowedSessionIds && [...this.allowedSessionIds],
+    });
     try {
       const { rows } = await this.db.query<RawSessionMessageRow>(sql.text, sql.values);
       const hits: CrossSessionSearchHit[] = rows.map((row) => ({
@@ -294,24 +305,24 @@ export class PgCrossSessionSearchAdapter {
       return { total, hits, source: 'pg', degraded: false };
     } catch (err) {
       const reason = err instanceof Error ? err.message : String(err);
-      if (this.options.fallbackService) {
-        const cleanSessionId = input.sessionId ? stripControlChars(input.sessionId) : undefined;
-        const cleanRunId = input.runId ? stripControlChars(input.runId) : undefined;
-        const cleanTaskId = input.taskId ? stripControlChars(input.taskId) : undefined;
-        const cleanRole = input.role ? stripControlChars(input.role) : undefined;
+      const fallback = this.options.fallbackService;
+      const allowed = this.allowedSessionIds;
+      if (fallback && (allowed === undefined || fallback.searchInSessions !== undefined)) {
+        const cleanSessionId = input.sessionId !== undefined ? stripControlChars(input.sessionId) : undefined;
+        const cleanRunId = input.runId !== undefined ? stripControlChars(input.runId) : undefined;
+        const cleanTaskId = input.taskId !== undefined ? stripControlChars(input.taskId) : undefined;
+        const cleanRole = input.role !== undefined ? stripControlChars(input.role) : undefined;
         if (
-          (input.sessionId && cleanSessionId === '') ||
-          (input.runId && cleanRunId === '') ||
-          (input.taskId && cleanTaskId === '') ||
-          (input.role && cleanRole === '')
+          cleanSessionId === '' || cleanRunId === '' || cleanTaskId === '' || cleanRole === ''
         ) {
           return { total: 0, hits: [], source: 'memory_fallback', degraded: true, degradedReason: reason };
         }
         const cleanList = (single?: string, list?: readonly string[]): string[] | undefined => {
-          const merged = [...(single ? [single] : []), ...(list ?? [])];
+          const merged = [...(single !== undefined ? [single] : []), ...(list ?? [])];
           return merged.length > 0 ? [...new Set(merged.map(stripControlChars))].slice(0, MAX_FILTER_ARRAY_ITEMS) : undefined;
         };
-        const fb = this.options.fallbackService.search({
+        const offset = clampInt(input.offset, 0, 0, MAX_OFFSET);
+        const fallbackInput: CrossSessionSearchQuery = {
           ...input,
           query: sanitizedQuery !== undefined ? terms.join(' ') : undefined,
           botId: undefined,
@@ -323,8 +334,19 @@ export class PgCrossSessionSearchAdapter {
           taskId: cleanTaskId,
           role: cleanRole as SessionMessageRole | undefined,
           limit: clampInt(input.limit, 50, 1, 200),
-          offset: clampInt(input.offset, 0, 0, MAX_OFFSET),
-        });
+          offset,
+        };
+        const fb = allowed === undefined
+          ? fallback.search(fallbackInput)
+          : fallback.searchInSessions!(fallbackInput, new Set(allowed));
+        if (allowed !== undefined && fb.hits.some(({ message }) => !allowed.has(message.sessionId))) {
+          throw new CrossSessionSearchError('PG_SEARCH_FAILED', 'Fallback returned a message outside the authorized session scope.');
+        }
+        // The limit is at least one, so only pages at or beyond the scoped total can be empty.
+        if (allowed !== undefined && (!Number.isSafeInteger(fb.total) || fb.total < 0 ||
+            (fb.hits.length === 0 ? offset < fb.total : offset + fb.hits.length > fb.total))) {
+          throw new CrossSessionSearchError('PG_SEARCH_FAILED', 'Fallback returned an inconsistent scoped search total.');
+        }
         return { ...fb, source: 'memory_fallback', degraded: true, degradedReason: reason };
       }
       throw new CrossSessionSearchError('PG_SEARCH_FAILED', `PostgreSQL cross-session search failed: ${reason}`);
@@ -333,14 +355,23 @@ export class PgCrossSessionSearchAdapter {
 
   async getSessionTimeline(sessionId: string): Promise<SessionTraceTimeline> {
     const cleanSessionId = stripControlChars(sessionId);
+    const allowed = this.allowedSessionIds;
+    if (allowed !== undefined && !allowed.has(cleanSessionId)) {
+      return { ...computeTimeline(cleanSessionId, []), source: 'pg', degraded: false };
+    }
     const sql = buildSessionTimelineSql(cleanSessionId);
     try {
       const { rows } = await this.db.query<RawSessionMessageRow>(sql.text, sql.values);
       return { ...computeTimeline(cleanSessionId, rows.map(mapPgRow)), source: 'pg', degraded: false };
     } catch (err) {
       const reason = err instanceof Error ? err.message : String(err);
-      if (this.options.fallbackService) {
-        const fb = this.options.fallbackService.getSessionTimeline(cleanSessionId);
+      const fallback = this.options.fallbackService;
+      if (fallback && (allowed === undefined || typeof fallback.searchInSessions === 'function')) {
+        const fb = fallback.getSessionTimeline(cleanSessionId);
+        if (allowed !== undefined && (fb.sessionId !== cleanSessionId ||
+            fb.messages.some((message) => message.sessionId !== cleanSessionId))) {
+          throw new CrossSessionSearchError('PG_SEARCH_FAILED', 'Fallback returned a timeline outside the requested session.');
+        }
         return { ...fb, source: 'memory_fallback', degraded: true, degradedReason: reason };
       }
       throw new CrossSessionSearchError('PG_SEARCH_FAILED', `PostgreSQL session timeline failed: ${reason}`);

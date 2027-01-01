@@ -428,3 +428,182 @@ describe('Plane 1 PG18 SQL Migration Static Integrity & Idempotency', () => {
     expect(parenDepth).toBe(0);
   });
 });
+
+describe('Search scope and input boundaries', () => {
+  it('keeps literal LIKE escapes, identity filters and bounded pagination parameterized', () => {
+    const keyword = String.raw`a%_\b'c`;
+    const filters = { query: keyword, sessionId: '', botId: 'bot-local', repoSlug: 'org/local' };
+    const sql = buildCrossSessionSearchSql({ ...filters, limit: 900, offset: -1 });
+    expect(sql.values).toEqual([
+      keyword, keyword, String.raw`%a\%\_\\b'c%`, ['bot-local'], ['org/local'], '', 200, 0,
+    ]);
+    expect(sql.text).toContain('AND session_id = $6');
+    expect(sql.text).toContain('LIMIT $7 OFFSET $8');
+    expect(sql.text).not.toContain(keyword);
+  });
+
+  it('rejects invalid dates and keeps explicitly empty filters narrow in memory', () => {
+    const search = new CrossSessionSearchService();
+    search.indexBatch(SAMPLE_MESSAGES);
+    expect(() => search.search({ fromTime: 'invalid' })).toThrowError(
+      expect.objectContaining({ code: 'INVALID_TIME_RANGE' }),
+    );
+    for (const filters of [{ sessionId: '' }, { runId: '' }, { taskId: '' }, { repoSlug: '' }, { botId: '' }, { query: ' ' }]) {
+      expect(search.search(filters)).toEqual({ total: 0, hits: [] });
+    }
+  });
+
+  it('ANDs caller filters with an authorized session scope in SQL and degraded memory search', async () => {
+    const fallback = new CrossSessionSearchService();
+    fallback.indexBatch(SAMPLE_MESSAGES);
+    const calls: ReturnType<typeof buildCrossSessionSearchSql>[] = [];
+    const db: PgQueryable = {
+      async query(text, values = []) {
+        calls.push({ text, values });
+        throw new Error('database unavailable');
+      },
+    };
+    const allowedSessionIds = ['sess_alpha'];
+    const adapter = new PgCrossSessionSearchAdapter(db, { allowedSessionIds, fallbackService: fallback });
+    allowedSessionIds.push('sess_beta');
+
+    const result = await adapter.search({ limit: 1 });
+    expect(result).toMatchObject({ source: 'memory_fallback', total: 2 });
+    expect(result.hits.map(({ message }) => message.sessionId)).toEqual(['sess_alpha']);
+    expect(calls[0]?.text).toContain('WHERE session_id = ANY($1::text[])');
+    expect(calls[0]?.values).toEqual([['sess_alpha'], 1, 0]);
+
+    expect(await adapter.search({ sessionId: 'sess_beta' })).toMatchObject({ total: 0, hits: [] });
+    expect(calls[1]?.text).toContain('session_id = ANY($1::text[]) AND session_id = $2');
+    expect(await adapter.getSessionTimeline('sess_beta')).toMatchObject({ messages: [] });
+    expect(calls).toHaveLength(2);
+
+    const emptyScope = new PgCrossSessionSearchAdapter(db, { allowedSessionIds: [], fallbackService: fallback });
+    expect(await emptyScope.search({})).toMatchObject({ total: 0, hits: [] });
+  });
+});
+
+it('fails closed when a legacy fallback cannot apply the authorized search scope', async () => {
+  const fallback = new CrossSessionSearchService();
+  fallback.indexBatch(SAMPLE_MESSAGES);
+  const db: PgQueryable = { async query() { throw new Error('database unavailable'); } };
+  const adapter = new PgCrossSessionSearchAdapter(db, {
+    allowedSessionIds: ['sess_alpha'],
+    fallbackService: { search: (query) => fallback.search(query), getSessionTimeline: (id) => fallback.getSessionTimeline(id) },
+  });
+  await expect(adapter.search({})).rejects.toMatchObject({ code: 'PG_SEARCH_FAILED' });
+});
+
+describe('R1 search and timeline fallback scope', () => {
+  const brokenDb: PgQueryable = { async query() { throw new Error('database unavailable'); } };
+
+  it('rejects a legacy fallback for an authorized timeline without calling it', async () => {
+    const memory = new CrossSessionSearchService();
+    memory.indexBatch(SAMPLE_MESSAGES);
+    let timelineCalls = 0;
+    const adapter = new PgCrossSessionSearchAdapter(brokenDb, {
+      allowedSessionIds: ['sess_alpha'],
+      fallbackService: {
+        search: memory.search.bind(memory),
+        getSessionTimeline: (id) => {
+          timelineCalls += 1;
+          return memory.getSessionTimeline(id);
+        },
+      },
+    });
+    await expect(adapter.getSessionTimeline('sess_alpha')).rejects.toMatchObject({ code: 'PG_SEARCH_FAILED' });
+    expect(timelineCalls).toBe(0);
+  });
+
+  it.each(['wrong timeline', 'foreign message', 'other allowed session'] as const)('rejects a fallback timeline with %s', async (scenario) => {
+    const memory = new CrossSessionSearchService();
+    memory.indexBatch(SAMPLE_MESSAGES);
+    const own = memory.getSessionTimeline('sess_alpha');
+    const other = memory.getSessionTimeline('sess_beta');
+    const adapter = new PgCrossSessionSearchAdapter(brokenDb, {
+      allowedSessionIds: scenario === 'other allowed session' ? ['sess_alpha', 'sess_beta'] : ['sess_alpha'],
+      fallbackService: {
+        search: memory.search.bind(memory),
+        searchInSessions: memory.searchInSessions.bind(memory),
+        getSessionTimeline: () => scenario === 'wrong timeline'
+          ? { ...own, sessionId: other.sessionId }
+          : { ...own, messages: [...own.messages, ...other.messages] },
+      },
+    });
+    await expect(adapter.getSessionTimeline('sess_alpha')).rejects.toMatchObject({ code: 'PG_SEARCH_FAILED' });
+  });
+
+  it('retains a scoped fallback timeline for the requested session', async () => {
+    const memory = new CrossSessionSearchService();
+    memory.indexBatch(SAMPLE_MESSAGES);
+    const adapter = new PgCrossSessionSearchAdapter(brokenDb, { allowedSessionIds: ['sess_alpha'], fallbackService: memory });
+    const timeline = await adapter.getSessionTimeline('sess_alpha');
+    expect(timeline).toMatchObject({ source: 'memory_fallback', degraded: true, sessionId: 'sess_alpha' });
+    expect(timeline.messages.map(({ id }) => id)).toEqual(['msg_01', 'msg_02']);
+  });
+
+  it.each([
+    { offset: 1, ids: ['msg_01'] },
+    { offset: 2, ids: [] },
+    { offset: 3, ids: [] },
+  ])('preserves the scoped fallback total at offset $offset', async ({ offset, ids }) => {
+    const memory = new CrossSessionSearchService();
+    memory.indexBatch(SAMPLE_MESSAGES);
+    const adapter = new PgCrossSessionSearchAdapter(brokenDb, {
+      allowedSessionIds: ['sess_alpha'], fallbackService: memory,
+    });
+    const page = await adapter.search({ limit: 1, offset });
+    expect(page).toMatchObject({ source: 'memory_fallback', degraded: true, total: 2 });
+    expect(page.hits.map(({ message }) => message.id)).toEqual(ids);
+  });
+
+  it.each([
+    { total: 2, count: 0 },
+    { total: 1, count: 1 },
+    { total: -1, count: 0 },
+  ])('rejects a scoped fallback page with count $count at offset 1 and total $total', async ({ total, count }) => {
+    const memory = new CrossSessionSearchService();
+    memory.indexBatch(SAMPLE_MESSAGES);
+    const { hits } = memory.search({ sessionId: 'sess_alpha', limit: 1 });
+    const adapter = new PgCrossSessionSearchAdapter(brokenDb, {
+      allowedSessionIds: ['sess_alpha'],
+      fallbackService: {
+        search: memory.search.bind(memory),
+        getSessionTimeline: memory.getSessionTimeline.bind(memory),
+        searchInSessions: () => ({ total, hits: hits.slice(0, count) }),
+      },
+    });
+    await expect(adapter.search({ limit: 1, offset: 1 })).rejects.toMatchObject({ code: 'PG_SEARCH_FAILED' });
+  });
+
+  it.each([0, 1])('rejects inconsistent fallback totals (case %i)', async (scenario) => {
+    const memory = new CrossSessionSearchService();
+    memory.indexBatch(SAMPLE_MESSAGES);
+    const own = memory.search({ sessionId: 'sess_alpha', limit: 1 });
+    const adapter = new PgCrossSessionSearchAdapter(brokenDb, {
+      allowedSessionIds: ['sess_alpha'],
+      fallbackService: {
+        search: memory.search.bind(memory),
+        getSessionTimeline: memory.getSessionTimeline.bind(memory),
+        searchInSessions: () => scenario === 0 ? { hits: [], total: 1 } : { hits: own.hits, total: 0 },
+      },
+    });
+    await expect(adapter.search({})).rejects.toMatchObject({ code: 'PG_SEARCH_FAILED' });
+  });
+
+  it('keeps the same capped and valid session scope in SQL and fallback', async () => {
+    const allowedSessionIds = [
+      'sess_alpha\u0000', '', ...Array.from({ length: MAX_FILTER_ARRAY_ITEMS }, (_, i) => `other_${i}`), 'sess_alpha',
+    ];
+    const sql = buildCrossSessionSearchSql({}, { allowedSessionIds });
+    const bounded = allowedSessionIds.slice(2, -1);
+    expect(sql.values[0]).toEqual(bounded);
+    const memory = new CrossSessionSearchService();
+    memory.indexBatch(SAMPLE_MESSAGES);
+    const adapter = new PgCrossSessionSearchAdapter(brokenDb, {
+      allowedSessionIds, fallbackService: memory,
+    });
+    await expect(adapter.search({})).resolves.toMatchObject({ total: 0, hits: [], degraded: true });
+    await expect(adapter.getSessionTimeline('sess_alpha')).resolves.toMatchObject({ messages: [], degraded: false });
+  });
+});
