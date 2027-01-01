@@ -727,7 +727,9 @@ export class BrowserOpsEngine {
       }
     });
 
-    // Block SSRF via WebSocket Upgrade (ws:// / wss:// bypasses HTTP route & CDP Fetch)
+    // PR3A2-R2-N01: Playwright routes WebSockets in document frames through an init script.
+    // DedicatedWorker has its own WebSocket constructor. Browser-level CDP Fetch/HTTP
+    // routing provides no WebSocket handshake interception for that worker.
     await session.context.routeWebSocket('**/*', async (ws: WebSocketRoute) => {
       const wsUrl = ws.url();
       const rejectWs = async (reason: string): Promise<void> => {

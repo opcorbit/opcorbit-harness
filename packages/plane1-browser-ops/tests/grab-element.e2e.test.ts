@@ -8,6 +8,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import { chromium } from 'playwright';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
   type BrowserOpsDrawerEvent,
@@ -2196,4 +2197,314 @@ describe('browser_grab_element — Real Playwright E2E (NEG-G1..NEG-G4, Zero Moc
       await engine.closeAllSessions({ purgeArtifacts: true });
     }
   });
+
+  it('R4V-01/R4V-02: checks both painted edges and an overflowing final line (R1-F06 sibling and text tail)', async () => {
+    const engine = new BrowserOpsEngine({ artifactDir: path.join(tmpDir, 'r4v-geometry'), headless: true });
+    const sessionId = 'sess-r4v-geometry';
+    try {
+      expect((await engine.openUrl({ sessionId, url: `${baseUrl}/grab-r4-regression` })).ok).toBe(true);
+      const page = (engine as unknown as { sessions: Map<string, { page: import('playwright').Page }> })
+        .sessions.get(sessionId)!.page;
+      await page.setContent(`<style>
+        body { margin: 0; font: 12px/16px monospace; }
+        .probe { position: absolute; width: 32px; height: 14px; }
+        .lane { position: relative; height: 120px; }
+        .positioned { display: block; width: 1px; height: 1px; }
+        .positioned::before {
+          content: "${synthR4NegInd}\\A ${synthR4NegInd}"; left: 800px; top: 36px;
+          width: 24px; text-indent: -780px; white-space: pre;
+        }
+        #fixed::before { position: fixed; }
+        #absolute::before { position: absolute; }
+        #line, .tail { position: relative; width: 110px; text-indent: -8px; white-space: nowrap; }
+        #line::after, .tail::after { content: "${synthR4NegInd}"; }
+      </style>
+      ${['fixed', 'absolute'].map((position) => `<div class="lane">
+        <i id="${position}" class="positioned"></i>
+        <div class="probe" id="${position}-left" style="left:25px;top:37px"></div>
+        <div class="probe" id="${position}-right" style="left:860px;top:53px"></div>
+      </div>`).join('')}
+      <div id="line"><span style="display:inline-block;width:540px">Lead</span><div
+        class="probe" id="line-right" style="left:555px;top:0"></div></div>
+      <div class="lane"><div class="tail"><span style="display:inline-block;width:540px">Lead</span></div>
+        <div class="probe" id="sibling-right" style="left:555px;top:0"></div>
+        <div class="probe" id="sibling-clear" style="left:1150px;top:0"></div></div>
+      <div class="tail">${'M'.repeat(75)}<div class="probe" id="text-right" style="left:555px;top:0"></div></div>
+      <div class="probe" id="clear" style="left:1100px;top:105px"></div>`);
+
+      const ids = ['fixed-left', 'fixed-right', 'absolute-left', 'absolute-right', 'line-right', 'sibling-right', 'text-right'];
+      const crop = (id: string) => page.locator(`#${id}`).screenshot();
+      const painted = [];
+      for (const id of ids) painted.push(await crop(id));
+      const hidePseudos = await page.addStyleTag({ content: '.positioned::before, #line::after, .tail::after { visibility:hidden }' });
+      for (const [index, id] of ids.entries()) {
+        expect((await crop(id)).equals(painted[index]!), `${id} contains painted pseudo text`).toBe(false);
+      }
+      await hidePseudos.evaluate((style) => style.parentNode?.removeChild(style));
+
+      for (const id of ids) {
+        const result = await engine.grabElement({ sessionId, selector: `#${id}` });
+        expect.soft(result, id).toMatchObject({
+          ok: true,
+          element: { redacted: true },
+          screenshot: null,
+          screenshotSuppressedReason: 'SENSITIVE_DESCENDANT_UNMASKABLE',
+        });
+      }
+      expect(await engine.grabElement({ sessionId, selector: '#sibling-clear' })).toMatchObject({
+        ok: true, element: { redacted: false }, screenshot: { kind: 'element_crop' },
+      });
+      const clear = await engine.grabElement({ sessionId, selector: '#clear' });
+      expect(clear).toMatchObject({ ok: true, element: { redacted: false }, screenshot: { kind: 'element_crop' } });
+    } finally {
+      await engine.closeAllSessions({ purgeArtifacts: true });
+    }
+  });
+
+  it('keeps crop and metadata guards across CSSOM, HTML attributes, and text boundaries', async () => {
+    const engine = new BrowserOpsEngine({ artifactDir: path.join(tmpDir, 'r4v-redaction'), headless: true });
+    const sessionId = 'sess-r4v-redaction';
+    const prefix = synthR4NegInd.slice(0, 3);
+    const suffix = synthR4NegInd.slice(3);
+    try {
+      expect((await engine.openUrl({ sessionId, url: `${baseUrl}/grab-r4-regression` })).ok).toBe(true);
+      const page = (engine as unknown as { sessions: Map<string, { page: import('playwright').Page }> })
+        .sessions.get(sessionId)!.page;
+      await page.setContent(`
+        <style>#mixed::before { content: "${prefix}" attr(data-part) "${suffix.slice(-4)}"; }</style>
+        <iframe id="srcdoc-url" sandbox srcdoc="<a href=/preview?view=1&amp;%74oken=sample-value>Preview</a>"></iframe>
+        <iframe id="srcdoc-clear" sandbox srcdoc="<a href=/preview?view=1>Preview</a>"></iframe>
+        <div id="mixed" data-part="${suffix.slice(0, -4)}">Caption</div>
+        <div id="masked"><span>Order ${prefix}</span><span>${suffix} ${synthSkLiveAlt} masked words</span></div>
+        <div style="position:relative;height:50px">
+          <div id="cross" style="width:180px;height:40px"><span>${prefix}</span></div>
+          <span style="position:absolute;top:0;left:20px">${suffix}</span>
+        </div>
+        <div id="flex" style="display:flex"><div style="order:2">${suffix}</div><div style="order:1">${prefix}</div></div>
+        <div id="flex-clear" style="display:flex"><span style="order:2">World</span><span style="order:1">Hello</span></div>`);
+
+      const grab = (id: string) => engine.grabElement({ sessionId, selector: `#${id}` });
+      expect.soft(await grab('srcdoc-url')).toMatchObject({
+        ok: true, element: { redacted: true, attributes: { srcdoc: REDACTED_VALUE } },
+      });
+      expect(await grab('srcdoc-clear')).toMatchObject({
+        ok: true, element: { attributes: { srcdoc: '<a href=/preview?view=1>Preview</a>' } },
+      });
+      expect(await grab('mixed')).toMatchObject({
+        ok: true, element: { isSensitive: true }, screenshot: null,
+        screenshotSuppressedReason: 'SENSITIVE_ELEMENT_REDACTED',
+      });
+      expect.soft(await grab('masked')).toMatchObject({
+        ok: true, element: { text: REDACTED_VALUE }, screenshotSuppressedReason: 'SENSITIVE_DESCENDANT_UNMASKABLE',
+      });
+      for (const id of ['cross', 'flex']) {
+        expect.soft(await grab(id), id).toMatchObject({
+          ok: true, element: { redacted: true }, screenshot: null,
+          screenshotSuppressedReason: 'SENSITIVE_DESCENDANT_UNMASKABLE',
+        });
+      }
+      expect.soft(await grab('flex')).toMatchObject({
+        ok: true, element: { text: REDACTED_VALUE, aria: { accessibleName: REDACTED_VALUE } },
+      });
+      expect(await grab('flex-clear')).toMatchObject({
+        ok: true, element: { redacted: false, text: 'WorldHello' }, screenshot: { kind: 'element_crop' },
+      });
+    } finally {
+      await engine.closeAllSessions({ purgeArtifacts: true });
+    }
+  });
+
+  async function withProbePage(
+    sessionId: string,
+    check: (page: import('playwright').Page, grab: (id: string) => ReturnType<BrowserOpsEngine['grabElement']>) => Promise<void>,
+  ) {
+    const engine = new BrowserOpsEngine({ artifactDir: path.join(tmpDir, sessionId), headless: true });
+    try {
+      expect((await engine.openUrl({ sessionId, url: `${baseUrl}/grab-r4-regression` })).ok).toBe(true);
+      const page = (engine as unknown as { sessions: Map<string, { page: import('playwright').Page }> })
+        .sessions.get(sessionId)!.page;
+      await check(page, (id) => engine.grabElement({ sessionId, selector: `#${id}` }));
+    } finally {
+      await engine.closeAllSessions({ purgeArtifacts: true });
+    }
+  }
+
+  it('R1-F01/F02 redacts visual flex and grid runs in text, accessible name and crop', async () => {
+    await withProbePage('visual-runs', async (page, grab) => {
+      const a = `<div>${synthR4NegInd.slice(0, 3)}</div>`;
+      const b = `<div>${synthR4NegInd.slice(3)}</div>`;
+      const ordered = b.replace('<div>', '<div style="order:1">');
+      await page.setContent(`<style>section {display:flex} .grid {display:grid;grid-auto-flow:column}</style>
+        <section id="reverse" style="flex-direction:row-reverse">${b}${a}</section>
+        <section id="column" style="flex-direction:column-reverse">${a.replace('<div>', '<div style="order:2">')}${b}</section>
+        <section id="default">${a}${b}</section>
+        <section id="grid" class="grid">${ordered}${a}</section>
+        <section id="contents"><div style="display:contents">${ordered}</div>${a}</section>
+        <section id="label"><span>Label</span>${a}${b}</section>
+        <section id="spacing"><span>Bearer</span><span>abcdef12</span></section>
+        <section id="grid-clear" class="grid"><div style="order:1">Blue</div><div>Sky</div></section>
+        <section id="reverse-clear" style="flex-direction:row-reverse"><div>Blue</div><div>Sky</div></section>`);
+      for (const id of ['reverse', 'column', 'default', 'grid', 'contents', 'label', 'spacing']) {
+        expect.soft(await grab(id), id).toMatchObject({
+          ok: true, element: { redacted: true, text: REDACTED_VALUE, aria: { accessibleName: REDACTED_VALUE } },
+          screenshot: null, screenshotSuppressedReason: 'SENSITIVE_DESCENDANT_UNMASKABLE',
+        });
+      }
+      for (const id of ['grid-clear', 'reverse-clear']) {
+        expect(await grab(id)).toMatchObject({ ok: true, element: { redacted: false }, screenshot: { kind: 'element_crop' } });
+      }
+    });
+  });
+
+  it('R1-F04 scans inert srcdoc URL carriers and fails closed beyond the nesting limit', async () => {
+    await withProbePage('inert-urls', async (page, grab) => {
+      const url = '/preview?view=1&amp;%74oken=sample-value';
+      const probes = [
+        `<img srcset="/safe 1x, ${url} 2x">`, `<link imagesrcset="/safe 1x, ${url} 2x">`,
+        `<a ping="/safe ${url}">link</a>`, `<svg><use xlink:href="${url}"/></svg>`,
+        `<body background="${url}"></body>`, `<table background="${url}"></table>`, `<div style="background:url('${url}')"></div>`,
+        `<iframe srcdoc="&lt;a href='${url}'&gt;link&lt;/a&gt;"></iframe>`,
+        `<template><img src="${url}"></template>`, '<template>'.repeat(6) + 'deep' + '</template>'.repeat(6),
+      ];
+      const clear = '<template><a ping="/a /b">link</a></template><img src="/inert"><script>window.probeRan=true</script>';
+      await page.setContent('<div id="probe">Preview</div>');
+      const requests: string[] = [];
+      page.on('request', (request) => requests.push(request.url()));
+      for (const srcdoc of [...probes, clear]) {
+        await page.locator('#probe').evaluate((el, html) => el.setAttribute('srcdoc', html), srcdoc);
+        expect.soft(await grab('probe'), srcdoc).toMatchObject({
+          ok: true, element: { redacted: srcdoc !== clear, attributes: { srcdoc: srcdoc === clear ? clear : REDACTED_VALUE } },
+        });
+      }
+      expect(requests).toEqual([]);
+      expect(await page.evaluate(() => 'probeRan' in window)).toBe(false);
+    });
+  });
+
+  it('R1-F05/F07 checks out-of-order overlaps and painted target fragments', async () => {
+    await withProbePage('painted-parts', async (page, grab) => {
+      const prefix = synthR4NegInd.slice(0, 3);
+      const suffix = synthR4NegInd.slice(3);
+      await page.setContent(`<style>
+        section {position:relative;height:60px;font:14px/22px monospace}
+        section > * {position:absolute;top:0}
+        section > [id] {left:0;width:220px;height:32px;padding-left:28px}
+        #pseudo-cross::before {content:"${prefix}"}
+      </style>
+      <section><span style="left:70px">${suffix.slice(5)}</span><div id="middle">${suffix.slice(0, 5)}</div>
+        <span style="left:2px">${prefix}</span></section>
+      <section><span style="left:70px">abcde</span><div id="gap">live-</div>
+        <span style="left:2px">${prefix}</span></section>
+      ${[`<input id="value-cross" value="${prefix}">`, `<input id="hint-cross" placeholder="${prefix}">`,
+         `<img id="alt-cross" alt="${prefix}">`, '<div id="pseudo-cross"></div>', '<div id="clean">hello</div>']
+        .map((target) => `<section>${target}<span style="left:60px">${suffix}</span></section>`).join('')}`);
+      for (const id of ['middle', 'gap', 'value-cross', 'hint-cross', 'alt-cross', 'pseudo-cross']) {
+        expect.soft(await grab(id), id).toMatchObject({
+          ok: true, element: { redacted: true }, screenshot: null, screenshotSuppressedReason: 'SENSITIVE_DESCENDANT_UNMASKABLE',
+        });
+      }
+      expect(await grab('clean')).toMatchObject({ ok: true, element: { redacted: false }, screenshot: { kind: 'element_crop' } });
+    });
+  });
+
+  it('R2-F01/F02 parses body attributes and stylesheet URLs without fetching or executing srcdoc', async () => {
+    await withProbePage('inert-document', async (page, grab) => {
+      // Use an inert host so only the extractor parses the document.
+      await page.setContent('<div id="probe">Preview</div>');
+      const url = '/hit?view=1&%74oken=sample-value';
+      const clear = '<style>@import "/hit.css";body{background:url(/hit)}</style>' +
+        '<link rel="stylesheet" href="/hit"><img src="/hit"><iframe src="/hit"></iframe>' +
+        '<script>window.probeRan=true</script>';
+      const requests: string[] = [];
+      page.on('request', (request) => requests.push(request.url()));
+      const received = (req: http.IncomingMessage) => requests.push(req.url ?? '');
+      server.on('request', received);
+      try {
+        for (const srcdoc of [
+          `<body/background="${url.replace('&', '&amp;')}">hi</body>`,
+          `<style>body{background:url('${url}')}</style>`,
+          `<style>@import "${url}";</style>`,
+          `<template><style>@import '${url}';</style></template>`,
+          `<iframe srcdoc="&lt;style&gt;@import '${url}';&lt;/style&gt;"></iframe>`, clear,
+        ]) {
+          await page.locator('#probe').evaluate((el, html) => el.setAttribute('srcdoc', html), srcdoc);
+          expect.soft(await grab('probe'), srcdoc).toMatchObject({
+            ok: true, element: { redacted: srcdoc !== clear, attributes: { srcdoc: srcdoc === clear ? clear : REDACTED_VALUE } },
+          });
+        }
+        expect(await page.evaluate(() => 'probeRan' in window)).toBe(false);
+        expect(requests).toEqual([]);
+      } finally {
+        server.off('request', received);
+      }
+    });
+  });
+
+  it('R2-N01 joins visible descendant carriers with external text and preserves clean crops', async () => {
+    await withProbePage('nested-carriers', async (page, grab) => {
+      const prefix = synthR4NegInd.slice(0, 3);
+      const suffix = synthR4NegInd.slice(3);
+      const carriers = [
+        `<img alt="${prefix}">`, `<input placeholder="${prefix}">`, `<input value="${prefix}">`,
+        '<span class="before"></span>', '<span class="after"></span>',
+      ];
+      const controls = [
+        '<input value="hello">', `<input style="visibility:hidden" value="${prefix}">`,
+        '<span style="opacity:0"><span class="before"></span></span>',
+        `<img style="display:none" alt="${prefix}">`,
+        `<input style="position:absolute;left:260px" placeholder="${prefix}">`,
+        '<div style="content-visibility:hidden"><span class="after"></span></div>',
+      ];
+      const samples = [...carriers, ...controls];
+      await page.setContent(`<style>
+        section {position:relative;height:48px;font:14px/24px monospace}
+        section > div {width:220px;height:32px}
+        section > span {position:absolute;left:30px;top:0}
+        .before::before, .after::after {content:"${prefix}"}
+      </style><section><div id="masked-child"><input type="password" value="${prefix}"></div>
+        <span>${suffix}</span></section>${samples.map((html, index) =>
+        `<section><div id="wrap-${index}"><div>${html}</div></div><span>${suffix}</span></section>`,
+      ).join('')}`);
+      expect(await grab('masked-child')).toMatchObject({
+        ok: true, element: { redacted: true }, screenshot: { kind: 'element_crop' },
+      });
+      for (const [index, html] of samples.entries()) {
+        expect.soft(await grab(`wrap-${index}`), html).toMatchObject(index < carriers.length ? {
+          ok: true, element: { redacted: true }, screenshot: null, screenshotSuppressedReason: 'SENSITIVE_DESCENDANT_UNMASKABLE',
+        } : { ok: true, element: { redacted: false }, screenshot: { kind: 'element_crop' } });
+      }
+    });
+  });
+
+  it('PR3A2-R2-N01: document WebSocket routing leaves the DedicatedWorker constructor native', async () => {
+    const browser = await chromium.launch({ headless: true });
+    try {
+      const context = await browser.newContext();
+      await context.routeWebSocket('**/*', () => {
+        throw new Error('Constructor inspection must not open a socket');
+      });
+      const page = await context.newPage();
+      await page.goto('data:text/html,<title>WebSocket routing scope</title>');
+      const scope = await page.evaluate(async () => {
+        const source = 'postMessage(Function.prototype.toString.call(WebSocket))';
+        const url = URL.createObjectURL(new Blob([source], { type: 'text/javascript' }));
+        const worker = new Worker(url);
+        try {
+          const workerConstructor = await new Promise<string>((resolve, reject) => {
+            worker.onmessage = (event) => resolve(event.data);
+            worker.onerror = (event) => reject(new Error(event.message));
+          });
+          return { document: Function.prototype.toString.call(WebSocket), worker: workerConstructor };
+        } finally {
+          worker.terminate();
+          URL.revokeObjectURL(url);
+        }
+      });
+      expect(scope.document).not.toContain('[native code]');
+      expect(scope.worker).toMatch(/^function WebSocket\(\) \{ \[native code\] \}$/);
+    } finally {
+      await browser.close();
+    }
+  });
+
 });

@@ -10,7 +10,8 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { describe, expect, it } from 'vitest';
+import type { CDPSession } from 'playwright';
+import { describe, expect, expectTypeOf, it } from 'vitest';
 import {
   BROWSER_OPS_TOOL_DEFINITIONS,
   type BrowserOpsDrawerEvent,
@@ -25,6 +26,7 @@ import {
   issueHumanConfirmationReceipt,
   normalizeUrlForConfirmation,
   REDACTED_VALUE,
+  redactSelectorForAudit,
   redactSensitiveText,
   redactSensitiveUrl,
   validateBrowserOpsToolArgs,
@@ -1996,4 +1998,39 @@ describe('BrowserActionGuard — URL policy, receipts, CAPTCHA & redaction', () 
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
+});
+
+it('redacts relative URL and CSS-escaped values under neutral selector attributes', () => {
+  const guard = new BrowserActionGuard();
+  const route = '[data-route="/preview?view=1&%74oken=sample-value"]';
+  const escaped = String.raw`[data-probe="\73 ample-marker"]`;
+  expect(redactSelectorForAudit(route, guard)).toBe(`[data-route="${REDACTED_VALUE}"]`);
+  expect(redactSelectorForAudit(escaped, guard, ['sample-marker'])).toBe(`[data-probe="${REDACTED_VALUE}"]`);
+  const bare = String.raw`[data-probe=\73 ample-marker]`;
+  expect(redactSelectorForAudit(bare, guard, ['sample-marker'])).toBe(`[data-probe=${REDACTED_VALUE}]`);
+  expect(redactSelectorForAudit('[data-route="/preview?view=1"]', guard)).toBe('[data-route="/preview?view=1"]');
+});
+
+it('R1-F03 redacts quoted CSS continuations without leaking the trailing fragment', () => {
+  const guard = new BrowserActionGuard();
+  for (const quote of ['"', "'"]) {
+    for (const newline of ['\n', '\r\n']) {
+      const escape = '\\' + newline;
+      const audit = (name: string, value: string) =>
+        redactSelectorForAudit(`[data-${name}=${quote}${value}${quote}]`, guard, ['sample-marker']);
+      for (const value of [`sample${escape}-marker`, ['sk', 'live', `ab${escape}cdef12`].join('-')]) {
+        expect.soft(audit('probe', value)).toBe(`[data-probe=${quote}${REDACTED_VALUE}${quote}]`);
+      }
+      expect.soft(audit('token', `abc${escape}def`)).toBe(`[data-token=${quote}${REDACTED_VALUE}${quote}]`);
+      expect(audit('probe', `safe${escape}text`)).toBe(`[data-probe=${quote}safe${escape}text${quote}]`);
+    }
+  }
+});
+
+it('PR3A2-R2-N01: the bundled CDP Network and Fetch command types expose no WebSocket interception command', () => {
+  type Command = Parameters<CDPSession['send']>[0];
+  expectTypeOf<Extract<Command, 'Fetch.enable' | 'Network.enable'>>()
+    .toEqualTypeOf<'Fetch.enable' | 'Network.enable'>();
+  expectTypeOf<Extract<Command, `Fetch.${string}WebSocket${string}` | `Network.${string}WebSocket${string}`>>()
+    .toBeNever();
 });

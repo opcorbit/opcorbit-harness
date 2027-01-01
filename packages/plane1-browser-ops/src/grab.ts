@@ -106,7 +106,7 @@ const CLOSED_SHADOW_SKIP_NODE_NAMES = new Set([
 const SRCDOC_SENSITIVE_HTML_PATTERN =
   /\b(?:type\s*=\s*['"]?password|autocomplete\s*=\s*['"]?(?:current-password|new-password|one-time-code|cc-[a-z-]+)|password|passwd|secret|token|apikey|api[_-]?key|otp|cvv|pin|ssn|cookie|bearer)\b/i;
 const CSS_ATTR_EXPR_PATTERN =
-  /(\[\s*)([a-zA-Z0-9_:-]+)(\s*(?:[*^$~|]?=)\s*)(?:"((?:\\.|[^"\\])*)"?|'((?:\\.|[^'\\])*)'?|([^"'\s\]]+))/g;
+  /(\[\s*)([a-zA-Z0-9_:-]+)(\s*(?:[*^$~|]?=)\s*)(?:"((?:\\(?:\r\n|[\s\S])|[^"\\])*)"?|'((?:\\(?:\r\n|[\s\S])|[^'\\])*)'?|((?:\\(?:[\da-fA-F]{1,6}(?:\r\n|[\t\n\f\r ])?|[\s\S])|[^"'\\\s\]])+))/g;
 const RELATIVE_URL_WITH_PARAMS_PATTERN = /^(?!\s)(?:[^\s?#]*)(?:[?#][^\s]*=[^\s]*)$/;
 
 interface RawRect {
@@ -146,6 +146,8 @@ interface RawSubtreeChild {
 }
 
 interface RawSubtreeNode {
+  order: number;
+  layout: 'normal' | 'reverse' | null;
   tagName: string;
   desc: SensitiveFieldDescriptor;
   isContentEditable: boolean;
@@ -160,6 +162,7 @@ interface RawSubtreeNode {
   ownerSelectLocator: string | null;
   ownerSelectRect: RawRect | null;
   isHiddenByVisibility: boolean;
+  paintSuppressed?: boolean;
   structuralLocator: string;
   children: RawSubtreeChild[];
 }
@@ -169,14 +172,20 @@ interface RawSelectOptionInfo {
   text: string;
 }
 
-interface RawOverlappingAncestorText {
+interface PositionedText {
   text: string;
+  left: number;
+  top: number;
+}
+
+interface RawOverlappingAncestorText extends PositionedText {
   source: 'text' | 'shadowText' | 'pseudo';
   desc: SensitiveFieldDescriptor;
   ancestors: RawAncestorInfo[];
 }
 
 interface RawOverlappingNode {
+  paintedTexts: PositionedText[];
   tagName: string;
   desc: SensitiveFieldDescriptor;
   ancestors: RawAncestorInfo[];
@@ -229,6 +238,7 @@ interface RawGrabExtractionFound {
   targetPseudoContents: string[];
   ancestors: RawAncestorInfo[];
   attributes: Array<[string, string]>;
+  srcdocUrls: string[] | null;
   hostChain: RawHostChainItem[];
   localCandidates: RawSelectorCandidate[];
   subtree: RawSubtreeNode;
@@ -298,7 +308,22 @@ export function redactSelectorForAudit(
       sq?: string,
       bare?: string,
     ) => {
-      if (!guard.isSensitiveAttributeName(attrName)) {
+      const value = dq ?? sq ?? bare ?? '';
+      const decoded = value.replace(
+        /\\(?:([\da-f]{1,6})(?:\r\n|[\t\n\f\r ])?|(\r\n|[\s\S]))/gi,
+        (_escape, hex: string | undefined, char: string | undefined) => {
+          if (!hex) return char === undefined || /^[\r\n\f]/.test(char) ? '' : char;
+          const point = parseInt(hex, 16);
+          return point === 0 || point > 0x10ffff || (point >= 0xd800 && point <= 0xdfff)
+            ? '\uFFFD'
+            : String.fromCodePoint(point);
+        },
+      );
+      if (
+        !guard.isSensitiveAttributeName(attrName) &&
+        guard.redactSensitiveText(decoded, knownSensitiveValues) === decoded &&
+        guard.redactSensitiveUrl(decoded) === decoded
+      ) {
         return match;
       }
       const prefixLen = open.length + attrName.length + op.length;
@@ -473,6 +498,7 @@ function redactAttributeValue(
   guard: BrowserActionGuard,
   knownSensitiveValues: readonly string[],
   maxTextLength: number,
+  srcdocUrls: readonly string[] | null,
 ): { value: string; redacted: boolean } {
   const lowerName = attrName.trim().toLowerCase();
   if (
@@ -490,19 +516,17 @@ function redactAttributeValue(
   } else if (lowerName === 'style') {
     redactedFull = redactCssStyleUrls(rawVal, guard, knownSensitiveValues);
   } else if (lowerName === 'srcdoc') {
-    if (guard.isSensitiveAttributeName(rawVal) || SRCDOC_SENSITIVE_HTML_PATTERN.test(rawVal)) {
+    if (
+      guard.isSensitiveAttributeName(rawVal) ||
+      SRCDOC_SENSITIVE_HTML_PATTERN.test(rawVal) ||
+      srcdocUrls === null || srcdocUrls.some((url) =>
+        guard.redactSensitiveText(guard.redactSensitiveUrl(url), knownSensitiveValues) !== url,
+      )
+    ) {
       return { value: REDACTED_VALUE, redacted: true };
     }
-    const scrubbedAttrs = rawVal.replace(
-      /\b((?:href|src|action)\s*=\s*)(["'])([^"']+)\2/gi,
-      (_m, prefix: string, quote: string, u: string) =>
-        `${prefix}${quote}${guard.redactSensitiveUrl(u)}${quote}`,
-    );
-    const scrubbedText = guard.redactSensitiveText(scrubbedAttrs, knownSensitiveValues);
-    if (scrubbedText !== rawVal) {
-      return { value: REDACTED_VALUE, redacted: true };
-    }
-    redactedFull = scrubbedText;
+    redactedFull = guard.redactSensitiveText(rawVal, knownSensitiveValues);
+    if (redactedFull !== rawVal) return { value: REDACTED_VALUE, redacted: true };
   } else if (RELATIVE_URL_WITH_PARAMS_PATTERN.test(rawVal)) {
     redactedFull = guard.redactSensitiveText(guard.redactSensitiveUrl(rawVal), knownSensitiveValues);
   } else {
@@ -645,11 +669,43 @@ function resolveSensitiveNodeMask(
   return true;
 }
 
+// Always check the full run. Bounded windows preserve word boundaries next to labels
+// and allow insertion at every local gap without enumerating all O(n²) substrings.
+function joinedSecretProbe(guard: BrowserActionGuard, known: readonly string[]) {
+  const windowSize = 6;
+  const seen = new Set<string>();
+  const hit = (parts: string[]) => ['', ' '].some((separator) => {
+    const value = parts.join(separator);
+    if (seen.has(value)) return false;
+    if (seen.size >= 2048) seen.clear();
+    if (value.length <= 4096) seen.add(value);
+    return guard.redactSensitiveText(value, known) !== value;
+  });
+  return (parts: string[], targets: string[] = []): boolean => {
+    if (!parts.length) return false;
+    if (parts.length > 1 && hit(parts)) return true;
+    if (targets.some((t) => hit([t, ...parts]) || hit([...parts, t]))) return true;
+    for (let start = 0; start < parts.length; start++) {
+      for (let end = start + 1; end <= Math.min(start + windowSize, parts.length); end++) {
+        const run = parts.slice(start, end);
+        if (run.length > 1 && hit(run)) return true;
+        for (const target of targets) {
+          for (let gap = 0; gap <= run.length; gap++) {
+            if (hit([...run.slice(0, gap), target, ...run.slice(gap)])) return true;
+          }
+        }
+      }
+    }
+    return false;
+  };
+}
+
 function collectSafeSubtreeTextAndMasks(
   rootNode: RawSubtreeNode,
   guard: BrowserActionGuard,
   knownSensitiveValues: readonly string[],
   collectMasks: boolean,
+  paintedParts?: Set<string>,
 ): {
   text: string;
   redacted: boolean;
@@ -661,10 +717,16 @@ function collectSafeSubtreeTextAndMasks(
   const unmaskedTextChunks: string[] = [];
   const descriptorOnlyParts: string[] = [];
   const boundaryProbeParts: string[] = [];
+  const flexOrderedParts: string[] = [];
   const maskSelectors: string[] = [];
   const seenMasks = new Set<string>();
   let redacted = false;
   let hasUnmaskableSensitiveDescendant = false;
+  type LayoutItem = { order: number; text: string };
+  const probe = joinedSecretProbe(guard, knownSensitiveValues);
+  let hasFlexJoinedSecret = false;
+  let hasLayout = false;
+  let hasMaskedTextRemainder = false;
 
   const addMask = (sel: string): void => {
     if (collectMasks && sel && !seenMasks.has(sel)) {
@@ -673,7 +735,12 @@ function collectSafeSubtreeTextAndMasks(
     }
   };
 
-  const walk = (node: RawSubtreeNode, isRoot: boolean, insideDirectTextMask: boolean): void => {
+  const walk = (
+    node: RawSubtreeNode,
+    isRoot: boolean,
+    insideDirectTextMask: boolean,
+    parentItems?: LayoutItem[],
+  ): void => {
     let localDirectTextMask = insideDirectTextMask;
     if (!isRoot) {
       const descSensitive = guard.isSensitiveFieldDescriptor(node.desc);
@@ -706,6 +773,7 @@ function collectSafeSubtreeTextAndMasks(
         }
         descriptorOnlyParts.push(` ${REDACTED_VALUE} `);
         boundaryProbeParts.push(` ${REDACTED_VALUE} `);
+        flexOrderedParts.push(` ${REDACTED_VALUE} `);
         return;
       }
 
@@ -727,13 +795,35 @@ function collectSafeSubtreeTextAndMasks(
           localDirectTextMask = true;
         }
       }
+      if (paintedParts && !localDirectTextMask && !pseudoSensitive && !node.paintSuppressed) {
+        const { rect } = node;
+        const clip = rootNode.rect;
+        if (!node.isHiddenByVisibility && rect.width > 0 && rect.height > 0 &&
+            rect.left < clip.right && rect.right > clip.left && rect.top < clip.bottom && rect.bottom > clip.top) {
+          for (const part of [node.liveValue, node.paintedPlaceholder, node.paintedAlt]) {
+            if (part?.trim()) paintedParts.add(part);
+          }
+        }
+        // A visible pseudo can paint outside a zero-box or visibility:hidden host.
+        for (const part of node.pseudoContents) if (part.trim()) paintedParts.add(part);
+      }
     }
 
+    // A contents wrapper contributes no box. Its children enter the enclosing layout directly.
+    const items = node.layout ? [] : node.display === 'contents' ? parentItems : undefined;
     for (const child of node.children) {
+      const flexStart = flexOrderedParts.length;
       if (child.kind === 'text') {
         if (!node.isHiddenByVisibility && child.text) {
           descriptorOnlyParts.push(child.text);
           boundaryProbeParts.push(child.text);
+          flexOrderedParts.push(child.text);
+          if (
+            localDirectTextMask && child.text.trim() &&
+            guard.redactSensitiveText(child.text, knownSensitiveValues).trim() !== REDACTED_VALUE
+          ) {
+            hasMaskedTextRemainder = true;
+          }
           if (!localDirectTextMask) {
             parts.push(child.text);
             const trimmed = child.text.replace(/\s+/g, ' ').trim();
@@ -741,12 +831,25 @@ function collectSafeSubtreeTextAndMasks(
           }
         }
       } else if (child.node) {
-        walk(child.node, false, localDirectTextMask);
+        walk(child.node, false, localDirectTextMask, items);
       }
+      if (items && child.node?.display !== 'contents') {
+        const text = flexOrderedParts.splice(flexStart).join('').replace(/\s+/g, ' ').trim();
+        if (text) items.push({ order: child.node?.order ?? 0, text });
+      }
+    }
+    if (node.layout && items) {
+      hasLayout = true;
+      items.sort((a, b) => a.order - b.order);
+      if (node.layout === 'reverse') items.reverse();
+      const visual = items.map((item) => item.text);
+      hasFlexJoinedSecret ||= probe(visual);
+      flexOrderedParts.push(visual.join(''));
     }
     if (!isRoot && BLOCK_TEXT_TAGS.has(node.tagName)) {
       descriptorOnlyParts.push(' ');
       boundaryProbeParts.push(' ');
+      if (!parentItems) flexOrderedParts.push(' ');
       if (!localDirectTextMask) {
         parts.push(' ');
       }
@@ -777,15 +880,22 @@ function collectSafeSubtreeTextAndMasks(
   const straddledProbe = missesUnmaskedInOrder(boundaryProbeScrubbed);
   const straddledBoundarySecret = straddledTight || straddledProbe;
 
-  const hasUnmaskedJoinedSecret = scrubbed !== rawJoined || straddledBoundarySecret;
+  const flexJoined = hasLayout ? flexOrderedParts.join('').replace(/\s+/g, ' ').trim() : '';
+  hasFlexJoinedSecret ||= flexJoined !== descriptorJoined &&
+    guard.redactSensitiveText(flexJoined, knownSensitiveValues) !== flexJoined;
+  const hasUnmaskedJoinedSecret = scrubbed !== rawJoined || straddledBoundarySecret || hasFlexJoinedSecret;
   if (hasUnmaskedJoinedSecret) {
     redacted = true;
   }
-  const finalText = straddledProbe
-    ? boundaryProbeScrubbed
-    : straddledTight
-      ? descriptorScrubbed
-      : scrubbed;
+  // The probe used raw masked nodes to detect a split. Its output may still contain
+  // text from those nodes that the screenshot mask and normal text path removed.
+  const finalText = hasFlexJoinedSecret || (straddledBoundarySecret && hasMaskedTextRemainder)
+    ? REDACTED_VALUE
+    : straddledProbe
+      ? boundaryProbeScrubbed
+      : straddledTight
+        ? descriptorScrubbed
+        : scrubbed;
   return {
     text: finalText,
     redacted,
@@ -1250,6 +1360,7 @@ export async function executeGrabElement(
       maxOverlapNodes,
       maxSelectOptionsArg,
       scanOverlapArg,
+      urlAttributes,
     }) => {
       const SKIP_TAGS = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE']);
       const OPAQUE_TAG_NAMES = new Set(['IFRAME', 'FRAME', 'OBJECT', 'EMBED', 'CANVAS', 'VIDEO']);
@@ -1311,6 +1422,7 @@ export async function executeGrabElement(
         ) {
           return '';
         }
+        // Chromium's computed content resolves attr() into quoted CSSOM fragments.
         const tokens: string[] = [];
         const tokenPattern =
           /url\(\s*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^)]*)\s*\)|"((?:\\.|[^"\\])*)"|'((?:\\.|[^'\\])*)'/gi;
@@ -1635,10 +1747,21 @@ export async function executeGrabElement(
       let hasOpaqueDescendant = OPAQUE_TAG_NAMES.has(target.tagName);
       const targetSubtreeSet = new Set<Element>();
 
-      function buildSubtree(el: Element, isRoot: boolean): RawSubtreeNode {
+      function layoutInfo(style: CSSStyleDeclaration): Pick<RawSubtreeNode, 'order' | 'layout'> {
+        const flex = style.display.includes('flex');
+        return {
+          order: Number(style.order),
+          layout: flex && style.flexDirection.endsWith('-reverse') ? 'reverse'
+            : flex || style.display.includes('grid') ? 'normal' : null,
+        };
+      }
+
+      function buildSubtree(el: Element, isRoot: boolean, ancestorSuppressed = false): RawSubtreeNode {
         nodeCount += 1;
         targetSubtreeSet.add(el);
         const computed = window.getComputedStyle(el);
+        const paintSuppressed = ancestorSuppressed || Number(computed.opacity) === 0 ||
+          computed.contentVisibility === 'hidden';
         const tag = el.tagName.toLowerCase();
         const box = snapshotRect(el);
         let liveValue: string | null = null;
@@ -1681,7 +1804,10 @@ export async function executeGrabElement(
                   hasOpaqueDescendant = true;
                   continue;
                 }
-                children.push({ kind: 'element', node: buildSubtree(childEl, false) });
+                children.push({
+                  kind: 'element',
+                  node: buildSubtree(childEl, false, paintSuppressed),
+                });
               }
             }
           };
@@ -1701,6 +1827,7 @@ export async function executeGrabElement(
           liveValue,
           paintedPlaceholder: getPaintedPlaceholder(el, liveValue),
           paintedAlt: getPaintedAlt(el),
+          ...layoutInfo(computed),
           display: computed.display.toLowerCase(),
           rect: box,
           directTextOverflowsBox: hasDirectTextOverflowingBox(el, computed, box),
@@ -1709,6 +1836,7 @@ export async function executeGrabElement(
           ownerSelectLocator,
           ownerSelectRect,
           isHiddenByVisibility: !isRoot && computed.visibility === 'hidden',
+          paintSuppressed,
           structuralLocator: buildFullStructuralLocator(el),
           children,
         };
@@ -1747,6 +1875,7 @@ export async function executeGrabElement(
             liveValue,
             paintedPlaceholder: getPaintedPlaceholder(el, liveValue),
             paintedAlt: getPaintedAlt(el),
+            ...layoutInfo(computed),
             display: computed.display.toLowerCase(),
             rect: { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 },
             directTextOverflowsBox: false,
@@ -1923,6 +2052,45 @@ export async function executeGrabElement(
         attr.name,
         attr.value,
       ]);
+      // Parse complete inert documents so root attributes survive HTML error recovery.
+      function collectSrcdocUrls(html: string): string[] | null {
+        const urls: string[] = [];
+        function scanCss(css: string): void {
+          for (const match of css.matchAll(/url\(\s*(?:"([^"]*)"|'([^']*)'|([^)]*))\s*\)/gi)) {
+            urls.push((match[1] ?? match[2] ?? match[3]!).trim());
+          }
+          for (const match of css.matchAll(/@import\s*(?:"([^"]*)"|'([^']*)')/gi)) {
+            urls.push((match[1] ?? match[2]!).trim());
+          }
+        }
+        function scan(input: string | DocumentFragment, depth: number): boolean {
+          if (depth > 4) return false;
+          const root = typeof input === 'string' ? new DOMParser().parseFromString(input, 'text/html') : input;
+          for (const el of root.querySelectorAll('*')) {
+            if (el.localName === 'style' && el.textContent) scanCss(el.textContent);
+            for (const { name, value } of el.attributes) {
+              if (name === 'srcdoc' && !scan(value, depth + 1)) return false;
+              if (name === 'ping') {
+                for (const url of value.split(/\s+/)) if (url) urls.push(url);
+              } else if (urlAttributes.includes(name)) {
+                urls.push(value.trim());
+              } else if (name === 'srcset' || name === 'imagesrcset') {
+                for (const entry of value.split(',')) {
+                  const url = entry.trim().split(/\s+/, 1)[0];
+                  if (url) urls.push(url);
+                }
+              } else if (name === 'style') {
+                scanCss(value);
+              }
+            }
+            if (el instanceof HTMLTemplateElement && !scan(el.content, depth + 1)) return false;
+          }
+          return true;
+        }
+        return scan(html, 0) ? urls : null;
+      }
+      const srcdoc = target.getAttribute('srcdoc');
+      const srcdocUrls = srcdoc ? collectSrcdocUrls(srcdoc) : [];
 
       const scrollX = window.scrollX;
       const scrollY = window.scrollY;
@@ -1971,8 +2139,8 @@ export async function executeGrabElement(
         const collectIntersectingTextNodes = (
           rootNode: Node,
           ownerBox: RawRect | null,
-        ): { texts: string[]; overflowsOwnerBox: boolean } => {
-          const texts: string[] = [];
+        ): { texts: PositionedText[]; overflowsOwnerBox: boolean } => {
+          const texts: PositionedText[] = [];
           let overflowsOwnerBox = false;
           for (const child of Array.from(rootNode.childNodes)) {
             if (child.nodeType !== Node.TEXT_NODE) continue;
@@ -1984,7 +2152,7 @@ export async function executeGrabElement(
               const rawClientRects = Array.from(range.getClientRects());
               const rects =
                 rawClientRects.length > 0 ? rawClientRects : [range.getBoundingClientRect()];
-              let anyIntersects = false;
+              let first: DOMRect | undefined;
               for (const tr of rects) {
                 if (tr.width < 0.5 || tr.height < 0.5) continue;
                 const tLeft = tr.left + scrollX;
@@ -1997,7 +2165,7 @@ export async function executeGrabElement(
                   tTop < clipBottom &&
                   tBottom > clipTop
                 ) {
-                  anyIntersects = true;
+                  first ??= tr;
                   if (
                     ownerBox === null ||
                     ownerBox.width < 1 ||
@@ -2011,9 +2179,7 @@ export async function executeGrabElement(
                   }
                 }
               }
-              if (anyIntersects) {
-                texts.push(txt);
-              }
+              if (first) texts.push({ text: txt, left: first.left, top: first.top });
             } catch {
               // Ignore range errors on detached nodes
             }
@@ -2086,6 +2252,25 @@ export async function executeGrabElement(
           const n = parseFloat(raw);
           return Number.isFinite(n) ? n : 0;
         };
+
+        function lastFlowFragment(el: Element) {
+          for (let child = el.lastChild; child; child = child.previousSibling) {
+            let box: Range | Element;
+            let style: CSSStyleDeclaration | undefined;
+            if (child instanceof Element) {
+              style = window.getComputedStyle(child);
+              if (style.display === 'none' || ['absolute', 'fixed'].includes(style.position)) continue;
+              box = child;
+            } else if (child.nodeType === Node.TEXT_NODE && child.nodeValue?.trim()) {
+              box = document.createRange();
+              box.selectNodeContents(child);
+            } else continue;
+            const rect = Array.from(box.getClientRects()).findLast((r) => r.width > 0 && r.height > 0)
+              ?? box.getBoundingClientRect();
+            if (rect.width > 0 && rect.height > 0) return { rect, style };
+          }
+          return undefined;
+        }
 
         const extractOverlappingPseudoContents = (
           el: Element,
@@ -2165,11 +2350,12 @@ export async function executeGrabElement(
                 const rVal = ps.right !== 'auto' ? parseFloat(ps.right) : NaN;
                 const tVal = ps.top !== 'auto' ? parseFloat(ps.top) : NaN;
                 const bVal = ps.bottom !== 'auto' ? parseFloat(ps.bottom) : NaN;
-                const pLeft = !Number.isNaN(lVal)
-                  ? lVal + mL + negIndent
+                const pLeftBase = !Number.isNaN(lVal)
+                  ? lVal + mL
                   : !Number.isNaN(rVal)
-                    ? window.innerWidth - rVal - estW + Math.min(0, mL) + negIndent
+                    ? window.innerWidth - rVal - estW + Math.min(0, mL)
                     : NaN;
+                const pLeft = pLeftBase + negIndent;
                 const pTop = !Number.isNaN(tVal)
                   ? tVal + mT
                   : !Number.isNaN(bVal)
@@ -2180,10 +2366,10 @@ export async function executeGrabElement(
                 } else {
                   const pRight =
                     !Number.isNaN(lVal) && !Number.isNaN(rVal)
-                      ? Math.max(pLeft + estW, window.innerWidth - rVal)
+                      ? Math.max(pLeftBase + estW, window.innerWidth - rVal)
                       : !Number.isNaN(rVal) && !psClipsX
                         ? window.innerWidth - rVal + estW + Math.max(0, mL)
-                        : pLeft + estW;
+                        : pLeftBase + estW;
                   const pBottom =
                     !Number.isNaN(tVal) && !Number.isNaN(bVal)
                       ? Math.max(pTop + estHFixed, window.innerHeight - bVal)
@@ -2205,11 +2391,12 @@ export async function executeGrabElement(
                 const rVal = ps.right !== 'auto' ? parseFloat(ps.right) : NaN;
                 const tVal = ps.top !== 'auto' ? parseFloat(ps.top) : NaN;
                 const bVal = ps.bottom !== 'auto' ? parseFloat(ps.bottom) : NaN;
-                const pLeft = !Number.isNaN(lVal)
-                  ? cb.left + lVal + mL + negIndent
+                const pLeftBase = !Number.isNaN(lVal)
+                  ? cb.left + lVal + mL
                   : !Number.isNaN(rVal)
-                    ? cb.right - rVal - estW + Math.min(0, mL) + negIndent
-                    : elRect.left + mL + negIndent;
+                    ? cb.right - rVal - estW + Math.min(0, mL)
+                    : elRect.left + mL;
+                const pLeft = pLeftBase + negIndent;
                 const pTop = !Number.isNaN(tVal)
                   ? cb.top + tVal + mT
                   : !Number.isNaN(bVal)
@@ -2217,10 +2404,10 @@ export async function executeGrabElement(
                     : elRect.top + mT;
                 const pRight =
                   !Number.isNaN(lVal) && !Number.isNaN(rVal)
-                    ? Math.max(pLeft + estW, cb.right - rVal)
+                    ? Math.max(pLeftBase + estW, cb.right - rVal)
                     : !Number.isNaN(rVal) && !psClipsX
                       ? cb.right - rVal + estW + Math.max(0, mL)
-                      : pLeft + estW;
+                      : pLeftBase + estW;
                 const pBottom =
                   !Number.isNaN(tVal) && !Number.isNaN(bVal)
                     ? Math.max(pTop + estHFixed, cb.bottom - bVal)
@@ -2291,6 +2478,13 @@ export async function executeGrabElement(
                   const elPadT = parsePx(elCs.paddingTop) + parsePx(elCs.borderTopWidth);
                   const elPadB = parsePx(elCs.paddingBottom) + parsePx(elCs.borderBottomWidth);
 
+                  const last = pseudoName === '::after' && canOverflowX ? lastFlowFragment(el) : undefined;
+                  const lcr = last?.rect;
+                  const startsNewLine = ['block', 'flex', 'grid', 'table'].includes(ps.display) ||
+                    ['block', 'flex', 'grid', 'table', 'list-item', 'flow-root'].includes(last?.style?.display ?? '');
+                  const flowRight = Math.max(anchor.right, anchor.left + elPadL + estW,
+                    lcr && !startsNewLine ? lcr.right + estW : anchor.left) + Math.max(0, relDx);
+
                   let pLeft: number;
                   let pRight: number;
                   let pTop: number;
@@ -2304,7 +2498,7 @@ export async function executeGrabElement(
                   } else if (isAncestor) {
                     if (elCs.display.includes('flex') || elCs.display.includes('grid')) {
                       pLeft = anchor.left + Math.min(0, relDx) + negIndent;
-                      pRight = Math.max(anchor.right, anchor.left + elPadL + estW) + Math.max(0, relDx);
+                      pRight = flowRight;
                       pTop = anchor.top + Math.min(0, relDy);
                       pBottom = Math.max(anchor.bottom, anchor.top + elPadT + estFlowH) + Math.max(0, relDy);
                     } else if (pseudoName === '::before') {
@@ -2314,61 +2508,28 @@ export async function executeGrabElement(
                           : anchor.left + elPadL) +
                         Math.min(0, relDx) +
                         negIndent;
-                      pRight = Math.max(anchor.right, anchor.left + elPadL + estW) + Math.max(0, relDx);
+                      pRight = flowRight;
                       pTop = anchor.top + elPadT + Math.min(0, relDy);
                       pBottom = anchor.top + elPadT + estFlowH + Math.max(0, relDy);
                     } else {
-                      let lastFlowEl: Element | null = el.lastElementChild;
-                      let lastFlowCs: CSSStyleDeclaration | null = null;
-                      while (lastFlowEl) {
-                        const lcs = window.getComputedStyle(lastFlowEl);
-                        if (
-                          lcs.display !== 'none' &&
-                          lcs.position !== 'absolute' &&
-                          lcs.position !== 'fixed'
-                        ) {
-                          lastFlowCs = lcs;
-                          break;
-                        }
-                        lastFlowEl = lastFlowEl.previousElementSibling;
-                      }
-                      const lcr = lastFlowEl ? lastFlowEl.getBoundingClientRect() : null;
-                      const isBlockPseudo =
-                        ps.display === 'block' ||
-                        ps.display === 'flex' ||
-                        ps.display === 'grid' ||
-                        ps.display === 'table';
-                      const startsNewLine =
-                        isBlockPseudo ||
-                        (lastFlowCs !== null &&
-                          (lastFlowCs.display === 'block' ||
-                            lastFlowCs.display === 'flex' ||
-                            lastFlowCs.display === 'grid' ||
-                            lastFlowCs.display === 'table' ||
-                            lastFlowCs.display === 'list-item' ||
-                            lastFlowCs.display === 'flow-root'));
                       if (lcr && lcr.width >= 1 && lcr.height >= 1) {
                         pLeft = anchor.left + elPadL + Math.min(0, relDx) + negIndent;
-                        pRight =
-                          Math.max(anchor.right, anchor.left + elPadL + estW) + Math.max(0, relDx);
+                        pRight = flowRight;
                         const baseTop = startsNewLine ? lcr.bottom : lcr.top;
                         const childNegMarginBottom =
-                          startsNewLine && lastFlowCs ? Math.min(0, parsePx(lastFlowCs.marginBottom)) : 0;
+                          startsNewLine && last?.style ? Math.min(0, parsePx(last.style.marginBottom)) : 0;
                         pTop = baseTop + Math.min(0, relDy) + childNegMarginBottom;
                         pBottom = baseTop + estFlowH + Math.max(0, relDy);
                       } else {
                         pLeft = anchor.left + elPadL + Math.min(0, relDx) + negIndent;
-                        pRight = Math.max(anchor.right, anchor.left + elPadL + estW) + Math.max(0, relDx);
+                        pRight = flowRight;
                         pTop = Math.max(anchor.top, anchor.bottom - elPadB - estFlowH) + Math.min(0, relDy);
                         pBottom = anchor.bottom + Math.max(0, relDy);
                       }
                     }
                   } else {
                     pLeft = anchor.left + Math.min(0, relDx) + negIndent;
-                    pRight =
-                      (canOverflowX
-                        ? Math.max(anchor.right, anchor.left + elPadL + estW)
-                        : anchor.right) + Math.max(0, relDx);
+                    pRight = canOverflowX ? flowRight : anchor.right + Math.max(0, relDx);
                     pTop = anchor.top + Math.min(0, relDy);
                     pBottom =
                       (canOverflowY
@@ -2445,31 +2606,30 @@ export async function executeGrabElement(
             // Do not flag ancestor shells themselves, but check bare text nodes on ancestors,
             // open shadowRoot direct text nodes, and ancestor ::before/::after pseudo-elements.
             if (Number(cs.opacity) !== 0) {
-              const ancEntries: Array<{ text: string; source: 'text' | 'shadowText' | 'pseudo' }> = [];
+              const ancEntries: Array<PositionedText & { source: RawOverlappingAncestorText['source'] }> = [];
               if (cs.visibility !== 'hidden') {
                 const elTextRes = collectIntersectingTextNodes(el, null);
                 for (const txt of elTextRes.texts) {
-                  ancEntries.push({ text: txt, source: 'text' });
+                  ancEntries.push({ ...txt, source: 'text' });
                 }
                 if (el.shadowRoot) {
                   const srTextRes = collectIntersectingTextNodes(el.shadowRoot, null);
                   for (const txt of srTextRes.texts) {
-                    ancEntries.push({ text: txt, source: 'shadowText' });
+                    ancEntries.push({ ...txt, source: 'shadowText' });
                   }
                 }
               }
               const ancRect = snapshotRect(el);
               const ancPseudos = extractOverlappingPseudoContents(el, ancRect, cs, false, true);
               for (const txt of ancPseudos) {
-                ancEntries.push({ text: txt, source: 'pseudo' });
+                ancEntries.push({ text: txt, source: 'pseudo', left: ancRect.left, top: ancRect.top });
               }
               if (ancEntries.length > 0) {
                 const ancDesc = extractDescriptor(el);
                 const ancChain = collectAncestors(el);
                 for (const item of ancEntries) {
                   overlappingAncestorTexts.push({
-                    text: item.text,
-                    source: item.source,
+                    ...item,
                     desc: ancDesc,
                     ancestors: ancChain,
                   });
@@ -2522,13 +2682,13 @@ export async function executeGrabElement(
             const directTextRes =
               isOwnVisible && (intersects || !clipsBothAxes)
                 ? collectIntersectingTextNodes(el, intersects ? r : null)
-                : { texts: [] as string[], overflowsOwnerBox: false };
+                : { texts: [], overflowsOwnerBox: false };
 
             // Collect open shadowRoot direct text nodes (previously missed because walkOverlap only visited .children).
             const shadowTextRes =
               isOwnVisible && el.shadowRoot
                 ? collectIntersectingTextNodes(el.shadowRoot, null)
-                : { texts: [] as string[], overflowsOwnerBox: false };
+                : { texts: [], overflowsOwnerBox: false };
 
             // ::before / ::after can override visibility:visible even on a visibility:hidden element
             const pseudoContents = extractOverlappingPseudoContents(el, r, cs, intersects);
@@ -2550,9 +2710,9 @@ export async function executeGrabElement(
                       .join(' ')
                       .replace(/\s+/g, ' ')
                       .trim()
-                  : directTextRes.texts.join(' ').replace(/\s+/g, ' ').trim()
+                  : directTextRes.texts.map((p) => p.text).join(' ').replace(/\s+/g, ' ').trim()
                 : '';
-              const ovShadowDirectText = shadowTextRes.texts
+              const ovShadowDirectText = shadowTextRes.texts.map((p) => p.text)
                 .join(' ')
                 .replace(/\s+/g, ' ')
                 .trim();
@@ -2591,6 +2751,7 @@ export async function executeGrabElement(
                   (directTextRes.overflowsOwnerBox || hasDirectTextOverflowingBox(el, cs, r)));
 
               overlappingNodes.push({
+                paintedTexts: [...directTextRes.texts, ...shadowTextRes.texts],
                 tagName: ovTag,
                 desc: extractDescriptor(el),
                 ancestors: collectAncestors(el),
@@ -2655,6 +2816,7 @@ export async function executeGrabElement(
         targetPseudoContents: subtree.pseudoContents,
         ancestors: collectAncestors(target),
         attributes,
+        srcdocUrls,
         hostChain,
         localCandidates,
         subtree,
@@ -2679,6 +2841,7 @@ export async function executeGrabElement(
       maxOverlapNodes: MAX_OVERLAP_SCAN_NODES,
       maxSelectOptionsArg: MAX_SELECT_OPTIONS_SCAN,
       scanOverlapArg: includeScreenshot,
+      urlAttributes: [...URL_ATTRIBUTES, 'xlink:href', 'background'],
     },
   );
 
@@ -2741,6 +2904,7 @@ export async function executeGrabElement(
 
   // Plane 2: element.text (sensitive-aware subtree traversal + mask candidate collection)
   let text: string;
+  let targetOverlapParts: string[] = [];
   let maskSelectors: string[] = [];
   let hasUnmaskedJoinedSecret = false;
   let hasUnmaskableSensitiveDescendant = false;
@@ -2748,13 +2912,20 @@ export async function executeGrabElement(
     text = REDACTED_VALUE;
     anyRedacted = true;
   } else {
+    const paintedParts = new Set<string>();
     const subtreeResult = collectSafeSubtreeTextAndMasks(
       extracted.subtree,
       guard,
       knownSensitiveValues,
       true,
+      includeScreenshot ? paintedParts : undefined,
     );
     if (subtreeResult.redacted) anyRedacted = true;
+    for (const part of [subtreeResult.text, extracted.liveValue, extracted.paintedPlaceholder,
+      extracted.paintedAlt, ...extracted.targetPseudoContents]) {
+      if (part?.trim()) paintedParts.add(part);
+    }
+    targetOverlapParts = [...paintedParts];
     text = subtreeResult.text.slice(0, maxTextLength);
     maskSelectors = subtreeResult.maskSelectors;
     hasUnmaskedJoinedSecret = subtreeResult.hasUnmaskedJoinedSecret;
@@ -2861,6 +3032,7 @@ export async function executeGrabElement(
       guard,
       knownSensitiveValues,
       maxTextLength,
+      extracted.srcdocUrls,
     );
     if (res.redacted) anyRedacted = true;
     attributes[attrName] = res.value;
@@ -2895,7 +3067,8 @@ export async function executeGrabElement(
   };
 
   if (includeScreenshot && !targetIsSensitive) {
-    const nonSensitiveOverlapTexts: string[] = [];
+    const overlap: PositionedText[] = [];
+    const domTexts: string[] = [];
 
     for (const ancEntry of extracted.overlappingAncestorTexts) {
       const ancTag = (ancEntry.desc.tagName ?? '').toLowerCase();
@@ -2919,7 +3092,8 @@ export async function executeGrabElement(
         break;
       }
       if (ancEntry.text) {
-        nonSensitiveOverlapTexts.push(ancEntry.text);
+        domTexts.push(ancEntry.text);
+        overlap.push(ancEntry);
       }
     }
 
@@ -2963,10 +3137,12 @@ export async function executeGrabElement(
         ovPseudoSensitive;
 
       if (!ovSensitive) {
-        if (ov.directText) nonSensitiveOverlapTexts.push(ov.directText);
-        if (ov.shadowDirectText) nonSensitiveOverlapTexts.push(ov.shadowDirectText);
-        for (const pt of ov.pseudoContents) {
-          if (pt) nonSensitiveOverlapTexts.push(pt);
+        for (const part of ov.paintedTexts) overlap.push(part);
+        for (const part of [ov.directText, ov.shadowDirectText, ...ov.pseudoContents]) {
+          if (part) domTexts.push(part);
+        }
+        for (const part of [ov.liveValue, ov.paintedPlaceholder, ov.paintedAlt, ...ov.pseudoContents]) {
+          if (part) overlap.push({ text: part, left: ov.rect.left, top: ov.rect.top });
         }
         continue;
       }
@@ -2990,13 +3166,24 @@ export async function executeGrabElement(
       }
     }
 
-    if (!hasUnmaskableOverlapSecret && nonSensitiveOverlapTexts.length > 1) {
-      const joinedTight = nonSensitiveOverlapTexts.join('');
-      const joinedSpace = nonSensitiveOverlapTexts.join(' ');
-      if (
-        guard.redactSensitiveText(joinedTight, knownSensitiveValues) !== joinedTight ||
-        guard.redactSensitiveText(joinedSpace, knownSensitiveValues) !== joinedSpace
-      ) {
+    if (!hasUnmaskableOverlapSecret && (domTexts.length || overlap.length)) {
+      const probe = joinedSecretProbe(guard, knownSensitiveValues);
+      const visualHit = (compare: (a: PositionedText, b: PositionedText) => number) => {
+        const sorted = [...overlap].sort(compare);
+        const parts = sorted.map((p) => p.text);
+        if (probe(parts, targetOverlapParts)) return true;
+        // The target box can start before its own text (padding, alignment).
+        // Also probe the full geometric run for spans longer than the local window.
+        const target = { ...extracted.rect, text: '' };
+        const gap = sorted.findIndex((p) => compare(p, target) > 0);
+        return gap > 0 && targetOverlapParts.some((part) =>
+          probe([...parts.slice(0, gap), part, ...parts.slice(gap)]),
+        );
+      };
+      const left = (a: PositionedText, b: PositionedText) => a.left - b.left;
+      const row = (part: PositionedText) => Math.floor(part.top / 8);
+      if (probe(domTexts, targetOverlapParts) ||
+          visualHit((a, b) => row(a) - row(b) || left(a, b)) || visualHit(left)) {
         hasUnmaskableOverlapSecret = true;
         anyRedacted = true;
       }
