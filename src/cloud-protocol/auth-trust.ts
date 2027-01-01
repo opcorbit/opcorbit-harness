@@ -8,9 +8,13 @@ const ED25519_SPKI_PREFIX = Buffer.from('302a300506032b6570032100', 'hex');
 const ED25519_P = (1n << 255n) - 19n; const ED25519_D = 37095705934669439343138083508754565189542113879843219016388785533085940283555n;
 const ED25519_TORSION_Y = new Set([0n, 1n, ED25519_P - 1n, 0x05fc536d880238b13933c6d305acdfd5f098eff289f4c345b027b2c28f95e826n, 0x7a03ac9277fdc74ec6cc392cfa53202a0f67100d760b3cba4fd84d3d706a17c7n]);
 const FORBIDDEN_KEY_SET = new Set('apikey secret bodytext plaintext messagebody prompt password accesstoken refreshtoken bearertoken privatekey authorization credential rawpayload'.split(' '));
+const CREDENTIAL_SHAPE_RE = /(?:gh[pousr]_[a-z0-9]{16,}|github_pat_[a-z0-9_]{16,}|akia[a-z0-9]{16}|sk-(?:ant|proj|svcacct|admin|live|test)-[a-z0-9_-]{12,}|sk-[a-z0-9]{16,}|(?:^|[^a-z0-9])(?:sk-[a-z0-9_-]{16,}|bearer\s+\S)|-----BEGIN (?:[a-z0-9]+ )*PRIVATE KEY-----)/i;
+const AWS_TEMP_KEY_RE = /ASIA[A-Z0-9]{16}/;
+export const hasCredentialShape = (value: string): boolean => CREDENTIAL_SHAPE_RE.test(value) || AWS_TEMP_KEY_RE.test(value);
 export type CloudProtocolErrorCode =
   | 'INVALID_INPUT' | 'MAX_NESTING_DEPTH_EXCEEDED' | 'FORBIDDEN_PLAINTEXT_FIELD' | 'INVALID_ISSUER_FINGERPRINT' | 'INVALID_BASE64URL' | 'INVALID_DEVICE_PUBLIC_KEY' | 'DUPLICATE_ROLE_SCOPE' | 'RAW_TERMINAL_FORBIDDEN_FOR_DEVICE' | 'ROLE_SCOPE_EXCEEDS_ROLE' | 'INVALID_SESSION_WINDOW' | 'SESSION_TTL_EXCEEDED'
   | 'SESSION_EXPIRED' | 'FUTURE_ISSUED_AT' | 'ISSUER_MISMATCH' | 'TENANT_MISMATCH' | 'DEVICE_MISMATCH' | 'STALE_SESSION_EPOCH' | 'SESSION_EXCEEDS_DEVICE_TRUST' | 'WEAK_OR_UNSUPPORTED_ALGORITHM' | 'INVALID_NONCE' | 'INVALID_CIPHERTEXT' | 'PLAINTEXT_IN_CIPHERTEXT'
+  | 'NONCE_REUSE_DETECTED' | 'NONCE_TRACKING_CAPACITY_EXCEEDED'
   | 'AAD_BINDING_MISMATCH' | 'INVALID_LOCAL_STATE' | 'INVALID_PARTITION_KEY' | 'INVALID_REVOKE_SIGNATURE' | 'STALE_POLICY_EPOCH_ROLLBACK' | 'STALE_CONTROL_EPOCH_ROLLBACK' | 'RECONNECT_NONCE_MISMATCH' | 'STALE_RECONNECT_PROOF' | 'INVALID_RECONNECT_SIGNATURE' | 'PUSH_ALLOWLIST_VIOLATION' | 'UNCONFIGURED_ISSUER_TRUST_ROOT';
 export type CloudProtocolValidationResult<T> = { ok: true; data: T } | { ok: false; code: CloudProtocolErrorCode; message: string; details?: readonly string[] };
 export type ForbidPlaintextKeys = Partial<Record<'apiKey' | 'api_key' | 'secret' | 'bodyText' | 'body_text' | 'plaintext' | 'messageBody' | 'message_body' | 'prompt' | 'password' | 'accessToken' | 'access_token' | 'refreshToken' | 'refresh_token' | 'bearerToken' | 'bearer_token' | 'privateKey' | 'private_key' | 'authorization' | 'credential' | 'rawPayload' | 'raw_payload', never>>;
