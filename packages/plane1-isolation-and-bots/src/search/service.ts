@@ -321,6 +321,7 @@ export class PgCrossSessionSearchAdapter {
           const merged = [...(single !== undefined ? [single] : []), ...(list ?? [])];
           return merged.length > 0 ? [...new Set(merged.map(stripControlChars))].slice(0, MAX_FILTER_ARRAY_ITEMS) : undefined;
         };
+        const offset = clampInt(input.offset, 0, 0, MAX_OFFSET);
         const fallbackInput: CrossSessionSearchQuery = {
           ...input,
           query: sanitizedQuery !== undefined ? terms.join(' ') : undefined,
@@ -333,7 +334,7 @@ export class PgCrossSessionSearchAdapter {
           taskId: cleanTaskId,
           role: cleanRole as SessionMessageRole | undefined,
           limit: clampInt(input.limit, 50, 1, 200),
-          offset: clampInt(input.offset, 0, 0, MAX_OFFSET),
+          offset,
         };
         const fb = allowed === undefined
           ? fallback.search(fallbackInput)
@@ -341,8 +342,9 @@ export class PgCrossSessionSearchAdapter {
         if (allowed !== undefined && fb.hits.some(({ message }) => !allowed.has(message.sessionId))) {
           throw new CrossSessionSearchError('PG_SEARCH_FAILED', 'Fallback returned a message outside the authorized session scope.');
         }
-        if (allowed !== undefined && (!Number.isSafeInteger(fb.total) || fb.total < fb.hits.length ||
-            (fb.hits.length === 0 && fb.total > 0))) {
+        // The limit is at least one, so only pages at or beyond the scoped total can be empty.
+        if (allowed !== undefined && (!Number.isSafeInteger(fb.total) || fb.total < 0 ||
+            (fb.hits.length === 0 ? offset < fb.total : offset + fb.hits.length > fb.total))) {
           throw new CrossSessionSearchError('PG_SEARCH_FAILED', 'Fallback returned an inconsistent scoped search total.');
         }
         return { ...fb, source: 'memory_fallback', degraded: true, degradedReason: reason };

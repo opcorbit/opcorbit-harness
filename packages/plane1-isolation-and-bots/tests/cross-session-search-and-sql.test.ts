@@ -542,6 +542,40 @@ describe('R1 search and timeline fallback scope', () => {
     expect(timeline.messages.map(({ id }) => id)).toEqual(['msg_01', 'msg_02']);
   });
 
+  it.each([
+    { offset: 1, ids: ['msg_01'] },
+    { offset: 2, ids: [] },
+    { offset: 3, ids: [] },
+  ])('preserves the scoped fallback total at offset $offset', async ({ offset, ids }) => {
+    const memory = new CrossSessionSearchService();
+    memory.indexBatch(SAMPLE_MESSAGES);
+    const adapter = new PgCrossSessionSearchAdapter(brokenDb, {
+      allowedSessionIds: ['sess_alpha'], fallbackService: memory,
+    });
+    const page = await adapter.search({ limit: 1, offset });
+    expect(page).toMatchObject({ source: 'memory_fallback', degraded: true, total: 2 });
+    expect(page.hits.map(({ message }) => message.id)).toEqual(ids);
+  });
+
+  it.each([
+    { total: 2, count: 0 },
+    { total: 1, count: 1 },
+    { total: -1, count: 0 },
+  ])('rejects a scoped fallback page with count $count at offset 1 and total $total', async ({ total, count }) => {
+    const memory = new CrossSessionSearchService();
+    memory.indexBatch(SAMPLE_MESSAGES);
+    const { hits } = memory.search({ sessionId: 'sess_alpha', limit: 1 });
+    const adapter = new PgCrossSessionSearchAdapter(brokenDb, {
+      allowedSessionIds: ['sess_alpha'],
+      fallbackService: {
+        search: memory.search.bind(memory),
+        getSessionTimeline: memory.getSessionTimeline.bind(memory),
+        searchInSessions: () => ({ total, hits: hits.slice(0, count) }),
+      },
+    });
+    await expect(adapter.search({ limit: 1, offset: 1 })).rejects.toMatchObject({ code: 'PG_SEARCH_FAILED' });
+  });
+
   it.each([0, 1])('rejects inconsistent fallback totals (case %i)', async (scenario) => {
     const memory = new CrossSessionSearchService();
     memory.indexBatch(SAMPLE_MESSAGES);
