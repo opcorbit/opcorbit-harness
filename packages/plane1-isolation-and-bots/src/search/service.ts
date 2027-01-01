@@ -6,6 +6,7 @@ import {
   DEFAULT_MAX_QUERY_TERMS,
   MAX_FILTER_ARRAY_ITEMS,
   MAX_OFFSET,
+  normalizeAllowedSessionIds,
 } from './sql-builder.js';
 import type {
   CrossSessionSearchHit,
@@ -258,7 +259,7 @@ export class PgCrossSessionSearchAdapter {
     this.db = db;
     this.options = options;
     if (options.allowedSessionIds !== undefined) {
-      this.allowedSessionIds = new Set(options.allowedSessionIds);
+      this.allowedSessionIds = new Set(normalizeAllowedSessionIds(options.allowedSessionIds));
     }
   }
 
@@ -340,6 +341,10 @@ export class PgCrossSessionSearchAdapter {
         if (allowed !== undefined && fb.hits.some(({ message }) => !allowed.has(message.sessionId))) {
           throw new CrossSessionSearchError('PG_SEARCH_FAILED', 'Fallback returned a message outside the authorized session scope.');
         }
+        if (allowed !== undefined && (!Number.isSafeInteger(fb.total) || fb.total < fb.hits.length ||
+            (fb.hits.length === 0 && fb.total > 0))) {
+          throw new CrossSessionSearchError('PG_SEARCH_FAILED', 'Fallback returned an inconsistent scoped search total.');
+        }
         return { ...fb, source: 'memory_fallback', degraded: true, degradedReason: reason };
       }
       throw new CrossSessionSearchError('PG_SEARCH_FAILED', `PostgreSQL cross-session search failed: ${reason}`);
@@ -348,7 +353,8 @@ export class PgCrossSessionSearchAdapter {
 
   async getSessionTimeline(sessionId: string): Promise<SessionTraceTimeline> {
     const cleanSessionId = stripControlChars(sessionId);
-    if (this.allowedSessionIds !== undefined && !this.allowedSessionIds.has(cleanSessionId)) {
+    const allowed = this.allowedSessionIds;
+    if (allowed !== undefined && !allowed.has(cleanSessionId)) {
       return { ...computeTimeline(cleanSessionId, []), source: 'pg', degraded: false };
     }
     const sql = buildSessionTimelineSql(cleanSessionId);
@@ -357,8 +363,13 @@ export class PgCrossSessionSearchAdapter {
       return { ...computeTimeline(cleanSessionId, rows.map(mapPgRow)), source: 'pg', degraded: false };
     } catch (err) {
       const reason = err instanceof Error ? err.message : String(err);
-      if (this.options.fallbackService) {
-        const fb = this.options.fallbackService.getSessionTimeline(cleanSessionId);
+      const fallback = this.options.fallbackService;
+      if (fallback && (allowed === undefined || typeof fallback.searchInSessions === 'function')) {
+        const fb = fallback.getSessionTimeline(cleanSessionId);
+        if (allowed !== undefined && (fb.sessionId !== cleanSessionId ||
+            fb.messages.some((message) => message.sessionId !== cleanSessionId))) {
+          throw new CrossSessionSearchError('PG_SEARCH_FAILED', 'Fallback returned a timeline outside the requested session.');
+        }
         return { ...fb, source: 'memory_fallback', degraded: true, degradedReason: reason };
       }
       throw new CrossSessionSearchError('PG_SEARCH_FAILED', `PostgreSQL session timeline failed: ${reason}`);

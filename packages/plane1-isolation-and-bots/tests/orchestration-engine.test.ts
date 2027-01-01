@@ -324,3 +324,58 @@ describe('Orchestration failure, cancellation and replay boundaries', () => {
     expect(engine.listMailboxForBot('other')).toEqual([]);
   });
 });
+
+describe('R1 orchestration settlement and mailbox content', () => {
+  it('compares nested payload data independently of key order and keeps the original delivery immutable', () => {
+    const engine = new OrchestrationEngine();
+    const input = {
+      requestId: 'content-retry', fromBotId: 'worker', toBotId: 'root',
+      messageType: 'question' as const, subject: 'Review', body: 'Ready',
+      payload: { data: { first: 1, second: 2 }, order: ['a', 'b'] },
+    };
+    const first = engine.sendMailboxMessage(input);
+    const sameContent = { ...input, payload: { order: ['a', 'b'], data: { second: 2, first: 1 } } };
+    expect(engine.sendMailboxMessage(sameContent)).toEqual({
+      message: first.message, deduplicated: true, wokeRecipient: false,
+    });
+    for (const changed of [
+      { subject: 'New subject' },
+      { body: 'New body' },
+      { payload: { ...input.payload, data: { ...input.payload.data, second: 3 } } },
+      { payload: { ...input.payload, order: ['b', 'a'] } },
+    ]) {
+      expect(() => engine.sendMailboxMessage({ ...input, ...changed }))
+        .toThrowError(expect.objectContaining({ code: 'MAILBOX_REQUEST_CONFLICT' }));
+    }
+    input.payload.data.first = 99;
+    (first.message.payload.data as { second: number }).second = 99;
+    expect(engine.sendMailboxMessage(sameContent).message.payload).toEqual(sameContent.payload);
+    expect(engine.getWakeLog()).toHaveLength(1);
+  });
+
+  it.each(['succeeded', 'failed'] as const)('rejects new work after a run settles as %s', (outcome) => {
+    const engine = new OrchestrationEngine();
+    const run = engine.createRun({ id: 'r1-run', rootBotId: 'root', repoSlug: 'org/repo', title: 'Run' });
+    const task = engine.createTask({ id: 'build', runId: run.id, title: 'Build' });
+    const assignment = { taskId: task.id, workerBotId: 'worker' };
+    const [dispatch] = engine.dispatchParallel(run.id, [assignment]);
+    const settled = engine.completeDispatch({ dispatchId: dispatch!.id, outcome, summary: outcome });
+    expect(settled.run.status).toBe(outcome === 'succeeded' ? 'completed' : 'failed');
+
+    expect(() => engine.createTask({ id: 'late', runId: run.id, title: 'Late' }))
+      .toThrowError(expect.objectContaining({ code: 'RUN_ALREADY_SETTLED' }));
+    expect(() => engine.dispatchParallel(run.id, [assignment]))
+      .toThrowError(expect.objectContaining({ code: 'RUN_ALREADY_SETTLED' }));
+    expect(engine.getRun(run.id)).toEqual(settled.run);
+    expect(engine.listTasksForRun(run.id)).toEqual([settled.task]);
+    expect(engine.getWakeLog()).toHaveLength(1);
+
+    if (outcome === 'failed') {
+      expect(engine.retryFailedTask(run.id, assignment, dispatch!.id)).toMatchObject({ attemptNo: 2, status: 'running' });
+      expect(engine.getRun(run.id)).toMatchObject({ status: 'running', completedAt: null });
+    } else {
+      expect(() => engine.retryFailedTask(run.id, assignment, dispatch!.id))
+        .toThrowError(expect.objectContaining({ code: 'RUN_ALREADY_SETTLED' }));
+    }
+  });
+});

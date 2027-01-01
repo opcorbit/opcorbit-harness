@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import type {
   BotMailboxMessage,
   BotWakeEvent,
@@ -101,6 +102,13 @@ function assertBlindReviewDossierMatch(
 
 function makeId(prefix: string): string {
   return `${prefix}_${crypto.randomBytes(6).toString('hex')}`;
+}
+
+function assertRunMutable(run: OrchestrationRun, allowFailedRetry = false): void {
+  if (run.status === 'cancelled') throw new OrchestrationError('RUN_CANCELLED', `Run ${run.id} is cancelled.`);
+  if (run.status === 'completed' || (run.status === 'failed' && !allowFailedRetry)) {
+    throw new OrchestrationError('RUN_ALREADY_SETTLED', `Run ${run.id} is already ${run.status}.`);
+  }
 }
 
 export class OrchestrationEngine {
@@ -215,7 +223,7 @@ export class OrchestrationEngine {
     if (!run) {
       throw new OrchestrationError('RUN_NOT_FOUND', `Run not found: ${input.runId}`);
     }
-    if (run.status === 'cancelled') throw new OrchestrationError('RUN_CANCELLED', `Run ${run.id} is cancelled.`);
+    assertRunMutable(run);
     const id = input.id ?? makeId('task');
     if (this.tasks.has(id)) {
       throw new OrchestrationError('DUPLICATE_TASK', `Task already exists: ${id}`);
@@ -312,7 +320,7 @@ export class OrchestrationEngine {
     if (!run) {
       throw new OrchestrationError('RUN_NOT_FOUND', `Run not found: ${runId}`);
     }
-    if (run.status === 'cancelled') throw new OrchestrationError('RUN_CANCELLED', `Run ${runId} is cancelled.`);
+    assertRunMutable(run);
     if (assignments.length === 0) {
       throw new OrchestrationError('EMPTY_DISPATCH_BATCH', 'At least one assignment is required.');
     }
@@ -414,7 +422,7 @@ export class OrchestrationEngine {
     if (!run) {
       throw new OrchestrationError('RUN_NOT_FOUND', `Run not found: ${runId}`);
     }
-    if (run.status === 'cancelled') throw new OrchestrationError('RUN_CANCELLED', `Run ${runId} is cancelled.`);
+    assertRunMutable(run, true);
 
     const task = this.tasks.get(assignment.taskId);
     if (!task || task.runId !== runId) {
@@ -629,17 +637,20 @@ export class OrchestrationEngine {
       throw new OrchestrationError('INVALID_REQUEST_ID', 'requestId must be non-empty.');
     }
 
+    const payload = structuredClone(input.payload ?? {});
     const existing = this.mailboxByRequestId.get(requestId);
     if (existing) {
       if (
         existing.fromBotId !== input.fromBotId || existing.toBotId !== input.toBotId ||
         existing.runId !== (input.runId ?? null) || existing.taskId !== (input.taskId ?? null) ||
-        existing.messageType !== input.messageType || existing.inReplyToId !== (input.inReplyToId ?? null)
+        existing.messageType !== input.messageType || existing.inReplyToId !== (input.inReplyToId ?? null) ||
+        existing.subject !== input.subject || existing.body !== input.body ||
+        !isDeepStrictEqual(existing.payload, payload)
       ) {
-        throw new OrchestrationError('MAILBOX_REQUEST_CONFLICT', 'Request ID already belongs to a different delivery.');
+        throw new OrchestrationError('MAILBOX_REQUEST_CONFLICT', 'Request ID already belongs to a different delivery or content.');
       }
       return {
-        message: { ...existing, payload: { ...existing.payload } },
+        message: structuredClone(existing),
         deduplicated: true,
         wokeRecipient: false,
       };
@@ -669,7 +680,7 @@ export class OrchestrationEngine {
       shouldWakeRecipient,
       subject: input.subject,
       body: input.body,
-      payload: { ...(input.payload ?? {}) },
+      payload,
       deliveredAt: now,
       readAt: null,
       wokenAt: shouldWakeRecipient ? now : null,
@@ -696,7 +707,7 @@ export class OrchestrationEngine {
     }
 
     return {
-      message: { ...message, payload: { ...message.payload } },
+      message: structuredClone(message),
       deduplicated: false,
       wokeRecipient: shouldWakeRecipient,
     };
@@ -705,7 +716,7 @@ export class OrchestrationEngine {
   listMailboxForBot(botId: string): BotMailboxMessage[] {
     return [...this.mailboxById.values()]
       .filter((m) => m.toBotId === botId)
-      .map((m) => ({ ...m, payload: { ...m.payload } }));
+      .map((m) => structuredClone(m));
   }
 
   private emitWake(event: BotWakeEvent): void {

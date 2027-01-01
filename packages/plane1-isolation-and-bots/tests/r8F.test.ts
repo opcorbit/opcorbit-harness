@@ -163,7 +163,6 @@ it('rejects missing, cross-run, cross-task and stale identifiers, and invalid di
 });
 
 it('rejects failed reviews, dossier rejections, and other non-execution tasks', () => {
-  const { engine, runId } = setup();
   const cases = [
     { taskKind: 'blind_review', receipt: digest, status: 'failed' },
     { taskKind: 'blind_review', receipt: 'deadbeef', status: 'blind_review_rejected' },
@@ -172,9 +171,11 @@ it('rejects failed reviews, dossier rejections, and other non-execution tasks', 
     { taskKind: 'execution', receipt: 'deadbeef', status: 'blind_review_rejected' },
   ] as const;
   for (const { taskKind, receipt, status } of cases) {
+    const { engine, runId } = setup();
     const task = engine.createTask({ runId, title: 'Eligibility', taskKind, expectedDossierSha8: digest });
     const [dispatch] = engine.dispatchParallel(runId, [assignment(task.id)]);
     const failed = settle(engine, dispatch!, 'failed', receipt);
+    expect(failed.run.status).toBe('failed');
     expect(failed.task.status).toBe(status);
     expect(failed.mergeAllowed).toBe(false);
     const wakes = engine.getWakeLog();

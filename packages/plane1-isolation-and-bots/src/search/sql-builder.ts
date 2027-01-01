@@ -59,6 +59,17 @@ function sanitizeArrayFilter(single: string | undefined, list: readonly string[]
   return [...unique];
 }
 
+export function normalizeAllowedSessionIds(ids: readonly string[]): string[] {
+  const allowed = new Set<string>();
+  for (const id of ids) {
+    // Rewriting an authorization identifier could grant access to a different session.
+    if (id === '' || sanitizeText(id) !== id) continue;
+    allowed.add(id);
+    if (allowed.size >= MAX_FILTER_ARRAY_ITEMS) break;
+  }
+  return [...allowed];
+}
+
 /**
  * Builds a strictly parameterized PostgreSQL 18 query against `plane1.session_messages`.
  * Combines GIN `search_vector @@ plainto_tsquery('simple', $n)` with `ILIKE` matching
@@ -79,7 +90,7 @@ export function buildCrossSessionSearchSql(
   };
 
   if (options.allowedSessionIds !== undefined) {
-    whereClauses.push(`session_id = ANY(${pushParam([...options.allowedSessionIds])}::text[])`);
+    whereClauses.push(`session_id = ANY(${pushParam(normalizeAllowedSessionIds(options.allowedSessionIds))}::text[])`);
   }
 
   let rankExpr = '1.0::double precision';

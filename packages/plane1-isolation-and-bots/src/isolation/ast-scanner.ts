@@ -100,8 +100,9 @@ function resolveStringExpression(
   ) {
     const sep =
       unwrapped.arguments[0] !== undefined
-        ? (resolveStringExpression(unwrapped.arguments[0], constStrings, depth + 1) ?? ',')
+        ? resolveStringExpression(unwrapped.arguments[0], constStrings, depth + 1)
         : ',';
+    if (sep === null) return null;
     const elements: string[] = [];
     for (const el of unwrapped.expression.expression.elements) {
       if (ts.isExpression(el)) {
@@ -113,6 +114,19 @@ function resolveStringExpression(
     }
   }
   return null;
+}
+
+function getLoaderMember(
+  expression: ts.Expression,
+  constStrings: ReadonlyMap<string, string>,
+): { receiver: ts.Expression; key: string | null } | undefined {
+  if (ts.isPropertyAccessExpression(expression)) {
+    return { receiver: unwrapExpression(expression.expression), key: expression.name.text };
+  }
+  if (ts.isElementAccessExpression(expression)) {
+    const key = resolveStringExpression(expression.argumentExpression, constStrings);
+    return { receiver: unwrapExpression(expression.expression), key: key?.includes('${*}') ? null : key };
+  }
 }
 
 function getFileUrlModuleArgument(
@@ -271,6 +285,21 @@ function extractInternal(
   const moduleNamespaces = new Set<string>();
   const requireAliases = new Set<string>();
   const pathToFileUrlBindings = new Set<string>();
+  // A file-wide value cache may only fold names that cannot be shadowed by another binding.
+  const bindingCounts = new Map<string, number>();
+  const countBindings = (node: ts.Node): void => {
+    if ((ts.isVariableDeclaration(node) || ts.isParameter(node) || ts.isBindingElement(node) ||
+        ts.isFunctionDeclaration(node) || ts.isFunctionExpression(node) ||
+        ts.isClassDeclaration(node) || ts.isClassExpression(node) || ts.isEnumDeclaration(node) ||
+        ts.isModuleDeclaration(node) || ts.isImportSpecifier(node) || ts.isImportClause(node) ||
+        ts.isNamespaceImport(node) || ts.isImportEqualsDeclaration(node)) &&
+        node.name && ts.isIdentifier(node.name)) {
+      const name = node.name.text;
+      bindingCounts.set(name, (bindingCounts.get(name) ?? 0) + 1);
+    }
+    ts.forEachChild(node, countBindings);
+  };
+  countBindings(sourceFile);
 
   for (const ref of sourceFile.referencedFiles) {
     const { line, column } = getLineCol(sourceFile, ref.pos);
@@ -333,10 +362,13 @@ function extractInternal(
       } else if (ts.isVariableDeclaration(node) && node.initializer) {
         const init = unwrapExpression(node.initializer);
         if (ts.isIdentifier(node.name)) {
-          const resolvedStr = resolveStringExpression(init, constStrings);
-          if (resolvedStr !== null && constStrings.get(node.name.text) !== resolvedStr) {
-            constStrings.set(node.name.text, resolvedStr);
-            bindingChanged = true;
+          if (ts.isVariableDeclarationList(node.parent) && (node.parent.flags & ts.NodeFlags.Const) !== 0 &&
+              bindingCounts.get(node.name.text) === 1) {
+            const resolvedStr = resolveStringExpression(init, constStrings);
+            if (resolvedStr !== null && constStrings.get(node.name.text) !== resolvedStr) {
+              constStrings.set(node.name.text, resolvedStr);
+              bindingChanged = true;
+            }
           }
           if (
             isCreateRequireFactoryCall(init, createRequireFns, moduleNamespaces, constStrings)
@@ -436,9 +468,11 @@ function extractInternal(
     });
   };
 
-  const inspectLoader = (argument: ts.Expression, kind: 'dynamic_import' | 'require' | 'create_require'): void => {
+  const inspectLoader = (
+    argument: ts.Expression, kind: 'dynamic_import' | 'require' | 'create_require', unknownMember = false,
+  ): void => {
     const expression = unwrapExpression(argument);
-    if (ts.isConditionalExpression(expression)) {
+    if (!unknownMember && ts.isConditionalExpression(expression)) {
       inspectLoader(expression.whenTrue, kind);
       inspectLoader(expression.whenFalse, kind);
       return;
@@ -447,14 +481,14 @@ function extractInternal(
     const urlModule = kind === 'dynamic_import'
       ? getFileUrlModuleArgument(expression, pathToFileUrlBindings, requireAliases)
       : undefined;
-    const specifier = resolveStringExpression(urlModule ?? expression, constStrings);
-    if (specifier !== null && (kind === 'create_require' || !specifier.includes('${*}'))) {
+    const specifier = unknownMember ? null : resolveStringExpression(urlModule ?? expression, constStrings);
+    if (specifier !== null && !specifier.includes('${*}')) {
       results.push({ specifier, kind, line, column });
     } else if (kind === 'create_require') {
       const embedded: string[] = [];
       collectEmbeddedStringLiterals(argument, constStrings, embedded);
       for (const literal of embedded) results.push({ specifier: literal, kind, line, column });
-      results.push({ specifier: UNRESOLVED_DYNAMIC_CREATE_REQUIRE_SENTINEL, kind, line, column });
+      results.push({ specifier: UNRESOLVED_DYNAMIC_CREATE_REQUIRE_SENTINEL, kind, line, column, unresolved: true });
     } else {
       results.push({ specifier: specifier ?? UNRESOLVED_MODULE_LOAD_SENTINEL, kind, line, column, unresolved: true });
     }
@@ -520,28 +554,18 @@ function extractInternal(
     } else if (ts.isCallExpression(node)) {
       const arg0 = node.arguments[0];
       const callee = unwrapExpression(node.expression);
+      const member = getLoaderMember(callee, constStrings);
+      const receiver = member?.receiver ?? callee;
 
       if (callee.kind === ts.SyntaxKind.ImportKeyword && arg0) {
         inspectLoader(arg0, 'dynamic_import');
-      } else if (
-        arg0 &&
-        ((ts.isIdentifier(callee) && callee.text === 'require') ||
-          (ts.isPropertyAccessExpression(callee) &&
-            ts.isIdentifier(callee.expression) &&
-            callee.expression.text === 'require' &&
-            callee.name.text === 'resolve'))
-      ) {
-        inspectLoader(arg0, 'require');
-      } else if (
-        arg0 &&
-        ((ts.isIdentifier(callee) && requireAliases.has(callee.text)) ||
-          (ts.isPropertyAccessExpression(callee) &&
-            ts.isIdentifier(callee.expression) &&
-            requireAliases.has(callee.expression.text) &&
-            callee.name.text === 'resolve') ||
-          isCreateRequireFactoryCall(callee, createRequireFns, moduleNamespaces, constStrings))
-      ) {
-        inspectLoader(arg0, 'create_require');
+      } else if (arg0 && (!member || member.key === 'resolve' || member.key === null) &&
+          ts.isIdentifier(receiver) && receiver.text === 'require') {
+        inspectLoader(arg0, 'require', member?.key === null);
+      } else if (arg0 && (!member || member.key === 'resolve' || member.key === null) &&
+          ((ts.isIdentifier(receiver) && requireAliases.has(receiver.text)) ||
+            isCreateRequireFactoryCall(receiver, createRequireFns, moduleNamespaces, constStrings))) {
+        inspectLoader(arg0, 'create_require', member?.key === null);
       } else if (isEvalOrFunctionCallee(callee)) {
         for (const arg of node.arguments) {
           const code = resolveStringExpression(arg, constStrings);

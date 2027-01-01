@@ -493,3 +493,83 @@ it('fails closed when a legacy fallback cannot apply the authorized search scope
   });
   await expect(adapter.search({})).rejects.toMatchObject({ code: 'PG_SEARCH_FAILED' });
 });
+
+describe('R1 search and timeline fallback scope', () => {
+  const brokenDb: PgQueryable = { async query() { throw new Error('database unavailable'); } };
+
+  it('rejects a legacy fallback for an authorized timeline without calling it', async () => {
+    const memory = new CrossSessionSearchService();
+    memory.indexBatch(SAMPLE_MESSAGES);
+    let timelineCalls = 0;
+    const adapter = new PgCrossSessionSearchAdapter(brokenDb, {
+      allowedSessionIds: ['sess_alpha'],
+      fallbackService: {
+        search: memory.search.bind(memory),
+        getSessionTimeline: (id) => {
+          timelineCalls += 1;
+          return memory.getSessionTimeline(id);
+        },
+      },
+    });
+    await expect(adapter.getSessionTimeline('sess_alpha')).rejects.toMatchObject({ code: 'PG_SEARCH_FAILED' });
+    expect(timelineCalls).toBe(0);
+  });
+
+  it.each(['wrong timeline', 'foreign message', 'other allowed session'] as const)('rejects a fallback timeline with %s', async (scenario) => {
+    const memory = new CrossSessionSearchService();
+    memory.indexBatch(SAMPLE_MESSAGES);
+    const own = memory.getSessionTimeline('sess_alpha');
+    const other = memory.getSessionTimeline('sess_beta');
+    const adapter = new PgCrossSessionSearchAdapter(brokenDb, {
+      allowedSessionIds: scenario === 'other allowed session' ? ['sess_alpha', 'sess_beta'] : ['sess_alpha'],
+      fallbackService: {
+        search: memory.search.bind(memory),
+        searchInSessions: memory.searchInSessions.bind(memory),
+        getSessionTimeline: () => scenario === 'wrong timeline'
+          ? { ...own, sessionId: other.sessionId }
+          : { ...own, messages: [...own.messages, ...other.messages] },
+      },
+    });
+    await expect(adapter.getSessionTimeline('sess_alpha')).rejects.toMatchObject({ code: 'PG_SEARCH_FAILED' });
+  });
+
+  it('retains a scoped fallback timeline for the requested session', async () => {
+    const memory = new CrossSessionSearchService();
+    memory.indexBatch(SAMPLE_MESSAGES);
+    const adapter = new PgCrossSessionSearchAdapter(brokenDb, { allowedSessionIds: ['sess_alpha'], fallbackService: memory });
+    const timeline = await adapter.getSessionTimeline('sess_alpha');
+    expect(timeline).toMatchObject({ source: 'memory_fallback', degraded: true, sessionId: 'sess_alpha' });
+    expect(timeline.messages.map(({ id }) => id)).toEqual(['msg_01', 'msg_02']);
+  });
+
+  it.each([0, 1])('rejects inconsistent fallback totals (case %i)', async (scenario) => {
+    const memory = new CrossSessionSearchService();
+    memory.indexBatch(SAMPLE_MESSAGES);
+    const own = memory.search({ sessionId: 'sess_alpha', limit: 1 });
+    const adapter = new PgCrossSessionSearchAdapter(brokenDb, {
+      allowedSessionIds: ['sess_alpha'],
+      fallbackService: {
+        search: memory.search.bind(memory),
+        getSessionTimeline: memory.getSessionTimeline.bind(memory),
+        searchInSessions: () => scenario === 0 ? { hits: [], total: 1 } : { hits: own.hits, total: 0 },
+      },
+    });
+    await expect(adapter.search({})).rejects.toMatchObject({ code: 'PG_SEARCH_FAILED' });
+  });
+
+  it('keeps the same capped and valid session scope in SQL and fallback', async () => {
+    const allowedSessionIds = [
+      'sess_alpha\u0000', '', ...Array.from({ length: MAX_FILTER_ARRAY_ITEMS }, (_, i) => `other_${i}`), 'sess_alpha',
+    ];
+    const sql = buildCrossSessionSearchSql({}, { allowedSessionIds });
+    const bounded = allowedSessionIds.slice(2, -1);
+    expect(sql.values[0]).toEqual(bounded);
+    const memory = new CrossSessionSearchService();
+    memory.indexBatch(SAMPLE_MESSAGES);
+    const adapter = new PgCrossSessionSearchAdapter(brokenDb, {
+      allowedSessionIds, fallbackService: memory,
+    });
+    await expect(adapter.search({})).resolves.toMatchObject({ total: 0, hits: [], degraded: true });
+    await expect(adapter.getSessionTimeline('sess_alpha')).resolves.toMatchObject({ messages: [], degraded: false });
+  });
+});

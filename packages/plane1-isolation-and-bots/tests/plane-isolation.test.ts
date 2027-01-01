@@ -535,3 +535,112 @@ it('checks the fixed module name when a resolved path is converted to a file URL
     { line: 5, kind: 'create_require', specifier: '@opcorbit/plane1-fixture' },
   ]);
 });
+
+describe('R1 module-target checks', () => {
+  it('reports partial createRequire targets with or without a conditional branch', () => {
+    const root = createTempPlane2Tree();
+    const entry = 'plane2/src/api/index.ts';
+    fs.writeFileSync(path.join(root, entry), [
+      'import { createRequire } from "node:module";',
+      'const load = createRequire(import.meta.url);',
+      'declare const flag: boolean, variant: string;',
+      'load(flag ? `./fixtures/${variant}` : "./safe");',
+      'load(flag ? "./fixtures/" + variant + "@opcorbit/plane1-fixture" : "./safe");',
+      'load(`@opcorbit/${variant}-fixture`);',
+      'load(flag ? "./alpha" : "./safe");',
+    ].join('\n'));
+    const report = new PlaneIsolationVerifier().verify({ rootDir: root, entryPoints: [entry] });
+    const sentinels = report.violations.filter(({ specifier }) => specifier === '__UNRESOLVED_DYNAMIC_CREATE_REQUIRE__');
+    expect(sentinels.map(({ line, kind, specifier }) => ({ line, kind, specifier }))).toEqual(
+      [4, 5, 6].map((line) => ({ line, kind: 'create_require', specifier: '__UNRESOLVED_DYNAMIC_CREATE_REQUIRE__' })),
+    );
+    expect(report.violations).toContainEqual(expect.objectContaining({ line: 5, specifier: '@opcorbit/plane1-fixture' }));
+  });
+
+  it.each([
+    ['plane1-reverse', 'packages/plane1-sample/src/index.ts'],
+    ['non-desktop', 'features/sample.ts'],
+  ] as const)('rejects unknown import and require targets in the %s profile', (profile, entry) => {
+    const root = createTempPlane2Tree();
+    fs.mkdirSync(path.dirname(path.join(root, entry)), { recursive: true });
+    fs.writeFileSync(path.join(root, entry), 'declare const target: string;\nvoid import(target);\nrequire(target);');
+    const report = runVerifyPlaneIsolationCli(['--root', root, '--profile', profile, '--entry', entry]);
+    expect(report.exitCode).toBe(1);
+    expect(report.stderr.match(/\[R4-01-UNRESOLVED-MODULE-LOAD\]/g)).toHaveLength(2);
+    expect(report.stderr).toContain('(dynamic_import)');
+    expect(report.stderr).toContain('(require)');
+  });
+
+  it('distinguishes mutable targets from constants and inspects computed resolver members', () => {
+    const root = createTempPlane2Tree();
+    const entry = 'plane2/src/api/index.ts';
+    fs.writeFileSync(path.join(root, entry), [
+      'import { createRequire } from "node:module";',
+      'const load = createRequire(import.meta.url);',
+      'declare const key: string;',
+      'let target = "./safe.js";',
+      'target = "./other.js";',
+      'void import(target);',
+      'var variable = "./safe.js";',
+      'void import(variable);',
+      'require["resolve"]("@opcorbit/plane1-fixture");',
+      'load["resolve"]("@opcorbit/plane1-fixture");',
+      'load[key]("./safe.js");',
+      'const fixed = "./safe.js";',
+      'void import(fixed);',
+      'load["cache"]("./safe.js");',
+      'function useShadow(fixed: string) { void import(fixed); }',
+    ].join('\n'));
+    const report = new PlaneIsolationVerifier().verify({ rootDir: root, entryPoints: [entry] });
+    expect(report.violations.map(({ line, kind, specifier }) => ({ line, kind, specifier }))).toEqual([
+      { line: 6, kind: 'dynamic_import', specifier: '__UNRESOLVED_MODULE_LOAD__' },
+      { line: 8, kind: 'dynamic_import', specifier: '__UNRESOLVED_MODULE_LOAD__' },
+      { line: 9, kind: 'require', specifier: '@opcorbit/plane1-fixture' },
+      { line: 10, kind: 'create_require', specifier: '@opcorbit/plane1-fixture' },
+      { line: 11, kind: 'create_require', specifier: '__UNRESOLVED_DYNAMIC_CREATE_REQUIRE__' },
+      { line: 13, kind: 'dynamic_import', specifier: '__UNRESOLVED_MODULE_LOAD__' },
+      { line: 15, kind: 'dynamic_import', specifier: '__UNRESOLVED_MODULE_LOAD__' },
+    ]);
+  });
+
+  it('traverses an audited fixed target and rejects changes to the source that owns it', () => {
+    const root = createTempPlane2Tree();
+    const generator = 'scripts/generate-design-tokens.mjs';
+    const source = fs.readFileSync(new URL(`../../../${generator}`, import.meta.url), 'utf8');
+    fs.mkdirSync(path.join(root, 'scripts'));
+    fs.mkdirSync(path.join(root, 'contracts'));
+    fs.writeFileSync(path.join(root, generator), source);
+    fs.writeFileSync(path.join(root, 'contracts/design-tokens.ts'), 'import "@tauri-apps/api/path";');
+    const args = ['--root', root, '--profile', 'non-desktop', '--entry', generator, '--json'];
+    const unchanged = runVerifyPlaneIsolationCli(args);
+    expect(unchanged.exitCode).toBe(1);
+    expect(JSON.parse(unchanged.stdout).violations).toEqual([expect.objectContaining({
+      file: 'contracts/design-tokens.ts', specifier: '@tauri-apps/api/path',
+    })]);
+
+    fs.appendFileSync(path.join(root, generator), '\nconst extra = process.argv[2];\nvoid import(extra);\n');
+    const modified = runVerifyPlaneIsolationCli(args);
+    expect(modified.exitCode).toBe(1);
+    expect(JSON.parse(modified.stdout).violations).toEqual([
+      expect.objectContaining({ file: generator, ruleId: 'R4-01-UNRESOLVED-MODULE-LOAD' }),
+      expect.objectContaining({ file: generator, ruleId: 'R4-01-UNRESOLVED-MODULE-LOAD' }),
+    ]);
+  });
+
+  it.each(['support.d.ts', 'support.d.mts', 'support.d.cts', 'support/index.d.ts', 'support/index.d.mts', 'support/index.d.cts'])(
+    'follows extensionless references to %s outside the initial scan',
+    (declaration) => {
+      const root = createTempPlane2Tree();
+      const entry = 'plane2/src/api/index.ts';
+      const helper = `shared/${declaration}`;
+      fs.mkdirSync(path.dirname(path.join(root, helper)), { recursive: true });
+      fs.writeFileSync(path.join(root, entry), '/// <reference path="../../../shared/support" />\nexport {};');
+      fs.writeFileSync(path.join(root, helper), 'export type Demo = import("@opcorbit/plane1-fixture").Demo;');
+      const report = new PlaneIsolationVerifier().verify({ rootDir: root, entryPoints: [entry] });
+      expect(report.violations).toEqual([expect.objectContaining({
+        file: helper, specifier: '@opcorbit/plane1-fixture', kind: 'import_type',
+        importChain: [entry, helper, '@opcorbit/plane1-fixture'],
+      })]);
+    },
+  );
+});
