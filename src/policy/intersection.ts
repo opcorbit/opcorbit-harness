@@ -17,6 +17,8 @@ export type AuthorizationDestination = z.infer<
   typeof AuthorizationDestinationSchema
 >;
 
+export const MAX_DELEGATION_DEPTH = 8;
+
 export type PolicyDenialCode =
   | 'INVALID_GRANT_SCHEMA'
   | 'BOT_CREATOR_INHERITANCE_FORBIDDEN'
@@ -35,6 +37,7 @@ export type PolicyDenialCode =
   | 'POLICY_EPOCH_MISMATCH'
   | 'CONTROL_EPOCH_STALE'
   | 'EMPTY_GRANT_CHAIN'
+  | 'DELEGATION_CHAIN_TOO_DEEP'
   | 'DELEGATION_WIDENING_FORBIDDEN';
 
 export interface PolicyRequestScope {
@@ -108,7 +111,27 @@ function deny(
 }
 
 function parseTimestampMs(value: Date | string): number {
-  return value instanceof Date ? value.getTime() : Date.parse(value);
+  if (!(value instanceof Date)) {
+    return IsoTimestampSchema.safeParse(value).success ? Date.parse(value) : NaN;
+  }
+  try {
+    return Date.prototype.getTime.call(value);
+  } catch {
+    return NaN;
+  }
+}
+
+function validFieldList(fields: unknown): fields is readonly string[] {
+  if (!Array.isArray(fields)) return false;
+  for (let i = 0; i < fields.length; i++) {
+    if (!Object.hasOwn(fields, i)) return false;
+    const field: unknown = fields[i];
+    if (typeof field !== 'string' || !field || /\s/.test(field) ||
+      field === '__proto__' || field === 'constructor' || field === 'prototype') {
+      return false;
+    }
+  }
+  return true;
 }
 
 /**
@@ -124,6 +147,11 @@ function parseTimestampMs(value: Date | string): number {
 export function computeAuthorizationIntersection(
   input: PolicyIntersectionInput,
 ): PolicyIntersectionResult {
+  if (!input || !['actor', 'request', 'grants', 'currentPolicyEpoch'].every((key) => Object.hasOwn(input, key))) {
+    return deny('INVALID_GRANT_SCHEMA', 'Policy input must supply its own authorization context', ['input']);
+  }
+  const request = { __proto__: null, ...input.request };
+  const actor = { __proto__: null, ...input.actor };
   const nowMs = parseTimestampMs(input.now ?? new Date());
   if (!Number.isFinite(nowMs)) {
     return deny('GRANT_EXPIRED', 'Invalid evaluation clock timestamp', [
@@ -131,21 +159,20 @@ export function computeAuthorizationIntersection(
     ]);
   }
 
-  const requireExplicitOpportunity =
-    input.request.requireExplicitOpportunity ?? true;
+  const requireExplicitOpportunity = request.requireExplicitOpportunity !== false;
 
-  if (!input.actor.active) {
+  if (actor.active !== true) {
     return deny(
       'ACTOR_INACTIVE',
-      `Actor ${input.actor.actorId} is inactive`,
+      `Actor ${actor.actorId} is inactive`,
       ['actor'],
     );
   }
 
   if (
-    !TenantIdSchema.safeParse(input.request.tenantId).success ||
-    !ProjectIdSchema.safeParse(input.request.projectId).success ||
-    !ActorIdSchema.safeParse(input.actor.actorId).success ||
+    !TenantIdSchema.safeParse(request.tenantId).success ||
+    !ProjectIdSchema.safeParse(request.projectId).success ||
+    !ActorIdSchema.safeParse(actor.actorId).success ||
     !EpochSchema.safeParse(input.currentPolicyEpoch).success
   ) {
     return deny(
@@ -165,7 +192,7 @@ export function computeAuthorizationIntersection(
   }
 
   if (
-    !AuthorizationPurposeSchema.safeParse(input.request.purpose).success
+    !AuthorizationPurposeSchema.safeParse(request.purpose).success
   ) {
     return deny('PURPOSE_MISMATCH', 'Invalid authorization purpose', [
       'purpose',
@@ -173,14 +200,14 @@ export function computeAuthorizationIntersection(
   }
 
   if (
-    !AuthorizationDestinationSchema.safeParse(input.request.destination).success
+    !AuthorizationDestinationSchema.safeParse(request.destination).success
   ) {
     return deny('DESTINATION_MISMATCH', 'Invalid authorization destination', [
       'destination',
     ]);
   }
 
-  if (input.actor.tenantId !== input.request.tenantId) {
+  if (actor.tenantId !== request.tenantId) {
     return deny(
       'TENANT_MISMATCH',
       'Actor tenantId does not match requested tenantId',
@@ -188,7 +215,8 @@ export function computeAuthorizationIntersection(
     );
   }
 
-  if (!input.actor.allowedProjectIds.includes(input.request.projectId)) {
+  if (!Array.isArray(actor.allowedProjectIds) ||
+    !actor.allowedProjectIds.some((id, i) => Object.hasOwn(actor.allowedProjectIds, i) && id === request.projectId)) {
     return deny(
       'PROJECT_NOT_AUTHORIZED',
       'Actor is not authorized for requested projectId',
@@ -196,7 +224,7 @@ export function computeAuthorizationIntersection(
     );
   }
 
-  if (requireExplicitOpportunity && !input.request.opportunityId) {
+  if (!Object.hasOwn(request, 'opportunityId') || (requireExplicitOpportunity && !request.opportunityId)) {
     return deny(
       'OPPORTUNITY_MISSING_OR_MISMATCH',
       'Explicit opportunityId is required for authorization intersection',
@@ -204,7 +232,7 @@ export function computeAuthorizationIntersection(
     );
   }
 
-  if (!input.grants || input.grants.length === 0) {
+  if (!Array.isArray(input.grants) || input.grants.length === 0) {
     return deny(
       'EMPTY_GRANT_CHAIN',
       'At least one explicit authorization grant is required; implicit creator privileges are forbidden',
@@ -213,8 +241,8 @@ export function computeAuthorizationIntersection(
   }
 
   if (
-    !input.request.requestedFields ||
-    input.request.requestedFields.length === 0
+    !request.requestedFields ||
+    request.requestedFields.length === 0
   ) {
     return deny(
       'EMPTY_ALLOWED_FIELDS_INTERSECTION',
@@ -223,17 +251,30 @@ export function computeAuthorizationIntersection(
     );
   }
 
+  if (!validFieldList(request.requestedFields)) {
+    return deny('FIELD_NOT_AUTHORIZED', 'Requested fields must be explicit, non-blank names', ['allowedFields']);
+  }
+  if (input.grants.length > MAX_DELEGATION_DEPTH) {
+    return deny('DELEGATION_CHAIN_TOO_DEEP', 'Too many grants in authorization chain', ['grants']);
+  }
+
+  let previousGrant: AuthorizationGrant | undefined;
   let intersectedFields: Set<string> | null = null;
   let minExpiresAtMs = Number.POSITIVE_INFINITY;
   let minExpiresAtIso = '';
   let minControlEpoch = Number.POSITIVE_INFINITY;
   const grantIds: string[] = [];
-  const requestedBotInstanceId = input.request.botInstanceId ?? null;
+  const requestedBotInstanceId = request.botInstanceId ?? null;
 
-  for (const rawGrant of input.grants) {
+  for (let i = 0; i < input.grants.length; i++) {
+    const rawGrant = input.grants[i];
+    if (!Object.hasOwn(input.grants, i) || !rawGrant ||
+      !Object.keys(AuthorizationGrantSchema.shape).every((key) => Object.hasOwn(rawGrant, key))) {
+      return deny('INVALID_GRANT_SCHEMA', 'Grant must supply its own policy fields', ['grant']);
+    }
     // Explicit runtime guard before Zod parse so tampered creator inheritance
     // surfaces the dedicated denial code.
-    if ((rawGrant as { inheritsCreatorPrivileges?: unknown }).inheritsCreatorPrivileges !== false) {
+    if (rawGrant.inheritsCreatorPrivileges !== false) {
       return deny(
         'BOT_CREATOR_INHERITANCE_FORBIDDEN',
         'Bot/delegated grant MUST set inheritsCreatorPrivileges=false; creator privilege inheritance is strictly forbidden',
@@ -259,7 +300,7 @@ export function computeAuthorizationIntersection(
       );
     }
 
-    if (grant.tenantId !== input.request.tenantId) {
+    if (grant.tenantId !== request.tenantId) {
       return deny(
         'TENANT_MISMATCH',
         `Grant ${grant.grantId} tenantId mismatch`,
@@ -267,7 +308,7 @@ export function computeAuthorizationIntersection(
       );
     }
 
-    if (grant.projectId !== input.request.projectId) {
+    if (grant.projectId !== request.projectId) {
       return deny(
         'PROJECT_NOT_AUTHORIZED',
         `Grant ${grant.grantId} projectId mismatch`,
@@ -275,24 +316,10 @@ export function computeAuthorizationIntersection(
       );
     }
 
-    if (requireExplicitOpportunity) {
-      if (
-        grant.opportunityId === null ||
-        grant.opportunityId !== input.request.opportunityId
-      ) {
-        return deny(
-          'OPPORTUNITY_MISSING_OR_MISMATCH',
-          `Grant ${grant.grantId} opportunityId does not strictly match requested opportunity`,
-          ['opportunityId'],
-        );
-      }
-    } else if (
-      input.request.opportunityId !== null &&
-      grant.opportunityId !== input.request.opportunityId
-    ) {
+    if (grant.opportunityId !== request.opportunityId) {
       return deny(
         'OPPORTUNITY_MISSING_OR_MISMATCH',
-        `Grant ${grant.grantId} opportunityId mismatch`,
+        `Grant ${grant.grantId} opportunityId does not strictly match requested opportunity`,
         ['opportunityId'],
       );
     }
@@ -317,20 +344,18 @@ export function computeAuthorizationIntersection(
       );
     }
 
-    // Verify grantee matches actor on leaf/all grants when single-hop, or verify
-    // the final grant in a delegation chain targets the acting user.
-    if (grant.purpose !== input.request.purpose) {
+    if (grant.purpose !== request.purpose) {
       return deny(
         'PURPOSE_MISMATCH',
-        `Grant ${grant.grantId} purpose ${grant.purpose} does not match requested ${input.request.purpose}`,
+        `Grant ${grant.grantId} purpose ${grant.purpose} does not match requested ${request.purpose}`,
         ['purpose'],
       );
     }
 
-    if (grant.destination !== input.request.destination) {
+    if (grant.destination !== request.destination) {
       return deny(
         'DESTINATION_MISMATCH',
-        `Grant ${grant.grantId} destination ${grant.destination} does not match requested ${input.request.destination}`,
+        `Grant ${grant.grantId} destination ${grant.destination} does not match requested ${request.destination}`,
         ['destination'],
       );
     }
@@ -383,6 +408,18 @@ export function computeAuthorizationIntersection(
       );
     }
 
+    if (!validFieldList(rawGrant.allowedFields)) {
+      return deny('INVALID_GRANT_SCHEMA', 'Grant fields must be explicit, non-blank names', ['allowedFields']);
+    }
+    // Same-grantee policies intersect. A change of grantee must come from the
+    // preceding grantee and stay within the accumulated scope.
+    if (previousGrant && grant.granteeActorId !== previousGrant.granteeActorId &&
+      (grant.granterActorId !== previousGrant.granteeActorId || expiresAtMs > minExpiresAtMs ||
+        grant.allowedFields.some((field) => !intersectedFields?.has(field)))) {
+      return deny('DELEGATION_WIDENING_FORBIDDEN', 'Delegated grant must be linked to and bounded by its parent scope', ['grants']);
+    }
+    previousGrant = grant;
+
     if (expiresAtMs < minExpiresAtMs) {
       minExpiresAtMs = expiresAtMs;
       minExpiresAtIso = grant.expiresAt;
@@ -409,11 +446,11 @@ export function computeAuthorizationIntersection(
   }
 
   // Final grant in the chain must explicitly name the acting grantee
-  const leafGrant = input.grants[input.grants.length - 1]!;
-  if (leafGrant.granteeActorId !== input.actor.actorId) {
+  const leafGrant = previousGrant!;
+  if (leafGrant.granteeActorId !== actor.actorId) {
     return deny(
       'BOT_CREATOR_INHERITANCE_FORBIDDEN',
-      `Leaf grant ${leafGrant.grantId} is granted to ${leafGrant.granteeActorId}, not ${input.actor.actorId}`,
+      `Leaf grant ${leafGrant.grantId} is granted to ${leafGrant.granteeActorId}, not ${actor.actorId}`,
       ['granteeActorId'],
     );
   }
@@ -426,7 +463,7 @@ export function computeAuthorizationIntersection(
     );
   }
 
-  const unauthorizedFields = input.request.requestedFields.filter(
+  const unauthorizedFields = request.requestedFields.filter(
     (f) => !intersectedFields!.has(f),
   );
   if (unauthorizedFields.length > 0) {
@@ -437,19 +474,19 @@ export function computeAuthorizationIntersection(
     );
   }
 
-  const effectiveAllowedFields = [...new Set(input.request.requestedFields)].sort();
+  const effectiveAllowedFields = [...new Set(request.requestedFields)].sort();
 
   return {
     allowed: true,
     effectiveScope: {
-      tenantId: input.request.tenantId,
-      projectId: input.request.projectId,
-      opportunityId: input.request.opportunityId,
-      granteeActorId: input.actor.actorId,
+      tenantId: request.tenantId,
+      projectId: request.projectId,
+      opportunityId: request.opportunityId,
+      granteeActorId: actor.actorId,
       botInstanceId: requestedBotInstanceId,
       allowedFields: effectiveAllowedFields,
-      purpose: input.request.purpose,
-      destination: input.request.destination,
+      purpose: request.purpose,
+      destination: request.destination,
       policyEpoch: input.currentPolicyEpoch,
       controlEpoch: minControlEpoch,
       inheritsCreatorPrivileges: false,
@@ -474,14 +511,17 @@ export function narrowEffectiveScope(
   narrowing: NarrowScopeRequest,
   now: Date | string = new Date(),
 ): PolicyIntersectionResult {
+  if (parent.inheritsCreatorPrivileges !== false) {
+    return deny('BOT_CREATOR_INHERITANCE_FORBIDDEN', 'Parent scope forbids creator privilege inheritance', ['inheritsCreatorPrivileges']);
+  }
   const nowMs = parseTimestampMs(now);
-  if (!IsoTimestampSchema.safeParse(narrowing.expiresAt).success) {
+  const parentExpMs = parseTimestampMs(parent.expiresAt);
+  const childExpMs = parseTimestampMs(narrowing.expiresAt);
+  if (!Number.isFinite(nowMs) || !Number.isFinite(parentExpMs) || !Number.isFinite(childExpMs)) {
     return deny('GRANT_EXPIRED', 'Invalid narrowed expiresAt timestamp', [
       'expiresAt',
     ]);
   }
-  const parentExpMs = Date.parse(parent.expiresAt);
-  const childExpMs = Date.parse(narrowing.expiresAt);
   if (childExpMs <= nowMs) {
     return deny('GRANT_EXPIRED', 'Narrowed expiresAt is already expired', [
       'expiresAt',
@@ -517,7 +557,9 @@ export function narrowEffectiveScope(
     );
   }
 
-  const parentFields = new Set(parent.allowedFields);
+  if (!validFieldList(parent.allowedFields) || !validFieldList(narrowing.allowedFields)) {
+    return deny('FIELD_NOT_AUTHORIZED', 'Delegation fields must be explicit, non-blank names', ['allowedFields']);
+  }
   if (narrowing.allowedFields.length === 0) {
     return deny(
       'EMPTY_ALLOWED_FIELDS_INTERSECTION',
@@ -525,6 +567,7 @@ export function narrowEffectiveScope(
       ['allowedFields'],
     );
   }
+  const parentFields = new Set(parent.allowedFields);
   const widened = narrowing.allowedFields.filter((f) => !parentFields.has(f));
   if (widened.length > 0) {
     return deny(
@@ -538,6 +581,7 @@ export function narrowEffectiveScope(
     allowed: true,
     effectiveScope: {
       ...parent,
+      grantIds: [...parent.grantIds],
       opportunityId: effectiveOpportunityId,
       allowedFields: [...new Set(narrowing.allowedFields)].sort(),
       expiresAt: narrowing.expiresAt,

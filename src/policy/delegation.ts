@@ -13,6 +13,7 @@ import {
 } from '@contracts/index';
 import { z } from 'zod';
 import {
+  MAX_DELEGATION_DEPTH,
   narrowEffectiveScope,
   type AuthorizationDestination,
   type AuthorizationPurpose,
@@ -31,7 +32,8 @@ export const ScopedDelegationTokenPayloadSchema = z.object({
   granterActorId: ActorIdSchema,
   botInstanceId: z.string().min(3).max(64).nullable(),
   allowedFields: z.array(z.string().min(1).max(64)).min(1),
-  allowedTools: z.array(z.string().min(1).max(128)).min(1),
+  allowedTools: z.array(z.string().min(1).max(128).regex(/^\S+$/)).min(1),
+  delegationDepth: z.number().int().min(1).max(MAX_DELEGATION_DEPTH).optional(),
   purpose: AuthorizationPurposeSchema,
   destination: AuthorizationDestinationSchema,
   policyEpoch: EpochSchema,
@@ -57,6 +59,8 @@ export interface MintDelegationTokenInput {
   opportunityId?: string;
   expiresAt?: string;
   tokenId?: string;
+  /** Verified parent authority when minting a child token. */
+  parentToken?: string;
   signingSecret: string | Buffer;
   now?: Date | string;
 }
@@ -96,6 +100,7 @@ export type DelegationVerificationErrorCode =
   | 'INVALID_PAYLOAD'
   | 'BOT_CREATOR_INHERITANCE_FORBIDDEN'
   | 'TOKEN_EXPIRED'
+  | 'TOKEN_NOT_YET_VALID'
   | 'TENANT_MISMATCH'
   | 'PROJECT_MISMATCH'
   | 'OPPORTUNITY_MISMATCH'
@@ -205,6 +210,34 @@ export function mintDelegationToken(
     );
   }
 
+  let delegationDepth = scope.grantIds.length;
+  if (input.parentToken !== undefined) {
+    const parent = verifyDelegationToken(input.parentToken, {
+      signingSecret: secret,
+      tenantId: scope.tenantId,
+      projectId: scope.projectId,
+      opportunityId: scope.opportunityId,
+      runId: input.runId,
+      requiredFields: scope.allowedFields,
+      purpose: scope.purpose,
+      destination: scope.destination,
+      currentPolicyEpoch: scope.policyEpoch,
+      currentControlEpoch: scope.controlEpoch,
+      now: nowDate,
+    });
+    if (!parent.valid || parent.payload.granteeActorId !== input.granterActorId ||
+      parent.payload.botInstanceId !== scope.botInstanceId ||
+      parent.payload.controlEpoch !== scope.controlEpoch ||
+      Date.parse(scope.expiresAt) > Date.parse(parent.payload.expiresAt) ||
+      dedupedTools.some((tool) => !parent.payload.allowedTools.includes(tool))) {
+      throw new Error('Delegation must be authorized by its parent token');
+    }
+    delegationDepth = Math.max(delegationDepth, (parent.payload.delegationDepth ?? 1) + 1);
+  }
+  if (delegationDepth < 1 || delegationDepth > MAX_DELEGATION_DEPTH) {
+    throw new Error('Delegation depth is outside the allowed range');
+  }
+
   const tokenId =
     input.tokenId ?? `del_${crypto.randomBytes(12).toString('hex')}`;
 
@@ -219,6 +252,7 @@ export function mintDelegationToken(
     botInstanceId: scope.botInstanceId,
     allowedFields: [...scope.allowedFields],
     allowedTools: dedupedTools,
+    delegationDepth,
     purpose: scope.purpose,
     destination: scope.destination,
     policyEpoch: scope.policyEpoch,
@@ -251,7 +285,7 @@ export function verifyDelegationToken(
   context: VerifyDelegationTokenContext,
 ): VerifyDelegationTokenResult {
   const secret = requireSigningSecret(context.signingSecret);
-  const parts = token.split('.');
+  const parts = typeof token === 'string' ? token.split('.') : [];
   if (
     parts.length !== 4 ||
     `${parts[0]}.${parts[1]}` !== DELEGATION_TOKEN_PREFIX ||
@@ -321,15 +355,19 @@ export function verifyDelegationToken(
   const nowMs =
     context.now instanceof Date
       ? context.now.getTime()
-      : context.now
-        ? Date.parse(context.now)
-        : Date.now();
+      : context.now === undefined
+        ? Date.now()
+        : IsoTimestampSchema.safeParse(context.now).success ? Date.parse(context.now) : NaN;
   if (!Number.isFinite(nowMs) || nowMs >= Date.parse(payload.expiresAt)) {
     return {
       valid: false,
       code: 'TOKEN_EXPIRED',
       message: 'Delegation token has expired',
     };
+  }
+
+  if (nowMs < Date.parse(payload.issuedAt)) {
+    return { valid: false, code: 'TOKEN_NOT_YET_VALID', message: 'Delegation token is not yet valid' };
   }
 
   if (payload.tenantId !== context.tenantId) {
@@ -384,7 +422,8 @@ export function verifyDelegationToken(
       message: 'Delegation token policyEpoch is stale',
     };
   }
-  if (payload.controlEpoch < context.currentControlEpoch) {
+  if (!EpochSchema.safeParse(context.currentControlEpoch).success ||
+    payload.controlEpoch < context.currentControlEpoch) {
     return {
       valid: false,
       code: 'CONTROL_EPOCH_STALE',
@@ -403,7 +442,7 @@ export function verifyDelegationToken(
   }
   if (context.requiredFields !== undefined) {
     const allowedSet = new Set(payload.allowedFields);
-    const missing = context.requiredFields.filter((f) => !allowedSet.has(f));
+    const missing = [...context.requiredFields].filter((field) => !allowedSet.has(field));
     if (missing.length > 0) {
       return {
         valid: false,

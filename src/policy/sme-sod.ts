@@ -1,4 +1,6 @@
 import {
+  ActorIdSchema,
+  IsoTimestampSchema,
   SmeSeparationOfDutiesSchema,
   type SmeSeparationOfDuties,
 } from '@contracts/index';
@@ -26,6 +28,13 @@ export interface EvaluateSmeSodInput {
   singlePersonModeOptInAt: string | null;
   stage1Confirmation: ConfirmationStepRecord;
   stage2Confirmation: ConfirmationStepRecord;
+  /** Trusted identity and expiry data for approvals backed by a separate context. */
+  approvalContext?: {
+    approverPrincipalId: string;
+    reviewerPrincipalId: string;
+    expiresAt: string;
+    now?: string;
+  };
   /**
    * Optional minimum separation between confirmation stage 1 and stage 2 (ms).
    * Defaults to 1ms (strictly sequential: stage2 > stage1).
@@ -41,6 +50,7 @@ export type SmeSodDenialCode =
   | 'CONFIRMATIONS_NOT_INDEPENDENT'
   | 'CONFIRMATIONS_NOT_SEQUENTIAL'
   | 'CONFIRMATION_ACTOR_MISMATCH'
+  | 'INVALID_APPROVAL_CONTEXT'
   | 'SOD_SCHEMA_INVALID';
 
 export type EvaluateSmeSodResult =
@@ -72,13 +82,13 @@ export type EvaluateSmeSodResult =
 export function evaluateSmeSeparationOfDuties(
   input: EvaluateSmeSodInput,
 ): EvaluateSmeSodResult {
-  const samePerson = input.approverActorId === input.reviewerActorId;
-  const wantsSinglePerson = Boolean(input.requestSinglePersonSelfReview);
+  const { stage1Confirmation, stage2Confirmation, approvalContext } = input;
+  const wantsSinglePerson = input.requestSinglePersonSelfReview === true;
 
   // Validate confirmation stage structure first
   if (
-    input.stage1Confirmation.stage !== 1 ||
-    input.stage2Confirmation.stage !== 2
+    stage1Confirmation?.stage !== 1 ||
+    stage2Confirmation?.stage !== 2
   ) {
     return {
       allowed: false,
@@ -89,10 +99,11 @@ export function evaluateSmeSeparationOfDuties(
   }
 
   if (
-    !input.stage1Confirmation.confirmationId.trim() ||
-    !input.stage2Confirmation.confirmationId.trim() ||
-    input.stage1Confirmation.confirmationId ===
-      input.stage2Confirmation.confirmationId
+    typeof stage1Confirmation.confirmationId !== 'string' ||
+    typeof stage2Confirmation.confirmationId !== 'string' ||
+    !stage1Confirmation.confirmationId.trim() ||
+    !stage2Confirmation.confirmationId.trim() ||
+    stage1Confirmation.confirmationId.trim() === stage2Confirmation.confirmationId.trim()
   ) {
     return {
       allowed: false,
@@ -103,8 +114,10 @@ export function evaluateSmeSeparationOfDuties(
   }
 
   if (
-    !input.stage1Confirmation.actionSummary.trim() ||
-    !input.stage2Confirmation.actionSummary.trim()
+    typeof stage1Confirmation.actionSummary !== 'string' ||
+    typeof stage2Confirmation.actionSummary !== 'string' ||
+    !stage1Confirmation.actionSummary.trim() ||
+    !stage2Confirmation.actionSummary.trim()
   ) {
     return {
       allowed: false,
@@ -113,10 +126,10 @@ export function evaluateSmeSeparationOfDuties(
     };
   }
 
-  const t1 = Date.parse(input.stage1Confirmation.confirmedAt);
-  const t2 = Date.parse(input.stage2Confirmation.confirmedAt);
+  const t1 = Date.parse(stage1Confirmation.confirmedAt);
+  const t2 = Date.parse(stage2Confirmation.confirmedAt);
   const minSep = Math.max(1, input.minConfirmationSeparationMs ?? 1);
-  if (!Number.isFinite(t1) || !Number.isFinite(t2) || t2 - t1 < minSep) {
+  if (!Number.isFinite(t1) || !Number.isFinite(t2) || !Number.isFinite(minSep) || t2 - t1 < minSep) {
     return {
       allowed: false,
       code: 'CONFIRMATIONS_NOT_SEQUENTIAL',
@@ -124,7 +137,7 @@ export function evaluateSmeSeparationOfDuties(
     };
   }
 
-  if (input.stage1Confirmation.actorId !== input.approverActorId) {
+  if (stage1Confirmation.actorId !== input.approverActorId) {
     return {
       allowed: false,
       code: 'CONFIRMATION_ACTOR_MISMATCH',
@@ -132,7 +145,7 @@ export function evaluateSmeSeparationOfDuties(
     };
   }
 
-  if (input.stage2Confirmation.actorId !== input.reviewerActorId) {
+  if (stage2Confirmation.actorId !== input.reviewerActorId) {
     return {
       allowed: false,
       code: 'CONFIRMATION_ACTOR_MISMATCH',
@@ -140,8 +153,22 @@ export function evaluateSmeSeparationOfDuties(
     };
   }
 
+  if (approvalContext !== undefined) {
+    const now = approvalContext?.now ?? new Date().toISOString();
+    if (!approvalContext ||
+      !ActorIdSchema.safeParse(approvalContext.approverPrincipalId).success ||
+      !ActorIdSchema.safeParse(approvalContext.reviewerPrincipalId).success ||
+      !IsoTimestampSchema.safeParse(approvalContext.expiresAt).success ||
+      !IsoTimestampSchema.safeParse(now).success ||
+      t2 > Date.parse(now) || Date.parse(now) >= Date.parse(approvalContext.expiresAt)) {
+      return { allowed: false, code: 'INVALID_APPROVAL_CONTEXT', message: 'Approval context must identify both principals and be current' };
+    }
+  }
+  const samePerson = input.approverActorId === input.reviewerActorId ||
+    (approvalContext !== undefined && approvalContext.approverPrincipalId === approvalContext.reviewerPrincipalId);
+
   if (samePerson || wantsSinglePerson) {
-    if (!input.smeSinglePersonModeEnabled || !wantsSinglePerson) {
+    if (input.smeSinglePersonModeEnabled !== true || !wantsSinglePerson) {
       return {
         allowed: false,
         code: samePerson
@@ -177,8 +204,8 @@ export function evaluateSmeSeparationOfDuties(
       smeSinglePersonMode: true,
       selfReviewMarker: true,
       singlePersonModeOptInAt: input.singlePersonModeOptInAt,
-      confirmationStage1At: input.stage1Confirmation.confirmedAt,
-      confirmationStage2At: input.stage2Confirmation.confirmedAt,
+      confirmationStage1At: stage1Confirmation.confirmedAt,
+      confirmationStage2At: stage2Confirmation.confirmedAt,
     });
 
     if (!parsed.success) {
@@ -197,8 +224,8 @@ export function evaluateSmeSeparationOfDuties(
       record: parsed.data,
       auditTrail: {
         selfReviewMarker: true,
-        stage1ConfirmationId: input.stage1Confirmation.confirmationId,
-        stage2ConfirmationId: input.stage2Confirmation.confirmationId,
+        stage1ConfirmationId: stage1Confirmation.confirmationId,
+        stage2ConfirmationId: stage2Confirmation.confirmationId,
         confirmationSeparationMs: t2 - t1,
       },
     };
@@ -211,8 +238,8 @@ export function evaluateSmeSeparationOfDuties(
     smeSinglePersonMode: false,
     selfReviewMarker: false,
     singlePersonModeOptInAt: null,
-    confirmationStage1At: input.stage1Confirmation.confirmedAt,
-    confirmationStage2At: input.stage2Confirmation.confirmedAt,
+    confirmationStage1At: stage1Confirmation.confirmedAt,
+    confirmationStage2At: stage2Confirmation.confirmedAt,
   });
 
   if (!parsed.success) {
@@ -231,8 +258,8 @@ export function evaluateSmeSeparationOfDuties(
     record: parsed.data,
     auditTrail: {
       selfReviewMarker: false,
-      stage1ConfirmationId: input.stage1Confirmation.confirmationId,
-      stage2ConfirmationId: input.stage2Confirmation.confirmationId,
+      stage1ConfirmationId: stage1Confirmation.confirmationId,
+      stage2ConfirmationId: stage2Confirmation.confirmationId,
       confirmationSeparationMs: t2 - t1,
     },
   };
