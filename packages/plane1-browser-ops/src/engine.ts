@@ -17,7 +17,10 @@ import {
   type Route,
   type WebSocketRoute,
 } from 'playwright';
-import { BrowserOpsEventEmitter } from './events.ts';
+import {
+  type BrowserOpsDrawerEvent,
+  BrowserOpsEventEmitter,
+} from './events.ts';
 import {
   BrowserActionGuard,
   computeInputValueSha256,
@@ -75,6 +78,7 @@ import {
   type ScreenshotResult,
   type ScreenshotViewportInput,
   ScreenshotViewportInputSchema,
+  type SensitiveFieldDescriptor,
   type SnapshotElement,
   type SnapshotInput,
   SnapshotInputSchema,
@@ -94,6 +98,17 @@ const DEFAULT_MAX_INLINE_PREVIEW_BYTES = 512 * 1024;
 const MAX_CONSOLE_ERRORS_STORED = 100;
 const MAX_NETWORK_FAILURES_STORED = 100;
 const MAX_TRACE_ENTRIES_STORED = 200;
+const MAX_KNOWN_SENSITIVE_VALUES = 64;
+const EVENT_URL_KEYS = new Set(['url', 'urlBefore', 'urlAfter', 'targetUrl']);
+const EVENT_TEXT_KEYS = new Set([
+  'selector',
+  'reason',
+  'message',
+  'failureText',
+  'title',
+  'loggedValue',
+  'loggedText',
+]);
 
 interface FetchRequestPausedEvent {
   requestId: string;
@@ -127,6 +142,7 @@ interface ManagedSession {
   consoleErrors: ConsoleErrorEntry[];
   networkFailures: NetworkFailureEntry[];
   actionTrace: ActionTraceEntry[];
+  knownSensitiveValues: string[];
   pendingHumanConfirmation: {
     targetUrl: string;
     selector: string;
@@ -395,7 +411,7 @@ export class BrowserOpsEngine {
     const closeBlockedPopup = (blockedUrl: string, reason: string): void => {
       if (closedByGuard) return;
       closedByGuard = true;
-      this.events.publish({
+      this.publishRedactedEvent({
         sessionId: session.sessionId,
         type: 'action_blocked',
         url: blockedUrl,
@@ -552,7 +568,7 @@ export class BrowserOpsEngine {
           session.blockedFrames.set(options.frame, { url: blockedUrl, reason });
         }
       }
-      this.events.publish({
+      this.publishRedactedEvent({
         sessionId: session.sessionId,
         type: 'action_blocked',
         url: blockedUrl,
@@ -711,7 +727,7 @@ export class BrowserOpsEngine {
     await session.context.routeWebSocket('**/*', async (ws: WebSocketRoute) => {
       const wsUrl = ws.url();
       const rejectWs = async (reason: string): Promise<void> => {
-        this.events.publish({
+        this.publishRedactedEvent({
           sessionId: session.sessionId,
           type: 'action_blocked',
           url: wsUrl,
@@ -759,6 +775,102 @@ export class BrowserOpsEngine {
     });
   }
 
+  private rememberSensitiveValue(session: ManagedSession, rawValue: string): void {
+    if (rawValue.length < 4 || session.knownSensitiveValues.includes(rawValue)) return;
+    session.knownSensitiveValues.push(rawValue);
+    if (session.knownSensitiveValues.length > MAX_KNOWN_SENSITIVE_VALUES) {
+      session.knownSensitiveValues.shift();
+    }
+  }
+
+  private redactPlaywrightError(
+    error: unknown,
+    session?: ManagedSession,
+    extraSecrets?: readonly string[],
+  ): Error {
+    const secrets = [
+      ...(session?.knownSensitiveValues ?? []),
+      ...(extraSecrets ?? []),
+    ];
+    const scrub = (text: string): string => {
+      const withExtra =
+        extraSecrets && extraSecrets.length > 0
+          ? this.guard.scrubSensitiveText(text, [...extraSecrets])
+          : text;
+      return this.guard.redactSensitiveText(withExtra, secrets);
+    };
+    const rawMsg = error instanceof Error ? error.message : String(error);
+    const sanitized = new Error(scrub(rawMsg));
+    if (error instanceof Error) {
+      sanitized.name = error.name;
+      if (error.stack) {
+        sanitized.stack = scrub(error.stack);
+      }
+    }
+    return sanitized;
+  }
+
+  private redactElementSemantics(
+    element: ElementSemantics,
+    session?: ManagedSession,
+  ): ElementSemantics {
+    const secrets = session?.knownSensitiveValues;
+    return {
+      ...element,
+      accessibleName: this.guard.redactSensitiveText(element.accessibleName, secrets),
+      textSnippet: this.guard.redactSensitiveText(element.textSnippet, secrets),
+    };
+  }
+
+  private publishRedactedEvent(
+    event: Omit<BrowserOpsDrawerEvent, 'eventId' | 'timestamp'>,
+    session?: ManagedSession,
+  ): void {
+    const secrets = (session ?? this.sessions.get(event.sessionId))?.knownSensitiveValues;
+    const payload: Record<string, unknown> = {};
+    for (const [key, val] of Object.entries(event.payload)) {
+      if (typeof val === 'string') {
+        if (EVENT_URL_KEYS.has(key)) {
+          payload[key] = this.guard.redactSensitiveUrl(val);
+        } else if (EVENT_TEXT_KEYS.has(key)) {
+          payload[key] = this.guard.redactSensitiveText(val, secrets);
+        } else if (key === 'location') {
+          const lineIdx = val.lastIndexOf(':');
+          payload[key] =
+            lineIdx > 0 && /^\d+$/.test(val.slice(lineIdx + 1))
+              ? `${this.guard.redactSensitiveUrl(val.slice(0, lineIdx))}${val.slice(lineIdx)}`
+              : this.guard.redactSensitiveText(val, secrets);
+        } else {
+          payload[key] = val;
+        }
+      } else if (key === 'indicators' && Array.isArray(val)) {
+        payload[key] = val.map((item) =>
+          typeof item === 'string' ? this.guard.redactSensitiveText(item, secrets) : item,
+        );
+      } else if (key === 'elementSemantics' && val && typeof val === 'object') {
+        const sem = val as ElementSemantics;
+        payload[key] = {
+          ...sem,
+          accessibleName:
+            typeof sem.accessibleName === 'string'
+              ? this.guard.redactSensitiveText(sem.accessibleName, secrets)
+              : sem.accessibleName,
+          textSnippet:
+            typeof sem.textSnippet === 'string'
+              ? this.guard.redactSensitiveText(sem.textSnippet, secrets)
+              : sem.textSnippet,
+        };
+      } else {
+        payload[key] = val;
+      }
+    }
+    this.events.publish({
+      ...event,
+      url: this.guard.redactSensitiveUrl(event.url),
+      payload,
+    });
+  }
+
   private attachPageObservers(session: ManagedSession): void {
     const { sessionId, page } = session;
 
@@ -768,20 +880,13 @@ export class BrowserOpsEngine {
         const entry: ConsoleErrorEntry = {
           timestamp: new Date().toISOString(),
           type: 'console.error',
-          message: msg.text().slice(0, 500),
-          location: loc.url ? `${loc.url}:${loc.lineNumber}` : null,
+          message: this.guard.redactSensitiveText(msg.text(), session.knownSensitiveValues).slice(0, 500),
+          location: loc.url ? `${this.guard.redactSensitiveUrl(loc.url)}:${loc.lineNumber}` : null,
         };
         session.consoleErrors.push(entry);
-        if (session.consoleErrors.length > MAX_CONSOLE_ERRORS_STORED) {
-          session.consoleErrors.shift();
-        }
+        if (session.consoleErrors.length > MAX_CONSOLE_ERRORS_STORED) session.consoleErrors.shift();
         session.updatedAt = entry.timestamp;
-        this.events.publish({
-          sessionId,
-          type: 'console_error',
-          url: page.url(),
-          payload: { ...entry },
-        });
+        this.publishRedactedEvent({ sessionId, type: 'console_error', url: page.url(), payload: { ...entry } }, session);
       }
     });
 
@@ -789,63 +894,42 @@ export class BrowserOpsEngine {
       const entry: ConsoleErrorEntry = {
         timestamp: new Date().toISOString(),
         type: 'pageerror',
-        message: err.message.slice(0, 500),
+        message: this.guard.redactSensitiveText(err.message, session.knownSensitiveValues).slice(0, 500),
         location: null,
       };
       session.consoleErrors.push(entry);
-      if (session.consoleErrors.length > MAX_CONSOLE_ERRORS_STORED) {
-        session.consoleErrors.shift();
-      }
+      if (session.consoleErrors.length > MAX_CONSOLE_ERRORS_STORED) session.consoleErrors.shift();
       session.updatedAt = entry.timestamp;
-      this.events.publish({
-        sessionId,
-        type: 'console_error',
-        url: page.url(),
-        payload: { ...entry },
-      });
+      this.publishRedactedEvent({ sessionId, type: 'console_error', url: page.url(), payload: { ...entry } }, session);
     });
 
     page.on('requestfailed', (req) => {
       const entry: NetworkFailureEntry = {
         timestamp: new Date().toISOString(),
-        url: req.url().slice(0, 512),
+        url: this.guard.redactSensitiveUrl(req.url()).slice(0, 512),
         method: req.method(),
         status: null,
-        failureText: req.failure()?.errorText ?? 'request_failed',
+        failureText: this.guard.redactSensitiveText(req.failure()?.errorText ?? 'request_failed', session.knownSensitiveValues),
       };
       session.networkFailures.push(entry);
-      if (session.networkFailures.length > MAX_NETWORK_FAILURES_STORED) {
-        session.networkFailures.shift();
-      }
+      if (session.networkFailures.length > MAX_NETWORK_FAILURES_STORED) session.networkFailures.shift();
       session.updatedAt = entry.timestamp;
-      this.events.publish({
-        sessionId,
-        type: 'network_failure',
-        url: page.url(),
-        payload: { ...entry },
-      });
+      this.publishRedactedEvent({ sessionId, type: 'network_failure', url: page.url(), payload: { ...entry } }, session);
     });
 
     page.on('response', (res) => {
       if (res.status() >= 400) {
         const entry: NetworkFailureEntry = {
           timestamp: new Date().toISOString(),
-          url: res.url().slice(0, 512),
+          url: this.guard.redactSensitiveUrl(res.url()).slice(0, 512),
           method: res.request().method(),
           status: res.status(),
-          failureText: `HTTP ${res.status()} ${res.statusText()}`.trim(),
+          failureText: this.guard.redactSensitiveText(`HTTP ${res.status()} ${res.statusText()}`.trim(), session.knownSensitiveValues),
         };
         session.networkFailures.push(entry);
-        if (session.networkFailures.length > MAX_NETWORK_FAILURES_STORED) {
-          session.networkFailures.shift();
-        }
+        if (session.networkFailures.length > MAX_NETWORK_FAILURES_STORED) session.networkFailures.shift();
         session.updatedAt = entry.timestamp;
-        this.events.publish({
-          sessionId,
-          type: 'network_failure',
-          url: page.url(),
-          payload: { ...entry },
-        });
+        this.publishRedactedEvent({ sessionId, type: 'network_failure', url: page.url(), payload: { ...entry } }, session);
       }
     });
   }
@@ -880,6 +964,7 @@ export class BrowserOpsEngine {
           releasePromise = (async () => {
             session.status = 'closed';
             session.blockedFrameIds.clear();
+            session.knownSensitiveValues.length = 0;
             if (this.sessions.get(session.sessionId) === session) {
               this.sessions.delete(session.sessionId);
             }
@@ -905,6 +990,7 @@ export class BrowserOpsEngine {
       consoleErrors: [],
       networkFailures: [],
       actionTrace: [],
+      knownSensitiveValues: [],
       pendingHumanConfirmation: null,
       captchaPaused: false,
       updatedAt: new Date().toISOString(),
@@ -1037,7 +1123,7 @@ export class BrowserOpsEngine {
 
       this.sessions.set(sessionId, session);
       sessionRegistered = true;
-      this.events.publish({
+      this.publishRedactedEvent({
         sessionId,
         type: 'session_opened',
         url: 'about:blank',
@@ -1093,8 +1179,28 @@ export class BrowserOpsEngine {
     session: ManagedSession,
     entry: Omit<ActionTraceEntry, 'timestamp' | 'sessionId'>,
   ): ActionTraceEntry {
+    const secrets = session.knownSensitiveValues;
+    let metadata: Record<string, string | number | boolean | null> | undefined;
+    if (entry.metadata) {
+      metadata = {};
+      for (const [k, v] of Object.entries(entry.metadata)) {
+        metadata[k] =
+          typeof v === 'string' &&
+          k !== 'sha256' &&
+          k !== 'screenshotSha256' &&
+          k !== 'preActionScreenshotSha256'
+            ? this.guard.redactSensitiveText(v, secrets)
+            : v;
+      }
+    }
     const full: ActionTraceEntry = {
       ...entry,
+      url: this.guard.redactSensitiveUrl(entry.url),
+      ...(entry.selector !== undefined
+        ? { selector: this.guard.redactSensitiveText(entry.selector, secrets) }
+        : {}),
+      summary: this.guard.redactSensitiveText(entry.summary, secrets),
+      ...(metadata !== undefined ? { metadata } : {}),
       sessionId: session.sessionId,
       timestamp: new Date().toISOString(),
     };
@@ -1118,10 +1224,15 @@ export class BrowserOpsEngine {
     const fileName = `${seq}-${kind}${safeLabel}.png`;
     const filePath = path.join(session.artifactDir, fileName);
 
-    const pngBuffer = await session.page.screenshot({
-      fullPage: kind === 'full_page',
-      type: 'png',
-    });
+    let pngBuffer: Buffer;
+    try {
+      pngBuffer = await session.page.screenshot({
+        fullPage: kind === 'full_page',
+        type: 'png',
+      });
+    } catch (error) {
+      throw this.redactPlaywrightError(error, session);
+    }
 
     const { width, height } = parsePngDimensions(pngBuffer);
     const sha256 = crypto.createHash('sha256').update(pngBuffer).digest('hex');
@@ -1139,7 +1250,7 @@ export class BrowserOpsEngine {
       byteLength: pngBuffer.byteLength,
       sha256,
       capturedAt: new Date().toISOString(),
-      url: session.page.url(),
+      url: this.guard.redactSensitiveUrl(session.page.url()),
       label: label ?? null,
       inlinePreview: {
         mimeType: 'image/png',
@@ -1153,7 +1264,7 @@ export class BrowserOpsEngine {
     session.latestScreenshot = artifact;
     session.updatedAt = artifact.capturedAt;
 
-    this.events.publish({
+    this.publishRedactedEvent({
       sessionId: session.sessionId,
       type: 'screenshot_captured',
       url: artifact.url,
@@ -1172,46 +1283,52 @@ export class BrowserOpsEngine {
     return artifact;
   }
 
-  private async probeCaptcha(
+  protected async probeCaptcha(
     session: ManagedSession,
     action: BrowserPrimitiveName,
     traceId: string,
     startedAt: number,
+    options: { captureScreenshot?: boolean } = {},
   ): Promise<CaptchaHumanTakeoverResult | null> {
-    const probe: CaptchaPageProbeInput = await session.page.evaluate(() => {
-      const captchaSelectors = [
-        '.g-recaptcha',
-        '#g-recaptcha',
-        '.h-captcha',
-        '.cf-turnstile',
-        '#challenge-running',
-        '#cf-challenge-running',
-        'altcha-widget',
-        '[data-captcha]',
-        '[data-sitekey]',
-        '#captcha-box',
-        '.geetest_holder',
-      ];
-      const matchedDomSelectors = captchaSelectors.filter((sel) => {
-        try {
-          return document.querySelector(sel) !== null;
-        } catch {
-          return false;
-        }
+    let probe: CaptchaPageProbeInput;
+    try {
+      probe = await session.page.evaluate(() => {
+        const captchaSelectors = [
+          '.g-recaptcha',
+          '#g-recaptcha',
+          '.h-captcha',
+          '.cf-turnstile',
+          '#challenge-running',
+          '#cf-challenge-running',
+          'altcha-widget',
+          '[data-captcha]',
+          '[data-sitekey]',
+          '#captcha-box',
+          '.geetest_holder',
+        ];
+        const matchedDomSelectors = captchaSelectors.filter((sel) => {
+          try {
+            return document.querySelector(sel) !== null;
+          } catch {
+            return false;
+          }
+        });
+
+        const iframeSrcs = Array.from(document.querySelectorAll('iframe'))
+          .map((el) => el.getAttribute('src') ?? '')
+          .filter(Boolean);
+
+        return {
+          url: window.location.href,
+          title: document.title ?? '',
+          bodyTextSnippet: (document.body?.innerText ?? '').slice(0, 2000),
+          iframeSrcs,
+          matchedDomSelectors,
+        };
       });
-
-      const iframeSrcs = Array.from(document.querySelectorAll('iframe'))
-        .map((el) => el.getAttribute('src') ?? '')
-        .filter(Boolean);
-
-      return {
-        url: window.location.href,
-        title: document.title ?? '',
-        bodyTextSnippet: (document.body?.innerText ?? '').slice(0, 2000),
-        iframeSrcs,
-        matchedDomSelectors,
-      };
-    });
+    } catch (error) {
+      throw this.redactPlaywrightError(error, session);
+    }
 
     const result = this.guard.detectCaptcha(probe);
     if (!result.detected) {
@@ -1221,50 +1338,55 @@ export class BrowserOpsEngine {
 
     session.captchaPaused = true;
     session.status = 'paused_captcha';
-    const screenshot = await this.captureScreenshotArtifact(
-      session,
-      'viewport',
-      'captcha-pause',
-      false,
-    );
+    const captureScreenshot = options.captureScreenshot ?? true;
+    const screenshot = captureScreenshot
+      ? await this.captureScreenshotArtifact(session, 'viewport', 'captcha-pause', false)
+      : null;
 
     const message =
       'CAPTCHA or anti-bot human verification detected. Automation paused immediately; human takeover required (bypass forbidden).';
+    const redactedUrl = this.guard.redactSensitiveUrl(session.page.url());
+    const redactedIndicators = result.indicators.map((ind) =>
+      this.guard.redactSensitiveText(ind, session.knownSensitiveValues),
+    );
 
     this.recordTrace(session, {
       traceId,
       action,
       status: 'paused_captcha',
       durationMs: Date.now() - startedAt,
-      url: session.page.url(),
-      summary: `${message} [${result.indicators.join(', ')}]`,
+      url: redactedUrl,
+      summary: `${message} [${redactedIndicators.join(', ')}]`,
       redacted: false,
       metadata: {
-        indicatorCount: result.indicators.length,
-        screenshotSha256: screenshot.sha256,
+        indicatorCount: redactedIndicators.length,
+        screenshotSha256: screenshot ? screenshot.sha256 : null,
       },
     });
 
-    this.events.publish({
-      sessionId: session.sessionId,
-      type: 'captcha_detected',
-      url: session.page.url(),
-      payload: {
-        action,
-        indicators: result.indicators,
-        screenshotPath: screenshot.path,
-        screenshotSha256: screenshot.sha256,
-        message,
+    this.publishRedactedEvent(
+      {
+        sessionId: session.sessionId,
+        type: 'captcha_detected',
+        url: redactedUrl,
+        payload: {
+          action,
+          indicators: redactedIndicators,
+          screenshotPath: screenshot ? screenshot.path : null,
+          screenshotSha256: screenshot ? screenshot.sha256 : null,
+          message,
+        },
       },
-    });
+      session,
+    );
 
     return {
       ok: false,
       code: 'CAPTCHA_HUMAN_TAKEOVER_REQUIRED',
       action,
       sessionId: session.sessionId,
-      url: session.page.url(),
-      indicators: result.indicators,
+      url: redactedUrl,
+      indicators: redactedIndicators,
       message,
       preActionScreenshot: screenshot,
       traceId,
@@ -1275,103 +1397,126 @@ export class BrowserOpsEngine {
     page: Page,
     selector: string,
     timeoutMs: number,
+    session?: ManagedSession,
   ): Promise<ElementSemantics> {
     const locator = page.locator(selector).first();
-    await locator.waitFor({ state: 'attached', timeout: timeoutMs });
+    let raw: {
+      semantics: Omit<ElementSemantics, 'isSensitiveInput'>;
+      desc: SensitiveFieldDescriptor;
+    };
+    try {
+      await locator.waitFor({ state: 'attached', timeout: timeoutMs });
+      raw = await locator.evaluate((el) => {
+        const htmlEl = el as HTMLElement;
+        const tagName = el.tagName.toLowerCase();
+        const inputEl = el as HTMLInputElement;
+        const typeAttr = el.getAttribute('type');
+        const roleAttr = el.getAttribute('role');
+        const ariaLabel = el.getAttribute('aria-label') ?? '';
+        const titleAttr = el.getAttribute('title') ?? '';
+        const placeholderAttr = el.getAttribute('placeholder') ?? '';
+        const autocompleteAttr = (el.getAttribute('autocomplete') ?? '').toLowerCase();
+        const nameAttr = el.getAttribute('name') ?? '';
+        const idAttr = el.getAttribute('id') ?? '';
+        const textContent = (htmlEl.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
 
-    return locator.evaluate((el) => {
-      const htmlEl = el as HTMLElement;
-      const tagName = el.tagName.toLowerCase();
-      const inputEl = el as HTMLInputElement;
-      const typeAttr = el.getAttribute('type');
-      const roleAttr = el.getAttribute('role');
-      const ariaLabel = el.getAttribute('aria-label') ?? '';
-      const titleAttr = el.getAttribute('title') ?? '';
-      const placeholderAttr = el.getAttribute('placeholder') ?? '';
-      const autocompleteAttr = (el.getAttribute('autocomplete') ?? '').toLowerCase();
-      const nameAttr = el.getAttribute('name') ?? '';
-      const idAttr = el.getAttribute('id') ?? '';
-      const textContent = (htmlEl.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
-
-      let associatedLabel = '';
-      if (idAttr) {
-        const labelEl = document.querySelector(`label[for="${CSS.escape(idAttr)}"]`);
-        if (labelEl) {
-          associatedLabel = (labelEl.textContent ?? '').replace(/\s+/g, ' ').trim();
+        let associatedLabel = '';
+        if (idAttr) {
+          const labelEl = document.querySelector(`label[for="${CSS.escape(idAttr)}"]`);
+          if (labelEl) {
+            associatedLabel = (labelEl.textContent ?? '').replace(/\s+/g, ' ').trim();
+          }
         }
-      }
-      if (!associatedLabel) {
-        const parentLabel = el.closest('label');
-        if (parentLabel) {
-          associatedLabel = (parentLabel.textContent ?? '').replace(/\s+/g, ' ').trim();
+        if (!associatedLabel) {
+          const parentLabel = el.closest('label');
+          if (parentLabel) {
+            associatedLabel = (parentLabel.textContent ?? '').replace(/\s+/g, ' ').trim();
+          }
         }
-      }
 
-      const valueForButton =
-        tagName === 'input' && (typeAttr === 'submit' || typeAttr === 'button')
-          ? inputEl.value
-          : '';
+        const attributes: Record<string, string> = {};
+        for (const attr of Array.from(el.attributes)) {
+          attributes[attr.name] = attr.value;
+        }
 
-      const accessibleName = (
-        ariaLabel ||
-        associatedLabel ||
-        textContent ||
-        valueForButton ||
-        titleAttr ||
-        placeholderAttr
-      ).slice(0, 160);
+        const valueForButton =
+          tagName === 'input' && (typeAttr === 'submit' || typeAttr === 'button')
+            ? inputEl.value
+            : '';
 
-      const style = window.getComputedStyle(htmlEl);
-      const rect = htmlEl.getBoundingClientRect();
-      const visible =
-        style.display !== 'none' &&
-        style.visibility !== 'hidden' &&
-        Number(style.opacity) !== 0 &&
-        rect.width > 0 &&
-        rect.height > 0;
+        const accessibleName = (
+          ariaLabel ||
+          associatedLabel ||
+          textContent ||
+          valueForButton ||
+          titleAttr ||
+          placeholderAttr
+        ).slice(0, 160);
 
-      const disabled =
-        el.hasAttribute('disabled') || el.getAttribute('aria-disabled') === 'true';
+        const style = window.getComputedStyle(htmlEl);
+        const rect = htmlEl.getBoundingClientRect();
+        const visible =
+          style.display !== 'none' &&
+          style.visibility !== 'hidden' &&
+          Number(style.opacity) !== 0 &&
+          rect.width > 0 &&
+          rect.height > 0;
 
-      const inferredRole =
-        roleAttr ||
-        (tagName === 'a'
-          ? 'link'
-          : tagName === 'button'
-            ? 'button'
-            : tagName === 'textarea'
-              ? 'textbox'
-              : tagName === 'select'
-                ? 'combobox'
-                : tagName === 'input'
-                  ? typeAttr === 'checkbox'
-                    ? 'checkbox'
-                    : typeAttr === 'radio'
-                      ? 'radio'
-                      : typeAttr === 'submit' || typeAttr === 'button'
-                        ? 'button'
-                        : 'textbox'
-                  : tagName);
+        const disabled =
+          el.hasAttribute('disabled') || el.getAttribute('aria-disabled') === 'true';
 
-      const isSensitiveInput =
-        (tagName === 'input' && (typeAttr ?? '').toLowerCase() === 'password') ||
-        autocompleteAttr.includes('password') ||
-        /password|passwd|pwd|secret|token|cvv|passcode|密码|口令/i.test(
-          `${nameAttr} ${idAttr} ${ariaLabel} ${associatedLabel}`,
-        );
+        const inferredRole =
+          roleAttr ||
+          (tagName === 'a'
+            ? 'link'
+            : tagName === 'button'
+              ? 'button'
+              : tagName === 'textarea'
+                ? 'textbox'
+                : tagName === 'select'
+                  ? 'combobox'
+                  : tagName === 'input'
+                    ? typeAttr === 'checkbox'
+                      ? 'checkbox'
+                      : typeAttr === 'radio'
+                        ? 'radio'
+                        : typeAttr === 'submit' || typeAttr === 'button'
+                          ? 'button'
+                          : 'textbox'
+                    : tagName);
 
-      return {
-        tagName,
-        role: inferredRole,
-        type: typeAttr,
-        accessibleName,
-        textSnippet: textContent.slice(0, 160),
-        inForm: el.closest('form') !== null,
-        disabled,
-        visible,
-        isSensitiveInput,
-      };
-    });
+        return {
+          semantics: {
+            tagName,
+            role: inferredRole,
+            type: typeAttr,
+            accessibleName,
+            textSnippet: textContent.slice(0, 160),
+            inForm: el.closest('form') !== null,
+            disabled,
+            visible,
+          },
+          desc: {
+            tagName,
+            type: typeAttr,
+            autocomplete: autocompleteAttr,
+            name: nameAttr,
+            id: idAttr,
+            ariaLabel,
+            placeholder: placeholderAttr,
+            associatedLabel,
+            attributes,
+          },
+        };
+      });
+    } catch (error) {
+      throw this.redactPlaywrightError(error, session);
+    }
+
+    return {
+      ...raw.semantics,
+      isSensitiveInput: this.guard.isSensitiveFieldDescriptor({ ...raw.desc, selector }),
+    };
   }
 
   // =========================================================================
@@ -1396,7 +1541,7 @@ export class BrowserOpsEngine {
           redacted: false,
         });
       }
-      this.events.publish({
+      this.publishRedactedEvent({
         sessionId: input.sessionId,
         type: 'action_blocked',
         url: input.url,
@@ -1411,8 +1556,8 @@ export class BrowserOpsEngine {
         code: 'POLICY_URL_BLOCKED',
         action: 'openUrl',
         sessionId: input.sessionId,
-        targetUrl: input.url,
-        reason: policyDecision.reason,
+        targetUrl: this.guard.redactSensitiveUrl(input.url),
+        reason: this.guard.redactSensitiveText(policyDecision.reason),
         traceId,
       };
     }
@@ -1423,7 +1568,7 @@ export class BrowserOpsEngine {
     }
     const { session } = ensured;
     session.lastNavigationBlock = null;
-    this.events.publish({
+    this.publishRedactedEvent({
       sessionId: input.sessionId,
       type: 'action_started',
       url: input.url,
@@ -1435,24 +1580,29 @@ export class BrowserOpsEngine {
       blockedReason: string,
       summaryPrefix: string,
     ): Promise<PolicyBlockedResult> => {
+      const safeUrl = this.guard.redactSensitiveUrl(blockedUrl);
+      const safeReason = this.guard.redactSensitiveText(
+        blockedReason,
+        session.knownSensitiveValues,
+      );
       await this.resetPageToBlank(session.page);
       this.recordTrace(session, {
         traceId,
         action: 'openUrl',
         status: 'blocked_policy',
         durationMs: Date.now() - startedAt,
-        url: blockedUrl,
-        summary: `${summaryPrefix}: ${blockedReason}`,
+        url: safeUrl,
+        summary: `${summaryPrefix}: ${safeReason}`,
         redacted: false,
       });
-      this.events.publish({
+      this.publishRedactedEvent({
         sessionId: input.sessionId,
         type: 'action_blocked',
-        url: blockedUrl,
+        url: safeUrl,
         payload: {
           action: 'openUrl',
           code: 'POLICY_URL_BLOCKED',
-          reason: blockedReason,
+          reason: safeReason,
         },
       });
       return {
@@ -1460,8 +1610,8 @@ export class BrowserOpsEngine {
         code: 'POLICY_URL_BLOCKED',
         action: 'openUrl',
         sessionId: input.sessionId,
-        targetUrl: blockedUrl,
-        reason: blockedReason,
+        targetUrl: safeUrl,
+        reason: safeReason,
         traceId,
       };
     };
@@ -1486,7 +1636,7 @@ export class BrowserOpsEngine {
           'Blocked navigation/redirect',
         );
       }
-      throw error;
+      throw this.redactPlaywrightError(error, session);
     }
 
     const finalUrl = session.page.url();
@@ -1515,7 +1665,7 @@ export class BrowserOpsEngine {
       if (blocked) {
         return blockOpenUrl(blocked.url, blocked.reason, 'Blocked secondary navigation');
       }
-      throw error;
+      throw this.redactPlaywrightError(error, session);
     }
 
     const postSecondaryBlock = await this.checkPostNavigationSecondaryBlock(
@@ -1535,30 +1685,33 @@ export class BrowserOpsEngine {
     session.pendingHumanConfirmation = null;
     const durationMs = Date.now() - startedAt;
 
+    const redactedFinalUrl = this.guard.redactSensitiveUrl(finalUrl);
+    const safeTitle = this.guard.redactSensitiveText(title, session.knownSensitiveValues);
+
     this.recordTrace(session, {
       traceId,
       action: 'openUrl',
       status: 'succeeded',
       durationMs,
-      url: finalUrl,
-      summary: `Opened ${finalUrl} (${title || 'untitled'})`,
+      url: redactedFinalUrl,
+      summary: `Opened ${redactedFinalUrl} (${safeTitle || 'untitled'})`,
       redacted: false,
       metadata: { httpStatus: response?.status() ?? null },
     });
 
-    this.events.publish({
+    this.publishRedactedEvent({
       sessionId: input.sessionId,
       type: 'navigation',
-      url: finalUrl,
-      payload: { title, httpStatus: response?.status() ?? null, durationMs },
+      url: redactedFinalUrl,
+      payload: { title: safeTitle, httpStatus: response?.status() ?? null, durationMs },
     });
 
     return {
       ok: true,
       action: 'openUrl',
       sessionId: input.sessionId,
-      url: finalUrl,
-      title,
+      url: redactedFinalUrl,
+      title: safeTitle,
       httpStatus: response?.status() ?? null,
       durationMs,
       traceId,
@@ -1585,7 +1738,12 @@ export class BrowserOpsEngine {
 
     const timeout = input.timeoutMs ?? this.defaultTimeoutMs;
     const urlBefore = session.page.url();
-    const element = await this.inspectElementSemantics(session.page, input.selector, timeout);
+    const element = await this.inspectElementSemantics(
+      session.page,
+      input.selector,
+      timeout,
+      session,
+    );
 
     const evaluation = this.guard.evaluateAction({
       sessionId: input.sessionId,
@@ -1596,7 +1754,14 @@ export class BrowserOpsEngine {
       requireHumanConfirm: input.requireHumanConfirm,
       risk: input.risk,
       humanConfirmationReceipt: input.humanConfirmationReceipt,
+      extraSecrets: session.knownSensitiveValues,
     });
+
+    const redactedUrlBefore = this.guard.redactSensitiveUrl(urlBefore);
+    const safeSelector = this.guard.redactSensitiveText(
+      input.selector,
+      session.knownSensitiveValues,
+    );
 
     if (evaluation.decision === 'needs_human_confirmation') {
       const preActionScreenshot = await this.captureScreenshotArtifact(
@@ -1605,11 +1770,16 @@ export class BrowserOpsEngine {
         'pre-confirm-click',
         false,
       );
+      const safeElement = this.redactElementSemantics(element, session);
+      const safeReason = this.guard.redactSensitiveText(
+        evaluation.reason,
+        session.knownSensitiveValues,
+      );
       session.status = 'waiting_human_confirmation';
       session.pendingHumanConfirmation = {
-        targetUrl: urlBefore,
-        selector: input.selector,
-        reason: evaluation.reason,
+        targetUrl: redactedUrlBefore,
+        selector: safeSelector,
+        reason: safeReason,
         requestedAt: new Date().toISOString(),
       };
 
@@ -1618,9 +1788,9 @@ export class BrowserOpsEngine {
         action: 'click',
         status: 'needs_human_confirmation',
         durationMs: Date.now() - startedAt,
-        url: urlBefore,
-        selector: input.selector,
-        summary: `Paused click on "${element.accessibleName || input.selector}": human confirmation required`,
+        url: redactedUrlBefore,
+        selector: safeSelector,
+        summary: `Paused click on "${safeElement.accessibleName || safeSelector}": human confirmation required`,
         redacted: false,
         metadata: {
           signals: evaluation.matchedSignals.join(','),
@@ -1628,16 +1798,16 @@ export class BrowserOpsEngine {
         },
       });
 
-      this.events.publish({
+      this.publishRedactedEvent({
         sessionId: input.sessionId,
         type: 'human_confirmation_required',
-        url: urlBefore,
+        url: redactedUrlBefore,
         payload: {
           action: 'click',
-          selector: input.selector,
-          reason: evaluation.reason,
+          selector: safeSelector,
+          reason: safeReason,
           matchedSignals: evaluation.matchedSignals,
-          elementSemantics: element,
+          elementSemantics: safeElement,
           preActionScreenshot: {
             path: preActionScreenshot.path,
             sha256: preActionScreenshot.sha256,
@@ -1652,42 +1822,49 @@ export class BrowserOpsEngine {
         code: 'NEEDS_HUMAN_CONFIRMATION',
         action: 'click',
         sessionId: input.sessionId,
-        targetUrl: urlBefore,
-        selector: input.selector,
+        targetUrl: redactedUrlBefore,
+        selector: safeSelector,
         riskLevel: 'irreversible',
-        reason: evaluation.reason,
+        reason: safeReason,
         matchedSignals: evaluation.matchedSignals,
-        elementSemantics: element,
+        elementSemantics: safeElement,
         preActionScreenshot,
         requiredConfirmationPayload: {
           sessionId: input.sessionId,
           action: 'click',
-          targetUrl: urlBefore,
-          selector: input.selector,
+          targetUrl: this.guard.formatConfirmationTargetUrl(urlBefore),
+          selector: this.guard.formatConfirmationSelector(
+            input.selector,
+            session.knownSensitiveValues,
+          ),
         },
         traceId,
       };
     }
 
     if (evaluation.decision === 'invalid_receipt') {
+      const safeReason = this.guard.redactSensitiveText(
+        evaluation.reason,
+        session.knownSensitiveValues,
+      );
       this.recordTrace(session, {
         traceId,
         action: 'click',
         status: 'blocked_policy',
         durationMs: Date.now() - startedAt,
-        url: urlBefore,
-        selector: input.selector,
-        summary: `Rejected click: ${evaluation.reason}`,
+        url: redactedUrlBefore,
+        selector: safeSelector,
+        summary: `Rejected click: ${safeReason}`,
         redacted: false,
       });
-      this.events.publish({
+      this.publishRedactedEvent({
         sessionId: input.sessionId,
         type: 'action_blocked',
-        url: urlBefore,
+        url: redactedUrlBefore,
         payload: {
           action: 'click',
           code: 'INVALID_CONFIRMATION_RECEIPT',
-          reason: evaluation.reason,
+          reason: safeReason,
         },
       });
       return {
@@ -1695,20 +1872,24 @@ export class BrowserOpsEngine {
         code: 'INVALID_CONFIRMATION_RECEIPT',
         action: 'click',
         sessionId: input.sessionId,
-        targetUrl: urlBefore,
-        reason: evaluation.reason,
+        targetUrl: redactedUrlBefore,
+        reason: safeReason,
         traceId,
       };
     }
 
-    this.events.publish({
+    this.publishRedactedEvent({
       sessionId: input.sessionId,
       type: 'action_started',
-      url: urlBefore,
-      payload: { action: 'click', selector: input.selector },
+      url: redactedUrlBefore,
+      payload: { action: 'click', selector: safeSelector },
     });
 
-    await session.page.locator(input.selector).first().click({ timeout });
+    try {
+      await session.page.locator(input.selector).first().click({ timeout });
+    } catch (error) {
+      throw this.redactPlaywrightError(error, session);
+    }
     session.status = 'active';
     session.pendingHumanConfirmation = null;
 
@@ -1721,8 +1902,8 @@ export class BrowserOpsEngine {
         code: 'POLICY_URL_BLOCKED',
         action: 'click',
         sessionId: input.sessionId,
-        targetUrl: urlAfter,
-        reason: `Click navigated to blocked URL: ${postUrlCheck.reason}`,
+        targetUrl: this.guard.redactSensitiveUrl(urlAfter),
+        reason: `Click navigated to blocked URL: ${this.guard.redactSensitiveText(postUrlCheck.reason)}`,
         traceId,
       };
     }
@@ -1733,29 +1914,30 @@ export class BrowserOpsEngine {
     }
 
     const durationMs = Date.now() - startedAt;
+    const redactedUrlAfter = this.guard.redactSensitiveUrl(urlAfter);
     this.recordTrace(session, {
       traceId,
       action: 'click',
       status: 'succeeded',
       durationMs,
-      url: urlAfter,
-      selector: input.selector,
-      summary: `Clicked "${element.accessibleName || input.selector}"`,
+      url: redactedUrlAfter,
+      selector: safeSelector,
+      summary: `Clicked "${element.accessibleName || safeSelector}"`,
       redacted: false,
       metadata: {
         confirmedByReceiptId: evaluation.confirmedByReceiptId,
       },
     });
 
-    this.events.publish({
+    this.publishRedactedEvent({
       sessionId: input.sessionId,
       type: 'action_completed',
-      url: urlAfter,
+      url: redactedUrlAfter,
       payload: {
         action: 'click',
-        selector: input.selector,
-        urlBefore,
-        urlAfter,
+        selector: safeSelector,
+        urlBefore: redactedUrlBefore,
+        urlAfter: redactedUrlAfter,
         confirmedByReceiptId: evaluation.confirmedByReceiptId,
         durationMs,
       },
@@ -1765,9 +1947,9 @@ export class BrowserOpsEngine {
       ok: true,
       action: 'click',
       sessionId: input.sessionId,
-      selector: input.selector,
-      urlBefore,
-      urlAfter,
+      selector: safeSelector,
+      urlBefore: redactedUrlBefore,
+      urlAfter: redactedUrlAfter,
       confirmedByReceiptId: evaluation.confirmedByReceiptId,
       durationMs,
       traceId,
@@ -1794,7 +1976,12 @@ export class BrowserOpsEngine {
 
     const timeout = input.timeoutMs ?? this.defaultTimeoutMs;
     const currentUrl = session.page.url();
-    const element = await this.inspectElementSemantics(session.page, input.selector, timeout);
+    const element = await this.inspectElementSemantics(
+      session.page,
+      input.selector,
+      timeout,
+      session,
+    );
     const newlineBlock = this.checkNewlineInputPolicy({
       action: 'fill',
       sessionId: input.sessionId,
@@ -1823,7 +2010,18 @@ export class BrowserOpsEngine {
       element,
       explicitSensitive: input.sensitive,
     });
+    if (isSensitive) {
+      this.rememberSensitiveValue(session, input.value);
+    }
     const { value: loggedValue, redacted } = this.guard.redactValue(input.value, isSensitive);
+    const safeLoggedValue = redacted
+      ? loggedValue
+      : this.guard.redactSensitiveText(loggedValue, session.knownSensitiveValues);
+    const safeSelector = this.guard.redactSensitiveText(
+      input.selector,
+      session.knownSensitiveValues,
+    );
+    const redactedCurrentUrl = this.guard.redactSensitiveUrl(currentUrl);
 
     const inputSha256 = computeInputValueSha256(input.value);
     const evaluation = this.guard.evaluateAction({
@@ -1836,6 +2034,7 @@ export class BrowserOpsEngine {
       requireHumanConfirm: input.requireHumanConfirm,
       risk: input.risk,
       humanConfirmationReceipt: input.humanConfirmationReceipt,
+      extraSecrets: session.knownSensitiveValues,
     });
 
     if (evaluation.decision === 'needs_human_confirmation') {
@@ -1845,11 +2044,16 @@ export class BrowserOpsEngine {
         'pre-confirm-fill',
         false,
       );
+      const safeElement = this.redactElementSemantics(element, session);
+      const safeReason = this.guard.redactSensitiveText(
+        evaluation.reason,
+        session.knownSensitiveValues,
+      );
       session.status = 'waiting_human_confirmation';
       session.pendingHumanConfirmation = {
-        targetUrl: currentUrl,
-        selector: input.selector,
-        reason: evaluation.reason,
+        targetUrl: redactedCurrentUrl,
+        selector: safeSelector,
+        reason: safeReason,
         requestedAt: new Date().toISOString(),
       };
       return {
@@ -1857,18 +2061,21 @@ export class BrowserOpsEngine {
         code: 'NEEDS_HUMAN_CONFIRMATION',
         action: 'fill',
         sessionId: input.sessionId,
-        targetUrl: currentUrl,
-        selector: input.selector,
+        targetUrl: redactedCurrentUrl,
+        selector: safeSelector,
         riskLevel: 'irreversible',
-        reason: evaluation.reason,
+        reason: safeReason,
         matchedSignals: evaluation.matchedSignals,
-        elementSemantics: element,
+        elementSemantics: safeElement,
         preActionScreenshot,
         requiredConfirmationPayload: {
           sessionId: input.sessionId,
           action: 'fill',
-          targetUrl: currentUrl,
-          selector: input.selector,
+          targetUrl: this.guard.formatConfirmationTargetUrl(currentUrl),
+          selector: this.guard.formatConfirmationSelector(
+            input.selector,
+            session.knownSensitiveValues,
+          ),
           inputSha256,
           inputLength: input.value.length,
         },
@@ -1882,27 +2089,23 @@ export class BrowserOpsEngine {
         code: 'INVALID_CONFIRMATION_RECEIPT',
         action: 'fill',
         sessionId: input.sessionId,
-        targetUrl: currentUrl,
-        reason: evaluation.reason,
+        targetUrl: redactedCurrentUrl,
+        reason: this.guard.redactSensitiveText(evaluation.reason, session.knownSensitiveValues),
         traceId,
       };
     }
 
-    this.events.publish({
+    this.publishRedactedEvent({
       sessionId: input.sessionId,
       type: 'action_started',
-      url: currentUrl,
-      payload: { action: 'fill', selector: input.selector, redacted },
+      url: redactedCurrentUrl,
+      payload: { action: 'fill', selector: safeSelector, redacted },
     });
 
     try {
       await session.page.locator(input.selector).first().fill(input.value, { timeout });
     } catch (err) {
-      const rawMsg = err instanceof Error ? err.message : String(err);
-      const safeMsg = isSensitive
-        ? this.guard.scrubSensitiveText(rawMsg, [input.value])
-        : rawMsg;
-      throw new Error(safeMsg);
+      throw this.redactPlaywrightError(err, session, isSensitive ? [input.value] : undefined);
     }
     session.status = 'active';
     session.pendingHumanConfirmation = null;
@@ -1914,23 +2117,23 @@ export class BrowserOpsEngine {
       status: 'succeeded',
       durationMs,
       url: session.page.url(),
-      selector: input.selector,
-      summary: `Filled ${input.selector} with ${loggedValue}`,
+      selector: safeSelector,
+      summary: `Filled ${safeSelector} with ${safeLoggedValue}`,
       redacted,
       metadata: {
-        loggedValue,
+        loggedValue: safeLoggedValue,
         redacted,
       },
     });
 
-    this.events.publish({
+    this.publishRedactedEvent({
       sessionId: input.sessionId,
       type: 'action_completed',
       url: session.page.url(),
       payload: {
         action: 'fill',
-        selector: input.selector,
-        loggedValue,
+        selector: safeSelector,
+        loggedValue: safeLoggedValue,
         redacted,
         durationMs,
       },
@@ -1940,9 +2143,9 @@ export class BrowserOpsEngine {
       ok: true,
       action: 'fill',
       sessionId: input.sessionId,
-      selector: input.selector,
+      selector: safeSelector,
       redacted,
-      loggedValue,
+      loggedValue: safeLoggedValue,
       durationMs,
       traceId,
     };
@@ -1969,7 +2172,12 @@ export class BrowserOpsEngine {
     const timeout = input.timeoutMs ?? this.defaultTimeoutMs;
     const delayMs = input.delayMs ?? 0;
     const currentUrl = session.page.url();
-    const element = await this.inspectElementSemantics(session.page, input.selector, timeout);
+    const element = await this.inspectElementSemantics(
+      session.page,
+      input.selector,
+      timeout,
+      session,
+    );
     const newlineBlock = this.checkNewlineInputPolicy({
       action: 'type',
       sessionId: input.sessionId,
@@ -1998,7 +2206,18 @@ export class BrowserOpsEngine {
       element,
       explicitSensitive: input.sensitive,
     });
+    if (isSensitive) {
+      this.rememberSensitiveValue(session, input.text);
+    }
     const { value: loggedText, redacted } = this.guard.redactValue(input.text, isSensitive);
+    const safeLoggedText = redacted
+      ? loggedText
+      : this.guard.redactSensitiveText(loggedText, session.knownSensitiveValues);
+    const safeSelector = this.guard.redactSensitiveText(
+      input.selector,
+      session.knownSensitiveValues,
+    );
+    const redactedCurrentUrl = this.guard.redactSensitiveUrl(currentUrl);
 
     const inputSha256 = computeInputValueSha256(input.text);
     const evaluation = this.guard.evaluateAction({
@@ -2011,6 +2230,7 @@ export class BrowserOpsEngine {
       requireHumanConfirm: input.requireHumanConfirm,
       risk: input.risk,
       humanConfirmationReceipt: input.humanConfirmationReceipt,
+      extraSecrets: session.knownSensitiveValues,
     });
 
     if (evaluation.decision === 'needs_human_confirmation') {
@@ -2020,11 +2240,16 @@ export class BrowserOpsEngine {
         'pre-confirm-type',
         false,
       );
+      const safeElement = this.redactElementSemantics(element, session);
+      const safeReason = this.guard.redactSensitiveText(
+        evaluation.reason,
+        session.knownSensitiveValues,
+      );
       session.status = 'waiting_human_confirmation';
       session.pendingHumanConfirmation = {
-        targetUrl: currentUrl,
-        selector: input.selector,
-        reason: evaluation.reason,
+        targetUrl: redactedCurrentUrl,
+        selector: safeSelector,
+        reason: safeReason,
         requestedAt: new Date().toISOString(),
       };
       return {
@@ -2032,18 +2257,21 @@ export class BrowserOpsEngine {
         code: 'NEEDS_HUMAN_CONFIRMATION',
         action: 'type',
         sessionId: input.sessionId,
-        targetUrl: currentUrl,
-        selector: input.selector,
+        targetUrl: redactedCurrentUrl,
+        selector: safeSelector,
         riskLevel: 'irreversible',
-        reason: evaluation.reason,
+        reason: safeReason,
         matchedSignals: evaluation.matchedSignals,
-        elementSemantics: element,
+        elementSemantics: safeElement,
         preActionScreenshot,
         requiredConfirmationPayload: {
           sessionId: input.sessionId,
           action: 'type',
-          targetUrl: currentUrl,
-          selector: input.selector,
+          targetUrl: this.guard.formatConfirmationTargetUrl(currentUrl),
+          selector: this.guard.formatConfirmationSelector(
+            input.selector,
+            session.knownSensitiveValues,
+          ),
           inputSha256,
           inputLength: input.text.length,
         },
@@ -2057,17 +2285,17 @@ export class BrowserOpsEngine {
         code: 'INVALID_CONFIRMATION_RECEIPT',
         action: 'type',
         sessionId: input.sessionId,
-        targetUrl: currentUrl,
-        reason: evaluation.reason,
+        targetUrl: redactedCurrentUrl,
+        reason: this.guard.redactSensitiveText(evaluation.reason, session.knownSensitiveValues),
         traceId,
       };
     }
 
-    this.events.publish({
+    this.publishRedactedEvent({
       sessionId: input.sessionId,
       type: 'action_started',
-      url: currentUrl,
-      payload: { action: 'type', selector: input.selector, delayMs, redacted },
+      url: redactedCurrentUrl,
+      payload: { action: 'type', selector: safeSelector, delayMs, redacted },
     });
 
     try {
@@ -2075,11 +2303,7 @@ export class BrowserOpsEngine {
       await locator.click({ timeout });
       await locator.pressSequentially(input.text, { delay: delayMs, timeout });
     } catch (err) {
-      const rawMsg = err instanceof Error ? err.message : String(err);
-      const safeMsg = isSensitive
-        ? this.guard.scrubSensitiveText(rawMsg, [input.text])
-        : rawMsg;
-      throw new Error(safeMsg);
+      throw this.redactPlaywrightError(err, session, isSensitive ? [input.text] : undefined);
     }
     session.status = 'active';
     session.pendingHumanConfirmation = null;
@@ -2091,24 +2315,24 @@ export class BrowserOpsEngine {
       status: 'succeeded',
       durationMs,
       url: session.page.url(),
-      selector: input.selector,
-      summary: `Typed ${loggedText} into ${input.selector}`,
+      selector: safeSelector,
+      summary: `Typed ${safeLoggedText} into ${safeSelector}`,
       redacted,
       metadata: {
-        loggedText,
+        loggedText: safeLoggedText,
         delayMs,
         redacted,
       },
     });
 
-    this.events.publish({
+    this.publishRedactedEvent({
       sessionId: input.sessionId,
       type: 'action_completed',
       url: session.page.url(),
       payload: {
         action: 'type',
-        selector: input.selector,
-        loggedText,
+        selector: safeSelector,
+        loggedText: safeLoggedText,
         delayMs,
         redacted,
         durationMs,
@@ -2119,10 +2343,10 @@ export class BrowserOpsEngine {
       ok: true,
       action: 'type',
       sessionId: input.sessionId,
-      selector: input.selector,
+      selector: safeSelector,
       delayMs,
       redacted,
-      loggedText,
+      loggedText: safeLoggedText,
       durationMs,
       traceId,
     };
@@ -2143,15 +2367,19 @@ export class BrowserOpsEngine {
 
     const timeout = input.timeoutMs ?? this.defaultTimeoutMs;
 
-    if (input.selector) {
-      await session.page.locator(input.selector).first().waitFor({
-        state: input.state ?? 'visible',
-        timeout,
-      });
-    } else if (input.loadState) {
-      await session.page.waitForLoadState(input.loadState, { timeout });
-    } else {
-      await session.page.waitForTimeout(Math.min(timeout, 5000));
+    try {
+      if (input.selector) {
+        await session.page.locator(input.selector).first().waitFor({
+          state: input.state ?? 'visible',
+          timeout,
+        });
+      } else if (input.loadState) {
+        await session.page.waitForLoadState(input.loadState, { timeout });
+      } else {
+        await session.page.waitForTimeout(Math.min(timeout, 5000));
+      }
+    } catch (error) {
+      throw this.redactPlaywrightError(error, session);
     }
 
     const currentUrl = session.page.url();
@@ -2163,8 +2391,8 @@ export class BrowserOpsEngine {
         code: 'POLICY_URL_BLOCKED',
         action: 'waitFor',
         sessionId: input.sessionId,
-        targetUrl: currentUrl,
-        reason: `Page transitioned to blocked URL during wait: ${postCheck.reason}`,
+        targetUrl: this.guard.redactSensitiveUrl(currentUrl),
+        reason: `Page transitioned to blocked URL during wait: ${this.guard.redactSensitiveText(postCheck.reason)}`,
         traceId,
       };
     }
@@ -2175,15 +2403,18 @@ export class BrowserOpsEngine {
     }
 
     const durationMs = Date.now() - startedAt;
+    const safeSelector = input.selector
+      ? this.guard.redactSensitiveText(input.selector, session.knownSensitiveValues)
+      : null;
     this.recordTrace(session, {
       traceId,
       action: 'waitFor',
       status: 'succeeded',
       durationMs,
       url: currentUrl,
-      selector: input.selector,
-      summary: input.selector
-        ? `Waited for ${input.selector} (${input.state ?? 'visible'})`
+      selector: safeSelector ?? undefined,
+      summary: safeSelector
+        ? `Waited for ${safeSelector} (${input.state ?? 'visible'})`
         : `Waited for ${input.loadState ?? 'timeout'}`,
       redacted: false,
     });
@@ -2192,10 +2423,10 @@ export class BrowserOpsEngine {
       ok: true,
       action: 'waitFor',
       sessionId: input.sessionId,
-      selector: input.selector ?? null,
+      selector: safeSelector,
       state: input.selector ? (input.state ?? 'visible') : null,
       loadState: input.loadState ?? null,
-      currentUrl,
+      currentUrl: this.guard.redactSensitiveUrl(currentUrl),
       durationMs,
       traceId,
     };
@@ -2221,219 +2452,465 @@ export class BrowserOpsEngine {
 
     const maxElements = input.maxElements ?? 80;
     const maxTextLength = input.maxTextLength ?? 120;
-    const redactedToken = REDACTED_VALUE;
 
-    const extracted = await session.page.evaluate(
-      ({ limit, maxLen, redactedMarker }) => {
-        const sensitivePattern =
-          /password|passwd|pwd|passcode|secret|token|api[_-]?key|cvv|cvc|otp|pin|密码|口令|验证码/i;
+    let extracted;
+    try {
+      extracted = await session.page.evaluate(
+        ({ limit, maxLen }) => {
+          const query = [
+            'a[href]',
+            'button',
+            'input:not([type="hidden"])',
+            'select',
+            'textarea',
+            '[role="button"]',
+            '[role="link"]',
+            '[role="textbox"]',
+            '[role="checkbox"]',
+            '[role="radio"]',
+            '[role="combobox"]',
+            '[role="tab"]',
+            '[role="menuitem"]',
+            '[role="status"]',
+            '[role="alert"]',
+            '[contenteditable="true"]',
+            '[contenteditable=""]',
+            '[contenteditable="plaintext-only"]',
+          ].join(',');
 
-        const query = [
-          'a[href]',
-          'button',
-          'input:not([type="hidden"])',
-          'select',
-          'textarea',
-          '[role="button"]',
-          '[role="link"]',
-          '[role="textbox"]',
-          '[role="checkbox"]',
-          '[role="radio"]',
-          '[role="combobox"]',
-          '[role="tab"]',
-          '[role="menuitem"]',
-          '[role="status"]',
-          '[role="alert"]',
-          '[contenteditable="true"]',
-        ].join(',');
-
-        const allMatches = Array.from(document.querySelectorAll(query));
-        const seen = new Set<Element>();
-        const uniqueElements: Element[] = [];
-        for (const el of allMatches) {
-          if (!seen.has(el)) {
-            seen.add(el);
-            uniqueElements.push(el);
+          const allMatches = Array.from(document.querySelectorAll(query));
+          const seen = new Set<Element>();
+          const uniqueElements: Element[] = [];
+          for (const el of allMatches) {
+            if (!seen.has(el)) {
+              seen.add(el);
+              uniqueElements.push(el);
+            }
           }
+
+          function buildSelector(el: Element): string {
+            const id = el.getAttribute('id');
+            if (id) {
+              const candidate = `#${CSS.escape(id)}`;
+              if (document.querySelectorAll(candidate).length === 1) {
+                return candidate;
+              }
+            }
+            const testId = el.getAttribute('data-testid');
+            if (testId) {
+              const candidate = `[data-testid="${CSS.escape(testId)}"]`;
+              if (document.querySelectorAll(candidate).length === 1) {
+                return candidate;
+              }
+            }
+            const name = el.getAttribute('name');
+            const tag = el.tagName.toLowerCase();
+            if (name) {
+              const candidate = `${tag}[name="${CSS.escape(name)}"]`;
+              if (document.querySelectorAll(candidate).length === 1) {
+                return candidate;
+              }
+            }
+            const segments: string[] = [];
+            let curr: Element | null = el;
+            while (curr && curr.nodeType === Node.ELEMENT_NODE && curr !== document.body) {
+              const currTag = curr.tagName.toLowerCase();
+              const parent: Element | null = curr.parentElement;
+              if (!parent) {
+                segments.unshift(currTag);
+                break;
+              }
+              const siblings = Array.from(parent.children).filter(
+                (child: Element) => child.tagName === curr!.tagName,
+              );
+              const idx = siblings.indexOf(curr) + 1;
+              segments.unshift(
+                siblings.length > 1 ? `${currTag}:nth-of-type(${idx})` : currTag,
+              );
+              const pathCandidate = segments.join(' > ');
+              if (document.querySelectorAll(pathCandidate).length === 1) {
+                return pathCandidate;
+              }
+              curr = parent;
+            }
+            return segments.join(' > ') || tag;
+          }
+
+          function extractDescriptor(el: Element, selector: string): {
+            desc: SensitiveFieldDescriptor;
+            ariaLabel: string;
+            labelText: string;
+            placeholder: string;
+            nameAttr: string;
+            typeAttr: string | null;
+            roleAttr: string | null;
+          } {
+            const tagName = el.tagName.toLowerCase();
+            const typeAttr = el.getAttribute('type');
+            const roleAttr = el.getAttribute('role');
+            const ariaLabel = el.getAttribute('aria-label') ?? '';
+            const placeholder = el.getAttribute('placeholder') ?? '';
+            const idAttr = el.getAttribute('id') ?? '';
+            const nameAttr = el.getAttribute('name') ?? '';
+            const autocompleteAttr = (el.getAttribute('autocomplete') ?? '').toLowerCase();
+
+            let labelText = '';
+            if (idAttr) {
+              const lbl = document.querySelector(`label[for="${CSS.escape(idAttr)}"]`);
+              if (lbl) labelText = (lbl.textContent ?? '').replace(/\s+/g, ' ').trim();
+            }
+            if (!labelText) {
+              const parentLbl = el.closest('label');
+              if (parentLbl) labelText = (parentLbl.textContent ?? '').replace(/\s+/g, ' ').trim();
+            }
+
+            const attributes: Record<string, string> = {};
+            for (const attr of Array.from(el.attributes)) {
+              attributes[attr.name] = attr.value;
+            }
+
+            return {
+              desc: {
+                tagName,
+                type: typeAttr,
+                autocomplete: autocompleteAttr,
+                name: nameAttr,
+                id: idAttr,
+                ariaLabel,
+                placeholder,
+                associatedLabel: labelText,
+                selector,
+                attributes,
+              },
+              ariaLabel,
+              labelText,
+              placeholder,
+              nameAttr,
+              typeAttr,
+              roleAttr,
+            };
+          }
+
+          // Collect all contenteditable elements independently of maxElements limit so
+          // both descendants and textExcerpt subtrees are always classified by guard.ts SSOT.
+          const ceQuery =
+            '[contenteditable="true"],[contenteditable=""],[contenteditable="plaintext-only"]';
+          const ceIndexMap = new Map<Element, number>();
+          const ceEntries: Array<{ desc: SensitiveFieldDescriptor; rawText: string }> = [];
+          for (const ceEl of Array.from(document.querySelectorAll(ceQuery))) {
+            const htmlCe = ceEl as HTMLElement;
+            const ceIdx = ceEntries.length;
+            ceIndexMap.set(ceEl, ceIdx);
+            const ceSelector = buildSelector(ceEl);
+            const { desc } = extractDescriptor(ceEl, ceSelector);
+            const ceText = (htmlCe.innerText || ceEl.textContent || '').replace(/\s+/g, ' ').trim();
+            ceEntries.push({ desc, rawText: ceText });
+          }
+
+          const rawElements: Array<{
+            el: SnapshotElement;
+            desc: SensitiveFieldDescriptor;
+            isTextValue: boolean;
+            isContentEditable: boolean;
+            ancestorCeIndices: number[];
+            rawText: string;
+          }> = [];
+
+          const nameBufferLimit = Math.max(maxLen + 512, 4096);
+
+          for (let i = 0; i < uniqueElements.length && rawElements.length < limit; i += 1) {
+            const el = uniqueElements[i]!;
+            const htmlEl = el as HTMLElement;
+            const tagName = el.tagName.toLowerCase();
+            const isContentEditable =
+              ceIndexMap.has(el) || htmlEl.isContentEditable === true;
+
+            const ancestorCeIndices: number[] = [];
+            let walker: Element | null = el;
+            while (walker) {
+              const foundCeIdx = ceIndexMap.get(walker);
+              if (foundCeIdx !== undefined) {
+                ancestorCeIndices.push(foundCeIdx);
+              }
+              walker = walker.parentElement;
+            }
+
+            const selector = buildSelector(el);
+            const { desc, ariaLabel, labelText, placeholder, nameAttr, typeAttr, roleAttr } =
+              extractDescriptor(el, selector);
+
+            const rawText = (htmlEl.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
+            // Keep generous buffer so Node-side redaction completes before slicing to maxLen
+            const accessibleName = (ariaLabel || labelText || rawText || placeholder || nameAttr)
+              .slice(0, nameBufferLimit);
+
+            const style = window.getComputedStyle(htmlEl);
+            const rect = htmlEl.getBoundingClientRect();
+            const visible =
+              style.display !== 'none' &&
+              style.visibility !== 'hidden' &&
+              Number(style.opacity) !== 0 &&
+              rect.width > 0 &&
+              rect.height > 0;
+
+            const disabled =
+              el.hasAttribute('disabled') || el.getAttribute('aria-disabled') === 'true';
+
+            const role =
+              roleAttr ||
+              (tagName === 'a'
+                ? 'link'
+                : tagName === 'button'
+                  ? 'button'
+                  : tagName === 'textarea'
+                    ? 'textbox'
+                    : tagName === 'select'
+                      ? 'combobox'
+                      : tagName === 'input'
+                        ? typeAttr === 'checkbox'
+                          ? 'checkbox'
+                          : typeAttr === 'radio'
+                            ? 'radio'
+                            : typeAttr === 'submit' || typeAttr === 'button'
+                              ? 'button'
+                              : 'textbox'
+                        : tagName);
+
+            let rawValue: string | null = null;
+            let isTextValue = false;
+            let checked: boolean | undefined;
+            if (tagName === 'input') {
+              const inputEl = el as HTMLInputElement;
+              if (typeAttr === 'checkbox' || typeAttr === 'radio') {
+                checked = inputEl.checked;
+                rawValue = inputEl.value;
+              } else {
+                rawValue = inputEl.value;
+                isTextValue = true;
+              }
+            } else if (tagName === 'textarea') {
+              rawValue = (el as HTMLTextAreaElement).value;
+              isTextValue = true;
+            } else if (tagName === 'select') {
+              rawValue = (el as HTMLSelectElement).value;
+            }
+
+            rawElements.push({
+              el: {
+                index: rawElements.length,
+                role,
+                tagName,
+                name: accessibleName,
+                selector,
+                visible,
+                disabled,
+                value: rawValue,
+                ...(typeAttr ? { inputType: typeAttr } : {}),
+                ...(checked !== undefined ? { checked } : {}),
+              },
+              desc,
+              isTextValue,
+              isContentEditable,
+              ancestorCeIndices,
+              rawText: isContentEditable || ancestorCeIndices.length > 0 ? rawText : '',
+            });
+          }
+
+          let ceMarkerPrefix = '';
+          let textExcerpt = '';
+          if (ceEntries.length === 0) {
+            textExcerpt = (document.body?.innerText ?? '')
+              .replace(/\s+/g, ' ')
+              .trim()
+              .slice(0, 1500 + 2048);
+          } else if (document.body) {
+            ceMarkerPrefix = `__OPCORBIT_CE_${Math.random().toString(36).slice(2, 10)}_`;
+            const skipTags = new Set([
+              'SCRIPT',
+              'STYLE',
+              'NOSCRIPT',
+              'TEMPLATE',
+              'TEXTAREA',
+              'SELECT',
+              'OPTION',
+            ]);
+            const blockTags = new Set([
+              'DIV',
+              'P',
+              'LI',
+              'TR',
+              'BR',
+              'H1',
+              'H2',
+              'H3',
+              'H4',
+              'H5',
+              'H6',
+              'SECTION',
+              'ARTICLE',
+              'HEADER',
+              'FOOTER',
+              'PRE',
+              'BLOCKQUOTE',
+              'TD',
+              'TH',
+            ]);
+            const chunks: string[] = [];
+            let charBudget = 16384;
+            const walkBody = (node: Node): void => {
+              if (charBudget <= 0) return;
+              if (node.nodeType === Node.TEXT_NODE) {
+                const txt = node.nodeValue ?? '';
+                if (txt) {
+                  const piece = txt.slice(0, charBudget);
+                  chunks.push(piece);
+                  charBudget -= piece.length;
+                }
+                return;
+              }
+              if (node.nodeType !== Node.ELEMENT_NODE) return;
+              const elem = node as Element;
+              if (skipTags.has(elem.tagName)) return;
+              const computed = window.getComputedStyle(elem);
+              if (computed.display === 'none' || computed.visibility === 'hidden') return;
+
+              const ceIdx = ceIndexMap.get(elem);
+              if (ceIdx !== undefined) {
+                chunks.push(` ${ceMarkerPrefix}S${ceIdx}__ `);
+              }
+              for (const child of Array.from(elem.childNodes)) {
+                walkBody(child);
+                if (charBudget <= 0) break;
+              }
+              if (ceIdx !== undefined) {
+                chunks.push(` ${ceMarkerPrefix}E${ceIdx}__ `);
+              } else if (blockTags.has(elem.tagName)) {
+                chunks.push(' ');
+              }
+            };
+            walkBody(document.body);
+            textExcerpt = chunks.join('');
+          }
+
+          return {
+            title: document.title ?? '',
+            url: window.location.href,
+            ceEntries,
+            ceMarkerPrefix,
+            rawElements,
+            totalInteractiveCount: uniqueElements.length,
+            truncated: uniqueElements.length > rawElements.length,
+            textExcerpt,
+          };
+        },
+        { limit: maxElements, maxLen: maxTextLength },
+      );
+    } catch (error) {
+      throw this.redactPlaywrightError(error, session);
+    }
+
+    const ceSensitive = extracted.ceEntries.map((ce) =>
+      this.guard.isSensitiveFieldDescriptor(ce.desc),
+    );
+    const sensitiveEditableTexts: string[] = [];
+    for (let i = 0; i < extracted.ceEntries.length; i += 1) {
+      if (ceSensitive[i]) {
+        const txt = extracted.ceEntries[i]!.rawText;
+        if (txt.length >= 4) {
+          sensitiveEditableTexts.push(txt);
         }
+      }
+    }
+    const excerptSecrets =
+      sensitiveEditableTexts.length > 0
+        ? [...session.knownSensitiveValues, ...sensitiveEditableTexts]
+        : session.knownSensitiveValues;
 
-        function buildSelector(el: Element): string {
-          const id = el.getAttribute('id');
-          if (id) {
-            const candidate = `#${CSS.escape(id)}`;
-            if (document.querySelectorAll(candidate).length === 1) {
-              return candidate;
-            }
-          }
-          const testId = el.getAttribute('data-testid');
-          if (testId) {
-            const candidate = `[data-testid="${CSS.escape(testId)}"]`;
-            if (document.querySelectorAll(candidate).length === 1) {
-              return candidate;
-            }
-          }
-          const name = el.getAttribute('name');
-          const tag = el.tagName.toLowerCase();
-          if (name) {
-            const candidate = `${tag}[name="${CSS.escape(name)}"]`;
-            if (document.querySelectorAll(candidate).length === 1) {
-              return candidate;
-            }
-          }
-          const segments: string[] = [];
-          let curr: Element | null = el;
-          while (curr && curr.nodeType === Node.ELEMENT_NODE && curr !== document.body) {
-            const currTag = curr.tagName.toLowerCase();
-            const parent: Element | null = curr.parentElement;
-            if (!parent) {
-              segments.unshift(currTag);
-              break;
-            }
-            const siblings = Array.from(parent.children).filter(
-              (child: Element) => child.tagName === curr!.tagName,
-            );
-            const idx = siblings.indexOf(curr) + 1;
-            segments.unshift(
-              siblings.length > 1 ? `${currTag}:nth-of-type(${idx})` : currTag,
-            );
-            const pathCandidate = segments.join(' > ');
-            if (document.querySelectorAll(pathCandidate).length === 1) {
-              return pathCandidate;
-            }
-            curr = parent;
-          }
-          return segments.join(' > ') || tag;
+    const elements: SnapshotElement[] = extracted.rawElements.map(
+      ({ el, desc, isTextValue, isContentEditable, ancestorCeIndices, rawText }) => {
+        const isSensitive = this.guard.isSensitiveFieldDescriptor(desc);
+        const inSensitiveEditable = ancestorCeIndices.some((idx) => ceSensitive[idx] === true);
+        if (inSensitiveEditable || (isContentEditable && isSensitive)) {
+          return {
+            ...el,
+            name: REDACTED_VALUE,
+            value:
+              rawText.length > 0 || (el.value !== null && el.value.length > 0)
+                ? REDACTED_VALUE
+                : null,
+          };
         }
-
-        const elements: SnapshotElement[] = [];
-        for (let i = 0; i < uniqueElements.length && elements.length < limit; i += 1) {
-          const el = uniqueElements[i]!;
-          const htmlEl = el as HTMLElement;
-          const tagName = el.tagName.toLowerCase();
-          const typeAttr = el.getAttribute('type');
-          const roleAttr = el.getAttribute('role');
-          const ariaLabel = el.getAttribute('aria-label') ?? '';
-          const placeholder = el.getAttribute('placeholder') ?? '';
-          const idAttr = el.getAttribute('id') ?? '';
-          const nameAttr = el.getAttribute('name') ?? '';
-          const autocompleteAttr = (el.getAttribute('autocomplete') ?? '').toLowerCase();
-
-          let labelText = '';
-          if (idAttr) {
-            const lbl = document.querySelector(`label[for="${CSS.escape(idAttr)}"]`);
-            if (lbl) labelText = (lbl.textContent ?? '').replace(/\s+/g, ' ').trim();
-          }
-          if (!labelText) {
-            const parentLbl = el.closest('label');
-            if (parentLbl) labelText = (parentLbl.textContent ?? '').replace(/\s+/g, ' ').trim();
-          }
-
-          const rawText = (htmlEl.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
-          const accessibleName = (ariaLabel || labelText || rawText || placeholder || nameAttr)
-            .slice(0, maxLen);
-
-          const style = window.getComputedStyle(htmlEl);
-          const rect = htmlEl.getBoundingClientRect();
-          const visible =
-            style.display !== 'none' &&
-            style.visibility !== 'hidden' &&
-            Number(style.opacity) !== 0 &&
-            rect.width > 0 &&
-            rect.height > 0;
-
-          const disabled =
-            el.hasAttribute('disabled') || el.getAttribute('aria-disabled') === 'true';
-
-          const role =
-            roleAttr ||
-            (tagName === 'a'
-              ? 'link'
-              : tagName === 'button'
-                ? 'button'
-                : tagName === 'textarea'
-                  ? 'textbox'
-                  : tagName === 'select'
-                    ? 'combobox'
-                    : tagName === 'input'
-                      ? typeAttr === 'checkbox'
-                        ? 'checkbox'
-                        : typeAttr === 'radio'
-                          ? 'radio'
-                          : typeAttr === 'submit' || typeAttr === 'button'
-                            ? 'button'
-                            : 'textbox'
-                      : tagName);
-
-          const isSensitive =
-            (tagName === 'input' && (typeAttr ?? '').toLowerCase() === 'password') ||
-            autocompleteAttr.includes('password') ||
-            sensitivePattern.test(`${nameAttr} ${idAttr} ${ariaLabel} ${labelText}`);
-
-          let value: string | null = null;
-          let checked: boolean | undefined;
-          if (tagName === 'input') {
-            const inputEl = el as HTMLInputElement;
-            if (typeAttr === 'checkbox' || typeAttr === 'radio') {
-              checked = inputEl.checked;
-              value = inputEl.value;
-            } else {
-              value = isSensitive
-                ? inputEl.value.length > 0
-                  ? redactedMarker
-                  : ''
-                : inputEl.value.slice(0, maxLen);
-            }
-          } else if (tagName === 'textarea') {
-            const taEl = el as HTMLTextAreaElement;
-            value = isSensitive
-              ? taEl.value.length > 0
-                ? redactedMarker
+        let value = el.value;
+        if (value !== null) {
+          value =
+            isTextValue && isSensitive
+              ? value.length > 0
+                ? REDACTED_VALUE
                 : ''
-              : taEl.value.slice(0, maxLen);
-          } else if (tagName === 'select') {
-            const selEl = el as HTMLSelectElement;
-            value = selEl.value.slice(0, maxLen);
-          }
-
-          elements.push({
-            index: elements.length,
-            role,
-            tagName,
-            name: accessibleName,
-            selector: buildSelector(el),
-            visible,
-            disabled,
-            value,
-            ...(typeAttr ? { inputType: typeAttr } : {}),
-            ...(checked !== undefined ? { checked } : {}),
-          });
+              : this.guard
+                  .redactSensitiveText(value, excerptSecrets)
+                  .slice(0, maxTextLength);
         }
-
-        const textExcerpt = (document.body?.innerText ?? '')
-          .replace(/\s+/g, ' ')
-          .trim()
-          .slice(0, 1500);
-
         return {
-          title: document.title ?? '',
-          url: window.location.href,
-          elements,
-          totalInteractiveCount: uniqueElements.length,
-          truncated: uniqueElements.length > elements.length,
-          textExcerpt,
+          ...el,
+          name: this.guard
+            .redactSensitiveText(el.name, excerptSecrets)
+            .slice(0, maxTextLength),
+          value,
         };
       },
-      { limit: maxElements, maxLen: maxTextLength, redactedMarker: redactedToken },
     );
 
+    let resolvedExcerpt = extracted.textExcerpt;
+    if (extracted.ceMarkerPrefix) {
+      const markerRe = new RegExp(
+        `${extracted.ceMarkerPrefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}([SE])(\\d+)__`,
+        'g',
+      );
+      const outParts: string[] = [];
+      let sensitiveDepth = 0;
+      let cursor = 0;
+      let m: RegExpExecArray | null;
+      while ((m = markerRe.exec(resolvedExcerpt)) !== null) {
+        if (sensitiveDepth === 0 && m.index > cursor) {
+          outParts.push(resolvedExcerpt.slice(cursor, m.index));
+        }
+        const kind = m[1];
+        const idx = Number(m[2]);
+        if (ceSensitive[idx]) {
+          if (kind === 'S') {
+            if (sensitiveDepth === 0) {
+              outParts.push(` ${REDACTED_VALUE} `);
+            }
+            sensitiveDepth += 1;
+          } else {
+            sensitiveDepth = Math.max(0, sensitiveDepth - 1);
+          }
+        }
+        cursor = markerRe.lastIndex;
+      }
+      if (sensitiveDepth === 0 && cursor < resolvedExcerpt.length) {
+        outParts.push(resolvedExcerpt.slice(cursor));
+      }
+      resolvedExcerpt = outParts.join('').replace(/\s+/g, ' ').trim();
+    }
+
+    const redactedUrl = this.guard.redactSensitiveUrl(extracted.url);
+    const redactedTitle = this.guard.redactSensitiveText(
+      extracted.title,
+      excerptSecrets,
+    );
+    const redactedExcerpt = this.guard
+      .redactSensitiveText(resolvedExcerpt, excerptSecrets)
+      .slice(0, 1500);
     const durationMs = Date.now() - startedAt;
     this.recordTrace(session, {
       traceId,
       action: 'snapshot',
       status: 'succeeded',
       durationMs,
-      url: extracted.url,
-      summary: `Captured snapshot (${extracted.elements.length}/${extracted.totalInteractiveCount} elements)`,
+      url: redactedUrl,
+      summary: `Captured snapshot (${elements.length}/${extracted.totalInteractiveCount} elements)`,
       redacted: false,
     });
 
@@ -2441,13 +2918,13 @@ export class BrowserOpsEngine {
       ok: true,
       action: 'snapshot',
       sessionId: input.sessionId,
-      url: extracted.url,
-      title: extracted.title,
-      elements: extracted.elements,
+      url: redactedUrl,
+      title: redactedTitle,
+      elements,
       totalInteractiveCount: extracted.totalInteractiveCount,
-      returnedCount: extracted.elements.length,
+      returnedCount: elements.length,
       truncated: extracted.truncated,
-      textExcerpt: extracted.textExcerpt,
+      textExcerpt: redactedExcerpt,
       durationMs,
       traceId,
     };
@@ -2555,8 +3032,11 @@ export class BrowserOpsEngine {
     }
     const { session } = resolved;
 
-    const url = session.page.url();
-    const title = await session.page.title().catch(() => '');
+    const url = this.guard.redactSensitiveUrl(session.page.url());
+    const title = this.guard.redactSensitiveText(
+      await session.page.title().catch(() => ''),
+      session.knownSensitiveValues,
+    );
 
     return {
       ok: true,
@@ -2646,10 +3126,11 @@ export class BrowserOpsEngine {
     session.consoleErrors.length = 0;
     session.networkFailures.length = 0;
     session.actionTrace.length = 0;
+    session.knownSensitiveValues.length = 0;
     session.latestScreenshot = null;
     session.pendingHumanConfirmation = null;
 
-    this.events.publish({
+    this.publishRedactedEvent({
       sessionId: input.sessionId,
       type: 'session_closed',
       url: lastUrl,
@@ -2692,7 +3173,7 @@ export class BrowserOpsEngine {
     if (!res.ok) {
       return { ...res, action: 'createProfile', traceId };
     }
-    this.events.publish({
+    this.publishRedactedEvent({
       sessionId: `profile:${res.profile.profileId}`,
       type: 'action_completed',
       url: 'about:blank',
@@ -2735,7 +3216,7 @@ export class BrowserOpsEngine {
     if (!res.ok) {
       return { ...res, action: 'deleteProfile', traceId };
     }
-    this.events.publish({
+    this.publishRedactedEvent({
       sessionId: `profile:${res.profileId}`,
       type: 'action_completed',
       url: 'about:blank',
@@ -2773,15 +3254,17 @@ export class BrowserOpsEngine {
     if (input.url !== undefined) {
       const syncDecision = this.guard.validateUrl(input.url);
       if (!syncDecision.allowed) {
-        this.events.publish({
+        const safeUrl = this.guard.redactSensitiveUrl(input.url);
+        const safeReason = this.guard.redactSensitiveText(syncDecision.reason);
+        this.publishRedactedEvent({
           sessionId: input.sessionId,
           type: 'action_blocked',
-          url: input.url,
+          url: safeUrl,
           payload: {
             action: 'openWithProfile',
             code: 'POLICY_URL_BLOCKED',
             profileId: parsedId.profileId,
-            reason: syncDecision.reason,
+            reason: safeReason,
           },
         });
         return {
@@ -2789,8 +3272,8 @@ export class BrowserOpsEngine {
           code: 'POLICY_URL_BLOCKED',
           action: 'openWithProfile',
           sessionId: input.sessionId,
-          targetUrl: input.url,
-          reason: syncDecision.reason,
+          targetUrl: safeUrl,
+          reason: safeReason,
           traceId,
         };
       }
@@ -2830,15 +3313,17 @@ export class BrowserOpsEngine {
       if (input.url !== undefined) {
         const preDecision = await this.guard.validateUrlWithDns(input.url);
         if (!preDecision.allowed) {
-          this.events.publish({
+          const safeUrl = this.guard.redactSensitiveUrl(input.url);
+          const safeReason = this.guard.redactSensitiveText(preDecision.reason);
+          this.publishRedactedEvent({
             sessionId: input.sessionId,
             type: 'action_blocked',
-            url: input.url,
+            url: safeUrl,
             payload: {
               action: 'openWithProfile',
               code: 'POLICY_URL_BLOCKED',
               profileId: parsedId.profileId,
-              reason: preDecision.reason,
+              reason: safeReason,
             },
           });
           return {
@@ -2846,8 +3331,8 @@ export class BrowserOpsEngine {
             code: 'POLICY_URL_BLOCKED',
             action: 'openWithProfile',
             sessionId: input.sessionId,
-            targetUrl: input.url,
-            reason: preDecision.reason,
+            targetUrl: safeUrl,
+            reason: safeReason,
             traceId,
           };
         }
@@ -2993,7 +3478,7 @@ export class BrowserOpsEngine {
         }
         this.sessions.set(input.sessionId, session);
         sessionRegistered = true;
-        this.events.publish({
+        this.publishRedactedEvent({
           sessionId: input.sessionId,
           type: 'session_opened',
           url: 'about:blank',
@@ -3007,15 +3492,20 @@ export class BrowserOpsEngine {
       };
 
       const publishBlocked = (blockedUrl: string, blockedReason: string): PolicyBlockedResult => {
-        this.events.publish({
+        const safeUrl = this.guard.redactSensitiveUrl(blockedUrl);
+        const safeReason = this.guard.redactSensitiveText(
+          blockedReason,
+          createdSession?.knownSensitiveValues,
+        );
+        this.publishRedactedEvent({
           sessionId: input.sessionId,
           type: 'action_blocked',
-          url: blockedUrl,
+          url: safeUrl,
           payload: {
             action: 'openWithProfile',
             code: 'POLICY_URL_BLOCKED',
             profileId: parsedId.profileId,
-            reason: blockedReason,
+            reason: safeReason,
           },
         });
         return {
@@ -3023,8 +3513,8 @@ export class BrowserOpsEngine {
           code: 'POLICY_URL_BLOCKED',
           action: 'openWithProfile',
           sessionId: input.sessionId,
-          targetUrl: blockedUrl,
-          reason: blockedReason,
+          targetUrl: safeUrl,
+          reason: safeReason,
           traceId,
         };
       };
@@ -3042,7 +3532,12 @@ export class BrowserOpsEngine {
           }
         }
 
-        const title = await session.page.title();
+        let title: string;
+        try {
+          title = await session.page.title();
+        } catch (error) {
+          throw this.redactPlaywrightError(error, session);
+        }
         const currentUrl = session.page.url();
         if (currentUrl !== 'about:blank') {
           const settledDecision = await this.guard.validateUrlWithDns(currentUrl);
@@ -3057,12 +3552,14 @@ export class BrowserOpsEngine {
         const regErr = await touchAndRegisterSession();
         if (regErr) return regErr;
         const durationMs = Date.now() - startedAt;
+        const redactedCurrentUrl = this.guard.redactSensitiveUrl(currentUrl);
+        const safeTitle = this.guard.redactSensitiveText(title, session.knownSensitiveValues);
         this.recordTrace(session, {
           traceId,
           action: 'openWithProfile',
           status: 'succeeded',
           durationMs,
-          url: currentUrl,
+          url: redactedCurrentUrl,
           summary: `Opened persistent profile "${parsedId.profileId}"`,
           redacted: false,
           metadata: { profileId: parsedId.profileId },
@@ -3072,8 +3569,8 @@ export class BrowserOpsEngine {
           action: 'openWithProfile',
           sessionId: input.sessionId,
           profileId: parsedId.profileId,
-          url: currentUrl,
-          title,
+          url: redactedCurrentUrl,
+          title: safeTitle,
           httpStatus: null,
           durationMs,
           traceId,
@@ -3081,7 +3578,7 @@ export class BrowserOpsEngine {
       }
 
       session.lastNavigationBlock = null;
-      this.events.publish({
+      this.publishRedactedEvent({
         sessionId: input.sessionId,
         type: 'action_started',
         url: input.url,
@@ -3112,7 +3609,7 @@ export class BrowserOpsEngine {
             'Navigation blocked by URL policy (ERR_BLOCKED_BY_CLIENT)';
           return publishBlocked(blockedUrl, blockedReason);
         }
-        throw error;
+        throw this.redactPlaywrightError(error, session);
       }
 
       const finalUrl = session.page.url();
@@ -3149,7 +3646,7 @@ export class BrowserOpsEngine {
         if (blocked) {
           return publishBlocked(blocked.url, blocked.reason);
         }
-        throw error;
+        throw this.redactPlaywrightError(error, session);
       }
 
       const postSecondaryBlock = await this.checkPostNavigationSecondaryBlock(
@@ -3167,13 +3664,16 @@ export class BrowserOpsEngine {
       session.pendingHumanConfirmation = null;
       const durationMs = Date.now() - startedAt;
 
+      const redactedFinalUrl = this.guard.redactSensitiveUrl(finalUrl);
+      const safeTitle = this.guard.redactSensitiveText(title, session.knownSensitiveValues);
+
       this.recordTrace(session, {
         traceId,
         action: 'openWithProfile',
         status: 'succeeded',
         durationMs,
-        url: finalUrl,
-        summary: `Opened persistent profile "${parsedId.profileId}" at ${finalUrl} (${title || 'untitled'})`,
+        url: redactedFinalUrl,
+        summary: `Opened persistent profile "${parsedId.profileId}" at ${redactedFinalUrl} (${safeTitle || 'untitled'})`,
         redacted: false,
         metadata: {
           profileId: parsedId.profileId,
@@ -3181,13 +3681,13 @@ export class BrowserOpsEngine {
         },
       });
 
-      this.events.publish({
+      this.publishRedactedEvent({
         sessionId: input.sessionId,
         type: 'navigation',
-        url: finalUrl,
+        url: redactedFinalUrl,
         payload: {
           profileId: parsedId.profileId,
-          title,
+          title: safeTitle,
           httpStatus: response?.status() ?? null,
           durationMs,
         },
@@ -3198,8 +3698,8 @@ export class BrowserOpsEngine {
         action: 'openWithProfile',
         sessionId: input.sessionId,
         profileId: parsedId.profileId,
-        url: finalUrl,
-        title,
+        url: redactedFinalUrl,
+        title: safeTitle,
         httpStatus: response?.status() ?? null,
         durationMs,
         traceId,
@@ -3264,7 +3764,7 @@ export class BrowserOpsEngine {
         ? `Blocked multiline CR/LF in ${params.action}("${params.selector}") inside an external form`
         : `Blocked CR/LF newline in ${params.action}("${params.selector}") without explicit allowMultiline=true`;
 
-    this.events.publish({
+    this.publishRedactedEvent({
       sessionId: params.sessionId,
       type: 'action_blocked',
       url: params.targetUrl,
@@ -3281,8 +3781,8 @@ export class BrowserOpsEngine {
       code: 'POLICY_INPUT_BLOCKED',
       action: params.action,
       sessionId: params.sessionId,
-      targetUrl: params.targetUrl,
-      reason,
+      targetUrl: this.guard.redactSensitiveUrl(params.targetUrl),
+      reason: this.guard.redactSensitiveText(reason),
       traceId: params.traceId,
     };
   }

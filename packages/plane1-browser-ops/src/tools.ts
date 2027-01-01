@@ -42,6 +42,7 @@ export type BrowserOpsToolName =
 export interface JsonSchemaProperty {
   type: 'string' | 'number' | 'integer' | 'boolean' | 'object' | 'array';
   description: string;
+  const?: boolean | string | number;
   enum?: readonly string[];
   pattern?: string;
   minLength?: number;
@@ -63,6 +64,7 @@ export interface BrowserOpsToolDefinition {
     properties: Record<string, JsonSchemaProperty>;
     required: readonly string[];
     additionalProperties: false;
+    oneOf?: readonly { required: readonly string[] }[];
   };
 }
 

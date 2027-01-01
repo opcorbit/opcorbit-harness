@@ -16,6 +16,7 @@ import {
   type HumanConfirmationReceipt,
   HumanConfirmationReceiptSchema,
   REDACTED_VALUE,
+  type SensitiveFieldDescriptor,
 } from './types.ts';
 
 const ALLOWED_PROTOCOLS = new Set(['http:', 'https:']);
@@ -63,8 +64,301 @@ const IRREVERSIBLE_EN_KEYWORDS = [
   'revoke',
 ];
 
-const SENSITIVE_FIELD_PATTERN =
-  /password|passwd|pwd|passcode|secret|token|api[_-]?key|cvv|cvc|otp|pin|密码|口令|验证码/i;
+const SENSITIVE_LONG_TERM_PATTERN =
+  /password|passwd|pwd|passcode|secret|token|api[_ -]?key|cvv|cvc|smsotp|loginotp|authotp|verification[_ -]?code|verify[_ -]?code|security[_ -]?code|enter\s+code|cookie|set[_ -]?cookie|authorization|bearer|session[_ -]?id|csrf|xsrf|private[_ -]?key|access[_ -]?key|secret[_ -]?key|refresh[_ -]?token|auth[_ -]?code|totp|sms[_ -]?code|密码|口令|验证码|动态码|安全码|私钥|令牌/i;
+
+const SENSITIVE_SHORT_TERM_PATTERN =
+  /(?<![a-z])(?:otp|pin|jwt|mfa|sms)(?![a-z])/i;
+
+const SENSITIVE_AUTOCOMPLETE_PATTERN =
+  /(?:^|[\s-])(?:current-password|new-password|password|one-time-code|cc-[a-z-]+)(?:$|[\s])/i;
+
+const SENSITIVE_URL_KEY_SOURCE =
+  'token|access[_-]?token|refresh[_-]?token|id[_-]?token|api[_-]?key|apikey|secret|password|passwd|pwd|code|otp|session|session[_-]?id|sid|auth|jwt|key|csrf|xsrf';
+const SENSITIVE_URL_PARAM_KEY_PATTERN = new RegExp(`^(?:${SENSITIVE_URL_KEY_SOURCE})$`, 'i');
+
+const KEYED_REDACTED_TAG_PATTERN = /^\[REDACTED:[0-9a-f]{16}\]$/;
+
+const URL_IN_TEXT_PATTERN =
+  /\b(?:https?|wss?):\/\/(?:\[REDACTED(?::[0-9a-f]{16})?\]|\[[0-9a-fA-F:.]+\]|[^\s"'<>)\]])+/gi;
+const BEARER_TOKEN_PATTERN =
+  /\b(Bearer\s+)(\[REDACTED(?::[0-9a-f]{16})?\]|[A-Za-z0-9._~+/=-]{6,})/gi;
+const AUTH_HEADER_SCHEME_PATTERN =
+  /\b(Authorization\s*:\s*(?:Basic|Token|Bearer)\s+)(\[REDACTED(?::[0-9a-f]{16})?\]|[^\s,;'"}\]]+)/gi;
+const JWT_TOKEN_PATTERN = /\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\b/g;
+const SECRET_PREFIX_PATTERN =
+  /\b(?:(?:sk|pk|rk)-(?:live|test|proj)?-?[A-Za-z0-9_-]{6,}|(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{10,}|glpat-[A-Za-z0-9_-]{8,}|xox[baprs]-[A-Za-z0-9-]{8,}|(?:AKIA|ASIA)[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,})\b/g;
+const SET_COOKIE_HEADER_PATTERN =
+  /\b(Set-Cookie\s*:\s*[^=;\s,]+=)(?:\\"((?:[^"\\]|\\[^"])*)\\"|\\'((?:[^'\\]|\\[^'])*)\\'|"((?:\\.|[^"\\])*)"|'((?:\\.|[^'\\])*)'|(\[REDACTED(?::[0-9a-f]{16})?\]|[^\s;,'"&]+))/gi;
+const COOKIE_KV_PATTERN =
+  /\b((?:session|sessionid|connect\.sid|jsessionid|phpsessid|csrf|csrf_token|xsrf|xsrf-token|auth_token|access_token|refresh_token|sid)=)(?:\\"((?:[^"\\]|\\[^"])*)\\"|\\'((?:[^'\\]|\\[^'])*)\\'|"((?:\\.|[^"\\])*)"|'((?:\\.|[^'\\])*)'|(\[REDACTED(?::[0-9a-f]{16})?\]|[^\s;,'"&]+))/gi;
+
+const JSON_SECRET_KEY =
+  '(?:[a-z0-9_.-]{1,32}[_.-])?(?:password|passwd|pwd|passcode|secret|token|api[_-]?key|apikey|access[_-]?key|secret[_-]?key|private[_-]?key|otp|totp|cvv|cvc|pin|auth[_-]?code|sms[_-]?code|verify[_-]?code|verification[_-]?code|security[_-]?code|cookie|set[_-]?cookie|authorization|session[_-]?id|csrf|xsrf|jwt)';
+const JSON_DOUBLE_QUOTED_KV_PATTERN = new RegExp(
+  `("${JSON_SECRET_KEY}"\\s*:\\s*)"((?:\\\\.|[^"\\\\])*)"`,
+  'gi',
+);
+const JSON_SINGLE_QUOTED_KV_PATTERN = new RegExp(
+  `('${JSON_SECRET_KEY}'\\s*:\\s*)'((?:\\\\.|[^'\\\\])*)'`,
+  'gi',
+);
+const JSON_NUMERIC_SECRET_KV_PATTERN =
+  /(["'](?:[a-z0-9_.-]{1,32}[_.-])?(?:otp|totp|cvv|cvc|pin|passcode|auth[_-]?code|sms[_-]?code|verify[_-]?code|verification[_-]?code|security[_-]?code)["']\s*:\s*)\d{3,12}\b/gi;
+const JSON_NUMERIC_CODE_KV_PATTERN = /(["']code["']\s*:\s*)\d{4,12}\b/gi;
+
+const INLINE_SECRET_KEY =
+  '(?:[a-zA-Z0-9_.-]{1,32}[_-])?(?:password|passwd|pwd|passcode|secret|token|api[_-]?key|apikey|access[_-]?key|secret[_-]?key|private[_-]?key|otp|totp|session[_-]?id|csrf|xsrf|jwt|验证码|口令|密码|令牌|动态码|私钥)';
+const INLINE_SECRET_KV_PATTERN = new RegExp(
+  `(?<![a-zA-Z0-9_])(${INLINE_SECRET_KEY}\\s*[:=：]\\s*)(?:\\\\"((?:[^"\\\\]|\\\\[^"])*)\\\\"|\\\\'((?:[^'\\\\]|\\\\[^'])*)\\\\'|"((?:\\\\.|[^"\\\\])*)"|'((?:\\\\.|[^'\\\\])*)'|(\\[REDACTED(?::[0-9a-f]{16})?\\]|[^\\s,;'"}\\]&]+))`,
+  'gi',
+);
+const NATURAL_OTP_PATTERN =
+  /((?:验证码|动态码|口令|安全码|\botp|\bone-time\s+code|\bverification\s+code)\s*(?:是|为|is)\s*)(?:\[REDACTED\]|\d{4,8}\b)/gi;
+
+function computeKeyedRedactedTag(confirmationSecret: string, preimage: string): string {
+  const tag = crypto
+    .createHmac('sha256', confirmationSecret)
+    .update(preimage, 'utf8')
+    .digest('hex')
+    .slice(0, 16);
+  return `[REDACTED:${tag}]`;
+}
+
+function decodeUriComponentSafe(raw: string): string {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
+}
+
+function replaceKeyedValue(
+  rawVal: string,
+  preimagePrefix: string,
+  confirmationSecret?: string,
+): string {
+  if (KEYED_REDACTED_TAG_PATTERN.test(rawVal)) return rawVal;
+  if (rawVal === REDACTED_VALUE) return REDACTED_VALUE;
+  if (confirmationSecret === undefined) return REDACTED_VALUE;
+  return computeKeyedRedactedTag(confirmationSecret, `${preimagePrefix}:${rawVal}`);
+}
+
+function isSensitiveUrlParamKey(key: string): boolean {
+  const trimmed = key.trim();
+  return Boolean(trimmed) && (SENSITIVE_URL_PARAM_KEY_PATTERN.test(trimmed) || isSensitiveAttributeName(trimmed));
+}
+
+function redactQueryString(query: string, confirmationSecret?: string): string {
+  if (!query) return '';
+  return query
+    .split('&')
+    .map((pair) => {
+      const eqIdx = pair.indexOf('=');
+      if (eqIdx === -1) return pair;
+      const rawKey = pair.slice(0, eqIdx);
+      const decodedKey = decodeUriComponentSafe(rawKey.replace(/\+/g, ' '));
+      const rawVal = pair.slice(eqIdx + 1);
+      if (isSensitiveUrlParamKey(decodedKey)) {
+        if (confirmationSecret === undefined) {
+          return `${rawKey}=${REDACTED_VALUE}`;
+        }
+        const decodedVal = decodeUriComponentSafe(rawVal.replace(/\+/g, ' '));
+        const tagged = KEYED_REDACTED_TAG_PATTERN.test(decodedVal)
+          ? decodedVal
+          : computeKeyedRedactedTag(confirmationSecret, `${decodedKey}=${decodedVal}`);
+        return `${rawKey}=${tagged}`;
+      }
+      const innerQ = rawVal.indexOf('?');
+      if (innerQ !== -1) {
+        return `${rawKey}=${rawVal.slice(0, innerQ)}?${redactQueryString(rawVal.slice(innerQ + 1), confirmationSecret)}`;
+      }
+      return pair;
+    })
+    .join('&');
+}
+
+function redactHashFragment(hash: string, confirmationSecret?: string): string {
+  if (!hash || hash === '#') return hash;
+  const body = hash.slice(1);
+  const qIdx = body.indexOf('?');
+  const eqIdx = body.indexOf('=');
+  if (qIdx !== -1 && (eqIdx === -1 || qIdx < eqIdx)) {
+    return `#${body.slice(0, qIdx)}?${redactQueryString(body.slice(qIdx + 1), confirmationSecret)}`;
+  }
+  return eqIdx !== -1 ? `#${redactQueryString(body, confirmationSecret)}` : hash;
+}
+
+function redactFallbackUrl(rawUrl: string, confirmationSecret?: string): string {
+  const scrubbed = rawUrl.replace(
+    /^((?:[a-z][a-z0-9+.-]*:)?\/\/)([^/?#\s@]+)@/i,
+    (_m, schemePrefix: string, rawUserInfo: string) => {
+      if (confirmationSecret === undefined) {
+        return `${schemePrefix}${REDACTED_VALUE}@`;
+      }
+      const decoded = decodeUriComponentSafe(rawUserInfo);
+      const tagged = KEYED_REDACTED_TAG_PATTERN.test(decoded)
+        ? decoded
+        : computeKeyedRedactedTag(confirmationSecret, `userinfo:${decoded}`);
+      return `${schemePrefix}${tagged}@`;
+    },
+  );
+  const hashIdx = scrubbed.indexOf('#');
+  const beforeHash = hashIdx === -1 ? scrubbed : scrubbed.slice(0, hashIdx);
+  const hashPart =
+    hashIdx === -1 ? '' : redactHashFragment(scrubbed.slice(hashIdx), confirmationSecret);
+  const qIdx = beforeHash.indexOf('?');
+  if (qIdx === -1) {
+    return `${beforeHash}${hashPart}`;
+  }
+  return `${beforeHash.slice(0, qIdx)}?${redactQueryString(beforeHash.slice(qIdx + 1), confirmationSecret)}${hashPart}`;
+}
+
+function replaceQuotedOrRawKv(
+  _match: string,
+  prefix: string,
+  edq?: string,
+  esq?: string,
+  dq?: string,
+  sq?: string,
+): string {
+  if (edq !== undefined) return `${prefix}\\"${REDACTED_VALUE}\\"`;
+  if (esq !== undefined) return `${prefix}\\'${REDACTED_VALUE}\\'`;
+  if (dq !== undefined) return `${prefix}"${REDACTED_VALUE}"`;
+  if (sq !== undefined) return `${prefix}'${REDACTED_VALUE}'`;
+  return `${prefix}${REDACTED_VALUE}`;
+}
+
+function makeKeyedKvReplacer(confirmationSecret?: string) {
+  return (
+    _match: string,
+    prefix: string,
+    edq?: string,
+    esq?: string,
+    dq?: string,
+    sq?: string,
+    raw?: string,
+  ): string => {
+    const keyPreimage = `selector:${prefix.trim().toLowerCase()}`;
+    if (edq !== undefined) {
+      return `${prefix}\\"${replaceKeyedValue(edq, keyPreimage, confirmationSecret)}\\"`;
+    }
+    if (esq !== undefined) {
+      return `${prefix}\\'${replaceKeyedValue(esq, keyPreimage, confirmationSecret)}\\'`;
+    }
+    if (dq !== undefined) {
+      return `${prefix}"${replaceKeyedValue(dq, keyPreimage, confirmationSecret)}"`;
+    }
+    if (sq !== undefined) {
+      return `${prefix}'${replaceKeyedValue(sq, keyPreimage, confirmationSecret)}'`;
+    }
+    return `${prefix}${replaceKeyedValue(raw ?? '', keyPreimage, confirmationSecret)}`;
+  };
+}
+
+function redactUrlWithKey(rawUrl: string, confirmationSecret?: string): string {
+  if (!rawUrl || rawUrl === 'about:blank') return rawUrl;
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return redactFallbackUrl(rawUrl, confirmationSecret);
+  }
+  const hasUserInfo = parsed.username.length > 0 || parsed.password.length > 0;
+  const rawQuery = parsed.search.startsWith('?') ? parsed.search.slice(1) : '';
+  const redactedQuery = rawQuery ? `?${redactQueryString(rawQuery, confirmationSecret)}` : '';
+  const redactedHash = redactHashFragment(parsed.hash, confirmationSecret);
+  if (!hasUserInfo && redactedQuery === parsed.search && redactedHash === parsed.hash) {
+    return rawUrl;
+  }
+  let userInfoPrefix = '';
+  if (hasUserInfo) {
+    if (confirmationSecret === undefined) {
+      userInfoPrefix = `${REDACTED_VALUE}@`;
+    } else {
+      const decodedUser = decodeUriComponentSafe(parsed.username);
+      const decodedPass = decodeUriComponentSafe(parsed.password);
+      const combined = parsed.password.length > 0 ? `${decodedUser}:${decodedPass}` : decodedUser;
+      const tagged = KEYED_REDACTED_TAG_PATTERN.test(combined)
+        ? combined
+        : computeKeyedRedactedTag(confirmationSecret, `userinfo:${combined}`);
+      userInfoPrefix = `${tagged}@`;
+    }
+  }
+  const authority = parsed.host ? `//${userInfoPrefix}${parsed.host}` : '';
+  return `${parsed.protocol}${authority}${parsed.pathname}${redactedQuery}${redactedHash}`;
+}
+
+export function isSensitiveAttributeName(attrName: string): boolean {
+  if (!attrName) return false;
+  const normalized = attrName
+    .trim()
+    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2');
+  return SENSITIVE_LONG_TERM_PATTERN.test(normalized) || SENSITIVE_SHORT_TERM_PATTERN.test(normalized);
+}
+
+export function isSensitiveFieldDescriptor(desc: SensitiveFieldDescriptor): boolean {
+  if ((desc.type?.trim().toLowerCase() ?? '') === 'password') return true;
+  const autocomplete = desc.autocomplete?.trim().toLowerCase() ?? '';
+  if (autocomplete && SENSITIVE_AUTOCOMPLETE_PATTERN.test(autocomplete)) return true;
+
+  for (const field of [desc.name, desc.id, desc.ariaLabel, desc.placeholder, desc.associatedLabel, desc.selector]) {
+    if (field && isSensitiveAttributeName(field)) return true;
+  }
+  if (desc.attributes) {
+    for (const [attrName, attrValue] of Object.entries(desc.attributes)) {
+      const lowerName = attrName.trim().toLowerCase();
+      if (
+        isSensitiveAttributeName(lowerName) ||
+        (lowerName === 'type' && attrValue.trim().toLowerCase() === 'password') ||
+        (lowerName === 'autocomplete' && SENSITIVE_AUTOCOMPLETE_PATTERN.test(attrValue.trim().toLowerCase()))
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+export function redactSensitiveUrl(rawUrl: string): string {
+  return redactUrlWithKey(rawUrl);
+}
+
+export function redactSensitiveText(text: string, extraSecrets?: readonly string[]): string {
+  if (!text) return text;
+  let out = text;
+  if (extraSecrets && extraSecrets.length > 0) {
+    const uniqueSecrets = [...new Set(extraSecrets.filter((s) => s.length >= 4))].sort(
+      (a, b) => b.length - a.length,
+    );
+    if (uniqueSecrets.length > 0) {
+      const extraPattern = new RegExp(
+        `\\[REDACTED(?::[0-9a-f]{16})?\\]|${uniqueSecrets.map(escapeRegExp).join('|')}`,
+        'g',
+      );
+      out = out.replace(extraPattern, REDACTED_VALUE);
+    }
+  }
+  out = out.replace(URL_IN_TEXT_PATTERN, (match) => {
+    const trailing = match.match(/[,;.]+$/)?.[0] ?? '';
+    const core = trailing ? match.slice(0, -trailing.length) : match;
+    return `${redactSensitiveUrl(core)}${trailing}`;
+  });
+  return out
+    .replace(AUTH_HEADER_SCHEME_PATTERN, `$1${REDACTED_VALUE}`)
+    .replace(BEARER_TOKEN_PATTERN, `$1${REDACTED_VALUE}`)
+    .replace(JWT_TOKEN_PATTERN, REDACTED_VALUE)
+    .replace(SECRET_PREFIX_PATTERN, REDACTED_VALUE)
+    .replace(SET_COOKIE_HEADER_PATTERN, replaceQuotedOrRawKv)
+    .replace(COOKIE_KV_PATTERN, replaceQuotedOrRawKv)
+    .replace(JSON_DOUBLE_QUOTED_KV_PATTERN, `$1"${REDACTED_VALUE}"`)
+    .replace(JSON_SINGLE_QUOTED_KV_PATTERN, `$1'${REDACTED_VALUE}'`)
+    .replace(JSON_NUMERIC_SECRET_KV_PATTERN, `$1${REDACTED_VALUE}`)
+    .replace(JSON_NUMERIC_CODE_KV_PATTERN, `$1${REDACTED_VALUE}`)
+    .replace(INLINE_SECRET_KV_PATTERN, replaceQuotedOrRawKv)
+    .replace(NATURAL_OTP_PATTERN, `$1${REDACTED_VALUE}`);
+}
 
 export interface UrlPolicyDecision {
   allowed: boolean;
@@ -110,21 +404,135 @@ export interface CaptchaDetectionResult {
   indicators: string[];
 }
 
-export function normalizeUrlForConfirmation(rawUrl: string): string {
+export function normalizeUrlForConfirmation(
+  rawUrl: string,
+  confirmationSecret?: string,
+): string {
+  let parsed: URL;
   try {
-    const parsed = new URL(rawUrl);
-    // Preserve full normalized query parameters (canonical sorted order) to prevent cross-query receipt replay
-    const sortedEntries = [...parsed.searchParams.entries()].sort(
-      ([ak, av], [bk, bv]) => ak.localeCompare(bk) || av.localeCompare(bv),
-    );
-    const canonicalQuery =
-      sortedEntries.length > 0
-        ? `?${new URLSearchParams(sortedEntries).toString()}`
-        : '';
-    return `${parsed.protocol}//${parsed.host}${parsed.pathname}${canonicalQuery}`;
+    parsed = new URL(rawUrl);
   } catch {
-    return rawUrl.trim();
+    return redactFallbackUrl(rawUrl, confirmationSecret).trim();
   }
+
+  let authority = parsed.host;
+  const hasUserInfo = parsed.username.length > 0 || parsed.password.length > 0;
+  if (hasUserInfo) {
+    const decodedUser = decodeUriComponentSafe(parsed.username);
+    const decodedPass = decodeUriComponentSafe(parsed.password);
+    const combined = parsed.password.length > 0 ? `${decodedUser}:${decodedPass}` : decodedUser;
+    const redactedUserInfo =
+      confirmationSecret !== undefined
+        ? KEYED_REDACTED_TAG_PATTERN.test(combined)
+          ? combined
+          : computeKeyedRedactedTag(confirmationSecret, `userinfo:${combined}`)
+        : REDACTED_VALUE;
+    authority = `${redactedUserInfo}@${parsed.host}`;
+  }
+
+  // Preserve full normalized query parameters (canonical sorted order) with keyed HMAC tags
+  // for sensitive values to prevent both plaintext leakage and cross-query receipt replay.
+  const canonicalEntries: Array<[string, string, boolean]> = [];
+  for (const [k, v] of parsed.searchParams.entries()) {
+    if (isSensitiveUrlParamKey(k)) {
+      if (confirmationSecret !== undefined) {
+        const tagged = KEYED_REDACTED_TAG_PATTERN.test(v)
+          ? v
+          : computeKeyedRedactedTag(confirmationSecret, `${k}=${v}`);
+        canonicalEntries.push([k, tagged, true]);
+      } else {
+        canonicalEntries.push([k, REDACTED_VALUE, true]);
+      }
+    } else if (v.includes('?')) {
+      const innerQ = v.indexOf('?');
+      const redactedInner = `${v.slice(0, innerQ)}?${redactQueryString(v.slice(innerQ + 1), confirmationSecret)}`;
+      canonicalEntries.push([k, redactedInner, false]);
+    } else {
+      canonicalEntries.push([k, v, false]);
+    }
+  }
+  canonicalEntries.sort(([ak, av], [bk, bv]) => ak.localeCompare(bk) || av.localeCompare(bv));
+
+  const canonicalQuery =
+    canonicalEntries.length > 0
+      ? `?${canonicalEntries
+          .map(([k, v, isLiteralRedacted]) =>
+            isLiteralRedacted
+              ? `${new URLSearchParams([[k, '']]).toString()}${v}`
+              : new URLSearchParams([[k, v]]).toString(),
+          )
+          .join('&')}`
+      : '';
+
+  // Drop plain anchor fragments (e.g. #frag) for backward compatibility, while binding
+  // parameterized SPA hash fragments (e.g. #access_token=... or #/checkout?code=...) with keyed tags.
+  const canonicalHash =
+    parsed.hash.includes('=') ? redactHashFragment(parsed.hash, confirmationSecret) : '';
+
+  return `${parsed.protocol}//${authority}${parsed.pathname}${canonicalQuery}${canonicalHash}`;
+}
+
+export function normalizeSelectorForConfirmation(
+  selector: string,
+  confirmationSecret?: string,
+  extraSecrets?: readonly string[],
+): string {
+  if (!selector) return selector;
+  const keyedKv = makeKeyedKvReplacer(confirmationSecret);
+  let out = selector
+    .replace(URL_IN_TEXT_PATTERN, (match) => {
+      const trailing = match.match(/[,;.]+$/)?.[0] ?? '';
+      const core = trailing ? match.slice(0, -trailing.length) : match;
+      return `${redactUrlWithKey(core, confirmationSecret)}${trailing}`;
+    })
+    .replace(
+      AUTH_HEADER_SCHEME_PATTERN,
+      (_m, prefix: string, val: string) =>
+        `${prefix}${replaceKeyedValue(val, 'selector:auth', confirmationSecret)}`,
+    )
+    .replace(
+      BEARER_TOKEN_PATTERN,
+      (_m, prefix: string, val: string) =>
+        `${prefix}${replaceKeyedValue(val, 'selector:bearer', confirmationSecret)}`,
+    )
+    .replace(JWT_TOKEN_PATTERN, (match) =>
+      replaceKeyedValue(match, 'selector:jwt', confirmationSecret),
+    )
+    .replace(SECRET_PREFIX_PATTERN, (match) =>
+      replaceKeyedValue(match, 'selector:secret-prefix', confirmationSecret),
+    )
+    .replace(SET_COOKIE_HEADER_PATTERN, keyedKv)
+    .replace(COOKIE_KV_PATTERN, keyedKv)
+    .replace(
+      JSON_DOUBLE_QUOTED_KV_PATTERN,
+      (_m, prefix: string, val: string) =>
+        `${prefix}"${replaceKeyedValue(val, `selector:${prefix.trim().toLowerCase()}`, confirmationSecret)}"`,
+    )
+    .replace(
+      JSON_SINGLE_QUOTED_KV_PATTERN,
+      (_m, prefix: string, val: string) =>
+        `${prefix}'${replaceKeyedValue(val, `selector:${prefix.trim().toLowerCase()}`, confirmationSecret)}'`,
+    )
+    .replace(INLINE_SECRET_KV_PATTERN, keyedKv);
+
+  if (extraSecrets && extraSecrets.length > 0) {
+    const uniqueSecrets = [...new Set(extraSecrets.filter((s) => s.length >= 4))].sort(
+      (a, b) => b.length - a.length,
+    );
+    if (uniqueSecrets.length > 0) {
+      const extraPattern = new RegExp(
+        `\\[REDACTED(?::[0-9a-f]{16})?\\]|${uniqueSecrets.map(escapeRegExp).join('|')}`,
+        'g',
+      );
+      out = out.replace(extraPattern, (match) => {
+        if (KEYED_REDACTED_TAG_PATTERN.test(match) || match === REDACTED_VALUE) {
+          return match;
+        }
+        return replaceKeyedValue(match, 'selector:secret', confirmationSecret);
+      });
+    }
+  }
+  return out;
 }
 
 export class InMemoryConsumedReceiptStore implements ConsumedReceiptStore {
@@ -206,13 +614,18 @@ export class FileBackedConsumedReceiptStore implements ConsumedReceiptStore {
   }
 }
 
-function buildReceiptSigningString(payload: ReceiptSignablePayload): string {
+function buildReceiptSigningString(
+  payload: ReceiptSignablePayload,
+  confirmationSecret?: string,
+): string {
   const fields = [
     payload.receiptId,
     payload.sessionId,
     payload.action,
-    normalizeUrlForConfirmation(payload.targetUrl),
-    payload.selector ?? '',
+    normalizeUrlForConfirmation(payload.targetUrl, confirmationSecret),
+    payload.selector !== undefined
+      ? normalizeSelectorForConfirmation(payload.selector, confirmationSecret)
+      : '',
     payload.approvedBy,
     payload.issuedAt,
     payload.expiresAt,
@@ -241,8 +654,11 @@ export function issueHumanConfirmationReceipt(
     receiptId: payload.receiptId ?? `rcpt_${crypto.randomUUID().replace(/-/g, '')}`,
     sessionId: payload.sessionId,
     action: payload.action,
-    targetUrl: normalizeUrlForConfirmation(payload.targetUrl),
-    selector: payload.selector,
+    targetUrl: normalizeUrlForConfirmation(payload.targetUrl, secret),
+    selector:
+      payload.selector !== undefined
+        ? normalizeSelectorForConfirmation(payload.selector, secret)
+        : undefined,
     ...(payload.inputSha256 !== undefined ? { inputSha256: payload.inputSha256 } : {}),
     approvedBy: payload.approvedBy,
     issuedAt: payload.issuedAt ?? new Date(now).toISOString(),
@@ -250,7 +666,7 @@ export function issueHumanConfirmationReceipt(
   };
   const signature = crypto
     .createHmac('sha256', secret)
-    .update(buildReceiptSigningString(fullPayload))
+    .update(buildReceiptSigningString(fullPayload, secret))
     .digest('hex');
 
   return {
@@ -760,6 +1176,7 @@ export class BrowserActionGuard {
     requireHumanConfirm?: boolean;
     risk?: ActionRiskLevel;
     humanConfirmationReceipt?: HumanConfirmationReceipt;
+    extraSecrets?: readonly string[];
   }): ActionGuardEvaluation {
     const signals = this.detectIrreversibleSignals({
       targetUrl: params.targetUrl,
@@ -799,6 +1216,7 @@ export class BrowserActionGuard {
       targetUrl: params.targetUrl,
       selector: params.selector,
       inputSha256: expectedInputSha256,
+      extraSecrets: params.extraSecrets,
     });
 
     if (!verification.valid) {
@@ -818,6 +1236,14 @@ export class BrowserActionGuard {
     };
   }
 
+  formatConfirmationTargetUrl(rawUrl: string): string {
+    return normalizeUrlForConfirmation(rawUrl, this.confirmationSecret);
+  }
+
+  formatConfirmationSelector(selector: string, extraSecrets?: readonly string[]): string {
+    return normalizeSelectorForConfirmation(selector, this.confirmationSecret, extraSecrets);
+  }
+
   verifyAndConsumeReceipt(
     receipt: HumanConfirmationReceipt,
     expected: {
@@ -826,6 +1252,7 @@ export class BrowserActionGuard {
       targetUrl: string;
       selector?: string;
       inputSha256?: string;
+      extraSecrets?: readonly string[];
     },
   ): { valid: boolean; reason: string } {
     const parsed = HumanConfirmationReceiptSchema.safeParse(receipt);
@@ -845,13 +1272,29 @@ export class BrowserActionGuard {
       return { valid: false, reason: 'humanConfirmationReceipt action mismatch' };
     }
 
-    const expectedUrl = normalizeUrlForConfirmation(expected.targetUrl);
-    const receiptUrl = normalizeUrlForConfirmation(receipt.targetUrl);
+    const expectedUrl = normalizeUrlForConfirmation(expected.targetUrl, this.confirmationSecret);
+    const receiptUrl = normalizeUrlForConfirmation(receipt.targetUrl, this.confirmationSecret);
     if (receiptUrl !== expectedUrl) {
       return { valid: false, reason: 'humanConfirmationReceipt targetUrl mismatch' };
     }
 
-    if ((receipt.selector ?? '') !== (expected.selector ?? '')) {
+    const expectedSelector =
+      expected.selector !== undefined
+        ? normalizeSelectorForConfirmation(
+            expected.selector,
+            this.confirmationSecret,
+            expected.extraSecrets,
+          )
+        : '';
+    const receiptSelector =
+      receipt.selector !== undefined
+        ? normalizeSelectorForConfirmation(
+            receipt.selector,
+            this.confirmationSecret,
+            expected.extraSecrets,
+          )
+        : '';
+    if (receiptSelector !== expectedSelector) {
       return { valid: false, reason: 'humanConfirmationReceipt selector mismatch' };
     }
 
@@ -878,19 +1321,22 @@ export class BrowserActionGuard {
     const expectedSignature = crypto
       .createHmac('sha256', this.confirmationSecret)
       .update(
-        buildReceiptSigningString({
-          receiptId: receipt.receiptId,
-          sessionId: receipt.sessionId,
-          action: receipt.action,
-          targetUrl: receipt.targetUrl,
-          selector: receipt.selector,
-          ...(receipt.inputSha256 !== undefined
-            ? { inputSha256: receipt.inputSha256 }
-            : {}),
-          approvedBy: receipt.approvedBy,
-          issuedAt: receipt.issuedAt,
-          expiresAt: receipt.expiresAt,
-        }),
+        buildReceiptSigningString(
+          {
+            receiptId: receipt.receiptId,
+            sessionId: receipt.sessionId,
+            action: receipt.action,
+            targetUrl: receipt.targetUrl,
+            selector: receipt.selector,
+            ...(receipt.inputSha256 !== undefined
+              ? { inputSha256: receipt.inputSha256 }
+              : {}),
+            approvedBy: receipt.approvedBy,
+            issuedAt: receipt.issuedAt,
+            expiresAt: receipt.expiresAt,
+          },
+          this.confirmationSecret,
+        ),
       )
       .digest('hex');
 
@@ -904,27 +1350,36 @@ export class BrowserActionGuard {
     return { valid: true, reason: 'ok' };
   }
 
+  isSensitiveAttributeName(attrName: string): boolean {
+    return isSensitiveAttributeName(attrName);
+  }
+
+  isSensitiveFieldDescriptor(desc: SensitiveFieldDescriptor): boolean {
+    return isSensitiveFieldDescriptor(desc);
+  }
+
+  redactSensitiveUrl(rawUrl: string): string {
+    return redactSensitiveUrl(rawUrl);
+  }
+
+  redactSensitiveText(text: string, extraSecrets?: readonly string[]): string {
+    return redactSensitiveText(text, extraSecrets);
+  }
+
   isSensitiveInput(params: {
     selector: string;
     element?: Partial<ElementSemantics>;
     explicitSensitive?: boolean;
   }): boolean {
-    if (params.explicitSensitive) {
+    if (params.explicitSensitive || params.element?.isSensitiveInput) {
       return true;
     }
-    if (params.element?.isSensitiveInput) {
-      return true;
-    }
-    if (params.element?.type?.toLowerCase() === 'password') {
-      return true;
-    }
-    if (SENSITIVE_FIELD_PATTERN.test(params.selector)) {
-      return true;
-    }
-    if (params.element?.accessibleName && SENSITIVE_FIELD_PATTERN.test(params.element.accessibleName)) {
-      return true;
-    }
-    return false;
+    return isSensitiveFieldDescriptor({
+      tagName: params.element?.tagName,
+      type: params.element?.type,
+      ariaLabel: params.element?.accessibleName,
+      selector: params.selector,
+    });
   }
 
   redactValue(value: string, isSensitive: boolean): { value: string; redacted: boolean } {
@@ -962,7 +1417,7 @@ export class BrowserActionGuard {
         lower.includes('tcaptcha') ||
         lower.includes('captcha')
       ) {
-        indicators.push(`iframe:${src.slice(0, 120)}`);
+        indicators.push(`iframe:${redactSensitiveUrl(src).slice(0, 120)}`);
       }
     }
 

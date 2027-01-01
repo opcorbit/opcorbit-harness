@@ -180,6 +180,19 @@ export interface ScreenshotArtifact {
   inlinePreview: InlinePreviewMetadata;
 }
 
+export interface SensitiveFieldDescriptor {
+  tagName?: string | null;
+  type?: string | null;
+  autocomplete?: string | null;
+  name?: string | null;
+  id?: string | null;
+  ariaLabel?: string | null;
+  placeholder?: string | null;
+  associatedLabel?: string | null;
+  selector?: string | null;
+  attributes?: Record<string, string>;
+}
+
 export interface ElementSemantics {
   tagName: string;
   role: string;
