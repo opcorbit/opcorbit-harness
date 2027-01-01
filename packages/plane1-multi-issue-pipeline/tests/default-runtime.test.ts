@@ -1,7 +1,12 @@
+import { execFile } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import { access, mkdtemp, readdir, readFile, rm } from 'node:fs/promises';
+import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { promisify } from 'node:util';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { isPidAlive, type ProcessGroupTerminationReport }
   from '../../plane1-runtime-guard/src/process-group-supervisor';
@@ -649,6 +654,41 @@ describe('PR-7a default MIP runtime, quota clamp, non-Git pool & fail-closed gat
       await runtime.dispose();
       expect(performance.now() - t1).toBeLessThan(1_000);
       await expect(access(runtime.stateDirectory)).rejects.toMatchObject({ code: 'ENOENT' });
+
+      const require = createRequire(import.meta.url);
+      const entryUrl = pathToFileURL(fileURLToPath(new URL('../src/index.ts', import.meta.url))).href;
+      const script = `
+        import { buildBatchExecutionPlan, createDefaultMipRuntime, triageBacklog } from ${JSON.stringify(entryUrl)};
+        const nowMs = Date.now();
+        const nowIso = new Date(nowMs).toISOString();
+        const rt = createDefaultMipRuntime({ clock: () => nowMs, pollIntervalMs: 25 });
+        rt.recordQuotaReadings([{
+          bucketId: 'gemini-5h', providerFamily: 'gemini', sourceCli: 'agy', window: '5h',
+          usedPercent: 20, remainingPercent: 80, windowDurationMs: 18_000_000,
+          resetAt: new Date(nowMs + 9_000_000).toISOString(), collectedAt: nowIso,
+        }]);
+        const entered = Promise.withResolvers();
+        const pool = rt.createUnitPool({
+          maxConcurrency: 1, pollIntervalMs: 25,
+          unitExecutor: async () => { entered.resolve(); await new Promise(() => {}); },
+        });
+        const plan = buildBatchExecutionPlan(triageBacklog({
+          repoSlug: 'fixtures/standalone-dispose',
+          issues: [{ number: 1, title: 'Hang', labels: [], updatedAt: nowIso, paths: ['features/hang/a.ts'] }],
+        }, {}, nowIso));
+        (async () => {
+          await pool.start(plan);
+          await entered.promise;
+          await rt.dispose();
+          process.stdout.write(JSON.stringify({ disposed: true, stateDirectory: rt.stateDirectory }));
+        })().catch((e) => { console.error(e); process.exitCode = 1; });
+      `;
+      const { stdout } = await promisify(execFile)(
+        process.execPath, [require.resolve('tsx/cli'), '-e', script], { timeout: 10_000 },
+      );
+      const standalone = JSON.parse(stdout.trim()) as { disposed: boolean; stateDirectory: string };
+      expect(standalone.disposed).toBe(true);
+      expect(existsSync(standalone.stateDirectory)).toBe(false);
     } finally {
       await runtime.dispose();
     }

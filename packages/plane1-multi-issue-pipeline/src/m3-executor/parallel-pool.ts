@@ -507,7 +507,7 @@ export class ParallelPool {
           onAbort = () => {
             void Promise.allSettled([...activeCmds]).then(async () => {
               let g: ReturnType<typeof setTimeout> | undefined;
-              await Promise.race([exec.catch(() => {}), new Promise<void>((r) => { g = setTimeout(r, 150).unref(); })]);
+              await Promise.race([exec.catch(() => {}), new Promise<void>((r) => { g = setTimeout(r, 150); })]);
               if (g) clearTimeout(g);
               reject(signal.reason instanceof Error ? signal.reason : new Error('Aborted'));
             });
