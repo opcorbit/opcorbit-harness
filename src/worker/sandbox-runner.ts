@@ -1,16 +1,26 @@
+import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import type { Readable, Writable } from 'node:stream';
+import { Readable, Writable } from 'node:stream';
+import { types } from 'node:util';
 import { z } from 'zod';
+import { TicketEgressGuard } from '@/ai/provider-api/ticket-egress';
+import {
+  assertExactPartitionNotRevokedSync,
+  attachControlEpochMemory,
+  publicEpochToInternalBucket,
+  readExactPartitionBucketSync,
+  type ControlEpochMemoryView,
+} from '@/control-plane/epoch-memory';
+import { controlledToolSource, prepareControlledTool } from './controlled-tool';
 import {
   EXECUTOR_IPC_VERSION,
   ExecutorRunRequestFrameSchema,
   type ExecutorControlFrame,
-  type ExecutorRunRequestFrame,
   type ExecutorRunResultFrame,
   type OsSandboxProfile,
 } from '@contracts/executor-ipc';
@@ -25,10 +35,8 @@ import {
   SandboxUnsupportedError,
   buildSandboxProfileSpec,
   resolveLowPrivUserPlan,
-  type DarwinSandboxSpec,
   type LinuxSandboxSpec,
   type LowPrivUserStatus,
-  type PlatformSandboxSpec,
   type WindowsSandboxSpec,
 } from './sandbox-profiles';
 import {
@@ -74,6 +82,18 @@ export interface RunInOsSandboxOptions {
   timeoutMs?: number;
   allowedToolNames?: string[];
   task: SandboxWorkerTask;
+  requireLowPrivUser?: boolean;
+  authorization?: {
+    actorId: string;
+    conversationId: string;
+    targetResourceId: string;
+    evidenceVersion: number;
+    opportunityId: string | null;
+    expectedTenantEpoch: number;
+    expectedOpportunityEpoch: number | null;
+    tickets: TicketEgressGuard;
+    memory: ControlEpochMemoryView;
+  };
   abortSignal?: AbortSignal;
   lowPrivOsUser?: string;
   baseTmpDir?: string;
@@ -430,6 +450,36 @@ function buildSanitizedChildEnv(
   };
 }
 
+function isControlledTask(task: object, platform: string) {
+  const kind = !types.isProxy(task) && Object.getOwnPropertyDescriptor(task, 'kind')?.value;
+  if (kind === 'controlled_tool' && platform === 'darwin') return true;
+  if (!['echo', 'write_tmp_verify', 'escape_probe', 'sleep_until_revoked'].includes(kind)) {
+    throw new SandboxUnsupportedError(platform, 'Unsupported sandbox task');
+  }
+  return false;
+}
+
+function legacyStart(
+  options: RunInOsSandboxOptions,
+  sandbox: OsSandboxProfile,
+  timeoutMs: number,
+) {
+  return ExecutorRunRequestFrameSchema.parse({
+    ...options,
+    ipcVersion: EXECUTOR_IPC_VERSION,
+    frameType: 'executor.run.start',
+    channel: 'data_fd',
+    creditBudget: 16,
+    maxSteps: options.maxSteps ?? 4,
+    maxRetries: 0,
+    toolCallConcurrency: 1,
+    timeoutMs,
+    sandbox,
+    allowedToolNames: options.allowedToolNames ?? [],
+    inputDigest: sha256HexUtf8(JSON.stringify(options.task)),
+  });
+}
+
 /**
  * Executes a task inside a fresh, per-Run OS hard-sandboxed Node 24 child process.
  * Enforces:
@@ -441,36 +491,33 @@ function buildSanitizedChildEnv(
 export async function runInOsSandbox(
   options: RunInOsSandboxOptions,
 ): Promise<RunInOsSandboxResult> {
-  const baseTmpDir = options.baseTmpDir ?? os.tmpdir();
-  const homeDir = options.homeDir ?? os.homedir();
-  const timeoutMs = options.timeoutMs ?? 15_000;
+  const controlled = isControlledTask(options.task, process.platform);
+  const {
+    baseTmpDir = os.tmpdir(),
+    homeDir = os.homedir(),
+    timeoutMs = 15_000,
+    abortSignal,
+    runId,
+    controlEpoch,
+    tenantId,
+    authorization,
+  } = options;
+  const deadline = performance.now() + timeoutMs;
 
   // Create exclusive per-Run temp dir (0o700)
-  const exclusiveTmpDir = fs.mkdtempSync(
-    path.join(baseTmpDir, 'opcorbit-run-'),
-  );
-  fs.chmodSync(exclusiveTmpDir, 0o700);
-
-  // Ephemeral read-only host scratch dir for seatbelt profile & child script (outside child writable dir)
-  const hostLaunchDir = fs.mkdtempSync(
-    path.join(baseTmpDir, 'opcorbit-launch-'),
-  );
-  fs.chmodSync(hostLaunchDir, 0o700);
-
-  const childScriptPath = path.join(
-    hostLaunchDir,
-    `worker-${randomUUID().slice(0, 8)}.mjs`,
-  );
-  fs.writeFileSync(childScriptPath, buildSandboxedChildRunnerSource(), {
-    encoding: 'utf8',
-    mode: 0o444,
-  });
-
-  let sandboxSpec: PlatformSandboxSpec;
-  let seatbeltProfilePath: string | null = null;
-
+  const exclusiveTmpDir = path.resolve(fs.mkdtempSync(path.join(baseTmpDir, 'opcorbit-run-')));
+  let hostLaunchDir: string | undefined;
   try {
-    sandboxSpec = buildSandboxProfileSpec({
+    fs.chmodSync(exclusiveTmpDir, 0o700);
+
+    // Ephemeral read-only host scratch dir for seatbelt profile & child script (outside child writable dir)
+    hostLaunchDir = path.resolve(fs.mkdtempSync(path.join(baseTmpDir, 'opcorbit-launch-')));
+    fs.chmodSync(hostLaunchDir, 0o700);
+    const childScriptPath = path.join(hostLaunchDir, 'worker.mjs');
+    const source = controlled ? controlledToolSource : buildSandboxedChildRunnerSource();
+    fs.writeFileSync(childScriptPath, source, { mode: 0o444, flag: 'wx' });
+
+    const sandboxSpec = buildSandboxProfileSpec({
       platform: process.platform,
       exclusiveTmpDir,
       lowPrivOsUser: options.lowPrivOsUser,
@@ -478,277 +525,315 @@ export async function runInOsSandbox(
       extraDeniedReadPaths: options.extraDeniedReadPaths,
       homeDir,
     });
-
+    const launch = { options, exclusiveTmpDir, hostLaunchDir, timeoutMs };
     if (sandboxSpec.platform === 'linux') {
-      return await runInLinuxSeccompSandbox({
-        options,
-        sandboxSpec,
-        exclusiveTmpDir,
-        hostLaunchDir,
-        timeoutMs,
-      });
+      return await runInLinuxSeccompSandbox({ ...launch, sandboxSpec });
     }
-
     if (sandboxSpec.platform === 'win32') {
-      return await runInWindowsAppContainerSandbox({
-        options,
-        sandboxSpec,
-        exclusiveTmpDir,
-        hostLaunchDir,
-        timeoutMs,
-      });
+      return await runInWindowsAppContainerSandbox({ ...launch, sandboxSpec });
     }
 
-    const darwinSpec: DarwinSandboxSpec = sandboxSpec;
-    seatbeltProfilePath = path.join(
-      hostLaunchDir,
-      `seatbelt-${randomUUID().slice(0, 8)}.sb`,
-    );
-    fs.writeFileSync(seatbeltProfilePath, darwinSpec.seatbeltProfileText, {
-      encoding: 'utf8',
-      mode: 0o400,
-    });
+    const seatbeltProfilePath = path.join(hostLaunchDir, 'seatbelt.sb');
+    fs.writeFileSync(seatbeltProfilePath, sandboxSpec.seatbeltProfileText, { mode: 0o400, flag: 'wx' });
+    if (controlled) assert(authorization?.tickets instanceof TicketEgressGuard);
+    const tool = controlled && prepareControlledTool(options, sandboxSpec.profile, timeoutMs);
+    const request = tool ? null : legacyStart(options, sandboxSpec.profile, timeoutMs);
 
-    const serializedTask = JSON.stringify(options.task);
-    const runRequestFrame: ExecutorRunRequestFrame =
-      ExecutorRunRequestFrameSchema.parse({
-        ipcVersion: EXECUTOR_IPC_VERSION,
-        frameType: 'executor.run.start',
-        channel: 'data_fd',
-        creditBudget: 16,
-        runId: options.runId,
-        executionId: options.executionId,
-        recoveryId: options.recoveryId,
-        tenantId: options.tenantId,
-        executionMode: options.executionMode,
-        policyEpoch: options.policyEpoch,
-        controlEpoch: options.controlEpoch,
-        maxSteps: options.maxSteps ?? 4,
-        maxRetries: 0,
-        toolCallConcurrency: 1,
-        timeoutMs,
-        sandbox: sandboxSpec.profile,
-        allowedToolNames: options.allowedToolNames ?? [],
-        inputDigest: sha256HexUtf8(serializedTask),
-      });
+    let check: (() => void) | undefined;
+    if (tool) {
+      assert(authorization?.memory?.buffer instanceof SharedArrayBuffer);
+      const { buffer, bucketCount } = authorization.memory;
+      assert(Number.isSafeInteger(bucketCount) && bucketCount >= 16);
+      const memory = attachControlEpochMemory(buffer, bucketCount);
+      const profileDigest = sha256HexUtf8(fs.readFileSync(seatbeltProfilePath, 'utf8'));
+      assert(profileDigest === sandboxSpec.profile.seatbeltProfileDigest);
+
+      // Freeze both public epochs. A higher watermark on one partition can mask a revoke on the other.
+      const { opportunityId, expectedTenantEpoch, expectedOpportunityEpoch } = authorization;
+      const validEpoch = (epoch: number | null) =>
+        epoch !== null && Number.isSafeInteger(epoch) && epoch > 0;
+      assert(validEpoch(expectedTenantEpoch), 'Invalid tenant epoch');
+      assert(
+        opportunityId === null ? expectedOpportunityEpoch === null : validEpoch(expectedOpportunityEpoch),
+        'Invalid opportunity epoch',
+      );
+      assert(
+        Math.max(expectedTenantEpoch, expectedOpportunityEpoch ?? 1) === controlEpoch,
+        'Control epoch mismatch',
+      );
+      const tenantPartition = `${tenantId}:*`;
+      const tenantBucket = publicEpochToInternalBucket(expectedTenantEpoch);
+      const opportunity = expectedOpportunityEpoch === null ? null : {
+        partition: `${tenantId}:${opportunityId}`,
+        bucket: publicEpochToInternalBucket(expectedOpportunityEpoch),
+      };
+      check = () => {
+        abortSignal?.throwIfAborted();
+        assert(performance.now() < deadline, 'Controlled tool timeout');
+        assertExactPartitionNotRevokedSync(memory, tenantPartition, tenantBucket);
+        if (opportunity) {
+          assertExactPartitionNotRevokedSync(memory, opportunity.partition, opportunity.bucket);
+        }
+        tool.check();
+      };
+
+      // Sample first so a concurrent bump cannot hide an inflated baseline.
+      // Let check() report health failures and revocations before checking for future epochs.
+      const liveTenant = readExactPartitionBucketSync(memory, tenantPartition);
+      const liveOpportunity = opportunity && readExactPartitionBucketSync(memory, opportunity.partition);
+      check();
+      assert(tenantBucket === liveTenant, 'Expected tenant epoch exceeds the live partition bucket');
+      if (opportunity) {
+        assert(opportunity.bucket === liveOpportunity, 'Expected opportunity epoch exceeds the live partition bucket');
+      }
+    }
 
     // P1-1: Resolve low-privilege OS user honestly and apply uid/gid drop ONLY when host supports it
-    const lowPrivPlan = resolveLowPrivUserPlan(options.lowPrivOsUser);
-    if (
-      lowPrivPlan.canDropPrivilege &&
-      lowPrivPlan.targetUid !== null &&
-      lowPrivPlan.targetGid !== null
-    ) {
-      fs.chownSync(exclusiveTmpDir, lowPrivPlan.targetUid, lowPrivPlan.targetGid);
+    const { canDropPrivilege, targetUid, targetGid, hostUid } =
+      resolveLowPrivUserPlan(options.lowPrivOsUser);
+    const dropRequired =
+      options.requireLowPrivUser === true || process.env.OPCORBIT_REQUIRE_SANDBOX_PRIV_DROP === '1';
+    if (tool && dropRequired && !canDropPrivilege) {
+      throw new SandboxUnsupportedError('darwin', 'Sandbox privilege drop required');
+    }
+    if (canDropPrivilege) {
+      fs.chownSync(exclusiveTmpDir, targetUid!, targetGid!);
       fs.chmodSync(hostLaunchDir, 0o755);
       fs.chmodSync(seatbeltProfilePath, 0o444);
     }
 
+    // User resolution can run id(1). Recheck immediately before launching the worker.
+    check?.();
     const child = spawn(
       sandboxSpec.sandboxExecPath,
       ['-f', seatbeltProfilePath, sandboxSpec.nodeRealPath, childScriptPath],
       {
-        stdio: ['pipe', 'pipe', 'pipe', 'pipe', 'pipe'],
+        stdio: Array(tool ? 6 : 5).fill('pipe'),
         env: buildSanitizedChildEnv(exclusiveTmpDir, homeDir),
         cwd: exclusiveTmpDir,
-        ...(lowPrivPlan.canDropPrivilege &&
-        lowPrivPlan.targetUid !== null &&
-        lowPrivPlan.targetGid !== null
-          ? { uid: lowPrivPlan.targetUid, gid: lowPrivPlan.targetGid }
-          : {}),
+        ...(canDropPrivilege ? { uid: targetUid!, gid: targetGid! } : {}),
       },
     );
 
-    const dataIn = child.stdio[0] as Writable;
-    const dataOut = child.stdio[1] as Readable;
-    const stderrStream = child.stdio[2] as Readable;
-    const controlIn = child.stdio[3] as Writable;
-    const controlOut = child.stdio[4] as Readable;
-
-    let stderrText = '';
-    stderrStream.setEncoding('utf8');
-    stderrStream.on('data', (chunk: string) => {
-      stderrText += chunk;
+    if (!child.pid) {
+      throw await new Promise<Error>(resolve => child.once('error', resolve));
+    }
+    const [dataIn, dataOut, stderrStream, controlIn, controlOut] = child.stdio;
+    const fd5 = child.stdio.at(5);
+    assert(controlIn instanceof Writable && controlOut instanceof Readable);
+    let stderr = '';
+    stderrStream.setEncoding('utf8').on('data', chunk => {
+      stderr += chunk;
     });
 
-    let resultFrame: ExecutorRunResultFrame | null = null;
-    let taskOutput: unknown = null;
-    let protocolError: Error | null = null;
+    let resultFrame: ExecutorRunResultFrame | undefined;
+    let taskOutput: unknown;
+    let protocolError: Error | undefined;
     let revokedByHost = false;
     let timedOut = false;
+    let finalPing: string | undefined;
+    let finalPongReceived = false;
     const controlFramesReceived: ExecutorControlFrame[] = [];
 
     const ipc = createIpcHostChannel(
-      { dataIn, dataOut, controlIn, controlOut },
+      { dataIn, dataOut: tool ? null : dataOut, controlIn, controlOut },
       {
         onRunResult(frame) {
           resultFrame = frame;
           // Close pipes immediately so child's blocking pipe read unblocks and exits promptly
-          try {
-            if (!controlIn.destroyed) controlIn.end();
-            if (!dataIn.destroyed) dataIn.end();
-          } catch {
-            // ignore
-          }
+          ipc.closeChannels();
         },
         onTaskOutput(payload) {
           taskOutput = payload;
         },
         onControlFrame(frame) {
           controlFramesReceived.push(frame);
-          options.onControlFrame?.(frame);
+          if (finalPing && frame.sentAtNs === finalPing) {
+            assert(frame.frameType === 'control.heartbeat_pong');
+            assert(frame.runId === runId && frame.controlEpoch === controlEpoch);
+            finalPongReceived = true;
+            controlIn.end();
+          }
+          options.onControlFrame?.({ ...frame });
         },
-        onProtocolError(err) {
-          protocolError = err;
-        },
+        onProtocolError: fail,
       },
     );
 
-    let killTimer: ReturnType<typeof setTimeout> | null = null;
-    const forceKillSoon = () => {
-      if (killTimer) return;
-      killTimer = setTimeout(() => {
-        try {
-          if (child.exitCode === null && !child.killed) {
-            child.kill('SIGKILL');
-          }
-        } catch {
-          // ignore
-        }
+    let killTimer: ReturnType<typeof setTimeout> | undefined;
+    function forceKillSoon() {
+      killTimer ??= setTimeout(() => {
+        if (child.exitCode === null && !child.signalCode) child.kill('SIGKILL');
       }, 150);
-    };
+    }
+
+    // A legacy worker can exit before queued writes finish. Keep all other errors fatal.
+    function isTeardownWrite(error: NodeJS.ErrnoException) {
+      return (
+        !tool &&
+        (error.code === 'EPIPE' || error.code === 'ERR_STREAM_DESTROYED') &&
+        (resultFrame !== undefined || revokedByHost || timedOut || child.exitCode !== null || child.signalCode !== null)
+      );
+    }
+    function rethrowWriteError(error: NodeJS.ErrnoException) {
+      if (!isTeardownWrite(error)) throw error;
+    }
 
     const controlHandle: SandboxControlHandle = {
-      async revokeNow(newControlEpoch: number) {
+      async revokeNow(epoch) {
+        if (revokedByHost) return;
         revokedByHost = true;
-        try {
-          await ipc.sendRevokeNow(options.runId, newControlEpoch);
-        } catch {
-          // pipe may already be closing
-        }
+        if (tool) protocolError ??= new Error('Controlled tool revoked');
         forceKillSoon();
+        try {
+          await ipc.sendRevokeNow(runId, epoch);
+        } catch {
+          // The pipe may already be closing. Revocation and kill escalation are latched.
+        }
       },
-      async sendHeartbeatPing(controlEpoch: number) {
-        await ipc.sendHeartbeatPing(options.runId, controlEpoch);
+      sendHeartbeatPing(epoch) {
+        return ipc.sendHeartbeatPing(runId, epoch).catch(rethrowWriteError);
       },
       closeControlPipe() {
-        try {
-          if (!controlIn.destroyed) controlIn.end();
-        } catch {
-          // ignore
-        }
+        if (tool) fail(new Error('Control EOF'));
+        controlIn.end();
       },
     };
 
-    const onAbort = () => {
-      void controlHandle.revokeNow(options.controlEpoch + 1);
-    };
-    if (options.abortSignal) {
-      if (options.abortSignal.aborted) {
-        onAbort();
-      } else {
-        options.abortSignal.addEventListener('abort', onAbort, { once: true });
-      }
+    function fail(error: Error) {
+      protocolError ??= error;
+      if (tool) void controlHandle.revokeNow(controlEpoch + 1);
     }
-
+    const guard = () => {
+      if (protocolError) throw protocolError;
+      assert(!revokedByHost, 'Controlled tool revoked');
+      check?.();
+    };
+    const onAbort = () => {
+      if (tool) fail(abortSignal!.reason);
+      else void controlHandle.revokeNow(controlEpoch + 1);
+    };
+    abortSignal?.addEventListener('abort', onAbort, { once: true });
+    if (abortSignal?.aborted) onAbort();
     const timeoutTimer = setTimeout(() => {
       timedOut = true;
-      try {
-        ipc.closeChannels();
-      } catch {
-        // ignore
-      }
+      if (tool) return fail(new Error('Controlled tool timeout'));
+      ipc.closeChannels();
       forceKillSoon();
-    }, timeoutMs);
+    }, tool ? deadline - performance.now() : timeoutMs);
 
-    const exitPromise = new Promise<{
-      code: number | null;
-      signal: NodeJS.Signals | null;
-    }>((resolve, reject) => {
-      child.once('error', reject);
-      child.once('close', (code, signal) => resolve({ code, signal }));
-    });
-
-    options.onControlReady?.(controlHandle);
-
-    if (!options.abortSignal?.aborted) {
-      await ipc.sendRunStart(runRequestFrame, options.task);
+    const exited = new Promise<void>(resolve => child.once('close', () => resolve()));
+    child.once('error', fail);
+    for (const pipe of child.stdio) {
+      pipe?.on('error', error => {
+        if ((pipe === dataIn || pipe === controlIn) && isTeardownWrite(error)) return;
+        fail(error);
+      });
+    }
+    let watcher: ReturnType<typeof setInterval> | undefined;
+    if (tool) {
+      controlOut.once('close', () => {
+        if (!finalPongReceived) fail(new Error('Control EOF'));
+      });
+      watcher = setInterval(() => {
+        try {
+          guard();
+        } catch (err) {
+          fail(err as Error);
+        }
+      }, 10);
     }
 
-    const { code, signal } = await exitPromise;
+    let childUid = canDropPrivilege ? targetUid : hostUid;
+    try {
+      const output = tool ? tool.read(dataOut).catch(fail) : null;
+      options.onControlReady?.(controlHandle);
+      if (tool && output) {
+        assert(fd5 instanceof Writable);
+        await tool.send(fd5, dataIn, guard);
+        const received = await output;
+        guard();
+        assert(received && received.uid === childUid);
+        ({ resultFrame, taskOutput, uid: childUid } = received);
 
-    clearTimeout(timeoutTimer);
-    if (killTimer) clearTimeout(killTimer);
-    if (options.abortSignal) {
-      options.abortSignal.removeEventListener('abort', onAbort);
+        // A fresh pong after fd1 EOF proves the control channel survived the entire exchange.
+        finalPing = process.hrtime.bigint().toString();
+        await ipc.sendControlFrame({
+          ipcVersion: EXECUTOR_IPC_VERSION,
+          channel: 'control_fd',
+          frameType: 'control.heartbeat_ping',
+          runId,
+          controlEpoch,
+          sentAtNs: finalPing,
+        });
+      } else if (request && !abortSignal?.aborted) {
+        await ipc.sendRunStart(request, options.task).catch(rethrowWriteError);
+      }
+    } catch (err) {
+      fail(err as Error);
+      forceKillSoon();
+    } finally {
+      await exited;
+      clearInterval(watcher);
+      clearTimeout(timeoutTimer);
+      clearTimeout(killTimer);
+      abortSignal?.removeEventListener('abort', onAbort);
+      ipc.closeChannels();
     }
-    ipc.closeChannels();
 
-    if (protocolError) {
-      throw protocolError;
+    if (protocolError) throw protocolError;
+    if (tool) {
+      guard();
+      assert(resultFrame && finalPongReceived && child.exitCode === 0 && !child.signalCode);
+    } else if (
+      taskOutput && typeof taskOutput === 'object' &&
+      'uid' in taskOutput && typeof taskOutput.uid === 'number'
+    ) {
+      childUid = taskOutput.uid;
+    }
+    const lowPrivUserActive = canDropPrivilege && childUid !== null && childUid !== hostUid;
+
+    // Clean up exclusive temp dir and launch artifacts before returning
+    fs.rmSync(exclusiveTmpDir, { recursive: true, force: true });
+    fs.rmSync(hostLaunchDir, { recursive: true, force: true });
+    if (tool) {
+      assert(!fs.existsSync(exclusiveTmpDir) && !fs.existsSync(hostLaunchDir));
+      guard();
     }
 
-    const finalResultFrame: ExecutorRunResultFrame =
-      resultFrame ??
-      ({
+    return {
+      resultFrame: resultFrame ?? {
         ipcVersion: EXECUTOR_IPC_VERSION,
         frameType: 'executor.run.finished',
         channel: 'data_fd',
-        runId: options.runId,
+        runId,
         executionId: options.executionId,
+        outputDigest: null,
+        toolCallsExecuted: 0,
         stopReason: timedOut
           ? 'timeout'
           : revokedByHost
             ? 'revoked_by_control_epoch'
             : 'sandbox_violation',
-        outputDigest: null,
-        toolCallsExecuted: 0,
         finishedAt: new Date().toISOString(),
-      } satisfies ExecutorRunResultFrame);
-
-    // Clean up exclusive temp dir and launch artifacts before returning
-    fs.rmSync(exclusiveTmpDir, { recursive: true, force: true });
-    fs.rmSync(hostLaunchDir, { recursive: true, force: true });
-
-    const observedChildUid =
-      typeof taskOutput === 'object' &&
-      taskOutput !== null &&
-      'uid' in taskOutput &&
-      typeof (taskOutput as { uid?: unknown }).uid === 'number'
-        ? (taskOutput as { uid: number }).uid
-        : lowPrivPlan.canDropPrivilege
-          ? lowPrivPlan.targetUid
-          : lowPrivPlan.hostUid;
-
-    const lowPrivUserActive = Boolean(
-      lowPrivPlan.canDropPrivilege &&
-        observedChildUid !== null &&
-        lowPrivPlan.hostUid !== null &&
-        observedChildUid !== lowPrivPlan.hostUid,
-    );
-    const lowPrivUserStatus: LowPrivUserStatus = lowPrivUserActive
-      ? 'ACTIVE'
-      : 'PENDING_SUDO';
-
-    return {
-      resultFrame: finalResultFrame,
-      taskOutput,
+      },
+      taskOutput: taskOutput ?? null,
       sandboxProfile: sandboxSpec.profile,
       exclusiveTmpDir,
       tmpDirCleaned: !fs.existsSync(exclusiveTmpDir),
-      exitCode: code,
-      signal,
-      stderr: stderrText,
+      exitCode: child.exitCode,
+      signal: child.signalCode,
+      stderr,
       controlFramesReceived,
       lowPrivUserActive,
-      lowPrivUserStatus,
-      hostUid: lowPrivPlan.hostUid,
-      childUid: observedChildUid,
+      lowPrivUserStatus: lowPrivUserActive ? 'ACTIVE' : 'PENDING_SUDO',
+      hostUid,
+      childUid,
     };
   } finally {
     // Guaranteed cleanup even on throw / abort / sandbox error
     fs.rmSync(exclusiveTmpDir, { recursive: true, force: true });
-    fs.rmSync(hostLaunchDir, { recursive: true, force: true });
+    if (hostLaunchDir) fs.rmSync(hostLaunchDir, { recursive: true, force: true });
   }
 }
 
@@ -1088,6 +1173,15 @@ export function runInOsSandboxSync(options: {
   lowPrivUserStatus: LowPrivUserStatus;
   tmpDirCleaned: boolean;
 } {
+  const { payload } = options;
+  // Sync proofs can be kindless. When present, kind must be an own data property.
+  const isObject = (payload !== null && typeof payload === 'object') || typeof payload === 'function';
+  if (
+    types.isProxy(payload) ||
+    (isObject && 'kind' in payload && isControlledTask(payload, process.platform))
+  ) {
+    throw new SandboxUnsupportedError(process.platform, 'Controlled tools require async IPC');
+  }
   const baseTmpDir = os.tmpdir();
   const homeDir = os.homedir();
   const exclusiveTmpDir = fs.mkdtempSync(
@@ -1163,7 +1257,7 @@ process.stdout.write(JSON.stringify({
       sandboxSpec.sandboxExecPath,
       ['-f', seatbeltProfilePath, sandboxSpec.nodeRealPath, workerScriptPath],
       {
-        input: JSON.stringify(options.payload),
+        input: JSON.stringify(payload),
         encoding: 'utf8',
         timeout: options.timeoutMs ?? 8_000,
         env: buildSanitizedChildEnv(exclusiveTmpDir, homeDir),
@@ -1228,6 +1322,7 @@ export function buildLinuxTaskExecutionScript(params: {
   startFrameJson: string;
   taskEnvelopeJson: string;
 }): string {
+  isControlledTask(JSON.parse(params.taskEnvelopeJson).payload, 'linux');
   const auditArch =
     params.arch === 'aarch64' ? 'AUDIT_ARCH_AARCH64' : 'AUDIT_ARCH_X86_64';
   const x86LegacyForkRules =
@@ -1550,28 +1645,8 @@ export async function runInLinuxSeccompSandbox(params: {
     params;
   const arch = process.arch === 'arm64' ? 'aarch64' : 'x86_64';
 
-  const serializedTask = JSON.stringify(options.task);
-  const startFrame: ExecutorRunRequestFrame =
-    ExecutorRunRequestFrameSchema.parse({
-      ipcVersion: EXECUTOR_IPC_VERSION,
-      frameType: 'executor.run.start',
-      channel: 'data_fd',
-      creditBudget: 16,
-      runId: options.runId,
-      executionId: options.executionId,
-      recoveryId: options.recoveryId,
-      tenantId: options.tenantId,
-      executionMode: options.executionMode,
-      policyEpoch: options.policyEpoch,
-      controlEpoch: options.controlEpoch,
-      maxSteps: options.maxSteps ?? 4,
-      maxRetries: 0,
-      toolCallConcurrency: 1,
-      timeoutMs,
-      sandbox: sandboxSpec.profile,
-      allowedToolNames: options.allowedToolNames ?? [],
-      inputDigest: sha256HexUtf8(serializedTask),
-    });
+  isControlledTask(options.task, 'linux');
+  const startFrame = legacyStart(options, sandboxSpec.profile, timeoutMs);
 
   const childScriptPath = path.join(
     hostLaunchDir,
@@ -1699,6 +1774,7 @@ export async function runInWindowsAppContainerSandbox(params: {
   const { options, sandboxSpec, exclusiveTmpDir, hostLaunchDir, timeoutMs } =
     params;
 
+  isControlledTask(options.task, 'win32');
   const serializedTask = JSON.stringify(options.task);
   const expectedInputDigest = sha256HexUtf8(serializedTask);
   const taskJsonPath = path.join(

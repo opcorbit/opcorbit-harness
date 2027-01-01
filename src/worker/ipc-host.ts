@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import type { Readable, Writable } from 'node:stream';
+import type { ControlledToolTask } from './controlled-tool';
 import {
   EXECUTOR_IPC_VERSION,
   ExecutorControlFrameSchema,
@@ -14,6 +15,7 @@ import {
 export const MAX_IPC_FRAME_BYTES = 1024 * 1024; // 1 MiB hard bound per frame
 
 export type SandboxWorkerTask =
+  | ControlledToolTask
   | {
       kind: 'echo';
       message: string;
@@ -65,8 +67,8 @@ export function sha256HexUtf8(value: string): string {
   return createHash('sha256').update(value, 'utf8').digest('hex');
 }
 
-export function encodeNdjsonFrame(frame: unknown): string {
-  const serialized = JSON.stringify(frame);
+export function encodeNdjsonFrame(frame: unknown, encode: (value: unknown) => string = JSON.stringify): string {
+  const serialized = encode(frame);
   if (Buffer.byteLength(serialized, 'utf8') > MAX_IPC_FRAME_BYTES) {
     throw new Error(
       `IPC frame exceeds maximum allowed size (${MAX_IPC_FRAME_BYTES} bytes)`,
@@ -122,7 +124,7 @@ export function attachNdjsonLineReader(
 
 export interface IpcHostHandles {
   dataIn: Writable;
-  dataOut: Readable;
+  dataOut: Readable | null;
   controlIn: Writable;
   controlOut: Readable;
 }
@@ -150,7 +152,7 @@ export function createIpcHostChannel(
     onProtocolError: (err: Error) => void;
   },
 ): IpcHostChannel {
-  attachNdjsonLineReader(
+  if (handles.dataOut) attachNdjsonLineReader(
     handles.dataOut,
     (parsed) => {
       if (
@@ -211,6 +213,7 @@ export function createIpcHostChannel(
 
   return {
     async sendRunStart(frame, task) {
+      if (task.kind === 'controlled_tool') throw new Error('Controlled tasks require fd5');
       const validated = ExecutorRunRequestFrameSchema.parse(frame);
       await writeNdjsonFrame(handles.dataIn, validated);
       const envelope: SandboxDataEnvelope = {
