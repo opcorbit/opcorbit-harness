@@ -68,7 +68,6 @@ import {
   type GetBotRoleViewResult,
   type GetBotTemplatesResult,
   type GetBotsResult,
-  type GetConversationResult,
   type GetDecisionSourceResult,
   type GetHomeResult,
   type GetMessageEvidenceResult,

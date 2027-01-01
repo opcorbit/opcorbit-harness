@@ -150,6 +150,7 @@ import {
   type Wb30Runtime,
   type Wb30RuntimeOptions,
 } from './wb30/index.ts';
+import { isValidWb30Identifier } from './wb30/core/index.ts';
 import {
   PLANE1_CSRF_HEADER,
   PLANE1_HUMAN_CONFIRM_TOKEN_HEADER,
@@ -2476,6 +2477,26 @@ export class Plane1RuntimeServer {
       return;
     }
 
+    // 8. Non-IP01 WB30 workspace read/search projections (HC-01, strictly owner verifySessionToken)
+    if (!this.ip01 && this.wb30Enabled && this.wb30Runtime) {
+      if (method === 'GET' && pathname === '/api/plane1/ip01/workspace') {
+        await this.handleNonIp01Workspace(res);
+        return;
+      }
+      if (method === 'GET' && pathname === '/api/plane1/ip01/reports') {
+        this.handleNonIp01Reports(res);
+        return;
+      }
+      if (method === 'POST' && pathname === '/api/plane1/ip01/workspace/search') {
+        await this.handleNonIp01WorkspaceSearch(req, res);
+        return;
+      }
+      if (method === 'GET' && pathname === '/api/plane1/ip01/drafts') {
+        await this.handleNonIp01Drafts(parsedUrl, res);
+        return;
+      }
+    }
+
     this.sendJson(res, 404, {
       ok: false,
       code: 'ERR_PLANE1_ROUTE_NOT_FOUND',
@@ -2527,6 +2548,8 @@ export class Plane1RuntimeServer {
     const payload: Plane1RuntimeHealthResponse & { attemptId?: string } = {
       ok: true,
       ip01: this.ip01 ? ip01HealthStatus(this.ip01.host) : undefined,
+      wb30Enabled: this.wb30Enabled,
+      wb30LiveByosEnabled: false,
       attemptId,
       plane: 'plane1',
       executionMode: this.executionMode,
@@ -2715,6 +2738,49 @@ export class Plane1RuntimeServer {
       this.sendJson(res, view ? 200 : 404, view || { ok: false, code: 'ACCESS_LOST' });
       return;
     }
+    const conversationId = parsedUrl.searchParams.get('conversationId')?.trim() ?? '';
+    const trimmedBotId = botId?.trim() ?? '';
+    if (this.wb30Enabled && this.wb30Runtime && trimmedBotId && conversationId) {
+      const wb30Runtime = this.wb30Runtime;
+      const ownerActor = await this.resolveOwnerWb30Actor(wb30Runtime);
+      const convRes = await wb30Runtime.thread.getConversation(ownerActor, conversationId, {
+        spaceKind: 'project',
+        projectId: this.wb30ProjectId,
+        botId: trimmedBotId,
+      });
+      if (!convRes.ok) {
+        this.sendJson(res, 404, { ok: false, code: convRes.error.code, message: convRes.error.message });
+        return;
+      }
+      const conv = convRes.data;
+      const botRecord = await wb30Runtime.directoryStore.getBot(this.tenantId, conv.botId);
+      const assistantName = botRecord?.name ?? this.resolveBotName(conv.botId);
+      const sourceScope = { projectId: this.wb30ProjectId, botId: conv.botId, conversationId: conv.conversationId };
+      const messages: CockpitMessage[] = conv.messages.map((msg) => ({
+        id: msg.ref.messageId,
+        role: msg.role,
+        senderName: msg.role === 'user' ? '操作员' : msg.role === 'system' ? '系统' : assistantName,
+        timestamp: msg.createdAt,
+        content: msg.text,
+      }));
+      const recentForBot = await wb30Runtime.thread.listRecentConversations(ownerActor, {
+        space: { kind: 'project', projectId: this.wb30ProjectId },
+        botId: conv.botId,
+      });
+      const sessions: SessionSummaryItem[] = (recentForBot.ok ? recentForBot.data : []).map((item) => ({
+        id: item.conversationId, botId: item.botId, title: item.title, updatedAt: item.updatedAt, status: 'idle',
+      }));
+      const sourceLinksByMessageId: NonNullable<Plane1MessagesResponse['sourceLinksByMessageId']> =
+        conv.sourceLinks.map((link) => [
+          link.replyMessageId,
+          { ...sourceScope, messageId: link.sourceMessageId },
+        ]);
+      const payload: Plane1MessagesResponse = {
+        ok: true, botId: trimmedBotId, messages, sessions, sourceScope, sourceLinksByMessageId,
+      };
+      this.sendJson(res, 200, payload);
+      return;
+    }
     const messages = botId
       ? [...(this.messagesByBotId.get(botId) ?? [])]
       : Array.from(this.messagesByBotId.values()).flat();
@@ -2725,6 +2791,100 @@ export class Plane1RuntimeServer {
       sessions: [...this.sessions],
     };
     this.sendJson(res, 200, payload);
+  }
+
+  private async resolveOwnerWb30Actor(wb30Runtime: Wb30Runtime): Promise<Wb30ActorContext> {
+    const actor: Wb30ActorContext = {
+      tenantId: this.tenantId,
+      actorId: this.defaultActorId,
+      role: 'owner',
+      deploymentId: 'plane1-local',
+      bootGeneration: 1,
+      policyEpoch: this.decisionStore.getCurrentPolicyEpoch(),
+      controlEpoch: this.decisionStore.getCurrentControlEpoch(),
+    };
+    if (!wb30Runtime.host.isActorRevoked(actor.tenantId, actor.actorId)) {
+      const existingGrant = await wb30Runtime.host.authorizeActor(actor, {
+        kind: 'project',
+        projectId: this.wb30ProjectId,
+      });
+      if (!existingGrant.ok && existingGrant.error.code !== 'ACTOR_REVOKED') {
+        wb30Runtime.host.grantActor(actor, { allowedProjectIds: [this.wb30ProjectId] });
+      }
+    }
+    return actor;
+  }
+
+  private async handleNonIp01Workspace(res: ServerResponse): Promise<void> {
+    const wb30Runtime = this.wb30Runtime!;
+    const ownerActor = await this.resolveOwnerWb30Actor(wb30Runtime);
+    const recent = await wb30Runtime.thread.listRecentConversations(ownerActor, {
+      space: { kind: 'project', projectId: this.wb30ProjectId },
+    });
+    if (!recent.ok) {
+      this.sendJson(res, recent.httpStatus, { ok: false, code: recent.error.code, message: recent.error.message });
+      return;
+    }
+    this.sendJson(res, 200, {
+      ok: true,
+      projectId: this.wb30ProjectId,
+      preferenceScope: JSON.stringify([this.tenantId, this.defaultActorId, this.wb30ProjectId]),
+      threads: recent.data.map(({ conversationId, botId, title, updatedAt }) => ({
+        conversationId, botId, title, updatedAt,
+      })),
+      work: [],
+    });
+  }
+
+  private handleNonIp01Reports(res: ServerResponse): void {
+    this.sendJson(res, 200, { ok: true, canManage: true, reports: [] });
+  }
+
+  private async handleNonIp01WorkspaceSearch(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    let body: { query?: unknown };
+    try {
+      body = await this.readJsonBody<{ query?: unknown }>(req);
+    } catch {
+      this.sendJson(res, 400, { ok: false, code: 'VALIDATION_ERROR', message: 'Request body must be a valid JSON object.' });
+      return;
+    }
+    const rawQuery = typeof body.query === 'string' ? body.query.trim() : '';
+    if (rawQuery.length < 1 || rawQuery.length > 256 || rawQuery.includes('\u0000')) {
+      this.sendJson(res, 422, { ok: false, code: 'VALIDATION_ERROR', message: 'query must be 1..256 non-empty characters.' });
+      return;
+    }
+    const wb30Runtime = this.wb30Runtime!;
+    const ownerActor = await this.resolveOwnerWb30Actor(wb30Runtime);
+    const result = await wb30Runtime.thread.searchAuthorizedMessages(ownerActor, {
+      space: { kind: 'project', projectId: this.wb30ProjectId },
+      query: rawQuery,
+      limit: 100,
+    });
+    if (!result.ok) {
+      this.sendJson(res, result.httpStatus, { ok: false, code: result.error.code, message: result.error.message });
+      return;
+    }
+    this.sendJson(res, 200, { ok: true, hits: result.data });
+  }
+
+  private async handleNonIp01Drafts(parsedUrl: URL, res: ServerResponse): Promise<void> {
+    const botId = parsedUrl.searchParams.get('botId');
+    if (!isValidWb30Identifier(botId)) {
+      this.sendJson(res, 422, { ok: false, code: 'VALIDATION_ERROR', message: 'Query parameter botId must be a valid identifier.' });
+      return;
+    }
+    const wb30Runtime = this.wb30Runtime!;
+    const inLoaded = this.loadedWorkspaces.some((b) => b.id === botId);
+    const directoryBot = inLoaded ? null : await wb30Runtime.directoryStore.getBot(this.tenantId, botId);
+    const visibleBot =
+      directoryBot !== null &&
+      (directoryBot.ownerActorId === this.defaultActorId ||
+        directoryBot.allowedSpaces.some((s) => s.kind === 'project' && s.projectId === this.wb30ProjectId));
+    if (!inLoaded && !visibleBot) {
+      this.sendJson(res, 404, { ok: false, code: 'NOT_FOUND', message: `Bot "${botId}" was not found.` });
+      return;
+    }
+    this.sendJson(res, 200, { ok: true, drafts: [] });
   }
 
   private async handleOrchestrationDispatch(
@@ -4394,26 +4554,7 @@ export class Plane1RuntimeServer {
         }
       }
       if (!actor && constantTimeStringEqual(token, this.sessionToken)) {
-        actor = {
-          tenantId: this.tenantId,
-          actorId: this.defaultActorId,
-          role: 'owner',
-          deploymentId: 'plane1-local',
-          bootGeneration: 1,
-          policyEpoch: this.decisionStore.getCurrentPolicyEpoch(),
-          controlEpoch: this.decisionStore.getCurrentControlEpoch(),
-        };
-        if (!wb30Runtime.host.isActorRevoked(actor.tenantId, actor.actorId)) {
-          const existingGrant = await wb30Runtime.host.authorizeActor(actor, {
-            kind: 'project',
-            projectId: this.wb30ProjectId,
-          });
-          if (!existingGrant.ok && existingGrant.error.code !== 'ACTOR_REVOKED') {
-            wb30Runtime.host.grantActor(actor, {
-              allowedProjectIds: [this.wb30ProjectId],
-            });
-          }
-        }
+        actor = await this.resolveOwnerWb30Actor(wb30Runtime);
       }
     }
 
