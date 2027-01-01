@@ -514,8 +514,13 @@ export interface ManagedRunRegistration {
   readonly abort: (reason: string) => Promise<void>;
 }
 
-// The registry supplies one effective signal per execution, even without a caller signal.
-export const pendingGroupExits = new WeakMap<AbortSignal, Promise<void>>();
+interface TrackedGroup {
+  isGone(): boolean;
+  waitUntilGone(): Promise<void>;
+  defaultCleanup?: Promise<void>;
+}
+
+export const pendingGroupExits = new WeakMap<AbortSignal, Set<TrackedGroup>>();
 
 /**
  * Spawns a real child process (`shell: false`, isolated POSIX process group) wired to
@@ -578,6 +583,11 @@ export function spawnManagedSubprocess(params: {
   }
 
   const pid = child.pid ?? 0;
+  let didClose = false;
+  const closed = new Promise<void>((resolve) => child.once('close', () => {
+    didClose = true;
+    resolve();
+  }));
   const groups = params.processGroupController;
   const groupHandle =
     pid > 0
@@ -598,13 +608,40 @@ export function spawnManagedSubprocess(params: {
     });
   }
 
-  const closed = new Promise<void>((resolve) => child.once('close', () => resolve()));
   let termination: Promise<void> | undefined;
   let cleaned = false;
 
+  const trackTermination = (signal: AbortSignal) => {
+    let entries = pendingGroupExits.get(signal);
+    if (!entries) {
+      entries = new Set();
+      pendingGroupExits.set(signal, entries);
+    }
+    const entry: TrackedGroup = {
+      isGone: () => didClose && !isProcessGroupAlive(pid),
+      async waitUntilGone() {
+        await closed;
+        while (isProcessGroupAlive(pid)) {
+          await new Promise<void>((resolve) => setTimeout(resolve, 25).unref());
+        }
+      },
+    };
+    entries.add(entry);
+    void closed.then(() => {
+      if (entry.isGone()) entries.delete(entry);
+    });
+    return entry;
+  };
+
   const terminate = (reason: string) => {
     if (!termination) {
+      // Fence and abort hooks can end the stream before the controller settles.
+      const entry = abortSignal && pid > 0 ? trackTermination(abortSignal) : undefined;
       termination = terminateOnce(reason);
+      if (entry && groups instanceof DefaultProcessGroupController) {
+        // Protocol errors trigger fire-and-forget termination. Join close only on success.
+        entry.defaultCleanup = termination.then(() => closed, () => {});
+      }
       // Some interrupt hooks are fire-and-forget. Awaiting callers still get the original rejection.
       void termination.catch(() => {});
     }
@@ -632,16 +669,6 @@ export function spawnManagedSubprocess(params: {
         }
         await closed;
         throw error;
-      } finally {
-        // Some controllers report the refusal out of band and resolve their handle.
-        if (abortSignal && isProcessGroupAlive(pid)) {
-          const exited = closed.then(async () => {
-            while (isProcessGroupAlive(pid)) {
-              await new Promise<void>((resolve) => setTimeout(resolve, 25).unref());
-            }
-          });
-          pendingGroupExits.set(abortSignal, exited);
-        }
       }
     } else if (pid > 0) {
       await terminateProcessGroupWithGrace(pid, 'SIGTERM', 150);

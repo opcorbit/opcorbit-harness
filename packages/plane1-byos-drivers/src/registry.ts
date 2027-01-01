@@ -257,17 +257,19 @@ export class ByosDriverRegistry {
         firstError = error;
       }
     };
-    const watch = (start: () => Promise<unknown> | undefined) => {
+    // Queue sync throws alongside already-rejected cancellation promises.
+    const invokeSafely = (start: () => Promise<unknown> | undefined): Promise<unknown> => {
       try {
-        return start()?.catch(captureFirstError);
+        return Promise.resolve(start());
       } catch (error) {
-        captureFirstError(error);
+        return Promise.reject(error);
       }
     };
-    const pending = [...this.activeTurns.values()].map((turn) => watch(() => turn.cancel(reason)));
-    await Promise.allSettled([
-      ...pending, watch(() => this.processGroupController.terminateAll?.(reason)),
-    ]);
+    const tasks = [
+      ...Array.from(this.activeTurns.values(), (turn) => () => turn.cancel(reason)),
+      () => this.processGroupController.terminateAll?.(reason),
+    ];
+    await Promise.allSettled(tasks.map((start) => invokeSafely(start).catch(captureFirstError)));
     if (hasFirstError) throw firstError;
   }
 
@@ -450,10 +452,17 @@ export class ByosDriverRegistry {
     const releaseExecution = () => {
       if (released) return;
       released = true;
-      const pending = pendingGroupExits.get(effectiveSignal);
-      if (!pending) return finishRelease();
-      pendingGroupExits.delete(effectiveSignal);
-      void pending.then(finishRelease).catch(() => {});
+      const pending: Promise<void>[] = [];
+      for (const signal of new Set([effectiveSignal, controller.signal])) {
+        const entries = pendingGroupExits.get(signal);
+        if (!entries) continue;
+        pendingGroupExits.delete(signal);
+        for (const entry of entries) {
+          if (!entry.isGone()) pending.push(entry.waitUntilGone());
+        }
+      }
+      if (!pending.length) return finishRelease();
+      void Promise.all(pending).then(finishRelease).catch(() => {});
     };
 
     // A consumer can stop pulling at any yield. Cancellation must settle its
@@ -558,7 +567,14 @@ export class ByosDriverRegistry {
       throw err;
     } finally {
       // A pending next() can observe the abort error before the process has exited.
-      if (cancellation) await cancellation.catch(() => {});
+      if (cancellation) {
+        await cancellation.catch(() => {});
+      } else {
+        // A normal protocol failure must not race the next turn using the same runId.
+        for (const entry of pendingGroupExits.get(effectiveSignal) ?? []) {
+          if (entry.defaultCleanup && !entry.isGone()) await entry.defaultCleanup;
+        }
+      }
       releaseExecution();
     }
   }

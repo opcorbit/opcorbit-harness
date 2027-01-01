@@ -1179,6 +1179,123 @@ describe('process group ownership and abortAll ordering', () => {
   );
 });
 
+describe('early interruption and cached cancellation failures', () => {
+  const hang = { ...turn, prompt: 'SCENARIO:hang_timeout' };
+  const nextTick = () => new Promise<void>((resolve) => setImmediate(resolve));
+  function killFixtureGroup(pgid: number) {
+    if (pgid <= 1) return;
+    try { process.kill(-pgid, 'SIGKILL'); } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error;
+    }
+  }
+
+  it.each(['fence', 'fence with caller', 'registration'])(
+    'holds the half-open turn across delayed EPERM during %s', async (mode) => {
+      let pgid = 0;
+      let now = 0;
+      let revoked = false;
+      let revoke!: () => void;
+      const snapshot = () => ({ sessionId: 'test', fenceEpoch: 1, revoked, reason: 'test' });
+      const caller = mode === 'fence' ? undefined : new AbortController();
+      const breaker = new DriverCircuitBreaker({ now: () => now, cooldownMs: 100, failureThreshold: 1 });
+      const release = vi.spyOn(breaker, 'releaseHalfOpenProbe');
+      const registry = createDefaultByosDriverRegistry({ grok: { binaryPath: FIXTURE_PATHS.grok }, circuitBreaker: breaker });
+      breaker.recordFailure('grok', protocolFailure);
+      now = 100;
+      const denied = Object.assign(new Error('delayed refusal'), { code: 'EPERM' });
+      const terminate = vi.fn(async () => { await nextTick(); throw denied; });
+      const stream = registry.runTurn('grok', {
+        ...hang, abortSignal: caller?.signal,
+        sessionFence: {
+          fenceId: 'test', checkSync: snapshot,
+          onRevoke(listener) {
+            revoke = () => { revoked = true; listener(snapshot()); };
+            return () => {};
+          },
+        },
+        processGroupController: {
+          registerProcess(params) {
+            pgid = params.pgid;
+            if (mode === 'registration') caller!.abort();
+            return { ...params, terminate };
+          },
+          async terminateRun() { throw denied; },
+        },
+      });
+      const drain = async () => {
+        for await (const event of stream) {
+          if (event.type === 'session_started' && mode !== 'registration') revoke();
+        }
+      };
+      try {
+        await expect(settlesBeforeTimeout(drain())).rejects.toMatchObject({
+          code: mode === 'registration' ? 'ERR_PROCESS_ABORTED' : 'ERR_SESSION_FENCE_REVOKED',
+        });
+        expect(terminate).toHaveBeenCalledTimes(1);
+        await expect(terminate.mock.results[0]!.value).rejects.toBe(denied);
+        expect(process.kill(-pgid, 0)).toBe(true);
+        expect(release).not.toHaveBeenCalled();
+        await expect(registry.runTurnWithFallbackDecision('grok', turn))
+          .resolves.toMatchObject({ error: { code: 'ERR_RUN_ALREADY_ACTIVE' } });
+        await expect(registry.runTurnWithFallbackDecision('grok', { ...turn, runId: 'other' }))
+          .resolves.toMatchObject({ error: { code: 'ERR_CIRCUIT_BREAKER_OPEN' } });
+      } finally {
+        killFixtureGroup(pgid);
+      }
+      await vi.waitFor(() => expect(release).toHaveBeenCalledTimes(1), { timeout: 2_000 });
+      expect(() => process.kill(-pgid, 0)).toThrow(expect.objectContaining({ code: 'ESRCH' }));
+      for (const runId of [turn.runId, 'other']) {
+        await expect(registry.runTurnWithFallbackDecision('grok', { ...turn, runId }))
+          .resolves.toMatchObject({ outcome: 'completed' });
+      }
+      expect(registry.getCircuitState('grok').state).toBe('closed');
+    },
+  );
+
+  it.each([new Error('sync'), undefined])(
+    'keeps cached EPERM ahead of synchronous terminateAll failure %s and waits for the slow turn', async (later) => {
+      const denied = Object.assign(new Error('first'), { code: 'EPERM' });
+      const pids = new Map<string, number>();
+      let failSlow!: (reason: Error) => void;
+      const slow = new Promise<never>((_, reject) => { failSlow = reject; });
+      const terminateAll = vi.fn(() => { throw later; });
+      const registry = createDefaultByosDriverRegistry({
+        grok: { binaryPath: FIXTURE_PATHS.grok },
+        processGroupController: {
+          registerProcess(params) {
+            pids.set(params.runId, params.pgid);
+            return { ...params, terminate: () => params.runId === 'retained' ? Promise.reject(denied) : slow };
+          },
+          async terminateRun() { throw denied; },
+          terminateAll,
+        },
+      });
+      const owners = ['retained', 'slow'].map(runId =>
+        registry.runTurn('grok', { ...hang, runId })[Symbol.asyncIterator]());
+      try {
+        for (const owner of owners) {
+          await expect(owner.next()).resolves.toMatchObject({ value: { type: 'session_started' } });
+        }
+        await expect(registry.abortTurn('grok', 'retained')).rejects.toBe(denied);
+        let settled = false;
+        const observed = registry.abortAll().then(() => undefined, error => error).finally(() => { settled = true; });
+        await nextTick();
+        expect(terminateAll).toHaveBeenCalledOnce();
+        expect(settled).toBe(false);
+        failSlow(new Error('slow failure'));
+        await expect(settlesBeforeTimeout(observed)).resolves.toBe(denied);
+        expect(() => process.kill(-pids.get('slow')!, 0)).toThrow(expect.objectContaining({ code: 'ESRCH' }));
+        expect(process.kill(-pids.get('retained')!, 0)).toBe(true);
+        pids.delete('slow');
+      } finally {
+        failSlow(new Error('cleanup'));
+        for (const pid of pids.values()) killFixtureGroup(pid);
+        for (const owner of owners) await owner.return?.();
+      }
+    },
+  );
+});
+
 describe('R2 error and diagnostic regressions', () => {
   const marker = 'synthetic-private-value';
   const wrap = (cause: unknown) => new ByosDriverError('ERR_PROCESS_NON_ZERO_EXIT', 'outer', { cause });
