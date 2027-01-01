@@ -195,11 +195,11 @@ function ActionDialog({ action, bots, handlers, close, confirmed, onPendingChang
   );
 }
 
-export function BotDirectory(props: BotDirectoryProps) {
+export function BotDirectory(props: BotDirectoryProps & { readonly overlayTitleBar?: boolean }) {
   return <Directory key={props.accessKey} {...props} />;
 }
 
-function Directory(props: BotDirectoryProps) {
+function Directory(props: Parameters<typeof BotDirectory>[0]) {
   const id = useId();
   const search = useRef<HTMLInputElement>(null);
   const createButton = useRef<HTMLButtonElement>(null);
@@ -263,7 +263,7 @@ function Directory(props: BotDirectoryProps) {
   const filteredEmpty = query ? '没有符合当前搜索的结果。' : undefined;
   return (
     <section className={styles.root} aria-label="全部 Bot">
-      <header className={styles.pageHeader}>
+      <header className={styles.pageHeader} data-tauri-drag-region={props.overlayTitleBar ? 'deep' : undefined}>
         <span>全部 Bot</span>
         {(props.catalogNotice || availability === 'prototype') && <span className={styles.badge}>
           {availability === 'prototype' ? `原型 · ${props.catalogNotice ?? '模拟回读'}` : props.catalogNotice}
@@ -277,9 +277,11 @@ function Directory(props: BotDirectoryProps) {
             <label className={styles.search}>
               <Search size={16} aria-hidden />
               <input ref={search} type="search" aria-label="搜索名称或职责" placeholder="搜索名称或职责"
+                data-tauri-drag-region={props.overlayTitleBar ? 'false' : undefined}
                 value={view.query} onChange={(event) => onViewChange({ ...view, query: event.currentTarget.value })} />
             </label>
             <button ref={createButton} className={styles.primary} type="button" disabled={!canCreate}
+              data-tauri-drag-region={props.overlayTitleBar ? 'false' : undefined}
               onClick={() => onRequestCreate({ mode: 'description' })}><Plus size={16} aria-hidden />新建 Bot</button>
           </div>}
         </div>

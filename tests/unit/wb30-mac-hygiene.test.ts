@@ -20,6 +20,7 @@ import { ChatWorkspace } from '../../features/assignment/wb30/chat/ChatWorkspace
 import { WorkComposer } from '../../features/assignment/wb30/chat/WorkComposer';
 import { createChatSubmissionGate } from '../../features/assignment/wb30/chat/submission';
 import type { ChatDestination, ChatMessage } from '../../features/assignment/wb30/chat/types';
+import { BotDirectory } from '../../features/administration/wb30/directory/BotDirectory';
 import { BotProfile } from '../../features/administration/wb30/profile/BotProfile';
 import { Overview } from '../../features/administration/wb30/profile/Overview';
 import type { BotProfileProps, ProfileBot, ProfileOverview } from '../../features/administration/wb30/profile/types';
@@ -953,6 +954,69 @@ describe('E-T4-01/02/03-A (unit): standalone TurnDrawer & HomeWorkspace overlay 
       expect(content, `${rel} must not contain platform sniffing`).not.toMatch(
         /\bisMac\b|navigator\.platform|__TAURI__|__TAURI_INTERNALS__|@tauri-apps|apps\/desktop/,
       );
+    }
+  });
+});
+
+describe('E-T4-04 · standalone overlay headers', () => {
+  const noop = () => {};
+  const empty = { status: 'ready', data: [] } as const;
+  const cases = [
+    ['WorkbenchNav', 1, (overlayTitleBar?: boolean) => createElement(WorkbenchNav, {
+      overlayTitleBar, activeSection: 'home', collapsed: false, onNavigate: noop, onCollapsedChange: noop,
+    })],
+    ['HomeWorkspace', 5, (overlayTitleBar?: boolean) => createElement(HomeWorkspace, {
+      overlayTitleBar, page: 'overview', onNavigate: noop, displayName: 'Zane', localHour: 10, today: '2026-12-30',
+      inbox: empty, agenda: empty, continuations: empty, favorites: empty, recent: empty,
+      onOpenDecision: noop, onOpenItem: noop, onClosePanel: noop,
+      headerActions: createElement('div', null,
+        createElement('button'), createElement('a', { href: '#' }), createElement('input'),
+        createElement('select'), createElement('span', { role: 'button' })),
+    })],
+    ['ChatWorkspace', 4, (overlayTitleBar?: boolean) => createElement(ChatWorkspace, {
+      overlayTitleBar, title: '对话', bot: { id: sampleDestination.botId, label: '研究员' },
+      destination: sampleDestination, thread: { status: 'new', suggestions: [] }, access: { canWrite: true },
+      onFillSuggestion: noop, onChooseBot: noop, onSearch: noop, onToggleDetails: noop, onOpenConversationActions: noop,
+    })],
+    ['BotDirectory', 0, (overlayTitleBar?: boolean) => createElement(BotDirectory, {
+      overlayTitleBar, accessKey: 'directory', access: 'manage', availability: 'connected',
+      bots: { state: 'ready', items: [] }, templates: { state: 'ready', items: [] },
+      view: { tab: 'enabled', query: '' }, createRequest: null, onViewChange: noop,
+      onRequestCreate: noop, onDismissCreate: noop, onOpenBot: noop,
+    })],
+    ['BotProfile', 1, (overlayTitleBar?: boolean) => createElement(BotProfile, {
+      ...makeProfileHost(sampleOverviewWithLocations), overlayTitleBar, onBack: noop,
+    })],
+  ] as const;
+
+  it.each(cases)('%s limits deep drag to the header and excludes every action', (name, count, render) => {
+    const markup = renderToStaticMarkup(render(true));
+    const header = markup.match(/<header\b[^>]*>[\s\S]*?<\/header>/)?.[0] ?? '';
+    expect(header).toMatch(/^<header\b[^>]*data-tauri-drag-region="deep"/);
+    const controls = header.match(/<(?:button\b|a\b|input\b|select\b|[^>]+role="button")[^>]*>/g) ?? [];
+    expect(controls).toHaveLength(count);
+    for (const tag of controls) expect(tag).toContain('data-tauri-drag-region="false"');
+    // B06 search/create live in the toolbar below the title-only header.
+    if (name === 'BotDirectory') {
+      expect(markup).toMatch(/<input[^>]+type="search"[^>]+data-tauri-drag-region="false"/);
+      expect(markup).toMatch(/<button[^>]+data-tauri-drag-region="false"[^>]*>[\s\S]*?新建 Bot/);
+    }
+    expect(renderToStaticMarkup(render())).not.toContain('data-tauri-drag-region');
+    expect(renderToStaticMarkup(render(false))).not.toContain('data-tauri-drag-region');
+  });
+
+  it('uses static Bot colors for light, dark and system appearance', () => {
+    const css = fs.readFileSync(path.join(REPO_ROOT, 'app/cockpit/workbench.css'), 'utf8');
+    expect(css).not.toMatch(/light-dark\s*\(/i);
+    const light = extractRuleTokens(css, /\.wb30-workbench\[data-theme='light'\]\s*\{([^}]+)\}/);
+    const dark = extractRuleTokens(css, /\.wb30-workbench\[data-theme='dark'\]\s*\{([^}]+)\}/);
+    const system = extractRuleTokens(css, /@media\s*\(prefers-color-scheme: dark\)\s*\{\s*\.wb30-workbench\[data-theme='system'\]\s*\{([^}]+)\}/);
+    for (const key of ['bot', 'sparkles', 'book', 'panel', 'code', 'megaphone'].flatMap(icon =>
+      [`--wb30-${icon}-ink`, `--wb30-${icon}-bg`])) {
+      expect(light[key]).toMatch(/^#[0-9a-f]{6}$/i);
+      expect(dark[key]).toMatch(/^#[0-9a-f]{6}$/i);
+      expect(dark[key]).not.toBe(light[key]);
+      expect(system[key]).toBe(dark[key]);
     }
   });
 });

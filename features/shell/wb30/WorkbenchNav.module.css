@@ -141,6 +141,14 @@
   border-inline-end: 1px solid var(--wb30-line);
 }
 
+[data-overlay-titlebar='true'] .rail {
+  padding-block-start: var(--wb30-traffic-light-top, 44px);
+}
+
+[data-overlay-titlebar='true'] .heading {
+  padding-inline-start: max(24px, calc(var(--wb30-traffic-light-left, 84px) - 64px + 12px));
+}
+
 .railMain,
 .railFoot {
   display: grid;

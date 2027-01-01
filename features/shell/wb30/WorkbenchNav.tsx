@@ -214,8 +214,8 @@ const isClientSnapshot = () => true;
 export function WorkbenchNav({
   activeSection, selection, collapsed, theme = 'system', account, home, chat, search, projects, apps,
   unavailable, notices, byosNoticeCapsule, suppressPartialNotices = false,
-  onNavigate, onCollapsedChange, onRetry,
-}: WorkbenchNavProps) {
+  onNavigate, onCollapsedChange, onRetry, overlayTitleBar,
+}: WorkbenchNavProps & { readonly overlayTitleBar?: boolean }) {
   const id = useId();
   const narrow = useSyncExternalStore(subscribeToNarrow, getNarrow, desktopOnServer);
   const isClient = useSyncExternalStore(subscribeNoop, isClientSnapshot, desktopOnServer);
@@ -585,9 +585,9 @@ export function WorkbenchNav({
   const title = sections[activeSection].label;
   const tree = (
     <>
-      <header className={styles.heading}>
+      <header className={styles.heading} data-tauri-drag-region={overlayTitleBar ? 'deep' : undefined}>
         <h2 id={id + '-title'}>{title}</h2>
-        <button type="button" className={styles.tool}
+        <button type="button" className={styles.tool} data-tauri-drag-region={overlayTitleBar ? 'false' : undefined}
           ref={narrow ? closeControl : desktopClose}
           aria-label={narrow ? '关闭导航' : '收起二级导航'}
           title={narrow ? '关闭导航' : '收起二级导航'}
