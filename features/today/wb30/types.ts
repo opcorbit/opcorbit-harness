@@ -138,10 +138,12 @@ export type HomeWorkspaceProps = {
   readonly favorites: HomeResource<readonly HomeWorkItem[]>;
   readonly recent: HomeResource<readonly HomeWorkItem[]>;
   readonly panel?: HomePanel;
+  readonly drawerOverlay?: boolean;
+  readonly suppressPartialNotices?: boolean;
   readonly headerActions?: ReactNode;
   readonly composer?: ReactNode;
-  readonly onOpenBrief?: () => void;
-  readonly onOpenDecision: (decision: HomeDecisionReference) => void;
+  readonly onOpenBrief?: (trigger?: HTMLElement) => void;
+  readonly onOpenDecision: (decision: HomeDecisionReference, trigger?: HTMLElement) => void;
   readonly onOpenItem: (item: HomeReference) => void;
   readonly deferLabel?: string;
   readonly onSetDeferred?: (decision: HomeDecisionReference, deferred: boolean) => void | Promise<void>;

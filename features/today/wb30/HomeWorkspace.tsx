@@ -4,7 +4,7 @@ import {
   ArrowLeft, ArrowRight, ArrowUpRight, CalendarDays, ChevronRight, CircleHelp, Clock,
   Expand, FileText, Folder, Info, Loader, MessageCircle, Minimize2, Sparkles, Table2, X,
 } from 'lucide-react';
-import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
 import type {
   HomeAgendaItem, HomeDecisionDetail, HomeDecisionOriginal, HomeDecisionSummary, HomeInboxFilter,
   HomeInboxItem, HomePage, HomePanel, HomeResource, HomeTaskFilter, HomeVerifiedOriginalSource,
@@ -132,7 +132,7 @@ function DecisionCard({ decision, count, deferred, onOpen, onList, onDefer, defe
   decision: HomeDecisionSummary;
   count: number;
   deferred: number;
-  onOpen: () => void;
+  onOpen: (trigger?: HTMLElement) => void;
   onList: (filter: HomeInboxFilter) => void;
   onDefer?: () => void | Promise<void>;
   deferLabel: string;
@@ -152,7 +152,7 @@ function DecisionCard({ decision, count, deferred, onOpen, onList, onDefer, defe
       <h2>{decision.title}</h2>
       <p>{decision.summary}</p>
       <div className={styles.actions}>
-        <button className={styles.primary} onClick={onOpen}>
+        <button className={styles.primary} onClick={e => onOpen(e.currentTarget)}>
           {decision.state === 'needs_evidence' ? '查看缺少的依据' : '查看并决定'} <ArrowRight />
         </button>
         {onDefer && (
@@ -322,7 +322,7 @@ function Overview({ props }: { props: HomeWorkspaceProps }) {
             ? <button onClick={() => props.onNavigate('tasks', 'today')}>{dueSummary}</button>
             : <span>{dueSummary}</span>}
           <span>。</span>
-          {props.onOpenBrief && <button className={styles.briefLink} onClick={props.onOpenBrief}>查看晨报 <ChevronRight /></button>}
+          {props.onOpenBrief && <button className={styles.briefLink} onClick={e => props.onOpenBrief?.(e.currentTarget)}>查看晨报 <ChevronRight /></button>}
         </div>
       </section>
 
@@ -330,7 +330,7 @@ function Overview({ props }: { props: HomeWorkspaceProps }) {
         {() => main ? (
           <DecisionCard key={JSON.stringify([main.id, main.revision, main.policyEpoch])}
             decision={main} count={pending.length} deferred={deferred}
-            onList={filter => props.onNavigate('inbox', filter)} onOpen={() => props.onOpenDecision(main)}
+            onList={filter => props.onNavigate('inbox', filter)} onOpen={trigger => props.onOpenDecision(main, trigger)}
             deferLabel={props.deferLabel ?? '稍后处理'}
             onDefer={main.canDefer !== false && props.onSetDeferred ? () => props.onSetDeferred?.(main, true) : undefined} />
         ) : deferred > 0 ? (
@@ -421,7 +421,7 @@ function Inbox({ props }: { props: HomeWorkspaceProps }) {
           if (!matches.length) return <p className={styles.message}>此筛选下暂无事项。</p>;
           return <ul className={styles.rows}>{matches.map(item => (
             <li className={styles.row} key={JSON.stringify([item.kind, item.id])}>
-              <button className={styles.inboxLine} onClick={() => item.kind === 'decision' ? props.onOpenDecision(item) : props.onOpenItem(item)}>
+              <button className={styles.inboxLine} onClick={e => item.kind === 'decision' ? props.onOpenDecision(item, e.currentTarget) : props.onOpenItem(item)}>
                 <span>
                   <strong>{item.title}</strong>
                   {item.summary && <span className={styles.inboxSummary}>{item.summary}</span>}
@@ -575,7 +575,7 @@ function DecisionBody({ panel, summary, detail, props }: {
       </div>
       <footer className={styles.panelFooter}>
         {detail.impact && <p className={styles.impact}><Info />{detail.impact}</p>}
-        {(panel.limitation || (pending && !mayConfirm)) && <p className={styles.message}>{panel.limitation ?? '部分接入：可查看详情，确认请在宿主原决定中处理。'}</p>}
+        {(panel.limitation || (pending && !mayConfirm)) && <p className={styles.message}>{panel.limitation ?? (props.suppressPartialNotices || props.drawerOverlay ? '可查看详情，请在原决定中确认处理。' : '部分接入：可查看详情，确认请在宿主原决定中处理。')}</p>}
         {(confirm.failed || defer.failed) && <ActionError>{confirm.failed ? '无法进入确认，请重读决定后重试。' : '无法更新暂缓状态，请重试。'}</ActionError>}
         <div className={styles.footerButtons}>
           {props.onSetDeferred && canChangeDeferred && (
@@ -595,8 +595,9 @@ function DecisionBody({ panel, summary, detail, props }: {
   );
 }
 
-function DetailPanel({ panel, props }: { panel: HomePanel; props: HomeWorkspaceProps }) {
+function DetailPanel({ panel, props, overlay }: { panel: HomePanel; props: HomeWorkspaceProps; overlay: boolean }) {
   const titleId = useId();
+  const closeBtnRef = useRef<HTMLButtonElement>(null);
   const summary = panel.kind === 'decision' && props.inbox.status === 'ready'
     ? props.inbox.data.find((item): item is HomeDecisionSummary => item.kind === 'decision' &&
         item.id === panel.decision.id && item.botId === panel.decision.botId && item.projectId === panel.decision.projectId)
@@ -604,63 +605,85 @@ function DetailPanel({ panel, props }: { panel: HomePanel; props: HomeWorkspaceP
   const stale = panel.kind === 'decision' && (panel.expired || (summary && (
     summary.revision !== panel.decision.revision || summary.policyEpoch !== panel.decision.policyEpoch
   )));
+  useEffect(() => { if (overlay) closeBtnRef.current?.focus(); }, [overlay, panel.kind, panel.kind === 'decision' ? panel.decision.id : '']);
+  function handleKeyDown(event: KeyboardEvent<HTMLElement>) {
+    if (!overlay || event.defaultPrevented || event.nativeEvent.isComposing || event.keyCode === 229) return;
+    if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); props.onClosePanel(); return; }
+    if (event.key !== 'Tab') return;
+    const focusable = [...event.currentTarget.querySelectorAll<HTMLElement>(
+      'button:not(:disabled), select:not(:disabled), input:not(:disabled), textarea:not(:disabled), a[href], summary, [tabindex]',
+    )].filter(el => el.tabIndex >= 0 && el.getClientRects().length > 0);
+    const first = focusable[0], last = focusable.at(-1), active = document.activeElement;
+    if (!first || !last) { event.preventDefault(); return; }
+    if (event.shiftKey && (active === first || !focusable.includes(active as HTMLElement))) { event.preventDefault(); last.focus(); }
+    else if (!event.shiftKey && (active === last || !event.currentTarget.contains(active))) { event.preventDefault(); first.focus(); }
+  }
   return (
-    <aside className={styles.panel} aria-labelledby={titleId}>
-      <div className={styles.panelHeader}>
-        <h2 id={titleId} tabIndex={-1} data-home-panel-title>{panel.kind === 'brief' ? '晨报' : '查看并决定'}</h2>
-        <div className={styles.panelTools}>
-          {props.onTogglePanelExpanded && <button className={styles.iconButton}
-            aria-label={panel.expanded ? '还原右栏' : '展开右栏'} onClick={props.onTogglePanelExpanded}>
-            {panel.expanded ? <Minimize2 /> : <Expand />}
-          </button>}
-          <button className={styles.iconButton} aria-label="关闭右栏" onClick={props.onClosePanel}><X /></button>
+    <>
+      {overlay && <div className={styles.backdrop} data-testid="home-drawer-backdrop" aria-hidden="true" onClick={props.onClosePanel} />}
+      <aside className={styles.panel} aria-labelledby={titleId}
+        role={overlay ? 'dialog' : undefined} aria-modal={overlay || undefined} onKeyDown={overlay ? handleKeyDown : undefined}>
+        <div className={styles.panelHeader}>
+          <h2 id={titleId} tabIndex={-1} data-home-panel-title>{panel.kind === 'brief' ? '晨报' : '查看并决定'}</h2>
+          <div className={styles.panelTools}>
+            {props.onTogglePanelExpanded && <button className={styles.iconButton}
+              aria-label={panel.expanded ? '还原右栏' : '展开右栏'} onClick={props.onTogglePanelExpanded}>
+              {panel.expanded ? <Minimize2 /> : <Expand />}
+            </button>}
+            <button ref={closeBtnRef} className={styles.iconButton} aria-label="关闭右栏" onClick={props.onClosePanel}><X /></button>
+          </div>
         </div>
-      </div>
-      {panel.kind === 'brief' ? (
-        <div className={styles.panelScroll}>
-          <Resource value={panel.content} retry={props.onRetry && (() => props.onRetry?.('brief'))}>{content => content}</Resource>
-        </div>
-      ) : stale ? (
-        <div className={styles.panelScroll}>
-          <ActionError>此决定版本已变化或已过期，请重读最新内容。</ActionError>
-          {props.onRetry && <button className={styles.outline} onClick={() => props.onRetry?.('decision')}>重读决定</button>}
-        </div>
-      ) : !summary ? (
-        <div className={styles.panelScroll}>
-          {props.inbox.status === 'loading' ? <p className={styles.message} role="status">正在核对决定…</p> :
-            <ActionError>{props.inbox.status === 'error' ? '无法核对原决定。' : '此决定已不可见。'}</ActionError>}
-          {props.inbox.status === 'error' && props.onRetry && <button className={styles.outline} onClick={() => props.onRetry?.('decision')}>重读决定</button>}
-        </div>
-      ) : (
-        <Resource value={panel.content} retry={props.onRetry && (() => props.onRetry?.('decision'))}>
-          {detail => <DecisionBody key={JSON.stringify([summary.id, summary.botId, summary.projectId, summary.revision, summary.policyEpoch, summary.state])}
-            panel={panel} summary={summary} detail={detail} props={props} />}
-        </Resource>
-      )}
-    </aside>
+        {panel.kind === 'brief' ? (
+          <div className={styles.panelScroll}>
+            <Resource value={panel.content} retry={props.onRetry && (() => props.onRetry?.('brief'))}>{content => content}</Resource>
+          </div>
+        ) : stale ? (
+          <div className={styles.panelScroll}>
+            <ActionError>此决定版本已变化或已过期，请重读最新内容。</ActionError>
+            {props.onRetry && <button className={styles.outline} onClick={() => props.onRetry?.('decision')}>重读决定</button>}
+          </div>
+        ) : !summary ? (
+          <div className={styles.panelScroll}>
+            {props.inbox.status === 'loading' ? <p className={styles.message} role="status">正在核对决定…</p> :
+              <ActionError>{props.inbox.status === 'error' ? '无法核对原决定。' : '此决定已不可见。'}</ActionError>}
+            {props.inbox.status === 'error' && props.onRetry && <button className={styles.outline} onClick={() => props.onRetry?.('decision')}>重读决定</button>}
+          </div>
+        ) : (
+          <Resource value={panel.content} retry={props.onRetry && (() => props.onRetry?.('decision'))}>
+            {detail => <DecisionBody key={JSON.stringify([summary.id, summary.botId, summary.projectId, summary.revision, summary.policyEpoch, summary.state])}
+              panel={panel} summary={summary} detail={detail} props={props} />}
+          </Resource>
+        )}
+      </aside>
+    </>
   );
 }
 
 export function HomeWorkspace(props: HomeWorkspaceProps) {
-  const panel = props.panel;
-  const deferredInFlight = useRef(new Set<string>());
+  const panel = props.panel, overlay = Boolean(props.drawerOverlay && panel);
+  const deferredInFlight = useRef(new Set<string>()), panelTriggerRef = useRef<HTMLElement | null>(null);
+  const captureTrigger = (trigger?: HTMLElement) => (panelTriggerRef.current = trigger ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null));
   const setDeferred = props.onSetDeferred;
   const controls: HomeWorkspaceProps = {
     ...props,
+    onOpenBrief: props.onOpenBrief && (t => props.onOpenBrief?.(captureTrigger(t) ?? undefined)),
+    onOpenDecision: (d, t) => props.onOpenDecision(d, captureTrigger(t) ?? undefined),
+    onClosePanel: () => {
+      const trigger = panelTriggerRef.current;
+      panelTriggerRef.current = null;
+      props.onClosePanel();
+      if (props.drawerOverlay && trigger?.isConnected) requestAnimationFrame(() => trigger.isConnected && trigger.focus());
+    },
     onSetDeferred: setDeferred && (async (decision, deferred) => {
       const key = JSON.stringify([decision.projectId, decision.id]);
       if (deferredInFlight.current.has(key)) return;
       deferredInFlight.current.add(key);
-      try {
-        await setDeferred(decision, deferred);
-      } finally {
-        deferredInFlight.current.delete(key);
-      }
+      try { await setDeferred(decision, deferred); } finally { deferredInFlight.current.delete(key); }
     }),
   };
   return (
     <div className={styles.root} data-theme={props.theme ?? 'light'}>
-      <div className={styles.layout} data-panel={panel ? (panel.expanded ? 'expanded' : 'open') : undefined}>
+      <div className={styles.layout} data-panel={panel ? (panel.expanded ? 'expanded' : 'open') : undefined} data-drawer-mode={overlay ? 'overlay' : undefined}>
         <div className={styles.main}>
           <header className={styles.header}>
             <div className={styles.headerTitle}><h2>{pageTitles[props.page]}</h2>{props.dateLabel && <span>{props.dateLabel}</span>}</div>
@@ -671,7 +694,7 @@ export function HomeWorkspace(props: HomeWorkspaceProps) {
           </div>
           {props.composer && <div className={styles.composer}>{props.composer}</div>}
         </div>
-        {panel && <DetailPanel panel={panel} props={controls} />}
+        {panel && <DetailPanel panel={panel} props={controls} overlay={overlay} />}
       </div>
     </div>
   );

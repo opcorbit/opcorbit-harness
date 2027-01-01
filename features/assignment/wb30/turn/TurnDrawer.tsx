@@ -29,6 +29,8 @@ export function TurnDrawer(props: TurnDrawerProps) {
   const [expanded, setExpanded] = useState(false);
   const [busy, setBusy] = useState(false);
   const narrow = useSyncExternalStore(onViewportChange, isNarrow, () => false);
+  const overlay = props.overlayMode === true;
+  const modal = overlay || narrow;
   const detail = props.mode === 'source' || props.mode === 'run';
   const title = props.mode === 'plan' ? '拆分任务' : props.mode === 'context' ? '本轮上下文' : '本轮详情';
   const hasExplicitTarget = props.mode === 'context'
@@ -60,32 +62,33 @@ export function TurnDrawer(props: TurnDrawerProps) {
   }
 
   function handleKeys(event: KeyboardEvent<HTMLElement>) {
-    if (event.defaultPrevented || event.nativeEvent.isComposing) return;
+    if (event.defaultPrevented || event.nativeEvent.isComposing || event.keyCode === 229) return;
     if (event.key === 'Escape') {
       event.preventDefault();
       event.stopPropagation();
       close();
       return;
     }
-    if (event.key !== 'Tab' || !narrow) return;
+    if (event.key !== 'Tab' || !modal) return;
     const focusable = [...event.currentTarget.querySelectorAll<HTMLElement>(
       'button:not(:disabled), select:not(:disabled), input:not(:disabled), textarea:not(:disabled), a[href], summary, [tabindex]',
     )].filter((element) => element.tabIndex >= 0 && element.getClientRects().length > 0);
-    const first = focusable[0];
-    const last = focusable.at(-1);
-    if (event.shiftKey && document.activeElement === first && last) {
+    const first = focusable[0], last = focusable.at(-1);
+    if (!first || !last) { event.preventDefault(); return; }
+    const active = document.activeElement;
+    if (event.shiftKey && (active === first || active === event.currentTarget || !event.currentTarget.contains(active))) {
       event.preventDefault();
       last.focus();
-    } else if (!event.shiftKey && document.activeElement === last && first) {
+    } else if (!event.shiftKey && (active === last || !event.currentTarget.contains(active))) {
       event.preventDefault();
       first.focus();
     }
   }
 
-  return (
+  const drawerEl = (
     <aside className={styles.drawer} aria-labelledby={id} onKeyDown={handleKeys}
-      role={narrow ? 'dialog' : undefined} aria-modal={narrow || undefined}
-      data-expanded={expanded} aria-busy={busy || undefined}>
+      role={modal ? 'dialog' : undefined} aria-modal={modal || undefined}
+      data-overlay={overlay ? 'true' : undefined} data-expanded={expanded} aria-busy={busy || undefined}>
       <header className={styles.header}>
         <h2 id={id}>{title}</h2>
         <div className={styles.headerActions}>
@@ -117,5 +120,13 @@ export function TurnDrawer(props: TurnDrawerProps) {
         </>
       )}
     </aside>
+  );
+
+  if (!overlay) return drawerEl;
+  return (
+    <div className={styles.overlayHost} data-drawer-mode="overlay">
+      <div className={styles.backdrop} data-testid="turn-drawer-backdrop" aria-hidden="true" onClick={close} />
+      {drawerEl}
+    </div>
   );
 }

@@ -272,6 +272,7 @@ interface DrawerControls {
   readonly onClose: () => void;
   readonly returnFocusRef?: RefObject<HTMLElement | null>;
   readonly internalNotice?: string;
+  readonly overlayMode?: boolean;
 }
 
 export type TurnDrawerProps = DrawerControls & (

@@ -133,6 +133,7 @@ import type {
 import {
   botAppearance,
   chatSuggestions,
+  directoryStatus,
   evaluateScopeBotState,
   isAvailableBot,
   isDispatchableBot,
@@ -261,15 +262,10 @@ const homeWorkflows = [
   ['schedule', Clock, '提醒与日程'],
 ] as const;
 const profileSuggestionIcons = { document: 'source', compare: 'compare', checklist: 'checklist' } as const;
-const narrowWorkbenchQuery = '(max-width: 767px)';
-function subscribeToWorkbenchWidth(listener: () => void) {
-  const media = matchMedia(narrowWorkbenchQuery);
-  media.addEventListener('change', listener);
-  return () => media.removeEventListener('change', listener);
-}
-function useNarrowWorkbench() {
-  return useSyncExternalStore(subscribeToWorkbenchWidth, () => matchMedia(narrowWorkbenchQuery).matches, () => false);
-}
+const narrowWorkbenchQuery = '(max-width: 767px)', drawerOverlayQuery = '(max-width: 1120px)';
+const mediaSub = (q: string) => (l: () => void) => { const m = matchMedia(q); m.addEventListener('change', l); return () => m.removeEventListener('change', l); };
+const subNarrow = mediaSub(narrowWorkbenchQuery), subDrawerOverlay = mediaSub(drawerOverlayQuery);
+const useMediaMatch = (q: string, sub: (l: () => void) => () => void) => useSyncExternalStore(sub, () => matchMedia(q).matches, () => false);
 
 function entrySearchType(entry: Entry): SearchType {
   if (entry.message) return 'messages';
@@ -338,7 +334,16 @@ export function UnifiedWorkbench({
   adapter, state, profile, readOnly: hostReadOnly, chromeVariant = 'web', storyOverlaySlot, disableUrlSync = false,
 }: UnifiedWorkbenchProps) {
   const isDesktop = chromeVariant === 'desktop';
+  const isDrawerOverlay = useMediaMatch(drawerOverlayQuery, subDrawerOverlay) && isDesktop;
   const hasStoryOverlay = Boolean(storyOverlaySlot);
+  const [quickSwitchOpen, setQuickSwitchOpen] = useState(false);
+  const [quickQuery, setQuickQuery] = useState('');
+  const [quickIndex, setQuickIndex] = useState(0);
+  const quickSwitchReturnFocus = useRef<HTMLElement | null>(null);
+  const quickSwitchInputRef = useRef<HTMLInputElement>(null);
+  const quickSwitchOpenRef = useRef(false);
+  quickSwitchOpenRef.current = quickSwitchOpen;
+  const composingRef = useRef(false);
   const actions = adapter.ip01Actions;
   const accessBinding = JSON.stringify([state.ip01?.deploymentId, state.ip01?.bootGeneration,
     state.ip01?.state, state.lastRevocationReason, hostReadOnly]);
@@ -881,22 +886,40 @@ export function UnifiedWorkbench({
     const timer = setTimeout(() => setNotice(''), 4800);
     return () => clearTimeout(timer);
   }, [notice]);
+  const openQuickSwitcher = () => { quickSwitchReturnFocus.current = document.activeElement instanceof HTMLElement ? document.activeElement : null; setQuickQuery(''); setQuickIndex(0); setQuickSwitchOpen(true); };
+  const closeQuickSwitcher = (restoreFocus: boolean) => {
+    setQuickSwitchOpen(false);
+    if (restoreFocus) { const prev = quickSwitchReturnFocus.current; requestAnimationFrame(() => prev?.isConnected && prev.focus()); }
+  };
+  useEffect(() => { if (quickSwitchOpen) quickSwitchInputRef.current?.focus(); }, [quickSwitchOpen]);
   useEffect(() => {
+    const onCompStart = () => { composingRef.current = true; }, onCompEnd = () => { composingRef.current = false; };
     const key = (e: KeyboardEvent) => {
-      if (e.isComposing || document.querySelector('dialog[open]')) return;
+      if (e.defaultPrevented || e.isComposing || e.keyCode === 229 || composingRef.current || document.querySelector('dialog[open]')) return;
       const workflowMenu = homeMenu.current?.matches(':popover-open') ? homeMenu.current : null;
-      if (e.key === 'Escape' && !workflowMenu) {
-        closePanel();
+      const mod = (e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey;
+      if (isDesktop && quickSwitchOpenRef.current) {
+        if (e.key === 'Escape' || (mod && e.key.toLowerCase() === 'k')) { e.preventDefault(); closeQuickSwitcher(true); }
+        return;
       }
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
-        e.preventDefault();
-        workflowMenu?.hidePopover();
+      if (document.querySelector('[role="dialog"][aria-modal="true"]')) return;
+      if (isDesktop) {
+        if (mod && (e.code === 'Backslash' || e.key === '\\')) { e.preventDefault(); expand((v) => !v); return; }
+        if (mod && e.key.toLowerCase() === 'k') { e.preventDefault(); workflowMenu?.hidePopover(); openQuickSwitcher(); return; }
+      } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault(); workflowMenu?.hidePopover();
         show('search', document.activeElement instanceof HTMLElement ? document.activeElement : undefined);
+        return;
       }
+      if (e.key === 'Escape' && !workflowMenu) closePanel();
     };
-    window.addEventListener('keydown', key);
-    return () => window.removeEventListener('keydown', key);
-  }, []);
+    window.addEventListener('compositionstart', onCompStart, true); window.addEventListener('compositionend', onCompEnd, true);
+    window.addEventListener('blur', onCompEnd, true); window.addEventListener('keydown', key);
+    return () => {
+      window.removeEventListener('compositionstart', onCompStart, true); window.removeEventListener('compositionend', onCompEnd, true);
+      window.removeEventListener('blur', onCompEnd, true); window.removeEventListener('keydown', key);
+    };
+  }, [isDesktop]);
   useEffect(() => {
     if (page !== 'ideas' || !index) return;
     let live = true;
@@ -1572,12 +1595,12 @@ export function UnifiedWorkbench({
   const currentProject = index?.projectId;
   const appearance = dark ? 'dark' : 'light';
   useEffect(() => {
-    if (homePanel) document.querySelector<HTMLElement>('[data-home-panel-title]')?.focus();
+    if (homePanel && !isDrawerOverlay) document.querySelector<HTMLElement>('[data-home-panel-title]')?.focus();
     if (panel) {
       const selector = panel === 'search' ? '.wb30-legacy-panel input' : '.wb30-legacy-panel header button';
       document.querySelector<HTMLElement>(selector)?.focus();
     }
-  }, [homePanel, panel]);
+  }, [homePanel, panel, isDrawerOverlay]);
   const activeProjectId = activeSpace.kind === 'project' ? activeSpace.projectId : undefined;
   const activeSpaceLabel = spaceLabelOf(activeSpace);
   const destination: ChatDestination = {
@@ -2394,8 +2417,8 @@ export function UnifiedWorkbench({
     };
   };
 
-  function openHomePanel(value: 'brief' | HomeDecisionReference) {
-    returnFocus.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  function openHomePanel(value: 'brief' | HomeDecisionReference, trigger?: HTMLElement) {
+    returnFocus.current = trigger ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null);
     display(undefined);
     show();
     setHomeExpanded(false);
@@ -2941,7 +2964,7 @@ export function UnifiedWorkbench({
     };
   }
 
-  const turnControls = { onClose: closePanel, returnFocusRef: returnFocus };
+  const turnControls = { onClose: closePanel, returnFocusRef: returnFocus, overlayMode: isDrawerOverlay };
   const wb30RunRecord = turnRunId ? wb30Runs[turnRunId] : undefined;
   const wb30EvidenceRecord = turnEvidenceKey ? wb30Evidence[turnEvidenceKey] : undefined;
   const wb30PlanRecord = turnArtifactRef ? wb30Plans[turnArtifactRef.artifactId] : undefined;
@@ -4214,7 +4237,7 @@ export function UnifiedWorkbench({
   />
   );
   const homeSurface = page === 'today' || page === 'stars';
-  const narrowPanel = useNarrowWorkbench();
+  const narrowPanel = useMediaMatch(narrowWorkbenchQuery, subNarrow);
   const view =
     panel === 'history' || panel === 'search' || (panel === 'detail' && selected?.thread)
       ? 'history'
@@ -4225,8 +4248,36 @@ export function UnifiedWorkbench({
           : panel === 'detail' && card
             ? 'needs_you'
             : views[page];
+  const guardProfileLeave = (run: () => void) => {
+    if (page === 'profile' && profileLeaveGuardRef.current) { profileLeaveGuardRef.current(run); return; }
+    run();
+  };
+  const quickItems = isDesktop && quickSwitchOpen ? (() => {
+    const q = quickQuery.trim().toLowerCase();
+    const list: Array<{ id: string; group: string; label: string; meta?: string; run: () => void }> = [
+      ...threads.filter((t) => bots.some((b) => b.id === t.botId)).map((t) => ({
+        id: `conv:${t.conversationId}`, group: '对话', label: t.title,
+        meta: `${name(t.botId)} · ${t.space ? spaceLabelOf(t.space) : project}`,
+        run: () => guardProfileLeave(() => openConversationItem({ botId: t.botId, conversationId: t.conversationId, ...(t.space ? { space: t.space } : currentProject ? { projectId: currentProject } : {}) })),
+      })),
+      ...bots.map((b) => ({ id: `bot:${b.id}`, group: 'Bot', label: name(b.id), meta: role(b.id), run: () => navigateProfile(b.id) })),
+      { id: 'view:home', group: '视图', label: '工作概览', run: () => guardProfileLeave(() => navigateHome('overview')) },
+      { id: 'view:inbox', group: '视图', label: '收件箱', run: () => guardProfileLeave(() => navigateHome('inbox')) },
+      { id: 'view:tasks', group: '视图', label: '我的待办', run: () => guardProfileLeave(() => navigateHome('tasks')) },
+      { id: 'view:bots', group: '视图', label: '全部 Bot', run: () => guardProfileLeave(() => navigateDirectory()) },
+      ...(currentProject ? [{ id: 'view:project', group: '视图', label: `项目 · ${project}`, run: () => guardProfileLeave(() => navigateProject()) }] : []),
+    ];
+    return q ? list.filter((i) => `${i.label} ${i.meta ?? ''} ${i.group}`.toLowerCase().includes(q)) : list;
+  })() : [];
+  const activeQuickIndex = quickItems.length ? Math.min(quickIndex, quickItems.length - 1) : 0;
+  useEffect(() => {
+    if (quickSwitchOpen && quickItems.length) {
+      document.getElementById(`wb30-cmdk-opt-${activeQuickIndex}`)?.scrollIntoView({ block: 'nearest' });
+    }
+  }, [quickSwitchOpen, activeQuickIndex, quickItems.length]);
   return (
-    <div className="wb30-workbench" data-theme={appearance} data-chrome={chromeVariant} data-workspace-view={view}>
+    <div className="wb30-workbench" data-theme={appearance} data-chrome={chromeVariant}
+      data-nav-collapsed={isDesktop && !expanded ? 'true' : undefined} data-workspace-view={view}>
       <WorkbenchNav
         activeSection={activeSection} selection={navSelection} theme={appearance}
         collapsed={!expanded} onCollapsedChange={(value) => expand(!value)}
@@ -4255,7 +4306,7 @@ export function UnifiedWorkbench({
           bots: failed ? { status: 'error' } : !index ? { status: 'loading' } : { status: 'ready',
             value: bots
               .filter((b) => {
-                const lc = evaluateScopeBotState(b, wb30BotFor(b.id), readOnly).lifecycle;
+                const lc = directoryStatus(b, wb30BotFor(b.id));
                 return lc !== 'paused' && lc !== 'deactivated';
               })
               .map((b) => {
@@ -4354,7 +4405,8 @@ export function UnifiedWorkbench({
                       <SlidersHorizontal size={16} aria-hidden />
                     </button>
                   </div>}
-                  panel={homeDrawer} onOpenBrief={() => openHomePanel('brief')}
+                  panel={homeDrawer} drawerOverlay={isDrawerOverlay} suppressPartialNotices={isDesktop}
+                  onOpenBrief={(trigger) => openHomePanel('brief', trigger)}
                   onOpenDecision={openHomePanel}
                   onOpenItem={homeItem}
                   onRequestConfirmation={allowHomeChoice ? ({ decision, optionId }) => {
@@ -5111,7 +5163,7 @@ export function UnifiedWorkbench({
             )}
             {!homeSurface && (page === 'chat' || page === 'projects') && <div className="wb30-composer">{composer}</div>}
           </div>
-          {turnProps && <div className="wb30-drawer"><TurnDrawer {...turnProps} /></div>}
+          {turnProps && <div className="wb30-drawer" data-overlay={isDrawerOverlay ? 'true' : undefined}><TurnDrawer {...turnProps} /></div>}
           {panel && <div className="orbit wb30-legacy-panel" data-theme={appearance}>
             <aside id="detail" aria-label={panels[panel]}>
               <header className="top spread">
@@ -5150,6 +5202,45 @@ export function UnifiedWorkbench({
       })}
       {index && !failed && agenda.draft && agenda.draft.kind === 'plan' && !readOnly && (
         <NoteEditor draft={agenda.draft} save={agenda.save} close={() => agenda.edit(undefined)} />
+      )}
+      {isDesktop && quickSwitchOpen && (
+        <div className="wb30-cmdk-backdrop" data-testid="wb30-quick-switcher-backdrop"
+          onClick={(e) => e.target === e.currentTarget && closeQuickSwitcher(true)}>
+          <div className="wb30-cmdk-dialog" role="dialog" aria-modal="true" aria-label="快速切换" data-testid="wb30-quick-switcher"
+            onKeyDown={(e) => {
+              if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+              if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); closeQuickSwitcher(true); }
+              else if (e.key === 'ArrowDown' && quickItems.length) { e.preventDefault(); setQuickIndex((i) => (i + 1) % quickItems.length); }
+              else if (e.key === 'ArrowUp' && quickItems.length) { e.preventDefault(); setQuickIndex((i) => (i - 1 + quickItems.length) % quickItems.length); }
+              else if (e.key === 'Enter' && !(e.target instanceof HTMLElement && e.target.closest('button')) && quickItems[activeQuickIndex]) { e.preventDefault(); const chosen = quickItems[activeQuickIndex]!; closeQuickSwitcher(false); chosen.run(); }
+              else if (e.key === 'Tab') {
+                const els = [...e.currentTarget.querySelectorAll<HTMLElement>('input, button:not(:disabled)')];
+                const first = els[0], last = els.at(-1);
+                if (first && last && e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+                else if (first && last && !e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+              }
+            }}>
+            <div className="wb30-cmdk-head">
+              <Search size={16} aria-hidden />
+              <input ref={quickSwitchInputRef} className="wb30-cmdk-input" type="search" role="combobox"
+                aria-expanded="true" aria-controls="wb30-cmdk-listbox"
+                aria-activedescendant={quickItems.length ? `wb30-cmdk-opt-${activeQuickIndex}` : undefined}
+                aria-label="搜索会话、Bot 或视图" placeholder="搜索会话、Bot 或视图…"
+                value={quickQuery} onChange={(e) => { setQuickQuery(e.target.value); setQuickIndex(0); }} />
+              <button type="button" className="ib" aria-label="关闭快速切换" onClick={() => closeQuickSwitcher(true)}><X size={16} aria-hidden /></button>
+            </div>
+            <div id="wb30-cmdk-listbox" className="wb30-cmdk-list" role="listbox" aria-label="快速切换选项">
+              {quickItems.length ? quickItems.map((item, idx) => (
+                <button key={item.id} id={`wb30-cmdk-opt-${idx}`} type="button" role="option" className="wb30-cmdk-item" aria-selected={idx === activeQuickIndex}
+                  onMouseEnter={() => setQuickIndex(idx)} onClick={() => { closeQuickSwitcher(false); item.run(); }}>
+                  <span>{item.label}</span>
+                  <span className="wb30-cmdk-meta">{item.meta ? `${item.group} · ${item.meta}` : item.group}</span>
+                </button>
+              )) : <p className="workspace-intro empty-line">没有匹配的会话、Bot 或视图。</p>}
+            </div>
+            <div className="wb30-cmdk-foot">↑↓ 选择 · Enter 跳转 · Esc 关闭</div>
+          </div>
+        </div>
       )}
       {(notice || state.errorMessage) && <div className="wb30-toast" role="status">{notice || state.errorMessage}</div>}
     </div>
