@@ -226,7 +226,7 @@ function isBenignTechPath(seg: string): boolean {
   return true;
 }
 
-function hasStrongAsciiSecretSegment(val: string, keyName: string, isQuoted: boolean, hasTrailingHanzi = false): boolean {
+function hasStrongAsciiSecretSegment(val: string, keyName: string, isQuoted: boolean): boolean {
   const normalized = normalizeFullWidthAlnum(val);
   const segments = normalized.split(CJK_SEG_SPLIT_RE);
   for (const seg of segments) {
@@ -256,9 +256,8 @@ function hasStrongAsciiSecretSegment(val: string, keyName: string, isQuoted: boo
     const classes = Number(hasLower) + Number(hasUpper) + Number(digits > 0) + Number(hasSymbol);
     if (classes >= 3) return true;
     if (digits >= 2 && (hasLower || hasUpper) && shannonEntropy(seg) >= 2.8) return true;
-    const isBareKey = BARE_CRED_KEY_RE.test(keyName);
-    if ((hasTrailingHanzi || (isQuoted && !isBareKey)) && /^[A-Za-z]+$/.test(seg)) {
-      if ((hasTrailingHanzi && !isBareKey) || (seg.length >= 10 && hasLower && hasUpper)) return true;
+    if (isQuoted && !BARE_CRED_KEY_RE.test(keyName) && seg.length >= 10 && hasLower && hasUpper && /^[A-Za-z]+$/.test(seg)) {
+      return true;
     }
     if (isQuoted && (hasLower || hasUpper) && hasSymbol && shannonEntropy(seg) >= 3.5) return true;
   }
@@ -315,6 +314,7 @@ function shouldRedactCredentialAssignment(
   sourceText: string,
   matchStartIdx: number,
   valEndIdx: number,
+  hasTrailingHanzi = false,
 ): boolean {
   const normVal = normalizeFullWidthAlnum(val);
   if (
@@ -336,6 +336,19 @@ function shouldRedactCredentialAssignment(
   ) {
     return false;
   }
+  if (
+    hasTrailingHanzi &&
+    !KNOWN_SECRET_PREFIX_RE.test(normVal) &&
+    !PROVIDER_KEY_TEST_RE.test(normVal) &&
+    (UPPER_SNAKE_RE.test(normVal) ||
+      /^https?:\/\//i.test(normVal) ||
+      (!isQuoted && CODE_CHAIN_REF_RE.test(normVal) && !/\d/.test(normVal)) ||
+      isBenignTechPath(normVal) ||
+      TECH_REF_RE.test(normVal) ||
+      TECH_TERM_RE.test(normVal))
+  ) {
+    return false;
+  }
 
   if (!BARE_CRED_KEY_RE.test(keyName)) return true;
 
@@ -348,6 +361,15 @@ function shouldRedactCredentialAssignment(
   if (normVal.startsWith('process.env.') || normVal.startsWith('import.meta.env.') || normVal.includes('()')) return false;
   if (!isQuoted && CODE_CHAIN_REF_RE.test(normVal)) return false;
   if (ALPHA_WORD_OR_HYPHEN_RE.test(normVal)) {
+    if (
+      hasTrailingHanzi &&
+      /^[A-Za-z]+$/.test(normVal) &&
+      normVal.length >= 10 &&
+      /[a-z]/.test(normVal) &&
+      /[A-Z]/.test(normVal)
+    ) {
+      return true;
+    }
     if (!isQuoted && sourceText[valEndIdx] === '(') {
       const parenText = extractSameLineParenInner(sourceText, valEndIdx) ?? sameLineAfterParen(sourceText, valEndIdx);
       if (
@@ -578,13 +600,20 @@ export function redactSecrets(input: string): SecretRedactionResult {
       const hanzi = trailingMatch?.[2] ?? '';
       const suffixPunctuation = trailingMatch?.[3] ?? '';
       const valStart = off + keyName.length + sep.length + openWrap.length;
-      // Keep mixed-language documentation exemptions while recognizing alpha-only credentials before Hanzi.
-      const isBareAlphaWithHanzi = hanzi !== '' && BARE_CRED_KEY_RE.test(keyName) && /^[A-Za-z]+$/.test(val);
-      const shouldRedact =
-        suffixPunctuation !== '' || isBareAlphaWithHanzi
-          ? hasStrongAsciiSecretSegment(rawVal, keyName, false, true)
-          : shouldRedactCredentialAssignment(keyName, val, openWrap !== '', isCjkBracket, source, off, valStart + val.length);
-      if (!shouldRedact) return full;
+      if (
+        !shouldRedactCredentialAssignment(
+          keyName,
+          val,
+          openWrap !== '',
+          isCjkBracket,
+          source,
+          off,
+          valStart + val.length,
+          hanzi !== '',
+        )
+      ) {
+        return full;
+      }
       hit('CREDENTIAL_ASSIGNMENT', valStart, valStart + val.length);
       return `${keyName}${sep}${openWrap}[REDACTED:CREDENTIAL_ASSIGNMENT]${closeWrap}${hanzi}${suffixPunctuation}`;
     },
