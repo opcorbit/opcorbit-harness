@@ -1,4 +1,4 @@
-import { ByosDriverError, assertValidReasoningEffort } from '../errors';
+import { ByosDriverError, assertValidReasoningEffort, redactDriverDiagnostic } from '../errors';
 import { NdjsonLineFramer } from '../ndjson-framer';
 import {
   AsyncEventQueue,
@@ -179,17 +179,18 @@ export function assertGrokModelAndArgsAllowed(params: {
     for (const rawArg of params.extraArgs) {
       assertNoNulBytes(rawArg, 'grok extraArg', 'grok');
       if (isForbiddenExtraArg(rawArg)) {
+        const rejectedArg = redactDriverDiagnostic(rawArg);
         const record: GrokModelRejectionRecord = {
           event: 'grok_model_rejected',
           code: 'ERR_GROK_MODEL_FORBIDDEN',
           rejectionKind: 'extra_args_model_injection',
           requestedModel: effectiveModel,
-          rejectedArg: rawArg,
+          rejectedArg,
           allowedModels: [...params.allowedModels],
           runId: params.runId,
           sessionId: params.sessionId,
           timestamp: new Date().toISOString(),
-          reason: `Forbidden extraArgs flag "${rawArg}" blocked before spawn (prevents --model/-m or channel override bypass)`,
+          reason: `Forbidden extraArgs flag "${rejectedArg}" blocked before spawn (prevents --model/-m or channel override bypass)`,
         };
         params.onRejected?.(record);
         throw new ByosDriverError('ERR_GROK_MODEL_FORBIDDEN', record.reason, {
@@ -327,17 +328,21 @@ function readFirstDefinedNonNegInt(obj: Record<string, unknown>, keys: readonly 
   return null;
 }
 
-function collectModelCandidates(
-  obj: Record<string, unknown>,
-  message?: Record<string, unknown> | null,
-): readonly string[] | undefined {
-  const candidates: string[] = [];
-  for (const raw of [obj.model, message?.model]) {
-    if (typeof raw === 'string' && raw.trim().length > 0 && !candidates.includes(raw.trim())) {
-      candidates.push(raw.trim());
+function collectModelCandidates(root: Record<string, unknown>): readonly string[] {
+  const envelopes = [root];
+  const candidates = new Set<string>();
+  // Only follow protocol envelopes. Tool arguments and output are application data.
+  for (const envelope of envelopes) {
+    const model = typeof envelope.model === 'string' ? envelope.model.trim() : '';
+    if (model) candidates.add(model);
+    for (const key of ['message', 'tool_call', 'event', 'delta', 'payload', 'data', 'content_block']) {
+      const child = envelope[key];
+      if (child && typeof child === 'object' && !Array.isArray(child)) {
+        envelopes.push(child as Record<string, unknown>);
+      }
     }
   }
-  return candidates.length > 0 ? candidates : undefined;
+  return [...candidates];
 }
 
 function readGrokUsage(raw: unknown): ByosUsageSummary | undefined {
@@ -406,53 +411,53 @@ export function parseGrokStreamJsonFrame(line: string): ParsedGrokFrame {
         ? obj.sessionId
         : undefined;
 
+  const modelCandidates = collectModelCandidates(obj);
+  const frameMetadata = {
+    sessionId,
+    reportedModelId: modelCandidates[0],
+    reportedModelCandidates: modelCandidates.length ? modelCandidates : undefined,
+  };
+
   if (type === 'system') {
-    const modelCandidates = collectModelCandidates(obj);
     return {
       kind: 'system_init',
-      sessionId,
-      reportedModelId: modelCandidates?.[0],
-      reportedModelCandidates: modelCandidates,
+      ...frameMetadata,
     };
   }
 
   if (type === 'user') {
-    let message: Record<string, unknown> | null = null;
     if (obj.message !== undefined) {
       if (!obj.message || typeof obj.message !== 'object' || Array.isArray(obj.message)) {
         throw new ByosDriverError('ERR_PROTOCOL_UNKNOWN_EVENT', 'Invalid "message" payload in grok stream-json user frame', { driverId: 'grok', httpStatus: 502 });
       }
-      message = obj.message as Record<string, unknown>;
+      const message = obj.message as Record<string, unknown>;
       if (message.role !== undefined && message.role !== 'user') {
         throw new ByosDriverError('ERR_PROTOCOL_UNKNOWN_EVENT', `Unexpected message.role "${String(message.role)}" in grok stream-json user frame`, { driverId: 'grok', httpStatus: 502 });
       }
     }
-    const modelCandidates = collectModelCandidates(obj, message);
-    return { kind: 'user_echo', sessionId, reportedModelId: modelCandidates?.[0], reportedModelCandidates: modelCandidates };
+    return { kind: 'user_echo', ...frameMetadata };
   }
 
   if (type === 'thinking') {
     const subtype = typeof obj.subtype === 'string' ? obj.subtype : '';
-    const modelCandidates = collectModelCandidates(obj);
     if (subtype === 'delta') {
       const delta = typeof obj.text === 'string' ? obj.text : typeof obj.delta === 'string' ? obj.delta : '';
-      return { kind: 'reasoning_delta', sessionId, reportedModelId: modelCandidates?.[0], reportedModelCandidates: modelCandidates, delta };
+      return { kind: 'reasoning_delta', ...frameMetadata, delta };
     }
     if (subtype === 'completed') {
-      return { kind: 'thinking_completed', sessionId, reportedModelId: modelCandidates?.[0], reportedModelCandidates: modelCandidates };
+      return { kind: 'thinking_completed', ...frameMetadata };
     }
     throw new ByosDriverError('ERR_PROTOCOL_UNKNOWN_EVENT', `Unsupported grok stream-json thinking subtype "${subtype}"`, { driverId: 'grok', httpStatus: 502, details: { type, subtype } });
   }
 
   if (type === 'retry') {
-    const modelCandidates = collectModelCandidates(obj);
-    return { kind: 'retry', sessionId, reportedModelId: modelCandidates?.[0], reportedModelCandidates: modelCandidates };
+    return { kind: 'retry', ...frameMetadata };
   }
 
   if (type === 'text_delta') {
     return {
       kind: 'text_delta',
-      sessionId,
+      ...frameMetadata,
       delta: typeof obj.delta === 'string' ? obj.delta : '',
     };
   }
@@ -460,7 +465,7 @@ export function parseGrokStreamJsonFrame(line: string): ParsedGrokFrame {
   if (type === 'thinking_delta' || type === 'reasoning_delta') {
     return {
       kind: 'reasoning_delta',
-      sessionId,
+      ...frameMetadata,
       delta: typeof obj.delta === 'string' ? obj.delta : '',
     };
   }
@@ -478,7 +483,7 @@ export function parseGrokStreamJsonFrame(line: string): ParsedGrokFrame {
     if (deltaType === 'text_delta' && typeof deltaObj?.text === 'string') {
       return {
         kind: 'text_delta',
-        sessionId,
+        ...frameMetadata,
         delta: deltaObj.text,
       };
     }
@@ -488,13 +493,13 @@ export function parseGrokStreamJsonFrame(line: string): ParsedGrokFrame {
     ) {
       return {
         kind: 'reasoning_delta',
-        sessionId,
+        ...frameMetadata,
         delta: deltaObj.thinking,
       };
     }
     return {
       kind: 'text_delta',
-      sessionId,
+      ...frameMetadata,
       delta: '',
     };
   }
@@ -521,24 +526,15 @@ export function parseGrokStreamJsonFrame(line: string): ParsedGrokFrame {
     } else if (typeof obj.text === 'string') {
       text = obj.text;
     }
-    const modelCandidates = collectModelCandidates(obj, message);
     const isPartialAssistant =
       typeof obj.timestamp_ms === 'number' && obj.model_call_id === undefined;
     return {
       kind: 'assistant_message',
-      sessionId,
-      reportedModelId: modelCandidates?.[0],
-      reportedModelCandidates: modelCandidates,
+      ...frameMetadata,
       finalText: text,
       isPartialAssistant,
     };
   }
-
-  const modelCandidates = collectModelCandidates(obj);
-  const reportedModel = {
-    reportedModelId: modelCandidates?.[0],
-    reportedModelCandidates: modelCandidates,
-  };
 
   if (type === 'tool_call') {
     const subtype = typeof obj.subtype === 'string' ? obj.subtype : 'started';
@@ -561,8 +557,7 @@ export function parseGrokStreamJsonFrame(line: string): ParsedGrokFrame {
     if (subtype === 'completed') {
       return {
         kind: 'tool_result',
-        sessionId,
-        ...reportedModel,
+        ...frameMetadata,
         callId,
         toolName,
         output: toolObj.result ?? toolObj.output,
@@ -571,8 +566,7 @@ export function parseGrokStreamJsonFrame(line: string): ParsedGrokFrame {
     }
     return {
       kind: 'tool_call',
-      sessionId,
-      ...reportedModel,
+      ...frameMetadata,
       callId,
       toolName,
       input: toolObj.arguments ?? toolObj.input,
@@ -582,8 +576,7 @@ export function parseGrokStreamJsonFrame(line: string): ParsedGrokFrame {
   if (type === 'tool_result') {
     return {
       kind: 'tool_result',
-      sessionId,
-      ...reportedModel,
+      ...frameMetadata,
       callId:
         typeof obj.call_id === 'string'
           ? obj.call_id
@@ -603,8 +596,7 @@ export function parseGrokStreamJsonFrame(line: string): ParsedGrokFrame {
     if (isError) {
       return {
         kind: 'error',
-        sessionId,
-        ...reportedModel,
+        ...frameMetadata,
         errorMessage:
           typeof obj.error === 'string'
             ? obj.error
@@ -615,8 +607,7 @@ export function parseGrokStreamJsonFrame(line: string): ParsedGrokFrame {
     }
     return {
       kind: 'result',
-      sessionId,
-      ...reportedModel,
+      ...frameMetadata,
       finalText: typeof obj.result === 'string' ? obj.result : undefined,
       usage: readGrokUsage(obj.usage),
     };
@@ -629,8 +620,7 @@ export function parseGrokStreamJsonFrame(line: string): ParsedGrokFrame {
         : null;
     return {
       kind: 'error',
-      sessionId,
-      ...reportedModel,
+      ...frameMetadata,
       errorMessage:
         typeof errObj?.message === 'string'
           ? errObj.message

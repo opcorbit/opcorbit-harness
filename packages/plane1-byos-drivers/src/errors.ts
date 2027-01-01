@@ -40,6 +40,7 @@ export type ByosDriverErrorCode =
   | 'ERR_SILENT_DOWNGRADE_FORBIDDEN'
   // Runtime Guard & Input Safety Errors
   | 'ERR_SESSION_FENCE_REVOKED'
+  | 'ERR_INVALID_ABORT_SIGNAL'
   | 'ERR_INVALID_INPUT_NUL_BYTE'
   | 'ERR_REASONING_EFFORT_INVALID'
   | 'ERR_DRIVER_NOT_REGISTERED';
@@ -55,11 +56,21 @@ export interface ByosDriverErrorOptions {
   cause?: unknown;
 }
 
-function redactDriverDiagnostic(message: string): string {
+const CREDENTIAL_KEY = String.raw`(?<![\w-])(?:[\w-]*(?:api[_-]?key|(?:auth|access|refresh)[_-]?token|passw(?:or)?d|secret|private[_-]?key)|(?:[\w-]*[_-])?(?:token|key|credentials?))`;
+// Stderr excerpts can end before a closing quote.
+const CREDENTIAL_VALUE = String.raw`(?:"(?:\\[^\r\n]|[^"\\\r\n])*(?:"|\\?(?=[\r\n]|$))|'(?:\\[^\r\n]|[^'\\\r\n])*(?:'|\\?(?=[\r\n]|$))|[^\s"',;}]+)`;
+const AUTH_CREDENTIAL = String.raw`(?:Digest[ \t]+[^\r\n]+|(?:Bearer|Basic)[ \t]+${CREDENTIAL_VALUE})`;
+const CREDENTIAL_ARGUMENT = new RegExp(
+  String.raw`(${CREDENTIAL_KEY}["']?(?:[ \t]*[:=][ \t]*|[ \t]+))(?:${AUTH_CREDENTIAL}|${CREDENTIAL_VALUE})`,
+  'gi',
+);
+const STANDALONE_AUTH_CREDENTIAL = new RegExp(String.raw`\b${AUTH_CREDENTIAL}`, 'gi');
+
+export function redactDriverDiagnostic(message: string): string {
   return message
-    .replace(/(\bauthorization["']?\s*[:=][ \t]*)[^\r\n]*/gi, '$1[REDACTED]')
-    .replace(/(\bbearer[ \t]+)[\w.~+/=-]+/gi, '$1[REDACTED]')
-    .replace(/((?<![\w-])[\w-]*(?:api[_-]?key|(?:auth|access|refresh)[_-]?token|passw(?:or)?d|secret|private[_-]?key)["']?[ \t]*[:=][ \t]*)(?:"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|[^\s,;}]+)/gi, '$1[REDACTED]');
+    .replace(/(\bauthorization["']?[ \t]*[:=][ \t]*)[^\r\n]*/gi, '$1[REDACTED]')
+    .replace(CREDENTIAL_ARGUMENT, '$1[REDACTED]')
+    .replace(STANDALONE_AUTH_CREDENTIAL, '[REDACTED]');
 }
 
 export class ByosDriverError extends Error {
@@ -75,7 +86,15 @@ export class ByosDriverError extends Error {
     message: string,
     options?: ByosDriverErrorOptions,
   ) {
-    super(redactDriverDiagnostic(message), options?.cause !== undefined ? { cause: options.cause } : undefined);
+    let cause = options?.cause;
+    if (cause !== undefined) {
+      try {
+        if (!(cause instanceof Error)) cause = redactDriverDiagnostic(String(cause));
+      } catch {
+        cause = 'Non-Error cause could not be formatted';
+      }
+    }
+    super(redactDriverDiagnostic(message), cause === undefined ? undefined : { cause });
     this.name = 'ByosDriverError';
     this.code = code;
     this.driverId = options?.driverId;
@@ -184,6 +203,7 @@ function defaultHttpStatusForCode(code: ByosDriverErrorCode): ByosHttpStatus {
     case 'ERR_PROCESS_ABORTED':
     case 'ERR_AGY_BUCKET_LOCK_REQUIRED':
       return 409;
+    case 'ERR_INVALID_ABORT_SIGNAL':
     case 'ERR_INVALID_INPUT_NUL_BYTE':
     case 'ERR_REASONING_EFFORT_INVALID':
     case 'ERR_CODEX_INVALID_CWD':

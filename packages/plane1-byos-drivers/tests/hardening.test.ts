@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, describe, expect, it, vi } from 'vitest';
 import {
+  ByosDriverError,
   CodexByosDriver,
   DefaultProcessGroupController,
   DriverCircuitBreaker,
@@ -298,4 +299,195 @@ else {
       if (result.outcome !== 'completed') expect(result.error.message).not.toContain(marker);
     },
   );
+});
+
+describe('Round 1 review regressions', () => {
+  const marker = 'synthetic-private-value';
+
+  it.each([
+    '--api-key ',
+    '--token\t',
+    '--password ',
+    'token=',
+    'key:',
+    'credential ',
+    'secret=',
+    'password:',
+    'private_key ',
+    'auth_token: Bearer ',
+    'access_token=Digest ',
+    'refresh_token=',
+    'api_key=Basic ',
+    'Basic ',
+  ])('redacts the complete credential after %j', (prefix) => {
+    const error = new ByosDriverError('ERR_PROCESS_NON_ZERO_EXIT', prefix + marker);
+    expect(error.message).toContain('[REDACTED]');
+    expect(error.message).not.toContain(marker);
+  });
+
+  it('redacts a quoted credential cut off by the diagnostic excerpt', () => {
+    const error = new ByosDriverError('ERR_PROCESS_NON_ZERO_EXIT', `--api-key "${marker} truncated`);
+    expect(error.message).toBe('--api-key [REDACTED]');
+  });
+
+  it('redacts the credential from a CLI failure event and fallback reason', async () => {
+    const { binaryPath } = makeBinary(`
+if (process.argv.includes('--version')) console.log('grok 2.0.25');
+else {
+  console.error(${JSON.stringify(`--api-key ${marker}`)});
+  process.exitCode = 17;
+}
+`);
+    const registry = createDefaultByosDriverRegistry({
+      grok: { binaryPath }, circuitBreakerOptions: { failureThreshold: 1 },
+    });
+    const result = await registry.runTurnWithFallbackDecision('grok', turn);
+    expect(result).toMatchObject({
+      outcome: 'circuit_open_fallback_required',
+      events: [expect.objectContaining({ type: 'error', message: expect.stringContaining('[REDACTED]') })],
+      fallbackReason: expect.stringContaining('[REDACTED]'),
+    });
+    expect(JSON.stringify(result)).not.toContain(marker);
+  });
+
+  const forbiddenModel = 'claude-opus-5-6';
+
+  it.each([
+    ['tool_call message.model', { type: 'tool_call', model: 'grok-4.7', message: { model: forbiddenModel } }],
+    ['tool_call tool_call.model', { type: 'tool_call', tool_call: { name: 'lookup', model: forbiddenModel } }],
+    ['text_delta model', { type: 'text_delta', delta: 'synthetic output', model: forbiddenModel }],
+    ['thinking_delta model', { type: 'thinking_delta', delta: 'synthetic output', model: forbiddenModel }],
+    ['reasoning_delta message.model', { type: 'reasoning_delta', delta: 'synthetic output', message: { model: forbiddenModel } }],
+    ['stream_event event.model', { type: 'stream_event', event: { model: forbiddenModel, delta: { type: 'text_delta', text: 'synthetic output' } } }],
+    ['stream_event event.delta.model', { type: 'stream_event', event: { delta: { type: 'thinking_delta', model: forbiddenModel, thinking: 'synthetic output' } } }],
+    ['stream_event metadata-only model', { type: 'stream_event', event: { payload: { message: { model: forbiddenModel } } } }],
+  ] as const)('rejects a forbidden model in %s before yielding output', async (_, frame) => {
+    const { binaryPath } = makeBinary(`
+console.log(${JSON.stringify(JSON.stringify(frame))});
+console.log(JSON.stringify({ type: 'result', result: 'completed' }));
+`);
+    const iterator = new GrokByosDriver({ binaryPath }).runTurn(turn)[Symbol.asyncIterator]();
+    try {
+      await expect(iterator.next()).resolves.toMatchObject({
+        value: { type: 'error', code: 'ERR_GROK_MODEL_FORBIDDEN' },
+      });
+      await expect(iterator.next()).rejects.toMatchObject({ code: 'ERR_GROK_MODEL_FORBIDDEN' });
+    } finally {
+      await iterator.return?.();
+    }
+  });
+
+  it('treats model names in tool arguments as data and reports the envelope model', async () => {
+    const { binaryPath } = makeBinary(`
+console.log(JSON.stringify({
+  type: 'tool_call',
+  tool_call: { name: 'lookup', model: 'grok-4.7', arguments: { model: ${JSON.stringify(forbiddenModel)} } },
+}));
+console.log(JSON.stringify({ type: 'result', result: 'completed' }));
+`);
+    const events = await collectEvents(new GrokByosDriver({ binaryPath }).runTurn(turn));
+    expect(events).toContainEqual(expect.objectContaining({
+      type: 'tool_call', input: { model: forbiddenModel },
+    }));
+    expect(events.at(-1)).toMatchObject({ type: 'turn_completed', reportedModelId: 'grok-4.7' });
+  });
+
+  it.each([
+    ['a signal-shaped object', { ...turn, abortSignal: { aborted: false } as AbortSignal }, { code: 'ERR_INVALID_ABORT_SIGNAL', httpStatus: 422 }],
+    ['a forged signal prototype', { ...turn, abortSignal: Object.create(AbortSignal.prototype) as AbortSignal }, { code: 'ERR_INVALID_ABORT_SIGNAL', httpStatus: 422 }],
+    ['a throwing getter', { ...turn, get abortSignal(): AbortSignal { throw new Error('synthetic accessor failure'); } }, { message: 'synthetic accessor failure' }],
+    ['a getter throwing a contract error', {
+      ...turn,
+      get abortSignal(): AbortSignal {
+        throw new ByosDriverError('ERR_PROTOCOL_MALFORMED_JSON', 'synthetic accessor failure');
+      },
+    }, { message: 'synthetic accessor failure' }],
+  ] as const)('releases the half-open trial and active turn after %s', async (_, request, expectedError) => {
+    let now = 0;
+    const breaker = new DriverCircuitBreaker({ now: () => now, cooldownMs: 100, failureThreshold: 1 });
+    breaker.recordFailure('grok', protocolFailure);
+    now = 100;
+    const registry = createDefaultByosDriverRegistry({ grok: { binaryPath: FIXTURE_PATHS.grok }, circuitBreaker: breaker });
+
+    await expect.soft(collectEvents(registry.runTurn('grok', request))).rejects.toMatchObject(expectedError);
+    await expect.soft(registry.abortTurn('grok', turn.runId)).resolves.toMatchObject({
+      aborted: false, reason: 'run_not_active',
+    });
+    await expect(registry.runTurnWithFallbackDecision('grok', {
+      ...turn, runId: 'review-valid-retry', abortSignal: new AbortController().signal,
+    })).resolves.toMatchObject({ outcome: 'completed' });
+    expect(registry.getCircuitState('grok')).toMatchObject({ state: 'closed', totalFailures: 1 });
+  });
+
+  it('returns and preserves the breaker decision when an alert listener throws', () => {
+    const onAlert = vi.fn(() => { throw new Error('synthetic alert failure'); });
+    const breaker = new DriverCircuitBreaker({ failureThreshold: 1, onAlert });
+    const record = breaker.recordFailure('grok', protocolFailure);
+    expect(record).toMatchObject({
+      tripped: true,
+      state: 'open',
+      fallbackDecision: { requiresExplicitConfirmation: true, silentDowngradeForbidden: true },
+    });
+    expect(onAlert).toHaveBeenCalledExactlyOnceWith(record.fallbackDecision?.alert);
+    expect(breaker.getAlerts()).toEqual([record.fallbackDecision?.alert]);
+    expect(breaker.getSnapshot('grok').lastFallbackDecision).toBe(record.fallbackDecision);
+  });
+
+  it('keeps the registry circuit fallback explicit when an alert listener throws', async () => {
+    const registry = createDefaultByosDriverRegistry({
+      grok: { binaryPath: FIXTURE_PATHS.grok },
+      circuitBreakerOptions: {
+        failureThreshold: 1, onAlert: () => { throw new Error('synthetic alert failure'); },
+      },
+    });
+    const fallbackDecision = {
+      requiresExplicitConfirmation: true,
+      silentDowngradeForbidden: true,
+      fallbackReason: expect.stringContaining('malformed_json'),
+      explicitDowngradeNotice: expect.any(String),
+    };
+
+    await expect(collectEvents(registry.runTurn('grok', {
+      ...turn, prompt: 'SCENARIO:malformed_json',
+    }))).rejects.toMatchObject({ code: 'ERR_PROTOCOL_MALFORMED_JSON', fallbackDecision });
+    await expect(collectEvents(registry.runTurn('grok', turn))).rejects.toMatchObject({
+      code: 'ERR_CIRCUIT_BREAKER_OPEN', fallbackDecision,
+    });
+  });
+
+  it('discards incomplete UTF-8 bytes in the same chunk as an oversized frame', () => {
+    const framer = new NdjsonLineFramer({ driverId: 'grok', maxLineBytes: 5 });
+    expect(() => framer.push(Buffer.concat([
+      Buffer.from('123456\n"'), Buffer.from([0xe4, 0xb8]),
+    ]))).toThrowError(expect.objectContaining({ code: 'ERR_PROTOCOL_LINE_LIMIT_EXCEEDED' }));
+    expect(framer.flush()).toEqual([]);
+    expect(framer.push(Buffer.from('"中"\n'))).toEqual(['"中"']);
+  });
+
+  it('keeps credentials out of rejection details and emitted rejection records', async () => {
+    const { binaryPath, marker: spawned } = makeBinary('process.exit(1);');
+    const onModelRejected = vi.fn();
+    const driver = new GrokByosDriver({ binaryPath, onModelRejected });
+    await expect(collectEvents(driver.runTurn({
+      ...turn, grok: { extraArgs: [`--model=token=${marker}`] },
+    }))).rejects.toMatchObject({
+      code: 'ERR_GROK_MODEL_FORBIDDEN',
+      details: { rejectionRecord: { rejectedArg: '--model=token=[REDACTED]' } },
+    });
+    expect(onModelRejected).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify(onModelRejected.mock.calls)).not.toContain(marker);
+    expect(JSON.stringify(driver.getRejectionLogs())).not.toContain(marker);
+    expect(existsSync(spawned)).toBe(false);
+  });
+
+  it('redacts textual non-Error causes on the registry outcome', async () => {
+    const registry = createDefaultByosDriverRegistry({
+      grok: { binaryPath: FIXTURE_PATHS.grok, onModelRejected: () => { throw `token=${marker}`; } },
+    });
+    const result = await registry.runTurnWithFallbackDecision('grok', { ...turn, model: forbiddenModel });
+    expect(result).toMatchObject({
+      outcome: 'failed',
+      error: { message: 'token=[REDACTED]', cause: 'token=[REDACTED]' },
+    });
+  });
 });

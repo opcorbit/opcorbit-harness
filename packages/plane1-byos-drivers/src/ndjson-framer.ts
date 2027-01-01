@@ -11,7 +11,7 @@ export const DEFAULT_MAX_LINE_BYTES = 512 * 1024; // 512 KiB
 export class NdjsonLineFramer {
   private readonly driverId: ByosDriverId;
   private readonly maxLineBytes: number;
-  private readonly decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+  private decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
   private buffer = '';
   private bufferedBytes = 0;
   private lastCodeUnit = 0;
@@ -41,7 +41,7 @@ export class NdjsonLineFramer {
         this.lastCodeUnit >= 0xD800 && this.lastCodeUnit <= 0xDBFF;
       const bytes = this.bufferedBytes + Buffer.byteLength(segment) - (joinsSurrogates ? 2 : 0);
       if (bytes - Number(endsWithCr) > this.maxLineBytes) {
-        this.clearBuffer();
+        this.resetAfterError();
         this.throwLineLimit();
       }
       const raw = this.buffer + segment;
@@ -72,7 +72,7 @@ export class NdjsonLineFramer {
     try {
       return this.decoder.decode(chunk, { stream: chunk !== undefined });
     } catch {
-      this.clearBuffer();
+      this.resetAfterError();
       throw new ByosDriverError(
         'ERR_PROTOCOL_MALFORMED_JSON',
         `Invalid UTF-8 from "${this.driverId}" CLI`,
@@ -85,6 +85,11 @@ export class NdjsonLineFramer {
     this.buffer = '';
     this.bufferedBytes = 0;
     this.lastCodeUnit = 0;
+  }
+
+  private resetAfterError(): void {
+    this.clearBuffer();
+    this.decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
   }
 
   private throwLineLimit(): never {
