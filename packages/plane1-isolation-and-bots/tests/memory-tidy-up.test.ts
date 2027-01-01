@@ -350,6 +350,63 @@ describe('secret-redactor (Zero-FN + D-01 Zero-FP)', () => {
     expect(redactSecrets(safeChineseDocs).redactedText).toBe(safeChineseDocs);
   });
 
+  it.each([
+    ['backtick', '`password=', ['mySecret', 'AlphaPass'].join(''), '请保管`'],
+    ['bold', '**token=', ['abcdef', 'GhijkLmnop'].join(''), '请勿外泄**'],
+    ['italic', '*api_key=', ['alphabetic', 'examplekey'].join(''), '请保管*'],
+    ['Chinese full stop', 'secret=', ['superSecret', 'Value'].join(''), '中文说明。'],
+    ['English full stop', 'secret=', ['superSecret', 'Value'].join(''), '中文说明.'],
+    ['full-width parentheses', 'token=', ['myToken', 'AlphaValue'].join(''), '请保管（临时）'],
+    ['ASCII parentheses', '(password=', ['mySecret', 'AlphaPass'].join(''), '请保管(临时))'],
+    ['newline', 'secret=', ['mySecret', 'AlphaValue'].join(''), '请保管\n下一行'],
+    ['digits and underscores', '**TOKEN=', ['Mixed_2026', '_Sample'].join(''), '请保管**'],
+    ['nested Markdown', `${'背景说明。\n'.repeat(800)}> **\`password=`, ['mySecret', 'AlphaPass'].join(''), '请保管`**.'],
+  ])('preserves the Hanzi suffix and delimiters after a credential (%s)', (_label, prefix, credential, suffix) => {
+    const input = `${prefix}${credential}${suffix}`;
+    const result = redactSecrets(input);
+    expect(result.redactedText).toBe(`${prefix}[REDACTED:CREDENTIAL_ASSIGNMENT]${suffix}`);
+    expect(result.matches).toEqual([
+      {
+        ruleId: 'CREDENTIAL_ASSIGNMENT',
+        count: 1,
+        positions: [{ start: prefix.length, end: prefix.length + credential.length }],
+      },
+    ]);
+    expect(scanSecrets(result.redactedText).total).toBe(0);
+  });
+
+  it.each([
+    '`password=请填写密码`',
+    '**token=示例值**',
+    '*secret=仅用于演示请参考说明*',
+    'password=placeholder请替换.',
+    '**password=OAuth2.0协议说明**',
+    '`api_key=process.env.APP_KEY请配置`',
+    'token=production环境说明。',
+    'password=（see README）',
+    'token: "See the guide for rotation policy"',
+  ])('preserves benign credential documentation (%s)', (input) => {
+    expect(scanSecrets(input).total).toBe(0);
+    expect(redactSecrets(input).redactedText).toBe(input);
+  });
+
+  it('rejects a 50,000-character Hanzi boundary near miss within 5 ms', () => {
+    const prefix = 'token=placeholder';
+    const hanzi = '文'.repeat(24_000);
+    const input = `${prefix}${hanzi}${'*'.repeat(50_000 - prefix.length - hanzi.length - 1)}尾`;
+    expect(input).toHaveLength(50_000);
+    redactSecrets(`${prefix}文**尾`);
+
+    const start = performance.now();
+    const result = redactSecrets(input);
+    const elapsedMs = performance.now() - start;
+    console.info(`50k Hanzi boundary ReDoS: ${elapsedMs.toFixed(3)} ms`);
+
+    expect(elapsedMs).toBeLessThan(5);
+    expect(result.changed).toBe(false);
+    expect(result.totalRedactions).toBe(0);
+  });
+
   it('closes item:174 edge #2: catches strong credentials immediately followed by parenthetical annotations while keeping parenthetical placeholders and function calls 0-FP', () => {
     const dbPass = ['MyDbPass', '2026'].join('');
     const prodKey = ['myProdKey', '1234'].join('');

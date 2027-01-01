@@ -69,7 +69,7 @@ const CRED_ASSIGN_RE = new RegExp(
   `(?<![A-Za-z0-9])([A-Za-z0-9]+(?:_[A-Za-z0-9]+)*_(?:token|secret|password|passwd|api_key|secret_key|access_key|private_key)|aws[_-]?secret[_-]?access[_-]?key|secret[_-]?access[_-]?key|api[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|secret[_-]?key|client[_-]?secret|private[_-]?key|password|passwd|token|secret)(['"]?\\s*[:=]\\s*)(?:"((?:\\\\[\\s\\S]|[^"\\\\\\r\\n])+)"|'((?:\\\\[\\s\\S]|[^'\\\\\\r\\n])+)'|【([^】\\r\\n]+)】|「([^」\\r\\n]+)」|（([^）\\r\\n]+)）|《([^》\\r\\n]+)》|(\\[REDACTED:[A-Z0-9_]+\\](?=$|[\\s'",;{}()&#${CJK_PUNCT_CHARS}\\u4e00-\\u9fff])|[^\\s'",;{}()${CJK_PUNCT_CHARS}]{8,}))`,
   'gi',
 );
-const TRAILING_PURE_HANZI_RE = /^([^\u4e00-\u9fff]{8,})([\u4e00-\u9fff]+)$/;
+const TRAILING_HANZI_RE = /^([^\u4e00-\u9fff]{8,})([\u4e00-\u9fff]+)([.`*]*)$/;
 const BARE_CRED_KEY_RE = /^(?:token|secret)$/i;
 const BENIGN_CRED_VALUE_RE =
   /^(?:true|false|null|none|undefined|empty|disabled|enabled|optional|required|example|placeholder|redacted)$/i;
@@ -226,7 +226,7 @@ function isBenignTechPath(seg: string): boolean {
   return true;
 }
 
-function hasStrongAsciiSecretSegment(val: string, keyName: string, isQuoted: boolean): boolean {
+function hasStrongAsciiSecretSegment(val: string, keyName: string, isQuoted: boolean, hasTrailingHanzi = false): boolean {
   const normalized = normalizeFullWidthAlnum(val);
   const segments = normalized.split(CJK_SEG_SPLIT_RE);
   for (const seg of segments) {
@@ -256,8 +256,9 @@ function hasStrongAsciiSecretSegment(val: string, keyName: string, isQuoted: boo
     const classes = Number(hasLower) + Number(hasUpper) + Number(digits > 0) + Number(hasSymbol);
     if (classes >= 3) return true;
     if (digits >= 2 && (hasLower || hasUpper) && shannonEntropy(seg) >= 2.8) return true;
-    if (isQuoted && !BARE_CRED_KEY_RE.test(keyName) && seg.length >= 10 && hasLower && hasUpper && /^[A-Za-z]+$/.test(seg)) {
-      return true;
+    const isBareKey = BARE_CRED_KEY_RE.test(keyName);
+    if ((hasTrailingHanzi || (isQuoted && !isBareKey)) && /^[A-Za-z]+$/.test(seg)) {
+      if ((hasTrailingHanzi && !isBareKey) || (seg.length >= 10 && hasLower && hasUpper)) return true;
     }
     if (isQuoted && (hasLower || hasUpper) && hasSymbol && shannonEntropy(seg) >= 3.5) return true;
   }
@@ -572,21 +573,20 @@ export function redactSecrets(input: string): SecretRedactionResult {
                     ? ['《', '》']
                     : ['', ''];
       const isCjkBracket = b1Val !== undefined || b2Val !== undefined || b3Val !== undefined || b4Val !== undefined;
-      let val = rawVal;
-      let trailingHanzi = '';
-      if (openWrap === '') {
-        const trailingMatch = TRAILING_PURE_HANZI_RE.exec(rawVal);
-        if (trailingMatch) {
-          val = trailingMatch[1]!;
-          trailingHanzi = trailingMatch[2]!;
-        }
-      }
+      const trailingMatch = openWrap === '' ? TRAILING_HANZI_RE.exec(rawVal) : null;
+      const val = trailingMatch?.[1] ?? rawVal;
+      const hanzi = trailingMatch?.[2] ?? '';
+      const suffixPunctuation = trailingMatch?.[3] ?? '';
       const valStart = off + keyName.length + sep.length + openWrap.length;
-      if (!shouldRedactCredentialAssignment(keyName, val, openWrap !== '', isCjkBracket, source, off, valStart + val.length)) {
-        return full;
-      }
+      // Keep mixed-language documentation exemptions while recognizing alpha-only credentials before Hanzi.
+      const isBareAlphaWithHanzi = hanzi !== '' && BARE_CRED_KEY_RE.test(keyName) && /^[A-Za-z]+$/.test(val);
+      const shouldRedact =
+        suffixPunctuation !== '' || isBareAlphaWithHanzi
+          ? hasStrongAsciiSecretSegment(rawVal, keyName, false, true)
+          : shouldRedactCredentialAssignment(keyName, val, openWrap !== '', isCjkBracket, source, off, valStart + val.length);
+      if (!shouldRedact) return full;
       hit('CREDENTIAL_ASSIGNMENT', valStart, valStart + val.length);
-      return `${keyName}${sep}${openWrap}[REDACTED:CREDENTIAL_ASSIGNMENT]${closeWrap}${trailingHanzi}`;
+      return `${keyName}${sep}${openWrap}[REDACTED:CREDENTIAL_ASSIGNMENT]${closeWrap}${hanzi}${suffixPunctuation}`;
     },
   );
   const publicPemRanges = findPublicPemRanges(text);
