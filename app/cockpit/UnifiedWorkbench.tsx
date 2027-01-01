@@ -615,11 +615,12 @@ export function UnifiedWorkbench({
   const makeWb30OperationId = (prefix: string) =>
     `${prefix}_${globalThis.crypto.randomUUID().replace(/-/g, '').slice(0, 20)}`;
   const prefetchedModelsRef = useRef<{ adapter: HttpCockpitAdapter; keys: Set<string> }>({ adapter, keys: new Set() });
-  const prefetchedRunsRef = useRef<{ adapter: HttpCockpitAdapter; ids: Set<string> }>({ adapter, ids: new Set() });
+  const prefetchedRunsRef = useRef<{ adapter: HttpCockpitAdapter; keys: Set<string>; failed: Set<string> }>({ adapter, keys: new Set(), failed: new Set() });
   const prefetchedDecisionSourcesRef = useRef<{ adapter: HttpCockpitAdapter; keys: Set<string> }>({ adapter, keys: new Set() });
   if (prefetchedModelsRef.current.adapter !== adapter) prefetchedModelsRef.current = { adapter, keys: new Set() };
-  if (prefetchedRunsRef.current.adapter !== adapter) prefetchedRunsRef.current = { adapter, ids: new Set() };
+  if (prefetchedRunsRef.current.adapter !== adapter) prefetchedRunsRef.current = { adapter, keys: new Set(), failed: new Set() };
   if (prefetchedDecisionSourcesRef.current.adapter !== adapter) prefetchedDecisionSourcesRef.current = { adapter, keys: new Set() };
+  const [inFlightRunFetches, setInFlightRunFetches] = useState(0);
   const activeChannelMeta = threadId ? latestChannelByConv[threadId] : undefined;
   const latestThreadRunId = threadId ? latestRunIdByConv[threadId] : undefined;
   const latestThreadRun = latestThreadRunId ? wb30Runs[latestThreadRunId] : undefined;
@@ -660,21 +661,24 @@ export function UnifiedWorkbench({
   ].filter((id): id is string => Boolean(id?.trim())))).sort();
   const trackedRunIdsSig = trackedRunIds.join('|');
   useEffect(() => {
-    const missing = trackedRunIds.filter((id) => !wb30Runs[id] && !prefetchedRunsRef.current.ids.has(id));
+    const missing = trackedRunIds.filter((id) => !wb30Runs[id] && !prefetchedRunsRef.current.keys.has(`${id}:${revision}`));
     if (missing.length === 0) return;
-    for (const id of missing) prefetchedRunsRef.current.ids.add(id);
-    let live = true;
-    const settledIds = new Set<string>();
+    for (const id of missing) { prefetchedRunsRef.current.keys.add(`${id}:${revision}`); prefetchedRunsRef.current.failed.delete(`${id}:${revision}`); }
+    let cancelled = false;
+    const appliedIds = new Set<string>(), trackLoading = isDesktop;
+    if (trackLoading) setInFlightRunFetches((n) => n + 1);
     void Promise.all(missing.map(async (runId) => {
       try { const res = await adapter.wb30.getRun(runId); return res.ok ? ([runId, res.data] as const) : null; }
-      catch { return null; } finally { settledIds.add(runId); }
+      catch { return null; }
     })).then((results) => {
-      if (!live) return;
+      if (cancelled) return;
       const updates = results.filter((e) => e !== null);
+      for (const [runId] of updates) appliedIds.add(runId);
+      for (const id of missing) if (!appliedIds.has(id)) { prefetchedRunsRef.current.keys.delete(`${id}:${revision}`); prefetchedRunsRef.current.failed.add(`${id}:${revision}`); }
       if (updates.length > 0) setWb30Runs((prev) => ({ ...prev, ...Object.fromEntries(updates) }));
-    });
-    return () => { live = false; for (const id of missing) if (!settledIds.has(id)) prefetchedRunsRef.current.ids.delete(id); };
-  }, [adapter, trackedRunIdsSig]);
+    }).finally(() => { if (trackLoading) setInFlightRunFetches((n) => Math.max(0, n - 1)); });
+    return () => { cancelled = true; for (const id of missing) if (!appliedIds.has(id)) prefetchedRunsRef.current.keys.delete(`${id}:${revision}`); };
+  }, [adapter, trackedRunIdsSig, revision]);
   const activeRunIdsToPoll = isDesktop
     ? Object.values(wb30Runs).filter((r) => r.state === 'queued' || r.state === 'running' || r.state === 'waiting_input' || r.state === 'stopping').map((r) => r.runId).sort()
     : [];
@@ -732,17 +736,19 @@ export function UnifiedWorkbench({
     const toFetch = pendingDecisionPrefetchList.filter((item) => !prefetchedDecisionSourcesRef.current.keys.has(item.key));
     if (toFetch.length === 0) return;
     for (const item of toFetch) prefetchedDecisionSourcesRef.current.keys.add(item.key);
-    let live = true;
-    const settledKeys = new Set<string>();
+    let cancelled = false;
+    const appliedKeys = new Set<string>();
     void Promise.all(toFetch.map(async (item) => {
-      try { const res = await adapter.wb30.getDecisionSource(item.id); return res.ok ? ([item.id, res.data] as const) : null; }
-      catch { return null; } finally { settledKeys.add(item.key); }
+      try { const res = await adapter.wb30.getDecisionSource(item.id); return res.ok ? ({ item, data: res.data } as const) : null; }
+      catch { return null; }
     })).then((results) => {
-      if (!live) return;
+      if (cancelled) return;
       const updates = results.filter((e) => e !== null);
-      if (updates.length > 0) setWb30DecisionSources((prev) => ({ ...prev, ...Object.fromEntries(updates) }));
+      for (const entry of updates) appliedKeys.add(entry.item.key);
+      for (const item of toFetch) if (!appliedKeys.has(item.key)) prefetchedDecisionSourcesRef.current.keys.delete(item.key);
+      if (updates.length > 0) setWb30DecisionSources((prev) => ({ ...prev, ...Object.fromEntries(updates.map((u) => [u.item.id, u.data])) }));
     });
-    return () => { live = false; for (const item of toFetch) if (!settledKeys.has(item.key)) prefetchedDecisionSourcesRef.current.keys.delete(item.key); };
+    return () => { cancelled = true; for (const item of toFetch) if (!appliedKeys.has(item.key)) prefetchedDecisionSourcesRef.current.keys.delete(item.key); };
   }, [adapter, isDesktop, pendingDecisionPrefetchSig]);
   useEffect(() => {
     if (target && bots.some((b) => b.id === target)) return;
@@ -2550,17 +2556,31 @@ export function UnifiedWorkbench({
 
   function homeItem(ref: HomeReference) {
     if (ref.id.startsWith('active:')) {
-      const resolvedBotId = ref.botId || (ref.conversationId
+      const rawBotId = ref.botId || (ref.conversationId
         ? (threads.find((t) => t.conversationId === ref.conversationId)?.botId ?? wb30Conversations[ref.conversationId]?.botId)
         : undefined);
-      if (ref.conversationId && resolvedBotId) {
-        const runSpace = ref.runId ? wb30Runs[ref.runId]?.ref.space : undefined;
+      const canonicalBotId = rawBotId ? resolveCanonicalBotId(rawBotId) : undefined;
+      if (ref.conversationId && canonicalBotId) {
+        const targetSpace = (ref.runId ? wb30Runs[ref.runId]?.ref.space : undefined)
+          ?? wb30Conversations[ref.conversationId]?.space ?? threads.find((t) => t.conversationId === ref.conversationId)?.space;
         openConversationItem({
-          botId: resolvedBotId, conversationId: ref.conversationId,
-          ...(ref.projectId ? { projectId: ref.projectId } : {}), ...(runSpace ? { space: runSpace } : {}),
+          botId: canonicalBotId, conversationId: ref.conversationId,
+          ...(ref.projectId ? { projectId: ref.projectId } : {}), ...(targetSpace ? { space: targetSpace } : {}),
           ...(ref.messageId ? { messageId: ref.messageId } : {}),
         });
-      } else if (resolvedBotId && !startNew(resolvedBotId)) navigateProfile(resolvedBotId);
+      } else if (canonicalBotId) {
+        const task = runtimeProjection.activeTasks.find((t) => `active:${t.id}` === ref.id);
+        const botPendingDecs = task?.status === 'waiting_human'
+          ? homeDecisions.filter((d) => (d.state === 'pending' || d.state === 'needs_evidence') && resolveCanonicalBotId(d.botId) === canonicalBotId)
+          : [];
+        const pendingDec = botPendingDecs.find((d) => Boolean(decisionConversationMap[d.id])) ?? botPendingDecs.find((d) => Boolean(resolveDecision(d)));
+        const verifiedConvId = pendingDec ? decisionConversationMap[pendingDec.id] : undefined;
+        const verifiedSrc = pendingDec ? wb30DecisionSources[pendingDec.id] : undefined;
+        if (verifiedConvId) {
+          openConversationItem({ botId: canonicalBotId, conversationId: verifiedConvId, ...(verifiedSrc?.status === 'verified' ? { space: verifiedSrc.originalSource.space } : {}) });
+        } else if (pendingDec) openHomePanel(pendingDec);
+        else navigateProfile(canonicalBotId);
+      }
       return;
     }
     const activeDecision = homePanel && homePanel !== 'brief' ? homePanel : undefined;
@@ -2638,10 +2658,9 @@ export function UnifiedWorkbench({
   ];
   const decisionConversationMap: Record<string, string> = {};
   for (const [decisionId, source] of Object.entries(wb30DecisionSources)) {
-    if (source.status !== 'verified') continue;
-    const convId = source.originalSource.conversationId.trim();
     const expectedVersion = wb30HomeDecisionMap.get(decisionId)?.decisionVersion ?? state.decisions.find((d) => d.id === decisionId)?.version;
-    if (convId && (expectedVersion === undefined || source.decisionVersion === expectedVersion)) decisionConversationMap[decisionId] = convId;
+    const verified = verifiedDecisionOriginalSource(source, expectedVersion, currentProject);
+    if (verified) decisionConversationMap[decisionId] = verified.originalSource.conversationId;
   }
   const runtimeProjection = projectWorkbenchRuntime({
     state: { ...state, bots }, threads, wb30Home, wb30Runs, latestRunIdByConv, decisionConversationMap, resolveBotName: name,
@@ -2649,20 +2668,22 @@ export function UnifiedWorkbench({
   const projectedActiveTasks: readonly HomeWorkItem[] = runtimeProjection.activeTasks.map((task) => {
     const taskSpace: Wb30Space | undefined =
       (task.runId ? wb30Runs[task.runId]?.ref.space : undefined) ??
-      (task.conversationId ? wb30Conversations[task.conversationId]?.space ?? threads.find((t) => t.conversationId === task.conversationId)?.space : undefined) ??
-      (currentProject ? { kind: 'project', projectId: currentProject } : undefined);
-    const spaceName = taskSpace ? spaceLabelOf(taskSpace) : undefined;
-    const projectId = taskSpace?.kind === 'project' ? taskSpace.projectId : taskSpace?.kind === 'personal' ? undefined : currentProject;
+      (task.conversationId ? wb30Conversations[task.conversationId]?.space ?? threads.find((t) => t.conversationId === task.conversationId)?.space : undefined);
+    const spaceLabel = taskSpace ? spaceLabelOf(taskSpace) : undefined;
+    const projectId = taskSpace?.kind === 'project' ? taskSpace.projectId : undefined;
     const statusTone: NonNullable<HomeWorkItem['status']>['tone'] =
       task.status === 'running' ? 'positive' : task.status === 'waiting_input' || task.status === 'waiting_human' ? 'warm' : 'neutral';
     return {
       kind: 'run', id: `active:${task.id}`, title: task.title,
-      meta: [task.botName, spaceName].filter(Boolean).join(' · '),
+      botName: task.botName, ...(spaceLabel ? { spaceLabel } : {}),
       status: { label: task.statusLabel, tone: statusTone },
       ...(projectId ? { projectId } : {}), ...(task.botId ? { botId: task.botId } : {}),
       ...(task.conversationId ? { conversationId: task.conversationId } : {}), ...(task.runId ? { runId: task.runId } : {}),
     };
   });
+  const hasPendingRunSync = inFlightRunFetches > 0 || trackedRunIds.some((id) => !wb30Runs[id] && !prefetchedRunsRef.current.failed.has(`${id}:${revision}`));
+  const hasFailedTrackedRun = inFlightRunFetches === 0 && trackedRunIds.some((id) => !wb30Runs[id] && prefetchedRunsRef.current.failed.has(`${id}:${revision}`));
+  const activeTasksLoading = isDesktop && projectedActiveTasks.length === 0 && !failed && (!index || (!wb30Home && !wb30HomeError) || hasPendingRunSync);
 
   const contextScope: ConversationRef = {
     projectId: activeProjectId ?? null,
@@ -4317,7 +4338,14 @@ export function UnifiedWorkbench({
                       : !index || agendaLoad === 'loading'
                         ? { status: 'loading' }
                         : { status: 'ready', data: homeAgenda }}
-                  activeTasks={isDesktop ? homeProjection(projectedActiveTasks) : undefined}
+                  activeTasks={isDesktop
+                    ? failed
+                      ? { status: 'error', message: '工作区读取失败。' }
+                      : projectedActiveTasks.length === 0 && hasFailedTrackedRun
+                        ? { status: 'error', message: '后台任务状态同步失败，请重试。' }
+                        : { status: 'ready', data: projectedActiveTasks }
+                    : undefined}
+                  activeTasksLoading={isDesktop ? activeTasksLoading : undefined}
                   continuations={homeProjection(homeWork)} recent={homeProjection(homeWork)}
                   favorites={homeProjection([...homeWork.filter((entry) => stars.includes(entry.id)),
                     ...matches.filter((entry) => stars.includes(entry.key)).map((entry) => ({

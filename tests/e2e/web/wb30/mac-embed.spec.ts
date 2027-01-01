@@ -21,7 +21,8 @@ interface HarnessRenderConfig {
   readonly chromeVariant: 'desktop' | 'web';
   readonly executionChannel: 'byos_internal_self_use' | 'byok' | 'offline-stub';
   readonly fixturePreset?: 'default' | 'raw-ids-and-english-bots';
-  readonly runtimePreset?: 'default' | 'live-status-and-tasks' | 'empty-tasks';
+  readonly runtimePreset?: 'default' | 'live-status-and-tasks' | 'empty-tasks' | 'bot-only-tasks' | 'delayed-run-recovery' | 'midflight-cancel-run';
+  readonly unverifiedDecisionSource?: boolean;
   readonly simulateIp01Offline?: boolean;
   readonly modelExecutionChannelOverride?: 'byos_internal_self_use' | 'byok' | 'offline-stub' | null;
   readonly omitBotOverview?: boolean;
@@ -752,4 +753,102 @@ test('E-T2-01 (desktop honest empty tasks + web chrome zero regression)', async 
   await expect(page.getByTestId('home-active-tasks')).toHaveCount(0);
   await page.getByRole('navigation', { name: '主导航' }).getByRole('button', { name: '对话' }).click();
   await expect(page.locator('[data-run-indicator]')).toHaveCount(0);
+});
+
+test('E-T2-01 (R1->R2 bot-only tasks · G-P1-01 / #5114286119 / #5114286134): never fabricates currentProject or opens blank 新建对话', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await mountWorkbench(page, {
+    chromeVariant: 'desktop',
+    executionChannel: 'byos_internal_self_use',
+    runtimePreset: 'bot-only-tasks',
+    theme: 'light',
+  });
+
+  const tasksSection = page.getByTestId('home-active-tasks');
+  await expect(tasksSection).toBeVisible();
+  const cosTaskBtn = tasksSection.getByRole('button', { name: /幕僚长 正在执行/ });
+  const researcherTaskBtn = tasksSection.getByRole('button', { name: /研究员 等待确认/ });
+  await expect(cosTaskBtn).toBeVisible();
+  await expect(researcherTaskBtn).toBeVisible();
+
+  // #5114286134 / G-S2-05: bot-only tasks have unknown space -> must NOT fabricate OpcOrbit/BuyCN or trailing separator
+  const cosText = await cosTaskBtn.innerText();
+  const researcherText = await researcherTaskBtn.innerText();
+  expect(cosText).not.toContain('OpcOrbit');
+  expect(cosText).not.toContain('·');
+  expect(researcherText).not.toContain('OpcOrbit');
+  expect(researcherText).not.toContain('·');
+  expect(inspectUiCopy(await readVisibleSurfaceText(page), 'main_card')).toEqual({ ok: true, surface: 'main_card', violations: [] });
+
+  // Clicking running bot-only task (no conversationId) -> navigates to Bot Profile (NEVER blank 新建对话)
+  await cosTaskBtn.click();
+  await expect(page.getByRole('tab', { name: '概览' })).toHaveAttribute('aria-selected', 'true');
+  await expect(page.getByRole('heading', { name: '新建对话' })).toHaveCount(0);
+
+  // Return to H01 and click waiting_human bot-only task with verified decision source -> opens verified conversation (NEVER 新建对话)
+  await page.getByRole('navigation', { name: '主导航' }).getByRole('button', { name: '首页', exact: true }).click();
+  await expect(page.getByRole('heading', { name: '工作概览' })).toBeVisible();
+  await tasksSection.getByRole('button', { name: /研究员 等待确认/ }).click();
+  await expect(page.getByRole('heading', { name: '首批试用方案' })).toBeVisible();
+  await expect(page.getByRole('heading', { name: '新建对话' })).toHaveCount(0);
+
+  // With unverified decision source, clicking waiting_human bot-only task opens H02 decision drawer (NEVER 新建对话)
+  await mountWorkbench(page, {
+    chromeVariant: 'desktop',
+    executionChannel: 'byos_internal_self_use',
+    runtimePreset: 'bot-only-tasks',
+    unverifiedDecisionSource: true,
+    theme: 'light',
+  });
+  await page.getByTestId('home-active-tasks').getByRole('button', { name: /研究员 等待确认/ }).click();
+  await expect(page.getByRole('heading', { name: '查看并决定' })).toBeVisible();
+  await expect(page.getByRole('heading', { name: '新建对话' })).toHaveCount(0);
+});
+
+test('E-T2-01 (R1->R2 delayed/failed run recovery & mid-flight cancellation · #5114286125 / #5114286130 / #5114286137 / G-S2-03)', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await mountWorkbench(page, {
+    chromeVariant: 'desktop',
+    executionChannel: 'byos_internal_self_use',
+    runtimePreset: 'delayed-run-recovery',
+    theme: 'light',
+  });
+
+  // #5114286130: while initial getRun is delayed in-flight, H01 shows syncing status instead of flashing empty copy
+  const tasksSection = page.getByTestId('home-active-tasks');
+  await expect(tasksSection).toContainText('正在同步后台任务状态…');
+  await expect(tasksSection).not.toContainText('当前无后台运行中任务');
+  expect(inspectUiCopy(await readVisibleSurfaceText(page), 'main_card')).toEqual({ ok: true, surface: 'main_card', violations: [] });
+
+  // #5114286125: first getRun failure surfaces retryable error (never sticky-empty)
+  await expect(tasksSection).toContainText('后台任务状态同步失败，请重试。');
+  await expect(tasksSection).not.toContainText('当前无后台运行中任务');
+  await tasksSection.getByRole('button', { name: '重试' }).click();
+
+  // Retry bumps revision, recovers getRun & getDecisionSource -> H01 shows active task and sidebar lights up accurately
+  await expect(tasksSection.getByRole('button', { name: /首批试用方案/ })).toBeVisible();
+  await expect(tasksSection).toContainText('研究员 · OpcOrbit');
+  await expect(tasksSection).toContainText('运行中');
+
+  await page.getByRole('navigation', { name: '主导航' }).getByRole('button', { name: '对话' }).click();
+  const chatNav = page.getByRole('navigation', { name: '对话导航' });
+  await expect(chatNav.getByRole('button', { name: '首批试用方案', exact: true }).locator('[data-run-indicator="running"]')).toBeVisible();
+  await expect(chatNav.getByRole('button', { name: '定价复核讨论', exact: true }).locator('[data-run-indicator="needs_decision"]')).toBeVisible();
+  await expect(chatNav.getByRole('button', { name: '历史归档讨论', exact: true }).locator('[data-run-indicator="idle"]')).toBeVisible();
+
+  // #5114286137: mutating trackedRunIdsSig while getRun('run-trial-1') is mid-flight never discards & permanently skips run-trial-1
+  await mountWorkbench(page, {
+    chromeVariant: 'desktop',
+    executionChannel: 'byos_internal_self_use',
+    runtimePreset: 'midflight-cancel-run',
+    theme: 'light',
+  });
+  await expect(page.getByTestId('home-active-tasks')).toContainText('正在同步后台任务状态…');
+  await page.getByRole('navigation', { name: '主导航' }).getByRole('button', { name: '对话' }).click();
+  await chatNav.getByRole('button', { name: '定价复核讨论', exact: true }).click();
+  await expect(page.getByRole('heading', { name: '定价复核讨论' })).toBeVisible();
+  // Despite trackedRunIdsSig changing mid-flight, run-trial-1 is re-fetched and lights up 首批试用方案 + H01 task
+  await expect(chatNav.getByRole('button', { name: '首批试用方案', exact: true }).locator('[data-run-indicator="running"]')).toBeVisible();
+  await page.getByRole('navigation', { name: '主导航' }).getByRole('button', { name: '首页', exact: true }).click();
+  await expect(page.getByTestId('home-active-tasks').getByRole('button', { name: /首批试用方案/ })).toBeVisible();
 });

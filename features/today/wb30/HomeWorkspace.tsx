@@ -254,13 +254,14 @@ function WorkRows({ items, open, emptyMessage = '暂无记录。' }: {
     <ul className={styles.rows}>
       {items.map(item => {
         const Glyph = workIcons[item.kind];
+        const subtitle = item.meta ?? [item.botName, item.spaceLabel].filter(Boolean).join(' · ');
         return (
           <li className={styles.row} key={JSON.stringify([item.kind, item.id])}>
             <button className={styles.workLine} onClick={() => open(item)}>
               <span className={styles.workIcon} data-kind={item.kind}><Glyph aria-hidden="true" /></span>
               <span className={styles.workText}>
                 <span className={styles.workTitle}>{item.title}</span>
-                {item.meta && <span className={styles.rowMeta}>{item.meta}</span>}
+                {subtitle && <span className={styles.rowMeta}>{subtitle}</span>}
               </span>
               {item.status && <span className={styles.badge} data-tone={item.status.tone}>{item.status.label}</span>}
               <ChevronRight />
@@ -348,7 +349,11 @@ function Overview({ props }: { props: HomeWorkspaceProps }) {
               )}
             </div>
             <Resource value={activeTasks} retry={props.onRetry && (() => props.onRetry?.('activeTasks'))}>
-              {items => <WorkRows items={items} open={props.onOpenItem} emptyMessage="当前无后台运行中任务" />}
+              {items =>
+                items.length === 0 && props.activeTasksLoading
+                  ? <p className={styles.message} role="status">正在同步后台任务状态…</p>
+                  : <WorkRows items={items} open={props.onOpenItem} emptyMessage="当前无后台运行中任务" />
+              }
             </Resource>
           </section>
         </div>

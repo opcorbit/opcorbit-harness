@@ -104,7 +104,9 @@ function Row({
   const indicatorId = useId();
   const indicatorLabel = runIndicator ? runIndicatorLabels[runIndicator] : undefined;
   const rowAriaLabel =
-    runIndicator && !unavailable && !count && !unread ? [label, detail].filter(Boolean).join(' ') : undefined;
+    runIndicator && !unavailable && !count
+      ? [label, detail, unread ? '未读' : undefined].filter(Boolean).join(' ')
+      : undefined;
   return (
     <button type="button" className={primary ? styles.primary : styles.row}
       aria-label={rowAriaLabel}
@@ -124,7 +126,7 @@ function Row({
           )}
           {runIndicator && indicatorLabel && (
             <span id={indicatorId} className={styles.runIndicator} data-run-indicator={runIndicator}
-              aria-label={indicatorLabel} title={indicatorLabel}>
+              role="img" aria-label={indicatorLabel} title={indicatorLabel}>
               <span className={styles.srOnly}>{indicatorLabel}</span>
             </span>
           )}

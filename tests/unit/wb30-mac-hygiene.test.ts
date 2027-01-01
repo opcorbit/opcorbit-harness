@@ -669,6 +669,7 @@ describe('E-T2-01 (unit): sidebar run indicators, H01 dual-column active tasks, 
                     id: 'conv-run',
                     label: '首批试用方案',
                     runIndicator: 'running',
+                    unread: true,
                     scope: { projectId: 'wb30-opcorbit', botId: 'bot_researcher', conversationId: 'conv-run' },
                   },
                   {
@@ -701,10 +702,13 @@ describe('E-T2-01 (unit): sidebar run indicators, H01 dual-column active tasks, 
     expect(withIndicatorsHtml).toContain('data-run-indicator="running"');
     expect(withIndicatorsHtml).toContain('data-run-indicator="needs_decision"');
     expect(withIndicatorsHtml).toContain('data-run-indicator="idle"');
+    expect(withIndicatorsHtml).toContain('role="img"');
     expect(withIndicatorsHtml).toContain('aria-label="运行中"');
     expect(withIndicatorsHtml).toContain('aria-label="待决定"');
     expect(withIndicatorsHtml).toContain('aria-label="空闲"');
-    expect(withIndicatorsHtml).toContain('aria-label="首批试用方案"');
+    // S2-04: when unread + runIndicator coexist, button aria-label includes 未读 without duplicating 运行中 (announced once via aria-describedby)
+    expect(withIndicatorsHtml).toContain('aria-label="首批试用方案 未读"');
+    expect(withIndicatorsHtml).toContain('aria-label="定价复核讨论"');
     expect(withIndicatorsHtml).toContain('aria-describedby=');
 
     const webNoIndicatorsHtml = renderToStaticMarkup(
@@ -754,7 +758,7 @@ describe('E-T2-01 (unit): sidebar run indicators, H01 dual-column active tasks, 
         kind: 'run',
         id: 'active:bot:bot_engineer',
         title: '工程师 等待确认',
-        meta: '工程师 · OpcOrbit',
+        botName: '工程师',
         status: { label: '待决定', tone: 'warm' },
         botId: 'bot_engineer',
       },
@@ -776,9 +780,25 @@ describe('E-T2-01 (unit): sidebar run indicators, H01 dual-column active tasks, 
     expect(populatedText).toContain('2 项');
     expect(populatedText).toContain('首批试用方案');
     expect(populatedText).toContain('研究员 · OpcOrbit');
+    // #5114286134: omitting spaceLabel renders only botName without trailing separator
+    expect(populatedHtml).toContain('>工程师</span>');
+    expect(populatedText).not.toContain('工程师 ·');
     expect(populatedText).toContain('运行中');
     expect(populatedText).toContain('待决定');
     expect(populatedText).not.toContain('当前无后台运行中任务');
+
+    // #5114286130: activeTasksLoading=true shows neutral syncing status instead of flashing empty copy
+    const syncingHtml = renderToStaticMarkup(
+      createElement(HomeWorkspace, {
+        ...baseHomeProps,
+        activeTasks: { status: 'ready', data: [] },
+        activeTasksLoading: true,
+      }),
+    );
+    const syncingText = visibleText(syncingHtml);
+    expect(inspectUiCopy(syncingText, 'main_card')).toEqual({ ok: true, surface: 'main_card', violations: [] });
+    expect(syncingText).toContain('正在同步后台任务状态…');
+    expect(syncingText).not.toContain('当前无后台运行中任务');
 
     const emptyHtml = renderToStaticMarkup(
       createElement(HomeWorkspace, {
@@ -835,8 +855,15 @@ describe('E-T2-01 (unit): sidebar run indicators, H01 dual-column active tasks, 
   it('guards UnifiedWorkbench.tsx wiring of projectWorkbenchRuntime, verified decisionConversationMap, and desktop-only activeTasks/indicators', () => {
     const wbSource = fs.readFileSync(path.join(REPO_ROOT, 'app/cockpit/UnifiedWorkbench.tsx'), 'utf8');
     expect(wbSource).toMatch(/import\s*\{\s*projectWorkbenchRuntime\s*\}\s*from\s*['"]\.\/wb30\/runtime-projection['"]/);
-    expect(wbSource).toContain('if (source.status !== \'verified\') continue;');
+    expect(wbSource).toContain('verifiedDecisionOriginalSource(source, expectedVersion, currentProject)');
     expect(wbSource).toContain('isDesktop ? runtimeProjection.indicatorByConversationId : undefined');
-    expect(wbSource).toContain('activeTasks={isDesktop ? homeProjection(projectedActiveTasks) : undefined}');
+    expect(wbSource).toContain('activeTasksLoading={isDesktop ? activeTasksLoading : undefined}');
+    expect(wbSource).toContain('prefetchedRunsRef.current.keys.has(`${id}:${revision}`)');
+    expect(wbSource).toContain('const appliedIds = new Set<string>()');
+    expect(wbSource).toContain('const appliedKeys = new Set<string>()');
+    // G-P1-01 / #5114286119: active: task handler must never invoke startNew(...)
+    const activeBranch = /if\s*\(ref\.id\.startsWith\('active:'\)\)\s*\{[\s\S]*?return;\s*\}/.exec(wbSource)?.[0] ?? '';
+    expect(activeBranch.length).toBeGreaterThan(0);
+    expect(activeBranch).not.toContain('startNew(');
   });
 });
