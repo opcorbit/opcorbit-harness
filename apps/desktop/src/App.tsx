@@ -1,14 +1,17 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
+  Activity,
   FileCheck2,
   KeyRound,
   LogOut,
   Monitor,
   Moon,
+  Power,
   RefreshCw,
   ShieldAlert,
   ShieldCheck,
   Sun,
+  Trash2,
   Wifi,
   WifiOff,
   X,
@@ -39,6 +42,7 @@ import {
   ALLOWED_BACKEND_PRESETS,
   confirmHumanAction,
   createDesktopIpcFetchImpl,
+  desktopRuntimeHygiene,
   getDesktopSessionState,
   isTauriRuntime,
   normalizeSecurityError,
@@ -47,6 +51,9 @@ import {
   revokeDesktopSessionNative,
   validateBackendUrl,
   type NativeAuthSheetReceipt,
+  type RuntimeHygieneAction,
+  type RuntimeHygieneSnapshot,
+  type RuntimeLifecyclePhase,
   type SanitizedSessionView,
 } from './lib/tauriBridge';
 import {
@@ -68,6 +75,272 @@ import { F05CapabilitiesPanel } from './components/F05CapabilitiesPanel';
 import { InternalSelfUseBanner } from './components/InternalSelfUseBanner';
 
 const LOCAL_PLANE1_FETCH_TIMEOUT_MS = 5000;
+export const MANAGED_RUNTIME_WAKE_GRACE_MS = 15_000;
+
+/**
+ * W4 PR-a (`P1-03`): For `tauri_ipc_zero_credential` paths, include the 15s managed cold-wake
+ * grace window (5000 + 15000 = 20000ms) so JS AbortController timers do not prematurely cancel
+ * a 5–15s cold wake before Rust completes startup + health verification.
+ */
+export function resolveLocalPlane1FetchTimeoutMs(
+  transportMode: string | null | undefined,
+): number {
+  return transportMode === 'tauri_ipc_zero_credential'
+    ? LOCAL_PLANE1_FETCH_TIMEOUT_MS + MANAGED_RUNTIME_WAKE_GRACE_MS
+    : LOCAL_PLANE1_FETCH_TIMEOUT_MS;
+}
+
+/**
+ * W4 PR-a (`P2-01`): Keeps `<Plane1ThinHostApp>` mount key stable across managed hibernation
+ * wakes onto new ephemeral loopback ports within the same authenticated session generation.
+ */
+export function computePlane1HostMountKey(
+  session: Pick<
+    SanitizedSessionView,
+    'transport_mode' | 'api_base_url' | 'session_generation'
+  >,
+  retryNonce: number,
+): string {
+  if (session.transport_mode === 'tauri_ipc_zero_credential') {
+    return `ipc-gen-${session.session_generation}:${retryNonce}`;
+  }
+  return `${session.api_base_url ?? 'ipc'}:${retryNonce}`;
+}
+
+/**
+ * W4 PR-a (`P2-01`): Refreshes display metadata (`api_base_url`, `runtime_pid`, `execution_mode`)
+ * after a managed wake without altering `session_generation` or forcing adapter reconstruction.
+ */
+export function mergeRefreshedSessionMetadata(
+  prev: SanitizedSessionView | null,
+  refreshed: SanitizedSessionView | null,
+): SanitizedSessionView | null {
+  if (!refreshed || !refreshed.authenticated || refreshed.locked) {
+    return prev;
+  }
+  if (!prev) {
+    return refreshed;
+  }
+  if (
+    prev.transport_mode === 'tauri_ipc_zero_credential' &&
+    prev.session_generation === refreshed.session_generation
+  ) {
+    return {
+      ...prev,
+      runtime_connected: refreshed.runtime_connected,
+      api_base_url: refreshed.api_base_url,
+      browser_target_url: refreshed.browser_target_url,
+      runtime_pid: refreshed.runtime_pid,
+      execution_mode: refreshed.execution_mode,
+    };
+  }
+  return refreshed;
+}
+
+export function formatMemoryBytesCompact(bytes: number | null | undefined): string {
+  if (typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes < 0) {
+    return '--';
+  }
+  if (bytes >= 1024 * 1024 * 1024) {
+    return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  }
+  if (bytes >= 1024 * 1024) {
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  }
+  if (bytes >= 1024) {
+    return `${Math.round(bytes / 1024)} KB`;
+  }
+  return `${bytes} B`;
+}
+
+function formatLifecyclePhaseLabel(phase: RuntimeLifecyclePhase | undefined): string {
+  switch (phase) {
+    case 'running_managed':
+      return '运行中（受管）';
+    case 'running_external':
+      return '运行中（外部）';
+    case 'hibernating':
+      return '休眠回收中';
+    case 'hibernated':
+      return '已休眠';
+    case 'waking':
+      return '唤醒中';
+    case 'locked':
+      return '已锁定';
+    case 'stopped':
+      return '已停止';
+    default:
+      return '体检就绪';
+  }
+}
+
+export function DesktopRuntimeHygienePopover({
+  snapshot,
+  loading,
+  error,
+  onRunAction,
+  onClose,
+}: {
+  snapshot: RuntimeHygieneSnapshot | null;
+  loading: boolean;
+  error: string | null;
+  onRunAction: (action: RuntimeHygieneAction) => void;
+  onClose: () => void;
+}) {
+  const phase = snapshot?.lifecycle_phase;
+  const isHibernated = phase === 'hibernated' || phase === 'stopped';
+  return (
+    <div
+      className="tile"
+      role="dialog"
+      aria-label="桌面运行时体检与缓存卫生面板"
+      data-testid="desktop-hygiene-popover"
+      style={{
+        position: 'absolute',
+        top: 46,
+        right: 12,
+        zIndex: 45,
+        width: 396,
+        maxWidth: 'calc(100% - 24px)',
+        boxShadow: '0 14px 36px rgba(15, 23, 42, 0.2)',
+      }}
+    >
+      <div className="between" style={{ marginBottom: 8 }}>
+        <div className="h" style={{ gap: 6 }}>
+          <Activity size={14} aria-hidden="true" />
+          <strong>运行时体检与缓存卫生</strong>
+        </div>
+        <button
+          type="button"
+          className="btn ghost"
+          style={{ padding: '2px 6px' }}
+          aria-label="关闭运行时体检面板"
+          onClick={onClose}
+          data-testid="desktop-hygiene-close-btn"
+        >
+          <X size={13} aria-hidden="true" />
+        </button>
+      </div>
+
+      {error && (
+        <div
+          className="notice warn"
+          style={{ padding: '6px 10px', marginBottom: 8, fontSize: 12 }}
+          data-testid="desktop-hygiene-error"
+        >
+          {error}
+        </div>
+      )}
+
+      <div className="stack" style={{ gap: 7, fontSize: 12 }}>
+        <div className="between">
+          <span style={{ color: 'var(--sub)' }}>生命周期状态</span>
+          <span
+            className={`chip ${phase === 'hibernated' ? 'tone-warn' : phase === 'locked' ? 'tone-bad' : 'tone-good'}`}
+            data-testid="desktop-hygiene-phase-chip"
+          >
+            {formatLifecyclePhaseLabel(phase)}
+          </span>
+        </div>
+        <div className="between">
+          <span style={{ color: 'var(--sub)' }}>非聚焦一击直达（acceptFirstMouse）</span>
+          <span className="mono" style={{ color: 'var(--fg)', whiteSpace: 'nowrap' }}>
+            {snapshot ? (snapshot.accept_first_mouse_enabled ? '已开启' : '未开启') : '--'}
+          </span>
+        </div>
+        <div className="between">
+          <span style={{ color: 'var(--sub)' }}>空闲休眠（30m） / 唤醒</span>
+          <span className="mono" style={{ color: 'var(--fg)', whiteSpace: 'nowrap' }}>
+            {snapshot
+              ? `${snapshot.idle_elapsed_secs}s / ${snapshot.idle_timeout_secs}s · 休眠 ${snapshot.hibernation_count} / 唤醒 ${snapshot.wake_count}`
+              : '--'}
+          </span>
+        </div>
+        <div className="between">
+          <span style={{ color: 'var(--sub)' }}>在途流量（REST / SSE / 人工确认）</span>
+          <span className="mono" style={{ color: 'var(--fg)', whiteSpace: 'nowrap' }}>
+            {snapshot
+              ? `${snapshot.active_fetch_count} / ${snapshot.active_sse_count} / ${snapshot.in_flight_human_confirms}`
+              : '--'}
+          </span>
+        </div>
+        <div className="between">
+          <span style={{ color: 'var(--sub)' }}>宿主内存（RSS / 物理占用）</span>
+          <span className="mono" style={{ color: 'var(--fg)', whiteSpace: 'nowrap' }}>
+            {snapshot
+              ? `${formatMemoryBytesCompact(snapshot.host_rss_bytes)} / ${formatMemoryBytesCompact(snapshot.host_phys_footprint_bytes)}`
+              : '--'}
+          </span>
+        </div>
+        <div className="between">
+          <span style={{ color: 'var(--sub)' }}>受管运行时内存（RSS）</span>
+          <span className="mono" style={{ color: 'var(--fg)', whiteSpace: 'nowrap' }}>
+            {snapshot?.managed_runtime_pid
+              ? `${formatMemoryBytesCompact(snapshot.managed_rss_bytes)} (PID ${snapshot.managed_runtime_pid})`
+              : snapshot?.runtime_ownership === 'external'
+                ? '外部运行时（不休眠）'
+                : '--'}
+          </span>
+        </div>
+        <div className="between">
+          <span style={{ color: 'var(--sub)' }}>受控缓存（app_cache/opcorbit-cache）</span>
+          <span className="mono" style={{ color: 'var(--fg)', whiteSpace: 'nowrap' }}>
+            {snapshot
+              ? `${formatMemoryBytesCompact(snapshot.cache_bytes)} · ${snapshot.cache_files} 文件`
+              : '--'}
+          </span>
+        </div>
+        {snapshot?.last_cleanup && (
+          <div
+            className="notice soft"
+            style={{ padding: '6px 9px', fontSize: 11.5 }}
+            data-testid="desktop-hygiene-cleanup-summary"
+          >
+            上次清理：删除 {snapshot.last_cleanup.deleted_files} 文件（
+            {formatMemoryBytesCompact(snapshot.last_cleanup.deleted_bytes)}），跳过符号链接{' '}
+            {snapshot.last_cleanup.skipped_symlinks}，保留受保护项{' '}
+            {snapshot.last_cleanup.skipped_protected}。
+          </div>
+        )}
+      </div>
+
+      <div className="rule" />
+
+      <div className="h wrap" style={{ gap: 6, justifyContent: 'flex-end' }}>
+        <button
+          type="button"
+          className="btn"
+          disabled={loading}
+          onClick={() => onRunAction({ action: 'inspect' })}
+          data-testid="desktop-hygiene-inspect-btn"
+        >
+          <RefreshCw size={12} aria-hidden="true" />
+          <span>刷新体检</span>
+        </button>
+        <button
+          type="button"
+          className="btn"
+          disabled={loading}
+          onClick={() => onRunAction({ action: 'run_cache_cleanup' })}
+          data-testid="desktop-hygiene-cleanup-btn"
+        >
+          <Trash2 size={12} aria-hidden="true" />
+          <span>清理缓存</span>
+        </button>
+        <button
+          type="button"
+          className={`btn${isHibernated ? ' primary' : ''}`}
+          disabled={loading}
+          onClick={() => onRunAction({ action: 'wake_managed_runtime' })}
+          data-testid="desktop-hygiene-wake-btn"
+        >
+          <Power size={12} aria-hidden="true" />
+          <span>{isHibernated ? '唤醒运行时' : '校验唤醒'}</span>
+        </button>
+      </div>
+    </div>
+  );
+}
 
 function isValidExecutionMode(value: unknown): value is ExecutionMode {
   return (
@@ -193,11 +466,13 @@ async function readLocalPlane1ExecutionMode(
   const headers: Record<string, string> = {
     Accept: 'application/json',
   };
+  const localTimeoutMs = resolveLocalPlane1FetchTimeoutMs(session.transport_mode);
   let probeRes = await fetchLocalPlane1JsonWithTimeout(
     `${basePrefix}/api/plane1/execution-mode`,
     { method: 'GET', headers },
     parentSignal,
     fetchImpl,
+    localTimeoutMs,
   );
   if (!probeRes.ok && probeRes.status === 404) {
     probeRes = await fetchLocalPlane1JsonWithTimeout(
@@ -205,6 +480,7 @@ async function readLocalPlane1ExecutionMode(
       { method: 'GET', headers },
       parentSignal,
       fetchImpl,
+      localTimeoutMs,
     );
   }
   if (!probeRes.ok) {
@@ -314,13 +590,58 @@ export function App() {
       tauriNativeMode ||
       plane1Session?.transport_mode === 'tauri_ipc_zero_credential'
     ) {
-      // P1-03: Enforce 5000ms end-to-end deadline through Rust desktop_api_fetch!
+      // P1-03: Keep Rust hot-path timeout_ms <= 5000ms while giving JS a 15s cold-wake grace window!
       return createDesktopIpcFetchImpl({
         defaultTimeoutMs: LOCAL_PLANE1_FETCH_TIMEOUT_MS,
+        wakeGraceMs: MANAGED_RUNTIME_WAKE_GRACE_MS,
       });
     }
     return globalThis.fetch.bind(globalThis);
   }, [tauriNativeMode, plane1Session?.transport_mode]);
+
+  // W4 PR-a: Runtime Hygiene & Diagnostics Popover state (strictly unmounted when unauthenticated)
+  const [hygienePopoverOpen, setHygienePopoverOpen] = useState<boolean>(false);
+  const [hygieneSnapshot, setHygieneSnapshot] =
+    useState<RuntimeHygieneSnapshot | null>(null);
+  const [hygieneLoading, setHygieneLoading] = useState<boolean>(false);
+  const [hygieneError, setHygieneError] = useState<string | null>(null);
+  const isRuntimeSessionAuthenticated = Boolean(
+    plane1Session && plane1Session.authenticated && !plane1Session.locked,
+  );
+
+  useEffect(() => {
+    if (!isRuntimeSessionAuthenticated) {
+      setHygienePopoverOpen(false);
+      setHygieneSnapshot(null);
+      setHygieneError(null);
+    }
+  }, [isRuntimeSessionAuthenticated]);
+
+  const handleRunHygieneAction = useCallback(
+    async (action: RuntimeHygieneAction) => {
+      if (!isRuntimeSessionAuthenticated) {
+        return;
+      }
+      setHygieneLoading(true);
+      setHygieneError(null);
+      try {
+        const snap = await desktopRuntimeHygiene(action);
+        setHygieneSnapshot(snap);
+        // P2-01: Update topbar display metadata after wake WITHOUT remounting or rebuilding adapter!
+        if (snap.refreshed_session_view) {
+          setPlane1Session((prev) =>
+            mergeRefreshedSessionMetadata(prev, snap.refreshed_session_view),
+          );
+        }
+      } catch (err) {
+        const normalized = normalizeSecurityError(err);
+        setHygieneError(`${normalized.code}: ${normalized.message}`);
+      } finally {
+        setHygieneLoading(false);
+      }
+    },
+    [isRuntimeSessionAuthenticated],
+  );
 
   // Wave 0 Governance, BYOS Mode, Theme & F04/F05/C01 Session Guards
   const [executionMode, setExecutionMode] = useState<ExecutionMode>(
@@ -1556,6 +1877,7 @@ export function App() {
           },
           abortCtrl.signal,
           plane1FetchImpl,
+          resolveLocalPlane1FetchTimeoutMs(plane1Session.transport_mode),
         );
         if (!isSwitchStillCurrent()) return;
 
@@ -1707,31 +2029,56 @@ export function App() {
     [],
   );
 
+  // P2-01: Derive stable host mount key & adapter identity independent of ephemeral loopback port
+  // rotations on same-generation IPC wakes, so refreshing `plane1Session` display metadata NEVER
+  // unmounts `<Plane1ThinHostApp>` or recreates `plane1Adapter`!
+  const plane1HostMountKey =
+    plane1Session && plane1Session.authenticated && !plane1Session.locked
+      ? computePlane1HostMountKey(plane1Session, plane1RetryNonce)
+      : null;
+  const stableApiBaseUrl =
+    plane1Session?.transport_mode === 'tauri_ipc_zero_credential'
+      ? ''
+      : (plane1Session?.api_base_url ?? '');
+  const stableBootstrapSeedRef = useRef<{
+    mountKey: string;
+    executionMode: ExecutionMode;
+    browserTargetUrl: string;
+  } | null>(null);
+  if (plane1HostMountKey && plane1Session) {
+    if (stableBootstrapSeedRef.current?.mountKey !== plane1HostMountKey) {
+      const initialMode: ExecutionMode =
+        plane1Session.execution_mode === 'byok' ||
+        plane1Session.execution_mode === 'n1x_vllm'
+          ? plane1Session.execution_mode
+          : 'byos_internal_self_use';
+      stableBootstrapSeedRef.current = {
+        mountKey: plane1HostMountKey,
+        executionMode: initialMode,
+        browserTargetUrl: plane1Session.browser_target_url ?? '',
+      };
+    }
+  } else {
+    stableBootstrapSeedRef.current = null;
+  }
+
   const bootstrapConfig = useMemo<Plane1HostBootstrapConfig | null>(() => {
     // P0-01 Hard Gate: strictly require authenticated === true && !locked!
-    if (!plane1Session || !plane1Session.authenticated || plane1Session.locked) {
+    if (!plane1HostMountKey || !stableBootstrapSeedRef.current) {
       return null;
     }
-    const initialMode: ExecutionMode =
-      plane1Session.execution_mode === 'byok' ||
-      plane1Session.execution_mode === 'n1x_vllm'
-        ? plane1Session.execution_mode
-        : 'byos_internal_self_use';
     return {
-      apiBaseUrl:
-        plane1Session.transport_mode === 'tauri_ipc_zero_credential'
-          ? ''
-          : (plane1Session.api_base_url ?? ''),
-      executionMode: initialMode,
+      apiBaseUrl: stableApiBaseUrl,
+      executionMode: stableBootstrapSeedRef.current.executionMode,
       initialBotId: null,
       initialWorktreeId: null,
       initialBrowserSessionId: 'cockpit-browser-main',
-      initialBrowserTargetUrl: plane1Session.browser_target_url ?? '',
+      initialBrowserTargetUrl: stableBootstrapSeedRef.current.browserTargetUrl,
     };
-  }, [plane1Session]);
+  }, [plane1HostMountKey, stableApiBaseUrl]);
 
   const plane1Adapter = useMemo<HttpCockpitAdapter | null>(() => {
-    if (!bootstrapConfig || !plane1Session) return null;
+    if (!bootstrapConfig) return null;
     return new HttpCockpitAdapter({
       baseUrl: bootstrapConfig.apiBaseUrl,
       // C3 zero-credential guarantee: WebView JS holds ZERO session_token; Rust IPC injects credentials.
@@ -1744,7 +2091,7 @@ export function App() {
       browserSessionId: bootstrapConfig.initialBrowserSessionId,
       defaultBrowserTargetUrl: bootstrapConfig.initialBrowserTargetUrl,
     });
-  }, [bootstrapConfig, plane1Session, plane1FetchImpl, requestHumanConfirmToken]);
+  }, [bootstrapConfig, plane1FetchImpl, requestHumanConfirmToken]);
 
   const extraPaletteCommands = useMemo<CommandPaletteActionItem[]>(
     () => [
@@ -1849,6 +2196,36 @@ export function App() {
           <span className="chip" data-testid="desktop-host-mode-chip">
             {isTauriRuntime() ? 'Tauri 2 原生宿主' : '浏览器预览宿主'}
           </span>
+          {isRuntimeSessionAuthenticated && (
+            <button
+              type="button"
+              className={`chip ${hygieneSnapshot?.lifecycle_phase === 'hibernated' ? 'tone-warn' : 'tone-info'}`}
+              style={{
+                border: '1px solid var(--stroke)',
+                cursor: 'pointer',
+              }}
+              aria-expanded={hygienePopoverOpen}
+              onClick={() => {
+                const nextOpen = !hygienePopoverOpen;
+                setHygienePopoverOpen(nextOpen);
+                if (nextOpen && isTauriRuntime()) {
+                  void handleRunHygieneAction({ action: 'inspect' });
+                }
+              }}
+              data-testid="desktop-hygiene-pill"
+            >
+              <Activity size={12} aria-hidden="true" />
+              <span>
+                {hygieneSnapshot
+                  ? `体检 · ${formatLifecyclePhaseLabel(hygieneSnapshot.lifecycle_phase)}${
+                      hygieneSnapshot.host_rss_bytes
+                        ? ` · ${formatMemoryBytesCompact(hygieneSnapshot.host_rss_bytes)}`
+                        : ''
+                    }`
+                  : '运行时体检'}
+              </span>
+            </button>
+          )}
         </div>
 
         <div className="h wrap" style={{ gap: 6 }}>
@@ -1991,9 +2368,9 @@ export function App() {
           ref={cockpitStageRef}
           data-testid="desktop-stage-scroll"
         >
-          {bootstrapConfig && plane1Session && plane1Adapter ? (
+          {bootstrapConfig && plane1Session && plane1Adapter && plane1HostMountKey ? (
             <Plane1ThinHostApp
-              key={`${plane1Session.api_base_url ?? 'ipc'}:${plane1RetryNonce}`}
+              key={plane1HostMountKey}
               config={bootstrapConfig}
               sessionToken=""
               adapter={plane1Adapter}
@@ -2072,6 +2449,16 @@ export function App() {
           )}
         </div>
       </div>
+
+        {isRuntimeSessionAuthenticated && hygienePopoverOpen && (
+          <DesktopRuntimeHygienePopover
+            snapshot={hygieneSnapshot}
+            loading={hygieneLoading}
+            error={hygieneError}
+            onRunAction={(action) => void handleRunHygieneAction(action)}
+            onClose={() => setHygienePopoverOpen(false)}
+          />
+        )}
 
         {switchingChannel && (
           <div

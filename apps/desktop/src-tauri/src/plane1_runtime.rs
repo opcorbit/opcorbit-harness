@@ -1,5 +1,8 @@
 use crate::auth_state::PartitionAuthStatusSummary;
-use crate::ipc_gateway::{parse_bounded_http_response, SanitizedSessionView};
+use crate::ipc_gateway::{
+    parse_bounded_http_response, InFlightFetchRegistry, SanitizedSessionView, SseStreamRegistry,
+};
+use crate::runtime_hygiene::{RuntimeLifecyclePhase, DEFAULT_IDLE_HIBERNATE_SECS};
 use crate::security::SecurityError;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -9,6 +12,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -28,8 +32,95 @@ pub const HUMAN_CONFIRM_TICKET_TTL_MS: u64 = 60_000;
 
 const STARTUP_TIMEOUT_SECS: u64 = 15;
 const SHUTDOWN_GRACE_MS: u64 = 1_500;
+/// G-P1-01 + R2-S2-01: Upper bound waiting for an old managed child on the same `PLANE1_DATA_DIR`
+/// to finish reaping before rejecting spawn Fail-Closed (`RUNTIME_REAP_TIMEOUT`).
+pub const DEFAULT_REAP_BARRIER_TIMEOUT_MS: u64 = SHUTDOWN_GRACE_MS + 1_000;
 const HEALTH_PROBE_TIMEOUT_MS: u64 = 3_000;
 const HEALTH_PROBE_MAX_BYTES: usize = 65_536;
+
+/// Injectable monotonic millisecond clock for wait-free idle tracking & deterministic unit tests.
+pub trait MonotonicClock: Send + Sync {
+    fn elapsed_ms(&self) -> u64;
+}
+
+struct SystemMonotonicClock {
+    origin: Instant,
+}
+
+impl SystemMonotonicClock {
+    fn new() -> Self {
+        Self {
+            origin: Instant::now(),
+        }
+    }
+}
+
+impl MonotonicClock for SystemMonotonicClock {
+    fn elapsed_ms(&self) -> u64 {
+        self.origin.elapsed().as_millis().min(u64::MAX as u128) as u64
+    }
+}
+
+fn current_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis().min(u64::MAX as u128) as u64)
+        .unwrap_or(1)
+}
+
+/// Zero-credential metadata persisted strictly in Rust memory while a managed Plane 1 process
+/// is hibernated. Intentionally stores ZERO tokens, bearer assertions, or HMAC secrets!
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HibernatedRuntimeMeta {
+    pub canonical_data_dir: PathBuf,
+    pub hibernated_at_ms: u64,
+    pub reason: String,
+}
+
+/// Result of querying active runtime credentials when managed hibernation is supported.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CredentialsOrWake {
+    Active(ActiveRuntimeCredentials),
+    Hibernated(PathBuf),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HibernateCheckOutcome {
+    Hibernated {
+        canonical_data_dir: PathBuf,
+        hibernated_at_ms: u64,
+    },
+    SkippedNotRunning,
+    SkippedAlreadyHibernated,
+    SkippedExternal,
+    SkippedLockedOrExiting,
+    SkippedNotIdleYet {
+        idle_elapsed_ms: u64,
+        idle_timeout_ms: u64,
+    },
+    BlockedByActiveTraffic {
+        active_fetches: usize,
+        active_sse: usize,
+    },
+    BlockedByHumanConfirm {
+        in_flight_human_confirms: usize,
+    },
+    BlockedByInFlightSpawn,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuntimeDiagnosticsSnapshot {
+    pub lifecycle_phase: RuntimeLifecyclePhase,
+    pub runtime_ownership: String,
+    pub idle_timeout_secs: u64,
+    pub idle_elapsed_secs: u64,
+    pub hibernation_count: u64,
+    pub wake_count: u64,
+    pub last_hibernated_at_ms: Option<u64>,
+    pub last_woke_at_ms: Option<u64>,
+    pub in_flight_human_confirms: usize,
+    pub managed_runtime_pid: Option<u32>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuntimeHealthSnapshot {
@@ -137,10 +228,216 @@ impl ManagedSpawnFlight {
             }
         }
     }
-    fn wait(&self) -> Result<u64, SecurityError> {
-        let g = self.result.lock().map_err(|_| SecurityError::new("RUNTIME_LOCK_POISONED", "Single-flight lock poisoned"))?;
-        let g = self.cvar.wait_while(g, |s| s.is_none()).map_err(|_| SecurityError::new("RUNTIME_LOCK_POISONED", "Single-flight wait poisoned"))?;
-        g.clone().unwrap_or_else(|| Err(SecurityError::new("RUNTIME_SPAWN_ABORTED", "Single-flight aborted")))
+    fn wait_with_abort_check<F>(&self, mut abort_check: F) -> Result<u64, SecurityError>
+    where
+        F: FnMut() -> Result<(), SecurityError>,
+    {
+        loop {
+            abort_check()?;
+            let g = self.result.lock().map_err(|_| {
+                SecurityError::new("RUNTIME_LOCK_POISONED", "Single-flight lock poisoned")
+            })?;
+            if let Some(outcome) = g.clone() {
+                drop(g);
+                abort_check()?;
+                return outcome;
+            }
+            let (next_g, _) = self
+                .cvar
+                .wait_timeout(g, Duration::from_millis(25))
+                .map_err(|_| {
+                    SecurityError::new("RUNTIME_LOCK_POISONED", "Single-flight wait poisoned")
+                })?;
+            if let Some(outcome) = next_g.clone() {
+                drop(next_g);
+                abort_check()?;
+                return outcome;
+            }
+        }
+    }
+}
+
+/// G-P1-01 + R2-S2-01: Per-`canonical_data_dir` reap barrier ensuring any wake/spawn on the same
+/// `PLANE1_DATA_DIR` waits strictly outside all locks until the previous managed child process
+/// group is fully reaped, or rejects Fail-Closed (`RUNTIME_REAP_TIMEOUT`) if reaping times out.
+pub(crate) struct ReapBarrier {
+    done: Mutex<bool>,
+    cvar: Condvar,
+}
+
+impl ReapBarrier {
+    fn new() -> Self {
+        Self {
+            done: Mutex::new(false),
+            cvar: Condvar::new(),
+        }
+    }
+
+    pub(crate) fn signal_done(&self) {
+        if let Ok(mut done) = self.done.lock() {
+            *done = true;
+            self.cvar.notify_all();
+        }
+    }
+
+    fn wait_with_timeout<F>(
+        &self,
+        timeout: Duration,
+        mut abort_check: F,
+    ) -> Result<(), SecurityError>
+    where
+        F: FnMut() -> Result<(), SecurityError>,
+    {
+        let deadline = Instant::now() + timeout;
+        loop {
+            abort_check()?;
+            let now = Instant::now();
+            let guard = self.done.lock().map_err(|_| {
+                SecurityError::new("RUNTIME_LOCK_POISONED", "Reap barrier lock poisoned")
+            })?;
+            if *guard {
+                drop(guard);
+                abort_check()?;
+                return Ok(());
+            }
+            if now >= deadline {
+                return Err(SecurityError::new(
+                    "RUNTIME_REAP_TIMEOUT",
+                    "Previous managed runtime process on the same data directory did not finish reaping within timeout (fail-closed)",
+                ));
+            }
+            let wait_slice = deadline
+                .saturating_duration_since(now)
+                .min(Duration::from_millis(25));
+            let (next_guard, _) = self.cvar.wait_timeout(guard, wait_slice).map_err(|_| {
+                SecurityError::new("RUNTIME_LOCK_POISONED", "Reap barrier wait poisoned")
+            })?;
+            if *next_guard {
+                drop(next_guard);
+                abort_check()?;
+                return Ok(());
+            }
+        }
+    }
+}
+
+/// RAII guard registered BEFORE unlocking `runtime.state` whenever a `Managed` child is taken
+/// for reaping. Its `Drop` reaps `active` strictly OUTSIDE all locks FIRST, and ONLY AFTER the
+/// process group is completely reaped removes the exact `Arc::ptr_eq` entry and notifies waiters.
+pub(crate) struct ReapBarrierGuard<'a> {
+    state: &'a Mutex<RuntimeManagerInner>,
+    active: Option<ActiveRuntime>,
+    registration: Option<(PathBuf, Arc<ReapBarrier>)>,
+}
+
+impl Drop for ReapBarrierGuard<'_> {
+    fn drop(&mut self) {
+        // 1. Reap ManagedChildGuard strictly outside all locks FIRST!
+        drop(self.active.take());
+        // 2. ONLY AFTER process group is completely exited, clear matching barrier & notify waiters.
+        if let Some((canonical_data_dir, barrier)) = self.registration.take() {
+            if let Ok(mut inner) = self.state.lock() {
+                if let Some(entries) = inner.reaping_data_dirs.get_mut(&canonical_data_dir) {
+                    entries.retain(|b| !Arc::ptr_eq(b, &barrier));
+                    if entries.is_empty() {
+                        inner.reaping_data_dirs.remove(&canonical_data_dir);
+                    }
+                }
+            }
+            barrier.signal_done();
+        }
+    }
+}
+
+fn wrap_active_with_reap_barrier<'a>(
+    state: &'a Mutex<RuntimeManagerInner>,
+    inner: &mut RuntimeManagerInner,
+    active: Option<ActiveRuntime>,
+) -> ReapBarrierGuard<'a> {
+    let registration = active.as_ref().and_then(|rt| {
+        if matches!(rt.ownership, RuntimeOwnership::Managed(_)) {
+            rt.managed_data_dir.clone().map(|dir| {
+                let barrier = Arc::new(ReapBarrier::new());
+                inner
+                    .reaping_data_dirs
+                    .entry(dir.clone())
+                    .or_default()
+                    .push(Arc::clone(&barrier));
+                (dir, barrier)
+            })
+        } else {
+            None
+        }
+    });
+    ReapBarrierGuard {
+        state,
+        active,
+        registration,
+    }
+}
+
+/// Wait-free RAII guard held across `confirm_human_action` (both pre-wake and blocking OS alert)
+/// so the idle watchdog never hibernates the active runtime while an operator confirmation is open.
+pub struct OwnedHumanConfirmInFlightGuard {
+    mgr: Arc<Plane1RuntimeManager>,
+}
+
+impl OwnedHumanConfirmInFlightGuard {
+    fn acquire(mgr: Arc<Plane1RuntimeManager>) -> Self {
+        mgr.in_flight_human_confirms.fetch_add(1, Ordering::AcqRel);
+        mgr.touch_activity();
+        Self { mgr }
+    }
+}
+
+impl Drop for OwnedHumanConfirmInFlightGuard {
+    fn drop(&mut self) {
+        self.mgr
+            .in_flight_human_confirms
+            .fetch_sub(1, Ordering::AcqRel);
+        self.mgr.touch_activity();
+    }
+}
+
+struct HumanConfirmInFlightGuard<'a> {
+    mgr: &'a Plane1RuntimeManager,
+}
+
+impl<'a> HumanConfirmInFlightGuard<'a> {
+    fn acquire(mgr: &'a Plane1RuntimeManager) -> Self {
+        mgr.in_flight_human_confirms.fetch_add(1, Ordering::AcqRel);
+        mgr.touch_activity();
+        Self { mgr }
+    }
+}
+
+impl Drop for HumanConfirmInFlightGuard<'_> {
+    fn drop(&mut self) {
+        self.mgr
+            .in_flight_human_confirms
+            .fetch_sub(1, Ordering::AcqRel);
+        self.mgr.touch_activity();
+    }
+}
+
+struct WakingCountGuard<'a> {
+    state: &'a Mutex<RuntimeManagerInner>,
+}
+
+impl<'a> WakingCountGuard<'a> {
+    fn acquire(state: &'a Mutex<RuntimeManagerInner>) -> Self {
+        if let Ok(mut inner) = state.lock() {
+            inner.waking_count = inner.waking_count.saturating_add(1);
+        }
+        Self { state }
+    }
+}
+
+impl Drop for WakingCountGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut inner) = self.state.lock() {
+            inner.waking_count = inner.waking_count.saturating_sub(1);
+        }
     }
 }
 
@@ -203,6 +500,8 @@ struct ActiveRuntime {
     execution_mode: String,
     ownership: RuntimeOwnership,
     runtime_pid: Option<u32>,
+    /// Canonical `PLANE1_DATA_DIR` for `RuntimeOwnership::Managed` instances (used by `ReapBarrierGuard`).
+    managed_data_dir: Option<PathBuf>,
 }
 
 impl ActiveRuntime {
@@ -228,6 +527,15 @@ struct RuntimeManagerInner {
     /// PR-1b (S2-15 + Fix R1): Out-of-lock managed spawns deduplicated strictly by
     /// `(instance_before, handshake_generation, canonical_data_dir)`.
     in_flight_spawns: HashMap<ManagedSpawnKey, Arc<ManagedSpawnFlight>>,
+    /// W4 PR-a: Zero-credential hibernation metadata (`None` unless managed child hibernated).
+    hibernated: Option<HibernatedRuntimeMeta>,
+    hibernation_count: u64,
+    wake_count: u64,
+    last_hibernated_at_ms: Option<u64>,
+    last_woke_at_ms: Option<u64>,
+    waking_count: usize,
+    /// W4 PR-a (`G-P1-01` + `R2-S2-01`): Active out-of-lock reap barriers keyed by `canonical_data_dir`.
+    reaping_data_dirs: HashMap<PathBuf, Vec<Arc<ReapBarrier>>>,
 }
 
 impl RuntimeManagerInner {
@@ -243,6 +551,13 @@ impl RuntimeManagerInner {
             latest_attach_seq: 0,
             shutting_down: false,
             in_flight_spawns: HashMap::new(),
+            hibernated: None,
+            hibernation_count: 0,
+            wake_count: 0,
+            last_hibernated_at_ms: None,
+            last_woke_at_ms: None,
+            waking_count: 0,
+            reaping_data_dirs: HashMap::new(),
         }
     }
 
@@ -280,6 +595,13 @@ impl RuntimeManagerInner {
 pub struct Plane1RuntimeManager {
     state: Mutex<RuntimeManagerInner>,
     session_lock_reason: Mutex<Option<String>>,
+    /// W4 PR-a (`P1-01`): Monotonic clock & wait-free activity timestamp strictly OUTSIDE `state` mutex.
+    clock: Arc<dyn MonotonicClock>,
+    last_activity_elapsed_ms: AtomicU64,
+    /// W4 PR-a (`P1-02`): Wait-free counter of in-flight native human confirmations blocking hibernation.
+    in_flight_human_confirms: AtomicUsize,
+    idle_timeout_ms: AtomicU64,
+    reap_barrier_timeout_ms: AtomicU64,
     #[cfg(test)]
     managed_spawner: Option<ManagedSpawnHook>,
 }
@@ -295,6 +617,11 @@ impl Plane1RuntimeManager {
         Self {
             state: Mutex::new(RuntimeManagerInner::new()),
             session_lock_reason: Mutex::new(None),
+            clock: Arc::new(SystemMonotonicClock::new()),
+            last_activity_elapsed_ms: AtomicU64::new(0),
+            in_flight_human_confirms: AtomicUsize::new(0),
+            idle_timeout_ms: AtomicU64::new(DEFAULT_IDLE_HIBERNATE_SECS * 1_000),
+            reap_barrier_timeout_ms: AtomicU64::new(DEFAULT_REAP_BARRIER_TIMEOUT_MS),
             #[cfg(test)]
             managed_spawner: None,
         }
@@ -308,8 +635,428 @@ impl Plane1RuntimeManager {
         Self {
             state: Mutex::new(RuntimeManagerInner::new()),
             session_lock_reason: Mutex::new(None),
+            clock: Arc::new(SystemMonotonicClock::new()),
+            last_activity_elapsed_ms: AtomicU64::new(0),
+            in_flight_human_confirms: AtomicUsize::new(0),
+            idle_timeout_ms: AtomicU64::new(DEFAULT_IDLE_HIBERNATE_SECS * 1_000),
+            reap_barrier_timeout_ms: AtomicU64::new(DEFAULT_REAP_BARRIER_TIMEOUT_MS),
             managed_spawner: Some(Arc::new(spawner)),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_clock_and_spawner_for_test<F>(
+        clock: Arc<dyn MonotonicClock>,
+        idle_timeout_ms: u64,
+        reap_barrier_timeout_ms: u64,
+        spawner: F,
+    ) -> Self
+    where
+        F: Fn(&Path) -> Result<ManagedSpawnLaunch, SecurityError> + Send + Sync + 'static,
+    {
+        let initial_ms = clock.elapsed_ms();
+        Self {
+            state: Mutex::new(RuntimeManagerInner::new()),
+            session_lock_reason: Mutex::new(None),
+            clock,
+            last_activity_elapsed_ms: AtomicU64::new(initial_ms),
+            in_flight_human_confirms: AtomicUsize::new(0),
+            idle_timeout_ms: AtomicU64::new(idle_timeout_ms),
+            reap_barrier_timeout_ms: AtomicU64::new(reap_barrier_timeout_ms),
+            managed_spawner: Some(Arc::new(spawner)),
+        }
+    }
+
+    /// 100% wait-free activity timestamp update (P1-01): NEVER acquires `state` or any mutex!
+    pub fn touch_activity(&self) {
+        let now = self.clock.elapsed_ms();
+        self.last_activity_elapsed_ms
+            .fetch_max(now, Ordering::Release);
+    }
+
+    pub fn idle_elapsed_ms(&self) -> u64 {
+        let now = self.clock.elapsed_ms();
+        let last = self.last_activity_elapsed_ms.load(Ordering::Acquire);
+        now.saturating_sub(last)
+    }
+
+    pub fn idle_timeout_ms(&self) -> u64 {
+        self.idle_timeout_ms.load(Ordering::Acquire)
+    }
+
+    pub fn in_flight_human_confirms_count(&self) -> usize {
+        self.in_flight_human_confirms.load(Ordering::Acquire)
+    }
+
+    /// Returns a wait-free activity notifier suitable for post-unlock registry hooks (`P1-01`).
+    pub fn activity_notifier(self: &Arc<Self>) -> Arc<dyn Fn() + Send + Sync> {
+        let mgr = Arc::clone(self);
+        Arc::new(move || mgr.touch_activity())
+    }
+
+    /// Acquires a wait-free RAII guard marking a native human confirmation as in-flight (`P1-02`).
+    pub fn acquire_human_confirm_guard(self: &Arc<Self>) -> OwnedHumanConfirmInFlightGuard {
+        OwnedHumanConfirmInFlightGuard::acquire(Arc::clone(self))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_idle_timeout_ms_for_test(&self, timeout_ms: u64) {
+        self.idle_timeout_ms.store(timeout_ms, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_reap_barrier_timeout_ms_for_test(&self, timeout_ms: u64) {
+        self.reap_barrier_timeout_ms
+            .store(timeout_ms, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_reap_barrier_for_test(&self, canonical_data_dir: PathBuf) -> Arc<ReapBarrier> {
+        let barrier = Arc::new(ReapBarrier::new());
+        if let Ok(mut inner) = self.state.lock() {
+            inner
+                .reaping_data_dirs
+                .entry(canonical_data_dir)
+                .or_default()
+                .push(Arc::clone(&barrier));
+        }
+        barrier
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_session_token_for_test(&self) -> Option<String> {
+        self.state
+            .lock()
+            .ok()
+            .and_then(|inner| inner.active.as_ref().map(|a| a.session_token.clone()))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_hmac_secret_for_test(&self) -> Option<String> {
+        self.state
+            .lock()
+            .ok()
+            .and_then(|inner| inner.active.as_ref().map(|a| a.human_confirm_hmac_secret.clone()))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn runtime_instance_id_for_test(&self) -> u64 {
+        self.state
+            .lock()
+            .map(|inner| inner.runtime_instance_id)
+            .unwrap_or(0)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_hibernated_for_test(&self) -> bool {
+        self.state
+            .lock()
+            .map(|inner| inner.active.is_none() && inner.hibernated.is_some())
+            .unwrap_or(false)
+    }
+
+    /// Passive read-only runtime hygiene diagnostics (NEVER calls `touch_activity()`!).
+    pub fn diagnostics_snapshot(&self) -> RuntimeDiagnosticsSnapshot {
+        let (
+            lifecycle_phase,
+            runtime_ownership,
+            hibernation_count,
+            wake_count,
+            last_hibernated_at_ms,
+            last_woke_at_ms,
+            managed_runtime_pid,
+        ) = match self.state.lock() {
+            Ok(inner) => {
+                let is_locked = inner.shutting_down
+                    || self
+                        .session_lock_reason
+                        .lock()
+                        .map(|g| g.is_some())
+                        .unwrap_or(true);
+                let (phase, ownership, pid) = if is_locked {
+                    let own = match inner.active.as_ref().map(|a| &a.ownership) {
+                        Some(RuntimeOwnership::Managed(_)) => "managed",
+                        Some(RuntimeOwnership::External { .. }) => "external",
+                        None => "none",
+                    };
+                    (RuntimeLifecyclePhase::Locked, own.to_string(), None)
+                } else if let Some(ref active) = inner.active {
+                    match &active.ownership {
+                        RuntimeOwnership::Managed(guard) => (
+                            RuntimeLifecyclePhase::RunningManaged,
+                            "managed".to_string(),
+                            active.runtime_pid.or_else(|| guard.pid()),
+                        ),
+                        RuntimeOwnership::External { .. } => (
+                            RuntimeLifecyclePhase::RunningExternal,
+                            "external".to_string(),
+                            None,
+                        ),
+                    }
+                } else if inner.waking_count > 0 || !inner.in_flight_spawns.is_empty() {
+                    (RuntimeLifecyclePhase::Waking, "managed".to_string(), None)
+                } else if let Some(ref meta) = inner.hibernated {
+                    let reaping = inner
+                        .reaping_data_dirs
+                        .get(&meta.canonical_data_dir)
+                        .is_some_and(|v| !v.is_empty());
+                    let phase = if reaping {
+                        RuntimeLifecyclePhase::Hibernating
+                    } else {
+                        RuntimeLifecyclePhase::Hibernated
+                    };
+                    (phase, "managed".to_string(), None)
+                } else {
+                    (RuntimeLifecyclePhase::Stopped, "none".to_string(), None)
+                };
+                (
+                    phase,
+                    ownership,
+                    inner.hibernation_count,
+                    inner.wake_count,
+                    inner.last_hibernated_at_ms,
+                    inner.last_woke_at_ms,
+                    pid,
+                )
+            }
+            Err(_) => (
+                RuntimeLifecyclePhase::Locked,
+                "none".to_string(),
+                0,
+                0,
+                None,
+                None,
+                None,
+            ),
+        };
+
+        RuntimeDiagnosticsSnapshot {
+            lifecycle_phase,
+            runtime_ownership,
+            idle_timeout_secs: self.idle_timeout_ms() / 1_000,
+            idle_elapsed_secs: self.idle_elapsed_ms() / 1_000,
+            hibernation_count,
+            wake_count,
+            last_hibernated_at_ms,
+            last_woke_at_ms,
+            in_flight_human_confirms: self.in_flight_human_confirms_count(),
+            managed_runtime_pid,
+        }
+    }
+
+    /// Evaluates managed idle hibernation under `runtime.state -> runtime.session_lock_reason -> (fetch | sse)`.
+    /// Returns an optional `ReapBarrierGuard` that the caller MUST drop strictly OUTSIDE `session` and `runtime.state`!
+    pub(crate) fn try_begin_hibernate_if_idle(
+        &self,
+        fetch_registry: &InFlightFetchRegistry,
+        sse_registry: &SseStreamRegistry,
+    ) -> (HibernateCheckOutcome, Option<ReapBarrierGuard<'_>>) {
+        let Ok(mut inner) = self.state.lock() else {
+            return (HibernateCheckOutcome::SkippedLockedOrExiting, None);
+        };
+        if inner.shutting_down || self.assert_session_unlocked().is_err() {
+            return (HibernateCheckOutcome::SkippedLockedOrExiting, None);
+        }
+        if !inner.in_flight_spawns.is_empty() || inner.waking_count > 0 {
+            return (HibernateCheckOutcome::BlockedByInFlightSpawn, None);
+        }
+        let confirms = self.in_flight_human_confirms.load(Ordering::Acquire);
+        if confirms > 0 {
+            return (
+                HibernateCheckOutcome::BlockedByHumanConfirm {
+                    in_flight_human_confirms: confirms,
+                },
+                None,
+            );
+        }
+        let Some(ref active) = inner.active else {
+            return if inner.hibernated.is_some() {
+                (HibernateCheckOutcome::SkippedAlreadyHibernated, None)
+            } else {
+                (HibernateCheckOutcome::SkippedNotRunning, None)
+            };
+        };
+        let canonical_data_dir = match &active.ownership {
+            RuntimeOwnership::External { .. } => {
+                return (HibernateCheckOutcome::SkippedExternal, None);
+            }
+            RuntimeOwnership::Managed(_) => match active.managed_data_dir.clone() {
+                Some(dir) => dir,
+                None => return (HibernateCheckOutcome::SkippedNotRunning, None),
+            },
+        };
+
+        // Acyclic lock order: runtime.state -> fetch_registry, then runtime.state -> sse_registry.
+        let active_fetches = fetch_registry.active_count();
+        let active_sse = sse_registry.active_count();
+        if active_fetches > 0 || active_sse > 0 {
+            return (
+                HibernateCheckOutcome::BlockedByActiveTraffic {
+                    active_fetches,
+                    active_sse,
+                },
+                None,
+            );
+        }
+
+        let idle_elapsed_ms = self.idle_elapsed_ms();
+        let idle_timeout_ms = self.idle_timeout_ms();
+        if idle_elapsed_ms < idle_timeout_ms {
+            return (
+                HibernateCheckOutcome::SkippedNotIdleYet {
+                    idle_elapsed_ms,
+                    idle_timeout_ms,
+                },
+                None,
+            );
+        }
+
+        let taken = inner.active.take();
+        let reap_guard = wrap_active_with_reap_barrier(&self.state, &mut inner, taken);
+        inner.advance_instance_and_invalidate_probes();
+        let hibernated_at_ms = current_unix_ms();
+        inner.hibernated = Some(HibernatedRuntimeMeta {
+            canonical_data_dir: canonical_data_dir.clone(),
+            hibernated_at_ms,
+            reason: "idle_timeout".to_string(),
+        });
+        inner.hibernation_count = inner.hibernation_count.saturating_add(1);
+        inner.last_hibernated_at_ms = Some(hibernated_at_ms);
+
+        (
+            HibernateCheckOutcome::Hibernated {
+                canonical_data_dir,
+                hibernated_at_ms,
+            },
+            Some(reap_guard),
+        )
+    }
+
+    pub fn maybe_hibernate_if_idle(
+        &self,
+        fetch_registry: &InFlightFetchRegistry,
+        sse_registry: &SseStreamRegistry,
+    ) -> HibernateCheckOutcome {
+        let (outcome, reap_guard) = self.try_begin_hibernate_if_idle(fetch_registry, sse_registry);
+        // ReapBarrierGuard drops here strictly OUTSIDE `self.state`!
+        drop(reap_guard);
+        outcome
+    }
+
+    /// Waits strictly OUTSIDE `session` and `runtime.state` locks for any active reap barriers on
+    /// `canonical_data_dir` up to `reap_barrier_timeout_ms`, checking session lock & caller cancellation.
+    /// Fail-Closed: rejects with `RUNTIME_REAP_TIMEOUT` if the old child has not exited in time (`R2-S2-01`).
+    fn wait_for_reap_barriers_out_of_lock<F>(
+        &self,
+        canonical_data_dir: &Path,
+        overall_deadline: Instant,
+        abort_check: &mut F,
+    ) -> Result<(), SecurityError>
+    where
+        F: FnMut() -> Result<(), SecurityError>,
+    {
+        loop {
+            self.assert_session_unlocked()?;
+            abort_check()?;
+            let barriers: Vec<Arc<ReapBarrier>> = {
+                let inner = self.lock_state()?;
+                if inner.shutting_down {
+                    return Err(SecurityError::new(
+                        "SESSION_REVOKED_OR_LOCKED",
+                        "Desktop runtime is shutting down",
+                    ));
+                }
+                inner
+                    .reaping_data_dirs
+                    .get(canonical_data_dir)
+                    .cloned()
+                    .unwrap_or_default()
+            };
+            if barriers.is_empty() {
+                self.assert_session_unlocked()?;
+                abort_check()?;
+                return Ok(());
+            }
+            for barrier in barriers {
+                let remaining = overall_deadline.saturating_duration_since(Instant::now());
+                barrier.wait_with_timeout(remaining, || {
+                    self.assert_session_unlocked()?;
+                    abort_check()
+                })?;
+            }
+        }
+    }
+
+    /// Snapshots active credentials OR returns `Hibernated(canonical_data_dir)` when managed runtime
+    /// is hibernated (strict lock order: `runtime.state -> runtime.session_lock_reason`).
+    pub fn credentials_or_hibernated_dir(
+        &self,
+        bearer_assertion: Option<String>,
+    ) -> Result<CredentialsOrWake, SecurityError> {
+        let inner = self.lock_state()?;
+        if inner.shutting_down {
+            return Err(SecurityError::new(
+                "SESSION_REVOKED_OR_LOCKED",
+                "Desktop runtime is shutting down",
+            ));
+        }
+        self.assert_session_unlocked()?;
+        if let Some(ref active) = inner.active {
+            return Ok(CredentialsOrWake::Active(ActiveRuntimeCredentials {
+                api_base_url: active.origin_url().to_string(),
+                session_token: active.session_token.clone(),
+                bearer_assertion,
+            }));
+        }
+        if let Some(ref meta) = inner.hibernated {
+            return Ok(CredentialsOrWake::Hibernated(
+                meta.canonical_data_dir.clone(),
+            ));
+        }
+        Err(SecurityError::new(
+            "RUNTIME_NOT_STARTED",
+            "Plane 1 runtime server must be started via get_desktop_session_state before IPC calls",
+        ))
+    }
+
+    /// Returns a sanitized session view for the currently active runtime without triggering a probe or spawn.
+    pub fn snapshot_active_session_view(
+        &self,
+        auth_summary: Option<&PartitionAuthStatusSummary>,
+        authenticated: bool,
+        session_generation: u64,
+    ) -> Option<SanitizedSessionView> {
+        let inner = self.state.lock().ok()?;
+        let active = inner.active.as_ref()?;
+        Some(build_sanitized_session_view(
+            active,
+            auth_summary,
+            authenticated,
+            session_generation,
+        ))
+    }
+
+    /// Wakes a hibernated (or stopped) managed runtime via single-flight + reap barrier serialization.
+    pub fn wake_managed_runtime_with_abort<F>(
+        &self,
+        data_dir: &Path,
+        auth_summary: Option<&PartitionAuthStatusSummary>,
+        authenticated: bool,
+        session_generation: u64,
+        abort_check: F,
+    ) -> Result<SanitizedSessionView, SecurityError>
+    where
+        F: FnMut() -> Result<(), SecurityError>,
+    {
+        self.assert_session_unlocked()?;
+        let _waking_guard = WakingCountGuard::acquire(&self.state);
+        self.ensure_managed_started_single_flight_with_abort(
+            data_dir,
+            auth_summary,
+            authenticated,
+            session_generation,
+            abort_check,
+        )
     }
 
     #[cfg(test)]
@@ -350,10 +1097,11 @@ impl Plane1RuntimeManager {
     }
 
     /// Locks runtime fail-closed (optionally scoped to `expected_handshake_gen`). Lock order: `state -> session_lock_reason`.
-    /// S2-09: `take()` active runtime out of `self.state` lock and `drop` strictly AFTER unlock.
+    /// S2-09 + G-P1-01: Clears `hibernated`, registers `ReapBarrierGuard`, takes active runtime out of
+    /// `self.state` lock, and reaps strictly AFTER unlock.
     fn lock_session_fail_closed_inner(&self, expected_handshake_gen: Option<u64>, reason: String) {
         let is_exiting = reason == "APP_EXITING";
-        let (taken_active, aborted_flights) = self
+        let (reap_guard, aborted_flights) = self
             .state
             .lock()
             .ok()
@@ -364,6 +1112,7 @@ impl Plane1RuntimeManager {
                 if is_exiting {
                     inner.shutting_down = true;
                 }
+                inner.hibernated = None;
                 if let Ok(mut lock_guard) = self.session_lock_reason.lock() {
                     if lock_guard.as_deref() != Some("APP_EXITING") {
                         *lock_guard = Some(reason);
@@ -371,7 +1120,9 @@ impl Plane1RuntimeManager {
                 }
                 inner.advance_instance_and_invalidate_probes();
                 let flights = inner.drain_flights();
-                Some((inner.active.take(), flights))
+                let taken = inner.active.take();
+                let guard = wrap_active_with_reap_barrier(&self.state, &mut inner, taken);
+                Some((Some(guard), flights))
             })
             .unwrap_or((None, Vec::new()));
         notify_flights(
@@ -379,7 +1130,7 @@ impl Plane1RuntimeManager {
             "SESSION_REVOKED_OR_LOCKED",
             "Desktop session locked while managed runtime spawn was in flight",
         );
-        drop(taken_active);
+        drop(reap_guard);
     }
 
     pub fn lock_session_fail_closed(&self, reason: impl Into<String>) {
@@ -478,12 +1229,14 @@ impl Plane1RuntimeManager {
             });
         }
 
-        let (probe_target, dead_active) = {
+        let (probe_target, dead_reap_guard) = {
             let mut inner = self.lock_state()?;
             self.check_runtime_mutation_guard(&inner, session_generation, "STALE_RUNTIME_PROBE")?;
-            inner.next_probe_or_take_dead()
+            let (ticket, dead) = inner.next_probe_or_take_dead();
+            let guard = wrap_active_with_reap_barrier(&self.state, &mut inner, dead);
+            (ticket, guard)
         };
-        drop(dead_active);
+        drop(dead_reap_guard);
 
         if let Some(ticket) = probe_target {
             return self.verify_existing_runtime_health(ticket, auth_summary, authenticated, session_generation);
@@ -525,7 +1278,7 @@ impl Plane1RuntimeManager {
             &probe_token,
             Duration::from_millis(HEALTH_PROBE_TIMEOUT_MS),
         );
-        let mut failed_active: Option<ActiveRuntime> = None;
+        let mut failed_reap_guard: Option<ReapBarrierGuard<'_>> = None;
         let outcome = {
             let mut inner = self.lock_state()?;
             self.check_runtime_mutation_guard(&inner, session_generation, "STALE_RUNTIME_PROBE")?;
@@ -549,14 +1302,15 @@ impl Plane1RuntimeManager {
                         None => Err(SecurityError::new("SESSION_REVOKED_OR_LOCKED", "Runtime state was cleared during health verification")),
                     },
                     Err(err) => {
-                        failed_active = inner.active.take();
+                        let taken = inner.active.take();
+                        failed_reap_guard = Some(wrap_active_with_reap_barrier(&self.state, &mut inner, taken));
                         inner.advance_instance_and_invalidate_probes();
                         Err(err)
                     }
                 }
             }
         };
-        drop(failed_active);
+        drop(failed_reap_guard);
         outcome
     }
 
@@ -564,13 +1318,21 @@ impl Plane1RuntimeManager {
         #[cfg(test)]
         if let Some(ref hook) = self.managed_spawner {
             let l = hook(dir)?;
-            return finalize_managed_launch(l.api_base_url, l.session_token, l.human_confirm_hmac_secret, l.child, l.runtime_pid);
+            return finalize_managed_launch(
+                l.api_base_url,
+                l.session_token,
+                l.human_confirm_hmac_secret,
+                l.child,
+                l.runtime_pid,
+                dir.to_path_buf(),
+            );
         }
         spawn_managed_plane1_server(dir)
     }
 
-    /// PR-1b (S2-02 + S2-09 + S2-15 + Fix R1): Out-of-lock managed daemon startup deduplicated strictly
-    /// by `(instance_before, handshake_generation, canonical_data_dir)` with bidirectional CAS publish.
+    /// PR-1b (S2-02 + S2-09 + S2-15 + Fix R1) + W4 PR-a (`G-P1-01` + `R2-S2-01`):
+    /// Out-of-lock managed daemon startup serialized against `reaping_data_dirs` (Fail-Closed on
+    /// `RUNTIME_REAP_TIMEOUT`) and deduplicated strictly by `(instance_before, handshake_generation, canonical_data_dir)`.
     fn ensure_managed_started_single_flight(
         &self,
         data_dir: &Path,
@@ -578,15 +1340,45 @@ impl Plane1RuntimeManager {
         authenticated: bool,
         session_generation: u64,
     ) -> Result<SanitizedSessionView, SecurityError> {
-        enum FlightRole {
+        self.ensure_managed_started_single_flight_with_abort(
+            data_dir,
+            auth_summary,
+            authenticated,
+            session_generation,
+            || Ok(()),
+        )
+    }
+
+    fn ensure_managed_started_single_flight_with_abort<F>(
+        &self,
+        data_dir: &Path,
+        auth_summary: Option<&PartitionAuthStatusSummary>,
+        authenticated: bool,
+        session_generation: u64,
+        mut abort_check: F,
+    ) -> Result<SanitizedSessionView, SecurityError>
+    where
+        F: FnMut() -> Result<(), SecurityError>,
+    {
+        enum FlightRole<'a> {
             Leader(ManagedSpawnKey, Arc<ManagedSpawnFlight>, u64),
             Follower(Arc<ManagedSpawnFlight>),
             Probe(ProbeTicket),
-            Dead(Option<ActiveRuntime>),
+            Dead(ReapBarrierGuard<'a>),
+            WaitReap,
         }
 
         let canonical_data_dir = canonicalize_spawn_data_dir(data_dir)?;
-        for _ in 0..2 {
+        let reap_deadline =
+            Instant::now() + Duration::from_millis(self.reap_barrier_timeout_ms.load(Ordering::Acquire));
+
+        for _ in 0..6 {
+            self.wait_for_reap_barriers_out_of_lock(
+                &canonical_data_dir,
+                reap_deadline,
+                &mut abort_check,
+            )?;
+
             let role = {
                 let mut inner = self.lock_state()?;
                 self.check_runtime_mutation_guard(&inner, session_generation, "STALE_RUNTIME_PROBE")?;
@@ -594,7 +1386,14 @@ impl Plane1RuntimeManager {
                 if let Some(t) = ticket {
                     FlightRole::Probe(t)
                 } else if dead.is_some() {
-                    FlightRole::Dead(dead)
+                    let guard = wrap_active_with_reap_barrier(&self.state, &mut inner, dead);
+                    FlightRole::Dead(guard)
+                } else if inner
+                    .reaping_data_dirs
+                    .get(&canonical_data_dir)
+                    .is_some_and(|v| !v.is_empty())
+                {
+                    FlightRole::WaitReap
                 } else {
                     let key = ManagedSpawnKey {
                         instance_before: inner.runtime_instance_id,
@@ -615,12 +1414,24 @@ impl Plane1RuntimeManager {
             };
 
             match role {
-                FlightRole::Dead(dead) => { drop(dead); continue; }
+                FlightRole::Dead(dead_guard) => {
+                    drop(dead_guard);
+                    continue;
+                }
+                FlightRole::WaitReap => {
+                    if Instant::now() >= reap_deadline {
+                        return Err(SecurityError::new(
+                            "RUNTIME_REAP_TIMEOUT",
+                            "Previous managed runtime process on the same data directory did not finish reaping within timeout (fail-closed)",
+                        ));
+                    }
+                    continue;
+                }
                 FlightRole::Probe(ticket) => {
                     return self.verify_existing_runtime_health(ticket, auth_summary, authenticated, session_generation);
                 }
                 FlightRole::Follower(flight) => {
-                    let published_id = flight.wait()?;
+                    let published_id = flight.wait_with_abort_check(&mut abort_check)?;
                     let inner = self.lock_state()?;
                     self.check_runtime_mutation_guard(&inner, session_generation, "STALE_RUNTIME_ATTACH")?;
                     if inner.runtime_instance_id != published_id {
@@ -639,28 +1450,37 @@ impl Plane1RuntimeManager {
                         Ok(rt) => rt,
                         Err(err) => { leader_guard.outcome = Some(Err(err.clone())); return Err(err); }
                     };
-                    let (publish_res, drop_out_of_lock, superseded_flights) = {
+                    let (publish_res, drop_guard, superseded_flights) = {
                         let mut inner = self.lock_state()?;
                         remove_matching_flight(&mut inner.in_flight_spawns, &key, &flight);
                         leader_guard.removed = true;
                         if let Err(lock_err) = self.check_runtime_mutation_guard(&inner, session_generation, "STALE_RUNTIME_ATTACH") {
-                            (Err(lock_err), Some(spawned), Vec::new())
+                            let guard = wrap_active_with_reap_barrier(&self.state, &mut inner, Some(spawned));
+                            (Err(lock_err), guard, Vec::new())
                         } else if inner.runtime_instance_id != key.instance_before
                             || my_attach_seq < inner.latest_attach_seq
                         {
-                            (Err(SecurityError::new("STALE_RUNTIME_ATTACH", "Managed runtime spawn superseded while starting")), Some(spawned), Vec::new())
+                            let guard = wrap_active_with_reap_barrier(&self.state, &mut inner, Some(spawned));
+                            (Err(SecurityError::new("STALE_RUNTIME_ATTACH", "Managed runtime spawn superseded while starting")), guard, Vec::new())
                         } else {
+                            let was_hibernated = inner.hibernated.take().is_some();
                             let view = build_sanitized_session_view(&spawned, auth_summary, authenticated, session_generation);
                             let replaced = inner.active.replace(spawned);
+                            let guard = wrap_active_with_reap_barrier(&self.state, &mut inner, replaced);
                             inner.advance_instance_and_invalidate_probes();
-                            (Ok((view, inner.runtime_instance_id)), replaced, inner.drain_flights())
+                            if was_hibernated {
+                                inner.wake_count = inner.wake_count.saturating_add(1);
+                                inner.last_woke_at_ms = Some(current_unix_ms());
+                            }
+                            self.touch_activity();
+                            (Ok((view, inner.runtime_instance_id)), guard, inner.drain_flights())
                         }
                     };
-                    // Notify followers/superseded flights and drop any orphaned/replaced ManagedChildGuard OUTSIDE lock!
+                    // Notify followers/superseded flights and reap any orphaned/replaced ManagedChildGuard OUTSIDE lock!
                     leader_guard.outcome = Some(publish_res.as_ref().map(|(_, id)| *id).map_err(Clone::clone));
                     drop(leader_guard);
                     notify_flights(superseded_flights, "STALE_RUNTIME_ATTACH", "Managed runtime spawn superseded by published instance");
-                    drop(drop_out_of_lock);
+                    drop(drop_guard);
                     return publish_res.map(|(view, _)| view);
                 }
             }
@@ -747,7 +1567,7 @@ impl Plane1RuntimeManager {
         let health = match probe_loopback_runtime_health(&trimmed_url, &session_token, probe_timeout) {
             Ok(snapshot) => snapshot,
             Err(err) => {
-                let (cleared, aborted_flights) = self
+                let (cleared_guard, aborted_flights) = self
                     .state
                     .lock()
                     .ok()
@@ -757,15 +1577,16 @@ impl Plane1RuntimeManager {
                             && my_attach_seq >= inner.latest_attach_seq
                         {
                             let taken = inner.active.take();
+                            let guard = wrap_active_with_reap_barrier(&self.state, &mut inner, taken);
                             inner.advance_instance_and_invalidate_probes();
-                            Some((taken, inner.drain_flights()))
+                            Some((Some(guard), inner.drain_flights()))
                         } else {
                             None
                         }
                     })
                     .unwrap_or((None, Vec::new()));
                 notify_flights(aborted_flights, "STALE_RUNTIME_ATTACH", "Runtime instance advanced after external probe failure");
-                drop(cleared);
+                drop(cleared_guard);
                 return Err(err);
             }
         };
@@ -777,8 +1598,9 @@ impl Plane1RuntimeManager {
             execution_mode: health.execution_mode,
             ownership: RuntimeOwnership::External { endpoint_origin: trimmed_url },
             runtime_pid: None,
+            managed_data_dir: None,
         };
-        let (view, replaced, superseded_flights) = {
+        let (view, replaced_guard, superseded_flights) = {
             let mut inner = self.lock_state()?;
             self.check_runtime_mutation_guard(&inner, session_generation, "STALE_RUNTIME_ATTACH")?;
             if inner.runtime_instance_id != instance_before || my_attach_seq < inner.latest_attach_seq {
@@ -787,13 +1609,16 @@ impl Plane1RuntimeManager {
                     "External runtime attach was superseded while health probe was in flight",
                 ));
             }
+            inner.hibernated = None;
             let view = build_sanitized_session_view(&active, auth_summary, authenticated, session_generation);
             let replaced = inner.active.replace(active);
+            let guard = wrap_active_with_reap_barrier(&self.state, &mut inner, replaced);
             inner.advance_instance_and_invalidate_probes();
-            (view, replaced, inner.drain_flights())
+            self.touch_activity();
+            (view, guard, inner.drain_flights())
         };
         notify_flights(superseded_flights, "STALE_RUNTIME_ATTACH", "Managed runtime spawn superseded by external attach");
-        drop(replaced);
+        drop(replaced_guard);
         Ok(view)
     }
 
@@ -817,6 +1642,31 @@ impl Plane1RuntimeManager {
         })
     }
 
+    /// Triggers an OS-level native blocking confirmation dialog outside WebView JS using an
+    /// already-acquired `OwnedHumanConfirmInFlightGuard` (prevents double-counting `in_flight_human_confirms`).
+    pub fn confirm_human_action_native_with_verify_guarded<V>(
+        &self,
+        action: &str,
+        action_id: &str,
+        summary: &str,
+        target: &str,
+        confirm_guard: OwnedHumanConfirmInFlightGuard,
+        post_verify_fn: V,
+    ) -> Result<HumanConfirmTicketReceipt, SecurityError>
+    where
+        V: FnOnce() -> Result<(), SecurityError>,
+    {
+        let _guard = confirm_guard;
+        self.confirm_human_action_with_prompt_and_verify_inner(
+            action,
+            action_id,
+            summary,
+            target,
+            prompt_native_os_confirmation,
+            post_verify_fn,
+        )
+    }
+
     /// Triggers an OS-level native blocking confirmation dialog outside WebView JS and,
     /// ONLY if the human operator clicks confirm AND `post_verify_fn` confirms the session
     /// generation is still active & unlocked, mints a single-use 60s HMAC-SHA256 ticket.
@@ -831,7 +1681,8 @@ impl Plane1RuntimeManager {
     where
         V: FnOnce() -> Result<(), SecurityError>,
     {
-        self.confirm_human_action_with_prompt_and_verify(
+        let _confirm_guard = HumanConfirmInFlightGuard::acquire(self);
+        self.confirm_human_action_with_prompt_and_verify_inner(
             action,
             action_id,
             summary,
@@ -873,7 +1724,58 @@ impl Plane1RuntimeManager {
         )
     }
 
+    #[cfg(test)]
+    pub(crate) fn confirm_human_action_with_prompt_and_verify_guarded<F, V>(
+        &self,
+        action: &str,
+        action_id: &str,
+        summary: &str,
+        target: &str,
+        confirm_guard: OwnedHumanConfirmInFlightGuard,
+        prompt_fn: F,
+        post_verify_fn: V,
+    ) -> Result<HumanConfirmTicketReceipt, SecurityError>
+    where
+        F: FnOnce(&str, &str, &str, &str) -> Result<bool, SecurityError>,
+        V: FnOnce() -> Result<(), SecurityError>,
+    {
+        let _guard = confirm_guard;
+        self.confirm_human_action_with_prompt_and_verify_inner(
+            action,
+            action_id,
+            summary,
+            target,
+            prompt_fn,
+            post_verify_fn,
+        )
+    }
+
+    #[cfg(test)]
     pub(crate) fn confirm_human_action_with_prompt_and_verify<F, V>(
+        &self,
+        action: &str,
+        action_id: &str,
+        summary: &str,
+        target: &str,
+        prompt_fn: F,
+        post_verify_fn: V,
+    ) -> Result<HumanConfirmTicketReceipt, SecurityError>
+    where
+        F: FnOnce(&str, &str, &str, &str) -> Result<bool, SecurityError>,
+        V: FnOnce() -> Result<(), SecurityError>,
+    {
+        let _confirm_guard = HumanConfirmInFlightGuard::acquire(self);
+        self.confirm_human_action_with_prompt_and_verify_inner(
+            action,
+            action_id,
+            summary,
+            target,
+            prompt_fn,
+            post_verify_fn,
+        )
+    }
+
+    fn confirm_human_action_with_prompt_and_verify_inner<F, V>(
         &self,
         action: &str,
         action_id: &str,
@@ -910,18 +1812,27 @@ impl Plane1RuntimeManager {
             ));
         }
 
-        // Verify runtime is unlocked, active & snapshot the out-of-band HMAC secret BEFORE blocking on OS dialog
-        // (do NOT hold Mutex across the blocking native OS confirmation dialog).
+        // Verify runtime is unlocked, active & snapshot the out-of-band HMAC secret AND runtime_instance_id
+        // BEFORE blocking on OS dialog (do NOT hold Mutex across the blocking native OS confirmation dialog).
         self.assert_session_unlocked()?;
-        let signing_secret = {
+        let (signing_secret, captured_instance_id) = {
             let inner = self.lock_state()?;
+            if inner.shutting_down {
+                return Err(SecurityError::new(
+                    "SESSION_REVOKED_OR_LOCKED",
+                    "Desktop runtime is shutting down",
+                ));
+            }
             let active = inner.active.as_ref().ok_or_else(|| {
                 SecurityError::new(
                     "RUNTIME_NOT_STARTED",
                     "Plane 1 runtime server must be bootstrapped before human confirmation",
                 )
             })?;
-            active.human_confirm_hmac_secret.clone()
+            (
+                active.human_confirm_hmac_secret.clone(),
+                inner.runtime_instance_id,
+            )
         };
 
         let approved_by_os_dialog = prompt_fn(
@@ -937,9 +1848,25 @@ impl Plane1RuntimeManager {
             ));
         }
 
-        // P0-02: Re-verify runtime lock AND coordinator session_generation AFTER blocking dialog returns!
+        // P0-02 + P1-02: Re-verify runtime lock, coordinator session_generation, AND runtime_instance_id
+        // AFTER blocking dialog returns (prevents minting tickets with a stale rotated HMAC secret!).
         self.assert_session_unlocked()?;
         post_verify_fn()?;
+        {
+            let inner = self.lock_state()?;
+            if inner.shutting_down {
+                return Err(SecurityError::new(
+                    "SESSION_REVOKED_OR_LOCKED",
+                    "Desktop runtime is shutting down",
+                ));
+            }
+            if inner.runtime_instance_id != captured_instance_id || inner.active.is_none() {
+                return Err(SecurityError::new(
+                    "RUNTIME_INSTANCE_CHANGED",
+                    "Plane 1 runtime instance changed while native human confirmation dialog was open; refusing to sign ticket with stale secret",
+                ));
+            }
+        }
 
         let issued_at_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -966,15 +1893,17 @@ impl Plane1RuntimeManager {
         })
     }
 
-    /// S2-09: `take()` active runtime out of `self.state` lock and release mutex BEFORE `drop(...)`,
-    /// ensuring concurrent revoke/queries never block behind 1500ms graceful child teardown and
-    /// `RuntimeOwnership::External` never signals external processes.
+    /// S2-09 + G-P1-01: Clears `hibernated`, registers `ReapBarrierGuard`, takes active runtime out
+    /// of `self.state` lock, and reaps strictly AFTER unlock so concurrent revoke/queries never block.
     pub fn shutdown(&self) {
-        let (taken_active, aborted_flights) = {
+        let (reap_guard, aborted_flights) = {
             if let Ok(mut inner) = self.state.lock() {
+                inner.hibernated = None;
                 inner.advance_instance_and_invalidate_probes();
                 let flights = inner.drain_flights();
-                (inner.active.take(), flights)
+                let taken = inner.active.take();
+                let guard = wrap_active_with_reap_barrier(&self.state, &mut inner, taken);
+                (Some(guard), flights)
             } else {
                 (None, Vec::new())
             }
@@ -984,7 +1913,7 @@ impl Plane1RuntimeManager {
             "STALE_RUNTIME_ATTACH",
             "Desktop runtime shut down while managed runtime spawn was in flight",
         );
-        drop(taken_active);
+        drop(reap_guard);
     }
 }
 
@@ -1610,6 +2539,7 @@ fn finalize_managed_launch(
     human_confirm_hmac_secret: String,
     child_guard: ManagedChildGuard,
     runtime_pid: Option<u32>,
+    canonical_data_dir: PathBuf,
 ) -> Result<ActiveRuntime, SecurityError> {
     // `child_guard` is owned here: any validation or health-gate failure drops it immediately (0 orphans).
     let validated_url = validate_loopback_runtime_url(&api_base_url)?;
@@ -1626,6 +2556,7 @@ fn finalize_managed_launch(
         execution_mode: health.execution_mode,
         ownership: RuntimeOwnership::Managed(child_guard),
         runtime_pid: pid,
+        managed_data_dir: Some(canonical_data_dir),
     })
 }
 
@@ -1745,6 +2676,7 @@ fn spawn_managed_plane1_server(data_dir: &Path) -> Result<ActiveRuntime, Securit
         human_confirm_hmac_secret,
         child_guard,
         ready.pid,
+        data_dir,
     )
 }
 
@@ -1833,6 +2765,7 @@ mod tests {
                 endpoint_origin: "http://127.0.0.1:49152".to_string(),
             },
             runtime_pid: Some(4242),
+            managed_data_dir: None,
         };
         let view = build_sanitized_session_view(&active, None, false, 0);
         let serialized = serde_json::to_string(&view).expect("serialize sanitized view");
@@ -1872,6 +2805,7 @@ mod tests {
                     endpoint_origin: "http://127.0.0.1:49153".to_string(),
                 },
                 runtime_pid: None,
+                managed_data_dir: None,
             });
             inner.runtime_instance_id += 1;
         }

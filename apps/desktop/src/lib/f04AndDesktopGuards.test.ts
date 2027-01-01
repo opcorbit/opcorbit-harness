@@ -4,7 +4,15 @@ import { fileURLToPath } from 'node:url';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { App, DesktopRetryBootstrapButton } from '../App';
+import {
+  App,
+  DesktopRetryBootstrapButton,
+  DesktopRuntimeHygienePopover,
+  MANAGED_RUNTIME_WAKE_GRACE_MS,
+  computePlane1HostMountKey,
+  mergeRefreshedSessionMetadata,
+  resolveLocalPlane1FetchTimeoutMs,
+} from '../App';
 import {
   F04_DEFAULT_FILENAME,
   INTERNAL_SELF_USE_NOTICE,
@@ -1263,5 +1271,97 @@ describe('R0-04b & Item 102 C5/C6: Persistent BYOS top bar, narrow-window re-log
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('W4 PR-a (E-W4A-07 + P1-03 + P2-01): unmounts hygiene pill when unauthenticated, keeps popover z-index < 100 below 54-char BYOS bar, wires wakeGraceMs, and preserves host mount key across wake port rotation', () => {
+    // 1. Unauthenticated App MUST NOT mount runtime hygiene pill or popover
+    const unauthHtml = renderToStaticMarkup(createElement(App));
+    expect(unauthHtml).not.toContain('data-testid="desktop-hygiene-pill"');
+    expect(unauthHtml).not.toContain('data-testid="desktop-hygiene-popover"');
+    expect(unauthHtml).toContain(INTERNAL_SELF_USE_NOTICE);
+
+    // 2. Popover renders sanitized hygiene snapshot strictly with z-index < 100 and zero raw paths/secrets
+    const popoverHtml = renderToStaticMarkup(
+      createElement(DesktopRuntimeHygienePopover, {
+        snapshot: {
+          lifecycle_phase: 'running_managed',
+          runtime_ownership: 'managed',
+          accept_first_mouse_enabled: true,
+          idle_timeout_secs: 1800,
+          idle_elapsed_secs: 25,
+          hibernation_count: 1,
+          wake_count: 1,
+          last_hibernated_at_ms: 1_700_000_000_000,
+          last_woke_at_ms: 1_700_000_020_000,
+          active_fetch_count: 0,
+          active_sse_count: 0,
+          in_flight_human_confirms: 0,
+          host_pid: 4242,
+          managed_runtime_pid: 4343,
+          host_rss_bytes: 84 * 1024 * 1024,
+          host_phys_footprint_bytes: 52 * 1024 * 1024,
+          managed_rss_bytes: 40 * 1024 * 1024,
+          managed_phys_footprint_bytes: 31 * 1024 * 1024,
+          cache_scope: 'app_cache/opcorbit-cache',
+          cache_bytes: 2 * 1024 * 1024,
+          cache_files: 6,
+          cache_max_bytes: 256 * 1024 * 1024,
+          cache_ttl_secs: 604800,
+          last_cleanup: null,
+          refreshed_session_view: null,
+        },
+        loading: false,
+        error: null,
+        onRunAction: () => {},
+        onClose: () => {},
+      }),
+    );
+    expect(popoverHtml).toContain('data-testid="desktop-hygiene-popover"');
+    expect(popoverHtml).toContain('z-index:45');
+    expect(popoverHtml).toContain('app_cache/opcorbit-cache');
+    expect(popoverHtml).toContain('已开启');
+    expect(popoverHtml).not.toContain('/Users/');
+    expect(popoverHtml).not.toContain('session_token');
+
+    // 3. P1-03: tauri_ipc_zero_credential includes 15s wakeGraceMs (5000 + 15000 = 20000ms)
+    expect(MANAGED_RUNTIME_WAKE_GRACE_MS).toBe(15_000);
+    expect(resolveLocalPlane1FetchTimeoutMs('tauri_ipc_zero_credential')).toBe(20_000);
+    expect(resolveLocalPlane1FetchTimeoutMs('browser_preview_bridge')).toBe(5_000);
+
+    // 4. P2-01: Waking onto a new random loopback port preserves <Plane1ThinHostApp> mount key (0 unmount / 0 adapter rebuild)
+    const beforeWake: SanitizedSessionView = {
+      connected: true,
+      runtime_connected: true,
+      authenticated: true,
+      locked: false,
+      lock_reason: null,
+      session_generation: 7,
+      issuer_fingerprint: 'e'.repeat(64),
+      principal_summary: 'owner@local',
+      execution_mode: 'byos_internal_self_use',
+      transport_mode: 'tauri_ipc_zero_credential',
+      api_base_url: 'http://127.0.0.1:50001',
+      browser_target_url: 'http://127.0.0.1:50001/__local-browser-target?tag=desktop-live',
+      runtime_pid: 1111,
+      allowed_origins: ['tauri://localhost'],
+      clean_exit_state: 'dirty',
+      pending_revoke_locked: false,
+    };
+    const afterWake: SanitizedSessionView = {
+      ...beforeWake,
+      api_base_url: 'http://127.0.0.1:50099',
+      browser_target_url: 'http://127.0.0.1:50099/__local-browser-target?tag=desktop-live',
+      runtime_pid: 2222,
+    };
+    const merged = mergeRefreshedSessionMetadata(beforeWake, afterWake)!;
+    expect(merged.api_base_url).toBe('http://127.0.0.1:50099');
+    expect(merged.runtime_pid).toBe(2222);
+    expect(computePlane1HostMountKey(beforeWake, 0)).toBe(computePlane1HostMountKey(merged, 0));
+    expect(computePlane1HostMountKey(merged, 0)).toBe('ipc-gen-7:0');
+
+    // 5. Source wiring invariants in App.tsx
+    const appSrc = fs.readFileSync(path.resolve(LIB_DIR, '../App.tsx'), 'utf8');
+    expect(appSrc).toContain('wakeGraceMs: MANAGED_RUNTIME_WAKE_GRACE_MS');
+    expect(appSrc).toContain('key={plane1HostMountKey}');
   });
 });

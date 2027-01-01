@@ -787,4 +787,111 @@ describe('OpcOrbit Desktop F04/F05 bridge & governance guards', () => {
     await Promise.resolve();
     expect(closeCalls.length).toBe(closeCountBeforeAbort);
   });
+
+  it('W4 PR-a (E-W4A-04 / P1-03): wakeGraceMs prevents 5s JS false-timeout during 6s cold wake while capping Rust timeout_ms <= 5000ms and preserving instant AbortSignal', async () => {
+    vi.useFakeTimers();
+    try {
+      const capturedRestReqs: Array<Record<string, unknown>> = [];
+      const capturedSseReqs: Array<Record<string, unknown>> = [];
+      const closeCalls: string[] = [];
+
+      const invokeMock = vi.fn(async (cmd: string, args?: Record<string, unknown>) => {
+        if (cmd === 'desktop_api_fetch') {
+          const req = args?.request as Record<string, unknown>;
+          capturedRestReqs.push(req);
+          if (req.path === '/api/plane1/cold-wake-6s') {
+            return new Promise((resolve) => {
+              setTimeout(() => {
+                resolve({
+                  status: 200,
+                  status_text: 'OK',
+                  headers: { 'content-type': 'application/json' },
+                  body_base64: Buffer.from('{"woken":true}').toString('base64'),
+                });
+              }, 6_000);
+            });
+          }
+          return new Promise(() => {});
+        }
+        if (cmd === 'desktop_api_sse_open') {
+          const req = args?.request as Record<string, unknown>;
+          capturedSseReqs.push(req);
+          return new Promise((resolve) => {
+            setTimeout(() => {
+              resolve({
+                stream_id: String(req.client_stream_id),
+                status: 200,
+                headers: { 'content-type': 'text/event-stream' },
+              });
+            }, 6_000);
+          });
+        }
+        if (cmd === 'desktop_api_sse_close') {
+          closeCalls.push(String(args?.stream_id));
+          return { stream_id: String(args?.stream_id), closed: true, already_closed: false };
+        }
+        throw new Error(`Unexpected command ${cmd}`);
+      });
+
+      const ipcFetch = createDesktopIpcFetchImpl({
+        invokeImpl: invokeMock as unknown as <T>(
+          cmd: string,
+          args?: Record<string, unknown>,
+        ) => Promise<T>,
+        createChannelImpl: () => ({ onmessage: null }),
+        defaultTimeoutMs: 5_000,
+        wakeGraceMs: 15_000,
+      });
+
+      // 1. 6s cold wake REST request succeeds without JS 5s IPC_FETCH_TIMEOUT, while Rust request.timeout_ms <= 5000!
+      const wakeRestPromise = ipcFetch('/api/plane1/cold-wake-6s', { method: 'GET' });
+      await vi.advanceTimersByTimeAsync(5_500);
+      expect(capturedRestReqs.length).toBe(1);
+      expect(Number(capturedRestReqs[0]?.timeout_ms)).toBeGreaterThan(0);
+      expect(Number(capturedRestReqs[0]?.timeout_ms)).toBeLessThanOrEqual(5_000);
+      expect(closeCalls.length).toBe(0);
+
+      await vi.advanceTimersByTimeAsync(600);
+      const wakeRes = await wakeRestPromise;
+      expect(wakeRes.status).toBe(200);
+      expect(await wakeRes.json()).toEqual({ woken: true });
+
+      // 2. 6s cold wake SSE open ALSO survives past 5s and succeeds at 6s!
+      const wakeSsePromise = ipcFetch('/api/plane1/ip01/status-events', {
+        headers: { Accept: 'text/event-stream' },
+      });
+      await vi.advanceTimersByTimeAsync(6_100);
+      const wakeSseRes = await wakeSsePromise;
+      expect(wakeSseRes.status).toBe(200);
+      expect(Number(capturedSseReqs[0]?.timeout_ms)).toBeLessThanOrEqual(5_000);
+      await wakeSseRes.body!.cancel();
+
+      // 3. Explicit caller AbortSignal STILL aborts instantaneously (at t=50ms, NOT waiting 20s)!
+      const abortCtrl = new AbortController();
+      const abortPromise = ipcFetch('/api/plane1/hang-forever', {
+        method: 'GET',
+        signal: abortCtrl.signal,
+      });
+      const abortAssertion = expect(abortPromise).rejects.toThrow(/aborted/i);
+      await vi.advanceTimersByTimeAsync(50);
+      const reqId = String(capturedRestReqs[1]?.client_request_id);
+      abortCtrl.abort();
+      await abortAssertion;
+      expect(closeCalls).toContain(reqId);
+
+      // 4. Hang exceeding full 20,000ms (5000 + 15000) DOES timeout with IPC_FETCH_TIMEOUT & cancels on Rust!
+      const hangPromise = ipcFetch('/api/plane1/hang-forever', { method: 'GET' });
+      const hangAssertion = expect(hangPromise).rejects.toMatchObject({
+        code: 'IPC_FETCH_TIMEOUT',
+      });
+      await vi.advanceTimersByTimeAsync(19_900);
+      const hangReqId = String(capturedRestReqs[2]?.client_request_id);
+      expect(closeCalls).not.toContain(hangReqId);
+      await vi.advanceTimersByTimeAsync(200);
+      await hangAssertion;
+      expect(closeCalls).toContain(hangReqId);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

@@ -18,7 +18,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -830,6 +830,7 @@ struct FetchRegistryInner {
 
 pub struct InFlightFetchRegistry {
     inner: Mutex<FetchRegistryInner>,
+    activity_hook: OnceLock<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl Default for InFlightFetchRegistry {
@@ -845,6 +846,16 @@ pub struct ReservedFetchHandle {
     request_id: String,
     instance_id: u64,
     handle: Arc<ActiveFetchHandle>,
+}
+
+impl ReservedFetchHandle {
+    pub fn request_id(&self) -> &str {
+        &self.request_id
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.handle.cancelled.load(Ordering::SeqCst)
+    }
 }
 
 impl std::fmt::Debug for ReservedFetchHandle {
@@ -869,6 +880,19 @@ impl InFlightFetchRegistry {
                 active: HashMap::new(),
                 pre_cancelled: VecDeque::new(),
             }),
+            activity_hook: OnceLock::new(),
+        }
+    }
+
+    /// Registers a wait-free activity notifier (P1-01). Always invoked STRICTLY AFTER dropping
+    /// the registry mutex to guarantee an acyclic lock graph.
+    pub fn bind_activity_hook(&self, hook: Arc<dyn Fn() + Send + Sync>) {
+        let _ = self.activity_hook.set(hook);
+    }
+
+    fn notify_activity(&self) {
+        if let Some(hook) = self.activity_hook.get() {
+            hook();
         }
     }
 
@@ -883,43 +907,58 @@ impl InFlightFetchRegistry {
         request_id: String,
         session_generation: u64,
     ) -> Result<ReservedFetchHandle, SecurityError> {
-        let mut guard = self.inner.lock().map_err(|_| {
-            SecurityError::new("FETCH_REGISTRY_POISONED", "In-flight fetch registry poisoned")
-        })?;
-        if let Some(pos) = guard.pre_cancelled.iter().position(|id| id == &request_id) {
-            guard.pre_cancelled.remove(pos);
-            return Err(SecurityError::new(
-                "IPC_REQUEST_CANCELLED",
-                "Desktop IPC request was cancelled before dispatch",
-            ));
-        }
-        if guard.active.contains_key(&request_id) {
-            return Err(SecurityError::new(
-                "DUPLICATE_REQUEST_ID",
-                "Desktop IPC request_id is already active",
-            ));
-        }
-        let handle = Arc::new(ActiveFetchHandle::new(session_generation));
-        let instance_id = handle.instance_id;
-        guard.active.insert(request_id.clone(), Arc::clone(&handle));
-        Ok(ReservedFetchHandle {
-            registry: Arc::clone(self),
-            request_id,
-            instance_id,
-            handle,
-        })
+        let reserved = {
+            let mut guard = self.inner.lock().map_err(|_| {
+                SecurityError::new("FETCH_REGISTRY_POISONED", "In-flight fetch registry poisoned")
+            })?;
+            if let Some(pos) = guard.pre_cancelled.iter().position(|id| id == &request_id) {
+                guard.pre_cancelled.remove(pos);
+                return Err(SecurityError::new(
+                    "IPC_REQUEST_CANCELLED",
+                    "Desktop IPC request was cancelled before dispatch",
+                ));
+            }
+            if guard.active.contains_key(&request_id) {
+                return Err(SecurityError::new(
+                    "DUPLICATE_REQUEST_ID",
+                    "Desktop IPC request_id is already active",
+                ));
+            }
+            let handle = Arc::new(ActiveFetchHandle::new(session_generation));
+            let instance_id = handle.instance_id;
+            guard.active.insert(request_id.clone(), Arc::clone(&handle));
+            ReservedFetchHandle {
+                registry: Arc::clone(self),
+                request_id,
+                instance_id,
+                handle,
+            }
+        };
+        // P1-01: Run wait-free activity update strictly AFTER releasing registry mutex!
+        self.notify_activity();
+        Ok(reserved)
     }
 
     fn unregister(&self, request_id: &str, expected_instance_id: u64) {
-        if let Ok(mut guard) = self.inner.lock() {
-            let matches = guard
-                .active
-                .get(request_id)
-                .map(|existing| existing.instance_id == expected_instance_id)
-                .unwrap_or(false);
-            if matches {
-                guard.active.remove(request_id);
+        let removed = {
+            if let Ok(mut guard) = self.inner.lock() {
+                let matches = guard
+                    .active
+                    .get(request_id)
+                    .map(|existing| existing.instance_id == expected_instance_id)
+                    .unwrap_or(false);
+                if matches {
+                    guard.active.remove(request_id).is_some()
+                } else {
+                    false
+                }
+            } else {
+                false
             }
+        };
+        // P1-01: Invoke activity hook strictly AFTER dropping registry mutex!
+        if removed {
+            self.notify_activity();
         }
     }
 
@@ -946,6 +985,7 @@ impl InFlightFetchRegistry {
         };
         if let Some(handle) = removed {
             handle.cancel();
+            self.notify_activity();
             Ok(true)
         } else {
             Ok(false)
@@ -1289,6 +1329,7 @@ struct SseRegistryInner {
 
 pub struct SseStreamRegistry {
     inner: Mutex<SseRegistryInner>,
+    activity_hook: OnceLock<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl Default for SseStreamRegistry {
@@ -1310,6 +1351,10 @@ pub struct ReservedSseStream {
 impl ReservedSseStream {
     pub fn stream_id(&self) -> &str {
         &self.stream_id
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.handle.cancelled.load(Ordering::SeqCst)
     }
 
     fn disarm(&mut self) {
@@ -1341,6 +1386,19 @@ impl SseStreamRegistry {
                 streams: HashMap::new(),
                 pre_closed: VecDeque::new(),
             }),
+            activity_hook: OnceLock::new(),
+        }
+    }
+
+    /// Registers a wait-free activity notifier (P1-01). Always invoked STRICTLY AFTER dropping
+    /// the registry mutex to guarantee an acyclic lock graph.
+    pub fn bind_activity_hook(&self, hook: Arc<dyn Fn() + Send + Sync>) {
+        let _ = self.activity_hook.set(hook);
+    }
+
+    fn notify_activity(&self) {
+        if let Some(hook) = self.activity_hook.get() {
+            hook();
         }
     }
 
@@ -1356,50 +1414,65 @@ impl SseStreamRegistry {
         stream_id: String,
         session_generation: u64,
     ) -> Result<ReservedSseStream, SecurityError> {
-        let mut guard = self.inner.lock().map_err(|_| {
-            SecurityError::new("SSE_REGISTRY_POISONED", "SSE stream registry lock poisoned")
-        })?;
-        if let Some(pos) = guard
-            .pre_closed
-            .iter()
-            .position(|(id, gen)| id == &stream_id && (*gen == 0 || *gen == session_generation))
-        {
-            guard.pre_closed.remove(pos);
-            return Err(SecurityError::new(
-                "IPC_SSE_CANCELLED",
-                "SSE stream was closed before open registration",
-            ));
-        }
-        if guard.streams.contains_key(&stream_id) {
-            return Err(SecurityError::new(
-                "DUPLICATE_STREAM_ID",
-                "SSE stream_id is already registered",
-            ));
-        }
-        let handle = Arc::new(ActiveSseStream::new(session_generation));
-        let instance_id = handle.instance_id;
-        guard
-            .streams
-            .insert(stream_id.clone(), Arc::clone(&handle));
-        Ok(ReservedSseStream {
-            registry: Arc::clone(self),
-            stream_id,
-            instance_id,
-            handle,
-            armed: true,
-        })
+        let reserved = {
+            let mut guard = self.inner.lock().map_err(|_| {
+                SecurityError::new("SSE_REGISTRY_POISONED", "SSE stream registry lock poisoned")
+            })?;
+            if let Some(pos) = guard
+                .pre_closed
+                .iter()
+                .position(|(id, gen)| id == &stream_id && (*gen == 0 || *gen == session_generation))
+            {
+                guard.pre_closed.remove(pos);
+                return Err(SecurityError::new(
+                    "IPC_SSE_CANCELLED",
+                    "SSE stream was closed before open registration",
+                ));
+            }
+            if guard.streams.contains_key(&stream_id) {
+                return Err(SecurityError::new(
+                    "DUPLICATE_STREAM_ID",
+                    "SSE stream_id is already registered",
+                ));
+            }
+            let handle = Arc::new(ActiveSseStream::new(session_generation));
+            let instance_id = handle.instance_id;
+            guard
+                .streams
+                .insert(stream_id.clone(), Arc::clone(&handle));
+            ReservedSseStream {
+                registry: Arc::clone(self),
+                stream_id,
+                instance_id,
+                handle,
+                armed: true,
+            }
+        };
+        // P1-01: Run wait-free activity update strictly AFTER releasing registry mutex!
+        self.notify_activity();
+        Ok(reserved)
     }
 
     fn remove(&self, stream_id: &str, expected_instance_id: u64) {
-        if let Ok(mut guard) = self.inner.lock() {
-            let matches = guard
-                .streams
-                .get(stream_id)
-                .map(|existing| existing.instance_id == expected_instance_id)
-                .unwrap_or(false);
-            if matches {
-                guard.streams.remove(stream_id);
+        let removed = {
+            if let Ok(mut guard) = self.inner.lock() {
+                let matches = guard
+                    .streams
+                    .get(stream_id)
+                    .map(|existing| existing.instance_id == expected_instance_id)
+                    .unwrap_or(false);
+                if matches {
+                    guard.streams.remove(stream_id).is_some()
+                } else {
+                    false
+                }
+            } else {
+                false
             }
+        };
+        // P1-01: Invoke activity hook strictly AFTER dropping registry mutex!
+        if removed {
+            self.notify_activity();
         }
     }
 
@@ -1446,6 +1519,7 @@ impl SseStreamRegistry {
         };
         if let Some(handle) = removed {
             handle.cancel();
+            self.notify_activity();
             Ok(DesktopApiSseCloseReceipt {
                 stream_id: trimmed.to_string(),
                 closed: true,
