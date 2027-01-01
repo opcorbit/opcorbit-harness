@@ -2247,3 +2247,81 @@ export async function confirmHumanAction(
     message: '未配置原生或独立高危人工确认桥接，拒绝签发单次人工确认票据。',
   } satisfies SecurityCommandError;
 }
+
+type SpeechAction =
+  | { action: 'check_status' | 'stop' }
+  | { action: 'start'; locale?: string; user_initiated: boolean };
+
+type SpeechStatus =
+  | { state: 'idle' }
+  | { state: 'requesting_permission' | 'listening' | 'stopping'; session_id: number }
+  | { state: 'degraded'; hint: string };
+
+export type DesktopSpeechEvent = {
+  session_id: number;
+  kind: 'partial' | 'final' | 'discarded';
+  text: string;
+  hint?: string;
+};
+
+// Never render a platform exception, path or unrecognized reason supplied by IPC.
+function speechHint(code: unknown): string {
+  switch (code) {
+    case 'SPEECH_PERMISSION_DENIED':
+      return '听写权限未开启，可在系统设置中允许麦克风和语音识别。';
+    case 'SPEECH_PERMISSION_RESTRICTED':
+      return '系统限制了听写权限，可继续打字。';
+    case 'SPEECH_REQUIRES_APP_BUNDLE_PLIST':
+      return '请从应用程序打开 OpcOrbit 以使用听写。';
+    case 'ON_DEVICE_SPEECH_UNAVAILABLE':
+      return '当前语言暂不支持本机听写，可继续打字。';
+    case 'SPEECH_RECOGNITION_FAILED':
+      return '本机听写中断，请重试，可继续打字。';
+    case 'SPEECH_AUDIO_INPUT_UNAVAILABLE':
+      return '麦克风不可用，请检查输入设备。';
+    case 'SPEECH_BACKGROUND_RECORDING_FORBIDDEN':
+      return '请回到主窗口后再开始听写。';
+    case 'UNAUTHENTICATED':
+    case 'SESSION_REVOKED_OR_LOCKED':
+      return '请重新登录后再使用听写。';
+    default:
+      return '本机听写暂不可用，可继续打字。';
+  }
+}
+
+function speechId(id: unknown): id is number {
+  return typeof id === 'number' && Number.isSafeInteger(id) && id > 0;
+}
+
+export async function desktopSpeechAction(action: SpeechAction): Promise<SpeechStatus> {
+  try {
+    const data = await invoke<Record<string, unknown>>('desktop_speech_action', { action });
+    const { state, session_id } = data;
+    if (state === 'idle') return { state };
+    if ((state === 'listening' || state === 'requesting_permission' || state === 'stopping')
+      && speechId(session_id)) return { state, session_id };
+    return { state: 'degraded', hint: speechHint(data.reason_code) };
+  } catch (error) {
+    return { state: 'degraded', hint: speechHint((error as { code?: unknown } | null)?.code) };
+  }
+}
+
+export async function listenDesktopSpeechEvents(accept: (event: DesktopSpeechEvent) => void) {
+  // Shared bridge consumers can run without the desktop event runtime.
+  const { listen } = await import('@tauri-apps/api/event');
+  const off = await listen<unknown>('opcorbit://speech-event', ({ payload }) => {
+    if (!payload || typeof payload !== 'object') return;
+    const { session_id, kind, text, reason_code } = payload as Record<string, unknown>;
+    if (!speechId(session_id)) return;
+    if (kind === 'discarded') {
+      accept({ session_id, kind, text: '', hint: reason_code ? speechHint(reason_code) : undefined });
+    } else if ((kind === 'partial' || kind === 'final') && typeof text === 'string'
+      && text.length <= 8192 && Array.from(text).length <= 4096) {
+      accept({ session_id, kind, text });
+    }
+  }, { target: 'main' });
+  return async () => {
+    // Tauri's unlisten may reject if the webview has already gone away.
+    try { await off(); } catch { /* disposed */ }
+  };
+}

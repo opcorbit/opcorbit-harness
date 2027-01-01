@@ -39,6 +39,15 @@ describe('D0-4: Parameterized macOS inside-out signing & minimal entitlements (A
   it('validates exact parsed dictionaries for main-app.entitlements.plist (zero JIT) and node24-sidecar.entitlements.plist (allow-jit ONLY)', () => {
     const result = validateEntitlementsFiles();
     expect(result.mainEntitlements).toEqual(EXPECTED_MAIN_APP_ENTITLEMENTS);
+    expect(result.mainEntitlements).toEqual({
+      'com.apple.security.network.client': true,
+      'com.apple.security.device.audio-input': true,
+    });
+    expect([...MAIN_APP_FORBIDDEN_ENTITLEMENTS].sort()).toEqual([
+      'com.apple.security.cs.allow-jit',
+      'com.apple.security.cs.allow-unsigned-executable-memory',
+      'com.apple.security.cs.disable-library-validation',
+    ]);
     expect(result.sidecarEntitlements).toEqual(EXPECTED_NODE24_SIDECAR_ENTITLEMENTS);
 
     for (const forbidden of MAIN_APP_FORBIDDEN_ENTITLEMENTS) {

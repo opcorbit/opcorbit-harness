@@ -7,7 +7,7 @@
  *
  * Guarantees:
  *   1. Exact entitlement dictionary validation via `plutil -convert json -o -` (macOS):
- *      - `main-app.entitlements.plist` === `{ "com.apple.security.network.client": true }`
+ *      - `main-app.entitlements.plist` === `{ "com.apple.security.network.client": true, "com.apple.security.device.audio-input": true }`
  *      - `node24-sidecar.entitlements.plist` === `{ "com.apple.security.cs.allow-jit": true }`
  *   2. True containment post-order traversal: every nested binary/dylib/sidecar inside any
  *      ancestor `.framework` or bundle is signed strictly BEFORE its enclosing parent container,
@@ -40,6 +40,7 @@ export const NODE24_SIDECAR_ENTITLEMENTS_PATH = path.join(
 
 export const EXPECTED_MAIN_APP_ENTITLEMENTS = Object.freeze({
   'com.apple.security.network.client': true,
+  'com.apple.security.device.audio-input': true,
 });
 
 export const EXPECTED_NODE24_SIDECAR_ENTITLEMENTS = Object.freeze({
