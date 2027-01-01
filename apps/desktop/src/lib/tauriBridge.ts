@@ -1119,6 +1119,14 @@ export interface DesktopIpcFetchOptions {
    * `defaultTimeoutMs + wakeGraceMs`. Explicit caller `AbortSignal` still aborts instantaneously.
    */
   wakeGraceMs?: number;
+  /**
+   * W4 PR-a (`G-PRA-P1-01`): When `true` and `wakeGraceMs > 0`, defers caller `TimeoutError`
+   * aborts (e.g. `AbortSignal.timeout(8000)` from `checkAccess` on `GET /api/plane1/health`)
+   * to the bounded `defaultTimeoutMs + wakeGraceMs` JS ceiling while preserving instantaneous
+   * cancellation for explicit non-`TimeoutError` aborts (`AbortError`, unmount, custom cancel).
+   * Defaults to `false`.
+   */
+  deferHealthTimeoutSignalDuringWake?: boolean;
 }
 
 const MAX_JS_SSE_EARLY_QUEUE_EVENTS = 256;
@@ -1350,6 +1358,25 @@ function createTimeoutError(): SecurityCommandError {
   };
 }
 
+function isPlane1HealthProbeRequest(method: string, normalizedPath: string): boolean {
+  if (method !== 'GET') return false;
+  const pathname = normalizedPath.split('?', 1)[0] ?? normalizedPath;
+  return pathname === '/api/plane1/health';
+}
+
+function isTimeoutAbortSignal(signal: AbortSignal | null | undefined): boolean {
+  if (!signal?.aborted) return false;
+  const reason = signal.reason as { name?: unknown } | null | undefined;
+  return typeof reason === 'object' && reason !== null && reason.name === 'TimeoutError';
+}
+
+function isEffectivelyAborted(
+  signal: AbortSignal | null | undefined,
+  deferTimeoutSignal: boolean,
+): boolean {
+  return Boolean(signal?.aborted) && !(deferTimeoutSignal && isTimeoutAbortSignal(signal));
+}
+
 /**
  * Races an async Promise against BOTH an optional `AbortSignal` and an optional absolute
  * `deadlineMs`, removing all listeners & timers immediately on settlement (P1-02 / P1-03).
@@ -1360,8 +1387,9 @@ function raceWithAbortAndDeadline<T>(
   deadlineMs: number | null,
   onAbort?: () => void,
   onTimeout?: () => void,
+  deferTimeoutSignal = false,
 ): Promise<T> {
-  if (signal?.aborted) {
+  if (isEffectivelyAborted(signal, deferTimeoutSignal)) {
     onAbort?.();
     return Promise.reject(createAbortError());
   }
@@ -1369,7 +1397,8 @@ function raceWithAbortAndDeadline<T>(
     onTimeout?.();
     return Promise.reject(createTimeoutError());
   }
-  if (!signal && deadlineMs === null) {
+  const activeSignal = signal && !signal.aborted ? signal : null;
+  if (!activeSignal && deadlineMs === null) {
     return promise;
   }
   return new Promise<T>((resolve, reject) => {
@@ -1381,18 +1410,23 @@ function raceWithAbortAndDeadline<T>(
         globalThis.clearTimeout(timer);
         timer = null;
       }
-      signal?.removeEventListener('abort', handleAbort);
+      activeSignal?.removeEventListener('abort', handleAbort);
     };
 
     const handleAbort = () => {
       if (settled) return;
+      if (deferTimeoutSignal && isTimeoutAbortSignal(activeSignal)) {
+        // G-PRA-P1-01: Defer caller `TimeoutError` (e.g. checkAccess 8s health probe) to
+        // `jsDeadlineMs` (`defaultTimeoutMs + wakeGraceMs`) during managed cold wake.
+        return;
+      }
       settled = true;
       cleanup();
       onAbort?.();
       reject(createAbortError());
     };
 
-    signal?.addEventListener('abort', handleAbort, { once: true });
+    activeSignal?.addEventListener('abort', handleAbort, { once: true });
 
     if (deadlineMs !== null) {
       const remaining = Math.max(0, deadlineMs - Date.now());
@@ -1446,6 +1480,8 @@ export function createDesktopIpcFetchImpl(
     options.wakeGraceMs > 0
       ? options.wakeGraceMs
       : 0;
+  const deferHealthTimeoutSignalDuringWake =
+    options?.deferHealthTimeoutSignalDuringWake === true;
 
   return (async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
     const requestObj = isRequestObject(input) ? input : null;
@@ -1455,7 +1491,7 @@ export function createDesktopIpcFetchImpl(
     const jsDeadlineMs =
       ioDeadlineMs !== null ? ioDeadlineMs + wakeGraceMs : null;
 
-    if (signal?.aborted) {
+    if (signal?.aborted && !isTimeoutAbortSignal(signal)) {
       throw createAbortError();
     }
     if (ioDeadlineMs !== null && Date.now() >= ioDeadlineMs) {
@@ -1465,14 +1501,30 @@ export function createDesktopIpcFetchImpl(
     const method = (init?.method ?? requestObj?.method ?? 'GET').toUpperCase();
     const path = normalizeIpcPathFromFetchInput(input);
     const headers = sanitizeClientIpcHeaders(input, init);
+    const acceptHeader = headers.accept ?? '';
+    const isSse = acceptHeader.toLowerCase().includes('text/event-stream');
+    const shouldDeferTimeoutSignal =
+      !isSse &&
+      deferHealthTimeoutSignalDuringWake &&
+      wakeGraceMs > 0 &&
+      jsDeadlineMs !== null &&
+      isPlane1HealthProbeRequest(method, path);
+
+    if (isEffectivelyAborted(signal, shouldDeferTimeoutSignal)) {
+      throw createAbortError();
+    }
+
     // P1-02 / P1-03: Race async body serialization (e.g. slow Blob) against signal & I/O deadline!
     const serializedBody = await raceWithAbortAndDeadline(
       serializeFetchBody(init?.body, requestObj),
       signal,
       ioDeadlineMs,
+      undefined,
+      undefined,
+      shouldDeferTimeoutSignal,
     );
 
-    if (signal?.aborted) {
+    if (isEffectivelyAborted(signal, shouldDeferTimeoutSignal)) {
       throw createAbortError();
     }
     // Keep Rust hot-path `request.timeout_ms` bounded by `defaultTimeoutMs` (<= 5s);
@@ -1482,9 +1534,6 @@ export function createDesktopIpcFetchImpl(
     if (remainingTimeoutMs !== undefined && remainingTimeoutMs <= 0) {
       throw createTimeoutError();
     }
-
-    const acceptHeader = headers.accept ?? '';
-    const isSse = acceptHeader.toLowerCase().includes('text/event-stream');
 
     if (isSse) {
       const sseMethod: 'GET' | 'POST' = method === 'POST' ? 'POST' : 'GET';
@@ -1729,8 +1778,9 @@ export function createDesktopIpcFetchImpl(
       jsDeadlineMs,
       cancelRestOnRust,
       cancelRestOnRust,
+      shouldDeferTimeoutSignal,
     );
-    if (signal?.aborted) {
+    if (isEffectivelyAborted(signal, shouldDeferTimeoutSignal)) {
       cancelRestOnRust();
       throw createAbortError();
     }
@@ -1838,9 +1888,19 @@ export async function desktopRuntimeHygiene(
   action: RuntimeHygieneAction = { action: 'inspect' },
 ): Promise<RuntimeHygieneSnapshot> {
   if (isTauriRuntime()) {
-    return invoke<RuntimeHygieneSnapshot>('desktop_runtime_hygiene', {
+    const snap = await invoke<RuntimeHygieneSnapshot>('desktop_runtime_hygiene', {
       request: action,
     });
+    // PR-A-S2-02: Enforce symmetrical C3 secret-key & origin sanitization on refreshed session view!
+    if (snap && snap.refreshed_session_view != null) {
+      return {
+        ...snap,
+        refreshed_session_view: validateSanitizedSessionView(
+          snap.refreshed_session_view,
+        ),
+      };
+    }
+    return snap;
   }
   throw {
     code: 'HYGIENE_UNAVAILABLE',

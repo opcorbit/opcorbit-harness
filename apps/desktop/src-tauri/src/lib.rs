@@ -185,7 +185,7 @@ pub enum AuthorizedHumanConfirmDispatch {
 /// - Owns the single shared partitioned `DesktopAuthStateStore`, `Plane1RuntimeManager`,
 ///   `SseStreamRegistry`, `InFlightFetchRegistry`, and `QuickDraftStore`.
 /// - Enforces fail-closed auth gating across ALL business commands (fetch, SSE, confirm, artifacts, quick drafts, runtime hygiene).
-/// - Strict acyclic lock order: `sign_in_gate -> exit_persistence_gate -> session -> { partition_mutex, runtime.state -> runtime.session_lock_reason -> (fetch_registry | sse_registry) }`.
+/// - Strict acyclic lock order: `sign_in_gate -> exit_persistence_gate -> session -> { partition_mutex, runtime.state -> runtime.session_lock_reason -> (fetch_registry | sse_registry) }` (with leaf `watchdog_handle -> watchdog_stop` strictly outside all business locks).
 pub struct DesktopSessionCoordinator {
     auth_store: Arc<DesktopAuthStateStore>,
     runtime: Arc<Plane1RuntimeManager>,
@@ -197,6 +197,7 @@ pub struct DesktopSessionCoordinator {
     exit_persistence_gate: Mutex<()>,
     last_cache_cleanup: Mutex<Option<CacheCleanupReport>>,
     watchdog_stop: Arc<(Mutex<bool>, Condvar)>,
+    watchdog_handle: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
 impl Drop for DesktopSessionCoordinator {
@@ -253,6 +254,7 @@ impl DesktopSessionCoordinator {
             exit_persistence_gate: Mutex::new(()),
             last_cache_cleanup: Mutex::new(None),
             watchdog_stop: Arc::new((Mutex::new(false), Condvar::new())),
+            watchdog_handle: Mutex::new(None),
         }
     }
 
@@ -277,15 +279,44 @@ impl DesktopSessionCoordinator {
             exit_persistence_gate: Mutex::new(()),
             last_cache_cleanup: Mutex::new(None),
             watchdog_stop: Arc::new((Mutex::new(false), Condvar::new())),
+            watchdog_handle: Mutex::new(None),
         }
     }
 
-    /// Starts the idle hibernation watchdog backed by `Arc<(Mutex<bool>, Condvar)>`.
-    /// Immediately wakes and exits when `stop_idle_watchdog()` / `handle_app_exit()` fires.
+    /// Starts the idle hibernation watchdog backed by `Weak<Self>` + `Arc<(Mutex<bool>, Condvar)>`
+    /// (`PR-A-P1-02`):
+    /// - Holds ONLY `Weak<Self>` while sleeping so `DesktopSessionCoordinator::drop` stays reachable.
+    /// - Idempotent: ignores duplicate calls while an active watchdog thread is still running,
+    ///   and refuses to spawn once `stop_idle_watchdog()` / `handle_app_exit()` has fired.
+    /// - Stores `JoinHandle` in leaf mutex `watchdog_handle` so `stop_idle_watchdog()` joins any
+    ///   in-flight `-TERM -> -KILL` reap cleanly before process exit.
     pub fn start_idle_watchdog(self: &Arc<Self>, poll_interval: Duration) {
-        let coord = Arc::clone(self);
+        let mut handle_slot = match self.watchdog_handle.lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        if let Some(existing) = handle_slot.as_ref() {
+            if !existing.is_finished() {
+                return;
+            }
+        }
+        let (stop_lock, _) = &*self.watchdog_stop;
+        let already_stopped = match stop_lock.lock() {
+            Ok(g) => *g,
+            Err(e) => *e.into_inner(),
+        };
+        if already_stopped {
+            return;
+        }
+        if let Some(stale) = handle_slot.take() {
+            if stale.thread().id() != std::thread::current().id() {
+                let _ = stale.join();
+            }
+        }
+
+        let weak_coord = Arc::downgrade(self);
         let stop_pair = Arc::clone(&self.watchdog_stop);
-        let _ = std::thread::Builder::new()
+        if let Ok(join_handle) = std::thread::Builder::new()
             .name("opcorbit-idle-watchdog".to_string())
             .spawn(move || {
                 let (lock, cvar) = &*stop_pair;
@@ -304,21 +335,49 @@ impl DesktopSessionCoordinator {
                     }
                     if wait_res.timed_out() {
                         drop(guard);
+                        let Some(coord) = weak_coord.upgrade() else {
+                            break;
+                        };
                         let _ = coord.maybe_hibernate_if_idle();
+                        // Drop upgraded strong Arc BEFORE re-entering Condvar wait so
+                        // `DesktopSessionCoordinator::drop` remains reachable during sleep!
+                        drop(coord);
                         guard = match lock.lock() {
                             Ok(g) => g,
                             Err(_) => return,
                         };
                     }
                 }
-            });
+            })
+        {
+            *handle_slot = Some(join_handle);
+        }
     }
 
     pub fn stop_idle_watchdog(&self) {
-        let (lock, cvar) = &*self.watchdog_stop;
-        if let Ok(mut stopped) = lock.lock() {
-            *stopped = true;
-            cvar.notify_all();
+        let handle = {
+            let mut handle_slot = match self.watchdog_handle.lock() {
+                Ok(g) => g,
+                Err(e) => e.into_inner(),
+            };
+            let (lock, cvar) = &*self.watchdog_stop;
+            match lock.lock() {
+                Ok(mut stopped) => {
+                    *stopped = true;
+                    cvar.notify_all();
+                }
+                Err(e) => {
+                    *e.into_inner() = true;
+                    cvar.notify_all();
+                }
+            }
+            handle_slot.take()
+        };
+        if let Some(join_handle) = handle {
+            // Skip self-join if the final strong `Arc` dropped on the watchdog thread itself.
+            if join_handle.thread().id() != std::thread::current().id() {
+                let _ = join_handle.join();
+            }
         }
     }
 
@@ -1492,7 +1551,24 @@ impl DesktopSessionCoordinator {
 
         match action {
             RuntimeHygieneAction::Inspect => {
-                // Passive read-only inspection: MUST NOT call `touch_activity()`!
+                // Passive read-only inspection: MUST NOT call `touch_activity()` and MUST NOT wake!
+                // PR-A-S2-01: When authenticated & unlocked with an active runtime, include sanitized
+                // metadata so clicking the Hygiene pill refreshes topbar port/PID after an auto-wake.
+                if let Ok(summary) = self.auth_store.summarize_partition(&active_fp) {
+                    if !summary.pending_revoke_locked
+                        && self.verify_session_generation_active(session_gen).is_ok()
+                    {
+                        if let Some(view) = self.runtime.snapshot_active_session_view(
+                            Some(&summary),
+                            true,
+                            session_gen,
+                        ) {
+                            if !view.locked && view.authenticated {
+                                refreshed_session_view = Some(view);
+                            }
+                        }
+                    }
+                }
             }
             RuntimeHygieneAction::RunCacheCleanup => {
                 self.runtime.touch_activity();
@@ -7133,6 +7209,8 @@ while :; do /bin/sleep 0.05; done
         wd_handle.join().expect("watchdog stress thread must complete");
 
         // 4. Passive Inspect MUST NOT reset idle timer -> hibernation fires on schedule!
+        //    PR-A-S2-01: When active & unlocked, Inspect also populates sanitized refreshed_session_view
+        //    WITHOUT calling touch_activity(), and returns None once hibernated WITHOUT waking!
         coord.runtime().set_idle_timeout_ms_for_test(50);
         clock_ms.store(3_000, Ordering::Release);
         coord.runtime().touch_activity();
@@ -7148,6 +7226,12 @@ while :; do /bin/sleep 0.05; done
                 )
                 .expect("passive inspect");
             assert_eq!(snap.lifecycle_phase, RuntimeLifecyclePhase::RunningManaged);
+            let refreshed = snap
+                .refreshed_session_view
+                .as_ref()
+                .expect("active Inspect must populate sanitized refreshed_session_view (PR-A-S2-01)");
+            assert!(refreshed.authenticated && !refreshed.locked);
+            assert_eq!(refreshed.api_base_url.as_deref(), Some(url.as_str()));
         }
         assert!(
             coord.runtime().idle_elapsed_ms() >= 55,
@@ -7157,6 +7241,23 @@ while :; do /bin/sleep 0.05; done
             coord.maybe_hibernate_if_idle(),
             HibernateCheckOutcome::Hibernated { .. }
         ));
+        let hibernated_inspect = coord
+            .handle_runtime_hygiene(
+                RuntimeHygieneAction::Inspect,
+                &cache_root,
+                &forbidden,
+                &data_dir,
+                true,
+            )
+            .expect("passive inspect while hibernated");
+        assert_eq!(
+            hibernated_inspect.lifecycle_phase,
+            RuntimeLifecyclePhase::Hibernated
+        );
+        assert!(
+            hibernated_inspect.refreshed_session_view.is_none(),
+            "Inspect while Hibernated must return refreshed_session_view=None and NEVER wake"
+        );
 
         coord.handle_app_exit();
         stop_srv.store(true, Ordering::SeqCst);
@@ -7975,6 +8076,205 @@ while :; do /bin/sleep 0.05; done
         assert_eq!(chg_err.code, "RUNTIME_INSTANCE_CHANGED");
 
         coord.handle_app_exit();
+        stop_srv.store(true, Ordering::SeqCst);
+        srv.join().expect("join srv");
+    }
+
+    #[test]
+    fn test_pr_a_p1_02_watchdog_weak_arc_allows_drop_and_is_idempotent() {
+        struct DropSentinel(Arc<AtomicBool>);
+        impl Drop for DropSentinel {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        let tmp = TempDir::new().expect("tempdir");
+        let (clock, _clock_ms) = TestAtomicClock::new(1_000);
+        let dropped_flag = Arc::new(AtomicBool::new(false));
+        let sentinel = DropSentinel(Arc::clone(&dropped_flag));
+        let rt = Arc::new(Plane1RuntimeManager::with_clock_and_spawner_for_test(
+            clock,
+            1_800_000,
+            2_500,
+            move |_dir| {
+                let _keep = &sentinel;
+                Err(SecurityError::new("UNUSED", "unused spawner"))
+            },
+        ));
+        let coord = Arc::new(DesktopSessionCoordinator::with_components(
+            Arc::new(DesktopAuthStateStore::new(tmp.path().join("auth-wd-drop"))),
+            rt,
+            Arc::new(SseStreamRegistry::new()),
+            Arc::new(InFlightFetchRegistry::new()),
+            Arc::new(QuickDraftStore::new()),
+        ));
+
+        // Start watchdog twice -> idempotent (single thread, zero duplicate spawn) & ONLY Weak ref held!
+        coord.start_idle_watchdog(Duration::from_secs(30));
+        let first_tid = coord
+            .watchdog_handle
+            .lock()
+            .expect("watchdog_handle")
+            .as_ref()
+            .expect("watchdog started")
+            .thread()
+            .id();
+        coord.start_idle_watchdog(Duration::from_secs(30));
+        let second_tid = coord
+            .watchdog_handle
+            .lock()
+            .expect("watchdog_handle")
+            .as_ref()
+            .expect("watchdog still present")
+            .thread()
+            .id();
+        assert_eq!(first_tid, second_tid, "start_idle_watchdog must be idempotent");
+        assert_eq!(
+            Arc::strong_count(&coord),
+            1,
+            "Watchdog thread must hold ONLY Weak<DesktopSessionCoordinator>, never strong Arc"
+        );
+
+        // Drop Arc<DesktopSessionCoordinator> directly WITHOUT calling handle_app_exit():
+        // Drop MUST run immediately, wake the 30s Condvar sleep, and join the watchdog thread!
+        let drop_start = std::time::Instant::now();
+        drop(coord);
+        let elapsed = drop_start.elapsed();
+        assert!(
+            dropped_flag.load(Ordering::Acquire),
+            "DesktopSessionCoordinator::drop MUST run when final strong Arc drops (zero Arc cycle)"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "Drop must wake and join sleeping watchdog promptly, took {:?}",
+            elapsed
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_pr_a_p1_02_handle_app_exit_joins_watchdog_mid_reap_until_child_esrch() {
+        use std::os::unix::process::CommandExt;
+
+        let tmp = TempDir::new().expect("tempdir");
+        let data_dir = tmp.path().join("plane1-runtime");
+        let (port, stop_srv, srv) = spawn_ok_plane1_mock_server();
+        let url = format!("http://127.0.0.1:{}", port);
+
+        let (clock, clock_ms) = TestAtomicClock::new(1_000);
+        let spawned_pid = Arc::new(Mutex::new(0u32));
+        let spawned_pid_c = Arc::clone(&spawned_pid);
+        let url_c = url.clone();
+        let rt = Arc::new(Plane1RuntimeManager::with_clock_and_spawner_for_test(
+            clock,
+            50,
+            2_500,
+            move |_dir| {
+                // Ignore SIGTERM so kill_and_wait_child_pgid exercises the full 1500ms -TERM -> -KILL reap window!
+                let mut cmd = std::process::Command::new("/bin/sh");
+                cmd.args(["-c", "trap '' TERM; while true; do sleep 1; done"])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null());
+                cmd.process_group(0);
+                let child = cmd.spawn().expect("spawn term-ignoring child");
+                let pid = child.id();
+                thread::sleep(Duration::from_millis(40));
+                *spawned_pid_c.lock().expect("pid") = pid;
+                Ok(plane1_runtime::ManagedSpawnLaunch {
+                    api_base_url: url_c.clone(),
+                    session_token: plane1_runtime::generate_csprng_secret("p1tok", 24)
+                        .expect("tok"),
+                    human_confirm_hmac_secret: plane1_runtime::generate_csprng_secret(
+                        "p1hcsec", 32,
+                    )
+                    .expect("hmac"),
+                    child: plane1_runtime::ManagedChildGuard::new(child),
+                    runtime_pid: Some(pid),
+                })
+            },
+        ));
+        let coord = Arc::new(DesktopSessionCoordinator::with_components(
+            Arc::new(DesktopAuthStateStore::new(tmp.path().join("auth-wd-exit-join"))),
+            rt,
+            Arc::new(SseStreamRegistry::new()),
+            Arc::new(InFlightFetchRegistry::new()),
+            Arc::new(QuickDraftStore::new()),
+        ));
+        let fp = compute_issuer_fingerprint("http://127.0.0.1:3000", "wd-exit-join");
+        coord
+            .complete_native_sign_in(
+                PartitionedCredentialBundle {
+                    issuer_fingerprint: fp,
+                    tenant_id: "tenant_w4a".to_string(),
+                    actor_id: "actor_w4a".to_string(),
+                    principal_summary: "wdjoin@local".to_string(),
+                    bearer_assertion: "bearer_wd_join".to_string(),
+                    policy_epoch: 1,
+                    control_epoch: 1,
+                },
+                &data_dir,
+            )
+            .expect("sign in");
+        let old_pid = *spawned_pid.lock().expect("pid");
+        assert!(old_pid > 0 && is_os_pid_alive(old_pid));
+
+        // Start fast-polling watchdog and advance clock past idle threshold to trigger mid-reap window.
+        coord.start_idle_watchdog(Duration::from_millis(15));
+        clock_ms.store(2_000, Ordering::Release);
+
+        // Wait deterministically until watchdog has taken active child and entered `Hibernating` (mid-reap).
+        let wait_start = std::time::Instant::now();
+        let mut caught_mid_reap = false;
+        while wait_start.elapsed() < Duration::from_secs(3) {
+            if coord.runtime().diagnostics_snapshot().lifecycle_phase
+                == RuntimeLifecyclePhase::Hibernating
+            {
+                caught_mid_reap = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            caught_mid_reap,
+            "Watchdog must enter Hibernating mid-reap phase for slow/TERM-ignoring managed child"
+        );
+        assert!(
+            is_os_pid_alive(old_pid),
+            "Managed child PID {} must still be alive mid-reap before handle_app_exit()",
+            old_pid
+        );
+
+        // Call handle_app_exit() mid-reap: MUST join watchdog until -TERM -> -KILL finishes and PID is ESRCH!
+        let exit_start = std::time::Instant::now();
+        coord.handle_app_exit();
+        let exit_elapsed = exit_start.elapsed();
+        assert!(
+            exit_elapsed >= Duration::from_millis(200),
+            "handle_app_exit() must block joining watchdog mid-reap instead of returning immediately ({:?})",
+            exit_elapsed
+        );
+
+        // Immediately upon return (ZERO extra sleep), child PGID must be completely reaped (ESRCH)!
+        #[cfg(target_os = "macos")]
+        {
+            let rc = unsafe { libc::kill(old_pid as libc::pid_t, 0) };
+            let errno = std::io::Error::last_os_error().raw_os_error();
+            assert_eq!(
+                rc, -1,
+                "Old managed PID {} must be fully reaped before handle_app_exit() returns",
+                old_pid
+            );
+            assert_eq!(
+                errno,
+                Some(libc::ESRCH),
+                "kill(old_pid, 0) must return ESRCH immediately after handle_app_exit()"
+            );
+        }
+        #[cfg(not(target_os = "macos"))]
+        assert!(!is_os_pid_alive(old_pid));
+
         stop_srv.store(true, Ordering::SeqCst);
         srv.join().expect("join srv");
     }

@@ -12,6 +12,7 @@ import {
   computePlane1HostMountKey,
   mergeRefreshedSessionMetadata,
   resolveLocalPlane1FetchTimeoutMs,
+  runGuardedHygieneAction,
 } from '../App';
 import {
   F04_DEFAULT_FILENAME,
@@ -1323,9 +1324,9 @@ describe('R0-04b & Item 102 C5/C6: Persistent BYOS top bar, narrow-window re-log
     expect(popoverHtml).not.toContain('/Users/');
     expect(popoverHtml).not.toContain('session_token');
 
-    // 3. P1-03: tauri_ipc_zero_credential includes 15s wakeGraceMs (5000 + 15000 = 20000ms)
-    expect(MANAGED_RUNTIME_WAKE_GRACE_MS).toBe(15_000);
-    expect(resolveLocalPlane1FetchTimeoutMs('tauri_ipc_zero_credential')).toBe(20_000);
+    // 3. P1-03 + Bugbot #5114470336: tauri_ipc_zero_credential includes 21s wakeGraceMs (5000 + 21000 = 26000ms > 20500ms Rust worst-case)
+    expect(MANAGED_RUNTIME_WAKE_GRACE_MS).toBe(21_000);
+    expect(resolveLocalPlane1FetchTimeoutMs('tauri_ipc_zero_credential')).toBe(26_000);
     expect(resolveLocalPlane1FetchTimeoutMs('browser_preview_bridge')).toBe(5_000);
 
     // 4. P2-01: Waking onto a new random loopback port preserves <Plane1ThinHostApp> mount key (0 unmount / 0 adapter rebuild)
@@ -1362,6 +1363,156 @@ describe('R0-04b & Item 102 C5/C6: Persistent BYOS top bar, narrow-window re-log
     // 5. Source wiring invariants in App.tsx
     const appSrc = fs.readFileSync(path.resolve(LIB_DIR, '../App.tsx'), 'utf8');
     expect(appSrc).toContain('wakeGraceMs: MANAGED_RUNTIME_WAKE_GRACE_MS');
+    expect(appSrc).toContain('deferHealthTimeoutSignalDuringWake: true');
     expect(appSrc).toContain('key={plane1HostMountKey}');
+  });
+
+  it('W4 PR-a (PR-A-P1-01): mergeRefreshedSessionMetadata is strictly Fail-Closed and stale hygiene/wake responses cannot resurrect C01-revoked sessions', async () => {
+    const afterWake: SanitizedSessionView = {
+      connected: true,
+      runtime_connected: true,
+      authenticated: true,
+      locked: false,
+      lock_reason: null,
+      session_generation: 7,
+      issuer_fingerprint: 'e'.repeat(64),
+      principal_summary: 'owner@local',
+      execution_mode: 'byos_internal_self_use',
+      transport_mode: 'tauri_ipc_zero_credential',
+      api_base_url: 'http://127.0.0.1:50099',
+      browser_target_url: 'http://127.0.0.1:50099/__local-browser-target?tag=desktop-live',
+      runtime_pid: 2222,
+      allowed_origins: ['tauri://localhost'],
+      clean_exit_state: 'dirty',
+      pending_revoke_locked: false,
+    };
+
+    // 1. prev === null (after C01 revoke cleared plane1Session) MUST stay null — NEVER resurrect!
+    expect(mergeRefreshedSessionMetadata(null, afterWake)).toBeNull();
+
+    // 2. prev.locked === true MUST stay locked unchanged!
+    const lockedSession: SanitizedSessionView = {
+      ...afterWake,
+      authenticated: false,
+      locked: true,
+      lock_reason: 'SESSION_REVOKED_OR_LOCKED',
+      api_base_url: null,
+      runtime_pid: null,
+    };
+    expect(mergeRefreshedSessionMetadata(lockedSession, afterWake)).toBe(lockedSession);
+
+    // 3. prev.authenticated === false (even if locked=false) MUST return prev unchanged!
+    const unauthSession: SanitizedSessionView = {
+      ...afterWake,
+      authenticated: false,
+      locked: false,
+    };
+    expect(mergeRefreshedSessionMetadata(unauthSession, afterWake)).toBe(unauthSession);
+
+    // 4. Mismatched session_generation or transport_mode MUST return prev unchanged!
+    const newerGenSession: SanitizedSessionView = {
+      ...afterWake,
+      session_generation: 8,
+      api_base_url: 'http://127.0.0.1:51000',
+      runtime_pid: 3333,
+    };
+    expect(mergeRefreshedSessionMetadata(newerGenSession, afterWake)).toBe(newerGenSession);
+
+    const diffTransportSession: SanitizedSessionView = {
+      ...afterWake,
+      transport_mode: 'browser_preview_bridge',
+    };
+    expect(mergeRefreshedSessionMetadata(diffTransportSession, afterWake)).toBe(diffTransportSession);
+
+    // 5. Stale view-generation guard: C01 revoke bumps sessionViewGenerationRef while wake is in-flight ->
+    //    late resolve MUST NOT write snapshot, session, error, or loading!
+    let viewGen = 10;
+    let resolveWake!: (snap: import('./tauriBridge').RuntimeHygieneSnapshot) => void;
+    const wakePromise = new Promise<import('./tauriBridge').RuntimeHygieneSnapshot>((resolve) => {
+      resolveWake = resolve;
+    });
+    const loadingCalls: boolean[] = [];
+    const errorCalls: Array<string | null> = [];
+    const snapshotCalls: unknown[] = [];
+    const refreshedCalls: SanitizedSessionView[] = [];
+
+    const runningResolve = runGuardedHygieneAction({
+      action: { action: 'wake_managed_runtime' },
+      expectedViewGen: viewGen,
+      getCurrentViewGen: () => viewGen,
+      runHygiene: () => wakePromise,
+      setLoading: (l) => loadingCalls.push(l),
+      setError: (e) => errorCalls.push(e),
+      setSnapshot: (s) => snapshotCalls.push(s),
+      onRefreshedSessionView: (v) => refreshedCalls.push(v),
+    });
+
+    expect(loadingCalls).toEqual([true]);
+    expect(errorCalls).toEqual([null]);
+
+    // Simulate C01 revoke bumping view generation before wake resolves
+    viewGen = 11;
+    resolveWake({
+      lifecycle_phase: 'running_managed',
+      runtime_ownership: 'managed',
+      accept_first_mouse_enabled: true,
+      idle_timeout_secs: 1800,
+      idle_elapsed_secs: 0,
+      hibernation_count: 1,
+      wake_count: 1,
+      last_hibernated_at_ms: 1_700_000_000_000,
+      last_woke_at_ms: 1_700_000_010_000,
+      active_fetch_count: 0,
+      active_sse_count: 0,
+      in_flight_human_confirms: 0,
+      host_pid: 4242,
+      managed_runtime_pid: 2222,
+      host_rss_bytes: 50_000_000,
+      host_phys_footprint_bytes: 40_000_000,
+      managed_rss_bytes: 30_000_000,
+      managed_phys_footprint_bytes: 20_000_000,
+      cache_scope: 'app_cache/opcorbit-cache',
+      cache_bytes: 0,
+      cache_files: 0,
+      cache_max_bytes: 256 * 1024 * 1024,
+      cache_ttl_secs: 604800,
+      last_cleanup: null,
+      refreshed_session_view: afterWake,
+    });
+    await runningResolve;
+
+    expect(snapshotCalls).toEqual([]);
+    expect(refreshedCalls).toEqual([]);
+    expect(errorCalls).toEqual([null]);
+    expect(loadingCalls).toEqual([true]); // finally MUST skip setLoading(false) on stale viewGen!
+
+    // 6. Same guard on rejection path: stale error after revoke MUST NOT overwrite hygieneError or loading!
+    let rejectWake!: (err: unknown) => void;
+    const failPromise = new Promise<import('./tauriBridge').RuntimeHygieneSnapshot>((_, reject) => {
+      rejectWake = reject;
+    });
+    const errLoadingCalls: boolean[] = [];
+    const errErrorCalls: Array<string | null> = [];
+    const runningReject = runGuardedHygieneAction({
+      action: { action: 'inspect' },
+      expectedViewGen: viewGen,
+      getCurrentViewGen: () => viewGen,
+      runHygiene: () => failPromise,
+      setLoading: (l) => errLoadingCalls.push(l),
+      setError: (e) => errErrorCalls.push(e),
+      setSnapshot: () => {},
+      onRefreshedSessionView: () => {},
+    });
+    viewGen = 12;
+    rejectWake({ code: 'SESSION_REVOKED_OR_LOCKED', message: 'revoked' });
+    await runningReject;
+    expect(errErrorCalls).toEqual([null]);
+    expect(errLoadingCalls).toEqual([true]);
+
+    // 7. Source wiring check: App.tsx handleRunHygieneAction MUST capture sessionViewGenerationRef before awaiting!
+    const appSrc = fs.readFileSync(path.resolve(LIB_DIR, '../App.tsx'), 'utf8');
+    expect(appSrc).toMatch(
+      /handleRunHygieneAction[\s\S]*?const expectedViewGen = sessionViewGenerationRef\.current;[\s\S]*?runGuardedHygieneAction\(/,
+    );
   });
 });

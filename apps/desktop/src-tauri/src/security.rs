@@ -1168,7 +1168,7 @@ pub fn inspect_capabilities_manifest(
             BlockedCapabilityItem {
                 capability: "window:cross-window-escalation".to_string(),
                 status: "DENIED".to_string(),
-                rationale: "二维窗口-命令鉴权矩阵：main 仅限 9 命令，quick-capture 仅限 submit_quick_draft/hide_quick_capture，拒绝跨窗越权与未授权窗口".to_string(),
+                rationale: "二维窗口-命令鉴权矩阵：main 仅限 10 命令，quick-capture 仅限 submit_quick_draft/hide_quick_capture，拒绝跨窗越权与未授权窗口".to_string(),
             },
             BlockedCapabilityItem {
                 capability: "remote-untrusted-origin".to_string(),

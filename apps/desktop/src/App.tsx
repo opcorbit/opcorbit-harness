@@ -75,12 +75,13 @@ import { F05CapabilitiesPanel } from './components/F05CapabilitiesPanel';
 import { InternalSelfUseBanner } from './components/InternalSelfUseBanner';
 
 const LOCAL_PLANE1_FETCH_TIMEOUT_MS = 5000;
-export const MANAGED_RUNTIME_WAKE_GRACE_MS = 15_000;
+export const MANAGED_RUNTIME_WAKE_GRACE_MS = 21_000;
 
 /**
- * W4 PR-a (`P1-03`): For `tauri_ipc_zero_credential` paths, include the 15s managed cold-wake
- * grace window (5000 + 15000 = 20000ms) so JS AbortController timers do not prematurely cancel
- * a 5–15s cold wake before Rust completes startup + health verification.
+ * W4 PR-a (`P1-03` + Bugbot #5114470336): For `tauri_ipc_zero_credential` paths, include the 21s
+ * managed cold-wake grace window (5000 + 21000 = 26000ms > 20500ms worst-case Rust wake:
+ * 2500ms reap + 15000ms startup + 3000ms health probe) so JS timers do not prematurely cancel
+ * a cold wake before Rust completes startup + health verification.
  */
 export function resolveLocalPlane1FetchTimeoutMs(
   transportMode: string | null | undefined,
@@ -108,33 +109,76 @@ export function computePlane1HostMountKey(
 }
 
 /**
- * W4 PR-a (`P2-01`): Refreshes display metadata (`api_base_url`, `runtime_pid`, `execution_mode`)
- * after a managed wake without altering `session_generation` or forcing adapter reconstruction.
+ * W4 PR-a (`P2-01` + `PR-A-P1-01` Fail-Closed): Refreshes display metadata (`api_base_url`,
+ * `runtime_pid`, `execution_mode`) after a managed wake/inspect ONLY when both `prev` and
+ * `refreshed` are authenticated, unlocked, and match `transport_mode` + `session_generation`.
+ * In ALL other cases (including `prev === null` after C01 revoke, `prev.locked`, or mismatched
+ * generation), returns `prev` unchanged so stale wake responses can NEVER resurrect a session.
  */
 export function mergeRefreshedSessionMetadata(
   prev: SanitizedSessionView | null,
   refreshed: SanitizedSessionView | null,
 ): SanitizedSessionView | null {
-  if (!refreshed || !refreshed.authenticated || refreshed.locked) {
+  if (
+    !prev ||
+    !prev.authenticated ||
+    prev.locked ||
+    !refreshed ||
+    !refreshed.authenticated ||
+    refreshed.locked ||
+    prev.transport_mode !== refreshed.transport_mode ||
+    prev.session_generation !== refreshed.session_generation
+  ) {
     return prev;
   }
-  if (!prev) {
-    return refreshed;
+  return {
+    ...prev,
+    runtime_connected: refreshed.runtime_connected,
+    api_base_url: refreshed.api_base_url,
+    browser_target_url: refreshed.browser_target_url,
+    runtime_pid: refreshed.runtime_pid,
+    execution_mode: refreshed.execution_mode,
+  };
+}
+
+/**
+ * W4 PR-a (`PR-A-P1-01`): Serializes hygiene/wake state updates against `sessionViewGenerationRef`
+ * so a C01 revoke occurring mid-await discards all late snapshot, session, error, and loading
+ * mutations across `try`, `catch`, and `finally`.
+ */
+export async function runGuardedHygieneAction(params: {
+  action: RuntimeHygieneAction;
+  expectedViewGen: number;
+  getCurrentViewGen: () => number;
+  runHygiene: (action: RuntimeHygieneAction) => Promise<RuntimeHygieneSnapshot>;
+  setLoading: (loading: boolean) => void;
+  setError: (error: string | null) => void;
+  setSnapshot: (snap: RuntimeHygieneSnapshot) => void;
+  onRefreshedSessionView: (view: SanitizedSessionView) => void;
+}): Promise<void> {
+  params.setLoading(true);
+  params.setError(null);
+  try {
+    const snap = await params.runHygiene(params.action);
+    if (params.getCurrentViewGen() !== params.expectedViewGen) {
+      return;
+    }
+    params.setSnapshot(snap);
+    if (snap.refreshed_session_view) {
+      params.onRefreshedSessionView(snap.refreshed_session_view);
+    }
+  } catch (err) {
+    if (params.getCurrentViewGen() !== params.expectedViewGen) {
+      return;
+    }
+    const normalized = normalizeSecurityError(err);
+    params.setError(`${normalized.code}: ${normalized.message}`);
+  } finally {
+    if (params.getCurrentViewGen() !== params.expectedViewGen) {
+      return;
+    }
+    params.setLoading(false);
   }
-  if (
-    prev.transport_mode === 'tauri_ipc_zero_credential' &&
-    prev.session_generation === refreshed.session_generation
-  ) {
-    return {
-      ...prev,
-      runtime_connected: refreshed.runtime_connected,
-      api_base_url: refreshed.api_base_url,
-      browser_target_url: refreshed.browser_target_url,
-      runtime_pid: refreshed.runtime_pid,
-      execution_mode: refreshed.execution_mode,
-    };
-  }
-  return refreshed;
 }
 
 export function formatMemoryBytesCompact(bytes: number | null | undefined): string {
@@ -590,14 +634,20 @@ export function App() {
       tauriNativeMode ||
       plane1Session?.transport_mode === 'tauri_ipc_zero_credential'
     ) {
-      // P1-03: Keep Rust hot-path timeout_ms <= 5000ms while giving JS a 15s cold-wake grace window!
+      // P1-03 + G-PRA-P1-01 + Bugbot #5114470336: Keep Rust hot-path timeout_ms <= 5000ms while
+      // giving JS a 21s cold-wake grace window (total 26s > 20.5s Rust worst-case wake) and
+      // deferring `checkAccess` GET /api/plane1/health 8s TimeoutError probes during wake!
       return createDesktopIpcFetchImpl({
         defaultTimeoutMs: LOCAL_PLANE1_FETCH_TIMEOUT_MS,
         wakeGraceMs: MANAGED_RUNTIME_WAKE_GRACE_MS,
+        deferHealthTimeoutSignalDuringWake: true,
       });
     }
     return globalThis.fetch.bind(globalThis);
   }, [tauriNativeMode, plane1Session?.transport_mode]);
+
+  /** Monotonic desktop session view generation; bumped immediately on revoke to discard late startup/hygiene responses (P0-02 + PR-A-P1-01). */
+  const sessionViewGenerationRef = useRef<number>(1);
 
   // W4 PR-a: Runtime Hygiene & Diagnostics Popover state (strictly unmounted when unauthenticated)
   const [hygienePopoverOpen, setHygienePopoverOpen] = useState<boolean>(false);
@@ -613,6 +663,7 @@ export function App() {
     if (!isRuntimeSessionAuthenticated) {
       setHygienePopoverOpen(false);
       setHygieneSnapshot(null);
+      setHygieneLoading(false);
       setHygieneError(null);
     }
   }, [isRuntimeSessionAuthenticated]);
@@ -622,23 +673,23 @@ export function App() {
       if (!isRuntimeSessionAuthenticated) {
         return;
       }
-      setHygieneLoading(true);
-      setHygieneError(null);
-      try {
-        const snap = await desktopRuntimeHygiene(action);
-        setHygieneSnapshot(snap);
-        // P2-01: Update topbar display metadata after wake WITHOUT remounting or rebuilding adapter!
-        if (snap.refreshed_session_view) {
+      const expectedViewGen = sessionViewGenerationRef.current;
+      await runGuardedHygieneAction({
+        action,
+        expectedViewGen,
+        getCurrentViewGen: () => sessionViewGenerationRef.current,
+        runHygiene: desktopRuntimeHygiene,
+        setLoading: setHygieneLoading,
+        setError: setHygieneError,
+        setSnapshot: setHygieneSnapshot,
+        onRefreshedSessionView: (refreshedView) => {
+          // P2-01 + PR-A-P1-01: Update topbar display metadata after wake/inspect WITHOUT
+          // remounting or rebuilding adapter, and strictly Fail-Closed against C01 revoke!
           setPlane1Session((prev) =>
-            mergeRefreshedSessionMetadata(prev, snap.refreshed_session_view),
+            mergeRefreshedSessionMetadata(prev, refreshedView),
           );
-        }
-      } catch (err) {
-        const normalized = normalizeSecurityError(err);
-        setHygieneError(`${normalized.code}: ${normalized.message}`);
-      } finally {
-        setHygieneLoading(false);
-      }
+        },
+      });
     },
     [isRuntimeSessionAuthenticated],
   );
@@ -712,8 +763,6 @@ export function App() {
   const originGenRef = useRef<number>(1);
   const currentOriginRef = useRef<string>(ALLOWED_BACKEND_PRESETS[0].url);
   const channelGenRef = useRef<number>(1);
-  /** Monotonic desktop session view generation; bumped immediately on revoke to discard late startup responses (P0-02). */
-  const sessionViewGenerationRef = useRef<number>(1);
   /** Shared monotonic generation serializing login, modal-cancel, channel switch, revoke & signout (P1-02b). */
   const authChannelGenRef = useRef<number>(1);
   const loginPendingRef = useRef<boolean>(false);

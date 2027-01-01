@@ -587,6 +587,13 @@ pub fn run_scoped_cache_cleanup(
         if verify_dir_no_follow_identity(&subdir, &meta).is_err() {
             continue;
         }
+        // PR-A-S2-03: Re-verify full canonical ancestor prefix before removing empty subdirectory.
+        let Ok(canonical_subdir) = fs::canonicalize(&subdir) else {
+            continue;
+        };
+        if canonical_subdir == canonical_root || !canonical_subdir.starts_with(&canonical_root) {
+            continue;
+        }
         let is_empty = fs::read_dir(&subdir)
             .map(|mut rd| rd.next().is_none())
             .unwrap_or(false);
