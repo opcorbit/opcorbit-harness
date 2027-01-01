@@ -7,13 +7,29 @@ import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { chromium, type Browser, type BrowserContext, type Page, type Route } from 'playwright';
+import {
+  chromium,
+  type Browser,
+  type BrowserContext,
+  type CDPSession,
+  type Frame,
+  type Page,
+  type Route,
+  type WebSocketRoute,
+} from 'playwright';
 import { BrowserOpsEventEmitter } from './events.ts';
 import {
   BrowserActionGuard,
   computeInputValueSha256,
   type CaptchaPageProbeInput,
 } from './guard.ts';
+import {
+  assertDisjointPaths,
+  BrowserProfileManager,
+  parseProfileId,
+  resolveDefaultProfileRootDir,
+  type ProfileLockLease,
+} from './profiles.ts';
 import {
   type ActionTraceEntry,
   type BrowserOpsEngineOptions,
@@ -26,18 +42,32 @@ import {
   CloseSessionInputSchema,
   type CloseSessionResult,
   type ConsoleErrorEntry,
+  type CreateProfileInput,
+  CreateProfileInputSchema,
+  type CreateProfileResult,
+  type DeleteProfileInput,
+  DeleteProfileInputSchema,
+  type DeleteProfileResult,
   type ElementSemantics,
   type FillInput,
   FillInputSchema,
   type FillResult,
+  type ListProfilesInput,
+  ListProfilesInputSchema,
+  type ListProfilesResult,
   type NetworkFailureEntry,
   type OpenUrlInput,
   OpenUrlInputSchema,
   type OpenUrlResult,
+  type OpenWithProfileInput,
+  OpenWithProfileInputSchema,
+  type OpenWithProfileResult,
   type PolicyBlockedResult,
   type PreviewStateInput,
   PreviewStateInputSchema,
   type PreviewStateResult,
+  type ProfileErrorResult,
+  type ProfileId,
   REDACTED_VALUE,
   type ScreenshotArtifact,
   type ScreenshotFullPageInput,
@@ -65,12 +95,30 @@ const MAX_CONSOLE_ERRORS_STORED = 100;
 const MAX_NETWORK_FAILURES_STORED = 100;
 const MAX_TRACE_ENTRIES_STORED = 200;
 
+interface FetchRequestPausedEvent {
+  requestId: string;
+  request: { url: string; method?: string };
+  frameId?: string;
+  resourceType?: string;
+  responseErrorReason?: string;
+  responseStatusCode?: number;
+  responseHeaders?: Array<{ name: string; value: string }>;
+}
+
 interface ManagedSession {
   sessionId: string;
-  browser: Browser;
+  browser: Browser | null;
   context: BrowserContext;
   page: Page;
   ownsBrowser: boolean;
+  isPersistent: boolean;
+  profileId: ProfileId | null;
+  profileLockLease: ProfileLockLease | null;
+  cdpSession: CDPSession | null;
+  lastNavigationBlock: { url: string; reason: string } | null;
+  blockedFrameIds: Map<string, { url: string; reason: string }>;
+  blockedFrames: WeakMap<Frame, { url: string; reason: string }>;
+  releasePersistentResources: () => Promise<void>;
   artifactDir: string;
   screenshotSeq: number;
   viewport: { width: number; height: number };
@@ -93,6 +141,42 @@ function makeTraceId(): string {
   return `trc_${crypto.randomUUID().replace(/-/g, '')}`;
 }
 
+function safeRequestFrame(req: { frame: () => Frame }): Frame | undefined {
+  try {
+    return req.frame();
+  } catch {
+    return undefined;
+  }
+}
+
+function extractRefreshHeaderUrl(
+  refreshHeader: string | undefined,
+  baseUrl: string,
+): { targetUrl: string } | { malformed: string } | null {
+  if (!refreshHeader) return null;
+  const trimmed = refreshHeader.trim();
+  if (!trimmed) return null;
+  const sepIdx = trimmed.search(/[;,]/);
+  if (sepIdx === -1) return null;
+  let rest = trimmed.slice(sepIdx + 1).trim();
+  if (!rest) return null;
+  if (/^url\s*=/i.test(rest)) {
+    rest = rest.replace(/^url\s*=/i, '').trim();
+  }
+  if (
+    (rest.startsWith('"') && rest.endsWith('"')) ||
+    (rest.startsWith("'") && rest.endsWith("'"))
+  ) {
+    rest = rest.slice(1, -1).trim();
+  }
+  if (!rest) return null;
+  try {
+    return { targetUrl: new URL(rest, baseUrl).toString() };
+  } catch {
+    return { malformed: rest };
+  }
+}
+
 function sanitizeFileSegment(input: string): string {
   return input
     .toLowerCase()
@@ -113,8 +197,11 @@ function parsePngDimensions(buffer: Buffer): { width: number; height: number } {
 export class BrowserOpsEngine {
   readonly guard: BrowserActionGuard;
   readonly events: BrowserOpsEventEmitter;
+  readonly profileManager: BrowserProfileManager;
+  readonly profileRootDir: string;
 
   private readonly sessions = new Map<string, ManagedSession>();
+  private readonly pendingSessionIds = new Set<string>();
   private readonly artifactRootDir: string;
   private readonly defaultViewport: { width: number; height: number };
   private readonly headless: boolean;
@@ -134,6 +221,12 @@ export class BrowserOpsEngine {
     this.events = events ?? new BrowserOpsEventEmitter();
     this.artifactRootDir =
       options.artifactDir ?? path.join(os.tmpdir(), 'opcorbit-browser-ops');
+    this.profileRootDir =
+      options.profileRootDir ?? resolveDefaultProfileRootDir(this.artifactRootDir);
+    this.profileManager = new BrowserProfileManager({
+      profileRootDir: this.profileRootDir,
+      artifactRootDir: this.artifactRootDir,
+    });
     this.defaultViewport = options.viewport ?? DEFAULT_VIEWPORT;
     this.headless = options.headless ?? true;
     this.launchArgs = options.launchArgs ?? [];
@@ -146,91 +239,528 @@ export class BrowserOpsEngine {
     this.defaultTimeoutMs = options.defaultTimeoutMs ?? DEFAULT_TIMEOUT_MS;
   }
 
-  getActiveSessionCount(): number {
-    return this.sessions.size;
-  }
-
-  listActiveSessionIds(): string[] {
-    return [...this.sessions.keys()];
-  }
-
-  async closeAllSessions(options: { purgeArtifacts?: boolean } = {}): Promise<void> {
-    const ids = [...this.sessions.keys()];
-    for (const sessionId of ids) {
-      await this.closeSession({
-        sessionId,
-        purgeArtifacts: options.purgeArtifacts,
-      });
-    }
-  }
-
-  private async ensureSession(sessionId: string): Promise<ManagedSession> {
-    const existing = this.sessions.get(sessionId);
-    if (existing && existing.status !== 'closed') {
-      return existing;
-    }
-
-    const sessionArtifactDir = path.join(
-      this.artifactRootDir,
-      sanitizeFileSegment(sessionId),
-    );
-    await fs.mkdir(sessionArtifactDir, { recursive: true });
-
-    let browser: Browser;
-    let ownsBrowser = true;
-    if (this.cdpEndpointUrl) {
-      browser = await chromium.connectOverCDP(this.cdpEndpointUrl);
-      ownsBrowser = false;
-    } else {
-      browser = await chromium.launch({
-        headless: this.headless,
-        executablePath: this.executablePath,
-        args: ['--no-first-run', '--disable-gpu', ...this.launchArgs],
-      });
-    }
-
-    const context = await browser.newContext({
+  protected launchPersistentBrowserContext(realUserDataDir: string): Promise<BrowserContext> {
+    return chromium.launchPersistentContext(realUserDataDir, {
+      executablePath: this.executablePath,
+      headless: this.headless,
+      args: [
+        '--no-first-run',
+        '--no-default-browser-check',
+        '--disable-gpu',
+        ...this.launchArgs,
+      ],
       viewport: this.defaultViewport,
       locale: this.locale,
       timezoneId: this.timezoneId,
+      serviceWorkers: 'block',
+    });
+  }
+
+  private async isUrlAllowedForResource(
+    rawUrl: string,
+    resourceType?: string,
+  ): Promise<{ allowed: boolean; reason: string }> {
+    if (rawUrl === 'about:blank') {
+      return { allowed: true, reason: 'about:blank allowed' };
+    }
+    if (
+      resourceType !== undefined &&
+      resourceType !== 'Document' &&
+      (rawUrl.startsWith('data:') || rawUrl.startsWith('blob:'))
+    ) {
+      return { allowed: true, reason: 'Inline subresource allowed' };
+    }
+    const decision = await this.guard.validateUrlWithDns(rawUrl);
+    return { allowed: decision.allowed, reason: decision.reason };
+  }
+
+  private consumeLastNavigationBlock(
+    session: ManagedSession,
+  ): { url: string; reason: string } | null {
+    const block = session.lastNavigationBlock;
+    session.lastNavigationBlock = null;
+    return block;
+  }
+
+  private async resetPageToBlank(page: Page): Promise<void> {
+    if (page.isClosed()) return;
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      if (page.isClosed() || page.url() === 'about:blank') return;
+      try {
+        await page.goto('about:blank', { waitUntil: 'commit', timeout: 3000 });
+        if (page.url() === 'about:blank') return;
+      } catch {
+        // Retry once a competing blocked navigation settles
+      }
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+  }
+
+  private async getPageMainFrameId(
+    context: BrowserContext,
+    page: Page,
+  ): Promise<string | null> {
+    if (page.isClosed()) return null;
+    let pageCdp: CDPSession | null = null;
+    try {
+      pageCdp = await context.newCDPSession(page);
+      const { frameTree } = (await pageCdp.send('Page.getFrameTree')) as {
+        frameTree?: { frame?: { id?: string } };
+      };
+      return frameTree?.frame?.id ?? null;
+    } catch {
+      return null;
+    } finally {
+      if (pageCdp) {
+        await pageCdp.detach().catch(() => undefined);
+      }
+    }
+  }
+
+  private classifyPostNavigationBlockError(
+    session: ManagedSession,
+    error: unknown,
+  ): { url: string; reason: string } | null {
+    const errMsg = error instanceof Error ? error.message : String(error);
+    const isBlockedByClient = errMsg.includes('ERR_BLOCKED_BY_CLIENT');
+    const isNavDestroyed =
+      errMsg.includes('Execution context was destroyed') ||
+      errMsg.includes('Cannot find context with specified id') ||
+      errMsg.includes('frame was detached');
+
+    if (!isBlockedByClient && !isNavDestroyed) {
+      return null;
+    }
+
+    const navBlock = this.consumeLastNavigationBlock(session);
+    const currentUrl = session.page.isClosed() ? '' : session.page.url();
+    const landedOnErrorPage = currentUrl.startsWith('chrome-error://');
+
+    if (isBlockedByClient || navBlock !== null || landedOnErrorPage) {
+      return {
+        url: navBlock?.url ?? (currentUrl || 'chrome-error://chromewebdata/'),
+        reason:
+          navBlock?.reason ??
+          'Secondary navigation blocked by URL policy (ERR_BLOCKED_BY_CLIENT)',
+      };
+    }
+    return null;
+  }
+
+  private async checkPostNavigationSecondaryBlock(
+    session: ManagedSession,
+    expectedUrl: string,
+    refreshHeader?: string,
+  ): Promise<{ url: string; reason: string } | null> {
+    const trailingBlock = this.consumeLastNavigationBlock(session);
+    if (trailingBlock) {
+      return trailingBlock;
+    }
+
+    const settledUrl = session.page.isClosed() ? '' : session.page.url();
+    if (settledUrl && settledUrl !== expectedUrl) {
+      const settledDecision = await this.guard.validateUrlWithDns(settledUrl);
+      if (!settledDecision.allowed) {
+        return {
+          url: settledUrl,
+          reason: `Secondary navigation blocked: ${settledDecision.reason}`,
+        };
+      }
+    }
+
+    const refreshTarget = extractRefreshHeaderUrl(refreshHeader, expectedUrl);
+    if (refreshTarget) {
+      if ('malformed' in refreshTarget) {
+        return {
+          url: refreshTarget.malformed,
+          reason: `Blocked malformed Refresh redirect header: "${refreshTarget.malformed}"`,
+        };
+      }
+      const refreshDecision = await this.guard.validateUrlWithDns(refreshTarget.targetUrl);
+      if (!refreshDecision.allowed) {
+        return {
+          url: refreshTarget.targetUrl,
+          reason: `Blocked Refresh redirect to "${refreshTarget.targetUrl}": ${refreshDecision.reason}`,
+        };
+      }
+    }
+
+    return null;
+  }
+
+  private attachPopupGuard(session: ManagedSession, popup: Page): void {
+    let closedByGuard = false;
+    let policyBlockInfo: { url: string; reason: string } | null = null;
+
+    const closeBlockedPopup = (blockedUrl: string, reason: string): void => {
+      if (closedByGuard) return;
+      closedByGuard = true;
+      this.events.publish({
+        sessionId: session.sessionId,
+        type: 'action_blocked',
+        url: blockedUrl,
+        payload: {
+          action: session.isPersistent ? 'openWithProfile' : 'openUrl',
+          code: 'POLICY_URL_BLOCKED',
+          source: 'popup',
+          reason,
+        },
+      });
+      if (!popup.isClosed()) {
+        void popup.close().catch(() => undefined);
+      }
+    };
+
+    const resolveRecordedPolicyBlock = async (): Promise<{ url: string; reason: string } | null> => {
+      if (policyBlockInfo) return policyBlockInfo;
+      const frameBlock = session.blockedFrames.get(popup.mainFrame());
+      if (frameBlock) {
+        policyBlockInfo = frameBlock;
+        return frameBlock;
+      }
+      if (popup.isClosed()) return null;
+      let pageCdp: CDPSession | null = null;
+      try {
+        pageCdp = await session.context.newCDPSession(popup);
+        if (session.blockedFrameIds.size > 0) {
+          const { frameTree } = (await pageCdp.send('Page.getFrameTree')) as {
+            frameTree?: { frame?: { id?: string } };
+          };
+          const popupFrameId = frameTree?.frame?.id;
+          if (popupFrameId) {
+            const cdpBlock = session.blockedFrameIds.get(popupFrameId);
+            if (cdpBlock) {
+              session.blockedFrameIds.delete(popupFrameId);
+              policyBlockInfo = cdpBlock;
+              return cdpBlock;
+            }
+          }
+        }
+        const navHistory = (await pageCdp.send('Page.getNavigationHistory')) as {
+          currentIndex?: number;
+          entries?: Array<{ url?: string }>;
+        };
+        const entries = navHistory.entries ?? [];
+        const currentEntry =
+          typeof navHistory.currentIndex === 'number'
+            ? entries[navHistory.currentIndex]
+            : entries[entries.length - 1];
+        const attemptedUrl = currentEntry?.url ?? '';
+        if (
+          attemptedUrl &&
+          attemptedUrl !== 'about:blank' &&
+          !attemptedUrl.startsWith('chrome-error://')
+        ) {
+          const decision = await this.guard.validateUrlWithDns(attemptedUrl);
+          if (!decision.allowed) {
+            const block = {
+              url: attemptedUrl,
+              reason: `Blocked popup URL "${attemptedUrl}": ${decision.reason}`,
+            };
+            policyBlockInfo = block;
+            return block;
+          }
+        }
+      } catch {
+        return null;
+      } finally {
+        if (pageCdp) {
+          await pageCdp.detach().catch(() => undefined);
+        }
+      }
+      return null;
+    };
+
+    const checkPopupUrl = async (candidateUrl: string): Promise<void> => {
+      if (
+        closedByGuard ||
+        popup.isClosed() ||
+        candidateUrl === '' ||
+        candidateUrl === 'about:blank'
+      ) {
+        return;
+      }
+      if (candidateUrl.startsWith('chrome-error://')) {
+        // Only classify chrome-error:// as a policy violation when this popup was
+        // genuinely blocked by our policy (never misclassify ordinary network errors
+        // like ERR_CONNECTION_REFUSED on an allowlisted domain).
+        const block = await resolveRecordedPolicyBlock();
+        if (block) {
+          closeBlockedPopup(block.url, block.reason);
+        }
+        return;
+      }
+      const decision = await this.guard.validateUrlWithDns(candidateUrl);
+      if (!decision.allowed) {
+        const reason = `Blocked popup URL "${candidateUrl}": ${decision.reason}`;
+        policyBlockInfo = { url: candidateUrl, reason };
+        closeBlockedPopup(candidateUrl, reason);
+      }
+    };
+
+    popup.on('requestfailed', (req) => {
+      const reqFrame = safeRequestFrame(req);
+      if (
+        req.isNavigationRequest() &&
+        (reqFrame === undefined || reqFrame === popup.mainFrame())
+      ) {
+        const errText = req.failure()?.errorText ?? '';
+        if (errText.includes('ERR_BLOCKED_BY_CLIENT')) {
+          const reason = `Popup navigation blocked by policy (${errText})`;
+          policyBlockInfo = { url: req.url(), reason };
+          closeBlockedPopup(req.url(), reason);
+        }
+      }
     });
 
-    // Enforce URL policy at the network/navigation boundary so blocked hosts or redirects cannot load.
-    await context.route('**/*', async (route: Route) => {
+    popup.on('framenavigated', (frame) => {
+      if (frame === popup.mainFrame()) {
+        void checkPopupUrl(frame.url());
+      }
+    });
+
+    void checkPopupUrl(popup.url());
+  }
+
+  private async installContextGuard(session: ManagedSession): Promise<void> {
+    const recordBlock = (
+      blockedUrl: string,
+      reason: string,
+      options: {
+        resourceType?: string;
+        isMainFrame: boolean;
+        frameId?: string;
+        frame?: Frame;
+      },
+    ): void => {
+      const isDocument =
+        options.resourceType === undefined || options.resourceType === 'Document';
+      if (isDocument) {
+        if (options.isMainFrame) {
+          session.lastNavigationBlock = { url: blockedUrl, reason };
+        }
+        if (options.frameId) {
+          if (session.blockedFrameIds.size >= 200) {
+            const oldestKey = session.blockedFrameIds.keys().next().value;
+            if (oldestKey !== undefined) {
+              session.blockedFrameIds.delete(oldestKey);
+            }
+          }
+          session.blockedFrameIds.set(options.frameId, { url: blockedUrl, reason });
+        }
+        if (options.frame) {
+          session.blockedFrames.set(options.frame, { url: blockedUrl, reason });
+        }
+      }
+      this.events.publish({
+        sessionId: session.sessionId,
+        type: 'action_blocked',
+        url: blockedUrl,
+        payload: {
+          action: session.isPersistent ? 'openWithProfile' : 'openUrl',
+          code: 'POLICY_URL_BLOCKED',
+          resourceType: options.resourceType ?? 'unknown',
+          reason,
+        },
+      });
+    };
+
+    const browserRef = session.browser ?? session.context.browser();
+    if (!this.cdpEndpointUrl && browserRef) {
+      const mainFrameId = await this.getPageMainFrameId(session.context, session.page);
+      const cdp = await browserRef.newBrowserCDPSession();
+      session.cdpSession = cdp;
+      cdp.on('Fetch.requestPaused', (rawEvent: unknown) => {
+        void (async () => {
+          const event = rawEvent as FetchRequestPausedEvent;
+          const { requestId } = event;
+          const reqUrl = event.request?.url ?? '';
+          const isMainFrame = mainFrameId !== null && event.frameId === mainFrameId;
+          try {
+            if (event.responseErrorReason !== undefined) {
+              await cdp
+                .send('Fetch.failRequest', {
+                  requestId,
+                  errorReason: event.responseErrorReason as 'BlockedByClient',
+                })
+                .catch(() => undefined);
+              return;
+            }
+
+            if (event.responseStatusCode !== undefined) {
+              if (event.responseStatusCode >= 300 && event.responseStatusCode < 400) {
+                const locationHeaders = (event.responseHeaders ?? []).filter(
+                  (h) => h.name.toLowerCase() === 'location',
+                );
+                for (const header of locationHeaders) {
+                  let resolvedUrl: string;
+                  try {
+                    resolvedUrl = new URL(header.value, reqUrl).toString();
+                  } catch {
+                    recordBlock(
+                      header.value,
+                      `Blocked malformed 3xx redirect Location header: "${header.value}"`,
+                      {
+                        resourceType: event.resourceType,
+                        isMainFrame,
+                        frameId: event.frameId,
+                      },
+                    );
+                    await cdp
+                      .send('Fetch.failRequest', { requestId, errorReason: 'BlockedByClient' })
+                      .catch(() => undefined);
+                    return;
+                  }
+                  const decision = await this.guard.validateUrlWithDns(resolvedUrl);
+                  if (!decision.allowed) {
+                    recordBlock(
+                      resolvedUrl,
+                      `Blocked 3xx redirect to "${resolvedUrl}": ${decision.reason}`,
+                      {
+                        resourceType: event.resourceType,
+                        isMainFrame,
+                        frameId: event.frameId,
+                      },
+                    );
+                    await cdp
+                      .send('Fetch.failRequest', { requestId, errorReason: 'BlockedByClient' })
+                      .catch(() => undefined);
+                    return;
+                  }
+                }
+              }
+              await cdp.send('Fetch.continueResponse', { requestId }).catch(() => undefined);
+              return;
+            }
+
+            const decision = await this.isUrlAllowedForResource(reqUrl, event.resourceType);
+            if (!decision.allowed) {
+              recordBlock(reqUrl, decision.reason, {
+                resourceType: event.resourceType,
+                isMainFrame,
+                frameId: event.frameId,
+              });
+              await cdp
+                .send('Fetch.failRequest', { requestId, errorReason: 'BlockedByClient' })
+                .catch(() => undefined);
+              return;
+            }
+            await cdp.send('Fetch.continueRequest', { requestId }).catch(() => undefined);
+          } catch (error) {
+            recordBlock(
+              reqUrl,
+              `CDP Fetch guard error: ${error instanceof Error ? error.message : String(error)}`,
+              {
+                resourceType: event.resourceType,
+                isMainFrame,
+                frameId: event.frameId,
+              },
+            );
+            await cdp
+              .send('Fetch.failRequest', { requestId, errorReason: 'BlockedByClient' })
+              .catch(() => undefined);
+          }
+        })();
+      });
+
+      await cdp.send('Fetch.enable', {
+        patterns: [
+          { urlPattern: '*', requestStage: 'Request' },
+          { urlPattern: '*', requestStage: 'Response' },
+        ],
+      });
+    }
+
+    // Defense-in-depth Playwright route interception alongside Browser-level CDP Fetch
+    await session.context.route('**/*', async (route: Route) => {
       const req = route.request();
       const reqUrl = req.url();
-      if (reqUrl === 'about:blank') {
-        await route.continue();
-        return;
+      const resType = req.resourceType() === 'document' ? 'Document' : req.resourceType();
+      const reqFrame = safeRequestFrame(req);
+      const isMainFrame =
+        req.isNavigationRequest() &&
+        reqFrame !== undefined &&
+        reqFrame === session.page.mainFrame();
+      try {
+        const decision = await this.isUrlAllowedForResource(reqUrl, resType);
+        if (!decision.allowed) {
+          recordBlock(reqUrl, decision.reason, {
+            resourceType: resType,
+            isMainFrame,
+            frame: reqFrame,
+          });
+          await route.abort('blockedbyclient').catch(() => undefined);
+          return;
+        }
+        await route.continue().catch(() => undefined);
+      } catch (error) {
+        recordBlock(
+          reqUrl,
+          `Route guard error: ${error instanceof Error ? error.message : String(error)}`,
+          {
+            resourceType: resType,
+            isMainFrame,
+            frame: reqFrame,
+          },
+        );
+        await route.abort('blockedbyclient').catch(() => undefined);
       }
-      const decision = await this.guard.validateUrlWithDns(reqUrl);
-      if (!decision.allowed) {
-        await route.abort('blockedbyclient');
-        return;
-      }
-      await route.continue();
     });
 
-    const page = await context.newPage();
+    // Block SSRF via WebSocket Upgrade (ws:// / wss:// bypasses HTTP route & CDP Fetch)
+    await session.context.routeWebSocket('**/*', async (ws: WebSocketRoute) => {
+      const wsUrl = ws.url();
+      const rejectWs = async (reason: string): Promise<void> => {
+        this.events.publish({
+          sessionId: session.sessionId,
+          type: 'action_blocked',
+          url: wsUrl,
+          payload: {
+            action: session.isPersistent ? 'openWithProfile' : 'openUrl',
+            code: 'POLICY_URL_BLOCKED',
+            source: 'websocket',
+            reason,
+          },
+        });
+        await ws
+          .close({ code: 1008, reason: 'Blocked by URL policy' })
+          .catch(() => undefined);
+      };
 
-    const session: ManagedSession = {
-      sessionId,
-      browser,
-      context,
-      page,
-      ownsBrowser,
-      artifactDir: sessionArtifactDir,
-      screenshotSeq: 0,
-      viewport: { ...this.defaultViewport },
-      status: 'active',
-      latestScreenshot: null,
-      consoleErrors: [],
-      networkFailures: [],
-      actionTrace: [],
-      pendingHumanConfirmation: null,
-      captchaPaused: false,
-      updatedAt: new Date().toISOString(),
-    };
+      try {
+        let parsed: URL;
+        try {
+          parsed = new URL(wsUrl);
+        } catch {
+          await rejectWs(`Invalid WebSocket URL "${wsUrl}"`);
+          return;
+        }
+        if (parsed.protocol !== 'ws:' && parsed.protocol !== 'wss:') {
+          await rejectWs(`Unsupported WebSocket protocol "${parsed.protocol}"`);
+          return;
+        }
+        parsed.protocol = parsed.protocol === 'wss:' ? 'https:' : 'http:';
+        const decision = await this.guard.validateUrlWithDns(parsed.toString());
+        if (!decision.allowed) {
+          await rejectWs(`Blocked WebSocket "${wsUrl}": ${decision.reason}`);
+          return;
+        }
+        ws.connectToServer();
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error);
+        await rejectWs(`WebSocket guard error for "${wsUrl}": ${msg}`);
+      }
+    });
+
+    session.context.on('page', (popup) => {
+      if (popup !== session.page) {
+        this.attachPopupGuard(session, popup);
+      }
+    });
+  }
+
+  private attachPageObservers(session: ManagedSession): void {
+    const { sessionId, page } = session;
 
     page.on('console', (msg) => {
       if (msg.type() === 'error') {
@@ -318,19 +848,224 @@ export class BrowserOpsEngine {
         });
       }
     });
+  }
 
-    this.sessions.set(sessionId, session);
-    this.events.publish({
-      sessionId,
-      type: 'session_opened',
-      url: 'about:blank',
-      payload: {
-        viewport: session.viewport,
-        mode: this.cdpEndpointUrl ? 'cdp' : 'playwright_local',
+  private createManagedSession(params: {
+    sessionId: string;
+    browser: Browser | null;
+    context: BrowserContext;
+    page: Page;
+    ownsBrowser: boolean;
+    isPersistent: boolean;
+    profileId: ProfileId | null;
+    profileLockLease: ProfileLockLease | null;
+    artifactDir: string;
+  }): ManagedSession {
+    let releasePromise: Promise<void> | null = null;
+    const session: ManagedSession = {
+      sessionId: params.sessionId,
+      browser: params.browser,
+      context: params.context,
+      page: params.page,
+      ownsBrowser: params.ownsBrowser,
+      isPersistent: params.isPersistent,
+      profileId: params.profileId,
+      profileLockLease: params.profileLockLease,
+      cdpSession: null,
+      lastNavigationBlock: null,
+      blockedFrameIds: new Map(),
+      blockedFrames: new WeakMap(),
+      releasePersistentResources: () => {
+        if (!releasePromise) {
+          releasePromise = (async () => {
+            session.status = 'closed';
+            session.blockedFrameIds.clear();
+            if (this.sessions.get(session.sessionId) === session) {
+              this.sessions.delete(session.sessionId);
+            }
+            const cdp = session.cdpSession;
+            session.cdpSession = null;
+            if (cdp) {
+              await cdp.detach().catch(() => undefined);
+            }
+            const lease = session.profileLockLease;
+            session.profileLockLease = null;
+            if (lease) {
+              await this.profileManager.releaseProfileLock(lease).catch(() => undefined);
+            }
+          })();
+        }
+        return releasePromise;
       },
-    });
-
+      artifactDir: params.artifactDir,
+      screenshotSeq: 0,
+      viewport: { ...this.defaultViewport },
+      status: 'active',
+      latestScreenshot: null,
+      consoleErrors: [],
+      networkFailures: [],
+      actionTrace: [],
+      pendingHumanConfirmation: null,
+      captchaPaused: false,
+      updatedAt: new Date().toISOString(),
+    };
     return session;
+  }
+
+  getActiveSessionCount(): number {
+    return this.sessions.size;
+  }
+
+  listActiveSessionIds(): string[] {
+    return [...this.sessions.keys()];
+  }
+
+  async closeAllSessions(options: { purgeArtifacts?: boolean } = {}): Promise<void> {
+    const ids = [...this.sessions.keys()];
+    for (const sessionId of ids) {
+      await this.closeSession({
+        sessionId,
+        purgeArtifacts: options.purgeArtifacts,
+      });
+    }
+  }
+
+  private async ensureSession(
+    sessionId: string,
+    traceId: string,
+  ): Promise<{ session: ManagedSession } | { error: ProfileErrorResult }> {
+    if (this.pendingSessionIds.has(sessionId)) {
+      return {
+        error: {
+          ok: false,
+          code: 'SESSION_ALREADY_ACTIVE',
+          message: `Session "${sessionId}" is already starting`,
+          action: 'openUrl',
+          sessionId,
+          traceId,
+        },
+      };
+    }
+
+    const existing = this.sessions.get(sessionId);
+    if (existing && existing.status !== 'closed') {
+      return { session: existing };
+    }
+
+    this.pendingSessionIds.add(sessionId);
+    let browser: Browser | null = null;
+    let context: BrowserContext | null = null;
+    let createdSession: ManagedSession | null = null;
+    let ownsBrowser = true;
+    let sessionRegistered = false;
+
+    try {
+      const sessionArtifactDir = path.join(
+        this.artifactRootDir,
+        sanitizeFileSegment(sessionId),
+      );
+      const [disjointSession, disjointRoot] = await Promise.all([
+        assertDisjointPaths(sessionArtifactDir, this.profileRootDir),
+        assertDisjointPaths(this.artifactRootDir, this.profileRootDir),
+      ]);
+      if (!disjointSession.ok) {
+        return {
+          error: {
+            ...disjointSession,
+            action: 'openUrl',
+            sessionId,
+            traceId,
+          },
+        };
+      }
+      if (!disjointRoot.ok) {
+        return {
+          error: {
+            ...disjointRoot,
+            action: 'openUrl',
+            sessionId,
+            traceId,
+          },
+        };
+      }
+
+      await fs.mkdir(sessionArtifactDir, { recursive: true });
+
+      if (this.cdpEndpointUrl) {
+        browser = await chromium.connectOverCDP(this.cdpEndpointUrl);
+        ownsBrowser = false;
+      } else {
+        browser = await chromium.launch({
+          headless: this.headless,
+          executablePath: this.executablePath,
+          args: [
+            '--no-first-run',
+            '--no-default-browser-check',
+            '--disable-gpu',
+            ...this.launchArgs,
+          ],
+        });
+      }
+
+      context = await browser.newContext({
+        viewport: this.defaultViewport,
+        locale: this.locale,
+        timezoneId: this.timezoneId,
+        serviceWorkers: 'block',
+      });
+
+      const page = await context.newPage();
+
+      const session = this.createManagedSession({
+        sessionId,
+        browser,
+        context,
+        page,
+        ownsBrowser,
+        isPersistent: false,
+        profileId: null,
+        profileLockLease: null,
+        artifactDir: sessionArtifactDir,
+      });
+      createdSession = session;
+
+      await this.installContextGuard(session);
+      this.attachPageObservers(session);
+      context.on('close', () => {
+        void session.releasePersistentResources();
+      });
+
+      this.sessions.set(sessionId, session);
+      sessionRegistered = true;
+      this.events.publish({
+        sessionId,
+        type: 'session_opened',
+        url: 'about:blank',
+        payload: {
+          viewport: session.viewport,
+          mode: this.cdpEndpointUrl ? 'cdp' : 'playwright_local',
+          profileId: null,
+        },
+      });
+
+      return { session };
+    } finally {
+      this.pendingSessionIds.delete(sessionId);
+      if (!sessionRegistered) {
+        const cdp = createdSession?.cdpSession ?? null;
+        if (cdp && createdSession) {
+          createdSession.cdpSession = null;
+          await cdp.detach().catch(() => undefined);
+        }
+        if (context) {
+          await context.unrouteAll({ behavior: 'ignoreErrors' }).catch(() => undefined);
+          await context.close().catch(() => undefined);
+        }
+        if (ownsBrowser && browser) {
+          await browser.close().catch(() => undefined);
+        }
+      }
+    }
   }
 
   private getSessionOrBlocked(
@@ -346,7 +1081,7 @@ export class BrowserOpsEngine {
           code: 'SESSION_NOT_FOUND',
           action,
           sessionId,
-          reason: `No active browser session found for sessionId "${sessionId}". Call openUrl first.`,
+          reason: `No active browser session found for sessionId "${sessionId}". Call openUrl or openWithProfile first.`,
           traceId,
         },
       };
@@ -682,7 +1417,12 @@ export class BrowserOpsEngine {
       };
     }
 
-    const session = await this.ensureSession(input.sessionId);
+    const ensured = await this.ensureSession(input.sessionId, traceId);
+    if ('error' in ensured) {
+      return ensured.error;
+    }
+    const { session } = ensured;
+    session.lastNavigationBlock = null;
     this.events.publish({
       sessionId: input.sessionId,
       type: 'action_started',
@@ -690,32 +1430,29 @@ export class BrowserOpsEngine {
       payload: { action: 'openUrl', waitUntil: input.waitUntil ?? 'domcontentloaded' },
     });
 
-    const response = await session.page.goto(input.url, {
-      waitUntil: input.waitUntil ?? 'domcontentloaded',
-      timeout: input.timeoutMs ?? this.defaultTimeoutMs,
-    });
-
-    const finalUrl = session.page.url();
-    const postDecision = await this.guard.validateUrlWithDns(finalUrl);
-    if (!postDecision.allowed) {
-      await session.page.goto('about:blank').catch(() => undefined);
+    const blockOpenUrl = async (
+      blockedUrl: string,
+      blockedReason: string,
+      summaryPrefix: string,
+    ): Promise<PolicyBlockedResult> => {
+      await this.resetPageToBlank(session.page);
       this.recordTrace(session, {
         traceId,
         action: 'openUrl',
         status: 'blocked_policy',
         durationMs: Date.now() - startedAt,
-        url: finalUrl,
-        summary: `Blocked post-redirect URL: ${postDecision.reason}`,
+        url: blockedUrl,
+        summary: `${summaryPrefix}: ${blockedReason}`,
         redacted: false,
       });
       this.events.publish({
         sessionId: input.sessionId,
         type: 'action_blocked',
-        url: finalUrl,
+        url: blockedUrl,
         payload: {
           action: 'openUrl',
           code: 'POLICY_URL_BLOCKED',
-          reason: postDecision.reason,
+          reason: blockedReason,
         },
       });
       return {
@@ -723,18 +1460,77 @@ export class BrowserOpsEngine {
         code: 'POLICY_URL_BLOCKED',
         action: 'openUrl',
         sessionId: input.sessionId,
-        targetUrl: finalUrl,
-        reason: `Redirect destination blocked: ${postDecision.reason}`,
+        targetUrl: blockedUrl,
+        reason: blockedReason,
         traceId,
       };
+    };
+
+    let response;
+    try {
+      response = await session.page.goto(input.url, {
+        waitUntil: input.waitUntil ?? 'domcontentloaded',
+        timeout: input.timeoutMs ?? this.defaultTimeoutMs,
+      });
+    } catch (error) {
+      const errMsg = error instanceof Error ? error.message : String(error);
+      const isDirectPolicyBlock = errMsg.includes('ERR_BLOCKED_BY_CLIENT');
+      const isInterruptedByPolicyBlock =
+        errMsg.includes('interrupted by another navigation') &&
+        session.lastNavigationBlock !== null;
+      if (isDirectPolicyBlock || isInterruptedByPolicyBlock) {
+        const navBlock = this.consumeLastNavigationBlock(session);
+        return blockOpenUrl(
+          navBlock?.url ?? input.url,
+          navBlock?.reason ?? 'Navigation blocked by URL policy (ERR_BLOCKED_BY_CLIENT)',
+          'Blocked navigation/redirect',
+        );
+      }
+      throw error;
     }
 
-    const captchaPause = await this.probeCaptcha(session, 'openUrl', traceId, startedAt);
-    if (captchaPause) {
-      return captchaPause;
+    const finalUrl = session.page.url();
+    const postDecision = await this.guard.validateUrlWithDns(finalUrl);
+    if (!postDecision.allowed) {
+      const navBlock = this.consumeLastNavigationBlock(session);
+      const blockedUrl =
+        finalUrl.startsWith('chrome-error://') && navBlock ? navBlock.url : finalUrl;
+      const blockedReason =
+        finalUrl.startsWith('chrome-error://') && navBlock
+          ? navBlock.reason
+          : `Redirect destination blocked: ${postDecision.reason}`;
+      return blockOpenUrl(blockedUrl, blockedReason, 'Blocked post-redirect URL');
     }
 
-    const title = await session.page.title();
+    let captchaPause: CaptchaHumanTakeoverResult | null;
+    let title: string;
+    try {
+      captchaPause = await this.probeCaptcha(session, 'openUrl', traceId, startedAt);
+      if (captchaPause) {
+        return captchaPause;
+      }
+      title = await session.page.title();
+    } catch (error) {
+      const blocked = this.classifyPostNavigationBlockError(session, error);
+      if (blocked) {
+        return blockOpenUrl(blocked.url, blocked.reason, 'Blocked secondary navigation');
+      }
+      throw error;
+    }
+
+    const postSecondaryBlock = await this.checkPostNavigationSecondaryBlock(
+      session,
+      finalUrl,
+      response?.headers()?.['refresh'],
+    );
+    if (postSecondaryBlock) {
+      return blockOpenUrl(
+        postSecondaryBlock.url,
+        postSecondaryBlock.reason,
+        'Blocked secondary navigation',
+      );
+    }
+
     session.status = 'active';
     session.pendingHumanConfirmation = null;
     const durationMs = Date.now() - startedAt;
@@ -1766,6 +2562,7 @@ export class BrowserOpsEngine {
       ok: true,
       action: 'previewState',
       sessionId: session.sessionId,
+      profileId: session.profileId,
       status: session.status,
       url,
       title,
@@ -1807,27 +2604,43 @@ export class BrowserOpsEngine {
     }
 
     const lastUrl = session.page.isClosed() ? 'about:blank' : session.page.url();
+    const browserRef = session.browser ?? session.context.browser();
     session.status = 'closed';
     this.sessions.delete(input.sessionId);
 
     try {
       await session.context.unrouteAll({ behavior: 'ignoreErrors' }).catch(() => undefined);
-      if (!session.page.isClosed()) {
-        await session.page.close().catch(() => undefined);
+      const cdp = session.cdpSession;
+      session.cdpSession = null;
+      if (cdp) {
+        await cdp.detach().catch(() => undefined);
+      }
+      for (const page of session.context.pages()) {
+        if (!page.isClosed()) {
+          await page.close().catch(() => undefined);
+        }
       }
       await session.context.close().catch(() => undefined);
     } finally {
-      if (session.ownsBrowser) {
-        await session.browser.close().catch(() => undefined);
+      if (!session.isPersistent && session.ownsBrowser && browserRef) {
+        await browserRef.close().catch(() => undefined);
       }
+      await session.releasePersistentResources();
     }
 
-    const browserDisconnected = session.ownsBrowser ? !session.browser.isConnected() : true;
+    const browserDisconnected = session.ownsBrowser
+      ? browserRef
+        ? !browserRef.isConnected()
+        : true
+      : true;
 
     let artifactsPurged = false;
     if (input.purgeArtifacts) {
-      await fs.rm(session.artifactDir, { recursive: true, force: true }).catch(() => undefined);
-      artifactsPurged = true;
+      const disjoint = await assertDisjointPaths(session.artifactDir, this.profileRootDir);
+      if (disjoint.ok) {
+        await fs.rm(session.artifactDir, { recursive: true, force: true }).catch(() => undefined);
+        artifactsPurged = true;
+      }
     }
 
     session.consoleErrors.length = 0;
@@ -1858,6 +2671,563 @@ export class BrowserOpsEngine {
       durationMs: Date.now() - startedAt,
       traceId,
     };
+  }
+
+  // =========================================================================
+  // 11. createProfile
+  // =========================================================================
+  async createProfile(rawInput: CreateProfileInput): Promise<CreateProfileResult> {
+    const traceId = makeTraceId();
+    const parsedId = parseProfileId(rawInput.profileId);
+    if (!parsedId.ok) {
+      return {
+        ...parsedId,
+        profileId: rawInput.profileId,
+        action: 'createProfile',
+        traceId,
+      };
+    }
+    const input = CreateProfileInputSchema.parse(rawInput);
+    const res = await this.profileManager.createProfile(input);
+    if (!res.ok) {
+      return { ...res, action: 'createProfile', traceId };
+    }
+    this.events.publish({
+      sessionId: `profile:${res.profile.profileId}`,
+      type: 'action_completed',
+      url: 'about:blank',
+      payload: {
+        action: 'createProfile',
+        profileId: res.profile.profileId,
+        tenantId: res.profile.tenantId,
+        traceId,
+      },
+    });
+    return { ...res, traceId };
+  }
+
+  // =========================================================================
+  // 12. listProfiles
+  // =========================================================================
+  async listProfiles(rawInput: ListProfilesInput = {}): Promise<ListProfilesResult> {
+    const traceId = makeTraceId();
+    const input = ListProfilesInputSchema.parse(rawInput);
+    const res = await this.profileManager.listProfiles(input);
+    return res.ok ? { ...res, traceId } : { ...res, action: 'listProfiles', traceId };
+  }
+
+  // =========================================================================
+  // 13. deleteProfile
+  // =========================================================================
+  async deleteProfile(rawInput: DeleteProfileInput): Promise<DeleteProfileResult> {
+    const traceId = makeTraceId();
+    const parsedId = parseProfileId(rawInput.profileId);
+    if (!parsedId.ok) {
+      return {
+        ...parsedId,
+        profileId: rawInput.profileId,
+        action: 'deleteProfile',
+        traceId,
+      };
+    }
+    const input = DeleteProfileInputSchema.parse(rawInput);
+    const res = await this.profileManager.deleteProfile(input);
+    if (!res.ok) {
+      return { ...res, action: 'deleteProfile', traceId };
+    }
+    this.events.publish({
+      sessionId: `profile:${res.profileId}`,
+      type: 'action_completed',
+      url: 'about:blank',
+      payload: {
+        action: 'deleteProfile',
+        profileId: res.profileId,
+        tenantId: res.tenantId,
+        deleted: true,
+        traceId,
+      },
+    });
+    return { ...res, traceId };
+  }
+
+  // =========================================================================
+  // 14. openWithProfile
+  // =========================================================================
+  async openWithProfile(rawInput: OpenWithProfileInput): Promise<OpenWithProfileResult> {
+    const traceId = makeTraceId();
+    const startedAt = Date.now();
+
+    const parsedId = parseProfileId(rawInput.profileId);
+    if (!parsedId.ok) {
+      return {
+        ...parsedId,
+        profileId: rawInput.profileId,
+        action: 'openWithProfile',
+        sessionId: rawInput.sessionId,
+        traceId,
+      };
+    }
+    const input = OpenWithProfileInputSchema.parse(rawInput);
+
+    // Synchronous pre-flight checks BEFORE the first await
+    if (input.url !== undefined) {
+      const syncDecision = this.guard.validateUrl(input.url);
+      if (!syncDecision.allowed) {
+        this.events.publish({
+          sessionId: input.sessionId,
+          type: 'action_blocked',
+          url: input.url,
+          payload: {
+            action: 'openWithProfile',
+            code: 'POLICY_URL_BLOCKED',
+            profileId: parsedId.profileId,
+            reason: syncDecision.reason,
+          },
+        });
+        return {
+          ok: false,
+          code: 'POLICY_URL_BLOCKED',
+          action: 'openWithProfile',
+          sessionId: input.sessionId,
+          targetUrl: input.url,
+          reason: syncDecision.reason,
+          traceId,
+        };
+      }
+    }
+
+    if (this.cdpEndpointUrl) {
+      return {
+        ok: false,
+        code: 'PROFILE_UNSUPPORTED_IN_CDP_MODE',
+        message: 'Persistent profiles are not supported when attaching via cdpEndpointUrl',
+        profileId: parsedId.profileId,
+        action: 'openWithProfile',
+        sessionId: input.sessionId,
+        traceId,
+      };
+    }
+
+    if (this.pendingSessionIds.has(input.sessionId) || this.sessions.has(input.sessionId)) {
+      return {
+        ok: false,
+        code: 'SESSION_ALREADY_ACTIVE',
+        message: `Session "${input.sessionId}" is already active or starting`,
+        profileId: parsedId.profileId,
+        action: 'openWithProfile',
+        sessionId: input.sessionId,
+        traceId,
+      };
+    }
+
+    this.pendingSessionIds.add(input.sessionId);
+    let lease: ProfileLockLease | null = null;
+    let context: BrowserContext | null = null;
+    let createdSession: ManagedSession | null = null;
+    let sessionRegistered = false;
+
+    try {
+      if (input.url !== undefined) {
+        const preDecision = await this.guard.validateUrlWithDns(input.url);
+        if (!preDecision.allowed) {
+          this.events.publish({
+            sessionId: input.sessionId,
+            type: 'action_blocked',
+            url: input.url,
+            payload: {
+              action: 'openWithProfile',
+              code: 'POLICY_URL_BLOCKED',
+              profileId: parsedId.profileId,
+              reason: preDecision.reason,
+            },
+          });
+          return {
+            ok: false,
+            code: 'POLICY_URL_BLOCKED',
+            action: 'openWithProfile',
+            sessionId: input.sessionId,
+            targetUrl: input.url,
+            reason: preDecision.reason,
+            traceId,
+          };
+        }
+      }
+
+      const sessionArtifactDir = path.join(
+        this.artifactRootDir,
+        sanitizeFileSegment(input.sessionId),
+      );
+      const [disjointSession, disjointRoot] = await Promise.all([
+        assertDisjointPaths(sessionArtifactDir, this.profileRootDir),
+        assertDisjointPaths(this.artifactRootDir, this.profileRootDir),
+      ]);
+      if (!disjointSession.ok) {
+        return {
+          ...disjointSession,
+          profileId: parsedId.profileId,
+          action: 'openWithProfile',
+          sessionId: input.sessionId,
+          traceId,
+        };
+      }
+      if (!disjointRoot.ok) {
+        return {
+          ...disjointRoot,
+          profileId: parsedId.profileId,
+          action: 'openWithProfile',
+          sessionId: input.sessionId,
+          traceId,
+        };
+      }
+
+      let lockRes = await this.profileManager.acquireProfileLock(
+        parsedId.profileId,
+        input.sessionId,
+      );
+      if (!lockRes.ok && lockRes.code === 'PROFILE_NOT_FOUND' && input.createIfMissing === true) {
+        const created = await this.profileManager.createProfile({
+          profileId: parsedId.profileId,
+          label: input.label,
+          tenantId: input.tenantId,
+        });
+        if (!created.ok && created.code !== 'PROFILE_ALREADY_EXISTS') {
+          return {
+            ...created,
+            action: 'openWithProfile',
+            sessionId: input.sessionId,
+            traceId,
+          };
+        }
+        lockRes = await this.profileManager.acquireProfileLock(
+          parsedId.profileId,
+          input.sessionId,
+        );
+      }
+
+      if (!lockRes.ok) {
+        return {
+          ...lockRes,
+          action: 'openWithProfile',
+          sessionId: input.sessionId,
+          traceId,
+        };
+      }
+      lease = lockRes.lease;
+
+      context = await this.launchPersistentBrowserContext(lockRes.realUserDataDir);
+
+      // Post-launch TOCTOU re-verification: reject & immediately close if user-data was swapped
+      const postVerify = await this.profileManager.verifyLiveUserDataDir(parsedId.profileId);
+      if (!postVerify.ok || postVerify.realUserDataDir !== lockRes.realUserDataDir) {
+        return {
+          ok: false,
+          code: 'PROFILE_PATH_UNSAFE',
+          message: postVerify.ok
+            ? `Profile "${parsedId.profileId}" user-data changed during persistent context launch`
+            : postVerify.message,
+          profileId: parsedId.profileId,
+          action: 'openWithProfile',
+          sessionId: input.sessionId,
+          traceId,
+        };
+      }
+
+      await fs.mkdir(sessionArtifactDir, { recursive: true });
+
+      const existingPages = context.pages();
+      const page = existingPages[0] ?? (await context.newPage());
+
+      const session = this.createManagedSession({
+        sessionId: input.sessionId,
+        browser: context.browser(),
+        context,
+        page,
+        ownsBrowser: true,
+        isPersistent: true,
+        profileId: parsedId.profileId,
+        profileLockLease: lease,
+        artifactDir: sessionArtifactDir,
+      });
+      createdSession = session;
+      lease = null; // Ownership transferred to createdSession.releasePersistentResources
+
+      // Install CDP Fetch + route + WebSocket + popup guards BEFORE touching restored pages
+      await this.installContextGuard(session);
+      this.attachPageObservers(session);
+      context.on('close', () => {
+        void session.releasePersistentResources();
+      });
+
+      for (const extraPage of existingPages.slice(1)) {
+        if (!extraPage.isClosed()) {
+          await extraPage.close().catch(() => undefined);
+        }
+      }
+
+      if (page.url() !== 'about:blank') {
+        await this.resetPageToBlank(page);
+      }
+
+      const touchAndRegisterSession = async (): Promise<ProfileErrorResult | null> => {
+        if (sessionRegistered) return null;
+        const activeLease = session.profileLockLease;
+        if (!activeLease) {
+          return {
+            ok: false,
+            code: 'PROFILE_IN_USE',
+            message: `Profile "${parsedId.profileId}" lock lease was released before initialization completed`,
+            profileId: parsedId.profileId,
+            action: 'openWithProfile',
+            sessionId: input.sessionId,
+            traceId,
+          };
+        }
+        const touched = await this.profileManager.touchProfileOpened(activeLease);
+        if (!touched.ok) {
+          return {
+            ...touched,
+            action: 'openWithProfile',
+            sessionId: input.sessionId,
+            traceId,
+          };
+        }
+        this.sessions.set(input.sessionId, session);
+        sessionRegistered = true;
+        this.events.publish({
+          sessionId: input.sessionId,
+          type: 'session_opened',
+          url: 'about:blank',
+          payload: {
+            viewport: session.viewport,
+            mode: 'playwright_persistent',
+            profileId: parsedId.profileId,
+          },
+        });
+        return null;
+      };
+
+      const publishBlocked = (blockedUrl: string, blockedReason: string): PolicyBlockedResult => {
+        this.events.publish({
+          sessionId: input.sessionId,
+          type: 'action_blocked',
+          url: blockedUrl,
+          payload: {
+            action: 'openWithProfile',
+            code: 'POLICY_URL_BLOCKED',
+            profileId: parsedId.profileId,
+            reason: blockedReason,
+          },
+        });
+        return {
+          ok: false,
+          code: 'POLICY_URL_BLOCKED',
+          action: 'openWithProfile',
+          sessionId: input.sessionId,
+          targetUrl: blockedUrl,
+          reason: blockedReason,
+          traceId,
+        };
+      };
+
+      if (input.url === undefined) {
+        // Fail-closed if resetPageToBlank failed to restore about:blank and remaining URL is disallowed
+        const restoredUrl = session.page.url();
+        if (restoredUrl !== 'about:blank') {
+          const restoredDecision = await this.guard.validateUrlWithDns(restoredUrl);
+          if (!restoredDecision.allowed) {
+            return publishBlocked(
+              restoredUrl,
+              `Restored profile page could not be reset to about:blank and is blocked by URL policy: ${restoredDecision.reason}`,
+            );
+          }
+        }
+
+        const title = await session.page.title();
+        const currentUrl = session.page.url();
+        if (currentUrl !== 'about:blank') {
+          const settledDecision = await this.guard.validateUrlWithDns(currentUrl);
+          if (!settledDecision.allowed) {
+            return publishBlocked(
+              currentUrl,
+              `Restored profile page URL is blocked by URL policy: ${settledDecision.reason}`,
+            );
+          }
+        }
+
+        const regErr = await touchAndRegisterSession();
+        if (regErr) return regErr;
+        const durationMs = Date.now() - startedAt;
+        this.recordTrace(session, {
+          traceId,
+          action: 'openWithProfile',
+          status: 'succeeded',
+          durationMs,
+          url: currentUrl,
+          summary: `Opened persistent profile "${parsedId.profileId}"`,
+          redacted: false,
+          metadata: { profileId: parsedId.profileId },
+        });
+        return {
+          ok: true,
+          action: 'openWithProfile',
+          sessionId: input.sessionId,
+          profileId: parsedId.profileId,
+          url: currentUrl,
+          title,
+          httpStatus: null,
+          durationMs,
+          traceId,
+        };
+      }
+
+      session.lastNavigationBlock = null;
+      this.events.publish({
+        sessionId: input.sessionId,
+        type: 'action_started',
+        url: input.url,
+        payload: {
+          action: 'openWithProfile',
+          profileId: parsedId.profileId,
+          waitUntil: input.waitUntil ?? 'domcontentloaded',
+        },
+      });
+
+      let response;
+      try {
+        response = await session.page.goto(input.url, {
+          waitUntil: input.waitUntil ?? 'domcontentloaded',
+          timeout: input.timeoutMs ?? this.defaultTimeoutMs,
+        });
+      } catch (error) {
+        const errMsg = error instanceof Error ? error.message : String(error);
+        const isDirectPolicyBlock = errMsg.includes('ERR_BLOCKED_BY_CLIENT');
+        const isInterruptedByPolicyBlock =
+          errMsg.includes('interrupted by another navigation') &&
+          session.lastNavigationBlock !== null;
+        if (isDirectPolicyBlock || isInterruptedByPolicyBlock) {
+          const navBlock = this.consumeLastNavigationBlock(session);
+          const blockedUrl = navBlock?.url ?? input.url;
+          const blockedReason =
+            navBlock?.reason ??
+            'Navigation blocked by URL policy (ERR_BLOCKED_BY_CLIENT)';
+          return publishBlocked(blockedUrl, blockedReason);
+        }
+        throw error;
+      }
+
+      const finalUrl = session.page.url();
+      const postDecision = await this.guard.validateUrlWithDns(finalUrl);
+      if (!postDecision.allowed) {
+        const navBlock = this.consumeLastNavigationBlock(session);
+        const blockedUrl =
+          finalUrl.startsWith('chrome-error://') && navBlock ? navBlock.url : finalUrl;
+        const blockedReason =
+          finalUrl.startsWith('chrome-error://') && navBlock
+            ? navBlock.reason
+            : `Redirect destination blocked: ${postDecision.reason}`;
+        return publishBlocked(blockedUrl, blockedReason);
+      }
+
+      let captchaPause: CaptchaHumanTakeoverResult | null;
+      let title: string;
+      try {
+        captchaPause = await this.probeCaptcha(
+          session,
+          'openWithProfile',
+          traceId,
+          startedAt,
+        );
+        if (captchaPause) {
+          // Keep session registered and locked for human CAPTCHA takeover
+          const regErr = await touchAndRegisterSession();
+          if (regErr) return regErr;
+          return captchaPause;
+        }
+        title = await session.page.title();
+      } catch (error) {
+        const blocked = this.classifyPostNavigationBlockError(session, error);
+        if (blocked) {
+          return publishBlocked(blocked.url, blocked.reason);
+        }
+        throw error;
+      }
+
+      const postSecondaryBlock = await this.checkPostNavigationSecondaryBlock(
+        session,
+        finalUrl,
+        response?.headers()?.['refresh'],
+      );
+      if (postSecondaryBlock) {
+        return publishBlocked(postSecondaryBlock.url, postSecondaryBlock.reason);
+      }
+
+      const regErr = await touchAndRegisterSession();
+      if (regErr) return regErr;
+      session.status = 'active';
+      session.pendingHumanConfirmation = null;
+      const durationMs = Date.now() - startedAt;
+
+      this.recordTrace(session, {
+        traceId,
+        action: 'openWithProfile',
+        status: 'succeeded',
+        durationMs,
+        url: finalUrl,
+        summary: `Opened persistent profile "${parsedId.profileId}" at ${finalUrl} (${title || 'untitled'})`,
+        redacted: false,
+        metadata: {
+          profileId: parsedId.profileId,
+          httpStatus: response?.status() ?? null,
+        },
+      });
+
+      this.events.publish({
+        sessionId: input.sessionId,
+        type: 'navigation',
+        url: finalUrl,
+        payload: {
+          profileId: parsedId.profileId,
+          title,
+          httpStatus: response?.status() ?? null,
+          durationMs,
+        },
+      });
+
+      return {
+        ok: true,
+        action: 'openWithProfile',
+        sessionId: input.sessionId,
+        profileId: parsedId.profileId,
+        url: finalUrl,
+        title,
+        httpStatus: response?.status() ?? null,
+        durationMs,
+        traceId,
+      };
+    } finally {
+      this.pendingSessionIds.delete(input.sessionId);
+      if (!sessionRegistered) {
+        const cdp = createdSession?.cdpSession ?? null;
+        if (cdp && createdSession) {
+          createdSession.cdpSession = null;
+          await cdp.detach().catch(() => undefined);
+        }
+        if (context) {
+          await context.unrouteAll({ behavior: 'ignoreErrors' }).catch(() => undefined);
+          for (const p of context.pages()) {
+            if (!p.isClosed()) {
+              await p.close().catch(() => undefined);
+            }
+          }
+          await context.close().catch(() => undefined);
+        }
+        if (createdSession) {
+          await createdSession.releasePersistentResources();
+        } else if (lease) {
+          await this.profileManager.releaseProfileLock(lease).catch(() => undefined);
+        }
+      }
+    }
   }
 
   /**

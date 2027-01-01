@@ -176,9 +176,9 @@ describe('BrowserActionGuard — URL policy, receipts, CAPTCHA & redaction', () 
     });
   });
 
-  it('exports all 10 agent tool JSON schemas and validates arguments via Zod', () => {
+  it('exports all 14 agent tool JSON schemas and validates arguments via Ajv 8 and Zod 4', () => {
     const defs = getBrowserOpsToolDefinitions();
-    expect(defs).toHaveLength(10);
+    expect(defs).toHaveLength(14);
     expect(BROWSER_OPS_TOOL_DEFINITIONS.map((d) => d.primitive)).toEqual([
       'openUrl',
       'click',
@@ -190,7 +190,19 @@ describe('BrowserActionGuard — URL policy, receipts, CAPTCHA & redaction', () 
       'screenshotFullPage',
       'previewState',
       'closeSession',
+      'createProfile',
+      'listProfiles',
+      'deleteProfile',
+      'openWithProfile',
     ]);
+
+    // Real Ajv 8 compilation of all 14 tools
+    const Ajv = loadWorkspaceAjv();
+    const ajv = new Ajv({ allErrors: true, strict: false });
+    const compiled = new Map(
+      defs.map((d) => [d.name, ajv.compile(d.inputSchema as unknown as Record<string, unknown>)]),
+    );
+    expect(compiled.size).toBe(14);
 
     const parsed = validateBrowserOpsToolArgs('browser_open_url', {
       sessionId: 'sess-schema-1',
@@ -202,6 +214,94 @@ describe('BrowserActionGuard — URL policy, receipts, CAPTCHA & redaction', () 
       validateBrowserOpsToolArgs('browser_open_url', {
         sessionId: 'bad session id with spaces',
         url: 'http://127.0.0.1:3000',
+      }),
+    ).toThrow();
+
+    // Positive & negative Ajv 8 <-> Zod 4 isomorphism for the 4 profile tools
+    const validCreate = { profileId: 'tenant-erp_01', label: 'Finance ERP', tenantId: 'corp-a' };
+    expect(compiled.get('browser_create_profile')!(validCreate)).toBe(true);
+    expect(validateBrowserOpsToolArgs('browser_create_profile', validCreate).profileId).toBe(
+      'tenant-erp_01',
+    );
+
+    const validList = { tenantId: 'corp-a' };
+    expect(compiled.get('browser_list_profiles')!(validList)).toBe(true);
+    expect(compiled.get('browser_list_profiles')!({})).toBe(true);
+    expect(validateBrowserOpsToolArgs('browser_list_profiles', validList).tenantId).toBe('corp-a');
+
+    const validDelete = { profileId: 'tenant-erp_01' };
+    expect(compiled.get('browser_delete_profile')!(validDelete)).toBe(true);
+    expect(validateBrowserOpsToolArgs('browser_delete_profile', validDelete).profileId).toBe(
+      'tenant-erp_01',
+    );
+
+    const validOpen = {
+      sessionId: 'sess-prof-1',
+      profileId: 'tenant-erp_01',
+      url: 'https://portal.opcorbit.test/erp',
+      createIfMissing: true,
+      waitUntil: 'domcontentloaded',
+      timeoutMs: 15000,
+    };
+    expect(compiled.get('browser_open_with_profile')!(validOpen)).toBe(true);
+    expect(validateBrowserOpsToolArgs('browser_open_with_profile', validOpen).profileId).toBe(
+      'tenant-erp_01',
+    );
+
+    // Invalid profile IDs & empty tenantId & extra unknown fields must be rejected by BOTH Ajv 8 and Zod 4
+    for (const badId of ['../escape', 'UPPER', 'con', 'com1', '.hidden', 'a/b', '']) {
+      expect(compiled.get('browser_create_profile')!({ profileId: badId })).toBe(false);
+      expect(() =>
+        validateBrowserOpsToolArgs('browser_create_profile', { profileId: badId }),
+      ).toThrow();
+      expect(compiled.get('browser_delete_profile')!({ profileId: badId })).toBe(false);
+      expect(() =>
+        validateBrowserOpsToolArgs('browser_delete_profile', { profileId: badId }),
+      ).toThrow();
+      expect(
+        compiled.get('browser_open_with_profile')!({ sessionId: 'sess-1', profileId: badId }),
+      ).toBe(false);
+      expect(() =>
+        validateBrowserOpsToolArgs('browser_open_with_profile', {
+          sessionId: 'sess-1',
+          profileId: badId,
+        }),
+      ).toThrow();
+    }
+
+    expect(compiled.get('browser_list_profiles')!({ tenantId: '' })).toBe(false);
+    expect(() => validateBrowserOpsToolArgs('browser_list_profiles', { tenantId: '' })).toThrow();
+
+    // Unknown extra properties on all 4 profile tools MUST be rejected by BOTH Ajv 8 and Zod 4 (.strict())
+    const extraPropCases = [
+      ['browser_create_profile', { profileId: 'tenant-ok', extraProp: true }],
+      ['browser_list_profiles', { tenantId: 'corp-a', extraProp: true }],
+      ['browser_delete_profile', { profileId: 'tenant-ok', extraProp: true }],
+      [
+        'browser_open_with_profile',
+        { sessionId: 'sess-ok', profileId: 'tenant-ok', extraProp: true },
+      ],
+    ] as const;
+    for (const [toolName, payload] of extraPropCases) {
+      expect(compiled.get(toolName)!(payload), `Ajv should reject extraProp on ${toolName}`).toBe(
+        false,
+      );
+      expect(
+        () => validateBrowserOpsToolArgs(toolName, payload),
+        `Zod should reject extraProp on ${toolName}`,
+      ).toThrow();
+    }
+
+    expect(
+      compiled.get('browser_open_with_profile')!({
+        sessionId: 'bad space',
+        profileId: 'tenant-ok',
+      }),
+    ).toBe(false);
+    expect(() =>
+      validateBrowserOpsToolArgs('browser_open_with_profile', {
+        sessionId: 'bad space',
+        profileId: 'tenant-ok',
       }),
     ).toThrow();
   });
