@@ -9,6 +9,7 @@
 
 'use client';
 
+import { OpcOrbitLoader } from '../../../src/ui/harness/OpcOrbitBrandCore';
 import { useEffect, useRef, useState, type ComponentType, type ReactNode } from 'react';
 import {
   Plane1CockpitShell,
@@ -585,7 +586,11 @@ export function Plane1ThinHostApp({
     </Ip01Gate>;
   }
   if (access.kind === 'waiting') {
-    return <Ip01Gate ip01={needsNotice}><p role="status">正在核验本地运行时与访问权限。</p></Ip01Gate>;
+    return (
+      <Ip01Gate ip01={needsNotice}>
+        <p role="status"><OpcOrbitLoader size={48} decorative />正在核验本地运行时与访问权限。</p>
+      </Ip01Gate>
+    );
   }
   if (access.kind === 'reviewer') return <Ip01Gate ip01><Ip01ReportPanel actions={adapter.ip01Actions} /></Ip01Gate>;
 

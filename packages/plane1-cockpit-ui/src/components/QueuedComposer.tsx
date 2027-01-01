@@ -1,5 +1,6 @@
 'use client';
 
+import { OpcOrbitLoader } from './OpcOrbitBrandCore';
 import {
   useEffect,
   useMemo,
@@ -651,6 +652,7 @@ export function QueuedComposer({
               role="status"
               data-testid="double-esc-abort-hint"
             >
+              <OpcOrbitLoader size={16} decorative />
               {escAbortArmed
                 ? '再按一次 Esc 立即中止当前轮次'
                 : '运行中 · 连按两次 Esc 中止（当前提交将自动排队）'}
@@ -691,7 +693,7 @@ export function QueuedComposer({
               disabled={inputDisabled || !draft.trim()}
               onClick={() => { void savePrivateDraft(); }}
             >
-              {draftSaveStatus === 'saving' ? '正在保存草稿…' : '另存草稿'}
+              {draftSaveStatus === 'saving' ? <><OpcOrbitLoader size={16} decorative />正在保存草稿…</> : '另存草稿'}
             </button>
           )}
           <button

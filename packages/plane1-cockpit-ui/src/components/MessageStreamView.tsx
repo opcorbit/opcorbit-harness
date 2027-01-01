@@ -1,5 +1,6 @@
 'use client';
 
+import { OpcOrbitLoader } from './OpcOrbitBrandCore';
 import { useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
@@ -7,7 +8,6 @@ import {
   ChevronDown,
   ChevronRight,
   Copy,
-  Loader2,
   Wrench,
 } from 'lucide-react';
 import type { SyntaxHighlighterAdapter } from '../adapters';
@@ -133,7 +133,7 @@ function ToolCallItem({
             <ChevronRight size={13} aria-hidden="true" />
           )}
           {tool.status === 'running' ? (
-            <Loader2 size={12} aria-hidden="true" />
+            <OpcOrbitLoader size={16} decorative />
           ) : tool.status === 'failed' ? (
             <AlertCircle size={12} aria-hidden="true" style={{ color: 'var(--p1-red)' }} />
           ) : (
@@ -365,7 +365,7 @@ export function MessageStreamView({
               <div className="p1-row">
                 <strong style={{ fontSize: 12.5 }}>{msg.senderName}</strong>
                 {msg.streaming && (
-                  <span className="p1-badge p1-badge-warn">流式输出中…</span>
+                  <span className="p1-badge p1-badge-warn"><OpcOrbitLoader size={18} decorative />流式输出中…</span>
                 )}
               </div>
               <div className="p1-row">
