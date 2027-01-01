@@ -62,6 +62,7 @@ import {
   type Wb30ThreadService,
   type Wb30ThreadSnapshot,
 } from './thread/index.ts';
+import type { Wb30LiveExecutorPort } from './thread/service.ts';
 import {
   createEvidenceService,
   registerEvidenceRoutes,
@@ -163,6 +164,7 @@ export interface Wb30RuntimeOptions {
   /** Optional default per-run estimated budget reservation in minor units (default: 10). */
   readonly defaultEstimatedRunCostCents?: number;
   readonly estimateRunCostCents?: (input: Wb30RunCostEstimateInput) => number;
+  readonly liveExecutor?: Wb30LiveExecutorPort;
 }
 
 export interface Wb30DispatchRequest {
@@ -172,6 +174,7 @@ export interface Wb30DispatchRequest {
   readonly body?: unknown;
   /** Always derived from server-verified session auth; NEVER trusted from request body. */
   readonly actor: Wb30ActorContext;
+  readonly signal?: AbortSignal;
 }
 
 export interface Wb30Runtime {
@@ -310,6 +313,7 @@ export function createWb30Runtime(options?: Wb30RuntimeOptions): Wb30Runtime {
   //   with zero deadlock and shared rollback.
   // - Outermost commit atomically flushes `stateFile` when persistent storage is enabled.
   const activeTxStorage = new AsyncLocalStorage<Wb30TransactionContext>();
+  const requestSignalStorage = new AsyncLocalStorage<AbortSignal | undefined>();
   const reentrantTransactionRunner: TransactionRunnerPort = {
     async runInTransaction<T>(fn: (tx: Wb30TransactionContext) => Promise<T>): Promise<T> {
       const existing = activeTxStorage.getStore();
@@ -431,6 +435,23 @@ export function createWb30Runtime(options?: Wb30RuntimeOptions): Wb30Runtime {
 
   const threadModelBudgetDelegate: ThreadModelBudgetPort =
     Object.freeze<ThreadModelBudgetPort>({
+      async peekExecutionBinding(actor, input) {
+        const existingModel = await modelStore.getBotModel(actor.tenantId, input.botId);
+        if (
+          !existingModel ||
+          !existingModel.allowedSpaces.some((s) => sameWb30Space(s, input.space)) ||
+          (input.space.kind === 'personal' && existingModel.ownerActorId !== actor.actorId)
+        ) return null;
+        const conn = await modelStore.getConnection(actor.tenantId, existingModel.connectionId);
+        return Object.freeze({
+          connectionId: existingModel.connectionId,
+          executionChannel: conn?.executionChannel ?? 'offline-stub',
+          configuredModelId: existingModel.defaultModelId,
+          modelRevision: existingModel.modelRevision,
+          connectionAvailable: conn !== null && conn.status === 'available',
+        });
+      },
+
       async reserveForRun(actor, input) {
       if (!modelRef) {
         return wb30Ok(null);
@@ -479,6 +500,7 @@ export function createWb30Runtime(options?: Wb30RuntimeOptions): Wb30Runtime {
       if (!reserveRes.ok) {
         return reserveRes;
       }
+      const pinnedConn = await modelStore.getConnection(actor.tenantId, reserveRes.data.snapshot.connectionId);
       return wb30Ok(
         Object.freeze({
           modelRevisionSnapshot: reserveRes.data.snapshot.modelRevisionSnapshot,
@@ -486,6 +508,7 @@ export function createWb30Runtime(options?: Wb30RuntimeOptions): Wb30Runtime {
           connectionId: reserveRes.data.snapshot.connectionId,
           billingOwner: reserveRes.data.snapshot.billingOwner,
           currency: reserveRes.data.reservation.currency,
+          executionChannel: pinnedConn?.executionChannel ?? reserveRes.data.snapshot.actualExecutionChannel,
         }),
       );
     },
@@ -518,33 +541,51 @@ export function createWb30Runtime(options?: Wb30RuntimeOptions): Wb30Runtime {
       });
     },
 
-    async settleOnTerminal(actor, input) {
-      if (!modelRef || input.usage.state !== 'confirmed') return;
-      const existingResv = await modelStore.getBudgetReservationByRequest(
-        actor.tenantId,
-        input.requestId,
-      );
-      if (!existingResv || existingResv.state === 'released') {
-        return;
-      }
-      const settleOpId = `op_stl_${sha256Hex(`${input.operationId}:${input.requestId}:${input.usage.receiptId}`).slice(0, 24)}`;
+    async settleOnTerminal(actor, input, liveMeta) {
+      if (!modelRef) return;
+      const confirmed = input.usage.state === 'confirmed' ? input.usage : null;
+      const hasLiveMeta =
+        liveMeta !== undefined &&
+        (liveMeta.actualModelVersion !== undefined ||
+          liveMeta.cachedInputTokens !== undefined ||
+          liveMeta.rawTokens !== undefined);
+      if (!confirmed && !hasLiveMeta) return;
+      const existingResv = await modelStore.getBudgetReservationByRequest(actor.tenantId, input.requestId);
+      if (!existingResv || existingResv.state === 'released') return;
+      const receiptId =
+        confirmed?.receiptId ??
+        liveMeta?.settlementReceiptId ??
+        `rcpt_stl_${sha256Hex(`${input.operationId}:${input.requestId}`).slice(0, 20)}`;
+      const settleOpId = `op_stl_${sha256Hex(`${input.operationId}:${input.requestId}:${receiptId}`).slice(0, 24)}`;
       await modelRef.settleBudget(actor, {
-        operationId: settleOpId,
-        space: input.space,
-        expectedRevision: null,
-        expectedPolicyEpoch: input.expectedPolicyEpoch,
-        botId: input.botId,
-        runId: input.runId,
-        requestId: input.requestId,
-        settlementReceiptId: input.usage.receiptId,
-        inputTokens: input.usage.inputTokens,
-        outputTokens: input.usage.outputTokens,
-        totalTokens: input.usage.totalTokens,
-        actualCostCents: input.usage.costCents,
-        currency: input.usage.currency,
-        conversationId: input.conversationId,
-        runState: input.runState,
+        operationId: settleOpId, space: input.space, expectedRevision: null,
+        expectedPolicyEpoch: input.expectedPolicyEpoch, botId: input.botId,
+        runId: input.runId, requestId: input.requestId, settlementReceiptId: receiptId,
+        inputTokens: confirmed ? confirmed.inputTokens : (liveMeta?.rawTokens?.inputTokens ?? null),
+        outputTokens: confirmed ? confirmed.outputTokens : (liveMeta?.rawTokens?.outputTokens ?? null),
+        totalTokens: confirmed ? confirmed.totalTokens : (liveMeta?.rawTokens?.totalTokens ?? null),
+        ...(liveMeta?.cachedInputTokens !== undefined ? { cachedInputTokens: liveMeta.cachedInputTokens } : {}),
+        ...(liveMeta?.actualModelVersion !== undefined ? { actualModelVersion: liveMeta.actualModelVersion } : {}),
+        actualCostCents: confirmed ? confirmed.costCents : null,
+        currency: confirmed ? confirmed.currency : null,
+        conversationId: input.conversationId, runState: input.runState,
       });
+    },
+
+    async releaseOnFailure(actor, input) {
+      if (!modelRef) return wb30Ok(undefined);
+      const existingResv = await modelStore.getBudgetReservationByRequest(actor.tenantId, input.requestId);
+      if (!existingResv || existingResv.state === 'released' || existingResv.state === 'settled') {
+        return wb30Ok(undefined);
+      }
+      const res = await modelRef.releaseBudget(actor, {
+        operationId: `op_rel_${sha256Hex(`${input.operationId ?? input.runId}:${input.requestId}:${input.reason}`).slice(0, 24)}`,
+        space: input.space ?? existingResv.space, expectedRevision: null,
+        expectedPolicyEpoch: input.expectedPolicyEpoch ?? actor.policyEpoch,
+        botId: input.botId, runId: input.runId, requestId: input.requestId, reason: input.reason,
+        ...(input.runState !== undefined ? { runState: input.runState } : {}),
+      });
+      return res.ok ? wb30Ok(undefined) : res;
     },
   });
 
@@ -552,6 +593,11 @@ export function createWb30Runtime(options?: Wb30RuntimeOptions): Wb30Runtime {
   const restoredThread = host.getRestoredSliceSnapshot('wb30-thread') as
     | Wb30ThreadSnapshot
     | undefined;
+  const hadStrandedLiveRuns = Boolean(
+    restoredThread?.runs?.some(
+      (r) => r.actualExecutionChannel === 'byos_internal_self_use' && (r.state === 'running' || r.state === 'stopping'),
+    ),
+  );
   const thread = createThreadService({
     authorize,
     operationStore: host.operationStore,
@@ -562,6 +608,9 @@ export function createWb30Runtime(options?: Wb30RuntimeOptions): Wb30Runtime {
     botPolicy: directory.botPolicyPort,
     contextManifest: contextManifestDelegate,
     offlineExecutor: host.executor,
+    liveExecutor: options?.liveExecutor,
+    runOutsideTransaction: (fn) => activeTxStorage.exit(fn),
+    getRequestSignal: () => requestSignalStorage.getStore(),
     roleSnapshotPort: roleSnapshotDelegate,
     toolAccessPort: threadToolAccessDelegate,
     modelBudgetPort: threadModelBudgetDelegate,
@@ -853,6 +902,7 @@ export function createWb30Runtime(options?: Wb30RuntimeOptions): Wb30Runtime {
   registerKnowledgeRoutes(router, knowledge);
 
   persistenceArmed = true;
+  if (restoredFromSnapshot && hadStrandedLiveRuns && stateFile) flushSnapshot();
 
   function isConnectionAllowedInSpace(
     conn: ModelConnectionDescriptor,
@@ -1171,14 +1221,12 @@ export function createWb30Runtime(options?: Wb30RuntimeOptions): Wb30Runtime {
       return queryResult;
     }
 
-    const result = await matched.spec.handler({
-      method: upper as Wb30HttpMethod,
-      pathname: request.pathname,
-      params: matched.params,
-      query: queryResult.data,
-      body: request.body,
-      actor: request.actor,
-    });
+    const result = await requestSignalStorage.run(request.signal, () =>
+      matched.spec.handler({
+        method: upper as Wb30HttpMethod, pathname: request.pathname, params: matched.params,
+        query: queryResult.data, body: request.body, actor: request.actor,
+      }),
+    );
 
     await syncPostDispatchPartitions(matched, request.actor, result);
 
@@ -1259,6 +1307,18 @@ export {
   type Wb30ThreadServicePorts,
   type Wb30ThreadSnapshot,
 } from './thread/index.ts';
+export {
+  type ThreadExecutionBinding,
+  type ThreadModelBudgetSettleLiveMeta,
+  type Wb30LiveExecutorObservation,
+  type Wb30LiveExecutorPort,
+  type Wb30LivePrepareRunInput,
+  type Wb30LivePreparedRun,
+  type Wb30LiveRunCompleteInput,
+  type Wb30LiveRunFailInput,
+  type Wb30LiveRunLaunchMeta,
+  type Wb30LiveRunStoppedInput,
+} from './thread/service.ts';
 export {
   createContextManifestPort,
   createEvidenceService,

@@ -146,6 +146,7 @@ interface StoredRun {
   readonly versionSeq: number;
   readonly state: Wb30RunState;
   readonly configuredModelId: string;
+  readonly connectionId?: string;
   readonly actualExecutionChannel: Wb30ExecutionChannel;
   readonly actualModelVersion: string;
   readonly steps: readonly Wb30RunStep[];
@@ -219,12 +220,80 @@ export interface ThreadToolAccessPort {
 }
 
 export type ThreadReservedBudgetInfo = Readonly<{
-  modelRevisionSnapshot: string;
-  configuredModelId: string;
-  connectionId: string;
-  billingOwner: string;
-  currency: string;
+  modelRevisionSnapshot: string; configuredModelId: string; connectionId: string;
+  billingOwner: string; currency: string; executionChannel?: Wb30ExecutionChannel;
 }>;
+
+export type ThreadExecutionBinding = Readonly<{
+  connectionId: string; executionChannel: Wb30ExecutionChannel;
+  configuredModelId: string; modelRevision: string; connectionAvailable: boolean;
+}>;
+
+export type ThreadModelBudgetSettleLiveMeta = Readonly<{
+  cachedInputTokens?: number | null;
+  actualModelVersion?: string;
+  rawTokens?: Readonly<{ inputTokens: number | null; outputTokens: number | null; totalTokens: number | null }>;
+  settlementReceiptId?: string;
+}>;
+
+export type Wb30LivePreparedRun = Readonly<{
+  preparedId: string; connectionId: string; configuredModelId: string;
+  executionChannel: 'byos_internal_self_use';
+  releaseUnused(reason?: string): Promise<void> | void;
+}>;
+
+export type Wb30LivePrepareRunInput = Readonly<{
+  tenantId: string; actorId: string; operationId: string; botId: string; space: Wb30Space;
+  connectionId: string; configuredModelId: string; promptText: string;
+  conversationId?: string; requestSignal?: AbortSignal;
+}>;
+
+export type Wb30LiveRunCompleteInput = Readonly<{
+  runId: string; finalText: string; reportedModelId?: string | null;
+  usage?: Readonly<{
+    inputTokens: number | null; outputTokens: number | null;
+    totalTokens: number | null; cachedInputTokens?: number | null;
+  }> | null;
+  endedAt?: string; receiptId?: string;
+}>;
+
+export type Wb30LiveRunFailInput = Readonly<{ runId: string; failureReason: string; endedAt?: string }>;
+
+export type Wb30LiveRunStoppedInput = Readonly<{
+  runId: string; stopReceiptId: string | null; endedAt: string;
+  failed?: boolean; failureReason?: string | null;
+}>;
+
+export type Wb30LiveRunLaunchMeta = Readonly<{
+  tenantId: string; actorId: string; conversationId: string; messageId: string;
+  runId: string; requestId: string; botId: string; space: Wb30Space;
+  connectionId: string; configuredModelId: string; promptText: string;
+  callbacks: Readonly<{
+    onComplete(result: Wb30LiveRunCompleteInput): Promise<void>;
+    onFail(input: Wb30LiveRunFailInput): Promise<void>;
+    onStopped(input: Wb30LiveRunStoppedInput): Promise<void>;
+  }>;
+}>;
+
+export type Wb30LiveExecutorObservation = Readonly<{
+  runId: string; state: Wb30RunState; actualExecutionChannel: 'byos_internal_self_use';
+  actualModelVersion: string; usage: Wb30RunUsage; steps?: readonly Wb30RunStep[];
+  stopReceiptId?: string | null; failureReason?: string | null; endedAt?: string | null;
+}>;
+
+export interface Wb30LiveExecutorPort {
+  prepareRun(input: Wb30LivePrepareRunInput): Promise<Wb30Result<Wb30LivePreparedRun>>;
+  launchPreparedRun(prepared: Wb30LivePreparedRun, meta: Wb30LiveRunLaunchMeta): void | Promise<void>;
+  getRun(runId: string): Wb30LiveExecutorObservation | null | Promise<Wb30LiveExecutorObservation | null>;
+  requestStop(
+    runId: string,
+    reason: string,
+    callbacks: Readonly<{ onStopped(input: Wb30LiveRunStoppedInput): Promise<void> }>,
+  ): Promise<Wb30Result<Readonly<{
+    state: 'stopping' | 'stopped' | 'stop_failed';
+    stopReceiptId?: string | null; endedAt?: string | null; failureReason?: string | null;
+  }>>>;
+}
 
 /**
  * Pure structural port for Wave B3 (`ModelBudgetAndLedgerPort`) so A1 enforces
@@ -232,6 +301,11 @@ export type ThreadReservedBudgetInfo = Readonly<{
  * and records every run in the unique `(tenantId, requestId)` usage ledger.
  */
 export interface ThreadModelBudgetPort {
+  peekExecutionBinding?(
+    actor: Wb30ActorContext,
+    input: Readonly<{ botId: string; space: Wb30Space }>,
+  ): Promise<ThreadExecutionBinding | null>;
+
   reserveForRun(
     actor: Wb30ActorContext,
     input: Readonly<{
@@ -280,7 +354,17 @@ export interface ThreadModelBudgetPort {
       usage: Wb30RunUsage;
       runState: 'completed' | 'stopped' | 'failed';
     }>,
+    liveMeta?: ThreadModelBudgetSettleLiveMeta,
   ): Promise<void>;
+
+  releaseOnFailure?(
+    actor: Wb30ActorContext,
+    input: Readonly<{
+      requestId: string; runId: string; botId: string; reason: string;
+      space?: Wb30Space; expectedPolicyEpoch?: number; operationId?: string;
+      runState?: 'stopped' | 'failed';
+    }>,
+  ): Promise<Wb30Result<void>>;
 }
 
 export type Wb30ConversationAttachmentSummary = Readonly<{
@@ -328,6 +412,9 @@ export interface Wb30ThreadServicePorts {
   readonly botPolicy: BotPolicyPort;
   readonly contextManifest: ContextManifestPort;
   readonly offlineExecutor: OfflineExecutorPort;
+  readonly liveExecutor?: Wb30LiveExecutorPort;
+  readonly runOutsideTransaction?: <T>(fn: () => T) => T;
+  readonly getRequestSignal?: () => AbortSignal | undefined;
   readonly roleSnapshotPort?: ThreadBotRoleSnapshotPort;
   readonly toolAccessPort?: ThreadToolAccessPort;
   readonly modelBudgetPort?: ThreadModelBudgetPort;
@@ -492,9 +579,12 @@ function isTerminalRunState(state: Wb30RunState): boolean {
 
 function mergeRunWithObservation(
   stored: StoredRun,
-  obs: OfflineExecutorObservation | null,
+  obs: OfflineExecutorObservation | Wb30LiveExecutorObservation | null,
 ): Wb30ThreadRunResult {
-  if (obs === null) {
+  const lockedLiveTerminal =
+    stored.actualExecutionChannel === 'byos_internal_self_use' && isTerminalRunState(stored.state);
+  if (obs === null || lockedLiveTerminal) {
+    const obsSteps = obs?.steps ?? [];
     return Object.freeze({
       runId: stored.runId,
       requestId: stored.requestId,
@@ -503,7 +593,7 @@ function mergeRunWithObservation(
       botRevision: stored.botRevision,
       modelRevision: stored.modelRevision,
       state: stored.state,
-      steps: stored.steps,
+      steps: stored.steps.length > 0 ? stored.steps : obsSteps,
       startedAt: stored.startedAt,
       endedAt: stored.endedAt,
       configuredModelId: stored.configuredModelId,
@@ -522,6 +612,7 @@ function mergeRunWithObservation(
     effectiveState === 'stopped' ? (obs.stopReceiptId ?? stored.stopReceiptId) : null;
   const effectiveUsage: Wb30RunUsage =
     obs.usage.state === 'confirmed' ? obs.usage : stored.usage;
+  const obsSteps = obs.steps ?? [];
 
   return Object.freeze({
     runId: stored.runId,
@@ -531,7 +622,7 @@ function mergeRunWithObservation(
     botRevision: stored.botRevision,
     modelRevision: stored.modelRevision,
     state: effectiveState,
-    steps: obs.steps.length > 0 ? obs.steps : stored.steps,
+    steps: obsSteps.length > 0 ? obsSteps : stored.steps,
     startedAt: stored.startedAt,
     endedAt: obs.endedAt ?? stored.endedAt,
     configuredModelId: stored.configuredModelId,
@@ -543,42 +634,29 @@ function mergeRunWithObservation(
   });
 }
 
-function toUsageLedgerEntry(runView: GetRunResult, recordedAt: string): Wb30UsageLedgerEntry {
-  if (runView.usage.state === 'confirmed') {
-    return Object.freeze({
-      requestId: runView.requestId,
-      runId: runView.runId,
-      configuredModelId: runView.configuredModelId,
-      actualExecutionChannel: runView.actualExecutionChannel,
-      actualModelVersion: runView.actualModelVersion,
-      connectionId:
-        runView.actualExecutionChannel === 'offline-stub'
-          ? 'conn-offline-stub'
-          : `conn-${runView.actualExecutionChannel}`,
-      inputTokens: runView.usage.inputTokens,
-      outputTokens: runView.usage.outputTokens,
-      totalTokens: runView.usage.totalTokens,
-      costCents: runView.usage.costCents,
-      currency: runView.usage.currency,
-      recordedAt,
-    });
-  }
-
+function toUsageLedgerEntry(
+  runView: GetRunResult,
+  recordedAt: string,
+  connectionId?: string,
+): Wb30UsageLedgerEntry {
+  const resolvedConnectionId =
+    connectionId ??
+    (runView.actualExecutionChannel === 'offline-stub'
+      ? 'conn-offline-stub'
+      : `conn-${runView.actualExecutionChannel}`);
+  const confirmed = runView.usage.state === 'confirmed' ? runView.usage : null;
   return Object.freeze({
     requestId: runView.requestId,
     runId: runView.runId,
     configuredModelId: runView.configuredModelId,
     actualExecutionChannel: runView.actualExecutionChannel,
     actualModelVersion: runView.actualModelVersion,
-    connectionId:
-      runView.actualExecutionChannel === 'offline-stub'
-        ? 'conn-offline-stub'
-        : `conn-${runView.actualExecutionChannel}`,
-    inputTokens: null,
-    outputTokens: null,
-    totalTokens: null,
-    costCents: null,
-    currency: null,
+    connectionId: resolvedConnectionId,
+    inputTokens: confirmed ? confirmed.inputTokens : null,
+    outputTokens: confirmed ? confirmed.outputTokens : null,
+    totalTokens: confirmed ? confirmed.totalTokens : null,
+    costCents: confirmed ? confirmed.costCents : null,
+    currency: confirmed ? confirmed.currency : null,
     recordedAt,
   });
 }
@@ -671,6 +749,288 @@ export function createThreadService(ports: Wb30ThreadServicePorts): Wb30ThreadSe
         }
       },
     });
+  }
+
+  // R2-N-03: One-shot cold-start convergence strictly AFTER initialSnapshot &
+  // registerTransactionalSlice restore; restoreSnapshot stays pure for tx rollbacks.
+  const convergeStrandedLiveRunsOnColdStart = (): void => {
+    const nowIso = ports.clock.nowIso();
+    for (const [runId, run] of runs.entries()) {
+      if (run.actualExecutionChannel === 'byos_internal_self_use' && (run.state === 'running' || run.state === 'stopping')) {
+        const nextVersionSeq = run.versionSeq + 1;
+        runs.set(runId, Object.freeze({
+          ...run, revision: `run-rev-${nextVersionSeq}`, versionSeq: nextVersionSeq, state: 'failed',
+          stopReceiptId: null, failureReason: 'runtime_restarted_before_completion',
+          endedAt: run.endedAt ?? nowIso, updatedAt: nowIso,
+        }));
+      }
+    }
+  };
+  convergeStrandedLiveRunsOnColdStart();
+
+  const runOutsideTx = <T>(fn: () => T): T => (ports.runOutsideTransaction ? ports.runOutsideTransaction(fn) : fn());
+  const nonNegInt = (v: unknown): number | null => (typeof v === 'number' && Number.isSafeInteger(v) && v >= 0 ? v : null);
+  const liveDisabledErr = (): Wb30Result<never> =>
+    wb30Err('CAPABILITY_UNSUPPORTED', 'Live BYOS executor is disabled.', {
+      details: { reason: 'live_byos_executor_disabled', upstreamHttpStatus: 422, upstreamCode: 'CAPABILITY_UNSUPPORTED' },
+    });
+
+  async function observeRun(stored: StoredRun): Promise<Wb30ThreadRunResult> {
+    const obs =
+      stored.actualExecutionChannel === 'byos_internal_self_use'
+        ? (ports.liveExecutor ? await ports.liveExecutor.getRun(stored.runId) : null)
+        : await ports.offlineExecutor.getRun(stored.runId);
+    return mergeRunWithObservation(stored, obs);
+  }
+
+  async function completeLiveRun(actor: Wb30ActorContext, input: Wb30LiveRunCompleteInput): Promise<void> {
+    await runOutsideTx(() => ports.transactionRunner.runInTransaction(async () => {
+      const stored = runs.get(input.runId);
+      if (!stored || stored.tenantId !== actor.tenantId || isTerminalRunState(stored.state)) return;
+      if (typeof input.finalText === 'string' && input.finalText.trim().length > 0) {
+        await persistAssistantReplyInTx(actor, {
+          conversationId: stored.conversationId, sourceMessageId: stored.messageId,
+          runId: stored.runId, requestId: stored.requestId, text: input.finalText,
+        });
+      }
+      const trimmedModel = typeof input.reportedModelId === 'string' ? input.reportedModelId.trim() : '';
+      const actualModelVersion = isValidWb30Identifier(trimmedModel) ? trimmedModel : stored.actualModelVersion;
+      const endedAt = input.endedAt?.trim() ? input.endedAt : ports.clock.nowIso();
+      const u = input.usage ?? null;
+      const inputTokens = u ? nonNegInt(u.inputTokens) : null;
+      const outputTokens = u ? nonNegInt(u.outputTokens) : null;
+      const rawTotal = u ? nonNegInt(u.totalTokens) : null;
+      const cachedInputTokens =
+        u?.cachedInputTokens === null ? null : u?.cachedInputTokens !== undefined ? nonNegInt(u.cachedInputTokens) : undefined;
+      const receiptId =
+        input.receiptId && isValidWb30Identifier(input.receiptId)
+          ? input.receiptId
+          : `rcpt_${sha256Hex(`${stored.runId}:${stored.requestId}:complete`).slice(0, 20)}`;
+      const totalTokens = rawTotal ?? (inputTokens !== null && outputTokens !== null ? inputTokens + outputTokens : null);
+      const runUsage: Wb30RunUsage =
+        inputTokens !== null && outputTokens !== null
+          ? Object.freeze({
+              state: 'confirmed', requestId: stored.requestId, receiptId,
+              inputTokens, outputTokens, totalTokens: totalTokens ?? inputTokens + outputTokens,
+              costCents: null, currency: null,
+            })
+          : Object.freeze({ state: 'unavailable', reason: 'upstream_usage_incomplete' });
+      const nextVersionSeq = stored.versionSeq + 1;
+      runs.set(stored.runId, Object.freeze({
+        ...stored, revision: `run-rev-${nextVersionSeq}`, versionSeq: nextVersionSeq,
+        state: 'completed', actualModelVersion, endedAt, stopReceiptId: null, failureReason: null,
+        usage: runUsage, updatedAt: endedAt,
+      }));
+      await ports.modelBudgetPort?.settleOnTerminal?.(
+        actor,
+        {
+          operationId: `op_lstl_${sha256Hex(`${stored.runId}:${stored.requestId}`).slice(0, 20)}`,
+          space: stored.space, expectedPolicyEpoch: actor.policyEpoch, botId: stored.botId,
+          runId: stored.runId, requestId: stored.requestId, conversationId: stored.conversationId,
+          usage: runUsage, runState: 'completed',
+        },
+        {
+          ...(cachedInputTokens !== undefined ? { cachedInputTokens } : {}),
+          actualModelVersion, rawTokens: Object.freeze({ inputTokens, outputTokens, totalTokens }),
+          settlementReceiptId: receiptId,
+        },
+      );
+    }));
+  }
+
+  async function finalizeNonCompletedLiveRun(
+    actor: Wb30ActorContext,
+    p: Readonly<{ runId: string; nextState: 'failed' | 'stopped' | 'stop_failed'; reason: string; endedAt?: string; stopReceiptId?: string | null; failureReason?: string | null }>,
+  ): Promise<void> {
+    await runOutsideTx(() => ports.transactionRunner.runInTransaction(async () => {
+      const stored = runs.get(p.runId);
+      if (!stored || stored.tenantId !== actor.tenantId || isTerminalRunState(stored.state)) return;
+      const endedAt = p.endedAt?.trim() ? p.endedAt : ports.clock.nowIso();
+      const reason = p.reason.trim().slice(0, 512) || p.nextState;
+      const nextVersionSeq = stored.versionSeq + 1;
+      runs.set(stored.runId, Object.freeze({
+        ...stored, revision: `run-rev-${nextVersionSeq}`, versionSeq: nextVersionSeq,
+        state: p.nextState, endedAt,
+        stopReceiptId: p.nextState === 'stopped' ? (p.stopReceiptId ?? stored.stopReceiptId) : null,
+        failureReason: p.nextState === 'stopped' ? (p.failureReason ?? stored.failureReason) : reason,
+        updatedAt: endedAt,
+      }));
+      await ports.modelBudgetPort?.releaseOnFailure?.(actor, {
+        requestId: stored.requestId, runId: stored.runId, botId: stored.botId, reason,
+        space: stored.space, expectedPolicyEpoch: actor.policyEpoch,
+        runState: p.nextState === 'stopped' ? 'stopped' : 'failed',
+      });
+    }));
+  }
+
+  const failLiveRun = (actor: Wb30ActorContext, input: Wb30LiveRunFailInput): Promise<void> =>
+    finalizeNonCompletedLiveRun(actor, {
+      runId: input.runId, nextState: 'failed', reason: input.failureReason || 'live_execution_failed', endedAt: input.endedAt,
+    });
+  const finalizeStoppedLiveRun = (actor: Wb30ActorContext, input: Wb30LiveRunStoppedInput): Promise<void> =>
+    finalizeNonCompletedLiveRun(actor, {
+      runId: input.runId, nextState: input.failed ? 'stop_failed' : 'stopped',
+      reason: input.failureReason || (input.failed ? 'stop_failed' : 'run_stopped'),
+      endedAt: input.endedAt, stopReceiptId: input.stopReceiptId, failureReason: input.failureReason,
+    });
+
+  async function prepareLiveRunIfNeeded(
+    actor: Wb30ActorContext,
+    input: Readonly<{ kind: 'conversation' | 'turn'; cmd: Wb30Cmd; botId: string; modelRevision: string; promptText: string; conversationId?: string }>,
+  ): Promise<Readonly<{ kind: 'fallback_tx' }> | Readonly<{ kind: 'reject'; result: Wb30Result<never> }> | Readonly<{ kind: 'prepared'; prepared: Wb30LivePreparedRun }>> {
+    // Stage 0: Pre-tx idempotency check -> existing operations bypass prepareRun.
+    if (await ports.operationStore.get({ tenantId: actor.tenantId, actorId: actor.actorId, operationId: input.cmd.operationId })) {
+      return { kind: 'fallback_tx' };
+    }
+    // Stage 1 (R2-N-01): Pre-tx auth/role/ownership/revision/policy guards -> native tx errors & audit.
+    if (actor.role === 'readonly' || actor.role === 'reviewer') return { kind: 'fallback_tx' };
+    if (!(await ports.authorize(actor, null)).ok || !(await ports.authorize(actor, input.cmd.space)).ok) {
+      return { kind: 'fallback_tx' };
+    }
+    if (input.kind === 'conversation') {
+      if (input.cmd.expectedRevision !== null) return { kind: 'fallback_tx' };
+    } else {
+      const existing = input.conversationId ? conversations.get(input.conversationId) : undefined;
+      if (
+        input.cmd.expectedRevision === null || !existing || existing.tenantId !== actor.tenantId ||
+        (existing.space.kind === 'personal' && existing.ownerActorId !== actor.actorId) ||
+        !spacesEqual(existing.space, input.cmd.space) || existing.botId !== input.botId ||
+        input.cmd.expectedRevision !== existing.revision
+      ) return { kind: 'fallback_tx' };
+    }
+    const policyRes = await ports.botPolicy.assertCanStart(actor, { botId: input.botId, space: input.cmd.space });
+    if (
+      !policyRes.ok || policyRes.data.lifecycle !== 'active' || !policyRes.data.capabilities.canStart ||
+      policyRes.data.policyEpoch !== input.cmd.expectedPolicyEpoch || policyRes.data.modelRevision !== input.modelRevision
+    ) return { kind: 'fallback_tx' };
+
+    const binding = await ports.modelBudgetPort?.peekExecutionBinding?.(actor, { botId: input.botId, space: input.cmd.space });
+    if (!binding || !binding.connectionAvailable || binding.executionChannel !== 'byos_internal_self_use' || binding.modelRevision !== input.modelRevision) {
+      return { kind: 'fallback_tx' };
+    }
+    if (!ports.liveExecutor) return { kind: 'reject', result: liveDisabledErr() };
+
+    // Stage 2: Pre-tx prepareRun (outside txQueue; passes requestSignal).
+    const requestSignal = ports.getRequestSignal?.();
+    const prepRes = await ports.liveExecutor.prepareRun({
+      tenantId: actor.tenantId, actorId: actor.actorId, operationId: input.cmd.operationId,
+      botId: input.botId, space: input.cmd.space, connectionId: binding.connectionId,
+      configuredModelId: binding.configuredModelId, promptText: input.promptText,
+      ...(input.conversationId !== undefined ? { conversationId: input.conversationId } : {}),
+      ...(requestSignal !== undefined ? { requestSignal } : {}),
+    });
+    return prepRes.ok ? { kind: 'prepared', prepared: prepRes.data } : { kind: 'reject', result: prepRes };
+  }
+
+  function launchCommittedLiveRun(actor: Wb30ActorContext, prepared: Wb30LivePreparedRun, meta: Wb30LiveRunLaunchMeta): void {
+    const onLaunchErr = (err: unknown): void => {
+      void failLiveRun(actor, { runId: meta.runId, failureReason: `live_launch_error:${err instanceof Error ? err.message : String(err)}` });
+    };
+    try {
+      const out = runOutsideTx(() => ports.liveExecutor!.launchPreparedRun(prepared, meta));
+      if (out && typeof (out as Promise<void>).then === 'function') void (out as Promise<void>).catch(onLaunchErr);
+    } catch (err) {
+      onLaunchErr(err);
+    }
+  }
+
+  async function withPreparedLiveRun<T>(
+    actor: Wb30ActorContext,
+    precheckInput: Parameters<typeof prepareLiveRunIfNeeded>[1],
+    runTx: (
+      prepared: Wb30LivePreparedRun | null,
+      setLaunchMeta: (meta: Wb30LiveRunLaunchMeta | null) => void,
+    ) => Promise<Wb30Result<T>>,
+  ): Promise<Wb30Result<T>> {
+    const precheck = await prepareLiveRunIfNeeded(actor, precheckInput);
+    if (precheck.kind === 'reject') return precheck.result;
+    const prepared = precheck.kind === 'prepared' ? precheck.prepared : null;
+    const pending: { meta: Wb30LiveRunLaunchMeta | null } = { meta: null };
+    let launched = false;
+    try {
+      const result = await runTx(prepared, (meta) => { pending.meta = meta; });
+      if (result.ok && !result.replayed && prepared !== null && pending.meta !== null) {
+        launched = true;
+        launchCommittedLiveRun(actor, prepared, pending.meta);
+      }
+      return result;
+    } finally {
+      if (!launched && prepared !== null) await prepared.releaseUnused('tx_aborted_or_replayed');
+    }
+  }
+
+  async function initExecutionForTx(
+    actor: Wb30ActorContext,
+    p: Readonly<{
+      prepared: Wb30LivePreparedRun | null; reservedBudget: ThreadReservedBudgetInfo | null;
+      effectiveConfiguredModelId: string; effectiveModelRevision: string; parsedCmd: Wb30Cmd;
+      space: Wb30Space; botId: string; conversationId: string; messageId: string; runId: string;
+      requestId: string; ref: Wb30Ref; promptText: string; contextMessageIds: readonly string[];
+      contextSelections: readonly Wb30AttachmentSelectionSpec[]; knowledgeRefs: readonly Wb30KnowledgeContextRef[];
+      noTransfer: boolean; nowIso: string;
+    }>,
+  ) {
+    const releaseReservation = (reason: string) =>
+      ports.modelBudgetPort?.releaseOnFailure?.(actor, {
+        requestId: p.requestId, runId: p.runId, botId: p.botId, reason, space: p.space,
+        expectedPolicyEpoch: p.parsedCmd.expectedPolicyEpoch, operationId: p.parsedCmd.operationId, runState: 'failed',
+      });
+
+    if (p.prepared !== null) {
+      const mismatch = p.reservedBudget !== null && (
+        p.reservedBudget.connectionId !== p.prepared.connectionId ||
+        p.reservedBudget.configuredModelId !== p.prepared.configuredModelId ||
+        (p.reservedBudget.executionChannel !== undefined && p.reservedBudget.executionChannel !== 'byos_internal_self_use')
+      );
+      if (mismatch) {
+        await releaseReservation('model_binding_changed_before_commit');
+        return wb30Err('REVISION_CONFLICT', 'Model or connection binding changed concurrently; retry with the updated modelRevision.', {
+          retryable: true, currentRevision: p.effectiveModelRevision,
+        });
+      }
+      const connectionId = p.reservedBudget?.connectionId ?? p.prepared.connectionId;
+      return wb30Ok(Object.freeze({
+        actualExecutionChannel: 'byos_internal_self_use' as Wb30ExecutionChannel,
+        actualModelVersion: p.prepared.configuredModelId, connectionId,
+        state: 'running' as Wb30RunState, steps: Object.freeze([]) as readonly Wb30RunStep[],
+        startedAt: p.nowIso, endedAt: null as string | null, stopReceiptId: null as string | null, failureReason: null as string | null,
+        usage: Object.freeze({ state: 'pending' as const, reason: 'awaiting_live_byos_completion' }) as Wb30RunUsage,
+        launchMeta: Object.freeze({
+          tenantId: actor.tenantId, actorId: actor.actorId, conversationId: p.conversationId,
+          messageId: p.messageId, runId: p.runId, requestId: p.requestId, botId: p.botId, space: p.space,
+          connectionId, configuredModelId: p.prepared.configuredModelId, promptText: p.promptText,
+          callbacks: Object.freeze({
+            onComplete: (res: Wb30LiveRunCompleteInput) => completeLiveRun(actor, res),
+            onFail: (fail: Wb30LiveRunFailInput) => failLiveRun(actor, fail),
+            onStopped: (stopped: Wb30LiveRunStoppedInput) => finalizeStoppedLiveRun(actor, stopped),
+          }),
+        }) as Wb30LiveRunLaunchMeta | null,
+      }));
+    }
+
+    if (p.reservedBudget?.executionChannel === 'byos_internal_self_use') {
+      await releaseReservation(ports.liveExecutor ? 'channel_switched_to_live_byos' : 'live_byos_executor_disabled');
+      return ports.liveExecutor
+        ? wb30Err('REVISION_CONFLICT', 'Bot execution channel changed to live BYOS concurrently; retry the request.', {
+            retryable: true, currentRevision: p.effectiveModelRevision,
+          })
+        : liveDisabledErr();
+    }
+
+    const obs = await ports.offlineExecutor.startRun({
+      runId: p.runId, requestId: p.requestId, tenantId: actor.tenantId, actorId: actor.actorId,
+      ref: p.ref, configuredModelId: p.effectiveConfiguredModelId, promptText: p.promptText,
+      contextMessageIds: p.contextMessageIds.length > 0 ? p.contextMessageIds : Object.freeze([p.messageId]),
+      contextSelections: p.contextSelections, knowledgeRefs: p.knowledgeRefs, noTransfer: p.noTransfer,
+    });
+    return wb30Ok(Object.freeze({
+      actualExecutionChannel: (ports.executionChannel ?? obs.actualExecutionChannel) as Wb30ExecutionChannel,
+      actualModelVersion: obs.actualModelVersion,
+      ...(p.reservedBudget?.connectionId ? { connectionId: p.reservedBudget.connectionId } : {}),
+      state: obs.state as Wb30RunState, steps: obs.steps, startedAt: obs.startedAt, endedAt: obs.endedAt,
+      stopReceiptId: obs.stopReceiptId, failureReason: obs.failureReason, usage: obs.usage,
+      launchMeta: null as Wb30LiveRunLaunchMeta | null,
+    }));
   }
 
   async function verifyActorCanReadConversation(
@@ -890,8 +1250,10 @@ export function createThreadService(ports: Wb30ThreadServicePorts): Wb30ThreadSe
       return parsed;
     }
     const cmd: CreateConversationCmd = parsed.data;
-
-    return executeIdempotentCommand({
+    return withPreparedLiveRun(
+      actor,
+      { kind: 'conversation', cmd, botId: cmd.botId, modelRevision: cmd.modelRevision, promptText: cmd.firstMessage.text },
+      (prepared, setLaunchMeta) => executeIdempotentCommand({
       actor,
       action: 'wb30.thread.conversation.create',
       cmd: extractCmdEnvelope(cmd),
@@ -1118,8 +1480,9 @@ export function createThreadService(ports: Wb30ThreadServicePorts): Wb30ThreadSe
 
         // 4d. Enforce B3 atomic budget reservation & connection availability (zero silent reroute).
         const plannedExecutionChannel: Wb30ExecutionChannel =
-          ports.executionChannel ?? 'offline-stub';
-        const plannedModelVersion = 'offline-stub-v1';
+          prepared !== null ? 'byos_internal_self_use' : (ports.executionChannel ?? 'offline-stub');
+        const plannedModelVersion =
+          prepared !== null ? prepared.configuredModelId : 'offline-stub-v1';
         let effectiveConfiguredModelId = policy.configuredModelId;
         let effectiveModelRevision = policy.modelRevision;
         let reservedBudget: ThreadReservedBudgetInfo | null = null;
@@ -1150,24 +1513,19 @@ export function createThreadService(ports: Wb30ThreadServicePorts): Wb30ThreadSe
           }
         }
 
-        // 5. Launch observable async offline executor (realModelCalls === 0).
-        const executorObs = await ports.offlineExecutor.startRun({
-          runId,
-          requestId,
-          tenantId: actor.tenantId,
-          actorId: actor.actorId,
-          ref: userMessageRef,
-          configuredModelId: effectiveConfiguredModelId,
-          promptText: cmd.firstMessage.text,
-          contextMessageIds:
-            contextMessageIds.length > 0 ? contextMessageIds : Object.freeze([messageId]),
-          contextSelections,
-          knowledgeRefs,
-          noTransfer,
+        // 5. Commit live BYOS run (pump launches post-tx) or launch offline executor.
+        const initRes = await initExecutionForTx(actor, {
+          prepared, reservedBudget, effectiveConfiguredModelId, effectiveModelRevision, parsedCmd,
+          space: parsedCmd.space, botId: cmd.botId, conversationId, messageId, runId, requestId,
+          ref: userMessageRef, promptText: cmd.firstMessage.text, contextMessageIds,
+          contextSelections, knowledgeRefs, noTransfer, nowIso,
         });
-
-        const actualExecutionChannel: Wb30ExecutionChannel =
-          ports.executionChannel ?? executorObs.actualExecutionChannel;
+        if (!initRes.ok) {
+          return { ok: false, error: initRes.error, persistRejection: true };
+        }
+        const execInit = initRes.data;
+        setLaunchMeta(execInit.launchMeta);
+        const actualExecutionChannel = execInit.actualExecutionChannel;
         const executionModeBanner =
           actualExecutionChannel === 'byos_internal_self_use'
             ? WB30_BYOS_INTERNAL_SELF_USE_BANNER
@@ -1185,7 +1543,7 @@ export function createThreadService(ports: Wb30ThreadServicePorts): Wb30ThreadSe
             modelRevisionSnapshot: reservedBudget.modelRevisionSnapshot,
             configuredModelId: reservedBudget.configuredModelId,
             actualExecutionChannel,
-            actualModelVersion: executorObs.actualModelVersion,
+            actualModelVersion: execInit.actualModelVersion,
             connectionId: reservedBudget.connectionId,
             billingOwner: reservedBudget.billingOwner,
           });
@@ -1239,17 +1597,18 @@ export function createThreadService(ports: Wb30ThreadServicePorts): Wb30ThreadSe
           ref: userMessageRef,
           revision: 'run-rev-1',
           versionSeq: 1,
-          state: executorObs.state,
+          state: execInit.state,
           configuredModelId: effectiveConfiguredModelId,
+          ...(execInit.connectionId !== undefined ? { connectionId: execInit.connectionId } : {}),
           actualExecutionChannel,
-          actualModelVersion: executorObs.actualModelVersion,
-          steps: executorObs.steps,
-          startedAt: executorObs.startedAt,
-          endedAt: executorObs.endedAt,
-          stopReceiptId: executorObs.stopReceiptId,
+          actualModelVersion: execInit.actualModelVersion,
+          steps: execInit.steps,
+          startedAt: execInit.startedAt,
+          endedAt: execInit.endedAt,
+          stopReceiptId: execInit.stopReceiptId,
           stopOperationId: null,
-          failureReason: executorObs.failureReason,
-          usage: executorObs.usage,
+          failureReason: execInit.failureReason,
+          usage: execInit.usage,
           updatedAt: nowIso,
         });
 
@@ -1273,7 +1632,7 @@ export function createThreadService(ports: Wb30ThreadServicePorts): Wb30ThreadSe
               botRevision: pinnedBotRevision,
               configuredModelId: effectiveConfiguredModelId,
               actualExecutionChannel,
-              actualModelVersion: executorObs.actualModelVersion,
+              actualModelVersion: execInit.actualModelVersion,
               ...(executionModeBanner !== undefined ? { executionModeBanner } : {}),
             }),
           auditMetadata: {
@@ -1284,7 +1643,7 @@ export function createThreadService(ports: Wb30ThreadServicePorts): Wb30ThreadSe
             botRevision: pinnedBotRevision,
             configuredModelId: effectiveConfiguredModelId,
             actualExecutionChannel,
-            actualModelVersion: executorObs.actualModelVersion,
+            actualModelVersion: execInit.actualModelVersion,
           },
           outboxEvents: [
             {
@@ -1309,7 +1668,8 @@ export function createThreadService(ports: Wb30ThreadServicePorts): Wb30ThreadSe
           ],
         };
       },
-    });
+    }),
+    );
   }
 
   async function createTurn(
@@ -1322,8 +1682,13 @@ export function createThreadService(ports: Wb30ThreadServicePorts): Wb30ThreadSe
       return parsed;
     }
     const cmd: CreateTurnCmd = parsed.data;
-
-    return executeIdempotentCommand({
+    return withPreparedLiveRun(
+      actor,
+      {
+        kind: 'turn', cmd, botId: cmd.botId, modelRevision: cmd.modelRevision,
+        promptText: cmd.message.text, conversationId: cmd.conversationId,
+      },
+      (prepared, setLaunchMeta) => executeIdempotentCommand({
       actor,
       action: 'wb30.thread.turn.create',
       cmd: extractCmdEnvelope(cmd),
@@ -1638,8 +2003,9 @@ export function createThreadService(ports: Wb30ThreadServicePorts): Wb30ThreadSe
 
         // Enforce B3 atomic budget reservation & connection availability (zero silent reroute).
         const plannedExecutionChannel: Wb30ExecutionChannel =
-          ports.executionChannel ?? 'offline-stub';
-        const plannedModelVersion = 'offline-stub-v1';
+          prepared !== null ? 'byos_internal_self_use' : (ports.executionChannel ?? 'offline-stub');
+        const plannedModelVersion =
+          prepared !== null ? prepared.configuredModelId : 'offline-stub-v1';
         let effectiveConfiguredModelId = policy.configuredModelId;
         let effectiveModelRevision = policy.modelRevision;
         let reservedBudget: ThreadReservedBudgetInfo | null = null;
@@ -1672,23 +2038,21 @@ export function createThreadService(ports: Wb30ThreadServicePorts): Wb30ThreadSe
           }
         }
 
-        const executorObs = await ports.offlineExecutor.startRun({
-          runId,
-          requestId,
-          tenantId: actor.tenantId,
-          actorId: actor.actorId,
-          ref: messageRef,
-          configuredModelId: effectiveConfiguredModelId,
-          promptText: cmd.message.text,
-          contextMessageIds:
-            contextMessageIds.length > 0 ? contextMessageIds : Object.freeze([messageId]),
-          contextSelections,
-          knowledgeRefs,
-          noTransfer,
+        const initRes = await initExecutionForTx(actor, {
+          prepared, reservedBudget, effectiveConfiguredModelId, effectiveModelRevision, parsedCmd,
+          space: existing.space, botId: existing.botId, conversationId: existing.conversationId,
+          messageId, runId, requestId, ref: messageRef, promptText: cmd.message.text,
+          contextMessageIds, contextSelections, knowledgeRefs, noTransfer, nowIso,
         });
-
-        const actualExecutionChannel: Wb30ExecutionChannel =
-          ports.executionChannel ?? executorObs.actualExecutionChannel;
+        if (!initRes.ok) {
+          return {
+            ok: false, error: initRes.error, persistRejection: true,
+            resourceId: existing.conversationId, revision: existing.revision,
+          };
+        }
+        const execInit = initRes.data;
+        setLaunchMeta(execInit.launchMeta);
+        const actualExecutionChannel = execInit.actualExecutionChannel;
 
         if (ports.modelBudgetPort && reservedBudget !== null) {
           await ports.modelBudgetPort.recordInitialUsage(actor, {
@@ -1702,7 +2066,7 @@ export function createThreadService(ports: Wb30ThreadServicePorts): Wb30ThreadSe
             modelRevisionSnapshot: reservedBudget.modelRevisionSnapshot,
             configuredModelId: reservedBudget.configuredModelId,
             actualExecutionChannel,
-            actualModelVersion: executorObs.actualModelVersion,
+            actualModelVersion: execInit.actualModelVersion,
             connectionId: reservedBudget.connectionId,
             billingOwner: reservedBudget.billingOwner,
           });
@@ -1748,17 +2112,18 @@ export function createThreadService(ports: Wb30ThreadServicePorts): Wb30ThreadSe
           ref: messageRef,
           revision: 'run-rev-1',
           versionSeq: 1,
-          state: executorObs.state,
+          state: execInit.state,
           configuredModelId: effectiveConfiguredModelId,
+          ...(execInit.connectionId !== undefined ? { connectionId: execInit.connectionId } : {}),
           actualExecutionChannel,
-          actualModelVersion: executorObs.actualModelVersion,
-          steps: executorObs.steps,
-          startedAt: executorObs.startedAt,
-          endedAt: executorObs.endedAt,
-          stopReceiptId: executorObs.stopReceiptId,
+          actualModelVersion: execInit.actualModelVersion,
+          steps: execInit.steps,
+          startedAt: execInit.startedAt,
+          endedAt: execInit.endedAt,
+          stopReceiptId: execInit.stopReceiptId,
           stopOperationId: null,
-          failureReason: executorObs.failureReason,
-          usage: executorObs.usage,
+          failureReason: execInit.failureReason,
+          usage: execInit.usage,
           updatedAt: nowIso,
         });
 
@@ -1781,7 +2146,7 @@ export function createThreadService(ports: Wb30ThreadServicePorts): Wb30ThreadSe
               botRevision: pinnedBotRevision,
               configuredModelId: effectiveConfiguredModelId,
               actualExecutionChannel,
-              actualModelVersion: executorObs.actualModelVersion,
+              actualModelVersion: execInit.actualModelVersion,
             }),
           auditMetadata: {
             conversationId: existing.conversationId,
@@ -1791,7 +2156,7 @@ export function createThreadService(ports: Wb30ThreadServicePorts): Wb30ThreadSe
             botRevision: pinnedBotRevision,
             configuredModelId: effectiveConfiguredModelId,
             actualExecutionChannel,
-            actualModelVersion: executorObs.actualModelVersion,
+            actualModelVersion: execInit.actualModelVersion,
           },
           outboxEvents: [
             {
@@ -1807,7 +2172,8 @@ export function createThreadService(ports: Wb30ThreadServicePorts): Wb30ThreadSe
           ],
         };
       },
-    });
+    }),
+    );
   }
 
   async function getConversation(
@@ -2284,8 +2650,7 @@ export function createThreadService(ports: Wb30ThreadServicePorts): Wb30ThreadSe
     }
 
     // Strictly read-only observation merge: NEVER starts runs, increments runCount, or writes billing.
-    const obs = await ports.offlineExecutor.getRun(runId);
-    return wb30Ok(mergeRunWithObservation(runCheck.data, obs), 200);
+    return wb30Ok(await observeRun(runCheck.data), 200);
   }
 
   async function stopRun(
@@ -2298,8 +2663,9 @@ export function createThreadService(ports: Wb30ThreadServicePorts): Wb30ThreadSe
       return parsed;
     }
     const cmd: StopRunCmd = parsed.data;
+    const pendingStop: { req: Readonly<{ runId: string; reason: string }> | null } = { req: null };
 
-    return executeIdempotentCommand({
+    const result = await executeIdempotentCommand({
       actor,
       action: 'wb30.thread.run.stop',
       cmd: extractCmdEnvelope(cmd),
@@ -2372,6 +2738,48 @@ export function createThreadService(ports: Wb30ThreadServicePorts): Wb30ThreadSe
             persistRejection: true,
             resourceId: stored.runId,
             revision: stored.revision,
+          };
+        }
+
+        if (stored.actualExecutionChannel === 'byos_internal_self_use') {
+          if (!ports.liveExecutor) {
+            return {
+              ok: false,
+              error: {
+                code: 'CAPABILITY_UNSUPPORTED', httpStatus: 422, message: 'Live BYOS executor is disabled.',
+                retryable: false, details: { reason: 'live_byos_executor_disabled' },
+              },
+              persistRejection: true, resourceId: stored.runId, revision: stored.revision,
+            };
+          }
+          const alreadyTerminal = isTerminalRunState(stored.state);
+          const effectiveState: Wb30RunState = alreadyTerminal ? stored.state : 'stopping';
+          const effectiveStopReceiptId = effectiveState === 'stopped' ? stored.stopReceiptId : null;
+          const nextVersionSeq =
+            !alreadyTerminal && (stored.state !== 'stopping' || stored.stopOperationId !== parsedCmd.operationId)
+              ? stored.versionSeq + 1
+              : stored.versionSeq;
+          const nextRevision = `run-rev-${nextVersionSeq}`;
+          if (!alreadyTerminal) {
+            runs.set(stored.runId, Object.freeze({
+              ...stored, revision: nextRevision, versionSeq: nextVersionSeq, state: 'stopping',
+              stopOperationId: parsedCmd.operationId, updatedAt: ports.clock.nowIso(),
+            }));
+            pendingStop.req = Object.freeze({ runId: stored.runId, reason: cmd.reason });
+          }
+          return {
+            ok: true, resourceId: stored.runId, revision: nextRevision, httpStatus: alreadyTerminal ? 200 : 202,
+            buildData: (receipt) => Object.freeze({
+              receipt, runId: stored.runId, state: effectiveState, stopReceiptId: effectiveStopReceiptId, alreadyTerminal,
+            }),
+            auditMetadata: {
+              runId: stored.runId, requestId: stored.requestId, stopState: effectiveState,
+              alreadyTerminal, hasStopReceipt: effectiveStopReceiptId !== null,
+            },
+            outboxEvents: [{
+              eventType: alreadyTerminal ? 'wb30.thread.run.stop_already_terminal' : 'wb30.thread.run.stop_requested',
+              payload: { runId: stored.runId, requestId: stored.requestId, state: effectiveState, alreadyTerminal },
+            }],
           };
         }
 
@@ -2478,6 +2886,29 @@ export function createThreadService(ports: Wb30ThreadServicePorts): Wb30ThreadSe
         };
       },
     });
+
+    // R2-N-05: Trigger liveExecutor.requestStop strictly OUTSIDE stopRun tx.
+    if (result.ok && !result.replayed && pendingStop.req !== null && ports.liveExecutor) {
+      const { runId, reason } = pendingStop.req;
+      const onStopped = (input: Wb30LiveRunStoppedInput): Promise<void> => finalizeStoppedLiveRun(actor, input);
+      try {
+        const stopRes = await runOutsideTx(() => ports.liveExecutor!.requestStop(runId, reason, { onStopped }));
+        if (!stopRes.ok) {
+          await onStopped({ runId, stopReceiptId: null, endedAt: ports.clock.nowIso(), failed: true, failureReason: stopRes.error.message });
+        } else if (stopRes.data.state === 'stopped' || stopRes.data.state === 'stop_failed') {
+          await onStopped({
+            runId, stopReceiptId: stopRes.data.stopReceiptId ?? null, endedAt: stopRes.data.endedAt ?? ports.clock.nowIso(),
+            failed: stopRes.data.state === 'stop_failed', failureReason: stopRes.data.failureReason ?? null,
+          });
+        }
+      } catch (err) {
+        await onStopped({
+          runId, stopReceiptId: null, endedAt: ports.clock.nowIso(), failed: true,
+          failureReason: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+    return result;
   }
 
   async function listRecentConversations(
@@ -2621,11 +3052,10 @@ export function createThreadService(ports: Wb30ThreadServicePorts): Wb30ThreadSe
       if (!spaceAuth.ok) {
         continue;
       }
-      const obs = await ports.offlineExecutor.getRun(stored.runId);
-      const merged = mergeRunWithObservation(stored, obs);
+      const merged = await observeRun(stored);
       entriesByRequestId.set(
         merged.requestId,
-        toUsageLedgerEntry(merged, merged.endedAt ?? stored.startedAt),
+        toUsageLedgerEntry(merged, merged.endedAt ?? stored.startedAt, stored.connectionId),
       );
     }
 
@@ -2658,35 +3088,17 @@ export function createThreadService(ports: Wb30ThreadServicePorts): Wb30ThreadSe
       return runCheck;
     }
 
-    const obs = await ports.offlineExecutor.getRun(runId);
-    const merged = mergeRunWithObservation(runCheck.data, obs);
-    return wb30Ok(toUsageLedgerEntry(merged, merged.endedAt ?? runCheck.data.startedAt), 200);
+    const merged = await observeRun(runCheck.data);
+    return wb30Ok(
+      toUsageLedgerEntry(merged, merged.endedAt ?? runCheck.data.startedAt, runCheck.data.connectionId),
+      200,
+    );
   }
 
-  async function recordAssistantReply(
+  async function persistAssistantReplyInTx(
     actor: Wb30ActorContext,
     input: RecordAssistantReplyInput,
   ): Promise<Wb30Result<Wb30ConversationMessage>> {
-    const baseAuth = await ports.authorize(actor, null);
-    if (!baseAuth.ok) {
-      return baseAuth;
-    }
-    if (actor.role === 'readonly' || actor.role === 'reviewer') {
-      return wb30Err('READ_ONLY_ROLE', 'Read-only role cannot persist assistant replies.');
-    }
-    if (
-      !isValidWb30Identifier(input.conversationId) ||
-      !isValidWb30Identifier(input.sourceMessageId) ||
-      !isValidWb30Identifier(input.runId) ||
-      !isValidWb30Identifier(input.requestId)
-    ) {
-      return wb30Err('VALIDATION_ERROR', 'Invalid identifiers for assistant reply.');
-    }
-    if (typeof input.text !== 'string' || input.text.trim().length === 0) {
-      return wb30Err('VALIDATION_ERROR', 'Assistant reply text must be non-empty.');
-    }
-
-    return ports.transactionRunner.runInTransaction(async () => {
       const existing = conversations.get(input.conversationId);
       const convCheck = await verifyActorCanReadConversation(actor, existing);
       if (!convCheck.ok) {
@@ -2786,7 +3198,25 @@ export function createThreadService(ports: Wb30ThreadServicePorts): Wb30ThreadSe
 
       conversations.set(verifiedConv.conversationId, updatedConv);
       return wb30Ok(toConversationMessage(replyMsg), 201);
-    });
+  }
+
+  async function recordAssistantReply(
+    actor: Wb30ActorContext,
+    input: RecordAssistantReplyInput,
+  ): Promise<Wb30Result<Wb30ConversationMessage>> {
+    const baseAuth = await ports.authorize(actor, null);
+    if (!baseAuth.ok) return baseAuth;
+    if (actor.role === 'readonly' || actor.role === 'reviewer') {
+      return wb30Err('READ_ONLY_ROLE', 'Read-only role cannot persist assistant replies.');
+    }
+    if (
+      !isValidWb30Identifier(input.conversationId) || !isValidWb30Identifier(input.sourceMessageId) ||
+      !isValidWb30Identifier(input.runId) || !isValidWb30Identifier(input.requestId)
+    ) return wb30Err('VALIDATION_ERROR', 'Invalid identifiers for assistant reply.');
+    if (typeof input.text !== 'string' || input.text.trim().length === 0) {
+      return wb30Err('VALIDATION_ERROR', 'Assistant reply text must be non-empty.');
+    }
+    return ports.transactionRunner.runInTransaction(() => persistAssistantReplyInTx(actor, input));
   }
 
   function getRunCount(tenantId: string): number {
