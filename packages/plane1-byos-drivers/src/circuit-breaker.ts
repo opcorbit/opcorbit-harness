@@ -346,7 +346,11 @@ export class DriverCircuitBreaker {
     if (this.alerts.length > this.maxAlertHistory) {
       this.alerts.shift();
     }
-    this.onAlert?.(decision.alert);
+    try {
+      this.onAlert?.(decision.alert);
+    } catch {
+      // Alert delivery is best-effort. The committed trip still requires explicit fallback.
+    }
 
     return {
       tripped: true,

@@ -405,28 +405,42 @@ export class ByosDriverRegistry {
     resumeSessionId: string | undefined,
   ): AsyncGenerator<ByosStreamEvent> {
     const driver = this.get(driverId);
-    const { generation } = this.assertCircuitAllowsExecution(driverId);
     const turnKey = `${driverId}:${request.runId}`;
     const controller = new AbortController();
-    this.activeTurns.set(turnKey, controller);
-    const binaryPath = defaultDriverBinaries.get(driver);
-
-    const enrichedRequest: ByosTurnRequest = {
-      ...request,
-      abortSignal: request.abortSignal
-        ? AbortSignal.any([request.abortSignal, controller.signal])
-        : controller.signal,
-      sourceEnv: binaryPath === undefined
-        ? request.sourceEnv
-        : { ...(request.sourceEnv ?? process.env) },
-      processGroupController:
-        request.processGroupController ?? this.processGroupController,
-      sessionFence: request.sessionFence ?? this.defaultSessionFence,
-      bucketLock: request.bucketLock ?? this.bucketLock,
-    };
-
-    let completedCleanly = false;
+    let executionStarted = false;
+    const { generation } = this.assertCircuitAllowsExecution(driverId);
     try {
+      this.activeTurns.set(turnKey, controller);
+      const { abortSignal: callerSignal, ...requestOptions } = request;
+      let abortSignal = controller.signal;
+      if (callerSignal !== undefined) {
+        try {
+          // AbortSignal.any also checks the native signal brand.
+          abortSignal = AbortSignal.any([callerSignal, controller.signal]);
+        } catch {
+          throw new ByosDriverError(
+            'ERR_INVALID_ABORT_SIGNAL',
+            'Expected abortSignal to be a native AbortSignal',
+            { driverId },
+          );
+        }
+      }
+
+      const binaryPath = defaultDriverBinaries.get(driver);
+      const enrichedRequest: ByosTurnRequest = {
+        ...requestOptions,
+        abortSignal,
+        sourceEnv: binaryPath === undefined
+          ? request.sourceEnv
+          : { ...(request.sourceEnv ?? process.env) },
+        processGroupController:
+          request.processGroupController ?? this.processGroupController,
+        sessionFence: request.sessionFence ?? this.defaultSessionFence,
+        bucketLock: request.bucketLock ?? this.bucketLock,
+      };
+
+      executionStarted = true;
+      let completedCleanly = false;
       if (binaryPath !== undefined) {
         await this.verifyDefaultDriverVersion(driver, binaryPath, enrichedRequest);
         this.assertCircuitAllowsExecution(driverId, generation);
@@ -449,6 +463,7 @@ export class ByosDriverRegistry {
         this.circuitBreaker.recordSuccess(driverId);
       }
     } catch (err) {
+      if (!executionStarted) throw err;
       const classified = classifyContractFailure(err);
       if (
         this.circuitBreaker.isCurrentExecution(driverId, generation) &&
