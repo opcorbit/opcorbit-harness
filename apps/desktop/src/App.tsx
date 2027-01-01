@@ -181,7 +181,7 @@ export async function runGuardedHygieneAction(params: {
   }
 }
 
-export function formatMemoryBytesCompact(bytes: number | null | undefined): string {
+function formatMemoryBytesCompact(bytes: number | null | undefined): string {
   if (typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes < 0) {
     return '--';
   }
