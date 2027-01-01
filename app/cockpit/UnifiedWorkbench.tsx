@@ -179,7 +179,6 @@ import {
 } from '@opcorbit/plane1-cockpit-runtime/client-types';
 import type { HttpCockpitAdapter } from '@opcorbit/plane1-cockpit-runtime/adapter';
 
-type ReconnectDraft = { scope: string; bot: string; thread?: string; space: Wb30Space; text: string };
 export type UnifiedWorkbenchProps = {
   adapter: HttpCockpitAdapter;
   state: State;
@@ -191,7 +190,7 @@ export type UnifiedWorkbenchProps = {
   runtimeHealth?: WorkbenchRuntimeHealth;
   theme?: 'light' | 'dark';
   onThemeChange?: (theme: 'light' | 'dark') => void;
-  draftSession?: { identity: string; read: () => ReconnectDraft | undefined; save: (draft?: ReconnectDraft) => void };
+  composerBlockedReason?: string | null;
   statusSlot?: (className: string) => ReactNode;
   onRetryRuntime?: () => void | Promise<void>;
   storyOverlaySlot?: (props: StoryOverlaySlotProps) => ReactNode;
@@ -353,7 +352,7 @@ function isNetworkFailureError(err: unknown): boolean {
 }
 
 export function UnifiedWorkbench({
-  desktopChrome, platformCapabilities, theme: hostTheme, onThemeChange, statusSlot, draftSession,
+  desktopChrome, platformCapabilities, theme: hostTheme, onThemeChange, statusSlot, composerBlockedReason,
   adapter, state, profile, readOnly: hostReadOnly, chromeVariant = 'web', runtimeHealth = 'connected', onRetryRuntime, storyOverlaySlot, disableUrlSync = false,
 }: UnifiedWorkbenchProps) {
   const isDesktop = chromeVariant === 'desktop';
@@ -706,40 +705,12 @@ export function UnifiedWorkbench({
   const saved = agenda.notes.filter((n) => n.kind === 'result');
   const readOnly = Boolean(hostReadOnly) || state.ip01?.state === 'readonly_pending_verification' || Boolean(state.lastRevocationReason);
   const runtimeWriteLocked = isDesktop && (runtimeHealth === 'disconnected' || runtimeHealth === 'reconnecting' || wb30NetworkDisconnected || !verifiedConnected);
-  const writeLocked = readOnly || runtimeWriteLocked;
+  // A temporary channel lock must not change accessBinding or the draft key.
+  const writeLocked = readOnly || runtimeWriteLocked || Boolean(composerBlockedReason);
   const canEditDraft = Boolean(!writeLocked && index && !failed && isAvailableBot(recipient, wb30Recipient));
-  const restored = useRef(false);
   useLayoutEffect(() => {
     if (isDesktop) return adapter.subscribeDraftRevocation?.(() => setInputs({}));
   }, [adapter, isDesktop]);
-  useLayoutEffect(() => {
-    if (!draftSession || !index) return;
-    const { projectId, preferenceScope } = index;
-    const binding = JSON.stringify([draftSession.identity, projectId, preferenceScope, adapter.getDraftRevocationEpoch()]);
-    const saved = draftSession.read();
-    if (!projectId || !preferenceScope || readOnly || (saved && saved.scope !== binding)) {
-      draftSession.save();
-      setInputs({});
-      return;
-    }
-    if (!restored.current && saved) {
-      restored.current = true;
-      const { bot, thread, space } = saved;
-      const destination = threads.find(t => t.conversationId === thread && t.botId === bot);
-      const validSpace = (space.kind === 'personal' || space.projectId === projectId) &&
-        (destination?.space?.kind !== 'project' || destination.space.projectId === projectId);
-      if (validSpace && bots.some(b => b.id === bot && isAvailableBot(b, wb30BotFor(bot))) &&
-          (!thread || (destination && (destination.space?.kind ?? 'project') === space.kind))) {
-        const key = draftKeyFor(bot, thread, space.kind === 'personal' ? 'personal' : 'project:' + projectId);
-        if (thread) chat(bot, destination, false);
-        else if (bot !== target || space.kind !== activeSpace.kind) startNew(bot, false, space);
-        updateDraft(key, saved.text);
-        return;
-      }
-    }
-    restored.current = true;
-    draftSession.save(typed ? { scope: binding, bot: target, thread: threadId, space: activeSpace, text: typed } : undefined);
-  }, [draftSession, index, inputKey, typed, activeSpaceKey, readOnly]);
   const readyToSend = isDispatchableBot(recipient, wb30Recipient) && canEditDraft;
   const currentPolicyEpoch = state.decisions[0]?.policyEpoch ?? wb30Recipient?.policyEpoch ?? 1;
   const makeWb30OperationId = (prefix: string) =>
@@ -1901,8 +1872,8 @@ export function UnifiedWorkbench({
       ? (runtimeHealth === 'reconnecting' || autoReadbackPending
           ? '正在重新连接本地运行时，恢复核验前暂停发送，草稿已保留。'
           : '本地运行时已断开，发送已暂停，草稿已保留。')
-      : readOnly ? '当前工作区为只读。' : recipient && !isAvailableBot(recipient, wb30Recipient)
-        ? '当前 Bot 不可发起工作。' : '请先选择可用的 Bot 与项目。',
+      : composerBlockedReason || (readOnly ? '当前工作区为只读。' : recipient && !isAvailableBot(recipient, wb30Recipient)
+        ? '当前 Bot 不可发起工作。' : '请先选择可用的 Bot 与项目。'),
   };
   const projection = useRef({ index, scope, adapter, readOnly, writeLocked });
   useLayoutEffect(() => {

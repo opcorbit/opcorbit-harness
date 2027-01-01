@@ -2129,7 +2129,8 @@ export function App() {
           if (current === probe) adapter.enabled = health?.wb30Enabled === true;
         }
         if (!adapter.preview && response.status === 401) adapter.onSessionRevoked('本地会话失效');
-        else if (!response.ok && path?.includes('/ip01/wb30/')) {
+        else if (!response.ok && (path?.startsWith('/api/plane1/ip01/wb30/') ||
+          (!adapter.preview && (path === '/api/plane1/ip01/workspace' || path === '/api/plane1/ip01/reports')))) {
           const failure = await response.clone().json().catch(() => null);
           const code = failure?.code ?? failure?.error?.code;
           if (code === 'ACTOR_REVOKED' || code === 'ACCESS_LOST' || (adapter.preview && response.status === 403))

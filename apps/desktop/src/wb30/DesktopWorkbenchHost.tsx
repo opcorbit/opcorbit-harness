@@ -14,13 +14,11 @@ import type { ResolvedTheme } from '../lib/themeMode';
 export class DesktopAdapter extends HttpCockpitAdapter {
   enabled = false;
   preview = false;
-  onOwner?: (identity: string | null) => void;
+  onOwner?: (enabled: boolean) => void;
   override async checkAccess(options: Parameters<HttpCockpitAdapter['checkAccess']>[0]): Promise<Plane1HostAccess> {
     const access = await super.checkAccess(options);
     if (options.ip01Expected && !options.signal?.aborted && access.kind === 'owner') {
-      const status = this.getState().ip01;
-      this.onOwner?.(this.enabled && status && access.actorId
-        ? JSON.stringify([status.deploymentId, status.bootGeneration, access.kind, access.actorId, this.getDraftRevocationEpoch()]) : null);
+      this.onOwner?.(this.enabled);
       if (!this.enabled) return { kind: 'error', ip01: true, message: '当前运行时未启用统一工作台', clearDraft: true };
     }
     return access;
@@ -45,12 +43,12 @@ type HostProps = {
   onToggle: (open: boolean) => void;
 };
 
-const Host = createContext<HostProps & Pick<UnifiedWorkbenchProps, 'draftSession'> | null>(null);
+const Host = createContext<HostProps | null>(null);
 const profile = { displayName: '本机用户' };
 const desktopChrome = { overlayTitleBar: true, trafficLightInsetLeftPx: 96, trafficLightTopPx: 44 };
 
 function Workspace(props: UnifiedWorkbenchProps) {
-  const { theme, onThemeChange, draftSession, composerBlockedReason, onMounted, governance, expanded, switchingChannel, onToggle } = useContext(Host)!;
+  const { theme, onThemeChange, composerBlockedReason, onMounted, governance, expanded, switchingChannel, onToggle } = useContext(Host)!;
   const capsule = useRef<HTMLButtonElement>(null);
   const mode = props.state.executionMode;
   const channel = mode === 'byok' ? 'BYOK' : mode === 'n1x_vllm' ? 'N1X' : '自用';
@@ -117,9 +115,9 @@ function Workspace(props: UnifiedWorkbenchProps) {
   }, [expanded, switchingChannel, onToggle, mode]);
 
   return <>
-    <UnifiedWorkbench {...props} draftSession={draftSession} chromeVariant="desktop" desktopChrome={desktopChrome}
+    <UnifiedWorkbench {...props} chromeVariant="desktop" desktopChrome={desktopChrome}
       disableUrlSync={true} platformCapabilities={DESKTOP_MACOS_CAPABILITIES}
-      theme={theme} onThemeChange={onThemeChange} readOnly={props.readOnly || Boolean(composerBlockedReason)}
+      theme={theme} onThemeChange={onThemeChange} composerBlockedReason={composerBlockedReason}
       statusSlot={(className) => (
         <button ref={capsule} type="button" className={className} data-testid="byos-status-capsule"
           title={channel === '自用' ? INTERNAL_SELF_USE_NOTICE : channel}
@@ -151,24 +149,12 @@ export function DesktopWorkbenchHost(props: HostProps) {
   const [ready, setReady] = useState(false);
   const [unsupported, setUnsupported] = useState(false);
   const [enabled, setEnabled] = useState(false);
-  const memory = useRef<UnifiedWorkbenchProps['draftSession']>(undefined);
-  const [draftSession, setDraftSession] = useState(memory.current);
   const [health, setHealth] = useState<WorkbenchRuntimeHealth>('reconnecting');
   const active = useRef<AbortController | null>(null);
 
   useLayoutEffect(() => {
-    adapter.onOwner = identity => {
-      if (identity !== memory.current?.identity) {
-        let saved: ReturnType<NonNullable<UnifiedWorkbenchProps['draftSession']>['read']>;
-        memory.current = identity ? { identity, read: () => saved, save: draft => { saved = draft; } } : undefined;
-        setDraftSession(memory.current);
-      }
-      setEnabled(adapter.enabled);
-    };
+    adapter.onOwner = setEnabled;
     const off = adapter.subscribeDraftRevocation(() => {
-      memory.current?.save();
-      memory.current = undefined;
-      setDraftSession(undefined);
       if (!adapter.preview) setHealth('disconnected');
     });
     return () => { off(); adapter.onOwner = undefined; };
@@ -229,7 +215,7 @@ export function DesktopWorkbenchHost(props: HostProps) {
   }, [connect, ip01]);
 
   // Keep the existing IP01 role lock, reviewer gate, SSE and view audit intact.
-  return <Host.Provider value={{ ...props, draftSession }}>
+  return <Host.Provider value={props}>
     {ip01 ? <PreviewHost config={{ ...config, ip01Preview: true, webWorkspace: profile }}
       adapter={adapter} sessionToken="" ownerWorkspace={enabled ? Workspace : undefined} showTopBanner={false}
       executionMode={executionMode} onExecutionModeObserved={onExecutionModeObserved}

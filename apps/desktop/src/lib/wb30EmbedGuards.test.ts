@@ -10,6 +10,7 @@ import { beforeAll, describe, expect, it, vi } from 'vitest';
 import { build } from 'vite';
 import { PLANE1_SESSION_TOKEN_HEADER } from '@opcorbit/plane1-cockpit-runtime/client-types';
 import { App } from '../App';
+import type { DesktopApiFetchRequest } from './tauriBridge';
 import { INTERNAL_SELF_USE_NOTICE } from '../data/syntheticFixtures';
 
 const desktop = fileURLToPath(new URL('../../', import.meta.url));
@@ -204,12 +205,14 @@ describe('E-EMB-01 · desktop production entry', () => {
     preference?: string;
     project?: string;
     pending?: boolean;
-    failure?: [string, number];
+    failure?: [string, number, string?];
   };
 
   // Real renderer and loopback runtime. Control only the IP01 transport, fault
   // responses and Tauri events so the production role and draft gates actually run.
-  async function exercise(scenario: Scenario, run: (page: import('@playwright/test').Page, requests: string[]) => Promise<void>) {
+  async function exercise(scenario: Scenario, run: (
+    page: import('@playwright/test').Page, requests: string[], revokeActor: () => void,
+  ) => Promise<void>) {
     const { Plane1RuntimeServer } = await loadRuntimeServer();
     const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wb30-reconnect-'));
     const server = new Plane1RuntimeServer({ dataDir, port: 0, quotaCollectors: [], enableWb30: true, serveHostApp: false });
@@ -247,7 +250,8 @@ describe('E-EMB-01 · desktop production entry', () => {
           retryInterceptionSupported: false, externalCustomerDeliveryBlocked: true };
         if (scenario.failure?.[0] === name) {
           const status = scenario.failure[1];
-          return route.fulfill({ status, json: { ok: false, code: status === 423 ? 'LOCKED_PENDING_REVIEW' : 'FORBIDDEN', ip01: scenario.mode === 'ip01' ? ip01 : undefined } });
+          const code = scenario.failure[2] ?? (status === 423 ? 'LOCKED_PENDING_REVIEW' : 'FORBIDDEN');
+          return route.fulfill({ status, json: { ok: false, code, ip01: scenario.mode === 'ip01' ? ip01 : undefined } });
         }
         if (scenario.mode === 'ip01') {
           if (name === 'health') return route.fulfill({ json: { ok: true, plane: 'plane1', ip01,
@@ -279,11 +283,12 @@ describe('E-EMB-01 · desktop production entry', () => {
             __TAURI_EVENT_PLUGIN_INTERNALS__: { unregisterListener() {} },
             __TAURI_INTERNALS__: {
               transformCallback(fn: typeof callback) { callback = fn; return 1; },
-              async invoke(command: string, args: { request: { path: string }; action: { action: string } }) {
+              async invoke(command: string, args: { request: DesktopApiFetchRequest; action: { action: string } }) {
                 if (command === 'get_desktop_session_state') return { authenticated: true, connected: true, locked: false,
                   session_generation: 1, execution_mode: 'byos_internal_self_use' };
                 if (command === 'desktop_api_fetch') {
-                  const res = await fetch(args.request.path);
+                  const { path, method, body, headers } = args.request;
+                  const res = await fetch(path, { method, body, headers });
                   return { status: res.status, headers: {}, body_base64: btoa(String.fromCharCode(...new Uint8Array(await res.arrayBuffer()))) };
                 }
                 if (command === 'plugin:event|listen') return 1;
@@ -317,7 +322,7 @@ describe('E-EMB-01 · desktop production entry', () => {
         }
       }, { url, mode: scenario.mode });
       await page.goto(url);
-      await run(page, requests);
+      await run(page, requests, () => server.getWb30Runtime().host.revokeActor('tenant_plane1_local', 'operator_local'));
       expect(errors).toEqual([]);
     } finally {
       await browser.close();
@@ -364,20 +369,110 @@ describe('E-EMB-01 · desktop production entry', () => {
     });
   }, 30_000);
 
-  it('restores the same Owner draft across offline or online-only verification and clears on identity or scope changes', async () => {
+  it.each(['http', 'native'] as const)('clears visible messages on real workspace ACTOR_REVOKED (%s)', async transport => {
+    await exercise({ mode: transport === 'native' ? 'native' : undefined }, async (page, _requests, revokeActor) => {
+      const area = page.locator(input);
+      const speech = page.getByTestId('speech-dictation');
+      const marker = '仅限已授权用户阅读的正文尾标';
+      const article = page.locator('article[data-role]').filter({ hasText: marker });
+      await page.getByRole('navigation', { name: '主导航' }).getByRole('button', { name: '对话', exact: true }).click();
+      await area.fill('隔离测试会话。'.repeat(12) + marker);
+      const [receipt] = await Promise.all([
+        page.waitForResponse(res => res.url().endsWith('/wb30/conversations') && res.request().method() === 'POST'),
+        page.getByRole('button', { name: '发送', exact: true }).click(),
+      ]);
+      expect(receipt.status()).toBe(201);
+      expect((await receipt.json()).data.actualExecutionChannel).toBe('offline-stub');
+      await article.first().waitFor();
+      await area.fill('撤权前的草稿');
+      await speech.waitFor();
+      revokeActor();
+      await page.evaluate(() => window.dispatchEvent(new Event('offline')));
+      await page.locator('[data-runtime-health="disconnected"]').waitFor();
+      const [denied] = await Promise.all([
+        page.waitForResponse(res => new URL(res.url()).pathname === '/api/plane1/ip01/workspace' && res.request().method() === 'GET'),
+        online(page),
+      ]);
+      expect(denied.status()).toBe(403);
+      expect(await denied.json()).toMatchObject({ ok: false, code: 'ACTOR_REVOKED' });
+      await expect.poll(() => article.count(), { timeout: 3000 }).toBe(0);
+      await page.getByTestId('desktop-plane1-offline-state').waitFor();
+      expect(await page.locator('.wb30-workbench').count()).toBe(0);
+      expect(await page.locator('article[data-role]').count()).toBe(0);
+      expect(await area.count()).toBe(0);
+      expect(await speech.count()).toBe(0);
+    });
+  }, 25_000);
+
+  it.each(['ip01/reports', 'ip01/wb30/home'])('clears ordinary sessions on explicit ACCESS_LOST from %s', async endpoint => {
+    await exercise({ failure: [endpoint, 403, 'ACCESS_LOST'] }, async (page, requests) => {
+      await page.getByTestId('desktop-plane1-offline-state').getByText(/访问权限已变化/).waitFor();
+      expect(requests).toContain('GET ' + endpoint);
+      expect(await page.locator('.wb30-workbench').count()).toBe(0);
+      expect(await page.getByTestId('speech-dictation').count()).toBe(0);
+    });
+  }, 20_000);
+
+  it.each(['ordinary', 'ip01'] as const)('keeps an unsent draft throughout a temporary channel lock (%s)', async mode => {
+    await exercise({ mode: mode === 'ip01' ? mode : undefined, capability: true }, async page => {
+      const area = page.locator(input);
+      const draft = '  切换前未发送\n保留原文  ';
+      const capsule = page.getByTestId('byos-status-capsule');
+      await page.locator(input + ':read-write').waitFor();
+      await area.fill(draft);
+      // Simulate Wave 0 login. A failed local pre-login read locks writes until both sides agree.
+      await page.route('**/api/plane1/execution-mode', route =>
+        route.fulfill({ status: 503, json: { ok: false } }), { times: 1 });
+      await page.route('**/api/v1/session', route => route.fulfill({ status: 201, json: {
+        sessionToken: 'test-only.local-response', executionMode: 'byos_internal_self_use',
+      } }));
+      await capsule.click();
+      await page.getByTestId('masthead-auth-trigger').click();
+      const modal = page.getByTestId('desktop-relogin-modal');
+      await modal.getByLabel(/控制面后端地址/).fill(new URL(page.url()).origin);
+      await modal.getByLabel(/认证口令/).fill('local-test-only');
+      const login = modal.getByRole('button', { name: '签名认证' });
+      await login.click();
+      await page.locator(input + '[readonly]').waitFor();
+      expect(await area.inputValue()).toBe(draft);
+      await login.click();
+      await modal.waitFor({ state: 'detached' });
+      await page.locator(input + ':read-write').waitFor();
+      expect(await area.inputValue()).toBe(draft);
+      // Hold the channel switch at its readiness probe, then reject it before any commit.
+      let release!: () => void;
+      const probe = new Promise<void>(resolve => { release = resolve; });
+      await page.route('**/api/plane1/execution-mode', async route => {
+        await probe;
+        await route.fulfill({ status: 503, json: { ok: false } });
+      });
+      await capsule.click();
+      await page.getByLabel('运行路径选择').selectOption('byok');
+      expect(await area.inputValue()).toBe(draft);
+      await page.getByRole('button', { name: '确认再授权并切换' }).click();
+      try {
+        await page.getByText('切换中…', { exact: true }).waitFor();
+        await page.locator(input + '[readonly]').waitFor();
+        expect(await area.inputValue()).toBe(draft);
+      } finally {
+        release();
+      }
+      await page.getByTestId('execution-mode-reauth-dialog').waitFor({ state: 'detached' });
+      await page.keyboard.press('Escape');
+      await page.locator(input + ':read-write').waitFor();
+      expect(await area.inputValue()).toBe(draft);
+    });
+  }, 25_000);
+
+  it('never persists an IP01 draft or carries it across identity or scope changes', async () => {
     const s: Scenario = { mode: 'ip01', capability: true };
     await exercise(s, async (page, requests) => {
       const area = page.locator(input + ':read-write');
-      await area.fill('  本机未发送  ');
-      await reconnect(page);
-      await area.waitFor();
-      expect(await area.inputValue()).toBe('  本机未发送  ');
       await area.fill('仅重验');
       const previous = await area.elementHandle();
       await online(page);
       await page.waitForFunction(el => !el.isConnected, previous);
       await area.waitFor();
-      expect(await area.inputValue()).toBe('仅重验');
       expect(await page.evaluate(() => JSON.stringify(localStorage) + JSON.stringify(sessionStorage))).not.toContain('仅重验');
       for (const change of [{ actor: 'owner-two' }, { generation: 2 }, { deploymentId: 'another-deployment' },
         { preference: 'different-tenant' }]) {
@@ -400,7 +495,7 @@ describe('E-EMB-01 · desktop production entry', () => {
     });
   }, 45_000);
 
-  it.each(['removed', 'other-bot'] as const)('requires the same verified conversation and Bot (%s)', async change => {
+  it.each(['removed', 'other-bot'] as const)('does not transfer an IP01 draft to an invalid conversation or Bot (%s)', async change => {
     const s: Scenario = { mode: 'ip01', capability: true, thread: 'available' };
     await exercise(s, async page => {
       const area = page.locator(input + ':read-write');
@@ -408,9 +503,6 @@ describe('E-EMB-01 · desktop production entry', () => {
       await page.getByRole('button', { name: '讨论进展', exact: true }).click();
       await page.getByRole('heading', { name: '讨论进展' }).waitFor();
       await area.fill('这条草稿只属于原对话');
-      await reconnect(page);
-      await page.getByRole('heading', { name: '讨论进展' }).waitFor();
-      expect(await area.inputValue()).toBe('这条草稿只属于原对话');
       s.thread = change;
       await reconnect(page);
       await area.waitFor();
