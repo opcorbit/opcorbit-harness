@@ -256,6 +256,12 @@ export function mintDelegationToken(
       throw new Error('Delegation must be authorized by its parent token');
     }
     delegationDepth = Math.max(grantCount, parent.payload.delegationDepth + 1);
+  } else if (input.assertNotRevokedSync !== undefined) {
+    try {
+      input.assertNotRevokedSync(`${scope.tenantId}:${scope.opportunityId}`, scope.controlEpoch);
+    } catch (cause) {
+      throw new Error('REVOKED_BY_CONTROL_PLANE', { cause });
+    }
   }
   if (delegationDepth > MAX_DELEGATION_DEPTH) {
     throw new Error('Delegation depth is outside the allowed range');

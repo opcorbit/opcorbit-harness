@@ -52,7 +52,7 @@ describe('SME separation of duties', () => {
     const approvalContext = {
       approverPrincipalId: 'principal_a',
       reviewerPrincipalId: 'principal_b',
-      expiresAt: '2026-12-28T12:03:00.000Z',
+      expiresAt: new Date(Date.parse(NOW) + 60_000).toISOString(),
       now: NOW,
     };
     const input = { ...approval(), approvalContext };

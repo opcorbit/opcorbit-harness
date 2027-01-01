@@ -1,4 +1,4 @@
-const INVISIBLE_POLICY_TEXT = /[\p{Cf}\p{Z}\p{White_Space}]/u;
+const INVISIBLE_POLICY_TEXT = /[\p{Cc}\p{Cf}\p{Z}\p{White_Space}]/u;
 
 export function isPolicyIdentifier(value: unknown): value is string {
   if (typeof value !== 'string') return false;

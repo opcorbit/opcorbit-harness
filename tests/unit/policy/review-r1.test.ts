@@ -25,7 +25,7 @@ const GRANT: AuthorizationGrant = {
   controlEpoch: 8,
   inheritsCreatorPrivileges: false,
   issuedAt: '2026-12-28T11:00:00.000Z',
-  expiresAt: '2026-12-28T13:00:00.000Z',
+  expiresAt: new Date(Date.parse(NOW) + 3_600_000).toISOString(),
   revokedAt: null,
 };
 
@@ -129,6 +129,34 @@ describe('R1 delegation authority', () => {
     expect(() => mintDelegationToken({ ...mintInput(), parentToken })).toThrow(/parent/i);
   });
 
+  it.each([new Error('revoked'), 'heartbeat expired'])('denies root mint when the control plane throws %s', (reason) => {
+    const check = vi.fn(() => { throw reason; });
+    expect(() => mintDelegationToken({ ...mintInput(), assertNotRevokedSync: check }))
+      .toThrow(/REVOKED_BY_CONTROL_PLANE/);
+    expect(check).toHaveBeenCalledExactlyOnceWith('tenant_review:opp_review', GRANT.controlEpoch);
+  });
+
+  it('checks the root scope epoch even when the current epoch is lower', () => {
+    const check = vi.fn();
+    const root = mintDelegationToken({
+      ...mintInput(),
+      currentControlEpoch: GRANT.controlEpoch - 1,
+      assertNotRevokedSync: check,
+    });
+    expect(root.payload.delegationDepth).toBe(1);
+    expect(check).toHaveBeenCalledExactlyOnceWith('tenant_review:opp_review', GRANT.controlEpoch);
+  });
+
+  it('rejects a stale root scope before consulting the control plane', () => {
+    const check = vi.fn();
+    expect(() => mintDelegationToken({
+      ...mintInput(),
+      currentControlEpoch: GRANT.controlEpoch + 1,
+      assertNotRevokedSync: check,
+    })).toThrow(/stale control epoch/);
+    expect(check).not.toHaveBeenCalled();
+  });
+
   it.each(['revoked', 'heartbeat expired'])('denies parent authority when the control plane reports %s', (reason) => {
     const input = childInput();
     const check = vi.fn(() => { throw new Error(reason); });
@@ -171,7 +199,7 @@ describe('R1 policy text', () => {
     ]))).toMatchObject({ allowed: false, reasonCode: 'INVALID_GRANT_SCHEMA' });
   });
 
-  const invisibleCharacters = ['\u200b', '\u200c', '\u200d', '\u2060', '\u0085', '\u00a0'];
+  const invisibleCharacters = ['\u0000', '\u007f', '\u200b', '\u200c', '\u200d', '\u2060', '\u0085', '\u00a0'];
 
   it.each(invisibleCharacters)('rejects an invisible field name %j', (character) => {
     const field = `evidence${character}`;
