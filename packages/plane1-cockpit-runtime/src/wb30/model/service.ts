@@ -24,11 +24,14 @@ import {
   type PatchBotModelResult,
   type Wb30ActorContext,
   type Wb30Cmd,
+  type Wb30Error,
+  type Wb30ExecutionChannel,
   type Wb30Result,
   type Wb30Space,
 } from '../core/contracts.ts';
 import {
   executeIdempotentCommand,
+  sanitizeWb30AuditMetadata,
   type Wb30AuthorizeFn,
 } from '../core/idempotency.ts';
 import type {
@@ -140,6 +143,36 @@ export interface ModelService extends ModelBudgetAndLedgerPort {
     actor: Wb30ActorContext,
     query: GetBotUsageQuery & Readonly<{ space?: Wb30Space | null }>,
   ): Promise<Wb30Result<BotUsageResult>>;
+
+  /**
+   * Internal server-scoped reservation release for a specific previously authorized run
+   * (used on actor revocation during live completion/failure/stop without expanding interactive auth).
+   */
+  systemReleaseReservationForRun(
+    input: Readonly<{
+      tenantId: string;
+      botId: string;
+      runId: string;
+      requestId: string;
+      reason: string;
+      runState: 'stopped' | 'failed';
+      auditActor?: Wb30ActorContext;
+    }>,
+  ): Promise<Wb30Result<void>>;
+
+  /**
+   * Synchronous one-shot cold-start cross-slice convergence for stranded live runs.
+   * Releases matching reserved reservations and finalizes active RunModelSnapshots.
+   */
+  convergeStrandedRunReservationsSync(
+    runs: readonly Readonly<{
+      tenantId: string;
+      botId: string;
+      runId: string;
+      requestId: string;
+      runState: 'failed' | 'stopped';
+    }>[],
+  ): number;
 }
 
 // ---------------------------------------------------------------------------
@@ -245,6 +278,109 @@ function isConnectionAllowedInSpace(
     return true;
   }
   return conn.allowedSpaces.some((s) => sameWb30Space(s, space));
+}
+
+function validateConnectionForReserve(
+  connection: ModelConnectionDescriptor | null,
+  botModel: StoredBotModelRecord,
+  space: Wb30Space,
+  currency: string,
+  actualExecutionChannel: Wb30ExecutionChannel,
+): Wb30Error | null {
+  const isLiveByos =
+    actualExecutionChannel === 'byos_internal_self_use' ||
+    connection?.executionChannel === 'byos_internal_self_use';
+  if (
+    !connection ||
+    isConnectionUnavailableStatus(connection.status) ||
+    (isLiveByos && connection.status !== 'available')
+  ) {
+    return {
+      code: 'CAPABILITY_UNSUPPORTED',
+      httpStatus: 422,
+      message: `Connection "${botModel.connectionId}" is unavailable; run rejected without silent reroute.`,
+      retryable: false,
+      details: {
+        reason: 'connection_unavailable',
+        connectionId: botModel.connectionId,
+        connectionStatus: connection?.status ?? 'unavailable',
+        silentFallbackBlocked: true,
+      },
+    };
+  }
+  if (isLiveByos && !isConnectionAllowedInSpace(connection, space)) {
+    return {
+      code: 'FORBIDDEN',
+      httpStatus: 403,
+      message: `Connection "${connection.connectionId}" is not authorized in this space.`,
+      retryable: false,
+      details: {
+        reason: 'connection_space_forbidden',
+        connectionId: connection.connectionId,
+      },
+    };
+  }
+  if (isLiveByos && !connection.supportedModelIds.includes(botModel.defaultModelId)) {
+    return {
+      code: 'CAPABILITY_UNSUPPORTED',
+      httpStatus: 422,
+      message: `Model "${botModel.defaultModelId}" is not supported by connection "${connection.connectionId}".`,
+      retryable: false,
+      details: {
+        reason: 'model_not_supported_by_connection',
+        connectionId: connection.connectionId,
+        defaultModelId: botModel.defaultModelId,
+      },
+    };
+  }
+  if (isLiveByos && !connection.allowedBillingOwners.includes(botModel.billingOwner)) {
+    return {
+      code: 'CAPABILITY_UNSUPPORTED',
+      httpStatus: 422,
+      message: `Billing owner "${botModel.billingOwner}" is not authorized on connection "${connection.connectionId}".`,
+      retryable: false,
+      details: {
+        reason: 'billing_owner_not_supported_by_connection',
+        connectionId: connection.connectionId,
+        billingOwner: botModel.billingOwner,
+      },
+    };
+  }
+  if (!connection.supportedCurrencies.includes(currency)) {
+    return {
+      code: 'CAPABILITY_UNSUPPORTED',
+      httpStatus: 422,
+      message: `Currency "${currency}" is not supported by connection "${connection.connectionId}".`,
+      retryable: false,
+    };
+  }
+  return null;
+}
+
+function buildReleasedReservation(
+  existingResv: BudgetReservationRecord,
+  now: string,
+): BudgetReservationRecord {
+  return Object.freeze({
+    ...existingResv,
+    state: 'released',
+    settledCents: 0,
+    settlementRevision: existingResv.settlementRevision + 1,
+    settledAt: existingResv.settledAt ?? now,
+    updatedAt: now,
+  });
+}
+
+function buildFinalizedRunSnapshot(
+  existingSnap: RunModelSnapshot,
+  runState: 'stopped' | 'failed',
+  now: string,
+): RunModelSnapshot {
+  return Object.freeze({
+    ...existingSnap,
+    runState,
+    finalizedAt: existingSnap.finalizedAt ?? now,
+  });
 }
 
 function minNonNull(a: number | null, b: number | null): number | null {
@@ -1032,41 +1168,23 @@ export function createModelService(ports: ModelServicePorts): ModelService {
               };
             }
 
-            // Re-verify connection availability at reservation time (zero silent fallback).
+            // Re-verify connection availability & space/capability constraints at reservation time (zero silent fallback).
             const connection = await store.getConnection(
               actor.tenantId,
               botModel.connectionId,
               tx,
             );
-            if (!connection || isConnectionUnavailableStatus(connection.status)) {
+            const connErr = validateConnectionForReserve(
+              connection,
+              botModel,
+              parsedCmd.space,
+              cmd.currency,
+              cmd.actualExecutionChannel,
+            );
+            if (connErr !== null) {
               return {
                 ok: false,
-                error: {
-                  code: 'CAPABILITY_UNSUPPORTED',
-                  httpStatus: 422,
-                  message: `Connection "${botModel.connectionId}" is unavailable; run rejected without silent reroute.`,
-                  retryable: false,
-                  details: {
-                    reason: 'connection_unavailable',
-                    connectionId: botModel.connectionId,
-                    connectionStatus: connection?.status ?? 'unavailable',
-                    silentFallbackBlocked: true,
-                  },
-                },
-                resourceId: cmd.requestId,
-                revision: botModel.modelRevision,
-              };
-            }
-
-            if (!connection.supportedCurrencies.includes(cmd.currency)) {
-              return {
-                ok: false,
-                error: {
-                  code: 'CAPABILITY_UNSUPPORTED',
-                  httpStatus: 422,
-                  message: `Currency "${cmd.currency}" is not supported by connection "${connection.connectionId}".`,
-                  retryable: false,
-                },
+                error: connErr,
                 resourceId: cmd.requestId,
                 revision: botModel.modelRevision,
               };
@@ -1129,6 +1247,53 @@ export function createModelService(ports: ModelServicePorts): ModelService {
                 billingOwner: botModel.billingOwner,
                 requestId: cmd.requestId,
               });
+              // Re-verify bot model & connection after yield window so concurrent
+              // status/space mutations cannot slip past reservation commit (PR58-C-04).
+              const latestBot = await store.getBotModel(
+                actor.tenantId,
+                cmd.botId,
+                tx,
+              );
+              if (
+                !latestBot ||
+                latestBot.modelRevision !== botModel.modelRevision ||
+                latestBot.connectionId !== botModel.connectionId ||
+                latestBot.defaultModelId !== botModel.defaultModelId
+              ) {
+                return {
+                  ok: false,
+                  error: {
+                    code: 'REVISION_CONFLICT',
+                    httpStatus: 409,
+                    message:
+                      'Bot model configuration changed concurrently during budget reservation.',
+                    retryable: true,
+                    currentRevision: latestBot?.modelRevision ?? botModel.modelRevision,
+                  },
+                  resourceId: cmd.requestId,
+                  revision: latestBot?.modelRevision ?? botModel.modelRevision,
+                };
+              }
+              const latestConn = await store.getConnection(
+                actor.tenantId,
+                latestBot.connectionId,
+                tx,
+              );
+              const postYieldErr = validateConnectionForReserve(
+                latestConn,
+                latestBot,
+                parsedCmd.space,
+                cmd.currency,
+                cmd.actualExecutionChannel,
+              );
+              if (postYieldErr !== null) {
+                return {
+                  ok: false,
+                  error: postYieldErr,
+                  resourceId: cmd.requestId,
+                  revision: latestBot.modelRevision,
+                };
+              }
             }
 
             if (
@@ -1775,14 +1940,7 @@ export function createModelService(ports: ModelServicePorts): ModelService {
             }
 
             const now = clock.nowIso();
-            const updatedResv: BudgetReservationRecord = Object.freeze({
-              ...existingResv,
-              state: 'released',
-              settledCents: 0,
-              settlementRevision: existingResv.settlementRevision + 1,
-              settledAt: existingResv.settledAt ?? now,
-              updatedAt: now,
-            });
+            const updatedResv = buildReleasedReservation(existingResv, now);
             await store.saveBudgetReservation(updatedResv, tx);
 
             const existingSnap = await store.getRunSnapshot(
@@ -1792,11 +1950,7 @@ export function createModelService(ports: ModelServicePorts): ModelService {
             );
             if (existingSnap) {
               await store.saveRunSnapshot(
-                Object.freeze({
-                  ...existingSnap,
-                  runState: cmd.runState ?? 'failed',
-                  finalizedAt: existingSnap.finalizedAt ?? now,
-                }),
+                buildFinalizedRunSnapshot(existingSnap, cmd.runState ?? 'failed', now),
                 tx,
               );
             }
@@ -2623,6 +2777,159 @@ export function createModelService(ports: ModelServicePorts): ModelService {
     );
   }
 
+  async function systemReleaseReservationForRun(
+    input: Readonly<{
+      tenantId: string;
+      botId: string;
+      runId: string;
+      requestId: string;
+      reason: string;
+      runState: 'stopped' | 'failed';
+      auditActor?: Wb30ActorContext;
+    }>,
+  ): Promise<Wb30Result<void>> {
+    const peekResv = await store.getBudgetReservationByRequest(
+      input.tenantId,
+      input.requestId,
+    );
+    const lockOwner = peekResv?.billingOwner ?? `req:${input.requestId}`;
+    const lockCurrency = peekResv?.currency ?? 'UNKNOWN';
+    return withBillingOwnerLock(
+      store,
+      input.tenantId,
+      lockOwner,
+      lockCurrency,
+      async () =>
+        transactionRunner.runInTransaction(async (tx) => {
+          const now = clock.nowIso();
+          const existingResv = await store.getBudgetReservationByRequest(
+            input.tenantId,
+            input.requestId,
+            tx,
+          );
+          if (
+            existingResv &&
+            existingResv.runId === input.runId &&
+            existingResv.botId === input.botId &&
+            existingResv.state === 'reserved'
+          ) {
+            const updatedResv = buildReleasedReservation(existingResv, now);
+            await store.saveBudgetReservation(updatedResv, tx);
+            const actor = input.auditActor;
+            const opId = `op_sysrel_${sha256Hex(`${input.tenantId}:${input.runId}:${input.requestId}:${input.reason}`).slice(0, 22)}`;
+            await auditStore.append(
+              Object.freeze({
+                auditId: `aud_${sha256Hex(`${opId}:${now}`).slice(0, 24)}`,
+                tenantId: input.tenantId,
+                actorId: actor?.actorId ?? existingResv.actorId,
+                actorRole: actor?.role ?? 'owner',
+                deploymentId: actor?.deploymentId ?? 'system-runtime',
+                bootGeneration: actor?.bootGeneration ?? 1,
+                policyEpoch: actor?.policyEpoch ?? 1,
+                controlEpoch: actor?.controlEpoch ?? 1,
+                operationId: opId,
+                action: 'wb30.model.budget.release',
+                space: existingResv.space,
+                resourceId: updatedResv.reservationId,
+                revision: `release-${updatedResv.settlementRevision}`,
+                outcome: 'committed',
+                errorCode: null,
+                metadata: sanitizeWb30AuditMetadata({
+                  botId: input.botId,
+                  runId: input.runId,
+                  requestId: input.requestId,
+                  reason: input.reason,
+                  systemScoped: true,
+                }),
+                createdAt: now,
+              }),
+              tx,
+            );
+          }
+          const existingSnap = await store.getRunSnapshot(
+            input.tenantId,
+            input.runId,
+            tx,
+          );
+          if (
+            existingSnap &&
+            existingSnap.requestId === input.requestId &&
+            existingSnap.botId === input.botId &&
+            existingSnap.runState === 'active'
+          ) {
+            await store.saveRunSnapshot(
+              buildFinalizedRunSnapshot(existingSnap, input.runState, now),
+              tx,
+            );
+          }
+          return wb30Ok(undefined);
+        }),
+    );
+  }
+
+  function convergeStrandedRunReservationsSync(
+    runs: readonly Readonly<{
+      tenantId: string;
+      botId: string;
+      runId: string;
+      requestId: string;
+      runState: 'failed' | 'stopped';
+    }>[],
+  ): number {
+    if (runs.length === 0 || !(store instanceof InMemoryModelStore)) {
+      return 0;
+    }
+    const snap = store.captureSnapshot();
+    const byReqKey = new Map<
+      string,
+      Readonly<{ tenantId: string; botId: string; runId: string; requestId: string; runState: 'failed' | 'stopped' }>
+    >();
+    const byRunKey = new Map<
+      string,
+      Readonly<{ tenantId: string; botId: string; runId: string; requestId: string; runState: 'failed' | 'stopped' }>
+    >();
+    for (const r of runs) {
+      byReqKey.set(`${r.tenantId}\u0000${r.requestId}`, r);
+      byRunKey.set(`${r.tenantId}\u0000${r.runId}`, r);
+    }
+    const now = clock.nowIso();
+    let changed = 0;
+    const nextReservations = snap.budgetReservations.map((resv) => {
+      const target = byReqKey.get(`${resv.tenantId}\u0000${resv.requestId}`);
+      if (
+        target &&
+        resv.runId === target.runId &&
+        resv.botId === target.botId &&
+        resv.state === 'reserved'
+      ) {
+        changed += 1;
+        return buildReleasedReservation(resv, now);
+      }
+      return resv;
+    });
+    const nextSnapshots = snap.runSnapshots.map((runSnap) => {
+      const target = byRunKey.get(`${runSnap.tenantId}\u0000${runSnap.runId}`);
+      if (
+        target &&
+        runSnap.requestId === target.requestId &&
+        runSnap.botId === target.botId &&
+        runSnap.runState === 'active'
+      ) {
+        changed += 1;
+        return buildFinalizedRunSnapshot(runSnap, target.runState, now);
+      }
+      return runSnap;
+    });
+    if (changed > 0) {
+      store.restoreSnapshot({
+        ...snap,
+        budgetReservations: nextReservations,
+        runSnapshots: nextSnapshots,
+      });
+    }
+    return changed;
+  }
+
   const budgetAndLedgerPort: ModelBudgetAndLedgerPort = Object.freeze({
     reserveBudget,
     settleBudget,
@@ -2646,6 +2953,8 @@ export function createModelService(ports: ModelServicePorts): ModelService {
     reconcileLateReceipt,
     getRunModelSnapshot,
     getBillingOwnerBudgetSummary,
+    systemReleaseReservationForRun,
+    convergeStrandedRunReservationsSync,
   });
 }
 

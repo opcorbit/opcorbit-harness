@@ -28,6 +28,7 @@ import {
   sha256Hex,
   wb30Err,
   wb30Ok,
+  type AuditPort,
   type BotPolicyPort,
   type ClockPort,
   type ContextManifestPort,
@@ -307,11 +308,13 @@ export function createWb30Runtime(options?: Wb30RuntimeOptions): Wb30Runtime {
     atomicWriteUtf8File(stateFile, host.serializeSnapshot(), writeSeq);
   }
 
-  // Re-entrant transaction runner via AsyncLocalStorage:
+  // Re-entrant transaction runner via AsyncLocalStorage (PR58-C-01/C-02):
   // - Separate concurrent requests serialize strictly via `host.transactionRunner`.
   // - Cross-slice calls on the same async call chain join the active outer tx atomically
   //   with zero deadlock and shared rollback.
-  // - Outermost commit atomically flushes `stateFile` when persistent storage is enabled.
+  // - Outermost commit flushes `stateFile` INSIDE `host.transactionRunner` while holding
+  //   `txQueue` so ENOSPC/rename failure rolls back all slices + operations atomically and
+  //   zero uncommitted/intermediate snapshots can ever be published.
   const activeTxStorage = new AsyncLocalStorage<Wb30TransactionContext>();
   const requestSignalStorage = new AsyncLocalStorage<AbortSignal | undefined>();
   const reentrantTransactionRunner: TransactionRunnerPort = {
@@ -320,15 +323,31 @@ export function createWb30Runtime(options?: Wb30RuntimeOptions): Wb30Runtime {
       if (existing) {
         return fn(existing);
       }
-      const outcome = await host.transactionRunner.runInTransaction(async (tx) =>
-        activeTxStorage.run(tx, () => fn(tx)),
-      );
-      if (persistenceArmed && stateFile) {
-        flushSnapshot();
-      }
-      return outcome;
+      return host.transactionRunner.runInTransaction(async (tx) => {
+        const outcome = await activeTxStorage.run(tx, () => fn(tx));
+        if (persistenceArmed && stateFile) {
+          flushSnapshot();
+        }
+        return outcome;
+      });
     },
   };
+
+  // Serialize out-of-transaction denial audits through the same outermost tx boundary so
+  // concurrent reads/rejections can never flush another request's uncommitted pending state.
+  const rawSerializedAuditStore: AuditPort = {
+    async append(record, tx) {
+      if (tx !== undefined || activeTxStorage.getStore() !== undefined) {
+        await host.auditStore.append(record, tx);
+        return;
+      }
+      await reentrantTransactionRunner.runInTransaction((innerTx) =>
+        host.auditStore.append(record, innerTx),
+      );
+    },
+    listByTenant: (tenantId, filter) => host.auditStore.listByTenant(tenantId, filter),
+  };
+  const serializedAuditStore: AuditPort = Object.freeze(rawSerializedAuditStore);
 
   // 1. Wave A4 · DIRECTORY (`BotPolicyPort`)
   const directoryStore = new InMemoryDirectoryStore({
@@ -344,7 +363,7 @@ export function createWb30Runtime(options?: Wb30RuntimeOptions): Wb30Runtime {
   const directory = createDirectoryService({
     authorize,
     operationStore: host.operationStore,
-    auditStore: host.auditStore,
+    auditStore: serializedAuditStore,
     outboxStore: host.outboxStore,
     clock: host.clock,
     transactionRunner: reentrantTransactionRunner,
@@ -443,12 +462,19 @@ export function createWb30Runtime(options?: Wb30RuntimeOptions): Wb30Runtime {
           (input.space.kind === 'personal' && existingModel.ownerActorId !== actor.actorId)
         ) return null;
         const conn = await modelStore.getConnection(actor.tenantId, existingModel.connectionId);
+        const connectionAvailable =
+          conn !== null &&
+          conn.status === 'available' &&
+          isConnectionAllowedInSpace(conn, input.space) &&
+          conn.supportedModelIds.includes(existingModel.defaultModelId) &&
+          conn.allowedBillingOwners.includes(existingModel.billingOwner) &&
+          conn.supportedCurrencies.includes(existingModel.currency);
         return Object.freeze({
           connectionId: existingModel.connectionId,
           executionChannel: conn?.executionChannel ?? 'offline-stub',
           configuredModelId: existingModel.defaultModelId,
           modelRevision: existingModel.modelRevision,
-          connectionAvailable: conn !== null && conn.status === 'available',
+          connectionAvailable,
         });
       },
 
@@ -514,9 +540,9 @@ export function createWb30Runtime(options?: Wb30RuntimeOptions): Wb30Runtime {
     },
 
     async recordInitialUsage(actor, input) {
-      if (!modelRef) return;
+      if (!modelRef) return wb30Ok(undefined);
       const usageOpId = `op_usg_${sha256Hex(`${input.operationId}:${input.requestId}`).slice(0, 24)}`;
-      await modelRef.recordUsageFromRun(actor, {
+      const res = await modelRef.recordUsageFromRun(actor, {
         operationId: usageOpId,
         space: input.space,
         expectedRevision: null,
@@ -539,25 +565,26 @@ export function createWb30Runtime(options?: Wb30RuntimeOptions): Wb30Runtime {
         currency: null,
         runState: 'active',
       });
+      return res.ok ? wb30Ok(undefined) : res;
     },
 
     async settleOnTerminal(actor, input, liveMeta) {
-      if (!modelRef) return;
+      if (!modelRef) return wb30Ok(undefined);
       const confirmed = input.usage.state === 'confirmed' ? input.usage : null;
       const hasLiveMeta =
         liveMeta !== undefined &&
         (liveMeta.actualModelVersion !== undefined ||
           liveMeta.cachedInputTokens !== undefined ||
           liveMeta.rawTokens !== undefined);
-      if (!confirmed && !hasLiveMeta) return;
+      if (!confirmed && !hasLiveMeta) return wb30Ok(undefined);
       const existingResv = await modelStore.getBudgetReservationByRequest(actor.tenantId, input.requestId);
-      if (!existingResv || existingResv.state === 'released') return;
+      if (!existingResv || existingResv.state === 'released') return wb30Ok(undefined);
       const receiptId =
         confirmed?.receiptId ??
         liveMeta?.settlementReceiptId ??
         `rcpt_stl_${sha256Hex(`${input.operationId}:${input.requestId}`).slice(0, 20)}`;
       const settleOpId = `op_stl_${sha256Hex(`${input.operationId}:${input.requestId}:${receiptId}`).slice(0, 24)}`;
-      await modelRef.settleBudget(actor, {
+      const res = await modelRef.settleBudget(actor, {
         operationId: settleOpId, space: input.space, expectedRevision: null,
         expectedPolicyEpoch: input.expectedPolicyEpoch, botId: input.botId,
         runId: input.runId, requestId: input.requestId, settlementReceiptId: receiptId,
@@ -570,13 +597,28 @@ export function createWb30Runtime(options?: Wb30RuntimeOptions): Wb30Runtime {
         currency: confirmed ? confirmed.currency : null,
         conversationId: input.conversationId, runState: input.runState,
       });
+      return res.ok ? wb30Ok(undefined) : res;
     },
 
     async releaseOnFailure(actor, input) {
       if (!modelRef) return wb30Ok(undefined);
       const existingResv = await modelStore.getBudgetReservationByRequest(actor.tenantId, input.requestId);
       if (!existingResv || existingResv.state === 'released' || existingResv.state === 'settled') {
+        if (existingResv) {
+          await modelRef.systemReleaseReservationForRun({
+            tenantId: actor.tenantId, botId: input.botId, runId: input.runId,
+            requestId: input.requestId, reason: input.reason,
+            runState: input.runState ?? 'failed', auditActor: actor,
+          });
+        }
         return wb30Ok(undefined);
+      }
+      if (input.systemScoped) {
+        return modelRef.systemReleaseReservationForRun({
+          tenantId: actor.tenantId, botId: input.botId, runId: input.runId,
+          requestId: input.requestId, reason: input.reason,
+          runState: input.runState ?? 'failed', auditActor: actor,
+        });
       }
       const res = await modelRef.releaseBudget(actor, {
         operationId: `op_rel_${sha256Hex(`${input.operationId ?? input.runId}:${input.requestId}:${input.reason}`).slice(0, 24)}`,
@@ -585,7 +627,23 @@ export function createWb30Runtime(options?: Wb30RuntimeOptions): Wb30Runtime {
         botId: input.botId, runId: input.runId, requestId: input.requestId, reason: input.reason,
         ...(input.runState !== undefined ? { runState: input.runState } : {}),
       });
-      return res.ok ? wb30Ok(undefined) : res;
+      if (res.ok) return wb30Ok(undefined);
+      // PR58-C-08 & Bugbot #5114776324: If the interactive actor lost authorization or epoch
+      // mid-run, fall back strictly to server-scoped release for THIS original reservation.
+      if (
+        res.error.code === 'ACTOR_REVOKED' ||
+        res.error.code === 'FORBIDDEN' ||
+        res.error.code === 'UNAUTHENTICATED' ||
+        res.error.code === 'READ_ONLY_ROLE' ||
+        res.error.code === 'REVISION_CONFLICT'
+      ) {
+        return modelRef.systemReleaseReservationForRun({
+          tenantId: actor.tenantId, botId: input.botId, runId: input.runId,
+          requestId: input.requestId, reason: input.reason,
+          runState: input.runState ?? 'failed', auditActor: actor,
+        });
+      }
+      return res;
     },
   });
 
@@ -595,13 +653,19 @@ export function createWb30Runtime(options?: Wb30RuntimeOptions): Wb30Runtime {
     | undefined;
   const hadStrandedLiveRuns = Boolean(
     restoredThread?.runs?.some(
-      (r) => r.actualExecutionChannel === 'byos_internal_self_use' && (r.state === 'running' || r.state === 'stopping'),
+      (r) =>
+        r.actualExecutionChannel === 'byos_internal_self_use' &&
+        (r.state === 'running' ||
+          r.state === 'stopping' ||
+          (r.state === 'failed' &&
+            r.failureReason === 'runtime_restarted_before_completion' &&
+            r.usage.state === 'pending')),
     ),
   );
   const thread = createThreadService({
     authorize,
     operationStore: host.operationStore,
-    auditStore: host.auditStore,
+    auditStore: serializedAuditStore,
     outboxStore: host.outboxStore,
     clock: host.clock,
     transactionRunner: reentrantTransactionRunner,
@@ -691,7 +755,7 @@ export function createWb30Runtime(options?: Wb30RuntimeOptions): Wb30Runtime {
   const evidence = createEvidenceService({
     authorize,
     operationStore: host.operationStore,
-    auditStore: host.auditStore,
+    auditStore: serializedAuditStore,
     outboxStore: host.outboxStore,
     clock: host.clock,
     transactionRunner: reentrantTransactionRunner,
@@ -715,7 +779,7 @@ export function createWb30Runtime(options?: Wb30RuntimeOptions): Wb30Runtime {
     store: homeStore,
     authorize,
     operationStore: host.operationStore,
-    auditStore: host.auditStore,
+    auditStore: serializedAuditStore,
     outboxStore: host.outboxStore,
     clock: host.clock,
     transactionRunner: reentrantTransactionRunner,
@@ -726,7 +790,7 @@ export function createWb30Runtime(options?: Wb30RuntimeOptions): Wb30Runtime {
   const role = createRoleService({
     authorize,
     operationStore: host.operationStore,
-    auditStore: host.auditStore,
+    auditStore: serializedAuditStore,
     outboxStore: host.outboxStore,
     clock: host.clock,
     transactionRunner: reentrantTransactionRunner,
@@ -757,7 +821,7 @@ export function createWb30Runtime(options?: Wb30RuntimeOptions): Wb30Runtime {
   const access = createAccessService({
     authorize,
     operationStore: host.operationStore,
-    auditStore: host.auditStore,
+    auditStore: serializedAuditStore,
     outboxStore: host.outboxStore,
     clock: host.clock,
     transactionRunner: reentrantTransactionRunner,
@@ -770,7 +834,7 @@ export function createWb30Runtime(options?: Wb30RuntimeOptions): Wb30Runtime {
   const rawModel = createModelService({
     authorize,
     operationStore: host.operationStore,
-    auditStore: host.auditStore,
+    auditStore: serializedAuditStore,
     outboxStore: host.outboxStore,
     clock: host.clock,
     transactionRunner: reentrantTransactionRunner,
@@ -818,6 +882,12 @@ export function createWb30Runtime(options?: Wb30RuntimeOptions): Wb30Runtime {
       reentrantTransactionRunner.runInTransaction(() =>
         rawModel.reconcileLateReceipt(actor, cmd),
       ),
+    systemReleaseReservationForRun: (input) =>
+      reentrantTransactionRunner.runInTransaction(() =>
+        rawModel.systemReleaseReservationForRun(input),
+      ),
+    convergeStrandedRunReservationsSync: (runs) =>
+      rawModel.convergeStrandedRunReservationsSync(runs),
   });
   modelRef = model;
 
@@ -859,7 +929,7 @@ export function createWb30Runtime(options?: Wb30RuntimeOptions): Wb30Runtime {
   const knowledge = createKnowledgeService({
     authorize,
     operationStore: host.operationStore,
-    auditStore: host.auditStore,
+    auditStore: serializedAuditStore,
     outboxStore: host.outboxStore,
     clock: host.clock,
     transactionRunner: reentrantTransactionRunner,
@@ -901,8 +971,31 @@ export function createWb30Runtime(options?: Wb30RuntimeOptions): Wb30Runtime {
   registerModelRoutes(router, model);
   registerKnowledgeRoutes(router, knowledge);
 
+  // PR58-C-09/G-01 & Bugbot #5114776318: Cross-slice cold-start convergence AFTER both
+  // thread & model slices restored; also heals partially converged legacy snapshots.
+  const coldStartStrandedRuns = thread
+    .captureSnapshot()
+    .runs.filter(
+      (r) =>
+        r.actualExecutionChannel === 'byos_internal_self_use' &&
+        r.state === 'failed' &&
+        r.failureReason === 'runtime_restarted_before_completion',
+    )
+    .map((r) =>
+      Object.freeze({
+        tenantId: r.tenantId,
+        botId: r.botId,
+        runId: r.runId,
+        requestId: r.requestId,
+        runState: 'failed' as const,
+      }),
+    );
+  const convergedModelCount = model.convergeStrandedRunReservationsSync(coldStartStrandedRuns);
+
   persistenceArmed = true;
-  if (restoredFromSnapshot && hadStrandedLiveRuns && stateFile) flushSnapshot();
+  if (restoredFromSnapshot && (hadStrandedLiveRuns || convergedModelCount > 0) && stateFile) {
+    flushSnapshot();
+  }
 
   function isConnectionAllowedInSpace(
     conn: ModelConnectionDescriptor,
@@ -1229,10 +1322,6 @@ export function createWb30Runtime(options?: Wb30RuntimeOptions): Wb30Runtime {
     );
 
     await syncPostDispatchPartitions(matched, request.actor, result);
-
-    if (stateFile && upper !== 'GET') {
-      flushSnapshot();
-    }
 
     return result;
   }

@@ -339,7 +339,7 @@ export interface ThreadModelBudgetPort {
       connectionId: string;
       billingOwner: string;
     }>,
-  ): Promise<void>;
+  ): Promise<Wb30Result<void> | void>;
 
   settleOnTerminal?(
     actor: Wb30ActorContext,
@@ -355,14 +355,14 @@ export interface ThreadModelBudgetPort {
       runState: 'completed' | 'stopped' | 'failed';
     }>,
     liveMeta?: ThreadModelBudgetSettleLiveMeta,
-  ): Promise<void>;
+  ): Promise<Wb30Result<void> | void>;
 
   releaseOnFailure?(
     actor: Wb30ActorContext,
     input: Readonly<{
       requestId: string; runId: string; botId: string; reason: string;
       space?: Wb30Space; expectedPolicyEpoch?: number; operationId?: string;
-      runState?: 'stopped' | 'failed';
+      runState?: 'stopped' | 'failed'; systemScoped?: boolean;
     }>,
   ): Promise<Wb30Result<void>>;
 }
@@ -568,6 +568,48 @@ function extractCmdEnvelope(cmd: Wb30Cmd): Wb30Cmd {
   });
 }
 
+const ALLOWED_LIVE_FAILURE_REASONS: ReadonlySet<string> = new Set([
+  'live_launch_failed',
+  'live_stop_failed',
+  'live_execution_failed',
+  'live_upstream_error',
+  'live_executor_timeout',
+  'live_executor_aborted',
+  'live_stream_eof',
+  'upstream_stream_eof',
+  'upstream_process_error',
+  'upstream_non_zero_exit',
+  'upstream_timeout',
+  'upstream_aborted',
+  'runtime_restarted_before_completion',
+  'actor_revoked_before_completion',
+  'run_stopped',
+  'stop_failed',
+  'stop_timeout',
+  'executor_shutdown',
+  'server_shutdown',
+  'user_cancelled',
+  'model_binding_changed_before_commit',
+  'channel_switched_to_live_byos',
+  'live_byos_executor_disabled',
+]);
+
+function sanitizeLiveFailureReason(
+  raw: string | null | undefined,
+  fallback: string,
+): string {
+  const trimmed = typeof raw === 'string' ? raw.trim() : '';
+  return ALLOWED_LIVE_FAILURE_REASONS.has(trimmed) ? trimmed : fallback;
+}
+
+class LiveTxRollbackError extends Error {
+  readonly result: Wb30Result<never>;
+  constructor(result: Wb30Result<never>) {
+    super(result.ok ? 'tx_rollback' : result.error.code);
+    this.result = result;
+  }
+}
+
 function isTerminalRunState(state: Wb30RunState): boolean {
   return (
     state === 'completed' ||
@@ -605,9 +647,16 @@ function mergeRunWithObservation(
     });
   }
 
-  // Completion wins races permanently; once completed, never revert to stopped.
+  // Completion wins races permanently; once stopping on live BYOS, stale non-terminal
+  // observations (e.g. running) cannot downgrade the accepted stopping intent (PR58-C-10/G-02).
   const effectiveState: Wb30RunState =
-    stored.state === 'completed' ? 'completed' : obs.state;
+    stored.state === 'completed'
+      ? 'completed'
+      : stored.actualExecutionChannel === 'byos_internal_self_use' &&
+          stored.state === 'stopping' &&
+          !isTerminalRunState(obs.state)
+        ? 'stopping'
+        : obs.state;
   const effectiveStopReceiptId =
     effectiveState === 'stopped' ? (obs.stopReceiptId ?? stored.stopReceiptId) : null;
   const effectiveUsage: Wb30RunUsage =
@@ -751,22 +800,48 @@ export function createThreadService(ports: Wb30ThreadServicePorts): Wb30ThreadSe
     });
   }
 
-  // R2-N-03: One-shot cold-start convergence strictly AFTER initialSnapshot &
+  // R2-N-03 + PR58-C-09/G-06: One-shot cold-start convergence strictly AFTER initialSnapshot &
   // registerTransactionalSlice restore; restoreSnapshot stays pure for tx rollbacks.
   const convergeStrandedLiveRunsOnColdStart = (): void => {
     const nowIso = ports.clock.nowIso();
     for (const [runId, run] of runs.entries()) {
-      if (run.actualExecutionChannel === 'byos_internal_self_use' && (run.state === 'running' || run.state === 'stopping')) {
+      if (run.actualExecutionChannel !== 'byos_internal_self_use') continue;
+      const isStrandedActive = run.state === 'running' || run.state === 'stopping';
+      const isPartiallyConverged =
+        run.state === 'failed' &&
+        run.failureReason === 'runtime_restarted_before_completion' &&
+        run.usage.state === 'pending';
+      if (isStrandedActive || isPartiallyConverged) {
         const nextVersionSeq = run.versionSeq + 1;
+        const convergedUsage: Wb30RunUsage =
+          run.usage.state === 'confirmed'
+            ? run.usage
+            : Object.freeze({ state: 'unavailable', reason: 'runtime_restarted_before_completion' });
         runs.set(runId, Object.freeze({
           ...run, revision: `run-rev-${nextVersionSeq}`, versionSeq: nextVersionSeq, state: 'failed',
           stopReceiptId: null, failureReason: 'runtime_restarted_before_completion',
-          endedAt: run.endedAt ?? nowIso, updatedAt: nowIso,
+          usage: convergedUsage, endedAt: run.endedAt ?? nowIso, updatedAt: nowIso,
         }));
       }
     }
   };
   convergeStrandedLiveRunsOnColdStart();
+
+  const inFlightOperationKeys = new Map<string, Promise<void>>();
+  async function withOperationKeySingleflight<T>(key: string, fn: () => Promise<T>): Promise<T> {
+    const previous = inFlightOperationKeys.get(key) ?? Promise.resolve();
+    let release!: () => void;
+    const current = new Promise<void>((resolve) => { release = resolve; });
+    const chained = previous.then(() => current);
+    inFlightOperationKeys.set(key, chained);
+    await previous;
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (inFlightOperationKeys.get(key) === chained) inFlightOperationKeys.delete(key);
+    }
+  }
 
   const runOutsideTx = <T>(fn: () => T): T => (ports.runOutsideTransaction ? ports.runOutsideTransaction(fn) : fn());
   const nonNegInt = (v: unknown): number | null => (typeof v === 'number' && Number.isSafeInteger(v) && v >= 0 ? v : null);
@@ -776,26 +851,77 @@ export function createThreadService(ports: Wb30ThreadServicePorts): Wb30ThreadSe
     });
 
   async function observeRun(stored: StoredRun): Promise<Wb30ThreadRunResult> {
-    const obs =
-      stored.actualExecutionChannel === 'byos_internal_self_use'
-        ? (ports.liveExecutor ? await ports.liveExecutor.getRun(stored.runId) : null)
-        : await ports.offlineExecutor.getRun(stored.runId);
+    if (stored.actualExecutionChannel === 'byos_internal_self_use') {
+      // PR58-C-10: Committed live terminal runs bypass liveExecutor.getRun completely.
+      if (isTerminalRunState(stored.state)) return mergeRunWithObservation(stored, null);
+      const obs = ports.liveExecutor ? await ports.liveExecutor.getRun(stored.runId) : null;
+      return mergeRunWithObservation(stored, obs);
+    }
+    const obs = await ports.offlineExecutor.getRun(stored.runId);
     return mergeRunWithObservation(stored, obs);
   }
 
-  async function completeLiveRun(actor: Wb30ActorContext, input: Wb30LiveRunCompleteInput): Promise<void> {
+  type LiveRunIdentity = Readonly<{ tenantId: string; runId: string; requestId: string }>;
+
+  async function completeLiveRun(
+    actor: Wb30ActorContext,
+    expected: LiveRunIdentity,
+    input: Wb30LiveRunCompleteInput,
+  ): Promise<void> {
+    // PR58-C-11: Strict callback ownership binding to expected (tenantId, runId, requestId).
+    if (input.runId !== expected.runId || actor.tenantId !== expected.tenantId) return;
     await runOutsideTx(() => ports.transactionRunner.runInTransaction(async () => {
-      const stored = runs.get(input.runId);
-      if (!stored || stored.tenantId !== actor.tenantId || isTerminalRunState(stored.state)) return;
+      const stored = runs.get(expected.runId);
+      if (
+        !stored || stored.tenantId !== expected.tenantId || stored.requestId !== expected.requestId ||
+        stored.actualExecutionChannel !== 'byos_internal_self_use' || isTerminalRunState(stored.state)
+      ) return;
+      const endedAt = input.endedAt?.trim() ? input.endedAt : ports.clock.nowIso();
+
+      const applyRevokedCompletionFailure = async (): Promise<void> => {
+        const nextVersionSeq = stored.versionSeq + 1;
+        runs.set(stored.runId, Object.freeze({
+          ...stored, revision: `run-rev-${nextVersionSeq}`, versionSeq: nextVersionSeq,
+          state: 'failed', endedAt, stopReceiptId: null, failureReason: 'actor_revoked_before_completion',
+          usage: Object.freeze({ state: 'unavailable', reason: 'actor_revoked_before_completion' }),
+          updatedAt: endedAt,
+        }));
+        const relRes = await ports.modelBudgetPort?.releaseOnFailure?.(actor, {
+          requestId: stored.requestId, runId: stored.runId, botId: stored.botId,
+          reason: 'actor_revoked_before_completion', space: stored.space,
+          expectedPolicyEpoch: actor.policyEpoch, runState: 'failed', systemScoped: true,
+        });
+        if (relRes && !relRes.ok) throw new Error(`system_release_failed:${relRes.error.code}`);
+      };
+
+      // PR58-C-08/G-03: Check actor authorization BEFORE persisting reply or marking completed.
+      const baseAuth = await ports.authorize(actor, null);
+      const spaceAuth = baseAuth.ok ? await ports.authorize(actor, stored.space) : baseAuth;
+      if (!spaceAuth.ok) {
+        await applyRevokedCompletionFailure();
+        return;
+      }
+
       if (typeof input.finalText === 'string' && input.finalText.trim().length > 0) {
-        await persistAssistantReplyInTx(actor, {
+        const replyRes = await persistAssistantReplyInTx(actor, {
           conversationId: stored.conversationId, sourceMessageId: stored.messageId,
           runId: stored.runId, requestId: stored.requestId, text: input.finalText,
         });
+        if (!replyRes.ok) {
+          if (
+            replyRes.error.code === 'ACTOR_REVOKED' ||
+            replyRes.error.code === 'FORBIDDEN' ||
+            replyRes.error.code === 'UNAUTHENTICATED'
+          ) {
+            await applyRevokedCompletionFailure();
+            return;
+          }
+          throw new Error(`persist_reply_failed:${replyRes.error.code}`);
+        }
       }
+
       const trimmedModel = typeof input.reportedModelId === 'string' ? input.reportedModelId.trim() : '';
       const actualModelVersion = isValidWb30Identifier(trimmedModel) ? trimmedModel : stored.actualModelVersion;
-      const endedAt = input.endedAt?.trim() ? input.endedAt : ports.clock.nowIso();
       const u = input.usage ?? null;
       const inputTokens = u ? nonNegInt(u.inputTokens) : null;
       const outputTokens = u ? nonNegInt(u.outputTokens) : null;
@@ -821,7 +947,7 @@ export function createThreadService(ports: Wb30ThreadServicePorts): Wb30ThreadSe
         state: 'completed', actualModelVersion, endedAt, stopReceiptId: null, failureReason: null,
         usage: runUsage, updatedAt: endedAt,
       }));
-      await ports.modelBudgetPort?.settleOnTerminal?.(
+      const settleRes = await ports.modelBudgetPort?.settleOnTerminal?.(
         actor,
         {
           operationId: `op_lstl_${sha256Hex(`${stored.runId}:${stored.requestId}`).slice(0, 20)}`,
@@ -835,55 +961,90 @@ export function createThreadService(ports: Wb30ThreadServicePorts): Wb30ThreadSe
           settlementReceiptId: receiptId,
         },
       );
+      // PR58-C-08: Any non-ok settlement rolls back the entire outermost tx atomically.
+      if (settleRes && !settleRes.ok) {
+        throw new Error(`settle_terminal_failed:${settleRes.error.code}`);
+      }
     }));
   }
 
   async function finalizeNonCompletedLiveRun(
     actor: Wb30ActorContext,
+    expected: LiveRunIdentity,
     p: Readonly<{ runId: string; nextState: 'failed' | 'stopped' | 'stop_failed'; reason: string; endedAt?: string; stopReceiptId?: string | null; failureReason?: string | null }>,
   ): Promise<void> {
+    // PR58-C-11: Strict callback ownership binding to expected (tenantId, runId, requestId).
+    if (p.runId !== expected.runId || actor.tenantId !== expected.tenantId) return;
     await runOutsideTx(() => ports.transactionRunner.runInTransaction(async () => {
-      const stored = runs.get(p.runId);
-      if (!stored || stored.tenantId !== actor.tenantId || isTerminalRunState(stored.state)) return;
+      const stored = runs.get(expected.runId);
+      if (
+        !stored || stored.tenantId !== expected.tenantId || stored.requestId !== expected.requestId ||
+        stored.actualExecutionChannel !== 'byos_internal_self_use' || isTerminalRunState(stored.state)
+      ) return;
       const endedAt = p.endedAt?.trim() ? p.endedAt : ports.clock.nowIso();
-      const reason = p.reason.trim().slice(0, 512) || p.nextState;
+      const fallbackReason =
+        p.nextState === 'stopped' ? 'run_stopped' : p.nextState === 'stop_failed' ? 'live_stop_failed' : 'live_execution_failed';
+      const sanitizedReason = sanitizeLiveFailureReason(p.reason, fallbackReason);
+      const nextFailureReason =
+        p.nextState === 'stopped'
+          ? (p.failureReason ? sanitizeLiveFailureReason(p.failureReason, 'run_stopped') : stored.failureReason)
+          : sanitizedReason;
+      // PR58-C-09/G-06: Non-completed terminal runs must never retain pending usage.
+      const terminalUsage: Wb30RunUsage =
+        stored.usage.state === 'confirmed'
+          ? stored.usage
+          : Object.freeze({ state: 'unavailable', reason: sanitizedReason });
       const nextVersionSeq = stored.versionSeq + 1;
       runs.set(stored.runId, Object.freeze({
         ...stored, revision: `run-rev-${nextVersionSeq}`, versionSeq: nextVersionSeq,
         state: p.nextState, endedAt,
         stopReceiptId: p.nextState === 'stopped' ? (p.stopReceiptId ?? stored.stopReceiptId) : null,
-        failureReason: p.nextState === 'stopped' ? (p.failureReason ?? stored.failureReason) : reason,
-        updatedAt: endedAt,
+        failureReason: nextFailureReason, usage: terminalUsage, updatedAt: endedAt,
       }));
-      await ports.modelBudgetPort?.releaseOnFailure?.(actor, {
-        requestId: stored.requestId, runId: stored.runId, botId: stored.botId, reason,
+      const relRes = await ports.modelBudgetPort?.releaseOnFailure?.(actor, {
+        requestId: stored.requestId, runId: stored.runId, botId: stored.botId, reason: sanitizedReason,
         space: stored.space, expectedPolicyEpoch: actor.policyEpoch,
         runState: p.nextState === 'stopped' ? 'stopped' : 'failed',
       });
+      if (relRes && !relRes.ok) {
+        throw new Error(`release_terminal_failed:${relRes.error.code}`);
+      }
     }));
   }
 
-  const failLiveRun = (actor: Wb30ActorContext, input: Wb30LiveRunFailInput): Promise<void> =>
-    finalizeNonCompletedLiveRun(actor, {
-      runId: input.runId, nextState: 'failed', reason: input.failureReason || 'live_execution_failed', endedAt: input.endedAt,
+  const failLiveRun = (actor: Wb30ActorContext, expected: LiveRunIdentity, input: Wb30LiveRunFailInput): Promise<void> =>
+    finalizeNonCompletedLiveRun(actor, expected, {
+      runId: input.runId, nextState: 'failed',
+      reason: sanitizeLiveFailureReason(input.failureReason, 'live_execution_failed'),
+      endedAt: input.endedAt,
     });
-  const finalizeStoppedLiveRun = (actor: Wb30ActorContext, input: Wb30LiveRunStoppedInput): Promise<void> =>
-    finalizeNonCompletedLiveRun(actor, {
+  const finalizeStoppedLiveRun = (
+    actor: Wb30ActorContext,
+    expected: LiveRunIdentity,
+    input: Wb30LiveRunStoppedInput,
+  ): Promise<void> =>
+    finalizeNonCompletedLiveRun(actor, expected, {
       runId: input.runId, nextState: input.failed ? 'stop_failed' : 'stopped',
-      reason: input.failureReason || (input.failed ? 'stop_failed' : 'run_stopped'),
-      endedAt: input.endedAt, stopReceiptId: input.stopReceiptId, failureReason: input.failureReason,
+      reason: sanitizeLiveFailureReason(input.failureReason, input.failed ? 'live_stop_failed' : 'run_stopped'),
+      endedAt: input.endedAt, stopReceiptId: input.stopReceiptId,
+      failureReason: input.failed ? sanitizeLiveFailureReason(input.failureReason, 'live_stop_failed') : null,
     });
 
   async function prepareLiveRunIfNeeded(
     actor: Wb30ActorContext,
-    input: Readonly<{ kind: 'conversation' | 'turn'; cmd: Wb30Cmd; botId: string; modelRevision: string; promptText: string; conversationId?: string }>,
+    input: Readonly<{
+      kind: 'conversation' | 'turn'; cmd: Wb30Cmd; botId: string; modelRevision: string;
+      promptText: string; conversationId?: string;
+      quoteRefs: readonly Wb30QuoteRef[]; contextRevision?: string | null; contextConversationId: string;
+    }>,
   ): Promise<Readonly<{ kind: 'fallback_tx' }> | Readonly<{ kind: 'reject'; result: Wb30Result<never> }> | Readonly<{ kind: 'prepared'; prepared: Wb30LivePreparedRun }>> {
     // Stage 0: Pre-tx idempotency check -> existing operations bypass prepareRun.
     if (await ports.operationStore.get({ tenantId: actor.tenantId, actorId: actor.actorId, operationId: input.cmd.operationId })) {
       return { kind: 'fallback_tx' };
     }
-    // Stage 1 (R2-N-01): Pre-tx auth/role/ownership/revision/policy guards -> native tx errors & audit.
+    // Stage 1 (R2-N-01 + PR58-C-03): Pre-tx auth/role/epoch/ownership/revision/policy/refs/context guards.
     if (actor.role === 'readonly' || actor.role === 'reviewer') return { kind: 'fallback_tx' };
+    if (actor.policyEpoch !== input.cmd.expectedPolicyEpoch) return { kind: 'fallback_tx' };
     if (!(await ports.authorize(actor, null)).ok || !(await ports.authorize(actor, input.cmd.space)).ok) {
       return { kind: 'fallback_tx' };
     }
@@ -904,6 +1065,21 @@ export function createThreadService(ports: Wb30ThreadServicePorts): Wb30ThreadSe
       policyRes.data.policyEpoch !== input.cmd.expectedPolicyEpoch || policyRes.data.modelRevision !== input.modelRevision
     ) return { kind: 'fallback_tx' };
 
+    if (input.quoteRefs.length > 0 && !(await validateQuoteRefs(actor, input.quoteRefs)).ok) {
+      return { kind: 'fallback_tx' };
+    }
+    if (input.contextRevision) {
+      const manifestRes = await ports.contextManifest.resolveContextManifest(actor, {
+        space: input.cmd.space, botId: input.botId,
+        conversationId: input.contextConversationId, contextRevision: input.contextRevision,
+      });
+      if (
+        !manifestRes.ok || !spacesEqual(manifestRes.data.space, input.cmd.space) ||
+        manifestRes.data.botId !== input.botId ||
+        (input.kind === 'turn' && manifestRes.data.conversationId !== input.contextConversationId)
+      ) return { kind: 'fallback_tx' };
+    }
+
     const binding = await ports.modelBudgetPort?.peekExecutionBinding?.(actor, { botId: input.botId, space: input.cmd.space });
     if (!binding || !binding.connectionAvailable || binding.executionChannel !== 'byos_internal_self_use' || binding.modelRevision !== input.modelRevision) {
       return { kind: 'fallback_tx' };
@@ -922,15 +1098,35 @@ export function createThreadService(ports: Wb30ThreadServicePorts): Wb30ThreadSe
     return prepRes.ok ? { kind: 'prepared', prepared: prepRes.data } : { kind: 'reject', result: prepRes };
   }
 
-  function launchCommittedLiveRun(actor: Wb30ActorContext, prepared: Wb30LivePreparedRun, meta: Wb30LiveRunLaunchMeta): void {
-    const onLaunchErr = (err: unknown): void => {
-      void failLiveRun(actor, { runId: meta.runId, failureReason: `live_launch_error:${err instanceof Error ? err.message : String(err)}` });
+  async function launchCommittedLiveRun(
+    actor: Wb30ActorContext,
+    prepared: Wb30LivePreparedRun,
+    meta: Wb30LiveRunLaunchMeta,
+    safeReleaseUnused: (reason: string) => Promise<void>,
+  ): Promise<boolean> {
+    const expected: LiveRunIdentity = Object.freeze({
+      tenantId: meta.tenantId, runId: meta.runId, requestId: meta.requestId,
+    });
+    const handleLaunchFailure = async (): Promise<void> => {
+      await safeReleaseUnused('live_launch_failed');
+      try {
+        await failLiveRun(actor, expected, { runId: meta.runId, failureReason: 'live_launch_failed' });
+      } catch {
+        // Never emit unhandledRejection if terminal failure persistence throws (PR58-C-07).
+      }
     };
     try {
       const out = runOutsideTx(() => ports.liveExecutor!.launchPreparedRun(prepared, meta));
-      if (out && typeof (out as Promise<void>).then === 'function') void (out as Promise<void>).catch(onLaunchErr);
-    } catch (err) {
-      onLaunchErr(err);
+      if (out && typeof (out as Promise<void>).then === 'function') {
+        void (out as Promise<void>).then(
+          () => {},
+          () => handleLaunchFailure(),
+        );
+      }
+      return true;
+    } catch {
+      await handleLaunchFailure();
+      return false;
     }
   }
 
@@ -942,21 +1138,39 @@ export function createThreadService(ports: Wb30ThreadServicePorts): Wb30ThreadSe
       setLaunchMeta: (meta: Wb30LiveRunLaunchMeta | null) => void,
     ) => Promise<Wb30Result<T>>,
   ): Promise<Wb30Result<T>> {
-    const precheck = await prepareLiveRunIfNeeded(actor, precheckInput);
-    if (precheck.kind === 'reject') return precheck.result;
-    const prepared = precheck.kind === 'prepared' ? precheck.prepared : null;
-    const pending: { meta: Wb30LiveRunLaunchMeta | null } = { meta: null };
-    let launched = false;
-    try {
-      const result = await runTx(prepared, (meta) => { pending.meta = meta; });
-      if (result.ok && !result.replayed && prepared !== null && pending.meta !== null) {
-        launched = true;
-        launchCommittedLiveRun(actor, prepared, pending.meta);
+    // PR58-C-05: Per-key singleflight outside txQueue prevents same-op races & poisoned replays.
+    const singleflightKey = `${actor.tenantId}\u0000${actor.actorId}\u0000${precheckInput.cmd.operationId}`;
+    return withOperationKeySingleflight(singleflightKey, async () => {
+      const precheck = await prepareLiveRunIfNeeded(actor, precheckInput);
+      if (precheck.kind === 'reject') return precheck.result;
+      const prepared = precheck.kind === 'prepared' ? precheck.prepared : null;
+      const pending: { meta: Wb30LiveRunLaunchMeta | null } = { meta: null };
+      let handedOff = false;
+      let released = false;
+      const safeReleaseUnused = async (reason: string): Promise<void> => {
+        if (released || prepared === null) return;
+        released = true;
+        try {
+          await prepared.releaseUnused(reason);
+        } catch {
+          // Cleanup errors must not mask primary outcome or trigger unhandled rejections.
+        }
+      };
+      try {
+        const result = await runTx(prepared, (meta) => { pending.meta = meta; });
+        if (result.ok && !result.replayed && prepared !== null && pending.meta !== null) {
+          handedOff = await launchCommittedLiveRun(actor, prepared, pending.meta, safeReleaseUnused);
+        }
+        return result;
+      } catch (err) {
+        if (err instanceof LiveTxRollbackError) {
+          return err.result;
+        }
+        throw err;
+      } finally {
+        if (!handedOff && prepared !== null) await safeReleaseUnused('tx_aborted_or_replayed');
       }
-      return result;
-    } finally {
-      if (!launched && prepared !== null) await prepared.releaseUnused('tx_aborted_or_replayed');
-    }
+    });
   }
 
   async function initExecutionForTx(
@@ -970,25 +1184,31 @@ export function createThreadService(ports: Wb30ThreadServicePorts): Wb30ThreadSe
       noTransfer: boolean; nowIso: string;
     }>,
   ) {
-    const releaseReservation = (reason: string) =>
-      ports.modelBudgetPort?.releaseOnFailure?.(actor, {
-        requestId: p.requestId, runId: p.runId, botId: p.botId, reason, space: p.space,
-        expectedPolicyEpoch: p.parsedCmd.expectedPolicyEpoch, operationId: p.parsedCmd.operationId, runState: 'failed',
-      });
-
     if (p.prepared !== null) {
-      const mismatch = p.reservedBudget !== null && (
+      if (p.reservedBudget === null) {
+        // PR58-C-06 & Omission Slot #5: Prepared live runs require a real B3 budget partition/reservation.
+        throw new LiveTxRollbackError(
+          wb30Err('CAPABILITY_UNSUPPORTED', 'Model budget partition is missing for live BYOS bot.', {
+            details: { reason: 'model_partition_missing' },
+          }),
+        );
+      }
+      const mismatch =
         p.reservedBudget.connectionId !== p.prepared.connectionId ||
         p.reservedBudget.configuredModelId !== p.prepared.configuredModelId ||
-        (p.reservedBudget.executionChannel !== undefined && p.reservedBudget.executionChannel !== 'byos_internal_self_use')
-      );
+        (p.reservedBudget.executionChannel !== undefined && p.reservedBudget.executionChannel !== 'byos_internal_self_use');
       if (mismatch) {
-        await releaseReservation('model_binding_changed_before_commit');
-        return wb30Err('REVISION_CONFLICT', 'Model or connection binding changed concurrently; retry with the updated modelRevision.', {
-          retryable: true, currentRevision: p.effectiveModelRevision,
-        });
+        // PR58-C-06: Throw rollback sentinel so host atomically reverts the just-created reservation!
+        throw new LiveTxRollbackError(
+          wb30Err('REVISION_CONFLICT', 'Model or connection binding changed concurrently; retry with the updated modelRevision.', {
+            retryable: true, currentRevision: p.effectiveModelRevision,
+          }),
+        );
       }
-      const connectionId = p.reservedBudget?.connectionId ?? p.prepared.connectionId;
+      const connectionId = p.reservedBudget.connectionId;
+      const expected: LiveRunIdentity = Object.freeze({
+        tenantId: actor.tenantId, runId: p.runId, requestId: p.requestId,
+      });
       return wb30Ok(Object.freeze({
         actualExecutionChannel: 'byos_internal_self_use' as Wb30ExecutionChannel,
         actualModelVersion: p.prepared.configuredModelId, connectionId,
@@ -1000,21 +1220,23 @@ export function createThreadService(ports: Wb30ThreadServicePorts): Wb30ThreadSe
           messageId: p.messageId, runId: p.runId, requestId: p.requestId, botId: p.botId, space: p.space,
           connectionId, configuredModelId: p.prepared.configuredModelId, promptText: p.promptText,
           callbacks: Object.freeze({
-            onComplete: (res: Wb30LiveRunCompleteInput) => completeLiveRun(actor, res),
-            onFail: (fail: Wb30LiveRunFailInput) => failLiveRun(actor, fail),
-            onStopped: (stopped: Wb30LiveRunStoppedInput) => finalizeStoppedLiveRun(actor, stopped),
+            onComplete: (res: Wb30LiveRunCompleteInput) => completeLiveRun(actor, expected, res),
+            onFail: (fail: Wb30LiveRunFailInput) => failLiveRun(actor, expected, fail),
+            onStopped: (stopped: Wb30LiveRunStoppedInput) => finalizeStoppedLiveRun(actor, expected, stopped),
           }),
         }) as Wb30LiveRunLaunchMeta | null,
       }));
     }
 
     if (p.reservedBudget?.executionChannel === 'byos_internal_self_use') {
-      await releaseReservation(ports.liveExecutor ? 'channel_switched_to_live_byos' : 'live_byos_executor_disabled');
-      return ports.liveExecutor
-        ? wb30Err('REVISION_CONFLICT', 'Bot execution channel changed to live BYOS concurrently; retry the request.', {
-            retryable: true, currentRevision: p.effectiveModelRevision,
-          })
-        : liveDisabledErr();
+      // PR58-C-06: Throw rollback sentinel so host atomically reverts reservation (zero orphan!).
+      throw new LiveTxRollbackError(
+        ports.liveExecutor
+          ? wb30Err('REVISION_CONFLICT', 'Bot execution channel changed to live BYOS concurrently; retry the request.', {
+              retryable: true, currentRevision: p.effectiveModelRevision,
+            })
+          : liveDisabledErr(),
+      );
     }
 
     const obs = await ports.offlineExecutor.startRun({
@@ -1252,7 +1474,11 @@ export function createThreadService(ports: Wb30ThreadServicePorts): Wb30ThreadSe
     const cmd: CreateConversationCmd = parsed.data;
     return withPreparedLiveRun(
       actor,
-      { kind: 'conversation', cmd, botId: cmd.botId, modelRevision: cmd.modelRevision, promptText: cmd.firstMessage.text },
+      {
+        kind: 'conversation', cmd, botId: cmd.botId, modelRevision: cmd.modelRevision,
+        promptText: cmd.firstMessage.text, quoteRefs: cmd.firstMessage.quoteRefs,
+        contextRevision: cmd.firstMessage.contextRevision, contextConversationId: cmd.draftId,
+      },
       (prepared, setLaunchMeta) => executeIdempotentCommand({
       actor,
       action: 'wb30.thread.conversation.create',
@@ -1532,7 +1758,7 @@ export function createThreadService(ports: Wb30ThreadServicePorts): Wb30ThreadSe
             : undefined;
 
         if (ports.modelBudgetPort && reservedBudget !== null) {
-          await ports.modelBudgetPort.recordInitialUsage(actor, {
+          const usageRes = await ports.modelBudgetPort.recordInitialUsage(actor, {
             operationId: parsedCmd.operationId,
             space: parsedCmd.space,
             expectedPolicyEpoch: parsedCmd.expectedPolicyEpoch,
@@ -1547,6 +1773,9 @@ export function createThreadService(ports: Wb30ThreadServicePorts): Wb30ThreadSe
             connectionId: reservedBudget.connectionId,
             billingOwner: reservedBudget.billingOwner,
           });
+          if (usageRes && !usageRes.ok) {
+            throw new LiveTxRollbackError(usageRes);
+          }
         }
 
         const firstMessageRecord: StoredMessage = Object.freeze({
@@ -1687,6 +1916,8 @@ export function createThreadService(ports: Wb30ThreadServicePorts): Wb30ThreadSe
       {
         kind: 'turn', cmd, botId: cmd.botId, modelRevision: cmd.modelRevision,
         promptText: cmd.message.text, conversationId: cmd.conversationId,
+        quoteRefs: cmd.message.quoteRefs, contextRevision: cmd.message.contextRevision,
+        contextConversationId: cmd.conversationId,
       },
       (prepared, setLaunchMeta) => executeIdempotentCommand({
       actor,
@@ -2055,7 +2286,7 @@ export function createThreadService(ports: Wb30ThreadServicePorts): Wb30ThreadSe
         const actualExecutionChannel = execInit.actualExecutionChannel;
 
         if (ports.modelBudgetPort && reservedBudget !== null) {
-          await ports.modelBudgetPort.recordInitialUsage(actor, {
+          const usageRes = await ports.modelBudgetPort.recordInitialUsage(actor, {
             operationId: parsedCmd.operationId,
             space: parsedCmd.space,
             expectedPolicyEpoch: parsedCmd.expectedPolicyEpoch,
@@ -2070,6 +2301,9 @@ export function createThreadService(ports: Wb30ThreadServicePorts): Wb30ThreadSe
             connectionId: reservedBudget.connectionId,
             billingOwner: reservedBudget.billingOwner,
           });
+          if (usageRes && !usageRes.ok) {
+            throw new LiveTxRollbackError(usageRes);
+          }
         }
 
         const newMessage: StoredMessage = Object.freeze({
@@ -2663,7 +2897,7 @@ export function createThreadService(ports: Wb30ThreadServicePorts): Wb30ThreadSe
       return parsed;
     }
     const cmd: StopRunCmd = parsed.data;
-    const pendingStop: { req: Readonly<{ runId: string; reason: string }> | null } = { req: null };
+    const pendingStop: { req: Readonly<{ runId: string; requestId: string; reason: string }> | null } = { req: null };
 
     const result = await executeIdempotentCommand({
       actor,
@@ -2753,19 +2987,22 @@ export function createThreadService(ports: Wb30ThreadServicePorts): Wb30ThreadSe
             };
           }
           const alreadyTerminal = isTerminalRunState(stored.state);
+          const alreadyStopping = stored.state === 'stopping';
           const effectiveState: Wb30RunState = alreadyTerminal ? stored.state : 'stopping';
           const effectiveStopReceiptId = effectiveState === 'stopped' ? stored.stopReceiptId : null;
-          const nextVersionSeq =
-            !alreadyTerminal && (stored.state !== 'stopping' || stored.stopOperationId !== parsedCmd.operationId)
-              ? stored.versionSeq + 1
-              : stored.versionSeq;
+          // PR58-C-10 & Bugbot #5114776335: Re-stopping an already-stopping run is idempotent 202
+          // with zero revision bump and zero duplicate liveExecutor.requestStop call.
+          const shouldInitiateStop = !alreadyTerminal && !alreadyStopping;
+          const nextVersionSeq = shouldInitiateStop ? stored.versionSeq + 1 : stored.versionSeq;
           const nextRevision = `run-rev-${nextVersionSeq}`;
-          if (!alreadyTerminal) {
+          if (shouldInitiateStop) {
             runs.set(stored.runId, Object.freeze({
               ...stored, revision: nextRevision, versionSeq: nextVersionSeq, state: 'stopping',
               stopOperationId: parsedCmd.operationId, updatedAt: ports.clock.nowIso(),
             }));
-            pendingStop.req = Object.freeze({ runId: stored.runId, reason: cmd.reason });
+            pendingStop.req = Object.freeze({
+              runId: stored.runId, requestId: stored.requestId, reason: cmd.reason,
+            });
           }
           return {
             ok: true, resourceId: stored.runId, revision: nextRevision, httpStatus: alreadyTerminal ? 200 : 202,
@@ -2887,25 +3124,38 @@ export function createThreadService(ports: Wb30ThreadServicePorts): Wb30ThreadSe
       },
     });
 
-    // R2-N-05: Trigger liveExecutor.requestStop strictly OUTSIDE stopRun tx.
+    // R2-N-05 + PR58-C-11/C-12: Trigger liveExecutor.requestStop strictly OUTSIDE stopRun tx
+    // with bound (tenantId, runId, requestId) callback and sanitized failure reasons.
     if (result.ok && !result.replayed && pendingStop.req !== null && ports.liveExecutor) {
-      const { runId, reason } = pendingStop.req;
-      const onStopped = (input: Wb30LiveRunStoppedInput): Promise<void> => finalizeStoppedLiveRun(actor, input);
+      const { runId, requestId, reason } = pendingStop.req;
+      const expected: LiveRunIdentity = Object.freeze({ tenantId: actor.tenantId, runId, requestId });
+      const onStopped = (input: Wb30LiveRunStoppedInput): Promise<void> =>
+        finalizeStoppedLiveRun(actor, expected, input);
+      const finalizeStopError = async (): Promise<void> => {
+        try {
+          await onStopped({
+            runId, stopReceiptId: null, endedAt: ports.clock.nowIso(),
+            failed: true, failureReason: 'live_stop_failed',
+          });
+        } catch {
+          // Never emit unhandledRejection if fallback stop_failed persistence throws.
+        }
+      };
       try {
         const stopRes = await runOutsideTx(() => ports.liveExecutor!.requestStop(runId, reason, { onStopped }));
         if (!stopRes.ok) {
-          await onStopped({ runId, stopReceiptId: null, endedAt: ports.clock.nowIso(), failed: true, failureReason: stopRes.error.message });
+          await finalizeStopError();
         } else if (stopRes.data.state === 'stopped' || stopRes.data.state === 'stop_failed') {
           await onStopped({
             runId, stopReceiptId: stopRes.data.stopReceiptId ?? null, endedAt: stopRes.data.endedAt ?? ports.clock.nowIso(),
-            failed: stopRes.data.state === 'stop_failed', failureReason: stopRes.data.failureReason ?? null,
+            failed: stopRes.data.state === 'stop_failed',
+            failureReason: stopRes.data.state === 'stop_failed'
+              ? sanitizeLiveFailureReason(stopRes.data.failureReason, 'live_stop_failed')
+              : null,
           });
         }
-      } catch (err) {
-        await onStopped({
-          runId, stopReceiptId: null, endedAt: ports.clock.nowIso(), failed: true,
-          failureReason: err instanceof Error ? err.message : String(err),
-        });
+      } catch {
+        await finalizeStopError();
       }
     }
     return result;
