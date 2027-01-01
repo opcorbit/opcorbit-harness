@@ -857,3 +857,64 @@
     flex-wrap: wrap;
   }
 }
+
+/* Standalone host has a white canvas. Embedded gates inherit the host's ink. */
+.p1-root { --e4-ink: #09090B; }
+.p1-root[data-p1-theme='dark'] { --e4-ink: #FFFFFF; }
+@media (prefers-color-scheme: dark) {
+  .p1-root:not([data-p1-theme='light']) { --e4-ink: #FFFFFF; }
+}
+svg.e4-root { color: var(--e4-ink, #09090B); }
+
+.e4-root {
+  display: inline-block;
+  flex-shrink: 0;
+}
+
+.e4-ring {
+  animation: e4-orbitBreath 1.8s ease-in-out infinite;
+}
+
+.e4-cometHead {
+  stroke-dasharray: 14.9 109.0;
+  animation: e4-orbitCruise 1.8s cubic-bezier(0.42, 0.08, 0.58, 0.92) infinite;
+}
+
+.e4-cometTail {
+  stroke-dasharray: 37.2 86.7;
+  animation: e4-orbitCruise 1.8s cubic-bezier(0.42, 0.08, 0.58, 0.92) infinite;
+}
+
+@keyframes e4-orbitCruise {
+  from {
+    stroke-dashoffset: 0;
+  }
+
+  to {
+    stroke-dashoffset: 123.9;
+  }
+}
+
+@keyframes e4-orbitBreath {
+  0%,
+  100% {
+    opacity: 1;
+  }
+
+  50% {
+    opacity: 0.86;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .e4-ring,
+  .e4-cometHead,
+  .e4-cometTail {
+    animation: none;
+  }
+
+  .e4-cometHead,
+  .e4-cometTail {
+    stroke-dashoffset: 79.3;
+  }
+}

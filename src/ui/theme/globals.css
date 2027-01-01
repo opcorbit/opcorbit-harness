@@ -110,20 +110,25 @@ summary:focus-visible {
 .logo {
   height: 27px;
   width: 27px;
-  mix-blend-mode: multiply;
 }
 
-:root[data-theme='dark'] .logo {
-  filter: invert(1);
-  mix-blend-mode: screen;
+:root[data-theme='dark'] img.logo {
+  content: url('/mark-white.svg');
 }
 
 @media (prefers-color-scheme: dark) {
-  :root:not([data-theme='light']) .logo {
-    filter: invert(1);
-    mix-blend-mode: screen;
+  :root:not([data-theme='light']) img.logo {
+    content: url('/mark-white.svg');
   }
 }
+
+:root { --e4-ink: #09090B; --e4-inverse: #FFFFFF; }
+:root[data-theme='dark'] { --e4-ink: #FFFFFF; --e4-inverse: #09090B; }
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme='light']) { --e4-ink: #FFFFFF; --e4-inverse: #09090B; }
+}
+svg.e4Loader { color: var(--e4-ink); }
+.btn.primary svg.e4Loader { color: var(--e4-inverse); }
 
 .btn {
   padding: 8px 13px;
