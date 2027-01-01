@@ -23,6 +23,7 @@ import {
   DefaultProcessGroupController,
   assertNoNulBytes,
   assertSessionFenceActive,
+  pendingGroupExits,
   probeBinaryVersion,
   validatedAbortSignal,
 } from './process-runner';
@@ -248,12 +249,26 @@ export class ByosDriverRegistry {
   }
 
   async abortAll(reason = 'registry_abort_all'): Promise<void> {
-    const pending = [...this.activeTurns.values()].map((turn) => turn.cancel(reason));
-    const results = await Promise.allSettled([
-      ...pending, this.processGroupController.terminateAll?.(reason),
+    let hasFirstError = false;
+    let firstError: unknown;
+    const captureFirstError = (error: unknown) => {
+      if (!hasFirstError) {
+        hasFirstError = true;
+        firstError = error;
+      }
+    };
+    const watch = (start: () => Promise<unknown> | undefined) => {
+      try {
+        return start()?.catch(captureFirstError);
+      } catch (error) {
+        captureFirstError(error);
+      }
+    };
+    const pending = [...this.activeTurns.values()].map((turn) => watch(() => turn.cancel(reason)));
+    await Promise.allSettled([
+      ...pending, watch(() => this.processGroupController.terminateAll?.(reason)),
     ]);
-    const failure = results.find((result) => result.status === 'rejected');
-    if (failure) throw failure.reason;
+    if (hasFirstError) throw firstError;
   }
 
   private async collectOutcome(
@@ -421,17 +436,24 @@ export class ByosDriverRegistry {
     }
     const caller = validatedAbortSignal(callerSignal, driverId);
     const controller = new AbortController();
+    const effectiveSignal = caller ? AbortSignal.any([caller, controller.signal]) : controller.signal;
     const { generation } = this.assertCircuitAllowsExecution(driverId);
     let subscription: ReturnType<typeof addAbortListener> | undefined;
     let cancellation: Promise<AbortTurnResult> | undefined;
     let released = false;
-    const releaseExecution = () => {
-      if (released) return;
-      released = true;
+    const finishRelease = () => {
       subscription?.[Symbol.dispose]();
       if (this.activeTurns.get(turnKey)?.controller !== controller) return;
       this.activeTurns.delete(turnKey);
       this.circuitBreaker.releaseHalfOpenProbe(driverId, generation);
+    };
+    const releaseExecution = () => {
+      if (released) return;
+      released = true;
+      const pending = pendingGroupExits.get(effectiveSignal);
+      if (!pending) return finishRelease();
+      pendingGroupExits.delete(effectiveSignal);
+      void pending.then(finishRelease).catch(() => {});
     };
 
     // A consumer can stop pulling at any yield. Cancellation must settle its
@@ -461,7 +483,7 @@ export class ByosDriverRegistry {
       const enrichedRequest: ByosTurnRequest = {
         ...requestOptions,
         runId,
-        abortSignal: controller.signal,
+        abortSignal: effectiveSignal,
         sourceEnv: binaryPath === undefined
           ? requestOptions.sourceEnv
           : { ...(requestOptions.sourceEnv ?? process.env) },

@@ -135,21 +135,12 @@ export function scrubDriverEnvironment(
 function sendProcessGroupSignal(pgid: number, signal: NodeJS.Signals): boolean {
   if (!Number.isInteger(pgid) || pgid <= 0) return false;
   try {
-    if (process.platform !== 'win32') {
-      process.kill(-pgid, signal);
-    } else {
-      process.kill(pgid, signal);
-    }
+    process.kill(process.platform === 'win32' ? pgid : -pgid, signal);
     return true;
   } catch (err) {
-    const code = (err as NodeJS.ErrnoException)?.code;
-    if (code === 'ESRCH') return false;
-    try {
-      process.kill(pgid, signal);
-      return true;
-    } catch {
-      return false;
-    }
+    if ((err as NodeJS.ErrnoException)?.code === 'ESRCH') return false;
+    // A refused group signal must never turn into a leader-only kill.
+    throw err;
   }
 }
 
@@ -173,7 +164,7 @@ async function terminateProcessGroupWithGrace(
   graceMs = 150,
 ): Promise<void> {
   if (!isProcessGroupAlive(pgid)) return;
-  sendProcessGroupSignal(pgid, signal);
+  if (!sendProcessGroupSignal(pgid, signal)) return;
 
   const deadline = Date.now() + Math.max(20, graceMs);
   while (Date.now() < deadline) {
@@ -209,7 +200,16 @@ export class DefaultProcessGroupController implements ProcessGroupController {
       terminate: async (signal = 'SIGTERM', graceMs = 150) => {
         if (!this.handles.has(handle)) return;
         termination ??= terminateProcessGroupWithGrace(params.pgid, signal, graceMs)
-          .finally(() => this.handles.delete(handle));
+          .catch(async (error) => {
+            // Darwin may briefly report EPERM while an exiting child awaits reaping.
+            if (process.platform === 'darwin' && error?.code === 'EPERM') {
+              await new Promise<void>((resolve) => setTimeout(resolve, 25));
+              if (!isProcessGroupAlive(params.pgid)) return;
+            }
+            termination = undefined; // Keep the handle available for a shutdown retry.
+            throw error;
+          })
+          .then(() => { this.handles.delete(handle); });
         await termination;
       },
     };
@@ -347,7 +347,7 @@ export async function probeBinaryVersion(params: {
     };
 
     const terminateProbe = () => {
-      if (pgid > 0) void terminateProcessGroupWithGrace(pgid, 'SIGTERM', 100);
+      if (pgid > 0) void terminateProcessGroupWithGrace(pgid, 'SIGTERM', 100).catch(() => {});
     };
     const onAbort = () => {
       terminateProbe();
@@ -514,6 +514,9 @@ export interface ManagedRunRegistration {
   readonly abort: (reason: string) => Promise<void>;
 }
 
+// The registry supplies one effective signal per execution, even without a caller signal.
+export const pendingGroupExits = new WeakMap<AbortSignal, Promise<void>>();
+
 /**
  * Spawns a real child process (`shell: false`, isolated POSIX process group) wired to
  * timeout, AbortSignal, SessionFence, and ProcessGroupController.
@@ -590,7 +593,7 @@ export function spawnManagedSubprocess(params: {
   if (groupHandle && groups instanceof DefaultProcessGroupController) {
     child.once('close', () => {
       // A CLI may leave descendants behind even after its own stdio closes.
-      if (isProcessGroupAlive(groupHandle.pgid)) void groupHandle.terminate();
+      if (isProcessGroupAlive(groupHandle.pgid)) void groupHandle.terminate().catch(() => {});
       else groups.unregisterProcess(groupHandle);
     });
   }
@@ -599,7 +602,14 @@ export function spawnManagedSubprocess(params: {
   let termination: Promise<void> | undefined;
   let cleaned = false;
 
-  const terminate = (reason: string) => termination ??= terminateOnce(reason);
+  const terminate = (reason: string) => {
+    if (!termination) {
+      termination = terminateOnce(reason);
+      // Some interrupt hooks are fire-and-forget. Awaiting callers still get the original rejection.
+      void termination.catch(() => {});
+    }
+    return termination;
+  };
   const terminateOnce = async (reason: string): Promise<void> => {
     try {
       params.onBeforeTerminate?.(reason);
@@ -610,11 +620,28 @@ export function spawnManagedSubprocess(params: {
       try {
         await groupHandle.terminate('SIGTERM', 150);
       } catch (error) {
-        // An injected controller can reject before killing or after reporting exit.
-        // Fence the cancellation until our own child has actually closed.
-        if (isProcessGroupAlive(pid)) await terminateProcessGroupWithGrace(pid);
+        // A controller may fail before signaling or after killing the child.
+        // On permission denial the owner needs the rejection to retry at shutdown.
+        if (isProcessGroupAlive(pid)) {
+          if ((error as NodeJS.ErrnoException | null)?.code === 'EPERM') throw error;
+          try {
+            await terminateProcessGroupWithGrace(pid);
+          } catch (fallbackError) {
+            if (isProcessGroupAlive(pid)) throw fallbackError;
+          }
+        }
         await closed;
         throw error;
+      } finally {
+        // Some controllers report the refusal out of band and resolve their handle.
+        if (abortSignal && isProcessGroupAlive(pid)) {
+          const exited = closed.then(async () => {
+            while (isProcessGroupAlive(pid)) {
+              await new Promise<void>((resolve) => setTimeout(resolve, 25).unref());
+            }
+          });
+          pendingGroupExits.set(abortSignal, exited);
+        }
       }
     } else if (pid > 0) {
       await terminateProcessGroupWithGrace(pid, 'SIGTERM', 150);
@@ -653,7 +680,7 @@ export function spawnManagedSubprocess(params: {
       },
     );
     params.onFatalInterrupt(err);
-    void terminate('abort_signal').catch(() => {});
+    void terminate('abort_signal');
   };
   abortSignal?.addEventListener('abort', onAbort, { once: true });
 

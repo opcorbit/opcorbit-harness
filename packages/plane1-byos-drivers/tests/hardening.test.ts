@@ -1029,6 +1029,156 @@ describe('R2 signal and cleanup regressions', () => {
   });
 });
 
+describe('process group ownership and abortAll ordering', () => {
+  it.each([
+    { action: 'abortTurn', caller: false, localFallback: false },
+    { action: 'abortAll', caller: true, localFallback: false },
+    { action: 'abortTurn', caller: true, localFallback: true },
+    { action: 'abortAll', caller: false, localFallback: true },
+  ])('holds the entire EPERM tree until exit ($action, caller=$caller, fallback=$localFallback)', async ({
+    action, caller, localFallback,
+  }) => {
+    const cwd = mkdtempSync(join(root, 'tree-'));
+    const { binaryPath } = makeBinary(`
+      const fs = require('node:fs');
+      const depth = process.argv[2] === 'child' ? Number(process.argv[3]) : 0;
+      if (process.argv.includes('--version') || (!depth && fs.existsSync('pids'))) {
+        import(${JSON.stringify(FIXTURE_PATHS.grok)});
+      } else {
+        process.on('SIGTERM', () => {});
+        fs.appendFileSync('pids', process.pid + '\\n');
+        if (depth < 2) require('node:child_process').spawn(process.execPath,
+          [__filename, 'child', depth + 1], { stdio: 'ignore' });
+        if (!depth) console.log(JSON.stringify({ type: 'system', subtype: 'init', session_id: 'tree' }));
+        setInterval(() => {}, 1000);
+      }
+    `);
+    let now = 0;
+    const breaker = new DriverCircuitBreaker({ now: () => now, cooldownMs: 100, failureThreshold: 1 });
+    const release = vi.spyOn(breaker, 'releaseHalfOpenProbe');
+    const registry = createDefaultByosDriverRegistry({ grok: { binaryPath }, circuitBreaker: breaker });
+    breaker.recordFailure('grok', protocolFailure);
+    now = 100;
+    const denied = Object.assign(new Error('group signal denied'), { code: 'EPERM' });
+    const failure = localFallback ? new Error('controller rejected') : denied;
+    let pgid = 0;
+    const signal = caller ? new AbortController().signal : undefined;
+    const request = { ...turn, cwd };
+    const owner = registry.runTurn('grok', {
+      ...request, abortSignal: signal,
+      processGroupController: {
+        registerProcess(params) {
+          pgid = params.pgid;
+          return { ...params, async terminate() {
+            if (localFallback) throw failure;
+            process.kill(-pgid, 'SIGTERM');
+          } };
+        },
+        async terminateRun() { throw failure; },
+      },
+    })[Symbol.asyncIterator]();
+    const kill = process.kill.bind(process);
+    const refuse = vi.spyOn(process, 'kill').mockImplementation((pid, sig) => {
+      if (pgid > 1 && pid === -pgid) throw denied; // Includes the liveness probe.
+      return kill(pid, sig);
+    });
+    try {
+      await expect(owner.next()).resolves.toMatchObject({ value: { type: 'session_started' } });
+      const pids = () => readFileSync(join(cwd, 'pids'), 'utf8').trim().split(/\s+/).map(Number);
+      await vi.waitFor(() => expect(pids()).toHaveLength(3), { timeout: 2_000 });
+      const cancel = action === 'abortAll' ? registry.abortAll() : registry.abortTurn('grok', turn.runId);
+      await expect(settlesBeforeTimeout(cancel)).rejects.toBe(denied);
+      expect(refuse.mock.calls.some(([pid, sig]) => pid === -pgid && sig === 'SIGTERM')).toBe(true);
+      expect(refuse.mock.calls.some(([pid, sig]) => pid === pgid && sig !== 0)).toBe(false);
+      expect(pids().every(pid => kill(pid, 0))).toBe(true);
+      await expect(registry.runTurnWithFallbackDecision('grok', request))
+        .resolves.toMatchObject({ error: { code: 'ERR_RUN_ALREADY_ACTIVE' } });
+      await expect(registry.runTurnWithFallbackDecision('grok', { ...request, runId: 'other' }))
+        .resolves.toMatchObject({ error: { code: 'ERR_CIRCUIT_BREAKER_OPEN' } });
+      expect(release).not.toHaveBeenCalled();
+      refuse.mockClear();
+      kill(-pgid, 'SIGKILL');
+      // Even after close, a denied group probe must keep the lease until ESRCH.
+      await vi.waitFor(() => expect(refuse).toHaveBeenCalledWith(-pgid, 0), { timeout: 2_000 });
+      expect(release).not.toHaveBeenCalled();
+      refuse.mockRestore();
+      await vi.waitFor(() => expect(release).toHaveBeenCalledTimes(1), { timeout: 2_000 });
+      expect(() => kill(-pgid, 0)).toThrow(expect.objectContaining({ code: 'ESRCH' }));
+      pgid = 0;
+      await expect(registry.runTurnWithFallbackDecision('grok', request)).resolves.toMatchObject({ outcome: 'completed' });
+      expect(registry.getCircuitState('grok').state).toBe('closed');
+    } finally {
+      refuse.mockRestore();
+      if (pgid > 1) {
+        try { kill(-pgid, 'SIGKILL'); } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error;
+        }
+      }
+      await owner.return?.();
+    }
+  });
+
+  it.each(['global first', 'turn first', 'sync falsy throw'])(
+    'waits for teardown and preserves the first abortAll rejection (%s)', async (order) => {
+      const globalError = order === 'sync falsy throw' ? undefined : new Error('global');
+      const turnError = new Error('turn');
+      let rejectTurn!: (error: unknown) => void;
+      let rejectGlobal!: (error: unknown) => void;
+      let pid = 0;
+      const local = new Promise<never>((_, reject) => { rejectTurn = reject; });
+      const global = new Promise<never>((_, reject) => { rejectGlobal = reject; });
+      const registry = createDefaultByosDriverRegistry({
+        grok: { binaryPath: FIXTURE_PATHS.grok },
+        processGroupController: {
+          registerProcess(params) {
+            pid = params.pid;
+            return { ...params, terminate: () => local };
+          },
+          terminateRun: () => local,
+          terminateAll() {
+            if (order === 'sync falsy throw') throw globalError;
+            return global;
+          },
+        },
+      });
+      const release = vi.spyOn(registry.getCircuitBreaker(), 'releaseHalfOpenProbe');
+      const old = registry.runTurn('grok', { ...turn, prompt: 'SCENARIO:hang_timeout' })[Symbol.asyncIterator]();
+      let closed = false;
+      const observe = (message: unknown) => {
+        const child = (message as { process: ChildProcess }).process;
+        child.once('close', () => { if (child.pid === pid) closed = true; });
+      };
+      const children = channel('child_process');
+      children.subscribe(observe);
+      try {
+        await expect(old.next()).resolves.toMatchObject({ value: { type: 'session_started' } });
+        let settled = false;
+        const observed = registry.abortAll().finally(() => { settled = true; });
+        const expected = order === 'turn first' ? turnError : globalError;
+        const check = expect(observed).rejects.toBe(expected);
+        if (order === 'turn first') {
+          rejectTurn(turnError);
+          await vi.waitFor(() => expect(release).toHaveBeenCalledTimes(1));
+          expect(settled).toBe(false);
+          rejectGlobal(globalError);
+        } else {
+          if (order === 'global first') rejectGlobal(globalError);
+          await new Promise<void>((resolve) => setImmediate(resolve));
+          expect(settled).toBe(false);
+          rejectTurn(turnError);
+        }
+        await check;
+        expect(closed).toBe(true);
+        expect(release).toHaveBeenCalledTimes(1);
+        await expect(registry.runTurnWithFallbackDecision('grok', turn)).resolves.toMatchObject({ outcome: 'completed' });
+      } finally {
+        children.unsubscribe(observe);
+        await old.return?.();
+      }
+    },
+  );
+});
+
 describe('R2 error and diagnostic regressions', () => {
   const marker = 'synthetic-private-value';
   const wrap = (cause: unknown) => new ByosDriverError('ERR_PROCESS_NON_ZERO_EXIT', 'outer', { cause });
