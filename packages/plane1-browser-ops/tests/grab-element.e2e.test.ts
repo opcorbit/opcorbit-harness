@@ -61,6 +61,13 @@ describe('browser_grab_element — Real Playwright E2E (NEG-G1..NEG-G4, Zero Moc
   const synthR2Osh = ['sk', 'live', 'oshdir', 'aaaa1111'].join('-');
   const synthR2Closed = ['Closed', 'Overflow', 'Tok', '1111'].join('_');
   const synthR2Nested = ['Nested', 'Closed', 'Tok', '2222'].join('_');
+  const synthR3Rt2Raw = ['RAW', 'RT2', 'AAAA', '1111'].join('_');
+  const synthR3PseudoAttr = ['RAW', 'PSEC', 'AAAA', '1111'].join('_');
+  const synthR3PadTop = ['sk', 'live', 'ptop', 'aaaa1111'].join('-');
+  const synthR3PadLeft = ['sk', 'live', 'padd', 'aaaa1111'].join('-');
+  const synthR3BorderLeft = ['sk', 'live', 'brdr', 'aaaa1111'].join('-');
+  const synthR3Marker = ['sk', 'live', 'marker', 'aaaa1111'].join('-');
+  const synthR3SubMarker = ['sk', 'live', 'submark', 'aaaa1111'].join('-');
   const synthOtp = '847291';
   const synthCaptchaOtp = '619482';
 
@@ -531,6 +538,97 @@ describe('browser_grab_element — Real Playwright E2E (NEG-G1..NEG-G4, Zero Moc
     const cDistant = document.getElementById('distant-closed-host').attachShadow({ mode: 'closed' });
     cDistant.innerHTML = '<span>Distant Closed Content</span><div style="display:none;">Hidden Inside Closed</div><select><option>Opt A</option></select>';
   </script>
+</body>
+</html>`);
+        return;
+      }
+
+      if (parsed.pathname === '/grab-r3-regression') {
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+        res.end(`<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <title>Grab R3 Regression Fixture</title>
+  <style>
+    body { margin: 0; padding: 20px; font-family: "Courier New", monospace; }
+    .lane { position: relative; width: 760px; height: 110px; margin: 18px 0; }
+    .target { width: 320px; height: 56px; padding: 8px; border: 1px solid #64748b; background: #f8fafc; box-sizing: border-box; }
+    #rt3-sec-attr::before { content: attr(data-secret); position: absolute; left: 24px; top: 18px; color: #111827; }
+    #rt3-sec-aria::before { content: "${synthR3PseudoAttr}"; position: absolute; left: 24px; top: 18px; color: #111827; }
+    #r3-pwd-form::before { content: "Login"; display: block; margin-bottom: 6px; color: #334155; }
+    #padtop-host::before { content: "${synthR3PadTop}"; display: block; padding-top: 48px; white-space: nowrap; }
+    #padleft-host::before { content: "${synthR3PadLeft}"; display: inline-block; padding-left: 440px; white-space: nowrap; }
+    #borderleft-host::before { content: "${synthR3BorderLeft}"; display: inline-block; border-left: 440px solid transparent; white-space: nowrap; }
+    #ov-marker-li::marker { content: "${synthR3Marker} "; }
+    #sub-marker-li::marker { content: "${synthR3SubMarker} "; }
+    .harmless-marker::marker { content: "• "; }
+  </style>
+</head>
+<body>
+  <!-- 1a. PR3B2-R3-01a (Bugbot #5113072986): benign intermediate ancestor text under sensitive <section> painting into <button> -->
+  <section id="api-secret-rt2" style="padding: 12px; border: 1px solid #cbd5e1; width: 420px; margin: 16px 0;">
+    <div id="rt2-benign-mid">${synthR3Rt2Raw}<button id="rt2-btn" type="button" style="display:block; margin-top:-20px; width:160px; height:32px;">Copy</button></div>
+  </section>
+
+  <!-- 1b. PR3B2-R3-01b (Bugbot #5113072992): <section data-secret> & <section aria-label="API Secret"> ::before overlapping <button> -->
+  <section id="rt3-sec-attr" data-secret="${synthR3PseudoAttr}" style="position:relative; padding: 12px; border: 1px solid #cbd5e1; width: 420px; height: 70px; margin: 16px 0;">
+    <button id="rt3-btn-attr" type="button" style="position:absolute; left:20px; top:14px; width:260px; height:34px;">Copy Secret</button>
+  </section>
+
+  <section id="rt3-sec-aria" aria-label="API Secret" style="position:relative; padding: 12px; border: 1px solid #cbd5e1; width: 420px; height: 70px; margin: 16px 0;">
+    <button id="rt3-btn-aria" type="button" style="position:absolute; left:20px; top:14px; width:260px; height:34px;">Copy Labelled</button>
+  </section>
+
+  <!-- 3. Critical negative control: <form id="password-form"> with harmless ::before { content: "Login" } and <button id="r3-ok-btn"> -->
+  <form id="r3-pwd-form" name="password-form" aria-label="Password Form" style="padding: 12px; border: 1px solid #cbd5e1; width: 420px; margin: 16px 0;">
+    <input id="r3-form-pwd" type="password" value="${synthPwd}" />
+    <button id="r3-ok-btn" type="button">Continue</button>
+  </form>
+
+  <!-- 4. PR3B2-R3-02 (Bugbot #5113072996): ::before pushed into clip via padding-top, padding-left, and border-left -->
+  <div class="lane">
+    <div id="padtop-host" style="position:absolute; left:20px; top:0; width:10px; height:10px; overflow:visible;"></div>
+    <div id="padtop-tgt" class="target" style="position:absolute; left:20px; top:40px;">Safe PadTop Target</div>
+  </div>
+
+  <div class="lane">
+    <div id="padleft-host" style="position:absolute; left:0; top:18px; width:10px; height:20px; overflow:visible;"></div>
+    <div id="padleft-tgt" class="target" style="position:absolute; left:430px; top:10px;">Safe PadLeft Target</div>
+  </div>
+
+  <div class="lane">
+    <div id="borderleft-host" style="position:absolute; left:0; top:18px; width:10px; height:20px; overflow:visible;"></div>
+    <div id="borderleft-tgt" class="target" style="position:absolute; left:430px; top:10px;">Safe BorderLeft Target</div>
+  </div>
+
+  <!-- 5a. PR3B2-R3-G01: non-descendant overlapping li::marker secret (outside marker paints left into target clip) -->
+  <div class="lane">
+    <div id="marker-target" class="target" style="position:absolute; left:20px; top:10px;">Safe Marker Target</div>
+    <ul style="position:absolute; left:360px; top:16px; margin:0; padding:0;">
+      <li id="ov-marker-li">Adjacent Item</li>
+    </ul>
+  </div>
+
+  <!-- 5b. PR3B2-R3-G01: subtree descendant li::marker secret -->
+  <div id="sub-marker-card" class="target" style="height: 80px; padding-left: 240px; width: 520px; margin: 16px 0;">
+    <ul style="margin:0; padding:0;">
+      <li id="sub-marker-li">Subtree Marker Item</li>
+    </ul>
+  </div>
+
+  <!-- 5c. Negative controls: normal <ul><li>Safe</li></ul> and custom harmless ::marker { content: "• " } -->
+  <div id="normal-ul-card" class="target" style="height: 80px; margin: 16px 0;">
+    <ul style="margin: 0; padding-left: 24px;">
+      <li id="normal-li">Safe Normal Item</li>
+    </ul>
+  </div>
+
+  <div id="harmless-marker-card" class="target" style="height: 80px; margin: 16px 0;">
+    <ul style="margin: 0; padding-left: 24px;">
+      <li id="harmless-marker-li" class="harmless-marker">Safe Custom Marker Item</li>
+    </ul>
+  </div>
 </body>
 </html>`);
         return;
@@ -1818,6 +1916,126 @@ describe('browser_grab_element — Real Playwright E2E (NEG-G1..NEG-G4, Zero Moc
         synthPwd,
       ]) {
         expect(r2AuditBlob, `R2 regression must never leak ${secret}`).not.toContain(secret);
+      }
+    } finally {
+      unsub();
+      await engine.closeAllSessions({ purgeArtifacts: true });
+    }
+  });
+
+  it('R3 Regression (PR3B2-R3-01, PR3B2-R3-02, PR3B2-R3-G01, Bugbot #5113072986/#5113072992/#5113072996): closes inherited ancestor text, container pseudo attr/descriptor, pseudo padding/border bounds, and ::marker secrets without false positives on forms or normal lists', async () => {
+    const events = new BrowserOpsEventEmitter();
+    const capturedEvents: BrowserOpsDrawerEvent[] = [];
+    const artDir = path.join(tmpDir, 'r3-regression');
+    const engine = new BrowserOpsEngine({ artifactDir: artDir, headless: true }, events);
+    const sessionId = 'sess-r3-reg';
+    const unsub = events.onSession(sessionId, (e) => capturedEvents.push(e));
+
+    try {
+      const openRes = await engine.openUrl({ sessionId, url: `${baseUrl}/grab-r3-regression` });
+      expect(openRes.ok).toBe(true);
+
+      // 1a. PR3B2-R3-01a (Bugbot #5113072986): benign intermediate ancestor text under sensitive <section> overlapping <button>
+      const rt2Btn = await engine.grabElement({ sessionId, selector: '#rt2-btn' });
+      expect(rt2Btn.ok).toBe(true);
+      if (!rt2Btn.ok) throw new Error('rt2Btn failed');
+      expect(rt2Btn.element.redacted).toBe(true);
+      expect(rt2Btn.screenshot).toBeNull();
+      expect(rt2Btn.screenshotSuppressedReason).toBe('SENSITIVE_DESCENDANT_UNMASKABLE');
+
+      // 1b. PR3B2-R3-01b (Bugbot #5113072992): <section data-secret>::before & <section aria-label="API Secret">::before overlapping <button>
+      const rt3Attr = await engine.grabElement({ sessionId, selector: '#rt3-btn-attr' });
+      expect(rt3Attr.ok).toBe(true);
+      if (!rt3Attr.ok) throw new Error('rt3Attr failed');
+      expect(rt3Attr.element.redacted).toBe(true);
+      expect(rt3Attr.screenshot).toBeNull();
+      expect(rt3Attr.screenshotSuppressedReason).toBe('SENSITIVE_DESCENDANT_UNMASKABLE');
+
+      const rt3Aria = await engine.grabElement({ sessionId, selector: '#rt3-btn-aria' });
+      expect(rt3Aria.ok).toBe(true);
+      if (!rt3Aria.ok) throw new Error('rt3Aria failed');
+      expect(rt3Aria.element.redacted).toBe(true);
+      expect(rt3Aria.screenshot).toBeNull();
+      expect(rt3Aria.screenshotSuppressedReason).toBe('SENSITIVE_DESCENDANT_UNMASKABLE');
+
+      // 3. Critical negative control: <form name="password-form"> with harmless ::before { content: "Login" } -> <button> stays clean & captured
+      const r3OkBtn = await engine.grabElement({ sessionId, selector: '#r3-ok-btn' });
+      expect(r3OkBtn.ok).toBe(true);
+      if (!r3OkBtn.ok) throw new Error('r3OkBtn failed');
+      expect(r3OkBtn.element.isSensitive).toBe(false);
+      expect(r3OkBtn.element.redacted).toBe(false);
+      expect(r3OkBtn.element.text).toBe('Continue');
+      expect(r3OkBtn.screenshot).not.toBeNull();
+      expect(r3OkBtn.screenshotSuppressedReason).toBeNull();
+
+      // 4. PR3B2-R3-02 (Bugbot #5113072996): ::before pushed into clip by padding-top, padding-left, and border-left
+      for (const sel of ['#padtop-tgt', '#padleft-tgt', '#borderleft-tgt']) {
+        const res = await engine.grabElement({ sessionId, selector: sel });
+        expect(res.ok, `${sel} ok`).toBe(true);
+        if (!res.ok) throw new Error(`${sel} failed`);
+        expect(res.element.redacted, `${sel} redacted`).toBe(true);
+        expect(res.screenshot, `${sel} screenshot`).toBeNull();
+        expect(res.screenshotSuppressedReason, `${sel} reason`).toBe(
+          'SENSITIVE_DESCENDANT_UNMASKABLE',
+        );
+      }
+
+      // 5a & 5b. PR3B2-R3-G01: non-descendant overlapping li::marker & subtree descendant li::marker secrets
+      const ovMarker = await engine.grabElement({ sessionId, selector: '#marker-target' });
+      expect(ovMarker.ok).toBe(true);
+      if (!ovMarker.ok) throw new Error('ovMarker failed');
+      expect(ovMarker.element.redacted).toBe(true);
+      expect(ovMarker.screenshot).toBeNull();
+      expect(ovMarker.screenshotSuppressedReason).toBe('SENSITIVE_DESCENDANT_UNMASKABLE');
+
+      const subMarker = await engine.grabElement({ sessionId, selector: '#sub-marker-card' });
+      expect(subMarker.ok).toBe(true);
+      if (!subMarker.ok) throw new Error('subMarker failed');
+      expect(subMarker.element.redacted).toBe(true);
+      expect(subMarker.screenshot).toBeNull();
+      expect(subMarker.screenshotSuppressedReason).toBe('SENSITIVE_DESCENDANT_UNMASKABLE');
+
+      // 5c. Negative controls: normal <ul><li>Safe</li></ul> & harmless custom ::marker { content: "• " } must NOT be suppressed
+      const normalUl = await engine.grabElement({ sessionId, selector: '#normal-ul-card' });
+      expect(normalUl.ok).toBe(true);
+      if (!normalUl.ok) throw new Error('normalUl failed');
+      expect(normalUl.element.redacted).toBe(false);
+      expect(normalUl.screenshot).not.toBeNull();
+      expect(normalUl.screenshotSuppressedReason).toBeNull();
+
+      const harmlessMarker = await engine.grabElement({
+        sessionId,
+        selector: '#harmless-marker-card',
+      });
+      expect(harmlessMarker.ok).toBe(true);
+      if (!harmlessMarker.ok) throw new Error('harmlessMarker failed');
+      expect(harmlessMarker.element.redacted).toBe(false);
+      expect(harmlessMarker.screenshot).not.toBeNull();
+      expect(harmlessMarker.screenshotSuppressedReason).toBeNull();
+
+      const r3AuditBlob = JSON.stringify({
+        rt2Btn,
+        rt3Attr,
+        rt3Aria,
+        r3OkBtn,
+        ovMarker,
+        subMarker,
+        normalUl,
+        harmlessMarker,
+        capturedEvents,
+      });
+
+      for (const secret of [
+        synthR3Rt2Raw,
+        synthR3PseudoAttr,
+        synthR3PadTop,
+        synthR3PadLeft,
+        synthR3BorderLeft,
+        synthR3Marker,
+        synthR3SubMarker,
+        synthPwd,
+      ]) {
+        expect(r3AuditBlob, `R3 regression must never leak ${secret}`).not.toContain(secret);
       }
     } finally {
       unsub();
