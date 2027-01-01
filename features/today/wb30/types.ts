@@ -134,6 +134,8 @@ export type HomeWorkspaceProps = {
   readonly inbox: HomeResource<readonly HomeInboxItem[]>;
   readonly agenda: HomeResource<readonly HomeAgendaItem[]>;
   readonly activeTasks?: HomeResource<readonly HomeWorkItem[]>;
+  readonly activeTasksLoading?: boolean;
+  readonly activeTasksError?: string;
   readonly continuations: HomeResource<readonly HomeWorkItem[]>;
   readonly favorites: HomeResource<readonly HomeWorkItem[]>;
   readonly recent: HomeResource<readonly HomeWorkItem[]>;

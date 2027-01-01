@@ -188,6 +188,7 @@ export type UnifiedWorkbenchProps = {
   platformCapabilities?: WorkbenchPlatformCapabilities & { readonly overlayTitleBar?: boolean };
   desktopChrome?: DesktopChromeConfig;
   runtimeHealth?: WorkbenchRuntimeHealth;
+  onRetryRuntime?: () => void | Promise<void>;
   storyOverlaySlot?: (props: StoryOverlaySlotProps) => ReactNode;
   disableUrlSync?: boolean;
 };
@@ -308,6 +309,7 @@ function Tool({
   extra = '',
   size = 17,
   overlayTitleBar,
+  disabled = false,
 }: {
   title: string;
   icon: LucideIcon;
@@ -315,9 +317,10 @@ function Tool({
   extra?: string;
   size?: number;
   overlayTitleBar?: boolean;
+  disabled?: boolean;
 }) {
   return (
-    <button className={'ib ' + extra} title={title} aria-label={title} onClick={click}
+    <button className={'ib ' + extra} title={title} aria-label={title} disabled={disabled} onClick={click}
       data-tauri-drag-region={overlayTitleBar ? 'false' : undefined}>
       <Icon icon={icon} size={size} />
     </button>
@@ -332,10 +335,20 @@ function Avatar({ id }: { id: string }) {
 }
 const resolveModelDtoChannel = (dto: Pick<ModelConfigResult, 'connectionId' | 'executionChannel'>) =>
   dto.connectionId === 'conn-offline-stub' || dto.executionChannel == null ? 'offline-stub' : dto.executionChannel;
+function isNetworkFailureError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const e = err as { name?: unknown; code?: unknown; status?: unknown; httpStatus?: unknown; message?: unknown; revoked?: unknown };
+  const st = typeof e.status === 'number' ? e.status : typeof e.httpStatus === 'number' ? e.httpStatus : undefined;
+  if (e.revoked === true || (st !== undefined && st >= 400)) return false;
+  if (e.code === 'NETWORK_ERROR' || st === 0) return true;
+  if (err instanceof TypeError || e.name === 'NetworkError' || e.name === 'TimeoutError') return true;
+  return typeof e.message === 'string' && !/HTTP\s*[45]\d\d/i.test(e.message) &&
+    /network|failed to fetch|load failed|econnrefused|econnreset|err_connection|offline|socket/i.test(e.message);
+}
 
 export function UnifiedWorkbench({
   desktopChrome, platformCapabilities,
-  adapter, state, profile, readOnly: hostReadOnly, chromeVariant = 'web', storyOverlaySlot, disableUrlSync = false,
+  adapter, state, profile, readOnly: hostReadOnly, chromeVariant = 'web', runtimeHealth = 'connected', onRetryRuntime, storyOverlaySlot, disableUrlSync = false,
 }: UnifiedWorkbenchProps) {
   const isDesktop = chromeVariant === 'desktop';
   const overlayTitleBar = isDesktop && (desktopChrome?.overlayTitleBar ?? platformCapabilities?.overlayTitleBar ?? true);
@@ -345,6 +358,57 @@ export function UnifiedWorkbench({
   } as CSSProperties : undefined;
   const isDrawerOverlay = useMediaMatch(drawerOverlayQuery, subDrawerOverlay) && isDesktop;
   const hasStoryOverlay = Boolean(storyOverlaySlot);
+  const [cacheAdapter, setCacheAdapter] = useState(adapter);
+  const activeAdapterRef = useRef(adapter);
+  const adapterEpochRef = useRef(0);
+  const runtimeHealthRef = useRef<WorkbenchRuntimeHealth>(runtimeHealth);
+  runtimeHealthRef.current = runtimeHealth;
+  const networkTripSeqRef = useRef(0);
+  const runtimeRetryInFlightRef = useRef(false);
+  const retryQueuedRef = useRef(false);
+  const retryQueuedHostRetryRef = useRef(false);
+  const [wb30NetworkDisconnected, setWb30NetworkDisconnected] = useState(false);
+  const [verifiedConnected, setVerifiedConnected] = useState(() => !isDesktop || runtimeHealth === 'connected');
+  const [autoReadbackPending, setAutoReadbackPending] = useState(false);
+  const [prevRuntimeHealth, setPrevRuntimeHealth] = useState<WorkbenchRuntimeHealth>(runtimeHealth);
+  const [inFlightRunFetches, setInFlightRunFetches] = useState(0);
+  const [failedRunSync, setFailedRunSync] = useState<ReadonlySet<string>>(() => new Set());
+  const [failedDecisionSync, setFailedDecisionSync] = useState<Readonly<Record<string, string>>>({});
+  const isCurrentEpoch = (reqAdapter: HttpCockpitAdapter, reqEpoch: number) =>
+    activeAdapterRef.current === reqAdapter && adapterEpochRef.current === reqEpoch;
+  const tripNetworkDisconnect = () => {
+    if (!isDesktop) return;
+    networkTripSeqRef.current += 1;
+    setWb30NetworkDisconnected(true);
+    setVerifiedConnected(false);
+    setAutoReadbackPending(false);
+  };
+  function observeWb30<T>(res: Wb30ClientResponse<T>, reqAdapter = activeAdapterRef.current, reqEpoch = adapterEpochRef.current): Wb30ClientResponse<T> {
+    if (isDesktop && isCurrentEpoch(reqAdapter, reqEpoch) && !res.ok && (res.code === 'NETWORK_ERROR' || res.status === 0)) {
+      tripNetworkDisconnect();
+    }
+    return res;
+  }
+  async function runWb30<T>(
+    reqAdapter: HttpCockpitAdapter, reqEpoch: number, call: () => Promise<Wb30ClientResponse<T>>,
+  ): Promise<Wb30ClientResponse<T> | undefined> {
+    const reqSeq = networkTripSeqRef.current;
+    try {
+      const res = await call();
+      if (!isCurrentEpoch(reqAdapter, reqEpoch)) return undefined;
+      if (networkTripSeqRef.current === reqSeq) observeWb30(res, reqAdapter, reqEpoch);
+      return res;
+    } catch (err) {
+      if (isCurrentEpoch(reqAdapter, reqEpoch) && networkTripSeqRef.current === reqSeq && isNetworkFailureError(err)) {
+        tripNetworkDisconnect();
+      }
+      return undefined;
+    }
+  }
+  const runCurrentWb30 = <T,>(call: (a: HttpCockpitAdapter) => Promise<Wb30ClientResponse<T>>) => {
+    const a = activeAdapterRef.current, e = adapterEpochRef.current;
+    return runWb30(a, e, () => call(a));
+  };
   const [quickSwitchOpen, setQuickSwitchOpen] = useState(false);
   const [quickQuery, setQuickQuery] = useState('');
   const [quickIndex, setQuickIndex] = useState(0);
@@ -361,6 +425,12 @@ export function UnifiedWorkbench({
     binding: string;
     index: WorkspaceIndex;
     reports: Report[];
+  }>();
+  const [threadRead, setThreadRead] = useState<{
+    key: string;
+    adapter: HttpCockpitAdapter;
+    binding: string;
+    data: Awaited<ReturnType<HttpCockpitAdapter['readThread']>>;
   }>();
   const visibleWorkspace = workspaceRead?.adapter === adapter && workspaceRead.binding === accessBinding
     ? workspaceRead : undefined;
@@ -623,7 +693,9 @@ export function UnifiedWorkbench({
   const plans = agenda.notes.filter((n) => n.kind === 'plan');
   const saved = agenda.notes.filter((n) => n.kind === 'result');
   const readOnly = Boolean(hostReadOnly) || state.ip01?.state === 'readonly_pending_verification' || Boolean(state.lastRevocationReason);
-  const canEditDraft = Boolean(!readOnly && index && !failed && isAvailableBot(recipient, wb30Recipient));
+  const runtimeWriteLocked = isDesktop && (runtimeHealth === 'disconnected' || runtimeHealth === 'reconnecting' || wb30NetworkDisconnected || !verifiedConnected);
+  const writeLocked = readOnly || runtimeWriteLocked;
+  const canEditDraft = Boolean(!writeLocked && index && !failed && isAvailableBot(recipient, wb30Recipient));
   const readyToSend = isDispatchableBot(recipient, wb30Recipient) && canEditDraft;
   const currentPolicyEpoch = state.decisions[0]?.policyEpoch ?? wb30Recipient?.policyEpoch ?? 1;
   const makeWb30OperationId = (prefix: string) =>
@@ -631,9 +703,47 @@ export function UnifiedWorkbench({
   const prefetchedModelsRef = useRef<{ adapter: HttpCockpitAdapter; keys: Set<string> }>({ adapter, keys: new Set() });
   const prefetchedRunsRef = useRef<{ adapter: HttpCockpitAdapter; keys: Set<string> }>({ adapter, keys: new Set() });
   const prefetchedDecisionSourcesRef = useRef<{ adapter: HttpCockpitAdapter; keys: Set<string> }>({ adapter, keys: new Set() });
-  if (prefetchedModelsRef.current.adapter !== adapter) prefetchedModelsRef.current = { adapter, keys: new Set() };
-  if (prefetchedRunsRef.current.adapter !== adapter) prefetchedRunsRef.current = { adapter, keys: new Set() };
-  if (prefetchedDecisionSourcesRef.current.adapter !== adapter) prefetchedDecisionSourcesRef.current = { adapter, keys: new Set() };
+  const wasLockedOrUnverified = isDesktop && (prevRuntimeHealth !== 'connected' || runtimeHealth !== 'connected' || wb30NetworkDisconnected || !verifiedConnected);
+  if (prevRuntimeHealth !== runtimeHealth) {
+    setPrevRuntimeHealth(runtimeHealth);
+    if (isDesktop) {
+      if (runtimeHealth !== 'connected') {
+        networkTripSeqRef.current += 1;
+        setVerifiedConnected(false);
+        setAutoReadbackPending(false);
+      } else {
+        setVerifiedConnected(false);
+        setAutoReadbackPending(true);
+      }
+    }
+  }
+  if (cacheAdapter !== adapter) {
+    setCacheAdapter(adapter);
+    activeAdapterRef.current = adapter;
+    adapterEpochRef.current += 1;
+    networkTripSeqRef.current += 1;
+    runtimeRetryInFlightRef.current = false;
+    retryQueuedRef.current = false;
+    retryQueuedHostRetryRef.current = false;
+    prefetchedModelsRef.current = { adapter, keys: new Set() };
+    prefetchedRunsRef.current = { adapter, keys: new Set() };
+    prefetchedDecisionSourcesRef.current = { adapter, keys: new Set() };
+    latestPlanRevisionRef.current = {};
+    setWorkspaceRead(undefined); setThreadRead(undefined); setFailed(false); setThreadFailed(false);
+    setWb30Home(undefined); setWb30HomeError(false); setWb30Directory(undefined); setWb30Conversations({});
+    setWb30DecisionSources({}); setWb30Runs({}); setWb30Evidence({}); setWb30Plans({});
+    setWb30ContextKnowledge({}); setLatestRunIdByConv({}); setLatestChannelByConv({});
+    setWb30BotModels({}); setWb30BotOverviews({}); setWb30BotRoles({}); setWb30BotAccess({});
+    setWb30BotAccessAudits({}); setWb30BotUsages({}); setWb30BotKnowledge({}); setWb30BotKnowledgeAudits({});
+    setRetainedPlanDraftsByConv({}); setResultSave(undefined); setSavedResultsByKey({});
+    setPreviewResult(undefined); setResultSaveErrorAlert(''); setStagedContextRevisions({});
+    setDrafts(undefined); setThreadMsgs(undefined); setMatches([]);
+    setInFlightRunFetches(0); setFailedRunSync(new Set()); setFailedDecisionSync({});
+    setWb30NetworkDisconnected(false);
+    if (wasLockedOrUnverified) { setVerifiedConnected(false); setAutoReadbackPending(runtimeHealth === 'connected'); }
+    else { setVerifiedConnected(true); setAutoReadbackPending(false); }
+  }
+  useEffect(() => { if (runtimeWriteLocked) agenda.edit(undefined); }, [runtimeWriteLocked]);
   const activeChannelMeta = threadId ? latestChannelByConv[threadId] : undefined;
   const latestThreadRunId = threadId ? latestRunIdByConv[threadId] : undefined;
   const latestThreadRun = latestThreadRunId ? wb30Runs[latestThreadRunId] : undefined;
@@ -656,56 +766,84 @@ export function UnifiedWorkbench({
       activeChannelMeta?.modelVersion ?? latestThreadRun?.actualModelVersion ?? (isOfflineStubChannel ? 'offline-stub-v1' : undefined),
   };
   useEffect(() => {
-    if (!isDesktop || state.ip01 || !index || !target || wb30BotModels[target]) return;
+    if (!isDesktop || runtimeWriteLocked || state.ip01 || !index || !target || wb30BotModels[target]) return;
     const projectId = index.projectId;
     const key = `${projectId ?? ''}:${target}:${revision}`;
     if (prefetchedModelsRef.current.keys.has(key)) return;
+    const reqAdapter = adapter, reqEpoch = adapterEpochRef.current;
     prefetchedModelsRef.current.keys.add(key);
     let live = true, settled = false;
-    void adapter.wb30.getBotModel(target, projectId ? { kind: 'project', projectId } : undefined).then((res) => {
+    void runWb30(reqAdapter, reqEpoch, () => reqAdapter.wb30.getBotModel(target, projectId ? { kind: 'project', projectId } : undefined)).then((res) => {
       settled = true;
-      if (live) setWb30BotModels((prev) => ({ ...prev, [target]: res.ok ? { status: 'ready', value: res.data } : { status: 'error', message: res.message } }));
+      if (live && res && isCurrentEpoch(reqAdapter, reqEpoch)) {
+        setWb30BotModels((prev) => ({ ...prev, [target]: res.ok ? { status: 'ready', value: res.data } : { status: 'error', message: res.message } }));
+      }
     });
-    return () => { live = false; if (!settled) prefetchedModelsRef.current.keys.delete(key); };
-  }, [adapter, isDesktop, state.ip01, index, target, revision, wb30BotModels]);
+    return () => { live = false; if (!settled && prefetchedModelsRef.current.adapter === reqAdapter) prefetchedModelsRef.current.keys.delete(key); };
+  }, [adapter, isDesktop, runtimeWriteLocked, state.ip01, index, target, revision, wb30BotModels]);
   const trackedRunIds = Array.from(new Set([
     latestThreadRunId,
     ...(isDesktop ? [state.activeRunId ?? undefined, ...Object.values(latestRunIdByConv)] : []),
   ].filter((id): id is string => Boolean(id?.trim())))).sort();
   const trackedRunIdsSig = trackedRunIds.join('|');
   useEffect(() => {
+    if (runtimeWriteLocked) return;
     const missing = trackedRunIds.filter((id) => !wb30Runs[id] && !prefetchedRunsRef.current.keys.has(`${id}:${revision}`));
     if (missing.length === 0) return;
+    const reqAdapter = adapter, reqEpoch = adapterEpochRef.current;
     for (const id of missing) prefetchedRunsRef.current.keys.add(`${id}:${revision}`);
-    let cancelled = false;
+    let active = true;
     const appliedIds = new Set<string>();
+    const finishFlight = () => {
+      if (!active) return;
+      active = false;
+      if (isCurrentEpoch(reqAdapter, reqEpoch)) setInFlightRunFetches((n) => Math.max(0, n - 1));
+    };
+    setInFlightRunFetches((n) => n + 1);
     void Promise.all(missing.map(async (runId) => {
-      try { const res = await adapter.wb30.getRun(runId); return res.ok ? ([runId, res.data] as const) : null; }
-      catch { return null; }
+      const res = await runWb30(reqAdapter, reqEpoch, () => reqAdapter.wb30.getRun(runId));
+      return res?.ok ? ([runId, res.data] as const) : ([runId, null] as const);
     })).then((results) => {
-      if (cancelled) return;
-      const updates = results.filter((e) => e !== null);
-      for (const [runId] of updates) appliedIds.add(runId);
-      for (const id of missing) if (!appliedIds.has(id)) prefetchedRunsRef.current.keys.delete(`${id}:${revision}`);
+      if (!active || !isCurrentEpoch(reqAdapter, reqEpoch)) return;
+      finishFlight();
+      const updates: Array<readonly [string, GetRunResult]> = [], failedIds: string[] = [];
+      for (const [runId, data] of results) {
+        if (data) { updates.push([runId, data]); appliedIds.add(runId); }
+        else failedIds.push(runId);
+      }
       if (updates.length > 0) setWb30Runs((prev) => ({ ...prev, ...Object.fromEntries(updates) }));
+      if (failedIds.length > 0 || updates.length > 0) {
+        setFailedRunSync((prev) => {
+          const next = new Set(prev);
+          for (const id of failedIds) next.add(`${id}:${revision}`);
+          for (const [id] of updates) next.delete(`${id}:${revision}`);
+          return next;
+        });
+      }
     });
-    return () => { cancelled = true; for (const id of missing) if (!appliedIds.has(id)) prefetchedRunsRef.current.keys.delete(`${id}:${revision}`); };
-  }, [adapter, trackedRunIdsSig, revision]);
-  const activeRunIdsToPoll = isDesktop
+    return () => {
+      finishFlight();
+      if (prefetchedRunsRef.current.adapter === reqAdapter) {
+        for (const id of missing) if (!appliedIds.has(id)) prefetchedRunsRef.current.keys.delete(`${id}:${revision}`);
+      }
+    };
+  }, [adapter, trackedRunIdsSig, revision, runtimeWriteLocked]);
+  const activeRunIdsToPoll = isDesktop && !runtimeWriteLocked
     ? Object.values(wb30Runs).filter((r) => r.state === 'queued' || r.state === 'running' || r.state === 'waiting_input' || r.state === 'stopping').map((r) => r.runId).sort()
     : [];
   const activeRunPollSig = activeRunIdsToPoll.join('|');
   useEffect(() => {
-    if (!isDesktop || activeRunIdsToPoll.length === 0) return;
+    if (!isDesktop || runtimeWriteLocked || activeRunIdsToPoll.length === 0) return;
+    const reqAdapter = adapter, reqEpoch = adapterEpochRef.current;
     let live = true, inFlight = false;
     const timer = window.setInterval(() => {
-      if (!live || inFlight) return;
+      if (!live || inFlight || !isCurrentEpoch(reqAdapter, reqEpoch)) return;
       inFlight = true;
       void Promise.all(activeRunIdsToPoll.map(async (runId) => {
-        try { const res = await adapter.wb30.getRun(runId); return res.ok ? ([runId, res.data] as const) : null; }
-        catch { return null; }
+        const res = await runWb30(reqAdapter, reqEpoch, () => reqAdapter.wb30.getRun(runId));
+        return res?.ok ? ([runId, res.data] as const) : null;
       })).then((results) => {
-        if (!live) return;
+        if (!live || !isCurrentEpoch(reqAdapter, reqEpoch)) return;
         const updates = results.filter((e) => e !== null);
         if (updates.length === 0) return;
         setWb30Runs((prev) => {
@@ -722,46 +860,63 @@ export function UnifiedWorkbench({
       }).finally(() => { inFlight = false; });
     }, 4000);
     return () => { live = false; window.clearInterval(timer); };
-  }, [adapter, isDesktop, activeRunPollSig]);
-  const pendingDecisionPrefetchList: ReadonlyArray<{ readonly id: string; readonly key: string }> = isDesktop
+  }, [adapter, isDesktop, runtimeWriteLocked, activeRunPollSig]);
+  const pendingDecisionPrefetchList: ReadonlyArray<{ readonly id: string; readonly expectedVersion: number | undefined; readonly key: string }> = isDesktop
     ? (() => {
-        const list: Array<{ id: string; key: string }> = [], seen = new Set<string>();
+        const list: Array<{ id: string; expectedVersion: number | undefined; key: string }> = [], seen = new Set<string>();
         const homeItems = wb30Home?.decisions ?? [], homeById = new Map(homeItems.map((i) => [i.decisionId, i]));
         for (const item of homeItems) {
           if (item.deferred || (item.state !== 'pending' && item.state !== 'needs_evidence') || !item.hasVerifiedOriginalSource) continue;
           const legacy = state.decisions.find((d) => d.id === item.decisionId);
           if (legacy && legacy.state !== 'read' && legacy.state !== 'answer_pending') continue;
           seen.add(item.decisionId);
-          list.push({ id: item.decisionId, key: `${item.decisionId}:v${item.decisionVersion}:${revision}` });
+          list.push({ id: item.decisionId, expectedVersion: item.decisionVersion, key: `${item.decisionId}:v${item.decisionVersion}:${revision}` });
         }
         for (const card of state.decisions) {
           if (seen.has(card.id) || homeById.has(card.id) || (card.state !== 'read' && card.state !== 'answer_pending')) continue;
           seen.add(card.id);
-          list.push({ id: card.id, key: `${card.id}:v${card.version ?? 0}:${revision}` });
+          list.push({ id: card.id, expectedVersion: card.version, key: `${card.id}:v${card.version ?? 0}:${revision}` });
         }
         return list;
       })()
     : [];
   const pendingDecisionPrefetchSig = pendingDecisionPrefetchList.map((item) => item.key).join('|');
   useEffect(() => {
-    if (!isDesktop || pendingDecisionPrefetchList.length === 0) return;
+    if (!isDesktop || runtimeWriteLocked || pendingDecisionPrefetchList.length === 0) return;
     const toFetch = pendingDecisionPrefetchList.filter((item) => !prefetchedDecisionSourcesRef.current.keys.has(item.key));
     if (toFetch.length === 0) return;
+    const reqAdapter = adapter, reqEpoch = adapterEpochRef.current;
     for (const item of toFetch) prefetchedDecisionSourcesRef.current.keys.add(item.key);
     let cancelled = false;
     const appliedKeys = new Set<string>();
     void Promise.all(toFetch.map(async (item) => {
-      try { const res = await adapter.wb30.getDecisionSource(item.id); return res.ok ? ({ item, data: res.data } as const) : null; }
-      catch { return null; }
+      const res = await runWb30(reqAdapter, reqEpoch, () => reqAdapter.wb30.getDecisionSource(item.id));
+      return { item, data: res?.ok ? res.data : null };
     })).then((results) => {
-      if (cancelled) return;
-      const updates = results.filter((e) => e !== null);
-      for (const entry of updates) appliedKeys.add(entry.item.key);
-      for (const item of toFetch) if (!appliedKeys.has(item.key)) prefetchedDecisionSourcesRef.current.keys.delete(item.key);
+      if (cancelled || !isCurrentEpoch(reqAdapter, reqEpoch)) return;
+      const updates: Array<{ item: (typeof toFetch)[number]; data: GetDecisionSourceResult }> = [];
+      const failedItems: Array<(typeof toFetch)[number]> = [];
+      for (const entry of results) {
+        if (entry.data) { updates.push({ item: entry.item, data: entry.data }); appliedKeys.add(entry.item.key); }
+        else failedItems.push(entry.item);
+      }
       if (updates.length > 0) setWb30DecisionSources((prev) => ({ ...prev, ...Object.fromEntries(updates.map((u) => [u.item.id, u.data])) }));
+      if (updates.length > 0 || failedItems.length > 0) {
+        setFailedDecisionSync((prev) => {
+          const next = { ...prev };
+          for (const u of updates) delete next[u.item.id];
+          for (const f of failedItems) next[f.id] = f.key;
+          return next;
+        });
+      }
     });
-    return () => { cancelled = true; for (const item of toFetch) if (!appliedKeys.has(item.key)) prefetchedDecisionSourcesRef.current.keys.delete(item.key); };
-  }, [adapter, isDesktop, pendingDecisionPrefetchSig]);
+    return () => {
+      cancelled = true;
+      if (prefetchedDecisionSourcesRef.current.adapter === reqAdapter) {
+        for (const item of toFetch) if (!appliedKeys.has(item.key)) prefetchedDecisionSourcesRef.current.keys.delete(item.key);
+      }
+    };
+  }, [adapter, isDesktop, pendingDecisionPrefetchSig, runtimeWriteLocked]);
   useEffect(() => {
     if (target && bots.some((b) => b.id === target)) return;
     if (target) {
@@ -830,47 +985,97 @@ export function UnifiedWorkbench({
     }
   };
   function toggle(key: string, kind: 'stars' | 'later') {
+    if (writeLocked) return false;
     const list = kind === 'stars' ? stars : later;
     const next = list.includes(key) ? list.filter((x) => x !== key) : [...list, key];
     if (!savePref(kind, next)) return false;
     (kind === 'stars' ? setStars : setLater)(next);
     return true;
   }
+  async function verifyRuntimeConnection(invokeHostRetry: boolean): Promise<void> {
+    if (!isDesktop) return;
+    const reqAdapter = activeAdapterRef.current, reqEpoch = adapterEpochRef.current;
+    if (runtimeRetryInFlightRef.current) {
+      retryQueuedRef.current = true;
+      retryQueuedHostRetryRef.current = retryQueuedHostRetryRef.current || invokeHostRetry;
+      return;
+    }
+    runtimeRetryInFlightRef.current = true;
+    const seq = networkTripSeqRef.current;
+    try {
+      if (invokeHostRetry) await onRetryRuntime?.();
+      if (!isCurrentEpoch(reqAdapter, reqEpoch)) return;
+      const idxData = await reqAdapter.workspaceIndex();
+      if (!isCurrentEpoch(reqAdapter, reqEpoch)) return;
+      const homeRes = await reqAdapter.wb30.getHome({ day: agenda.today, tz: 'Asia/Shanghai' });
+      if (!isCurrentEpoch(reqAdapter, reqEpoch)) return;
+      observeWb30(homeRes, reqAdapter, reqEpoch);
+      if (idxData && homeRes.ok && networkTripSeqRef.current === seq && runtimeHealthRef.current === 'connected' && !retryQueuedRef.current) {
+        setWb30Home(homeRes.data);
+        setWb30HomeError(false);
+        setWb30NetworkDisconnected(false);
+        setVerifiedConnected(true);
+        setAutoReadbackPending(false);
+        reload((r) => r + 1);
+      } else if (!retryQueuedRef.current) {
+        setAutoReadbackPending(false);
+      }
+    } catch (err) {
+      if (isCurrentEpoch(reqAdapter, reqEpoch)) {
+        if (isNetworkFailureError(err)) tripNetworkDisconnect();
+        else if (!retryQueuedRef.current) setAutoReadbackPending(false);
+      }
+    } finally {
+      if (isCurrentEpoch(reqAdapter, reqEpoch)) {
+        runtimeRetryInFlightRef.current = false;
+        if (retryQueuedRef.current) {
+          const nextHostRetry = retryQueuedHostRetryRef.current;
+          retryQueuedRef.current = false;
+          retryQueuedHostRetryRef.current = false;
+          if (runtimeHealthRef.current === 'connected' || nextHostRetry) void verifyRuntimeConnection(nextHostRetry);
+        }
+      }
+    }
+  }
+  useEffect(() => {
+    if (isDesktop && autoReadbackPending && runtimeHealth === 'connected' && !verifiedConnected) {
+      void verifyRuntimeConnection(false);
+    }
+  }, [isDesktop, autoReadbackPending, runtimeHealth, verifiedConnected, adapter]);
   useEffect(() => {
     let live = true;
+    const reqAdapter = adapter, reqEpoch = adapterEpochRef.current;
+    const skipPassiveHome = isDesktop && (runtimeHealthRef.current !== 'connected' || autoReadbackPending);
     void Promise.all([
-      adapter.workspaceIndex(),
+      reqAdapter.workspaceIndex(),
       actions.listReports(),
-      revision ? adapter.hydrateWorkspace() : null,
+      revision ? reqAdapter.hydrateWorkspace() : null,
     ])
       .then(([data, result]) => {
-        if (!live) return;
-        setWorkspaceRead({ adapter, binding: accessBinding, index: data, reports: result.reports });
+        if (!live || !isCurrentEpoch(reqAdapter, reqEpoch)) return;
+        setWorkspaceRead({ adapter: reqAdapter, binding: accessBinding, index: data, reports: result.reports });
         setFailed(false);
+        if (isDesktop && runtimeHealthRef.current !== 'connected') return;
         const space: Wb30Space = { kind: 'project', projectId: data.projectId };
         void Promise.all([
-          adapter.wb30.getHome({ day: agenda.today, tz: 'Asia/Shanghai' }),
-          adapter.wb30.listBots({ space }),
-          adapter.wb30.listBotTemplates(),
+          skipPassiveHome ? Promise.resolve(undefined) : runWb30(reqAdapter, reqEpoch, () => reqAdapter.wb30.getHome({ day: agenda.today, tz: 'Asia/Shanghai' })),
+          runWb30(reqAdapter, reqEpoch, () => reqAdapter.wb30.listBots({ space })),
+          runWb30(reqAdapter, reqEpoch, () => reqAdapter.wb30.listBotTemplates()),
         ]).then(([homeRes, botsRes, tplRes]) => {
-          if (!live) return;
-          if (homeRes.ok) {
-            setWb30Home(homeRes.data);
-            setWb30HomeError(false);
-          } else {
-            setWb30HomeError(true);
+          if (!live || !isCurrentEpoch(reqAdapter, reqEpoch)) return;
+          if (homeRes) {
+            if (homeRes.ok) { setWb30Home(homeRes.data); setWb30HomeError(false); }
+            else setWb30HomeError(true);
           }
-          if (botsRes.ok && tplRes.ok) {
-            setWb30Directory({ bots: botsRes.data, templates: tplRes.data });
-          }
+          if (botsRes?.ok && tplRes?.ok) setWb30Directory({ bots: botsRes.data, templates: tplRes.data });
         });
       })
-      .catch(() => {
-        if (live) {
-          setFailed(true);
-          setWorkspaceRead(undefined);
-          show(undefined);
-        }
+      .catch((err: unknown) => {
+        if (!live || !isCurrentEpoch(reqAdapter, reqEpoch)) return;
+        setFailed(true);
+        setWorkspaceRead(undefined);
+        show(undefined);
+        if (isDesktop && isNetworkFailureError(err)) tripNetworkDisconnect();
       });
     return () => {
       live = false;
@@ -932,6 +1137,7 @@ export function UnifiedWorkbench({
   useEffect(() => {
     if (page !== 'ideas' || !index) return;
     let live = true;
+    const reqAdapter = adapter, reqEpoch = adapterEpochRef.current;
     setDrafts(undefined);
     void Promise.all(
       bots.map(async (b) =>
@@ -939,10 +1145,10 @@ export function UnifiedWorkbench({
       ),
     )
       .then((rows) => {
-        if (live) setDrafts(rows.flat());
+        if (live && isCurrentEpoch(reqAdapter, reqEpoch)) setDrafts(rows.flat());
       })
       .catch(() => {
-        if (live) {
+        if (live && isCurrentEpoch(reqAdapter, reqEpoch)) {
           setFailed(true);
           setDrafts(undefined);
         }
@@ -959,6 +1165,7 @@ export function UnifiedWorkbench({
       return;
     }
     let live = true;
+    const reqAdapter = adapter, reqEpoch = adapterEpochRef.current;
     setLooking(true);
     setMatches([]);
     setSearchError(false);
@@ -966,7 +1173,7 @@ export function UnifiedWorkbench({
       try {
         const rows: Entry[] = [];
         if (query) {
-          const hits = await adapter.searchWorkspace(query);
+          const hits = await reqAdapter.searchWorkspace(query);
           for (const hit of hits) {
             const thread = index.threads.find(
               (t) => t.conversationId === hit.conversationId && t.botId === hit.botId,
@@ -984,9 +1191,9 @@ export function UnifiedWorkbench({
           }
         } else
           for (const thread of index.threads) {
-            if (!live) return;
+            if (!live || !isCurrentEpoch(reqAdapter, reqEpoch)) return;
             if (!stars.some((k) => k.startsWith('message:' + thread.conversationId + ':'))) continue;
-            const data = await adapter.readThread(thread.botId, thread.conversationId);
+            const data = await reqAdapter.readThread(thread.botId, thread.conversationId);
             if (!matchesThread(data.sourceScope, index.projectId, thread)) continue;
             for (const message of data.messages) {
               if (!stars.includes('message:' + thread.conversationId + ':' + message.id)) continue;
@@ -1001,14 +1208,14 @@ export function UnifiedWorkbench({
               });
             }
           }
-        if (live) setMatches(rows);
+        if (live && isCurrentEpoch(reqAdapter, reqEpoch)) setMatches(rows);
       } catch {
-        if (live) {
+        if (live && isCurrentEpoch(reqAdapter, reqEpoch)) {
           setMatches([]);
           setSearchError(true);
         }
       } finally {
-        if (live) setLooking(false);
+        if (live && isCurrentEpoch(reqAdapter, reqEpoch)) setLooking(false);
       }
     }, 240);
     return () => {
@@ -1023,16 +1230,17 @@ export function UnifiedWorkbench({
   useEffect(() => {
     if (panel !== 'detail' || !selected?.thread) return;
     let live = true;
+    const reqAdapter = adapter, reqEpoch = adapterEpochRef.current;
     const { thread } = selected;
     setThreadMsgs(undefined);
-    void adapter
+    void reqAdapter
       .readThread(thread.botId, thread.conversationId)
       .then((data) => {
         if (!index || !matchesThread(data.sourceScope, index.projectId, thread)) throw Error();
-        if (live) setThreadMsgs(data.messages);
+        if (live && isCurrentEpoch(reqAdapter, reqEpoch)) setThreadMsgs(data.messages);
       })
       .catch(() => {
-        if (live) {
+        if (live && isCurrentEpoch(reqAdapter, reqEpoch)) {
           show(undefined);
           setMatches([]);
           setSearchError(true);
@@ -1160,7 +1368,8 @@ export function UnifiedWorkbench({
       title={stars.includes(key) ? '取消收藏' : '收藏'}
       extra={stars.includes(key) ? 'gold' : ''}
       icon={Star}
-      click={() => toggle(key, 'stars')}
+      disabled={writeLocked}
+      click={() => { if (!writeLocked) toggle(key, 'stars'); }}
     />
   );
   function row(e: Entry) {
@@ -1260,6 +1469,7 @@ export function UnifiedWorkbench({
     );
   }
   function follow(e?: Entry) {
+    if (writeLocked) return;
     agenda.edit({ kind: 'plan', title: e ? '跟进 · ' + e.title : '', link: { entryKey: e?.key } });
   }
   function locate(n: Note) {
@@ -1283,8 +1493,8 @@ export function UnifiedWorkbench({
         notes={items}
         today={agenda.today}
         open={locate}
-        toggle={agenda.toggle}
-        edit={agenda.edit}
+        toggle={(item) => { if (!writeLocked) agenda.toggle(item); }}
+        edit={(draft) => { if (!writeLocked) agenda.edit(draft); }}
       />
     );
   }
@@ -1297,7 +1507,7 @@ export function UnifiedWorkbench({
   function record() {
     const scope = loadedThread?.sourceScope;
     if (
-      readOnly || sourceKey !== inputKey || !loadedThread ||
+      writeLocked || sourceKey !== inputKey || !loadedThread ||
       !scope ||
       !source ||
       source.role !== 'user' ||
@@ -1364,7 +1574,7 @@ export function UnifiedWorkbench({
       <h3>找谁聊？</h3>
       <div className="flow-actions">
         <button className="flow-button" onClick={() => navigateProject(1)}>项目对话记录</button>
-        {!readOnly && index?.projectId && (
+        {!writeLocked && index?.projectId && (
           <button
             className="flow-button"
             onClick={() => startNew(undefined, true, { kind: 'project', projectId: index.projectId })}
@@ -1397,7 +1607,7 @@ export function UnifiedWorkbench({
           <>
             <div className="flow-actions">
               {tool('track', ListChecks, '业务跟进')}
-              <button className="flow-button" onClick={() => follow()}>
+              <button className="flow-button" disabled={writeLocked} onClick={() => follow()}>
                 <Plus size={14} />
                 添加跟进
               </button>
@@ -1414,7 +1624,7 @@ export function UnifiedWorkbench({
                 <button className="agenda-title" onClick={() => locate(note)} disabled={!note.link.entryKey}>
                   <b>{note.title}</b><small>本机书签</small>
                 </button>
-                {!readOnly && <button className="agenda-jump" onClick={() =>
+                {!writeLocked && <button className="agenda-jump" onClick={() =>
                   agenda.edit({ kind: 'plan', title: '跟进 · ' + note.title, link: note.link })}>
                   <CalendarDays size={14} aria-hidden /> 跟进
                 </button>}
@@ -1439,7 +1649,7 @@ export function UnifiedWorkbench({
             <button
               key={note.id}
               className="work flex full"
-              onClick={() => (note.link.flow || note.link.entryKey ? locate(note) : agenda.edit(note))}
+              onClick={() => (note.link.flow || note.link.entryKey ? locate(note) : !writeLocked && agenda.edit(note))}
             >
               <Icon icon={note.kind === 'plan' ? CalendarDays : FileCheck2} />
               <span className="min">
@@ -1516,7 +1726,7 @@ export function UnifiedWorkbench({
         {star(selected.key)}
       </div>
       <div className="flow-actions detail-actions">
-        <button className="flow-button" onClick={() => follow(selected)}>
+        <button className="flow-button" disabled={writeLocked} onClick={() => follow(selected)}>
           <CalendarDays size={15} />
           安排跟进
         </button>
@@ -1531,7 +1741,7 @@ export function UnifiedWorkbench({
         card && (
           <>
             {later.includes(selected.key) && isPending(card) && (
-              <button className="ghost" onClick={() => toggle(selected.key, 'later')}>
+              <button className="ghost" disabled={writeLocked} onClick={() => toggle(selected.key, 'later')}>
                 恢复到今日
               </button>
             )}
@@ -1546,18 +1756,19 @@ export function UnifiedWorkbench({
                     ? { targetLabel: formatSpaceDisplayName({ kind: 'project', projectId: card.targetLabel }, index?.projectId, project) }
                     : {}),
                 }}
-                readOnly={readOnly}
+                readOnly={writeLocked}
                 displayedNotice={IP01_INTERNAL_NOTICE}
-                onMarkDecisionRead={adapter.onMarkDecisionRead}
+                onMarkDecisionRead={writeLocked ? undefined : adapter.onMarkDecisionRead}
                 onInitiateDecisionConfirm={adapter.onInitiateDecisionConfirm}
-                onSubmitDecision={(payload) =>
-                  adapter.onSubmitDecision({
+                onSubmitDecision={(payload) => {
+                  if (writeLocked) return Promise.reject(new Error('当前写入已暂停。'));
+                  return adapter.onSubmitDecision({
                     ...payload,
                     displayedNotice:
                       document.querySelector('[data-testid="byos-boundary-notice-text"]')?.textContent ??
                       IP01_INTERNAL_NOTICE,
-                  })
-                }
+                  });
+                }}
                 onLookupDecision={adapter.onLookupDecision}
                 onReconcileDecisionOperation={(req) => reconcileDecisionOp(req)}
                 onRefreshDecision={() => adapter.refreshDecisions()}
@@ -1572,7 +1783,7 @@ export function UnifiedWorkbench({
         classic(
           <Ip01ReportPanel
             key={selected.key}
-            {...{ actions, readOnly, initialSelection: selected.report.reportId + ':' + selected.report.version }}
+            {...{ actions, readOnly: writeLocked, initialSelection: selected.report.reportId + ':' + selected.report.version }}
           />,
         )}
       {selected.thread && (
@@ -1630,13 +1841,17 @@ export function UnifiedWorkbench({
   };
   const access = {
     canWrite: canEditDraft,
-    reason: readOnly ? '当前工作区为只读。' : recipient && !isAvailableBot(recipient, wb30Recipient)
-      ? '当前 Bot 不可发起工作。' : '请先选择可用的 Bot 与项目。',
+    reason: runtimeWriteLocked
+      ? (runtimeHealth === 'reconnecting' || autoReadbackPending
+          ? '正在重新连接本地运行时，恢复核验前暂停发送，草稿已保留。'
+          : '本地运行时已断开，发送已暂停，草稿已保留。')
+      : readOnly ? '当前工作区为只读。' : recipient && !isAvailableBot(recipient, wb30Recipient)
+        ? '当前 Bot 不可发起工作。' : '请先选择可用的 Bot 与项目。',
   };
-  const projection = useRef({ index, scope, adapter, readOnly });
+  const projection = useRef({ index, scope, adapter, readOnly, writeLocked });
   useLayoutEffect(() => {
-    projection.current = { index, scope, adapter, readOnly };
-  }, [index, scope, adapter, readOnly]);
+    projection.current = { index, scope, adapter, readOnly, writeLocked };
+  }, [index, scope, adapter, readOnly, writeLocked]);
 
   function address(values: Record<string, string | undefined>) {
     if (disableUrlSync) return;
@@ -1653,8 +1868,8 @@ export function UnifiedWorkbench({
     const bot = id === undefined
       ? (isAvailableBot(recipient, wb30Recipient) ? recipient : bots.find((b) => isAvailableBot(b, wb30BotFor(b.id))))
       : bots.find((candidate) => candidate.id === id);
-    if (!index || readOnly || !bot || !isAvailableBot(bot, wb30BotFor(bot.id))) {
-      setNotice(readOnly ? '当前工作区为只读。' : '当前 Bot 不可发起工作。');
+    if (!index || writeLocked || !bot || !isAvailableBot(bot, wb30BotFor(bot.id))) {
+      setNotice(runtimeWriteLocked ? '本地运行时连接已断开，写入操作已暂停。' : readOnly ? '当前工作区为只读。' : '当前 Bot 不可发起工作。');
       return false;
     }
     const nextSpace: Wb30Space = initialSpace ?? { kind: 'personal' };
@@ -1816,12 +2031,6 @@ export function UnifiedWorkbench({
     return () => window.removeEventListener('popstate', onPopState);
   }, [disableUrlSync, scope, index, bots, target]);
 
-  const [threadRead, setThreadRead] = useState<{
-    key: string;
-    adapter: HttpCockpitAdapter;
-    binding: string;
-    data: Awaited<ReturnType<HttpCockpitAdapter['readThread']>>;
-  }>();
   const loadedThread = currentProject && targetThread && threadRead?.key === inputKey &&
     threadRead.adapter === adapter && threadRead.binding === accessBinding && matchesThread(threadRead.data.sourceScope, currentProject, targetThread) ? threadRead.data : undefined;
   const wb30MappedMessages: readonly Message[] = activeWb30Conversation
@@ -1843,6 +2052,7 @@ export function UnifiedWorkbench({
   useEffect(() => {
     if (!threadId || (!targetThread && !wb30Conversations[threadId])) return;
     let active = true;
+    const reqAdapter = adapter, reqEpoch = adapterEpochRef.current;
     setThreadFailed(false);
     const convId = targetThread?.conversationId ?? threadId;
     const knownConv = wb30Conversations[convId];
@@ -1858,12 +2068,12 @@ export function UnifiedWorkbench({
         : hintBotId
           ? { botId: hintBotId }
           : undefined;
-      let wb30Res = await adapter.wb30.getConversation(convId, queryHint);
-      if (!wb30Res.ok && (wb30Res.status === 403 || wb30Res.status === 404) && queryHint) {
-        wb30Res = await adapter.wb30.getConversation(convId);
+      let wb30Res = await runWb30(reqAdapter, reqEpoch, () => reqAdapter.wb30.getConversation(convId, queryHint));
+      if (wb30Res && !wb30Res.ok && (wb30Res.status === 403 || wb30Res.status === 404) && queryHint) {
+        wb30Res = await runWb30(reqAdapter, reqEpoch, () => reqAdapter.wb30.getConversation(convId));
       }
-      if (!active) return;
-      if (wb30Res.ok) {
+      if (!active || !isCurrentEpoch(reqAdapter, reqEpoch)) return;
+      if (wb30Res?.ok) {
         const conv = wb30Res.data;
         setWb30Conversations((prev) => ({
           ...prev,
@@ -1882,18 +2092,18 @@ export function UnifiedWorkbench({
         return;
       }
       if (!currentProject || !targetThread) {
-        if (active) setThreadFailed(true);
+        if (active && isCurrentEpoch(reqAdapter, reqEpoch)) setThreadFailed(true);
         return;
       }
       try {
         const legacyBotId = legacyBots.some((b) => b.id === targetThread.botId)
           ? targetThread.botId
           : legacyBots.find((b) => name(b.id) === name(targetThread.botId))?.id ?? targetThread.botId;
-        const data = await adapter.readThread(legacyBotId, targetThread.conversationId);
+        const data = await reqAdapter.readThread(legacyBotId, targetThread.conversationId);
         if (!matchesThread(data.sourceScope, currentProject, { ...targetThread, botId: legacyBotId })) throw Error();
-        if (active) setThreadRead({ key: inputKey, adapter, binding: accessBinding, data });
+        if (active && isCurrentEpoch(reqAdapter, reqEpoch)) setThreadRead({ key: inputKey, adapter: reqAdapter, binding: accessBinding, data });
       } catch {
-        if (active) {
+        if (active && isCurrentEpoch(reqAdapter, reqEpoch)) {
           setThreadRead(undefined);
           setThreadFailed(true);
         }
@@ -1912,24 +2122,25 @@ export function UnifiedWorkbench({
     );
     if (candidates.length === 0) return;
     let live = true;
+    const reqAdapter = adapter, reqEpoch = adapterEpochRef.current;
     void Promise.all(
       candidates.map(async (m) => {
         const key = `${conv.conversationId}:${m.ref.messageId}`;
-        const res = await adapter.wb30.getMessageEvidence(m.ref.messageId, {
+        const res = await runWb30(reqAdapter, reqEpoch, () => reqAdapter.wb30.getMessageEvidence(m.ref.messageId, {
           space: conv.space,
           botId: conv.botId,
           conversationId: conv.conversationId,
           revision: m.ref.revision,
-        });
+        }));
         return { key, res };
       }),
     ).then((results) => {
-      if (!live) return;
+      if (!live || !isCurrentEpoch(reqAdapter, reqEpoch)) return;
       setWb30Evidence((prev) => {
         const next = { ...prev };
         let changed = false;
         for (const { key, res } of results) {
-          if (res.ok) {
+          if (res?.ok) {
             next[key] = res.data;
             changed = true;
           }
@@ -1945,8 +2156,9 @@ export function UnifiedWorkbench({
     const convBotId = activeWb30Conversation?.botId ?? target;
     if (page !== 'chat' || !convBotId) return;
     let live = true;
-    void adapter.wb30.getBotKnowledge(convBotId).then((res) => {
-      if (live && res.ok) {
+    const reqAdapter = adapter, reqEpoch = adapterEpochRef.current;
+    void runWb30(reqAdapter, reqEpoch, () => reqAdapter.wb30.getBotKnowledge(convBotId)).then((res) => {
+      if (live && res?.ok && isCurrentEpoch(reqAdapter, reqEpoch)) {
         setWb30ContextKnowledge((prev) => ({ ...prev, [convBotId]: res.data.libraries }));
       }
     });
@@ -1980,9 +2192,10 @@ export function UnifiedWorkbench({
     const submitProjectId = submitSpace.kind === 'project' ? submitSpace.projectId : undefined;
     const formatRejectedMessage = (msg: string) =>
       msg.includes('发送失败') || msg.includes('未发送') ? msg : `发送失败：${msg}`;
+    const reqAdapter = adapter, reqEpoch = adapterEpochRef.current;
     const stillAuthorized = () => {
-      const latest = adapter.getState();
-      return !projection.current.readOnly && projection.current.adapter === adapter && projection.current.scope === scope &&
+      const latest = reqAdapter.getState();
+      return !projection.current.writeLocked && isCurrentEpoch(reqAdapter, reqEpoch) && projection.current.adapter === reqAdapter && projection.current.scope === scope &&
         projection.current.index?.projectId === projectId &&
         (!original ||
           projection.current.index?.threads.some(
@@ -2026,7 +2239,7 @@ export function UnifiedWorkbench({
       // C01: Independent new conversation B != A via Wave A1 `POST /wb30/conversations`
       if (!original) {
         attempted = true;
-        const created = await adapter.wb30.createConversation({
+        const created = await runWb30(reqAdapter, reqEpoch, () => reqAdapter.wb30.createConversation({
           operationId: request.operationId,
           space: submitSpace,
           expectedRevision: null,
@@ -2040,7 +2253,8 @@ export function UnifiedWorkbench({
             quoteRefs: [],
           },
           modelRevision,
-        });
+        }));
+        if (!created) return { status: 'rejected', operationId: request.operationId, message: '工作区已切换，操作已取消。' };
         if (!created.ok) {
           if (created.code === 'NETWORK_ERROR' || created.code === 'OPERATION_PENDING' || created.status === 0) {
             return {
@@ -2055,12 +2269,13 @@ export function UnifiedWorkbench({
             message: formatRejectedMessage(created.message),
           };
         }
-        const readback = await adapter.wb30.getConversation(created.data.conversationId, {
+        const readback = await runWb30(reqAdapter, reqEpoch, () => reqAdapter.wb30.getConversation(created.data.conversationId, {
           spaceKind: submitSpace.kind,
           ...(submitSpace.kind === 'project' ? { projectId: submitSpace.projectId } : {}),
           botId: request.destination.botId,
-        });
-        if (readback.ok) {
+        }));
+        if (!isCurrentEpoch(reqAdapter, reqEpoch)) return { status: 'rejected', operationId: request.operationId, message: '工作区已切换，操作已取消。' };
+        if (readback?.ok) {
           setWb30Conversations((prev) => ({
             ...prev,
             [readback.data.conversationId]: readback.data,
@@ -2111,7 +2326,7 @@ export function UnifiedWorkbench({
         attempted = true;
         const turnSpace = wb30Conv.space;
         const turnProjectId = turnSpace.kind === 'project' ? turnSpace.projectId : undefined;
-        const turnRes = await adapter.wb30.createTurn(original.conversationId, {
+        const turnRes = await runWb30(reqAdapter, reqEpoch, () => reqAdapter.wb30.createTurn(original.conversationId, {
           operationId: request.operationId,
           space: turnSpace,
           expectedRevision: wb30Conv.revision,
@@ -2126,7 +2341,8 @@ export function UnifiedWorkbench({
             quoteRefs: [],
           },
           modelRevision,
-        });
+        }));
+        if (!turnRes) return { status: 'rejected', operationId: request.operationId, message: '工作区已切换，操作已取消。' };
         if (!turnRes.ok) {
           if (turnRes.code === 'NETWORK_ERROR' || turnRes.code === 'OPERATION_PENDING' || turnRes.status === 0) {
             return {
@@ -2141,12 +2357,13 @@ export function UnifiedWorkbench({
             message: formatRejectedMessage(turnRes.message),
           };
         }
-        const refreshed = await adapter.wb30.getConversation(original.conversationId, {
+        const refreshed = await runWb30(reqAdapter, reqEpoch, () => reqAdapter.wb30.getConversation(original.conversationId, {
           spaceKind: turnSpace.kind,
           ...(turnSpace.kind === 'project' ? { projectId: turnSpace.projectId } : {}),
           botId: wb30Conv.botId,
-        });
-        if (refreshed.ok) {
+        }));
+        if (!isCurrentEpoch(reqAdapter, reqEpoch)) return { status: 'rejected', operationId: request.operationId, message: '工作区已切换，操作已取消。' };
+        if (refreshed?.ok) {
           setWb30Conversations((prev) => ({
             ...prev,
             [refreshed.data.conversationId]: refreshed.data,
@@ -2258,8 +2475,8 @@ export function UnifiedWorkbench({
       return;
     }
     // Support opening authorized WB30 conversations across personal or secondary projects (e.g. BuyCN)
-    void adapter.wb30
-      .getConversation(ref.conversationId, {
+    const reqAdapter = activeAdapterRef.current, reqEpoch = adapterEpochRef.current;
+    void runWb30(reqAdapter, reqEpoch, () => reqAdapter.wb30.getConversation(ref.conversationId, {
         ...(ref.space
           ? {
               spaceKind: ref.space.kind,
@@ -2269,8 +2486,9 @@ export function UnifiedWorkbench({
             ? { spaceKind: 'project', projectId: ref.projectId }
             : {}),
         botId: canonicalBotId,
-      })
+      }))
       .then((res) => {
+        if (!res || !isCurrentEpoch(reqAdapter, reqEpoch)) return;
         if (!res.ok) {
           setNotice(res.message);
           return;
@@ -2296,7 +2514,7 @@ export function UnifiedWorkbench({
   }
 
   function requestCreate(intent: BotDirectoryCreateIntent) {
-    if (readOnly || !currentProject) return;
+    if (writeLocked || !currentProject) return;
     navigateDirectory();
     setCreateRequest({ ...intent, id: crypto.randomUUID(), scope: { projectId: currentProject } });
   }
@@ -2306,7 +2524,13 @@ export function UnifiedWorkbench({
       switch (nav.kind) {
         case 'section':
           if (nav.section === 'home') navigateHome('overview');
-          if (nav.section === 'chat') targetThread ? chat(target, targetThread) : startNew();
+          if (nav.section === 'chat') {
+            if (targetThread) chat(target, targetThread);
+            else if (runtimeWriteLocked) {
+              const fb = threads.find((t) => bots.some((b) => b.id === t.botId));
+              if (fb) chat(fb.botId, fb); else navigateDirectory();
+            } else startNew();
+          }
           if (nav.section === 'projects') navigateProject();
           if (nav.section === 'search') show('search');
           break;
@@ -2334,7 +2558,7 @@ export function UnifiedWorkbench({
           break;
         case 'project': if (nav.projectId === currentProject) navigateProject(); break;
         case 'quick-record':
-          if (!readOnly && index) agenda.edit({ kind: 'plan', title: '', link: {} });
+          if (!writeLocked && index) agenda.edit({ kind: 'plan', title: '', link: {} });
           break;
         case 'settings': case 'account': show('help'); break;
       }
@@ -2355,10 +2579,14 @@ export function UnifiedWorkbench({
   const reconcileDecisionOp: NonNullable<NeedsYouDecisionCardProps['onReconcileDecisionOperation']> = async (
     req,
   ) => {
-    const res = await adapter.wb30.reconcileDecisionOperation(req.decisionId, req.operationId, {
+    const reqAdapter = activeAdapterRef.current, reqEpoch = adapterEpochRef.current;
+    const res = await runWb30(reqAdapter, reqEpoch, () => reqAdapter.wb30.reconcileDecisionOperation(req.decisionId, req.operationId, {
       expectedVersion: req.expectedVersion ?? 1,
       selectedOptionIds: req.selectedOptionIds,
-    });
+    }));
+    if (!res) {
+      return { status: 'unknown', operationId: req.operationId, decisionId: req.decisionId, keepLocked: true, reason: '工作区已切换，操作已取消。' };
+    }
     if (!res.ok) {
       if (res.code === 'ACTOR_REVOKED' || res.code === 'UNAUTHENTICATED') {
         return {
@@ -2438,11 +2666,10 @@ export function UnifiedWorkbench({
   useEffect(() => {
     if (!homeDecision) return;
     let live = true;
-    void adapter.wb30.getDecisionSource(homeDecision.id).then((res) => {
-      if (!live) return;
-      if (res.ok) {
-        setWb30DecisionSources((prev) => ({ ...prev, [homeDecision.id]: res.data }));
-      }
+    const reqAdapter = adapter, reqEpoch = adapterEpochRef.current;
+    void runWb30(reqAdapter, reqEpoch, () => reqAdapter.wb30.getDecisionSource(homeDecision.id)).then((res) => {
+      if (!live || !res?.ok || !isCurrentEpoch(reqAdapter, reqEpoch)) return;
+      setWb30DecisionSources((prev) => ({ ...prev, [homeDecision.id]: res.data }));
     });
     return () => { live = false; };
   }, [adapter, homeDecision?.id, homeDecision?.version]);
@@ -2456,7 +2683,7 @@ export function UnifiedWorkbench({
     : undefined;
   const agendaLoad = useAgendaReadStatus(agendaScope);
   const allowHomeChoice = Boolean(homeDecision?.mode === 'single' && homeDecision.version !== undefined &&
-    homeDecision.policyEpoch !== undefined && homeDecision.state === 'read' && !readOnly);
+    homeDecision.policyEpoch !== undefined && homeDecision.state === 'read' && !writeLocked);
   const confirmedOption = decisionIntent && resolveDecision(decisionIntent.decision)?.card === homeDecision
     ? decisionIntent.optionId : undefined;
   const homeDecisionCard = homeDecision && classic(<NeedsYouDecisionCard
@@ -2470,12 +2697,12 @@ export function UnifiedWorkbench({
         : {}),
       selectedOptionIds: confirmedOption ? [confirmedOption] : homeDecision.selectedOptionIds,
     }}
-    readOnly={readOnly}
+    readOnly={writeLocked}
     displayedNotice={IP01_INTERNAL_NOTICE}
-    onMarkDecisionRead={adapter.onMarkDecisionRead}
+    onMarkDecisionRead={writeLocked ? undefined : adapter.onMarkDecisionRead}
     onInitiateDecisionConfirm={adapter.onInitiateDecisionConfirm}
     onSubmitDecision={(payload) => {
-      if (readOnly) return Promise.reject(new Error('当前为只读角色。'));
+      if (writeLocked) return Promise.reject(new Error('当前写入已暂停。'));
       return adapter.onSubmitDecision({ ...payload, displayedNotice: IP01_INTERNAL_NOTICE });
     }}
     onLookupDecision={adapter.onLookupDecision}
@@ -2631,7 +2858,7 @@ export function UnifiedWorkbench({
     const note = agenda.notes.find((value) => 'note:' + value.id === ref.id);
     if (note) {
       if (note.link.entryKey || note.link.flow) locate(note);
-      else if (!readOnly) agenda.edit(note);
+      else if (!writeLocked) agenda.edit(note);
       return;
     }
     const entry = [...all, ...matches].find((value) => value.key === ref.id);
@@ -2695,6 +2922,14 @@ export function UnifiedWorkbench({
   const runtimeProjection = projectWorkbenchRuntime({
     state: { ...state, bots }, threads, wb30Home, wb30Runs, latestRunIdByConv, decisionConversationMap, resolveBotName: name,
   });
+  const hasUnresolvedRunSync = !runtimeWriteLocked && trackedRunIds.some((id) => !wb30Runs[id] && !failedRunSync.has(`${id}:${revision}`));
+  const hasRunSyncError = trackedRunIds.some((id) => !wb30Runs[id] && failedRunSync.has(`${id}:${revision}`));
+  const hasDecisionSyncError = pendingDecisionPrefetchList.some((item) =>
+    failedDecisionSync[item.id] === item.key &&
+    !verifiedDecisionOriginalSource(wb30DecisionSources[item.id], item.expectedVersion, currentProject),
+  );
+  const activeTasksLoading = isDesktop && (inFlightRunFetches > 0 || hasUnresolvedRunSync);
+  const activeTasksError = isDesktop && (hasRunSyncError || hasDecisionSyncError) ? '后台任务状态同步失败，请重试。' : undefined;
   const projectedActiveTasks: readonly HomeWorkItem[] = runtimeProjection.activeTasks.map((task) => {
     const taskSpace: Wb30Space | undefined =
       (task.runId ? wb30Runs[task.runId]?.ref.space : undefined) ??
@@ -2743,14 +2978,15 @@ export function UnifiedWorkbench({
     if (!turn || !turnEvidenceKey) return;
     if (turnPanel?.mode !== 'source' && turnPanel?.mode !== 'run') return;
     let live = true;
+    const reqAdapter = adapter, reqEpoch = adapterEpochRef.current;
     const evSpace: Wb30Space = activeWb30Conversation?.space ?? activeSpace;
-    void adapter.wb30.getMessageEvidence(turn.messageId, {
+    void runWb30(reqAdapter, reqEpoch, () => reqAdapter.wb30.getMessageEvidence(turn.messageId, {
       space: evSpace,
       botId: activeWb30Conversation?.botId ?? turn.botId,
       conversationId: turn.conversationId,
       revision: String(turn.revision),
-    }).then((res) => {
-      if (live && res.ok) {
+    })).then((res) => {
+      if (live && res?.ok && isCurrentEpoch(reqAdapter, reqEpoch)) {
         setWb30Evidence((prev) => ({ ...prev, [turnEvidenceKey]: res.data }));
       }
     });
@@ -2760,8 +2996,9 @@ export function UnifiedWorkbench({
   useEffect(() => {
     if (!turnRunId || (turnPanel?.mode !== 'run' && turnPanel?.mode !== 'source')) return;
     let live = true;
-    void adapter.wb30.getRun(turnRunId).then((res) => {
-      if (live && res.ok) {
+    const reqAdapter = adapter, reqEpoch = adapterEpochRef.current;
+    void runWb30(reqAdapter, reqEpoch, () => reqAdapter.wb30.getRun(turnRunId)).then((res) => {
+      if (live && res?.ok && isCurrentEpoch(reqAdapter, reqEpoch)) {
         setWb30Runs((prev) => ({ ...prev, [turnRunId]: res.data }));
       }
     });
@@ -2771,12 +3008,13 @@ export function UnifiedWorkbench({
   useEffect(() => {
     if (turnPanel?.mode !== 'plan' || !turnArtifactRef) return;
     let live = true;
-    void adapter.wb30.getArtifactPlan(turnArtifactRef.artifactId, turnArtifactRef.revision).then((res) => {
-      if (live && res.ok) {
+    const reqAdapter = adapter, reqEpoch = adapterEpochRef.current;
+    void runWb30(reqAdapter, reqEpoch, () => reqAdapter.wb30.getArtifactPlan(turnArtifactRef.artifactId, turnArtifactRef.revision)).then((res) => {
+      if (live && res?.ok && isCurrentEpoch(reqAdapter, reqEpoch)) {
         latestPlanRevisionRef.current[res.data.planId] = res.data.planRevision;
         setWb30Plans((prev) => ({ ...prev, [turnArtifactRef.artifactId]: res.data }));
-        void adapter.wb30.getPlan(res.data.planId).then((planRes) => {
-          if (live && planRes.ok) {
+        void runWb30(reqAdapter, reqEpoch, () => reqAdapter.wb30.getPlan(res.data.planId)).then((planRes) => {
+          if (live && planRes?.ok && isCurrentEpoch(reqAdapter, reqEpoch)) {
             latestPlanRevisionRef.current[planRes.data.planId] = planRes.data.planRevision;
           }
         });
@@ -2798,6 +3036,7 @@ export function UnifiedWorkbench({
   useEffect(() => {
     if (page !== 'profile' || !profileBotId) return;
     let live = true;
+    const reqAdapter = adapter, reqEpoch = adapterEpochRef.current;
     const activeSpace: Wb30Space | undefined = currentProject
       ? { kind: 'project', projectId: currentProject }
       : undefined;
@@ -2811,65 +3050,30 @@ export function UnifiedWorkbench({
     setWb30BotKnowledgeAudits((prev) => (prev[profileBotId] ? prev : { ...prev, [profileBotId]: { status: 'loading' } }));
 
     void Promise.all([
-      adapter.wb30.getBotOverview(profileBotId, activeSpace),
-      adapter.wb30.getBotRole(profileBotId, activeSpace),
-      adapter.wb30.getBotAccess(profileBotId, activeSpace),
-      adapter.wb30.getBotAccessAudit(profileBotId, activeSpace),
-      adapter.wb30.getBotModel(profileBotId, activeSpace),
-      adapter.wb30.getBotUsage(profileBotId, {
+      runWb30(reqAdapter, reqEpoch, () => reqAdapter.wb30.getBotOverview(profileBotId, activeSpace)),
+      runWb30(reqAdapter, reqEpoch, () => reqAdapter.wb30.getBotRole(profileBotId, activeSpace)),
+      runWb30(reqAdapter, reqEpoch, () => reqAdapter.wb30.getBotAccess(profileBotId, activeSpace)),
+      runWb30(reqAdapter, reqEpoch, () => reqAdapter.wb30.getBotAccessAudit(profileBotId, activeSpace)),
+      runWb30(reqAdapter, reqEpoch, () => reqAdapter.wb30.getBotModel(profileBotId, activeSpace)),
+      runWb30(reqAdapter, reqEpoch, () => reqAdapter.wb30.getBotUsage(profileBotId, {
         from: profileUsageWindow.from,
         to: profileUsageWindow.to,
         space: activeSpace,
-      }),
-      adapter.wb30.getBotKnowledge(profileBotId, activeSpace),
-      adapter.wb30.getBotKnowledgeAudit(profileBotId, { space: activeSpace }),
+      })),
+      runWb30(reqAdapter, reqEpoch, () => reqAdapter.wb30.getBotKnowledge(profileBotId, activeSpace)),
+      runWb30(reqAdapter, reqEpoch, () => reqAdapter.wb30.getBotKnowledgeAudit(profileBotId, { space: activeSpace })),
     ]).then(([ovRes, roleRes, accRes, accAudRes, modRes, usgRes, knRes, knAudRes]) => {
-      if (!live) return;
-      if (ovRes.ok) {
+      if (!live || !isCurrentEpoch(reqAdapter, reqEpoch)) return;
+      if (ovRes?.ok) {
         setWb30BotOverviews((prev) => ({ ...prev, [profileBotId]: ovRes.data }));
       }
-      setWb30BotRoles((prev) => ({
-        ...prev,
-        [profileBotId]: roleRes.ok
-          ? { status: 'ready', value: roleRes.data }
-          : { status: 'error', message: roleRes.message },
-      }));
-      setWb30BotAccess((prev) => ({
-        ...prev,
-        [profileBotId]: accRes.ok
-          ? { status: 'ready', value: accRes.data }
-          : { status: 'error', message: accRes.message },
-      }));
-      setWb30BotAccessAudits((prev) => ({
-        ...prev,
-        [profileBotId]: accAudRes.ok
-          ? { status: 'ready', value: accAudRes.data }
-          : { status: 'error', message: accAudRes.message },
-      }));
-      setWb30BotModels((prev) => ({
-        ...prev,
-        [profileBotId]: modRes.ok
-          ? { status: 'ready', value: modRes.data }
-          : { status: 'error', message: modRes.message },
-      }));
-      setWb30BotUsages((prev) => ({
-        ...prev,
-        [profileBotId]: usgRes.ok
-          ? { status: 'ready', value: usgRes.data }
-          : { status: 'error', message: usgRes.message },
-      }));
-      setWb30BotKnowledge((prev) => ({
-        ...prev,
-        [profileBotId]: knRes.ok
-          ? { status: 'ready', value: knRes.data }
-          : { status: 'error', message: knRes.message },
-      }));
-      setWb30BotKnowledgeAudits((prev) => ({
-        ...prev,
-        [profileBotId]: knAudRes.ok
-          ? { status: 'ready', value: knAudRes.data }
-          : { status: 'error', message: knAudRes.message },
-      }));
+      if (roleRes) setWb30BotRoles((prev) => ({ ...prev, [profileBotId]: roleRes.ok ? { status: 'ready', value: roleRes.data } : { status: 'error', message: roleRes.message } }));
+      if (accRes) setWb30BotAccess((prev) => ({ ...prev, [profileBotId]: accRes.ok ? { status: 'ready', value: accRes.data } : { status: 'error', message: accRes.message } }));
+      if (accAudRes) setWb30BotAccessAudits((prev) => ({ ...prev, [profileBotId]: accAudRes.ok ? { status: 'ready', value: accAudRes.data } : { status: 'error', message: accAudRes.message } }));
+      if (modRes) setWb30BotModels((prev) => ({ ...prev, [profileBotId]: modRes.ok ? { status: 'ready', value: modRes.data } : { status: 'error', message: modRes.message } }));
+      if (usgRes) setWb30BotUsages((prev) => ({ ...prev, [profileBotId]: usgRes.ok ? { status: 'ready', value: usgRes.data } : { status: 'error', message: usgRes.message } }));
+      if (knRes) setWb30BotKnowledge((prev) => ({ ...prev, [profileBotId]: knRes.ok ? { status: 'ready', value: knRes.data } : { status: 'error', message: knRes.message } }));
+      if (knAudRes) setWb30BotKnowledgeAudits((prev) => ({ ...prev, [profileBotId]: knAudRes.ok ? { status: 'ready', value: knAudRes.data } : { status: 'error', message: knAudRes.message } }));
     });
     return () => { live = false; };
   }, [adapter, page, profileBotId, currentProject, revision, profileReloadVersion, agenda.today]);
@@ -2895,7 +3099,7 @@ export function UnifiedWorkbench({
       actualModelVersion: runDto.actualModelVersion,
     });
     const canStop =
-      !readOnly &&
+      !writeLocked &&
       (runDto.state === 'running' ||
         runDto.state === 'waiting_input' ||
         runDto.state === 'stop_failed');
@@ -2931,7 +3135,7 @@ export function UnifiedWorkbench({
             }
           : { state: runDto.usage.state, reason: runDto.usage.reason },
       canStop,
-      stopUnavailableReason: canStop ? undefined : readOnly ? '当前角色只读' : '当前运行已进入终态或正在停止。',
+      stopUnavailableReason: canStop ? undefined : writeLocked ? (runtimeWriteLocked ? '本地运行时连接已断开，写入操作已暂停。' : '当前角色只读') : '当前运行已进入终态或正在停止。',
       continuityNote: '停止需以服务端持久化回执为准；离开页面后可重新查询该运行状态。',
     };
   }
@@ -3077,8 +3281,9 @@ export function UnifiedWorkbench({
     mode: 'context',
     conversation: contextScope,
     onApplyContext:
-      !readOnly && threadId
+      !writeLocked && threadId
         ? async (req) => {
+            const reqAdapter = activeAdapterRef.current, reqEpoch = adapterEpochRef.current;
             const messageIds = req.selections
               .filter((s): s is Extract<typeof s, { kind: 'conversation' }> => s.kind === 'conversation')
               .flatMap((s) => s.messageIds);
@@ -3102,7 +3307,7 @@ export function UnifiedWorkbench({
                   scope: matchedLib?.scope ?? activeSpace,
                 };
               });
-            const res = await adapter.wb30.stageContext({
+            const res = await runWb30(reqAdapter, reqEpoch, () => reqAdapter.wb30.stageContext({
               operationId: makeWb30OperationId('ctx'),
               space: activeSpace,
               expectedRevision: null,
@@ -3113,7 +3318,8 @@ export function UnifiedWorkbench({
               selections,
               knowledgeRefs,
               noTransfer: contextNoTransfer || Boolean(req.noTransfer),
-            });
+            }));
+            if (!res) return { ok: false, reason: '工作区已切换，操作已取消。' };
             if (!res.ok) {
               return { ok: false, reason: res.message };
             }
@@ -3147,9 +3353,9 @@ export function UnifiedWorkbench({
         identity: { botName: chatBot.label, spaceLabel: activeSpaceLabel },
         items: contextItems,
         initiallySelectedIds: contextInitialSelectedIds,
-        applyCapability: !readOnly && threadId
+        applyCapability: !writeLocked && threadId
           ? { state: 'connected' }
-          : { state: 'unavailable', reason: readOnly ? '当前角色只读。' : '请先打开具体对话后再应用上下文选区。' },
+          : { state: 'unavailable', reason: writeLocked ? '当前写入已暂停。' : '请先打开具体对话后再应用上下文选区。' },
         attachmentCapability: contextNoTransfer
           ? {
               state: 'unavailable',
@@ -3164,16 +3370,17 @@ export function UnifiedWorkbench({
     ...turnControls,
     mode: 'plan',
     turn,
-    onRetainDrafts: !readOnly
+    onRetainDrafts: !writeLocked
       ? (retained) => {
+          const reqAdapter = activeAdapterRef.current, reqEpoch = adapterEpochRef.current;
           if (threadId) {
             setRetainedPlanDraftsByConv((prev) => ({
               ...prev,
               [threadId]: retained.tasks,
             }));
           }
-          void adapter.wb30.getPlan(retained.planId).then((planRes) => {
-            if (planRes.ok) {
+          void runWb30(reqAdapter, reqEpoch, () => reqAdapter.wb30.getPlan(retained.planId)).then((planRes) => {
+            if (planRes?.ok && isCurrentEpoch(reqAdapter, reqEpoch)) {
               latestPlanRevisionRef.current[planRes.data.planId] = planRes.data.planRevision;
               if (threadId) {
                 setRetainedPlanDraftsByConv((prev) => ({
@@ -3193,11 +3400,12 @@ export function UnifiedWorkbench({
         }
       : undefined,
     onSubmitTasks:
-      !readOnly && wb30PlanRecord
+      !writeLocked && wb30PlanRecord
         ? async (req): Promise<readonly TaskOutcome[]> => {
+            const reqAdapter = activeAdapterRef.current, reqEpoch = adapterEpochRef.current;
             const currentPlanRev =
               latestPlanRevisionRef.current[wb30PlanRecord.planId] ?? wb30PlanRecord.planRevision;
-            const res = await adapter.wb30.createPlanTasks(wb30PlanRecord.planId, {
+            const res = await runWb30(reqAdapter, reqEpoch, () => reqAdapter.wb30.createPlanTasks(wb30PlanRecord.planId, {
               operationId: makeWb30OperationId('plan'),
               space: wb30PlanRecord.sourceRef.space,
               expectedRevision: currentPlanRev,
@@ -3215,7 +3423,8 @@ export function UnifiedWorkbench({
                 idempotencyKey: t.idempotencyKey,
               })),
               carryIds: req.carryIds,
-            });
+            }));
+            if (!res) return req.tasks.map((t) => ({ taskId: t.id, state: 'failed' as const, reason: '工作区已切换，操作已取消。' }));
             if (!res.ok) {
               return req.tasks.map((t) => ({
                 taskId: t.id,
@@ -3267,8 +3476,8 @@ export function UnifiedWorkbench({
               scope: t.scope,
             })),
             carry: [],
-            capability: readOnly
-              ? { state: 'unavailable', reason: '当前角色只读。' }
+            capability: writeLocked
+              ? { state: 'unavailable', reason: '当前写入已暂停。' }
               : { state: 'connected' },
           },
         }
@@ -3305,12 +3514,14 @@ export function UnifiedWorkbench({
         }
       : undefined,
     onLocateEvidence: async (req) => {
-      const sel = await adapter.wb30.getAttachmentSelection(req.target.attachmentId, {
+      const reqAdapter = activeAdapterRef.current, reqEpoch = adapterEpochRef.current;
+      const sel = await runWb30(reqAdapter, reqEpoch, () => reqAdapter.wb30.getAttachmentSelection(req.target.attachmentId, {
         fileRevision: String(req.target.revision),
         sheet: req.target.sheetId,
         range: req.target.range,
         space: activeSpace,
-      });
+      }));
+      if (!sel || !isCurrentEpoch(reqAdapter, reqEpoch)) return;
       if (!sel.ok) {
         setNotice(sel.message);
       } else if (!sel.data.available) {
@@ -3333,28 +3544,29 @@ export function UnifiedWorkbench({
           }
         : { state: 'empty', reason: '暂无该轮可核实的运行历史、停止回执和用量。' },
     onRefreshRun: async (runRef) => {
-      const res = await adapter.wb30.getRun(runRef.runId);
-      if (res.ok) {
+      const reqAdapter = activeAdapterRef.current, reqEpoch = adapterEpochRef.current;
+      const res = await runWb30(reqAdapter, reqEpoch, () => reqAdapter.wb30.getRun(runRef.runId));
+      if (res?.ok && isCurrentEpoch(reqAdapter, reqEpoch)) {
         setWb30Runs((prev) => ({ ...prev, [runRef.runId]: res.data }));
       }
     },
     onRequestStop:
-      !readOnly
+      !writeLocked
         ? async (runRef) => {
+            const reqAdapter = activeAdapterRef.current, reqEpoch = adapterEpochRef.current;
             const latestRun = wb30Runs[runRef.runId];
-            const res = await adapter.wb30.stopRun(runRef.runId, {
+            const res = await runWb30(reqAdapter, reqEpoch, () => reqAdapter.wb30.stopRun(runRef.runId, {
               operationId: makeWb30OperationId('stop'),
               space: activeSpace,
               expectedRevision: latestRun?.revision ?? null,
               expectedPolicyEpoch: currentPolicyEpoch,
               runId: runRef.runId,
               reason: 'operator_requested_stop',
-            });
-            if (!res.ok) {
-              return { state: 'rejected', reason: res.message };
-            }
-            const refreshed = await adapter.wb30.getRun(runRef.runId);
-            if (refreshed.ok) {
+            }));
+            if (!res) return { state: 'rejected', reason: '工作区已切换，操作已取消。' };
+            if (!res.ok) return { state: 'rejected', reason: res.message };
+            const refreshed = await runWb30(reqAdapter, reqEpoch, () => reqAdapter.wb30.getRun(runRef.runId));
+            if (refreshed?.ok && isCurrentEpoch(reqAdapter, reqEpoch)) {
               setWb30Runs((prev) => ({ ...prev, [runRef.runId]: refreshed.data }));
             }
             return { state: 'accepted', runId: runRef.runId };
@@ -3541,8 +3753,9 @@ export function UnifiedWorkbench({
     if (!index || !target || wb30BotOverviews[target]) return;
     if (panel !== 'space' && !(page === 'chat' && !threadId)) return;
     let live = true;
-    void adapter.wb30.getBotOverview(target).then((res) => {
-      if (!live || !res.ok) return;
+    const reqAdapter = adapter, reqEpoch = adapterEpochRef.current;
+    void runWb30(reqAdapter, reqEpoch, () => reqAdapter.wb30.getBotOverview(target)).then((res) => {
+      if (!live || !res?.ok || !isCurrentEpoch(reqAdapter, reqEpoch)) return;
       setWb30BotOverviews((prev) => ({ ...prev, [target]: res.data }));
     });
     return () => {
@@ -3871,7 +4084,7 @@ export function UnifiedWorkbench({
             <p>
               当前对话属于「<strong>{activeSpaceLabel}</strong>」。已有对话所属空间固定，不会跨空间混入记录。
             </p>
-            {!readOnly && (
+            {!writeLocked && (
               <>
                 <p className="tone">如需在其他空间发起新对话，可选择目标空间新建：</p>
                 {availableNewChatSpaces
@@ -3960,7 +4173,7 @@ export function UnifiedWorkbench({
       {tool('turn', Activity, '执行核对')}
       {tool('plan', ListChecks, '拆分演练')}
       {scopedMessages.filter((item) => item.role === 'user' && !item.id.startsWith('client_')).map((item) =>
-        <button className="flow-button" key={item.id} disabled={readOnly} onClick={() => {
+        <button className="flow-button" key={item.id} disabled={writeLocked} onClick={() => {
           const entry = work.find((e) => e.botId === target && e.thread?.conversationId === threadId &&
             [e.work?.originalMessageId, e.work?.currentMessageId].includes(item.id));
           if (entry) open(entry, item.id);
@@ -3970,7 +4183,7 @@ export function UnifiedWorkbench({
     </div>,
     bookmark: source && <form className="work-form" onSubmit={(event) => {
       event.preventDefault();
-      if (readOnly || sourceKey !== inputKey || !targetThread || !bookmarkTitle.trim() || !scopedMessages.some((m) => m.id === source.id)) return;
+      if (writeLocked || sourceKey !== inputKey || !targetThread || !bookmarkTitle.trim() || !scopedMessages.some((m) => m.id === source.id)) return;
       if (saveLocalBookmark(agendaScope, bookmarkTitle.trim(), agenda.today, messageLink(source))) {
         setNotice('已保存个人成果书签，仅存于此浏览器。');
         closePanel();
@@ -3978,7 +4191,7 @@ export function UnifiedWorkbench({
     }}>
       <p>个人成果书签仅存于此浏览器，可从项目成果或首页收藏返回原话。</p>
       <label>书签标题<input value={bookmarkTitle} maxLength={180} onChange={(event) => setBookmarkTitle(event.target.value)} /></label>
-      <button className="action" disabled={!bookmarkTitle.trim()}>保存个人书签</button>
+      <button className="action" disabled={writeLocked || !bookmarkTitle.trim()}>保存个人书签</button>
     </form>,
     resultPreview: previewResult && (
       <div className="work-form">
@@ -4005,7 +4218,7 @@ export function UnifiedWorkbench({
           <input required maxLength={100} value={workTitle} onChange={(e) => rename(e.target.value)} />
         </label>
         <p>保存原话和当前版本，稍后可在项目中跟进。此操作不会派发任务。</p>
-        <button className="action" disabled={readOnly || sourceKey !== inputKey || !loadedThread || busy || !workTitle.trim()}>
+        <button className="action" disabled={writeLocked || sourceKey !== inputKey || !loadedThread || busy || !workTitle.trim()}>
           加入项目
         </button>
       </form>
@@ -4021,7 +4234,7 @@ export function UnifiedWorkbench({
       <>
         <div className="flow-actions">
           <button className="flow-button" onClick={() => navigateDirectory()}>查看全部 Bot</button>
-          <button className="flow-button" disabled={readOnly} onClick={() => requestCreate({ mode: 'description' })}>新建 Bot</button>
+          <button className="flow-button" disabled={writeLocked} onClick={() => requestCreate({ mode: 'description' })}>新建 Bot</button>
         </div>
         {bots.filter((b) => isAvailableBot(b, wb30BotFor(b.id))).map((b) => (
           <button
@@ -4057,7 +4270,7 @@ export function UnifiedWorkbench({
     ),
     actions: (
       <>
-        <button className="slink flex" disabled={!typed.trim() || busy} onClick={save}>
+        <button className="slink flex" disabled={writeLocked || !typed.trim() || busy} onClick={save}>
           <Icon icon={FilePenLine} />
           仅存草稿
         </button>
@@ -4081,7 +4294,7 @@ export function UnifiedWorkbench({
         </button>
       </>
     ),
-    reports: classic(<Ip01ReportPanel actions={actions} readOnly={readOnly} />),
+    reports: classic(<Ip01ReportPanel actions={actions} readOnly={writeLocked} />),
     advanced: classic(
       <Ip01PreviewPanel
         key={target}
@@ -4089,7 +4302,7 @@ export function UnifiedWorkbench({
         botId={target}
         messages={scopedMessages}
         scope={loadedThread?.sourceScope ?? null}
-        readOnly={readOnly}
+        readOnly={writeLocked}
         displayedNotice={() =>
           document.querySelector('[data-testid="byos-boundary-notice-text"]')?.textContent ?? IP01_INTERNAL_NOTICE
         }
@@ -4106,7 +4319,7 @@ export function UnifiedWorkbench({
           aria-label="草稿正文"
         />
         <button
-          disabled={readOnly || busy || !draftText.trim()}
+          disabled={writeLocked || busy || !draftText.trim()}
           className="action"
           onClick={() =>
             void guarded(async () => {
@@ -4156,12 +4369,13 @@ export function UnifiedWorkbench({
 
   async function refreshWb30Directory(): Promise<void> {
     if (!currentProject) return;
+    const reqAdapter = activeAdapterRef.current, reqEpoch = adapterEpochRef.current;
     const space: Wb30Space = { kind: 'project', projectId: currentProject };
     const [botsRes, tplRes] = await Promise.all([
-      adapter.wb30.listBots({ space }),
-      adapter.wb30.listBotTemplates(),
+      runWb30(reqAdapter, reqEpoch, () => reqAdapter.wb30.listBots({ space })),
+      runWb30(reqAdapter, reqEpoch, () => reqAdapter.wb30.listBotTemplates()),
     ]);
-    if (botsRes.ok && tplRes.ok) {
+    if (botsRes?.ok && tplRes?.ok && isCurrentEpoch(reqAdapter, reqEpoch)) {
       setWb30Directory({ bots: botsRes.data, templates: tplRes.data });
     }
   }
@@ -4192,7 +4406,9 @@ export function UnifiedWorkbench({
         setNotice('正在重读原会话。未核实的发送仍保持锁定。');
         return;
       }
-      void adapter.wb30.getOperation(ctx.operationId).then(async (res) => {
+      const reqAdapter = activeAdapterRef.current, reqEpoch = adapterEpochRef.current;
+      void runWb30(reqAdapter, reqEpoch, () => reqAdapter.wb30.getOperation(ctx.operationId)).then(async (res) => {
+        if (!res || !isCurrentEpoch(reqAdapter, reqEpoch)) return;
         if (!res.ok) {
           setNotice('未能核实该请求状态，草稿仍保持锁定。');
           return;
@@ -4206,12 +4422,12 @@ export function UnifiedWorkbench({
             revision: op.revision,
           });
           if (op.resourceId.startsWith('conv_')) {
-            const conv = await adapter.wb30.getConversation(op.resourceId, {
+            const conv = await runWb30(reqAdapter, reqEpoch, () => reqAdapter.wb30.getConversation(op.resourceId, {
               spaceKind: dest.space.kind,
               ...(dest.space.kind === 'project' ? { projectId: dest.space.projectId } : {}),
               botId: dest.botId,
-            });
-            if (conv.ok) {
+            }));
+            if (conv?.ok && isCurrentEpoch(reqAdapter, reqEpoch)) {
               setWb30Conversations((prev) => ({
                 ...prev,
                 [conv.data.conversationId]: conv.data,
@@ -4292,7 +4508,7 @@ export function UnifiedWorkbench({
         overlayTitleBar={overlayTitleBar}
         activeSection={activeSection} selection={navSelection} theme={appearance}
         collapsed={!expanded} onCollapsedChange={(value) => expand(!value)}
-        onNavigate={navTarget} onRetry={() => reload((value) => value + 1)}
+        onNavigate={navTarget} onRetry={() => { if (runtimeWriteLocked) void verifyRuntimeConnection(true); else reload((value) => value + 1); }}
         home={{
           inbox: wb30HomeError
             ? { status: 'error', message: '无法读取未读数' }
@@ -4321,7 +4537,7 @@ export function UnifiedWorkbench({
                 return lc !== 'paused' && lc !== 'deactivated';
               })
               .map((b) => {
-                const botState = evaluateScopeBotState(b, wb30BotFor(b.id), readOnly);
+                const botState = evaluateScopeBotState(b, wb30BotFor(b.id), writeLocked);
                 return {
                   id: b.id, label: name(b.id), description: role(b.id), icon: botAppearance(b.id).nav,
                   unavailable: botState.capabilities.canStart
@@ -4355,8 +4571,10 @@ export function UnifiedWorkbench({
         } }}
         unavailable={{
           apps: isDesktop ? '暂无应用目录。' : '部分接入 · 暂无应用目录。',
-          ...(readOnly ? { 'create-bot': '当前角色只读', 'quick-record': '当前角色只读',
-            'new-chat': '当前角色只读', bot: '当前角色只读' } : {}),
+          ...(writeLocked ? { 'create-bot': runtimeWriteLocked ? '运行时连接已断开' : '当前角色只读',
+            'quick-record': runtimeWriteLocked ? '运行时连接已断开' : '当前角色只读',
+            'new-chat': runtimeWriteLocked ? '运行时连接已断开' : '当前角色只读',
+            bot: runtimeWriteLocked ? '运行时连接已断开' : '当前角色只读' } : {}),
         }}
         notices={isDesktop ? undefined : {
           chat: '部分接入 · 当前项目；置顶与其他空间待接入。',
@@ -4372,6 +4590,29 @@ export function UnifiedWorkbench({
       />
       {/* A closing drawer may still try to restore focus on the next frame. */}
       <main className="wb30-main" aria-label={pages[page]} inert={isDesktop && quickSwitchOpen}>
+        {runtimeWriteLocked && (() => {
+          const isReconnecting = runtimeHealth === 'reconnecting' || autoReadbackPending;
+          const bannerStyle = dark
+            ? { background: '#3b2314', color: '#fde68a', borderBottom: '1px solid #b45309' }
+            : { background: '#fff3cd', color: '#663c00', borderBottom: '1px solid #d97706' };
+          const btnStyle = dark
+            ? { background: '#fef3c7', color: '#291507', border: '1px solid #fde68a' }
+            : { background: '#7c2d12', color: '#ffffff', border: '1px solid #7c2d12' };
+          return (
+            <div
+              role="alert"
+              data-testid="runtime-health-banner"
+              data-runtime-health={isReconnecting ? 'reconnecting' : 'disconnected'}
+              style={{ ...bannerStyle, flex: '0 0 auto', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px', padding: '8px 16px', fontSize: '13px', lineHeight: 1.4 }}
+            >
+              <span>{isReconnecting ? '正在重新连接本地运行时，恢复核验前写入保持锁定。' : '本地运行时连接已断开，写入操作已暂停，未发送草稿已保留。'}</span>
+              <button type="button" onClick={() => void verifyRuntimeConnection(true)}
+                style={{ ...btnStyle, flex: '0 0 auto', borderRadius: '6px', padding: '4px 12px', fontSize: '12px', fontWeight: 600, cursor: 'pointer' }}>
+                重试连接
+              </button>
+            </div>
+          );
+        })()}
         <div className="wb30-content">
           <div className="wb30-left" inert={Boolean(turnProps || panel) && narrowPanel}>
             <div className="wb30-primary">
@@ -4398,6 +4639,8 @@ export function UnifiedWorkbench({
                         ? { status: 'loading' }
                         : { status: 'ready', data: homeAgenda }}
                   activeTasks={isDesktop ? homeProjection(projectedActiveTasks) : undefined}
+                  activeTasksLoading={isDesktop ? activeTasksLoading : undefined}
+                  activeTasksError={isDesktop ? activeTasksError : undefined}
                   continuations={homeProjection(homeWork)} recent={homeProjection(homeWork)}
                   favorites={homeProjection([...homeWork.filter((entry) => stars.includes(entry.id)),
                     ...matches.filter((entry) => stars.includes(entry.key)).map((entry) => ({
@@ -4427,42 +4670,44 @@ export function UnifiedWorkbench({
                     if (latest !== homeDecision || !latest?.options.some((option) => option.id === optionId)) throw Error();
                     setDecisionIntent({ decision, optionId });
                   } : undefined}
-                  onSetDeferred={readOnly ? undefined : async (ref, deferred) => {
+                  onSetDeferred={writeLocked ? undefined : async (ref, deferred) => {
+                    const reqAdapter = activeAdapterRef.current, reqEpoch = adapterEpochRef.current;
                     const entry = resolveDecision(ref);
                     if (!entry || entry.card?.state !== 'read') throw Error();
                     const wb30Dec = wb30HomeDecisionMap.get(ref.id);
                     if (wb30Dec) {
-                      const res = await adapter.wb30.setDecisionDeferral(ref.id, {
+                      const res = await runWb30(reqAdapter, reqEpoch, () => reqAdapter.wb30.setDecisionDeferral(ref.id, {
                         operationId: makeWb30OperationId('defer'),
                         space: wb30Dec.space,
                         expectedRevision: wb30Dec.revision,
                         expectedPolicyEpoch: wb30Dec.policyEpoch,
                         decisionId: ref.id,
                         deferred,
-                      });
-                      if (!res.ok) throw new Error(res.message);
-                      const refreshed = await adapter.wb30.getHome({ day: agenda.today, tz: 'Asia/Shanghai' });
-                      if (refreshed.ok) setWb30Home(refreshed.data);
+                      }));
+                      if (!res || !res.ok) throw new Error(res?.message ?? '工作区已切换');
+                      const refreshed = await runWb30(reqAdapter, reqEpoch, () => reqAdapter.wb30.getHome({ day: agenda.today, tz: 'Asia/Shanghai' }));
+                      if (refreshed?.ok && isCurrentEpoch(reqAdapter, reqEpoch)) setWb30Home(refreshed.data);
                       return;
                     }
                     if (later.includes(entry.key) !== deferred && !toggle(entry.key, 'later')) throw Error();
                   }}
-                  onSetTaskDone={readOnly || (agendaLoad !== 'ready' && !wb30Home) ? undefined : async (ref, done) => {
+                  onSetTaskDone={writeLocked || (agendaLoad !== 'ready' && !wb30Home) ? undefined : async (ref, done) => {
+                    const reqAdapter = activeAdapterRef.current, reqEpoch = adapterEpochRef.current;
                     if (ref.id.startsWith('wb30task:')) {
                       const taskId = ref.id.slice('wb30task:'.length);
                       const task = wb30Home?.tasks.find((item) => item.taskId === taskId);
                       if (!task) throw Error();
-                      const res = await adapter.wb30.setTaskCompletion(taskId, {
+                      const res = await runWb30(reqAdapter, reqEpoch, () => reqAdapter.wb30.setTaskCompletion(taskId, {
                         operationId: makeWb30OperationId('task'),
                         space: task.space,
                         expectedRevision: task.revision,
                         expectedPolicyEpoch: currentPolicyEpoch,
                         taskId,
                         done,
-                      });
-                      if (!res.ok) throw new Error(res.message);
-                      const refreshed = await adapter.wb30.getHome({ day: agenda.today, tz: 'Asia/Shanghai' });
-                      if (refreshed.ok) setWb30Home(refreshed.data);
+                      }));
+                      if (!res || !res.ok) throw new Error(res?.message ?? '工作区已切换');
+                      const refreshed = await runWb30(reqAdapter, reqEpoch, () => reqAdapter.wb30.getHome({ day: agenda.today, tz: 'Asia/Shanghai' }));
+                      if (refreshed?.ok && isCurrentEpoch(reqAdapter, reqEpoch)) setWb30Home(refreshed.data);
                       return;
                     }
                     const note = plans.find((item) => 'note:' + item.id === ref.id);
@@ -4474,7 +4719,7 @@ export function UnifiedWorkbench({
                     }
                   }}
                   onClosePanel={closePanel} onTogglePanelExpanded={() => setHomeExpanded(!homeExpanded)}
-                  onRetry={() => reload((value) => value + 1)}
+                  onRetry={() => { if (runtimeWriteLocked) void verifyRuntimeConnection(true); else reload((value) => value + 1); }}
                 />
               ) : page === 'chat' ? (
                 <>
@@ -4540,7 +4785,7 @@ export function UnifiedWorkbench({
                         if ('source' in item) openTurn(item.kind === 'turn' ? 'run' : 'source', item.source, trigger);
                       }}
                       onBeginSaveResult={(ref: ChatResultRef) => {
-                        if (readOnly) return;
+                        if (writeLocked) return;
                         setResultSaveErrorAlert('');
                         const projectChoices = [
                           ...(currentProject ? [{ id: currentProject, label: project }] : []),
@@ -4573,7 +4818,8 @@ export function UnifiedWorkbench({
                         setResultSaveErrorAlert('');
                       }}
                       onConfirmSaveResult={(req) => {
-                        if (!activeWb30Conversation || readOnly) return;
+                        if (!activeWb30Conversation || writeLocked) return;
+                        const reqAdapter = activeAdapterRef.current, reqEpoch = adapterEpochRef.current;
                         const wb30Msg = activeWb30Conversation.messages.find(
                           (m) => m.ref.messageId === req.result.source.messageId,
                         );
@@ -4583,7 +4829,7 @@ export function UnifiedWorkbench({
                         if (!wb30Msg) return;
                         setResultSave((prev) => (prev ? { ...prev, status: 'saving', message: undefined } : prev));
                         setResultSaveErrorAlert('');
-                        void adapter.wb30
+                        void runWb30(reqAdapter, reqEpoch, () => reqAdapter.wb30
                           .createArtifact({
                             operationId: makeWb30OperationId('art'),
                             space: wb30Msg.ref.space,
@@ -4595,8 +4841,9 @@ export function UnifiedWorkbench({
                             visibility: req.visibilityId as Wb30ArtifactVisibility,
                             title: artRef?.title ?? activeWb30Conversation.title,
                             selectedExcerpt: wb30Msg.text.slice(0, 500),
-                          })
+                          }))
                           .then((res) => {
+                            if (!res || !isCurrentEpoch(reqAdapter, reqEpoch)) return;
                             if (!res.ok) {
                               const deniedMsg =
                                 res.status === 403 || res.status === 404
@@ -4648,18 +4895,19 @@ export function UnifiedWorkbench({
                         if (sameMessage(ref)) void navigator.clipboard.writeText(value).then(() => setNotice('已复制')).catch(showError);
                       }}
                       onToggleBookmark={(ref, bookmarked) => {
-                        if (!sameMessage(ref) || ref.messageId.startsWith('client_')) return;
+                        if (writeLocked || !sameMessage(ref) || ref.messageId.startsWith('client_')) return;
+                        const reqAdapter = activeAdapterRef.current, reqEpoch = adapterEpochRef.current;
                         const wb30Msg = activeWb30Conversation?.messages.find((m) => m.ref.messageId === ref.messageId);
-                        if (bookmarked && wb30Msg && !readOnly) {
-                          void adapter.wb30.createBookmark({
+                        if (bookmarked && wb30Msg) {
+                          void runWb30(reqAdapter, reqEpoch, () => reqAdapter.wb30.createBookmark({
                             operationId: makeWb30OperationId('bmk'),
                             space: { kind: 'personal' },
                             expectedRevision: null,
                             expectedPolicyEpoch: currentPolicyEpoch,
                             source: wb30Msg.ref,
                             targetMessageId: wb30Msg.ref.messageId,
-                          }).then((res) => {
-                            if (res.ok) {
+                          })).then((res) => {
+                            if (res?.ok && isCurrentEpoch(reqAdapter, reqEpoch)) {
                               setNotice('已保存个人私有书签（服务端持久）。');
                             }
                           });
@@ -4686,7 +4934,7 @@ export function UnifiedWorkbench({
                     <button aria-pressed={turnPanel?.mode === 'source'} onClick={(e) => openTurn('source', messageRef, e.currentTarget)}>依据追溯</button>
                     <button aria-pressed={turnPanel?.mode === 'run'} onClick={(e) => openTurn('run', messageRef, e.currentTarget)}>执行记录</button>
                     <button aria-pressed={turnPanel?.mode === 'plan'} onClick={(e) => openTurn('plan', messageRef, e.currentTarget)}>拆分任务</button>
-                    {currentMessage.role === 'assistant' && !readOnly && !currentMessage.id.startsWith('client_') && <button onClick={(e) => {
+                    {currentMessage.role === 'assistant' && !writeLocked && !currentMessage.id.startsWith('client_') && <button onClick={(e) => {
                       setSourceKey(inputKey);
                       setSource(currentMessage);
                       setBookmarkTitle(currentMessage.content.slice(0, 100));
@@ -4697,13 +4945,13 @@ export function UnifiedWorkbench({
               ) : page === 'bots' ? (
                 <BotDirectory
                   overlayTitleBar={overlayTitleBar}
-                  accessKey={agendaScope} access={readOnly ? 'read-only' : 'manage'} availability="connected"
+                  accessKey={agendaScope} access={writeLocked ? 'read-only' : 'manage'} availability="connected"
                   catalogNotice={isDesktop ? undefined : '当前项目 Bot · 已接入目录创建、启停与结构复制'}
                   internalSelfUseNotice={isDesktop ? undefined : IP01_INTERNAL_NOTICE}
                   bots={failed ? { state: 'error' } : !index ? { state: 'loading' } : wb30DirectoryView ? wb30DirectoryView.bots : {
                     state: 'ready',
                     items: bots.map((b) => {
-                      const evaluated = evaluateScopeBotState(b, wb30BotFor(b.id), readOnly);
+                      const evaluated = evaluateScopeBotState(b, wb30BotFor(b.id), writeLocked);
                       const meta = botDisplayMeta(b.id, b.name, b.roleLabel);
                       return {
                         botId: b.id,
@@ -4743,74 +4991,63 @@ export function UnifiedWorkbench({
                     reload((value) => value + 1);
                   }}
                   onRetryTemplates={() => { void refreshWb30Directory(); }}
-                  onSave={readOnly || !currentProject ? undefined : async (saveInput) => {
+    onSave={writeLocked || !currentProject ? undefined : async (saveInput) => {
                     const space: Wb30Space = saveInput.space ?? { kind: 'project', projectId: saveInput.projectId ?? currentProject };
-                    const res = await adapter.wb30.createBot({
-                      operationId: saveInput.operationId,
-                      space,
-                      expectedRevision: null,
-                      expectedPolicyEpoch: currentPolicyEpoch,
-                      mode: saveInput.source,
-                      previewId: saveInput.source === 'description' ? saveInput.draftId : null,
+                    const res = await runCurrentWb30((a) => a.wb30.createBot({
+                      operationId: saveInput.operationId, space, expectedRevision: null, expectedPolicyEpoch: currentPolicyEpoch,
+                      mode: saveInput.source, previewId: saveInput.source === 'description' ? saveInput.draftId : null,
                       templateId: saveInput.source === 'template' ? saveInput.templateId : null,
                       templateRevision: saveInput.source === 'template' ? String(saveInput.templateRevision) : null,
                       config: {
                         name: saveInput.config.name,
                         responsibility: 'responsibility' in saveInput.config ? saveInput.config.responsibility : '',
-                        systemPrompt: saveInput.config.systemPrompt,
-                        outputFormat: saveInput.config.outputFormat,
+                        systemPrompt: saveInput.config.systemPrompt, outputFormat: saveInput.config.outputFormat,
                       },
-                    });
+                    }));
+                    if (!res) return { ok: false, code: 'failed' };
                     if (!res.ok) return mapWb30DirFailure(res);
                     await refreshWb30Directory();
                     return { ok: true, value: toDirectoryBot(res.data.bot) };
                   }}
-                  onPause={readOnly || !currentProject ? undefined : async (act) => {
+                  onPause={writeLocked || !currentProject ? undefined : async (act) => {
                     const space: Wb30Space = act.space ?? { kind: 'project', projectId: act.projectId ?? currentProject };
                     const wb30Bot = wb30BotFor(act.botId);
-                    const res = await adapter.wb30.pauseBot(act.botId, {
-                      operationId: act.operationId,
-                      space,
+                    const res = await runCurrentWb30((a) => a.wb30.pauseBot(act.botId, {
+                      operationId: act.operationId, space,
                       expectedRevision: String(act.botRevision ?? act.revision ?? wb30Bot?.botRevision ?? 'botrev-1'),
                       expectedPolicyEpoch: act.policyEpoch ?? wb30Bot?.policyEpoch ?? currentPolicyEpoch,
-                      botId: act.botId,
-                      reason: 'operator_paused_from_directory',
-                    });
+                      botId: act.botId, reason: 'operator_paused_from_directory',
+                    }));
+                    if (!res) return { ok: false, code: 'failed' };
                     if (!res.ok) return mapWb30DirFailure(res);
                     await refreshWb30Directory();
                     return { ok: true, value: toDirectoryBot(res.data.bot) };
                   }}
-                  onResume={readOnly || !currentProject ? undefined : async (act) => {
+                  onResume={writeLocked || !currentProject ? undefined : async (act) => {
                     const space: Wb30Space = act.space ?? { kind: 'project', projectId: act.projectId ?? currentProject };
                     const wb30Bot = wb30BotFor(act.botId);
-                    const res = await adapter.wb30.resumeBot(act.botId, {
-                      operationId: act.operationId,
-                      space,
+                    const res = await runCurrentWb30((a) => a.wb30.resumeBot(act.botId, {
+                      operationId: act.operationId, space,
                       expectedRevision: String(act.botRevision ?? act.revision ?? wb30Bot?.botRevision ?? 'botrev-1'),
                       expectedPolicyEpoch: act.policyEpoch ?? wb30Bot?.policyEpoch ?? currentPolicyEpoch,
-                      botId: act.botId,
-                      authorizationConfirmed: act.authorizationConfirmed,
-                    });
+                      botId: act.botId, authorizationConfirmed: act.authorizationConfirmed,
+                    }));
+                    if (!res) return { ok: false, code: 'failed' };
                     if (!res.ok) return mapWb30DirFailure(res);
                     await refreshWb30Directory();
                     return { ok: true, value: toDirectoryBot(res.data.bot) };
                   }}
-                  onCopy={readOnly || !currentProject ? undefined : async (act) => {
+                  onCopy={writeLocked || !currentProject ? undefined : async (act) => {
                     const space: Wb30Space = act.space ?? { kind: 'project', projectId: act.projectId ?? currentProject };
-                    const targetSpace: Wb30Space = act.targetProjectId
-                      ? { kind: 'project', projectId: act.targetProjectId }
-                      : space;
+                    const targetSpace: Wb30Space = act.targetProjectId ? { kind: 'project', projectId: act.targetProjectId } : space;
                     const wb30Bot = wb30BotFor(act.botId);
-                    const res = await adapter.wb30.copyBot(act.botId, {
-                      operationId: act.operationId,
-                      space,
+                    const res = await runCurrentWb30((a) => a.wb30.copyBot(act.botId, {
+                      operationId: act.operationId, space,
                       expectedRevision: String(act.botRevision ?? act.revision ?? wb30Bot?.botRevision ?? 'botrev-1'),
                       expectedPolicyEpoch: act.policyEpoch ?? wb30Bot?.policyEpoch ?? currentPolicyEpoch,
-                      sourceBotId: act.botId,
-                      targetSpace,
-                      name: act.name,
-                      inheritance: act.inheritance,
-                    });
+                      sourceBotId: act.botId, targetSpace, name: act.name, inheritance: act.inheritance,
+                    }));
+                    if (!res) return { ok: false, code: 'failed' };
                     if (!res.ok) return mapWb30DirFailure(res);
                     await refreshWb30Directory();
                     return { ok: true, value: toDirectoryBot(res.data.bot) };
@@ -4821,20 +5058,14 @@ export function UnifiedWorkbench({
                       : '离线合成草稿 · 记 1 笔合成用量（0 真实模型调用）',
                     billing: { kind: 'local' },
                     onGenerate: async ({ operationId, description, projectId: reqProjectId, space: reqSpace, signal }) => {
+                      if (writeLocked) return { ok: false, code: 'forbidden' };
                       if (!currentProject && !reqSpace) return { ok: false, code: 'unavailable' };
                       const space: Wb30Space = reqSpace ?? { kind: 'project', projectId: reqProjectId ?? currentProject! };
-                      const res = await adapter.wb30.createBotPreview(
-                        {
-                          operationId,
-                          space,
-                          expectedRevision: null,
-                          expectedPolicyEpoch: currentPolicyEpoch,
-                          mode: 'description',
-                          description,
-                          requestOfflineConfigGeneration: true,
-                        },
-                        signal,
-                      );
+                      const res = await runCurrentWb30((a) => a.wb30.createBotPreview({
+                        operationId, space, expectedRevision: null, expectedPolicyEpoch: currentPolicyEpoch,
+                        mode: 'description', description, requestOfflineConfigGeneration: true,
+                      }, signal));
+                      if (!res) return { ok: false, code: 'failed' };
                       if (!res.ok) return mapWb30DirFailure(res);
                       return { ok: true, value: mapWb30BotPreview(res.data) };
                     },
@@ -4843,7 +5074,7 @@ export function UnifiedWorkbench({
               ) : page === 'profile' ? (
                 <BotProfile
                   overlayTitleBar={overlayTitleBar}
-                  contextId={agendaScope} mode="connected" readOnly={readOnly} desktopCopyMode={isDesktop}
+                  contextId={agendaScope} mode="connected" readOnly={writeLocked} desktopCopyMode={isDesktop}
                   registerLeaveGuard={(guard) => {
                     profileLeaveGuardRef.current = guard;
                     return () => {
@@ -4907,9 +5138,10 @@ export function UnifiedWorkbench({
                       }}
                   onRetry={() => setProfileReloadVersion((v) => v + 1)}
                   onBack={() => navigateDirectory()}
-                  onSaveRole={readOnly ? undefined : async (saveInput) => {
+                  onSaveRole={writeLocked ? undefined : async (saveInput) => {
+                    const reqAdapter = activeAdapterRef.current, reqEpoch = adapterEpochRef.current;
                     const currentRole = rawProfileRoleRead?.status === 'ready' ? rawProfileRoleRead.value : undefined;
-                    const res = await adapter.wb30.patchBotRole(saveInput.botId, {
+                    const res = await runWb30(reqAdapter, reqEpoch, () => reqAdapter.wb30.patchBotRole(saveInput.botId, {
                       operationId: makeWb30OperationId('role'),
                       space: currentRole?.space ?? profileActiveSpace,
                       expectedRevision: saveInput.expectedRevision,
@@ -4922,7 +5154,8 @@ export function UnifiedWorkbench({
                         instruction: saveInput.draft.instructions,
                         roleLabel: currentRole?.roleLabel || saveInput.draft.description || saveInput.draft.name,
                       },
-                    });
+                    }));
+                    if (!res) return { status: 'failed', message: '工作区已切换，操作已取消。' };
                     if (!res.ok) {
                       if (res.status === 409) {
                         setProfileReloadVersion((v) => v + 1);
@@ -4933,9 +5166,10 @@ export function UnifiedWorkbench({
                     void refreshWb30Directory();
                     return { status: 'saved', revision: res.data.botRevision };
                   }}
-                  onTrial={readOnly ? undefined : async (trialInput) => {
+                  onTrial={writeLocked ? undefined : async (trialInput) => {
+                    const reqAdapter = activeAdapterRef.current, reqEpoch = adapterEpochRef.current;
                     const currentRole = rawProfileRoleRead?.status === 'ready' ? rawProfileRoleRead.value : undefined;
-                    const res = await adapter.wb30.createBotTrial(
+                    const res = await runWb30(reqAdapter, reqEpoch, () => reqAdapter.wb30.createBotTrial(
                       trialInput.botId,
                       {
                         operationId: makeWb30OperationId('trial'),
@@ -4954,7 +5188,8 @@ export function UnifiedWorkbench({
                         isolation: 'profile-trial-only',
                       },
                       trialInput.signal,
-                    );
+                    ));
+                    if (!res) return { status: 'failed', message: '工作区已切换，操作已取消。' };
                     if (!res.ok) {
                       return {
                         status: res.status === 403 || res.status === 401 ? 'denied' : 'failed',
@@ -4963,10 +5198,11 @@ export function UnifiedWorkbench({
                     }
                     return { status: 'completed', reply: res.data.reply };
                   }}
-                  onSaveAccess={readOnly ? undefined : async (saveInput) => {
+                  onSaveAccess={writeLocked ? undefined : async (saveInput) => {
+                    const reqAdapter = activeAdapterRef.current, reqEpoch = adapterEpochRef.current;
                     const currentAcc = rawProfileAccessRead?.status === 'ready' ? rawProfileAccessRead.value : undefined;
                     const changes = buildWb30PatchAccessChanges(saveInput.draft);
-                    const res = await adapter.wb30.patchBotAccess(saveInput.botId, {
+                    const res = await runWb30(reqAdapter, reqEpoch, () => reqAdapter.wb30.patchBotAccess(saveInput.botId, {
                       operationId: makeWb30OperationId('acc'),
                       space: profileActiveSpace,
                       expectedRevision: saveInput.expectedRevision,
@@ -4976,7 +5212,8 @@ export function UnifiedWorkbench({
                       skillChanges: changes.skillChanges,
                       toolChanges: changes.toolChanges,
                       locationSpaces: currentAcc?.locations ?? [profileActiveSpace],
-                    });
+                    }));
+                    if (!res) return { status: 'failed', message: '工作区已切换，操作已取消。' };
                     if (!res.ok) {
                       if (res.status === 409) {
                         setProfileReloadVersion((v) => v + 1);
@@ -4986,9 +5223,10 @@ export function UnifiedWorkbench({
                     setProfileReloadVersion((v) => v + 1);
                     return { status: 'saved', revision: res.data.permissionRevision };
                   }}
-                  onSaveModel={readOnly ? undefined : async (saveInput) => {
+                  onSaveModel={writeLocked ? undefined : async (saveInput) => {
+                    const reqAdapter = activeAdapterRef.current, reqEpoch = adapterEpochRef.current;
                     const currentMod = rawProfileModelRead?.status === 'ready' ? rawProfileModelRead.value : undefined;
-                    const res = await adapter.wb30.patchBotModel(saveInput.botId, {
+                    const res = await runWb30(reqAdapter, reqEpoch, () => reqAdapter.wb30.patchBotModel(saveInput.botId, {
                       operationId: makeWb30OperationId('mod'),
                       space: profileActiveSpace,
                       expectedRevision: saveInput.expectedRevision,
@@ -5001,7 +5239,8 @@ export function UnifiedWorkbench({
                       currency: currentMod?.currency ?? 'CNY',
                       billingOwner: saveInput.draft.meteringOwnerId,
                       unavailablePolicyId: saveInput.draft.unavailablePolicyId,
-                    });
+                    }));
+                    if (!res) return { status: 'failed', message: '工作区已切换，操作已取消。' };
                     if (!res.ok) {
                       if (res.status === 409) {
                         setProfileReloadVersion((v) => v + 1);
@@ -5011,12 +5250,13 @@ export function UnifiedWorkbench({
                     setProfileReloadVersion((v) => v + 1);
                     return { status: 'saved', revision: res.data.modelRevision };
                   }}
-                  onCreateMemoryCandidate={readOnly ? undefined : async (input) => {
+                  onCreateMemoryCandidate={writeLocked ? undefined : async (input) => {
+                    const reqAdapter = activeAdapterRef.current, reqEpoch = adapterEpochRef.current;
                     const currentKn = rawProfileKnowledgeRead?.status === 'ready' ? rawProfileKnowledgeRead.value : undefined;
                     if (!currentKn) {
                       return { status: 'failed', message: '知识配置尚未就绪，请重试。' };
                     }
-                    const res = await adapter.wb30.createBotPreference(input.botId, {
+                    const res = await runWb30(reqAdapter, reqEpoch, () => reqAdapter.wb30.createBotPreference(input.botId, {
                       operationId: makeWb30OperationId('pref'),
                       space: input.source.scope,
                       expectedRevision: currentKn.knowledgeRevision,
@@ -5032,7 +5272,8 @@ export function UnifiedWorkbench({
                       },
                       sourceVersion: input.source.revision,
                       excerpt: input.text,
-                    });
+                    }));
+                    if (!res) return { status: 'failed', message: '工作区已切换，操作已取消。' };
                     if (!res.ok) {
                       if (res.status === 409) setProfileReloadVersion((v) => v + 1);
                       return mapWb30ProfileWriteError(res);
@@ -5040,12 +5281,13 @@ export function UnifiedWorkbench({
                     setProfileReloadVersion((v) => v + 1);
                     return { status: 'saved', revision: res.data.knowledgeRevision };
                   }}
-                  onConfirmMemory={readOnly ? undefined : async (input) => {
+                  onConfirmMemory={writeLocked ? undefined : async (input) => {
+                    const reqAdapter = activeAdapterRef.current, reqEpoch = adapterEpochRef.current;
                     const currentKn = rawProfileKnowledgeRead?.status === 'ready' ? rawProfileKnowledgeRead.value : undefined;
                     if (!currentKn) {
                       return { status: 'failed', message: '知识配置尚未就绪，请重试。' };
                     }
-                    const res = await adapter.wb30.confirmBotPreference(input.botId, input.memoryId, {
+                    const res = await runWb30(reqAdapter, reqEpoch, () => reqAdapter.wb30.confirmBotPreference(input.botId, input.memoryId, {
                       operationId: makeWb30OperationId('prefc'),
                       space: input.scope,
                       expectedRevision: currentKn.knowledgeRevision,
@@ -5054,7 +5296,8 @@ export function UnifiedWorkbench({
                       botId: input.botId,
                       preferenceId: input.memoryId,
                       scope: input.scope,
-                    });
+                    }));
+                    if (!res) return { status: 'failed', message: '工作区已切换，操作已取消。' };
                     if (!res.ok) {
                       if (res.status === 409) setProfileReloadVersion((v) => v + 1);
                       return mapWb30ProfileWriteError(res);
@@ -5062,12 +5305,13 @@ export function UnifiedWorkbench({
                     setProfileReloadVersion((v) => v + 1);
                     return { status: 'saved', revision: res.data.knowledgeRevision };
                   }}
-                  onWithdrawMemory={readOnly ? undefined : async (input) => {
+                  onWithdrawMemory={writeLocked ? undefined : async (input) => {
+                    const reqAdapter = activeAdapterRef.current, reqEpoch = adapterEpochRef.current;
                     const currentKn = rawProfileKnowledgeRead?.status === 'ready' ? rawProfileKnowledgeRead.value : undefined;
                     if (!currentKn) {
                       return { status: 'failed', message: '知识配置尚未就绪，请重试。' };
                     }
-                    const res = await adapter.wb30.revokeBotPreference(input.botId, input.memoryId, {
+                    const res = await runWb30(reqAdapter, reqEpoch, () => reqAdapter.wb30.revokeBotPreference(input.botId, input.memoryId, {
                       operationId: makeWb30OperationId('prefr'),
                       space: input.scope,
                       expectedRevision: currentKn.knowledgeRevision,
@@ -5076,7 +5320,8 @@ export function UnifiedWorkbench({
                       botId: input.botId,
                       preferenceId: input.memoryId,
                       scope: input.scope,
-                    });
+                    }));
+                    if (!res) return { status: 'failed', message: '工作区已切换，操作已取消。' };
                     if (!res.ok) {
                       if (res.status === 409) setProfileReloadVersion((v) => v + 1);
                       return mapWb30ProfileWriteError(res);
@@ -5084,7 +5329,8 @@ export function UnifiedWorkbench({
                     setProfileReloadVersion((v) => v + 1);
                     return { status: 'saved', revision: res.data.knowledgeRevision };
                   }}
-                  onLinkKnowledge={readOnly ? undefined : async (input) => {
+                  onLinkKnowledge={writeLocked ? undefined : async (input) => {
+                    const reqAdapter = activeAdapterRef.current, reqEpoch = adapterEpochRef.current;
                     const currentKn = rawProfileKnowledgeRead?.status === 'ready' ? rawProfileKnowledgeRead.value : undefined;
                     if (!currentKn) {
                       return { status: 'failed', message: '知识配置尚未就绪，请重试。' };
@@ -5103,7 +5349,7 @@ export function UnifiedWorkbench({
                         label: input.knowledgeId,
                       },
                     ];
-                    const res = await adapter.wb30.patchBotKnowledge(input.botId, {
+                    const res = await runWb30(reqAdapter, reqEpoch, () => reqAdapter.wb30.patchBotKnowledge(input.botId, {
                       operationId: makeWb30OperationId('knlink'),
                       space: input.scope,
                       expectedRevision: currentKn.knowledgeRevision,
@@ -5111,7 +5357,8 @@ export function UnifiedWorkbench({
                       expectedPolicyEpoch: currentPolicyEpoch,
                       botId: input.botId,
                       libraryRefs: nextRefs,
-                    });
+                    }));
+                    if (!res) return { status: 'failed', message: '工作区已切换，操作已取消。' };
                     if (!res.ok) {
                       if (res.status === 409) setProfileReloadVersion((v) => v + 1);
                       return mapWb30ProfileWriteError(res);
@@ -5166,13 +5413,13 @@ export function UnifiedWorkbench({
                     </div>
                   </header>
                   <div id="stream" ref={stream}>
-                    {failed ? <div className="frame" role="alert">读取失败。 <button onClick={() => reload((r) => r + 1)}>重新读取</button></div> :
+                    {failed ? <div className="frame" role="alert">读取失败。 <button onClick={() => { if (runtimeWriteLocked) void verifyRuntimeConnection(true); else reload((r) => r + 1); }}>重新读取</button></div> :
                       !index ? empty('正在读取工作区…') : page === 'projects' ? projects : ideas}
                   </div>
                 </div>
               )}
             </div>
-            {hasStoryOverlay && (page === 'bots' || page === 'profile') && !readOnly && index && (
+            {hasStoryOverlay && (page === 'bots' || page === 'profile') && !writeLocked && index && (
               <div className="wb30-catalog-tools">
                 <button onClick={() => launch('manage')}>旧版 Bot 配置 · 独立演练</button>
               </div>
@@ -5211,12 +5458,12 @@ export function UnifiedWorkbench({
         plan: () => {
           const { context, flow: key, step } = flow;
           display(undefined);
-          if (!readOnly) agenda.edit({
+          if (!writeLocked) agenda.edit({
             kind: 'plan', title: journeys[key].steps[step]![0] + ' · ' + context.label, link: { flow: key, step },
           });
         },
       })}
-      {index && !failed && agenda.draft && agenda.draft.kind === 'plan' && !readOnly && (
+      {index && !failed && agenda.draft && agenda.draft.kind === 'plan' && !writeLocked && (
         <NoteEditor draft={agenda.draft} save={agenda.save} close={() => agenda.edit(undefined)} />
       )}
       {isDesktop && quickSwitchOpen && (
@@ -5226,8 +5473,8 @@ export function UnifiedWorkbench({
             onKeyDown={(e) => {
               if (e.nativeEvent.isComposing || e.keyCode === 229) return;
               if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); closeQuickSwitcher(true); }
-              else if (e.key === 'ArrowDown' && quickItems.length) { e.preventDefault(); setQuickIndex((i) => (i + 1) % quickItems.length); }
-              else if (e.key === 'ArrowUp' && quickItems.length) { e.preventDefault(); setQuickIndex((i) => (i - 1 + quickItems.length) % quickItems.length); }
+              else if (e.key === 'ArrowDown' && quickItems.length) { e.preventDefault(); setQuickIndex((i) => (i + 1) % quickItems.length); if (document.activeElement !== quickSwitchInputRef.current) quickSwitchInputRef.current?.focus(); }
+              else if (e.key === 'ArrowUp' && quickItems.length) { e.preventDefault(); setQuickIndex((i) => (i - 1 + quickItems.length) % quickItems.length); if (document.activeElement !== quickSwitchInputRef.current) quickSwitchInputRef.current?.focus(); }
               else if (e.key === 'Enter' && !(e.target instanceof HTMLElement && e.target.closest('button')) && quickItems[activeQuickIndex]) { e.preventDefault(); const chosen = quickItems[activeQuickIndex]!; closeQuickSwitcher(false); chosen.run(); }
               else if (e.key === 'Tab') {
                 const els = [...e.currentTarget.querySelectorAll<HTMLElement>('input, button:not(:disabled)')];
@@ -5248,7 +5495,7 @@ export function UnifiedWorkbench({
             <div id="wb30-cmdk-listbox" className="wb30-cmdk-list" role="listbox" aria-label="快速切换选项">
               {quickItems.length ? quickItems.map((item, idx) => (
                 <button key={item.id} id={`wb30-cmdk-opt-${idx}`} type="button" role="option" className="wb30-cmdk-item" aria-selected={idx === activeQuickIndex}
-                  onMouseEnter={() => setQuickIndex(idx)} onClick={() => { closeQuickSwitcher(false); item.run(); }}>
+                  onFocus={() => setQuickIndex(idx)} onMouseEnter={() => setQuickIndex(idx)} onClick={() => { closeQuickSwitcher(false); item.run(); }}>
                   <span>{item.label}</span>
                   <span className="wb30-cmdk-meta">{item.meta ? `${item.group} · ${item.meta}` : item.group}</span>
                 </button>

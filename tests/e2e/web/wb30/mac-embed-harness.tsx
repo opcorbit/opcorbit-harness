@@ -5,7 +5,7 @@
 import '../../../../app/cockpit/workbench.css';
 import { createRoot } from 'react-dom/client';
 import { UnifiedWorkbench } from '../../../../app/cockpit/UnifiedWorkbench';
-import type { WorkbenchChromeVariant } from '../../../../app/cockpit/wb30/host-contract';
+import type { WorkbenchChromeVariant, WorkbenchRuntimeHealth } from '../../../../app/cockpit/wb30/host-contract';
 import {
   IP01_INTERNAL_MODE,
   IP01_INTERNAL_NOTICE,
@@ -44,12 +44,58 @@ export interface MacEmbedHarnessConfig {
   readonly omitDirectory?: boolean;
   readonly theme?: 'light' | 'dark';
   readonly withTopStatusBar?: boolean;
+  readonly runtimeHealth?: WorkbenchRuntimeHealth;
+  readonly customTitle?: string;
+  readonly emptyThreads?: boolean;
+  readonly evidenceFactText?: string;
+  readonly omitEvidence?: boolean;
+  readonly failWorkspaceIndex?: 'network' | 'forbidden-403' | 'not-found-404';
+  readonly failBotModelNetwork?: boolean;
+  readonly failRunFast?: boolean;
+  readonly dualRunPartialFail?: boolean;
+  readonly failDecisionSource503?: boolean;
+  readonly decisionVersion?: number;
+  readonly holdGetHome?: boolean;
+  readonly trackRunWithoutLiveTurn?: boolean;
+  readonly completedRunOnEmpty?: boolean;
+}
+
+export interface MacEmbedHarnessStats {
+  readonly adapterIndex: number;
+  readonly getHomeCalls: number;
+  readonly getRunCalls: number;
+  readonly getDecisionSourceCalls: number;
+  readonly createTurnCalls: number;
+  readonly createConversationCalls: number;
+  readonly markDecisionReadCalls: number;
+  readonly retryRuntimeCalls: number;
+  readonly heldHomeCount: number;
+  readonly heldRunCount: number;
+}
+
+export interface MacEmbedFaultPatch {
+  readonly failHome503?: boolean;
+  readonly failHomeNetwork?: boolean;
+  readonly failDecisionSource503?: boolean;
+  readonly failRun503?: boolean;
+  readonly failRunNetwork?: boolean;
+  readonly holdGetHome?: boolean;
+  readonly holdNextGetRun?: boolean;
+  readonly failBotModelNetwork?: boolean;
+  readonly failWorkspaceIndex?: 'network' | 'forbidden-403' | 'not-found-404' | null;
 }
 
 declare global {
   interface Window {
     __wb30MacHarness: {
       render: (config: MacEmbedHarnessConfig) => void;
+      setRuntimeHealth: (health: WorkbenchRuntimeHealth) => void;
+      switchAdapter: (config: MacEmbedHarnessConfig) => void;
+      setFaults: (patch: MacEmbedFaultPatch, adapterIndex?: number) => void;
+      updateDecisionVersion: (version: number, failDecisionSource503?: boolean) => void;
+      resolveHeldHome: (mode?: 'ok' | '503' | 'network', adapterIndex?: number) => number;
+      resolveHeldRun: (mode?: 'ok-running' | 'ok-completed' | 'network' | '503', adapterIndex?: number) => number;
+      getStats: (adapterIndex?: number) => MacEmbedHarnessStats;
     };
   }
 }
@@ -92,15 +138,17 @@ function createHarnessData(config: MacEmbedHarnessConfig) {
   const index: WorkspaceIndex = {
     projectId,
     preferenceScope: isRawPreset ? 'wb30-preview-owner' : 'owner-zane',
-    threads: hasMultiThreadPreset
-      ? [
-          { conversationId: convId, botId: 'bot_researcher', title: '首批试用方案', updatedAt: isoAt(-180_000) },
-          { conversationId: convDecId, botId: 'bot_researcher', title: '定价复核讨论', updatedAt: isoAt(-360_000) },
-          { conversationId: convIdleId, botId: 'bot_researcher', title: '历史归档讨论', updatedAt: isoAt(-720_000) },
-        ]
-      : [
-          { conversationId: convId, botId: 'bot_researcher', title: '首批试用方案', updatedAt: isoAt(-600_000) },
-        ],
+    threads: config.emptyThreads
+      ? []
+      : hasMultiThreadPreset
+        ? [
+            { conversationId: convId, botId: 'bot_researcher', title: config.customTitle ?? '首批试用方案', updatedAt: isoAt(-180_000) },
+            { conversationId: convDecId, botId: 'bot_researcher', title: '定价复核讨论', updatedAt: isoAt(-360_000) },
+            { conversationId: convIdleId, botId: 'bot_researcher', title: '历史归档讨论', updatedAt: isoAt(-720_000) },
+          ]
+        : [
+            { conversationId: convId, botId: 'bot_researcher', title: config.customTitle ?? '首批试用方案', updatedAt: isoAt(-600_000) },
+          ],
     work: [
       {
         conversationId: convId,
@@ -258,8 +306,8 @@ function createHarnessData(config: MacEmbedHarnessConfig) {
         decisionId: 'dec-1',
         botId: 'bot_researcher',
         space: projectSpace,
-        decisionVersion: 1,
-        revision: 'rev-1',
+        decisionVersion: config.decisionVersion ?? 1,
+        revision: `rev-${config.decisionVersion ?? 1}`,
         policyEpoch: 1,
         title: '批准首批试用名单',
         summary: '建议选 4 家老客户和 2 家新客户参与首批试用。',
@@ -294,7 +342,7 @@ function createHarnessData(config: MacEmbedHarnessConfig) {
   const decisionSource: GetDecisionSourceResult = {
     status: 'verified',
     decisionId: 'dec-1',
-    decisionVersion: 1,
+    decisionVersion: config.decisionVersion ?? 1,
     originalSource: {
       space: projectSpace,
       botId: 'bot_researcher',
@@ -313,7 +361,7 @@ function createHarnessData(config: MacEmbedHarnessConfig) {
     botId: 'bot_researcher',
     botRevision: 'botrev-2',
     revision: 'rev-2',
-    title: '首批试用方案',
+    title: config.customTitle ?? '首批试用方案',
     messages: [
       {
         ref: { space: projectSpace, botId: 'bot_researcher', conversationId: convId, messageId: userMsgId, revision: 'rev-1' },
@@ -389,13 +437,13 @@ function createHarnessData(config: MacEmbedHarnessConfig) {
         range: { kind: 'rows', from: 2, to: 7 },
         available: true,
         locationLabel: '试用报名表.xlsx · 客户清单 2-7 行',
-        fact: '6 家候选客户均完成接入确认。',
+        fact: config.evidenceFactText ?? '6 家候选客户均完成接入确认。',
       },
     ],
     answerComplete: true,
   };
 
-  const isActiveRunPreset = isLiveStatusPreset || isDelayedRecoveryPreset || isMidflightCancelPreset;
+  const isActiveRunPreset = (isLiveStatusPreset || isDelayedRecoveryPreset || isMidflightCancelPreset) && !config.completedRunOnEmpty;
   const runDto: GetRunResult = {
     runId,
     requestId: 'req-1',
@@ -608,7 +656,7 @@ function createHarnessData(config: MacEmbedHarnessConfig) {
         mode: 'single',
         riskLevel: 'low',
         state: 'read',
-        version: 1,
+        version: config.decisionVersion ?? 1,
         policyEpoch: 1,
         isRead: false,
         targetLabel: isRawPreset ? 'wb30-buycn' : 'OpcOrbit',
@@ -621,9 +669,9 @@ function createHarnessData(config: MacEmbedHarnessConfig) {
     diffFiles: [],
     diffAnnotations: [],
     browserOps: null,
-    isTurnRunning: isLiveStatusPreset && !isEmptyTasksPreset,
-    activeRunId: (isLiveStatusPreset || isDelayedRecoveryPreset || isMidflightCancelPreset) && !isEmptyTasksPreset ? runId : null,
-    activeSourceScope: isLiveStatusPreset && !isEmptyTasksPreset
+    isTurnRunning: isLiveStatusPreset && !isEmptyTasksPreset && !config.trackRunWithoutLiveTurn && !config.completedRunOnEmpty,
+    activeRunId: ((isLiveStatusPreset || isDelayedRecoveryPreset || isMidflightCancelPreset) && !isEmptyTasksPreset) || config.trackRunWithoutLiveTurn || config.completedRunOnEmpty ? runId : null,
+    activeSourceScope: isLiveStatusPreset && !isEmptyTasksPreset && !config.trackRunWithoutLiveTurn && !config.completedRunOnEmpty
       ? { projectId, botId: 'bot_researcher', conversationId: convId }
       : null,
     lastRevocationReason: null,
@@ -633,6 +681,47 @@ function createHarnessData(config: MacEmbedHarnessConfig) {
   let runFetchAttempts = 0;
   let decisionSourceFetchAttempts = 0;
   const delay = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+  const faults = {
+    failHome503: false,
+    failHomeNetwork: false,
+    failDecisionSource503: Boolean(config.failDecisionSource503),
+    failRun503: Boolean(config.failRunFast),
+    failRunNetwork: false,
+    holdGetHome: Boolean(config.holdGetHome),
+    holdNextGetRun: false,
+    failBotModelNetwork: Boolean(config.failBotModelNetwork),
+    failWorkspaceIndex: config.failWorkspaceIndex ?? null,
+    decisionVersion: config.decisionVersion ?? 1,
+  };
+  const counters = {
+    getHomeCalls: 0,
+    getRunCalls: 0,
+    getDecisionSourceCalls: 0,
+    createTurnCalls: 0,
+    createConversationCalls: 0,
+    markDecisionReadCalls: 0,
+    retryRuntimeCalls: 0,
+  };
+  const heldHomes: Array<(res: Wb30ClientResponse<GetHomeResult>) => void> = [];
+  const heldRuns: Array<(res: Wb30ClientResponse<GetRunResult>) => void> = [];
+  const errResp = (status: number, code: 'NETWORK_ERROR' | 'HTTP_ERROR', message: string) => ({
+    ok: false as const,
+    status,
+    code,
+    message,
+    retryable: true,
+    error: { code, httpStatus: status, message, retryable: true },
+  });
+  const currentHomeDto = (): GetHomeResult => ({
+    ...homeDto,
+    decisions: homeDto.decisions.map((d) =>
+      d.decisionId === 'dec-1' ? { ...d, decisionVersion: faults.decisionVersion, revision: `rev-${faults.decisionVersion}` } : d,
+    ),
+  });
+  const currentDecisionSource = (): GetDecisionSourceResult => ({
+    ...decisionSource,
+    decisionVersion: faults.decisionVersion,
+  });
 
   const botsResult: GetBotsResult = {
     space: projectSpace,
@@ -644,7 +733,12 @@ function createHarnessData(config: MacEmbedHarnessConfig) {
   const adapterStub = {
     getState: () => state,
     hydrateWorkspace: async () => undefined,
-    workspaceIndex: async () => index,
+    workspaceIndex: async () => {
+      if (faults.failWorkspaceIndex === 'network') throw new TypeError('Failed to fetch');
+      if (faults.failWorkspaceIndex === 'forbidden-403') throw Object.assign(new Error('加载 /api/plane1/ip01/workspace 失败（HTTP 403）'), { status: 403, code: 'FORBIDDEN' });
+      if (faults.failWorkspaceIndex === 'not-found-404') throw Object.assign(new Error('查看权限已失效。'), { status: 404, code: 'NOT_FOUND' });
+      return index;
+    },
     readThread: async (botId: string, conversationId: string) => ({
       ok: true as const,
       botId,
@@ -662,7 +756,7 @@ function createHarnessData(config: MacEmbedHarnessConfig) {
     searchWorkspace: async () => [],
     refreshDecisions: async () => undefined,
     onSendMessage: async () => undefined,
-    onMarkDecisionRead: async () => undefined,
+    onMarkDecisionRead: async () => { counters.markDecisionReadCalls += 1; },
     onInitiateDecisionConfirm: async () => ({
       decisionId: 'dec-1',
       challengeToken: 'ch-1',
@@ -679,6 +773,14 @@ function createHarnessData(config: MacEmbedHarnessConfig) {
     },
     wb30: {
       getHome: () => {
+        counters.getHomeCalls += 1;
+        if (faults.holdGetHome) {
+          return new Promise<Wb30ClientResponse<GetHomeResult>>((resolve) => {
+            heldHomes.push(resolve);
+          });
+        }
+        if (faults.failHomeNetwork) return Promise.resolve(errResp(0, 'NETWORK_ERROR', 'injected home network error'));
+        if (faults.failHome503) return Promise.resolve(errResp(503, 'HTTP_ERROR', 'INTERNAL_ERROR'));
         if (isDelayedRecoveryPreset) {
           homeFetchAttempts += 1;
           if (homeFetchAttempts === 1) {
@@ -692,13 +794,17 @@ function createHarnessData(config: MacEmbedHarnessConfig) {
             });
           }
         }
-        return ok(homeDto);
+        return ok(currentHomeDto());
       },
       setTaskCompletion: () => ok({ receipt: { receiptId: 'r-1', operationId: 'op-1', revision: 'rev-2', recordedAt: isoAt(0) }, taskId: 'task-1', done: true, revision: 'rev-2' }),
       setDecisionDeferral: () => ok({ receipt: { receiptId: 'r-2', operationId: 'op-2', revision: 'rev-2', recordedAt: isoAt(0) }, decisionId: 'dec-1', deferred: true, until: null, decisionStatePreserved: true as const }),
       getDecisionSource: async (decisionId: string) => {
+        counters.getDecisionSourceCalls += 1;
         if (config.unverifiedDecisionSource) {
           return ok({ status: 'unavailable' as const, decisionId, reason: 'source_unavailable' });
+        }
+        if (faults.failDecisionSource503 && decisionId === 'dec-1') {
+          return errResp(503, 'HTTP_ERROR', 'INTERNAL_ERROR');
         }
         if (isDelayedRecoveryPreset && decisionId === 'dec-1') {
           decisionSourceFetchAttempts += 1;
@@ -714,7 +820,7 @@ function createHarnessData(config: MacEmbedHarnessConfig) {
           }
         }
         return decisionId === 'dec-1'
-          ? ok(decisionSource)
+          ? ok(currentDecisionSource())
           : ok({ status: 'unavailable' as const, decisionId, reason: 'source_unavailable' });
       },
       reconcileDecisionOperation: () => ok({ status: 'pending' as const, operationId: 'op-1', decisionId: 'dec-1', currentDecisionVersion: 1, versionChanged: false, keepLocked: true as const, reason: 'pending' }),
@@ -730,7 +836,10 @@ function createHarnessData(config: MacEmbedHarnessConfig) {
       getBotRole: (botId: string) => ok(botRoleDto(botId)),
       getBotAccess: (botId: string) => ok(botAccessDto(botId)),
       getBotAccessAudit: (botId: string) => ok(botAccessAuditDto(botId)),
-      getBotModel: (botId: string) => ok(botModelDto(botId)),
+      getBotModel: (botId: string) =>
+        faults.failBotModelNetwork
+          ? Promise.resolve(errResp(0, 'NETWORK_ERROR', 'injected model network error'))
+          : ok(botModelDto(botId)),
       getBotUsage: (botId: string) => ok(botUsageDto(botId)),
       getBotKnowledge: (botId: string) => ok(botKnowledgeDto(botId)),
       getBotKnowledgeAudit: (botId: string) => ok(botKnowledgeAuditDto(botId)),
@@ -748,7 +857,7 @@ function createHarnessData(config: MacEmbedHarnessConfig) {
                 text: '请复核定价档位并提交决定。',
                 createdAt: isoAt(-400_000),
                 requestId: 'req-dec-1',
-                runId: isMidflightCancelPreset ? decRunId : null,
+                runId: isMidflightCancelPreset || config.dualRunPartialFail ? decRunId : null,
                 attachmentIds: [],
                 contextRevision: null,
                 quoteRefs: [],
@@ -769,13 +878,27 @@ function createHarnessData(config: MacEmbedHarnessConfig) {
         return ok(conversationDto);
       },
       getMessageEvidence: (messageId: string) =>
-        messageId === replyMsgId
+        !config.omitEvidence && messageId === replyMsgId
           ? ok(evidenceDto)
           : Promise.resolve({ ok: false as const, status: 404, code: 'NOT_FOUND' as const, message: 'no evidence', retryable: false, error: { code: 'NOT_FOUND' as const, httpStatus: 404, message: 'no evidence', retryable: false } }),
       getRun: async (requestedRunId: string) => {
+        counters.getRunCalls += 1;
+        if (faults.holdNextGetRun) {
+          faults.holdNextGetRun = false;
+          return new Promise<Wb30ClientResponse<GetRunResult>>((resolve) => {
+            heldRuns.push(resolve);
+          });
+        }
+        if (faults.failRunNetwork) return errResp(0, 'NETWORK_ERROR', 'injected run network error');
+        if (requestedRunId === decRunId && config.dualRunPartialFail) {
+          return faults.failRun503 ? errResp(503, 'HTTP_ERROR', 'INTERNAL_ERROR') : ok({ ...decRunDto, state: 'running', endedAt: null });
+        }
         if (requestedRunId === decRunId && isMidflightCancelPreset) return ok(decRunDto);
         if (requestedRunId === runId) {
           runFetchAttempts += 1;
+          if (faults.failRun503 && !config.dualRunPartialFail) {
+            return errResp(503, 'HTTP_ERROR', 'INTERNAL_ERROR');
+          }
           if (isDelayedRecoveryPreset) {
             if (runFetchAttempts === 1) {
               return {
@@ -798,8 +921,14 @@ function createHarnessData(config: MacEmbedHarnessConfig) {
       getArtifactPlan: () => Promise.resolve({ ok: false as const, status: 404, code: 'NOT_FOUND' as const, message: 'not found', retryable: false, error: { code: 'NOT_FOUND' as const, httpStatus: 404, message: 'not found', retryable: false } }),
       getPlan: () => Promise.resolve({ ok: false as const, status: 404, code: 'NOT_FOUND' as const, message: 'not found', retryable: false, error: { code: 'NOT_FOUND' as const, httpStatus: 404, message: 'not found', retryable: false } }),
       getAttachmentSelection: () => ok({ available: false as const, attachmentId: 'att-1', fileRevision: '1', sheet: '客户清单', range: { kind: 'rows' as const, from: 2, to: 7 }, reason: 'harness_only' }),
-      createConversation: () => ok({ receipt: { receiptId: 'r-c', operationId: 'op-c', revision: 'rev-1', recordedAt: isoAt(0) }, conversationId: convId, messageId: userMsgId, runId, actualExecutionChannel: config.executionChannel, actualModelVersion: isOfflineStub ? 'offline-stub-v1' : 'gemini-4-neon' }),
-      createTurn: () => ok({ receipt: { receiptId: 'r-t', operationId: 'op-t', revision: 'rev-3', recordedAt: isoAt(0) }, conversationId: convId, messageId: 'msg-user-2', runId, actualExecutionChannel: config.executionChannel, actualModelVersion: isOfflineStub ? 'offline-stub-v1' : 'gemini-4-neon' }),
+      createConversation: () => {
+        counters.createConversationCalls += 1;
+        return ok({ receipt: { receiptId: 'r-c', operationId: 'op-c', revision: 'rev-1', recordedAt: isoAt(0) }, conversationId: convId, messageId: userMsgId, runId, actualExecutionChannel: config.executionChannel, actualModelVersion: isOfflineStub ? 'offline-stub-v1' : 'gemini-4-neon' });
+      },
+      createTurn: () => {
+        counters.createTurnCalls += 1;
+        return ok({ receipt: { receiptId: 'r-t', operationId: 'op-t', revision: 'rev-3', recordedAt: isoAt(0) }, conversationId: convId, messageId: 'msg-user-2', runId, actualExecutionChannel: config.executionChannel, actualModelVersion: isOfflineStub ? 'offline-stub-v1' : 'gemini-4-neon' });
+      },
       stopRun: () => ok({ receipt: { receiptId: 'r-s', operationId: 'op-s', revision: 'rev-3', recordedAt: isoAt(0) }, runId, state: 'stopped' as const, stopReceiptId: 'stop-1', alreadyTerminal: false }),
       stageContext: () => ok({ receipt: { receiptId: 'r-ctx', operationId: 'op-ctx', revision: 'rev-1', recordedAt: isoAt(0) }, contextRevision: 'ctx-1', conversationId: convId, messageIds: [], selections: [], knowledgeRefs: [], noTransfer: false }),
       createBookmark: (input: { readonly source: typeof conversationDto.messages[number]['ref']; readonly targetMessageId: string }) =>
@@ -825,44 +954,133 @@ function createHarnessData(config: MacEmbedHarnessConfig) {
   return {
     adapter: adapterStub as unknown as HttpCockpitAdapter,
     state,
+    faults,
+    counters,
+    heldHomes,
+    heldRuns,
+    currentHomeDto,
+    runDto,
+    errResp,
   };
 }
+
+type HarnessSession = ReturnType<typeof createHarnessData> & { config: MacEmbedHarnessConfig; runtimeHealth: WorkbenchRuntimeHealth };
 
 const mountEl = document.getElementById('root');
 if (!mountEl) throw new Error('Missing #root container');
 const root = createRoot(mountEl);
 let renderSeq = 0;
+let sessions: HarnessSession[] = [];
+let activeSession: HarnessSession | null = null;
+
+function paint(session: HarnessSession) {
+  const wb = (
+    <UnifiedWorkbench
+      key={renderSeq}
+      adapter={session.adapter}
+      state={session.state}
+      profile={{
+        displayName: 'Zane',
+        projectName: session.config.fixturePreset === 'raw-ids-and-english-bots' ? 'wb30-buycn' : 'OpcOrbit',
+      }}
+      chromeVariant={session.config.chromeVariant}
+      runtimeHealth={session.runtimeHealth}
+      onRetryRuntime={() => {
+        session.counters.retryRuntimeCalls += 1;
+      }}
+      disableUrlSync
+    />
+  );
+  root.render(
+    session.config.withTopStatusBar ? (
+      <div style={{ display: 'flex', flexDirection: 'column', width: '100vw', height: '100vh', overflow: 'hidden' }}>
+        <div data-testid="host-top-status-bar" style={{ height: '40px', flex: '0 0 40px', boxSizing: 'border-box' }}>
+          Desktop Status Bar
+        </div>
+        <div data-testid="host-wb-wrapper" style={{ height: 'calc(100vh - 40px)', minHeight: 0, overflow: 'hidden' }}>
+          {wb}
+        </div>
+      </div>
+    ) : wb,
+  );
+}
+
+function resolveSession(adapterIndex?: number): HarnessSession {
+  const s = adapterIndex === undefined ? activeSession : sessions[adapterIndex];
+  if (!s) throw new Error(`Missing harness session for index ${String(adapterIndex)}`);
+  return s;
+}
 
 window.__wb30MacHarness = {
   render(config) {
     localStorage.clear();
     localStorage.setItem('orbit-theme', config.theme === 'dark' ? 'dark' : 'light');
-    const { adapter, state } = createHarnessData(config);
     renderSeq += 1;
-    const wb = (
-      <UnifiedWorkbench
-        key={renderSeq}
-        adapter={adapter}
-        state={state}
-        profile={{
-          displayName: 'Zane',
-          projectName: config.fixturePreset === 'raw-ids-and-english-bots' ? 'wb30-buycn' : 'OpcOrbit',
-        }}
-        chromeVariant={config.chromeVariant}
-        disableUrlSync
-      />
-    );
-    root.render(
-      config.withTopStatusBar ? (
-        <div style={{ display: 'flex', flexDirection: 'column', width: '100vw', height: '100vh', overflow: 'hidden' }}>
-          <div data-testid="host-top-status-bar" style={{ height: '40px', flex: '0 0 40px', boxSizing: 'border-box' }}>
-            Desktop Status Bar
-          </div>
-          <div data-testid="host-wb-wrapper" style={{ height: 'calc(100vh - 40px)', minHeight: 0, overflow: 'hidden' }}>
-            {wb}
-          </div>
-        </div>
-      ) : wb,
-    );
+    const session: HarnessSession = {
+      ...createHarnessData(config),
+      config,
+      runtimeHealth: config.runtimeHealth ?? 'connected',
+    };
+    sessions = [session];
+    activeSession = session;
+    paint(session);
+  },
+  setRuntimeHealth(health) {
+    const s = resolveSession();
+    s.runtimeHealth = health;
+    paint(s);
+  },
+  switchAdapter(config) {
+    const session: HarnessSession = {
+      ...createHarnessData(config),
+      config,
+      runtimeHealth: config.runtimeHealth ?? 'connected',
+    };
+    sessions.push(session);
+    activeSession = session;
+    paint(session);
+  },
+  setFaults(patch, adapterIndex) {
+    const s = resolveSession(adapterIndex);
+    Object.assign(s.faults, patch);
+  },
+  updateDecisionVersion(version, failDecisionSource503) {
+    const s = resolveSession();
+    s.faults.decisionVersion = version;
+    if (failDecisionSource503 !== undefined) s.faults.failDecisionSource503 = failDecisionSource503;
+    s.state = {
+      ...s.state,
+      decisions: s.state.decisions.map((d) => (d.id === 'dec-1' ? { ...d, version } : d)),
+    };
+    paint(s);
+  },
+  resolveHeldHome(mode = 'ok', adapterIndex) {
+    const s = resolveSession(adapterIndex);
+    const fn = s.heldHomes.shift();
+    if (!fn) return 0;
+    if (mode === 'network') fn(s.errResp(0, 'NETWORK_ERROR', 'held home network error'));
+    else if (mode === '503') fn(s.errResp(503, 'HTTP_ERROR', 'INTERNAL_ERROR'));
+    else fn({ ok: true, status: 200, code: 'OK', data: s.currentHomeDto() });
+    return 1;
+  },
+  resolveHeldRun(mode = 'ok-running', adapterIndex) {
+    const s = resolveSession(adapterIndex);
+    const fn = s.heldRuns.shift();
+    if (!fn) return 0;
+    if (mode === 'network') fn(s.errResp(0, 'NETWORK_ERROR', 'held run network error'));
+    else if (mode === '503') fn(s.errResp(503, 'HTTP_ERROR', 'INTERNAL_ERROR'));
+    else if (mode === 'ok-completed') fn({ ok: true, status: 200, code: 'OK', data: { ...s.runDto, state: 'completed', endedAt: new Date().toISOString() } });
+    else fn({ ok: true, status: 200, code: 'OK', data: { ...s.runDto, state: 'running', endedAt: null } });
+    return 1;
+  },
+  getStats(adapterIndex) {
+    const idx = adapterIndex ?? sessions.length - 1;
+    const s = resolveSession(idx);
+    return {
+      adapterIndex: idx,
+      ...s.counters,
+      heldHomeCount: s.heldHomes.length,
+      heldRunCount: s.heldRuns.length,
+    };
   },
 };

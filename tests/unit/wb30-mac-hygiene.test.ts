@@ -1020,3 +1020,125 @@ describe('E-T4-04 · standalone overlay headers', () => {
     }
   });
 });
+
+describe('E-T4-03 / PR-2b-3b (unit): standalone HomeWorkspace activeTasksLoading/activeTasksError SSR, banner contrast & sync state-machine guards', () => {
+  const baseHomeProps: HomeWorkspaceProps = {
+    theme: 'light',
+    page: 'overview',
+    onNavigate: () => {},
+    displayName: 'Zane',
+    localHour: 10,
+    today: '2026-12-30',
+    inbox: { status: 'ready', data: [] },
+    agenda: { status: 'ready', data: [] },
+    continuations: { status: 'ready', data: [] },
+    favorites: { status: 'ready', data: [] },
+    recent: { status: 'ready', data: [] },
+    onOpenDecision: () => {},
+    onOpenItem: () => {},
+    onClosePanel: () => {},
+    onRetry: () => {},
+  };
+
+  it('HomeWorkspace renders activeTasksLoading and activeTasksError (empty & partial) cleanly passing inspectUiCopy while preserving Web default', () => {
+    const loadingHtml = renderToStaticMarkup(
+      createElement(HomeWorkspace, {
+        ...baseHomeProps,
+        activeTasks: { status: 'ready', data: [] },
+        activeTasksLoading: true,
+      }),
+    );
+    const loadingText = visibleText(loadingHtml);
+    expect(inspectUiCopy(loadingText, 'main_card')).toEqual({ ok: true, surface: 'main_card', violations: [] });
+    expect(loadingText).toContain('正在同步后台任务状态…');
+    expect(loadingText).not.toContain('当前无后台运行中任务');
+
+    const emptyErrHtml = renderToStaticMarkup(
+      createElement(HomeWorkspace, {
+        ...baseHomeProps,
+        activeTasks: { status: 'ready', data: [] },
+        activeTasksLoading: false,
+        activeTasksError: '后台任务状态同步失败，请重试。',
+      }),
+    );
+    const emptyErrText = visibleText(emptyErrHtml);
+    expect(inspectUiCopy(emptyErrText, 'main_card')).toEqual({ ok: true, surface: 'main_card', violations: [] });
+    expect(emptyErrText).toContain('后台任务状态同步失败，请重试。');
+    expect(emptyErrText).toContain('重试');
+    expect(emptyErrText).not.toContain('当前无后台运行中任务');
+
+    const partialItems: readonly HomeWorkItem[] = [
+      {
+        kind: 'run',
+        id: 'active:run:run-1',
+        title: '首批试用方案',
+        botName: '研究员',
+        spaceLabel: 'OpcOrbit',
+        status: { label: '运行中', tone: 'positive' },
+        botId: 'bot_researcher',
+        conversationId: 'conv-trial',
+        runId: 'run-1',
+      },
+    ];
+    const partialErrHtml = renderToStaticMarkup(
+      createElement(HomeWorkspace, {
+        ...baseHomeProps,
+        activeTasks: { status: 'ready', data: partialItems },
+        activeTasksLoading: false,
+        activeTasksError: '后台任务状态同步失败，请重试。',
+      }),
+    );
+    const partialErrText = visibleText(partialErrHtml);
+    expect(inspectUiCopy(partialErrText, 'main_card')).toEqual({ ok: true, surface: 'main_card', violations: [] });
+    expect(partialErrText).toContain('首批试用方案');
+    expect(partialErrText).toContain('运行中');
+    expect(partialErrText).toContain('部分任务或状态同步失败，可重试刷新。');
+    expect(partialErrText).toContain('重试');
+
+    // Web default omits activeTasks/loading/error completely
+    const webHtml = renderToStaticMarkup(createElement(HomeWorkspace, baseHomeProps));
+    const webText = visibleText(webHtml);
+    expect(webText).not.toContain('正在同步后台任务状态…');
+    expect(webText).not.toContain('后台任务状态同步失败，请重试。');
+    expect(webText).not.toContain('部分任务或状态同步失败，可重试刷新。');
+  });
+
+  it('guards inline runtime-health banner WCAG AA >= 4.5:1 contrast, reactive sync state, epoch/seq isolation & non-looping effect deps', () => {
+    const wbSource = fs.readFileSync(path.join(REPO_ROOT, 'app/cockpit/UnifiedWorkbench.tsx'), 'utf8');
+
+    // Strictly zero mutable ref failure tracking (NEW-R2-01 / e4365)
+    expect(wbSource).not.toContain('prefetchedRunsRef.current.failed');
+    expect(wbSource).not.toContain('prefetchedDecisionSourcesRef.current.failed');
+
+    // Epoch + monotonic seq + queued host retry + network error classifier + versioned decision check
+    expect(wbSource).toContain('adapterEpochRef');
+    expect(wbSource).toContain('isCurrentEpoch');
+    expect(wbSource).toContain('networkTripSeqRef');
+    expect(wbSource).toContain('retryQueuedHostRetryRef');
+    expect(wbSource).toContain('isNetworkFailureError');
+    expect(wbSource).toContain('verifiedDecisionOriginalSource(wb30DecisionSources[item.id], item.expectedVersion, currentProject)');
+
+    // Both NeedsYouDecisionCard call sites gate onMarkDecisionRead by writeLocked (Gemini S1-01)
+    const markReadMatches = wbSource.match(/onMarkDecisionRead=\{writeLocked \? undefined : adapter\.onMarkDecisionRead\}/g) ?? [];
+    expect(markReadMatches.length).toBe(2);
+
+    // Prefetch effect deps include runtimeWriteLocked and NEVER failedRunSync/failedDecisionSync/inFlightRunFetches
+    expect(wbSource).toContain('[adapter, trackedRunIdsSig, revision, runtimeWriteLocked]');
+    expect(wbSource).toContain('[adapter, isDesktop, pendingDecisionPrefetchSig, runtimeWriteLocked]');
+
+    // Cmd+K result button focus sync (#5114801229)
+    expect(wbSource).toContain('onFocus={() => setQuickIndex(idx)}');
+
+    // Light & dark runtime-health banner copy & contrast >= 4.5:1
+    expect(inspectUiCopy('本地运行时连接已断开，写入操作已暂停，未发送草稿已保留。', 'main_card').ok).toBe(true);
+    expect(inspectUiCopy('正在重新连接本地运行时，恢复核验前写入保持锁定。', 'main_card').ok).toBe(true);
+    expect(wbSource).toContain("background: '#fff3cd', color: '#663c00'");
+    expect(wbSource).toContain("background: '#7c2d12', color: '#ffffff'");
+    expect(wbSource).toContain("background: '#3b2314', color: '#fde68a'");
+    expect(wbSource).toContain("background: '#fef3c7', color: '#291507'");
+    expect(contrastRatio('#663c00', '#fff3cd')).toBeGreaterThanOrEqual(4.5);
+    expect(contrastRatio('#ffffff', '#7c2d12')).toBeGreaterThanOrEqual(4.5);
+    expect(contrastRatio('#fde68a', '#3b2314')).toBeGreaterThanOrEqual(4.5);
+    expect(contrastRatio('#291507', '#fef3c7')).toBeGreaterThanOrEqual(4.5);
+  });
+});
