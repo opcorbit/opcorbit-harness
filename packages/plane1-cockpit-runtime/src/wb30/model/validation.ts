@@ -98,6 +98,8 @@ const SETTLE_BUDGET_ALLOWED_KEYS: ReadonlySet<string> = new Set([
   'inputTokens',
   'outputTokens',
   'totalTokens',
+  'cachedInputTokens',
+  'actualModelVersion',
   'actualCostCents',
   'currency',
   'conversationId',
@@ -136,6 +138,7 @@ const RECORD_USAGE_ALLOWED_KEYS: ReadonlySet<string> = new Set([
   'inputTokens',
   'outputTokens',
   'totalTokens',
+  'cachedInputTokens',
   'costCents',
   'currency',
   'recordedAt',
@@ -697,6 +700,26 @@ export function parseSettleBudgetCmd(
   );
   if (!totalTokensRes.ok) return totalTokensRes;
 
+  const cachedInputTokensRes = parseOptionalNullableNonNegativeInt(
+    input,
+    'cachedInputTokens',
+    baseCmd.operationId,
+  );
+  if (!cachedInputTokensRes.ok) return cachedInputTokensRes;
+
+  const rawActualModelVersion = readOwn(input, 'actualModelVersion');
+  let actualModelVersion: string | undefined;
+  if (rawActualModelVersion !== undefined) {
+    if (!isValidWb30Identifier(rawActualModelVersion)) {
+      return wb30Err(
+        'VALIDATION_ERROR',
+        'actualModelVersion must be a valid identifier when provided.',
+        { operationId: baseCmd.operationId },
+      );
+    }
+    actualModelVersion = rawActualModelVersion;
+  }
+
   const costRes = parseNullableNonNegativeInt(
     readOwn(input, 'actualCostCents'),
     'actualCostCents',
@@ -772,6 +795,10 @@ export function parseSettleBudgetCmd(
       inputTokens: inputTokensRes.data,
       outputTokens: outputTokensRes.data,
       totalTokens: totalTokensRes.data,
+      ...(cachedInputTokensRes.data !== undefined
+        ? { cachedInputTokens: cachedInputTokensRes.data }
+        : {}),
+      ...(actualModelVersion !== undefined ? { actualModelVersion } : {}),
       actualCostCents: costRes.data,
       currency,
       ...(conversationId !== undefined ? { conversationId } : {}),
@@ -933,6 +960,13 @@ export function parseRecordUsageFromRunCmd(
   );
   if (!totalTokensRes.ok) return totalTokensRes;
 
+  const cachedInputTokensRes = parseOptionalNullableNonNegativeInt(
+    input,
+    'cachedInputTokens',
+    baseCmd.operationId,
+  );
+  if (!cachedInputTokensRes.ok) return cachedInputTokensRes;
+
   const costRes = parseNullableNonNegativeInt(
     readOwn(input, 'costCents'),
     'costCents',
@@ -1010,6 +1044,9 @@ export function parseRecordUsageFromRunCmd(
       inputTokens: inputTokensRes.data,
       outputTokens: outputTokensRes.data,
       totalTokens: totalTokensRes.data,
+      ...(cachedInputTokensRes.data !== undefined
+        ? { cachedInputTokens: cachedInputTokensRes.data }
+        : {}),
       costCents: costRes.data,
       currency,
       ...(conversationId !== undefined ? { conversationId } : {}),

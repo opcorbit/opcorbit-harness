@@ -73,6 +73,7 @@ export type ModelConfigResult = GetBotModelResult &
     connectionStatusReason: string | null;
     executionChannel: Wb30ExecutionChannel | null;
     updatedAt: string;
+    availableConnections?: readonly ModelConnectionDescriptor[];
   }>;
 
 export type UsageCostStatus = 'verified' | 'pending_verification';
@@ -86,6 +87,7 @@ export type BotUsageLedgerEntry = Wb30UsageLedgerEntry &
   Readonly<{
     modelVersion: string;
     tokens: number | null;
+    cachedInputTokens?: number | null;
     modelRevisionSnapshot: string;
     billingOwner: string;
     conversationId: string | null;
@@ -204,6 +206,8 @@ export type SettleBudgetCmd = Wb30Cmd &
     inputTokens: number | null;
     outputTokens: number | null;
     totalTokens: number | null;
+    cachedInputTokens?: number | null;
+    actualModelVersion?: string;
     actualCostCents: number | null;
     currency: string | null;
     conversationId?: string | null;
@@ -251,6 +255,7 @@ export type RecordUsageFromRunCmd = Wb30Cmd &
     inputTokens: number | null;
     outputTokens: number | null;
     totalTokens: number | null;
+    cachedInputTokens?: number | null;
     costCents: number | null;
     currency: string | null;
     recordedAt?: string;

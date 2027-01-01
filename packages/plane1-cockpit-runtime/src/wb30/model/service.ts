@@ -307,6 +307,9 @@ function toPublicUsageEntry(
     outputTokens: record.outputTokens,
     totalTokens: record.totalTokens,
     tokens: record.totalTokens,
+    ...(record.cachedInputTokens !== undefined
+      ? { cachedInputTokens: record.cachedInputTokens }
+      : {}),
     costCents: record.costCents,
     currency: record.currency,
     recordedAt: record.recordedAt,
@@ -405,6 +408,21 @@ export function createModelService(ports: ModelServicePorts): ModelService {
         ? connection.unavailableReason
         : 'connection_not_found';
 
+    const tenantConnections = await store.listConnections(actor.tenantId);
+    const availableConnections = Object.freeze(
+      tenantConnections
+        .filter(
+          (conn) =>
+            conn.tenantId === actor.tenantId &&
+            (requestedSpace !== null
+              ? isConnectionAllowedInSpace(conn, requestedSpace)
+              : visibleSpaces.some((space) =>
+                  isConnectionAllowedInSpace(conn, space),
+                )),
+        )
+        .map((conn) => Object.freeze(conn)),
+    );
+
     return wb30Ok(
       Object.freeze({
         botId: record.botId,
@@ -419,6 +437,7 @@ export function createModelService(ports: ModelServicePorts): ModelService {
         billingOwner: record.billingOwner,
         unavailablePolicyId: record.unavailablePolicyId,
         updatedAt: record.updatedAt,
+        availableConnections,
       }),
       200,
     );
@@ -1287,6 +1306,12 @@ export function createModelService(ports: ModelServicePorts): ModelService {
             inputTokens: cmd.inputTokens,
             outputTokens: cmd.outputTokens,
             totalTokens: cmd.totalTokens,
+            ...(cmd.cachedInputTokens !== undefined
+              ? { cachedInputTokens: cmd.cachedInputTokens }
+              : {}),
+            ...(cmd.actualModelVersion !== undefined
+              ? { actualModelVersion: cmd.actualModelVersion }
+              : {}),
             actualCostCents: cmd.actualCostCents,
             currency: cmd.currency,
             conversationId: cmd.conversationId ?? null,
@@ -1410,6 +1435,11 @@ export function createModelService(ports: ModelServicePorts): ModelService {
               cmd.requestId,
               tx,
             );
+            const existingSnap = await store.getRunSnapshot(
+              actor.tenantId,
+              existingResv.runId,
+              tx,
+            );
             const totalTokens = resolveTotalTokens(
               cmd.inputTokens,
               cmd.outputTokens,
@@ -1422,12 +1452,23 @@ export function createModelService(ports: ModelServicePorts): ModelService {
               existingLedger !== null &&
               existingLedger.lastReceiptId === cmd.settlementReceiptId
             ) {
+              const expectedActualModelVersion =
+                cmd.actualModelVersion ??
+                existingSnap?.actualModelVersion ??
+                existingLedger.actualModelVersion ??
+                existingResv.actualModelVersion;
+              const expectedCachedInputTokens =
+                cmd.cachedInputTokens !== undefined
+                  ? cmd.cachedInputTokens
+                  : existingLedger.cachedInputTokens;
               const sameValues =
                 existingLedger.costCents === cmd.actualCostCents &&
                 existingLedger.currency === cmd.currency &&
                 existingLedger.inputTokens === cmd.inputTokens &&
                 existingLedger.outputTokens === cmd.outputTokens &&
-                existingLedger.totalTokens === totalTokens;
+                existingLedger.totalTokens === totalTokens &&
+                existingLedger.cachedInputTokens === expectedCachedInputTokens &&
+                existingLedger.actualModelVersion === expectedActualModelVersion;
               if (!sameValues) {
                 return {
                   ok: false,
@@ -1501,6 +1542,16 @@ export function createModelService(ports: ModelServicePorts): ModelService {
               updatedAt: now,
             });
 
+            const resolvedActualModelVersion =
+              cmd.actualModelVersion ??
+              existingSnap?.actualModelVersion ??
+              existingLedger?.actualModelVersion ??
+              existingResv.actualModelVersion;
+            const nextCachedInputTokens =
+              cmd.cachedInputTokens !== undefined
+                ? cmd.cachedInputTokens
+                : existingLedger?.cachedInputTokens;
+
             // Always pin snapshot fields from the reservation (NEVER from current bot dropdown!).
             const ledgerRecord: StoredUsageLedgerRecord = Object.freeze({
               tenantId: actor.tenantId,
@@ -1514,14 +1565,17 @@ export function createModelService(ports: ModelServicePorts): ModelService {
               modelRevisionSnapshot: existingResv.modelRevisionSnapshot,
               configuredModelId: existingResv.configuredModelId,
               actualExecutionChannel: existingResv.actualExecutionChannel,
-              actualModelVersion: existingResv.actualModelVersion,
-              modelVersion: existingResv.actualModelVersion,
+              actualModelVersion: resolvedActualModelVersion,
+              modelVersion: resolvedActualModelVersion,
               connectionId: existingResv.connectionId,
               billingOwner: existingResv.billingOwner,
               inputTokens: cmd.inputTokens,
               outputTokens: cmd.outputTokens,
               totalTokens,
               tokens: totalTokens,
+              ...(nextCachedInputTokens !== undefined
+                ? { cachedInputTokens: nextCachedInputTokens }
+                : {}),
               costCents: isVerifiedCost ? cmd.actualCostCents : null,
               currency: cmd.currency,
               costStatus: isVerifiedCost ? 'verified' : 'pending_verification',
@@ -1535,16 +1589,12 @@ export function createModelService(ports: ModelServicePorts): ModelService {
             await store.saveBudgetReservation(updatedResv, tx);
             await store.upsertUsageEntry(ledgerRecord, tx);
 
-            // Finalize RunModelSnapshot lifecycle state while keeping model snapshot immutable.
-            const existingSnap = await store.getRunSnapshot(
-              actor.tenantId,
-              existingResv.runId,
-              tx,
-            );
+            // Finalize RunModelSnapshot lifecycle state while keeping configuredModelId & modelRevisionSnapshot immutable.
             if (existingSnap) {
               await store.saveRunSnapshot(
                 Object.freeze({
                   ...existingSnap,
+                  actualModelVersion: resolvedActualModelVersion,
                   runState: cmd.runState ?? 'completed',
                   finalizedAt: existingSnap.finalizedAt ?? now,
                 }),
@@ -1838,6 +1888,9 @@ export function createModelService(ports: ModelServicePorts): ModelService {
             inputTokens: cmd.inputTokens,
             outputTokens: cmd.outputTokens,
             totalTokens: cmd.totalTokens,
+            ...(cmd.cachedInputTokens !== undefined
+              ? { cachedInputTokens: cmd.cachedInputTokens }
+              : {}),
             costCents: cmd.costCents,
             currency: cmd.currency,
             recordedAt: cmd.recordedAt ?? null,
@@ -1935,10 +1988,15 @@ export function createModelService(ports: ModelServicePorts): ModelService {
 
               // Exact same receipt & metering data -> strict idempotent dedupe (0 double-booking).
               if (existing.lastReceiptId === cmd.receiptId) {
+                const expectedCachedInputTokens =
+                  cmd.cachedInputTokens !== undefined
+                    ? cmd.cachedInputTokens
+                    : existing.cachedInputTokens;
                 const sameMetrics =
                   existing.inputTokens === cmd.inputTokens &&
                   existing.outputTokens === cmd.outputTokens &&
                   existing.totalTokens === totalTokens &&
+                  existing.cachedInputTokens === expectedCachedInputTokens &&
                   existing.costCents === cmd.costCents &&
                   existing.currency === cmd.currency;
                 if (!sameMetrics) {
@@ -1993,6 +2051,11 @@ export function createModelService(ports: ModelServicePorts): ModelService {
             const corrected = existing !== null;
             const nextReceiptRev = (existing?.receiptRevision ?? 0) + 1;
 
+            const nextCachedInputTokens =
+              cmd.cachedInputTokens !== undefined
+                ? cmd.cachedInputTokens
+                : existing?.cachedInputTokens;
+
             const ledgerRecord: StoredUsageLedgerRecord = Object.freeze({
               tenantId: actor.tenantId,
               botId: cmd.botId,
@@ -2018,6 +2081,9 @@ export function createModelService(ports: ModelServicePorts): ModelService {
               outputTokens: cmd.outputTokens,
               totalTokens,
               tokens: totalTokens,
+              ...(nextCachedInputTokens !== undefined
+                ? { cachedInputTokens: nextCachedInputTokens }
+                : {}),
               costCents: isVerified ? cmd.costCents : null,
               currency: cmd.currency,
               costStatus: isVerified ? 'verified' : 'pending_verification',
@@ -2373,6 +2439,9 @@ export function createModelService(ports: ModelServicePorts): ModelService {
               outputTokens: nextOutputTokens,
               totalTokens: nextTotalTokens,
               tokens: nextTotalTokens,
+              ...(existingLedger?.cachedInputTokens !== undefined
+                ? { cachedInputTokens: existingLedger.cachedInputTokens }
+                : {}),
               costCents: isVerified ? cmd.costCents : null,
               currency: cmd.currency,
               costStatus: isVerified ? 'verified' : 'pending_verification',
