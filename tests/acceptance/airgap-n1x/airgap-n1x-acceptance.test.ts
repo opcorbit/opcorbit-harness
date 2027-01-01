@@ -2,6 +2,7 @@ import dns from 'node:dns';
 import http from 'node:http';
 import https from 'node:https';
 import net from 'node:net';
+import tls from 'node:tls';
 import { NextRequest } from 'next/server';
 import { describe, expect, it, vi } from 'vitest';
 import {
@@ -53,18 +54,40 @@ const rawFinalResponse = JSON.stringify({
 });
 
 describe('T4 N1X process-level airgap acceptance', () => {
-  it('blocks all tested public dial APIs before I/O, including raw sockets and DNS', () => {
+  it('blocks all tested public dial APIs before I/O, including raw sockets, TLS, custom lookup, and DNS', () => {
     const probe = installLoopbackProbe();
+    const lookupAllSpy = vi.fn((
+      _host: string,
+      _options: dns.LookupAllOptions,
+      callback: (err: NodeJS.ErrnoException | null, addresses: dns.LookupAddress[]) => void,
+    ) => {
+      callback(null, [{ address: '203.0.113.10', family: 4 }]);
+    });
+    const lookupOneSpy = vi.fn<net.LookupFunction>((_host, _options, callback) => {
+      callback(null, '203.0.113.10', 4);
+    });
+    const lookupAllExternal = lookupAllSpy as unknown as net.LookupFunction;
+    const lookupOneExternal: net.LookupFunction = lookupOneSpy;
     try {
       const external = 'http://n1x-public.example.invalid/v1/chat/completions';
       const externalHost = new URL(external).hostname;
       const attempts = [
         ['fetch', () => fetch(new Request(external))],
         ['http.request', () => http.request(new URL(external))],
+        ['http.request', () => http.request('http://8.8.8.8/', { host: '127.0.0.1' })],
+        ['http.request', () => http.request({ host: '127.0.0.1', port: 80, lookup: lookupOneExternal })],
         ['https.request', () => https.request({ hostname: externalHost })],
         ['http.get', () => http.get('http://localhost', { hostname: externalHost })],
         ['https.get', () => https.get(new URL(external.replace('http:', 'https:')))],
         ['Socket.connect', () => net.connect({ host: externalHost, port: 443 })],
+        ['Socket.connect', () => net.connect({ port: 53, hostname: '8.8.8.8' } as unknown as net.NetConnectOpts)],
+        [
+          'Socket.connect',
+          () => net.connect({ port: 53, hostname: '2001:4860:4860::8888' } as unknown as net.NetConnectOpts),
+        ],
+        ['Socket.connect', () => net.connect({ port: 443, host: 'localhost', lookup: lookupAllExternal })],
+        ['Socket.connect', () => net.connect({ port: 443, host: 'localhost', lookup: lookupOneExternal })],
+        ['Socket.connect', () => tls.connect({ port: 443, host: 'localhost', lookup: lookupOneExternal })],
         ['Socket.connect', () => net.createConnection(443, externalHost)],
         ['Socket.connect', () => new net.Socket().connect(443, externalHost)],
         ['dns.lookup', () => dns.lookup(externalHost, () => {})],
@@ -72,9 +95,25 @@ describe('T4 N1X process-level airgap acceptance', () => {
         ['dns.resolve4', () => new dns.Resolver().resolve4(externalHost, () => {})],
         ['dns.resolve6', () => new dns.promises.Resolver().resolve6(externalHost)],
       ] as const;
-      for (const [api, attempt] of attempts) expect(attempt).toThrow(`AIRGAP_BLOCKED: ${api}`);
+      for (const [api, attempt] of attempts) {
+        let created: { destroy?: () => void } | undefined;
+        try {
+          expect(() => {
+            const result = attempt();
+            if (result && typeof result === 'object' && 'destroy' in result) {
+              created = result as { destroy?: () => void };
+            }
+          }).toThrow(`AIRGAP_BLOCKED: ${api}`);
+        } finally {
+          created?.destroy?.();
+        }
+      }
       expect(probe.blocked).toEqual(attempts.map(([api]) => api));
+      expect(probe.observed).toEqual([]);
+      expect(lookupAllSpy).not.toHaveBeenCalled();
+      expect(lookupOneSpy).not.toHaveBeenCalled();
     } finally {
+      probe.restore();
       probe.restore();
     }
   });
