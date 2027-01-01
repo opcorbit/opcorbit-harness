@@ -56,6 +56,8 @@ export interface Plane1ClientHealthResponse {
   readonly ok: true;
   readonly plane: 'plane1';
   readonly ip01?: Ip01HealthStatus;
+  readonly wb30Enabled?: boolean;
+  readonly wb30LiveByosEnabled?: boolean;
   readonly executionMode: ExecutionMode;
   readonly formalExecutorReady?: {
     readonly byok: boolean;

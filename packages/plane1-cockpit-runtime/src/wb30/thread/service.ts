@@ -176,6 +176,14 @@ export type Wb30ThreadConversationSummary = Readonly<{
   updatedAt: string;
 }>;
 
+export type Wb30WorkspaceSearchHit = Readonly<{
+  conversationId: string;
+  botId: string;
+  id: string;
+  timestamp: string;
+  content: string;
+}>;
+
 export type Wb30ArtifactRefResolver = (
   actor: Wb30ActorContext,
   input: Readonly<{ conversationId: string; space: Wb30Space; botId: string }>,
@@ -388,6 +396,15 @@ export interface Wb30ThreadService extends ThreadReadPort {
     actor: Wb30ActorContext,
     filter?: Readonly<{ space?: Wb30Space; botId?: string }>,
   ): Promise<Wb30Result<readonly Wb30ThreadConversationSummary[]>>;
+
+  /**
+   * Read-only scoped full-text substring search over authorized conversation messages.
+   * Enforces tenant, space, and personal-space owner isolation.
+   */
+  searchAuthorizedMessages(
+    actor: Wb30ActorContext,
+    input: Readonly<{ space: Wb30Space; query: string; limit?: number }>,
+  ): Promise<Wb30Result<readonly Wb30WorkspaceSearchHit[]>>;
 
   /**
    * Read-only per-requestId usage ledger view (1 entry per unique requestId; ready for B3).
@@ -2521,6 +2538,59 @@ export function createThreadService(ports: Wb30ThreadServicePorts): Wb30ThreadSe
     return wb30Ok(Object.freeze(items), 200);
   }
 
+  async function searchAuthorizedMessages(
+    actor: Wb30ActorContext,
+    input: Readonly<{ space: Wb30Space; query: string; limit?: number }>,
+  ): Promise<Wb30Result<readonly Wb30WorkspaceSearchHit[]>> {
+    const baseAuth = await ports.authorize(actor, null);
+    if (!baseAuth.ok) return baseAuth;
+
+    const parsedSpace = parseSpace(input.space);
+    if (!parsedSpace.ok) return parsedSpace;
+    const spaceAuth = await ports.authorize(actor, parsedSpace.data);
+    if (!spaceAuth.ok) return spaceAuth;
+    const targetSpace = parsedSpace.data;
+
+    const trimmedQuery = typeof input.query === 'string' ? input.query.trim() : '';
+    if (trimmedQuery.length < 1 || trimmedQuery.length > 256 || trimmedQuery.includes('\u0000')) {
+      return wb30Err('VALIDATION_ERROR', 'Search query must be a non-empty string (1..256 chars).');
+    }
+    if (input.limit !== undefined && (!Number.isInteger(input.limit) || input.limit < 1)) {
+      return wb30Err('VALIDATION_ERROR', 'Search limit must be a positive integer.');
+    }
+    const maxHits = Math.min(input.limit ?? 100, 100);
+    const needleLower = trimmedQuery.toLowerCase();
+
+    const hits: Wb30WorkspaceSearchHit[] = [];
+    for (const conv of conversations.values()) {
+      if (conv.tenantId !== actor.tenantId || !spacesEqual(conv.space, targetSpace)) continue;
+      if (conv.space.kind === 'personal' && conv.ownerActorId !== actor.actorId) continue;
+      for (const msg of conv.messages) {
+        const matchIdx = msg.text.toLowerCase().indexOf(needleLower);
+        if (matchIdx < 0) continue;
+        const start = Math.min(Math.max(0, matchIdx - 48), msg.text.length);
+        hits.push(
+          Object.freeze({
+            conversationId: conv.conversationId,
+            botId: conv.botId,
+            id: msg.ref.messageId,
+            timestamp: msg.createdAt,
+            content: msg.text.slice(start, start + 384),
+          }),
+        );
+      }
+    }
+
+    hits.sort((a, b) =>
+      a.timestamp !== b.timestamp
+        ? a.timestamp > b.timestamp ? -1 : 1
+        : a.id !== b.id
+          ? a.id < b.id ? -1 : 1
+          : a.conversationId < b.conversationId ? -1 : a.conversationId > b.conversationId ? 1 : 0,
+    );
+    return wb30Ok(Object.freeze(hits.slice(0, maxHits)), 200);
+  }
+
   async function listUsageLedger(
     actor: Wb30ActorContext,
     filter?: Readonly<{ botId?: string; conversationId?: string }>,
@@ -2761,6 +2831,7 @@ export function createThreadService(ports: Wb30ThreadServicePorts): Wb30ThreadSe
     getRun,
     stopRun,
     listRecentConversations,
+    searchAuthorizedMessages,
     listUsageLedger,
     getUsageByRequestId,
     recordAssistantReply,
