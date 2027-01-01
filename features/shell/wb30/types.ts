@@ -27,6 +27,7 @@ export interface NavBot extends NavItem {
 export interface NavConversation extends NavItem {
   readonly scope: NavContext & { readonly botId: string; readonly conversationId: string };
   readonly unread?: boolean;
+  readonly runIndicator?: 'running' | 'needs_decision' | 'idle';
 }
 
 export interface NavGroup<T> {

@@ -21,6 +21,7 @@ interface HarnessRenderConfig {
   readonly chromeVariant: 'desktop' | 'web';
   readonly executionChannel: 'byos_internal_self_use' | 'byok' | 'offline-stub';
   readonly fixturePreset?: 'default' | 'raw-ids-and-english-bots';
+  readonly runtimePreset?: 'default' | 'live-status-and-tasks' | 'empty-tasks';
   readonly simulateIp01Offline?: boolean;
   readonly modelExecutionChannelOverride?: 'byos_internal_self_use' | 'byok' | 'offline-stub' | null;
   readonly omitBotOverview?: boolean;
@@ -608,4 +609,147 @@ test('E-T3-01 (web chrome zero regression on C03): keeps .wb30-turn-actions, top
   expect(webFallbackDirText).toContain('研究员');
   expect(webFallbackDirText).toContain('Acme Custom Analyst');
   expect(webFallbackDirText).toContain('Tracks weekly SaaS pricing');
+});
+
+function parseRgb(cssColor: string): readonly [number, number, number] {
+  const m = /rgba?\(\s*([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)/i.exec(cssColor);
+  if (!m) throw new Error(`Unable to parse RGB color: ${cssColor}`);
+  return [Number(m[1]), Number(m[2]), Number(m[3])];
+}
+
+function rgbContrastRatio(fgCss: string, bgCss: string): number {
+  const lum = (rgb: readonly [number, number, number]) => {
+    const [r, g, b] = rgb.map((v) => {
+      const s = v / 255;
+      return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+    });
+    return 0.2126 * r! + 0.7152 * g! + 0.0722 * b!;
+  };
+  const l1 = lum(parseRgb(fgCss));
+  const l2 = lum(parseRgb(bgCss));
+  return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+}
+
+test('E-T2-01 (desktop live status indicators & H01 side-by-side active tasks · light & dark)', async ({ page }) => {
+  for (const theme of ['light', 'dark'] as const) {
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await mountWorkbench(page, {
+      chromeVariant: 'desktop',
+      executionChannel: 'byos_internal_self_use',
+      runtimePreset: 'live-status-and-tasks',
+      theme,
+    });
+
+    const agendaSection = page.getByTestId('home-agenda-section');
+    const tasksSection = page.getByTestId('home-active-tasks');
+    await expect(agendaSection).toBeVisible();
+    await expect(tasksSection).toBeVisible();
+    await expect(tasksSection.getByRole('heading', { name: '后台进行中任务' })).toBeVisible();
+    await expect(tasksSection.getByRole('button', { name: /首批试用方案/ })).toBeVisible();
+    await expect(tasksSection).toContainText('研究员 · OpcOrbit');
+    await expect(tasksSection).toContainText('运行中');
+
+    // Inspect H01 copy hygiene in both light and dark themes
+    const h01Text = await readVisibleSurfaceText(page);
+    expect(inspectUiCopy(h01Text, 'main_card')).toEqual({ ok: true, surface: 'main_card', violations: [] });
+    expect(h01Text).not.toContain('部分接入');
+
+    // Physical side-by-side dual-column layout at 1440x900
+    const agendaBox = (await agendaSection.boundingBox())!;
+    const tasksBox = (await tasksSection.boundingBox())!;
+    expect(Math.abs(agendaBox.y - tasksBox.y)).toBeLessThanOrEqual(4);
+    expect(agendaBox.x + agendaBox.width).toBeLessThanOrEqual(tasksBox.x + 1);
+    expect(Math.abs(agendaBox.width - tasksBox.width)).toBeLessThanOrEqual(4);
+
+    // Computed contrast >= 4.5:1 for active task status badge
+    const badgeColors = await tasksSection.locator('span', { hasText: '运行中' }).first().evaluate((el) => {
+      const style = getComputedStyle(el);
+      return { color: style.color, backgroundColor: style.backgroundColor };
+    });
+    expect(rgbContrastRatio(badgeColors.color, badgeColors.backgroundColor)).toBeGreaterThanOrEqual(4.5);
+
+    // Narrow viewport (< 720px container width with sidebar expanded) stacks vertically without overflow
+    await page.setViewportSize({ width: 980, height: 640 });
+    const narrowAgendaBox = (await agendaSection.boundingBox())!;
+    const narrowTasksBox = (await tasksSection.boundingBox())!;
+    expect(narrowTasksBox.y).toBeGreaterThanOrEqual(narrowAgendaBox.y + narrowAgendaBox.height - 1);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+    await page.setViewportSize({ width: 1440, height: 900 });
+
+    // Click active background task in H01 -> jumps directly to conversation A (C03)
+    await tasksSection.getByRole('button', { name: /首批试用方案/ }).click();
+    await expect(page.getByRole('heading', { name: '首批试用方案' })).toBeVisible();
+
+    // Left sidebar shows precise per-conversation indicators: A=running, B=needs_decision, sibling C=idle (NO botId broadcast!)
+    const chatNav = page.getByRole('navigation', { name: '对话导航' });
+    const rowA = chatNav.getByRole('button', { name: '首批试用方案', exact: true });
+    const rowB = chatNav.getByRole('button', { name: '定价复核讨论', exact: true });
+    const rowC = chatNav.getByRole('button', { name: '历史归档讨论', exact: true });
+
+    const indA = rowA.locator('[data-run-indicator="running"]');
+    const indB = rowB.locator('[data-run-indicator="needs_decision"]');
+    const indC = rowC.locator('[data-run-indicator="idle"]');
+    await expect(indA).toBeVisible();
+    await expect(indA).toHaveAttribute('aria-label', '运行中');
+    await expect(indB).toBeVisible();
+    await expect(indB).toHaveAttribute('aria-label', '待决定');
+    await expect(indC).toBeVisible();
+    await expect(indC).toHaveAttribute('aria-label', '空闲');
+    await expect(rowC.locator('[data-run-indicator="running"]')).toHaveCount(0);
+    await expect(rowC.locator('[data-run-indicator="needs_decision"]')).toHaveCount(0);
+
+    // Verify 8x8 dot geometry and computed contrast >= 4.5:1 against row/panel backgrounds
+    for (const [indicator, mode] of [
+      [indA, 'fill'],
+      [indB, 'fill'],
+      [indC, 'border'],
+    ] as const) {
+      const box = (await indicator.boundingBox())!;
+      expect(Math.round(box.width)).toBe(8);
+      expect(Math.round(box.height)).toBe(8);
+      const colors = await indicator.evaluate((el, colorMode) => {
+        const indStyle = getComputedStyle(el);
+        const fg = colorMode === 'border' ? indStyle.borderTopColor : indStyle.backgroundColor;
+        const row = el.closest('button');
+        const panel = el.closest('aside');
+        const rowBg = row ? getComputedStyle(row).backgroundColor : 'rgba(0, 0, 0, 0)';
+        const panelBg = panel ? getComputedStyle(panel).backgroundColor : 'rgb(247, 248, 250)';
+        const bg = rowBg && !rowBg.endsWith(', 0)') && rowBg !== 'transparent' ? rowBg : panelBg;
+        return { fg, bg };
+      }, mode);
+      expect(rgbContrastRatio(colors.fg, colors.bg)).toBeGreaterThanOrEqual(4.5);
+    }
+
+    const c03Text = await readVisibleSurfaceText(page);
+    expect(inspectUiCopy(c03Text, 'main_card')).toEqual({ ok: true, surface: 'main_card', violations: [] });
+  }
+});
+
+test('E-T2-01 (desktop honest empty tasks + web chrome zero regression)', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await mountWorkbench(page, {
+    chromeVariant: 'desktop',
+    executionChannel: 'byos_internal_self_use',
+    runtimePreset: 'empty-tasks',
+    theme: 'light',
+  });
+
+  const tasksSection = page.getByTestId('home-active-tasks');
+  await expect(tasksSection).toBeVisible();
+  await expect(tasksSection).toContainText('当前无后台运行中任务');
+  const emptyText = await readVisibleSurfaceText(page);
+  expect(inspectUiCopy(emptyText, 'main_card')).toEqual({ ok: true, surface: 'main_card', violations: [] });
+  expect(emptyText).not.toContain('部分接入');
+
+  // Web chrome must NOT expose desktop dual-column active tasks or sidebar run indicators
+  await mountWorkbench(page, {
+    chromeVariant: 'web',
+    executionChannel: 'offline-stub',
+    runtimePreset: 'live-status-and-tasks',
+    theme: 'light',
+  });
+  await expect(page.getByTestId('home-overview-pair')).toHaveCount(0);
+  await expect(page.getByTestId('home-active-tasks')).toHaveCount(0);
+  await page.getByRole('navigation', { name: '主导航' }).getByRole('button', { name: '对话' }).click();
+  await expect(page.locator('[data-run-indicator]')).toHaveCount(0);
 });

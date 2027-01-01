@@ -12,6 +12,7 @@ import type { BotDirectoryIcon } from '@features/administration/wb30/directory/t
 import type { ProfileBotIcon, ProfileBotTone } from '@features/administration/wb30/profile/types';
 import type { NavBot } from '@features/shell/wb30/types';
 import type { HomeVerifiedOriginalSource } from '@features/today/wb30/types';
+import type { NavConversationRunIndicator } from './host-contract';
 
 export type Thread = WorkspaceIndex['threads'][number];
 type Bot = Plane1CockpitClientState['bots'][number];
@@ -303,12 +304,16 @@ export function recentConversations(
   threads: readonly (Thread & {
     readonly space?: { readonly kind: 'personal' } | { readonly kind: 'project'; readonly projectId: string };
   })[],
+  indicatorByConversationId?:
+    | Readonly<Record<string, NavConversationRunIndicator>>
+    | ((conversationId: string) => NavConversationRunIndicator | undefined),
 ) {
   const groups = new Map<
     string,
     Array<{
       id: string;
       label: string;
+      runIndicator?: NavConversationRunIndicator;
       scope: { projectId?: string; botId: string; conversationId: string };
     }>
   >();
@@ -321,9 +326,18 @@ export function recentConversations(
         : thread.space?.kind === 'project'
           ? thread.space.projectId
           : projectId;
+    const runIndicator =
+      typeof indicatorByConversationId === 'function'
+        ? indicatorByConversationId(thread.conversationId)
+        : indicatorByConversationId
+          ? (Object.hasOwn(indicatorByConversationId, thread.conversationId)
+              ? indicatorByConversationId[thread.conversationId]
+              : 'idle')
+          : undefined;
     items.push({
       id: thread.conversationId,
       label: thread.title,
+      ...(runIndicator ? { runIndicator } : {}),
       scope: {
         ...(scopeProjectId ? { projectId: scopeProjectId } : {}),
         botId: thread.botId,

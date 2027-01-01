@@ -15,6 +15,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
 import { INTERNAL_SELF_USE_NOTICE } from '../../contracts/identity';
 import { inspectUiCopy } from '../../contracts/ui-copy-guard';
+import { recentConversations } from '../../app/cockpit/wb30/scope';
 import { ChatWorkspace } from '../../features/assignment/wb30/chat/ChatWorkspace';
 import { WorkComposer } from '../../features/assignment/wb30/chat/WorkComposer';
 import { createChatSubmissionGate } from '../../features/assignment/wb30/chat/submission';
@@ -23,6 +24,8 @@ import { BotProfile } from '../../features/administration/wb30/profile/BotProfil
 import { Overview } from '../../features/administration/wb30/profile/Overview';
 import type { BotProfileProps, ProfileBot, ProfileOverview } from '../../features/administration/wb30/profile/types';
 import { WorkbenchNav } from '../../features/shell/wb30/WorkbenchNav';
+import { HomeWorkspace } from '../../features/today/wb30/HomeWorkspace';
+import type { HomeWorkItem, HomeWorkspaceProps } from '../../features/today/wb30/types';
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(TEST_DIR, '../..');
@@ -76,7 +79,7 @@ function extractRuleTokens(css: string, selectorRegex: RegExp): Record<string, s
     throw new Error(`Missing CSS rule block for ${selectorRegex}`);
   }
   const tokens: Record<string, string> = {};
-  const propRe = /(--wb30-[a-z0-9-]+)\s*:\s*(#[0-9a-fA-F]{3,6})\s*;/g;
+  const propRe = /(--(?:wb30|home)-[a-z0-9-]+)\s*:\s*(#[0-9a-fA-F]{3,6})\s*;/g;
   let propMatch: RegExpExecArray | null;
   while ((propMatch = propRe.exec(match[1])) !== null) {
     if (propMatch[1] && propMatch[2]) {
@@ -586,5 +589,254 @@ describe('E-T3-01 (unit): ChatWorkspace desktop compact footer & top channel ded
     expect(wbSource).toMatch(/const turnRunId = wb30TurnMessage\s*\?\s*\(turnPanel\?\.source\?\.runId \?\? wb30TurnMessage\.runId \?\? undefined\)/);
     expect(wbSource).toMatch(/card\.targetLabel\s*\?\s*\{\s*targetLabel:\s*formatSpaceDisplayName\(/);
     expect(wbSource).not.toContain("b.name !== meta.name ? b.name + ' · '");
+  });
+});
+
+describe('E-T2-01 (unit): sidebar run indicators, H01 dual-column active tasks, WCAG AA >= 4.5:1 & Web zero regression', () => {
+  const baseHomeProps: HomeWorkspaceProps = {
+    theme: 'light',
+    page: 'overview',
+    onNavigate: () => {},
+    displayName: 'Zane',
+    localHour: 10,
+    today: '2026-12-30',
+    inbox: { status: 'ready', data: [] },
+    agenda: {
+      status: 'ready',
+      data: [{ kind: 'task', id: 'task-1', title: '复核试用客户名单', day: '2026-12-30', time: '14:00', done: false }],
+    },
+    continuations: { status: 'ready', data: [] },
+    favorites: { status: 'ready', data: [] },
+    recent: { status: 'ready', data: [] },
+    onOpenDecision: () => {},
+    onOpenItem: () => {},
+    onClosePanel: () => {},
+  };
+
+  it('recentConversations attaches optional runIndicator without breaking legacy callers or prototype keys', () => {
+    const sampleThreads = [
+      { conversationId: 'conv-a', botId: 'bot_researcher', title: '会话 A', updatedAt: '2026-12-30T10:00:00.000Z' },
+      { conversationId: 'conv-b', botId: 'bot_researcher', title: '会话 B', updatedAt: '2026-12-30T09:00:00.000Z' },
+      { conversationId: 'toString', botId: 'bot_researcher', title: '原型键防污染', updatedAt: '2026-12-30T08:00:00.000Z' },
+    ] as const;
+
+    const legacyItems = recentConversations('wb30-opcorbit', sampleThreads).flatMap((g) => g.items);
+    expect(legacyItems.every((item) => item.runIndicator === undefined)).toBe(true);
+
+    const mappedItems = recentConversations('wb30-opcorbit', sampleThreads, {
+      'conv-a': 'running',
+      'conv-b': 'needs_decision',
+    }).flatMap((g) => g.items);
+    expect(mappedItems.find((i) => i.id === 'conv-a')?.runIndicator).toBe('running');
+    expect(mappedItems.find((i) => i.id === 'conv-b')?.runIndicator).toBe('needs_decision');
+    expect(mappedItems.find((i) => i.id === 'toString')?.runIndicator).toBe('idle');
+
+    const fnItems = recentConversations('wb30-opcorbit', sampleThreads, (cid) =>
+      cid === 'conv-a' ? 'running' : 'idle',
+    ).flatMap((g) => g.items);
+    expect(fnItems.find((i) => i.id === 'conv-a')?.runIndicator).toBe('running');
+    expect(fnItems.find((i) => i.id === 'conv-b')?.runIndicator).toBe('idle');
+  });
+
+  it('WorkbenchNav renders running/needs_decision/idle indicators with accessible labels and preserves zero-indicator Web baseline', () => {
+    const withIndicatorsHtml = renderToStaticMarkup(
+      createElement(WorkbenchNav, {
+        activeSection: 'chat',
+        collapsed: false,
+        theme: 'light',
+        suppressPartialNotices: true,
+        chat: {
+          bots: { status: 'ready', value: [{ id: 'bot_researcher', label: '研究员', icon: 'book' }] },
+          pinned: {
+            status: 'ready',
+            value: [
+              {
+                id: 'conv-pin',
+                label: '置顶运行会话',
+                runIndicator: 'running',
+                scope: { projectId: 'wb30-opcorbit', botId: 'bot_researcher', conversationId: 'conv-pin' },
+              },
+            ],
+          },
+          recent: {
+            status: 'ready',
+            value: [
+              {
+                id: '今天',
+                label: '今天',
+                items: [
+                  {
+                    id: 'conv-run',
+                    label: '首批试用方案',
+                    runIndicator: 'running',
+                    scope: { projectId: 'wb30-opcorbit', botId: 'bot_researcher', conversationId: 'conv-run' },
+                  },
+                  {
+                    id: 'conv-dec',
+                    label: '定价复核讨论',
+                    runIndicator: 'needs_decision',
+                    scope: { projectId: 'wb30-opcorbit', botId: 'bot_researcher', conversationId: 'conv-dec' },
+                  },
+                  {
+                    id: 'conv-idle',
+                    label: '历史归档讨论',
+                    runIndicator: 'idle',
+                    scope: { projectId: 'wb30-opcorbit', botId: 'bot_researcher', conversationId: 'conv-idle' },
+                  },
+                ],
+              },
+            ],
+          },
+        },
+        onNavigate: () => {},
+        onCollapsedChange: () => {},
+      }),
+    );
+
+    expect(inspectUiCopy(visibleText(withIndicatorsHtml), 'navigation')).toEqual({
+      ok: true,
+      surface: 'navigation',
+      violations: [],
+    });
+    expect(withIndicatorsHtml).toContain('data-run-indicator="running"');
+    expect(withIndicatorsHtml).toContain('data-run-indicator="needs_decision"');
+    expect(withIndicatorsHtml).toContain('data-run-indicator="idle"');
+    expect(withIndicatorsHtml).toContain('aria-label="运行中"');
+    expect(withIndicatorsHtml).toContain('aria-label="待决定"');
+    expect(withIndicatorsHtml).toContain('aria-label="空闲"');
+    expect(withIndicatorsHtml).toContain('aria-label="首批试用方案"');
+    expect(withIndicatorsHtml).toContain('aria-describedby=');
+
+    const webNoIndicatorsHtml = renderToStaticMarkup(
+      createElement(WorkbenchNav, {
+        activeSection: 'chat',
+        collapsed: false,
+        theme: 'light',
+        chat: {
+          bots: { status: 'ready', value: [{ id: 'bot_researcher', label: '研究员', icon: 'book' }] },
+          pinned: { status: 'ready', value: [] },
+          recent: {
+            status: 'ready',
+            value: [
+              {
+                id: '今天',
+                label: '今天',
+                items: [
+                  {
+                    id: 'conv-web',
+                    label: '首批试用方案',
+                    scope: { projectId: 'wb30-opcorbit', botId: 'bot_researcher', conversationId: 'conv-web' },
+                  },
+                ],
+              },
+            ],
+          },
+        },
+        onNavigate: () => {},
+        onCollapsedChange: () => {},
+      }),
+    );
+    expect(webNoIndicatorsHtml).not.toContain('data-run-indicator');
+  });
+
+  it('HomeWorkspace renders dual-column 今日安排 + 后台进行中任务 (populated & honest empty) and keeps Web default unchanged', () => {
+    const activeItems: readonly HomeWorkItem[] = [
+      {
+        kind: 'run',
+        id: 'active:run:run-1',
+        title: '首批试用方案',
+        meta: '研究员 · OpcOrbit',
+        status: { label: '运行中', tone: 'positive' },
+        botId: 'bot_researcher',
+        conversationId: 'conv-run',
+      },
+      {
+        kind: 'run',
+        id: 'active:bot:bot_engineer',
+        title: '工程师 等待确认',
+        meta: '工程师 · OpcOrbit',
+        status: { label: '待决定', tone: 'warm' },
+        botId: 'bot_engineer',
+      },
+    ];
+
+    const populatedHtml = renderToStaticMarkup(
+      createElement(HomeWorkspace, {
+        ...baseHomeProps,
+        activeTasks: { status: 'ready', data: activeItems },
+      }),
+    );
+    const populatedText = visibleText(populatedHtml);
+    expect(inspectUiCopy(populatedText, 'main_card')).toEqual({ ok: true, surface: 'main_card', violations: [] });
+    expect(populatedHtml).toContain('data-testid="home-overview-pair"');
+    expect(populatedHtml).toContain('data-testid="home-active-tasks"');
+    expect(populatedText).toContain('今日安排');
+    expect(populatedText).toContain('查看日程');
+    expect(populatedText).toContain('后台进行中任务');
+    expect(populatedText).toContain('2 项');
+    expect(populatedText).toContain('首批试用方案');
+    expect(populatedText).toContain('研究员 · OpcOrbit');
+    expect(populatedText).toContain('运行中');
+    expect(populatedText).toContain('待决定');
+    expect(populatedText).not.toContain('当前无后台运行中任务');
+
+    const emptyHtml = renderToStaticMarkup(
+      createElement(HomeWorkspace, {
+        ...baseHomeProps,
+        activeTasks: { status: 'ready', data: [] },
+      }),
+    );
+    const emptyText = visibleText(emptyHtml);
+    expect(inspectUiCopy(emptyText, 'main_card')).toEqual({ ok: true, surface: 'main_card', violations: [] });
+    expect(emptyHtml).toContain('data-testid="home-overview-pair"');
+    expect(emptyText).toContain('后台进行中任务');
+    expect(emptyText).toContain('当前无后台运行中任务');
+    expect(emptyText).not.toContain('部分接入');
+
+    // Web default regression check: omitting activeTasks keeps original single-column layout
+    const webHtml = renderToStaticMarkup(createElement(HomeWorkspace, baseHomeProps));
+    expect(webHtml).not.toContain('data-testid="home-overview-pair"');
+    expect(webHtml).not.toContain('data-testid="home-active-tasks"');
+    expect(visibleText(webHtml)).not.toContain('后台进行中任务');
+    expect(visibleText(webHtml)).not.toContain('当前无后台运行中任务');
+    expect(visibleText(webHtml)).toContain('今日安排');
+  });
+
+  it('guarantees WCAG AA >= 4.5:1 contrast for light/dark status indicators & task badges and respects prefers-reduced-motion', () => {
+    const navCss = fs.readFileSync(path.join(REPO_ROOT, 'features/shell/wb30/WorkbenchNav.module.css'), 'utf8');
+    const homeCss = fs.readFileSync(path.join(REPO_ROOT, 'features/today/wb30/home.module.css'), 'utf8');
+
+    const navLight = extractRuleTokens(navCss, /\.shell\s*\{([^}]+)\}/);
+    const navDark = extractRuleTokens(navCss, /\.shell\[data-theme='dark'\]\s*\{([^}]+)\}/);
+    for (const tokens of [navLight, navDark]) {
+      const surfaces = [tokens['--wb30-panel']!, tokens['--wb30-hover']!, tokens['--wb30-selected']!];
+      for (const fgKey of ['--wb30-status-running', '--wb30-status-decision', '--wb30-status-idle'] as const) {
+        for (const bg of surfaces) {
+          expect(contrastRatio(tokens[fgKey]!, bg), `${fgKey} vs ${bg}`).toBeGreaterThanOrEqual(4.5);
+        }
+      }
+    }
+    expect(navCss).toMatch(/@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{[\s\S]*animation:\s*none/);
+
+    const homeLight = extractRuleTokens(homeCss, /\.root\s*\{([^}]+)\}/);
+    const homeDark = extractRuleTokens(homeCss, /\.root\[data-theme='dark'\]\s*\{([^}]+)\}/);
+    for (const tokens of [homeLight, homeDark]) {
+      expect(contrastRatio(tokens['--home-task-badge-running-fg']!, tokens['--home-task-badge-running-bg']!)).toBeGreaterThanOrEqual(4.5);
+      expect(contrastRatio(tokens['--home-task-badge-warm-fg']!, tokens['--home-task-badge-warm-bg']!)).toBeGreaterThanOrEqual(4.5);
+      expect(contrastRatio(tokens['--home-task-badge-neutral-fg']!, tokens['--home-task-badge-neutral-bg']!)).toBeGreaterThanOrEqual(4.5);
+      const cardBg = tokens['--home-task-card-bg']!;
+      expect(contrastRatio(tokens['--home-text']!, cardBg)).toBeGreaterThanOrEqual(4.5);
+      expect(contrastRatio(tokens['--home-muted']!, cardBg)).toBeGreaterThanOrEqual(4.5);
+      expect(contrastRatio(tokens['--home-faint']!, cardBg)).toBeGreaterThanOrEqual(4.5);
+    }
+    expect(homeCss).toMatch(/@container\s*\(min-width:\s*720px\)\s*\{[\s\S]*\.overviewPair\s*\{[^}]*repeat\(2,\s*minmax\(0,\s*1fr\)\)/);
+  });
+
+  it('guards UnifiedWorkbench.tsx wiring of projectWorkbenchRuntime, verified decisionConversationMap, and desktop-only activeTasks/indicators', () => {
+    const wbSource = fs.readFileSync(path.join(REPO_ROOT, 'app/cockpit/UnifiedWorkbench.tsx'), 'utf8');
+    expect(wbSource).toMatch(/import\s*\{\s*projectWorkbenchRuntime\s*\}\s*from\s*['"]\.\/wb30\/runtime-projection['"]/);
+    expect(wbSource).toContain('if (source.status !== \'verified\') continue;');
+    expect(wbSource).toContain('isDesktop ? runtimeProjection.indicatorByConversationId : undefined');
+    expect(wbSource).toContain('activeTasks={isDesktop ? homeProjection(projectedActiveTasks) : undefined}');
   });
 });

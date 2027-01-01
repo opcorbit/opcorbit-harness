@@ -36,6 +36,7 @@ export interface MacEmbedHarnessConfig {
   readonly chromeVariant: WorkbenchChromeVariant;
   readonly executionChannel: 'byos_internal_self_use' | 'byok' | 'offline-stub';
   readonly fixturePreset?: 'default' | 'raw-ids-and-english-bots';
+  readonly runtimePreset?: 'default' | 'live-status-and-tasks' | 'empty-tasks';
   readonly simulateIp01Offline?: boolean;
   readonly modelExecutionChannelOverride?: 'byos_internal_self_use' | 'byok' | 'offline-stub' | null;
   readonly omitBotOverview?: boolean;
@@ -57,6 +58,8 @@ function ok<T>(data: T): Promise<Wb30ClientResponse<T>> {
 
 function createHarnessData(config: MacEmbedHarnessConfig) {
   const isRawPreset = config.fixturePreset === 'raw-ids-and-english-bots';
+  const isLiveStatusPreset = config.runtimePreset === 'live-status-and-tasks';
+  const isEmptyTasksPreset = config.runtimePreset === 'empty-tasks';
   const isOfflineStub = config.executionChannel === 'offline-stub';
   const useIp01Offline = isOfflineStub && config.simulateIp01Offline !== false;
   const effectiveModelChannel =
@@ -72,6 +75,8 @@ function createHarnessData(config: MacEmbedHarnessConfig) {
   const customProjectSpace: Wb30Space = { kind: 'project', projectId: 'Acme Workspace' };
   const personalSpace: Wb30Space = { kind: 'personal' };
   const convId = 'conv-trial';
+  const convDecId = 'conv-decision-b';
+  const convIdleId = 'conv-sibling-c';
   const userMsgId = 'msg-user-1';
   const replyMsgId = 'msg-reply-1';
   const plainReplyMsgId = 'msg-reply-2';
@@ -80,9 +85,15 @@ function createHarnessData(config: MacEmbedHarnessConfig) {
   const index: WorkspaceIndex = {
     projectId,
     preferenceScope: isRawPreset ? 'wb30-preview-owner' : 'owner-zane',
-    threads: [
-      { conversationId: convId, botId: 'bot_researcher', title: '首批试用方案', updatedAt: isoAt(-600_000) },
-    ],
+    threads: isLiveStatusPreset
+      ? [
+          { conversationId: convId, botId: 'bot_researcher', title: '首批试用方案', updatedAt: isoAt(-180_000) },
+          { conversationId: convDecId, botId: 'bot_researcher', title: '定价复核讨论', updatedAt: isoAt(-360_000) },
+          { conversationId: convIdleId, botId: 'bot_researcher', title: '历史归档讨论', updatedAt: isoAt(-720_000) },
+        ]
+      : [
+          { conversationId: convId, botId: 'bot_researcher', title: '首批试用方案', updatedAt: isoAt(-600_000) },
+        ],
     work: [
       {
         conversationId: convId,
@@ -251,6 +262,25 @@ function createHarnessData(config: MacEmbedHarnessConfig) {
         hasVerifiedOriginalSource: true,
         updatedAt: isoAt(-600_000),
       },
+      ...(isLiveStatusPreset
+        ? [
+            {
+              decisionId: 'dec-unbound',
+              botId: 'bot_researcher',
+              space: projectSpace,
+              decisionVersion: 1,
+              revision: 'rev-1',
+              policyEpoch: 1,
+              title: '未绑定会话的待决定',
+              summary: '无精确 conversationId 来源，严禁按 botId 广播点亮兄弟会话。',
+              state: 'pending' as const,
+              unread: true,
+              deferred: false,
+              hasVerifiedOriginalSource: false,
+              updatedAt: isoAt(-500_000),
+            },
+          ]
+        : []),
     ],
   };
 
@@ -261,7 +291,7 @@ function createHarnessData(config: MacEmbedHarnessConfig) {
     originalSource: {
       space: projectSpace,
       botId: 'bot_researcher',
-      conversationId: convId,
+      conversationId: isLiveStatusPreset ? convDecId : convId,
       messageId: userMsgId,
       revision: 'rev-1',
     },
@@ -363,14 +393,16 @@ function createHarnessData(config: MacEmbedHarnessConfig) {
     requestId: 'req-1',
     ref: conversationDto.messages[1]!.ref,
     revision: 'rev-2',
-    state: 'completed',
-    steps: [{ id: 'step-1', title: '核对试用清单', status: 'done' }],
+    state: isLiveStatusPreset ? 'running' : 'completed',
+    steps: [{ id: 'step-1', title: '核对试用清单', status: isLiveStatusPreset ? 'running' : 'done' }],
     startedAt: isoAt(-620_000),
-    endedAt: isoAt(-600_000),
+    endedAt: isLiveStatusPreset ? null : isoAt(-600_000),
     configuredModelId: 'gemini-4-neon',
     actualExecutionChannel: config.executionChannel,
     actualModelVersion: isOfflineStub ? 'offline-stub-v1' : 'gemini-4-neon',
-    usage: { state: 'confirmed', requestId: 'req-1', receiptId: 'rcpt-1', inputTokens: 120, outputTokens: 240, totalTokens: 360, costCents: 0, currency: 'CNY' },
+    usage: isLiveStatusPreset
+      ? { state: 'pending', reason: 'running' }
+      : { state: 'confirmed', requestId: 'req-1', receiptId: 'rcpt-1', inputTokens: 120, outputTokens: 240, totalTokens: 360, costCents: 0, currency: 'CNY' },
     stopReceiptId: null,
   };
 
@@ -571,8 +603,11 @@ function createHarnessData(config: MacEmbedHarnessConfig) {
     diffFiles: [],
     diffAnnotations: [],
     browserOps: null,
-    isTurnRunning: false,
-    activeRunId: null,
+    isTurnRunning: isLiveStatusPreset && !isEmptyTasksPreset,
+    activeRunId: isLiveStatusPreset && !isEmptyTasksPreset ? runId : null,
+    activeSourceScope: isLiveStatusPreset && !isEmptyTasksPreset
+      ? { projectId, botId: 'bot_researcher', conversationId: convId }
+      : null,
     lastRevocationReason: null,
     errorMessage: null,
   };
@@ -624,7 +659,10 @@ function createHarnessData(config: MacEmbedHarnessConfig) {
       getHome: () => ok(homeDto),
       setTaskCompletion: () => ok({ receipt: { receiptId: 'r-1', operationId: 'op-1', revision: 'rev-2', recordedAt: isoAt(0) }, taskId: 'task-1', done: true, revision: 'rev-2' }),
       setDecisionDeferral: () => ok({ receipt: { receiptId: 'r-2', operationId: 'op-2', revision: 'rev-2', recordedAt: isoAt(0) }, decisionId: 'dec-1', deferred: true, until: null, decisionStatePreserved: true as const }),
-      getDecisionSource: () => ok(decisionSource),
+      getDecisionSource: (decisionId: string) =>
+        decisionId === 'dec-1'
+          ? ok(decisionSource)
+          : ok({ status: 'unavailable' as const, decisionId, reason: 'source_unavailable' }),
       reconcileDecisionOperation: () => ok({ status: 'pending' as const, operationId: 'op-1', decisionId: 'dec-1', currentDecisionVersion: 1, versionChanged: false, keepLocked: true as const, reason: 'pending' }),
       listBots: () =>
         config.omitDirectory
@@ -642,7 +680,40 @@ function createHarnessData(config: MacEmbedHarnessConfig) {
       getBotUsage: (botId: string) => ok(botUsageDto(botId)),
       getBotKnowledge: (botId: string) => ok(botKnowledgeDto(botId)),
       getBotKnowledgeAudit: (botId: string) => ok(botKnowledgeAuditDto(botId)),
-      getConversation: () => ok(conversationDto),
+      getConversation: (requestedConvId: string) => {
+        if (requestedConvId === convDecId) {
+          return ok({
+            ...conversationDto,
+            conversationId: convDecId,
+            title: '定价复核讨论',
+            messages: [
+              {
+                ref: { space: projectSpace, botId: 'bot_researcher', conversationId: convDecId, messageId: 'msg-dec-1', revision: 'rev-1' },
+                role: 'user',
+                authorId: 'owner-zane',
+                text: '请复核定价档位并提交决定。',
+                createdAt: isoAt(-400_000),
+                requestId: 'req-dec-1',
+                runId: null,
+                attachmentIds: [],
+                contextRevision: null,
+                quoteRefs: [],
+              },
+            ],
+            sourceLinks: [],
+          });
+        }
+        if (requestedConvId === convIdleId) {
+          return ok({
+            ...conversationDto,
+            conversationId: convIdleId,
+            title: '历史归档讨论',
+            messages: [],
+            sourceLinks: [],
+          });
+        }
+        return ok(conversationDto);
+      },
       getMessageEvidence: (messageId: string) =>
         messageId === replyMsgId
           ? ok(evidenceDto)

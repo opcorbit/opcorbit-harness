@@ -36,6 +36,12 @@ const botIcons = {
   sparkles: Sparkles, book: BookOpen, panel: PanelTop, code: CodeXml, megaphone: Megaphone,
 } satisfies Record<NonNullable<NavBot['icon']>, LucideIcon>;
 
+const runIndicatorLabels: Record<NonNullable<NavConversation['runIndicator']>, string> = {
+  running: '运行中',
+  needs_decision: '待决定',
+  idle: '空闲',
+};
+
 const narrowQuery = '(max-width: 767px)';
 
 function subscribeToNarrow(change: () => void) {
@@ -83,6 +89,7 @@ interface RowProps {
   readonly detail?: string;
   readonly count?: NavCount;
   readonly unread?: boolean;
+  readonly runIndicator?: NavConversation['runIndicator'];
   readonly current?: boolean;
   readonly pressed?: boolean;
   readonly primary?: boolean;
@@ -92,13 +99,19 @@ interface RowProps {
 }
 
 function Row({
-  label, icon, tone, detail, count, unread, current, pressed, primary, trailing, unavailable, onClick,
+  label, icon, tone, detail, count, unread, runIndicator, current, pressed, primary, trailing, unavailable, onClick,
 }: RowProps) {
+  const indicatorId = useId();
+  const indicatorLabel = runIndicator ? runIndicatorLabels[runIndicator] : undefined;
+  const rowAriaLabel =
+    runIndicator && !unavailable && !count && !unread ? [label, detail].filter(Boolean).join(' ') : undefined;
   return (
     <button type="button" className={primary ? styles.primary : styles.row}
+      aria-label={rowAriaLabel}
+      aria-describedby={runIndicator && !unavailable ? indicatorId : undefined}
       aria-current={current ? 'page' : undefined} aria-pressed={pressed}
       aria-disabled={unavailable ? true : undefined} onClick={unavailable ? undefined : onClick}
-      title={unavailable ? label + '（' + unavailable + '）' : [label, detail].filter(Boolean).join(' · ')}>
+      title={unavailable ? label + '（' + unavailable + '）' : [label, detail, indicatorLabel].filter(Boolean).join(' · ')}>
       <span className={tone ? styles.botIcon : styles.rowIcon} data-tone={tone}>
         <Icon icon={icon} size={tone ? 15 : 17} />
       </span>
@@ -108,6 +121,12 @@ function Row({
           {detail && <span className={styles.meta}>{detail}</span>}
           {count && count.value > 0 && (
             <span className={styles.badge}><span className={styles.srOnly}>{count.label} </span>{count.value}</span>
+          )}
+          {runIndicator && indicatorLabel && (
+            <span id={indicatorId} className={styles.runIndicator} data-run-indicator={runIndicator}
+              aria-label={indicatorLabel} title={indicatorLabel}>
+              <span className={styles.srOnly}>{indicatorLabel}</span>
+            </span>
           )}
           {unread && <span className={styles.dot}><span className={styles.srOnly}>未读</span></span>}
           {trailing && <span className={styles.rowIcon}><Icon icon={trailing} size={13} /></span>}
@@ -386,7 +405,7 @@ export function WorkbenchNav({
         {targetRow({ kind: 'conversation', scope: item.scope }, {
           label: item.label, detail: current && !pinned ? undefined : item.description,
           icon: pinned ? Pin : MessageCircle, current, unread: item.unread,
-          unavailable: item.unavailable,
+          runIndicator: item.runIndicator, unavailable: item.unavailable,
         })}
         {!pinned && (
           <IconButton label={item.label + '的更多操作'} icon={Ellipsis} size={15}
