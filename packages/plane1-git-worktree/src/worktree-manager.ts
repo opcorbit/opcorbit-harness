@@ -16,6 +16,7 @@ import {
   type PruneWorktreesResult,
   type RemoveWorktreeInput,
   type RemoveWorktreeResult,
+  type RepoRecord,
   type WorktreeListItem,
   type WorktreeRecord,
 } from './types';
@@ -31,6 +32,25 @@ import {
   isPathInside,
   isStrictlyInside,
 } from './validation';
+
+// Coordinate managers in this process across Git and repository updates.
+const pendingWorktreeMutations = new Map<string, Promise<unknown>>();
+
+async function serializeWorktreeMutation<T>(
+  key: string,
+  operation: () => Promise<T>,
+): Promise<T> {
+  const previous = pendingWorktreeMutations.get(key) ?? Promise.resolve();
+  const pending = previous.then(operation, operation);
+  pendingWorktreeMutations.set(key, pending);
+  try {
+    return await pending;
+  } finally {
+    if (pendingWorktreeMutations.get(key) === pending) {
+      pendingWorktreeMutations.delete(key);
+    }
+  }
+}
 
 export interface ParsedPorcelainWorktree {
   worktreePath: string;
@@ -242,6 +262,20 @@ export class WorktreeManager {
       );
     }
 
+    return serializeWorktreeMutation(`path:${targetPath}`, () =>
+      serializeWorktreeMutation(`ref:${repo.gitDir}:${branchName}`, () =>
+        this.createWorktreeAtPath(repo, input, targetPath, branchName, baseRef),
+      ),
+    );
+  }
+
+  private async createWorktreeAtPath(
+    repo: RepoRecord,
+    input: CreateWorktreeInput,
+    targetPath: string,
+    branchName: string,
+    baseRef: string,
+  ): Promise<WorktreeRecord> {
     const alreadyExists = await pathExists(targetPath);
     if (alreadyExists) {
       throw new GitWorktreeError(
@@ -277,7 +311,7 @@ export class WorktreeManager {
     const headSha = await this.getHeadSha(canonicalTargetPath);
 
     return this.repository.createWorktree({
-      tenantId,
+      tenantId: input.tenantId ?? DEFAULT_TENANT_ID,
       repoId: repo.id,
       worktreePath: canonicalTargetPath,
       branchName,
@@ -397,10 +431,21 @@ export class WorktreeManager {
   async removeWorktree(
     input: RemoveWorktreeInput,
   ): Promise<RemoveWorktreeResult> {
-    const tenantId = input.tenantId ?? DEFAULT_TENANT_ID;
     const rawPath = assertSafePathInput(input.worktreePath, 'worktreePath');
     const resolvedInputPath = path.resolve(rawPath);
+    const resolvedTarget = await safeRealpath(resolvedInputPath);
+    const realParent = await safeRealpath(path.dirname(resolvedTarget));
+    const mutationPath = path.join(realParent, path.basename(resolvedTarget));
+    return serializeWorktreeMutation(`path:${mutationPath}`, () =>
+      this.removeWorktreeAtPath(input, resolvedInputPath),
+    );
+  }
 
+  private async removeWorktreeAtPath(
+    input: RemoveWorktreeInput,
+    resolvedInputPath: string,
+  ): Promise<RemoveWorktreeResult> {
+    const tenantId = input.tenantId ?? DEFAULT_TENANT_ID;
     let canonicalWtPath: string;
     const existsOnDisk = await pathExists(resolvedInputPath);
     if (existsOnDisk) {
@@ -471,6 +516,15 @@ export class WorktreeManager {
     removeArgs.push(canonicalWtPath);
     await this.execGitOrThrow(mainRepoPath, removeArgs);
 
+    // Record the completed removal even if optional branch cleanup fails.
+    if (persistedWorktree) {
+      await this.repository.markWorktreeStatus(
+        persistedWorktree.id,
+        'removed',
+        tenantId,
+      );
+    }
+
     let branchDeleted = false;
     let deletedBranchName: string | null = null;
     const branchToDelete = matchedEntry.branchName ?? persistedWorktree?.branchName ?? null;
@@ -481,14 +535,6 @@ export class WorktreeManager {
       await this.execGitOrThrow(mainRepoPath, ['branch', deleteFlag, branchToDelete]);
       branchDeleted = true;
       deletedBranchName = branchToDelete;
-    }
-
-    if (persistedWorktree) {
-      await this.repository.markWorktreeStatus(
-        persistedWorktree.id,
-        'removed',
-        tenantId,
-      );
     }
 
     return {
