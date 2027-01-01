@@ -875,12 +875,7 @@ it.each([403, 404])('R1-02 cached personal and cold project links require exactl
       expect(params.get('botId')).toBe('bot_cos');
       expect(params.get('spaceKind')).toBe(project ? 'project' : 'personal');
       expect(params.get('projectId')).toBe(project ? 'proj_default' : null);
-      if (!project) {
-        await page.keyboard.press('Control+k');
-        await page.getByRole('combobox', { name: '搜索会话、Bot 或视图' }).fill(title);
-        expect(await page.getByRole('option').filter({ hasText: title }).count()).toBe(0);
-        await page.keyboard.press('Escape');
-      }
+      await expectHiddenThread(page, title);
     }
   } finally { await f.close(); }
 }, 40000);
@@ -976,4 +971,171 @@ it.each(['503', 'late', 'missing'])('R1-03 terminal read recovery follows the ne
     await complete(page, f, 2);
     expect(f.writes()[1]!.body.expectedRevision).toBe('rev-2');
   } finally { release.release(); await f.close(); }
+}, 30000);
+
+async function expectHiddenThread(page: Page, title: string) {
+  await page.keyboard.press('Control+k');
+  await page.getByRole('combobox', { name: '搜索会话、Bot 或视图' }).fill(title);
+  expect(await page.getByRole('option').filter({ hasText: title }).count()).toBe(0);
+  await page.keyboard.press('Escape');
+}
+
+const projects = (page: Page) =>
+  page.getByRole('navigation', { name: '主导航' }).getByRole('button', { name: '项目', exact: true }).click();
+
+async function boundChat(f: Awaited<ReturnType<typeof fixture>>, dropReceipt = false) {
+  const page = await f.open(dropReceipt);
+  await profile(page);
+  await bind(page, 'conn-byos-grok', 'grok-4.7');
+  await newChat(page);
+  return page;
+}
+
+it.each([403, 404])('R2 F1 leaving a view cannot suppress %i or revive a denied thread', async status => {
+  const options: Scenario = {};
+  const f = await fixture(options);
+  const delayed = barrier(), deny = barrier(), first = barrier(), second = barrier();
+  try {
+    const page = await boundChat(f);
+    const title = '撤权竞态哨兵';
+    await send(page, title);
+    await replies(page).filter({ hasText: prefix(1) }).waitFor();
+    const url = f.log.find(conversationRead)!.url;
+    expect(url).toContain('spaceKind=personal');
+    let count = 0;
+    options.intercept = async (r, res) => {
+      if (r.url !== url) return false;
+      if (++count === 1) {
+        first.release();
+        await delayed.wait;
+        return false;
+      }
+      second.release();
+      await deny.wait;
+      return json(res, status, { ok: false });
+    };
+    f.release(1);
+    await first.wait;
+    await quick(page, title);
+    await second.wait;
+    await quick(page, '工作概览');
+    const overview = page.locator('[aria-current="page"][title="工作概览"]');
+    await overview.waitFor();
+    const awaitingReply = page.getByText('请先重新读取对话，再继续发送。', { exact: true });
+    await awaitingReply.waitFor();
+    const denied = page.waitForResponse(r => r.url() === f.origin + url && r.status() === status);
+    deny.release();
+    await (await denied).finished();
+    // A surviving receipt would still pin the pending run to the composer.
+    await awaitingReply.waitFor({ state: 'hidden' });
+    expect(await page.getByText(title, { exact: true }).count()).toBe(0);
+    await expectHiddenThread(page, title);
+    const late = page.waitForResponse(r => r.url() === f.origin + url && r.status() === 200);
+    delayed.release();
+    expect((await (await late).json()).data.revision).toBe('rev-2');
+    await expectHiddenThread(page, title);
+    expect(await page.getByText(title, { exact: true }).count()).toBe(0);
+    expect(count).toBe(2);
+    expect(await page.getByText(/对话不可用/).count()).toBe(0);
+    expect(await overview.isVisible()).toBe(true);
+    expect(f.writes()).toHaveLength(1);
+  } finally { delayed.release(); deny.release(); await f.close(); }
+}, 25000);
+
+it.each(['success', 'retry', 'superseded'])('R2 F2 project terminal read and concurrent open (%s)', async mode => {
+  const options: Scenario = {};
+  const f = await fixture(options);
+  const held = barrier(), opening = barrier();
+  try {
+    const page = await boundChat(f);
+    await projects(page);
+    const title = '项目终态示例';
+    let initialReads = 0;
+    page.on('requestfinished', req => {
+      if (/\/conversations\/[^/?]+\?/.test(req.url())) initialReads++;
+    });
+    await send(page, title);
+    await expect.poll(() => initialReads, { timeout: 8000 }).toBe(2);
+    const url = f.log.find(conversationRead)!.url;
+    expect(url).toContain('spaceKind=project');
+    expect(url).toContain('projectId=proj_default');
+    const old = await (await fetch(f.origin + url)).json();
+    expect(old.data.revision).toBe('rev-1');
+    options.intercept = async (r, res) => {
+      if (r.url !== url) return false;
+      options.intercept = undefined;
+      if (mode === 'retry') return json(res, 503, { ok: false });
+      opening.release();
+      await held.wait;
+      return json(res, 200, old);
+    };
+    if (mode === 'success') options.intercept = undefined;
+    if (mode === 'superseded') {
+      await quick(page, title);
+      await opening.wait;
+    }
+    if (mode === 'retry') {
+      f.release(1);
+      await page.getByText(/回复待核实/).first().waitFor({ timeout: 10000 });
+      expect(f.writes()).toHaveLength(1);
+    }
+    const [fresh] = await Promise.all([
+      page.waitForResponse(r => r.url() === f.origin + url && r.status() === 200, { timeout: 12000 }),
+      mode === 'retry' ? button(page, '重新读取').click() : f.release(1),
+    ]);
+    expect((await fresh.json()).data.revision).toBe('rev-2');
+    expect(f.log.filter(r => r.url.endsWith('/events'))).toHaveLength(0);
+    if (mode === 'superseded') {
+      held.release();
+      await replies(page).filter({ hasText: '核对完毕' }).waitFor();
+      expect(await page.getByText(/对话不可用/).count()).toBe(0);
+    } else {
+      expect(await button(page, '工作动态').isVisible()).toBe(true);
+    }
+    const posted = page.waitForResponse(r => r.url().endsWith('/turns') && r.request().method() === 'POST');
+    await send(page, '项目续轮');
+    expect((await posted).status()).toBe(201);
+    expect(f.writes()).toHaveLength(2);
+    expect(f.writes()[1]!.body.expectedRevision).toBe('rev-2');
+    f.release(2);
+  } finally { held.release(); await f.close(); }
+}, 30000);
+
+it('R2 F3 committed project turn survives a scoped 404 and retries only the original read', async () => {
+  const options: Scenario = {};
+  const f = await fixture(options);
+  try {
+    const page = await boundChat(f, true);
+    await pickSpace(page);
+    await send(page, '项目已确认首轮');
+    await complete(page, f, 1);
+    const url = f.log.find(conversationRead)!.url;
+    expect(url).toContain('spaceKind=project');
+    expect(url).toContain('projectId=proj_default');
+    await projects(page);
+    await send(page, '核实落库');
+    await button(page, '检查对话记录').waitFor();
+    expect(f.writes()[1]!.url).toMatch(/\/turns$/);
+    f.release(2);
+    await expect.poll(async () => (await (await fetch(f.origin + url)).json()).data.revision).toBe('rev-4');
+    options.intercept = (r, res) => {
+      if (r.url !== url) return false;
+      options.intercept = undefined;
+      return json(res, 404, { ok: false });
+    };
+    const denied = page.waitForResponse(r => r.url() === f.origin + url && r.status() === 404);
+    await button(page, '检查对话记录').click();
+    await (await denied).finished();
+    await page.locator('.wb30-composer button:enabled').filter({ hasText: '重新读取' }).waitFor();
+    expect(await page.getByText(/已提交，对话待读取/).first().isVisible()).toBe(true);
+    expect(await page.getByText(/项目已确认首轮|已同步对话记录/).count()).toBe(0);
+    expect(await button(page, '发送').isEnabled()).toBe(false);
+    expect(f.writes()).toHaveLength(2);
+    const start = f.log.length;
+    await button(page, '重新读取').click();
+    await replies(page).filter({ hasText: prefix(2) + '，核对完毕。' }).waitFor();
+    expect(f.log.slice(start).filter(conversationRead).map(r => r.url)).toEqual([url]);
+    expect(await page.getByText(/已提交，对话待读取/).count()).toBe(0);
+    expect(f.writes()).toHaveLength(2);
+  } finally { await f.close(); }
 }, 30000);

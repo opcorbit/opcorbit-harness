@@ -554,6 +554,8 @@ export function UnifiedWorkbench({
   type Recovery = { dest: ChatDestination; id: string; revision: string; reading?: boolean };
   const [recoveries, setRecoveries] = useState<Record<string, Recovery | undefined>>({});
   const minRevision = useRef(new Map<string, string>());
+  const latestConversations = useRef(new Map<string, Wb30ThreadConversationResult>());
+  const justRecovered = useRef<Wb30ThreadConversationResult | undefined>(undefined);
   const [partial, setPartial] = useState<{ key: string; text: string }>();
   const [gate] = useState(() =>
     createChatSubmissionGate({
@@ -686,6 +688,7 @@ export function UnifiedWorkbench({
   );
   const mergedThreadMap = new Map<string, Thread & { space?: Wb30Space }>();
   for (const item of index?.threads ?? []) {
+    if (reads.current.has('denied:' + item.conversationId)) continue;
     mergedThreadMap.set(item.conversationId, {
       ...item,
       botId: resolveCanonicalBotId(item.botId),
@@ -693,20 +696,18 @@ export function UnifiedWorkbench({
   }
   for (const item of wb30ThreadSummaries) mergedThreadMap.set(item.conversationId, item);
   const threads = Array.from(mergedThreadMap.values());
-  const targetThread = threads.find(
-    (t) =>
-      t.conversationId === threadId &&
-      (t.botId === target || resolveCanonicalBotId(t.botId) === target),
-  );
+  function findThread(id: string | undefined, botId: string) {
+    return threads.find(t => t.conversationId === id &&
+      (t.botId === botId || resolveCanonicalBotId(t.botId) === botId));
+  }
+  const targetThread = findThread(threadId, target);
   const activeSpace: Wb30Space =
     activeWb30Conversation?.space ??
     (threadId ? accepted[threadId]?.space : undefined) ??
     targetThread?.space ??
-    (threadId && index?.projectId
+    (index?.projectId && (threadId || page === 'projects')
       ? { kind: 'project', projectId: index.projectId }
-      : page === 'projects' && index?.projectId
-        ? { kind: 'project', projectId: index.projectId }
-        : newChatSpace);
+      : newChatSpace);
   const activeSpaceKey =
     activeSpace.kind === 'project' ? `project:${activeSpace.projectId}` : 'personal';
   const scope = 'opcorbit:' + state.ip01?.deploymentId + ':' + index?.preferenceScope;
@@ -1983,11 +1984,7 @@ export function UnifiedWorkbench({
       return;
     }
     const canonicalBotId = resolveCanonicalBotId(id);
-    const knownThread = threads.find(
-      (t) =>
-        t.conversationId === thread.conversationId &&
-        (t.botId === canonicalBotId || resolveCanonicalBotId(t.botId) === canonicalBotId),
-    );
+    const knownThread = findThread(thread.conversationId, canonicalBotId);
     if (!bots.some((b) => b.id === canonicalBotId) && !wb30BotMap.has(canonicalBotId)) return;
     if (!knownThread && !wb30Conversations[thread.conversationId] && thread !== verified) return;
     if (!verified && ordinary && (thread.space || currentProject)) {
@@ -2118,35 +2115,40 @@ export function UnifiedWorkbench({
       !adapter.getState().lastRevocationReason && generation === reads.current) {
       res = await runWb30(adapter, adapterEpoch, () => adapter.wb30.getConversation(id));
     }
-    if (!valid() || adapter.getState().lastRevocationReason || reads.current !== generation ||
+    if (adapter.getState().lastRevocationReason || reads.current !== generation ||
       seq <= (generation.get('denied:' + id) ?? 0)) return;
     if (!res?.ok) {
       if (space && res && [403, 404].includes(res.status) && generation.get(id) === seq) {
         generation.set('denied:' + id, seq);
+        latestConversations.current.delete(id);
         setWb30Conversations(({ [id]: removed, ...rest }) => rest);
         setAccepted(({ [id]: removed, ...rest }) => rest);
-        if (threadId === id) setThreadFailed(true);
+        if (valid() && threadId === id) setThreadFailed(true);
       }
       return;
     }
-    const conv = res.data;
-    if (conv.conversationId !== id) return;
-    if (space && (conv.botId !== botId || conv.space.kind !== space.kind || projectOf(space) !== projectOf(conv.space))) return;
+    const matchesScope = (c: Wb30ThreadConversationResult) => c.conversationId === id && (!space ||
+      (c.botId === botId && c.space.kind === space.kind && projectOf(c.space) === projectOf(space)));
+    if (!valid() || !matchesScope(res.data)) return;
+    const floor = minRevision.current.get(id);
+    const superseded = generation.get(id) !== seq && (!Number.isFinite(version(res.data.revision)) ||
+      (floor && !(version(res.data.revision) > version(floor))));
+    const conv = superseded ? latestConversations.current.get(id) : res.data;
+    if (!conv || !matchesScope(conv) || (floor && version(conv.revision) < version(floor))) return;
     if (entry && !conv.messages.some(m => m.requestId === entry.requestId && m.runId === entry.runId)) return;
     if (committedRevision && (!(version(conv.revision) >= version(committedRevision)) ||
       !conv.messages.some(m => m.role === 'user' && m.ref.revision === committedRevision))) return;
-    const floor = minRevision.current.get(id);
-    if (floor && version(conv.revision) < version(floor)) return;
-    if (generation.get(id) !== seq && (!Number.isFinite(version(conv.revision)) ||
-      (floor && !(version(conv.revision) > version(floor))))) return;
+    if (superseded) return conv;
+    latestConversations.current.set(id, conv);
     minRevision.current.set(id, conv.revision);
     setWb30Conversations(prev => ({ ...prev, [id]: conv }));
     return conv;
   }
 
   const ordinary = isDesktop && !state.ip01 && !state.lastRevocationReason;
-  const liveChat = ordinary && !writeLocked && page === 'chat' && !!activeWb30Conversation;
-  const streamId = liveChat && latestThreadRunId && activeChannelMeta?.actualExecutionChannel === 'byos_internal_self_use'
+  const watchTerminal = ordinary && !writeLocked && !!activeWb30Conversation && (page === 'chat' || page === 'projects');
+  const streamId = watchTerminal && page === 'chat' && latestThreadRunId
+    && activeChannelMeta?.actualExecutionChannel === 'byos_internal_self_use'
     && !terminal(latestThreadRun) && !answered.has(latestThreadRunId) ? latestThreadRunId : undefined;
   const streamKey = JSON.stringify([adapterEpoch, accessBinding, activeSpaceKey, target, threadId, streamId]);
   useLayoutEffect(() => {
@@ -2192,12 +2194,12 @@ export function UnifiedWorkbench({
     else if (ids.some(id => wb30Runs[id]?.state === 'stopped')) setNotice('运行已停止。');
   }
   useEffect(() => {
-    if (!liveChat || !finished || !threadId) return;
+    if (!watchTerminal || !finished || !threadId) return;
     const fresh = finishedIds.filter(id => !terminalReads[id]);
     if (!fresh.length) return;
     void readUsage(target, activeSpace);
     void verifyReplies(fresh);
-  }, [adapter, liveChat, threadId, finished]);
+  }, [adapter, watchTerminal, threadId, finished]);
 
   const seen = new Set<string>();
   const wb30MappedMessages: Message[] = [];
@@ -2221,6 +2223,10 @@ export function UnifiedWorkbench({
       : loadedThread?.messages ?? [];
   const sourceLinks = liveThread ? state.sourceLinksByMessageId : loadedThread?.sourceLinksByMessageId;
   useEffect(() => {
+    // Reopening after a committed retry already verified this exact snapshot.
+    const recovered = justRecovered.current;
+    justRecovered.current = undefined;
+    if (recovered && recovered === activeWb30Conversation) return;
     if (!threadId || (!targetThread && !wb30Conversations[threadId] && !receipt)) return;
     let active = true;
     const reqAdapter = adapter, reqEpoch = adapterEpochRef.current;
@@ -2238,10 +2244,7 @@ export function UnifiedWorkbench({
         }
         return;
       }
-      if (knownConv || ordinary || !currentProject || !targetThread) {
-        if (active && isCurrentEpoch(reqAdapter, reqEpoch)) setThreadFailed(true);
-        return;
-      }
+      if (knownConv || ordinary || !currentProject || !targetThread) return setThreadFailed(true);
       try {
         const legacyBotId = legacyBots.some((b) => b.id === targetThread.botId)
           ? targetThread.botId
@@ -2538,11 +2541,7 @@ export function UnifiedWorkbench({
       return setNotice('对话不可用，请核实权限和空间。');
     }
     const canonicalBotId = resolveCanonicalBotId(ref.botId);
-    const thread = threads.find(
-      (t) =>
-        t.conversationId === ref.conversationId &&
-        (t.botId === canonicalBotId || resolveCanonicalBotId(t.botId) === canonicalBotId),
-    );
+    const thread = findThread(ref.conversationId, canonicalBotId);
     const space = ref.space ?? (ref.projectId ? { kind: 'project', projectId: ref.projectId } :
       thread?.space ?? (ordinary && thread && currentProject ? { kind: 'project', projectId: currentProject } : undefined));
     if (!space && thread && !entry) return chat(canonicalBotId, thread, updateUrl, ref.messageId);
@@ -3088,6 +3087,7 @@ export function UnifiedWorkbench({
     setTerminalReads({});
     setRecoveries({});
     minRevision.current.clear();
+    latestConversations.current.clear();
     setWb30BotUsages({});
   }, [adapter, accessBinding, scope]);
   async function readUsage(id: string, space: Wb30Space) {
@@ -4442,7 +4442,10 @@ export function UnifiedWorkbench({
     });
   }
 
-  const recovery = recoveries[inputKey];
+  const retained = selectedThreadId ? recoveries[draftKeyFor(target, selectedThreadId)] : undefined;
+  const recovery = recoveries[inputKey] ?? (page === 'projects' && currentProject && !threadId &&
+    retained && retained.id === selectedThreadId && retained.dest.botId === target &&
+    projectOf(retained.dest.space) === currentProject ? retained : undefined);
   const awaitingBody = !!recovery || pending.length > 0 ||
     finishedIds.some(id => !answered.has(id) && terminalReads[id] === 'reading');
   async function recoverCommitted(item: Recovery) {
@@ -4455,6 +4458,7 @@ export function UnifiedWorkbench({
     setRecoveries(prev => prev[dest.draftId] !== attempt ? prev :
       { ...prev, [dest.draftId]: conv ? undefined : { ...item, reading: false } });
     if (conv && projection.current.viewKey === viewKey) {
+      if (threadId !== id) justRecovered.current = conv;
       chat(conv.botId, conv, true, undefined, conv);
       setNotice('服务端已核实该请求落库，已同步对话记录。');
     }
