@@ -1060,6 +1060,46 @@ describe('BotGroupRoomService (F-01 S0, R1-G01/G02/G03, F-06 & D-02/D-03)', () =
     expect(Date.now() - t0).toBeLessThan(500);
     expect(bigRes.routedBotIds).toEqual(['researcher']);
   });
+
+  it('closes R2-5: blocks CJK IDN domains with trailing punctuation/brackets and ASCII-label + CJK-TLD while preserving Chinese multi-sentence routing', () => {
+    const decisions = new DecisionCardService(1, 1);
+    const rooms = new BotGroupRoomService(decisions);
+    const room = rooms.createRoom({
+      id: 'room_mention_r2_5',
+      name: 'Mention R2-5 Room',
+      ownerIds: ['owner_zane'],
+      memberBotIds: ['cos', 'engineer', 'researcher'],
+    });
+
+    const mustBlockR2 = [
+      '@engineer。例子。中国。',
+      '@engineer。例子。中国，请看',
+      '@engineer。例子。商店。',
+      '(@engineer。例子。中国）',
+      '（@engineer。例子。中国）',
+      '@engineer。example。中国',
+      '@engineer。EXAMPLE。中国',
+    ];
+    for (const [idx, content] of mustBlockR2.entries()) {
+      const res = rooms.postMessage({ roomId: room.id, senderId: 'owner_zane', threadId: `r2-5-blk-${idx}`, content });
+      expect(res.routedBotIds, content).toEqual([]);
+      expect(res.deliveries, content).toEqual([]);
+    }
+
+    const mustRouteR2: Array<[string, string[]]> = [
+      ['@researcher。请检查。谢谢', ['researcher']],
+      ['@researcher。请检查。测试', ['researcher']],
+      ['@researcher。请检查。测试。谢谢', ['researcher']],
+      ['@researcher。请检查。测试，通过后再发', ['researcher']],
+      ['@researcher。请检查。公司', ['researcher']],
+      ['@researcher。请检查。机构', ['researcher']],
+      ['@researcher。明天同步。公司已批准', ['researcher']],
+    ];
+    for (const [idx, [content, expected]] of mustRouteR2.entries()) {
+      const res = rooms.postMessage({ roomId: room.id, senderId: 'owner_zane', threadId: `r2-5-pos-${idx}`, content });
+      expect(res.routedBotIds, content).toEqual(expected);
+    }
+  });
 });
 
 describe('LookAroundMonitor (read-only patrol, cooldown, dedup, error isolation & proposal_only guard)', () => {

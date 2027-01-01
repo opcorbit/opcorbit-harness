@@ -66,9 +66,10 @@ const KNOWN_SECRET_PREFIX_RE = new RegExp(
 
 const CJK_PUNCT_CHARS = '\\u3000-\\u3002\\u3008-\\u3011\\u3014-\\u3015\\uff01\\uff08\\uff09\\uff0c\\uff0e\\uff1a\\uff1b\\uff1f\\u2018\\u2019\\u201c\\u201d';
 const CRED_ASSIGN_RE = new RegExp(
-  `(?<![A-Za-z0-9])([A-Za-z0-9]+(?:_[A-Za-z0-9]+)*_(?:token|secret|password|passwd|api_key|secret_key|access_key|private_key)|aws[_-]?secret[_-]?access[_-]?key|secret[_-]?access[_-]?key|api[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|secret[_-]?key|client[_-]?secret|private[_-]?key|password|passwd|token|secret)(['"]?\\s*[:=]\\s*)(?:"((?:\\\\[\\s\\S]|[^"\\\\\\r\\n])+)"|'((?:\\\\[\\s\\S]|[^'\\\\\\r\\n])+)'|【([^】\\r\\n]+)】|「([^」\\r\\n]+)」|（([^）\\r\\n]+)）|《([^》\\r\\n]+)》|(\\[REDACTED:[A-Z0-9_]+\\](?=$|[\\s'",;{}()&#${CJK_PUNCT_CHARS}\\u4e00-\\u9fff])|[^\\s'",;{}()${CJK_PUNCT_CHARS}\\u4e00-\\u9fff]{8,}|[\\u4e00-\\u9fff][^\\s'",;{}()${CJK_PUNCT_CHARS}]{7,}))`,
+  `(?<![A-Za-z0-9])([A-Za-z0-9]+(?:_[A-Za-z0-9]+)*_(?:token|secret|password|passwd|api_key|secret_key|access_key|private_key)|aws[_-]?secret[_-]?access[_-]?key|secret[_-]?access[_-]?key|api[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|secret[_-]?key|client[_-]?secret|private[_-]?key|password|passwd|token|secret)(['"]?\\s*[:=]\\s*)(?:"((?:\\\\[\\s\\S]|[^"\\\\\\r\\n])+)"|'((?:\\\\[\\s\\S]|[^'\\\\\\r\\n])+)'|【([^】\\r\\n]+)】|「([^」\\r\\n]+)」|（([^）\\r\\n]+)）|《([^》\\r\\n]+)》|(\\[REDACTED:[A-Z0-9_]+\\](?=$|[\\s'",;{}()&#${CJK_PUNCT_CHARS}\\u4e00-\\u9fff])|[^\\s'",;{}()${CJK_PUNCT_CHARS}]{8,}))`,
   'gi',
 );
+const TRAILING_PURE_HANZI_RE = /^([^\u4e00-\u9fff]{8,})([\u4e00-\u9fff]+)$/;
 const BARE_CRED_KEY_RE = /^(?:token|secret)$/i;
 const BENIGN_CRED_VALUE_RE =
   /^(?:true|false|null|none|undefined|empty|disabled|enabled|optional|required|example|placeholder|redacted)$/i;
@@ -89,13 +90,14 @@ const CODE_CHAIN_REF_RE = /^[A-Za-z_$][A-Za-z0-9_$]*(?:\.[A-Za-z_$][A-Za-z0-9_$]
 const FUNC_CALL_IDENT_RE = /^[A-Za-z_$][A-Za-z0-9_$]*(?:\.[A-Za-z_$][A-Za-z0-9_$]*)*$/;
 const CODE_FUNC_VERB_RE =
   /^(?:get|fetch|load|read|create|build|derive|compute|generate|resolve|parse|decrypt|encrypt|hash|make|find|lookup|select|extract|obtain|acquire|pbkdf2|argon2|sha\d+|hmac|scrypt|bcrypt)(?:[A-Z0-9_]|$)/;
+const CRYPTO_FUNC_PREFIX_RE = /^(?:pbkdf2|argon2|sha\d+|hmac|scrypt|bcrypt)(?:[A-Z0-9_]|$)/;
 const PAREN_EMPTY_OR_BLOCK_COMMENT_RE = /^\(\s*(?:\/\*[^*\r\n]*\*\/\s*)?\)/;
 const EXPLICIT_ROTATE_EXPIRY_NOTE_RE = /\b(?:expir\w*|rotat\w*|do\s+not\s+share|don'?t\s+share)\b|过期|请轮换|勿泄/i;
 const CRED_PAREN_ANNOTATION_RE =
   /^(?:prod|production|staging|stage|dev|development|test|testing|temp|temporary|old|new|legacy|backup|primary|secondary|readonly|read-only|expir\w*|rotat\w*|valid\b|note\b|todo\b|deprecated|do\s+not\s+share|don'?t\s+share|临时|生产|测试|旧|备用|过期|请轮换|勿泄|注意)(?:[\s:=-].*)?$/i;
 const TECH_PATH_RE =
   /^(?:(?:\/|\.{1,2}\/)(?:[a-z0-9_.-]+\/)+[a-z0-9_.-]+|(?:docs|src|app|apps|packages|config|configs|etc|var|opt|tmp|home|usr|scripts|tests|db|work|lib|bin)\/(?:[A-Za-z0-9_.-]+\/)*[A-Za-z0-9_.-]+|(?:[a-z0-9_-]+\/)+[a-z0-9_.-]+\.(?:env|ts|tsx|js|mjs|cjs|json|ya?ml|toml|md|txt|conf|cfg|ini|pem|key|crt|sql|sh|py))$/i;
-const TECH_REF_RE = /^(?:item|issue|pr|bug|cve|rfc|eip|adr|rc|sprint|phase|step|task|ticket)[#:-][A-Za-z0-9._-]{1,16}$/i;
+const TECH_REF_RE = /^(?:item|issue|pr|bug|cve|rfc|eip|adr|rc|sprint|phase|step|task|ticket)[#:-](?:\d{1,6}|\d{4}-\d{4,7})$/i;
 const TECH_TERM_RE =
   /^(?:oauth2(?:\.\d+)?|openid\d*|tls1\.[0-3]|ssl\d(?:\.\d)?|http[23]|https|grpc|aes-(?:128|192|256)(?:-(?:gcm|cbc|ctr|ccm|ecb))?|chacha20(?:-poly1305)?|hmac-sha(?:1|224|256|384|512)|sha(?:1|224|256|384|512)|blake2[bs]?|blake3|argon2(?:id?|d)?|scrypt|bcrypt|pbkdf2|ed25519|x25519|curve25519|secp256[kr]1|rsa(?:2048|3072|4096)|ecdsa|base64(?:url)?|base32|utf-?(?:8|16|32)|iso\d{4,5}(?:-\d+)?|soc2|pci-?dss|gdpr|hipaa|fips\d{3}(?:-\d+)?|nist\d*|windows\d{1,2}|macos\d{1,2}|ubuntu\d{2}(?:\.\d{2})?|debian\d{1,2}|linux\d*|centos\d*|alpine\d*|node\d{1,2}|python\d(?:\.\d{1,2})?|postgres(?:ql)?\d{1,2}|mysql\d(?:\.\d)?|redis\d(?:\.\d)?|sqlite\d|gpt-[345][a-z0-9.-]*|claude-[a-z0-9.-]+|gemini-[a-z0-9.-]+|llama-?[234][a-z0-9.-]*|qwen[0-9.-]*|deepseek-[a-z0-9.-]+|grok-[0-9.-]+|o[134]-(?:mini|preview|pro))$/i;
 const ENV_CODE_REF_RE = /^(?:process\.env|import\.meta\.env)\.[A-Za-z0-9_$.]+$/;
@@ -180,6 +182,15 @@ function extractSameLineParenInner(sourceText: string, valEndIdx: number): strin
       }
       continue;
     }
+    if (
+      ch === "'" &&
+      i > valEndIdx &&
+      /[A-Za-z]/.test(sourceText[i - 1]!) &&
+      i + 1 < maxEnd &&
+      /[A-Za-z]/.test(sourceText[i + 1]!)
+    ) {
+      continue;
+    }
     if (ch === '"' || ch === "'" || ch === '`') {
       quote = ch;
     } else if (ch === '(') {
@@ -190,6 +201,29 @@ function extractSameLineParenInner(sourceText: string, valEndIdx: number): strin
     }
   }
   return null;
+}
+
+function sameLineAfterParen(sourceText: string, valEndIdx: number): string {
+  const eolIdx = sourceText.indexOf('\n', valEndIdx);
+  return (eolIdx === -1 ? sourceText.slice(valEndIdx + 1) : sourceText.slice(valEndIdx + 1, eolIdx)).slice(0, 240).trim();
+}
+
+function isBenignTechPath(seg: string): boolean {
+  if (!TECH_PATH_RE.test(seg)) return false;
+  const parts = seg.split('/').filter(Boolean);
+  for (const part of parts) {
+    if (/[a-z]/.test(part) && /[A-Z]/.test(part) && /\d/.test(part)) return false;
+  }
+  const tail = parts[parts.length - 1] ?? '';
+  const hasExt = /\.[A-Za-z][A-Za-z0-9]{0,7}$/.test(tail);
+  if (!hasExt) {
+    if (/\d{4,}/.test(tail)) return false;
+    const digits = tail.match(/\d/g)?.length ?? 0;
+    const classes =
+      Number(/[a-z]/.test(tail)) + Number(/[A-Z]/.test(tail)) + Number(digits > 0) + Number(/[^A-Za-z0-9]/.test(tail));
+    if (classes >= 3 && shannonEntropy(tail) >= 3.2) return false;
+  }
+  return true;
 }
 
 function hasStrongAsciiSecretSegment(val: string, keyName: string, isQuoted: boolean): boolean {
@@ -208,7 +242,7 @@ function hasStrongAsciiSecretSegment(val: string, keyName: string, isQuoted: boo
       UPPER_SNAKE_RE.test(seg) ||
       /^https?:\/\//i.test(seg) ||
       (!isQuoted && CODE_CHAIN_REF_RE.test(seg) && !/\d/.test(seg)) ||
-      TECH_PATH_RE.test(seg) ||
+      isBenignTechPath(seg) ||
       TECH_REF_RE.test(seg) ||
       TECH_TERM_RE.test(seg)
     ) {
@@ -235,27 +269,38 @@ function isLikelyCodeFunctionCall(val: string, sourceText: string, matchStartIdx
   if (val !== normalizeFullWidthAlnum(val)) return false;
   if (KNOWN_SECRET_PREFIX_RE.test(val) || PROVIDER_KEY_TEST_RE.test(val) || !FUNC_CALL_IDENT_RE.test(val)) return false;
 
+  const lineStart = sourceText.lastIndexOf('\n', matchStartIdx - 1) + 1;
+  const isCodeDeclLine = /(?:^|[;\s])(?:const|let|var|return|await|export)\s+$/.test(
+    sourceText.slice(lineStart, matchStartIdx),
+  );
   const tail = sourceText.slice(valEndIdx, valEndIdx + 240);
   if (PAREN_EMPTY_OR_BLOCK_COMMENT_RE.test(tail)) return true;
 
   const inner = extractSameLineParenInner(sourceText, valEndIdx);
-  const hasExplicitNote = inner !== null && EXPLICIT_ROTATE_EXPIRY_NOTE_RE.test(inner);
+  const parenText = inner ?? sameLineAfterParen(sourceText, valEndIdx);
+  const hasExplicitNote = EXPLICIT_ROTATE_EXPIRY_NOTE_RE.test(parenText);
+  const hasCredAnnotation = CRED_PAREN_ANNOTATION_RE.test(parenText);
+  const hasUnquotedCjk = CJK_RE.test(parenText) && !/['"`]/.test(parenText);
   const lastSeg = val.includes('.') ? val.slice(val.lastIndexOf('.') + 1) : val;
 
   if (val.includes('.')) {
+    if (CODE_FUNC_VERB_RE.test(lastSeg) && (!/\d/.test(lastSeg) || isCodeDeclLine) && !hasExplicitNote) {
+      return true;
+    }
+  } else if (CODE_FUNC_VERB_RE.test(val)) {
     if (hasExplicitNote) return false;
-    if (inner !== null && CRED_PAREN_ANNOTATION_RE.test(inner) && !CODE_FUNC_VERB_RE.test(lastSeg)) return false;
+    if (/\d/.test(val)) {
+      return (isCodeDeclLine || CRYPTO_FUNC_PREFIX_RE.test(val)) && !hasCredAnnotation && !hasUnquotedCjk;
+    }
     return true;
   }
-  if (CODE_FUNC_VERB_RE.test(val)) return !hasExplicitNote;
 
   if (/\d/.test(val)) return false;
-  if (inner !== null && (CRED_PAREN_ANNOTATION_RE.test(inner) || hasExplicitNote)) return false;
+  if (hasCredAnnotation || hasExplicitNote) return false;
+  if (inner === null) return false;
 
-  const lineStart = sourceText.lastIndexOf('\n', matchStartIdx - 1) + 1;
-  const isCodeDeclLine = /(?:^|[;\s])(?:const|let|var|return)\s+$/.test(sourceText.slice(lineStart, matchStartIdx));
-  if (!isCodeDeclLine && inner !== null) {
-    if (CJK_RE.test(inner) && !/['"`]/.test(inner)) return false;
+  if (!isCodeDeclLine) {
+    if (hasUnquotedCjk) return false;
     if (inner.includes(':') && !/[?{'"`[]|::/.test(inner)) return false;
   }
   return true;
@@ -303,8 +348,13 @@ function shouldRedactCredentialAssignment(
   if (!isQuoted && CODE_CHAIN_REF_RE.test(normVal)) return false;
   if (ALPHA_WORD_OR_HYPHEN_RE.test(normVal)) {
     if (!isQuoted && sourceText[valEndIdx] === '(') {
-      const inner = extractSameLineParenInner(sourceText, valEndIdx);
-      if (inner !== null && CRED_PAREN_ANNOTATION_RE.test(inner) && normVal.length >= 10 && /[a-z]/.test(normVal) && /[A-Z]/.test(normVal)) {
+      const parenText = extractSameLineParenInner(sourceText, valEndIdx) ?? sameLineAfterParen(sourceText, valEndIdx);
+      if (
+        (CRED_PAREN_ANNOTATION_RE.test(parenText) || EXPLICIT_ROTATE_EXPIRY_NOTE_RE.test(parenText)) &&
+        normVal.length >= 10 &&
+        /[a-z]/.test(normVal) &&
+        /[A-Z]/.test(normVal)
+      ) {
         return true;
       }
     }
@@ -506,7 +556,7 @@ export function redactSecrets(input: string): SecretRedactionResult {
       off: number,
       source: string,
     ) => {
-      const val = dqVal ?? sqVal ?? b1Val ?? b2Val ?? b3Val ?? b4Val ?? uVal ?? '';
+      const rawVal = dqVal ?? sqVal ?? b1Val ?? b2Val ?? b3Val ?? b4Val ?? uVal ?? '';
       const [openWrap, closeWrap] =
         dqVal !== undefined
           ? ['"', '"']
@@ -522,12 +572,21 @@ export function redactSecrets(input: string): SecretRedactionResult {
                     ? ['《', '》']
                     : ['', ''];
       const isCjkBracket = b1Val !== undefined || b2Val !== undefined || b3Val !== undefined || b4Val !== undefined;
+      let val = rawVal;
+      let trailingHanzi = '';
+      if (openWrap === '') {
+        const trailingMatch = TRAILING_PURE_HANZI_RE.exec(rawVal);
+        if (trailingMatch) {
+          val = trailingMatch[1]!;
+          trailingHanzi = trailingMatch[2]!;
+        }
+      }
       const valStart = off + keyName.length + sep.length + openWrap.length;
       if (!shouldRedactCredentialAssignment(keyName, val, openWrap !== '', isCjkBracket, source, off, valStart + val.length)) {
         return full;
       }
       hit('CREDENTIAL_ASSIGNMENT', valStart, valStart + val.length);
-      return `${keyName}${sep}${openWrap}[REDACTED:CREDENTIAL_ASSIGNMENT]${closeWrap}`;
+      return `${keyName}${sep}${openWrap}[REDACTED:CREDENTIAL_ASSIGNMENT]${closeWrap}${trailingHanzi}`;
     },
   );
   const publicPemRanges = findPublicPemRanges(text);
