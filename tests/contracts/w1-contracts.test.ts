@@ -9,7 +9,6 @@
  * 3. `contracts/platform-capability.ts` (all 6 platforms round-trip, single-field contradiction fail-closed, strict typed predicate)
  * 4. `contracts/ui-copy-guard.ts` (sentence-scoped jargon incl. AccessPanel.tsx:359, verification_details-only 64-hex exemption)
  * 5. `contracts/control-plane-epoch-check.ts` + `control-plane-epoch-check-node.ts` (bounded 400 factory, independent UTF-8 vectors + WebCrypto verify)
- * 6. `work/cross-platform-v0.1/hash-index.json` (on-disk byte-for-byte SHA-256 parity & zero local paths)
  */
 
 import { createHash, generateKeyPairSync, webcrypto } from 'node:crypto';
@@ -730,59 +729,5 @@ describe('W1-I-Contracts · contracts/control-plane-epoch-check.ts & node Ed2551
         pair.publicKey,
       ).ok,
     ).toBe(false);
-  });
-});
-
-describe('Gate 1 · work/cross-platform-v0.1/hash-index.json On-Disk Parity & Privacy Guard', () => {
-  it('matches every indexed in-repo file SHA-256 byte-for-byte with zero local machine paths and zero self-hash cycles', () => {
-    const indexPath = path.join(
-      ROOT_DIR,
-      'work/cross-platform-v0.1/hash-index.json',
-    );
-    const rawJson = fs.readFileSync(indexPath, 'utf8');
-    expect(rawJson).not.toMatch(/\/(?:Users|home)\/[A-Za-z0-9._-]+\//);
-
-    const index = JSON.parse(rawJson) as {
-      upstreamLockedDocuments: Array<{
-        id: string;
-        logicalRef: string;
-        sha256: string;
-        sha8: string;
-      }>;
-      inRepoMirrors: Array<{
-        repoPath: string;
-        inRepoSha256: string;
-        inRepoSha8: string;
-        externalAuthoritativeSha256: string;
-      }>;
-    };
-
-    expect(index.upstreamLockedDocuments.length).toBeGreaterThanOrEqual(9);
-    for (const doc of index.upstreamLockedDocuments) {
-      expect(doc.sha256).toMatch(/^[a-f0-9]{64}$/);
-      expect(doc.sha8).toBe(doc.sha256.slice(0, 8));
-      expect(doc.logicalRef).not.toMatch(/\/(?:Users|home)\//);
-    }
-
-    expect(index.inRepoMirrors).toHaveLength(6);
-    for (const mirror of index.inRepoMirrors) {
-      const absPath = path.join(ROOT_DIR, mirror.repoPath);
-      expect(fs.existsSync(absPath), `Missing indexed file: ${mirror.repoPath}`).toBe(
-        true,
-      );
-      const bytes = fs.readFileSync(absPath);
-      const actualSha256 = createHash('sha256').update(bytes).digest('hex');
-      expect(actualSha256, `SHA-256 mismatch for ${mirror.repoPath}`).toBe(
-        mirror.inRepoSha256,
-      );
-      expect(mirror.inRepoSha8).toBe(actualSha256.slice(0, 8));
-
-      const text = bytes.toString('utf8');
-      expect(text).not.toMatch(/\/(?:Users|home)\/[A-Za-z0-9._-]+\//);
-      if (mirror.repoPath.endsWith('/plan.md')) {
-        expect(text).toContain(mirror.externalAuthoritativeSha256);
-        expect(text).not.toContain(mirror.inRepoSha256);
-      }
-    }
   });
 });

@@ -17,28 +17,22 @@ const PNG_SIGNATURE = Buffer.from([
   0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
 ]);
 
-interface StoryEntry {
+interface CatalogStoryEntry {
   id: string;
   title: string;
-  batch: string;
-  leadRole: string;
-  v6Entry?: string;
+  group: string;
+  area: number;
+  tool: string;
 }
 
-interface FeatureListFile {
-  mainnetStories: StoryEntry[];
-  nonMainnetScope: {
-    groups: Record<string, StoryEntry[]>;
-  };
-}
-
-function loadAll164Stories(): StoryEntry[] {
-  const filePath = path.resolve(process.cwd(), 'docs/feature-list.json');
-  const parsed = JSON.parse(
+function loadAll164Stories(): CatalogStoryEntry[] {
+  const filePath = path.resolve(
+    process.cwd(),
+    'app/cockpit/stories/catalog.json',
+  );
+  const all = JSON.parse(
     fs.readFileSync(filePath, 'utf8'),
-  ) as FeatureListFile;
-  const extended = Object.values(parsed.nonMainnetScope.groups).flat();
-  const all = [...parsed.mainnetStories, ...extended];
+  ) as CatalogStoryEntry[];
   expect(all).toHaveLength(164);
   return all;
 }
@@ -116,92 +110,60 @@ type RouteKey =
   | 'usage'
   | 'inbox';
 
-function routeKeyForStory(story: StoryEntry): RouteKey {
-  const { id, batch, leadRole } = story;
-  // Wave 4 specialized (8 US)
-  if (batch === 'G1' || id === 'US-110') return 'deliverables';
-  if (batch === 'G2' || id === 'US-122') return 'opportunity-alpha';
-  if (batch === 'G3' || batch === 'D2a' || batch === 'G4') return 'assistant';
-  if (batch === 'D1a' || batch === 'D4a') return 'workboard';
-  if (batch === 'D3a' || id === 'US-158') return 'admin';
+const INBOX_TOOLS = new Set(['inbox', 'mail', 'incident', 'reminder', 'capture']);
+const TODAY_TOOLS = new Set(['brief', 'morning', 'outcome', 'next', 'follow']);
+const ADMIN_TOOLS = new Set([
+  'create',
+  'agents',
+  'skills',
+  'knowledge',
+  'channels',
+  'host',
+  'devices',
+  'advanced',
+  'migrate',
+  'automation',
+]);
+const WORKBOARD_TOOLS = new Set([
+  'board',
+  'blind',
+  'slots',
+  'transfer',
+  'split',
+  'engineering',
+  'cross',
+  'handoffs',
+  'selection',
+  'diff',
+  'diffs',
+  'annotation',
+]);
+const ASSISTANT_TOOLS = new Set([
+  'assistant',
+  'chat',
+  'project',
+  'research',
+  'compress',
+  'fork',
+  'grok',
+]);
 
-  // Wave 3 extended (54 US)
-  if (batch === 'P1' || batch === 'P4') return 'admin';
-  if (batch === 'P2' || batch === 'P11') return 'assistant';
-  if (batch === 'P3' || batch === 'P5') return 'deliverables';
-  if (batch === 'P6' || batch === 'P7') return 'inbox';
-  if (batch === 'P8') return 'usage';
-  if (batch === 'P9' || batch === 'OPT') return 'today';
-  if (batch === 'P10' || batch === 'S2') return 'workboard';
-  if (batch === 'L2') {
-    if (id === 'US-154') return 'assistant';
-    if (id === 'US-164') return 'workboard';
-    return 'usage';
+function routeKeyForStory(story: CatalogStoryEntry): RouteKey {
+  const { id, tool, area } = story;
+  if (tool === 'account' || id === 'US-001' || id === 'US-005') return 'login';
+  if (id === 'US-004' || id === 'US-057' || tool === 'home' || tool === 'search') {
+    return 'home';
   }
-
-  // Wave 1 + Wave 2 mainnet (102 US)
-  if (id === 'US-001' || id === 'US-005') return 'login';
-  if (id === 'US-004' || id === 'US-057') return 'home';
-  if (
-    id === 'US-002' ||
-    id === 'US-003' ||
-    id === 'US-070' ||
-    id === 'US-140' ||
-    id === 'US-141' ||
-    id === 'US-142'
-  ) {
-    return 'today';
-  }
-  if (id === 'US-031' || id === 'US-015' || id === 'US-016' || id === 'US-017') {
-    return 'opportunity-alpha';
-  }
-  if (leadRole === 'D3') return 'opportunities';
-  if (leadRole === 'L' || leadRole === 'D4' || leadRole === 'F') {
-    return 'deliverables';
-  }
-  if (leadRole === 'T' || leadRole === 'X8') return 'admin';
-  if (leadRole === 'K2' || leadRole === 'X10' || leadRole === 'K3') {
-    return 'usage';
-  }
-  if (leadRole === 'Z2') return 'inbox';
-  if (leadRole === 'Z1' || leadRole === 'X4') return 'today';
-  if (
-    leadRole === 'O' ||
-    leadRole === 'B1' ||
-    leadRole === 'H' ||
-    leadRole === 'E2' ||
-    leadRole === 'W2' ||
-    leadRole === 'J' ||
-    id === 'US-076' ||
-    id === 'US-098' ||
-    id === 'US-104'
-  ) {
-    return 'workboard';
-  }
-  if (
-    leadRole === 'Y' ||
-    leadRole === 'X6' ||
-    leadRole === 'K1' ||
-    leadRole === 'G' ||
-    leadRole === 'C' ||
-    leadRole === 'V' ||
-    leadRole === 'S'
-  ) {
-    return 'assistant';
-  }
-  if (leadRole === 'P') {
-    if (
-      id === 'US-045' ||
-      id === 'US-044' ||
-      id === 'US-102' ||
-      id === 'US-098'
-    ) {
-      return 'workboard';
-    }
-    return 'inbox';
-  }
-  if (leadRole === 'X2' || leadRole === 'W') return 'home';
-  return 'today';
+  if (tool === 'opps') return 'opportunities';
+  if (tool === 'evidence' || id === 'US-031') return 'opportunity-alpha';
+  if (tool === 'delivery' || tool === 'campaign') return 'deliverables';
+  if (tool === 'usage' || tool === 'billing') return 'usage';
+  if (INBOX_TOOLS.has(tool)) return 'inbox';
+  if (TODAY_TOOLS.has(tool)) return 'today';
+  if (ADMIN_TOOLS.has(tool)) return 'admin';
+  if (WORKBOARD_TOOLS.has(tool)) return 'workboard';
+  if (ASSISTANT_TOOLS.has(tool)) return 'assistant';
+  return area === 3 ? 'opportunity-alpha' : 'home';
 }
 
 interface RouteSpec {
@@ -524,7 +486,7 @@ test.describe('Wave 5 Full 164-US Serving-Path Matrix (Desktop WebKit 1440x900 +
           {
             name: 'Valid PNG (>4KB, >=200x200)',
             passed: true,
-            detail: `${meta.width}x${meta.height}, ${meta.bytes} bytes (${story.batch}/${story.leadRole})`,
+            detail: `${meta.width}x${meta.height}, ${meta.bytes} bytes (${story.group}/${story.tool})`,
           },
         ],
         capturedAt: nowIso,

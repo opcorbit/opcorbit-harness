@@ -17,24 +17,25 @@ const PNG_SIGNATURE = Buffer.from([
   0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
 ]);
 
-interface MainnetStoryEntry {
+interface CatalogStoryEntry {
   id: string;
   title: string;
-  leadRole: string;
-  v6Entry: string;
-  batch: string;
+  group: string;
+  area: number;
+  tool: string;
 }
 
-interface FeatureListFile {
-  mainnetStories: MainnetStoryEntry[];
-}
+const MAINNET_GROUPS = new Set(['主体', '交接', '日常']);
 
-function loadMainnetStories(): MainnetStoryEntry[] {
-  const filePath = path.resolve(process.cwd(), 'docs/feature-list.json');
+function loadMainnetStories(): CatalogStoryEntry[] {
+  const filePath = path.resolve(
+    process.cwd(),
+    'app/cockpit/stories/catalog.json',
+  );
   const parsed = JSON.parse(
     fs.readFileSync(filePath, 'utf8'),
-  ) as FeatureListFile;
-  return parsed.mainnetStories;
+  ) as CatalogStoryEntry[];
+  return parsed.filter((story) => MAINNET_GROUPS.has(story.group));
 }
 
 function resolvePlatform(testInfo: TestInfo): ScreenshotPlatform {
@@ -110,78 +111,64 @@ type RouteKey =
   | 'usage'
   | 'inbox';
 
+const INBOX_TOOLS = new Set(['inbox', 'mail', 'incident', 'reminder', 'capture']);
+const TODAY_TOOLS = new Set(['brief', 'morning', 'outcome', 'next', 'follow']);
+const ADMIN_TOOLS = new Set([
+  'create',
+  'agents',
+  'skills',
+  'knowledge',
+  'channels',
+  'host',
+  'devices',
+  'advanced',
+  'migrate',
+  'automation',
+]);
+const WORKBOARD_TOOLS = new Set([
+  'board',
+  'blind',
+  'slots',
+  'transfer',
+  'split',
+  'engineering',
+  'cross',
+  'handoffs',
+  'selection',
+  'diff',
+  'diffs',
+  'annotation',
+]);
+const ASSISTANT_TOOLS = new Set([
+  'assistant',
+  'chat',
+  'project',
+  'research',
+  'compress',
+  'fork',
+  'grok',
+]);
+
 /**
  * Deterministic mapping of every one of the 102 mainnet US to its primary
  * live commercial route for verified dual-platform WebKit capture.
  */
-function routeKeyForStory(story: MainnetStoryEntry): RouteKey {
-  const { id, leadRole } = story;
-  if (id === 'US-001' || id === 'US-005') return 'login';
-  if (id === 'US-004' || id === 'US-057') return 'home';
-  if (id === 'US-002' || id === 'US-150' || id === 'US-152') return 'inbox';
-  if (id === 'US-003' || id === 'US-070' || leadRole === 'Z1') return 'today';
-  if (
-    leadRole === 'T' ||
-    leadRole === 'X8' ||
-    id === 'US-045' ||
-    id === 'US-047' ||
-    id === 'US-048' ||
-    id === 'US-049' ||
-    id === 'US-106'
-  ) {
-    return 'admin';
+function routeKeyForStory(story: CatalogStoryEntry): RouteKey {
+  const { id, tool, area } = story;
+  if (tool === 'account' || id === 'US-001' || id === 'US-005') return 'login';
+  if (id === 'US-004' || id === 'US-057' || tool === 'home' || tool === 'search') {
+    return 'home';
   }
-  if (
-    leadRole === 'D4' ||
-    leadRole === 'F' ||
-    leadRole === 'L' ||
-    id === 'US-032' ||
-    id === 'US-040' ||
-    id === 'US-041' ||
-    id === 'US-043'
-  ) {
-    return 'deliverables';
-  }
-  if (leadRole === 'D3' || id === 'US-031') {
-    return 'opportunity-alpha';
-  }
-  if (
-    leadRole === 'K2' ||
-    leadRole === 'K3' ||
-    leadRole === 'X10' ||
-    id === 'US-134'
-  ) {
-    return 'usage';
-  }
-  if (
-    leadRole === 'O' ||
-    id === 'US-044' ||
-    id === 'US-076' ||
-    id === 'US-098' ||
-    id === 'US-099' ||
-    id === 'US-100' ||
-    id === 'US-102' ||
-    id === 'US-104'
-  ) {
-    return 'workboard';
-  }
-  if (
-    leadRole === 'Y' ||
-    leadRole === 'X6' ||
-    leadRole === 'K1' ||
-    leadRole === 'G' ||
-    leadRole === 'C' ||
-    leadRole === 'V' ||
-    id === 'US-010' ||
-    id === 'US-017' ||
-    id === 'US-061'
-  ) {
-    return 'assistant';
-  }
-  if (leadRole === 'X2') {
-    return id === 'US-042' ? 'today' : id === 'US-046' ? 'inbox' : 'workboard';
-  }
-  return 'home';
+  if (tool === 'opps') return 'opportunities';
+  if (tool === 'evidence' || id === 'US-031') return 'opportunity-alpha';
+  if (tool === 'delivery' || tool === 'campaign') return 'deliverables';
+  if (tool === 'usage' || tool === 'billing') return 'usage';
+  if (INBOX_TOOLS.has(tool)) return 'inbox';
+  if (TODAY_TOOLS.has(tool)) return 'today';
+  if (ADMIN_TOOLS.has(tool)) return 'admin';
+  if (WORKBOARD_TOOLS.has(tool)) return 'workboard';
+  if (ASSISTANT_TOOLS.has(tool)) return 'assistant';
+  return area === 3 ? 'opportunity-alpha' : 'home';
 }
 
 const ROUTE_SPECS: Array<{

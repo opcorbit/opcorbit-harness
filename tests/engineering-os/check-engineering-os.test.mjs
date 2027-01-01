@@ -12,9 +12,7 @@ const execFileAsync = promisify(execFile);
 const script = fileURLToPath(new URL('../../scripts/check-engineering-os.mjs', import.meta.url));
 const requiredDocs = [
   'BETS.md',
-  'docs/engineering-os/README.md',
-  'docs/engineering-os/lanes.md',
-  'docs/engineering-os/seven-principles.md',
+  'docs/engineering-os.md',
   'work/_templates/intent.md',
   'work/_templates/spec.md',
 ];
@@ -81,7 +79,7 @@ async function jsonResult(root, status, options) {
   assert.equal(result.stderr, '');
   const report = JSON.parse(result.stdout);
   assert.equal(report.ok, status === 0);
-  assert.equal(report.checks.length, 6);
+  assert.equal(report.checks.length, 7);
   return report;
 }
 
@@ -103,29 +101,33 @@ describe('engineering OS gate', { concurrency: 8 }, () => {
     const { root } = await fixture(t, { linked: true });
     const report = await jsonResult(root, 0, { useCwd: true });
     assert.equal(report.errorCount, 0);
-    assert.deepEqual(report.checks.map(({ status }) => status), Array(6).fill('PASS'));
+    assert.deepEqual(report.checks.map(({ status }) => status), Array(7).fill('PASS'));
+    assert.equal(
+      report.checks.find((c) => c.rule === 'core-docs')?.reason,
+      'All four governance documents exist',
+    );
     assert.deepEqual(check(root), report);
   });
 
-  test('the plain CLI prints six rule outcomes and identifies a failing location', async (t) => {
+  test('the plain CLI prints seven rule outcomes and identifies a failing location', async (t) => {
     const { root, write } = await fixture(t);
     await write(specFile, spec.replace('READY', 'BLOCKED'));
     const result = await run(root, { args: [] });
     assert.equal(result.status, 1, result.stderr);
     assert.equal(result.stderr, '');
-    assert.equal(result.stdout.match(/^PASS\b/gm)?.length, 5);
+    assert.equal(result.stdout.match(/^PASS\b/gm)?.length, 6);
     assert.match(result.stdout, /^FAIL\s+spec-structure\b/m);
     assert.match(result.stdout, /work\/example\/spec\.md:3\b.*BLOCKED/);
   });
 
-  test('150 AGENTS lines with BOM, CRLF and terminal newline pass', async (t) => {
-    const { root } = await fixture(t, { agents: '\uFEFF' + 'map\r\n'.repeat(150) });
+  test('80 AGENTS lines with BOM, CRLF and terminal newline pass', async (t) => {
+    const { root } = await fixture(t, { agents: '\uFEFF' + 'map\r\n'.repeat(80) });
     assert.equal(check(root).errorCount, 0);
   });
 
-  test('151 AGENTS lines fail at line 151 under the thin-map rule', async (t) => {
-    const { root } = await fixture(t, { agents: 'map\n'.repeat(151) });
-    expectFailure(await jsonResult(root, 1), 'agents-thin-map', 'AGENTS.md', 151, /151.*150/);
+  test('81 AGENTS lines fail at line 81 under the thin-map rule', async (t) => {
+    const { root } = await fixture(t, { agents: 'map\n'.repeat(81) });
+    expectFailure(await jsonResult(root, 1), 'agents-thin-map', 'AGENTS.md', 81, /81.*80/);
   });
 
   test('blank or missing AGENTS files fail', async (t) => {
@@ -154,9 +156,9 @@ describe('engineering OS gate', { concurrency: 8 }, () => {
 
   test('isolation mode still rejects an incomplete governance directory', async (t) => {
     const { root, write } = await fixture(t, { full: false });
-    await write('docs/engineering-os/README.md', '# Example\n');
+    await write('work/_templates/intent.md', '# Example\n');
     const report = check(root, { allowMissingDocs: true });
-    expectFailure(report, 'core-docs', 'docs/engineering-os/lanes.md', null, /missing/i);
+    expectFailure(report, 'core-docs', 'work/_templates/spec.md', null, /missing/i);
   });
 
   test('an 80-line intent and policy heading on physical line 40 pass', async (t) => {
@@ -213,14 +215,16 @@ describe('engineering OS gate', { concurrency: 8 }, () => {
     expectFailure(check(root), 'spec-structure', specFile, null, /missing/i);
   });
 
-  test('leaks across all six scan scopes fail with exact paths and lines', async (t) => {
+  test('leaks across all eight scan scopes fail with exact paths and lines', async (t) => {
     const { root, write } = await fixture(t);
     const samples = [
       ['BETS.md', fakeUnixPath, /local.*path/i],
       ['AGENTS.md', '/home/' + 'example-user/secret', /local.*path/i],
-      ['docs/engineering-os/nested/example.md', fakeToken, /credential/i],
+      ['README.md', fakeToken, /credential/i],
+      ['CONTRIBUTING.md', 'ghp_' + 'fakeFixtureOnly', /credential/i],
+      ['SECURITY.md', 'xoxb-' + 'fakeFixtureOnly', /credential/i],
+      ['docs/nested/example.md', fakeToken, /credential/i],
       ['work/_templates/example.md', 'ghp_' + 'fakeFixtureOnly', /credential/i],
-      ['features/ai-os-proto/example.ts', 'xoxb-' + 'fakeFixtureOnly', /credential/i],
       ['app/cockpit/proto-ai-os/nested/example.txt', 'C:\\Users\\' + 'example-user', /local.*path/i],
       ['app/cockpit/proto-ai-os/another.txt', 'BEGIN ' + 'PRIVATE KEY', /credential/i],
     ];
@@ -234,17 +238,17 @@ describe('engineering OS gate', { concurrency: 8 }, () => {
 
   test('a committed symlink target is scanned without opening its destination', async (t) => {
     const { root } = await fixture(t);
-    await symlink(fakeUnixPath, join(root, 'docs/engineering-os/example-link'));
+    await symlink(fakeUnixPath, join(root, 'docs/example-link'));
     expectFailure(check(root), 'public-repo-leaks',
-      'docs/engineering-os/example-link', 1, /local.*path/i);
+      'docs/example-link', 1, /local.*path/i);
   });
 
   test('a link to an in-repo regular file cannot hide leaks from its scan scope', async (t) => {
     const { root, write } = await fixture(t);
-    await write('docs/example-target.txt', `# Example\n${fakeToken}\n`);
-    await symlink('../example-target.txt', join(root, 'docs/engineering-os/example-link'));
+    await write('example-target.txt', `# Example\n${fakeToken}\n`);
+    await symlink('../example-target.txt', join(root, 'docs/example-link'));
     expectFailure(check(root), 'public-repo-leaks',
-      'docs/engineering-os/example-link', 2, /credential/i);
+      'docs/example-link', 2, /credential/i);
   });
 
   test('configured private external business identifiers fail without echoing their values', async (t) => {
@@ -302,10 +306,69 @@ describe('engineering OS gate', { concurrency: 8 }, () => {
 
   test('out-of-scope paths and an ordinary task-prefixed word are ignored', async (t) => {
     const { root, write } = await fixture(t);
-    await write('docs/unrelated.md', fakeToken);
+    await write('notes/unrelated.md', fakeToken);
     await write('features/ai-os-prototype/unrelated.ts', fakeUnixPath);
     await write('BETS.md', 'task-owner\n');
     assert.equal(check(root).errorCount, 0);
+  });
+
+  test('markdown-links blocks missing files, bad heading anchors, same-page broken anchors, broken reference links, absolute/escape paths, and dangling .md symlinks (NEG-1)', async (t) => {
+    const { root, write } = await fixture(t, { linked: true });
+    await write('docs/guide.md', [
+      '# Guide',
+      '[broken](./does-not-exist.md)',
+      '[bad-anchor](../AGENTS.md#no-such-heading)',
+      '[ref-broken][dead]',
+      '[abs](/etc/hosts)',
+      '[escape](../../../outside.md)',
+      '[broken-self](#no-such-local-heading)',
+      '',
+      '[dead]: ./missing-ref.md "ref title"',
+    ].join('\n') + '\n');
+    await symlink('./nope-missing.md', join(root, 'docs/dangling.md'));
+
+    const report = await jsonResult(root, 1);
+    expectFailure(report, 'markdown-links', 'docs/guide.md', 2, /broken markdown link/i);
+    expectFailure(report, 'markdown-links', 'docs/guide.md', 3, /heading anchor/i);
+    expectFailure(report, 'markdown-links', 'docs/guide.md', 5, /absolute markdown link/i);
+    expectFailure(report, 'markdown-links', 'docs/guide.md', 6, /escapes repository root/i);
+    expectFailure(report, 'markdown-links', 'docs/guide.md', 7, /heading anchor/i);
+    expectFailure(report, 'markdown-links', 'docs/guide.md', 9, /broken markdown link/i);
+    expectFailure(report, 'markdown-links', 'docs/dangling.md', null, /broken markdown symbolic link/i);
+  });
+
+  test('markdown-links accepts titles, angle-bracket spaced paths, Chinese/duplicate heading slugs, valid same-page anchors, reference links, and ignores code/comments', async (t) => {
+    const { root, write } = await fixture(t, { linked: true });
+    await write('docs/with spaces.md', [
+      '# 5. Three `Elemental` **Skills**',
+      '## 中文标题 Test',
+      '## Duplicate Heading',
+      '## Duplicate Heading',
+    ].join('\n') + '\n');
+    await write('docs/valid.md', [
+      '# Valid Links',
+      '## Actual Heading',
+      '## Actual Heading',
+      '[with-dbl-title](../BETS.md "Bets doc")',
+      "[with-sgl-title](../BETS.md 'Bets doc')",
+      '[spaced](<with spaces.md#5-three-elemental-skills> "spaced")',
+      '[zh](<with spaces.md#中文标题-test>)',
+      '[dup](<with spaces.md#duplicate-heading-1>)',
+      '[ref-ok][okref]',
+      '[valid-self](#actual-heading) [valid-self-dup](#actual-heading-1) [empty-hash](#)',
+      '[external](https://example.com/missing) [mail](mailto:a@b.invalid) [same](#valid-links)',
+      'Inline code `[not-a-link](./missing-inline.md)` is ignored.',
+      '<!-- [comment-link](./missing-comment.md) -->',
+      '```md',
+      '[fenced-link](./missing-fenced.md)',
+      '```',
+      '',
+      '[okref]: ../AGENTS.md "Agents map"',
+    ].join('\n') + '\n');
+    await write('work/_templates/intent.md', '# Template\nSee [rule](<placeholder>) for details.\n');
+
+    const report = await jsonResult(root, 0);
+    assert.equal(report.errorCount, 0);
   });
 
   test('clock-determinism blocks hardcoded expiry/lease ISO literals without frozen clock and passes once fixed (red -> green)', async (t) => {
@@ -744,5 +807,5 @@ test('the clean public baseline fails the default CLI because governance docs ar
   assert.equal(result.stderr, '');
   assert.match(result.stdout, /^FAIL core-docs\b/m);
   assert.match(result.stdout, /^  BETS\.md — Required document is missing$/m);
-  assert.match(result.stdout, /^  docs\/engineering-os\/README\.md — Required document is missing$/m);
+  assert.match(result.stdout, /^  docs\/engineering-os\.md — Required document is missing$/m);
 });
