@@ -14,11 +14,13 @@ import {
 import { z } from 'zod';
 import {
   MAX_DELEGATION_DEPTH,
+  isRootScopeGranter,
   narrowEffectiveScope,
   type AuthorizationDestination,
   type AuthorizationPurpose,
   type EffectiveAuthorizationScope,
 } from './intersection';
+import { isPolicyFieldName, isPolicyIdentifier } from './policy-names';
 
 export const DELEGATION_TOKEN_PREFIX = 'opcdel.v1' as const;
 
@@ -31,8 +33,8 @@ export const ScopedDelegationTokenPayloadSchema = z.object({
   granteeActorId: ActorIdSchema,
   granterActorId: ActorIdSchema,
   botInstanceId: z.string().min(3).max(64).nullable(),
-  allowedFields: z.array(z.string().min(1).max(64)).min(1),
-  allowedTools: z.array(z.string().min(1).max(128).regex(/^\S+$/)).min(1),
+  allowedFields: z.array(z.string().min(1).max(64).refine(isPolicyFieldName)).min(1),
+  allowedTools: z.array(z.string().min(1).max(128).refine(isPolicyIdentifier)).min(1),
   delegationDepth: z.number().int().min(1).max(MAX_DELEGATION_DEPTH).optional(),
   purpose: AuthorizationPurposeSchema,
   destination: AuthorizationDestinationSchema,
@@ -59,8 +61,10 @@ export interface MintDelegationTokenInput {
   opportunityId?: string;
   expiresAt?: string;
   tokenId?: string;
-  /** Verified parent authority when minting a child token. */
+  /** Required for child minting. Root minting requires an evaluated single grant and its issuer. */
   parentToken?: string;
+  currentControlEpoch?: VerifyDelegationTokenContext['currentControlEpoch'];
+  assertNotRevokedSync?: VerifyDelegationTokenContext['assertNotRevokedSync'];
   signingSecret: string | Buffer;
   now?: Date | string;
 }
@@ -170,6 +174,19 @@ function computeHmacSignature(
 export function mintDelegationToken(
   input: MintDelegationTokenInput,
 ): MintedDelegationToken {
+  const { effectiveScope, parentToken } = input;
+  const grantCount = effectiveScope.grantIds.length;
+  if (grantCount < 1 || grantCount > MAX_DELEGATION_DEPTH) {
+    throw new Error('Delegation depth is outside the allowed range');
+  }
+  if (parentToken === undefined && ('parentToken' in input || grantCount !== 1 ||
+    !isRootScopeGranter(effectiveScope, input.granterActorId))) {
+    throw new Error('Delegation requires a parent token or an evaluated root grant issued by the granter');
+  }
+  if (parentToken !== undefined && !isPolicyIdentifier(parentToken)) {
+    throw new Error('Invalid parent token');
+  }
+
   const secret = requireSigningSecret(input.signingSecret);
   const nowDate =
     input.now instanceof Date
@@ -180,12 +197,11 @@ export function mintDelegationToken(
   const issuedAt = nowDate.toISOString();
 
   const narrowed = narrowEffectiveScope(
-    input.effectiveScope,
+    effectiveScope,
     {
-      allowedFields: input.allowedFields ?? input.effectiveScope.allowedFields,
-      expiresAt: input.expiresAt ?? input.effectiveScope.expiresAt,
-      opportunityId:
-        input.opportunityId ?? input.effectiveScope.opportunityId ?? undefined,
+      allowedFields: input.allowedFields ?? effectiveScope.allowedFields,
+      expiresAt: input.expiresAt ?? effectiveScope.expiresAt,
+      opportunityId: input.opportunityId ?? effectiveScope.opportunityId ?? undefined,
     },
     nowDate,
   );
@@ -210,9 +226,14 @@ export function mintDelegationToken(
     );
   }
 
-  let delegationDepth = scope.grantIds.length;
-  if (input.parentToken !== undefined) {
-    const parent = verifyDelegationToken(input.parentToken, {
+  const currentControlEpoch = input.currentControlEpoch === undefined ? scope.controlEpoch : input.currentControlEpoch;
+  if (!EpochSchema.safeParse(currentControlEpoch).success || scope.controlEpoch < currentControlEpoch) {
+    throw new Error('Delegation scope has an invalid or stale control epoch');
+  }
+
+  let delegationDepth = 1;
+  if (parentToken !== undefined) {
+    const parent = verifyDelegationToken(parentToken, {
       signingSecret: secret,
       tenantId: scope.tenantId,
       projectId: scope.projectId,
@@ -222,19 +243,21 @@ export function mintDelegationToken(
       purpose: scope.purpose,
       destination: scope.destination,
       currentPolicyEpoch: scope.policyEpoch,
-      currentControlEpoch: scope.controlEpoch,
+      currentControlEpoch,
       now: nowDate,
+      assertNotRevokedSync: input.assertNotRevokedSync,
     });
-    if (!parent.valid || parent.payload.granteeActorId !== input.granterActorId ||
+    if (!parent.valid) throw new Error(`Invalid parent token: ${parent.code}`);
+    if (parent.payload.delegationDepth === undefined || parent.payload.granteeActorId !== input.granterActorId ||
       parent.payload.botInstanceId !== scope.botInstanceId ||
       parent.payload.controlEpoch !== scope.controlEpoch ||
       Date.parse(scope.expiresAt) > Date.parse(parent.payload.expiresAt) ||
       dedupedTools.some((tool) => !parent.payload.allowedTools.includes(tool))) {
       throw new Error('Delegation must be authorized by its parent token');
     }
-    delegationDepth = Math.max(delegationDepth, (parent.payload.delegationDepth ?? 1) + 1);
+    delegationDepth = Math.max(grantCount, parent.payload.delegationDepth + 1);
   }
-  if (delegationDepth < 1 || delegationDepth > MAX_DELEGATION_DEPTH) {
+  if (delegationDepth > MAX_DELEGATION_DEPTH) {
     throw new Error('Delegation depth is outside the allowed range');
   }
 

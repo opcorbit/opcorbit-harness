@@ -4,6 +4,7 @@ import {
   SmeSeparationOfDutiesSchema,
   type SmeSeparationOfDuties,
 } from '@contracts/index';
+import { isPolicyIdentifier } from './policy-names';
 
 export interface ConfirmationStepRecord {
   confirmationId: string;
@@ -71,6 +72,10 @@ export type EvaluateSmeSodResult =
       message: string;
     };
 
+function isActionSummary(value: unknown): boolean {
+  return typeof value === 'string' && isPolicyIdentifier(value.normalize('NFC').replaceAll(' ', ''));
+}
+
 /**
  * G06 SME Separation of Duties Evaluator:
  * - Default policy requires two distinct people (approverActorId !== reviewerActorId).
@@ -99,11 +104,9 @@ export function evaluateSmeSeparationOfDuties(
   }
 
   if (
-    typeof stage1Confirmation.confirmationId !== 'string' ||
-    typeof stage2Confirmation.confirmationId !== 'string' ||
-    !stage1Confirmation.confirmationId.trim() ||
-    !stage2Confirmation.confirmationId.trim() ||
-    stage1Confirmation.confirmationId.trim() === stage2Confirmation.confirmationId.trim()
+    !isPolicyIdentifier(stage1Confirmation.confirmationId) ||
+    !isPolicyIdentifier(stage2Confirmation.confirmationId) ||
+    stage1Confirmation.confirmationId === stage2Confirmation.confirmationId
   ) {
     return {
       allowed: false,
@@ -114,10 +117,8 @@ export function evaluateSmeSeparationOfDuties(
   }
 
   if (
-    typeof stage1Confirmation.actionSummary !== 'string' ||
-    typeof stage2Confirmation.actionSummary !== 'string' ||
-    !stage1Confirmation.actionSummary.trim() ||
-    !stage2Confirmation.actionSummary.trim()
+    !isActionSummary(stage1Confirmation.actionSummary) ||
+    !isActionSummary(stage2Confirmation.actionSummary)
   ) {
     return {
       allowed: false,

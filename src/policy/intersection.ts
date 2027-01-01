@@ -11,6 +11,7 @@ import {
   type AuthorizationGrant,
 } from '@contracts/index';
 import type { z } from 'zod';
+import { isPolicyFieldName } from './policy-names';
 
 export type AuthorizationPurpose = z.infer<typeof AuthorizationPurposeSchema>;
 export type AuthorizationDestination = z.infer<
@@ -85,6 +86,12 @@ export interface EffectiveAuthorizationScope {
   grantIds: readonly string[];
 }
 
+// Keep root authority tied to the evaluated scope, including its grant provenance.
+const rootScopeGranters = new WeakMap<EffectiveAuthorizationScope, string>();
+export function isRootScopeGranter(scope: EffectiveAuthorizationScope, actorId: string): boolean {
+  return typeof actorId === 'string' && rootScopeGranters.get(scope) === actorId;
+}
+
 export type PolicyIntersectionResult =
   | {
       allowed: true;
@@ -124,12 +131,7 @@ function parseTimestampMs(value: Date | string): number {
 function validFieldList(fields: unknown): fields is readonly string[] {
   if (!Array.isArray(fields)) return false;
   for (let i = 0; i < fields.length; i++) {
-    if (!Object.hasOwn(fields, i)) return false;
-    const field: unknown = fields[i];
-    if (typeof field !== 'string' || !field || /\s/.test(field) ||
-      field === '__proto__' || field === 'constructor' || field === 'prototype') {
-      return false;
-    }
+    if (!Object.hasOwn(fields, i) || !isPolicyFieldName(fields[i])) return false;
   }
   return true;
 }
@@ -474,26 +476,27 @@ export function computeAuthorizationIntersection(
     );
   }
 
-  const effectiveAllowedFields = [...new Set(request.requestedFields)].sort();
-
-  return {
-    allowed: true,
-    effectiveScope: {
-      tenantId: request.tenantId,
-      projectId: request.projectId,
-      opportunityId: request.opportunityId,
-      granteeActorId: actor.actorId,
-      botInstanceId: requestedBotInstanceId,
-      allowedFields: effectiveAllowedFields,
-      purpose: request.purpose,
-      destination: request.destination,
-      policyEpoch: input.currentPolicyEpoch,
-      controlEpoch: minControlEpoch,
-      inheritsCreatorPrivileges: false,
-      expiresAt: minExpiresAtIso,
-      grantIds,
-    },
+  const effectiveScope: EffectiveAuthorizationScope = {
+    tenantId: request.tenantId,
+    projectId: request.projectId,
+    opportunityId: request.opportunityId,
+    granteeActorId: actor.actorId,
+    botInstanceId: requestedBotInstanceId,
+    allowedFields: [...new Set(request.requestedFields)].sort(),
+    purpose: request.purpose,
+    destination: request.destination,
+    policyEpoch: input.currentPolicyEpoch,
+    controlEpoch: minControlEpoch,
+    inheritsCreatorPrivileges: false,
+    expiresAt: minExpiresAtIso,
+    grantIds,
   };
+  if (grantIds.length === 1) {
+    Object.freeze(effectiveScope.allowedFields);
+    Object.freeze(effectiveScope.grantIds);
+    rootScopeGranters.set(Object.freeze(effectiveScope), leafGrant.granterActorId);
+  }
+  return { allowed: true, effectiveScope };
 }
 
 export interface NarrowScopeRequest {
