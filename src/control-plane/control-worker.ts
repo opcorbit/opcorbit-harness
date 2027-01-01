@@ -203,6 +203,17 @@ function getPgConstraint(err: unknown): string | undefined {
 
 class RevocationCommandConflict extends Error {}
 
+function watchControlPort(port: MessagePort) {
+  // A replacement may have already emitted close. Only an attached port can
+  // hold an event-loop reference. Restore its original state after the probe.
+  const hadRef = port.hasRef();
+  if (!hadRef) port.ref();
+  const state = { port, closed: !port.hasRef() };
+  if (!hadRef) port.unref();
+  if (!state.closed) port.once('close', () => { state.closed = true; });
+  return state;
+}
+
 export interface ControlWorkerRuntime {
   server: http.Server;
   host: string | null;
@@ -241,6 +252,7 @@ export async function startControlWorkerRuntime(
   );
 
   const loopMonitor = monitorEventLoopDelay({ resolution: 10 });
+  let broadcast = watchControlPort(config.controlPort);
   const publishedEpochs = new Map<string, number>();
   const partitionEpochWatermark = new Map<string, number>();
   const memoryEntries: AppendOnlyMemoryEpochEntry[] = [];
@@ -687,7 +699,10 @@ export async function startControlWorkerRuntime(
             controlEpoch: bucketEpoch,
             sentAtNs: t1EpochPublishedAtNs.toString(),
           });
-          const posted: unknown = config.controlPort.postMessage({
+          // Closure belongs to the individual port, not to its replacement on retry.
+          if (broadcast.port !== config.controlPort) broadcast = watchControlPort(config.controlPort);
+          if (broadcast.closed) throw new Error('Control plane port closed');
+          const posted: unknown = broadcast.port.postMessage({
             frame,
             commandId: revokeReq.commandId,
             tenantId: revokeReq.tenantId,
@@ -697,8 +712,8 @@ export async function startControlWorkerRuntime(
             t0AcceptedAtNs: t0AcceptedAtNs.toString(),
             t1EpochPublishedAtNs: t1EpochPublishedAtNs.toString(),
           } satisfies ControlRevocationSignal);
-          // Node 24 silently drops posts on a closed port (no exception).
-          if (posted !== true) throw new Error('Control plane broadcast failed');
+          // MessagePort declares void. Some Node versions also report a boolean.
+          if (posted !== undefined && posted !== true) throw new Error('Control plane broadcast failed');
 
           // Complete the cancellation fence before acknowledging any concurrent retry.
           const previous = partitionCancellation.get(partitionKey);

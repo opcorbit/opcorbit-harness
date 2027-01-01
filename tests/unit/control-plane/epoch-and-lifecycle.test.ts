@@ -3,7 +3,7 @@ import { once } from 'node:events';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { MessageChannel, receiveMessageOnPort } from 'node:worker_threads';
+import { MessageChannel, markAsUncloneable, receiveMessageOnPort, type MessagePort } from 'node:worker_threads';
 import { Pool } from 'pg';
 import { describe, expect, it } from 'vitest';
 import {
@@ -30,6 +30,13 @@ import {
 const partition = 'tenant_epoch:opp_a';
 const maxEpoch = 0x7fffffff;
 const now = 1_700_000_000_000;
+
+// Node 24.3 returns true on enqueue. Exercise the declared void contract too,
+// forwarding each message to the real port and verifying receipt on its peer.
+function forwardWithoutReturn(port: MessagePort): void {
+  const post = port.postMessage.bind(port);
+  port.postMessage = (value) => { post(value); };
+}
 
 describe('control-plane epoch memory', () => {
   it('ignores stale replay writes and rejects values that cannot be represented', () => {
@@ -72,6 +79,48 @@ describe('control-plane epoch memory', () => {
 });
 
 describe('control-plane worker lifecycle', () => {
+  it.each(['false', 'throw'])('recovers from postMessage failure (%s) with a live void-returning port', async (failure) => {
+    const view = createControlEpochMemory();
+    const { port1, port2 } = new MessageChannel();
+    const hadRef = port1.hasRef();
+    const controlAuthToken = randomUUID();
+    const runtime = await startControlWorkerRuntime({
+      sharedBuffer: view.buffer, bucketCount: view.bucketCount, controlAuthToken, controlPort: port1,
+    });
+    const send = () => sendControlRevokeRequest({ ...runtime, controlAuthToken }, {
+      commandId: 'command_port_retry', tenantId: 'tenant_epoch', opportunityId: 'opp_a',
+      partitionKey: partition, actorId: 'actor_epoch', reason: 'user_stop_or_plan_only',
+      tightenOnly: true, requestedAt: new Date(now).toISOString(),
+    });
+    try {
+      expect(port1.hasRef()).toBe(hadRef);
+      const original = port1.postMessage;
+      port1.postMessage = (value) => {
+        if (failure === 'false') return false;
+        markAsUncloneable(value);
+        return original.call(port1, value);
+      };
+      await expect(send()).rejects.toThrow('status=503');
+      expect(receiveMessageOnPort(port2)).toBeUndefined();
+      expect(readExactPartitionBucketSync(view, partition)).toBe(1);
+      const globalEpoch = readGlobalEpochSync(view);
+      port1.postMessage = original;
+      forwardWithoutReturn(port1);
+      expect(port1.postMessage('probe')).toBeUndefined();
+      expect(receiveMessageOnPort(port2)?.message).toBe('probe');
+      await expect(send()).resolves.toMatchObject({ ok: true, newControlEpoch: 1 });
+      expect(receiveMessageOnPort(port2)?.message).toMatchObject({
+        commandId: 'command_port_retry', frame: { frameType: 'control.revoke_now', controlEpoch: 1 },
+      });
+      await expect(send()).resolves.toMatchObject({ ok: true, newControlEpoch: 1 });
+      expect(receiveMessageOnPort(port2)).toBeUndefined();
+      expect(readGlobalEpochSync(view)).toBe(globalEpoch);
+    } finally {
+      await runtime.shutdown();
+      port2.close();
+    }
+  });
+
   it('retries unfinished broadcast and commit cancellation without a second epoch bump', async () => {
     const view = createControlEpochMemory();
     const disconnected = new MessageChannel();
@@ -93,6 +142,14 @@ describe('control-plane worker lifecycle', () => {
       await expect(send()).rejects.toThrow('status=503');
       expect(readExactPartitionBucketSync(view, partition)).toBe(1);
       const globalEpoch = readGlobalEpochSync(view);
+
+      // A replacement may have already emitted close before it is installed.
+      const stale = new MessageChannel();
+      const closed = once(stale.port1, 'close');
+      stale.port2.close();
+      await closed;
+      config.controlPort = stale.port1;
+      await expect(send()).rejects.toThrow('status=503');
 
       config.controlPort = channel.port2;
       const unreachable = {
@@ -201,7 +258,9 @@ describe('control-plane worker lifecycle', () => {
     }
   });
 
-  it.skipIf(!process.env.CONTROL_DATABASE_URL_TEST)('cancels a live blocked PG COMMIT on retry after a lost control port', async () => {
+  it.skipIf(!process.env.CONTROL_DATABASE_URL_TEST).each([
+    'native', 'void',
+  ])('cancels a live blocked PG COMMIT on retry after a lost control port (%s return)', async (mode) => {
     const connectionString = process.env.DATABASE_URL_TEST ?? process.env.CONTROL_DATABASE_URL_TEST!;
     const db = new Pool({ connectionString });
     const view = createControlEpochMemory();
@@ -245,14 +304,18 @@ describe('control-plane worker lifecycle', () => {
       await expect(send()).rejects.toThrow('status=503');
       expect(readExactPartitionBucketSync(view, partition)).toBe(1);
       expect(await isBlocked()).toBe(true);
-      config.controlPort = channel.port2;
+      if (mode === 'void') forwardWithoutReturn(channel.port1);
+      config.controlPort = channel.port1;
       await expect(send()).resolves.toMatchObject({ newControlEpoch: 1 });
-      expect(receiveMessageOnPort(channel.port1)?.message.frame).toMatchObject({
+      expect(receiveMessageOnPort(channel.port2)?.message.frame).toMatchObject({
         frameType: 'control.revoke_now', controlEpoch: 1,
       });
       await expect.poll(isBlocked).toBe(false);
       await expect(commit).resolves.toBe('57014');
       expect((await writer.query('SELECT * FROM fence_probe')).rows).toEqual([]);
+      // The registration is still present. A second cancellation would fail.
+      await expect(send()).resolves.toMatchObject({ ok: true, newControlEpoch: 1 });
+      expect(receiveMessageOnPort(channel.port2)).toBeUndefined();
     } finally {
       blocker.release(true);
       writer.release(true);
