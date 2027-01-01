@@ -35,6 +35,41 @@ class TrackingClock extends VirtualClock {
   }
 }
 
+function readHttpHeaders(socket: ReturnType<typeof createConnection>): Promise<string> {
+  return new Promise<string>((resolve, reject) => {
+    let buffered = '';
+    const cleanup = (): void => {
+      socket.off('data', onData);
+      socket.off('error', onError);
+      socket.off('end', onEnd);
+      socket.off('close', onClose);
+    };
+    const onData = (chunk: Buffer | string): void => {
+      buffered += chunk.toString('utf8');
+      if (buffered.includes('\r\n\r\n')) {
+        cleanup();
+        resolve(buffered);
+      }
+    };
+    const onError = (error: Error): void => {
+      cleanup();
+      reject(error);
+    };
+    const onEnd = (): void => {
+      cleanup();
+      reject(new Error(`Socket ended before HTTP headers completed: ${buffered}`));
+    };
+    const onClose = (): void => {
+      cleanup();
+      reject(new Error(`Socket closed before HTTP headers completed: ${buffered}`));
+    };
+    socket.on('data', onData);
+    socket.on('error', onError);
+    socket.on('end', onEnd);
+    socket.on('close', onClose);
+  });
+}
+
 describe('scheduler sleep, skew and lifecycle', () => {
   it.each([
     {
@@ -156,11 +191,11 @@ describe('scheduler sleep, skew and lifecycle', () => {
 
       socket = createConnection({ host: '127.0.0.1', port });
       await once(socket, 'connect');
-      const response = once(socket, 'data');
+      const response = readHttpHeaders(socket);
       // The first response confirms the server received the write with the incomplete request behind it.
       socket.write('GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\nGET /healthz HTTP/1.1\r\nHost: localhost\r\n');
-      const [chunk] = await response;
-      expect(String(chunk)).toMatch(/^HTTP\/1\.1 200 /);
+      const headers = await response;
+      expect(headers).toMatch(/^HTTP\/1\.1 200 /);
 
       const firstStop = scheduler.stop();
       const secondStop = scheduler.stop();
@@ -213,6 +248,172 @@ describe('scheduler sleep, skew and lifecycle', () => {
     }
 
     expect(scheduler.getBoundHealthPort()).toBeNull();
+    expect(clock.activeTimers.size).toBe(0);
+  });
+
+  it('drops queued lifecycle ticks after stop drain timeout without blocking manual ticks', async () => {
+    const clock = new TrackingClock('2026-01-01T00:00:00Z');
+    let dispatchCount = 0;
+    const firstDispatchEntered = Promise.withResolvers<void>();
+    const releaseFirstDispatch = Promise.withResolvers<void>();
+    const scheduler = new AutomationSchedulerDaemon({
+      clock,
+      tickIntervalMs: 1_000,
+      onDispatch: async () => {
+        dispatchCount += 1;
+        if (dispatchCount === 1) {
+          firstDispatchEntered.resolve();
+          await releaseFirstDispatch.promise;
+        }
+      },
+    });
+    scheduler.registerJob({
+      plane: PLANE1,
+      jobId: 'hung-cron',
+      schedule: { kind: 'cron', expression: '* * * * *', timezone: 'UTC' },
+    });
+
+    try {
+      const start1 = scheduler.start();
+      await firstDispatchEntered.promise;
+      expect(dispatchCount).toBe(1);
+
+      await scheduler.stop({ drainTimeoutMs: 50 });
+      expect(scheduler.getHealthStatus().status).toBe('stopped');
+
+      // Advance into the next due slot, start Gen 2 (queues its initial tick behind Gen 1), then stop Gen 2.
+      clock.advanceBy(MINUTE_MS);
+      const start2 = scheduler.start();
+      await setImmediate();
+      await scheduler.stop({ drainTimeoutMs: 50 });
+      expect(scheduler.getHealthStatus().status).toBe('stopped');
+      expect(dispatchCount).toBe(1);
+
+      releaseFirstDispatch.resolve();
+      await Promise.all([start1, start2]);
+      await setImmediate();
+
+      // Queued lifecycle tick from Gen 2 must NOT dispatch on the stopped daemon.
+      expect(dispatchCount).toBe(1);
+      expect(scheduler.getHealthStatus().status).toBe('stopped');
+      expect(clock.activeTimers.size).toBe(0);
+
+      // Direct manual tick() on a stopped scheduler remains supported.
+      await scheduler.tick();
+      expect(dispatchCount).toBe(2);
+    } finally {
+      releaseFirstDispatch.resolve();
+      await scheduler.stop({ drainTimeoutMs: 50 });
+    }
+  });
+
+  it('allows synchronous restart inside a daemon_stopped audit listener', async () => {
+    const clock = new TrackingClock('2026-01-01T00:00:00Z');
+    let restarted = false;
+    let restartPromise: Promise<void> | null = null;
+    const scheduler = new AutomationSchedulerDaemon({
+      clock,
+      onDispatch: () => undefined,
+      onAuditEvent: (event) => {
+        if (event.kind === 'daemon_stopped' && !restarted) {
+          restarted = true;
+          restartPromise = scheduler.start();
+        }
+      },
+    });
+
+    try {
+      await scheduler.start();
+      expect(clock.activeTimers.size).toBe(1);
+
+      await scheduler.stop();
+      expect(restartPromise).not.toBeNull();
+      await expect(restartPromise!).resolves.toBeUndefined();
+      expect(scheduler.getHealthStatus().status).toBe('running');
+      expect(clock.activeTimers.size).toBe(1);
+    } finally {
+      await scheduler.stop();
+    }
+
+    expect(scheduler.getHealthStatus().status).toBe('stopped');
+    expect(clock.activeTimers.size).toBe(0);
+  });
+
+  it('releases the health port and resets to stopped when daemon_draining audit throws', async () => {
+    const clock = new TrackingClock('2026-01-01T00:00:00Z');
+    let failDraining = true;
+    const scheduler = new AutomationSchedulerDaemon({
+      clock,
+      healthServer: { port: 0 },
+      onDispatch: () => undefined,
+      onAuditEvent: (event) => {
+        if (event.kind === 'daemon_draining' && failDraining) {
+          failDraining = false;
+          throw new Error('audit sink down on draining');
+        }
+      },
+    });
+
+    try {
+      await scheduler.start();
+      expect(scheduler.getBoundHealthPort()).toBeGreaterThan(0);
+
+      await expect(scheduler.stop()).rejects.toThrow('audit sink down on draining');
+      expect(scheduler.getHealthStatus().status).toBe('stopped');
+      expect(scheduler.getBoundHealthPort()).toBeNull();
+      expect(clock.activeTimers.size).toBe(0);
+
+      await scheduler.start();
+      expect(scheduler.getHealthStatus().status).toBe('running');
+      expect(scheduler.getBoundHealthPort()).toBeGreaterThan(0);
+      expect(clock.activeTimers.size).toBe(1);
+    } finally {
+      await scheduler.stop();
+    }
+
+    expect(scheduler.getBoundHealthPort()).toBeNull();
+    expect(clock.activeTimers.size).toBe(0);
+  });
+
+  it('rolls back health port, signal listeners, and lifecycle when daemon_started audit throws', async () => {
+    const clock = new TrackingClock('2026-01-01T00:00:00Z');
+    const sigtermBefore = process.listenerCount('SIGTERM');
+    const sigintBefore = process.listenerCount('SIGINT');
+    let failStarted = true;
+    const scheduler = new AutomationSchedulerDaemon({
+      clock,
+      healthServer: { port: 0 },
+      installSignalHandlers: true,
+      onDispatch: () => undefined,
+      onAuditEvent: (event) => {
+        if (event.kind === 'daemon_started' && failStarted) {
+          failStarted = false;
+          throw new Error('audit sink down on started');
+        }
+      },
+    });
+
+    try {
+      await expect(scheduler.start()).rejects.toThrow('audit sink down on started');
+      expect(scheduler.getHealthStatus().status).toBe('stopped');
+      expect(scheduler.getBoundHealthPort()).toBeNull();
+      expect(process.listenerCount('SIGTERM')).toBe(sigtermBefore);
+      expect(process.listenerCount('SIGINT')).toBe(sigintBefore);
+      expect(clock.activeTimers.size).toBe(0);
+
+      await scheduler.start();
+      expect(scheduler.getHealthStatus().status).toBe('running');
+      expect(scheduler.getBoundHealthPort()).toBeGreaterThan(0);
+      expect(process.listenerCount('SIGTERM')).toBe(sigtermBefore + 1);
+      expect(process.listenerCount('SIGINT')).toBe(sigintBefore + 1);
+      expect(clock.activeTimers.size).toBe(1);
+    } finally {
+      await scheduler.stop();
+    }
+
+    expect(scheduler.getBoundHealthPort()).toBeNull();
+    expect(process.listenerCount('SIGTERM')).toBe(sigtermBefore);
+    expect(process.listenerCount('SIGINT')).toBe(sigintBefore);
     expect(clock.activeTimers.size).toBe(0);
   });
 });

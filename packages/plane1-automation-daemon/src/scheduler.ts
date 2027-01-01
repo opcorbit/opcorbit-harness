@@ -233,6 +233,7 @@ export class AutomationSchedulerDaemon {
   private startPromise: Promise<void> | null = null;
   private stopPromise: Promise<void> | null = null;
   private healthStartPromise: Promise<void> | null = null;
+  private healthStopPromise: Promise<void> | null = null;
   private runGeneration = 0;
   private startedAtMs: number | null = null;
   private lastTickAtMs: number | null = null;
@@ -456,36 +457,69 @@ export class AutomationSchedulerDaemon {
     this.lastTickAtMs = latestKnownTimestamp(this.lastTickAtMs, this.startedAtMs);
     const generation = ++this.runGeneration;
 
-    this.healthStartPromise = this.healthServerConfig
+    const healthStartPromise = this.healthServerConfig
       ? this.startHealthServer(this.healthServerConfig)
       : null;
-    this.startPromise = this.finishStart(generation).finally(() => {
-      if (generation === this.runGeneration) this.startPromise = null;
+    this.healthStartPromise = healthStartPromise;
+    const startPromise = this.finishStart(generation, healthStartPromise).finally(() => {
+      if (this.startPromise === startPromise) {
+        this.startPromise = null;
+      }
     });
-    return this.startPromise;
+    this.startPromise = startPromise;
+    return startPromise;
   }
 
-  private async finishStart(generation: number): Promise<void> {
+  private async finishStart(
+    generation: number,
+    healthStartPromise: Promise<void> | null,
+  ): Promise<void> {
     try {
-      await this.healthStartPromise;
+      await healthStartPromise;
+      if (this.healthStartPromise === healthStartPromise) {
+        this.healthStartPromise = null;
+      }
+      if (this.lifecycle !== 'running' || generation !== this.runGeneration) {
+        return;
+      }
+
+      if (this.installSignalHandlers) {
+        this.attachSignalHandlers();
+      }
+
+      this.recordAudit('daemon_started', undefined, {
+        jobCount: this.jobs.size,
+        tickIntervalMs: this.tickIntervalMs,
+        healthPort: this.boundHealthPort,
+      });
+
+      if (this.lifecycle !== 'running' || generation !== this.runGeneration) {
+        return;
+      }
+
+      await this.tickForGeneration(generation);
+      this.scheduleNextTick(generation);
     } catch (error) {
-      if (this.lifecycle === 'running') this.lifecycle = 'stopped';
+      if (generation === this.runGeneration && this.lifecycle === 'running') {
+        this.clearTickTimer();
+        this.detachSignalHandlers();
+        if (this.healthStartPromise === healthStartPromise) {
+          this.healthStartPromise = null;
+        }
+        try {
+          await this.stopHealthServer();
+        } finally {
+          if (generation === this.runGeneration && this.lifecycle === 'running') {
+            this.lifecycle = 'stopped';
+          }
+        }
+      } else if (generation === this.runGeneration) {
+        if (this.healthStartPromise === healthStartPromise) {
+          this.healthStartPromise = null;
+        }
+      }
       throw error;
     }
-    if (this.lifecycle !== 'running') return;
-
-    if (this.installSignalHandlers) {
-      this.attachSignalHandlers();
-    }
-
-    this.recordAudit('daemon_started', undefined, {
-      jobCount: this.jobs.size,
-      tickIntervalMs: this.tickIntervalMs,
-      healthPort: this.boundHealthPort,
-    });
-
-    await this.tick();
-    this.scheduleNextTick(generation);
   }
 
   /**
@@ -501,7 +535,27 @@ export class AutomationSchedulerDaemon {
    * concurrent ticks and wake callbacks can never double-dispatch a slot).
    */
   async tick(explicitNowMs?: number): Promise<void> {
-    const run = this.tickChain.then(() => this.evaluateTick(explicitNowMs));
+    return this.enqueueTick(explicitNowMs);
+  }
+
+  private tickForGeneration(generation: number): Promise<void> {
+    return this.enqueueTick(undefined, generation);
+  }
+
+  private enqueueTick(
+    explicitNowMs?: number,
+    expectedGeneration?: number,
+  ): Promise<void> {
+    const run = this.tickChain.then(() => {
+      if (
+        expectedGeneration !== undefined &&
+        (this.lifecycle !== 'running' ||
+          expectedGeneration !== this.runGeneration)
+      ) {
+        return;
+      }
+      return this.evaluateTick(explicitNowMs);
+    });
     this.tickChain = run.catch(() => {
       // Keep the serialization chain healthy even if an internal callback failed.
     });
@@ -523,27 +577,44 @@ export class AutomationSchedulerDaemon {
     this.lifecycle = 'draining';
     this.clearTickTimer();
     this.detachSignalHandlers();
-    this.stopPromise = Promise.resolve().then(() => this.finishStop(drainTimeoutMs)).finally(() => {
-      this.startPromise = null;
-      this.stopPromise = null;
-    });
+    this.stopPromise = Promise.resolve().then(() => this.finishStop(drainTimeoutMs));
     return this.stopPromise;
   }
 
   private async finishStop(drainTimeoutMs: number): Promise<void> {
-    this.recordAudit('daemon_draining', undefined, {
-      activeRuns: this.activeRunPromises.size,
-      drainTimeoutMs,
-    });
+    let drainError: unknown;
+    let hasDrainError = false;
 
-    if (this.activeRunPromises.size > 0) {
-      await this.awaitActiveRunsWithTimeout(drainTimeoutMs);
+    try {
+      this.recordAudit('daemon_draining', undefined, {
+        activeRuns: this.activeRunPromises.size,
+        drainTimeoutMs,
+      });
+
+      if (this.activeRunPromises.size > 0) {
+        await this.awaitActiveRunsWithTimeout(drainTimeoutMs);
+      }
+    } catch (error) {
+      drainError = error;
+      hasDrainError = true;
+    } finally {
+      const healthStart = this.healthStartPromise;
+      await healthStart?.catch(() => undefined);
+      if (this.healthStartPromise === healthStart) {
+        this.healthStartPromise = null;
+      }
+      try {
+        await this.stopHealthServer();
+      } finally {
+        this.lifecycle = 'stopped';
+        this.startPromise = null;
+        this.stopPromise = null;
+      }
     }
 
-    await this.healthStartPromise?.catch(() => undefined);
-    this.healthStartPromise = null;
-    await this.stopHealthServer();
-    this.lifecycle = 'stopped';
+    if (hasDrainError) {
+      throw drainError;
+    }
 
     this.recordAudit('daemon_stopped', undefined, {
       remainingActiveRuns: this.activeRunPromises.size,
@@ -557,7 +628,7 @@ export class AutomationSchedulerDaemon {
     this.clearTickTimer();
     this.tickTimer = this.clock.setTimeout(() => {
       this.tickTimer = null;
-      void this.tick().finally(() => {
+      void this.tickForGeneration(generation).finally(() => {
         this.scheduleNextTick(generation);
       });
     }, this.tickIntervalMs);
@@ -874,16 +945,28 @@ export class AutomationSchedulerDaemon {
       address && typeof address === 'object' ? address.port : config.port;
   }
 
-  private async stopHealthServer(): Promise<void> {
+  private stopHealthServer(): Promise<void> {
     const server = this.healthHttpServer;
     this.healthHttpServer = null;
     this.boundHealthPort = null;
     if (!server) {
-      return;
+      return this.healthStopPromise ?? Promise.resolve();
     }
-    await new Promise<void>((resolve) => {
-      server.close(() => resolve());
+    const previousStop = this.healthStopPromise;
+    const stopPromise = (async () => {
+      if (previousStop) {
+        await previousStop;
+      }
+      await new Promise<void>((resolve) => {
+        server.close(() => resolve());
+      });
+    })().finally(() => {
+      if (this.healthStopPromise === stopPromise) {
+        this.healthStopPromise = null;
+      }
     });
+    this.healthStopPromise = stopPromise;
+    return stopPromise;
   }
 
   private recordAudit(
