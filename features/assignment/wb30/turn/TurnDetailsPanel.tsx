@@ -224,6 +224,10 @@ function RunRecordPanel({ props, run, runRef, usageOnly, visible }: {
   const actionable = state === 'running' || state === 'waiting-input' || state === 'stop-failed';
   const pending = state === 'stopping' || (actionable && stopProgress !== 'idle');
   const active = visible && state === 'running' && !pending;
+  // WebKit can under-size the icon's flex basis and split even a short bot name.
+  // Keep longer names and multi-part labels wrappable so the badge stays in view.
+  const { botName, timeLabel, spaceLabel } = props.identity;
+  const shortNameOnly = !timeLabel && !spaceLabel && botName.length <= 8;
   const elapsed = formatElapsed(run.elapsedMs);
   const stop = props.onRequestStop;
 
@@ -251,13 +255,17 @@ function RunRecordPanel({ props, run, runRef, usageOnly, visible }: {
   return (
     <>
       <Body>
-        <Identity identity={props.identity}>
-          <RunBrandSlot active={active} visible={visible} />
-          <span className={styles.badge} role="status"
-            data-tone={state === 'completed' || state === 'stopped' ? 'success' : 'active'}>
-            {pending ? '停止中' : runLabels[state]}{elapsed && ` · ${elapsed}`}
-          </span>
-        </Identity>
+        <div className={shortNameOnly ? 'cut' : undefined}>
+          <Identity identity={props.identity}>
+            <span className={styles.headerActions}>
+              <RunBrandSlot active={active} visible={visible} />
+              <span className={styles.badge} role="status"
+                data-tone={state === 'completed' || state === 'stopped' ? 'success' : 'active'}>
+                {pending ? '停止中' : runLabels[state]}{elapsed && ` · ${elapsed}`}
+              </span>
+            </span>
+          </Identity>
+        </div>
         {!usageOnly && <section className={styles.section}>
           <h3>{run.title}</h3>
           <Paragraph tone="muted" className={styles.caption}>{run.scopeLabel}</Paragraph>

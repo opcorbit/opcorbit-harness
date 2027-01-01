@@ -125,6 +125,20 @@ function end(target: Element, animationName = 'e4RunOut') {
   act(() => { target.dispatchEvent(event); });
 }
 
+it('PR2B-G02 keeps the orbit and status together in the trailing identity row group', async () => {
+  await show(running);
+  const identity = Array.from(host.querySelectorAll('span')).find(node => node.textContent === bot.label)!.parentElement!;
+  const row = identity.parentElement!;
+  const slot = host.querySelector('.e4RunSlot')!;
+  const badge = host.querySelector('[role="status"]')!;
+  expect(row.children).toHaveLength(2);
+  expect(row.firstElementChild).toBe(identity);
+  const group = row.lastElementChild!;
+  expect(group.children).toHaveLength(2);
+  expect(group.firstElementChild).toBe(slot);
+  expect(slot.nextElementSibling).toBe(badge);
+});
+
 it('N5 restores semantics immediately and retires only the original orbit on its own animationend', async () => {
   expect(renderToStaticMarkup(done)).not.toContain('clipPath');
   await show(done);

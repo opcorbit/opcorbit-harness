@@ -32,14 +32,14 @@ const destination = { botId: 'bot', draftId: 'draft', space: { kind: 'personal',
 const draft = { revision: '1', text: '核对本轮执行记录', attachments: [], quotes: [] };
 const pending = () => new Promise(() => {});
 gate.submit(destination, draft, pending);
-window.renderRun = (state, theme) => flushSync(() => root.render(
+window.renderRun = (state, theme, botName = '助手') => flushSync(() => root.render(
   <div className="wb30-workbench" data-theme={theme}>
     <section className="wb30-left"><div className="wb30-composer"><WorkComposer bot={{ id: 'bot', label: '助手' }} access={{ canWrite: true }}
       gate={gate} destination={destination} draft={draft} modelLabel="本地模型" theme={theme}
       onDraftTextChange={() => {}} onSubmit={pending} suppressPartialNotices /></div></section>
     <aside className={drawer.drawer}>
       <TurnDetailsPanel id="detail" tab="run" props={{
-        turn, runId: 'run', identity: { botName: '助手' }, onTabChange() {}, evidence: { state: 'empty' },
+        turn, runId: 'run', identity: { botName }, onTabChange() {}, evidence: { state: 'empty' },
         run: { state: 'ready', value: { run: { ...turn, runId: 'run' }, status: { state },
           title: '核对执行记录', scopeLabel: '本轮对话', usage: { state: 'pending' },
           steps: [{ id: 'step', title: '核对依据', status: state === 'running' ? 'running' : 'done' }] } }
@@ -160,7 +160,7 @@ it('keeps the disabled retry icon static during revocation', () => {
   expect(html).not.toContain('clipPath');
 });
 
-type FixtureWindow = Window & { renderRun: (state: 'running' | 'completed', theme: string) => void };
+type FixtureWindow = Window & { renderRun: (state: 'running' | 'completed', theme: string, botName?: string) => void };
 
 for (const engine of [chromium, webkit]) {
   it(engine.name() + ' · boots, restores retry icons, centers the host gate and freezes switches', async () => {
@@ -251,6 +251,28 @@ for (const engine of [chromium, webkit]) {
       await slot.locator('svg[width="18"]').waitFor();
       for (const theme of ['light', 'dark']) {
         await page.evaluate(theme => (window as unknown as FixtureWindow).renderRun('running', theme), theme);
+        const layout = await page.locator('aside').getByText('助手', { exact: true }).evaluate(label => {
+          const identity = label.parentElement!;
+          const slot = identity.parentElement!.querySelector('.e4RunSlot')!;
+          const slotRect = slot.getBoundingClientRect();
+          const badgeRect = slot.parentElement!.querySelector('[role="status"]')!.getBoundingClientRect();
+          const identityRect = identity.getBoundingClientRect();
+          const text = document.createRange();
+          text.selectNodeContents(label);
+          return {
+            width: label.closest('aside')!.getBoundingClientRect().width,
+            lines: new Set(Array.from(text.getClientRects(), rect => rect.top)).size,
+            gap: badgeRect.left - slotRect.right,
+            dy: Math.abs(slotRect.top + slotRect.height / 2 - (badgeRect.top + badgeRect.height / 2)),
+            clearance: slotRect.left - Math.max(identityRect.right, text.getBoundingClientRect().right),
+          };
+        });
+        expect(layout.width).toBe(408);
+        expect(layout.lines).toBe(1);
+        expect(layout.gap).toBeGreaterThanOrEqual(0);
+        expect(layout.gap).toBeLessThanOrEqual(16);
+        expect(layout.dy).toBeLessThanOrEqual(2);
+        expect(layout.clearance).toBeGreaterThan(0);
         const colors = await page.locator('button:disabled[aria-label="发送中"] svg.e4Loader[width="16"]').evaluate(svg => {
           const button = getComputedStyle(svg.parentElement!);
           const rgb = (color: string) => color.match(/\d+/g)!.map(Number);
@@ -287,6 +309,9 @@ for (const engine of [chromium, webkit]) {
       expect(result.events).toEqual({ e4RunIn: 0.16, e4RunOut: 0.16 });
       await slot.locator('.e4Orbit').waitFor({ state: 'detached' });
       expect(await slot.locator('clipPath, [role="status"]').count()).toBe(0);
+      await page.evaluate(() => (window as unknown as FixtureWindow).renderRun('completed', 'dark', '长名称助手'.repeat(8)));
+      expect(await page.locator('aside [role="status"]').evaluate(badge =>
+        badge.getBoundingClientRect().right <= badge.closest('aside')!.getBoundingClientRect().right)).toBe(true);
       await page.emulateMedia({ reducedMotion: 'reduce' });
       await page.evaluate("window.renderRun('running','light')");
       expect(await slot.evaluate(el => el.getAnimations({ subtree: true }).length)).toBe(0);
