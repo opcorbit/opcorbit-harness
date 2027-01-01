@@ -244,19 +244,24 @@ function AgendaGroup({ item, showDay, props }: { item: HomeAgendaItem; showDay: 
   </>;
 }
 
-function WorkRows({ items, open }: { items: readonly HomeWorkItem[]; open: HomeWorkspaceProps['onOpenItem'] }) {
-  if (!items.length) return <p className={styles.message}>暂无记录。</p>;
+function WorkRows({ items, open, emptyMessage = '暂无记录。' }: {
+  items: readonly HomeWorkItem[];
+  open: HomeWorkspaceProps['onOpenItem'];
+  emptyMessage?: string;
+}) {
+  if (!items.length) return <p className={styles.message}>{emptyMessage}</p>;
   return (
     <ul className={styles.rows}>
       {items.map(item => {
         const Glyph = workIcons[item.kind];
+        const subtitle = item.meta ?? [item.botName, item.spaceLabel].filter(Boolean).join(' · ');
         return (
           <li className={styles.row} key={JSON.stringify([item.kind, item.id])}>
             <button className={styles.workLine} onClick={() => open(item)}>
               <span className={styles.workIcon} data-kind={item.kind}><Glyph aria-hidden="true" /></span>
               <span className={styles.workText}>
                 <span className={styles.workTitle}>{item.title}</span>
-                {item.meta && <span className={styles.rowMeta}>{item.meta}</span>}
+                {subtitle && <span className={styles.rowMeta}>{subtitle}</span>}
               </span>
               {item.status && <span className={styles.badge} data-tone={item.status.tone}>{item.status.label}</span>}
               <ChevronRight />
@@ -269,8 +274,9 @@ function WorkRows({ items, open }: { items: readonly HomeWorkItem[]; open: HomeW
 }
 
 function Overview({ props }: { props: HomeWorkspaceProps }) {
-  const { inbox, agenda, today, localHour, displayName } = props;
+  const { inbox, agenda, activeTasks, today, localHour, displayName } = props;
   const agendaHeading = useId();
+  const activeTasksHeading = useId();
   const workHeading = useId();
   const pending = inbox.status === 'ready' ? inbox.data.filter(isPending) : [];
   const deferred = inbox.status === 'ready' ? inbox.data.filter(item => item.kind === 'decision' && item.state === 'deferred').length : 0;
@@ -283,6 +289,21 @@ function Overview({ props }: { props: HomeWorkspaceProps }) {
     : due ? `${due} 项待办今天到期` : '今天没有到期待办';
   const greeting = localHour < 6 ? '夜深了' : localHour < 12 ? '早上好' : localHour < 18 ? '下午好' : '晚上好';
   const main = pending[0];
+  const agendaSection = (
+    <section
+      className={activeTasks ? `${styles.section} ${styles.pairCard}` : styles.section}
+      aria-labelledby={agendaHeading}
+      data-testid={activeTasks ? 'home-agenda-section' : undefined}
+    >
+      <div className={styles.split}>
+        <h2 id={agendaHeading}>今日安排</h2>
+        <button className={styles.link} onClick={() => props.onNavigate('calendar')}>查看日程 <ChevronRight /></button>
+      </div>
+      <Resource value={agenda} retry={props.onRetry && (() => props.onRetry?.('agenda'))}>
+        {items => <AgendaRows items={items.filter(item => item.day === today)} props={props} />}
+      </Resource>
+    </section>
+  );
   return (
     <>
       <section className={styles.hero} aria-label="今日摘要">
@@ -317,15 +338,22 @@ function Overview({ props }: { props: HomeWorkspaceProps }) {
         ) : null}
       </Resource>
 
-      <section className={styles.section} aria-labelledby={agendaHeading}>
-        <div className={styles.split}>
-          <h2 id={agendaHeading}>今日安排</h2>
-          <button className={styles.link} onClick={() => props.onNavigate('calendar')}>查看日程 <ChevronRight /></button>
+      {activeTasks ? (
+        <div className={styles.overviewPair} data-testid="home-overview-pair">
+          {agendaSection}
+          <section className={`${styles.section} ${styles.pairCard}`} aria-labelledby={activeTasksHeading} data-testid="home-active-tasks">
+            <div className={styles.split}>
+              <h2 id={activeTasksHeading}>后台进行中任务</h2>
+              {activeTasks.status === 'ready' && activeTasks.data.length > 0 && (
+                <span className={styles.taskCount}>{activeTasks.data.length} 项</span>
+              )}
+            </div>
+            <Resource value={activeTasks} retry={props.onRetry && (() => props.onRetry?.('activeTasks'))}>
+              {items => <WorkRows items={items} open={props.onOpenItem} emptyMessage="当前无后台运行中任务" />}
+            </Resource>
+          </section>
         </div>
-        <Resource value={agenda} retry={props.onRetry && (() => props.onRetry?.('agenda'))}>
-          {items => <AgendaRows items={items.filter(item => item.day === today)} props={props} />}
-        </Resource>
-      </section>
+      ) : agendaSection}
 
       <section className={styles.section} aria-labelledby={workHeading}>
         <div className={styles.split}>

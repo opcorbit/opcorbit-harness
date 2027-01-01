@@ -8,6 +8,7 @@ import {
   formatBotDisplayMeta,
   formatSpaceDisplayName,
 } from './wb30/display-hygiene';
+import { projectWorkbenchRuntime } from './wb30/runtime-projection';
 import { useAgenda, AgendaRows, NoteEditor, type Note } from './stories/Agenda';
 import { useEffect, useId, useRef, useState, useLayoutEffect, useSyncExternalStore, type ReactNode } from 'react';
 import {
@@ -114,7 +115,7 @@ import type {
 } from '@features/administration/wb30/profile/types';
 import { HomeWorkspace } from '@features/today/wb30/HomeWorkspace';
 import type {
-  HomePage, HomeInboxFilter, HomeTaskFilter, HomePanel, HomeReference, HomeDecisionReference, HomeDecisionSummary,
+  HomePage, HomeInboxFilter, HomeTaskFilter, HomePanel, HomeReference, HomeDecisionReference, HomeDecisionSummary, HomeWorkItem,
 } from '@features/today/wb30/types';
 import { TurnDrawer } from '@features/assignment/wb30/turn/TurnDrawer';
 import type {
@@ -614,9 +615,11 @@ export function UnifiedWorkbench({
   const makeWb30OperationId = (prefix: string) =>
     `${prefix}_${globalThis.crypto.randomUUID().replace(/-/g, '').slice(0, 20)}`;
   const prefetchedModelsRef = useRef<{ adapter: HttpCockpitAdapter; keys: Set<string> }>({ adapter, keys: new Set() });
-  const prefetchedRunsRef = useRef<{ adapter: HttpCockpitAdapter; ids: Set<string> }>({ adapter, ids: new Set() });
+  const prefetchedRunsRef = useRef<{ adapter: HttpCockpitAdapter; keys: Set<string> }>({ adapter, keys: new Set() });
+  const prefetchedDecisionSourcesRef = useRef<{ adapter: HttpCockpitAdapter; keys: Set<string> }>({ adapter, keys: new Set() });
   if (prefetchedModelsRef.current.adapter !== adapter) prefetchedModelsRef.current = { adapter, keys: new Set() };
-  if (prefetchedRunsRef.current.adapter !== adapter) prefetchedRunsRef.current = { adapter, ids: new Set() };
+  if (prefetchedRunsRef.current.adapter !== adapter) prefetchedRunsRef.current = { adapter, keys: new Set() };
+  if (prefetchedDecisionSourcesRef.current.adapter !== adapter) prefetchedDecisionSourcesRef.current = { adapter, keys: new Set() };
   const activeChannelMeta = threadId ? latestChannelByConv[threadId] : undefined;
   const latestThreadRunId = threadId ? latestRunIdByConv[threadId] : undefined;
   const latestThreadRun = latestThreadRunId ? wb30Runs[latestThreadRunId] : undefined;
@@ -651,16 +654,100 @@ export function UnifiedWorkbench({
     });
     return () => { live = false; if (!settled) prefetchedModelsRef.current.keys.delete(key); };
   }, [adapter, isDesktop, state.ip01, index, target, revision, wb30BotModels]);
+  const trackedRunIds = Array.from(new Set([
+    latestThreadRunId,
+    ...(isDesktop ? [state.activeRunId ?? undefined, ...Object.values(latestRunIdByConv)] : []),
+  ].filter((id): id is string => Boolean(id?.trim())))).sort();
+  const trackedRunIdsSig = trackedRunIds.join('|');
   useEffect(() => {
-    if (!latestThreadRunId || wb30Runs[latestThreadRunId] || prefetchedRunsRef.current.ids.has(latestThreadRunId)) return;
-    prefetchedRunsRef.current.ids.add(latestThreadRunId);
-    let live = true, settled = false;
-    void adapter.wb30.getRun(latestThreadRunId).then((res) => {
-      settled = true;
-      if (live && res.ok) setWb30Runs((prev) => ({ ...prev, [latestThreadRunId]: res.data }));
+    const missing = trackedRunIds.filter((id) => !wb30Runs[id] && !prefetchedRunsRef.current.keys.has(`${id}:${revision}`));
+    if (missing.length === 0) return;
+    for (const id of missing) prefetchedRunsRef.current.keys.add(`${id}:${revision}`);
+    let cancelled = false;
+    const appliedIds = new Set<string>();
+    void Promise.all(missing.map(async (runId) => {
+      try { const res = await adapter.wb30.getRun(runId); return res.ok ? ([runId, res.data] as const) : null; }
+      catch { return null; }
+    })).then((results) => {
+      if (cancelled) return;
+      const updates = results.filter((e) => e !== null);
+      for (const [runId] of updates) appliedIds.add(runId);
+      for (const id of missing) if (!appliedIds.has(id)) prefetchedRunsRef.current.keys.delete(`${id}:${revision}`);
+      if (updates.length > 0) setWb30Runs((prev) => ({ ...prev, ...Object.fromEntries(updates) }));
     });
-    return () => { live = false; if (!settled) prefetchedRunsRef.current.ids.delete(latestThreadRunId); };
-  }, [adapter, latestThreadRunId, wb30Runs]);
+    return () => { cancelled = true; for (const id of missing) if (!appliedIds.has(id)) prefetchedRunsRef.current.keys.delete(`${id}:${revision}`); };
+  }, [adapter, trackedRunIdsSig, revision]);
+  const activeRunIdsToPoll = isDesktop
+    ? Object.values(wb30Runs).filter((r) => r.state === 'queued' || r.state === 'running' || r.state === 'waiting_input' || r.state === 'stopping').map((r) => r.runId).sort()
+    : [];
+  const activeRunPollSig = activeRunIdsToPoll.join('|');
+  useEffect(() => {
+    if (!isDesktop || activeRunIdsToPoll.length === 0) return;
+    let live = true, inFlight = false;
+    const timer = window.setInterval(() => {
+      if (!live || inFlight) return;
+      inFlight = true;
+      void Promise.all(activeRunIdsToPoll.map(async (runId) => {
+        try { const res = await adapter.wb30.getRun(runId); return res.ok ? ([runId, res.data] as const) : null; }
+        catch { return null; }
+      })).then((results) => {
+        if (!live) return;
+        const updates = results.filter((e) => e !== null);
+        if (updates.length === 0) return;
+        setWb30Runs((prev) => {
+          let changed = false;
+          const next = { ...prev };
+          for (const [runId, data] of updates) {
+            const cur = prev[runId];
+            if (!cur || cur.state !== data.state || cur.revision !== data.revision || cur.endedAt !== data.endedAt || JSON.stringify(cur.steps) !== JSON.stringify(data.steps)) {
+              next[runId] = data; changed = true;
+            }
+          }
+          return changed ? next : prev;
+        });
+      }).finally(() => { inFlight = false; });
+    }, 4000);
+    return () => { live = false; window.clearInterval(timer); };
+  }, [adapter, isDesktop, activeRunPollSig]);
+  const pendingDecisionPrefetchList: ReadonlyArray<{ readonly id: string; readonly key: string }> = isDesktop
+    ? (() => {
+        const list: Array<{ id: string; key: string }> = [], seen = new Set<string>();
+        const homeItems = wb30Home?.decisions ?? [], homeById = new Map(homeItems.map((i) => [i.decisionId, i]));
+        for (const item of homeItems) {
+          if (item.deferred || (item.state !== 'pending' && item.state !== 'needs_evidence') || !item.hasVerifiedOriginalSource) continue;
+          const legacy = state.decisions.find((d) => d.id === item.decisionId);
+          if (legacy && legacy.state !== 'read' && legacy.state !== 'answer_pending') continue;
+          seen.add(item.decisionId);
+          list.push({ id: item.decisionId, key: `${item.decisionId}:v${item.decisionVersion}:${revision}` });
+        }
+        for (const card of state.decisions) {
+          if (seen.has(card.id) || homeById.has(card.id) || (card.state !== 'read' && card.state !== 'answer_pending')) continue;
+          seen.add(card.id);
+          list.push({ id: card.id, key: `${card.id}:v${card.version ?? 0}:${revision}` });
+        }
+        return list;
+      })()
+    : [];
+  const pendingDecisionPrefetchSig = pendingDecisionPrefetchList.map((item) => item.key).join('|');
+  useEffect(() => {
+    if (!isDesktop || pendingDecisionPrefetchList.length === 0) return;
+    const toFetch = pendingDecisionPrefetchList.filter((item) => !prefetchedDecisionSourcesRef.current.keys.has(item.key));
+    if (toFetch.length === 0) return;
+    for (const item of toFetch) prefetchedDecisionSourcesRef.current.keys.add(item.key);
+    let cancelled = false;
+    const appliedKeys = new Set<string>();
+    void Promise.all(toFetch.map(async (item) => {
+      try { const res = await adapter.wb30.getDecisionSource(item.id); return res.ok ? ({ item, data: res.data } as const) : null; }
+      catch { return null; }
+    })).then((results) => {
+      if (cancelled) return;
+      const updates = results.filter((e) => e !== null);
+      for (const entry of updates) appliedKeys.add(entry.item.key);
+      for (const item of toFetch) if (!appliedKeys.has(item.key)) prefetchedDecisionSourcesRef.current.keys.delete(item.key);
+      if (updates.length > 0) setWb30DecisionSources((prev) => ({ ...prev, ...Object.fromEntries(updates.map((u) => [u.item.id, u.data])) }));
+    });
+    return () => { cancelled = true; for (const item of toFetch) if (!appliedKeys.has(item.key)) prefetchedDecisionSourcesRef.current.keys.delete(item.key); };
+  }, [adapter, isDesktop, pendingDecisionPrefetchSig]);
   useEffect(() => {
     if (target && bots.some((b) => b.id === target)) return;
     if (target) {
@@ -2466,6 +2553,34 @@ export function UnifiedWorkbench({
   }
 
   function homeItem(ref: HomeReference) {
+    if (ref.id.startsWith('active:')) {
+      const rawBotId = ref.botId || (ref.conversationId
+        ? (threads.find((t) => t.conversationId === ref.conversationId)?.botId ?? wb30Conversations[ref.conversationId]?.botId)
+        : undefined);
+      const canonicalBotId = rawBotId ? resolveCanonicalBotId(rawBotId) : undefined;
+      if (ref.conversationId && canonicalBotId) {
+        const targetSpace = (ref.runId ? wb30Runs[ref.runId]?.ref.space : undefined)
+          ?? wb30Conversations[ref.conversationId]?.space ?? threads.find((t) => t.conversationId === ref.conversationId)?.space;
+        openConversationItem({
+          botId: canonicalBotId, conversationId: ref.conversationId,
+          ...(ref.projectId ? { projectId: ref.projectId } : {}), ...(targetSpace ? { space: targetSpace } : {}),
+          ...(ref.messageId ? { messageId: ref.messageId } : {}),
+        });
+      } else if (canonicalBotId) {
+        const task = runtimeProjection.activeTasks.find((t) => `active:${t.id}` === ref.id);
+        const botPendingDecs = task?.status === 'waiting_human'
+          ? homeDecisions.filter((d) => (d.state === 'pending' || d.state === 'needs_evidence') && resolveCanonicalBotId(d.botId) === canonicalBotId)
+          : [];
+        const pendingDec = botPendingDecs.find((d) => Boolean(decisionConversationMap[d.id])) ?? botPendingDecs.find((d) => Boolean(resolveDecision(d)));
+        const verifiedConvId = pendingDec ? decisionConversationMap[pendingDec.id] : undefined;
+        const verifiedSrc = pendingDec ? wb30DecisionSources[pendingDec.id] : undefined;
+        if (verifiedConvId) {
+          openConversationItem({ botId: canonicalBotId, conversationId: verifiedConvId, ...(verifiedSrc?.status === 'verified' ? { space: verifiedSrc.originalSource.space } : {}) });
+        } else if (pendingDec) openHomePanel(pendingDec);
+        else navigateProfile(canonicalBotId);
+      }
+      return;
+    }
     const activeDecision = homePanel && homePanel !== 'brief' ? homePanel : undefined;
     const activeDecisionTitle = activeDecision
       ? (resolveDecision(activeDecision)?.title ?? homeDecision?.title)
@@ -2539,6 +2654,31 @@ export function UnifiedWorkbench({
       meta: '个人跟进 · 本机', source: note.link.entryKey ? { id: note.link.entryKey, messageId: note.link.messageId } : undefined,
     })),
   ];
+  const decisionConversationMap: Record<string, string> = {};
+  for (const [decisionId, source] of Object.entries(wb30DecisionSources)) {
+    const expectedVersion = wb30HomeDecisionMap.get(decisionId)?.decisionVersion ?? state.decisions.find((d) => d.id === decisionId)?.version;
+    const verified = verifiedDecisionOriginalSource(source, expectedVersion, currentProject);
+    if (verified) decisionConversationMap[decisionId] = verified.originalSource.conversationId;
+  }
+  const runtimeProjection = projectWorkbenchRuntime({
+    state: { ...state, bots }, threads, wb30Home, wb30Runs, latestRunIdByConv, decisionConversationMap, resolveBotName: name,
+  });
+  const projectedActiveTasks: readonly HomeWorkItem[] = runtimeProjection.activeTasks.map((task) => {
+    const taskSpace: Wb30Space | undefined =
+      (task.runId ? wb30Runs[task.runId]?.ref.space : undefined) ??
+      (task.conversationId ? wb30Conversations[task.conversationId]?.space ?? threads.find((t) => t.conversationId === task.conversationId)?.space : undefined);
+    const spaceLabel = taskSpace ? spaceLabelOf(taskSpace) : undefined;
+    const projectId = taskSpace?.kind === 'project' ? taskSpace.projectId : undefined;
+    const statusTone: NonNullable<HomeWorkItem['status']>['tone'] =
+      task.status === 'running' ? 'positive' : task.status === 'waiting_input' || task.status === 'waiting_human' ? 'warm' : 'neutral';
+    return {
+      kind: 'run', id: `active:${task.id}`, title: task.title,
+      botName: task.botName, ...(spaceLabel ? { spaceLabel } : {}),
+      status: { label: task.statusLabel, tone: statusTone },
+      ...(projectId ? { projectId } : {}), ...(task.botId ? { botId: task.botId } : {}),
+      ...(task.conversationId ? { conversationId: task.conversationId } : {}), ...(task.runId ? { runId: task.runId } : {}),
+    };
+  });
 
   const contextScope: ConversationRef = {
     projectId: activeProjectId ?? null,
@@ -4130,7 +4270,11 @@ export function UnifiedWorkbench({
           },
           pinned: { status: 'ready', value: [] },
           recent: failed ? { status: 'error' } : currentProject ? { status: 'ready',
-            value: recentConversations(currentProject, threads.filter((t) => bots.some((b) => b.id === t.botId))),
+            value: recentConversations(
+              currentProject,
+              threads.filter((t) => bots.some((b) => b.id === t.botId)),
+              isDesktop ? runtimeProjection.indicatorByConversationId : undefined,
+            ),
           } : { status: 'loading' },
         }}
         search={{
@@ -4189,6 +4333,7 @@ export function UnifiedWorkbench({
                       : !index || agendaLoad === 'loading'
                         ? { status: 'loading' }
                         : { status: 'ready', data: homeAgenda }}
+                  activeTasks={isDesktop ? homeProjection(projectedActiveTasks) : undefined}
                   continuations={homeProjection(homeWork)} recent={homeProjection(homeWork)}
                   favorites={homeProjection([...homeWork.filter((entry) => stars.includes(entry.id)),
                     ...matches.filter((entry) => stars.includes(entry.key)).map((entry) => ({

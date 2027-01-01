@@ -36,6 +36,8 @@ export interface MacEmbedHarnessConfig {
   readonly chromeVariant: WorkbenchChromeVariant;
   readonly executionChannel: 'byos_internal_self_use' | 'byok' | 'offline-stub';
   readonly fixturePreset?: 'default' | 'raw-ids-and-english-bots';
+  readonly runtimePreset?: 'default' | 'live-status-and-tasks' | 'empty-tasks' | 'bot-only-tasks' | 'delayed-run-recovery' | 'midflight-cancel-run';
+  readonly unverifiedDecisionSource?: boolean;
   readonly simulateIp01Offline?: boolean;
   readonly modelExecutionChannelOverride?: 'byos_internal_self_use' | 'byok' | 'offline-stub' | null;
   readonly omitBotOverview?: boolean;
@@ -57,6 +59,12 @@ function ok<T>(data: T): Promise<Wb30ClientResponse<T>> {
 
 function createHarnessData(config: MacEmbedHarnessConfig) {
   const isRawPreset = config.fixturePreset === 'raw-ids-and-english-bots';
+  const isLiveStatusPreset = config.runtimePreset === 'live-status-and-tasks';
+  const isEmptyTasksPreset = config.runtimePreset === 'empty-tasks';
+  const isBotOnlyPreset = config.runtimePreset === 'bot-only-tasks';
+  const isDelayedRecoveryPreset = config.runtimePreset === 'delayed-run-recovery';
+  const isMidflightCancelPreset = config.runtimePreset === 'midflight-cancel-run';
+  const hasMultiThreadPreset = isLiveStatusPreset || isDelayedRecoveryPreset || isMidflightCancelPreset;
   const isOfflineStub = config.executionChannel === 'offline-stub';
   const useIp01Offline = isOfflineStub && config.simulateIp01Offline !== false;
   const effectiveModelChannel =
@@ -72,17 +80,26 @@ function createHarnessData(config: MacEmbedHarnessConfig) {
   const customProjectSpace: Wb30Space = { kind: 'project', projectId: 'Acme Workspace' };
   const personalSpace: Wb30Space = { kind: 'personal' };
   const convId = 'conv-trial';
+  const convDecId = 'conv-decision-b';
+  const convIdleId = 'conv-sibling-c';
   const userMsgId = 'msg-user-1';
   const replyMsgId = 'msg-reply-1';
   const plainReplyMsgId = 'msg-reply-2';
   const runId = 'run-trial-1';
+  const decRunId = 'run-dec-b';
 
   const index: WorkspaceIndex = {
     projectId,
     preferenceScope: isRawPreset ? 'wb30-preview-owner' : 'owner-zane',
-    threads: [
-      { conversationId: convId, botId: 'bot_researcher', title: '首批试用方案', updatedAt: isoAt(-600_000) },
-    ],
+    threads: hasMultiThreadPreset
+      ? [
+          { conversationId: convId, botId: 'bot_researcher', title: '首批试用方案', updatedAt: isoAt(-180_000) },
+          { conversationId: convDecId, botId: 'bot_researcher', title: '定价复核讨论', updatedAt: isoAt(-360_000) },
+          { conversationId: convIdleId, botId: 'bot_researcher', title: '历史归档讨论', updatedAt: isoAt(-720_000) },
+        ]
+      : [
+          { conversationId: convId, botId: 'bot_researcher', title: '首批试用方案', updatedAt: isoAt(-600_000) },
+        ],
     work: [
       {
         conversationId: convId,
@@ -251,6 +268,25 @@ function createHarnessData(config: MacEmbedHarnessConfig) {
         hasVerifiedOriginalSource: true,
         updatedAt: isoAt(-600_000),
       },
+      ...(isLiveStatusPreset
+        ? [
+            {
+              decisionId: 'dec-unbound',
+              botId: 'bot_researcher',
+              space: projectSpace,
+              decisionVersion: 1,
+              revision: 'rev-1',
+              policyEpoch: 1,
+              title: '未绑定会话的待决定',
+              summary: '无精确 conversationId 来源，严禁按 botId 广播点亮兄弟会话。',
+              state: 'pending' as const,
+              unread: true,
+              deferred: false,
+              hasVerifiedOriginalSource: false,
+              updatedAt: isoAt(-500_000),
+            },
+          ]
+        : []),
     ],
   };
 
@@ -261,7 +297,7 @@ function createHarnessData(config: MacEmbedHarnessConfig) {
     originalSource: {
       space: projectSpace,
       botId: 'bot_researcher',
-      conversationId: convId,
+      conversationId: hasMultiThreadPreset ? convDecId : convId,
       messageId: userMsgId,
       revision: 'rev-1',
     },
@@ -358,20 +394,33 @@ function createHarnessData(config: MacEmbedHarnessConfig) {
     answerComplete: true,
   };
 
+  const isActiveRunPreset = isLiveStatusPreset || isDelayedRecoveryPreset || isMidflightCancelPreset;
   const runDto: GetRunResult = {
     runId,
     requestId: 'req-1',
     ref: conversationDto.messages[1]!.ref,
     revision: 'rev-2',
-    state: 'completed',
-    steps: [{ id: 'step-1', title: '核对试用清单', status: 'done' }],
+    state: isActiveRunPreset ? 'running' : 'completed',
+    steps: [{ id: 'step-1', title: '核对试用清单', status: isActiveRunPreset ? 'running' : 'done' }],
     startedAt: isoAt(-620_000),
-    endedAt: isoAt(-600_000),
+    endedAt: isActiveRunPreset ? null : isoAt(-600_000),
     configuredModelId: 'gemini-4-neon',
     actualExecutionChannel: config.executionChannel,
     actualModelVersion: isOfflineStub ? 'offline-stub-v1' : 'gemini-4-neon',
-    usage: { state: 'confirmed', requestId: 'req-1', receiptId: 'rcpt-1', inputTokens: 120, outputTokens: 240, totalTokens: 360, costCents: 0, currency: 'CNY' },
+    usage: isActiveRunPreset
+      ? { state: 'pending', reason: 'running' }
+      : { state: 'confirmed', requestId: 'req-1', receiptId: 'rcpt-1', inputTokens: 120, outputTokens: 240, totalTokens: 360, costCents: 0, currency: 'CNY' },
     stopReceiptId: null,
+  };
+  const decRunDto: GetRunResult = {
+    ...runDto,
+    runId: decRunId,
+    requestId: 'req-dec-1',
+    ref: { space: projectSpace, botId: 'bot_researcher', conversationId: convDecId, messageId: 'msg-dec-1', revision: 'rev-1' },
+    state: 'completed',
+    steps: [{ id: 'step-dec', title: '完成历史定价复核', status: 'done' }],
+    endedAt: isoAt(-360_000),
+    usage: { state: 'confirmed', requestId: 'req-dec-1', receiptId: 'rcpt-dec', inputTokens: 60, outputTokens: 80, totalTokens: 140, costCents: 0, currency: 'CNY' },
   };
 
   const botOverviewDto = (botId: string): GetBotOverviewResult => {
@@ -524,8 +573,8 @@ function createHarnessData(config: MacEmbedHarnessConfig) {
           { id: 'bot_custom_99', name: 'Acme Custom Analyst', roleLabel: 'Tracks weekly SaaS pricing', status: 'idle', pendingNeedsYouCount: 0 },
         ]
       : [
-          { id: 'bot_cos', name: '幕僚长', status: 'idle', pendingNeedsYouCount: 0 },
-          { id: 'bot_researcher', name: '研究员', status: 'idle', pendingNeedsYouCount: 1 },
+          { id: 'bot_cos', name: '幕僚长', status: isBotOnlyPreset ? 'running' : 'idle', pendingNeedsYouCount: 0 },
+          { id: 'bot_researcher', name: '研究员', status: isBotOnlyPreset ? 'waiting_human' : 'idle', pendingNeedsYouCount: 1 },
         ],
     activeBotId: 'bot_researcher',
     worktrees: [],
@@ -571,11 +620,18 @@ function createHarnessData(config: MacEmbedHarnessConfig) {
     diffFiles: [],
     diffAnnotations: [],
     browserOps: null,
-    isTurnRunning: false,
-    activeRunId: null,
+    isTurnRunning: isLiveStatusPreset && !isEmptyTasksPreset,
+    activeRunId: (isLiveStatusPreset || isDelayedRecoveryPreset || isMidflightCancelPreset) && !isEmptyTasksPreset ? runId : null,
+    activeSourceScope: isLiveStatusPreset && !isEmptyTasksPreset
+      ? { projectId, botId: 'bot_researcher', conversationId: convId }
+      : null,
     lastRevocationReason: null,
     errorMessage: null,
   };
+  let homeFetchAttempts = 0;
+  let runFetchAttempts = 0;
+  let decisionSourceFetchAttempts = 0;
+  const delay = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
   const botsResult: GetBotsResult = {
     space: projectSpace,
@@ -621,10 +677,45 @@ function createHarnessData(config: MacEmbedHarnessConfig) {
       recordWork: async () => undefined,
     },
     wb30: {
-      getHome: () => ok(homeDto),
+      getHome: () => {
+        if (isDelayedRecoveryPreset) {
+          homeFetchAttempts += 1;
+          if (homeFetchAttempts === 1) {
+            return Promise.resolve({
+              ok: false as const,
+              status: 503,
+              code: 'NETWORK_ERROR' as const,
+              message: 'temporary home error',
+              retryable: true,
+              error: { code: 'NETWORK_ERROR' as const, httpStatus: 503, message: 'temporary home error', retryable: true },
+            });
+          }
+        }
+        return ok(homeDto);
+      },
       setTaskCompletion: () => ok({ receipt: { receiptId: 'r-1', operationId: 'op-1', revision: 'rev-2', recordedAt: isoAt(0) }, taskId: 'task-1', done: true, revision: 'rev-2' }),
       setDecisionDeferral: () => ok({ receipt: { receiptId: 'r-2', operationId: 'op-2', revision: 'rev-2', recordedAt: isoAt(0) }, decisionId: 'dec-1', deferred: true, until: null, decisionStatePreserved: true as const }),
-      getDecisionSource: () => ok(decisionSource),
+      getDecisionSource: async (decisionId: string) => {
+        if (config.unverifiedDecisionSource) {
+          return ok({ status: 'unavailable' as const, decisionId, reason: 'source_unavailable' });
+        }
+        if (isDelayedRecoveryPreset && decisionId === 'dec-1') {
+          decisionSourceFetchAttempts += 1;
+          if (decisionSourceFetchAttempts === 1) {
+            return {
+              ok: false as const,
+              status: 503,
+              code: 'NETWORK_ERROR' as const,
+              message: 'temporary decision source error',
+              retryable: true,
+              error: { code: 'NETWORK_ERROR' as const, httpStatus: 503, message: 'temporary decision source error', retryable: true },
+            };
+          }
+        }
+        return decisionId === 'dec-1'
+          ? ok(decisionSource)
+          : ok({ status: 'unavailable' as const, decisionId, reason: 'source_unavailable' });
+      },
       reconcileDecisionOperation: () => ok({ status: 'pending' as const, operationId: 'op-1', decisionId: 'dec-1', currentDecisionVersion: 1, versionChanged: false, keepLocked: true as const, reason: 'pending' }),
       listBots: () =>
         config.omitDirectory
@@ -642,15 +733,66 @@ function createHarnessData(config: MacEmbedHarnessConfig) {
       getBotUsage: (botId: string) => ok(botUsageDto(botId)),
       getBotKnowledge: (botId: string) => ok(botKnowledgeDto(botId)),
       getBotKnowledgeAudit: (botId: string) => ok(botKnowledgeAuditDto(botId)),
-      getConversation: () => ok(conversationDto),
+      getConversation: (requestedConvId: string) => {
+        if (requestedConvId === convDecId) {
+          return ok({
+            ...conversationDto,
+            conversationId: convDecId,
+            title: '定价复核讨论',
+            messages: [
+              {
+                ref: { space: projectSpace, botId: 'bot_researcher', conversationId: convDecId, messageId: 'msg-dec-1', revision: 'rev-1' },
+                role: 'user',
+                authorId: 'owner-zane',
+                text: '请复核定价档位并提交决定。',
+                createdAt: isoAt(-400_000),
+                requestId: 'req-dec-1',
+                runId: isMidflightCancelPreset ? decRunId : null,
+                attachmentIds: [],
+                contextRevision: null,
+                quoteRefs: [],
+              },
+            ],
+            sourceLinks: [],
+          });
+        }
+        if (requestedConvId === convIdleId) {
+          return ok({
+            ...conversationDto,
+            conversationId: convIdleId,
+            title: '历史归档讨论',
+            messages: [],
+            sourceLinks: [],
+          });
+        }
+        return ok(conversationDto);
+      },
       getMessageEvidence: (messageId: string) =>
         messageId === replyMsgId
           ? ok(evidenceDto)
           : Promise.resolve({ ok: false as const, status: 404, code: 'NOT_FOUND' as const, message: 'no evidence', retryable: false, error: { code: 'NOT_FOUND' as const, httpStatus: 404, message: 'no evidence', retryable: false } }),
-      getRun: (requestedRunId: string) =>
-        requestedRunId === runId
-          ? ok(runDto)
-          : Promise.resolve({ ok: false as const, status: 404, code: 'NOT_FOUND' as const, message: 'run not found', retryable: false, error: { code: 'NOT_FOUND' as const, httpStatus: 404, message: 'run not found', retryable: false } }),
+      getRun: async (requestedRunId: string) => {
+        if (requestedRunId === decRunId && isMidflightCancelPreset) return ok(decRunDto);
+        if (requestedRunId === runId) {
+          runFetchAttempts += 1;
+          if (isDelayedRecoveryPreset) {
+            if (runFetchAttempts === 1) {
+              return {
+                ok: false as const,
+                status: 503,
+                code: 'NETWORK_ERROR' as const,
+                message: 'temporary run fetch error',
+                retryable: true,
+                error: { code: 'NETWORK_ERROR' as const, httpStatus: 503, message: 'temporary run fetch error', retryable: true },
+              };
+            }
+          } else if (isMidflightCancelPreset && runFetchAttempts === 1) {
+            await delay(260);
+          }
+          return ok(runDto);
+        }
+        return { ok: false as const, status: 404, code: 'NOT_FOUND' as const, message: 'run not found', retryable: false, error: { code: 'NOT_FOUND' as const, httpStatus: 404, message: 'run not found', retryable: false } };
+      },
       getOperation: () => Promise.resolve({ ok: false as const, status: 404, code: 'NOT_FOUND' as const, message: 'not found', retryable: false, error: { code: 'NOT_FOUND' as const, httpStatus: 404, message: 'not found', retryable: false } }),
       getArtifactPlan: () => Promise.resolve({ ok: false as const, status: 404, code: 'NOT_FOUND' as const, message: 'not found', retryable: false, error: { code: 'NOT_FOUND' as const, httpStatus: 404, message: 'not found', retryable: false } }),
       getPlan: () => Promise.resolve({ ok: false as const, status: 404, code: 'NOT_FOUND' as const, message: 'not found', retryable: false, error: { code: 'NOT_FOUND' as const, httpStatus: 404, message: 'not found', retryable: false } }),

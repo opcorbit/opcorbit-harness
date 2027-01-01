@@ -17,6 +17,10 @@
   --home-green: #216f60;
   --home-green-bg: #e6f4f1;
   --home-error: #a32f40;
+  --home-task-card-bg: #f7f8fd;
+  --home-task-badge-neutral-bg: #ebedf5; --home-task-badge-neutral-fg: #444c5e;
+  --home-task-badge-running-bg: #e2f5ee; --home-task-badge-running-fg: #14634c;
+  --home-task-badge-warm-bg: #fbeddc; --home-task-badge-warm-fg: #94470c;
   --home-gutter: clamp(16px, 3cqi, 32px);
   width: 100%;
   height: 100%;
@@ -49,6 +53,10 @@
   --home-green: #9ad9c9;
   --home-green-bg: #233b3a;
   --home-error: #ff9caa;
+  --home-task-card-bg: #222635;
+  --home-task-badge-neutral-bg: #2c3242; --home-task-badge-neutral-fg: #cfd6e6;
+  --home-task-badge-running-bg: #1b3d35; --home-task-badge-running-fg: #7ee8c7;
+  --home-task-badge-warm-bg: #422d1e; --home-task-badge-warm-fg: #ffc98a;
 }
 
 .layout {
@@ -307,6 +315,16 @@
 .section + .section { margin-top: 19px; }
 .section h2 { margin: 0; font-size: 17px; font-weight: 660; }
 .section > .split { margin-bottom: 7px; }
+
+.overviewPair { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; margin-top: 20px; align-items: stretch; }
+.pairCard { margin-top: 0; min-width: 0; padding: 14px 16px; border: 1px solid var(--home-line); border-radius: 14px; background: var(--home-task-card-bg); }
+.pairCard + .pairCard { margin-top: 0; }
+.taskCount { flex: none; border-radius: 999px; padding: 2px 8px; font-size: 12px; font-weight: 600; font-variant-numeric: tabular-nums; background: var(--home-task-badge-neutral-bg); color: var(--home-task-badge-neutral-fg); }
+.pairCard .badge { flex-shrink: 0; white-space: nowrap; background: var(--home-task-badge-neutral-bg); color: var(--home-task-badge-neutral-fg); }
+.pairCard .badge[data-tone='positive'] { background: var(--home-task-badge-running-bg); color: var(--home-task-badge-running-fg); }
+.pairCard .badge[data-tone='warm'] { background: var(--home-task-badge-warm-bg); color: var(--home-task-badge-warm-fg); }
+@container (min-width: 720px) { .overviewPair { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@container (max-width: 1127px) { .layout[data-panel='open'] .overviewPair { grid-template-columns: minmax(0, 1fr); } }
 
 .rows { list-style: none; padding: 0; margin: 0; }
 .row + .row { border-top: 1px solid var(--home-line); }

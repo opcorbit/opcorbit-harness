@@ -8,7 +8,7 @@ export type HomeResource<T> =
 export type HomePage = 'overview' | 'inbox' | 'tasks' | 'calendar' | 'favorites' | 'recent';
 export type HomeInboxFilter = 'all' | 'unread' | 'pending' | 'deferred';
 export type HomeTaskFilter = 'all' | 'today';
-export type HomeSection = 'inbox' | 'agenda' | 'continuations' | 'favorites' | 'recent' | 'brief' | 'decision';
+export type HomeSection = 'inbox' | 'agenda' | 'activeTasks' | 'continuations' | 'favorites' | 'recent' | 'brief' | 'decision';
 
 export type HomeReference = {
   readonly id: string;
@@ -57,8 +57,11 @@ export type HomeWorkItem = HomeReference & {
   readonly kind: 'conversation' | 'result' | 'run' | 'work' | 'decision';
   readonly title: string;
   readonly meta?: string;
+  readonly botName?: string;
+  readonly spaceLabel?: string;
   readonly status?: { readonly label: string; readonly tone?: 'neutral' | 'positive' | 'warm' };
 };
+export type HomeActiveTask = HomeWorkItem;
 
 export type HomeDecisionOption = {
   readonly id: string;
@@ -130,6 +133,7 @@ export type HomeWorkspaceProps = {
   readonly briefUpdatedLabel?: string;
   readonly inbox: HomeResource<readonly HomeInboxItem[]>;
   readonly agenda: HomeResource<readonly HomeAgendaItem[]>;
+  readonly activeTasks?: HomeResource<readonly HomeWorkItem[]>;
   readonly continuations: HomeResource<readonly HomeWorkItem[]>;
   readonly favorites: HomeResource<readonly HomeWorkItem[]>;
   readonly recent: HomeResource<readonly HomeWorkItem[]>;
