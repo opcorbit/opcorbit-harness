@@ -23,12 +23,14 @@ import {
   type PatchBotModelCmd,
   type PatchBotModelResult,
   type Wb30ActorContext,
+  type Wb30AuditRecord,
   type Wb30Cmd,
   type Wb30Result,
   type Wb30Space,
 } from '../core/contracts.ts';
 import {
   executeIdempotentCommand,
+  sanitizeWb30AuditMetadata,
   type Wb30AuthorizeFn,
 } from '../core/idempotency.ts';
 import type {
@@ -91,6 +93,8 @@ export interface ModelServicePorts {
   readonly authorize: Wb30AuthorizeFn;
   readonly operationStore: OperationStorePort;
   readonly auditStore: AuditPort;
+  /** Native snapshot-capable audit store used only during synchronous startup. */
+  readonly recoveryAuditStore?: AuditPort;
   readonly outboxStore: OutboxPort;
   readonly clock: ClockPort;
   readonly transactionRunner: TransactionRunnerPort;
@@ -122,9 +126,31 @@ export interface ModelServicePorts {
   ) => Promise<void>;
 }
 
+type RunRelease = Readonly<{
+  tenantId: string;
+  requestId: string;
+  runId: string;
+  botId: string;
+  targetRunState: 'failed' | 'stopped';
+  reason: string;
+}>;
+
+type ExecutionBinding = Readonly<{
+  connectionId: string;
+  configuredModelId: string;
+  executionChannel: ModelConnectionDescriptor['executionChannel'] | null;
+  modelRevision: string;
+  connectionAvailable: boolean;
+  ineligibleReason?: string;
+}>;
+
 export interface ModelService extends ModelBudgetAndLedgerPort {
   readonly budgetAndLedgerPort: ModelBudgetAndLedgerPort;
   readonly store: ModelStorePort;
+
+  peekExecutionBinding(tenantId: string, botId: string, space: Wb30Space): Promise<ExecutionBinding | null>;
+  systemReleaseReservationForRun(input: RunRelease): Promise<Wb30Result<void>>;
+  convergeStrandedRunReservationsSync(entries: readonly RunRelease[]): number;
 
   getBotModel(
     actor: Wb30ActorContext,
@@ -247,6 +273,77 @@ function isConnectionAllowedInSpace(
   return conn.allowedSpaces.some((s) => sameWb30Space(s, space));
 }
 
+function validateConnectionForExecution(
+  connection: ModelConnectionDescriptor | null,
+  model: Pick<StoredBotModelRecord, 'defaultModelId' | 'billingOwner' | 'currency'>,
+  space: Wb30Space,
+  currency = model.currency,
+  channel = connection?.executionChannel,
+) {
+  if (!connection) return 'connection_unavailable';
+  if (!isConnectionAllowedInSpace(connection, space)) return 'connection_space_forbidden';
+  const byos = channel === 'byos_internal_self_use' ||
+    connection.executionChannel === 'byos_internal_self_use';
+  if (isConnectionUnavailableStatus(connection.status) || (byos && connection.status !== 'available')) {
+    return 'connection_unavailable';
+  }
+  if (!connection.supportedModelIds.includes(model.defaultModelId)) {
+    return 'model_not_supported_by_connection';
+  }
+  if (!connection.allowedBillingOwners.includes(model.billingOwner)) {
+    return 'billing_owner_not_supported_by_connection';
+  }
+  if (!connection.supportedCurrencies.includes(currency)) return 'currency_not_supported_by_connection';
+  return null;
+}
+
+const RELEASE_REASONS = new Set([
+  'actor_revoked', 'live_execution_failed', 'live_launch_failed', 'live_stop_failed',
+  'live_stopped', 'runtime_restarted_before_completion',
+]);
+
+// Both paths require the same pair of pinned records. Never infer a missing key
+// from one side, and never create a new reservation or rewrite a settled amount.
+function planRunRelease(
+  input: RunRelease,
+  reservation: BudgetReservationRecord | null | undefined,
+  snapshot: RunModelSnapshot | null | undefined,
+  now: string,
+) {
+  const { tenantId, requestId, runId, botId, targetRunState } = input;
+  if (!reservation || !snapshot) return null;
+  if (![tenantId, requestId, runId, botId].every(isValidWb30Identifier)) return null;
+  if (targetRunState !== 'failed' && targetRunState !== 'stopped') return null;
+  for (const record of [reservation, snapshot]) {
+    if (
+      record.tenantId !== tenantId || record.requestId !== requestId ||
+      record.runId !== runId || record.botId !== botId
+    ) return null;
+  }
+
+  const finalized = snapshot.runState === 'active' || snapshot.finalizedAt === null
+    ? { ...snapshot, runState: targetRunState, finalizedAt: snapshot.finalizedAt ?? now }
+    : snapshot;
+  if (reservation.state !== 'reserved') return { reservation, snapshot: finalized };
+
+  const released: BudgetReservationRecord = {
+    ...reservation, state: 'released', settledCents: 0, settlementRevision: reservation.settlementRevision + 1,
+    settledAt: reservation.settledAt ?? now, updatedAt: now,
+  };
+  const reason = RELEASE_REASONS.has(input.reason) ? input.reason : 'live_execution_failed';
+  const suffix = sha256Hex(`${reservation.reservationId}:${released.settlementRevision}`).slice(0, 24);
+  const audit: Wb30AuditRecord = {
+    auditId: `aud_sysrel_${suffix}`, operationId: `op_sysrel_${suffix}`,
+    tenantId, actorId: 'wb30-system', actorRole: 'owner', deploymentId: 'system-runtime',
+    bootGeneration: 1, policyEpoch: 1, controlEpoch: 1,
+    action: 'wb30.model.budget.release', space: reservation.space,
+    resourceId: released.reservationId, revision: `release-${released.settlementRevision}`,
+    outcome: 'committed', errorCode: null, createdAt: now,
+    metadata: sanitizeWb30AuditMetadata({ botId, requestId, runId, reason, systemScoped: true }),
+  };
+  return { reservation: released, snapshot: finalized, audit };
+}
+
 function minNonNull(a: number | null, b: number | null): number | null {
   if (a === null) return b;
   if (b === null) return a;
@@ -345,6 +442,85 @@ export function createModelService(ports: ModelServicePorts): ModelService {
     clock,
     transactionRunner,
   } = ports;
+
+  // Let Core take the operation lock first. Acquire the billing mutex inside
+  // the transaction, including when a thread already owns the outer queue slot.
+  function runBillingCommand<T>(
+    tenantId: string,
+    billingOwner: string,
+    currency: string,
+    command: (runner: TransactionRunnerPort) => Promise<T>,
+  ): Promise<T> {
+    return command({
+      runInTransaction: (fn) => transactionRunner.runInTransaction((tx) =>
+        withBillingOwnerLock(store, tenantId, billingOwner, currency, () => fn(tx))),
+    });
+  }
+
+  async function peekExecutionBinding(
+    tenantId: string, botId: string, space: Wb30Space,
+  ): Promise<ExecutionBinding | null> {
+    const model = await store.getBotModel(tenantId, botId);
+    if (!model) return null;
+    const connection = await store.getConnection(tenantId, model.connectionId);
+    const reason = validateConnectionForExecution(connection, model, space);
+    return Object.freeze({
+      connectionId: model.connectionId,
+      configuredModelId: model.defaultModelId,
+      executionChannel: connection?.executionChannel ?? null,
+      modelRevision: model.modelRevision,
+      connectionAvailable: reason === null,
+      ...(reason ? { ineligibleReason: reason } : {}),
+    });
+  }
+
+  async function systemReleaseReservationForRun(input: RunRelease): Promise<Wb30Result<void>> {
+    return transactionRunner.runInTransaction(async (tx) => {
+      const reservation = await store.getBudgetReservationByRequest(input.tenantId, input.requestId, tx);
+      const snapshot = await store.getRunSnapshot(input.tenantId, input.runId, tx);
+      const next = planRunRelease(input, reservation, snapshot, clock.nowIso());
+      if (!next) return wb30Err('NOT_FOUND', 'No matching run and reservation.');
+      if (next.reservation !== reservation) await store.saveBudgetReservation(next.reservation, tx);
+      if (next.snapshot !== snapshot) await store.saveRunSnapshot(next.snapshot, tx);
+      if (next.audit) await auditStore.append(next.audit, tx);
+      return wb30Ok(undefined);
+    });
+  }
+
+  function convergeStrandedRunReservationsSync(entries: readonly RunRelease[]): number {
+    if (!entries.length || !(store instanceof InMemoryModelStore)) return 0;
+    const state = store.captureSnapshot();
+    const byRequest = new Map(state.budgetReservations.map((r) => [`${r.tenantId}\u0000${r.requestId}`, r]));
+    const byRun = new Map(state.runSnapshots.map((r) => [`${r.tenantId}\u0000${r.runId}`, r]));
+    const audits: Wb30AuditRecord[] = [];
+    const now = clock.nowIso();
+    let changedCount = 0;
+    for (const entry of entries) {
+      const requestKey = `${entry.tenantId}\u0000${entry.requestId}`;
+      const runKey = `${entry.tenantId}\u0000${entry.runId}`;
+      const reservation = byRequest.get(requestKey);
+      const snapshot = byRun.get(runKey);
+      const next = planRunRelease(entry, reservation, snapshot, now);
+      if (!next || (next.reservation === reservation && next.snapshot === snapshot)) continue;
+      byRequest.set(requestKey, next.reservation);
+      byRun.set(runKey, next.snapshot);
+      if (next.audit) audits.push(next.audit);
+      changedCount++;
+    }
+    if (!changedCount) return 0;
+    // Startup is synchronous. Use the same in-memory snapshots as host rollback,
+    // without scheduling a second transaction or an unawaited async append.
+    if (audits.length) {
+      const native = ports.recoveryAuditStore ?? auditStore;
+      if (!('captureSnapshot' in native && typeof native.captureSnapshot === 'function' &&
+            'restoreSnapshot' in native && typeof native.restoreSnapshot === 'function')) {
+        throw new Error('Synchronous run recovery requires a snapshot-capable audit store.');
+      }
+      native.restoreSnapshot([...native.captureSnapshot(), ...audits]);
+    }
+    store.restoreSnapshot({ ...state, budgetReservations: [...byRequest.values()], runSnapshots: [...byRun.values()] });
+    return changedCount;
+  }
 
   async function getBotModel(
     actor: Wb30ActorContext,
@@ -571,7 +747,8 @@ export function createModelService(ports: ModelServicePorts): ModelService {
             };
           }
 
-          if (!isConnectionAllowedInSpace(connection, parsedCmd.space)) {
+          const reason = validateConnectionForExecution(connection, cmd, parsedCmd.space);
+          if (reason === 'connection_space_forbidden') {
             return {
               ok: false,
               error: {
@@ -585,7 +762,7 @@ export function createModelService(ports: ModelServicePorts): ModelService {
             };
           }
 
-          if (isConnectionUnavailableStatus(connection.status)) {
+          if (reason === 'connection_unavailable') {
             return {
               ok: false,
               error: {
@@ -610,7 +787,7 @@ export function createModelService(ports: ModelServicePorts): ModelService {
             };
           }
 
-          if (!connection.supportedModelIds.includes(cmd.defaultModelId)) {
+          if (reason === 'model_not_supported_by_connection') {
             return {
               ok: false,
               error: {
@@ -629,7 +806,7 @@ export function createModelService(ports: ModelServicePorts): ModelService {
             };
           }
 
-          if (!connection.allowedBillingOwners.includes(cmd.billingOwner)) {
+          if (reason === 'billing_owner_not_supported_by_connection') {
             return {
               ok: false,
               error: {
@@ -648,7 +825,7 @@ export function createModelService(ports: ModelServicePorts): ModelService {
             };
           }
 
-          if (!connection.supportedCurrencies.includes(cmd.currency)) {
+          if (reason === 'currency_not_supported_by_connection') {
             return {
               ok: false,
               error: {
@@ -906,12 +1083,11 @@ export function createModelService(ports: ModelServicePorts): ModelService {
     const lockOwner =
       cmd.billingOwner ?? peekBot?.billingOwner ?? `bot:${cmd.botId}`;
 
-    return withBillingOwnerLock(
-      store,
+    return runBillingCommand(
       actor.tenantId,
       lockOwner,
       cmd.currency,
-      async () =>
+      (billingTx) =>
         executeIdempotentCommand<Record<string, unknown>, ReserveBudgetResult>({
           actor,
           action: 'wb30.model.budget.reserve',
@@ -932,7 +1108,7 @@ export function createModelService(ports: ModelServicePorts): ModelService {
           auditStore,
           outboxStore,
           clock,
-          transactionRunner,
+          transactionRunner: billingTx,
           auditMetadata: {
             botId: cmd.botId,
             runId: cmd.runId,
@@ -1032,45 +1208,32 @@ export function createModelService(ports: ModelServicePorts): ModelService {
               };
             }
 
-            // Re-verify connection availability at reservation time (zero silent fallback).
-            const connection = await store.getConnection(
-              actor.tenantId,
-              botModel.connectionId,
-              tx,
-            );
-            if (!connection || isConnectionUnavailableStatus(connection.status)) {
+            const checkConnection = async () => {
+              const connection = await store.getConnection(actor.tenantId, botModel.connectionId, tx);
+              const reason = validateConnectionForExecution(
+                connection, botModel, parsedCmd.space, cmd.currency, cmd.actualExecutionChannel,
+              );
+              if (!reason) return null;
+              const forbidden = reason === 'connection_space_forbidden';
               return {
                 ok: false,
                 error: {
-                  code: 'CAPABILITY_UNSUPPORTED',
-                  httpStatus: 422,
-                  message: `Connection "${botModel.connectionId}" is unavailable; run rejected without silent reroute.`,
+                  code: forbidden ? 'FORBIDDEN' : 'CAPABILITY_UNSUPPORTED',
+                  httpStatus: forbidden ? 403 : 422,
+                  message: `Connection "${botModel.connectionId}" is ineligible for this run (${reason}).`,
                   retryable: false,
                   details: {
-                    reason: 'connection_unavailable',
-                    connectionId: botModel.connectionId,
+                    reason, connectionId: botModel.connectionId,
                     connectionStatus: connection?.status ?? 'unavailable',
                     silentFallbackBlocked: true,
                   },
                 },
                 resourceId: cmd.requestId,
                 revision: botModel.modelRevision,
-              };
-            }
-
-            if (!connection.supportedCurrencies.includes(cmd.currency)) {
-              return {
-                ok: false,
-                error: {
-                  code: 'CAPABILITY_UNSUPPORTED',
-                  httpStatus: 422,
-                  message: `Currency "${cmd.currency}" is not supported by connection "${connection.connectionId}".`,
-                  retryable: false,
-                },
-                resourceId: cmd.requestId,
-                revision: botModel.modelRevision,
-              };
-            }
+              } as const;
+            };
+            const rejection = await checkConnection();
+            if (rejection) return rejection;
 
             // Prevent double-reservation on the same unique `(tenantId, requestId)` from a different operationId.
             const existingRes = await store.getBudgetReservationByRequest(
@@ -1130,6 +1293,10 @@ export function createModelService(ports: ModelServicePorts): ModelService {
                 requestId: cmd.requestId,
               });
             }
+
+            // The hook and pool reads can yield to connection refreshes.
+            const changed = await checkConnection();
+            if (changed) return changed;
 
             if (
               effectiveLimit !== null &&
@@ -1288,12 +1455,11 @@ export function createModelService(ports: ModelServicePorts): ModelService {
     const lockOwner = peekResv?.billingOwner ?? `req:${cmd.requestId}`;
     const lockCurrency = peekResv?.currency ?? cmd.currency ?? 'UNKNOWN';
 
-    return withBillingOwnerLock(
-      store,
+    return runBillingCommand(
       actor.tenantId,
       lockOwner,
       lockCurrency,
-      async () =>
+      (billingTx) =>
         executeIdempotentCommand<Record<string, unknown>, SettleBudgetResult>({
           actor,
           action: 'wb30.model.budget.settle',
@@ -1323,7 +1489,7 @@ export function createModelService(ports: ModelServicePorts): ModelService {
           auditStore,
           outboxStore,
           clock,
-          transactionRunner,
+          transactionRunner: billingTx,
           auditMetadata: {
             botId: cmd.botId,
             runId: cmd.runId,
@@ -1683,12 +1849,11 @@ export function createModelService(ports: ModelServicePorts): ModelService {
     const lockOwner = peekResv?.billingOwner ?? `req:${cmd.requestId}`;
     const lockCurrency = peekResv?.currency ?? 'UNKNOWN';
 
-    return withBillingOwnerLock(
-      store,
+    return runBillingCommand(
       actor.tenantId,
       lockOwner,
       lockCurrency,
-      async () =>
+      (billingTx) =>
         executeIdempotentCommand<Record<string, unknown>, ReleaseBudgetResult>({
           actor,
           action: 'wb30.model.budget.release',
@@ -1705,7 +1870,7 @@ export function createModelService(ports: ModelServicePorts): ModelService {
           auditStore,
           outboxStore,
           clock,
-          transactionRunner,
+          transactionRunner: billingTx,
           auditMetadata: {
             botId: cmd.botId,
             runId: cmd.runId,
@@ -1860,12 +2025,11 @@ export function createModelService(ports: ModelServicePorts): ModelService {
     if (!parsedRes.ok) return parsedRes;
     const cmd = parsedRes.data;
 
-    return withBillingOwnerLock(
-      store,
+    return runBillingCommand(
       actor.tenantId,
       cmd.billingOwner,
       cmd.currency ?? 'UNKNOWN',
-      async () =>
+      (billingTx) =>
         executeIdempotentCommand<
           Record<string, unknown>,
           RecordUsageFromRunResult
@@ -1901,7 +2065,7 @@ export function createModelService(ports: ModelServicePorts): ModelService {
           auditStore,
           outboxStore,
           clock,
-          transactionRunner,
+          transactionRunner: billingTx,
           auditMetadata: {
             botId: cmd.botId,
             runId: cmd.runId,
@@ -2193,12 +2357,11 @@ export function createModelService(ports: ModelServicePorts): ModelService {
     const lockCurrency =
       peekResv?.currency ?? peekLedger?.currency ?? cmd.currency ?? 'UNKNOWN';
 
-    return withBillingOwnerLock(
-      store,
+    return runBillingCommand(
       actor.tenantId,
       lockOwner,
       lockCurrency,
-      async () =>
+      (billingTx) =>
         executeIdempotentCommand<
           Record<string, unknown>,
           ReconcileLateReceiptResult
@@ -2222,7 +2385,7 @@ export function createModelService(ports: ModelServicePorts): ModelService {
           auditStore,
           outboxStore,
           clock,
-          transactionRunner,
+          transactionRunner: billingTx,
           auditMetadata: {
             botId: cmd.botId,
             runId: cmd.runId,
@@ -2636,6 +2799,9 @@ export function createModelService(ports: ModelServicePorts): ModelService {
   return Object.freeze({
     budgetAndLedgerPort,
     store,
+    peekExecutionBinding,
+    systemReleaseReservationForRun,
+    convergeStrandedRunReservationsSync,
     getBotModel,
     patchBotModel,
     getBotUsage,

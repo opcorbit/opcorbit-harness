@@ -28,6 +28,7 @@ import {
   sha256Hex,
   wb30Err,
   wb30Ok,
+  type AuditPort,
   type BotPolicyPort,
   type ClockPort,
   type ContextManifestPort,
@@ -261,12 +262,18 @@ function atomicWriteUtf8File(filePath: string, content: string, seq: number): vo
   const tmpPath = `${filePath}.tmp.${process.pid}.${seq}`;
   const fd = fs.openSync(tmpPath, 'w', 0o600);
   try {
-    fs.writeFileSync(fd, content, 'utf8');
-    fs.fsyncSync(fd);
-  } finally {
-    fs.closeSync(fd);
+    try {
+      fs.writeFileSync(fd, content, 'utf8');
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+    fs.renameSync(tmpPath, filePath);
+  } catch (error) {
+    // Do not leave a readable copy of the transaction we are rolling back.
+    try { fs.unlinkSync(tmpPath); } catch { /* Preserve the publication error. */ }
+    throw error;
   }
-  fs.renameSync(tmpPath, filePath);
 }
 
 /**
@@ -309,21 +316,34 @@ export function createWb30Runtime(options?: Wb30RuntimeOptions): Wb30Runtime {
   // - Cross-slice calls on the same async call chain join the active outer tx atomically
   //   with zero deadlock and shared rollback.
   // - Outermost commit atomically flushes `stateFile` when persistent storage is enabled.
-  const activeTxStorage = new AsyncLocalStorage<Wb30TransactionContext>();
+  const activeTxStorage = new AsyncLocalStorage<{ tx: Wb30TransactionContext; alive: boolean }>();
   const reentrantTransactionRunner: TransactionRunnerPort = {
     async runInTransaction<T>(fn: (tx: Wb30TransactionContext) => Promise<T>): Promise<T> {
-      const existing = activeTxStorage.getStore();
-      if (existing) {
-        return fn(existing);
-      }
-      const outcome = await host.transactionRunner.runInTransaction(async (tx) =>
-        activeTxStorage.run(tx, () => fn(tx)),
-      );
-      if (persistenceArmed && stateFile) {
-        flushSnapshot();
-      }
-      return outcome;
+      const current = activeTxStorage.getStore();
+      if (current?.alive === true) return fn(current.tx);
+
+      return host.transactionRunner.runInTransaction(async (tx) => {
+        const frame = { tx, alive: true };
+        try {
+          const result = await activeTxStorage.run(frame, () => fn(tx));
+          // A failed rename must throw BEFORE the host discards its rollback copies.
+          if (persistenceArmed && stateFile) flushSnapshot();
+          return result;
+        } finally {
+          // Async descendants can retain this frame long after the queue advances.
+          frame.alive = false;
+        }
+      });
     },
+  };
+
+  // Core can deny a command before opening a transaction. Serialize that audit
+  // separately so it cannot leak another command's pending state or be rolled back with it.
+  const serializedAuditStore: AuditPort = {
+    listByTenant: host.auditStore.listByTenant.bind(host.auditStore),
+    append: (record, tx) => activeTxStorage.getStore()?.alive
+      ? host.auditStore.append(record, tx)
+      : reentrantTransactionRunner.runInTransaction((ownTx) => host.auditStore.append(record, ownTx)),
   };
 
   // 1. Wave A4 · DIRECTORY (`BotPolicyPort`)
@@ -340,7 +360,7 @@ export function createWb30Runtime(options?: Wb30RuntimeOptions): Wb30Runtime {
   const directory = createDirectoryService({
     authorize,
     operationStore: host.operationStore,
-    auditStore: host.auditStore,
+    auditStore: serializedAuditStore,
     outboxStore: host.outboxStore,
     clock: host.clock,
     transactionRunner: reentrantTransactionRunner,
@@ -441,13 +461,10 @@ export function createWb30Runtime(options?: Wb30RuntimeOptions): Wb30Runtime {
         // (preserves standalone Wave A tests that seed directoryStore only).
         return wb30Ok(null);
       }
-      const connection = await modelStore.getConnection(
-        actor.tenantId,
-        existingModel.connectionId,
-      );
+      const binding = await modelRef.peekExecutionBinding(actor.tenantId, input.botId, input.space);
       const isByosRun =
         input.actualExecutionChannel === 'byos_internal_self_use' ||
-        connection?.executionChannel === 'byos_internal_self_use';
+        binding?.executionChannel === 'byos_internal_self_use';
       const estimatedCostCents = options?.estimateRunCostCents
         ? options.estimateRunCostCents({
             botId: existingModel.botId,
@@ -555,7 +572,7 @@ export function createWb30Runtime(options?: Wb30RuntimeOptions): Wb30Runtime {
   const thread = createThreadService({
     authorize,
     operationStore: host.operationStore,
-    auditStore: host.auditStore,
+    auditStore: serializedAuditStore,
     outboxStore: host.outboxStore,
     clock: host.clock,
     transactionRunner: reentrantTransactionRunner,
@@ -642,7 +659,7 @@ export function createWb30Runtime(options?: Wb30RuntimeOptions): Wb30Runtime {
   const evidence = createEvidenceService({
     authorize,
     operationStore: host.operationStore,
-    auditStore: host.auditStore,
+    auditStore: serializedAuditStore,
     outboxStore: host.outboxStore,
     clock: host.clock,
     transactionRunner: reentrantTransactionRunner,
@@ -666,7 +683,7 @@ export function createWb30Runtime(options?: Wb30RuntimeOptions): Wb30Runtime {
     store: homeStore,
     authorize,
     operationStore: host.operationStore,
-    auditStore: host.auditStore,
+    auditStore: serializedAuditStore,
     outboxStore: host.outboxStore,
     clock: host.clock,
     transactionRunner: reentrantTransactionRunner,
@@ -677,7 +694,7 @@ export function createWb30Runtime(options?: Wb30RuntimeOptions): Wb30Runtime {
   const role = createRoleService({
     authorize,
     operationStore: host.operationStore,
-    auditStore: host.auditStore,
+    auditStore: serializedAuditStore,
     outboxStore: host.outboxStore,
     clock: host.clock,
     transactionRunner: reentrantTransactionRunner,
@@ -708,7 +725,7 @@ export function createWb30Runtime(options?: Wb30RuntimeOptions): Wb30Runtime {
   const access = createAccessService({
     authorize,
     operationStore: host.operationStore,
-    auditStore: host.auditStore,
+    auditStore: serializedAuditStore,
     outboxStore: host.outboxStore,
     clock: host.clock,
     transactionRunner: reentrantTransactionRunner,
@@ -718,14 +735,15 @@ export function createWb30Runtime(options?: Wb30RuntimeOptions): Wb30Runtime {
   accessRef = access;
 
   // 7. Wave B3 · MODEL (`ModelService` & `ModelBudgetAndLedgerPort`)
-  const rawModel = createModelService({
+  const model = createModelService({
     authorize,
     operationStore: host.operationStore,
-    auditStore: host.auditStore,
+    auditStore: serializedAuditStore,
     outboxStore: host.outboxStore,
     clock: host.clock,
     transactionRunner: reentrantTransactionRunner,
     store: modelStore,
+    recoveryAuditStore: host.auditStore,
     beforeBudgetReserveCommit: options?.beforeBudgetReserveCommit,
     onModelRevisionUpdated: async (actor, update) => {
       // Partitioned sync: update ONLY modelRevision + defaultModelId on directory read model
@@ -741,34 +759,6 @@ export function createWb30Runtime(options?: Wb30RuntimeOptions): Wb30Runtime {
         }),
       );
     },
-  });
-
-  // Consistent lock ordering wrapper: always acquires `reentrantTransactionRunner` BEFORE
-  // `model`'s per-billingOwner mutex so concurrent `thread` + `model` calls cannot AB-BA deadlock.
-  const model: ModelService = Object.freeze<ModelService>({
-    store: rawModel.store,
-    get budgetAndLedgerPort(): ModelBudgetAndLedgerPort {
-      return model;
-    },
-    getBotModel: (actor, input) => rawModel.getBotModel(actor, input),
-    getBotUsage: (actor, query) => rawModel.getBotUsage(actor, query),
-    getRunModelSnapshot: (actor, input) => rawModel.getRunModelSnapshot(actor, input),
-    getBillingOwnerBudgetSummary: (actor, input) =>
-      rawModel.getBillingOwnerBudgetSummary(actor, input),
-    patchBotModel: (actor, cmd) =>
-      reentrantTransactionRunner.runInTransaction(() => rawModel.patchBotModel(actor, cmd)),
-    reserveBudget: (actor, cmd) =>
-      reentrantTransactionRunner.runInTransaction(() => rawModel.reserveBudget(actor, cmd)),
-    settleBudget: (actor, cmd) =>
-      reentrantTransactionRunner.runInTransaction(() => rawModel.settleBudget(actor, cmd)),
-    releaseBudget: (actor, cmd) =>
-      reentrantTransactionRunner.runInTransaction(() => rawModel.releaseBudget(actor, cmd)),
-    recordUsageFromRun: (actor, cmd) =>
-      reentrantTransactionRunner.runInTransaction(() => rawModel.recordUsageFromRun(actor, cmd)),
-    reconcileLateReceipt: (actor, cmd) =>
-      reentrantTransactionRunner.runInTransaction(() =>
-        rawModel.reconcileLateReceipt(actor, cmd),
-      ),
   });
   modelRef = model;
 
@@ -810,7 +800,7 @@ export function createWb30Runtime(options?: Wb30RuntimeOptions): Wb30Runtime {
   const knowledge = createKnowledgeService({
     authorize,
     operationStore: host.operationStore,
-    auditStore: host.auditStore,
+    auditStore: serializedAuditStore,
     outboxStore: host.outboxStore,
     clock: host.clock,
     transactionRunner: reentrantTransactionRunner,
@@ -852,6 +842,18 @@ export function createWb30Runtime(options?: Wb30RuntimeOptions): Wb30Runtime {
   registerModelRoutes(router, model);
   registerKnowledgeRoutes(router, knowledge);
 
+  // Slice restoration also runs during rollback. Reconcile only once, after all
+  // slices have registered and before the first request can run.
+  if (restoredFromSnapshot) {
+    const stranded = thread.captureSnapshot().runs
+      .filter(({ state }) => state === 'failed' || state === 'stopped' || state === 'stop_failed')
+      .map(({ tenantId, requestId, runId, botId, state }) => ({
+        tenantId, requestId, runId, botId,
+        targetRunState: state === 'stopped' ? 'stopped' : 'failed',
+        reason: 'runtime_restarted_before_completion',
+      } as const));
+    if (model.convergeStrandedRunReservationsSync(stranded) > 0 && stateFile) flushSnapshot();
+  }
   persistenceArmed = true;
 
   function isConnectionAllowedInSpace(
@@ -910,14 +912,15 @@ export function createWb30Runtime(options?: Wb30RuntimeOptions): Wb30Runtime {
     actor: Wb30ActorContext,
     result: Wb30Result<unknown>,
   ): Promise<void> {
-    if (!result.ok || result.replayed) return;
+    if (!result.ok) return;
 
     const { slice, method, pattern } = matched.spec;
 
-    // Sync Wave A4 newly created bot into Wave B1-B4 partitions so B09-B12 tabs work immediately.
-    if (slice === 'directory' && method === 'POST' && pattern === `${WB30_ROUTE_PREFIX}/bots`) {
-      const created = result.data as { bot?: { botId: string; space: Wb30Space } };
-      const botId = created?.bot?.botId;
+    // Only enter the queue AFTER the command has released its operation lock.
+    // The first commit may have survived a failed second rename, so replay repairs gaps too.
+    const copy = pattern === `${WB30_ROUTE_PREFIX}/bots/:id/copy`;
+    if (slice === 'directory' && method === 'POST' && (copy || pattern === `${WB30_ROUTE_PREFIX}/bots`)) {
+      const botId = (result.data as { bot?: { botId: string } })?.bot?.botId;
       if (!botId) return;
       await reentrantTransactionRunner.runInTransaction(async () => {
         const dirBot = await directoryStore.getBot(actor.tenantId, botId);
@@ -941,7 +944,23 @@ export function createWb30Runtime(options?: Wb30RuntimeOptions): Wb30Runtime {
             updatedAt: dirBot.updatedAt,
           });
         }
-        if (!(await accessStore.getBotAccess(actor.tenantId, botId))) {
+        const targetAccess = await accessStore.getBotAccess(actor.tenantId, botId);
+        if (!targetAccess && copy) {
+          const sourceBotId = matched.params.id;
+          if (!sourceBotId) throw new Error('Missing source bot for structure-only copy.');
+          const copied = await access.copyBotAccessStructureOnly(actor, {
+            sourceBotId, targetBotId: botId, targetOwnerActorId: dirBot.ownerActorId,
+          });
+          if (!copied.ok) {
+            if (copied.error.code !== 'NOT_FOUND') throw new Error(copied.error.code);
+            // Older directory-only sources have no B2 structure. Never grant defaults on copy.
+            accessStore.seedBotAccess({
+              tenantId: actor.tenantId, botId, ownerActorId: dirBot.ownerActorId,
+              copiedFromBotId: sourceBotId, permissionRevision: dirBot.permissionRevision,
+              policyEpoch: dirBot.policyEpoch, skills: [], tools: [], locations: [], baseGrantIds: [],
+            });
+          }
+        } else if (!targetAccess) {
           accessStore.seedBotAccess({
             botId,
             tenantId: actor.tenantId,
@@ -1011,131 +1030,23 @@ export function createWb30Runtime(options?: Wb30RuntimeOptions): Wb30Runtime {
       return;
     }
 
-    // Sync Wave A4 structure-only bot copy with STRICT 0 copied grants / 0 copied memories.
-    if (
-      slice === 'directory' &&
-      method === 'POST' &&
-      pattern === `${WB30_ROUTE_PREFIX}/bots/:id/copy`
-    ) {
-      const copied = result.data as { bot?: { botId: string } };
-      const targetBotId = copied?.bot?.botId;
-      const sourceBotId = matched.params.id;
-      if (!targetBotId || !sourceBotId) return;
+    // Read the authoritative partition inside the queue. A delayed or replayed
+    // response may carry a revision older than another writer's successful PATCH.
+    const isAccess = slice === 'access' && method === 'PATCH';
+    if (isAccess || (slice === 'knowledge' && method !== 'GET')) {
+      const botId = matched.params.id;
+      if (!botId) return;
       await reentrantTransactionRunner.runInTransaction(async () => {
-        const dirBot = await directoryStore.getBot(actor.tenantId, targetBotId);
+        const dirBot = await directoryStore.getBot(actor.tenantId, botId);
         if (!dirBot) return;
-        if (!(await roleStore.getRole(actor.tenantId, targetBotId))) {
-          roleStore.seedRole({
-            botId: targetBotId,
-            tenantId: actor.tenantId,
-            ownerActorId: dirBot.ownerActorId,
-            space: dirBot.space,
-            allowedSpaces: dirBot.allowedSpaces,
-            botVersion: dirBot.botVersion,
-            botRevision: dirBot.botRevision,
-            name: dirBot.name,
-            description: dirBot.responsibility,
-            instruction: dirBot.systemPrompt || `你是 ${dirBot.name}。`,
-            roleLabel: dirBot.responsibility || dirBot.name,
-            policyEpoch: dirBot.policyEpoch,
-            createdByActorId: dirBot.createdByActorId,
-            createdAt: dirBot.createdAt,
-            updatedAt: dirBot.updatedAt,
-          });
-        }
-        if (await accessStore.getBotAccess(actor.tenantId, sourceBotId)) {
-          await access.copyBotAccessStructureOnly(actor, {
-            sourceBotId,
-            targetBotId,
-            targetOwnerActorId: dirBot.ownerActorId,
-          });
-        }
-        if (!(await modelStore.getBotModel(actor.tenantId, targetBotId))) {
-          const defaultConn = await resolveDefaultBotConnection(
-            actor.tenantId,
-            dirBot.space,
-            dirBot.defaultModelId,
-          );
-          modelStore.seedBotModel({
-            botId: targetBotId,
-            tenantId: actor.tenantId,
-            ownerActorId: dirBot.ownerActorId,
-            space: dirBot.space,
-            allowedSpaces: dirBot.allowedSpaces,
-            modelVersion: 1,
-            modelRevision: dirBot.modelRevision,
-            policyEpoch: dirBot.policyEpoch,
-            defaultModelId: defaultConn
-              ? defaultConn.supportedModelIds.includes(dirBot.defaultModelId)
-                ? dirBot.defaultModelId
-                : (defaultConn.supportedModelIds[0] ?? 'offline-stub-default')
-              : dirBot.defaultModelId || 'offline-stub-default',
-            connectionId: defaultConn?.connectionId ?? UNASSIGNED_BOT_CONNECTION_ID,
-            budgetCents: 5_000,
-            currency: defaultConn?.supportedCurrencies[0] ?? 'CNY',
-            billingOwner:
-              defaultConn?.allowedBillingOwners[0] ??
-              (dirBot.space.kind === 'personal' ? 'owner_personal' : 'team_project'),
-            unavailablePolicyId: 'ask',
-            createdAt: dirBot.createdAt,
-            updatedAt: dirBot.updatedAt,
-          });
-        }
-        if (!(await knowledgeStore.getBot(actor.tenantId, targetBotId))) {
-          knowledgeStore.seedBot({
-            tenantId: actor.tenantId,
-            botId: targetBotId,
-            ownerActorId: dirBot.ownerActorId,
-            allowedSpaces: dirBot.allowedSpaces,
-            knowledgeVersion: 1,
-            knowledgeRevision: dirBot.knowledgeRevision,
-            policyEpoch: dirBot.policyEpoch,
-            updatedAt: dirBot.updatedAt,
-          });
+        const field = isAccess ? 'permissionRevision' : 'knowledgeRevision';
+        const revision = isAccess
+          ? (await accessStore.getBotAccess(actor.tenantId, botId))?.permissionRevision
+          : (await knowledgeStore.getBot(actor.tenantId, botId))?.knowledgeRevision;
+        if (revision && dirBot[field] !== revision) {
+          await directoryStore.saveBot({ ...dirBot, [field]: revision, updatedAt: host.clock.nowIso() });
         }
       });
-      return;
-    }
-
-    // Partitioned directory overview sync for B2 permissionRevision
-    if (
-      slice === 'access' &&
-      method === 'PATCH' &&
-      pattern === `${WB30_ROUTE_PREFIX}/bots/:id/access`
-    ) {
-      const patched = result.data as { botId?: string; permissionRevision?: string };
-      if (patched?.botId && patched?.permissionRevision) {
-        await reentrantTransactionRunner.runInTransaction(async () => {
-          const dirBot = await directoryStore.getBot(actor.tenantId, patched.botId!);
-          if (!dirBot) return;
-          await directoryStore.saveBot(
-            Object.freeze({
-              ...dirBot,
-              permissionRevision: patched.permissionRevision!,
-              updatedAt: host.clock.nowIso(),
-            }),
-          );
-        });
-      }
-      return;
-    }
-
-    // Partitioned directory overview sync for B4 knowledgeRevision
-    if (slice === 'knowledge' && method !== 'GET') {
-      const updated = result.data as { botId?: string; knowledgeRevision?: string };
-      if (updated?.botId && updated?.knowledgeRevision) {
-        await reentrantTransactionRunner.runInTransaction(async () => {
-          const dirBot = await directoryStore.getBot(actor.tenantId, updated.botId!);
-          if (!dirBot) return;
-          await directoryStore.saveBot(
-            Object.freeze({
-              ...dirBot,
-              knowledgeRevision: updated.knowledgeRevision!,
-              updatedAt: host.clock.nowIso(),
-            }),
-          );
-        });
-      }
     }
   }
 
@@ -1181,10 +1092,6 @@ export function createWb30Runtime(options?: Wb30RuntimeOptions): Wb30Runtime {
     });
 
     await syncPostDispatchPartitions(matched, request.actor, result);
-
-    if (stateFile && upper !== 'GET') {
-      flushSnapshot();
-    }
 
     return result;
   }
