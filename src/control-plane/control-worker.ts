@@ -1,7 +1,6 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
-import { lstatSync, unlinkSync } from 'node:fs';
 import http from 'node:http';
-import { connect, type AddressInfo } from 'node:net';
+import type { AddressInfo } from 'node:net';
 import { monitorEventLoopDelay } from 'node:perf_hooks';
 import {
   isMainThread,
@@ -35,6 +34,7 @@ import {
   writeHeartbeatSync,
   type ControlEpochMemoryView,
 } from './epoch-memory';
+import { listenOnUnixSocket } from './unix-socket';
 
 export const CONTROL_HEALTH_PATH = '/control/v1/health' as const;
 export const CONTROL_SESSION_LOGOUT_PATH = '/control/v1/sessions/logout' as const;
@@ -44,48 +44,6 @@ export const CONTROL_VERIFIED_TENANT_HEADER = 'x-opcorbit-verified-tenant-id' as
 export const CONTROL_VERIFIED_ACTOR_HEADER = 'x-opcorbit-verified-actor-id' as const;
 export const CONTROL_VERIFIED_ROLE_HEADER = 'x-opcorbit-verified-role' as const;
 const MAX_BODY_BYTES = 64 * 1024;
-const UNIX_SOCKET_PROBE_TIMEOUT_MS = 100;
-
-async function reclaimStaleUnixSocket(socketPath: string): Promise<void> {
-  const original = lstatSync(socketPath, { bigint: true, throwIfNoEntry: false });
-  if (!original?.isSocket()) return;
-
-  const stale = await new Promise<boolean>((resolve) => {
-    const probe = connect({ path: socketPath });
-    const finish = (canReclaim: boolean) => {
-      probe.destroy();
-      resolve(canReclaim);
-    };
-    probe.once('connect', () => finish(false));
-    probe.once('error', (err: NodeJS.ErrnoException) => {
-      finish(err.code === 'ECONNREFUSED' || err.code === 'ENOENT');
-    });
-    probe.setTimeout(UNIX_SOCKET_PROBE_TIMEOUT_MS, () => finish(false));
-  });
-
-  if (stale) {
-    // Recheck the directory entry in case another process replaced it during the probe.
-    const current = lstatSync(socketPath, { bigint: true, throwIfNoEntry: false });
-    if (!current) return;
-    if (
-      current.isSocket() &&
-      current.dev === original.dev &&
-      current.ino === original.ino &&
-      current.ctimeNs === original.ctimeNs
-    ) {
-      try {
-        unlinkSync(socketPath);
-      } catch (err) {
-        if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
-      }
-      return;
-    }
-  }
-
-  throw Object.assign(new Error(`listen EADDRINUSE: Unix socket ${socketPath}`), {
-    code: 'EADDRINUSE',
-  });
-}
 
 function verifyControlAuthToken(
   req: http.IncomingMessage,
@@ -146,6 +104,7 @@ export type ControlWorkerParentMessage =
   | {
       type: 'fatal';
       message: string;
+      code?: string;
     };
 
 export interface ActivePgCommitRegistration {
@@ -286,6 +245,9 @@ export async function startControlWorkerRuntime(
   const partitionEpochWatermark = new Map<string, number>();
   const memoryEntries: AppendOnlyMemoryEpochEntry[] = [];
   const memoryCommands = new Map<string, AppendOnlyMemoryEpochEntry>();
+  // An append-only epoch proves persistence only. A fresh worker has no proof
+  // of delivery, so the first retry after restart must run both fences again.
+  const completedFences = new Set<string>();
   const partitionCancellation = new Map<string, Promise<void>>();
   const pendingRevocations = new Map<string, {
     partitionKey: string;
@@ -298,7 +260,7 @@ export async function startControlWorkerRuntime(
 
   const getOrCreateCancelPool = (
     cfg: ActivePgCommitRegistration['cancelPoolConfig'],
-  ): Pool | null => {
+  ): Pool => {
     const key = JSON.stringify({
       connectionString: cfg.connectionString ?? null,
       host: cfg.host ?? null,
@@ -335,10 +297,9 @@ export async function startControlWorkerRuntime(
     commit: ActivePgCommitRegistration,
   ): Promise<void> => {
     const cancelPool = getOrCreateCancelPool(commit.cancelPoolConfig);
-    if (!cancelPool) return;
     // Retry briefly (up to 3 attempts, 3ms apart) in case COMMIT is in sub-ms socket transit to PG
     for (let attempt = 0; attempt < 3; attempt += 1) {
-      if (!activePgCommits.has(commit.commitId)) return;
+      if (activePgCommits.get(commit.commitId) !== commit) return;
       try {
         const res = await cancelPool.query<{ cancelled?: boolean }>(
           `SELECT pg_cancel_backend(pid) AS cancelled
@@ -352,11 +313,16 @@ export async function startControlWorkerRuntime(
           return;
         }
       } catch {
-        return;
+        // Never expose connection details or classify a cancel-pool timeout
+        // as an epoch INSERT timeout (which would bump the epoch again).
+        throw new Error('Control plane COMMIT cancellation failed');
       }
       if (attempt < 2 && activePgCommits.has(commit.commitId)) {
         await new Promise((resolve) => setTimeout(resolve, 3));
       }
+    }
+    if (activePgCommits.get(commit.commitId) === commit) {
+      throw new Error('Control plane COMMIT cancellation unconfirmed');
     }
   };
 
@@ -381,10 +347,17 @@ export async function startControlWorkerRuntime(
       }
     }
     if (matching.length === 0) return;
-    await Promise.race([
-      Promise.allSettled(matching.map((c) => cancelSingleActiveCommit(c))),
-      new Promise<void>((resolve) => setTimeout(resolve, 350)),
-    ]);
+    let timeout: NodeJS.Timeout | undefined;
+    try {
+      await Promise.race([
+        Promise.all(matching.map(cancelSingleActiveCommit)),
+        new Promise<never>((_, reject) => {
+          timeout = setTimeout(() => reject(new Error('Control plane COMMIT cancellation timed out')), 350);
+        }),
+      ]);
+    } finally {
+      clearTimeout(timeout);
+    }
   };
 
   let controlPool: Pool | null = null;
@@ -593,7 +566,12 @@ export async function startControlWorkerRuntime(
         return;
       }
       revokedSessionIds.add(sessionId);
-      await cancelMatchingActiveCommits({ sessionId });
+      try {
+        await cancelMatchingActiveCommits({ sessionId });
+      } catch {
+        sendJson(res, 503, { ok: false, code: 'CONTROL_CANCELLATION_FAILED' });
+        return;
+      }
       sendJson(res, 200, {
         ok: true,
         revokedSessionId: sessionId,
@@ -699,8 +677,8 @@ export async function startControlWorkerRuntime(
           : raisePartitionEpochAtomic(view, partitionKey, epoch);
         const t1EpochPublishedAtNs = process.hrtime.bigint();
 
-        if (shouldPublish) {
-          publishedEpochs.set(partitionKey, epoch);
+        if (shouldPublish) publishedEpochs.set(partitionKey, epoch);
+        if (!completedFences.has(revokeReq.commandId)) {
           const frame = ExecutorControlFrameSchema.parse({
             ipcVersion: EXECUTOR_IPC_VERSION,
             frameType: 'control.revoke_now',
@@ -709,7 +687,7 @@ export async function startControlWorkerRuntime(
             controlEpoch: bucketEpoch,
             sentAtNs: t1EpochPublishedAtNs.toString(),
           });
-          config.controlPort.postMessage({
+          const posted: unknown = config.controlPort.postMessage({
             frame,
             commandId: revokeReq.commandId,
             tenantId: revokeReq.tenantId,
@@ -719,6 +697,8 @@ export async function startControlWorkerRuntime(
             t0AcceptedAtNs: t0AcceptedAtNs.toString(),
             t1EpochPublishedAtNs: t1EpochPublishedAtNs.toString(),
           } satisfies ControlRevocationSignal);
+          // Node 24 silently drops posts on a closed port (no exception).
+          if (posted !== true) throw new Error('Control plane broadcast failed');
 
           // Complete the cancellation fence before acknowledging any concurrent retry.
           const previous = partitionCancellation.get(partitionKey);
@@ -729,6 +709,8 @@ export async function startControlWorkerRuntime(
               opportunityId: revokeReq.opportunityId,
             }),
           ]).then(() => {
+            completedFences.add(revokeReq.commandId);
+          }).finally(() => {
             if (partitionCancellation.get(partitionKey) === cancellation) {
               partitionCancellation.delete(partitionKey);
             }
@@ -808,15 +790,19 @@ export async function startControlWorkerRuntime(
   const listenOptions = config.socketPath
     ? { path: config.socketPath }
     : { host: config.bindHost ?? '127.0.0.1', port: config.bindPort ?? 0 };
-  try {
-    if (config.socketPath) await reclaimStaleUnixSocket(config.socketPath);
-    await new Promise<void>((resolve, reject) => {
-      server.once('error', reject);
-      server.listen(listenOptions, () => {
-        server.off('error', reject);
-        resolve();
-      });
+  const listen = () => new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(listenOptions, () => {
+      server.off('error', reject);
+      resolve();
     });
+  });
+  try {
+    if (config.socketPath && !config.socketPath.startsWith('\0') && process.platform !== 'win32') {
+      await listenOnUnixSocket(config.socketPath, listen);
+    } else {
+      await listen();
+    }
   } catch (err) {
     await controlPool?.end();
     throw err;
@@ -947,6 +933,7 @@ if (
       const fatalMsg: ControlWorkerParentMessage = {
         type: 'fatal',
         message: err instanceof Error ? err.message : String(err),
+        code: (err as NodeJS.ErrnoException)?.code,
       };
       parentPort?.postMessage(fatalMsg);
       process.exit(1);

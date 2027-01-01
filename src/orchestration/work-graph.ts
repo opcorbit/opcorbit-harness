@@ -350,7 +350,7 @@ function getNodeOrThrow(graph: WorkGraph, nodeId: string): WorkNode {
   return node;
 }
 
-function isPendingNode(node: WorkNode): boolean {
+export function isPendingNode(node: WorkNode): boolean {
   return node.status === 'not_dispatched' || node.status === 'queued' || node.status === 'waiting_dependency';
 }
 

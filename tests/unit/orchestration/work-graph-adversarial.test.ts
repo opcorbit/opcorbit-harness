@@ -77,6 +77,24 @@ describe('S1 work graph adversarial transitions', () => {
       .toThrow(expect.objectContaining({ code: 'GRAPH_INVALID_TRANSITION' }));
   });
 
+  it('invalidates waiting dependents on cancellation and preserves completed and failed history', () => {
+    const initial = graph([node('done'), node('branch', ['done']), node('child', ['branch']), node('join', ['child'])]);
+    const done = completeWorkNode(dispatchWorkNode(initial, 'done', 'exec_done', now), 'done', {
+      sanitizedSummary: 'delivered',
+    }, now);
+    const failed = failWorkNode(dispatchWorkNode(done, 'branch', 'exec_branch', now), 'branch', 'provider_error', now);
+    expect(failed.graph.nodes.map(({ status }) => status)).toEqual([
+      'completed', 'failed', 'waiting_dependency', 'waiting_dependency',
+    ]);
+    const cancelled = cancelWorkPreservingHistory(createCollabS1Session(failed), {
+      actorId: 'actor_owner', reason: 'stop', now,
+    });
+    expect(cancelled.managed.graph.nodes.slice(2).map(({ status }) => status)).toEqual(['invalidated', 'invalidated']);
+    expect(cancelled.managed.graph.nodes.slice(0, 2)).toEqual(failed.graph.nodes.slice(0, 2));
+    expect(cancelled.managed.nodeMeta).toEqual(failed.nodeMeta);
+    expect(cancelled.timeline.map(({ kind }) => kind)).toEqual(['work_cancelled']);
+  });
+
   it('preserves the original cancellation and its history on repeated requests', () => {
     const session = createCollabS1Session(graph([node('queued')]));
     const cancelled = cancelWorkPreservingHistory(session, { actorId: 'actor_first', reason: 'stop', now });

@@ -3,6 +3,7 @@ import { once } from 'node:events';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { MessageChannel, receiveMessageOnPort } from 'node:worker_threads';
 import { Pool } from 'pg';
 import { describe, expect, it } from 'vitest';
 import {
@@ -22,6 +23,7 @@ import {
   sendControlRevokeRequest,
   setControlHealthSync,
   startControlPlane,
+  startControlWorkerRuntime,
   writeHeartbeatSync,
 } from '@/control-plane';
 
@@ -70,6 +72,56 @@ describe('control-plane epoch memory', () => {
 });
 
 describe('control-plane worker lifecycle', () => {
+  it('retries unfinished broadcast and commit cancellation without a second epoch bump', async () => {
+    const view = createControlEpochMemory();
+    const disconnected = new MessageChannel();
+    const channel = new MessageChannel();
+    const config = {
+      sharedBuffer: view.buffer, bucketCount: view.bucketCount,
+      controlAuthToken: randomUUID(), controlPort: disconnected.port2,
+    };
+    const runtime = await startControlWorkerRuntime(config);
+    const request = {
+      commandId: 'command_fence_retry', tenantId: 'tenant_epoch', opportunityId: 'opp_a',
+      partitionKey: partition, actorId: 'actor_epoch', reason: 'user_stop_or_plan_only',
+      tightenOnly: true, requestedAt: new Date(now).toISOString(),
+    } as const;
+    const send = () => sendControlRevokeRequest({ ...runtime, controlAuthToken: config.controlAuthToken }, request);
+    const signal = { commandId: request.commandId, frame: { frameType: 'control.revoke_now', controlEpoch: 1 } };
+    try {
+      disconnected.port2.close();
+      await expect(send()).rejects.toThrow('status=503');
+      expect(readExactPartitionBucketSync(view, partition)).toBe(1);
+      const globalEpoch = readGlobalEpochSync(view);
+
+      config.controlPort = channel.port2;
+      const unreachable = {
+        commitId: 'unreachable', writerPid: 1, tenantId: request.tenantId, opportunityId: request.opportunityId,
+        cancelPoolConfig: { host: join(tmpdir(), randomUUID()) },
+      };
+      runtime.registerActivePgCommit(unreachable);
+      // A real connection to a missing PG socket must fail closed on every attempt.
+      for (let attempt = 0; attempt < 2; attempt++) {
+        await expect(send()).rejects.toThrow('status=503');
+        expect(receiveMessageOnPort(channel.port1)?.message).toMatchObject(signal);
+      }
+      runtime.unregisterActivePgCommit('unreachable');
+      await expect(send()).resolves.toMatchObject({ newControlEpoch: 1 });
+      expect(receiveMessageOnPort(channel.port1)?.message).toMatchObject(signal);
+      // A completed command must not re-cancel work registered afterwards.
+      runtime.registerActivePgCommit({ ...unreachable, commitId: 'later' });
+      await expect(send()).resolves.toMatchObject({ newControlEpoch: 1 });
+      expect(receiveMessageOnPort(channel.port1)).toBeUndefined();
+      expect(readExactPartitionBucketSync(view, partition)).toBe(1);
+      expect(readGlobalEpochSync(view)).toBe(globalEpoch);
+    } finally {
+      await runtime.shutdown();
+      disconnected.port1.close();
+      channel.port1.close();
+      channel.port2.close();
+    }
+  });
+
   it('acknowledges duplicate and late retries without advancing the epoch again', async () => {
     const handle = await startControlPlane({ registerAsActive: false });
     const revoke = {
@@ -107,7 +159,7 @@ describe('control-plane worker lifecycle', () => {
     }
   });
 
-  it.skipIf(!process.env.CONTROL_DATABASE_URL_TEST)('acknowledges a persisted command after restart without republishing it', async () => {
+  it.skipIf(!process.env.CONTROL_DATABASE_URL_TEST)('replays the fence after restart without republishing the persisted epoch', async () => {
     const controlDatabaseUrl = process.env.CONTROL_DATABASE_URL_TEST!;
     const db = new Pool({ connectionString: process.env.DATABASE_URL_TEST ?? controlDatabaseUrl });
     const suffix = randomUUID().slice(0, 12);
@@ -131,14 +183,83 @@ describe('control-plane worker lifecycle', () => {
       handle = await startControlPlane({ controlDatabaseUrl, registerAsActive: false });
       const restoredEpoch = readExactPartitionBucketSync(handle.view, partitionKey);
       expect(restoredEpoch).toBeGreaterThanOrEqual(1);
+      const restoredGlobal = handle.getGlobalEpoch();
+      const signal = once(handle.controlPort, 'message', { signal: AbortSignal.timeout(2_000) });
       const replay = await sendControlRevokeRequest(handle, payload);
       expect(replay.newControlEpoch).toBe(restoredEpoch);
+      expect(handle.getGlobalEpoch()).toBe(restoredGlobal);
+      expect((await signal)[0]).toMatchObject({
+        commandId: payload.commandId, frame: { frameType: 'control.revoke_now', controlEpoch: restoredEpoch },
+      });
       const rows = await db.query('SELECT epoch_value::text FROM control_epochs WHERE partition_key = $1', [partitionKey]);
       expect(rows.rows).toEqual([{ epoch_value: '1' }]);
       const next = await sendControlRevokeRequest(handle, { ...payload, commandId: `${payload.commandId}_next` });
       expect(next.newControlEpoch).toBe(restoredEpoch + 1);
     } finally {
       await handle?.stop();
+      await db.end();
+    }
+  });
+
+  it.skipIf(!process.env.CONTROL_DATABASE_URL_TEST)('cancels a live blocked PG COMMIT on retry after a lost control port', async () => {
+    const connectionString = process.env.DATABASE_URL_TEST ?? process.env.CONTROL_DATABASE_URL_TEST!;
+    const db = new Pool({ connectionString });
+    const view = createControlEpochMemory();
+    const lost = new MessageChannel();
+    const channel = new MessageChannel();
+    const config = {
+      sharedBuffer: view.buffer, bucketCount: view.bucketCount,
+      controlAuthToken: randomUUID(), controlPort: lost.port2,
+    };
+    const runtime = await startControlWorkerRuntime(config);
+    const writer = await db.connect();
+    const blocker = await db.connect();
+    try {
+      const pid = (await writer.query<{ pid: number }>('SELECT pg_backend_pid() AS pid')).rows[0]!.pid;
+      await blocker.query('SELECT pg_advisory_lock($1)', [pid]);
+      // A deferred trigger on a session-local table holds COMMIT until cancelled.
+      await writer.query(`
+        CREATE TEMP TABLE fence_probe (id int);
+        CREATE FUNCTION pg_temp.block_commit() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN PERFORM pg_advisory_xact_lock(pg_backend_pid()); RETURN NEW; END $$;
+        CREATE CONSTRAINT TRIGGER fence_block AFTER INSERT ON fence_probe
+          DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION pg_temp.block_commit();
+      `);
+      await writer.query('BEGIN');
+      await writer.query('INSERT INTO fence_probe VALUES (1)');
+      const commit = writer.query('COMMIT').then(() => 'committed', (err: { code: string }) => err.code);
+      const isBlocked = async () => (await blocker.query(
+        'SELECT pg_backend_pid() = ANY(pg_blocking_pids($1)) AS blocked', [pid],
+      )).rows[0].blocked;
+      await expect.poll(isBlocked).toBe(true);
+      runtime.registerActivePgCommit({
+        commitId: 'blocked', tenantId: 'tenant_epoch', opportunityId: 'opp_a',
+        writerPid: pid, cancelPoolConfig: { connectionString },
+      });
+      const send = () => sendControlRevokeRequest({ ...runtime, controlAuthToken: config.controlAuthToken }, {
+        commandId: 'command_live_retry', tenantId: 'tenant_epoch', opportunityId: 'opp_a',
+        partitionKey: partition, actorId: 'actor_epoch', reason: 'user_stop_or_plan_only',
+        tightenOnly: true, requestedAt: new Date(now).toISOString(),
+      });
+      lost.port2.close();
+      await expect(send()).rejects.toThrow('status=503');
+      expect(readExactPartitionBucketSync(view, partition)).toBe(1);
+      expect(await isBlocked()).toBe(true);
+      config.controlPort = channel.port2;
+      await expect(send()).resolves.toMatchObject({ newControlEpoch: 1 });
+      expect(receiveMessageOnPort(channel.port1)?.message.frame).toMatchObject({
+        frameType: 'control.revoke_now', controlEpoch: 1,
+      });
+      await expect.poll(isBlocked).toBe(false);
+      await expect(commit).resolves.toBe('57014');
+      expect((await writer.query('SELECT * FROM fence_probe')).rows).toEqual([]);
+    } finally {
+      blocker.release(true);
+      writer.release(true);
+      await runtime.shutdown();
+      lost.port1.close();
+      channel.port1.close();
+      channel.port2.close();
       await db.end();
     }
   });

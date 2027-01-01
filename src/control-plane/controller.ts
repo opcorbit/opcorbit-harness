@@ -159,7 +159,9 @@ export async function startControlPlane(
         resolve(msg);
       } else if (msg.type === 'fatal') {
         cleanup();
-        reject(new Error(`Control plane worker failed to start: ${msg.message}`));
+        reject(Object.assign(new Error(`Control plane worker failed to start: ${msg.message}`), {
+          code: msg.code,
+        }));
       }
     };
     const onError = (err: Error) => {

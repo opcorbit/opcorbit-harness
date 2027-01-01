@@ -22,6 +22,7 @@ import {
   dispatchWorkNode,
   getActiveExecutionNodes,
   getTransitiveDependentIds,
+  isPendingNode,
   isWorkNodeSchedulable,
   retryFailedBranches,
   tightenWorkGraphToPlanOnly,
@@ -396,7 +397,7 @@ export function cancelWorkPreservingHistory(
 
   // Cancel unstarted/queued nodes, but keep already-completed or in-flight results truthful
   for (const node of next.managed.graph.nodes) {
-    if (node.status === 'queued' || node.status === 'not_dispatched') {
+    if (isPendingNode(node)) {
       node.status = 'invalidated';
     }
   }
