@@ -118,3 +118,10 @@ export {
   type StallReaperOptions,
   type TerminationReason,
 } from './process-group-supervisor.ts';
+
+export { AccountPool } from './account-pool/pool.ts';
+export {
+  AccountPoolError, type AccountLease, type AccountPoolCode, type AccountRoute,
+  type AccountScope, type PoolAccount, type PoolTarget, type PoolTrigger,
+  type PoolTurn, type TurnBoundary, type TurnPin,
+} from './account-pool/types.ts';
