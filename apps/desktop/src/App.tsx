@@ -18,8 +18,8 @@ import {
   Zap,
 } from 'lucide-react';
 import type { CommandPaletteActionItem } from '@opcorbit/plane1-cockpit-ui';
-import { HttpCockpitAdapter } from '@opcorbit/plane1-cockpit-runtime/adapter';
-import { DesktopWorkbenchHost } from './wb30/DesktopWorkbenchHost';
+import { Plane1ThinHostApp } from '@opcorbit/plane1-cockpit-runtime/host';
+import { DesktopAdapter, DesktopWorkbenchHost } from './wb30/DesktopWorkbenchHost';
 import type {
   Plane1HostBootstrapConfig,
   Plane1HumanConfirmContext,
@@ -239,7 +239,7 @@ export function DesktopRuntimeHygienePopover({
       className="tile"
       role="dialog"
       aria-label="桌面运行时体检与缓存卫生面板"
-      data-testid="desktop-hygiene-popover"
+      data-testid="desktop-hygiene-popover" data-desktop-blocking-overlay="true"
       style={{
         position: 'absolute',
         top: 46,
@@ -836,9 +836,13 @@ export function App() {
     setPendingMode(null);
   }, []);
 
+  const toggleGovernance = useCallback((open: boolean) => {
+    if (!open && !switchingChannelRef.current) setPendingMode(null);
+    setGovernanceOpen(open);
+  }, []);
   useEffect(() => {
-    if (!embedded || activeDrawer !== 'none' || reloginModalOpen || hygienePopoverOpen) setGovernanceOpen(false);
-  }, [embedded, activeDrawer, reloginModalOpen, hygienePopoverOpen]);
+    if (governanceOpen && (!embedded || activeDrawer !== 'none' || reloginModalOpen || hygienePopoverOpen)) toggleGovernance(false);
+  }, [governanceOpen, embedded, activeDrawer, reloginModalOpen, hygienePopoverOpen, toggleGovernance]);
 
   // Reactive OS dark mode synchronization (Item 102 C6)
   useEffect(() => {
@@ -2113,22 +2117,24 @@ export function App() {
 
   const client = useMemo(() => {
     if (!bootstrapConfig) return null;
-    // checkAccess validates health but only exposes the access role. Read the
-    // workspace capability from the same response, scoped to this adapter.
-    let workspaceEnabled = false;
     let probe = 0;
-    const adapter = new HttpCockpitAdapter({
-      baseUrl: bootstrapConfig.apiBaseUrl,
-      // C3 zero-credential guarantee: WebView JS holds ZERO session_token; Rust IPC injects credentials.
-      sessionToken: '',
+    const adapter: DesktopAdapter = new DesktopAdapter({
+      baseUrl: bootstrapConfig.apiBaseUrl, sessionToken: '', // Credentials remain in the Rust IPC gateway.
       fetchImpl: async (input, init) => {
-        if (typeof input !== 'string' || input.split('?')[0] !== bootstrapConfig.apiBaseUrl + '/api/plane1/health') {
-          return plane1FetchImpl(input, init);
-        }
-        const current = ++probe;
+        const path = typeof input === 'string' ? input.split('?')[0]?.slice(bootstrapConfig.apiBaseUrl.length) : '';
+        const current = path === '/api/plane1/health' ? ++probe : 0;
         const response = await plane1FetchImpl(input, init);
-        const health = await response.clone().json().catch(() => null);
-        if (current === probe) workspaceEnabled = response.ok && health?.wb30Enabled === true;
+        if (current && response.ok) {
+          const health = await response.clone().json().catch(() => null);
+          if (current === probe) adapter.enabled = health?.wb30Enabled === true;
+        }
+        if (!adapter.preview && response.status === 401) adapter.onSessionRevoked('本地会话失效');
+        else if (!response.ok && path?.includes('/ip01/wb30/')) {
+          const failure = await response.clone().json().catch(() => null);
+          const code = failure?.code ?? failure?.error?.code;
+          if (code === 'ACTOR_REVOKED' || code === 'ACCESS_LOST' || (adapter.preview && response.status === 403))
+            adapter.onSessionRevoked('查看权限已失效。');
+        }
         return response;
       },
       requestHumanConfirmToken,
@@ -2138,7 +2144,7 @@ export function App() {
       browserSessionId: bootstrapConfig.initialBrowserSessionId,
       defaultBrowserTargetUrl: bootstrapConfig.initialBrowserTargetUrl,
     });
-    return { adapter, supportsWorkspace: () => workspaceEnabled };
+    return { adapter, PreviewHost: Plane1ThinHostApp };
   }, [bootstrapConfig, plane1FetchImpl, requestHumanConfirmToken]);
 
   const extraPaletteCommands = useMemo<CommandPaletteActionItem[]>(
@@ -2165,17 +2171,8 @@ export function App() {
     [openReloginModal],
   );
 
-  const cycleTheme = () => {
-    setThemePreference((prev) => cycleThemePreference(prev, resolvedTheme));
-  };
-
-  const ThemeIcon =
-    themePreference === 'system'
-      ? Monitor
-      : resolvedTheme === 'dark'
-        ? Moon
-        : Sun;
-
+  const cycleTheme = () => setThemePreference(prev => cycleThemePreference(prev, resolvedTheme));
+  const ThemeIcon = themePreference === 'system' ? Monitor : resolvedTheme === 'dark' ? Moon : Sun;
   const modeControls = (
     <InternalSelfUseBanner
       executionMode={executionMode}
@@ -2183,17 +2180,8 @@ export function App() {
       switching={switchingChannel}
       disabled={loginPending || revokePending || Boolean(channelSplitLockReason)}
       onRequestModeChange={(next) => {
-        if (
-          loginPendingRef.current ||
-          switchingChannelRef.current ||
-          revokePendingRef.current ||
-          channelSplitLockRef.current !== null
-        ) {
-          return;
-        }
-        if (next !== executionMode) {
-          setPendingMode(next);
-        }
+        if (loginPendingRef.current || switchingChannelRef.current || revokePendingRef.current || channelSplitLockRef.current !== null) return;
+        setPendingMode(next === executionMode ? null : next);
       }}
       onConfirmModeChange={() => void handleConfirmExecutionMode()}
       onCancelModeChange={() => setPendingMode(null)}
@@ -2201,6 +2189,9 @@ export function App() {
   );
 
   function renderGovernanceControls() {
+    const canSignOut = embedded || sessionState.status === 'AUTHENTICATED';
+    const runtimeReady = plane1Session && !cockpitHydrationError;
+    const ConnectionIcon = runtimeReady ? Wifi : WifiOff;
     return (
       <>
         <div className="h wrap" style={{ gap: 8 }}>
@@ -2209,14 +2200,10 @@ export function App() {
               OpcOrbit Desktop · Plane 1
             </span>
             <span
-              className={`chip ${plane1Session && !cockpitHydrationError ? 'tone-good' : 'tone-warn'}`}
+              className={`chip ${runtimeReady ? 'tone-good' : 'tone-warn'}`}
               data-testid="desktop-runtime-status-chip"
             >
-              {plane1Session && !cockpitHydrationError ? (
-                <Wifi size={12} aria-hidden="true" />
-              ) : (
-                <WifiOff size={12} aria-hidden="true" />
-              )}
+              <ConnectionIcon size={12} aria-hidden="true" />
               <span>
                 {plane1Session
                   ? `本地运行时 ${plane1Session.api_base_url ?? 'IPC 零凭据网关'}`
@@ -2317,28 +2304,12 @@ export function App() {
             <KeyRound size={12} aria-hidden="true" />
           </button>}
 
-          {embedded || sessionState.status === 'AUTHENTICATED' ? (
-            <button
-              type="button"
-              className="btn"
-              disabled={switchingChannel}
-              onClick={() => void handleDesktopSignOut()}
-              data-testid="desktop-signout-btn"
-            >
-              <LogOut size={13} aria-hidden="true" />
-              <span>登出</span>
-            </button>
-          ) : (
-            <button
-              type="button"
-              className="btn"
-              disabled={switchingChannel}
-              onClick={openReloginModal}
-              data-testid="strip-relogin-trigger"
-            >
-              <span>重新认证</span>
-            </button>
-          )}
+          <button type="button" className="btn" disabled={switchingChannel}
+            onClick={canSignOut ? () => void handleDesktopSignOut() : openReloginModal}
+            data-testid={canSignOut ? 'desktop-signout-btn' : 'strip-relogin-trigger'}>
+            {canSignOut && <LogOut size={13} aria-hidden="true" />}
+            <span>{canSignOut ? '登出' : '重新认证'}</span>
+          </button>
 
           <button
             type="button"
@@ -2378,7 +2349,7 @@ export function App() {
   return (
     <div
       className="desktop-app-frame"
-      data-testid="desktop-app-frame"
+      data-testid="desktop-app-frame" inert={embedded && governanceOpen}
       data-theme-resolved={resolvedTheme}
     >
       {!embedded && (
@@ -2391,7 +2362,7 @@ export function App() {
         data-testid="desktop-workspace-area"
       >
         {isTauriAuthenticated && isRuntimeSessionAuthenticated && (
-          <SpeechDictationBridge key={sessionViewGenerationRef.current} isAuthenticated={isTauriAuthenticated}
+          <SpeechDictationBridge key={sessionViewGenerationRef.current} isAuthenticated={embedded}
             sessionViewGenerationRef={sessionViewGenerationRef} />
         )}
 
@@ -2428,7 +2399,6 @@ export function App() {
       <div className="orbit-shell">
         <div
           className="stage-scroll desktop-cockpit-stage"
-          inert={embedded && governanceOpen}
           data-testid="desktop-stage-scroll"
         >
           {bootstrapConfig && plane1Session && client && plane1HostMountKey ? (
@@ -2441,7 +2411,7 @@ export function App() {
               onAccessLost={handleAccessLost}
               onMounted={setWorkbenchMounted}
               expanded={governanceOpen}
-              onToggle={setGovernanceOpen}
+              onToggle={toggleGovernance}
               switchingChannel={switchingChannel}
               governance={<>{modeControls}{renderGovernanceControls()}</>}
               composerBlockedReason={
