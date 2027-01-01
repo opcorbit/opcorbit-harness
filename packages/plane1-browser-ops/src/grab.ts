@@ -106,7 +106,7 @@ const CLOSED_SHADOW_SKIP_NODE_NAMES = new Set([
 const SRCDOC_SENSITIVE_HTML_PATTERN =
   /\b(?:type\s*=\s*['"]?password|autocomplete\s*=\s*['"]?(?:current-password|new-password|one-time-code|cc-[a-z-]+)|password|passwd|secret|token|apikey|api[_-]?key|otp|cvv|pin|ssn|cookie|bearer)\b/i;
 const CSS_ATTR_EXPR_PATTERN =
-  /(\[\s*)([a-zA-Z0-9_:-]+)(\s*(?:[*^$~|]?=)\s*)(?:"((?:\\.|[^"\\])*)"?|'((?:\\.|[^'\\])*)'?|([^"'\s\]]+))/g;
+  /(\[\s*)([a-zA-Z0-9_:-]+)(\s*(?:[*^$~|]?=)\s*)(?:"((?:\\.|[^"\\])*)"?|'((?:\\.|[^'\\])*)'?|((?:\\(?:[\da-fA-F]{1,6}(?:\r\n|[\t\n\f\r ])?|[\s\S])|[^"'\\\s\]])+))/g;
 const RELATIVE_URL_WITH_PARAMS_PATTERN = /^(?!\s)(?:[^\s?#]*)(?:[?#][^\s]*=[^\s]*)$/;
 
 interface RawRect {
@@ -143,6 +143,7 @@ interface RawSubtreeChild {
   kind: 'text' | 'element';
   text?: string;
   node?: RawSubtreeNode;
+  flexOrder?: number;
 }
 
 interface RawSubtreeNode {
@@ -229,6 +230,7 @@ interface RawGrabExtractionFound {
   targetPseudoContents: string[];
   ancestors: RawAncestorInfo[];
   attributes: Array<[string, string]>;
+  srcdocUrls: string[];
   hostChain: RawHostChainItem[];
   localCandidates: RawSelectorCandidate[];
   subtree: RawSubtreeNode;
@@ -298,7 +300,22 @@ export function redactSelectorForAudit(
       sq?: string,
       bare?: string,
     ) => {
-      if (!guard.isSensitiveAttributeName(attrName)) {
+      const value = dq ?? sq ?? bare ?? '';
+      const decoded = value.replace(
+        /\\(?:([\da-f]{1,6})(?:\r\n|[\t\n\f\r ])?|(\r\n|[\s\S]))/gi,
+        (_escape, hex: string | undefined, char: string | undefined) => {
+          if (!hex) return char === undefined || /^[\r\n\f]/.test(char) ? '' : char;
+          const point = parseInt(hex, 16);
+          return point === 0 || point > 0x10ffff || (point >= 0xd800 && point <= 0xdfff)
+            ? '\uFFFD'
+            : String.fromCodePoint(point);
+        },
+      );
+      if (
+        !guard.isSensitiveAttributeName(attrName) &&
+        guard.redactSensitiveText(decoded, knownSensitiveValues) === decoded &&
+        guard.redactSensitiveUrl(decoded) === decoded
+      ) {
         return match;
       }
       const prefixLen = open.length + attrName.length + op.length;
@@ -473,6 +490,7 @@ function redactAttributeValue(
   guard: BrowserActionGuard,
   knownSensitiveValues: readonly string[],
   maxTextLength: number,
+  srcdocUrls: readonly string[],
 ): { value: string; redacted: boolean } {
   const lowerName = attrName.trim().toLowerCase();
   if (
@@ -490,19 +508,17 @@ function redactAttributeValue(
   } else if (lowerName === 'style') {
     redactedFull = redactCssStyleUrls(rawVal, guard, knownSensitiveValues);
   } else if (lowerName === 'srcdoc') {
-    if (guard.isSensitiveAttributeName(rawVal) || SRCDOC_SENSITIVE_HTML_PATTERN.test(rawVal)) {
+    if (
+      guard.isSensitiveAttributeName(rawVal) ||
+      SRCDOC_SENSITIVE_HTML_PATTERN.test(rawVal) ||
+      srcdocUrls.some((url) =>
+        guard.redactSensitiveText(guard.redactSensitiveUrl(url), knownSensitiveValues) !== url,
+      )
+    ) {
       return { value: REDACTED_VALUE, redacted: true };
     }
-    const scrubbedAttrs = rawVal.replace(
-      /\b((?:href|src|action)\s*=\s*)(["'])([^"']+)\2/gi,
-      (_m, prefix: string, quote: string, u: string) =>
-        `${prefix}${quote}${guard.redactSensitiveUrl(u)}${quote}`,
-    );
-    const scrubbedText = guard.redactSensitiveText(scrubbedAttrs, knownSensitiveValues);
-    if (scrubbedText !== rawVal) {
-      return { value: REDACTED_VALUE, redacted: true };
-    }
-    redactedFull = scrubbedText;
+    redactedFull = guard.redactSensitiveText(rawVal, knownSensitiveValues);
+    if (redactedFull !== rawVal) return { value: REDACTED_VALUE, redacted: true };
   } else if (RELATIVE_URL_WITH_PARAMS_PATTERN.test(rawVal)) {
     redactedFull = guard.redactSensitiveText(guard.redactSensitiveUrl(rawVal), knownSensitiveValues);
   } else {
@@ -661,10 +677,13 @@ function collectSafeSubtreeTextAndMasks(
   const unmaskedTextChunks: string[] = [];
   const descriptorOnlyParts: string[] = [];
   const boundaryProbeParts: string[] = [];
+  const flexOrderedParts: string[] = [];
   const maskSelectors: string[] = [];
   const seenMasks = new Set<string>();
   let redacted = false;
   let hasUnmaskableSensitiveDescendant = false;
+  let hasReorderedFlexChildren = false;
+  let hasMaskedTextRemainder = false;
 
   const addMask = (sel: string): void => {
     if (collectMasks && sel && !seenMasks.has(sel)) {
@@ -673,7 +692,12 @@ function collectSafeSubtreeTextAndMasks(
     }
   };
 
-  const walk = (node: RawSubtreeNode, isRoot: boolean, insideDirectTextMask: boolean): void => {
+  const walk = (
+    node: RawSubtreeNode,
+    isRoot: boolean,
+    insideDirectTextMask: boolean,
+    isFlexItem = false,
+  ): void => {
     let localDirectTextMask = insideDirectTextMask;
     if (!isRoot) {
       const descSensitive = guard.isSensitiveFieldDescriptor(node.desc);
@@ -706,6 +730,7 @@ function collectSafeSubtreeTextAndMasks(
         }
         descriptorOnlyParts.push(` ${REDACTED_VALUE} `);
         boundaryProbeParts.push(` ${REDACTED_VALUE} `);
+        flexOrderedParts.push(` ${REDACTED_VALUE} `);
         return;
       }
 
@@ -729,11 +754,21 @@ function collectSafeSubtreeTextAndMasks(
       }
     }
 
+    const reordered = node.children.some((child) => child.flexOrder);
+    const flexChildren: Array<{ order: number; parts: string[] }> = [];
     for (const child of node.children) {
+      const flexStart = flexOrderedParts.length;
       if (child.kind === 'text') {
         if (!node.isHiddenByVisibility && child.text) {
           descriptorOnlyParts.push(child.text);
           boundaryProbeParts.push(child.text);
+          flexOrderedParts.push(child.text);
+          if (
+            localDirectTextMask && child.text.trim() &&
+            guard.redactSensitiveText(child.text, knownSensitiveValues).trim() !== REDACTED_VALUE
+          ) {
+            hasMaskedTextRemainder = true;
+          }
           if (!localDirectTextMask) {
             parts.push(child.text);
             const trimmed = child.text.replace(/\s+/g, ' ').trim();
@@ -741,12 +776,23 @@ function collectSafeSubtreeTextAndMasks(
           }
         }
       } else if (child.node) {
-        walk(child.node, false, localDirectTextMask);
+        walk(child.node, false, localDirectTextMask, child.flexOrder !== undefined);
+      }
+      if (reordered) {
+        flexChildren.push({ order: child.flexOrder ?? 0, parts: flexOrderedParts.splice(flexStart) });
+      }
+    }
+    if (reordered) {
+      hasReorderedFlexChildren = true;
+      flexChildren.sort((a, b) => a.order - b.order);
+      for (const child of flexChildren) {
+        for (const part of child.parts) flexOrderedParts.push(part);
       }
     }
     if (!isRoot && BLOCK_TEXT_TAGS.has(node.tagName)) {
       descriptorOnlyParts.push(' ');
       boundaryProbeParts.push(' ');
+      if (!isFlexItem) flexOrderedParts.push(' ');
       if (!localDirectTextMask) {
         parts.push(' ');
       }
@@ -777,15 +823,22 @@ function collectSafeSubtreeTextAndMasks(
   const straddledProbe = missesUnmaskedInOrder(boundaryProbeScrubbed);
   const straddledBoundarySecret = straddledTight || straddledProbe;
 
-  const hasUnmaskedJoinedSecret = scrubbed !== rawJoined || straddledBoundarySecret;
+  const flexJoined = hasReorderedFlexChildren ? flexOrderedParts.join('').replace(/\s+/g, ' ').trim() : '';
+  const hasFlexJoinedSecret = flexJoined !== descriptorJoined &&
+    guard.redactSensitiveText(flexJoined, knownSensitiveValues) !== flexJoined;
+  const hasUnmaskedJoinedSecret = scrubbed !== rawJoined || straddledBoundarySecret || hasFlexJoinedSecret;
   if (hasUnmaskedJoinedSecret) {
     redacted = true;
   }
-  const finalText = straddledProbe
-    ? boundaryProbeScrubbed
-    : straddledTight
-      ? descriptorScrubbed
-      : scrubbed;
+  // The probe used raw masked nodes to detect a split. Its output may still contain
+  // text from those nodes that the screenshot mask and normal text path removed.
+  const finalText = straddledBoundarySecret && hasMaskedTextRemainder
+    ? REDACTED_VALUE
+    : straddledProbe
+      ? boundaryProbeScrubbed
+      : straddledTight
+        ? descriptorScrubbed
+        : scrubbed;
   return {
     text: finalText,
     redacted,
@@ -1311,6 +1364,7 @@ export async function executeGrabElement(
         ) {
           return '';
         }
+        // Chromium's computed content resolves attr() into quoted CSSOM fragments.
         const tokens: string[] = [];
         const tokenPattern =
           /url\(\s*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^)]*)\s*\)|"((?:\\.|[^"\\])*)"|'((?:\\.|[^'\\])*)'/gi;
@@ -1681,7 +1735,11 @@ export async function executeGrabElement(
                   hasOpaqueDescendant = true;
                   continue;
                 }
-                children.push({ kind: 'element', node: buildSubtree(childEl, false) });
+                children.push({
+                  kind: 'element',
+                  node: buildSubtree(childEl, false),
+                  flexOrder: computed.display.includes('flex') ? Number(childStyle.order) : undefined,
+                });
               }
             }
           };
@@ -1923,6 +1981,20 @@ export async function executeGrabElement(
         attr.name,
         attr.value,
       ]);
+      const srcdocUrls: string[] = [];
+      const srcdoc = target.getAttribute('srcdoc');
+      if (srcdoc) {
+        // Template contents are inert and decode HTML entities in attribute values.
+        const template = document.createElement('template');
+        template.innerHTML = srcdoc;
+        const urlAttrs = ['href', 'src', 'action', 'formaction', 'poster', 'cite', 'data'];
+        for (const element of template.content.querySelectorAll(urlAttrs.map((name) => `[${name}]`).join(','))) {
+          for (const name of urlAttrs) {
+            const url = element.getAttribute(name);
+            if (url) srcdocUrls.push(url);
+          }
+        }
+      }
 
       const scrollX = window.scrollX;
       const scrollY = window.scrollY;
@@ -2165,11 +2237,12 @@ export async function executeGrabElement(
                 const rVal = ps.right !== 'auto' ? parseFloat(ps.right) : NaN;
                 const tVal = ps.top !== 'auto' ? parseFloat(ps.top) : NaN;
                 const bVal = ps.bottom !== 'auto' ? parseFloat(ps.bottom) : NaN;
-                const pLeft = !Number.isNaN(lVal)
-                  ? lVal + mL + negIndent
+                const pLeftBase = !Number.isNaN(lVal)
+                  ? lVal + mL
                   : !Number.isNaN(rVal)
-                    ? window.innerWidth - rVal - estW + Math.min(0, mL) + negIndent
+                    ? window.innerWidth - rVal - estW + Math.min(0, mL)
                     : NaN;
+                const pLeft = pLeftBase + negIndent;
                 const pTop = !Number.isNaN(tVal)
                   ? tVal + mT
                   : !Number.isNaN(bVal)
@@ -2180,10 +2253,10 @@ export async function executeGrabElement(
                 } else {
                   const pRight =
                     !Number.isNaN(lVal) && !Number.isNaN(rVal)
-                      ? Math.max(pLeft + estW, window.innerWidth - rVal)
+                      ? Math.max(pLeftBase + estW, window.innerWidth - rVal)
                       : !Number.isNaN(rVal) && !psClipsX
                         ? window.innerWidth - rVal + estW + Math.max(0, mL)
-                        : pLeft + estW;
+                        : pLeftBase + estW;
                   const pBottom =
                     !Number.isNaN(tVal) && !Number.isNaN(bVal)
                       ? Math.max(pTop + estHFixed, window.innerHeight - bVal)
@@ -2205,11 +2278,12 @@ export async function executeGrabElement(
                 const rVal = ps.right !== 'auto' ? parseFloat(ps.right) : NaN;
                 const tVal = ps.top !== 'auto' ? parseFloat(ps.top) : NaN;
                 const bVal = ps.bottom !== 'auto' ? parseFloat(ps.bottom) : NaN;
-                const pLeft = !Number.isNaN(lVal)
-                  ? cb.left + lVal + mL + negIndent
+                const pLeftBase = !Number.isNaN(lVal)
+                  ? cb.left + lVal + mL
                   : !Number.isNaN(rVal)
-                    ? cb.right - rVal - estW + Math.min(0, mL) + negIndent
-                    : elRect.left + mL + negIndent;
+                    ? cb.right - rVal - estW + Math.min(0, mL)
+                    : elRect.left + mL;
+                const pLeft = pLeftBase + negIndent;
                 const pTop = !Number.isNaN(tVal)
                   ? cb.top + tVal + mT
                   : !Number.isNaN(bVal)
@@ -2217,10 +2291,10 @@ export async function executeGrabElement(
                     : elRect.top + mT;
                 const pRight =
                   !Number.isNaN(lVal) && !Number.isNaN(rVal)
-                    ? Math.max(pLeft + estW, cb.right - rVal)
+                    ? Math.max(pLeftBase + estW, cb.right - rVal)
                     : !Number.isNaN(rVal) && !psClipsX
                       ? cb.right - rVal + estW + Math.max(0, mL)
-                      : pLeft + estW;
+                      : pLeftBase + estW;
                 const pBottom =
                   !Number.isNaN(tVal) && !Number.isNaN(bVal)
                     ? Math.max(pTop + estHFixed, cb.bottom - bVal)
@@ -2350,7 +2424,11 @@ export async function executeGrabElement(
                       if (lcr && lcr.width >= 1 && lcr.height >= 1) {
                         pLeft = anchor.left + elPadL + Math.min(0, relDx) + negIndent;
                         pRight =
-                          Math.max(anchor.right, anchor.left + elPadL + estW) + Math.max(0, relDx);
+                          Math.max(
+                            anchor.right,
+                            anchor.left + elPadL + estW,
+                            startsNewLine ? anchor.left : lcr.right + estW,
+                          ) + Math.max(0, relDx);
                         const baseTop = startsNewLine ? lcr.bottom : lcr.top;
                         const childNegMarginBottom =
                           startsNewLine && lastFlowCs ? Math.min(0, parsePx(lastFlowCs.marginBottom)) : 0;
@@ -2655,6 +2733,7 @@ export async function executeGrabElement(
         targetPseudoContents: subtree.pseudoContents,
         ancestors: collectAncestors(target),
         attributes,
+        srcdocUrls,
         hostChain,
         localCandidates,
         subtree,
@@ -2741,6 +2820,7 @@ export async function executeGrabElement(
 
   // Plane 2: element.text (sensitive-aware subtree traversal + mask candidate collection)
   let text: string;
+  let targetOverlapText = '';
   let maskSelectors: string[] = [];
   let hasUnmaskedJoinedSecret = false;
   let hasUnmaskableSensitiveDescendant = false;
@@ -2755,7 +2835,8 @@ export async function executeGrabElement(
       true,
     );
     if (subtreeResult.redacted) anyRedacted = true;
-    text = subtreeResult.text.slice(0, maxTextLength);
+    targetOverlapText = subtreeResult.text;
+    text = targetOverlapText.slice(0, maxTextLength);
     maskSelectors = subtreeResult.maskSelectors;
     hasUnmaskedJoinedSecret = subtreeResult.hasUnmaskedJoinedSecret;
     hasUnmaskableSensitiveDescendant = subtreeResult.hasUnmaskableSensitiveDescendant;
@@ -2861,6 +2942,7 @@ export async function executeGrabElement(
       guard,
       knownSensitiveValues,
       maxTextLength,
+      extracted.srcdocUrls,
     );
     if (res.redacted) anyRedacted = true;
     attributes[attrName] = res.value;
@@ -2990,12 +3072,20 @@ export async function executeGrabElement(
       }
     }
 
-    if (!hasUnmaskableOverlapSecret && nonSensitiveOverlapTexts.length > 1) {
-      const joinedTight = nonSensitiveOverlapTexts.join('');
-      const joinedSpace = nonSensitiveOverlapTexts.join(' ');
+    if (!hasUnmaskableOverlapSecret && nonSensitiveOverlapTexts.length > 0) {
+      const hasJoinedSecret = (parts: string[]): boolean => ['', ' '].some((separator) => {
+        const joined = parts.join(separator);
+        return guard.redactSensitiveText(joined, knownSensitiveValues) !== joined;
+      });
       if (
-        guard.redactSensitiveText(joinedTight, knownSensitiveValues) !== joinedTight ||
-        guard.redactSensitiveText(joinedSpace, knownSensitiveValues) !== joinedSpace
+        (nonSensitiveOverlapTexts.length > 1 && hasJoinedSecret(nonSensitiveOverlapTexts)) ||
+        (targetOverlapText && (
+          hasJoinedSecret([targetOverlapText, ...nonSensitiveOverlapTexts]) ||
+          hasJoinedSecret([...nonSensitiveOverlapTexts, targetOverlapText]) ||
+          nonSensitiveOverlapTexts.some((part) =>
+            hasJoinedSecret([targetOverlapText, part]) || hasJoinedSecret([part, targetOverlapText]),
+          )
+        ))
       ) {
         hasUnmaskableOverlapSecret = true;
         anyRedacted = true;

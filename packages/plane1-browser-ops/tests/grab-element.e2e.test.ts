@@ -8,6 +8,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import { chromium } from 'playwright';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
   type BrowserOpsDrawerEvent,
@@ -2196,4 +2197,142 @@ describe('browser_grab_element — Real Playwright E2E (NEG-G1..NEG-G4, Zero Moc
       await engine.closeAllSessions({ purgeArtifacts: true });
     }
   });
+
+  it('R4V-01/R4V-02: checks both painted edges and an overflowing final line', async () => {
+    const engine = new BrowserOpsEngine({ artifactDir: path.join(tmpDir, 'r4v-geometry'), headless: true });
+    const sessionId = 'sess-r4v-geometry';
+    try {
+      expect((await engine.openUrl({ sessionId, url: `${baseUrl}/grab-r4-regression` })).ok).toBe(true);
+      const page = (engine as unknown as { sessions: Map<string, { page: import('playwright').Page }> })
+        .sessions.get(sessionId)!.page;
+      await page.setContent(`<style>
+        body { margin: 0; font: 12px/16px monospace; }
+        .probe { position: absolute; width: 32px; height: 14px; }
+        .lane { position: relative; height: 120px; }
+        .positioned { display: block; width: 1px; height: 1px; }
+        .positioned::before {
+          content: "${synthR4NegInd}\\A ${synthR4NegInd}"; left: 800px; top: 36px;
+          width: 24px; text-indent: -780px; white-space: pre;
+        }
+        #fixed::before { position: fixed; }
+        #absolute::before { position: absolute; }
+        #line { position: relative; width: 110px; text-indent: -8px; white-space: nowrap; }
+        #line::after { content: "${synthR4NegInd}"; }
+      </style>
+      ${['fixed', 'absolute'].map((position) => `<div class="lane">
+        <i id="${position}" class="positioned"></i>
+        <div class="probe" id="${position}-left" style="left:25px;top:37px"></div>
+        <div class="probe" id="${position}-right" style="left:860px;top:53px"></div>
+      </div>`).join('')}
+      <div id="line"><span style="display:inline-block;width:540px">Lead</span><div
+        class="probe" id="line-right" style="left:555px;top:0"></div></div>
+      <div class="probe" id="clear" style="left:1100px;top:105px"></div>`);
+
+      const ids = ['fixed-left', 'fixed-right', 'absolute-left', 'absolute-right', 'line-right'];
+      const crop = (id: string) => page.locator(`#${id}`).screenshot();
+      const painted = [];
+      for (const id of ids) painted.push(await crop(id));
+      const hidePseudos = await page.addStyleTag({ content: '.positioned::before, #line::after { visibility:hidden }' });
+      for (const [index, id] of ids.entries()) {
+        expect((await crop(id)).equals(painted[index]!), `${id} contains painted pseudo text`).toBe(false);
+      }
+      await hidePseudos.evaluate((style) => style.parentNode?.removeChild(style));
+
+      for (const id of ids) {
+        const result = await engine.grabElement({ sessionId, selector: `#${id}` });
+        expect.soft(result, id).toMatchObject({
+          ok: true,
+          element: { redacted: true },
+          screenshot: null,
+          screenshotSuppressedReason: 'SENSITIVE_DESCENDANT_UNMASKABLE',
+        });
+      }
+      const clear = await engine.grabElement({ sessionId, selector: '#clear' });
+      expect(clear).toMatchObject({ ok: true, element: { redacted: false }, screenshot: { kind: 'element_crop' } });
+    } finally {
+      await engine.closeAllSessions({ purgeArtifacts: true });
+    }
+  });
+
+  it('keeps crop and metadata guards across CSSOM, HTML attributes, and text boundaries', async () => {
+    const engine = new BrowserOpsEngine({ artifactDir: path.join(tmpDir, 'r4v-redaction'), headless: true });
+    const sessionId = 'sess-r4v-redaction';
+    const prefix = synthR4NegInd.slice(0, 3);
+    const suffix = synthR4NegInd.slice(3);
+    try {
+      expect((await engine.openUrl({ sessionId, url: `${baseUrl}/grab-r4-regression` })).ok).toBe(true);
+      const page = (engine as unknown as { sessions: Map<string, { page: import('playwright').Page }> })
+        .sessions.get(sessionId)!.page;
+      await page.setContent(`
+        <style>#mixed::before { content: "${prefix}" attr(data-part) "${suffix.slice(-4)}"; }</style>
+        <iframe id="srcdoc-url" sandbox srcdoc="<a href=/preview?view=1&amp;%74oken=sample-value>Preview</a>"></iframe>
+        <iframe id="srcdoc-clear" sandbox srcdoc="<a href=/preview?view=1>Preview</a>"></iframe>
+        <div id="mixed" data-part="${suffix.slice(0, -4)}">Caption</div>
+        <div id="masked"><span>Order ${prefix}</span><span>${suffix} ${synthSkLiveAlt} masked words</span></div>
+        <div style="position:relative;height:50px">
+          <div id="cross" style="width:180px;height:40px"><span>${prefix}</span></div>
+          <span style="position:absolute;top:0;left:20px">${suffix}</span>
+        </div>
+        <div id="flex" style="display:flex"><div style="order:2">${suffix}</div><div style="order:1">${prefix}</div></div>
+        <div id="flex-clear" style="display:flex"><span style="order:2">World</span><span style="order:1">Hello</span></div>`);
+
+      const grab = (id: string) => engine.grabElement({ sessionId, selector: `#${id}` });
+      expect.soft(await grab('srcdoc-url')).toMatchObject({
+        ok: true, element: { redacted: true, attributes: { srcdoc: REDACTED_VALUE } },
+      });
+      expect(await grab('srcdoc-clear')).toMatchObject({
+        ok: true, element: { attributes: { srcdoc: '<a href=/preview?view=1>Preview</a>' } },
+      });
+      expect(await grab('mixed')).toMatchObject({
+        ok: true, element: { isSensitive: true }, screenshot: null,
+        screenshotSuppressedReason: 'SENSITIVE_ELEMENT_REDACTED',
+      });
+      expect.soft(await grab('masked')).toMatchObject({
+        ok: true, element: { text: REDACTED_VALUE }, screenshotSuppressedReason: 'SENSITIVE_DESCENDANT_UNMASKABLE',
+      });
+      for (const id of ['cross', 'flex']) {
+        expect.soft(await grab(id), id).toMatchObject({
+          ok: true, element: { redacted: true }, screenshot: null,
+          screenshotSuppressedReason: 'SENSITIVE_DESCENDANT_UNMASKABLE',
+        });
+      }
+      expect(await grab('flex-clear')).toMatchObject({
+        ok: true, element: { redacted: false, text: 'WorldHello' }, screenshot: { kind: 'element_crop' },
+      });
+    } finally {
+      await engine.closeAllSessions({ purgeArtifacts: true });
+    }
+  });
+
+  it('PR3A2-R2-N01: document WebSocket routing leaves the DedicatedWorker constructor native', async () => {
+    const browser = await chromium.launch({ headless: true });
+    try {
+      const context = await browser.newContext();
+      await context.routeWebSocket('**/*', () => {
+        throw new Error('Constructor inspection must not open a socket');
+      });
+      const page = await context.newPage();
+      await page.goto('data:text/html,<title>WebSocket routing scope</title>');
+      const scope = await page.evaluate(async () => {
+        const source = 'postMessage(Function.prototype.toString.call(WebSocket))';
+        const url = URL.createObjectURL(new Blob([source], { type: 'text/javascript' }));
+        const worker = new Worker(url);
+        try {
+          const workerConstructor = await new Promise<string>((resolve, reject) => {
+            worker.onmessage = (event) => resolve(event.data);
+            worker.onerror = (event) => reject(new Error(event.message));
+          });
+          return { document: Function.prototype.toString.call(WebSocket), worker: workerConstructor };
+        } finally {
+          worker.terminate();
+          URL.revokeObjectURL(url);
+        }
+      });
+      expect(scope.document).not.toContain('[native code]');
+      expect(scope.worker).toMatch(/^function WebSocket\(\) \{ \[native code\] \}$/);
+    } finally {
+      await browser.close();
+    }
+  });
+
 });
