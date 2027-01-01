@@ -24,6 +24,8 @@ import {
   type ControlWorkerParentMessage,
 } from './control-worker';
 import {
+  CONTROL_HEALTH_FAULTED,
+  CONTROL_HEALTH_SHUTTING_DOWN,
   DEFAULT_MAX_HEARTBEAT_AGE_MS,
   DEFAULT_PARTITION_BUCKET_COUNT,
   assertNotRevokedSync,
@@ -31,6 +33,7 @@ import {
   readGlobalEpochSync,
   readHeartbeatMsSync,
   readPartitionEpochSync,
+  setControlHealthSync,
   type ControlEpochMemoryView,
 } from './epoch-memory';
 
@@ -156,7 +159,9 @@ export async function startControlPlane(
         resolve(msg);
       } else if (msg.type === 'fatal') {
         cleanup();
-        reject(new Error(`Control plane worker failed to start: ${msg.message}`));
+        reject(Object.assign(new Error(`Control plane worker failed to start: ${msg.message}`), {
+          code: msg.code,
+        }));
       }
     };
     const onError = (err: Error) => {
@@ -177,6 +182,10 @@ export async function startControlPlane(
     worker.on('message', onMessage);
     worker.on('error', onError);
     worker.on('exit', onExit);
+  }).catch(async (err: unknown) => {
+    controlChannel.port1.close();
+    await worker.terminate();
+    throw err;
   });
 
   const listeners = new Set<ControlFdListener>();
@@ -192,7 +201,7 @@ export async function startControlPlane(
   });
   controlPort.start();
 
-  let stopped = false;
+  let stopPromise: Promise<void> | undefined;
 
   const handle: ControlPlaneHandle = {
     view,
@@ -208,7 +217,7 @@ export async function startControlPlane(
     defaultMaxHeartbeatAgeMs,
 
     registerControlFdListener(listener: ControlFdListener): () => void {
-      listeners.add(listener);
+      if (!stopPromise && worker.threadId !== -1) listeners.add(listener);
       return () => {
         listeners.delete(listener);
       };
@@ -253,7 +262,7 @@ export async function startControlPlane(
     },
 
     registerActivePgCommit(commit: ActivePgCommitRegistration): void {
-      if (stopped) return;
+      if (stopPromise || worker.threadId === -1) return;
       try {
         const msg: ControlWorkerInboundMessage = {
           type: 'register_active_pg_commit',
@@ -266,7 +275,7 @@ export async function startControlPlane(
     },
 
     unregisterActivePgCommit(commitId: string): void {
-      if (stopped) return;
+      if (stopPromise || worker.threadId === -1) return;
       try {
         const msg: ControlWorkerInboundMessage = {
           type: 'unregister_active_pg_commit',
@@ -278,21 +287,17 @@ export async function startControlPlane(
       }
     },
 
-    async stop(): Promise<void> {
-      if (stopped) return;
-      stopped = true;
+    stop(): Promise<void> {
+      if (stopPromise) return stopPromise;
+      if (worker.threadId === -1) return Promise.resolve();
+      setControlHealthSync(view, CONTROL_HEALTH_SHUTTING_DOWN);
+      closeHandle();
 
-      if (activeControlPlane === handle) {
-        activeControlPlane = null;
-      }
-
-      listeners.clear();
-      controlPort.close();
-
-      await new Promise<void>((resolve) => {
-        const timeout = setTimeout(() => {
-          void worker.terminate().finally(() => resolve());
-        }, 2_000);
+      stopPromise = new Promise<void>((resolve, reject) => {
+        const terminate = () => {
+          worker.terminate().then(() => resolve(), reject);
+        };
+        const timeout = setTimeout(terminate, 2_000);
         worker.once('exit', () => {
           clearTimeout(timeout);
           resolve();
@@ -302,11 +307,25 @@ export async function startControlPlane(
           worker.postMessage(msg);
         } catch {
           clearTimeout(timeout);
-          void worker.terminate().finally(() => resolve());
+          terminate();
         }
       });
+      return stopPromise;
     },
   };
+
+  function closeHandle(): void {
+    if (activeControlPlane === handle) activeControlPlane = null;
+    listeners.clear();
+    controlPort.close();
+  }
+
+  const onWorkerFailure = () => {
+    if (!stopPromise) setControlHealthSync(view, CONTROL_HEALTH_FAULTED);
+    closeHandle();
+  };
+  worker.on('error', onWorkerFailure);
+  worker.once('exit', onWorkerFailure);
 
   if (options.registerAsActive ?? true) {
     activeControlPlane = handle;

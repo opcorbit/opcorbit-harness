@@ -22,6 +22,8 @@ import {
   dispatchWorkNode,
   getActiveExecutionNodes,
   getTransitiveDependentIds,
+  isPendingNode,
+  isWorkNodeSchedulable,
   retryFailedBranches,
   tightenWorkGraphToPlanOnly,
   type ManagedWorkGraph,
@@ -383,6 +385,7 @@ export function cancelWorkPreservingHistory(
   session: CollabS1Session,
   params: { actorId: string; reason: string; now?: string },
 ): CollabS1Session {
+  if (session.cancelled) return cloneSession(session);
   const ts = nowIso(params.now);
   const next = cloneSession(session);
   next.cancelled = true;
@@ -394,7 +397,7 @@ export function cancelWorkPreservingHistory(
 
   // Cancel unstarted/queued nodes, but keep already-completed or in-flight results truthful
   for (const node of next.managed.graph.nodes) {
-    if (node.status === 'queued' || node.status === 'not_dispatched') {
+    if (isPendingNode(node)) {
       node.status = 'invalidated';
     }
   }
@@ -835,11 +838,7 @@ export function dispatchNextInS1(
     // 1. Urgent priority queue first (US-079)
     for (const urgent of session.urgentQueue) {
       const node = byId.get(urgent.nodeId);
-      if (
-        node &&
-        (node.status === 'queued' || node.status === 'not_dispatched') &&
-        areDependenciesCompleted(session.managed.graph, node)
-      ) {
+      if (node && isWorkNodeSchedulable(session.managed.graph, node)) {
         selectedNodeId = node.nodeId;
         break;
       }
@@ -849,10 +848,7 @@ export function dispatchNextInS1(
       const topo = computeTopologicalOrder(session.managed.graph);
       for (const id of topo) {
         const node = byId.get(id)!;
-        if (
-          (node.status === 'queued' || node.status === 'not_dispatched') &&
-          areDependenciesCompleted(session.managed.graph, node)
-        ) {
+        if (isWorkNodeSchedulable(session.managed.graph, node)) {
           selectedNodeId = node.nodeId;
           break;
         }

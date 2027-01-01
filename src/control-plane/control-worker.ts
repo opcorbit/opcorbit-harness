@@ -1,5 +1,4 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
-import fs from 'node:fs';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { monitorEventLoopDelay } from 'node:perf_hooks';
@@ -35,6 +34,7 @@ import {
   writeHeartbeatSync,
   type ControlEpochMemoryView,
 } from './epoch-memory';
+import { listenOnUnixSocket } from './unix-socket';
 
 export const CONTROL_HEALTH_PATH = '/control/v1/health' as const;
 export const CONTROL_SESSION_LOGOUT_PATH = '/control/v1/sessions/logout' as const;
@@ -104,6 +104,7 @@ export type ControlWorkerParentMessage =
   | {
       type: 'fatal';
       message: string;
+      code?: string;
     };
 
 export interface ActivePgCommitRegistration {
@@ -200,6 +201,8 @@ function getPgConstraint(err: unknown): string | undefined {
     : undefined;
 }
 
+class RevocationCommandConflict extends Error {}
+
 export interface ControlWorkerRuntime {
   server: http.Server;
   host: string | null;
@@ -238,11 +241,14 @@ export async function startControlWorkerRuntime(
   );
 
   const loopMonitor = monitorEventLoopDelay({ resolution: 10 });
-  loopMonitor.enable();
-
+  const publishedEpochs = new Map<string, number>();
   const partitionEpochWatermark = new Map<string, number>();
   const memoryEntries: AppendOnlyMemoryEpochEntry[] = [];
-  const memoryCommandEpochs = new Map<string, number>();
+  const memoryCommands = new Map<string, AppendOnlyMemoryEpochEntry>();
+  const pendingEpochs = new Map<string, {
+    partitionKey: string;
+    result: Promise<number>;
+  }>();
   // P1-1 + P1-2: Track active PG COMMITs and cancel them via dedicated 2-slot cancel pool
   // BEFORE returning HTTP 200 ACK (never competing with 12-slot appPool and strictly checking query ~* '^\\s*COMMIT\\b'!).
   const activePgCommits = new Map<string, ActivePgCommitRegistration>();
@@ -353,38 +359,45 @@ export async function startControlWorkerRuntime(
       ),
     });
 
-    // Warm connection and hydrate existing partition epoch watermarks
-    const existing = await controlPool.query<{
-      partition_key: string;
-      max_epoch: string;
-    }>(
-      `SELECT partition_key, MAX(epoch_value)::text AS max_epoch
-         FROM control_epochs
-        GROUP BY partition_key`,
-    );
-
-    for (const row of existing.rows) {
-      const maxEpoch = Number.parseInt(row.max_epoch, 10);
-      if (Number.isFinite(maxEpoch) && maxEpoch > 0) {
-        partitionEpochWatermark.set(row.partition_key, maxEpoch);
+    try {
+      const existing = await controlPool.query<{ partition_key: string; max_epoch: string }>(
+        `SELECT partition_key, MAX(epoch_value)::text AS max_epoch
+           FROM control_epochs
+          GROUP BY partition_key`,
+      );
+      for (const row of existing.rows) {
+        const maxEpoch = Number.parseInt(row.max_epoch, 10);
         raisePartitionEpochAtomic(view, row.partition_key, maxEpoch);
+        partitionEpochWatermark.set(row.partition_key, maxEpoch);
+        publishedEpochs.set(row.partition_key, maxEpoch);
       }
+    } catch (err) {
+      await controlPool.end();
+      throw err;
     }
+  }
+
+  function reconcileWatermark(partitionKey: string, epoch: number): void {
+    partitionEpochWatermark.set(partitionKey, Math.max(partitionEpochWatermark.get(partitionKey) ?? 0, epoch));
+  }
+
+  function requireSamePartition(stored: string, requested: string): void {
+    if (stored !== requested) throw new RevocationCommandConflict('Command is already bound to another partition');
   }
 
   async function persistRevocationEpoch(
     req: ControlRevokeRequest,
     t0AcceptedAtNs: string,
-  ): Promise<number> {
+  ): Promise<{ epoch: number; inserted: boolean }> {
     if (!controlPool) {
-      const existing = memoryCommandEpochs.get(req.commandId);
-      if (existing !== undefined) {
-        return existing;
+      const existing = memoryCommands.get(req.commandId);
+      if (existing) {
+        requireSamePartition(existing.partitionKey, req.partitionKey);
+        return { epoch: existing.epochValue, inserted: false };
       }
       const nextEpoch = (partitionEpochWatermark.get(req.partitionKey) ?? 0) + 1;
       partitionEpochWatermark.set(req.partitionKey, nextEpoch);
-      memoryCommandEpochs.set(req.commandId, nextEpoch);
-      memoryEntries.push({
+      const entry: AppendOnlyMemoryEpochEntry = {
         seq: memoryEntries.length + 1,
         tenantId: req.tenantId,
         opportunityId: req.opportunityId,
@@ -395,8 +408,10 @@ export async function startControlWorkerRuntime(
         reason: req.reason,
         t0AcceptedAtNs,
         createdAt: new Date().toISOString(),
-      });
-      return nextEpoch;
+      };
+      memoryEntries.push(entry);
+      memoryCommands.set(req.commandId, entry);
+      return { epoch: nextEpoch, inserted: true };
     }
 
     // Fast path: 1 short-tx append-only INSERT into control_epochs using
@@ -433,28 +448,24 @@ export async function startControlWorkerRuntime(
           result.rows[0]?.epoch_value ?? String(candidateEpoch),
           10,
         );
-        partitionEpochWatermark.set(req.partitionKey, persisted);
-        return persisted;
+        reconcileWatermark(req.partitionKey, persisted);
+        return { epoch: persisted, inserted: true };
       } catch (err) {
         if (isPgErrorCode(err, '23505')) {
           const constraint = getPgConstraint(err);
           if (constraint === 'control_epochs_command_uidx') {
-            const existing = await controlPool.query<{ epoch_value: string }>(
-              `SELECT epoch_value::text AS epoch_value
+            const existing = await controlPool.query<{ partition_key: string; epoch_value: string }>(
+              `SELECT partition_key, epoch_value::text AS epoch_value
                  FROM control_epochs
                 WHERE command_id = $1`,
               [req.commandId],
             );
-            const persisted = Number.parseInt(
-              existing.rows[0]?.epoch_value ?? '0',
-              10,
-            );
-            if (persisted > 0) {
-              const cur = partitionEpochWatermark.get(req.partitionKey) ?? 0;
-              if (persisted > cur) {
-                partitionEpochWatermark.set(req.partitionKey, persisted);
-              }
-              return persisted;
+            const previous = existing.rows[0];
+            if (previous) {
+              requireSamePartition(previous.partition_key, req.partitionKey);
+              const epoch = Number.parseInt(previous.epoch_value, 10);
+              reconcileWatermark(req.partitionKey, epoch);
+              return { epoch, inserted: false };
             }
           }
           // Concurrent partition epoch bump: resync watermark and retry
@@ -465,7 +476,7 @@ export async function startControlWorkerRuntime(
             [req.partitionKey],
           );
           const dbMax = Number.parseInt(maxRes.rows[0]?.max_epoch ?? '0', 10);
-          partitionEpochWatermark.set(req.partitionKey, dbMax);
+          reconcileWatermark(req.partitionKey, dbMax);
           continue;
         }
         throw err;
@@ -475,6 +486,38 @@ export async function startControlWorkerRuntime(
     throw new Error(
       `Failed to append control_epochs row for ${req.partitionKey} after retries`,
     );
+  }
+
+  // Concurrent requests share only the epoch mutation. Each accepted request
+  // still broadcasts and attempts cancellation, including a persisted replay.
+  function resolveRevocationEpoch(req: ControlRevokeRequest, acceptedAtNs: string): Promise<number> {
+    const { commandId, partitionKey } = req;
+    const pending = pendingEpochs.get(commandId);
+    if (pending) {
+      requireSamePartition(pending.partitionKey, partitionKey);
+      return pending.result;
+    }
+
+    const result = persistRevocationEpoch(req, acceptedAtNs)
+      .then(({ epoch, inserted }) => {
+        if (!inserted || epoch <= (publishedEpochs.get(partitionKey) ?? 0)) {
+          return raisePartitionEpochAtomic(view, partitionKey, epoch);
+        }
+        const { bucketEpoch } = publishRevocationEpochAtomic(view, partitionKey, epoch);
+        publishedEpochs.set(partitionKey, epoch);
+        return bucketEpoch;
+      })
+      .catch((err: unknown) => {
+        if (err instanceof RangeError) setControlHealthSync(view, CONTROL_HEALTH_FAULTED);
+        if (isPgErrorCode(err, '55P03') || isPgErrorCode(err, '57014')) {
+          // A persistence timeout still fences local egress once for this attempt.
+          publishRevocationEpochAtomic(view, partitionKey);
+        }
+        throw err;
+      })
+      .finally(() => pendingEpochs.delete(commandId));
+    pendingEpochs.set(commandId, { partitionKey, result });
+    return result;
   }
 
   function getEventLoopDelayP99Ms(): number {
@@ -638,17 +681,7 @@ export async function startControlWorkerRuntime(
       }
 
       try {
-        const persistedEpoch = await persistRevocationEpoch(
-          revokeReq,
-          t0AcceptedAtNs.toString(),
-        );
-
-        // Publish immediately into partitioned SharedArrayBuffer via Atomics
-        const published = publishRevocationEpochAtomic(
-          view,
-          revokeReq.partitionKey,
-          persistedEpoch,
-        );
+        const bucketEpoch = await resolveRevocationEpoch(revokeReq, t0AcceptedAtNs.toString());
         const t1EpochPublishedAtNs = process.hrtime.bigint();
 
         // Broadcast kill-switch control frame over independent controlPort
@@ -657,7 +690,7 @@ export async function startControlWorkerRuntime(
           frameType: 'control.revoke_now',
           channel: 'control_fd',
           runId: `ctrl_${revokeReq.commandId}`.slice(0, 128),
-          controlEpoch: published.bucketEpoch,
+          controlEpoch: bucketEpoch,
           sentAtNs: t1EpochPublishedAtNs.toString(),
         });
 
@@ -692,7 +725,7 @@ export async function startControlWorkerRuntime(
             endpoint: CONTROL_REVOKE_PATH,
             controlIngressBypassedMainLoop: true,
             partitionKey: revokeReq.partitionKey,
-            newControlEpoch: published.bucketEpoch,
+            newControlEpoch: bucketEpoch,
             t0AcceptedAtNs: t0AcceptedAtNs.toString(),
             t1EpochPublishedAtNs: t1EpochPublishedAtNs.toString(),
             localEffectLatencyMs,
@@ -702,13 +735,9 @@ export async function startControlWorkerRuntime(
 
         sendJson(res, 200, responsePayload);
       } catch (err) {
-        // Tighten-only fail-safe: if PG times out / errors on a valid revoke
-        // command, still bump local Atomics so egress cannot leak during DB stress.
-        if (
-          isPgErrorCode(err, '55P03') || // lock_not_available / lock_timeout
-          isPgErrorCode(err, '57014') // query_canceled / statement_timeout
-        ) {
-          publishRevocationEpochAtomic(view, revokeReq.partitionKey);
+        if (err instanceof RevocationCommandConflict) {
+          sendJson(res, 409, { ok: false, code: 'CONTROL_COMMAND_CONFLICT', message: err.message });
+          return;
         }
         sendJson(res, 503, {
           ok: false,
@@ -735,34 +764,36 @@ export async function startControlWorkerRuntime(
   let socketPath: string | null = null;
   let endpointUrl = '';
 
+  const listenOptions = config.socketPath
+    ? { path: config.socketPath }
+    : { host: config.bindHost ?? '127.0.0.1', port: config.bindPort ?? 0 };
+  const listen = () => new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(listenOptions, () => {
+      server.off('error', reject);
+      resolve();
+    });
+  });
+  try {
+    if (config.socketPath && !config.socketPath.startsWith('\0') && process.platform !== 'win32') {
+      await listenOnUnixSocket(config.socketPath, listen);
+    } else {
+      await listen();
+    }
+  } catch (err) {
+    await controlPool?.end();
+    throw err;
+  }
   if (config.socketPath) {
     socketPath = config.socketPath;
-    if (fs.existsSync(socketPath)) {
-      fs.unlinkSync(socketPath);
-    }
-    await new Promise<void>((resolve, reject) => {
-      server.once('error', reject);
-      server.listen(socketPath!, () => {
-        server.off('error', reject);
-        resolve();
-      });
-    });
     endpointUrl = `unix://${socketPath}${CONTROL_REVOKE_PATH}`;
   } else {
-    const bindHost = config.bindHost ?? '127.0.0.1';
-    const bindPort = config.bindPort ?? 0;
-    await new Promise<void>((resolve, reject) => {
-      server.once('error', reject);
-      server.listen(bindPort, bindHost, () => {
-        server.off('error', reject);
-        resolve();
-      });
-    });
     const addr = server.address() as AddressInfo;
     host = addr.address;
     port = addr.port;
     endpointUrl = `http://${host}:${port}${CONTROL_REVOKE_PATH}`;
   }
+  loopMonitor.enable();
 
   // Publish initial heartbeat and mark control plane healthy
   let heartbeatPaused = false;
@@ -776,10 +807,8 @@ export async function startControlWorkerRuntime(
     }
   }, heartbeatIntervalMs);
 
-  let closed = false;
-  async function shutdown(): Promise<void> {
-    if (closed) return;
-    closed = true;
+  let shutdownPromise: Promise<void> | undefined;
+  async function shutdownRuntime(): Promise<void> {
     clearInterval(heartbeatTimer);
     setControlHealthSync(view, CONTROL_HEALTH_SHUTTING_DOWN);
     loopMonitor.disable();
@@ -787,14 +816,6 @@ export async function startControlWorkerRuntime(
     await new Promise<void>((resolve) => {
       server.close(() => resolve());
     });
-
-    if (socketPath && fs.existsSync(socketPath)) {
-      try {
-        fs.unlinkSync(socketPath);
-      } catch {
-        // Ignore cleanup errors on already-removed socket
-      }
-    }
 
     if (controlPool) {
       await controlPool.end();
@@ -825,16 +846,18 @@ export async function startControlWorkerRuntime(
       heartbeatPaused = true;
     },
     resumeHeartbeat: () => {
+      if (shutdownPromise) return;
       heartbeatPaused = false;
       writeHeartbeatSync(view, Date.now());
     },
     registerActivePgCommit: (commit) => {
+      if (shutdownPromise) return;
       activePgCommits.set(commit.commitId, commit);
     },
     unregisterActivePgCommit: (commitId) => {
       activePgCommits.delete(commitId);
     },
-    shutdown,
+    shutdown: () => (shutdownPromise ??= shutdownRuntime()),
   };
 }
 
@@ -887,6 +910,7 @@ if (
       const fatalMsg: ControlWorkerParentMessage = {
         type: 'fatal',
         message: err instanceof Error ? err.message : String(err),
+        code: (err as NodeJS.ErrnoException)?.code,
       };
       parentPort?.postMessage(fatalMsg);
       process.exit(1);

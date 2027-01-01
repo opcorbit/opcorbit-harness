@@ -229,6 +229,7 @@ export function createBlindReviewRound(
 
   const artifactSha8 = parsedSha.data.slice(0, 8);
   const seenActors = new Set<string>();
+  const seenBots = new Set<string>();
 
   for (const seatId of BLIND_REVIEW_SEATS) {
     const spec = input.seats[seatId];
@@ -258,6 +259,15 @@ export function createBlindReviewRound(
       );
     }
     seenActors.add(spec.reviewerActorId);
+    if (spec.reviewerBotId) {
+      if (seenBots.has(spec.reviewerBotId)) {
+        throw new BlindReviewError(
+          'DUPLICATE_REVIEW_SEAT_BOT',
+          `Blind review bot "${spec.reviewerBotId}" is assigned to multiple seats`,
+        );
+      }
+      seenBots.add(spec.reviewerBotId);
+    }
   }
 
   const ts = nowIso(input.now);
@@ -480,6 +490,12 @@ export function getBlindReviewViewForSeat(
   };
 }
 
+function reviewModelFamily(actualModel: string): string {
+  const model = actualModel.toLowerCase().split('/').at(-1)!
+    .replace(/-(?:\d{4}-\d{2}-\d{2}|\d{8}|v\d+(?:\.\d+)*)$/, '');
+  return model.match(/^(?:gpt|gemini|qwen|llama)-?\d+(?=[.\-]|$)/)?.[0] ?? model;
+}
+
 /**
  * Evaluates the 3-seat blind review round:
  * - NEVER merges by majority vote (2:1 approve with 1 P0 -> BLOCKED).
@@ -525,10 +541,8 @@ export function evaluateBlindReviewOutcome(
   const distinctActualModels = Array.from(new Set(actualModels)).sort((a, b) =>
     a.localeCompare(b),
   );
-  const sameModelIndependentRuns =
-    submittedSeats.length >= 2 &&
-    distinctActualModels.length === 1 &&
-    distinctActualModels[0] !== 'unknown';
+  const knownFamilies = actualModels.map(reviewModelFamily).filter((family) => family && family !== 'unknown');
+  const sameModelIndependentRuns = new Set(knownFamilies).size < knownFamilies.length;
 
   const blockingReasons: string[] = [];
   if (!allSeatsSubmitted) {
@@ -549,7 +563,6 @@ export function evaluateBlindReviewOutcome(
 
   let status: BlindReviewOutcomeStatus;
   let mergeAllowed = false;
-  const majorityVoteBlocked = approveCount >= 2 && (p0BlockCount > 0 || requestChangesCount > 0 || !allSeatsSubmitted);
 
   if (!allSeatsSubmitted) {
     status = 'incomplete';
@@ -577,7 +590,7 @@ export function evaluateBlindReviewOutcome(
     openP0FindingIds,
     mergeAllowed,
     majorityVoteForbidden: true,
-    majorityVoteBlocked,
+    majorityVoteBlocked: approveCount >= 2 && !mergeAllowed,
     autoExecutionAllowed: false,
     sameModelIndependentRuns,
     distinctActualModels,
