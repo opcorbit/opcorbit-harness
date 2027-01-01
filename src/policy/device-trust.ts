@@ -1,10 +1,12 @@
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import { Sha256HexSchema } from '@contracts/identity';
 import {
   DeviceTrustSessionSchema,
   DualDeviceReviewConflictSchema,
   type DeviceTrustSession,
   type DualDeviceReviewConflict,
 } from '@contracts/devices-recovery';
+import { parseTimestampMs, PolicyTimestampSchema } from './timestamps';
 
 /**
  * Wave 2 Slot 4 — F06 Controlled Device Trust & F08 Concurrent Dual-Device Review/Revocation Policy
@@ -114,12 +116,8 @@ interface InternalDeviceRecord {
   tokenDigestSha256: string;
 }
 
-export type DualDeviceDecisionAction =
-  | 'approve'
-  | 'return_for_revision'
-  | 'revoke'
-  | 'cancel'
-  | 'reassign';
+const DEVICE_DECISION_ACTIONS = ['approve', 'return_for_revision', 'revoke', 'cancel', 'reassign'] as const;
+export type DualDeviceDecisionAction = (typeof DEVICE_DECISION_ACTIONS)[number];
 
 export type VersionedResourceStatus =
   | 'pending_review'
@@ -239,11 +237,19 @@ export type SubmitDualDeviceDecisionResult =
       silentOverwritePrevented: true;
     };
 
+// Match the runtime's 24-hour session lifetime.
+const DEVICE_TRUST_TTL_MS = 24 * 60 * 60 * 1000;
+
+function isDeviceRevoked(session: DeviceTrustSession): boolean {
+  return session.trustStatus !== 'trusted' || session.unboundAt !== null || session.controlEpochAtRevoke !== null;
+}
+
 function sha256Hex(value: string): string {
   return createHash('sha256').update(value, 'utf8').digest('hex');
 }
 
 function constantTimeDigestEquals(aHex: string, bHex: string): boolean {
+  if (!Sha256HexSchema.safeParse(bHex).success) return false;
   const a = Buffer.from(aHex, 'hex');
   const b = Buffer.from(bHex, 'hex');
   if (a.length !== b.length) return false;
@@ -251,7 +257,7 @@ function constantTimeDigestEquals(aHex: string, bHex: string): boolean {
 }
 
 function nowIso(now?: string): string {
-  return now ?? new Date().toISOString();
+  return now === undefined ? new Date().toISOString() : PolicyTimestampSchema.parse(now);
 }
 
 function makeId(prefix: string): string {
@@ -415,10 +421,11 @@ export class DeviceTrustPolicyService {
         controlEpochAtRevoke: row.controlEpochAtRevoke,
         deepLinksRejectedAfterUnbind: true,
         clientCacheClearedOnUnbind: true,
-        boundAt: row.boundAt,
-        unboundAt: row.unboundAt,
+        boundAt: PolicyTimestampSchema.parse(row.boundAt),
+        unboundAt: row.unboundAt === null ? null : PolicyTimestampSchema.parse(row.unboundAt),
       });
       const existing = this.devicesById.get(row.deviceTrustId);
+      if (existing && isDeviceRevoked(existing.session) && !isDeviceRevoked(session)) continue;
       this.devicesById.set(row.deviceTrustId, {
         session,
         tokenDigestSha256:
@@ -440,7 +447,7 @@ export class DeviceTrustPolicyService {
   stageEnrollDevice(input: EnrollTrustedDeviceInput): EnrollTrustedDeviceResult {
     assertF06OriginHttps(input.originUrl);
 
-    if (!input.independentIdentityVerified) {
+    if (input.independentIdentityVerified !== true) {
       throw new DeviceTrustPolicyError(
         'F06_INDEPENDENT_IDENTITY_REQUIRED',
         'Controlled device enrollment requires independent identity verification per device',
@@ -496,6 +503,8 @@ export class DeviceTrustPolicyService {
   }
 
   publishEnrolledDevice(staged: EnrollTrustedDeviceResult): void {
+    const existing = this.devicesById.get(staged.session.deviceTrustId);
+    if (existing && isDeviceRevoked(existing.session)) return;
     const existingEpoch = this.getControlEpoch(staged.session.tenantId);
     if (staged.session.controlEpochAtBind > existingEpoch) {
       this.tenantControlEpochs.set(
@@ -820,8 +829,10 @@ export class DeviceTrustPolicyService {
     deviceToken: string;
     tenantId?: string;
     actorId?: string;
+    deviceId?: string;
     vector: DeviceAccessVector;
     targetPath?: string;
+    now?: string;
   }): DeviceAccessVerificationResult {
     const rec = this.devicesById.get(params.deviceTrustId);
     const deny = (reason: string): DeviceAccessVerificationResult => ({
@@ -839,20 +850,29 @@ export class DeviceTrustPolicyService {
     if (!rec) {
       return deny('Unknown device trust session; screen and local cache must clear');
     }
-    if (params.tenantId && rec.session.tenantId !== params.tenantId) {
+    if (params.tenantId !== undefined && rec.session.tenantId !== params.tenantId) {
       return deny('Tenant mismatch for device trust session');
     }
-    if (params.actorId && rec.session.actorId !== params.actorId) {
+    if (params.actorId !== undefined && rec.session.actorId !== params.actorId) {
       return deny('Actor mismatch for independent device identity');
     }
-    if (rec.session.trustStatus === 'unbound_revoked' || rec.session.unboundAt !== null) {
+    if (params.deviceId !== undefined && rec.session.deviceId !== params.deviceId) {
+      return deny('Device mismatch for independent device identity');
+    }
+    if (isDeviceRevoked(rec.session)) {
       return deny(
         `Device "${rec.session.deviceId}" was unbound at epoch ${rec.session.controlEpochAtRevoke}; ${params.vector} rejected and local cache must clear`,
       );
     }
 
-    const suppliedDigest = sha256Hex(params.deviceToken);
-    if (!constantTimeDigestEquals(suppliedDigest, rec.tokenDigestSha256)) {
+    const nowMs = params.now === undefined ? Date.now() : parseTimestampMs(params.now);
+    const boundMs = parseTimestampMs(rec.session.boundAt);
+    if (!Number.isFinite(nowMs) || !Number.isFinite(boundMs) ||
+      nowMs < boundMs || nowMs - boundMs >= DEVICE_TRUST_TTL_MS) {
+      return deny('Device trust binding is expired or outside its validity window');
+    }
+    if (typeof params.deviceToken !== 'string' ||
+      !constantTimeDigestEquals(sha256Hex(params.deviceToken), rec.tokenDigestSha256)) {
       return deny('Invalid independent device token');
     }
 
@@ -871,7 +891,7 @@ export class DeviceTrustPolicyService {
     deviceToken: string;
   }): never {
     const rec = this.devicesById.get(params.deviceTrustId);
-    if (!rec || rec.session.trustStatus === 'unbound_revoked') {
+    if (!rec || isDeviceRevoked(rec.session)) {
       throw new DeviceTrustPolicyError(
         'F06_SELF_RESTORE_FORBIDDEN',
         'Unbound device cannot self-restore trust; fresh pairing and independent re-authentication are required',
@@ -1107,8 +1127,9 @@ export class DeviceTrustPolicyService {
   submitDualDeviceDecision(
     input: SubmitDualDeviceDecisionInput,
   ): SubmitDualDeviceDecisionResult {
-    const ts = nowIso(input.now);
-
+    if (!DEVICE_DECISION_ACTIONS.includes(input.action)) {
+      throw new DeviceTrustPolicyError('INVALID_DEVICE_DECISION_ACTION', 'Unknown device decision action');
+    }
     // 1. F06 device trust enforcement
     if (input.deviceTrustId) {
       const check = this.verifyDeviceAccess({
@@ -1116,7 +1137,9 @@ export class DeviceTrustPolicyService {
         deviceToken: input.deviceToken ?? '',
         tenantId: input.tenantId,
         actorId: input.actorId,
+        deviceId: input.deviceId,
         vector: 'api_request',
+        now: input.now,
       });
       if (!check.allowed) {
         return {
@@ -1131,6 +1154,7 @@ export class DeviceTrustPolicyService {
       }
     }
 
+    const ts = nowIso(input.now);
     // 2. OperationId / Idempotency-Key deduplication (US-102 duplicate clicks)
     const opScopeKey = `${input.tenantId}::${input.resourceType}::${input.resourceId}::${input.idempotencyKey ?? input.operationId}`;
     const paramsHash = sha256Hex(

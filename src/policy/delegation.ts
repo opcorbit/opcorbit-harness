@@ -5,7 +5,6 @@ import {
   AuthorizationDestinationSchema,
   AuthorizationPurposeSchema,
   EpochSchema,
-  IsoTimestampSchema,
   ProjectIdSchema,
   TenantIdSchema,
   UniformNotFoundErrorSchema,
@@ -13,11 +12,16 @@ import {
 } from '@contracts/index';
 import { z } from 'zod';
 import {
+  MAX_DELEGATION_DEPTH,
+  getScopeNotBeforeMs,
+  isRootScopeGranter,
   narrowEffectiveScope,
   type AuthorizationDestination,
   type AuthorizationPurpose,
   type EffectiveAuthorizationScope,
 } from './intersection';
+import { isPolicyFieldName, isPolicyIdentifier } from './policy-names';
+import { parseClockMs, PolicyTimestampSchema } from './timestamps';
 
 export const DELEGATION_TOKEN_PREFIX = 'opcdel.v1' as const;
 
@@ -30,15 +34,16 @@ export const ScopedDelegationTokenPayloadSchema = z.object({
   granteeActorId: ActorIdSchema,
   granterActorId: ActorIdSchema,
   botInstanceId: z.string().min(3).max(64).nullable(),
-  allowedFields: z.array(z.string().min(1).max(64)).min(1),
-  allowedTools: z.array(z.string().min(1).max(128)).min(1),
+  allowedFields: z.array(z.string().min(1).max(64).refine(isPolicyFieldName)).min(1),
+  allowedTools: z.array(z.string().min(1).max(128).refine(isPolicyIdentifier)).min(1),
+  delegationDepth: z.number().int().min(1).max(MAX_DELEGATION_DEPTH).optional(),
   purpose: AuthorizationPurposeSchema,
   destination: AuthorizationDestinationSchema,
   policyEpoch: EpochSchema,
   controlEpoch: EpochSchema,
   inheritsCreatorPrivileges: z.literal(false),
-  issuedAt: IsoTimestampSchema,
-  expiresAt: IsoTimestampSchema,
+  issuedAt: PolicyTimestampSchema,
+  expiresAt: PolicyTimestampSchema,
 });
 
 export type ScopedDelegationTokenPayload = z.infer<
@@ -57,6 +62,10 @@ export interface MintDelegationTokenInput {
   opportunityId?: string;
   expiresAt?: string;
   tokenId?: string;
+  /** Required for child minting. Root minting requires an evaluated single grant and its issuer. */
+  parentToken?: string;
+  currentControlEpoch?: VerifyDelegationTokenContext['currentControlEpoch'];
+  assertNotRevokedSync?: VerifyDelegationTokenContext['assertNotRevokedSync'];
   signingSecret: string | Buffer;
   now?: Date | string;
 }
@@ -96,6 +105,7 @@ export type DelegationVerificationErrorCode =
   | 'INVALID_PAYLOAD'
   | 'BOT_CREATOR_INHERITANCE_FORBIDDEN'
   | 'TOKEN_EXPIRED'
+  | 'TOKEN_NOT_YET_VALID'
   | 'TENANT_MISMATCH'
   | 'PROJECT_MISMATCH'
   | 'OPPORTUNITY_MISMATCH'
@@ -165,22 +175,35 @@ function computeHmacSignature(
 export function mintDelegationToken(
   input: MintDelegationTokenInput,
 ): MintedDelegationToken {
+  const { effectiveScope, parentToken } = input;
+  const grantCount = effectiveScope.grantIds.length;
+  if (grantCount < 1 || grantCount > MAX_DELEGATION_DEPTH) {
+    throw new Error('Delegation depth is outside the allowed range');
+  }
+  const nowMs = parseClockMs(input.now);
+  if (!Number.isFinite(nowMs)) throw new Error('Invalid delegation clock timestamp');
+  const notBeforeMs = getScopeNotBeforeMs(effectiveScope);
+  if (notBeforeMs !== undefined && nowMs < notBeforeMs) {
+    throw new Error('Cannot mint delegation token: GRANT_NOT_YET_VALID');
+  }
+  if (parentToken === undefined && ('parentToken' in input || grantCount !== 1 ||
+    !isRootScopeGranter(effectiveScope, input.granterActorId))) {
+    throw new Error('Delegation requires a parent token or an evaluated root grant issued by the granter');
+  }
+  if (parentToken !== undefined && !isPolicyIdentifier(parentToken)) {
+    throw new Error('Invalid parent token');
+  }
+
   const secret = requireSigningSecret(input.signingSecret);
-  const nowDate =
-    input.now instanceof Date
-      ? input.now
-      : input.now
-        ? new Date(input.now)
-        : new Date();
+  const nowDate = new Date(nowMs);
   const issuedAt = nowDate.toISOString();
 
   const narrowed = narrowEffectiveScope(
-    input.effectiveScope,
+    effectiveScope,
     {
-      allowedFields: input.allowedFields ?? input.effectiveScope.allowedFields,
-      expiresAt: input.expiresAt ?? input.effectiveScope.expiresAt,
-      opportunityId:
-        input.opportunityId ?? input.effectiveScope.opportunityId ?? undefined,
+      allowedFields: input.allowedFields ?? effectiveScope.allowedFields,
+      expiresAt: input.expiresAt ?? effectiveScope.expiresAt,
+      opportunityId: input.opportunityId ?? effectiveScope.opportunityId ?? undefined,
     },
     nowDate,
   );
@@ -205,6 +228,47 @@ export function mintDelegationToken(
     );
   }
 
+  const currentControlEpoch = input.currentControlEpoch === undefined ? scope.controlEpoch : input.currentControlEpoch;
+  if (!EpochSchema.safeParse(currentControlEpoch).success || scope.controlEpoch < currentControlEpoch) {
+    throw new Error('Delegation scope has an invalid or stale control epoch');
+  }
+
+  let delegationDepth = 1;
+  if (parentToken !== undefined) {
+    const parent = verifyDelegationToken(parentToken, {
+      signingSecret: secret,
+      tenantId: scope.tenantId,
+      projectId: scope.projectId,
+      opportunityId: scope.opportunityId,
+      runId: input.runId,
+      requiredFields: scope.allowedFields,
+      purpose: scope.purpose,
+      destination: scope.destination,
+      currentPolicyEpoch: scope.policyEpoch,
+      currentControlEpoch,
+      now: nowDate,
+      assertNotRevokedSync: input.assertNotRevokedSync,
+    });
+    if (!parent.valid) throw new Error(`Invalid parent token: ${parent.code}`);
+    if (parent.payload.delegationDepth === undefined || parent.payload.granteeActorId !== input.granterActorId ||
+      parent.payload.botInstanceId !== scope.botInstanceId ||
+      parent.payload.controlEpoch !== scope.controlEpoch ||
+      Date.parse(scope.expiresAt) > Date.parse(parent.payload.expiresAt) ||
+      dedupedTools.some((tool) => !parent.payload.allowedTools.includes(tool))) {
+      throw new Error('Delegation must be authorized by its parent token');
+    }
+    delegationDepth = Math.max(grantCount, parent.payload.delegationDepth + 1);
+  } else if (input.assertNotRevokedSync !== undefined) {
+    try {
+      input.assertNotRevokedSync(`${scope.tenantId}:${scope.opportunityId}`, scope.controlEpoch);
+    } catch (cause) {
+      throw new Error('REVOKED_BY_CONTROL_PLANE', { cause });
+    }
+  }
+  if (delegationDepth > MAX_DELEGATION_DEPTH) {
+    throw new Error('Delegation depth is outside the allowed range');
+  }
+
   const tokenId =
     input.tokenId ?? `del_${crypto.randomBytes(12).toString('hex')}`;
 
@@ -219,6 +283,7 @@ export function mintDelegationToken(
     botInstanceId: scope.botInstanceId,
     allowedFields: [...scope.allowedFields],
     allowedTools: dedupedTools,
+    delegationDepth,
     purpose: scope.purpose,
     destination: scope.destination,
     policyEpoch: scope.policyEpoch,
@@ -251,7 +316,7 @@ export function verifyDelegationToken(
   context: VerifyDelegationTokenContext,
 ): VerifyDelegationTokenResult {
   const secret = requireSigningSecret(context.signingSecret);
-  const parts = token.split('.');
+  const parts = typeof token === 'string' ? token.split('.') : [];
   if (
     parts.length !== 4 ||
     `${parts[0]}.${parts[1]}` !== DELEGATION_TOKEN_PREFIX ||
@@ -318,18 +383,17 @@ export function verifyDelegationToken(
   }
 
   const payload = parsed.data;
-  const nowMs =
-    context.now instanceof Date
-      ? context.now.getTime()
-      : context.now
-        ? Date.parse(context.now)
-        : Date.now();
+  const nowMs = parseClockMs(context.now);
   if (!Number.isFinite(nowMs) || nowMs >= Date.parse(payload.expiresAt)) {
     return {
       valid: false,
       code: 'TOKEN_EXPIRED',
       message: 'Delegation token has expired',
     };
+  }
+
+  if (nowMs < Date.parse(payload.issuedAt)) {
+    return { valid: false, code: 'TOKEN_NOT_YET_VALID', message: 'Delegation token is not yet valid' };
   }
 
   if (payload.tenantId !== context.tenantId) {
@@ -384,7 +448,8 @@ export function verifyDelegationToken(
       message: 'Delegation token policyEpoch is stale',
     };
   }
-  if (payload.controlEpoch < context.currentControlEpoch) {
+  if (!EpochSchema.safeParse(context.currentControlEpoch).success ||
+    payload.controlEpoch < context.currentControlEpoch) {
     return {
       valid: false,
       code: 'CONTROL_EPOCH_STALE',
@@ -403,7 +468,7 @@ export function verifyDelegationToken(
   }
   if (context.requiredFields !== undefined) {
     const allowedSet = new Set(payload.allowedFields);
-    const missing = context.requiredFields.filter((f) => !allowedSet.has(f));
+    const missing = [...context.requiredFields].filter((field) => !allowedSet.has(field));
     if (missing.length > 0) {
       return {
         valid: false,
