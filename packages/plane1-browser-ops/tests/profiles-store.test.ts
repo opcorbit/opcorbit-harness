@@ -6,6 +6,7 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import fsp from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -941,5 +942,738 @@ describe('BrowserProfileManager — isolated persistent profile store & atomic l
     const touchedAfterRelease = await filterMgr.touchProfileOpened(locked.lease);
     expect(touchedAfterRelease.ok).toBe(false);
     if (!touchedAfterRelease.ok) expect(touchedAfterRelease.code).toBe('PROFILE_IN_USE');
+  });
+
+  it('TOCTOU-1: deterministic 3-layer dead residue (P+R+G) dual-OS interleaving race grants strictly 1 lease and leaves 0 lock leftovers', async () => {
+    const baseDir = makeTempDir('opcorbit-prof-toctou-3layer-');
+    const rootDir = path.join(baseDir, 'profiles');
+    const mgr = new BrowserProfileManager(rootDir);
+
+    const created = await mgr.createProfile({ profileId: 'tenant-3layer-race' });
+    expect(created.ok).toBe(true);
+    if (!created.ok) throw new Error('expected tenant-3layer-race');
+
+    const lockPath = path.join(created.profileDir, '.profile.lock');
+    const reclaimPath = path.join(created.profileDir, '.profile.lock.reclaim');
+    const deadPid1 = await getGuaranteedDeadPid();
+    const deadPid2 = await getGuaranteedDeadPid();
+    const deadPid3 = await getGuaranteedDeadPid();
+    const reclaimLockId = crypto.randomUUID();
+    const gcHash = crypto.createHash('sha256').update(reclaimLockId).digest('hex').slice(0, 16);
+    const gcBaseName = `.profile.lock.reclaim.${gcHash}`;
+    const gcPath = path.join(created.profileDir, gcBaseName);
+
+    fs.writeFileSync(
+      lockPath,
+      JSON.stringify({
+        schemaVersion: 1,
+        pid: deadPid1,
+        processInstanceId: crypto.randomUUID(),
+        lockId: crypto.randomUUID(),
+        sessionId: 'crashed-p',
+        acquiredAt: new Date().toISOString(),
+      }),
+      { mode: 0o600 },
+    );
+    fs.writeFileSync(
+      reclaimPath,
+      JSON.stringify({
+        schemaVersion: 1,
+        pid: deadPid2,
+        processInstanceId: crypto.randomUUID(),
+        lockId: reclaimLockId,
+        acquiredAt: new Date().toISOString(),
+      }),
+      { mode: 0o600 },
+    );
+    fs.writeFileSync(
+      gcPath,
+      JSON.stringify({
+        schemaVersion: 1,
+        pid: deadPid3,
+        processInstanceId: crypto.randomUUID(),
+        lockId: crypto.randomUUID(),
+        acquiredAt: new Date().toISOString(),
+      }),
+      { mode: 0o600 },
+    );
+
+    const workerScript = `
+      import fsp from 'node:fs/promises';
+      import path from 'node:path';
+      import readline from 'node:readline';
+      import { BrowserProfileManager } from ${JSON.stringify(PROFILES_MODULE_URL)};
+
+      const rootDir = process.argv[1];
+      const profileId = process.argv[2];
+      const sessionId = process.argv[3];
+      const gcBaseName = process.argv[4];
+      const pauseTargets = new Set((process.argv[5] || '').split(',').filter(Boolean));
+      const rl = readline.createInterface({ input: process.stdin });
+
+      const waiters = new Map();
+      const origUnlink = fsp.unlink.bind(fsp);
+      fsp.unlink = async (targetPath, ...rest) => {
+        const base = path.basename(String(targetPath));
+        let tag = null;
+        if (base === gcBaseName && pauseTargets.has('UNLINK_G')) tag = 'UNLINK_G';
+        else if (base === '.profile.lock.reclaim' && pauseTargets.has('UNLINK_R')) tag = 'UNLINK_R';
+        else if (base === '.profile.lock' && pauseTargets.has('UNLINK_P')) tag = 'UNLINK_P';
+        if (tag) {
+          pauseTargets.delete(tag);
+          await new Promise((resolve) => {
+            waiters.set(tag, resolve);
+            process.stdout.write('BARRIER:' + tag + '\\n');
+          });
+        }
+        return origUnlink(targetPath, ...rest);
+      };
+
+      const manager = new BrowserProfileManager(rootDir);
+      let lease = null;
+      process.stdout.write('READY\\n');
+
+      rl.on('line', async (line) => {
+        const cmd = line.trim();
+        if (cmd === 'GO') {
+          const res = await manager.acquireProfileLock(profileId, sessionId);
+          if (res.ok) {
+            lease = res.lease;
+            process.stdout.write('RESULT:' + JSON.stringify({ ok: true, pid: process.pid, lockId: res.lease.lockId }) + '\\n');
+          } else {
+            process.stdout.write('RESULT:' + JSON.stringify({ ok: false, code: res.code, pid: process.pid }) + '\\n');
+          }
+        } else if (cmd.startsWith('PROCEED:')) {
+          const tag = cmd.slice('PROCEED:'.length);
+          const fn = waiters.get(tag);
+          if (fn) {
+            waiters.delete(tag);
+            fn();
+          }
+        } else if (cmd === 'RELEASE') {
+          if (lease) {
+            await manager.releaseProfileLock(lease);
+            lease = null;
+          }
+          rl.close();
+          process.exit(0);
+        }
+      });
+    `;
+
+    interface BarrierWorker {
+      child: ChildProcessWithoutNullStreams;
+      ready: Promise<void>;
+      result: Promise<LockRaceWorkerResult>;
+      exit: Promise<void>;
+      waitBarrier: (tag: string) => Promise<void>;
+      waitBarrierOrResult: () => Promise<{ kind: 'barrier'; tag: string } | { kind: 'result'; result: LockRaceWorkerResult }>;
+      send: (cmd: string) => void;
+    }
+
+    const spawnBarrierWorker = (sessionId: string, pauseCsv: string): BarrierWorker => {
+      const child = spawn(
+        process.execPath,
+        ['--input-type=module', '-e', workerScript, rootDir, 'tenant-3layer-race', sessionId, gcBaseName, pauseCsv],
+        { stdio: ['pipe', 'pipe', 'pipe'] },
+      );
+      let stderr = '';
+      child.stderr.on('data', (chunk: Buffer) => { stderr += chunk.toString('utf8'); });
+
+      let resolveReady!: () => void;
+      let rejectReady!: (err: Error) => void;
+      const ready = new Promise<void>((res, rej) => { resolveReady = res; rejectReady = rej; });
+
+      let resolveResult!: (val: LockRaceWorkerResult) => void;
+      let rejectResult!: (err: Error) => void;
+      const result = new Promise<LockRaceWorkerResult>((res, rej) => { resolveResult = res; rejectResult = rej; });
+
+      const seenBarriers = new Set<string>();
+      const barrierWaiters = new Map<string, () => void>();
+      let anyEventWaiter: ((ev: { kind: 'barrier'; tag: string } | { kind: 'result'; result: LockRaceWorkerResult }) => void) | null = null;
+      const queuedEvents: Array<{ kind: 'barrier'; tag: string } | { kind: 'result'; result: LockRaceWorkerResult }> = [];
+
+      const pushEvent = (ev: { kind: 'barrier'; tag: string } | { kind: 'result'; result: LockRaceWorkerResult }) => {
+        if (anyEventWaiter) {
+          const fn = anyEventWaiter;
+          anyEventWaiter = null;
+          fn(ev);
+        } else {
+          queuedEvents.push(ev);
+        }
+      };
+
+      const exit = new Promise<void>((resolve, reject) => {
+        child.on('error', (err) => { rejectReady(err); rejectResult(err); reject(err); });
+        child.on('exit', (code) => {
+          if (code !== 0) {
+            const err = new Error(`Barrier worker ${sessionId} exited ${code}: ${stderr}`);
+            rejectReady(err);
+            rejectResult(err);
+            reject(err);
+          } else {
+            resolve();
+          }
+        });
+      });
+
+      let stdoutBuf = '';
+      child.stdout.on('data', (chunk: Buffer) => {
+        stdoutBuf += chunk.toString('utf8');
+        const lines = stdoutBuf.split('\n');
+        stdoutBuf = lines.pop() ?? '';
+        for (const line of lines) {
+          if (line === 'READY') {
+            resolveReady();
+          } else if (line.startsWith('BARRIER:')) {
+            const tag = line.slice('BARRIER:'.length);
+            seenBarriers.add(tag);
+            const fn = barrierWaiters.get(tag);
+            if (fn) {
+              barrierWaiters.delete(tag);
+              fn();
+            }
+            pushEvent({ kind: 'barrier', tag });
+          } else if (line.startsWith('RESULT:')) {
+            const parsed = JSON.parse(line.slice('RESULT:'.length)) as LockRaceWorkerResult;
+            resolveResult(parsed);
+            pushEvent({ kind: 'result', result: parsed });
+          }
+        }
+      });
+
+      return {
+        child,
+        ready,
+        result,
+        exit,
+        waitBarrier: (tag: string) =>
+          seenBarriers.has(tag) ? Promise.resolve() : new Promise<void>((res) => { barrierWaiters.set(tag, res); }),
+        waitBarrierOrResult: () => {
+          const next = queuedEvents.shift();
+          if (next) return Promise.resolve(next);
+          return new Promise((res) => { anyEventWaiter = res; });
+        },
+        send: (cmd: string) => { child.stdin.write(`${cmd}\n`); },
+      };
+    };
+
+    const workerA = spawnBarrierWorker('worker-a', 'UNLINK_R');
+    const workerB = spawnBarrierWorker('worker-b', 'UNLINK_G,UNLINK_R,UNLINK_P');
+
+    try {
+      await Promise.all([workerA.ready, workerB.ready]);
+
+      // Start Worker B first:
+      // - On unpatched code, B pauses at UNLINK_G (about to unlink G without protection).
+      // - On patched code, B NEVER unlinks G before retiring R; it claims G.1 via O_EXCL and pauses at UNLINK_R.
+      workerB.send('GO');
+      const firstEvB = await workerB.waitBarrierOrResult();
+      expect(firstEvB.kind).toBe('barrier');
+
+      if (firstEvB.kind === 'barrier' && firstEvB.tag === 'UNLINK_G') {
+        // Unpatched path: let A claim G_A and pause right before UNLINK_R, then let B clobber G_A and pause before UNLINK_P.
+        workerA.send('GO');
+        await workerA.waitBarrier('UNLINK_R');
+        workerB.send('PROCEED:UNLINK_G');
+        await workerB.waitBarrier('UNLINK_R');
+        workerB.send('PROCEED:UNLINK_R');
+        await workerB.waitBarrier('UNLINK_P');
+        workerA.send('PROCEED:UNLINK_R');
+        await workerA.result;
+        workerB.send('PROCEED:UNLINK_P');
+      } else if (firstEvB.kind === 'barrier' && firstEvB.tag === 'UNLINK_R') {
+        // Patched path: B holds live G.1 while paused at UNLINK_R. Start A; A must observe live G.1 and fail closed!
+        workerA.send('GO');
+        const resA = await workerA.result;
+        expect(resA.ok).toBe(false);
+        expect(resA.code).toBe('PROFILE_IN_USE');
+        workerB.send('PROCEED:UNLINK_R');
+        // After retiring dead R, B cleans up retired dead G before moving on to UNLINK_P.
+        await workerB.waitBarrier('UNLINK_G');
+        workerB.send('PROCEED:UNLINK_G');
+        await workerB.waitBarrier('UNLINK_P');
+        workerB.send('PROCEED:UNLINK_P');
+      }
+
+      const [resA, resB] = await Promise.all([workerA.result, workerB.result]);
+      const results = [resA, resB];
+      const winners = results.filter((r) => r.ok);
+      const losers = results.filter((r) => !r.ok && r.code === 'PROFILE_IN_USE');
+
+      expect(winners).toHaveLength(1);
+      expect(losers).toHaveLength(1);
+
+      // Before release: disk lockId matches winner and a 3rd OS process gets PROFILE_IN_USE
+      const winner = winners[0]!;
+      const diskRecord = JSON.parse(fs.readFileSync(lockPath, 'utf8')) as { lockId: string; pid: number };
+      expect(diskRecord.lockId).toBe(winner.lockId);
+      expect(diskRecord.pid).toBe(winner.pid);
+
+      const thirdProc = await runConcurrentOsProcessLockRace(rootDir, 'tenant-3layer-race', 1);
+      expect(thirdProc).toHaveLength(1);
+      expect(thirdProc[0]?.ok).toBe(false);
+      expect(thirdProc[0]?.code).toBe('PROFILE_IN_USE');
+
+      workerA.send('RELEASE');
+      workerB.send('RELEASE');
+      await Promise.all([workerA.exit, workerB.exit]);
+
+      // After release: zero .profile.lock* leftovers and clean re-acquire
+      expect(fs.readdirSync(created.profileDir).filter((n) => n.startsWith('.profile.lock'))).toEqual([]);
+      const reacquired = await mgr.acquireProfileLock('tenant-3layer-race', 'sess-after-race');
+      expect(reacquired.ok).toBe(true);
+      if (reacquired.ok) {
+        await mgr.releaseProfileLock(reacquired.lease);
+      }
+      expect(fs.readdirSync(created.profileDir).filter((n) => n.startsWith('.profile.lock'))).toEqual([]);
+    } finally {
+      for (const w of [workerA, workerB]) {
+        w.exit.catch(() => undefined);
+        w.result.catch(() => undefined);
+        w.ready.catch(() => undefined);
+        if (w.child.exitCode === null) w.child.kill('SIGKILL');
+      }
+    }
+  });
+
+  it('TOCTOU-2: post-claim generation check aborts late reclaimer without touching winner P/R or leaking G.1', async () => {
+    const baseDir = makeTempDir('opcorbit-prof-toctou-late-');
+    const rootDir = path.join(baseDir, 'profiles');
+    const mgr = new BrowserProfileManager(rootDir);
+
+    const created = await mgr.createProfile({ profileId: 'tenant-late-reclaim' });
+    expect(created.ok).toBe(true);
+    if (!created.ok) throw new Error('expected tenant-late-reclaim');
+
+    const lockPath = path.join(created.profileDir, '.profile.lock');
+    const reclaimPath = path.join(created.profileDir, '.profile.lock.reclaim');
+    const deadPid1 = await getGuaranteedDeadPid();
+    const deadPid2 = await getGuaranteedDeadPid();
+    const deadPid3 = await getGuaranteedDeadPid();
+    const reclaimLockId = crypto.randomUUID();
+    const gcHash = crypto.createHash('sha256').update(reclaimLockId).digest('hex').slice(0, 16);
+    const gcSlot0 = path.join(created.profileDir, `.profile.lock.reclaim.${gcHash}`);
+    const gcSlot1Name = `.profile.lock.reclaim.${gcHash}.1`;
+
+    fs.writeFileSync(
+      lockPath,
+      JSON.stringify({
+        schemaVersion: 1,
+        pid: deadPid1,
+        processInstanceId: crypto.randomUUID(),
+        lockId: crypto.randomUUID(),
+        sessionId: 'crashed-p',
+        acquiredAt: new Date().toISOString(),
+      }),
+      { mode: 0o600 },
+    );
+    fs.writeFileSync(
+      reclaimPath,
+      JSON.stringify({
+        schemaVersion: 1,
+        pid: deadPid2,
+        processInstanceId: crypto.randomUUID(),
+        lockId: reclaimLockId,
+        acquiredAt: new Date().toISOString(),
+      }),
+      { mode: 0o600 },
+    );
+    fs.writeFileSync(
+      gcSlot0,
+      JSON.stringify({
+        schemaVersion: 1,
+        pid: deadPid3,
+        processInstanceId: crypto.randomUUID(),
+        lockId: crypto.randomUUID(),
+        acquiredAt: new Date().toISOString(),
+      }),
+      { mode: 0o600 },
+    );
+
+    const lateWorkerScript = `
+      import fsp from 'node:fs/promises';
+      import path from 'node:path';
+      import readline from 'node:readline';
+      import { BrowserProfileManager } from ${JSON.stringify(PROFILES_MODULE_URL)};
+
+      const rootDir = process.argv[1];
+      const profileId = process.argv[2];
+      const gcSlot1Name = process.argv[3];
+      const rl = readline.createInterface({ input: process.stdin });
+
+      let proceedSlot1 = null;
+      let paused = false;
+      const origOpen = fsp.open.bind(fsp);
+      fsp.open = async (targetPath, ...rest) => {
+        if (!paused && path.basename(String(targetPath)) === gcSlot1Name) {
+          paused = true;
+          await new Promise((resolve) => {
+            proceedSlot1 = resolve;
+            process.stdout.write('PAUSED_BEFORE_SLOT1\\n');
+          });
+        }
+        return origOpen(targetPath, ...rest);
+      };
+
+      const manager = new BrowserProfileManager(rootDir);
+      process.stdout.write('READY\\n');
+
+      rl.on('line', async (line) => {
+        const cmd = line.trim();
+        if (cmd === 'GO') {
+          const res = await manager.acquireProfileLock(profileId, 'late-worker');
+          process.stdout.write('RESULT:' + JSON.stringify(res.ok ? { ok: true, lockId: res.lease.lockId } : { ok: false, code: res.code }) + '\\n');
+          rl.close();
+          process.exit(0);
+        } else if (cmd === 'PROCEED' && proceedSlot1) {
+          const fn = proceedSlot1;
+          proceedSlot1 = null;
+          fn();
+        }
+      });
+    `;
+
+    const child = spawn(
+      process.execPath,
+      ['--input-type=module', '-e', lateWorkerScript, rootDir, 'tenant-late-reclaim', gcSlot1Name],
+      { stdio: ['pipe', 'pipe', 'pipe'] },
+    );
+    let stderr = '';
+    child.stderr.on('data', (c: Buffer) => { stderr += c.toString('utf8'); });
+
+    let resolveReady!: () => void;
+    let resolvePaused!: () => void;
+    let rejectPaused!: (err: Error) => void;
+    let resolveResult!: (v: { ok: boolean; code?: string; lockId?: string }) => void;
+    const readyP = new Promise<void>((r) => { resolveReady = r; });
+    const pausedP = new Promise<void>((r, rej) => { resolvePaused = r; rejectPaused = rej; });
+    const resultP = new Promise<{ ok: boolean; code?: string; lockId?: string }>((r) => { resolveResult = r; });
+    const exitP = new Promise<void>((resolve, reject) => {
+      child.on('exit', (code) => {
+        rejectPaused(new Error(`late worker exited (${code}) before reaching PAUSED_BEFORE_SLOT1`));
+        if (code === 0) resolve();
+        else reject(new Error(`late worker exited ${code}: ${stderr}`));
+      });
+    });
+
+    let buf = '';
+    child.stdout.on('data', (chunk: Buffer) => {
+      buf += chunk.toString('utf8');
+      const lines = buf.split('\n');
+      buf = lines.pop() ?? '';
+      for (const line of lines) {
+        if (line === 'READY') resolveReady();
+        else if (line === 'PAUSED_BEFORE_SLOT1') resolvePaused();
+        else if (line.startsWith('RESULT:')) resolveResult(JSON.parse(line.slice('RESULT:'.length)) as { ok: boolean; code?: string; lockId?: string });
+      }
+    });
+
+    try {
+      await readyP;
+      child.stdin.write('GO\n');
+      await pausedP;
+
+      // While late worker is paused right before claiming G.1, winner finishes full reclaim and holds live P
+      const winner = await mgr.acquireProfileLock('tenant-late-reclaim', 'sess-winner');
+      expect(winner.ok).toBe(true);
+      if (!winner.ok) throw new Error('expected winner');
+
+      // Resume late worker: it creates G.1, re-reads R (gone!), aborts without touching P, cleans up its own G.1
+      child.stdin.write('PROCEED\n');
+      const lateRes = await resultP;
+      await exitP;
+
+      expect(lateRes.ok).toBe(false);
+      expect(lateRes.code).toBe('PROFILE_IN_USE');
+
+      // Winner's primary lock is intact and zero reclaim/GC files remain
+      const lockFilesWhileHeld = fs.readdirSync(created.profileDir).filter((n) => n.startsWith('.profile.lock'));
+      expect(lockFilesWhileHeld).toEqual(['.profile.lock']);
+      const diskRecord = JSON.parse(fs.readFileSync(lockPath, 'utf8')) as { lockId: string };
+      expect(diskRecord.lockId).toBe(winner.lease.lockId);
+
+      await mgr.releaseProfileLock(winner.lease);
+      expect(fs.readdirSync(created.profileDir).filter((n) => n.startsWith('.profile.lock'))).toEqual([]);
+    } finally {
+      if (child.exitCode === null) child.kill('SIGKILL');
+    }
+  });
+
+  it('TOCTOU-3: heals chained dead GC slots (G + G.1 -> G.2) and fails closed on depth cap, live/symlink/corrupt GC slots', async () => {
+    const baseDir = makeTempDir('opcorbit-prof-toctou-gc-guards-');
+    const rootDir = path.join(baseDir, 'profiles');
+    const mgr = new BrowserProfileManager(rootDir);
+
+    const created = await mgr.createProfile({ profileId: 'tenant-gc-guards' });
+    expect(created.ok).toBe(true);
+    if (!created.ok) throw new Error('expected tenant-gc-guards');
+
+    const lockPath = path.join(created.profileDir, '.profile.lock');
+    const reclaimPath = path.join(created.profileDir, '.profile.lock.reclaim');
+    const deadPid = await getGuaranteedDeadPid();
+    const sentinel = path.join(baseDir, 'sentinel.txt');
+    fs.writeFileSync(sentinel, 'do-not-touch', 'utf8');
+
+    const writeLockFile = (
+      target: string,
+      pid: number,
+      lockId: string = crypto.randomUUID(),
+      instanceId: string = crypto.randomUUID(),
+    ) => {
+      fs.writeFileSync(
+        target,
+        JSON.stringify({
+          schemaVersion: 1,
+          pid,
+          processInstanceId: instanceId,
+          lockId,
+          acquiredAt: new Date().toISOString(),
+        }),
+        { mode: 0o600 },
+      );
+    };
+
+    const cleanLockFiles = () => {
+      for (const name of fs.readdirSync(created.profileDir)) {
+        if (name.startsWith('.profile.lock')) {
+          fs.unlinkSync(path.join(created.profileDir, name));
+        }
+      }
+    };
+
+    // (1) Chained mid-reclaim crash residue: P_dead + R_dead + G_dead + G.1_dead heals cleanly via G.2 with zero leftovers
+    const reclaimIdChain = crypto.randomUUID();
+    const gcHashChain = crypto.createHash('sha256').update(reclaimIdChain).digest('hex').slice(0, 16);
+    writeLockFile(lockPath, deadPid);
+    writeLockFile(reclaimPath, deadPid, reclaimIdChain);
+    writeLockFile(path.join(created.profileDir, `.profile.lock.reclaim.${gcHashChain}`), deadPid);
+    writeLockFile(path.join(created.profileDir, `.profile.lock.reclaim.${gcHashChain}.1`), deadPid);
+
+    const healedChain = await mgr.acquireProfileLock('tenant-gc-guards', 'sess-chain');
+    expect(healedChain.ok).toBe(true);
+    if (healedChain.ok) await mgr.releaseProfileLock(healedChain.lease);
+    expect(fs.readdirSync(created.profileDir).filter((n) => n.startsWith('.profile.lock'))).toEqual([]);
+
+    // (2) Depth-cap Fail-Closed (32 dead slots G..G.31 -> PROFILE_IN_USE, zero disk modification, no G.32)
+    const reclaimIdCap = crypto.randomUUID();
+    const gcHashCap = crypto.createHash('sha256').update(reclaimIdCap).digest('hex').slice(0, 16);
+    writeLockFile(lockPath, deadPid);
+    writeLockFile(reclaimPath, deadPid, reclaimIdCap);
+    for (let k = 0; k < 32; k += 1) {
+      const slotName = k === 0 ? `.profile.lock.reclaim.${gcHashCap}` : `.profile.lock.reclaim.${gcHashCap}.${k}`;
+      writeLockFile(path.join(created.profileDir, slotName), deadPid);
+    }
+    const beforeCapEntries = fs.readdirSync(created.profileDir).filter((n) => n.startsWith('.profile.lock')).sort();
+    const capRes = await mgr.acquireProfileLock('tenant-gc-guards', 'sess-cap');
+    expect(capRes.ok).toBe(false);
+    if (!capRes.ok) expect(capRes.code).toBe('PROFILE_IN_USE');
+    expect(fs.readdirSync(created.profileDir).filter((n) => n.startsWith('.profile.lock')).sort()).toEqual(beforeCapEntries);
+    cleanLockFiles();
+
+    // (3) Live G fails closed as PROFILE_IN_USE and stays untouched
+    const liveHolder = spawn(process.execPath, ['-e', 'setInterval(() => {}, 60_000)'], { stdio: 'ignore' });
+    try {
+      const livePid = liveHolder.pid!;
+      const reclaimIdLiveG = crypto.randomUUID();
+      const gcHashLiveG = crypto.createHash('sha256').update(reclaimIdLiveG).digest('hex').slice(0, 16);
+      const liveGPath = path.join(created.profileDir, `.profile.lock.reclaim.${gcHashLiveG}`);
+      writeLockFile(lockPath, deadPid);
+      writeLockFile(reclaimPath, deadPid, reclaimIdLiveG);
+      writeLockFile(liveGPath, livePid, 'live-g-lock-id');
+
+      const resLiveG = await mgr.acquireProfileLock('tenant-gc-guards', 'sess-live-g');
+      expect(resLiveG.ok).toBe(false);
+      if (!resLiveG.ok) expect(resLiveG.code).toBe('PROFILE_IN_USE');
+      expect((JSON.parse(fs.readFileSync(liveGPath, 'utf8')) as { lockId: string }).lockId).toBe('live-g-lock-id');
+      expect(fs.existsSync(`${liveGPath}.1`)).toBe(false);
+      cleanLockFiles();
+
+      // (4) Live R and live P negative controls
+      writeLockFile(lockPath, deadPid);
+      writeLockFile(reclaimPath, livePid, 'live-r-lock-id');
+      const resLiveR = await mgr.acquireProfileLock('tenant-gc-guards', 'sess-live-r');
+      expect(resLiveR.ok).toBe(false);
+      if (!resLiveR.ok) expect(resLiveR.code).toBe('PROFILE_IN_USE');
+      expect((JSON.parse(fs.readFileSync(reclaimPath, 'utf8')) as { lockId: string }).lockId).toBe('live-r-lock-id');
+      cleanLockFiles();
+
+      writeLockFile(lockPath, livePid, 'live-p-lock-id');
+      const resLiveP = await mgr.acquireProfileLock('tenant-gc-guards', 'sess-live-p');
+      expect(resLiveP.ok).toBe(false);
+      if (!resLiveP.ok) expect(resLiveP.code).toBe('PROFILE_IN_USE');
+      expect((JSON.parse(fs.readFileSync(lockPath, 'utf8')) as { lockId: string }).lockId).toBe('live-p-lock-id');
+      cleanLockFiles();
+    } finally {
+      liveHolder.kill('SIGKILL');
+    }
+
+    // (5) Symlink GC slot (slot 0 existing target, slot 0 dangling, slot 1 symlink) -> PROFILE_PATH_UNSAFE, never followed
+    const reclaimIdSym = crypto.randomUUID();
+    const gcHashSym = crypto.createHash('sha256').update(reclaimIdSym).digest('hex').slice(0, 16);
+    const gcSym0 = path.join(created.profileDir, `.profile.lock.reclaim.${gcHashSym}`);
+    const gcSym1 = `${gcSym0}.1`;
+
+    writeLockFile(lockPath, deadPid);
+    writeLockFile(reclaimPath, deadPid, reclaimIdSym);
+    fs.symlinkSync(sentinel, gcSym0);
+    const resSym0 = await mgr.acquireProfileLock('tenant-gc-guards', 'sess-sym0');
+    expect(resSym0.ok).toBe(false);
+    if (!resSym0.ok) expect(resSym0.code).toBe('PROFILE_PATH_UNSAFE');
+    expect(fs.readFileSync(sentinel, 'utf8')).toBe('do-not-touch');
+    expect(fs.existsSync(gcSym1)).toBe(false);
+    fs.unlinkSync(gcSym0);
+
+    fs.symlinkSync(path.join(baseDir, 'nonexistent-gc-target'), gcSym0);
+    const resSym0Dangling = await mgr.acquireProfileLock('tenant-gc-guards', 'sess-sym0-dangling');
+    expect(resSym0Dangling.ok).toBe(false);
+    if (!resSym0Dangling.ok) expect(resSym0Dangling.code).toBe('PROFILE_PATH_UNSAFE');
+    fs.unlinkSync(gcSym0);
+
+    writeLockFile(gcSym0, deadPid);
+    fs.symlinkSync(sentinel, gcSym1);
+    const resSym1 = await mgr.acquireProfileLock('tenant-gc-guards', 'sess-sym1');
+    expect(resSym1.ok).toBe(false);
+    if (!resSym1.ok) expect(resSym1.code).toBe('PROFILE_PATH_UNSAFE');
+    expect(fs.readFileSync(sentinel, 'utf8')).toBe('do-not-touch');
+    cleanLockFiles();
+
+    // (6) Corrupt GC slot (slot 0 & slot 1) -> PROFILE_IN_USE, untouched, does not advance
+    const reclaimIdCorrupt = crypto.randomUUID();
+    const gcHashCorrupt = crypto.createHash('sha256').update(reclaimIdCorrupt).digest('hex').slice(0, 16);
+    const gcCorrupt0 = path.join(created.profileDir, `.profile.lock.reclaim.${gcHashCorrupt}`);
+    const gcCorrupt1 = `${gcCorrupt0}.1`;
+
+    writeLockFile(lockPath, deadPid);
+    writeLockFile(reclaimPath, deadPid, reclaimIdCorrupt);
+    fs.writeFileSync(gcCorrupt0, '{corrupt-gc-0', { mode: 0o600 });
+    const resCorrupt0 = await mgr.acquireProfileLock('tenant-gc-guards', 'sess-corrupt0');
+    expect(resCorrupt0.ok).toBe(false);
+    if (!resCorrupt0.ok) expect(resCorrupt0.code).toBe('PROFILE_IN_USE');
+    expect(fs.readFileSync(gcCorrupt0, 'utf8')).toBe('{corrupt-gc-0');
+    expect(fs.existsSync(gcCorrupt1)).toBe(false);
+
+    writeLockFile(gcCorrupt0, deadPid);
+    fs.writeFileSync(gcCorrupt1, '{corrupt-gc-1', { mode: 0o600 });
+    const resCorrupt1 = await mgr.acquireProfileLock('tenant-gc-guards', 'sess-corrupt1');
+    expect(resCorrupt1.ok).toBe(false);
+    if (!resCorrupt1.ok) expect(resCorrupt1.code).toBe('PROFILE_IN_USE');
+    expect(fs.readFileSync(gcCorrupt1, 'utf8')).toBe('{corrupt-gc-1');
+    expect(fs.existsSync(`${gcCorrupt0}.2`)).toBe(false);
+    cleanLockFiles();
+
+    // (7) deleteProfile also heals chained dead GC slots (P + R + G + G.1) cleanly
+    const reclaimIdDel = crypto.randomUUID();
+    const gcHashDel = crypto.createHash('sha256').update(reclaimIdDel).digest('hex').slice(0, 16);
+    writeLockFile(lockPath, deadPid);
+    writeLockFile(reclaimPath, deadPid, reclaimIdDel);
+    writeLockFile(path.join(created.profileDir, `.profile.lock.reclaim.${gcHashDel}`), deadPid);
+    writeLockFile(path.join(created.profileDir, `.profile.lock.reclaim.${gcHashDel}.1`), deadPid);
+    const delChained = await mgr.deleteProfile({ profileId: 'tenant-gc-guards' });
+    expect(delChained.ok).toBe(true);
+    expect(fs.existsSync(created.profileDir)).toBe(false);
+  });
+
+  it('TOCTOU-4: concurrent same-lease double-release coalesces into a single unlink and never deletes a successor live lock', async () => {
+    const baseDir = makeTempDir('opcorbit-prof-toctou-double-rel-');
+    const rootDir = path.join(baseDir, 'profiles');
+    const mgr1 = new BrowserProfileManager(rootDir);
+    const mgr2 = new BrowserProfileManager(rootDir);
+
+    const created = await mgr1.createProfile({ profileId: 'tenant-double-release' });
+    expect(created.ok).toBe(true);
+    if (!created.ok) throw new Error('expected tenant-double-release');
+
+    const acquired1 = await mgr1.acquireProfileLock('tenant-double-release', 'sess-1');
+    expect(acquired1.ok).toBe(true);
+    if (!acquired1.ok) throw new Error('expected acquired1');
+
+    const targetLockPath = acquired1.lease.lockPath;
+    const origOpen = fsp.open.bind(fsp);
+    const origUnlink = fsp.unlink.bind(fsp);
+    const readDonePromises: Array<Promise<void>> = [];
+    let unlinkCalls = 0;
+    let releaseSecondUnlink!: () => void;
+    const secondUnlinkGate = new Promise<void>((resolve) => {
+      releaseSecondUnlink = resolve;
+    });
+
+    fsp.open = (async (filePath: fs.PathLike, flags?: string | number, mode?: fs.Mode) => {
+      const handle = await origOpen(filePath, flags, mode);
+      if (String(filePath) === targetLockPath && typeof flags === 'number' && (flags & fs.constants.O_CREAT) === 0) {
+        let resolveDone!: () => void;
+        readDonePromises.push(new Promise<void>((res) => { resolveDone = res; }));
+        const origClose = handle.close.bind(handle);
+        handle.close = async () => {
+          try {
+            return await origClose();
+          } finally {
+            resolveDone();
+          }
+        };
+      }
+      return handle;
+    }) as typeof fsp.open;
+
+    fsp.unlink = (async (filePath: fs.PathLike) => {
+      if (String(filePath) === targetLockPath) {
+        unlinkCalls += 1;
+        const myCall = unlinkCalls;
+        if (myCall === 1) {
+          // Wait until every synchronously-started reader has finished reading lease1 before Call #1 unlinks.
+          await Promise.all(readDonePromises);
+          return origUnlink(filePath);
+        }
+        // Delay any duplicate second unlink until AFTER successor acquires lease2!
+        await secondUnlinkGate;
+        return origUnlink(filePath);
+      }
+      return origUnlink(filePath);
+    }) as typeof fsp.unlink;
+
+    try {
+      // Trigger two concurrent releases for the exact same lease across two manager instances
+      const rel1 = mgr1.releaseProfileLock(acquired1.lease);
+      const rel2 = mgr2.releaseProfileLock(acquired1.lease);
+
+      await rel1;
+
+      // Successor acquires a fresh live lock immediately after first release finishes
+      const acquired2 = await mgr2.acquireProfileLock('tenant-double-release', 'sess-2');
+      expect(acquired2.ok).toBe(true);
+      if (!acquired2.ok) throw new Error('expected acquired2');
+
+      // Allow any delayed duplicate unlink (on unpatched code) to execute now
+      releaseSecondUnlink();
+      await rel2;
+
+      // Successor's live lock MUST remain intact on disk with exact lockId
+      expect(fs.existsSync(targetLockPath)).toBe(true);
+      expect(unlinkCalls).toBe(1);
+      const diskAfter = JSON.parse(fs.readFileSync(targetLockPath, 'utf8')) as { lockId: string };
+      expect(diskAfter.lockId).toBe(acquired2.lease.lockId);
+
+      // A 3rd OS process must still be rejected with PROFILE_IN_USE
+      const thirdProc = await runConcurrentOsProcessLockRace(rootDir, 'tenant-double-release', 1);
+      expect(thirdProc).toHaveLength(1);
+      expect(thirdProc[0]?.ok).toBe(false);
+      expect(thirdProc[0]?.code).toBe('PROFILE_IN_USE');
+
+      // Delayed post-release call for stale lease1 must be a no-op and never touch lease2
+      await mgr1.releaseProfileLock(acquired1.lease);
+      expect(unlinkCalls).toBe(1);
+      expect(fs.existsSync(targetLockPath)).toBe(true);
+      expect((JSON.parse(fs.readFileSync(targetLockPath, 'utf8')) as { lockId: string }).lockId).toBe(acquired2.lease.lockId);
+
+      // Clean release of lease2 leaves 0 leftovers
+      fsp.open = origOpen;
+      fsp.unlink = origUnlink;
+      await mgr2.releaseProfileLock(acquired2.lease);
+      expect(fs.readdirSync(created.profileDir).filter((n) => n.startsWith('.profile.lock'))).toEqual([]);
+    } finally {
+      releaseSecondUnlink();
+      fsp.open = origOpen;
+      fsp.unlink = origUnlink;
+    }
   });
 });

@@ -25,10 +25,12 @@ import {
 
 const CURRENT_PROCESS_INSTANCE_ID = crypto.randomUUID();
 const processActiveLocks = new Map<string, string>();
+const inFlightLeaseReleases = new Map<string, Promise<void>>();
 const O_NOFOLLOW = fs.constants.O_NOFOLLOW ?? 0;
 const CASE_INSENSITIVE_FS = process.platform === 'darwin' || process.platform === 'win32';
 const PRIMARY_LOCK_FILE = '.profile.lock';
 const RECLAIM_LOCK_FILE = '.profile.lock.reclaim';
+const MAX_RECLAIM_GC_CHAIN_DEPTH = 32;
 
 const LockRecordSchema = z.object({
   schemaVersion: z.literal(1),
@@ -310,6 +312,15 @@ async function inspectSafeChildDir(
   }
 }
 
+function leaseReleaseKey(lockPath: string, lockId: string): string {
+  return `${lockPath}\0${lockId}`;
+}
+
+function getReclaimGcSlotPath(realProfileDir: string, gcHash: string, slot: number): string {
+  const baseName = `${RECLAIM_LOCK_FILE}.${gcHash}`;
+  return path.join(realProfileDir, slot === 0 ? baseName : `${baseName}.${slot}`);
+}
+
 async function swapStaleLock(
   filePath: string,
   expectedLockId: string,
@@ -320,12 +331,64 @@ async function swapStaleLock(
   if (current.status !== 'ok' || current.data.lockId !== expectedLockId) {
     return fail(current.status === 'unsafe' ? 'PROFILE_PATH_UNSAFE' : 'PROFILE_IN_USE', 'Lock changed or unsafe', profileId);
   }
-  await fsp.unlink(filePath).catch((error) => {
-    if (errCode(error) !== 'ENOENT') throw error;
-  });
+  try {
+    await fsp.unlink(filePath);
+  } catch (error) {
+    if (errCode(error) === 'ENOENT') {
+      return fail('PROFILE_IN_USE', 'Lock disappeared concurrently', profileId);
+    }
+    throw error;
+  }
   const created = await writeExclusive0600(filePath, `${JSON.stringify(nextRecord)}\n`, true);
   if (created === 'created') return { ok: true };
   return fail(created === 'unsafe' ? 'PROFILE_PATH_UNSAFE' : 'PROFILE_IN_USE', 'Lock race lost or unsafe', profileId);
+}
+
+async function claimReclaimGcSlot(
+  profileId: ProfileId,
+  realProfileDir: string,
+  gcHash: string,
+  gcRecord: ProfileLockRecord,
+): Promise<
+  | { ok: true; claimedGcPath: string; deadGcSlots: Array<{ path: string; lockId: string }> }
+  | ProfileErrorResult
+> {
+  const gcContent = `${JSON.stringify(gcRecord)}\n`;
+  const deadGcSlots: Array<{ path: string; lockId: string }> = [];
+
+  for (let slot = 0; slot < MAX_RECLAIM_GC_CHAIN_DEPTH; slot += 1) {
+    const slotPath = getReclaimGcSlotPath(realProfileDir, gcHash, slot);
+    const created = await writeExclusive0600(slotPath, gcContent, true);
+    if (created === 'created') {
+      return { ok: true, claimedGcPath: slotPath, deadGcSlots };
+    }
+    if (created === 'unsafe') {
+      return fail('PROFILE_PATH_UNSAFE', 'Reclaim GC lock path is unsafe', profileId);
+    }
+
+    const linkStat = await fsp.lstat(slotPath).catch((error) => (errCode(error) === 'ENOENT' ? null : ('ERR' as const)));
+    if (linkStat === 'ERR') {
+      return fail('PROFILE_PATH_UNSAFE', 'Cannot inspect reclaim GC lock slot', profileId);
+    }
+    if (linkStat === null) {
+      return fail('PROFILE_IN_USE', 'Reclaim GC lock slot changed concurrently', profileId);
+    }
+    if (linkStat.isSymbolicLink() || !linkStat.isFile()) {
+      return fail('PROFILE_PATH_UNSAFE', 'Reclaim GC lock slot is a symlink or non-file', profileId);
+    }
+
+    const existing = await readJsonNoFollow(slotPath, LockRecordSchema);
+    if (existing.status === 'unsafe') {
+      return fail('PROFILE_PATH_UNSAFE', 'Reclaim GC lock slot is unsafe', profileId);
+    }
+    if (existing.status !== 'ok' || !isLockHolderDead(existing.data, realProfileDir)) {
+      return fail('PROFILE_IN_USE', 'Stale reclaim cleanup active or corrupt', profileId);
+    }
+
+    deadGcSlots.push({ path: slotPath, lockId: existing.data.lockId });
+  }
+
+  return fail('PROFILE_IN_USE', 'Reclaim GC slot chain depth exceeded', profileId);
 }
 
 async function reclaimPrimaryLock(
@@ -337,39 +400,67 @@ async function reclaimPrimaryLock(
 ): Promise<{ ok: true } | ProfileErrorResult> {
   const reclaimPath = path.join(realProfileDir, RECLAIM_LOCK_FILE);
   const reclaimRecord = createLockRecord(crypto.randomUUID());
-  const rc = await writeExclusive0600(reclaimPath, `${JSON.stringify(reclaimRecord)}\n`, true);
+  const reclaimContent = `${JSON.stringify(reclaimRecord)}\n`;
+  const rc = await writeExclusive0600(reclaimPath, reclaimContent, true);
   if (rc === 'unsafe') return fail('PROFILE_PATH_UNSAFE', 'Reclaim lock path is unsafe', profileId);
 
-  if (rc === 'exists') {
-    const existing = await readJsonNoFollow(reclaimPath, LockRecordSchema);
-    if (existing.status !== 'ok' || !isLockHolderDead(existing.data, realProfileDir)) {
-      return fail(existing.status === 'unsafe' ? 'PROFILE_PATH_UNSAFE' : 'PROFILE_IN_USE', 'Reclaim lock active or unsafe', profileId);
-    }
-    const gcHash = crypto.createHash('sha256').update(existing.data.lockId).digest('hex').slice(0, 16);
-    const gcPath = path.join(realProfileDir, `${RECLAIM_LOCK_FILE}.${gcHash}`);
-    const gc = await writeExclusive0600(gcPath, `${JSON.stringify(reclaimRecord)}\n`, true);
-    if (gc === 'unsafe') return fail('PROFILE_PATH_UNSAFE', 'Reclaim GC lock path is unsafe', profileId);
-    if (gc === 'exists') {
-      const gcExisting = await readJsonNoFollow(gcPath, LockRecordSchema);
-      if (gcExisting.status === 'unsafe') return fail('PROFILE_PATH_UNSAFE', 'Reclaim GC lock is unsafe', profileId);
-      if (gcExisting.status !== 'ok' || !isLockHolderDead(gcExisting.data, realProfileDir)) {
-        return fail('PROFILE_IN_USE', 'Stale reclaim cleanup active', profileId);
-      }
-      const swappedGc = await swapStaleLock(gcPath, gcExisting.data.lockId, reclaimRecord, profileId);
-      if (!swappedGc.ok) return swappedGc;
-    }
-    try {
-      const swapped = await swapStaleLock(reclaimPath, existing.data.lockId, reclaimRecord, profileId);
-      if (!swapped.ok) return swapped;
-    } finally {
-      await unlinkIfLockMatches(gcPath, reclaimRecord.lockId);
-    }
-  }
-
+  let holdingReclaimLock = rc === 'created';
   try {
+    if (rc === 'exists') {
+      const existing = await readJsonNoFollow(reclaimPath, LockRecordSchema);
+      if (existing.status !== 'ok' || !isLockHolderDead(existing.data, realProfileDir)) {
+        return fail(existing.status === 'unsafe' ? 'PROFILE_PATH_UNSAFE' : 'PROFILE_IN_USE', 'Reclaim lock active or unsafe', profileId);
+      }
+      const deadReclaimLockId = existing.data.lockId;
+      const gcHash = crypto.createHash('sha256').update(deadReclaimLockId).digest('hex').slice(0, 16);
+      const gcRecord = createLockRecord(crypto.randomUUID());
+      const gcClaim = await claimReclaimGcSlot(profileId, realProfileDir, gcHash, gcRecord);
+      if (!gcClaim.ok) return gcClaim;
+
+      let retiredDeadReclaim = false;
+      try {
+        const recheckReclaim = await readJsonNoFollow(reclaimPath, LockRecordSchema);
+        if (recheckReclaim.status === 'unsafe') {
+          return fail('PROFILE_PATH_UNSAFE', 'Reclaim lock became unsafe', profileId);
+        }
+        if (recheckReclaim.status !== 'ok' || recheckReclaim.data.lockId !== deadReclaimLockId) {
+          return fail('PROFILE_IN_USE', 'Stale reclaim lock already retired', profileId);
+        }
+
+        try {
+          await fsp.unlink(reclaimPath);
+        } catch (error) {
+          if (errCode(error) === 'ENOENT') {
+            return fail('PROFILE_IN_USE', 'Stale reclaim lock disappeared concurrently', profileId);
+          }
+          throw error;
+        }
+        retiredDeadReclaim = true;
+
+        const createdReclaim = await writeExclusive0600(reclaimPath, reclaimContent, true);
+        if (createdReclaim !== 'created') {
+          return fail(
+            createdReclaim === 'unsafe' ? 'PROFILE_PATH_UNSAFE' : 'PROFILE_IN_USE',
+            'Reclaim lock race lost or unsafe',
+            profileId,
+          );
+        }
+        holdingReclaimLock = true;
+      } finally {
+        if (retiredDeadReclaim) {
+          for (const deadSlot of gcClaim.deadGcSlots) {
+            await unlinkIfLockMatches(deadSlot.path, deadSlot.lockId);
+          }
+        }
+        await unlinkIfLockMatches(gcClaim.claimedGcPath, gcRecord.lockId);
+      }
+    }
+
     return await swapStaleLock(lockPath, stalePrimaryLockId, primaryRecord, profileId);
   } finally {
-    await unlinkIfLockMatches(reclaimPath, reclaimRecord.lockId);
+    if (holdingReclaimLock) {
+      await unlinkIfLockMatches(reclaimPath, reclaimRecord.lockId);
+    }
   }
 }
 
@@ -597,18 +688,34 @@ export class BrowserProfileManager {
     }
   }
 
-  async releaseProfileLock(lease: ProfileLockLease): Promise<void> {
-    try {
-      await unlinkIfLockMatches(lease.lockPath, lease.lockId);
-    } finally {
-      if (processActiveLocks.get(lease.realProfileDir) === lease.lockId) {
-        processActiveLocks.delete(lease.realProfileDir);
-      }
+  releaseProfileLock(lease: ProfileLockLease): Promise<void> {
+    const releaseKey = leaseReleaseKey(lease.lockPath, lease.lockId);
+    const inFlight = inFlightLeaseReleases.get(releaseKey);
+    if (inFlight) return inFlight;
+    if (processActiveLocks.get(lease.realProfileDir) !== lease.lockId) {
+      return Promise.resolve();
     }
+
+    const releasePromise = (async () => {
+      try {
+        await unlinkIfLockMatches(lease.lockPath, lease.lockId);
+      } finally {
+        if (processActiveLocks.get(lease.realProfileDir) === lease.lockId) {
+          processActiveLocks.delete(lease.realProfileDir);
+        }
+        inFlightLeaseReleases.delete(releaseKey);
+      }
+    })();
+
+    inFlightLeaseReleases.set(releaseKey, releasePromise);
+    return releasePromise;
   }
 
   async touchProfileOpened(lease: ProfileLockLease): Promise<{ ok: true; profile: ProfileMetadata } | ProfileErrorResult> {
-    if (processActiveLocks.get(lease.realProfileDir) !== lease.lockId) {
+    if (
+      processActiveLocks.get(lease.realProfileDir) !== lease.lockId ||
+      inFlightLeaseReleases.has(leaseReleaseKey(lease.lockPath, lease.lockId))
+    ) {
       return fail('PROFILE_IN_USE', `Profile "${lease.profileId}" requires an active lock lease`, lease.profileId);
     }
     const verified = await this.verifyLiveUserDataDir(lease.profileId);
