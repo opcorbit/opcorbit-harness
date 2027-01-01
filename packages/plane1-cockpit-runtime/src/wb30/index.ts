@@ -25,7 +25,6 @@ import {
   WB30_ROUTE_PREFIX,
   createInMemoryWb30CoreHost,
   lookupOperation,
-  sha256Hex,
   wb30Err,
   wb30Ok,
   type AuditPort,
@@ -317,24 +316,44 @@ export function createWb30Runtime(options?: Wb30RuntimeOptions): Wb30Runtime {
   //   with zero deadlock and shared rollback.
   // - Outermost commit atomically flushes `stateFile` when persistent storage is enabled.
   const activeTxStorage = new AsyncLocalStorage<{ tx: Wb30TransactionContext; alive: boolean }>();
-  const reentrantTransactionRunner: TransactionRunnerPort = {
-    async runInTransaction<T>(fn: (tx: Wb30TransactionContext) => Promise<T>): Promise<T> {
+  let stableVersion: symbol | null = Symbol();
+  const reentrantTransactionRunner = {
+    async runInTransaction<T>(fn: (tx: Wb30TransactionContext) => Promise<T>, changed = () => true): Promise<T> {
       const current = activeTxStorage.getStore();
       if (current?.alive === true) return fn(current.tx);
 
       return host.transactionRunner.runInTransaction(async (tx) => {
         const frame = { tx, alive: true };
+        stableVersion = null;
         try {
           const result = await activeTxStorage.run(frame, () => fn(tx));
           // A failed rename must throw BEFORE the host discards its rollback copies.
-          if (persistenceArmed && stateFile) flushSnapshot();
+          if (persistenceArmed && stateFile && changed()) flushSnapshot();
           return result;
         } finally {
           // Async descendants can retain this frame long after the queue advances.
           frame.alive = false;
+          stableVersion = Symbol();
         }
       });
     },
+  } satisfies TransactionRunnerPort;
+
+  // Only trust a read-only fast path if no writer overlapped it. Rebuild the
+  // plan in the queue: a concurrent repair may already have done all the work.
+  const runIfChanged: NonNullable<ModelServicePorts['runIfChanged']> = async (prepare) => {
+    const version = stableVersion;
+    if (version !== null) {
+      const plan = await prepare();
+      if (version === stableVersion && !plan.write) return plan.result;
+    }
+    let changed = false;
+    return reentrantTransactionRunner.runInTransaction(async (tx) => {
+      const plan = await prepare(tx);
+      changed = !!plan.write;
+      await plan.write?.();
+      return plan.result;
+    }, () => changed);
   };
 
   // Core can deny a command before opening a transaction. Serialize that audit
@@ -373,7 +392,11 @@ export function createWb30Runtime(options?: Wb30RuntimeOptions): Wb30Runtime {
   let evidenceRef: EvidenceService | null = null;
   let roleRef: RoleService | null = null;
   let accessRef: AccessService | null = null;
-  let modelRef: ModelService | null = null;
+  let threadBudget: Pick<ModelService, 'reserveBudget' | 'recordUsageFromRun' | 'settleBudget' | 'peekExecutionBinding'>;
+  function budgetInTransaction() {
+    if (!activeTxStorage.getStore()?.alive) throw new Error('Thread budget requires an active transaction.');
+    return threadBudget;
+  }
   let knowledgeRef: KnowledgeService | null = null;
 
   const accessStore = new InMemoryAccessStore({ clock: host.clock });
@@ -452,16 +475,13 @@ export function createWb30Runtime(options?: Wb30RuntimeOptions): Wb30Runtime {
   const threadModelBudgetDelegate: ThreadModelBudgetPort =
     Object.freeze<ThreadModelBudgetPort>({
       async reserveForRun(actor, input) {
-      if (!modelRef) {
-        return wb30Ok(null);
-      }
       const existingModel = await modelStore.getBotModel(actor.tenantId, input.botId);
       if (!existingModel) {
         // Gracefully skip budget reservation only when bot has no model partition record
         // (preserves standalone Wave A tests that seed directoryStore only).
         return wb30Ok(null);
       }
-      const binding = await modelRef.peekExecutionBinding(actor.tenantId, input.botId, input.space);
+      const binding = await budgetInTransaction().peekExecutionBinding(actor.tenantId, input.botId, input.space);
       const isByosRun =
         input.actualExecutionChannel === 'byos_internal_self_use' ||
         binding?.executionChannel === 'byos_internal_self_use';
@@ -477,9 +497,8 @@ export function createWb30Runtime(options?: Wb30RuntimeOptions): Wb30Runtime {
           ? 0
           : defaultEstimatedCost;
 
-      const reserveOpId = `op_rsv_${sha256Hex(`${input.operationId}:${input.requestId}`).slice(0, 24)}`;
-      const reserveRes = await modelRef.reserveBudget(actor, {
-        operationId: reserveOpId,
+      const reserveRes = await budgetInTransaction().reserveBudget(actor, {
+        operationId: input.operationId,
         space: input.space,
         expectedRevision: input.modelRevision,
         expectedPolicyEpoch: input.expectedPolicyEpoch,
@@ -508,10 +527,8 @@ export function createWb30Runtime(options?: Wb30RuntimeOptions): Wb30Runtime {
     },
 
     async recordInitialUsage(actor, input) {
-      if (!modelRef) return;
-      const usageOpId = `op_usg_${sha256Hex(`${input.operationId}:${input.requestId}`).slice(0, 24)}`;
-      await modelRef.recordUsageFromRun(actor, {
-        operationId: usageOpId,
+      await budgetInTransaction().recordUsageFromRun(actor, {
+        operationId: input.operationId,
         space: input.space,
         expectedRevision: null,
         expectedPolicyEpoch: input.expectedPolicyEpoch,
@@ -536,7 +553,7 @@ export function createWb30Runtime(options?: Wb30RuntimeOptions): Wb30Runtime {
     },
 
     async settleOnTerminal(actor, input) {
-      if (!modelRef || input.usage.state !== 'confirmed') return;
+      if (input.usage.state !== 'confirmed') return;
       const existingResv = await modelStore.getBudgetReservationByRequest(
         actor.tenantId,
         input.requestId,
@@ -544,9 +561,8 @@ export function createWb30Runtime(options?: Wb30RuntimeOptions): Wb30Runtime {
       if (!existingResv || existingResv.state === 'released') {
         return;
       }
-      const settleOpId = `op_stl_${sha256Hex(`${input.operationId}:${input.requestId}:${input.usage.receiptId}`).slice(0, 24)}`;
-      await modelRef.settleBudget(actor, {
-        operationId: settleOpId,
+      await budgetInTransaction().settleBudget(actor, {
+        operationId: input.operationId,
         space: input.space,
         expectedRevision: null,
         expectedPolicyEpoch: input.expectedPolicyEpoch,
@@ -736,6 +752,8 @@ export function createWb30Runtime(options?: Wb30RuntimeOptions): Wb30Runtime {
 
   // 7. Wave B3 · MODEL (`ModelService` & `ModelBudgetAndLedgerPort`)
   const model = createModelService({
+    bindThreadBudget: (budget) => { threadBudget = budget; },
+    runIfChanged,
     authorize,
     operationStore: host.operationStore,
     auditStore: serializedAuditStore,
@@ -760,7 +778,6 @@ export function createWb30Runtime(options?: Wb30RuntimeOptions): Wb30Runtime {
       );
     },
   });
-  modelRef = model;
 
   // 8. Wave B4 · KNOWLEDGE (`KnowledgeService` & `KnowledgeRefPort`)
   // Composite source reader: respects seeded catalog overrides/denials first, then verifies
@@ -844,7 +861,7 @@ export function createWb30Runtime(options?: Wb30RuntimeOptions): Wb30Runtime {
 
   // Slice restoration also runs during rollback. Reconcile only once, after all
   // slices have registered and before the first request can run.
-  if (restoredFromSnapshot) {
+  if (restoredFromSnapshot || restoredThread !== undefined) {
     const stranded = thread.captureSnapshot().runs
       .filter(({ state }) => state === 'failed' || state === 'stopped' || state === 'stop_failed')
       .map(({ tenantId, requestId, runId, botId, state }) => ({
@@ -919,13 +936,15 @@ export function createWb30Runtime(options?: Wb30RuntimeOptions): Wb30Runtime {
     // Only enter the queue AFTER the command has released its operation lock.
     // The first commit may have survived a failed second rename, so replay repairs gaps too.
     const copy = pattern === `${WB30_ROUTE_PREFIX}/bots/:id/copy`;
-    if (slice === 'directory' && method === 'POST' && (copy || pattern === `${WB30_ROUTE_PREFIX}/bots`)) {
-      const botId = (result.data as { bot?: { botId: string } })?.bot?.botId;
-      if (!botId) return;
-      await reentrantTransactionRunner.runInTransaction(async () => {
-        const dirBot = await directoryStore.getBot(actor.tenantId, botId);
-        if (!dirBot) return;
-        if (!(await roleStore.getRole(actor.tenantId, botId))) {
+    async function preparePartitions(botId: string) {
+      const [dirBot, role, targetAccess, model, knowledge] = await Promise.all([
+        directoryStore.getBot(actor.tenantId, botId), roleStore.getRole(actor.tenantId, botId),
+        accessStore.getBotAccess(actor.tenantId, botId), modelStore.getBotModel(actor.tenantId, botId),
+        knowledgeStore.getBot(actor.tenantId, botId),
+      ]);
+      if (!dirBot || (role && targetAccess && model && knowledge)) return { result: undefined };
+      return { result: undefined, write: async () => {
+        if (!role) {
           roleStore.seedRole({
             botId,
             tenantId: actor.tenantId,
@@ -944,22 +963,20 @@ export function createWb30Runtime(options?: Wb30RuntimeOptions): Wb30Runtime {
             updatedAt: dirBot.updatedAt,
           });
         }
-        const targetAccess = await accessStore.getBotAccess(actor.tenantId, botId);
         if (!targetAccess && copy) {
           const sourceBotId = matched.params.id;
           if (!sourceBotId) throw new Error('Missing source bot for structure-only copy.');
-          const copied = await access.copyBotAccessStructureOnly(actor, {
-            sourceBotId, targetBotId: botId, targetOwnerActorId: dirBot.ownerActorId,
+          // The directory copy is committed. Complete its zero-grant structure
+          // even if the original actor no longer has permission to issue a command.
+          const source = await accessStore.getBotAccess(actor.tenantId, sourceBotId);
+          accessStore.seedBotAccess({
+            tenantId: actor.tenantId, botId, ownerActorId: dirBot.ownerActorId,
+            copiedFromBotId: sourceBotId, updatedByActorId: actor.actorId,
+            permissionVersion: 1, permissionRevision: 'perm-v1', policyEpoch: dirBot.policyEpoch,
+            skills: source?.skills.map((s) => ({ ...s, enabled: false })) ?? [],
+            tools: source?.tools.map((t) => ({ ...t, mode: 'deny', ceilingMode: 'deny' })) ?? [],
+            locations: [], baseGrantIds: [],
           });
-          if (!copied.ok) {
-            if (copied.error.code !== 'NOT_FOUND') throw new Error(copied.error.code);
-            // Older directory-only sources have no B2 structure. Never grant defaults on copy.
-            accessStore.seedBotAccess({
-              tenantId: actor.tenantId, botId, ownerActorId: dirBot.ownerActorId,
-              copiedFromBotId: sourceBotId, permissionRevision: dirBot.permissionRevision,
-              policyEpoch: dirBot.policyEpoch, skills: [], tools: [], locations: [], baseGrantIds: [],
-            });
-          }
         } else if (!targetAccess) {
           accessStore.seedBotAccess({
             botId,
@@ -983,7 +1000,7 @@ export function createWb30Runtime(options?: Wb30RuntimeOptions): Wb30Runtime {
             updatedAt: dirBot.updatedAt,
           });
         }
-        if (!(await modelStore.getBotModel(actor.tenantId, botId))) {
+        if (!model) {
           const defaultConn = await resolveDefaultBotConnection(
             actor.tenantId,
             dirBot.space,
@@ -1014,7 +1031,7 @@ export function createWb30Runtime(options?: Wb30RuntimeOptions): Wb30Runtime {
             updatedAt: dirBot.updatedAt,
           });
         }
-        if (!(await knowledgeStore.getBot(actor.tenantId, botId))) {
+        if (!knowledge) {
           knowledgeStore.seedBot({
             tenantId: actor.tenantId,
             botId,
@@ -1026,8 +1043,12 @@ export function createWb30Runtime(options?: Wb30RuntimeOptions): Wb30Runtime {
             updatedAt: dirBot.updatedAt,
           });
         }
-      });
-      return;
+      } };
+    }
+    if (slice === 'directory' && method === 'POST' && (copy || pattern === `${WB30_ROUTE_PREFIX}/bots`)) {
+      const botId = (result.data as { bot?: { botId: string } })?.bot?.botId;
+      if (!botId) return;
+      return runIfChanged(() => preparePartitions(botId));
     }
 
     // Read the authoritative partition inside the queue. A delayed or replayed
@@ -1036,16 +1057,16 @@ export function createWb30Runtime(options?: Wb30RuntimeOptions): Wb30Runtime {
     if (isAccess || (slice === 'knowledge' && method !== 'GET')) {
       const botId = matched.params.id;
       if (!botId) return;
-      await reentrantTransactionRunner.runInTransaction(async () => {
+      const field = isAccess ? 'permissionRevision' : 'knowledgeRevision';
+      await runIfChanged(async () => {
         const dirBot = await directoryStore.getBot(actor.tenantId, botId);
-        if (!dirBot) return;
-        const field = isAccess ? 'permissionRevision' : 'knowledgeRevision';
         const revision = isAccess
           ? (await accessStore.getBotAccess(actor.tenantId, botId))?.permissionRevision
           : (await knowledgeStore.getBot(actor.tenantId, botId))?.knowledgeRevision;
-        if (revision && dirBot[field] !== revision) {
+        if (!dirBot || !revision || dirBot[field] === revision) return { result: undefined };
+        return { result: undefined, write: async () => {
           await directoryStore.saveBot({ ...dirBot, [field]: revision, updatedAt: host.clock.nowIso() });
-        }
+        } };
       });
     }
   }

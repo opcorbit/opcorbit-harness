@@ -8,6 +8,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { setImmediate } from 'node:timers/promises';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { PLANE1_SESSION_TOKEN_HEADER } from '../../src/client-types.ts';
+import { Plane1RuntimeServer } from '../../src/server.ts';
+import { sha256Hex } from '../../src/wb30/core/schema.ts';
 import {
   WB30_ROUTE_PREFIX,
   createInMemoryWb30CoreHost,
@@ -31,6 +34,7 @@ const connection = {
   executionChannel: 'byos_internal_self_use', supportedModelIds: ['grok-4.7'],
   allowedSpaces: [space], allowedBillingOwners: ['team'], supportedCurrencies: ['CNY'],
 } as const;
+const offline = { ...connection, connectionId: 'conn-offline', executionChannel: 'offline-stub' } as const;
 const base = { space, expectedRevision: null, expectedPolicyEpoch: 1 };
 const reservation = {
   ...base, botId, operationId: 'op-reserve', runId: 'run-base', requestId: 'request-base',
@@ -54,7 +58,7 @@ function barrier() {
   return { promise, resolve };
 }
 
-function boot(options: Wb30RuntimeOptions = {}) {
+function boot(options: Wb30RuntimeOptions = {}, binding: typeof connection | typeof offline = offline) {
   const runtime = createWb30Runtime({
     initialIso: new Date().toISOString(), stateFile, estimateRunCostCents: () => 7, ...options,
   });
@@ -68,8 +72,9 @@ function boot(options: Wb30RuntimeOptions = {}) {
     ...bot, roleLabel: 'Verifier', description: 'Verify', instruction: 'Check.', createdByActorId: actor.actorId,
   });
   runtime.modelStore.seedConnection(connection);
+  runtime.modelStore.seedConnection(binding);
   runtime.modelStore.seedBotModel({
-    ...bot, connectionId: connection.connectionId, billingOwner: 'team', currency: 'CNY', budgetCents: 100,
+    ...bot, connectionId: binding.connectionId, billingOwner: 'team', currency: 'CNY', budgetCents: 100,
   });
   runtime.modelStore.seedOwnerBudget({ tenantId, billingOwner: 'team', currency: 'CNY', limitCents: 100 });
   runtime.flushSnapshot();
@@ -107,7 +112,7 @@ function conversation(operationId: string) {
 }
 
 // Keep actual fsync and disk reads. Only the selected publication fails.
-function publications(failAt?: number) {
+function publications(failAt?: number, onFirstPublish?: () => void) {
   const rename = fs.renameSync;
   let count = 0;
   vi.spyOn(fs, 'renameSync').mockImplementation((from, to) => {
@@ -115,6 +120,7 @@ function publications(failAt?: number) {
       throw Object.assign(new Error('ENOSPC'), { code: 'ENOSPC' });
     }
     rename(from, to);
+    if (to === stateFile && count === 1) onFirstPublish?.();
   });
   return () => count;
 }
@@ -127,6 +133,84 @@ function partitions(runtime: Wb30Runtime, id: string) {
 }
 
 describe('WB30 transaction lifetime and partition replay', () => {
+  it.each(['model-rsv', 'role-rsv', 'role-usg'])('finishes three competing writes with the derived %s key', async (route) => {
+    const host = createInMemoryWb30CoreHost();
+    const operationId = 'conversation-owner';
+    const id = (prefix: string, seed: string) => prefix + '_' + sha256Hex(seed).slice(0, 20);
+    const conversationId = id('conv', [tenantId, actor.actorId, operationId, 'conv'].join(':'));
+    const messageId = id('msg', [conversationId, 1, operationId].join(':'));
+    const runId = id('run', [conversationId, messageId, operationId].join(':'));
+    const requestId = id('req', [tenantId, runId, operationId].join(':'));
+    const derived = 'op_' + route.slice(-3) + '_' + sha256Hex(operationId + ':' + requestId).slice(0, 24);
+    const entered = barrier();
+    const resume = barrier();
+    const contender = barrier();
+    let paused = false;
+    const runtime = boot({ host, authorize: async (who, scope) => {
+      // Hold the real conversation transaction at the bot policy check, before reserve.
+      if (paused) contender.resolve();
+      else if ((await host.operationStore.get({ tenantId, actorId: actor.actorId, operationId }))?.state === 'pending') {
+        paused = true;
+        entered.resolve();
+        await resume.promise;
+      }
+      return host.authorizeActor(who, scope);
+    } });
+    const sessionToken = crypto.randomUUID();
+    const server = new Plane1RuntimeServer({
+      host: '127.0.0.1', port: 0, tenantId, defaultActorId: actor.actorId, sessionToken,
+      enableWb30: true, wb30: runtime, wb30ProjectId: space.projectId,
+      wb30ActorTokens: { [sessionToken]: { actor, allowedProjectIds: [space.projectId] } },
+    });
+    const { url } = await server.start();
+    const signal = AbortSignal.timeout(3000);
+    const send = async ({ method, pathname, body }: ReturnType<typeof command>) => {
+      const response = await fetch(new URL(pathname, url), {
+        method, signal, headers: { [PLANE1_SESSION_TOKEN_HEADER]: sessionToken, 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      const result = await response.json();
+      expect(result).toMatchObject({ ok: true });
+      return response.status;
+    };
+    try {
+      const first = send(conversation(operationId));
+      await Promise.race([entered.promise, first]);
+      const direct = route === 'model-rsv';
+      const second = direct
+        ? runtime.model.reserveBudget(actor, { ...reservation, operationId: derived, actualExecutionChannel: 'offline-stub' })
+          .then((result) => result.httpStatus)
+        : send(patchRole(derived));
+      await Promise.race([contender.promise, second]);
+      await setImmediate(); // let the competing operation acquire its key and queue behind the conversation
+      resume.resolve();
+      const third = send(patchRole('independent', botId, direct ? 'botrev-1' : 'botrev-2'));
+      expect(await Promise.all([first, second, third])).toEqual([201, direct ? 201 : 200, 200]);
+      const restart = createWb30Runtime({ stateFile });
+      expect(restart.thread.captureSnapshot().runs).toMatchObject([{ requestId, runId }]);
+      const state = restart.modelStore.captureSnapshot();
+      expect(state.budgetReservations).toHaveLength(direct ? 2 : 1);
+      expect(state.usageLedger).toMatchObject([{ requestId, runId }]);
+      const events = await restart.host.outboxStore.listByOperation(tenantId, operationId);
+      expect(events.map((e) => e.eventType)).toEqual([
+        'wb30.thread.conversation.created', 'wb30.thread.run.started', 'wb30.budget.reserved', 'wb30.usage.ledger.recorded',
+      ]);
+      expect(await restart.host.outboxStore.listByOperation(tenantId, derived)).toMatchObject([
+        { eventType: direct ? 'wb30.budget.reserved' : 'wb30.role.revision.updated' },
+      ]);
+      expect(await restart.dispatch(conversation(operationId))).toMatchObject({ ok: true, replayed: true });
+      expect(restart.modelStore.captureSnapshot()).toEqual(state);
+      expect(await restart.host.outboxStore.listByOperation(tenantId, operationId)).toEqual(events);
+      expect(await restart.host.auditStore.listByTenant(tenantId, { operationId })).toMatchObject([
+        { action: 'wb30.model.budget.reserve' }, { action: 'wb30.model.ledger.record' },
+        { action: 'wb30.thread.conversation.create' },
+      ]);
+    } finally {
+      resume.resolve();
+      await server.stop();
+    }
+  }, 6000);
+
   it.each(['create', 'model'])('takes the operation lock before txQueue for %s and independent writes', async (route) => {
     const runtime = boot();
     expect(runtime.listRoutes()).toHaveLength(47);
@@ -174,9 +258,39 @@ describe('WB30 transaction lifetime and partition replay', () => {
     await restart.accessStore.saveBotAccess({ ...access, permissionRevision: 'perm-v2', permissionVersion: 2 });
     restart.flushSnapshot();
     const before = await partitions(restart, id);
+    const published = writes();
     expect(await restart.dispatch(request)).toMatchObject({ ok: true, replayed: true });
+    expect(writes()).toBe(published);
     expect(await partitions(restart, id)).toEqual(before);
     expect(await partitions(createWb30Runtime({ stateFile }), id)).toEqual(before);
+  });
+
+  it('persists all four zero-grant copy partitions when the actor is revoked after the directory commit', async () => {
+    const runtime = boot();
+    const { bot } = success(await runtime.dispatch(create('before-revoke'))) as { bot: { botId: string; botRevision: string } };
+    const source = (await runtime.accessStore.getBotAccess(tenantId, bot.botId))!;
+    expect(source.baseGrantIds.length).toBeGreaterThan(0);
+    expect(source.skills.some((s) => s.enabled)).toBe(true);
+    const request = command('POST', `/bots/${bot.botId}/copy`, 'copy-revoke', {
+      expectedRevision: bot.botRevision, targetSpace: { ...space }, name: 'Revoked copy', inheritance: 'structure_only',
+    });
+    const writes = publications(undefined, () => runtime.host.revokeActor(tenantId, actor.actorId));
+    const result = await runtime.dispatch(request);
+    expect(result).toMatchObject({ ok: true, httpStatus: 201 });
+    expect(writes()).toBe(2);
+    const id = (success(result) as { bot: { botId: string } }).bot.botId;
+    const restart = createWb30Runtime({ stateFile });
+    expect(restart.host.isActorRevoked(tenantId, actor.actorId)).toBe(true);
+    const restored = await partitions(restart, id);
+    for (const part of restored) expect(part).toMatchObject({ botId: id });
+    expect(restored[1]).toEqual({
+      botId: id, tenantId, ownerActorId: actor.actorId, permissionVersion: 1, permissionRevision: 'perm-v1',
+      policyEpoch: actor.policyEpoch, copiedFromBotId: bot.botId, updatedByActorId: actor.actorId,
+      skills: source.skills.map((s) => ({ ...s, enabled: false })),
+      tools: source.tools.map((t) => ({ ...t, mode: 'deny', ceilingMode: 'deny' })),
+      locations: [], baseGrantIds: [], createdAt: expect.any(String), updatedAt: expect.any(String),
+    });
+    expect(await restart.dispatch(request)).toMatchObject({ httpStatus: 403, error: { code: 'ACTOR_REVOKED' } });
   });
 
   it('creates a zero-grant B2 partition even for a legacy directory-only source', async () => {
@@ -206,13 +320,15 @@ describe('WB30 transaction lifetime and partition replay', () => {
       } : { expectedKnowledgeRevision: revision(n), libraryRefs: [] }),
     });
     const directoryRevision = async () => (await runtime.directoryStore.getBot(tenantId, bot.botId))?.[field];
-    publications(2);
+    const writes = publications(2);
     await expect(runtime.dispatch(patch(1))).rejects.toMatchObject({ code: 'ENOSPC' });
     expect(await directoryRevision()).toBe(revision(1));
     expect(await runtime.dispatch(patch(1))).toMatchObject({ ok: true, replayed: true });
     expect(await directoryRevision()).toBe(revision(2));
     success(await runtime.dispatch(patch(2)));
+    const published = writes();
     expect(await runtime.dispatch(patch(1))).toMatchObject({ ok: true, replayed: true });
+    expect(writes()).toBe(published);
     expect(await directoryRevision()).toBe(revision(3));
     expect((await createWb30Runtime({ stateFile }).directoryStore.getBot(tenantId, bot.botId))?.[field]).toBe(revision(3));
   });
@@ -318,7 +434,7 @@ describe('WB30 model execution eligibility', () => {
     ['billing_owner_not_supported_by_connection', { allowedBillingOwners: ['other'] }, space, 422],
     ['currency_not_supported_by_connection', { supportedCurrencies: ['USD'] }, space, 422],
   ] as const)('rejects %s consistently in peek and reserve (%j)', async (reason, changes, target, status) => {
-    const runtime = boot();
+    const runtime = boot({}, connection);
     runtime.modelStore.seedConnection({ ...connection, ...changes });
     const before = runtime.serializeSnapshot();
     expect(await runtime.model.peekExecutionBinding(tenantId, botId, target)).toEqual({
@@ -334,7 +450,7 @@ describe('WB30 model execution eligibility', () => {
   });
 
   it('rejects a degraded BYOS connection on model PATCH without changing the revision', async () => {
-    const runtime = boot();
+    const runtime = boot({}, connection);
     runtime.modelStore.setConnectionStatus(tenantId, connection.connectionId, 'degraded');
     const result = await runtime.dispatch(command('PATCH', `/bots/${botId}/model`, 'patch-degraded', {
       expectedRevision: 'modelrev-1', expectedModelRevision: 'modelrev-1', defaultModelId: 'grok-4.7',
@@ -345,7 +461,7 @@ describe('WB30 model execution eligibility', () => {
   });
 
   it('preserves degraded offline execution and rejects a missing connection', async () => {
-    const runtime = boot();
+    const runtime = boot({}, connection);
     runtime.modelStore.seedConnection({ ...connection, executionChannel: 'offline-stub', status: 'degraded' });
     expect(await runtime.model.peekExecutionBinding(tenantId, botId, space)).toMatchObject({ connectionAvailable: true });
     success(await runtime.model.reserveBudget(actor, { ...reservation, actualExecutionChannel: 'offline-stub' }));
@@ -365,7 +481,7 @@ describe('WB30 model execution eligibility', () => {
   it.each(['status', 'space'])('rechecks %s after the reserve hook yields', async (change) => {
     const entered = barrier();
     const resume = barrier();
-    const runtime = boot({ beforeBudgetReserveCommit: () => { entered.resolve(); return resume.promise; } });
+    const runtime = boot({ beforeBudgetReserveCommit: () => { entered.resolve(); return resume.promise; } }, connection);
     expect(await runtime.model.peekExecutionBinding(tenantId, botId, space)).toMatchObject({ connectionAvailable: true });
     const pending = runtime.model.reserveBudget(actor, reservation);
     await Promise.race([entered.promise, pending.then(success)]);
@@ -390,8 +506,92 @@ function releaseAudits(runtime: Wb30Runtime) {
 }
 
 describe('WB30 system-scoped release and cold-start recovery', () => {
-  it('requires both pinned identities after revocation and releases seven cents exactly once', async () => {
+  it.each([1, 2])('serializes duplicate releases without redundant writes when rename %i would fail', async (failAt) => {
+    const runtime = boot({}, connection);
+    success(await runtime.model.reserveBudget(actor, reservation));
+    const writes = publications(failAt);
+    const attempt = () => runtime.model.systemReleaseReservationForRun(release);
+    const [first, second] = await Promise.allSettled([attempt(), attempt()]);
+    expect(first).toMatchObject(failAt === 1
+      ? { status: 'rejected', reason: { code: 'ENOSPC' } } : { status: 'fulfilled', value: { ok: true } });
+    expect(second).toMatchObject({ status: 'fulfilled', value: { ok: true } });
+    expect(writes()).toBe(failAt === 1 ? 2 : 1);
+    const restart = createWb30Runtime({ stateFile });
+    expect(await releaseAudits(restart)).toHaveLength(1);
+    expect(restart.modelStore.captureSnapshot().budgetReservations).toMatchObject([{ state: 'released' }]);
+  });
+
+  it('settles confirmed usage under the stop operation and leaves completed runs untouched', async () => {
     const runtime = boot();
+    success(await runtime.dispatch(conversation('finish')));
+    const { runId, requestId } = runtime.thread.captureSnapshot().runs[0]!;
+    runtime.host.executor.completeRun(runId, { costCents: 4, currency: 'CNY' });
+    const request = command('POST', `/runs/${runId}/stop`, 'terminal', { reason: 'User requested stop' });
+    success(await runtime.dispatch(request));
+    const completed = runtime.modelStore.captureSnapshot();
+    expect(completed.budgetReservations).toMatchObject([{ state: 'settled', settledCents: 4 }]);
+    expect(completed.runSnapshots).toMatchObject([{ runState: 'completed' }]);
+    expect(completed.usageLedger).toMatchObject([{ requestId, costCents: 4 }]);
+    expect(await runtime.host.outboxStore.listByOperation(tenantId, 'terminal')).toMatchObject([
+      { eventType: 'wb30.thread.run.stop_already_terminal' }, { eventType: 'wb30.budget.reconciled' },
+    ]);
+    const writes = publications(1);
+    expect(await runtime.dispatch(request)).toMatchObject({ ok: true, replayed: true });
+    await runtime.model.systemReleaseReservationForRun({ ...release, runId, requestId });
+    expect(runtime.modelStore.captureSnapshot()).toEqual(completed);
+    expect(writes()).toBe(0);
+  });
+
+  it('returns already committed or missing results without publishing on a full disk', async () => {
+    const runtime = boot({}, connection);
+    const request = create('no-op');
+    success(await runtime.dispatch(request));
+    success(await runtime.model.reserveBudget(actor, reservation));
+    success(await runtime.model.systemReleaseReservationForRun(release));
+    const writes = publications(1);
+    expect(await runtime.dispatch(request)).toMatchObject({ ok: true, replayed: true });
+    expect(await runtime.model.systemReleaseReservationForRun({ ...release, botId: 'wrong' }))
+      .toMatchObject({ httpStatus: 404, error: { code: 'NOT_FOUND' } });
+    success(await runtime.model.systemReleaseReservationForRun(release));
+    expect(writes()).toBe(0);
+    await expect(runtime.dispatch(create('real-write'))).rejects.toMatchObject({ code: 'ENOSPC' });
+  });
+
+  it('never releases a completed run and preserves an existing terminal state when filling finalizedAt', async () => {
+    const runtime = boot({}, connection);
+    success(await runtime.model.reserveBudget(actor, reservation));
+    const snapshot = (await runtime.modelStore.getRunSnapshot(tenantId, release.runId))!;
+    runtime.modelStore.seedRunSnapshot({ ...snapshot, runState: 'completed', finalizedAt: null });
+    const before = runtime.modelStore.captureSnapshot();
+    const writes = publications();
+    await runtime.model.systemReleaseReservationForRun(release);
+    expect(runtime.model.convergeStrandedRunReservationsSync([release])).toBe(0);
+    expect(runtime.modelStore.captureSnapshot()).toEqual(before);
+    expect(await releaseAudits(runtime)).toHaveLength(0);
+    expect(writes()).toBe(0);
+    runtime.modelStore.seedRunSnapshot({ ...snapshot, runState: 'stopped', finalizedAt: null });
+    success(await runtime.model.systemReleaseReservationForRun(release));
+    expect(await runtime.modelStore.getRunSnapshot(tenantId, release.runId)).toMatchObject({
+      runState: 'stopped', finalizedAt: expect.any(String),
+    });
+    expect(writes()).toBe(1);
+  });
+
+  it('reconciles a pre-restored host even without a state file or an explicit runtime snapshot', async () => {
+    const runtime = boot();
+    success(await runtime.dispatch(conversation('pre-restored')));
+    const history = JSON.parse(runtime.serializeSnapshot());
+    history.slices['wb30-thread'].runs[0].state = 'failed';
+    const host = createInMemoryWb30CoreHost({ snapshot: JSON.stringify(history) });
+    const restart = createWb30Runtime({ host });
+    const repaired = restart.modelStore.captureSnapshot();
+    expect(repaired.budgetReservations).toMatchObject([{ state: 'released', reservedCents: 7 }]);
+    expect(repaired.runSnapshots).toMatchObject([{ runState: 'failed', finalizedAt: expect.any(String) }]);
+    expect(await releaseAudits(restart)).toHaveLength(1);
+  });
+
+  it('requires both pinned identities after revocation and releases seven cents exactly once', async () => {
+    const runtime = boot({}, connection);
     const { model, modelStore, host } = runtime;
     const observer = { ...actor, actorId: 'observer' };
     host.grantActor(observer, { allowedProjectIds: [space.projectId] });
@@ -435,7 +635,7 @@ describe('WB30 system-scoped release and cold-start recovery', () => {
   });
 
   it('rolls back release, finalization and system audit together on ENOSPC', async () => {
-    const runtime = boot();
+    const runtime = boot({}, connection);
     success(await runtime.model.reserveBudget(actor, reservation));
     const before = runtime.serializeSnapshot();
     publications(1);
@@ -458,7 +658,7 @@ describe('WB30 system-scoped release and cold-start recovery', () => {
     expect(before.runSnapshots.map((s) => s.runState)).toEqual(states.map(() => 'active'));
     const history = JSON.parse(runtime.serializeSnapshot());
     history.slices['wb30-thread'].runs = thread.runs.map((run, i) => ({
-      ...run, state: states[i], actualExecutionChannel: connection.executionChannel,
+      ...run, state: states[i], actualExecutionChannel: offline.executionChannel,
       stopReceiptId: states[i] === 'stopped' ? 'stop-confirmed' : null,
     }));
     fs.writeFileSync(stateFile, JSON.stringify(history));

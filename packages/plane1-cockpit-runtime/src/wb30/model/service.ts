@@ -31,7 +31,9 @@ import {
 import {
   executeIdempotentCommand,
   sanitizeWb30AuditMetadata,
+  type ExecuteIdempotentCommandOptions,
   type Wb30AuthorizeFn,
+  type Wb30CommandExecutionOutcome,
 } from '../core/idempotency.ts';
 import type {
   AuditPort,
@@ -90,6 +92,11 @@ import {
 } from './validation.ts';
 
 export interface ModelServicePorts {
+  /** Private adapter for the thread writer, never exposed by ModelService. */
+  readonly bindThreadBudget?: (budget: Pick<ModelService,
+    'reserveBudget' | 'recordUsageFromRun' | 'settleBudget' | 'peekExecutionBinding'>) => void;
+  readonly runIfChanged?: <T>(prepare: (tx?: Wb30TransactionContext) =>
+    Promise<{ result: T; write?: () => Promise<void> }>) => Promise<T>;
   readonly authorize: Wb30AuthorizeFn;
   readonly operationStore: OperationStorePort;
   readonly auditStore: AuditPort;
@@ -311,7 +318,7 @@ function planRunRelease(
   now: string,
 ) {
   const { tenantId, requestId, runId, botId, targetRunState } = input;
-  if (!reservation || !snapshot) return null;
+  if (!reservation || !snapshot || snapshot.runState === 'completed') return null;
   if (![tenantId, requestId, runId, botId].every(isValidWb30Identifier)) return null;
   if (targetRunState !== 'failed' && targetRunState !== 'stopped') return null;
   for (const record of [reservation, snapshot]) {
@@ -322,7 +329,8 @@ function planRunRelease(
   }
 
   const finalized = snapshot.runState === 'active' || snapshot.finalizedAt === null
-    ? { ...snapshot, runState: targetRunState, finalizedAt: snapshot.finalizedAt ?? now }
+    ? { ...snapshot, runState: snapshot.runState === 'active' ? targetRunState : snapshot.runState,
+        finalizedAt: snapshot.finalizedAt ?? now }
     : snapshot;
   if (reservation.state !== 'reserved') return { reservation, snapshot: finalized };
 
@@ -457,6 +465,51 @@ export function createModelService(ports: ModelServicePorts): ModelService {
     });
   }
 
+  const lastModelEvent = new WeakMap<Wb30TransactionContext, number>();
+  // The thread command already owns its operation key and transaction. Reuse the
+  // parsed model command, owner mutex and mutation, never take a second operation lock.
+  async function executeInThread<I, T>(options: ExecuteIdempotentCommandOptions<I, T>): Promise<Wb30Result<T>> {
+    const { actor, action, cmd, auditMetadata, execute } = options;
+    const { tenantId, actorId } = actor;
+    const { operationId, space } = cmd;
+    return options.transactionRunner.runInTransaction(async (tx) => {
+      const base = await authorize(actor, null);
+      const auth = !base.ok ? base : actor.role === 'readonly' || actor.role === 'reviewer'
+        ? wb30Err('READ_ONLY_ROLE', 'Actor cannot write a thread budget.') : await authorize(actor, space);
+      const result: Wb30CommandExecutionOutcome<T> = auth.ok
+        ? await execute(tx, cmd) : { ok: false, error: auth.error };
+      const createdAt = clock.nowIso();
+      const key = `${tenantId}:${actorId}:${operationId}:${action}`;
+      await auditStore.append({
+        auditId: `aud_${sha256Hex(key).slice(0, 24)}`, tenantId, actorId, actorRole: actor.role,
+        deploymentId: actor.deploymentId, bootGeneration: actor.bootGeneration,
+        policyEpoch: actor.policyEpoch, controlEpoch: actor.controlEpoch, operationId, action, space,
+        resourceId: result.resourceId ?? null, revision: result.revision ?? null, createdAt,
+        outcome: result.ok ? 'committed' : auth.ok ? 'rejected' : 'denied',
+        errorCode: result.ok ? null : result.error.code,
+        metadata: sanitizeWb30AuditMetadata({ ...auditMetadata, ...result.auditMetadata }),
+      }, tx);
+      if (!result.ok) return { ok: false, httpStatus: result.error.httpStatus, error: { ...result.error, operationId } };
+
+      const { resourceId, revision } = result;
+      // Thread publishes up to two events after this callback. Reserve its slots
+      // and number model drafts within the same transaction without scanning the outbox.
+      for (const draft of result.outboxEvents ?? []) {
+        const seq = (lastModelEvent.get(tx) ?? 2) + 1;
+        lastModelEvent.set(tx, seq);
+        await outboxStore.append({
+          eventId: `evt_${sha256Hex(`${key}:${seq}:${draft.eventType}`).slice(0, 24)}`,
+          tenantId, actorId, operationId, seq, eventType: draft.eventType, space, resourceId, revision,
+          dedupeKey: `${operationId}:${seq}`, payload: sanitizeWb30AuditMetadata(draft.payload), createdAt,
+        }, tx);
+      }
+      return wb30Ok(result.buildData({
+        operationId, resourceId, revision, receiptId: result.receiptId ?? `rcpt_${sha256Hex(key).slice(0, 24)}`,
+        persistedAt: createdAt, serverVerified: true,
+      }), result.httpStatus, false);
+    });
+  }
+
   async function peekExecutionBinding(
     tenantId: string, botId: string, space: Wb30Space,
   ): Promise<ExecutionBinding | null> {
@@ -475,15 +528,24 @@ export function createModelService(ports: ModelServicePorts): ModelService {
   }
 
   async function systemReleaseReservationForRun(input: RunRelease): Promise<Wb30Result<void>> {
-    return transactionRunner.runInTransaction(async (tx) => {
+    async function prepare(tx?: Wb30TransactionContext) {
       const reservation = await store.getBudgetReservationByRequest(input.tenantId, input.requestId, tx);
       const snapshot = await store.getRunSnapshot(input.tenantId, input.runId, tx);
       const next = planRunRelease(input, reservation, snapshot, clock.nowIso());
-      if (!next) return wb30Err('NOT_FOUND', 'No matching run and reservation.');
-      if (next.reservation !== reservation) await store.saveBudgetReservation(next.reservation, tx);
-      if (next.snapshot !== snapshot) await store.saveRunSnapshot(next.snapshot, tx);
-      if (next.audit) await auditStore.append(next.audit, tx);
-      return wb30Ok(undefined);
+      if (!next) return { result: wb30Err('NOT_FOUND', 'No matching run and reservation.') };
+      const result = wb30Ok(undefined);
+      if (next.reservation === reservation && next.snapshot === snapshot) return { result };
+      return { result, write: async () => {
+        if (next.reservation !== reservation) await store.saveBudgetReservation(next.reservation, tx);
+        if (next.snapshot !== snapshot) await store.saveRunSnapshot(next.snapshot, tx);
+        if (next.audit) await auditStore.append(next.audit, tx);
+      } };
+    }
+    if (ports.runIfChanged) return ports.runIfChanged(prepare);
+    return transactionRunner.runInTransaction(async (tx) => {
+      const plan = await prepare(tx);
+      await plan.write?.();
+      return plan.result;
     });
   }
 
@@ -1073,6 +1135,7 @@ export function createModelService(ports: ModelServicePorts): ModelService {
   async function reserveBudget(
     actor: Wb30ActorContext,
     rawCmd: ReserveBudgetCmd,
+    run = executeIdempotentCommand,
   ): Promise<Wb30Result<ReserveBudgetResult>> {
     const parsedRes = parseReserveBudgetCmd(rawCmd);
     if (!parsedRes.ok) return parsedRes;
@@ -1088,7 +1151,7 @@ export function createModelService(ports: ModelServicePorts): ModelService {
       lockOwner,
       cmd.currency,
       (billingTx) =>
-        executeIdempotentCommand<Record<string, unknown>, ReserveBudgetResult>({
+        run<Record<string, unknown>, ReserveBudgetResult>({
           actor,
           action: 'wb30.model.budget.reserve',
           cmd: toBaseCmd(cmd),
@@ -1443,6 +1506,7 @@ export function createModelService(ports: ModelServicePorts): ModelService {
   async function settleBudget(
     actor: Wb30ActorContext,
     rawCmd: SettleBudgetCmd,
+    run = executeIdempotentCommand,
   ): Promise<Wb30Result<SettleBudgetResult>> {
     const parsedRes = parseSettleBudgetCmd(rawCmd);
     if (!parsedRes.ok) return parsedRes;
@@ -1460,7 +1524,7 @@ export function createModelService(ports: ModelServicePorts): ModelService {
       lockOwner,
       lockCurrency,
       (billingTx) =>
-        executeIdempotentCommand<Record<string, unknown>, SettleBudgetResult>({
+        run<Record<string, unknown>, SettleBudgetResult>({
           actor,
           action: 'wb30.model.budget.settle',
           cmd: toBaseCmd(cmd),
@@ -2020,6 +2084,7 @@ export function createModelService(ports: ModelServicePorts): ModelService {
   async function recordUsageFromRun(
     actor: Wb30ActorContext,
     rawCmd: RecordUsageFromRunCmd,
+    run = executeIdempotentCommand,
   ): Promise<Wb30Result<RecordUsageFromRunResult>> {
     const parsedRes = parseRecordUsageFromRunCmd(rawCmd);
     if (!parsedRes.ok) return parsedRes;
@@ -2030,10 +2095,7 @@ export function createModelService(ports: ModelServicePorts): ModelService {
       cmd.billingOwner,
       cmd.currency ?? 'UNKNOWN',
       (billingTx) =>
-        executeIdempotentCommand<
-          Record<string, unknown>,
-          RecordUsageFromRunResult
-        >({
+        run<Record<string, unknown>, RecordUsageFromRunResult>({
           actor,
           action: 'wb30.model.ledger.record',
           cmd: toBaseCmd(cmd),
@@ -2786,11 +2848,17 @@ export function createModelService(ports: ModelServicePorts): ModelService {
     );
   }
 
-  const budgetAndLedgerPort: ModelBudgetAndLedgerPort = Object.freeze({
-    reserveBudget,
-    settleBudget,
+  ports.bindThreadBudget?.({
+    peekExecutionBinding,
+    reserveBudget: (actor, cmd) => reserveBudget(actor, cmd, executeInThread),
+    settleBudget: (actor, cmd) => settleBudget(actor, cmd, executeInThread),
+    recordUsageFromRun: (actor, cmd) => recordUsageFromRun(actor, cmd, executeInThread),
+  });
+  const budgetAndLedgerPort = Object.freeze<ModelBudgetAndLedgerPort>({
+    reserveBudget: (actor, cmd) => reserveBudget(actor, cmd),
+    settleBudget: (actor, cmd) => settleBudget(actor, cmd),
     releaseBudget,
-    recordUsageFromRun,
+    recordUsageFromRun: (actor, cmd) => recordUsageFromRun(actor, cmd),
     reconcileLateReceipt,
     getRunModelSnapshot,
     getBillingOwnerBudgetSummary,
@@ -2805,13 +2873,7 @@ export function createModelService(ports: ModelServicePorts): ModelService {
     getBotModel,
     patchBotModel,
     getBotUsage,
-    reserveBudget,
-    settleBudget,
-    releaseBudget,
-    recordUsageFromRun,
-    reconcileLateReceipt,
-    getRunModelSnapshot,
-    getBillingOwnerBudgetSummary,
+    ...budgetAndLedgerPort,
   });
 }
 
