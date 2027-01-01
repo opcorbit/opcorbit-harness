@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { SpeechDictationBridge } from '../components/SpeechDictationBridge';
 import {
   App,
   DesktopRetryBootstrapButton,
@@ -1734,3 +1735,108 @@ describe('R0-04b & Item 102 C5/C6: Persistent BYOS top bar, narrow-window re-log
     expect(appSrc).toContain('<UpdaterStatusModal');
   });
 });
+
+it('E-W4C-07 mounts below the notice only for an authenticated runtime session', () => {
+  const src = fs.readFileSync(path.resolve(LIB_DIR, '../App.tsx'), 'utf8');
+  expect(src).toMatch(/className="desktop-workspace-area"[\s\S]+?isTauriAuthenticated && isRuntimeSessionAuthenticated && \(\s*<SpeechDictationBridge/);
+  expect(renderToStaticMarkup(createElement(App))).not.toContain('data-testid="speech-dictation"');
+  expect(renderToStaticMarkup(createElement(SpeechDictationBridge, {
+    isAuthenticated: false, sessionViewGenerationRef: { current: 1 },
+  }))).toBe('');
+});
+
+// This runs React in a real DOM. Only the Tauri transport is simulated.
+it('E-W4C-02/07 previews, appends through React, recovers drafts and rejects stale callbacks', async () => {
+  const { chromium } = await import('@playwright/test');
+  const { build } = await import('vite');
+  const entry = path.resolve(LIB_DIR, 'speech-browser-entry.js');
+  const bundle = await build({
+    configFile: false, logLevel: 'error', esbuild: { jsx: 'automatic', jsxDev: false },
+    define: { 'process.env.NODE_ENV': '"production"' },
+    plugins: [{
+      name: 'speech-browser-fixture',
+      resolveId(id) { return id === entry ? entry : null; },
+      load(id) {
+        if (id !== entry) return;
+        return `
+          import { createElement as h, useState } from 'react';
+          import { createRoot } from 'react-dom/client';
+          import { SpeechDictationBridge, injectTranscriptIntoComposer } from '../components/SpeechDictationBridge';
+          const generation = { current: 1 };
+          let callback, id = 0;
+          window.__TAURI_INTERNALS__ = {
+            transformCallback(fn) { callback = fn; return 1; },
+            async invoke(cmd, args) {
+              if (cmd === 'plugin:event|listen') return 1;
+              if (cmd !== 'desktop_speech_action') throw Error(cmd);
+              if (args.action.action === 'check_status') return { state:'degraded', reason_code:'SPEECH_PERMISSION_DENIED' };
+              if (args.action.action === 'start') return { state:'listening', session_id:++id };
+              if (args.action.action === 'stop') return { state:'stopping', session_id:id };
+            }
+          };
+          window.emit = (kind, text, offset=0) => callback({ payload:{ kind, text, session_id:id+offset } });
+          window.revoke = () => generation.current++;
+          window.counts = { changes:0, enter:0, sends:0 };
+          window.missing = () => injectTranscriptIntoComposer(document, 'unmounted');
+          function Composer() {
+            const [draft,set] = useState('请帮我审查');
+            const [disabled,toggle] = useState(false);
+            return h('div', { style: { position:'relative', height:480 } },
+              h('section', { 'data-testid':'queued-composer', style:{ position:'absolute', right:0, bottom:0, height:120 } },
+              h('textarea', { 'data-testid':'composer-textarea', disabled, value:draft,
+                onChange:e => { window.counts.changes++; set(e.target.value); },
+                onKeyDown:e => { if (e.key === 'Enter') window.counts.enter++; } }),
+              h('output', null, draft),
+              h('button',{onClick:()=>window.counts.sends++},'发送'),
+              h('button',{onClick:()=>toggle(!disabled)},'切换输入')),
+              h(SpeechDictationBridge, { isAuthenticated:true, sessionViewGenerationRef:generation }));
+          }
+          createRoot(document.querySelector('main')).render(h(Composer));
+        `;
+      },
+    }],
+    build: { write: false, minify: false, rollupOptions: { input: entry, output: { format: 'iife' } } },
+  });
+  if (Array.isArray(bundle) || !('output' in bundle)) throw Error('Missing browser bundle');
+  const browser = await chromium.launch();
+  try {
+    const page = await browser.newPage();
+    page.setDefaultTimeout(4000);
+    await page.setContent('<main></main>');
+    await page.addScriptTag({ content: bundle.output[0].code });
+    const input = page.getByTestId('composer-textarea');
+    const speech = page.getByTestId('speech-dictation');
+    const start = page.getByRole('button', { name: '听写', exact: true });
+    await speech.getByText(/听写权限未开启/).waitFor();
+    expect(await input.isEnabled()).toBe(true);
+    expect(await speech.evaluate(el => Number(getComputedStyle(el).zIndex))).toBeLessThan(100);
+    expect(await speech.evaluate(el => el.getBoundingClientRect().bottom)).toBeLessThan(
+      await page.getByTestId('queued-composer').evaluate(el => el.getBoundingClientRect().top),
+    );
+    await start.click();
+    await page.evaluate("emit('partial', '临时文本')");
+    await speech.getByText('临时文本').waitFor();
+    expect(await input.inputValue()).toBe('请帮我审查');
+    await page.getByText('停止听写').click();
+    await page.evaluate("emit('final', 'PR 安全性'); emit('final', 'duplicate')");
+    await page.locator('output').getByText('请帮我审查 PR 安全性').waitFor();
+    expect(await input.inputValue()).toBe('请帮我审查 PR 安全性');
+    await page.getByText('切换输入').click();
+    await start.click();
+    await page.evaluate("emit('final','旧会话',-1); emit('final','继续复核')");
+    await speech.getByText('继续复核').waitFor();
+    expect(await input.inputValue()).toBe('请帮我审查 PR 安全性');
+    await page.getByText('切换输入').click();
+    await page.getByText('填入听写草稿').click();
+    await start.click();
+    await page.evaluate("emit('discarded',''); emit('final','迟到')");
+    await start.click();
+    await page.evaluate("revoke(); emit('final','撤权后')");
+    expect(await input.inputValue()).toBe('请帮我审查 PR 安全性 继续复核');
+    expect(await page.evaluate('window.counts')).toEqual({ changes: 2, enter: 0, sends: 0 });
+    await input.evaluate(el => el.remove());
+    expect(await page.evaluate('window.missing()')).toBe(false);
+  } finally {
+    await browser.close();
+  }
+}, 30000);

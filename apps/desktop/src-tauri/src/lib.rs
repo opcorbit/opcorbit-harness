@@ -3,6 +3,7 @@ pub mod ipc_gateway;
 pub mod plane1_runtime;
 pub mod runtime_hygiene;
 pub mod security;
+mod speech;
 pub mod updater;
 
 use auth_state::{
@@ -200,6 +201,7 @@ pub struct DesktopSessionCoordinator {
     fetch_registry: Arc<InFlightFetchRegistry>,
     quick_draft_store: Arc<QuickDraftStore>,
     updater: Arc<UpdaterManager>,
+    speech: speech::SpeechController,
     session: Mutex<HostSessionSnapshot>,
     sign_in_gate: Mutex<()>,
     exit_persistence_gate: Mutex<()>,
@@ -244,6 +246,7 @@ impl DesktopSessionCoordinator {
             fetch_registry,
             quick_draft_store: Arc::new(QuickDraftStore::new()),
             updater: Arc::new(UpdaterManager::from_compile_time_env()),
+            speech: Default::default(),
             session: Mutex::new(HostSessionSnapshot {
                 active_issuer_fingerprint: None,
                 session_generation: 0,
@@ -284,6 +287,7 @@ impl DesktopSessionCoordinator {
             fetch_registry,
             quick_draft_store,
             updater: Arc::new(UpdaterManager::from_compile_time_env()),
+            speech: Default::default(),
             session: Mutex::new(HostSessionSnapshot::default()),
             sign_in_gate: Mutex::new(()),
             exit_persistence_gate: Mutex::new(()),
@@ -1084,6 +1088,7 @@ impl DesktopSessionCoordinator {
         // PR-1b (S2-15): Release `sign_in_gate` BEFORE out-of-lock managed spawn & health handshake
         // (after `_exit_gate` drops, preserving acyclic lock order) so a revoked slow spawn never blocks a new login!
         drop(sign_in_guard);
+        self.speech.emergency_stop();
 
         self.finish_session_handshake(data_dir, &fp, effective_gen)
     }
@@ -1852,6 +1857,7 @@ impl DesktopSessionCoordinator {
             guard.revoke_in_progress_count = guard.revoke_in_progress_count.saturating_add(1);
             (guard.session_generation, auth_tenant, auth_actor, effective_epoch)
         };
+        self.speech.emergency_stop();
         // RAII guard ensures `revoke_in_progress_count` decrements ONLY after durable lock + wipe finish.
         let _revoke_in_progress_guard = RevokeInProgressGuard {
             session: &self.session,
@@ -1952,6 +1958,7 @@ impl DesktopSessionCoordinator {
     /// ONLY if the pre-exit snapshot was authenticated and unlocked, and permanently locks runtime with
     /// `APP_EXITING` so late `200` probes can never revive `inner.active` or `authenticated = true`.
     pub fn handle_app_exit(&self) {
+        self.speech.shutdown();
         self.stop_idle_watchdog();
         {
             let _exit_gate = self.exit_persistence_gate.lock();
@@ -2493,6 +2500,19 @@ async fn desktop_runtime_hygiene(
     })?
 }
 
+#[tauri::command(rename_all = "snake_case")]
+async fn desktop_speech_action(
+    window: WebviewWindow,
+    coordinator: State<'_, Arc<DesktopSessionCoordinator>>,
+    action: speech::SpeechAction,
+) -> Result<speech::SpeechSessionState, SecurityError> {
+    verify_caller_context_for_command(&window, "desktop_speech_action")?;
+    let coord = Arc::clone(coordinator.inner());
+    tauri::async_runtime::spawn_blocking(move || speech::dispatch(coord, window, action))
+        .await
+        .map_err(|_| SecurityError::new("SPEECH_NATIVE_EXCEPTION", "Dictation unavailable"))?
+}
+
 /// W4 PR-b Verified Auto-Updater IPC (`main` window ONLY · 11+2 matrix):
 /// - Fail-Closed default-off when release pubkey / manifest URL are unconfigured at compile time.
 /// - Requires authenticated unlocked session (`UNAUTHENTICATED` / `SESSION_REVOKED_OR_LOCKED`).
@@ -2638,7 +2658,22 @@ pub fn run() {
             }
             Ok(())
         })
-        // Strictly minimal F05/ADR-5 2D-gated command set (EXACT 11 main + 2 quick-capture = 13 commands):
+        .on_page_load(|webview, payload| {
+            // A reload destroys the UI that admitted capture, even if the window stays focused.
+            if webview.label() == "main" && payload.event() == tauri::webview::PageLoadEvent::Started {
+                if let Some(coord) = webview.try_state::<Arc<DesktopSessionCoordinator>>() {
+                    coord.speech.emergency_stop();
+                }
+            }
+        })
+        .on_window_event(|window, event| {
+            if window.label() == "main" {
+                if let Some(coord) = window.try_state::<Arc<DesktopSessionCoordinator>>() {
+                    coord.speech.window_event(window.label(), event);
+                }
+            }
+        })
+        // Strictly minimal F05/ADR-5 2D-gated command set (EXACT 12 main + 2 quick-capture = 14 commands):
         // NO legacy get_plane1_bootstrap, NO arbitrary shell, NO unrestricted fs plugins.
         .invoke_handler(tauri::generate_handler![
             save_verified_artifact,
@@ -2652,6 +2687,7 @@ pub fn run() {
             open_native_auth_sheet,
             desktop_runtime_hygiene,
             desktop_updater_action,
+            desktop_speech_action,
             submit_quick_draft,
             hide_quick_capture
         ])
@@ -2730,13 +2766,14 @@ mod tests {
                 "open_native_auth_sheet",
                 "desktop_runtime_hygiene",
                 "desktop_updater_action",
+                "desktop_speech_action",
             ]
         );
         assert_eq!(
             QUICK_CAPTURE_WINDOW_ALLOWED_COMMANDS,
             &["submit_quick_draft", "hide_quick_capture"]
         );
-        assert_eq!(ALLOWED_COMMANDS.len(), 13);
+        assert_eq!(ALLOWED_COMMANDS.len(), 14);
 
         for cmd in ALLOWED_COMMANDS {
             assert!(validate_command_allowed(cmd).is_ok());

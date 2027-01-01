@@ -26,6 +26,7 @@ pub const MAIN_WINDOW_ALLOWED_COMMANDS: &[&str] = &[
     "open_native_auth_sheet",
     "desktop_runtime_hygiene",
     "desktop_updater_action",
+    "desktop_speech_action",
 ];
 pub const QUICK_CAPTURE_WINDOW_ALLOWED_COMMANDS: &[&str] = &[
     "submit_quick_draft",
@@ -43,6 +44,7 @@ pub const ALLOWED_COMMANDS: &[&str] = &[
     "open_native_auth_sheet",
     "desktop_runtime_hygiene",
     "desktop_updater_action",
+    "desktop_speech_action",
     "submit_quick_draft",
     "hide_quick_capture",
 ];
@@ -1681,10 +1683,10 @@ mod tests {
 
     #[test]
     fn test_2d_window_command_matrix_and_cross_window_escalation_blocked() {
-        assert_eq!(MAIN_WINDOW_ALLOWED_COMMANDS.len(), 11);
+        assert_eq!(MAIN_WINDOW_ALLOWED_COMMANDS.len(), 12);
         assert_eq!(QUICK_CAPTURE_WINDOW_ALLOWED_COMMANDS.len(), 2);
 
-        // All 11 main commands allowed from main on trusted release & debug origins
+        // All 12 main commands allowed from main on trusted release & debug origins
         for cmd in MAIN_WINDOW_ALLOWED_COMMANDS {
             assert!(
                 validate_caller_context_for_command("main", "tauri://localhost/", cmd, false)
@@ -1809,10 +1811,10 @@ mod tests {
             ]
         );
         assert_eq!(report.allowed_windows, vec!["main", "quick-capture"]);
-        assert_eq!(report.allowed_commands.len(), 11);
+        assert_eq!(report.allowed_commands.len(), 12);
         assert_eq!(report.window_command_matrix.len(), 2);
         assert_eq!(report.window_command_matrix[0].window, "main");
-        assert_eq!(report.window_command_matrix[0].allowed_commands.len(), 11);
+        assert_eq!(report.window_command_matrix[0].allowed_commands.len(), 12);
         assert_eq!(report.window_command_matrix[1].window, "quick-capture");
         assert_eq!(report.window_command_matrix[1].allowed_commands.len(), 2);
 
@@ -2502,5 +2504,44 @@ impl Demo {
             .code,
             "UNAUTHORIZED_WINDOW_COMMAND"
         );
+    }
+
+    #[test]
+    fn test_e_w4c_01_03_08_speech_native_only_and_frozen_permissions() {
+        let plist = include_str!("../Info.plist");
+        for key in ["NSSpeechRecognitionUsageDescription", "NSMicrophoneUsageDescription"] {
+            let (_, value) = plist.split_once(&format!("<key>{key}</key>")).unwrap();
+            let (description, _) = value.trim_start().strip_prefix("<string>").unwrap()
+                .split_once("</string>").unwrap();
+            assert!(!description.trim().is_empty());
+        }
+        let speech = strip_comments_and_tests(include_str!("speech.rs"));
+        for required in [
+            "OBJC_CLASS_$_SFSpeechRecognizer", "OBJC_CLASS_$_AVAudioEngine", "AVMediaTypeAudio",
+            "setRequiresOnDeviceRecognition", "requiresOnDeviceRecognition", "supportsOnDeviceRecognition",
+            "objc2::exception::catch", "AVAudioEngineConfigurationChangeNotification", "isRunning",
+            "RcBlock::new", "verify_speech_bundle_tcc_readiness", "WindowEvent::CloseRequested",
+            "verify_session_generation_active", "is_focused()", "is_visible()",
+            "emit_to(\"main\", \"opcorbit://speech-event\"",
+        ] {
+            assert!(speech.contains(required), "missing {required}");
+        }
+        assert!(!speech.contains("StackBlock"));
+        let tap = speech.split_once("let tap = RcBlock::new").unwrap().1.split_once("native(||").unwrap().0;
+        assert!(tap.contains("appendAudioPCMBuffer") && tap.contains("done.load"));
+        for forbidden in ["Mutex", ".lock(", ".send(", "coord."] {
+            assert!(!tap.contains(forbidden));
+        }
+        let lib = strip_comments_and_tests(include_str!("lib.rs"));
+        assert!(lib.contains("async fn desktop_speech_action("));
+        assert!(lib.contains("verify_caller_context_for_command(&window, \"desktop_speech_action\")?"));
+        assert!(lib.contains("coord.speech.window_event(window.label(), event)"));
+        assert_eq!((MAIN_WINDOW_ALLOWED_COMMANDS.len(), QUICK_CAPTURE_WINDOW_ALLOWED_COMMANDS.len(), ALLOWED_COMMANDS.len()), (12, 2, 14));
+        assert!(DECLARED_CSP.contains("media-src 'none'"));
+        assert_eq!(compute_sha256_hex(DECLARED_CSP.as_bytes()), "0806a4d912cd2a7b8ccbb5c95eabbe31680a899d562e270a7d98718b3e2d706d");
+        assert_eq!(compute_sha256_hex(include_bytes!("../capabilities/default.json")),
+            "d11283e89da05f5b32d423999f385600330fe2c5a5c81b2d8d2e5de0e9b87e50");
+        assert_eq!(compute_sha256_hex(include_bytes!("../capabilities/quick-capture.json")),
+            "d6443e7cb98601b33b3559c353e5d3db0f74235a5d2789fb75be2d7530fe0eeb");
     }
 }

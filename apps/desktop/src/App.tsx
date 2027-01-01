@@ -73,6 +73,7 @@ import {
 import { F04ArtifactPanel } from './components/F04ArtifactPanel';
 import { F05CapabilitiesPanel } from './components/F05CapabilitiesPanel';
 import { InternalSelfUseBanner } from './components/InternalSelfUseBanner';
+import { SpeechDictationBridge } from './components/SpeechDictationBridge';
 import { UpdaterStatusModal } from './components/UpdaterStatusModal';
 
 const LOCAL_PLANE1_FETCH_TIMEOUT_MS = 5000;
@@ -2217,6 +2218,10 @@ export function App() {
         className="desktop-workspace-area"
         data-testid="desktop-workspace-area"
       >
+        {isTauriAuthenticated && isRuntimeSessionAuthenticated && (
+          <SpeechDictationBridge key={sessionViewGenerationRef.current} isAuthenticated={isTauriAuthenticated}
+            sessionViewGenerationRef={sessionViewGenerationRef} />
+        )}
         {/* Ultra-Compact Desktop Governance & Guardrail Utility Strip (always visible, outside any collapsible tree) */}
         <header
           className="desktop-cockpit-topbar"

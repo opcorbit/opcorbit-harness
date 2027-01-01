@@ -437,6 +437,7 @@ describe('Native Tauri 2 __TAURI_INTERNALS__ WebView bridge & fail-closed gate t
         'open_native_auth_sheet',
         'desktop_runtime_hygiene',
         'desktop_updater_action',
+        'desktop_speech_action',
       ],
       blocked_capabilities: [],
       sandbox_exports_dir: '/sandbox/exports',
@@ -573,7 +574,8 @@ describe('Native Tauri 2 __TAURI_INTERNALS__ WebView bridge & fail-closed gate t
     const inspected = await inspectCapabilities();
     expect(inspected.caller_window).toBe('main');
     expect(inspected.caller_origin).toBe('tauri://localhost/');
-    expect(inspected.allowed_commands).toHaveLength(11);
+    expect(inspected.allowed_commands).toHaveLength(12);
+    expect(inspected.allowed_commands).toContain('desktop_speech_action');
     expect(inspected.allowed_commands).toContain('desktop_runtime_hygiene');
     expect(inspected.allowed_commands).toContain('desktop_updater_action');
     expect(inspected.allowed_commands).not.toContain('get_plane1_bootstrap');

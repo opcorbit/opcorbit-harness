@@ -12,6 +12,8 @@ import {
   computeSha256Hex,
   createDesktopIpcFetchImpl,
   desktopRuntimeHygiene,
+  desktopSpeechAction,
+  listenDesktopSpeechEvents,
   desktopUpdaterAction,
   dropPreviewArtifactBindingForTest,
   normalizeSecurityError,
@@ -1311,4 +1313,50 @@ describe('OpcOrbit Desktop F04/F05 bridge & governance guards', () => {
       }
     }
   });
+});
+
+it('E-W4C-02/07 main-only speech IPC bounds transcript data and exposes only static hints', async () => {
+  let respond: (data: unknown) => void = () => { throw new Error('missing listener'); };
+  const invoke = vi.fn(async (name: string, args: Record<string, unknown>) => {
+    if (name === 'plugin:event|listen') {
+      expect(args).toMatchObject({ event: 'opcorbit://speech-event', target: { kind: 'AnyLabel', label: 'main' } });
+      return 7;
+    }
+    if (name === 'plugin:event|unlisten') return;
+    expect(name).toBe('desktop_speech_action');
+    const action = args.action as { action: string };
+    if (action.action === 'start') return { state: 'listening', session_id: 42, secret: 'omit' };
+    if (action.action === 'check_status') return { state: 'degraded', reason_code: 'SPEECH_PERMISSION_RESTRICTED' };
+    throw { code: 'unknown/os/path', message: 'sensitive' };
+  });
+  vi.stubGlobal('window', {
+    __TAURI_INTERNALS__: {
+      invoke,
+      transformCallback(fn: typeof respond) { respond = fn; return 1; },
+    },
+    __TAURI_EVENT_PLUGIN_INTERNALS__: { unregisterListener: vi.fn() },
+  });
+  try {
+    const accept = vi.fn();
+    const off = await listenDesktopSpeechEvents(accept);
+    const start = { action: 'start', locale: 'zh-CN', user_initiated: true } as const;
+    expect(await desktopSpeechAction(start)).toEqual({ state: 'listening', session_id: 42 });
+    expect(invoke).toHaveBeenCalledWith('desktop_speech_action', { action: start }, undefined);
+    expect(await desktopSpeechAction({ action: 'check_status' })).toEqual({
+      state: 'degraded', hint: '系统限制了听写权限，可继续打字。',
+    });
+    expect(await desktopSpeechAction({ action: 'stop' })).toEqual({
+      state: 'degraded', hint: '本机听写暂不可用，可继续打字。',
+    });
+    for (const payload of [null, {}, { session_id: -1, kind: 'final', text: 'bad' },
+      { session_id: 42, kind: 'final', text: '語'.repeat(4097) }]) respond({ payload });
+    expect(accept).not.toHaveBeenCalled();
+    const final = { session_id: 42, kind: 'final', text: '🎙'.repeat(4096) };
+    respond({ payload: { ...final, path: 'omit' } });
+    expect(accept).toHaveBeenCalledWith(final);
+    await off();
+    expect(invoke).toHaveBeenCalledWith('plugin:event|unlisten', { event: 'opcorbit://speech-event', eventId: 7 }, undefined);
+  } finally {
+    vi.unstubAllGlobals();
+  }
 });

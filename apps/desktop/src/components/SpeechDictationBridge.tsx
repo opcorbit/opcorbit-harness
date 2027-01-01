@@ -1,0 +1,205 @@
+import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from 'react';
+import { Mic, Square, X } from 'lucide-react';
+import {
+  desktopSpeechAction,
+  isTauriRuntime,
+  listenDesktopSpeechEvents,
+  type DesktopSpeechEvent,
+} from '../lib/tauriBridge';
+
+export function injectTranscriptIntoComposer(doc: Document, text: string): boolean {
+  const area = doc.querySelector<HTMLTextAreaElement>('textarea[data-testid="composer-textarea"]');
+  const view = doc.defaultView;
+  const words = text.trim();
+  if (!view || !area || !words || area.disabled || area.readOnly || !area.isConnected) return false;
+  const set = Object.getOwnPropertyDescriptor(view.HTMLTextAreaElement.prototype, 'value')?.set;
+  if (!set) return false;
+  const next = area.value + (area.value && !/\s$/u.test(area.value) ? ' ' : '') + words;
+  if (area.maxLength >= 0 && next.length > area.maxLength) return false;
+  // Use the native setter so React notices the change in its controlled textarea.
+  set.call(area, next);
+  area.dispatchEvent(new view.Event('input', { bubbles: true }));
+  return area.value === next;
+}
+
+type Phase = 'checking' | 'idle' | 'starting' | 'listening' | 'stopping' | 'unavailable';
+
+export function SpeechDictationBridge({
+  isAuthenticated,
+  sessionViewGenerationRef,
+}: {
+  isAuthenticated: boolean;
+  sessionViewGenerationRef: RefObject<number>;
+}) {
+  return isAuthenticated ? <DictationPanel sessionViewGenerationRef={sessionViewGenerationRef} /> : null;
+}
+
+function DictationPanel({ sessionViewGenerationRef }: { sessionViewGenerationRef: RefObject<number> }) {
+  const [phase, setPhase] = useState<Phase>('checking');
+  const [preview, setPreview] = useState('');
+  const [hint, setHint] = useState('');
+  const [draft, setDraft] = useState('');
+  const controls = useRef<{ toggle: () => void; append: (text: string) => void } | null>(null);
+  const bar = useRef<HTMLElement>(null);
+
+  // The composer mounts asynchronously and grows with queued turns and attachments.
+  useLayoutEffect(() => {
+    const panel = bar.current;
+    const workspace = panel?.parentElement;
+    if (!panel || !workspace) return;
+    let composer: Element | null = null;
+    const position = () => {
+      const bottom = workspace.getBoundingClientRect().bottom;
+      const edge = composer?.getBoundingClientRect();
+      const clearance = edge?.height ? bottom - edge.top + 10 : 16;
+      panel.style.bottom = `${Math.max(16, Math.min(clearance, workspace.clientHeight - panel.offsetHeight))}px`;
+    };
+    const resize = new ResizeObserver(position);
+    const attach = () => {
+      const next = workspace.querySelector('[data-testid="queued-composer"]');
+      if (composer === next) return;
+      if (composer) resize.unobserve(composer);
+      composer = next;
+      if (composer) resize.observe(composer);
+      position();
+    };
+    const mounts = new MutationObserver(attach);
+    mounts.observe(workspace, { subtree: true, childList: true });
+    resize.observe(workspace);
+    resize.observe(panel);
+    attach();
+    return () => { mounts.disconnect(); resize.disconnect(); };
+  }, []);
+
+  useEffect(() => {
+    const generation = sessionViewGenerationRef.current;
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    let active: number | null = null;
+    let starting = false;
+    let stopping = false;
+    // The native recognition callback may beat the invoke receipt.
+    let early: DesktopSpeechEvent | undefined;
+    const current = () => !disposed && sessionViewGenerationRef.current === generation;
+
+    function append(text: string) {
+      if (!current() || !text.trim()) return;
+      setDraft(injectTranscriptIntoComposer(document, text) ? '' : text);
+    }
+
+    function receive(event: DesktopSpeechEvent) {
+      if (!current()) return;
+      if (starting) {
+        if (!early || event.session_id > early.session_id ||
+          (event.session_id === early.session_id && early.kind === 'partial')) early = event;
+        return;
+      }
+      if (event.session_id !== active) return;
+      if (event.kind === 'partial') {
+        if (!stopping) setPreview(event.text);
+        return;
+      }
+      active = null;
+      stopping = false;
+      setPhase('idle');
+      setPreview('');
+      setHint(event.hint ?? '');
+      if (event.kind === 'final') append(event.text);
+    }
+
+    async function toggle() {
+      if (!current() || starting || stopping) return;
+      setHint('');
+      if (active !== null) {
+        const id = active;
+        stopping = true;
+        setPhase('stopping');
+        const status = await desktopSpeechAction({ action: 'stop' });
+        if (!current() || active !== id) return;
+        if (status.state === 'degraded') {
+          stopping = false;
+          setPhase('listening');
+          setHint(status.hint);
+        }
+        return;
+      }
+      starting = true;
+      early = undefined;
+      setPhase('starting');
+      const status = await desktopSpeechAction({ action: 'start', user_initiated: true });
+      if (!current()) return;
+      starting = false;
+      if (status.state === 'listening') {
+        active = status.session_id;
+        setPhase('listening');
+        if (early) receive(early);
+      } else {
+        setPhase('idle');
+        setHint(status.state === 'degraded' ? status.hint : '听写已取消，请在主窗口重试。');
+      }
+      early = undefined;
+    }
+
+    async function connect() {
+      const off = await listenDesktopSpeechEvents(receive);
+      if (!current()) return off();
+      unlisten = off;
+      const status = await desktopSpeechAction({ action: 'check_status' });
+      if (!current()) return;
+      if (status.state === 'degraded') setHint(status.hint);
+      setPhase('idle');
+      controls.current = { toggle, append };
+    }
+
+    if (isTauriRuntime()) {
+      void connect().catch(() => {
+        if (!current()) return;
+        setHint('本机听写暂不可用，可继续打字。');
+        setPhase('unavailable');
+      });
+    } else {
+      setPhase('unavailable');
+      setHint('请在 Mac 桌面应用中使用听写。');
+    }
+    return () => {
+      disposed = true;
+      controls.current = null;
+      unlisten?.();
+    };
+  }, [sessionViewGenerationRef]);
+
+  const listening = phase === 'listening';
+  const busy = phase === 'checking' || phase === 'starting' || phase === 'stopping';
+  const label = listening ? '停止听写' : phase === 'starting' ? '正在准备' : phase === 'stopping' ? '正在停止' : '听写';
+  return (
+    <aside ref={bar} aria-label="本机听写" data-testid="speech-dictation"
+      style={{ position: 'absolute', right: 16, bottom: 16, zIndex: 35, display: 'flex',
+        flexDirection: 'column', alignItems: 'flex-end', gap: 6, maxWidth: 'min(340px, 90%)' }}>
+      {(draft || preview || hint || listening) && (
+        <div role="status" style={{ background: 'var(--bg)', color: 'var(--sub)', padding: '9px 12px',
+          border: '1px solid var(--stroke)', borderRadius: 12, fontSize: 12.5, maxWidth: '100%',
+          boxShadow: '0 4px 16px #0001', display: 'flex', gap: 8, alignItems: 'center' }}>
+          <span style={{ overflowWrap: 'anywhere', maxHeight: '18vh', overflowY: 'auto' }}>
+            {draft || hint || preview || '正在聆听，停止后填入草稿。'}
+          </span>
+          {hint && !draft && (
+            <button type="button" className="btn ghost" style={{ padding: 3 }} aria-label="关闭听写提示" onClick={() => setHint('')}>
+              <X size={14} aria-hidden="true" />
+            </button>
+          )}
+        </div>
+      )}
+      {draft ? (
+        <button type="button" className="btn" onClick={() => controls.current?.append(draft)}>填入听写草稿</button>
+      ) : (
+        <button type="button" className={listening ? 'btn danger' : 'btn'} disabled={busy || phase === 'unavailable'}
+          title="仅本机识别，最长 60 秒。窗口失焦即取消。"
+          style={{ borderRadius: 20, boxShadow: '0 2px 8px #0001', color: listening ? 'var(--bad)' : 'var(--key)' }}
+          onClick={(event) => { if (event.isTrusted) controls.current?.toggle(); }}>
+          {listening ? <Square size={13} fill="currentColor" aria-hidden="true" /> : <Mic size={15} aria-hidden="true" />}
+          {label}
+        </button>
+      )}
+    </aside>
+  );
+}
