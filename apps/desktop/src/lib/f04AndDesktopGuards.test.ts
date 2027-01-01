@@ -1639,11 +1639,33 @@ describe('R0-04b & Item 102 C5/C6: Persistent BYOS top bar, narrow-window re-log
     expect(errors).toEqual([null]);
     expect(loadings).toEqual([true]);
 
-    // 4b. PR-B-S2-01 + Option A: Install failures (including UPDATE_VOLUME_REQUIRES_ATOMIC_SWAP &
-    //     UPDATE_WORKSPACE_PERMISSIONS_INVALID) clear stale pending card without leaking raw OS text;
-    //     user cancel retains retry card!
+    // 4b. PR-B-S2-01 + Option A + PR-B-R3-P1-01: Install failures (UPDATE_NETWORK_ERROR,
+    //     UPDATE_VOLUME_REQUIRES_ATOMIC_SWAP, UPDATE_WORKSPACE_PERMISSIONS_INVALID) clear stale
+    //     pending card without leaking raw OS/internal text; user cancel retains retry card!
     let clearedCount = 0;
     const errList: Array<string | null> = [];
+    await runGuardedUpdaterAction({
+      action: { action: 'confirm_install_and_relaunch', pending_token: 'test-placeholder' },
+      expectedViewGen: 21,
+      getCurrentViewGen: () => 21,
+      runUpdaterAction: async () => {
+        throw {
+          code: 'UPDATE_NETWORK_ERROR',
+          message: 'raw network drop /Users/hidden/net',
+        };
+      },
+      setLoading: () => {},
+      setConfirming: () => {},
+      setError: (e) => errList.push(e),
+      setSnapshot: () => {},
+      onClearPendingOnInstallFailure: () => {
+        clearedCount += 1;
+      },
+    });
+    expect(clearedCount).toBe(1);
+    expect(errList.at(-1)).toBe('UPDATE_NETWORK_ERROR: UPDATE_NETWORK_ERROR');
+    expect(errList.at(-1)).not.toContain('/Users/hidden/net');
+
     await runGuardedUpdaterAction({
       action: { action: 'confirm_install_and_relaunch', pending_token: 'test-placeholder' },
       expectedViewGen: 21,
@@ -1662,7 +1684,7 @@ describe('R0-04b & Item 102 C5/C6: Persistent BYOS top bar, narrow-window re-log
         clearedCount += 1;
       },
     });
-    expect(clearedCount).toBe(1);
+    expect(clearedCount).toBe(2);
     expect(errList.at(-1)).toContain('UPDATE_VOLUME_REQUIRES_ATOMIC_SWAP');
     expect(errList.at(-1)).not.toContain('/Users/hidden/path');
 
@@ -1684,7 +1706,7 @@ describe('R0-04b & Item 102 C5/C6: Persistent BYOS top bar, narrow-window re-log
         clearedCount += 1;
       },
     });
-    expect(clearedCount).toBe(2);
+    expect(clearedCount).toBe(3);
     expect(errList.at(-1)).toBe(
       'UPDATE_WORKSPACE_PERMISSIONS_INVALID: UPDATE_WORKSPACE_PERMISSIONS_INVALID',
     );
@@ -1704,7 +1726,7 @@ describe('R0-04b & Item 102 C5/C6: Persistent BYOS top bar, narrow-window re-log
         clearedCount += 1;
       },
     });
-    expect(clearedCount).toBe(2); // User cancel MUST preserve pending card for retry!
+    expect(clearedCount).toBe(3); // User cancel MUST preserve pending card for retry!
 
     // 5. Verify App.tsx mounts UpdaterStatusModal minimally (anti-collision with PR-2c)
     const appSrc = fs.readFileSync(path.resolve(LIB_DIR, '../App.tsx'), 'utf8');
