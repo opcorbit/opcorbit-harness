@@ -497,11 +497,11 @@ export function parseCodexJsonlFrame(line: string): ParsedCodexFrame {
   let raw: unknown;
   try {
     raw = JSON.parse(line);
-  } catch (err) {
+  } catch {
     throw new ByosDriverError(
       'ERR_PROTOCOL_MALFORMED_JSON',
-      `Malformed JSONL line from codex: ${line.slice(0, 120)}`,
-      { driverId: 'codex', httpStatus: 502, cause: err },
+      'Malformed JSONL line from codex',
+      { driverId: 'codex', httpStatus: 502 },
     );
   }
 
@@ -754,6 +754,7 @@ export class CodexByosDriver implements ByosDriver {
       args: ['--version'],
       timeoutMs: options?.timeoutMs ?? 5_000,
       sourceEnv: options?.sourceEnv,
+      abortSignal: options?.abortSignal,
     });
 
     const versionRaw = probe.available
@@ -886,6 +887,7 @@ export class CodexByosDriver implements ByosDriver {
         sandboxMode,
         verifiedCwd,
         request.sourceEnv,
+        request.abortSignal,
       );
     }
 
@@ -1285,6 +1287,7 @@ export class CodexByosDriver implements ByosDriver {
     sandboxMode: CodexSandboxMode,
     verifiedCwd: string,
     sourceEnv?: Readonly<Record<string, string | undefined>>,
+    abortSignal?: AbortSignal,
   ): Promise<void> {
     if (this.resumeSandboxSupportCache === true) {
       return;
@@ -1303,6 +1306,7 @@ export class CodexByosDriver implements ByosDriver {
       ],
       timeoutMs: 5_000,
       sourceEnv,
+      abortSignal,
     });
     if (!probe.available || probe.exitCode !== 0) {
       this.resumeSandboxSupportCache = false;
@@ -1316,7 +1320,6 @@ export class CodexByosDriver implements ByosDriver {
             binaryPath: this.binaryPath,
             sandboxMode,
             exitCode: probe.exitCode,
-            stderr: probe.stderr.slice(0, 200),
           },
         },
       );

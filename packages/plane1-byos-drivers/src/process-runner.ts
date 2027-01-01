@@ -250,8 +250,16 @@ export async function probeBinaryVersion(params: {
   readonly binaryPath: string;
   readonly args?: readonly string[];
   readonly timeoutMs?: number;
+  readonly abortSignal?: AbortSignal;
   readonly sourceEnv?: Readonly<Record<string, string | undefined>>;
 }): Promise<BinaryProbeResult> {
+  const abortError = () => new ByosDriverError(
+    'ERR_PROCESS_ABORTED',
+    `Version probe for "${params.driverId}" aborted`,
+    { driverId: params.driverId, httpStatus: 409 },
+  );
+  if (params.abortSignal?.aborted) throw abortError();
+
   assertNoNulBytes(params.binaryPath, 'binaryPath', params.driverId);
   const args = params.args ? [...params.args] : ['--version'];
   for (const arg of args) {
@@ -260,7 +268,7 @@ export async function probeBinaryVersion(params: {
   const timeoutMs = params.timeoutMs ?? 5_000;
   const { env } = scrubDriverEnvironment(params.sourceEnv ?? process.env);
 
-  return new Promise<BinaryProbeResult>((resolve) => {
+  return new Promise<BinaryProbeResult>((resolve, reject) => {
     let settled = false;
     let stdout = '';
     let stderr = '';
@@ -286,17 +294,24 @@ export async function probeBinaryVersion(params: {
     }
 
     const pgid = child.pid ?? 0;
-    const finish = (result: BinaryProbeResult) => {
+    const finish = (result: BinaryProbeResult | ByosDriverError) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      resolve(result);
+      params.abortSignal?.removeEventListener('abort', onAbort);
+      if (result instanceof ByosDriverError) reject(result);
+      else resolve(result);
     };
 
+    const terminateProbe = () => {
+      if (pgid > 0) void terminateProcessGroupWithGrace(pgid, 'SIGTERM', 100);
+    };
+    const onAbort = () => {
+      terminateProbe();
+      finish(abortError());
+    };
     const timer = setTimeout(() => {
-      if (pgid > 0) {
-        void terminateProcessGroupWithGrace(pgid, 'SIGTERM', 100);
-      }
+      terminateProbe();
       finish({
         available: false,
         exitCode: null,
@@ -337,6 +352,9 @@ export async function probeBinaryVersion(params: {
         errorMessage: code === 0 ? null : `Exited with code ${String(code)}`,
       });
     });
+
+    params.abortSignal?.addEventListener('abort', onAbort, { once: true });
+    if (params.abortSignal?.aborted) onAbort();
   });
 }
 
@@ -618,6 +636,8 @@ export function spawnManagedSubprocess(params: {
     params.abortSignal?.removeEventListener('abort', onAbort);
     unsubscribeFence?.();
   };
+
+  if (params.abortSignal?.aborted) onAbort();
 
   return { child, startedAtMs, terminate, cleanup };
 }

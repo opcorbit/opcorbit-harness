@@ -149,6 +149,7 @@ export interface DriverCircuitBreakerOptions {
 }
 
 interface MutableDriverState {
+  generation: symbol;
   state: CircuitBreakerState;
   consecutiveFailures: number;
   totalFailures: number;
@@ -203,6 +204,7 @@ export class DriverCircuitBreaker {
 
   private createInitialState(): MutableDriverState {
     return {
+      generation: Symbol(),
       state: 'closed',
       consecutiveFailures: 0,
       totalFailures: 0,
@@ -227,8 +229,9 @@ export class DriverCircuitBreaker {
 
   canExecute(
     driverId: ByosDriverId,
+    generation?: symbol,
   ):
-    | { readonly allowed: true; readonly state: 'closed' | 'half_open' }
+    | { readonly allowed: true; readonly state: 'closed' | 'half_open'; readonly generation: symbol }
     | {
         readonly allowed: false;
         readonly state: 'open';
@@ -237,26 +240,42 @@ export class DriverCircuitBreaker {
     const entry = this.getMutable(driverId);
     const nowMs = this.now();
 
-    if (entry.state === 'open') {
-      if (entry.cooldownUntilMs !== null && nowMs >= entry.cooldownUntilMs) {
-        entry.state = 'half_open';
-        return { allowed: true, state: 'half_open' };
-      }
-      const decision =
-        entry.lastFallbackDecision ??
-        this.buildFallbackDecision(
-          driverId,
-          entry,
-          entry.lastFailureKind ?? 'malformed_json',
-          entry.lastErrorCode ?? 'ERR_CIRCUIT_BREAKER_OPEN',
-          'Driver circuit breaker is open',
-          nowMs,
-        );
-      assertExplicitFallbackNotice(decision);
-      return { allowed: false, state: 'open', decision };
+    if (entry.state === 'closed' && (generation === undefined || generation === entry.generation)) {
+      return { allowed: true, state: 'closed', generation: entry.generation };
+    }
+    if (entry.state === 'half_open' && generation === entry.generation) {
+      return { allowed: true, state: 'half_open', generation };
+    }
+    if (
+      generation === undefined && entry.state === 'open' &&
+      entry.cooldownUntilMs !== null && nowMs >= entry.cooldownUntilMs
+    ) {
+      entry.state = 'half_open';
+      return { allowed: true, state: 'half_open', generation: entry.generation };
     }
 
-    return { allowed: true, state: entry.state };
+    const decision = entry.lastFallbackDecision ?? this.buildFallbackDecision(
+      driverId,
+      entry,
+      entry.lastFailureKind ?? 'malformed_json',
+      entry.lastErrorCode ?? 'ERR_CIRCUIT_BREAKER_OPEN',
+      'Driver circuit breaker is open',
+      nowMs,
+    );
+    assertExplicitFallbackNotice(decision);
+    return { allowed: false, state: 'open', decision };
+  }
+
+  isCurrentExecution(driverId: ByosDriverId, generation: symbol): boolean {
+    return this.getMutable(driverId).generation === generation;
+  }
+
+  releaseHalfOpenProbe(driverId: ByosDriverId, generation: symbol): void {
+    const entry = this.getMutable(driverId);
+    if (entry.state === 'half_open' && entry.generation === generation) {
+      entry.state = 'open';
+      entry.generation = Symbol();
+    }
   }
 
   recordSuccess(driverId: ByosDriverId): void {
@@ -307,6 +326,7 @@ export class DriverCircuitBreaker {
     }
 
     entry.state = 'open';
+    entry.generation = Symbol();
     entry.totalTrips += 1;
     entry.openedAtMs = nowMs;
     entry.cooldownUntilMs = nowMs + this.cooldownMs;

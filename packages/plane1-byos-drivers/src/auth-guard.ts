@@ -75,14 +75,13 @@ export function validateChannelAuthorization(params: {
   let authoritativeEpochs: AuthoritativeEpochSnapshot;
   try {
     authoritativeEpochs = policyEpochProvider();
-  } catch (err) {
+  } catch {
     throw new ByosDriverError(
       'ERR_CHANNEL_AUTH_REQUIRED',
       `Authoritative policyEpochProvider threw while validating "${requiredProvider}"`,
       {
         driverId: requiredProvider,
         httpStatus: 401,
-        cause: err,
       },
     );
   }
@@ -371,39 +370,27 @@ export function validateChannelAuthorization(params: {
     );
   }
 
-  let authoritativeSigValid = false;
+  let signatureValid = false;
   try {
-    authoritativeSigValid = tokenSignatureVerifier(authToken) === true;
-  } catch (err) {
+    signatureValid =
+      tokenSignatureVerifier(authToken) === true &&
+      (authContext.verifyTokenSignature === undefined ||
+        authContext.verifyTokenSignature(authToken) === true);
+  } catch {
     throw new ByosDriverError(
       'ERR_CHANNEL_TOKEN_INVALID',
       `ChannelAuthToken "${authToken.tokenId}" signature verifier threw an error`,
       {
         driverId: requiredProvider,
         httpStatus: 401,
-        cause: err,
       },
     );
   }
 
-  if (!authoritativeSigValid) {
+  if (!signatureValid) {
     throw new ByosDriverError(
       'ERR_CHANNEL_TOKEN_INVALID',
-      `ChannelAuthToken "${authToken.tokenId}" failed authoritative cryptographic signature verification`,
-      {
-        driverId: requiredProvider,
-        httpStatus: 401,
-      },
-    );
-  }
-
-  if (
-    authContext.verifyTokenSignature &&
-    !authContext.verifyTokenSignature(authToken)
-  ) {
-    throw new ByosDriverError(
-      'ERR_CHANNEL_TOKEN_INVALID',
-      `ChannelAuthToken "${authToken.tokenId}" failed contextual cryptographic signature verification`,
+      `ChannelAuthToken "${authToken.tokenId}" failed cryptographic signature verification`,
       {
         driverId: requiredProvider,
         httpStatus: 401,

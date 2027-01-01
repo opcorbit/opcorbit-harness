@@ -1,4 +1,3 @@
-import { StringDecoder } from 'node:string_decoder';
 import { ByosDriverError } from './errors';
 import type { ByosDriverId } from './types';
 
@@ -12,8 +11,10 @@ export const DEFAULT_MAX_LINE_BYTES = 512 * 1024; // 512 KiB
 export class NdjsonLineFramer {
   private readonly driverId: ByosDriverId;
   private readonly maxLineBytes: number;
-  private readonly decoder = new StringDecoder('utf8');
+  private readonly decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
   private buffer = '';
+  private bufferedBytes = 0;
+  private lastCodeUnit = 0;
 
   constructor(options: {
     readonly driverId: ByosDriverId;
@@ -24,77 +25,73 @@ export class NdjsonLineFramer {
   }
 
   push(chunk: Buffer | string): string[] {
-    const text =
-      typeof chunk === 'string' ? chunk : this.decoder.write(chunk);
-    if (!text) return [];
-
-    this.buffer += text;
+    const text = typeof chunk === 'string' ? this.decode() + chunk : this.decode(chunk);
     const lines: string[] = [];
 
-    let newlineIndex = this.buffer.indexOf('\n');
-    while (newlineIndex !== -1) {
-      let line = this.buffer.slice(0, newlineIndex);
-      this.buffer = this.buffer.slice(newlineIndex + 1);
-      if (line.endsWith('\r')) {
-        line = line.slice(0, -1);
+    let offset = 0;
+    while (offset < text.length) {
+      const newline = text.indexOf('\n', offset);
+      const segment = text.slice(offset, newline === -1 ? text.length : newline);
+      const lastCodeUnit = segment.length > 0
+        ? segment.charCodeAt(segment.length - 1)
+        : this.lastCodeUnit;
+      const endsWithCr = lastCodeUnit === 13;
+      // String chunks can split a surrogate pair. Its combined encoding is two bytes shorter.
+      const joinsSurrogates = /[\uDC00-\uDFFF]/.test(segment[0] ?? '') &&
+        this.lastCodeUnit >= 0xD800 && this.lastCodeUnit <= 0xDBFF;
+      const bytes = this.bufferedBytes + Buffer.byteLength(segment) - (joinsSurrogates ? 2 : 0);
+      if (bytes - Number(endsWithCr) > this.maxLineBytes) {
+        this.clearBuffer();
+        this.throwLineLimit();
       }
-      if (Buffer.byteLength(line, 'utf8') > this.maxLineBytes) {
-        throw new ByosDriverError(
-          'ERR_PROTOCOL_LINE_LIMIT_EXCEEDED',
-          `Single NDJSON/JSON-RPC line from "${this.driverId}" exceeded ${this.maxLineBytes} bytes`,
-          {
-            driverId: this.driverId,
-            httpStatus: 502,
-            details: { maxLineBytes: this.maxLineBytes },
-          },
-        );
+      const raw = this.buffer + segment;
+      if (newline === -1) {
+        this.buffer = raw;
+        this.bufferedBytes = bytes;
+        this.lastCodeUnit = lastCodeUnit;
+        break;
       }
-      if (line.trim().length > 0) {
-        lines.push(line);
-      }
-      newlineIndex = this.buffer.indexOf('\n');
-    }
 
-    if (Buffer.byteLength(this.buffer, 'utf8') > this.maxLineBytes) {
-      throw new ByosDriverError(
-        'ERR_PROTOCOL_LINE_LIMIT_EXCEEDED',
-        `Unterminated frame buffer from "${this.driverId}" exceeded ${this.maxLineBytes} bytes`,
-        {
-          driverId: this.driverId,
-          httpStatus: 502,
-          details: { maxLineBytes: this.maxLineBytes },
-        },
-      );
+      this.clearBuffer();
+      const line = endsWithCr ? raw.slice(0, -1) : raw;
+      if (line.trim().length > 0) lines.push(line);
+      offset = newline + 1;
     }
 
     return lines;
   }
 
   flush(): string[] {
-    const trailing = this.decoder.end();
-    if (trailing) {
-      this.buffer += trailing;
+    this.decode();
+    const line = this.buffer.endsWith('\r') ? this.buffer.slice(0, -1) : this.buffer;
+    this.clearBuffer();
+    return line.trim().length > 0 ? [line] : [];
+  }
+
+  private decode(chunk?: Buffer): string {
+    try {
+      return this.decoder.decode(chunk, { stream: chunk !== undefined });
+    } catch {
+      this.clearBuffer();
+      throw new ByosDriverError(
+        'ERR_PROTOCOL_MALFORMED_JSON',
+        `Invalid UTF-8 from "${this.driverId}" CLI`,
+        { driverId: this.driverId, httpStatus: 502 },
+      );
     }
-    const lines: string[] = [];
-    if (this.buffer.trim().length > 0) {
-      let remaining = this.buffer;
-      if (remaining.endsWith('\r')) {
-        remaining = remaining.slice(0, -1);
-      }
-      if (Buffer.byteLength(remaining, 'utf8') > this.maxLineBytes) {
-        throw new ByosDriverError(
-          'ERR_PROTOCOL_LINE_LIMIT_EXCEEDED',
-          `Trailing frame from "${this.driverId}" exceeded ${this.maxLineBytes} bytes`,
-          {
-            driverId: this.driverId,
-            httpStatus: 502,
-            details: { maxLineBytes: this.maxLineBytes },
-          },
-        );
-      }
-      lines.push(remaining);
-    }
+  }
+
+  private clearBuffer(): void {
     this.buffer = '';
-    return lines;
+    this.bufferedBytes = 0;
+    this.lastCodeUnit = 0;
+  }
+
+  private throwLineLimit(): never {
+    throw new ByosDriverError(
+      'ERR_PROTOCOL_LINE_LIMIT_EXCEEDED',
+      `NDJSON/JSON-RPC line from "${this.driverId}" exceeded ${this.maxLineBytes} bytes`,
+      { driverId: this.driverId, httpStatus: 502, details: { maxLineBytes: this.maxLineBytes } },
+    );
   }
 }

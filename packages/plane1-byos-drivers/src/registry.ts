@@ -84,6 +84,7 @@ export type RegistryTurnOutcome =
  * and `BucketConcurrencyLock` without silent downgrade.
  */
 export class ByosDriverRegistry {
+  private readonly activeTurns = new Map<string, AbortController>();
   private readonly drivers = new Map<ByosDriverId, ByosDriver>();
   private readonly circuitBreaker: DriverCircuitBreaker;
   private readonly processGroupController: ProcessGroupController;
@@ -232,12 +233,17 @@ export class ByosDriverRegistry {
   async abortTurn(
     driverId: ByosDriverId,
     runId: string,
-    reason?: string,
+    reason = 'caller_requested_abort',
   ): Promise<AbortTurnResult> {
-    return this.get(driverId).abortTurn(runId, reason);
+    const controller = this.activeTurns.get(`${driverId}:${runId}`);
+    const result = await this.get(driverId).abortTurn(runId, reason);
+    if (result.aborted || !controller || controller.signal.aborted) return result;
+    controller.abort(reason);
+    return { driverId, runId, aborted: true, reason, abortedAt: new Date().toISOString() };
   }
 
   async abortAll(reason = 'registry_abort_all'): Promise<void> {
+    for (const controller of this.activeTurns.values()) controller.abort(reason);
     if (this.processGroupController.terminateAll) {
       await this.processGroupController.terminateAll(reason);
     }
@@ -312,8 +318,8 @@ export class ByosDriverRegistry {
     }
   }
 
-  private assertCircuitAllowsExecution(driverId: ByosDriverId): void {
-    const gate = this.circuitBreaker.canExecute(driverId);
+  private assertCircuitAllowsExecution(driverId: ByosDriverId, generation?: symbol) {
+    const gate = this.circuitBreaker.canExecute(driverId, generation);
     if (!gate.allowed) {
       assertExplicitFallbackNotice(gate.decision);
       throw new ByosDriverError(
@@ -332,6 +338,7 @@ export class ByosDriverRegistry {
         },
       );
     }
+    return gate;
   }
 
   private async verifyDefaultDriverVersion(
@@ -374,7 +381,9 @@ export class ByosDriverRegistry {
       }
     }
 
-    const probe = await probeBinaryVersion({ driverId, binaryPath: probePath, sourceEnv });
+    const probe = await probeBinaryVersion({
+      driverId, binaryPath: probePath, sourceEnv, abortSignal: request.abortSignal,
+    });
     assertTurnActive();
     if (!probe.available) {
       throw new ByosDriverError(
@@ -396,11 +405,17 @@ export class ByosDriverRegistry {
     resumeSessionId: string | undefined,
   ): AsyncGenerator<ByosStreamEvent> {
     const driver = this.get(driverId);
-    this.assertCircuitAllowsExecution(driverId);
+    const { generation } = this.assertCircuitAllowsExecution(driverId);
+    const turnKey = `${driverId}:${request.runId}`;
+    const controller = new AbortController();
+    this.activeTurns.set(turnKey, controller);
     const binaryPath = defaultDriverBinaries.get(driver);
 
     const enrichedRequest: ByosTurnRequest = {
       ...request,
+      abortSignal: request.abortSignal
+        ? AbortSignal.any([request.abortSignal, controller.signal])
+        : controller.signal,
       sourceEnv: binaryPath === undefined
         ? request.sourceEnv
         : { ...(request.sourceEnv ?? process.env) },
@@ -414,7 +429,7 @@ export class ByosDriverRegistry {
     try {
       if (binaryPath !== undefined) {
         await this.verifyDefaultDriverVersion(driver, binaryPath, enrichedRequest);
-        this.assertCircuitAllowsExecution(driverId);
+        this.assertCircuitAllowsExecution(driverId, generation);
       }
       const stream =
         resumeSessionId !== undefined
@@ -430,12 +445,13 @@ export class ByosDriverRegistry {
         }
         yield event;
       }
-      if (completedCleanly) {
+      if (completedCleanly && this.circuitBreaker.isCurrentExecution(driverId, generation)) {
         this.circuitBreaker.recordSuccess(driverId);
       }
     } catch (err) {
       const classified = classifyContractFailure(err);
       if (
+        this.circuitBreaker.isCurrentExecution(driverId, generation) &&
         classified.isContractFailure &&
         classified.failureKind &&
         classified.errorCode
@@ -469,6 +485,9 @@ export class ByosDriverRegistry {
         }
       }
       throw err;
+    } finally {
+      this.circuitBreaker.releaseHalfOpenProbe(driverId, generation);
+      if (this.activeTurns.get(turnKey) === controller) this.activeTurns.delete(turnKey);
     }
   }
 }
