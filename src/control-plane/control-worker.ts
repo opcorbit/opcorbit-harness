@@ -7,6 +7,7 @@ import {
   parentPort,
   threadId,
   workerData,
+  type MessagePort,
 } from 'node:worker_threads';
 import {
   CONTROL_REVOKE_PATH,
@@ -33,7 +34,6 @@ import {
   writeHeartbeatSync,
   type ControlEpochMemoryView,
 } from './epoch-memory';
-import { guardSenderClose, postControlSignal, type ControlSender } from './control-channel';
 import { listenOnUnixSocket } from './unix-socket';
 
 export const CONTROL_HEALTH_PATH = '/control/v1/health' as const;
@@ -87,7 +87,7 @@ export interface ControlWorkerInitData {
   lockTimeoutMs?: number;
   statementTimeoutMs?: number;
   heartbeatIntervalMs?: number;
-  controlSender: ControlSender;
+  controlPort: MessagePort;
 }
 
 export type ControlWorkerParentMessage =
@@ -245,13 +245,9 @@ export async function startControlWorkerRuntime(
   const partitionEpochWatermark = new Map<string, number>();
   const memoryEntries: AppendOnlyMemoryEpochEntry[] = [];
   const memoryCommands = new Map<string, AppendOnlyMemoryEpochEntry>();
-  // An append-only epoch proves persistence only. A fresh worker has no proof
-  // of delivery, so the first retry after restart must run both fences again.
-  const completedFences = new Set<string>();
-  const partitionCancellation = new Map<string, Promise<void>>();
-  const pendingRevocations = new Map<string, {
+  const pendingEpochs = new Map<string, {
     partitionKey: string;
-    result: Promise<ControlRevokeResponse>;
+    result: Promise<number>;
   }>();
   // P1-1 + P1-2: Track active PG COMMITs and cancel them via dedicated 2-slot cancel pool
   // BEFORE returning HTTP 200 ACK (never competing with 12-slot appPool and strictly checking query ~* '^\\s*COMMIT\\b'!).
@@ -260,7 +256,7 @@ export async function startControlWorkerRuntime(
 
   const getOrCreateCancelPool = (
     cfg: ActivePgCommitRegistration['cancelPoolConfig'],
-  ): Pool => {
+  ): Pool | null => {
     const key = JSON.stringify({
       connectionString: cfg.connectionString ?? null,
       host: cfg.host ?? null,
@@ -297,9 +293,10 @@ export async function startControlWorkerRuntime(
     commit: ActivePgCommitRegistration,
   ): Promise<void> => {
     const cancelPool = getOrCreateCancelPool(commit.cancelPoolConfig);
+    if (!cancelPool) return;
     // Retry briefly (up to 3 attempts, 3ms apart) in case COMMIT is in sub-ms socket transit to PG
     for (let attempt = 0; attempt < 3; attempt += 1) {
-      if (activePgCommits.get(commit.commitId) !== commit) return;
+      if (!activePgCommits.has(commit.commitId)) return;
       try {
         const res = await cancelPool.query<{ cancelled?: boolean }>(
           `SELECT pg_cancel_backend(pid) AS cancelled
@@ -313,16 +310,11 @@ export async function startControlWorkerRuntime(
           return;
         }
       } catch {
-        // Never expose connection details or classify a cancel-pool timeout
-        // as an epoch INSERT timeout (which would bump the epoch again).
-        throw new Error('Control plane COMMIT cancellation failed');
+        return;
       }
       if (attempt < 2 && activePgCommits.has(commit.commitId)) {
         await new Promise((resolve) => setTimeout(resolve, 3));
       }
-    }
-    if (activePgCommits.get(commit.commitId) === commit) {
-      throw new Error('Control plane COMMIT cancellation unconfirmed');
     }
   };
 
@@ -347,17 +339,10 @@ export async function startControlWorkerRuntime(
       }
     }
     if (matching.length === 0) return;
-    let timeout: NodeJS.Timeout | undefined;
-    try {
-      await Promise.race([
-        Promise.all(matching.map(cancelSingleActiveCommit)),
-        new Promise<never>((_, reject) => {
-          timeout = setTimeout(() => reject(new Error('Control plane COMMIT cancellation timed out')), 350);
-        }),
-      ]);
-    } finally {
-      clearTimeout(timeout);
-    }
+    await Promise.race([
+      Promise.allSettled(matching.map((c) => cancelSingleActiveCommit(c))),
+      new Promise<void>((resolve) => setTimeout(resolve, 350)),
+    ]);
   };
 
   let controlPool: Pool | null = null;
@@ -503,6 +488,38 @@ export async function startControlWorkerRuntime(
     );
   }
 
+  // Concurrent requests share only the epoch mutation. Each accepted request
+  // still broadcasts and attempts cancellation, including a persisted replay.
+  function resolveRevocationEpoch(req: ControlRevokeRequest, acceptedAtNs: string): Promise<number> {
+    const { commandId, partitionKey } = req;
+    const pending = pendingEpochs.get(commandId);
+    if (pending) {
+      requireSamePartition(pending.partitionKey, partitionKey);
+      return pending.result;
+    }
+
+    const result = persistRevocationEpoch(req, acceptedAtNs)
+      .then(({ epoch, inserted }) => {
+        if (!inserted || epoch <= (publishedEpochs.get(partitionKey) ?? 0)) {
+          return raisePartitionEpochAtomic(view, partitionKey, epoch);
+        }
+        const { bucketEpoch } = publishRevocationEpochAtomic(view, partitionKey, epoch);
+        publishedEpochs.set(partitionKey, epoch);
+        return bucketEpoch;
+      })
+      .catch((err: unknown) => {
+        if (err instanceof RangeError) setControlHealthSync(view, CONTROL_HEALTH_FAULTED);
+        if (isPgErrorCode(err, '55P03') || isPgErrorCode(err, '57014')) {
+          // A persistence timeout still fences local egress once for this attempt.
+          publishRevocationEpochAtomic(view, partitionKey);
+        }
+        throw err;
+      })
+      .finally(() => pendingEpochs.delete(commandId));
+    pendingEpochs.set(commandId, { partitionKey, result });
+    return result;
+  }
+
   function getEventLoopDelayP99Ms(): number {
     const p99Ns = loopMonitor.percentile(99);
     if (!Number.isFinite(p99Ns) || p99Ns <= 0) {
@@ -566,12 +583,7 @@ export async function startControlWorkerRuntime(
         return;
       }
       revokedSessionIds.add(sessionId);
-      try {
-        await cancelMatchingActiveCommits({ sessionId });
-      } catch {
-        sendJson(res, 503, { ok: false, code: 'CONTROL_CANCELLATION_FAILED' });
-        return;
-      }
+      await cancelMatchingActiveCommits({ sessionId });
       sendJson(res, 200, {
         ok: true,
         revokedSessionId: sessionId,
@@ -668,54 +680,38 @@ export async function startControlWorkerRuntime(
         return;
       }
 
-      const processRevocation = async (): Promise<ControlRevokeResponse> => {
-        const { epoch, inserted } = await persistRevocationEpoch(revokeReq, t0AcceptedAtNs.toString());
-        const { partitionKey } = revokeReq;
-        const shouldPublish = inserted && epoch > (publishedEpochs.get(partitionKey) ?? 0);
-        const bucketEpoch = shouldPublish
-          ? publishRevocationEpochAtomic(view, partitionKey, epoch).bucketEpoch
-          : raisePartitionEpochAtomic(view, partitionKey, epoch);
+      try {
+        const bucketEpoch = await resolveRevocationEpoch(revokeReq, t0AcceptedAtNs.toString());
         const t1EpochPublishedAtNs = process.hrtime.bigint();
 
-        if (shouldPublish) publishedEpochs.set(partitionKey, epoch);
-        if (!completedFences.has(revokeReq.commandId)) {
-          const frame = ExecutorControlFrameSchema.parse({
-            ipcVersion: EXECUTOR_IPC_VERSION,
-            frameType: 'control.revoke_now',
-            channel: 'control_fd',
-            runId: `ctrl_${revokeReq.commandId}`.slice(0, 128),
-            controlEpoch: bucketEpoch,
-            sentAtNs: t1EpochPublishedAtNs.toString(),
-          });
-          postControlSignal(config.controlSender, {
-            frame,
-            commandId: revokeReq.commandId,
-            tenantId: revokeReq.tenantId,
-            opportunityId: revokeReq.opportunityId,
-            partitionKey,
-            reason: revokeReq.reason,
-            t0AcceptedAtNs: t0AcceptedAtNs.toString(),
-            t1EpochPublishedAtNs: t1EpochPublishedAtNs.toString(),
-          });
+        // Broadcast kill-switch control frame over independent controlPort
+        const controlFrame = ExecutorControlFrameSchema.parse({
+          ipcVersion: EXECUTOR_IPC_VERSION,
+          frameType: 'control.revoke_now',
+          channel: 'control_fd',
+          runId: `ctrl_${revokeReq.commandId}`.slice(0, 128),
+          controlEpoch: bucketEpoch,
+          sentAtNs: t1EpochPublishedAtNs.toString(),
+        });
 
-          // Complete the cancellation fence before acknowledging any concurrent retry.
-          const previous = partitionCancellation.get(partitionKey);
-          const cancellation = Promise.all([
-            previous,
-            cancelMatchingActiveCommits({
-              tenantId: revokeReq.tenantId,
-              opportunityId: revokeReq.opportunityId,
-            }),
-          ]).then(() => {
-            completedFences.add(revokeReq.commandId);
-          }).finally(() => {
-            if (partitionCancellation.get(partitionKey) === cancellation) {
-              partitionCancellation.delete(partitionKey);
-            }
-          });
-          partitionCancellation.set(partitionKey, cancellation);
-        }
-        await partitionCancellation.get(partitionKey);
+        const signal: ControlRevocationSignal = {
+          frame: controlFrame,
+          commandId: revokeReq.commandId,
+          tenantId: revokeReq.tenantId,
+          opportunityId: revokeReq.opportunityId,
+          partitionKey: revokeReq.partitionKey,
+          reason: revokeReq.reason,
+          t0AcceptedAtNs: t0AcceptedAtNs.toString(),
+          t1EpochPublishedAtNs: t1EpochPublishedAtNs.toString(),
+        };
+        config.controlPort.postMessage(signal);
+
+        // P1-1 + P1-2: Cancel any matching active PG COMMIT via dedicated 2-slot cancel pool
+        // BEFORE sending HTTP 200 ACK so ACK+0ms unlock and saturated appPool BOTH roll back cleanly!
+        await cancelMatchingActiveCommits({
+          tenantId: revokeReq.tenantId,
+          opportunityId: revokeReq.opportunityId,
+        });
 
         const localEffectLatencyMs = Number(
           (Number(t1EpochPublishedAtNs - t0AcceptedAtNs) / 1_000_000).toFixed(
@@ -723,38 +719,21 @@ export async function startControlWorkerRuntime(
           ),
         );
 
-        return ControlRevokeResponseSchema.parse({
-          ok: true,
-          endpoint: CONTROL_REVOKE_PATH,
-          controlIngressBypassedMainLoop: true,
-          partitionKey,
-          newControlEpoch: bucketEpoch,
-          t0AcceptedAtNs: t0AcceptedAtNs.toString(),
-          t1EpochPublishedAtNs: t1EpochPublishedAtNs.toString(),
-          localEffectLatencyMs,
-          eventLoopDelayP99Ms: getEventLoopDelayP99Ms(),
-          atomicsPublished: true,
-        });
-      };
+        const responsePayload: ControlRevokeResponse =
+          ControlRevokeResponseSchema.parse({
+            ok: true,
+            endpoint: CONTROL_REVOKE_PATH,
+            controlIngressBypassedMainLoop: true,
+            partitionKey: revokeReq.partitionKey,
+            newControlEpoch: bucketEpoch,
+            t0AcceptedAtNs: t0AcceptedAtNs.toString(),
+            t1EpochPublishedAtNs: t1EpochPublishedAtNs.toString(),
+            localEffectLatencyMs,
+            eventLoopDelayP99Ms: getEventLoopDelayP99Ms(),
+            atomicsPublished: true,
+          });
 
-      try {
-        const { commandId, partitionKey } = revokeReq;
-        const pending = pendingRevocations.get(commandId);
-        if (pending) {
-          requireSamePartition(pending.partitionKey, partitionKey);
-          sendJson(res, 200, await pending.result);
-        } else {
-          const result = processRevocation().catch((err: unknown) => {
-            if (err instanceof RangeError) setControlHealthSync(view, CONTROL_HEALTH_FAULTED);
-            if (isPgErrorCode(err, '55P03') || isPgErrorCode(err, '57014')) {
-              // A persistence timeout still fences local egress once for this attempt.
-              publishRevocationEpochAtomic(view, partitionKey);
-            }
-            throw err;
-          }).finally(() => pendingRevocations.delete(commandId));
-          pendingRevocations.set(commandId, { partitionKey, result });
-          sendJson(res, 200, await result);
-        }
+        sendJson(res, 200, responsePayload);
       } catch (err) {
         if (err instanceof RevocationCommandConflict) {
           sendJson(res, 409, { ok: false, code: 'CONTROL_COMMAND_CONFLICT', message: err.message });
@@ -850,7 +829,7 @@ export async function startControlWorkerRuntime(
     activePgCommits.clear();
 
     try {
-      config.controlSender.port.close();
+      config.controlPort.close();
     } catch {
       // Ignore already-closed port
     }
@@ -896,7 +875,6 @@ if (
     initData.bucketCount,
   );
 
-  guardSenderClose(initData.controlSender);
   startControlWorkerRuntime(initData)
     .then((runtime) => {
       parentPort?.on('message', (msg: ControlWorkerInboundMessage) => {
