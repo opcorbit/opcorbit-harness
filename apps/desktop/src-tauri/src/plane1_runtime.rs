@@ -2584,6 +2584,7 @@ fn build_managed_plane1_command(
         .env("PLANE1_HUMAN_CONFIRM_HMAC_SECRET", human_confirm_hmac_secret)
         .env("PLANE1_REQUIRE_SIGNED_HUMAN_TICKET", "1")
         .env("OPCORBIT_UNIFIED_WORKSPACE", "1")
+        .env("OPCORBIT_WB30_ENABLE_LIVE_BYOS", "1")
         .env("OPCORBIT_PARENT_PID", &parent_pid)
         .env("PLANE1_ALLOWED_ORIGINS", PLANE1_ALLOWED_ORIGINS.join(","))
         .env("PLANE1_SERVE_HOST_APP", "1")
@@ -4026,6 +4027,10 @@ while :; do /bin/sleep 0.05; done
         assert!(
             !envs.contains_key(OsStr::new("OPCORBIT_BYOS_LOCAL_CLI")),
             "S2-02: must not inject unconsumed OPCORBIT_BYOS_LOCAL_CLI"
+        );
+        assert_eq!(
+            envs.get(OsStr::new("OPCORBIT_WB30_ENABLE_LIVE_BYOS")).copied().flatten(),
+            Some(OsStr::new("1"))
         );
     }
 

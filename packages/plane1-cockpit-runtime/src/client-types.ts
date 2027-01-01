@@ -75,6 +75,18 @@ export interface Plane1ClientHealthResponse {
 
 export interface Plane1ClientQuotaResponse {
   readonly ok: true;
+  readonly quotaRefresh?: {
+    readonly state: 'idle' | 'refreshing' | 'ready' | 'degraded';
+    readonly refreshing: boolean;
+    readonly stale: boolean;
+    readonly lastCompletedAt: string | null;
+    readonly collectorErrors: Partial<Record<'agy' | 'grok' | 'codex', string>>;
+  };
+  readonly snapshot?: { readonly buckets: readonly {
+    readonly sourceCli: string;
+    readonly providerFamily: string;
+    readonly usedPercent: number;
+  }[] };
   readonly buckets: readonly QuotaBucketItem[];
   readonly singleActiveOwnership: SingleActiveOwnership;
 }
@@ -207,6 +219,9 @@ export interface Plane1CockpitClientState {
   readonly worktrees: readonly WorktreeItem[];
   readonly activeWorktreeId: string | null;
   readonly sessions: readonly SessionSummaryItem[];
+  readonly quotaRefresh?: Plane1ClientQuotaResponse['quotaRefresh'];
+  readonly measuredQuota?: readonly string[];
+  readonly wb30LiveByosEnabled?: boolean;
   readonly quotas: readonly QuotaBucketItem[];
   readonly singleActiveOwnership: SingleActiveOwnership;
   readonly engines: readonly EngineOption[];

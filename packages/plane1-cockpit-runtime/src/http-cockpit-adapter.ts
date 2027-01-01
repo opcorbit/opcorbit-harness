@@ -444,6 +444,7 @@ export class HttpCockpitAdapter implements CockpitAdapter {
     this.listeners.add(listener);
     return () => {
       this.listeners.delete(listener);
+      if (!this.listeners.size) this.quotaTask?.abort();
     };
   }
 
@@ -610,6 +611,7 @@ export class HttpCockpitAdapter implements CockpitAdapter {
     lockedRole?: Ip01Role | null;
     legacyDesktopBridge?: boolean;
   }): Promise<Plane1HostAccess> {
+    this.quotaTask?.abort();
     const generation = ++this.accessGeneration;
     const isCurrent = () => generation === this.accessGeneration && !signal?.aborted;
     if (sessionToken !== undefined) {
@@ -665,7 +667,7 @@ export class HttpCockpitAdapter implements CockpitAdapter {
         const web = this.baseUrl === '';
         const executionMode = ordinaryHealthMode(health.data, web, !web && legacyDesktopBridge && Boolean(this.sessionToken));
         if (!executionMode) return error('本地运行时健康信息缺失或无效，请重试连接。');
-        if (modeVersion === this.executionModeVersion) this.setState({ executionMode });
+        if (modeVersion === this.executionModeVersion) this.setState({ executionMode, wb30LiveByosEnabled: health.data.wb30LiveByosEnabled });
         return { kind: 'ordinary' };
       }
       const status = health.data.ip01;
@@ -836,11 +838,85 @@ export class HttpCockpitAdapter implements CockpitAdapter {
     });
   }
 
-  private publishQuota(data: Plane1ClientQuotaResponse): void {
-    this.setState({
-      quotas: data.buckets,
-      singleActiveOwnership: data.singleActiveOwnership,
+  private quotaTask?: AbortController;
+
+  async probeQuota(signal: AbortSignal) {
+    return this.fetchQuota(signal, false);
+  }
+
+  private async fetchQuota(signal: AbortSignal, manual: boolean) {
+    signal.throwIfAborted();
+    let cancel!: () => void;
+    const aborted = new Promise<never>((_, reject) => {
+      cancel = () => reject(signal.reason);
+      signal.addEventListener('abort', cancel, { once: true });
     });
+    try {
+      const path = '/api/plane1/quota' + (manual ? '?refresh=1' : '');
+      const { ok, data, status } = await Promise.race([this.fetchJson<Plane1ClientQuotaResponse>(path, { signal }), aborted]);
+      const meta = data?.quotaRefresh;
+      if (!ok || data?.ok !== true || !Array.isArray(data.buckets) || !data.singleActiveOwnership ||
+        (meta && (typeof meta.refreshing !== 'boolean' || typeof meta.stale !== 'boolean' ||
+          !meta.collectorErrors || typeof meta.collectorErrors !== 'object' || Array.isArray(meta.collectorErrors))) ||
+        (data.snapshot && !Array.isArray(data.snapshot.buckets))) {
+        throw Object.assign(new Error('配额读取失败 HTTP ' + status), { httpStatus: status, revoked: status === 401 || status === 403 });
+      }
+      return data;
+    } finally { signal.removeEventListener('abort', cancel); }
+  }
+
+  private async readQuota(task: AbortController, manual: boolean, parent?: AbortSignal) {
+    this.quotaTask?.abort();
+    this.quotaTask = task;
+    const current = this.beginRead('quota');
+    const signal = parent ? AbortSignal.any([parent, task.signal]) : task.signal;
+    if (signal.aborted) return;
+    let delay: ReturnType<typeof setTimeout>;
+    let remaining = 12;
+    const failureNotice = '配额读取失败，请重试。';
+    const failed = () => {
+      const old = this.state.quotaRefresh;
+      this.setState({
+        errorMessage: failureNotice,
+        quotaRefresh: old && { ...old, state: 'degraded', refreshing: false, stale: true },
+      });
+    };
+    const expire = () => {
+      if (current()) failed();
+      task.abort(new DOMException('配额读取超时', 'TimeoutError'));
+    };
+    let deadline = setTimeout(expire, manual ? 5000 : 15000);
+    signal.addEventListener('abort', () => {
+      clearTimeout(deadline);
+      clearTimeout(delay);
+    }, { once: true });
+    const read = async (first: boolean) => {
+      try {
+        const data = await this.fetchQuota(signal, first && manual);
+        if (!current() || signal.aborted) return;
+        const { buckets, singleActiveOwnership, quotaRefresh, snapshot } = data;
+        const measuredQuota = snapshot?.buckets
+          .filter(b => Number.isFinite(b.usedPercent))
+          .map(b => b.sourceCli + '/' + b.providerFamily);
+        this.setState({
+          quotas: buckets, singleActiveOwnership, quotaRefresh, measuredQuota,
+          ...(this.state.errorMessage === failureNotice && { errorMessage: null }),
+        });
+        if (signal.aborted || this.ip01Detected || this.state.ip01 || quotaRefresh?.refreshing !== true) return task.abort();
+        if (!remaining--) return expire();
+        if (first) {
+          clearTimeout(deadline);
+          deadline = setTimeout(expire, 15000);
+        }
+        delay = setTimeout(() => void read(false), 1000);
+      } catch (error) {
+        if (signal.aborted && signal.reason?.name !== 'TimeoutError') return;
+        if (!signal.aborted && current()) failed();
+        task.abort();
+        if (first && !(manual && error instanceof Error && 'httpStatus' in error)) throw error;
+      }
+    };
+    return read(true);
   }
 
   private loadMessages(
@@ -893,14 +969,14 @@ export class HttpCockpitAdapter implements CockpitAdapter {
    * Reserve each region before fetching. The catalog-dependent reads keep that
    * ownership even when they cannot resolve their target until the catalog arrives.
    */
-  async hydrateAll({ healthChecked = false }: { healthChecked?: boolean } = {}): Promise<Plane1CockpitClientState> {
+  async hydrateAll({ healthChecked = false, signal }: { healthChecked?: boolean; signal?: AbortSignal } = {}): Promise<Plane1CockpitClientState> {
     const hydrationCurrent = this.beginRead('hydration');
     const botsCurrent = this.beginRead('bots');
     const worktreesCurrent = this.beginRead('worktrees');
     const messagesCurrent = this.beginRead('messages');
     const diffCurrent = this.beginRead('diff');
     const decisionsCurrent = this.beginRead('decisions');
-    const quotaCurrent = this.beginRead('quota');
+    const quota = new AbortController();
     const { activeBotId, activeWorktreeId, activeSourceScope } = this.state;
     const activeConversationId =
       activeSourceScope && (!activeBotId || activeSourceScope.botId === activeBotId)
@@ -925,15 +1001,11 @@ export class HttpCockpitAdapter implements CockpitAdapter {
       healthChecked ? undefined : this.applyLatest(
         () => hydrationCurrent() && this.executionModeVersion === modeVersion,
         () => this.fetchProjection<Plane1ClientHealthResponse>('/api/plane1/health', true),
-        (data) => this.setState({ executionMode: data.executionMode, ip01: data.ip01 }),
+        (data) => this.setState({ executionMode: data.executionMode, ip01: data.ip01, wb30LiveByosEnabled: data.wb30LiveByosEnabled }),
       ),
       this.applyLatest(() => botsCurrent() && sameAccess(), () => bots, (data) => this.publishBotCatalog(data, true)),
       this.applyLatest(() => worktreesCurrent() && sameAccess(), () => worktrees, (data) => this.setState({ worktrees: data.worktrees })),
-      this.applyLatest(
-        () => quotaCurrent() && sameAccess(),
-        () => this.fetchProjection<Plane1ClientQuotaResponse>('/api/plane1/quota', true),
-        (data) => this.publishQuota(data),
-      ),
+      this.readQuota(quota, false, signal),
       this.applyLatest(
         () => decisionsCurrent() && sameAccess(),
         () => this.fetchProjection<Plane1ClientDecisionsResponse>('/api/plane1/decisions', true),
@@ -970,7 +1042,10 @@ export class HttpCockpitAdapter implements CockpitAdapter {
         ));
         if (worktreeId && sameAccess()) await this.loadDiff(worktreeId, () => diffCurrent() && sameAccess(), true);
       })(),
-    ]);
+    ]).catch(error => {
+      quota.abort();
+      throw error;
+    });
     if (hydrationCurrent() && errorVersion === this.errorMessageVersion && this.state.errorMessage !== null) {
       this.setState({ errorMessage: null });
     }
@@ -1024,11 +1099,59 @@ export class HttpCockpitAdapter implements CockpitAdapter {
   }
 
   async refreshQuota(): Promise<void> {
-    return this.applyLatest(
-      this.beginRead('quota'),
-      () => this.fetchProjection<Plane1ClientQuotaResponse>('/api/plane1/quota?refresh=1'),
-      (data) => this.publishQuota(data),
-    );
+    return this.readQuota(new AbortController(), true);
+  }
+
+  async watchWb30Run(runId: string, signal: AbortSignal, onText: (text: string) => void) {
+    signal.throwIfAborted();
+    const generation = this.accessGeneration;
+    const response = await this.fetchRuntime('/api/plane1/wb30/runs/' + encodeURIComponent(runId) + '/events', {
+      method: 'GET', headers: this.buildHeaders(false, { Accept: 'text/event-stream' }), signal, credentials: 'same-origin',
+    });
+    const mime = response.headers.get('content-type')?.split(';')[0]?.trim().toLowerCase();
+    if (!response.ok || mime !== 'text/event-stream' || !response.body) {
+      const body = !response.ok && response.status !== 401 && mime === 'application/json'
+        ? await response.json().catch(() => null) : null;
+      const revoked = [body?.code, body?.error?.code].some(code => code === 'ACTOR_REVOKED' || code === 'ACCESS_LOST');
+      if ((response.status === 401 || revoked) && !this.state.lastRevocationReason && generation === this.accessGeneration) {
+        this.onSessionRevoked('查看权限已失效。');
+      }
+      void response.body?.cancel().catch(() => {});
+      throw Error('运行流不可用');
+    }
+    const reader = response.body.getReader(), decoder = new TextDecoder('utf-8', { fatal: true });
+    const cancel = () => void reader.cancel().catch(() => {});
+    signal.addEventListener('abort', cancel, { once: true });
+    let pending = '', text = '';
+    try {
+      while (!signal.aborted && generation === this.accessGeneration) {
+        const { value, done } = await reader.read();
+        if (done || signal.aborted || generation !== this.accessGeneration) break;
+        const frames = (pending + decoder.decode(value, { stream: true })).split(/\r?\n\r?\n/);
+        pending = frames.pop()!;
+        for (const frame of frames) {
+          signal.throwIfAborted();
+          const match = /^event: (\w+)\r?\ndata: (.+)$/.exec(frame);
+          if (!match) throw Error('运行流格式错误');
+          const event: Record<string, unknown> = JSON.parse(match[2]!);
+          const { type, state, accumulatedText, delta } = event;
+          if (event.runId !== runId || type !== match[1]) throw Error('运行流身份不符');
+          if (type === 'run_state' && typeof state === 'string' && typeof accumulatedText === 'string') text = accumulatedText;
+          else if (type === 'text_delta' && typeof delta === 'string') text += delta;
+          else if (type === 'reasoning_delta' && typeof delta === 'string') continue;
+          else if (type === 'usage' && event.usage && typeof event.usage === 'object') continue;
+          else if ((type === 'run_completed' && state === 'completed') || (type === 'run_stopped' && state === 'stopped') ||
+            (type === 'run_failed' && (state === 'failed' || state === 'stop_failed'))) return state;
+          else throw Error('运行流字段错误');
+          onText(text);
+        }
+      }
+      throw Error('运行流中断');
+    } finally {
+      signal.removeEventListener('abort', cancel);
+      cancel();
+      reader.releaseLock();
+    }
   }
 
   async refreshDecisions(): Promise<void> {
@@ -1959,6 +2082,7 @@ export class HttpCockpitAdapter implements CockpitAdapter {
     getBotModel: (
       botId: string,
       space?: Wb30Space,
+      signal?: AbortSignal,
     ): Promise<Wb30ClientResponse<ModelConfigResult>> => {
       const params = new URLSearchParams();
       if (space) {
@@ -1967,7 +2091,7 @@ export class HttpCockpitAdapter implements CockpitAdapter {
       }
       const qs = params.toString();
       return this.wb30Request<ModelConfigResult>(
-        `/bots/${encodeURIComponent(botId)}/model${qs ? `?${qs}` : ''}`,
+        `/bots/${encodeURIComponent(botId)}/model${qs ? `?${qs}` : ''}`, { signal },
       );
     },
 
@@ -2229,7 +2353,10 @@ export class HttpCockpitAdapter implements CockpitAdapter {
     this.botSelectionVersion += 1;
     this.beginRead('decisions');
     this.beginRead('messages');
-    this.setState({ lastRevocationReason: reason, decisions: [], messages: [], activeSourceScope: null, sourceLinksByMessageId: [], sourceTarget: null, activeBotId: null });
+    this.quotaTask?.abort();
+    this.setState({ lastRevocationReason: reason, decisions: [], messages: [], activeSourceScope: null, sourceLinksByMessageId: [],
+      sourceTarget: null, activeBotId: null, quotas: [], singleActiveOwnership: DEFAULT_SINGLE_ACTIVE,
+      measuredQuota: undefined, quotaRefresh: undefined, wb30LiveByosEnabled: undefined });
   };
 
   onSendDiffAnnotations = async (

@@ -52,6 +52,19 @@ function Workspace(props: UnifiedWorkbenchProps) {
   const capsule = useRef<HTMLButtonElement>(null);
   const mode = props.state.executionMode;
   const channel = mode === 'byok' ? 'BYOK' : mode === 'n1x_vllm' ? 'N1X' : '自用';
+  const { quotas, quotaRefresh, measuredQuota, wb30LiveByosEnabled } = props.state;
+  const readings = ([
+    ['Gemini', 'agy_gemini', 'agy', 'gemini'], ['3p', 'agy_3p_serial', 'agy', '3p'],
+    ['Grok', 'grok', 'grok', 'grok'], ['Codex', 'codex', 'codex', 'codex'],
+  ] as const).map(([name, channelId, source, family]) => {
+    const measured = measuredQuota?.includes(source + '/' + family);
+    const value = measured && quotas.find(bucket => bucket.channel === channelId);
+    const degraded = Object.hasOwn(quotaRefresh?.collectorErrors ?? {}, source);
+    const absent = source === 'codex' ? (wb30LiveByosEnabled ? '停采' : '未采')
+      : quotaRefresh?.refreshing ? '待采' : '未知';
+    const label = value ? Math.round(value.usedPercent) + '%' + (degraded ? '旧' : '') : degraded ? '' : absent;
+    return name + ' ' + label + (degraded ? '降级' : '');
+  }).join(' · ') + (quotaRefresh?.stale ? ' · 陈旧' : '');
   useLayoutEffect(() => {
     onMounted(true);
     return () => onMounted(false);
@@ -133,6 +146,8 @@ function Workspace(props: UnifiedWorkbenchProps) {
             boxShadow: '0 8px 36px #0003', padding: 16, gap: 14 }}>
           <div className="between">
             <strong>桌面安全与治理</strong>
+            {!props.state.ip01 && <span role="status" aria-label={'各模型配额使用率 ' + readings}
+              style={{ fontSize: 11, lineHeight: 1.2, maxWidth: 295 }}>{readings}</span>}
             <button autoFocus className="btn ghost" aria-label="关闭桌面安全与治理" disabled={switchingChannel}
               onClick={close}><X size={14} /></button>
           </div>
@@ -184,7 +199,7 @@ export function DesktopWorkbenchHost(props: HostProps) {
       });
       if (signal.aborted) return false;
       if (access.kind !== 'ordinary') throw new Error('本地访问权限待核验。');
-      await adapter.hydrateAll({ healthChecked: true });
+      await adapter.hydrateAll({ healthChecked: true, signal });
       if (signal.aborted || adapter.getDraftRevocationEpoch() !== epoch) return false;
       setReady(adapter.enabled);
       setUnsupported(!adapter.enabled);
