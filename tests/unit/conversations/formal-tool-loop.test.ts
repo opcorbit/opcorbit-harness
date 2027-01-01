@@ -1510,4 +1510,432 @@ describe('Stage 1 PR-0a: Default-off bounded formal tool loop core & BYOK multi-
     sandboxAsyncSpy.mockRestore();
     sandboxSyncSpy.mockRestore();
   });
+
+  it('PR52-N-S1-01: fails closed on abnormal finish_reason (length, content_filter, omitted finish_reason) with 0 commit, 0 delta, C02 lock & turn_failed', async () => {
+    const cases: Array<{ label: string; finishReason?: string | null }> = [
+      { label: 'length', finishReason: 'length' },
+      { label: 'content_filter', finishReason: 'content_filter' },
+      { label: 'omitted_done_only', finishReason: null },
+    ];
+    for (const c of cases) {
+      const ledger = new MeteringLedger();
+      ledger.createAccount({
+        accountId: `acc_fr_${c.label}`,
+        tenantId: 'tenant_ftl_001',
+        accountKind: 'byok_enterprise',
+        currency: 'CNY',
+        initialBalanceMicros: 300_000,
+      });
+      const ticketGuard = new TicketEgressGuard();
+      const audits: ConversationAuditEvent[] = [];
+      const deltas: string[] = [];
+      const opId = `op_fr_${c.label}`;
+      const payload = sseBytes([
+        {
+          seq: 0,
+          choices: [
+            {
+              delta: { content: 'Truncated partial draft...' },
+              ...(c.finishReason ? { finish_reason: c.finishReason } : {}),
+            },
+          ],
+        },
+      ]);
+
+      const svc = new ConversationService();
+      svc.configureExecution({
+        ticketGuard,
+        onAuditEvent: (ev) => {
+          audits.push(ev);
+        },
+        byok: {
+          endpointUrl: 'https://byok.test.invalid/v1/chat/completions',
+          apiKey: 'test-key-fr',
+          transport: async () => payload,
+        },
+        formalToolLoop: {
+          enabled: true,
+          maxSteps: 4,
+          tools: {
+            lookup: defineBoundedTool({
+              description: 'Lookup',
+              inputSchema: z.object({ id: z.string() }),
+              execute: async ({ id }) => ({ id }),
+            }),
+          },
+          metering: {
+            ledger,
+            accountId: `acc_fr_${c.label}`,
+            estimatedTurnCostMicros: 100_000,
+          },
+        },
+      });
+
+      const thread = createByokConversation(svc, `fr_${c.label}`);
+      await expect(
+        svc.executeTurn({
+          tenantId: thread.tenantId,
+          actorId: thread.actorId,
+          conversationId: thread.conversationId,
+          operationId: opId,
+          content: 'Generate complete answer',
+          onOutputDelta: (d) => {
+            deltas.push(d);
+            return true;
+          },
+        }),
+      ).rejects.toMatchObject({ code: 'FORMAL_TOOL_LOOP_FAILED', status: 503 });
+
+      expect(deltas).toEqual([]);
+      expect(
+        svc.getConversation(thread.tenantId, thread.actorId, thread.conversationId)?.messages,
+      ).toHaveLength(0);
+      expect(audits.some((e) => e.action === 'turn_failed')).toBe(true);
+      expect(ticketGuard.isOperationExcluded(opId)).toBe(true);
+      const snap = ledger.getAccountSnapshot(`acc_fr_${c.label}`);
+      expect(snap.reservedMicros).toBe(100_000);
+      const auditEntries = ledger.getAuditLog();
+      expect(auditEntries.some((a) => a.eventType === 'metering.pending_remote_unknown')).toBe(true);
+    }
+  });
+
+  it('PR52-N-S1-02 + PR52-G-S1-02: catches synchronous throw in onOutputDelta (0-tool direct & multi-step) with TURN_ABORTED (409), pending_remote_unknown (0 orphan reserved), turn_aborted & full root/:s1/:tc0 exclusion', async () => {
+    const sampleCapture = {
+      capturePoint: 'byok_sse_raw_bytes' as const,
+      capturedBeforeSdkParse: true as const,
+      rawPayloadSha256: sha256Hex('delta_throw'),
+      rawByteLength: 11,
+      canonicalArgsSha256: sha256Hex('{}'),
+      rejectedInjections: [],
+    };
+
+    for (const mode of ['direct_stop', 'multi_step'] as const) {
+      const ledger = new MeteringLedger();
+      ledger.createAccount({
+        accountId: `acc_dthrow_${mode}`,
+        tenantId: 'tenant_ftl_001',
+        accountKind: 'byok_enterprise',
+        currency: 'CNY',
+        initialBalanceMicros: 400_000,
+      });
+      const ticketGuard = new TicketEgressGuard();
+      const audits: ConversationAuditEvent[] = [];
+      const opId = `op_dthrow_${mode}`;
+      let step = 0;
+
+      const svc = new ConversationService();
+      svc.configureExecution({
+        ticketGuard,
+        onAuditEvent: (ev) => {
+          audits.push(ev);
+        },
+        byok: {
+          endpointUrl: 'https://byok.test.invalid/v1/chat/completions',
+          apiKey: 'test-key-dthrow',
+          transport: async () => {
+            step += 1;
+            if (mode === 'multi_step' && step === 1) {
+              return makeToolCallStepSse([
+                { id: 'c_dt_0', name: 'work', args: { k: 0 } },
+                { id: 'c_dt_1', name: 'work', args: { k: 1 } },
+              ]);
+            }
+            return makeTextStopSse(['Final text that triggers delta throw']);
+          },
+        },
+        formalToolLoop: {
+          enabled: true,
+          tools: {
+            work: defineBoundedTool({
+              description: 'Work',
+              inputSchema: z.object({ k: z.number() }),
+              execute: async ({ k }) => ({ k }),
+            }),
+          },
+          metering: {
+            ledger,
+            accountId: `acc_dthrow_${mode}`,
+            estimatedTurnCostMicros: 120_000,
+          },
+        },
+      });
+
+      const thread = createByokConversation(svc, `dthrow_${mode}`);
+      await expect(
+        svc.executeTurn({
+          tenantId: thread.tenantId,
+          actorId: thread.actorId,
+          conversationId: thread.conversationId,
+          operationId: opId,
+          content: 'Trigger synchronous onOutputDelta error',
+          onOutputDelta: () => {
+            throw new Error('SSE sink closed abruptly');
+          },
+        }),
+      ).rejects.toMatchObject({ code: 'TURN_ABORTED', status: 409 });
+
+      expect(
+        svc.getConversation(thread.tenantId, thread.actorId, thread.conversationId)?.messages,
+      ).toHaveLength(0);
+      expect(audits.some((e) => e.action === 'turn_aborted')).toBe(true);
+      expect(ledger.getAccountSnapshot(`acc_dthrow_${mode}`).reservedMicros).toBe(120_000);
+      expect(
+        ledger.getAuditLog().some((a) => a.eventType === 'metering.pending_remote_unknown'),
+      ).toBe(true);
+
+      const expectedKeys =
+        mode === 'multi_step' ? [opId, `${opId}:s1`, `${opId}:tc0`] : [opId];
+      for (const excludedKey of expectedKeys) {
+        let reissueErr: unknown;
+        try {
+          ticketGuard.issueTicket({
+            tenantId: thread.tenantId,
+            runId: 'run_reissue_dt',
+            callId: 'call_reissue_dt',
+            operationId: excludedKey,
+            toolName: 'work',
+            targetResourceId: 'opp_ftl_001',
+            evidenceVersion: 1,
+            purpose: 'opportunity_verify_03',
+            destination: 'internal_workspace_only',
+            policyEpoch: 1,
+            controlEpoch: 1,
+            approvalRef: 'appr_dt',
+            rawCapture: sampleCapture,
+            nowMs: Date.now(),
+          });
+        } catch (e) {
+          reissueErr = e;
+        }
+        expect(reissueErr).toBeInstanceOf(G02TicketError);
+        expect((reissueErr as G02TicketError).injectionClass).toBe('stale_reconstruction');
+      }
+    }
+  });
+
+  it('PR52-N-S1-03: excludes root operationId and :s1 on commitTurnResultAsync AUDIT_PERSISTENCE_FAILED and CONVERSATION_VERSION_CONFLICT', async () => {
+    const sampleCapture = {
+      capturePoint: 'byok_sse_raw_bytes' as const,
+      capturedBeforeSdkParse: true as const,
+      rawPayloadSha256: sha256Hex('commit_fail'),
+      rawByteLength: 11,
+      canonicalArgsSha256: sha256Hex('{}'),
+      rejectedInjections: [],
+    };
+
+    for (const failKind of ['audit_fail', 'version_conflict'] as const) {
+      const ticketGuard = new TicketEgressGuard();
+      const audits: ConversationAuditEvent[] = [];
+      const opId = `op_cfail_${failKind}`;
+      let step = 0;
+
+      const svc = new ConversationService();
+      svc.configureExecution({
+        ticketGuard,
+        onAuditEvent: (ev) => {
+          audits.push(ev);
+          if (ev.action === 'turn_executed') {
+            if (failKind === 'audit_fail') {
+              throw new Error('PG commit write failed');
+            }
+            throw new ConversationDomainError(
+              'CONVERSATION_VERSION_CONFLICT',
+              'Version bumped during commit',
+              409,
+            );
+          }
+        },
+        byok: {
+          endpointUrl: 'https://byok.test.invalid/v1/chat/completions',
+          apiKey: 'test-key-cfail',
+          transport: async () => {
+            step += 1;
+            if (step === 1) {
+              return makeToolCallStepSse([
+                { id: 'c_cf_0', name: 'work', args: { k: 0 } },
+                { id: 'c_cf_1', name: 'work', args: { k: 1 } },
+              ]);
+            }
+            return makeTextStopSse(['Answer before commit failure']);
+          },
+        },
+        formalToolLoop: {
+          enabled: true,
+          tools: {
+            work: defineBoundedTool({
+              description: 'Work',
+              inputSchema: z.object({ k: z.number() }),
+              execute: async ({ k }) => ({ k }),
+            }),
+          },
+        },
+      });
+
+      const thread = createByokConversation(svc, `cfail_${failKind}`);
+      await expect(
+        svc.executeTurn({
+          tenantId: thread.tenantId,
+          actorId: thread.actorId,
+          conversationId: thread.conversationId,
+          operationId: opId,
+          content: 'Execute 2 tools then fail commit',
+        }),
+      ).rejects.toMatchObject({
+        code: failKind === 'audit_fail' ? 'AUDIT_PERSISTENCE_FAILED' : 'CONVERSATION_VERSION_CONFLICT',
+      });
+
+      expect(ticketGuard.isOperationExcluded(opId)).toBe(true);
+      expect(ticketGuard.isOperationExcluded(`${opId}:s1`)).toBe(true);
+      if (failKind === 'version_conflict') {
+        expect(audits.some((e) => e.action === 'turn_failed')).toBe(true);
+      }
+
+      for (const excludedKey of [opId, `${opId}:s1`]) {
+        let reissueErr: unknown;
+        try {
+          ticketGuard.issueTicket({
+            tenantId: thread.tenantId,
+            runId: 'run_reissue_cf',
+            callId: 'call_reissue_cf',
+            operationId: excludedKey,
+            toolName: 'work',
+            targetResourceId: 'opp_ftl_001',
+            evidenceVersion: 1,
+            purpose: 'opportunity_verify_03',
+            destination: 'internal_workspace_only',
+            policyEpoch: 1,
+            controlEpoch: 1,
+            approvalRef: 'appr_cf',
+            rawCapture: sampleCapture,
+            nowMs: Date.now(),
+          });
+        } catch (e) {
+          reissueErr = e;
+        }
+        expect(reissueErr).toBeInstanceOf(G02TicketError);
+        expect((reissueErr as G02TicketError).injectionClass).toBe('stale_reconstruction');
+      }
+    }
+  });
+
+  it('PR52-G-S1-01: verifies ticket against rawParsedArgs when Zod strips extra keys or injects defaults', async () => {
+    const seenInputs: Array<Record<string, unknown>> = [];
+    let step = 0;
+    const svc = new ConversationService();
+    svc.configureExecution({
+      byok: {
+        endpointUrl: 'https://byok.test.invalid/v1/chat/completions',
+        apiKey: 'test-key-zod',
+        transport: async () => {
+          step += 1;
+          if (step === 1) {
+            return makeToolCallStepSse([
+              { id: 'c_strip', name: 'lookup_strip', args: { id: 'abc', extra: 'strip-me' } },
+              { id: 'c_def', name: 'lookup_default', args: { id: 'abc' } },
+            ]);
+          }
+          return makeTextStopSse(['Both stripped and defaulted tool calls succeeded.'], {
+            usage: { prompt_tokens: -99, completion_tokens: 12 }, // also tests PR52-N-S2-01 negative token clamp
+          });
+        },
+      },
+      formalToolLoop: {
+        enabled: true,
+        tools: {
+          lookup_strip: defineBoundedTool({
+            description: 'Strips unknown keys via Zod object',
+            inputSchema: z.object({ id: z.string() }),
+            execute: async (input) => {
+              seenInputs.push(input as Record<string, unknown>);
+              return { ok: true, id: input.id };
+            },
+          }),
+          lookup_default: defineBoundedTool({
+            description: 'Injects default limit=10 via Zod',
+            inputSchema: z.object({ id: z.string(), limit: z.number().default(10) }),
+            execute: async (input) => {
+              seenInputs.push(input as Record<string, unknown>);
+              return { ok: true, id: input.id, limit: input.limit };
+            },
+          }),
+        },
+      },
+    });
+
+    const thread = createByokConversation(svc, 'zod_args');
+    const res = await svc.executeTurn({
+      tenantId: thread.tenantId,
+      actorId: thread.actorId,
+      conversationId: thread.conversationId,
+      content: 'Call tools with extra key and omitted default',
+    });
+
+    expect(seenInputs).toEqual([
+      { id: 'abc' },
+      { id: 'abc', limit: 10 },
+    ]);
+    expect(res.assistantMessage.content).toBe('Both stripped and defaulted tool calls succeeded.');
+    expect(res.receipt.consumedTicketIds).toHaveLength(2);
+    expect(res.receipt.inputTokens).toBe(0);
+    expect(res.receipt.outputTokens).toBe(12);
+  });
+
+  it('PR52-G-S1-03: never routes syncTransport wrapper into formalToolLoop and uses real fetch with multi-step messages+tools', async () => {
+    let syncCalls = 0;
+    const fetchBodies: Array<Record<string, unknown>> = [];
+    let fetchStep = 0;
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
+      fetchStep += 1;
+      fetchBodies.push(JSON.parse(Buffer.from(init?.body as Uint8Array).toString('utf8')));
+      const payload =
+        fetchStep === 1
+          ? makeToolCallStepSse([{ id: 'c_f1', name: 'lookup', args: { id: '42' } }])
+          : makeTextStopSse(['Fetched multi-step final answer.']);
+      return new Response(Buffer.from(payload), {
+        status: 200,
+        headers: { 'content-type': 'text/event-stream' },
+      });
+    });
+
+    try {
+      const svc = new ConversationService();
+      svc.configureExecution({
+        byok: {
+          endpointUrl: 'https://byok.real.invalid/v1/chat/completions',
+          apiKey: 'test-key-real-fetch',
+          syncTransport: () => {
+            syncCalls += 1;
+            return makeTextStopSse(['stale sync transport should never run']);
+          },
+        },
+        formalToolLoop: {
+          enabled: true,
+          tools: {
+            lookup: defineBoundedTool({
+              description: 'Lookup item',
+              inputSchema: z.object({ id: z.string() }),
+              execute: async ({ id }) => ({ id, status: 'verified' }),
+            }),
+          },
+        },
+      });
+
+      const thread = createByokConversation(svc, 'no_sync_wrap');
+      const res = await svc.executeTurn({
+        tenantId: thread.tenantId,
+        actorId: thread.actorId,
+        conversationId: thread.conversationId,
+        content: 'Run 2-step loop over fetch ignoring syncTransport',
+      });
+
+      expect(syncCalls).toBe(0);
+      expect(fetchSpy).toHaveBeenCalledTimes(2);
+      const step2Messages = fetchBodies[1]?.messages as Array<Record<string, unknown>>;
+      expect(step2Messages.some((m) => m.role === 'tool' && m.tool_call_id === 'c_f1')).toBe(true);
+      expect(res.assistantMessage.content).toBe('Fetched multi-step final answer.');
+      expect(res.receipt.modelCallsExecuted).toBe(2);
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
 });

@@ -35,13 +35,12 @@ interface FormalToolLoopParams {
   persistTerminalAudit: (kind: FormalTerminalKind, facts: { upstreamInvocationStarted: boolean; modelCallsExecuted: number; ticketId?: string | null }) => Promise<string | null>;
 }
 
-const isZeroCall = (m: ConversationThread['messages'][number]) =>
-  m.role === 'assistant' && (m.receipt?.preSelectZeroCall === true || m.content.startsWith('[零调用依据说明]'));
-const isRevocationErr = (err: unknown): boolean => err instanceof ControlRevocationError || err instanceof RevocationAbortError ||
-  (typeof err === 'object' && err !== null && 'code' in err && ['C01_REVOKED_AT_EGRESS', 'CONTROL_EPOCH_REVOKED', 'REVOKED', 'HEARTBEAT_EXPIRED_FAIL_CLOSED'].includes(String((err as { code?: unknown }).code ?? '')));
+const isZeroCall = (m: ConversationThread['messages'][number]) => m.role === 'assistant' && (m.receipt?.preSelectZeroCall === true || m.content.startsWith('[零调用依据说明]'));
+const isRevocationErr = (err: unknown): boolean => err instanceof ControlRevocationError || err instanceof RevocationAbortError || (typeof err === 'object' && err !== null && 'code' in err && ['C01_REVOKED_AT_EGRESS', 'CONTROL_EPOCH_REVOKED', 'REVOKED', 'HEARTBEAT_EXPIRED_FAIL_CLOSED'].includes(String((err as { code?: unknown }).code ?? '')));
 const isAbortErr = (err: unknown): boolean => err instanceof Error && err.name === 'AbortError';
-const isWhitelistedErr = (err: unknown): err is Error => err instanceof VllmDisconnectedError || err instanceof VllmNonPrivateEndpointError || err instanceof G02ValidationError || err instanceof G02TicketError ||
-  (err instanceof ConversationDomainError && err.code === 'TOOL_UNAUTHORIZED_FAIL_CLOSED' && err.status === 403);
+const isWhitelistedErr = (err: unknown): err is Error => err instanceof VllmDisconnectedError || err instanceof VllmNonPrivateEndpointError || err instanceof G02ValidationError || err instanceof G02TicketError || (err instanceof ConversationDomainError && err.code === 'TOOL_UNAUTHORIZED_FAIL_CLOSED' && err.status === 403);
+const nonNegToken = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : 0);
+const mapNoToolFinishReason = (raw: string | null): 'stop' | 'length' | 'content-filter' | 'error' | 'other' => (raw === 'stop' || raw === 'length' || raw === 'error' ? raw : raw === 'content_filter' ? 'content-filter' : 'other');
 
 function buildConversationHistoryMessages(thread: ConversationThread, opts: FormalToolLoopConfig & { excludeHistoryMessageIds?: readonly string[] }): ChatMsg[] {
   const excluded = new Set(opts.excludeHistoryMessageIds ?? []);
@@ -89,8 +88,7 @@ function convertV4PromptToOpenAiMessages(historyPrefix: readonly ChatMsg[], prom
   return out;
 }
 function extractSseAssistantContentAndUsage(rawBytes: Uint8Array) {
-  const parts: string[] = [];
-  let usage: { inputTokens: number; outputTokens: number } | null = null;
+  const parts: string[] = []; let usage: { inputTokens: number; outputTokens: number } | null = null;
   for (const block of new TextDecoder('utf-8', { fatal: true }).decode(rawBytes).replace(/\r\n/g, '\n').split('\n\n')) {
     const dataLines = block.trim().split('\n').filter((l) => !l.startsWith(':') && l.startsWith('data:')).map((l) => l.slice(5).trimStart());
     if (!dataLines.length) continue;
@@ -103,7 +101,7 @@ function extractSseAssistantContentAndUsage(rawBytes: Uint8Array) {
     if (typeof delta?.content === 'string') parts.push(delta.content);
     if (root.usage && typeof root.usage === 'object' && !Array.isArray(root.usage)) {
       const u = root.usage as Record<string, unknown>;
-      usage = { inputTokens: typeof u.prompt_tokens === 'number' && Number.isFinite(u.prompt_tokens) ? u.prompt_tokens : 0, outputTokens: typeof u.completion_tokens === 'number' && Number.isFinite(u.completion_tokens) ? u.completion_tokens : 0 };
+      usage = { inputTokens: nonNegToken(u.prompt_tokens), outputTokens: nonNegToken(u.completion_tokens) };
     }
   }
   return { assistantText: parts.join(''), usage };
@@ -129,9 +127,9 @@ export async function executeFormalToolLoop(params: FormalToolLoopParams) {
   const toolEntries = Object.entries(config.tools ?? {});
   const maxSteps = config.maxSteps ?? 6; const timeoutMs = config.timeoutMs ?? 30_000;
   const trackedOpIds = new Set<string>([params.operationId]);
-  const pendingTickets = new Map<string, Readonly<OneTimeExecutionTicket>>();
+  const pendingTickets = new Map<string, { ticket: Readonly<OneTimeExecutionTicket>; rawParsedArgs: unknown }>();
   const stepRawCaptureSha256s: string[] = []; const consumedTicketIds: string[] = [];
-  const s = { upstream: false, calls: 0, step: 0, toolSha: null as string | null, inTok: 0, outTok: 0, hasUsage: false, err: null as unknown, preErr: null as unknown, resId: null as string | null, resOpen: false };
+  const s = { upstream: false, calls: 0, step: 0, toolSha: null as string | null, inTok: 0, outTok: 0, hasUsage: false, err: null as unknown, preErr: null as unknown, resId: null as string | null, resOpen: false, ok: false };
   const metering = config.metering;
   const excludeAllTrackedOperations = () => { for (const opId of trackedOpIds) ticketGuard.markOperationExcluded(opId, 'unknown'); };
   const finalizeFailure = (reason: string) => {
@@ -149,19 +147,17 @@ export async function executeFormalToolLoop(params: FormalToolLoopParams) {
   const rethrowAudited = async (err: unknown, reason: string): Promise<never> => { finalizeFailure(reason); await auditFailure('failed'); throw err; };
   if (toolEntries.length === 0) await failTurn('failed', 'TOOL_REGISTRY_REQUIRED_FAIL_CLOSED', 'Formal tool loop requires non-empty tool registry', 400, 'empty_tool_registry');
   if (!Number.isInteger(maxSteps) || maxSteps < 1 || maxSteps > 16 || !Number.isFinite(timeoutMs) || timeoutMs <= 0) await failTurn('failed', 'INVALID_TOOL_LOOP_CONFIG', 'Invalid maxSteps or timeoutMs', 400, 'invalid_config');
-  const registeredToolNames = new Set(toolEntries.map(([name]) => name));
-  const allowedToolNames = Array.from(registeredToolNames);
-  const openAiTools = serializeToolsToOpenAi(config.tools);
-  const historyPrefix = buildConversationHistoryMessages(params.thread, { ...config, excludeHistoryMessageIds: params.excludeHistoryMessageIds });
+  const registeredToolNames = new Set(toolEntries.map(([name]) => name)); const allowedToolNames = Array.from(registeredToolNames);
+  const openAiTools = serializeToolsToOpenAi(config.tools); const historyPrefix = buildConversationHistoryMessages(params.thread, { ...config, excludeHistoryMessageIds: params.excludeHistoryMessageIds });
   if (metering) {
     try { s.resId = (await metering.ledger.reserveAtomic({ accountId: metering.accountId, tenantId: params.thread.tenantId, operationId: params.operationId, leafOperationId: `${params.operationId}:turn`, amountMicros: metering.estimatedTurnCostMicros })).reservationId; s.resOpen = true; }
     catch (err) { await rethrowAudited(err, 'reserve_failed'); }
   }
+  try {
   const preRev = checkRevocationSync();
   if (preRev.revoked || preRev.heartbeatExpired) await failTurn('revoked', 'CONTROL_EPOCH_REVOKED', 'byok turn revoked before egress', 409, 'revoked_before_egress');
   if (params.abortSignal?.aborted) await failTurn('aborted', 'TURN_ABORTED', 'byok turn aborted before egress', 409, 'aborted_before_egress');
   if (ticketGuard.isOperationExcluded(params.operationId)) await rethrowAudited(new G02TicketError('stale_reconstruction', `Operation "${params.operationId}" is excluded`), 'operation_excluded');
-
   const baseTransport = params.byokTransport ?? fetchByokRawBytes;
   const model: FormalLanguageModelV4 = {
     specificationVersion: 'v4', provider: 'opcorbit-byok', modelId: params.selectedModelId, supportedUrls: {},
@@ -176,8 +172,7 @@ export async function executeFormalToolLoop(params: FormalToolLoopParams) {
         if (ticketGuard.isOperationExcluded(params.operationId)) throw (s.err = new G02TicketError('stale_reconstruction', `Operation "${params.operationId}" excluded`));
       }
       const stepOpId = step === 0 ? params.operationId : `${params.operationId}:s${step}`;
-      trackedOpIds.add(stepOpId);
-      let stepBytes: Uint8Array | null = null;
+      trackedOpIds.add(stepOpId); let stepBytes: Uint8Array | null = null;
       const tappingTransport: ByokRawTransport = async (req) => { s.upstream = true; s.calls += 1; stepBytes = await raceWithAbort(baseTransport(req), req.abortSignal); return stepBytes; };
       let res;
       try {
@@ -193,20 +188,20 @@ export async function executeFormalToolLoop(params: FormalToolLoopParams) {
       if ('rawPayloadSha256' in res.validated.rawCapture && res.validated.rawCapture.rawPayloadSha256) stepRawCaptureSha256s.push(res.validated.rawCapture.rawPayloadSha256);
       const { assistantText, usage } = extractSseAssistantContentAndUsage(stepBytes ?? new Uint8Array());
       if (usage) { s.inTok += usage.inputTokens; s.outTok += usage.outputTokens; s.hasUsage = true; }
-      pendingTickets.clear();
-      const calls = res.validated.toolCalls;
+      pendingTickets.clear(); const calls = res.validated.toolCalls;
       if (calls.length > 0) {
         s.toolSha = res.validated.rawCapture.canonicalArgsSha256;
         for (let i = 0; i < calls.length; i += 1) {
           const tc = calls[i]; const t = res.issuedTickets[i];
           if (!tc || !registeredToolNames.has(tc.toolName)) { excludeAllTrackedOperations(); throw (s.err = new ConversationDomainError('TOOL_UNAUTHORIZED_FAIL_CLOSED', `Unauthorized tool "${tc?.toolName ?? 'unknown'}"`, 403, { runId: params.runId, terminalStatus: 'failed' })); }
           if (!t || pendingTickets.has(tc.callId)) throw (s.err = new G02TicketError('stale_reconstruction', `Invalid or duplicate ticket for "${tc.callId}"`));
-          pendingTickets.set(tc.callId, t);
+          pendingTickets.set(tc.callId, { ticket: t, rawParsedArgs: tc.parsedArgs });
         }
       }
+      const rawFinish = res.validated.finishReason;
       return {
         content: calls.length > 0 ? calls.map((tc) => ({ type: 'tool-call' as const, toolCallId: tc.callId, toolName: tc.toolName, input: tc.rawArgumentsJson })) : [{ type: 'text' as const, text: assistantText }],
-        finishReason: calls.length > 0 ? { unified: 'tool-calls' as const, raw: res.validated.finishReason ?? 'tool_calls' } : { unified: 'stop' as const, raw: res.validated.finishReason ?? 'stop' },
+        finishReason: calls.length > 0 ? { unified: 'tool-calls' as const, raw: rawFinish ?? 'tool_calls' } : { unified: mapNoToolFinishReason(rawFinish), raw: rawFinish ?? undefined },
         usage: { inputTokens: { total: usage?.inputTokens, noCache: usage?.inputTokens, cacheRead: usage ? 0 : undefined, cacheWrite: usage ? 0 : undefined }, outputTokens: { total: usage?.outputTokens, text: usage?.outputTokens, reasoning: usage ? 0 : undefined } },
         warnings: [],
       };
@@ -218,10 +213,10 @@ export async function executeFormalToolLoop(params: FormalToolLoopParams) {
       const rev = checkRevocationSync();
       if (rev.revoked || rev.heartbeatExpired) return { allowed: false, code: 'revoked', reason: rev.reason ?? 'Revoked by control epoch' };
       if (params.abortSignal?.aborted) { s.err = Object.assign(new Error('Aborted before tool'), { name: 'AbortError' }); return { allowed: false, code: 'policy_denied', reason: 'Aborted' }; }
-      const ticket = pendingTickets.get(ctx.toolCallId);
-      if (!ticket) { s.err = new G02TicketError('stale_reconstruction', `Missing ticket for "${ctx.toolCallId}"`); return { allowed: false, code: 'policy_denied', reason: 'Missing ticket' }; }
+      const entry = pendingTickets.get(ctx.toolCallId);
+      if (!entry) { s.err = new G02TicketError('stale_reconstruction', `Missing ticket for "${ctx.toolCallId}"`); return { allowed: false, code: 'policy_denied', reason: 'Missing ticket' }; }
       try {
-        consumedTicketIds.push(ticketGuard.consumeTicket({ ticketId: ticket.ticketId, runId: params.runId, callId: ctx.toolCallId, operationId: ticket.operationId, toolName: ctx.toolName, targetResourceId: params.targetResourceId, args: ctx.input, checkRevocationSync }).ticket.ticketId);
+        consumedTicketIds.push(ticketGuard.consumeTicket({ ticketId: entry.ticket.ticketId, runId: params.runId, callId: ctx.toolCallId, operationId: entry.ticket.operationId, toolName: ctx.toolName, targetResourceId: params.targetResourceId, args: entry.rawParsedArgs, checkRevocationSync }).ticket.ticketId);
         return { allowed: true };
       } catch (err) { s.err = err; return { allowed: false, code: isRevocationErr(err) ? 'revoked' : 'policy_denied', reason: err instanceof Error ? err.message : String(err) }; }
     },
@@ -243,15 +238,19 @@ export async function executeFormalToolLoop(params: FormalToolLoopParams) {
   if (params.thread.version !== params.expectedVersion) await failTurn('failed', 'CONVERSATION_VERSION_CONFLICT', 'Conversation version changed before delivery', 409, 'version_conflict');
   const finalRev = checkRevocationSync();
   if (finalRev.revoked || finalRev.heartbeatExpired) await failTurn('revoked', 'CONTROL_EPOCH_REVOKED', 'byok turn revoked before final delivery', 409, 'revoked_before_delivery');
-  if (params.abortSignal?.aborted || params.onOutputDelta?.(finalText) === false) await failTurn('aborted', 'TURN_ABORTED', 'byok turn aborted during final delivery', 409, 'downstream_aborted');
+  let deltaAccepted = !params.abortSignal?.aborted;
+  if (deltaAccepted && params.onOutputDelta) { try { deltaAccepted = params.onOutputDelta(finalText) !== false; } catch { deltaAccepted = false; } }
+  if (!deltaAccepted) await failTurn('aborted', 'TURN_ABORTED', 'Downstream output stream aborted before commit', 409, 'downstream_aborted');
   if (metering && s.resId && s.resOpen) {
     const actualCostMicros = metering.costMicrosPer1kTokens !== undefined && s.hasUsage ? Math.max(0, Math.ceil(((s.inTok + s.outTok) / 1000) * metering.costMicrosPer1kTokens)) : metering.estimatedTurnCostMicros;
     try { metering.ledger.settle({ reservationId: s.resId, actualCostMicros }); s.resOpen = false; } catch (err) { await rethrowAudited(err, 'settle_failed'); }
   }
+  s.ok = true;
   return {
     assistantReplyText: finalText, modelCallsExecuted: s.calls, inputTokens: s.hasUsage ? s.inTok : null, outputTokens: s.hasUsage ? s.outTok : null,
     tokenUsageSource: (s.hasUsage ? 'provider_reported' : 'not_reported') as 'provider_reported' | 'not_reported', rawCaptureSha256: stepRawCaptureSha256s.at(-1) ?? null,
     canonicalArgsSha256: s.toolSha, ticketId: consumedTicketIds[0] ?? null, consumedTicketIds, executedToolNames: loopResult.executedTools.map((t) => t.toolName),
     toolLoopSteps: loopResult.stepCount, stepRawCaptureSha256s, excludeAllTrackedOperations,
   };
+  } finally { if (!s.ok && (s.resOpen || s.upstream)) finalizeFailure('unexpected_exit'); }
 }

@@ -2214,12 +2214,14 @@ export class ConversationService {
         }
       }
       if (this.executionConfig.formalToolLoop?.enabled === true) {
+        const asyncTransport = this.executionConfig.byok?.transport;
+        if ((!endpointUrl || !apiKey) && !asyncTransport) throw new ConversationDomainError('UPSTREAM_NOT_CONFIGURED_FAIL_CLOSED', 'UPSTREAM_NOT_CONFIGURED_FAIL_CLOSED: Formal BYOK endpointUrl/apiKey or async transport required', 503);
         const { excludeAllTrackedOperations, ...loopCommit } = await executeFormalToolLoop({
           thread, expectedVersion: frozen.expectedVersion, selectedModelId: frozen.selectedModelId, content: input.content,
           excludeHistoryMessageIds: input.excludeHistoryMessageIds, runId: runId!, executionId, operationId, targetResourceId,
           policyEpoch, controlEpoch, config: this.executionConfig.formalToolLoop,
           endpointUrl: endpointUrl ?? 'https://byok.configured.invalid/v1/chat/completions',
-          apiKey: apiKey ?? 'configured-via-injected-transport', byokTransport: transport, ticketGuard: this.ticketGuard,
+          apiKey: apiKey ?? 'configured-via-injected-transport', byokTransport: asyncTransport, ticketGuard: this.ticketGuard,
           checkRevocationSync, abortSignal: input.abortSignal, assertBeforeExternalTransport: input.assertBeforeExternalTransport,
           onOutputDelta: input.onOutputDelta,
           persistTerminalAudit: (kind, facts) => persistFormalTerminalAuditAsync(attemptStartedAt, kind, { ...facts, pushToThread: !input.stageOnly }),
@@ -2231,13 +2233,15 @@ export class ConversationService {
             sessionId: input.sessionId ?? null, stageOnly: input.stageOnly, stagedAuditEvents,
           });
         } catch (commitErr) {
+          const isCompleted = commitErr instanceof ConversationDomainError && commitErr.terminalStatus === 'completed';
+          if (!isCompleted) excludeAllTrackedOperations();
           if (commitErr instanceof ConversationDomainError && (commitErr.code === 'CONTROL_EPOCH_REVOKED' || commitErr.code === 'TURN_ABORTED')) {
-            if (commitErr.terminalStatus === 'completed') throw commitErr;
-            excludeAllTrackedOperations();
+            if (isCompleted) throw commitErr;
             const kind = commitErr.code === 'CONTROL_EPOCH_REVOKED' ? 'revoked' : 'aborted';
             const auditEventId = await persistFormalTerminalAuditAsync(attemptStartedAt, kind, { upstreamInvocationStarted: true, modelCallsExecuted: loopCommit.modelCallsExecuted, ticketId: loopCommit.ticketId, pushToThread: !input.stageOnly });
             throw new ConversationDomainError(commitErr.code, commitErr.message, 409, { runId, auditEventId, terminalStatus: kind });
           }
+          if (commitErr instanceof ConversationDomainError && commitErr.code === 'CONVERSATION_VERSION_CONFLICT') await persistFormalTerminalAuditAsync(attemptStartedAt, 'failed', { upstreamInvocationStarted: true, modelCallsExecuted: loopCommit.modelCallsExecuted, ticketId: loopCommit.ticketId, pushToThread: !input.stageOnly });
           throw commitErr;
         }
       }
