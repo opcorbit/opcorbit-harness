@@ -188,9 +188,9 @@ describe('BrowserActionGuard — URL policy, receipts, CAPTCHA & redaction', () 
     });
   });
 
-  it('exports all 14 agent tool JSON schemas and validates arguments via Ajv 8 and Zod 4', () => {
+  it('exports all 15 agent tool JSON schemas and validates arguments via Ajv 8 and Zod 4', () => {
     const defs = getBrowserOpsToolDefinitions();
-    expect(defs).toHaveLength(14);
+    expect(defs).toHaveLength(15);
     expect(BROWSER_OPS_TOOL_DEFINITIONS.map((d) => d.primitive)).toEqual([
       'openUrl',
       'click',
@@ -206,15 +206,16 @@ describe('BrowserActionGuard — URL policy, receipts, CAPTCHA & redaction', () 
       'listProfiles',
       'deleteProfile',
       'openWithProfile',
+      'grabElement',
     ]);
 
-    // Real Ajv 8 compilation of all 14 tools
+    // Real Ajv 8 compilation of all 15 tools
     const Ajv = loadWorkspaceAjv();
     const ajv = new Ajv({ allErrors: true, strict: false });
     const compiled = new Map(
       defs.map((d) => [d.name, ajv.compile(d.inputSchema as unknown as Record<string, unknown>)]),
     );
-    expect(compiled.size).toBe(14);
+    expect(compiled.size).toBe(15);
 
     const parsed = validateBrowserOpsToolArgs('browser_open_url', {
       sessionId: 'sess-schema-1',
@@ -316,6 +317,46 @@ describe('BrowserActionGuard — URL policy, receipts, CAPTCHA & redaction', () 
         profileId: 'tenant-ok',
       }),
     ).toThrow();
+
+    // NEG-G5: Ajv 8 <-> Zod 4 positive & negative mutual-exclusion isomorphism for browser_grab_element
+    const validateGrabAjv = compiled.get('browser_grab_element')!;
+    const validGrabInputs = [
+      { sessionId: 'sess-grab-1', selector: '#save-btn' },
+      {
+        sessionId: 'sess-grab-1',
+        point: { x: 120, y: 80 },
+        includeScreenshot: true,
+        includeInlineDataUri: true,
+        maxTextLength: 400,
+        maxAttributes: 20,
+        timeoutMs: 5000,
+      },
+      { sessionId: 'sess-grab-1', focused: true, includeScreenshot: false },
+    ];
+    for (const payload of validGrabInputs) {
+      expect(validateGrabAjv(payload), `Ajv should accept ${JSON.stringify(payload)}`).toBe(true);
+      expect(() => validateBrowserOpsToolArgs('browser_grab_element', payload)).not.toThrow();
+    }
+
+    const invalidGrabInputs: unknown[] = [
+      { sessionId: 'sess-grab-1' },
+      { sessionId: 'sess-grab-1', selector: '#a', point: { x: 10, y: 20 } },
+      { sessionId: 'sess-grab-1', focused: false },
+      { sessionId: 'sess-grab-1', selector: '#a', focused: false },
+      { sessionId: 'sess-grab-1', selector: '#a', focused: true },
+      { sessionId: 'sess-grab-1', point: { x: 10, y: 20 }, focused: true },
+      { sessionId: 'sess-grab-1', selector: '#ok', extraProp: 1 },
+      { sessionId: 'sess-grab-1', point: { x: 10, y: 20, z: 30 } },
+      { sessionId: 'sess-grab-1', point: { x: -1, y: 20 } },
+      { sessionId: 'sess-grab-1', selector: '' },
+    ];
+    for (const payload of invalidGrabInputs) {
+      expect(validateGrabAjv(payload), `Ajv must reject ${JSON.stringify(payload)}`).toBe(false);
+      expect(
+        () => validateBrowserOpsToolArgs('browser_grab_element', payload),
+        `Zod must reject ${JSON.stringify(payload)}`,
+      ).toThrow();
+    }
   });
 
   it('formats drawer events as valid SSE chunks', () => {

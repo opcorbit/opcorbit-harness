@@ -50,6 +50,11 @@ export {
   type VerifiedUserDataDirResult,
 } from './profiles.ts';
 export {
+  executeGrabElement,
+  redactSelectorForAudit,
+  type ExecuteGrabElementParams,
+} from './grab.ts';
+export {
   ActionRiskLevelSchema,
   BrowserPrimitiveNameSchema,
   ClickInputSchema,
@@ -57,6 +62,7 @@ export {
   CreateProfileInputSchema,
   DeleteProfileInputSchema,
   FillInputSchema,
+  GrabElementInputSchema,
   HumanConfirmationReceiptSchema,
   ListProfilesInputSchema,
   OpenUrlInputSchema,
@@ -88,10 +94,18 @@ export {
   type ConsumedReceiptStore,
   type DnsLookupAddress,
   type DnsLookupFn,
+  type ElementBoundingBox,
   type ElementSemantics,
   type FillInput,
   type FillResult,
   type FillSuccessResult,
+  type GrabElementErrorResult,
+  type GrabElementInput,
+  type GrabElementResult,
+  type GrabElementScreenshotSuppressedReason,
+  type GrabElementSuccessResult,
+  type GrabbedElementAria,
+  type GrabbedElementSummary,
   type HumanConfirmationReceipt,
   type InlinePreviewMetadata,
   type NeedsHumanConfirmationResult,

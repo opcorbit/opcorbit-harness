@@ -12,6 +12,7 @@ import {
   CreateProfileInputSchema,
   DeleteProfileInputSchema,
   FillInputSchema,
+  GrabElementInputSchema,
   ListProfilesInputSchema,
   OpenUrlInputSchema,
   OpenWithProfileInputSchema,
@@ -37,7 +38,8 @@ export type BrowserOpsToolName =
   | 'browser_create_profile'
   | 'browser_list_profiles'
   | 'browser_delete_profile'
-  | 'browser_open_with_profile';
+  | 'browser_open_with_profile'
+  | 'browser_grab_element';
 
 export interface JsonSchemaProperty {
   type: 'string' | 'number' | 'integer' | 'boolean' | 'object' | 'array';
@@ -154,6 +156,7 @@ export const BROWSER_OPS_TOOL_SCHEMAS = {
   browser_list_profiles: ListProfilesInputSchema,
   browser_delete_profile: DeleteProfileInputSchema,
   browser_open_with_profile: OpenWithProfileInputSchema,
+  browser_grab_element: GrabElementInputSchema,
 } as const;
 
 export const BROWSER_OPS_TOOL_DEFINITIONS: readonly BrowserOpsToolDefinition[] = [
@@ -540,6 +543,77 @@ export const BROWSER_OPS_TOOL_DEFINITIONS: readonly BrowserOpsToolDefinition[] =
       additionalProperties: false,
     },
   },
+  {
+    name: 'browser_grab_element',
+    primitive: 'grabElement',
+    description:
+      'Read-only inspect a page element by CSS selector, viewport CSS point {x, y}, or focused=true, returning 6-plane redacted DOM/ARIA/attributes/safe selectors and an optional fail-closed element_crop PNG without mutating DOM or latestScreenshot.',
+    riskHint: 'read_only',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        sessionId: SESSION_ID_JSON_SCHEMA,
+        selector: {
+          type: 'string',
+          minLength: 1,
+          maxLength: 512,
+          description:
+            'CSS selector (or shadow-piercing host >> inner selector) identifying the target element.',
+        },
+        point: {
+          type: 'object',
+          description:
+            'Viewport CSS coordinates { x, y } to hit-test via elementFromPoint (pierces open shadow DOM).',
+          properties: {
+            x: { type: 'number', minimum: 0, description: 'Viewport CSS X coordinate (>= 0).' },
+            y: { type: 'number', minimum: 0, description: 'Viewport CSS Y coordinate (>= 0).' },
+          },
+          required: ['x', 'y'],
+          additionalProperties: false,
+        },
+        focused: {
+          type: 'boolean',
+          const: true,
+          description:
+            'Inspect the currently focused element (document.activeElement, piercing open shadow DOM). Must be true when provided.',
+        },
+        includeScreenshot: {
+          type: 'boolean',
+          description: 'Capture a fail-closed element_crop PNG when safe and visible (defaults to true).',
+        },
+        includeInlineDataUri: {
+          type: 'boolean',
+          description:
+            'Include base64 dataUri in inlinePreview when image fits inline preview budget (defaults to false).',
+        },
+        maxTextLength: {
+          type: 'integer',
+          minimum: 16,
+          maximum: 2000,
+          description: 'Maximum length for redacted text, value, ARIA, and attribute values (defaults to 400).',
+        },
+        maxAttributes: {
+          type: 'integer',
+          minimum: 1,
+          maximum: 40,
+          description: 'Maximum number of attributes returned (defaults to 20).',
+        },
+        timeoutMs: {
+          type: 'integer',
+          minimum: 100,
+          maximum: 30000,
+          description: 'Optional timeout in milliseconds for element crop capture.',
+        },
+      },
+      required: ['sessionId'],
+      additionalProperties: false,
+      oneOf: [
+        { required: ['selector'] },
+        { required: ['point'] },
+        { required: ['focused'] },
+      ],
+    },
+  },
 ] as const;
 
 export function getBrowserOpsToolDefinitions(): readonly BrowserOpsToolDefinition[] {
@@ -593,6 +667,10 @@ export function createBrowserOpsToolExecutor(engine: BrowserOpsEngine) {
       case 'browser_open_with_profile':
         return engine.openWithProfile(
           validateBrowserOpsToolArgs('browser_open_with_profile', args),
+        );
+      case 'browser_grab_element':
+        return engine.grabElement(
+          validateBrowserOpsToolArgs('browser_grab_element', args),
         );
       default: {
         const exhaustive: never = toolName;
