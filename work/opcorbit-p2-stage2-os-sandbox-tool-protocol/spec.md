@@ -6,14 +6,14 @@ None。实现者对照 [AGENTS](../../AGENTS.md)、[Engineering OS](../../docs/e
 
 协调方批准 PR #71 在原有 6 个文件内修改，3 个生产文件合计净增上限为 420 行。`controlled-tool.ts` 定义收发协议和子进程入口，`sandbox-runner.ts` 负责接入管道、撤权和退出握手，两者必须同时交付。单独提交协议会留下未使用的导出，触发代码卫生检查。单独提交运行器则缺少协议实现。共享的旧任务入口保留在 `legacyStart()`。
 
-按合并基点 `2dbd1b8` 执行 `git diff --numstat 2dbd1b8 HEAD -- src app contracts`，生产代码净增 **406 行**。
+按合并基点 `2dbd1b8` 执行 `git diff --numstat 2dbd1b8 HEAD -- src app contracts`，生产代码净增 **418 行**。
 
 | 生产文件 | 新增 | 删除 | 净增 |
 | --- | ---: | ---: | ---: |
 | `src/worker/controlled-tool.ts` | 339 | 0 | 339 |
 | `src/worker/ipc-host.ts` | 7 | 4 | 3 |
-| `src/worker/sandbox-runner.ts` | 303 | 239 | 64 |
-| 合计 | 649 | 243 | 406 |
+| `src/worker/sandbox-runner.ts` | 315 | 239 | 76 |
+| 合计 | 661 | 243 | 418 |
 
 ## 1. System Boundaries & State
 
@@ -21,7 +21,7 @@ None。实现者对照 [AGENTS](../../AGENTS.md)、[Engineering OS](../../docs/e
 
 一次调度消耗一张票。校验与派发失败均不得重试。宿主读取真实健康位、心跳、精确分区与租户通配撤权，发送前、运行中、回包后及退出清理后均复核。撤权、取消、超时、控制中断或无效帧锁定失败，发撤权并在 150 ms 后对仍存活的进程发送 SIGKILL，等待退出和目录清理。单路摘要防止错配，信任根为受信宿主、固定入口、隔离策略和私有管道。
 
-宿主固定授权时的租户与商机公开版本 `expectedTenantEpoch`、`expectedOpportunityEpoch`，分别转换为从零起算的 C01 分区值。版本必须是正整数，无商机时商机版本必须为 `null`。票据的 `controlEpoch` 必须等于两者的最大值。任一分区推进都使旧授权失效，即使最大值不变。
+宿主固定授权时的租户与商机公开版本 `expectedTenantEpoch`、`expectedOpportunityEpoch`，分别转换为从零起算的 C01 分区值。版本必须是正整数，无商机时商机版本必须为 `null`。票据的 `controlEpoch` 必须等于两者的最大值。准入时，每个预期分区值必须与对应的实时值相等。实时值较高时按原有撤权错误拒绝，较低时在启动子进程前明确拒绝超前版本。即使分区随后追上预期版本，已拒绝的票据也不得重试。任一分区推进都使旧授权失效，即使最大值不变。
 
 ## 2. Contracts & Edge Cases
 
@@ -42,7 +42,7 @@ None。实现者对照 [AGENTS](../../AGENTS.md)、[Engineering OS](../../docs/e
 | I04 | 拒代理、访问器、继承的任务类型、闭包和命令，四种旧任务行为保留，撤权时写管道关闭仍返回撤权回执 | Darwin PASS | NOT RUN |
 | I05 | 三帧超过 65536 字节，拆块后仍在时限内返回 16，破坏尾部必拒绝 | Darwin PASS | NOT RUN |
 | I06 | 黄金键序、摘要、深度 16 与 17，匹配授权下的非法编码和帧均拒绝。两路同时改为 4 件，子进程算出 5196 分，宿主按原票拒绝 | Darwin PASS | NOT RUN |
-| O05 | 实际 Seatbelt、相对临时目录与清理、租户和商机先后撤权的两种顺序、两种显式降权入口、故障关闭和暂停子进程后强杀回收 | Darwin 非 root PASS | NOT RUN |
+| O05 | 实际 Seatbelt、相对临时目录与清理、两种撤权顺序、预期公开版本 (2, 2) 对实时分区值 (0, 0) 和 (1, 0) 均拒绝启动、两种显式降权入口、故障关闭和暂停子进程后强杀回收 | Darwin 非 root PASS | NOT RUN |
 
 ## 4. Review & Rollback
 

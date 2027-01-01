@@ -13,6 +13,7 @@ import {
   assertExactPartitionNotRevokedSync,
   attachControlEpochMemory,
   publicEpochToInternalBucket,
+  readExactPartitionBucketSync,
   type ControlEpochMemoryView,
 } from '@/control-plane/epoch-memory';
 import { controlledToolSource, prepareControlledTool } from './controlled-tool';
@@ -538,20 +539,6 @@ export async function runInOsSandbox(
     const tool = controlled && prepareControlledTool(options, sandboxSpec.profile, timeoutMs);
     const request = tool ? null : legacyStart(options, sandboxSpec.profile, timeoutMs);
 
-    // P1-1: Resolve low-privilege OS user honestly and apply uid/gid drop ONLY when host supports it
-    const { canDropPrivilege, targetUid, targetGid, hostUid } =
-      resolveLowPrivUserPlan(options.lowPrivOsUser);
-    const dropRequired =
-      options.requireLowPrivUser === true || process.env.OPCORBIT_REQUIRE_SANDBOX_PRIV_DROP === '1';
-    if (tool && dropRequired && !canDropPrivilege) {
-      throw new SandboxUnsupportedError('darwin', 'Sandbox privilege drop required');
-    }
-    if (canDropPrivilege) {
-      fs.chownSync(exclusiveTmpDir, targetUid!, targetGid!);
-      fs.chmodSync(hostLaunchDir, 0o755);
-      fs.chmodSync(seatbeltProfilePath, 0o444);
-    }
-
     let check: (() => void) | undefined;
     if (tool) {
       assert(authorization?.memory?.buffer instanceof SharedArrayBuffer);
@@ -589,9 +576,34 @@ export async function runInOsSandbox(
         }
         tool.check();
       };
+
+      // Sample first so a concurrent bump cannot hide an inflated baseline.
+      // Let check() report health failures and revocations before checking for future epochs.
+      const liveTenant = readExactPartitionBucketSync(memory, tenantPartition);
+      const liveOpportunity = opportunity && readExactPartitionBucketSync(memory, opportunity.partition);
       check();
+      assert(tenantBucket === liveTenant, 'Expected tenant epoch exceeds the live partition bucket');
+      if (opportunity) {
+        assert(opportunity.bucket === liveOpportunity, 'Expected opportunity epoch exceeds the live partition bucket');
+      }
     }
 
+    // P1-1: Resolve low-privilege OS user honestly and apply uid/gid drop ONLY when host supports it
+    const { canDropPrivilege, targetUid, targetGid, hostUid } =
+      resolveLowPrivUserPlan(options.lowPrivOsUser);
+    const dropRequired =
+      options.requireLowPrivUser === true || process.env.OPCORBIT_REQUIRE_SANDBOX_PRIV_DROP === '1';
+    if (tool && dropRequired && !canDropPrivilege) {
+      throw new SandboxUnsupportedError('darwin', 'Sandbox privilege drop required');
+    }
+    if (canDropPrivilege) {
+      fs.chownSync(exclusiveTmpDir, targetUid!, targetGid!);
+      fs.chmodSync(hostLaunchDir, 0o755);
+      fs.chmodSync(seatbeltProfilePath, 0o444);
+    }
+
+    // User resolution can run id(1). Recheck immediately before launching the worker.
+    check?.();
     const child = spawn(
       sandboxSpec.sandboxExecPath,
       ['-f', seatbeltProfilePath, sandboxSpec.nodeRealPath, childScriptPath],

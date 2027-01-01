@@ -684,6 +684,35 @@ describe.runIf(live)('O05 Darwin privilege and control', () => {
   });
 
   it.each([
+    { tenantBucket: 0, inflated: 'tenant' },
+    { tenantBucket: 1, inflated: 'opportunity' },
+  ])('rejects an inflated $inflated epoch before spawn even when the maximum matches', async ({
+    tenantBucket, inflated,
+  }) => {
+    const memory = createControlEpochMemory();
+    if (tenantBucket === 1) expect(publishRevocationEpochAtomic(memory, tenantPartition).bucketEpoch).toBe(1);
+    const authorize = () => request('verify_opportunity', opportunity, [], opportunity, {
+      memory, expectedTenantEpoch: 2, expectedOpportunityEpoch: 2,
+    });
+    const r = authorize();
+    expect(r.options.controlEpoch).toBe(2);
+    const spawned = vi.fn();
+    events.subscribe(spawned);
+    try {
+      await expect(execute(r)).rejects.toThrow(`Expected ${inflated} epoch exceeds the live partition bucket`);
+
+      // Once the live epochs catch up, only a fresh ticket may run.
+      if (tenantBucket === 0) expect(publishRevocationEpochAtomic(memory, tenantPartition).bucketEpoch).toBe(1);
+      expect(publishRevocationEpochAtomic(memory, partition).bucketEpoch).toBe(1);
+      await expect(execute(r)).rejects.toThrow(/reused ticket/);
+    } finally {
+      events.unsubscribe(spawned);
+    }
+    expect(spawned).not.toHaveBeenCalled();
+    expect((await execute(authorize())).taskOutput).toEqual({ matched: true, evidenceVersion: 7 });
+  });
+
+  it.each([
     { expectedTenantEpoch: 0 }, { expectedTenantEpoch: 1.5 }, { expectedTenantEpoch: 2 },
     { expectedOpportunityEpoch: 0 }, { expectedOpportunityEpoch: 1.5 }, { expectedOpportunityEpoch: 2 },
     { expectedOpportunityEpoch: null }, { opportunityId: null },
