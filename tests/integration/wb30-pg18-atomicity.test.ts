@@ -1,11 +1,15 @@
 import { readlinkSync, readdirSync, readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { evaluateOfflineReconnectGate, evaluateRevokeBroadcast } from '../../src/cloud-protocol';
+import { ip01Transaction } from '../../packages/plane1-cockpit-runtime/src/ip01-conversations.ts';
+import { openMatterPg } from '../../packages/plane1-cockpit-runtime/src/wb30/pg/archive.ts';
 import { executeIdempotentCommand } from '../../packages/plane1-cockpit-runtime/src/wb30/core/idempotency.ts';
 import { wb30Err } from '../../packages/plane1-cockpit-runtime/src/wb30/core/contracts.ts';
 import type { Wb30TransactionContext } from '../../packages/plane1-cockpit-runtime/src/wb30/core/ports.ts';
 import { businessEffect, PgUnavailable } from '../../packages/plane1-cockpit-runtime/src/wb30/pg/transaction.ts';
 import {
+  authenticate,
+  authorityFor,
   clock,
   cmd,
   digest,
@@ -16,6 +20,7 @@ import {
   open,
   poolFor,
   seed,
+  seedUser,
   start,
   success,
   turn,
@@ -297,8 +302,19 @@ describe.skipIf(isTimeTravelNoPg)('live PG18', () => {
 
   it('EVAL-17 never treats an uninstalled schema as empty storage', () =>
     isolated(async (pool) => {
-      const p = identity();
-      await expect((async () => (await open(pool, p)).thread.list(p.space))()).rejects.toThrow();
+      // Use an authorized, int4-compatible identity so only the absent 0008 relation can fail this probe.
+      const p = identity(undefined, 'owner', 1);
+      await seedUser(pool, p);
+      await expect(
+        openMatterPg(
+          pool,
+          ip01Transaction,
+          async (proof, scope) => authenticate(p, proof, scope),
+          authorityFor(pool, p),
+          clock,
+          { scope: 'sync:read', proof: p.session },
+        ),
+      ).rejects.toMatchObject({ name: 'PgUnavailable', sqlState: '42P01' });
     }, 8));
 
   it('EVAL-25 gate collection, frozen boundaries, no suppressions or state-file fallback', () =>

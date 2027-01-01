@@ -228,15 +228,20 @@ export function authenticate(p: Identity, proof: unknown, scope: 'sync:read' | '
 }
 
 const sqlRole = { owner: 'sme_owner', member: 'operator', reviewer: 'deliverable_reviewer', readonly: 'auditor_readonly' };
-export async function seed(pool: Pool, p: Identity, botId = id()) {
-  const { tenantId: t, actorId: a, role, policyEpoch } = p.actor;
-  const project = p.space.kind === 'project' ? p.projectId : null;
+export async function seedUser(pool: Pool, p: Identity) {
+  const { tenantId: t, actorId: a, role } = p.actor;
   await pool.query('INSERT INTO tenants(id,display_name) VALUES($1,$1) ON CONFLICT DO NOTHING', [t]);
   await pool.query(
     `INSERT INTO users(id,tenant_id,display_name,role,allowed_project_ids)
     VALUES($1,$2,$1,$3,$4) ON CONFLICT DO NOTHING`,
     [a, t, sqlRole[role], JSON.stringify([p.projectId])],
   );
+}
+
+export async function seed(pool: Pool, p: Identity, botId = id()) {
+  await seedUser(pool, p);
+  const { tenantId: t, actorId: a, policyEpoch } = p.actor;
+  const project = p.space.kind === 'project' ? p.projectId : null;
   const args = [botId, t, a, p.space.kind, project, policyEpoch];
   await pool.query(
     `INSERT INTO wb30_bots(bot_id,tenant_id,owner_actor_id,space_kind,space_project_id,
@@ -275,7 +280,7 @@ export async function seed(pool: Pool, p: Identity, botId = id()) {
   return botId;
 }
 
-export async function open(pool: Pool, p: Identity, key?: string, transact = ip01Transaction) {
+export function authorityFor(pool: Pool, p: Identity) {
   const { actor, session } = p;
   const { tenantId, actorId } = actor;
   const authority: Parameters<typeof openMatterPg>[3] = {
@@ -286,17 +291,25 @@ export async function open(pool: Pool, p: Identity, key?: string, transact = ip0
     },
     async authorize(subject, space) {
       assert.deepEqual(subject, actor);
+      if (!space) {
+        const { rowCount } = await pool.query('SELECT FROM users WHERE tenant_id=$1 AND id=$2 AND active AND role=$3', [
+          tenantId,
+          actorId,
+          sqlRole[actor.role],
+        ]);
+        return rowCount ? wb30Ok(undefined) : wb30Err('FORBIDDEN', 'Membership required');
+      }
       const { rowCount } = await pool.query(
         `SELECT 1 FROM users u WHERE u.tenant_id=$1 AND u.id=$2 AND u.active
-        AND u.role=$3 AND ($4::text IS NULL OR u.allowed_project_ids ? $4) AND ($5::text IS NULL OR EXISTS (
+        AND u.role=$3 AND ($4::text IS NULL OR u.allowed_project_ids ? $4) AND EXISTS (
           SELECT FROM wb30_subject_policies s JOIN wb30_project_policies p USING(tenant_id,space_key)
-          WHERE s.tenant_id=u.tenant_id AND s.actor_id=u.id AND s.space_key=$5 AND s.policy_epoch=$6 AND p.policy_epoch=$6))`,
+          WHERE s.tenant_id=u.tenant_id AND s.actor_id=u.id AND s.space_key=$5 AND s.policy_epoch=$6 AND p.policy_epoch=$6)`,
         [
           tenantId,
           actorId,
           sqlRole[actor.role],
-          space?.kind === 'project' ? space.projectId : null,
-          space && (space.kind === 'project' ? 'project:' + space.projectId : 'personal'),
+          space.kind === 'project' ? space.projectId : null,
+          space.kind === 'project' ? 'project:' + space.projectId : 'personal',
           actor.policyEpoch,
         ],
       );
@@ -337,6 +350,12 @@ export async function open(pool: Pool, p: Identity, key?: string, transact = ip0
       },
     },
   };
+  return authority;
+}
+
+export async function open(pool: Pool, p: Identity, key?: string, transact = ip01Transaction) {
+  const { session } = p;
+  const authority = authorityFor(pool, p);
   const ports = await openMatterPg(
     pool,
     transact,
