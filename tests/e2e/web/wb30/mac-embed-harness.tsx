@@ -62,6 +62,7 @@ export interface MacEmbedHarnessConfig {
 
 export interface MacEmbedHarnessStats {
   readonly adapterIndex: number;
+  readonly workspaceIndexCalls: number;
   readonly getHomeCalls: number;
   readonly getRunCalls: number;
   readonly getDecisionSourceCalls: number;
@@ -103,6 +104,7 @@ export interface MacEmbedFaultPatch {
   readonly failReadThread?: boolean;
   readonly failBotModelNetwork?: boolean;
   readonly failWorkspaceIndex?: 'network' | 'forbidden-403' | 'not-found-404' | null;
+  readonly retryTransitionMode?: 'none' | 'reconnecting-to-connected' | 'reconnecting-to-connected-async';
 }
 
 declare global {
@@ -724,9 +726,11 @@ function createHarnessData(config: MacEmbedHarnessConfig) {
     failReadThread: false,
     failBotModelNetwork: Boolean(config.failBotModelNetwork),
     failWorkspaceIndex: config.failWorkspaceIndex ?? null,
+    retryTransitionMode: 'none' as 'none' | 'reconnecting-to-connected' | 'reconnecting-to-connected-async',
     decisionVersion: config.decisionVersion ?? 1,
   };
   const counters = {
+    workspaceIndexCalls: 0,
     getHomeCalls: 0,
     getRunCalls: 0,
     getDecisionSourceCalls: 0,
@@ -777,6 +781,7 @@ function createHarnessData(config: MacEmbedHarnessConfig) {
     getState: () => state,
     hydrateWorkspace: async () => undefined,
     workspaceIndex: async () => {
+      counters.workspaceIndexCalls += 1;
       if (faults.failWorkspaceIndex === 'network') throw new TypeError('Failed to fetch');
       if (faults.failWorkspaceIndex === 'forbidden-403') throw Object.assign(new Error('加载 /api/plane1/ip01/workspace 失败（HTTP 403）'), { status: 403, code: 'FORBIDDEN' });
       if (faults.failWorkspaceIndex === 'not-found-404') throw Object.assign(new Error('查看权限已失效。'), { status: 404, code: 'NOT_FOUND' });
@@ -1087,8 +1092,25 @@ function paint(session: HarnessSession) {
       }}
       chromeVariant={session.config.chromeVariant}
       runtimeHealth={session.runtimeHealth}
-      onRetryRuntime={() => {
+      onRetryRuntime={async () => {
         session.counters.retryRuntimeCalls += 1;
+        if (session.faults.retryTransitionMode === 'reconnecting-to-connected') {
+          session.runtimeHealth = 'reconnecting';
+          paint(session);
+          await new Promise((r) => setTimeout(r, 30));
+          session.runtimeHealth = 'connected';
+          paint(session);
+          await new Promise((r) => setTimeout(r, 30));
+        } else if (session.faults.retryTransitionMode === 'reconnecting-to-connected-async') {
+          setTimeout(() => {
+            session.runtimeHealth = 'reconnecting';
+            paint(session);
+            setTimeout(() => {
+              session.runtimeHealth = 'connected';
+              paint(session);
+            }, 30);
+          }, 15);
+        }
       }}
       disableUrlSync
     />
