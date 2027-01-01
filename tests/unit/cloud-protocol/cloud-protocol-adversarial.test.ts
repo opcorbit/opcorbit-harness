@@ -224,21 +224,33 @@ describe('P8 encrypted sync envelope boundaries', () => {
     expectRejected(cloud.scanForbiddenPlaintextKeys({ nested: { deeper: {} } }, 1), 'MAX_NESTING_DEPTH_EXCEEDED');
   });
 
-  it.each(cloud.ALLOWED_E2EE_ALGORITHMS)('documents missing same-key nonce reuse guard for %s', algorithm => {
+  it.each(cloud.ALLOWED_E2EE_ALGORITHMS)('rejects same-key nonce reuse without error echo for %s', algorithm => {
     const first = envelope(algorithm);
     const second = {
       ...envelope(algorithm, { entityVersion: 2, idempotencyKey: 'idem-0002' }),
       ciphertext: Buffer.alloc(32, 0xd6).toString('base64url'),
     };
+    const otherKey = envelope(algorithm, { keyId: 'key_airgap_02', entityVersion: 2, idempotencyKey: 'idem-0002' });
     expect(second).toMatchObject({ keyId: first.keyId, nonce: first.nonce });
     expect(second.aad).not.toBe(first.aad);
     expect(second.ciphertext).not.toBe(first.ciphertext);
-    // Baseline gap P8-01: both validators are stateless across calls.
+
+    const statefulValidator = cloud.createNonceTrackingSyncEnvelopeValidator();
     const bridge = new cloud.LocalOfflineCloudBridge();
-    for (const input of [first, second]) {
-      expect(cloud.validateEncryptedSyncEnvelope(input).ok).toBe(true);
-      expect(bridge.pushSyncEnvelope(input).ok).toBe(true);
+
+    expect(statefulValidator(first)).toEqual({ ok: true, data: first });
+    expect(bridge.pushSyncEnvelope(first)).toMatchObject({ ok: true, data: first });
+
+    for (const duplicate of [first, second]) {
+      for (const result of [statefulValidator(duplicate), bridge.pushSyncEnvelope(duplicate)]) {
+        expectRejected(result, 'NONCE_REUSE_DETECTED', duplicate.nonce);
+        expectRejected(result, 'NONCE_REUSE_DETECTED', duplicate.ciphertext);
+        expectRejected(result, 'NONCE_REUSE_DETECTED', duplicate.aad);
+      }
     }
+
+    expect(statefulValidator(otherKey)).toEqual({ ok: true, data: otherKey });
+    expect(bridge.pushSyncEnvelope(otherKey)).toMatchObject({ ok: true, data: otherKey });
   });
 });
 
@@ -359,16 +371,19 @@ describe('P8 push allowlist and offline bridge', () => {
     }
   });
 
-  it('documents that a credential-shaped device identifier survives push redaction', () => {
-    const syntheticCredential = 'ghp_' + 'x'.repeat(36);
-    const input = { ...redactedPush, targetDeviceId: syntheticCredential };
-    expect(cloud.DeviceIdSchema.safeParse(syntheticCredential).success).toBe(true);
-    // Baseline gap P8-02: allowed opaque IDs receive syntax validation only.
+  it('rejects credential-shaped device identifiers in 9-field push payloads without error echo', () => {
+    const syntheticCredentials = [
+      'ghp_' + 'x'.repeat(36),
+      'sk-ant-' + 'x'.repeat(24),
+      'AKIA' + 'X'.repeat(16),
+    ];
     const bridge = new cloud.LocalOfflineCloudBridge();
-    expect(cloud.validateRedactedPushPayload(input)).toEqual({ ok: true, data: input });
-    expect(bridge.prepareRedactedPush(input)).toMatchObject({
-      ok: true, data: { targetDeviceId: syntheticCredential },
-    });
+    for (const syntheticCredential of syntheticCredentials) {
+      const input = { ...redactedPush, targetDeviceId: syntheticCredential };
+      expect(cloud.DeviceIdSchema.safeParse(syntheticCredential).success).toBe(true);
+      expectRejected(cloud.validateRedactedPushPayload(input), 'PUSH_ALLOWLIST_VIOLATION', syntheticCredential);
+      expectRejected(bridge.prepareRedactedPush(input), 'PUSH_ALLOWLIST_VIOLATION', syntheticCredential);
+    }
   });
 
   it('exercises every local bridge slot under a zero-network probe and fails closed without a trust root', () => {
