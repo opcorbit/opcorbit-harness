@@ -4,7 +4,7 @@ import { randomUUID, timingSafeEqual } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { Duplex, type Readable, type Writable } from 'node:stream';
+import type { Readable, Writable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { promisify, types } from 'node:util';
 import { z } from 'zod';
@@ -20,13 +20,16 @@ import {
 import { encodeNdjsonFrame, MAX_IPC_FRAME_BYTES } from '../ipc-host';
 import type { RunInOsSandboxOptions } from '../sandbox-runner';
 import { SandboxUnsupportedError } from '../sandbox-profiles';
-import { linuxDelegation, linuxLandlockPreamble, type SupportedLinuxArch } from './linux-seccomp-runner';
+import {
+  linuxDelegation, linuxLandlockPreamble, waitForLinuxCgroupReady, type SupportedLinuxArch,
+} from './linux-seccomp-runner';
 
 const denied = [
   'fork', 'vfork', 'execve', 'execveat', 'socket', 'connect', 'bind', 'listen', 'accept', 'accept4',
   'sendto', 'recvfrom', 'sendmsg', 'recvmsg', 'sendmmsg', 'recvmmsg', 'socketpair', 'ptrace',
   'process_vm_readv', 'process_vm_writev', 'io_uring_setup', 'io_uring_enter', 'io_uring_register',
-  'pidfd_getfd', 'unshare', 'setns', 'kill', 'tkill', 'tgkill', 'pidfd_send_signal', 'bpf',
+  'pidfd_getfd', 'unshare', 'setns', 'bpf',
+  'kill', 'tkill', 'tgkill', 'pidfd_send_signal', 'rt_sigqueueinfo', 'rt_tgsigqueueinfo',
 ];
 
 function buildLinuxControlledTool(arch: SupportedLinuxArch) {
@@ -237,6 +240,8 @@ int main(int argc, char **argv) {
 `;
 }
 
+const maxRawArgsLength = 8192;
+const maxOutputDigests = 64;
 const codec = String.raw`#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -249,6 +254,8 @@ const codec = String.raw`#include <stdint.h>
 #define COUNT(a) (sizeof(a) / sizeof((a)[0]))
 #define MAX_SAFE 9007199254740991LL
 #define MAX_INPUT 131072
+// Even the densest rawArgs array needs two characters per member including separators.
+#define MAX_MEMBERS (${maxRawArgsLength} / 2)
 
 // FIPS 180-4, sections 4.2.2, 5 and 6.2. All words and length fields are big endian.
 typedef struct {
@@ -410,7 +417,7 @@ static Node *parse(int depth) {
     if (cursor < end && *cursor != close) {
       do {
         if (v->count++) REQUIRE(take() == ',');
-        REQUIRE(v->count <= 64);
+        REQUIRE(v->count <= MAX_MEMBERS);
         if (c == '{') {
           REQUIRE(cursor < end && *cursor == '"');
           Node *key = parse(depth);
@@ -538,7 +545,7 @@ static Result compute(Node *p, Node *snapshot, long long version) {
         keys(row,"evidenceVersion outputDigests receiptId");
         integer(field(row,"evidenceVersion"),1,version);
         Node *hashes = field(row,"outputDigests"), *receipt = id(field(row,"receiptId"));
-        REQUIRE(*hashes->p == '[' && hashes->count >= 1);
+        REQUIRE(*hashes->p == '[' && hashes->count >= 1 && hashes->count <= ${maxOutputDigests});
         EACH(hash, hashes) hex(hash);
         Node *prior = rows+1;
         while (prior < row && !same(field(prior,"receiptId"),receipt)) prior = prior->next;
@@ -695,23 +702,10 @@ function verifyLeaf(leaf: Leaf, pid: number, readFile = read) {
   assert(readFile(path.join(leaf.dir, 'pids.max')) === '32', 'Wrong pids.max');
 }
 
-async function admit(child: ChildProcess, leaf: Leaf, guard: () => void, created: () => void) {
-  const gate = child.stdio.at(6);
-  assert(gate instanceof Duplex && child.pid);
-  const ready = await new Promise<Buffer>((resolve, reject) => {
-    gate.once('data', resolve);
-    gate.once('close', () => reject(unsupported('Missing cgroup ready byte')));
-    gate.once('error', reject);
-  });
-  assert(ready.equals(Buffer.from('R')));
-  guard();
-  fs.mkdirSync(leaf.dir);
-  created();
-  const limits = { 'memory.max': 128 * 1024 * 1024, 'pids.max': 32, 'cgroup.procs': child.pid };
+function configureLeaf(leaf: Leaf, pid: number) {
+  const limits = { 'memory.max': 128 * 1024 * 1024, 'pids.max': 32, 'cgroup.procs': pid };
   for (const [name, n] of Object.entries(limits)) fs.writeFileSync(path.join(leaf.dir, name), String(n));
-  verifyLeaf(leaf, child.pid);
-  guard();
-  gate.end('G');
+  verifyLeaf(leaf, pid);
 }
 
 const execute = promisify(execFile);
@@ -786,8 +780,16 @@ async function prepareLinuxLaunch(
   return {
     profile, digest, binary, sentinel, env, abi,
     args: [String(process.pid), String(abi), group, sentinel, digest, leaf ? 'grouped' : 'unprivileged'],
-    attach: leaf ? (child: ChildProcess, guard: () => void) =>
-      admit(child, leaf, guard, () => { created = true; }) : undefined,
+    attach: leaf ? async (child: ChildProcess, guard: () => void) => {
+      assert(child.pid);
+      const gate = await waitForLinuxCgroupReady(child, deadline, abortSignal);
+      guard();
+      fs.mkdirSync(leaf.dir);
+      created = true;
+      configureLeaf(leaf, child.pid);
+      guard();
+      gate.end('G');
+    } : undefined,
     cleanup() {
       if (leaf && created) {
         fs.rmdirSync(leaf.dir);
@@ -819,7 +821,9 @@ const operations = {
   },
   opportunity_evidence_read: {
     args: opportunity,
-    row: z.strictObject({ receiptId: id, evidenceVersion: z.int().positive(), outputDigests: z.array(Sha256HexSchema).min(1).max(64) }),
+    row: z.strictObject({
+      receiptId: id, evidenceVersion: z.int().positive(), outputDigests: z.array(Sha256HexSchema).min(1).max(maxOutputDigests),
+    }),
     result: z.strictObject({ count: z.int().min(0).max(32), truncated: z.boolean() }),
   },
   fetch_quote: {
@@ -877,7 +881,7 @@ function authorize(options: RunInOsSandboxOptions, timeoutMs: number) {
   const op = input.op;
   const spec = operations[op];
   const task = z.strictObject({
-    kind: z.literal('controlled_tool'), op: z.literal(op), args: spec.args, rawArgs: z.string().max(8192),
+    kind: z.literal('controlled_tool'), op: z.literal(op), args: spec.args, rawArgs: z.string().max(maxRawArgsLength),
     step: z.int().min(0).max(15), index: z.int().min(0).max(63), ticketId: id, callId: id, operationId: id,
     canonicalArgsSha256: Sha256HexSchema,
     snapshot: z.strictObject({

@@ -1,7 +1,7 @@
-import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
+import { ChildProcess, spawn, spawnSync } from 'node:child_process';
 import { randomBytes, randomInt } from 'node:crypto';
 import { channel } from 'node:diagnostics_channel';
-import { once } from 'node:events';
+import { getEventListeners, once } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -15,7 +15,7 @@ import {
   setControlHealthSync, writeHeartbeatSync, CONTROL_HEALTH_OK,
 } from '@/control-plane/epoch-memory';
 import { linuxControlledTool } from '@/worker/os-runners/linux-controlled-tool';
-import { linuxDelegation } from '@/worker/os-runners/linux-seccomp-runner';
+import { linuxDelegation, waitForLinuxCgroupReady } from '@/worker/os-runners/linux-seccomp-runner';
 import { buildLinuxSandboxSpec } from '@/worker/sandbox-profiles';
 import { runInOsSandbox, type RunInOsSandboxOptions, type SandboxControlHandle } from '@/worker/sandbox-runner';
 
@@ -93,6 +93,11 @@ function request(
 }
 
 const quote = () => request('quote_line_total', line);
+
+function wideLookup() {
+  const extras = Object.fromEntries(Array.from({ length: 65 }, (_, i) => ['extra_' + i, i]));
+  return request('lookup', { id: 'x', ...extras }, [{ id: 'x', value: 'found' }], { id: 'x', limit: 10 });
+}
 
 const linux = process.platform === 'linux';
 const arch = process.arch === 'arm64' ? 'aarch64' : 'x86_64';
@@ -231,6 +236,7 @@ it.runIf(linux)('OM-01/O01 measures the native host and the running controlled t
   expect(actualPolicy).toMatch(/^[a-f0-9]{64}$/);
   const profile = result.sandboxProfile;
   expect(profile.mechanism).toBe(grouped ? 'seccomp_bpf' : 'landlock_seccomp_bpf');
+  expect(profile).toMatchObject({ deniedSyscalls: expect.arrayContaining(denied) });
   if (profile.mechanism === 'landlock_seccomp_bpf') {
     expect(profile.landlockAbi).toBe(abi);
     expect(profile.cgroupV2Enabled).toBe(false);
@@ -335,6 +341,34 @@ describe.runIf(linux || process.platform === 'darwin')('I06 cross-implementation
     expect(result.status).toBe(valid ? 0 : 1);
   });
 
+  it.each([4096, 4097])('bounds generic JSON arrays at 4096 members (%i)', count => {
+    const input = JSON.stringify(Array(count).fill(0));
+    expect(spawnSync(binary, ['parse'], { input }).status).toBe(count === 4096 ? 0 : 1);
+  });
+
+  it('authorizes lookup with 65 extra raw properties on the Linux host', () => {
+    const r = wideLookup();
+    expect(Object.keys(JSON.parse(r.task.rawArgs))).toHaveLength(66);
+    linuxControlledTool.authorize(r.options, 10_000).check();
+  });
+
+  it('keeps the 64-digest evidence limit independent of generic JSON containers', async () => {
+    const r = request('opportunity_evidence_read', opportunity, receipts(1, 64));
+    let wire = Buffer.alloc(0);
+    await execute(r, child => intercept(child.stdin!, bytes => {
+      wire = Buffer.from(bytes);
+      return bytes;
+    }));
+    const [start, invoke, task] = decode(wire);
+    const policy = task.payload.sandboxProfileDigest;
+    expect(spawnSync(binary, [policy], { input: wire }).status).toBe(0);
+    task.payload.snapshot.rows = receipts(1, 65);
+    task.payload.snapshotDigest = digest(task.payload.snapshot);
+    start.inputDigest = digest(task.payload);
+    const input = encode([start, invoke, task]);
+    expect(spawnSync(binary, [policy], { input }).status).toBe(1);
+  });
+
   const sku = { sku: 'A' };
   const values = Array.from({ length: 32 }, (_, i) => ({ id: 'x', value: '值'.repeat(125) + i }));
   it.each([
@@ -349,6 +383,8 @@ describe.runIf(linux || process.platform === 'darwin')('I06 cross-implementation
     [() => request('lookup', { id: '𠮷', extra: 'ignored' }, [{ id: '𠮷', value: '甲"\\\n𠮷' }],
       { id: '𠮷', limit: 10 }, { n1x: true }), { values: ['甲"\\\n𠮷'], truncated: false }],
     [() => request('lookup', { id: 'x', limit: 32 }, values), { truncated: true, values: expect.any(Array) }],
+    [wideLookup, { values: ['found'], truncated: false }],
+    [() => request('lookup', { id: 'x', extra: Array(4080).fill(0) }, [], { id: 'x', limit: 10 }), { missing: true }],
   ] as const)('O01 returns exactly the same canonical receipt bytes %#', async (make, expected) => {
     const r = make();
     let wire = Buffer.alloc(0);
@@ -466,6 +502,7 @@ const denied = [
   'execve', 'execveat', 'io_uring_setup', 'io_uring_enter', 'io_uring_register', 'socket', 'socketpair', 'connect',
   'bind', 'listen', 'accept', 'accept4', 'sendto', 'recvfrom', 'sendmsg', 'recvmsg', 'sendmmsg', 'recvmmsg',
   'ptrace', 'process_vm_readv', 'process_vm_writev',
+  'rt_sigqueueinfo', 'rt_tgsigqueueinfo',
 ];
 
 it.each(['x86_64', 'aarch64'] as const)('O04 checks every %s filter branch, including the inherited IPC path', cpu => {
@@ -770,6 +807,71 @@ describe.runIf(linux)('O04 native fail-closed checks', () => {
     const r = request('lookup', { id: 'a', extra }, [], { id: 'a', limit: 10 });
     if (depth === 16) expect((await execute(r)).taskOutput).toEqual({ missing: true });
     else await expect(execute(r)).rejects.toThrow();
+  });
+});
+
+describe('O04 fd6 admission', () => {
+  // Drive stream and process events independently, including events before listener registration.
+  function admission() {
+    const gate = new PassThrough({ autoDestroy: false });
+    const child = Object.assign(new ChildProcess(), { stdio: [...Array(6), gate] });
+    const controller = new AbortController();
+    const wait = (ms = 10_000) => waitForLinuxCgroupReady(child, performance.now() + ms, controller.signal);
+    function checkCleanup() {
+      for (const event of ['data', 'end', 'close', 'error']) expect(gate.listenerCount(event)).toBe(0);
+      expect(child.listenerCount('exit')).toBe(0);
+      expect(getEventListeners(controller.signal, 'abort')).toHaveLength(0);
+      gate.destroy();
+    }
+    return { child, gate, controller, wait, checkCleanup };
+  }
+
+  it.each(['destroyed', 'ended', 'exited', 'signalled'])('rejects a previously %s peer immediately', async state => {
+    const { child, gate, wait, checkCleanup } = admission();
+    if (state === 'destroyed') {
+      const closed = once(gate, 'close');
+      gate.destroy();
+      await closed;
+    } else if (state === 'ended') {
+      const ended = once(gate, 'end');
+      gate.resume();
+      gate.end();
+      await ended;
+      expect(gate.destroyed).toBe(false);
+    } else if (state === 'exited') Object.assign(child, { exitCode: 0 });
+    else Object.assign(child, { signalCode: 'SIGKILL' });
+    await expect(wait()).rejects.toThrow(/Missing cgroup ready byte/);
+    checkCleanup();
+  }, 1000);
+
+  const failures: [string, (a: ReturnType<typeof admission>) => void, RegExp][] = [
+    ['exit', ({ child }) => child.emit('exit', 1, null), /Missing cgroup ready byte/],
+    ['EOF', ({ gate }) => gate.end(), /Missing cgroup ready byte/],
+    ['close', ({ gate }) => gate.destroy(), /Missing cgroup ready byte/],
+    ['error', ({ gate }) => gate.destroy(new Error('gate error')), /gate error/],
+    ['abort', ({ controller }) => controller.abort(new Error('admission aborted')), /admission aborted/],
+    ['bad byte', ({ gate }) => gate.write('X'), /Invalid cgroup ready byte/],
+  ];
+  it.each(failures)('rejects and detaches every temporary listener on %s', async (_, trigger, reason) => {
+    const a = admission();
+    const ready = a.wait();
+    trigger(a);
+    await expect(ready).rejects.toThrow(reason);
+    a.checkCleanup();
+  }, 1000);
+
+  it.each([0, 20])('bounds a silent gate by the remaining deadline (%i ms)', async ms => {
+    const { wait, checkCleanup } = admission();
+    await expect(wait(ms)).rejects.toThrow(/timeout/);
+    checkCleanup();
+  }, 1000);
+
+  it('detaches temporary listeners before handing the ready gate back for admission', async () => {
+    const { gate, wait, checkCleanup } = admission();
+    const ready = wait();
+    gate.write('R');
+    await expect(ready).resolves.toBe(gate);
+    checkCleanup();
   });
 });
 

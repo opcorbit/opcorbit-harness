@@ -1,6 +1,7 @@
-import { spawnSync } from 'node:child_process';
+import { spawnSync, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import { Duplex } from 'node:stream';
 import { z } from 'zod';
 import {
   OsSandboxProfileSchema,
@@ -83,6 +84,44 @@ export function linuxDelegation(uid: number, cgroups: string, mounts: string,
   }
   if (required) throw unsupported('No usable cgroup v2 delegation with memory and pids');
   return null;
+}
+
+export async function waitForLinuxCgroupReady(child: ChildProcess, deadline: number, signal?: AbortSignal) {
+  const gate = child.stdio.at(6);
+  if (!(gate instanceof Duplex)) throw unsupported('Missing cgroup gate');
+  const missing = () => unsupported('Missing cgroup ready byte');
+  const timeout = () => new Error('Controlled tool timeout');
+  const check = () => {
+    signal?.throwIfAborted();
+    if (gate.destroyed || gate.readableEnded || child.exitCode !== null || child.signalCode !== null) throw missing();
+    if (performance.now() >= deadline) throw timeout();
+  };
+
+  check();
+  const { promise, resolve, reject } = Promise.withResolvers<Buffer>();
+  const onExit = () => reject(missing());
+  const onAbort = () => reject(signal?.reason);
+  const timer = setTimeout(() => reject(timeout()), deadline - performance.now());
+  try {
+    child.once('exit', onExit);
+    gate.once('end', onExit);
+    gate.once('close', onExit);
+    gate.once('error', reject);
+    signal?.addEventListener('abort', onAbort, { once: true });
+    gate.once('data', resolve);
+    const ready = await promise;
+    check();
+    if (!ready.equals(Buffer.from('R'))) throw unsupported('Invalid cgroup ready byte');
+    return gate;
+  } finally {
+    clearTimeout(timer);
+    child.off('exit', onExit);
+    gate.off('end', onExit);
+    gate.off('close', onExit);
+    gate.off('error', reject);
+    gate.off('data', resolve);
+    signal?.removeEventListener('abort', onAbort);
+  }
 }
 
 const DenyProbeSchema = z.object({
