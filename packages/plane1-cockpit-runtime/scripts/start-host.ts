@@ -658,6 +658,7 @@ async function startLegacyHost(): Promise<void> {
     port,
     dataDir,
     enableWb30: process.env.OPCORBIT_UNIFIED_WORKSPACE === '1',
+    wb30EnableLiveByos: process.env.OPCORBIT_WB30_ENABLE_LIVE_BYOS === '1',
     sessionToken: process.env.PLANE1_SESSION_TOKEN || undefined,
     humanConfirmToken: process.env.PLANE1_HUMAN_CONFIRM_TOKEN || undefined,
     humanConfirmHmacSecret:

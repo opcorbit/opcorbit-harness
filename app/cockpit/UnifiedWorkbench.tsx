@@ -337,8 +337,32 @@ function Avatar({ id }: { id: string }) {
     </span>
   );
 }
-const resolveModelDtoChannel = (dto: Pick<ModelConfigResult, 'connectionId' | 'executionChannel'>) =>
+const resolveModelDtoChannel = (dto: ModelConfigResult) =>
   dto.connectionId === 'conn-offline-stub' || dto.executionChannel == null ? 'offline-stub' : dto.executionChannel;
+const version = (s?: string | null) => Number(s?.match(/^(?:run-)?rev-(\d+)$/)?.[1]);
+const terminal = (run?: GetRunResult) => !!run && ['completed', 'failed', 'stopped', 'stop_failed'].includes(run.state);
+const projectOf = (space?: Wb30Space) => space?.kind === 'project' ? space.projectId : undefined;
+
+function rejection({ status, code, error }: Extract<Wb30ClientResponse<unknown>, { ok: false }>) {
+  const d = error.details;
+  const machine = [d?.upstreamCode, code].find((value): value is string =>
+    typeof value === 'string' && /^[A-Z][A-Z0-9_]{1,63}$/.test(value));
+  const id = machine ?? 'HTTP_ERROR';
+  const reason = status === 429 ? (d?.decision as { humanReason?: unknown })?.humanReason
+    : status === 503 ? d?.explicitDowngradeNotice : undefined;
+  const safe = typeof reason === 'string' && reason.length <= 240 &&
+    !/[{}\x00-\x1f]|token|secret|password|Bearer|sk-|p1tok_|密钥|凭据|[\w-]{24}/i.test(reason)
+    ? reason.replaceAll(id, '').trim() : '';
+  const fallback = status === 403 ? '权限不足' : status === 409 ? '版本冲突，请重新读取'
+    : d?.reason === 'serial_3p_bucket_busy' ? '3p 正忙，请稍后重试'
+    : status === 429 ? '配额受限，请稍后重试' : '当前连接或模型不可用，请检查配置';
+  return ['发送失败', 'HTTP ' + status, id, safe || fallback].join(' · ');
+}
+const liveBuckets = new Map([
+  ['conn-byos-agy/gemini-4-neon', 'agy/gemini'],
+  ['conn-byos-agy/claude-opus-5-5', 'agy/3p'],
+  ['conn-byos-grok/grok-4.7', 'grok/grok'],
+]);
 const maxVer = (a?: number, b?: number) => (a !== undefined && b !== undefined ? Math.max(a, b) : (a ?? b));
 function isNetworkFailureError(err: unknown): boolean {
   if (!err || typeof err !== 'object') return false;
@@ -520,10 +544,15 @@ export function UnifiedWorkbench({
   }>();
   const [resultSaveErrorAlert, setResultSaveErrorAlert] = useState('');
   const [stagedContextRevisions, setStagedContextRevisions] = useState<Record<string, string>>({});
-  const [latestRunIdByConv, setLatestRunIdByConv] = useState<Record<string, string>>({});
-  const [latestChannelByConv, setLatestChannelByConv] = useState<
-    Record<string, { channel: ChatExecutionChannelInfo['actualChannel']; modelVersion?: string }>
-  >({});
+  type Accepted = Extract<Awaited<ReturnType<typeof adapter.wb30.createTurn>>, { ok: true }>['data'] & {
+    space: Wb30Space;
+    botId: string;
+  };
+  const [accepted, setAccepted] = useState<Record<string, Accepted>>({});
+  const reads = useRef(new Map<string, number>());
+  const settled = useRef(new Set<string>());
+  const minRevision = useRef(new Map<string, string>());
+  const [partial, setPartial] = useState<{ key: string; text: string }>();
   const [gate] = useState(() =>
     createChatSubmissionGate({
       onClearCommittedDraft: ({ destination: dest, draftRevision }) => {
@@ -647,14 +676,8 @@ export function UnifiedWorkbench({
   const recipient = bots.find((b) => b.id === target);
   const wb30Recipient = wb30BotFor(target);
   const activeWb30Conversation = threadId ? wb30Conversations[threadId] : undefined;
-  const wb30ThreadSummaries: Array<Thread & { space?: Wb30Space }> = Object.values(wb30Conversations).map(
-    (conv) => ({
-      conversationId: conv.conversationId,
-      botId: conv.botId,
-      title: conv.title,
-      updatedAt: conv.updatedAt,
-      space: conv.space,
-    }),
+  const wb30ThreadSummaries = Object.values(wb30Conversations).map(
+    ({ conversationId, botId, title, updatedAt, space }) => ({ conversationId, botId, title, updatedAt, space }),
   );
   const mergedThreadMap = new Map<string, Thread & { space?: Wb30Space }>();
   for (const item of index?.threads ?? []) {
@@ -672,6 +695,7 @@ export function UnifiedWorkbench({
   );
   const activeSpace: Wb30Space =
     activeWb30Conversation?.space ??
+    (threadId ? accepted[threadId]?.space : undefined) ??
     targetThread?.space ??
     (threadId && index?.projectId
       ? { kind: 'project', projectId: index.projectId }
@@ -728,7 +752,7 @@ export function UnifiedWorkbench({
     setWorkspaceRead(undefined); setThreadRead(undefined); setFailed(false); setThreadFailed(false);
     setWb30Home(undefined); setWb30HomeError(false); setWb30Directory(undefined); setWb30Conversations({});
     setWb30DecisionSources({}); setWb30Runs({}); setWb30Evidence({}); setWb30Plans({});
-    setWb30ContextKnowledge({}); setLatestRunIdByConv({}); setLatestChannelByConv({});
+    setWb30ContextKnowledge({}); setAccepted({}); setPartial(undefined);
     setWb30BotModels({}); setWb30BotOverviews({}); setWb30BotRoles({}); setWb30BotAccess({});
     setWb30BotAccessAudits({}); setWb30BotUsages({}); setWb30BotKnowledge({}); setWb30BotKnowledgeAudits({});
     setRetainedPlanDraftsByConv({}); setResultSave(undefined); setSavedResultsByKey({});
@@ -758,9 +782,18 @@ export function UnifiedWorkbench({
     latestPlanRevisionRef.current = {}; agenda.edit(undefined);
   }, [adapter, adapterEpoch]);
   useEffect(() => { if (runtimeWriteLocked) { agenda.edit(undefined); setCreateRequest(null); } }, [runtimeWriteLocked]);
-  const activeChannelMeta = threadId ? latestChannelByConv[threadId] : undefined;
+  const latestRunIdByConv: Record<string, string> = {};
+  for (const data of Object.values(accepted)) latestRunIdByConv[data.conversationId] = data.runId;
+  for (const conv of Object.values(wb30Conversations)) {
+    const latest = conv.messages.findLast(m => m.role === 'user' && m.runId)?.runId;
+    if (latest && !(version(conv.revision) < version(accepted[conv.conversationId]?.receipt.revision))) {
+      latestRunIdByConv[conv.conversationId] = latest;
+    }
+  }
   const latestThreadRunId = threadId ? latestRunIdByConv[threadId] : undefined;
   const latestThreadRun = latestThreadRunId ? wb30Runs[latestThreadRunId] : undefined;
+  const receipt = threadId ? accepted[threadId] : undefined;
+  const activeChannelMeta = latestThreadRun ?? (receipt?.runId === latestThreadRunId ? receipt : undefined);
   const targetBotModelRead = target ? wb30BotModels[target] : undefined;
   const targetBotModelChannel =
     targetBotModelRead?.status === 'ready' ? resolveModelDtoChannel(targetBotModelRead.value) : undefined;
@@ -768,16 +801,15 @@ export function UnifiedWorkbench({
     state.ip01 && (!state.ip01.channels?.length || state.ip01.channels.every((ch) => ch === 'offline-stub')),
   );
   const actualExecutionChannel =
-    activeChannelMeta?.channel ??
-    latestThreadRun?.actualExecutionChannel ??
+    activeChannelMeta?.actualExecutionChannel ??
     targetBotModelChannel ??
     (ip01OfflineOnly ? 'offline-stub' : state.executionMode);
   const isOfflineStubChannel = actualExecutionChannel === 'offline-stub';
   const executionChannel: ChatExecutionChannelInfo = {
-    configuredModelId: state.engineSelection.model,
+    configuredModelId: activeChannelMeta?.configuredModelId ?? state.engineSelection.model,
     actualChannel: actualExecutionChannel,
     actualModelVersion:
-      activeChannelMeta?.modelVersion ?? latestThreadRun?.actualModelVersion ?? (isOfflineStubChannel ? 'offline-stub-v1' : undefined),
+      activeChannelMeta?.actualModelVersion ?? (isOfflineStubChannel ? 'offline-stub-v1' : undefined),
   };
   useEffect(() => {
     if (!isDesktop || runtimeWriteLocked || state.ip01 || !index || !target || wb30BotModels[target]) return;
@@ -795,9 +827,24 @@ export function UnifiedWorkbench({
     });
     return () => { live = false; if (!settled && prefetchedModelsRef.current.adapter === reqAdapter) prefetchedModelsRef.current.keys.delete(key); };
   }, [adapter, isDesktop, runtimeWriteLocked, state.ip01, index, target, revision, wb30BotModels]);
-  const trackedRunIds = Array.from(new Set([
-    latestThreadRunId,
-    ...(isDesktop ? [state.activeRunId ?? undefined, ...Object.values(latestRunIdByConv)] : []),
+  function mergeRuns(updates: ReadonlyArray<readonly [string, GetRunResult]>) {
+    setWb30Runs(prev => {
+      const next = { ...prev };
+      let changed = false;
+      for (const [id, run] of updates) {
+        const old = next[id];
+        if (id !== run.runId || (terminal(old) && !terminal(run)) || version(old?.revision) > version(run.revision)
+          || JSON.stringify(old) === JSON.stringify(run)) continue;
+        next[id] = run;
+        changed = true;
+      }
+      return changed ? next : prev;
+    });
+  }
+  const users = activeWb30Conversation?.messages.filter(m => m.role === 'user').map(m => m.runId) ?? [];
+  const answered = new Set(activeWb30Conversation?.messages.filter(m => m.role === 'assistant').map(m => m.runId));
+  const trackedRunIds = Array.from(new Set([latestThreadRunId,
+    ...(isDesktop ? [state.activeRunId, ...Object.values(latestRunIdByConv), ...users.filter(id => !answered.has(id))] : []),
   ].filter((id): id is string => Boolean(id?.trim())))).sort();
   const trackedRunIdsSig = trackedRunIds.join('|');
   useEffect(() => {
@@ -825,7 +872,7 @@ export function UnifiedWorkbench({
         if (data) { updates.push([runId, data]); appliedIds.add(runId); }
         else failedIds.push(runId);
       }
-      if (updates.length > 0) setWb30Runs((prev) => ({ ...prev, ...Object.fromEntries(updates) }));
+      if (updates.length) mergeRuns(updates);
       if (failedIds.length > 0 || updates.length > 0) {
         setFailedRunSync((prev) => {
           const next = new Set(prev);
@@ -843,7 +890,7 @@ export function UnifiedWorkbench({
     };
   }, [adapter, trackedRunIdsSig, revision, runtimeWriteLocked]);
   const activeRunIdsToPoll = isDesktop && !runtimeWriteLocked
-    ? Object.values(wb30Runs).filter((r) => r.state === 'queued' || r.state === 'running' || r.state === 'waiting_input' || r.state === 'stopping').map((r) => r.runId).sort()
+    ? Object.values(wb30Runs).filter(run => !terminal(run)).map(r => r.runId).sort()
     : [];
   const activeRunPollSig = activeRunIdsToPoll.join('|');
   useEffect(() => {
@@ -858,19 +905,7 @@ export function UnifiedWorkbench({
         return res?.ok ? ([runId, res.data] as const) : null;
       })).then((results) => {
         if (!live || !isCurrentEpoch(reqAdapter, reqEpoch)) return;
-        const updates = results.filter((e) => e !== null);
-        if (updates.length === 0) return;
-        setWb30Runs((prev) => {
-          let changed = false;
-          const next = { ...prev };
-          for (const [runId, data] of updates) {
-            const cur = prev[runId];
-            if (!cur || cur.state !== data.state || cur.revision !== data.revision || cur.endedAt !== data.endedAt || JSON.stringify(cur.steps) !== JSON.stringify(data.steps)) {
-              next[runId] = data; changed = true;
-            }
-          }
-          return changed ? next : prev;
-        });
+        mergeRuns(results.filter(e => e !== null));
       }).finally(() => { inFlight = false; });
     }, 4000);
     return () => { live = false; window.clearInterval(timer); };
@@ -1297,6 +1332,7 @@ export function UnifiedWorkbench({
     thread: threads.find((t) => t.botId === w.botId && t.conversationId === w.conversationId),
     note: '第 ' + w.revision + ' 版 · 查看原话与最新进展',
   }));
+  const projectThreads = threads.filter(t => !t.space || (t.space.kind === 'project' && projectOf(t.space) === index?.projectId));
   const chats: Entry[] = threads.map((t) => ({
     key: 'thread:' + t.conversationId,
     title: t.title,
@@ -1305,13 +1341,8 @@ export function UnifiedWorkbench({
     date: t.updatedAt,
     thread: t,
   }));
-  const projectChats: Entry[] = chats.filter((entry) => {
-    const convSpace =
-      entry.thread && 'space' in entry.thread
-        ? (entry.thread as Thread & { space?: Wb30Space }).space
-        : undefined;
-    return !convSpace || (convSpace.kind === 'project' && convSpace.projectId === index?.projectId);
-  });
+  const inProject = new Set(projectThreads.map(t => t.conversationId));
+  const projectChats = chats.filter(e => e.thread && inProject.has(e.thread.conversationId));
   const results: Entry[] = reports.map((report) => ({
     key: 'report:' + report.reportId + ':' + report.version,
     title: report.reportId,
@@ -1323,13 +1354,13 @@ export function UnifiedWorkbench({
   const all = [...recent, ...chats, ...results];
   const projectAll = [...recent, ...projectChats, ...results];
   const found = [
-    ...(page === 'projects' && !panel ? projectAll : all).filter((e) =>
+    ...projectAll.filter((e) =>
       [e.title, e.note, name(e.botId), role(e.botId), bots.find((bot) => bot.id === e.botId)?.name]
         .join(' ').toLowerCase().includes(query)),
     ...matches,
   ];
   const authorizedFilters = searchBotIds.filter((id) => bots.some((bot) => bot.id === id));
-  const searchResults = (query ? found : searchType === 'all' ? chats : all).filter((entry) =>
+  const searchResults = (query ? found : searchType === 'all' ? projectChats : projectAll).filter((entry) =>
     (searchType === 'all' || entrySearchType(entry) === searchType) &&
     (!authorizedFilters.length || authorizedFilters.includes(entry.botId)),
   );
@@ -1875,10 +1906,14 @@ export function UnifiedWorkbench({
       : composerBlockedReason || (readOnly ? '当前工作区为只读。' : recipient && !isAvailableBot(recipient, wb30Recipient)
         ? '当前 Bot 不可发起工作。' : '请先选择可用的 Bot 与项目。'),
   };
-  const projection = useRef({ index, scope, adapter, readOnly, writeLocked });
-  useLayoutEffect(() => {
-    projection.current = { index, scope, adapter, readOnly, writeLocked };
-  }, [index, scope, adapter, readOnly, writeLocked]);
+  const model = targetBotModelRead?.status === 'ready' ? targetBotModelRead.value : undefined;
+  const viewKey = JSON.stringify([page, target, inputKey, activeSpaceKey, accessBinding, profileBotId, profileTab]);
+  const checkKey = JSON.stringify([viewKey, readyToSend, inputs[inputKey]?.revision, model?.modelRevision, model?.connectionStatus,
+    currentPolicyEpoch, activeWb30Conversation?.revision, stagedContextRevisions[threadId ?? inputKey]]);
+  const projection = useRef({ index, scope, adapter, readOnly, writeLocked, viewKey, checkKey });
+  const preflight = useRef<AbortController | null>(null);
+  useLayoutEffect(() => { projection.current = { index, scope, adapter, readOnly, writeLocked, viewKey, checkKey }; });
+  useLayoutEffect(() => () => preflight.current?.abort(), [adapter, checkKey]);
 
   function address(values: Record<string, string | undefined>) {
     if (disableUrlSync) return;
@@ -1936,7 +1971,8 @@ export function UnifiedWorkbench({
     else startNew(id, true, initialSpace);
   }
 
-  function chat(id: string, thread?: Thread & { space?: Wb30Space }, updateUrl = true, messageId?: string) {
+  function chat(id: string, thread?: Thread & { space?: Wb30Space }, updateUrl = true, messageId?: string,
+    verified?: Wb30ThreadConversationResult) {
     if (!thread) {
       startNew(id, updateUrl);
       return;
@@ -1948,7 +1984,7 @@ export function UnifiedWorkbench({
         (t.botId === canonicalBotId || resolveCanonicalBotId(t.botId) === canonicalBotId),
     );
     if (!bots.some((b) => b.id === canonicalBotId) && !wb30BotMap.has(canonicalBotId)) return;
-    if (!knownThread && !wb30Conversations[thread.conversationId]) return;
+    if (!knownThread && !wb30Conversations[thread.conversationId] && thread !== verified) return;
     const convSpace = wb30Conversations[thread.conversationId]?.space ?? knownThread?.space ?? thread.space;
     choose(canonicalBotId);
     setThreadId(thread.conversationId);
@@ -2060,15 +2096,91 @@ export function UnifiedWorkbench({
 
   const loadedThread = currentProject && targetThread && threadRead?.key === inputKey &&
     threadRead.adapter === adapter && threadRead.binding === accessBinding && matchesThread(threadRead.data.sourceScope, currentProject, targetThread) ? threadRead.data : undefined;
-  const wb30MappedMessages: readonly Message[] = activeWb30Conversation
-    ? activeWb30Conversation.messages.map((m) => ({
-        id: m.ref.messageId,
-        role: m.role,
-        senderName: m.role === 'user' ? profile.displayName : name(activeWb30Conversation.botId),
-        timestamp: m.createdAt,
-        content: m.text,
-      }))
-    : [];
+  async function readConversation(id: string, botId: string, space?: Wb30Space, valid = () => true,
+    entry?: BotUsageResult['entries'][number]) {
+    const generation = reads.current;
+    const seq = (generation.get(id) ?? 0) + 1;
+    generation.set(id, seq);
+    const get = (scoped: boolean) => runWb30(adapter, adapterEpoch, () => adapter.wb30.getConversation(id,
+      scoped ? { botId, spaceKind: space?.kind, projectId: projectOf(space) } : undefined));
+    let res = await get(true);
+    if (!space && res && !res.ok && [403, 404].includes(res.status) && valid() && !adapter.getState().lastRevocationReason) {
+      res = await get(false);
+    }
+    if (!res?.ok || !valid() || adapter.getState().lastRevocationReason || reads.current !== generation) return;
+    const conv = res.data;
+    if (conv.conversationId !== id) return;
+    if (space && (conv.botId !== botId || conv.space.kind !== space.kind || projectOf(space) !== projectOf(conv.space))) return;
+    if (entry && !conv.messages.some(m => m.requestId === entry.requestId && m.runId === entry.runId)) return;
+    const latest = reads.current.get(id) === seq;
+    const floor = minRevision.current.get(id);
+    if (floor && (version(conv.revision) < version(floor) || (!latest && !Number.isFinite(version(conv.revision))))) return;
+    setWb30Conversations(prev => {
+      const difference = version(conv.revision) - version(prev[id]?.revision);
+      return (Number.isNaN(difference) ? !latest : difference < 0) ? prev : { ...prev, [id]: conv };
+    });
+    return conv;
+  }
+
+  const ordinary = isDesktop && !state.ip01 && !state.lastRevocationReason;
+  const liveChat = ordinary && !writeLocked && page === 'chat' && !!activeWb30Conversation;
+  const streamId = liveChat && latestThreadRunId && activeChannelMeta?.actualExecutionChannel === 'byos_internal_self_use'
+    && !terminal(latestThreadRun) && !answered.has(latestThreadRunId) ? latestThreadRunId : undefined;
+  const streamKey = JSON.stringify([adapterEpoch, accessBinding, activeSpaceKey, target, threadId, streamId]);
+  useLayoutEffect(() => {
+    if (!streamId) return;
+    const controller = new AbortController(), { signal } = controller;
+    const current = () => !signal.aborted && !adapter.getState().lastRevocationReason && isCurrentEpoch(adapter, adapterEpoch);
+    void adapter.watchWb30Run(streamId, signal, text => {
+      if (current()) setPartial({ key: streamKey, text });
+    }).catch(() => {
+      if (current()) setNotice('运行流中断，正在核实状态。');
+    }).then(async () => {
+      if (!current()) return;
+      setPartial(undefined);
+      const res = await runWb30(adapter, adapterEpoch, () => adapter.wb30.getRun(streamId), signal);
+      if (!current()) return;
+      if (res?.ok) mergeRuns([[streamId, res.data]]);
+      else setNotice('运行状态待核实，请重新读取。');
+    });
+    return () => {
+      controller.abort();
+      setPartial(undefined);
+    };
+  }, [adapter, streamKey]);
+  const finished = [...users, latestThreadRunId].filter(id => id && terminal(wb30Runs[id]) &&
+    wb30Runs[id]?.actualExecutionChannel === 'byos_internal_self_use').join('|');
+  useEffect(() => {
+    if (!liveChat || !finished || !threadId) return;
+    const fresh = finished.split('|').filter(id => !settled.current.has(id));
+    if (!fresh.length) return;
+    fresh.forEach(id => settled.current.add(id));
+    void readUsage(target, activeSpace);
+    void readConversation(threadId, target, activeSpace).then(conv => {
+      if (!isCurrentEpoch(adapter, adapterEpoch) || projection.current.viewKey !== viewKey) return;
+      if (!conv) setNotice('回复待核实，请重新读取。');
+      else if (fresh.some(id => ['failed', 'stop_failed'].includes(wb30Runs[id]!.state))) setNotice('运行失败，请查看运行记录。');
+      else if (fresh.some(id => wb30Runs[id]?.state === 'stopped')) setNotice('运行已停止。');
+      else if (fresh.some(id => !conv.messages.some(m => m.role === 'assistant' && m.runId === id))) {
+        setNotice('尚未取得回复正文，请重新读取。');
+      }
+    });
+  }, [adapter, liveChat, threadId, finished]);
+
+  const seen = new Set<string>();
+  const wb30MappedMessages: Message[] = [];
+  for (const m of activeWb30Conversation?.messages ?? []) {
+    if (m.role === 'assistant' && m.runId) {
+      if (seen.has(m.runId)) continue;
+      seen.add(m.runId);
+    }
+    wb30MappedMessages.push({ id: m.ref.messageId, role: m.role, timestamp: m.createdAt,
+      senderName: m.role === 'user' ? profile.displayName : name(target), content: m.text });
+  }
+  if (streamId && partial?.key === streamKey && partial.text) {
+    wb30MappedMessages.push({ id: 'client_' + streamId, role: 'assistant', senderName: name(target),
+      content: partial.text, timestamp: latestThreadRun?.startedAt ?? activeWb30Conversation!.updatedAt, streaming: true });
+  }
   const liveThread = current && state.isTurnRunning && dispatchTarget.current === inputKey;
   const scopedMessages = activeWb30Conversation
     ? wb30MappedMessages
@@ -2077,48 +2189,23 @@ export function UnifiedWorkbench({
       : loadedThread?.messages ?? [];
   const sourceLinks = liveThread ? state.sourceLinksByMessageId : loadedThread?.sourceLinksByMessageId;
   useEffect(() => {
-    if (!threadId || (!targetThread && !wb30Conversations[threadId])) return;
+    if (!threadId || (!targetThread && !wb30Conversations[threadId] && !receipt)) return;
     let active = true;
     const reqAdapter = adapter, reqEpoch = adapterEpochRef.current;
     setThreadFailed(false);
     const convId = targetThread?.conversationId ?? threadId;
-    const knownConv = wb30Conversations[convId];
+    const knownConv = wb30Conversations[convId] ?? receipt;
     const hintBotId = knownConv?.botId ?? targetThread?.botId ?? target;
     void (async () => {
-      // Load by real conversation space (personal or project) without hardcoding spaceKind: 'project' (closes C2-A-07).
-      const queryHint = knownConv
-        ? {
-            spaceKind: knownConv.space.kind,
-            ...(knownConv.space.kind === 'project' ? { projectId: knownConv.space.projectId } : {}),
-            botId: knownConv.botId,
-          }
-        : hintBotId
-          ? { botId: hintBotId }
-          : undefined;
-      let wb30Res = await runWb30(reqAdapter, reqEpoch, () => reqAdapter.wb30.getConversation(convId, queryHint));
-      if (wb30Res && !wb30Res.ok && (wb30Res.status === 403 || wb30Res.status === 404) && queryHint) {
-        wb30Res = await runWb30(reqAdapter, reqEpoch, () => reqAdapter.wb30.getConversation(convId));
-      }
+      const conv = await readConversation(convId, hintBotId, knownConv?.space, () => active);
       if (!active || !isCurrentEpoch(reqAdapter, reqEpoch)) return;
-      if (wb30Res?.ok) {
-        const conv = wb30Res.data;
-        setWb30Conversations((prev) => ({
-          ...prev,
-          [conv.conversationId]: conv,
-        }));
+      if (conv) {
         if (conv.botId !== target && (wb30BotMap.has(conv.botId) || bots.some((b) => b.id === conv.botId))) {
           choose(conv.botId);
         }
-        const latestMsgWithRun = [...conv.messages].reverse().find((m) => m.runId);
-        if (latestMsgWithRun?.runId) {
-          setLatestRunIdByConv((prev) => ({
-            ...prev,
-            [conv.conversationId]: latestMsgWithRun.runId!,
-          }));
-        }
         return;
       }
-      if (!currentProject || !targetThread) {
+      if (knownConv || !currentProject || !targetThread) {
         if (active && isCurrentEpoch(reqAdapter, reqEpoch)) setThreadFailed(true);
         return;
       }
@@ -2218,14 +2305,10 @@ export function UnifiedWorkbench({
     const original = targetThread;
     const wb30Conv = original ? wb30Conversations[original.conversationId] : undefined;
     const projectId = currentProject;
-    const submitSpace: Wb30Space =
-      wb30Conv?.space ??
-      (request.destination.space.kind === 'project'
-        ? { kind: 'project', projectId: request.destination.space.projectId }
-        : { kind: 'personal' });
-    const submitProjectId = submitSpace.kind === 'project' ? submitSpace.projectId : undefined;
-    const formatRejectedMessage = (msg: string) =>
-      msg.includes('发送失败') || msg.includes('未发送') ? msg : `发送失败：${msg}`;
+    const submitSpace = wb30Conv?.space ?? activeSpace;
+    const submitProjectId = projectOf(submitSpace);
+    const { operationId, requestId } = request;
+    const reject = (message: string): ChatSubmitResult => ({ status: 'rejected', operationId, message });
     const reqAdapter = adapter, reqEpoch = adapterEpochRef.current;
     const stillAuthorized = () => {
       const latest = reqAdapter.getState();
@@ -2251,7 +2334,7 @@ export function UnifiedWorkbench({
       request.destination.space.kind === activeSpace.kind &&
       (request.destination.space.kind === 'personal' ||
         (activeSpace.kind === 'project' && request.destination.space.projectId === activeSpace.projectId));
-    if (!spaceMatches || request.destination.botId !== target ||
+    if ((threadId && !original) || !spaceMatches || request.destination.botId !== target ||
       request.destination.draftId !== inputKey ||
       request.attachments.length || request.quotes.length || !readyToSend || lock.current ||
       adapter.getState().isTurnRunning || !stillAuthorized()) {
@@ -2267,145 +2350,84 @@ export function UnifiedWorkbench({
         : old;
     });
 
-    const modelState = wb30BotModels[request.destination.botId];
-    const modelRevision =
-      (modelState?.status === 'ready' ? modelState.value.modelRevision : undefined) ??
-      wb30BotOverviews[request.destination.botId]?.modelRevision ??
-      'modelrev-1';
+    const epoch = adapter.getDraftRevocationEpoch?.();
     lock.current = true;
     setBusy(true);
     let attempted = false;
     const writeReqSeq = networkTripSeqRef.current;
     dispatchTarget.current = inputKey;
     try {
-      // C01: Independent new conversation B != A via Wave A1 `POST /wb30/conversations`
-      if (!original) {
-        attempted = true;
-        const created = await reqAdapter.wb30.createConversation({
-          operationId: request.operationId,
-          space: submitSpace,
-          expectedRevision: null,
-          expectedPolicyEpoch: currentPolicyEpoch,
-          botId: request.destination.botId,
-          draftId: request.destination.draftId,
-          firstMessage: {
-            text: prompt,
-            attachmentIds: [],
-            contextRevision: stagedContextRevisions[inputKey] ?? null,
-            quoteRefs: [],
-          },
-          modelRevision,
-        });
-        const sameEpoch = isCurrentEpoch(reqAdapter, reqEpoch);
-        if (sameEpoch && networkTripSeqRef.current === writeReqSeq) observeWb30(created, reqAdapter, reqEpoch);
-        if (!created.ok) {
-          if (!sameEpoch || created.code === 'NETWORK_ERROR' || created.code === 'OPERATION_PENDING' || created.status === 0) {
-            return {
-              status: 'unconfirmed',
-              operationId: request.operationId,
-              message: '未取得可核对的新会话回执。草稿已保留并锁定，请点击「检查对话记录」按原请求号核实。',
-            };
-          }
-          return { status: 'rejected', operationId: request.operationId, message: formatRejectedMessage(created.message) };
+      if (!original || wb30Conv) {
+        let binding = model;
+        const controller = new AbortController();
+        preflight.current = controller;
+        const { signal } = controller;
+        const valid = () => !signal.aborted && projection.current.checkKey === checkKey && stillAuthorized()
+          && writeReqSeq === networkTripSeqRef.current && epoch === adapter.getDraftRevocationEpoch?.();
+        const changed = '发送失败：目标或版本已变化，草稿已保留。';
+        if (isDesktop && !state.ip01 && state.wb30LiveByosEnabled !== false && !binding) {
+          const result = await adapter.wb30.getBotModel(target, submitSpace, signal);
+          if (!valid() || !result.ok || result.data.botId !== target) return reject(changed);
+          binding = result.data;
         }
-        const confirmed: ChatSubmitResult = {
-          status: 'confirmed',
-          requestId: request.requestId,
-          operationId: request.operationId,
-          resourceId: created.data.conversationId,
-          revision: created.data.receipt.revision,
-          userMessage: {
-            ...(submitProjectId ? { projectId: submitProjectId } : {}),
-            botId: request.destination.botId,
-            conversationId: created.data.conversationId,
-            messageId: created.data.messageId,
-            runId: created.data.runId,
-          },
-        };
-        if (!sameEpoch) { clearCommittedDraft(); return confirmed; }
-        const readback = await runWb30(reqAdapter, reqEpoch, () => reqAdapter.wb30.getConversation(created.data.conversationId, {
-          spaceKind: submitSpace.kind,
-          ...(submitSpace.kind === 'project' ? { projectId: submitSpace.projectId } : {}),
-          botId: request.destination.botId,
-        }));
-        if (!isCurrentEpoch(reqAdapter, reqEpoch)) { clearCommittedDraft(); return confirmed; }
-        if (readback?.ok) setWb30Conversations((prev) => ({ ...prev, [readback.data.conversationId]: readback.data }));
-        setLatestRunIdByConv((prev) => ({ ...prev, [created.data.conversationId]: created.data.runId }));
-        setLatestChannelByConv((prev) => ({
-          ...prev,
-          [created.data.conversationId]: { channel: created.data.actualExecutionChannel, modelVersion: created.data.actualModelVersion },
-        }));
-        setThreadId(created.data.conversationId);
-        address({
-          wb: 'chat',
-          bot: request.destination.botId,
-          thread: created.data.conversationId,
-          ...(submitProjectId && submitProjectId === currentProject ? { project: submitProjectId } : {}),
-        });
-        clearCommittedDraft();
-        return confirmed;
-      }
-
-      // Existing WB30 conversation turn via Wave A1 `POST /wb30/conversations/:cid/turns`
-      if (wb30Conv) {
-        attempted = true;
-        const turnSpace = wb30Conv.space;
-        const turnProjectId = turnSpace.kind === 'project' ? turnSpace.projectId : undefined;
-        const turnRes = await reqAdapter.wb30.createTurn(original.conversationId, {
-          operationId: request.operationId,
-          space: turnSpace,
-          expectedRevision: wb30Conv.revision,
-          expectedPolicyEpoch: currentPolicyEpoch,
-          conversationId: original.conversationId,
-          botId: wb30Conv.botId,
-          draftId: request.destination.draftId,
-          message: {
-            text: prompt,
-            attachmentIds: [],
-            contextRevision: stagedContextRevisions[original.conversationId] ?? null,
-            quoteRefs: [],
-          },
-          modelRevision,
-        });
-        const sameEpoch = isCurrentEpoch(reqAdapter, reqEpoch);
-        if (sameEpoch && networkTripSeqRef.current === writeReqSeq) observeWb30(turnRes, reqAdapter, reqEpoch);
-        if (!turnRes.ok) {
-          if (!sameEpoch || turnRes.code === 'NETWORK_ERROR' || turnRes.code === 'OPERATION_PENDING' || turnRes.status === 0) {
-            return {
-              status: 'unconfirmed',
-              operationId: request.operationId,
-              message: '未取得可核对的消息回执。请点击「检查对话记录」按原请求号核实，草稿已保留。',
-            };
-          }
-          return { status: 'rejected', operationId: request.operationId, message: formatRejectedMessage(turnRes.message) };
+        if (binding && (binding.botId !== target || !binding.modelRevision)) return reject(changed);
+        if (isDesktop && !state.ip01 && binding && binding.connectionId !== 'conn-offline-stub' &&
+          (!binding.executionChannel || (binding.connectionId.startsWith('conn-byos-') && binding.executionChannel !== 'byos_internal_self_use'))) {
+          return reject('发送失败：无法确认模型通道，草稿已保留。');
         }
-        const confirmed: ChatSubmitResult = {
-          status: 'confirmed',
-          requestId: request.requestId,
-          operationId: request.operationId,
-          resourceId: turnRes.data.messageId,
-          revision: turnRes.data.receipt.revision,
-          userMessage: {
-            ...(turnProjectId ? { projectId: turnProjectId } : {}),
-            botId: wb30Conv.botId,
-            conversationId: original.conversationId,
-            messageId: turnRes.data.messageId,
-            runId: turnRes.data.runId,
-          },
+        if (isDesktop && !state.ip01 && binding && resolveModelDtoChannel(binding) === 'byos_internal_self_use') {
+          const { connectionId, defaultModelId } = binding;
+          const bucket = liveBuckets.get(connectionId + '/' + defaultModelId);
+          if (!bucket || binding.connectionStatus !== 'available') return reject('发送失败：当前连接或模型不可用，草稿已保留。');
+          const source = bucket === 'grok/grok' ? 'grok' : 'agy';
+          const timer = setTimeout(() => controller.abort(), 1000);
+          const quota = await adapter.probeQuota(signal).catch(() => null).finally(() => clearTimeout(timer));
+          const refresh = quota?.quotaRefresh;
+          if (!refresh?.collectorErrors || Object.hasOwn(refresh.collectorErrors, source) ||
+            !quota?.snapshot?.buckets.some(b => b.sourceCli + '/' + b.providerFamily === bucket && Number.isFinite(b.usedPercent))) {
+            const reason = refresh?.refreshing && !Object.hasOwn(refresh.collectorErrors ?? {}, source) ? '采集中' : '待核实';
+            return reject((source === 'grok' ? 'Grok' : 'Agy') + ' 配额' + reason + '，草稿已保留，请稍后重试。');
+          }
+        }
+        if (!valid()) return reject(changed);
+        const common = {
+          operationId, space: submitSpace, botId: target, draftId: inputKey, expectedPolicyEpoch: currentPolicyEpoch,
+          modelRevision: binding?.modelRevision ?? wb30BotOverviews[target]?.modelRevision ?? 'modelrev-1',
         };
+        const message = { text: prompt, attachmentIds: [], quoteRefs: [],
+          contextRevision: stagedContextRevisions[wb30Conv?.conversationId ?? inputKey] ?? null };
+        attempted = true;
+        const result = wb30Conv
+          ? await adapter.wb30.createTurn(wb30Conv.conversationId, { ...common, message,
+              conversationId: wb30Conv.conversationId, expectedRevision: wb30Conv.revision })
+          : await adapter.wb30.createConversation({ ...common, firstMessage: message, expectedRevision: null });
+        if (writeReqSeq === networkTripSeqRef.current) observeWb30(result, adapter, reqEpoch);
+        if (!result.ok) {
+          if (!isCurrentEpoch(adapter, reqEpoch) || result.status < 300 ||
+            ['NETWORK_ERROR', 'OPERATION_PENDING'].includes(result.code)) {
+            return { status: 'unconfirmed', operationId, message: '未取得可核对的消息回执。草稿已保留并锁定，请点击「检查对话记录」核实。' };
+          }
+          return reject(rejection(result));
+        }
+        const { conversationId, messageId, runId, receipt } = result.data;
+        const confirmed: ChatSubmitResult = {
+          status: 'confirmed', requestId, operationId, revision: receipt.revision,
+          resourceId: original ? messageId : conversationId,
+          userMessage: { ...(submitProjectId && { projectId: submitProjectId }), botId: target, conversationId, messageId, runId },
+        };
+        const sameEpoch = isCurrentEpoch(adapter, reqEpoch);
         if (!sameEpoch) { clearCommittedDraft(); return confirmed; }
-        const refreshed = await runWb30(reqAdapter, reqEpoch, () => reqAdapter.wb30.getConversation(original.conversationId, {
-          spaceKind: turnSpace.kind,
-          ...(turnSpace.kind === 'project' ? { projectId: turnSpace.projectId } : {}),
-          botId: wb30Conv.botId,
-        }));
-        if (!isCurrentEpoch(reqAdapter, reqEpoch)) { clearCommittedDraft(); return confirmed; }
-        if (refreshed?.ok) setWb30Conversations((prev) => ({ ...prev, [refreshed.data.conversationId]: refreshed.data }));
-        setLatestRunIdByConv((prev) => ({ ...prev, [original.conversationId]: turnRes.data.runId }));
-        setLatestChannelByConv((prev) => ({
-          ...prev,
-          [original.conversationId]: { channel: turnRes.data.actualExecutionChannel, modelVersion: turnRes.data.actualModelVersion },
-        }));
+        if (!adapter.getState().lastRevocationReason) {
+          const acceptedTurn = { ...result.data, botId: target, space: submitSpace };
+          minRevision.current.set(conversationId, receipt.revision);
+          setAccepted(prev => version(prev[conversationId]?.receipt.revision) > version(receipt.revision)
+            ? prev : { ...prev, [conversationId]: acceptedTurn });
+          await readConversation(conversationId, target, submitSpace);
+          if (!original && projection.current.viewKey === viewKey && stillAuthorized()) {
+            setThreadId(conversationId);
+            address({ wb: 'chat', bot: target, thread: conversationId, project: submitProjectId === currentProject ? submitProjectId : undefined });
+          }
+        }
         clearCommittedDraft();
         return confirmed;
       }
@@ -2450,6 +2472,7 @@ export function UnifiedWorkbench({
       }
       if (!attempted) return { status: 'rejected', operationId: request.operationId, message: '发送失败：未能复核这个会话，草稿已保留。' };
     } finally {
+      preflight.current = null;
       dispatchTarget.current = undefined;
       lock.current = false;
       setBusy(false);
@@ -2474,54 +2497,26 @@ export function UnifiedWorkbench({
     setTurnPanel({ mode, source: ref });
   }
 
-  function openConversationItem(ref: { botId: string; conversationId: string; projectId?: string; messageId?: string; space?: Wb30Space }) {
+  function openConversationItem(ref: { botId: string; conversationId: string; projectId?: string; messageId?: string; space?: Wb30Space },
+    entry?: BotUsageResult['entries'][number]) {
     const canonicalBotId = resolveCanonicalBotId(ref.botId);
     const thread = threads.find(
       (t) =>
         t.conversationId === ref.conversationId &&
         (t.botId === canonicalBotId || resolveCanonicalBotId(t.botId) === canonicalBotId),
     );
-    if (thread) {
+    if (thread && !entry) {
       chat(canonicalBotId, thread, true, ref.messageId);
       return;
     }
-    // Support opening authorized WB30 conversations across personal or secondary projects (e.g. BuyCN)
-    const reqAdapter = activeAdapterRef.current, reqEpoch = adapterEpochRef.current;
-    void runWb30(reqAdapter, reqEpoch, () => reqAdapter.wb30.getConversation(ref.conversationId, {
-        ...(ref.space
-          ? {
-              spaceKind: ref.space.kind,
-              ...(ref.space.kind === 'project' ? { projectId: ref.space.projectId } : {}),
-            }
-          : ref.projectId
-            ? { spaceKind: 'project', projectId: ref.projectId }
-            : {}),
-        botId: canonicalBotId,
-      }))
-      .then((res) => {
-        if (!res || !isCurrentEpoch(reqAdapter, reqEpoch)) return;
-        if (!res.ok) {
-          setNotice(res.message);
-          return;
-        }
-        setWb30Conversations((prev) => ({ ...prev, [res.data.conversationId]: res.data }));
-        choose(res.data.botId);
-        setThreadId(res.data.conversationId);
-        setMessageTarget(ref.messageId);
-        setReturnDecisionRef((prev) => (prev && prev.conversationId === res.data.conversationId ? prev : undefined));
-        setThreadFailed(false);
-        go('chat');
-        address({
-          wb: 'chat',
-          bot: res.data.botId,
-          thread: res.data.conversationId,
-          project:
-            res.data.space.kind === 'project' && res.data.space.projectId === currentProject
-              ? res.data.space.projectId
-              : undefined,
-          message: ref.messageId,
-        });
-      });
+    const space = ref.space ?? (ref.projectId ? { kind: 'project', projectId: ref.projectId } : undefined);
+    const selection = ++selectionSeq.current;
+    const valid = () => selectionSeq.current === selection && projection.current.viewKey === viewKey;
+    void readConversation(ref.conversationId, canonicalBotId, space, valid, entry).then(conv => {
+      if (!valid()) return;
+      if (!conv) return setNotice('对话不可用，请核实权限和空间。');
+      chat(conv.botId, conv, true, ref.messageId, conv);
+    });
   }
 
   function requestCreate(intent: BotDirectoryCreateIntent) {
@@ -3010,7 +3005,7 @@ export function UnifiedWorkbench({
     const reqAdapter = adapter, reqEpoch = adapterEpochRef.current;
     void runWb30(reqAdapter, reqEpoch, () => reqAdapter.wb30.getRun(turnRunId)).then((res) => {
       if (live && res?.ok && isCurrentEpoch(reqAdapter, reqEpoch)) {
-        setWb30Runs((prev) => ({ ...prev, [turnRunId]: res.data }));
+        mergeRuns([[turnRunId, res.data]]);
       }
     });
     return () => { live = false; };
@@ -3044,50 +3039,59 @@ export function UnifiedWorkbench({
     };
   })();
 
+  const [usageProject, setUsageProject] = useState(false);
+  const selectionSeq = useRef(0);
+  const usageSpace: Wb30Space = currentProject && (usageProject || !ordinary)
+    ? { kind: 'project', projectId: currentProject } : { kind: 'personal' };
+  const usageKey = (id: string, space: Wb30Space) =>
+    JSON.stringify([adapterEpoch, accessBinding, scope, id, space.kind, projectOf(space)]);
+  useLayoutEffect(() => { setUsageProject(false); }, [profileBotId, currentProject]);
+  useLayoutEffect(() => () => { selectionSeq.current++; }, [adapter, viewKey, usageProject]);
+  useLayoutEffect(() => {
+    reads.current = new Map();
+    settled.current.clear();
+    minRevision.current.clear();
+    setWb30BotUsages({});
+  }, [adapter, accessBinding, scope]);
+  async function readUsage(id: string, space: Wb30Space) {
+    const generation = reads.current;
+    const key = usageKey(id, space), seq = (generation.get(key) ?? 0) + 1;
+    generation.set(key, seq);
+    const res = await runWb30(adapter, adapterEpoch, () => adapter.wb30.getBotUsage(id, { ...profileUsageWindow, space }));
+    if (generation !== reads.current || generation.get(key) !== seq || adapter.getState().lastRevocationReason) return;
+    const data: ProfileRead<BotUsageResult> = res?.ok && res.data.botId === id
+      ? { status: 'ready', value: res.data } : { status: 'error', message: '用量待核实，请重新读取。' };
+    setWb30BotUsages(prev => ({ ...prev, [key]: data }));
+  }
   useEffect(() => {
-    if (page !== 'profile' || !profileBotId) return;
+    if (page === 'profile' && profileBotId && !state.lastRevocationReason) void readUsage(profileBotId, usageSpace);
+  }, [adapter, accessBinding, scope, page, profileBotId, currentProject, usageProject, revision, profileReloadVersion, agenda.today]);
+
+  useEffect(() => {
+    if (page !== 'profile' || !profileBotId || state.lastRevocationReason) return;
     let live = true;
-    const reqAdapter = adapter, reqEpoch = adapterEpochRef.current;
-    const activeSpace: Wb30Space | undefined = currentProject
-      ? { kind: 'project', projectId: currentProject }
-      : undefined;
-
-    setWb30BotRoles((prev) => (prev[profileBotId] ? prev : { ...prev, [profileBotId]: { status: 'loading' } }));
-    setWb30BotAccess((prev) => (prev[profileBotId] ? prev : { ...prev, [profileBotId]: { status: 'loading' } }));
-    setWb30BotAccessAudits((prev) => (prev[profileBotId] ? prev : { ...prev, [profileBotId]: { status: 'loading' } }));
-    setWb30BotModels((prev) => (prev[profileBotId] ? prev : { ...prev, [profileBotId]: { status: 'loading' } }));
-    setWb30BotUsages((prev) => (prev[profileBotId] ? prev : { ...prev, [profileBotId]: { status: 'loading' } }));
-    setWb30BotKnowledge((prev) => (prev[profileBotId] ? prev : { ...prev, [profileBotId]: { status: 'loading' } }));
-    setWb30BotKnowledgeAudits((prev) => (prev[profileBotId] ? prev : { ...prev, [profileBotId]: { status: 'loading' } }));
-
-    void Promise.all([
-      runWb30(reqAdapter, reqEpoch, () => reqAdapter.wb30.getBotOverview(profileBotId, activeSpace)),
-      runWb30(reqAdapter, reqEpoch, () => reqAdapter.wb30.getBotRole(profileBotId, activeSpace)),
-      runWb30(reqAdapter, reqEpoch, () => reqAdapter.wb30.getBotAccess(profileBotId, activeSpace)),
-      runWb30(reqAdapter, reqEpoch, () => reqAdapter.wb30.getBotAccessAudit(profileBotId, activeSpace)),
-      runWb30(reqAdapter, reqEpoch, () => reqAdapter.wb30.getBotModel(profileBotId, activeSpace)),
-      runWb30(reqAdapter, reqEpoch, () => reqAdapter.wb30.getBotUsage(profileBotId, {
-        from: profileUsageWindow.from,
-        to: profileUsageWindow.to,
-        space: activeSpace,
-      })),
-      runWb30(reqAdapter, reqEpoch, () => reqAdapter.wb30.getBotKnowledge(profileBotId, activeSpace)),
-      runWb30(reqAdapter, reqEpoch, () => reqAdapter.wb30.getBotKnowledgeAudit(profileBotId, { space: activeSpace })),
-    ]).then(([ovRes, roleRes, accRes, accAudRes, modRes, usgRes, knRes, knAudRes]) => {
-      if (!live || !isCurrentEpoch(reqAdapter, reqEpoch)) return;
-      if (ovRes?.ok) {
-        setWb30BotOverviews((prev) => ({ ...prev, [profileBotId]: ovRes.data }));
-      }
-      if (roleRes) setWb30BotRoles((prev) => ({ ...prev, [profileBotId]: roleRes.ok ? { status: 'ready', value: roleRes.data } : { status: 'error', message: roleRes.message } }));
-      if (accRes) setWb30BotAccess((prev) => ({ ...prev, [profileBotId]: accRes.ok ? { status: 'ready', value: accRes.data } : { status: 'error', message: accRes.message } }));
-      if (accAudRes) setWb30BotAccessAudits((prev) => ({ ...prev, [profileBotId]: accAudRes.ok ? { status: 'ready', value: accAudRes.data } : { status: 'error', message: accAudRes.message } }));
-      if (modRes) setWb30BotModels((prev) => ({ ...prev, [profileBotId]: modRes.ok ? { status: 'ready', value: modRes.data } : { status: 'error', message: modRes.message } }));
-      if (usgRes) setWb30BotUsages((prev) => ({ ...prev, [profileBotId]: usgRes.ok ? { status: 'ready', value: usgRes.data } : { status: 'error', message: usgRes.message } }));
-      if (knRes) setWb30BotKnowledge((prev) => ({ ...prev, [profileBotId]: knRes.ok ? { status: 'ready', value: knRes.data } : { status: 'error', message: knRes.message } }));
-      if (knAudRes) setWb30BotKnowledgeAudits((prev) => ({ ...prev, [profileBotId]: knAudRes.ok ? { status: 'ready', value: knAudRes.data } : { status: 'error', message: knAudRes.message } }));
+    const id = profileBotId, api = adapter.wb30;
+    const space = currentProject ? { kind: 'project' as const, projectId: currentProject } : undefined;
+    function load<T>(call: () => Promise<Wb30ClientResponse<T>>,
+      update: React.Dispatch<React.SetStateAction<Record<string, ProfileRead<T>>>>) {
+      update(prev => prev[id] ? prev : { ...prev, [id]: { status: 'loading' } });
+      void runWb30(adapter, adapterEpoch, call).then(res => {
+        if (!live || !res) return;
+        const data: ProfileRead<T> = res.ok ? { status: 'ready', value: res.data } : { status: 'error', message: res.message };
+        update(prev => ({ ...prev, [id]: data }));
+      });
+    }
+    void runWb30(adapter, adapterEpoch, () => api.getBotOverview(id, space)).then(res => {
+      if (live && res?.ok) setWb30BotOverviews(prev => ({ ...prev, [id]: res.data }));
     });
+    load(() => api.getBotRole(id, space), setWb30BotRoles);
+    load(() => api.getBotAccess(id, space), setWb30BotAccess);
+    load(() => api.getBotAccessAudit(id, space), setWb30BotAccessAudits);
+    load(() => api.getBotModel(id, space), setWb30BotModels);
+    load(() => api.getBotKnowledge(id, space), setWb30BotKnowledge);
+    load(() => api.getBotKnowledgeAudit(id, { space }), setWb30BotKnowledgeAudits);
     return () => { live = false; };
-  }, [adapter, page, profileBotId, currentProject, revision, profileReloadVersion, agenda.today]);
+  }, [adapter, accessBinding, page, profileBotId, currentProject, revision, profileReloadVersion, agenda.today]);
 
   function mapWb30RunToTurnRecord(runDto: GetRunResult, ref: TurnRef): RunRecord {
     let status: RunStatus;
@@ -3558,7 +3562,7 @@ export function UnifiedWorkbench({
       const reqAdapter = activeAdapterRef.current, reqEpoch = adapterEpochRef.current;
       const res = await runWb30(reqAdapter, reqEpoch, () => reqAdapter.wb30.getRun(runRef.runId));
       if (res?.ok && isCurrentEpoch(reqAdapter, reqEpoch)) {
-        setWb30Runs((prev) => ({ ...prev, [runRef.runId]: res.data }));
+        mergeRuns([[runRef.runId, res.data]]);
       }
     },
     onRequestStop:
@@ -3578,7 +3582,7 @@ export function UnifiedWorkbench({
             if (!res.ok) return { state: 'rejected', reason: res.message };
             const refreshed = await runWb30(reqAdapter, reqEpoch, () => reqAdapter.wb30.getRun(runRef.runId));
             if (refreshed?.ok && isCurrentEpoch(reqAdapter, reqEpoch)) {
-              setWb30Runs((prev) => ({ ...prev, [runRef.runId]: refreshed.data }));
+              mergeRuns([[runRef.runId, refreshed.data]]);
             }
             return { state: 'accepted', runId: runRef.runId };
           }
@@ -3598,7 +3602,7 @@ export function UnifiedWorkbench({
         ...(activeProjectId ? { projectId: activeProjectId } : {}),
         conversationId: threadId,
         messageId: m.id,
-        runId: wb30Msg?.runId ?? (liveThread && m.streaming ? state.activeRunId ?? undefined : undefined),
+        runId: wb30Msg?.runId ?? (m.streaming ? streamId ?? state.activeRunId ?? undefined : undefined),
       };
       // F3: Separate replyMessageId from sourceMessageId (never require both sides to equal m.id)
       const wb30Link = activeWb30Conversation?.sourceLinks.find(
@@ -3897,11 +3901,17 @@ export function UnifiedWorkbench({
 
   // B11 · Model & Usage projection
   const rawProfileModelRead = profileBotId ? wb30BotModels[profileBotId] : undefined;
-  const rawProfileUsageRead = profileBotId ? wb30BotUsages[profileBotId] : undefined;
-  const profileModelActualChannel = rawProfileModelRead?.status === 'ready'
-    ? resolveModelDtoChannel(rawProfileModelRead.value)
-    : undefined;
-  const profileModelIsOfflineStub = profileModelActualChannel === 'offline-stub';
+  const rawProfileUsageRead = profileBotId ? wb30BotUsages[usageKey(profileBotId, usageSpace)] : undefined;
+  const entries = rawProfileUsageRead?.status === 'ready' ? rawProfileUsageRead.value.entries : [];
+  const recentById = new Map<string, BotUsageResult['entries'][number]>();
+  for (const entry of [...entries].sort((a, b) => b.recordedAt.localeCompare(a.recordedAt))) {
+    if (entry.conversationId?.trim() && !recentById.has(entry.conversationId)) recentById.set(entry.conversationId, entry);
+  }
+  const profileDto = rawProfileModelRead?.status === 'ready' ? rawProfileModelRead.value : undefined;
+  const confirmedStub = profileDto?.connectionId === 'conn-offline-stub' || profileDto?.executionChannel === 'offline-stub';
+  const limitation = confirmedStub
+    ? '当前运行通道为离线模拟（offline-stub · 0 真实模型调用），配置默认值仅作用于保存后的新对话。'
+    : profileDto?.connectionStatus === 'unavailable' ? '当前连接不可用，请重新选择。' : undefined;
   const profileModelRead: ProfileRead<ProfileModelWithRuntime> = !rawProfileModelRead
     ? { status: 'loading' }
     : rawProfileModelRead.status !== 'ready'
@@ -3909,51 +3919,47 @@ export function UnifiedWorkbench({
       : (() => {
           const dto = rawProfileModelRead.value;
           const dtoActualChannel = resolveModelDtoChannel(dto);
-          const dtoIsOfflineStub = dtoActualChannel === 'offline-stub';
-          const defaultModels: readonly ProfileOption[] = [
-            { id: 'gemini-4-neon', label: 'Gemini 4 Neon' },
-            { id: 'gpt-6.3-astra', label: 'GPT-6.3 Astra' },
-            { id: 'claude-opus-5.5', label: 'Claude Opus 5.5' },
-            ...(!isDesktop || dtoIsOfflineStub ? [{ id: 'offline-stub-default', label: '离线模拟默认' }] : []),
-          ];
-          const modelsWithCurrent = defaultModels.some((m) => m.id === dto.defaultModelId)
-            ? defaultModels
-            : [{ id: dto.defaultModelId, label: dto.defaultModelId }, ...defaultModels];
-          const defaultOwners: readonly ProfileOption[] = [
-            { id: 'owner_personal', label: '个人订阅' },
-            { id: 'team_project', label: '团队账户' },
-          ];
-          const ownersWithCurrent = defaultOwners.some((o) => o.id === dto.billingOwner)
-            ? defaultOwners
-            : [{ id: dto.billingOwner, label: dto.billingOwner }, ...defaultOwners];
-          const connections: ModelConnectionWithStatus[] = [
-            {
-              id: dto.connectionId,
-              label:
-                dto.connectionId === 'conn-offline-stub'
-                  ? '本地离线模拟连接'
-                  : dto.connectionId,
-              description:
-                dtoIsOfflineStub
-                  ? '本地离线模拟通道（0 真实模型调用）'
-                  : '工作空间已配置连接',
-              status: dto.connectionStatus,
-              unavailableReason: dto.connectionStatusReason,
-              executionChannel: dtoActualChannel,
-              models: modelsWithCurrent,
-              meteringOwners: ownersWithCurrent,
-            },
-          ];
-          if ((!isDesktop || dtoIsOfflineStub) && dto.connectionId !== 'conn-offline-stub') {
+          const dtoIsOfflineStub = dtoActualChannel === 'offline-stub' && confirmedStub;
+          const labels: Record<string, string> = {
+            'gemini-4-neon': 'Gemini 4 Neon', 'gpt-6.3-astra': 'GPT-6.3 Astra', 'grok-4.7': 'Grok 4.7',
+            'claude-opus-5-5': 'Claude Opus 5.5', 'claude-opus-5.5': 'Claude Opus 5.5',
+            'offline-stub-default': '离线模拟默认', owner_personal: '个人订阅', team_project: '团队账户',
+          };
+          const options = (ids: readonly string[]) => [...new Set(ids)].map(id => ({ id, label: labels[id] ?? id }));
+          const connections: ModelConnectionWithStatus[] = [];
+          const descriptors = dto.availableConnections;
+          for (const c of descriptors ?? []) {
+            if (connections.some(item => item.id === c.connectionId)) continue;
+            const blocked = !c.supportedCurrencies.includes(dto.currency) ||
+              (c.executionChannel === 'byos_internal_self_use' && c.status !== 'available');
             connections.push({
-              id: 'conn-offline-stub',
-              label: '本地离线模拟连接',
-              description: '本地离线模拟通道（0 真实模型调用）',
-              status: 'available',
-              executionChannel: 'offline-stub',
-              models: defaultModels,
-              meteringOwners: defaultOwners,
+              id: c.connectionId, label: c.label, description: c.connectionId,
+              status: blocked ? 'unavailable' : c.status, unavailableReason: c.unavailableReason,
+              executionChannel: c.executionChannel, models: options(c.supportedModelIds),
+              meteringOwners: options(c.allowedBillingOwners),
             });
+          }
+          const models = dtoActualChannel === 'byos_internal_self_use'
+            ? [...liveBuckets.keys()].filter(key => key.startsWith(dto.connectionId + '/')).map(key => key.split('/')[1]!)
+            : ['gemini-4-neon', 'gpt-6.3-astra', 'claude-opus-5.5'];
+          const owners = ['owner_personal', 'team_project'];
+          if (!isDesktop || dtoIsOfflineStub) models.push('offline-stub-default');
+          if (!connections.some(c => c.id === dto.connectionId)) {
+            connections.push({
+              id: dto.connectionId, label: dtoIsOfflineStub ? '本地离线模拟连接' : dto.connectionId,
+              status: descriptors || (!dto.executionChannel && !dtoIsOfflineStub) ? 'unavailable' : dto.connectionStatus,
+              unavailableReason: dto.connectionStatusReason,
+              executionChannel: dtoActualChannel, models: options([dto.defaultModelId, ...models]),
+              meteringOwners: options([dto.billingOwner, ...owners]),
+            });
+          }
+          if (!descriptors) {
+            if ((!isDesktop || dtoIsOfflineStub) && dto.connectionId !== 'conn-offline-stub') {
+              connections.push({
+                id: 'conn-offline-stub', label: '本地离线模拟连接', status: 'available',
+                executionChannel: 'offline-stub', models: options(models), meteringOwners: options(owners),
+              });
+            }
           }
           const ccyLower = dto.currency.toLowerCase();
           const standardBudgets: ProfileOption[] = [
@@ -3975,21 +3981,22 @@ export function UnifiedWorkbench({
             { id: 'stop', label: '停止此轮', description: '连接不可用时立即停止并保留草稿。' },
             { id: 'fail_closed', label: '失败阻断', description: '连接不可用时返回错误并记录审计。' },
           ];
-          return {
-            status: 'ready' as const,
-            value: mapWb30ModelToProfile(dto, {
-              connections,
-              budgets: standardBudgets,
-              unavailablePolicies,
-              usage: rawProfileUsageRead ?? { status: 'loading' },
-              periodLabel: '近 30 天用量与费用',
-              executionSnapshot: {
-                configuredModelId: dto.defaultModelId,
-                actualExecutionChannel: dtoActualChannel,
-                actualModelVersion: dtoIsOfflineStub ? 'offline-stub-v1' : undefined,
-              },
-            }),
-          };
+          const mapped = mapWb30ModelToProfile(dto, {
+            connections, budgets: standardBudgets, unavailablePolicies,
+            usage: rawProfileUsageRead ?? { status: 'loading' },
+            periodLabel: spaceLabelOf(usageSpace) + ' · 近 30 天用量与费用',
+            executionSnapshot: { configuredModelId: dto.defaultModelId, actualExecutionChannel: dtoActualChannel,
+              actualModelVersion: dtoIsOfflineStub ? 'offline-stub-v1' : undefined },
+          });
+          if (mapped.usage.status !== 'ready') return { status: 'ready', value: mapped };
+          const hits = new Map(entries.map(entry => [entry.requestId, entry.cachedInputTokens]));
+          const requests = mapped.usage.value.requests.map(request => {
+            const count = hits.get(request.requestId);
+            const suffix = count == null ? '待核实' : count + ' Tokens';
+            return { ...request, connection: request.connection + ' · 缓存命中 ' + suffix };
+          });
+          const usage = { status: 'ready' as const, value: { ...mapped.usage.value, requests } };
+          return { status: 'ready', value: { ...mapped, usage } };
         })();
 
   // B12 · Knowledge & Preferences projection
@@ -4433,24 +4440,8 @@ export function UnifiedWorkbench({
             revision: op.revision,
           });
           if (op.resourceId.startsWith('conv_')) {
-            const conv = await runWb30(reqAdapter, reqEpoch, () => reqAdapter.wb30.getConversation(op.resourceId, {
-              spaceKind: dest.space.kind,
-              ...(dest.space.kind === 'project' ? { projectId: dest.space.projectId } : {}),
-              botId: dest.botId,
-            }));
-            if (conv?.ok && isCurrentEpoch(reqAdapter, reqEpoch)) {
-              setWb30Conversations((prev) => ({
-                ...prev,
-                [conv.data.conversationId]: conv.data,
-              }));
-              setThreadId(conv.data.conversationId);
-              address({
-                wb: 'chat',
-                bot: dest.botId,
-                thread: conv.data.conversationId,
-                project: conv.data.space.kind === 'project' ? conv.data.space.projectId : currentProject,
-              });
-            }
+            const conv = await readConversation(op.resourceId, dest.botId, dest.space);
+            if (conv && projection.current.viewKey === viewKey) chat(conv.botId, conv, true, undefined, conv);
           }
           rerenderThread((value) => value + 1);
           setNotice('服务端已核实该请求落库，已同步对话记录。');
@@ -4561,7 +4552,7 @@ export function UnifiedWorkbench({
           recent: failed ? { status: 'error' } : currentProject ? { status: 'ready',
             value: recentConversations(
               currentProject,
-              threads.filter((t) => bots.some((b) => b.id === t.botId)),
+              projectThreads.filter((t) => bots.some((b) => b.id === t.botId)),
               isDesktop ? runtimeProjection.indicatorByConversationId : undefined,
             ),
           } : { status: 'loading' },
@@ -5143,14 +5134,7 @@ export function UnifiedWorkbench({
                   access={profileAccessRead}
                   model={profileModelRead}
                   knowledge={profileKnowledgeRead}
-                  limitations={isDesktop
-                    ? (profileModelIsOfflineStub
-                        ? { model: '当前运行通道为离线模拟（offline-stub · 0 真实模型调用），配置默认值仅作用于保存后的新对话。' }
-                        : undefined)
-                    : {
-                        overview: '按已授权空间（个人 / 项目）严格分区展示对话与工作。',
-                        model: '当前运行通道为离线模拟（offline-stub · 0 真实模型调用），配置默认值仅作用于保存后的新对话。',
-                      }}
+                  limitations={{ model: limitation, overview: isDesktop ? undefined : '按已授权空间（个人 / 项目）严格分区展示对话与工作。' }}
                   onRetry={() => setProfileReloadVersion((v) => v + 1)}
                   onBack={() => navigateDirectory()}
                   onSaveRole={writeLocked ? undefined : async (saveInput) => {
@@ -5241,6 +5225,14 @@ export function UnifiedWorkbench({
                   onSaveModel={writeLocked ? undefined : async (saveInput) => {
                     const reqAdapter = activeAdapterRef.current, reqEpoch = adapterEpochRef.current;
                     const currentMod = rawProfileModelRead?.status === 'ready' ? rawProfileModelRead.value : undefined;
+                    const connection = profileModelRead.status === 'ready'
+                      ? profileModelRead.value.connections.find(c => c.id === saveInput.draft.connectionId) : undefined;
+                    if (!connection || connection.status === 'unavailable' || connection.status === 'offline' ||
+                      currentMod?.modelRevision !== saveInput.expectedRevision ||
+                      !connection.models.some(m => m.id === saveInput.draft.modelId) ||
+                      !connection.meteringOwners.some(o => o.id === saveInput.draft.meteringOwnerId)) {
+                      return { status: 'failed', message: '连接或模型不可用，请重新读取。' };
+                    }
                     const res = await runWb30(reqAdapter, reqEpoch, () => reqAdapter.wb30.patchBotModel(saveInput.botId, {
                       operationId: makeWb30OperationId('mod'),
                       space: profileActiveSpace,
@@ -5262,6 +5254,10 @@ export function UnifiedWorkbench({
                       }
                       return mapWb30ProfileWriteError(res);
                     }
+                    setWb30BotModels(prev => ({ ...prev, [saveInput.botId]: { status: 'loading' } }));
+                    setWb30BotOverviews(prev => prev[saveInput.botId] ? {
+                      ...prev, [saveInput.botId]: { ...prev[saveInput.botId]!, modelRevision: res.data.modelRevision },
+                    } : prev);
                     setProfileReloadVersion((v) => v + 1);
                     return { status: 'saved', revision: res.data.modelRevision };
                   }}
@@ -5434,6 +5430,24 @@ export function UnifiedWorkbench({
                 </div>
               )}
             </div>
+            {ordinary && page === 'profile' && profileTab === 'model' && profileBotId && index && (
+              <div className="wb30-catalog-tools">
+                <button aria-pressed={!usageProject} onClick={() => setUsageProject(false)}>个人用量</button>
+                {currentProject && <button aria-pressed={usageProject} onClick={() => setUsageProject(true)}>当前项目用量</button>}
+                <select aria-label="近期对话" value="" onChange={event => {
+                  const conversationId = event.target.value;
+                  const entry = recentById.get(conversationId);
+                  if (entry) guardProfileLeave(() => openConversationItem({
+                    botId: profileBotId, conversationId, space: usageSpace,
+                  }, entry));
+                }}>
+                  <option value="">近期对话</option>
+                  {[...recentById].map(([id, e]) => <option key={id} value={id}>
+                    {dateTime(e.recordedAt)} · {e.actualModelVersion} · {e.requestId.slice(-6)}
+                  </option>)}
+                </select>
+              </div>
+            )}
             {hasStoryOverlay && (page === 'bots' || page === 'profile') && !writeLocked && index && (
               <div className="wb30-catalog-tools">
                 <button onClick={() => launch('manage')}>旧版 Bot 配置 · 独立演练</button>
