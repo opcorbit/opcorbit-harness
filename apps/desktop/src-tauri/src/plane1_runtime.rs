@@ -3,12 +3,13 @@ use crate::ipc_gateway::{parse_bounded_http_response, SanitizedSessionView};
 use crate::security::SecurityError;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::{mpsc, Mutex};
+use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -78,6 +79,121 @@ struct ReadySignal {
     pid: Option<u32>,
 }
 
+/// Owns a managed Plane 1 child subprocess (and Unix process group `pgid`); `Drop` reaps it via
+/// `-TERM` (1500ms) -> `-KILL`. Callers MUST move out of `self.state` mutex before dropping (S2-09).
+pub(crate) struct ManagedChildGuard {
+    child: Option<Child>,
+    #[cfg(unix)]
+    pgid: u32,
+}
+impl ManagedChildGuard {
+    pub(crate) fn new(child: Child) -> Self {
+        #[cfg(unix)]
+        let pgid = child.id();
+        Self { child: Some(child), #[cfg(unix)] pgid }
+    }
+    pub(crate) fn pid(&self) -> Option<u32> {
+        self.child.as_ref().map(Child::id)
+    }
+    fn try_wait_exited(&mut self) -> bool {
+        self.child.as_mut().map(|c| !matches!(c.try_wait(), Ok(None))).unwrap_or(true)
+    }
+}
+impl Drop for ManagedChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            #[cfg(unix)]
+            kill_and_wait_child_pgid(&mut child, self.pgid);
+            #[cfg(not(unix))]
+            kill_and_wait_child(&mut child);
+        }
+    }
+}
+
+/// Algebraic ownership (PR-1b): `External` has NO `Child`/PID field so exit/shutdown can never kill it.
+enum RuntimeOwnership {
+    Managed(ManagedChildGuard),
+    External { endpoint_origin: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ManagedSpawnKey {
+    instance_before: u64,
+    handshake_generation: u64,
+    canonical_data_dir: PathBuf,
+}
+
+struct ManagedSpawnFlight {
+    result: Mutex<Option<Result<u64, SecurityError>>>,
+    cvar: Condvar,
+}
+impl ManagedSpawnFlight {
+    fn new() -> Self { Self { result: Mutex::new(None), cvar: Condvar::new() } }
+    fn complete(&self, outcome: Result<u64, SecurityError>) {
+        if let Ok(mut g) = self.result.lock() {
+            if g.is_none() {
+                *g = Some(outcome);
+                self.cvar.notify_all();
+            }
+        }
+    }
+    fn wait(&self) -> Result<u64, SecurityError> {
+        let g = self.result.lock().map_err(|_| SecurityError::new("RUNTIME_LOCK_POISONED", "Single-flight lock poisoned"))?;
+        let g = self.cvar.wait_while(g, |s| s.is_none()).map_err(|_| SecurityError::new("RUNTIME_LOCK_POISONED", "Single-flight wait poisoned"))?;
+        g.clone().unwrap_or_else(|| Err(SecurityError::new("RUNTIME_SPAWN_ABORTED", "Single-flight aborted")))
+    }
+}
+
+fn remove_matching_flight(
+    map: &mut HashMap<ManagedSpawnKey, Arc<ManagedSpawnFlight>>,
+    key: &ManagedSpawnKey,
+    flight: &Arc<ManagedSpawnFlight>,
+) {
+    if map.get(key).is_some_and(|e| Arc::ptr_eq(e, flight)) {
+        map.remove(key);
+    }
+}
+
+fn notify_flights(flights: Vec<Arc<ManagedSpawnFlight>>, code: &str, msg: &str) {
+    for flight in flights {
+        flight.complete(Err(SecurityError::new(code, msg)));
+    }
+}
+
+struct SingleFlightLeaderGuard<'a> {
+    state: &'a Mutex<RuntimeManagerInner>,
+    key: ManagedSpawnKey,
+    flight: Arc<ManagedSpawnFlight>,
+    removed: bool,
+    outcome: Option<Result<u64, SecurityError>>,
+}
+impl Drop for SingleFlightLeaderGuard<'_> {
+    fn drop(&mut self) {
+        if !self.removed {
+            if let Ok(mut inner) = self.state.lock() {
+                remove_matching_flight(&mut inner.in_flight_spawns, &self.key, &self.flight);
+            }
+        }
+        let outcome = self.outcome.take().unwrap_or_else(|| {
+            Err(SecurityError::new("RUNTIME_SPAWN_ABORTED", "Managed runtime leader aborted"))
+        });
+        self.flight.complete(outcome);
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct ManagedSpawnLaunch {
+    pub(crate) api_base_url: String,
+    pub(crate) session_token: String,
+    pub(crate) human_confirm_hmac_secret: String,
+    pub(crate) child: ManagedChildGuard,
+    pub(crate) runtime_pid: Option<u32>,
+}
+#[cfg(test)]
+type ManagedSpawnHook = Arc<dyn Fn(&Path) -> Result<ManagedSpawnLaunch, SecurityError> + Send + Sync>;
+
+type ProbeTicket = (u64, u64, String, String);
+
 struct ActiveRuntime {
     api_base_url: String,
     session_token: String,
@@ -85,8 +201,17 @@ struct ActiveRuntime {
     /// Strictly NEVER exposed to the WebView renderer!
     human_confirm_hmac_secret: String,
     execution_mode: String,
-    child: Option<Child>,
+    ownership: RuntimeOwnership,
     runtime_pid: Option<u32>,
+}
+
+impl ActiveRuntime {
+    fn origin_url(&self) -> &str {
+        match &self.ownership {
+            RuntimeOwnership::External { endpoint_origin } => endpoint_origin.as_str(),
+            RuntimeOwnership::Managed(_) => self.api_base_url.as_str(),
+        }
+    }
 }
 
 struct RuntimeManagerInner {
@@ -100,6 +225,9 @@ struct RuntimeManagerInner {
     next_attach_seq: u64,
     latest_attach_seq: u64,
     shutting_down: bool,
+    /// PR-1b (S2-15 + Fix R1): Out-of-lock managed spawns deduplicated strictly by
+    /// `(instance_before, handshake_generation, canonical_data_dir)`.
+    in_flight_spawns: HashMap<ManagedSpawnKey, Arc<ManagedSpawnFlight>>,
 }
 
 impl RuntimeManagerInner {
@@ -114,6 +242,7 @@ impl RuntimeManagerInner {
             next_attach_seq: 0,
             latest_attach_seq: 0,
             shutting_down: false,
+            in_flight_spawns: HashMap::new(),
         }
     }
 
@@ -123,11 +252,36 @@ impl RuntimeManagerInner {
         self.min_valid_probe_seq = self.next_probe_seq;
         self.latest_completed_probe_seq = self.next_probe_seq;
     }
+
+    fn drain_flights(&mut self) -> Vec<Arc<ManagedSpawnFlight>> {
+        self.in_flight_spawns.drain().map(|(_, f)| f).collect()
+    }
+
+    fn next_probe_or_take_dead(&mut self) -> (Option<ProbeTicket>, Option<ActiveRuntime>) {
+        if let Some(active) = self.active.as_mut() {
+            let exited = match &mut active.ownership {
+                RuntimeOwnership::Managed(g) => g.try_wait_exited(),
+                RuntimeOwnership::External { .. } => false,
+            };
+            if exited {
+                let dead = self.active.take();
+                self.advance_instance_and_invalidate_probes();
+                return (None, dead);
+            }
+            let url = active.origin_url().to_string();
+            let tok = active.session_token.clone();
+            self.next_probe_seq = self.next_probe_seq.saturating_add(1);
+            return (Some((self.runtime_instance_id, self.next_probe_seq, url, tok)), None);
+        }
+        (None, None)
+    }
 }
 
 pub struct Plane1RuntimeManager {
     state: Mutex<RuntimeManagerInner>,
     session_lock_reason: Mutex<Option<String>>,
+    #[cfg(test)]
+    managed_spawner: Option<ManagedSpawnHook>,
 }
 
 impl Default for Plane1RuntimeManager {
@@ -141,7 +295,41 @@ impl Plane1RuntimeManager {
         Self {
             state: Mutex::new(RuntimeManagerInner::new()),
             session_lock_reason: Mutex::new(None),
+            #[cfg(test)]
+            managed_spawner: None,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_managed_spawner_for_test<F>(spawner: F) -> Self
+    where
+        F: Fn(&Path) -> Result<ManagedSpawnLaunch, SecurityError> + Send + Sync + 'static,
+    {
+        Self {
+            state: Mutex::new(RuntimeManagerInner::new()),
+            session_lock_reason: Mutex::new(None),
+            managed_spawner: Some(Arc::new(spawner)),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn try_lock_state_for_test(&self) -> bool {
+        self.state.try_lock().is_ok()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn in_flight_max_refcount_for_test(&self) -> usize {
+        self.state
+            .lock()
+            .ok()
+            .and_then(|inner| inner.in_flight_spawns.values().map(Arc::strong_count).max())
+            .unwrap_or(0)
+    }
+
+    fn lock_state(&self) -> Result<MutexGuard<'_, RuntimeManagerInner>, SecurityError> {
+        self.state.lock().map_err(|_| {
+            SecurityError::new("RUNTIME_LOCK_POISONED", "Plane 1 runtime state lock poisoned")
+        })
     }
 
     /// Checks shutdown, session lock, and superseded handshake generation under `self.state.lock()`.
@@ -162,26 +350,36 @@ impl Plane1RuntimeManager {
     }
 
     /// Locks runtime fail-closed (optionally scoped to `expected_handshake_gen`). Lock order: `state -> session_lock_reason`.
+    /// S2-09: `take()` active runtime out of `self.state` lock and `drop` strictly AFTER unlock.
     fn lock_session_fail_closed_inner(&self, expected_handshake_gen: Option<u64>, reason: String) {
         let is_exiting = reason == "APP_EXITING";
-        let taken_child = self.state.lock().ok().and_then(|mut inner| {
-            if expected_handshake_gen.is_some_and(|g| inner.active_handshake_session_generation > g) {
-                return None;
-            }
-            if is_exiting {
-                inner.shutting_down = true;
-            }
-            if let Ok(mut lock_guard) = self.session_lock_reason.lock() {
-                if lock_guard.as_deref() != Some("APP_EXITING") {
-                    *lock_guard = Some(reason);
+        let (taken_active, aborted_flights) = self
+            .state
+            .lock()
+            .ok()
+            .and_then(|mut inner| {
+                if expected_handshake_gen.is_some_and(|g| inner.active_handshake_session_generation > g) {
+                    return None;
                 }
-            }
-            inner.advance_instance_and_invalidate_probes();
-            inner.active.take().and_then(|mut a| a.child.take())
-        });
-        if let Some(mut child) = taken_child {
-            kill_and_wait_child(&mut child);
-        }
+                if is_exiting {
+                    inner.shutting_down = true;
+                }
+                if let Ok(mut lock_guard) = self.session_lock_reason.lock() {
+                    if lock_guard.as_deref() != Some("APP_EXITING") {
+                        *lock_guard = Some(reason);
+                    }
+                }
+                inner.advance_instance_and_invalidate_probes();
+                let flights = inner.drain_flights();
+                Some((inner.active.take(), flights))
+            })
+            .unwrap_or((None, Vec::new()));
+        notify_flights(
+            aborted_flights,
+            "SESSION_REVOKED_OR_LOCKED",
+            "Desktop session locked while managed runtime spawn was in flight",
+        );
+        drop(taken_active);
     }
 
     pub fn lock_session_fail_closed(&self, reason: impl Into<String>) {
@@ -193,11 +391,26 @@ impl Plane1RuntimeManager {
     }
 
     pub(crate) fn begin_session_handshake(&self, session_gen: u64) {
-        if let Ok(mut inner) = self.state.lock() {
-            inner.next_probe_seq = inner.next_probe_seq.saturating_add(1);
-            inner.min_valid_probe_seq = inner.next_probe_seq;
-            inner.active_handshake_session_generation = inner.active_handshake_session_generation.max(session_gen);
-        }
+        let drained = self
+            .state
+            .lock()
+            .ok()
+            .map(|mut inner| {
+                inner.next_probe_seq = inner.next_probe_seq.saturating_add(1);
+                inner.min_valid_probe_seq = inner.next_probe_seq;
+                if session_gen > inner.active_handshake_session_generation {
+                    inner.active_handshake_session_generation = session_gen;
+                    inner.drain_flights()
+                } else {
+                    Vec::new()
+                }
+            })
+            .unwrap_or_default();
+        notify_flights(
+            drained,
+            "STALE_RUNTIME_ATTACH",
+            "Superseded by newer session handshake generation",
+        );
     }
 
     pub(crate) fn unlock_for_new_session(&self) {
@@ -265,120 +478,15 @@ impl Plane1RuntimeManager {
             });
         }
 
-        let external_probe_target: Option<(u64, u64, String, String)> = {
-            let mut inner = self.state.lock().map_err(|_| {
-                SecurityError::new("RUNTIME_LOCK_POISONED", "Plane 1 runtime state lock poisoned")
-            })?;
+        let (probe_target, dead_active) = {
+            let mut inner = self.lock_state()?;
             self.check_runtime_mutation_guard(&inner, session_generation, "STALE_RUNTIME_PROBE")?;
-
-            if let Some(active) = inner.active.as_mut() {
-                if let Some(child) = active.child.as_mut() {
-                    match child.try_wait() {
-                        Ok(None) => {
-                            return Ok(build_sanitized_session_view(
-                                active,
-                                auth_summary,
-                                authenticated,
-                                session_generation,
-                            ));
-                        }
-                        Ok(Some(_)) | Err(_) => {
-                            kill_and_wait_child(child);
-                            inner.active = None;
-                            inner.advance_instance_and_invalidate_probes();
-                            None
-                        }
-                    }
-                } else {
-                    let probe_url = active.api_base_url.clone();
-                    let probe_token = active.session_token.clone();
-                    inner.next_probe_seq = inner.next_probe_seq.saturating_add(1);
-                    let my_probe_seq = inner.next_probe_seq;
-                    let probed_instance_id = inner.runtime_instance_id;
-                    Some((probed_instance_id, my_probe_seq, probe_url, probe_token))
-                }
-            } else {
-                None
-            }
+            inner.next_probe_or_take_dead()
         };
+        drop(dead_active);
 
-        // P1-A + Bugbot #5109416173: Execute external health probe OUTSIDE `self.state` mutex,
-        // then guard result application with BOTH `runtime_instance_id` AND `probe_seq` so a
-        // late/stale 503 or 200 NEVER clears or overwrites a newer/healthy runtime instance!
-        if let Some((probed_instance_id, my_probe_seq, probe_url, probe_token)) =
-            external_probe_target
-        {
-            let probe_res = probe_loopback_runtime_health(
-                &probe_url,
-                &probe_token,
-                Duration::from_millis(HEALTH_PROBE_TIMEOUT_MS),
-            );
-            let mut inner = self.state.lock().map_err(|_| {
-                SecurityError::new("RUNTIME_LOCK_POISONED", "Plane 1 runtime state lock poisoned")
-            })?;
-
-            // Fail closed if locked, exiting, or superseded while probing
-            self.check_runtime_mutation_guard(&inner, session_generation, "STALE_RUNTIME_PROBE")?;
-
-            // Case 1: Runtime instance was replaced, cleared, or restarted while this probe was in flight!
-            if inner.runtime_instance_id != probed_instance_id {
-                return Err(SecurityError::new(
-                    "STALE_RUNTIME_PROBE",
-                    "Runtime instance changed while health probe was in flight",
-                ));
-            }
-
-            // Case 1b (R5-01 / Bugbot #5109642343): A newer session handshake started after this
-            // probe was dispatched -> NEVER clear `inner.active` or bump `runtime_instance_id`!
-            if my_probe_seq < inner.min_valid_probe_seq {
-                return Err(SecurityError::new(
-                    "STALE_RUNTIME_PROBE",
-                    "Health probe predates active session handshake and cannot mutate runtime state",
-                ));
-            }
-
-            // Case 2: A newer probe on the SAME runtime instance already completed before this one!
-            if my_probe_seq < inner.latest_completed_probe_seq {
-                if let Some(active) = inner.active.as_ref() {
-                    return Ok(build_sanitized_session_view(
-                        active,
-                        auth_summary,
-                        authenticated,
-                        session_generation,
-                    ));
-                }
-                return Err(probe_res.err().unwrap_or_else(|| {
-                    SecurityError::new(
-                        "RUNTIME_UNHEALTHY",
-                        "Newer health probe already cleared runtime instance",
-                    )
-                }));
-            }
-
-            // Case 3: This probe is authoritative for `probed_instance_id` -> advance watermark & apply!
-            inner.latest_completed_probe_seq = my_probe_seq;
-            match probe_res {
-                Ok(health) => {
-                    if let Some(active) = inner.active.as_mut() {
-                        active.execution_mode = health.execution_mode;
-                        return Ok(build_sanitized_session_view(
-                            active,
-                            auth_summary,
-                            authenticated,
-                            session_generation,
-                        ));
-                    }
-                    return Err(SecurityError::new(
-                        "SESSION_REVOKED_OR_LOCKED",
-                        "Runtime state was cleared during health verification",
-                    ));
-                }
-                Err(err) => {
-                    inner.active = None;
-                    inner.advance_instance_and_invalidate_probes();
-                    return Err(err);
-                }
-            }
+        if let Some(ticket) = probe_target {
+            return self.verify_existing_runtime_health(ticket, auth_summary, authenticated, session_generation);
         }
 
         // Optional external pre-started loopback runtime (strictly loopback validated + health-gated)
@@ -402,20 +510,162 @@ impl Plane1RuntimeManager {
             );
         }
 
-        let mut inner = self.state.lock().map_err(|_| {
-            SecurityError::new("RUNTIME_LOCK_POISONED", "Plane 1 runtime state lock poisoned")
-        })?;
-        self.check_runtime_mutation_guard(&inner, session_generation, "STALE_RUNTIME_PROBE")?;
-        let spawned = spawn_managed_plane1_server(data_dir)?;
-        let view = build_sanitized_session_view(
-            &spawned,
-            auth_summary,
-            authenticated,
-            session_generation,
+        self.ensure_managed_started_single_flight(data_dir, auth_summary, authenticated, session_generation)
+    }
+
+    fn verify_existing_runtime_health(
+        &self,
+        (probed_instance_id, my_probe_seq, probe_url, probe_token): ProbeTicket,
+        auth_summary: Option<&PartitionAuthStatusSummary>,
+        authenticated: bool,
+        session_generation: u64,
+    ) -> Result<SanitizedSessionView, SecurityError> {
+        let probe_res = probe_loopback_runtime_health(
+            &probe_url,
+            &probe_token,
+            Duration::from_millis(HEALTH_PROBE_TIMEOUT_MS),
         );
-        inner.active = Some(spawned);
-        inner.advance_instance_and_invalidate_probes();
-        Ok(view)
+        let mut failed_active: Option<ActiveRuntime> = None;
+        let outcome = {
+            let mut inner = self.lock_state()?;
+            self.check_runtime_mutation_guard(&inner, session_generation, "STALE_RUNTIME_PROBE")?;
+            if inner.runtime_instance_id != probed_instance_id {
+                Err(SecurityError::new("STALE_RUNTIME_PROBE", "Runtime instance changed while health probe was in flight"))
+            } else if my_probe_seq < inner.min_valid_probe_seq {
+                Err(SecurityError::new("STALE_RUNTIME_PROBE", "Health probe predates active session handshake and cannot mutate runtime state"))
+            } else if my_probe_seq < inner.latest_completed_probe_seq {
+                match inner.active.as_ref() {
+                    Some(active) => Ok(build_sanitized_session_view(active, auth_summary, authenticated, session_generation)),
+                    None => Err(probe_res.err().unwrap_or_else(|| SecurityError::new("RUNTIME_UNHEALTHY", "Newer health probe already cleared runtime instance"))),
+                }
+            } else {
+                inner.latest_completed_probe_seq = my_probe_seq;
+                match probe_res {
+                    Ok(health) => match inner.active.as_mut() {
+                        Some(active) => {
+                            active.execution_mode = health.execution_mode;
+                            Ok(build_sanitized_session_view(active, auth_summary, authenticated, session_generation))
+                        }
+                        None => Err(SecurityError::new("SESSION_REVOKED_OR_LOCKED", "Runtime state was cleared during health verification")),
+                    },
+                    Err(err) => {
+                        failed_active = inner.active.take();
+                        inner.advance_instance_and_invalidate_probes();
+                        Err(err)
+                    }
+                }
+            }
+        };
+        drop(failed_active);
+        outcome
+    }
+
+    fn spawn_managed_runtime_out_of_lock(&self, dir: &Path) -> Result<ActiveRuntime, SecurityError> {
+        #[cfg(test)]
+        if let Some(ref hook) = self.managed_spawner {
+            let l = hook(dir)?;
+            return finalize_managed_launch(l.api_base_url, l.session_token, l.human_confirm_hmac_secret, l.child, l.runtime_pid);
+        }
+        spawn_managed_plane1_server(dir)
+    }
+
+    /// PR-1b (S2-02 + S2-09 + S2-15 + Fix R1): Out-of-lock managed daemon startup deduplicated strictly
+    /// by `(instance_before, handshake_generation, canonical_data_dir)` with bidirectional CAS publish.
+    fn ensure_managed_started_single_flight(
+        &self,
+        data_dir: &Path,
+        auth_summary: Option<&PartitionAuthStatusSummary>,
+        authenticated: bool,
+        session_generation: u64,
+    ) -> Result<SanitizedSessionView, SecurityError> {
+        enum FlightRole {
+            Leader(ManagedSpawnKey, Arc<ManagedSpawnFlight>, u64),
+            Follower(Arc<ManagedSpawnFlight>),
+            Probe(ProbeTicket),
+            Dead(Option<ActiveRuntime>),
+        }
+
+        let canonical_data_dir = canonicalize_spawn_data_dir(data_dir)?;
+        for _ in 0..2 {
+            let role = {
+                let mut inner = self.lock_state()?;
+                self.check_runtime_mutation_guard(&inner, session_generation, "STALE_RUNTIME_PROBE")?;
+                let (ticket, dead) = inner.next_probe_or_take_dead();
+                if let Some(t) = ticket {
+                    FlightRole::Probe(t)
+                } else if dead.is_some() {
+                    FlightRole::Dead(dead)
+                } else {
+                    let key = ManagedSpawnKey {
+                        instance_before: inner.runtime_instance_id,
+                        handshake_generation: inner.active_handshake_session_generation,
+                        canonical_data_dir: canonical_data_dir.clone(),
+                    };
+                    if let Some(flight) = inner.in_flight_spawns.get(&key) {
+                        FlightRole::Follower(Arc::clone(flight))
+                    } else {
+                        let flight = Arc::new(ManagedSpawnFlight::new());
+                        inner.in_flight_spawns.insert(key.clone(), Arc::clone(&flight));
+                        inner.next_attach_seq = inner.next_attach_seq.saturating_add(1);
+                        let seq = inner.next_attach_seq;
+                        inner.latest_attach_seq = seq;
+                        FlightRole::Leader(key, flight, seq)
+                    }
+                }
+            };
+
+            match role {
+                FlightRole::Dead(dead) => { drop(dead); continue; }
+                FlightRole::Probe(ticket) => {
+                    return self.verify_existing_runtime_health(ticket, auth_summary, authenticated, session_generation);
+                }
+                FlightRole::Follower(flight) => {
+                    let published_id = flight.wait()?;
+                    let inner = self.lock_state()?;
+                    self.check_runtime_mutation_guard(&inner, session_generation, "STALE_RUNTIME_ATTACH")?;
+                    if inner.runtime_instance_id != published_id {
+                        return Err(SecurityError::new("STALE_RUNTIME_ATTACH", "Managed runtime instance changed after single-flight spawn"));
+                    }
+                    let active = inner.active.as_ref().ok_or_else(|| {
+                        SecurityError::new("RUNTIME_UNHEALTHY", "Managed runtime cleared after single-flight spawn")
+                    })?;
+                    return Ok(build_sanitized_session_view(active, auth_summary, authenticated, session_generation));
+                }
+                FlightRole::Leader(key, flight, my_attach_seq) => {
+                    let mut leader_guard = SingleFlightLeaderGuard {
+                        state: &self.state, key: key.clone(), flight: Arc::clone(&flight), removed: false, outcome: None,
+                    };
+                    let spawned = match self.spawn_managed_runtime_out_of_lock(&canonical_data_dir) {
+                        Ok(rt) => rt,
+                        Err(err) => { leader_guard.outcome = Some(Err(err.clone())); return Err(err); }
+                    };
+                    let (publish_res, drop_out_of_lock, superseded_flights) = {
+                        let mut inner = self.lock_state()?;
+                        remove_matching_flight(&mut inner.in_flight_spawns, &key, &flight);
+                        leader_guard.removed = true;
+                        if let Err(lock_err) = self.check_runtime_mutation_guard(&inner, session_generation, "STALE_RUNTIME_ATTACH") {
+                            (Err(lock_err), Some(spawned), Vec::new())
+                        } else if inner.runtime_instance_id != key.instance_before
+                            || my_attach_seq < inner.latest_attach_seq
+                        {
+                            (Err(SecurityError::new("STALE_RUNTIME_ATTACH", "Managed runtime spawn superseded while starting")), Some(spawned), Vec::new())
+                        } else {
+                            let view = build_sanitized_session_view(&spawned, auth_summary, authenticated, session_generation);
+                            let replaced = inner.active.replace(spawned);
+                            inner.advance_instance_and_invalidate_probes();
+                            (Ok((view, inner.runtime_instance_id)), replaced, inner.drain_flights())
+                        }
+                    };
+                    // Notify followers/superseded flights and drop any orphaned/replaced ManagedChildGuard OUTSIDE lock!
+                    leader_guard.outcome = Some(publish_res.as_ref().map(|(_, id)| *id).map_err(Clone::clone));
+                    drop(leader_guard);
+                    notify_flights(superseded_flights, "STALE_RUNTIME_ATTACH", "Managed runtime spawn superseded by published instance");
+                    drop(drop_out_of_lock);
+                    return publish_res.map(|(view, _)| view);
+                }
+            }
+        }
+        Err(SecurityError::new("STALE_RUNTIME_PROBE", "Managed runtime transitioned repeatedly during startup"))
     }
 
     pub fn ensure_external_started(
@@ -485,9 +735,7 @@ impl Plane1RuntimeManager {
         }
 
         let (instance_before, my_attach_seq) = {
-            let mut inner = self.state.lock().map_err(|_| {
-                SecurityError::new("RUNTIME_LOCK_POISONED", "Plane 1 runtime state lock poisoned")
-            })?;
+            let mut inner = self.lock_state()?;
             self.check_runtime_mutation_guard(&inner, session_generation, "STALE_RUNTIME_ATTACH")?;
             inner.next_attach_seq = inner.next_attach_seq.saturating_add(1);
             let seq = inner.next_attach_seq;
@@ -496,56 +744,56 @@ impl Plane1RuntimeManager {
         };
 
         // Fail-closed loopback health gate OUTSIDE `self.state` mutex:
-        let health = match probe_loopback_runtime_health(&trimmed_url, &session_token, probe_timeout)
-        {
+        let health = match probe_loopback_runtime_health(&trimmed_url, &session_token, probe_timeout) {
             Ok(snapshot) => snapshot,
             Err(err) => {
-                if let Ok(mut inner) = self.state.lock() {
-                    if self
-                        .check_runtime_mutation_guard(
-                            &inner,
-                            session_generation,
-                            "STALE_RUNTIME_ATTACH",
-                        )
-                        .is_ok()
-                        && inner.runtime_instance_id == instance_before
-                        && my_attach_seq >= inner.latest_attach_seq
-                    {
-                        inner.active = None;
-                        inner.advance_instance_and_invalidate_probes();
-                    }
-                }
+                let (cleared, aborted_flights) = self
+                    .state
+                    .lock()
+                    .ok()
+                    .and_then(|mut inner| {
+                        if self.check_runtime_mutation_guard(&inner, session_generation, "STALE_RUNTIME_ATTACH").is_ok()
+                            && inner.runtime_instance_id == instance_before
+                            && my_attach_seq >= inner.latest_attach_seq
+                        {
+                            let taken = inner.active.take();
+                            inner.advance_instance_and_invalidate_probes();
+                            Some((taken, inner.drain_flights()))
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or((None, Vec::new()));
+                notify_flights(aborted_flights, "STALE_RUNTIME_ATTACH", "Runtime instance advanced after external probe failure");
+                drop(cleared);
                 return Err(err);
             }
         };
 
-        let mut inner = self.state.lock().map_err(|_| {
-            SecurityError::new("RUNTIME_LOCK_POISONED", "Plane 1 runtime state lock poisoned")
-        })?;
-        self.check_runtime_mutation_guard(&inner, session_generation, "STALE_RUNTIME_ATTACH")?;
-        if inner.runtime_instance_id != instance_before || my_attach_seq < inner.latest_attach_seq {
-            return Err(SecurityError::new(
-                "STALE_RUNTIME_ATTACH",
-                "External runtime attach was superseded while health probe was in flight",
-            ));
-        }
-
         let active = ActiveRuntime {
-            api_base_url: trimmed_url,
+            api_base_url: trimmed_url.clone(),
             session_token,
             human_confirm_hmac_secret,
             execution_mode: health.execution_mode,
-            child: None,
+            ownership: RuntimeOwnership::External { endpoint_origin: trimmed_url },
             runtime_pid: None,
         };
-        let view = build_sanitized_session_view(
-            &active,
-            auth_summary,
-            authenticated,
-            session_generation,
-        );
-        inner.active = Some(active);
-        inner.advance_instance_and_invalidate_probes();
+        let (view, replaced, superseded_flights) = {
+            let mut inner = self.lock_state()?;
+            self.check_runtime_mutation_guard(&inner, session_generation, "STALE_RUNTIME_ATTACH")?;
+            if inner.runtime_instance_id != instance_before || my_attach_seq < inner.latest_attach_seq {
+                return Err(SecurityError::new(
+                    "STALE_RUNTIME_ATTACH",
+                    "External runtime attach was superseded while health probe was in flight",
+                ));
+            }
+            let view = build_sanitized_session_view(&active, auth_summary, authenticated, session_generation);
+            let replaced = inner.active.replace(active);
+            inner.advance_instance_and_invalidate_probes();
+            (view, replaced, inner.drain_flights())
+        };
+        notify_flights(superseded_flights, "STALE_RUNTIME_ATTACH", "Managed runtime spawn superseded by external attach");
+        drop(replaced);
         Ok(view)
     }
 
@@ -555,9 +803,7 @@ impl Plane1RuntimeManager {
         bearer_assertion: Option<String>,
     ) -> Result<ActiveRuntimeCredentials, SecurityError> {
         self.assert_session_unlocked()?;
-        let inner = self.state.lock().map_err(|_| {
-            SecurityError::new("RUNTIME_LOCK_POISONED", "Plane 1 runtime state lock poisoned")
-        })?;
+        let inner = self.lock_state()?;
         let active = inner.active.as_ref().ok_or_else(|| {
             SecurityError::new(
                 "RUNTIME_NOT_STARTED",
@@ -565,7 +811,7 @@ impl Plane1RuntimeManager {
             )
         })?;
         Ok(ActiveRuntimeCredentials {
-            api_base_url: active.api_base_url.clone(),
+            api_base_url: active.origin_url().to_string(),
             session_token: active.session_token.clone(),
             bearer_assertion,
         })
@@ -668,9 +914,7 @@ impl Plane1RuntimeManager {
         // (do NOT hold Mutex across the blocking native OS confirmation dialog).
         self.assert_session_unlocked()?;
         let signing_secret = {
-            let inner = self.state.lock().map_err(|_| {
-                SecurityError::new("RUNTIME_LOCK_POISONED", "Plane 1 runtime state lock poisoned")
-            })?;
+            let inner = self.lock_state()?;
             let active = inner.active.as_ref().ok_or_else(|| {
                 SecurityError::new(
                     "RUNTIME_NOT_STARTED",
@@ -722,18 +966,25 @@ impl Plane1RuntimeManager {
         })
     }
 
+    /// S2-09: `take()` active runtime out of `self.state` lock and release mutex BEFORE `drop(...)`,
+    /// ensuring concurrent revoke/queries never block behind 1500ms graceful child teardown and
+    /// `RuntimeOwnership::External` never signals external processes.
     pub fn shutdown(&self) {
-        let taken_child = {
+        let (taken_active, aborted_flights) = {
             if let Ok(mut inner) = self.state.lock() {
                 inner.advance_instance_and_invalidate_probes();
-                inner.active.take().and_then(|mut a| a.child.take())
+                let flights = inner.drain_flights();
+                (inner.active.take(), flights)
             } else {
-                None
+                (None, Vec::new())
             }
         };
-        if let Some(mut child) = taken_child {
-            kill_and_wait_child(&mut child);
-        }
+        notify_flights(
+            aborted_flights,
+            "STALE_RUNTIME_ATTACH",
+            "Desktop runtime shut down while managed runtime spawn was in flight",
+        );
+        drop(taken_active);
     }
 }
 
@@ -763,6 +1014,7 @@ fn build_sanitized_session_view(
     } else {
         None
     };
+    let origin = active.origin_url().to_string();
 
     SanitizedSessionView {
         connected: effective_authenticated,
@@ -779,10 +1031,10 @@ fn build_sanitized_session_view(
         },
         execution_mode: active.execution_mode.clone(),
         transport_mode: "tauri_ipc_zero_credential".to_string(),
-        api_base_url: Some(active.api_base_url.clone()),
+        api_base_url: Some(origin.clone()),
         browser_target_url: Some(format!(
             "{}/__local-browser-target?tag=desktop-live",
-            active.api_base_url
+            origin
         )),
         runtime_pid: active.runtime_pid,
         allowed_origins: PLANE1_ALLOWED_ORIGINS
@@ -886,7 +1138,6 @@ pub fn validate_loopback_runtime_url(raw: &str) -> Result<String, SecurityError>
 
 fn validate_health_execution_mode(raw: Option<&serde_json::Value>) -> Result<String, SecurityError> {
     match raw {
-        None | Some(serde_json::Value::Null) => Ok("byos_internal_self_use".to_string()),
         Some(serde_json::Value::String(mode))
             if matches!(
                 mode.as_str(),
@@ -895,9 +1146,9 @@ fn validate_health_execution_mode(raw: Option<&serde_json::Value>) -> Result<Str
         {
             Ok(mode.clone())
         }
-        Some(_) => Err(SecurityError::new(
+        _ => Err(SecurityError::new(
             "RUNTIME_MALFORMED_HEALTH_PAYLOAD",
-            "Plane 1 health payload contains invalid executionMode",
+            "Plane 1 health payload missing or invalid executionMode",
         )),
     }
 }
@@ -1343,42 +1594,93 @@ fn locate_workspace_and_launcher() -> Result<(PathBuf, PathBuf, PathBuf), Securi
     ))
 }
 
-fn spawn_managed_plane1_server(data_dir: &Path) -> Result<ActiveRuntime, SecurityError> {
+fn canonicalize_spawn_data_dir(data_dir: &Path) -> Result<PathBuf, SecurityError> {
     fs::create_dir_all(data_dir).map_err(|err| {
         SecurityError::new(
             "IO_ERROR",
             format!("Unable to create Plane 1 runtime data_dir: {}", err),
         )
     })?;
+    Ok(fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf()))
+}
 
-    let (repo_root, tsx_cli, launcher_script) = locate_workspace_and_launcher()?;
-    let node_bin = locate_node_binary();
-    let session_token = generate_csprng_secret("p1tok", 24)?;
-    let human_confirm_hmac_secret = generate_csprng_secret("p1hcsec", 32)?;
+fn finalize_managed_launch(
+    api_base_url: String,
+    session_token: String,
+    human_confirm_hmac_secret: String,
+    child_guard: ManagedChildGuard,
+    runtime_pid: Option<u32>,
+) -> Result<ActiveRuntime, SecurityError> {
+    // `child_guard` is owned here: any validation or health-gate failure drops it immediately (0 orphans).
+    let validated_url = validate_loopback_runtime_url(&api_base_url)?;
+    let health = probe_loopback_runtime_health(
+        &validated_url,
+        &session_token,
+        Duration::from_millis(HEALTH_PROBE_TIMEOUT_MS),
+    )?;
+    let pid = runtime_pid.or_else(|| child_guard.pid());
+    Ok(ActiveRuntime {
+        api_base_url: validated_url,
+        session_token,
+        human_confirm_hmac_secret,
+        execution_mode: health.execution_mode,
+        ownership: RuntimeOwnership::Managed(child_guard),
+        runtime_pid: pid,
+    })
+}
+
+fn build_managed_plane1_command(
+    node_bin: &Path,
+    tsx_cli: &Path,
+    launcher_script: &Path,
+    repo_root: &Path,
+    data_dir: &Path,
+    session_token: &str,
+    human_confirm_hmac_secret: &str,
+) -> Command {
     let parent_pid = std::process::id().to_string();
-
-    let mut cmd = Command::new(&node_bin);
-    cmd.arg(&tsx_cli)
-        .arg(&launcher_script)
-        .current_dir(&repo_root)
+    let mut cmd = Command::new(node_bin);
+    cmd.arg(tsx_cli)
+        .arg(launcher_script)
+        .current_dir(repo_root)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .env("PLANE1_PORT", "0")
         .env("PLANE1_DATA_DIR", data_dir)
-        .env("PLANE1_REPO_ROOT", &repo_root)
-        .env("PLANE1_SESSION_TOKEN", &session_token)
-        .env("PLANE1_HUMAN_CONFIRM_HMAC_SECRET", &human_confirm_hmac_secret)
+        .env("PLANE1_REPO_ROOT", repo_root)
+        .env("PLANE1_SESSION_TOKEN", session_token)
+        .env("PLANE1_HUMAN_CONFIRM_HMAC_SECRET", human_confirm_hmac_secret)
         .env("PLANE1_REQUIRE_SIGNED_HUMAN_TICKET", "1")
+        .env("OPCORBIT_UNIFIED_WORKSPACE", "1")
         .env("OPCORBIT_PARENT_PID", &parent_pid)
         .env("PLANE1_ALLOWED_ORIGINS", PLANE1_ALLOWED_ORIGINS.join(","))
         .env("PLANE1_SERVE_HOST_APP", "1")
         .env("PLANE1_BOOTSTRAP_JSON_STDOUT", "1");
-
     #[cfg(unix)]
     {
         cmd.process_group(0);
     }
+    cmd
+}
+
+fn spawn_managed_plane1_server(data_dir: &Path) -> Result<ActiveRuntime, SecurityError> {
+    let data_dir = canonicalize_spawn_data_dir(data_dir)?;
+
+    let (repo_root, tsx_cli, launcher_script) = locate_workspace_and_launcher()?;
+    let node_bin = locate_node_binary();
+    let session_token = generate_csprng_secret("p1tok", 24)?;
+    let human_confirm_hmac_secret = generate_csprng_secret("p1hcsec", 32)?;
+
+    let mut cmd = build_managed_plane1_command(
+        &node_bin,
+        &tsx_cli,
+        &launcher_script,
+        &repo_root,
+        &data_dir,
+        &session_token,
+        &human_confirm_hmac_secret,
+    );
 
     let mut child = cmd.spawn().map_err(|err| {
         SecurityError::new(
@@ -1391,15 +1693,18 @@ fn spawn_managed_plane1_server(data_dir: &Path) -> Result<ActiveRuntime, Securit
         )
     })?;
 
-    let stdout = child.stdout.take().ok_or_else(|| {
-        kill_and_wait_child(&mut child);
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let child_guard = ManagedChildGuard::new(child);
+
+    let stdout = stdout.ok_or_else(|| {
         SecurityError::new(
             "RUNTIME_SPAWN_FAILED",
             "Plane1RuntimeServer stdout pipe unavailable",
         )
     })?;
 
-    if let Some(stderr) = child.stderr.take() {
+    if let Some(stderr) = stderr {
         thread::spawn(move || {
             let reader = BufReader::new(stderr);
             for _line in reader.lines() {
@@ -1422,80 +1727,71 @@ fn spawn_managed_plane1_server(data_dir: &Path) -> Result<ActiveRuntime, Securit
         }
     });
 
-    let ready = match rx.recv_timeout(Duration::from_secs(STARTUP_TIMEOUT_SECS)) {
-        Ok(sig) => sig,
-        Err(_) => {
-            kill_and_wait_child(&mut child);
-            return Err(SecurityError::new(
+    let ready = rx
+        .recv_timeout(Duration::from_secs(STARTUP_TIMEOUT_SECS))
+        .map_err(|_| {
+            SecurityError::new(
                 "RUNTIME_START_TIMEOUT",
                 format!(
                     "Managed Plane1RuntimeServer did not emit readiness signal within {}s",
                     STARTUP_TIMEOUT_SECS
                 ),
-            ));
-        }
-    };
+            )
+        })?;
 
-    let validated_url = match validate_loopback_runtime_url(&ready.url) {
-        Ok(url) => url,
-        Err(err) => {
-            kill_and_wait_child(&mut child);
-            return Err(err);
-        }
-    };
-
-    let health = match probe_loopback_runtime_health(
-        &validated_url,
-        &session_token,
-        Duration::from_millis(HEALTH_PROBE_TIMEOUT_MS),
-    ) {
-        Ok(snapshot) => snapshot,
-        Err(err) => {
-            kill_and_wait_child(&mut child);
-            return Err(err);
-        }
-    };
-
-    let runtime_pid = ready.pid.or(Some(child.id()));
-    Ok(ActiveRuntime {
-        api_base_url: validated_url,
+    finalize_managed_launch(
+        ready.url,
         session_token,
         human_confirm_hmac_secret,
-        execution_mode: health.execution_mode,
-        child: Some(child),
-        runtime_pid,
-    })
+        child_guard,
+        ready.pid,
+    )
+}
+
+#[cfg(unix)]
+fn send_pgid_signal(pgid: u32, sig: &str) -> bool {
+    if pgid == 0 {
+        return false;
+    }
+    Command::new("/bin/kill")
+        .args([sig, "--", &format!("-{}", pgid)])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+#[cfg(unix)]
+fn kill_and_wait_child_pgid(child: &mut Child, pgid: u32) {
+    // Terminate entire child process group (-pgid) cleanly first (1500ms grace), then SIGKILL fallback.
+    let _ = send_pgid_signal(pgid, "-TERM");
+    let mut leader_reaped = false;
+    let deadline = Instant::now() + Duration::from_millis(SHUTDOWN_GRACE_MS);
+    while Instant::now() < deadline {
+        if !leader_reaped && matches!(child.try_wait(), Ok(Some(_))) {
+            leader_reaped = true;
+        }
+        if leader_reaped && !send_pgid_signal(pgid, "-0") {
+            return;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    let _ = send_pgid_signal(pgid, "-KILL");
+    if !leader_reaped {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
 }
 
 pub fn kill_and_wait_child(child: &mut Child) {
-    let pid = child.id();
     #[cfg(unix)]
+    kill_and_wait_child_pgid(child, child.id());
+    #[cfg(not(unix))]
     {
-        // Terminate entire child process group (-pid) cleanly first (1500ms grace), then SIGKILL fallback.
-        let pgid_arg = format!("-{}", pid);
-        let _ = Command::new("/bin/kill")
-            .args(["-TERM", &pgid_arg])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-
-        let deadline = Instant::now() + Duration::from_millis(SHUTDOWN_GRACE_MS);
-        while Instant::now() < deadline {
-            if matches!(child.try_wait(), Ok(Some(_))) {
-                return;
-            }
-            thread::sleep(Duration::from_millis(25));
-        }
-
-        let _ = Command::new("/bin/kill")
-            .args(["-KILL", &pgid_arg])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        let _ = child.kill();
+        let _ = child.wait();
     }
-
-    let _ = child.kill();
-    let _ = child.wait();
 }
 
 #[cfg(test)]
@@ -1533,7 +1829,9 @@ mod tests {
             human_confirm_hmac_secret:
                 "p1hcsec_never_expose_to_webview_00000000000000000000000000000000".to_string(),
             execution_mode: "byos_internal_self_use".to_string(),
-            child: None,
+            ownership: RuntimeOwnership::External {
+                endpoint_origin: "http://127.0.0.1:49152".to_string(),
+            },
             runtime_pid: Some(4242),
         };
         let view = build_sanitized_session_view(&active, None, false, 0);
@@ -1570,7 +1868,9 @@ mod tests {
                 session_token: "p1tok_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
                 human_confirm_hmac_secret: test_secret.to_string(),
                 execution_mode: "byos_internal_self_use".to_string(),
-                child: None,
+                ownership: RuntimeOwnership::External {
+                    endpoint_origin: "http://127.0.0.1:49153".to_string(),
+                },
                 runtime_pid: None,
             });
             inner.runtime_instance_id += 1;
@@ -2266,5 +2566,675 @@ mod tests {
         let _ = TcpStream::connect(("127.0.0.1", port_503));
         srv_ok.join().expect("join srv_ok");
         srv_503.join().expect("join srv_503");
+    }
+
+    #[cfg(unix)]
+    fn is_pid_alive(pid: u32) -> bool {
+        Command::new("/bin/kill")
+            .args(["-0", &pid.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+
+    #[cfg(unix)]
+    fn wait_until_pid_dead(pid: u32, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if !is_pid_alive(pid) {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        !is_pid_alive(pid)
+    }
+
+    #[cfg(unix)]
+    fn wait_for_file(path: &Path, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if path.is_file() {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        path.is_file()
+    }
+
+    #[cfg(unix)]
+    fn spawn_sleep_in_own_pgroup() -> ManagedChildGuard {
+        let mut cmd = Command::new("/bin/sleep");
+        cmd.arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        cmd.process_group(0);
+        ManagedChildGuard::new(cmd.spawn().expect("spawn sleep child"))
+    }
+
+    /// Spawns a real child process in its own process group (`process_group(0)`) with a background
+    /// grandchild `/bin/sleep 30` and a `SIGTERM` trap that creates `term_seen` and waits for
+    /// `release_file` before exiting. Returns `(ManagedChildGuard, child_pid, grandchild_pid)`.
+    #[cfg(unix)]
+    fn spawn_trapped_pgroup_child(
+        dir: &Path,
+        tag: &str,
+    ) -> (ManagedChildGuard, u32, u32, PathBuf, PathBuf) {
+        let gc_pid_file = dir.join(format!("{}_gc.pid", tag));
+        let ready_file = dir.join(format!("{}_ready", tag));
+        let term_seen_file = dir.join(format!("{}_term_seen", tag));
+        let release_file = dir.join(format!("{}_release", tag));
+        let script = r#"
+/bin/sleep 30 &
+GC_PID=$!
+echo "$GC_PID" > "$1"
+trap 'touch "$3"; while [ ! -f "$4" ]; do /bin/sleep 0.02; done; exit 0' TERM
+touch "$2"
+while :; do /bin/sleep 0.05; done
+"#;
+        let mut cmd = Command::new("/bin/sh");
+        cmd.arg("-c")
+            .arg(script)
+            .arg("sh")
+            .arg(&gc_pid_file)
+            .arg(&ready_file)
+            .arg(&term_seen_file)
+            .arg(&release_file)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        cmd.process_group(0);
+        let child = cmd.spawn().expect("spawn trapped shell pgroup");
+        let child_pid = child.id();
+        let guard = ManagedChildGuard::new(child);
+        assert!(
+            wait_for_file(&ready_file, Duration::from_secs(3)),
+            "managed shell child did not reach ready state"
+        );
+        let gc_pid: u32 = fs::read_to_string(&gc_pid_file)
+            .expect("read grandchild pid")
+            .trim()
+            .parse()
+            .expect("parse grandchild pid");
+        assert!(is_pid_alive(child_pid), "child must be alive before shutdown");
+        assert!(is_pid_alive(gc_pid), "grandchild must be alive before shutdown");
+        (guard, child_pid, gc_pid, term_seen_file, release_file)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_e_byos_01_managed_shutdown_drops_pgroup_out_of_lock_and_external_service_untouched() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let data_dir = tmp.path().join("managed-data");
+        let byos_ok = r#"{"ok":true,"executionMode":"byos_internal_self_use"}"#;
+        let byok_ok = r#"{"ok":true,"executionMode":"byok"}"#;
+        let resp_byos = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            byos_ok.len(),
+            byos_ok
+        );
+        let resp_byok = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            byok_ok.len(),
+            byok_ok
+        );
+
+        // --- 1. Managed child + grandchild: alive reprobe hits /api/plane1/health, and shutdown()
+        //        releases `self.state` mutex BEFORE `kill_and_wait_child` executes! ---
+        let (managed_port, managed_rx, managed_srv) =
+            spawn_scripted_http_server(vec![resp_byos.clone(), resp_byok.clone()]);
+        let (guard, child_pid, gc_pid, term_seen_file, release_file) =
+            spawn_trapped_pgroup_child(tmp.path(), "e_byos_01");
+        let guard_slot = Arc::new(Mutex::new(Some(guard)));
+        let guard_slot_c = Arc::clone(&guard_slot);
+        let managed_url = format!("http://127.0.0.1:{}", managed_port);
+        let managed_url_c = managed_url.clone();
+
+        let mgr = Arc::new(Plane1RuntimeManager::with_managed_spawner_for_test(
+            move |_dir| {
+                let child = guard_slot_c
+                    .lock()
+                    .expect("slot")
+                    .take()
+                    .expect("single spawn expected");
+                Ok(ManagedSpawnLaunch {
+                    api_base_url: managed_url_c.clone(),
+                    session_token: "p1tok_e_byos_01_managed_00000000000000".to_string(),
+                    human_confirm_hmac_secret:
+                        "p1hcsec_e_byos_01_managed_11111111111111111111".to_string(),
+                    child,
+                    runtime_pid: Some(child_pid),
+                })
+            },
+        ));
+
+        let v1 = mgr.ensure_started(&data_dir).expect("initial managed start");
+        assert_eq!(v1.execution_mode, "byos_internal_self_use");
+        assert_eq!(v1.runtime_pid, Some(child_pid));
+        let _ = managed_rx.recv_timeout(Duration::from_secs(2)).expect("initial health req");
+
+        // Alive managed child MUST re-verify `/api/plane1/health` outside lock (NOT rely on try_wait only)
+        let v2 = mgr
+            .ensure_started(&data_dir)
+            .expect("alive managed reprobe must hit /api/plane1/health");
+        assert_eq!(v2.execution_mode, "byok");
+        let second_req = managed_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("second health req");
+        assert!(second_req.starts_with("GET /api/plane1/health HTTP/1.1"));
+        managed_srv.join().expect("join managed srv");
+
+        // Trigger shutdown() on background thread -> causal barrier proves `self.state` lock is FREE
+        // while `kill_and_wait_child` is waiting on the child's SIGTERM trap!
+        let mgr_shut = Arc::clone(&mgr);
+        let t_shut = thread::spawn(move || mgr_shut.shutdown());
+        assert!(
+            wait_for_file(&term_seen_file, Duration::from_secs(2)),
+            "E-BYOS-01: child must receive SIGTERM from ManagedChildGuard::drop"
+        );
+        assert!(
+            mgr.try_lock_state_for_test(),
+            "E-BYOS-01 / S2-09 violation: `self.state` mutex MUST be released BEFORE kill_and_wait_child"
+        );
+        fs::write(&release_file, b"ok").expect("release trapped child");
+        t_shut.join().expect("join shutdown");
+        assert!(
+            wait_until_pid_dead(child_pid, Duration::from_secs(2)),
+            "E-BYOS-01: managed child {} must be terminated and reaped",
+            child_pid
+        );
+        assert!(
+            wait_until_pid_dead(gc_pid, Duration::from_secs(2)),
+            "E-BYOS-01: managed grandchild {} in process group must be terminated",
+            gc_pid
+        );
+
+        // --- 2. Independent external loopback service: `shutdown()` MUST NOT signal or kill it! ---
+        let ext_proc_guard = spawn_sleep_in_own_pgroup();
+        let ext_pid = ext_proc_guard.pid().expect("external pid");
+        let (ext_listener, ext_port) = bind_ephemeral_loopback_listener();
+        let ext_stop = Arc::new(AtomicBool::new(false));
+        let ext_stop_c = Arc::clone(&ext_stop);
+        let ext_resp = resp_byos.clone();
+        let ext_srv = thread::spawn(move || {
+            let _ = ext_listener.set_nonblocking(true);
+            while !ext_stop_c.load(Ordering::SeqCst) {
+                match ext_listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut buf = [0u8; 512];
+                        let _ = stream.read(&mut buf);
+                        let _ = stream.write_all(ext_resp.as_bytes());
+                        let _ = stream.flush();
+                        let _ = stream.shutdown(std::net::Shutdown::Write);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let ext_url = format!("http://127.0.0.1:{}", ext_port);
+        let ext_tok = "p1tok_e_byos_01_external_0000000000000";
+        let ext_view = mgr
+            .ensure_external_started(
+                &ext_url,
+                ext_tok,
+                Some("p1hcsec_e_byos_01_external_111111111111111111"),
+            )
+            .expect("attach external");
+        assert_eq!(ext_view.api_base_url.as_deref(), Some(ext_url.as_str()));
+        assert!(matches!(
+            mgr.state.lock().expect("lock").active.as_ref().expect("active").ownership,
+            RuntimeOwnership::External { .. }
+        ));
+
+        mgr.shutdown();
+
+        // External process is STILL alive and external loopback HTTP server STILL serves 200 OK!
+        assert!(
+            is_pid_alive(ext_pid),
+            "E-BYOS-01 violation: shutdown() must NEVER kill external service process {}",
+            ext_pid
+        );
+        let post_health = probe_loopback_runtime_health(
+            &ext_url,
+            ext_tok,
+            Duration::from_millis(1000),
+        )
+        .expect("E-BYOS-01: external service must still respond 200 OK after shutdown()");
+        assert_eq!(post_health.execution_mode, "byos_internal_self_use");
+
+        ext_stop.store(true, Ordering::SeqCst);
+        ext_srv.join().expect("join ext srv");
+        drop(ext_proc_guard);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_e_byos_02_single_flight_s2_15_isolation_fail_closed_health_and_alive_reprobe_kill() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let data_dir = tmp.path().join("sf-data");
+        let ok_byos = r#"{"ok":true,"executionMode":"byos_internal_self_use"}"#;
+        let resp_ok = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            ok_byos.len(),
+            ok_byos
+        );
+        let resp_503 = "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: 12\r\nConnection: close\r\n\r\n{\"ok\":false}".to_string();
+
+        // --- A. Same `(instance_before, canonical_data_dir)` coalesces concurrent callers (spawn_count == 1),
+        //        and alive managed child failing later /api/plane1/health 503 is reaped out-of-lock! ---
+        {
+            let (port, _rx, srv) = spawn_scripted_http_server(vec![resp_ok.clone(), resp_503.clone()]);
+            let spawn_count = Arc::new(AtomicUsize::new(0));
+            let spawn_count_c = Arc::clone(&spawn_count);
+            let spawned_pid = Arc::new(Mutex::new(None::<u32>));
+            let spawned_pid_c = Arc::clone(&spawned_pid);
+            let (enter_tx, enter_rx) = mpsc::channel::<()>();
+            let (rel_tx, rel_rx) = mpsc::channel::<()>();
+            let rel_rx = Arc::new(Mutex::new(rel_rx));
+            let url = format!("http://127.0.0.1:{}", port);
+
+            let mgr = Arc::new(Plane1RuntimeManager::with_managed_spawner_for_test(
+                move |_dir| {
+                    spawn_count_c.fetch_add(1, Ordering::SeqCst);
+                    let child = spawn_sleep_in_own_pgroup();
+                    let pid = child.pid().expect("pid");
+                    *spawned_pid_c.lock().expect("pid") = Some(pid);
+                    let _ = enter_tx.send(());
+                    let _ = rel_rx
+                        .lock()
+                        .expect("rel")
+                        .recv_timeout(Duration::from_secs(3));
+                    Ok(ManagedSpawnLaunch {
+                        api_base_url: url.clone(),
+                        session_token: "p1tok_sf_a_000000000000000000000000".to_string(),
+                        human_confirm_hmac_secret:
+                            "p1hcsec_sf_a_11111111111111111111111111111".to_string(),
+                        child,
+                        runtime_pid: Some(pid),
+                    })
+                },
+            ));
+
+            let m1 = Arc::clone(&mgr);
+            let d1 = data_dir.clone();
+            let t1 = thread::spawn(move || m1.ensure_started(&d1));
+            enter_rx.recv_timeout(Duration::from_secs(2)).expect("leader entered");
+
+            // Launch follower on equivalent non-canonical path (`sf-data/.`) -> MUST coalesce!
+            let m2 = Arc::clone(&mgr);
+            let d2 = data_dir.join(".");
+            let t2 = thread::spawn(move || m2.ensure_started(&d2));
+
+            let wait_deadline = Instant::now() + Duration::from_secs(2);
+            while mgr.in_flight_max_refcount_for_test() < 4 && Instant::now() < wait_deadline {
+                thread::sleep(Duration::from_millis(10));
+            }
+            assert!(
+                mgr.in_flight_max_refcount_for_test() >= 4,
+                "follower must join existing `(instance_before, canonical_data_dir)` single-flight"
+            );
+
+            let _ = rel_tx.send(());
+            let v1 = t1.join().expect("join t1").expect("leader succeeds");
+            let v2 = t2.join().expect("join t2").expect("follower succeeds");
+            assert_eq!(spawn_count.load(Ordering::SeqCst), 1);
+            assert_eq!(v1.api_base_url, v2.api_base_url);
+            assert_eq!(v1.runtime_pid, v2.runtime_pid);
+            let pid = spawned_pid.lock().expect("pid").expect("recorded pid");
+            assert!(is_pid_alive(pid), "healthy managed child must remain alive");
+
+            // Alive managed child now returns HTTP 503 on `/api/plane1/health` -> fail-closed & reap child!
+            let err_503 = mgr
+                .ensure_started(&data_dir)
+                .expect_err("alive managed child returning 503 must fail closed");
+            assert_eq!(err_503.code, "RUNTIME_UNHEALTHY");
+            assert!(mgr.state.lock().expect("lock").active.is_none());
+            assert!(
+                wait_until_pid_dead(pid, Duration::from_secs(2)),
+                "unhealthy managed child {} must be reaped out-of-lock",
+                pid
+            );
+            srv.join().expect("join srv A");
+        }
+
+        // --- B. S2-15: Incrementing `runtime_instance_id` isolates new spawn key from old in-flight spawn! ---
+        {
+            let (port_a, _rx_a, srv_a) = spawn_scripted_http_server(vec![resp_ok.clone()]);
+            let (port_b, _rx_b, srv_b) = spawn_scripted_http_server(vec![resp_ok.clone()]);
+            let spawn_count = Arc::new(AtomicUsize::new(0));
+            let spawn_count_c = Arc::clone(&spawn_count);
+            let pids = Arc::new(Mutex::new(Vec::<u32>::new()));
+            let pids_c = Arc::clone(&pids);
+            let (a_enter_tx, a_enter_rx) = mpsc::channel::<()>();
+            let (a_rel_tx, a_rel_rx) = mpsc::channel::<()>();
+            let a_rel_rx = Arc::new(Mutex::new(a_rel_rx));
+            let url_a = format!("http://127.0.0.1:{}", port_a);
+            let url_b = format!("http://127.0.0.1:{}", port_b);
+            let url_b_c = url_b.clone();
+
+            let mgr = Arc::new(Plane1RuntimeManager::with_managed_spawner_for_test(
+                move |_dir| {
+                    let n = spawn_count_c.fetch_add(1, Ordering::SeqCst);
+                    let child = spawn_sleep_in_own_pgroup();
+                    let pid = child.pid().expect("pid");
+                    pids_c.lock().expect("pids").push(pid);
+                    if n == 0 {
+                        let _ = a_enter_tx.send(());
+                        let _ = a_rel_rx
+                            .lock()
+                            .expect("rel")
+                            .recv_timeout(Duration::from_secs(3));
+                        Ok(ManagedSpawnLaunch {
+                            api_base_url: url_a.clone(),
+                            session_token: "p1tok_s2_15_a_000000000000000000000".to_string(),
+                            human_confirm_hmac_secret:
+                                "p1hcsec_s2_15_a_111111111111111111111111".to_string(),
+                            child,
+                            runtime_pid: Some(pid),
+                        })
+                    } else {
+                        Ok(ManagedSpawnLaunch {
+                            api_base_url: url_b_c.clone(),
+                            session_token: "p1tok_s2_15_b_000000000000000000000".to_string(),
+                            human_confirm_hmac_secret:
+                                "p1hcsec_s2_15_b_222222222222222222222222".to_string(),
+                            child,
+                            runtime_pid: Some(pid),
+                        })
+                    }
+                },
+            ));
+
+            let m_a = Arc::clone(&mgr);
+            let d_a = data_dir.clone();
+            let t_a = thread::spawn(move || m_a.ensure_started(&d_a));
+            a_enter_rx.recv_timeout(Duration::from_secs(2)).expect("spawn A paused");
+
+            // Advance `runtime_instance_id` while spawn A is still paused -> next caller on SAME
+            // `data_dir` MUST NOT coalesce into stale `(instance_before=0, dir)`!
+            mgr.shutdown();
+            let v_b = mgr
+                .ensure_started(&data_dir)
+                .expect("S2-15: new instance_before must independently launch child B before A releases");
+            assert_eq!(v_b.api_base_url.as_deref(), Some(url_b.as_str()));
+            assert_eq!(spawn_count.load(Ordering::SeqCst), 2);
+
+            // Now release stale spawn A -> bidirectional CAS rejects it & reaps child A without hurting B!
+            let _ = a_rel_tx.send(());
+            let err_a = t_a
+                .join()
+                .expect("join A")
+                .expect_err("stale spawn A must fail CAS");
+            assert_eq!(err_a.code, "STALE_RUNTIME_ATTACH");
+
+            let recorded = pids.lock().expect("pids").clone();
+            assert_eq!(recorded.len(), 2);
+            let (pid_a, pid_b) = (recorded[0], recorded[1]);
+            assert!(
+                wait_until_pid_dead(pid_a, Duration::from_secs(2)),
+                "stale child A {} must be reaped (0 orphans)",
+                pid_a
+            );
+            assert!(is_pid_alive(pid_b), "live child B {} must remain untouched", pid_b);
+            assert_eq!(mgr.active_credentials(None).expect("creds B").api_base_url, url_b);
+
+            mgr.shutdown();
+            assert!(wait_until_pid_dead(pid_b, Duration::from_secs(2)));
+            srv_a.join().expect("join srv A");
+            srv_b.join().expect("join srv B");
+        }
+
+        // --- C. Fail-Closed health gate on managed spawn: fake 200 & 503 MUST reject & reap child! ---
+        let bad_cases = [
+            (
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 42\r\nConnection: close\r\n\r\n{\"ok\":false,\"executionMode\":\"byok\"}       ",
+                "RUNTIME_MALFORMED_HEALTH_PAYLOAD",
+            ),
+            (
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}",
+                "RUNTIME_MALFORMED_HEALTH_PAYLOAD",
+            ),
+            (
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 39\r\nConnection: close\r\n\r\n{\"ok\":true,\"executionMode\":\"rogue_api\"}",
+                "RUNTIME_MALFORMED_HEALTH_PAYLOAD",
+            ),
+            (resp_503.as_str(), "RUNTIME_UNHEALTHY"),
+        ];
+        for (raw_resp, expected_code) in bad_cases {
+            let (port, _rx, srv) = spawn_scripted_http_server(vec![raw_resp.to_string()]);
+            let bad_pid = Arc::new(Mutex::new(None::<u32>));
+            let bad_pid_c = Arc::clone(&bad_pid);
+            let url = format!("http://127.0.0.1:{}", port);
+            let mgr = Plane1RuntimeManager::with_managed_spawner_for_test(move |_dir| {
+                let child = spawn_sleep_in_own_pgroup();
+                let pid = child.pid().expect("pid");
+                *bad_pid_c.lock().expect("pid") = Some(pid);
+                Ok(ManagedSpawnLaunch {
+                    api_base_url: url.clone(),
+                    session_token: "p1tok_bad_health_0000000000000000000".to_string(),
+                    human_confirm_hmac_secret:
+                        "p1hcsec_bad_health_1111111111111111111111".to_string(),
+                    child,
+                    runtime_pid: Some(pid),
+                })
+            });
+            let err = mgr
+                .ensure_started(&data_dir)
+                .expect_err("fake 200 / 503 health response must fail closed");
+            assert_eq!(err.code, expected_code);
+            assert!(mgr.state.lock().expect("lock").active.is_none());
+            let pid = bad_pid.lock().expect("pid").expect("pid recorded");
+            assert!(
+                wait_until_pid_dead(pid, Duration::from_secs(2)),
+                "E-BYOS-02: failed health check child {} must be reaped (0 orphans)",
+                pid
+            );
+            srv.join().expect("join bad health srv");
+        }
+
+        // --- D. S2-02 source invariant: keep start-host.ts + tsx, ZERO fake OPCORBIT_BYOS_LOCAL_CLI ---
+        let src = fs::read_to_string(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/plane1_runtime.rs"),
+        )
+        .expect("read plane1_runtime.rs");
+        let prod_src = src
+            .split("\n#[cfg(test)]\nmod tests")
+            .next()
+            .expect("production section");
+        assert!(prod_src.contains("start-host.ts"));
+        assert!(prod_src.contains("OPCORBIT_PARENT_PID"));
+        assert!(prod_src.contains("External { endpoint_origin: String }"));
+        assert!(
+            !prod_src.contains("OPCORBIT_BYOS_LOCAL_CLI"),
+            "S2-02 violation: unconsumed OPCORBIT_BYOS_LOCAL_CLI flag must not exist"
+        );
+    }
+
+    #[test]
+    fn test_e3961_managed_spawn_command_injects_unified_workspace_env_and_hardening_vars() {
+        use std::ffi::OsStr;
+
+        let cmd = build_managed_plane1_command(
+            Path::new("/opt/homebrew/opt/node@24/bin/node"),
+            Path::new("/repo/node_modules/tsx/dist/cli.mjs"),
+            Path::new("/repo/packages/plane1-cockpit-runtime/scripts/start-host.ts"),
+            Path::new("/repo"),
+            Path::new("/tmp/opcorbit-plane1-data"),
+            "p1tok_env_test_000000000000000000000",
+            "p1hcsec_env_test_11111111111111111111111",
+        );
+        let envs: HashMap<&OsStr, Option<&OsStr>> = cmd.get_envs().collect();
+        assert_eq!(
+            envs.get(OsStr::new("OPCORBIT_UNIFIED_WORKSPACE")).copied().flatten(),
+            Some(OsStr::new("1")),
+            "e3961: managed Plane1RuntimeServer spawn MUST inject OPCORBIT_UNIFIED_WORKSPACE=1"
+        );
+        assert_eq!(
+            envs.get(OsStr::new("PLANE1_REQUIRE_SIGNED_HUMAN_TICKET")).copied().flatten(),
+            Some(OsStr::new("1"))
+        );
+        assert_eq!(
+            envs.get(OsStr::new("OPCORBIT_PARENT_PID")).copied().flatten(),
+            Some(OsStr::new(&std::process::id().to_string()))
+        );
+        assert!(
+            !envs.contains_key(OsStr::new("OPCORBIT_BYOS_LOCAL_CLI")),
+            "S2-02: must not inject unconsumed OPCORBIT_BYOS_LOCAL_CLI"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_pr1b_r1_single_flight_leader_failure_panic_unwind_and_pgid_zero_guard() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // 1. PR1B-R1-P2-01: pgid == 0 must NEVER signal own process group
+        assert!(!send_pgid_signal(0, "-0"));
+
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let data_dir = tmp.path().join("sf-unwind");
+        let ok_body = r#"{"ok":true,"executionMode":"byos_internal_self_use"}"#;
+        let resp_ok = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            ok_body.len(),
+            ok_body
+        );
+
+        // 2. Leader returns Err -> clears `in_flight_spawns`, wakes Follower immediately, retry succeeds!
+        {
+            let (port, _rx, srv) = spawn_scripted_http_server(vec![resp_ok.clone()]);
+            let attempt = Arc::new(AtomicUsize::new(0));
+            let attempt_c = Arc::clone(&attempt);
+            let (enter_tx, enter_rx) = mpsc::channel::<()>();
+            let (rel_tx, rel_rx) = mpsc::channel::<()>();
+            let rel_rx = Arc::new(Mutex::new(rel_rx));
+            let url = format!("http://127.0.0.1:{}", port);
+
+            let mgr = Arc::new(Plane1RuntimeManager::with_managed_spawner_for_test(
+                move |_dir| {
+                    let n = attempt_c.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        let _ = enter_tx.send(());
+                        let _ = rel_rx.lock().expect("rel").recv_timeout(Duration::from_secs(3));
+                        return Err(SecurityError::new("RUNTIME_SPAWN_FAILED", "simulated spawn failure"));
+                    }
+                    let child = spawn_sleep_in_own_pgroup();
+                    let pid = child.pid().expect("pid");
+                    Ok(ManagedSpawnLaunch {
+                        api_base_url: url.clone(),
+                        session_token: "p1tok_sf_err_retry_00000000000000000".to_string(),
+                        human_confirm_hmac_secret:
+                            "p1hcsec_sf_err_retry_11111111111111111111".to_string(),
+                        child,
+                        runtime_pid: Some(pid),
+                    })
+                },
+            ));
+
+            let m1 = Arc::clone(&mgr);
+            let d1 = data_dir.clone();
+            let t1 = thread::spawn(move || m1.ensure_started(&d1));
+            enter_rx.recv_timeout(Duration::from_secs(2)).expect("leader entered");
+
+            let m2 = Arc::clone(&mgr);
+            let d2 = data_dir.clone();
+            let t2 = thread::spawn(move || m2.ensure_started(&d2));
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while mgr.in_flight_max_refcount_for_test() < 4 && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(10));
+            }
+            assert!(mgr.in_flight_max_refcount_for_test() >= 4);
+
+            let _ = rel_tx.send(());
+            assert_eq!(t1.join().expect("t1").unwrap_err().code, "RUNTIME_SPAWN_FAILED");
+            assert_eq!(t2.join().expect("t2").unwrap_err().code, "RUNTIME_SPAWN_FAILED");
+            assert!(
+                mgr.state.lock().expect("lock").in_flight_spawns.is_empty(),
+                "failed leader must clear in_flight_spawns"
+            );
+
+            // Subsequent retry launches cleanly and succeeds
+            let recovered = mgr.ensure_started(&data_dir).expect("retry after failed leader must succeed");
+            assert!(recovered.runtime_pid.is_some());
+            mgr.shutdown();
+            srv.join().expect("join srv err");
+        }
+
+        // 3. Leader panics (caught via catch_unwind) -> SingleFlightLeaderGuard clears map & wakes Follower with RUNTIME_SPAWN_ABORTED!
+        {
+            let (port, _rx, srv) = spawn_scripted_http_server(vec![resp_ok]);
+            let attempt = Arc::new(AtomicUsize::new(0));
+            let attempt_c = Arc::clone(&attempt);
+            let (enter_tx, enter_rx) = mpsc::channel::<()>();
+            let (rel_tx, rel_rx) = mpsc::channel::<()>();
+            let rel_rx = Arc::new(Mutex::new(rel_rx));
+            let url = format!("http://127.0.0.1:{}", port);
+
+            let mgr = Arc::new(Plane1RuntimeManager::with_managed_spawner_for_test(
+                move |_dir| {
+                    let n = attempt_c.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        let _ = enter_tx.send(());
+                        let _ = rel_rx.lock().expect("rel").recv_timeout(Duration::from_secs(3));
+                        panic!("simulated managed spawn panic");
+                    }
+                    let child = spawn_sleep_in_own_pgroup();
+                    let pid = child.pid().expect("pid");
+                    Ok(ManagedSpawnLaunch {
+                        api_base_url: url.clone(),
+                        session_token: "p1tok_sf_panic_retry_000000000000000".to_string(),
+                        human_confirm_hmac_secret:
+                            "p1hcsec_sf_panic_retry_111111111111111111".to_string(),
+                        child,
+                        runtime_pid: Some(pid),
+                    })
+                },
+            ));
+
+            let m1 = Arc::clone(&mgr);
+            let d1 = data_dir.clone();
+            let t1 = thread::spawn(move || {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| m1.ensure_started(&d1)))
+            });
+            enter_rx.recv_timeout(Duration::from_secs(2)).expect("leader entered");
+
+            let m2 = Arc::clone(&mgr);
+            let d2 = data_dir.clone();
+            let t2 = thread::spawn(move || m2.ensure_started(&d2));
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while mgr.in_flight_max_refcount_for_test() < 4 && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(10));
+            }
+            assert!(mgr.in_flight_max_refcount_for_test() >= 4);
+
+            let _ = rel_tx.send(());
+            assert!(t1.join().expect("t1").is_err(), "leader must panic cleanly inside catch_unwind");
+            let follower_err = t2
+                .join()
+                .expect("t2 must wake immediately on leader panic unwind")
+                .expect_err("follower must receive RUNTIME_SPAWN_ABORTED");
+            assert_eq!(follower_err.code, "RUNTIME_SPAWN_ABORTED");
+            assert!(
+                mgr.state.lock().expect("lock").in_flight_spawns.is_empty(),
+                "panicked leader guard must clear in_flight_spawns"
+            );
+
+            let recovered = mgr.ensure_started(&data_dir).expect("retry after panicked leader must succeed");
+            assert!(recovered.runtime_pid.is_some());
+            mgr.shutdown();
+            srv.join().expect("join srv panic");
+        }
     }
 }
