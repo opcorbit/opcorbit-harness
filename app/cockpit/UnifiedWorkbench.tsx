@@ -3,6 +3,11 @@ import { journeys, destination as legacyDestination, type ActiveFlow, type Flow,
 import type {
   DesktopChromeConfig, StoryOverlaySlotProps, WorkbenchChromeVariant, WorkbenchPlatformCapabilities, WorkbenchRuntimeHealth,
 } from './wb30/host-contract';
+import {
+  formatActorDisplayName,
+  formatBotDisplayMeta,
+  formatSpaceDisplayName,
+} from './wb30/display-hygiene';
 import { useAgenda, AgendaRows, NoteEditor, type Note } from './stories/Agenda';
 import { useEffect, useId, useRef, useState, useLayoutEffect, useSyncExternalStore, type ReactNode } from 'react';
 import {
@@ -486,7 +491,9 @@ export function UnifiedWorkbench({
     if (wb30BotMap.has(rawBotId) || wb30BotMap.size === 0) return rawBotId;
     const legacyName = labels[rawBotId]?.[0] ?? legacyBots.find((b) => b.id === rawBotId)?.name;
     if (legacyName) {
-      const matched = (wb30Directory?.bots.items ?? []).find((b) => b.name === legacyName);
+      const matched = (wb30Directory?.bots.items ?? []).find(
+        (b) => b.name === legacyName || formatBotDisplayMeta(b.botId, b.name, b.responsibility).name === legacyName,
+      );
       if (matched) return matched.botId;
     }
     return rawBotId;
@@ -511,24 +518,33 @@ export function UnifiedWorkbench({
           };
         })
       : legacyBots;
-  const name = (id: string) =>
-    wb30BotFor(id)?.name ??
-    labels[id]?.[0] ??
-    bots.find((b) => b.id === id)?.name ??
-    legacyBots.find((b) => b.id === id)?.name ??
-    id;
-  const role = (id: string) =>
-    wb30BotFor(id)?.responsibility ||
-    bots.find((b) => b.id === id)?.roleLabel ||
-    legacyBots.find((b) => b.id === id)?.roleLabel ||
-    labels[id]?.[1] ||
-    '项目成员';
-  const project = profile.projectName ?? index?.projectId ?? '当前项目';
-  const spaceLabelOf = (s: Wb30Space): string => {
-    if (s.kind === 'personal') return '个人空间';
-    if (s.projectId === index?.projectId) return project;
-    if (s.projectId === 'wb30-buycn') return 'BuyCN';
-    return s.projectId;
+  const botDisplayMeta = (id: string, rawName?: string | null, rawResp?: string | null) => {
+    const wb30Bot = wb30BotFor(id);
+    const matchedBot = bots.find((b) => b.id === id) ?? legacyBots.find((b) => b.id === id);
+    const candidateName = rawName ?? wb30Bot?.name ?? matchedBot?.name ?? labels[id]?.[0];
+    const candidateResp = rawResp ?? (wb30Bot?.responsibility || matchedBot?.roleLabel);
+    const meta = formatBotDisplayMeta(id, candidateName, candidateResp);
+    return {
+      name: meta.name || labels[id]?.[0] || id,
+      responsibility: meta.responsibility || labels[id]?.[1] || '项目成员',
+    };
+  };
+  const normalizeBotSummary = (dto: Wb30BotSummary): Wb30BotSummary => {
+    const meta = formatBotDisplayMeta(dto.botId, dto.name, dto.responsibility);
+    return { ...dto, name: meta.name, responsibility: meta.responsibility };
+  };
+  const name = (id: string) => botDisplayMeta(id).name;
+  const role = (id: string) => botDisplayMeta(id).responsibility;
+  const project = index?.projectId
+    ? formatSpaceDisplayName({ kind: 'project', projectId: index.projectId }, index.projectId, profile.projectName)
+    : profile.projectName
+      ? formatSpaceDisplayName({ kind: 'project', projectId: profile.projectName })
+      : '当前项目';
+  const spaceLabelOf = (s: Wb30Space): string =>
+    formatSpaceDisplayName(s, index?.projectId, project);
+  const actorDisplayName = (authorId: string): string => {
+    const normalized = formatActorDisplayName(authorId, profile.displayName, index?.preferenceScope);
+    return normalized && normalized !== authorId.trim() ? normalized : name(authorId);
   };
   const formatAttachmentRange = (sheet: string, range: Wb30AttachmentRange): string =>
     range.kind === 'rows' ? `${sheet} ${range.from}–${range.to}` : `${sheet} ${range.a1}`;
@@ -1404,7 +1420,13 @@ export function UnifiedWorkbench({
               <NeedsYouDecisionCard
                 key={card.id}
                 actorId={index?.preferenceScope ?? state.ip01?.deploymentId ?? 'anonymous'}
-                decision={{ ...card, botName: name(card.botId) }}
+                decision={{
+                  ...card,
+                  botName: name(card.botId),
+                  ...(card.targetLabel
+                    ? { targetLabel: formatSpaceDisplayName({ kind: 'project', projectId: card.targetLabel }, index?.projectId, project) }
+                    : {}),
+                }}
                 readOnly={readOnly}
                 displayedNotice={IP01_INTERNAL_NOTICE}
                 onMarkDecisionRead={adapter.onMarkDecisionRead}
@@ -2321,8 +2343,14 @@ export function UnifiedWorkbench({
   const homeDecisionCard = homeDecision && classic(<NeedsYouDecisionCard
     key={JSON.stringify([homeDecision.id, homeDecision.version, homeDecision.policyEpoch, confirmedOption])}
     actorId={index?.preferenceScope ?? state.ip01?.deploymentId ?? 'anonymous'}
-    decision={{ ...homeDecision, botName: name(homeDecision.botId),
-      selectedOptionIds: confirmedOption ? [confirmedOption] : homeDecision.selectedOptionIds }}
+    decision={{
+      ...homeDecision,
+      botName: name(homeDecision.botId),
+      ...(homeDecision.targetLabel
+        ? { targetLabel: formatSpaceDisplayName({ kind: 'project', projectId: homeDecision.targetLabel }, currentProject, project) }
+        : {}),
+      selectedOptionIds: confirmedOption ? [confirmedOption] : homeDecision.selectedOptionIds,
+    }}
     readOnly={readOnly}
     displayedNotice={IP01_INTERNAL_NOTICE}
     onMarkDecisionRead={adapter.onMarkDecisionRead}
@@ -2355,7 +2383,7 @@ export function UnifiedWorkbench({
         ? {
             verified: true,
             decisionVersion: verifiedOriginal.decisionVersion,
-            byline: name(verifiedOriginal.authorId),
+            byline: actorDisplayName(verifiedOriginal.authorId),
             timeLabel: clock(verifiedOriginal.createdAt),
             text: verifiedOriginal.text,
             originalSource: verifiedOriginal.originalSource,
@@ -2396,7 +2424,10 @@ export function UnifiedWorkbench({
       const deferred = wb30Dec ? wb30Dec.deferred : later.includes(entry.key);
       return [{
         kind: 'decision' as const, id: d.id, botId: d.botId, projectId: currentProject, revision: d.version,
-        policyEpoch: d.policyEpoch, title: d.title, summary: d.summary, projectLabel: d.targetLabel,
+        policyEpoch: d.policyEpoch, title: d.title, summary: d.summary,
+        projectLabel: d.targetLabel
+          ? formatSpaceDisplayName({ kind: 'project', projectId: d.targetLabel }, currentProject, project)
+          : undefined,
         unread: wb30Dec ? wb30Dec.unread : d.isRead === undefined ? undefined : !d.isRead,
         state: deferred || d.state === 'deferred' ? ('deferred' as const) :
           d.state === 'read' ? ('pending' as const) : d.receipt?.serverVerified ? ('resolved' as const) : ('verifying' as const),
@@ -2490,7 +2521,7 @@ export function UnifiedWorkbench({
     day: task.dueDay ?? agenda.today,
     time: task.dueTime ?? undefined,
     done: task.done,
-    meta: task.space.kind === 'project' ? project : '个人空间',
+    meta: spaceLabelOf(task.space),
     source: task.sourceRef
       ? {
           id: task.sourceRef.messageId,
@@ -2514,6 +2545,8 @@ export function UnifiedWorkbench({
     botId: target,
     conversationId: threadId ?? '',
   };
+  // F3: When an explicit target messageId is requested and missing, clear turn actions (never fall back to last message).
+  const currentMessage = resolveCurrentTurnMessage(scopedMessages, messageTarget, liveThread);
   const turnMessage = turnPanel?.source && sameMessage(turnPanel.source) ?
     scopedMessages.find((m) => m.id === turnPanel.source?.messageId) : undefined;
   const wb30TurnMessage = turnMessage && activeWb30Conversation
@@ -2524,11 +2557,11 @@ export function UnifiedWorkbench({
     messageId: turnMessage.id,
     revision: wb30TurnMessage?.ref.revision ?? ('message:' + turnMessage.id),
   } : undefined;
-  const turnRunId =
-    turnPanel?.source?.runId ??
-    wb30TurnMessage?.runId ??
-    (threadId ? latestRunIdByConv[threadId] : undefined) ??
-    (liveThread && turnMessage?.streaming ? state.activeRunId ?? undefined : undefined);
+  const turnRunId = wb30TurnMessage
+    ? (turnPanel?.source?.runId ?? wb30TurnMessage.runId ?? undefined)
+    : (turnPanel?.source?.runId
+      ?? (liveThread && turnMessage?.streaming ? state.activeRunId ?? undefined : undefined)
+      ?? (turnMessage?.id === currentMessage?.id && threadId ? latestRunIdByConv[threadId] : undefined));
   const turnEvidenceKey = turn ? `${turn.conversationId}:${turn.messageId}` : undefined;
   const turnArtifactRef = turn && activeWb30Conversation
     ? activeWb30Conversation.artifactRefs.find((a) => a.sourceMessageId === turn.messageId)
@@ -2698,7 +2731,7 @@ export function UnifiedWorkbench({
       run: { ...ref, runId: runDto.runId },
       title: runDto.state === 'completed' ? '执行完成' : runDto.state === 'stopped' ? '已停止执行' : '正在生成回复',
       status,
-      scopeLabel: project,
+      scopeLabel: activeSpaceLabel,
       steps: runDto.steps.map((s) => ({
         id: s.id,
         title: s.title,
@@ -2846,7 +2879,7 @@ export function UnifiedWorkbench({
     }
     for (const task of wb30PlanRecord?.tasks ?? []) {
       if (task.ownerId && !map.has(task.ownerId)) {
-        map.set(task.ownerId, { id: task.ownerId, label: name(task.ownerId) });
+        map.set(task.ownerId, { id: task.ownerId, label: actorDisplayName(task.ownerId) });
       }
     }
     return Array.from(map.values());
@@ -3251,8 +3284,6 @@ export function UnifiedWorkbench({
     return scopedMessages.find((message) => message.id === messageId && message.role === 'assistant' && !message.streaming);
   }
 
-  // F3: When an explicit target messageId is requested and missing, clear turn actions (never fall back to last message).
-  const currentMessage = resolveCurrentTurnMessage(scopedMessages, messageTarget, liveThread);
   const messageRef: ChatMessageRef | undefined = currentMessage && threadId ? {
     messageId: currentMessage.id,
     ...(activeProjectId ? { projectId: activeProjectId } : {}),
@@ -3282,21 +3313,38 @@ export function UnifiedWorkbench({
       : '按授权项目范围生效'
     : undefined;
   const mappedProfileOverview = wb30ProfileOverview
-    ? mapWb30BotOverview(wb30ProfileOverview, {
-        resolveLocationLabel: (s) => (s.kind === 'personal' ? '个人空间' : s.projectId === currentProject ? project : s.projectId),
-        formatUpdated: dateTime,
-        suggestions: wb30ProfileOverview.bot.capabilities.canStart
-          ? chatSuggestions.map((item) => ({
-              id: item.id,
-              title: item.label,
-              text: item.text,
-              icon: item.icon && profileSuggestionIcons[item.icon],
-            }))
-          : [],
-        ...(isDesktop ? { knowledge: desktopOverviewKnowledge, permissions: desktopOverviewPermissions } : {}),
-        icon: botAppearance(wb30ProfileOverview.bot.botId).profile,
-        tone: botAppearance(wb30ProfileOverview.bot.botId).profileTone,
-      })
+    ? (() => {
+        const meta = formatBotDisplayMeta(
+          wb30ProfileOverview.bot.botId,
+          wb30ProfileOverview.bot.name,
+          wb30ProfileOverview.bot.responsibility,
+        );
+        return mapWb30BotOverview(
+          {
+            ...wb30ProfileOverview,
+            bot: {
+              ...wb30ProfileOverview.bot,
+              name: meta.name,
+              responsibility: meta.responsibility,
+            },
+          },
+          {
+            resolveLocationLabel: spaceLabelOf,
+            formatUpdated: dateTime,
+            suggestions: wb30ProfileOverview.bot.capabilities.canStart
+              ? chatSuggestions.map((item) => ({
+                  id: item.id,
+                  title: item.label,
+                  text: item.text,
+                  icon: item.icon && profileSuggestionIcons[item.icon],
+                }))
+              : [],
+            ...(isDesktop ? { knowledge: desktopOverviewKnowledge, permissions: desktopOverviewPermissions } : {}),
+            icon: botAppearance(wb30ProfileOverview.bot.botId).profile,
+            tone: botAppearance(wb30ProfileOverview.bot.botId).profileTone,
+          },
+        );
+      })()
     : undefined;
 
   const activeSection: WorkbenchNavProps['activeSection'] =
@@ -3359,8 +3407,7 @@ export function UnifiedWorkbench({
     return list;
   })();
   const unavailableSetting = (message: string) => ({ status: 'unavailable' as const, message });
-  const profileSpaceLabel = (s: ProfileScope): string =>
-    s.kind === 'personal' ? '个人空间' : s.projectId === currentProject ? project : s.projectId;
+  const profileSpaceLabel = (s: ProfileScope): string => spaceLabelOf(s);
   const profileActiveSpace: Wb30Space = currentProject
     ? { kind: 'project', projectId: currentProject }
     : { kind: 'personal' };
@@ -3403,28 +3450,35 @@ export function UnifiedWorkbench({
     ? { status: 'loading' }
     : rawProfileRoleRead.status !== 'ready'
       ? rawProfileRoleRead
-      : {
-          status: 'ready',
-          value: {
-            revision: rawProfileRoleRead.value.botRevision,
+      : (() => {
+          const meta = formatBotDisplayMeta(
+            rawProfileRoleRead.value.botId,
+            rawProfileRoleRead.value.name,
+            rawProfileRoleRead.value.description,
+          );
+          return {
+            status: 'ready' as const,
             value: {
-              name: rawProfileRoleRead.value.name,
-              description: rawProfileRoleRead.value.description,
-              instructions: rawProfileRoleRead.value.instruction,
+              revision: rawProfileRoleRead.value.botRevision,
+              value: {
+                name: meta.name,
+                description: meta.responsibility,
+                instructions: rawProfileRoleRead.value.instruction,
+              },
+              history: {
+                status: 'ready' as const,
+                value: rawProfileRoleRead.value.history.map((entry) => ({
+                  revision: entry.botRevision,
+                  date: dateTime(entry.createdAt),
+                  label: entry.label,
+                })),
+              },
+              trial: rawProfileRoleRead.value.trialAvailable
+                ? { disclosure: rawProfileRoleRead.value.trialDisclosure }
+                : undefined,
             },
-            history: {
-              status: 'ready',
-              value: rawProfileRoleRead.value.history.map((entry) => ({
-                revision: entry.botRevision,
-                date: dateTime(entry.createdAt),
-                label: entry.label,
-              })),
-            },
-            trial: rawProfileRoleRead.value.trialAvailable
-              ? { disclosure: rawProfileRoleRead.value.trialDisclosure }
-              : undefined,
-          },
-        };
+          };
+        })();
 
   // B10 · Access projection
   const rawProfileAccessRead = profileBotId ? wb30BotAccess[profileBotId] : undefined;
@@ -3898,17 +3952,12 @@ export function UnifiedWorkbench({
   const wb30DirectoryView = wb30Directory
     ? mapWb30Directory(
         {
-          bots: wb30Directory.bots.items,
+          bots: wb30Directory.bots.items.map(normalizeBotSummary),
           templates: wb30Directory.templates.items,
           counts: wb30Directory.bots.counts,
         },
         (bot) => ({
-          scopeLabel:
-            bot.space.kind === 'personal'
-              ? '个人空间'
-              : bot.space.projectId === currentProject
-                ? project
-                : bot.space.projectId,
+          scopeLabel: spaceLabelOf(bot.space),
           icon: botAppearance(bot.botId).directory,
         }),
       )
@@ -3946,13 +3995,8 @@ export function UnifiedWorkbench({
   }
 
   function toDirectoryBot(dto: Wb30BotSummary): BotDirectoryBot {
-    return mapWb30BotSummary(dto, {
-      scopeLabel:
-        dto.space.kind === 'personal'
-          ? '个人空间'
-          : dto.space.projectId === currentProject
-            ? project
-            : dto.space.projectId,
+    return mapWb30BotSummary(normalizeBotSummary(dto), {
+      scopeLabel: spaceLabelOf(dto.space),
       icon: botAppearance(dto.botId).directory,
     });
   }
@@ -4131,7 +4175,7 @@ export function UnifiedWorkbench({
                   localHour={stamp.current.getHours()} dateLabel={stamp.current.toLocaleDateString('zh-CN', {
                     month: 'long', day: 'numeric', weekday: 'short',
                   })}
-                  briefByline={wb30Home?.brief?.authorId ? name(wb30Home.brief.authorId) : undefined}
+                  briefByline={wb30Home?.brief?.authorId ? actorDisplayName(wb30Home.brief.authorId) : undefined}
                   briefUpdatedLabel={wb30Home?.brief?.updatedAt ? dateTime(wb30Home.brief.updatedAt) : undefined}
                   inbox={wb30HomeError
                     ? { status: 'error', message: '加载失败，暂时无法读取待决定与收件箱，请重试。' }
@@ -4244,7 +4288,11 @@ export function UnifiedWorkbench({
                       title={threadId ? targetThread?.title ?? activeWb30Conversation?.title ?? '对话' : '新建对话'}
                       bot={chatBot} destination={destination} thread={chatThread} access={access} theme={appearance}
                       draftText={typed}
-                      executionChannel={isDesktop ? undefined : executionChannel}
+                      executionChannel={executionChannel}
+                      desktopCompactActions={isDesktop}
+                      suppressTopChannelBanner={isDesktop}
+                      onOpenExecutionLog={isDesktop ? (msg, trigger) => openTurn('run', msg.source, trigger) : undefined}
+                      onSplitMessageTask={isDesktop ? (msg, trigger) => openTurn('plan', msg.source, trigger) : undefined}
                       resultSave={resultSave}
                       sampleLabel={undefined}
                       capabilityNote={isDesktop
@@ -4423,7 +4471,7 @@ export function UnifiedWorkbench({
                       ))}
                     </section>
                   )}
-                  {currentMessage && messageRef && <div className="wb30-actions wb30-turn-actions" aria-label="当前消息操作">
+                  {!isDesktop && currentMessage && messageRef && <div className="wb30-actions wb30-turn-actions" aria-label="当前消息操作">
                     <button aria-pressed={turnPanel?.mode === 'source'} onClick={(e) => openTurn('source', messageRef, e.currentTarget)}>依据追溯</button>
                     <button aria-pressed={turnPanel?.mode === 'run'} onClick={(e) => openTurn('run', messageRef, e.currentTarget)}>执行记录</button>
                     <button aria-pressed={turnPanel?.mode === 'plan'} onClick={(e) => openTurn('plan', messageRef, e.currentTarget)}>拆分任务</button>
@@ -4444,12 +4492,13 @@ export function UnifiedWorkbench({
                     state: 'ready',
                     items: bots.map((b) => {
                       const evaluated = evaluateScopeBotState(b, wb30BotFor(b.id), readOnly);
+                      const meta = botDisplayMeta(b.id, b.name, b.roleLabel);
                       return {
                         botId: b.id,
                         projectId: currentProject,
                         space: currentProject ? { kind: 'project' as const, projectId: currentProject } : { kind: 'personal' as const },
-                        name: name(b.id),
-                        responsibility: b.name !== name(b.id) ? b.name + ' · ' + role(b.id) : role(b.id),
+                        name: meta.name,
+                        responsibility: meta.responsibility,
                         scopeLabel: evaluated.capabilities.canStart ? project : project + ' · ' + (evaluated.capabilities.unavailableReason ?? '不可发起工作'),
                         status: evaluated.lifecycle,
                         lifecycle: evaluated.lifecycle,

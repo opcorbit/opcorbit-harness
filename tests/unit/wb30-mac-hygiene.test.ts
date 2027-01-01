@@ -15,9 +15,10 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
 import { INTERNAL_SELF_USE_NOTICE } from '../../contracts/identity';
 import { inspectUiCopy } from '../../contracts/ui-copy-guard';
+import { ChatWorkspace } from '../../features/assignment/wb30/chat/ChatWorkspace';
 import { WorkComposer } from '../../features/assignment/wb30/chat/WorkComposer';
 import { createChatSubmissionGate } from '../../features/assignment/wb30/chat/submission';
-import type { ChatDestination } from '../../features/assignment/wb30/chat/types';
+import type { ChatDestination, ChatMessage } from '../../features/assignment/wb30/chat/types';
 import { BotProfile } from '../../features/administration/wb30/profile/BotProfile';
 import { Overview } from '../../features/administration/wb30/profile/Overview';
 import type { BotProfileProps, ProfileBot, ProfileOverview } from '../../features/administration/wb30/profile/types';
@@ -393,5 +394,197 @@ describe('E-T1-02 (unit): WCAG AA >= 4.5:1 BYOS capsule/popover contrast & Unifi
     expect(wbSource).toMatch(/dto\.connectionId === 'conn-offline-stub' \|\| dto\.executionChannel == null \? 'offline-stub' : dto\.executionChannel/);
     expect(wbSource).toContain('本地合成配置草稿（不消耗模型额度）');
     expect(wbSource).not.toMatch(/defaultModel:\s*state\.engineSelection\.model/);
+  });
+});
+
+describe('E-T3-01 (unit): ChatWorkspace desktop compact footer & top channel dedup + Web zero regression', () => {
+  const convRef = {
+    conversationId: 'conv-c03',
+    botId: 'bot_researcher',
+    projectId: 'wb30-buycn',
+  } as const;
+  const chatDestination: ChatDestination = {
+    draftId: 'draft-c03',
+    botId: 'bot_researcher',
+    conversationId: 'conv-c03',
+    space: { kind: 'project', projectId: 'wb30-buycn', label: 'BuyCN' },
+    modelId: 'gemini-4-neon',
+  };
+  const citedReply: ChatMessage = {
+    source: { ...convRef, messageId: 'msg-cited-1', runId: 'run-cited-1' },
+    role: 'assistant',
+    senderName: '研究员',
+    blocks: [[{ kind: 'text', text: '建议先上 4 家老客户。' }, { kind: 'citation', citationId: 'cit-1' }]],
+    citations: [{ id: 'cit-1', number: 1, label: '试用报名表.xlsx' }],
+  };
+  const plainReply: ChatMessage = {
+    source: { ...convRef, messageId: 'msg-plain-2' },
+    role: 'assistant',
+    senderName: '研究员',
+    blocks: [[{ kind: 'text', text: '好的，我已同步记录后续跟进节奏。' }]],
+    citations: [],
+  };
+  const runOnlyReply: ChatMessage = {
+    source: { ...convRef, messageId: 'msg-run-3', runId: 'run-only-3' },
+    role: 'assistant',
+    senderName: '研究员',
+    blocks: [[{ kind: 'text', text: '已完成无引用核查。' }]],
+    citations: [],
+  };
+  const optimisticReply: ChatMessage = {
+    source: { ...convRef, messageId: 'client_tmp_4' },
+    role: 'assistant',
+    senderName: '研究员',
+    blocks: [[{ kind: 'text', text: '本地未落库占位消息' }]],
+    citations: [],
+  };
+
+  function extractArticleHtml(fullHtml: string, matchText: string): string {
+    const articles = fullHtml.match(/<article\b[\s\S]*?<\/article>/g) ?? [];
+    const found = articles.find((item) => item.includes(matchText));
+    if (!found) {
+      throw new Error(`Missing <article> containing "${matchText}"`);
+    }
+    return found;
+  }
+
+  it('exposes all 4 non-exclusive actions on both cited and plain persisted assistant replies and suppresses duplicate top channel banner in desktop mode', () => {
+    const gate = createChatSubmissionGate(() => 'req-c03');
+    const composerEl = createElement(WorkComposer, {
+      access: { canWrite: true },
+      bot: { id: 'bot_researcher', label: '研究员', glyph: 'book', tone: 'blue' },
+      destination: chatDestination,
+      draft: { text: '', revision: '0', attachments: [], quotes: [] },
+      gate,
+      modelLabel: 'gemini-4-neon',
+      executionChannel: { configuredModelId: 'gemini-4-neon', actualChannel: 'offline-stub' },
+      suppressPartialNotices: true,
+      onDraftTextChange: () => {},
+    });
+
+    const desktopHtml = renderToStaticMarkup(
+      createElement(ChatWorkspace, {
+        title: '首批试用方案',
+        bot: { id: 'bot_researcher', label: '研究员', glyph: 'book', tone: 'blue' },
+        destination: chatDestination,
+        thread: {
+          status: 'ready',
+          ref: convRef,
+          messages: [citedReply, plainReply, optimisticReply],
+        },
+        access: { canWrite: true },
+        executionChannel: { configuredModelId: 'gemini-4-neon', actualChannel: 'offline-stub' },
+        desktopCompactActions: true,
+        composer: composerEl,
+        onFillSuggestion: () => {},
+        onOpenDetail: () => {},
+        onOpenExecutionLog: () => {},
+        onSplitMessageTask: () => {},
+        onToggleBookmark: () => {},
+      }),
+    );
+
+    // Top channel banner suppressed when composer is present under desktopCompactActions
+    expect(desktopHtml).not.toContain('data-testid="workspace-execution-channel"');
+    expect(desktopHtml).toContain('data-testid="composer-execution-channel"');
+
+    // Cited reply: non-exclusive 1 处依据 + 执行记录 + 拆分任务 + 个人收藏
+    const citedArticle = extractArticleHtml(desktopHtml, '建议先上 4 家老客户。');
+    expect(citedArticle).toContain('1 处依据');
+    expect(citedArticle).toContain('执行记录');
+    expect(citedArticle).toContain('拆分任务');
+    expect(citedArticle).toContain('个人收藏');
+
+    // Plain reply (no citations, no ResultCard, no runId): still exposes 本轮详情 + 执行记录 + 拆分任务 + 个人收藏
+    const plainArticle = extractArticleHtml(desktopHtml, '好的，我已同步记录后续跟进节奏。');
+    expect(plainArticle).toContain('本轮详情');
+    expect(plainArticle).toContain('执行记录');
+    expect(plainArticle).toContain('拆分任务');
+    expect(plainArticle).toContain('个人收藏');
+
+    // Unpersisted client_* optimistic reply hides persisted-only turn/bookmark actions in desktop compact mode
+    const optimisticArticle = extractArticleHtml(desktopHtml, '本地未落库占位消息');
+    expect(optimisticArticle).not.toContain('本轮详情');
+    expect(optimisticArticle).not.toContain('执行记录');
+    expect(optimisticArticle).not.toContain('拆分任务');
+    expect(optimisticArticle).not.toContain('个人收藏');
+
+    // suppressTopChannelBanner works even when composer is mounted externally (as in UnifiedWorkbench)
+    const externalComposerHtml = renderToStaticMarkup(
+      createElement(ChatWorkspace, {
+        title: '首批试用方案',
+        bot: { id: 'bot_researcher', label: '研究员', glyph: 'book', tone: 'blue' },
+        destination: chatDestination,
+        thread: { status: 'ready', ref: convRef, messages: [citedReply] },
+        access: { canWrite: true },
+        executionChannel: { configuredModelId: 'gemini-4-neon', actualChannel: 'byos_internal_self_use' },
+        desktopCompactActions: true,
+        suppressTopChannelBanner: true,
+        onFillSuggestion: () => {},
+        onOpenDetail: () => {},
+        onOpenExecutionLog: () => {},
+        onSplitMessageTask: () => {},
+        onToggleBookmark: () => {},
+      }),
+    );
+    expect(externalComposerHtml).not.toContain('data-testid="workspace-execution-channel"');
+  });
+
+  it('preserves default Web ChatWorkspace DOM structure and mutual-exclusion semantics with zero regression', () => {
+    const webHtml = renderToStaticMarkup(
+      createElement(ChatWorkspace, {
+        title: '首批试用方案',
+        bot: { id: 'bot_researcher', label: '研究员', glyph: 'book', tone: 'blue' },
+        destination: chatDestination,
+        thread: {
+          status: 'ready',
+          ref: convRef,
+          messages: [citedReply, plainReply, runOnlyReply],
+        },
+        access: { canWrite: true },
+        executionChannel: { configuredModelId: 'gemini-4-neon', actualChannel: 'offline-stub' },
+        onFillSuggestion: () => {},
+        onOpenDetail: () => {},
+        onOpenExecutionLog: () => {},
+        onSplitMessageTask: () => {},
+        onToggleBookmark: () => {},
+      }),
+    );
+
+    // Web default retains top workspace-execution-channel
+    expect(webHtml).toContain('data-testid="workspace-execution-channel"');
+
+    // Cited reply in Web mode shows 1 处依据 only (no compact 执行记录 / 拆分任务 injection)
+    const citedArticle = extractArticleHtml(webHtml, '建议先上 4 家老客户。');
+    expect(citedArticle).toContain('1 处依据');
+    expect(citedArticle).not.toContain('执行记录');
+    expect(citedArticle).not.toContain('拆分任务');
+
+    // Plain reply without citations or runId/turnId keeps Web default (no 本轮详情 / 执行记录 / 拆分任务)
+    const plainArticle = extractArticleHtml(webHtml, '好的，我已同步记录后续跟进节奏。');
+    expect(plainArticle).not.toContain('本轮详情');
+    expect(plainArticle).not.toContain('执行记录');
+    expect(plainArticle).not.toContain('拆分任务');
+
+    // Non-cited reply with runId keeps Web default 本轮详情 without 执行记录 / 拆分任务
+    const runOnlyArticle = extractArticleHtml(webHtml, '已完成无引用核查。');
+    expect(runOnlyArticle).toContain('本轮详情');
+    expect(runOnlyArticle).not.toContain('执行记录');
+    expect(runOnlyArticle).not.toContain('拆分任务');
+  });
+
+  it('guards UnifiedWorkbench.tsx wiring of display-hygiene helpers and desktop .wb30-turn-actions deduplication', () => {
+    const wbSource = fs.readFileSync(path.join(REPO_ROOT, 'app/cockpit/UnifiedWorkbench.tsx'), 'utf8');
+    expect(wbSource).toMatch(/from\s+['"]\.\/wb30\/display-hygiene['"]/);
+    expect(wbSource).toContain('formatActorDisplayName');
+    expect(wbSource).toContain('formatBotDisplayMeta');
+    expect(wbSource).toContain('formatSpaceDisplayName');
+    expect(wbSource).toMatch(/desktopCompactActions=\{isDesktop\}/);
+    expect(wbSource).toMatch(/suppressTopChannelBanner=\{isDesktop\}/);
+    expect(wbSource).toMatch(/\{!isDesktop\s*&&\s*currentMessage\s*&&\s*messageRef\s*&&\s*<div className="wb30-actions wb30-turn-actions"/);
+    // R1 regression guards: S1-01 per-message runId isolation, S1-02 detail card targetLabel hygiene, #5111592066 clean fallback
+    expect(wbSource).toMatch(/const turnRunId = wb30TurnMessage\s*\?\s*\(turnPanel\?\.source\?\.runId \?\? wb30TurnMessage\.runId \?\? undefined\)/);
+    expect(wbSource).toMatch(/card\.targetLabel\s*\?\s*\{\s*targetLabel:\s*formatSpaceDisplayName\(/);
+    expect(wbSource).not.toContain("b.name !== meta.name ? b.name + ' · '");
   });
 });

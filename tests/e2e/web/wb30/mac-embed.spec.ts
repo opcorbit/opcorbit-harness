@@ -20,9 +20,11 @@ const BUNDLE_DIR = path.resolve(OUTPUT_DIR, 'bundle');
 interface HarnessRenderConfig {
   readonly chromeVariant: 'desktop' | 'web';
   readonly executionChannel: 'byos_internal_self_use' | 'byok' | 'offline-stub';
+  readonly fixturePreset?: 'default' | 'raw-ids-and-english-bots';
   readonly simulateIp01Offline?: boolean;
   readonly modelExecutionChannelOverride?: 'byos_internal_self_use' | 'byok' | 'offline-stub' | null;
   readonly omitBotOverview?: boolean;
+  readonly omitDirectory?: boolean;
   readonly theme?: 'light' | 'dark';
 }
 
@@ -356,4 +358,254 @@ test('E-T1-01/02 (web chrome zero regression): keeps .wb30-notice, attachment no
   await page.getByRole('button', { name: '查看全部 Bot' }).click();
   await page.getByRole('button', { name: '查看 研究员 概览' }).click();
   await expect(page.getByText('可用位置', { exact: true })).toBeVisible();
+});
+
+const LEAKED_INTERNAL_STRINGS = [
+  'wb30-preview-owner',
+  'operator_local',
+  'wb30-buycn',
+  'wb30-opcorbit',
+  'proj_default',
+  'Chief of Staff Coordinator',
+  'Technical & Market Researcher',
+  'Requirement Intake & Triage',
+  'Implementation & Verification Engineer',
+  'Release Gate & Audit Steward',
+  'Coordinates multi-bot runs',
+  'Performs read-only evidence synthesis',
+] as const;
+
+function expectNoInternalLeaks(surfaceText: string): void {
+  for (const forbidden of LEAKED_INTERNAL_STRINGS) {
+    expect(surfaceText, `Leaked internal/English template string: ${forbidden}`).not.toContain(forbidden);
+  }
+}
+
+test('E-T3-01 (desktop raw DTO hygiene): H02/B06/B08/B09/B10/C03 scrub internal IDs & 5 built-in English templates while preserving custom English bot', async ({ page }) => {
+  await mountWorkbench(page, {
+    chromeVariant: 'desktop',
+    executionChannel: 'byos_internal_self_use',
+    fixturePreset: 'raw-ids-and-english-bots',
+    theme: 'light',
+  });
+
+  // H01 + H02 decision drawer: wb30-preview-owner -> Zane, operator_local -> Zane, wb30-buycn -> BuyCN
+  const h01Text = await readVisibleSurfaceText(page);
+  expectNoInternalLeaks(h01Text);
+  expect(h01Text).toContain('BuyCN');
+  expect(h01Text).toContain('Zane');
+
+  await page.getByRole('button', { name: /查看并决定/ }).click();
+  await expect(page.getByText('请整理首批试用客户推荐名单与核对依据。')).toBeVisible();
+  const h02OriginalSection = page.locator('section', { hasText: '原始请求' });
+  await expect(h02OriginalSection).toContainText('Zane');
+  await expect(h02OriginalSection).not.toContainText('wb30-preview-owner');
+  const h02Text = await readVisibleSurfaceText(page);
+  expectNoInternalLeaks(h02Text);
+  expect(h02Text).toContain('Zane');
+  expect(h02Text).toContain('BuyCN');
+  await page.getByRole('button', { name: /关闭/ }).click();
+
+  // B06 · Bot Directory (WB30 primary path): all 5 built-ins normalized to Chinese, custom bot_custom_99 preserved verbatim
+  await page.getByRole('navigation', { name: '主导航' }).getByRole('button', { name: '对话' }).click();
+  await page.getByRole('button', { name: '查看全部 Bot' }).click();
+  await expect(page.getByRole('heading', { level: 1, name: '我的 Bot' })).toBeVisible();
+  const b06Text = await readVisibleSurfaceText(page);
+  expectNoInternalLeaks(b06Text);
+  expect(inspectUiCopy(b06Text, 'main_card')).toEqual({ ok: true, surface: 'main_card', violations: [] });
+  for (const zh of [
+    '幕僚长',
+    '统筹进度、重要决定与跨 Bot 协同',
+    '研究员',
+    '核查资料、整理依据与方案对比',
+    '需求专员',
+    '整理需求反馈、拆解范围与分流任务',
+    '工程师',
+    '实现代码模块、隔离验证与交付测试',
+    '发布专员',
+    '核验发布门禁、审计回执与上线检查',
+    'BuyCN',
+    'Acme Custom Analyst',
+    'Tracks weekly SaaS pricing',
+  ]) {
+    expect(b06Text).toContain(zh);
+  }
+
+  // B08 · Bot Profile Overview: spaces normalized (BuyCN / OpcOrbit / 默认项目) + custom space preserved (Acme Workspace)
+  await page.getByRole('button', { name: '查看 研究员 概览' }).click();
+  await expect(page.getByRole('tab', { name: '概览' })).toHaveAttribute('aria-selected', 'true');
+  const b08Text = await readVisibleSurfaceText(page);
+  expectNoInternalLeaks(b08Text);
+  expect(inspectUiCopy(b08Text, 'main_card')).toEqual({ ok: true, surface: 'main_card', violations: [] });
+  expect(b08Text).toContain('研究员');
+  expect(b08Text).toContain('核查资料、整理依据与方案对比');
+  expect(b08Text).toContain('BuyCN');
+  expect(b08Text).toContain('OpcOrbit');
+  expect(b08Text).toContain('默认项目');
+  expect(b08Text).toContain('Acme Workspace');
+
+  // B09 · Role & B10 · Access stay free of raw projectId & English built-in templates
+  await page.getByRole('tab', { name: '角色与指令' }).click();
+  expectNoInternalLeaks(await readVisibleSurfaceText(page));
+  await page.getByRole('tab', { name: '技能与权限' }).click();
+  const b10Text = await readVisibleSurfaceText(page);
+  expectNoInternalLeaks(b10Text);
+  expect(b10Text).toContain('BuyCN');
+
+  // S1-02 · Projects page -> detail panel NeedsYouDecisionCard scrubs targetLabel (wb30-buycn -> BuyCN)
+  await page.getByRole('navigation', { name: '主导航' }).getByRole('button', { name: '项目' }).click();
+  await expect(page.getByTestId('workspace-project')).toBeVisible();
+  await page.getByTestId('workspace-project').getByRole('button', { name: /批准首批试用名单/ }).click();
+  const detailPanel = page.locator('.wb30-legacy-panel');
+  await expect(detailPanel).toBeVisible();
+  const detailText = await detailPanel.innerText();
+  expectNoInternalLeaks(detailText);
+  expect(detailText).toContain('BuyCN');
+  expect(detailText).not.toContain('wb30-buycn');
+  await detailPanel.getByRole('button', { name: '关闭' }).click();
+
+  // B06 fallback path (when wb30DirectoryView is unavailable): eliminates `b.name + ' · ' + role(b.id)` English concat in desktop mode
+  await mountWorkbench(page, {
+    chromeVariant: 'desktop',
+    executionChannel: 'byos_internal_self_use',
+    fixturePreset: 'raw-ids-and-english-bots',
+    omitDirectory: true,
+    theme: 'light',
+  });
+  await page.getByRole('navigation', { name: '主导航' }).getByRole('button', { name: '对话' }).click();
+  await page.getByRole('button', { name: '查看全部 Bot' }).click();
+  await expect(page.getByRole('heading', { level: 1, name: '我的 Bot' })).toBeVisible();
+  const b06FallbackText = await readVisibleSurfaceText(page);
+  expectNoInternalLeaks(b06FallbackText);
+  expect(b06FallbackText).toContain('幕僚长');
+  expect(b06FallbackText).toContain('Acme Custom Analyst');
+  expect(b06FallbackText).toContain('Tracks weekly SaaS pricing');
+});
+
+test('E-T3-01 (desktop C03 deduplication): 0 .wb30-turn-actions above composer & lossless footer actions on cited + plain non-ResultCard replies', async ({ page }) => {
+  await mountWorkbench(page, {
+    chromeVariant: 'desktop',
+    executionChannel: 'byos_internal_self_use',
+    fixturePreset: 'raw-ids-and-english-bots',
+    theme: 'light',
+  });
+
+  await page.getByRole('navigation', { name: '主导航' }).getByRole('button', { name: '对话' }).click();
+  await page.getByRole('button', { name: '首批试用方案', exact: true }).click();
+  await expect(page.getByRole('heading', { name: '首批试用方案' })).toBeVisible();
+
+  const c03Text = await readVisibleSurfaceText(page);
+  expectNoInternalLeaks(c03Text);
+  expect(inspectUiCopy(c03Text, 'main_card')).toEqual({ ok: true, surface: 'main_card', violations: [] });
+  expect(c03Text).toContain('BuyCN');
+
+  // 0 redundant .wb30-turn-actions above composer, and 0 duplicate top execution-channel banners
+  await expect(page.locator('.wb30-turn-actions')).toHaveCount(0);
+  await expect(page.locator('[data-testid="workspace-execution-channel"]')).toHaveCount(0);
+  await expect(page.locator('[data-testid="composer-execution-channel"]')).toHaveCount(0);
+
+  const assistantArticles = page.locator('article[data-role="assistant"]');
+  await expect(assistantArticles).toHaveCount(2);
+
+  // 1) Cited assistant reply (msg-reply-1): all 4 actions clickable from message footer
+  const citedReply = assistantArticles.nth(0);
+  await citedReply.getByRole('button', { name: /1\s*处依据/ }).click();
+  const drawer = page.locator('.wb30-drawer');
+  await expect(drawer.getByRole('heading', { name: '本轮详情' })).toBeVisible();
+  await expect(drawer.getByRole('tab', { name: '回答依据' })).toHaveAttribute('aria-selected', 'true');
+  await expect(drawer).toContainText('试用报名表.xlsx');
+  await drawer.getByRole('button', { name: '关闭本轮详情' }).click();
+  await expect(drawer).toHaveCount(0);
+
+  await citedReply.getByRole('button', { name: '执行记录' }).click();
+  await expect(drawer.getByRole('heading', { name: '本轮详情' })).toBeVisible();
+  await expect(drawer.getByRole('tab', { name: '执行记录' })).toHaveAttribute('aria-selected', 'true');
+  await expect(drawer).toContainText('核对试用清单');
+  await drawer.getByRole('button', { name: '关闭本轮详情' }).click();
+
+  await citedReply.getByRole('button', { name: '拆分任务' }).click();
+  await expect(drawer.getByRole('heading', { name: '拆分任务' })).toBeVisible();
+  await drawer.getByRole('button', { name: '关闭拆分任务' }).click();
+
+  await citedReply.getByRole('button', { name: '个人收藏', exact: true }).click();
+  await expect(citedReply.getByRole('button', { name: '取消个人收藏', exact: true })).toHaveAttribute('aria-pressed', 'true');
+
+  // 2) Plain non-ResultCard reply (msg-reply-2, 0 citations, null runId): ALL 4 actions clickable from message footer
+  const plainReply = assistantArticles.nth(1);
+  await plainReply.getByRole('button', { name: /本轮详情/ }).click();
+  await expect(drawer.getByRole('heading', { name: '本轮详情' })).toBeVisible();
+  await expect(drawer.getByRole('tab', { name: '回答依据' })).toHaveAttribute('aria-selected', 'true');
+  await drawer.getByRole('button', { name: '关闭本轮详情' }).click();
+
+  await plainReply.getByRole('button', { name: '执行记录' }).click();
+  await expect(drawer.getByRole('heading', { name: '本轮详情' })).toBeVisible();
+  await expect(drawer.getByRole('tab', { name: '执行记录' })).toHaveAttribute('aria-selected', 'true');
+  // S1-01 / G-P1-01: plain reply (runId: null) MUST stay honestly empty and never cross-bind msg-reply-1's run-trial-1
+  const plainRunText = await drawer.innerText();
+  expect(plainRunText).not.toContain('核对试用清单');
+  expect(plainRunText).not.toContain('req-1');
+  expect(plainRunText).not.toContain('rcpt-1');
+  await drawer.getByRole('tab', { name: '模型与用量' }).click();
+  const plainUsageText = await drawer.innerText();
+  expect(plainUsageText).not.toContain('req-1');
+  expect(plainUsageText).not.toContain('rcpt-1');
+  await drawer.getByRole('button', { name: '关闭本轮详情' }).click();
+
+  // Switching back to citedReply (runId: run-trial-1) still displays its own run steps accurately
+  await citedReply.getByRole('button', { name: '执行记录' }).click();
+  await expect(drawer.getByRole('tab', { name: '执行记录' })).toHaveAttribute('aria-selected', 'true');
+  await expect(drawer).toContainText('核对试用清单');
+  await drawer.getByRole('button', { name: '关闭本轮详情' }).click();
+
+  await plainReply.getByRole('button', { name: '拆分任务' }).click();
+  await expect(drawer.getByRole('heading', { name: '拆分任务' })).toBeVisible();
+  await drawer.getByRole('button', { name: '关闭拆分任务' }).click();
+
+  await plainReply.getByRole('button', { name: '个人收藏', exact: true }).click();
+  await expect(plainReply.getByRole('button', { name: '取消个人收藏', exact: true })).toHaveAttribute('aria-pressed', 'true');
+});
+
+test('E-T3-01 (web chrome zero regression on C03): keeps .wb30-turn-actions, top channel banner, and original message footer unchanged', async ({ page }) => {
+  await mountWorkbench(page, {
+    chromeVariant: 'web',
+    executionChannel: 'offline-stub',
+    fixturePreset: 'raw-ids-and-english-bots',
+    theme: 'light',
+  });
+
+  await page.getByRole('navigation', { name: '主导航' }).getByRole('button', { name: '对话' }).click();
+  await page.getByRole('button', { name: '首批试用方案', exact: true }).click();
+  await expect(page.getByRole('heading', { name: '首批试用方案' })).toBeVisible();
+
+  await expect(page.locator('.wb30-turn-actions')).toHaveCount(1);
+  await expect(page.locator('.wb30-turn-actions').getByRole('button', { name: '依据追溯' })).toBeVisible();
+  await expect(page.locator('.wb30-turn-actions').getByRole('button', { name: '执行记录' })).toBeVisible();
+  await expect(page.locator('.wb30-turn-actions').getByRole('button', { name: '拆分任务' })).toBeVisible();
+  await expect(page.locator('.wb30-turn-actions').getByRole('button', { name: '保存个人成果书签' })).toBeVisible();
+  await expect(page.locator('[data-testid="workspace-execution-channel"]')).toHaveCount(1);
+
+  const citedReply = page.locator('article[data-role="assistant"]').nth(0);
+  await expect(citedReply.getByRole('button', { name: /1\s*处依据/ })).toBeVisible();
+  await expect(citedReply.getByRole('button', { name: '执行记录' })).toHaveCount(0);
+  await expect(citedReply.getByRole('button', { name: '拆分任务' })).toHaveCount(0);
+
+  // Bugbot #5111592066: Web BotDirectory fallback must not reattach raw English template names before Chinese responsibilities
+  await mountWorkbench(page, {
+    chromeVariant: 'web',
+    executionChannel: 'offline-stub',
+    fixturePreset: 'raw-ids-and-english-bots',
+    omitDirectory: true,
+    theme: 'light',
+  });
+  await page.getByRole('navigation', { name: '主导航' }).getByRole('button', { name: '对话' }).click();
+  await page.getByRole('button', { name: '查看全部 Bot' }).click();
+  await expect(page.getByRole('heading', { level: 1, name: '我的 Bot' })).toBeVisible();
+  const webFallbackDirText = await readVisibleSurfaceText(page);
+  expectNoInternalLeaks(webFallbackDirText);
+  expect(webFallbackDirText).not.toContain('Chief of Staff Coordinator · ');
+  expect(webFallbackDirText).not.toContain('Technical & Market Researcher · ');
+  expect(webFallbackDirText).toContain('幕僚长');
+  expect(webFallbackDirText).toContain('研究员');
+  expect(webFallbackDirText).toContain('Acme Custom Analyst');
+  expect(webFallbackDirText).toContain('Tracks weekly SaaS pricing');
 });
