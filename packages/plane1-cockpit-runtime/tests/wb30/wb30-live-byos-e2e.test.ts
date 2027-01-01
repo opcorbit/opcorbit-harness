@@ -13,7 +13,7 @@ import { ByosBackedExecutor, type Wb30RunSseEvent } from '../../src/wb30-byos-ex
 import {
   WB30_BYOS_INTERNAL_SELF_USE_BANNER, WB30_ROUTE_PREFIX, wb30Err,
   type BotUsageResult, type CreateConversationResult, type GetConversationResult, type GetRunResult,
-  type ModelConfigResult, type Wb30ActorContext, type Wb30Space,
+  type ModelConfigResult, type PatchBotModelResult, type Wb30ActorContext, type Wb30Space,
 } from '../../src/wb30/index.ts';
 
 const tenantId = 'tenant_plane1_local', botId = 'bot_cos', projectId = 'proj_default';
@@ -428,13 +428,17 @@ it('E2-05 aborts only the disconnected POST while two requests share the initial
   expect(f.spawns()).toEqual([]);
   expect(f.runtime.modelStore.getBudgetReservationCount()).toBe(0);
   expect(await f.data('/operations/' + body.operationId)).toMatchObject({ state: 'unknown' });
-  const started = performance.now();
   try {
-    const updated = f.data('/bots/bot_engineer/role', { ...cmd(), expectedRevision: 'botrev-1', expectedBotRevision: 'botrev-1',
-      draft: { name: 'Updated', description: 'Test', instruction: 'Review.', roleLabel: 'Reviewer' } });
-    // A loaded CI host may take more than 50 ms. Verify ordering while quota is still blocked.
-    expect(await bounded(Promise.race([updated.then(() => 'patch'), gate.then(() => 'quota')]), 2000)).toBe('patch');
-    expect(performance.now() - started).toBeLessThan(2000);
+    const role = '/bots/bot_engineer/role';
+    await f.data(role);
+    const update = { ...cmd(), expectedRevision: 'botrev-1', expectedBotRevision: 'botrev-1',
+      draft: { name: 'Updated', description: 'Test', instruction: 'Review.', roleLabel: 'Reviewer' } };
+    const started = performance.now();
+    const updated = f.data(role, update).then(() => performance.now() - started);
+    const patchCompletedBeforeGateRelease = await bounded(Promise.race([updated.then(() => true), gate.then(() => false)]), 2000);
+    expect(patchCompletedBeforeGateRelease, 'Role PATCH must finish before quota refresh').toBe(true);
+    const patchElapsedMs = await updated;
+    expect(patchElapsedMs, 'Role PATCH latency while quota refresh is blocked').toBeLessThan(50);
     expect(f.spawns()).toEqual([]);
   } finally { release(); }
   const next = await sibling;
@@ -584,6 +588,152 @@ it('E2-05 keeps explicit strict policy on legacy Codex even without a Codex coll
   expect(f.spawns()).toEqual([]);
 });
 
+async function expectFormalConflict(f: Fixture, res: Response, operationId: string) {
+  expect(res.status).toBe(409);
+  expect(await res.json()).toMatchObject({ ok: false, code: 'REVISION_CONFLICT', error: {
+    details: { upstreamCode: 'ERR_FORMAL_EXECUTOR_UNAVAILABLE', upstreamHttpStatus: 409 },
+  } });
+  expect(await f.data('/operations/' + operationId)).toMatchObject({ state: 'unknown' });
+}
+
+async function switchWhileQueued(f: Fixture, path: string, body: { operationId: string }, threeP = false) {
+  const { host, stateFile, modelStore } = f.runtime;
+  const before = JSON.parse(f.runtime.serializeSnapshot());
+  const disk = () => stateFile && readFileSync(stateFile, 'utf8');
+  const original = disk(), reservations = modelStore.getBudgetReservationCount(), spawns = f.spawns();
+  const entered = barrier(), resume = barrier();
+  const held = host.transactionRunner.runInTransaction(async () => { entered.release(); await resume.ready; });
+  await entered.ready;
+  const launch = vi.spyOn(ByosBackedExecutor.prototype, 'launchPreparedRun');
+  const queued = vi.spyOn(host.transactionRunner, 'runInTransaction');
+  const pending = f.request(path, body);
+  try {
+    await vi.waitFor(() => expect(queued).toHaveBeenCalledTimes(1), wait);
+    expect(f.server.serialMutex.getState('3p').locked).toBe(threeP);
+    expect(modelStore.getBudgetReservationCount()).toBe(reservations);
+    f.server.setExecutionMode('byok');
+    expect(await (await f.request('/api/plane1/health')).json()).toMatchObject({ wb30LiveByosEnabled: false });
+  } finally {
+    queued.mockRestore();
+    resume.release();
+    await held;
+  }
+  await expectFormalConflict(f, await pending, body.operationId);
+  expect(launch).not.toHaveBeenCalled();
+  launch.mockRestore();
+  expect(f.server.serialMutex.getState('3p').locked).toBe(false);
+  expect(f.spawns()).toEqual(spawns);
+  expect(modelStore.getBudgetReservationCount()).toBe(reservations);
+  expect(JSON.parse(f.runtime.serializeSnapshot())).toEqual({ ...before, clockIso: expect.any(String) });
+  expect(disk()).toBe(original);
+}
+
+it('E2-05 rolls back a queued 3p conversation and accepts the identical operation after restart', async () => {
+  const f = await fixture();
+  const body = create(await f.bind(agy, opus));
+  await switchWhileQueued(f, '/conversations', body, true);
+  await f.close();
+  const cold = await fixture({ dataDir: f.dataDir });
+  const run = await cold.data<CreateConversationResult>('/conversations', body, 201);
+  expect((await frames(await cold.events(run.runId))).at(-1)?.type).toBe('run_completed');
+  expect(cold.spawns()).toEqual([opus]);
+});
+
+it('E2-05 rolls back a queued Grok turn without losing the conversation or consuming the operation', async () => {
+  const f = await fixture();
+  const modelRevision = await f.bind(grok, xai);
+  const { conversationId, runId } = await f.start(modelRevision);
+  expect((await frames(await f.events(runId))).at(-1)?.type).toBe('run_completed');
+  const path = '/conversations/' + conversationId + '/turns';
+  const body = { ...cmd(), expectedRevision: (await f.conversation(conversationId)).revision, botId, modelRevision, message };
+  await switchWhileQueued(f, path, body);
+  f.server.setExecutionMode('byos_internal_self_use');
+  const retry = await f.data<CreateConversationResult>(path, body, 201);
+  expect((await frames(await f.events(retry.runId))).at(-1)?.type).toBe('run_completed');
+  expect(f.spawns()).toEqual([xai, xai]);
+});
+
+it('E2-05 rolls back a queued live PATCH including its directory revision across restart', async () => {
+  const f = await fixture();
+  const body = patch(grok, xai), path = '/bots/bot_cos/model/';
+  await switchWhileQueued(f, path, body);
+  const initial = { connectionId: stub, modelRevision: body.expectedModelRevision };
+  expect(await f.model()).toMatchObject(initial);
+  await f.close();
+  const cold = await fixture({ dataDir: f.dataDir });
+  expect(await cold.model()).toMatchObject(initial);
+  expect(await cold.data('/operations/' + body.operationId)).toMatchObject({ state: 'unknown' });
+  expect(await cold.data(path, body)).toMatchObject({ modelRevision: 'modelrev-2' });
+});
+
+it.each(['disk', 'memory'])('E2-05 checks mode at %s commit even if it changed inside the reservation', async storage => {
+  const entered = barrier(), resume = barrier();
+  const f = await fixture({ wb30StateFile: storage === 'memory' ? null : undefined,
+    wb30: { beforeBudgetReserveCommit: async () => { entered.release(); await resume.ready; } } });
+  expect(Boolean(f.runtime.stateFile)).toBe(storage === 'disk');
+  if (storage === 'memory') await switchWhileQueued(f, '/bots/bot_cos/model', patch(grok, xai));
+  f.server.setExecutionMode('byos_internal_self_use');
+  const body = create(await f.bind(agy, opus));
+  const pending = f.request('/conversations', body);
+  try {
+    await bounded(entered.ready, 2000);
+    expect(f.server.serialMutex.getState('3p').locked).toBe(true);
+    f.server.setExecutionMode('byok');
+  } finally { resume.release(); }
+  await expectFormalConflict(f, await pending, body.operationId);
+  expect(f.runtime.thread.getRunCount(tenantId)).toBe(0);
+  expect(f.runtime.modelStore.getBudgetReservationCount()).toBe(0);
+  expect(f.server.serialMutex.getState('3p').locked).toBe(false);
+  expect(f.spawns()).toEqual([]);
+});
+
+it('E2-05 lets an already committed run finish in formal mode alongside new offline work', async () => {
+  const f = await fixture();
+  f.mode('wait');
+  const { runId } = await f.start(await f.bind(agy, opus));
+  const stream = await f.events(runId);
+  await vi.waitFor(() => expect(f.spawns()).toEqual([opus]), wait);
+  f.server.setExecutionMode('byok');
+  const offline = await f.data<CreateConversationResult>('/conversations', { ...create('modelrev-1'), botId: 'bot_engineer' }, 201);
+  expect(offline.actualExecutionChannel).toBe('offline-stub');
+  f.mode('go');
+  expect((await frames(stream)).at(-1)?.type).toBe('run_completed');
+  expect(f.server.serialMutex.getState('3p').locked).toBe(false);
+  expect((await f.run(runId)).state).toBe('completed');
+  expect(f.spawns()).toEqual([opus]);
+});
+
+it('E2-05 preserves model replay, authorization, denial audit and validation before denying a new live binding', async () => {
+  const f = await fixture();
+  const path = '/bots/bot_cos/model', original = patch(grok, xai);
+  const { modelRevision } = await f.data<PatchBotModelResult>(path, original);
+  f.server.setExecutionMode('byok');
+  const replay = await f.request(path + '/', original);
+  expect(replay.status).toBe(200);
+  expect(await replay.json()).toMatchObject({ replayed: true, data: { modelRevision } });
+  for (const token of ['reviewer', 'readonly', 'outside']) {
+    const body = patch(agy, gemini, modelRevision);
+    const res = await f.request(path, body, token);
+    const errorCode = token === 'outside' ? 'FORBIDDEN' : 'READ_ONLY_ROLE';
+    expect(res.status).toBe(403);
+    expect(await res.json()).toMatchObject({ code: errorCode });
+    const audit = await f.runtime.host.auditStore.listByTenant(tenantId, { operationId: body.operationId });
+    expect(audit).toEqual([expect.objectContaining({ outcome: 'denied', errorCode })]);
+  }
+  const stale = await f.request(path, patch(agy, gemini));
+  expect(stale.status).toBe(409);
+  expect(await stale.json()).toMatchObject({ error: { code: 'REVISION_CONFLICT', currentRevision: modelRevision } });
+  const invalid = await f.request(path, patch(grok, gemini, modelRevision));
+  expect(invalid.status).toBe(422);
+  expect(await invalid.json()).toMatchObject({ error: { details: { reason: 'model_not_supported_by_connection' } } });
+  const body = patch(agy, gemini, modelRevision);
+  await expectFormalConflict(f, await f.request(path, body), body.operationId);
+  expect(await f.model()).toMatchObject({ connectionId: grok, modelRevision });
+  const offline = await f.data<PatchBotModelResult>(path, patch(stub, gemini, modelRevision));
+  expect((await f.start(offline.modelRevision)).actualExecutionChannel).toBe('offline-stub');
+  expect(f.spawns()).toEqual([]);
+});
+
 it('E2-05 rejects live binding and turns in formal mode without consuming their operation IDs', async () => {
   const f = await fixture();
   const revision = await f.bind(grok, xai);
@@ -594,15 +744,17 @@ it('E2-05 rejects live binding and turns in formal mode without consuming their 
   expect(await (await f.request('/api/plane1/health')).json()).toMatchObject({ wb30LiveByosEnabled: false });
   expect((await f.request(path, configure, '')).status).toBe(401);
   async function denied(target: string, body: { operationId: string }) {
-    const res = await f.request(target, body);
-    expect(res.status).toBe(409);
-    expect(await res.json()).toMatchObject({ error: { details: { upstreamCode: 'ERR_FORMAL_EXECUTOR_UNAVAILABLE', upstreamHttpStatus: 409 } } });
-    expect(await f.data('/operations/' + body.operationId)).toMatchObject({ state: 'unknown' });
+    await expectFormalConflict(f, await f.request(target, body), body.operationId);
   }
   for (const route of [path, path + '/']) {
-    expect((await f.data<ModelConfigResult>(route)).availableConnections?.map(c => c.connectionId)).toEqual([stub]);
+    const current = await f.data<ModelConfigResult>(route);
+    expect(current.availableConnections?.map(c => c.connectionId)).toEqual([stub]);
+    expect(current).toMatchObject({ connectionId: grok, connectionStatus: 'unavailable', connectionStatusReason: 'live_byos_disabled' });
     await denied(route, configure);
+    const tx = vi.spyOn(f.runtime.host.transactionRunner, 'runInTransaction');
     await denied('/conversations', first);
+    expect(tx).not.toHaveBeenCalled();
+    tx.mockRestore();
   }
   expect(prepare).toHaveBeenCalledTimes(2);
   expect(f.runtime.modelStore.getBudgetReservationCount()).toBe(0);
@@ -614,6 +766,7 @@ it('E2-05 rejects live binding and turns in formal mode without consuming their 
   expect(prepare).toHaveBeenCalledTimes(2);
 
   expect((await f.request('/api/plane1/execution-mode', { executionMode: 'byos_internal_self_use' })).status).toBe(200);
+  expect(await f.model()).toMatchObject({ connectionId: grok, connectionStatus: 'available', connectionStatusReason: null });
   const run = await f.data<CreateConversationResult>('/conversations', first, 201);
   expect((await frames(await f.events(run.runId))).at(-1)?.type).toBe('run_completed');
   const next = { ...cmd(), expectedRevision: (await f.conversation(run.conversationId)).revision, botId, modelRevision: revision, message };

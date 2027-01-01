@@ -7,6 +7,7 @@
  * HTTP/SSE runtime surface with strict CSRF / Origin / local session token guards.
  */
 
+import { AsyncLocalStorage } from 'node:async_hooks';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import {
@@ -150,6 +151,7 @@ import {
   createWb30Runtime,
   wb30Err,
   type ModelConfigResult,
+  type TransactionRunnerPort,
   type Wb30ActorContext,
   type Wb30Result,
   type Wb30Runtime,
@@ -563,6 +565,8 @@ function mapTrafficLightToUi(
   return light === 'yellow' ? 'amber' : light;
 }
 
+class Wb30FormalModeConflictError extends Error {}
+
 export class Plane1RuntimeServer {
   readonly host: string;
   readonly requestedPort: number;
@@ -626,6 +630,11 @@ export class Plane1RuntimeServer {
   private readonly wb30Enabled: boolean;
   private readonly wb30Runtime: Wb30Runtime | undefined;
   private readonly wb30LiveExecutor?: ByosBackedExecutor;
+  private readonly wb30Write = new AsyncLocalStorage<{
+    tenantId: string;
+    bindingBotId?: string;
+    assertAllowed?: () => void;
+  } | undefined>();
   private wb30PersistenceClosed = false;
   private readonly wb30EventStreams = new Set<ServerResponse>();
   private readonly wb30ProjectId: string;
@@ -1293,21 +1302,47 @@ export class Plane1RuntimeServer {
   }
 
   private createHostedWb30Runtime(options: Wb30RuntimeOptions): Wb30Runtime {
-    if (!options.liveExecutor || !options.stateFile) return createWb30Runtime(options);
-    const snapshot = options.snapshot ?? (fs.existsSync(options.stateFile) ? fs.readFileSync(options.stateFile, 'utf8') : undefined);
+    if (!options.liveExecutor) return createWb30Runtime(options);
+    const { stateFile } = options;
+    const snapshot = options.snapshot ?? (stateFile && fs.existsSync(stateFile) ? fs.readFileSync(stateFile, 'utf8') : undefined);
     const host = options.host ?? createInMemoryWb30CoreHost({ ...options, snapshot });
-    // Serialization is the last synchronous step before atomic publication, inside the rollback
-    // boundary. A callback still queued after shutdown must never overwrite a cold successor's file.
-    return createWb30Runtime({
+    const transactionRunner: TransactionRunnerPort = {
+      runInTransaction: fn => host.transactionRunner.runInTransaction(async tx => {
+        const write = this.wb30Write.getStore();
+        if (!write) return fn(tx);
+        // Take the baseline under the queue lock. Only a new write can advance a model
+        // revision or append a run. Replays, denied audits and terminal callbacks stay valid.
+        const { tenantId, bindingBotId } = write;
+        const { thread, modelStore } = runtime;
+        const revision = bindingBotId && (await modelStore.getBotModel(tenantId, bindingBotId))?.modelRevision;
+        const runCount = bindingBotId ? 0 : thread.getRunCount(tenantId);
+        const assertAllowed = () => {
+          if (!this.wb30FormalMode) return;
+          const changed = bindingBotId
+            ? modelStore.captureSnapshot().botModels.some(m => m.tenantId === tenantId && m.botId === bindingBotId &&
+              m.modelRevision !== revision && m.connectionId.startsWith('conn-byos-'))
+            : thread.getRunCount(tenantId) > runCount && thread.captureSnapshot().runs
+              .filter(r => r.tenantId === tenantId).slice(runCount).some(r => r.actualExecutionChannel === 'byos_internal_self_use');
+          if (changed) throw new Wb30FormalModeConflictError();
+        };
+        const result = await this.wb30Write.run({ ...write, assertAllowed }, () => fn(tx));
+        if (!stateFile) assertAllowed();
+        return result;
+      }),
+    };
+    const runtime = createWb30Runtime({
       ...options, snapshot,
       host: {
-        ...host,
+        ...host, transactionRunner,
         serializeSnapshot: () => {
-          if (this.wb30PersistenceClosed) throw new Error('ERR_WB30_PERSISTENCE_CLOSED');
+          // Check before synchronous publication, never after a successful rename.
+          if (stateFile && this.wb30PersistenceClosed) throw new Error('ERR_WB30_PERSISTENCE_CLOSED');
+          if (stateFile) this.wb30Write.getStore()?.assertAllowed?.();
           return host.serializeSnapshot();
         },
       },
     });
+    return runtime;
   }
 
   private initializeLiveByosConnections(runtime: Wb30Runtime, ip01: boolean): void {
@@ -4690,12 +4725,10 @@ export class Plane1RuntimeServer {
 
     const pathname = parsedUrl.pathname.replace(/\/+$/, '');
     const modelRoute = /\/bots\/[^/]+\/model$/.test(pathname);
-    if (modelRoute && method === 'PATCH' && this.wb30FormalMode &&
-        typeof body?.connectionId === 'string' && body.connectionId.startsWith('conn-byos-')) {
-      return this.sendWb30Result(res, wb30Err('REVISION_CONFLICT', 'ERR_FORMAL_EXECUTOR_UNAVAILABLE', {
-        details: { upstreamHttpStatus: 409, upstreamCode: 'ERR_FORMAL_EXECUTOR_UNAVAILABLE' },
-      }));
-    }
+    const bindingBotId = modelRoute && method === 'PATCH' && typeof body?.connectionId === 'string' &&
+      body.connectionId.startsWith('conn-byos-') ? runtime.matchRoute(method, pathname)?.params.id : undefined;
+    const startRun = method === 'POST' && /\/conversations(?:\/[^/]+\/turns)?$/.test(pathname);
+    const write = bindingBotId || startRun ? { tenantId: actor.tenantId, bindingBotId } : undefined;
     // On Node 24 the request stream may already be destroyed after a successful JSON read.
     const ac = new AbortController();
     const onClose = () => {
@@ -4704,14 +4737,17 @@ export class Plane1RuntimeServer {
     res.once('close', onClose);
     try {
       if (this.isResponseDisconnected(res)) return;
-      const result = await runtime.dispatch({
+      const result = await this.wb30Write.run(write, () => runtime.dispatch({
         method, pathname: modelRoute ? pathname : parsedUrl.pathname, query: parsedUrl.searchParams, body, actor, signal: ac.signal,
-      });
+      }));
       if (this.isResponseDisconnected(res)) return;
       if (result.ok && modelRoute && method === 'GET' && this.wb30FormalMode) {
         const data = result.data as ModelConfigResult;
         const availableConnections = data.availableConnections?.filter(c => !c.connectionId.startsWith('conn-byos-'));
-        return this.sendWb30Result(res, { ...result, data: { ...data, availableConnections } });
+        const disabled = data.connectionId.startsWith('conn-byos-') || data.executionChannel === 'byos_internal_self_use';
+        return this.sendWb30Result(res, { ...result, data: { ...data, availableConnections,
+          ...(disabled && { connectionStatus: 'unavailable', connectionStatusReason: 'live_byos_disabled' }),
+        } });
       }
       // Model validation precedes execution. Translate only these specific B11 denials AFTER
       // authorization, revision checks and audit. Core replays preserve the message but omit details.
@@ -4731,6 +4767,11 @@ export class Plane1RuntimeServer {
         }
       }
       this.sendWb30Result(res, result);
+    } catch (error) {
+      if (!(error instanceof Wb30FormalModeConflictError)) throw error;
+      if (!this.isResponseDisconnected(res)) this.sendWb30Result(res, wb30Err('REVISION_CONFLICT', 'ERR_FORMAL_EXECUTOR_UNAVAILABLE', {
+        details: { upstreamHttpStatus: 409, upstreamCode: 'ERR_FORMAL_EXECUTOR_UNAVAILABLE' },
+      }));
     } finally {
       res.off('close', onClose);
     }
