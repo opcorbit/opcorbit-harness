@@ -65,14 +65,20 @@ const KNOWN_SECRET_PREFIX_RE = new RegExp(
 );
 
 const CRED_ASSIGN_RE =
-  /(?<![A-Za-z0-9])([A-Za-z0-9]+(?:_[A-Za-z0-9]+)*_(?:token|secret|password|passwd|api_key|secret_key|access_key|private_key)|aws[_-]?secret[_-]?access[_-]?key|secret[_-]?access[_-]?key|api[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|secret[_-]?key|client[_-]?secret|private[_-]?key|password|passwd|token|secret)(['"]?\s*[:=]\s*)(?:"((?:\\[\s\S]|[^"\\\r\n])+)"|'((?:\\[\s\S]|[^'\\\r\n])+)'|(\[REDACTED:[A-Z0-9_]+\](?=$|[\s'",;{}()&#])|[^\s'",;{}()]{8,}))/gi;
+  /(?<![A-Za-z0-9])([A-Za-z0-9]+(?:_[A-Za-z0-9]+)*_(?:token|secret|password|passwd|api_key|secret_key|access_key|private_key)|aws[_-]?secret[_-]?access[_-]?key|secret[_-]?access[_-]?key|api[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|secret[_-]?key|client[_-]?secret|private[_-]?key|password|passwd|token|secret)(['"]?\s*[:=]\s*)(?:"((?:\\[\s\S]|[^"\\\r\n])+)"|'((?:\\[\s\S]|[^'\\\r\n])+)'|(\[REDACTED:[A-Z0-9_]+\](?=$|[\s'",;{}()&#\u3000-\u303f\uff00-\uffef])|[^\s'",;{}()\u3000-\u303f\uff00-\uffef]{8,}))/gi;
 const BARE_CRED_KEY_RE = /^(?:token|secret)$/i;
 const BENIGN_CRED_VALUE_RE =
   /^(?:true|false|null|none|undefined|empty|disabled|enabled|optional|required|example|placeholder|redacted)$/i;
+const BENIGN_PAREN_PLACEHOLDER_RE =
+  /^\((?:unset|optional|required|none|null|empty|placeholder|redacted|example|disabled|enabled|not\s+set|see\s+[^)\r\n]{1,40})\)$/i;
 const CJK_RE = /[\u4e00-\u9fff]/;
 const PRINTABLE_ASCII_ONLY_RE = /^[\x21-\x7e]+$/;
+const ASCII_CRED_SEGMENT_RE = /[\x21\x23-\x26\x2a\x2b\x2d-\x3a\x3c-\x7a\x7c\x7e]{8,}/g;
 const ALPHA_WORD_OR_HYPHEN_RE = /^[A-Za-z][A-Za-z_-]*$/;
+const UPPER_SNAKE_RE = /^[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+$/;
 const CODE_CHAIN_REF_RE = /^[A-Za-z_$][A-Za-z0-9_$]*(?:\.[A-Za-z_$][A-Za-z0-9_$]*)+$/;
+const FUNC_CALL_IDENT_RE = /^[A-Za-z_$][A-Za-z_$]*(?:\.[A-Za-z_$][A-Za-z_$]*)*$/;
+const NON_CODE_PAREN_NOTE_RE = /^\((?:[^(){}'"\r\n]*:[^(){}'"\r\n]*|[^()'"\r\n]*[\u4e00-\u9fff][^()'"\r\n]*)\)/;
 const ENV_CODE_REF_RE = /^(?:process\.env|import\.meta\.env)\.[A-Za-z0-9_$.]+$/;
 const BARE_URL_KEY_EXEMPT_RE = /^(?:[A-Za-z]+(?:-[A-Za-z]+)*|[a-z]+\d{4})$/;
 
@@ -135,6 +141,34 @@ function isSensitiveBareKeyValue(rawVal: string): boolean {
   return classes >= 3 && digits >= 3 && shannonEntropy(val) >= 4.2;
 }
 
+function hasStrongAsciiSecretSegment(val: string): boolean {
+  const segments = val.match(ASCII_CRED_SEGMENT_RE);
+  if (!segments) return false;
+  for (const seg of segments) {
+    if (
+      REDACTED_RE.test(seg) ||
+      BENIGN_CRED_VALUE_RE.test(seg) ||
+      ENV_CODE_REF_RE.test(seg) ||
+      CODE_CHAIN_REF_RE.test(seg) ||
+      ALPHA_WORD_OR_HYPHEN_RE.test(seg) ||
+      UPPER_SNAKE_RE.test(seg) ||
+      /^https?:\/\//i.test(seg)
+    ) {
+      continue;
+    }
+    if (KNOWN_SECRET_PREFIX_RE.test(seg) || PROVIDER_KEY_TEST_RE.test(seg)) return true;
+    if (/\d/.test(seg) && /[A-Za-z]/.test(seg)) return true;
+    if (/[A-Za-z]/.test(seg) && /[^A-Za-z0-9]/.test(seg) && shannonEntropy(seg) >= 3.5) return true;
+  }
+  return false;
+}
+
+function isLikelyCodeFunctionCall(val: string, sourceText: string, valEndIdx: number): boolean {
+  if (sourceText[valEndIdx] !== '(') return false;
+  if (KNOWN_SECRET_PREFIX_RE.test(val) || !FUNC_CALL_IDENT_RE.test(val)) return false;
+  return !NON_CODE_PAREN_NOTE_RE.test(sourceText.slice(valEndIdx, valEndIdx + 120));
+}
+
 function shouldRedactCredentialAssignment(
   keyName: string,
   val: string,
@@ -142,13 +176,26 @@ function shouldRedactCredentialAssignment(
   sourceText: string,
   valEndIdx: number,
 ): boolean {
-  if (val.length < 8 || REDACTED_RE.test(val) || BENIGN_CRED_VALUE_RE.test(val)) return false;
-  if (CJK_RE.test(val) || !/[\x21-\x7e]/.test(val)) return false;
-  if (!isQuoted && (ENV_CODE_REF_RE.test(val) || val.includes('()') || sourceText[valEndIdx] === '(')) return false;
+  if (
+    val.length < 8 ||
+    REDACTED_RE.test(val) ||
+    BENIGN_CRED_VALUE_RE.test(val) ||
+    BENIGN_PAREN_PLACEHOLDER_RE.test(val)
+  ) {
+    return false;
+  }
+  if (!/[\x21-\x7e]/.test(val)) return false;
+  if (CJK_RE.test(val)) return hasStrongAsciiSecretSegment(val);
+  if (
+    !isQuoted &&
+    (ENV_CODE_REF_RE.test(val) || val.includes('()') || isLikelyCodeFunctionCall(val, sourceText, valEndIdx))
+  ) {
+    return false;
+  }
 
   if (!BARE_CRED_KEY_RE.test(keyName)) return true;
 
-  if (!PRINTABLE_ASCII_ONLY_RE.test(val)) return false;
+  if (!PRINTABLE_ASCII_ONLY_RE.test(val)) return hasStrongAsciiSecretSegment(val);
   if (val.startsWith('process.env.') || val.startsWith('import.meta.env.') || val.includes('()')) return false;
   if (!isQuoted && CODE_CHAIN_REF_RE.test(val)) return false;
   if (ALPHA_WORD_OR_HYPHEN_RE.test(val)) return false;

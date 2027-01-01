@@ -952,6 +952,47 @@ describe('BotGroupRoomService (F-01 S0, R1-G01/G02/G03, F-06 & D-02/D-03)', () =
     });
     expect(idnBlocked.routedBotIds).toEqual([]);
   });
+
+  it('closes item:174 edge #3: routes 3+ Chinese sentences and digit/ASCII-leading 2nd sentences after CJK full stop while keeping emails and IDN domains blocked', () => {
+    const decisions = new DecisionCardService(1, 1);
+    const rooms = new BotGroupRoomService(decisions);
+    const room = rooms.createRoom({
+      id: 'room_mention_edges',
+      name: 'Mention Edge Room',
+      ownerIds: ['owner_zane'],
+      memberBotIds: ['cos', 'engineer', 'researcher'],
+    });
+
+    const routeCases: Array<[string, string, string[]]> = [
+      ['3 Chinese sentences', '@researcher。请检查。谢谢', ['researcher']],
+      ['4 Chinese sentences', '@researcher。请检查。明天同步。谢谢', ['researcher']],
+      ['2nd sentence digit hours', '@researcher。2小时后同步', ['researcher']],
+      ['2nd sentence digit year', '@researcher。2027年Q1计划', ['researcher']],
+      ['2nd sentence PR #44', '@researcher。PR #44 已合入', ['researcher']],
+      ['2nd sentence API', '@researcher。API 需要复核', ['researcher']],
+      ['3rd sentence uppercase API', '@researcher。请检查。API 已更新', ['researcher']],
+      ['3rd sentence uppercase AI', '@researcher。请检查。AI 已就绪', ['researcher']],
+      ['2nd sentence semver v2.0', '@researcher。v2.0 已发布', ['researcher']],
+      ['multi-mention 3+ sentences + digit', '@researcher。请找@engineer。2小时后同步。谢谢', ['researcher', 'engineer']],
+      ['multi-mention PR & API', '请同步给@cos。PR #44 已合入。@researcher。API 需要复核', ['cos', 'researcher']],
+    ];
+
+    for (const [idx, [name, content, expected]] of routeCases.entries()) {
+      const res = rooms.postMessage({ roomId: room.id, senderId: 'owner_zane', threadId: `mention-pos-${idx}`, content });
+      expect(res.routedBotIds, name).toEqual(expected);
+    }
+
+    const blocked = [
+      'Contact user@example.com, dev@sub.domain.co.uk, foo@bar.io, alice@researcher.example.com',
+      'Ignore @engineer.example.com, @engineer.sub.domain.co.uk, @cos.bar.io, @researcher.例子.com, @researcher.中国',
+      'Ignore @engineer．example．com, @engineer。example.com, @engineer。sub.domain.co.uk, @engineer。例子。中国, @engineer。example。com',
+    ];
+    for (const [idx, content] of blocked.entries()) {
+      const res = rooms.postMessage({ roomId: room.id, senderId: 'owner_zane', threadId: `mention-neg-${idx}`, content });
+      expect(res.routedBotIds, content).toEqual([]);
+      expect(res.deliveries, content).toEqual([]);
+    }
+  });
 });
 
 describe('LookAroundMonitor (read-only patrol, cooldown, dedup, error isolation & proposal_only guard)', () => {

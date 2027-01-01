@@ -278,7 +278,7 @@ const VALID_RISK_CLASSES = new Set<string>(['read_only', 'standard', 'high_risk'
 const RISK_RANK: Record<ToolRiskClass, number> = { read_only: 0, standard: 1, high_risk: 2 };
 const BROADCAST_ALIASES = new Set<string>(['all', 'everyone', 'here', 'channel', 'room']);
 const MENTION_RE =
-  /(?<![A-Za-z0-9._%+-])@([A-Za-z][A-Za-z0-9_-]{0,63})(?![A-Za-z0-9_-]|[.．][\p{L}\p{N}]|。(?:[A-Za-z0-9]|[\p{L}\p{N}-]+[.．。][\p{L}\p{N}]))/gu;
+  /(?<![A-Za-z0-9._%+-])@([A-Za-z][A-Za-z0-9_-]{0,63})(?![A-Za-z0-9_-]|[.．][\p{L}\p{N}]|。(?:(?:[\p{L}\p{N}-]{1,63}[.．]){1,3}[\p{L}]{2,}|(?:[\p{L}\p{N}-]{1,63}。){1,3}(?:com|org|net|edu|gov|io|co|cn|ai|dev|app|me|uk|jp|de|fr|sg|hk|tw|info|biz|xyz|top|cc|中国|中國|公司|网络|網絡|香港|台湾|台灣|澳门|澳門|新加坡|组织|机构|機構|集团|企业|测试|測試)(?![\p{L}\p{N}_-])))/gu;
 
 function resolveClock(now: unknown, code: BotGroupRoomErrorCode): Date {
   if (now === undefined) return new Date();
