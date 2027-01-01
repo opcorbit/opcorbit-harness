@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { randomUUID } from 'node:crypto';
+import { randomUUID, timingSafeEqual } from 'node:crypto';
 import type { Readable, Writable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { types } from 'node:util';
@@ -56,8 +56,9 @@ const results = {
 
 // Inspect data descriptors before parsing or serializing any caller-owned property.
 function plain(value: unknown, depth = 0): void {
-  assert(depth <= 16 && (typeof value !== 'number' || Number.isSafeInteger(value)));
-  if (typeof value === 'string') assert(!/[\0\uD800-\uDFFF]/u.test(value));
+  assert(depth <= 16, 'Maximum tool data depth exceeded');
+  if (typeof value === 'number') assert(Number.isSafeInteger(value), 'Unsafe integer in tool data');
+  if (typeof value === 'string') assert(!/[\0\uD800-\uDFFF]/u.test(value), 'Invalid Unicode or NUL in tool data');
   if (!value || typeof value !== 'object') return;
   assert(!types.isProxy(value) && [Object.prototype, Array.prototype, null].includes(Object.getPrototypeOf(value)));
   const keys = Reflect.ownKeys(value);
@@ -78,11 +79,13 @@ const line = (v: unknown) => encodeNdjsonFrame(v, canonical);
 export function prepareControlledTool(options: RunInOsSandboxOptions, sandbox: OsSandboxProfile, timeoutMs: number) {
   const auth = options.authorization!;
   const { tickets } = auth;
-  const ticket = tickets.getTicket(Object.getOwnPropertyDescriptor(options.task, 'ticketId')?.value);
+  const taskInput = options.task;
+  assert(!types.isProxy(taskInput), 'Proxy tasks are not allowed');
+  const ticket = tickets.getTicket(Object.getOwnPropertyDescriptor(taskInput, 'ticketId')?.value);
   assert(ticket && ticket.status === 'consumed' && !dispatched.has(ticket), 'Missing or reused ticket');
   dispatched.add(ticket);
-  plain(options.task);
-  const task = Object.freeze(tools.parse(options.task));
+  plain(taskInput);
+  const task = Object.freeze(tools.parse(taskInput));
   const { op, args, snapshot, step, index, ticketId, callId, operationId, canonicalArgsSha256 } = task;
   const { tenantId, runId, executionId, recoveryId, executionMode, policyEpoch, controlEpoch } = options;
   const { actorId, conversationId, targetResourceId, evidenceVersion, opportunityId } = auth;
@@ -164,7 +167,11 @@ export function prepareControlledTool(options: RunInOsSandboxOptions, sandbox: O
       const resultFrame = ExecutorRunResultFrameSchema.strict().parse(parseStrictJson(last!));
       assert(resultFrame.executionId === executionId && resultFrame.runId === runId);
       assert(resultFrame.stopReason === 'completed');
-      assert(resultFrame.toolCallsExecuted === 1 && resultFrame.outputDigest === digest(output));
+      assert(resultFrame.toolCallsExecuted === 1 && resultFrame.outputDigest);
+      assert(
+        timingSafeEqual(Buffer.from(resultFrame.outputDigest), Buffer.from(digest(output))),
+        'Receipt digest mismatch',
+      );
       assert(text === line({ ...envelope, envelopeType: 'task_output', payload: output }) + line(resultFrame));
       return { resultFrame, taskOutput: payload.result, uid: payload.uid };
     },
@@ -173,20 +180,22 @@ export function prepareControlledTool(options: RunInOsSandboxOptions, sandbox: O
 
 // Fixed read-only entry. Canonical re-encoding rejects duplicate keys, alternate spellings and partial frames.
 export const controlledToolSource = String.raw`import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
+import { createHash, timingSafeEqual } from 'node:crypto';
 import { closeSync, writeFileSync } from 'node:fs';
 import { Socket } from 'node:net';
 import { createInterface } from 'node:readline';
 
+let done = false;
+let postDonePongSent = false;
 const control = createInterface({ input: new Socket({fd: 3}) });
-control.on('close', () => process.exit(129));
+control.on('close', () => process.exit(done && postDonePongSent ? 0 : 129));
 control.on('line', line => {
   const ping = JSON.parse(line);
   if (ping.frameType !== 'control.heartbeat_ping') process.exit(130);
   writeFileSync(4, JSON.stringify({...ping, frameType:'control.heartbeat_pong'}) + '\n');
-  if (done) process.exit(0);
+  // Ordinary heartbeats may precede the host's final ping after stdout EOF.
+  if (done) postDonePongSent = true;
 });
-let done = false;
 async function receive(stream, limit, hash) {
   const chunks = [];
   let size = 0;
@@ -220,7 +229,7 @@ const authorization = await receive(new Socket({fd: 5}), 65);
 assert(authorization.length === 65 && /^[0-9a-f]{64}\n$/.test(authorization.toString()));
 const hash = createHash('sha256');
 const bytes = await receive(process.stdin, 131072, hash);
-if (!authorization.equals(Buffer.from(hash.digest('hex') + '\n'))) process.exit(131);
+if (!timingSafeEqual(authorization, Buffer.from(hash.digest('hex') + '\n'))) process.exit(131);
 const text = new TextDecoder('utf-8', {fatal:true,ignoreBOM:true}).decode(bytes);
 const lines = text.split('\n');
 assert(lines.length === 4 && !lines.pop() && Buffer.byteLength(lines[2]) < 98304);
@@ -241,7 +250,9 @@ assert.deepEqual(invoke, {...data, frameType:'executor.tool.invoke_ticket', tick
 const {recoveryId, tenantId, policyEpoch, controlEpoch, executionMode} = binding;
 assert([runId, executionId, recoveryId, ticketId, callId, binding.operationId, tenantId, targetResourceId].every(id));
 assert([binding.approvalDigest, binding.rawCaptureSha256, binding.sandboxProfileDigest].every(hex));
-assert(/^[0-9a-f-]{36}$/.test(binding.nonce) && ['byok','n1x_vllm'].includes(executionMode));
+const uuidV4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+assert(typeof binding.nonce === 'string' && uuidV4.test(binding.nonce));
+assert(['byok','n1x_vllm'].includes(executionMode));
 assert(integer(binding.step,0,15) && integer(binding.index,0,63) && integer(evidenceVersion,1));
 assert(integer(controlEpoch,1) && integer(policyEpoch,0));
 const {sandbox, timeoutMs, creditBudget, inputDigest} = start;
@@ -250,6 +261,7 @@ assert.deepEqual(start, {...data, frameType:'executor.run.start', executionId, r
   maxSteps:1, maxRetries:0, toolCallConcurrency:1, allowedToolNames:[op]});
 assert(kind === 'controlled_tool' && binding.version === 1 && toolName === op && inputDigest === digest(task.payload));
 assert(creditBudget === 1 && integer(timeoutMs,1,180000));
+assert(typeof sandbox.lowPrivOsUser === 'string' && integer(sandbox.lowPrivOsUser.length,2,64));
 assert.deepEqual(sandbox, {
   platform:'darwin', mechanism:'seatbelt_profile', seatbeltProfileDigest:binding.sandboxProfileDigest,
   exclusiveTmpDir:process.env.OPCORBIT_RUN_TMPDIR, lowPrivOsUser:sandbox.lowPrivOsUser,

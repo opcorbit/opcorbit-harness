@@ -1,7 +1,7 @@
 import { createHash, randomInt } from 'node:crypto';
 import { once } from 'node:events';
 import { spawn, type ChildProcess } from 'node:child_process';
-import { PassThrough, type Writable } from 'node:stream';
+import { PassThrough, Readable, type Writable } from 'node:stream';
 import { channel } from 'node:diagnostics_channel';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -10,12 +10,12 @@ import { describe, expect, it, vi } from 'vitest';
 import { canonicalizeJson, sha256Hex } from '@/ai/provider-api/raw-validator';
 import { TicketEgressGuard } from '@/ai/provider-api/ticket-egress';
 import {
-  assertNotRevokedSync, createControlEpochMemory, publishRevocationEpochAtomic,
+  assertExactPartitionNotRevokedSync, createControlEpochMemory, publicEpochToInternalBucket, publishRevocationEpochAtomic,
   setControlHealthSync, writeHeartbeatSync, CONTROL_HEALTH_OK, CONTROL_HEALTH_FAULTED,
 } from '@/control-plane/epoch-memory';
 import {
   runInOsSandbox, runInLinuxSeccompSandbox, runInWindowsAppContainerSandbox,
-  runInOsSandboxSync, buildLinuxTaskExecutionScript, type RunInOsSandboxOptions,
+  runInOsSandboxSync, buildLinuxTaskExecutionScript, type RunInOsSandboxOptions, type SandboxControlHandle,
 } from '@/worker/sandbox-runner';
 import { controlledToolSource, prepareControlledTool } from '@/worker/controlled-tool';
 import { buildDarwinSandboxSpec, resolveLowPrivUserPlan } from '@/worker/sandbox-profiles';
@@ -25,17 +25,32 @@ const scope = {
   targetResourceId: 'opp_alpha_001', evidenceVersion: 7,
 };
 const opportunity = { opportunityId: scope.targetResourceId };
+const tenantPartition = scope.tenantId + ':*';
 const partition = scope.tenantId + ':' + scope.targetResourceId;
 const line = { unitFen: 1299, quantity: 3 };
 
-function request(op = 'quote_line_total', raw = {}, rows: unknown[] = [], args = raw, n1x = false) {
-  const memory = createControlEpochMemory();
+function request(
+  op = 'quote_line_total', raw = {}, rows: unknown[] = [], args = raw,
+  setup: {
+    n1x?: boolean;
+    memory?: ReturnType<typeof createControlEpochMemory>;
+    expectedTenantEpoch?: number;
+    expectedOpportunityEpoch?: number | null;
+  } = {},
+) {
+  const { n1x, memory = createControlEpochMemory(), expectedTenantEpoch = 1, expectedOpportunityEpoch = 1 } = setup;
   setControlHealthSync(memory, CONTROL_HEALTH_OK);
   writeHeartbeatSync(memory);
+  function checkPartitions() {
+    assertExactPartitionNotRevokedSync(memory, tenantPartition, publicEpochToInternalBucket(expectedTenantEpoch));
+    if (expectedOpportunityEpoch !== null) {
+      assertExactPartitionNotRevokedSync(memory, partition, publicEpochToInternalBucket(expectedOpportunityEpoch));
+    }
+  }
   const tickets = new TicketEgressGuard();
   const context = {
     runId: 'run_test', executionId: 'exec_test', recoveryId: 'recovery_test',
-    tenantId: scope.tenantId, policyEpoch: 2, controlEpoch: 1,
+    tenantId: scope.tenantId, policyEpoch: 2, controlEpoch: Math.max(expectedTenantEpoch, expectedOpportunityEpoch ?? 1),
     executionMode: n1x ? 'n1x_vllm' as const : 'byok' as const,
   };
   const binding = {
@@ -58,7 +73,7 @@ function request(op = 'quote_line_total', raw = {}, rows: unknown[] = [], args =
   tickets.consumeTicket({
     ...binding, args: raw,
     checkRevocationSync() {
-      assertNotRevokedSync(memory, partition, 0);
+      checkPartitions();
       return { revoked: false, currentControlEpoch: context.controlEpoch };
     },
   });
@@ -69,9 +84,13 @@ function request(op = 'quote_line_total', raw = {}, rows: unknown[] = [], args =
   };
   const options: RunInOsSandboxOptions = {
     ...context, task: task as unknown as RunInOsSandboxOptions['task'], allowedToolNames: [op],
-    authorization: { ...scope, ...opportunity, memory, tickets }, timeoutMs: 5000,
+    authorization: {
+      ...scope, memory, tickets, expectedTenantEpoch, expectedOpportunityEpoch,
+      opportunityId: expectedOpportunityEpoch === null ? null : scope.targetResourceId,
+    },
+    timeoutMs: 5000,
   };
-  return { options, task, tickets, memory };
+  return { options, task, tickets, memory, checkPartitions };
 }
 
 const quote = () => request('quote_line_total', line);
@@ -82,13 +101,13 @@ const execute = (r: ReturnType<typeof request>) => runInOsSandbox(r.options);
 type Request = ReturnType<typeof request>;
 const live = process.platform === 'darwin';
 const events = channel('child_process');
-async function inspect(r: Request, connected: (child: ChildProcess) => void) {
+async function inspect(r: Request, connected: (child: ChildProcess, handle: SandboxControlHandle) => void) {
   let child: ChildProcess | undefined;
   const observe = (event: unknown) => { child = (event as { process: ChildProcess }).process; };
   const ready = r.options.onControlReady;
   r.options.onControlReady = handle => {
     expect(child?.spawnfile).toBe('/usr/bin/sandbox-exec');
-    connected(child!);
+    connected(child!, handle);
     ready?.(handle);
   };
   events.subscribe(observe);
@@ -184,8 +203,7 @@ describe.runIf(live)('I01 scoped reads', () => {
   it('accepts an N1X ticket fixture and arithmetic at both bounds without an opportunity', async () => {
     for (const unitFen of [0, 1_000_000_000]) {
       const args = { unitFen, quantity: 100_000 };
-      const r = request('quote_line_total', args, [], args, true);
-      r.options.authorization!.opportunityId = null;
+      const r = request('quote_line_total', args, [], args, { n1x: true, expectedOpportunityEpoch: null });
       expect((await execute(r)).taskOutput).toEqual({ totalFen: unitFen * args.quantity });
     }
   });
@@ -376,6 +394,26 @@ describe.runIf(live)('I03 strict fd1', () => {
     await expect(inspect(r, () => {})).rejects.toThrow(/Control EOF/);
   });
 
+  it('keeps fd3 open for the final ping when a heartbeat races stdout EOF', async () => {
+    let heartbeat: Promise<void> | undefined;
+    const result = await inspect(quote(), (child, handle) => {
+      child.stdout!.once('data', () => { heartbeat = handle.sendHeartbeatPing(1); });
+    });
+    expect(heartbeat).toBeDefined();
+    await heartbeat;
+    expect(result).toMatchObject({ taskOutput: { totalFen: 3897 }, exitCode: 0, signal: null, tmpDirCleaned: true });
+    expect(result.controlFramesReceived.map(frame => frame.frameType)).toEqual([
+      'control.heartbeat_pong', 'control.heartbeat_pong',
+    ]);
+    expect(new Set(result.controlFramesReceived.map(frame => frame.sentAtNs)).size).toBe(2);
+  });
+
+  it('preserves the host revocation error when the child is already closing', async () => {
+    await expect(inspect(quote(), (child, handle) => {
+      child.stdout!.once('data', () => { void handle.revokeNow(2); });
+    })).rejects.toThrow('Controlled tool revoked');
+  });
+
   it('requires a fresh fd4 pong after the completed data stream', async () => {
     let completed = false;
     await expect(inspect(quote(), child => {
@@ -476,6 +514,43 @@ describe.runIf(live)('I04 closed capabilities', () => {
     } as never)).toThrow(/Unsupported/);
   });
 
+  it('rejects proxies and inherited or accessor kinds without invoking caller code', async () => {
+    const r = quote();
+    const getKind = vi.fn(() => 'controlled_tool');
+    const descriptor = vi.fn(() => undefined);
+    const proxy = new Proxy(r.options.task, { getOwnPropertyDescriptor: descriptor });
+    for (const payload of [proxy, Object.create(r.task), Object.defineProperty({}, 'kind', { get: getKind })]) {
+      expect(() => runInOsSandboxSync({ runId: r.options.runId, payload })).toThrow(/async IPC|Unsupported/);
+      await expect(runInOsSandbox({ ...r.options, task: payload })).rejects.toThrow(/Unsupported/);
+    }
+    const profile = buildDarwinSandboxSpec({ exclusiveTmpDir: os.tmpdir() }).profile;
+    r.options.task = proxy;
+    expect(() => prepareControlledTool(r.options, profile, 5000)).toThrow(/proxy/i);
+    expect(getKind).not.toHaveBeenCalled();
+    expect(descriptor).not.toHaveBeenCalled();
+  });
+
+  it.each(['ERR_STREAM_DESTROYED', 'EPIPE'])('returns a legacy revocation result during heartbeat %s', async code => {
+    const r = quote();
+    delete r.options.authorization;
+    r.options.task = { kind: 'sleep_until_revoked', maxWaitMs: 2000 };
+    let writes: Promise<PromiseSettledResult<void>[]> | undefined;
+    const result = await inspect(r, (child, handle) => {
+      const control = child.stdio[3] as Writable;
+      const revoke = handle.revokeNow(2);
+      // Destroy fd3 with a buffered heartbeat. Also exercise an explicit EPIPE error event.
+      control.cork();
+      writes = Promise.allSettled([revoke, handle.sendHeartbeatPing(1)]);
+      expect(control.writableLength).toBeGreaterThan(0);
+      control.destroy(code === 'EPIPE' ? Object.assign(new Error('broken pipe'), { code }) : undefined);
+    });
+    expect(await writes).toEqual([{ status: 'fulfilled' }, { status: 'fulfilled' }]);
+    expect(result).toMatchObject({
+      resultFrame: { stopReason: 'revoked_by_control_epoch', toolCallsExecuted: 0 },
+      taskOutput: null, tmpDirCleaned: true,
+    });
+  });
+
   it.each(['echo', 'write_tmp_verify', 'escape_probe', 'sleep_until_revoked'] as const)(
     'retains legacy %s behavior', async kind => {
       const { options } = quote();
@@ -555,6 +630,71 @@ describe.runIf(live)('I05 backpressure', () => {
 });
 
 describe.runIf(live)('O05 Darwin privilege and control', () => {
+  it('resolves a relative temp root for the policy, child environment and cleanup', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'relative-seatbelt-'));
+    try {
+      const r = quote();
+      r.options.baseTmpDir = path.relative(process.cwd(), root);
+      expect(path.isAbsolute(r.options.baseTmpDir)).toBe(false);
+      const result = await inspect(r, () => {});
+      expect(result.taskOutput).toEqual({ totalFen: 3897 });
+      expect(path.dirname(result.exclusiveTmpDir)).toBe(root);
+      expect(result.sandboxProfile.exclusiveTmpDir).toBe(result.exclusiveTmpDir);
+      expect(result.tmpDirCleaned).toBe(true);
+      expect(fs.readdirSync(root)).toEqual([]);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it.each([
+    { first: tenantPartition, expectedTenantEpoch: 2, expectedOpportunityEpoch: 1 },
+    { first: partition, expectedTenantEpoch: 1, expectedOpportunityEpoch: 2 },
+  ])('accepts a fresh opportunity ticket after $first advanced', async ({
+    first, expectedTenantEpoch, expectedOpportunityEpoch,
+  }) => {
+    const memory = createControlEpochMemory();
+    publishRevocationEpochAtomic(memory, first);
+    const r = request('verify_opportunity', opportunity, [], opportunity, {
+      memory, expectedTenantEpoch, expectedOpportunityEpoch,
+    });
+    expect((await execute(r)).taskOutput).toEqual({ matched: true, evidenceVersion: 7 });
+  });
+
+  it.each([
+    { first: tenantPartition, second: partition, expectedTenantEpoch: 2, expectedOpportunityEpoch: 1 },
+    { first: partition, second: tenantPartition, expectedTenantEpoch: 1, expectedOpportunityEpoch: 2 },
+  ])('rejects a later revoke of $second after $first advanced first', async ({
+    first, second, expectedTenantEpoch, expectedOpportunityEpoch,
+  }) => {
+    const memory = createControlEpochMemory();
+    expect(publishRevocationEpochAtomic(memory, first).bucketEpoch).toBe(1);
+    const r = request('verify_opportunity', opportunity, [], opportunity, {
+      memory, expectedTenantEpoch, expectedOpportunityEpoch,
+    });
+    expect(r.options.controlEpoch).toBe(2);
+    expect(publishRevocationEpochAtomic(memory, second).bucketEpoch).toBe(1);
+    const ready = vi.fn();
+    r.options.onControlReady = ready;
+    await expect(execute(r)).rejects.toMatchObject({
+      code: 'REVOKED', partitionKey: second, expectedEpoch: 0, observedEpoch: 1,
+    });
+    expect(ready).not.toHaveBeenCalled();
+    await expect(execute(r)).rejects.toThrow(/reused ticket/);
+  });
+
+  it.each([
+    { expectedTenantEpoch: 0 }, { expectedTenantEpoch: 1.5 }, { expectedTenantEpoch: 2 },
+    { expectedOpportunityEpoch: 0 }, { expectedOpportunityEpoch: 1.5 }, { expectedOpportunityEpoch: 2 },
+    { expectedOpportunityEpoch: null }, { opportunityId: null },
+  ])('rejects inconsistent authorization epochs before launch %#', async override => {
+    const r = quote();
+    Object.assign(r.options.authorization!, override);
+    r.options.onControlReady = vi.fn();
+    await expect(execute(r)).rejects.toThrow(/epoch/i);
+    expect(r.options.onControlReady).not.toHaveBeenCalled();
+  });
+
   it('loads the read-only fixed entry with the exact policy on disk', async () => {
     const r = quote();
     let policy = '';
@@ -751,25 +891,25 @@ describe('I06 codec', () => {
   });
 
   it.each([
-    '{"quantity":3,"quantity":4,"unitFen":1299}',
-    '{"quantity":3,"\\u0071uantity":4,"unitFen":1299}',
-    '{"quantity":3,"unitFen":"\\u0000"}',
-    '{"quantity":3,"unitFen":"\\q"}',
-    '{"quantity":3,"unitFen":9007199254740992}',
-    '{"quantity":3,"unitFen":1299}x',
-    '{"quantity":3,"unitFen":1299,"__proto__":{}}',
-  ])('rejects malformed original arguments %# before egress', raw => {
+    ['{"quantity":3,"quantity":4,"unitFen":1299}', /duplicate_keys.*Duplicate JSON key/],
+    ['{"quantity":3,"\\u0071uantity":4,"unitFen":1299}', /duplicate_keys.*Duplicate JSON key/],
+    ['{"quantity":3,"unitFen":"\\u0000"}', /Invalid Unicode or NUL/],
+    ['{"quantity":3,"unitFen":"\\q"}', /truncated_payload.*Invalid escape character/],
+    ['{"quantity":3,"unitFen":9007199254740992}', /Unsafe integer/],
+    ['{"quantity":3,"unitFen":1299}x', /truncated_payload.*Unexpected trailing characters/],
+    ['{"quantity":3,"unitFen":1299,"__proto__":{}}', /arg_swap.*Forbidden prototype-pollution key/],
+  ] as const)('rejects malformed original arguments %# before egress', (raw, expected) => {
     const r = quote();
     r.task.rawArgs = raw;
     const profile = buildDarwinSandboxSpec({ exclusiveTmpDir: os.tmpdir() }).profile;
-    expect(() => prepareControlledTool(r.options, profile, 5000)).toThrow();
+    expect(() => prepareControlledTool(r.options, profile, 5000)).toThrow(expected);
   });
 });
 
 describe.runIf(live)('I06 malformed wire with a matching independent digest', () => {
   // Drive the same fixed program inside a real policy. Only these negative wire fixtures
   // authorize invalid bytes so they reach parsing independently of the fd5 test.
-  async function malformed(mutate: (bytes: Buffer) => Buffer) {
+  async function runWithMatchingDigest(mutate: (bytes: Buffer) => Buffer) {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'strict-wire-'));
     const tmp = path.join(root, 'exclusive');
     const program = path.join(root, 'worker.mjs');
@@ -784,7 +924,7 @@ describe.runIf(live)('I06 malformed wire with a matching independent digest', ()
       const auth = new PassThrough();
       const fd0 = new PassThrough();
       const tool = prepareControlledTool(r.options, spec.profile, 5000);
-      await tool.send(auth, fd0, () => assertNotRevokedSync(r.memory, partition, 0));
+      await tool.send(auth, fd0, r.checkPartitions);
       const original = fd0.read() as Buffer;
       expect(auth.read().toString()).toBe(sha256Hex(original) + '\n');
       const bad = mutate(original);
@@ -794,18 +934,33 @@ describe.runIf(live)('I06 malformed wire with a matching independent digest', ()
         stdio: ['pipe', 'pipe', 'pipe', 'pipe', 'pipe', 'pipe'],
       });
       const exited = once(child, 'close');
-      let count = 0;
-      child.stdout!.on('data', chunk => { count += chunk.length; });
+      const chunks: Buffer[] = [];
+      const control = child.stdio[3] as Writable;
+      child.stdout!.on('data', chunk => chunks.push(chunk));
+      child.stdout!.once('end', () => control.end());
       const fd5 = child.stdio.at(5) as Writable;
       await new Promise<void>(resolve => fd5.end(sha256Hex(bad) + '\n', resolve));
       child.stdin!.end(bad);
-      expect(await exited).toEqual([1, null]);
-      expect(count).toBe(0);
+      return { exit: await exited, output: Buffer.concat(chunks), tool };
     } finally {
       if (child && child.exitCode === null && !child.signalCode) child.kill('SIGKILL');
       fs.rmSync(root, { recursive: true, force: true });
     }
   }
+
+  it('rejects a substituted quantity at the host even when fd5 matches the modified fd0', async () => {
+    const { output, tool } = await runWithMatchingDigest(bytes => {
+      const [start, ticket, task] = decode(bytes);
+      task.payload.rawArgs.quantity = task.payload.args.quantity = 4;
+      task.payload.canonicalArgsSha256 = digest(task.payload.rawArgs);
+      start.inputDigest = digest(task.payload);
+      return encode([start, ticket, task]);
+    });
+    const [reply, finished] = decode(output);
+    expect(reply.payload.result).toEqual({ totalFen: 5196 });
+    expect(finished).toMatchObject({ stopReason: 'completed', outputDigest: digest(reply.payload) });
+    await expect(tool.read(Readable.from([output]))).rejects.toThrow('Receipt digest mismatch');
+  });
 
   const edits: Record<string, (b: Buffer) => Buffer> = {
     'escaped duplicate': b => Buffer.from(b.toString().replace('"creditBudget":1', '"creditBudget":1,"\\u0063reditBudget":1')),
@@ -821,6 +976,12 @@ describe.runIf(live)('I06 malformed wire with a matching independent digest', ()
     'truncated': b => b.subarray(0, -1),
     'wrong channel': b => Buffer.from(b.toString().replace('data_fd', 'control_fd')),
     'wrong profile': b => Buffer.from(b.toString().replace('"denyLoopback":true', '"denyLoopback":false')),
+    'invalid UUID nonce': b => {
+      const [start, ticket, task] = decode(b);
+      task.payload.nonce = '0'.repeat(36);
+      start.inputDigest = digest(task.payload);
+      return encode([start, ticket, task]);
+    },
     'unknown payload member': b => {
       const [start, ticket, envelope] = decode(b);
       envelope.payload.arbitrary = 1;
@@ -828,7 +989,21 @@ describe.runIf(live)('I06 malformed wire with a matching independent digest', ()
       return encode([start, ticket, envelope]);
     },
   };
-  it.each(Object.entries(edits))('rejects %s at parse or binding', async (_, edit) => malformed(edit));
+  it.each(Object.entries(edits))('rejects %s at parse or binding', async (_, edit) => {
+    const { exit, output } = await runWithMatchingDigest(edit);
+    expect(exit).toEqual([1, null]);
+    expect(output).toHaveLength(0);
+  });
+
+  it.each(['x', 'x'.repeat(65), 123])('rejects invalid lowPrivOsUser %# before compute', async value => {
+    const { exit, output } = await runWithMatchingDigest(bytes => {
+      const [start, ticket, task] = decode(bytes);
+      start.sandbox.lowPrivOsUser = value;
+      return encode([start, ticket, task]);
+    });
+    expect(exit).toEqual([1, null]);
+    expect(output).toHaveLength(0);
+  });
 
   it.each([16, 17])('enforces full-frame depth %i', async depth => {
     let extra: unknown = 'leaf';
