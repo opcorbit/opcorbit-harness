@@ -585,6 +585,7 @@ export class ProcessGroupSupervisor {
   private readonly defaultPollIntervalMs: number;
   private readonly auditSink?: GuardAuditSink;
   private readonly entries = new Map<string, InternalManagedEntry>();
+  private readonly pendingLaunches = new Set<SpawnManagedProcessOptions>();
 
   constructor(options: ProcessGroupSupervisorOptions = {}) {
     this.sessionFenceRegistry =
@@ -614,13 +615,20 @@ export class ProcessGroupSupervisor {
     const fenceToken = `${runId}:${randomUUID()}`;
 
     // Always block resuming (or re-entering) any permanently fenced sessionId
-    await this.sessionFenceRegistry.assertResumeAllowed(options.sessionId);
+    const pending = { ...options, runId };
+    this.pendingLaunches.add(pending);
+    try {
+      await this.sessionFenceRegistry.assertResumeAllowed(options.sessionId);
+    } finally {
+      this.pendingLaunches.delete(pending);
+    }
 
     const args = [...(options.args ?? [])];
     const spawnEnv: NodeJS.ProcessEnv = {
       ...(options.env ?? process.env),
       [OPCORBIT_GUARD_FENCE_ENV_KEY]: fenceToken,
     };
+    this.sessionFenceRegistry.assertResumeAllowedSync(options.sessionId);
     const child = spawn(options.command, args, {
       cwd: options.cwd,
       env: spawnEnv,
@@ -721,27 +729,28 @@ export class ProcessGroupSupervisor {
       maxTotalSlaMs?: number;
       verifyPids?: readonly number[];
     }): Promise<ProcessGroupTerminationReport> => {
-      if (entry.terminatingPromise) {
-        return entry.terminatingPromise;
-      }
       const reason: TerminationReason = termOpts?.reason ?? 'c01_revocation';
       const effectivePolicyEpoch = Math.max(
         options.policyEpoch,
         termOpts?.policyEpoch ?? options.policyEpoch,
       );
-      const effectiveControlEpoch =
-        termOpts?.controlEpoch ?? options.controlEpoch;
+      const effectiveControlEpoch = termOpts?.controlEpoch === undefined
+        ? options.controlEpoch : Math.max(options.controlEpoch ?? 0, termOpts.controlEpoch);
+      const fence = () => this.sessionFenceRegistry.fenceSession({
+        sessionId: options.sessionId, policyEpoch: effectivePolicyEpoch,
+        controlEpoch: effectiveControlEpoch, reason, runId, pgid,
+      });
+      if (entry.terminatingPromise) {
+        if (termOpts?.policyEpoch === undefined && termOpts?.controlEpoch === undefined) {
+          return entry.terminatingPromise;
+        }
+        return Promise.all([entry.terminatingPromise, fence()])
+          .then(([report, fencedRecord]) => ({ ...report, fencedRecord }));
+      }
 
       entry.terminatingPromise = (async () => {
         // 1. Atomically write session_fence BEFORE/ALONGSIDE signaling so resume races cannot slip in
-        const fencedRecord = await this.sessionFenceRegistry.fenceSession({
-          sessionId: options.sessionId,
-          policyEpoch: effectivePolicyEpoch,
-          controlEpoch: effectiveControlEpoch,
-          reason,
-          runId,
-          pgid,
-        });
+        const fencedRecord = await fence();
 
         // 2. Kill the entire POSIX process group (-pgid) + any setsid/detached fence-tagged descendants
         const rawReport = await terminateProcessGroup(pgid, {
@@ -776,8 +785,8 @@ export class ProcessGroupSupervisor {
             reason,
             sessionId: options.sessionId,
             runId,
-            policyEpoch: effectivePolicyEpoch,
-            controlEpoch: effectiveControlEpoch,
+            policyEpoch: fencedRecord.policyEpoch,
+            controlEpoch: fencedRecord.controlEpoch,
             details: {
               pgid,
               durationMs: report.durationMs,
@@ -953,11 +962,24 @@ export class ProcessGroupSupervisor {
   async handleC01RevocationSignal(
     signal: C01RevocationSignalLike,
   ): Promise<readonly ProcessGroupTerminationReport[]> {
-    const matching = [...this.entries.values()].filter((entry) => {
-      if (!entry.active) return false;
-      const h = entry.handle;
+    const scopeFields = ['runId', 'sessionId', 'tenantId', 'partitionKey'] as const;
+    const epochFields = ['policyEpoch', 'controlEpoch'] as const;
+    const allowedFields: readonly string[] = [...scopeFields, ...epochFields, 'reason'];
+    if (!signal || typeof signal !== 'object' || Object.getPrototypeOf(signal) !== Object.prototype ||
+        Reflect.ownKeys(signal).some((field) => typeof field !== 'string' || !allowedFields.includes(field) ||
+          !Object.hasOwn(Object.getOwnPropertyDescriptor(signal, field)!, 'value')) ||
+        !scopeFields.some((field) => Object.hasOwn(signal, field) && signal[field] !== undefined) ||
+        scopeFields.some((field) => signal[field] !== undefined &&
+          (typeof signal[field] !== 'string' || !signal[field] || /\s|[\x00-\x1f\x7f]/u.test(signal[field]))) ||
+        epochFields.some((field) => signal[field] !== undefined &&
+          (!Number.isSafeInteger(signal[field]) || signal[field] < 0)) ||
+        (signal.reason !== undefined && typeof signal.reason !== 'string')) {
+      throw new TypeError('Invalid C01 revocation signal');
+    }
+    const matches = (h: Pick<SpawnManagedProcessOptions, (typeof scopeFields)[number]>) => {
       if (signal.runId && h.runId !== signal.runId) return false;
       if (signal.sessionId && h.sessionId !== signal.sessionId) return false;
+      if (signal.tenantId && h.tenantId !== signal.tenantId) return false;
       if (signal.partitionKey) {
         if (signal.partitionKey.endsWith(':*')) {
           const prefix = signal.partitionKey.slice(0, -2);
@@ -967,25 +989,32 @@ export class ProcessGroupSupervisor {
           ) {
             return false;
           }
-        } else if (h.partitionKey && h.partitionKey !== signal.partitionKey) {
+        } else if (h.partitionKey !== signal.partitionKey) {
           return false;
         }
       }
-      if (signal.tenantId && h.tenantId && h.tenantId !== signal.tenantId) {
-        return false;
-      }
       return true;
-    });
+    };
 
-    return await Promise.all(
-      matching.map((entry) =>
+    const terminations = [...this.entries.values()]
+      .filter((entry) => entry.active && matches(entry.handle))
+      .map((entry) =>
         entry.handle.terminate({
           reason: signal.reason ?? 'c01_revocation',
           policyEpoch: signal.policyEpoch,
           controlEpoch: signal.controlEpoch,
         }),
-      ),
-    );
+      );
+    const pendingFences = [...this.pendingLaunches].filter(matches).map((pending) =>
+      this.sessionFenceRegistry.fenceSession({
+        sessionId: pending.sessionId, runId: pending.runId,
+        policyEpoch: Math.max(pending.policyEpoch, signal.policyEpoch ?? 0),
+        controlEpoch: signal.controlEpoch === undefined ? pending.controlEpoch
+          : Math.max(pending.controlEpoch ?? 0, signal.controlEpoch),
+        reason: signal.reason ?? 'c01_revocation',
+      }));
+    const [reports] = await Promise.all([Promise.all(terminations), Promise.all(pendingFences)]);
+    return reports;
   }
 
   /**
