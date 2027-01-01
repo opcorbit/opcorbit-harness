@@ -358,6 +358,7 @@ export function parseValidatedUpstreamProxyUrl(
     }
     return null;
   };
+  if (/[\x00-\x1f\x7f]/.test(raw)) return fail('Control characters in upstream proxy URL');
   const input = raw.trim();
   if (!input) return fail('INVALID_UPSTREAM_PROXY_URL: whitespace-only upstream proxy URL');
   // WHATWG URL parsing can erase userinfo, normalize paths, and rewrite legacy IPv4 forms.
@@ -374,6 +375,9 @@ export function parseValidatedUpstreamProxyUrl(
       return fail('Upstream proxy host must use its canonical spelling');
     }
     const host = ipv6 ? parsed.hostname.slice(1, -1) : parsed.hostname;
+    if (authority[1]!.endsWith('.') || host.endsWith('.')) {
+      return fail('Upstream proxy host must not end with a dot');
+    }
     if (!isApprovedUpstreamProxyHost(host, options?.approvedHosts)) {
       return fail('Upstream proxy host is not in approved loopback/allowlist endpoints');
     }

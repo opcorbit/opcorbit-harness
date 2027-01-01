@@ -184,6 +184,7 @@ export class CodexDelegationAdapter {
     const isolatedCodexHome = path.join(isolatedWorkDir, '.codex-ephemeral');
 
     try {
+      const allowOfficialCliRuntime = req.allowOfficialCliRuntime === true;
       const { env, strippedKeys } = scrubByosEnvironment(
         req.sourceEnv ?? process.env,
         isolatedWorkDir,
@@ -191,13 +192,12 @@ export class CodexDelegationAdapter {
           CODEX_HOME: isolatedCodexHome,
           OPCORBIT_BYOS_RUN_ID: req.runId,
         },
+        { strictUpstreamProxy: allowOfficialCliRuntime },
       );
 
       const runner = transport ?? executeRealByosCliTransport;
       let binaryPath = req.binaryPath ?? this.defaultBinaryPath;
       let binaryIdentity = undefined;
-      // P1-15: Preserve strict deny-network default (`allowOfficialCliRuntime: false`) unless explicitly opted in WITH checker
-      const allowOfficialCliRuntime = req.allowOfficialCliRuntime === true;
 
       // D03: Real local execution (no injected test transport) MUST pass the unified
       // publisher-identity + loopback-proof + version admission gate shared with HTTP/status!

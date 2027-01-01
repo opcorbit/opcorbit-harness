@@ -884,7 +884,9 @@ export function inspectManualDegradeView(
     knownRemainingCents: evaluation.knownRemainingCents,
     quotaUpdatedAt: evaluation.quotaUpdatedAt,
     inFlightExposureLockedCents: evaluation.inFlightExposureLockedCents,
-    heldManualActionCount: evaluation.affectedWorkItems.filter((a) => !a.dispatched).length,
+    heldManualActionCount: evaluation.affectedWorkItems.filter(
+      (a) => a.disposition === 'held_manual_only',
+    ).length,
     autoRetriesTriggered: 0,
     silentPathSwitchTriggered: false,
     newCallsInitiated: 0,

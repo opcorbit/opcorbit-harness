@@ -44,10 +44,22 @@ describe('provider egress policy', () => {
     'https:localhost:8080', 'ftp://localhost:8080', 'https://localhost:8080/?',
     'https://localhost:8080/#', 'https://localhost:8080/config/..',
     '   ', 'http://127.0.0.1:080', 'http://127.0.0.1:0', 'http://127.0.0.1:65536',
-  ])('rejects upstream proxy URL %s before dialing', (url) => {
+    'http://localhost:8080\n', '\rhttp://localhost:8080', '\thttp://localhost:8080',
+    'http://local\thost:8080', 'http://localhost:8080\0', 'http://localhost:8080\x7f',
+  ])('rejects upstream proxy URL %j before dialing', (url) => {
     expect(parseValidatedUpstreamProxyUrl(url)).toBeNull();
     expect(() => parseValidatedUpstreamProxyUrl(url, { strict: true }))
       .toThrow(InvalidUpstreamProxyConfigError);
+  });
+
+  it('rejects a trailing dot even on an explicitly approved proxy host', () => {
+    const approvedHosts = new Set(['proxy.example.', 'proxy.example']);
+    const url = 'https://proxy.example.:8443';
+    expect(parseValidatedUpstreamProxyUrl(url, { approvedHosts })).toBeNull();
+    expect(() => parseValidatedUpstreamProxyUrl(url, { approvedHosts, strict: true }))
+      .toThrow(InvalidUpstreamProxyConfigError);
+    expect(parseValidatedUpstreamProxyUrl('https://proxy.example:8443', { approvedHosts }))
+      .toEqual({ protocol: 'https:', host: 'proxy.example', port: 8443 });
   });
 
   it.each([undefined, null, ''])('treats %j as unset even in strict mode', (raw) => {
@@ -68,9 +80,9 @@ describe('provider egress policy', () => {
   async function connectViaRedirectingUpstream(address: string, family: number) {
     const upstream = http.createServer();
     const lookupFn = vi.fn(async () => [{ address, family }]);
-    const upstreamTargets: string[] = [];
+    const upstreamRequests: { target?: string; host?: string }[] = [];
     upstream.on('connect', (req, socket) => {
-      upstreamTargets.push(req.url ?? '');
+      upstreamRequests.push({ target: req.url, host: req.headers.host });
       socket.end('HTTP/1.1 302 Found\r\nLocation: http://redirect.invalid/\r\n\r\n');
     });
     upstream.listen(0, '127.0.0.1');
@@ -93,10 +105,9 @@ describe('provider egress policy', () => {
         request.end();
         const [reply, socket] = await response;
         socket.destroy();
-        expect(request.path).toBe('api.openai.com:443');
         expect(lookupFn.mock.calls).toEqual([['api.openai.com']]);
         expect(proxy.getStats()).toMatchObject({ allowedCount: 0, deniedCount: 1 });
-        return { status: reply.statusCode, upstreamTargets };
+        return { status: reply.statusCode, upstreamRequests };
       } finally {
         await proxy.close();
       }
@@ -109,14 +120,13 @@ describe('provider egress policy', () => {
     'rejects CONNECT before contacting the upstream when DNS returns %s',
     async (address) => {
       expect(await connectViaRedirectingUpstream(address, 6))
-        .toEqual({ status: 403, upstreamTargets: [] });
+        .toEqual({ status: 403, upstreamRequests: [] });
     },
   );
 
   it('denies upstream CONNECT redirects without resolving their Location', async () => {
-    const { status, upstreamTargets } = await connectViaRedirectingUpstream('1.1.1.1', 4);
-    expect(upstreamTargets).toHaveLength(1);
-    expect(upstreamTargets[0]).toBe('1.1.1.1:443');
+    const { status, upstreamRequests } = await connectViaRedirectingUpstream('1.1.1.1', 4);
+    expect(upstreamRequests).toEqual([{ target: '1.1.1.1:443', host: '1.1.1.1:443' }]);
     expect(status).toBe(502);
   });
 });

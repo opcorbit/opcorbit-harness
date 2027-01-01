@@ -18,6 +18,7 @@ import {
   generateDarwinByosSeatbeltProfile,
 } from '@/worker/sandbox-profiles';
 import {
+  InvalidUpstreamProxyConfigError,
   parseValidatedUpstreamProxyUrl,
   startControlledByosEgressProxy,
   type ControlledEgressProxyHandle,
@@ -567,6 +568,15 @@ function isSafeProxyValue(value: string): boolean {
   return parseValidatedUpstreamProxyUrl(value) !== null;
 }
 
+// Some callers scrub before choosing the runtime. Keep only a rejection bit across
+// object spreads, never the rejected URL or a string key visible to the child.
+const rejectedUpstream = Symbol('rejectedUpstream');
+
+function rawUpstreamProxy(env: Record<string, string | undefined>): string | undefined {
+  // Empty strings are unset. Whitespace and malformed URLs must win and fail validation.
+  return env.HTTPS_PROXY || env.https_proxy || env.HTTP_PROXY || env.http_proxy || undefined;
+}
+
 /**
  * Scrubs environment variables before launching a BYOS subscription CLI (`#10`/`#16`/`#17`).
  * Guarantees `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `DATABASE_URL`,
@@ -577,8 +587,15 @@ export function scrubByosEnvironment(
   sourceEnv: Record<string, string | undefined>,
   isolatedTmpDir: string,
   extraSafeEnv?: Record<string, string>,
+  options?: { strictUpstreamProxy?: boolean },
 ): { env: Record<string, string>; strippedKeys: string[] } {
-  const env: Record<string, string> = {};
+  const env: Record<string, string> & { [rejectedUpstream]?: true } = {};
+  const primary = rawUpstreamProxy(sourceEnv);
+  if (rejectedUpstream in sourceEnv) env[rejectedUpstream] = true;
+  if (options?.strictUpstreamProxy) {
+    if (env[rejectedUpstream]) throw new InvalidUpstreamProxyConfigError('Invalid upstream proxy');
+    parseValidatedUpstreamProxyUrl(primary ?? rawUpstreamProxy(process.env), { strict: true });
+  }
   const strippedSet = new Set<string>();
   const explicitStripSet = new Set<string>(EXPLICITLY_STRIPPED_BYOS_ENV_KEYS);
 
@@ -590,6 +607,7 @@ export function scrubByosEnvironment(
     }
     if (SAFE_PASSTHROUGH_ENV_KEYS.has(key)) {
       if (PROXY_ENV_KEYS.has(key) && !isSafeProxyValue(val)) {
+        if (val === primary) env[rejectedUpstream] = true;
         strippedSet.add(key);
         continue;
       }
@@ -1025,16 +1043,6 @@ export async function executeRealByosCliTransport(
 
     if (req.allowOfficialCliRuntime) {
       // Strip any external proxy env vars before injecting ONLY our controlled per-run proxy
-      const upstreamCandidate =
-        req.env.HTTPS_PROXY ??
-        req.env.https_proxy ??
-        req.env.HTTP_PROXY ??
-        req.env.http_proxy ??
-        process.env.HTTPS_PROXY ??
-        process.env.https_proxy ??
-        process.env.HTTP_PROXY ??
-        process.env.http_proxy;
-
       for (const k of PROXY_ENV_KEYS) {
         delete childEnv[k];
       }
@@ -1042,9 +1050,12 @@ export async function executeRealByosCliTransport(
       delete childEnv.no_proxy;
 
       if (!req.disableEgressProxy) {
+        if (rejectedUpstream in req.env) {
+          throw new InvalidUpstreamProxyConfigError('Invalid upstream proxy');
+        }
         egressProxy = await startControlledByosEgressProxy({
           client: req.client,
-          upstreamProxyUrl: upstreamCandidate,
+          upstreamProxyUrl: rawUpstreamProxy(req.env) ?? rawUpstreamProxy(process.env),
           checkRevocationSync: req.checkRevocationSync,
         });
         childEnv.HTTPS_PROXY = egressProxy.proxyUrl;

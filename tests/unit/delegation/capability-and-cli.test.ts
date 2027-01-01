@@ -1,18 +1,27 @@
-import { describe, expect, it } from 'vitest';
+import { hash } from 'node:crypto';
+import { readFileSync, realpathSync, statSync } from 'node:fs';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CodexDelegationAdapter } from '@/delegation/codex/adapter';
 import {
   evaluateNearQuotaManualDegrade,
   executeManualDegradedAction,
   inspectManualDegradeView,
+  type EvaluateQuotaDegradeInput,
 } from '@/delegation/common/capability-degrade';
 import { buildAgyExecArgs, buildCodexExecArgs, formatAgyStdinMessage } from '@/delegation/common/local-cli';
-import { scrubByosEnvironment } from '@/delegation/common/protocol';
+import { InvalidUpstreamProxyConfigError } from '@/delegation/common/egress-proxy';
+import {
+  cleanupIsolatedByosWorkspace,
+  createIsolatedByosWorkspace,
+  executeRealByosCliTransport,
+  scrubByosEnvironment,
+} from '@/delegation/common/protocol';
 
 describe('quota degradation receipts', () => {
   it('reports unknown quota explicitly and keeps quota-dependent work blocked', () => {
     const now = '2026-12-28T01:35:00.000Z';
     const actorId = 'single_sme_owner';
-    const evaluation = evaluateNearQuotaManualDegrade({
+    const input = {
       tenantId: 'tenant_synth_001',
       projectId: 'proj_synth_pilot_a',
       actorId,
@@ -29,7 +38,8 @@ describe('quota degradation receipts', () => {
         { actionId: 'action_quota', workItemId: 'work_quota', title: 'Billed', estimatedCostCents: 1 },
         { actionId: 'action_free', workItemId: 'work_free', title: 'Local', estimatedCostCents: 0, requiresQuota: false },
       ],
-    });
+    } satisfies EvaluateQuotaDegradeInput;
+    const evaluation = evaluateNearQuotaManualDegrade(input);
 
     expect.soft(evaluation).toMatchObject({
       mode: 'manual_degraded',
@@ -42,16 +52,89 @@ describe('quota degradation receipts', () => {
       ],
     });
     expect.soft(inspectManualDegradeView(evaluation, actorId)).toMatchObject({
+      heldManualActionCount: 1,
       degradeTriggerReason: 'quota_unknown_fail_closed',
       autoRetriesTriggered: 0,
       newCallsInitiated: 0,
     });
+    const blocked = evaluateNearQuotaManualDegrade({
+      ...input, unsentActions: input.unsentActions.slice(0, 1),
+    });
+    expect(blocked.affectedWorkItems).toMatchObject([{ disposition: 'blocked_quota_unknown' }]);
+    expect.soft(inspectManualDegradeView(blocked, actorId).heldManualActionCount).toBe(0);
     const params = { evaluation, actorId, originalPermissionGranted: true };
     expect(() => executeManualDegradedAction({ ...params, actionId: 'action_quota' }))
       .toThrow(expect.objectContaining({ code: 'MANUAL_ACTION_NOT_ELIGIBLE' }));
     expect(executeManualDegradedAction({ ...params, actionId: 'action_free' }))
       .toMatchObject({ executionMode: 'manual_single_step', autoRetriesTriggered: 0 });
   });
+});
+
+describe('official CLI upstream selection', () => {
+  const invalid = 'http://127.0.0.1:080';
+  const valid = 'http://127.0.0.1:8080';
+  const request = {
+    runId: 'run_proxy', tenantId: 'tenant_synth_001', actorId: 'single_sme_owner',
+    prompt: '', deploymentProfile: 'byos_internal_self_use',
+    allowOfficialCliRuntime: true, checkRevocationSync: () => ({ revoked: false }),
+  } as const;
+  beforeEach(() => {
+    for (const key of ['HTTPS_PROXY', 'https_proxy', 'HTTP_PROXY', 'http_proxy']) {
+      vi.stubEnv(key, undefined);
+    }
+  });
+  afterEach(() => { vi.unstubAllEnvs(); });
+
+  it.each([
+    { HTTPS_PROXY: invalid },
+    { HTTPS_PROXY: invalid, HTTP_PROXY: valid },
+    { HTTPS_PROXY: '', https_proxy: '   ', HTTP_PROXY: valid },
+    { HTTPS_PROXY: '', https_proxy: '', HTTP_PROXY: invalid },
+    { HTTP_PROXY: 'http://user@127.0.0.1:8080', http_proxy: valid },
+    { http_proxy: invalid },
+  ])('rejects the first configured proxy before the Codex runner (#%#)', async (sourceEnv) => {
+    const transport = vi.fn(async () => { throw new Error('unexpected transport call'); });
+    const adapter = new CodexDelegationAdapter({ transport });
+    await expect(adapter.run({ ...request, sourceEnv })).rejects.toBeInstanceOf(InvalidUpstreamProxyConfigError);
+    expect(transport).not.toHaveBeenCalled();
+  });
+
+  it('checks the host fallback only when no source proxy wins', async () => {
+    vi.stubEnv('HTTPS_PROXY', invalid);
+    vi.stubEnv('HTTP_PROXY', valid);
+    const reached = new Error('runner reached');
+    const transport = vi.fn(async () => { throw reached; });
+    const adapter = new CodexDelegationAdapter({ transport });
+    await expect(adapter.run({ ...request, sourceEnv: {} }))
+      .rejects.toBeInstanceOf(InvalidUpstreamProxyConfigError);
+    expect(transport).not.toHaveBeenCalled();
+    await expect(adapter.run({ ...request, sourceEnv: { https_proxy: valid, HTTP_PROXY: invalid } }))
+      .rejects.toBe(reached);
+    expect(transport).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([{ HTTPS_PROXY: invalid }, { HTTPS_PROXY: invalid, HTTP_PROXY: valid }])(
+    'keeps a rejected primary fail-closed through scrub and real transport (#%#)',
+    async (sourceEnv) => {
+      const cwd = createIsolatedByosWorkspace('codex');
+      try {
+        const { env } = scrubByosEnvironment(sourceEnv, cwd);
+        expect(env.HTTPS_PROXY).toBeUndefined();
+        const binaryPath = realpathSync(process.execPath);
+        await expect(executeRealByosCliTransport({
+          client: 'codex', binaryPath, args: ['--version'], cwd, hostRealHomeDir: cwd,
+          binaryIdentity: {
+            ...statSync(binaryPath), resolvedRealPath: binaryPath,
+            sha256: hash('sha256', readFileSync(binaryPath)),
+          },
+          env: { ...env }, prompt: '', timeoutMs: 5000, allowOfficialCliRuntime: true,
+          checkRevocationSync: request.checkRevocationSync,
+        })).rejects.toBeInstanceOf(InvalidUpstreamProxyConfigError);
+      } finally {
+        cleanupIsolatedByosWorkspace(cwd);
+      }
+    },
+  );
 });
 
 describe('local CLI isolation', () => {
