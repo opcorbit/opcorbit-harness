@@ -211,17 +211,6 @@
   gap: 11px;
   z-index: 4;
 }
-.orbit .mark {
-  display: block;
-  width: 31px;
-  height: 31px;
-  margin: 1px auto 31px;
-  mix-blend-mode: multiply;
-}
-.orbit[data-theme='dark'] .mark {
-  mix-blend-mode: screen;
-  filter: invert(1);
-}
 .orbit .rb {
   display: grid;
   position: relative;
@@ -482,9 +471,6 @@
 .orbit .workspace-rail {
   z-index: 5;
   width: 64px;
-}
-.orbit .workspace-rail .mark {
-  margin-bottom: 23px;
 }
 .orbit .workspace-rail .rb {
   height: 42px;
@@ -2590,9 +2576,6 @@
   height: 100%;
   isolation: isolate;
 }
-.orbit .mark {
-  background: url(./brand.png) center/contain no-repeat;
-}
 .orbit .hero .fr-view {
   background: url(./land.svg) center/100% 100% no-repeat;
 }
@@ -3106,4 +3089,29 @@
     white-space: nowrap;
     padding: 4px 8px;
   }
+}
+
+/* WorkComposer's pending button uses a tinted surface, not the primary fill. */
+.wb30-workbench[data-theme] { --e4-ink: #09090B; }
+.wb30-workbench[data-theme='dark'] { --e4-ink: #FFFFFF; }
+@media (prefers-color-scheme: dark) {
+  .wb30-workbench[data-theme='system'] { --e4-ink: #FFFFFF; }
+}
+.wb30-workbench[data-theme] svg.e4Step,
+.wb30-workbench[data-theme] svg.e4Loader,
+.wb30-workbench[data-theme] .e4RunSlot > svg,
+.wb30-workbench[data-theme] .e4Orbit > svg { color: var(--e4-ink); }
+
+.e4RunSlot {
+  position: relative; display: inline-block; flex: 0 0 18px;
+  width: 18px; height: 18px; line-height: 0;
+}
+.e4Orbit { position: absolute; inset: 0; pointer-events: none; }
+.e4Exit { animation: e4RunOut 160ms ease-out both; }
+.e4Settle { animation: e4RunIn 160ms ease-out both; }
+@keyframes e4RunOut { from { opacity: 1; } to { opacity: 0; } }
+@keyframes e4RunIn { from { opacity: 0; } to { opacity: 1; } }
+@media (prefers-reduced-motion: reduce) {
+  .e4Exit { display: none; animation: none; }
+  .e4Settle { opacity: 1; animation: none; }
 }

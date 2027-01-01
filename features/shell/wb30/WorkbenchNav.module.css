@@ -179,22 +179,17 @@
   color: var(--wb30-muted);
 }
 
-.brand > span {
-  inline-size: 30px;
-  block-size: 30px;
-  background: url('./brand.png') center / contain no-repeat;
-  mix-blend-mode: multiply;
+.brand > svg {
+  color: #09090B;
 }
 
-.shell[data-theme='dark'] .brand > span {
-  filter: invert(1);
-  mix-blend-mode: screen;
+.shell[data-theme='dark'] .brand > svg {
+  color: #FFFFFF;
 }
 
 @media (prefers-color-scheme: dark) {
-  .shell[data-theme='system'] .brand > span {
-    filter: invert(1);
-    mix-blend-mode: screen;
+  .shell:not([data-theme='light']) .brand > svg {
+    color: #FFFFFF;
   }
 }
 

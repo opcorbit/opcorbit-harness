@@ -16,6 +16,7 @@ import type {
   NavBot, NavConversation, NavCount, NavData, NavDataSource, NavHomePage,
   NavProjectGroup, NavSection, WorkbenchNavProps, WorkbenchNavTarget,
 } from './types';
+import { OpcOrbitMark } from '../../../src/ui/harness/OpcOrbitBrand';
 import styles from './WorkbenchNav.module.css';
 
 const sections = {
@@ -607,7 +608,7 @@ export function WorkbenchNav({
       <nav className={styles.rail} aria-label="主导航">
         <IconButton label="OpcOrbit 首页" className={styles.brand}
           unavailable={unavailable?.home ?? unavailable?.section} onClick={(event) => switchSection('home', event.currentTarget)}>
-          <span aria-hidden="true" />
+          <OpcOrbitMark size={24} decorative />
         </IconButton>
         <div className={styles.railMain}>
           {railButton('home')}
