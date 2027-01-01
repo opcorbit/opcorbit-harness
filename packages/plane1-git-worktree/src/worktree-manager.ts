@@ -34,6 +34,7 @@ import {
 } from './validation';
 
 // Coordinate managers in this process across Git and repository updates.
+// Lock acquisition order invariant: always acquire `path:*` before `ref:*`.
 const pendingWorktreeMutations = new Map<string, Promise<unknown>>();
 
 async function serializeWorktreeMutation<T>(
@@ -41,7 +42,10 @@ async function serializeWorktreeMutation<T>(
   operation: () => Promise<T>,
 ): Promise<T> {
   const previous = pendingWorktreeMutations.get(key) ?? Promise.resolve();
-  const pending = previous.then(operation, operation);
+  const pending = previous.then(
+    () => operation(),
+    () => operation(),
+  );
   pendingWorktreeMutations.set(key, pending);
   try {
     return await pending;
@@ -50,6 +54,37 @@ async function serializeWorktreeMutation<T>(
       pendingWorktreeMutations.delete(key);
     }
   }
+}
+
+async function resolveCanonicalLockPath(inputPath: string): Promise<string> {
+  let current = path.resolve(inputPath);
+  const missingSegments: string[] = [];
+
+  while (true) {
+    try {
+      const realCurrent = await fs.realpath(current);
+      return missingSegments.length === 0
+        ? realCurrent
+        : path.join(realCurrent, ...missingSegments.reverse());
+    } catch {
+      const parent = path.dirname(current);
+      if (parent === current) {
+        return missingSegments.length === 0
+          ? current
+          : path.join(current, ...missingSegments.reverse());
+      }
+      missingSegments.push(path.basename(current));
+      current = parent;
+    }
+  }
+}
+
+function buildPathLockKey(canonicalPath: string): string {
+  return `path:${canonicalPath.toLowerCase()}`;
+}
+
+function buildRefLockKey(gitDir: string, branchName: string): string {
+  return `ref:${gitDir.toLowerCase()}:${branchName.toLowerCase()}`;
 }
 
 export interface ParsedPorcelainWorktree {
@@ -262,8 +297,12 @@ export class WorktreeManager {
       );
     }
 
-    return serializeWorktreeMutation(`path:${targetPath}`, () =>
-      serializeWorktreeMutation(`ref:${repo.gitDir}:${branchName}`, () =>
+    const pathLockKey = buildPathLockKey(
+      await resolveCanonicalLockPath(targetPath),
+    );
+    const refLockKey = buildRefLockKey(repo.gitDir, branchName);
+    return serializeWorktreeMutation(pathLockKey, () =>
+      serializeWorktreeMutation(refLockKey, () =>
         this.createWorktreeAtPath(repo, input, targetPath, branchName, baseRef),
       ),
     );
@@ -433,10 +472,10 @@ export class WorktreeManager {
   ): Promise<RemoveWorktreeResult> {
     const rawPath = assertSafePathInput(input.worktreePath, 'worktreePath');
     const resolvedInputPath = path.resolve(rawPath);
-    const resolvedTarget = await safeRealpath(resolvedInputPath);
-    const realParent = await safeRealpath(path.dirname(resolvedTarget));
-    const mutationPath = path.join(realParent, path.basename(resolvedTarget));
-    return serializeWorktreeMutation(`path:${mutationPath}`, () =>
+    const pathLockKey = buildPathLockKey(
+      await resolveCanonicalLockPath(resolvedInputPath),
+    );
+    return serializeWorktreeMutation(pathLockKey, () =>
       this.removeWorktreeAtPath(input, resolvedInputPath),
     );
   }
@@ -509,42 +548,64 @@ export class WorktreeManager {
       }
     }
 
-    const removeArgs = ['worktree', 'remove'];
-    if (input.force === true) {
-      removeArgs.push('--force');
-    }
-    removeArgs.push(canonicalWtPath);
-    await this.execGitOrThrow(mainRepoPath, removeArgs);
+    const branchToDelete =
+      matchedEntry.branchName ?? persistedWorktree?.branchName ?? null;
 
-    // Record the completed removal even if optional branch cleanup fails.
-    if (persistedWorktree) {
-      await this.repository.markWorktreeStatus(
-        persistedWorktree.id,
-        'removed',
+    const executeRemoval = async (): Promise<RemoveWorktreeResult> => {
+      const removeArgs = ['worktree', 'remove'];
+      if (input.force === true) {
+        removeArgs.push('--force');
+      }
+      removeArgs.push(canonicalWtPath);
+      await this.execGitOrThrow(mainRepoPath, removeArgs);
+
+      // Record the completed removal even if optional branch cleanup fails.
+      if (persistedWorktree) {
+        await this.repository.markWorktreeStatus(
+          persistedWorktree.id,
+          'removed',
+          tenantId,
+        );
+      }
+
+      let branchDeleted = false;
+      let deletedBranchName: string | null = null;
+      if (input.deleteBranch === true && branchToDelete) {
+        assertValidBranchName(branchToDelete, 'branchName');
+        assertNotProtectedBranch(branchToDelete, this.protectedBranches);
+        const deleteFlag = input.force === true ? '-D' : '-d';
+        await this.execGitOrThrow(mainRepoPath, [
+          'branch',
+          deleteFlag,
+          branchToDelete,
+        ]);
+        branchDeleted = true;
+        deletedBranchName = branchToDelete;
+      }
+
+      return {
+        worktreePath: canonicalWtPath,
+        removed: true,
+        branchDeleted,
+        deletedBranchName,
+        forced: input.force === true,
+        dirtyCountAtRemoval,
+      };
+    };
+
+    if (branchToDelete) {
+      const canonicalGitDir = await this.resolveCanonicalGitDir(
+        mainRepoPath,
+        persistedWorktree,
         tenantId,
+      );
+      return serializeWorktreeMutation(
+        buildRefLockKey(canonicalGitDir, branchToDelete),
+        executeRemoval,
       );
     }
 
-    let branchDeleted = false;
-    let deletedBranchName: string | null = null;
-    const branchToDelete = matchedEntry.branchName ?? persistedWorktree?.branchName ?? null;
-    if (input.deleteBranch === true && branchToDelete) {
-      assertValidBranchName(branchToDelete, 'branchName');
-      assertNotProtectedBranch(branchToDelete, this.protectedBranches);
-      const deleteFlag = input.force === true ? '-D' : '-d';
-      await this.execGitOrThrow(mainRepoPath, ['branch', deleteFlag, branchToDelete]);
-      branchDeleted = true;
-      deletedBranchName = branchToDelete;
-    }
-
-    return {
-      worktreePath: canonicalWtPath,
-      removed: true,
-      branchDeleted,
-      deletedBranchName,
-      forced: input.force === true,
-      dirtyCountAtRemoval,
-    };
+    return executeRemoval();
   }
 
   async pruneWorktrees(
@@ -557,6 +618,18 @@ export class WorktreeManager {
       allowedBaseDirs: this.allowedBaseDirs,
       rejectSymlinkLeaf: this.rejectSymlinkLeaf,
     });
+
+    // Snapshot active records before pruning so concurrent creates cannot be misclassified.
+    const registeredRepo = await this.repository.getRepoByPath(
+      canonicalRepoPath,
+      tenantId,
+    );
+    const activeTrackedBeforePrune = registeredRepo
+      ? await this.repository.listWorktreesByRepo(registeredRepo.id, {
+          tenantId,
+          includeInactive: false,
+        })
+      : [];
 
     const pruneRes = await this.execGitOrThrow(canonicalRepoPath, [
       'worktree',
@@ -579,24 +652,34 @@ export class WorktreeManager {
       remainingWorktrees.map((item) => item.worktreePath),
     );
 
-    const registeredRepo = await this.repository.getRepoByPath(
-      canonicalRepoPath,
-      tenantId,
-    );
-    if (registeredRepo) {
-      const activeTracked = await this.repository.listWorktreesByRepo(
-        registeredRepo.id,
-        { tenantId, includeInactive: false },
-      );
-      for (const tracked of activeTracked) {
-        if (!remainingPathSet.has(tracked.worktreePath)) {
-          await this.repository.markWorktreeStatus(
-            tracked.id,
-            'pruned',
-            tenantId,
-          );
-        }
+    for (const tracked of activeTrackedBeforePrune) {
+      if (remainingPathSet.has(tracked.worktreePath)) {
+        continue;
       }
+      const pathLockKey = buildPathLockKey(
+        await resolveCanonicalLockPath(tracked.worktreePath),
+      );
+      await serializeWorktreeMutation(pathLockKey, async () => {
+        const latest = await this.repository.getWorktreeById(
+          tracked.id,
+          tenantId,
+        );
+        if (!latest || latest.status !== 'active') {
+          return;
+        }
+        const liveGitPaths = await this.listPorcelainWorktreePaths(
+          canonicalRepoPath,
+        );
+        const latestCanonicalPath = await safeRealpath(latest.worktreePath);
+        if (liveGitPaths.has(latestCanonicalPath)) {
+          return;
+        }
+        await this.repository.markWorktreeStatus(
+          tracked.id,
+          'pruned',
+          tenantId,
+        );
+      });
     }
 
     return {
@@ -605,6 +688,54 @@ export class WorktreeManager {
       prunedEntries: combined,
       remainingWorktrees,
     };
+  }
+
+  private async resolveCanonicalGitDir(
+    mainRepoPath: string,
+    persistedWorktree: WorktreeRecord | null,
+    tenantId: string,
+  ): Promise<string> {
+    if (persistedWorktree) {
+      const repo = await this.repository.getRepoById(
+        persistedWorktree.repoId,
+        tenantId,
+      );
+      if (repo) {
+        return repo.gitDir;
+      }
+    }
+
+    const repoByPath = await this.repository.getRepoByPath(
+      mainRepoPath,
+      tenantId,
+    );
+    if (repoByPath) {
+      return repoByPath.gitDir;
+    }
+
+    const commonDirRes = await this.execGitOrThrow(mainRepoPath, [
+      'rev-parse',
+      '--git-common-dir',
+    ]);
+    return safeRealpath(
+      path.resolve(mainRepoPath, commonDirRes.stdout.trim()),
+    );
+  }
+
+  private async listPorcelainWorktreePaths(
+    canonicalRepoPath: string,
+  ): Promise<Set<string>> {
+    const listOutput = await this.execGitOrThrow(canonicalRepoPath, [
+      'worktree',
+      'list',
+      '--porcelain',
+    ]);
+    const parsedEntries = parseWorktreeListPorcelain(listOutput.stdout);
+    const livePaths = new Set<string>();
+    for (const entry of parsedEntries) {
+      livePaths.add(await safeRealpath(entry.worktreePath));
+    }
+    return livePaths;
   }
 
   private async resolveOwningMainRepoPath(params: {

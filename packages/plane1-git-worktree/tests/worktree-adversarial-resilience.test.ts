@@ -442,4 +442,208 @@ describe('real Git worktree isolation and recovery', () => {
     });
     expect(await git(recovered.worktreePath, 'branch', '--show-current')).toBe(`${locked.branchName}\n`);
   });
+
+  it('serializes cross-directory branch creation behind removal with branch deletion', async () => {
+    const slotA = await create({ branchName: 'review/one', worktreeName: 'slot-a' });
+    const slotBPath = path.join(worktreeRoot, 'slot-b');
+    const deleteReady = signal();
+    const deleteRelease = signal();
+    let deleteReleased = false;
+    let createReachedGitDuringDelete = false;
+    beforeGit = async (args) => {
+      if (args.includes('branch') && args.includes('-d')) {
+        deleteReady.resolve();
+        await deleteRelease.promise;
+        return;
+      }
+      if (!deleteReleased && (args.includes('show-ref') || (args.includes('worktree') && args.includes('add')))) {
+        createReachedGitDuringDelete = true;
+      }
+    };
+
+    const removal = manager.removeWorktree({
+      worktreePath: slotA.worktreePath,
+      deleteBranch: true,
+    });
+    let recreation: ReturnType<typeof create>;
+    try {
+      await Promise.race([
+        deleteReady.promise,
+        removal.then(() => { throw new Error('Removal did not reach branch delete boundary'); }),
+      ]);
+      recreation = create({ branchName: 'review/one', worktreeName: 'slot-b' });
+      for (let i = 0; i < 8; i += 1) {
+        await fs.realpath(worktreeRoot);
+      }
+    } finally {
+      deleteReleased = true;
+      deleteRelease.resolve();
+    }
+
+    const [removed, recreated] = await Promise.all([removal, recreation]);
+    expect(createReachedGitDuringDelete).toBe(false);
+    expect(removed).toMatchObject({
+      worktreePath: slotA.worktreePath,
+      removed: true,
+      branchDeleted: true,
+      deletedBranchName: 'review/one',
+    });
+    expect(recreated).toMatchObject({
+      worktreePath: slotBPath,
+      branchName: 'review/one',
+      status: 'active',
+      headSha: slotA.headSha,
+    });
+    expect(await repository.getWorktreeById(slotA.id)).toMatchObject({ status: 'removed' });
+    expect(await repository.listWorktreesByRepo(repo.id)).toEqual([recreated]);
+    expect(await gitWorktreePaths()).toEqual([repo.rootPath, slotBPath]);
+    expect(await branches()).toEqual(['refs/heads/main', 'refs/heads/review/one']);
+    expect(await git(slotBPath, 'branch', '--show-current')).toBe('review/one\n');
+  });
+
+  it('preserves a worktree created concurrently during pruneWorktrees listWorktrees window', async () => {
+    const orphan = await create({ branchName: 'review/orphan' });
+    const live = await create({ branchName: 'review/live' });
+    await fs.rm(orphan.worktreePath, { recursive: true });
+
+    const inListWindow = signal();
+    const releaseListWindow = signal();
+    let pausedOnce = false;
+    beforeGit = async (args) => {
+      if (!pausedOnce && args.includes('status')) {
+        pausedOnce = true;
+        inListWindow.resolve();
+        await releaseListWindow.promise;
+      }
+    };
+
+    const pruning = manager.pruneWorktrees(repo.rootPath);
+    let concurrentLive: Awaited<ReturnType<typeof create>>;
+    try {
+      await Promise.race([
+        inListWindow.promise,
+        pruning.then(() => { throw new Error('pruneWorktrees did not enter listWorktrees status boundary'); }),
+      ]);
+      concurrentLive = await create({ branchName: 'review/concurrent-live' });
+    } finally {
+      releaseListWindow.resolve();
+    }
+
+    const result = await pruning;
+    expect(result.prunedCount).toBe(1);
+    expect(await repository.getWorktreeById(orphan.id)).toMatchObject({ status: 'pruned' });
+    expect(await repository.getWorktreeById(live.id)).toMatchObject({ status: 'active', removedAt: null });
+    expect(await repository.getWorktreeById(concurrentLive.id)).toMatchObject({
+      status: 'active',
+      removedAt: null,
+    });
+    expect(await gitWorktreePaths()).toEqual(
+      [repo.rootPath, concurrentLive.worktreePath, live.worktreePath].sort(),
+    );
+    expect((await repository.listWorktreesByRepo(repo.id)).map((item) => item.id).sort()).toEqual(
+      [concurrentLive.id, live.id].sort(),
+    );
+  });
+
+  it('canonicalizes missing-parent symlink aliases to the same lock key as createWorktree', async () => {
+    const realBase = path.join(allowed, 'real-base');
+    await fs.mkdir(realBase, { recursive: true });
+    const aliasBase = path.join(allowed, 'alias-base');
+    await fs.symlink(realBase, aliasBase, 'dir');
+    const nestedRoot = path.join(realBase, 'missing-pool');
+    const realTarget = path.join(nestedRoot, 'review-one');
+    const aliasTarget = path.join(aliasBase, 'missing-pool', 'review-one');
+
+    const listReady = signal();
+    const listRelease = signal();
+    let listReleased = false;
+    let createOverlappedRemoval = false;
+    beforeGit = async (args) => {
+      if (!listReleased && args.includes('worktree') && args.includes('list')) {
+        listReady.resolve();
+        await listRelease.promise;
+        return;
+      }
+      if (!listReleased && (args.includes('show-ref') || (args.includes('worktree') && args.includes('add')))) {
+        createOverlappedRemoval = true;
+      }
+    };
+
+    const removal = manager.removeWorktree({
+      worktreePath: aliasTarget,
+      repoPath: repo.rootPath,
+    });
+    let creation: ReturnType<typeof create>;
+    try {
+      await Promise.race([
+        listReady.promise,
+        removal.then(
+          () => { throw new Error('Removal unexpectedly succeeded'); },
+          () => { throw new Error('Removal failed before reaching Git list boundary'); },
+        ),
+      ]);
+      creation = create({ worktreeRoot: nestedRoot, branchName: 'review/one' });
+      for (let i = 0; i < 64; i += 1) {
+        try {
+          await fs.realpath(nestedRoot);
+          break;
+        } catch {
+          await fs.realpath(realBase);
+        }
+      }
+      for (let i = 0; i < 8; i += 1) {
+        await fs.realpath(nestedRoot);
+      }
+    } finally {
+      listReleased = true;
+      listRelease.resolve();
+    }
+
+    const [removalOutcome, creationOutcome] = await Promise.allSettled([removal, creation]);
+    expect(createOverlappedRemoval).toBe(false);
+    expect(removalOutcome).toMatchObject({
+      status: 'rejected',
+      reason: { code: 'WORKTREE_NOT_FOUND' },
+    });
+    expect(creationOutcome.status).toBe('fulfilled');
+    if (creationOutcome.status !== 'fulfilled') {
+      throw creationOutcome.reason;
+    }
+    expect(creationOutcome.value).toMatchObject({
+      worktreePath: realTarget,
+      branchName: 'review/one',
+      status: 'active',
+    });
+
+    // Follow-up removal via the symlinked ancestor while create is paused also serializes cleanly.
+    const addReady = signal();
+    const addRelease = signal();
+    beforeGit = async (args) => {
+      if (args.includes('worktree') && args.includes('remove')) {
+        addReady.resolve();
+        await addRelease.promise;
+      }
+    };
+    const cleanup = manager.removeWorktree({
+      worktreePath: aliasTarget,
+      repoPath: repo.rootPath,
+      deleteBranch: true,
+    });
+    let followUp: ReturnType<typeof create>;
+    try {
+      await Promise.race([
+        addReady.promise,
+        cleanup.then(() => { throw new Error('Alias cleanup did not reach Git remove boundary'); }),
+      ]);
+      followUp = create({ worktreeRoot: nestedRoot, branchName: 'review/one' });
+    } finally {
+      addRelease.resolve();
+    }
+
+    const [cleaned, recreated] = await Promise.all([cleanup, followUp]);
+    expect(cleaned).toMatchObject({ worktreePath: realTarget, removed: true, branchDeleted: true });
+    expect(recreated).toMatchObject({ worktreePath: realTarget, status: 'active' });
+    expect(await gitWorktreePaths()).toEqual([repo.rootPath, realTarget].sort());
+    expect(await repository.listWorktreesByRepo(repo.id)).toEqual([recreated]);
+  });
 });
