@@ -68,6 +68,12 @@ describe('browser_grab_element — Real Playwright E2E (NEG-G1..NEG-G4, Zero Moc
   const synthR3BorderLeft = ['sk', 'live', 'brdr', 'aaaa1111'].join('-');
   const synthR3Marker = ['sk', 'live', 'marker', 'aaaa1111'].join('-');
   const synthR3SubMarker = ['sk', 'live', 'submark', 'aaaa1111'].join('-');
+  const synthR4Aftb = ['sk', 'live', 'aftb', 'aaaa1111'].join('-');
+  const synthR4AftbRaw = ['RAW', 'AFTB', 'AAAA', '1111'].join('_');
+  const synthR4Sticky = ['sk', 'live', 'stky', 'aaaa1111'].join('-');
+  const synthR4Pren = ['sk', 'live', 'pren', 'aaaa1111'].join('-');
+  const synthR4NegInd = ['sk', 'live', 'nind', 'aaaa1111'].join('-');
+  const synthR4SibNew = ['sk', 'live', 'snew', 'aaaa1111'].join('-');
   const synthOtp = '847291';
   const synthCaptchaOtp = '619482';
 
@@ -628,6 +634,85 @@ describe('browser_grab_element — Real Playwright E2E (NEG-G1..NEG-G4, Zero Moc
     <ul style="margin: 0; padding-left: 24px;">
       <li id="harmless-marker-li" class="harmless-marker">Safe Custom Marker Item</li>
     </ul>
+  </div>
+</body>
+</html>`);
+        return;
+      }
+
+      if (parsed.pathname === '/grab-r4-regression') {
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+        res.end(`<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <title>Grab R4 Regression Fixture</title>
+  <style>
+    body { margin: 0; padding: 20px; font-family: "Courier New", monospace; }
+    .lane { position: relative; width: 760px; height: 120px; margin: 18px 0; }
+    .target { width: 320px; height: 56px; padding: 8px; border: 1px solid #64748b; background: #f8fafc; box-sizing: border-box; }
+    #d1-wrap::after { content: "${synthR4Aftb}"; }
+    #api-secret-d1b::after { content: "${synthR4AftbRaw}"; position: relative; top: -26px; }
+    #d3-wrap::before { content: "\\A\\A\\A\\A${synthR4Pren}"; white-space: pre; }
+    #d5-host::before { content: "${synthR4NegInd}"; display: block; text-indent: -400px; white-space: nowrap; }
+    #d6-host::before { content: "\\A\\A\\A\\A${synthR4SibNew}"; white-space: pre; }
+    #api-secret-nonov::before { content: "★"; display: block; }
+  </style>
+</head>
+<body>
+  <!-- Negative control: non-overlapping decorative ::before at top of sensitive <section> must NOT suppress bottom <button> -->
+  <section id="api-secret-nonov" style="padding: 12px; border: 1px solid #cbd5e1; width: 420px; margin: 16px 0;">
+    <div style="height: 60px;"></div>
+    <button id="r4-sec-nonov-btn" type="button" style="display:block; width:160px; height:32px;">Safe Copy</button>
+  </section>
+
+  <!-- D1: ancestor default inline ::after after block child with negative margin-bottom -->
+  <div id="d1-wrap" style="padding: 12px; border: 1px solid #cbd5e1; width: 420px; margin: 16px 0;">
+    <button id="d1-btn" type="button" style="display:block; width:240px; height:32px; margin-bottom:-28px;">Copy</button>
+  </div>
+
+  <!-- D1b: sensitive <section> default inline ::after after block child shifted up with position:relative; top:-26px -->
+  <section id="api-secret-d1b" style="padding: 12px; border: 1px solid #cbd5e1; width: 420px; margin: 16px 0;">
+    <button id="d1b-btn" type="button" style="display:block; width:240px; height:32px;">Copy</button>
+  </section>
+
+  <!-- D3: ancestor ::before with white-space:pre explicit \A newlines covering target -->
+  <div id="d3-wrap" style="padding: 12px; border: 1px solid #cbd5e1; width: 420px; margin: 16px 0;">
+    <button id="d3-btn" type="button" style="display:block; margin-top:-20px; width:240px; height:32px;">Copy</button>
+  </div>
+
+  <!-- D5: right sibling ::before with negative text-indent:-400px painting left into target -->
+  <div class="lane">
+    <div id="d5-tgt" class="target" style="position:absolute; left:20px; top:10px;">Safe NegIndent Target</div>
+    <div id="d5-host" style="position:absolute; left:430px; top:20px; width:20px; height:20px; overflow:visible;"></div>
+  </div>
+
+  <!-- D6: top sibling ::before with white-space:pre explicit \A newlines painting down into target -->
+  <div class="lane">
+    <div id="d6-host" style="position:absolute; left:20px; top:0; width:10px; height:10px; overflow:visible;"></div>
+    <div id="d6-tgt" class="target" style="position:absolute; left:20px; top:65px;">Safe SibPre Target</div>
+  </div>
+</body>
+</html>`);
+        return;
+      }
+
+      if (parsed.pathname === '/grab-r4-sticky') {
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+        res.end(`<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <title>Grab R4 Sticky Fixture</title>
+  <style>
+    body { margin: 0; padding: 0; font-family: "Courier New", monospace; }
+    #d2-wrap { position: relative; height: 1800px; }
+    #d2-wrap::before { content: "${synthR4Sticky}"; display: block; position: sticky; top: 0; background: #fff; }
+  </style>
+</head>
+<body>
+  <div id="d2-wrap">
+    <button id="d2-btn" type="button" style="position:absolute; left:20px; top:400px; width:260px; height:36px;">Sticky Covered Button</button>
   </div>
 </body>
 </html>`);
@@ -2036,6 +2121,75 @@ describe('browser_grab_element — Real Playwright E2E (NEG-G1..NEG-G4, Zero Moc
         synthPwd,
       ]) {
         expect(r3AuditBlob, `R3 regression must never leak ${secret}`).not.toContain(secret);
+      }
+    } finally {
+      unsub();
+      await engine.closeAllSessions({ purgeArtifacts: true });
+    }
+  });
+
+  it('R4 Regression (PR3B2-R4-01 D1/D1b/D2/D3 & PR3B2-R4-02 D5/D6): closes ancestor inline ::after after block child, sticky pseudo, white-space:pre newlines, and negative text-indent without breaking non-overlapping negative controls', async () => {
+    const events = new BrowserOpsEventEmitter();
+    const capturedEvents: BrowserOpsDrawerEvent[] = [];
+    const artDir = path.join(tmpDir, 'r4-regression');
+    const engine = new BrowserOpsEngine({ artifactDir: artDir, headless: true }, events);
+    const sessionId = 'sess-r4-reg';
+    const stickySessionId = 'sess-r4-sticky';
+    const unsub = events.onSession(sessionId, (e) => capturedEvents.push(e));
+
+    try {
+      const openRes = await engine.openUrl({ sessionId, url: `${baseUrl}/grab-r4-regression` });
+      expect(openRes.ok).toBe(true);
+
+      // Negative control: non-overlapping decorative ::before at top of sensitive <section> stays clean & captured
+      const nonOvBtn = await engine.grabElement({ sessionId, selector: '#r4-sec-nonov-btn' });
+      expect(nonOvBtn.ok).toBe(true);
+      if (!nonOvBtn.ok) throw new Error('nonOvBtn failed');
+      expect(nonOvBtn.element.isSensitive).toBe(false);
+      expect(nonOvBtn.element.redacted).toBe(false);
+      expect(nonOvBtn.screenshot).not.toBeNull();
+      expect(nonOvBtn.screenshotSuppressedReason).toBeNull();
+
+      // D1, D1b, D3, D5, D6 -> all MUST fail closed with SENSITIVE_DESCENDANT_UNMASKABLE
+      for (const sel of ['#d1-btn', '#d1b-btn', '#d3-btn', '#d5-tgt', '#d6-tgt']) {
+        const res = await engine.grabElement({ sessionId, selector: sel });
+        expect(res.ok, `${sel} ok`).toBe(true);
+        if (!res.ok) throw new Error(`${sel} failed`);
+        expect(res.element.redacted, `${sel} redacted`).toBe(true);
+        expect(res.screenshot, `${sel} screenshot`).toBeNull();
+        expect(res.screenshotSuppressedReason, `${sel} reason`).toBe(
+          'SENSITIVE_DESCENDANT_UNMASKABLE',
+        );
+      }
+
+      // D2: scrolled ancestor sticky ::before covering target
+      const openSticky = await engine.openUrl({
+        sessionId: stickySessionId,
+        url: `${baseUrl}/grab-r4-sticky`,
+      });
+      expect(openSticky.ok).toBe(true);
+      const stickyPage = (
+        engine as unknown as { sessions: Map<string, { page: import('playwright').Page }> }
+      ).sessions.get(stickySessionId)!.page;
+      await stickyPage.evaluate(() => window.scrollTo(0, 400));
+
+      const d2Btn = await engine.grabElement({ sessionId: stickySessionId, selector: '#d2-btn' });
+      expect(d2Btn.ok).toBe(true);
+      if (!d2Btn.ok) throw new Error('d2Btn failed');
+      expect(d2Btn.element.redacted).toBe(true);
+      expect(d2Btn.screenshot).toBeNull();
+      expect(d2Btn.screenshotSuppressedReason).toBe('SENSITIVE_DESCENDANT_UNMASKABLE');
+
+      const r4AuditBlob = JSON.stringify({ nonOvBtn, d2Btn, capturedEvents });
+      for (const secret of [
+        synthR4Aftb,
+        synthR4AftbRaw,
+        synthR4Sticky,
+        synthR4Pren,
+        synthR4NegInd,
+        synthR4SibNew,
+      ]) {
+        expect(r4AuditBlob, `R4 regression must never leak ${secret}`).not.toContain(secret);
       }
     } finally {
       unsub();

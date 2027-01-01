@@ -2112,7 +2112,11 @@ export async function executeGrabElement(
             let couldPaintIntoClip = false;
             if (!isAncestor && elIntersects) {
               couldPaintIntoClip = true;
-            } else if (ps.transform !== 'none' || elCs.transform !== 'none') {
+            } else if (
+              ps.transform !== 'none' ||
+              elCs.transform !== 'none' ||
+              ps.position === 'sticky'
+            ) {
               couldPaintIntoClip = true;
             } else {
               const fontSize = Math.max(parsePx(ps.fontSize) || 16, 12);
@@ -2128,13 +2132,28 @@ export async function executeGrabElement(
               const extraLetterW = Math.max(0, parsePx(ps.letterSpacing)) * parsed.length;
               const extraWordW =
                 Math.max(0, parsePx(ps.wordSpacing)) * Math.max(0, parsed.split(/\s+/).length - 1);
-              const extraIndentW = Math.max(0, parsePx(ps.textIndent));
+              const rawIndent = parsePx(ps.textIndent);
+              const extraIndentW = Math.max(0, rawIndent);
+              const negIndent = Math.min(0, rawIndent);
+              const explicitLines =
+                1 +
+                (ps.content
+                  .replace(/\\\\/g, '')
+                  .match(/(?:\\0*a(?:\s|(?![0-9a-f]))|\r\n|\n|\r)/gi)?.length ?? 0);
+              const preservesNewlines =
+                ps.whiteSpace === 'pre' ||
+                ps.whiteSpace === 'pre-wrap' ||
+                ps.whiteSpace === 'pre-line';
               const horizBoxExtra = padL + padR + bdrL + bdrR;
               const vertBoxExtra = padT + padB + bdrT + bdrB;
               const textEstW =
                 parsed.length * fontSize * 1.1 + extraLetterW + extraWordW + extraIndentW + 24;
               const estW = Math.max(parsePx(ps.width), textEstW) + horizBoxExtra;
-              const estHFixed = Math.max(parsePx(ps.height), lineHeight * 2 + 16) + vertBoxExtra;
+              const estHFixed =
+                Math.max(
+                  parsePx(ps.height),
+                  Math.max(2, preservesNewlines ? explicitLines : 2) * lineHeight + 16,
+                ) + vertBoxExtra;
               const psClipsX = ps.overflowX === 'hidden' || ps.overflowX === 'clip';
               const psClipsY = ps.overflowY === 'hidden' || ps.overflowY === 'clip';
 
@@ -2147,9 +2166,9 @@ export async function executeGrabElement(
                 const tVal = ps.top !== 'auto' ? parseFloat(ps.top) : NaN;
                 const bVal = ps.bottom !== 'auto' ? parseFloat(ps.bottom) : NaN;
                 const pLeft = !Number.isNaN(lVal)
-                  ? lVal + mL
+                  ? lVal + mL + negIndent
                   : !Number.isNaN(rVal)
-                    ? window.innerWidth - rVal - estW + Math.min(0, mL)
+                    ? window.innerWidth - rVal - estW + Math.min(0, mL) + negIndent
                     : NaN;
                 const pTop = !Number.isNaN(tVal)
                   ? tVal + mT
@@ -2187,10 +2206,10 @@ export async function executeGrabElement(
                 const tVal = ps.top !== 'auto' ? parseFloat(ps.top) : NaN;
                 const bVal = ps.bottom !== 'auto' ? parseFloat(ps.bottom) : NaN;
                 const pLeft = !Number.isNaN(lVal)
-                  ? cb.left + lVal + mL
+                  ? cb.left + lVal + mL + negIndent
                   : !Number.isNaN(rVal)
-                    ? cb.right - rVal - estW + Math.min(0, mL)
-                    : elRect.left + mL;
+                    ? cb.right - rVal - estW + Math.min(0, mL) + negIndent
+                    : elRect.left + mL + negIndent;
                 const pTop = !Number.isNaN(tVal)
                   ? cb.top + tVal + mT
                   : !Number.isNaN(bVal)
@@ -2245,19 +2264,24 @@ export async function executeGrabElement(
                     isMarker ||
                     elCs.display === 'contents' ||
                     (elCs.overflowY !== 'hidden' && elCs.overflowY !== 'clip');
+                  const wrappedEstLines = Math.max(
+                    1,
+                    Math.min(
+                      4,
+                      Math.ceil(
+                        (parsed.length * fontSize * 0.75 + extraLetterW + extraWordW) /
+                          Math.max(anchor.width, fontSize * 8),
+                      ),
+                    ),
+                  );
                   const estLines =
-                    ps.whiteSpace === 'nowrap' || ps.whiteSpace === 'pre'
+                    ps.whiteSpace === 'nowrap'
                       ? 1
-                      : Math.max(
-                          1,
-                          Math.min(
-                            4,
-                            Math.ceil(
-                              (parsed.length * fontSize * 0.75 + extraLetterW + extraWordW) /
-                                Math.max(anchor.width, fontSize * 8),
-                            ),
-                          ),
-                        );
+                      : ps.whiteSpace === 'pre'
+                        ? explicitLines
+                        : preservesNewlines
+                          ? Math.max(explicitLines, wrappedEstLines)
+                          : wrappedEstLines;
                   const isVerticalWriting =
                     ps.writingMode.startsWith('vertical') || ps.writingMode.startsWith('sideways');
                   const estFlowHBase =
@@ -2273,13 +2297,13 @@ export async function executeGrabElement(
                   let pBottom: number;
 
                   if (isMarker) {
-                    pLeft = anchor.left - estW + Math.min(0, relDx);
+                    pLeft = anchor.left - estW + Math.min(0, relDx) + negIndent;
                     pRight = Math.max(anchor.right, anchor.left + estW) + Math.max(0, relDx);
                     pTop = anchor.top + Math.min(0, relDy);
                     pBottom = Math.max(anchor.bottom, anchor.top + estFlowH) + Math.max(0, relDy);
                   } else if (isAncestor) {
                     if (elCs.display.includes('flex') || elCs.display.includes('grid')) {
-                      pLeft = anchor.left + Math.min(0, relDx);
+                      pLeft = anchor.left + Math.min(0, relDx) + negIndent;
                       pRight = Math.max(anchor.right, anchor.left + elPadL + estW) + Math.max(0, relDx);
                       pTop = anchor.top + Math.min(0, relDy);
                       pBottom = Math.max(anchor.bottom, anchor.top + elPadT + estFlowH) + Math.max(0, relDy);
@@ -2287,12 +2311,15 @@ export async function executeGrabElement(
                       pLeft =
                         (ps.float === 'right'
                           ? Math.min(anchor.left + elPadL, anchor.right - estW)
-                          : anchor.left + elPadL) + Math.min(0, relDx);
+                          : anchor.left + elPadL) +
+                        Math.min(0, relDx) +
+                        negIndent;
                       pRight = Math.max(anchor.right, anchor.left + elPadL + estW) + Math.max(0, relDx);
                       pTop = anchor.top + elPadT + Math.min(0, relDy);
                       pBottom = anchor.top + elPadT + estFlowH + Math.max(0, relDy);
                     } else {
                       let lastFlowEl: Element | null = el.lastElementChild;
+                      let lastFlowCs: CSSStyleDeclaration | null = null;
                       while (lastFlowEl) {
                         const lcs = window.getComputedStyle(lastFlowEl);
                         if (
@@ -2300,6 +2327,7 @@ export async function executeGrabElement(
                           lcs.position !== 'absolute' &&
                           lcs.position !== 'fixed'
                         ) {
+                          lastFlowCs = lcs;
                           break;
                         }
                         lastFlowEl = lastFlowEl.previousElementSibling;
@@ -2310,25 +2338,33 @@ export async function executeGrabElement(
                         ps.display === 'flex' ||
                         ps.display === 'grid' ||
                         ps.display === 'table';
+                      const startsNewLine =
+                        isBlockPseudo ||
+                        (lastFlowCs !== null &&
+                          (lastFlowCs.display === 'block' ||
+                            lastFlowCs.display === 'flex' ||
+                            lastFlowCs.display === 'grid' ||
+                            lastFlowCs.display === 'table' ||
+                            lastFlowCs.display === 'list-item' ||
+                            lastFlowCs.display === 'flow-root'));
                       if (lcr && lcr.width >= 1 && lcr.height >= 1) {
-                        pLeft = (isBlockPseudo ? anchor.left + elPadL : lcr.right) + Math.min(0, relDx);
+                        pLeft = anchor.left + elPadL + Math.min(0, relDx) + negIndent;
                         pRight =
-                          Math.max(
-                            anchor.right,
-                            (isBlockPseudo ? anchor.left + elPadL : lcr.right) + estW,
-                          ) + Math.max(0, relDx);
-                        const baseTop = isBlockPseudo ? lcr.bottom : lcr.top;
-                        pTop = baseTop + Math.min(0, relDy);
+                          Math.max(anchor.right, anchor.left + elPadL + estW) + Math.max(0, relDx);
+                        const baseTop = startsNewLine ? lcr.bottom : lcr.top;
+                        const childNegMarginBottom =
+                          startsNewLine && lastFlowCs ? Math.min(0, parsePx(lastFlowCs.marginBottom)) : 0;
+                        pTop = baseTop + Math.min(0, relDy) + childNegMarginBottom;
                         pBottom = baseTop + estFlowH + Math.max(0, relDy);
                       } else {
-                        pLeft = anchor.left + elPadL + Math.min(0, relDx);
+                        pLeft = anchor.left + elPadL + Math.min(0, relDx) + negIndent;
                         pRight = Math.max(anchor.right, anchor.left + elPadL + estW) + Math.max(0, relDx);
                         pTop = Math.max(anchor.top, anchor.bottom - elPadB - estFlowH) + Math.min(0, relDy);
                         pBottom = anchor.bottom + Math.max(0, relDy);
                       }
                     }
                   } else {
-                    pLeft = anchor.left + Math.min(0, relDx);
+                    pLeft = anchor.left + Math.min(0, relDx) + negIndent;
                     pRight =
                       (canOverflowX
                         ? Math.max(anchor.right, anchor.left + elPadL + estW)
