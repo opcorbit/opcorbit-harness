@@ -226,10 +226,32 @@ export class SessionFenceRegistry {
     this.auditSink = options.auditSink;
   }
 
+  private remember(record: SessionFenceRecord): SessionFenceRecord {
+    const current = this.localCache.get(record.sessionId);
+    const currentControl = current?.controlEpoch ?? -1;
+    const recordControl = record.controlEpoch ?? -1;
+    const currentWins =
+      current !== undefined &&
+      (current.policyEpoch > record.policyEpoch ||
+        (current.policyEpoch === record.policyEpoch && currentControl > recordControl));
+    const base = currentWins ? current : record;
+    const hasControlEpoch =
+      record.controlEpoch !== undefined || current?.controlEpoch !== undefined;
+    const merged: SessionFenceRecord = {
+      ...base,
+      policyEpoch: Math.max(record.policyEpoch, current?.policyEpoch ?? 0),
+      ...(hasControlEpoch
+        ? { controlEpoch: Math.max(record.controlEpoch ?? 0, current?.controlEpoch ?? 0) }
+        : {}),
+    };
+    this.localCache.set(record.sessionId, merged);
+    return merged;
+  }
+
   async hydrate(): Promise<void> {
     const records = await this.store.list();
     for (const rec of records) {
-      this.localCache.set(rec.sessionId, rec);
+      this.remember(rec);
     }
     this.hydrated = true;
   }
@@ -267,8 +289,7 @@ export class SessionFenceRegistry {
       this.localCache.set(sessionId, candidate);
     }
 
-    const committed = await this.store.putAtomic(candidate);
-    this.localCache.set(sessionId, committed);
+    const committed = this.remember(await this.store.putAtomic(candidate));
 
     emitGuardAudit(
       this.auditSink,
@@ -297,10 +318,7 @@ export class SessionFenceRegistry {
     const cached = this.localCache.get(trimmed);
     if (cached) return cached;
     const stored = await this.store.get(trimmed);
-    if (stored) {
-      this.localCache.set(trimmed, stored);
-    }
-    return stored;
+    return stored ? this.remember(stored) : this.localCache.get(trimmed) ?? null;
   }
 
   async isFenced(sessionId: string): Promise<boolean> {
@@ -353,15 +371,14 @@ export class SessionFenceRegistry {
     resumeFn: () => Promise<T> | T,
   ): Promise<T> {
     await this.assertResumeAllowed(sessionId);
+    this.assertResumeAllowedSync(sessionId);
     return await resumeFn();
   }
 
   async listFencedSessions(): Promise<readonly SessionFenceRecord[]> {
     const list = await this.store.list();
-    for (const rec of list) {
-      this.localCache.set(rec.sessionId, rec);
-    }
+    const merged = list.map((rec) => this.remember(rec));
     this.hydrated = true;
-    return list;
+    return merged;
   }
 }
