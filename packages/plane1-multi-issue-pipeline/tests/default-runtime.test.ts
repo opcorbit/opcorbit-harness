@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { access, mkdtemp, readdir, readFile, rm } from 'node:fs/promises';
 import { createRequire } from 'node:module';
@@ -15,6 +15,7 @@ import { FileBackedSessionFenceStore, SessionFenceRegistry, type SessionFenceRec
   from '../../plane1-runtime-guard/src/session-fence';
 import type { QuotaBucketReading, QuotaProviderFamily } from '../../plane1-runtime-guard/src/types';
 import {
+  ApprovalRequiredError, sha256, signHumanApprovalReceipt, type HumanApprovalReceipt,
   buildBatchExecutionPlan, createDefaultMipRuntime, INTERNAL_SELF_USE_NOTICE_54_CHARS,
   NoConflictInvariantError, triageBacklog, type BatchAbortTriggerKind, type BatchExecutionPlan,
   type ExecutionUnit, type WorkerCommand,
@@ -758,6 +759,78 @@ describe('PR-7a default MIP runtime, quota clamp, non-Git pool & fail-closed gat
       expect(outputs).toEqual(['cmd-a', 'cmd-b', 'cmd-c']);
     } finally {
       await runtime.dispose();
+    }
+  });
+
+  it('E8b: consumes a triage nonce on disk, rejects five invalid merge approvals, then merges exactly the approved proof', async () => {
+    const harness = await localGitHarness();
+    const approvalKey = randomBytes(32);
+    const nowMs = Date.now(), nowIso = new Date(nowMs).toISOString();
+    const issue = { number: 1, title: 'Update base', labels: [], updatedAt: nowIso, paths: ['src/base.ts'] };
+    const rt = createDefaultMipRuntime({
+      approvalKey, clock: () => nowMs, quotaFamily: 'codex', pollIntervalMs: 25, gateCommands: [tsGate],
+      repositories: { [harness.repoSlug]: { repoPath: harness.repoPath, worktreeRoot: harness.worktreeRoot } },
+      fetchOpenBacklog: async repoSlug => ({ repoSlug, issues: repoSlug === harness.repoSlug ? [issue] : [] }),
+      resolveWorkerCommand: () => fileWorker({ 'src/base.ts': 'export const base = 2;\n' }),
+      reviewWipProvider: harness.reviews,
+    });
+    try {
+      rt.recordQuotaReadings([makeReading(nowMs, { providerFamily: 'codex', usedPercent: 20 })]);
+      const { service } = rt, { repoSlug, baseline } = harness;
+      const proposal = await service.runTriage({ repoSlug, nowIso });
+      const plan = await service.buildPlan({ proposalId: proposal.proposalId });
+      const { runId } = await service.startExecution({ planId: plan.planId });
+      const done = await waitRun(service, runId);
+      expect(done.status).toBe('completed');
+      const unit = done.units[0]!;
+      expect(unit.status).toBe('succeeded');
+      const { queueItemId } = await service.enqueueMergeCandidate({ repoSlug, branchName: unit.branchName!, runId, unitId: unit.unitId });
+      const ready = await service.processNextMergeCandidate();
+      expect(ready).toMatchObject({ status: 'ready_for_human_merge', queueItemId, proof: { autoMergeAllowed: false } });
+      const proof = ready!.proof!;
+      expect(proof.gateLogs).toContainEqual(expect.objectContaining({ gateId: tsGate.gateId, exitCode: 0 }));
+      expect(await harness.mainSha()).toBe(baseline);
+
+      const empty = await service.runTriage({ repoSlug: 'fixtures/e8b-empty-triage', nowIso });
+      expect(empty.proposedMutations).toEqual([]);
+      const nonceA = randomUUID(), nonceB = randomUUID();
+      const common = { v: 1, protocol: 'mip_appr.v1', approvedBy: 'fixture-reviewer',
+        issuedAtMs: nowMs, expiresAtMs: nowMs + 60_000 } as const;
+      const triageReceipt = signHumanApprovalReceipt(approvalKey, {
+        ...common, receiptId: randomUUID(), action: 'triage_apply', targetId: empty.proposalId,
+        payloadSha256: empty.proposalSha256, nonce: nonceA,
+      });
+      const noncePath = (nonce: string) => join(rt.stateDirectory, 'nonces', sha256(nonce) + '.used');
+      expect(existsSync(noncePath(nonceA))).toBe(false);
+      const applied = await service.applyTriage({ proposalId: empty.proposalId, receipt: triageReceipt });
+      expect(applied).toMatchObject({ status: 'applied', remoteWritesExecuted: 0 });
+      expect(await readFile(noncePath(nonceA), 'utf8')).toBe('consumed\n');
+      expect(await harness.mainSha()).toBe(baseline);
+
+      const mergeReceipt = (overrides: Partial<Omit<HumanApprovalReceipt, 'signature'>> = {}, key = approvalKey) =>
+        signHumanApprovalReceipt(key, { ...common, receiptId: randomUUID(), nonce: randomUUID(),
+          action: 'merge_queue_execute', targetId: queueItemId, payloadSha256: proof.proofDigestSha256, ...overrides });
+      const invalid = [
+        [null, 'ERR_APPROVAL_REQUIRED'],
+        [mergeReceipt({}, randomBytes(32)), 'ERR_APPROVAL_INVALID'],
+        [mergeReceipt({ payloadSha256: sha256('wrong-proof-digest') }), 'ERR_APPROVAL_MISMATCH'],
+        [mergeReceipt({ issuedAtMs: nowMs - 60_000, expiresAtMs: nowMs - 1 }), 'ERR_APPROVAL_EXPIRED'],
+        [mergeReceipt({ nonce: nonceA }), 'ERR_APPROVAL_REPLAYED'],
+      ] as const;
+      for (const [receipt, code] of invalid) {
+        const attempt = service.approveAndMerge({ queueItemId, receipt });
+        await expect(attempt).rejects.toBeInstanceOf(ApprovalRequiredError);
+        await expect(attempt).rejects.toMatchObject({ code });
+        expect(await harness.mainSha()).toBe(baseline);
+      }
+      const merged = await service.approveAndMerge({ queueItemId, receipt: mergeReceipt({ nonce: nonceB }) });
+      expect(merged).toMatchObject({ status: 'merged', mergedMainSha: proof.rebasedHeadSha });
+      expect(merged.mergedMainSha).not.toBe(baseline);
+      expect(await harness.mainSha()).toBe(merged.mergedMainSha);
+      expect(existsSync(noncePath(nonceB))).toBe(true);
+    } finally {
+      await rt.dispose();
+      await harness.close();
     }
   });
 });

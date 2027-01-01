@@ -7,3 +7,4 @@ export * from './m3-executor';
 export * from './m4-merge-queue';
 export * from './pipeline-service';
 export * from './default-runtime';
+export * from './business-batch-adapter';

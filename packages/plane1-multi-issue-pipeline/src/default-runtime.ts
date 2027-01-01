@@ -9,6 +9,7 @@ import { DEFAULT_HARD_CAP_PERCENT, DEFAULT_VELOCITY_RED_PP, QuotaVelocityGuard,
 import { FileBackedSessionFenceStore, SessionFenceRegistry } from '../../plane1-runtime-guard/src/session-fence';
 import type { QuotaBucketReading } from '../../plane1-runtime-guard/src/types';
 import { FileBackedConsumedNonceStore, HumanApprovalVerifier } from './approval-receipt';
+import { createBusinessBatchTaskAdapter, type BusinessBatchTaskAdapter } from './business-batch-adapter';
 import type { ExecutionUnit } from './client-types';
 import { buildTopologicalWaves } from './m2-planner';
 import { ParallelPool, type ParallelPoolOptions, type UnitExecutorParallelPoolOptions } from './m3-executor/parallel-pool';
@@ -25,6 +26,7 @@ export type DefaultMipRuntimeOptions = Partial<Omit<ParallelPoolOptions, 'approv
     approvalKey?: string | Buffer; repositories?: Readonly<Record<string, LocalRepository>>; batchPortRangeBase?: number;
   };
 export interface DefaultMipRuntime {
+  readonly batchAdapter: BusinessBatchTaskAdapter;
   readonly service: PipelineService; readonly quotaGuard: ReadonlyQuotaGuardView; readonly supervisor: ProcessGroupSupervisor;
   readonly sessionFenceRegistry: SessionFenceRegistry; readonly verifier: HumanApprovalVerifier; readonly stateDirectory: string;
   getQuotaStatus(nowMs?: number): QuotaTrafficLightSnapshot; recordQuotaReadings(readings: readonly QuotaBucketReading[]): void;
@@ -97,25 +99,36 @@ export function createDefaultMipRuntime(options: DefaultMipRuntimeOptions = {}):
     });
     const unitPools = new Set<ParallelPool>();
     let disposed: Promise<void> | undefined;
+    const createUnitPool = (poolOpts: DefaultMipUnitPoolOptions) => {
+      const defined = Object.fromEntries(Object.entries(poolOpts).filter(([, v]) => v !== undefined)) as DefaultMipUnitPoolOptions;
+      const cap = defined.hardCapPercent !== undefined ? Math.min(assertQuotaLimit(defined.hardCapPercent, DEFAULT_HARD_CAP_PERCENT, 'hardCapPercent'), hardCapPercent) : hardCapPercent;
+      const vel = defined.velocityRedPp !== undefined ? Math.min(assertQuotaLimit(defined.velocityRedPp, DEFAULT_VELOCITY_RED_PP, 'velocityRedPp'), velocityRedPp) : velocityRedPp;
+      return new ParallelPool({
+        ...shared, ...defined, quotaGuard: rawGuard, supervisor, sessionFenceRegistry, approvalVerifier: verifier,
+        hardCapPercent: cap, velocityRedPp: vel, failClosedOnMissingTelemetry: failClosedOnMissingTelemetry || (defined.failClosedOnMissingTelemetry ?? false),
+        portRangeBase: defined.portRangeBase ?? options.batchPortRangeBase ?? 21_000,
+      });
+    };
+    const batchAdapter = createBusinessBatchTaskAdapter({ createUnitPool, sessionFenceRegistry, clock,
+      defaultMaxConcurrency: options.maxConcurrency, defaultWorkerTimeoutMs: options.workerTimeoutMs });
     return {
       service, quotaGuard, supervisor, sessionFenceRegistry, verifier, stateDirectory,
+      batchAdapter: { ...batchAdapter, async executeBatch(request) {
+        if (disposed) throw new Error('MIP runtime disposed');
+        return batchAdapter.executeBatch(request);
+      } },
       getQuotaStatus: (nowMs) => quotaGuard.getTrafficLightSnapshot(nowMs),
       recordQuotaReadings: (readings) => rawGuard.recordReadings(readings),
       validateConflictDomains: (units) => buildTopologicalWaves(units),
       createUnitPool: (poolOpts) => {
-        const defined = Object.fromEntries(Object.entries(poolOpts).filter(([, v]) => v !== undefined)) as DefaultMipUnitPoolOptions;
-        const cap = defined.hardCapPercent !== undefined ? Math.min(assertQuotaLimit(defined.hardCapPercent, DEFAULT_HARD_CAP_PERCENT, 'hardCapPercent'), hardCapPercent) : hardCapPercent;
-        const vel = defined.velocityRedPp !== undefined ? Math.min(assertQuotaLimit(defined.velocityRedPp, DEFAULT_VELOCITY_RED_PP, 'velocityRedPp'), velocityRedPp) : velocityRedPp;
-        const pool = new ParallelPool({
-          ...shared, ...defined, quotaGuard: rawGuard, supervisor, sessionFenceRegistry, approvalVerifier: verifier,
-          hardCapPercent: cap, velocityRedPp: vel, failClosedOnMissingTelemetry: failClosedOnMissingTelemetry || (defined.failClosedOnMissingTelemetry ?? false),
-          portRangeBase: defined.portRangeBase ?? options.batchPortRangeBase ?? 21_000,
-        });
+        // The adapter owns its short-lived pools. Retain only caller-managed pools until disposal.
+        const pool = createUnitPool(poolOpts);
         unitPools.add(pool); return pool;
       },
       dispose: () => (disposed ??= (async () => {
         const runs = await service.listRuns();
         await Promise.allSettled([
+          batchAdapter.abortAllBatches('runtime_disposed'),
           ...runs.filter((r) => r.status === 'running' || r.status === 'paused' || r.status === 'aborted').map((r) => service.abortRun({ runId: r.runId, reason: 'runtime_disposed' })),
           ...[...unitPools].map((pool) => pool.abortAllRuns('runtime_disposed')),
         ]);
