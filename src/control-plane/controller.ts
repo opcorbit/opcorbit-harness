@@ -2,17 +2,14 @@ import { randomBytes } from 'node:crypto';
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import {
-  MessageChannel,
-  Worker,
-  type MessagePort,
-} from 'node:worker_threads';
+import { Worker, type MessagePort } from 'node:worker_threads';
 import {
   CONTROL_REVOKE_PATH,
   ControlRevokeResponseSchema,
   type ControlRevokeRequest,
   type ControlRevokeResponse,
 } from '@contracts/index';
+import { createTransferableControlChannel } from './control-channel';
 import {
   CONTROL_AUTH_TOKEN_HEADER,
   CONTROL_HEALTH_PATH,
@@ -25,11 +22,13 @@ import {
 } from './control-worker';
 import {
   CONTROL_HEALTH_FAULTED,
+  CONTROL_HEALTH_OK,
   CONTROL_HEALTH_SHUTTING_DOWN,
   DEFAULT_MAX_HEARTBEAT_AGE_MS,
   DEFAULT_PARTITION_BUCKET_COUNT,
   assertNotRevokedSync,
   createControlEpochMemory,
+  readControlHealthSync,
   readGlobalEpochSync,
   readHeartbeatMsSync,
   readPartitionEpochSync,
@@ -114,7 +113,11 @@ export async function startControlPlane(
     randomBytes(32).toString('hex');
 
   const view = createControlEpochMemory(bucketCount, 1);
-  const controlChannel = new MessageChannel();
+  const { sender, receiver: controlPort } = createTransferableControlChannel(() => {
+    if (readControlHealthSync(view) === CONTROL_HEALTH_OK) {
+      setControlHealthSync(view, CONTROL_HEALTH_FAULTED);
+    }
+  });
   const workerEntryPath = resolveWorkerEntryPath();
 
   const initData: ControlWorkerInitData = {
@@ -129,7 +132,7 @@ export async function startControlPlane(
     lockTimeoutMs: options.lockTimeoutMs,
     statementTimeoutMs: options.statementTimeoutMs,
     heartbeatIntervalMs: options.heartbeatIntervalMs,
-    controlPort: controlChannel.port2,
+    controlSender: sender,
   };
 
   // Bootstrap worker inside its own V8 isolate & libuv event loop.
@@ -147,7 +150,7 @@ export async function startControlPlane(
   const worker = new Worker(bootstrapCode, {
     eval: true,
     workerData: initData,
-    transferList: [controlChannel.port2],
+    transferList: [sender.port],
   });
 
   const readyInfo = await new Promise<
@@ -183,13 +186,12 @@ export async function startControlPlane(
     worker.on('error', onError);
     worker.on('exit', onExit);
   }).catch(async (err: unknown) => {
-    controlChannel.port1.close();
+    controlPort.close();
     await worker.terminate();
     throw err;
   });
 
   const listeners = new Set<ControlFdListener>();
-  const controlPort = controlChannel.port1;
   controlPort.on('message', (signal: ControlRevocationSignal) => {
     for (const listener of listeners) {
       try {
@@ -291,8 +293,6 @@ export async function startControlPlane(
       if (stopPromise) return stopPromise;
       if (worker.threadId === -1) return Promise.resolve();
       setControlHealthSync(view, CONTROL_HEALTH_SHUTTING_DOWN);
-      closeHandle();
-
       stopPromise = new Promise<void>((resolve, reject) => {
         const terminate = () => {
           worker.terminate().then(() => resolve(), reject);
@@ -310,14 +310,16 @@ export async function startControlPlane(
           terminate();
         }
       });
+      // Draining an accepted signal can call stop() again from its listener.
+      closeHandle();
       return stopPromise;
     },
   };
 
   function closeHandle(): void {
     if (activeControlPlane === handle) activeControlPlane = null;
-    listeners.clear();
     controlPort.close();
+    listeners.clear();
   }
 
   const onWorkerFailure = () => {

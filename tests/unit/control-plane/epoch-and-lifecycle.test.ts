@@ -1,9 +1,10 @@
+import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { MessageChannel, markAsUncloneable, receiveMessageOnPort, type MessagePort } from 'node:worker_threads';
+import { markAsUncloneable, receiveMessageOnPort, type MessagePort } from 'node:worker_threads';
 import { Pool } from 'pg';
 import { describe, expect, it } from 'vitest';
 import {
@@ -11,6 +12,7 @@ import {
   CONTROL_HEALTH_OK,
   CONTROL_HEALTH_SHUTTING_DOWN,
   assertNotRevokedSync,
+  createControlChannel,
   createControlEpochMemory,
   fetchControlHealth,
   getActiveControlPlane,
@@ -79,13 +81,112 @@ describe('control-plane epoch memory', () => {
 });
 
 describe('control-plane worker lifecycle', () => {
+  it('drains accepted frames and rejects new revocations while the controller close event is pending', async () => {
+    const handle = await startControlPlane({ registerAsActive: false });
+    const delivered: string[] = [];
+    handle.registerControlFdListener(({ commandId }) => delivered.push(commandId));
+    let closed = false;
+    handle.controlPort.once('close', () => { closed = true; });
+    // Hold the controller's JS turn across the HTTP response. The worker
+    // must remain independent even when no message/close event can run.
+    const send = (commandId: string) => execFileSync(process.execPath, ['-e', `
+      const { url, token, body } = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
+      fetch(url, {
+        method: 'POST', headers: { 'x-opcorbit-control-token': token, 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+      }).then(res => process.stdout.write(String(res.status)));
+    `], {
+      timeout: 3_000, encoding: 'utf8',
+      input: JSON.stringify({
+        url: handle.endpointUrl, token: handle.controlAuthToken,
+        body: {
+          commandId, tenantId: 'tenant_epoch', opportunityId: 'opp_a', partitionKey: partition,
+          actorId: 'actor_epoch', reason: 'user_stop_or_plan_only', tightenOnly: true,
+          requestedAt: new Date(now).toISOString(),
+        },
+      }),
+    });
+    try {
+      expect(send('command_queued')).toBe('200');
+      expect(delivered).toEqual([]);
+      handle.controlPort.close();
+      expect(delivered).toEqual(['command_queued']);
+      expect(readControlHealthSync(handle.view)).toBe(CONTROL_HEALTH_FAULTED);
+      expect(send('command_dropped')).toBe('503');
+      expect(closed).toBe(false);
+      const epoch = handle.getPartitionEpoch(partition);
+      await once(handle.controlPort, 'close');
+      expect(send('command_dropped')).toBe('503');
+      expect(handle.getPartitionEpoch(partition)).toBe(epoch);
+      expect(delivered).toEqual(['command_queued']);
+    } finally {
+      await handle.stop();
+    }
+  });
+
+  it.each([
+    ['sender', 'native'], ['sender', 'void'], ['receiver', 'native'], ['receiver', 'void'],
+    ['receiver', 'during post'],
+  ])('rejects a same-turn %s close before the close event (%s) and retries once', async (side, mode) => {
+    const view = createControlEpochMemory();
+    const lost = createControlChannel();
+    const live = createControlChannel();
+    if (mode === 'void') {
+      forwardWithoutReturn(lost.sender.port);
+      forwardWithoutReturn(live.sender.port);
+    }
+    const config = {
+      sharedBuffer: view.buffer, bucketCount: view.bucketCount,
+      controlAuthToken: randomUUID(), controlSender: lost.sender,
+    };
+    const runtime = await startControlWorkerRuntime(config);
+    const send = () => sendControlRevokeRequest({ ...runtime, controlAuthToken: config.controlAuthToken }, {
+      commandId: 'command_close_window', tenantId: 'tenant_epoch', opportunityId: 'opp_a',
+      partitionKey: partition, actorId: 'actor_epoch', reason: 'user_stop_or_plan_only',
+      tightenOnly: true, requestedAt: new Date(now).toISOString(),
+    });
+    try {
+      if (mode === 'during post') {
+        const post = lost.sender.port.postMessage.bind(lost.sender.port);
+        lost.sender.port.postMessage = (value) => {
+          lost.receiver.close();
+          return post(value);
+        };
+      } else {
+        // Close in the body parser's turn, before its promise continuation
+        // publishes the epoch and before libuv can emit 'close'.
+        runtime.server.prependOnceListener('request', (req) => {
+          req.once('end', () => (side === 'sender' ? lost.sender.port : lost.receiver).close());
+        });
+      }
+      await expect(send()).rejects.toThrow('status=503');
+      expect(readExactPartitionBucketSync(view, partition)).toBe(1);
+      const globalEpoch = readGlobalEpochSync(view);
+      config.controlSender = live.sender;
+      await expect(send()).resolves.toMatchObject({ newControlEpoch: 1 });
+      expect(receiveMessageOnPort(live.receiver)?.message).toMatchObject({
+        commandId: 'command_close_window', frame: { frameType: 'control.revoke_now', controlEpoch: 1 },
+      });
+      await expect(send()).resolves.toMatchObject({ newControlEpoch: 1 });
+      expect(receiveMessageOnPort(live.receiver)).toBeUndefined();
+      expect(readGlobalEpochSync(view)).toBe(globalEpoch);
+    } finally {
+      await runtime.shutdown();
+      lost.sender.port.close();
+      lost.receiver.close();
+      live.sender.port.close();
+      live.receiver.close();
+    }
+  });
+
   it.each(['false', 'throw'])('recovers from postMessage failure (%s) with a live void-returning port', async (failure) => {
     const view = createControlEpochMemory();
-    const { port1, port2 } = new MessageChannel();
+    const { sender, receiver: port2 } = createControlChannel();
+    const port1 = sender.port;
     const hadRef = port1.hasRef();
     const controlAuthToken = randomUUID();
     const runtime = await startControlWorkerRuntime({
-      sharedBuffer: view.buffer, bucketCount: view.bucketCount, controlAuthToken, controlPort: port1,
+      sharedBuffer: view.buffer, bucketCount: view.bucketCount, controlAuthToken, controlSender: sender,
     });
     const send = () => sendControlRevokeRequest({ ...runtime, controlAuthToken }, {
       commandId: 'command_port_retry', tenantId: 'tenant_epoch', opportunityId: 'opp_a',
@@ -123,11 +224,11 @@ describe('control-plane worker lifecycle', () => {
 
   it('retries unfinished broadcast and commit cancellation without a second epoch bump', async () => {
     const view = createControlEpochMemory();
-    const disconnected = new MessageChannel();
-    const channel = new MessageChannel();
+    const disconnected = createControlChannel();
+    const channel = createControlChannel();
     const config = {
       sharedBuffer: view.buffer, bucketCount: view.bucketCount,
-      controlAuthToken: randomUUID(), controlPort: disconnected.port2,
+      controlAuthToken: randomUUID(), controlSender: disconnected.sender,
     };
     const runtime = await startControlWorkerRuntime(config);
     const request = {
@@ -138,20 +239,20 @@ describe('control-plane worker lifecycle', () => {
     const send = () => sendControlRevokeRequest({ ...runtime, controlAuthToken: config.controlAuthToken }, request);
     const signal = { commandId: request.commandId, frame: { frameType: 'control.revoke_now', controlEpoch: 1 } };
     try {
-      disconnected.port2.close();
+      disconnected.sender.port.close();
       await expect(send()).rejects.toThrow('status=503');
       expect(readExactPartitionBucketSync(view, partition)).toBe(1);
       const globalEpoch = readGlobalEpochSync(view);
 
       // A replacement may have already emitted close before it is installed.
-      const stale = new MessageChannel();
-      const closed = once(stale.port1, 'close');
-      stale.port2.close();
+      const stale = createControlChannel();
+      const closed = once(stale.sender.port, 'close');
+      stale.receiver.close();
       await closed;
-      config.controlPort = stale.port1;
+      config.controlSender = stale.sender;
       await expect(send()).rejects.toThrow('status=503');
 
-      config.controlPort = channel.port2;
+      config.controlSender = channel.sender;
       const unreachable = {
         commitId: 'unreachable', writerPid: 1, tenantId: request.tenantId, opportunityId: request.opportunityId,
         cancelPoolConfig: { host: join(tmpdir(), randomUUID()) },
@@ -160,22 +261,22 @@ describe('control-plane worker lifecycle', () => {
       // A real connection to a missing PG socket must fail closed on every attempt.
       for (let attempt = 0; attempt < 2; attempt++) {
         await expect(send()).rejects.toThrow('status=503');
-        expect(receiveMessageOnPort(channel.port1)?.message).toMatchObject(signal);
+        expect(receiveMessageOnPort(channel.receiver)?.message).toMatchObject(signal);
       }
       runtime.unregisterActivePgCommit('unreachable');
       await expect(send()).resolves.toMatchObject({ newControlEpoch: 1 });
-      expect(receiveMessageOnPort(channel.port1)?.message).toMatchObject(signal);
+      expect(receiveMessageOnPort(channel.receiver)?.message).toMatchObject(signal);
       // A completed command must not re-cancel work registered afterwards.
       runtime.registerActivePgCommit({ ...unreachable, commitId: 'later' });
       await expect(send()).resolves.toMatchObject({ newControlEpoch: 1 });
-      expect(receiveMessageOnPort(channel.port1)).toBeUndefined();
+      expect(receiveMessageOnPort(channel.receiver)).toBeUndefined();
       expect(readExactPartitionBucketSync(view, partition)).toBe(1);
       expect(readGlobalEpochSync(view)).toBe(globalEpoch);
     } finally {
       await runtime.shutdown();
-      disconnected.port1.close();
-      channel.port1.close();
-      channel.port2.close();
+      disconnected.receiver.close();
+      channel.receiver.close();
+      channel.sender.port.close();
     }
   });
 
@@ -264,11 +365,11 @@ describe('control-plane worker lifecycle', () => {
     const connectionString = process.env.DATABASE_URL_TEST ?? process.env.CONTROL_DATABASE_URL_TEST!;
     const db = new Pool({ connectionString });
     const view = createControlEpochMemory();
-    const lost = new MessageChannel();
-    const channel = new MessageChannel();
+    const lost = createControlChannel();
+    const channel = createControlChannel();
     const config = {
       sharedBuffer: view.buffer, bucketCount: view.bucketCount,
-      controlAuthToken: randomUUID(), controlPort: lost.port2,
+      controlAuthToken: randomUUID(), controlSender: lost.sender,
     };
     const runtime = await startControlWorkerRuntime(config);
     const writer = await db.connect();
@@ -300,14 +401,14 @@ describe('control-plane worker lifecycle', () => {
         partitionKey: partition, actorId: 'actor_epoch', reason: 'user_stop_or_plan_only',
         tightenOnly: true, requestedAt: new Date(now).toISOString(),
       });
-      lost.port2.close();
+      lost.sender.port.close();
       await expect(send()).rejects.toThrow('status=503');
       expect(readExactPartitionBucketSync(view, partition)).toBe(1);
       expect(await isBlocked()).toBe(true);
-      if (mode === 'void') forwardWithoutReturn(channel.port1);
-      config.controlPort = channel.port1;
+      if (mode === 'void') forwardWithoutReturn(channel.sender.port);
+      config.controlSender = channel.sender;
       await expect(send()).resolves.toMatchObject({ newControlEpoch: 1 });
-      expect(receiveMessageOnPort(channel.port2)?.message.frame).toMatchObject({
+      expect(receiveMessageOnPort(channel.receiver)?.message.frame).toMatchObject({
         frameType: 'control.revoke_now', controlEpoch: 1,
       });
       await expect.poll(isBlocked).toBe(false);
@@ -315,14 +416,14 @@ describe('control-plane worker lifecycle', () => {
       expect((await writer.query('SELECT * FROM fence_probe')).rows).toEqual([]);
       // The registration is still present. A second cancellation would fail.
       await expect(send()).resolves.toMatchObject({ ok: true, newControlEpoch: 1 });
-      expect(receiveMessageOnPort(channel.port2)).toBeUndefined();
+      expect(receiveMessageOnPort(channel.receiver)).toBeUndefined();
     } finally {
       blocker.release(true);
       writer.release(true);
       await runtime.shutdown();
-      lost.port1.close();
-      channel.port1.close();
-      channel.port2.close();
+      lost.receiver.close();
+      channel.sender.port.close();
+      channel.receiver.close();
       await db.end();
     }
   });
