@@ -25,6 +25,7 @@ pub const MAIN_WINDOW_ALLOWED_COMMANDS: &[&str] = &[
     "confirm_human_action",
     "open_native_auth_sheet",
     "desktop_runtime_hygiene",
+    "desktop_updater_action",
 ];
 pub const QUICK_CAPTURE_WINDOW_ALLOWED_COMMANDS: &[&str] = &[
     "submit_quick_draft",
@@ -41,6 +42,7 @@ pub const ALLOWED_COMMANDS: &[&str] = &[
     "confirm_human_action",
     "open_native_auth_sheet",
     "desktop_runtime_hygiene",
+    "desktop_updater_action",
     "submit_quick_draft",
     "hide_quick_capture",
 ];
@@ -1679,10 +1681,10 @@ mod tests {
 
     #[test]
     fn test_2d_window_command_matrix_and_cross_window_escalation_blocked() {
-        assert_eq!(MAIN_WINDOW_ALLOWED_COMMANDS.len(), 10);
+        assert_eq!(MAIN_WINDOW_ALLOWED_COMMANDS.len(), 11);
         assert_eq!(QUICK_CAPTURE_WINDOW_ALLOWED_COMMANDS.len(), 2);
 
-        // All 10 main commands allowed from main on trusted release & debug origins
+        // All 11 main commands allowed from main on trusted release & debug origins
         for cmd in MAIN_WINDOW_ALLOWED_COMMANDS {
             assert!(
                 validate_caller_context_for_command("main", "tauri://localhost/", cmd, false)
@@ -1807,10 +1809,10 @@ mod tests {
             ]
         );
         assert_eq!(report.allowed_windows, vec!["main", "quick-capture"]);
-        assert_eq!(report.allowed_commands.len(), 10);
+        assert_eq!(report.allowed_commands.len(), 11);
         assert_eq!(report.window_command_matrix.len(), 2);
         assert_eq!(report.window_command_matrix[0].window, "main");
-        assert_eq!(report.window_command_matrix[0].allowed_commands.len(), 10);
+        assert_eq!(report.window_command_matrix[0].allowed_commands.len(), 11);
         assert_eq!(report.window_command_matrix[1].window, "quick-capture");
         assert_eq!(report.window_command_matrix[1].allowed_commands.len(), 2);
 
@@ -2091,6 +2093,130 @@ mod tests {
         assert_eq!(
             qc_cap["permissions"],
             serde_json::json!(["core:window:allow-hide"])
+        );
+    }
+
+    #[test]
+    fn test_e_w4b_01_and_e_w4b_08_static_guards_for_verified_updater_and_zero_d0_relaxation() {
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let cargo_toml =
+            fs::read_to_string(manifest_dir.join("Cargo.toml")).expect("read Cargo.toml");
+        let lib_src = fs::read_to_string(manifest_dir.join("src/lib.rs")).expect("read lib.rs");
+        let updater_src = [
+            "src/updater/mod.rs",
+            "src/updater/manifest.rs",
+            "src/updater/macos_security.rs",
+            "src/updater/transport.rs",
+            "src/updater/archive.rs",
+            "src/updater/swap.rs",
+        ]
+        .iter()
+        .map(|rel| {
+            fs::read_to_string(manifest_dir.join(rel))
+                .unwrap_or_else(|e| panic!("read {}: {}", rel, e))
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+
+        // Zero forbidden Tauri plugins in Cargo.toml
+        for forbidden in [
+            "tauri-plugin-updater",
+            "tauri-plugin-shell",
+            "tauri-plugin-fs",
+        ] {
+            assert!(
+                !cargo_toml.contains(forbidden),
+                "Cargo.toml MUST NEVER introduce forbidden plugin {}",
+                forbidden
+            );
+        }
+
+        // Exact P1-04 19-feature objc2-foundation + objc2/exception lock
+        assert!(cargo_toml.contains("default-features = false"));
+        for required_feat in [
+            "\"NSDate\"",
+            "\"NSHTTPCookieStorage\"",
+            "\"NSURLCache\"",
+            "\"NSNotification\"",
+            "\"NSURLSession\"",
+            "\"NSOperation\"",
+            "\"NSProcessInfo\"",
+        ] {
+            assert!(
+                cargo_toml.contains(required_feat),
+                "Cargo.toml must explicitly enable {}",
+                required_feat
+            );
+        }
+        assert!(cargo_toml.contains("features = [\"exception\"]"));
+
+        // desktop_updater_action MUST be async fn (G-S2-16 / P2-02)
+        assert!(lib_src.contains("async fn desktop_updater_action("));
+        assert!(!lib_src.contains("\nfn desktop_updater_action("));
+
+        // All 6 files under src/updater/ are production modules (tests live separately in src/updater/tests/mod.rs)
+        let prod_code_no_comments: String = updater_src
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        // E-W4B-01: Zero bypass stubs, zero embedded private keys, zero TLS challenge relaxation, zero /bin/sh
+        for forbidden_prod in [
+            "skip_verify",
+            "BEGIN PRIVATE KEY",
+            "BEGIN EC PRIVATE KEY",
+            "didReceiveChallenge",
+            "/bin/sh",
+        ] {
+            assert!(
+                !prod_code_no_comments.contains(forbidden_prod),
+                "updater.rs production code must NEVER contain '{}'",
+                forbidden_prod
+            );
+        }
+
+        // Required P1-04 / R2-P1-01 / R2-S2-01 security primitives present in production code
+        for required_prod in [
+            "option_env!(\"OPCORBIT_UPDATER_PUBKEY_HEX\")",
+            "option_env!(\"OPCORBIT_UPDATER_MANIFEST_URL\")",
+            "ephemeralSessionConfiguration",
+            "setURLCache(None)",
+            "setHTTPCookieStorage(None)",
+            "setTimeoutIntervalForRequest(30.0)",
+            "setTimeoutIntervalForResource(300.0)",
+            "K_SEC_CS_SIGNING_INFORMATION",
+            "K_SEC_CS_STRICT_VALIDATE",
+            "K_SEC_CS_CHECK_ALL_ARCHITECTURES",
+            "K_SEC_CS_CHECK_NESTED_CODE",
+            "inflateInit2_",
+            "kSecKeyAlgorithmECDSASignatureMessageX962SHA256",
+        ] {
+            assert!(
+                prod_code_no_comments.contains(required_prod),
+                "updater.rs production code missing required security primitive '{}'",
+                required_prod
+            );
+        }
+
+        // Cross-window isolation check for desktop_updater_action
+        assert!(validate_caller_context_for_command(
+            "main",
+            "tauri://localhost/",
+            "desktop_updater_action",
+            false
+        )
+        .is_ok());
+        assert_eq!(
+            validate_caller_context_for_command(
+                "quick-capture",
+                "tauri://localhost/",
+                "desktop_updater_action",
+                false
+            )
+            .unwrap_err()
+            .code,
+            "UNAUTHORIZED_WINDOW_COMMAND"
         );
     }
 }

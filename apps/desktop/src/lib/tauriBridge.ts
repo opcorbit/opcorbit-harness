@@ -269,6 +269,44 @@ export interface RuntimeHygieneSnapshot {
   refreshed_session_view: SanitizedSessionView | null;
 }
 
+export type UpdaterAction =
+  | { action: 'get_status' }
+  | { action: 'check' }
+  | { action: 'confirm_install_and_relaunch'; pending_token: string };
+
+export type UpdaterStateKind =
+  | 'not_configured'
+  | 'idle'
+  | 'up_to_date'
+  | 'update_available'
+  | 'installing'
+  | 'relaunching';
+
+export interface PendingUpdateSummary {
+  channel: string;
+  version: string;
+  pub_date: string;
+  min_os_version: string;
+  arch: string;
+  artifact_sha256_prefix: string;
+  artifact_sha256: string;
+  artifact_size_bytes: number;
+  release_notes: string;
+  pending_token: string;
+}
+
+export interface UpdaterStatusSnapshot {
+  configured: boolean;
+  state: UpdaterStateKind;
+  current_version: string;
+  update_available: boolean;
+  reason_code: string | null;
+  message: string;
+  pending_update: PendingUpdateSummary | null;
+  checked_at_ms: number | null;
+  cleaned_stale_staging_dirs: number;
+}
+
 export const CONVERGED_DESKTOP_CSP =
   "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' blob:; font-src 'self'; connect-src 'self' http://127.0.0.1:* http://localhost:*; object-src 'none'; media-src 'none'; frame-src 'none'; child-src 'none'; worker-src 'none'; manifest-src 'self'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'" as const;
 
@@ -332,7 +370,7 @@ export function validateBackendUrl(
   }
 }
 
-export async function computeSha256HexBytes(bytes: Uint8Array): Promise<string> {
+async function computeSha256HexBytes(bytes: Uint8Array): Promise<string> {
   const copy = new Uint8Array(bytes.byteLength);
   copy.set(bytes);
   const hashBuffer = await globalThis.crypto.subtle.digest('SHA-256', copy.buffer);
@@ -416,6 +454,52 @@ const KNOWN_SECURITY_ERROR_MESSAGES: Record<string, string> = {
   CACHE_ROOT_INVALID: 'CACHE_ROOT_INVALID',
   HYGIENE_UNAVAILABLE: 'HYGIENE_UNAVAILABLE',
   HYGIENE_TASK_JOIN_ERROR: 'HYGIENE_TASK_JOIN_ERROR',
+  UPDATER_NOT_CONFIGURED: '未配置发布公钥（Fail-Closed 默认关闭）',
+  UPDATER_PUBKEY_INVALID: 'UPDATER_PUBKEY_INVALID',
+  UPDATER_ENTROPY_FAILED: 'UPDATER_ENTROPY_FAILED',
+  UPDATER_LOCK_POISONED: 'UPDATER_LOCK_POISONED',
+  UPDATER_PLATFORM_UNSUPPORTED: 'UPDATER_PLATFORM_UNSUPPORTED',
+  UPDATER_TASK_JOIN_ERROR: 'UPDATER_TASK_JOIN_ERROR',
+  UPDATER_REQUIRES_APP_BUNDLE: 'UPDATER_REQUIRES_APP_BUNDLE',
+  UPDATER_APP_TRANSLOCATED: 'UPDATER_APP_TRANSLOCATED',
+  UPDATER_INSTALL_DIR_NOT_WRITABLE: 'UPDATER_INSTALL_DIR_NOT_WRITABLE',
+  UPDATER_STAGING_CREATE_FAILED: 'UPDATER_STAGING_CREATE_FAILED',
+  UPDATE_URL_NOT_ALLOWLISTED: 'UPDATE_URL_NOT_ALLOWLISTED',
+  UPDATE_REDIRECT_REJECTED: 'UPDATE_REDIRECT_REJECTED',
+  UPDATE_MANIFEST_INVALID: 'UPDATE_MANIFEST_INVALID',
+  UPDATE_MANIFEST_TOO_LARGE: 'UPDATE_MANIFEST_TOO_LARGE',
+  UPDATE_ARCH_MISMATCH: 'UPDATE_ARCH_MISMATCH',
+  UPDATE_SIGNATURE_INVALID: 'UPDATE_SIGNATURE_INVALID',
+  UPDATE_CURRENT_VERSION_INVALID: 'UPDATE_CURRENT_VERSION_INVALID',
+  UPDATE_DOWNGRADE_REJECTED: 'UPDATE_DOWNGRADE_REJECTED',
+  UPDATE_OS_VERSION_UNSUPPORTED: 'UPDATE_OS_VERSION_UNSUPPORTED',
+  UPDATE_HTTP_STATUS_INVALID: 'UPDATE_HTTP_STATUS_INVALID',
+  UPDATE_NETWORK_ERROR: 'UPDATE_NETWORK_ERROR',
+  UPDATE_NETWORK_TIMEOUT: 'UPDATE_NETWORK_TIMEOUT',
+  UPDATE_IO_ERROR: 'UPDATE_IO_ERROR',
+  UPDATE_ARTIFACT_TOO_LARGE: 'UPDATE_ARTIFACT_TOO_LARGE',
+  UPDATE_SHA256_MISMATCH: 'UPDATE_SHA256_MISMATCH',
+  UPDATE_ARCHIVE_SYMLINK_ESCAPE: 'UPDATE_ARCHIVE_SYMLINK_ESCAPE',
+  UPDATE_ARCHIVE_TOO_LARGE: 'UPDATE_ARCHIVE_TOO_LARGE',
+  UPDATE_ARCHIVE_SIZE_MISMATCH: 'UPDATE_ARCHIVE_SIZE_MISMATCH',
+  UPDATE_ARCHIVE_UNSUPPORTED_METHOD: 'UPDATE_ARCHIVE_UNSUPPORTED_METHOD',
+  UPDATE_ARCHIVE_BOMB_OR_INVALID: 'UPDATE_ARCHIVE_BOMB_OR_INVALID',
+  UPDATE_ARCHIVE_HARDLINK_REJECTED: 'UPDATE_ARCHIVE_HARDLINK_REJECTED',
+  UPDATE_EXTRACT_FAILED: 'UPDATE_EXTRACT_FAILED',
+  UPDATE_INFO_PLIST_INVALID: 'UPDATE_INFO_PLIST_INVALID',
+  UPDATE_CODESIGN_ANCHOR_UNAVAILABLE: 'UPDATE_CODESIGN_ANCHOR_UNAVAILABLE',
+  UPDATE_CODESIGN_DOWNGRADE_REJECTED: 'UPDATE_CODESIGN_DOWNGRADE_REJECTED',
+  UPDATE_CODESIGN_INVALID: 'UPDATE_CODESIGN_INVALID',
+  UPDATE_TOKEN_INVALID: 'UPDATE_TOKEN_INVALID',
+  UPDATE_ALREADY_IN_PROGRESS: 'UPDATE_ALREADY_IN_PROGRESS',
+  UPDATE_USER_CANCELLED: 'UPDATE_USER_CANCELLED',
+  UPDATE_OS_CONFIRM_FAILED: 'UPDATE_OS_CONFIRM_FAILED',
+  UPDATE_OS_CONFIRM_UNSUPPORTED: 'UPDATE_OS_CONFIRM_UNSUPPORTED',
+  UPDATE_SWAP_FAILED: 'UPDATE_SWAP_FAILED',
+  UPDATE_RELAUNCH_SPAWN_FAILED: 'UPDATE_RELAUNCH_SPAWN_FAILED',
+  UPDATE_RELAUNCH_NONZERO_EXIT: 'UPDATE_RELAUNCH_NONZERO_EXIT',
+  INVALID_UPDATER_SNAPSHOT: 'INVALID_UPDATER_SNAPSHOT',
+  PATH_LEAK_BLOCKED: 'PATH_LEAK_BLOCKED',
   REQUEST_ABORTED: 'REQUEST_ABORTED',
   IO_ERROR: 'IO_ERROR',
 };
@@ -1906,6 +1990,159 @@ export async function desktopRuntimeHygiene(
     code: 'HYGIENE_UNAVAILABLE',
     message: '运行时体检、缓存清理与唤醒控制仅在 Tauri 桌面宿主中可用。',
   } satisfies SecurityCommandError;
+}
+
+const ALLOWED_UPDATER_STATES = new Set<UpdaterStateKind>([
+  'not_configured',
+  'idle',
+  'up_to_date',
+  'update_available',
+  'installing',
+  'relaunching',
+]);
+
+const RAW_LOCAL_PATH_PATTERN = /(?:\/Users\/|\/Applications\/|\/private\/var\/|[A-Za-z]:\\Users\\)/;
+
+function assertNoLeakedSecretsOrPaths(
+  record: Record<string, unknown>,
+  textFields: string[],
+): void {
+  for (const forbidden of FORBIDDEN_SESSION_VIEW_SECRET_KEYS) {
+    if (forbidden in record && record[forbidden] !== undefined) {
+      throw {
+        code: 'CREDENTIAL_LEAK_BLOCKED',
+        message: 'CREDENTIAL_LEAK_BLOCKED',
+      } satisfies SecurityCommandError;
+    }
+  }
+  for (const text of textFields) {
+    if (RAW_LOCAL_PATH_PATTERN.test(text)) {
+      throw {
+        code: 'PATH_LEAK_BLOCKED',
+        message: 'PATH_LEAK_BLOCKED',
+      } satisfies SecurityCommandError;
+    }
+  }
+}
+
+function validateUpdaterStatusSnapshot(raw: unknown): UpdaterStatusSnapshot {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw {
+      code: 'INVALID_UPDATER_SNAPSHOT',
+      message: 'INVALID_UPDATER_SNAPSHOT',
+    } satisfies SecurityCommandError;
+  }
+  const rec = raw as Record<string, unknown>;
+  const state = rec.state as UpdaterStateKind;
+  if (!ALLOWED_UPDATER_STATES.has(state)) {
+    throw {
+      code: 'INVALID_UPDATER_SNAPSHOT',
+      message: 'INVALID_UPDATER_SNAPSHOT',
+    } satisfies SecurityCommandError;
+  }
+
+  const currentVersion = typeof rec.current_version === 'string' ? rec.current_version.trim() : '';
+  const message = typeof rec.message === 'string' ? rec.message : '';
+  const reasonCode = typeof rec.reason_code === 'string' ? rec.reason_code : null;
+  if (!currentVersion) {
+    throw {
+      code: 'INVALID_UPDATER_SNAPSHOT',
+      message: 'INVALID_UPDATER_SNAPSHOT',
+    } satisfies SecurityCommandError;
+  }
+
+  let pendingUpdate: PendingUpdateSummary | null = null;
+  if (rec.pending_update != null) {
+    if (typeof rec.pending_update !== 'object' || Array.isArray(rec.pending_update)) {
+      throw {
+        code: 'INVALID_UPDATER_SNAPSHOT',
+        message: 'INVALID_UPDATER_SNAPSHOT',
+      } satisfies SecurityCommandError;
+    }
+    const p = rec.pending_update as Record<string, unknown>;
+    assertNoLeakedSecretsOrPaths(p, [
+      typeof p.release_notes === 'string' ? p.release_notes : '',
+    ]);
+    if (
+      typeof p.version !== 'string' ||
+      typeof p.channel !== 'string' ||
+      typeof p.pub_date !== 'string' ||
+      typeof p.min_os_version !== 'string' ||
+      typeof p.arch !== 'string' ||
+      typeof p.artifact_sha256_prefix !== 'string' ||
+      typeof p.artifact_sha256 !== 'string' ||
+      typeof p.artifact_size_bytes !== 'number' ||
+      typeof p.pending_token !== 'string'
+    ) {
+      throw {
+        code: 'INVALID_UPDATER_SNAPSHOT',
+        message: 'INVALID_UPDATER_SNAPSHOT',
+      } satisfies SecurityCommandError;
+    }
+    pendingUpdate = {
+      channel: p.channel,
+      version: p.version,
+      pub_date: p.pub_date,
+      min_os_version: p.min_os_version,
+      arch: p.arch,
+      artifact_sha256_prefix: p.artifact_sha256_prefix,
+      artifact_sha256: p.artifact_sha256,
+      artifact_size_bytes: p.artifact_size_bytes,
+      release_notes: typeof p.release_notes === 'string' ? p.release_notes : '',
+      pending_token: p.pending_token,
+    };
+  }
+
+  assertNoLeakedSecretsOrPaths(rec, [message, reasonCode ?? '']);
+
+  return {
+    configured: rec.configured === true,
+    state,
+    current_version: currentVersion,
+    update_available: rec.update_available === true,
+    reason_code: reasonCode,
+    message,
+    pending_update: pendingUpdate,
+    checked_at_ms: typeof rec.checked_at_ms === 'number' ? rec.checked_at_ms : null,
+    cleaned_stale_staging_dirs:
+      typeof rec.cleaned_stale_staging_dirs === 'number'
+        ? rec.cleaned_stale_staging_dirs
+        : 0,
+  };
+}
+
+/**
+ * W4 PR-b: Verified auto-updater IPC (`main` window only · 11+2 matrix).
+ * - Fail-Closed default-off (`UPDATER_NOT_CONFIGURED`) until compile-time release pubkey is provisioned.
+ * - `confirm_install_and_relaunch` requires an explicit human-clicked `pending_token` and triggers
+ *   native macOS OS confirmation before downloading or swapping the `.app` bundle.
+ */
+export async function desktopUpdaterAction(
+  action: UpdaterAction = { action: 'get_status' },
+): Promise<UpdaterStatusSnapshot> {
+  if (isTauriRuntime()) {
+    const raw = await invoke<unknown>('desktop_updater_action', {
+      request: action,
+    });
+    return validateUpdaterStatusSnapshot(raw);
+  }
+  if (action.action === 'confirm_install_and_relaunch') {
+    throw {
+      code: 'UPDATER_NOT_CONFIGURED',
+      message: '未配置发布公钥（Fail-Closed 默认关闭）',
+    } satisfies SecurityCommandError;
+  }
+  return {
+    configured: false,
+    state: 'not_configured',
+    current_version: '0.1.0',
+    update_available: false,
+    reason_code: 'UPDATER_NOT_CONFIGURED',
+    message: '未配置发布公钥（Fail-Closed 默认关闭）',
+    pending_update: null,
+    checked_at_ms: null,
+    cleaned_stale_staging_dirs: 0,
+  };
 }
 
 function validateNativeConfirmReceipt(

@@ -2005,15 +2005,20 @@ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 name = "opcorbit-desktop"
 version = "0.1.0"
 dependencies = [
+ "block2",
  "getrandom 0.3.4",
  "hex",
  "libc",
+ "objc2",
+ "objc2-foundation",
+ "semver",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "tauri",
  "tauri-build",
  "tempfile",
+ "url",
 ]
 
 [[package]]

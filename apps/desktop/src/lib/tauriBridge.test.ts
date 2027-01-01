@@ -12,6 +12,7 @@ import {
   computeSha256Hex,
   createDesktopIpcFetchImpl,
   desktopRuntimeHygiene,
+  desktopUpdaterAction,
   dropPreviewArtifactBindingForTest,
   reopenAndVerifyArtifact,
   saveVerifiedArtifact,
@@ -1190,6 +1191,77 @@ describe('OpcOrbit Desktop F04/F05 bridge & governance guards', () => {
       };
       await expect(desktopRuntimeHygiene({ action: 'inspect' })).rejects.toMatchObject({
         code: 'CREDENTIAL_LEAK_BLOCKED',
+      });
+    } finally {
+      if (previousWindow === undefined) {
+        delete (globalThis as Record<string, unknown>).window;
+      } else {
+        (globalThis as Record<string, unknown>).window = previousWindow;
+      }
+    }
+  });
+
+  it('W4 PR-b (E-W4B-01 + E-W4B-08): desktopUpdaterAction enforces Fail-Closed default-off and blocks leaked secrets or local paths', async () => {
+    const previousWindow = (globalThis as Record<string, unknown>).window;
+    try {
+      // 1. Browser preview fallback (no Tauri runtime) fails closed cleanly
+      delete (globalThis as Record<string, unknown>).window;
+      const previewStatus = await desktopUpdaterAction({ action: 'get_status' });
+      expect(previewStatus.configured).toBe(false);
+      expect(previewStatus.update_available).toBe(false);
+      expect(previewStatus.reason_code).toBe('UPDATER_NOT_CONFIGURED');
+      await expect(
+        desktopUpdaterAction({
+          action: 'confirm_install_and_relaunch',
+          pending_token: 'upd_tok_preview',
+        }),
+      ).rejects.toMatchObject({ code: 'UPDATER_NOT_CONFIGURED' });
+
+      // 2. Tauri runtime: valid sanitized snapshot passes; leaked secret key or local path throws!
+      let payload: Record<string, unknown> = {
+        configured: false,
+        state: 'not_configured',
+        current_version: '0.1.0',
+        update_available: false,
+        reason_code: 'UPDATER_NOT_CONFIGURED',
+        message: '未配置发布公钥（Fail-Closed 默认关闭）',
+        pending_update: null,
+        checked_at_ms: null,
+        cleaned_stale_staging_dirs: 0,
+      };
+      (globalThis as Record<string, unknown>).window = {
+        __TAURI_INTERNALS__: {
+          invoke: async (cmd: string) => {
+            expect(cmd).toBe('desktop_updater_action');
+            return payload;
+          },
+        },
+      };
+
+      const okSnap = await desktopUpdaterAction({ action: 'check' });
+      expect(okSnap.reason_code).toBe('UPDATER_NOT_CONFIGURED');
+
+      payload = {
+        ...payload,
+        session_token: 'leaked_secret_value',
+      };
+      await expect(desktopUpdaterAction({ action: 'get_status' })).rejects.toMatchObject({
+        code: 'CREDENTIAL_LEAK_BLOCKED',
+      });
+
+      payload = {
+        configured: false,
+        state: 'not_configured',
+        current_version: '0.1.0',
+        update_available: false,
+        reason_code: 'UPDATER_NOT_CONFIGURED',
+        message: 'failed at /Users/local/Applications/OpcOrbit Desktop.app',
+        pending_update: null,
+        checked_at_ms: null,
+        cleaned_stale_staging_dirs: 0,
+      };
+      await expect(desktopUpdaterAction({ action: 'get_status' })).rejects.toMatchObject({
+        code: 'PATH_LEAK_BLOCKED',
       });
     } finally {
       if (previousWindow === undefined) {
