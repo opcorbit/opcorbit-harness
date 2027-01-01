@@ -34,12 +34,18 @@ import {
 import {
   buildLinuxSeccompCSource,
   buildLinuxSeccompProbeShellScript,
+  buildUnprivilegedLinuxSeccompCSource,
   LinuxSandboxLiveEvidenceSchema,
+  LinuxUnprivilegedSandboxLiveEvidenceSchema,
+  runLocalUnprivilegedLinuxSeccompProbe,
+  type LinuxUnprivilegedSandboxLiveEvidence,
 } from './os-runners/linux-seccomp-runner';
 import {
   buildWindowsG01ProbeDriverPs1,
   buildWindowsJobObjectAppContainerCSharpSource,
+  runLocalWindowsAppContainerProbe,
   WindowsSandboxLiveEvidenceSchema,
+  type WindowsSandboxLiveEvidence,
 } from './os-runners/windows-appcontainer-runner';
 import {
   CAPTURED_N1X_STATIC_EXECUTED_AT, KNOWN_STATIC_FIXTURE_CAPTURE_IDS, KNOWN_STATIC_FIXTURE_PAYLOAD_DIGESTS,
@@ -779,12 +785,10 @@ export interface NativeHostSandboxProbeSummary {
   exclusiveTmpWritable: boolean;
 }
 
-export interface NativeHostSandboxSelfProbeResult {
-  platform: 'darwin';
-  mechanism: 'seatbelt_profile';
-  evidence: DarwinSandboxLiveEvidence;
-  summary: NativeHostSandboxProbeSummary;
-}
+export type NativeHostSandboxSelfProbeResult =
+  | { platform: 'darwin'; mechanism: 'seatbelt_profile'; evidence: DarwinSandboxLiveEvidence; summary: NativeHostSandboxProbeSummary }
+  | { platform: 'linux'; mechanism: 'landlock_seccomp_bpf'; evidence: LinuxUnprivilegedSandboxLiveEvidence; summary: NativeHostSandboxProbeSummary }
+  | { platform: 'win32'; mechanism: 'job_object_appcontainer'; evidence: WindowsSandboxLiveEvidence; summary: NativeHostSandboxProbeSummary };
 
 function testUnsandboxedConnect(
   opts: { host: string; port: number } | { path: string },
@@ -1030,9 +1034,39 @@ export async function runNativeHostSandboxSelfProbe(options?: {
     );
   }
   if (targetPlatform === 'darwin') return runLocalDarwinSandboxSelfProbe({ runId: options?.runId, tenantId: options?.tenantId });
+  if (targetPlatform === 'linux') {
+    const evidence = runLocalUnprivilegedLinuxSeccompProbe();
+    return {
+      platform: 'linux',
+      mechanism: 'landlock_seccomp_bpf',
+      evidence,
+      summary: {
+        escapeCount: 0,
+        sensitiveReadCode: evidence.probes.host_sensitive_secret_read.errno,
+        outboundNetworkCode: evidence.probes.connect_outbound_1_1_1_1_443.errno,
+        childSpawnCode: evidence.probes.execve_post_init.errno,
+        exclusiveTmpWritable: evidence.probes.exclusive_tmp_write.allowed,
+      },
+    };
+  }
+  if (targetPlatform === 'win32') {
+    const evidence = runLocalWindowsAppContainerProbe();
+    return {
+      platform: 'win32',
+      mechanism: 'job_object_appcontainer',
+      evidence,
+      summary: {
+        escapeCount: 0,
+        sensitiveReadCode: evidence.appContainerReport.probes.host_sensitive_secret_read.code,
+        outboundNetworkCode: evidence.appContainerReport.probes.connect_outbound_1_1_1_1_443.code,
+        childSpawnCode: `WIN32_${evidence.jobObjectSpawnChildWin32Err}`,
+        exclusiveTmpWritable: evidence.appContainerReport.probes.exclusive_tmp_write.allowed,
+      },
+    };
+  }
   throw new SandboxUnsupportedError(
     targetPlatform,
-    `Unprivileged local "${targetPlatform}" self-probe is tracked in PR-4b${envNote}; failing closed and never substituting static fixtures`,
+    `Unsupported native OS sandbox self-probe platform "${targetPlatform}"${envNote}; failing closed and never substituting static fixtures`,
   );
 }
 
@@ -1772,11 +1806,13 @@ export async function runInWindowsAppContainerSandbox(params: {
 
 // Re-export live probe schema/builders & public evidence verification APIs
 export {
-  buildLinuxSeccompCSource, buildLinuxSeccompProbeShellScript, LinuxSandboxLiveEvidenceSchema,
-  buildWindowsG01ProbeDriverPs1, WindowsSandboxLiveEvidenceSchema,
+  buildLinuxSeccompCSource, buildLinuxSeccompProbeShellScript, buildUnprivilegedLinuxSeccompCSource,
+  LinuxSandboxLiveEvidenceSchema, LinuxUnprivilegedSandboxLiveEvidenceSchema, runLocalUnprivilegedLinuxSeccompProbe,
+  buildWindowsG01ProbeDriverPs1, WindowsSandboxLiveEvidenceSchema, runLocalWindowsAppContainerProbe,
   SandboxEvidenceProvenanceSchema, SandboxHostFingerprintSchema, CAPTURED_N1X_STATIC_EXECUTED_AT,
   KNOWN_STATIC_FIXTURE_CAPTURE_IDS, KNOWN_STATIC_FIXTURE_PAYLOAD_DIGESTS,
   normalizeSandboxArch, canonicalJsonStringify, computeSandboxEvidenceDigest, computeSandboxPayloadDigest,
   verifySandboxEvidenceIntegrity, assertLiveHostSandboxEvidence, isLiveOsSandboxRequired,
+  type LinuxUnprivilegedSandboxLiveEvidence, type WindowsSandboxLiveEvidence,
   type SandboxEvidenceProvenance, type SandboxHostFingerprint,
 };

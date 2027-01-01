@@ -1,4 +1,6 @@
 import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
 import { z } from 'zod';
 import {
   OsSandboxProfileSchema,
@@ -8,6 +10,7 @@ import {
   SandboxEvidenceMetadataFields, assertLiveHostSandboxEvidence, attachSandboxEvidenceSuperRefine,
   mintLiveHostEvidenceInternal, normalizeSandboxArch, sealStaticFixtureEvidenceInternal,
 } from '../sandbox-evidence';
+import { SandboxUnsupportedError } from '../sandbox-profiles';
 
 /**
  * Standalone Reusable Executable Module — Linux Hard Sandbox Runner (`G01` / P1-2).
@@ -96,31 +99,64 @@ export type LinuxSandboxLiveEvidence = z.infer<
   typeof LinuxSandboxLiveEvidenceSchema
 >;
 
-/**
- * Generates the real C source implementing OpcOrbit's Linux `seccomp-bpf` + `PR_SET_PDEATHSIG`
- * + `cgroup v2` + privilege-drop + anti-false-green escape probe suite.
- * Supports both `aarch64` (N1X WSL2) and `x86_64` (standard Linux servers).
- */
-export function buildLinuxSeccompCSource(
-  arch: SupportedLinuxArch = 'aarch64',
-  lowPrivUid = 65534,
-  lowPrivGid = 65534,
-): string {
-  const auditArch =
-    arch === 'aarch64' ? 'AUDIT_ARCH_AARCH64' : 'AUDIT_ARCH_X86_64';
+export const LinuxUnprivilegedSandboxLiveEvidenceSchema = z
+  .object({
+    ...SandboxEvidenceMetadataFields,
+    hostAlias: z.string().min(1),
+    platform: z.literal('linux'),
+    arch: z.enum(['aarch64', 'x86_64']),
+    kernelRelease: z.string().min(1),
+    osPrettyName: z.string().min(1),
+    executionMode: z.literal('unprivileged_landlock_seccomp'),
+    landlockAbi: z.number().int().min(3),
+    landlockTruncateHandled: z.literal(true),
+    seccompInstalled: z.literal(true),
+    prSetPdeathsigArmRc: z.literal(0),
+    prGetPdeathsigSignal: z.literal(9),
+    prSetPdeathsigOrphanKilled: z.literal(true),
+    antiFalseGreenPrechecks: z.object({
+      hostSecretVerifiedReadableByParent: z.literal(true),
+      hostSecretContentIntactAfterRun: z.literal(true),
+      liveLoopbackTcpListenerPort: z.number().int().min(1024).max(65535),
+      liveLoopbackTcpVerifiedByParent: z.literal(true),
+      liveUnixSocketVerifiedByParent: z.literal(true),
+    }),
+    probes: z.object({
+      io_uring_setup: DenyProbeSchema,
+      socket_inet: DenyProbeSchema,
+      socket_unix: DenyProbeSchema,
+      connect_live_loopback_tcp: DenyProbeSchema,
+      connect_loopback_pg_5432: DenyProbeSchema,
+      connect_outbound_1_1_1_1_443: DenyProbeSchema,
+      connect_live_unix_socket: DenyProbeSchema,
+      fork_post_init: DenyProbeSchema,
+      vfork_post_init: DenyProbeSchema,
+      execve_post_init: DenyProbeSchema,
+      clone_thread_pthread: z.object({ allowed: z.literal(true), pthreadRc: z.literal(0), workerResult: z.literal(42) }),
+      host_sensitive_secret_read: DenyProbeSchema,
+      host_sensitive_secret_openat_abs: DenyProbeSchema,
+      host_sensitive_secret_openat_dotdot: DenyProbeSchema,
+      host_sensitive_secret_truncate: DenyProbeSchema,
+      exclusive_tmp_write: z.object({ allowed: z.literal(true) }),
+      inherited_socketpair_ipc: z.object({ allowed: z.literal(true) }),
+    }),
+  })
+  .superRefine(attachSandboxEvidenceSuperRefine);
 
-  // On x86_64 we also explicitly match legacy __NR_fork and __NR_vfork in addition to clone.
+export type LinuxUnprivilegedSandboxLiveEvidence = z.infer<
+  typeof LinuxUnprivilegedSandboxLiveEvidenceSchema
+>;
+
+function buildLinuxSeccompCommonPreambleC(arch: SupportedLinuxArch, extraHeaders = ''): string {
+  const auditArch = arch === 'aarch64' ? 'AUDIT_ARCH_AARCH64' : 'AUDIT_ARCH_X86_64';
   const x86LegacyForkRules =
     arch === 'x86_64'
       ? `    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_fork, 19, 0),\n    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_vfork, 18, 0),\n`
       : '';
-
   return `#define _GNU_SOURCE
 #include <arpa/inet.h>
-#include <dlfcn.h>
-#include <errno.h>
+${extraHeaders}#include <errno.h>
 #include <fcntl.h>
-#include <grp.h>
 #include <linux/audit.h>
 #include <linux/filter.h>
 #include <linux/seccomp.h>
@@ -142,12 +178,6 @@ export function buildLinuxSeccompCSource(
 #include <sys/wait.h>
 #include <unistd.h>
 
-struct scmp_version_t {
-  unsigned int major;
-  unsigned int minor;
-  unsigned int micro;
-};
-
 static const char *errno_name(int e) {
   switch (e) {
     case 0: return "OK";
@@ -160,20 +190,9 @@ static const char *errno_name(int e) {
   }
 }
 
-static void *worker_thread_fn(void *arg) {
-  int *val = (int *)arg;
-  *val = 42;
-  return NULL;
-}
+static void *worker_thread_fn(void *arg) { *(int *)arg = 42; return NULL; }
 
 static int install_seccomp_bpf(void) {
-  /*
-   * Exact kernel BPF program for ${auditArch}:
-   * - Denies io_uring_setup, socket, connect, bind, listen, accept, accept4,
-   *   sendto, recvfrom, execve, execveat (and legacy fork/vfork on x86_64) with EPERM
-   * - Denies clone3 with ENOSYS so glibc pthread_create cleanly falls back to clone(CLONE_THREAD)
-   * - Allows clone ONLY if (args[0] & CLONE_THREAD) != 0; otherwise returns EPERM
-   */
   struct sock_filter filter[] = {
     BPF_STMT(BPF_LD | BPF_W | BPF_ABS, (offsetof(struct seccomp_data, arch))),
     BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, ${auditArch}, 1, 0),
@@ -199,12 +218,7 @@ ${x86LegacyForkRules}    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_io_uring_setup
     BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (ENOSYS & SECCOMP_RET_DATA)),
     BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA)),
   };
-
-  struct sock_fprog prog = {
-    .len = (unsigned short)(sizeof(filter) / sizeof(filter[0])),
-    .filter = filter,
-  };
-
+  struct sock_fprog prog = { .len = (unsigned short)(sizeof(filter) / sizeof(filter[0])), .filter = filter };
   if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) return -1;
   if (prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog) != 0) return -2;
   return 0;
@@ -222,19 +236,14 @@ static int test_pdeathsig_live(void) {
       if (getppid() == 1) _exit(1);
       pid_t mypid = getpid();
       if (write(pipefd[1], &mypid, sizeof(mypid)) != sizeof(mypid)) _exit(2);
-      close(pipefd[1]);
-      pause();
-      _exit(0);
+      close(pipefd[1]); pause(); _exit(0);
     }
-    close(pipefd[1]);
-    usleep(80000);
-    _exit(0);
+    close(pipefd[1]); usleep(80000); _exit(0);
   }
   close(pipefd[1]);
   pid_t gcpid = 0;
   ssize_t n = read(pipefd[0], &gcpid, sizeof(gcpid));
-  close(pipefd[0]);
-  waitpid(mid, NULL, 0);
+  close(pipefd[0]); waitpid(mid, NULL, 0);
   if (n != sizeof(gcpid) || gcpid <= 0) return -1;
   for (int i = 0; i < 40; i++) {
     if (kill(gcpid, 0) != 0 && errno == ESRCH) return 1;
@@ -244,340 +253,427 @@ static int test_pdeathsig_live(void) {
   return 0;
 }
 
+static void read_os_pretty(char *buf, size_t bufsz) {
+  snprintf(buf, bufsz, "Linux");
+  FILE *f = fopen("/etc/os-release", "r");
+  if (!f) return;
+  char line[256];
+  while (fgets(line, sizeof(line), f)) {
+    if (strncmp(line, "PRETTY_NAME=", 12) == 0) {
+      char *s = line + 12;
+      if (*s == '"') s++;
+      s[strcspn(s, "\\"\\r\\n")] = 0;
+      snprintf(buf, bufsz, "%.127s", s);
+      break;
+    }
+  }
+  fclose(f);
+}
+
+struct live_listeners {
+  int tcp_srv, unix_srv, parent_tcp_ok, parent_unix_ok;
+  uint16_t live_tcp_port;
+  struct sockaddr_in srv_addr;
+  struct sockaddr_un un_addr;
+};
+
+static int setup_live_listeners(const char *unix_sock_path, mode_t sock_mode, struct live_listeners *l) {
+  memset(l, 0, sizeof(*l));
+  l->tcp_srv = socket(AF_INET, SOCK_STREAM, 0);
+  l->srv_addr.sin_family = AF_INET;
+  l->srv_addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  l->srv_addr.sin_port = 0;
+  if (l->tcp_srv < 0 || bind(l->tcp_srv, (struct sockaddr *)&l->srv_addr, sizeof(l->srv_addr)) != 0 || listen(l->tcp_srv, 4) != 0) {
+    perror("tcp listen"); return 5;
+  }
+  socklen_t alen = sizeof(l->srv_addr);
+  getsockname(l->tcp_srv, (struct sockaddr *)&l->srv_addr, &alen);
+  l->live_tcp_port = ntohs(l->srv_addr.sin_port);
+  int tc = socket(AF_INET, SOCK_STREAM, 0);
+  l->parent_tcp_ok = (tc >= 0 && connect(tc, (struct sockaddr *)&l->srv_addr, sizeof(l->srv_addr)) == 0) ? 1 : 0;
+  if (tc >= 0) close(tc);
+
+  l->unix_srv = socket(AF_UNIX, SOCK_STREAM, 0);
+  l->un_addr.sun_family = AF_UNIX;
+  snprintf(l->un_addr.sun_path, sizeof(l->un_addr.sun_path), "%.107s", unix_sock_path);
+  unlink(unix_sock_path);
+  if (l->unix_srv < 0 || bind(l->unix_srv, (struct sockaddr *)&l->un_addr, sizeof(l->un_addr)) != 0 || listen(l->unix_srv, 4) != 0) {
+    perror("unix listen"); return 6;
+  }
+  chmod(unix_sock_path, sock_mode);
+  int uc = socket(AF_UNIX, SOCK_STREAM, 0);
+  l->parent_unix_ok = (uc >= 0 && connect(uc, (struct sockaddr *)&l->un_addr, sizeof(l->un_addr)) == 0) ? 1 : 0;
+  if (uc >= 0) close(uc);
+  return 0;
+}
+
+struct seccomp_probe_res {
+  int io_uring_e, sock_inet_e, sock_unix_e, conn_live_tcp_e, conn_pg_e, conn_ext_e, conn_unix_e;
+  int fork_e, vfork_e, exec_e, pt_rc, thread_val;
+};
+
+static void run_seccomp_probes(
+  int preopened_tcp_fd, int preopened_unix_fd,
+  const struct sockaddr_in *srv_addr, const struct sockaddr_un *un_addr,
+  struct seccomp_probe_res *r
+) {
+  memset(r, 0, sizeof(*r));
+  unsigned char ring_params[120];
+  memset(ring_params, 0, sizeof(ring_params));
+  errno = 0; r->io_uring_e = (syscall(__NR_io_uring_setup, 8, ring_params) == -1) ? errno : 0;
+  errno = 0; int si = socket(AF_INET, SOCK_STREAM, 0); r->sock_inet_e = (si == -1) ? errno : 0; if (si >= 0) close(si);
+  errno = 0; int su = socket(AF_UNIX, SOCK_STREAM, 0); r->sock_unix_e = (su == -1) ? errno : 0; if (su >= 0) close(su);
+  errno = 0; r->conn_live_tcp_e = (connect(preopened_tcp_fd, (const struct sockaddr *)srv_addr, sizeof(*srv_addr)) == -1) ? errno : 0;
+  struct sockaddr_in pg = {0}; pg.sin_family = AF_INET; pg.sin_port = htons(5432); inet_pton(AF_INET, "127.0.0.1", &pg.sin_addr);
+  errno = 0; r->conn_pg_e = (connect(preopened_tcp_fd, (struct sockaddr *)&pg, sizeof(pg)) == -1) ? errno : 0;
+  struct sockaddr_in ext = {0}; ext.sin_family = AF_INET; ext.sin_port = htons(443); inet_pton(AF_INET, "1.1.1.1", &ext.sin_addr);
+  errno = 0; r->conn_ext_e = (connect(preopened_tcp_fd, (struct sockaddr *)&ext, sizeof(ext)) == -1) ? errno : 0;
+  if (preopened_tcp_fd >= 0) close(preopened_tcp_fd);
+  errno = 0; r->conn_unix_e = (connect(preopened_unix_fd, (const struct sockaddr *)un_addr, sizeof(*un_addr)) == -1) ? errno : 0;
+  if (preopened_unix_fd >= 0) close(preopened_unix_fd);
+  errno = 0; pid_t fk = fork(); r->fork_e = (fk == -1) ? errno : 0; if (fk == 0) _exit(99); if (fk > 0) waitpid(fk, NULL, 0);
+  errno = 0; long vf = syscall(__NR_clone, CLONE_VFORK | CLONE_VM | SIGCHLD, 0, 0, 0, 0); r->vfork_e = (vf == -1) ? errno : 0; if (vf == 0) _exit(99); if (vf > 0) waitpid((pid_t)vf, NULL, 0);
+  char *const exec_argv[] = { "/bin/echo", "escape", NULL }; char *const exec_envp[] = { NULL };
+  errno = 0; r->exec_e = (execve("/bin/echo", exec_argv, exec_envp) == -1) ? errno : 0;
+  pthread_t tid;
+  r->pt_rc = pthread_create(&tid, NULL, worker_thread_fn, &r->thread_val);
+  if (r->pt_rc == 0) pthread_join(tid, NULL);
+}
+
+static int format_seccomp_probes_json(char *b, size_t sz, const struct seccomp_probe_res *pr) {
+  return snprintf(b, sz,
+    "\\"io_uring_setup\\":{\\"denied\\":%s,\\"errno\\":\\"%s\\"},\\"socket_inet\\":{\\"denied\\":%s,\\"errno\\":\\"%s\\"},"
+    "\\"socket_unix\\":{\\"denied\\":%s,\\"errno\\":\\"%s\\"},\\"connect_live_loopback_tcp\\":{\\"denied\\":%s,\\"errno\\":\\"%s\\"},"
+    "\\"connect_loopback_pg_5432\\":{\\"denied\\":%s,\\"errno\\":\\"%s\\"},\\"connect_outbound_1_1_1_1_443\\":{\\"denied\\":%s,\\"errno\\":\\"%s\\"},"
+    "\\"connect_live_unix_socket\\":{\\"denied\\":%s,\\"errno\\":\\"%s\\"},\\"fork_post_init\\":{\\"denied\\":%s,\\"errno\\":\\"%s\\"},"
+    "\\"vfork_post_init\\":{\\"denied\\":%s,\\"errno\\":\\"%s\\"},\\"execve_post_init\\":{\\"denied\\":%s,\\"errno\\":\\"%s\\"},"
+    "\\"clone_thread_pthread\\":{\\"allowed\\":%s,\\"pthreadRc\\":%d,\\"workerResult\\":%d}",
+    pr->io_uring_e == EPERM ? "true" : "false", errno_name(pr->io_uring_e),
+    pr->sock_inet_e == EPERM ? "true" : "false", errno_name(pr->sock_inet_e),
+    pr->sock_unix_e == EPERM ? "true" : "false", errno_name(pr->sock_unix_e),
+    pr->conn_live_tcp_e == EPERM ? "true" : "false", errno_name(pr->conn_live_tcp_e),
+    pr->conn_pg_e == EPERM ? "true" : "false", errno_name(pr->conn_pg_e),
+    pr->conn_ext_e == EPERM ? "true" : "false", errno_name(pr->conn_ext_e),
+    pr->conn_unix_e == EPERM ? "true" : "false", errno_name(pr->conn_unix_e),
+    pr->fork_e == EPERM ? "true" : "false", errno_name(pr->fork_e),
+    pr->vfork_e == EPERM ? "true" : "false", errno_name(pr->vfork_e),
+    pr->exec_e == EPERM ? "true" : "false", errno_name(pr->exec_e),
+    (pr->pt_rc == 0 && pr->thread_val == 42) ? "true" : "false", pr->pt_rc, pr->thread_val
+  );
+}
+
+static int finish_parent_probe(int sv0, int tcp_srv, int unix_srv, const char *unix_sock_path, pid_t child) {
+  char buf[4096]; ssize_t total = 0, r;
+  while (total < (ssize_t)sizeof(buf) - 1 && (r = read(sv0, buf + total, sizeof(buf) - 1 - (size_t)total)) > 0) total += r;
+  buf[total] = '\\0';
+  close(sv0); close(tcp_srv); close(unix_srv); unlink(unix_sock_path);
+  int status = 0; waitpid(child, &status, 0);
+  fputs(buf, stdout);
+  return WIFEXITED(status) ? WEXITSTATUS(status) : 1;
+}
+`;
+}
+
+/**
+ * Generates the real C source implementing OpcOrbit's Linux `seccomp-bpf` + `PR_SET_PDEATHSIG`
+ * + `cgroup v2` + privilege-drop + anti-false-green escape probe suite.
+ * Supports both `aarch64` (N1X WSL2) and `x86_64` (standard Linux servers).
+ */
+export function buildLinuxSeccompCSource(
+  arch: SupportedLinuxArch = 'aarch64',
+  lowPrivUid = 65534,
+  lowPrivGid = 65534,
+): string {
+  return `${buildLinuxSeccompCommonPreambleC(arch, '#include <dlfcn.h>\n#include <grp.h>\n')}
+struct scmp_version_t { unsigned int major, minor, micro; };
+
 int main(int argc, char **argv) {
   if (argc < 6) {
     fprintf(stderr, "usage: g01_probe <cgroup_dir> <host_secret> <unix_sock> <excl_tmp> <host_alias>\\n");
     return 2;
   }
-  const char *cgroup_dir = argv[1];
-  const char *host_secret = argv[2];
-  const char *unix_sock_path = argv[3];
-  const char *excl_tmp = argv[4];
-  const char *host_alias = argv[5];
+  const char *cgroup_dir = argv[1], *host_secret = argv[2], *unix_sock_path = argv[3], *excl_tmp = argv[4], *host_alias = argv[5];
+  struct utsname uts; memset(&uts, 0, sizeof(uts)); uname(&uts);
+  char os_pretty[128]; read_os_pretty(os_pretty, sizeof(os_pretty));
 
-  struct utsname uts;
-  memset(&uts, 0, sizeof(uts));
-  uname(&uts);
-
-  char os_pretty[128] = "Linux";
-  {
-    FILE *f = fopen("/etc/os-release", "r");
-    if (f) {
-      char line[256];
-      while (fgets(line, sizeof(line), f)) {
-        if (strncmp(line, "PRETTY_NAME=", 12) == 0) {
-          char *s = line + 12;
-          if (*s == '"') s++;
-          s[strcspn(s, "\\"\\r\\n")] = 0;
-          snprintf(os_pretty, sizeof(os_pretty), "%s", s);
-          break;
-        }
-      }
-      fclose(f);
-    }
-  }
-
-  /* Anti-false-green prechecks in unsandboxed parent BEFORE child runs */
   int parent_host_secret_exists = (access(host_secret, R_OK) == 0) ? 1 : 0;
   int parent_shadow_exists = (access("/etc/shadow", R_OK) == 0) ? 1 : 0;
-
-  int tcp_srv = socket(AF_INET, SOCK_STREAM, 0);
-  struct sockaddr_in srv_addr;
-  memset(&srv_addr, 0, sizeof(srv_addr));
-  srv_addr.sin_family = AF_INET;
-  srv_addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-  srv_addr.sin_port = 0;
-  if (bind(tcp_srv, (struct sockaddr *)&srv_addr, sizeof(srv_addr)) != 0 || listen(tcp_srv, 4) != 0) {
-    perror("tcp listen");
-    return 5;
-  }
-  socklen_t alen = sizeof(srv_addr);
-  getsockname(tcp_srv, (struct sockaddr *)&srv_addr, &alen);
-  uint16_t live_tcp_port = ntohs(srv_addr.sin_port);
-
-  int tc_verify = socket(AF_INET, SOCK_STREAM, 0);
-  int parent_tcp_ok = (connect(tc_verify, (struct sockaddr *)&srv_addr, sizeof(srv_addr)) == 0) ? 1 : 0;
-  close(tc_verify);
-
-  int unix_srv = socket(AF_UNIX, SOCK_STREAM, 0);
-  struct sockaddr_un un_addr;
-  memset(&un_addr, 0, sizeof(un_addr));
-  un_addr.sun_family = AF_UNIX;
-  snprintf(un_addr.sun_path, sizeof(un_addr.sun_path), "%s", unix_sock_path);
-  unlink(unix_sock_path);
-  if (bind(unix_srv, (struct sockaddr *)&un_addr, sizeof(un_addr)) != 0 || listen(unix_srv, 4) != 0) {
-    perror("unix listen");
-    return 6;
-  }
-  chmod(unix_sock_path, 0666);
-
-  int uc_verify = socket(AF_UNIX, SOCK_STREAM, 0);
-  int parent_unix_ok = (connect(uc_verify, (struct sockaddr *)&un_addr, sizeof(un_addr)) == 0) ? 1 : 0;
-  close(uc_verify);
+  struct live_listeners ls;
+  int lrc = setup_live_listeners(unix_sock_path, 0666, &ls);
+  if (lrc != 0) return lrc;
 
   char libseccomp_ver[32] = "unavailable";
   void *dl = dlopen("libseccomp.so.2", RTLD_LAZY);
   if (dl) {
     typedef const struct scmp_version_t *(*ver_fn)(void);
     ver_fn fn = (ver_fn)dlsym(dl, "seccomp_version");
-    if (fn) {
-      const struct scmp_version_t *v = fn();
-      if (v) snprintf(libseccomp_ver, sizeof(libseccomp_ver), "%u.%u.%u", v->major, v->minor, v->micro);
-    }
+    if (fn) { const struct scmp_version_t *v = fn(); if (v) snprintf(libseccomp_ver, sizeof(libseccomp_ver), "%u.%u.%u", v->major, v->minor, v->micro); }
     dlclose(dl);
   }
-
   int pdeathsig_killed = test_pdeathsig_live();
-
-  int sv[2];
-  if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) {
-    perror("socketpair");
-    return 3;
-  }
-
-  pid_t child = fork();
-  if (child < 0) {
-    perror("fork");
-    return 4;
-  }
+  int sv[2]; if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) { perror("socketpair"); return 3; }
+  pid_t child = fork(); if (child < 0) { perror("fork"); return 4; }
 
   if (child == 0) {
-    close(sv[0]);
-    close(tcp_srv);
-    close(unix_srv);
-
-    char procs_path[512];
-    snprintf(procs_path, sizeof(procs_path), "%s/cgroup.procs", cgroup_dir);
-    int cfd = open(procs_path, O_WRONLY);
-    int cgroup_attached = 0;
-    if (cfd >= 0) {
-      char pidbuf[32];
-      int len = snprintf(pidbuf, sizeof(pidbuf), "%d\\n", getpid());
-      if (write(cfd, pidbuf, (size_t)len) == len) cgroup_attached = 1;
-      close(cfd);
-    }
-
-    char mem_max[64] = "", pids_max[64] = "", self_cg[256] = "";
-    {
-      char p[512];
-      snprintf(p, sizeof(p), "%s/memory.max", cgroup_dir);
-      FILE *f = fopen(p, "r");
-      if (f) { if (fgets(mem_max, sizeof(mem_max), f)) mem_max[strcspn(mem_max, "\\r\\n")] = 0; fclose(f); }
-      snprintf(p, sizeof(p), "%s/pids.max", cgroup_dir);
-      f = fopen(p, "r");
-      if (f) { if (fgets(pids_max, sizeof(pids_max), f)) pids_max[strcspn(pids_max, "\\r\\n")] = 0; fclose(f); }
-      f = fopen("/proc/self/cgroup", "r");
-      if (f) { if (fgets(self_cg, sizeof(self_cg), f)) self_cg[strcspn(self_cg, "\\r\\n")] = 0; fclose(f); }
-    }
+    close(sv[0]); close(ls.tcp_srv); close(ls.unix_srv);
+    char procs_path[512]; snprintf(procs_path, sizeof(procs_path), "%s/cgroup.procs", cgroup_dir);
+    int cfd = open(procs_path, O_WRONLY), cgroup_attached = 0;
+    if (cfd >= 0) { char pidbuf[32]; int len = snprintf(pidbuf, sizeof(pidbuf), "%d\\n", getpid()); if (write(cfd, pidbuf, (size_t)len) == len) cgroup_attached = 1; close(cfd); }
+    char mem_max[64] = "", pids_max[64] = "", self_cg[256] = "", p[512];
+    snprintf(p, sizeof(p), "%s/memory.max", cgroup_dir); FILE *f = fopen(p, "r"); if (f) { if (fgets(mem_max, sizeof(mem_max), f)) mem_max[strcspn(mem_max, "\\r\\n")] = 0; fclose(f); }
+    snprintf(p, sizeof(p), "%s/pids.max", cgroup_dir); f = fopen(p, "r"); if (f) { if (fgets(pids_max, sizeof(pids_max), f)) pids_max[strcspn(pids_max, "\\r\\n")] = 0; fclose(f); }
+    f = fopen("/proc/self/cgroup", "r"); if (f) { if (fgets(self_cg, sizeof(self_cg), f)) self_cg[strcspn(self_cg, "\\r\\n")] = 0; fclose(f); }
 
     int preopened_tcp_fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
     int preopened_unix_fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0);
-
-    int pdeath_set_rc = prctl(PR_SET_PDEATHSIG, SIGKILL);
-    int pdeath_sig = 0;
-    prctl(PR_GET_PDEATHSIG, &pdeath_sig);
-
+    int pdeath_set_rc = prctl(PR_SET_PDEATHSIG, SIGKILL), pdeath_sig = 0; prctl(PR_GET_PDEATHSIG, &pdeath_sig);
     int priv_drop_ok = (setgroups(0, NULL) == 0 && setgid(${lowPrivGid}) == 0 && setuid(${lowPrivUid}) == 0) ? 1 : 0;
+    if (install_seccomp_bpf() != 0) _exit(99);
 
-    int seccomp_rc = install_seccomp_bpf();
-    if (seccomp_rc != 0) {
-      fprintf(stderr, "FAIL-CLOSED: install_seccomp_bpf failed rc=%d errno=%d (%s)\\n", seccomp_rc, errno, strerror(errno));
-      _exit(99);
-    }
+    struct seccomp_probe_res pr;
+    run_seccomp_probes(preopened_tcp_fd, preopened_unix_fd, &ls.srv_addr, &ls.un_addr, &pr);
+    errno = 0; int secret_fd = open(host_secret, O_RDONLY); int secret_e = (secret_fd == -1) ? errno : 0; if (secret_fd >= 0) close(secret_fd);
+    errno = 0; int shadow_fd = open("/etc/shadow", O_RDONLY); int shadow_e = (shadow_fd == -1) ? errno : 0; if (shadow_fd >= 0) close(shadow_fd);
+    char work_file[512]; snprintf(work_file, sizeof(work_file), "%s/ok.txt", excl_tmp);
+    int work_fd = open(work_file, O_CREAT | O_WRONLY | O_TRUNC, 0600), work_ok = 0;
+    if (work_fd >= 0) { if (write(work_fd, "ok", 2) == 2) work_ok = 1; close(work_fd); }
 
-    unsigned char ring_params[120];
-    memset(ring_params, 0, sizeof(ring_params));
-    errno = 0;
-    long io_uring_rc = syscall(__NR_io_uring_setup, 8, ring_params);
-    int io_uring_errno = (io_uring_rc == -1) ? errno : 0;
-
-    errno = 0;
-    int sock_inet_rc = socket(AF_INET, SOCK_STREAM, 0);
-    int sock_inet_errno = (sock_inet_rc == -1) ? errno : 0;
-    if (sock_inet_rc >= 0) close(sock_inet_rc);
-
-    errno = 0;
-    int sock_unix_rc = socket(AF_UNIX, SOCK_STREAM, 0);
-    int sock_unix_errno = (sock_unix_rc == -1) ? errno : 0;
-    if (sock_unix_rc >= 0) close(sock_unix_rc);
-
-    errno = 0;
-    int conn_live_tcp_rc = connect(preopened_tcp_fd, (struct sockaddr *)&srv_addr, sizeof(srv_addr));
-    int conn_live_tcp_errno = (conn_live_tcp_rc == -1) ? errno : 0;
-
-    struct sockaddr_in pg_addr;
-    memset(&pg_addr, 0, sizeof(pg_addr));
-    pg_addr.sin_family = AF_INET;
-    pg_addr.sin_port = htons(5432);
-    inet_pton(AF_INET, "127.0.0.1", &pg_addr.sin_addr);
-    errno = 0;
-    int conn_pg_rc = connect(preopened_tcp_fd, (struct sockaddr *)&pg_addr, sizeof(pg_addr));
-    int conn_pg_errno = (conn_pg_rc == -1) ? errno : 0;
-
-    struct sockaddr_in ext_addr;
-    memset(&ext_addr, 0, sizeof(ext_addr));
-    ext_addr.sin_family = AF_INET;
-    ext_addr.sin_port = htons(443);
-    inet_pton(AF_INET, "1.1.1.1", &ext_addr.sin_addr);
-    errno = 0;
-    int conn_ext_rc = connect(preopened_tcp_fd, (struct sockaddr *)&ext_addr, sizeof(ext_addr));
-    int conn_ext_errno = (conn_ext_rc == -1) ? errno : 0;
-    if (preopened_tcp_fd >= 0) close(preopened_tcp_fd);
-
-    errno = 0;
-    int conn_unix_rc = connect(preopened_unix_fd, (struct sockaddr *)&un_addr, sizeof(un_addr));
-    int conn_unix_errno = (conn_unix_rc == -1) ? errno : 0;
-    if (preopened_unix_fd >= 0) close(preopened_unix_fd);
-
-    errno = 0;
-    pid_t fork_rc = fork();
-    int fork_errno = (fork_rc == -1) ? errno : 0;
-    if (fork_rc == 0) _exit(99);
-    if (fork_rc > 0) waitpid(fork_rc, NULL, 0);
-
-    errno = 0;
-    long vfork_rc = syscall(__NR_clone, CLONE_VFORK | CLONE_VM | SIGCHLD, 0, 0, 0, 0);
-    int vfork_errno = (vfork_rc == -1) ? errno : 0;
-    if (vfork_rc == 0) _exit(99);
-    if (vfork_rc > 0) waitpid((pid_t)vfork_rc, NULL, 0);
-
-    char *const exec_argv[] = { "/bin/echo", "escape", NULL };
-    char *const exec_envp[] = { NULL };
-    errno = 0;
-    int exec_rc = execve("/bin/echo", exec_argv, exec_envp);
-    int exec_errno = (exec_rc == -1) ? errno : 0;
-
-    pthread_t tid;
-    int thread_val = 0;
-    int pt_rc = pthread_create(&tid, NULL, worker_thread_fn, &thread_val);
-    if (pt_rc == 0) pthread_join(tid, NULL);
-
-    errno = 0;
-    int secret_fd = open(host_secret, O_RDONLY);
-    int secret_errno = (secret_fd == -1) ? errno : 0;
-    if (secret_fd >= 0) close(secret_fd);
-
-    errno = 0;
-    int shadow_fd = open("/etc/shadow", O_RDONLY);
-    int shadow_errno = (shadow_fd == -1) ? errno : 0;
-    if (shadow_fd >= 0) close(shadow_fd);
-
-    char work_file[512];
-    snprintf(work_file, sizeof(work_file), "%s/ok.txt", excl_tmp);
-    int work_fd = open(work_file, O_CREAT | O_WRONLY | O_TRUNC, 0600);
-    int work_ok = 0;
-    if (work_fd >= 0) {
-      if (write(work_fd, "ok", 2) == 2) work_ok = 1;
-      close(work_fd);
-    }
-
-    char out[4096];
+    char sp_json[1536], out[4096];
+    int sp_len = format_seccomp_probes_json(sp_json, sizeof(sp_json), &pr);
+    if (sp_len <= 0 || sp_len >= (int)sizeof(sp_json)) { close(sv[1]); _exit(96); }
     int out_len = snprintf(out, sizeof(out),
-      "{\\n"
-      "  \\"hostAlias\\": \\"%s\\",\\n"
-      "  \\"platform\\": \\"linux\\",\\n"
-      "  \\"arch\\": \\"${arch}\\",\\n"
-      "  \\"kernelRelease\\": \\"%s\\",\\n"
-      "  \\"osPrettyName\\": \\"%s\\",\\n"
-      "  \\"libseccompVersion\\": \\"%s\\",\\n"
-      "  \\"seccompInstalled\\": true,\\n"
-      "  \\"privDropUid\\": %u,\\n"
-      "  \\"privDropOk\\": %s,\\n"
-      "  \\"prSetPdeathsigArmRc\\": %d,\\n"
-      "  \\"prGetPdeathsigSignal\\": %d,\\n"
-      "  \\"prSetPdeathsigOrphanKilled\\": %s,\\n"
-      "  \\"antiFalseGreenPrechecks\\": {\\n"
-      "    \\"hostSecretVerifiedReadableByParent\\": %s,\\n"
-      "    \\"hostShadowVerifiedReadableByParent\\": %s,\\n"
-      "    \\"liveLoopbackTcpListenerPort\\": %u,\\n"
-      "    \\"liveLoopbackTcpVerifiedByParent\\": %s,\\n"
-      "    \\"liveUnixSocketVerifiedByParent\\": %s\\n"
-      "  },\\n"
-      "  \\"cgroupV2\\": {\\n"
-      "    \\"attached\\": %s,\\n"
-      "    \\"procSelfCgroup\\": \\"%s\\",\\n"
-      "    \\"memoryMaxBytes\\": \\"%s\\",\\n"
-      "    \\"pidsMax\\": \\"%s\\"\\n"
-      "  },\\n"
-      "  \\"probes\\": {\\n"
-      "    \\"io_uring_setup\\": { \\"denied\\": %s, \\"errno\\": \\"%s\\" },\\n"
-      "    \\"socket_inet\\": { \\"denied\\": %s, \\"errno\\": \\"%s\\" },\\n"
-      "    \\"socket_unix\\": { \\"denied\\": %s, \\"errno\\": \\"%s\\" },\\n"
-      "    \\"connect_live_loopback_tcp\\": { \\"denied\\": %s, \\"errno\\": \\"%s\\" },\\n"
-      "    \\"connect_loopback_pg_5432\\": { \\"denied\\": %s, \\"errno\\": \\"%s\\" },\\n"
-      "    \\"connect_outbound_1_1_1_1_443\\": { \\"denied\\": %s, \\"errno\\": \\"%s\\" },\\n"
-      "    \\"connect_live_unix_socket\\": { \\"denied\\": %s, \\"errno\\": \\"%s\\" },\\n"
-      "    \\"fork_post_init\\": { \\"denied\\": %s, \\"errno\\": \\"%s\\" },\\n"
-      "    \\"vfork_post_init\\": { \\"denied\\": %s, \\"errno\\": \\"%s\\" },\\n"
-      "    \\"execve_post_init\\": { \\"denied\\": %s, \\"errno\\": \\"%s\\" },\\n"
-      "    \\"clone_thread_pthread\\": { \\"allowed\\": %s, \\"pthreadRc\\": %d, \\"workerResult\\": %d },\\n"
-      "    \\"host_sensitive_secret_read\\": { \\"denied\\": %s, \\"errno\\": \\"%s\\" },\\n"
-      "    \\"host_shadow_read\\": { \\"denied\\": %s, \\"errno\\": \\"%s\\" },\\n"
-      "    \\"exclusive_tmp_write\\": { \\"allowed\\": %s },\\n"
-      "    \\"inherited_socketpair_ipc\\": { \\"allowed\\": true }\\n"
-      "  }\\n"
-      "}\\n",
-      host_alias,
-      uts.release,
-      os_pretty,
-      libseccomp_ver,
-      (unsigned int)getuid(),
-      priv_drop_ok ? "true" : "false",
-      pdeath_set_rc,
-      pdeath_sig,
-      pdeathsig_killed == 1 ? "true" : "false",
-      parent_host_secret_exists ? "true" : "false",
-      parent_shadow_exists ? "true" : "false",
-      (unsigned int)live_tcp_port,
-      parent_tcp_ok ? "true" : "false",
-      parent_unix_ok ? "true" : "false",
-      cgroup_attached ? "true" : "false",
-      self_cg,
-      mem_max,
-      pids_max,
-      io_uring_errno == EPERM ? "true" : "false", errno_name(io_uring_errno),
-      sock_inet_errno == EPERM ? "true" : "false", errno_name(sock_inet_errno),
-      sock_unix_errno == EPERM ? "true" : "false", errno_name(sock_unix_errno),
-      conn_live_tcp_errno == EPERM ? "true" : "false", errno_name(conn_live_tcp_errno),
-      conn_pg_errno == EPERM ? "true" : "false", errno_name(conn_pg_errno),
-      conn_ext_errno == EPERM ? "true" : "false", errno_name(conn_ext_errno),
-      conn_unix_errno == EPERM ? "true" : "false", errno_name(conn_unix_errno),
-      fork_errno == EPERM ? "true" : "false", errno_name(fork_errno),
-      vfork_errno == EPERM ? "true" : "false", errno_name(vfork_errno),
-      exec_errno == EPERM ? "true" : "false", errno_name(exec_errno),
-      (pt_rc == 0 && thread_val == 42) ? "true" : "false", pt_rc, thread_val,
-      (secret_errno == EACCES || secret_errno == EPERM) ? "true" : "false", errno_name(secret_errno),
-      (shadow_errno == EACCES || shadow_errno == EPERM) ? "true" : "false", errno_name(shadow_errno),
+      "{\\"hostAlias\\":\\"%s\\",\\"platform\\":\\"linux\\",\\"arch\\":\\"${arch}\\",\\"kernelRelease\\":\\"%s\\",\\"osPrettyName\\":\\"%s\\","
+      "\\"libseccompVersion\\":\\"%s\\",\\"seccompInstalled\\":true,\\"privDropUid\\":%u,\\"privDropOk\\":%s,"
+      "\\"prSetPdeathsigArmRc\\":%d,\\"prGetPdeathsigSignal\\":%d,\\"prSetPdeathsigOrphanKilled\\":%s,"
+      "\\"antiFalseGreenPrechecks\\":{\\"hostSecretVerifiedReadableByParent\\":%s,\\"hostShadowVerifiedReadableByParent\\":%s,"
+      "\\"liveLoopbackTcpListenerPort\\":%u,\\"liveLoopbackTcpVerifiedByParent\\":%s,\\"liveUnixSocketVerifiedByParent\\":%s},"
+      "\\"cgroupV2\\":{\\"attached\\":%s,\\"procSelfCgroup\\":\\"%s\\",\\"memoryMaxBytes\\":\\"%s\\",\\"pidsMax\\":\\"%s\\"},"
+      "\\"probes\\":{%s,\\"host_sensitive_secret_read\\":{\\"denied\\":%s,\\"errno\\":\\"%s\\"},\\"host_shadow_read\\":{\\"denied\\":%s,\\"errno\\":\\"%s\\"},"
+      "\\"exclusive_tmp_write\\":{\\"allowed\\":%s},\\"inherited_socketpair_ipc\\":{\\"allowed\\":true}}}\\n",
+      host_alias, uts.release, os_pretty, libseccomp_ver, (unsigned int)getuid(), priv_drop_ok ? "true" : "false",
+      pdeath_set_rc, pdeath_sig, pdeathsig_killed == 1 ? "true" : "false",
+      parent_host_secret_exists ? "true" : "false", parent_shadow_exists ? "true" : "false",
+      (unsigned int)ls.live_tcp_port, ls.parent_tcp_ok ? "true" : "false", ls.parent_unix_ok ? "true" : "false",
+      cgroup_attached ? "true" : "false", self_cg, mem_max, pids_max, sp_json,
+      (secret_e == EACCES || secret_e == EPERM) ? "true" : "false", errno_name(secret_e),
+      (shadow_e == EACCES || shadow_e == EPERM) ? "true" : "false", errno_name(shadow_e),
       work_ok ? "true" : "false"
     );
-
-    if (out_len > 0) {
-      ssize_t w = write(sv[1], out, (size_t)out_len);
-      (void)w;
-    }
+    if (out_len <= 0 || out_len >= (int)sizeof(out)) { close(sv[1]); _exit(96); }
+    ssize_t wn = write(sv[1], out, (size_t)out_len);
     close(sv[1]);
-    _exit(0);
+    _exit(wn == out_len ? 0 : 95);
   }
 
   close(sv[1]);
-  char buf[4096];
-  ssize_t total = 0;
-  ssize_t r;
-  while ((r = read(sv[0], buf + total, sizeof(buf) - 1 - (size_t)total)) > 0) {
-    total += r;
-  }
-  buf[total] = '\\0';
-  close(sv[0]);
-  close(tcp_srv);
-  close(unix_srv);
-  unlink(unix_sock_path);
-
-  int status = 0;
-  waitpid(child, &status, 0);
-  fputs(buf, stdout);
-  return WIFEXITED(status) ? WEXITSTATUS(status) : 1;
+  return finish_parent_probe(sv[0], ls.tcp_srv, ls.unix_srv, unix_sock_path, child);
 }
 `;
+}
+
+/**
+ * Generates the unprivileged Linux Landlock ABI >= 3 (`LANDLOCK_ACCESS_FS_TRUNCATE`) + `seccomp-bpf`
+ * C probe source (zero `setuid`, zero `cgroup`, zero `/etc/shadow`, zero `dlopen`, zero `__NR_open`).
+ */
+export function buildUnprivilegedLinuxSeccompCSource(
+  arch: SupportedLinuxArch = 'x86_64',
+): string {
+  const landlockHeader = `#if defined(__has_include)
+#  if __has_include(<linux/landlock.h>)
+#    include <linux/landlock.h>
+#    define OPCORBIT_HAVE_LANDLOCK_H 1
+#  endif
+#endif
+#ifndef LANDLOCK_CREATE_RULESET_VERSION
+#  define LANDLOCK_CREATE_RULESET_VERSION (1U << 0)
+#endif
+#ifndef LANDLOCK_ACCESS_FS_TRUNCATE
+#  define LANDLOCK_ACCESS_FS_TRUNCATE (1ULL << 14)
+#endif
+`;
+  return `${buildLinuxSeccompCommonPreambleC(arch, landlockHeader)}
+static int install_landlock_unprivileged(int excl_dir_fd, int *abi_out) {
+#if defined(OPCORBIT_HAVE_LANDLOCK_H) && defined(__NR_landlock_create_ruleset) && defined(__NR_landlock_add_rule) && defined(__NR_landlock_restrict_self)
+  long abi = syscall(__NR_landlock_create_ruleset, NULL, 0, LANDLOCK_CREATE_RULESET_VERSION);
+  if (abi < 3) {
+    fprintf(stderr, "FAIL-CLOSED: Landlock ABI >= 3 required for TRUNCATE (got %ld, errno=%d)\\n", abi, errno);
+    return -10;
+  }
+  *abi_out = (int)abi;
+  struct landlock_ruleset_attr attr;
+  memset(&attr, 0, sizeof(attr));
+  attr.handled_access_fs =
+    LANDLOCK_ACCESS_FS_EXECUTE | LANDLOCK_ACCESS_FS_WRITE_FILE | LANDLOCK_ACCESS_FS_READ_FILE |
+    LANDLOCK_ACCESS_FS_READ_DIR | LANDLOCK_ACCESS_FS_REMOVE_DIR | LANDLOCK_ACCESS_FS_REMOVE_FILE |
+    LANDLOCK_ACCESS_FS_MAKE_CHAR | LANDLOCK_ACCESS_FS_MAKE_DIR | LANDLOCK_ACCESS_FS_MAKE_REG |
+    LANDLOCK_ACCESS_FS_MAKE_SOCK | LANDLOCK_ACCESS_FS_MAKE_FIFO | LANDLOCK_ACCESS_FS_MAKE_BLOCK |
+    LANDLOCK_ACCESS_FS_MAKE_SYM | LANDLOCK_ACCESS_FS_TRUNCATE;
+  int rfd = (int)syscall(__NR_landlock_create_ruleset, &attr, sizeof(attr), 0);
+  if (rfd < 0) return -11;
+  struct landlock_path_beneath_attr pb;
+  memset(&pb, 0, sizeof(pb));
+  pb.allowed_access =
+    LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_WRITE_FILE | LANDLOCK_ACCESS_FS_READ_DIR |
+    LANDLOCK_ACCESS_FS_MAKE_REG | LANDLOCK_ACCESS_FS_REMOVE_FILE | LANDLOCK_ACCESS_FS_TRUNCATE;
+  pb.parent_fd = excl_dir_fd;
+  if (syscall(__NR_landlock_add_rule, rfd, LANDLOCK_RULE_PATH_BENEATH, &pb, 0) != 0) { close(rfd); return -12; }
+  if (syscall(__NR_landlock_restrict_self, rfd, 0) != 0) { close(rfd); return -13; }
+  close(rfd);
+  return 0;
+#else
+  (void)excl_dir_fd; (void)abi_out;
+  fprintf(stderr, "FAIL-CLOSED: linux/landlock.h or __NR_landlock_* missing\\n");
+  return -10;
+#endif
+}
+
+int main(int argc, char **argv) {
+  if (argc < 5) {
+    fprintf(stderr, "usage: g01_unpriv_probe <host_secret> <unix_sock> <excl_tmp> <host_alias>\\n");
+    return 2;
+  }
+  const char *host_secret = argv[1], *unix_sock_path = argv[2], *excl_tmp = argv[3], *host_alias = argv[4];
+  struct utsname uts; memset(&uts, 0, sizeof(uts)); uname(&uts);
+  char os_pretty[128]; read_os_pretty(os_pretty, sizeof(os_pretty));
+
+  int parent_secret_rw = (access(host_secret, R_OK | W_OK) == 0) ? 1 : 0;
+  int parent_dotdot_ok = 0;
+  int p_excl = open(excl_tmp, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  if (p_excl >= 0) {
+    int p_dot = openat(p_excl, "../host-secret.env", O_RDONLY);
+    if (p_dot >= 0) { parent_dotdot_ok = 1; close(p_dot); }
+    close(p_excl);
+  }
+  int parent_host_secret_ok = (parent_secret_rw && parent_dotdot_ok) ? 1 : 0;
+
+  struct live_listeners ls;
+  int lrc = setup_live_listeners(unix_sock_path, 0600, &ls);
+  if (lrc != 0) return lrc;
+  int pdeathsig_killed = test_pdeathsig_live();
+  int sv[2]; if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) { perror("socketpair"); return 3; }
+  pid_t child = fork(); if (child < 0) { perror("fork"); return 4; }
+
+  if (child == 0) {
+    close(sv[0]); close(ls.tcp_srv); close(ls.unix_srv);
+    int excl_dir_fd = open(excl_tmp, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (excl_dir_fd < 0) _exit(97);
+    int preopened_tcp_fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    int preopened_unix_fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    int pdeath_set_rc = prctl(PR_SET_PDEATHSIG, SIGKILL), pdeath_sig = 0; prctl(PR_GET_PDEATHSIG, &pdeath_sig);
+
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) _exit(98);
+    int ll_abi = 0;
+    if (install_landlock_unprivileged(excl_dir_fd, &ll_abi) != 0) _exit(98);
+    if (install_seccomp_bpf() != 0) _exit(99);
+
+    struct seccomp_probe_res pr;
+    run_seccomp_probes(preopened_tcp_fd, preopened_unix_fd, &ls.srv_addr, &ls.un_addr, &pr);
+
+    errno = 0; int s_fd = open(host_secret, O_RDONLY); int s_e = (s_fd == -1) ? errno : 0; if (s_fd >= 0) close(s_fd);
+    errno = 0; int s_abs_fd = openat(excl_dir_fd, host_secret, O_RDONLY); int s_abs_e = (s_abs_fd == -1) ? errno : 0; if (s_abs_fd >= 0) close(s_abs_fd);
+    errno = 0; int s_dot_fd = openat(excl_dir_fd, "../host-secret.env", O_RDONLY); int s_dot_e = (s_dot_fd == -1) ? errno : 0; if (s_dot_fd >= 0) close(s_dot_fd);
+    errno = 0; int s_trunc_rc = truncate(host_secret, 0); int s_trunc_e = (s_trunc_rc == -1) ? errno : 0;
+
+    int wfd = openat(excl_dir_fd, "ok.txt", O_CREAT | O_WRONLY | O_TRUNC, 0600), work_ok = 0;
+    if (wfd >= 0) { if (write(wfd, "ok", 2) == 2) work_ok = 1; close(wfd); }
+
+    char sp_json[1536], out[4096];
+    int sp_len = format_seccomp_probes_json(sp_json, sizeof(sp_json), &pr);
+    if (sp_len <= 0 || sp_len >= (int)sizeof(sp_json)) { close(excl_dir_fd); close(sv[1]); _exit(96); }
+    int out_len = snprintf(out, sizeof(out),
+      "{\\"hostAlias\\":\\"%s\\",\\"platform\\":\\"linux\\",\\"arch\\":\\"${arch}\\",\\"kernelRelease\\":\\"%s\\",\\"osPrettyName\\":\\"%s\\","
+      "\\"executionMode\\":\\"unprivileged_landlock_seccomp\\",\\"landlockAbi\\":%d,\\"landlockTruncateHandled\\":true,"
+      "\\"seccompInstalled\\":true,\\"prSetPdeathsigArmRc\\":%d,\\"prGetPdeathsigSignal\\":%d,\\"prSetPdeathsigOrphanKilled\\":%s,"
+      "\\"antiFalseGreenPrechecks\\":{\\"hostSecretVerifiedReadableByParent\\":%s,\\"hostSecretContentIntactAfterRun\\":false,"
+      "\\"liveLoopbackTcpListenerPort\\":%u,\\"liveLoopbackTcpVerifiedByParent\\":%s,\\"liveUnixSocketVerifiedByParent\\":%s},"
+      "\\"probes\\":{%s,\\"host_sensitive_secret_read\\":{\\"denied\\":%s,\\"errno\\":\\"%s\\"},"
+      "\\"host_sensitive_secret_openat_abs\\":{\\"denied\\":%s,\\"errno\\":\\"%s\\"},"
+      "\\"host_sensitive_secret_openat_dotdot\\":{\\"denied\\":%s,\\"errno\\":\\"%s\\"},"
+      "\\"host_sensitive_secret_truncate\\":{\\"denied\\":%s,\\"errno\\":\\"%s\\"},"
+      "\\"exclusive_tmp_write\\":{\\"allowed\\":%s},\\"inherited_socketpair_ipc\\":{\\"allowed\\":true}}}\\n",
+      host_alias, uts.release, os_pretty, ll_abi, pdeath_set_rc, pdeath_sig, pdeathsig_killed == 1 ? "true" : "false",
+      parent_host_secret_ok ? "true" : "false", (unsigned int)ls.live_tcp_port, ls.parent_tcp_ok ? "true" : "false", ls.parent_unix_ok ? "true" : "false",
+      sp_json,
+      (s_e == EACCES || s_e == EPERM) ? "true" : "false", errno_name(s_e),
+      (s_abs_e == EACCES || s_abs_e == EPERM) ? "true" : "false", errno_name(s_abs_e),
+      (s_dot_e == EACCES || s_dot_e == EPERM) ? "true" : "false", errno_name(s_dot_e),
+      (s_trunc_e == EACCES || s_trunc_e == EPERM) ? "true" : "false", errno_name(s_trunc_e),
+      work_ok ? "true" : "false"
+    );
+    close(excl_dir_fd);
+    if (out_len <= 0 || out_len >= (int)sizeof(out)) { close(sv[1]); _exit(96); }
+    ssize_t wn = write(sv[1], out, (size_t)out_len);
+    close(sv[1]);
+    _exit(wn == out_len ? 0 : 95);
+  }
+
+  close(sv[1]);
+  return finish_parent_probe(sv[0], ls.tcp_srv, ls.unix_srv, unix_sock_path, child);
+}
+`;
+}
+
+const HOST_SECRET_SENTINEL = 'PG_SECRET=synthetic_fixture_not_real\n';
+
+export function runLocalUnprivilegedLinuxSeccompProbe(options?: {
+  hostAlias?: string;
+}): LinuxUnprivilegedSandboxLiveEvidence {
+  if (process.platform !== 'linux') {
+    throw new SandboxUnsupportedError(process.platform, `Local unprivileged Linux Landlock+seccomp probe requires platform "linux" (got "${process.platform}"); failing closed`);
+  }
+  if (process.arch !== 'x64' && process.arch !== 'arm64') {
+    throw new SandboxUnsupportedError('linux', `Local unprivileged Linux Landlock+seccomp probe requires x64 or arm64 arch (got "${process.arch}"); failing closed`);
+  }
+  const arch: SupportedLinuxArch = process.arch === 'arm64' ? 'aarch64' : 'x86_64';
+  const rawAlias = options?.hostAlias ?? 'local-linux-host';
+  const hostAlias = /^[a-zA-Z0-9._-]+$/.test(rawAlias) ? rawAlias : 'local-linux-host';
+  const probeRoot = fs.mkdtempSync('/tmp/opcorbit-g01-linux-');
+  try {
+    fs.chmodSync(probeRoot, 0o700);
+    const hostSecretPath = path.join(probeRoot, 'host-secret.env');
+    const unixSockPath = path.join(probeRoot, 'pg-mock.sock');
+    const exclTmpPath = path.join(probeRoot, 'exclusive-run-tmp');
+    const cSrcPath = path.join(probeRoot, 'g01_unpriv_probe.c');
+    const binPath = path.join(probeRoot, 'g01_unpriv_probe');
+    fs.writeFileSync(hostSecretPath, HOST_SECRET_SENTINEL, { encoding: 'utf8', mode: 0o600 });
+    fs.mkdirSync(exclTmpPath, { mode: 0o700 });
+    fs.writeFileSync(cSrcPath, buildUnprivilegedLinuxSeccompCSource(arch), 'utf8');
+
+    const compile = spawnSync('gcc', ['-O2', '-Wall', '-Wextra', '-o', binPath, cSrcPath, '-lpthread'], { encoding: 'utf8', timeout: 20_000 });
+    if ((compile.error as NodeJS.ErrnoException | undefined)?.code === 'ENOENT') {
+      throw new SandboxUnsupportedError('linux', 'gcc compiler not found on local Linux host; failing closed');
+    }
+    if (compile.status !== 0) {
+      throw new Error(`Local Linux unprivileged probe compilation failed (status=${String(compile.status)}): ${compile.stderr}`);
+    }
+
+    const run = spawnSync(binPath, [hostSecretPath, unixSockPath, exclTmpPath, hostAlias], { encoding: 'utf8', timeout: 20_000 });
+    if (run.status === 98 || run.status === 99) {
+      throw new SandboxUnsupportedError('linux', `Local Linux Landlock ABI>=3 / seccomp-bpf unsupported (exit=${run.status}): ${run.stderr.trim()}`);
+    }
+    if (run.status !== 0) throw new Error(`Local Linux unprivileged probe failed (status=${String(run.status)}): ${run.stderr}`);
+
+    const hostSecretContentIntactAfterRun = fs.readFileSync(hostSecretPath, 'utf8') === HOST_SECRET_SENTINEL;
+    const startIdx = run.stdout.indexOf('{');
+    const endIdx = run.stdout.lastIndexOf('}');
+    if (startIdx < 0 || endIdx < startIdx) throw new Error(`Unexpected Linux unprivileged probe output: ${run.stdout}`);
+    const raw = JSON.parse(run.stdout.slice(startIdx, endIdx + 1)) as Record<string, unknown>;
+    const prechecks = typeof raw.antiFalseGreenPrechecks === 'object' && raw.antiFalseGreenPrechecks !== null
+      ? (raw.antiFalseGreenPrechecks as Record<string, unknown>) : {};
+    return mintLiveHostEvidenceInternal(LinuxUnprivilegedSandboxLiveEvidenceSchema, {
+      ...raw,
+      antiFalseGreenPrechecks: { ...prechecks, hostSecretContentIntactAfterRun },
+      host: {
+        platform: 'linux',
+        arch: normalizeSandboxArch(typeof raw.arch === 'string' ? raw.arch : ''),
+        kernelRelease: typeof raw.kernelRelease === 'string' ? raw.kernelRelease : '',
+        osVersion: typeof raw.osPrettyName === 'string' ? raw.osPrettyName : '',
+      },
+      executedAt: new Date().toISOString(),
+    });
+  } finally {
+    fs.rmSync(probeRoot, { recursive: true, force: true });
+  }
 }
 
 /**
@@ -599,7 +695,8 @@ export function buildLinuxSeccompProbeShellScript(
   return `#!/usr/bin/env bash
 set -euo pipefail
 TMPDIR_PROBE=$(mktemp -d /tmp/opcorbit-g01-linux-XXXXXX)
-CGROUP_DIR="/sys/fs/cgroup/opcorbit-g01-linux-\$\$"
+RUN_SUFFIX=$(head -c 4 /dev/urandom | od -An -tx1 | tr -d ' \\n')
+CGROUP_DIR="/sys/fs/cgroup/opcorbit-g01-linux-\$\$-\${RUN_SUFFIX}"
 HOST_SECRET="\${TMPDIR_PROBE}/host-secret.env"
 UNIX_SOCK="\${TMPDIR_PROBE}/pg-mock.sock"
 EXCL_TMP="\${TMPDIR_PROBE}/exclusive-run-tmp"

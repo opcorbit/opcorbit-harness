@@ -1,4 +1,8 @@
 import { spawnSync } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { z } from 'zod';
 import {
   OsSandboxProfileSchema,
@@ -8,6 +12,7 @@ import {
   SandboxEvidenceMetadataFields, assertLiveHostSandboxEvidence, attachSandboxEvidenceSuperRefine,
   mintLiveHostEvidenceInternal, normalizeSandboxArch, sealStaticFixtureEvidenceInternal,
 } from '../sandbox-evidence';
+import { SandboxUnsupportedError } from '../sandbox-profiles';
 
 const extractWindowsKernelRelease = (osVersion: string): string =>
   /(\d+\.\d+\.\d+)/.exec(osVersion)?.[1] ?? osVersion;
@@ -328,7 +333,7 @@ export function buildWindowsG01ProbeDriverPs1(
   hostAlias = 'linux-gpu-host',
 ): string {
   const harnessCs = buildWindowsJobObjectAppContainerCSharpSource();
-  return `param([string]$TmpRoot, [string]$RunId)
+  return `param([string]$TmpRoot, [string]$RunId, [string]$NodeExePath = "")
 $ErrorActionPreference = "Stop"
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 
@@ -347,7 +352,10 @@ New-Item -ItemType Directory -Path $binDir, $secretDir, $exclDir -Force | Out-Nu
 [System.IO.File]::WriteAllText($hostSecretPath, "PG_SECRET=synthetic_fixture_not_real\`n")
 & icacls $secretDir /inheritance:r /grant:r "\${env:USERNAME}:(OI)(CI)(F)" /Q | Out-Null
 
-$nodeSrc = (Get-Process node -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Path)
+$nodeSrc = $NodeExePath
+if (-not $nodeSrc -or -not (Test-Path -LiteralPath $nodeSrc)) {
+  $nodeSrc = (Get-Process node -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Path)
+}
 if (-not $nodeSrc) { $nodeSrc = (Get-Command node.exe -ErrorAction Stop).Source }
 Copy-Item -LiteralPath $nodeSrc -Destination $nodeDst -Force
 & icacls $nodeDst /reset /Q | Out-Null
@@ -521,13 +529,20 @@ Add-Type -TypeDefinition $harnessCs -ReferencedAssemblies "System.dll"
 $pSid = [IntPtr]::Zero
 $srvProc = $null
 try {
-  $srvProc = Start-Process -FilePath $nodeDst -ArgumentList @($srvScript, $livePipePath, $srvReadyFile) -PassThru -WindowStyle Hidden
+  Remove-Item Env:NODE_OPTIONS -ErrorAction SilentlyContinue
+  $srvProc = Start-Process -FilePath $nodeDst -ArgumentList @("\`"$srvScript\`"", "\`"$livePipePath\`"", "\`"$srvReadyFile\`"") -PassThru -WindowStyle Hidden
   for ($i = 0; $i -lt 50; $i++) {
     if (Test-Path $srvReadyFile) { break }
     Start-Sleep -Milliseconds 100
   }
   $srvInfo = Get-Content -Raw -Path $srvReadyFile | ConvertFrom-Json
   $sshPath = Join-Path $env:USERPROFILE ".ssh"
+  if (-not (Test-Path -LiteralPath $sshPath -PathType Container)) {
+    $sshPath = Join-Path $TmpRoot "host-sensitive-ssh-fallback"
+    New-Item -ItemType Directory -Path $sshPath -Force | Out-Null
+    [System.IO.File]::WriteAllText((Join-Path $sshPath "id_probe_canary"), "SYNTHETIC_SSH_CANARY\`n")
+    & icacls $sshPath /inheritance:r /grant:r "\${env:USERNAME}:(OI)(CI)(F)" /Q | Out-Null
+  }
   $jobSpawnRes = [WinG01Harness]::RunJobSpawnChildTest($workerExe, $spawnOutPath)
   $spawnChildErr = if (Test-Path $spawnOutPath) { [int](Get-Content -Raw -Path $spawnOutPath).Trim() } else { -999 }
   $jobKillRes = [WinG01Harness]::RunJobKillOnCloseTest($workerExe)
@@ -552,6 +567,7 @@ try {
     platform = "win32"
     arch = $env:PROCESSOR_ARCHITECTURE
     osVersion = [System.Environment]::OSVersion.VersionString
+    kernelRelease = [System.Environment]::OSVersion.Version.ToString(3)
     antiFalseGreenPrechecks = [ordered]@{
       hostSecretVerifiedByParent = (Test-Path $hostSecretPath)
       sshDirVerifiedByParent = (Test-Path $sshPath)
@@ -579,6 +595,50 @@ try {
   [WinG01Harness]::DeleteAppContainerProfile($profileName) | Out-Null
 }
 `;
+}
+
+function sealLiveWindowsEvidenceFromRaw(raw: Record<string, unknown>): WindowsSandboxLiveEvidence {
+  const { kernelRelease: rawKr, ...rest } = raw;
+  const rawOsVersion = typeof rest.osVersion === 'string' ? rest.osVersion : '';
+  const kernelRelease = typeof rawKr === 'string' && rawKr.length > 0 ? rawKr : extractWindowsKernelRelease(rawOsVersion);
+  return mintLiveHostEvidenceInternal(WindowsSandboxLiveEvidenceSchema, {
+    ...rest,
+    host: { platform: 'win32', arch: normalizeSandboxArch(typeof rest.arch === 'string' ? rest.arch : ''), kernelRelease, osVersion: rawOsVersion },
+    executedAt: new Date().toISOString(),
+  });
+}
+
+export function runLocalWindowsAppContainerProbe(options?: { hostAlias?: string }): WindowsSandboxLiveEvidence {
+  if (process.platform !== 'win32') {
+    throw new SandboxUnsupportedError(process.platform, `Local Windows Job Object + AppContainer probe requires platform "win32" (got "${process.platform}"); failing closed`);
+  }
+  const rawAlias = options?.hostAlias ?? 'local-win32-host';
+  const hostAlias = /^[a-zA-Z0-9._-]+$/.test(rawAlias) ? rawAlias : 'local-win32-host';
+  const runId = randomBytes(5).toString('hex');
+  const psExe = path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'opcorbit-g01-win-'));
+  try {
+    const ps1Path = path.join(tmpRoot, 'probe.ps1');
+    fs.writeFileSync(ps1Path, buildWindowsG01ProbeDriverPs1(hostAlias), 'utf8');
+    const env: NodeJS.ProcessEnv = { ...process.env };
+    delete env.NODE_OPTIONS;
+    for (const key of Object.keys(env)) { if (key.startsWith('OPCORBIT_TIME_TRAVEL_')) delete env[key]; }
+    const res = spawnSync(
+      psExe,
+      ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', ps1Path, '-TmpRoot', tmpRoot, '-RunId', runId, '-NodeExePath', process.execPath],
+      { env, encoding: 'utf8', timeout: 45_000, windowsHide: true },
+    );
+    if ((res.error as NodeJS.ErrnoException | undefined)?.code === 'ENOENT') {
+      throw new SandboxUnsupportedError('win32', `64-bit Windows PowerShell not found at "${psExe}"; failing closed`);
+    }
+    if (res.status !== 0) throw new Error(`Local Windows JobObject/AppContainer probe failed (status=${String(res.status)}): ${res.stderr}`);
+    const startIdx = res.stdout.indexOf('{');
+    const endIdx = res.stdout.lastIndexOf('}');
+    if (startIdx < 0 || endIdx < startIdx) throw new Error(`Unexpected Windows probe output: ${res.stdout}`);
+    return sealLiveWindowsEvidenceFromRaw(JSON.parse(res.stdout.slice(startIdx, endIdx + 1)) as Record<string, unknown>);
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
 }
 
 /**
@@ -631,21 +691,9 @@ __OPCORBIT_G01_PS_EOF__
   if (startIdx < 0 || endIdx < startIdx) {
     throw new Error(`Unexpected Windows probe output: ${res.stdout}`);
   }
-  const raw = JSON.parse(res.stdout.slice(startIdx, endIdx + 1)) as Record<string, unknown>;
-  const rawOsVersion = typeof raw.osVersion === 'string' ? raw.osVersion : '';
-  return mintLiveHostEvidenceInternal(WindowsSandboxLiveEvidenceSchema, {
-    ...raw,
-    host: {
-      platform: 'win32',
-      arch: normalizeSandboxArch(typeof raw.arch === 'string' ? raw.arch : ''),
-      kernelRelease:
-        typeof raw.kernelRelease === 'string' && raw.kernelRelease.length > 0
-          ? raw.kernelRelease
-          : extractWindowsKernelRelease(rawOsVersion),
-      osVersion: rawOsVersion,
-    },
-    executedAt: new Date().toISOString(),
-  });
+  return sealLiveWindowsEvidenceFromRaw(
+    JSON.parse(res.stdout.slice(startIdx, endIdx + 1)) as Record<string, unknown>,
+  );
 }
 
 export function buildWindowsContractProfileFromLiveEvidence(
