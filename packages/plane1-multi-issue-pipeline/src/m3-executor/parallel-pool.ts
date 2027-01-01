@@ -76,6 +76,7 @@ interface RunState {
   plan: BatchExecutionPlan;
   controller: AbortController;
   done: Promise<void>;
+  fencePromise?: Promise<unknown>;
   nextSlot: number;
 }
 
@@ -117,6 +118,7 @@ export class ParallelPool {
   private readonly workerTimeoutMs: number;
   private readonly clock: () => number;
   private readonly quotaLimits: QuotaClampLimits;
+  private workerCommandSeq = 0;
   private readonly runs = new Map<string, RunState>();
   private readonly repository = new InMemoryGitWorktreeRepository();
   private readonly manager = new WorktreeManager({ repository: this.repository });
@@ -209,51 +211,58 @@ export class ParallelPool {
     return [...this.runs.values()].map(({ snapshot }) => structuredClone(snapshot));
   }
 
+  private ensureFenced(state: RunState, reason: string): Promise<unknown> {
+    if (!state.fencePromise) {
+      state.fencePromise = this.sessionFenceRegistry.fenceSession({ sessionId: state.snapshot.runId, runId: state.snapshot.runId, policyEpoch: 1, reason });
+      void state.fencePromise.catch(() => {});
+    }
+    return state.fencePromise;
+  }
+
   async abortRun(runId: string, reason: string): Promise<PipelineRunSnapshot> {
     const state = this.runs.get(runId);
     if (!state) throw new Error('Unknown pipeline run');
-    if (state.controller.signal.aborted) {
-      await state.done;
-      return structuredClone(state.snapshot);
-    }
+    if (state.controller.signal.aborted) { await state.done; await state.fencePromise?.catch(() => {}); return structuredClone(state.snapshot); }
     if (!activeStatuses.has(state.snapshot.status)) return structuredClone(state.snapshot);
     state.snapshot.abortReason = reason;
+    const fence = this.ensureFenced(state, reason);
     state.controller.abort(new Error(reason));
-    await this.sessionFenceRegistry.fenceSession({ sessionId: runId, runId, policyEpoch: 1, reason });
-    await state.done;
+    await fence; await state.done;
     return structuredClone(state.snapshot);
   }
-
   async waitForRun(runId: string): Promise<PipelineRunSnapshot> {
-    const state = this.runs.get(runId);
-    if (!state) throw new Error('Unknown pipeline run');
-    await state.done;
-    return structuredClone(state.snapshot);
+    const state = this.runs.get(runId); if (!state) throw new Error('Unknown pipeline run');
+    await state.done; return structuredClone(state.snapshot);
   }
   async abortAllRuns(reason: string): Promise<void> {
-    await Promise.allSettled([...this.runs.values()].filter(({ snapshot }) => activeStatuses.has(snapshot.status)).map(({ snapshot }) => this.abortRun(snapshot.runId, reason)));
+    await Promise.allSettled([...this.runs.values()].map(async (s) => {
+      if (activeStatuses.has(s.snapshot.status)) await this.abortRun(s.snapshot.runId, reason).catch(() => {});
+      await Promise.allSettled([s.done, s.fencePromise]);
+    }));
   }
 
   private async execute(state: RunState, lease: LeaseExecutionContext): Promise<void> {
     const { repoSlug, runId } = state.snapshot;
     const schedulerAbort = new AbortController();
     const signal = AbortSignal.any([state.controller.signal, lease.signal, schedulerAbort.signal]);
-    let fencePromise: Promise<unknown> | undefined; let breachTriggered = false; let frozenByFailure = false;
+    let breachTriggered = false; let frozenByFailure = false;
     const triggerQuotaBreach = (triggerKind: BatchAbortTriggerKind, reason: string) => {
       if (breachTriggered || state.controller.signal.aborted) return;
       breachTriggered = true; state.snapshot.abortReason = reason;
-      this.options.onQuotaBreach?.({ runId, triggerKind, reason });
+      this.ensureFenced(state, reason);
       state.controller.abort(new Error(reason));
-      fencePromise = this.sessionFenceRegistry.fenceSession({ sessionId: runId, runId, policyEpoch: 1, reason });
+      try { this.options.onQuotaBreach?.({ runId, triggerKind, reason }); } catch { /* isolate observer error */ }
     };
     const unitExecutor = 'unitExecutor' in this.options ? this.options.unitExecutor : undefined;
     const families = [...new Set(state.plan.units.map((u) => typeof this.options.quotaFamily === 'function' ? this.options.quotaFamily(u) : this.options.quotaFamily))];
     const watchdog = this.options.abortOnQuotaBreach ? setInterval(() => {
       if (breachTriggered || state.controller.signal.aborted) return;
-      for (const providerFamily of families) {
-        const d = clampDispatchDecision(this.options.quotaGuard.evaluateDispatch({ requestId: `${runId}:watchdog:${providerFamily}`, providerFamily, nowMs: this.clock() }), this.quotaLimits);
-        if (!d.allowed) { triggerQuotaBreach(breachKind(d.decision), d.humanReason); return; }
-      }
+      try {
+        for (const providerFamily of families) {
+          const d = clampDispatchDecision(this.options.quotaGuard.evaluateDispatch({ requestId: `${runId}:watchdog:${providerFamily}`, providerFamily, nowMs: this.clock() }), this.quotaLimits);
+          if (!d.allowed) { triggerQuotaBreach(breachKind(d.decision), d.humanReason); return; }
+        }
+      } catch { /* isolate timer callback error */ }
     }, this.pollIntervalMs).unref() : undefined;
     try {
       if (state.plan.units.length === 0) {
@@ -298,6 +307,7 @@ export class ParallelPool {
             }
             if (!unitExecutor) {
               const pending = await (this.options as ParallelPoolOptions).reviewWipProvider.getPendingReviewCount(repoSlug, signal);
+              if (frozenByFailure || signal.aborted) break;
               if (!Number.isSafeInteger(pending) || pending < 0) throw new Error('Invalid pending review count');
               if (pending + active.size >= this.reviewWipLimit) {
                 for (const { snapshot } of todo) this.pause(snapshot, 'paused_wip_limit', 'Review WIP limit reached');
@@ -310,10 +320,12 @@ export class ParallelPool {
             let quota: SerialBucketLease | null = null;
             for (const [index, entry] of todo.entries()) {
               const outcome = await this.checkQuota(entry.unit, runId, signal);
+              if (frozenByFailure || signal.aborted) { if (outcome.kind === 'allowed') outcome.serialLease?.release(); break; }
               if (outcome.kind === 'allowed') { quota = outcome.serialLease; selected = index; break; }
               if (outcome.kind === 'breach' && this.options.abortOnQuotaBreach) { triggerQuotaBreach(outcome.triggerKind, outcome.reason); signal.throwIfAborted(); }
               this.pause(entry.snapshot, 'paused_quota', outcome.reason);
             }
+            if (frozenByFailure || signal.aborted) { quota?.release(); break; }
             const next = todo[selected];
             if (!next) {
               state.snapshot.status = active.size ? 'running' : 'paused';
@@ -335,6 +347,7 @@ export class ParallelPool {
               await this.wait(signal, active);
               continue;
             }
+            if (frozenByFailure || signal.aborted) { quota?.release(); await slot.release(); break; }
             todo.splice(selected, 1);
             state.snapshot.status = 'running';
             next.snapshot.status = 'running';
@@ -360,6 +373,7 @@ export class ParallelPool {
     } catch (error) {
       if (!signal.aborted) throw error;
       if (!state.controller.signal.aborted) throw error;
+      if (state.fencePromise) await state.fencePromise.catch(() => {});
       for (const unit of state.snapshot.units) {
         if (pendingStatuses.has(unit.status) || unit.status === 'running') {
           unit.status = 'aborted';
@@ -369,7 +383,7 @@ export class ParallelPool {
       state.snapshot.status = 'aborted';
     } finally {
       if (watchdog) clearInterval(watchdog);
-      if (fencePromise) await fencePromise;
+      if (state.fencePromise) await state.fencePromise.catch(() => {});
     }
   }
 
@@ -412,7 +426,7 @@ export class ParallelPool {
     runId: string, unitId: string, signal: AbortSignal) {
     await this.sessionFenceRegistry.assertResumeAllowed(runId);
     signal.throwIfAborted();
-    const workerId = `${runId}:${unitId}`;
+    const workerId = `${runId}:${unitId}:cmd-${++this.workerCommandSeq}`;
     const port = String(slot.port);
     const out = { text: '', bytes: 0, truncated: false }; const err = { text: '', bytes: 0, truncated: false };
     const push = (buf: typeof out, c: string) => {
@@ -427,9 +441,12 @@ export class ParallelPool {
       onStdout: (c) => push(out, c), onStderr: (c) => push(err, c),
     });
     const interruption = Promise.withResolvers<never>();
+    void interruption.promise.catch(() => {});
     let termination: Promise<ProcessGroupTerminationReport> | undefined;
     let timedOut = false; let confirmedZeroOrphans = false; let slaExceeded = false; let reported = false;
-    const reportOnce = (r: ProcessGroupTerminationReport | null | undefined) => { if (r && !reported) { reported = true; this.options.onTerminationReport?.(r); } };
+    const reportOnce = (r: ProcessGroupTerminationReport | null | undefined) => {
+      if (r && !reported) { reported = true; try { this.options.onTerminationReport?.(r); } catch { /* isolate observer error */ } }
+    };
     const terminate = (reason: TerminationReason) => {
       if (termination || handle.child.exitCode !== null || handle.child.signalCode !== null) return;
       timedOut = reason === 'worker_timeout';
@@ -476,15 +493,30 @@ export class ParallelPool {
     try {
       signal.throwIfAborted();
       if (unitExecutor) {
-        await unitExecutor({
+        const activeCmds = new Set<Promise<unknown>>();
+        const exec = Promise.resolve().then(() => unitExecutor({
           repoSlug, runId, unit: structuredClone(unit), slot, signal,
-          runSupervisedCommand: async (command, cwd) => {
-            const { permissionViolation: _, ...output } = await this.runWorker(command, cwd ?? slot.tmpDir, slot, runId, unit.unitId, signal);
-            return output;
+          runSupervisedCommand: (command, cwd) => {
+            const p = this.runWorker(command, cwd ?? slot.tmpDir, slot, runId, unit.unitId, signal).then(({ permissionViolation: _, ...o }) => o);
+            activeCmds.add(p); return p.finally(() => { activeCmds.delete(p); });
           },
+        }));
+        void exec.catch(() => {});
+        let onAbort: (() => void) | undefined;
+        const abortRace = new Promise<never>((_, reject) => {
+          onAbort = () => {
+            void Promise.allSettled([...activeCmds]).then(async () => {
+              let g: ReturnType<typeof setTimeout> | undefined;
+              await Promise.race([exec.catch(() => {}), new Promise<void>((r) => { g = setTimeout(r, 150).unref(); })]);
+              if (g) clearTimeout(g);
+              reject(signal.reason instanceof Error ? signal.reason : new Error('Aborted'));
+            });
+          };
+          if (signal.aborted) onAbort(); else signal.addEventListener('abort', onAbort, { once: true });
         });
-        signal.throwIfAborted();
-        return;
+        void abortRace.catch(() => {});
+        try { await Promise.race([exec, abortRace]); } finally { if (onAbort) signal.removeEventListener('abort', onAbort); }
+        signal.throwIfAborted(); return;
       }
       const gitOptions = this.options as ParallelPoolOptions;
       const { repoId, worktreeRoot, gitDir, baseSha } = gitCtx!;

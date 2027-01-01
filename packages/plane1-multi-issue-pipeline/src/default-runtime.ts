@@ -103,13 +103,20 @@ export function createDefaultMipRuntime(options: DefaultMipRuntimeOptions = {}):
       recordQuotaReadings: (readings) => rawGuard.recordReadings(readings),
       validateConflictDomains: (units) => buildTopologicalWaves(units),
       createUnitPool: (poolOpts) => {
-        const pool = new ParallelPool({ ...shared, ...poolOpts, approvalVerifier: verifier, portRangeBase: poolOpts.portRangeBase ?? options.batchPortRangeBase ?? 21_000 });
+        const defined = Object.fromEntries(Object.entries(poolOpts).filter(([, v]) => v !== undefined)) as DefaultMipUnitPoolOptions;
+        const cap = defined.hardCapPercent !== undefined ? Math.min(assertQuotaLimit(defined.hardCapPercent, DEFAULT_HARD_CAP_PERCENT, 'hardCapPercent'), hardCapPercent) : hardCapPercent;
+        const vel = defined.velocityRedPp !== undefined ? Math.min(assertQuotaLimit(defined.velocityRedPp, DEFAULT_VELOCITY_RED_PP, 'velocityRedPp'), velocityRedPp) : velocityRedPp;
+        const pool = new ParallelPool({
+          ...shared, ...defined, quotaGuard: rawGuard, supervisor, sessionFenceRegistry, approvalVerifier: verifier,
+          hardCapPercent: cap, velocityRedPp: vel, failClosedOnMissingTelemetry: failClosedOnMissingTelemetry || (defined.failClosedOnMissingTelemetry ?? false),
+          portRangeBase: defined.portRangeBase ?? options.batchPortRangeBase ?? 21_000,
+        });
         unitPools.add(pool); return pool;
       },
       dispose: () => (disposed ??= (async () => {
         const runs = await service.listRuns();
         await Promise.allSettled([
-          ...runs.filter((r) => r.status === 'running' || r.status === 'paused').map((r) => service.abortRun({ runId: r.runId, reason: 'runtime_disposed' })),
+          ...runs.filter((r) => r.status === 'running' || r.status === 'paused' || r.status === 'aborted').map((r) => service.abortRun({ runId: r.runId, reason: 'runtime_disposed' })),
           ...[...unitPools].map((pool) => pool.abortAllRuns('runtime_disposed')),
         ]);
         if (ownsStateDirectory) await rm(stateDirectory, { recursive: true, force: true });

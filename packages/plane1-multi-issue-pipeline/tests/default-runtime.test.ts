@@ -6,6 +6,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { isPidAlive, type ProcessGroupTerminationReport }
   from '../../plane1-runtime-guard/src/process-group-supervisor';
 import { QuotaVelocityGuard } from '../../plane1-runtime-guard/src/quota-velocity-guard';
+import { FileBackedSessionFenceStore, SessionFenceRegistry, type SessionFenceRecord, type SessionFenceStore }
+  from '../../plane1-runtime-guard/src/session-fence';
 import type { QuotaBucketReading, QuotaProviderFamily } from '../../plane1-runtime-guard/src/types';
 import {
   buildBatchExecutionPlan, createDefaultMipRuntime, INTERNAL_SELF_USE_NOTICE_54_CHARS,
@@ -429,6 +431,293 @@ describe('PR-7a default MIP runtime, quota clamp, non-Git pool & fail-closed gat
     } finally {
       await gatedRt.dispose();
       await harness.close();
+    }
+  });
+
+  it('R2-1 (PN-R1-01/PG-R1-04): strips undefined keys and prevents child unit pools from relaxing parent quota limits', async () => {
+    let nowMs = Date.now();
+    const relaxedGuard = new QuotaVelocityGuard({ hardCapPercent: 99, velocityRedPp: 50, failClosedOnMissingTelemetry: false });
+    const runtime = createDefaultMipRuntime({
+      quotaGuard: relaxedGuard, clock: () => nowMs, pollIntervalMs: 25, hardCapPercent: 85, velocityRedPp: 12,
+    });
+    try {
+      expect(() => runtime.createUnitPool({ hardCapPercent: 95, unitExecutor: async () => {} })).toThrow(RangeError);
+      expect(() => runtime.createUnitPool({ hardCapPercent: Number.NaN, unitExecutor: async () => {} })).toThrow(RangeError);
+      expect(() => runtime.createUnitPool({ velocityRedPp: 20, unitExecutor: async () => {} })).toThrow(RangeError);
+
+      let execCount = 0;
+      const poolUndef = runtime.createUnitPool({
+        quotaFamily: undefined, failClosedOnMissingTelemetry: undefined, clock: undefined,
+        hardCapPercent: undefined, velocityRedPp: undefined, abortOnQuotaBreach: true, maxConcurrency: 1,
+        unitExecutor: async () => { execCount += 1; },
+      });
+      const poolRelax = runtime.createUnitPool({
+        failClosedOnMissingTelemetry: false, hardCapPercent: 90, velocityRedPp: 15, abortOnQuotaBreach: true, maxConcurrency: 1,
+        unitExecutor: async () => { execCount += 1; },
+      });
+
+      const rMiss1 = await poolUndef.start(makePlan(nowMs, 1, 'fixtures/r2-undef-miss'));
+      const rMiss2 = await poolRelax.start(makePlan(nowMs, 1, 'fixtures/r2-relax-miss'));
+      expect((await poolUndef.waitForRun(rMiss1.runId)).status).toBe('aborted');
+      expect((await poolRelax.waitForRun(rMiss2.runId)).status).toBe('aborted');
+      expect(execCount).toBe(0);
+
+      relaxedGuard.recordReadings([makeReading(nowMs, { usedPercent: 86, remainingPercent: 14 })]);
+      const rCap1 = await poolUndef.start(makePlan(nowMs, 1, 'fixtures/r2-undef-cap'));
+      const rCap2 = await poolRelax.start(makePlan(nowMs, 1, 'fixtures/r2-relax-cap'));
+      expect((await poolUndef.waitForRun(rCap1.runId)).status).toBe('aborted');
+      expect((await poolRelax.waitForRun(rCap2.runId)).status).toBe('aborted');
+      expect(execCount).toBe(0);
+
+      nowMs += 1_000;
+      relaxedGuard.recordReadings([makeReading(nowMs, { usedPercent: 20, remainingPercent: 80 })]);
+      const rOk1 = await poolUndef.start(makePlan(nowMs, 1, 'fixtures/r2-undef-ok'));
+      const rOk2 = await poolRelax.start(makePlan(nowMs, 1, 'fixtures/r2-relax-ok'));
+      expect((await poolUndef.waitForRun(rOk1.runId)).status).toBe('completed');
+      expect((await poolRelax.waitForRun(rOk2.runId)).status).toBe('completed');
+      expect(execCount).toBe(2);
+    } finally {
+      await runtime.dispose();
+    }
+  });
+
+  it('R2-2 (PN-R1-02/PG-R1-01/Bugbot#1): isolates throwing callbacks and fence persistence errors without crashing', async () => {
+    const uncaught: unknown[] = [];
+    const unhandled: unknown[] = [];
+    const onUncaught = (e: unknown) => uncaught.push(e);
+    const onUnhandled = (e: unknown) => unhandled.push(e);
+    process.on('uncaughtException', onUncaught);
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      let nowMs = Date.now();
+      const rt1 = createDefaultMipRuntime({ clock: () => nowMs, pollIntervalMs: 25 });
+      const marker1 = join(rt1.stateDirectory, 'r2-cb-pids.json');
+      try {
+        rt1.recordQuotaReadings([makeReading(nowMs, { usedPercent: 30 })]);
+        const pool1 = rt1.createUnitPool({
+          maxConcurrency: 1, pollIntervalMs: 25, abortOnQuotaBreach: true,
+          onQuotaBreach: () => { throw new Error('observer boom'); },
+          onTerminationReport: () => { throw new Error('report boom'); },
+          unitExecutor: async (ctx) => { await ctx.runSupervisedCommand(stubbornProcessTreeCommand(marker1)); },
+        });
+        const run1 = await pool1.start(makePlan(nowMs, 1, 'fixtures/r2-cb-throw'));
+        const [p1, g1] = await waitPids(marker1);
+        const t0 = performance.now();
+        nowMs += 1_000;
+        rt1.recordQuotaReadings([makeReading(nowMs, { usedPercent: 91, remainingPercent: 9 })]);
+        const done1 = await pool1.waitForRun(run1.runId);
+        expect(performance.now() - t0).toBeLessThan(5_000);
+        expect(done1.status).toBe('aborted');
+        expect(isPidAlive(p1)).toBe(false);
+        expect(isPidAlive(g1)).toBe(false);
+        await expect(rt1.sessionFenceRegistry.assertResumeAllowed(run1.runId)).rejects.toMatchObject({ code: 'ERR_SESSION_FENCED' });
+      } finally {
+        await rt1.dispose();
+      }
+
+      const failingStore: SessionFenceStore = {
+        async putAtomic(rec) {
+          if (!rec.sessionId.includes(':cmd-')) throw new Error('simulated run fence disk failure');
+          return rec;
+        },
+        async get() { return null; },
+        async has() { return false; },
+        async list() { return []; },
+      };
+      const failingFenceRegistry = new SessionFenceRegistry({ store: failingStore });
+      const rt2 = createDefaultMipRuntime({ clock: () => nowMs, pollIntervalMs: 25, sessionFenceRegistry: failingFenceRegistry });
+      const marker2 = join(rt2.stateDirectory, 'r2-fence-fail.json');
+      try {
+        rt2.recordQuotaReadings([makeReading(nowMs, { usedPercent: 30 })]);
+        const pool2 = rt2.createUnitPool({
+          maxConcurrency: 1, pollIntervalMs: 25, abortOnQuotaBreach: true,
+          unitExecutor: async (ctx) => { await ctx.runSupervisedCommand(stubbornProcessTreeCommand(marker2)); },
+        });
+        const run2 = await pool2.start(makePlan(nowMs, 1, 'fixtures/r2-fence-fail'));
+        const [p2, g2] = await waitPids(marker2);
+        nowMs += 1_000;
+        rt2.recordQuotaReadings([makeReading(nowMs, { usedPercent: 92, remainingPercent: 8 })]);
+        const done2 = await pool2.waitForRun(run2.runId);
+        expect(done2.status).toBe('aborted');
+        expect(isPidAlive(p2)).toBe(false);
+        expect(isPidAlive(g2)).toBe(false);
+      } finally {
+        await rt2.dispose();
+      }
+
+      const alwaysFailStore: SessionFenceStore = {
+        async putAtomic() { throw new Error('unconditional fence failure'); },
+        async get() { return null; },
+        async has() { return false; },
+        async list() { return []; },
+      };
+      const rt3 = createDefaultMipRuntime({
+        clock: () => nowMs, pollIntervalMs: 25, sessionFenceRegistry: new SessionFenceRegistry({ store: alwaysFailStore }),
+      });
+      try {
+        rt3.recordQuotaReadings([makeReading(nowMs, { usedPercent: 30 })]);
+        const entered = Promise.withResolvers<void>();
+        const pool3 = rt3.createUnitPool({
+          maxConcurrency: 1, pollIntervalMs: 25, abortOnQuotaBreach: true,
+          unitExecutor: async (ctx) => {
+            entered.resolve();
+            await new Promise<void>((_, rej) => ctx.signal.addEventListener('abort', () => rej(new Error('aborted')), { once: true }));
+          },
+        });
+        const run3 = await pool3.start(makePlan(nowMs, 1, 'fixtures/r2-fence-unconditional'));
+        await entered.promise;
+        nowMs += 1_000;
+        rt3.recordQuotaReadings([makeReading(nowMs, { usedPercent: 93, remainingPercent: 7 })]);
+        expect((await pool3.waitForRun(run3.runId)).status).toBe('aborted');
+      } finally {
+        await rt3.dispose();
+      }
+      await new Promise((r) => setTimeout(r, 30));
+      expect(uncaught).toEqual([]);
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off('uncaughtException', onUncaught);
+      process.off('unhandledRejection', onUnhandled);
+    }
+  });
+
+  it('R2-3 (PN-R1-03): waits for slow fence persistence before dispose deletes owned stateDirectory', async () => {
+    const nowMs = Date.now();
+    let innerStore: FileBackedSessionFenceStore | undefined;
+    let stateDir = '';
+    const slowStore: SessionFenceStore = {
+      async putAtomic(rec: SessionFenceRecord) {
+        await new Promise((r) => setTimeout(r, 60));
+        innerStore ??= new FileBackedSessionFenceStore(join(stateDir, 'session-fences.json'));
+        return innerStore.putAtomic(rec);
+      },
+      async get(id) { return innerStore ? innerStore.get(id) : null; },
+      async has(id) { return innerStore ? innerStore.has(id) : false; },
+      async list() { return innerStore ? innerStore.list() : []; },
+    };
+    const runtime = createDefaultMipRuntime({ clock: () => nowMs, pollIntervalMs: 25, sessionFenceRegistry: new SessionFenceRegistry({ store: slowStore }) });
+    stateDir = runtime.stateDirectory;
+    runtime.recordQuotaReadings([makeReading(nowMs, { usedPercent: 25 })]);
+    const started = Promise.withResolvers<void>();
+    const pool = runtime.createUnitPool({
+      maxConcurrency: 1, pollIntervalMs: 25,
+      unitExecutor: async (ctx) => {
+        started.resolve();
+        await new Promise<void>((_, rej) => ctx.signal.addEventListener('abort', () => rej(new Error('aborted')), { once: true }));
+      },
+    });
+    const run = await pool.start(makePlan(nowMs, 1, 'fixtures/r2-slow-fence'));
+    await started.promise;
+    const abortP = pool.abortRun(run.runId, 'slow_fence_abort');
+    const disposeP = runtime.dispose();
+    await Promise.all([abortP, disposeP]);
+    await new Promise((r) => setTimeout(r, 90));
+    await expect(access(stateDir)).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it('R2-4 (PG-R1-02): bounds abortRun and dispose for uncooperative unitExecutors and releases port slots', async () => {
+    const nowMs = Date.now();
+    const runtime = createDefaultMipRuntime({ clock: () => nowMs, pollIntervalMs: 25 });
+    try {
+      runtime.recordQuotaReadings([makeReading(nowMs, { usedPercent: 20 })]);
+      const entered1 = Promise.withResolvers<void>();
+      let firstRun = true;
+      const pool = runtime.createUnitPool({
+        maxConcurrency: 1, pollIntervalMs: 25,
+        unitExecutor: async () => {
+          if (firstRun) { firstRun = false; entered1.resolve(); await new Promise(() => {}); }
+        },
+      });
+      const r1 = await pool.start(makePlan(nowMs, 1, 'fixtures/r2-hang-1'));
+      await entered1.promise;
+      const t0 = performance.now();
+      const aborted = await pool.abortRun(r1.runId, 'uncooperative_abort');
+      expect(performance.now() - t0).toBeLessThan(1_000);
+      expect(aborted.status).toBe('aborted');
+
+      const r2 = await pool.start(makePlan(nowMs, 1, 'fixtures/r2-hang-followup'));
+      expect((await pool.waitForRun(r2.runId)).status).toBe('completed');
+
+      const entered2 = Promise.withResolvers<void>();
+      const hangPool = runtime.createUnitPool({
+        maxConcurrency: 1, pollIntervalMs: 25,
+        unitExecutor: async () => { entered2.resolve(); await new Promise(() => {}); },
+      });
+      await hangPool.start(makePlan(nowMs, 1, 'fixtures/r2-hang-dispose'));
+      await entered2.promise;
+      const t1 = performance.now();
+      await runtime.dispose();
+      expect(performance.now() - t1).toBeLessThan(1_000);
+      await expect(access(runtime.stateDirectory)).rejects.toMatchObject({ code: 'ENOENT' });
+    } finally {
+      await runtime.dispose();
+    }
+  });
+
+  it('R2-5 (Bugbot#2): re-checks freezeOnUnitFailure after async dispatch awaits so queued units never start', async () => {
+    const nowMs = Date.now();
+    const guard = new QuotaVelocityGuard();
+    const origAcquire = guard.evaluateAndAcquireDispatch.bind(guard);
+    const u1Failed = Promise.withResolvers<void>();
+    let u3Blocked = false;
+    guard.evaluateAndAcquireDispatch = async (req) => {
+      if (req.requestId.endsWith(':unit-3')) { u3Blocked = true; await u1Failed.promise; }
+      return origAcquire(req);
+    };
+    const runtime = createDefaultMipRuntime({ quotaGuard: guard, clock: () => nowMs, pollIntervalMs: 25 });
+    try {
+      runtime.recordQuotaReadings([makeReading(nowMs, { usedPercent: 20 })]);
+      const dispatched: string[] = [];
+      const u2Started = Promise.withResolvers<void>();
+      const pool = runtime.createUnitPool({
+        maxConcurrency: 2, pollIntervalMs: 25, freezeOnUnitFailure: true,
+        unitExecutor: async (ctx) => {
+          dispatched.push(ctx.unit.unitId);
+          if (ctx.unit.unitId === 'unit-1') {
+            await u2Started.promise;
+            await poll(() => u3Blocked, (v) => v);
+            setTimeout(() => u1Failed.resolve(), 30).unref();
+            throw new Error('u1 failed while u3 awaited quota');
+          }
+          if (ctx.unit.unitId === 'unit-2') {
+            u2Started.resolve();
+          }
+        },
+      });
+      const run = await pool.start(makePlan(nowMs, 3, 'fixtures/r2-freeze-race'));
+      const done = await pool.waitForRun(run.runId);
+      expect(done.status).toBe('failed');
+      expect(dispatched).not.toContain('unit-3');
+      expect(done.units.find((u) => u.unitId === 'unit-3')?.status).toBe('pending');
+    } finally {
+      u1Failed.resolve();
+      await runtime.dispose();
+    }
+  });
+
+  it('R2-6 (Bugbot#4/PN-R1-04): isolates concurrent and sequential runSupervisedCommand calls within one unit', async () => {
+    const nowMs = Date.now();
+    const runtime = createDefaultMipRuntime({ clock: () => nowMs, pollIntervalMs: 25 });
+    try {
+      runtime.recordQuotaReadings([makeReading(nowMs, { usedPercent: 20 })]);
+      const outputs: string[] = [];
+      const pool = runtime.createUnitPool({
+        maxConcurrency: 1, pollIntervalMs: 25,
+        unitExecutor: async (ctx) => {
+          const [a, b] = await Promise.all([
+            ctx.runSupervisedCommand({ command: process.execPath, args: ['-e', 'setTimeout(() => process.stdout.write("cmd-a"), 40)'] }),
+            ctx.runSupervisedCommand({ command: process.execPath, args: ['-e', 'setTimeout(() => process.stdout.write("cmd-b"), 20)'] }),
+          ]);
+          const c = await ctx.runSupervisedCommand({ command: process.execPath, args: ['-e', 'process.stdout.write("cmd-c")'] });
+          expect([a.exitCode, b.exitCode, c.exitCode]).toEqual([0, 0, 0]);
+          outputs.push(a.stdout, b.stdout, c.stdout);
+        },
+      });
+      const run = await pool.start(makePlan(nowMs, 1, 'fixtures/r2-multi-cmd'));
+      expect((await pool.waitForRun(run.runId)).status).toBe('completed');
+      expect(outputs).toEqual(['cmd-a', 'cmd-b', 'cmd-c']);
+    } finally {
+      await runtime.dispose();
     }
   });
 });
