@@ -249,7 +249,11 @@ export class ByosDriverRegistry {
 
   async abortAll(reason = 'registry_abort_all'): Promise<void> {
     const pending = [...this.activeTurns.values()].map((turn) => turn.cancel(reason));
-    await Promise.all([...pending, this.processGroupController.terminateAll?.(reason)]);
+    const results = await Promise.allSettled([
+      ...pending, this.processGroupController.terminateAll?.(reason),
+    ]);
+    const failure = results.find((result) => result.status === 'rejected');
+    if (failure) throw failure.reason;
   }
 
   private async collectOutcome(

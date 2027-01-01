@@ -1,4 +1,6 @@
-import { spawnSync } from 'node:child_process';
+import { spawnSync, type ChildProcess } from 'node:child_process';
+import { channel } from 'node:diagnostics_channel';
+import { getEventListeners } from 'node:events';
 import { inspect } from 'node:util';
 import { redactDriverDiagnostic } from '../src/errors';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -946,6 +948,60 @@ describe('R2 signal and cleanup regressions', () => {
       }
     },
   );
+
+  it('waits for child close and lease release when abortAll shares the handle rejection', async () => {
+    // Each ID must be the first retry while the old consumer is still paused.
+    for (const runId of [turn.runId, 'other']) {
+      let now = 0;
+      const breaker = new DriverCircuitBreaker({ now: () => now, cooldownMs: 100, failureThreshold: 1 });
+      breaker.recordFailure('grok', protocolFailure);
+      now = 100;
+      const failure = new Error('shared cleanup failure');
+      let shared: Promise<void> | undefined;
+      const terminate = vi.fn(() => shared ??= Promise.reject<void>(failure));
+      const terminateAll = vi.fn(() => terminate());
+      let pid = 0;
+      let closed = false;
+      const children = channel('child_process');
+      const observe = (message: unknown) => {
+        const child = (message as { process: ChildProcess }).process;
+        child.once('close', () => { if (child.pid === pid) closed = true; });
+      };
+      const registry = createDefaultByosDriverRegistry({
+        grok: { binaryPath: FIXTURE_PATHS.grok }, circuitBreaker: breaker,
+        processGroupController: {
+          registerProcess(params) {
+            pid = params.pid;
+            return { ...params, terminate };
+          },
+          terminateRun: terminate,
+          terminateAll,
+        },
+      });
+      const caller = new AbortController();
+      const old = registry.runTurn('grok', {
+        ...turn, prompt: 'SCENARIO:hang_timeout', abortSignal: caller.signal,
+      })[Symbol.asyncIterator]();
+      children.subscribe(observe);
+      try {
+        await expect(old.next()).resolves.toMatchObject({ value: { type: 'session_started' } });
+        expect(closed).toBe(false);
+        expect(getEventListeners(caller.signal, 'abort')).toHaveLength(1);
+        await expect(registry.abortAll()).rejects.toBe(failure);
+        expect(closed).toBe(true);
+        expect(getEventListeners(caller.signal, 'abort')).toHaveLength(0);
+        expect(() => process.kill(pid, 0)).toThrow(expect.objectContaining({ code: 'ESRCH' }));
+        expect(terminate).toHaveBeenCalledTimes(2);
+        expect(terminateAll.mock.results[0]?.value).toBe(terminate.mock.results[0]?.value);
+        await expect(registry.runTurnWithFallbackDecision('grok', { ...turn, runId }))
+          .resolves.toMatchObject({ outcome: 'completed' });
+        expect(registry.getCircuitState('grok').state).toBe('closed');
+      } finally {
+        children.unsubscribe(observe);
+        await old.return?.();
+      }
+    }
+  });
 
   it('terminates a still-live child before returning an early controller rejection', async () => {
     const registry = createDefaultByosDriverRegistry({ grok: { binaryPath: FIXTURE_PATHS.grok } });
