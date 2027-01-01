@@ -61,8 +61,9 @@ const CREDENTIAL_KEY = String.raw`(?<![\w-])(?:[\w-]*(?:api[_-]?key|(?:auth|acce
 // Stderr excerpts can end before a closing quote.
 const CREDENTIAL_VALUE = String.raw`(?:"(?:\\[^\r\n]|[^"\\\r\n])*(?:"|\\?(?=[\r\n]|$))|'(?:\\[^\r\n]|[^'\\\r\n])*(?:'|\\?(?=[\r\n]|$))|[^\s"',;}]+)`;
 const AUTH_CREDENTIAL = String.raw`(?:Digest[ \t]+[^\r\n]+|(?:Bearer|Basic)[ \t]+${CREDENTIAL_VALUE})`;
+const STANDALONE_CREDENTIAL_KEY = String.raw`(?<![A-Za-z0-9_])(?:api[_-]?key|private[_-]?key|(?:auth|access|refresh)[_-]token|credentials?)`;
 const CREDENTIAL_ARGUMENT = new RegExp(
-  String.raw`(${CREDENTIAL_KEY}["']?[ \t]*[:=][ \t]*|(?=--)${CREDENTIAL_KEY}[ \t]+)(?:${AUTH_CREDENTIAL}|${CREDENTIAL_VALUE})`,
+  String.raw`(${CREDENTIAL_KEY}["']?[ \t]*[:=][ \t]*|(?:(?=--)${CREDENTIAL_KEY}|${STANDALONE_CREDENTIAL_KEY})[ \t]+)(?:${AUTH_CREDENTIAL}|${CREDENTIAL_VALUE})`,
   'gi',
 );
 const STANDALONE_AUTH_CREDENTIAL = new RegExp(String.raw`\b${AUTH_CREDENTIAL}`, 'gi');
@@ -74,21 +75,49 @@ export function redactDriverDiagnostic(message: string): string {
     .replace(STANDALONE_AUTH_CREDENTIAL, '[REDACTED]');
 }
 
-// Keep clean Error identity (including typed errors). Never retain an unchecked tail.
-function sanitizeCause(value: unknown, seen = new Set<Error>()): unknown {
-  if (value === undefined) return undefined;
+const MAX_CAUSE_DEPTH = 4;
+const MAX_AGGREGATE_ERRORS = 16;
+
+// Keep clean Error identity. Only ancestors are cycles, not shared siblings.
+function sanitizeCause(value: unknown, depth = 0, seen = new Set<Error>()): unknown {
+  if (value === undefined || value === null || typeof value === 'boolean' ||
+      typeof value === 'number' || typeof value === 'bigint') return value;
+  if (typeof value === 'string') return redactDriverDiagnostic(value);
   if (!(value instanceof Error)) return redactDriverDiagnostic(String(value));
-  if (seen.size >= 4 || seen.has(value)) return '[REDACTED]';
+  if (depth >= MAX_CAUSE_DEPTH || seen.has(value)) return '[REDACTED]';
+
   seen.add(value);
   const { name, message, stack, cause } = value;
   const safeName = redactDriverDiagnostic(name);
   const safeMessage = redactDriverDiagnostic(message);
-  const safeStack = stack === undefined ? undefined : redactDriverDiagnostic(stack);
-  const safeCause = sanitizeCause(cause, seen);
-  if (safeName === name && safeMessage === message && safeStack === stack && safeCause === cause) {
-    return value;
+  const safeStack = typeof stack === 'string' ? redactDriverDiagnostic(stack) : undefined;
+  const safeCause = cause === undefined ? undefined : sanitizeCause(cause, depth + 1, seen);
+  const errors = (value as Error & { errors?: unknown }).errors;
+  let safeErrors: unknown[] | undefined;
+  let errorsChanged = false;
+  if (Array.isArray(errors)) {
+    safeErrors = [];
+    for (let i = 0; i < Math.min(errors.length, MAX_AGGREGATE_ERRORS); i++) {
+      const original = errors[i];
+      const safe = sanitizeCause(original, depth + 1, seen);
+      safeErrors.push(safe);
+      if (!Object.is(safe, original)) errorsChanged = true;
+    }
+    if (errors.length > MAX_AGGREGATE_ERRORS) {
+      safeErrors.push('[REDACTED]');
+      errorsChanged = true;
+    }
   }
-  const copy = new Error(safeMessage, safeCause === undefined ? undefined : { cause: safeCause });
+  seen.delete(value);
+
+  if (!errorsChanged && safeName === name && safeMessage === message &&
+      safeStack === stack && Object.is(safeCause, cause)) return value;
+
+  const options = 'cause' in value ? { cause: safeCause } : undefined;
+  const copy = value instanceof AggregateError
+    ? new AggregateError(safeErrors ?? [], safeMessage, options)
+    : new Error(safeMessage, options);
+  if (safeErrors && !(value instanceof AggregateError)) Object.assign(copy, { errors: safeErrors });
   copy.name = safeName;
   copy.stack = safeStack;
   return copy;

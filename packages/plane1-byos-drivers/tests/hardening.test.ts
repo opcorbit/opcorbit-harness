@@ -314,6 +314,13 @@ describe('Round 1 review regressions', () => {
     '--password ',
     'token=',
     'key:',
+    'credential ',
+    'private_key ',
+    'credentials\t',
+    'api_key ',
+    'auth-token ',
+    'access_token ',
+    'refresh-token ',
     '--credential ',
     'credential=',
     '--secret ',
@@ -831,5 +838,205 @@ describe('Grok routing and diagnostic boundaries', () => {
   it('strips the leading UTF-8 BOM from the first JSON frame', () => {
     const framer = new NdjsonLineFramer({ driverId: 'grok' });
     expect(framer.push(Buffer.from('\uFEFF{"a":1}\n'))).toEqual(['{"a":1}']);
+  });
+});
+
+describe('R2 signal and cleanup regressions', () => {
+  it('rejects spread signal copies at all seven entry points with one read and zero spawns', () => {
+    const { binaryPath, marker } = makeBinary("console.log('grok 2.0.25');");
+    checkIsolatedNode(`
+      import { probeBinaryVersion, spawnManagedSubprocess, DefaultProcessGroupController } from './src/index.ts';
+      const binaryPath = ${JSON.stringify(binaryPath)};
+      const registry = createDefaultByosDriverRegistry({
+        agy: { binaryPath }, codex: { binaryPath }, grok: { binaryPath },
+      });
+      const calls = [
+        args => probeBinaryVersion(args),
+        args => spawnManagedSubprocess(args),
+        ...['agy', 'codex', 'grok'].map(id => args => registry.get(id).probeCapabilities(args)),
+        args => registry.healthCheck('grok', args),
+        args => registry.runTurn('grok', args)[Symbol.asyncIterator]().next(),
+      ];
+      for (const call of calls) {
+        const copy = { ...new AbortController().signal };
+        let reads = 0;
+        const args = {
+          binaryPath, driverId: 'grok', runId: 'spread', prompt: 'test', args: [], env: {},
+          cwd: process.cwd(), timeoutMs: 2000, onFatalInterrupt() {},
+          processGroupController: new DefaultProcessGroupController(),
+          get abortSignal() { reads++; return copy; },
+        };
+        await assert.rejects(async () => call(args), { code: 'ERR_INVALID_ABORT_SIGNAL', httpStatus: 422 });
+        assert.equal(reads, 1);
+      }
+    `);
+    expect(existsSync(marker)).toBe(false);
+  });
+
+  it.each(['abortTurn', 'abortAll', 'signal'])(
+    'releases a paused trial even when cleanup rejects after %s killed the process',
+    async (action) => {
+      let now = 0;
+      let pid = 0;
+      const groups = new DefaultProcessGroupController();
+      const breaker = new DriverCircuitBreaker({ now: () => now, cooldownMs: 100, failureThreshold: 1 });
+      const registry = createDefaultByosDriverRegistry({
+        grok: { binaryPath: FIXTURE_PATHS.grok }, circuitBreaker: breaker, processGroupController: groups,
+      });
+      breaker.recordFailure('grok', protocolFailure);
+      now = 100;
+      const caller = new AbortController();
+      const failure = new Error('cleanup-report-rejected');
+      let reported = false;
+      const hang = { ...turn, prompt: 'SCENARIO:hang_timeout' };
+      const old = registry.runTurn('grok', {
+        ...hang, abortSignal: caller.signal,
+        processGroupController: {
+          registerProcess(params) {
+            pid = params.pid;
+            const handle = groups.registerProcess(params);
+            return {
+              ...handle,
+              async terminate(signal, graceMs) {
+                await handle.terminate(signal, graceMs);
+                reported = true;
+                throw failure;
+              },
+            };
+          },
+          terminateRun: (id, reason) => groups.terminateRun(id, reason),
+        },
+      })[Symbol.asyncIterator]();
+      try {
+        await expect(old.next()).resolves.toMatchObject({ value: { type: 'session_started' } });
+        expect(groups.getActiveCount()).toBe(1);
+        if (action === 'signal') {
+          caller.abort();
+          await vi.waitFor(() => expect(reported).toBe(true));
+        } else {
+          const cancel = action === 'abortAll' ? registry.abortAll() : registry.abortTurn('grok', turn.runId);
+          await expect(cancel).rejects.toBe(failure);
+        }
+        expect(reported).toBe(true);
+        expect(groups.getActiveCount()).toBe(0);
+        expect(() => process.kill(pid, 0)).toThrow(expect.objectContaining({ code: 'ESRCH' }));
+        await expect(registry.healthCheck('grok')).resolves.toMatchObject({ activeRunCount: 0 });
+        for (const runId of [turn.runId, 'other']) {
+          await expect(registry.runTurnWithFallbackDecision('grok', { ...turn, runId }))
+            .resolves.toMatchObject({ outcome: 'completed' });
+          expect(registry.getCircuitState('grok').state).toBe('closed');
+        }
+        breaker.recordFailure('grok', protocolFailure);
+        now += 100;
+        const newer = registry.runTurn('grok', hang)[Symbol.asyncIterator]();
+        try {
+          await expect(newer.next()).resolves.toMatchObject({ value: { type: 'session_started' } });
+          await old.return?.();
+          await expect(registry.runTurnWithFallbackDecision('grok', turn))
+            .resolves.toMatchObject({ error: { code: 'ERR_RUN_ALREADY_ACTIVE' } });
+          await expect(registry.runTurnWithFallbackDecision('grok', { ...turn, runId: 'other' }))
+            .resolves.toMatchObject({ error: { code: 'ERR_CIRCUIT_BREAKER_OPEN' } });
+          await expect(registry.abortTurn('grok', turn.runId)).resolves.toMatchObject({ aborted: true });
+        } finally {
+          await newer.return?.();
+        }
+      } finally {
+        await old.return?.();
+        await groups.terminateAll('cleanup');
+      }
+    },
+  );
+
+  it('terminates a still-live child before returning an early controller rejection', async () => {
+    const registry = createDefaultByosDriverRegistry({ grok: { binaryPath: FIXTURE_PATHS.grok } });
+    let pid = 0;
+    const owner = registry.runTurn('grok', {
+      ...turn, prompt: 'SCENARIO:hang_timeout',
+      processGroupController: {
+        registerProcess(params) {
+          pid = params.pid;
+          return { ...params, async terminate() { throw new Error('termination-rejected'); } };
+        },
+        async terminateRun() { throw new Error('termination-rejected'); },
+      },
+    })[Symbol.asyncIterator]();
+    try {
+      await expect(owner.next()).resolves.toMatchObject({ value: { type: 'session_started' } });
+      expect(pid).toBeGreaterThan(0);
+      await expect(settlesBeforeTimeout(registry.abortTurn('grok', turn.runId)))
+        .rejects.toThrow('termination-rejected');
+      expect(() => process.kill(pid, 0)).toThrow(expect.objectContaining({ code: 'ESRCH' }));
+      await expect(registry.runTurnWithFallbackDecision('grok', turn)).resolves.toMatchObject({ outcome: 'completed' });
+    } finally {
+      await owner.return?.();
+    }
+  });
+});
+
+describe('R2 error and diagnostic regressions', () => {
+  const marker = 'synthetic-private-value';
+  const wrap = (cause: unknown) => new ByosDriverError('ERR_PROCESS_NON_ZERO_EXIT', 'outer', { cause });
+
+  it('sanitizes aggregate members on a registry outcome even with unlimited inspection depth', async () => {
+    const cause = new AggregateError([new Error(`Authorization: Bearer ${marker}`)], 'aggregate');
+    const registry = createDefaultByosDriverRegistry({
+      grok: { binaryPath: FIXTURE_PATHS.grok, onModelRejected() { throw cause; } },
+    });
+    const result = await registry.runTurnWithFallbackDecision('grok', { ...turn, model: 'off-catalog' });
+    if (result.outcome !== 'failed') throw new Error('Expected rejected turn');
+    expect(result.error.cause).toBeInstanceOf(AggregateError);
+    expect(result.error.cause).toMatchObject({ errors: [{ message: 'Authorization: [REDACTED]' }] });
+    expect(inspect(result.error)).not.toContain(marker);
+    expect(inspect(result.error, { depth: null })).not.toContain(marker);
+  });
+
+  it.each([0, false, null, undefined, 1n, NaN])('keeps a clean Error with cause %s intact', (primitive) => {
+    const clean = new Error('ok', { cause: primitive });
+    const cause = wrap(clean).cause as Error;
+    expect(cause).toBe(clean);
+    expect(cause.cause).toBe(primitive);
+    expect(wrap(primitive).cause).toBe(primitive);
+  });
+
+  it('preserves clean aggregates with shared siblings and bounds cyclic or oversized arrays', () => {
+    const member = new Error('benign', { cause: false });
+    const clean = new AggregateError([member, member, 0, null], 'aggregate', { cause: member });
+    expect(wrap(clean).cause).toBe(clean);
+    const cycle = new AggregateError([], 'cycle');
+    cycle.errors.push(cycle);
+    expect(wrap(cycle).cause).toMatchObject({ errors: ['[REDACTED]'] });
+    const large = new AggregateError([...Array(16).fill(0), new Error(marker)], 'large');
+    const bounded = wrap(large).cause as AggregateError;
+    expect(bounded.errors).toEqual([...Array(16).fill(0), '[REDACTED]']);
+    expect(inspect(bounded, { depth: null })).not.toContain(marker);
+    const custom = Object.assign(new Error('ordinary'), { errors: [`token=${marker}`] });
+    expect(wrap(custom).cause).toMatchObject({ errors: ['token=[REDACTED]'] });
+  });
+
+  it.each(['credential ', 'private_key '])('redacts exit-17 stderr tagged %j across all diagnostics', async (prefix) => {
+    const { binaryPath } = makeBinary(`
+if (process.argv.includes('--version')) console.log('grok 2.0.25');
+else {
+  console.error(${JSON.stringify(prefix + marker)});
+  process.exitCode = 17;
+}
+`);
+    const onAlert = vi.fn();
+    const registry = createDefaultByosDriverRegistry({
+      grok: { binaryPath }, circuitBreakerOptions: { failureThreshold: 1, onAlert },
+    });
+    const result = await registry.runTurnWithFallbackDecision('grok', turn);
+    if (result.outcome !== 'circuit_open_fallback_required') throw new Error('Expected explicit fallback');
+    expect(result.error).toMatchObject({ code: 'ERR_PROCESS_NON_ZERO_EXIT', details: { exitCode: 17 } });
+    expect(result.events).toContainEqual(expect.objectContaining({ type: 'error' }));
+    expect(onAlert).toHaveBeenCalledOnce();
+    for (const diagnostic of [
+      result.error.message, result.events, result.fallbackReason,
+      onAlert.mock.calls, registry.getCircuitState('grok'),
+    ]) {
+      const rendered = inspect(diagnostic, { depth: null });
+      expect(rendered).toContain('[REDACTED]');
+      expect(rendered).not.toContain(marker);
+    }
   });
 });

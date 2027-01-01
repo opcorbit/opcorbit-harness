@@ -259,7 +259,13 @@ export class ActiveAbortHandlers {
 export function validatedAbortSignal(signal: AbortSignal | undefined, driverId: ByosDriverId) {
   if (signal === undefined) return undefined;
   try {
-    // Call the native getter, even if the object shadows "aborted".
+    // A spread copy can carry Node's internal symbols and pass the getter alone.
+    if (!(signal instanceof AbortSignal) ||
+        typeof signal.addEventListener !== 'function' ||
+        typeof signal.removeEventListener !== 'function') {
+      throw new TypeError('Invalid AbortSignal');
+    }
+    AbortSignal.any([signal]);
     Reflect.get(AbortSignal.prototype, 'aborted', signal);
     return signal;
   } catch {
@@ -589,6 +595,7 @@ export function spawnManagedSubprocess(params: {
     });
   }
 
+  const closed = new Promise<void>((resolve) => child.once('close', () => resolve()));
   let termination: Promise<void> | undefined;
   let cleaned = false;
 
@@ -600,7 +607,15 @@ export function spawnManagedSubprocess(params: {
       // best-effort pre-terminate hook (e.g. ACP session/cancel)
     }
     if (groupHandle) {
-      await groupHandle.terminate('SIGTERM', 150);
+      try {
+        await groupHandle.terminate('SIGTERM', 150);
+      } catch (error) {
+        // An injected controller can reject before killing or after reporting exit.
+        // Fence the cancellation until our own child has actually closed.
+        if (isProcessGroupAlive(pid)) await terminateProcessGroupWithGrace(pid);
+        await closed;
+        throw error;
+      }
     } else if (pid > 0) {
       await terminateProcessGroupWithGrace(pid, 'SIGTERM', 150);
     } else {
@@ -638,7 +653,7 @@ export function spawnManagedSubprocess(params: {
       },
     );
     params.onFatalInterrupt(err);
-    void terminate('abort_signal');
+    void terminate('abort_signal').catch(() => {});
   };
   abortSignal?.addEventListener('abort', onAbort, { once: true });
 

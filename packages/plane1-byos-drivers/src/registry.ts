@@ -435,11 +435,10 @@ export class ByosDriverRegistry {
     const cancel = (reason: string): Promise<AbortTurnResult> => {
       if (cancellation) return cancellation;
       cancellation = driver.abortTurn(runId, reason).then((result) => {
-        releaseExecution();
         return result.aborted ? result : {
           driverId, runId, aborted: true, reason, abortedAt: new Date().toISOString(),
         };
-      });
+      }).finally(releaseExecution);
       controller.abort(reason); // Also interrupts a pending version or resume probe.
       return cancellation;
     };
@@ -450,7 +449,7 @@ export class ByosDriverRegistry {
         controller.abort(caller.reason);
       } else if (caller) {
         subscription = addAbortListener(caller, () => {
-          void cancel('abort_signal').catch(() => { /* driver stream reports termination errors */ });
+          void cancel('abort_signal').catch(() => {});
         });
       }
 
