@@ -386,6 +386,9 @@ describe('secret-redactor (Zero-FN + D-01 Zero-FP)', () => {
     ['R2-N4 http IP URL-shaped password', 'password=', ['http://10.0.0.8/', 'adminPass99'].join(''), '请轮换'],
     ['R3-N1 os.getenv dotted password + Hanzi', 'password=', ['os.getenv.', 'Pass2026'].join(''), '请轮换'],
     ['Option A Fail-Closed api_key=config.apiKey symmetry', 'api_key=', 'config.apiKey', '请配置。'],
+    ['Bugbot open model-prefix claude password', 'password=', ['claude-', 'SuperSecret99'].join(''), '请保管'],
+    ['Bugbot open model-prefix gemini password', 'password=', ['gemini-', 'MySecret2026'].join(''), '请轮换'],
+    ['Bugbot open model-prefix gpt-4 password', 'password=', ['gpt-4', 'MySecret99'].join(''), '请保管'],
   ])('preserves the Hanzi suffix and delimiters after a credential (%s)', (_label, prefix, credential, suffix) => {
     const input = `${prefix}${credential}${suffix}`;
     const result = redactSecrets(input);
@@ -418,6 +421,7 @@ describe('secret-redactor (Zero-FN + D-01 Zero-FP)', () => {
     '**token=Read_Only_Mode请参考**',
     'password=OAuth2.0协议说明。',
     'password=AES-256-GCM加密说明。',
+    'password=TLS1.3协议说明。',
     'password=docs/R4-01说明。',
     'api_key=process.env.APP_KEY请配置。',
     'const token = auth.oauth2Token;',

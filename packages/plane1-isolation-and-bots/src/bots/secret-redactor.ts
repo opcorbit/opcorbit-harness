@@ -100,6 +100,7 @@ const TECH_PATH_RE =
 const TECH_REF_RE = /^(?:item|issue|pr|bug|cve|rfc|eip|adr|rc|sprint|phase|step|task|ticket)[#:-](?:\d{1,6}|\d{4}-\d{4,7})$/i;
 const TECH_TERM_RE =
   /^(?:oauth2(?:\.\d+)?|openid\d*|tls1\.[0-3]|ssl\d(?:\.\d)?|http[23]|https|grpc|aes-(?:128|192|256)(?:-(?:gcm|cbc|ctr|ccm|ecb))?|chacha20(?:-poly1305)?|hmac-sha(?:1|224|256|384|512)|sha(?:1|224|256|384|512)|blake2[bs]?|blake3|argon2(?:id?|d)?|scrypt|bcrypt|pbkdf2|ed25519|x25519|curve25519|secp256[kr]1|rsa(?:2048|3072|4096)|ecdsa|base64(?:url)?|base32|utf-?(?:8|16|32)|iso\d{4,5}(?:-\d+)?|soc2|pci-?dss|gdpr|hipaa|fips\d{3}(?:-\d+)?|nist\d*|windows\d{1,2}|macos\d{1,2}|ubuntu\d{2}(?:\.\d{2})?|debian\d{1,2}|linux\d*|centos\d*|alpine\d*|node\d{1,2}|python\d(?:\.\d{1,2})?|postgres(?:ql)?\d{1,2}|mysql\d(?:\.\d)?|redis\d(?:\.\d)?|sqlite\d|gpt-[345][a-z0-9.-]*|claude-[a-z0-9.-]+|gemini-[a-z0-9.-]+|llama-?[234][a-z0-9.-]*|qwen[0-9.-]*|deepseek-[a-z0-9.-]+|grok-[0-9.-]+|o[134]-(?:mini|preview|pro))$/i;
+const OPEN_MODEL_TERM_PREFIX_RE = /^(?:gpt-|claude-|gemini-|llama|qwen|deepseek-|grok-)/i;
 const ENV_CODE_REF_RE = /^(?:process\.env|import\.meta\.env)\.[A-Za-z0-9_$.]+$/;
 const ENV_ACCESSOR_REF_RE = /^(?:process\.env|import\.meta\.env)\.[A-Z][A-Z0-9_]*$/;
 const BARE_URL_KEY_EXEMPT_RE = /^(?:[A-Za-z]+(?:-[A-Za-z]+)*|[a-z]+\d{4})$/;
@@ -341,7 +342,10 @@ function shouldRedactCredentialAssignment(
     hasTrailingHanzi &&
     !KNOWN_SECRET_PREFIX_RE.test(normVal) &&
     !PROVIDER_KEY_TEST_RE.test(normVal) &&
-    (ENV_ACCESSOR_REF_RE.test(normVal) || isBenignTechPath(normVal) || TECH_REF_RE.test(normVal) || TECH_TERM_RE.test(normVal))
+    (ENV_ACCESSOR_REF_RE.test(normVal) ||
+      isBenignTechPath(normVal) ||
+      TECH_REF_RE.test(normVal) ||
+      (TECH_TERM_RE.test(normVal) && !OPEN_MODEL_TERM_PREFIX_RE.test(normVal)))
   ) {
     return false;
   }
