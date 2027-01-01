@@ -350,6 +350,104 @@ describe('secret-redactor (Zero-FN + D-01 Zero-FP)', () => {
     expect(redactSecrets(safeChineseDocs).redactedText).toBe(safeChineseDocs);
   });
 
+  it.each([
+    ['backtick', '`password=', ['mySecret', 'AlphaPass'].join(''), '请保管`'],
+    ['bold', '**token=', ['abcdef', 'GhijkLmnop'].join(''), '请勿外泄**'],
+    ['italic', '*api_key=', ['alphabetic', 'examplekey'].join(''), '请保管*'],
+    ['Chinese full stop', 'secret=', ['superSecret', 'Value'].join(''), '中文说明。'],
+    ['English full stop', 'secret=', ['superSecret', 'Value'].join(''), '中文说明.'],
+    ['full-width parentheses', 'token=', ['myToken', 'AlphaValue'].join(''), '请保管（临时）'],
+    ['ASCII parentheses', '(password=', ['mySecret', 'AlphaPass'].join(''), '请保管(临时))'],
+    ['newline', 'secret=', ['mySecret', 'AlphaValue'].join(''), '请保管\n下一行'],
+    ['digits and underscores', '**TOKEN=', ['Mixed_2026', '_Sample'].join(''), '请保管**'],
+    ['nested Markdown', `${'背景说明。\n'.repeat(800)}> **\`password=`, ['mySecret', 'AlphaPass'].join(''), '请保管`**.'],
+    ['R1-F1 backtick hyphenated password', '`password=', ['my-super-', 'secret-key'].join(''), '请轮换`'],
+    ['R1-F1 period hyphenated password', 'password=', ['my-super-', 'secret-key'].join(''), '请轮换.'],
+    ['R1-F1 bold hyphenated password', '**password=', ['my-super-', 'secret-key'].join(''), '请轮换**'],
+    ['R1-F1 italic snake api_key', '*api_key=', ['my_secret_', 'api_key'].join(''), '请保管*'],
+    ['R1-F1 period GITHUB_TOKEN', `${['GITHUB', '_TOKEN'].join('')}=`, ['my-super-', 'secret-key'].join(''), '请轮换.'],
+    ['R1-F1 bold alpha+1digit password', '**password=', ['correct', 'horse1'].join(''), '请保管**'],
+    ['R1-F1 bold alpha+symbol password', '**password=', ['super', 'secret!'].join(''), '请保管**'],
+    ['R1-F1 bold all-digit password', '**password=', ['12345', '67890'].join(''), '请保管**'],
+    ['R1-F1 bold short alpha+digit password', '**password=', ['pass', '1234'].join(''), '请保管**'],
+    ['R1-F1 bold bare token alpha+1digit', '**token=', ['mysecret', '1'].join(''), '请保管**'],
+    ['R1-F1 bold bare token alpha+digits', '**token=', ['pass', '1234'].join(''), '请保管**'],
+    ['R1-F1 bold bare secret high-entropy symbols', '**secret=', ['my!secret@', 'key#val$'].join(''), '请保管**'],
+    ['R1-F3 full-width alpha bare secret', 'secret=', ['mySecret', 'Ａｌｐｈａ'].join(''), '请保管'],
+    ['R1-F3 full-width alpha bare secret + period', 'secret=', ['mySecret', 'Ａｌｐｈａ'].join(''), '请保管.'],
+    ['R2-N1 dotted password + Hanzi', 'password=', ['CorrectHorse.', 'BatteryStaple'].join(''), '请轮换'],
+    ['R2-N1 multi-dot password + Hanzi', 'password=', ['live.api.', 'CorrectHorseBattery'].join(''), '请保管'],
+    ['R2-N3 uppercase snake SK_LIVE password', 'password=', ['SK_', 'LIVE_', 'ABCDEFGHIJKLMNOP'].join(''), '请轮换'],
+    ['R2-N3 uppercase snake real secret password', 'password=', ['MY_REAL_', 'SECRET_KEY'].join(''), '请保管'],
+    ['R2-N3 uppercase snake api_key symmetry (period)', 'api_key=', ['OPENAI_', 'API_KEY'].join(''), '请配置。'],
+    ['R2-N3 uppercase snake api_key symmetry (backtick)', '`api_key=', ['OPENAI_', 'API_KEY'].join(''), '请配置`'],
+    ['R2-N4 https URL-shaped password', 'password=', ['https://vault.internal/', 's3cr3t'].join(''), '请轮换'],
+    ['R2-N4 https URL-shaped api_key + full stop', 'api_key=', ['https://vault.internal/', 's3cr3tValue'].join(''), '请配置。'],
+    ['R2-N4 http IP URL-shaped password', 'password=', ['http://10.0.0.8/', 'adminPass99'].join(''), '请轮换'],
+    ['R3-N1 os.getenv dotted password + Hanzi', 'password=', ['os.getenv.', 'Pass2026'].join(''), '请轮换'],
+    ['Option A Fail-Closed api_key=config.apiKey symmetry', 'api_key=', 'config.apiKey', '请配置。'],
+    ['Bugbot open model-prefix claude password', 'password=', ['claude-', 'SuperSecret99'].join(''), '请保管'],
+    ['Bugbot open model-prefix gemini password', 'password=', ['gemini-', 'MySecret2026'].join(''), '请轮换'],
+    ['Bugbot open model-prefix gpt-4 password', 'password=', ['gpt-4', 'MySecret99'].join(''), '请保管'],
+  ])('preserves the Hanzi suffix and delimiters after a credential (%s)', (_label, prefix, credential, suffix) => {
+    const input = `${prefix}${credential}${suffix}`;
+    const result = redactSecrets(input);
+    expect(result.redactedText).toBe(`${prefix}[REDACTED:CREDENTIAL_ASSIGNMENT]${suffix}`);
+    expect(result.matches).toEqual([
+      {
+        ruleId: 'CREDENTIAL_ASSIGNMENT',
+        count: 1,
+        positions: [{ start: prefix.length, end: prefix.length + credential.length }],
+      },
+    ]);
+    expect(scanSecrets(result.redactedText).total).toBe(0);
+  });
+
+  it.each([
+    '`password=请填写密码`',
+    '**token=示例值**',
+    '*secret=仅用于演示请参考说明*',
+    'password=placeholder请替换.',
+    '**password=OAuth2.0协议说明**',
+    '`api_key=process.env.APP_KEY请配置`',
+    'token=production环境说明。',
+    'password=（see README）',
+    'token: "See the guide for rotation policy"',
+    '`token=config.v2.token请配置`',
+    'token=config.v2.token请配置.',
+    'token=process.env.APP_KEY请配置.',
+    'token=Rotation-Required请参考.',
+    '**secret=Encrypted-At-Rest请参考**',
+    '**token=Read_Only_Mode请参考**',
+    'password=OAuth2.0协议说明。',
+    'password=AES-256-GCM加密说明。',
+    'password=TLS1.3协议说明。',
+    'password=docs/R4-01说明。',
+    'api_key=process.env.APP_KEY请配置。',
+    'const token = auth.oauth2Token;',
+    'token: RFC-7519规范',
+  ])('preserves benign credential documentation (%s)', (input) => {
+    expect(scanSecrets(input).total).toBe(0);
+    expect(redactSecrets(input).redactedText).toBe(input);
+  });
+
+  it('rejects a 50,000-character Hanzi boundary near miss within 250 ms', () => {
+    const prefix = 'token=placeholder';
+    const hanzi = '文'.repeat(24_000);
+    const input = `${prefix}${hanzi}${'*'.repeat(50_000 - prefix.length - hanzi.length - 1)}尾`;
+    expect(input).toHaveLength(50_000);
+    redactSecrets(`${prefix}文**尾`);
+
+    const start = performance.now();
+    const result = redactSecrets(input);
+    const elapsedMs = performance.now() - start;
+    console.info(`50k Hanzi boundary ReDoS: ${elapsedMs.toFixed(3)} ms`);
+
+    expect(elapsedMs).toBeLessThan(250);
+    expect(result.changed).toBe(false);
+    expect(result.totalRedactions).toBe(0);
+  });
+
   it('closes item:174 edge #2: catches strong credentials immediately followed by parenthetical annotations while keeping parenthetical placeholders and function calls 0-FP', () => {
     const dbPass = ['MyDbPass', '2026'].join('');
     const prodKey = ['myProdKey', '1234'].join('');
