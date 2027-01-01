@@ -44,6 +44,7 @@ export function requiredReadings(result: QuotaCollectionResult, driver: string, 
     (result.rawSummary === undefined || typeof result.rawSummary === 'string'));
   const seen = new Set<string>();
   const required: QuotaBucketReading[] = [];
+  let allResetsValidAtNow = true;
   for (const input of result.buckets) {
     const b: QuotaBucketReading = { ...input };
     const { bucketId, sourceCli, providerFamily, window, usedPercent, remainingPercent, resetAt } = b;
@@ -52,11 +53,13 @@ export function requiredReadings(result: QuotaCollectionResult, driver: string, 
     check(windows.has(window) && windows.get(window) === b.windowDurationMs && bucketId === providerFamily + '-' + window);
     check([usedPercent, remainingPercent].every(p => Number.isFinite(p) && p >= 0 && p <= 100));
     check(Math.abs(usedPercent + remainingPercent - 100) <= 0.02);
-    check(isoMs(b.collectedAt) <= now && (b.label === undefined || typeof b.label === 'string'));
+    const observed = isoMs(b.collectedAt);
+    check(observed <= now && (b.label === undefined || typeof b.label === 'string'));
     const reset = resetAt === null ? null : isoMs(resetAt);
-    check(validReset(reset, window, now));
-    if (ids.has(bucketId)) required.push({ ...b, resetAt: reset === null ? null : new Date(reset).toISOString() });
+    check(validReset(reset, window, observed));
+    if (!ids.has(bucketId)) continue;
+    allResetsValidAtNow &&= validReset(reset, window, now);
+    required.push({ ...b, resetAt: reset === null ? null : new Date(reset).toISOString() });
   }
-  check(result.status === 'ok' && required.length === ids.size, 'ERR_POOL_MISSING');
-  return required;
+  return { required, allResetsValidAtNow };
 }

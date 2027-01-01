@@ -37,8 +37,15 @@ export class AccountPool {
 
   bind(scope: AccountScope, accounts: readonly [PoolAccount, ...PoolAccount[]]): void {
     const key = scopeKey(scope);
-    check(Array.isArray(accounts) && validId(accounts[0]?.accountId), 'ERR_POOL_ACCOUNT');
-    const { driverId, providerFamily, accountId: active, bucketIds } = accounts[0];
+    check(Array.isArray(accounts), 'ERR_POOL_ACCOUNT');
+    const snapshot = Array.from(accounts, (account: PoolAccount) => {
+      check(account, 'ERR_POOL_ACCOUNT');
+      const { driverId, providerFamily, accountId, bucketIds } = account;
+      check(Array.isArray(bucketIds), 'ERR_POOL_ROUTE');
+      return { driverId, providerFamily, accountId, bucketIds: [...bucketIds] };
+    });
+    check(snapshot[0], 'ERR_POOL_ACCOUNT');
+    const { driverId, providerFamily, accountId: active, bucketIds } = snapshot[0];
     const routes = this.#scopes.get(key) ?? new Map<string, Route>();
     const identity = { driverId, providerFamily };
     check(legalRoute(identity) && validBuckets(bucketIds, providerFamily), 'ERR_POOL_ROUTE');
@@ -46,11 +53,11 @@ export class AccountPool {
     const owner = JSON.stringify([key, driverId]);
     const ids = new Set<string>(bucketIds);
     const slots = new Map<string, Telemetry>();
-    for (const account of accounts) {
-      check(validId(account?.accountId), 'ERR_POOL_ACCOUNT');
+    for (const account of snapshot) {
       const { accountId, bucketIds } = account;
+      check(validId(accountId), 'ERR_POOL_ACCOUNT');
       check(account.driverId === driverId && account.providerFamily === providerFamily &&
-        Array.isArray(bucketIds) && bucketIds.length === ids.size && [...ids].every(id => bucketIds.includes(id)),
+        bucketIds.length === ids.size && [...ids].every(id => bucketIds.includes(id)),
         'ERR_POOL_ROUTE');
       check(!slots.has(accountId) && (this.#owners.get(accountId) ?? owner) === owner, 'ERR_POOL_CONFLICT');
       slots.set(accountId, new Telemetry());
@@ -114,6 +121,9 @@ export class AccountPool {
     try {
       if (route.identity.providerFamily === '3p') {
         admissible();
+        // Only scalar route fields change at a boundary. Preview on a copy before taking the shared lock.
+        const preview = this.#boundary({ ...route }, this.#now());
+        if (preview.kind === 'blocked') throw preview.error;
         lock = await this.#options.serialMutex.acquire({
           bucketKey: DEFAULT_SERIAL_BUCKET_KEY, holderId: runId, mode: 'reject', signal,
         });
@@ -146,8 +156,11 @@ export class AccountPool {
 
   async withTurn<T>(turn: PoolTurn, run: (pin: TurnPin) => Promise<T>): Promise<Readonly<{ value: T; boundary: TurnBoundary }>> {
     check(typeof run === 'function');
-    const signal = turn?.signal;
-    const lease = await this.acquireTurn(turn);
+    check(turn, 'ERR_POOL_SCOPE');
+    const { scope, driverId, providerFamily, runId, signal } = turn;
+    const request = { scope, driverId, providerFamily, runId, signal };
+    check(legalRoute(request), 'ERR_POOL_ROUTE');
+    const lease = await this.acquireTurn(request);
     let value: T, boundary: TurnBoundary;
     try {
       check(!signal?.aborted, 'ERR_POOL_ABORTED');

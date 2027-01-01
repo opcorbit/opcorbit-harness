@@ -105,6 +105,43 @@ describe('A01 · physical ownership and route isolation', () => {
 });
 
 describe('A02 · registry and collector boundaries', () => {
+  it('CR1-F2 selects and registers the same account from a single accountId read', async () => {
+    const { pool, send, time, take } = setup();
+    let reads = 0;
+    pool.bind(scope, [{ ...primary, get accountId() { return ++reads <= 2 ? 'first' : 'changed'; } }]);
+    await expect(take()).rejects.toEqual(error('ERR_POOL_MISSING'));
+    send('first', reading(time.now));
+    expect((await take()).release()).toEqual({ kind: 'kept', accountId: 'first' });
+    expect(reads).toBe(1);
+  });
+
+  it('CR1-F2 snapshots the array entry, bucketIds and its contents once before validation', async () => {
+    const { pool, send, time, take } = setup();
+    let entries = 0, lists = 0, ids = 0;
+    const buckets = new Proxy(['codex-5h'] as ['codex-5h'], {
+      get(target, key) {
+        if (key === '0' && ++ids > 1) return '3p-5h';
+        return Reflect.get(target, key);
+      },
+    });
+    const account = new Proxy(primary, {
+      get(target, key) {
+        if (key === 'bucketIds') return ++lists === 1 ? buckets : ['3p-5h'];
+        return Reflect.get(target, key);
+      },
+    });
+    const accounts = new Proxy([account] as [PoolAccount], {
+      get(target, key) {
+        if (key === '0') entries++;
+        return Reflect.get(target, key);
+      },
+    });
+    pool.bind(scope, accounts);
+    send('first', reading(time.now));
+    expect((await take()).release().kind).toBe('kept');
+    expect([entries, lists, ids]).toEqual([1, 1, 1]);
+  });
+
   it('projects one agy batch into independent gemini and 3p routes for the same physical account', async () => {
     const { pool, time } = setup();
     const g = { ...gemini, accountId: 'shared', bucketIds: ['gemini-5h', 'gemini-weekly'] } as const;
@@ -345,6 +382,72 @@ describe('A05 · dual valves on active and standby', () => {
 });
 
 describe('A06 · atomic observations', () => {
+  it.each([2, 95])('CR1-F1 ignores a valid replay after rollover with current usage %i', async used => {
+    const { pool, time, send, take } = setup();
+    pool.bind(scope, [primary, standby]);
+    const old = batch(time.now, reading(time.now, 8, { resetAt: iso(time.now + 5000) }));
+    pool.ingest(codex, 'first', old);
+    time.now += 10_000;
+    send('first', reading(time.now, used));
+    send('second', reading(time.now));
+    time.now += 100;
+    pool.ingest(codex, 'first', old);
+    const lease = await take();
+    expect(lease.pin.accountId).toBe(used === 95 ? 'second' : 'first');
+    expect(lease.release().kind).toBe('kept');
+  });
+
+  it.each(['timeout', 'degraded', 'ok'] as const)('CR1-F1 orders overlapping %s polls by start time', async status => {
+    const { pool, time, send, take } = setup();
+    pool.bind(scope, [pair]);
+    const slow = status === 'timeout' ? batch(time.now) : batch(time.now, reading(time.now));
+    time.now += 2000;
+    send('first', reading(time.now), weekly(time.now));
+    time.now += 3000;
+    pool.ingest(codex, 'first', { ...slow, status, latencyMs: 5000 });
+    expect((await take()).release().kind).toBe('kept');
+    pool.ingest(codex, 'first', { ...slow, status, collectedAt: iso(time.now) });
+    await expect(take()).rejects.toEqual(error('ERR_POOL_MISSING'));
+  });
+
+  it('CR1-F1 keeps a newer quarantine on delayed failure and rejects stale buckets in a newer poll', async () => {
+    const { pool, time, send, take } = setup();
+    pool.bind(scope, [primary]);
+    const first = reading(time.now);
+    send('first', first);
+    time.now += 10;
+    send('first', first);
+    await expect(take()).rejects.toEqual(error('ERR_POOL_INVALID'));
+    pool.ingest(codex, 'first', { ...batch(time.now - 1), status: 'timeout' });
+    await expect(take()).rejects.toEqual(error('ERR_POOL_INVALID'));
+    send('first', reading(++time.now));
+    expect((await take()).release().kind).toBe('kept');
+  });
+
+  it('CR1-F1 never ignores an incomplete poll with a newer required observation', async () => {
+    const { pool, time, send, take } = setup();
+    pool.bind(scope, [pair]);
+    const start = time.now;
+    send('first', reading(start), weekly(start));
+    pool.ingest(codex, 'first', batch(start, reading(start)));
+    expect((await take()).release().kind).toBe('kept');
+    pool.ingest(codex, 'first', batch(start, reading(++time.now)));
+    await expect(take()).rejects.toEqual(error('ERR_POOL_MISSING'));
+  });
+
+  it('CR1-F1 rejects expired fresh arrivals and structurally invalid old resets', async () => {
+    const { pool, time, send, take } = setup();
+    pool.bind(scope, [primary]);
+    const at = time.now;
+    time.now += 100;
+    send('first', reading(at, 8, { resetAt: iso(at + 50) }));
+    await expect(take()).rejects.toEqual(error('ERR_POOL_INVALID'));
+    send('first', reading(++time.now));
+    expect((await take()).release().kind).toBe('kept');
+    pool.ingest(codex, 'first', batch(at, reading(at, 8, { resetAt: iso(at) })));
+    await expect(take()).rejects.toEqual(error('ERR_POOL_INVALID'));
+  });
+
   it('F1/F5 rejects a malformed or future batch without advancing the accepted watermark', async () => {
     const { pool, send, take, time } = setup();
     pool.bind(scope, [primary]);
@@ -470,6 +573,9 @@ describe('A06 · atomic observations', () => {
     pool.bind(scope, [primary]);
     const at = time.now - 100;
     pool.ingest(codex, 'first', batch(at, reading(at, 8, { resetAt: iso(time.now + FIVE_HOURS_MS) })));
+    // The reset is a full window from now, but 100ms too far from the observation.
+    await expect(take()).rejects.toEqual(error('ERR_POOL_INVALID'));
+    pool.ingest(codex, 'first', batch(time.now, reading(time.now, 8, { resetAt: iso(time.now + FIVE_HOURS_MS) })));
     expect((await take()).release().kind).toBe('kept');
     time.now--;
     await expect(take()).rejects.toEqual(error('ERR_POOL_INVALID'));
@@ -500,6 +606,43 @@ function setupSerial(mutex?: SerialBucketMutex) {
 }
 
 describe('A07 · shared 3p mutual exclusion', () => {
+  it.each(['missing', 'red', 'stale'])('CR1-F3 keeps the mutex available to a same-tick peer when %s', async state => {
+    const { pool, time, serialMutex } = setupSerial();
+    const other = { ...third, scope: { botId: 'Y' } };
+    pool.bind(other.scope, [{ ...serial, accountId: 'other' }]);
+    if (state !== 'missing') {
+      const at = state === 'stale' ? time.now - 60_000 : time.now;
+      pool.ingest(other, 'other', batch(at, thirdReading(at, state === 'red' ? 95 : 8)));
+    }
+    const [rejected, acquired] = await Promise.allSettled([
+      pool.acquireTurn(turn(other, 'bad')), pool.acquireTurn(turn(third, 'good')),
+    ]);
+    const code = state === 'red' ? 'ERR_POOL_NO_STANDBY' : state === 'stale' ? 'ERR_POOL_STALE' : 'ERR_POOL_MISSING';
+    expect(rejected).toMatchObject({ status: 'rejected', reason: { code } });
+    expect(acquired).toMatchObject({ status: 'fulfilled', value: { pin: { accountId: 'serial' } } });
+    expect(serialMutex.getState().holderId).toBe('good');
+    if (acquired.status === 'fulfilled') acquired.value.release();
+    expect(serialMutex.getState().locked).toBe(false);
+  });
+
+  it('CR1-F3 previews a possible switch without moving the pointer before lock admission', async () => {
+    const { pool, time } = setup();
+    pool.bind(scope, [serial, { ...serial, accountId: 'spare' }]);
+    pool.ingest(third, 'serial', batch(time.now, thirdReading(time.now, 95)));
+    pool.ingest(third, 'spare', batch(time.now, thirdReading(time.now)));
+    const pending = pool.acquireTurn(turn(third));
+    pool.ingest(third, 'serial', batch(++time.now, thirdReading(time.now)));
+    expect((await pending).release()).toEqual({ kind: 'kept', accountId: 'serial' });
+  });
+
+  it('CR1-F3 rejects an invalid clock without any lock activity', async () => {
+    const actions: string[] = [];
+    const { pool, time } = setupSerial(new SerialBucketMutex({ auditSink: e => { actions.push(e.action); } }));
+    time.now = NaN;
+    await expect(pool.acquireTurn(turn(third))).rejects.toEqual(error('ERR_POOL_INVALID'));
+    expect(actions).toEqual([]);
+  });
+
   it('admits one owner across projects and bots and protects the successor from double release', async () => {
     const { pool, time, serialMutex, send, take } = setupSerial();
     const other = { ...third, scope: { projectId: 'Q', botId: 'Y' } };
@@ -542,6 +685,19 @@ describe('A07 · shared 3p mutual exclusion', () => {
 });
 
 describe('A08 · admission and cleanup', () => {
+  it('CR1-F4 uses one signal snapshot for admission and callback execution', async () => {
+    const { pool, serialMutex } = setupSerial();
+    const controller = new AbortController();
+    let reads = 0;
+    const request: PoolTurn = Object.defineProperty(Object.create(turn(third)), 'signal', {
+      get: () => ++reads === 1 ? controller.signal : AbortSignal.abort(),
+    });
+    const result = await pool.withTurn(request, async pin => pin.accountId);
+    expect(result.value).toBe('serial');
+    expect(reads).toBe(1);
+    expect(serialMutex.getState().locked).toBe(false);
+  });
+
   it('validates options, runId and callback before attempting a lock', async () => {
     for (const maxTelemetryAgeMs of [0, -1, NaN, Infinity]) {
       expect(() => setup(maxTelemetryAgeMs)).toThrow(error('ERR_POOL_INVALID'));

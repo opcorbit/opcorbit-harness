@@ -19,12 +19,16 @@ export class Telemetry {
       const snapshot = { ...result };
       batch = isoMs(snapshot.collectedAt);
       check(batch <= now);
-      const required = requiredReadings(snapshot, driver, ids, now);
+      const { required, allResetsValidAtNow } = requiredReadings(snapshot, driver, ids, now);
       const times = new Map(required.map(b => [b.bucketId, Date.parse(b.collectedAt)]));
       const newer = [...times].filter(([id, ts]) => ts > (this.#watermarks.get(id) ?? -Infinity));
-      if (!newer.length) return;
+      const complete = snapshot.status === 'ok' && required.length === ids.size;
+      const latest = Math.max(this.acceptedAt, this.#quarantinedAt);
+      // Polls are dated at start. Order valid replays before judging availability at completion.
+      if (!newer.length && batch <= (complete ? this.acceptedAt : latest)) return;
+      check(complete, 'ERR_POOL_MISSING');
       // recordReadings skips old buckets individually. Commit only after the entire projection passes.
-      check(newer.length === ids.size && batch > this.acceptedAt && batch > this.#quarantinedAt);
+      check(allResetsValidAtNow && newer.length === ids.size && batch > latest);
       check(newer.every(([, ts]) => ts > this.#quarantinedAt));
       this.#guard.recordReadings(required);
       this.acceptedAt = batch;
