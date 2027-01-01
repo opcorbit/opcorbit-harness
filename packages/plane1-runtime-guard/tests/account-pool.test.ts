@@ -606,6 +606,68 @@ function setupSerial(mutex?: SerialBucketMutex) {
 }
 
 describe('A07 · shared 3p mutual exclusion', () => {
+  const velocityLimit = (at: number) => batch(at, {
+    ...thirdReading(at, 35), resetAt: iso(at + FIVE_HOURS_MS * 0.8),
+  });
+
+  it('CR2-R1 keeps an idle velocity block after cooling without new telemetry', async () => {
+    const actions: string[] = [];
+    const { pool, time } = setup(undefined, new SerialBucketMutex({ auditSink: e => { actions.push(e.action); } }));
+    pool.bind(scope, [serial]);
+    pool.ingest(third, 'serial', velocityLimit(time.now));
+    const blocked = { code: 'ERR_POOL_NO_STANDBY', trigger: 'block_velocity_valve' };
+    await expect(pool.acquireTurn(turn(third))).rejects.toMatchObject(blocked);
+    time.now += 1000; // +15pp at collection has cooled to +14.99pp.
+    await expect(pool.acquireTurn(turn(third))).rejects.toMatchObject(blocked);
+    expect(actions).toEqual([]);
+  });
+
+  it('CR2-R1 requires a strictly newer sample that was healthy on arrival to clear a 3p block', async () => {
+    const { pool, time } = setup();
+    pool.bind(scope, [serial]);
+    pool.ingest(third, 'serial', batch(time.now, thirdReading(time.now, 95)));
+    const blocked = { code: 'ERR_POOL_NO_STANDBY', trigger: 'block_hard_cap' };
+    await expect(pool.acquireTurn(turn(third))).rejects.toMatchObject(blocked);
+    pool.ingest(third, 'serial', velocityLimit(++time.now));
+    time.now += 1000;
+    await expect(pool.acquireTurn(turn(third))).rejects.toMatchObject(blocked);
+    pool.ingest(third, 'serial', batch(time.now, thirdReading(time.now)));
+    expect((await pool.acquireTurn(turn(third))).release()).toEqual({ kind: 'kept', accountId: 'serial' });
+  });
+
+  it('CR2-R1 prefers a newly available spare when both 3p accounts recover', async () => {
+    const { pool, time } = setup();
+    pool.bind(scope, [serial, { ...serial, accountId: 'spare' }]);
+    pool.ingest(third, 'serial', batch(time.now, thirdReading(time.now, 95)));
+    await expect(pool.acquireTurn(turn(third))).rejects.toEqual(error('ERR_POOL_NO_STANDBY'));
+    time.now++;
+    for (const id of ['serial', 'spare']) pool.ingest(third, id, batch(time.now, thirdReading(time.now)));
+    const lease = await pool.acquireTurn(turn(third));
+    expect(lease.pin.accountId).toBe('spare');
+    lease.release();
+  });
+
+  it('CR2-R1 drains a breach first observed after forceRelease until the last pin settles', async () => {
+    const { pool, time, serialMutex } = setup();
+    pool.bind(scope, [serial, { ...serial, accountId: 'spare' }]);
+    const at = time.now;
+    time.now += 1000;
+    pool.ingest(third, 'serial', velocityLimit(at));
+    pool.ingest(third, 'spare', batch(at, thirdReading(at)));
+    const pinned = await pool.acquireTurn(turn(third));
+    expect(serialMutex.forceRelease('run', 'revocation')).toBe(true);
+    // Correct the clock back to collection time so the preview first sees +15pp while pinned.
+    time.now = at;
+    const next = turn(third, 'next');
+    await expect(pool.acquireTurn(next)).rejects.toEqual(error('ERR_POOL_DRAINING'));
+    time.now += 1000;
+    pool.ingest(third, 'serial', batch(time.now, thirdReading(time.now)));
+    await expect(pool.acquireTurn(next)).rejects.toEqual(error('ERR_POOL_DRAINING'));
+    expect(serialMutex.getState().locked).toBe(false);
+    expect(pinned.release()).toEqual({ kind: 'switched', accountId: 'spare', trigger: 'block_velocity_valve' });
+    expect((await pool.acquireTurn(next)).release()).toEqual({ kind: 'kept', accountId: 'spare' });
+  });
+
   it.each(['missing', 'red', 'stale'])('CR1-F3 keeps the mutex available to a same-tick peer when %s', async state => {
     const { pool, time, serialMutex } = setupSerial();
     const other = { ...third, scope: { botId: 'Y' } };

@@ -121,9 +121,14 @@ export class AccountPool {
     try {
       if (route.identity.providerFamily === '3p') {
         admissible();
-        // Only scalar route fields change at a boundary. Preview on a copy before taking the shared lock.
-        const preview = this.#boundary({ ...route }, this.#now());
-        if (preview.kind === 'blocked') throw preview.error;
+        // Keep rejection evidence across retries. A switch still requires the shared lock.
+        const copy = { ...route };
+        const preview = this.#boundary(copy, this.#now());
+        if (preview.kind === 'blocked') {
+          route.trigger = copy.trigger;
+          route.blockedAtEpoch = copy.blockedAtEpoch;
+          throw preview.error;
+        }
         lock = await this.#options.serialMutex.acquire({
           bucketKey: DEFAULT_SERIAL_BUCKET_KEY, holderId: runId, mode: 'reject', signal,
         });
