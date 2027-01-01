@@ -43,6 +43,52 @@ async function library(pool: Pool, p: Identity) {
   return { libraryId, scope: p.space, revision, label };
 }
 describe.skipIf(isTimeTravelNoPg)('live PG18 knowledge', () => {
+  it('EVAL-23 a secondary-only member reads and edits the assigned project but cannot access the home or personal space', () =>
+    isolated(async (pool) => {
+      const root = issuer(),
+        owner = identity(root),
+        p = identity({ ...root, projectId: id() }, 'member'),
+        { actor, space } = p,
+        t = actor.tenantId,
+        botId = await provision(pool, owner),
+        personal = { kind: 'personal' as const },
+        assigned = [owner.space, space, personal];
+      await provision(pool, p);
+      await provision(pool, { ...p, space: personal });
+      await pool.query(
+        `INSERT INTO wb30_knowledge_heads(tenant_id,bot_id,owner_actor_id,allowed_spaces,knowledge_version,knowledge_revision,policy_epoch,updated_at)
+        VALUES($1,$2,$3,$4,1,'kbrev-1',$5,now())`,
+        [t, botId, owner.actor.actorId, JSON.stringify(assigned), actor.policyEpoch],
+      );
+      const s = await services(pool, p, id()),
+        ref = await library(pool, p);
+      success(await s.kb.getBotKnowledge(actor, { botId, space }));
+      const patch = { ...cmd(p, 'kbrev-1'), botId, expectedKnowledgeRevision: 'kbrev-1', libraryRefs: [ref] };
+      expect(success(await s.kb.patchBotKnowledge(actor, patch))).toMatchObject({ knowledgeRevision: 'kbrev-2' });
+      expect(await s.knowledge.listLinksForBot(t, botId, space)).toMatchObject([{ libraryId: ref.libraryId }]);
+      for (const forbidden of [owner.space, personal]) {
+        expect(await s.kb.getBotKnowledge(actor, { botId, space: forbidden })).toMatchObject({ ok: false });
+        expect(await s.knowledge.listLinksForBot(t, botId, forbidden)).toEqual([]);
+        const write = await services(pool, p, id());
+        expect(
+          await write.kb.patchBotKnowledge(actor, {
+            ...cmd(p, 'kbrev-2'),
+            botId,
+            expectedKnowledgeRevision: 'kbrev-2',
+            space: forbidden,
+            libraryRefs: [],
+          }),
+        ).toMatchObject({ ok: false });
+      }
+      expect(
+        (await pool.query('SELECT allowed_spaces,knowledge_version FROM wb30_knowledge_heads WHERE bot_id=$1', [botId]))
+          .rows,
+      ).toEqual([{ allowed_spaces: assigned, knowledge_version: 2 }]);
+      await pool.query("UPDATE users SET allowed_project_ids='[]' WHERE id=$1", [actor.actorId]);
+      expect(await s.knowledge.getBot(t, botId)).toBeNull();
+      expect(await s.knowledge.listLinksForBot(t, botId)).toEqual([]);
+    }));
+
   it('EVAL-23 shared head preserves the other project, rechecks library access and binds exact revisions', () =>
     isolated(async (pool, schema) => {
       const root = issuer(),

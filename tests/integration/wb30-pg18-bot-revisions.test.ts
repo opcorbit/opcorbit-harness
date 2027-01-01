@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { z } from 'zod';
+import { executeIdempotentCommand } from '../../packages/plane1-cockpit-runtime/src/wb30/core/idempotency.ts';
 import { canonicalBotName } from '../../packages/plane1-cockpit-runtime/src/wb30/directory/policy.ts';
 import { parsePatchBotModelCmd } from '../../packages/plane1-cockpit-runtime/src/wb30/model/validation.ts';
 import {
@@ -12,6 +13,7 @@ import {
   issuer,
   isTimeTravelNoPg,
   seedUser,
+  start,
   success,
   type Identity,
 } from './wb30-pg18-fixture';
@@ -290,6 +292,89 @@ describe.skipIf(isTimeTravelNoPg)('live PG18 directory and revisions', () => {
       });
       expect(await coldRead(schema, p, botId, after.requestId, after.runId)).toMatchObject({
         run: { modelRevisionSnapshot: 'modelrev-3', configuredModelId: 'model-b' },
+      });
+    }));
+
+  it('EVAL-18 directory operations follow assigned spaces and conversation and work lists recheck their own space', () =>
+    isolated(async (pool) => {
+      const root = issuer(),
+        owner = identity(root),
+        p = identity({ ...root, projectId: id() }, 'member'),
+        t = owner.actor.tenantId,
+        botId = await provision(pool, owner),
+        { conversationId, message } = await start(pool, owner, botId),
+        planId = id(),
+        workItemId = id();
+      await provision(pool, p);
+      await pool.query(`UPDATE wb30_bots SET allowed_spaces_json=$2 WHERE bot_id=$1`, [
+        botId,
+        JSON.stringify([owner.space, p.space]),
+      ]);
+      await pool.query(
+        `INSERT INTO wb30_plans(plan_id,tenant_id,plan_revision,artifact_id,artifact_revision,source_space_kind,
+        source_space_project_id,source_bot_id,source_conversation_id,source_message_id,source_revision,created_by)
+        VALUES($1,$2,'plan-1',$3,'artifact-1','project',$4,$5,$6,$7,$8,$9)`,
+        [
+          planId,
+          t,
+          id(),
+          owner.projectId,
+          botId,
+          conversationId,
+          message.ref.messageId,
+          message.ref.revision,
+          owner.actor.actorId,
+        ],
+      );
+      await pool.query(
+        `INSERT INTO wb30_plan_tasks(tenant_id,plan_id,task_id,idempotency_key,title,status,work_item_id,receipt_id)
+        VALUES($1,$2,$3,$4,'Review invoice','created',$5,$6)`,
+        [t, planId, id(), id(), workItemId, id()],
+      );
+      const { directory } = await services(pool, owner);
+      expect(await directory.listConversationsForBot(t, botId)).toMatchObject([{ conversationId, space: owner.space }]);
+      expect(await directory.listWorkForBot(t, botId)).toMatchObject([
+        { conversationId, workItemId, space: owner.space },
+      ]);
+      const s = await services(pool, p, id());
+      expect((await s.directory.getBot(t, botId))?.allowedSpaces).toEqual([p.space]);
+      expect(await s.directory.listConversationsForBot(t, botId)).toEqual([]);
+      expect(await s.directory.listWorkForBot(t, botId)).toEqual([]);
+      success(await s.dir.pauseBot(p.actor, { ...cmd(p, 'botrev-1'), botId, reason: 'Review' }));
+      expect(await directory.getBot(t, botId)).toMatchObject({ botRevision: 'botrev-2', lifecycle: 'paused' });
+      await pool.query("UPDATE users SET allowed_project_ids='[]' WHERE id=$1", [p.actor.actorId]);
+      expect(await s.directory.getBot(t, botId)).toBeNull();
+    }));
+
+  it('EVAL-20 SQL rejects a connection that lost the bot space after the initial model read', () =>
+    isolated(async (pool) => {
+      const p = identity(),
+        botId = await provision(pool, p),
+        s = await services(pool, p, id());
+      const result = await executeIdempotentCommand({
+        ...s,
+        actor: p.actor,
+        cmd: cmd(p, 'modelrev-1'),
+        action: 'wb30.model.patch',
+        payload: { botId },
+        execute: async (tx) => {
+          const prior = await s.model.getBotModel(p.actor.tenantId, botId, tx);
+          if (!prior) throw new Error('Missing model');
+          await pool.query(`UPDATE wb30_model_connections SET allowed_spaces=$2 WHERE connection_id=$1`, [
+            botId,
+            JSON.stringify([{ kind: 'project', projectId: id() }]),
+          ]);
+          await s.model.saveBotModel(
+            { ...prior, modelRevision: 'modelrev-2', modelVersion: 2, defaultModelId: 'model-b' },
+            tx,
+          );
+          throw new Error('Unassigned connection accepted');
+        },
+      });
+      expect(result).toMatchObject({ httpStatus: 409, error: { code: 'REVISION_CONFLICT' } });
+      expect(await s.model.getBotModel(p.actor.tenantId, botId)).toMatchObject({
+        modelRevision: 'modelrev-1',
+        defaultModelId: 'model-a',
       });
     }));
 

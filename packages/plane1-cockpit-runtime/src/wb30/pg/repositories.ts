@@ -7,7 +7,7 @@ import type { KnowledgeLibraryAclPort, KnowledgeSourceReadPort } from '../knowle
 import { openMatterPg } from './archive.ts';
 import { directoryStore, lockBot, lockPlan } from './directory.ts';
 import { roleStore } from './role.ts';
-import { accessStore } from './access.ts';
+import { accessPorts } from './access.ts';
 import { knowledgeStore, recheckKnowledge } from './knowledge.ts';
 import { modelStore } from './model.ts';
 import { publishBudget } from './ledger.ts';
@@ -195,6 +195,8 @@ function infrastructure(scope: PgScope, authority: Authority) {
   return { ...base, operationStore, auditStore, transactionRunner: { ...transactionRunner, prelockBot } };
 }
 
+/** Use permissions for tool evaluations. It binds the frozen service to write
+ * scope, confirmation refusal handling and durable denial audits. */
 export async function openPg(
   pool: Pool,
   transact: Transact,
@@ -240,7 +242,7 @@ export async function openPg(
     home: homeStore(scope, thread),
     directory: directoryStore(scope, authority),
     role: roleStore(scope),
-    access: accessStore(scope, ports),
+    ...accessPorts(scope, ports, authorize),
     model: modelStore(scope),
     knowledge: knowledgeStore(scope, authority),
   };

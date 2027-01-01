@@ -141,7 +141,8 @@ export function modelStore(scope: PgScope): ModelStorePort {
         WHERE m.tenant_id=$1 AND m.bot_id=$2 AND m.space_kind=$3 AND m.space_project_id IS NOT DISTINCT FROM $4
         AND (m.space_kind='project' OR m.owner_actor_id=$5) AND model_revision=$6 AND model_version=$15 AND c.tenant_id=m.tenant_id
         AND c.connection_id=$10 AND c.status IN ('available','degraded') AND $8=ANY(c.supported_model_ids)
-        AND $12=ANY(c.supported_currencies) AND $13=ANY(c.allowed_billing_owners) RETURNING model_version`,
+        AND $12=ANY(c.supported_currencies) AND $13=ANY(c.allowed_billing_owners)
+        AND (c.allowed_spaces IS NULL OR c.allowed_spaces @> $16::jsonb) RETURNING model_version`,
           [
             ...args,
             n.connectionId,
@@ -150,6 +151,7 @@ export function modelStore(scope: PgScope): ModelStorePort {
             n.billingOwner,
             n.unavailablePolicyId,
             prior.modelVersion,
+            JSON.stringify([n.space]),
           ],
         );
         if (!result.rowCount)

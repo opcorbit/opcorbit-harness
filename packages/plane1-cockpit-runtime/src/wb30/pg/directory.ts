@@ -43,6 +43,17 @@ export function lockPlan(keys: Keys) {
   });
 }
 
+export async function visibleSpaces(scope: PgScope, owner: string, spaces: readonly Wb30Space[]) {
+  const visible: Wb30Space[] = [];
+  for (const space of spaces) if (await scope.visible(space, owner)) visible.push(space);
+  return visible;
+}
+
+function directorySpaces(row: { space_kind: unknown; space_project_id: unknown; allowed_spaces_json: unknown }) {
+  const spaces = z.array(spaceSchema).parse(row.allowed_spaces_json);
+  return spaces.length ? spaces : [spaceFrom(row)];
+}
+
 export async function lockBot(db: Db, botId: string, partition?: 'role' | 'access' | 'model' | 'knowledge') {
   const { actor } = db.scope;
   const keys: Keys = { bot: [[botId]] };
@@ -51,13 +62,18 @@ export async function lockBot(db: Db, botId: string, partition?: 'role' | 'acces
   const {
     rows: [bot],
   } = await db.client.query(
-    `SELECT space_kind,space_project_id,owner_actor_id,policy_epoch
-    FROM wb30_bots WHERE tenant_id=$1 AND bot_id=$2 AND (space_kind='project' OR owner_actor_id=$3)
-    AND policy_epoch=$4::bigint FOR UPDATE`,
-    [actor.tenantId, botId, actor.actorId, String(actor.policyEpoch)],
+    `SELECT space_kind,space_project_id,owner_actor_id,allowed_spaces_json
+    FROM wb30_bots WHERE tenant_id=$1 AND bot_id=$2 AND policy_epoch=$3::bigint FOR UPDATE`,
+    [actor.tenantId, botId, String(actor.policyEpoch)],
   );
-  if (!bot || !(await db.scope.visible(spaceFrom(bot), bot.owner_actor_id))) return false;
-  return partition === 'knowledge' || !db.pending || isDeepStrictEqual(spaceFrom(bot), db.pending.space);
+  if (!bot) return false;
+  const target = db.pending?.space;
+  // B10 and B12 own their location lists. Their locked rows must also admit this exact target.
+  if (target && (partition === 'access' || partition === 'knowledge'))
+    return db.scope.visible(target, bot.owner_actor_id);
+  const spaces = partition ? [spaceFrom(bot)] : directorySpaces(bot);
+  const candidates = target ? spaces.filter((s) => isDeepStrictEqual(s, target)) : spaces;
+  return (await visibleSpaces(db.scope, bot.owner_actor_id, candidates)).length > 0;
 }
 
 // A void/record-returning frozen store cannot return a Wb30Error. Keep refusals
@@ -89,7 +105,8 @@ async function bots(
     { tenantId: t, actorId: a } = scope.actor;
   const { rows } = await client.query(
     `SELECT ${botColumns} FROM wb30_bots WHERE tenant_id=$1
-    AND (space_kind='project' OR owner_actor_id=$2) AND ($3::text IS NULL OR bot_id=$3)
+    AND (owner_actor_id=$2 OR space_kind='project' OR allowed_spaces_json @> '[{"kind":"project"}]'::jsonb)
+    AND ($3::text IS NULL OR bot_id=$3)
     AND ($4::text IS NULL OR (space_kind=$4 AND space_project_id IS NOT DISTINCT FROM $5 AND canonical_name=$6))
     AND bot_id IS DISTINCT FROM $7 ORDER BY updated_at DESC,bot_id`,
     [t, a, id, filter?.space.kind, filter && projectOf(filter.space), filter?.name, filter?.exclude],
@@ -97,14 +114,14 @@ async function bots(
   const result: DirectoryBotRecord[] = [];
   for (const r of rows) {
     const space = spaceFrom(r);
-    if (!(await scope.visible(space, r.owner_actor_id)) || epochFromSql(r.policy_epoch, 0) !== scope.actor.policyEpoch)
-      continue;
+    if (epochFromSql(r.policy_epoch, 0) !== scope.actor.policyEpoch) continue;
+    const allowed = await visibleSpaces(scope, r.owner_actor_id, directorySpaces(r));
+    if (!allowed.length || (filter && !allowed.some((s) => isDeepStrictEqual(s, filter.space)))) continue;
     const { credentials, activeDelegations, grantIds } = await authority.botRelations(t, r.bot_id, db.tx);
     const relations = { credentials, activeDelegations, grantIds };
     invariant(
       relations.activeDelegations.length === r.active_delegation_count && canonicalBotName(r.name) === r.canonical_name,
     );
-    const allowed = z.array(spaceSchema).parse(r.allowed_spaces_json);
     if (r.copied_from_bot_id && db.pending?.action === 'wb30.directory.bot.copy' && db.pending.resource === r.bot_id)
       invariant(!credentials.length && !activeDelegations.length && !grantIds.length);
     result.push({
@@ -113,7 +130,7 @@ async function bots(
       tenantId: t,
       ownerActorId: r.owner_actor_id,
       space,
-      allowedSpaces: allowed.length ? allowed : [space],
+      allowedSpaces: allowed,
       name: r.name,
       canonicalName: r.canonical_name,
       responsibility: r.responsibility,
@@ -246,11 +263,16 @@ async function bindNewBot(db: Db, space: Wb30Space, source?: DirectoryBotRecord)
   await db.lock('bot', [id], ...(source ? [[source.botId]] : []));
   if (source) {
     const current = await db.client.query(
-      `SELECT FROM wb30_bots WHERE tenant_id=$1 AND bot_id=$2 AND bot_revision=$3
-      AND space_kind=$4 AND space_project_id IS NOT DISTINCT FROM $5 AND (space_kind='project' OR owner_actor_id=$6) FOR SHARE`,
-      [op.tenantId, source.botId, source.botRevision, source.space.kind, projectOf(source.space), op.actorId],
+      `SELECT space_kind,space_project_id,allowed_spaces_json FROM wb30_bots WHERE tenant_id=$1 AND bot_id=$2 AND bot_revision=$3
+      AND owner_actor_id=$4 FOR SHARE`,
+      [op.tenantId, source.botId, source.botRevision, source.ownerActorId],
     );
-    if (!current.rowCount) requireOk(wb30Err('REVISION_CONFLICT', 'Copy source changed.'));
+    if (
+      !current.rowCount ||
+      !directorySpaces(current.rows[0]).some((s) => isDeepStrictEqual(s, op.space)) ||
+      !(await db.scope.visible(op.space, source.ownerActorId))
+    )
+      requireOk(wb30Err('REVISION_CONFLICT', 'Copy source changed.'));
   }
 }
 
@@ -306,7 +328,7 @@ export function directoryStore(scope: PgScope, authority: Authority): DirectoryS
             r.policyEpoch === scope.actor.policyEpoch &&
             r.canonicalName === canonicalBotName(r.name) &&
             r.botRevision === 'botrev-' + r.botVersion &&
-            (await scope.visible(r.space, r.ownerActorId)),
+            (await scope.visible(op.action.endsWith('.copy') ? r.space : op.space, r.ownerActorId)),
         );
         const insert = op.action.endsWith('.copy') || op.action.endsWith('.create');
         if (insert)

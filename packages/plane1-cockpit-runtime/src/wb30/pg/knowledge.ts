@@ -12,7 +12,7 @@ import {
 } from '../knowledge/store.ts';
 import { hashedId } from './operations.ts';
 import type { Authority } from './repositories.ts';
-import { change, lockBot } from './directory.ts';
+import { change, lockBot, visibleSpaces } from './directory.ts';
 import {
   epochFromSql,
   identifier,
@@ -36,21 +36,31 @@ export function sourceMatches(saved: Source & { state: string }, grant: Source) 
   );
 }
 
-async function head(db: Db, t: string, b: string, lock = false): Promise<KnowledgeBotRecord | null> {
+async function head(
+  db: Db,
+  t: string,
+  b: string,
+  locked?: WeakMap<Db, KnowledgeBotRecord>,
+): Promise<KnowledgeBotRecord | null> {
   const { scope } = db;
-  if (t !== scope.actor.tenantId || (lock && !(await lockBot(db, b, 'knowledge')))) return null;
+  if (t !== scope.actor.tenantId || (locked && !(await lockBot(db, b, 'knowledge')))) return null;
+  if (locked)
+    await db.client.query('SELECT FROM wb30_knowledge_heads WHERE tenant_id=$1 AND bot_id=$2 FOR UPDATE', [t, b]);
   const {
     rows: [r],
   } = await db.client.query(
     `SELECT d.owner_actor_id,d.space_kind,d.space_project_id,d.knowledge_revision,
     d.policy_epoch,d.allowed_spaces_json,d.updated_at,h.allowed_spaces,h.config_actor_ids,h.knowledge_version,h.knowledge_revision head_revision,
     h.policy_epoch head_epoch,h.updated_at head_updated FROM wb30_bots d LEFT JOIN wb30_knowledge_heads h USING(tenant_id,bot_id,owner_actor_id)
-    WHERE tenant_id=$1 AND bot_id=$2 AND (d.space_kind='project' OR owner_actor_id=$3) AND d.policy_epoch=$4::bigint`,
-    [t, b, scope.actor.actorId, String(scope.actor.policyEpoch)],
+    WHERE tenant_id=$1 AND bot_id=$2 AND d.policy_epoch=$3::bigint`,
+    [t, b, String(scope.actor.policyEpoch)],
   );
-  if (!r || !(await scope.visible(spaceFrom(r), r.owner_actor_id))) return null;
-  if (lock)
-    await db.client.query('SELECT FROM wb30_knowledge_heads WHERE tenant_id=$1 AND bot_id=$2 FOR UPDATE', [t, b]);
+  if (!r) return null;
+  const spaces = z.array(spaceSchema).parse(r.allowed_spaces ?? r.allowed_spaces_json);
+  const assignedSpaces = spaces.length || r.allowed_spaces !== null ? spaces : [spaceFrom(r)];
+  const visible = await visibleSpaces(scope, r.owner_actor_id, assignedSpaces);
+  if (!visible.length || (locked && !visible.some((s) => db.pending && sameWb30Space(s, db.pending.space))))
+    return null;
   invariant(
     r.knowledge_version === null
       ? r.knowledge_revision === 'kbrev-1'
@@ -58,8 +68,7 @@ async function head(db: Db, t: string, b: string, lock = false): Promise<Knowled
           r.head_revision === 'kbrev-' + r.knowledge_version &&
           r.head_epoch === r.policy_epoch,
   );
-  const spaces = z.array(spaceSchema).parse(r.allowed_spaces ?? r.allowed_spaces_json);
-  return {
+  const bot: KnowledgeBotRecord = {
     tenantId: t,
     botId: b,
     ownerActorId: r.owner_actor_id,
@@ -67,9 +76,14 @@ async function head(db: Db, t: string, b: string, lock = false): Promise<Knowled
     knowledgeVersion: r.knowledge_version ?? 1,
     policyEpoch: epochFromSql(r.policy_epoch, 0),
     configActorIds: r.config_actor_ids,
-    allowedSpaces: spaces.length || r.allowed_spaces ? spaces : [spaceFrom(r)],
+    allowedSpaces: visible,
     updatedAt: timestamp.parse(r.head_updated ?? r.updated_at),
   };
+  if (locked && bot.configActorIds && !bot.configActorIds.includes(scope.actor.actorId))
+    return requireOk(wb30Err('FORBIDDEN', 'Configuration permission required.'));
+  // A first write must seed the shared head with every assignment, including other projects.
+  locked?.set(db, { ...bot, allowedSpaces: assignedSpaces });
+  return bot;
 }
 
 function assigned(bot: KnowledgeBotRecord, space: Wb30Space, actor: string) {
@@ -189,11 +203,8 @@ export function knowledgeStore(scope: PgScope, auth: Authority): KnowledgeStoreP
     if (preferenceId) await db.entity('wb30_preference', preferenceId, hashedId('pref', b, preferenceId));
     else await db.entity('wb30_knowledge', b);
     requireOk(await db.checkPolicy(op.space, true));
-    const bot = await head(db, tenantId, b, true);
+    const bot = await head(db, tenantId, b, locked);
     if (!bot || !assigned(bot, op.space, actorId)) return requireOk(wb30Err('NOT_FOUND', 'Knowledge unavailable.'));
-    if (bot.configActorIds && !bot.configActorIds.includes(actorId))
-      return requireOk(wb30Err('FORBIDDEN', 'Configuration permission required.'));
-    locked.set(db, bot);
     return bot;
   }
   return {
@@ -234,8 +245,8 @@ export function knowledgeStore(scope: PgScope, auth: Authority): KnowledgeStoreP
             (
               await db.client.query(
                 `UPDATE wb30_bots SET knowledge_revision=$3,updated_at=$4
-        WHERE tenant_id=$1 AND bot_id=$2 AND knowledge_revision=$5 AND (space_kind='project' OR owner_actor_id=$6)`,
-                [tenantId, r.botId, r.knowledgeRevision, r.updatedAt, old.knowledgeRevision, actorId],
+        WHERE tenant_id=$1 AND bot_id=$2 AND knowledge_revision=$5 AND owner_actor_id=$6`,
+                [tenantId, r.botId, r.knowledgeRevision, r.updatedAt, old.knowledgeRevision, old.ownerActorId],
               )
             ).rowCount === 1,
         );

@@ -13,7 +13,6 @@ import { createHomeService } from '../../packages/plane1-cockpit-runtime/src/wb3
 import { createDirectoryService } from '../../packages/plane1-cockpit-runtime/src/wb30/directory/service.ts';
 import { createRoleService } from '../../packages/plane1-cockpit-runtime/src/wb30/role/service.ts';
 import { createModelService } from '../../packages/plane1-cockpit-runtime/src/wb30/model/service.ts';
-import { createAccessService } from '../../packages/plane1-cockpit-runtime/src/wb30/access/service.ts';
 import type { Wb30ActionConfirmation } from '../../packages/plane1-cockpit-runtime/src/wb30/access/validation.ts';
 import { createKnowledgeService } from '../../packages/plane1-cockpit-runtime/src/wb30/knowledge/service.ts';
 import { InMemoryOfflineExecutor } from '../../packages/plane1-cockpit-runtime/src/wb30/core/test-harness.ts';
@@ -159,7 +158,6 @@ export async function services(pool: Pool, p: Identity, key?: string, base = aut
     dir: createDirectoryService({ ...ports, store: ports.directory }),
     roles: createRoleService({ ...ports, store: ports.role, executor: new InMemoryOfflineExecutor(clock) }),
     models: createModelService({ ...ports, store: ports.model }),
-    permissions: createAccessService({ ...ports, store: ports.access }),
     kb: createKnowledgeService({
       ...ports,
       store: ports.knowledge,
