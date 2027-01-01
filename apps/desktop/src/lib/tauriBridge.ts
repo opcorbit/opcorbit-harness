@@ -1,5 +1,4 @@
 import { Channel, invoke } from '@tauri-apps/api/core';
-import { listen } from '@tauri-apps/api/event';
 
 export interface SavedArtifactReceipt {
   filename: string;
@@ -2276,6 +2275,8 @@ function speechHint(code: unknown): string {
       return '请从应用程序打开 OpcOrbit 以使用听写。';
     case 'ON_DEVICE_SPEECH_UNAVAILABLE':
       return '当前语言暂不支持本机听写，可继续打字。';
+    case 'SPEECH_RECOGNITION_FAILED':
+      return '本机听写中断，请重试，可继续打字。';
     case 'SPEECH_AUDIO_INPUT_UNAVAILABLE':
       return '麦克风不可用，请检查输入设备。';
     case 'SPEECH_BACKGROUND_RECORDING_FORBIDDEN':
@@ -2305,8 +2306,10 @@ export async function desktopSpeechAction(action: SpeechAction): Promise<SpeechS
   }
 }
 
-export function listenDesktopSpeechEvents(accept: (event: DesktopSpeechEvent) => void) {
-  return listen<unknown>('opcorbit://speech-event', ({ payload }) => {
+export async function listenDesktopSpeechEvents(accept: (event: DesktopSpeechEvent) => void) {
+  // Shared bridge consumers can run without the desktop event runtime.
+  const { listen } = await import('@tauri-apps/api/event');
+  const off = await listen<unknown>('opcorbit://speech-event', ({ payload }) => {
     if (!payload || typeof payload !== 'object') return;
     const { session_id, kind, text, reason_code } = payload as Record<string, unknown>;
     if (!speechId(session_id)) return;
@@ -2317,4 +2320,8 @@ export function listenDesktopSpeechEvents(accept: (event: DesktopSpeechEvent) =>
       accept({ session_id, kind, text });
     }
   }, { target: 'main' });
+  return async () => {
+    // Tauri's unlisten may reject if the webview has already gone away.
+    try { await off(); } catch { /* disposed */ }
+  };
 }

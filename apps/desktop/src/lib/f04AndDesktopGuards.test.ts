@@ -1746,7 +1746,7 @@ it('E-W4C-07 mounts below the notice only for an authenticated runtime session',
 });
 
 // This runs React in a real DOM. Only the Tauri transport is simulated.
-it('E-W4C-02/07 previews, appends through React, recovers drafts and rejects stale callbacks', async () => {
+async function withSpeechPage(run: (page: import('@playwright/test').Page) => Promise<void>) {
   const { chromium } = await import('@playwright/test');
   const { build } = await import('vite');
   const entry = path.resolve(LIB_DIR, 'speech-browser-entry.js');
@@ -1764,11 +1764,17 @@ it('E-W4C-02/07 previews, appends through React, recovers drafts and rejects sta
           import { SpeechDictationBridge, injectTranscriptIntoComposer } from '../components/SpeechDictationBridge';
           const generation = { current: 1 };
           let callback, id = 0;
+          window.actions = [];
+          window.unlistens = 0;
+          window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener() {} };
           window.__TAURI_INTERNALS__ = {
             transformCallback(fn) { callback = fn; return 1; },
             async invoke(cmd, args) {
               if (cmd === 'plugin:event|listen') return 1;
+              if (cmd === 'plugin:event|unlisten') { window.unlistens++; return; }
               if (cmd !== 'desktop_speech_action') throw Error(cmd);
+              window.actions.push(args.action.action);
+              if (window.responses?.[args.action.action]) return window.responses[args.action.action]();
               if (args.action.action === 'check_status') return { state:'degraded', reason_code:'SPEECH_PERMISSION_DENIED' };
               if (args.action.action === 'start') return { state:'listening', session_id:++id };
               if (args.action.action === 'stop') return { state:'stopping', session_id:id };
@@ -1778,7 +1784,7 @@ it('E-W4C-02/07 previews, appends through React, recovers drafts and rejects sta
           window.revoke = () => generation.current++;
           window.counts = { changes:0, enter:0, sends:0 };
           window.missing = () => injectTranscriptIntoComposer(document, 'unmounted');
-          function Composer() {
+          function Composer({ isAuthenticated }) {
             const [draft,set] = useState('请帮我审查');
             const [disabled,toggle] = useState(false);
             return h('div', { style: { position:'relative', height:480 } },
@@ -1789,13 +1795,15 @@ it('E-W4C-02/07 previews, appends through React, recovers drafts and rejects sta
               h('output', null, draft),
               h('button',{onClick:()=>window.counts.sends++},'发送'),
               h('button',{onClick:()=>toggle(!disabled)},'切换输入')),
-              h(SpeechDictationBridge, { isAuthenticated:true, sessionViewGenerationRef:generation }));
+              h(SpeechDictationBridge, { isAuthenticated, sessionViewGenerationRef:generation }));
           }
-          createRoot(document.querySelector('main')).render(h(Composer));
+          const root = createRoot(document.querySelector('main'));
+          window.mount = isAuthenticated => root.render(h(Composer, { isAuthenticated }));
+          window.mount(true);
         `;
       },
     }],
-    build: { write: false, minify: false, rollupOptions: { input: entry, output: { format: 'iife' } } },
+    build: { write: false, minify: false, rollupOptions: { input: entry, output: { format: 'iife', inlineDynamicImports: true } } },
   });
   if (Array.isArray(bundle) || !('output' in bundle)) throw Error('Missing browser bundle');
   const browser = await chromium.launch();
@@ -1804,6 +1812,14 @@ it('E-W4C-02/07 previews, appends through React, recovers drafts and rejects sta
     page.setDefaultTimeout(4000);
     await page.setContent('<main></main>');
     await page.addScriptTag({ content: bundle.output[0].code });
+    await run(page);
+  } finally {
+    await browser.close();
+  }
+}
+
+it('E-W4C-02/07 previews, appends through React, recovers drafts and rejects stale callbacks', async () => {
+  await withSpeechPage(async (page) => {
     const input = page.getByTestId('composer-textarea');
     const speech = page.getByTestId('speech-dictation');
     const start = page.getByRole('button', { name: '听写', exact: true });
@@ -1836,7 +1852,77 @@ it('E-W4C-02/07 previews, appends through React, recovers drafts and rejects sta
     expect(await page.evaluate('window.counts')).toEqual({ changes: 2, enter: 0, sends: 0 });
     await input.evaluate(el => el.remove());
     expect(await page.evaluate('window.missing()')).toBe(false);
-  } finally {
-    await browser.close();
-  }
+  });
+}, 30000);
+
+it('stops native listening and in-flight permission requests on unmount, even after revoke', async () => {
+  await withSpeechPage(async (page) => {
+    const start = page.getByRole('button', { name: '听写', exact: true });
+    await start.click();
+    await page.getByText('停止听写').waitFor();
+    await page.evaluate('revoke(); mount(false)');
+    await page.waitForFunction('unlistens === 1');
+    expect(await page.evaluate('actions')).toEqual(['check_status', 'start', 'stop']);
+    await page.evaluate(`window.responses = {
+      start: () => new Promise(resolve => { window.finishStart = resolve; })
+    }; mount(true)`);
+    await start.click();
+    await page.waitForFunction('!!window.finishStart');
+    await page.evaluate('mount(false)');
+    await page.waitForFunction('unlistens === 2');
+    expect(await page.evaluate('actions.slice(3)')).toEqual(['check_status', 'start', 'stop']);
+    // The cleanup Stop can reach the host before the pending Start.
+    await page.evaluate(`responses.check_status = () => ({state:'listening', session_id:2});
+      finishStart({state:'listening', session_id:2}); emit('final','卸载后')`);
+    await page.waitForFunction('actions.length === 8');
+    expect(await page.evaluate('actions.slice(6)')).toEqual(['check_status', 'stop']);
+    expect(await page.getByTestId('composer-textarea').inputValue()).toBe('请帮我审查');
+  });
+}, 30000);
+
+it('stops orphaned listening and requesting sessions before enabling a remounted bridge', async () => {
+  await withSpeechPage(async (page) => {
+    const start = page.getByRole('button', { name: '听写', exact: true });
+    await page.getByText(/听写权限未开启/).waitFor();
+    for (const [index, state] of ['listening', 'requesting_permission'].entries()) {
+      const before = await page.evaluate('actions.length');
+      await page.evaluate('mount(false)');
+      await page.waitForFunction(`unlistens === ${index + 1}`);
+      expect(await page.evaluate('actions.length')).toBe(before);
+      await page.evaluate(`window.responses = {
+        check_status: () => ({ state:'${state}', session_id:1 }),
+        stop: () => new Promise(resolve => { window.finishStop = resolve; })
+      }; window.finishStop = null; mount(true)`);
+      await page.waitForFunction('!!window.finishStop');
+      expect(await start.isDisabled()).toBe(true);
+      expect(await page.evaluate('actions.slice(-2)')).toEqual(['check_status', 'stop']);
+      await page.evaluate("finishStop({state:'stopping', session_id:1})");
+      await page.waitForFunction('!!document.querySelector("aside button:enabled")');
+      await page.evaluate("emit('final','上次听写',1)");
+      expect(await page.getByTestId('composer-textarea').inputValue()).toBe('请帮我审查');
+    }
+  });
+}, 30000);
+
+it('allows discarding a draft and recovers from degraded or rejected stop without late injection', async () => {
+  await withSpeechPage(async (page) => {
+    const start = page.getByRole('button', { name: '听写', exact: true });
+    await page.getByText('切换输入').click();
+    await start.click();
+    await page.evaluate("emit('final','放弃的草稿')");
+    await page.getByRole('button', { name: '丢弃听写草稿' }).click();
+    await page.getByText('切换输入').click();
+    for (const stop of [
+      "() => ({ state:'degraded', reason_code:'SPEECH_RECOGNITION_FAILED' })",
+      "() => { throw Error('private path'); }",
+    ]) {
+      await page.evaluate(`window.responses = { stop: ${stop} }`);
+      await start.click();
+      await page.getByText('停止听写').click();
+      await page.getByRole('status').getByText(/可继续打字/).waitFor();
+      expect(await start.isEnabled()).toBe(true);
+      await page.evaluate("emit('final','迟到')");
+      expect(await page.getByTestId('composer-textarea').inputValue()).toBe('请帮我审查');
+    }
+  });
 }, 30000);

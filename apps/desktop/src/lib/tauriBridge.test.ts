@@ -1354,6 +1354,13 @@ it('E-W4C-02/07 main-only speech IPC bounds transcript data and exposes only sta
     const final = { session_id: 42, kind: 'final', text: '🎙'.repeat(4096) };
     respond({ payload: { ...final, path: 'omit' } });
     expect(accept).toHaveBeenCalledWith(final);
+    for (const [reason_code, hint] of [
+      ['SPEECH_RECOGNITION_FAILED', '本机听写中断，请重试，可继续打字。'],
+      ['ON_DEVICE_SPEECH_UNAVAILABLE', '当前语言暂不支持本机听写，可继续打字。'],
+    ]) {
+      respond({ payload: { session_id: 42, kind: 'discarded', reason_code, text: 'omit', error: 'private path' } });
+      expect(accept).toHaveBeenLastCalledWith({ session_id: 42, kind: 'discarded', text: '', hint });
+    }
     await off();
     expect(invoke).toHaveBeenCalledWith('plugin:event|unlisten', { event: 'opcorbit://speech-event', eventId: 7 }, undefined);
   } finally {

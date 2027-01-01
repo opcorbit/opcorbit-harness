@@ -287,6 +287,42 @@ fn e_w4c_03_exact_locale_availability_and_readback() {
     coord.speech.emergency_stop();
     session.finish(&coord, &window, &mut device, None);
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn recognizer_locale_matches_system_language_and_explicit_components() {
+    use objc2_foundation::{NSLocale, NSString};
+    let locale = |tag: &str| NSLocale::localeWithLocaleIdentifier(&NSString::from_str(tag));
+    for (target, actual, explicit, expected) in [
+        ("en_CN", "en-US", false, true),
+        ("zh_CN@calendar=gregorian", "zh-CN", false, true),
+        ("en_US@rg=cnzzzz", "en-US", false, true),
+        ("zh-Hans-CN", "zh-CN", true, true),
+        ("zh", "zh-CN", true, true),
+        ("en", "en-US", true, true),
+        ("zh-TW", "zh-CN", true, false),
+        ("fr-FR", "en-US", true, false),
+        ("zh-Hant-HK", "zh-Hans-CN", true, false),
+        ("zh_CN", "en-US", false, false),
+        ("en-US", "en", true, false),
+        ("zh-Hant-CN", "zh-Hans-CN", true, false),
+        ("sr-Cyrl-RS", "sr-Latn-RS", true, false),
+    ] {
+        let matches = mac::native(|| {
+            Ok(mac::matches_recognizer_locale(
+                &locale(target),
+                &locale(actual),
+                explicit.then_some(target),
+            ))
+        })
+        .unwrap();
+        assert_eq!(
+            matches, expected,
+            "{target} -> {actual}, explicit={explicit}"
+        );
+    }
+}
+
 #[test]
 fn e_w4c_04_focus_visibility_gesture_auth_and_window_label() {
     let (dir, coord) = authenticated();
@@ -449,6 +485,44 @@ fn e_w4c_05_stop_matrix_order_and_late_result_suppression() {
         };
         assert_eq!(*window.trace.lock().unwrap(), expected, "{cause}");
     }
+}
+
+#[test]
+fn rejected_revoke_discards_capture_before_auth_mutation() {
+    let (_dir, coord) = authenticated();
+    let identity = coord.require_authenticated_session().unwrap();
+    let window = Window::default();
+    let mut device = Device::new(&coord, &window);
+    let mut session = reserve(&coord, &window);
+    session.start(&coord, &window, &mut device, None).unwrap();
+    session.latest = "uncommitted".into();
+    let error = coord
+        .execute_native_revoke(&NativeAuthSheetRequest {
+            issuer_fingerprint: identity.0.clone(),
+            mode: Some("revoke".into()),
+            tenant_id: None,
+            actor_id: None,
+            target_control_epoch: Some(0),
+            reason_code: None,
+        })
+        .unwrap_err();
+    assert_eq!(error.code, "INVALID_TARGET_CONTROL_EPOCH");
+    assert!(session.stopped.load(Ordering::Acquire));
+    assert_eq!(
+        coord.speech.slot().state,
+        Stopping {
+            session_id: session.id
+        }
+    );
+    session.listen(&coord, &window, &device, LIMIT).unwrap();
+    session.finish(&coord, &window, &mut device, None);
+    assert_eq!(coord.speech.slot().state, Idle);
+    assert_eq!(coord.require_authenticated_session().unwrap(), identity);
+    assert_eq!(
+        *window.trace.lock().unwrap(),
+        ["remove", "stop", "end", "cancel", "discarded"]
+    );
+    assert!(window.events.lock().unwrap()[0].text.is_empty());
 }
 
 #[test]

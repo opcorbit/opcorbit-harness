@@ -24,6 +24,15 @@ export function injectTranscriptIntoComposer(doc: Document, text: string): boole
 
 type Phase = 'checking' | 'idle' | 'starting' | 'listening' | 'stopping' | 'unavailable';
 
+// Start and Stop run on separate native workers. Cleanup may reach the host
+// before Start reserves the microphone, or lose its receipt during teardown.
+async function stopIfStillActive(id: number) {
+  const status = await desktopSpeechAction({ action: 'check_status' });
+  if ((status.state === 'listening' || status.state === 'requesting_permission') && status.session_id === id) {
+    await desktopSpeechAction({ action: 'stop' });
+  }
+}
+
 export function SpeechDictationBridge({
   isAuthenticated,
   sessionViewGenerationRef,
@@ -39,6 +48,7 @@ function DictationPanel({ sessionViewGenerationRef }: { sessionViewGenerationRef
   const [preview, setPreview] = useState('');
   const [hint, setHint] = useState('');
   const [draft, setDraft] = useState('');
+  const nativePending = useRef(false);
   const controls = useRef<{ toggle: () => void; append: (text: string) => void } | null>(null);
   const bar = useRef<HTMLElement>(null);
 
@@ -82,6 +92,15 @@ function DictationPanel({ sessionViewGenerationRef }: { sessionViewGenerationRef
     let early: DesktopSpeechEvent | undefined;
     const current = () => !disposed && sessionViewGenerationRef.current === generation;
 
+    function idle(message = '') {
+      nativePending.current = false;
+      active = null;
+      stopping = false;
+      setPhase('idle');
+      setPreview('');
+      setHint(message);
+    }
+
     function append(text: string) {
       if (!current() || !text.trim()) return;
       setDraft(injectTranscriptIntoComposer(document, text) ? '' : text);
@@ -99,11 +118,7 @@ function DictationPanel({ sessionViewGenerationRef }: { sessionViewGenerationRef
         if (!stopping) setPreview(event.text);
         return;
       }
-      active = null;
-      stopping = false;
-      setPhase('idle');
-      setPreview('');
-      setHint(event.hint ?? '');
+      idle(event.hint);
       if (event.kind === 'final') append(event.text);
     }
 
@@ -114,40 +129,56 @@ function DictationPanel({ sessionViewGenerationRef }: { sessionViewGenerationRef
         const id = active;
         stopping = true;
         setPhase('stopping');
-        const status = await desktopSpeechAction({ action: 'stop' });
+        const status = await desktopSpeechAction({ action: 'stop' }).catch(() => null);
         if (!current() || active !== id) return;
-        if (status.state === 'degraded') {
-          stopping = false;
-          setPhase('listening');
-          setHint(status.hint);
+        if (status?.state === 'stopping' && status.session_id === id) {
+          // The native owner still owes this session its final or discarded event.
+          nativePending.current = false;
+          return;
         }
+        if (!status || status.state === 'degraded') void stopIfStillActive(id).catch(() => {});
+        idle(status?.state === 'degraded' ? status.hint : '听写已中断，可继续打字。');
         return;
       }
       starting = true;
       early = undefined;
       setPhase('starting');
+      nativePending.current = true;
       const status = await desktopSpeechAction({ action: 'start', user_initiated: true });
-      if (!current()) return;
+      if (!current()) {
+        if (status.state === 'listening' || status.state === 'requesting_permission') {
+          await stopIfStillActive(status.session_id);
+        }
+        return;
+      }
       starting = false;
-      if (status.state === 'listening') {
+      if (status.state === 'listening' || status.state === 'requesting_permission') {
         active = status.session_id;
         setPhase('listening');
         if (early) receive(early);
       } else {
-        setPhase('idle');
-        setHint(status.state === 'degraded' ? status.hint : '听写已取消，请在主窗口重试。');
+        idle(status.state === 'degraded' ? status.hint : '听写已取消，请在主窗口重试。');
       }
       early = undefined;
     }
 
     async function connect() {
+      let status = await desktopSpeechAction({ action: 'check_status' });
+      if (!current()) return;
+      // A previous panel may have disappeared mid-invoke. Never adopt its text.
+      if (status.state === 'listening' || status.state === 'requesting_permission') {
+        nativePending.current = true;
+        const id = status.session_id;
+        status = await desktopSpeechAction({ action: 'stop' });
+        if (!current()) return;
+        if (status.state === 'degraded') await stopIfStillActive(id);
+        if (!current()) return;
+        nativePending.current = false;
+      }
       const off = await listenDesktopSpeechEvents(receive);
       if (!current()) return off();
       unlisten = off;
-      const status = await desktopSpeechAction({ action: 'check_status' });
-      if (!current()) return;
-      if (status.state === 'degraded') setHint(status.hint);
-      setPhase('idle');
+      idle(status.state === 'degraded' ? status.hint : '');
       controls.current = { toggle, append };
     }
 
@@ -164,6 +195,10 @@ function DictationPanel({ sessionViewGenerationRef }: { sessionViewGenerationRef
     return () => {
       disposed = true;
       controls.current = null;
+      if (nativePending.current) {
+        nativePending.current = false;
+        void desktopSpeechAction({ action: 'stop' }).catch(() => {});
+      }
       unlisten?.();
     };
   }, [sessionViewGenerationRef]);
@@ -182,8 +217,10 @@ function DictationPanel({ sessionViewGenerationRef }: { sessionViewGenerationRef
           <span style={{ overflowWrap: 'anywhere', maxHeight: '18vh', overflowY: 'auto' }}>
             {draft || hint || preview || '正在聆听，停止后填入草稿。'}
           </span>
-          {hint && !draft && (
-            <button type="button" className="btn ghost" style={{ padding: 3 }} aria-label="关闭听写提示" onClick={() => setHint('')}>
+          {(draft || hint) && (
+            <button type="button" className="btn ghost" style={{ padding: 3 }}
+              aria-label={draft ? '丢弃听写草稿' : '关闭听写提示'} title={draft ? '丢弃听写草稿' : '关闭听写提示'}
+              onClick={() => draft ? setDraft('') : setHint('')}>
               <X size={14} aria-hidden="true" />
             </button>
           )}

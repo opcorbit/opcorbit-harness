@@ -1710,9 +1710,9 @@ impl DesktopSessionCoordinator {
     }
 
     /// Ordered Native Revoke Cascade (P0-02 + R2-P1-11 + Bugbot #5108749371, #5108749376, #5108749388):
-    /// 0. Validate explicit `target_control_epoch != Some(0)`, authoritative active session OR
+    /// 0. Stop dictation on every attempt. Validate explicit `target_control_epoch != Some(0)`, active session OR
     ///    matching `sign_in_in_progress`, partition/subject scope, AND existing `pending_revoke.json`
-    ///    subject conflict BEFORE mutating ANY state or wiping Keychain!
+    ///    subject conflict BEFORE mutating authentication state or wiping Keychain!
     /// 1. Freeze new operations inside `session` critical section (`gen++`, `authenticated = false`,
     ///    `locked = true`, clear `sign_in_in_progress` & `startup_in_progress_generation`).
     /// 2. Attempt atomic `begin_revoke_persist_lock` (preserving `REVOKE_LOCK_CONFLICT` verbatim!).
@@ -1723,6 +1723,7 @@ impl DesktopSessionCoordinator {
         &self,
         req: &NativeAuthSheetRequest,
     ) -> Result<NativeAuthSheetReceipt, SecurityError> {
+        self.speech.emergency_stop();
         let fp = validate_issuer_fingerprint(&req.issuer_fingerprint)?;
         if fp.bytes().all(|b| b == b'0') {
             return Err(SecurityError::new(
@@ -1730,7 +1731,7 @@ impl DesktopSessionCoordinator {
                 "All-zero placeholder issuerFingerprint cannot initiate native revoke",
             ));
         }
-        // P0-02: Explicit target_control_epoch == Some(0) MUST fail closed BEFORE mutating anything!
+        // P0-02: An invalid epoch must leave authentication state intact.
         if req.target_control_epoch == Some(0) {
             return Err(SecurityError::new(
                 "INVALID_TARGET_CONTROL_EPOCH",

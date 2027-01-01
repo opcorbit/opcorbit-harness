@@ -591,8 +591,8 @@ mod mac {
         runtime::{AnyClass, AnyObject, Bool, ProtocolObject},
     };
     use objc2_foundation::{
-        NSBundle, NSError, NSLocale, NSNotification, NSNotificationCenter, NSObjectProtocol,
-        NSString,
+        NSBundle, NSError, NSLocale, NSLocaleCountryCode, NSLocaleScriptCode, NSNotification,
+        NSNotificationCenter, NSObjectProtocol, NSString,
     };
     use std::panic::AssertUnwindSafe;
     use std::ptr::NonNull;
@@ -641,6 +641,51 @@ mod mac {
         })
     }
 
+    fn region(locale: &NSLocale) -> Option<Retained<NSString>> {
+        if objc2::available!(macos = 14.0) {
+            locale.regionCode()
+        } else {
+            // macOS 13 has no regionCode selector. Read the Foundation country key.
+            locale
+                .objectForKey(unsafe { NSLocaleCountryCode })?
+                .downcast()
+                .ok()
+        }
+    }
+
+    pub(super) fn matches_recognizer_locale(
+        target: &NSLocale,
+        actual: &NSLocale,
+        explicit: Option<&str>,
+    ) -> bool {
+        let language = target.languageCode().to_string();
+        if language.is_empty() || !language.eq_ignore_ascii_case(&actual.languageCode().to_string())
+        {
+            return false;
+        }
+        // System formatting preferences (region, calendar, etc.) need not match
+        // the recognizer. Only explicit tags constrain region and script.
+        let Some(tag) = explicit else {
+            return true;
+        };
+        let same = |a: &NSString, b: &NSString| a.to_string().eq_ignore_ascii_case(&b.to_string());
+        if let Some(expected) = region(target) {
+            if !region(actual).is_some_and(|found| same(&expected, &found)) {
+                return false;
+            }
+        }
+        // NSLocale can drop the default script (sr-Cyrl-RS -> sr-RS). Recover
+        // it from the normalized request if the recognizer names a script.
+        let script = target.scriptCode().or_else(|| {
+            NSLocale::componentsFromLocaleIdentifier(&NSString::from_str(tag))
+                .objectForKey(unsafe { NSLocaleScriptCode })
+        });
+        match (script, actual.scriptCode()) {
+            (Some(expected), Some(found)) => same(&expected, &found),
+            _ => true,
+        }
+    }
+
     type Object = Retained<AnyObject>;
     #[derive(Default)]
     pub(super) struct MacSpeech {
@@ -652,6 +697,25 @@ mod mac {
         observer: Option<Retained<ProtocolObject<dyn NSObjectProtocol>>>,
         task: Option<Object>,
         tap: bool,
+    }
+
+    impl MacSpeech {
+        fn remove_observer(&mut self) -> Native<()> {
+            if let Some(observer) = &self.observer {
+                native(|| unsafe {
+                    NSNotificationCenter::defaultCenter().removeObserver((**observer).as_ref());
+                    Ok(())
+                })?;
+                self.observer = None;
+            }
+            Ok(())
+        }
+    }
+
+    impl Drop for MacSpeech {
+        fn drop(&mut self) {
+            let _ = self.remove_observer();
+        }
     }
 
     impl SpeechBackend for MacSpeech {
@@ -715,12 +779,7 @@ mod mac {
                 self.recognizer = msg_send![allocated, initWithLocale:&*target];
                 let recognizer = self.recognizer.as_deref().ok_or(UNAVAILABLE)?;
                 let actual: Retained<NSLocale> = msg_send![recognizer, locale];
-                // Apple may return a nearby supported locale. Never accept a substitution.
-                let canonical = |loc: &NSLocale| {
-                    NSLocale::canonicalLocaleIdentifierFromString(&loc.localeIdentifier())
-                        .to_string()
-                };
-                if canonical(&actual) != canonical(&target) {
+                if !matches_recognizer_locale(&target, &actual, locale) {
                     return Err(UNAVAILABLE);
                 }
                 Ok((
@@ -773,23 +832,18 @@ mod mac {
                 let _ = changed.send(Signal::Failure(INPUT));
             });
             let result = RcBlock::new(move |result: *mut AnyObject, error: *mut NSError| {
+                const FAILED: &str = "SPEECH_RECOGNITION_FAILED";
                 let signal = native(|| unsafe {
                     if !error.is_null() {
-                        return Err(UNAVAILABLE);
+                        return Err(FAILED);
                     }
-                    let Some(result) = result.as_ref() else {
-                        return Err(UNAVAILABLE);
-                    };
+                    let result = result.as_ref().ok_or(FAILED)?;
                     let best: Option<Object> = msg_send![result, bestTranscription];
                     let text: Option<Retained<NSString>> =
-                        msg_send![best.as_deref().ok_or(UNAVAILABLE)?, formattedString];
+                        msg_send![best.as_deref().ok_or(FAILED)?, formattedString];
                     let complete: bool = msg_send![result, isFinal];
                     Ok(Signal::Transcript(
-                        text.ok_or(UNAVAILABLE)?
-                            .to_string()
-                            .chars()
-                            .take(4096)
-                            .collect(),
+                        text.ok_or(FAILED)?.to_string().chars().take(4096).collect(),
                         complete,
                     ))
                 });
@@ -830,8 +884,8 @@ mod mac {
                 if stopped.load(Ordering::Acquire) {
                     return Err(BACKGROUND);
                 }
-                self.tap = true;
                 let _: () = msg_send![input, installTapOnBus:0usize, bufferSize:1024u32, format:format, block:&*tap];
+                self.tap = true;
                 let _: () = msg_send![engine, prepare];
                 if stopped.load(Ordering::Acquire) {
                     return Err(BACKGROUND);
@@ -879,12 +933,7 @@ mod mac {
                 }
                 Ok(())
             });
-            native(|| unsafe {
-                if let Some(observer) = self.observer.take() {
-                    NSNotificationCenter::defaultCenter().removeObserver((*observer).as_ref());
-                }
-                cancelled
-            })
+            cancelled.and(self.remove_observer())
         }
     }
 }
