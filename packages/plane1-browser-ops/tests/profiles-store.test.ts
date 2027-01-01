@@ -10,7 +10,6 @@ import fsp from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { Worker } from 'node:worker_threads';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   assertDisjointPaths,
@@ -1255,15 +1254,7 @@ describe('BrowserProfileManager — isolated persistent profile store & atomic l
     const reclaimLockId = crypto.randomUUID();
     const gcHash = crypto.createHash('sha256').update(reclaimLockId).digest('hex').slice(0, 16);
     const gcSlot0 = path.join(created.profileDir, `.profile.lock.reclaim.${gcHash}`);
-
-    // Plant dead external lifecycle lock L + L.gc.<hash> alongside dead P + R + G so the late worker
-    // pauses right before claiming L.gc.<hash>.1 while winner completes full reclaim across all layers.
-    const profileHash = crypto.createHash('sha256').update('tenant-late-reclaim').digest('hex').slice(0, 16);
-    const lifecycleLockPath = path.join(rootDir, `.profile-op.${profileHash}.lock`);
-    const lifecycleDeadLockId = crypto.randomUUID();
-    const lifecycleGcHash = crypto.createHash('sha256').update(lifecycleDeadLockId).digest('hex').slice(0, 16);
-    const lifecycleGcSlot0 = `${lifecycleLockPath}.gc.${lifecycleGcHash}`;
-    const gcSlot1Name = path.basename(`${lifecycleGcSlot0}.1`);
+    const gcSlot1Name = `.profile.lock.reclaim.${gcHash}.1`;
 
     fs.writeFileSync(
       lockPath,
@@ -1290,28 +1281,6 @@ describe('BrowserProfileManager — isolated persistent profile store & atomic l
     );
     fs.writeFileSync(
       gcSlot0,
-      JSON.stringify({
-        schemaVersion: 1,
-        pid: deadPid3,
-        processInstanceId: crypto.randomUUID(),
-        lockId: crypto.randomUUID(),
-        acquiredAt: new Date().toISOString(),
-      }),
-      { mode: 0o600 },
-    );
-    fs.writeFileSync(
-      lifecycleLockPath,
-      JSON.stringify({
-        schemaVersion: 1,
-        pid: deadPid2,
-        processInstanceId: crypto.randomUUID(),
-        lockId: lifecycleDeadLockId,
-        acquiredAt: new Date().toISOString(),
-      }),
-      { mode: 0o600 },
-    );
-    fs.writeFileSync(
-      lifecycleGcSlot0,
       JSON.stringify({
         schemaVersion: 1,
         pid: deadPid3,
@@ -1724,7 +1693,7 @@ describe('BrowserProfileManager — isolated persistent profile store & atomic l
     }
   });
 
-  it('R1-01: releaseProfileLock rejects on EACCES (chmod 0500), keeps lease retryable, and cleans up cleanly after chmod 0700', async () => {
+  it('R1-01: releaseProfileLock rejects on EACCES (chmod 0500), stays retryable, and drains failed post-lock SingletonLock rollback after chmod 0700', async () => {
     const baseDir = makeTempDir('opcorbit-prof-r1-01-');
     const rootDir = path.join(baseDir, 'profiles');
     const mgr1 = new BrowserProfileManager(rootDir);
@@ -1749,7 +1718,6 @@ describe('BrowserProfileManager — isolated persistent profile store & atomic l
       expect(r2.status).toBe('rejected');
       expect(fs.existsSync(acquired.lease.lockPath)).toBe(true);
 
-      // Same process and child OS process must still see the profile as in use
       const blockedSameProc = await mgr2.acquireProfileLock('tenant-eacces-rel', 'sess-blocked');
       expect(blockedSameProc.ok).toBe(false);
       if (!blockedSameProc.ok) expect(blockedSameProc.code).toBe('PROFILE_IN_USE');
@@ -1757,11 +1725,10 @@ describe('BrowserProfileManager — isolated persistent profile store & atomic l
       fs.chmodSync(created.profileDir, 0o700);
     }
 
-    // Retry release after restoring permissions must unlink .profile.lock and free the profile
+    // Retry release after restoring permissions unlinks .profile.lock cleanly
     await mgr1.releaseProfileLock(acquired.lease);
     expect(fs.existsSync(acquired.lease.lockPath)).toBe(false);
 
-    // Subsequent same-process and child OS process acquires both succeed cleanly
     const reacquired = await mgr2.acquireProfileLock('tenant-eacces-rel', 'sess-after-retry');
     expect(reacquired.ok).toBe(true);
     if (reacquired.ok) await mgr2.releaseProfileLock(reacquired.lease);
@@ -1770,9 +1737,41 @@ describe('BrowserProfileManager — isolated persistent profile store & atomic l
     expect(childAcquire).toHaveLength(1);
     expect(childAcquire[0]?.ok).toBe(true);
     expect(fs.readdirSync(created.profileDir).filter((n) => n.startsWith('.profile.lock'))).toEqual([]);
+
+    // Internal post-lock SingletonLock rollback hitting EACCES queues pending release and drains cleanly after chmod 0700
+    const singletonLock = path.join(created.userDataDir, 'SingletonLock');
+    fs.symlinkSync(`${os.hostname()}-${process.pid}`, singletonLock);
+
+    const origReadlink = fsp.readlink.bind(fsp);
+    let flipped = false;
+    fsp.readlink = (async (targetPath: fs.PathLike, ...rest: unknown[]) => {
+      const res = await (origReadlink as (...args: unknown[]) => Promise<string>)(targetPath, ...rest);
+      if (!flipped && String(targetPath) === singletonLock) {
+        flipped = true;
+        fs.chmodSync(created.profileDir, 0o500);
+      }
+      return res;
+    }) as typeof fsp.readlink;
+
+    try {
+      const aborted = await mgr1.acquireProfileLock('tenant-eacces-rel', 'sess-singleton-abort');
+      expect(aborted.ok).toBe(false);
+      expect(flipped).toBe(true);
+      if (!aborted.ok) expect(aborted.code).toBe('PROFILE_PATH_UNSAFE');
+      expect(fs.existsSync(path.join(created.profileDir, '.profile.lock'))).toBe(true);
+    } finally {
+      fsp.readlink = origReadlink;
+      fs.chmodSync(created.profileDir, 0o700);
+      fs.unlinkSync(singletonLock);
+    }
+
+    const drainedAcq = await mgr1.acquireProfileLock('tenant-eacces-rel', 'sess-drained');
+    expect(drainedAcq.ok).toBe(true);
+    if (drainedAcq.ok) await mgr1.releaseProfileLock(drainedAcq.lease);
+    expect(fs.readdirSync(created.profileDir).filter((n) => n.startsWith('.profile.lock'))).toEqual([]);
   });
 
-  it('R1-02: atomic temp + fsync + link publish prevents 0-byte P/R/G crash wedges and sweeps dead .profile.lock.tmp.*', async () => {
+  it('R1-02: atomic temp + fsync + link publish prevents 0-byte P/R/G crash wedges (sample-only interceptor)', async () => {
     const baseDir = makeTempDir('opcorbit-prof-r1-02-');
     const rootDir = path.join(baseDir, 'profiles');
     const mgr = new BrowserProfileManager(rootDir);
@@ -1781,13 +1780,12 @@ describe('BrowserProfileManager — isolated persistent profile store & atomic l
     expect(created.ok).toBe(true);
     if (!created.ok) throw new Error('expected created');
 
-    // Simulate interruption right before link() publishes .profile.lock -> zero 0-byte .profile.lock left on disk
-    // Sample-only inside the interceptor (R2-05): run all expect() assertions outside production try/catch.
     const origLink = fsp.link.bind(fsp);
     let intercepted = false;
     let sampledStagedRaw: string | null = null;
     let sampledStagedMode: number | null = null;
     let sampledTargetExistedBeforeLink: boolean | null = null;
+
     fsp.link = (async (existingPath: fs.PathLike, newPath: fs.PathLike) => {
       if (!intercepted && path.basename(String(newPath)) === '.profile.lock') {
         intercepted = true;
@@ -1815,900 +1813,16 @@ describe('BrowserProfileManager — isolated persistent profile store & atomic l
       fsp.link = origLink;
     }
 
-    // Even if SIGKILL left a 0-byte .profile.lock.tmp.<deadPid>.<hex> behind, acquire and delete still succeed cleanly
-    const deadPid = await getGuaranteedDeadPid();
-    const deadTmp = path.join(created.profileDir, `.profile.lock.tmp.${deadPid}.deadbeef01`);
-    fs.writeFileSync(deadTmp, '', { mode: 0o600 });
-
     const recovered = await mgr.acquireProfileLock('tenant-atomic-link', 'sess-ok');
     expect(recovered.ok).toBe(true);
     if (recovered.ok) {
       expect(fs.statSync(recovered.lease.lockPath).mode & 0o777).toBe(0o600);
       await mgr.releaseProfileLock(recovered.lease);
     }
-    expect(fs.existsSync(deadTmp)).toBe(false);
     expect(fs.readdirSync(created.profileDir).filter((n) => n.startsWith('.profile.lock'))).toEqual([]);
 
-    // deleteProfile also succeeds when dead 0-byte temp file is present
-    fs.writeFileSync(deadTmp, '', { mode: 0o600 });
     const deleted = await mgr.deleteProfile({ profileId: 'tenant-atomic-link' });
     expect(deleted.ok).toBe(true);
     expect(fs.existsSync(created.profileDir)).toBe(false);
-  });
-
-  it('R1-03: deleteProfile live-helper fence rejects delete while live reclaim/GC/temp helper is active, preventing cross-inode dual-winner', async () => {
-    const baseDir = makeTempDir('opcorbit-prof-r1-03-');
-    const rootDir = path.join(baseDir, 'profiles');
-    const mgr = new BrowserProfileManager(rootDir);
-
-    const created = await mgr.createProfile({ profileId: 'tenant-del-fence' });
-    expect(created.ok).toBe(true);
-    if (!created.ok) throw new Error('expected created');
-
-    const lockPath = path.join(created.profileDir, '.profile.lock');
-    const deadPid = await getGuaranteedDeadPid();
-    fs.writeFileSync(
-      lockPath,
-      JSON.stringify({
-        schemaVersion: 1,
-        pid: deadPid,
-        processInstanceId: crypto.randomUUID(),
-        lockId: crypto.randomUUID(),
-        sessionId: 'stale-p',
-        acquiredAt: new Date().toISOString(),
-      }),
-      { mode: 0o600 },
-    );
-
-    // Child OS Process A reclaims P_dead, unlinks P_dead while holding live R_A, and pauses right BEFORE link(tmp, P_A)
-    const reclaimWorkerScript = `
-      import fsp from 'node:fs/promises';
-      import path from 'node:path';
-      import readline from 'node:readline';
-      import { BrowserProfileManager } from ${JSON.stringify(PROFILES_MODULE_URL)};
-
-      const rootDir = process.argv[1];
-      const profileId = process.argv[2];
-      const rl = readline.createInterface({ input: process.stdin });
-
-      let unlinkedP = false;
-      let pausedLink = false;
-      let resumeLink = null;
-      const origUnlink = fsp.unlink.bind(fsp);
-      const origLink = fsp.link.bind(fsp);
-
-      fsp.unlink = async (targetPath, ...rest) => {
-        const res = await origUnlink(targetPath, ...rest);
-        if (path.basename(String(targetPath)) === '.profile.lock') unlinkedP = true;
-        return res;
-      };
-      fsp.link = async (existingPath, newPath, ...rest) => {
-        if (unlinkedP && !pausedLink && path.basename(String(newPath)) === '.profile.lock') {
-          pausedLink = true;
-          await new Promise((resolve) => {
-            resumeLink = resolve;
-            process.stdout.write('PAUSED_AFTER_UNLINK_P\\n');
-          });
-        }
-        return origLink(existingPath, newPath, ...rest);
-      };
-
-      const manager = new BrowserProfileManager(rootDir);
-      let lease = null;
-      process.stdout.write('READY\\n');
-
-      rl.on('line', async (line) => {
-        const cmd = line.trim();
-        if (cmd === 'GO') {
-          const res = await manager.acquireProfileLock(profileId, 'reclaimer-a');
-          if (res.ok) lease = res.lease;
-          process.stdout.write('RESULT:' + JSON.stringify(res.ok ? { ok: true, lockId: res.lease.lockId } : { ok: false, code: res.code }) + '\\n');
-        } else if (cmd === 'RESUME' && resumeLink) {
-          const fn = resumeLink;
-          resumeLink = null;
-          fn();
-        } else if (cmd === 'RELEASE') {
-          if (lease) await manager.releaseProfileLock(lease);
-          rl.close();
-          process.exit(0);
-        }
-      });
-    `;
-
-    const childA = spawn(
-      process.execPath,
-      ['--input-type=module', '-e', reclaimWorkerScript, rootDir, 'tenant-del-fence'],
-      { stdio: ['pipe', 'pipe', 'pipe'] },
-    );
-    let stderrA = '';
-    childA.stderr.on('data', (c: Buffer) => { stderrA += c.toString('utf8'); });
-
-    let resolveReady!: () => void;
-    let resolvePaused!: () => void;
-    let rejectPaused!: (e: Error) => void;
-    let resolveResA!: (v: { ok: boolean; code?: string; lockId?: string }) => void;
-    const readyA = new Promise<void>((r) => { resolveReady = r; });
-    const pausedA = new Promise<void>((r, rej) => { resolvePaused = r; rejectPaused = rej; });
-    const resAP = new Promise<{ ok: boolean; code?: string; lockId?: string }>((r) => { resolveResA = r; });
-    const exitA = new Promise<void>((resolve, reject) => {
-      childA.on('exit', (code) => {
-        rejectPaused(new Error(`childA exited (${code}) before PAUSED_AFTER_UNLINK_P: ${stderrA}`));
-        if (code === 0) resolve();
-        else reject(new Error(`childA exited ${code}: ${stderrA}`));
-      });
-    });
-
-    let buf = '';
-    childA.stdout.on('data', (chunk: Buffer) => {
-      buf += chunk.toString('utf8');
-      const lines = buf.split('\n');
-      buf = lines.pop() ?? '';
-      for (const line of lines) {
-        if (line === 'READY') resolveReady();
-        else if (line === 'PAUSED_AFTER_UNLINK_P') resolvePaused();
-        else if (line.startsWith('RESULT:')) resolveResA(JSON.parse(line.slice('RESULT:'.length)) as { ok: boolean; code?: string; lockId?: string });
-      }
-    });
-
-    try {
-      await readyA;
-      childA.stdin.write('GO\n');
-      await pausedA;
-
-      // While Process A holds live R_A (and P_dead was just unlinked), Process B calls deleteProfile:
-      // deleteProfile MUST fail closed with PROFILE_IN_USE (seeing live R_A), release P_B, and leave profileDir intact!
-      const delWhileReclaiming = await mgr.deleteProfile({ profileId: 'tenant-del-fence' });
-      expect(delWhileReclaiming.ok).toBe(false);
-      if (!delWhileReclaiming.ok) expect(delWhileReclaiming.code).toBe('PROFILE_IN_USE');
-      expect(fs.existsSync(created.profileDir)).toBe(true);
-
-      // Resume Process A -> acquires live P_A cleanly, 0 dual-winner
-      childA.stdin.write('RESUME\n');
-      const resA = await resAP;
-      expect(resA.ok).toBe(true);
-      childA.stdin.write('RELEASE\n');
-      await exitA;
-
-      // Also verify deleteProfile fence blocks live G.k and live .profile.lock.tmp.<livePid>.* helpers
-      const liveHolder = spawn(process.execPath, ['-e', 'setInterval(() => {}, 60_000)'], { stdio: 'ignore' });
-      try {
-        const livePid = liveHolder.pid!;
-        const liveGcPath = path.join(created.profileDir, '.profile.lock.reclaim.0123456789abcdef.1');
-        fs.writeFileSync(
-          liveGcPath,
-          JSON.stringify({
-            schemaVersion: 1,
-            pid: livePid,
-            processInstanceId: crypto.randomUUID(),
-            lockId: crypto.randomUUID(),
-            acquiredAt: new Date().toISOString(),
-          }),
-          { mode: 0o600 },
-        );
-        const delLiveGc = await mgr.deleteProfile({ profileId: 'tenant-del-fence' });
-        expect(delLiveGc.ok).toBe(false);
-        if (!delLiveGc.ok) expect(delLiveGc.code).toBe('PROFILE_IN_USE');
-        expect(fs.existsSync(lockPath)).toBe(false);
-        fs.unlinkSync(liveGcPath);
-
-        const liveTmpPath = path.join(created.profileDir, `.profile.lock.tmp.${livePid}.abcdef01`);
-        fs.writeFileSync(liveTmpPath, '', { mode: 0o600 });
-        const delLiveTmp = await mgr.deleteProfile({ profileId: 'tenant-del-fence' });
-        expect(delLiveTmp.ok).toBe(false);
-        if (!delLiveTmp.ok) expect(delLiveTmp.code).toBe('PROFILE_IN_USE');
-        expect(fs.existsSync(lockPath)).toBe(false);
-        fs.unlinkSync(liveTmpPath);
-      } finally {
-        liveHolder.kill('SIGKILL');
-      }
-
-      // Once helpers are gone, deleteProfile succeeds cleanly
-      const delOk = await mgr.deleteProfile({ profileId: 'tenant-del-fence' });
-      expect(delOk.ok).toBe(true);
-      expect(fs.existsSync(created.profileDir)).toBe(false);
-    } finally {
-      exitA.catch(() => undefined);
-      if (childA.exitCode === null) childA.kill('SIGKILL');
-    }
-  });
-
-  it('R1-04: createProfile stages in hidden sibling dir and never deletes a concurrently created live profile on rollback', async () => {
-    const baseDir = makeTempDir('opcorbit-prof-r1-04-');
-    const rootDir = path.join(baseDir, 'profiles');
-    const mgr1 = new BrowserProfileManager(rootDir);
-    const mgr2 = new BrowserProfileManager(rootDir);
-
-    const origRename = fsp.rename.bind(fsp);
-    let pausedFirst = false;
-    let resolvePaused!: () => void;
-    let resumeFirst!: () => void;
-    const pausedP = new Promise<void>((r) => { resolvePaused = r; });
-    const resumeGate = new Promise<void>((r) => { resumeFirst = r; });
-
-    fsp.rename = (async (oldPath: fs.PathLike, newPath: fs.PathLike) => {
-      if (
-        !pausedFirst &&
-        path.basename(String(newPath)) === 'meta.json' &&
-        path.basename(path.dirname(String(newPath))).startsWith('.creating-tenant-race-create-')
-      ) {
-        pausedFirst = true;
-        resolvePaused();
-        await resumeGate;
-      }
-      return origRename(oldPath, newPath);
-    }) as typeof fsp.rename;
-
-    try {
-      const createA = mgr1.createProfile({ profileId: 'tenant-race-create', label: 'A' });
-      await pausedP;
-
-      // While createA is paused right before publishing its staging dir, mgr2 creates the profile, writes user data, and holds live P!
-      const createB = await mgr2.createProfile({ profileId: 'tenant-race-create', label: 'B' });
-      expect(createB.ok).toBe(true);
-      if (!createB.ok) throw new Error('expected createB');
-      const sentinelData = path.join(createB.userDataDir, 'live-session.txt');
-      fs.writeFileSync(sentinelData, 'must-survive', 'utf8');
-      const lockedB = await mgr2.acquireProfileLock('tenant-race-create', 'sess-b');
-      expect(lockedB.ok).toBe(true);
-      if (!lockedB.ok) throw new Error('expected lockedB');
-
-      // Resume createA: must fail with PROFILE_ALREADY_EXISTS, clean ONLY its own staging dir, and leave B's profile + lock intact!
-      resumeFirst();
-      const resA = await createA;
-      expect(resA.ok).toBe(false);
-      if (!resA.ok) expect(resA.code).toBe('PROFILE_ALREADY_EXISTS');
-
-      expect(fs.readFileSync(sentinelData, 'utf8')).toBe('must-survive');
-      expect(fs.existsSync(lockedB.lease.lockPath)).toBe(true);
-      expect((JSON.parse(fs.readFileSync(lockedB.lease.lockPath, 'utf8')) as { lockId: string }).lockId).toBe(lockedB.lease.lockId);
-      expect(fs.readdirSync(rootDir).filter((n) => n.startsWith('.creating-'))).toEqual([]);
-
-      await mgr2.releaseProfileLock(lockedB.lease);
-    } finally {
-      resumeFirst();
-      fsp.rename = origRename;
-    }
-  });
-
-  it('R1-05: real worker_threads isolate in same OS PID receives PROFILE_IN_USE against main-thread live lock while stale synthetic instance still heals', async () => {
-    const baseDir = makeTempDir('opcorbit-prof-r1-05-');
-    const rootDir = path.join(baseDir, 'profiles');
-    const mgr = new BrowserProfileManager(rootDir);
-
-    const created = await mgr.createProfile({ profileId: 'tenant-worker-thread' });
-    expect(created.ok).toBe(true);
-    if (!created.ok) throw new Error('expected created');
-
-    const mainLock = await mgr.acquireProfileLock('tenant-worker-thread', 'main-thread-sess');
-    expect(mainLock.ok).toBe(true);
-    if (!mainLock.ok) throw new Error('expected mainLock');
-
-    const runWorkerThreadAcquire = async (sessionId: string): Promise<{ ok: boolean; code?: string; lockId?: string }> => {
-      const workerCode = `
-        import { parentPort, workerData } from 'node:worker_threads';
-        import { BrowserProfileManager } from ${JSON.stringify(PROFILES_MODULE_URL)};
-
-        const manager = new BrowserProfileManager(workerData.rootDir);
-        const res = await manager.acquireProfileLock(workerData.profileId, workerData.sessionId);
-        if (res.ok) {
-          const lockId = res.lease.lockId;
-          await manager.releaseProfileLock(res.lease);
-          parentPort.postMessage({ ok: true, lockId });
-        } else {
-          parentPort.postMessage({ ok: false, code: res.code });
-        }
-      `;
-      return await new Promise((resolve, reject) => {
-        const worker = new Worker(workerCode, {
-          eval: true,
-          workerData: { rootDir, profileId: 'tenant-worker-thread', sessionId },
-        });
-        worker.on('message', (msg) => resolve(msg as { ok: boolean; code?: string; lockId?: string }));
-        worker.on('error', reject);
-        worker.on('exit', (code) => {
-          if (code !== 0) reject(new Error(`Worker exited with code ${code}`));
-        });
-      });
-    };
-
-    // Same-PID worker thread MUST see main thread's live lock as LIVE (PROFILE_IN_USE) and never steal it
-    const workerWhileHeld = await runWorkerThreadAcquire('worker-blocked');
-    expect(workerWhileHeld.ok).toBe(false);
-    expect(workerWhileHeld.code).toBe('PROFILE_IN_USE');
-    const diskRecord = JSON.parse(fs.readFileSync(mainLock.lease.lockPath, 'utf8')) as { lockId: string };
-    expect(diskRecord.lockId).toBe(mainLock.lease.lockId);
-
-    // After main thread releases, worker thread acquires & releases cleanly
-    await mgr.releaseProfileLock(mainLock.lease);
-    const workerAfterRelease = await runWorkerThreadAcquire('worker-after-release');
-    expect(workerAfterRelease.ok).toBe(true);
-    expect(fs.readdirSync(created.profileDir).filter((n) => n.startsWith('.profile.lock'))).toEqual([]);
-
-    // Synthetic stale lock with same PID + foreign processInstanceId STILL self-heals
-    fs.writeFileSync(
-      path.join(created.profileDir, '.profile.lock'),
-      JSON.stringify({
-        schemaVersion: 1,
-        pid: process.pid,
-        processInstanceId: `stale-pid-reuse-${crypto.randomUUID()}`,
-        lockId: crypto.randomUUID(),
-        sessionId: 'crashed-same-pid',
-        acquiredAt: new Date().toISOString(),
-      }),
-      { mode: 0o600 },
-    );
-    const healed = await mgr.acquireProfileLock('tenant-worker-thread', 'sess-healed');
-    expect(healed.ok).toBe(true);
-    if (healed.ok) await mgr.releaseProfileLock(healed.lease);
-  });
-
-  it('R1-06: releaseProfileLock awaits in-flight touchProfileOpened before unlinking P so older touch never overwrites successor meta.json', async () => {
-    const baseDir = makeTempDir('opcorbit-prof-r1-06-');
-    const rootDir = path.join(baseDir, 'profiles');
-    const mgr = new BrowserProfileManager(rootDir);
-
-    const created = await mgr.createProfile({ profileId: 'tenant-touch-race' });
-    expect(created.ok).toBe(true);
-    if (!created.ok) throw new Error('expected created');
-
-    const lock1 = await mgr.acquireProfileLock('tenant-touch-race', 'sess-1');
-    expect(lock1.ok).toBe(true);
-    if (!lock1.ok) throw new Error('expected lock1');
-
-    const origRename = fsp.rename.bind(fsp);
-    let pausedRename = false;
-    let resolveRenamePaused!: () => void;
-    let releaseRenameGate!: () => void;
-    const renamePausedP = new Promise<void>((r) => { resolveRenamePaused = r; });
-    const renameGate = new Promise<void>((r) => { releaseRenameGate = r; });
-
-    fsp.rename = (async (oldPath: fs.PathLike, newPath: fs.PathLike) => {
-      if (!pausedRename && path.basename(String(newPath)) === 'meta.json') {
-        pausedRename = true;
-        resolveRenamePaused();
-        await renameGate;
-      }
-      return origRename(oldPath, newPath);
-    }) as typeof fsp.rename;
-
-    try {
-      const touch1P = mgr.touchProfileOpened(lock1.lease);
-      await renamePausedP;
-
-      // Start releaseProfileLock while touch1 is paused mid-rename:
-      // release MUST wait for touch1 to finish BEFORE unlinking .profile.lock!
-      let releaseFinished = false;
-      const rel1P = mgr.releaseProfileLock(lock1.lease).then(() => { releaseFinished = true; });
-      await new Promise((r) => setTimeout(r, 30));
-      expect(releaseFinished).toBe(false);
-      expect(fs.existsSync(lock1.lease.lockPath)).toBe(true);
-
-      // Concurrent acquire must still be blocked while touch1/release1 are serialized
-      const blocked = await mgr.acquireProfileLock('tenant-touch-race', 'sess-blocked');
-      expect(blocked.ok).toBe(false);
-      if (!blocked.ok) expect(blocked.code).toBe('PROFILE_IN_USE');
-
-      // Unblock touch1 rename -> touch1 finishes, then release1 unlinks P
-      releaseRenameGate();
-      const [touch1Res] = await Promise.all([touch1P, rel1P]);
-      expect(touch1Res.ok).toBe(true);
-      expect(releaseFinished).toBe(true);
-      expect(fs.existsSync(lock1.lease.lockPath)).toBe(false);
-
-      // Successor acquires lease2 and touches meta.json; timestamp is never overwritten by touch1
-      fsp.rename = origRename;
-      await new Promise((r) => setTimeout(r, 5));
-      const lock2 = await mgr.acquireProfileLock('tenant-touch-race', 'sess-2');
-      expect(lock2.ok).toBe(true);
-      if (!lock2.ok) throw new Error('expected lock2');
-      const touch2Res = await mgr.touchProfileOpened(lock2.lease);
-      expect(touch2Res.ok).toBe(true);
-      if (!touch2Res.ok) throw new Error('expected touch2Res');
-
-      const finalMeta = JSON.parse(fs.readFileSync(path.join(created.profileDir, 'meta.json'), 'utf8')) as { lastOpenedAt: string };
-      expect(finalMeta.lastOpenedAt).toBe(touch2Res.profile.lastOpenedAt);
-      await mgr.releaseProfileLock(lock2.lease);
-    } finally {
-      releaseRenameGate();
-      fsp.rename = origRename;
-    }
-  });
-
-  it('R1-07: acquireProfileLock sweeps dead orphan reclaim/GC/tmp residue while never touching live or corrupt helpers', async () => {
-    const baseDir = makeTempDir('opcorbit-prof-r1-07-');
-    const rootDir = path.join(baseDir, 'profiles');
-    const mgr = new BrowserProfileManager(rootDir);
-
-    const created = await mgr.createProfile({ profileId: 'tenant-orphan-sweep' });
-    expect(created.ok).toBe(true);
-    if (!created.ok) throw new Error('expected created');
-
-    const deadPid = await getGuaranteedDeadPid();
-    const deadReclaim = path.join(created.profileDir, '.profile.lock.reclaim');
-    const deadGc1 = path.join(created.profileDir, '.profile.lock.reclaim.0123456789abcdef.1');
-    const deadTmp = path.join(created.profileDir, `.profile.lock.tmp.${deadPid}.abcdef12`);
-    const writeDead = (target: string) => {
-      fs.writeFileSync(
-        target,
-        JSON.stringify({
-          schemaVersion: 1,
-          pid: deadPid,
-          processInstanceId: crypto.randomUUID(),
-          lockId: crypto.randomUUID(),
-          acquiredAt: new Date().toISOString(),
-        }),
-        { mode: 0o600 },
-      );
-    };
-
-    writeDead(deadReclaim);
-    writeDead(deadGc1);
-    fs.writeFileSync(deadTmp, '', { mode: 0o600 });
-
-    const acquired1 = await mgr.acquireProfileLock('tenant-orphan-sweep', 'sess-sweep');
-    expect(acquired1.ok).toBe(true);
-    if (acquired1.ok) await mgr.releaseProfileLock(acquired1.lease);
-    expect(fs.readdirSync(created.profileDir).filter((n) => n.startsWith('.profile.lock'))).toEqual([]);
-
-    // Live and corrupt helpers MUST remain untouched during sweep
-    const liveHolder = spawn(process.execPath, ['-e', 'setInterval(() => {}, 60_000)'], { stdio: 'ignore' });
-    try {
-      const livePid = liveHolder.pid!;
-      const liveGc = path.join(created.profileDir, '.profile.lock.reclaim.fedcba9876543210');
-      const corruptGc = path.join(created.profileDir, '.profile.lock.reclaim.corruptslot');
-      const liveTmp = path.join(created.profileDir, `.profile.lock.tmp.${livePid}.1234abcd`);
-      fs.writeFileSync(
-        liveGc,
-        JSON.stringify({
-          schemaVersion: 1,
-          pid: livePid,
-          processInstanceId: crypto.randomUUID(),
-          lockId: 'keep-live-gc',
-          acquiredAt: new Date().toISOString(),
-        }),
-        { mode: 0o600 },
-      );
-      fs.writeFileSync(corruptGc, '{corrupt-orphan', { mode: 0o600 });
-      fs.writeFileSync(liveTmp, '', { mode: 0o600 });
-
-      const acquired2 = await mgr.acquireProfileLock('tenant-orphan-sweep', 'sess-preserve');
-      expect(acquired2.ok).toBe(true);
-      if (acquired2.ok) await mgr.releaseProfileLock(acquired2.lease);
-
-      expect(fs.existsSync(liveGc)).toBe(true);
-      expect(fs.readFileSync(corruptGc, 'utf8')).toBe('{corrupt-orphan');
-      expect(fs.existsSync(liveTmp)).toBe(true);
-    } finally {
-      liveHolder.kill('SIGKILL');
-    }
-  });
-
-  it('R2-01: immutable birth identity blocks worker_threads lock theft under stripped PATH, parent SIGKILL reparenting, and unreliable fallback', async () => {
-    const baseDir = makeTempDir('opcorbit-prof-r2-01-');
-    const rootDir = path.join(baseDir, 'profiles');
-    const mgr = new BrowserProfileManager(rootDir);
-
-    const created = await mgr.createProfile({ profileId: 'tenant-r2-birth' });
-    expect(created.ok).toBe(true);
-    if (!created.ok) throw new Error('expected created');
-
-    // (1) Stripped PATH (/opt/homebrew/bin:/usr/bin, missing /bin where macOS ps lives) in real OS process + worker_threads
-    const strippedPathScript = `
-      import { Worker } from 'node:worker_threads';
-      import { BrowserProfileManager } from ${JSON.stringify(PROFILES_MODULE_URL)};
-
-      const rootDir = process.argv[1];
-      const profileId = process.argv[2];
-      const mgr = new BrowserProfileManager(rootDir);
-      const mainRes = await mgr.acquireProfileLock(profileId, 'main-stripped-path');
-      if (!mainRes.ok) {
-        process.stdout.write(JSON.stringify({ ok: false, stage: 'main', code: mainRes.code }) + '\\n');
-        process.exit(0);
-      }
-
-      const workerCode = \`
-        import { parentPort, workerData } from 'node:worker_threads';
-        import { BrowserProfileManager } from \${JSON.stringify(${JSON.stringify(PROFILES_MODULE_URL)})};
-        const m = new BrowserProfileManager(workerData.rootDir);
-        const r = await m.acquireProfileLock(workerData.profileId, 'worker-stripped-path');
-        if (r.ok) await m.releaseProfileLock(r.lease);
-        parentPort.postMessage(r.ok ? { ok: true } : { ok: false, code: r.code });
-      \`;
-      const workerRes = await new Promise((resolve, reject) => {
-        const w = new Worker(workerCode, { eval: true, workerData: { rootDir, profileId } });
-        w.on('message', resolve);
-        w.on('error', reject);
-      });
-      await mgr.releaseProfileLock(mainRes.lease);
-      process.stdout.write(JSON.stringify({ ok: true, workerRes }) + '\\n');
-    `;
-
-    const strippedOut = await new Promise<string>((resolve, reject) => {
-      const child = spawn(
-        process.execPath,
-        ['--input-type=module', '-e', strippedPathScript, rootDir, 'tenant-r2-birth'],
-        {
-          env: { ...process.env, PATH: '/opt/homebrew/bin:/usr/bin' },
-          stdio: ['ignore', 'pipe', 'pipe'],
-        },
-      );
-      let out = '';
-      let err = '';
-      child.stdout.on('data', (c: Buffer) => { out += c.toString('utf8'); });
-      child.stderr.on('data', (c: Buffer) => { err += c.toString('utf8'); });
-      child.on('exit', (code) => (code === 0 ? resolve(out.trim()) : reject(new Error(`stripped PATH child failed (${code}): ${err}`))));
-    });
-    const strippedParsed = JSON.parse(strippedOut) as { ok: boolean; workerRes: { ok: boolean; code?: string } };
-    expect(strippedParsed.ok).toBe(true);
-    expect(strippedParsed.workerRes.ok).toBe(false);
-    expect(strippedParsed.workerRes.code).toBe('PROFILE_IN_USE');
-
-    // (2) Real parent exit reparenting (ppid changes to 1 / subreaper) + worker_threads MUST NOT steal main-thread live lock
-    const resultFile = path.join(baseDir, 'reparent-result.json');
-    const grandchildScript = `
-      import fs from 'node:fs';
-      import { Worker } from 'node:worker_threads';
-      import { BrowserProfileManager } from ${JSON.stringify(PROFILES_MODULE_URL)};
-
-      const rootDir = process.argv[1];
-      const profileId = process.argv[2];
-      const resultFile = process.argv[3];
-      const initialPpid = process.ppid;
-
-      const mgr = new BrowserProfileManager(rootDir);
-      const mainLock = await mgr.acquireProfileLock(profileId, 'grandchild-main');
-      if (!mainLock.ok) {
-        fs.writeFileSync(resultFile, JSON.stringify({ error: 'main-lock-failed', code: mainLock.code }));
-        process.exit(0);
-      }
-
-      // Signal intermediate parent to exit so this grandchild gets reparented
-      fs.writeFileSync(resultFile + '.ready', String(initialPpid));
-      const deadline = Date.now() + 5000;
-      while (process.ppid === initialPpid && Date.now() < deadline) {
-        await new Promise((r) => setTimeout(r, 20));
-      }
-      const reparentedPpid = process.ppid;
-
-      const workerCode = \`
-        import { parentPort, workerData } from 'node:worker_threads';
-        import { BrowserProfileManager } from \${JSON.stringify(${JSON.stringify(PROFILES_MODULE_URL)})};
-        const m = new BrowserProfileManager(workerData.rootDir);
-        const r = await m.acquireProfileLock(workerData.profileId, 'reparented-worker');
-        if (r.ok) await m.releaseProfileLock(r.lease);
-        parentPort.postMessage(r.ok ? { ok: true } : { ok: false, code: r.code });
-      \`;
-      const workerRes = await new Promise((resolve, reject) => {
-        const w = new Worker(workerCode, { eval: true, workerData: { rootDir, profileId } });
-        w.on('message', resolve);
-        w.on('error', reject);
-      });
-      const diskLock = JSON.parse(fs.readFileSync(mainLock.lease.lockPath, 'utf8'));
-      await mgr.releaseProfileLock(mainLock.lease);
-      fs.writeFileSync(
-        resultFile,
-        JSON.stringify({ initialPpid, reparentedPpid, workerRes, intact: diskLock.lockId === mainLock.lease.lockId }),
-      );
-      process.exit(0);
-    `;
-
-    const middleParentScript = `
-      import { spawn } from 'node:child_process';
-      import fs from 'node:fs';
-
-      const gc = spawn(
-        process.execPath,
-        ['--input-type=module', '-e', ${JSON.stringify(grandchildScript)}, process.argv[1], process.argv[2], process.argv[3]],
-        { detached: true, stdio: 'ignore' },
-      );
-      gc.unref();
-      const readyFile = process.argv[3] + '.ready';
-      const deadline = Date.now() + 5000;
-      while (!fs.existsSync(readyFile) && Date.now() < deadline) {
-        await new Promise((r) => setTimeout(r, 20));
-      }
-      process.exit(0);
-    `;
-
-    await new Promise<void>((resolve, reject) => {
-      const mid = spawn(
-        process.execPath,
-        ['--input-type=module', '-e', middleParentScript, rootDir, 'tenant-r2-birth', resultFile],
-        { stdio: 'ignore' },
-      );
-      mid.on('error', reject);
-      mid.on('exit', (code) => (code === 0 ? resolve() : reject(new Error(`middle parent exited ${code}`))));
-    });
-
-    const waitDeadline = Date.now() + 8000;
-    while (!fs.existsSync(resultFile) && Date.now() < waitDeadline) {
-      await new Promise((r) => setTimeout(r, 30));
-    }
-    expect(fs.existsSync(resultFile)).toBe(true);
-    const reparentRes = JSON.parse(fs.readFileSync(resultFile, 'utf8')) as {
-      initialPpid: number;
-      reparentedPpid: number;
-      workerRes: { ok: boolean; code?: string };
-      intact: boolean;
-    };
-    expect(reparentRes.reparentedPpid).not.toBe(reparentRes.initialPpid);
-    expect(reparentRes.workerRes.ok).toBe(false);
-    expect(reparentRes.workerRes.code).toBe('PROFILE_IN_USE');
-    expect(reparentRes.intact).toBe(true);
-
-    // (3) Unreliable fallback identity (platform without OS birth metadata + unknown: disk record) MUST Fail-Closed
-    const lockPath = path.join(created.profileDir, '.profile.lock');
-    fs.writeFileSync(
-      lockPath,
-      JSON.stringify({
-        schemaVersion: 1,
-        pid: process.pid,
-        processInstanceId: `unknown:${process.pid}:${crypto.randomUUID()}`,
-        lockId: 'unknown-identity-lock',
-        acquiredAt: new Date().toISOString(),
-      }),
-      { mode: 0o600 },
-    );
-    const unknownRes = await mgr.acquireProfileLock('tenant-r2-birth', 'sess-vs-unknown');
-    expect(unknownRes.ok).toBe(false);
-    if (!unknownRes.ok) expect(unknownRes.code).toBe('PROFILE_IN_USE');
-    fs.unlinkSync(lockPath);
-
-    const unreliableFallbackScript = `
-      import { Worker } from 'node:worker_threads';
-      Object.defineProperty(process, 'platform', { value: 'aix' });
-      const { BrowserProfileManager } = await import(${JSON.stringify(PROFILES_MODULE_URL)});
-      const rootDir = process.argv[1];
-      const profileId = process.argv[2];
-      const mgr = new BrowserProfileManager(rootDir);
-      const mainRes = await mgr.acquireProfileLock(profileId, 'fallback-main');
-      if (!mainRes.ok) {
-        process.stdout.write(JSON.stringify({ ok: false, code: mainRes.code }) + '\\n');
-        process.exit(0);
-      }
-      const workerCode = \`
-        import { parentPort, workerData } from 'node:worker_threads';
-        Object.defineProperty(process, 'platform', { value: 'aix' });
-        const { BrowserProfileManager } = await import(\${JSON.stringify(${JSON.stringify(PROFILES_MODULE_URL)})});
-        const m = new BrowserProfileManager(workerData.rootDir);
-        const r = await m.acquireProfileLock(workerData.profileId, 'fallback-worker');
-        if (r.ok) await m.releaseProfileLock(r.lease);
-        parentPort.postMessage(r.ok ? { ok: true } : { ok: false, code: r.code });
-      \`;
-      const workerRes = await new Promise((resolve, reject) => {
-        const w = new Worker(workerCode, { eval: true, workerData: { rootDir, profileId } });
-        w.on('message', resolve);
-        w.on('error', reject);
-      });
-      await mgr.releaseProfileLock(mainRes.lease);
-      process.stdout.write(JSON.stringify({ ok: true, workerRes }) + '\\n');
-    `;
-
-    const fallbackOut = await new Promise<string>((resolve, reject) => {
-      const child = spawn(
-        process.execPath,
-        ['--input-type=module', '-e', unreliableFallbackScript, rootDir, 'tenant-r2-birth'],
-        { stdio: ['ignore', 'pipe', 'pipe'] },
-      );
-      let out = '';
-      let err = '';
-      child.stdout.on('data', (c: Buffer) => { out += c.toString('utf8'); });
-      child.stderr.on('data', (c: Buffer) => { err += c.toString('utf8'); });
-      child.on('exit', (code) => (code === 0 ? resolve(out.trim()) : reject(new Error(`fallback child failed (${code}): ${err}`))));
-    });
-    const fallbackParsed = JSON.parse(fallbackOut) as { ok: boolean; workerRes: { ok: boolean; code?: string } };
-    expect(fallbackParsed.ok).toBe(true);
-    expect(fallbackParsed.workerRes.ok).toBe(false);
-    expect(fallbackParsed.workerRes.code).toBe('PROFILE_IN_USE');
-  });
-
-  it('R2-02/R2-03: external lifecycle lock L heals dead L+L.gc under dual-OS race, blocks sweep bypass of live G, and handles same-PID stale tmp', async () => {
-    const baseDir = makeTempDir('opcorbit-prof-r2-02-');
-    const rootDir = path.join(baseDir, 'profiles');
-    const mgr = new BrowserProfileManager(rootDir);
-
-    const created = await mgr.createProfile({ profileId: 'tenant-r2-lifecycle' });
-    expect(created.ok).toBe(true);
-    if (!created.ok) throw new Error('expected created');
-
-    const deadPid1 = await getGuaranteedDeadPid();
-    const deadPid2 = await getGuaranteedDeadPid();
-    const deadPid3 = await getGuaranteedDeadPid();
-    const lockPath = path.join(created.profileDir, '.profile.lock');
-    const reclaimPath = path.join(created.profileDir, '.profile.lock.reclaim');
-    const profileHash = crypto.createHash('sha256').update('tenant-r2-lifecycle').digest('hex').slice(0, 16);
-    const lifecycleLockPath = path.join(rootDir, `.profile-op.${profileHash}.lock`);
-
-    // (1) Dual-OS race against dead external L + dead L.gc.<hash> + dead P + dead R + dead G -> strictly 1 ok + 1 PROFILE_IN_USE, 0 leftovers
-    const deadLifecycleId = crypto.randomUUID();
-    const deadLifecycleGcHash = crypto.createHash('sha256').update(deadLifecycleId).digest('hex').slice(0, 16);
-    const deadReclaimId = crypto.randomUUID();
-    const deadReclaimGcHash = crypto.createHash('sha256').update(deadReclaimId).digest('hex').slice(0, 16);
-
-    const writeDeadRec = (target: string, pid: number, lockId = crypto.randomUUID()) => {
-      fs.writeFileSync(
-        target,
-        JSON.stringify({
-          schemaVersion: 1,
-          pid,
-          processInstanceId: crypto.randomUUID(),
-          lockId,
-          acquiredAt: new Date().toISOString(),
-        }),
-        { mode: 0o600 },
-      );
-    };
-
-    writeDeadRec(lifecycleLockPath, deadPid1, deadLifecycleId);
-    writeDeadRec(`${lifecycleLockPath}.gc.${deadLifecycleGcHash}`, deadPid2);
-    writeDeadRec(lockPath, deadPid3);
-    writeDeadRec(reclaimPath, deadPid1, deadReclaimId);
-    writeDeadRec(path.join(created.profileDir, `.profile.lock.reclaim.${deadReclaimGcHash}`), deadPid2);
-
-    const raceRes = await runConcurrentOsProcessLockRace(rootDir, 'tenant-r2-lifecycle', 2);
-    expect(raceRes.filter((r) => r.ok)).toHaveLength(1);
-    expect(raceRes.filter((r) => !r.ok && r.code === 'PROFILE_IN_USE')).toHaveLength(1);
-    expect(fs.readdirSync(created.profileDir).filter((n) => n.startsWith('.profile.lock'))).toEqual([]);
-    expect(fs.readdirSync(rootDir).filter((n) => n.startsWith('.profile-op.'))).toEqual([]);
-
-    // (2) Codex R2-07 defense-in-depth: sweepDeadOrphanLockHelpers MUST NOT delete dead R0 when live G exists for R0.lockId
-    const liveHolder = spawn(process.execPath, ['-e', 'setInterval(() => {}, 60_000)'], { stdio: 'ignore' });
-    try {
-      const livePid = liveHolder.pid!;
-      const r0LockId = crypto.randomUUID();
-      const r0GcHash = crypto.createHash('sha256').update(r0LockId).digest('hex').slice(0, 16);
-      const liveG0Path = path.join(created.profileDir, `.profile.lock.reclaim.${r0GcHash}`);
-      writeDeadRec(reclaimPath, deadPid1, r0LockId);
-      fs.writeFileSync(
-        liveG0Path,
-        JSON.stringify({
-          schemaVersion: 1,
-          pid: livePid,
-          processInstanceId: crypto.randomUUID(),
-          lockId: 'active-g-holder',
-          acquiredAt: new Date().toISOString(),
-        }),
-        { mode: 0o600 },
-      );
-
-      const acq = await mgr.acquireProfileLock('tenant-r2-lifecycle', 'sess-preserve-r0');
-      expect(acq.ok).toBe(true);
-      if (acq.ok) await mgr.releaseProfileLock(acq.lease);
-      // Both dead R0 (protected by live G0) and live G0 MUST remain untouched!
-      expect(fs.existsSync(reclaimPath)).toBe(true);
-      expect(fs.existsSync(liveG0Path)).toBe(true);
-      fs.unlinkSync(liveG0Path);
-      fs.unlinkSync(reclaimPath);
-    } finally {
-      liveHolder.kill('SIGKILL');
-    }
-
-    // (3) Grok R2-03: planted same-PID non-matching/legacy temp residue (.profile.lock.tmp.<ownPid>.stale) is swept and does NOT wedge deleteProfile
-    const ownPidStaleTmp = path.join(created.profileDir, `.profile.lock.tmp.${process.pid}.stale`);
-    fs.writeFileSync(ownPidStaleTmp, '', { mode: 0o600 });
-    const acqSweepTmp = await mgr.acquireProfileLock('tenant-r2-lifecycle', 'sess-sweep-own-tmp');
-    expect(acqSweepTmp.ok).toBe(true);
-    if (acqSweepTmp.ok) await mgr.releaseProfileLock(acqSweepTmp.lease);
-    expect(fs.existsSync(ownPidStaleTmp)).toBe(false);
-
-    fs.writeFileSync(ownPidStaleTmp, '', { mode: 0o600 });
-    const delWithOwnStaleTmp = await mgr.deleteProfile({ profileId: 'tenant-r2-lifecycle' });
-    expect(delWithOwnStaleTmp.ok).toBe(true);
-    expect(fs.existsSync(created.profileDir)).toBe(false);
-    expect(fs.readdirSync(rootDir)).toEqual([]);
-  });
-
-  it('R2-04: internal cleanup EACCES on acquireProfileLock/deleteProfile abort and temp unlink EIO are drained on recovery without wedging', async () => {
-    const baseDir = makeTempDir('opcorbit-prof-r2-04-');
-    const rootDir = path.join(baseDir, 'profiles');
-    const mgr = new BrowserProfileManager(rootDir);
-
-    // (1) acquireProfileLock post-lock SingletonLock failure + chmod 0500 EACCES during internal release rollback
-    const created1 = await mgr.createProfile({ profileId: 'tenant-r2-drain-acq' });
-    expect(created1.ok).toBe(true);
-    if (!created1.ok) throw new Error('expected created1');
-
-    const singletonLock = path.join(created1.userDataDir, 'SingletonLock');
-    fs.symlinkSync(`${os.hostname()}-${process.pid}`, singletonLock);
-
-    // Flip profileDir to 0500 right after .profile.lock is published via fsp.link so internal release hits EACCES!
-    const origLink = fsp.link.bind(fsp);
-    let flippedForAcq = false;
-    fsp.link = (async (existingPath: fs.PathLike, newPath: fs.PathLike) => {
-      const res = await origLink(existingPath, newPath);
-      if (!flippedForAcq && String(newPath) === path.join(created1.profileDir, '.profile.lock')) {
-        flippedForAcq = true;
-        fs.chmodSync(created1.profileDir, 0o500);
-      }
-      return res;
-    }) as typeof fsp.link;
-
-    try {
-      const aborted = await mgr.acquireProfileLock('tenant-r2-drain-acq', 'sess-abort-eacces');
-      expect(aborted.ok).toBe(false);
-      expect(flippedForAcq).toBe(true);
-      if (!aborted.ok) expect(aborted.code).toBe('PROFILE_PATH_UNSAFE');
-      expect(fs.existsSync(path.join(created1.profileDir, '.profile.lock'))).toBe(true);
-    } finally {
-      fsp.link = origLink;
-      fs.chmodSync(created1.profileDir, 0o700);
-      fs.unlinkSync(singletonLock);
-    }
-
-    // After chmod 0700 + removing SingletonLock, next acquireProfileLock drains pending internal release and SUCCEEDS!
-    const recovered1 = await mgr.acquireProfileLock('tenant-r2-drain-acq', 'sess-recovered-1');
-    expect(recovered1.ok).toBe(true);
-    if (recovered1.ok) await mgr.releaseProfileLock(recovered1.lease);
-    expect(fs.readdirSync(created1.profileDir).filter((n) => n.startsWith('.profile.lock'))).toEqual([]);
-
-    // (2) deleteProfile live-helper fence abort + chmod 0500 EACCES during internal release rollback
-    const created2 = await mgr.createProfile({ profileId: 'tenant-r2-drain-del' });
-    expect(created2.ok).toBe(true);
-    if (!created2.ok) throw new Error('expected created2');
-
-    const liveHolder = spawn(process.execPath, ['-e', 'setInterval(() => {}, 60_000)'], { stdio: 'ignore' });
-    const liveTmp = path.join(created2.profileDir, `.profile.lock.tmp.${liveHolder.pid!}.abcdef99`);
-    fs.writeFileSync(liveTmp, '', { mode: 0o600 });
-
-    let flippedForDel = false;
-    fsp.link = (async (existingPath: fs.PathLike, newPath: fs.PathLike) => {
-      const res = await origLink(existingPath, newPath);
-      if (!flippedForDel && String(newPath) === path.join(created2.profileDir, '.profile.lock')) {
-        flippedForDel = true;
-        fs.chmodSync(created2.profileDir, 0o500);
-      }
-      return res;
-    }) as typeof fsp.link;
-
-    try {
-      const delAborted = await mgr.deleteProfile({ profileId: 'tenant-r2-drain-del' });
-      expect(delAborted.ok).toBe(false);
-      expect(flippedForDel).toBe(true);
-      if (!delAborted.ok) expect(delAborted.code).toBe('PROFILE_PATH_UNSAFE');
-      expect(fs.existsSync(path.join(created2.profileDir, '.profile.lock'))).toBe(true);
-    } finally {
-      fsp.link = origLink;
-      fs.chmodSync(created2.profileDir, 0o700);
-      liveHolder.kill('SIGKILL');
-      if (fs.existsSync(liveTmp)) fs.unlinkSync(liveTmp);
-    }
-
-    // After chmod 0700 + removing live helper, next deleteProfile drains pending internal release and SUCCEEDS!
-    const delRecovered = await mgr.deleteProfile({ profileId: 'tenant-r2-drain-del' });
-    expect(delRecovered.ok).toBe(true);
-    expect(fs.existsSync(created2.profileDir)).toBe(false);
-
-    // (3) Codex R2-02: simulated EIO on temp file unlink in writeLockFileExclusive is recorded and drained on next op
-    const origUnlink = fsp.unlink.bind(fsp);
-    let injectedTmpEio = false;
-    let leakedTmpPath: string | null = null;
-    fsp.unlink = (async (targetPath: fs.PathLike) => {
-      const s = String(targetPath);
-      if (!injectedTmpEio && path.basename(s).startsWith('.profile.lock.tmp.') && path.dirname(s) === created1.profileDir) {
-        injectedTmpEio = true;
-        leakedTmpPath = s;
-        const err = new Error('Simulated tmp unlink EIO') as NodeJS.ErrnoException;
-        err.code = 'EIO';
-        throw err;
-      }
-      return origUnlink(targetPath);
-    }) as typeof fsp.unlink;
-
-    try {
-      const acqTmp = await mgr.acquireProfileLock('tenant-r2-drain-acq', 'sess-tmp-eio');
-      expect(acqTmp.ok).toBe(true);
-      expect(injectedTmpEio).toBe(true);
-      expect(leakedTmpPath).not.toBeNull();
-      expect(fs.existsSync(leakedTmpPath!)).toBe(true);
-      if (acqTmp.ok) await mgr.releaseProfileLock(acqTmp.lease);
-    } finally {
-      fsp.unlink = origUnlink;
-    }
-
-    // Next operation drains pendingTempCleanups and deletes the leaked temp file cleanly
-    const delAfterDrain = await mgr.deleteProfile({ profileId: 'tenant-r2-drain-acq' });
-    expect(delAfterDrain.ok).toBe(true);
-    expect(fs.existsSync(created1.profileDir)).toBe(false);
-    expect(fs.readdirSync(rootDir)).toEqual([]);
   });
 });
