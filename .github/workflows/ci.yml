@@ -78,5 +78,14 @@ jobs:
       - name: Test Engineering OS Gate
         if: ${{ hashFiles('tests/engineering-os/check-engineering-os.test.mjs') != '' }}
         run: node --test tests/engineering-os/check-engineering-os.test.mjs
+      - name: Verify design tokens single source of truth
+        run: pnpm run generate:design-tokens -- --check
+      - name: Verify desktop boundary & CLAUDE symlink
+        run: pnpm run verify:desktop-boundary
+      - name: Verify code hygiene & UI baseline guard
+        run: node scripts/check-code-hygiene.mjs
+      - name: Test Code Hygiene Gate
+        if: ${{ hashFiles('tests/unit/check-code-hygiene.test.mjs') != '' }}
+        run: node --test tests/unit/check-code-hygiene.test.mjs
       - name: Time-Travel Clock Determinism Gate (+400d)
         run: pnpm run test:time-travel

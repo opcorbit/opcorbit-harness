@@ -5,7 +5,7 @@
  * W1-I-Contracts Verification Suite (Role I Exclusive).
  * Covers:
  * 1. P0-01 Browser-bundleable `contracts/index.ts` (zero `node:*`, esbuild browser build on real client entries)
- * 2. `contracts/design-tokens.ts` (Constitution v0.2, dark normal/hover button WCAG AA, unrounded contrast threshold)
+ * 2. `contracts/design-tokens.ts` (WB1230 baseline, dark normal/hover button WCAG AA, unrounded contrast threshold)
  * 3. `contracts/platform-capability.ts` (all 6 platforms round-trip, single-field contradiction fail-closed, strict typed predicate)
  * 4. `contracts/ui-copy-guard.ts` (sentence-scoped jargon incl. AccessPanel.tsx:359, verification_details-only 64-hex exemption)
  * 5. `contracts/control-plane-epoch-check.ts` + `control-plane-epoch-check-node.ts` (bounded 400 factory, independent UTF-8 vectors + WebCrypto verify)
@@ -24,6 +24,7 @@ import {
   CONTROL_EPOCH_CHECK_PATH,
   DARK_CSS_VARIABLES,
   DARK_PALETTE_TOKENS,
+  DESIGN_TOKENS_VERSION,
   INTERNAL_SELF_USE_NOTICE,
   LAYOUT_METRICS,
   LIGHT_CSS_VARIABLES,
@@ -117,7 +118,8 @@ describe('P0-01 · Shared contracts/index.ts Zero node:* & Browser Bundleability
 });
 
 describe('W1-I-Contracts · contracts/design-tokens.ts', () => {
-  it('locks Six-Platform Design Constitution v0.2 Light & Dark palette values and layout rulers', () => {
+  it('locks WB1230 Light & Dark palette values, version, and layout rulers', () => {
+    expect(DESIGN_TOKENS_VERSION).toBe('wb1230-v1');
     expect(LIGHT_PALETTE_TOKENS.rail).toBe('#fcfcfe');
     expect(LIGHT_PALETTE_TOKENS.panel).toBe('#f7f8fa');
     expect(LIGHT_PALETTE_TOKENS.canvas).toBe('#fdfdfe');
@@ -149,11 +151,8 @@ describe('W1-I-Contracts · contracts/design-tokens.ts', () => {
     expect(LAYOUT_METRICS.desktopRailWidthPx).toBe(64);
     expect(LAYOUT_METRICS.desktopTreeWidthPx).toBe(224);
     expect(LAYOUT_METRICS.mobileBreakpointPx).toBe(768);
-    expect(LAYOUT_METRICS.mobileBottomNavMaxSlots).toBe(4);
-    expect(LAYOUT_METRICS.mobileBottomNavSlots).toHaveLength(4);
     expect(LAYOUT_METRICS.minTouchTargetPx).toBe(44);
     expect(LAYOUT_METRICS.mobileInputMinFontSizePx).toBe(16);
-    expect(LAYOUT_METRICS.fifthNavigationSlotLabel).toBe('功能中心');
   });
 
   it('P1-04 & Bugbot #1: satisfies WCAG AA >= 4.5:1 across ALL real consumer Light & Dark normal + hover pairs', () => {
@@ -478,7 +477,6 @@ describe('W1-I-Contracts · contracts/ui-copy-guard.ts', () => {
     expect(AUTHORITATIVE_UI_LABELS.applicableProjects).toBe('适用项目');
     expect(AUTHORITATIVE_UI_LABELS.permission).toBe('权限');
     expect(AUTHORITATIVE_UI_LABELS.addSystem).toBe('+ 添加系统');
-    expect(AUTHORITATIVE_UI_LABELS.fifthNavigationSlot).toBe('功能中心');
     expect(AUTHORITATIVE_PERMISSION_LABELS).toEqual({
       allow: '允许',
       confirm: '确认',

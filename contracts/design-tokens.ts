@@ -3,11 +3,11 @@
  * SPDX-License-Identifier: Apache-2.0
  *
  * Single-Source Design Tokens Contract (Role I Exclusive · Zero DOM / Zero Host Dependencies).
- * Anchored to Six-Platform Design Constitution v0.2 (`052ac958`) and Zane `e3677` approvals.
+ * Anchored to the WB1230 authoritative UI baseline (`app/cockpit/` and `wb30` feature modules).
  * Consumed deterministically by `scripts/generate-design-tokens.mjs` to emit `src/ui/theme/tokens.css`.
  */
 
-export const DESIGN_TOKENS_VERSION = 'quiet-v4-v0.2' as const;
+export const DESIGN_TOKENS_VERSION = 'wb1230-v1' as const;
 
 export type ThemeMode = 'light' | 'dark';
 
@@ -113,11 +113,11 @@ export const DARK_PALETTE_TOKENS: CorePaletteTokens = {
   panel: '#23262e',
   canvas: '#191b24',
   surface: '#1b202c',
-  // Constitution v0.2 dark accent (#97a7fc) paired with deep navy --inverse (#141933 => 7.5:1+)
+  // WB1230 dark accent (#97a7fc) paired with deep navy --inverse (#141933 => 7.5:1+)
   primary: '#97a7fc',
   primaryHover: '#b0bdff',
   inverse: '#141933',
-  // Constitution v0.2 dark solid CTA (#5267d1 normal => 4.98:1, #455bc4 hover => 6.14:1 with #ffffff)
+  // WB1230 dark solid CTA (#5267d1 normal => 4.98:1, #455bc4 hover => 6.14:1 with #ffffff)
   solidPrimary: '#5267d1',
   solidPrimaryHover: '#455bc4',
   primaryInk: '#ffffff',
@@ -150,7 +150,7 @@ export const DARK_PALETTE_TOKENS: CorePaletteTokens = {
 } as const;
 
 /**
- * Authoritative 5-role Chinese badge palette (Six-Platform Design Constitution v0.2 §2).
+ * Authoritative 5-role Chinese badge palette (WB1230 baseline).
  */
 export const ROLE_BADGE_TOKENS: readonly RoleBadgeToken[] = [
   {
@@ -204,7 +204,7 @@ export const ROLE_BADGE_BY_KEY: Readonly<Record<ChineseRoleKey, RoleBadgeToken>>
 };
 
 /**
- * Unified Six-Platform Layout & Interaction Rulers (Constitution v0.2 §2–§3 & Zane `e3677`).
+ * WB1230 Layout & Interaction Rulers.
  */
 export const LAYOUT_METRICS = {
   desktopRailWidthPx: 64,
@@ -215,13 +215,8 @@ export const LAYOUT_METRICS = {
   desktopMinHeightPx: 640,
   desktopNarrowOverlayBreakpointPx: 1120,
   mobileBreakpointPx: 768,
-  mobileBottomNavMaxSlots: 4,
   minTouchTargetPx: 44,
   mobileInputMinFontSizePx: 16,
-  fifthNavigationSlotLabel: '功能中心',
-  desktopPrimaryNavSlots: ['首页', '对话', '搜索', '项目', '功能中心'],
-  mobileBottomNavSlots: ['首页', '对话', '项目', '更多'],
-  mobileMoreGridCards: ['功能中心', '日程', '收件箱', '收藏', '最近', '团队'],
 } as const;
 
 export type CssVariableMap = Readonly<Record<string, string>>;
