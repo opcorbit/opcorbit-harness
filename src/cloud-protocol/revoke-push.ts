@@ -93,7 +93,11 @@ export const validateRedactedPushPayload = (input: unknown): CloudProtocolValida
   if (!isPlainObject(input)) return failResult('INVALID_INPUT', 'Expected plain object push payload');
   const extra = Object.getOwnPropertyNames(input).filter((k) => !REDACTED_PUSH_ALLOWED_SET.has(k));
   if (extra.length > 0) {
-    const safeKeys = extra.slice(0, 8).map((key) => hasCredentialShape(key) ? '_' : sanitizeKeyName(key));
+    const safeKeys = extra.slice(0, 8).map((key) => {
+      const stripped = key.replace(/[\u0000-\u001f\u007f]/g, '');
+      const sanitized = sanitizeKeyName(key);
+      return hasCredentialShape(key) || hasCredentialShape(stripped) || hasCredentialShape(sanitized) ? '_' : sanitized;
+    });
     return failResult('PUSH_ALLOWLIST_VIOLATION', 'Push payload contains fields outside strict redacted allowlist', safeKeys);
   }
   const parsed = RedactedPushPayloadSchema.safeParse(input);

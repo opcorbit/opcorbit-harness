@@ -913,6 +913,93 @@ describe('EVAL-06 · RedactedPushPayload 9-field strict allowlist & zero free-te
       expect(bridge.prepareRedactedPush(input)).toMatchObject({ ok: true, data: input });
     }
   });
+
+  it('blocks alphanumeric-prefixed and control-split credentials while keeping legitimate kebab/underscore IDs', () => {
+    const now = Date.now();
+    const bridge = new LocalOfflineCloudBridge();
+    const body16 = 'ab12'.repeat(4);
+    const body32 = 'ab12'.repeat(8);
+    const body36 = 'ab12'.repeat(9);
+    const upper16 = 'AB12'.repeat(4);
+
+    const prefixedTargetCredentials = [
+      ['xghp', body36].join('_'),
+      ['xgithub', 'pat', body36].join('_'),
+      ['xsk', body32].join('-'),
+      ['xsk', 'ant', body32].join('-'),
+      ['xAKIA', upper16].join(''),
+      ['xASIA', upper16].join(''),
+      ['xakia', body16].join(''),
+    ];
+    for (const value of prefixedTargetCredentials) {
+      const input = makeRedactedPush(now, { targetDeviceId: value });
+      expect(RedactedPushPayloadSchema.safeParse(input).success).toBe(false);
+      for (const result of [validateRedactedPushPayload(input), bridge.prepareRedactedPush(input)]) {
+        expect(result).toMatchObject({ ok: false, code: 'PUSH_ALLOWLIST_VIOLATION' });
+        expect(JSON.stringify(result)).not.toContain(value);
+      }
+    }
+
+    const prefixedTenantCredentials = [
+      ['xghp', body36].join('_'),
+      ['xgithub', 'pat', body36].join('_'),
+      ['xsk', body32].join('-'),
+      ['xsk', 'ant', body32].join('-'),
+      ['xakia', body16].join(''),
+    ];
+    for (const value of prefixedTenantCredentials) {
+      const input = makeRedactedPush(now, { tenantId: value });
+      expect(RedactedPushPayloadSchema.safeParse(input).success).toBe(false);
+      for (const result of [validateRedactedPushPayload(input), bridge.prepareRedactedPush(input)]) {
+        expect(result).toMatchObject({ ok: false, code: 'PUSH_ALLOWLIST_VIOLATION' });
+        expect(JSON.stringify(result)).not.toContain(value);
+      }
+    }
+
+    const credentialExtraKeys = [
+      ['ghp', body36].join('_'),
+      ['sk', body32].join('-'),
+      ['AKIA', upper16].join(''),
+      ['xghp', body36].join('_'),
+      ['xsk', body32].join('-'),
+      ['xAKIA', upper16].join(''),
+      ['xASIA', upper16].join(''),
+      ['ghp', `ab12${String.fromCharCode(0)}${'ab12'.repeat(4)}`].join('_'),
+      ['xsk', `${String.fromCharCode(7)}${body16}`].join('-'),
+      ['AKIA', `${String.fromCharCode(31)}${upper16}`].join(''),
+    ];
+    for (const extraKey of credentialExtraKeys) {
+      const input = makeRedactedPush(now, { [extraKey]: 'v' });
+      const strippedBody = extraKey.replace(/[\u0000-\u001f\u007f]/g, '');
+      for (const result of [validateRedactedPushPayload(input), bridge.prepareRedactedPush(input)]) {
+        expect(result).toMatchObject({ ok: false, code: 'PUSH_ALLOWLIST_VIOLATION', details: ['_'] });
+        const serialized = JSON.stringify(result);
+        expect(serialized).not.toContain(JSON.stringify(extraKey).slice(1, -1));
+        expect(serialized).not.toContain(strippedBody);
+        expect(serialized).not.toContain(body16);
+        expect(serialized).not.toContain(upper16);
+      }
+    }
+
+    for (const targetDeviceId of [
+      DEVICE_ID,
+      'ios-commute-02',
+      'device-abc123',
+      'task-worker-device-01',
+      'desk-mac-studio-2027-01',
+      'kiosk-lobby-terminal-01',
+    ]) {
+      const input = makeRedactedPush(now, { targetDeviceId });
+      expect(RedactedPushPayloadSchema.safeParse(input).success).toBe(true);
+      expect(validateRedactedPushPayload(input)).toMatchObject({ ok: true, data: input });
+      expect(bridge.prepareRedactedPush(input)).toMatchObject({ ok: true, data: input });
+    }
+
+    const asiaTenantInput = makeRedactedPush(now, { tenantId: 'tenant_asia2027production01' });
+    expect(RedactedPushPayloadSchema.safeParse(asiaTenantInput).success).toBe(true);
+    expect(validateRedactedPushPayload(asiaTenantInput)).toMatchObject({ ok: true, data: asiaTenantInput });
+    expect(bridge.prepareRedactedPush(asiaTenantInput)).toMatchObject({ ok: true, data: asiaTenantInput });
+  });
 });
 
 describe('EVAL-07 · LocalOfflineCloudBridge zero-network, fail-closed trust root & static scan', () => {
