@@ -11,10 +11,10 @@ import styles from './chat.module.css';
 
 export function WorkComposer({
   access, bot, destination, draft, gate, modelLabel, executionChannel, theme, inputRef, placeholder,
-  maxLength = 3500, quotesSupported = false, onDraftTextChange, onSubmit, onChooseBot,
+  maxLength = 3500, quotesSupported = false, suppressPartialNotices = false, onDraftTextChange, onSubmit, onChooseBot,
   onChooseSpace, onChooseModel, onOpenContext, onOpenCommands, onPickAttachments,
   onEditSelection, onRemoveAttachment, onRemoveQuote, onCheckSubmission,
-}: WorkComposerProps) {
+}: WorkComposerProps & { readonly suppressPartialNotices?: boolean }) {
   const noticeId = useId();
   const fileInput = useRef<HTMLInputElement>(null);
   const botButton = useRef<HTMLButtonElement>(null);
@@ -133,7 +133,7 @@ export function WorkComposer({
               }}
             />
             <button type="button" className={styles.tool} disabled={unavailable || !access.canWrite}
-              aria-label="添加附件" title={unavailable ? '当前通道不支持传输附件' : '添加附件'}
+              aria-label="添加附件" title={unavailable ? (suppressPartialNotices ? '当前通道暂不支持附件' : '当前通道不支持传输附件') : '添加附件'}
               onClick={() => fileInput.current?.click()}><Plus size={17} aria-hidden="true" /></button>
             {onChooseBot && <Tool icon={AtSign} label="选择收件人" onClick={(trigger) => onChooseBot(destination, trigger)} />}
             {onOpenCommands && (
@@ -192,7 +192,7 @@ export function WorkComposer({
         </div>
       </form>
       <div className={styles.composerNotices} id={noticeId}>
-        {channelPresentation && (
+        {channelPresentation && (!suppressPartialNotices || channelPresentation.isSimulated) && (
           <div
             className={`${styles.notice} ${styles.channelSummary}`}
             data-testid="composer-execution-channel"
@@ -218,8 +218,14 @@ export function WorkComposer({
           </div>
         )}
         {!access.canWrite && <div className={styles.notice}>{access.reason ?? '当前角色仅可查看对话。'}</div>}
-        {access.canWrite && !onSubmit && <div className={styles.notice}>部分接入 · 当前通道未接入消息发送。</div>}
-        {access.canWrite && unavailable && <div className={styles.notice}>部分接入 · 当前通道不支持传输附件。</div>}
+        {access.canWrite && !onSubmit && (
+          <div className={styles.notice}>
+            {suppressPartialNotices ? '当前通道暂未开通消息发送。' : '部分接入 · 当前通道未接入消息发送。'}
+          </div>
+        )}
+        {access.canWrite && unavailable && !suppressPartialNotices && (
+          <div className={styles.notice}>部分接入 · 当前通道不支持传输附件。</div>
+        )}
         {unsupportedQuote && <div className={styles.notice}>当前通道无法传送结构化引用。移除引用后可发送文字。</div>}
         {sending && (
           <div role="status" className={styles.notice} data-operation-id={state.operationId}>

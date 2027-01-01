@@ -34,7 +34,11 @@ const botIcons = {
 
 type DraftState = { [Key in keyof SettingsDrafts]?: { value: SettingsDrafts[Key]; revision: string } };
 
-export function BotProfile(props: BotProfileProps) {
+type BotProfileHostProps = BotProfileProps & {
+  readonly desktopCopyMode?: boolean;
+};
+
+export function BotProfile(props: BotProfileHostProps) {
   if (props.bot.status === 'ready' && props.bot.value) {
     const bot = props.bot.value;
     return <ProfilePage key={JSON.stringify([props.contextId, bot.botId])} host={props} bot={bot} />;
@@ -47,7 +51,7 @@ export function BotProfile(props: BotProfileProps) {
   );
 }
 
-function ProfilePage({ host, bot }: { host: BotProfileProps; bot: ProfileBot }) {
+function ProfilePage({ host, bot }: { host: BotProfileHostProps; bot: ProfileBot }) {
   const [drafts, setDrafts] = useState<DraftState>({});
   const [leave, setLeave] = useState<{ proceed: () => void }>();
   const [leaveBlocked, setLeaveBlocked] = useState(false);
@@ -199,7 +203,9 @@ function ProfilePage({ host, bot }: { host: BotProfileProps; bot: ProfileBot }) 
           ))}
         </div>
         <div role="tabpanel" id={`${id}-panel`} aria-labelledby={`${id}-tab-${tab}`} tabIndex={0} className={styles.panel}>
-          {limitation && !hasUnavailableCard && <p className={styles.note}>部分接入 · {limitation}</p>}
+          {limitation && !hasUnavailableCard && (
+            <p className={styles.note}>{host.desktopCopyMode ? limitation : `部分接入 · ${limitation}`}</p>
+          )}
           {leaveBlocked && write.busy && <p className={styles.note} role="status">正在确认保存结果，请稍后切换。</p>}
           {write.message && <p className={write.message.error ? styles.error : styles.note}
             role={write.message.error ? 'alert' : 'status'}>{write.message.text}</p>}

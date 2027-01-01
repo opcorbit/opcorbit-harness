@@ -2,13 +2,14 @@
 
 // SPDX-License-Identifier: Apache-2.0
 
-import { useLayoutEffect, useId, useRef, useState, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
 import type { KeyboardEvent, MouseEvent, ReactNode } from 'react';
+import { createPortal } from 'react-dom';
 import {
   AppWindow, Blocks, BookOpen, CalendarDays, ChevronDown, ChevronRight, CircleDot,
   CodeXml, Compass, Ellipsis, Folder, History, House, Inbox, LayoutDashboard, LayoutGrid,
   Megaphone, MessageCircle, PanelLeftClose, PanelLeftOpen, PanelTop, Pin, Plus, Search,
-  Settings, Sparkles, SquareCheckBig, Star, UserRound, UsersRound, X,
+  Settings, ShieldCheck, Sparkles, SquareCheckBig, Star, UserRound, UsersRound, X,
 } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
 import type {
@@ -148,11 +149,18 @@ interface DataProps<T> {
   readonly source: NavDataSource;
   readonly label: string;
   readonly onRetry: WorkbenchNavProps['onRetry'];
+  readonly suppressPartialNotices?: boolean;
   readonly children: (value: T) => ReactNode;
 }
 
-function Data<T>({ data, source, label, onRetry, children }: DataProps<T>) {
-  if (!data) return <p className={styles.status}>部分接入 · {label}暂不可用</p>;
+function Data<T>({ data, source, label, onRetry, suppressPartialNotices, children }: DataProps<T>) {
+  if (!data) {
+    return (
+      <p className={styles.status}>
+        {suppressPartialNotices ? `${label}暂不可用` : `部分接入 · ${label}暂不可用`}
+      </p>
+    );
+  }
   if (data.status === 'loading') return <p className={styles.status} role="status">正在读取{label}…</p>;
   if (data.status === 'error') {
     return (
@@ -179,21 +187,99 @@ function getNarrow() {
 }
 
 const desktopOnServer = () => false;
+const subscribeNoop = () => () => {};
+const isClientSnapshot = () => true;
 
 export function WorkbenchNav({
   activeSection, selection, collapsed, theme = 'system', account, home, chat, search, projects, apps,
-  unavailable, notices, onNavigate, onCollapsedChange, onRetry,
+  unavailable, notices, byosNoticeCapsule, suppressPartialNotices = false,
+  onNavigate, onCollapsedChange, onRetry,
 }: WorkbenchNavProps) {
   const id = useId();
   const narrow = useSyncExternalStore(subscribeToNarrow, getNarrow, desktopOnServer);
+  const isClient = useSyncExternalStore(subscribeNoop, isClientSnapshot, desktopOnServer);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [folded, setFolded] = useState<ReadonlySet<string>>(() => new Set());
+  const [capsulePinned, setCapsulePinned] = useState(false);
+  const [capsuleHovered, setCapsuleHovered] = useState(false);
+  const [capsulePos, setCapsulePos] = useState({ bottom: 12, left: 74 });
   const drawer = useRef<HTMLDialogElement>(null);
   const closeControl = useRef<HTMLButtonElement>(null);
   const revealControl = useRef<HTMLButtonElement>(null);
   const desktopClose = useRef<HTMLButtonElement>(null);
   const pendingDesktopFocus = useRef(false);
   const drawerOpener = useRef<HTMLElement | null>(null);
+  const capsuleBtnRef = useRef<HTMLButtonElement>(null);
+  const capsulePopoverRef = useRef<HTMLDivElement>(null);
+  const hoverTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const capsuleOpen = Boolean(byosNoticeCapsule) && (capsulePinned || capsuleHovered);
+  const capsulePopoverId = `${id}-byos-popover`;
+  const dataDefaults = { onRetry, suppressPartialNotices };
+
+  const clearHoverTimer = useCallback(() => {
+    if (hoverTimerRef.current) { clearTimeout(hoverTimerRef.current); hoverTimerRef.current = null; }
+  }, []);
+
+  const closeCapsule = useCallback((restoreFocus = false) => {
+    clearHoverTimer();
+    setCapsulePinned(false);
+    setCapsuleHovered(false);
+    if (restoreFocus) capsuleBtnRef.current?.focus();
+  }, [clearHoverTimer]);
+
+  useEffect(() => clearHoverTimer, [clearHoverTimer]);
+
+  useLayoutEffect(() => {
+    if (!capsuleOpen) return;
+    const updatePosition = () => {
+      const rect = capsuleBtnRef.current?.getBoundingClientRect();
+      if (!rect) return;
+      const pop = capsulePopoverRef.current?.getBoundingClientRect();
+      const vw = window.innerWidth, vh = window.innerHeight;
+      const popW = pop && pop.width > 0 ? pop.width : Math.min(312, vw - 24);
+      const popH = pop && pop.height > 0 ? pop.height : 124;
+      const left = Math.max(12, Math.min(rect.right + 10, vw - popW - 12));
+      const bottom = Math.max(12, Math.min(vh - rect.bottom, vh - popH - 12));
+      setCapsulePos((prev) => (prev.bottom === bottom && prev.left === left ? prev : { bottom, left }));
+    };
+    updatePosition();
+    window.addEventListener('resize', updatePosition);
+    window.addEventListener('scroll', updatePosition, true);
+    return () => { window.removeEventListener('resize', updatePosition); window.removeEventListener('scroll', updatePosition, true); };
+  }, [capsuleOpen]);
+
+  useEffect(() => {
+    if (!capsuleOpen) return;
+    const onKeyDown = (event: globalThis.KeyboardEvent) => {
+      if (event.key !== 'Escape') return;
+      const active = document.activeElement;
+      const focusInsideCapsule = Boolean(
+        active && (capsuleBtnRef.current?.contains(active) || capsulePopoverRef.current?.contains(active)),
+      );
+      if (capsulePinned || focusInsideCapsule) {
+        event.preventDefault();
+        event.stopPropagation();
+        closeCapsule(true);
+        return;
+      }
+      clearHoverTimer();
+      setCapsuleHovered(false);
+    };
+    const onPointerDown = (event: PointerEvent) => {
+      const target = event.target as Node | null;
+      if (target && (capsuleBtnRef.current?.contains(target) || capsulePopoverRef.current?.contains(target))) return;
+      closeCapsule(false);
+    };
+    document.addEventListener('keydown', onKeyDown, true);
+    document.addEventListener('pointerdown', onPointerDown, true);
+    return () => { document.removeEventListener('keydown', onKeyDown, true); document.removeEventListener('pointerdown', onPointerDown, true); };
+  }, [capsuleOpen, capsulePinned, closeCapsule, clearHoverTimer]);
+
+  const enterCapsuleHover = () => { clearHoverTimer(); setCapsuleHovered(true); };
+  const leaveCapsuleHover = () => {
+    clearHoverTimer();
+    hoverTimerRef.current = setTimeout(() => { hoverTimerRef.current = null; setCapsuleHovered(false); }, 140);
+  };
 
   useLayoutEffect(() => {
     const dialog = drawer.current;
@@ -283,7 +369,7 @@ export function WorkbenchNav({
           count: count?.status === 'ready' ? count.value : undefined,
         })}
         {count && count.status !== 'ready' && (page === 'inbox' || page === 'tasks') &&
-          <Data data={count} label={page === 'inbox' ? '未读数' : '今日到期数'} source={page} onRetry={onRetry}>
+          <Data data={count} label={page === 'inbox' ? '未读数' : '今日到期数'} source={page} {...dataDefaults}>
             {() => null}
           </Data>}
       </>
@@ -345,7 +431,7 @@ export function WorkbenchNav({
                   onClick={() => navigate({ kind: 'bot-menu' })} />
               </>
             }>
-              <List data={chat?.bots} source="bots" label="我的 Bot" onRetry={onRetry}>
+              <List data={chat?.bots} source="bots" label="我的 Bot" {...dataDefaults}>
                 {(items) => items.map((item) => {
                   const tone = item.icon ?? 'sparkles';
                   return (
@@ -368,12 +454,12 @@ export function WorkbenchNav({
               </div>
             </Group>
             <Group label="置顶对话" {...fold('pinned-conversations')}>
-              <List data={chat?.pinned} source="pinned-conversations" label="置顶对话" onRetry={onRetry}>
+              <List data={chat?.pinned} source="pinned-conversations" label="置顶对话" {...dataDefaults}>
                 {(items) => items.map((item) => conversationRow(item, true))}
               </List>
             </Group>
             <Group label="最近对话" {...fold('recent-conversations')}>
-              <List data={chat?.recent} source="recent-conversations" label="最近对话" onRetry={onRetry}>
+              <List data={chat?.recent} source="recent-conversations" label="最近对话" {...dataDefaults}>
                 {(groups) => groups.map((group) => (
                   <section key={group.id} className={styles.bucket} aria-label={group.label}>
                     <h4>{group.label}</h4>
@@ -388,7 +474,7 @@ export function WorkbenchNav({
         return (
           <>
             <Group label="类型" {...fold('search-types')}>
-              <List data={search?.types} source="search-types" label="搜索类型" onRetry={onRetry}>
+              <List data={search?.types} source="search-types" label="搜索类型" {...dataDefaults}>
                 {(items) => items.map((item) => (
                   <div key={item.id}>
                     {targetRow({ kind: 'search-type', typeId: item.id }, {
@@ -399,7 +485,7 @@ export function WorkbenchNav({
               </List>
             </Group>
             <Group label="筛选" {...fold('search-filters')}>
-              <List data={search?.filters} source="search-filters" label="搜索筛选" onRetry={onRetry}>
+              <List data={search?.filters} source="search-filters" label="搜索筛选" {...dataDefaults}>
                 {(items) => items.map((item) => {
                   const selected = search?.selectedFilterIds.includes(item.id) ?? false;
                   return (
@@ -419,7 +505,7 @@ export function WorkbenchNav({
           const { label, icon, source } = projectGroups[group];
           return (
             <Group key={group} label={label} {...fold(source)}>
-              <List data={projects?.groups[group]} source={source} label={label} onRetry={onRetry}>
+              <List data={projects?.groups[group]} source={source} label={label} {...dataDefaults}>
                 {(items) => items.map((item) => (
                   <div key={item.id}>
                     {targetRow({ kind: 'project', projectId: item.id }, {
@@ -441,7 +527,7 @@ export function WorkbenchNav({
               label: '我的', icon: AppWindow, current: selection?.kind === 'apps' && selection.page === 'mine',
             })}
             <Group label="固定" {...fold('pinned-apps')}>
-              <List data={apps?.pinned} source="pinned-apps" label="固定功能" onRetry={onRetry}>
+              <List data={apps?.pinned} source="pinned-apps" label="固定功能" {...dataDefaults}>
                 {(items) => items.map((item) => (
                   <div key={item.id}>
                     {targetRow({ kind: 'app', appId: item.id }, {
@@ -452,7 +538,7 @@ export function WorkbenchNav({
               </List>
             </Group>
             <Group label="分类" {...fold('app-categories')}>
-              <List data={apps?.categories} source="app-categories" label="功能分类" onRetry={onRetry}>
+              <List data={apps?.categories} source="app-categories" label="功能分类" {...dataDefaults}>
                 {(items) => items.map((item) => (
                   <div key={item.id}>
                     {targetRow({ kind: 'app-category', categoryId: item.id }, {
@@ -533,6 +619,16 @@ export function WorkbenchNav({
               (account?.label ? Array.from(account.label.trim())[0] : '') ||
               <Icon icon={UserRound} size={17} />}</span>
           </IconButton>
+          {byosNoticeCapsule && (
+            <button ref={capsuleBtnRef} type="button" className={styles.byosCapsule}
+              data-testid={byosNoticeCapsule.testId ?? 'byos-status-capsule'}
+              aria-label={byosNoticeCapsule.label} aria-haspopup="dialog" aria-expanded={capsuleOpen}
+              aria-controls={capsuleOpen ? capsulePopoverId : undefined}
+              onMouseEnter={enterCapsuleHover} onMouseLeave={leaveCapsuleHover}
+              onClick={() => (capsulePinned ? closeCapsule(false) : setCapsulePinned(true))}>
+              <ShieldCheck aria-hidden="true" size={12} strokeWidth={1.9} /><span>自用</span>
+            </button>
+          )}
         </div>
       </nav>
       {narrow ? (
@@ -541,6 +637,23 @@ export function WorkbenchNav({
           {tree}
         </dialog>
       ) : <aside id={id} className={styles.panel} hidden={collapsed} aria-labelledby={id + '-title'}>{tree}</aside>}
+      {isClient && byosNoticeCapsule && capsuleOpen && createPortal(
+        <div id={capsulePopoverId} ref={capsulePopoverRef} role="dialog" aria-label={byosNoticeCapsule.label}
+          data-testid="byos-status-popover" data-theme={theme}
+          className={`${styles.byosPopover} wb30-byos-popover`} style={{ bottom: capsulePos.bottom, left: capsulePos.left }}
+          onMouseEnter={enterCapsuleHover} onMouseLeave={leaveCapsuleHover}>
+          <div className={styles.byosPopoverHeader}>
+            <span className={styles.byosPopoverTitle}>
+              <ShieldCheck aria-hidden="true" size={15} strokeWidth={1.9} /><span>{byosNoticeCapsule.label}</span>
+            </span>
+            <button type="button" className={styles.byosPopoverClose} aria-label="关闭内部自用说明" onClick={() => closeCapsule(true)}>
+              <X aria-hidden="true" size={14} />
+            </button>
+          </div>
+          <p className={styles.byosPopoverText} data-testid="byos-boundary-notice-text">{byosNoticeCapsule.fullNotice}</p>
+        </div>,
+        document.body,
+      )}
     </div>
   );
 }

@@ -325,9 +325,13 @@ function Avatar({ id }: { id: string }) {
     </span>
   );
 }
+const resolveModelDtoChannel = (dto: Pick<ModelConfigResult, 'connectionId' | 'executionChannel'>) =>
+  dto.connectionId === 'conn-offline-stub' || dto.executionChannel == null ? 'offline-stub' : dto.executionChannel;
+
 export function UnifiedWorkbench({
   adapter, state, profile, readOnly: hostReadOnly, chromeVariant = 'web', storyOverlaySlot, disableUrlSync = false,
 }: UnifiedWorkbenchProps) {
+  const isDesktop = chromeVariant === 'desktop';
   const hasStoryOverlay = Boolean(storyOverlaySlot);
   const actions = adapter.ip01Actions;
   const accessBinding = JSON.stringify([state.ip01?.deploymentId, state.ip01?.bootGeneration,
@@ -593,12 +597,54 @@ export function UnifiedWorkbench({
   const currentPolicyEpoch = state.decisions[0]?.policyEpoch ?? wb30Recipient?.policyEpoch ?? 1;
   const makeWb30OperationId = (prefix: string) =>
     `${prefix}_${globalThis.crypto.randomUUID().replace(/-/g, '').slice(0, 20)}`;
+  const prefetchedModelsRef = useRef<{ adapter: HttpCockpitAdapter; keys: Set<string> }>({ adapter, keys: new Set() });
+  const prefetchedRunsRef = useRef<{ adapter: HttpCockpitAdapter; ids: Set<string> }>({ adapter, ids: new Set() });
+  if (prefetchedModelsRef.current.adapter !== adapter) prefetchedModelsRef.current = { adapter, keys: new Set() };
+  if (prefetchedRunsRef.current.adapter !== adapter) prefetchedRunsRef.current = { adapter, ids: new Set() };
   const activeChannelMeta = threadId ? latestChannelByConv[threadId] : undefined;
+  const latestThreadRunId = threadId ? latestRunIdByConv[threadId] : undefined;
+  const latestThreadRun = latestThreadRunId ? wb30Runs[latestThreadRunId] : undefined;
+  const targetBotModelRead = target ? wb30BotModels[target] : undefined;
+  const targetBotModelChannel =
+    targetBotModelRead?.status === 'ready' ? resolveModelDtoChannel(targetBotModelRead.value) : undefined;
+  const ip01OfflineOnly = Boolean(
+    state.ip01 && (!state.ip01.channels?.length || state.ip01.channels.every((ch) => ch === 'offline-stub')),
+  );
+  const actualExecutionChannel =
+    activeChannelMeta?.channel ??
+    latestThreadRun?.actualExecutionChannel ??
+    targetBotModelChannel ??
+    (ip01OfflineOnly ? 'offline-stub' : state.executionMode);
+  const isOfflineStubChannel = actualExecutionChannel === 'offline-stub';
   const executionChannel: ChatExecutionChannelInfo = {
     configuredModelId: state.engineSelection.model,
-    actualChannel: activeChannelMeta?.channel ?? (state.ip01 ? 'offline-stub' : state.executionMode),
-    actualModelVersion: activeChannelMeta?.modelVersion ?? (state.ip01 ? 'offline-stub-v1' : undefined),
+    actualChannel: actualExecutionChannel,
+    actualModelVersion:
+      activeChannelMeta?.modelVersion ?? latestThreadRun?.actualModelVersion ?? (isOfflineStubChannel ? 'offline-stub-v1' : undefined),
   };
+  useEffect(() => {
+    if (!isDesktop || state.ip01 || !index || !target || wb30BotModels[target]) return;
+    const projectId = index.projectId;
+    const key = `${projectId ?? ''}:${target}:${revision}`;
+    if (prefetchedModelsRef.current.keys.has(key)) return;
+    prefetchedModelsRef.current.keys.add(key);
+    let live = true, settled = false;
+    void adapter.wb30.getBotModel(target, projectId ? { kind: 'project', projectId } : undefined).then((res) => {
+      settled = true;
+      if (live) setWb30BotModels((prev) => ({ ...prev, [target]: res.ok ? { status: 'ready', value: res.data } : { status: 'error', message: res.message } }));
+    });
+    return () => { live = false; if (!settled) prefetchedModelsRef.current.keys.delete(key); };
+  }, [adapter, isDesktop, state.ip01, index, target, revision, wb30BotModels]);
+  useEffect(() => {
+    if (!latestThreadRunId || wb30Runs[latestThreadRunId] || prefetchedRunsRef.current.ids.has(latestThreadRunId)) return;
+    prefetchedRunsRef.current.ids.add(latestThreadRunId);
+    let live = true, settled = false;
+    void adapter.wb30.getRun(latestThreadRunId).then((res) => {
+      settled = true;
+      if (live && res.ok) setWb30Runs((prev) => ({ ...prev, [latestThreadRunId]: res.data }));
+    });
+    return () => { live = false; if (!settled) prefetchedRunsRef.current.ids.delete(latestThreadRunId); };
+  }, [adapter, latestThreadRunId, wb30Runs]);
   useEffect(() => {
     if (target && bots.some((b) => b.id === target)) return;
     if (target) {
@@ -2298,7 +2344,7 @@ export function UnifiedWorkbench({
           {wb30Home.brief.title ?? '今日晨报'} · {wb30Home.brief.revision} · 更新于 {dateTime(wb30Home.brief.updatedAt)}
         </p>
       ) : (
-        <p>{hasStoryOverlay ? '部分接入 · 暂无可回读的项目晨报。可打开旧版独立演练。' : '暂无可回读的项目晨报。'}</p>
+        <p>{!isDesktop && hasStoryOverlay ? '部分接入 · 暂无可回读的项目晨报。可打开旧版独立演练。' : '暂无可回读的项目晨报。'}</p>
       )}
       {hasStoryOverlay && <button onClick={() => launch('brief')}>打开晨晚报演练</button>}
     </div> },
@@ -2325,7 +2371,7 @@ export function UnifiedWorkbench({
       evidence: [],
       missingEvidence: '当前决定投影未提供可核对的附件依据。',
     } } : { status: 'error', message: '此版本已不可读取。' },
-    limitation: !allowHomeChoice ? '部分接入 · 请在原决定中核对该版本。' : undefined,
+    limitation: !allowHomeChoice ? (isDesktop ? '请在原决定中核对该版本。' : '部分接入 · 请在原决定中核对该版本。') : undefined,
     detailSlot: homeDecision && <div className="orbit wb30-legacy-slot" data-theme={appearance}>
       {!verifiedOriginal && <p>当前决定暂无服务端核实的原始请求来源，仅展示决定摘要。</p>}
       {tool('decide', ClipboardCheck, '独立复核', 0, { label: homeDecision.title })}
@@ -3221,6 +3267,20 @@ export function UnifiedWorkbench({
   } : undefined;
   const profileActivity = authorizedBot && profileLocation && index ?
     mapProfileProjectActivity(index, authorizedBot.id, profileLocation, dateTime) : undefined;
+  const rawOverviewKnowledge = profileBotId ? wb30BotKnowledge[profileBotId] : undefined;
+  const rawOverviewAccess = profileBotId ? wb30BotAccess[profileBotId] : undefined;
+  const desktopOverviewKnowledge = isDesktop
+    ? rawOverviewKnowledge?.status === 'ready'
+      ? rawOverviewKnowledge.value.libraries.length > 0
+        ? `已关联 ${rawOverviewKnowledge.value.libraries.length} 个知识库`
+        : '暂未关联知识库（可在知识页配置）'
+      : '在知识页查看配置'
+    : undefined;
+  const desktopOverviewPermissions = isDesktop
+    ? rawOverviewAccess?.status === 'ready'
+      ? `已配置 ${rawOverviewAccess.value.skills.length} 项技能、${rawOverviewAccess.value.tools.length} 项工具权限`
+      : '按授权项目范围生效'
+    : undefined;
   const mappedProfileOverview = wb30ProfileOverview
     ? mapWb30BotOverview(wb30ProfileOverview, {
         resolveLocationLabel: (s) => (s.kind === 'personal' ? '个人空间' : s.projectId === currentProject ? project : s.projectId),
@@ -3233,6 +3293,7 @@ export function UnifiedWorkbench({
               icon: item.icon && profileSuggestionIcons[item.icon],
             }))
           : [],
+        ...(isDesktop ? { knowledge: desktopOverviewKnowledge, permissions: desktopOverviewPermissions } : {}),
         icon: botAppearance(wb30ProfileOverview.bot.botId).profile,
         tone: botAppearance(wb30ProfileOverview.bot.botId).profileTone,
       })
@@ -3387,17 +3448,23 @@ export function UnifiedWorkbench({
   // B11 · Model & Usage projection
   const rawProfileModelRead = profileBotId ? wb30BotModels[profileBotId] : undefined;
   const rawProfileUsageRead = profileBotId ? wb30BotUsages[profileBotId] : undefined;
+  const profileModelActualChannel = rawProfileModelRead?.status === 'ready'
+    ? resolveModelDtoChannel(rawProfileModelRead.value)
+    : undefined;
+  const profileModelIsOfflineStub = profileModelActualChannel === 'offline-stub';
   const profileModelRead: ProfileRead<ProfileModelWithRuntime> = !rawProfileModelRead
     ? { status: 'loading' }
     : rawProfileModelRead.status !== 'ready'
       ? rawProfileModelRead
       : (() => {
           const dto = rawProfileModelRead.value;
+          const dtoActualChannel = resolveModelDtoChannel(dto);
+          const dtoIsOfflineStub = dtoActualChannel === 'offline-stub';
           const defaultModels: readonly ProfileOption[] = [
             { id: 'gemini-4-neon', label: 'Gemini 4 Neon' },
             { id: 'gpt-6.3-astra', label: 'GPT-6.3 Astra' },
             { id: 'claude-opus-5.5', label: 'Claude Opus 5.5' },
-            { id: 'offline-stub-default', label: '离线模拟默认' },
+            ...(!isDesktop || dtoIsOfflineStub ? [{ id: 'offline-stub-default', label: '离线模拟默认' }] : []),
           ];
           const modelsWithCurrent = defaultModels.some((m) => m.id === dto.defaultModelId)
             ? defaultModels
@@ -3417,17 +3484,17 @@ export function UnifiedWorkbench({
                   ? '本地离线模拟连接'
                   : dto.connectionId,
               description:
-                dto.executionChannel === 'offline-stub'
+                dtoIsOfflineStub
                   ? '本地离线模拟通道（0 真实模型调用）'
                   : '工作空间已配置连接',
               status: dto.connectionStatus,
               unavailableReason: dto.connectionStatusReason,
-              executionChannel: dto.executionChannel ?? 'offline-stub',
+              executionChannel: dtoActualChannel,
               models: modelsWithCurrent,
               meteringOwners: ownersWithCurrent,
             },
           ];
-          if (dto.connectionId !== 'conn-offline-stub') {
+          if ((!isDesktop || dtoIsOfflineStub) && dto.connectionId !== 'conn-offline-stub') {
             connections.push({
               id: 'conn-offline-stub',
               label: '本地离线模拟连接',
@@ -3468,9 +3535,8 @@ export function UnifiedWorkbench({
               periodLabel: '近 30 天用量与费用',
               executionSnapshot: {
                 configuredModelId: dto.defaultModelId,
-                actualExecutionChannel: dto.executionChannel ?? 'offline-stub',
-                actualModelVersion:
-                  dto.executionChannel === 'offline-stub' ? 'offline-stub-v1' : undefined,
+                actualExecutionChannel: dtoActualChannel,
+                actualModelVersion: dtoIsOfflineStub ? 'offline-stub-v1' : undefined,
               },
             }),
           };
@@ -3658,7 +3724,7 @@ export function UnifiedWorkbench({
       </div>
     ),
     model: <><p>{describeExecutionChannel(executionChannel).summaryText}</p>
-      <p>部分接入 · 通道由当前工作区配置，不能在此切换。</p>{tool('model', SlidersHorizontal)}</>,
+      <p>{isDesktop ? '通道由当前工作区配置。' : '部分接入 · 通道由当前工作区配置，不能在此切换。'}</p>{tool('model', SlidersHorizontal)}</>,
     conversation: <div className="flow-actions">
       <button className="flow-button" onClick={() => navigateProject(1)}>项目对话记录</button>
       <button className="flow-button" onClick={() => startNew()}>新建对话</button>
@@ -3799,7 +3865,7 @@ export function UnifiedWorkbench({
         scope={loadedThread?.sourceScope ?? null}
         readOnly={readOnly}
         displayedNotice={() =>
-          document.querySelector('[data-testid="byos-boundary-notice-text"]')?.textContent ?? undefined
+          document.querySelector('[data-testid="byos-boundary-notice-text"]')?.textContent ?? IP01_INTERNAL_NOTICE
         }
         draftVersion={revision}
       />,
@@ -3896,6 +3962,7 @@ export function UnifiedWorkbench({
     bot={chatBot} destination={destination} theme={appearance} access={access} inputRef={input}
     draft={{ text: typed, revision: String(inputs[inputKey]?.revision ?? 0), attachments: [], quotes: [] }}
     gate={gate} modelLabel={state.engineSelection.model} executionChannel={executionChannel}
+    suppressPartialNotices={isDesktop}
     onDraftTextChange={(_, value) => text(value)}
     onSubmit={readyToSend && (!threadId || loadedThread || activeWb30Conversation) ? submit : undefined}
     onChooseBot={(_, trigger) => show('bots', trigger)}
@@ -4037,15 +4104,21 @@ export function UnifiedWorkbench({
           shared: { status: 'ready', value: [] },
         } }}
         unavailable={{
-          apps: '部分接入 · 暂无应用目录。',
+          apps: isDesktop ? '暂无应用目录。' : '部分接入 · 暂无应用目录。',
           ...(readOnly ? { 'create-bot': '当前角色只读', 'quick-record': '当前角色只读',
             'new-chat': '当前角色只读', bot: '当前角色只读' } : {}),
         }}
-        notices={{
+        notices={isDesktop ? undefined : {
           chat: '部分接入 · 当前项目；置顶与其他空间待接入。',
           projects: '部分接入 · 仅当前授权项目。',
           search: '按文字搜索当前项目。',
         }}
+        suppressPartialNotices={isDesktop}
+        byosNoticeCapsule={isDesktop ? {
+          label: '内部自用模式',
+          fullNotice: IP01_INTERNAL_NOTICE,
+          testId: 'byos-status-capsule',
+        } : undefined}
       />
       <main className="wb30-main" aria-label={pages[page]}>
         <div className="wb30-content">
@@ -4171,13 +4244,17 @@ export function UnifiedWorkbench({
                       title={threadId ? targetThread?.title ?? activeWb30Conversation?.title ?? '对话' : '新建对话'}
                       bot={chatBot} destination={destination} thread={chatThread} access={access} theme={appearance}
                       draftText={typed}
-                      executionChannel={executionChannel}
+                      executionChannel={isDesktop ? undefined : executionChannel}
                       resultSave={resultSave}
                       sampleLabel={undefined}
-                      capabilityNote={threadId ? (readyToSend
-                        ? '已接入独立会话、依据追溯、停止回执与上下文选区；执行通道为离线模拟。'
-                        : '可查看项目会话；当前 Bot 不可发起工作或处于只读状态，发送已关闭。') :
-                        '已接入独立新会话创建（离线模拟通道）；发送后将生成独立会话，绝不投递到既有会话。'}
+                      capabilityNote={isDesktop
+                        ? (threadId && !readyToSend
+                            ? '可查看项目会话；当前 Bot 不可发起工作或处于只读状态，发送已关闭。'
+                            : undefined)
+                        : threadId ? (readyToSend
+                            ? '已接入独立会话、依据追溯、停止回执与上下文选区；执行通道为离线模拟。'
+                            : '可查看项目会话；当前 Bot 不可发起工作或处于只读状态，发送已关闭。') :
+                            '已接入独立新会话创建（离线模拟通道）；发送后将生成独立会话，绝不投递到既有会话。'}
                       onFillSuggestion={(_, suggestion, mode?: ChatSuggestionApplyMode) => {
                         text(applySuggestionToDraftText(typed, suggestion.text, mode ?? 'replace'));
                         input.current?.focus();
@@ -4361,8 +4438,8 @@ export function UnifiedWorkbench({
               ) : page === 'bots' ? (
                 <BotDirectory
                   accessKey={agendaScope} access={readOnly ? 'read-only' : 'manage'} availability="connected"
-                  catalogNotice="当前项目 Bot · 已接入目录创建、启停与结构复制"
-                  internalSelfUseNotice={IP01_INTERNAL_NOTICE}
+                  catalogNotice={isDesktop ? undefined : '当前项目 Bot · 已接入目录创建、启停与结构复制'}
+                  internalSelfUseNotice={isDesktop ? undefined : IP01_INTERNAL_NOTICE}
                   bots={failed ? { state: 'error' } : !index ? { state: 'loading' } : wb30DirectoryView ? wb30DirectoryView.bots : {
                     state: 'ready',
                     items: bots.map((b) => {
@@ -4478,7 +4555,9 @@ export function UnifiedWorkbench({
                     return { ok: true, value: toDirectoryBot(res.data.bot) };
                   }}
                   drafting={{
-                    label: '离线合成草稿 · 记 1 笔合成用量（0 真实模型调用）',
+                    label: isDesktop
+                      ? '本地合成配置草稿（不消耗模型额度）'
+                      : '离线合成草稿 · 记 1 笔合成用量（0 真实模型调用）',
                     billing: { kind: 'local' },
                     onGenerate: async ({ operationId, description, projectId: reqProjectId, space: reqSpace, signal }) => {
                       if (!currentProject && !reqSpace) return { ok: false, code: 'unavailable' };
@@ -4502,7 +4581,7 @@ export function UnifiedWorkbench({
                 />
               ) : page === 'profile' ? (
                 <BotProfile
-                  contextId={agendaScope} mode="connected" readOnly={readOnly}
+                  contextId={agendaScope} mode="connected" readOnly={readOnly} desktopCopyMode={isDesktop}
                   registerLeaveGuard={(guard) => {
                     profileLeaveGuardRef.current = guard;
                     return () => {
@@ -4544,16 +4623,26 @@ export function UnifiedWorkbench({
                               id: item.id, title: item.label, text: item.text,
                               icon: item.icon && profileSuggestionIcons[item.icon],
                             })) : [],
+                          ...(isDesktop ? {
+                            knowledge: desktopOverviewKnowledge,
+                            permissions: desktopOverviewPermissions,
+                          } : {}),
                         } }
-                      : unavailableSetting('当前项目活动暂不可读取。')}
+                      : isDesktop
+                        ? { status: failed ? 'error' : 'loading', message: '当前项目活动暂不可读取。' }
+                        : unavailableSetting('当前项目活动暂不可读取。')}
                   role={profileRoleRead}
                   access={profileAccessRead}
                   model={profileModelRead}
                   knowledge={profileKnowledgeRead}
-                  limitations={{
-                    overview: '按已授权空间（个人 / 项目）严格分区展示对话与工作。',
-                    model: '当前运行通道为离线模拟（offline-stub · 0 真实模型调用），配置默认值仅作用于保存后的新对话。',
-                  }}
+                  limitations={isDesktop
+                    ? (profileModelIsOfflineStub
+                        ? { model: '当前运行通道为离线模拟（offline-stub · 0 真实模型调用），配置默认值仅作用于保存后的新对话。' }
+                        : undefined)
+                    : {
+                        overview: '按已授权空间（个人 / 项目）严格分区展示对话与工作。',
+                        model: '当前运行通道为离线模拟（offline-stub · 0 真实模型调用），配置默认值仅作用于保存后的新对话。',
+                      }}
                   onRetry={() => setProfileReloadVersion((v) => v + 1)}
                   onBack={() => navigateDirectory()}
                   onSaveRole={readOnly ? undefined : async (saveInput) => {
@@ -4851,7 +4940,7 @@ export function UnifiedWorkbench({
             launch(key);
           }}><Glyph size={16} aria-hidden />{label}</button>)}
         </div>}
-        <p className="wb30-notice" data-testid="byos-boundary-notice-text">{IP01_INTERNAL_NOTICE}</p>
+        {!isDesktop && <p className="wb30-notice" data-testid="byos-boundary-notice-text">{IP01_INTERNAL_NOTICE}</p>}
       </main>
       {index && !failed && flow && storyOverlaySlot?.({
         active: flow,

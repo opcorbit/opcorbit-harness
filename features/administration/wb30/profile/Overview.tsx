@@ -14,10 +14,13 @@ const suggestionIcons = { source: FileSearch, compare: Columns2, checklist: List
 export function Overview({ bot, data, host, go, leave }: {
   bot: ProfileBot;
   data: ProfileOverview;
-  host: BotProfileProps;
+  host: BotProfileProps & { readonly desktopCopyMode?: boolean };
   go: (tab: BotProfileTab) => void;
   leave: ProfileLeaveGuard;
 }) {
+  const desktopCopy = Boolean(host.desktopCopyMode);
+  const locationLabel = desktopCopy ? '适用项目' : '可用位置';
+  const emptyLocationLabel = desktopCopy ? '暂无适用项目' : '暂无可用位置';
   const authorizedLocations = deduplicateProfileLocations(data.locations);
   const conversationsBySpace = groupProfileConversationsBySpace(
     authorizedLocations,
@@ -78,7 +81,7 @@ export function Overview({ bot, data, host, go, leave }: {
           <List>
             {openLocation && authorizedLocations.length > 0 ? (
               <div className={styles.locationGroup}>
-                <h4>可用位置</h4>
+                <h4>{locationLabel}</h4>
                 <ul>
                   {authorizedLocations.map((location) => (
                     <li key={profileScopeKey(location.scope)}>
@@ -88,13 +91,13 @@ export function Overview({ bot, data, host, go, leave }: {
                   ))}
                 </ul>
               </div>
-            ) : <Row icon={<UserRound size={17} />} title="可用位置"
-              detail={authorizedLocations.map((location) => location.label).join('、') || '暂无可用位置'} onClick={() => go('access')} />}
-            <Row icon={<Layers size={17} />} title="默认模型" detail={data.defaultModel ?? '部分接入 · 待宿主提供'}
+            ) : <Row icon={<UserRound size={17} />} title={locationLabel}
+              detail={authorizedLocations.map((location) => location.label).join('、') || emptyLocationLabel} onClick={() => go('access')} />}
+            <Row icon={<Layers size={17} />} title="默认模型" detail={data.defaultModel ?? (desktopCopy ? '未单独指定（随工作区默认）' : '部分接入 · 待宿主提供')}
               onClick={() => go('model')} />
-            <Row icon={<Library size={17} />} title="可用知识" detail={data.knowledge ?? '部分接入 · 待宿主提供'}
+            <Row icon={<Library size={17} />} title="可用知识" detail={data.knowledge ?? (desktopCopy ? '在知识页查看' : '部分接入 · 待宿主提供')}
               onClick={() => go('knowledge')} />
-            <Row icon={<ShieldCheck size={17} />} title="工具权限" detail={data.permissions ?? '部分接入 · 待宿主提供'} end="查看全部权限"
+            <Row icon={<ShieldCheck size={17} />} title="工具权限" detail={data.permissions ?? (desktopCopy ? '在权限页查看' : '部分接入 · 待宿主提供')} end="查看全部权限"
               onClick={() => go('access')} />
           </List>
         </Section>

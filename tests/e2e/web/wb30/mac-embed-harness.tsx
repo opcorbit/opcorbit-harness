@@ -1,0 +1,594 @@
+// SPDX-License-Identifier: Apache-2.0
+// Isolated in-memory WB30 projection harness for full-stack Chromium verification of UnifiedWorkbench.
+// Honestly distinguishes 'byos_internal_self_use' vs 'offline-stub' and never fabricates live BYOS.
+
+import '../../../../app/cockpit/workbench.css';
+import { createRoot } from 'react-dom/client';
+import { UnifiedWorkbench } from '../../../../app/cockpit/UnifiedWorkbench';
+import type { WorkbenchChromeVariant } from '../../../../app/cockpit/wb30/host-contract';
+import {
+  IP01_INTERNAL_MODE,
+  IP01_INTERNAL_NOTICE,
+  type AccessAuditResult,
+  type AccessViewResult,
+  type BotUsageResult,
+  type GetBotKnowledgeProjectionResult,
+  type GetBotOverviewResult,
+  type GetBotPreferenceAuditResult,
+  type GetBotRoleViewResult,
+  type GetBotTemplatesResult,
+  type GetBotsResult,
+  type GetDecisionSourceResult,
+  type GetHomeResult,
+  type GetMessageEvidenceResult,
+  type GetRunResult,
+  type ModelConfigResult,
+  type Plane1CockpitClientState,
+  type Wb30BotSummary,
+  type Wb30ClientResponse,
+  type Wb30Space,
+  type Wb30ThreadConversationResult,
+  type WorkspaceIndex,
+} from '@opcorbit/plane1-cockpit-runtime/client-types';
+import type { HttpCockpitAdapter } from '@opcorbit/plane1-cockpit-runtime/adapter';
+
+export interface MacEmbedHarnessConfig {
+  readonly chromeVariant: WorkbenchChromeVariant;
+  readonly executionChannel: 'byos_internal_self_use' | 'byok' | 'offline-stub';
+  readonly simulateIp01Offline?: boolean;
+  readonly modelExecutionChannelOverride?: 'byos_internal_self_use' | 'byok' | 'offline-stub' | null;
+  readonly omitBotOverview?: boolean;
+  readonly theme?: 'light' | 'dark';
+}
+
+declare global {
+  interface Window {
+    __wb30MacHarness: {
+      render: (config: MacEmbedHarnessConfig) => void;
+    };
+  }
+}
+
+function ok<T>(data: T): Promise<Wb30ClientResponse<T>> {
+  return Promise.resolve({ ok: true, status: 200, code: 'OK', data });
+}
+
+function createHarnessData(config: MacEmbedHarnessConfig) {
+  const isOfflineStub = config.executionChannel === 'offline-stub';
+  const useIp01Offline = isOfflineStub && config.simulateIp01Offline !== false;
+  const effectiveModelChannel =
+    config.modelExecutionChannelOverride !== undefined
+      ? config.modelExecutionChannelOverride
+      : config.executionChannel;
+  const now = Date.now();
+  const isoAt = (offsetMs: number) => new Date(now + offsetMs).toISOString();
+  const projectId = 'wb30-opcorbit';
+  const projectSpace: Wb30Space = { kind: 'project', projectId };
+  const personalSpace: Wb30Space = { kind: 'personal' };
+  const convId = 'conv-trial';
+  const userMsgId = 'msg-user-1';
+  const replyMsgId = 'msg-reply-1';
+  const runId = 'run-trial-1';
+
+  const index: WorkspaceIndex = {
+    projectId,
+    preferenceScope: 'owner-zane',
+    threads: [
+      { conversationId: convId, botId: 'bot_researcher', title: '首批试用方案', updatedAt: isoAt(-600_000) },
+    ],
+    work: [
+      {
+        conversationId: convId,
+        botId: 'bot_researcher',
+        workItemId: 'work-1',
+        title: '核对首批试用名单',
+        revision: 1,
+        originalMessageId: userMsgId,
+        currentMessageId: replyMsgId,
+        updatedAt: isoAt(-300_000),
+      },
+    ],
+  };
+
+  const botSummaries: readonly Wb30BotSummary[] = [
+    {
+      botId: 'bot_cos',
+      name: '幕僚长',
+      responsibility: '统筹进度、重要决定与跨 Bot 协同',
+      space: projectSpace,
+      lifecycle: 'active',
+      runtime: 'idle',
+      capabilities: {
+        canStart: true,
+        canEdit: true,
+        canPause: true,
+        canResume: false,
+        canCopy: true,
+        unavailableReason: null,
+      },
+      botRevision: 'botrev-1',
+      policyEpoch: 1,
+      updatedAt: isoAt(-900_000),
+    },
+    {
+      botId: 'bot_researcher',
+      name: '研究员',
+      responsibility: '核查资料、整理依据与方案对比',
+      space: projectSpace,
+      lifecycle: 'active',
+      runtime: 'idle',
+      capabilities: {
+        canStart: true,
+        canEdit: true,
+        canPause: true,
+        canResume: false,
+        canCopy: true,
+        unavailableReason: null,
+      },
+      botRevision: 'botrev-2',
+      policyEpoch: 1,
+      updatedAt: isoAt(-600_000),
+    },
+  ];
+
+  const homeDto: GetHomeResult = {
+    asOf: isoAt(0),
+    day: new Date(now).toISOString().slice(0, 10),
+    tz: 'Asia/Shanghai',
+    brief: {
+      reportId: 'rep-morning-1',
+      revision: 'rev-1',
+      updatedAt: isoAt(-1_800_000),
+      authorId: 'bot_cos',
+      title: '项目晨报',
+    },
+    unreadCount: 1,
+    pendingDecisions: 1,
+    todayDue: 1,
+    tasks: [
+      {
+        taskId: 'task-1',
+        revision: 'rev-1',
+        space: projectSpace,
+        title: '确认首批 6 家试用客户清单',
+        dueDay: new Date(now).toISOString().slice(0, 10),
+        done: false,
+        updatedAt: isoAt(-1_200_000),
+      },
+    ],
+    decisions: [
+      {
+        decisionId: 'dec-1',
+        botId: 'bot_researcher',
+        space: projectSpace,
+        decisionVersion: 1,
+        revision: 'rev-1',
+        policyEpoch: 1,
+        title: '批准首批试用名单',
+        summary: '建议选 4 家老客户和 2 家新客户参与首批试用。',
+        state: 'pending',
+        unread: true,
+        deferred: false,
+        hasVerifiedOriginalSource: true,
+        updatedAt: isoAt(-600_000),
+      },
+    ],
+  };
+
+  const decisionSource: GetDecisionSourceResult = {
+    status: 'verified',
+    decisionId: 'dec-1',
+    decisionVersion: 1,
+    originalSource: {
+      space: projectSpace,
+      botId: 'bot_researcher',
+      conversationId: convId,
+      messageId: userMsgId,
+      revision: 'rev-1',
+    },
+    authorId: 'bot_researcher',
+    createdAt: isoAt(-900_000),
+    text: '请整理首批试用客户推荐名单与核对依据。',
+  };
+
+  const conversationDto: Wb30ThreadConversationResult = {
+    conversationId: convId,
+    space: projectSpace,
+    botId: 'bot_researcher',
+    botRevision: 'botrev-2',
+    revision: 'rev-2',
+    title: '首批试用方案',
+    messages: [
+      {
+        ref: { space: projectSpace, botId: 'bot_researcher', conversationId: convId, messageId: userMsgId, revision: 'rev-1' },
+        role: 'user',
+        authorId: 'owner-zane',
+        text: '请整理首批试用客户推荐名单。',
+        createdAt: isoAt(-900_000),
+        requestId: 'req-1',
+        runId: null,
+        attachmentIds: [],
+        contextRevision: null,
+        quoteRefs: [],
+      },
+      {
+        ref: { space: projectSpace, botId: 'bot_researcher', conversationId: convId, messageId: replyMsgId, revision: 'rev-2' },
+        role: 'assistant',
+        authorId: 'bot_researcher',
+        text: '建议选 4 家老客户和 2 家新客户参与首批试用，并同步安排交付支持。',
+        createdAt: isoAt(-600_000),
+        requestId: 'req-1',
+        runId,
+        attachmentIds: [],
+        contextRevision: null,
+        quoteRefs: [],
+      },
+    ],
+    sourceLinks: [
+      {
+        linkKey: 'src-1',
+        sourceMessageId: userMsgId,
+        replyMessageId: replyMsgId,
+        targetRef: { space: projectSpace, botId: 'bot_researcher', conversationId: convId, messageId: userMsgId, revision: 'rev-1' },
+      },
+    ],
+    artifactRefs: [],
+    branches: [],
+    attachments: [],
+    updatedAt: isoAt(-600_000),
+  };
+
+  const evidenceDto: GetMessageEvidenceResult = {
+    ref: conversationDto.messages[1]!.ref,
+    targetMessageId: replyMsgId,
+    sourceLinkKey: 'src-1',
+    facts: ['4 家老客户已完成内部环境核对。'],
+    judgments: ['优先分批上线可降低支持压力。'],
+    gaps: [],
+    citations: [
+      {
+        id: 'cit-1',
+        ordinal: 1,
+        linkKey: 'src-1',
+        targetMessageId: replyMsgId,
+        attachmentId: 'att-1',
+        fileRevision: '1',
+        sheet: '客户清单',
+        range: { kind: 'rows', from: 2, to: 7 },
+        available: true,
+        locationLabel: '试用报名表.xlsx · 客户清单 2-7 行',
+        fact: '6 家候选客户均完成接入确认。',
+      },
+    ],
+    answerComplete: true,
+  };
+
+  const runDto: GetRunResult = {
+    runId,
+    requestId: 'req-1',
+    ref: conversationDto.messages[1]!.ref,
+    revision: 'rev-2',
+    state: 'completed',
+    steps: [{ id: 'step-1', title: '核对试用清单', status: 'done' }],
+    startedAt: isoAt(-620_000),
+    endedAt: isoAt(-600_000),
+    configuredModelId: 'gemini-4-neon',
+    actualExecutionChannel: config.executionChannel,
+    actualModelVersion: isOfflineStub ? 'offline-stub-v1' : 'gemini-4-neon',
+    usage: { state: 'confirmed', requestId: 'req-1', receiptId: 'rcpt-1', inputTokens: 120, outputTokens: 240, totalTokens: 360, costCents: 0, currency: 'CNY' },
+    stopReceiptId: null,
+  };
+
+  const botOverviewDto = (botId: string): GetBotOverviewResult => {
+    const bot = botSummaries.find((item) => item.botId === botId) ?? botSummaries[1]!;
+    return {
+      bot,
+      spaces: [projectSpace, personalSpace],
+      conversationsBySpace: [
+        {
+          space: projectSpace,
+          conversations: [
+            {
+              conversationId: convId,
+              botId: bot.botId,
+              space: projectSpace,
+              title: '首批试用方案',
+              updatedAt: isoAt(-600_000),
+            },
+          ],
+        },
+      ],
+      workBySpace: [],
+      defaultModelId: 'gemini-4-neon',
+      modelRevision: 'modelrev-1',
+    };
+  };
+
+  const botRoleDto = (botId: string): GetBotRoleViewResult => {
+    const bot = botSummaries.find((item) => item.botId === botId) ?? botSummaries[1]!;
+    return {
+      botId: bot.botId,
+      space: projectSpace,
+      botRevision: bot.botRevision,
+      name: bot.name,
+      description: bot.responsibility,
+      instruction: '严格基于已核对资料输出结论与依据。',
+      roleLabel: bot.responsibility,
+      trialAvailable: true,
+      trialDisclosure: '仅用于当前隔离试聊，不写入正式会话。',
+      canManage: true,
+      history: [],
+      updatedAt: isoAt(-600_000),
+    };
+  };
+
+  const botAccessDto = (botId: string): AccessViewResult => ({
+    botId,
+    permissionRevision: 'permrev-1',
+    locations: [projectSpace, personalSpace],
+    effectiveGrantIds: ['grant-project-opcorbit', 'grant-personal'],
+    skills: [
+      {
+        id: 'skill-evidence',
+        skillId: 'skill-evidence',
+        label: '证据核验',
+        description: '核对文档与表格依据',
+        enabled: true,
+        editable: true,
+      },
+    ],
+    tools: [
+      {
+        id: 'tool-read',
+        toolId: 'tool-read',
+        label: '读取资料',
+        description: '读取已授权项目资料',
+        mode: 'allow',
+        configuredMode: 'allow',
+        allowedModes: ['allow', 'confirm', 'deny'],
+      },
+    ],
+  });
+
+  const botAccessAuditDto = (botId: string): AccessAuditResult => ({
+    botId,
+    permissionRevision: 'permrev-1',
+    entries: [],
+  });
+
+  const botModelDto = (botId: string): ModelConfigResult => ({
+    botId,
+    modelRevision: 'modelrev-1',
+    defaultModelId: 'gemini-4-neon',
+    connectionId: isOfflineStub
+      ? 'conn-offline-stub'
+      : config.executionChannel === 'byok'
+        ? 'conn-byok-prod'
+        : 'conn-byos-local',
+    connectionStatus: 'available',
+    connectionStatusReason: null,
+    executionChannel: effectiveModelChannel,
+    budgetCents: 5000,
+    currency: 'CNY',
+    billingOwner: 'owner_personal',
+    unavailablePolicyId: 'ask',
+    updatedAt: isoAt(-600_000),
+  });
+
+  const botUsageDto = (botId: string): BotUsageResult => ({
+    botId,
+    modelRevision: 'modelrev-1',
+    from: new Date(now - 30 * 86_400_000).toISOString().slice(0, 10),
+    to: new Date(now).toISOString().slice(0, 10),
+    entries: [],
+    knownCostCentsByCurrency: {},
+    unknownCostRequestIds: [],
+  });
+
+  const botKnowledgeDto = (botId: string): GetBotKnowledgeProjectionResult => ({
+    botId,
+    knowledgeRevision: 'knrev-1',
+    libraries: [
+      { libraryId: 'lib-product-spec', revision: 'rev-1', scope: projectSpace, label: '产品规格库' },
+    ],
+    preferences: [],
+    effectivePreferenceIds: [],
+    effectiveLibraryIds: ['lib-product-spec'],
+  });
+
+  const botKnowledgeAuditDto = (botId: string): GetBotPreferenceAuditResult => ({
+    botId,
+    knowledgeRevision: 'knrev-1',
+    entries: [],
+  });
+
+  const state: Plane1CockpitClientState = {
+    ip01: useIp01Offline
+      ? {
+          deploymentId: 'wb30-harness-offline',
+          bootGeneration: 1,
+          state: 'ready',
+          reason: null,
+          channels: ['offline-stub'],
+          mode: IP01_INTERNAL_MODE,
+          notice: IP01_INTERNAL_NOTICE,
+          retryInterceptionSupported: false,
+          externalCustomerDeliveryBlocked: true,
+        }
+      : undefined,
+    executionMode: config.executionChannel === 'byok' ? 'byok' : 'byos_internal_self_use',
+    bots: [
+      { id: 'bot_cos', name: '幕僚长', status: 'idle', pendingNeedsYouCount: 0 },
+      { id: 'bot_researcher', name: '研究员', status: 'idle', pendingNeedsYouCount: 1 },
+    ],
+    activeBotId: 'bot_researcher',
+    worktrees: [],
+    activeWorktreeId: null,
+    sessions: [],
+    quotas: [],
+    singleActiveOwnership: {
+      active: false,
+      ownerBotId: null,
+      ownerBotName: null,
+      runId: null,
+    },
+    engines: [
+      {
+        id: 'agy',
+        label: 'Antigravity',
+        available: true,
+        models: [{ id: 'gemini-4-neon', label: 'Gemini 4 Neon', efforts: ['high', 'xhigh'] }],
+      },
+    ],
+    engineSelection: { engine: 'agy', model: 'gemini-4-neon', effort: 'high' },
+    messages: [],
+    decisions: [
+      {
+        id: 'dec-1',
+        botId: 'bot_researcher',
+        botName: '研究员',
+        title: '批准首批试用名单',
+        summary: '建议选 4 家老客户和 2 家新客户参与首批试用。',
+        mode: 'single',
+        riskLevel: 'low',
+        state: 'read',
+        version: 1,
+        policyEpoch: 1,
+        isRead: false,
+        targetLabel: 'OpcOrbit',
+        options: [
+          { id: 'opt-approve', label: '批准执行', description: '按首批 6 家名单启动试用' },
+        ],
+        createdAt: isoAt(-600_000),
+      },
+    ],
+    diffFiles: [],
+    diffAnnotations: [],
+    browserOps: null,
+    isTurnRunning: false,
+    activeRunId: null,
+    lastRevocationReason: null,
+    errorMessage: null,
+  };
+
+  const botsResult: GetBotsResult = {
+    space: projectSpace,
+    items: botSummaries,
+    counts: { active: botSummaries.length, draft: 0, paused: 0, deactivated: 0, unknown: 0, startable: botSummaries.length },
+  };
+  const templatesResult: GetBotTemplatesResult = { items: [] };
+
+  const adapterStub = {
+    getState: () => state,
+    hydrateWorkspace: async () => undefined,
+    workspaceIndex: async () => index,
+    readThread: async (botId: string, conversationId: string) => ({
+      ok: true as const,
+      botId,
+      messages: conversationDto.messages.map((m) => ({
+        id: m.ref.messageId,
+        role: m.role,
+        content: m.text,
+        timestamp: m.createdAt,
+      })),
+      sessions: [],
+      sourceScope: { projectId, botId, conversationId },
+      sourceLinksByMessageId: [],
+    }),
+    selectThread: async () => undefined,
+    searchWorkspace: async () => [],
+    refreshDecisions: async () => undefined,
+    onSendMessage: async () => undefined,
+    onMarkDecisionRead: async () => undefined,
+    onInitiateDecisionConfirm: async () => ({
+      decisionId: 'dec-1',
+      challengeToken: 'ch-1',
+      expiresAt: isoAt(300_000),
+    }),
+    onSubmitDecision: async () => ({ ok: true, status: 'approved_persisted' }),
+    onLookupDecision: async () => state.decisions[0] ?? null,
+    ip01Actions: {
+      listReports: async () => ({ reports: [] }),
+      listDrafts: async () => [],
+      onSaveDraft: async () => undefined,
+      editDraft: async () => undefined,
+      recordWork: async () => undefined,
+    },
+    wb30: {
+      getHome: () => ok(homeDto),
+      setTaskCompletion: () => ok({ receipt: { receiptId: 'r-1', operationId: 'op-1', revision: 'rev-2', recordedAt: isoAt(0) }, taskId: 'task-1', done: true, revision: 'rev-2' }),
+      setDecisionDeferral: () => ok({ receipt: { receiptId: 'r-2', operationId: 'op-2', revision: 'rev-2', recordedAt: isoAt(0) }, decisionId: 'dec-1', deferred: true, until: null, decisionStatePreserved: true as const }),
+      getDecisionSource: () => ok(decisionSource),
+      reconcileDecisionOperation: () => ok({ status: 'pending' as const, operationId: 'op-1', decisionId: 'dec-1', currentDecisionVersion: 1, versionChanged: false, keepLocked: true as const, reason: 'pending' }),
+      listBots: () => ok(botsResult),
+      listBotTemplates: () => ok(templatesResult),
+      getBotOverview: (botId: string) =>
+        config.omitBotOverview
+          ? Promise.resolve({ ok: false as const, status: 404, code: 'NOT_FOUND' as const, message: 'overview omitted', retryable: false, error: { code: 'NOT_FOUND' as const, httpStatus: 404, message: 'overview omitted', retryable: false } })
+          : ok(botOverviewDto(botId)),
+      getBotRole: (botId: string) => ok(botRoleDto(botId)),
+      getBotAccess: (botId: string) => ok(botAccessDto(botId)),
+      getBotAccessAudit: (botId: string) => ok(botAccessAuditDto(botId)),
+      getBotModel: (botId: string) => ok(botModelDto(botId)),
+      getBotUsage: (botId: string) => ok(botUsageDto(botId)),
+      getBotKnowledge: (botId: string) => ok(botKnowledgeDto(botId)),
+      getBotKnowledgeAudit: (botId: string) => ok(botKnowledgeAuditDto(botId)),
+      getConversation: () => ok(conversationDto),
+      getMessageEvidence: () => ok(evidenceDto),
+      getRun: () => ok(runDto),
+      getOperation: () => Promise.resolve({ ok: false as const, status: 404, code: 'NOT_FOUND' as const, message: 'not found', retryable: false, error: { code: 'NOT_FOUND' as const, httpStatus: 404, message: 'not found', retryable: false } }),
+      getArtifactPlan: () => Promise.resolve({ ok: false as const, status: 404, code: 'NOT_FOUND' as const, message: 'not found', retryable: false, error: { code: 'NOT_FOUND' as const, httpStatus: 404, message: 'not found', retryable: false } }),
+      getPlan: () => Promise.resolve({ ok: false as const, status: 404, code: 'NOT_FOUND' as const, message: 'not found', retryable: false, error: { code: 'NOT_FOUND' as const, httpStatus: 404, message: 'not found', retryable: false } }),
+      getAttachmentSelection: () => ok({ available: false as const, attachmentId: 'att-1', fileRevision: '1', sheet: '客户清单', range: { kind: 'rows' as const, from: 2, to: 7 }, reason: 'harness_only' }),
+      createConversation: () => ok({ receipt: { receiptId: 'r-c', operationId: 'op-c', revision: 'rev-1', recordedAt: isoAt(0) }, conversationId: convId, messageId: userMsgId, runId, actualExecutionChannel: config.executionChannel, actualModelVersion: isOfflineStub ? 'offline-stub-v1' : 'gemini-4-neon' }),
+      createTurn: () => ok({ receipt: { receiptId: 'r-t', operationId: 'op-t', revision: 'rev-3', recordedAt: isoAt(0) }, conversationId: convId, messageId: 'msg-user-2', runId, actualExecutionChannel: config.executionChannel, actualModelVersion: isOfflineStub ? 'offline-stub-v1' : 'gemini-4-neon' }),
+      stopRun: () => ok({ receipt: { receiptId: 'r-s', operationId: 'op-s', revision: 'rev-3', recordedAt: isoAt(0) }, runId, state: 'stopped' as const, stopReceiptId: 'stop-1', alreadyTerminal: false }),
+      stageContext: () => ok({ receipt: { receiptId: 'r-ctx', operationId: 'op-ctx', revision: 'rev-1', recordedAt: isoAt(0) }, contextRevision: 'ctx-1', conversationId: convId, messageIds: [], selections: [], knowledgeRefs: [], noTransfer: false }),
+      createBookmark: () => ok({ receipt: { receiptId: 'r-b', operationId: 'op-b', revision: 'rev-1', recordedAt: isoAt(0) }, bookmarkId: 'bmk-1', source: conversationDto.messages[1]!.ref, visibility: 'private_personal' as const }),
+      createArtifact: () => Promise.resolve({ ok: false as const, status: 400, code: 'BAD_REQUEST' as const, message: 'harness', retryable: false, error: { code: 'BAD_REQUEST' as const, httpStatus: 400, message: 'harness', retryable: false } }),
+      createPlanTasks: () => Promise.resolve({ ok: false as const, status: 400, code: 'BAD_REQUEST' as const, message: 'harness', retryable: false, error: { code: 'BAD_REQUEST' as const, httpStatus: 400, message: 'harness', retryable: false } }),
+      createBot: () => Promise.resolve({ ok: false as const, status: 400, code: 'BAD_REQUEST' as const, message: 'harness', retryable: false, error: { code: 'BAD_REQUEST' as const, httpStatus: 400, message: 'harness', retryable: false } }),
+      createBotPreview: () => Promise.resolve({ ok: false as const, status: 400, code: 'BAD_REQUEST' as const, message: 'harness', retryable: false, error: { code: 'BAD_REQUEST' as const, httpStatus: 400, message: 'harness', retryable: false } }),
+      pauseBot: () => Promise.resolve({ ok: false as const, status: 400, code: 'BAD_REQUEST' as const, message: 'harness', retryable: false, error: { code: 'BAD_REQUEST' as const, httpStatus: 400, message: 'harness', retryable: false } }),
+      resumeBot: () => Promise.resolve({ ok: false as const, status: 400, code: 'BAD_REQUEST' as const, message: 'harness', retryable: false, error: { code: 'BAD_REQUEST' as const, httpStatus: 400, message: 'harness', retryable: false } }),
+      copyBot: () => Promise.resolve({ ok: false as const, status: 400, code: 'BAD_REQUEST' as const, message: 'harness', retryable: false, error: { code: 'BAD_REQUEST' as const, httpStatus: 400, message: 'harness', retryable: false } }),
+      patchBotRole: () => Promise.resolve({ ok: false as const, status: 400, code: 'BAD_REQUEST' as const, message: 'harness', retryable: false, error: { code: 'BAD_REQUEST' as const, httpStatus: 400, message: 'harness', retryable: false } }),
+      createBotTrial: () => Promise.resolve({ ok: false as const, status: 400, code: 'BAD_REQUEST' as const, message: 'harness', retryable: false, error: { code: 'BAD_REQUEST' as const, httpStatus: 400, message: 'harness', retryable: false } }),
+      patchBotAccess: () => Promise.resolve({ ok: false as const, status: 400, code: 'BAD_REQUEST' as const, message: 'harness', retryable: false, error: { code: 'BAD_REQUEST' as const, httpStatus: 400, message: 'harness', retryable: false } }),
+      patchBotModel: () => Promise.resolve({ ok: false as const, status: 400, code: 'BAD_REQUEST' as const, message: 'harness', retryable: false, error: { code: 'BAD_REQUEST' as const, httpStatus: 400, message: 'harness', retryable: false } }),
+      createBotPreference: () => Promise.resolve({ ok: false as const, status: 400, code: 'BAD_REQUEST' as const, message: 'harness', retryable: false, error: { code: 'BAD_REQUEST' as const, httpStatus: 400, message: 'harness', retryable: false } }),
+      confirmBotPreference: () => Promise.resolve({ ok: false as const, status: 400, code: 'BAD_REQUEST' as const, message: 'harness', retryable: false, error: { code: 'BAD_REQUEST' as const, httpStatus: 400, message: 'harness', retryable: false } }),
+      revokeBotPreference: () => Promise.resolve({ ok: false as const, status: 400, code: 'BAD_REQUEST' as const, message: 'harness', retryable: false, error: { code: 'BAD_REQUEST' as const, httpStatus: 400, message: 'harness', retryable: false } }),
+      patchBotKnowledge: () => Promise.resolve({ ok: false as const, status: 400, code: 'BAD_REQUEST' as const, message: 'harness', retryable: false, error: { code: 'BAD_REQUEST' as const, httpStatus: 400, message: 'harness', retryable: false } }),
+    },
+  };
+
+  return {
+    adapter: adapterStub as unknown as HttpCockpitAdapter,
+    state,
+  };
+}
+
+const mountEl = document.getElementById('root');
+if (!mountEl) throw new Error('Missing #root container');
+const root = createRoot(mountEl);
+let renderSeq = 0;
+
+window.__wb30MacHarness = {
+  render(config) {
+    localStorage.clear();
+    localStorage.setItem('orbit-theme', config.theme === 'dark' ? 'dark' : 'light');
+    const { adapter, state } = createHarnessData(config);
+    renderSeq += 1;
+    root.render(
+      <UnifiedWorkbench
+        key={renderSeq}
+        adapter={adapter}
+        state={state}
+        profile={{ displayName: 'Zane', projectName: 'OpcOrbit' }}
+        chromeVariant={config.chromeVariant}
+        disableUrlSync
+      />,
+    );
+  },
+};

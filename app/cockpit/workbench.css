@@ -2766,6 +2766,15 @@
   align-self: center;
   padding: 2px clamp(5px, 2vw, 24px) 0;
 }
+.wb30-workbench[data-chrome='desktop'] .wb30-composer { padding-bottom: 10px; }
+.wb30-byos-popover {
+  --wb30-byos-popover-bg: #ffffff; --wb30-byos-popover-title: #1e2230; --wb30-byos-popover-fg: #2d3446;
+  --wb30-byos-popover-border: #cfd6e6; --wb30-byos-popover-accent: #2d4299;
+}
+.wb30-byos-popover[data-theme='dark'] {
+  --wb30-byos-popover-bg: #1e222d; --wb30-byos-popover-title: #f3f5fb; --wb30-byos-popover-fg: #dce2f2;
+  --wb30-byos-popover-border: #3d4559; --wb30-byos-popover-accent: #c4d1ff;
+}
 .wb30-workbench .wb30-notice {
   flex: 0 0 auto;
   position: relative;

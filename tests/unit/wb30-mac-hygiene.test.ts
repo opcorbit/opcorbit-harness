@@ -1,0 +1,397 @@
+/**
+ * Copyright 2026 OpcOrbit Contributors
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Immutable PR-2b-1a unit guards (`E-T1-01` single-module SSR, `E-T1-02` WCAG AA & audit fallback).
+ * Strictly ZERO runtime import of `UnifiedWorkbench.tsx` or `@opcorbit/plane1-*`
+ * so root Vitest and CI execute deterministically without Plane 1/desktop aliases.
+ */
+
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { describe, expect, it } from 'vitest';
+import { INTERNAL_SELF_USE_NOTICE } from '../../contracts/identity';
+import { inspectUiCopy } from '../../contracts/ui-copy-guard';
+import { WorkComposer } from '../../features/assignment/wb30/chat/WorkComposer';
+import { createChatSubmissionGate } from '../../features/assignment/wb30/chat/submission';
+import type { ChatDestination } from '../../features/assignment/wb30/chat/types';
+import { BotProfile } from '../../features/administration/wb30/profile/BotProfile';
+import { Overview } from '../../features/administration/wb30/profile/Overview';
+import type { BotProfileProps, ProfileBot, ProfileOverview } from '../../features/administration/wb30/profile/types';
+import { WorkbenchNav } from '../../features/shell/wb30/WorkbenchNav';
+
+const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(TEST_DIR, '../..');
+
+function visibleText(html: string): string {
+  return html
+    .replace(/<style[^>]*>[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function hexToRgb(hex: string): readonly [number, number, number] {
+  const clean = hex.trim().replace(/^#/, '');
+  const full =
+    clean.length === 3
+      ? clean
+          .split('')
+          .map((ch) => ch + ch)
+          .join('')
+      : clean;
+  if (!/^[0-9a-fA-F]{6}$/.test(full)) {
+    throw new Error(`Invalid hex color: ${hex}`);
+  }
+  return [
+    Number.parseInt(full.slice(0, 2), 16),
+    Number.parseInt(full.slice(2, 4), 16),
+    Number.parseInt(full.slice(4, 6), 16),
+  ];
+}
+
+function relativeLuminance(hex: string): number {
+  const [r, g, b] = hexToRgb(hex).map((v) => {
+    const s = v / 255;
+    return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+  });
+  return 0.2126 * r! + 0.7152 * g! + 0.0722 * b!;
+}
+
+function contrastRatio(fgHex: string, bgHex: string): number {
+  const l1 = relativeLuminance(fgHex);
+  const l2 = relativeLuminance(bgHex);
+  const lighter = Math.max(l1, l2);
+  const darker = Math.min(l1, l2);
+  return (lighter + 0.05) / (darker + 0.05);
+}
+
+function extractRuleTokens(css: string, selectorRegex: RegExp): Record<string, string> {
+  const match = selectorRegex.exec(css);
+  if (!match?.[1]) {
+    throw new Error(`Missing CSS rule block for ${selectorRegex}`);
+  }
+  const tokens: Record<string, string> = {};
+  const propRe = /(--wb30-[a-z0-9-]+)\s*:\s*(#[0-9a-fA-F]{3,6})\s*;/g;
+  let propMatch: RegExpExecArray | null;
+  while ((propMatch = propRe.exec(match[1])) !== null) {
+    if (propMatch[1] && propMatch[2]) {
+      tokens[propMatch[1]] = propMatch[2];
+    }
+  }
+  return tokens;
+}
+
+const sampleDestination: ChatDestination = {
+  botId: 'bot_researcher',
+  draftId: 'draft-1',
+  space: { kind: 'project', projectId: 'wb30-opcorbit', label: 'OpcOrbit' },
+  modelId: 'gemini-4-neon',
+};
+
+const sampleProfileBot: ProfileBot = {
+  botId: 'bot_researcher',
+  name: '研究员',
+  description: '核查资料、整理依据与方案对比',
+  status: 'enabled',
+  icon: 'researcher',
+  tone: 'blue',
+};
+
+const sampleOverviewWithLocations: ProfileOverview = {
+  conversations: [],
+  suggestions: [],
+  locations: [{ scope: { kind: 'project', projectId: 'wb30-opcorbit' }, label: 'OpcOrbit', description: '已授权项目空间' }],
+  work: [],
+};
+
+const sampleOverviewEmptyLocations: ProfileOverview = {
+  conversations: [],
+  suggestions: [],
+  locations: [],
+  work: [],
+};
+
+function makeProfileHost(
+  overview: ProfileOverview,
+  overrides: Partial<BotProfileProps & { readonly desktopCopyMode?: boolean }> = {},
+): BotProfileProps & { readonly desktopCopyMode?: boolean } {
+  return {
+    contextId: 'ctx-1',
+    mode: 'connected',
+    bot: { status: 'ready', value: sampleProfileBot },
+    tab: 'overview',
+    overview: { status: 'ready', value: overview },
+    onTabChange: () => {},
+    ...overrides,
+  };
+}
+
+describe('E-T1-01 (unit): single-component SSR desktop copy hygiene & Web zero regression', () => {
+  it('keeps this root unit test strictly free of UnifiedWorkbench / @opcorbit/plane1-* runtime imports', () => {
+    const selfSource = fs.readFileSync(fileURLToPath(import.meta.url), 'utf8');
+    expect(selfSource).not.toMatch(/from\s+['"][^'"]*UnifiedWorkbench/);
+    expect(selfSource).not.toMatch(/from\s+['"]@opcorbit\/plane1-/);
+  });
+
+  it('WorkComposer suppresses partial-access & non-simulated channel noise in desktop mode while staying honest on offline-stub', () => {
+    const gate = createChatSubmissionGate(() => 'req-1');
+    const baseProps = {
+      access: { canWrite: true },
+      bot: { id: 'bot_researcher', label: '研究员', glyph: 'book' as const, tone: 'blue' as const },
+      destination: sampleDestination,
+      draft: { text: '', revision: '0', attachments: [], quotes: [] },
+      gate,
+      modelLabel: 'gemini-4-neon',
+      onDraftTextChange: () => {},
+      onSubmit: async () => ({
+        status: 'rejected' as const,
+        operationId: 'op-1',
+        message: 'unused',
+      }),
+    };
+
+    const desktopByosHtml = renderToStaticMarkup(
+      createElement(WorkComposer, {
+        ...baseProps,
+        executionChannel: { configuredModelId: 'gemini-4-neon', actualChannel: 'byos_internal_self_use' },
+        suppressPartialNotices: true,
+      }),
+    );
+    const desktopByosText = visibleText(desktopByosHtml);
+    expect(inspectUiCopy(desktopByosText, 'main_card')).toEqual({
+      ok: true,
+      surface: 'main_card',
+      violations: [],
+    });
+    expect(desktopByosText).not.toContain('部分接入');
+    expect(desktopByosText).not.toContain('离线模拟');
+    expect(desktopByosHtml).not.toContain('data-testid="composer-execution-channel"');
+    expect(desktopByosHtml).toContain('data-actual-channel="byos_internal_self_use"');
+
+    const desktopOfflineHtml = renderToStaticMarkup(
+      createElement(WorkComposer, {
+        ...baseProps,
+        executionChannel: {
+          configuredModelId: 'gemini-4-neon',
+          actualChannel: 'offline-stub',
+          actualModelVersion: 'offline-stub-v1',
+        },
+        suppressPartialNotices: true,
+      }),
+    );
+    const desktopOfflineText = visibleText(desktopOfflineHtml);
+    expect(inspectUiCopy(desktopOfflineText, 'main_card').ok).toBe(true);
+    expect(desktopOfflineText).not.toContain('部分接入');
+    expect(desktopOfflineHtml).toContain('data-testid="composer-execution-channel"');
+    expect(desktopOfflineText).toContain('离线模拟');
+
+    const desktopNoSubmitText = visibleText(
+      renderToStaticMarkup(
+        createElement(WorkComposer, {
+          ...baseProps,
+          onSubmit: undefined,
+          suppressPartialNotices: true,
+        }),
+      ),
+    );
+    expect(desktopNoSubmitText).toContain('当前通道暂未开通消息发送。');
+    expect(desktopNoSubmitText).not.toContain('部分接入');
+
+    // Web default regression check: preserves original notice unchanged
+    const webDefaultText = visibleText(
+      renderToStaticMarkup(
+        createElement(WorkComposer, {
+          ...baseProps,
+          executionChannel: { configuredModelId: 'gemini-4-neon', actualChannel: 'offline-stub' },
+        }),
+      ),
+    );
+    expect(webDefaultText).toContain('部分接入 · 当前通道不支持传输附件。');
+  });
+
+  it('Overview & BotProfile switch to 适用项目 without 部分接入 in desktopCopyMode while preserving 可用位置 in Web default', () => {
+    const desktopWithLocText = visibleText(
+      renderToStaticMarkup(
+        createElement(Overview, {
+          bot: sampleProfileBot,
+          data: sampleOverviewWithLocations,
+          host: makeProfileHost(sampleOverviewWithLocations, {
+            desktopCopyMode: true,
+            onOpenLocation: () => {},
+          }),
+          go: () => {},
+          leave: (next) => next(),
+        }),
+      ),
+    );
+    expect(inspectUiCopy(desktopWithLocText, 'main_card')).toEqual({
+      ok: true,
+      surface: 'main_card',
+      violations: [],
+    });
+    expect(desktopWithLocText).toContain('适用项目');
+    expect(desktopWithLocText).not.toContain('可用位置');
+    expect(desktopWithLocText).not.toContain('部分接入');
+
+    const desktopEmptyLocText = visibleText(
+      renderToStaticMarkup(
+        createElement(Overview, {
+          bot: sampleProfileBot,
+          data: sampleOverviewEmptyLocations,
+          host: makeProfileHost(sampleOverviewEmptyLocations, { desktopCopyMode: true }),
+          go: () => {},
+          leave: (next) => next(),
+        }),
+      ),
+    );
+    expect(inspectUiCopy(desktopEmptyLocText, 'main_card').ok).toBe(true);
+    expect(desktopEmptyLocText).toContain('暂无适用项目');
+    expect(desktopEmptyLocText).toContain('未单独指定（随工作区默认）');
+    expect(desktopEmptyLocText).not.toContain('可用位置');
+    expect(desktopEmptyLocText).not.toContain('部分接入');
+
+    const desktopProfileText = visibleText(
+      renderToStaticMarkup(
+        createElement(
+          BotProfile,
+          makeProfileHost(sampleOverviewWithLocations, {
+            desktopCopyMode: true,
+            limitations: { overview: '仅展示当前已授权项目摘要。' },
+          }),
+        ),
+      ),
+    );
+    expect(inspectUiCopy(desktopProfileText, 'main_card').ok).toBe(true);
+    expect(desktopProfileText).toContain('仅展示当前已授权项目摘要。');
+    expect(desktopProfileText).not.toContain('部分接入');
+
+    // Web default negative control protecting features/administration/wb30/profile/tests/run.cjs:403,422-440
+    const webOverviewText = visibleText(
+      renderToStaticMarkup(
+        createElement(Overview, {
+          bot: sampleProfileBot,
+          data: sampleOverviewEmptyLocations,
+          host: makeProfileHost(sampleOverviewEmptyLocations),
+          go: () => {},
+          leave: (next) => next(),
+        }),
+      ),
+    );
+    expect(webOverviewText).toContain('可用位置');
+    expect(webOverviewText).toContain('暂无可用位置');
+    expect(webOverviewText).toContain('部分接入 · 待宿主提供');
+
+    const webProfileText = visibleText(
+      renderToStaticMarkup(
+        createElement(
+          BotProfile,
+          makeProfileHost(sampleOverviewWithLocations, {
+            limitations: { overview: '概览仍待接通。' },
+          }),
+        ),
+      ),
+    );
+    expect(webProfileText).toContain('部分接入 · 概览仍待接通。');
+  });
+
+  it('WorkbenchNav renders SSR-safe bottom-left BYOS capsule and respects suppressPartialNotices', () => {
+    const desktopNavHtml = renderToStaticMarkup(
+      createElement(WorkbenchNav, {
+        activeSection: 'apps',
+        collapsed: false,
+        theme: 'light',
+        suppressPartialNotices: true,
+        byosNoticeCapsule: {
+          label: '内部自用模式',
+          fullNotice: INTERNAL_SELF_USE_NOTICE,
+          testId: 'byos-status-capsule',
+        },
+        onNavigate: () => {},
+        onCollapsedChange: () => {},
+      }),
+    );
+    const desktopNavText = visibleText(desktopNavHtml);
+    expect(inspectUiCopy(desktopNavText, 'navigation')).toEqual({
+      ok: true,
+      surface: 'navigation',
+      violations: [],
+    });
+    expect(desktopNavText).toContain('固定功能暂不可用');
+    expect(desktopNavText).not.toContain('部分接入');
+    expect(desktopNavHtml).toContain('data-testid="byos-status-capsule"');
+    expect(desktopNavHtml).toContain('aria-label="内部自用模式"');
+    expect(desktopNavHtml).toContain('aria-expanded="false"');
+    expect(desktopNavHtml).toContain('aria-haspopup="dialog"');
+    expect(desktopNavHtml).not.toContain('title="内部自用模式');
+
+    // Web default preserves original partial-access status prefix and omits capsule
+    const webNavHtml = renderToStaticMarkup(
+      createElement(WorkbenchNav, {
+        activeSection: 'apps',
+        collapsed: false,
+        theme: 'light',
+        onNavigate: () => {},
+        onCollapsedChange: () => {},
+      }),
+    );
+    expect(visibleText(webNavHtml)).toContain('部分接入 · 固定功能暂不可用');
+    expect(webNavHtml).not.toContain('data-testid="byos-status-capsule"');
+  });
+});
+
+describe('E-T1-02 (unit): WCAG AA >= 4.5:1 BYOS capsule/popover contrast & UnifiedWorkbench audit fallback', () => {
+  it('guarantees WCAG AA >= 4.5:1 contrast across light and dark tokens in WorkbenchNav.module.css and workbench.css', () => {
+    const navCss = fs.readFileSync(
+      path.join(REPO_ROOT, 'features/shell/wb30/WorkbenchNav.module.css'),
+      'utf8',
+    );
+    const wbCss = fs.readFileSync(path.join(REPO_ROOT, 'app/cockpit/workbench.css'), 'utf8');
+
+    const lightCapsule = extractRuleTokens(navCss, /\.shell\s+\.byosCapsule\s*\{([^}]+)\}/);
+    const darkCapsule = extractRuleTokens(navCss, /\.shell\[data-theme='dark'\]\s+\.byosCapsule\s*\{([^}]+)\}/);
+    const lightPopover = extractRuleTokens(navCss, /\.byosPopover\s*\{([^}]+)\}/);
+    const darkPopover = extractRuleTokens(navCss, /\.byosPopover\[data-theme='dark'\]\s*\{([^}]+)\}/);
+    const wbLightPopover = extractRuleTokens(wbCss, /\.wb30-byos-popover\s*\{([^}]+)\}/);
+    const wbDarkPopover = extractRuleTokens(wbCss, /\.wb30-byos-popover\[data-theme='dark'\]\s*\{([^}]+)\}/);
+
+    expect(contrastRatio(lightCapsule['--wb30-byos-capsule-fg']!, lightCapsule['--wb30-byos-capsule-bg']!)).toBeGreaterThanOrEqual(4.5);
+    expect(contrastRatio(lightCapsule['--wb30-byos-capsule-hover-fg']!, lightCapsule['--wb30-byos-capsule-hover-bg']!)).toBeGreaterThanOrEqual(4.5);
+    expect(contrastRatio(darkCapsule['--wb30-byos-capsule-fg']!, darkCapsule['--wb30-byos-capsule-bg']!)).toBeGreaterThanOrEqual(4.5);
+    expect(contrastRatio(darkCapsule['--wb30-byos-capsule-hover-fg']!, darkCapsule['--wb30-byos-capsule-hover-bg']!)).toBeGreaterThanOrEqual(4.5);
+
+    for (const tokens of [lightPopover, darkPopover, wbLightPopover, wbDarkPopover]) {
+      const bg = tokens['--wb30-byos-popover-bg']!;
+      expect(contrastRatio(tokens['--wb30-byos-popover-title']!, bg)).toBeGreaterThanOrEqual(4.5);
+      expect(contrastRatio(tokens['--wb30-byos-popover-fg']!, bg)).toBeGreaterThanOrEqual(4.5);
+      expect(contrastRatio(tokens['--wb30-byos-popover-accent']!, bg)).toBeGreaterThanOrEqual(4.5);
+    }
+  });
+
+  it('guards UnifiedWorkbench.tsx audit fallback (?? IP01_INTERNAL_NOTICE), desktop props, and dynamic offline-stub gate', () => {
+    const wbSource = fs.readFileSync(path.join(REPO_ROOT, 'app/cockpit/UnifiedWorkbench.tsx'), 'utf8');
+
+    // Audit fallback when capsule popover is closed MUST NOT read undefined
+    expect(wbSource).not.toMatch(
+      /querySelector\('\[data-testid="byos-boundary-notice-text"\]'\)\?\.textContent\s*\?\?\s*undefined/,
+    );
+    expect(wbSource).toMatch(
+      /querySelector\('\[data-testid="byos-boundary-notice-text"\]'\)\?\.textContent\s*\?\?\s*IP01_INTERNAL_NOTICE/,
+    );
+
+    // Desktop chrome gates bottom full-width notice, wires capsule & desktop copy modes
+    expect(wbSource).toMatch(/\{!isDesktop\s*&&\s*<p className="wb30-notice" data-testid="byos-boundary-notice-text">\{IP01_INTERNAL_NOTICE\}<\/p>\}/);
+    expect(wbSource).toMatch(/byosNoticeCapsule=\{isDesktop\s*\?/);
+    expect(wbSource).toMatch(/suppressPartialNotices=\{isDesktop\}/);
+    expect(wbSource).toMatch(/desktopCopyMode=\{isDesktop\}/);
+    expect(wbSource).toMatch(/if\s*\(\(!isDesktop\s*\|\|\s*dtoIsOfflineStub\)\s*&&\s*dto\.connectionId\s*!==\s*'conn-offline-stub'\)/);
+    // R1 guards: B11 never borrows chat/workspace channel when executionChannel is null,
+    // desktop drafting discloses local synthetic generation, and fallback overview never invents defaultModel
+    expect(wbSource).toMatch(/dto\.connectionId === 'conn-offline-stub' \|\| dto\.executionChannel == null \? 'offline-stub' : dto\.executionChannel/);
+    expect(wbSource).toContain('本地合成配置草稿（不消耗模型额度）');
+    expect(wbSource).not.toMatch(/defaultModel:\s*state\.engineSelection\.model/);
+  });
+});
