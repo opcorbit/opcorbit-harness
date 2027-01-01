@@ -1,6 +1,7 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
+import { lstatSync, unlinkSync } from 'node:fs';
 import http from 'node:http';
-import type { AddressInfo } from 'node:net';
+import { connect, type AddressInfo } from 'node:net';
 import { monitorEventLoopDelay } from 'node:perf_hooks';
 import {
   isMainThread,
@@ -43,6 +44,48 @@ export const CONTROL_VERIFIED_TENANT_HEADER = 'x-opcorbit-verified-tenant-id' as
 export const CONTROL_VERIFIED_ACTOR_HEADER = 'x-opcorbit-verified-actor-id' as const;
 export const CONTROL_VERIFIED_ROLE_HEADER = 'x-opcorbit-verified-role' as const;
 const MAX_BODY_BYTES = 64 * 1024;
+const UNIX_SOCKET_PROBE_TIMEOUT_MS = 100;
+
+async function reclaimStaleUnixSocket(socketPath: string): Promise<void> {
+  const original = lstatSync(socketPath, { bigint: true, throwIfNoEntry: false });
+  if (!original?.isSocket()) return;
+
+  const stale = await new Promise<boolean>((resolve) => {
+    const probe = connect({ path: socketPath });
+    const finish = (canReclaim: boolean) => {
+      probe.destroy();
+      resolve(canReclaim);
+    };
+    probe.once('connect', () => finish(false));
+    probe.once('error', (err: NodeJS.ErrnoException) => {
+      finish(err.code === 'ECONNREFUSED' || err.code === 'ENOENT');
+    });
+    probe.setTimeout(UNIX_SOCKET_PROBE_TIMEOUT_MS, () => finish(false));
+  });
+
+  if (stale) {
+    // Recheck the directory entry in case another process replaced it during the probe.
+    const current = lstatSync(socketPath, { bigint: true, throwIfNoEntry: false });
+    if (!current) return;
+    if (
+      current.isSocket() &&
+      current.dev === original.dev &&
+      current.ino === original.ino &&
+      current.ctimeNs === original.ctimeNs
+    ) {
+      try {
+        unlinkSync(socketPath);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+      }
+      return;
+    }
+  }
+
+  throw Object.assign(new Error(`listen EADDRINUSE: Unix socket ${socketPath}`), {
+    code: 'EADDRINUSE',
+  });
+}
 
 function verifyControlAuthToken(
   req: http.IncomingMessage,
@@ -765,16 +808,19 @@ export async function startControlWorkerRuntime(
   const listenOptions = config.socketPath
     ? { path: config.socketPath }
     : { host: config.bindHost ?? '127.0.0.1', port: config.bindPort ?? 0 };
-  await new Promise<void>((resolve, reject) => {
-    server.once('error', reject);
-    server.listen(listenOptions, () => {
-      server.off('error', reject);
-      resolve();
+  try {
+    if (config.socketPath) await reclaimStaleUnixSocket(config.socketPath);
+    await new Promise<void>((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(listenOptions, () => {
+        server.off('error', reject);
+        resolve();
+      });
     });
-  }).catch(async (err: unknown) => {
+  } catch (err) {
     await controlPool?.end();
     throw err;
-  });
+  }
   if (config.socketPath) {
     socketPath = config.socketPath;
     endpointUrl = `unix://${socketPath}${CONTROL_REVOKE_PATH}`;

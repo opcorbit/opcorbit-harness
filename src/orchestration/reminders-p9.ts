@@ -171,6 +171,8 @@ export interface TriggerDueReminderInput {
   tenantId: string;
   expectedEventVersion: number;
   recipientAuthorized: boolean;
+  enforceDueWindow?: boolean;
+  occurrenceKey?: string;
   pushChannelRequested?: boolean;
   pushPermission?: PushPermissionState;
   quietHoursBypassRequested?: boolean;
@@ -459,6 +461,7 @@ function scoreAndRankOptions(
 
 export class RemindersP9Service {
   private readonly reminders = new Map<string, ManagedReminderRecord>();
+  private readonly emittedPeriodicOccurrences = new Map<string, Set<string>>();
   private readonly waitingQuestions = new Map<
     string,
     ManagedWaitingBranchQuestion
@@ -630,6 +633,7 @@ export class RemindersP9Service {
   /**
    * US-081 + US-159: Trigger due reminder execution & dispatch.
    * - Re-verifies recipient authorization and eventVersion.
+   * - Schedulers can opt into the due window and supply a stable key for each periodic occurrence.
    * - If already handled/closed or disabled -> emits 0 new reminders (`emittedCountDelta: 0`).
    * - If push denied or quiet-hours bypass unapproved -> records explicit failure with ZERO silent fallback,
    *   never falsely marks push delivered, and keeps internal inbox delivery explicit & recoverable.
@@ -691,8 +695,13 @@ export class RemindersP9Service {
       };
     }
 
-    const alreadyTriggered = reminder.milestones.dueTriggeredAt !== null;
-    if (alreadyTriggered || Date.parse(now) < Date.parse(reminder.dueAt)) {
+    const occurrenceKey = reminder.scheduleKind === 'periodic_review' ? input.occurrenceKey : undefined;
+    const emittedOccurrences = this.emittedPeriodicOccurrences.get(reminder.reminderId);
+    const alreadyTriggered = reminder.scheduleKind === 'one_shot'
+      ? reminder.milestones.dueTriggeredAt !== null
+      : occurrenceKey !== undefined && emittedOccurrences?.has(occurrenceKey);
+    const beforeDue = input.enforceDueWindow === true && Date.parse(now) < Date.parse(reminder.dueAt);
+    if (alreadyTriggered || beforeDue) {
       return {
         reminder: structuredClone(reminder),
         emitted: false,
@@ -719,7 +728,7 @@ export class RemindersP9Service {
     reminder.quietHoursBypassRequested = quietRequested;
     reminder.quietHoursBypassApproved = quietApproved;
 
-    reminder.milestones.dueTriggeredAt = now;
+    reminder.milestones.dueTriggeredAt ??= now;
     reminder.milestones.outputGeneratedAt = now;
 
     // Internal inbox always receives the dispatched output first (explicit, never silent fallback)
@@ -801,6 +810,11 @@ export class RemindersP9Service {
       });
     }
 
+    if (occurrenceKey !== undefined) {
+      const occurrences = emittedOccurrences ?? new Set<string>();
+      occurrences.add(occurrenceKey);
+      this.emittedPeriodicOccurrences.set(reminder.reminderId, occurrences);
+    }
     reminder.emittedCount += 1;
     reminder.version += 1;
     reminder.updatedAt = now;
