@@ -2,6 +2,7 @@ import { validateChannelAuthorization } from '../auth-guard';
 import { ByosDriverError } from '../errors';
 import { NdjsonLineFramer } from '../ndjson-framer';
 import {
+  ActiveAbortHandlers,
   AsyncEventQueue,
   DefaultProcessGroupController,
   assertNoNulBytes,
@@ -9,6 +10,7 @@ import {
   probeBinaryVersion,
   scrubDriverEnvironment,
   spawnManagedSubprocess,
+  validatedAbortSignal,
 } from '../process-runner';
 import {
   DEFAULT_CLI_VERSION_SPECS,
@@ -513,10 +515,7 @@ export class AgyByosDriver implements ByosDriver {
   private readonly requireBucketLockFor3p: boolean;
   private readonly policyEpochProvider?: PolicyEpochProvider;
   private readonly tokenSignatureVerifier?: TokenSignatureVerifier;
-  private readonly activeAbortHandlers = new Map<
-    string,
-    (reason: string) => Promise<void>
-  >();
+  private readonly activeAbortHandlers = new ActiveAbortHandlers();
 
   constructor(options?: AgyDriverOptions) {
     this.binaryPath = options?.binaryPath ?? 'agy';
@@ -554,7 +553,7 @@ export class AgyByosDriver implements ByosDriver {
       args: ['--version'],
       timeoutMs: options?.timeoutMs ?? 5_000,
       sourceEnv: options?.sourceEnv,
-      abortSignal: options?.abortSignal,
+      abortSignal: validatedAbortSignal(options?.abortSignal, 'agy'),
     });
 
     const versionRaw = probe.available
@@ -623,8 +622,7 @@ export class AgyByosDriver implements ByosDriver {
     runId: string,
     reason = 'caller_requested_abort',
   ): Promise<AbortTurnResult> {
-    const handler = this.activeAbortHandlers.get(runId);
-    if (!handler) {
+    if (!await this.activeAbortHandlers.abort(runId, reason)) {
       return {
         driverId: 'agy',
         runId,
@@ -633,7 +631,6 @@ export class AgyByosDriver implements ByosDriver {
         abortedAt: new Date().toISOString(),
       };
     }
-    await handler(reason);
     return {
       driverId: 'agy',
       runId,
@@ -655,6 +652,7 @@ export class AgyByosDriver implements ByosDriver {
     request: ByosTurnRequest,
     resumeSessionId: string | undefined,
   ): AsyncGenerator<ByosStreamEvent> {
+    const abortSignal = validatedAbortSignal(request.abortSignal, 'agy');
     assertNoNulBytes(request.prompt, 'agy prompt', 'agy');
     const resolved = resolveAgyModelSelection(request.model, request.agy?.effort);
 
@@ -701,7 +699,7 @@ export class AgyByosDriver implements ByosDriver {
             driverId: 'agy',
             modelId: resolved.modelId,
             runId: request.runId,
-            signal: request.abortSignal,
+            signal: abortSignal,
           })
         : null;
 
@@ -711,14 +709,13 @@ export class AgyByosDriver implements ByosDriver {
     try {
       const iterable =
         protocol === 'acp'
-          ? this.runAcpProtocol(request, resolved, resumeSessionId)
-          : this.runStreamJsonProtocol(request, resolved, resumeSessionId);
+          ? this.runAcpProtocol(request, resolved, resumeSessionId, abortSignal)
+          : this.runStreamJsonProtocol(request, resolved, resumeSessionId, abortSignal);
 
       for await (const event of iterable) {
         yield event;
       }
     } finally {
-      this.activeAbortHandlers.delete(request.runId);
       if (releaseBucketLock) {
         await releaseBucketLock();
       }
@@ -729,6 +726,7 @@ export class AgyByosDriver implements ByosDriver {
     request: ByosTurnRequest,
     resolved: ResolvedAgyModelSelection,
     resumeSessionId: string | undefined,
+    abortSignal: AbortSignal | undefined,
   ): AsyncIterable<ByosStreamEvent> {
     const timeoutMs = request.timeoutMs ?? this.defaultTimeoutMs;
     const args = buildAgyStreamJsonArgs({
@@ -801,7 +799,7 @@ export class AgyByosDriver implements ByosDriver {
       env,
       sessionId: resumeSessionId,
       timeoutMs,
-      abortSignal: request.abortSignal,
+      abortSignal,
       sessionFence: request.sessionFence,
       processGroupController: controller,
       onFatalInterrupt: (err) => {
@@ -810,7 +808,7 @@ export class AgyByosDriver implements ByosDriver {
     });
     terminateFn = proc.terminate;
 
-    this.activeAbortHandlers.set(request.runId, async (reason: string) => {
+    const unregister = this.activeAbortHandlers.register(request.runId, async (reason: string) => {
       const err = new ByosDriverError(
         'ERR_PROCESS_ABORTED',
         `agy turn "${request.runId}" aborted (${reason})`,
@@ -1027,7 +1025,7 @@ export class AgyByosDriver implements ByosDriver {
 
     proc.child.once('error', (err) => {
       proc.cleanup();
-      this.activeAbortHandlers.delete(request.runId);
+      unregister();
       failOnce(
         new ByosDriverError(
           'ERR_PROCESS_SPAWN_FAILED',
@@ -1039,7 +1037,7 @@ export class AgyByosDriver implements ByosDriver {
 
     proc.child.once('close', (code) => {
       proc.cleanup();
-      this.activeAbortHandlers.delete(request.runId);
+      unregister();
       if (settled) return;
 
       try {
@@ -1126,6 +1124,7 @@ export class AgyByosDriver implements ByosDriver {
     request: ByosTurnRequest,
     resolved: ResolvedAgyModelSelection,
     resumeSessionId: string | undefined,
+    abortSignal: AbortSignal | undefined,
   ): AsyncIterable<ByosStreamEvent> {
     const timeoutMs = request.timeoutMs ?? this.defaultTimeoutMs;
     const args = buildAgyAcpArgs({
@@ -1198,7 +1197,7 @@ export class AgyByosDriver implements ByosDriver {
       env,
       sessionId: resumeSessionId,
       timeoutMs,
-      abortSignal: request.abortSignal,
+      abortSignal,
       sessionFence: request.sessionFence,
       processGroupController: controller,
       onBeforeTerminate: () => {
@@ -1217,7 +1216,7 @@ export class AgyByosDriver implements ByosDriver {
     childRef = proc;
     terminateFn = proc.terminate;
 
-    this.activeAbortHandlers.set(request.runId, async (reason: string) => {
+    const unregister = this.activeAbortHandlers.register(request.runId, async (reason: string) => {
       const err = new ByosDriverError(
         'ERR_PROCESS_ABORTED',
         `agy ACP turn "${request.runId}" aborted (${reason})`,
@@ -1542,7 +1541,7 @@ export class AgyByosDriver implements ByosDriver {
             : accumulatedText;
         settled = true;
         proc.cleanup();
-        this.activeAbortHandlers.delete(request.runId);
+        unregister();
         queue.push({
           type: 'turn_completed',
           driverId: 'agy',
@@ -1619,7 +1618,7 @@ export class AgyByosDriver implements ByosDriver {
 
     proc.child.once('error', (err) => {
       proc.cleanup();
-      this.activeAbortHandlers.delete(request.runId);
+      unregister();
       failOnce(
         new ByosDriverError(
           'ERR_PROCESS_SPAWN_FAILED',
@@ -1631,7 +1630,7 @@ export class AgyByosDriver implements ByosDriver {
 
     proc.child.once('close', (code) => {
       proc.cleanup();
-      this.activeAbortHandlers.delete(request.runId);
+      unregister();
       if (settled) return;
 
       try {

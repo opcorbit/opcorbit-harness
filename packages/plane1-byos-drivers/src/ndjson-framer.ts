@@ -11,7 +11,7 @@ export const DEFAULT_MAX_LINE_BYTES = 512 * 1024; // 512 KiB
 export class NdjsonLineFramer {
   private readonly driverId: ByosDriverId;
   private readonly maxLineBytes: number;
-  private decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+  private decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: false });
   private buffer = '';
   private bufferedBytes = 0;
   private lastCodeUnit = 0;
@@ -89,7 +89,7 @@ export class NdjsonLineFramer {
 
   private resetAfterError(): void {
     this.clearBuffer();
-    this.decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+    this.decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: false });
   }
 
   private throwLineLimit(): never {

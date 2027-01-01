@@ -1,6 +1,7 @@
 import { ByosDriverError, assertValidReasoningEffort, redactDriverDiagnostic } from '../errors';
 import { NdjsonLineFramer } from '../ndjson-framer';
 import {
+  ActiveAbortHandlers,
   AsyncEventQueue,
   DefaultProcessGroupController,
   assertNoNulBytes,
@@ -8,6 +9,7 @@ import {
   probeBinaryVersion,
   scrubDriverEnvironment,
   spawnManagedSubprocess,
+  validatedAbortSignal,
 } from '../process-runner';
 import {
   DEFAULT_CLI_VERSION_SPECS,
@@ -56,7 +58,7 @@ const THIRD_PARTY_VENDOR_PATTERN =
 
 const GROK_SESSION_ID_REGEX = /^[A-Za-z0-9][A-Za-z0-9._:-]{3,127}$/;
 
-const FORBIDDEN_EXTRA_FLAG_PREFIXES = [
+const FORBIDDEN_EXTRA_FLAGS = [
   '--model',
   '-m',
   '--bedrock',
@@ -81,20 +83,15 @@ const FORBIDDEN_EXTRA_FLAG_PREFIXES = [
 function isForbiddenExtraArg(rawArg: string): boolean {
   const arg = rawArg.trim();
   if (!arg) return false;
-  const lower = arg.toLowerCase();
-
-  for (const prefix of FORBIDDEN_EXTRA_FLAG_PREFIXES) {
-    if (lower === prefix || lower.startsWith(`${prefix}=`)) {
-      return true;
-    }
+  const lower = arg.split(/[=\s]/, 1)[0]!.toLowerCase().replaceAll('_', '-');
+  // Route, authentication and configuration overrides must not undo env scrubbing.
+  if (lower.startsWith('--')) {
+    const override = /-(?:key|api-?key|(?:auth|access|refresh)?token|password|passwd|secret|credentials?|auth|provider|backend|base-?url|api-?base|endpoint|url|host|proxy|config|env|headers?)(?:-|$)/;
+    return FORBIDDEN_EXTRA_FLAGS.some(flag => flag === lower) || override.test(lower);
   }
 
-  // Catch attached short flag forms like `-mclaude-opus-5-6`, `-y`, `-py`, `-mp`
-  if (/^-[A-Za-z0-9]*[mry]/i.test(arg) && !arg.startsWith('--')) {
-    return true;
-  }
-
-  return false;
+  // Include attached and clustered short forms such as -mMODEL, -py and -Hvalue.
+  return /^-[A-Za-z0-9]*[mryhkc]/i.test(arg);
 }
 
 export function validateGrokAllowlistConfiguration(
@@ -119,7 +116,7 @@ export function validateGrokAllowlistConfiguration(
           driverId: 'grok',
           httpStatus: 403,
           details: {
-            rejectedModel: model,
+            rejectedModel: redactDriverDiagnostic(model),
             xaiNativeCatalog: [...GROK_XAI_NATIVE_MODEL_CATALOG],
           },
         },
@@ -151,20 +148,21 @@ export function assertGrokModelAndArgsAllowed(params: {
   const activeSet = new Set(params.allowedModels);
   if (!effectiveModel || !activeSet.has(effectiveModel)) {
     const isThirdParty = THIRD_PARTY_VENDOR_PATTERN.test(effectiveModel);
+    const requestedModel = redactDriverDiagnostic(effectiveModel || '<empty>');
     const record: GrokModelRejectionRecord = {
       event: 'grok_model_rejected',
       code: 'ERR_GROK_MODEL_FORBIDDEN',
       rejectionKind: isThirdParty
         ? 'third_party_model_blocked'
         : 'model_not_in_whitelist',
-      requestedModel: effectiveModel || '<empty>',
+      requestedModel,
       allowedModels: [...params.allowedModels],
       runId: params.runId,
       sessionId: params.sessionId,
       timestamp: new Date().toISOString(),
-      reason: isThirdParty
-        ? `Third-party paid model "${effectiveModel}" is hard-blocked on grok CLI to prevent external billing`
-        : `Model "${effectiveModel || '<empty>'}" is not in Grok xAI whitelist [${params.allowedModels.join(', ')}]`,
+      reason: redactDriverDiagnostic(isThirdParty
+        ? `Third-party paid model "${requestedModel}" is hard-blocked on grok CLI to prevent external billing`
+        : `Model "${requestedModel}" is not in Grok xAI whitelist [${params.allowedModels.join(', ')}]`),
     };
     params.onRejected?.(record);
     throw new ByosDriverError('ERR_GROK_MODEL_FORBIDDEN', record.reason, {
@@ -179,18 +177,22 @@ export function assertGrokModelAndArgsAllowed(params: {
     for (const rawArg of params.extraArgs) {
       assertNoNulBytes(rawArg, 'grok extraArg', 'grok');
       if (isForbiddenExtraArg(rawArg)) {
-        const rejectedArg = redactDriverDiagnostic(rawArg);
+        // Never echo attached header values, URLs, config blobs or short-option payloads.
+        const flag = rawArg.trim().match(/^--[\w-]+|^-[a-z]/i)?.[0] ?? '';
+        const rejectedArg = redactDriverDiagnostic(/^--model=/i.test(rawArg)
+          ? rawArg
+          : flag === rawArg ? flag : `${flag}=[REDACTED]`);
         const record: GrokModelRejectionRecord = {
           event: 'grok_model_rejected',
           code: 'ERR_GROK_MODEL_FORBIDDEN',
           rejectionKind: 'extra_args_model_injection',
-          requestedModel: effectiveModel,
+          requestedModel: redactDriverDiagnostic(effectiveModel),
           rejectedArg,
           allowedModels: [...params.allowedModels],
           runId: params.runId,
           sessionId: params.sessionId,
           timestamp: new Date().toISOString(),
-          reason: `Forbidden extraArgs flag "${rejectedArg}" blocked before spawn (prevents --model/-m or channel override bypass)`,
+          reason: redactDriverDiagnostic(`Forbidden extraArgs flag "${rejectedArg}" blocked before spawn (prevents --model/-m or channel override bypass)`),
         };
         params.onRejected?.(record);
         throw new ByosDriverError('ERR_GROK_MODEL_FORBIDDEN', record.reason, {
@@ -333,11 +335,17 @@ function collectModelCandidates(root: Record<string, unknown>): readonly string[
   const candidates = new Set<string>();
   // Only follow protocol envelopes. Tool arguments and output are application data.
   for (const envelope of envelopes) {
-    const model = typeof envelope.model === 'string' ? envelope.model.trim() : '';
-    if (model) candidates.add(model);
-    for (const key of ['message', 'tool_call', 'event', 'delta', 'payload', 'data', 'content_block']) {
+    for (const field of ['model', 'modelId', 'model_id', 'reportedModel']) {
+      const model = envelope[field];
+      if (typeof model === 'string' && model.trim()) candidates.add(model.trim());
+    }
+    for (const key of ['message', 'tool_call', 'event', 'delta', 'payload', 'data', 'error', 'content', 'content_block']) {
       const child = envelope[key];
-      if (child && typeof child === 'object' && !Array.isArray(child)) {
+      if ((key === 'content' || key === 'content_block') && Array.isArray(child)) {
+        for (const block of child) {
+          if (block && typeof block === 'object' && !Array.isArray(block)) envelopes.push(block);
+        }
+      } else if (child && typeof child === 'object' && !Array.isArray(child)) {
         envelopes.push(child as Record<string, unknown>);
       }
     }
@@ -658,10 +666,7 @@ export class GrokByosDriver implements ByosDriver {
   private readonly onModelRejected?: (record: GrokModelRejectionRecord) => void;
   private readonly maxRejectionLogs: number;
   private readonly rejectionLogs: GrokModelRejectionRecord[] = [];
-  private readonly activeAbortHandlers = new Map<
-    string,
-    (reason: string) => Promise<void>
-  >();
+  private readonly activeAbortHandlers = new ActiveAbortHandlers();
 
   constructor(options?: GrokDriverOptions) {
     this.binaryPath = options?.binaryPath ?? 'grok';
@@ -699,7 +704,7 @@ export class GrokByosDriver implements ByosDriver {
       args: ['--version'],
       timeoutMs: options?.timeoutMs ?? 5_000,
       sourceEnv: options?.sourceEnv,
-      abortSignal: options?.abortSignal,
+      abortSignal: validatedAbortSignal(options?.abortSignal, 'grok'),
     });
 
     const versionRaw = probe.available
@@ -762,8 +767,7 @@ export class GrokByosDriver implements ByosDriver {
     runId: string,
     reason = 'caller_requested_abort',
   ): Promise<AbortTurnResult> {
-    const handler = this.activeAbortHandlers.get(runId);
-    if (!handler) {
+    if (!await this.activeAbortHandlers.abort(runId, reason)) {
       return {
         driverId: 'grok',
         runId,
@@ -772,7 +776,6 @@ export class GrokByosDriver implements ByosDriver {
         abortedAt: new Date().toISOString(),
       };
     }
-    await handler(reason);
     return {
       driverId: 'grok',
       runId,
@@ -790,15 +793,9 @@ export class GrokByosDriver implements ByosDriver {
     return this.executeTurnInternal(request, request.sessionId);
   }
 
-  private async *executeTurnInternal(
-    request: ByosTurnRequest,
-    resumeSessionId: string | undefined,
-  ): AsyncGenerator<ByosStreamEvent> {
-    assertNoNulBytes(request.prompt, 'grok prompt', 'grok');
-    assertSessionFenceActive('grok', request.sessionFence);
-
+  validateTurnOptions(request: ByosTurnRequest, resumeSessionId?: string) {
     // R1-03 Code-Level Hard Whitelist Check BEFORE spawn!
-    const { model, validatedExtraArgs } = assertGrokModelAndArgsAllowed({
+    return assertGrokModelAndArgsAllowed({
       requestedModel: request.model,
       allowedModels: this.allowedModels,
       extraArgs: request.grok?.extraArgs,
@@ -806,6 +803,16 @@ export class GrokByosDriver implements ByosDriver {
       sessionId: resumeSessionId,
       onRejected: (rec) => this.recordRejection(rec),
     });
+  }
+
+  private async *executeTurnInternal(
+    request: ByosTurnRequest,
+    resumeSessionId: string | undefined,
+  ): AsyncGenerator<ByosStreamEvent> {
+    assertNoNulBytes(request.prompt, 'grok prompt', 'grok');
+    assertSessionFenceActive('grok', request.sessionFence);
+
+    const { model, validatedExtraArgs } = this.validateTurnOptions(request, resumeSessionId);
 
     const cwd = request.cwd ?? process.cwd();
     const args = buildGrokExecArgs({
@@ -889,7 +896,7 @@ export class GrokByosDriver implements ByosDriver {
     });
     terminateFn = proc.terminate;
 
-    this.activeAbortHandlers.set(request.runId, async (reason: string) => {
+    const unregister = this.activeAbortHandlers.register(request.runId, async (reason: string) => {
       const err = new ByosDriverError(
         'ERR_PROCESS_ABORTED',
         `grok turn "${request.runId}" aborted (${reason})`,
@@ -907,12 +914,12 @@ export class GrokByosDriver implements ByosDriver {
           event: 'grok_model_rejected',
           code: 'ERR_GROK_MODEL_FORBIDDEN',
           rejectionKind: 'upstream_reported_forbidden_model',
-          requestedModel: trimmed,
+          requestedModel: redactDriverDiagnostic(trimmed),
           allowedModels: [...this.allowedModels],
           runId: request.runId,
           sessionId: activeSessionId ?? undefined,
           timestamp: new Date().toISOString(),
-          reason: `Upstream grok CLI reported unauthorized model "${trimmed}" outside whitelist [${this.allowedModels.join(', ')}]`,
+          reason: redactDriverDiagnostic(`Upstream grok CLI reported unauthorized model "${trimmed}" outside whitelist [${this.allowedModels.join(', ')}]`),
         };
         this.recordRejection(record);
         const err = new ByosDriverError('ERR_GROK_MODEL_FORBIDDEN', record.reason, {
@@ -1195,7 +1202,7 @@ export class GrokByosDriver implements ByosDriver {
 
     proc.child.once('error', (err) => {
       proc.cleanup();
-      this.activeAbortHandlers.delete(request.runId);
+      unregister();
       failOnce(
         new ByosDriverError(
           'ERR_PROCESS_SPAWN_FAILED',
@@ -1207,7 +1214,7 @@ export class GrokByosDriver implements ByosDriver {
 
     proc.child.once('close', (code) => {
       proc.cleanup();
-      this.activeAbortHandlers.delete(request.runId);
+      unregister();
       if (settled) return;
 
       try {
@@ -1285,7 +1292,7 @@ export class GrokByosDriver implements ByosDriver {
         yield event;
       }
     } finally {
-      this.activeAbortHandlers.delete(request.runId);
+      unregister();
     }
   }
 }

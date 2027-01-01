@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import {
   ByosDriverError,
   isByosDriverError,
+  redactDriverDiagnostic,
   type ByosDriverErrorCode,
 } from './errors';
 import type {
@@ -336,7 +337,7 @@ export class DriverCircuitBreaker {
       entry,
       params.failureKind,
       params.errorCode,
-      params.detail,
+      params.detail === undefined ? undefined : redactDriverDiagnostic(params.detail),
       nowMs,
     );
     assertExplicitFallbackNotice(decision);
@@ -347,7 +348,7 @@ export class DriverCircuitBreaker {
       this.alerts.shift();
     }
     try {
-      this.onAlert?.(decision.alert);
+      void Promise.resolve(this.onAlert?.(decision.alert)).catch(() => {});
     } catch {
       // Alert delivery is best-effort. The committed trip still requires explicit fallback.
     }

@@ -212,7 +212,7 @@ export function validateChannelAuthorization(params: {
   ) {
     throw new ByosDriverError(
       'ERR_CHANNEL_PROVIDER_MISMATCH',
-      `Channel authorization mismatch: required "${requiredProvider}", got token="${authToken.allowedProvider}" policy="${policyDecision.allowedProvider}"`,
+      `Channel authorization mismatch: required "${requiredProvider}", got tokenProvider="${authToken.allowedProvider}" policy="${policyDecision.allowedProvider}"`,
       {
         driverId: requiredProvider,
         httpStatus: 403,
