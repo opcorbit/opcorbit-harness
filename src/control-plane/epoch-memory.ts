@@ -76,6 +76,13 @@ const FNV1A_OFFSET_BASIS = 0x811c9dc5;
 const FNV1A_PRIME = 0x01000193;
 const COLON_CHAR_CODE = 58; // ':'
 const ASTERISK_CHAR_CODE = 42; // '*'
+const MAX_CONTROL_EPOCH = 0x7fffffff;
+
+function assertValidEpoch(epoch: number): void {
+  if (!Number.isInteger(epoch) || epoch < 0 || epoch > MAX_CONTROL_EPOCH) {
+    throw new RangeError('Epoch must be a non-negative signed 32-bit integer');
+  }
+}
 
 /**
  * Canonical C01 epoch unit conversion (Codex P1-03):
@@ -103,9 +110,7 @@ export function createControlEpochMemory(
   if (!Number.isInteger(bucketCount) || bucketCount < 16) {
     throw new RangeError('bucketCount must be an integer >= 16');
   }
-  if (!Number.isInteger(initialEpoch) || initialEpoch < 0) {
-    throw new RangeError('initialEpoch must be a non-negative integer');
-  }
+  assertValidEpoch(initialEpoch);
   const totalInt32Slots = PARTITION_SLOTS_START + bucketCount;
   // Round up to 8-byte alignment
   const byteLength = Math.ceil((totalInt32Slots * 4) / 8) * 8;
@@ -193,10 +198,13 @@ function monotonicBumpSlot(
   slotIndex: number,
   minTargetEpoch: number,
 ): number {
-  const clampedTarget = Math.min(minTargetEpoch, 0x7fffffff);
   for (;;) {
     const current = Atomics.load(int32, slotIndex);
-    const next = Math.max(current + 1, clampedTarget);
+    if (current === MAX_CONTROL_EPOCH) {
+      Atomics.store(int32, HEALTH_FLAG_SLOT, CONTROL_HEALTH_FAULTED);
+      throw new RangeError('Control epoch exhausted');
+    }
+    const next = Math.max(current + 1, minTargetEpoch);
     const prev = Atomics.compareExchange(int32, slotIndex, current, next);
     if (prev === current) {
       return next;
@@ -215,17 +223,17 @@ export function raisePartitionEpochAtomic(
 ): number {
   const bucket = hashPartitionBucket(partitionKey, view.bucketCount);
   const slotIndex = PARTITION_SLOTS_START + bucket;
-  const clampedTarget = Math.min(targetEpoch, 0x7fffffff);
+  assertValidEpoch(targetEpoch);
   for (;;) {
     const current = Atomics.load(view.int32, slotIndex);
-    if (current >= clampedTarget) {
+    if (current >= targetEpoch) {
       return current;
     }
     const prev = Atomics.compareExchange(
       view.int32,
       slotIndex,
       current,
-      clampedTarget,
+      targetEpoch,
     );
     if (prev === current) {
       break;
@@ -234,20 +242,20 @@ export function raisePartitionEpochAtomic(
   // Also raise global epoch watermark
   for (;;) {
     const currentGlobal = Atomics.load(view.int32, GLOBAL_EPOCH_SLOT);
-    if (currentGlobal >= clampedTarget) {
+    if (currentGlobal >= targetEpoch) {
       break;
     }
     const prev = Atomics.compareExchange(
       view.int32,
       GLOBAL_EPOCH_SLOT,
       currentGlobal,
-      clampedTarget,
+      targetEpoch,
     );
     if (prev === currentGlobal) {
       break;
     }
   }
-  return clampedTarget;
+  return targetEpoch;
 }
 
 /**
@@ -259,6 +267,7 @@ export function publishRevocationEpochAtomic(
   partitionKey: string,
   minTargetEpoch = 1,
 ): { bucketIndex: number; bucketEpoch: number; globalEpoch: number } {
+  assertValidEpoch(minTargetEpoch);
   const bucketIndex = hashPartitionBucket(partitionKey, view.bucketCount);
   const slotIndex = PARTITION_SLOTS_START + bucketIndex;
   const bucketEpoch = monotonicBumpSlot(view.int32, slotIndex, minTargetEpoch);
@@ -369,7 +378,7 @@ export function assertExactPartitionNotRevokedSync(
       ? Number.POSITIVE_INFINITY
       : nowMs - Number(lastHeartbeatBig);
 
-  if (heartbeatAgeMs > maxHeartbeatAgeMs) {
+  if (!Number.isFinite(nowMs) || heartbeatAgeMs > maxHeartbeatAgeMs) {
     throw new ControlRevocationError(
       'HEARTBEAT_EXPIRED_FAIL_CLOSED',
       `Control plane heartbeat expired (${heartbeatAgeMs}ms > ${maxHeartbeatAgeMs}ms); failing closed`,
@@ -482,7 +491,7 @@ export function assertNotRevokedSync(
       ? Number.POSITIVE_INFINITY
       : nowMs - Number(lastHeartbeatBig);
 
-  if (heartbeatAgeMs > maxHeartbeatAgeMs) {
+  if (!Number.isFinite(nowMs) || heartbeatAgeMs > maxHeartbeatAgeMs) {
     throw new ControlRevocationError(
       'HEARTBEAT_EXPIRED_FAIL_CLOSED',
       `Control plane heartbeat expired (${heartbeatAgeMs}ms > ${maxHeartbeatAgeMs}ms); failing closed`,
@@ -553,6 +562,9 @@ export function isEgressAllowedSync(
   const lastHeartbeatBig = Atomics.load(view.heartbeat64, 0);
   if (
     lastHeartbeatBig <= 0n ||
+    !Number.isFinite(nowMs) ||
+    !Number.isFinite(maxHeartbeatAgeMs) ||
+    maxHeartbeatAgeMs <= 0 ||
     nowMs - Number(lastHeartbeatBig) > maxHeartbeatAgeMs
   ) {
     return false;

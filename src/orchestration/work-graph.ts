@@ -350,6 +350,10 @@ function getNodeOrThrow(graph: WorkGraph, nodeId: string): WorkNode {
   return node;
 }
 
+function isPendingNode(node: WorkNode): boolean {
+  return node.status === 'not_dispatched' || node.status === 'queued' || node.status === 'waiting_dependency';
+}
+
 export function getActiveExecutionNodes(graph: WorkGraph): WorkNode[] {
   return graph.nodes.filter((n) => n.status === 'running');
 }
@@ -357,6 +361,10 @@ export function getActiveExecutionNodes(graph: WorkGraph): WorkNode[] {
 export function areDependenciesCompleted(graph: WorkGraph, node: WorkNode): boolean {
   const byId = new Map(graph.nodes.map((n) => [n.nodeId, n]));
   return node.dependsOnNodeIds.every((depId) => byId.get(depId)?.status === 'completed');
+}
+
+export function isWorkNodeSchedulable(graph: WorkGraph, node: WorkNode): boolean {
+  return isPendingNode(node) && areDependenciesCompleted(graph, node);
 }
 
 /**
@@ -376,10 +384,7 @@ export function getNextSchedulableNode(managed: ManagedWorkGraph): WorkNode | nu
 
   for (const nodeId of topo) {
     const node = byId.get(nodeId)!;
-    if (
-      (node.status === 'not_dispatched' || node.status === 'queued') &&
-      areDependenciesCompleted(managed.graph, node)
-    ) {
+    if (isWorkNodeSchedulable(managed.graph, node)) {
       return node;
     }
   }
@@ -420,7 +425,7 @@ export function dispatchWorkNode(
       `Cannot re-dispatch already completed node "${nodeId}"`,
     );
   }
-  if (node.status === 'manual_closed' || node.status === 'pending_remote_unknown') {
+  if (!isPendingNode(node)) {
     throw new GraphInvalidTransitionError(
       `Cannot dispatch node "${nodeId}" in status "${node.status}"`,
     );
@@ -514,15 +519,24 @@ export function failWorkNode(
   reason?: string,
   now?: string,
 ): ManagedWorkGraph {
-  const next = cloneManaged(managed, now);
-  const node = getNodeOrThrow(next.graph, nodeId);
-  if (node.status === 'completed') {
+  const current = getNodeOrThrow(managed.graph, nodeId);
+  if (current.status === 'failed') return managed;
+  if (current.status !== 'running') {
     throw new GraphInvalidTransitionError(
-      `Cannot fail an already completed node "${nodeId}"`,
+      `Cannot fail node "${nodeId}" from status "${current.status}"`,
     );
   }
 
+  const next = cloneManaged(managed, now);
+  const node = getNodeOrThrow(next.graph, nodeId);
   node.status = 'failed';
+  if (next.lastDispatch?.nodeId === nodeId) delete next.lastDispatch;
+  const dependents = getTransitiveDependentIds(next.graph, nodeId);
+  for (const downstream of next.graph.nodes) {
+    if (dependents.has(downstream.nodeId) && isPendingNode(downstream)) {
+      downstream.status = 'waiting_dependency';
+    }
+  }
   next.nodeMeta[nodeId] = {
     ...next.nodeMeta[nodeId],
     blockedReason: reason ?? 'execution_failed',
@@ -677,7 +691,7 @@ export function retryFailedBranches(
 
   const candidates =
     targetNodeIds && targetNodeIds.length > 0
-      ? targetNodeIds
+      ? [...new Set(targetNodeIds)]
       : next.graph.nodes
           .filter(
             (n) =>
@@ -698,7 +712,7 @@ export function retryFailedBranches(
         `Refusing to retry already completed branch "${nodeId}"`,
       );
     }
-    if (node.status === 'manual_closed' || node.status === 'pending_remote_unknown') {
+    if (!isPendingNode(node) && node.status !== 'failed' && node.status !== 'invalidated') {
       throw new GraphInvalidTransitionError(
         `Cannot retry branch "${nodeId}" while in "${node.status}"`,
       );
@@ -714,7 +728,7 @@ export function retryFailedBranches(
     for (const depId of getTransitiveDependentIds(next.graph, retriedId)) {
       if (retriedNodeIds.includes(depId)) continue;
       const depNode = byId.get(depId)!;
-      if (depNode.status !== 'completed' && depNode.status !== 'manual_closed') {
+      if (isPendingNode(depNode)) {
         depNode.status = 'waiting_dependency';
         depNode.executionId = null;
         resetDependentSet.add(depId);

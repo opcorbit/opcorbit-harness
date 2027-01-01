@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { z } from 'zod';
 import {
   KnowledgeCandidateSchema,
   ReminderDeliveryAuditSchema,
@@ -47,14 +48,21 @@ function sha256Hex(input: string): string {
   return createHash('sha256').update(input, 'utf8').digest('hex');
 }
 
+const zonedTimestamp = z.iso.datetime({ offset: true });
+
 function assertIsoTimestamp(value: string, fieldName: string): void {
-  if (Number.isNaN(Date.parse(value))) {
+  if (!zonedTimestamp.safeParse(value).success || !Number.isFinite(Date.parse(value))) {
     throw new RemindersP9Error(
       'INVALID_TIMESTAMP',
       `${fieldName} must be a valid ISO-8601 timestamp`,
       422,
     );
   }
+}
+
+function auditTimestamp(value: string): string {
+  assertIsoTimestamp(value, 'now');
+  return value.endsWith('Z') ? value : new Date(value).toISOString();
 }
 
 const STAGE_ORDER: readonly ReminderDeliveryStage[] = [
@@ -476,8 +484,7 @@ export class RemindersP9Service {
     input: CreateReminderInput,
   ): { reminder: ManagedReminderRecord; tenantVersion: number } {
     assertIsoTimestamp(input.dueAt, 'dueAt');
-    const now = input.now ?? new Date().toISOString();
-    assertIsoTimestamp(now, 'now');
+    const now = auditTimestamp(input.now ?? new Date().toISOString());
 
     if (
       input.scheduleKind === 'periodic_review' &&
@@ -637,8 +644,7 @@ export class RemindersP9Service {
       );
     }
 
-    const now = input.now ?? new Date().toISOString();
-    assertIsoTimestamp(now, 'now');
+    const now = auditTimestamp(input.now ?? new Date().toISOString());
 
     if (!input.recipientAuthorized) {
       throw new RemindersP9Error(
@@ -685,6 +691,19 @@ export class RemindersP9Service {
       };
     }
 
+    const alreadyTriggered = reminder.milestones.dueTriggeredAt !== null;
+    if (alreadyTriggered || Date.parse(now) < Date.parse(reminder.dueAt)) {
+      return {
+        reminder: structuredClone(reminder),
+        emitted: false,
+        emittedCountDelta: 0,
+        suppressedReason: alreadyTriggered ? 'REMINDER_ALREADY_TRIGGERED' : 'REMINDER_NOT_DUE',
+        pushBlocked: false,
+        silentFallbackUsed: false,
+        tenantVersion: this.getTenantVersion(input.tenantId),
+      };
+    }
+
     const pushRequested =
       input.pushChannelRequested ?? reminder.pushChannelRequested;
     const pushPermission = input.pushPermission ?? reminder.pushPermission;
@@ -700,8 +719,7 @@ export class RemindersP9Service {
     reminder.quietHoursBypassRequested = quietRequested;
     reminder.quietHoursBypassApproved = quietApproved;
 
-    reminder.milestones.dueTriggeredAt =
-      reminder.milestones.dueTriggeredAt ?? now;
+    reminder.milestones.dueTriggeredAt = now;
     reminder.milestones.outputGeneratedAt = now;
 
     // Internal inbox always receives the dispatched output first (explicit, never silent fallback)
@@ -833,8 +851,7 @@ export class RemindersP9Service {
       );
     }
 
-    const now = input.now ?? new Date().toISOString();
-    assertIsoTimestamp(now, 'now');
+    const now = auditTimestamp(input.now ?? new Date().toISOString());
 
     const currentIdx = STAGE_ORDER.indexOf(reminder.audit.currentStage);
     const nextIdx = STAGE_ORDER.indexOf(input.nextStage);
@@ -948,8 +965,7 @@ export class RemindersP9Service {
       );
     }
 
-    const now = input.now ?? new Date().toISOString();
-    assertIsoTimestamp(now, 'now');
+    const now = auditTimestamp(input.now ?? new Date().toISOString());
 
     if (reminder.audit.currentStage !== 'handled' && !reminder.itemClosed) {
       throw new RemindersP9Error(
@@ -1295,8 +1311,7 @@ export class RemindersP9Service {
       }
     }
 
-    const now = input.now ?? new Date().toISOString();
-    assertIsoTimestamp(now, 'now');
+    const now = auditTimestamp(input.now ?? new Date().toISOString());
 
     const analysisId =
       input.analysisId ?? `dec_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
